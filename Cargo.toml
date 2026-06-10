@@ -1,48 +1,20 @@
-[package]
-name = "template-rs"
-version = "0.0.0"
-edition = "2021"
-repository = "https://github.com/slatetrade/fulmar"
-homepage = "https://github.com/slatetrade/fulmar"
-documentation = "https://docs.rs/template-rs"
-description = "A template for creating Rust open-source repo on GitHub"
-license = "MIT OR Apache-2.0"
-rust-version = "1.73"
+[workspace]
+members = ["websocket-proto"]
+resolver = "3"
 
-[[bench]]
-path = "benches/foo.rs"
-name = "foo"
-harness = false
+[workspace.dependencies]
+websocket-proto = { version = "0.1", path = "websocket-proto", default-features = false }
+thiserror = { version = "2", default-features = false }
+derive_more = { version = "2", default-features = false, features = ["display", "from", "is_variant", "unwrap", "try_unwrap"] }
+rand_core = { version = "0.10", default-features = false }
+rand = { version = "0.10", default-features = false }
+sha1 = { version = "0.10", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false }
+smol_str = { version = "0.3", default-features = false }
+bytes = { version = "1", default-features = false }
+heapless = { version = "0.9", default-features = false }
 
-[features]
-default = ["std"]
-alloc = []
-std = []
-
-[dependencies]
-
-[dev-dependencies]
-criterion = "0.8"
-tempfile = "3"
-
-[profile.bench]
-opt-level = 3
-debug = false
-codegen-units = 1
-lto = 'thin'
-incremental = false
-debug-assertions = false
-overflow-checks = false
-rpath = false
-
-[package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
-
-[lints.rust]
+[workspace.lints.rust]
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = [
-  'cfg(all_tests)',
-  'cfg(tarpaulin)',
-] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
