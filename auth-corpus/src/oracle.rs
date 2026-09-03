@@ -93,7 +93,7 @@ type Context = Option<Vec<Vec<u8>>>;
 type State = (usize, Context);
 
 /// Where an element that ended at some offset leaves the walk.
-enum Edge {
+pub(crate) enum Edge {
   /// Only the list's own `OWS` stood behind it, so the value ends there.
   Ends,
   /// A comma stood behind it, and the next element starts here.
@@ -173,6 +173,17 @@ fn step(value: &[u8], at: usize, context: Option<&Vec<Vec<u8>>>) -> Vec<State> {
 /// ```text
 /// challenge = auth-scheme [ 1*SP ( token68 / #auth-param ) ]
 /// ```
+///
+/// [`covers`] guards its `#auth-param` recursion against a body RFC 9110
+/// §11.2's `token68` already derives, and nothing here repeats that guard,
+/// because nothing here needs it: every reading below is kept only where
+/// [`boundary`] admits its end, and the two `#auth-param` readings of a body
+/// whose first element is wholly a `token68` are both refused there — the empty
+/// first element because a `token68` byte is neither `OWS` nor a comma, and the
+/// parameter because [`auth_param`] answers `None` for the element the same
+/// disjointness argument covers. A guard here would be a second spelling of a
+/// filter that already holds, and would answer for its own correctness rather
+/// than being tested by anything.
 fn challenge_readings(value: &[u8], at: usize) -> Vec<(usize, Context)> {
   let mut out = Vec::new();
   let Some(scheme_end) = token_end(value, at) else {
@@ -248,7 +259,7 @@ struct Param {
 /// on either side of it. This is the one position a §5.6.4 quoted-string may
 /// open at behind an `auth-scheme` — §5.6.2's `tchar` and §11.2's `token68`
 /// alphabet both exclude DQUOTE — which is the fact [`covered`] is decided on.
-fn value_position(value: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn value_position(value: &[u8], at: usize) -> Option<usize> {
   let name_end = token_end(value, at)?;
   let eq = skip_ows(value, name_end);
   if value.get(eq) != Some(&b'=') {
@@ -312,16 +323,137 @@ fn auth_param(value: &[u8], at: usize) -> Option<Param> {
 /// the whole value REACHED the position, so one malformed element decided that
 /// no reading licensed a quoted-string standing perfectly well behind it, and
 /// the axis could not see the reader cutting that value in half.
-fn covered(value: &[u8], probe: usize) -> bool {
+///
+/// # A reading is a derivation, and an alternative that fails is not one
+///
+/// The second correction, and the one the `token68` guard in [`covers`] is.
+/// `( token68 / #auth-param )` is unordered, so a recipient may TRY either
+/// alternative — but where one of them derives the body and the other derives
+/// no part of it, only the first is a reading of these bytes. Locating the
+/// value's first fault at an element start that exists only inside the failed
+/// alternative puts every DQUOTE behind it into the free regime on the strength
+/// of a reading nobody has, and that is how the excuse for
+/// `Bearer abc, Broken<HTAB>junk, x="open, Digest realm=z` was manufactured.
+pub(crate) fn covered(value: &[u8], probe: usize) -> bool {
   covers(
     value,
-    0,
-    Start::Element,
-    false,
-    false,
+    Position::HEAD,
+    Regime::Every,
     probe,
     &mut HashSet::new(),
   )
+}
+
+/// Whether RFC 9110 §11.2 derives the WHOLE of `element` as one `auth-param`.
+///
+/// ```text
+/// auth-param = token BWS "=" BWS ( token / quoted-string )
+/// ```
+///
+/// `( token / quoted-string )` is one alternative taken whole, so bytes behind
+/// the value are bytes no `auth-param` derives, and a string that never closes
+/// leaves the element deriving nothing. [`boundary`] is what asks the second
+/// question, over an element §5.6.1.2's `OWS` is already off the front of.
+///
+/// This exists so that a table naming which of a family's spans §11.2 derives
+/// can be CHECKED against §11.2 rather than transcribed beside it. Two
+/// transcriptions of one production, each tested from the reading that produced
+/// it, is the shape original issue 76 was filed over.
+pub(crate) fn derives_a_parameter(element: &[u8]) -> bool {
+  match auth_param(element, 0) {
+    Some(Param { end: Some(end), .. }) => matches!(boundary(element, end), Some(Edge::Ends)),
+    _ => false,
+  }
+}
+
+/// Whether the GRAMMAR puts `probe` inside an RFC 9110 §5.6.4 quoted-string —
+/// which is [`covered`] over the readings a recipient has no choice about.
+///
+/// ```text
+/// auth-param = token BWS "=" BWS ( token / quoted-string )
+/// ```
+///
+/// Two things are dropped, and they are the two ways a covering reading can be
+/// a CHOICE rather than a derivation.
+///
+/// - **The free regime behind a fault**, which [`covers`] enters only where
+///   nothing derives. There a DQUOTE at a §11.2 value position is one a reading
+///   may open and a reading may leave shut, so the two readings disagree about
+///   the bytes behind it by construction.
+/// - **A string whose own element does not derive.** `( token / quoted-string )`
+///   is one alternative taken WHOLE, so a `quoted-string` that never closes, or
+///   one with bytes behind its close that no production admits, leaves the
+///   element deriving nothing — and a recipient reading those bytes as that
+///   parameter's data is choosing one reading of a run rather than following the
+///   grammar. `Basic a=","a, Digest realm=z` is the shape: the comma is inside
+///   `a`'s value under the reading that opens the string, and outside it under
+///   the reading that leaves it shut, and neither is forced.
+///
+/// So `covered && !forced` is exactly **the readings disagree**, and
+/// [`settled`] is what that is for.
+fn forced(value: &[u8], probe: usize) -> bool {
+  covers(
+    value,
+    Position::HEAD,
+    Regime::Forced,
+    probe,
+    &mut HashSet::new(),
+  )
+}
+
+/// Whether every reading of `value` agrees about the offset `at`: that it is
+/// inside an RFC 9110 §5.6.4 quoted-string, or that it is outside one.
+///
+/// Three cases and only the third is a disagreement.
+///
+/// - No reading puts it inside a string — settled, as a separator or as a byte
+///   of a run every reading reads the same way.
+/// - Every reading puts it inside one, because the grammar leaves no choice —
+///   settled, as that parameter's data. `Basic a1="x,y", Digest realm=z` holds
+///   such a comma, and a walk that crosses it inside the string loses nothing.
+/// - Some readings put it inside and some do not — **unsettled**, and this is
+///   the only case a walk is entitled to decline a boundary over.
+pub fn settled(value: &[u8], at: usize) -> bool {
+  !covered(value, at) || forced(value, at)
+}
+
+/// Whether every RFC 9110 §5.6.1.2 comma standing in front of `probe` is one
+/// [`settled`] answers `true` for.
+///
+/// A `#challenge` walk reaches the probe by crossing commas, one at a time, and
+/// it may decline any comma the readings disagree about — that is the whole of
+/// what [`crate::AuthError::ChallengeBoundaryUnknown`] is for. Where NO comma in
+/// front of the probe is one they disagree about, there was nothing to decline:
+/// every element boundary between the value's head and the probe is one every
+/// reading places in the same byte, and a walk that stopped anyway stopped at a
+/// boundary the grammar had already made for it.
+///
+/// The commas are read RAW rather than by any reading's element walk, which is
+/// what makes this an over-approximation in the safe direction: a byte that is
+/// a comma inside some string and no separator anywhere is still asked about,
+/// and answering `false` for it only ever moves a record OUT of the class this
+/// is a zero-target for.
+pub fn every_comma_in_front_is_settled(value: &[u8], probe: usize) -> bool {
+  value
+    .iter()
+    .enumerate()
+    .take(probe)
+    .filter(|&(_, &byte)| byte == b',')
+    .all(|(at, _)| settled(value, at))
+}
+
+/// Which readings a [`covers`] walk is over.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum Regime {
+  /// Every reading RFC 9110 admits a recipient, the free ones behind a fault
+  /// included, and every DQUOTE §11.2 admits a value at whether or not the
+  /// element it stands in goes on to derive. This is what `Verdict::excused`
+  /// is asked over, and its doc says why the question is about a POSITION.
+  Every,
+  /// Only the readings the grammar leaves a recipient no choice about.
+  /// [`forced`]'s doc names the two this drops and why each of them is a
+  /// choice.
+  Forced,
 }
 
 /// Which list an element start belongs to.
@@ -342,25 +474,59 @@ enum Start {
   Body,
 }
 
-/// One position of that walk.
-///
-/// - `at` — an element start, and an offset every reading in hand stands
-///   OUTSIDE a quoted-string at.
-/// - `list` — whether a challenge's `#auth-param` list is open here. At the head
-///   of the value none is, which is why `Basic ="x, Digest realm=z` has no
-///   reading in which `Basic` names a parameter whose value swallows the comma.
-/// - `faulted` — whether an element start in front of this one is one no reading
-///   of the grammar leaves.
+/// One position of a [`covers`] walk, and the whole of what memoises it.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+struct Position {
+  /// An element start, and an offset every reading in hand stands OUTSIDE a
+  /// quoted-string at.
+  at: usize,
+  /// Which list that element start belongs to.
+  start: Start,
+  /// Whether a challenge's `#auth-param` list is open here. At the head of the
+  /// value none is, which is why `Basic ="x, Digest realm=z` has no reading in
+  /// which `Basic` names a parameter whose value swallows the comma.
+  list: bool,
+  /// Whether an element start in front of this one is one no reading of the
+  /// grammar leaves.
+  faulted: bool,
+}
+
+impl Position {
+  /// The head of the value: its first element, with no list open and no fault
+  /// in front of it.
+  const HEAD: Self = Self {
+    at: 0,
+    start: Start::Element,
+    list: false,
+    faulted: false,
+  };
+
+  /// The same position at the element start `at`, in the outer `#challenge`
+  /// list and with `list` as given — which is every step this walk makes.
+  const fn next(self, at: usize, list: bool) -> Self {
+    Self {
+      at,
+      start: Start::Element,
+      list,
+      faulted: self.faulted,
+    }
+  }
+}
+
 fn covers(
   value: &[u8],
-  at: usize,
-  start: Start,
-  list: bool,
-  faulted: bool,
+  here: Position,
+  regime: Regime,
   probe: usize,
-  seen: &mut HashSet<(usize, Start, bool, bool)>,
+  seen: &mut HashSet<Position>,
 ) -> bool {
-  if at > probe || !seen.insert((at, start, list, faulted)) {
+  let Position {
+    at,
+    start,
+    list,
+    faulted,
+  } = here;
+  if at > probe || !seen.insert(here) {
     return false;
   }
   // Whether ANY reading of the grammar leaves this element start. Where none
@@ -375,7 +541,7 @@ fn covers(
     Some(Edge::Ends) => derived = true,
     Some(Edge::Next(next)) => {
       derived = true;
-      hit |= covers(value, next, Start::Element, list, faulted, probe, seen);
+      hit |= covers(value, here.next(next, list), regime, probe, seen);
     }
   }
 
@@ -389,15 +555,52 @@ fn covers(
       // inside the body is the BODY's element start and not this one.
       derived = true;
       let body = skip_sp(value, scheme_end);
-      // §11.2's `token68` alternative, which is not a list.
-      if let Some(end) = token68_end(value, body)
-        && let Some(Edge::Next(next)) = boundary(value, end)
-      {
-        hit |= covers(value, next, Start::Element, false, faulted, probe, seen);
+      // RFC 9110 §11.2's `token68` alternative, which is not a list. It is the
+      // body when its run reaches the end of the body's first element — RFC
+      // 9110 §5.6.1.2's `OWS` and then the comma, or the end of the value.
+      let run = token68_end(value, body).filter(|&end| boundary(value, end).is_some());
+      if let Some(Edge::Next(next)) = run.and_then(|end| boundary(value, end)) {
+        hit |= covers(value, here.next(next, false), regime, probe, seen);
       }
       // And the `#auth-param` alternative, whose first element starts at the
-      // body position — an element start inside this outer element.
-      hit |= covers(value, body, Start::Body, true, faulted, probe, seen);
+      // body position — an element start inside this outer element. Taken only
+      // where `token68` did NOT derive the body, because the two alternatives
+      // never derive one element between them:
+      //
+      // ```text
+      // token68    = 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"="
+      // auth-param = token BWS "=" BWS ( token / quoted-string )
+      // ```
+      //
+      // RFC 9110 §11.2's base alphabet holds no `=`, so every `=` in a
+      // `token68` lies in its trailing pad; and where the run reaches the
+      // element's end, nothing but more `=` and §5.6.3's `OWS` stands behind
+      // that pad. `auth-param` needs `BWS` and then a `token` or a
+      // `quoted-string` — a §5.6.2 `tchar` or a DQUOTE — and `=`, SP and HTAB
+      // are none of those. So `#auth-param` does not derive the body's first
+      // element, this walk is not at an element start there under any reading,
+      // and a position no reading is at cannot be the value's first fault.
+      // Reading it as one is what put `Bearer abc, Broken<HTAB>junk, x="open,
+      // Digest realm=z` behind a fault that is not there, and excused a
+      // `Digest` that no reading of the value holds inside a value.
+      //
+      // ABNF's `/` is unordered and nothing here orders it. What this says is
+      // that ONE alternative derives these bytes and the other derives none of
+      // them, which is not a choice §11.6.1 leaves a recipient.
+      if run.is_none() {
+        hit |= covers(
+          value,
+          Position {
+            at: body,
+            start: Start::Body,
+            list: true,
+            faulted,
+          },
+          regime,
+          probe,
+          seen,
+        );
+      }
     } else {
       // No `1*SP`, so the scheme is a whole challenge that took no parameters.
       match boundary(value, scheme_end) {
@@ -405,29 +608,58 @@ fn covers(
         Some(Edge::Ends) => derived = true,
         Some(Edge::Next(next)) => {
           derived = true;
-          hit |= covers(value, next, Start::Element, false, faulted, probe, seen);
+          hit |= covers(value, here.next(next, false), regime, probe, seen);
         }
       }
     }
   }
 
-  // The element read as one more `auth-param` of a list already open. §11.2's
-  // one-name-once MUST is not applied here: a repeat refuses the reading, which
-  // makes this element a fault — and the regime behind a fault is the one this
-  // function is for, so the answer is the same either way and the name record
-  // is storage for nothing.
+  // The element read as one more `auth-param` of a list already open.
+  //
+  // RFC 9110 §11.2's one-name-once MUST is deliberately NOT applied here, and
+  // the reason is not that it makes no difference — it does. Applying it would
+  // make a repeated name an element nothing derives, which opens the free
+  // regime with the list still open, and
+  // `Basic a=1, a=2, Bearer abc, x="open, Digest realm=z` would then be excused
+  // for a reading in which every element since `a=2` is garbage that list still
+  // holds. Not applying it lets `a=2` derive, so the `token68` of `Bearer abc`
+  // closes the list and the DQUOTE behind it stands at no value position.
+  //
+  // The second is right, and this is what it rests on. §5.6.1.2 delimits the
+  // list before §11.2 says anything about names: the MUST is prose over a list
+  // whose elements are already where the commas put them, and honouring it
+  // moves no comma and un-derives no element. This function asks where a
+  // quoted-string may open, which is a question about element boundaries — so
+  // a rule that moves none of them cannot move its answer. What the MUST does
+  // decide is whether the value CONFORMS, which is `reached`'s question and not
+  // this one; `step` applies it for exactly that reason, and the two functions
+  // differ here because they are asked different things.
+  //
+  // `http_semantics::auth::AuthError::is_a_receiver_bound` classifies
+  // `DuplicateParameter` on the same argument, from the other side of the
+  // differential. That agreement is a result rather than a construction: this
+  // module reads nothing from that one.
   if list && let Some(start) = value_position(value, at) {
     if value.get(start) == Some(&b'"') {
-      if open_at(value, start, probe) {
+      let shut = scan_quoted(value, start.saturating_add(1));
+      // Whether the element this string stands in DERIVES, which is what
+      // `Regime::Forced` asks beyond the position. `( token / quoted-string )`
+      // is one alternative taken WHOLE, so a string that never closes, or one
+      // with bytes behind its close that §5.6.1.2 does not admit there, leaves
+      // the element deriving nothing — and a recipient reading those bytes as
+      // this parameter's data is then taking one reading of a run rather than
+      // following the grammar.
+      let derives = matches!(shut, Quoted::Closed(end) if boundary(value, end).is_some());
+      if open_at(value, start, probe) && (matches!(regime, Regime::Every) || derives) {
         return true;
       }
-      if let Quoted::Closed(end) = scan_quoted(value, start.saturating_add(1)) {
+      if let Quoted::Closed(end) = shut {
         match boundary(value, end) {
           None => {}
           Some(Edge::Ends) => derived = true,
           Some(Edge::Next(next)) => {
             derived = true;
-            hit |= covers(value, next, Start::Element, list, faulted, probe, seen);
+            hit |= covers(value, here.next(next, list), regime, probe, seen);
           }
         }
       }
@@ -437,13 +669,15 @@ fn covers(
         Some(Edge::Ends) => derived = true,
         Some(Edge::Next(next)) => {
           derived = true;
-          hit |= covers(value, next, Start::Element, list, faulted, probe, seen);
+          hit |= covers(value, here.next(next, list), regime, probe, seen);
         }
       }
     }
   }
 
-  if !(faulted || !derived) {
+  // `Regime::Forced` stops here whatever the element did: every reading below
+  // this line is one a recipient CHOOSES, which is the half [`forced`] drops.
+  if matches!(regime, Regime::Forced) || !(faulted || !derived) {
     return hit;
   }
 
@@ -460,11 +694,11 @@ fn covers(
     // The reading that opened it, past the close: what is left of the element
     // holds no value position of its own, so it runs to the next raw comma.
     if let Quoted::Closed(end) = scan_quoted(value, start.saturating_add(1)) {
-      hit |= resume(value, raw_comma_end(value, end), list, probe, seen);
+      hit |= resume(value, raw_comma_end(value, end), list, regime, probe, seen);
     }
   }
   // And the reading that opens nothing at all.
-  hit |= resume(value, raw_comma_end(value, at), list, probe, seen);
+  hit |= resume(value, raw_comma_end(value, at), list, regime, probe, seen);
   hit
 }
 
@@ -472,20 +706,62 @@ fn covers(
 ///
 /// The end of `value` is no comma and opens no element, so a run that reaches
 /// it ends the reading.
+///
+/// Reached only from the free regime, so [`Regime::Forced`] never gets here and
+/// the regime is passed on rather than taken: [`covers`] is one walk, and a
+/// second entrance that hard-coded a regime would be a second rule.
+///
+/// # The channel a fault reaches through, which is the `list` and nothing else
+///
+/// ```text
+/// #element   => [ element ] *( OWS "," OWS [ element ] )
+/// challenge  = auth-scheme [ 1*SP ( token68 / #auth-param ) ]
+/// auth-param = token BWS "=" BWS ( token / quoted-string )
+/// ```
+///
+/// `faulted` is what puts the elements behind here into the free regime, and
+/// the free regime buys exactly one thing: at an element §11.2 admits a value
+/// position in, the DQUOTE standing there is one a reading may open and a
+/// reading may leave shut. §11.2 admits a value position only inside a
+/// `#auth-param` list — `auth-param` is what the production names, and a list is
+/// the only place one occurs — so **an element reached with no list open has no
+/// value position, no DQUOTE a reading may choose, and nothing the free regime
+/// can do that the grammar does not already do.**
+///
+/// So the fault propagates `list` rather than `true`. A fault met where a list
+/// is open reaches forward through that list's own possible open string, and
+/// that is `Basic a=1, Broken;junk, Bearer, x="open, Digest realm=z` — the list
+/// `Basic` opened may still be running at `x`, so the comma inside `x`'s value
+/// is one the readings disagree about. A fault met where none is open reaches
+/// nothing: `Broken;junk, Safe, Basic a=1, a=2, Bearer abc, x="open, Digest
+/// realm=z` has no list at `Broken;junk` for a string to belong to, so the
+/// elements behind it are read exactly as they are without it — and the `Basic`
+/// list that opens later is a list this fault never stood in.
+///
+/// Setting `true` here regardless is how a fault at the head of a value reached
+/// forward into a list opened three elements behind it and excused a `Digest`
+/// no reading of these bytes holds inside a value. An oracle that carries the
+/// module's own defect cannot grade the module for it, and this one did: the
+/// hiding zero-target could not see this witness because THIS line excused
+/// it.
 fn resume(
   value: &[u8],
   end: usize,
   list: bool,
+  regime: Regime,
   probe: usize,
-  seen: &mut HashSet<(usize, Start, bool, bool)>,
+  seen: &mut HashSet<Position>,
 ) -> bool {
   match value.get(end) {
     Some(&b',') => covers(
       value,
-      skip_ows(value, end.saturating_add(1)),
-      Start::Element,
-      list,
-      true,
+      Position {
+        at: skip_ows(value, end.saturating_add(1)),
+        start: Start::Element,
+        list,
+        faulted: list,
+      },
+      regime,
       probe,
       seen,
     ),
@@ -493,31 +769,50 @@ fn resume(
   }
 }
 
-/// Whether the RFC 9110 §5.6.4 quoted-string opening at `quote` is still OPEN at
-/// `probe`.
+/// Whether the RFC 9110 §5.6.4 quoted-string opening at `quote` still HOLDS
+/// `probe` — whether the reading that opened it has the probe among the bytes
+/// the sender wrote as that value's data.
 ///
 /// The scan is taken over `value` cut at `probe`, so what it reports is the
-/// state the string is in THERE. A byte §5.6.4 forbids standing in FRONT of the
-/// probe means no quoted-string derives over it and there is no excuse to give —
-/// RFC 9110 §5.5 admits no CTL other than HTAB anywhere in a field value, so
-/// those bytes are no value's data. One standing BEHIND the probe is not in
-/// front of it: what the sender wrote between the DQUOTE and the probe is
-/// `qdtext` either way, and a reader that cut it in half read a challenge out of
-/// a value's interior.
-fn open_at(value: &[u8], quote: usize, probe: usize) -> bool {
+/// state the string is in THERE, and two of [`Quoted`]'s three states hold it.
+///
+/// - [`Quoted::Open`], escape pending or not. The string reaches the probe.
+/// - [`Quoted::Closed`], and it does not: that reading stands outside the
+///   string at the probe exactly as the reading that never opened one does.
+/// - [`Quoted::Invalid`], and it DOES. A byte §5.6.4 forbids means no
+///   `quoted-string` derives over those bytes, so the string reaches no close
+///   at all — and a reading that opened it therefore holds every byte behind
+///   the DQUOTE, the probe included. It is not a `quoted-string`; it is a run
+///   the sender wrote between an opening DQUOTE and nothing, and a recipient
+///   that cuts a challenge out of it is reading that challenge out of a value's
+///   interior.
+///
+/// **The third state is the one this collapsed**, and collapsing it is what
+/// left `Basic x="<%x01>, Digest realm=z` graded `yields-underivable` while the
+/// reader handed a caller a `Digest` built from bytes behind an admitted
+/// opening DQUOTE. `http_semantics::grammar`'s own `Readings::absorb` had
+/// already ruled the other way for RFC 9110 §5.6.6's `parameters`, and this
+/// function is where the two derivations of [`excused`](Verdict::excused) BOTH
+/// took the reader's answer — which is why the differential over them was zero
+/// across the whole corpus while the defect stood.
+///
+/// One byte standing BEHIND the probe still decides nothing here: what the
+/// sender wrote between the DQUOTE and the probe is `qdtext` either way, and a
+/// reader that cut it in half read a challenge out of a value's interior.
+pub(crate) fn open_at(value: &[u8], quote: usize, probe: usize) -> bool {
   quote < probe
-    && matches!(
+    && !matches!(
       scan_quoted(
         value.get(..probe).unwrap_or_default(),
         quote.saturating_add(1)
       ),
-      Quoted::Open
+      Quoted::Closed(_)
     )
 }
 
 /// Where the run at `at` ends when no quoted-string is opened in it: the first
 /// comma, read raw, or the end of `value`.
-fn raw_comma_end(value: &[u8], at: usize) -> usize {
+pub(crate) fn raw_comma_end(value: &[u8], at: usize) -> usize {
   let mut at = at;
   while !matches!(value.get(at), None | Some(&b',')) {
     at = at.saturating_add(1);
@@ -531,7 +826,7 @@ fn raw_comma_end(value: &[u8], at: usize) -> usize {
 /// RFC 9110 §5.6.1.2 puts `OWS` on both sides of the comma, so the whitespace
 /// in front of it is the LIST's rather than the element's and is skipped here
 /// and not by whatever read the element.
-fn boundary(value: &[u8], end: usize) -> Option<Edge> {
+pub(crate) fn boundary(value: &[u8], end: usize) -> Option<Edge> {
   let at = skip_ows(value, end);
   match value.get(at) {
     None => Some(Edge::Ends),
@@ -578,7 +873,7 @@ fn is_tchar(byte: u8) -> bool {
 }
 
 /// The end of the `token` starting at `at`, or `None` when there is not one.
-fn token_end(value: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn token_end(value: &[u8], at: usize) -> Option<usize> {
   let mut end = at;
   while value.get(end).is_some_and(|&byte| is_tchar(byte)) {
     end = end.saturating_add(1);
@@ -591,7 +886,7 @@ fn token_end(value: &[u8], at: usize) -> Option<usize> {
 /// ```text
 /// token68    = 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"="
 /// ```
-fn token68_end(value: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn token68_end(value: &[u8], at: usize) -> Option<usize> {
   let mut end = at;
   while value.get(end).is_some_and(|&byte| {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
@@ -608,7 +903,7 @@ fn token68_end(value: &[u8], at: usize) -> Option<usize> {
 }
 
 /// Past RFC 9110 §5.6.3's `OWS` — `*( SP / HTAB )` — from `at`.
-fn skip_ows(value: &[u8], at: usize) -> usize {
+pub(crate) fn skip_ows(value: &[u8], at: usize) -> usize {
   let mut at = at;
   while matches!(value.get(at), Some(&b' ') | Some(&b'\t')) {
     at = at.saturating_add(1);
@@ -617,7 +912,7 @@ fn skip_ows(value: &[u8], at: usize) -> usize {
 }
 
 /// Past the `1*SP` that admits a challenge's body.
-fn skip_sp(value: &[u8], at: usize) -> usize {
+pub(crate) fn skip_sp(value: &[u8], at: usize) -> usize {
   let mut at = at;
   while value.get(at) == Some(&b' ') {
     at = at.saturating_add(1);
@@ -626,7 +921,7 @@ fn skip_sp(value: &[u8], at: usize) -> usize {
 }
 
 /// How a §5.6.4 quoted-string scan ended.
-enum Quoted {
+pub(crate) enum Quoted {
   /// The closing DQUOTE was found; the value ends at this offset.
   Closed(usize),
   /// The input ran out first.
@@ -642,7 +937,7 @@ enum Quoted {
 /// qdtext        = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text
 /// quoted-pair   = "\" ( HTAB / SP / VCHAR / obs-text )
 /// ```
-fn scan_quoted(value: &[u8], at: usize) -> Quoted {
+pub(crate) fn scan_quoted(value: &[u8], at: usize) -> Quoted {
   let mut at = at;
   let mut escape = false;
   loop {
