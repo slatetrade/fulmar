@@ -1,5 +1,210 @@
 # UNRELEASED
 
+## `xtask` — a code span that wrapped, a citation that wrapped, and a block whose marks do not pair
+
+Three ways a quotation left `quote-check` without being graded, counted or
+reported, and each one's failure was watched before it was written down. Closes
+original issue 84.
+
+### Fixed
+
+- **The masking unit is a paragraph** (`mask_paragraph`), and it was a line. A
+  code span that wraps across two comment lines met no closing backtick on the
+  first of them, so the masker emitted the rest of that line as prose and every
+  quote character inside the span leaked into the block. `quoted_spans` pairs
+  marks left to right, so an ODD number of leaked ones displaces every real
+  quotation after it: the author's opening mark is consumed as a closer and the
+  closing mark becomes an opener with nothing to close on. Where the prose
+  between the leak and the quotation falls under the five-word and
+  twenty-four-character floors, `grade` returns before it counts anything —
+  nothing prints, nothing fails, and the quotation is **never graded, never
+  counted and never reported**. That is the escape original reference 75 closed in `abnf_spans`,
+  arriving through the quotation path.
+
+  The paragraph is the unit a Markdown code span may wrap across and the unit
+  `abnf_spans` already read. Both paths now go through one reading of a code
+  span (`code_spans`), pairing backtick RUNS the way rustdoc does, so what the
+  mask erases and what the ABNF path admits can no longer disagree.
+
+  Demonstrated before it was fixed, on a constructed block whose code span wraps
+  and holds one DQUOTE, followed by a quotation of RFC 9110 §5.6.1.2 with its
+  last word altered. `main` at `8c222ec` is **exit 0**, `1139 quotations
+  checked`, and no line naming the file. This branch is **exit 1**, `1140
+  quotations checked`, and `quote_span_demo.rs:5: quoted words are not
+  rfc9110's`. `a_code_span_wrapped_across_lines_does_not_leak_its_quotes` and
+  `a_leaked_quote_can_take_a_quotation_out_of_the_gate_without_a_trace` hold
+  both halves — the displaced span and the silence — in the suite.
+
+  **Not the whole block**, which is the other way to close the leak and the way
+  the issue's own measurement was taken. A code span may not cross a blank line,
+  so pairing over a block pairs two paragraphs' unrelated stray backticks and
+  masks the quotation between them; run over this workspace that baseline
+  invented a span in `quote_check.rs`'s own module doc. Under the paragraph unit
+  it does not, and `a_stray_backtick_pairs_no_further_than_its_own_paragraph` is
+  the boundary — constructed, because this workspace holds no block the two
+  units read differently today, and a corpus that cannot spell the case cannot
+  witness the rule.
+
+  What moved, workspace-wide, measured by running the real extraction under both
+  units over every file the command reads: **43 extracted spans lost and none
+  gained**, in 14 files, every one of them a sub-prose code fragment the leak
+  had manufactured (`=`, `x`, `trailers`, `*/*`, `c, Digest realm=z`). **No span
+  large enough to be graded changed at all** — no comment starts being graded
+  that was not, and no verdict moves. Every printed total is what it was.
+
+- **A citation wrapped where Markdown indents past is still a citation.**
+  `markdown_quotations` joined a paragraph's lines RAW into the comment block
+  and TRIMMED into the paragraph the code-span reader gets — two readings of one
+  line. The raw one put the next line's layout indentation between `RFC` and its
+  number, and `cited_rfcs` takes the digits immediately after that space, so a
+  citation wrapped at exactly that point was invisible. `CHANGELOG.md` wraps
+  there several times. One buffer now feeds both, and it holds the trimmed line.
+
+  Its own commit because it is its own behaviour change, measured on its own:
+  with the raw line restored and the paragraph mask otherwise untouched the run
+  prints `1024 … 115`, which is `main`'s narrow-fallback split exactly; with the
+  trimmed line it prints `1025 … 114`. One quotation moves from being graded
+  against any loaded spec to being graded against the spec its own block names.
+  It was verbatim before and is verbatim now — the target set only narrowed.
+
+- **A block whose quotation marks do not pair is reported, and held.** The
+  pairing above is block-wide, so one leftover mark cuts every quotation behind
+  it in the wrong place and drops the last of them entirely — the same
+  disappearance, arriving from the author's own prose rather than from a code
+  span. This workspace was holding that off by CONVENTION: a `gate-exempt:`
+  marker naming a value whose quoted-string never closes is kept out of the doc
+  comment below it, in a block of its own, because its lone mark would otherwise
+  shift every pairing in that block by one.
+
+  A convention people have to remember is a guard at one entrance, and the run
+  finds the entrance that was already open: `http-semantics/src/auth/mod.rs`
+  puts four such markers directly under its module doc with no blank line
+  between them, so a `//` line continues the `//!` block and the module doc's
+  own block holds seventeen marks. It is harmless only by position — the lone
+  mark is the last of the seventeen, so the sixteen in front of it still pair
+  with each other. Move a marker or add one and the module doc's quotations
+  start being cut somewhere else.
+
+  The run prints the count every time and holds the split per file against
+  `UNPAIRED`, the way `UNTRIAGED` holds the attribution backlog; the two tables
+  run on one rule (`drift`) and differ only in the repair they name. Also
+  demonstrated: a constructed block with a stray mark in front of a real
+  quotation leaves `7f798b9` at **exit 0** and `1139 quotations checked` — the
+  same number as with no such file at all, so the quotation in it was never
+  graded — and leaves this branch at **exit 1** with
+  `unpaired_demo.rs:4: the block beginning at line 1 holds 3 quotation mark(s)`.
+
+  **What it does not see, said in the code rather than left to be
+  rediscovered:** parity sees a BLOCK, not a quotation, so an EVEN number of
+  stray or leaked marks is still mis-paired and still unreported — the shape
+  original reference 84's own opening case had, since the comment that surfaced the leak held two
+  wrapped code spans. This narrows the class along one axis and leaves the other
+  open. `UNPAIRED`'s own limit is `UNTRIAGED`'s: a per-file count cannot see one
+  entry replacing another at the same count, which is one shared consequence of
+  identifying a site by a count rather than by a line every edit moves.
+
+  **Eight blocks stood when the check was first run**, and the table says what
+  each is. One was a real comment in this crate and is repaired —
+  `doc_check.rs`'s `the opening '"'` now says DQUOTE, which is the repair this
+  table asks of anyone who lands in it. Seven remain: one comment worth changing
+  (`http-semantics/src/auth/mod.rs`, left alone because that crate is not this
+  change's to edit — repaired in this branch after all, see below), two
+  deliberate markers, and four blocks that are not
+  comments at all — continuation lines of multi-line Rust string literals whose
+  contents hold a `//` or a `///`, where the lone mark is the one CLOSING the
+  Rust string. `trailing_comment_at` cannot see past that: a string left open at
+  end of line ends its walk, so the line after it is read as fresh code.
+
+### Added
+
+- **The measurement is a test.** The claim that no quotation in this workspace
+  is affected by the masking unit was reproducible only by re-applying an
+  instrumentation patch, so it decayed the moment anybody edited a comment.
+  `the_two_masking_units_agree_on_every_graded_span_in_this_workspace` runs the
+  REAL extraction over both units — `take_paragraph` takes the masker as a
+  parameter, so the counterfactual shares the whole loop rather than
+  reimplementing it beside one — and compares every graded-size span in every
+  file the command reads. A detector that reports zero because it cannot fail
+  reports zero too, so `the_differential_reports_a_leak_it_is_given` hands the
+  same helper a block that does leak.
+
+## `xtask` — one marker syntax, two attachment rules, and neither was written down
+
+`quote-check` and `doc-check` read the identical `// gate-exempt: <text> —
+<reason>` comment under DIFFERENT attachment rules, and nothing said so. A blank
+line added to `http-semantics/src/auth/mod.rs` for the first gate red the second
+five times on CI (original issue 87).
+
+### Fixed
+
+- **A module doc is checked against its MODULE, not against the first code run
+  beneath it.** `doc-check`'s items are runs of consecutive comment lines plus
+  the code under them, so a `//!` block became an item whose body was whatever
+  code happened to follow and whose exemptions were whatever markers happened to
+  be glued to it. Both are facts about layout. `callee_scope` gives a `//!` item
+  the split it should have had all along — its leading comments are the file's
+  PROLOGUE (the comment run before any code) and its body is everything after
+  that prologue — so the answer no longer depends on where the blank lines are.
+
+  Not the whole file for the body, which was written first and is wrong:
+  `names_identifier` is deliberately loose about what counts as a use, so the
+  module doc's own sentence would satisfy the check about itself and every
+  module-doc mention would pass forever. Not the whole file for the markers
+  either: that silenced one more mention than `main` had — `outbound.rs`'s
+  module-doc mention of `validate::host_value_is_valid`, over a marker three
+  hundred lines below it. With the prologue on both halves the run prints `26
+  mentions checked, 15 exempt, 0 unresolved`, which is `main`'s line exactly.
+
+  **The rule is the fix, so no comment moves.** Three files sit in the position
+  that broke: `auth/mod.rs`, `validator/mod.rs` and `range/mod.rs` all glue
+  markers to a module doc. Inserting the blank line into each, under the old
+  item rule, fails 5, 2 and 4 mentions; under the module rule all three answer 0
+  with the line and 0 without it. `validator` and `range` are untouched and
+  stay green either way.
+
+- **Both attachment rules are now written where the marker syntax is
+  documented**, in `exemption_reason` and in `exempted_spans`, in the same
+  words: `quote-check` attaches a marker to the FILE (every line is read, and a
+  marker anywhere suppresses a matching span anywhere), `doc-check` attaches it
+  to the ITEM (a marker exempts only the mentions in its own comment run), with
+  the module widening as the single exception. Nothing said this before, which
+  is why one gate could be satisfied and the other broken by the same line.
+
+## `http-semantics` — a blank line is what keeps four markers out of the module doc
+
+### Fixed
+
+- **`auth/mod.rs`'s four `gate-exempt:` markers sat inside the module doc's
+  comment block**, because a `//` line CONTINUES a `//!` block rather than
+  starting one. The module doc's block therefore held seventeen quotation marks,
+  the seventeenth being the lone one the third of them carries in a value whose
+  quoted-string never closes, and
+  `quote-check` pairs marks left to right across a whole block. It was correct
+  **only by position** — the lone mark is last, so the sixteen in front of it
+  still paired with each other. Adding a marker, moving one, or writing another
+  sentence of module doc past it would have changed that silently.
+
+  A blank line ends the block. The markers are their own now, the way
+  `websocket-proto/src/negotiation.rs` already keeps its own, and the note under
+  them is there because the gate cannot defend the line: `UNPAIRED` counts one
+  odd block in this file either way, so deleting the blank line is a change the
+  run would not fail. Found by the check added to `quote-check` in the same
+  branch.
+
+  Nothing else moves under `quote-check`, measured rather than assumed: before
+  and after, the file yields the same four markers, the same six production
+  candidates exempted by them, no exempted quotations either way, 80 admitted
+  and 4 uncited candidates, and 51 extracted spans with an identical digest.
+  Only which block is the odd one changes — the module doc at line 1 holding 17
+  marks becomes the marker block at line 225 holding 5.
+
+  `doc-check` was a different matter and is the subject of the entry above: the
+  same line took the `use` statement out of the module doc's item and its
+  markers out of the module doc's comment run, and red that gate five times. The
+  measurement recorded here was made against `quote-check` alone, which is
+  exactly the failure this branch exists to stop — a gate reporting green
+  because the wrong question was asked of it.
+
 ## `http-semantics` — the auth recovery invented a challenge out of a parameter's own data
 
 `challenges()` could hand a caller a challenge no origin server sent, built out
