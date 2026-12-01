@@ -707,7 +707,7 @@ mod corpus {
   /// write and each gate will read. The counts bracket every bound this crate
   /// states — `MAX_SUBPROTOCOL_OFFERS` (64), the 60 the round-trip fixture
   /// pins, the 171 that `MAX_SUBPROTOCOL_OFFER_BYTES` admits at the one-byte
-  /// floor — and the sizes bracket `http1_proto::MAX_HEAD_BYTES` (16384).
+  /// floor — and the sizes bracket `h1_proto::MAX_HEAD_BYTES` (16384).
   pub fn offer_sweep_cases(sink: &mut Sink) {
     const H1_FIELD: &str = "Sec-WebSocket-Protocol";
     const CONNECT_FIELD: &str = "sec-websocket-protocol";

@@ -1,12 +1,12 @@
 //! Opening handshakes (RFC 6455 §4).
 //!
-//! Over HTTP/1.1 this crate adds the WebSocket rules to one `http1-proto`
+//! Over HTTP/1.1 this crate adds the WebSocket rules to one `h1-proto`
 //! tunnel connection: [`h1::ClientHandshake`] emits the upgrade request and
 //! validates the response; [`h1::ServerHandshake`] classifies the request and
 //! emits the response or a rejection. Both are **stateful** — one instance
 //! serves one handshake and each call ADVANCES it — so feed the whole
 //! accumulated buffer from its unconsumed start, and every outcome that
-//! consumed a head says where the bytes behind it begin. `http1-proto`'s head
+//! consumed a head says where the bytes behind it begin. `h1-proto`'s head
 //! cap applies (16 KiB).
 //!
 //! Over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220) the HTTP stack owns the
@@ -77,7 +77,7 @@ pub(crate) fn accept_value(key: &[u8]) -> [u8; constants::SEC_WEBSOCKET_ACCEPT_L
 
 /// Bounded forward-only writer, used to render the RFC 7692 extension values
 /// the negotiation module writes. The handshake heads themselves are written by
-/// `http1-proto`'s encoder, which measures its own output.
+/// `h1-proto`'s encoder, which measures its own output.
 #[cfg(feature = "deflate")]
 pub(crate) struct WriteCursor<'a> {
   buf: &'a mut [u8],

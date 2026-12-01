@@ -132,7 +132,7 @@
 //! the knobs it is seconds:
 //!
 //! ```text
-//! XTASK_MIRI_BUDGET=5 cargo run -p xtask -- miri-test http3-proto \
+//! XTASK_MIRI_BUDGET=5 cargo run -p xtask -- miri-test h3-proto \
 //!   stream_store::tests::slab_store_dynamic_insert_lookup_remove
 //! ```
 //!
@@ -149,10 +149,10 @@
 //! ceiling:
 //!
 //! ```text
-//! XTASK_MIRI_CRATE_BUDGET=20 cargo run -p xtask -- miri-test http3-proto
+//! XTASK_MIRI_CRATE_BUDGET=20 cargo run -p xtask -- miri-test h3-proto
 //! ```
 //!
-//! `http3-proto`'s 420 tests total 83.3 s and its slowest is 8.7 s, so at a
+//! `h3-proto`'s 420 tests total 83.3 s and its slowest is 8.7 s, so at a
 //! 20 s crate ceiling the run is stopped partway through with every test that
 //! ran well under the 3600 s per-test budget — which is the whole point: the
 //! first rule sees nothing here and the second one stops the run.
@@ -194,10 +194,10 @@ type Error = Box<dyn std::error::Error>;
 ///      1028.1s  grammar::tests::a_joined_refusal_leaves_the_cursor_where_no_member_opens
 ///       525.7s  date::tests::the_rule_answers_its_own_sentence_for_every_candidate_date
 ///         4.3s  range::tests::two_message_subtypes_are_seven_bit_only
-/// http1-proto    — 508 tests timed, 784.3s in total, 1 ignored
+/// h1-proto    — 508 tests timed, 784.3s in total, 1 ignored
 ///       126.5s  the_outbound_corpus_keeps_its_vectors
 ///       117.3s  head::scan::heap_tests::head_cap_enforced_with_414_vs_431_distinction
-/// http3-proto    — 420 tests timed, 83.3s in total, 2 ignored
+/// h3-proto    — 420 tests timed, 83.3s in total, 2 ignored
 ///         8.7s  stream_store::tests::slab_store_dynamic_insert_lookup_remove
 /// websocket-proto — 304 tests timed, 1551.8s in total, 1 ignored
 ///       559.4s  connection::send::deflate_tests::worst_case_len_bounds_actual_output
@@ -237,7 +237,7 @@ type Error = Box<dyn std::error::Error>;
 /// - **Above the floor by enough that the runner cannot move it.** The
 ///   measurement is not on the machine the gate runs on: CI is a shared
 ///   GitHub `ubuntu-latest` x86_64 runner. The one calibration available says
-///   the two are close — `http3-proto` is 83 s here and was reported at
+///   the two are close — `h3-proto` is 83 s here and was reported at
 ///   2.6 min there — but "close" measured once is not a budget, and a gate
 ///   that fails on which runner it drew is a gate that gets switched off.
 /// - **Below the harm by enough to matter.** The step this was opened over
@@ -283,7 +283,7 @@ const BUDGET_ENV: &str = "XTASK_MIRI_BUDGET";
 ///
 /// Measured today, with each crate run alone (see [`BUDGET`] for the full
 /// census): `http-semantics` 1597.6 s, `websocket-proto` 1551.8 s,
-/// `http1-proto` 784.3 s, `http3-proto` 83.3 s. **4017 s in total, which is
+/// `h1-proto` 784.3 s, `h3-proto` 83.3 s. **4017 s in total, which is
 /// 18.6% of the job's limit and 25.1% of the 16000 s these four ceilings
 /// allow.** The slowest crate has 2.50 times its own total to grow into, less
 /// headroom than [`BUDGET`]'s 3.50 and necessarily so: a total is already the

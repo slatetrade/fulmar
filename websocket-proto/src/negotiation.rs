@@ -53,7 +53,7 @@ pub const MAX_SUBPROTOCOL_LEN: usize = 64;
 ///   our_own_server` is a committed regression fixture asserting that sixty
 ///   offers reach this crate's own server, so any bound under it would refuse a
 ///   configuration the crate already promises.
-/// - It is `http1_proto::MAX_HEADERS`: a head cannot carry more than 64 field
+/// - It is `h1_proto::MAX_HEADERS`: a head cannot carry more than 64 field
 ///   LINES at all, so 64 offers is already at the shape limit of the transport
 ///   the h1 side reads.
 /// - RFC 6455 §4.1 item 10 makes the list a preference order the client's
@@ -79,7 +79,7 @@ pub const MAX_SUBPROTOCOL_OFFERS: usize = 64;
 ///
 /// # Why 16384, and why it is not a new number
 ///
-/// It is `http1_proto::MAX_HEAD_BYTES`, the cap the h1 head scanner already
+/// It is `h1_proto::MAX_HEAD_BYTES`, the cap the h1 head scanner already
 /// applies to the WHOLE head. So on h1 this refuses nothing that could have
 /// arrived: a field value cannot outgrow the head that carries it. What it does
 /// is give extended CONNECT the ceiling h1 has always had, on a transport where
@@ -98,7 +98,7 @@ pub const MAX_SUBPROTOCOL_OFFERS: usize = 64;
 /// which is 512 and answers a different question: that one is the h1 CLIENT's
 /// inline storage for the value it WRITES, so it is far smaller than what either
 /// server will READ. Emit ⊆ accept, in both directions and on both transports.
-pub const MAX_SUBPROTOCOL_LIST_BYTES: usize = http1_proto::MAX_HEAD_BYTES;
+pub const MAX_SUBPROTOCOL_LIST_BYTES: usize = h1_proto::MAX_HEAD_BYTES;
 
 /// Inline subprotocol storage (token bytes + length). Tokens are ASCII by
 /// the RFC 9110 grammar, so the stored bytes are always valid UTF-8.
@@ -522,7 +522,7 @@ fn parse_param(param: &[u8]) -> Result<(&[u8], ExtensionValue<'_>), Malformed> {
 ///   value be NEGOTIATED rather than failed.
 ///
 /// The walker stays correct for what it is for — the HTTP fields RFC 9110
-/// §5.6.6 governs, which is what `http1-proto` parses. `Sec-WebSocket-Extensions`
+/// §5.6.6 governs, which is what `h1-proto` parses. `Sec-WebSocket-Extensions`
 /// is not one of them.
 ///
 /// # Lines, not one value
@@ -679,7 +679,7 @@ mod deflate {
   /// # What it does NOT bound
   ///
   /// A value a PEER sends. That one is bounded by the transport's own head cap
-  /// ([`http1_proto::MAX_HEAD_BYTES`] on h1) and read in place, never copied
+  /// ([`h1_proto::MAX_HEAD_BYTES`] on h1) and read in place, never copied
   /// into a buffer of this size.
   pub const MAX_EXTENSION_VALUE_BYTES: usize = 160;
 
@@ -2208,9 +2208,9 @@ mod tests {
     // whole of a 16 KiB h1 head's remaining bytes in front of them, which is
     // what maximises the prefix each re-walk pays for. It conforms, and it is
     // the most work any accepted value can cost.
-    let filler = "f".repeat(http1_proto::MAX_HEAD_BYTES - at_cap.len() - 512);
+    let filler = "f".repeat(h1_proto::MAX_HEAD_BYTES - at_cap.len() - 512);
     let worst = format!("{filler}, {at_cap}");
-    assert!(worst.len() < http1_proto::MAX_HEAD_BYTES);
+    assert!(worst.len() < h1_proto::MAX_HEAD_BYTES);
     assert!(
       !subprotocol_list_conforms([worst.as_bytes()]),
       "one filler element plus the cap is one past the cap"
@@ -2258,7 +2258,7 @@ mod tests {
     // On h1 the ceiling refuses nothing that could have arrived — a field value
     // cannot outgrow the head that carries it — so it is the extended-CONNECT
     // path, handed an already-decoded slice, that it actually bounds.
-    assert_eq!(MAX_SUBPROTOCOL_LIST_BYTES, http1_proto::MAX_HEAD_BYTES);
+    assert_eq!(MAX_SUBPROTOCOL_LIST_BYTES, h1_proto::MAX_HEAD_BYTES);
   }
 
   // RFC 6455 grants a subprotocol identifier no case-insensitive comparison, and

@@ -18,14 +18,14 @@
 //!
 //! Three plain tests at the end reach one step further again, across the crate
 //! boundary rather than around this crate's own encoders: a request read as
-//! ordinary HTTP on an `http1-proto` `General` connection, answered here after
+//! ordinary HTTP on an `h1-proto` `General` connection, answered here after
 //! the mode transition. Neither crate can state that claim alone, because the
 //! claim IS the seam — a fact one side stops carrying across it fails nowhere
 //! else.
 
 #![cfg(feature = "std")]
 
-use http1_proto::{
+use h1_proto::{
   BodyPlan, Client, Connection, General, HeadView, Item, Server, StartLine, TransitionRefused,
 };
 use proptest::{prelude::*, test_runner::TestCaseError};
@@ -753,7 +753,7 @@ fn the_offer_count_bound_is_symmetric_on_both_transports() {
 ///
 /// Regression, and the arithmetic is the whole of it: emitting the offers as one
 /// field LINE each puts sixty-five lines in the head for sixty offers, and
-/// `http1-proto` — the head scanner behind `ServerHandshake` and behind both
+/// `h1-proto` — the head scanner behind `ServerHandshake` and behind both
 /// drivers — refuses a head past `MAX_HEADERS = 64`, so the configuration fails
 /// on every path. RFC 6455 §4.1 item 10 spells the offer as "one or more
 /// comma-separated subprotocol", and that is what goes out: one field line, so
@@ -889,7 +889,7 @@ fn answer_one_upgrade(request: &[u8], out: &mut [u8]) -> usize {
 /// request is arriving reads it as ordinary HTTP, and only then switches.
 ///
 /// A unit test on either crate cannot show this — the claim is about the seam
-/// between them. `http1-proto` carries the request across the mode edge and
+/// between them. `h1-proto` carries the request across the mode edge and
 /// `websocket-proto` validates the head the General pump produced, so a fact
 /// either side stopped carrying fails here.
 #[test]

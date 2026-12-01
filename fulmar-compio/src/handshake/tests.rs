@@ -133,7 +133,7 @@ Sec-WebSocket-Version: 8\r\n\r\n";
 /// processing the client's handshake and return an HTTP response with an
 /// appropriate error code (such as 400 Bad Request)" — and the fault here is
 /// HTTP's (whitespace before the field colon, RFC 9112 §5.1), read by
-/// http1-proto rather than by this layer. The connection is left reject-only
+/// h1-proto rather than by this layer. The connection is left reject-only
 /// precisely so the answer is still writable.
 #[compio::test]
 async fn a_malformed_request_is_answered_with_400_rather_than_a_close() {
@@ -417,7 +417,7 @@ async fn rejected_status_surfaces_as_rejected() {
 ///
 /// Regression: websocket-proto emitted one `Sec-WebSocket-Protocol` field LINE
 /// per offer, so sixty of them made a sixty-five-line head — one past the
-/// `MAX_HEADERS = 64` that http1-proto's scanner, which is what this driver's
+/// `MAX_HEADERS = 64` that h1-proto's scanner, which is what this driver's
 /// server side reads with, refuses. The client wrote the request happily and
 /// the failure landed on the peer.
 #[compio::test]

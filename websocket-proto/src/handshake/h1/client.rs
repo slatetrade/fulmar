@@ -1,8 +1,8 @@
 //! Client side of the h1 opening handshake (RFC 6455 §4.1, §4.2.2 client
-//! validation), driven by one `http1-proto` tunnel connection.
+//! validation), driven by one `h1-proto` tunnel connection.
 //!
 //! The split between the two crates is the split between the two
-//! specifications: `http1-proto` owns HTTP — the request head it writes, RFC
+//! specifications: `h1-proto` owns HTTP — the request head it writes, RFC
 //! 9112 §3.2's `Host` rules, RFC 9110 §7.8's upgrade offer and the 101 that
 //! answers it, and RFC 9110 §15.2's classification of everything else the
 //! server may say — and this module owns what RFC 6455 adds on top: the
@@ -42,10 +42,10 @@ use crate::{
   negotiation::{Negotiated, NegotiationError},
 };
 use derive_more::{Display, IsVariant, TryUnwrap};
+use h1_proto::{Client, ClientTunnelOutcome, Connection, Headers, Target, Tunnel};
 use http_semantics::grammar::{
   is_token, is_valid_authority, is_valid_path_and_query, token_list_contains,
 };
-use http1_proto::{Client, ClientTunnelOutcome, Connection, Headers, Target, Tunnel};
 use rand_core::Rng as RngCore;
 
 /// The most the comma-joined `Sec-WebSocket-Protocol` request value may measure,
@@ -57,7 +57,7 @@ use rand_core::Rng as RngCore;
 ///
 /// The offers must reach the peer as ONE field line (RFC 9110 §5.3 makes the
 /// repeated spelling the same field, but a head has a finite number of lines —
-/// `http1-proto`'s own server caps a head at 64 of them), and a no-alloc
+/// `h1-proto`'s own server caps a head at 64 of them), and a no-alloc
 /// handshake can only join them into storage fixed at construction. So the
 /// question is what that storage should measure:
 ///
@@ -68,7 +68,7 @@ use rand_core::Rng as RngCore;
 ///   `syncpoint.timeline` (18 bytes) — so at lengths like that the value holds
 ///   25 offers, and 171 at the one-byte floor.
 /// - `Sec-WebSocket-Protocol: ` and CRLF put the widest line at 538 bytes,
-///   about 3% of the 16 KiB head an `http1-proto` peer reads, so the joined
+///   about 3% of the 16 KiB head an `h1-proto` peer reads, so the joined
 ///   field can never be why a head is refused.
 /// - It keeps `ClientHandshake` under a kilobyte (760 bytes) on the bare
 ///   `no_std` tier, where it may sit on a task stack.
@@ -180,7 +180,7 @@ pub enum ClientHandshakeError {
   /// of RFC 9110 §7.8's switch, a peer that closed before answering, or a call
   /// this connection's phase does not allow.
   #[error(transparent)]
-  Http(http1_proto::Error),
+  Http(h1_proto::Error),
 
   /// The 101 named a protocol other than `websocket` in its `Upgrade` field,
   /// or the answer was not the switch this handshake asked for.
@@ -229,12 +229,12 @@ pub enum ClientHandshakeError {
 /// into the caller's buffer, so nothing precedes the message that did not fit.
 ///
 /// [`BufferTooSmall`]: ClientHandshakeError::BufferTooSmall
-fn from_h1(error: http1_proto::Error) -> ClientHandshakeError {
+fn from_h1(error: h1_proto::Error) -> ClientHandshakeError {
   match error {
-    http1_proto::Error::BufferTooSmall { need, have } => {
+    h1_proto::Error::BufferTooSmall { need, have } => {
       ClientHandshakeError::BufferTooSmall(BufferTooSmallDetail::new(need, have))
     }
-    // `http1_proto::Error` is `#[non_exhaustive]`: a fault this layer has no
+    // `h1_proto::Error` is `#[non_exhaustive]`: a fault this layer has no
     // WebSocket meaning for is the tunnel's to describe, and it is forwarded
     // rather than flattened into a guess.
     other => ClientHandshakeError::Http(other),
@@ -298,9 +298,9 @@ impl<'a> ClientOptions<'a> {
   /// this one**: nothing here is bounded — a large head violates nothing, and
   /// refusing to write one a lenient peer would accept is a rule no RFC has —
   /// but a `websocket-proto` server reads the request under
-  /// [`http1_proto::MAX_HEADERS`] (64 field lines, of which the managed
+  /// [`h1_proto::MAX_HEADERS`] (64 field lines, of which the managed
   /// handshake spends five, or seven when subprotocols and an extension are
-  /// offered) and [`http1_proto::MAX_HEAD_BYTES`] (16 KiB), so past either the
+  /// offered) and [`h1_proto::MAX_HEAD_BYTES`] (16 KiB), so past either the
   /// answer is that peer's refusal rather than the switch.
   #[must_use]
   pub fn with_extra_headers(mut self, extra_headers: impl Into<ExtraHeaders<'a, 'a>>) -> Self {
@@ -398,7 +398,7 @@ impl ClientComplete {
 }
 
 /// The client side of the h1 opening handshake (RFC 6455 §4.1), driving one
-/// `http1-proto` tunnel connection. Construct, write the request with
+/// `h1-proto` tunnel connection. Construct, write the request with
 /// [`encode_request`], then feed the accumulating response buffer to
 /// [`handle`] until it completes.
 ///
@@ -441,7 +441,7 @@ impl<'a> ClientHandshake<'a> {
   ///
   /// Validates `options` exactly as [`new`](Self::new) does: same path, no
   /// divergence. It performs NO check on `connection` itself. None is
-  /// possible from here — `TunnelPhase` is crate-private to `http1-proto`, so
+  /// possible from here — `TunnelPhase` is crate-private to `h1-proto`, so
   /// this crate cannot read whether a handshake is already outstanding on the
   /// connection it was handed — and none is needed: a connection that already
   /// carries a handshake, or whose read side has ended, is refused by
@@ -449,7 +449,7 @@ impl<'a> ClientHandshake<'a> {
   /// The misuse surfaces where the bytes would have been written, which is
   /// where the caller can act on it.
   ///
-  /// [`Connection::into_tunnel`]: http1_proto::Connection::into_tunnel
+  /// [`Connection::into_tunnel`]: h1_proto::Connection::into_tunnel
   pub fn with_connection<R: RngCore>(
     options: ClientOptions<'a>,
     rng: &mut R,
@@ -492,7 +492,7 @@ impl<'a> ClientHandshake<'a> {
     // of the section can begin. §4.1 item 10 makes the offers "one or more
     // comma-separated subprotocol", and one field line is what fits a head: a
     // line per offer is the same field to RFC 9110 §5.3, but a peer counts
-    // lines — http1-proto's own server refuses a head past 64 of them, so 60
+    // lines — h1-proto's own server refuses a head past 64 of them, so 60
     // one-byte offers used to make a request this crate's own server rejected.
     // A list too long for the buffer is refused HERE, naming the limit,
     // rather than encoded for the peer to fail on.
@@ -653,7 +653,7 @@ impl<'a> ClientHandshake<'a> {
     // behind it cannot disagree about occurrences or presence.
     let fields = ResponseFields::new(head);
 
-    // §4.1 step 2: an `Upgrade` field "equal to 'websocket'". http1-proto
+    // §4.1 step 2: an `Upgrade` field "equal to 'websocket'". h1-proto
     // proved BOTH halves of RFC 9110 §7.8 are present and that the field names
     // some protocol; WHICH protocol was offered is known only here, so §7.8
     // delegates the match upward. RFC 9110 §5.3: repeated field lines are one
@@ -758,14 +758,14 @@ impl<'a> ClientHandshake<'a> {
 }
 
 /// The upgrade request's field section (RFC 6455 §4.1), supplied to
-/// `http1-proto`'s encoder.
+/// `h1-proto`'s encoder.
 ///
 /// Every value is a slice fixed before the walk begins, so the three walks the
 /// encoder makes — the framing reduction, the measuring pass, the writing pass
 /// — see byte-for-byte the same section, which is the [`Headers`] contract.
 struct RequestHeaders<'a> {
   /// The authority for RFC 9112 §3.2's `Host`, which every HTTP/1.1 request
-  /// owes and http1-proto refuses to write a request without.
+  /// owes and h1-proto refuses to write a request without.
   host: &'a str,
   /// The base64 `Sec-WebSocket-Key` value.
   key: &'a [u8],
@@ -778,10 +778,10 @@ struct RequestHeaders<'a> {
 }
 
 impl Headers for RequestHeaders<'_> {
-  fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), http1_proto::Error> {
+  fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), h1_proto::Error> {
     f("Host", self.host.as_bytes());
     // RFC 9110 §7.8 requires both halves of the offer — the `Upgrade` field and
-    // the connection option beside it — and http1-proto will not open an
+    // the connection option beside it — and h1-proto will not open an
     // upgrade without them.
     f("Upgrade", b"websocket");
     f("Connection", b"Upgrade");
@@ -812,7 +812,7 @@ impl Headers for RequestHeaders<'_> {
 mod tests {
   use super::*;
   use crate::handshake::accept_value;
-  use http1_proto::General;
+  use h1_proto::General;
 
   /// Deterministic Rng: fills with 0,1,2,3,…
   struct CountingRng(u8);
@@ -1083,7 +1083,7 @@ mod tests {
     assert_eq!(refusal_status(b"HTTP/1.1 404 Not Found\r\n\r\n"), 404);
 
     // Regression: status-code = 3DIGIT — spellings that PARSE to 101 but are
-    // not three digits are malformed heads, which is http1-proto's verdict.
+    // not three digits are malformed heads, which is h1-proto's verdict.
     for bad in ["0101", "+101", "1 01", "10"] {
       let resp = format!("HTTP/1.1 {bad} Switching Protocols\r\n\r\n");
       assert!(
@@ -1428,7 +1428,7 @@ mod tests {
   /// of them.
   #[test]
   fn a_refusal_hands_its_head_back_for_http_procedures() {
-    use http1_proto::{BodyPlan, General, Item, StartLine};
+    use h1_proto::{BodyPlan, General, Item, StartLine};
 
     let challenge = "Basic realm=\"chat\", charset=\"UTF-8\"";
     let head = format!(
@@ -1485,7 +1485,7 @@ mod tests {
     );
   }
 
-  /// The accepted behaviour change: the status line's version is http1-proto's
+  /// The accepted behaviour change: the status line's version is h1-proto's
   /// to read (RFC 9110 §6.2), so an HTTP/1.0 refusal is answered rather than
   /// refused as a malformed head.
   #[test]
@@ -1649,7 +1649,7 @@ mod tests {
   /// local, documented byte limit instead.
   ///
   /// Regression: a line per offer made sixty one-byte offers a sixty-five-line
-  /// head, and `http1-proto`'s own server — the one behind `ServerHandshake` and
+  /// head, and `h1-proto`'s own server — the one behind `ServerHandshake` and
   /// both drivers — refuses a head past `MAX_HEADERS = 64`, so the failure
   /// surfaced as the PEER's. The offers join into
   /// `MAX_SUBPROTOCOL_OFFER_BYTES` instead, one past it is refused here by name,

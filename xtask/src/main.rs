@@ -236,7 +236,7 @@ the only knobs, and the only direction they turn is stricter.
 
 fn qpack_codegen(check: bool) -> Result<(), Box<dyn std::error::Error>> {
   let root = workspace_root()?;
-  let qpack_dir = root.join("http3-proto/src/qpack");
+  let qpack_dir = root.join("h3-proto/src/qpack");
 
   let huffman_dir = qpack_dir.join("huffman");
   let static_table_dir = qpack_dir.join("static_table");
@@ -248,7 +248,7 @@ fn qpack_codegen(check: bool) -> Result<(), Box<dyn std::error::Error>> {
   write_generated(&huffman_dir.join("generated.rs"), &huffman, check)?;
   write_generated(&static_table_dir.join("generated.rs"), &static_table, check)?;
   write_generated(
-    &root.join("http3-proto/benches/generated_static_lookup.rs"),
+    &root.join("h3-proto/benches/generated_static_lookup.rs"),
     &bench_lookup,
     check,
   )?;

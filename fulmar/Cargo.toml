@@ -1,0 +1,96 @@
+[package]
+name = "fulmar"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91.0"
+description = "Sans-I/O HTTP & WebSocket protocol cores plus pluggable async drivers, behind one umbrella crate."
+repository = "https://github.com/slatetrade/fulmar"
+documentation = "https://docs.rs/fulmar"
+license = "MIT OR Apache-2.0"
+keywords = ["websocket", "http", "sans-io", "no-std", "async"]
+categories = ["network-programming", "asynchronous", "no-std", "web-programming::websocket"]
+
+[dependencies]
+http-semantics = { workspace = true, optional = true }
+h1-proto = { workspace = true, optional = true }
+h2-proto = { workspace = true, optional = true }
+h3-proto = { workspace = true, optional = true }
+websocket-proto = { workspace = true, optional = true }
+fulmar-trace = { workspace = true, optional = true }
+fulmar-h1 = { workspace = true, optional = true }
+fulmar-h2 = { workspace = true, optional = true }
+fulmar-h3 = { workspace = true, optional = true }
+fulmar-reactor = { workspace = true, optional = true }
+fulmar-compio = { workspace = true, optional = true }
+
+[features]
+default = ["std", "websocket", "trace", "tokio"]
+
+# Capability tiers, forwarded weakly to whichever protocol cores are enabled.
+# `std`, `alloc`, and `no-atomic` mirror the cores' own tier flags so callers
+# use one vocabulary across the whole family.
+std = [
+  "http-semantics?/std",
+  "h1-proto?/std",
+  "h2-proto?/std",
+  "h3-proto?/std",
+  "websocket-proto?/std",
+]
+alloc = [
+  "http-semantics?/alloc",
+  "h1-proto?/alloc",
+  "h2-proto?/alloc",
+  "h3-proto?/alloc",
+  "websocket-proto?/alloc",
+]
+no-atomic = [
+  "http-semantics?/no-atomic",
+  "h1-proto?/no-atomic",
+  "h2-proto?/no-atomic",
+  "h3-proto?/no-atomic",
+  "websocket-proto?/no-atomic",
+]
+
+# Sans-I/O protocol cores (all `no_std`-capable and panic-free).
+http-semantics = ["dep:http-semantics"]
+h1-proto = ["dep:h1-proto", "http-semantics"]
+h2-proto = ["dep:h2-proto", "http-semantics"]
+h3-proto = ["dep:h3-proto"]
+websocket = ["dep:websocket-proto", "h1-proto"]
+
+# Zero-cost tracing shim (`no_std`-capable).
+trace = ["dep:fulmar-trace"]
+
+# Async HTTP and WebSocket drivers (require `std`).
+h1 = ["dep:fulmar-h1", "h1-proto", "trace", "std"]
+h2 = ["dep:fulmar-h2", "h2-proto", "trace", "std"]
+h3 = ["dep:fulmar-h3", "h3-proto", "trace", "std"]
+reactor = ["dep:fulmar-reactor", "websocket", "trace", "std"]
+tokio = ["reactor", "fulmar-reactor/tokio"]
+smol = ["reactor", "fulmar-reactor/smol"]
+compio = ["dep:fulmar-compio", "websocket", "trace", "std"]
+
+# Cross-cutting capabilities forwarded weakly to whichever cores and drivers
+# are enabled.
+tls = ["fulmar-reactor?/tls", "fulmar-compio?/tls"]
+deflate = [
+  "websocket-proto?/deflate",
+  "fulmar-reactor?/deflate",
+  "fulmar-compio?/deflate",
+]
+tracing = [
+  "fulmar-trace?/tracing",
+  "fulmar-h1?/tracing",
+  "fulmar-h2?/tracing",
+  "fulmar-h3?/tracing",
+  "fulmar-reactor?/tracing",
+  "fulmar-compio?/tracing",
+]
+assert-contracts = ["websocket-proto?/assert-contracts"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

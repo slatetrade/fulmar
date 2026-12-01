@@ -44,10 +44,10 @@
 //! that reads as coverage is the defect, and a gap with its reason beside it is
 //! not.
 //!
-//! # Why the proof lives here rather than in `http1-proto`'s copy
+//! # Why the proof lives here rather than in `h1-proto`'s copy
 //!
 //! NOT because a shim cannot reach across a crate boundary. It can, and it did.
-//! While these three shims still sat in `http1-proto/tests/no_panic.rs` — after
+//! While these three shims still sat in `h1-proto/tests/no_panic.rs` — after
 //! `grammar` and `media` had already moved into this crate — a reachable `v[0]`
 //! injected into `media::parse_qvalue` failed that crate's release + fat-LTO
 //! link with `no-panic` naming `shim_parse_qvalue` AND `shim_weight_for`, and
@@ -66,7 +66,7 @@
 //! read.
 //!
 //! **`media::parse_qvalue` goes back to `pub(crate)`.** A crate boundary admits
-//! no visibility narrower than `pub`, so serving `http1-proto`'s test meant
+//! no visibility narrower than `pub`, so serving `h1-proto`'s test meant
 //! publishing a bare `qvalue` reader in this crate's API permanently, for no
 //! caller — the derivation callers want is `weight_for`. The shim reaches it
 //! through the feature-gated, doc-hidden `__no_panic_internals` forwarder
@@ -74,10 +74,10 @@
 //!
 //! **This crate's own `panic-free` claim gets a proof of its own.** Its
 //! `Cargo.toml` description and its README both say `panic-free`; every sibling
-//! that says so — `websocket-proto`, `http1-proto`, `http3-proto` — carries its
+//! that says so — `websocket-proto`, `h1-proto`, `h3-proto` — carries its
 //! own `tests/no_panic.rs`, and until this file existed `http-semantics` was
 //! the one making the claim with no link proof of its own. It was not
-//! unproven: `http1-proto`'s step did red on a regression in this crate's
+//! unproven: `h1-proto`'s step did red on a regression in this crate's
 //! code, which is the measurement above. It was proved CONTINGENTLY — the
 //! coverage belonged to another crate's test file and lasted exactly as long as
 //! that file chose to carry these three shims. Deleting them there would have

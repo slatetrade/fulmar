@@ -24,10 +24,10 @@ std = [
   "bytes/std",
   "rand?/std",
   "rand?/thread_rng",
-  "http1-proto/std",
+  "h1-proto/std",
   "http-semantics/std",
 ]
-alloc = ["dep:smol_str", "dep:bytes", "http1-proto/alloc", "http-semantics/alloc"]
+alloc = ["dep:smol_str", "dep:bytes", "h1-proto/alloc", "http-semantics/alloc"]
 deflate = ["alloc", "dep:miniz_oxide"]
 # `no-atomic`: the heap tier for cores WITHOUT native atomic CAS (Cortex-M0+ /
 # thumbv6m / RP2040). Same Message/Negotiated owned storage as `alloc`, but the
@@ -41,7 +41,7 @@ no-atomic = [
   "dep:portable-atomic",
   "dep:portable-atomic-util",
   "portable-atomic/critical-section",
-  "http1-proto/no-atomic",
+  "h1-proto/no-atomic",
   "http-semantics/no-atomic",
 ]
 # Turn CALLER-CONTRACT violations into panics instead of returned errors: a
@@ -82,7 +82,7 @@ thiserror.workspace = true
 derive_more.workspace = true
 rand_core.workspace = true
 sha1.workspace = true
-http1-proto = { workspace = true }
+h1-proto = { workspace = true }
 http-semantics.workspace = true
 smol_str = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }

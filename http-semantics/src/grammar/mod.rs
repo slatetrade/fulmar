@@ -519,7 +519,7 @@ pub enum ListShape {
 /// A list whose element grammar DOES admit a quoted-string cannot come through
 /// here, on the condition [`list_elements`] states for a recipient consumer it
 /// cannot delimit: it has to delimit its own elements and answer RFC 9110
-/// §5.6.1.1 over them. This crate's [`Expectations`] and `http1-proto`'s
+/// §5.6.1.1 over them. This crate's [`Expectations`] and `h1-proto`'s
 /// `CodingList` are the two — both carry §5.6.6 `parameters` — and each answers
 /// from its own accumulator, where a value that ends inside an open string has
 /// no boundary to call empty and is reported as the grammar fault it is

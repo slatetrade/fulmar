@@ -5,7 +5,7 @@
 //! RFC 2046's and the two fields inside it are RFC 9110's. This module writes
 //! the framing and nothing else: [`encode_part_header`] writes one part's
 //! delimiter and header block, the caller writes that part's content behind it,
-//! and [`encode_final_boundary`] closes the body. That is `http1-proto`'s
+//! and [`encode_final_boundary`] closes the body. That is `h1-proto`'s
 //! chunked encoder's shape, for its reason — the content is the caller's, and
 //! no buffer this crate could take is large enough to hold it.
 //!
@@ -1804,8 +1804,8 @@ impl<'a> ByteRangesReader<'a> {
   // inside the sequence of its parts, and lets `while let Some(Ok(part))` treat a
   // body that was cut off mid-part exactly like one that reached its
   // close-delimiter. The two are the distinction this signature exists to keep.
-  // `http1-proto`'s `Item` pump carries the same allow for the same shape of
-  // reason; `http3-proto`'s `Frames::next` carries it for a different one that
+  // `h1-proto`'s `Item` pump carries the same allow for the same shape of
+  // reason; `h3-proto`'s `Frames::next` carries it for a different one that
   // does NOT apply here, since a `Part` borrows the body rather than the reader.
   #[allow(clippy::should_implement_trait)]
   pub fn next(&mut self) -> Result<Option<Part<'a>>, RangeError> {

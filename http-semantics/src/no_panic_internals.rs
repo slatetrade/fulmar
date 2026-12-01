@@ -14,7 +14,7 @@
 //! can inline into it.
 //!
 //! The forwarder is what lets `media::parse_qvalue` stay `pub(crate)`. While the
-//! shim lived in `http1-proto`'s test the function had to be `pub` — a crate
+//! shim lived in `h1-proto`'s test the function had to be `pub` — a crate
 //! boundary admits no narrower visibility — so a reader of this crate's public
 //! API met a `qvalue` reader that exists to serve another crate's test. The two
 //! authentication leaves are `pub(crate)` for the same reason and no other:

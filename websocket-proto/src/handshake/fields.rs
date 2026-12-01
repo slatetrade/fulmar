@@ -38,7 +38,7 @@
 //! A regression test at the bottom of this file fails if any handshake module
 //! reads a field for itself again.
 
-use http1_proto::HeadView;
+use h1_proto::HeadView;
 
 /// `Upgrade` (RFC 9110 §7.8).
 const UPGRADE: &str = "upgrade";
@@ -56,14 +56,14 @@ const VERSION: &str = "sec-websocket-version";
 const PROTOCOL: &str = "sec-websocket-protocol";
 /// `Sec-WebSocket-Extensions` (RFC 6455 §9.1).
 const EXTENSIONS: &str = "sec-websocket-extensions";
-/// `Connection` (RFC 9110 §7.6.1). Read only where `http1-proto` has not
+/// `Connection` (RFC 9110 §7.6.1). Read only where `h1-proto` has not
 /// already proven §7.8's upgrade pairing for itself — a head the CALLER read
 /// and handed to the server handshake — and written by the handshake machines
 /// either way, so it belongs to the managed set below.
 const CONNECTION: &str = "connection";
 /// `Expect` (RFC 9110 §10.1.1). Read for the same reason `Connection` is, and
 /// nowhere else: the outstanding `100 (Continue)` a tunnel connection reports
-/// is `http1-proto`'s own reading of this field.
+/// is `h1-proto`'s own reading of this field.
 const EXPECT: &str = "expect";
 
 /// The field names the handshake machines write themselves, so a caller's
@@ -232,7 +232,7 @@ impl<V, L: Iterator<Item = V> + Clone> IntoIterator for FieldValue<L> {
   }
 }
 
-/// One of the two source walks: an `http1-proto` head, by field name.
+/// One of the two source walks: an `h1-proto` head, by field name.
 ///
 /// `head` by value because [`HeadView`] is `Copy` and the iterator it yields
 /// borrows the BUFFER rather than the view, so the returned value outlives this
@@ -300,7 +300,7 @@ pub(crate) struct RequestFields<'a> {
 }
 
 impl<'a> RequestFields<'a> {
-  /// Wraps the head `http1-proto` just validated.
+  /// Wraps the head `h1-proto` just validated.
   pub(crate) const fn new(head: HeadView<'a>) -> Self {
     Self { head }
   }
@@ -332,7 +332,7 @@ impl<'a> RequestFields<'a> {
   }
 
   /// `Host` — RFC 9112 §3.2's singleton, already held to "exactly one line
-  /// whose value is an authority or empty" by `http1-proto`'s own validator.
+  /// whose value is an authority or empty" by `h1-proto`'s own validator.
   pub(crate) fn host(self) -> FieldValue<impl Iterator<Item = &'a [u8]> + Clone> {
     h1(self.head, HOST)
   }
@@ -394,7 +394,7 @@ pub(crate) struct ResponseFields<'a> {
 }
 
 impl<'a> ResponseFields<'a> {
-  /// Wraps the head `http1-proto` just validated.
+  /// Wraps the head `h1-proto` just validated.
   pub(crate) const fn new(head: HeadView<'a>) -> Self {
     Self { head }
   }
@@ -650,7 +650,7 @@ Origin: \r\n\
   ];
 
   fn with_h1_fields(f: impl FnOnce(RequestFields<'_>)) {
-    use http1_proto::{Connection, General, Item, Server};
+    use h1_proto::{Connection, General, Item, Server};
     let mut connection = Connection::<Server, General>::new();
     let mut items = connection.handle(HEAD);
     let Some(Item::Head { view, .. }) = items.next().unwrap() else {
@@ -724,7 +724,7 @@ Origin: https://evil.example\r\n\
   /// accessors exist to refuse rather than hide.
   #[test]
   fn the_escape_hatch_does_not_answer_a_resolved_field() {
-    use http1_proto::{Connection, General, Item, Server};
+    use h1_proto::{Connection, General, Item, Server};
     let mut connection = Connection::<Server, General>::new();
     let mut items = connection.handle(TWO_ORIGINS);
     let Some(Item::Head { view, .. }) = items.next().unwrap() else {

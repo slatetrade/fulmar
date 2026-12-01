@@ -1,0 +1,654 @@
+//! Link-time panic-freedom verification for the crate's core hot paths.
+//!
+//! The crate's panic-freedom is a *production* guarantee enforced statically by
+//! the clippy lint wall (`unwrap_used`, `indexing_slicing`,
+//! `arithmetic_side_effects`, …) in `lib.rs`. That wall is necessary but not
+//! sufficient: a lint-clean expression can still lower to a panicking branch
+//! (slice bounds the optimizer cannot prove away, `core` intrinsics). This test
+//! adds the *sufficient* half — it wraps the crate's hot **leaf** primitives
+//! in [`no_panic::no_panic`] shims and a `#[test]` that calls each, so that
+//! building the test binary in **release** forces the linker to materialize
+//! their code. If a shim contains a reachable panic, the link fails with a
+//! `no-panic` error naming the symbol.
+//!
+//! Coverage: `find_head_end`, `parse_status_line`, `parse_chunk_size`,
+//! `head_digest` and the inbound body budget's four leaves — `overruns`,
+//! `charge`, `widen` and `headroom` — are each link-checked via `#[no_panic]`
+//! shims: the head-terminator scan, the §4 status-line codec, the `1*HEXDIG`
+//! reader whose checked accumulation is the framing path's one arithmetic
+//! overflow risk, the FNV-1a head fold, whose XOR and wrapping multiply run
+//! once per byte of a block up to `MAX_HEAD_BYTES` long, and the four pure
+//! functions that carry the whole of the body bound's arithmetic — `charge` in
+//! particular runs once per payload item the crate hands over.
+//!
+//! Three shims are NOT here any more: the RFC 9110 §5.6.6 parameterised-list
+//! walk, the §12.4.2 `qvalue` reader and the §12.5.1 weight selection went to
+//! `http-semantics/tests/no_panic.rs` with the `grammar` and `media` code they
+//! prove, under that crate's own must-fail lie control. Nothing was weakened by
+//! the move, and the reason is worth being exact about, because it is NOT that
+//! a cross-crate shim proves nothing: from this file, with fat LTO, a panic
+//! injected into `http_semantics::media::parse_qvalue` reddened the link naming
+//! two shims and one injected into `http_semantics::grammar::is_token`
+//! reddened it naming two more. What changed is which crate owns the proof, not
+//! whether one exists. The `fn`-pointer hazard those three carry travelled with
+//! them and is documented where they now live.
+//!
+//! Three paths are exercised as **smoke tests only** (NOT link-checked), each
+//! for a reason recorded at its own section: `parse_request_line` and
+//! `encode_request_head` both reach `parse_target`, and `scan_head` and the
+//! `Connection::handle` step both fan out too far to inline into one shim.
+//! Their panic-freedom is held by the crate-wide clippy lint wall
+//! (`unwrap_used` / `indexing_slicing` / `arithmetic_side_effects` / …) plus
+//! the split, smuggling and differential suites; the smokes still *run* them in
+//! release, so any panic would surface as a test failure.
+//!
+//! # Every argument goes through `black_box`
+//!
+//! Not a style choice — without it this file proves NOTHING. A shim called only
+//! with compile-time constants is constant-folded by LLVM before `no-panic`'s
+//! guard is evaluated: the call disappears, the shim's body is never
+//! instantiated over unknown input, and the symbol whose presence would fail
+//! the link is never emitted. Every shim then "passes" whatever its body does.
+//!
+//! [`core::hint::black_box`] is what stops that. It hands the optimizer a value
+//! it must treat as opaque, so the shim is compiled for real over input it
+//! cannot see through, and a reachable panic edge inside it survives to the
+//! link. EVERY argument at EVERY call site below is wrapped, smokes included —
+//! a smoke that folded away would stop running the code it is there to run.
+//!
+//! [`the_link_proof_is_not_vacuous`] is the permanent check that this still
+//! holds: under the internal `test-no-panic-lie` feature the file grows one
+//! shim with a deliberately reachable panic, fed through `black_box` exactly as
+//! the real ones are, and BUILDING IT MUST FAIL. CI asserts that failure (see
+//! the `no-panic` job), so a future change that disarms the guard — a dropped
+//! `black_box`, a profile without LTO, a `no-panic` release that stops
+//! emitting the symbol — turns that step green and reds the build.
+//!
+//! # Running it
+//!
+//! Run it the way CI does. Two settings are part of the invocation rather than
+//! optimizations:
+//!
+//! * **release** — `no-panic` only proves anything once the optimizer has
+//!   pruned provably-dead panic branches. In debug the link guard is disabled
+//!   (see the macro below) and would otherwise false-positive.
+//! * **fat LTO** — the shims live in this crate and the code under test lives
+//!   in `h1-proto`, whose leaves are not `#[inline]`. Without whole-program
+//!   optimization the linker sees an opaque cross-crate call that might unwind,
+//!   and EVERY shim false-positives regardless of its body. LTO is what gives
+//!   `no-panic` the whole body to reason about; it is set on the command line
+//!   so the crate's own release profile stays untouched.
+//!
+//! ```sh
+//! CARGO_PROFILE_RELEASE_LTO=fat \
+//!   cargo test -p h1-proto --release --features test-no-panic --test no_panic
+//!
+//! # …and the lie-check, which MUST fail to build:
+//! ! CARGO_PROFILE_RELEASE_LTO=fat \
+//!   cargo test -p h1-proto --release --features test-no-panic-lie --test no_panic
+//! ```
+#![cfg(feature = "test-no-panic")]
+
+// `no-panic` only proves anything once the optimizer has pruned provably-dead
+// panic branches, so the link-time assertion is applied **in release only**
+// (`cargo test --release …`). In debug the shims still run — exercising the
+// code — but without the link guard, which would otherwise false-positive.
+macro_rules! no_panic_shim {
+  ($(#[$meta:meta])* fn $name:ident ($($arg:tt)*) $(-> $ret:ty)? $body:block) => {
+    $(#[$meta])*
+    #[cfg_attr(not(debug_assertions), no_panic::no_panic)]
+    // Two things `shim-check`'s artifact half depends on, and neither is an
+    // optimization. `#[inline(never)]` keeps the shim a symbol of its own
+    // instead of vanishing into the `#[test]` that calls it; the `black_box`
+    // around its ANSWER keeps a body the optimizer can prove pure and trivial
+    // from being forwarded to its callers and deleted whole. Together they
+    // make "this binary defines `no_panic::<shim>`, as a function" mean "this
+    // shim was called", which is the question that check asks the linker — and
+    // an uncalled shim and a deleted one are otherwise the same silence.
+    //
+    // Neither weakens what `no-panic` proves. The leaves still inline INTO the
+    // body, which is what the fat-LTO steps are for; the body is compiled once,
+    // standalone, over input `black_box` keeps opaque, which is the shape this
+    // module doc already describes. The measurements behind both, and what
+    // reads the symbol, are in `xtask/src/shim_check.rs`.
+    #[inline(never)]
+    fn $name($($arg)*) $(-> $ret)? {
+      ::core::hint::black_box($body)
+    }
+  };
+}
+
+use core::hint::black_box;
+
+use h1_proto::{
+  __no_panic_internals::{
+    charge, encode_request_head, find_head_end, head_digest, headroom, overruns, parse_chunk_size,
+    parse_request_line, parse_status_line, scan_head, widen,
+  },
+  MAX_HEAD_BYTES, Target,
+};
+
+// ── head-terminator scan ──────────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `head::find_head_end` — the incremental CRLFCRLF scan that
+  /// decides where a head ends.
+  fn shim_find_head_end(input: &[u8], from: usize) -> bool {
+    find_head_end(input, from).is_ok()
+  }
+}
+
+#[test]
+fn find_head_end_is_panic_free() {
+  const HEAD: &[u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+  // A whole head, scanned from the start.
+  assert!(shim_find_head_end(black_box(HEAD), black_box(0)));
+  // Resumed past the first line — the watermark path with its three-byte
+  // overlap re-read.
+  assert!(shim_find_head_end(black_box(HEAD), black_box(16)));
+  // A watermark past the end of the input: `from` is the caller's, so the
+  // clamping is the function's business.
+  assert!(shim_find_head_end(black_box(HEAD), black_box(999)));
+  // No terminator yet → Ok(None), never a panic.
+  assert!(shim_find_head_end(
+    black_box(b"GET / HTTP/1.1\r\n"),
+    black_box(0)
+  ));
+  // A lone trailing CR is inconclusive rather than bare.
+  assert!(shim_find_head_end(
+    black_box(b"GET / HTTP/1.1\r"),
+    black_box(0)
+  ));
+  assert!(shim_find_head_end(black_box(b""), black_box(0)));
+  // A bare LF → Err, never a panic.
+  assert!(!shim_find_head_end(
+    black_box(b"GET / HTTP/1.1\n"),
+    black_box(0)
+  ));
+}
+
+// ── status-line codec ─────────────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `head::parse_status_line` — the RFC 9112 §4 status-line codec.
+  fn shim_parse_status_line(line: &[u8]) -> bool {
+    parse_status_line(line).is_ok()
+  }
+}
+
+#[test]
+fn parse_status_line_is_panic_free() {
+  assert!(shim_parse_status_line(black_box(b"HTTP/1.1 200 OK\r\n")));
+  // §4 keeps the SP even when the reason-phrase is absent.
+  assert!(shim_parse_status_line(black_box(b"HTTP/1.1 101 \r\n")));
+  // A code that is not exactly three digits, a missing SP, and empty input.
+  assert!(!shim_parse_status_line(black_box(b"HTTP/1.1 20 OK\r\n")));
+  assert!(!shim_parse_status_line(black_box(b"HTTP/1.1 200\r\n")));
+  assert!(!shim_parse_status_line(black_box(b"")));
+  // Bare CR inside the line, and a control byte in the reason-phrase.
+  assert!(!shim_parse_status_line(black_box(b"HTTP/1.1 200 O\rK\r\n")));
+  assert!(!shim_parse_status_line(black_box(
+    b"HTTP/1.1 200 O\x00K\r\n"
+  )));
+}
+
+// ── chunk-size reader ─────────────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `body::chunked::parse_chunk_size` — the RFC 9112 §7.1
+  /// `chunk-size = 1*HEXDIG` reader, including its checked accumulation.
+  fn shim_parse_chunk_size(line: &[u8]) -> bool {
+    parse_chunk_size(line).is_ok()
+  }
+}
+
+#[test]
+fn parse_chunk_size_is_panic_free() {
+  assert!(shim_parse_chunk_size(black_box(b"1a")));
+  assert!(shim_parse_chunk_size(black_box(b"0")));
+  // Both HEXDIG cases, and a size with a chunk-ext behind it.
+  assert!(shim_parse_chunk_size(black_box(b"FfF")));
+  assert!(shim_parse_chunk_size(black_box(b"1a;ext=1")));
+  // Sixteen hex digits is exactly `u64::MAX`; unlimited leading zeros are legal.
+  assert!(shim_parse_chunk_size(black_box(b"ffffffffffffffff")));
+  assert!(shim_parse_chunk_size(black_box(b"000000000000000001")));
+  // Seventeen significant digits overflow the u64 — Err from the checked
+  // accumulation, never a wrap and never a panic.
+  assert!(!shim_parse_chunk_size(black_box(b"10000000000000000")));
+  // No digit at all, and a non-HEXDIG first byte.
+  assert!(!shim_parse_chunk_size(black_box(b"")));
+  assert!(!shim_parse_chunk_size(black_box(b"g")));
+  assert!(!shim_parse_chunk_size(black_box(b" 1")));
+}
+
+// ── head digest ───────────────────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `connection::head_digest` — the FNV-1a fold a connection keeps
+  /// of the head that armed it.
+  ///
+  /// Returns the digest rather than a `bool`, so the fold cannot be dropped as
+  /// dead: a call whose result is unused takes the shim's body with it and
+  /// proves nothing.
+  fn shim_head_digest(block: &[u8]) -> u64 {
+    head_digest(block)
+  }
+}
+
+#[test]
+fn head_digest_is_panic_free() {
+  // FNV-1a's offset basis: the zero-iteration fold, which is the shape an empty
+  // slice takes and the one a loop bound could get wrong.
+  assert_eq!(shim_head_digest(black_box(b"")), 0xcbf2_9ce4_8422_2325);
+
+  // The production input, and the only shape that reaches this function for
+  // real: a conforming RFC 9110 §7.8 upgrade head, terminator included.
+  const UPGRADE: &[u8] = b"GET /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n\
+Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+  const OTHER: &[u8] = b"GET /other HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n\
+Connection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n";
+  assert_ne!(
+    shim_head_digest(black_box(UPGRADE)),
+    shim_head_digest(black_box(OTHER))
+  );
+
+  // FULL SCALE, which is the point of this shim: the head scanner caps a block
+  // at `MAX_HEAD_BYTES`, so this is the longest fold production can ask for, and
+  // a twenty-byte fixture proves the least of it. The bound is the SCANNER's
+  // rather than this loop's, so one byte past the cap is exercised too — the
+  // fold itself has no length rule to break.
+  let mut block = [0u8; MAX_HEAD_BYTES + 1];
+  for (i, slot) in block.iter_mut().enumerate() {
+    // Every one of the 256 byte values, so the XOR runs over the whole range
+    // rather than over ASCII alone.
+    *slot = u8::try_from(i % 256).unwrap_or_default();
+  }
+  assert_ne!(
+    shim_head_digest(black_box(block.get(..MAX_HEAD_BYTES).unwrap_or_default())),
+    shim_head_digest(black_box(block.as_slice()))
+  );
+  // All-`0xff` against all-zero at the same scale: the multiply's high bits are
+  // what wrap, and a constant input is where a checked multiply would be easiest
+  // for the optimizer to prove away — and hardest to notice if it had not.
+  assert_ne!(
+    shim_head_digest(black_box([0xffu8; MAX_HEAD_BYTES].as_slice())),
+    shim_head_digest(black_box([0x00u8; MAX_HEAD_BYTES].as_slice()))
+  );
+}
+
+// ── the inbound body budget's four leaves ─────────────────────────────────────
+//
+// The four pure functions the module doc's Coverage paragraph names as
+// carrying the whole of the bound's arithmetic.
+//
+// Each shim returns a value derived from its result, so nothing here can be
+// dropped as dead: a call whose answer is unused takes the shim's body with it
+// and proves nothing.
+//
+// THE HONEST LIMIT of what these four prove, recorded here because this is
+// where the claim is made. `no-panic` proves the absence of PANICS, not the
+// absence of wrong answers, and this workspace has no `[profile]` section — so
+// release builds run with `overflow-checks = false` and a bare `received + n`
+// is a wrapping add with no panic edge at all. Replacing `charge`'s
+// `checked_add` with one therefore LINKS CLEAN; what catches it is the
+// `charge(u64::MAX, 1, u64::MAX)` assertion below (the wrap answers 0, which
+// the comparison then admits) and `clippy::arithmetic_side_effects` at
+// `src/lib.rs`. Both were run. What the link proof adds on top is that no
+// indexing, `unwrap` or checked-arithmetic panic survives into the leaves —
+// injecting `received.checked_add(n).unwrap()` fails the link naming
+// `shim_charge`, which is the check that these shims are not vacuous.
+
+no_panic_shim! {
+  /// Shim over `body::charge` — the checked accumulation that IS the bound.
+  fn shim_charge(received: u64, n: u64, limit: u64) -> u64 {
+    // `u64::MAX` stands for the refusal, so both arms carry the computation out.
+    charge(received, n, limit).unwrap_or(u64::MAX)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `body::overruns` — the declared-count early-exit test.
+  fn shim_overruns(declared: u64, headroom: u64) -> bool {
+    overruns(declared, headroom)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `body::widen` — the saturating slice-length conversion.
+  fn shim_widen(n: usize) -> u64 {
+    widen(n)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `body::headroom` — what is left of a limit.
+  fn shim_headroom(received: u64, limit: u64) -> u64 {
+    headroom(received, limit)
+  }
+}
+
+#[test]
+fn the_body_budget_leaves_are_panic_free() {
+  // `charge`: under, exactly at, and past the ceiling, plus the overflow the
+  // `checked_add` exists for — a bare `+` would wrap `u64::MAX + 1` to 0 and
+  // admit it.
+  assert_eq!(shim_charge(black_box(0), black_box(10), black_box(10)), 10);
+  assert_eq!(shim_charge(black_box(4), black_box(5), black_box(10)), 9);
+  assert_eq!(
+    shim_charge(black_box(10), black_box(1), black_box(10)),
+    u64::MAX
+  );
+  assert_eq!(
+    shim_charge(black_box(u64::MAX), black_box(1), black_box(u64::MAX)),
+    u64::MAX
+  );
+  // A zero ceiling, which is the "refuse every message that carries content"
+  // setting, and a zero-length charge against it, which is not content.
+  assert_eq!(shim_charge(black_box(0), black_box(0), black_box(0)), 0);
+  assert_eq!(
+    shim_charge(black_box(0), black_box(1), black_box(0)),
+    u64::MAX
+  );
+  // An unbounded ceiling, where the sum is the only thing that can go wrong.
+  assert_eq!(
+    shim_charge(black_box(u64::MAX - 1), black_box(1), black_box(u64::MAX)),
+    u64::MAX
+  );
+
+  // `overruns`: strict, at both edges and at the extremes.
+  assert!(!shim_overruns(black_box(10), black_box(10)));
+  assert!(shim_overruns(black_box(11), black_box(10)));
+  assert!(!shim_overruns(black_box(0), black_box(0)));
+  assert!(shim_overruns(black_box(u64::MAX), black_box(0)));
+  assert!(!shim_overruns(black_box(u64::MAX), black_box(u64::MAX)));
+
+  // `widen`: the identity range and the saturating end.
+  assert_eq!(shim_widen(black_box(0)), 0);
+  assert_eq!(shim_widen(black_box(1)), 1);
+  assert_eq!(shim_widen(black_box(usize::MAX)), u64::MAX);
+
+  // `headroom`: the subtraction, its zero, and the underflow it saturates.
+  assert_eq!(shim_headroom(black_box(4), black_box(10)), 6);
+  assert_eq!(shim_headroom(black_box(10), black_box(10)), 0);
+  assert_eq!(shim_headroom(black_box(11), black_box(10)), 0);
+  assert_eq!(shim_headroom(black_box(0), black_box(u64::MAX)), u64::MAX);
+}
+
+// ── request-line codec ────────────────────────────────────────────────────────
+//
+// NOTE — the request-line codec is NOT wrapped in `#[no_panic]`, and the reason
+// is a `no-panic` limitation rather than anything in this crate. `parse_target`
+// classifies a §3.2 target with `str::split_once`, and its authority validator
+// (`grammar::is_valid_authority` → `is_valid_ipv6`) uses `str::rsplit_once` and
+// `str::split`. Every `core::str` PATTERN search — `char` and `&str` patterns
+// alike — keeps a panic branch that LLVM cannot prune even under fat LTO: a
+// bare `#[no_panic] fn(s: &str) -> bool { s.split_once("::").is_some() }` fails
+// to link on its own, while `s.parse::<u16>()` (the other suspect on this path)
+// links clean. The searcher invariants make those branches unreachable in fact,
+// so the path is smoke-tested here and held by the lint wall, exactly as the
+// deep paths below are.
+
+fn parse_request_line_run(line: &[u8]) -> bool {
+  parse_request_line(line).is_ok()
+}
+
+#[test]
+fn parse_request_line_runs_clean() {
+  // All four §3.2 target forms.
+  assert!(parse_request_line_run(black_box(
+    b"GET /a?b=c HTTP/1.1\r\n"
+  )));
+  assert!(parse_request_line_run(black_box(
+    b"GET http://example.com/ HTTP/1.1\r\n"
+  )));
+  assert!(parse_request_line_run(black_box(
+    b"CONNECT example.com:443 HTTP/1.1\r\n"
+  )));
+  assert!(parse_request_line_run(black_box(b"OPTIONS * HTTP/1.1\r\n")));
+  // The IP-literal authority shapes, which reach the IPv6 and IPvFuture
+  // validators the note above names.
+  assert!(parse_request_line_run(black_box(
+    b"CONNECT [::1]:443 HTTP/1.1\r\n"
+  )));
+  assert!(parse_request_line_run(black_box(
+    b"GET http://[2001:db8::1]/x HTTP/1.1\r\n"
+  )));
+  // Truncated, unterminated, and empty — Err, never a panic.
+  assert!(!parse_request_line_run(black_box(b"GET /\r\n")));
+  assert!(!parse_request_line_run(black_box(b"GET / HTTP/1.1")));
+  assert!(!parse_request_line_run(black_box(b"")));
+  // A version outside 1.x, and a non-token method: both Err.
+  assert!(!parse_request_line_run(black_box(b"GET / HTTP/2.0\r\n")));
+  assert!(!parse_request_line_run(black_box(b"G\x00T / HTTP/1.1\r\n")));
+  // Bare LF inside the line, a malformed IP-literal, and a non-UTF-8 target.
+  assert!(!parse_request_line_run(black_box(b"GET / HTTP/1.1\n")));
+  assert!(!parse_request_line_run(black_box(
+    b"CONNECT [::::]:443 HTTP/1.1\r\n"
+  )));
+  assert!(!parse_request_line_run(black_box(
+    b"GET /\xff HTTP/1.1\r\n"
+  )));
+}
+
+// ── request-head encoder ──────────────────────────────────────────────────────
+//
+// NOTE — the encoder is NOT wrapped in `#[no_panic]` either, for the same
+// reason: it validates the outbound target by running `parse_target` over the
+// bytes it is about to write, so it inherits the `core::str` pattern branches
+// described above. (Its own field walk is a `&mut dyn FnMut` visitor written
+// into a `&mut dyn Sink`, two indirections that a shim cannot see through
+// either.) The smoke runs both passes in release.
+
+fn encode_request_head_run(
+  method: &str,
+  target: &Target<'_>,
+  headers: &[(&str, &[u8])],
+  out: &mut [u8],
+) -> bool {
+  encode_request_head(method, target, headers, out).is_ok()
+}
+
+#[test]
+fn encode_request_head_runs_clean() {
+  const ORIGIN: Target<'static> = Target::Origin {
+    path_and_query: "/",
+  };
+  const AUTHORITY: Target<'static> = Target::Authority {
+    host_port: "example.com:443",
+  };
+  let headers: &[(&str, &[u8])] = &[("Host", b"example.com")];
+  let mut out = [0u8; 128];
+
+  assert!(encode_request_head_run(
+    black_box("GET"),
+    black_box(&ORIGIN),
+    black_box(headers),
+    black_box(&mut out)
+  ));
+  assert!(encode_request_head_run(
+    black_box("CONNECT"),
+    black_box(&AUTHORITY),
+    black_box(headers),
+    black_box(&mut out)
+  ));
+  // No fields at all.
+  assert!(encode_request_head_run(
+    black_box("GET"),
+    black_box(&ORIGIN),
+    black_box(&[]),
+    black_box(&mut out)
+  ));
+  // A buffer too small for the head, and one with no room at all: `need` is
+  // computed and the buffer left untouched — Err, never a panic.
+  assert!(!encode_request_head_run(
+    black_box("GET"),
+    black_box(&ORIGIN),
+    black_box(headers),
+    black_box(&mut out[..8])
+  ));
+  assert!(!encode_request_head_run(
+    black_box("GET"),
+    black_box(&ORIGIN),
+    black_box(headers),
+    black_box(&mut [])
+  ));
+  // A method that is not a token, and a field value carrying a control byte.
+  assert!(!encode_request_head_run(
+    black_box("G T"),
+    black_box(&ORIGIN),
+    black_box(headers),
+    black_box(&mut out)
+  ));
+  assert!(!encode_request_head_run(
+    black_box("GET"),
+    black_box(&ORIGIN),
+    black_box(&[("Host", b"exa\x00mple")]),
+    black_box(&mut out)
+  ));
+}
+
+// ── head scan ─────────────────────────────────────────────────────────────────
+//
+// NOTE — the head scan is NOT wrapped in `#[no_panic]`. `scan_head` calls
+// through the line delimiter, the shared field-line validator, the RFC 9110
+// §5.6 grammar validators and the key-field recorder — a call tree whose depth
+// prevents full inlining into a single shim, held by the lint wall instead
+// (see the module doc's Coverage paragraph). The smoke below still *runs* the
+// path in release so any panic would surface as a test failure.
+
+fn scan_head_run(head: &[u8]) -> bool {
+  match scan_head(head) {
+    Err(_) => true, // a grammar violation is not a panic
+    Ok(view) => {
+      // The view re-walks the block on demand, so the walk is the other half of
+      // the path and has to be driven here.
+      for (name, value) in view.headers() {
+        let _ = (name, value);
+      }
+      let _ = view.header("host");
+      let _ = view.field_count();
+      true
+    }
+  }
+}
+
+#[test]
+fn scan_head_runs_clean() {
+  // A whole head, its start-line delimited and its two field lines validated.
+  assert!(scan_head_run(black_box(
+    b"GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n"
+  )));
+  // A response head — the scanner does not parse either start line.
+  assert!(scan_head_run(black_box(
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+  )));
+  // Repeated and empty-valued fields, which the key-field recorder counts.
+  assert!(scan_head_run(black_box(
+    b"GET / HTTP/1.1\r\nHost:\r\nX-A: 1\r\nX-A: 2\r\n\r\n"
+  )));
+  // Blocks that never terminate, start empty, or fold — Err, never a panic.
+  assert!(scan_head_run(black_box(
+    b"GET / HTTP/1.1\r\nHost: example.com\r\n"
+  )));
+  assert!(scan_head_run(black_box(b"\r\n\r\n")));
+  assert!(scan_head_run(black_box(
+    b"GET / HTTP/1.1\r\nHost: a\r\n b\r\n\r\n"
+  )));
+  assert!(scan_head_run(black_box(b"")));
+  // Garbage.
+  assert!(scan_head_run(black_box(&[
+    0xff, 0xfe, 0x0d, 0x0a, 0x0d, 0x0a
+  ])));
+}
+
+// ── connection handle + drain (server role) ───────────────────────────────────
+
+/// One full receive step: `handle` → drain items → drain events.
+///
+/// NOTE — this path is NOT wrapped in `#[no_panic]`, for the same kind of
+/// reason as `scan_head`'s (see its note above): the call tree fans out too
+/// far to inline into one shim — here, across the whole receive FSM. Held by
+/// the lint wall; this smoke still *runs* the path in release so any panic
+/// would surface as a test failure.
+fn handle_step(
+  conn: &mut h1_proto::Connection<h1_proto::Server, h1_proto::General>,
+  bytes: &[u8],
+) -> bool {
+  {
+    let mut items = conn.handle(bytes);
+    loop {
+      match items.next() {
+        Ok(None) => break,
+        Ok(Some(_)) => {}
+        Err(_) => break, // protocol error, not a panic
+      }
+    }
+  }
+  while conn.poll_event().is_some() {}
+  let _ = conn.wants_read();
+  true
+}
+
+#[test]
+fn connection_handle_step_runs_clean() {
+  use h1_proto::{Connection, General, Server};
+  let mut conn = Connection::<Server, General>::new();
+
+  // A whole exchange: a chunked request head, one chunk, the last chunk and an
+  // empty trailer section.
+  assert!(handle_step(
+    black_box(&mut conn),
+    black_box(b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n")
+  ));
+  assert!(handle_step(
+    black_box(&mut conn),
+    black_box(b"5\r\nhello\r\n")
+  ));
+  assert!(handle_step(black_box(&mut conn), black_box(b"0\r\n\r\n")));
+
+  // A partial head — must not panic.
+  let mut conn = Connection::<Server, General>::new();
+  assert!(handle_step(black_box(&mut conn), black_box(b"GET / HTTP")));
+  assert!(handle_step(black_box(&mut conn), black_box(b"")));
+  // Garbage.
+  let mut conn = Connection::<Server, General>::new();
+  assert!(handle_step(
+    black_box(&mut conn),
+    black_box(&[0xff, 0xfe, 0x00, 0x0d, 0x0a])
+  ));
+}
+
+// ── the lie-check: this file's own guard against going vacuous ────────────────
+//
+// PERMANENT: the vacuous-proof failure mode the module doc's `black_box`
+// section describes is silent by construction, and this is the check that it
+// has not happened here. The file carries a shim that MUST NOT link — see
+// `shim_lie` below for how — and CI asserts that the build FAILS (the
+// `no-panic` job in `.github/workflows/ci.yml`); a green build there is the
+// report that the guard has stopped working.
+//
+// It is a separate FEATURE rather than a `#[should_panic]` test because the
+// failure is a link error: it kills the whole test binary, so it cannot share
+// one with the shims it is checking. In debug the guard is off (the macro's
+// `cfg_attr`), so `cargo hack --each-feature` and miri build and run this
+// exactly like any other test and it passes on its assertion.
+#[cfg(feature = "test-no-panic-lie")]
+no_panic_shim! {
+  /// A shim with a REACHABLE panic, fed the same way the real ones are.
+  ///
+  /// `input[0]` on a slice whose length the optimizer cannot see is a bounds
+  /// check with a panicking edge. Nothing about it is subtle on purpose: what is
+  /// being checked is the harness, not this expression.
+  #[allow(clippy::indexing_slicing)]
+  fn shim_lie(input: &[u8]) -> u8 {
+    input[0]
+  }
+}
+
+/// Building this test with `--features test-no-panic-lie --release` MUST FAIL to
+/// link. See the block comment above.
+#[cfg(feature = "test-no-panic-lie")]
+#[test]
+fn the_link_proof_is_not_vacuous() {
+  assert_eq!(shim_lie(black_box(b"x")), b'x');
+}

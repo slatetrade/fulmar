@@ -1,0 +1,74 @@
+#![doc = include_str!("../README.md")]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(docsrs, allow(unused_attributes))]
+#![cfg_attr(
+  not(test),
+  deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::integer_division,
+    clippy::arithmetic_side_effects,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::string_slice
+  )
+)]
+
+#[allow(unused_extern_crates)]
+#[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
+extern crate alloc;
+
+#[cfg(feature = "std")]
+extern crate std;
+
+/// Shared version-independent HTTP semantics re-exported from [`http_semantics`].
+pub use http_semantics as semantics;
+
+/// The version of this crate, as `Cargo.toml` declares it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The 24-octet HTTP/2 client connection preface sequence (RFC 9113 §3.4).
+pub const CLIENT_CONNECTION_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Fixed length in octets of an HTTP/2 frame header (RFC 9113 §4.1).
+pub const FRAME_HEADER_LEN: usize = 9;
+
+/// Default maximum HTTP/2 frame payload length (`SETTINGS_MAX_FRAME_SIZE`, RFC 9113 §6.5.2).
+pub const DEFAULT_MAX_FRAME_SIZE: u32 = 16_384;
+
+/// Upper bound on `SETTINGS_MAX_FRAME_SIZE` (RFC 9113 §6.5.2).
+pub const MAX_MAX_FRAME_SIZE: u32 = 16_777_215;
+
+/// Default initial stream flow-control window size (`SETTINGS_INITIAL_WINDOW_SIZE`, RFC 9113 §6.5.2).
+pub const DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535;
+
+/// Default HPACK dynamic table size (`SETTINGS_HEADER_TABLE_SIZE`, RFC 9113 §6.5.2).
+pub const DEFAULT_HEADER_TABLE_SIZE: u32 = 4_096;
+
+/// TLS ALPN protocol identifier for HTTP/2 over TLS (RFC 9113 §3.3).
+pub const ALPN_H2: &[u8] = b"h2";
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn wire_constants_match_rfc_9113() {
+    assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+    assert_eq!(CLIENT_CONNECTION_PREFACE.len(), 24);
+    assert_eq!(FRAME_HEADER_LEN, 9);
+    assert_eq!(DEFAULT_MAX_FRAME_SIZE, 1 << 14);
+    assert_eq!(MAX_MAX_FRAME_SIZE, (1 << 24) - 1);
+    assert_eq!(DEFAULT_INITIAL_WINDOW_SIZE, (1 << 16) - 1);
+    assert_eq!(DEFAULT_HEADER_TABLE_SIZE, 4096);
+    assert_eq!(ALPN_H2, b"h2");
+    assert_eq!(semantics::status::Status::Ok.code(), 200);
+  }
+}

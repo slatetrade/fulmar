@@ -72,18 +72,21 @@ jobs:
       - run: cargo clippy -p websocket-proto --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p websocket-proto --no-default-features --features deflate -- -D warnings
       - run: cargo clippy -p websocket-proto --no-default-features --features no-atomic -- -D warnings
-      # http-semantics carries the same three tier features http1-proto and
+      # http-semantics carries the same three tier features h1-proto and
       # websocket-proto forward to it, so it meets the same lint wall on each.
       - run: cargo clippy -p http-semantics --no-default-features -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features no-atomic -- -D warnings
-      - run: cargo clippy -p http1-proto --no-default-features -- -D warnings
-      - run: cargo clippy -p http1-proto --no-default-features --features alloc -- -D warnings
-      # http1-proto carries websocket-proto's `no-atomic` tier (http3-proto has
+      - run: cargo clippy -p h1-proto --no-default-features -- -D warnings
+      - run: cargo clippy -p h1-proto --no-default-features --features alloc -- -D warnings
+      # h1-proto carries websocket-proto's `no-atomic` tier (h3-proto has
       # no such feature), so the lint wall is checked on it too.
-      - run: cargo clippy -p http1-proto --no-default-features --features no-atomic -- -D warnings
-      - run: cargo clippy -p http3-proto --no-default-features -- -D warnings
-      - run: cargo clippy -p http3-proto --no-default-features --features alloc -- -D warnings
+      - run: cargo clippy -p h1-proto --no-default-features --features no-atomic -- -D warnings
+      - run: cargo clippy -p h2-proto --no-default-features -- -D warnings
+      - run: cargo clippy -p h2-proto --no-default-features --features alloc -- -D warnings
+      - run: cargo clippy -p h2-proto --no-default-features --features no-atomic -- -D warnings
+      - run: cargo clippy -p h3-proto --no-default-features -- -D warnings
+      - run: cargo clippy -p h3-proto --no-default-features --features alloc -- -D warnings
 
   doc:
     runs-on: ubuntu-latest
@@ -113,17 +116,25 @@ jobs:
       - run: cargo hack test -p websocket-proto --each-feature
       - run: cargo hack build -p http-semantics --each-feature
       - run: cargo hack test -p http-semantics --each-feature
-      - run: cargo hack build -p http1-proto --each-feature
-      - run: cargo hack test -p http1-proto --each-feature
-      - run: cargo hack build -p http3-proto --each-feature
-      - run: cargo hack test -p http3-proto --each-feature
+      - run: cargo hack build -p h1-proto --each-feature
+      - run: cargo hack test -p h1-proto --each-feature
+      - run: cargo hack build -p h2-proto --each-feature
+      - run: cargo hack test -p h2-proto --each-feature
+      - run: cargo hack build -p h3-proto --each-feature
+      - run: cargo hack test -p h3-proto --each-feature
       - run: cargo hack test -p fulmar-trace --each-feature
+      - run: cargo hack test -p fulmar-h1 --each-feature
+      - run: cargo hack test -p fulmar-h2 --each-feature
+      - run: cargo hack test -p fulmar-h3 --each-feature
       # Powerset (8 combos over tls/deflate/tracing): feature-interaction
       # bugs (tls+deflate) escape an each-feature pass.
       - run: cargo hack test -p fulmar-compio --feature-powerset
       # fulmar-reactor: build-only powerset (the runtime axis tokio/smol plus
       # tls/deflate/tracing) — the socket tests run --all-features in `test`.
       - run: cargo hack build -p fulmar-reactor --feature-powerset --no-dev-deps
+      # fulmar umbrella: each-feature covers every re-export feature on its own
+      # without exploding the full powerset; `--all-features` runs in `test`.
+      - run: cargo hack test -p fulmar --each-feature
 
   test:
     strategy:
@@ -146,11 +157,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p websocket-proto --all-features
       - run: cargo test -p http-semantics --all-features
-      - run: cargo test -p http1-proto --all-features
-      - run: cargo test -p http3-proto --all-features
+      - run: cargo test -p h1-proto --all-features
+      - run: cargo test -p h2-proto --all-features
+      - run: cargo test -p h3-proto --all-features
       - run: cargo test -p fulmar-trace --all-features
+      - run: cargo test -p fulmar-h1 --all-features
+      - run: cargo test -p fulmar-h2 --all-features
+      - run: cargo test -p fulmar-h3 --all-features
       - run: cargo test -p fulmar-compio --all-features
       - run: cargo test -p fulmar-reactor --all-features
+      - run: cargo test -p fulmar --all-features
       # The gates' own suite. `doc-check` runs in the `doc` job above and
       # `quote-check` in `docs.yml`, but until this step existed nothing in CI
       # ran the tests that check THEM — so a gate that had stopped biting still
@@ -185,7 +201,7 @@ jobs:
       #
       # It is the only gate in this workspace that asks whether two readers of
       # one RFC 9110 production agree. `grammar::parameterised_list` under
-      # `ParamSyntax::TransferParameter`, `http1-proto`'s `Transfer-Encoding`
+      # `ParamSyntax::TransferParameter`, `h1-proto`'s `Transfer-Encoding`
       # accumulator, `grammar::Expectations` and `media::accept` each have their
       # own tests, each written from the same reading that produced the
       # implementation beside it, so a divergence between two of them was
@@ -317,36 +333,48 @@ jobs:
       # The `no-atomic` tier on the core that motivates it, mirroring the two
       # crates that forward this feature down to it.
       - run: cargo check -p http-semantics --no-default-features --features no-atomic --target thumbv6m-none-eabi
-      # Bare tier on the host (x86_64), the same reason as http1-proto below: a
+      # Bare tier on the host (x86_64), the same reason as h1-proto below: a
       # cross-compiled target cannot execute tests in CI without QEMU.
       - run: cargo test -p http-semantics --no-default-features
-      # http1-proto bare tier: no std, no alloc — the start-line codecs, the head
+      # h1-proto bare tier: no std, no alloc — the start-line codecs, the head
       # scanner, the body/chunked decoders and the Connection state machine must
       # compile without an allocator. The `const _: () = assert!(…)` size bounds
       # on `Connection` and `HeadView` are unconditional, so these checks are
       # also where they are evaluated for a 32-bit `usize`.
-      - run: cargo check -p http1-proto --no-default-features --target thumbv7em-none-eabihf
-      - run: cargo check -p http1-proto --no-default-features --target thumbv6m-none-eabi
-      - run: cargo check -p http1-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
-      - run: cargo check -p http1-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p h1-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p h1-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p h1-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p h1-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       # The `no-atomic` tier, checked on the core that motivates it — mirroring
-      # websocket-proto above. http3-proto has no such feature, so nothing here
+      # websocket-proto above. h3-proto has no such feature, so nothing here
       # corresponds to it.
-      - run: cargo check -p http1-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
-      # Run the bare tier on the host (x86_64), the same reason as http3-proto's
+      - run: cargo check -p h1-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      # Run the bare tier on the host (x86_64), the same reason as h3-proto's
       # `--test tiers` below: a cross-compiled target cannot execute tests in CI
-      # without QEMU. http1-proto has no separate tier smoke — its whole suite is
+      # without QEMU. h1-proto has no separate tier smoke — its whole suite is
       # tier-agnostic and runs at `--no-default-features`, so that IS the smoke.
-      - run: cargo test -p http1-proto --no-default-features
-      # http3-proto bare tier: no std, no alloc — varint/frame/QPACK codecs and
+      - run: cargo test -p h1-proto --no-default-features
+      # h2-proto bare tier: no std, no alloc, and no-atomic Cortex-M0+ support.
+      - run: cargo check -p h2-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p h2-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p h2-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p h2-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo test -p h2-proto --no-default-features
+      # h3-proto bare tier: no std, no alloc — varint/frame/QPACK codecs and
       # the Connection state machine must compile without any allocator.
-      - run: cargo check -p http3-proto --no-default-features --target thumbv7em-none-eabihf
-      - run: cargo check -p http3-proto --no-default-features --target thumbv6m-none-eabi
-      - run: cargo check -p http3-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
-      - run: cargo check -p http3-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p h3-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p h3-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p h3-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p h3-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       # Run the bare-tier smoke test on the host (x86_64) to confirm it executes
       # without panics (cross-compiled targets cannot run tests in CI without QEMU).
-      - run: cargo test -p http3-proto --no-default-features --test tiers
+      - run: cargo test -p h3-proto --no-default-features --test tiers
+      # Umbrella crate no_std core re-exports: bare (no alloc), alloc on wasm32,
+      # and no-atomic on Cortex-M0+ (no native atomic CAS).
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,websocket,trace --target thumbv7em-none-eabihf
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,websocket,trace,alloc --target wasm32-unknown-unknown
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,websocket,trace,no-atomic --target thumbv6m-none-eabi
 
   # Pure crates only: the driver crates do real socket IO, which miri cannot
   # interpret (and their unsafe surface is empty regardless).
@@ -380,10 +408,10 @@ jobs:
       # `test-no-panic` shims too, which in debug are plain functions (the link
       # guard is release-only).
       - run: cargo run -p xtask -- miri-test http-semantics
-      - run: cargo run -p xtask -- miri-test http1-proto
-      - run: cargo run -p xtask -- miri-test http3-proto
+      - run: cargo run -p xtask -- miri-test h1-proto
+      - run: cargo run -p xtask -- miri-test h3-proto
 
-  # http1-proto is deliberately absent from this job: it ships no `fuzz/`
+  # h1-proto is deliberately absent from this job: it ships no `fuzz/`
   # directory, so there is no `cargo fuzz list` to iterate and adding an empty
   # workspace would only cost a cargo-fuzz build.
   #
@@ -406,7 +434,7 @@ jobs:
           workspaces: |
             .
             websocket-proto/fuzz
-            http3-proto/fuzz
+            h3-proto/fuzz
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
@@ -419,8 +447,8 @@ jobs:
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
-      - name: Fuzz all targets — http3-proto (bounded smoke)
-        working-directory: http3-proto
+      - name: Fuzz all targets — h3-proto (bounded smoke)
+        working-directory: h3-proto
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
@@ -504,8 +532,8 @@ jobs:
       - name: no-panic link-time verification (release)
         run: |
           cargo test -p websocket-proto --release --features test-no-panic --test no_panic
-          cargo test -p http3-proto --release --features test-no-panic --test no_panic
-      # http1-proto needs FAT LTO on top of `--release`, and the requirement is
+          cargo test -p h3-proto --release --features test-no-panic --test no_panic
+      # h1-proto needs FAT LTO on top of `--release`, and the requirement is
       # not cosmetic: its shims call leaves across the crate boundary, so under
       # the default thin-local LTO the panic paths of `core` are still separate
       # codegen units at link time and `no-panic` reports a panic in EVERY shim.
@@ -514,15 +542,15 @@ jobs:
       # the job so the two crates above keep the profile they were verified
       # under. LTO is not settable per-package in a workspace `Cargo.toml`,
       # which is why this lives here rather than in checked-in config.
-      - name: no-panic link-time verification — http1-proto (release + fat LTO)
+      - name: no-panic link-time verification — h1-proto (release + fat LTO)
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p http1-proto --release --features test-no-panic --test no_panic
-      # http-semantics needs fat LTO for the same reason http1-proto does, and
+        run: cargo test -p h1-proto --release --features test-no-panic --test no_panic
+      # http-semantics needs fat LTO for the same reason h1-proto does, and
       # its steps are a gate the crate did not have rather than a repair of a
       # broken one. Three of the shims here — the RFC 9110 §5.6.6 list walk, the
       # §12.4.2 `qvalue` reader, the §12.5.1 weight selection — used to live in
-      # http1-proto's file and proved perfectly well from there across the crate
+      # h1-proto's file and proved perfectly well from there across the crate
       # boundary: measured, a panic injected into `media::parse_qvalue` reddened
       # that link naming two shims. They moved so that a change to `grammar` or
       # `media` and the proof covering it land in one crate, and so that
@@ -556,7 +584,7 @@ jobs:
       # literals, a reachable panic injected into `FrameHeader::encode`'s
       # 63-bit-length refusal arm (websocket-proto) and one replacing
       # `frame::decode_header`'s guarded re-slice with a bare index
-      # (http3-proto) BOTH linked clean and reported "ok". With every argument
+      # (h3-proto) BOTH linked clean and reported "ok". With every argument
       # fed through `black_box` the same two injections red, naming
       # `shim_encode` and `shim_frame_decode` respectively.
       #
@@ -574,7 +602,7 @@ jobs:
       # vacuity one layer up. So each build's output is captured and matched
       # against `no-panic`'s own link-error marker naming the shim.
       #
-      # For websocket-proto and http3-proto that grep is the WHOLE control
+      # For websocket-proto and h3-proto that grep is the WHOLE control
       # rather than an extra check on top of one. Their steps carry no fat LTO,
       # so there is no second, profile-shaped reason their lie build could fail
       # for; drop the grep and nothing stands behind it.
@@ -616,8 +644,8 @@ jobs:
           }
 
           lie_check websocket-proto
-          lie_check http3-proto
-          lie_check http1-proto CARGO_PROFILE_RELEASE_LTO=fat
+          lie_check h3-proto
+          lie_check h1-proto CARGO_PROFILE_RELEASE_LTO=fat
           lie_check http-semantics CARGO_PROFILE_RELEASE_LTO=fat
       # MUST-FAIL, and the same argument one flag over. `assert-contracts` turns
       # CALLER-CONTRACT violations into panics — a `now` that went backwards is

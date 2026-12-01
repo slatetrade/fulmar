@@ -65,7 +65,7 @@
 //!
 //! # This crate's proof runs WITHOUT fat LTO, and what that costs the lie-check
 //!
-//! `http1-proto`'s and `http-semantics`' steps set
+//! `h1-proto`'s and `http-semantics`' steps set
 //! `CARGO_PROFILE_RELEASE_LTO=fat`, because their shims call leaves that are
 //! not `#[inline]`: without whole-program optimization the linker sees an
 //! opaque cross-crate call that might unwind and EVERY shim false-positives.

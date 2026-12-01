@@ -64,7 +64,7 @@ pub fn run(require_all: bool, bless: bool) -> Result<(), Error> {
 /// [`verdicts`] and [`callees`] scan this same set, so a crate named here is
 /// gated by all three checks at once rather than by whichever one its author
 /// remembered.
-const GATED_CRATES: &[&str] = &["http1-proto", "http-semantics"];
+const GATED_CRATES: &[&str] = &["h1-proto", "http-semantics"];
 
 /// Fails when `xtask/snapshots/` holds a snapshot no crate in `gated` claims.
 ///
@@ -182,7 +182,7 @@ fn unclaimed_snapshots(root: &Path, gated: &[&str], report: &mut Report) -> Resu
 /// Fails when an item in `crate_name` that had a doc comment no longer does.
 ///
 /// Compares the currently-documented set against a committed snapshot rather
-/// than requiring every item to be documented: `http1-proto` has a real
+/// than requiring every item to be documented: `h1-proto` has a real
 /// backlog of undocumented items today, so "every item must be documented"
 /// is not an available rule. A delta is — "no item that had a doc has lost
 /// one" — and the snapshot puts the loss in the diff, where a reviewer sees
@@ -759,7 +759,7 @@ impl Join {
 /// ready-made qualified path for most of them. The obvious source, the JSON's
 /// top-level `paths` table, turns out — on reading the actual output, not the
 /// format's documentation — to be populated only as needed for intra-doc link
-/// resolution: on `http1-proto` it is missing most methods and struct fields,
+/// resolution: on `h1-proto` it is missing most methods and struct fields,
 /// which are exactly the two largest categories of undocumented items here.
 /// So the path is rebuilt by hand while walking the containment tree instead:
 /// a module, struct, enum, trait, or union contributes its own name to the
@@ -767,12 +767,12 @@ impl Join {
 /// contributes its self type's arguments in place of one. A local trait
 /// implemented for a foreign type (reachable only via the trait's
 /// `implementations`, not via any local struct/enum's `impls`) is the one
-/// shape this does not reach; `http1-proto` has none today.
+/// shape this does not reach; `h1-proto` has none today.
 ///
 /// # Two items, two paths
 ///
 /// A path built from names alone is not an identity. Nine paths in
-/// `http1-proto` were reached by two documented items each (#62), and a doc
+/// `h1-proto` were reached by two documented items each (#62), and a doc
 /// comment deleted from one of a pair left the path in the regenerated set
 /// and failed nothing — the exact loss [`continuity`] exists to catch. Two
 /// spellings tell them apart, and both are applied UNCONDITIONALLY. A
@@ -831,12 +831,12 @@ fn walk_item(
   // in `inner.use.name` — the alias for `pub use X as Y`, and `X`'s own last
   // segment otherwise. Guarding the push on the top-level `name` alone
   // therefore made every documented re-export invisible to this gate, and
-  // `http1-proto`'s `pub use http_semantics::status::Status as SuggestedStatus`
+  // `h1-proto`'s `pub use http_semantics::status::Status as SuggestedStatus`
   // is the one that found it: turning a documented enum into a documented
   // re-export moved its six-line doc comment out of the snapshot without
   // removing a line from it, so that prose could be deleted and nothing here
   // would fire. Before the move the same doc surface WAS gated, as
-  // `http1_proto::error::SuggestedStatus`, which is the path it is gated under
+  // `h1_proto::error::SuggestedStatus`, which is the path it is gated under
   // again.
   //
   // A GLOB re-export (`pub use foo::*`) spells its MODULE there rather than any
@@ -1009,7 +1009,7 @@ fn as_ids(value: Option<&json::Value>) -> Vec<u64> {
 /// Read off the impl's SELF TYPE, which is where the arguments that separate
 /// two impls of one type live; `body` is the `impl` object out of rustdoc's
 /// JSON. An impl whose self type is not a resolved path — `impl Trait for
-/// [u8]`, of which `http1-proto` has two — has no argument list to read and
+/// [u8]`, of which `h1-proto` has two — has no argument list to read and
 /// contributes nothing, exactly as before #62.
 fn impl_arguments(body: &json::Value) -> String {
   arguments(
@@ -1092,7 +1092,7 @@ fn arguments(args: Option<&json::Value>) -> String {
 /// qualify it — and it is also the part a reader of a failure message needs.
 ///
 /// Deliberately narrow beyond that. `resolved_path` and `generic` are every
-/// shape `http1-proto`'s impl self types use today — read out of the JSON,
+/// shape `h1-proto`'s impl self types use today — read out of the JSON,
 /// not assumed — `primitive` is the obvious next one and one line, and every
 /// other shape renders as `_`. That fallback is not a silent loss: two
 /// arguments that both render `_` collapse onto one path, which is precisely
@@ -1137,7 +1137,7 @@ const GOVERNED_HEADER: &str = "| corner |";
 ///
 /// The scanned set is the `src` of every crate in [`GATED_CRATES`], not one
 /// crate: the reservation is about a vocabulary, and a vocabulary a second
-/// crate may write freely is not reserved. `http1-proto` holds the only
+/// crate may write freely is not reserved. `h1-proto` holds the only
 /// governed table today; a crate joining the list is held to it from its
 /// first file, which is why the set is widened here rather than a second
 /// per-crate copy of this check being written.
@@ -1161,7 +1161,7 @@ const GOVERNED_HEADER: &str = "| corner |";
 /// rename fails the suite instead of emptying the check.
 ///
 /// Scoped to that one header shape rather than every markdown table in the
-/// scanned set. SIX other tables live in `http1-proto/src` today —
+/// scanned set. SIX other tables live in `h1-proto/src` today —
 /// `connection/outbound.rs`'s RFC-9112-rule table, three in
 /// `connection/mod.rs` (`handle_eof`'s disposition, its EOF-ordering
 /// companion, `refuse`'s call/consult table), `media/mod.rs`'s
@@ -1175,11 +1175,11 @@ const GOVERNED_HEADER: &str = "| corner |";
 /// defect in that table — it is this check reaching past its own subject.
 /// That census is a count of files on disk, not a rule, so recount it rather
 /// than trusting this sentence: from the workspace root,
-/// `grep -rn -- "|---" http1-proto/src http-semantics/src` — the `src` of
+/// `grep -rn -- "|---" h1-proto/src http-semantics/src` — the `src` of
 /// each crate in [`GATED_CRATES`] — lists every table in the scanned set,
 /// governed one included. It has been wrong twice by being written from
 /// memory.
-/// `| corner | site | verdict |` is, today, unique to `http1-proto`'s
+/// `| corner | site | verdict |` is, today, unique to `h1-proto`'s
 /// `tunnel.rs`; a second
 /// table that states an invariant the same way — declared bullets, a
 /// self-policing closing sentence, a table of sites — earns the same header
@@ -1221,7 +1221,7 @@ const GOVERNED_HEADER: &str = "| corner |";
 ///
 /// ## Why not the comparison §5.2 states literally
 ///
-/// Because its candidate set is empty. Measured over `http1-proto/src`
+/// Because its candidate set is empty. Measured over `h1-proto/src`
 /// before this was built — a census of the corpus on the day it was taken,
 /// not a rule, so recount both numbers before reversing the decision:
 ///
@@ -1294,7 +1294,7 @@ fn verdicts(root: &Path, report: &mut Report) -> Result<(), Error> {
       "table-verdicts governed nothing: no doc comment under the `src` of {} \
        carries the `{GOVERNED_HEADER}` header this check discovers a governed \
        table by.\n  \
-       `TunnelPhase::Switched` in `http1-proto/src/connection/tunnel.rs` is the \
+       `TunnelPhase::Switched` in `h1-proto/src/connection/tunnel.rs` is the \
        one this workspace has. If its header was reworded, restore it (or move \
        the wording here); if the table was deliberately removed, remove this \
        check with it.\n  \
@@ -1859,7 +1859,7 @@ fn split_comments(item: &str) -> (String, String) {
 ///   NEIGHBOUR, not to what this item itself does, and is not a claim this
 ///   check can verify locally at all.
 ///
-/// Path-qualified mentions of a crate function in `http1-proto/src`: 46.
+/// Path-qualified mentions of a crate function in `h1-proto/src`: 46.
 /// Of those, on an assertive sentence: 5.
 ///
 /// ## The limit this leaves, stated rather than assumed away
@@ -1960,7 +1960,7 @@ fn callee_problems(item: &str, file: &str, modules: &HashMap<String, String>) ->
 /// The marker half is the prologue for a second reason as well: a marker
 /// written against some function three hundred lines down was written for
 /// that function. Reading the whole file for markers was measured and
-/// rejected — it silenced `http1-proto/src/connection/outbound.rs`'s
+/// rejected — it silenced `h1-proto/src/connection/outbound.rs`'s
 /// module-doc mention of `validate::host_value_is_valid` with a marker
 /// attached to an item far below it, one more exempt mention than `main` had.
 /// The prologue admits a marker whether or not a blank line separates it from
@@ -2221,7 +2221,7 @@ fn is_lint_namespace(span: &str) -> bool {
 /// ([`is_lint_namespace`]) is. The cost of the fixed list is that a crate
 /// joining [`GATED_CRATES`] brings modules this list does not know, so
 /// regenerate it over the WHOLE set — reviewing, from the workspace root:
-/// `grep -rhoE '(^|[[:space:]])mod [a-z_][a-z0-9_]*' http1-proto/src http-semantics/src | awk '{print $NF}' | sort -u`
+/// `grep -rhoE '(^|[[:space:]])mod [a-z_][a-z0-9_]*' h1-proto/src http-semantics/src | awk '{print $NF}' | sort -u`
 const KNOWN_MODULES: &[&str] = &[
   "__no_panic_internals",
   "body",
@@ -2675,7 +2675,7 @@ mod tests {
   // A documented re-export is a documented item, and rustdoc does not put its
   // name where every other item's name is: `name` is null and the name it is
   // imported UNDER lives in `inner.use.name`. Guarding the push on `name` alone
-  // made `http1-proto`'s `pub use … as SuggestedStatus` and its doc comment
+  // made `h1-proto`'s `pub use … as SuggestedStatus` and its doc comment
   // invisible here, so that prose could be deleted with nothing failing.
   //
   // The CONTROL is the half that makes this test mean something: a second `use`
@@ -3055,7 +3055,7 @@ fn f() {}";
   // The marker half of that scope is the file's PROLOGUE and not the file: a
   // marker written against an item far below a module doc was written for that
   // item. Reading the whole file for markers silenced one more mention than
-  // `main` had — `http1-proto/src/connection/outbound.rs`'s module-doc mention
+  // `main` had — `h1-proto/src/connection/outbound.rs`'s module-doc mention
   // of `validate::host_value_is_valid`, over a marker three hundred lines down.
   #[test]
   fn a_marker_below_the_prologue_does_not_exempt_the_module_doc() {
@@ -3254,7 +3254,7 @@ fn switched() {}
   // EVERY gated crate gets its `src`, not just the ones the fixture writes
   // files into: `verdicts` scans the whole set, and a crate with no `src` is
   // a reported FAILURE (`gated_files`), so a fixture holding only
-  // `http1-proto` would fail every test of this check for that reason instead
+  // `h1-proto` would fail every test of this check for that reason instead
   // of the one it was written for.
   fn scratch_crates(name: &str, files: &[(&str, &str, &str)]) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!("xtask-{name}-{}", std::process::id()));
@@ -3273,7 +3273,7 @@ fn switched() {}
   fn scratch_crate(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     let spread: Vec<(&str, &str, &str)> = files
       .iter()
-      .map(|(file, text)| ("http1-proto", *file, *text))
+      .map(|(file, text)| ("h1-proto", *file, *text))
       .collect();
     scratch_crates(name, &spread)
   }
@@ -3439,11 +3439,11 @@ fn f() {}
   fn the_real_switched_table_is_discovered() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
       .join("..")
-      .join("http1-proto")
+      .join("h1-proto")
       .join("src")
       .join("connection")
       .join("tunnel.rs");
-    let text = std::fs::read_to_string(&path).expect("http1-proto's tunnel.rs");
+    let text = std::fs::read_to_string(&path).expect("h1-proto's tunnel.rs");
     let governed: Vec<String> = super::doc_runs(&text)
       .into_iter()
       .filter(|run| run.text.contains(super::GOVERNED_HEADER))
@@ -3510,7 +3510,7 @@ fn send_response() {}
     // into a review, or diffs against another machine's run, so both are
     // `/`-spelled wherever this runs. On Windows they were not, and the
     // literal assertion that follows failed on
-    // `http1-proto\src\outbound.rs:6` with a string mismatch naming no rule.
+    // `h1-proto\src\outbound.rs:6` with a string mismatch naming no rule.
     // Asserted ahead of it so the rule is what a reader is told.
     assert!(
       !report.failures[0].contains('\\'),
@@ -3518,9 +3518,8 @@ fn send_response() {}
       report.failures[0]
     );
     assert!(
-      report.failures[0].starts_with(
-        "http1-proto/src/outbound.rs:6: the verdict `STRUCTURALLY EXCLUDED` is written"
-      ),
+      report.failures[0]
+        .starts_with("h1-proto/src/outbound.rs:6: the verdict `STRUCTURALLY EXCLUDED` is written"),
       "{}",
       report.failures[0]
     );
@@ -3530,7 +3529,7 @@ fn send_response() {}
       report.failures[0]
     );
     assert!(
-      report.failures[0].contains("(http1-proto/src/tunnel.rs:3)"),
+      report.failures[0].contains("(h1-proto/src/tunnel.rs:3)"),
       "the failure must name where the verdict was declared: {}",
       report.failures[0]
     );

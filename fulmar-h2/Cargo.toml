@@ -1,0 +1,26 @@
+[package]
+name = "fulmar-h2"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91.0"
+license = "MIT OR Apache-2.0"
+description = "Async HTTP/2 and RFC 8441 Extended-CONNECT driver built over h2-proto."
+repository = "https://github.com/slatetrade/fulmar"
+documentation = "https://docs.rs/fulmar-h2"
+keywords = ["http", "http2", "h2", "async", "websocket"]
+categories = ["network-programming", "asynchronous", "web-programming"]
+
+[features]
+default = []
+tracing = ["fulmar-trace/tracing"]
+
+[dependencies]
+h2-proto = { workspace = true, features = ["std"] }
+fulmar-trace.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

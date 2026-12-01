@@ -13,7 +13,7 @@
 //!
 //! - `http_semantics::grammar::parameterised_list` under
 //!   `ParamSyntax::TransferParameter` — RFC 9110 §10.1.4, the public API.
-//! - `http1-proto`'s `Transfer-Encoding` accumulator, reached here through that
+//! - `h1-proto`'s `Transfer-Encoding` accumulator, reached here through that
 //!   crate's `differential` feature — RFC 9112 §7 over the same §10.1.4
 //!   element, and the reader that actually sees the field on the wire.
 //! - `http_semantics::grammar::Expectations` — RFC 9110 §10.1.1's
@@ -89,7 +89,7 @@
 //! **No pair here is independent all the way down, and the kind says WALK
 //! rather than implementation for that reason.** All four READERS reach the
 //! same `http_semantics::grammar` primitives for §5.6.2's `tchar`, §5.6.3's
-//! `OWS` and §5.6.4's quoted-string scan: `http1-proto`'s accumulator imports
+//! `OWS` and §5.6.4's quoted-string scan: `h1-proto`'s accumulator imports
 //! `token_end`, `skip_ows`, `scan_quoted` and `scan_quoted_after_join` from
 //! there rather than spelling its own, and `Expectations` is written over those
 //! same four. A wrong `tchar` table is therefore wrong in both halves of every
@@ -242,7 +242,7 @@
 //! # Two constraints this file is written under
 //!
 //! **Public API only**, apart from the one `differential`-gated forwarder
-//! `http1-proto` grew for it, which is a wrapper carrying no rule of its own.
+//! `h1-proto` grew for it, which is a wrapper carrying no rule of its own.
 //! A corpus that reached into a crate would measure a private reorganisation as
 //! a behaviour change.
 //!
@@ -271,11 +271,11 @@ use std::{
   process,
 };
 
+use h1_proto::__differential::{TransferCodings, Verdict};
 use http_semantics::{
   grammar::{Expectations, ListError, ParamSyntax, ParamValue, parameterised_list},
   media::{MediaError, accept},
 };
-use http1_proto::__differential::{TransferCodings, Verdict};
 
 use oracle::{Production, Reading};
 
@@ -918,7 +918,7 @@ fn walk(lines: &[&[u8]], syntax: ParamSyntax) -> Walk {
   out
 }
 
-/// Everything `http1-proto`'s `Transfer-Encoding` accumulator said.
+/// Everything `h1-proto`'s `Transfer-Encoding` accumulator said.
 struct Listed {
   /// Its answers, rendered.
   rendered: String,
@@ -1202,7 +1202,7 @@ fn ranges(lines: &[&[u8]]) -> Ranges {
   out
 }
 
-/// `http1-proto`'s own words for a list it could not parse, transcribed so the
+/// `h1-proto`'s own words for a list it could not parse, transcribed so the
 /// projection below can spell the same verdict.
 const MALFORMED_CODING_LIST: &str = "Transfer-Encoding is not a transfer-coding list";
 /// Its own words for a coding it does not implement.
@@ -1617,7 +1617,7 @@ struct Pair {
 
 impl Pair {
   /// RFC 9110 §10.1.4: the walk under `ParamSyntax::TransferParameter` against
-  /// `http1-proto`'s `Transfer-Encoding` accumulator, which is a scan of its
+  /// `h1-proto`'s `Transfer-Encoding` accumulator, which is a scan of its
   /// own in another crate.
   const TRANSFER_CODING: Self = Self {
     name: "te-walk-accumulator",
@@ -2146,7 +2146,7 @@ impl<'a, W: Write> Sink<'a, W> {
   }
 
   /// The RFC 9110 §10.1.4 pair: the walk under `ParamSyntax::TransferParameter`
-  /// and `http1-proto`'s accumulator, over one `Transfer-Encoding` value.
+  /// and `h1-proto`'s accumulator, over one `Transfer-Encoding` value.
   ///
   /// The walk under `ParamSyntax::Parameter` is recorded beside them, graded
   /// against §5.6.6 rather than against §10.1.4, so that the differences

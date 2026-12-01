@@ -57,7 +57,7 @@ pub(crate) struct PendingRequest {
 
 // One head's growth is bounded by the proto handshake, not here: `handle` is
 // re-offered the whole buffer on every read, and it fails the handshake once
-// the head exceeds http1-proto's 16 KiB cap without a terminator — so the
+// the head exceeds h1-proto's 16 KiB cap without a terminator — so the
 // accumulator can never grow past that cap plus one read chunk. That bounds ONE
 // head; the client loop reads a sequence of them, which is what
 // `MAX_INTERIM_RESPONSES` and `drop_consumed` below bound.
@@ -78,7 +78,7 @@ const READ_CHUNK: usize = 4096;
 /// a request at most one `100 (Continue)`, and RFC 8297's `103 (Early Hints)`
 /// is sent once or a small handful of times ahead of one final response. An
 /// order of magnitude above that leaves every real pattern untouched while
-/// bounding the work at 32 heads — at most 32 × http1-proto's 16 KiB head cap
+/// bounding the work at 32 heads — at most 32 × h1-proto's 16 KiB head cap
 /// of bytes read — before the attempt is abandoned. A driver-layer policy, not
 /// a protocol rule: `websocket-proto` classifies one head per call and has no
 /// loop to bound.
@@ -322,11 +322,11 @@ async fn refuse<S: Duplex>(
   let (status, rejection) = if error.is_unsupported_version() {
     (426, Rejection::unsupported_version())
   } else {
-    // What the fault deserves is `http1-proto`'s reading of it, and so is the
+    // What the fault deserves is `h1-proto`'s reading of it, and so is the
     // phrase now: taking BOTH off the same value is what stops a status added
     // there later from silently degrading to a 400 here. RFC 9112 §4 leaves the
     // phrase advisory either way. A fault that suggests nothing — a caller-side
-    // error, or a handshake fault that is not `http1-proto`'s — is answered
+    // error, or a handshake fault that is not `h1-proto`'s — is answered
     // with §4.2.1's own example.
     let suggested = match &error {
       ServerHandshakeError::Http(fault) => fault.suggested_status(),

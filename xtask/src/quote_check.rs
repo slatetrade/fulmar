@@ -559,22 +559,22 @@ const UNTRIAGED: &[(&str, usize)] = &[
   ("fulmar-compio/src/handshake/tests.rs", 1),
   ("fulmar-reactor/src/handshake/mod.rs", 1),
   ("fulmar-reactor/src/handshake/tests.rs", 1),
-  ("http1-proto/CHANGELOG.md", 1),
-  ("http1-proto/src/body/encode.rs", 4),
-  ("http1-proto/src/body/mod.rs", 5),
-  ("http1-proto/src/connection/inbound.rs", 5),
-  ("http1-proto/src/connection/mod.rs", 10),
-  ("http1-proto/src/connection/outbound.rs", 3),
-  ("http1-proto/src/connection/tests.rs", 9),
-  ("http1-proto/src/connection/tunnel.rs", 8),
-  ("http1-proto/src/event/mod.rs", 3),
-  ("http1-proto/src/head/encode.rs", 3),
-  ("http1-proto/src/head/mod.rs", 1),
-  ("http1-proto/src/head/view.rs", 1),
-  ("http1-proto/src/validate/mod.rs", 1),
-  ("http1-proto/tests/smuggling.rs", 2),
-  ("http3-proto/README.md", 1),
-  ("http3-proto/src/connection/mod.rs", 2),
+  ("h1-proto/CHANGELOG.md", 1),
+  ("h1-proto/src/body/encode.rs", 4),
+  ("h1-proto/src/body/mod.rs", 5),
+  ("h1-proto/src/connection/inbound.rs", 5),
+  ("h1-proto/src/connection/mod.rs", 10),
+  ("h1-proto/src/connection/outbound.rs", 3),
+  ("h1-proto/src/connection/tests.rs", 9),
+  ("h1-proto/src/connection/tunnel.rs", 8),
+  ("h1-proto/src/event/mod.rs", 3),
+  ("h1-proto/src/head/encode.rs", 3),
+  ("h1-proto/src/head/mod.rs", 1),
+  ("h1-proto/src/head/view.rs", 1),
+  ("h1-proto/src/validate/mod.rs", 1),
+  ("h1-proto/tests/smuggling.rs", 2),
+  ("h3-proto/README.md", 1),
+  ("h3-proto/src/connection/mod.rs", 2),
   ("websocket-proto/src/handshake/connect.rs", 1),
   ("websocket-proto/src/handshake/fields.rs", 4),
   ("websocket-proto/src/handshake/h1/client.rs", 1),
@@ -1360,7 +1360,7 @@ fn spans_for(path: &Path, text: &str) -> Extracted {
 /// [`Grade::Reworded`]. One was a quotation of RFC 9112 §9.5 with the word
 /// "transport" dropped, passing only because RFC 6455 happens to contain the
 /// shortened phrase in an unrelated sentence about closing a WebSocket — in
-/// an `http1-proto` file. The other was a correct quotation whose spec the
+/// an `h1-proto` file. The other was a correct quotation whose spec the
 /// block never named. The two repairs are opposite (fix the words; name the
 /// spec), no rule here can tell which is wanted, and `Foreign` therefore
 /// reports both sides and prescribes neither.

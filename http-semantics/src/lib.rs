@@ -22,7 +22,7 @@
 
 // Aliased so the heap-gated modules can name heap items via `std::` on the
 // `std`, `no_std + alloc`, and `no-atomic` (a no-`std` heap) tiers — the
-// spelling this code carried in `http1-proto`, which runs the same alias for
+// spelling this code carried in `h1-proto`, which runs the same alias for
 // the same reason. The only consumers today are the heap-gated test modules, so
 // a non-test build of a heap tier has none and the unused-crate lint is
 // suppressed here rather than letting the gate drift between tiers.
@@ -37,7 +37,7 @@ extern crate std;
 // comment HERE. A doc comment on the DECLARATION resolves the whole merged
 // block in the crate root's scope rather than in the module's own, and
 // `media`'s summary links `media_type`, `accept` and `weight_for` as the
-// siblings they are — names this root does not re-export. In `http1-proto` the
+// siblings they are — names this root does not re-export. In `h1-proto` the
 // same three links resolved only because that root re-exports all three, so the
 // summary read as self-contained while depending on a list one file away.
 pub mod auth;
@@ -52,8 +52,8 @@ pub mod validator;
 
 /// Leaf-path forwarders for the `no-panic` link-time test. Gated behind
 /// `test-no-panic`, doc-hidden, and exempt from semver.
-// The module name carries the leading-underscore marker `http1-proto` and
-// `http3-proto` use for this same module; the FILE is named without it, so the
+// The module name carries the leading-underscore marker `h1-proto` and
+// `h3-proto` use for this same module; the FILE is named without it, so the
 // path is spelled out.
 #[cfg(feature = "test-no-panic")]
 #[doc(hidden)]

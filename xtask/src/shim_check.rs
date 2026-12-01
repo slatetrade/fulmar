@@ -44,7 +44,7 @@
 //! still reds on its own build, because `shim_lie` is its own subject. The
 //! fourth was measured on this branch — `shim_varint_decode`'s whole `#[test]`
 //! body replaced by one raw string, `shim-check` exit 0 over 139 "rooted" call
-//! sites, `cargo test -p http3-proto --release --features test-no-panic` ok on
+//! sites, `cargo test -p h3-proto --release --features test-no-panic` ok on
 //! 5 tests, and `nm` over that binary finding no `shim_varint_decode` at all.
 //!
 //! Patching the fourth corner buys the fifth. A lexical scanner over Rust
@@ -73,14 +73,14 @@
 //! something weaker:
 //!
 //! - **`#[inline(never)]`, or there is no symbol to find.** Measured: without
-//!   it, `nm` over `http3-proto`'s release test binary finds no `shim_*`
+//!   it, `nm` over `h3-proto`'s release test binary finds no `shim_*`
 //!   whatever, because a private `fn` with one call site is inlined into it and
 //!   its own symbol dropped. `no-panic` cooperates by construction — its macro
 //!   adds `#[inline]` only to a function carrying no `inline` attribute
 //!   already.
 //! - **`black_box` around the shim's ANSWER, or a trivial body is deleted even
 //!   when it is called.** Measured, and by this check on its first run over the
-//!   live files: `http1-proto`'s `shim_widen` wraps
+//!   live files: `h1-proto`'s `shim_widen` wraps
 //!   `u64::try_from(usize).unwrap_or(u64::MAX)`, which on a 64-bit target is
 //!   the identity. LLVM marked the parameter `returned`, replaced every call
 //!   with its argument, and dropped the now-unused function — leaving exactly
@@ -89,7 +89,7 @@
 //!   "returns its argument" and forward that to the callers, so a shim that IS
 //!   called keeps code of its own — and one that is not still disappears, which
 //!   is the case this half exists to catch. Measured: with it, all eight of
-//!   `http1-proto`'s shims carry a symbol, `shim_widen` included.
+//!   `h1-proto`'s shims carry a symbol, `shim_widen` included.
 //!
 //!   (A shim so deleted was not, in fact, unproven — a reachable panic calls
 //!   `no-panic`'s undefined `trigger`, which is a side effect that stops the
@@ -243,11 +243,11 @@ const PROOFS: &[Proof] = &[
     env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
   },
   Proof {
-    krate: "http1-proto",
+    krate: "h1-proto",
     env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
   },
   Proof {
-    krate: "http3-proto",
+    krate: "h3-proto",
     env: &[],
   },
   Proof {
@@ -3159,7 +3159,7 @@ mod tests {
     let mut report = Report::new("shim-check");
     unclaimed_files(
       root,
-      &["http-semantics", "http1-proto", "http3-proto"],
+      &["http-semantics", "h1-proto", "h3-proto"],
       &mut report,
     )
     .expect("the workspace root is readable");

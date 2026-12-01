@@ -1,8 +1,8 @@
 //! Server side of the h1 opening handshake (RFC 6455 §4.2), driven by one
-//! `http1-proto` tunnel connection.
+//! `h1-proto` tunnel connection.
 //!
 //! The split between the two crates is the split between the two
-//! specifications: `http1-proto` owns HTTP — the head grammar, the RFC 9112
+//! specifications: `h1-proto` owns HTTP — the head grammar, the RFC 9112
 //! §3.2 `Host` and request-target rules, RFC 9110 §7.8's upgrade offer and the
 //! 101 that answers it — and this module owns what RFC 6455 adds on top: the
 //! GET-only rule, the `Sec-WebSocket-Key`/`-Accept` SHA-1, the version check,
@@ -54,7 +54,7 @@
 //! # A request may arrive already read
 //!
 //! A server that speaks ordinary HTTP before it speaks WebSocket reads the
-//! upgrade request on an `http1-proto` General connection — which has the body
+//! upgrade request on an `h1-proto` General connection — which has the body
 //! machinery a tunnel does not — and takes that crate's mode edge once it
 //! decides to switch. [`ServerHandshake::adopt`] takes the connection that comes
 //! back, and [`classify`](ServerHandshake::classify) validates the head the
@@ -76,11 +76,11 @@ use crate::{
   negotiation::{Negotiated, NegotiationError},
 };
 use derive_more::{IsVariant, TryUnwrap};
-use http_semantics::grammar::{is_token, token_list_contains};
-use http1_proto::{
+use h1_proto::{
   Connection, HeadBinding, HeadView, Headers, RequestLine, Server, ServerTunnelRequest, Target,
   Tunnel, Version,
 };
+use http_semantics::grammar::{is_token, token_list_contains};
 
 /// The budget the borrowing view exists to hold: the view BORROWS the head
 /// instead of materializing a field table, so it costs a handful of slices
@@ -105,7 +105,7 @@ pub enum ServerHandshakeError {
   /// broke RFC 9110 / RFC 9112 grammar, a request that is not RFC 9110 §7.8's
   /// upgrade offer at all, or a call this connection's phase does not allow.
   #[error(transparent)]
-  Http(http1_proto::Error),
+  Http(h1_proto::Error),
 
   /// The request method was not GET.
   #[error("handshake request method must be GET")]
@@ -252,12 +252,12 @@ pub enum ServerHandshakeError {
 /// the tunnel's verdict, forwarded intact.
 ///
 /// [`BufferTooSmall`]: ServerHandshakeError::BufferTooSmall
-fn from_h1(error: http1_proto::Error, offset: usize) -> ServerHandshakeError {
+fn from_h1(error: h1_proto::Error, offset: usize) -> ServerHandshakeError {
   match error {
-    http1_proto::Error::BufferTooSmall { need, have } => ServerHandshakeError::BufferTooSmall(
+    h1_proto::Error::BufferTooSmall { need, have } => ServerHandshakeError::BufferTooSmall(
       BufferTooSmallDetail::new(need.saturating_add(offset), have.saturating_add(offset)),
     ),
-    // `http1_proto::Error` is `#[non_exhaustive]`: a fault this layer has no
+    // `h1_proto::Error` is `#[non_exhaustive]`: a fault this layer has no
     // WebSocket meaning for is the tunnel's to describe, and it is forwarded
     // rather than flattened into a guess.
     other => ServerHandshakeError::Http(other),
@@ -294,7 +294,7 @@ impl<'a> RequestView<'a> {
 
   /// The request method — always `GET`, which RFC 6455 §4.2.1 item 1 requires
   /// and this layer enforces (RFC 9110 §7.8 scopes an upgrade offer to the
-  /// fields, so http1-proto delegates the method).
+  /// fields, so h1-proto delegates the method).
   pub const fn method(&self) -> &'a str {
     self.method
   }
@@ -669,9 +669,9 @@ impl<'a> Rejection<'a> {
   ///
   /// Unbounded here, and read under the RECEIVING peer's limits exactly as
   /// [`ServerHandshake::encode_response`]'s are: for a `websocket-proto` client
-  /// that is [`http1_proto::MAX_HEADERS`] (64 field lines, one of them the
+  /// that is [`h1_proto::MAX_HEADERS`] (64 field lines, one of them the
   /// `Connection: close` a rejection writes itself) and
-  /// [`http1_proto::MAX_HEAD_BYTES`] (16 KiB).
+  /// [`h1_proto::MAX_HEAD_BYTES`] (16 KiB).
   #[must_use]
   pub fn with_extra_headers(mut self, extra_headers: impl Into<ExtraHeaders<'a, 'a>>) -> Self {
     self.extra_headers = extra_headers.into();
@@ -680,7 +680,7 @@ impl<'a> Rejection<'a> {
 }
 
 /// The server side of the h1 opening handshake (RFC 6455 §4.2), driving one
-/// `http1-proto` tunnel connection.
+/// `h1-proto` tunnel connection.
 ///
 /// STATEFUL, and one instance serves ONE handshake. What the decision needs
 /// later — the key, and whether RFC 9110 §7.8 still owes a `100 (Continue)` —
@@ -690,7 +690,7 @@ impl<'a> Rejection<'a> {
 ///
 /// [`new`](Self::new) opens a connection this handshake reads the request on
 /// itself, through [`handle`](Self::handle). [`adopt`](Self::adopt) takes one
-/// the caller already read the request on — an `http1-proto` General connection
+/// the caller already read the request on — an `h1-proto` General connection
 /// it transitioned once it saw RFC 9110 §7.8's offer — and
 /// [`classify`](Self::classify) validates the head the caller kept.
 ///
@@ -744,7 +744,7 @@ pub struct ServerHandshake {
   /// classification.
   ///
   /// Mirrored rather than re-read at encode time — and NOT re-derived from
-  /// `Expect`, which is http1-proto's rule to read — because the tunnel
+  /// `Expect`, which is h1-proto's rule to read — because the tunnel
   /// discharges the obligation the moment the 100 is written into the caller's
   /// buffer, while a call that then fails to fit the 101 hands the caller an
   /// `Err` it must not send. Latching here keeps the retry writing both heads
@@ -858,9 +858,9 @@ impl ServerHandshake {
   /// [`classify`](Self::classify) is what validates it.
   ///
   /// Adopting an UNtransitioned connection is safe, and no gate is possible
-  /// here in any case: a tunnel's phase is `http1-proto`'s own and not nameable
+  /// here in any case: a tunnel's phase is `h1-proto`'s own and not nameable
   /// from this crate. Two things make it safe, and BOTH are load-bearing. The
-  /// mistake surfaces at encode time, where `http1-proto` refuses a 101 on a
+  /// mistake surfaces at encode time, where `h1-proto` refuses a 101 on a
   /// connection carrying no classified handshake. And the latch spends this
   /// handshake's one offer on the first request either entry point is given, so
   /// [`handle`](Self::handle) cannot arm that still-idle connection with a
@@ -898,7 +898,7 @@ impl ServerHandshake {
   /// is what makes the recipe a per-head loop — cheap, since a `ServerHandshake`
   /// is a `Connection` and four small fields, and none of it allocates.
   ///
-  /// [`Connection::into_tunnel`]: http1_proto::Connection::into_tunnel
+  /// [`Connection::into_tunnel`]: h1_proto::Connection::into_tunnel
   pub const fn adopt(connection: Connection<Server, Tunnel>) -> Self {
     Self {
       connection,
@@ -918,14 +918,14 @@ impl ServerHandshake {
   /// transition, and no signature can state that they belong to the connection
   /// beside them. [`Connection::head_binding`] states it at runtime instead —
   /// the connection kept a digest of the head that armed it, and a
-  /// [`Mismatch`](http1_proto::HeadBinding::Mismatch) is refused with
+  /// [`Mismatch`](h1_proto::HeadBinding::Mismatch) is refused with
   /// [`HeadMismatch`](ServerHandshakeError::HeadMismatch). That refusal covers
   /// a head from another connection and a connection armed by RFC 9110 §9.3.6's
   /// CONNECT alike — the latter offered no §7.8 upgrade for any head to be, and
   /// left unrefused it produced a 101 from here while the connection's own
   /// `accept` wrote `200 Connection Established`.
   ///
-  /// [`NoHandshake`](http1_proto::HeadBinding::NoHandshake) PROCEEDS rather than
+  /// [`NoHandshake`](h1_proto::HeadBinding::NoHandshake) PROCEEDS rather than
   /// refusing, and that is what keeps the pre-validation recipe above working: a
   /// throwaway connection classified nothing, so there is no armed request the
   /// head could contradict, and `accept` refuses a 101 on such a connection
@@ -1158,9 +1158,9 @@ impl ServerHandshake {
   /// this one**: nothing here is bounded — a large head violates nothing, and
   /// refusing to write one a lenient peer would accept is a rule no RFC has —
   /// but a `websocket-proto` client reads the 101 under
-  /// [`http1_proto::MAX_HEADERS`] (64 field lines, of which this response spends
+  /// [`h1_proto::MAX_HEADERS`] (64 field lines, of which this response spends
   /// three, or five when a subprotocol is echoed and an extension granted) and
-  /// [`http1_proto::MAX_HEAD_BYTES`] (16 KiB), so past either the peer fails the
+  /// [`h1_proto::MAX_HEAD_BYTES`] (16 KiB), so past either the peer fails the
   /// handshake this side considered complete.
   ///
   /// When the request carried `Expect: 100-continue` the buffer receives TWO
@@ -1308,7 +1308,7 @@ impl ServerHandshake {
 ///
 /// The head is read coarsely, as a `#expectation` list naming the bare token,
 /// rather than through §10.1.1's full `expectation = token [ "=" ( token /
-/// quoted-string ) parameters ]`: that grammar is `http1-proto`'s, and the
+/// quoted-string ) parameters ]`: that grammar is `h1-proto`'s, and the
 /// obligation this compares against is what ITS reading produced. A coarse read
 /// can only widen what counts as stating the expectation, which lets a
 /// mismatched pair through rather than refusing a conforming one — the only
@@ -1330,7 +1330,7 @@ fn expectation_matches(owed: bool, fields: &RequestFields<'_>) -> bool {
       .any(|value| token_list_contains(value, "100-continue"))
 }
 
-/// RFC 6455 §4.2.1's rules over a request head `http1-proto` has already framed
+/// RFC 6455 §4.2.1's rules over a request head `h1-proto` has already framed
 /// and whose target grammar it has already validated, yielding the view an
 /// answer is checked against.
 ///
@@ -1346,7 +1346,7 @@ fn websocket_request<'a>(
   head: HeadView<'a>,
   request: &RequestLine<'a>,
 ) -> Result<RequestView<'a>, ServerHandshakeError> {
-  // §4.2.1 item 1. http1-proto scopes the offer to the FIELDS, as RFC 9110
+  // §4.2.1 item 1. h1-proto scopes the offer to the FIELDS, as RFC 9110
   // §7.8 does ("an OPTIONS request can be honored by any protocol"), so the
   // method rule is this layer's.
   if request.method != "GET" {
@@ -1376,7 +1376,7 @@ fn websocket_request<'a>(
     return Err(ServerHandshakeError::NotAnUpgrade);
   }
 
-  // §4.2.1 item 1 / §3: the resource name. http1-proto validated the target's
+  // §4.2.1 item 1 / §3: the resource name. h1-proto validated the target's
   // GRAMMAR and classified its form; the split into path and query, and the
   // http/https scheme policy, are RFC 6455's.
   let Some(target) = resource_name(&request.target) else {
@@ -1470,7 +1470,7 @@ fn websocket_request<'a>(
   })
 }
 
-/// The 101's field section (RFC 6455 §4.2.2), supplied to `http1-proto`'s
+/// The 101's field section (RFC 6455 §4.2.2), supplied to `h1-proto`'s
 /// encoder.
 ///
 /// Every value is a slice fixed before the walk begins, so the three walks the
@@ -1488,9 +1488,9 @@ struct AcceptHeaders<'a> {
 }
 
 impl Headers for AcceptHeaders<'_> {
-  fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), http1_proto::Error> {
+  fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), h1_proto::Error> {
     // RFC 9110 §15.2.2 makes the `Upgrade` field a MUST on the 101 and §7.8
-    // requires the connection option beside it; http1-proto refuses to write a
+    // requires the connection option beside it; h1-proto refuses to write a
     // 101 without both.
     f("Upgrade", b"websocket");
     f("Connection", b"Upgrade");
@@ -1515,7 +1515,7 @@ struct RejectionHeaders<'a> {
 }
 
 impl Headers for RejectionHeaders<'_> {
-  fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), http1_proto::Error> {
+  fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), h1_proto::Error> {
     // RFC 9112 §9.6: the handshake is over either way, and the driver closes
     // behind this message — so the peer is told, rather than left to discover
     // it at the close. `Connection::reject` does not add the option itself.
@@ -1543,7 +1543,7 @@ struct TargetParts<'a> {
 
 /// Splits a validated request target into RFC 6455 §3's resource name.
 ///
-/// http1-proto has already classified the form and validated its grammar; what
+/// h1-proto has already classified the form and validated its grammar; what
 /// is applied here is RFC 6455 §4.2.1 item 1's own policy — the target is
 /// origin-form, or "an absolute HTTP/HTTPS URI containing the resource name",
 /// so the two other §3.2 forms name nothing this handshake could be answered
@@ -1753,7 +1753,7 @@ Sec-WebSocket-Version: 13\r\n\
   ///
   /// Every shape below is refused; WHICH layer refuses it follows the split
   /// between the crates. RFC 9112 §3.2's grammar and the §3.2.3/§3.2.4 pairing are
-  /// http1-proto's, so those arrive as [`ServerHandshakeError::Http`], and no
+  /// h1-proto's, so those arrive as [`ServerHandshakeError::Http`], and no
   /// target that survives them fails RFC 6455's own policy.
   #[test]
   fn request_targets_are_validated() {
@@ -1853,7 +1853,7 @@ Sec-WebSocket-Version: 13\r\n\
 
   #[test]
   fn host_values_are_grammar_checked() {
-    // RFC 9112 §3.2's authority grammar is http1-proto's rule now, and it
+    // RFC 9112 §3.2's authority grammar is h1-proto's rule now, and it
     // refuses the same values this gate used to; what stays here is RFC 6455
     // §4.2.1 item 2's own requirement, that the field NAME a server — which
     // §3.2's legal EMPTY spelling does not.
@@ -2171,7 +2171,7 @@ Sec-WebSocket-Version: 13\r\n\
 
   #[test]
   fn a_request_that_is_not_an_upgrade_is_refused() {
-    // No upgrade offer at all: RFC 9110 §7.8's two halves are http1-proto's
+    // No upgrade offer at all: RFC 9110 §7.8's two halves are h1-proto's
     // rule, so it classifies this as a request a tunnel cannot serve.
     let plain = b"GET /chat HTTP/1.1\r\nHost: h\r\n\r\n";
     assert!(matches!(
@@ -2198,7 +2198,7 @@ Sec-WebSocket-Version: 13\r\n\
     ));
 
     // RFC 9110 §7.8 makes a server IGNORE an HTTP/1.0 request's `Upgrade`, so
-    // such a request is not a handshake at all — http1-proto's verdict now.
+    // such a request is not a handshake at all — h1-proto's verdict now.
     let bad = replaced(" HTTP/1.1\r\n", " HTTP/1.0\r\n");
     assert!(matches!(
       ServerHandshake::new().handle(&bad).unwrap_err(),
@@ -2206,7 +2206,7 @@ Sec-WebSocket-Version: 13\r\n\
     ));
 
     // RFC 9112 §3.2 makes a missing Host a 400 for any HTTP/1.1 request —
-    // http1-proto's rule; RFC 6455 §4.2.1 item 2's "containing the server's
+    // h1-proto's rule; RFC 6455 §4.2.1 item 2's "containing the server's
     // authority" is what `MissingHost` still answers (see the Host test).
     let bad = replaced("Host: server.example.com\r\n", "");
     assert!(matches!(
@@ -2222,7 +2222,7 @@ Sec-WebSocket-Version: 13\r\n\
       ServerHandshakeError::NotAnUpgrade
     ));
 
-    // Without §7.8's connection option there is no offer for http1-proto to
+    // Without §7.8's connection option there is no offer for h1-proto to
     // classify.
     let bad = replaced(
       "Connection: keep-alive, Upgrade\r\n",
@@ -2314,7 +2314,7 @@ Sec-WebSocket-Version: 13\r\n\
     );
     assert!(resp.contains("\r\nSec-WebSocket-Version: 13\r\n"), "{resp}");
 
-    // The same holds one layer down: a request http1-proto itself refused
+    // The same holds one layer down: a request h1-proto itself refused
     // leaves the single owed answer, and the driver spends it here.
     let mut hs = ServerHandshake::new();
     assert!(matches!(
@@ -2936,7 +2936,7 @@ Sec-WebSocket-Version: 13\r\n\
 
     // A value that spans the RFC 9110 §5.2 join is malformed at THIS layer:
     // the join's comma becomes part of the value §9.1 requires to unescape to
-    // a token, and a comma is not a tchar. (http1-proto keeps it as its own
+    // a token, and a comma is not a tchar. (h1-proto keeps it as its own
     // outcome, because down there the value is well formed and merely not
     // contiguous.)
     let split = replaced(
@@ -3116,7 +3116,7 @@ Sec-WebSocket-Version: 13\r\n\
   /// head it is handed is the head the connection read — it states as a rule.
   mod adopted {
     use super::*;
-    use http1_proto::{General, Item, StartLine};
+    use h1_proto::{General, Item, StartLine};
 
     /// A conforming RFC 6455 §4.2.1 upgrade request, on the HTTP/1.1 RFC 9110
     /// §7.8 requires.
@@ -3356,7 +3356,7 @@ Sec-WebSocket-Version: 13\r\n\
     }
 
     /// The `Connection: upgrade` tripwire, on the same path and for the same
-    /// reason: `http1-proto` never read this head, so nothing but this check
+    /// reason: `h1-proto` never read this head, so nothing but this check
     /// states RFC 9110 §7.8's other half.
     #[test]
     fn the_offer_tripwire_catches_a_head_missing_a_seven_eight_half() {
@@ -3488,7 +3488,7 @@ Sec-WebSocket-Version: 13\r\n\
     }
 
     /// A conforming RFC 9110 §7.8 upgrade offering a protocol this crate does
-    /// not speak. `http1-proto` classifies it and arms the connection with it —
+    /// not speak. `h1-proto` classifies it and arms the connection with it —
     /// §7.8's rule is that both halves are present and that SOME protocol is
     /// named, not which one — so the connection is committed before RFC 6455
     /// §4.2.1 gets a say.
@@ -3498,7 +3498,7 @@ Upgrade: h2c\r\n\
 Connection: Upgrade\r\n\
 \r\n";
 
-    /// A websocket upgrade `http1-proto` arms the connection with and RFC 6455
+    /// A websocket upgrade `h1-proto` arms the connection with and RFC 6455
     /// §4.2.1 item 5 then refuses.
     const UPGRADE_BAD_KEY: &[u8] = b"GET /chat HTTP/1.1\r\n\
 Host: server.example.com\r\n\
@@ -3515,7 +3515,7 @@ Host: server.example.com:443\r\n\
 \r\n";
 
     /// The class, at its sharpest: A is not a websocket request at all, so this
-    /// layer refuses it — but `http1-proto` has already armed the connection
+    /// layer refuses it — but `h1-proto` has already armed the connection
     /// with it, so the offer is spent and B cannot be answered on a connection
     /// whose client asked for `h2c`. RFC 9110 §7.8: a server must not switch to
     /// a protocol the client did not indicate IN THAT REQUEST.
@@ -3673,10 +3673,10 @@ Host: server.example.com:443\r\n\
     /// for the half no signature can state.
     mod binding {
       use super::*;
-      use http1_proto::{Client, ClientTunnelOutcome};
+      use h1_proto::{Client, ClientTunnelOutcome};
 
       /// Outcome 1, WRONG PROTOCOL. The connection was armed by a request
-      /// offering only `h2c` — `http1-proto` is protocol-agnostic, so RFC 9110
+      /// offering only `h2c` — `h1-proto` is protocol-agnostic, so RFC 9110
       /// §7.8's "some protocol is named" is all it asks — and the head is a
       /// conforming WebSocket request the client never sent. Answered, it is a
       /// 101 for a protocol the client did not indicate: §7.8's MUST, broken.

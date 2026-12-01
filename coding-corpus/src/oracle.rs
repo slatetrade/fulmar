@@ -8,7 +8,7 @@
 //! answer alike. Its second is whether they are allowed to be wrong TOGETHER,
 //! and only a derivation written from the RFC can answer that. This module is
 //! that derivation. It shares no code with `http_semantics::grammar` or with
-//! `http1-proto`'s `Transfer-Encoding` accumulator; if it agreed with either by
+//! `h1-proto`'s `Transfer-Encoding` accumulator; if it agreed with either by
 //! construction it would grade nothing.
 //!
 //! # The productions

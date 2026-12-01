@@ -1,0 +1,23 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(docsrs, allow(unused_attributes))]
+
+/// Sans-I/O HTTP/1.1 protocol state machine re-exported from [`h1_proto`].
+pub use h1_proto as proto;
+
+/// The version of this crate, as `Cargo.toml` declares it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn reexports_h1_proto() {
+    assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+    let _conn: proto::Connection<proto::Client, proto::General> = proto::Connection::new();
+    fulmar_trace::debug!("fulmar-h1 scaffold");
+  }
+}

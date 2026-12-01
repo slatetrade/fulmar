@@ -1178,7 +1178,7 @@ impl Weight {
 ///
 /// The one caller a `pub` here would serve is another CRATE, and this crate has
 /// been in that position and left it: while the panic shim lived in
-/// `http1-proto`'s test this function was `pub` for no caller but that test,
+/// `h1-proto`'s test this function was `pub` for no caller but that test,
 /// and `tests/no_panic.rs` records the move that took it back. A field's reader
 /// belongs beside the field it reads, so a `TE` reader wanting §10.1.4's
 /// `[ weight ]` is in the same position as these three and gets the same

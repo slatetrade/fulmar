@@ -24,7 +24,7 @@ the status vocabulary they answer in.
 states once and every wire format inherits.
 
 This crate depends on no protocol crate, which is the whole reason it exists:
-`http1-proto`, `http3-proto` and anything later reach the same rules without
+`h1-proto`, `h3-proto` and anything later reach the same rules without
 reaching through each other. A rule that is version-independent only until you
 import a version-specific crate to reach it is not version-independent, and the
 second wire format to need it would be made to depend on the first.
@@ -98,7 +98,7 @@ settles is whether a MUST that binds an intermediary is enforced, and it is not.
 
 `thiserror` is this crate's one dependency and `std` is the only flag that
 reaches it; `alloc` and `no-atomic` pull nothing and carry tier *semantics*
-alone — the same tiers `http1-proto` and `websocket-proto` publish, so a caller
+alone — the same tiers `h1-proto` and `websocket-proto` publish, so a caller
 forwards one flag rather than translating between two vocabularies.
 `no-atomic` names the heap tier for cores with **no native atomic CAS**
 (Cortex-M0+ / `thumbv6m`, e.g. the RP2040) — it stands in for `alloc` on such a

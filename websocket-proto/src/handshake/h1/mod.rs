@@ -8,10 +8,10 @@ mod server;
 // NAME is one it cannot store, match on, or build an argument out of, and
 // rustdoc has nothing to link the item to. Two routes, and between them they
 // have to cover the whole surface. The types defined HERE are re-exported
-// below. The ones borrowed from `http1-proto` — `Connection`, `Server`,
+// below. The ones borrowed from `h1-proto` — `Connection`, `Server`,
 // `Client`, `Tunnel` and `HeadView`, which `adopt`, `classify` and
 // `with_connection` take — are reached through the crate re-export at
-// `websocket_proto::http1_proto`, which additionally guarantees a caller is
+// `websocket_proto::h1_proto`, which additionally guarantees a caller is
 // holding the copy this crate compiled against rather than a second one from a
 // version that has since diverged.
 pub use client::{

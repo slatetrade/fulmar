@@ -95,7 +95,7 @@ pub const MAX_TAGS: usize = 16;
 // check` on every tier enforces it. A `#[test]` would assert it only where a
 // test harness runs, which is every tier EXCEPT `thumbv6m-none-eabi` — the one
 // this number is written down for, where 400 bytes of stack is most of the
-// budget. (`http1-proto`'s `Connection` assertion is written against the same
+// budget. (`h1-proto`'s `Connection` assertion is written against the same
 // argument.)
 //
 // The figures are the compiler's own, and these assertions are the command that

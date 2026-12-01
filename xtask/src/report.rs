@@ -41,7 +41,7 @@ use std::path::{MAIN_SEPARATOR, Path};
 /// filesystem location is the second kind and stays native.
 ///
 /// Both kinds were `.display()` until a Windows CI run printed a finding
-/// reading `http1-proto\src\outbound.rs:6` — one platform spelling an
+/// reading `h1-proto\src\outbound.rs:6` — one platform spelling an
 /// identifier its own way, which is the one thing an identifier may not do.
 pub fn site(path: &Path) -> String {
   spelled(&path.to_string_lossy(), MAIN_SEPARATOR)
@@ -153,8 +153,8 @@ mod tests {
   #[test]
   fn a_location_spelled_with_the_windows_separator_is_reported_with_slashes() {
     assert_eq!(
-      spelled("http1-proto\\src\\outbound.rs", '\\'),
-      "http1-proto/src/outbound.rs"
+      spelled("h1-proto\\src\\outbound.rs", '\\'),
+      "h1-proto/src/outbound.rs"
     );
   }
 
@@ -165,8 +165,8 @@ mod tests {
   #[test]
   fn a_location_spelled_with_both_separators_is_reported_with_slashes() {
     assert_eq!(
-      spelled("http1-proto\\src/outbound.rs", '\\'),
-      "http1-proto/src/outbound.rs"
+      spelled("h1-proto\\src/outbound.rs", '\\'),
+      "h1-proto/src/outbound.rs"
     );
   }
 
@@ -174,8 +174,8 @@ mod tests {
   #[test]
   fn a_location_already_spelled_with_slashes_is_left_alone() {
     assert_eq!(
-      spelled("http1-proto/src/outbound.rs", '/'),
-      "http1-proto/src/outbound.rs"
+      spelled("h1-proto/src/outbound.rs", '/'),
+      "h1-proto/src/outbound.rs"
     );
   }
 
@@ -187,8 +187,8 @@ mod tests {
   #[test]
   fn a_backslash_that_is_not_the_separator_is_a_character_and_survives() {
     assert_eq!(
-      spelled("http1-proto/src/od\\d.rs", '/'),
-      "http1-proto/src/od\\d.rs"
+      spelled("h1-proto/src/od\\d.rs", '/'),
+      "h1-proto/src/od\\d.rs"
     );
   }
 
@@ -199,7 +199,7 @@ mod tests {
   // of the two.
   #[test]
   fn the_same_components_name_the_same_site_on_every_platform() {
-    let path = Path::new("http1-proto").join("src").join("outbound.rs");
-    assert_eq!(site(&path), "http1-proto/src/outbound.rs");
+    let path = Path::new("h1-proto").join("src").join("outbound.rs");
+    assert_eq!(site(&path), "h1-proto/src/outbound.rs");
   }
 }

@@ -6,13 +6,13 @@
 //! on, states. It is not a catalogue of RFC 9110 §15. The one exception is
 //! [`Status::FieldsTooLarge`], whose rule is RFC 6585 §5 — RFC 9110 §19.2 lists
 //! RFC 6585 as an informative reference, not a specification it builds on —
-//! and it stays because `http1-proto` produces it and RFC 9110 §15 has no
+//! and it stays because `h1-proto` produces it and RFC 9110 §15 has no
 //! equivalent code.
 //!
-//! This type was `http1-proto`'s `SuggestedStatus`, named for what a failed parse
+//! This type was `h1-proto`'s `SuggestedStatus`, named for what a failed parse
 //! suggests. That name could not hold [`Status::Ok`] or [`Status::PartialContent`]
 //! without reading as a category error, and RFC 9110 §13.2.2's algorithm produces
-//! both — which is why the move renamed it. `http1-proto` re-exports it under the
+//! both — which is why the move renamed it. `h1-proto` re-exports it under the
 //! old name, so no call site changed.
 
 /// A status code this workspace produces from a rule RFC 9110 states, with one

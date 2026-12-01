@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 http-semantics = { workspace = true, features = ["std"] }
-http1-proto = { workspace = true, features = ["std", "differential"] }
+h1-proto = { workspace = true, features = ["std", "differential"] }
 
 [lints]
 workspace = true
