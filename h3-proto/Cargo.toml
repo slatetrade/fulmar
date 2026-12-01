@@ -1,14 +1,14 @@
 [package]
 name = "h3-proto"
-version = "0.1.0"
-edition = "2024"
+version = "0.0.0"
+edition.workspace = true
 # `benches/generated_static_lookup.rs` is `include!`d by the bench below, not a
 # standalone target; disable auto-discovery so it is not built as its own bench.
 autobenches = false
-rust-version = "1.91.0"
-license = "MIT OR Apache-2.0"
+rust-version.workspace = true
+license.workspace = true
 description = "Sans-I/O HTTP/3 Extended-CONNECT tunnel state machine (RFC 9114/9204/9220; no_std, no_alloc capable, panic-free)."
-repository = "https://github.com/slatetrade/fulmar"
+repository.workspace = true
 documentation = "https://docs.rs/h3-proto"
 keywords = ["h3", "http3", "quic", "no-std", "sans-io"]
 categories = ["network-programming", "no-std", "embedded", "web-programming"]

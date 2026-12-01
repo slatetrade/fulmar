@@ -1,16 +1,14 @@
 [package]
 name = "fulmar-compio"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.91.0"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
 description = "compio-native async WebSocket driver (client + server), thread-per-core."
-repository = "https://github.com/slatetrade/fulmar"
-homepage = "https://github.com/slatetrade/fulmar"
+repository.workspace = true
 documentation = "https://docs.rs/fulmar-compio"
-license = "MIT OR Apache-2.0"
+license.workspace = true
 keywords = ["websocket", "compio", "async", "client", "server"]
 categories = ["network-programming", "asynchronous", "web-programming::websocket"]
-readme = "README.md"
 
 [features]
 default = []

@@ -118,7 +118,7 @@ let next_deadline = conn.poll_timeout();
 | `tracing` | forwards `tracing` instrumentation to `fulmar-trace` and enabled drivers | std |
 | `assert-contracts` | opt-in panic on caller-contract violations in `websocket-proto` | no_std |
 
-MSRV: **1.91.0**.
+MSRV: **1.95**.
 
 ## License
 

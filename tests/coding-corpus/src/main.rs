@@ -258,7 +258,7 @@ mod oracle;
 /// It is `#[cfg(test)]` and has to stay so, so that a build of these sources
 /// outside a checkout never has to resolve that relative path.
 #[cfg(test)]
-#[path = "../../xtask/src/sha256.rs"]
+#[path = "../../../xtask/src/sha256.rs"]
 mod sha256;
 #[cfg(test)]
 mod tests;

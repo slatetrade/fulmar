@@ -1,12 +1,11 @@
 [package]
 name = "websocket-proto"
-version = "0.2.0"
-edition = "2024"
-rust-version = "1.91.0"
-license = "MIT OR Apache-2.0"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Sans-I/O WebSocket protocol state machines (RFC 6455/7692/8441/9220; no_std, no_alloc capable, panic-free)."
-repository = "https://github.com/slatetrade/fulmar"
-readme = "README.md"
+repository.workspace = true
 keywords = ["websocket", "no-std", "sans-io", "embedded", "protocol"]
 categories = ["network-programming", "no-std", "embedded", "web-programming::websocket"]
 

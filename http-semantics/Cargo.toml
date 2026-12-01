@@ -1,12 +1,11 @@
 [package]
 name = "http-semantics"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.91.0"
-license = "MIT OR Apache-2.0"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Version-independent HTTP semantics (RFC 9110): field grammar, media types, content negotiation, dates, validators, conditional requests, range requests, authentication fields, status codes. no_std, no_alloc capable, panic-free."
-repository = "https://github.com/slatetrade/fulmar"
-readme = "README.md"
+repository.workspace = true
 keywords = ["http", "rfc9110", "no-std", "sans-io", "parser"]
 categories = ["network-programming", "no-std", "embedded", "web-programming"]
 

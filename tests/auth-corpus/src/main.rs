@@ -81,7 +81,7 @@ mod readings;
 /// resolves to nothing — and never has to, because a module cfg'd out is never
 /// loaded.
 #[cfg(test)]
-#[path = "../../xtask/src/sha256.rs"]
+#[path = "../../../xtask/src/sha256.rs"]
 mod sha256;
 #[cfg(test)]
 mod tests;

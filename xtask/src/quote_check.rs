@@ -598,7 +598,7 @@ const UNTRIAGED: &[(&str, usize)] = &[
 /// `gate-exempt:` marker out of the doc comment below it, in a block of its
 /// own, and its comment says why: the span it names carries a lone mark, and
 /// writing it inside would shift every pairing in that block by one.
-/// `auth-corpus/src/main.rs` does the same with the same span.
+/// `tests/auth-corpus/src/main.rs` does the same with the same span.
 ///
 /// A convention people have to remember is a guard at one entrance, and the
 /// third entrance was already open when this table was first filled in:
@@ -629,7 +629,7 @@ const UNTRIAGED: &[(&str, usize)] = &[
 ///   entry here that is a comment worth changing rather than a fact about
 ///   this extractor or a deliberate marker. It is left alone in the branch
 ///   that added this table because that file is not this change's to edit.
-/// - `auth-corpus/src/main.rs`, `websocket-proto/src/negotiation.rs` — a
+/// - `tests/auth-corpus/src/main.rs`, `websocket-proto/src/negotiation.rs` — a
 ///   `gate-exempt:` marker naming a field value whose quoted-string does not
 ///   close, isolated in a block of its own exactly as the convention says.
 ///   The lone mark is the whole point of the span being named, so these are
@@ -649,8 +649,8 @@ const UNTRIAGED: &[(&str, usize)] = &[
 /// Regenerate from the run's own report: a failure names the file, both
 /// counts, and every block behind them.
 const UNPAIRED: &[(&str, usize)] = &[
-  ("auth-corpus/src/main.rs", 1),
   ("http-semantics/src/auth/mod.rs", 1),
+  ("tests/auth-corpus/src/main.rs", 1),
   ("websocket-proto/src/negotiation.rs", 1),
   ("xtask/src/doc_check.rs", 4),
 ];

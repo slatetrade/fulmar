@@ -1,12 +1,12 @@
 [package]
 name = "fulmar"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.91.0"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
 description = "Sans-I/O HTTP & WebSocket protocol cores plus pluggable async drivers, behind one umbrella crate."
-repository = "https://github.com/slatetrade/fulmar"
+repository.workspace = true
 documentation = "https://docs.rs/fulmar"
-license = "MIT OR Apache-2.0"
+license.workspace = true
 keywords = ["websocket", "http", "sans-io", "no-std", "async"]
 categories = ["network-programming", "asynchronous", "no-std", "web-programming::websocket"]
 
