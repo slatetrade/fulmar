@@ -117,13 +117,13 @@ jobs:
       - run: cargo hack test -p http1-proto --each-feature
       - run: cargo hack build -p http3-proto --each-feature
       - run: cargo hack test -p http3-proto --each-feature
-      - run: cargo hack test -p wren-trace --each-feature
+      - run: cargo hack test -p fulmar-trace --each-feature
       # Powerset (8 combos over tls/deflate/tracing): feature-interaction
       # bugs (tls+deflate) escape an each-feature pass.
-      - run: cargo hack test -p wren-compio --feature-powerset
-      # wren-reactor: build-only powerset (the runtime axis tokio/smol plus
+      - run: cargo hack test -p fulmar-compio --feature-powerset
+      # fulmar-reactor: build-only powerset (the runtime axis tokio/smol plus
       # tls/deflate/tracing) — the socket tests run --all-features in `test`.
-      - run: cargo hack build -p wren-reactor --feature-powerset --no-dev-deps
+      - run: cargo hack build -p fulmar-reactor --feature-powerset --no-dev-deps
 
   test:
     strategy:
@@ -148,9 +148,9 @@ jobs:
       - run: cargo test -p http-semantics --all-features
       - run: cargo test -p http1-proto --all-features
       - run: cargo test -p http3-proto --all-features
-      - run: cargo test -p wren-trace --all-features
-      - run: cargo test -p wren-compio --all-features
-      - run: cargo test -p wren-reactor --all-features
+      - run: cargo test -p fulmar-trace --all-features
+      - run: cargo test -p fulmar-compio --all-features
+      - run: cargo test -p fulmar-reactor --all-features
       # The gates' own suite. `doc-check` runs in the `doc` job above and
       # `quote-check` in `docs.yml`, but until this step existed nothing in CI
       # ran the tests that check THEM — so a gate that had stopped biting still

@@ -1,0 +1,48 @@
+[package]
+name = "fulmar-compio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91.0"
+description = "compio-native async WebSocket driver (client + server), thread-per-core."
+repository = "https://github.com/slatetrade/fulmar"
+homepage = "https://github.com/slatetrade/fulmar"
+documentation = "https://docs.rs/fulmar-compio"
+license = "MIT OR Apache-2.0"
+keywords = ["websocket", "compio", "async", "client", "server"]
+categories = ["network-programming", "asynchronous", "web-programming::websocket"]
+readme = "README.md"
+
+[features]
+default = []
+tls = ["dep:compio-tls", "dep:rustls", "dep:webpki-roots"]
+deflate = ["websocket-proto/deflate"]
+tracing = ["fulmar-trace/tracing"]
+
+[dependencies]
+websocket-proto = { workspace = true, features = ["std"] }
+fulmar-trace.workspace = true
+compio = { workspace = true, features = ["time"] }
+compio-net.workspace = true
+compio-io = { workspace = true, features = ["compat"] }
+compio-runtime.workspace = true
+compio-buf.workspace = true
+compio-tls = { workspace = true, optional = true, features = ["rustls", "ring"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = { version = "1", optional = true }
+event-listener.workspace = true
+futures-util = { workspace = true, features = ["std", "async-await", "io"] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
+thiserror = { workspace = true, features = ["std"] }
+smol_str = { workspace = true, features = ["std"] }
+bytes = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+compio = { workspace = true, features = ["macros", "time"] }
+rcgen.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

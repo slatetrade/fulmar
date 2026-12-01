@@ -362,7 +362,7 @@ fn git(root: &Path, args: &[&str]) -> Result<(), Error> {
 
 /// A private directory under `$TMPDIR` for this run.
 fn work_dir() -> Result<PathBuf, Error> {
-  let dir = env::temp_dir().join(format!("websockit-handshake-diff-{}", std::process::id()));
+  let dir = env::temp_dir().join(format!("fulmar-handshake-diff-{}", std::process::id()));
   if dir.exists() {
     fs::remove_dir_all(&dir)?;
   }

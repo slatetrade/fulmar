@@ -47,5 +47,5 @@ test = false
 doc = false
 bench = false
 
-# Standalone: not a member of the websockit workspace.
+# Standalone: not a member of the fulmar workspace.
 [workspace]

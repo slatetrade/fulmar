@@ -1,0 +1,58 @@
+[package]
+name = "fulmar-reactor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91.0"
+description = "Runtime-agnostic (tokio + smol) async WebSocket driver (client + server)."
+repository = "https://github.com/slatetrade/fulmar"
+homepage = "https://github.com/slatetrade/fulmar"
+documentation = "https://docs.rs/fulmar-reactor"
+license = "MIT OR Apache-2.0"
+keywords = ["websocket", "tokio", "smol", "client", "server"]
+categories = ["network-programming", "asynchronous", "web-programming::websocket"]
+readme = "README.md"
+
+[features]
+default = ["tokio"]
+tokio = ["agnostic-net/tokio", "agnostic-lite/tokio"]
+smol = ["agnostic-net/smol", "agnostic-lite/smol"]
+tls = ["dep:futures-rustls", "dep:rustls", "dep:webpki-roots"]
+deflate = ["websocket-proto/deflate"]
+tracing = ["fulmar-trace/tracing"]
+
+[dependencies]
+websocket-proto = { workspace = true, features = ["std"] }
+fulmar-trace.workspace = true
+agnostic-net = { workspace = true, features = ["std"] }
+agnostic-lite = { workspace = true, features = ["std", "time"] }
+futures-channel = { version = "0.3", default-features = false, features = ["std", "sink"] }
+futures-util = { workspace = true, features = ["std", "async-await", "async-await-macro", "io", "sink"] }
+futures-rustls = { workspace = true, optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = { version = "1", optional = true }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
+thiserror = { workspace = true, features = ["std"] }
+smol_str = { workspace = true, features = ["std"] }
+bytes = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+agnostic-net = { workspace = true, features = ["std", "tokio", "smol"] }
+agnostic-lite = { workspace = true, features = ["std", "time", "tokio", "smol"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+smol = "2"
+rcgen.workspace = true
+
+[[example]]
+name = "echo-server"
+required-features = ["tokio"]
+
+[[example]]
+name = "echo-client"
+required-features = ["tokio"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

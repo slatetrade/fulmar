@@ -22,7 +22,7 @@ const CASES: &[(&str, &str)] = &[
   (":status", "200"),
   (":status", "418"),
   ("x-frame-options", "sameorigin"),
-  ("user-agent", "websockit-bench"),
+  ("user-agent", "fulmar-bench"),
   ("x-unknown-header", "value"),
 ];
 

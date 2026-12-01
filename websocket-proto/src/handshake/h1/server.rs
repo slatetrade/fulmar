@@ -2620,13 +2620,13 @@ Sec-WebSocket-Version: 13\r\n\
     let mut buf = [0u8; 512];
     let (n, _) = hs
       .encode_response(
-        &ExtraHeaders::from(&[("X-Trace-Id", "abc123"), ("Server", "wren")]),
+        &ExtraHeaders::from(&[("X-Trace-Id", "abc123"), ("Server", "fulmar")]),
         &mut buf,
       )
       .unwrap();
     let resp = core::str::from_utf8(&buf[..n]).unwrap();
     assert!(resp.contains("\r\nX-Trace-Id: abc123\r\n"), "{resp}");
-    assert!(resp.contains("\r\nServer: wren\r\n"), "{resp}");
+    assert!(resp.contains("\r\nServer: fulmar\r\n"), "{resp}");
   }
 
   #[test]
@@ -2636,7 +2636,7 @@ Sec-WebSocket-Version: 13\r\n\
     // Incrementally-built headers reach the wire like slice-built ones.
     let headers = ExtraHeadersBuilder::new()
       .with_header("X-Trace-Id", "abc123")
-      .with_header("Server", "wren");
+      .with_header("Server", "fulmar");
     assert_eq!(headers.len(), 2);
     assert!(!headers.is_full());
 
@@ -2647,7 +2647,7 @@ Sec-WebSocket-Version: 13\r\n\
       .unwrap();
     let resp = core::str::from_utf8(&buf[..n]).unwrap();
     assert!(resp.contains("\r\nX-Trace-Id: abc123\r\n"), "{resp}");
-    assert!(resp.contains("\r\nServer: wren\r\n"), "{resp}");
+    assert!(resp.contains("\r\nServer: fulmar\r\n"), "{resp}");
 
     // Past the capacity nothing is dropped silently: the overflow flag is
     // set and the handshake fails loudly when the extras are encoded.

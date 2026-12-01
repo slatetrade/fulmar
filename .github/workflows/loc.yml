@@ -49,16 +49,16 @@ jobs:
           # names out of `loc-crates.txt` instead of restating them.
           #
           # PUBLISHED crates only: `xtask` and `handshake-corpus` are dev-only
-          # workspace members and are counted in the `wren` total, not
+          # workspace members and are counted in the `fulmar` total, not
           # separately.
-          crates="websocket-proto http-semantics http1-proto http3-proto wren-trace wren-compio wren-reactor"
+          crates="websocket-proto http-semantics http1-proto http3-proto fulmar-trace fulmar-compio fulmar-reactor"
           tokeit
-          mv tokeit.json loc-wren.json
+          mv tokeit.json loc-fulmar.json
           for c in $crates; do
             ( cd "$c" && tokeit )
             mv "$c/tokeit.json" "loc-$c.json"
           done
-          printf 'wren %s\n' "$crates" > loc-crates.txt
+          printf 'fulmar %s\n' "$crates" > loc-crates.txt
       # Publish only from main: PR runs would overwrite the badge gist with
       # branch stats, and fork PRs have no GIST_PAT secret at all. Every file
       # goes in ONE gist PATCH — per-crate requests trip GitHub's secondary
@@ -73,7 +73,7 @@ jobs:
           script: |
             const fs = require('fs');
             const gistId = process.env.LOC_GIST_ID;
-            // Gist file name -> LoC json. `wren` is the workspace total; the
+            // Gist file name -> LoC json. `fulmar` is the workspace total; the
             // rest are per-crate. A name here is the `…/raw/<name>` a LoC badge
             // would point at — `websocket-proto` and the workspace total are the
             // two that have one today, and the other entries are published so a

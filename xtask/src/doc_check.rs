@@ -3945,7 +3945,7 @@ warning: unresolved link to `FieldValue`
 warning: unresolved link to `FieldValue`
   = note: no item named `FieldValue` in scope
 warning: unresolved link to `poll_flush`
-  --> wren-reactor/src/conn/mod.rs:251:9
+  --> fulmar-reactor/src/conn/mod.rs:251:9
 ";
 
     assert_eq!(
@@ -3953,7 +3953,7 @@ warning: unresolved link to `poll_flush`
       vec![
         (NO_LOCATION.to_string(), "FieldValue".to_string()),
         (
-          "wren-reactor/src/conn/mod.rs:251:9".to_string(),
+          "fulmar-reactor/src/conn/mod.rs:251:9".to_string(),
           "poll_flush".to_string()
         ),
       ]

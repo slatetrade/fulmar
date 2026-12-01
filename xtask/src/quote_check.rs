@@ -555,6 +555,10 @@ const FETCHED: &[u32] = &[
 /// and both counts.
 const UNTRIAGED: &[(&str, usize)] = &[
   ("CHANGELOG.md", 5),
+  ("fulmar-compio/src/handshake/mod.rs", 1),
+  ("fulmar-compio/src/handshake/tests.rs", 1),
+  ("fulmar-reactor/src/handshake/mod.rs", 1),
+  ("fulmar-reactor/src/handshake/tests.rs", 1),
   ("http1-proto/CHANGELOG.md", 1),
   ("http1-proto/src/body/encode.rs", 4),
   ("http1-proto/src/body/mod.rs", 5),
@@ -576,10 +580,6 @@ const UNTRIAGED: &[(&str, usize)] = &[
   ("websocket-proto/src/handshake/h1/client.rs", 1),
   ("websocket-proto/src/handshake/h1/server.rs", 6),
   ("websocket-proto/src/negotiation.rs", 3),
-  ("wren-compio/src/handshake/mod.rs", 1),
-  ("wren-compio/src/handshake/tests.rs", 1),
-  ("wren-reactor/src/handshake/mod.rs", 1),
-  ("wren-reactor/src/handshake/tests.rs", 1),
   ("xtask/src/handshake_diff.rs", 1),
   ("xtask/src/quote_check.rs", 3),
 ];
