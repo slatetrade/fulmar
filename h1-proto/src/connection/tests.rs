@@ -10441,6 +10441,171 @@ Connection: Upgrade\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n";
       .expect("the edge does not touch what it did not consume");
   }
 
+  // `into_tunnel_with`, the same edge kept reversible until a step commits.
+  // `into_tunnel` is this call with an identity step, so every server-edge test
+  // above runs through it already. What is left is what an identity step cannot
+  // do: fail, return something other than the tunnel, or observe whether it ran.
+
+  /// What an item states, as values that compare: its kind, the number of its
+  /// exchange, and its bytes.
+  type Facts<'a> = (&'static str, Option<u64>, &'a [u8], &'a [u8]);
+
+  /// The `Facts` of `item`. `Item` has no `PartialEq`, because `HeadView` has
+  /// none, so a head is reduced to its block, which its start line is parsed
+  /// out of.
+  fn item_facts<'a>(item: &Item<'a>) -> Facts<'a> {
+    match *item {
+      Item::Head {
+        exchange,
+        view,
+        line: _,
+        interim,
+      } => {
+        let kind = if interim { "interim head" } else { "head" };
+        (kind, Some(exchange.get()), view.block(), &[])
+      }
+      Item::BodyChunk { exchange, data } => ("body", Some(exchange.get()), data, &[]),
+      Item::Trailer {
+        exchange,
+        name,
+        value,
+      } => ("trailer", Some(exchange.get()), name.as_bytes(), value),
+      Item::ExchangeComplete { exchange } => ("complete", Some(exchange.get()), &[], &[]),
+      Item::ExpectContinue { exchange } => ("expect", Some(exchange.get()), &[], &[]),
+      Item::Switched { head, leftover } => ("switched", None, head.block(), leftover),
+    }
+  }
+
+  /// Feeds `input` to two connections in lockstep and requires the same items
+  /// from both, in the same order, ending together on the same consumed count.
+  /// Returns how many items each yielded, so a caller can tell a comparison
+  /// from two runs that yielded nothing.
+  #[track_caller]
+  fn same_items(
+    a: &mut Connection<Server, General>,
+    b: &mut Connection<Server, General>,
+    input: &[u8],
+  ) -> usize {
+    let mut left = a.handle(input);
+    let mut right = b.handle(input);
+    let mut yielded = 0;
+    loop {
+      match (left.next(), right.next()) {
+        (Ok(Some(l)), Ok(Some(r))) => assert_eq!(item_facts(&l), item_facts(&r), "item {yielded}"),
+        (Ok(None), Ok(None)) => break,
+        (l, r) => panic!("the two diverged at item {yielded}: {l:?} against {r:?}"),
+      }
+      yielded += 1;
+    }
+    assert_eq!(left.consumed(), right.consumed());
+    yielded
+  }
+
+  /// A step that fails hands this connection back beside its error, and the
+  /// connection is the one it was. The step goes as far as a step can — it
+  /// writes the 101 on the tunnel it was handed — and only then refuses. Those
+  /// bytes were never sent, so the General connection still owes its answer.
+  ///
+  /// "The one it was" is measured against a twin fed the same bytes and never
+  /// offered: field for field, then by what each writes for the same response,
+  /// then by the items each reads out of the request pipelined behind.
+  #[test]
+  fn into_tunnel_with_hands_back_self_on_a_failed_step() {
+    // One const rather than a `Vec` built from two, for the reason
+    // `a_pipelined_request_survives_the_edge` gives.
+    const PIPELINED: &[u8] = b"GET /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n\
+Connection: Upgrade\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n";
+    const SECOND: &[u8] = b"GET /next HTTP/1.1\r\nHost: h\r\n\r\n";
+
+    let mut offered = Connection::<Server, General>::new();
+    let mut twin = Connection::<Server, General>::new();
+    let consumed = drain(&mut offered, PIPELINED);
+    assert_eq!(drain(&mut twin, PIPELINED), consumed);
+    assert_eq!(PIPELINED.get(consumed..), Some(SECOND));
+
+    let mut switch = [0u8; 128];
+    let refused = offered.into_tunnel_with(|mut tunnel| {
+      let n = tunnel
+        .accept(SWITCH_FIELDS, &mut switch)
+        .expect("the tentative tunnel writes its 101");
+      assert!(
+        switch
+          .get(..n)
+          .is_some_and(|w| w.starts_with(b"HTTP/1.1 101 "))
+      );
+      Err::<(), u8>(7)
+    });
+    let Err((mut back, TunnelWithRefused::Step(error))) = refused else {
+      panic!("a failed step hands the connection back beside its error")
+    };
+    assert_eq!(error, 7);
+    assert_eq!(back.fingerprint(), twin.fingerprint());
+
+    let mut ours = [0u8; 64];
+    let mut theirs = [0u8; 64];
+    let answered = back.send_response(400, b"Bad Request", LENGTH_0, BodyPlan::None, &mut ours);
+    assert_eq!(
+      answered,
+      twin.send_response(400, b"Bad Request", LENGTH_0, BodyPlan::None, &mut theirs)
+    );
+    let n = answered.expect("the answer is still owed and still writable");
+    assert_eq!(ours.get(..n), theirs.get(..n));
+
+    assert_eq!(
+      same_items(&mut back, &mut twin, SECOND),
+      2,
+      "the pipelined request's head, then its end"
+    );
+  }
+
+  /// A step that succeeds commits the switch, and its value is what the call
+  /// returns. This one drops the tunnel it was handed rather than keeping it.
+  #[test]
+  fn into_tunnel_with_returns_the_steps_value() {
+    let value = server_with_upgrade_read()
+      .into_tunnel_with(|_tunnel| Ok::<u32, u8>(42))
+      .expect("every gate passes and the step commits");
+    assert_eq!(value, 42);
+  }
+
+  /// Every gate runs before the step, from both functions `into_tunnel` runs
+  /// them in: a request that offered nothing fails the first function's, and a
+  /// request that stated `close` passes it and fails the second's. Either way
+  /// the step never runs, and the connection comes back still owing its answer.
+  #[test]
+  fn into_tunnel_with_never_runs_the_step_on_a_refused_transition() {
+    use core::cell::Cell;
+
+    const NO_OFFER: &[u8] = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+    const STATES_CLOSE: &[u8] = b"GET /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n\
+Connection: Upgrade, close\r\n\r\n";
+
+    for (request, gate) in [
+      (NO_OFFER, TransitionRefused::NO_UPGRADE_OFFERED),
+      (STATES_CLOSE, TransitionRefused::NOT_OPEN),
+    ] {
+      let mut c = Connection::<Server, General>::new();
+      drain(&mut c, request);
+      let ran = Cell::new(false);
+      let refused = c.into_tunnel_with(|_tunnel| {
+        ran.set(true);
+        Ok::<(), u8>(())
+      });
+      let Err((mut back, TunnelWithRefused::Transition(why))) = refused else {
+        panic!("a refused transition hands the connection back")
+      };
+      assert_eq!(why, gate);
+      assert!(!ran.get(), "a refused transition never runs the step");
+      let mut out = [0u8; 64];
+      assert!(
+        back
+          .send_response(400, b"Bad Request", LENGTH_0, BodyPlan::None, &mut out)
+          .is_ok(),
+        "the answer is still owed and still writable"
+      );
+    }
+  }
+
   // The client transition. `take_over`'s own gates (5-8) are proven above
   // against the server's native path; what is left is this edge's own three
   // gates, and the two gate-5-8 cases only a client can reach at all.

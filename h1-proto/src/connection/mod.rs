@@ -93,7 +93,7 @@ use crate::{
 
 pub use outbound::{BodyPlan, NO_TRAILERS};
 use tunnel::TunnelPhase;
-pub use tunnel::{ClientTunnelOutcome, HeadBinding, ServerTunnelRequest};
+pub use tunnel::{ClientTunnelOutcome, HeadBinding, ServerTunnelRequest, TunnelWithRefused};
 
 // The no-buffer budget, checked at module scope so that every `cargo check` on
 // every tier enforces it — inside a `#[test]` it would only fire under `cargo
@@ -2304,7 +2304,7 @@ pub(crate) fn latch(
 /// | `send_body`, `finish_body` | **yes, on a CLIENT only**, through `body_sendable` | a client's outbound body is the REQUEST, and a refused response leaves it no exchange to complete; a server's outbound body IS the answer and must finish |
 /// | `send_error_response` | **no** — vacuous | requires `Lifecycle::Failed` with `SendState::ErrorOwed`, and a refusal never calls [`latch`], so `Failed` is unreachable from it |
 /// | `open_request` (client) | **no** — subsumed | refused in BOTH windows by `ONE_REQUEST_AT_A_TIME`, since a refused body means an exchange is outstanding and the receive side is not idle; and by `sendable()` once the refusal has drained the connection |
-/// | Tunnel `open_upgrade`, `open_connect`, `send_interim`, `accept`, `reject` | **no** — unreachable | reaching any of them needs `into_tunnel`, refused in window one by `REQUEST_INCOMPLETE` (a server's receive side sits in `Body`, not `AwaitingRearm`) or `EXCHANGE_IN_FLIGHT` (a client's exchange is outstanding), and in window two by `take_over`'s `Lifecycle::Open` gate and its queued-`Event` gate |
+/// | Tunnel `open_upgrade`, `open_connect`, `send_interim`, `accept`, `reject` | **no** — unreachable | reaching any of them needs `into_tunnel` or a server's `into_tunnel_with`, which run the same gates, refused in window one by `REQUEST_INCOMPLETE` (a server's receive side sits in `Body`, not `AwaitingRearm`) or `EXCHANGE_IN_FLIGHT` (a client's exchange is outstanding), and in window two by `take_over`'s `Lifecycle::Open` gate and its queued-`Event` gate |
 ///
 /// [`State::Refused`]: crate::body::BodyDecoder::is_refused
 /// [`Items::limit_body`]: crate::Items::limit_body

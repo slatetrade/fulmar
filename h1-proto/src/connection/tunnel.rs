@@ -72,7 +72,7 @@
 //! announces no content it will not send, and the head that switches carries no
 //! framing field at all.
 
-use core::marker::PhantomData;
+use core::{convert::Infallible, marker::PhantomData};
 
 use crate::{
   connection::{
@@ -639,7 +639,7 @@ pub(crate) enum TunnelPhase {
   /// | originate | `open_request`'s offer branch (`Client, General`) | GUARDED — [`TAKEOVER_STATES_NO_CLOSE`] |
   /// | originate | [`open_upgrade`](Connection::open_upgrade) (`Client, Tunnel`) | GUARDED — [`TAKEOVER_STATES_NO_CLOSE`] |
   /// | receive | `classify`'s upgrade arm (`Server, Tunnel`) | GUARDED — [`HANDSHAKE_STATES_CLOSE`] |
-  /// | receive | `into_tunnel`/`take_over` (`_, General`) | GUARDED BY A CALLER — `commit_head`'s `peer_close_effects` takes the lifecycle out of `Open`, and `take_over` refuses `TransitionRefused::NOT_OPEN` |
+  /// | receive | `into_tunnel`/`take_over` (`_, General`) and `into_tunnel_with` (`Server, General`) | GUARDED BY A CALLER — `commit_head`'s `peer_close_effects` takes the lifecycle out of `Open`, and `take_over` refuses `TransitionRefused::NOT_OPEN` |
   /// | emit | [`accept`](Connection::accept)'s 101 branch (`Server, Tunnel`) | GUARDED — [`TAKEOVER_STATES_NO_CLOSE`] |
   /// | emit | `send_interim`/`send_response` (`Server, General`) | STRUCTURALLY EXCLUDED — a 101 is refused outright (`SWITCHING_NEEDS_TUNNEL`), so this mode cannot emit one |
   /// | accept | `inbound::switch_or_fault` (`Client, General`) | GUARDED — [`SWITCH_AFTER_CLOSE`](super::inbound::SWITCH_AFTER_CLOSE) |
@@ -1705,6 +1705,35 @@ impl Connection<Server, Tunnel> {
   }
 }
 
+/// Why [`into_tunnel_with`](Connection::into_tunnel_with) handed its connection
+/// back: one of the transition's gates refused, or the caller's step did.
+///
+/// The connection travels BESIDE this value, in the call's `Err`, and comes back
+/// the same either way: unchanged, so whatever it owed its peer it still owes.
+/// This says which side refused — the gates, which run before the step, or the
+/// step itself.
+///
+/// Not `#[non_exhaustive]`, unlike [`ClientTunnelOutcome`]: the call has
+/// exactly two places to fail, so a caller matches both arms with no wildcard. A
+/// third would be a change to what the call does, not to what it reports.
+#[derive(Debug)]
+pub enum TunnelWithRefused<E> {
+  /// One of the gates [`into_tunnel`](Connection::into_tunnel) applies refused
+  /// the transition — the same gate, named by the same [`TransitionRefused`],
+  /// that `into_tunnel` would have returned. The step never ran.
+  Transition(TransitionRefused),
+  /// The step returned `Err`, and this is its error, unchanged.
+  ///
+  /// If the step kept the rule in [`into_tunnel_with`](Connection::into_tunnel_with)
+  /// — the tunnel does not outlive an `Err`, neither inside `E` nor anywhere else
+  /// the step can reach — the tunnel it was handed is gone. Whatever the step
+  /// wrote into the caller's buffers is unsent unless the step or the caller sent
+  /// it, and must stay so: the connection that came back is the one that still
+  /// owes the answer, and a step must not send what it wrote, because sending is
+  /// what commits.
+  Step(E),
+}
+
 // `into_tunnel`'s `Err` pairs a whole `Connection` with `TransitionRefused`,
 // which is the pair `clippy::result_large_err` measures on the `#[allow]`
 // below — not the bare `Connection` that `connection::mod`'s own size asserts
@@ -1779,15 +1808,105 @@ impl Connection<Server, General> {
   // measures — since a tuple is not a `Connection` that assert reaches.
   #[allow(clippy::result_large_err)]
   pub fn into_tunnel(self) -> Result<Connection<Server, Tunnel>, (Self, TransitionRefused)> {
+    // The identity step: the tunnel is the value, and a step that cannot fail
+    // leaves the gates as the only refusal. `TunnelWithRefused::Step` holds an
+    // `Infallible` here, so it is uninhabited and its arm is not written.
+    match self.into_tunnel_with(Ok::<_, Infallible>) {
+      Ok(tunnel) => Ok(tunnel),
+      Err((connection, TunnelWithRefused::Transition(refused))) => Err((connection, refused)),
+    }
+  }
+
+  /// Answers an upgrade request by switching (RFC 9110 §7.8), as
+  /// [`into_tunnel`](Self::into_tunnel) does, but gives this connection up only
+  /// once `step` has succeeded on the tunnel.
+  ///
+  /// The tunnel is built from a BORROW of this connection, through every gate
+  /// `into_tunnel` applies and in the same order, so it is the tunnel
+  /// `into_tunnel` would have returned. It is handed to `step`, which is where a
+  /// caller writes the answer: the 100 (Continue) when one is still owed, then
+  /// the 101. Then:
+  ///
+  /// - `Ok(value)` is the commit point. This connection is spent, the tunnel
+  ///   was the step's to keep or to drop, and `value` is what the call returns.
+  /// - `Err(error)` hands this connection back, unchanged, beside the error. If
+  ///   the step kept the rule under "What a step must not do" below, the tunnel
+  ///   is dropped, and nothing the step did to it reaches this connection.
+  ///
+  /// `into_tunnel` is this call with a step that keeps the tunnel and cannot
+  /// fail.
+  ///
+  /// # Reversible until the step commits
+  ///
+  /// `into_tunnel` is consuming because a switch the peer has read cannot be
+  /// taken back. Until the caller sends what the step wrote, the peer has read
+  /// nothing: those bytes are in a buffer the caller owns, and this connection is
+  /// still the one that owes the answer. So a step may write the 100, or the 101
+  /// itself, and still fail on something after it; the caller drops what the
+  /// step wrote and answers on the connection that comes back. That holds only
+  /// while nothing has sent those bytes, and the step must not be the one to
+  /// send them: sending is what commits, so it belongs after `Ok`.
+  ///
+  /// # The 100 (Continue) the request is owed
+  ///
+  /// RFC 9110 §7.8 puts a 100 before the 101 when the request carried
+  /// `Expect: 100-continue` beside its offer and no 100 has answered it yet. The
+  /// tunnel carries that fact over from this connection's exchange: its
+  /// [`owes_continue`](Connection::owes_continue) answers `true`, and its
+  /// [`accept`](Connection::accept) refuses the 101 until the tunnel's own
+  /// `send_interim` has written the 100. A 100 already sent on this connection
+  /// discharged the order, and the tunnel owes none.
+  ///
+  /// # What a step must not do
+  ///
+  /// The tunnel must not outlive an `Err`: neither inside `E`, nor stored
+  /// anywhere the step can reach (a captured `&mut`, a cell). An `Err` hands
+  /// this connection back, so a tunnel that escaped beside it would be a SECOND
+  /// connection over the one transport, each taking the next byte as its own.
+  /// This is documented and not enforced, as is every other way of building a
+  /// second `Connection` over the same bytes; a step keeps it by returning an
+  /// error that holds no tunnel, and by storing the tunnel nowhere that outlasts
+  /// the step.
+  ///
+  /// Nor may a step send what it wrote: sending is what commits, so it belongs
+  /// after `Ok`.
+  ///
+  /// # Errors
+  ///
+  /// Returns this connection unchanged beside the reason, so whatever it owed
+  /// its peer it still owes:
+  ///
+  /// - [`TunnelWithRefused::Transition`] when a gate refuses. It names the
+  ///   [`TransitionRefused`] that `into_tunnel` would have returned, and the
+  ///   step never runs.
+  /// - [`TunnelWithRefused::Step`] when the step returns `Err`, with that error
+  ///   unchanged.
+  // The large `Err` is `into_tunnel`'s, for `into_tunnel`'s reason: a refusal
+  // hands back the connection whose answer is still owed, and the lint's remedy
+  // is a box this crate does not allocate. `connection::mod` const-asserts the
+  // `Connection` half; the other half carries the step's `E`, which the caller
+  // picks, so there is no fixed pair here for an assertion to bound.
+  #[allow(clippy::result_large_err)]
+  pub fn into_tunnel_with<T, E>(
+    self,
+    step: impl FnOnce(Connection<Server, Tunnel>) -> Result<T, E>,
+  ) -> Result<T, (Self, TunnelWithRefused<E>)> {
     // The gates about the REQUEST first, then the gates about the CONNECTION:
-    // see `take_over` for why the split is where it is.
+    // see `take_over` for why the split is where it is. Both take `self` by
+    // reference, so a refusal hands it back as it was.
     let handshake = match self.offered_switch() {
       Ok(handshake) => handshake,
-      Err(refused) => return Err((self, refused)),
+      Err(refused) => return Err((self, TunnelWithRefused::Transition(refused))),
     };
-    match take_over(&self, TunnelPhase::Handshaking(handshake)) {
-      Ok(tunnel) => Ok(tunnel),
-      Err(refused) => Err((self, refused)),
+    let tunnel = match take_over(&self, TunnelPhase::Handshaking(handshake)) {
+      Ok(tunnel) => tunnel,
+      Err(refused) => return Err((self, TunnelWithRefused::Transition(refused))),
+    };
+    // The commit point. The tunnel is a value of its own, so whatever the step
+    // does to it stays with it, and `self` is given up only on `Ok`.
+    match step(tunnel) {
+      Ok(value) => Ok(value),
+      Err(error) => Err((self, TunnelWithRefused::Step(error))),
     }
   }
 

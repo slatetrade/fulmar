@@ -76,6 +76,7 @@ pub mod validate;
 pub use connection::{
   BodyPlan, BodyProgress, Client, ClientTunnelOutcome, Connection, General, HeadBinding, Limits,
   Mode, NO_TRAILERS, Role, Server, ServerTunnelRequest, TransitionRefused, Transport, Tunnel,
+  TunnelWithRefused,
 };
 pub use error::{Error, H1Error, MalformedDetail, Refusal, SuggestedStatus};
 pub use event::{Event, ExchangeId, Item, Items, StartLine};

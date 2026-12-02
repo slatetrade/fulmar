@@ -646,11 +646,16 @@ two recipients that resolve it differently.
   values, `chunked` that is not the final coding in a request.
 - Every protocol-violation error carries a byte offset (`MalformedDetail`) and,
   where a server would answer, a `SuggestedStatus` (400 / 414 / 431 / 501 / 505).
-- A [`no-panic`] link-time test (`tests/no_panic.rs`) proves eleven leaf
-  primitives compile to panic-free code in release: the head-end scanner, the
-  status-line and chunk-size parsers, the §5.6.6 parameterised-list walk, the
-  §12.4.2 `qvalue` reader, the §12.5.1 weight selection, the FNV-1a head digest,
-  and the inbound body budget's four leaves. Every argument at every call site
+- A [`no-panic`] link-time test (`tests/no_panic.rs`) proves ten primitives
+  compile to panic-free code in release: the head-end scanner, the status-line
+  and chunk-size parsers, the FNV-1a head digest, the inbound body budget's four
+  leaves, `OwnedHead::view` together with the `header` walk over the view it
+  rebuilds, and the server mode edge `into_tunnel_with`, run with a trivial
+  step. The §5.6.6 parameterised-list walk, the §12.4.2 `qvalue` reader and the
+  §12.5.1 weight selection are proved in `http-semantics/tests/no_panic.rs`,
+  beside the code they cover. `OwnedHead::from` and `OwnedHead::clone` are
+  absent from the proof on purpose: each allocates, and a failed allocation runs
+  the global allocation-error handler. Every argument at every call site
   goes through `core::hint::black_box`, which is load-bearing rather than
   decorative: a shim called with compile-time constants is folded away before
   the guard can act, so the symbol that would fail the link is never emitted and

@@ -284,6 +284,22 @@ its own.
   same step — and a caller told a different reason on different runs could act on
   none of them. Branch by comparing against the named constants; `reason()` and
   `Display` write the same string for a log line.
+- `Connection::<Server, General>::into_tunnel_with(step)` is the server edge
+  kept reversible until a caller's step commits. It runs `into_tunnel`'s gates
+  in `into_tunnel`'s order, builds the same tunnel from a borrow of the
+  connection, and hands it to `step`, which writes the answer. `Ok(value)`
+  spends the connection and returns `value`. `Err(error)` hands the connection
+  back, unchanged, as `Err((connection, TunnelWithRefused::Step(error)))`:
+  nothing the step wrote reaches the peer until it is sent. A refused gate
+  returns `TunnelWithRefused::Transition` and never runs the step. The tunnel
+  must not outlive an `Err`, neither inside the error nor stored anywhere the
+  step can reach, since an escaped tunnel is a second connection over one
+  transport; that is documented, not enforced. Nor may a step send what it
+  wrote: sending is what commits, so it belongs after `Ok`.
+  `into_tunnel` is this call with an identity step, and its own documentation now
+  points here for a caller whose answer can still fail. `TunnelWithRefused<E>`
+  derives `Debug`, `Copy`, `Clone`, `Eq` and `PartialEq`, each as far as `E`
+  does. The `no-panic` link proof shims it with a trivial step.
 - **Head binding**: `Connection::<Server, Tunnel>::head_binding` answers whether
   a head the caller is holding is the head that armed this connection's
   handshake — the identity no signature can state, since `into_tunnel` CONSUMES
@@ -305,7 +321,9 @@ its own.
   the RFCs close those sets, so a consumer may match them exhaustively. Nor is
   `HeadBinding`, whose three answers are closed by the question rather than by a
   spec: a head either armed this connection's handshake, did not, or has no
-  handshake to have armed.
+  handshake to have armed. Nor is `TunnelWithRefused`: a refused gate and a
+  refused step are the only two ways `into_tunnel_with` hands its connection
+  back.
 - **Errors**: every protocol violation carries a byte offset
   (`MalformedDetail { at, what }`) and, where a server would answer, a
   `SuggestedStatus` (400 / 414 / 431 / 501 / 505).

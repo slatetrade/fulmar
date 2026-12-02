@@ -1,5 +1,49 @@
 # UNRELEASED
 
+## `h1-proto` — `into_tunnel_with`, a switch that stays reversible until the step commits
+
+`Connection<Server, General>::into_tunnel` commits the RFC 9110 §7.8 switch when
+it returns, before anything has been written. A check that can only run after
+that point — the upgrade layer's, against the tunnel it was handed — then leaves
+a caller whose answer is not a 101 holding a tunnel, where a refusal ends the
+connection, instead of the keep-alive connection that owes the answer.
+
+### Added
+
+- **`Connection::<Server, General>::into_tunnel_with(step)`**, on every tier. It
+  runs the gates `into_tunnel` runs, in the same order, builds the same tunnel
+  from a borrow of the connection, and hands it to `step`, which is where the
+  caller writes the answer.
+  - **`Ok(value)` commits.** The General connection is spent, and `value` is
+    what the call returns.
+  - **`Err(error)` hands the connection back**, unchanged, as
+    `Err((connection, TunnelWithRefused::Step(error)))`. Until what the step
+    wrote is sent, the peer has read nothing, so the General connection still
+    owes the answer, and the caller drops the step's bytes.
+  - **A refused gate** returns `TunnelWithRefused::Transition`, naming the
+    `TransitionRefused` that `into_tunnel` would have returned, and the step
+    never runs.
+  - **The 100 (Continue) travels with the tunnel.** When the request asked for
+    one and none has been sent, the tunnel's `owes_continue()` is `true` and its
+    `accept` refuses the 101 until the 100 has been written, exactly as on the
+    tunnel `into_tunnel` returns.
+  - **The tunnel must not outlive an `Err`.** Neither inside `E`, nor stored
+    anywhere the step can reach (a captured `&mut`, a cell): a tunnel that
+    escaped beside the returned connection would be a second connection over
+    one transport. That is documented, not enforced, like every other way of
+    building a second `Connection` over the same bytes. Nor may a step send
+    what it wrote: sending is what commits, so it belongs after `Ok`.
+  - `into_tunnel` is now this call with an identity step, so the two cannot
+    drift apart. Its signature and its behaviour are unchanged.
+- **`TunnelWithRefused<E>`**, re-exported at the crate root and from
+  `connection`. It is not `#[non_exhaustive]`: a refused gate and a refused step
+  are the call's only two outcomes, so a caller matches both arms with no
+  wildcard. It derives `Debug`, `Copy`, `Clone`, `Eq` and `PartialEq`, each as
+  far as `E` does.
+- **The `no-panic` link proof** shims `into_tunnel_with` with a trivial step,
+  under fat LTO: the gates, run from a borrow, the commit, and the hand-back on
+  either refusal.
+
 ## `h1-proto` — an owned head, for a caller that keeps one across calls
 
 A `HeadView` borrows the driver's input buffer, so a state machine embedding

@@ -21,7 +21,11 @@
 //! functions that carry the whole of the body bound's arithmetic — `charge` in
 //! particular runs once per payload item the crate hands over. So is
 //! `OwnedHead::view`, together with the field walk a `header` lookup runs over
-//! the view it rebuilds.
+//! the view it rebuilds. And so is `Connection<Server, General>::into_tunnel_with`,
+//! with a trivial step: the server mode edge's gates, run from a borrow, the
+//! commit, and the hand-back on either refusal. The connection it is handed has
+//! read its request outside the shim, because reading one is the receive FSM,
+//! which is a smoke below.
 //!
 //! Two public calls are ABSENT, deliberately: `OwnedHead::from` and
 //! `OwnedHead::clone`. Each allocates a copy of the block, and a failed
@@ -321,6 +325,68 @@ X-Raw: caf\xC3\xA9\r\n\r\n";
     None
   );
   assert_eq!(shim_owned_head_view(black_box(&owned), black_box("")), None);
+}
+
+// ── the reversible server mode edge ───────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `Connection<Server, General>::into_tunnel_with` with a trivial
+  /// step: the transition's gates, run from a borrow, the commit, and the
+  /// hand-back on either refusal.
+  ///
+  /// The step commits or refuses on `commit`, which the caller makes opaque, so
+  /// both of its outcomes are compiled; a connection that fails a gate reaches
+  /// the third. Returns which of the three happened, so no arm can be dropped as
+  /// dead.
+  fn shim_into_tunnel_with(
+    connection: h1_proto::Connection<h1_proto::Server, h1_proto::General>,
+    commit: bool,
+  ) -> u8 {
+    match connection.into_tunnel_with(|_tunnel| if commit { Ok(0u8) } else { Err(()) }) {
+      Ok(committed) => committed,
+      Err((_, h1_proto::TunnelWithRefused::Transition(_))) => 1,
+      Err((_, h1_proto::TunnelWithRefused::Step(()))) => 2,
+    }
+  }
+}
+
+/// A server connection that has read `request` whole and owes its answer,
+/// which is where `into_tunnel_with` is called.
+///
+/// Built outside the shim: reading a request is the receive FSM, which the
+/// `handle_step` smoke below runs and no shim can hold.
+fn server_after(request: &[u8]) -> h1_proto::Connection<h1_proto::Server, h1_proto::General> {
+  let mut connection = h1_proto::Connection::<h1_proto::Server, h1_proto::General>::new();
+  {
+    let mut items = connection.handle(request);
+    while items.next().expect("a well-formed request").is_some() {}
+  }
+  connection
+}
+
+#[test]
+fn into_tunnel_with_is_panic_free() {
+  const UPGRADE: &[u8] =
+    b"GET /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+  const NO_OFFER: &[u8] = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  // Every gate passes, and the step commits.
+  assert_eq!(
+    shim_into_tunnel_with(black_box(server_after(UPGRADE)), black_box(true)),
+    0
+  );
+  // Every gate passes, and the step refuses: the connection comes back.
+  assert_eq!(
+    shim_into_tunnel_with(black_box(server_after(UPGRADE)), black_box(false)),
+    2
+  );
+  // A request that offered nothing, and no request at all: a gate refuses, and
+  // the step never runs.
+  assert_eq!(
+    shim_into_tunnel_with(black_box(server_after(NO_OFFER)), black_box(true)),
+    1
+  );
+  let idle = h1_proto::Connection::<h1_proto::Server, h1_proto::General>::new();
+  assert_eq!(shim_into_tunnel_with(black_box(idle), black_box(true)), 1);
 }
 
 // ── the inbound body budget's four leaves ─────────────────────────────────────
