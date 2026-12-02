@@ -4,15 +4,17 @@
 //! TCP socket, an HTTP/2 stream (RFC 8441), or an HTTP/3 stream (RFC 9220) —
 //! because those transports change only the opening handshake. Construct it
 //! from the handshake's [`Negotiated`] plus a
-//! [`ConnectionConfig`] and a [`role::Role`](crate::connection::role::Role) value.
+//! [`ConnectionConfig`] and a [`role::Role`] value.
 //!
 //! Receive: feed transport bytes to [`Connection::handle`]; the returned
-//! [`Events`](crate::connection::Events) cursor is a lending iterator whose
+//! [`Events`] cursor is a lending iterator whose
 //! events borrow the cursor and are valid only until the next `next()` call.
 //! Uncompressed payloads are
 //! unmasked **in place** and the chunks point straight into the input —
 //! receive state is O(1) in message size (the inflate path under the
-//! `deflate` feature is the one exception: it buffers each inflated message).
+//! `deflate` feature is the one exception: it inflates each frame run into a
+//! buffer that the next run clears, so it holds one run's output at a time, and
+//! `max_message_size` caps what a message inflates to in all).
 //! Send: the `encode_*` methods serialize straight into your buffer (clients
 //! mask on the copy with a fresh key per frame); only protocol-generated
 //! frames (pong echoes, close) are queued internally and drained via

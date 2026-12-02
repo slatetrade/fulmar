@@ -70,8 +70,9 @@ use rand_core::Rng as RngCore;
 /// - `Sec-WebSocket-Protocol: ` and CRLF put the widest line at 538 bytes,
 ///   about 3% of the 16 KiB head an `h1-proto` peer reads, so the joined
 ///   field can never be why a head is refused.
-/// - It keeps `ClientHandshake` under a kilobyte (760 bytes) on the bare
-///   `no_std` tier, where it may sit on a task stack.
+/// - It keeps `ClientHandshake` under a kilobyte on the bare `no_std` tier,
+///   where it may sit on a task stack. No assertion in this crate measures that
+///   size, so it is a design target and not a checked bound.
 pub const MAX_SUBPROTOCOL_OFFER_BYTES: usize = 512;
 
 /// The refusal, naming the limit. The assertion beside it keeps the number in
