@@ -57,9 +57,14 @@ mod macros;
 /// The HTTP/1.1 core this crate's h1 handshakes are built on.
 ///
 /// Re-exported because the h1 handshake surface NAMES its types:
+/// [`UpgradeOffer::accept`](handshake::h1::UpgradeOffer::accept) takes a
+/// `Connection<Server, General>` by value and hands it back, with a
+/// `TunnelWithRefused`, inside an
+/// [`AcceptRefused`](handshake::h1::AcceptRefused),
+/// [`UpgradeOffer::from_head`](handshake::h1::UpgradeOffer::from_head) and
+/// [`classify`](handshake::h1::ServerHandshake::classify) take a `HeadView`,
 /// [`ServerHandshake::adopt`](handshake::h1::ServerHandshake::adopt) takes a
-/// `Connection<Server, Tunnel>` by value,
-/// [`classify`](handshake::h1::ServerHandshake::classify) takes a `HeadView`, and
+/// `Connection<Server, Tunnel>` by value, and
 /// [`with_connection`](handshake::h1::ClientHandshake::with_connection) takes a
 /// `Connection<Client, Tunnel>`. A type a caller cannot name is one it cannot
 /// build an argument out of.

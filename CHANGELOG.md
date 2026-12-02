@@ -1,5 +1,103 @@
 # UNRELEASED
 
+## `websocket-proto` — `UpgradeOffer`, a one-call upgrade that stays reversible until the 101 is written
+
+A server that answers ordinary HTTP and WebSocket upgrades on one port reads the
+request on a `General` connection, and switches it afterwards. `into_tunnel` is
+one-way, and the checks that can fail on a request, the upgrade layer's, run
+only after it, so a server that switched and then found a bad key held a tunnel
+it had to reject and no keep-alive connection to reject it on. The documentation
+told such a server to validate on a throwaway `Connection::new()` first, and
+that did not close the gap.
+
+### Added
+
+- **`handshake::h1::UpgradeOffer`**, `Copy`, a WebSocket upgrade request that
+  passed RFC 6455 §4.2.1, read from a head a General connection handed out.
+  - **`UpgradeOffer::from_head(&head)`** is pure: it holds no connection and no
+    handshake, so a refused head spends nothing and asking again asks the same
+    question. It runs the checks `classify` runs on a head, in `classify`'s order,
+    and leaves out the three that need a handshake or a connection: the
+    one-request latch, the head-to-connection binding and the outstanding
+    `100 (Continue)`. So it reaches the verdict, and the error, that `classify`
+    reaches on a connection that classified nothing. A head that passes may still
+    be one the connection will not switch on, in three shapes the documentation
+    tabulates, and the connection then refuses before anything is written.
+  - **`UpgradeOffer::accept(connection, accept, extras, leftover, out)`** switches
+    the `Connection<Server, General>` it is given and writes the answer into
+    `out`, or refuses and hands the connection back as it was. It asks
+    `Connection::head_is_current` first, then takes the switch tentatively through
+    `into_tunnel_with`, and the step runs `ServerHandshake::adopt`, `classify`,
+    `PendingUpgrade::validate_accept` and `encode_response`. The switch commits
+    only once the 101 is in `out`, so a failure anywhere before it leaves the
+    connection owing what it owed before the call. The 100 (Continue) comes first
+    in `out` when RFC 9110 §7.8 still owes one.
+  - **`UpgradeOffer::request`** returns the validated `RequestView`.
+  - **To decide later**, keep an `OwnedHead` and call `from_head` on its view when
+    ready.
+  - **On every tier that has `ServerHandshake`, and allocating nothing.**
+    `from_head` and `accept` are recorded absences from the `no-panic` link proof,
+    because their call trees reach into `h1-proto` and that harness runs without
+    fat LTO. A release smoke runs each instead.
+- **`handshake::h1::Upgraded`**: `written`, how many bytes of `out` to send,
+  `negotiated`, the subprotocol and extension grant the 101 states, and
+  `leftover`, what the client sent behind its request, which the WebSocket
+  connection reads first. Its `Debug` prints no leftover byte and no
+  subprotocol.
+- **`handshake::h1::AcceptRefused`**: `reason`, a `TunnelWithRefused` of
+  `ServerHandshakeError`, and `into_parts`, which hands the General connection back
+  by value. The reasons come in the order they are checked: `Step(HeadMismatch)`
+  from `accept`'s own check, `Transition` for a gate of the switch, and `Step`
+  with the handshake's error. The documentation says how each is answered:
+  through `send_response` on the General connection, and not
+  `send_error_response`, with a 426 for an unsupported version.
+- **`h1_proto::TunnelWithRefused` and `TransitionRefused`** are named through the
+  existing `websocket_proto::h1_proto` re-export, which keeps a caller on the same
+  `h1-proto` this crate compiled against.
+
+### Changed
+
+- **`ServerHandshakeError::HeadMismatch`** is also what `accept` answers for an
+  offer whose head is not its connection's current exchange's, before any gate. A
+  stale offer is refused as what it is, and a gate never describes the request the
+  connection holds now. Its message is now
+  `head is not the current exchange's head, or the connection's handshake is a CONNECT`.
+  The refusal is final for that offer on that connection, because a settled
+  exchange is never current again.
+- **Every 426 the rejection writer emits carries `Upgrade: websocket`**, and its
+  one `Connection` list states `close, Upgrade`: RFC 9110 §15.5.22 makes the
+  field a requirement of every 426, and §7.8 makes the `upgrade` option one of
+  every sender of that field. Every other status still states `close` alone, and
+  an extra naming `Upgrade` or `Connection` is still refused on every status.
+  This is `Rejection::unsupported_version` and every 426 built with
+  `Rejection::new`, and so the answers `fulmar-reactor` and `fulmar-compio` send.
+
+### Fixed
+
+- **The module documentation of `connection`** said the inflate path buffers each
+  inflated message. It inflates each frame run into a buffer that the next run
+  clears, so it holds one run's output at a time, and `max_message_size` caps what
+  a message inflates to in all.
+
+### Withdrawn: the seven-step recipe
+
+The documentation no longer teaches the sequence `adopt(Connection::new())`,
+`classify`, discard, `into_tunnel`, `adopt`, `classify` again with
+`validate_accept`, and `encode_response` as a way to validate before switching.
+No wording repairs it, for two reasons. It commits at `into_tunnel()` before
+`validate_accept` and `encode_response`, and both can still fail. And its throwaway
+pre-validation cannot run the 101's own checks, because a throwaway connection
+refuses to write a 101 it never classified. So a caller that followed it to the
+letter could still hold a tunnel with no HTTP connection to answer on. The calls
+themselves stay, with the same signatures and behaviour: `into_tunnel`,
+`ServerHandshake::new`, `handle`, `adopt`, `classify`, `encode_response` and
+`PendingUpgrade::validate_accept`. `adopt` of a tunnel that a committed
+`into_tunnel` returned gives up the all-or-nothing guarantee, and says so.
+`UpgradeOffer::from_head` is the pure pre-validation and `accept` is the switch.
+`into_tunnel`'s documentation now points at `into_tunnel_with`, and the client edge
+is unchanged, because it is taken on an idle connection before the offer is
+written.
+
 ## `http-semantics` — `HttpDate::from_unix_seconds`, a date from a clock
 
 RFC 9110 §6.6.1 has an origin server with a clock send a `Date` field in its
@@ -5519,8 +5617,9 @@ rather than instead of it.
 ### Internals
 
 - **An `Exchange` carries four facts durably** — `expect_unanswered`, `version`,
-  `upgrade_offered` and `head_digest`, which are exactly the four `into_tunnel`
-  reads off it — because a transition is where a transient copy is lost.
+  `upgrade_offered` and `head_digest`, which, with the exchange's own `id`, are
+  exactly what `into_tunnel` reads off it — because a transition is where a
+  transient copy is lost.
   `expect_unanswered` is RFC 9110 §7.8's outstanding `100 (Continue)`: the
   transient copy lives in `RecvState::Body` and is gone by the time an answer is
   written, so both sends that discharge the ask clear the durable copy alongside
@@ -5817,17 +5916,14 @@ connection is unchanged; what is added is a second way in.
 ### Added
 
 - **`ServerHandshake::adopt`**: takes the `Connection<Server, Tunnel>` the caller
-  transitioned, where `new` creates one. It pairs with `classify`, and the pair
-  is also how a caller pre-validates WITHOUT spending a connection: because
-  `Connection::into_tunnel` is one-way, a request that is a valid RFC 9110 §7.8
-  upgrade but an invalid RFC 6455 §4.2.1 handshake leaves a caller that
-  transitioned FIRST holding a tunnel it must reject and no keep-alive HTTP
-  connection left to serve. `adopt(Connection::new())` plus `classify` runs every
-  §4.2.1 check against the head the General pump produced, touching neither that
-  pump's connection nor the throwaway one — `classify` advances nothing — so a
-  rejection costs a discarded handshake and an acceptance is the go-ahead to
-  transition for real. Discarding it is REQUIRED rather than tidy: a refused head
-  spends the one request that handshake is offered.
+  transitioned, where `new` creates one. It pairs with `classify`. Adopting the
+  tunnel that a committed `Connection::into_tunnel` returned gives up the
+  all-or-nothing guarantee, because `into_tunnel` is one-way: a request that is a
+  valid RFC 9110 §7.8 upgrade but an invalid RFC 6455 §4.2.1 handshake leaves that
+  caller holding a tunnel it must reject and no keep-alive HTTP connection left
+  to serve. A head a General pump read goes through `UpgradeOffer` instead, whose
+  `accept` runs `adopt` and `classify` on a tentative tunnel and commits only once
+  the 101 is written.
 - **`ServerHandshake::classify`**: validates the request head the CALLER read,
   where `handle` reads one itself. Nothing binds a borrowed head to a connection
   at compile time, so the binding is stated at RUNTIME:

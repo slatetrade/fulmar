@@ -55,9 +55,13 @@
 //!
 //! A server that speaks ordinary HTTP before it speaks WebSocket reads the
 //! upgrade request on an `h1-proto` General connection — which has the body
-//! machinery a tunnel does not — and takes that crate's mode edge once it
-//! decides to switch. [`ServerHandshake::adopt`] takes the connection that comes
-//! back, and [`classify`](ServerHandshake::classify) validates the head the
+//! machinery a tunnel does not. [`UpgradeOffer`] is the path for the head such
+//! a connection read: [`UpgradeOffer::from_head`] validates it without touching
+//! any connection, and [`UpgradeOffer::accept`] takes that crate's mode edge and
+//! writes the answer in one call, handing the General connection back, still
+//! answerable, when anything refuses. Inside its tentative tunnel `accept` runs
+//! the two steps this module also exposes: [`ServerHandshake::adopt`] takes the
+//! tunnel, and [`classify`](ServerHandshake::classify) validates the head the
 //! caller kept, in place of [`handle`](ServerHandshake::handle) reading one.
 //!
 //! Everything above still holds on that path, and one thing more is weaker
@@ -77,8 +81,8 @@ use crate::{
 };
 use derive_more::{IsVariant, TryUnwrap};
 use h1_proto::{
-  Connection, HeadBinding, HeadView, Headers, RequestLine, Server, ServerTunnelRequest, Target,
-  Tunnel, Version,
+  Connection, General, HeadBinding, HeadView, Headers, RequestLine, Server, ServerTunnelRequest,
+  Target, Tunnel, TunnelWithRefused, Version,
 };
 use http_semantics::grammar::{is_token, token_list_contains};
 
@@ -128,10 +132,10 @@ pub enum ServerHandshakeError {
   #[error("request is not a websocket upgrade")]
   NotAnUpgrade,
 
-  /// The head handed to [`classify`](ServerHandshake::classify) announced a
-  /// version below HTTP/1.1, whose `Upgrade` field RFC 9110 §7.8 makes a server
-  /// MUST ignore — so RFC 6455 §4.2.1 item 1's floor is not met and no 101 can
-  /// answer it.
+  /// The head handed to [`classify`](ServerHandshake::classify) or to
+  /// [`UpgradeOffer::from_head`] announced a version below HTTP/1.1, whose
+  /// `Upgrade` field RFC 9110 §7.8 makes a server MUST ignore — so RFC 6455
+  /// §4.2.1 item 1's floor is not met and no 101 can answer it.
   ///
   /// Distinct from [`UnsupportedVersion`](Self::UnsupportedVersion), which is
   /// RFC 6455 §4.2.1 item 6's `Sec-WebSocket-Version` and is answered with a
@@ -159,9 +163,10 @@ pub enum ServerHandshakeError {
   #[error("this connection did not read this head, or its handshake is a CONNECT")]
   HeadMismatch,
 
-  /// The head handed to [`classify`](ServerHandshake::classify) does not begin
-  /// with an RFC 9112 §3 request-line, so there is no method, request-target or
-  /// version to validate RFC 6455 §4.2.1 against.
+  /// The head handed to [`classify`](ServerHandshake::classify) or to
+  /// [`UpgradeOffer::from_head`] does not begin with an RFC 9112 §3
+  /// request-line, so there is no method, request-target or version to validate
+  /// RFC 6455 §4.2.1 against.
   ///
   /// A view of a RESPONSE head is the reachable case. Distinct from
   /// [`HeadMismatch`](Self::HeadMismatch) on purpose: a status-line head handed
@@ -268,10 +273,11 @@ fn from_h1(error: h1_proto::Error, offset: usize) -> ServerHandshakeError {
 /// application inspects it (path, origin, offers, arbitrary headers) and
 /// decides to accept or reject.
 ///
-/// Reached through the [`PendingUpgrade`] that classified it, and inert on its
-/// own: no function in this crate takes one, which is what keeps an answer from
-/// being validated against another exchange's offers. The borrow ends where the
-/// driver's buffer does, so anything the answer depends on is frozen by
+/// Reached through the [`PendingUpgrade`] that classified it, or through the
+/// [`UpgradeOffer`] that validated it, and inert on its own: no function in this
+/// crate takes one, which is what keeps an answer from being validated against
+/// another exchange's offers. The borrow ends where the driver's buffer does, so
+/// anything the answer depends on is frozen by
 /// [`validate_accept`](PendingUpgrade::validate_accept) before the view goes
 /// away.
 #[derive(Debug, Copy, Clone)]
@@ -647,6 +653,11 @@ pub struct Rejection<'a> {
 impl<'a> Rejection<'a> {
   /// A rejection with the given status (300–599 enforced at encode time)
   /// and reason phrase.
+  ///
+  /// The status decides what [`encode_rejection`](ServerHandshake::encode_rejection)
+  /// writes beside the extras: a 426 carries `Upgrade: websocket` and the
+  /// `upgrade` option in its `Connection` list, whichever constructor made it
+  /// (RFC 9110 §15.5.22 and §7.8), and every other status states `close` alone.
   pub const fn new(status: u16, reason: &'a str) -> Self {
     Self {
       status,
@@ -689,10 +700,11 @@ impl<'a> Rejection<'a> {
 /// # Two ways a request reaches one
 ///
 /// [`new`](Self::new) opens a connection this handshake reads the request on
-/// itself, through [`handle`](Self::handle). [`adopt`](Self::adopt) takes one
-/// the caller already read the request on — an `h1-proto` General connection
-/// it transitioned once it saw RFC 9110 §7.8's offer — and
-/// [`classify`](Self::classify) validates the head the caller kept.
+/// itself, through [`handle`](Self::handle). The second way is for a request
+/// that an `h1-proto` General connection already read, and its entrance is
+/// [`UpgradeOffer`]: [`UpgradeOffer::accept`] runs [`adopt`](Self::adopt) on the
+/// tunnel it builds from that connection, and [`classify`](Self::classify)
+/// validates the head the caller kept.
 ///
 /// The single-handshake rule is ONE rule over both, not one per path: a
 /// handshake is OFFERED a request exactly once, whichever entry point offers it
@@ -708,8 +720,8 @@ impl<'a> Rejection<'a> {
 /// is exactly one correct head for it, and nothing here can show that a second
 /// head is that one. A retry that might be legitimate is indistinguishable from
 /// an attempt to answer a different request on this connection. A caller with
-/// several candidate heads spends a `ServerHandshake` per head, which costs
-/// nothing — see [`adopt`](Self::adopt).
+/// several candidate heads asks [`UpgradeOffer::from_head`] of each, which holds
+/// no handshake and so spends nothing.
 ///
 /// The connection's own idle gate sits behind the latch as a second, narrower
 /// guard that only [`handle`](Self::handle) reaches, and it is not enough on its
@@ -849,8 +861,17 @@ impl ServerHandshake {
     }))
   }
 
-  /// Adopts a connection the caller classified as an upgrade and transitioned
-  /// with [`Connection::into_tunnel`].
+  /// Adopts the tunnel connection that a General connection's upgrade request
+  /// was switched into: the one [`Connection::into_tunnel`] returned, or the one
+  /// [`Connection::into_tunnel_with`] handed its step.
+  ///
+  /// [`UpgradeOffer::accept`] is the entrance for a head a General connection
+  /// read. It runs `adopt` on the tunnel inside the step of `into_tunnel_with`,
+  /// so the switch commits only once the 101 is written, and any failure before
+  /// that hands the General connection back. Adopting a tunnel that a COMMITTED
+  /// `into_tunnel()` returned gives that guarantee up: the General connection is
+  /// spent, so a request that fails here leaves the caller holding a tunnel it
+  /// must reject, with no keep-alive HTTP connection left to answer on.
   ///
   /// The request has already been READ, through the General connection whose
   /// pump has the body machinery a tunnel does not, so [`handle`](Self::handle)
@@ -869,13 +890,15 @@ impl ServerHandshake {
   /// would then write the second request's accept value beside whatever the
   /// first had already settled.
   ///
-  /// # Pre-validating without spending the connection
+  /// # Validating before the switch
   ///
   /// [`Connection::into_tunnel`] is one-way, so a request that is a valid RFC
   /// 9110 §7.8 upgrade but an invalid RFC 6455 §4.2.1 handshake — a bad key, a
-  /// version this crate does not speak, a resource name §4.2.1.1 refuses —
-  /// leaves a caller that transitioned FIRST holding a tunnel it must reject,
-  /// with no keep-alive HTTP connection left to serve.
+  /// version this crate does not speak, a resource name §4.2.1.1 refuses — is
+  /// best found out before any switch. [`UpgradeOffer::from_head`] is the pure
+  /// check for that: it runs the §4.2.1 checks against the head the General
+  /// pump produced and holds no connection. [`UpgradeOffer::accept`] is the
+  /// switch.
   ///
   /// Adopting a FRESH connection is the way round it, and it is the whole
   /// recipe: `ServerHandshake::adopt(Connection::new())` plus
@@ -899,6 +922,7 @@ impl ServerHandshake {
   /// is a `Connection` and four small fields, and none of it allocates.
   ///
   /// [`Connection::into_tunnel`]: h1_proto::Connection::into_tunnel
+  /// [`Connection::into_tunnel_with`]: h1_proto::Connection::into_tunnel_with
   pub const fn adopt(connection: Connection<Server, Tunnel>) -> Self {
     Self {
       connection,
@@ -1234,6 +1258,12 @@ impl ServerHandshake {
   /// Writes a rejection response (e.g. 403, or
   /// [`Rejection::unsupported_version`] for the 426 path), returning its
   /// length. The connection is closed after sending it.
+  ///
+  /// The fields it writes ahead of the extras are keyed on the status. Every
+  /// 426, however it was built, carries `Upgrade: websocket` and states
+  /// `close, Upgrade` in its one `Connection` list; every other status states
+  /// `close` alone. An extra naming `Upgrade` or `Connection` is refused on
+  /// every status, because the writer owns both.
   pub fn encode_rejection(
     &mut self,
     rejection: &Rejection<'_>,
@@ -1345,24 +1375,11 @@ impl<'h> UpgradeOffer<'h> {
   ///
   /// # Answering a refusal
   ///
-  /// A head this refuses is answered on the General connection, which still owes
-  /// the request its final response. That is `send_response`, not
-  /// `send_error_response`, which answers a FAILED connection, and the default
-  /// answer is RFC 6455 §4.2.1's 400.
-  ///
-  /// [`UnsupportedVersion`](ServerHandshakeError::UnsupportedVersion) is
-  /// answered with RFC 6455 §4.2.2's 426 instead. It carries
-  /// `Sec-WebSocket-Version: 13`, `Upgrade: websocket` (RFC 9110 §15.5.22) and
-  /// the `upgrade` option in `Connection` (§7.8 asks it of every sender of
-  /// `Upgrade`). `close` joins the `Connection` list only when `transport()`
-  /// reads `Ending` (RFC 9112 §9.6).
-  ///
-  /// A bodiless answer also carries `Content-Length: 0`: a response with neither
-  /// framing field is close-delimited, and `send_response` refuses that on a
-  /// connection that stays open. An embedder with a clock sends `Date` too (RFC
-  /// 9110 §6.6.1).
-  ///
-  /// That 426, checked:
+  /// A head this refuses is answered on the General connection that read it.
+  /// [`AcceptRefused`] says how and with which status. The one answer whose
+  /// spelling is checked is the 426 for
+  /// [`UnsupportedVersion`](ServerHandshakeError::UnsupportedVersion), written
+  /// here with `send_response`:
   ///
   /// ```
   /// use websocket_proto::h1_proto::{BodyPlan, Connection, General, Item, Server, Transport};
@@ -1448,6 +1465,136 @@ impl<'h> UpgradeOffer<'h> {
   pub const fn request(&self) -> RequestView<'h> {
     self.request
   }
+
+  /// Switches `connection` to the WebSocket protocol and writes the answer
+  /// into `out`, or refuses and hands `connection` back untouched.
+  ///
+  /// ALL OR NOTHING, around the one-way transition. The switch is taken
+  /// tentatively, through [`into_tunnel_with`](Connection::into_tunnel_with),
+  /// and the handshake runs on the tunnel that call builds:
+  /// [`ServerHandshake::adopt`], then
+  /// [`classify`](ServerHandshake::classify) of this offer's head and
+  /// `leftover`, then [`validate_accept`](PendingUpgrade::validate_accept) of
+  /// `accept`, then [`encode_response`](ServerHandshake::encode_response) of
+  /// `extras` into `out`. The switch commits only once the 101 is in `out`, so
+  /// a failure anywhere before that, from the transition's gates to the 101's
+  /// last byte, hands `connection` back as it was, still owing its answer.
+  ///
+  /// `out` receives the `100 (Continue)` first when RFC 9110 §7.8 still owes
+  /// one, because the request stated `Expect: 100-continue` and no 100 has been
+  /// sent on `connection`, and the 101 behind it. [`Upgraded::written`] counts
+  /// both, and one flush sends them in order. After a refusal, `out` may hold
+  /// what the handshake wrote before it failed, and none of it may be sent.
+  ///
+  /// On success `connection` is spent: the transport belongs to the WebSocket
+  /// protocol, whose connection is configured from [`Upgraded::negotiated`]
+  /// and reads [`Upgraded::leftover`] first.
+  ///
+  /// # The connection, the head and the leftover
+  ///
+  /// `connection` is the General connection whose pump handed out the head
+  /// this offer was made from, and it has read the whole request: "complete"
+  /// means the pump has yielded
+  /// [`Item::ExchangeComplete`](h1_proto::Item::ExchangeComplete). After
+  /// [`Item::Head`](h1_proto::Item::Head) alone even a bodiless GET is refused,
+  /// with `REQUEST_INCOMPLETE`, because the connection is still reading the
+  /// request's body, empty as it is. No response may have begun. A
+  /// `100 (Continue)` sent on `connection` while the decision was pending is
+  /// legal, and leaves only the 101 to write.
+  ///
+  /// The decision may come later than the request: keep an `OwnedHead` and
+  /// call [`from_head`](Self::from_head) on its view when ready. An offer
+  /// paired with the wrong connection, or with one that has since answered its
+  /// request and read another, is refused with
+  /// [`HeadMismatch`](ServerHandshakeError::HeadMismatch): the connection
+  /// compares the head with the one that armed it.
+  ///
+  /// `leftover` is what the pump left unconsumed behind the request, in the
+  /// caller's buffer: bytes the client sent after its handshake, which belong
+  /// to the WebSocket connection. [`Upgraded::leftover`] hands the same slice
+  /// back, borrowed from that buffer and not from the head, so the head can go
+  /// before the leftover is read.
+  ///
+  /// The offer is consumed, and it is `Copy`: a retry after a refusal passes
+  /// the same offer again, with the connection the refusal handed back. A
+  /// [`HeadMismatch`](ServerHandshakeError::HeadMismatch) refusal is the
+  /// exception. It is final for that offer on that connection, so the offer is
+  /// dropped and not retried; [`AcceptRefused`] says why.
+  ///
+  /// # How much room `out` needs
+  ///
+  /// [`BufferTooSmall`](ServerHandshakeError::BufferTooSmall)'s `need` counts
+  /// both heads whenever the 100 is owed and `out` holds the 100. When `out`
+  /// cannot hold even the 100, the call fails there, and `need` is the 100's
+  /// size alone, so a caller that sizes `out` from `need` can take two rounds
+  /// to succeed. Size `out` generously instead, for both heads and the extras.
+  ///
+  /// # Errors
+  ///
+  /// [`AcceptRefused`], with `connection` back unchanged and one of two
+  /// reasons:
+  ///
+  /// - [`TunnelWithRefused::Transition`] when a gate of the transition refuses,
+  ///   naming the [`TransitionRefused`](h1_proto::TransitionRefused) that
+  ///   [`into_tunnel`](Connection::into_tunnel) would have returned. Nothing
+  ///   ran and nothing was written. A head that passes
+  ///   [`from_head`](Self::from_head) still meets one in the three shapes
+  ///   listed there.
+  /// - [`TunnelWithRefused::Step`] when the handshake refuses, with its error:
+  ///   [`HeadMismatch`](ServerHandshakeError::HeadMismatch) for an offer made
+  ///   from another request's head;
+  ///   [`SubprotocolNotOffered`](ServerHandshakeError::SubprotocolNotOffered)
+  ///   or [`ExtensionNotOffered`](ServerHandshakeError::ExtensionNotOffered)
+  ///   for an `accept` the request's offers do not legalize;
+  ///   [`Negotiation`](ServerHandshakeError::Negotiation) for a subprotocol
+  ///   longer than
+  ///   [`MAX_SUBPROTOCOL_LEN`](crate::negotiation::MAX_SUBPROTOCOL_LEN);
+  ///   [`InvalidResponseOption`](ServerHandshakeError::InvalidResponseOption)
+  ///   for `extras` that are malformed or name a field the handshake writes;
+  ///   [`BufferTooSmall`](ServerHandshakeError::BufferTooSmall), above; and
+  ///   [`Http`](ServerHandshakeError::Http) for a rule of the 101's own, such
+  ///   as an extra `Content-Length`, which a 101 may not carry.
+  ///
+  /// [`AcceptRefused`] says how each refusal is answered.
+  // The large `Err` carries the General connection back by value, because the
+  // answer it owes is still owed. The lint's remedy is a box, an allocation this
+  // crate does not make on any tier; the assertion below `AcceptRefused` bounds
+  // the size instead.
+  #[allow(clippy::result_large_err)]
+  pub fn accept<'l>(
+    self,
+    connection: Connection<Server, General>,
+    accept: &Accept<'_>,
+    extras: &ExtraHeaders<'_, '_>,
+    leftover: &'l [u8],
+    out: &mut [u8],
+  ) -> Result<Upgraded<'l>, AcceptRefused> {
+    let head = *self.request.head();
+    let switched = connection.into_tunnel_with(
+      |tunnel| -> Result<(usize, Negotiated), ServerHandshakeError> {
+        let mut handshake = ServerHandshake::adopt(tunnel);
+        // `classify` answers `Upgrade` whenever it answers `Ok`. Were it ever to
+        // answer anything else, no request would be recorded and nothing
+        // validated, and `encode_response` would refuse to write a 101: with no
+        // key kept it answers `InvalidKey`, before it reaches an answer nobody
+        // validated. So no arm here decides anything of its own.
+        if let ServerProgress::Upgrade(mut pending) = handshake.classify(&head, leftover)? {
+          pending.validate_accept(accept)?;
+        }
+        handshake.encode_response(extras, out)
+      },
+    );
+    match switched {
+      // The leftover handed in, not the pending upgrade's copy of it: that copy
+      // is tied to the head as well, and `'l` is the caller's buffer alone.
+      Ok((written, negotiated)) => Ok(Upgraded {
+        written,
+        negotiated,
+        leftover,
+      }),
+      Err((connection, reason)) => Err(AcceptRefused { connection, reason }),
+    }
+  }
 }
 
 impl core::fmt::Debug for UpgradeOffer<'_> {
@@ -1459,6 +1606,130 @@ impl core::fmt::Debug for UpgradeOffer<'_> {
       .finish_non_exhaustive()
   }
 }
+
+/// The switch [`UpgradeOffer::accept`] made: how much of `out` it wrote, and
+/// what the WebSocket connection starts from.
+///
+/// `'l` is the caller's buffer the leftover is borrowed from, and nothing else:
+/// an `Upgraded` keeps neither the head nor the offer borrowed.
+#[derive(Debug)]
+pub struct Upgraded<'l> {
+  /// The bytes written at the front of `out`.
+  written: usize,
+  /// What the 101 agreed.
+  negotiated: Negotiated,
+  /// The `leftover` handed to `accept`.
+  leftover: &'l [u8],
+}
+
+impl<'l> Upgraded<'l> {
+  /// How many bytes at the front of `out` to send: the `100 (Continue)` when
+  /// one was owed, then the 101, in that order.
+  pub const fn written(&self) -> usize {
+    self.written
+  }
+
+  /// The subprotocol and the extension grant the 101 states, which the
+  /// WebSocket connection is configured with. The 101 was written from this
+  /// value, so the two cannot disagree.
+  pub const fn negotiated(&self) -> &Negotiated {
+    &self.negotiated
+  }
+
+  /// The `leftover` handed to [`accept`](UpgradeOffer::accept): what the
+  /// client sent behind its request, and so the first bytes the WebSocket
+  /// connection reads.
+  pub const fn leftover(&self) -> &'l [u8] {
+    self.leftover
+  }
+}
+
+/// A refused [`UpgradeOffer::accept`]: the General connection, handed back
+/// untouched and owing whatever it owed before the call, and why.
+///
+/// [`reason`](Self::reason) reads why. [`into_parts`](Self::into_parts) hands
+/// the connection back BY VALUE, so it goes back where it was taken from. What
+/// it owes is usually the request's final response. It owes nothing while it is
+/// between exchanges, and a failed connection may still owe its one error
+/// response.
+///
+/// # Answering a refusal
+///
+/// A head [`UpgradeOffer::from_head`] refuses, and any `AcceptRefused`, is
+/// answered on the General connection with whatever that connection still
+/// owes. For a refused head that is an ordinary final response, through
+/// [`send_response`](h1_proto::Connection::send_response), so keep-alive
+/// survives unless the response states `close`. It is not
+/// [`send_error_response`](h1_proto::Connection::send_error_response), which
+/// answers a connection a protocol violation failed: an upgrade request the
+/// WebSocket layer refuses arrived on an open connection that still owes its
+/// answer.
+///
+/// No error is mapped to a status here. The defaults:
+///
+/// - RFC 6455 §4.2.1's 400, for a head `from_head` refuses and for a
+///   [`Transition`](TunnelWithRefused::Transition) refusal the request itself
+///   caused: `NO_UPGRADE_OFFERED`, `NOT_OPEN` after the request stated
+///   `close`, and `READ_CLOSED`.
+/// - Not the client's error, for a [`Step`](TunnelWithRefused::Step) refusal,
+///   which comes from the caller's own `Accept`, extras, buffer or pairing,
+///   nor for `REQUEST_INCOMPLETE` and `ANSWER_BEGUN`, which say the call came
+///   before the request was read or after its answer had begun. Fix the call
+///   and retry, or answer 500, the class RFC 9110 §15.6 gives a server that
+///   knows it erred.
+/// - `NO_EXCHANGE` owes nothing: no request is in flight to answer.
+/// - When [`transport()`](h1_proto::Connection::transport) reads
+///   [`Ending`](h1_proto::Transport::Ending), the response states `close` in
+///   its `Connection` field, as RFC 9112 §9.6 asks.
+/// - An embedder with a clock also sends `Date`, which RFC 9110 §6.6.1
+///   requires on every 4xx. `http-semantics`'s `HttpDate::from_unix_seconds`
+///   builds one from the clock's reading.
+/// - A response sent with [`BodyPlan::None`](h1_proto::BodyPlan::None) also
+///   carries `Content-Length: 0`. A response with neither framing field is
+///   delimited by the connection's close, and `send_response` refuses that on
+///   a connection that stays open.
+///
+/// [`UnsupportedVersion`](ServerHandshakeError::UnsupportedVersion) from
+/// `from_head` is answered with RFC 6455 §4.2.2's 426 rather than the 400. It
+/// carries `Sec-WebSocket-Version: 13`, `Upgrade: websocket` (RFC 9110
+/// §15.5.22) and the `upgrade` option in `Connection` (§7.8 asks it of every
+/// sender of `Upgrade`), and `close` joins the `Connection` list only when
+/// `transport()` reads `Ending`, as above.
+/// [`from_head`](UpgradeOffer::from_head)'s documentation shows that answer,
+/// checked.
+#[derive(Debug)]
+pub struct AcceptRefused {
+  /// The General connection `accept` was handed, as it was handed.
+  connection: Connection<Server, General>,
+  /// The transition's gate, or the handshake's error.
+  reason: TunnelWithRefused<ServerHandshakeError>,
+}
+
+impl AcceptRefused {
+  /// Why `accept` refused: a gate of the transition, which ran before
+  /// anything else, or the handshake's own error.
+  pub const fn reason(&self) -> &TunnelWithRefused<ServerHandshakeError> {
+    &self.reason
+  }
+
+  /// The connection, by value and as it was, owing whatever it owed before the
+  /// call; and why `accept` refused.
+  pub fn into_parts(
+    self,
+  ) -> (
+    Connection<Server, General>,
+    TunnelWithRefused<ServerHandshakeError>,
+  ) {
+    (self.connection, self.reason)
+  }
+}
+
+// `accept`'s `Err` pairs a whole General connection with the reason, which is
+// the value `clippy::result_large_err` measures on the `#[allow]` there. Held
+// to the budget `h1-proto` holds its own refused-switch pair to, so a reason
+// that grew shows here: the lint is allowed on `accept`, and would not report
+// it.
+const _: () = assert!(core::mem::size_of::<AcceptRefused>() <= 256);
 
 /// RFC 9110 §7.8's offer as far as a head states it on its own: an HTTP/1.1
 /// request whose `Connection` names `upgrade`, checked in that order.
@@ -1532,14 +1803,16 @@ fn expectation_matches(owed: bool, fields: &RequestFields<'_>) -> bool {
 /// and whose target grammar it has already validated, yielding the view an
 /// answer is checked against.
 ///
-/// The ONE implementation of §4.2.1, shared by the two ways a request reaches a
-/// handshake — [`handle`](ServerHandshake::handle), which reads it through the
-/// tunnel, and [`classify`](ServerHandshake::classify), which adopts one the
-/// caller read — so the two cannot come to enforce the section differently.
-/// What is deliberately NOT here is what the two paths know differently: the
-/// tunnel proved RFC 9110 §7.8's `Connection: upgrade` half and the HTTP/1.1
-/// floor as it classified the head, and a caller-supplied head has had neither
-/// proved, so `classify` states both itself before calling this.
+/// The ONE implementation of §4.2.1, shared by the three ways a request reaches
+/// it — [`handle`](ServerHandshake::handle), which reads it through the tunnel,
+/// [`classify`](ServerHandshake::classify), which adopts one the caller read,
+/// and [`UpgradeOffer::from_head`], which holds no connection at all — so the
+/// three cannot come to enforce the section differently. What is deliberately
+/// NOT here is what the paths know differently: the tunnel proved RFC 9110
+/// §7.8's `Connection: upgrade` half and the HTTP/1.1 floor as it classified
+/// the head, and a caller-supplied head has had neither proved, so `classify`
+/// and `from_head` state both themselves, through one shared function, before
+/// calling this.
 fn websocket_request<'a>(
   head: HeadView<'a>,
   request: &RequestLine<'a>,
@@ -1560,10 +1833,11 @@ fn websocket_request<'a>(
   // WHICH protocol is a WebSocket rule, and what the caller proved before
   // getting here differs by path: `handle`'s connection proved BOTH halves of
   // RFC 9110 §7.8 as it classified the head, so the field is known present and
-  // known to name some protocol; `classify`'s tripwire proved only the
-  // `Connection: upgrade` half, so on that path this line is the first and only
-  // check that the `Upgrade` field is there at all. Neither premise is relied
-  // on — the walk below answers a missing field and a wrong one alike.
+  // known to name some protocol; the check `classify` and `from_head` share
+  // proved only the `Connection: upgrade` half, so on those paths this line is
+  // the first and only check that the `Upgrade` field is there at all. Neither
+  // premise is relied on — the walk below answers a missing field and a wrong
+  // one alike.
   // RFC 9110 §5.3: repeated field lines are one comma-joined list, so the
   // token may arrive in ANY occurrence (proxies split lists across lines).
   if !fields
@@ -3329,7 +3603,7 @@ Sec-WebSocket-Version: 13\r\n\
     /// The same, stating RFC 9110 §10.1.1's expectation — so §7.8 orders a
     /// `100 (Continue)` before the 101 and the connection carries the
     /// obligation across the transition.
-    const UPGRADE_WITH_EXPECT: &[u8] = b"GET /chat HTTP/1.1\r\n\
+    pub(super) const UPGRADE_WITH_EXPECT: &[u8] = b"GET /chat HTTP/1.1\r\n\
 Host: server.example.com\r\n\
 Upgrade: websocket\r\n\
 Connection: Upgrade\r\n\
@@ -3341,7 +3615,7 @@ Sec-WebSocket-Version: 13\r\n\
     /// Two conforming requests whose keys differ, so a `Sec-WebSocket-Accept`
     /// written for one is visibly not the other's.
     const UPGRADE_A: &[u8] = UPGRADE;
-    const UPGRADE_B: &[u8] = b"GET /chat HTTP/1.1\r\n\
+    pub(super) const UPGRADE_B: &[u8] = b"GET /chat HTTP/1.1\r\n\
 Host: server.example.com\r\n\
 Upgrade: websocket\r\n\
 Connection: Upgrade\r\n\
@@ -3690,7 +3964,7 @@ Sec-WebSocket-Version: 13\r\n\
     /// §7.8's rule is that both halves are present and that SOME protocol is
     /// named, not which one — so the connection is committed before RFC 6455
     /// §4.2.1 gets a say.
-    const H2C_UPGRADE: &[u8] = b"GET /chat HTTP/1.1\r\n\
+    pub(super) const H2C_UPGRADE: &[u8] = b"GET /chat HTTP/1.1\r\n\
 Host: server.example.com\r\n\
 Upgrade: h2c\r\n\
 Connection: Upgrade\r\n\
@@ -3957,9 +4231,9 @@ Host: server.example.com:443\r\n\
       /// contradict and every §4.2.1 check still runs.
       ///
       /// The property this pins is that `NoHandshake` PROCEEDS. A binding that
-      /// refused it would refuse the only way to validate a head before
-      /// spending a one-way transition, which is what makes the question
-      /// three-valued rather than a `bool`.
+      /// refused it would refuse every classification run on such a
+      /// connection, which is what makes the question three-valued rather than
+      /// a `bool`.
       #[test]
       fn the_throwaway_pre_validation_recipe_still_classifies() {
         let conn = Connection::<Server, Tunnel>::new();
@@ -4021,12 +4295,17 @@ Host: server.example.com:443\r\n\
   /// switch, held to the composition it replaced and to what each refusal hands
   /// back.
   mod offer {
-    use super::adopted::{
-      UPGRADE, UPGRADE_HTTP_10, UPGRADE_WITHOUT_CONNECTION_TOKEN, head_of, server_edged,
+    use super::{
+      adopted::{
+        H2C_UPGRADE, UPGRADE, UPGRADE_B, UPGRADE_HTTP_10, UPGRADE_WITH_EXPECT,
+        UPGRADE_WITHOUT_CONNECTION_TOKEN, head_of, server_edged,
+      },
+      *,
     };
-    use super::*;
     use crate::handshake::spellings;
-    use h1_proto::{Client, ClientTunnelOutcome, General, Item, StartLine};
+    use h1_proto::{
+      BodyPlan, Client, ClientTunnelOutcome, General, Item, StartLine, TransitionRefused, Transport,
+    };
     use std::collections::BTreeSet;
 
     /// A conforming request that carries a secret everywhere a request can: in
@@ -4498,6 +4777,975 @@ Sec-WebSocket-Version: 8\r\n\
       }
       // What it does print, so the checks above cannot pass on an empty output.
       assert_eq!(format!("{offer:?}"), "UpgradeOffer { field_count: 7, .. }");
+    }
+
+    // `accept`: the switch, all or nothing.
+
+    /// A second request, pipelined behind the one a test offers, so that what a
+    /// connection reads after answering the first shows how it was left.
+    const NEXT: &[u8] = b"GET /next HTTP/1.1\r\nHost: server.example.com\r\n\r\n";
+
+    /// A frame the client sent straight behind its handshake.
+    const FRAME: &[u8] = b"\x81\x03abc";
+
+    /// RFC 9110 §15.2.1's `100 (Continue)`, as the tunnel writes it.
+    const CONTINUE_HEAD: &[u8] = b"HTTP/1.1 100 \r\n\r\n";
+
+    /// A bodiless 400's fields on a connection that stays open, where RFC 9112
+    /// §6.3 would read a response with no framing field as close-delimited.
+    const OPEN_400: &[(&str, &[u8])] = &[("Content-Length", b"0")];
+
+    /// The same on a connection whose keep-alive is over, which RFC 9112 §9.6
+    /// asks the response to state.
+    const CLOSING_400: &[(&str, &[u8])] = &[("Connection", b"close"), ("Content-Length", b"0")];
+
+    /// `UPGRADE` whose `Connection` list holds a member that is not a token. A
+    /// list read finds `upgrade` in it, while the connection, which parses the
+    /// list, reads no option from it and ends keep-alive.
+    const CONNECTION_UPGRADE_AT: &[u8] = b"GET /chat HTTP/1.1\r\n\
+Host: server.example.com\r\n\
+Upgrade: websocket\r\n\
+Connection: upgrade, @\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\
+\r\n";
+
+    /// `UPGRADE` whose `Upgrade` list holds a member that is not a protocol. A
+    /// list read finds `websocket` in it, while the connection reads no offer.
+    const UPGRADE_WEBSOCKET_AT: &[u8] = b"GET /chat HTTP/1.1\r\n\
+Host: server.example.com\r\n\
+Upgrade: websocket, @\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\
+\r\n";
+
+    /// `UPGRADE` stating `close` beside the `upgrade` option.
+    const UPGRADE_CLOSE: &[u8] = b"GET /chat HTTP/1.1\r\n\
+Host: server.example.com\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade, close\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\
+\r\n";
+
+    /// `UPGRADE` carrying five octets of content, so a pump offered only some
+    /// of them is left with the request incomplete.
+    const UPGRADE_WITH_CONTENT: &[u8] = b"GET /chat HTTP/1.1\r\n\
+Host: server.example.com\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\
+Content-Length: 5\r\n\
+\r\n\
+abcde";
+
+    /// What a switch wrote: the bytes at the front of `out`, the negotiation,
+    /// and the leftover handed back.
+    type Wrote = (Vec<u8>, Negotiated, Vec<u8>);
+
+    /// One try's outcome when only the bytes matter: what `out` holds, or why
+    /// `accept` refused.
+    type Outcome = Result<Vec<u8>, TunnelWithRefused<ServerHandshakeError>>;
+
+    /// What a row requires of the reason `accept` refused with.
+    type Expected = fn(&TunnelWithRefused<ServerHandshakeError>) -> bool;
+
+    /// Feeds `input` to `general` and pulls items until the pump has no more,
+    /// or only until the request's head when `head_only`, then answers that
+    /// head and how many bytes the pump consumed.
+    fn pump_request<'a>(
+      general: &mut Connection<Server, General>,
+      input: &'a [u8],
+      head_only: bool,
+    ) -> (HeadView<'a>, usize) {
+      let mut items = general.handle(input);
+      let mut head = None;
+      while let Some(item) = items.next().expect("a well-formed request") {
+        if let Item::Head {
+          view,
+          line: StartLine::Request(_),
+          ..
+        } = item
+        {
+          head = Some(view);
+          if head_only {
+            break;
+          }
+        }
+      }
+      (head.expect("a request head"), items.consumed())
+    }
+
+    /// The seven-step composition `accept` replaced, as the oracle `accept` is
+    /// held to. A General connection reads `request`; a handshake over a fresh
+    /// connection classifies the head and is dropped; the connection switches;
+    /// and a handshake adopting the switched connection classifies the head
+    /// again, validates `accept` and writes the answer.
+    fn recipe(
+      request: &[u8],
+      accept: &Accept<'_>,
+      extras: &ExtraHeaders<'_, '_>,
+    ) -> Result<Wrote, ServerHandshakeError> {
+      let mut general = Connection::<Server, General>::new();
+      let (head, consumed) = pump_request(&mut general, request, false);
+      let leftover = &request[consumed..];
+      ServerHandshake::adopt(Connection::new()).classify(&head, leftover)?;
+      let tunnel = general
+        .into_tunnel()
+        .expect("a completely read request that offered a switch");
+      let mut handshake = ServerHandshake::adopt(tunnel);
+      if let ServerProgress::Upgrade(mut pending) = handshake.classify(&head, leftover)? {
+        pending.validate_accept(accept)?;
+      }
+      let mut out = [0u8; 1024];
+      let (written, negotiated) = handshake.encode_response(extras, &mut out)?;
+      Ok((out[..written].to_vec(), negotiated, leftover.to_vec()))
+    }
+
+    /// What `accept` writes on a General connection that read `request`, with
+    /// the offer made from the head its pump handed out, or why it refused.
+    fn accepted_by_offer(
+      request: &[u8],
+      accept: &Accept<'_>,
+      extras: &ExtraHeaders<'_, '_>,
+    ) -> Result<Wrote, TunnelWithRefused<ServerHandshakeError>> {
+      let mut general = Connection::<Server, General>::new();
+      let (head, consumed) = pump_request(&mut general, request, false);
+      let offer = UpgradeOffer::from_head(&head).expect("the request passes the pure check");
+      let mut out = [0u8; 1024];
+      match offer.accept(general, accept, extras, &request[consumed..], &mut out) {
+        Ok(upgraded) => Ok((
+          out[..upgraded.written()].to_vec(),
+          *upgraded.negotiated(),
+          upgraded.leftover().to_vec(),
+        )),
+        Err(refused) => Err(refused.into_parts().1),
+      }
+    }
+
+    /// Holds `accept` to the seven-step composition on one request: the same
+    /// bytes, negotiation and leftover, and bytes that open with `opening`.
+    fn same_as_composition(
+      name: &str,
+      request: &[u8],
+      accept: &Accept<'_>,
+      extras: &ExtraHeaders<'_, '_>,
+      opening: &[u8],
+      failures: &mut Vec<String>,
+    ) {
+      let ours = accepted_by_offer(request, accept, extras);
+      let theirs = recipe(request, accept, extras);
+      match (&ours, &theirs) {
+        (Ok(wrote), Ok(oracle)) if wrote == oracle && wrote.0.starts_with(opening) => {}
+        _ => failures.push(format!(
+          "{name}: accept answered {ours:?}, the composition {theirs:?}"
+        )),
+      }
+    }
+
+    /// `accept` writes, byte for byte, what the seven-step composition it
+    /// replaced writes, on every row that composition accepts: a plain answer,
+    /// a frame pipelined behind the request, a selected subprotocol, a
+    /// `100 (Continue)` owed ahead of the 101, extra headers, and, with
+    /// `deflate`, an extension grant. It agrees on the negotiation and the
+    /// leftover too.
+    #[test]
+    fn accept_matches_the_seven_step_recipe() {
+      let switch: &[u8] = b"HTTP/1.1 101 ";
+      let mut failures = Vec::new();
+      same_as_composition(
+        "a plain answer",
+        UPGRADE,
+        &Accept::new(),
+        &ExtraHeaders::new(),
+        switch,
+        &mut failures,
+      );
+      same_as_composition(
+        "a frame pipelined behind the request",
+        &[UPGRADE, FRAME].concat(),
+        &Accept::new(),
+        &ExtraHeaders::new(),
+        switch,
+        &mut failures,
+      );
+      same_as_composition(
+        "a selected subprotocol",
+        GOOD,
+        &Accept::new().with_subprotocol(Some("superchat")),
+        &ExtraHeaders::new(),
+        switch,
+        &mut failures,
+      );
+      same_as_composition(
+        "a 100 (Continue) owed ahead of the 101",
+        UPGRADE_WITH_EXPECT,
+        &Accept::new(),
+        &ExtraHeaders::new(),
+        CONTINUE_HEAD,
+        &mut failures,
+      );
+      same_as_composition(
+        "extra headers",
+        UPGRADE,
+        &Accept::new(),
+        &ExtraHeaders::from(&[("X-Trace-Id", "abc123"), ("Server", "fulmar")]),
+        switch,
+        &mut failures,
+      );
+      #[cfg(feature = "deflate")]
+      {
+        use crate::negotiation::{ServerDeflateConfig, accept_deflate_offer};
+
+        const UPGRADE_WITH_DEFLATE: &[u8] = b"GET /chat HTTP/1.1\r\n\
+Host: server.example.com\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\
+Sec-WebSocket-Version: 13\r\n\
+\r\n";
+
+        let head = head_of(UPGRADE_WITH_DEFLATE);
+        let offers = UpgradeOffer::from_head(&head)
+          .expect("a conforming deflate offer")
+          .request();
+        let (_, grant) = accept_deflate_offer(offers.extensions(), &ServerDeflateConfig::new())
+          .expect("an offer this server grants");
+        same_as_composition(
+          "an extension grant",
+          UPGRADE_WITH_DEFLATE,
+          &Accept::new().with_deflate(Some(grant)),
+          &ExtraHeaders::new(),
+          switch,
+          &mut failures,
+        );
+      }
+      assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// One refusal, run beside a twin: a General connection that reads the same
+    /// bytes in the same way and is never offered to `accept`.
+    struct RefusalRow<'a> {
+      /// For the failure message.
+      name: &'a str,
+      /// What both twins read: a request, and a second one pipelined behind it.
+      stream: &'a [u8],
+      /// How much of `stream` the pump is offered before `accept` runs.
+      offered: usize,
+      /// Whether the pump stops at the request's head.
+      head_only: bool,
+      /// The request the offer is made from, when it is not the one read.
+      foreign: Option<&'a [u8]>,
+      /// The answer `accept` is handed.
+      accept: Accept<'a>,
+      /// The extras `accept` is handed.
+      extras: ExtraHeaders<'a, 'a>,
+      /// How much room `out` has.
+      room: usize,
+    }
+
+    impl<'a> RefusalRow<'a> {
+      /// A row that offers the whole of `stream` and the head read from it,
+      /// with a plain answer, no extras and room to spare.
+      fn new(name: &'a str, stream: &'a [u8]) -> Self {
+        Self {
+          name,
+          stream,
+          offered: stream.len(),
+          head_only: false,
+          foreign: None,
+          accept: Accept::new(),
+          extras: ExtraHeaders::new(),
+          room: 1024,
+        }
+      }
+    }
+
+    /// Runs `row` and holds the connection the refusal hands back to its twin.
+    /// Answers the reason `accept` gave, and how many request heads the
+    /// connection read out of the pipelined bytes after both twins answered.
+    fn run_refusal(row: &RefusalRow<'_>) -> (TunnelWithRefused<ServerHandshakeError>, usize) {
+      let offered = &row.stream[..row.offered];
+      let mut general = Connection::<Server, General>::new();
+      let mut twin = Connection::<Server, General>::new();
+      let (head, consumed) = pump_request(&mut general, offered, row.head_only);
+      assert_eq!(
+        pump_request(&mut twin, offered, row.head_only).1,
+        consumed,
+        "{}: the twins read alike",
+        row.name
+      );
+      let foreign = row.foreign.map(head_of);
+      let offer = UpgradeOffer::from_head(foreign.as_ref().unwrap_or(&head))
+        .expect("the head passes the pure check");
+      let mut out = vec![0u8; row.room];
+      let refused = offer
+        .accept(
+          general,
+          &row.accept,
+          &row.extras,
+          &offered[consumed..],
+          &mut out,
+        )
+        .expect_err(row.name);
+      let (back, reason) = refused.into_parts();
+      let heads = answers_as_its_twin(back, twin, &row.stream[consumed..], row.name);
+      (reason, heads)
+    }
+
+    /// Holds `back`, the connection a refusal handed back, to `twin`: the same
+    /// transport, the same bytes for the same 400, and the same items out of
+    /// `rest`. Answers how many request heads `rest` gave up.
+    fn answers_as_its_twin(
+      mut back: Connection<Server, General>,
+      mut twin: Connection<Server, General>,
+      rest: &[u8],
+      name: &str,
+    ) -> usize {
+      assert_eq!(back.transport(), twin.transport(), "{name}: the transport");
+      let fields = if twin.transport() == Transport::Ending {
+        CLOSING_400
+      } else {
+        OPEN_400
+      };
+      let (mut ours, mut theirs) = ([0u8; 128], [0u8; 128]);
+      let answered = back.send_response(400, b"Bad Request", fields, BodyPlan::None, &mut ours);
+      assert_eq!(
+        answered,
+        twin.send_response(400, b"Bad Request", fields, BodyPlan::None, &mut theirs),
+        "{name}: the 400"
+      );
+      let n = answered.unwrap_or_else(|error| panic!("{name}: the 400 is still owed: {error:?}"));
+      assert_eq!(ours[..n], theirs[..n], "{name}: the 400's bytes");
+      same_items(&mut back, &mut twin, rest, name)
+    }
+
+    /// Feeds `rest` to both connections and requires the same items from each,
+    /// in the same order, with the same consumed count. Answers how many
+    /// request heads they read.
+    fn same_items(
+      back: &mut Connection<Server, General>,
+      twin: &mut Connection<Server, General>,
+      rest: &[u8],
+      name: &str,
+    ) -> usize {
+      let mut ours = back.handle(rest);
+      let mut theirs = twin.handle(rest);
+      let mut heads = 0;
+      loop {
+        let item = ours.next();
+        assert_eq!(
+          format!("{item:?}"),
+          format!("{:?}", theirs.next()),
+          "{name}"
+        );
+        match item {
+          Ok(Some(Item::Head { .. })) => heads += 1,
+          Ok(Some(_)) => {}
+          Ok(None) | Err(_) => break,
+        }
+      }
+      assert_eq!(ours.consumed(), theirs.consumed(), "{name}: consumed");
+      heads
+    }
+
+    /// Every refusal hands the General connection back as it was. It answers
+    /// the same 400 with the same bytes as a twin that read the same bytes and
+    /// was never offered, and reads the same items out of the request
+    /// pipelined behind.
+    ///
+    /// The rows: the four refusals inside the step (an answer naming a
+    /// subprotocol nobody offered, an `out` too small, extras the step refuses,
+    /// an offer from another request's head); the three shapes `from_head`
+    /// passes and the connection will not switch on; and a request not yet
+    /// complete, with its body still arriving and as a bodiless GET whose pump
+    /// stopped at its head. Where keep-alive is over the pipelined request is
+    /// not read; everywhere else it is served.
+    #[test]
+    fn a_refusal_returns_the_connection_unchanged() {
+      let stream = |request: &[u8]| [request, NEXT].concat();
+      let plain = stream(UPGRADE);
+      let other = stream(UPGRADE_B);
+      let at_connection = stream(CONNECTION_UPGRADE_AT);
+      let at_upgrade = stream(UPGRADE_WEBSOCKET_AT);
+      let closing = stream(UPGRADE_CLOSE);
+      let content = stream(UPGRADE_WITH_CONTENT);
+      let rows: [(RefusalRow<'_>, Expected, usize); 9] = [
+        (
+          RefusalRow {
+            accept: Accept::new().with_subprotocol(Some("chat")),
+            ..RefusalRow::new("an answer naming a subprotocol nobody offered", &plain)
+          },
+          |reason| {
+            matches!(
+              reason,
+              TunnelWithRefused::Step(ServerHandshakeError::SubprotocolNotOffered)
+            )
+          },
+          1,
+        ),
+        (
+          RefusalRow {
+            room: 16,
+            ..RefusalRow::new("an out too small for the 101", &plain)
+          },
+          |reason| {
+            matches!(
+              reason,
+              TunnelWithRefused::Step(ServerHandshakeError::BufferTooSmall(_))
+            )
+          },
+          1,
+        ),
+        (
+          RefusalRow {
+            extras: ExtraHeaders::from(&[("X-Evil", "a\r\nX: b")]),
+            ..RefusalRow::new("extras the step refuses", &plain)
+          },
+          |reason| {
+            matches!(
+              reason,
+              TunnelWithRefused::Step(ServerHandshakeError::InvalidResponseOption(_))
+            )
+          },
+          1,
+        ),
+        (
+          RefusalRow {
+            foreign: Some(UPGRADE),
+            ..RefusalRow::new("an offer from another request's head", &other)
+          },
+          |reason| {
+            matches!(
+              reason,
+              TunnelWithRefused::Step(ServerHandshakeError::HeadMismatch)
+            )
+          },
+          1,
+        ),
+        (
+          RefusalRow::new("Connection: upgrade, @", &at_connection),
+          |reason| {
+            matches!(reason, TunnelWithRefused::Transition(why)
+              if *why == TransitionRefused::NO_UPGRADE_OFFERED)
+          },
+          0,
+        ),
+        (
+          RefusalRow::new(
+            "Upgrade: websocket, @ beside Connection: Upgrade",
+            &at_upgrade,
+          ),
+          |reason| {
+            matches!(reason, TunnelWithRefused::Transition(why)
+              if *why == TransitionRefused::NO_UPGRADE_OFFERED)
+          },
+          1,
+        ),
+        (
+          RefusalRow::new("Connection: Upgrade, close", &closing),
+          |reason| {
+            matches!(reason, TunnelWithRefused::Transition(why)
+              if *why == TransitionRefused::NOT_OPEN)
+          },
+          0,
+        ),
+        (
+          RefusalRow {
+            offered: UPGRADE_WITH_CONTENT.len() - 3,
+            ..RefusalRow::new("a body still arriving", &content)
+          },
+          |reason| {
+            matches!(reason, TunnelWithRefused::Transition(why)
+              if *why == TransitionRefused::REQUEST_INCOMPLETE)
+          },
+          1,
+        ),
+        (
+          RefusalRow {
+            head_only: true,
+            ..RefusalRow::new("a bodiless GET whose pump stopped at its head", &plain)
+          },
+          |reason| {
+            matches!(reason, TunnelWithRefused::Transition(why)
+              if *why == TransitionRefused::REQUEST_INCOMPLETE)
+          },
+          1,
+        ),
+      ];
+      for (row, expected, heads) in &rows {
+        let (reason, read) = run_refusal(row);
+        assert!(expected(&reason), "{}: {reason:?}", row.name);
+        assert_eq!(
+          read, *heads,
+          "{}: request heads read after the 400",
+          row.name
+        );
+      }
+    }
+
+    /// `accept` tried with an `out` of each size in `rooms` in turn, on ONE
+    /// General connection that read `request` and, when `discharged`, already
+    /// sent the `100 (Continue)` it asked for. Each refusal hands the
+    /// connection back to the next try, which passes the same offer again; the
+    /// tries stop at the first switch.
+    fn tries(request: &[u8], discharged: bool, rooms: &[usize]) -> Vec<Outcome> {
+      let mut general = Connection::<Server, General>::new();
+      let (head, consumed) = pump_request(&mut general, request, false);
+      if discharged {
+        let mut interim = [0u8; 64];
+        general
+          .send_interim(CONTINUE, NO_HEADERS, &mut interim)
+          .expect("the 100 the request asked for");
+      }
+      let offer = UpgradeOffer::from_head(&head).expect("the request passes the pure check");
+      let mut connection = Some(general);
+      let mut outcomes = Vec::new();
+      for &room in rooms {
+        let Some(general) = connection.take() else {
+          break;
+        };
+        let mut out = vec![0u8; room];
+        match offer.accept(
+          general,
+          &Accept::new(),
+          &ExtraHeaders::new(),
+          &request[consumed..],
+          &mut out,
+        ) {
+          Ok(upgraded) => {
+            out.truncate(upgraded.written());
+            outcomes.push(Ok(out));
+          }
+          Err(refused) => {
+            let (back, reason) = refused.into_parts();
+            connection = Some(back);
+            outcomes.push(Err(reason));
+          }
+        }
+      }
+      outcomes
+    }
+
+    /// Each outcome's `need` when it is a `BufferTooSmall` refusal, else `None`.
+    fn needs(outcomes: &[Outcome]) -> Vec<Option<usize>> {
+      outcomes
+        .iter()
+        .map(|outcome| match outcome {
+          Err(TunnelWithRefused::Step(ServerHandshakeError::BufferTooSmall(detail))) => {
+            Some(detail.needed())
+          }
+          _ => None,
+        })
+        .collect()
+    }
+
+    /// The bytes the last outcome wrote, which has to be the switch.
+    fn written(outcomes: &[Outcome]) -> &[u8] {
+      match outcomes.last() {
+        Some(Ok(bytes)) => bytes.as_slice(),
+        other => panic!("the last try did not switch: {other:?}"),
+      }
+    }
+
+    /// A request stating `Expect: 100-continue` is owed RFC 9110 §7.8's
+    /// `100 (Continue)` ahead of the 101, and `accept` writes both into `out`.
+    ///
+    /// An `out` that fits the 101 alone is refused with a `need` covering both
+    /// heads, and a retry with exactly that writes the 100 and then the 101.
+    /// Once the 100 has gone out on the General connection, the same `out`
+    /// holds the 101 alone, and one byte less is refused with the 101's size.
+    /// An `out` smaller than the 100 itself takes two refusals: the first names
+    /// the 100's size alone, and the second, with exactly that, both heads.
+    #[test]
+    fn accept_writes_the_owed_100_then_the_101() {
+      // The 101 alone: the 100 went out on the General connection first.
+      let discharged = tries(UPGRADE_WITH_EXPECT, true, &[1024]);
+      let switch = written(&discharged).to_vec();
+      assert!(switch.starts_with(b"HTTP/1.1 101 "), "{discharged:?}");
+      let both = [CONTINUE_HEAD, switch.as_slice()].concat();
+
+      // Owed: room for the 101 alone is refused with both heads' size, and a
+      // retry with exactly that writes the 100, then the 101.
+      let owed = tries(UPGRADE_WITH_EXPECT, false, &[switch.len(), both.len()]);
+      assert_eq!(needs(&owed), [Some(both.len()), None]);
+      assert_eq!(written(&owed), both);
+
+      // Discharged: the same room now holds the 101 alone, and one byte less is
+      // refused with the 101's own size.
+      let discharged = tries(UPGRADE_WITH_EXPECT, true, &[switch.len() - 1, switch.len()]);
+      assert_eq!(needs(&discharged), [Some(switch.len()), None]);
+      assert_eq!(written(&discharged), switch);
+
+      // Owed, with room smaller than the 100 itself: the first refusal names
+      // the 100's size alone, the second, with exactly that, both heads, and
+      // the third, with that, switches.
+      let short = tries(
+        UPGRADE_WITH_EXPECT,
+        false,
+        &[CONTINUE_HEAD.len() - 1, CONTINUE_HEAD.len(), both.len()],
+      );
+      assert_eq!(
+        needs(&short),
+        [Some(CONTINUE_HEAD.len()), Some(both.len()), None]
+      );
+      assert_eq!(written(&short), both);
+    }
+
+    /// An answer naming a subprotocol the client did not offer, and one naming
+    /// an offered subprotocol a byte longer than the handshake can keep, are
+    /// each refused inside the step, and the connection comes back unchanged.
+    #[test]
+    fn accept_refuses_an_unoffered_or_oversized_subprotocol() {
+      let long = "a".repeat(crate::negotiation::MAX_SUBPROTOCOL_LEN + 1);
+      let offers_long = [
+        with_last_field(&format!("Sec-WebSocket-Protocol: {long}\r\n")).as_slice(),
+        NEXT,
+      ]
+      .concat();
+      let offers_two = [GOOD, NEXT].concat();
+      for (name, stream, chosen, expected) in [
+        (
+          "a subprotocol the client did not offer",
+          offers_two.as_slice(),
+          "unoffered",
+          ServerHandshakeError::SubprotocolNotOffered,
+        ),
+        (
+          "an offered subprotocol a byte too long to keep",
+          offers_long.as_slice(),
+          long.as_str(),
+          ServerHandshakeError::Negotiation(NegotiationError::InvalidSubprotocol),
+        ),
+      ] {
+        let row = RefusalRow {
+          accept: Accept::new().with_subprotocol(Some(chosen)),
+          ..RefusalRow::new(name, stream)
+        };
+        let (reason, heads) = run_refusal(&row);
+        assert!(
+          matches!(&reason, TunnelWithRefused::Step(error) if *error == expected),
+          "{name}: {reason:?}"
+        );
+        assert_eq!(heads, 1, "{name}: the pipelined request is served");
+      }
+    }
+
+    /// Offers `stale`, a head `general` did not read, and requires
+    /// `HeadMismatch` with the connection back; then switches the connection
+    /// that came back with the offer made from `armed`, the head it did read,
+    /// and requires what `expected` holds.
+    fn mismatch_then_switch(
+      general: Connection<Server, General>,
+      stale: &HeadView<'_>,
+      armed: &HeadView<'_>,
+      leftover: &[u8],
+      expected: &Wrote,
+    ) {
+      let mut out = [0u8; 1024];
+      let refused = UpgradeOffer::from_head(stale)
+        .expect("the stale head passes the pure check")
+        .accept(
+          general,
+          &Accept::new(),
+          &ExtraHeaders::new(),
+          leftover,
+          &mut out,
+        )
+        .expect_err("an offer made from another request's head");
+      let (back, reason) = refused.into_parts();
+      assert!(
+        matches!(
+          reason,
+          TunnelWithRefused::Step(ServerHandshakeError::HeadMismatch)
+        ),
+        "{reason:?}"
+      );
+      let upgraded = UpgradeOffer::from_head(armed)
+        .expect("the armed head passes the pure check")
+        .accept(
+          back,
+          &Accept::new(),
+          &ExtraHeaders::new(),
+          leftover,
+          &mut out,
+        )
+        .expect("its own offer switches the connection that came back");
+      assert_eq!(
+        &(
+          out[..upgraded.written()].to_vec(),
+          *upgraded.negotiated(),
+          upgraded.leftover().to_vec(),
+        ),
+        expected
+      );
+    }
+
+    /// The decision put off past the request's buffer. The head is kept as an
+    /// `OwnedHead` and the leftover copied out, the buffer is dropped, and the
+    /// offer made later from the copy switches the connection with the bytes
+    /// the seven-step composition writes. The copy is dropped before the
+    /// leftover is read back, which compiles because `Upgraded` borrows the
+    /// leftover alone.
+    #[test]
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    fn an_offer_survives_its_buffer_through_owned_head() {
+      let request = [UPGRADE, FRAME].concat();
+      let expected =
+        recipe(&request, &Accept::new(), &ExtraHeaders::new()).expect("the composition switches");
+      let mut general = Connection::<Server, General>::new();
+      let (kept, leftover) = {
+        let (head, consumed) = pump_request(&mut general, &request, false);
+        (
+          h1_proto::OwnedHead::from(head),
+          request[consumed..].to_vec(),
+        )
+      };
+      drop(request);
+
+      let offer = UpgradeOffer::from_head(&kept.view()).expect("the copy answers as the head did");
+      let mut out = [0u8; 1024];
+      let upgraded = offer
+        .accept(
+          general,
+          &Accept::new(),
+          &ExtraHeaders::new(),
+          &leftover,
+          &mut out,
+        )
+        .expect("the deferred offer switches");
+      drop(kept);
+      assert_eq!(
+        (
+          out[..upgraded.written()].to_vec(),
+          *upgraded.negotiated(),
+          upgraded.leftover().to_vec(),
+        ),
+        expected
+      );
+    }
+
+    /// A stale offer. The connection answered request A with an ordinary
+    /// response, re-armed and read request B, and an offer kept from A's head
+    /// is refused with `HeadMismatch`. The connection comes back, and B's own
+    /// offer switches it.
+    #[test]
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    fn a_stale_offer_is_head_mismatch() {
+      let mut general = Connection::<Server, General>::new();
+      let kept = h1_proto::OwnedHead::from(pump_request(&mut general, UPGRADE, false).0);
+      let mut answer = [0u8; 128];
+      general
+        .send_response(400, b"Bad Request", OPEN_400, BodyPlan::None, &mut answer)
+        .expect("A is answered with an ordinary response");
+      let (head_b, consumed) = pump_request(&mut general, UPGRADE_B, false);
+      let expected = recipe(UPGRADE_B, &Accept::new(), &ExtraHeaders::new()).expect("B switches");
+      mismatch_then_switch(
+        general,
+        &kept.view(),
+        &head_b,
+        &UPGRADE_B[consumed..],
+        &expected,
+      );
+    }
+
+    /// An offer made from one request's head, paired with a General connection
+    /// another request armed, is refused with `HeadMismatch`, and the
+    /// connection comes back still owing that request its answer. Armed by an
+    /// `h2c` upgrade, it answers as a twin never offered does; armed by a
+    /// WebSocket request under another key, that request's own offer then
+    /// switches it.
+    #[test]
+    fn a_mispaired_offer_is_head_mismatch() {
+      let h2c = [H2C_UPGRADE, NEXT].concat();
+      let (reason, heads) = run_refusal(&RefusalRow {
+        foreign: Some(UPGRADE),
+        ..RefusalRow::new("a connection an h2c upgrade armed", &h2c)
+      });
+      assert!(
+        matches!(
+          reason,
+          TunnelWithRefused::Step(ServerHandshakeError::HeadMismatch)
+        ),
+        "{reason:?}"
+      );
+      assert_eq!(
+        heads, 1,
+        "the request pipelined behind the h2c upgrade is served"
+      );
+
+      let mut general = Connection::<Server, General>::new();
+      let (head_b, consumed) = pump_request(&mut general, UPGRADE_B, false);
+      let expected = recipe(UPGRADE_B, &Accept::new(), &ExtraHeaders::new()).expect("B switches");
+      mismatch_then_switch(
+        general,
+        &head_of(UPGRADE),
+        &head_b,
+        &UPGRADE_B[consumed..],
+        &expected,
+      );
+    }
+
+    /// The handshake corpus's `extras()` lists
+    /// (`tests/handshake-corpus/src/main.rs`), in its order and under its
+    /// names, copied because they are private to the corpus binary.
+    const CORPUS_EXTRAS: &[(&str, &[(&str, &str)])] = &[
+      ("none", &[]),
+      ("origin-1", &[("Origin", "http://a.example")]),
+      (
+        "cachecontrol-2",
+        &[("Cache-Control", "no-store"), ("Cache-Control", "no-cache")],
+      ),
+      ("via-2", &[("Via", "1.1 alpha"), ("Via", "1.1 beta")]),
+      (
+        "origin-2",
+        &[
+          ("Origin", "http://a.example"),
+          ("Origin", "http://evil.example"),
+        ],
+      ),
+      (
+        "origin-2-case",
+        &[("origin", "http://a.example"), ("ORIGIN", "http://evil")],
+      ),
+      (
+        "origin-3",
+        &[
+          ("Origin", "http://a"),
+          ("Origin", "http://b"),
+          ("Origin", "http://c"),
+        ],
+      ),
+      ("cl-0", &[("Content-Length", "0")]),
+      ("cl-5", &[("Content-Length", "5")]),
+      ("cl-2", &[("Content-Length", "0"), ("Content-Length", "1")]),
+      ("te-chunked", &[("Transfer-Encoding", "chunked")]),
+      ("expect", &[("Expect", "100-continue")]),
+      (
+        "auth-2",
+        &[("Authorization", "Bearer a"), ("Authorization", "Bearer b")],
+      ),
+      ("cookie-2", &[("Cookie", "a=1"), ("Cookie", "b=2")]),
+      (
+        "ct-2",
+        &[
+          ("Content-Type", "text/plain"),
+          ("Content-Type", "text/html"),
+        ],
+      ),
+      ("date-2", &[("Date", "a"), ("Date", "b")]),
+      ("ref-2", &[("Referer", "http://a"), ("Referer", "http://b")]),
+      ("mf-2", &[("Max-Forwards", "1"), ("Max-Forwards", "2")]),
+      ("te-trailers", &[("TE", "trailers")]),
+      ("trailer", &[("Trailer", "X-Late")]),
+      ("x-2", &[("X-Trace", "a"), ("X-Trace", "b")]),
+      (
+        "wwwauth-2",
+        &[
+          ("WWW-Authenticate", "Basic realm=\"a\""),
+          ("WWW-Authenticate", "Newauth realm=\"b\""),
+        ],
+      ),
+      (
+        "setcookie-2",
+        &[("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")],
+      ),
+      (
+        "proxyauth-2",
+        &[
+          ("Proxy-Authenticate", "Basic"),
+          ("Proxy-Authenticate", "Digest"),
+        ],
+      ),
+      ("managed-key", &[("Sec-WebSocket-Key", "x")]),
+      ("managed-host", &[("Host", "evil.example")]),
+      ("crlf", &[("X-Evil", "a\r\nX-Injected: b")]),
+      ("mixed", &[("Cookie", "a=1"), ("Authorization", "Bearer t")]),
+    ];
+
+    /// Holds `accept` to the seven-step composition on one extras list, for
+    /// `UPGRADE` with `NEXT` pipelined behind it: the same bytes where the
+    /// composition writes a 101, and the same error, with the connection back
+    /// unchanged, where it refuses. Answers whether the composition switched.
+    fn extras_agree(name: &str, list: &[(&str, &str)], failures: &mut Vec<String>) -> bool {
+      let stream = [UPGRADE, NEXT].concat();
+      let extras = ExtraHeaders::from(list);
+      match recipe(&stream, &Accept::new(), &extras) {
+        Ok(oracle) => {
+          match accepted_by_offer(&stream, &Accept::new(), &extras) {
+            Ok(wrote) if wrote == oracle => {}
+            other => failures.push(format!(
+              "{name}: accept answered {other:?}, the composition wrote {oracle:?}"
+            )),
+          }
+          true
+        }
+        Err(error) => {
+          let (reason, heads) = run_refusal(&RefusalRow {
+            extras,
+            ..RefusalRow::new(name, &stream)
+          });
+          match reason {
+            TunnelWithRefused::Step(refused) if refused == error && heads == 1 => {}
+            other => failures.push(format!(
+              "{name}: accept answered {other:?} and read {heads} heads after, \
+               the composition {error:?}"
+            )),
+          }
+          false
+        }
+      }
+    }
+
+    /// Every extras list of the handshake corpus, through `accept`. Where the
+    /// seven-step composition's `encode_response` writes a 101, `accept` writes
+    /// the same bytes; where it refuses, `accept` refuses with the same error
+    /// and hands the connection back unchanged.
+    ///
+    /// Of the corpus's 28 lists, 18 reach a 101. The extras screen refuses the
+    /// three repeated `Origin`s and the control bytes, the collision screen the
+    /// two managed names, and the tunnel's rules for a 101 the four lists that
+    /// state a framing field.
+    #[test]
+    #[cfg_attr(miri, ignore = "corpus-sized")]
+    fn every_corpus_extras_list_matches_encode_response() {
+      let mut failures = Vec::new();
+      let mut switched = 0usize;
+      for (name, list) in CORPUS_EXTRAS {
+        if extras_agree(name, list, &mut failures) {
+          switched += 1;
+        }
+      }
+      assert!(failures.is_empty(), "{}", failures.join("\n"));
+      assert_eq!((CORPUS_EXTRAS.len(), switched), (28, 18));
+    }
+
+    /// Four of the corpus's extras lists, two that reach a 101 and two that do
+    /// not, so that the agreement runs under miri too.
+    #[test]
+    fn a_sample_of_the_corpus_extras_lists_matches_encode_response() {
+      let sample = ["none", "cl-0", "x-2", "crlf"];
+      let mut failures = Vec::new();
+      let mut verdicts = Vec::new();
+      for (name, list) in CORPUS_EXTRAS
+        .iter()
+        .filter(|(name, _)| sample.contains(name))
+      {
+        verdicts.push((*name, extras_agree(name, list, &mut failures)));
+      }
+      assert!(failures.is_empty(), "{}", failures.join("\n"));
+      assert_eq!(
+        verdicts,
+        [
+          ("none", true),
+          ("cl-0", false),
+          ("x-2", true),
+          ("crlf", false)
+        ]
+      );
     }
   }
 }

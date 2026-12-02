@@ -19,6 +19,13 @@
 //! tree is too deep to inline into one shim) and how its panic-freedom is held
 //! instead.
 //!
+//! Two public calls are ABSENT from the link proof, deliberately:
+//! `UpgradeOffer::from_head` and `UpgradeOffer::accept`. Their call trees
+//! cross into `h1-proto` (the head's accessors, the mode edge's gates, the
+//! tunnel's encoder), and this harness runs without fat LTO (see below), so no
+//! shim here could see them whole. [`from_head_step`] and [`accept_step`] run
+//! both in release instead, in the [`handle_step`] pattern.
+//!
 //! # Every argument goes through `black_box`
 //!
 //! Not a style choice — without it this file proves NOTHING about the branches
@@ -138,6 +145,11 @@ use websocket_proto::{
     role::{Client, Server},
   },
   frame::{FrameHeader, Opcode, mask},
+  h1_proto,
+  handshake::{
+    ExtraHeaders,
+    h1::{Accept, UpgradeOffer},
+  },
   negotiation::Negotiated,
   time::Instant,
 };
@@ -667,6 +679,107 @@ fn masked_frame(opcode: Opcode, payload: &[u8]) -> Vec<u8> {
   buf[n..].copy_from_slice(payload);
   mask(&mut buf[n..], KEY, 0);
   buf
+}
+
+// ── the h1 upgrade a General connection reads (server role) ──────────────────
+//
+// `UpgradeOffer::from_head` and `UpgradeOffer::accept` are the module doc's two
+// recorded absences: their call trees reach into `h1-proto` through calls that
+// are not `#[inline]` (the head's field walks, the mode edge's gates, the
+// tunnel's encoder), and this harness has no fat LTO to see across them, so a
+// shim would report a panic that is not there. Both crates' clippy walls hold
+// their panic-freedom, as `handle_step`'s is held. The smokes still RUN both in
+// release, every argument opaque, so a panic would fail the test.
+
+/// A conforming RFC 6455 §4.2.1 upgrade request.
+const UPGRADE_REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: server.example.com\r\n\
+Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\r\n";
+
+/// The same, stating `Expect: 100-continue`, so the 100 is written ahead of the 101.
+const EXPECT_REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: server.example.com\r\n\
+Upgrade: websocket\r\nConnection: Upgrade\r\nExpect: 100-continue\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+/// The same, stating `close`, so the transition refuses it after the pure
+/// check passed it.
+const CLOSING_REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: server.example.com\r\n\
+Upgrade: websocket\r\nConnection: Upgrade, close\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+/// The same, asking for version 8, which the pure check refuses.
+const VERSION_8_REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: server.example.com\r\n\
+Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 8\r\n\r\n";
+
+/// One pure upgrade check: a General pump reads `request`, and
+/// `UpgradeOffer::from_head` checks each head it hands out. Answers whether a
+/// head passed.
+///
+/// NOT link-checked: see the section comment above.
+fn from_head_step(request: &[u8]) -> bool {
+  let mut general = h1_proto::Connection::<h1_proto::Server, h1_proto::General>::new();
+  let mut items = general.handle(request);
+  let mut passed = false;
+  while let Ok(Some(item)) = items.next() {
+    if let h1_proto::Item::Head { view, .. } = item {
+      passed |= UpgradeOffer::from_head(&view).is_ok();
+    }
+  }
+  passed
+}
+
+#[test]
+fn upgrade_offer_from_head_runs_clean() {
+  assert!(from_head_step(black_box(UPGRADE_REQUEST)));
+  // The refusal arm: RFC 6455 §4.2.1 item 6 wants version 13.
+  assert!(!from_head_step(black_box(VERSION_8_REQUEST)));
+}
+
+/// One whole upgrade: a General pump reads `request`, `from_head` checks the
+/// head, and `accept` switches the connection and writes the answer into
+/// `out`. Answers the bytes written, or 0 for a refusal.
+///
+/// NOT link-checked: see the section comment above.
+fn accept_step(request: &[u8], out: &mut [u8]) -> usize {
+  let mut general = h1_proto::Connection::<h1_proto::Server, h1_proto::General>::new();
+  let mut head = None;
+  let consumed = {
+    let mut items = general.handle(request);
+    while let Ok(Some(item)) = items.next() {
+      if let h1_proto::Item::Head { view, .. } = item {
+        head = Some(view);
+      }
+    }
+    items.consumed()
+  };
+  let Some(Ok(offer)) = head.map(|view| UpgradeOffer::from_head(&view)) else {
+    return 0;
+  };
+  let leftover = request.get(consumed..).unwrap_or_default();
+  match offer.accept(general, &Accept::new(), &ExtraHeaders::new(), leftover, out) {
+    Ok(upgraded) => upgraded.written(),
+    Err(_) => 0,
+  }
+}
+
+#[test]
+fn upgrade_offer_accept_runs_clean() {
+  let mut out = [0u8; 512];
+  // The switch: the 101 alone, then the 100 and the 101.
+  assert!(accept_step(black_box(UPGRADE_REQUEST), black_box(&mut out[..])) > 0);
+  assert!(accept_step(black_box(EXPECT_REQUEST), black_box(&mut out[..])) > 0);
+  // A refusal inside the step: `out` cannot hold the 101.
+  let mut tiny = [0u8; 8];
+  assert_eq!(
+    accept_step(black_box(UPGRADE_REQUEST), black_box(&mut tiny[..])),
+    0
+  );
+  // A refusal at the transition's gates: the request stated `close`.
+  assert_eq!(
+    accept_step(black_box(CLOSING_REQUEST), black_box(&mut out[..])),
+    0
+  );
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────
