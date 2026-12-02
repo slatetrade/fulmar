@@ -13,10 +13,10 @@ categories = ["network-programming", "no-std", "embedded", "web-programming"]
 [features]
 default = ["std"]
 std = ["thiserror/default", "http-semantics/std"]
-# Heap-tier markers. PR1's outbound path is encode-into-caller-slice on every
-# tier, so no heap storage backend exists yet — these features carry the tier
-# SEMANTICS (and websocket-proto will forward them 1:1 in PR2) but currently
-# enable no deps. When a transmit queue / owned body backend lands, `bytes`
+# Heap tiers. The outbound path is encode-into-caller-slice on every tier; what
+# `alloc`, `std` and `no-atomic` turn on is the owned head, `OwnedHead`, which
+# keeps its block in a box. They enable no dependency of their own beyond what
+# they forward. When a transmit queue / owned body backend lands, `bytes`
 # (alloc/std) and `portable-atomic-util` (no-atomic) attach HERE.
 alloc = ["http-semantics/alloc"]
 # `no-atomic`: the heap tier for cores WITHOUT native atomic CAS (Cortex-M0+ /

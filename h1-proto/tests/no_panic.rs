@@ -19,7 +19,16 @@
 //! overflow risk, the FNV-1a head fold, whose XOR and wrapping multiply run
 //! once per byte of a block up to `MAX_HEAD_BYTES` long, and the four pure
 //! functions that carry the whole of the body bound's arithmetic — `charge` in
-//! particular runs once per payload item the crate hands over.
+//! particular runs once per payload item the crate hands over. So is
+//! `OwnedHead::view`, together with the field walk a `header` lookup runs over
+//! the view it rebuilds.
+//!
+//! Two public calls are ABSENT, deliberately: `OwnedHead::from` and
+//! `OwnedHead::clone`. Each allocates a copy of the block, and a failed
+//! allocation runs the global allocation-error handler: it aborts on `std`, and
+//! the default `no_std` handler panics. So neither has a panic-free claim for a
+//! shim to prove; the type's own doc states the caveat, and the test below
+//! builds its `OwnedHead` outside the shim.
 //!
 //! Three shims are NOT here any more: the RFC 9110 §5.6.6 parameterised-list
 //! walk, the §12.4.2 `qvalue` reader and the §12.5.1 weight selection went to
@@ -125,7 +134,7 @@ use h1_proto::{
     charge, encode_request_head, find_head_end, head_digest, headroom, overruns, parse_chunk_size,
     parse_request_line, parse_status_line, scan_head, widen,
   },
-  MAX_HEAD_BYTES, Target,
+  MAX_HEAD_BYTES, OwnedHead, Target,
 };
 
 // ── head-terminator scan ──────────────────────────────────────────────────────
@@ -274,6 +283,44 @@ Connection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n";
     shim_head_digest(black_box([0xffu8; MAX_HEAD_BYTES].as_slice())),
     shim_head_digest(black_box([0x00u8; MAX_HEAD_BYTES].as_slice()))
   );
+}
+
+// ── owned head ────────────────────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `OwnedHead::view` — the view rebuilt over an owned copy of a
+  /// head — and the field walk a `header` lookup runs over it.
+  ///
+  /// Returns the length of the value found rather than a `bool`, so the walk
+  /// cannot be dropped as dead.
+  fn shim_owned_head_view(owned: &OwnedHead, name: &str) -> Option<usize> {
+    owned.view().header(name).map(<[u8]>::len)
+  }
+}
+
+#[test]
+fn owned_head_view_is_panic_free() {
+  // Built outside the shim: `OwnedHead::from` and `OwnedHead::clone` allocate,
+  // which is why they are the recorded absences in the module doc rather than
+  // shims of their own.
+  const HEAD: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\
+X-Raw: caf\xC3\xA9\r\n\r\n";
+  let owned = OwnedHead::from(scan_head(HEAD).expect("a well-formed head"));
+  assert_eq!(
+    shim_owned_head_view(black_box(&owned), black_box("host")),
+    Some(11)
+  );
+  // Case-insensitive, and an `obs-text` value, which is bytes rather than text.
+  assert_eq!(
+    shim_owned_head_view(black_box(&owned), black_box("X-RAW")),
+    Some(5)
+  );
+  // A name no line carries, and the empty name: the walk ends, never a panic.
+  assert_eq!(
+    shim_owned_head_view(black_box(&owned), black_box("missing")),
+    None
+  );
+  assert_eq!(shim_owned_head_view(black_box(&owned), black_box("")), None);
 }
 
 // ── the inbound body budget's four leaves ─────────────────────────────────────

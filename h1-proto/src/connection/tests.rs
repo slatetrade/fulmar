@@ -3,7 +3,9 @@
 //!
 //! Everything here is borrowed slices and small `Copy` values — no `Vec`, no
 //! `format!` — so the whole module runs on the bare `no_std` tier alongside the
-//! heap ones.
+//! heap ones. The one exception is gated to the heap tiers:
+//! `owned_head_binds_like_the_borrowed_view`, whose subject is the heap-only
+//! `OwnedHead`.
 
 use super::{
   outbound::{
@@ -10232,6 +10234,48 @@ Connection: Upgrade\r\nExpect: 100-continue\r\n\r\n";
       switched.head_binding(&view(UPGRADE)),
       HeadBinding::NoHandshake
     );
+  }
+
+  /// An owned copy of the head that armed a connection binds exactly as the
+  /// borrowed head does, because the digest is over the block's BYTES and the
+  /// copy's block is the source's, byte for byte.
+  ///
+  /// The request is spelled with OWS a re-encoding would not keep — no SP after
+  /// one colon, an HTAB and a trailing SP around one value — so it differs from
+  /// `UPGRADE`, its canonical spelling, only in those bytes. A copy that rebuilt
+  /// its block from the parsed fields would hold `UPGRADE`'s bytes and answer
+  /// `Mismatch` for its own head.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[test]
+  fn owned_head_binds_like_the_borrowed_view() {
+    use crate::head::OwnedHead;
+
+    const SPACED: &[u8] =
+      b"GET /chat HTTP/1.1\r\nHost:h\r\nUpgrade:\twebsocket \r\nConnection: Upgrade\r\n\r\n";
+
+    // The head as an embedder holds it: taken off the General pump's item.
+    let mut general = Connection::<Server, General>::new();
+    let borrowed = {
+      let mut items = general.handle(SPACED);
+      let Some(Item::Head { view, .. }) = items.next().unwrap() else {
+        panic!("expected the request head")
+      };
+      while items.next().unwrap().is_some() {}
+      view
+    };
+    let owned = OwnedHead::from(borrowed);
+    let edged = general.into_tunnel().expect("every gate passes");
+
+    assert_eq!(edged.head_binding(&borrowed), HeadBinding::Matches);
+    assert_eq!(edged.head_binding(&owned.view()), HeadBinding::Matches);
+    // A different request, and this request's canonical spelling: neither is
+    // the head that armed the connection.
+    for other in [OTHER_UPGRADE, UPGRADE] {
+      assert_eq!(
+        edged.head_binding(&OwnedHead::from(view(other)).view()),
+        HeadBinding::Mismatch
+      );
+    }
   }
 
   // RFC 9110 §15.2 makes a 1xx not the answer, so an interim already sent leaves

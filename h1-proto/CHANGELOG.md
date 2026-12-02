@@ -46,6 +46,22 @@ its own.
   consumer that needs the method, the request-target or the version gets what the
   ONE §3 codec in this crate produced rather than a second reading of the same
   bytes. It is `None` on a response head, whose start line is the §4 status-line.
+  A view that a connection hands out as an exchange's head also records the
+  exchange that read it, which is half of what `head_binding` and
+  `head_is_current` compare; no public accessor reads it.
+- **Owned head** (`head::view`, heap tiers): `OwnedHead` keeps a validated head
+  past the buffer it was scanned out of. `OwnedHead::from(view)` copies the
+  block and what the scan recorded, and `owned.view()` hands back a `HeadView`
+  over the copy that answers every question exactly as the source did, with no
+  re-scan and no re-validation, and binds as the source does: the copy keeps the
+  exchange the source view was read in beside the block, which is copied
+  verbatim, and `head_binding` and `head_is_current` compare that exchange and
+  digest those bytes. There is no public byte accessor, so no consumer re-parses
+  the head with a grammar of its own, and no `PartialEq`. `Debug` prints the
+  block's length and the field count, never the block. `From` allocates, and a
+  failed allocation aborts on `std`, while the default `no_std` handler panics;
+  so `OwnedHead::from` is a recorded absence in the `no-panic` link proof, where
+  `OwnedHead::view` is shimmed.
 - **Encoders** (`head::encode`, `body::encode`): validated request/status heads
   and chunk framing written into a caller-supplied slice, with exact sizing,
   no partial writes on a short buffer, and refusal of any field a parser would
@@ -307,6 +323,9 @@ its own.
 ≤ 128, unconditionally — so the bound is checked on every target, including the
 32-bit `usize` ones.
 
+The heap tiers add one item, `OwnedHead`. Everything else is on every tier, the
+bare one included.
+
 ### Tooling
 
 - **no-panic link test** (`tests/no_panic.rs`): `#[no_panic]` shims prove
@@ -314,7 +333,10 @@ its own.
   panic-free code at link time, plus four release smokes over the deeper paths.
   The RFC 9110 §5.6.6 parameterised-list walk, the §12.4.2 `qvalue` reader and
   the §12.5.1 weight selection are link-checked too, in `http-semantics`, which
-  is where that code lives and where its shims now sit.
+  is where that code lives and where its shims now sit. The owned head's `view`,
+  `into_tunnel_with` (run with a trivial step), `head_is_current` and
+  `send_body_framing` are shimmed here as well, and `OwnedHead::from` and
+  `OwnedHead::clone` are recorded absences, because each allocates.
   Requires `--release` **and fat LTO** (`CARGO_PROFILE_RELEASE_LTO=fat`) — the
   shims call across the crate boundary, so without it every one false-positives.
   Every argument goes through `core::hint::black_box`: a shim called with

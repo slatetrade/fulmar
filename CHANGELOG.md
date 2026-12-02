@@ -1,5 +1,47 @@
 # UNRELEASED
 
+## `h1-proto` — an owned head, for a caller that keeps one across calls
+
+A `HeadView` borrows the driver's input buffer, so a state machine embedding
+`h1-proto` could not keep a request head across calls — while a resolver runs,
+say — without copying fields out by hand and guessing up front which ones it
+would need.
+
+### Added
+
+- **`OwnedHead`**, on the heap tiers (`alloc`, `std`, `no-atomic`), re-exported
+  at the crate root. `OwnedHead::from(view)` copies the head block once, with
+  what the scan recorded beside it: where the start line ends, the field count,
+  and the key-field record, whose spans are offsets within the block.
+  `owned.view()` hands back a `HeadView` over the copy.
+  - **The same answers.** Nothing is re-scanned or re-validated, and every
+    accessor of the rebuilt view answers what the source view answered, byte
+    for byte. The test asks every one of them over the view's and the scanner's
+    head fixtures and at both caps, `MAX_HEAD_BYTES` and `MAX_HEADERS`, and
+    checks that the fixtures hold every key-field member away from its default.
+  - **The same binding.** The copy is verbatim, and it keeps the exchange the
+    source view was read in, so `head_binding(&owned.view())` answers `Matches`
+    wherever the borrowed head does, and `head_is_current(&owned.view())` answers
+    for the copy as it does for the borrowed head, however long the copy was
+    kept. The test's request carries OWS a re-encoding would not keep, so a copy
+    rebuilt from the parsed fields would answer `Mismatch`.
+  - **One way in, no way out.** The only constructor is `From<HeadView<'_>>`, so
+    the block is always one the scanner accepted, and there is no public byte
+    accessor (no `AsRef<[u8]>`, `as_bytes` or `into_inner`), so no consumer
+    re-parses a head with a grammar of its own. It is `From` rather than an
+    inherent `to_owned`, which would shadow `ToOwned::to_owned` on the `Clone`
+    view.
+  - **`Debug` is written by hand.** It prints the block's length and the field
+    count, then `..`, and never the block, which carries `Authorization` and
+    `Cookie`. There is no `PartialEq`, for the reason `HeadView` has none.
+  - **Allocation.** `From` allocates the copy, and so does the derived `Clone`,
+    which clones the block. A failed allocation runs the global
+    allocation-error handler: it aborts on `std`, and the default `no_std`
+    handler panics. That caveat on the panic-free claim is `From`'s and
+    `Clone`'s alone. In the `no-panic` link proof, `OwnedHead::view` is shimmed
+    together with the `header` walk over the view it rebuilds, and
+    `OwnedHead::from` and `OwnedHead::clone` are recorded absences.
+
 ## `websocket-proto` — the bounds a thread-per-core driver needs asserted rather than true
 
 A thread-per-core, zero-allocation `io_uring` server keeps one `Connection` per

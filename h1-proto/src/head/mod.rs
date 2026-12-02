@@ -39,6 +39,9 @@ pub use scan::{MAX_HEAD_BYTES, MAX_HEADERS};
 pub use status_line::StatusLine;
 pub use version::Version;
 pub use view::{FieldsIter, HeadView};
+cfg_heap! {
+  pub use view::OwnedHead;
+}
 
 // The receive path as the connection state machine uses it: delimit a head over
 // a growing buffer, validate the block once it is whole, and run the start-line

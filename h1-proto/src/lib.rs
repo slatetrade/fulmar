@@ -23,11 +23,10 @@
 )]
 
 // Aliased so heap-gated modules can name heap items via `std::` on the `std`,
-// `no_std + alloc`, and `no-atomic` (a no-`std` heap) tiers. The consumer is
-// outbound body storage; every current path encodes into a caller-supplied
-// slice, so no tier has a consumer yet and the unused-crate lint is suppressed
-// here rather than letting the gate drift between tiers.
-#[allow(unused_extern_crates)]
+// `no_std + alloc`, and `no-atomic` (a no-`std` heap) tiers. `OwnedHead`'s
+// boxed block is the consumer, and `cfg_heap!` compiles it on every tier this
+// alias exists on, so no tier leaves the alias unused; every other path encodes
+// into a caller-supplied slice.
 #[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
 extern crate alloc as std;
 
@@ -90,6 +89,9 @@ pub use head::{
   FieldsIter, HeadView, Headers, MAX_HEAD_BYTES, MAX_HEADERS, RequestLine, StatusLine, Target,
   Version,
 };
+cfg_heap! {
+  pub use head::OwnedHead;
+}
 pub use media::{
   MAX_TRACKED_PARAMS, MediaError, MediaRange, MediaType, Weight, accept, media_type, weight_for,
   weight_for_with,

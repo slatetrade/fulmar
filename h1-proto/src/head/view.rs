@@ -9,6 +9,11 @@
 //! `MAX_HEAD_BYTES` of borrowed memory; storing a table would cost every
 //! connection a fixed array of name/value slices whether or not it ever reads
 //! one, which is the 2 KB-per-connection shape this core exists to avoid.
+//!
+//! On the heap tiers, `OwnedHead` keeps one head past the buffer it was scanned
+//! out of: a copy of the block and of what the scan recorded, read back as the
+//! same view. It copies the record rather than scanning the copy, so the wire is
+//! still read once.
 
 use super::{
   LineEnd, delimit_line,
@@ -211,6 +216,111 @@ impl<'a> Iterator for FieldsIter<'a> {
   }
 }
 
+cfg_heap! {
+  /// An owned copy of a validated head: the block, and what the scan recorded
+  /// about it.
+  ///
+  /// A [`HeadView`] borrows the input it was scanned out of, so it cannot
+  /// outlive the driver's buffer. A caller that has to keep a head longer — a
+  /// state machine holding a request across calls while something else decides
+  /// how to answer it — copies it once, with [`From`], and reads it back
+  /// through [`view`](Self::view).
+  ///
+  /// # The same answers, from one reading of the wire
+  ///
+  /// [`view`](Self::view) rebuilds the view over the copy without scanning or
+  /// validating anything. The block is copied byte for byte, and what the scan
+  /// recorded — where the start line ends, how many field lines there are, and
+  /// the key fields, whose spans are offsets within the block — travels beside
+  /// it unchanged. So every accessor of the rebuilt view answers what the
+  /// source view answered, and
+  /// [`Connection::head_binding`](crate::Connection::head_binding), which
+  /// digests the block's bytes, answers
+  /// [`Matches`](crate::HeadBinding::Matches) for it wherever it would for the
+  /// borrowed head.
+  ///
+  /// The only way in is a [`HeadView`], so the block is always one the scanner
+  /// accepted. There is no way out: no `AsRef<[u8]>`, no `as_bytes`, no
+  /// `into_inner`. The head is read through the view's accessors, and never
+  /// handed to a parser with a grammar of its own.
+  ///
+  /// `Debug` prints the block's length and the field count, and never the
+  /// block, which on a request carries `Authorization` and `Cookie`. There is
+  /// no `PartialEq`, for the reason [`HeadView`] has none: comparing two heads
+  /// is a question about fields rather than bytes, and the answer depends on
+  /// which fields the caller means.
+  ///
+  /// # Allocation failure
+  ///
+  /// [`From`] allocates the copy, at most
+  /// [`MAX_HEAD_BYTES`](crate::MAX_HEAD_BYTES) bytes, and so does [`Clone`],
+  /// which clones the block. If either allocation fails, the global
+  /// allocation-error handler runs: it aborts on `std`, and the default
+  /// `no_std` handler panics. That is the caveat this type adds to the
+  /// crate's panic-free claim, and it is confined to `From` and `Clone`:
+  /// [`view`](Self::view) and every accessor behind it allocate nothing.
+  #[derive(Clone)]
+  pub struct OwnedHead {
+    /// The complete head block — start line, field lines, and the empty line
+    /// that ends them — copied byte for byte from the source view.
+    block: std::boxed::Box<[u8]>,
+    /// Offset just past the start line's CRLF, as the source view recorded it.
+    start_line_end: u32,
+    /// Field lines the scan counted, as the source view recorded them.
+    field_count: u16,
+    /// What the scan recorded about the key fields. Its spans are offsets
+    /// within the block rather than pointers into it, so they are as true of
+    /// the copy as of the block they were measured on.
+    key: KeyFields,
+  }
+
+  impl From<HeadView<'_>> for OwnedHead {
+    /// Copies the view's block, and what its scan recorded, into an owned
+    /// head.
+    ///
+    /// Allocates the copy: see [`OwnedHead`]'s "Allocation failure" for what a
+    /// failed allocation does.
+    fn from(view: HeadView<'_>) -> Self {
+      // Exhaustive, with no `..`: a field added to `HeadView` does not compile
+      // here until the copy carries it or says why it need not.
+      let HeadView {
+        head,
+        start_line_end,
+        field_count,
+        key,
+      } = view;
+      Self {
+        block: std::boxed::Box::from(head),
+        start_line_end,
+        field_count,
+        key,
+      }
+    }
+  }
+
+  impl OwnedHead {
+    /// The view this head was copied from, rebuilt over the copy: no scan and
+    /// no validation.
+    ///
+    /// It answers every question the source view answered, byte for byte, and
+    /// allocates nothing.
+    pub fn view(&self) -> HeadView<'_> {
+      HeadView::new(&self.block, self.start_line_end, self.field_count, self.key)
+    }
+  }
+
+  impl core::fmt::Debug for OwnedHead {
+    /// The block's length and the field count, never the block: on a request
+    /// it carries `Authorization` and `Cookie`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.debug_struct("OwnedHead")
+        .field("block_len", &self.block.len())
+        .field("field_count", &self.field_count)
+        .finish_non_exhaustive()
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use crate::head::{
@@ -285,7 +395,14 @@ mod tests {
 
 #[cfg(all(test, any(feature = "std", feature = "alloc", feature = "no-atomic")))]
 mod heap_tests {
-  use crate::head::scan::scan_head;
+  use super::{HeadView, OwnedHead};
+  use crate::{
+    grammar::Expectations,
+    head::{
+      request_line::RequestLine,
+      scan::{FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS, scan_head},
+    },
+  };
 
   const HEAD: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Raw: caf\xC3\xA9\r\n\r\n";
 
@@ -300,5 +417,197 @@ mod heap_tests {
     assert_eq!(v.header("HOST"), Some(b"example.com".as_slice())); // case-insensitive
     assert_eq!(v.header("x-raw"), Some(b"caf\xC3\xA9".as_slice())); // obs-text value survives
     assert_eq!(v.header("missing"), None);
+  }
+
+  /// The heads this module's tests and the scanner's tests read, plus one
+  /// `Connection` value that does not parse. Between them every `KeyFields`
+  /// member is held away from its default by at least one head, which
+  /// `owned_head_answers_as_the_view_did` asserts rather than assumes.
+  const FIXTURES: &[&[u8]] = &[
+    HEAD,
+    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+    b"GET / HTTP/1.1\r\nA: 1\r\nB: x\r\na: 2\r\n\r\n",
+    b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\nContent-Length: 3\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: \tchunked \r\n\r\n",
+    b"GET / HTTP/1.1\r\nHost:\r\n\r\n",
+    b"GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    b"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nExpect: 100-continue\r\nExpect: whatever\r\n\r\n",
+    b"GET / HTTP/1.1\r\nHost: h\r\nConnection: upgrade,@\r\n\r\n",
+  ];
+
+  /// A key-field span read the only way it means anything — against the block
+  /// of the view that recorded it — with its offset beside the bytes, so a
+  /// span moved onto an equal value elsewhere in the block still differs.
+  fn read<'a>(view: &HeadView<'a>, span: Option<FieldSpan>) -> Option<(usize, Option<&'a [u8]>)> {
+    span.map(|span| (span.value_at(), view.key_value(span)))
+  }
+
+  /// Asks `owned.view()` every question `source` answers and compares the two
+  /// answers. Returns which `KeyFields` members `source` holds away from their
+  /// defaults, in declaration order.
+  #[track_caller]
+  fn assert_answers_as(source: HeadView<'_>, owned: &OwnedHead) -> [bool; 12] {
+    let copy = owned.view();
+
+    assert_eq!(copy.block(), source.block());
+    assert_eq!(copy.start_line_bytes(), source.start_line_bytes());
+    assert_eq!(copy.field_count(), source.field_count());
+    match (copy.request_line(), source.request_line()) {
+      (None, None) => {}
+      (Some(copied), Some(line)) => {
+        let RequestLine {
+          method,
+          target,
+          version,
+        } = line;
+        assert_eq!(copied.method, method);
+        assert_eq!(copied.target, target);
+        assert_eq!(copied.version, version);
+      }
+      (copied, line) => panic!("request-line {copied:?} against {line:?}"),
+    }
+
+    let fields: std::vec::Vec<(&str, &[u8])> = source.headers().collect();
+    assert_eq!(copy.headers().collect::<std::vec::Vec<_>>(), fields);
+    for (name, _) in &fields {
+      assert_eq!(copy.header(name), source.header(name), "{name}");
+      assert!(copy.header_all(name).eq(source.header_all(name)), "{name}");
+    }
+    assert_eq!(copy.header("x-absent"), None);
+    assert_eq!(source.header("x-absent"), None);
+
+    // Exhaustive, with no `..`: a member added to `KeyFields` does not compile
+    // here until this comparison carries it.
+    let KeyFields {
+      host,
+      host_count,
+      content_length,
+      content_length_count,
+      transfer_encoding,
+      transfer_encoding_count,
+      connection_close,
+      connection_keep_alive,
+      connection_upgrade,
+      has_upgrade_field,
+      expect,
+      connection_malformed,
+    } = *source.key_fields();
+    let key = copy.key_fields();
+    assert_eq!(read(&copy, key.host), read(&source, host), "host");
+    assert_eq!(key.host_count, host_count);
+    assert_eq!(
+      read(&copy, key.content_length),
+      read(&source, content_length),
+      "content-length"
+    );
+    assert_eq!(key.content_length_count, content_length_count);
+    assert_eq!(
+      read(&copy, key.transfer_encoding),
+      read(&source, transfer_encoding),
+      "transfer-encoding"
+    );
+    assert_eq!(key.transfer_encoding_count, transfer_encoding_count);
+    assert_eq!(key.connection_close, connection_close);
+    assert_eq!(key.connection_keep_alive, connection_keep_alive);
+    assert_eq!(key.connection_upgrade, connection_upgrade);
+    assert_eq!(key.has_upgrade_field, has_upgrade_field);
+    assert_eq!(key.expect, expect);
+    assert_eq!(key.connection_malformed, connection_malformed);
+
+    [
+      host.is_some(),
+      host_count != 0,
+      content_length.is_some(),
+      content_length_count != 0,
+      transfer_encoding.is_some(),
+      transfer_encoding_count != 0,
+      connection_close,
+      connection_keep_alive,
+      connection_upgrade,
+      has_upgrade_field,
+      expect != Expectations::new(),
+      connection_malformed,
+    ]
+  }
+
+  // An owned head is the view it was copied from, kept: every accessor of
+  // `view()` answers what the source answered, at both of the scanner's caps
+  // as well as over the fixtures, and nothing is scanned a second time.
+  #[test]
+  fn owned_head_answers_as_the_view_did() {
+    // Exactly `MAX_HEAD_BYTES`, with two key fields AFTER the padding, so their
+    // spans sit at the far end of the largest block the scanner accepts.
+    const TAIL: &[u8] = b"\r\nHost: h\r\nContent-Length: 0\r\n\r\n";
+    let mut at_byte_cap = std::vec::Vec::from(&b"GET /big HTTP/1.1\r\nX-Pad: "[..]);
+    at_byte_cap.resize(MAX_HEAD_BYTES - TAIL.len(), b'a');
+    at_byte_cap.extend_from_slice(TAIL);
+    assert_eq!(at_byte_cap.len(), MAX_HEAD_BYTES);
+
+    // Exactly `MAX_HEADERS` field lines, the last of them a framing field.
+    let mut at_field_cap = std::vec::Vec::from(&b"GET / HTTP/1.1\r\nHost: h\r\n"[..]);
+    for i in 2..MAX_HEADERS {
+      at_field_cap.extend_from_slice(std::format!("H{i}: v\r\n").as_bytes());
+    }
+    at_field_cap.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+    assert_eq!(scan_head(&at_field_cap).unwrap().field_count(), MAX_HEADERS);
+
+    let mut held = [false; 12];
+    for head in FIXTURES
+      .iter()
+      .copied()
+      .chain([at_byte_cap.as_slice(), at_field_cap.as_slice()])
+    {
+      let source = scan_head(head).unwrap();
+      let members = assert_answers_as(source, &OwnedHead::from(source));
+      for (seen, now) in held.iter_mut().zip(members) {
+        *seen |= now;
+      }
+    }
+    // A member every fixture leaves at its default is compared only there,
+    // where a copy that dropped it would answer the same.
+    assert_eq!(held, [true; 12]);
+  }
+
+  // The copy borrows nothing: it is read after the buffer it was copied out of
+  // is gone, and still answers.
+  #[test]
+  fn owned_head_outlives_its_buffer() {
+    let buffer = std::vec::Vec::from(HEAD);
+    let owned = OwnedHead::from(scan_head(&buffer).unwrap());
+    drop(buffer);
+    let view = owned.view();
+    assert_eq!(view.header("host"), Some(b"example.com".as_slice()));
+    assert_eq!(view.field_count(), 4);
+  }
+
+  // A request head carries credentials, so `Debug` — what a driver's trace line
+  // prints — shows the block's length and the field count, and never the bytes:
+  // neither as text nor as the decimal list a derived `Debug` of a byte slice
+  // would print.
+  #[test]
+  fn owned_head_debug_prints_no_block() {
+    const SECRET: &str = "c2VjcmV0";
+    const REQUEST: &[u8] =
+      b"GET /private HTTP/1.1\r\nHost: example.com\r\nAuthorization: Basic c2VjcmV0\r\n\r\n";
+    let owned = OwnedHead::from(scan_head(REQUEST).unwrap());
+    let debug = std::format!("{owned:?}");
+
+    // `99, 50, 86, …`, taken from the formatter rather than typed in, so it is
+    // exactly what a derived `Debug` of the block would contain.
+    let listed = std::format!("{:?}", SECRET.as_bytes());
+    let decimal = listed.trim_start_matches('[').trim_end_matches(']');
+    assert!(!debug.contains(SECRET), "{debug}");
+    assert!(!debug.contains(decimal), "{debug}");
+    assert!(
+      debug.contains(&std::format!("{}", REQUEST.len())),
+      "{debug}"
+    );
+    assert_eq!(
+      debug,
+      std::format!(
+        "OwnedHead {{ block_len: {}, field_count: 2, .. }}",
+        REQUEST.len()
+      )
+    );
   }
 }

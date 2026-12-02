@@ -133,12 +133,13 @@ your limits forbid; deciding *what to do* with a well-framed message is yours.
 | Feature | Default | Enables |
 |---------|:-------:|---------|
 | `std` | ✅ | `thiserror/std`, `http-semantics/std` |
-| `alloc` | | heap tier without `std` (a storage-tier marker for now) |
+| `alloc` | | heap tier without `std`; gates `OwnedHead`, the owned copy of a validated head |
 | `no-atomic` | | heap tier without `std` and without native atomic CAS |
 
 Every current path encodes into a caller-supplied slice, so `alloc` and
-`no-atomic` carry the tier *semantics* without pulling a dependency; a
-heap-backed body/transmit backend attaches to them when one lands. `no-atomic`
+`no-atomic` pull no dependency of their own: what they gate is `OwnedHead`,
+which every heap tier (`std` included) compiles. A heap-backed body/transmit
+backend attaches to them when one lands. `no-atomic`
 names the heap tier for cores with **no native atomic CAS** (Cortex-M0+ /
 `thumbv6m`, e.g. the RP2040) — it stands in for `alloc` on such a core rather
 than accompanying it.
