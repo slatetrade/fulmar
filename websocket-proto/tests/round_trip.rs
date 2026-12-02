@@ -16,17 +16,19 @@
 //! other half — the peer's message is still answered by real machinery, never
 //! compared against expected bytes.
 //!
-//! Three plain tests at the end reach one step further again, across the crate
+//! The plain tests at the end reach one step further again, across the crate
 //! boundary rather than around this crate's own encoders: a request read as
-//! ordinary HTTP on an `h1-proto` `General` connection, answered here after
-//! the mode transition. Neither crate can state that claim alone, because the
-//! claim IS the seam — a fact one side stops carrying across it fails nowhere
-//! else.
+//! ordinary HTTP on an `h1-proto` `General` connection, then answered here
+//! through `UpgradeOffer`, which either switches the connection or hands it
+//! back to be answered as HTTP. Neither crate can state that claim alone,
+//! because the claim IS the seam — a fact one side stops carrying across it
+//! fails nowhere else.
 
 #![cfg(feature = "std")]
 
 use h1_proto::{
-  BodyPlan, Client, Connection, General, HeadView, Item, Server, StartLine, TransitionRefused,
+  BodyPlan, Client, Connection, General, HeadView, Item, OwnedHead, Server, StartLine, Target,
+  TransitionRefused, Transport, TunnelWithRefused,
 };
 use proptest::{prelude::*, test_runner::TestCaseError};
 use websocket_proto::{
@@ -37,8 +39,8 @@ use websocket_proto::{
       ConnectAccept, ConnectRequest, Scheme, validate_connect_request, validate_connect_response,
     },
     h1::{
-      Accept, ClientHandshake, ClientOptions, ClientProgress, Rejection, ServerHandshake,
-      ServerProgress,
+      Accept, AcceptRefused, ClientHandshake, ClientOptions, ClientProgress, Rejection,
+      ServerHandshake, ServerProgress, UpgradeOffer,
     },
   },
 };
@@ -852,9 +854,10 @@ fn read_one_head<'a>(
   )
 }
 
-/// The server half of "one port" for an upgrade: a `General` connection reads
-/// the request, `into_tunnel` answers the offer it carried, and the adopted
-/// handshake validates the head the caller kept. Returns the length of the 101.
+/// The server half of an upgrade through the public API: a `General` connection
+/// reads the request, `UpgradeOffer::from_head` validates the head the pump
+/// produced, and `accept` switches the connection and writes the 101. Returns the
+/// length of the 101.
 fn answer_one_upgrade(request: &[u8], out: &mut [u8]) -> usize {
   let mut connection = Connection::<Server, General>::new();
   let (view, consumed) = read_one_head(&mut connection, request);
@@ -862,36 +865,27 @@ fn answer_one_upgrade(request: &[u8], out: &mut [u8]) -> usize {
     .get(consumed..)
     .expect("consumed is within the offer");
 
-  // Only now, with the request read, is there an offer to answer.
-  let tunnel = connection
-    .into_tunnel()
-    .map_err(|(_, refused)| refused)
-    .expect("a completely received request that offered `websocket` may switch");
-  let mut server = ServerHandshake::adopt(tunnel);
-  {
-    let ServerProgress::Upgrade(mut pending) = server
-      .classify(&view, leftover)
-      .expect("what our own client wrote, our own server validates")
-    else {
-      panic!("a complete head is not NeedMore")
-    };
-    pending
-      .validate_accept(&Accept::new())
-      .expect("an accept that names nothing is always available");
-  }
-  let (n, _) = server
-    .encode_response(&ExtraHeaders::new(), out)
-    .expect("our acceptance encodes");
-  n
+  let offer =
+    UpgradeOffer::from_head(&view).expect("what our own client wrote, our own server validates");
+  offer
+    .accept(
+      connection,
+      &Accept::new(),
+      &ExtraHeaders::new(),
+      leftover,
+      out,
+    )
+    .expect("a completely received request that offered `websocket` may switch")
+    .written()
 }
 
 /// The shape issue #41 asked for: a server that does not yet know what kind of
 /// request is arriving reads it as ordinary HTTP, and only then switches.
 ///
 /// A unit test on either crate cannot show this — the claim is about the seam
-/// between them. `h1-proto` carries the request across the mode edge and
-/// `websocket-proto` validates the head the General pump produced, so a fact
-/// either side stopped carrying fails here.
+/// between them. The helper reads the head on a `General` connection, validates
+/// it with `UpgradeOffer::from_head` and switches with `accept`, so a fact
+/// either crate stopped carrying across the mode edge fails here.
 #[test]
 fn a_server_reads_an_upgrade_through_general_and_completes_the_handshake() {
   let options = ClientOptions::new("example.com", "/chat");
@@ -996,4 +990,214 @@ fn a_pooled_client_connection_completes_a_handshake_after_the_edge() {
     ClientProgress::Complete(_) => {}
     other => panic!("the handshake completes on a connection the edge produced: {other:?}"),
   }
+}
+
+/// `UPGRADE_REQUEST` whose `Upgrade` list holds a member that is no protocol. A
+/// list read finds `websocket` in it, while the connection parses the list and
+/// reads no offer.
+const UPGRADE_WEBSOCKET_AT: &[u8] = b"GET /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket, @\r\n\
+Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\r\n";
+
+/// `UPGRADE_REQUEST` stating `close` beside the `upgrade` option.
+const UPGRADE_CLOSE: &[u8] = b"GET /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n\
+Connection: Upgrade, close\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\r\n";
+
+/// An ordinary request, pipelined behind the one a test offers, so that what the
+/// connection reads after the answer shows how the answer left it.
+const NEXT: &[u8] = b"GET /next HTTP/1.1\r\nHost: h\r\n\r\n";
+
+/// A masked frame the client sent straight behind its handshake.
+const FRAME: &[u8] = b"\x81\x83\x00\x00\x00\x00abc";
+
+/// Reads the first request of `stream` on a fresh `General` connection and offers
+/// it to `UpgradeOffer::accept`, which the connection refuses at a gate of the
+/// transition. Answers the refusal and how many bytes of `stream` the request
+/// took.
+///
+/// `from_head` passes the head. The connection refuses it all the same, and
+/// nothing has been written, because the gates of the transition run before the
+/// handshake does.
+fn offer_and_be_refused(stream: &[u8]) -> (AcceptRefused, usize) {
+  let mut connection = Connection::<Server, General>::new();
+  let (view, consumed) = read_one_head(&mut connection, stream);
+  let leftover = stream
+    .get(consumed..)
+    .expect("consumed is within the stream");
+
+  let offer = UpgradeOffer::from_head(&view)
+    .expect("the pure check passes this head; it is the connection that will not switch on it");
+  let mut out = [0u8; 256];
+  let refused = offer
+    .accept(
+      connection,
+      &Accept::new(),
+      &ExtraHeaders::new(),
+      leftover,
+      &mut out,
+    )
+    .expect_err("the connection will not switch on this request");
+  assert!(
+    out.iter().all(|&byte| byte == 0),
+    "a refused transition writes nothing"
+  );
+  (refused, consumed)
+}
+
+/// The answer a refused upgrade is owed: an ordinary 400 through `send_response`
+/// on the `General` connection the refusal handed back, never
+/// `send_error_response`, which answers a failed connection. It states `close`
+/// exactly when `transport()` reads `Ending`, and carries `Content-Length: 0`
+/// because a bodiless response with neither framing field is close-delimited.
+/// Returns what the connection wrote.
+fn answer_400(connection: &mut Connection<Server, General>) -> String {
+  const OPEN: &[(&str, &[u8])] = &[("Content-Length", b"0")];
+  const CLOSING: &[(&str, &[u8])] = &[("Connection", b"close"), ("Content-Length", b"0")];
+
+  let fields = if connection.transport() == Transport::Ending {
+    CLOSING
+  } else {
+    OPEN
+  };
+  let mut out = [0u8; 128];
+  let n = connection
+    .send_response(400, b"Bad Request", fields, BodyPlan::None, &mut out)
+    .expect("the refusal left the request its answer");
+  let written = out.get(..n).expect("the encoder reported its own write");
+  String::from_utf8(written.to_vec()).expect("a response head is ASCII")
+}
+
+/// Feeds `rest` to `connection` and answers the request-targets of the heads it
+/// reads out of it, with how many bytes of `rest` it consumed.
+fn read_targets(connection: &mut Connection<Server, General>, rest: &[u8]) -> (Vec<String>, usize) {
+  let mut targets = Vec::new();
+  let mut items = connection.handle(rest);
+  while let Some(item) = items.next().expect("the pipelined bytes are well-formed") {
+    let Item::Head {
+      line: StartLine::Request(line),
+      ..
+    } = item
+    else {
+      continue;
+    };
+    if let Target::Origin { path_and_query } = line.target {
+      targets.push(path_and_query.to_owned());
+    }
+  }
+  let consumed = items.consumed();
+  (targets, consumed)
+}
+
+/// A head the pure check passes can still be one the connection will not switch
+/// on, and the refusal hands the connection back to be answered.
+///
+/// `Upgrade: websocket, @` names `websocket` to a list read, so `from_head`
+/// passes, while the connection parses the list and finds no protocol offered:
+/// `accept` refuses with `NO_UPGRADE_OFFERED`. Keep-alive is untouched
+/// (`transport()` reads `Live`), so the 400 states no `close`, and the request
+/// pipelined behind it is served. That last read is what separates answering on
+/// the connection `into_parts` returns from having spent it.
+#[test]
+fn a_refused_offer_answers_400_and_serves_the_pipelined_request() {
+  let stream = [UPGRADE_WEBSOCKET_AT, NEXT].concat();
+  let (refused, consumed) = offer_and_be_refused(&stream);
+
+  let (mut connection, reason) = refused.into_parts();
+  assert!(
+    matches!(&reason, TunnelWithRefused::Transition(why)
+      if *why == TransitionRefused::NO_UPGRADE_OFFERED),
+    "{reason:?}"
+  );
+  assert_eq!(connection.transport(), Transport::Live);
+  assert_eq!(
+    answer_400(&mut connection),
+    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+  );
+
+  let rest = stream
+    .get(consumed..)
+    .expect("consumed is within the stream");
+  let (served, _) = read_targets(&mut connection, rest);
+  assert_eq!(served, ["/next"], "the request pipelined behind is served");
+}
+
+/// The shape where keep-alive is over, so the answer states it.
+///
+/// `Connection: Upgrade, close` passes the pure check, and the connection
+/// refuses with `NOT_OPEN`: a tunnel is the opposite promise to the `close` the
+/// request stated (RFC 9112 §9.6). A `Transition` refusal does not say whether
+/// the connection persists, so the answer reads `transport()`. It is `Ending`,
+/// the 400 states `close`, and the request pipelined behind it is not read.
+#[test]
+fn a_not_open_refusal_answers_400_with_close() {
+  let stream = [UPGRADE_CLOSE, NEXT].concat();
+  let (refused, consumed) = offer_and_be_refused(&stream);
+
+  let (mut connection, reason) = refused.into_parts();
+  assert!(
+    matches!(&reason, TunnelWithRefused::Transition(why)
+      if *why == TransitionRefused::NOT_OPEN),
+    "{reason:?}"
+  );
+  assert_eq!(connection.transport(), Transport::Ending);
+  assert_eq!(
+    answer_400(&mut connection),
+    "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+  );
+
+  let rest = stream
+    .get(consumed..)
+    .expect("consumed is within the stream");
+  let (served, read) = read_targets(&mut connection, rest);
+  assert!(
+    served.is_empty(),
+    "no request is read behind a stated close: {served:?}"
+  );
+  assert_eq!(read, 0, "no byte of the pipelined request is consumed");
+}
+
+/// A decision put off past the request's buffer. `OwnedHead` keeps the head, the
+/// buffer is dropped, and the offer `from_head` makes from the copy's view
+/// switches the connection with the same 101 the borrowed head writes.
+///
+/// `Upgraded` borrows the leftover alone, so the copy can go before the leftover
+/// is read back. `OwnedHead` is on every heap tier, and this file is `std`-only.
+#[test]
+fn an_offer_built_from_an_owned_head_upgrades() {
+  let request = [UPGRADE_REQUEST, FRAME].concat();
+
+  // What the head borrowed from the buffer writes, for the copy to be held to.
+  let mut borrowed = [0u8; 1024];
+  let n = answer_one_upgrade(&request, &mut borrowed);
+  let expected = borrowed
+    .get(..n)
+    .expect("the encoder reported its own write");
+  assert!(expected.starts_with(b"HTTP/1.1 101 "), "{expected:?}");
+
+  let mut connection = Connection::<Server, General>::new();
+  let (owned, leftover) = {
+    let (view, consumed) = read_one_head(&mut connection, &request);
+    let leftover = request
+      .get(consumed..)
+      .expect("consumed is within the request");
+    (OwnedHead::from(view), leftover.to_vec())
+  };
+  drop(request);
+
+  let offer = UpgradeOffer::from_head(&owned.view()).expect("the copy answers as the head did");
+  let mut out = [0u8; 1024];
+  let upgraded = offer
+    .accept(
+      connection,
+      &Accept::new(),
+      &ExtraHeaders::new(),
+      &leftover,
+      &mut out,
+    )
+    .expect("the deferred offer switches the connection that read the head");
+  drop(owned);
+
+  assert_eq!(out.get(..upgraded.written()), Some(expected));
+  assert_eq!(upgraded.leftover(), FRAME);
 }
