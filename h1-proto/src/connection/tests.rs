@@ -7314,6 +7314,194 @@ fn connection_holds_no_buffer() {
   assert!(core::mem::size_of::<Connection<Client, Tunnel>>() <= 256);
 }
 
+/// Splices `target` into a bodiless HTTP/1.1 `GET` request-line beside its one
+/// `Host` field, and returns the request.
+///
+/// Spliced rather than spelled out, because the refused targets below are
+/// arbitrary bytes, one of them not UTF-8 at all, and this module builds nothing
+/// on the heap.
+fn get_request<'a>(buf: &'a mut [u8; 128], target: &[u8]) -> &'a [u8] {
+  const FRONT: &[u8] = b"GET ";
+  const BACK: &[u8] = b" HTTP/1.1\r\nHost: h\r\n\r\n";
+  let target_end = FRONT.len() + target.len();
+  let end = target_end + BACK.len();
+  buf[..FRONT.len()].copy_from_slice(FRONT);
+  buf[FRONT.len()..target_end].copy_from_slice(target);
+  buf[target_end..end].copy_from_slice(BACK);
+  &buf[..end]
+}
+
+/// Feeds a server a request whose target is `target`, and returns the byte
+/// offset and the reason of the refusal it reports.
+///
+/// The reason is read off the error and not inferred from the refusal: a request
+/// is stopped by many rules (a missing `Host`, an unsupported version, a framing
+/// fault), and only the one that stopped THIS target belongs in the answer. The
+/// offset counts from the start of the request-line, so a target that follows
+/// `GET ` begins at 4.
+#[track_caller]
+fn target_refusal(target: &[u8]) -> (usize, &'static str) {
+  let mut buf = [0u8; 128];
+  let mut c = Connection::<Server, General>::new();
+  let error = drain_until_error(&mut c, get_request(&mut buf, target));
+  let Error::Protocol(H1Error::Malformed(detail)) = error else {
+    panic!(
+      "{}: not a grammar violation: {error:?}",
+      target.escape_ascii()
+    )
+  };
+  // A grammar violation latches the connection and is answered with a 400, the
+  // answer RFC 9112 §3 gives an invalid request-line.
+  assert!(
+    matches!(c.lifecycle, Lifecycle::Failed),
+    "{}",
+    target.escape_ascii()
+  );
+  assert_eq!(
+    error.suggested_status(),
+    Some(SuggestedStatus::BadRequest),
+    "{}",
+    target.escape_ascii()
+  );
+  (detail.at(), detail.what())
+}
+
+// RFC 3986 §2.1: a `pct-encoded` is a `%` and two HEXDIG, which RFC 9112 §3.2.1's
+// origin-form takes into both its path and its query (RFC 3986 §3.4).
+//
+// Every refused row carries ONE fault, so that the reason a row is refused for is
+// the fault it names: the `%` rows have no other illegal byte, and the `#` and
+// non-ASCII rows have no `%` at all. The cut-off rows END the target, because the
+// SP behind it is what delimits a request-target, so there is no later byte to
+// supply the missing digit.
+#[test]
+fn targets_with_percent_escapes() {
+  // Accepted, and handed to the driver exactly as the peer wrote it: escapes are
+  // validated here and never decoded. `%7e`, `%2F` and `%2f` spell a HEXDIG in
+  // both cases, `%25` ENDS its target (a complete escape is not a cut-off one),
+  // and `%23` is an escaped `#`, which is not a fragment.
+  for target in [
+    "/a%41b",
+    "/%7euser/%2F%2f",
+    "/a%25",
+    "/a%23b",
+    "/a?q=%41%4a",
+    "/a%41?q=%7e",
+    "/?a=%23",
+  ] {
+    let mut buf = [0u8; 128];
+    let mut c = Connection::<Server, General>::new();
+    let mut it = c.handle(get_request(&mut buf, target.as_bytes()));
+    let Some(Item::Head {
+      line: StartLine::Request(line),
+      ..
+    }) = it.next().unwrap()
+    else {
+      panic!("{target}: an origin-form target with only well-formed escapes was not served")
+    };
+    assert_eq!(
+      line.target,
+      Target::Origin {
+        path_and_query: target
+      },
+      "{target}"
+    );
+  }
+
+  // The reason every grammar fault below is reported with: `parse_target`'s
+  // origin-form arm, at the first byte of the target.
+  const ORIGIN_FORM: &str = "invalid origin-form request-target";
+
+  // Refused, in the path and in the query alike.
+  for (fault, in_path, in_query) in [
+    (
+      "a non-HEXDIG for the first digit",
+      b"/a%zz".as_slice(),
+      b"/a?q=%zz".as_slice(),
+    ),
+    (
+      "a non-HEXDIG for the second digit, with target behind it",
+      b"/a%4z/b",
+      b"/a?q=%4z/b",
+    ),
+    ("a % with no digit", b"/a%", b"/a?q=%"),
+    ("a % with one digit", b"/a%4", b"/a?q=%4"),
+    ("a raw #", b"/a#b", b"/a?q=x#b"),
+    // `é`: UTF-8, so the target is a `str` and it is the GRAMMAR that refuses it.
+    ("a non-ASCII byte", b"/caf\xC3\xA9", b"/a?q=caf\xC3\xA9"),
+  ] {
+    for target in [in_path, in_query] {
+      assert_eq!(
+        target_refusal(target),
+        (4, ORIGIN_FORM),
+        "{fault}: {}",
+        target.escape_ascii()
+      );
+    }
+  }
+
+  // A byte that is not UTF-8 never reaches the grammar: the target cannot be read
+  // as a `str`, and the refusal says so, at the byte itself. The two offsets are
+  // the target's start (4) and the octets that were valid before the fault.
+  const NOT_UTF_8: &str = "request-target is not valid UTF-8";
+  assert_eq!(target_refusal(b"/a\xFF"), (4 + 2, NOT_UTF_8));
+  assert_eq!(target_refusal(b"/a?q=\xFF"), (4 + 5, NOT_UTF_8));
+}
+
+// The absolute-form (RFC 9112 §3.2.2) reaches the same escape rule by two other
+// entrances: its authority is checked on its own, and its query-only spelling
+// (`http://host?q`, which has no path to borrow) is checked as a bare query
+// rather than as a path-and-query. Each has its own reason and its own offset,
+// so a refusal cannot be mistaken for one of its neighbours.
+#[test]
+fn absolute_form_targets_with_percent_escapes() {
+  for target in [
+    "http://h/a%41?q=%41",
+    "http://h?q=%41",
+    "http://ex%41mple.com/a",
+  ] {
+    let mut buf = [0u8; 128];
+    let mut c = Connection::<Server, General>::new();
+    let mut it = c.handle(get_request(&mut buf, target.as_bytes()));
+    let Some(Item::Head {
+      line: StartLine::Request(line),
+      ..
+    }) = it.next().unwrap()
+    else {
+      panic!("{target}: an absolute-form target with only well-formed escapes was not served")
+    };
+    assert_eq!(line.target, Target::Absolute { uri: target }, "{target}");
+  }
+
+  // The path-and-query behind a one-byte authority: `GET ` (4) + `http` (4) +
+  // `://` (3) + `h` (1) puts the fault at 12.
+  const IN_REST: &str = "invalid path or query in absolute-form request-target";
+  for target in [
+    b"http://h/a%zz".as_slice(),
+    b"http://h/a%4",
+    b"http://h?q=%zz",
+    b"http://h?q=%4",
+  ] {
+    assert_eq!(
+      target_refusal(target),
+      (12, IN_REST),
+      "{}",
+      target.escape_ascii()
+    );
+  }
+
+  // The authority, at the byte it begins: `GET ` + `http` + `://` is 11.
+  const IN_AUTHORITY: &str = "invalid authority in absolute-form request-target";
+  for target in [b"http://ex%4z.com/a".as_slice(), b"http://ex%4/a"] {
+    assert_eq!(
+      target_refusal(target),
+      (11, IN_AUTHORITY),
+      "{}",
+      target.escape_ascii()
+    );
+  }
+}
+
 /// Tunnel-mode tests: the ONE protocol switch a `Connection<_, Tunnel>` exists
 /// to complete, and the byte stream it hands over when that switch is through.
 ///

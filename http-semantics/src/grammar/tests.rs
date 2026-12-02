@@ -53,6 +53,41 @@ fn ported_target_validators() {
   assert!(!is_valid_authority("bad host"));
 }
 
+// RFC 3986 §3.2.2: a `reg-name` takes a `pct-encoded`, a `%` and two HEXDIG
+// (RFC 3986 §2.1), beside its unreserved and sub-delims bytes. An escape is
+// legal in an authority, and a `%` without its two HEXDIG is not.
+#[test]
+fn authorities_with_percent_escapes() {
+  assert!(is_valid_authority("ex%41mple.com"));
+  assert!(!is_valid_authority("ex%4z.com"));
+  assert!(!is_valid_authority("ex%4"));
+
+  // `%4a` and `%4A` spell a letter HEXDIG in both cases, which `%41` cannot show:
+  // its digits are decimal ones.
+  assert!(is_valid_authority("ex%4a%4A.com"));
+  // The port follows the host, and the host is judged without it.
+  assert!(is_valid_authority("ex%41mple.com:443"));
+
+  // The reason a row is refused for is its escape and nothing else: each refused
+  // authority has a twin that differs from it ONLY in that escape, and the twin
+  // is accepted. `z` is a legal `reg-name` byte on its own. The cut-off rows END
+  // the host, with the port behind it in the last, so the `:` that starts the port
+  // cannot supply the missing digit.
+  for (refused, repaired) in [
+    ("ex%4z.com", "ex%4a.com"),
+    ("ex%zz.com", "ex%aa.com"),
+    ("ex%4", "ex%41"),
+    ("ex%", "ex%41"),
+    ("ex%4:443", "ex%41:443"),
+  ] {
+    assert!(!is_valid_authority(refused), "{refused} must be refused");
+    assert!(
+      is_valid_authority(repaired),
+      "{repaired} differs from {refused} only in its escape, so it must be accepted"
+    );
+  }
+}
+
 #[test]
 fn parameterised_list_refuses_what_does_not_parse() {
   // A name that is not a token.
