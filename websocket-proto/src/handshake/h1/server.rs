@@ -1612,7 +1612,6 @@ impl core::fmt::Debug for UpgradeOffer<'_> {
 ///
 /// `'l` is the caller's buffer the leftover is borrowed from, and nothing else:
 /// an `Upgraded` keeps neither the head nor the offer borrowed.
-#[derive(Debug)]
 pub struct Upgraded<'l> {
   /// The bytes written at the front of `out`.
   written: usize,
@@ -1641,6 +1640,17 @@ impl<'l> Upgraded<'l> {
   /// connection reads.
   pub const fn leftover(&self) -> &'l [u8] {
     self.leftover
+  }
+}
+
+impl core::fmt::Debug for Upgraded<'_> {
+  /// The leftover's length, never its bytes: the client's first frames can carry a token.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Upgraded")
+      .field("written", &self.written)
+      .field("negotiated", &self.negotiated)
+      .field("leftover_len", &self.leftover.len())
+      .finish_non_exhaustive()
   }
 }
 
@@ -5745,6 +5755,67 @@ Sec-WebSocket-Version: 13\r\n\
           ("x-2", true),
           ("crlf", false)
         ]
+      );
+    }
+
+    /// `{:?}` of an `Upgraded` prints how many leftover bytes there are, and
+    /// never the bytes. They are the client's first frames, and masking hides
+    /// nothing from a reader, because each frame carries its own key. A client
+    /// can send a token straight behind its handshake.
+    #[test]
+    fn upgraded_debug_prints_no_leftover_byte() {
+      // A masked text frame of `s3cr3t-token`. The key is all zero, so the
+      // masked payload reads as the plain one.
+      const SECRET_FRAME: &[u8] = b"\x81\x8c\x00\x00\x00\x00s3cr3t-token";
+      let request = [UPGRADE, SECRET_FRAME].concat();
+      let mut general = Connection::<Server, General>::new();
+      let (head, consumed) = pump_request(&mut general, &request, false);
+      let mut out = [0u8; 1024];
+      let upgraded = UpgradeOffer::from_head(&head)
+        .expect("a conforming request")
+        .accept(
+          general,
+          &Accept::new(),
+          &ExtraHeaders::new(),
+          &request[consumed..],
+          &mut out,
+        )
+        .expect("the offer switches");
+      assert_eq!(upgraded.leftover(), SECRET_FRAME);
+
+      // The payload as text, and the leftover and the payload as the decimal
+      // byte lists a derived `Debug` prints.
+      let whole = format!("{SECRET_FRAME:?}");
+      let payload = format!("{:?}", b"s3cr3t-token");
+      let needles = [
+        "s3cr3t-token",
+        whole.trim_start_matches('[').trim_end_matches(']'),
+        payload.trim_start_matches('[').trim_end_matches(']'),
+      ];
+      for rendering in [format!("{upgraded:?}"), format!("{upgraded:#?}")] {
+        // Squeezed, so a pretty-printed byte list reads as a compact one does.
+        let squeezed = rendering.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in needles {
+          assert!(!squeezed.contains(needle), "{needle:?} in {rendering}");
+        }
+        // What it does print, so the checks above cannot pass on an empty
+        // output.
+        assert!(
+          squeezed.contains(&format!("written: {}", upgraded.written())),
+          "{rendering}"
+        );
+        assert!(
+          squeezed.contains(&format!("leftover_len: {}", SECRET_FRAME.len())),
+          "{rendering}"
+        );
+      }
+      assert_eq!(
+        format!("{upgraded:?}"),
+        format!(
+          "Upgraded {{ written: {}, negotiated: {:?}, leftover_len: 18, .. }}",
+          upgraded.written(),
+          upgraded.negotiated()
+        )
       );
     }
   }
