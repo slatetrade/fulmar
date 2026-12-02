@@ -184,8 +184,9 @@ impl websocket_proto::time::Instant for Tick {
 
 A rejection takes the same shape without the decision:
 `ServerHandshake::encode_rejection(&Rejection::unsupported_version(), out)`
-writes RFC 6455 §4.2.2's `426` answer (with `Sec-WebSocket-Version: 13`) and
-ends the handshake.
+writes RFC 6455 §4.2.2's `426` answer (with `Sec-WebSocket-Version: 13`, and the
+`Upgrade: websocket` field and `upgrade` connection option that every `426`
+carries) and ends the handshake.
 
 ### Server: accept and echo
 

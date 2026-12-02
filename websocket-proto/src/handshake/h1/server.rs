@@ -97,6 +97,10 @@ const _: () = assert!(core::mem::size_of::<RequestView<'static>>() <= 256);
 /// §10.1.1's `Expect`, and which §7.8 orders before the 101.
 const CONTINUE: u16 = 100;
 
+/// RFC 9110 §15.5.22's `426 (Upgrade Required)` — the status code — whose
+/// response names the protocol it requires in an `Upgrade` field.
+const UPGRADE_REQUIRED: u16 = 426;
+
 /// An empty outbound field section — what a `100 (Continue)` carries.
 const NO_HEADERS: &[(&str, &[u8])] = &[];
 
@@ -668,9 +672,13 @@ impl<'a> Rejection<'a> {
 
   /// The RFC 6455 §4.2.2 wrong-version answer: 426 Upgrade Required with
   /// `Sec-WebSocket-Version: 13`.
+  ///
+  /// [`encode_rejection`](ServerHandshake::encode_rejection) writes it, as it
+  /// writes every 426, with `Upgrade: websocket` and the `upgrade` option in
+  /// its `Connection` list (RFC 9110 §15.5.22 and §7.8).
   pub const fn unsupported_version() -> Self {
     Self {
-      status: 426,
+      status: UPGRADE_REQUIRED,
       reason: "Upgrade Required",
       extra_headers: ExtraHeaders::from_entries(&[("Sec-WebSocket-Version", "13")]),
     }
@@ -680,9 +688,9 @@ impl<'a> Rejection<'a> {
   ///
   /// Unbounded here, and read under the RECEIVING peer's limits exactly as
   /// [`ServerHandshake::encode_response`]'s are: for a `websocket-proto` client
-  /// that is [`h1_proto::MAX_HEADERS`] (64 field lines, one of them the
-  /// `Connection: close` a rejection writes itself) and
-  /// [`h1_proto::MAX_HEAD_BYTES`] (16 KiB).
+  /// that is [`h1_proto::MAX_HEADERS`] (64 field lines, counting the
+  /// `Connection` a rejection writes itself and, on a 426, the `Upgrade` beside
+  /// it) and [`h1_proto::MAX_HEAD_BYTES`] (16 KiB).
   #[must_use]
   pub fn with_extra_headers(mut self, extra_headers: impl Into<ExtraHeaders<'a, 'a>>) -> Self {
     self.extra_headers = extra_headers.into();
@@ -1290,17 +1298,19 @@ impl ServerHandshake {
       .validate()
       .map_err(ServerHandshakeError::InvalidResponseOption)?;
     // Managed collisions are rejected here too — the rejection writes its own
-    // `Connection: close`, and a spoofed `Sec-WebSocket-Accept` could dress a
-    // rejection up as an acceptance. `Sec-WebSocket-Version` is exempt: a
-    // rejection legitimately advertises the supported version (RFC 6455 §4.2.2's
-    // 426 answer — see `Rejection::unsupported_version`), and no `Negotiated`
-    // exists on this path to contradict.
+    // `Connection` (and, on a 426, its own `Upgrade`), and a spoofed
+    // `Sec-WebSocket-Accept` could dress a rejection up as an acceptance.
+    // `Sec-WebSocket-Version` is exempt: a rejection legitimately advertises the
+    // supported version (RFC 6455 §4.2.2's 426 answer — see
+    // `Rejection::unsupported_version`), and no `Negotiated` exists on this path
+    // to contradict.
     rejection
       .extra_headers
       .validate_no_managed_collision(&["sec-websocket-version"])
       .map_err(ServerHandshakeError::InvalidResponseOption)?;
 
     let headers = RejectionHeaders {
+      status: rejection.status,
       extras: rejection.extra_headers,
     };
     self
@@ -1992,6 +2002,9 @@ impl Headers for AcceptHeaders<'_> {
 
 /// The refusal's field section (RFC 6455 §4.2.2 step 5 / RFC 9110 §15.5.22).
 struct RejectionHeaders<'a> {
+  /// The refusal's status code, which decides the fields written ahead of the
+  /// extras.
+  status: u16,
   /// Caller-supplied extras, already validated.
   extras: ExtraHeaders<'a, 'a>,
 }
@@ -2001,7 +2014,20 @@ impl Headers for RejectionHeaders<'_> {
     // RFC 9112 §9.6: the handshake is over either way, and the driver closes
     // behind this message — so the peer is told, rather than left to discover
     // it at the close. `Connection::reject` does not add the option itself.
-    f("Connection", b"close");
+    //
+    // A 426 also names the protocol it requires. RFC 9110 §15.5.22 makes the
+    // `Upgrade` field a MUST in every 426, and §7.8 makes the `upgrade`
+    // connection option a MUST of every sender of that field.
+    // `Connection::reject` leaves both to its caller, and both names are
+    // managed, so no extra can supply them: they are written here, and the
+    // option joins the one `Connection` list. This writer is WebSocket's alone,
+    // so the protocol is always `websocket`.
+    if self.status == UPGRADE_REQUIRED {
+      f("Connection", b"close, Upgrade");
+      f("Upgrade", b"websocket");
+    } else {
+      f("Connection", b"close");
+    }
     for (name, value) in self.extras.iter() {
       f(name, value.as_bytes());
     }
@@ -3298,6 +3324,194 @@ Sec-WebSocket-Version: 13\r\n\
         .unwrap_err(),
       ServerHandshakeError::InvalidResponseOption("extra header repeats a field name")
     ));
+  }
+
+  /// A handshake that refused its request for naming a WebSocket version this
+  /// layer does not speak, so it owes RFC 6455 §4.2.2's 426.
+  fn refused_for_its_version() -> ServerHandshake {
+    let bad = replaced(
+      "Sec-WebSocket-Version: 13\r\n",
+      "Sec-WebSocket-Version: 8\r\n",
+    );
+    let mut hs = ServerHandshake::new();
+    assert!(matches!(
+      hs.handle(&bad).unwrap_err(),
+      ServerHandshakeError::UnsupportedVersion
+    ));
+    hs
+  }
+
+  /// `response` as this crate's own client reads it: the refusal of the upgrade
+  /// its tunnel connection opened.
+  fn refusal_head(response: &[u8]) -> HeadView<'_> {
+    use h1_proto::{Client, ClientTunnelOutcome};
+
+    let mut client = Connection::<Client, Tunnel>::new();
+    let mut request = [0u8; 256];
+    let fields: &[(&str, &[u8])] = &[
+      ("Host", b"example.com"),
+      ("Upgrade", b"websocket"),
+      ("Connection", b"upgrade"),
+    ];
+    client
+      .open_upgrade(
+        &Target::Origin {
+          path_and_query: "/chat",
+        },
+        fields,
+        &mut request,
+      )
+      .expect("a well-formed upgrade request");
+    let ClientTunnelOutcome::Refused { head, .. } = client
+      .handle_response(response)
+      .expect("a well-formed response head")
+    else {
+      panic!("a non-101 answer refuses the switch")
+    };
+    head
+  }
+
+  /// RFC 9110 §15.5.22 makes `Upgrade` a MUST in every 426, and §7.8 makes the
+  /// `upgrade` connection option a MUST of whoever sends that field. The
+  /// writer keys on the status rather than on the preset, so a 426 built by
+  /// hand carries both as well, after a classified request and after a refused
+  /// one alike. The client reads back one `Upgrade` naming `websocket` and one
+  /// `Connection` list stating both `upgrade` and `close`.
+  ///
+  /// Both names stay managed. An extra naming either is refused by the screen
+  /// before the connection is touched, so the same handshake still writes its
+  /// 426 afterwards.
+  #[test]
+  fn every_426_carries_upgrade_and_the_upgrade_option() {
+    // The preset, byte for byte: `close` keeps its place at the head of the one
+    // `Connection` list, the option joins it, and `Upgrade` follows.
+    const PRESET: &str = concat!(
+      "HTTP/1.1 426 Upgrade Required\r\n",
+      "Connection: close, Upgrade\r\n",
+      "Upgrade: websocket\r\n",
+      "Sec-WebSocket-Version: 13\r\n",
+      "\r\n",
+    );
+    let mut buf = [0u8; 256];
+    let n = classified(GOOD)
+      .encode_rejection(&Rejection::unsupported_version(), &mut buf)
+      .unwrap();
+    assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), PRESET);
+
+    let rows = [
+      ("the preset", Rejection::unsupported_version()),
+      ("no extras", Rejection::new(426, "Upgrade Required")),
+      ("another reason", Rejection::new(426, "Version 13 Only")),
+      (
+        "several versions",
+        Rejection::new(426, "Upgrade Required").with_extra_headers(&[
+          ("Sec-WebSocket-Version", "13"),
+          ("Sec-WebSocket-Version", "8"),
+        ]),
+      ),
+      (
+        "an unmanaged extra",
+        Rejection::new(426, "Upgrade Required").with_extra_headers(&[("Retry-After", "30")]),
+      ),
+    ];
+    for (row, rejection) in rows {
+      for (owed, mut hs) in [
+        ("classified", classified(GOOD)),
+        ("refused", refused_for_its_version()),
+      ] {
+        let n = hs.encode_rejection(&rejection, &mut buf).unwrap();
+        let response = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+          response.starts_with("HTTP/1.1 426 "),
+          "{row}, {owed}: {response:?}"
+        );
+        let head = refusal_head(response.as_bytes());
+        let upgrade: Vec<&[u8]> = head.header_all("Upgrade").collect();
+        assert_eq!(
+          upgrade,
+          [b"websocket".as_slice()],
+          "{row}, {owed}: {response:?}"
+        );
+        let connection: Vec<&[u8]> = head.header_all("Connection").collect();
+        let [list] = connection.as_slice() else {
+          panic!("{row}, {owed}: not one `Connection` list in {response:?}");
+        };
+        for option in ["upgrade", "close"] {
+          assert!(
+            token_list_contains(list, option),
+            "{row}, {owed}: no `{option}` in {response:?}"
+          );
+        }
+      }
+    }
+
+    // Both names stay managed, on a 426 as on any other refusal.
+    let mut hs = classified(GOOD);
+    for (status, reason) in [(426, "Upgrade Required"), (403, "Forbidden")] {
+      for extra in [[("Upgrade", "websocket")], [("Connection", "upgrade")]] {
+        let rejection = Rejection::new(status, reason).with_extra_headers(&extra);
+        assert!(
+          matches!(
+            hs.encode_rejection(&rejection, &mut buf),
+            Err(ServerHandshakeError::InvalidResponseOption(
+              "extra header collides with a managed header"
+            ))
+          ),
+          "{status} {extra:?}"
+        );
+      }
+    }
+    // Every refusal above came before the connection was touched.
+    let n = hs
+      .encode_rejection(&Rejection::unsupported_version(), &mut buf)
+      .unwrap();
+    assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), PRESET);
+  }
+
+  /// The 426's two fields are the 426's alone: a 400 and a 403 state exactly
+  /// `Connection: close` and carry no `Upgrade`. Their bytes are spelled as
+  /// literals rather than produced by the writer under test, so a writer that
+  /// added the 426's fields to every status cannot move the expectation with
+  /// it.
+  #[test]
+  fn a_400_and_a_403_are_unchanged() {
+    let mut buf = [0u8; 256];
+
+    // A request `h1-proto` itself refused leaves the single owed answer.
+    let mut hs = ServerHandshake::new();
+    assert!(matches!(
+      hs.handle(b"GET /chat HTTP/1.1\r\nHost : bad\r\n\r\n")
+        .unwrap_err(),
+      ServerHandshakeError::Http(_)
+    ));
+    let n = hs
+      .encode_rejection(&Rejection::new(400, "Bad Request"), &mut buf)
+      .unwrap();
+    assert_eq!(
+      core::str::from_utf8(&buf[..n]).unwrap(),
+      "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+    );
+
+    // A classified request the server declines.
+    let n = classified(GOOD)
+      .encode_rejection(&Rejection::new(403, "Forbidden"), &mut buf)
+      .unwrap();
+    assert_eq!(
+      core::str::from_utf8(&buf[..n]).unwrap(),
+      "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
+    );
+
+    // An extra still follows the one field the rejection writes itself.
+    let n = classified(GOOD)
+      .encode_rejection(
+        &Rejection::new(403, "Forbidden").with_extra_headers(&[("Retry-After", "30")]),
+        &mut buf,
+      )
+      .unwrap();
+    assert_eq!(
+      core::str::from_utf8(&buf[..n]).unwrap(),
+      "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nRetry-After: 30\r\n\r\n"
+    );
   }
 
   /// Regression: the managed rejection reason-phrase gets the

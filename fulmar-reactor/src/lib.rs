@@ -164,6 +164,11 @@ impl<R: RuntimeLite, S: Duplex> PendingAccept<R, S> {
   }
   /// Answers with a non-101 rejection (status 300–599) and drops the
   /// transport.
+  ///
+  /// The status decides what the answer carries beyond `Connection: close`: a
+  /// 426 also carries `Upgrade: websocket` and the `upgrade` option in its
+  /// `Connection` list (RFC 9110 §15.5.22 and §7.8), whatever reason phrase it
+  /// is given.
   pub async fn reject(mut self, status: u16, reason: &str) -> Result<(), AcceptError> {
     handshake::finish_reject(&mut self.stream, self.handshake, status, reason).await
   }

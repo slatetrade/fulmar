@@ -304,10 +304,12 @@ pub(crate) async fn drive_server_request<S: Duplex>(
 /// Answers a handshake this driver has stopped processing, then reports the
 /// fault that stopped it.
 ///
-/// RFC 6455 §4.2.1 makes the answer a MUST, and §4.2.2 fixes the one case that
-/// is not a 400: a version this server does not speak is a 426 carrying
-/// `Sec-WebSocket-Version: 13`, so the client learns what to retry with instead
-/// of only that it failed.
+/// RFC 6455 §4.2.1 makes the answer a MUST, and §4.2.2 fixes the one case whose
+/// status is not `h1-proto`'s reading of the fault: a version this server does
+/// not speak is a 426. It carries `Sec-WebSocket-Version: 13`, so the client
+/// learns what to retry with instead of only that it failed, and, as every 426
+/// the rejection writer emits does, `Upgrade: websocket` and the `upgrade`
+/// option in its `Connection` list.
 ///
 /// BEST-EFFORT, and the return is always the ORIGINAL error. A transport that
 /// cannot carry the refusal, or a connection whose phase will not encode one,
