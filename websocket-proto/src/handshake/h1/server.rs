@@ -1025,27 +1025,11 @@ impl ServerHandshake {
       return Err(ServerHandshakeError::HeadMismatch);
     }
 
-    // RFC 9110 §7.8: "A server that receives an Upgrade header field in an
-    // HTTP/1.0 request MUST ignore that Upgrade field", so a pre-1.1 head
-    // states no offer this handshake could answer, whatever its fields say.
-    if !matches!(line.version, Version::Http11) {
-      return Err(ServerHandshakeError::UnsupportedHttpVersion);
-    }
-
+    // The HTTP/1.1 floor, then the `upgrade` connection option: what a head
+    // states on its own, through the one function `UpgradeOffer::from_head`
+    // runs too, so the pure check and this path cannot come to disagree.
     let fields = RequestFields::new(*head);
-
-    // §7.8's other half — "A sender of Upgrade MUST also send an `Upgrade`
-    // connection option in the Connection header field". `websocket_request`
-    // states the `Upgrade: websocket` half below, on both paths; this one has
-    // no gate behind it here, because the connection's own gate read a head
-    // this call was not handed.
-    if !fields
-      .connection()
-      .into_iter()
-      .any(|value| token_list_contains(value, "upgrade"))
-    {
-      return Err(ServerHandshakeError::NotAnUpgrade);
-    }
+    states_an_upgrade_offer(&line, &fields)?;
 
     if !expectation_matches(self.connection.owes_continue(), &fields) {
       return Err(ServerHandshakeError::ExpectationMismatch);
@@ -1294,6 +1278,220 @@ impl ServerHandshake {
       .reject(rejection.status, rejection.reason.as_bytes(), &headers, out)
       .map_err(|error| from_h1(error, 0))
   }
+}
+
+/// A WebSocket upgrade request that passed RFC 6455 §4.2.1, read from a head an
+/// `h1-proto` General connection handed out.
+///
+/// [`from_head`](Self::from_head) makes one, and it is nothing but that verdict:
+/// it holds no connection and no handshake, only the validated [`RequestView`],
+/// borrowed from the buffer the head was read out of. `Copy`, as that view is,
+/// so keeping one costs nothing and handing it on spends nothing. To decide
+/// after that buffer is gone, keep an `OwnedHead` and ask `from_head` of its view
+/// when ready.
+///
+/// `Debug` prints only how many field lines the head carries. It prints no
+/// field value and no part of the target: the head carries `Authorization` and
+/// `Cookie`, and the target's query can carry a token. A caller that wants
+/// the path reads it through [`request`](Self::request).
+#[derive(Clone, Copy)]
+pub struct UpgradeOffer<'h> {
+  /// The validated request. The head inside it, which [`RequestView::head`]
+  /// reaches, is the head this offer was made from.
+  request: RequestView<'h>,
+}
+
+impl<'h> UpgradeOffer<'h> {
+  /// Validates a request head an `h1-proto` General connection handed out,
+  /// against RFC 6455 §4.2.1, touching no connection.
+  ///
+  /// PURE: there is no connection, no handshake and no state, so a refused head
+  /// spends nothing, and asking again asks the same question. It runs what
+  /// [`ServerHandshake::classify`] runs on a head, in `classify`'s order, and
+  /// leaves out only the three steps that need a handshake or a connection (the
+  /// one-request latch, the head-to-connection binding and the outstanding
+  /// `100 (Continue)`):
+  ///
+  /// 1. the head must begin with an RFC 9112 §3 request-line;
+  /// 2. the request must be HTTP/1.1, and its `Connection` must name `upgrade`;
+  /// 3. RFC 6455 §4.2.1's own rules, as [`ServerHandshake::handle`] applies
+  ///    them.
+  ///
+  /// Every step is the check `classify` runs, so this reaches the verdict, and
+  /// the error, that `classify` reaches on a connection that classified nothing.
+  ///
+  /// That the head is one a General connection handed out is the caller's
+  /// premise. With no connection to ask, this cannot tell which connection read
+  /// the head, or whether that connection is still holding it: that pairing is
+  /// [`accept`](Self::accept)'s check, on the connection it is given.
+  ///
+  /// # Passing is necessary, not sufficient
+  ///
+  /// The checks read `Connection` and `Upgrade` as lists naming a token, while
+  /// the connection parses RFC 9110 §7.8's offer out of those same fields. So a
+  /// head can pass here and still be one the connection will not switch on.
+  /// Three shapes do:
+  ///
+  /// | Request | `from_head`'s checks | `into_tunnel` | `transport()` | A pipelined request |
+  /// |---|---|---|---|---|
+  /// | `Connection: upgrade, @` | pass | `NO_UPGRADE_OFFERED` | `Ending` | not read |
+  /// | `Upgrade: websocket, @` with `Connection: Upgrade` | pass | `NO_UPGRADE_OFFERED` | `Live` | served after the 400 |
+  /// | `Connection: Upgrade, close` | pass | `NOT_OPEN` | `Ending` | not read |
+  ///
+  /// Each refusal comes before anything is written, and it hands the General
+  /// connection back, so the request is still answered there. A
+  /// [`TransitionRefused`](h1_proto::TransitionRefused) does not say whether the
+  /// connection persists; [`transport()`](h1_proto::Connection::transport) does.
+  ///
+  /// # Answering a refusal
+  ///
+  /// A head this refuses is answered on the General connection, which still owes
+  /// the request its final response. That is `send_response`, not
+  /// `send_error_response`, which answers a FAILED connection, and the default
+  /// answer is RFC 6455 §4.2.1's 400.
+  ///
+  /// [`UnsupportedVersion`](ServerHandshakeError::UnsupportedVersion) is
+  /// answered with RFC 6455 §4.2.2's 426 instead. It carries
+  /// `Sec-WebSocket-Version: 13`, `Upgrade: websocket` (RFC 9110 §15.5.22) and
+  /// the `upgrade` option in `Connection` (§7.8 asks it of every sender of
+  /// `Upgrade`). `close` joins the `Connection` list only when `transport()`
+  /// reads `Ending` (RFC 9112 §9.6).
+  ///
+  /// A bodiless answer also carries `Content-Length: 0`: a response with neither
+  /// framing field is close-delimited, and `send_response` refuses that on a
+  /// connection that stays open. An embedder with a clock sends `Date` too (RFC
+  /// 9110 §6.6.1).
+  ///
+  /// That 426, checked:
+  ///
+  /// ```
+  /// use websocket_proto::h1_proto::{BodyPlan, Connection, General, Item, Server, Transport};
+  /// use websocket_proto::handshake::h1::{ServerHandshakeError, UpgradeOffer};
+  ///
+  /// // A WebSocket upgrade for version 8, which this crate does not speak.
+  /// let request = b"GET /chat HTTP/1.1\r\nHost: server.example.com\r\n\
+  ///   Upgrade: websocket\r\nConnection: Upgrade\r\n\
+  ///   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n";
+  ///
+  /// let mut connection = Connection::<Server, General>::new();
+  /// let mut verdict = None;
+  /// let mut items = connection.handle(request);
+  /// while let Some(item) = items.next().expect("a well-formed request") {
+  ///   if let Item::Head { view, .. } = item {
+  ///     verdict = Some(UpgradeOffer::from_head(&view).map(|_| ()));
+  ///   }
+  /// }
+  /// assert_eq!(verdict, Some(Err(ServerHandshakeError::UnsupportedVersion)));
+  ///
+  /// // The General connection still owes this request its answer.
+  /// let options: &[u8] = if connection.transport() == Transport::Ending {
+  ///   b"upgrade, close"
+  /// } else {
+  ///   b"upgrade"
+  /// };
+  /// let fields: &[(&str, &[u8])] = &[
+  ///   ("Sec-WebSocket-Version", b"13"),
+  ///   ("Upgrade", b"websocket"),
+  ///   ("Connection", options),
+  ///   ("Content-Length", b"0"),
+  /// ];
+  /// let mut out = [0u8; 256];
+  /// let written = connection
+  ///   .send_response(426, b"Upgrade Required", fields, BodyPlan::None, &mut out)
+  ///   .expect("the answer this request is owed");
+  /// let response = std::str::from_utf8(&out[..written]).expect("an ASCII head");
+  /// assert!(response.starts_with("HTTP/1.1 426 Upgrade Required\r\n"));
+  /// for field in [
+  ///   "Sec-WebSocket-Version: 13",
+  ///   "Upgrade: websocket",
+  ///   "Connection: upgrade",
+  ///   "Content-Length: 0",
+  /// ] {
+  ///   assert!(response.contains(&format!("\r\n{field}\r\n")), "{field}: {response}");
+  /// }
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// [`NotARequestHead`](ServerHandshakeError::NotARequestHead) when the head
+  /// holds no request-line;
+  /// [`UnsupportedHttpVersion`](ServerHandshakeError::UnsupportedHttpVersion)
+  /// below HTTP/1.1; [`NotAnUpgrade`](ServerHandshakeError::NotAnUpgrade) when
+  /// `Connection` does not name `upgrade` or `Upgrade` does not name
+  /// `websocket`; and otherwise whatever RFC 6455 §4.2.1 refuses the request
+  /// for, as [`ServerHandshake::handle`] answers it:
+  /// [`NotAGet`](ServerHandshakeError::NotAGet),
+  /// [`InvalidTarget`](ServerHandshakeError::InvalidTarget),
+  /// [`MissingHost`](ServerHandshakeError::MissingHost),
+  /// [`InvalidHost`](ServerHandshakeError::InvalidHost),
+  /// [`InvalidKey`](ServerHandshakeError::InvalidKey),
+  /// [`DuplicateHeader`](ServerHandshakeError::DuplicateHeader),
+  /// [`UnsupportedVersion`](ServerHandshakeError::UnsupportedVersion),
+  /// [`MalformedSubprotocols`](ServerHandshakeError::MalformedSubprotocols) or
+  /// [`MalformedExtensions`](ServerHandshakeError::MalformedExtensions).
+  pub fn from_head(head: &HeadView<'h>) -> Result<Self, ServerHandshakeError> {
+    // RFC 9112 §3, out of the block itself, exactly as `classify` reads it.
+    let Some(line) = head.request_line() else {
+      return Err(ServerHandshakeError::NotARequestHead);
+    };
+    states_an_upgrade_offer(&line, &RequestFields::new(*head))?;
+    Ok(Self {
+      request: websocket_request(*head, &line)?,
+    })
+  }
+
+  /// The validated request: its key, path, query, host, origin, subprotocol and
+  /// extension offers, and any header by name.
+  ///
+  /// By value: it is `Copy`, and its lifetime is the head's buffer's, so it
+  /// outlives this offer.
+  pub const fn request(&self) -> RequestView<'h> {
+    self.request
+  }
+}
+
+impl core::fmt::Debug for UpgradeOffer<'_> {
+  /// The field count alone: no field value and no target, because the head
+  /// carries `Authorization` and `Cookie`, and the target can carry a token.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("UpgradeOffer")
+      .field("field_count", &self.request.head().field_count())
+      .finish_non_exhaustive()
+  }
+}
+
+/// RFC 9110 §7.8's offer as far as a head states it on its own: an HTTP/1.1
+/// request whose `Connection` names `upgrade`, checked in that order.
+///
+/// The ONE copy of these two checks. [`ServerHandshake::classify`] runs it
+/// behind its head-to-connection binding and ahead of its expectation tripwire,
+/// and [`UpgradeOffer::from_head`] runs it with no connection at all, so the two
+/// cannot come to read a head differently. The `Upgrade` field's half is not
+/// here: `websocket_request` states it on every path, where it names
+/// `websocket` rather than some protocol.
+fn states_an_upgrade_offer(
+  line: &RequestLine<'_>,
+  fields: &RequestFields<'_>,
+) -> Result<(), ServerHandshakeError> {
+  // RFC 9110 §7.8: "A server that receives an Upgrade header field in an
+  // HTTP/1.0 request MUST ignore that Upgrade field", so a pre-1.1 head
+  // states no offer this handshake could answer, whatever its fields say.
+  if !matches!(line.version, Version::Http11) {
+    return Err(ServerHandshakeError::UnsupportedHttpVersion);
+  }
+
+  // §7.8's other half — "A sender of Upgrade MUST also send an `Upgrade`
+  // connection option in the Connection header field". No gate stands behind
+  // this for either caller: on `classify`'s path the connection's own gate read
+  // a head this check was not handed, and `from_head` has no connection.
+  if !fields
+    .connection()
+    .into_iter()
+    .any(|value| token_list_contains(value, "upgrade"))
+  {
+    return Err(ServerHandshakeError::NotAnUpgrade);
+  }
+  Ok(())
 }
 
 /// RFC 9110 §7.8's ordering MUST as a tripwire over a caller-supplied head:
@@ -3120,7 +3318,7 @@ Sec-WebSocket-Version: 13\r\n\
 
     /// A conforming RFC 6455 §4.2.1 upgrade request, on the HTTP/1.1 RFC 9110
     /// §7.8 requires.
-    const UPGRADE: &[u8] = b"GET /chat HTTP/1.1\r\n\
+    pub(super) const UPGRADE: &[u8] = b"GET /chat HTTP/1.1\r\n\
 Host: server.example.com\r\n\
 Upgrade: websocket\r\n\
 Connection: Upgrade\r\n\
@@ -3165,7 +3363,7 @@ Sec-WebSocket-Version: 8\r\n\
     /// version and nothing else. RFC 9110 §7.8: "A server that receives an
     /// Upgrade header field in an HTTP/1.0 request MUST ignore that Upgrade
     /// field."
-    const UPGRADE_HTTP_10: &[u8] = b"GET /chat HTTP/1.0\r\n\
+    pub(super) const UPGRADE_HTTP_10: &[u8] = b"GET /chat HTTP/1.0\r\n\
 Host: server.example.com\r\n\
 Upgrade: websocket\r\n\
 Connection: Upgrade\r\n\
@@ -3175,7 +3373,7 @@ Sec-WebSocket-Version: 13\r\n\
 
     /// `UPGRADE` with only §7.8's `Connection` half removed: the `Upgrade`
     /// field still names websocket, so the offer is half-stated.
-    const UPGRADE_WITHOUT_CONNECTION_TOKEN: &[u8] = b"GET /chat HTTP/1.1\r\n\
+    pub(super) const UPGRADE_WITHOUT_CONNECTION_TOKEN: &[u8] = b"GET /chat HTTP/1.1\r\n\
 Host: server.example.com\r\n\
 Upgrade: websocket\r\n\
 Connection: keep-alive\r\n\
@@ -3234,7 +3432,7 @@ Sec-WebSocket-Version: 13\r\n\
       (tunnel, head, req.get(consumed..).unwrap_or_default())
     }
 
-    fn server_edged(req: &[u8]) -> (Connection<Server, Tunnel>, HeadView<'_>, &[u8]) {
+    pub(super) fn server_edged(req: &[u8]) -> (Connection<Server, Tunnel>, HeadView<'_>, &[u8]) {
       edged(req, false)
     }
 
@@ -3246,7 +3444,7 @@ Sec-WebSocket-Version: 13\r\n\
 
     /// A head parsed WITHOUT transitioning anything: what a test hands
     /// `classify` when the head is meant to be one the connection never read.
-    fn head_of(bytes: &[u8]) -> HeadView<'_> {
+    pub(super) fn head_of(bytes: &[u8]) -> HeadView<'_> {
       let mut general = Connection::<Server, General>::new();
       read_request(&mut general, bytes).0
     }
@@ -3815,6 +4013,454 @@ Host: server.example.com:443\r\n\
           Err(ServerHandshakeError::NotARequestHead)
         ));
       }
+    }
+  }
+
+  /// [`UpgradeOffer`]: `from_head`, the pure check on a head a General pump
+  /// handed out, held to the `classify` whose steps it runs; and `accept`, the
+  /// switch, held to the composition it replaced and to what each refusal hands
+  /// back.
+  mod offer {
+    use super::adopted::{
+      UPGRADE, UPGRADE_HTTP_10, UPGRADE_WITHOUT_CONNECTION_TOKEN, head_of, server_edged,
+    };
+    use super::*;
+    use crate::handshake::spellings;
+    use h1_proto::{Client, ClientTunnelOutcome, General, Item, StartLine};
+    use std::collections::BTreeSet;
+
+    /// A conforming request that carries a secret everywhere a request can: in
+    /// `Authorization`, in `Cookie`, as a token in the target's query, and as a
+    /// distinctive `Host`. For the test about what `Debug` must not print.
+    const WITH_CREDENTIALS: &[u8] = b"GET /chat?token=s3cr3t HTTP/1.1\r\n\
+Host: private-host.example\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Authorization: Basic c2VjcmV0\r\n\
+Cookie: s=1\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\
+\r\n";
+
+    /// The head a General server pump hands out for `request`, or `None` when
+    /// the pump refuses the request before handing one out, which leaves no head
+    /// to offer `from_head` or `classify` either.
+    fn general_head(request: &[u8]) -> Option<HeadView<'_>> {
+      let mut general = Connection::<Server, General>::new();
+      let mut items = general.handle(request);
+      let mut head = None;
+      while let Ok(Some(item)) = items.next() {
+        if let Item::Head {
+          view,
+          line: StartLine::Request(_),
+          ..
+        } = item
+        {
+          head = Some(view);
+        }
+      }
+      head
+    }
+
+    /// A RESPONSE head, read by a client pump: the head a Tunnel client hands
+    /// back when the server refuses its switch.
+    fn response_head() -> HeadView<'static> {
+      let mut client = Connection::<Client, Tunnel>::new();
+      let mut out = [0u8; 256];
+      let fields: &[(&str, &[u8])] = &[
+        ("Host", b"example.com"),
+        ("Upgrade", b"websocket"),
+        ("Connection", b"upgrade"),
+      ];
+      client
+        .open_upgrade(
+          &Target::Origin {
+            path_and_query: "/chat",
+          },
+          fields,
+          &mut out,
+        )
+        .expect("a well-formed upgrade request");
+      let ClientTunnelOutcome::Refused { head, .. } = client
+        .handle_response(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        .expect("a well-formed response head")
+      else {
+        panic!("a 400 refuses the switch")
+      };
+      head
+    }
+
+    /// One comparable line for a verdict: the error, or every value the request
+    /// view answers, so two verdicts are equal only when the whole outcome is.
+    fn rendered(verdict: Result<RequestView<'_>, ServerHandshakeError>) -> String {
+      match verdict {
+        Err(error) => format!("error: {error:?}"),
+        Ok(request) => {
+          let offers: Vec<&str> = request.subprotocols().collect();
+          let extensions: Vec<&[u8]> = request.extensions().collect();
+          format!(
+            "upgrade: method={} target={} path={} query={:?} host={} key={:?} \
+             origin={:?} hatch={:?} offers={offers:?} extensions={extensions:?} fields={}",
+            request.method(),
+            request.target(),
+            request.path(),
+            request.query(),
+            request.host(),
+            request.key(),
+            request.origin(),
+            request.header("origin"),
+            request.head().field_count(),
+          )
+        }
+      }
+    }
+
+    /// `from_head`'s verdict on `head`.
+    fn from_head_verdict(head: &HeadView<'_>) -> String {
+      rendered(UpgradeOffer::from_head(head).map(|offer| offer.request()))
+    }
+
+    /// `classify`'s verdict on `head`, on a handshake over a fresh connection:
+    /// it classified nothing, so the binding proceeds and no `100 (Continue)` is
+    /// owed, which leaves exactly the steps `from_head` runs.
+    fn classify_verdict(head: &HeadView<'_>) -> String {
+      let mut handshake = ServerHandshake::adopt(Connection::<Server, Tunnel>::new());
+      match handshake.classify(head, &[]) {
+        Ok(ServerProgress::Upgrade(pending)) => rendered(Ok(pending.request())),
+        Ok(other) => format!("other: {other:?}"),
+        Err(error) => rendered(Err(error)),
+      }
+    }
+
+    /// Holds `from_head` to `classify` on one head, and both to `refusal`
+    /// (`None` where both accept), adding what disagreed to `failures`.
+    ///
+    /// The agreement comes first, because a `from_head` that skipped a step
+    /// answers differently from `classify`. The literal comes second, because a
+    /// step the two share can lose a check and still agree with itself, so the
+    /// row also says WHAT both must answer.
+    fn check(
+      name: &str,
+      head: &HeadView<'_>,
+      refusal: Option<ServerHandshakeError>,
+      failures: &mut Vec<String>,
+    ) {
+      let (offered, classified) = (from_head_verdict(head), classify_verdict(head));
+      if offered != classified {
+        failures.push(format!(
+          "{name}: from_head answered {offered}, classify {classified}"
+        ));
+      } else if UpgradeOffer::from_head(head).err() != refusal {
+        failures.push(format!("{name}: both answered {offered}, not {refusal:?}"));
+      }
+    }
+
+    /// `GOOD` with `line` added as its last field line.
+    fn with_last_field(line: &str) -> Vec<u8> {
+      let mut raw = GOOD.to_vec();
+      let at = raw.len() - 2;
+      raw.splice(at..at, line.bytes());
+      raw
+    }
+
+    /// The requests of `validation_failures` that a General pump hands a head
+    /// out for, in its order, each with the error both paths answer. Its one
+    /// other request, a missing `Host`, is refused by the pump itself.
+    fn validation_failure_rows() -> Vec<(&'static str, Vec<u8>, ServerHandshakeError)> {
+      let key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+      let version = "Sec-WebSocket-Version: 13\r\n";
+      vec![
+        (
+          "POST",
+          replaced("GET ", "POST "),
+          ServerHandshakeError::NotAGet,
+        ),
+        (
+          "HTTP/1.0",
+          replaced(" HTTP/1.1\r\n", " HTTP/1.0\r\n"),
+          ServerHandshakeError::UnsupportedHttpVersion,
+        ),
+        (
+          "Upgrade: h2c",
+          replaced("Upgrade: websocket\r\n", "Upgrade: h2c\r\n"),
+          ServerHandshakeError::NotAnUpgrade,
+        ),
+        (
+          "Connection: close",
+          replaced(
+            "Connection: keep-alive, Upgrade\r\n",
+            "Connection: close\r\n",
+          ),
+          ServerHandshakeError::NotAnUpgrade,
+        ),
+        (
+          "a short key",
+          replaced(key, "Sec-WebSocket-Key: tooShort\r\n"),
+          ServerHandshakeError::InvalidKey,
+        ),
+        (
+          "no key",
+          replaced(key, ""),
+          ServerHandshakeError::InvalidKey,
+        ),
+        (
+          "version 12",
+          replaced(version, "Sec-WebSocket-Version: 12\r\n"),
+          ServerHandshakeError::UnsupportedVersion,
+        ),
+        (
+          "no version",
+          replaced(version, ""),
+          ServerHandshakeError::UnsupportedVersion,
+        ),
+        (
+          "two keys",
+          with_last_field(key),
+          ServerHandshakeError::DuplicateHeader,
+        ),
+        (
+          "two versions",
+          with_last_field(version),
+          ServerHandshakeError::DuplicateHeader,
+        ),
+      ]
+    }
+
+    /// The pure check reaches `classify`'s verdict, and its error, on a
+    /// conforming request, on each check only a head can fail, alone and then
+    /// two at once, and on every request `validation_failures` refuses.
+    ///
+    /// Every head comes from a pump, as an embedder's does: the request heads
+    /// from a General server, the response head from a client.
+    #[test]
+    fn from_head_agrees_with_classify() {
+      let mut failures = Vec::new();
+      check(
+        "a conforming request",
+        &head_of(UPGRADE),
+        None,
+        &mut failures,
+      );
+      check(
+        "a response head",
+        &response_head(),
+        Some(ServerHandshakeError::NotARequestHead),
+        &mut failures,
+      );
+      check(
+        "an HTTP/1.0 head",
+        &head_of(UPGRADE_HTTP_10),
+        Some(ServerHandshakeError::UnsupportedHttpVersion),
+        &mut failures,
+      );
+      check(
+        "no upgrade option",
+        &head_of(UPGRADE_WITHOUT_CONNECTION_TOKEN),
+        Some(ServerHandshakeError::NotAnUpgrade),
+        &mut failures,
+      );
+      for (name, request, refusal) in validation_failure_rows() {
+        match general_head(&request) {
+          Some(head) => check(name, &head, Some(refusal), &mut failures),
+          None => failures.push(format!("{name}: the General pump refused the request")),
+        }
+      }
+      assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+      // The missing `Host` is RFC 9112 §3.2's refusal, made by the pump, so
+      // there is no head for either path to be handed.
+      assert!(general_head(&replaced("Host: server.example.com\r\n", "")).is_none());
+    }
+
+    /// Every `h1-server` record of the handshake corpus
+    /// (`tests/handshake-corpus/src/main.rs`), as the field and the field lines
+    /// its `h1_server` builds a request from.
+    ///
+    /// Re-derived rather than shared, because the corpus is a binary that has to
+    /// keep compiling against the revision it is diffed with. `spellings` holds
+    /// its `one`, `two` and `nothing` groups verbatim; the rest is copied here.
+    fn corpus_rows() -> Vec<(&'static str, Vec<String>)> {
+      const PROTOCOL: &str = "Sec-WebSocket-Protocol";
+      // The corpus's `odd` group: values that are NOT one logical value spelled
+      // several ways.
+      let odd: Vec<Vec<String>> = [
+        "has space",
+        "a, a",
+        "x@y",
+        "permessage-deflate;",
+        "permessage-deflate;;x",
+        "permessage-deflate; x=\"open",
+        "null",
+      ]
+      .into_iter()
+      .map(|value| vec![String::from(value)])
+      .collect();
+      let groups = [
+        spellings::one("chat"),
+        spellings::two("chat", "superchat"),
+        spellings::nothing(),
+        spellings::one("permessage-deflate"),
+        spellings::two("permessage-deflate", "x-private"),
+        spellings::one("https://example.com"),
+        spellings::two("https://example.com", "https://evil.example"),
+        vec![vec![]],
+        odd,
+      ];
+
+      let mut rows = Vec::new();
+      // One logical value in every spelling, on each field the corpus varies.
+      for field in [
+        PROTOCOL,
+        "Sec-WebSocket-Extensions",
+        "Origin",
+        "Cookie",
+        "X-Custom",
+      ] {
+        for group in &groups {
+          for lines in group {
+            rows.push((field, lines.clone()));
+          }
+        }
+      }
+      // The managed singletons, beside the fixture's own: none more, one more,
+      // two more.
+      for (field, value) in [
+        ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("Sec-WebSocket-Version", "13"),
+        ("Host", "other.example"),
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+      ] {
+        for count in 0..3 {
+          rows.push((field, vec![String::from(value); count]));
+        }
+      }
+      // How many offers, and how many bytes of them.
+      let names: Vec<String> = (0..300).map(|index| format!("p{index}")).collect();
+      for count in [
+        0usize, 1, 2, 16, 32, 59, 60, 61, 63, 64, 65, 66, 100, 128, 170, 171, 172, 200, 300,
+      ] {
+        rows.push((PROTOCOL, vec![names[..count].join(", ")]));
+      }
+      for size in [
+        64usize, 512, 1024, 4096, 8192, 16000, 16382, 16383, 16384, 16385, 32768, 65536,
+      ] {
+        rows.push((PROTOCOL, vec!["a".repeat(size)]));
+        let mut dense = String::new();
+        let mut index = 0usize;
+        while dense.len() < size {
+          if index > 0 {
+            dense.push(',');
+          }
+          dense.push_str(&format!("q{index}"));
+          index += 1;
+        }
+        rows.push((PROTOCOL, vec![dense]));
+      }
+      rows
+    }
+
+    /// The same agreement over every request the corpus's h1 server records are
+    /// built from, so no spelling the corpus pins reads differently here.
+    ///
+    /// The denominators are the corpus's own: 14 of its 408 requests never
+    /// become a head, the 12 longest past `MAX_HEAD_BYTES` and the two with a
+    /// second `Host` line.
+    #[test]
+    #[cfg_attr(miri, ignore = "corpus-sized")]
+    fn from_head_agrees_with_classify_over_the_corpus() {
+      let rows = corpus_rows();
+      assert_eq!(rows.len(), 408, "the corpus's h1-server records");
+      let (mut compared, mut refused) = (0u32, 0u32);
+      let mut seen = BTreeSet::new();
+      for (field, lines) in &rows {
+        let mut request = String::from(
+          "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\n\
+           Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+           Sec-WebSocket-Version: 13\r\n",
+        );
+        for line in lines {
+          request.push_str(&format!("{field}: {line}\r\n"));
+        }
+        request.push_str("\r\n");
+        let Some(head) = general_head(request.as_bytes()) else {
+          refused += 1;
+          continue;
+        };
+        let offered = from_head_verdict(&head);
+        assert_eq!(offered, classify_verdict(&head), "{field}: {lines:?}");
+        seen.insert(String::from(
+          offered.strip_prefix("error: ").unwrap_or("upgrade"),
+        ));
+        compared += 1;
+      }
+      assert_eq!((compared, refused), (394, 14));
+      // Both kinds of verdict, and the refusals the corpus is built to reach.
+      for kind in [
+        "upgrade",
+        "MalformedSubprotocols",
+        "MalformedExtensions",
+        "DuplicateHeader",
+      ] {
+        assert!(seen.contains(kind), "{kind} among {seen:?}");
+      }
+    }
+
+    /// `classify`'s order on an ARMED connection: the request-line, then the
+    /// binding, then the HTTP/1.1 floor. A fresh connection cannot show it,
+    /// because there the binding proceeds for every head.
+    #[test]
+    fn classify_precedence_on_an_armed_connection() {
+      // The binding before the floor: this connection read a 1.1 request, so a
+      // 1.0 head is not its head, whatever else it fails.
+      let (conn, _, leftover) = server_edged(UPGRADE);
+      let mut hs = ServerHandshake::adopt(conn);
+      assert_eq!(
+        hs.classify(&head_of(UPGRADE_HTTP_10), leftover).err(),
+        Some(ServerHandshakeError::HeadMismatch)
+      );
+
+      // The request-line before the binding: a response head is no request at
+      // all, so which request this connection read is not the question.
+      let (conn, _, leftover) = server_edged(UPGRADE);
+      let mut hs = ServerHandshake::adopt(conn);
+      assert_eq!(
+        hs.classify(&response_head(), leftover).err(),
+        Some(ServerHandshakeError::NotARequestHead)
+      );
+    }
+
+    /// `{:?}` prints the field count and nothing the request carries: no field
+    /// value and no part of the target, as text or as bytes. The head carries
+    /// credentials, and the target's query can carry a token.
+    #[test]
+    fn upgrade_offer_debug_prints_no_field_value() {
+      let head = head_of(WITH_CREDENTIALS);
+      let offer = UpgradeOffer::from_head(&head).expect("a conforming request");
+      // The four secrets the request carries, and its path, which is target too.
+      let values: [&[u8]; 5] = [
+        b"Basic c2VjcmV0",
+        b"s=1",
+        b"private-host.example",
+        b"s3cr3t",
+        b"/chat",
+      ];
+      for rendering in [format!("{offer:?}"), format!("{offer:#?}")] {
+        // Squeezed, so a pretty-printed byte list reads as a compact one does.
+        let squeezed = rendering.split_whitespace().collect::<Vec<_>>().join(" ");
+        for value in values {
+          let text = core::str::from_utf8(value).expect("an ASCII value");
+          assert!(!squeezed.contains(text), "{text:?} in {rendering}");
+          let listed = format!("{value:?}");
+          let bytes = listed.trim_start_matches('[').trim_end_matches(']');
+          assert!(
+            !squeezed.contains(bytes),
+            "{text:?} as bytes in {rendering}"
+          );
+        }
+      }
+      // What it does print, so the checks above cannot pass on an empty output.
+      assert_eq!(format!("{offer:?}"), "UpgradeOffer { field_count: 7, .. }");
     }
   }
 }

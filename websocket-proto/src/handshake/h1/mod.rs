@@ -20,5 +20,5 @@ pub use client::{
 };
 pub use server::{
   Accept, PendingUpgrade, Rejection, RequestView, ServerHandshake, ServerHandshakeError,
-  ServerProgress,
+  ServerProgress, UpgradeOffer,
 };

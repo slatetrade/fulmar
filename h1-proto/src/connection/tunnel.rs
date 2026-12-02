@@ -1775,21 +1775,24 @@ impl Connection<Server, General> {
   /// exactly that: "A client cannot begin using an upgraded protocol on the
   /// connection until it has completely sent the request message".
   ///
-  /// # Decide before spending the connection
+  /// # Switch through `into_tunnel_with` when the answer can still fail
   ///
   /// The gates below are HTTP's, and they are all this call can check. A request
   /// that passes every one of them may still be invalid to the protocol layered
   /// on top — RFC 6455 §4.2.1's key, version and resource-name rules are that
   /// layer's, not §7.8's — and the transition is one-way, so a caller that
-  /// switches first and validates second is holding a tunnel on a request it has
-  /// to reject, with no keep-alive HTTP connection left to reject it on.
+  /// switches with this call and validates second is holding a tunnel on a
+  /// request it has to reject, with no keep-alive HTTP connection left to reject
+  /// it on.
   ///
-  /// Validate first, then switch. The upgrade layer's own validation runs
-  /// against a THROWAWAY [`Connection<Server, Tunnel>::new`](Connection::new):
-  /// it reads the head the General pump produced and settles nothing on this
-  /// connection, so a request it turns down leaves this one General and
-  /// answerable. Take the transition only once the answer is yes; a refusal
-  /// before it is an ordinary response like any other.
+  /// So validate with the upgrade layer's own pure check first, which touches no
+  /// connection, and switch through
+  /// [`into_tunnel_with`](Self::into_tunnel_with) rather than this call: its step
+  /// writes the answer on the tunnel, and a step that fails hands this
+  /// connection back, still answerable. For WebSocket that pair is
+  /// `UpgradeOffer::from_head` and `UpgradeOffer::accept` in `websocket-proto`.
+  /// A refusal before the switch is an ordinary response like any other. Use
+  /// this call itself only when nothing can fail after the transition.
   ///
   /// # Errors
   ///
