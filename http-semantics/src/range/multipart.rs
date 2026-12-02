@@ -1500,14 +1500,21 @@ impl<'a> ByteRangesReader<'a> {
   /// answering it would mean walking the body twice.
   pub fn new(boundary: &'a [u8], body: &'a [u8]) -> Result<Self, RangeError> {
     if !is_boundary(boundary) {
+      // Test builds record both of this function's answers for the golden file
+      // the reader's tests replay; `golden` holds the recorder.
+      #[cfg(all(test, feature = "std"))]
+      golden::record(boundary, body, &Err(RangeError::MalformedBoundary));
       return Err(RangeError::MalformedBoundary);
     }
-    Ok(Self {
+    let reader = Self {
       boundary,
       body,
       at: 0,
       emitted: false,
-    })
+    };
+    #[cfg(all(test, feature = "std"))]
+    golden::record(boundary, body, &Ok(reader.clone()));
+    Ok(reader)
   }
 
   /// The next body part, or `Ok(None)` at the close-delimiter.
@@ -3301,4 +3308,244 @@ fn past_crlf(body: &[u8], from: usize) -> Option<usize> {
   let rest = body.get(from..)?;
   let at = rest.windows(CRLF.len()).position(|pair| pair == CRLF)?;
   from.checked_add(at)?.checked_add(CRLF.len())
+}
+
+/// The golden file the reader's tests replay: its recorder, its record format,
+/// and G2's exception predicate.
+///
+/// # The recorder
+///
+/// Inert unless [`PATH_VAR`] names a file. With it set,
+/// `cargo test -p http-semantics --all-features` leaves at that path one line
+/// per distinct `(boundary, body)` any unit test hands to `new`, inputs built
+/// inside loops included. The lines are in key order and the file is
+/// rewritten whole on every new record, so its bytes do not depend on the
+/// order the tests ran in.
+///
+/// # A record
+///
+/// One line of TAB-separated fields:
+///
+/// - the boundary and the body, each written by `escape_ascii`;
+/// - `new` and the error `new` answered, or `next` and the answers of a clone
+///   of the fresh reader: every `next()` up to the first `Err` or `Ok(None)`,
+///   and one call more.
+///
+/// Every answer is written as `{:?}`, so a record holds each field of a
+/// [`Part`] and not only its content. Escaping leaves no TAB and no line break
+/// in the first two fields, and no answer's `{:?}` writes either.
+#[cfg(all(test, feature = "std"))]
+pub(super) mod golden {
+  use super::{
+    ByteRangesReader, CRLF, DASHES, Delimiter, RangeError, Scan, delimiter_line, is_boundary,
+    past_crlf,
+  };
+  use std::{
+    collections::BTreeMap,
+    env, fs,
+    sync::{Mutex, PoisonError},
+  };
+
+  /// The environment variable that names the file [`record`] writes.
+  const PATH_VAR: &str = "FULMAR_BYTERANGES_GOLDEN";
+
+  /// Every record this test process has taken, by key.
+  static RECORDS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+  /// Records what `new` answered over `boundary` and `body`, when [`PATH_VAR`]
+  /// names a file.
+  ///
+  /// # Panics
+  ///
+  /// When the record does not read back, when one input is recorded with two
+  /// different answers, or when the file cannot be written.
+  pub(super) fn record(
+    boundary: &[u8],
+    body: &[u8],
+    opened: &Result<ByteRangesReader<'_>, RangeError>,
+  ) {
+    let Some(path) = env::var_os(PATH_VAR).filter(|path| !path.is_empty()) else {
+      return;
+    };
+    let text = line(boundary, body, opened);
+    assert!(!text.contains('\n'), "a record across two lines: {text}");
+    assert_eq!(
+      parse(&text),
+      Some((boundary.to_vec(), body.to_vec())),
+      "a record that does not read back: {text}"
+    );
+    let mut records = RECORDS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(held) = records.insert(key(boundary, body), text.clone()) {
+      assert_eq!(held, text, "one input recorded with two answers");
+      return;
+    }
+    let mut file = String::new();
+    for record in records.values() {
+      file.push_str(record);
+      file.push('\n');
+    }
+    fs::write(path, file).expect("the golden file is written");
+  }
+
+  /// The record of what `new` answered over `boundary` and `body`, without its
+  /// line break.
+  pub(crate) fn line(
+    boundary: &[u8],
+    body: &[u8],
+    opened: &Result<ByteRangesReader<'_>, RangeError>,
+  ) -> String {
+    let calls = match opened {
+      Err(error) => std::format!("new\tErr({error:?})"),
+      Ok(reader) => std::format!("next\t{}", answers(reader).join("\t")),
+    };
+    std::format!("{}\t{calls}", key(boundary, body))
+  }
+
+  /// A record's key: its boundary and its body, escaped, TAB-separated.
+  pub(crate) fn key(boundary: &[u8], body: &[u8]) -> String {
+    std::format!("{}\t{}", boundary.escape_ascii(), body.escape_ascii())
+  }
+
+  /// A record's boundary and body, read back out of its line.
+  pub(crate) fn parse(line: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut fields = line.split('\t');
+    let boundary = unescape(fields.next()?)?;
+    let body = unescape(fields.next()?)?;
+    Some((boundary, body))
+  }
+
+  /// Every answer a clone of `reader` gives, up to the first `Err` or
+  /// `Ok(None)` and one call more, each as `{:?}`.
+  ///
+  /// # Panics
+  ///
+  /// At the body's length plus two calls with no terminal answer among them.
+  /// Every `Ok(Some)` moves the cursor past a delimiter line, so a drive that
+  /// long is a reader that stopped making progress.
+  fn answers(reader: &ByteRangesReader<'_>) -> Vec<String> {
+    let cap = reader.body.len().saturating_add(2);
+    let mut probe = reader.clone();
+    let mut answers = Vec::new();
+    let mut past_terminal = false;
+    loop {
+      assert!(answers.len() < cap, "{cap} calls and no terminal answer");
+      let answer = probe.next();
+      answers.push(std::format!("{answer:?}"));
+      if past_terminal {
+        return answers;
+      }
+      past_terminal = !matches!(answer, Ok(Some(_)));
+    }
+  }
+
+  /// `escape_ascii` undone, or `None` at an escape it does not write.
+  fn unescape(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = text.bytes();
+    let mut out = Vec::with_capacity(text.len());
+    while let Some(byte) = bytes.next() {
+      if byte != b'\\' {
+        out.push(byte);
+        continue;
+      }
+      out.push(match bytes.next()? {
+        b't' => b'\t',
+        b'r' => b'\r',
+        b'n' => b'\n',
+        b'x' => (hex(bytes.next()?)? << 4) | hex(bytes.next()?)?,
+        escaped @ (b'\\' | b'\'' | b'"') => escaped,
+        _ => return None,
+      });
+    }
+    Some(out)
+  }
+
+  /// One hexadecimal digit's value.
+  fn hex(digit: u8) -> Option<u8> {
+    char::from(digit)
+      .to_digit(16)
+      .and_then(|value| u8::try_from(value).ok())
+  }
+
+  /// The call at which G2's two-fault precedence replaces this reader's answer
+  /// with `Err(MalformedMultipart)`, or `None` where it replaces nothing.
+  ///
+  /// The two-fault precedence lets the framer's own findings in a part's head
+  /// outrank the line rules `read_part_headers` applies. The answer changes at
+  /// the call where both of these hold, and at every call after it:
+  ///
+  /// - this reader answers `NonAsciiPartHeader`, `PartValueNotContiguous`,
+  ///   `MalformedContentRange` or `InconsistentContentRange`, which only
+  ///   `read_part_headers` answers;
+  /// - that part's head, split on CRLF from its first byte, reaches a line
+  ///   beginning with the dash-boundary before an empty line, or reaches the
+  ///   end of the body with no empty line.
+  ///
+  /// The two encoding refusals `read_part_headers` also makes are decided at
+  /// the empty line, so no head they are made in meets the second condition.
+  ///
+  /// The reader is built here rather than by `new`, so the predicate's own
+  /// inputs never reach the recorder.
+  pub(crate) fn g2_exception(boundary: &[u8], body: &[u8]) -> Option<usize> {
+    if !is_boundary(boundary) {
+      return None;
+    }
+    let mut reader = ByteRangesReader {
+      boundary,
+      body,
+      at: 0,
+      emitted: false,
+    };
+    let mut call = 0;
+    loop {
+      match reader.next() {
+        Ok(Some(_)) => call += 1,
+        Ok(None) => return None,
+        Err(
+          RangeError::NonAsciiPartHeader
+          | RangeError::PartValueNotContiguous
+          | RangeError::MalformedContentRange
+          | RangeError::InconsistentContentRange,
+        ) => return head_reaches_a_dash_line_or_the_end(&reader).then_some(call),
+        Err(_) => return None,
+      }
+    }
+  }
+
+  /// The two-fault precedence's second condition, for the head of the call
+  /// `reader` last failed.
+  ///
+  /// This reader's cursor moves only on `Ok(Some)`, so it still stands where
+  /// the failed call began, and that call's own `delimiter_line` finds the
+  /// head's first byte again. The lines are walked with `past_crlf`, and the
+  /// dash-boundary test is the prefix comparison of `dash_boundary_from`.
+  fn head_reaches_a_dash_line_or_the_end(reader: &ByteRangesReader<'_>) -> bool {
+    let scan = if reader.at == 0 {
+      Scan::Preamble
+    } else {
+      Scan::BodyPart
+    };
+    let Ok((_, Delimiter::Ordinary { body_part })) =
+      delimiter_line(reader.body, reader.boundary, reader.at, scan)
+    else {
+      panic!("a head fault in a part no ordinary delimiter line opens");
+    };
+    let mut line = body_part;
+    loop {
+      let dash_line = reader
+        .body
+        .get(line..)
+        .and_then(|rest| rest.strip_prefix(DASHES))
+        .is_some_and(|after| after.starts_with(reader.boundary));
+      if dash_line {
+        return true;
+      }
+      let Some(next) = past_crlf(reader.body, line) else {
+        return true;
+      };
+      if next == line + CRLF.len() {
+        return false;
+      }
+      line = next;
+    }
+  }
 }

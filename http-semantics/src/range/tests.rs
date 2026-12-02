@@ -5039,6 +5039,64 @@ fn a_unit_this_crate_cannot_read_is_reported_as_the_condition_it_is() {
   assert_eq!(part.content_range().incl_range(), None);
 }
 
+// ── Two faults in one part head ──────────────────────────────────────────────
+
+// Three heads that each carry two faults. The first is a line
+// `read_part_headers` refuses under a variant of its own: a field line outside
+// US-ASCII, or the fold of a field this reader collects. The second is a line
+// beginning with the dash-boundary, and in the second head that line also ends
+// the body, so that head has no empty line either. The head is read one line
+// at a time and the first fault met is the answer, on the call and on the call
+// after it, since an `Err` leaves the cursor where it was. Which of the two
+// faults is the answer depends on that order alone.
+const NON_ASCII_LINE_THEN_DASH_LINE: &[u8] =
+  b"--SEP\r\nX-Note: caf\xc3\xa9\r\n--SEP: x\r\nContent-Range: bytes 0-1/2\r\n\r\nab\r\n--SEP--\r\n";
+const NON_ASCII_LINE_THEN_DASH_LINE_AT_THE_END: &[u8] = b"--SEP\r\nX-Note: caf\xc3\xa9\r\n--SEP: x";
+const FOLD_THEN_DASH_LINE: &[u8] = b"--SEP\r\nContent-Type: text/plain\r\n ;charset=utf-8\r\n\
+                                     --SEP: x\r\nContent-Range: bytes 0-1/2\r\n\r\nab\r\n--SEP--\r\n";
+
+// One fault in the head and one in the content: a field line outside US-ASCII,
+// then, below the empty line, a line that begins with the dash-boundary and is
+// no delimiter. The head is read before the content is scanned for the
+// delimiter that ends it, so the head's fault is the answer.
+const HEAD_FAULT_THEN_CONTENT_FAULT: &[u8] =
+  b"--SEP\r\nX-Note: caf\xc3\xa9\r\nContent-Range: bytes 0-1/2\r\n\r\nab\r\n--SEPX\r\n--SEP--\r\n";
+
+#[test]
+fn a_head_with_a_non_ascii_line_then_a_dash_boundary_line() {
+  let mut reader = multipart::ByteRangesReader::new(b"SEP", NON_ASCII_LINE_THEN_DASH_LINE).unwrap();
+  assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
+  assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
+}
+
+#[test]
+fn a_head_with_a_non_ascii_line_then_a_dash_boundary_line_that_ends_the_body() {
+  let mut reader =
+    multipart::ByteRangesReader::new(b"SEP", NON_ASCII_LINE_THEN_DASH_LINE_AT_THE_END).unwrap();
+  assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
+  assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
+}
+
+#[test]
+fn a_head_with_a_folded_content_type_then_a_dash_boundary_line() {
+  let mut reader = multipart::ByteRangesReader::new(b"SEP", FOLD_THEN_DASH_LINE).unwrap();
+  assert_eq!(
+    reader.next().unwrap_err(),
+    RangeError::PartValueNotContiguous
+  );
+  assert_eq!(
+    reader.next().unwrap_err(),
+    RangeError::PartValueNotContiguous
+  );
+}
+
+#[test]
+fn a_head_fault_outranks_a_fault_in_the_content() {
+  let mut reader = multipart::ByteRangesReader::new(b"SEP", HEAD_FAULT_THEN_CONTENT_FAULT).unwrap();
+  assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
+  assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
+}
+
 /// Tests whose input is built on the heap: gated to the tiers that have one,
 /// since the bare `no_std` tier has neither an allocator nor the `alloc as std`
 /// alias.
@@ -5127,5 +5185,150 @@ mod heap {
     let spec =
       RangesSpecifier::parse(value.as_bytes()).expect("empty elements must not exhaust the slots");
     assert_eq!(spec.len(), 1);
+  }
+}
+
+/// The golden file, read back: every `(boundary, body)` the unit tests hand to
+/// `ByteRangesReader::new`, beside what the reader answered. Its format and the
+/// recorder that wrote it are `multipart::golden`'s.
+#[cfg(feature = "std")]
+mod golden_file {
+  use super::{
+    BODY, FOLD_THEN_DASH_LINE, HEAD_FAULT_THEN_CONTENT_FAULT, NON_ASCII_LINE_THEN_DASH_LINE,
+    NON_ASCII_LINE_THEN_DASH_LINE_AT_THE_END,
+  };
+  use crate::range::multipart::{ByteRangesReader, golden};
+
+  /// The records.
+  const GOLDEN: &str = include_str!("byteranges.golden");
+
+  /// How many records [`GOLDEN`] holds, written down beside it, so a file cut
+  /// short reds the replay instead of replaying fewer inputs.
+  const GOLDEN_RECORDS: usize = 345;
+
+  /// The three heads with two faults each, whose answer the two-fault
+  /// precedence changes.
+  const TWO_FAULT_HEADS: [&[u8]; 3] = [
+    NON_ASCII_LINE_THEN_DASH_LINE,
+    NON_ASCII_LINE_THEN_DASH_LINE_AT_THE_END,
+    FOLD_THEN_DASH_LINE,
+  ];
+
+  /// The four answers the two-fault exception starts from, as a record spells
+  /// them.
+  const HEAD_FAULTS: [&str; 4] = [
+    "Err(NonAsciiPartHeader)",
+    "Err(PartValueNotContiguous)",
+    "Err(MalformedContentRange)",
+    "Err(InconsistentContentRange)",
+  ];
+
+  /// How many records end on one of [`HEAD_FAULTS`].
+  const HEAD_FAULT_RECORDS: usize = 21;
+
+  // Every record against the reader. The records stay in key order, which is
+  // how the recorder writes them. Under miri the sample test below replays six
+  // of them instead.
+  #[test]
+  #[cfg_attr(miri, ignore = "corpus-sized")]
+  fn byteranges_reader_matches_its_golden_file() {
+    assert_eq!(GOLDEN.lines().count(), GOLDEN_RECORDS);
+    let mut previous = "";
+    for line in GOLDEN.lines() {
+      assert!(previous < line, "out of key order, or repeated: {line}");
+      previous = line;
+      let (boundary, body) =
+        golden::parse(line).unwrap_or_else(|| panic!("an unreadable record: {line}"));
+      let opened = ByteRangesReader::new(&boundary, &body);
+      assert_eq!(golden::line(&boundary, &body, &opened), line);
+    }
+  }
+
+  // The replay's sample, small enough for miri: the four inputs above, the
+  // two-part body the reader's tests open with, and a boundary `new` refuses.
+  #[test]
+  fn byteranges_reader_matches_its_golden_file_on_a_sample() {
+    let sample: [(&[u8], &[u8]); 6] = [
+      (b"SEP", NON_ASCII_LINE_THEN_DASH_LINE),
+      (b"SEP", NON_ASCII_LINE_THEN_DASH_LINE_AT_THE_END),
+      (b"SEP", FOLD_THEN_DASH_LINE),
+      (b"SEP", HEAD_FAULT_THEN_CONTENT_FAULT),
+      (b"SEP", BODY),
+      (b"a ", BODY),
+    ];
+    for (boundary, body) in sample {
+      let prefix = std::format!("{}\t", golden::key(boundary, body));
+      let held = GOLDEN
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no record for {prefix}"));
+      let opened = ByteRangesReader::new(boundary, body);
+      assert_eq!(golden::line(boundary, body, &opened), held);
+    }
+  }
+
+  // The predicate over rows small enough for miri. It holds at the first call
+  // for each two-fault head, at the second call for a head fault in a body's
+  // second part, and for a head the body ends inside with no dash-boundary
+  // line at all. Each condition is also failed alone: by a fault in a head an
+  // empty line ends, and by a dash-boundary line this reader already refuses
+  // as `MalformedMultipart`.
+  #[test]
+  fn the_g2_exception_holds_where_both_of_its_conditions_do() {
+    for body in TWO_FAULT_HEADS {
+      assert_eq!(golden::g2_exception(b"SEP", body), Some(0), "{body:?}");
+    }
+    let second_part = b"--SEP\r\nContent-Range: bytes 0-1/4\r\n\r\nab\r\n\
+                        --SEP\r\nX-Note: caf\xc3\xa9\r\n--SEP: x\r\n\r\ncd\r\n--SEP--\r\n";
+    assert_eq!(golden::g2_exception(b"SEP", second_part), Some(1));
+    let cut_short = b"--SEP\r\nX-Note: caf\xc3\xa9\r\nX-Other: y";
+    assert_eq!(golden::g2_exception(b"SEP", cut_short), Some(0));
+    assert_eq!(
+      golden::g2_exception(b"SEP", HEAD_FAULT_THEN_CONTENT_FAULT),
+      None
+    );
+    let refused = b"--SEP\r\nContent-Range: bytes 0-1/2\r\n--SEP: x\r\n\r\nab\r\n--SEP--\r\n";
+    assert_eq!(golden::g2_exception(b"SEP", refused), None);
+  }
+
+  // The predicate over every record: it selects exactly the three two-fault
+  // heads, so those are the only records whose answer G2 changes, and not the
+  // head-plus-content record beside them. The head condition is what narrows
+  // the records ending on one of the four head faults down to those three.
+  #[test]
+  #[cfg_attr(miri, ignore = "corpus-sized")]
+  fn the_g2_exception_selects_exactly_the_two_fault_heads_among_the_records() {
+    let records: Vec<(&str, Vec<u8>, Vec<u8>)> = GOLDEN
+      .lines()
+      .map(|line| {
+        let (boundary, body) =
+          golden::parse(line).unwrap_or_else(|| panic!("an unreadable record: {line}"));
+        (line, boundary, body)
+      })
+      .collect();
+    let head_faults = records
+      .iter()
+      .filter(|(line, ..)| HEAD_FAULTS.into_iter().any(|fault| line.contains(fault)))
+      .count();
+    assert_eq!(head_faults, HEAD_FAULT_RECORDS);
+    let mut selected: Vec<(String, usize)> = records
+      .iter()
+      .filter_map(|(_, boundary, body)| {
+        golden::g2_exception(boundary, body).map(|call| (golden::key(boundary, body), call))
+      })
+      .collect();
+    selected.sort();
+    let mut expected: Vec<(String, usize)> = TWO_FAULT_HEADS
+      .into_iter()
+      .map(|body| (golden::key(b"SEP", body), 0))
+      .collect();
+    expected.sort();
+    assert_eq!(selected, expected);
+    assert!(
+      records
+        .iter()
+        .any(|(_, boundary, body)| boundary == b"SEP" && body == HEAD_FAULT_THEN_CONTENT_FAULT),
+      "the head-plus-content input is a record"
+    );
   }
 }
