@@ -1654,11 +1654,14 @@ impl<'l> Upgraded<'l> {
 }
 
 impl core::fmt::Debug for Upgraded<'_> {
-  /// The leftover's length, never its bytes: the client's first frames can carry a token.
+  /// No leftover byte and no subprotocol: the first frames and a protocol list can carry a token.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("Upgraded")
       .field("written", &self.written)
-      .field("negotiated", &self.negotiated)
+      .field(
+        "subprotocol_selected",
+        &self.negotiated.subprotocol().is_some(),
+      )
       .field("leftover_len", &self.leftover.len())
       .finish_non_exhaustive()
   }
@@ -6026,11 +6029,58 @@ Sec-WebSocket-Version: 13\r\n\
       assert_eq!(
         format!("{upgraded:?}"),
         format!(
-          "Upgraded {{ written: {}, negotiated: {:?}, leftover_len: 18, .. }}",
-          upgraded.written(),
-          upgraded.negotiated()
+          "Upgraded {{ written: {}, subprotocol_selected: false, leftover_len: 18, .. }}",
+          upgraded.written()
         )
       );
+    }
+
+    /// `{:?}` of an `Upgraded` says whether a subprotocol was selected, and
+    /// never which one. The value is a request field's, and a deployment can
+    /// carry a token in `Sec-WebSocket-Protocol`.
+    #[test]
+    fn upgraded_debug_prints_no_subprotocol() {
+      // `UPGRADE`, offering the one subprotocol `chat`.
+      const UPGRADE_OFFERING_CHAT: &[u8] = b"GET /chat HTTP/1.1\r\n\
+Host: server.example.com\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Protocol: chat\r\n\
+Sec-WebSocket-Version: 13\r\n\
+\r\n";
+      let mut general = Connection::<Server, General>::new();
+      let (head, consumed) = pump_request(&mut general, UPGRADE_OFFERING_CHAT, false);
+      let mut out = [0u8; 1024];
+      let upgraded = UpgradeOffer::from_head(&head)
+        .expect("a conforming request")
+        .accept(
+          general,
+          &Accept::new().with_subprotocol(Some("chat")),
+          &ExtraHeaders::new(),
+          &UPGRADE_OFFERING_CHAT[consumed..],
+          &mut out,
+        )
+        .expect("the offer switches");
+      assert_eq!(upgraded.negotiated().subprotocol(), Some("chat"));
+
+      // The subprotocol as text, and as the decimal byte list a derived
+      // `Debug` of its storage prints.
+      let listed = format!("{:?}", b"chat");
+      let needles = ["chat", listed.trim_start_matches('[').trim_end_matches(']')];
+      for rendering in [format!("{upgraded:?}"), format!("{upgraded:#?}")] {
+        // Squeezed, so a pretty-printed byte list reads as a compact one does.
+        let squeezed = rendering.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in needles {
+          assert!(!squeezed.contains(needle), "{needle:?} in {rendering}");
+        }
+        // What it does print, so the checks above cannot pass on an empty
+        // output.
+        assert!(
+          squeezed.contains("subprotocol_selected: true"),
+          "{rendering}"
+        );
+      }
     }
   }
 }
