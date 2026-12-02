@@ -4042,6 +4042,26 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
 Sec-WebSocket-Version: 13\r\n\
 \r\n";
 
+    /// `UPGRADE_HTTP_10` without the `upgrade` connection option, so it fails
+    /// the HTTP/1.1 floor and the option check at once.
+    const UPGRADE_HTTP_10_WITHOUT_CONNECTION_TOKEN: &[u8] = b"GET /chat HTTP/1.0\r\n\
+Host: server.example.com\r\n\
+Upgrade: websocket\r\n\
+Connection: keep-alive\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\
+\r\n";
+
+    /// `UPGRADE_WITHOUT_CONNECTION_TOKEN` stating version 8, so it fails the
+    /// option check and RFC 6455 §4.2.1 item 6 at once.
+    const UPGRADE_WITHOUT_CONNECTION_TOKEN_VERSION_8: &[u8] = b"GET /chat HTTP/1.1\r\n\
+Host: server.example.com\r\n\
+Upgrade: websocket\r\n\
+Connection: keep-alive\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 8\r\n\
+\r\n";
+
     /// The head a General server pump hands out for `request`, or `None` when
     /// the pump refuses the request before handing one out, which leaves no head
     /// to offer `from_head` or `classify` either.
@@ -4256,6 +4276,23 @@ Sec-WebSocket-Version: 13\r\n\
       check(
         "no upgrade option",
         &head_of(UPGRADE_WITHOUT_CONNECTION_TOKEN),
+        Some(ServerHandshakeError::NotAnUpgrade),
+        &mut failures,
+      );
+      // Two checks failing at once, so the order between them is what answers.
+      // The floor comes before the option check, because a 1.0 head states no
+      // offer whatever its `Connection` says. The option check comes before RFC
+      // 6455 §4.2.1's own rules, because a head that offers no switch is refused
+      // as not an upgrade, not answered for its version with a 426.
+      check(
+        "an HTTP/1.0 head without the upgrade option",
+        &head_of(UPGRADE_HTTP_10_WITHOUT_CONNECTION_TOKEN),
+        Some(ServerHandshakeError::UnsupportedHttpVersion),
+        &mut failures,
+      );
+      check(
+        "no upgrade option, and version 8",
+        &head_of(UPGRADE_WITHOUT_CONNECTION_TOKEN_VERSION_8),
         Some(ServerHandshakeError::NotAnUpgrade),
         &mut failures,
       );
