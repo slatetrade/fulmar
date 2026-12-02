@@ -262,7 +262,8 @@
 //! year changes the answer and hands it back as `Ok`. A caller cannot see a
 //! clamp; it can see a refusal.
 
-/// Why a byte string is not an RFC 9110 §5.6.7 date.
+/// Why a byte string is not an RFC 9110 §5.6.7 date, why a date cannot be
+/// written, and why a clock reading cannot become one.
 ///
 /// One variant per rule that can refuse, so a test can assert the REASON rather
 /// than the refusal — a parser that rejects everything passes an `is_err()`
@@ -379,6 +380,18 @@ pub enum DateError {
   /// [`BufferTooSmall`](Self::BufferTooSmall).
   #[error("year is before 1900, which a sender may not generate")]
   YearBefore1900,
+  /// The instant is outside the years `year = 4DIGIT` spells: before
+  /// 0000-01-01T00:00:00Z or after 9999-12-31T23:59:59Z.
+  ///
+  /// Returned by [`from_unix_seconds`](HttpDate::from_unix_seconds) and by
+  /// nothing else, so it is about a clock reading rather than a byte string,
+  /// and no parse produces it. Its own rule, and so its own variant: it is not
+  /// [`Year`](Self::Year), a literal that is not the digits its format spells,
+  /// nor [`YearBefore1900`](Self::YearBefore1900), the writer's floor. An
+  /// instant in 1899 is inside this range, so it is built, and it is refused
+  /// only when it is written.
+  #[error("instant is outside the years 0000 through 9999")]
+  OutOfRange,
 }
 
 /// One instant, as RFC 9110 §5.6.7 spells it: a civil date and a time of day,
@@ -393,8 +406,10 @@ pub enum DateError {
 /// `2DIGIT` year, the one §5.6.7's fifty-year rule chose — without going
 /// through the epoch arithmetic at all.
 ///
-/// Every field is in range by construction: the only thing that builds one is
-/// [`parse_http_date`], through the one constructor that range-checks.
+/// Every field is in range by construction. Two entrances build one —
+/// [`parse_http_date_from`] from a field's bytes, with [`parse_http_date`] in
+/// front of it, and [`from_unix_seconds`](Self::from_unix_seconds) from a clock
+/// reading — and both build it through the one constructor that range-checks.
 ///
 /// `Ord` and `PartialOrd` compare in **civil order** — year, month, day, hour,
 /// minute, then second — not [`unix_seconds`](Self::unix_seconds) order: a
@@ -452,13 +467,93 @@ impl HttpDate {
       .saturating_add(seconds_since_midnight(self.hour, self.minute, self.second))
   }
 
-  /// The only thing that builds an [`HttpDate`], and so the only place its
-  /// in-range invariant has to hold.
+  /// The instant `unix_seconds` seconds after the POSIX epoch,
+  /// 1970-01-01T00:00:00Z, as a civil UTC date and time of day.
   ///
-  /// `month` arrives already one of the twelve — [`month_number`] answers
-  /// nothing else — which leaves the day against the length of that month in
-  /// that year, and the three time-of-day fields against `time-of-day`'s own
-  /// comment, `00:00:00 - 23:59:60 (leap second)`.
+  /// The argument is negative before the epoch, as
+  /// [`unix_seconds`](Self::unix_seconds) answers it. Never a leap second:
+  /// POSIX time has none. The inverse of [`unix_seconds`](Self::unix_seconds)
+  /// over every [`HttpDate`] this call builds. A parsed leap second, or a
+  /// parsed year above 9999, does not round-trip: the leap second's value is
+  /// the following midnight's, and that year's value is refused here.
+  ///
+  /// It is how a caller with a clock gets a date to send: its own `Date` field,
+  /// written by [`format_imf_fixdate`], or a file's modification time as the
+  /// `Last-Modified` that
+  /// [`Present::with_last_modified`](crate::validator::Present::with_last_modified)
+  /// takes.
+  ///
+  /// **An [`i64`], like [`unix_seconds`](Self::unix_seconds) and
+  /// [`parse_http_date_from`]'s `now_unix_seconds`**, so the round trip stays
+  /// in one type. A clock that answers in `u64`, as `SystemTime`'s duration
+  /// since `UNIX_EPOCH` does, is converted first, with the fallible `TryFrom`.
+  ///
+  /// **The years are `year = 4DIGIT`'s**: the instants from
+  /// 0000-01-01T00:00:00Z (`-62_167_219_200`) to 9999-12-31T23:59:59Z
+  /// (`253_402_300_799`), both included. Anything outside them is refused
+  /// before any arithmetic is done on it. A year before 1900 is built and not
+  /// written: [`format_imf_fixdate`] refuses it as
+  /// [`DateError::YearBefore1900`], since RFC 5322 §3.3 bars a sender from
+  /// generating one, and a clock that far off is its caller's to correct.
+  ///
+  /// # Errors
+  ///
+  /// [`DateError::OutOfRange`] for an instant outside those years, both ends of
+  /// [`i64`] among them. Nothing else refuses.
+  pub fn from_unix_seconds(unix_seconds: i64) -> Result<Self, DateError> {
+    if !(MIN_UNIX_SECONDS..=MAX_UNIX_SECONDS).contains(&unix_seconds) {
+      return Err(DateError::OutOfRange);
+    }
+    // Floor division, for the reason `fifty_year_window` gives for its own
+    // split: an instant before the epoch is negative, and the day it falls on
+    // is the one below it. Truncating `/` and `%` would put -1 at second -1 of
+    // the epoch's own day, which no time of day is.
+    let days = unix_seconds.div_euclid(SECONDS_PER_DAY);
+    let seconds_of_day = unix_seconds.rem_euclid(SECONDS_PER_DAY);
+    // The calendar the fifty-year window already runs, so the crate holds one
+    // inverse of `days_from_civil` rather than two.
+    let (year, month, day) = civil_from_days(days);
+    // Inside the range every field fits its type: the year is 0 through 9999,
+    // the month 1 through 12, the day 1 through 31, and the time of day comes
+    // out of a remainder of one day. So no narrowing below fails. They are
+    // conversions rather than casts so that the function stays total without
+    // an arm claiming to be unreachable, and a field that did not fit could
+    // only come from an instant outside the range, so the refusal is the
+    // range's own.
+    let (Ok(year), Ok(month), Ok(day), Ok(hour), Ok(minute), Ok(second)) = (
+      u16::try_from(year),
+      u8::try_from(month),
+      u8::try_from(day),
+      u8::try_from(seconds_of_day.div_euclid(SECONDS_PER_HOUR)),
+      u8::try_from(
+        seconds_of_day
+          .rem_euclid(SECONDS_PER_HOUR)
+          .div_euclid(SECONDS_PER_MINUTE),
+      ),
+      u8::try_from(seconds_of_day.rem_euclid(SECONDS_PER_MINUTE)),
+    ) else {
+      return Err(DateError::OutOfRange);
+    };
+    Self::assemble(year, month, day, hour, minute, second)
+  }
+
+  /// The only thing that builds an [`HttpDate`], and so the only place its
+  /// in-range invariant has to hold. Both entrances arrive here: the three
+  /// format readers, and [`from_unix_seconds`](Self::from_unix_seconds).
+  ///
+  /// `month` arrives already one of the twelve from either of them. A reader
+  /// takes it from [`month_number`], which answers nothing else, and
+  /// [`from_unix_seconds`](Self::from_unix_seconds) takes it from
+  /// [`civil_from_days`], whose month is 1 through 12 for every day count. That
+  /// leaves the day against the length of that month in that year, and the
+  /// three time-of-day fields against `time-of-day`'s own comment,
+  /// `00:00:00 - 23:59:60 (leap second)`.
+  ///
+  /// From [`from_unix_seconds`](Self::from_unix_seconds) every one of those
+  /// checks holds already, the day coming from the same calendar and the time
+  /// of day from a remainder of one day, so none of them refuses there. They
+  /// stay unconditional because this is where the invariant is enforced,
+  /// whichever entrance a value came through.
   fn assemble(
     year: u16,
     month: u8,
@@ -500,10 +595,11 @@ impl HttpDate {
 /// the epoch is what a clock answers. `SystemTime`'s duration since
 /// `UNIX_EPOCH`, a POSIX `time_t` and an embedded RTC's counter are this number
 /// already, while an [`HttpDate`] would put the civil-calendar conversion this
-/// module already owns on every caller — or make this module publish a second
-/// constructor whose only purpose is to feed this argument. It is also what
-/// [`unix_seconds`](HttpDate::unix_seconds) answers, so a `Date` field this
-/// parser has read is itself a reference instant for the next call.
+/// module already owns on every caller, as a call to
+/// [`from_unix_seconds`](HttpDate::from_unix_seconds) in front of every parse.
+/// It is also what [`unix_seconds`](HttpDate::unix_seconds) answers, so a
+/// `Date` field this parser has read is itself a reference instant for the
+/// next call.
 ///
 /// Every [`i64`] denotes an instant, so this argument has no malformed value
 /// and adds no refusal of its own. What can still refuse is the RULE, when the
@@ -802,6 +898,22 @@ const MAX_FOUR_DIGIT_YEAR: u16 = 9999;
 /// A bound on the WRITER alone. `year = 4DIGIT` spells `0000` and this module
 /// reads it; the module doc has why the two halves differ here.
 const MIN_RFC5322_YEAR: u16 = 1900;
+
+/// The first instant `year = 4DIGIT` can spell, 0000-01-01T00:00:00Z, in
+/// seconds since the epoch: the smallest
+/// [`from_unix_seconds`](HttpDate::from_unix_seconds) accepts.
+///
+/// 719528 days before the epoch (1970 years of 365 days, plus the 478 leap days
+/// of 0000 through 1969), times [`SECONDS_PER_DAY`].
+const MIN_UNIX_SECONDS: i64 = -62_167_219_200;
+
+/// The last instant `year = 4DIGIT` can spell, 9999-12-31T23:59:59Z: the
+/// largest [`from_unix_seconds`](HttpDate::from_unix_seconds) accepts.
+///
+/// One second short of 10000-01-01, which is 2932897 days after the epoch
+/// (8030 years of 365 days, plus the 1947 leap days of 1970 through 9999),
+/// times [`SECONDS_PER_DAY`].
+const MAX_UNIX_SECONDS: i64 = 253_402_300_799;
 
 /// 1970-01-01's own index into [`DAY_NAMES`]: the epoch was a Thursday, the
 /// fourth of the seven, and the day count [`day_name`] takes is measured from
@@ -1231,10 +1343,12 @@ const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// 1970-01-01: Howard Hinnant's `civil_from_days`, and the exact inverse of
 /// [`days_from_civil`] over every day either can name.
 ///
-/// Reached from one place, [`fifty_year_window`], and for one reason: §5.6.7's
-/// anniversary is fifty CALENDAR years after the caller's instant, so the month
-/// and day that instant falls on have to be recovered before fifty can be added
-/// to its year. Seconds since the epoch does not carry them.
+/// Reached from two places, and for one reason: a caller's instant arrives as
+/// seconds since the epoch, which does not carry the month and day it falls on.
+/// [`fifty_year_window`] needs them because §5.6.7's anniversary is fifty
+/// CALENDAR years after that instant, so they have to be recovered before fifty
+/// can be added to its year. [`from_unix_seconds`](HttpDate::from_unix_seconds)
+/// needs them because they are two of the six fields of the date it builds.
 ///
 /// The same eras of 400 years that begin on 1 March, run backwards: the shifted
 /// origin is why `day_of_era` reaches 146096 rather than a multiple of 365, why

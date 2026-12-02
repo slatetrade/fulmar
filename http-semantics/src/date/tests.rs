@@ -379,10 +379,14 @@ fn oracle_fifty_year_rule(
 // rests on the two sharing a mistake — which is the failure this whole section
 // was rewritten to stop.
 //
-// `civil_from_days` is pinned here too, in both directions. It is the only
-// consumer of a caller's raw instant, so a fault in it would misplace the
-// anniversary for every reference instant at once, and there is no other test
-// in this file whose subject it is.
+// `civil_from_days` is pinned here too, in both directions. A caller's raw
+// instant reaches it from both of its callers — the fifty-year window's
+// reference instant and `from_unix_seconds`' argument — so a fault in it
+// would misplace the anniversary for every reference instant at once, and
+// build the wrong date from every clock reading. The `from_unix_seconds` tests
+// at the end of this file reach it as well, but only through that
+// constructor; this is the test that grades it on its own, against the
+// oracle's calendar.
 #[test]
 #[cfg_attr(
   miri,
@@ -1240,4 +1244,320 @@ fn the_leap_second_precedes_the_midnight_it_shares_an_instant_with() {
     leap < midnight,
     "and `Ord` must agree with `Eq`, not with the instant"
   );
+}
+
+// ── `from_unix_seconds`, a date from a clock ─────────────────────────────────
+//
+// The literal instants below were derived with the arithmetic `days_from_civil`
+// and `civil_from_days` implement, and cross-checked with Python's `datetime`
+// from year 1 on. Year 0 is out of its reach, so 0000-01-01 was checked as 366
+// days before 0001-01-01, 0000 being a leap year.
+
+// Each instant is compared with the 29 bytes the writer makes of it, so the day
+// name, the month and the zero padding are inside the assertion as well as the
+// six fields. The rows are chosen for the faults they catch:
+//
+// * the two January rows (0000 and 1900) and the leap day catch a
+//   `civil_from_days` that leaves January and February in the year its
+//   March-based era counts them in;
+// * 2000-03-01 catches one that moves March into the next year along with
+//   them;
+// * -1 catches a truncating day split, which every negative instant that is a
+//   whole number of days passes.
+//
+// 0000-01-01 is compared by its fields, because the writer refuses a year
+// before 1900.
+#[test]
+fn from_unix_seconds_literals() {
+  let mut out = [0u8; IMF_FIXDATE_LEN];
+  for (unix_seconds, literal) in [
+    (253_402_300_799, "Fri, 31 Dec 9999 23:59:59 GMT"),
+    (-2_208_988_800, "Mon, 01 Jan 1900 00:00:00 GMT"),
+    (784_111_777, "Sun, 06 Nov 1994 08:49:37 GMT"),
+    (951_782_400, "Tue, 29 Feb 2000 00:00:00 GMT"),
+    (951_868_800, "Wed, 01 Mar 2000 00:00:00 GMT"),
+    (-1, "Wed, 31 Dec 1969 23:59:59 GMT"),
+  ] {
+    let date = HttpDate::from_unix_seconds(unix_seconds)
+      .unwrap_or_else(|err| panic!("{unix_seconds} was refused: {err}"));
+    assert_eq!(
+      format_imf_fixdate(&date, &mut out),
+      Ok(IMF_FIXDATE_LEN),
+      "{unix_seconds}"
+    );
+    assert_eq!(core::str::from_utf8(&out), Ok(literal), "{unix_seconds}");
+  }
+  let first = HttpDate::from_unix_seconds(-62_167_219_200)
+    .unwrap_or_else(|err| panic!("0000-01-01 was refused: {err}"));
+  assert_eq!(
+    (
+      first.year,
+      first.month,
+      first.day,
+      first.hour,
+      first.minute,
+      first.second
+    ),
+    (0, 1, 1, 0, 0, 0)
+  );
+}
+
+// Both ends of the range are instants this builds, and one second past either
+// end is refused, by name. The bounds themselves are also held against the
+// oracle's calendar, which shares no arithmetic with the module's. That is what
+// pins the lower bound to the second: below year 0 the year's narrowing would
+// refuse with the same reason, so the past-the-end row alone cannot tell a
+// lower bound that is one second early from the right one.
+#[test]
+fn from_unix_seconds_range_ends() {
+  assert_eq!(MIN_UNIX_SECONDS, Civil::new(0, 1, 1, 0, 0, 0).unix());
+  assert_eq!(
+    MAX_UNIX_SECONDS,
+    Civil::new(9999, 12, 31, 23, 59, 59).unix()
+  );
+
+  let fields = |date: HttpDate| {
+    (
+      date.year,
+      date.month,
+      date.day,
+      date.hour,
+      date.minute,
+      date.second,
+    )
+  };
+  let first = HttpDate::from_unix_seconds(-62_167_219_200);
+  let last = HttpDate::from_unix_seconds(253_402_300_799);
+  assert_eq!(first.map(fields), Ok((0, 1, 1, 0, 0, 0)));
+  assert_eq!(last.map(fields), Ok((9999, 12, 31, 23, 59, 59)));
+  assert_eq!(first.map(|d| d.unix_seconds()), Ok(-62_167_219_200));
+  assert_eq!(last.map(|d| d.unix_seconds()), Ok(253_402_300_799));
+
+  assert_eq!(
+    HttpDate::from_unix_seconds(-62_167_219_201),
+    Err(DateError::OutOfRange)
+  );
+  assert_eq!(
+    HttpDate::from_unix_seconds(253_402_300_800),
+    Err(DateError::OutOfRange)
+  );
+}
+
+// Both ends of `i64` are clock readings a caller can hand over. The range check
+// refuses them before the day split divides anything, so no intermediate is
+// formed from them at all: the answer is the range's reason, and not a panic or
+// a date.
+#[test]
+fn from_unix_seconds_refuses_the_i64_extremes() {
+  for unix_seconds in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX] {
+    assert_eq!(
+      HttpDate::from_unix_seconds(unix_seconds),
+      Err(DateError::OutOfRange),
+      "{unix_seconds}"
+    );
+  }
+}
+
+/// The length of `month` in `year`, in the oracle's calendar: the days from the
+/// first of that month to the first of the next.
+fn oracle_days_in_month(year: i64, month: i64) -> i64 {
+  let (next_year, next_month) = if month == 12 {
+    (year + 1, 1)
+  } else {
+    (year, month + 1)
+  };
+  oracle_days(next_year, next_month, 1) - oracle_days(year, month, 1)
+}
+
+/// Every instant the two `from_unix_seconds` sweeps grade, handed to `visit`
+/// with the civil fields it was built from where the sweep knows them.
+///
+/// Every month of every year `year = 4DIGIT` spells gives its first two
+/// seconds and its last two. So every month boundary has two instants on each
+/// side of it, and so has every 4-, 100- and 400-year boundary of the leap
+/// rule, each of which falls on a month boundary. Both ends of the range are
+/// among them. A leap year adds the second either side of its leap day's own
+/// midnight, the one boundary of the rule that is not a month's. These 484_850
+/// instants carry their fields, and the oracle's calendar computes them.
+///
+/// Then a stride across the whole range, 10_000_019 seconds at a time. That is
+/// a prime, so it is no whole number of days, and each of its 31_557 instants
+/// falls at a different second of its day. These carry no fields.
+fn from_unix_seconds_sweep(mut visit: impl FnMut(i64, Option<Civil>)) {
+  for year in 0..=9999 {
+    for month in 1..=12 {
+      let last = oracle_days_in_month(year, month);
+      for at in [
+        Civil::new(year, month, 1, 0, 0, 0),
+        Civil::new(year, month, 1, 0, 0, 1),
+        Civil::new(year, month, last, 23, 59, 58),
+        Civil::new(year, month, last, 23, 59, 59),
+      ] {
+        visit(at.unix(), Some(at));
+      }
+    }
+    if oracle_is_leap_year(year) {
+      for at in [
+        Civil::new(year, 2, 28, 23, 59, 59),
+        Civil::new(year, 2, 29, 0, 0, 0),
+      ] {
+        visit(at.unix(), Some(at));
+      }
+    }
+  }
+  for unix_seconds in (MIN_UNIX_SECONDS..=MAX_UNIX_SECONDS).step_by(10_000_019) {
+    visit(unix_seconds, None);
+  }
+}
+
+/// The round trip at `unix_seconds`, and the six fields when the caller knows
+/// what they have to be.
+fn assert_round_trip(unix_seconds: i64, expected: Option<Civil>) {
+  let date = HttpDate::from_unix_seconds(unix_seconds)
+    .unwrap_or_else(|err| panic!("{unix_seconds} was refused: {err}"));
+  assert_eq!(date.unix_seconds(), unix_seconds, "{date:?}");
+  if let Some(at) = expected {
+    assert_eq!(
+      (
+        i64::from(date.year),
+        i64::from(date.month),
+        i64::from(date.day),
+        i64::from(date.hour),
+        i64::from(date.minute),
+        i64::from(date.second),
+      ),
+      (at.year, at.month, at.day, at.hour, at.minute, at.second),
+      "{unix_seconds}"
+    );
+  }
+}
+
+/// The writer and the reader agree about the date `from_unix_seconds` builds
+/// at `unix_seconds`: from 1900 on, the date is written and reads back as
+/// itself, and before 1900 the writer refuses it on RFC 5322 §3.3's floor.
+///
+/// Which side of 1900 is decided by the oracle's calendar rather than by the
+/// year the date carries, so a date built a year early cannot excuse itself
+/// from being written. Answers whether it was written, so a caller can count
+/// both sides.
+fn assert_agrees_with_parse(unix_seconds: i64, out: &mut [u8; IMF_FIXDATE_LEN]) -> bool {
+  let date = HttpDate::from_unix_seconds(unix_seconds)
+    .unwrap_or_else(|err| panic!("{unix_seconds} was refused: {err}"));
+  if unix_seconds < Civil::new(1900, 1, 1, 0, 0, 0).unix() {
+    assert_eq!(
+      format_imf_fixdate(&date, out),
+      Err(DateError::YearBefore1900),
+      "{unix_seconds}"
+    );
+    return false;
+  }
+  assert_eq!(
+    format_imf_fixdate(&date, out),
+    Ok(IMF_FIXDATE_LEN),
+    "{unix_seconds}"
+  );
+  assert_eq!(
+    parse_http_date(out.as_slice()),
+    Ok(date),
+    "{unix_seconds}: {:?}",
+    core::str::from_utf8(out.as_slice()),
+  );
+  true
+}
+
+// The round trip over the whole range, and the fields wherever the sweep built
+// the instant from them. The denominators are the sweep's own, so a green run
+// is distinguishable from one that visited nothing.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn from_unix_seconds_round_trips() {
+  let (mut fielded, mut strided) = (0u32, 0u32);
+  from_unix_seconds_sweep(|unix_seconds, expected| {
+    assert_round_trip(unix_seconds, expected);
+    if expected.is_some() {
+      fielded += 1;
+    } else {
+      strided += 1;
+    }
+  });
+  assert_eq!((fielded, strided), (484_850, 31_557));
+}
+
+// The reader agrees with what the writer makes of every swept instant from
+// 1900 on, and the writer refuses every one before it.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn from_unix_seconds_agrees_with_parse_from_1900() {
+  let mut out = [0u8; IMF_FIXDATE_LEN];
+  let (mut written, mut refused) = (0u32, 0u32);
+  from_unix_seconds_sweep(|unix_seconds, _| {
+    if assert_agrees_with_parse(unix_seconds, &mut out) {
+      written += 1;
+    } else {
+      refused += 1;
+    }
+  });
+  assert_eq!((written, refused), (418_289, 98_118));
+}
+
+// Both sweeps' properties over a sample the interpreter can afford, so miri
+// runs the constructor too. The sample holds both range ends (the lower one in
+// the era before year 0's March), the second either side of the epoch, the
+// writer's floor, the turn of February into March in a year of each kind the
+// leap rule names (one no rule touches, one 4 divides, one 100 divides and one
+// 400 divides), an era's first day, and the instant a signed 32-bit clock
+// cannot hold. One second past either end is refused.
+#[test]
+fn from_unix_seconds_round_trips_and_agrees_on_a_sample() {
+  let mut out = [0u8; IMF_FIXDATE_LEN];
+  let mut written = 0u32;
+  for at in [
+    Civil::new(0, 1, 1, 0, 0, 0),
+    Civil::new(0, 2, 29, 12, 0, 0),
+    Civil::new(0, 12, 31, 23, 59, 59),
+    Civil::new(1, 1, 1, 0, 0, 0),
+    Civil::new(99, 12, 31, 23, 59, 59),
+    Civil::new(100, 2, 28, 23, 59, 59),
+    Civil::new(100, 3, 1, 0, 0, 0),
+    Civil::new(399, 12, 31, 23, 59, 59),
+    Civil::new(400, 2, 29, 23, 59, 59),
+    Civil::new(400, 3, 1, 0, 0, 0),
+    Civil::new(1600, 2, 29, 23, 59, 59),
+    Civil::new(1899, 12, 31, 23, 59, 59),
+    Civil::new(1900, 1, 1, 0, 0, 0),
+    Civil::new(1900, 2, 28, 23, 59, 59),
+    Civil::new(1900, 3, 1, 0, 0, 0),
+    Civil::new(1969, 12, 31, 23, 59, 59),
+    Civil::new(1970, 1, 1, 0, 0, 0),
+    Civil::new(1970, 1, 1, 0, 0, 1),
+    Civil::new(1994, 11, 6, 8, 49, 37),
+    Civil::new(1996, 2, 29, 23, 59, 59),
+    Civil::new(1996, 3, 1, 0, 0, 0),
+    Civil::new(1999, 12, 31, 23, 59, 59),
+    Civil::new(2000, 1, 1, 0, 0, 0),
+    Civil::new(2000, 2, 29, 0, 0, 0),
+    Civil::new(2000, 3, 1, 0, 0, 0),
+    Civil::new(2026, 1, 1, 0, 0, 0),
+    Civil::new(2038, 1, 19, 3, 14, 8),
+    Civil::new(2100, 2, 28, 23, 59, 59),
+    Civil::new(2100, 3, 1, 0, 0, 0),
+    Civil::new(2400, 2, 29, 0, 0, 0),
+    Civil::new(9999, 2, 28, 23, 59, 59),
+    Civil::new(9999, 3, 1, 0, 0, 0),
+    Civil::new(9999, 12, 31, 23, 59, 58),
+    Civil::new(9999, 12, 31, 23, 59, 59),
+  ] {
+    assert_round_trip(at.unix(), Some(at));
+    if assert_agrees_with_parse(at.unix(), &mut out) {
+      written += 1;
+    }
+  }
+  assert_eq!(written, 22);
+  for past in [MIN_UNIX_SECONDS - 1, MAX_UNIX_SECONDS + 1] {
+    assert_eq!(
+      HttpDate::from_unix_seconds(past),
+      Err(DateError::OutOfRange),
+      "{past}"
+    );
+  }
 }

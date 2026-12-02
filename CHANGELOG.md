@@ -1,5 +1,56 @@
 # UNRELEASED
 
+## `http-semantics` — `HttpDate::from_unix_seconds`, a date from a clock
+
+RFC 9110 §6.6.1 has an origin server with a clock send a `Date` field in its
+2xx, 3xx and 4xx responses, and `format_imf_fixdate` could write one, but only
+the parser built an `HttpDate`. So an embedder had no way to turn its clock
+reading into a `Date` field, nor a file's modification time into the
+`Last-Modified` that `Present::with_last_modified` takes.
+
+### Added
+
+- **`HttpDate::from_unix_seconds(unix_seconds: i64)`**, on every tier: the
+  instant that many seconds after the POSIX epoch, as a civil UTC date and time
+  of day. It is the inverse of `unix_seconds` over every `HttpDate` it builds.
+  - **The range is `year = 4DIGIT`'s**: 0000-01-01T00:00:00Z
+    (`-62_167_219_200`) to 9999-12-31T23:59:59Z (`253_402_300_799`), both
+    included. Anything outside is refused before any arithmetic is done on it,
+    both ends of `i64` among them.
+  - **Never a leap second**, since POSIX time has none. So a parsed leap second
+    does not round-trip: its `unix_seconds` is the following midnight's. Nor
+    does a parsed year above 9999, whose `unix_seconds` is refused.
+  - **A year before 1900 is built and not written.** `format_imf_fixdate` keeps
+    refusing it as `DateError::YearBefore1900`, RFC 5322 §3.3's floor on a
+    sender.
+  - **An `i64`, like `unix_seconds`**, so the round trip stays in one type. A
+    clock that answers in `u64` converts with `TryFrom` first.
+  - **One calendar.** The seconds are split with floor division, the date comes
+    from the `civil_from_days` the fifty-year window already runs, and the value
+    is built by the one constructor that range-checks. It is not `const`,
+    because that constructor is not.
+- **`DateError::OutOfRange`**, the new constructor's only refusal. `DateError`
+  is `#[non_exhaustive]`, so the variant is additive.
+- **The `no-panic` link proof** shims `from_unix_seconds` as a leaf, under fat
+  LTO, at both range ends, one second past each, and both ends of `i64`.
+- **Tests.** Six literal instants, cross-checked with Python's `datetime`
+  where it reaches, are each compared with the 29 bytes the writer makes of
+  them, and a seventh, 0000-01-01, has its fields compared because the writer
+  refuses it. Both range ends are accepted, and one second past each is refused
+  by name. Two sweeps cover the whole range: the first and last two seconds of
+  every month of every year, the seconds either side of every leap day's
+  midnight, and a prime stride. One checks the round trip and the fields, the
+  other that the reader reads back what the writer wrote from 1900 on. Both are
+  skipped under miri, which runs a 34-instant sample of the same two properties
+  instead.
+
+### Not taken: a dependency on jiff
+
+The owner ruled against depending on jiff (2026-11-27). This crate already
+holds the calendar and the writer, both under its own `no-panic` proof, so the
+new constructor is built from the calendar and the checked constructor already
+here, and the crate's only dependency stays `thiserror`.
+
 ## `h1-proto` — `into_tunnel_with`, a switch that stays reversible until the step commits
 
 `Connection<Server, General>::into_tunnel` commits the RFC 9110 §7.8 switch when

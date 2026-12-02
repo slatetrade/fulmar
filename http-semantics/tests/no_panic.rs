@@ -12,7 +12,8 @@
 //! `no-panic` error naming the symbol.
 //!
 //! Coverage: `parameterised_list`, `parse_qvalue`, `weight_for`,
-//! `parse_http_date`, `format_imf_fixdate`, `EntityTag::parse`,
+//! `parse_http_date`, `format_imf_fixdate`, `HttpDate::from_unix_seconds`,
+//! `EntityTag::parse`,
 //! `TagList::parse`, `RangesSpecifier::parse`, `RangesSpecifier::resolve`,
 //! `ContentRange::parse`, `ContentRange::encode`, `auth::auth_param`,
 //! `auth::token68_end`, `auth::credentials`, `auth::challenges` and
@@ -30,7 +31,9 @@
 //! §5.6.7's two halves — the reader, three fixed-column walks over an input
 //! whose length it fixes itself plus the epoch conversion behind them, and the
 //! writer, whose one bounds check stands between a caller's buffer and
-//! twenty-nine bytes; and §11's authentication leaves — the `auth-param`
+//! twenty-nine bytes; the way into an `HttpDate` from a clock, a range check in
+//! front of a floor split and the calendar behind it; and §11's
+//! authentication leaves — the `auth-param`
 //! production with its `BWS`, the `token68` run behind it, and the three
 //! entry points that read one credential, a list of challenges, and a bare
 //! parameter list.
@@ -860,6 +863,49 @@ fn format_imf_fixdate_is_panic_free() {
     shim_format_imf_fixdate(black_box(&before_1900), black_box(&mut out[..])),
     0
   );
+}
+
+no_panic_shim! {
+  /// Shim over `HttpDate::from_unix_seconds` — the way into an `HttpDate`
+  /// from a clock: a range check, a floor split into days and seconds of the
+  /// day, `civil_from_days`, and the one constructor that range-checks.
+  ///
+  /// A leaf, and its one argument arrives opaque. Every `i64` is a clock
+  /// reading a caller can pass, so the range check is compiled over all of
+  /// them rather than folded for one, and the call sites drive both of its
+  /// ends, one second past each, and both ends of `i64`. Parsing and writing
+  /// are left out, for the reason `shim_format_imf_fixdate` gives.
+  ///
+  /// Answers the year it built, or `u16::MAX` for a refusal: no date it builds
+  /// has that year, so the two answers cannot be confused, and nothing here is
+  /// optimized out as unused.
+  fn shim_from_unix_seconds(unix_seconds: i64) -> u16 {
+    match HttpDate::from_unix_seconds(unix_seconds) {
+      Ok(date) => date.year(),
+      Err(_) => u16::MAX,
+    }
+  }
+}
+
+#[test]
+fn from_unix_seconds_is_panic_free() {
+  // Inside the range: both of its ends, the second either side of the epoch,
+  // and a leap day, so the split floors on both sides of zero and the calendar
+  // runs at both ends of what it is asked here.
+  for (unix_seconds, year) in [
+    (-62_167_219_200, 0),
+    (-1, 1969),
+    (0, 1970),
+    (951_782_400, 2000),
+    (253_402_300_799, 9999),
+  ] {
+    assert_eq!(shim_from_unix_seconds(black_box(unix_seconds)), year);
+  }
+  // Outside it: one second past each end, and both ends of `i64`, which the
+  // range check refuses before the split divides them.
+  for unix_seconds in [i64::MIN, -62_167_219_201, 253_402_300_800, i64::MAX] {
+    assert_eq!(shim_from_unix_seconds(black_box(unix_seconds)), u16::MAX);
+  }
 }
 
 // ── §13's validators, and §14's ranges ───────────────────────────────────────
