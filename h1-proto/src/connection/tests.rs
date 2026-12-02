@@ -5847,6 +5847,88 @@ fn an_empty_write_frames_nothing() {
   assert_eq!(&out[n..n + f], b"0\r\n\r\n");
 }
 
+/// What a chunked message announces: RFC 9112 §6.1's `Transfer-Encoding`,
+/// naming the one coding this core applies.
+const TRANSFER_CHUNKED: &[(&str, &[u8])] = &[("Transfer-Encoding", b"chunked")];
+
+/// A server that has read a bodiless request and written a `200` head under
+/// `plan`, announced by `fields`, so the body that head framed is in flight.
+///
+/// Through the real send path, like every fixture here: the state the body
+/// calls are judged in is the one a driver reaches.
+fn server_sending(fields: &[(&str, &[u8])], plan: BodyPlan) -> Connection<Server, General> {
+  let mut c = Connection::<Server, General>::new();
+  feed_request(&mut c, BODILESS);
+  let mut head = [0u8; 128];
+  c.send_response(200, b"OK", fields, plan, &mut head)
+    .expect("the head announces the plan it frames");
+  c
+}
+
+// RFC 9112 §7.1: a chunk is written whole or not at all, and the `need` a short
+// buffer is told is the whole chunk's — its size line, its octets and the CRLF
+// that closes it — even when the buffer cannot take the size line alone.
+#[test]
+fn a_buffer_shorter_than_the_size_line_is_told_the_whole_chunk() {
+  let mut c = server_sending(TRANSFER_CHUNKED, BodyPlan::Chunked);
+  // `4\r\ndata\r\n` is nine bytes, and two do not hold even its `4\r\n`.
+  let mut short = [0xAAu8; 2];
+  assert_eq!(
+    c.send_body(b"data", &mut short),
+    Err(Error::BufferTooSmall { need: 9, have: 2 })
+  );
+  assert_eq!(short, [0xAAu8; 2]);
+}
+
+// RFC 9112 §6.3 item 6: a counted body's octets count once they are written. A
+// buffer too small for them is told their exact length and takes none of them,
+// and the count stays where it was — so the same octets fit a bigger buffer
+// afterwards, and the body still finishes on its count.
+#[test]
+fn a_counted_write_that_does_not_fit_counts_nothing() {
+  const CL5: &[(&str, &[u8])] = &[("Content-Length", b"5")];
+  let mut c = server_sending(CL5, BodyPlan::ContentLength(5));
+  let mut short = [0xAAu8; 4];
+  assert_eq!(
+    c.send_body(b"hello", &mut short),
+    Err(Error::BufferTooSmall { need: 5, have: 4 })
+  );
+  assert_eq!(short, [0xAAu8; 4]);
+
+  let mut out = [0u8; 8];
+  assert_eq!(c.send_body(b"hello", &mut out), Ok(5));
+  assert_eq!(out.get(..5), Some(b"hello".as_slice()));
+  assert_eq!(c.finish_body(NO_TRAILERS, &mut out), Ok(0));
+}
+
+// RFC 9112 §6.3 item 8: a close-delimited body puts nothing around its octets,
+// so the octets are the whole write, and a buffer too small for them takes none.
+#[test]
+fn a_close_delimited_write_that_does_not_fit_writes_nothing() {
+  let mut c = server_sending(NO_FIELDS, BodyPlan::CloseDelimited);
+  let mut short = [0xAAu8; 4];
+  assert_eq!(
+    c.send_body(b"hello", &mut short),
+    Err(Error::BufferTooSmall { need: 5, have: 4 })
+  );
+  assert_eq!(short, [0xAAu8; 4]);
+}
+
+// RFC 9112 §6.3 item 6, from the other side: octets past the count are refused
+// as what they are before the buffer is measured, so the caller is told it is
+// over-sending rather than to find room for octets it may not send at all.
+#[test]
+fn an_over_send_is_refused_before_the_buffer_is_measured() {
+  const CL3: &[(&str, &[u8])] = &[("Content-Length", b"3")];
+  let mut c = server_sending(CL3, BodyPlan::ContentLength(3));
+  let mut short = [0xAAu8; 2];
+  assert_eq!(
+    c.send_body(b"four", &mut short),
+    Err(Error::InvalidState(OVER_SEND))
+  );
+  assert_eq!(short, [0xAAu8; 2]);
+}
+
 // RFC 9112 §9.6: a local close ends keep-alive, and the exchange in flight still
 // finishes — its response goes out and the connection drains behind it.
 #[test]
