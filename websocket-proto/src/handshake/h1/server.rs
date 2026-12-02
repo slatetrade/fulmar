@@ -425,6 +425,10 @@ impl<'a> RequestView<'a> {
 ///
 /// No `TryUnwrap`: the variant that matters carries the handshake as well as the
 /// request, and a driver has to match it to reach either.
+// `Upgrade` holds the pending handshake by value. The lint's remedy is a box, an
+// allocation this crate does not make on any tier, and the variants are public;
+// the value is only ever the transient return of `classify` and `handle`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, IsVariant)]
 #[non_exhaustive]
 pub enum ServerProgress<'h, 'a> {

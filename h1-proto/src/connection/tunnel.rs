@@ -1453,7 +1453,7 @@ impl Connection<Server, Tunnel> {
   /// the head that armed it, and this is the question the two answer together:
   ///
   /// - WHICH EXCHANGE read it. A head a connection hands out as an exchange's
-  ///   carries that exchange's [`ExchangeId`](crate::ExchangeId), and so does an
+  ///   carries that exchange's [`ExchangeId`], and so does an
   ///   `OwnedHead` copied from it. The handshake carries the id of the exchange
   ///   that armed it, across the transition, which resets the connection's own
   ///   counter. This is what tells apart two requests one connection read in

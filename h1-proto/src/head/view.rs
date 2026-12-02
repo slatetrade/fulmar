@@ -78,23 +78,26 @@ pub struct HeadView<'a> {
 }
 
 impl<'a> HeadView<'a> {
-  /// Wraps a block the scanner has just validated.
+  /// Wraps a block the scanner has just validated, or rebuilds a view over a
+  /// copy of one.
   ///
-  /// No exchange has read it yet. A connection that hands it out as an
-  /// exchange's head records that exchange with
-  /// [`with_exchange`](Self::with_exchange).
+  /// The scanner passes `None`: no exchange has read the block yet. A
+  /// connection that hands it out as an exchange's head records that exchange
+  /// with [`with_exchange`](Self::with_exchange); [`OwnedHead::view`] passes
+  /// back the exchange the copy kept.
   pub(super) const fn new(
     head: &'a [u8],
     start_line_end: u32,
     field_count: u16,
     key: KeyFields,
+    exchange: Option<ExchangeId>,
   ) -> Self {
     Self {
       head,
       start_line_end,
       field_count,
       key,
-      exchange: None,
+      exchange,
     }
   }
 
@@ -368,16 +371,13 @@ cfg_heap! {
     /// It answers every question the source view answered, byte for byte, and
     /// allocates nothing.
     pub fn view(&self) -> HeadView<'_> {
-      // A literal rather than `HeadView::new`, exhaustive for the reason the
-      // destructuring in `From` is: a field added to `HeadView` does not
-      // compile here until the copy hands it back.
-      HeadView {
-        head: &self.block,
-        start_line_end: self.start_line_end,
-        field_count: self.field_count,
-        key: self.key,
-        exchange: self.exchange,
-      }
+      HeadView::new(
+        &self.block,
+        self.start_line_end,
+        self.field_count,
+        self.key,
+        self.exchange,
+      )
     }
   }
 
