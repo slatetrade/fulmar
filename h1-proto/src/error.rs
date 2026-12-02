@@ -215,10 +215,14 @@ impl Error {
   /// response to send, so nothing it reads here will ever reach the wire. The
   /// code still names what the peer did — a 505 out of a client means the
   /// response stated a version this core does not speak — which is a log line
-  /// and a metric, not an instruction. Only a server encodes one, through
-  /// [`send_error_response`](crate::Connection::send_error_response) or Tunnel's
-  /// [`reject`](crate::Connection::reject), and even there it is a suggestion:
-  /// the driver is free to answer differently or to close without answering.
+  /// and a metric, not an instruction. Only a server encodes one, and which call
+  /// does depends on the error: [`send_error_response`](crate::Connection::send_error_response)
+  /// answers a latched [`Protocol`](Self::Protocol) error,
+  /// [`send_response`](crate::Connection::send_response) answers a
+  /// [`Refused`](Self::Refused) one, stating `close`, and Tunnel's
+  /// [`reject`](crate::Connection::reject) answers a rejected handshake. Even
+  /// there it is a suggestion: the driver is free to answer differently or to
+  /// close without answering.
   #[inline(always)]
   pub const fn suggested_status(&self) -> Option<SuggestedStatus> {
     match self {

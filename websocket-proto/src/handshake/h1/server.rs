@@ -68,10 +68,11 @@
 //! rather than absent: `handle` knows the head it validates is the head its
 //! connection read, and no signature can say that about a head a caller kept.
 //! `classify` asks the connection instead — [`Connection::head_binding`]
-//! compares the head against a digest of the one that armed it, and a mismatch
-//! is refused — and behind that runtime binding it keeps §4.2.1's HTTP/1.1
-//! floor, RFC 9110 §7.8's two-halved offer, §7.8's outstanding `100 (Continue)`,
-//! and one request per handshake. All of it is documented on the call.
+//! compares the head against the exchange and the digest of the one that armed
+//! it, and a mismatch is refused — and behind that runtime binding it keeps
+//! §4.2.1's HTTP/1.1 floor, RFC 9110 §7.8's two-halved offer, §7.8's
+//! outstanding `100 (Continue)`, and one request per handshake. All of it is
+//! documented on the call.
 
 use crate::{
   constants,
@@ -155,8 +156,10 @@ pub enum ServerHandshakeError {
 
   /// The head handed to [`classify`](ServerHandshake::classify) is not the head
   /// the adopted connection read: [`HeadBinding::Mismatch`], which is either a
-  /// head that armed some OTHER connection or a connection armed by RFC 9110
-  /// §9.3.6's CONNECT, which made no §7.8 upgrade offer for any head to be.
+  /// head the connection was not armed by — another connection's, or one it
+  /// read for an exchange it had already answered, however alike the bytes —
+  /// or a connection armed by RFC 9110 §9.3.6's CONNECT, which made no §7.8
+  /// upgrade offer for any head to be.
   ///
   /// Answering it would answer one request out of another's facts, against RFC
   /// 9110 §7.8's "A server MUST NOT switch to a protocol that was not indicated
@@ -908,26 +911,18 @@ impl ServerHandshake {
   /// pump produced and holds no connection. [`UpgradeOffer::accept`] is the
   /// switch.
   ///
-  /// Adopting a FRESH connection is the way round it, and it is the whole
-  /// recipe: `ServerHandshake::adopt(Connection::new())` plus
-  /// [`classify`](Self::classify) runs every §4.2.1 check against the head the
-  /// General pump produced, touching neither that pump's connection nor the
-  /// throwaway one — `classify` advances nothing. A rejection costs a discarded
-  /// `ServerHandshake` and leaves the real connection General and answerable; an
-  /// acceptance is the go-ahead to transition and adopt for real.
+  /// `from_head` reaches the verdict that [`classify`](Self::classify) reaches
+  /// on an adopted connection that classified nothing, such as `adopt` of a
+  /// fresh `Connection::new()`. That connection answers
+  /// [`HeadBinding::NoHandshake`] for every head, so there is no armed request
+  /// for the head to contradict. It can validate and it cannot answer:
+  /// [`encode_response`](Self::encode_response) writes the 101 through the
+  /// connection, which refuses one it never classified a request on.
   ///
-  /// The head-to-connection binding `classify` checks does not stand in the way
-  /// of this, by design: a fresh connection classified nothing, so it answers
-  /// [`HeadBinding::NoHandshake`] for every head and there is no armed request to
-  /// contradict. What makes that safe is the backstop this recipe already leans
-  /// on — [`encode_response`](Self::encode_response) writes the 101 through the
-  /// connection, which refuses one it never classified a request on, so a
-  /// throwaway validates and never answers.
-  ///
-  /// Discarding it is REQUIRED rather than merely tidy: a handshake is offered
-  /// one request whatever the outcome, so a refused head spends this one. That
-  /// is what makes the recipe a per-head loop — cheap, since a `ServerHandshake`
-  /// is a `Connection` and four small fields, and none of it allocates.
+  /// A handshake is offered one request whatever the outcome, so a refused head
+  /// spends it, and classifying another head takes a fresh `ServerHandshake`.
+  /// That is cheap: a `Connection` and four small fields, none of which
+  /// allocates.
   ///
   /// [`Connection::into_tunnel`]: h1_proto::Connection::into_tunnel
   /// [`Connection::into_tunnel_with`]: h1_proto::Connection::into_tunnel_with
@@ -949,31 +944,33 @@ impl ServerHandshake {
   /// bytes behind it come from the General pump the caller drove before the
   /// transition, and no signature can state that they belong to the connection
   /// beside them. [`Connection::head_binding`] states it at runtime instead —
-  /// the connection kept a digest of the head that armed it, and a
-  /// [`Mismatch`](h1_proto::HeadBinding::Mismatch) is refused with
+  /// the connection kept the exchange and a digest of the head that armed it,
+  /// and a [`Mismatch`](h1_proto::HeadBinding::Mismatch) is refused with
   /// [`HeadMismatch`](ServerHandshakeError::HeadMismatch). That refusal covers
-  /// a head from another connection and a connection armed by RFC 9110 §9.3.6's
-  /// CONNECT alike — the latter offered no §7.8 upgrade for any head to be, and
-  /// left unrefused it produced a 101 from here while the connection's own
-  /// `accept` wrote `200 Connection Established`.
+  /// a head from an exchange the connection answered before it re-armed, and a
+  /// connection armed by RFC 9110 §9.3.6's CONNECT alike — the latter offered no
+  /// §7.8 upgrade for any head to be, and left unrefused it produced a 101 from
+  /// here while the connection's own `accept` wrote
+  /// `200 Connection Established`. It covers a head another connection read too,
+  /// except under the limit [`Connection::head_binding`] states: a
+  /// byte-identical head read in an exchange of the same number binds.
   ///
   /// [`NoHandshake`](h1_proto::HeadBinding::NoHandshake) PROCEEDS rather than
-  /// refusing, and that is what keeps the pre-validation recipe above working: a
-  /// throwaway connection classified nothing, so there is no armed request the
-  /// head could contradict, and `accept` refuses a 101 on such a connection
-  /// anyway.
+  /// refusing, so that a connection which classified nothing can be classified
+  /// against: there is no armed request the head could contradict, and `accept`
+  /// refuses a 101 on such a connection anyway.
   ///
   /// # What the binding does not reach
   ///
   /// Digest equality is not byte equality, and against adversarially shaped
   /// traffic it is not a boundary at all — see [`Connection::head_binding`]. So
-  /// three content checks stay, and on the throwaway path, where no identity
-  /// check runs, the first two are the WHOLE of the protection: item 1's
-  /// "HTTP/1.1 or higher" floor, which RFC 9110 §7.8 makes a MUST by making an
-  /// HTTP/1.0 `Upgrade` field a MUST-ignore, and item 4's `Connection` naming
-  /// `upgrade`, which is the half of §7.8's offer the §4.2.1 walk shared with
-  /// `handle` does not state (item 3's `Upgrade` naming `websocket` is stated
-  /// there, on both paths).
+  /// three content checks stay, and on a connection that classified nothing,
+  /// where no identity check runs, the first two are the WHOLE of the
+  /// protection: item 1's "HTTP/1.1 or higher" floor, which RFC 9110 §7.8 makes
+  /// a MUST by making an HTTP/1.0 `Upgrade` field a MUST-ignore, and item 4's
+  /// `Connection` naming `upgrade`, which is the half of §7.8's offer the
+  /// §4.2.1 walk shared with `handle` does not state (item 3's `Upgrade` naming
+  /// `websocket` is stated there, on both paths).
   ///
   /// The third is RFC 9110 §7.8's outstanding `100 (Continue)`, and it is
   /// ONE-DIRECTIONAL for a reason of its own, which is about STATE rather than
@@ -1050,9 +1047,10 @@ impl ServerHandshake {
     // CORRESPONDING request, which is a question about which request this
     // connection is holding rather than about what this head says.
     //
-    // `NoHandshake` proceeds: a connection carrying no classified request is
-    // the throwaway `adopt(Connection::new())` the recipe above prescribes, and
-    // it has no armed request for this head to contradict.
+    // `NoHandshake` proceeds: a connection carrying no classified request, such
+    // as `adopt(Connection::new())`, has no armed request for this head to
+    // contradict, and `UpgradeOffer::from_head` is held equal to what this call
+    // answers there.
     if matches!(self.connection.head_binding(head), HeadBinding::Mismatch) {
       return Err(ServerHandshakeError::HeadMismatch);
     }
@@ -4010,9 +4008,8 @@ Sec-WebSocket-Version: 13\r\n\
     /// A refused pairing still owes its peer RFC 6455 §4.2.1's "HTTP response
     /// with an appropriate error code", so the handshake survives reject-only.
     /// What it does NOT leave is a second attempt on the same handshake — that
-    /// offer is spent — so a caller that wants to pre-validate several heads
-    /// spends a `ServerHandshake` per head, which costs nothing and is the
-    /// recipe [`adopt`](ServerHandshake::adopt) documents.
+    /// offer is spent — so classifying another head takes a fresh
+    /// `ServerHandshake`.
     #[test]
     fn a_failed_classify_leaves_the_handshake_answerable() {
       let (conn, bad_head, bad_left) = server_edged(BAD_VERSION);
@@ -4037,9 +4034,9 @@ Sec-WebSocket-Version: 13\r\n\
     }
 
     /// The version tripwire, on the path where it is the whole of the
-    /// protection rather than residue: a THROWAWAY connection classified
-    /// nothing, so `head_binding` answers `NoHandshake` and no identity check
-    /// runs ahead of it.
+    /// protection rather than residue: a connection that classified nothing,
+    /// here a fresh `Connection::new()`, so `head_binding` answers `NoHandshake`
+    /// and no identity check runs ahead of it.
     ///
     /// Pairing this head with an ARMED connection would be refused by the
     /// binding first — correctly, since a 1.0 head is definitively not the 1.1
@@ -4453,9 +4450,9 @@ Host: server.example.com:443\r\n\
         assert_eq!(conn.head_binding(&head), HeadBinding::Mismatch);
       }
 
-      /// The recipe `adopt` documents, unbroken: a throwaway connection
-      /// classified nothing, so there is no armed request the head could
-      /// contradict and every §4.2.1 check still runs.
+      /// A fresh connection classified nothing, so there is no armed request
+      /// the head could contradict and every §4.2.1 check still runs. This is
+      /// the composition `UpgradeOffer::from_head` is held equal to.
       ///
       /// The property this pins is that `NoHandshake` PROCEEDS. A binding that
       /// refused it would refuse every classification run on such a
@@ -5775,6 +5772,83 @@ Sec-WebSocket-Version: 13\r\n\
         &kept.view(),
         &head_b,
         &UPGRADE_B[consumed..],
+        &expected,
+      );
+    }
+
+    /// Reads `UPGRADE` on `general` as request A and keeps its head as an
+    /// `OwnedHead`, answers A with an ordinary 400 that keeps the connection
+    /// open, and reads `stream`, whose first request is B. Answers A's copy,
+    /// B's head, and how much of `stream` the pump consumed.
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    fn answer_a_then_read_b<'s>(
+      general: &mut Connection<Server, General>,
+      stream: &'s [u8],
+    ) -> (h1_proto::OwnedHead, HeadView<'s>, usize) {
+      let kept = h1_proto::OwnedHead::from(pump_request(general, UPGRADE, false).0);
+      let mut answer = [0u8; 128];
+      general
+        .send_response(400, b"Bad Request", OPEN_400, BodyPlan::None, &mut answer)
+        .expect("A is answered with an ordinary response");
+      let (head_b, consumed) = pump_request(general, stream, false);
+      (kept, head_b, consumed)
+    }
+
+    /// The stale offer at its sharpest: B repeats A byte for byte, so the
+    /// digest of the head cannot tell the two apart, and only the exchange each
+    /// was read in can. The connection answered request A with an ordinary
+    /// response, re-armed and read B, and an offer kept from A's head is
+    /// refused with `HeadMismatch`.
+    ///
+    /// The connection comes back untouched, and the sequence runs twice to
+    /// show it. The first time, the connection that came back answers B, and
+    /// reads the request pipelined behind B, as a twin that read the same bytes
+    /// and was never offered does. The second time, B's own offer switches it
+    /// and writes what the seven-step composition writes.
+    #[test]
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    fn a_byte_identical_stale_offer_is_head_mismatch() {
+      let stream = [UPGRADE, NEXT].concat();
+
+      let mut general = Connection::<Server, General>::new();
+      let mut twin = Connection::<Server, General>::new();
+      let (kept, head_b, consumed) = answer_a_then_read_b(&mut general, &stream);
+      assert_eq!(answer_a_then_read_b(&mut twin, &stream).2, consumed);
+      assert!(kept.view().headers().eq(head_b.headers()), "B repeats A");
+      let mut out = [0u8; 1024];
+      let refused = UpgradeOffer::from_head(&kept.view())
+        .expect("A's head passes the pure check")
+        .accept(
+          general,
+          &Accept::new(),
+          &ExtraHeaders::new(),
+          &stream[consumed..],
+          &mut out,
+        )
+        .expect_err("an offer made from A's head, on the connection B armed");
+      let (back, reason) = refused.into_parts();
+      assert!(
+        matches!(
+          reason,
+          TunnelWithRefused::Step(ServerHandshakeError::HeadMismatch)
+        ),
+        "{reason:?}"
+      );
+      assert_eq!(
+        answers_as_its_twin(back, twin, &stream[consumed..], "a stale offer"),
+        1,
+        "the request pipelined behind B is served"
+      );
+
+      let mut general = Connection::<Server, General>::new();
+      let (kept, head_b, consumed) = answer_a_then_read_b(&mut general, &stream);
+      let expected = recipe(&stream, &Accept::new(), &ExtraHeaders::new()).expect("B switches");
+      assert!(expected.0.starts_with(b"HTTP/1.1 101 "), "{expected:?}");
+      mismatch_then_switch(
+        general,
+        &kept.view(),
+        &head_b,
+        &stream[consumed..],
         &expected,
       );
     }

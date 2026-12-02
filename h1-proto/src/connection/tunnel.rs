@@ -87,6 +87,7 @@ use crate::{
     },
   },
   error::{Error, H1Error},
+  event::ExchangeId,
   grammar::lists_a_protocol,
   head::{
     HeadView, Headers, RequestLine, StatusLine, Target, Version,
@@ -138,6 +139,18 @@ pub(super) const NO_HANDSHAKE: &str = "no handshake is in flight on this connect
 /// The single rejection a handshake may still be answered with is not owed —
 /// there was none to answer, or it has been written already.
 pub(super) const NOTHING_TO_ANSWER: &str = "no rejection is owed on this connection";
+
+/// The exchange a server tunnel reads the request it classifies in.
+///
+/// A [`Tunnel`] connection numbers no exchange of its own: it carries one
+/// handshake, and the exchange counter is General's. Yet the view that
+/// [`handle_request`](Connection::handle_request) hands out has to name an
+/// exchange, because [`head_binding`](Connection::head_binding) pairs a head
+/// with the exchange that read it, and a view naming none binds nothing. So
+/// the one request is read in exchange `1`, the number a fresh connection gives
+/// its first exchange: a General server that read the same request as its
+/// first exchange, and took the mode edge, records the same one.
+const NATIVE_EXCHANGE: ExchangeId = ExchangeId::new(1);
 
 /// RFC 9110 §7.8: "A sender of Upgrade MUST also send an `Upgrade` connection
 /// option in the Connection header field" — so an offer states both halves, and
@@ -694,9 +707,28 @@ pub(crate) struct Handshake {
   /// load-bearing for the server: no 1xx may be sent to a 1.0 client. A client
   /// records the 1.1 `head::encode` wrote.
   version: Version,
+  /// WHICH exchange armed this handshake: the first of the two facts
+  /// [`head_binding`](Connection::head_binding) answers from, and the one that
+  /// tells apart two requests one connection read in turn, byte-identical or
+  /// not.
+  ///
+  /// On the transitioned path it is the General exchange the request was read
+  /// in, carried across beside [`head_digest`](Self::head_digest). The tunnel
+  /// numbers nothing of its own and the transition resets the counter, so the
+  /// id travels here or is lost. On the native path it is [`NATIVE_EXCHANGE`],
+  /// the exchange the classified request is read in. A CONNECT arm records it
+  /// too, and nothing reads it there: `head_binding` answers a CONNECT without
+  /// looking at either fact.
+  ///
+  /// NO ABSENT REPRESENTATION, for the reason the digest has none. A client's
+  /// own [`begin`](Connection::begin) writes a dead value, `0`, which is never
+  /// an id this core mints, and the ROLE keeps it unread: `head_binding` is a
+  /// method of `Connection<Server, Tunnel>` alone.
+  exchange: ExchangeId,
   /// WHICH request armed this handshake, as [`head_digest`] of its whole head
-  /// block — what [`head_binding`](Connection::head_binding) answers from, so
-  /// that a layer above this one can refuse a head the connection never read.
+  /// block — the second of the two facts
+  /// [`head_binding`](Connection::head_binding) answers from, so that a layer
+  /// above this one can refuse a head the connection never read.
   ///
   /// NO ABSENT REPRESENTATION, and none is wanted: a CONNECT arm and a client's
   /// own [`begin`](Connection::begin) write a dead value, and every reader is
@@ -718,6 +750,7 @@ impl Handshake {
       connect: false,
       interim_owed: false,
       version: Version::Http11,
+      exchange: ExchangeId::new(0),
       head_digest: 0,
     }
   }
@@ -730,28 +763,36 @@ impl Handshake {
 /// a DIFFERENT object read: a server that speaks ordinary HTTP first reads the
 /// request on a [`General`] connection, keeps the head, and takes the mode edge
 /// — so the head and the connection reach that layer as two separate values,
-/// and pairing the wrong two is a mistake no signature can refuse. This is the
-/// fact that lets it be refused at runtime instead.
+/// and pairing the wrong two is a mistake no signature can refuse. The wrong
+/// head may be another connection's, or this one's own from an exchange it has
+/// already answered. This is the fact that lets either be refused at runtime
+/// instead.
 ///
 /// Three values rather than a `bool`, because neither `bool` can be written
-/// correctly: "no" for a connection that classified nothing would refuse
-/// pre-validating a head against a THROWAWAY [`Connection::new`], which is the
-/// recipe [`into_tunnel`](Connection::into_tunnel) documents and the only way to
-/// validate before spending a one-way transition; "yes" for that same
-/// connection would make a CONNECT-armed one answer vacuously, which is the
-/// crossing this type exists to catch.
+/// correctly: "no" for a connection that classified nothing would refuse a
+/// classification run against a fresh [`Connection::new`], which holds no
+/// request for a head to contradict; "yes" for that same connection would make
+/// a CONNECT-armed one answer vacuously, which is the crossing this type exists
+/// to catch.
 ///
 /// [`General`]: super::General
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum HeadBinding {
-  /// A live upgrade handshake, and `head` is the head that armed it.
+  /// A live upgrade handshake, and `head` is the head that armed it: read in
+  /// the exchange that armed it, with a block whose digest is the armed one's.
   ///
-  /// Digest equality, not byte equality — see
-  /// [`head_binding`](Connection::head_binding) for what that does and does not
-  /// claim.
+  /// The exchange is compared exactly; the block is compared by digest, not
+  /// byte for byte — see [`head_binding`](Connection::head_binding) for what
+  /// that does and does not claim.
   Matches,
-  /// A live handshake that `head` did not arm — a different upgrade request, or
-  /// a CONNECT, which no `Upgrade` offer produced.
+  /// A live handshake that `head` did not arm: a head read in another
+  /// exchange, whatever its bytes; a head no connection read as an exchange's;
+  /// a different upgrade request; or a CONNECT, which no `Upgrade` offer
+  /// produced.
+  ///
+  /// Another exchange includes this connection's own earlier ones: a
+  /// connection that answered request A and re-armed on request B is bound to
+  /// B's head alone, even when B repeats A byte for byte.
   ///
   /// A CONNECT-armed connection answers this for EVERY head, its own included:
   /// the question is about the RFC 9110 §7.8 upgrade offer, and a CONNECT made
@@ -761,12 +802,13 @@ pub enum HeadBinding {
   /// No handshake is in flight, so there is no armed request `head` could
   /// contradict.
   ///
-  /// A fresh [`Connection::new`] answers this, which is what keeps the
-  /// pre-validation recipe working, and so does a connection whose handshake is
-  /// over. A connection whose lifecycle has FAILED answers it too, on the
-  /// belt-and-braces [`owes_continue`](Connection::owes_continue) already uses:
-  /// a failed connection with a live handshake is unreachable today, and a
-  /// coincidence between today's writers is not a rule this type enforces.
+  /// A fresh [`Connection::new`] answers this, which is what lets a
+  /// classification run against one proceed rather than be refused, and so does
+  /// a connection whose handshake is over. A connection whose lifecycle has
+  /// FAILED answers it too, on the belt-and-braces
+  /// [`owes_continue`](Connection::owes_continue) already uses: a failed
+  /// connection with a live handshake is unreachable today, and a coincidence
+  /// between today's writers is not a rule this type enforces.
   NoHandshake,
 }
 
@@ -1271,9 +1313,10 @@ impl Connection<Client, Tunnel> {
       interim_owed: false,
       // What `head::encode` just wrote (RFC 9112 §2.3).
       version: Version::Http11,
-      // A dead value: `head_binding` is a server-side question about a head
+      // Two dead values: `head_binding` is a server-side question about a head
       // somebody else read, and this end wrote its own request. See
-      // `Handshake::head_digest`.
+      // `Handshake::exchange` and `Handshake::head_digest`.
+      exchange: ExchangeId::new(0),
       head_digest: 0,
     });
   }
@@ -1345,7 +1388,10 @@ impl Connection<Server, Tunnel> {
     let head = region.get(..end).unwrap_or_default();
     let leftover = region.get(end..).unwrap_or_default();
 
-    let (view, request, handshake) = match classify(head) {
+    // One request per tunnel, read in the one exchange it numbers: the view
+    // handed out below and the handshake it arms both name it, so this head
+    // binds this connection.
+    let (view, request, handshake) = match classify(head, NATIVE_EXCHANGE) {
       Ok(classified) => classified,
       Err(error) => return Err(self.refuse(error)),
     };
@@ -1403,28 +1449,40 @@ impl Connection<Server, Tunnel> {
   /// connection, and nothing in either one's type says they belong together. A
   /// lifetime cannot say it: [`into_tunnel`](Connection::into_tunnel) CONSUMES
   /// the connection a brand would be tied to, while the head borrows the
-  /// driver's buffer and outlives it. [`ExchangeId`](crate::ExchangeId) cannot
-  /// say it either — the transition resets the counter to 1, by design. So the
-  /// connection keeps a digest of the block instead, and this is the question it
-  /// answers.
+  /// driver's buffer and outlives it. So the connection keeps two facts about
+  /// the head that armed it, and this is the question the two answer together:
+  ///
+  /// - WHICH EXCHANGE read it. A head a connection hands out as an exchange's
+  ///   carries that exchange's [`ExchangeId`](crate::ExchangeId), and so does an
+  ///   `OwnedHead` copied from it. The handshake carries the id of the exchange
+  ///   that armed it, across the transition, which resets the connection's own
+  ///   counter. This is what tells apart two requests one connection read in
+  ///   turn, byte-identical or not: a connection that answered request A and
+  ///   re-armed on request B is bound to B's head alone. A head that no
+  ///   connection read as an exchange's names no exchange, and binds nothing.
+  /// - WHAT IT SAID, as a digest of its block. Ids are per connection, and every
+  ///   connection numbers its first exchange 1, so the id alone cannot tell this
+  ///   connection's head from another connection's. The digest is what does.
   ///
   /// # What this claims, and what it does not
   ///
-  /// [`Matches`](HeadBinding::Matches) is DIGEST equality, so it is a
-  /// probabilistic answer and it is worth being exact about which direction the
-  /// guarantee runs in. Against an accidental mispairing — an application
-  /// holding two heads and passing the wrong one — the miss probability is
-  /// 2⁻⁶⁴ per event. Against ADVERSARIALLY shaped traffic it detects nothing:
-  /// head content is peer-controlled and arbitrary field lines are free padding,
-  /// and the FNV-1a digest behind this answer is invertible per byte-step, so a
-  /// colliding pair is constructible offline. It is therefore a caller-error
-  /// check and not a security boundary, and a caller that can let the connection
-  /// read its own head ([`handle_request`](Self::handle_request)) should still
-  /// do that instead.
+  /// The exchange is compared exactly: a head another exchange read is never
+  /// [`Matches`](HeadBinding::Matches), whatever its bytes. The block is
+  /// compared by DIGEST, so that half is a probabilistic answer, and it is worth
+  /// being exact about which direction its guarantee runs in. Against an
+  /// accidental mispairing with another connection's head — an application
+  /// holding heads from two connections and passing the wrong one — the miss
+  /// probability is 2⁻⁶⁴ per event. Against ADVERSARIALLY shaped traffic it
+  /// detects nothing: head content is peer-controlled and arbitrary field lines
+  /// are free padding, and the FNV-1a digest behind this answer is invertible
+  /// per byte-step, so a colliding pair is constructible offline. It is
+  /// therefore a caller-error check and not a security boundary, and a caller
+  /// that can let the connection read its own head
+  /// ([`handle_request`](Self::handle_request)) should still do that instead.
   ///
   /// Nor does it defend against a head from a DIFFERENT connection that happens
-  /// to be byte-identical — that case answers a request with facts identical to
-  /// its own.
+  /// to be byte-identical and read in an exchange of the same number — that
+  /// case answers a request with facts identical to its own.
   pub fn head_binding(&self, head: &HeadView<'_>) -> HeadBinding {
     // A FAILED connection is excluded on the terms `live_phase` sets and
     // `owes_continue` restates, and on the same belt-and-braces footing: its one
@@ -1435,11 +1493,18 @@ impl Connection<Server, Tunnel> {
     }
     match self.tunnel {
       // RFC 9110 §9.3.6's takeover made no §7.8 offer, so no head is the head
-      // that offered one — its own included. The digest is not read on this arm
-      // at all, which is what lets a CONNECT write a dead one.
+      // that offered one — its own included. Neither fact is read on this arm
+      // at all, which is what lets a CONNECT write a dead digest.
       TunnelPhase::Handshaking(handshake) if handshake.connect => HeadBinding::Mismatch,
+      // Both facts, the exchange first: it is exact and costs one comparison,
+      // where the digest is a pass over the block. A view naming no exchange,
+      // or another one, is not the head that armed this handshake, and its
+      // bytes cannot make it one: the request this connection answered before
+      // it re-armed may repeat the armed request byte for byte.
       TunnelPhase::Handshaking(handshake) => {
-        if head_digest(head.block()) == handshake.head_digest {
+        if head.exchange() == Some(handshake.exchange)
+          && head_digest(head.block()) == handshake.head_digest
+        {
           HeadBinding::Matches
         } else {
           HeadBinding::Mismatch
@@ -1962,6 +2027,12 @@ impl Connection<Server, General> {
       // §6.1/§15.2 both turn on the version the REQUEST stated, which no
       // response can be read for.
       version: exchange.version,
+      // WHICH exchange offered the switch, by the id the pump recorded on the
+      // head it handed out. The tunnel `take_over` builds starts its counter
+      // again at 1, so the id travels here or is lost, and without it a
+      // request this connection answered earlier would bind as this one
+      // whenever it repeated this one's bytes.
+      exchange: exchange.id,
       // WHICH request offered the switch, carried across for the reason
       // `interim_owed` is: the head is gone by the time the layer above
       // validates one, so a fact about it has to travel or be lost. The gate
@@ -2195,8 +2266,15 @@ fn take_over<Ro>(
 /// the §3.2.3/§3.2.4 target-method pairing, the §6.3 framing decision), so a
 /// request that is malformed as a REQUEST is diagnosed as that rather than as a
 /// handshake fault.
-fn classify(head: &[u8]) -> Result<(HeadView<'_>, RequestLine<'_>, Handshake), H1Error> {
-  let view = scan_head(head)?;
+///
+/// `exchange` is the exchange the request is read in. The view that comes back
+/// records it and the handshake is armed with it, so the one is the head the
+/// other binds.
+fn classify(
+  head: &[u8],
+  exchange: ExchangeId,
+) -> Result<(HeadView<'_>, RequestLine<'_>, Handshake), H1Error> {
+  let view = scan_head(head)?.with_exchange(exchange);
   let request = parse_request_line(view.start_line_bytes())?;
   let (framing, directives) = validate_request(&request, &view)?;
   // Every handshake message here is its head — see `HANDSHAKE_HAS_NO_CONTENT`.
@@ -2252,6 +2330,9 @@ fn classify(head: &[u8]) -> Result<(HeadView<'_>, RequestLine<'_>, Handshake), H
         // answered with one.
         interim_owed: false,
         version: request.version,
+        // Recorded, and never read: `head_binding` answers a CONNECT without
+        // looking at either fact.
+        exchange,
         // A dead value, and unreadable: a CONNECT made no §7.8 offer, so
         // `head_binding` answers `Mismatch` for every head on this phase
         // WITHOUT reading the digest. See `Handshake::head_digest`.
@@ -2283,6 +2364,9 @@ fn classify(head: &[u8]) -> Result<(HeadView<'_>, RequestLine<'_>, Handshake), H
         connect: false,
         interim_owed: directives.expect_continue,
         version: request.version,
+        // The exchange the view above records, so that view binds this
+        // handshake and a view another exchange read does not.
+        exchange,
         // The one arm on this path that hashes, and it is behind both halves of
         // the offer above — the native mirror of what `inbound` records for a
         // General exchange, so the transition and this path arm a connection

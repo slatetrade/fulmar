@@ -156,6 +156,12 @@ pub enum Item<'a> {
     /// answers.
     exchange: ExchangeId,
     /// The head itself, read lazily out of the borrowed block.
+    ///
+    /// It also records this item's `exchange` as the exchange it was read in,
+    /// so a view kept past this item, borrowed or copied into an `OwnedHead`,
+    /// still says which exchange read it. That is how
+    /// [`Connection::head_binding`](crate::Connection::head_binding) tells this
+    /// head from a byte-identical one read for another exchange.
     view: HeadView<'a>,
     /// The parsed start line above those fields.
     ///

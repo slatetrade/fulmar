@@ -179,11 +179,19 @@ example below; the seventh is the error path, and it is the second example.
    `transport()` is the authority on what to do with the transport; ask it
    rather than inferring from which error came back. A *server* whose response
    has not started going out is left owing
-   exactly one answer — `is_awaiting_send()` reports it — so read
-   `Error::suggested_status()`, write it with `send_error_response()`, and close
-   the transport. Everything else (a client, or a server whose response is
-   already partly on the wire) closes without answering: a second final response
-   would be read as part of the first.
+   exactly one answer — `is_awaiting_send()` reports it — and the call that
+   writes it depends on which error came back:
+   - after `Error::Protocol`, read `Error::suggested_status()`, write it with
+     `send_error_response()`, and close the transport;
+   - after `Error::Refused`, the connection has not failed, so
+     `send_error_response()` refuses it. Write the answer with
+     `send_response()`, which requires it to state `close` (the `close`
+     connection option, or close-delimited framing). `Error::suggested_status()`
+     still advises the status. Then close the transport.
+
+   Everything else (a client, or a server whose response is already partly on
+   the wire) closes without answering: a second final response would be read as
+   part of the first.
 
    `Item::Switched` is the exception a driver must not get wrong. After it,
    every later `Items::next` answers `Error::InvalidState` and nothing has

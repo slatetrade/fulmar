@@ -121,11 +121,13 @@ pub(crate) const CONNECT: &str = "CONNECT";
 /// request that armed it — FNV-1a, one wrapping pass over borrowed bytes.
 ///
 /// WHAT IT IS FOR, stated sharply, because the guarantee runs in one direction
-/// only. It answers "did this head arm this connection", so that
-/// [`Connection::head_binding`] can refuse a head the caller took from
-/// somewhere else. Against that mistake — an application holding two heads and
-/// pairing the wrong one — the miss probability is 2⁻⁶⁴ per event, which is the
-/// whole of what a driver needs.
+/// only. It answers the content half of "did this head arm this connection",
+/// so that [`Connection::head_binding`] can refuse a head the caller took from
+/// another connection. The exchange the head was read in is the other half, and
+/// it is exact for the heads one connection hands out in turn, byte-identical
+/// ones included. Against the mistake this half is for — an application holding
+/// heads from two connections and pairing the wrong one — the miss probability
+/// is 2⁻⁶⁴ per event, which is the whole of what a driver needs.
 ///
 /// It is NOT a commitment and MUST NOT be read as a security boundary. Head
 /// content is peer-controlled and arbitrary field lines are free padding; FNV-1a
@@ -793,6 +795,11 @@ pub(crate) struct Exchange {
   /// The id every item of this exchange carries. [`Item::Switched`] is not one
   /// of them: RFC 9110 §7.8's switch ends HTTP framing on the CONNECTION rather
   /// than reporting anything about the exchange, which it leaves outstanding.
+  ///
+  /// The head of an [`Item::Head`] records it too, and so does the handshake a
+  /// server's [`into_tunnel`](Connection::into_tunnel) arms: the pair is what
+  /// [`head_binding`](Connection::head_binding) compares, beside
+  /// [`head_digest`](Self::head_digest).
   pub(crate) id: ExchangeId,
   /// The request used HEAD, so item 1 makes its response bodiless "regardless of
   /// the header fields present in the message".
@@ -839,9 +846,10 @@ pub(crate) struct Exchange {
   ///   is recorded true here still went out stating both halves on HTTP/1.1.
   pub(crate) upgrade_offered: bool,
   /// WHICH request that offer came in, as [`head_digest`] of its whole head
-  /// block — the fact a `Tunnel` connection answers
+  /// block — one of the two facts a `Tunnel` connection answers
   /// [`head_binding`](Connection::head_binding) from once
-  /// [`into_tunnel`](Connection::into_tunnel) has carried it across.
+  /// [`into_tunnel`](Connection::into_tunnel) has carried them across, the
+  /// exchange's [`id`](Self::id) being the other.
   ///
   /// NO ABSENT REPRESENTATION, deliberately: every construction site that did
   /// not hash a head writes a dead value. What keeps a dead one from being read

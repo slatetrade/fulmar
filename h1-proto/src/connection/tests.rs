@@ -3,9 +3,10 @@
 //!
 //! Everything here is borrowed slices and small `Copy` values — no `Vec`, no
 //! `format!` — so the whole module runs on the bare `no_std` tier alongside the
-//! heap ones. The one exception is gated to the heap tiers:
-//! `owned_head_binds_like_the_borrowed_view`, whose subject is the heap-only
-//! `OwnedHead`.
+//! heap ones. The two exceptions are gated to the heap tiers because their
+//! subject is the heap-only `OwnedHead`:
+//! `owned_head_binds_like_the_borrowed_view` and
+//! `a_byte_identical_head_from_an_earlier_exchange_does_not_bind`.
 
 use super::{
   outbound::{
@@ -10342,38 +10343,65 @@ Connection: Upgrade\r\nExpect: 100-continue\r\n\r\n";
   /// RFC 9110 §15.2.2's two halves, which `accept` requires in the 101.
   const SWITCH_FIELDS: &[(&str, &[u8])] = &[("Upgrade", b"websocket"), ("Connection", b"Upgrade")];
 
+  /// `bytes` scanned on their own, read by no connection, so the view names no
+  /// exchange.
   fn view(bytes: &[u8]) -> crate::head::HeadView<'_> {
     crate::head::scan_head(bytes).expect("the fixture is a well-formed head")
+  }
+
+  /// Feeds `input` to `general` and pulls every item, as `drain` does, keeping
+  /// the request head the pump handed out. Requires first that the view names
+  /// the exchange its item names.
+  fn read_head<'a>(
+    general: &mut Connection<Server, General>,
+    input: &'a [u8],
+  ) -> crate::head::HeadView<'a> {
+    let mut items = general.handle(input);
+    let Some(Item::Head { exchange, view, .. }) = items.next().unwrap() else {
+      panic!("expected the request head")
+    };
+    assert_eq!(view.exchange(), Some(exchange));
+    while items.next().unwrap().is_some() {}
+    view
   }
 
   /// The identity a caller-supplied head is measured against, on BOTH paths: a
   /// connection answers `Matches` for the head that armed it and `Mismatch` for
   /// any other, whichever way it was armed.
   ///
-  /// The two halves are one test on purpose — the transition and the native
-  /// classification have to agree about the digest as well as about the phase,
-  /// and the fingerprint differentials above prove the agreement while this
-  /// proves what the agreement is FOR.
+  /// The head that armed it is the view the connection handed out, which names
+  /// the exchange that read it. Each half of that identity is refused on its
+  /// own: the armed bytes scanned by no connection name no exchange, and
+  /// another request read as a fresh connection's first exchange names the
+  /// armed exchange's number with other bytes.
+  ///
+  /// The two paths are one test on purpose — the transition and the native
+  /// classification have to agree about the exchange and the digest as well as
+  /// about the phase, and the fingerprint differentials above prove the
+  /// agreement while this proves what the agreement is FOR.
   #[test]
   fn an_armed_connection_matches_only_the_head_that_armed_it() {
     let mut native = Connection::<Server, Tunnel>::new();
-    native
-      .handle_request(UPGRADE)
-      .expect("a conforming upgrade");
+    let Ok(ServerTunnelRequest::Upgrade {
+      head: classified, ..
+    }) = native.handle_request(UPGRADE)
+    else {
+      panic!("a conforming upgrade")
+    };
 
     let mut general = Connection::<Server, General>::new();
-    drain(&mut general, UPGRADE);
+    let pumped = read_head(&mut general, UPGRADE);
     let edged = general.into_tunnel().expect("every gate passes");
 
-    for connection in [&native, &edged] {
+    let other = read_head(&mut Connection::<Server, General>::new(), OTHER_UPGRADE);
+    for (connection, armed) in [(&native, classified), (&edged, pumped)] {
+      assert_eq!(connection.head_binding(&armed), HeadBinding::Matches);
       assert_eq!(
         connection.head_binding(&view(UPGRADE)),
-        HeadBinding::Matches
-      );
-      assert_eq!(
-        connection.head_binding(&view(OTHER_UPGRADE)),
         HeadBinding::Mismatch
       );
+      assert_eq!(other.exchange(), armed.exchange(), "only the bytes differ");
+      assert_eq!(connection.head_binding(&other), HeadBinding::Mismatch);
     }
   }
 
@@ -10399,8 +10427,8 @@ Connection: Upgrade\r\nExpect: 100-continue\r\n\r\n";
   }
 
   /// No handshake, no armed request, nothing for a head to contradict — which is
-  /// what keeps `Connection::new()` usable as the throwaway a caller
-  /// pre-validates a head against before spending the one-way transition.
+  /// what lets a classification run against a fresh `Connection::new()` proceed
+  /// rather than be refused.
   #[test]
   fn a_connection_holding_no_handshake_contradicts_no_head() {
     assert_eq!(
@@ -10425,8 +10453,9 @@ Connection: Upgrade\r\nExpect: 100-continue\r\n\r\n";
   }
 
   /// An owned copy of the head that armed a connection binds exactly as the
-  /// borrowed head does, because the digest is over the block's BYTES and the
-  /// copy's block is the source's, byte for byte.
+  /// borrowed head does, because the digest is over the block's BYTES, the
+  /// copy's block is the source's, byte for byte, and the copy names the
+  /// exchange the source was read in.
   ///
   /// The request is spelled with OWS a re-encoding would not keep — no SP after
   /// one colon, an HTAB and a trailing SP around one value — so it differs from
@@ -10457,13 +10486,65 @@ Connection: Upgrade\r\nExpect: 100-continue\r\n\r\n";
     assert_eq!(edged.head_binding(&borrowed), HeadBinding::Matches);
     assert_eq!(edged.head_binding(&owned.view()), HeadBinding::Matches);
     // A different request, and this request's canonical spelling: neither is
-    // the head that armed the connection.
+    // the head that armed the connection. Each is copied from a fresh
+    // connection's first exchange, the number the armed head was read in, so
+    // the bytes are all that tells them apart.
     for other in [OTHER_UPGRADE, UPGRADE] {
-      assert_eq!(
-        edged.head_binding(&OwnedHead::from(view(other)).view()),
-        HeadBinding::Mismatch
-      );
+      let copy = OwnedHead::from(read_head(&mut Connection::<Server, General>::new(), other));
+      assert_eq!(copy.view().exchange(), owned.view().exchange());
+      assert_eq!(edged.head_binding(&copy.view()), HeadBinding::Mismatch);
     }
+  }
+
+  /// A head from an exchange the connection has already answered does not bind
+  /// it, even when it repeats the armed request byte for byte.
+  ///
+  /// The connection reads upgrade request A through `ExchangeComplete`,
+  /// answers it with a final keep-alive response, re-arms, and reads B: the
+  /// same bytes out of the same buffer, so the two views differ in nothing but
+  /// the exchange each was read in. The connection switches on B, and A's
+  /// head, whose block digests exactly as B's does, is refused.
+  ///
+  /// Borrowed views, on every tier. The heap tiers run the same sequence
+  /// through `OwnedHead` in
+  /// `a_byte_identical_head_from_an_earlier_exchange_does_not_bind`.
+  #[test]
+  fn a_borrowed_head_from_an_earlier_exchange_does_not_bind() {
+    let mut general = Connection::<Server, General>::new();
+    let view_a = read_head(&mut general, UPGRADE);
+    send_bodiless_response(&mut general);
+    let view_b = read_head(&mut general, UPGRADE);
+    assert_eq!(view_a.block(), view_b.block());
+    assert_ne!(view_a.exchange(), view_b.exchange());
+    let edged = general
+      .into_tunnel()
+      .expect("B was read completely and offered a switch");
+
+    assert_eq!(edged.head_binding(&view_a), HeadBinding::Mismatch);
+    assert_eq!(edged.head_binding(&view_b), HeadBinding::Matches);
+  }
+
+  /// The stale offer an embedder can actually build. It keeps A's head as an
+  /// `OwnedHead` while it decides, answers A with a final keep-alive response
+  /// in the meantime, and the connection re-arms and reads B, which repeats A
+  /// byte for byte. The copy of A does not bind the connection that switches
+  /// on B, and B's own head does.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[test]
+  fn a_byte_identical_head_from_an_earlier_exchange_does_not_bind() {
+    use crate::head::OwnedHead;
+
+    let mut general = Connection::<Server, General>::new();
+    let owned_a = OwnedHead::from(read_head(&mut general, UPGRADE));
+    send_bodiless_response(&mut general);
+    let view_b = read_head(&mut general, UPGRADE);
+    assert_eq!(owned_a.view().block(), view_b.block());
+    let edged = general
+      .into_tunnel()
+      .expect("B was read completely and offered a switch");
+
+    assert_eq!(edged.head_binding(&owned_a.view()), HeadBinding::Mismatch);
+    assert_eq!(edged.head_binding(&view_b), HeadBinding::Matches);
   }
 
   // RFC 9110 §15.2 makes a 1xx not the answer, so an interim already sent leaves

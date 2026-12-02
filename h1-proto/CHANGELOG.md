@@ -303,18 +303,44 @@ its own.
 - **Head binding**: `Connection::<Server, Tunnel>::head_binding` answers whether
   a head the caller is holding is the head that armed this connection's
   handshake — the identity no signature can state, since `into_tunnel` CONSUMES
-  the connection a lifetime brand would be tied to while the head outlives it,
-  and the transition resets the exchange counter so `ExchangeId` cannot say it
-  either. `HeadBinding` has three answers rather than two: `Matches`; `Mismatch`
-  for a live handshake this head did not arm, RFC 9110 §9.3.6's CONNECT among
-  them, since it made no §7.8 offer for any head to be; and `NoHandshake` for a
-  connection holding no handshake at all, which is what keeps a throwaway
-  `Connection::new()` usable for validating a head BEFORE spending the one-way
-  transition. `Matches` is FNV-1a digest equality over the whole head block,
-  computed only for a request that offered a switch, so an ordinary request pays
-  nothing for it. It refuses an accidental mispairing and is NOT a security
-  boundary: head content is peer-controlled and a colliding pair is
-  constructible offline.
+  the connection a lifetime brand would be tied to while the head outlives it.
+  The connection keeps two facts about the head that armed it, and `Matches`
+  needs both. WHICH EXCHANGE read it: a head a connection hands out as an
+  exchange's head records that exchange's `ExchangeId`, an `OwnedHead` copies it,
+  and the handshake carries the id of the exchange that armed it across the
+  transition, which resets the connection's own counter. So a connection that
+  answered request A and re-armed on request B is bound to B's head alone, even
+  when B repeats A byte for byte, and a head that no connection read as an
+  exchange's binds nothing. And WHAT IT SAID: ids are per connection and every
+  connection numbers its first exchange 1, so the id alone cannot tell this
+  connection's head from another's, and `Matches` also needs FNV-1a digest
+  equality over the whole head block, computed only for a request that offered a
+  switch, so an ordinary request pays nothing for it. `HeadBinding` has three
+  answers rather than two: `Matches`; `Mismatch` for a live handshake this head
+  did not arm, RFC 9110 §9.3.6's CONNECT among them, since it made no §7.8 offer
+  for any head to be; and `NoHandshake` for a connection holding no handshake at
+  all, which is the answer a freshly built `Connection::new()` gives, and what
+  lets a classification run against one proceed rather than be refused. The
+  exchange is compared exactly and the digest is not, so the check refuses an
+  accidental mispairing and is NOT a security boundary: head content is
+  peer-controlled and a colliding pair is constructible offline. It does not tell
+  a head from a byte-identical head that another connection read in an exchange
+  of the same number. A native `Tunnel` server reads its one request in
+  exchange 1, so a head it handed out binds the tunnel that a `General`
+  connection becomes when its first exchange read the same bytes, and the reverse.
+- **Current head**: `Connection::<Server, General>::head_is_current(&head)`
+  answers whether a head is the head of the exchange the connection holds now,
+  the request it is reading or answering, on every tier. It is true when the head
+  names the current exchange and, when that request recorded an RFC 9110 §7.8
+  upgrade offer, the head's block digests to the digest kept for it. Without an
+  offer no digest was taken, and the exchange alone decides; no switch can follow
+  from that answer, because `into_tunnel` refuses such an exchange with
+  `NO_UPGRADE_OFFERED`. An exchange stops being current when the connection
+  settles it, with its request read whole and its response sent, so its head is
+  not current afterwards, byte-identical successors included. A pure read, about
+  identity alone: whether a switch is possible is the gates of `into_tunnel`. It
+  has the same known limit as `head_binding`, and the same digest caveat. The
+  `no-panic` link proof shims it.
 - **Public enums**: `Item`, `StartLine`, `Event`, `ClientTunnelOutcome` and
   `ServerTunnelRequest` are `#[non_exhaustive]` — they are what this core chooses
   to surface, and that can grow. `Target`, `BodyPlan` and `BodyFraming` are NOT:
@@ -326,7 +352,11 @@ its own.
   back.
 - **Errors**: every protocol violation carries a byte offset
   (`MalformedDetail { at, what }`) and, where a server would answer, a
-  `SuggestedStatus` (400 / 414 / 431 / 501 / 505).
+  `SuggestedStatus` (400 / 414 / 431 / 501 / 505). Which call writes the answer
+  depends on the error kind: a latched `Error::Protocol` is answered with
+  `send_error_response`, an `Error::Refused`, which does not latch, with
+  `send_response` stating `close`, and a rejected tunnel handshake with
+  `reject`.
 
 ### Tiers
 

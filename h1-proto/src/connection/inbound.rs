@@ -406,10 +406,11 @@ fn server_head<'a>(
     expect_unanswered: parsed.directives.expect_continue,
     upgrade_offered,
     // WHICH request offered it, for the connection this exchange may later
-    // transition into: `into_tunnel` carries the digest across, and the upgrade
-    // layer refuses a head that does not match it. Hashed only behind the offer
-    // — an ordinary request pays nothing for a mode transition it will never
-    // take, and a dead value is what `Exchange::head_digest` is written to hold.
+    // transition into: `into_tunnel` carries the digest across beside `id`, and
+    // the upgrade layer refuses a head that does not match both. Hashed only
+    // behind the offer — an ordinary request pays nothing for a mode transition
+    // it will never take, and a dead value is what `Exchange::head_digest` is
+    // written to hold.
     head_digest: if upgrade_offered {
       head_digest(parsed.view.block())
     } else {
@@ -735,7 +736,8 @@ fn switch_or_fault<'a>(
 }
 
 /// Commits a parsed head: counts its bytes, applies its connection directives,
-/// enters its body, and builds the item that carries it.
+/// enters its body, and builds the item that carries it, with the head recorded
+/// as read in `exchange`.
 ///
 /// The single place the head phase advances, so the commit and the yield cannot
 /// drift apart — `consumed`, the receive state, and the returned item all move
@@ -791,7 +793,11 @@ fn commit_head<'a>(
   }
   Item::Head {
     exchange,
-    view: parsed.view,
+    // The view records the exchange as well, so it still says which exchange
+    // read it after the item is gone: kept borrowed, or copied into an
+    // `OwnedHead`. This is the one place a head item is built, so every head
+    // item's view names the exchange the item does.
+    view: parsed.view.with_exchange(exchange),
     line: parsed.line,
     interim: parsed.interim,
   }

@@ -98,6 +98,23 @@ themselves stay, with the same signatures and behaviour: `into_tunnel`,
 is unchanged, because it is taken on an idle connection before the offer is
 written.
 
+## `h1-proto` — the call that answers a refusal depends on the error kind
+
+`Error::suggested_status` and the driver loop in the README told a caller to
+answer a refused body with `send_error_response`. That call answers a connection
+that a protocol violation failed, and on a refused body it answers
+`Error::InvalidState`, because a refusal does not fail the connection.
+
+### Fixed
+
+- **The guidance is split by error kind.** After a latched `Error::Protocol`, a
+  server writes `suggested_status()` with `send_error_response()` and closes. After
+  an `Error::Refused`, which does not latch, `send_error_response()` refuses, and
+  the answer is written with `send_response()`, which requires it to state
+  `close`; `suggested_status()` still advises the status. A rejected tunnel
+  handshake is answered with `reject`. The README's driver loop and
+  `Error::suggested_status`'s documentation say so.
+
 ## `http-semantics` — `HttpDate::from_unix_seconds`, a date from a clock
 
 RFC 9110 §6.6.1 has an origin server with a clock send a `Date` field in its
@@ -5596,18 +5613,20 @@ rather than instead of it.
   A layer that answers RFC 9110 §7.8 upgrades on a connection it did not read the
   request on holds two values per exchange, and nothing in either one's type says
   they belong together: `into_tunnel` CONSUMES the connection a lifetime brand
-  would be tied to while the head outlives it, and `ExchangeId` cannot say it
-  either, since the transition resets the counter. Three answers rather than a
+  would be tied to while the head outlives it. Three answers rather than a
   `bool`, because neither `bool` can be written correctly — `Matches`; `Mismatch`
   for a live handshake this head did not arm, RFC 9110 §9.3.6's CONNECT included,
   which made no §7.8 offer for any head to be; and `NoHandshake` for a connection
-  holding no handshake at all, which is the answer a throwaway
-  `Connection::new()` gives and the reason it stays usable for validating a head
-  BEFORE spending the one-way transition. `Matches` is FNV-1a digest equality
-  over the whole head block, computed only for a request that offered a switch,
-  so an ordinary request pays nothing for it. Against an accidental mispairing
-  the miss probability is 2⁻⁶⁴ per event; it is NOT a security boundary, since
-  head content is peer-controlled and a colliding pair is constructible offline.
+  holding no handshake at all, which is the answer a freshly built
+  `Connection::new()` gives, and what lets a classification run against one
+  proceed rather than be refused. `Matches` needs both facts the connection keeps
+  about the head that armed it: the exchange that read the head, which the
+  transition carries across and which is compared exactly, and FNV-1a digest
+  equality over the whole head block, computed only for a request that offered a
+  switch, so an ordinary request pays nothing for it. Against an accidental
+  mispairing the miss probability of the digest is 2⁻⁶⁴ per event; it is NOT a
+  security boundary, since head content is peer-controlled and a colliding pair is
+  constructible offline.
 - **`HeadView::request_line`**: the RFC 9112 §3 request-line read back out of the
   block the view already borrows, so a consumer that needs the method, the
   request-target or the version reads what the ONE §3 codec in this crate
@@ -5627,11 +5646,12 @@ rather than instead of it.
   the REQUEST stated, which RFC 9112 §6.1 and RFC 9110 §15.2 both turn on and
   which no response can be read for. `upgrade_offered` is §7.8's two-halved offer
   as the receive side decided it, which cannot be re-derived once the head is
-  gone. `head_digest` is WHICH request made that offer, and it is the fact
-  `head_binding` answers from on the far side of the edge. Without the four, a
-  Tunnel handed back across it would owe an interim it cannot know about, would
-  answer under a version it can no longer see, could not tell that a switch was
-  offered at all, and could not tell the request it is holding from any other.
+  gone. `head_digest` is WHICH request made that offer, and with the `id` of the
+  exchange that read it, it is what `head_binding` answers from on the far side
+  of the edge. Without the four, a Tunnel handed back across it would owe an
+  interim it cannot know about, would answer under a version it can no longer
+  see, could not tell that a switch was offered at all, and could not tell the
+  request it is holding from any other.
 
 ## `http1-proto` — cycle 6 (the inbound body gets a ceiling)
 
@@ -5930,10 +5950,11 @@ connection is unchanged; what is added is a second way in.
   `Connection::head_binding` is asked ahead of every §4.2.1 check, and a
   `Mismatch` — a head that armed some OTHER connection, or a connection armed by
   RFC 9110 §9.3.6's CONNECT — is refused with `HeadMismatch`. `NoHandshake`
-  PROCEEDS rather than refusing, which is what keeps the pre-validation recipe
-  above working, and `accept` refuses a 101 on such a connection anyway. Three
-  content checks stand behind the binding, and on the throwaway path, where no
-  identity check runs, the first two are the WHOLE of the protection. Two restore
+  PROCEEDS rather than refusing, so that a classification run against a
+  connection that classified nothing is not refused, and `accept` refuses a 101
+  on such a connection anyway. Three content checks stand behind the binding, and
+  on a connection that holds no handshake, where no identity check runs, the first
+  two are the WHOLE of the protection. Two restore
   §4.2.1 items the native path proves as it reads the head — item 1's HTTP/1.1
   floor, which RFC 9110 §7.8 makes a MUST by making an HTTP/1.0 `Upgrade` field a
   MUST-ignore, and item 4's `Connection` naming `upgrade`. The third is §7.8's
@@ -5964,14 +5985,15 @@ connection is unchanged; what is added is a second way in.
   `Sec-WebSocket-Version` and is answered with a 426, since there is no HTTP
   version to advertise back; `ExpectationMismatch`, the connection owes a
   `100 (Continue)` while the head states no such expectation, so the two describe
-  different requests; `HeadMismatch`, the head is not the one the adopted
-  connection read — either a head that armed some other connection, or a
-  connection armed by RFC 9110 §9.3.6's CONNECT, which made no §7.8 offer for any
-  head to be; `NotARequestHead`, the head begins with no RFC 9112 §3
-  request-line, of which a view of a RESPONSE head is the reachable case, kept
-  distinct from `HeadMismatch` because a status-line head handed to a connection
-  holding nothing raises no binding question at all; and `AlreadyClassified`,
-  below.
+  different requests; `HeadMismatch`, the head is not the head of the
+  request the connection is holding — `classify` raises it for a head that armed
+  some other connection, or for a connection armed by RFC 9110 §9.3.6's CONNECT,
+  which made no §7.8 offer for any head to be, and `UpgradeOffer::accept` raises
+  it for an offer whose head is not its General connection's current exchange's;
+  `NotARequestHead`, the head begins with no RFC 9112 §3 request-line, of which a
+  view of a RESPONSE head is the reachable case, kept distinct from
+  `HeadMismatch` because a status-line head handed to a connection holding
+  nothing raises no binding question at all; and `AlreadyClassified`, below.
 
 ### Changed
 

@@ -10,10 +10,15 @@
 //! connection a fixed array of name/value slices whether or not it ever reads
 //! one, which is the 2 KB-per-connection shape this core exists to avoid.
 //!
+//! A view a connection hands out as an exchange's head also carries the
+//! exchange that read it. No field question reads it: it is the half of a
+//! head's identity that the bytes cannot give, so two byte-identical requests
+//! one connection read in turn are still two heads.
+//!
 //! On the heap tiers, `OwnedHead` keeps one head past the buffer it was scanned
-//! out of: a copy of the block and of what the scan recorded, read back as the
-//! same view. It copies the record rather than scanning the copy, so the wire is
-//! still read once.
+//! out of: a copy of the block, of what the scan recorded and of the exchange
+//! that read it, read back as the same view. It copies the record rather than
+//! scanning the copy, so the wire is still read once.
 
 use super::{
   LineEnd, delimit_line,
@@ -21,6 +26,7 @@ use super::{
   scan::{FieldSpan, KeyFields},
   split_field,
 };
+use crate::event::ExchangeId;
 
 // The anti-table budget, checked at module scope so that every `cargo check` on
 // every tier enforces it — inside a `#[test]` it would only fire under `cargo
@@ -37,6 +43,12 @@ const _: () = assert!(core::mem::size_of::<HeadView<'static>>() <= 128);
 /// surface as `&str` because a validated field name is a `token` (RFC 9110
 /// §5.6.2) and therefore ASCII; values stay `&[u8]`, because `obs-text` (§5.5)
 /// is legal field content and need not be UTF-8.
+///
+/// A view that a connection hands out as an exchange's head also records which
+/// exchange read it. There is no public accessor for that: it is what lets
+/// [`Connection::head_binding`](crate::Connection::head_binding) tell the head
+/// that armed a connection from a byte-identical one that the same connection
+/// read for another exchange.
 #[derive(Debug, Copy, Clone)]
 pub struct HeadView<'a> {
   /// The complete head block: start line, field lines, and the empty line that
@@ -49,10 +61,28 @@ pub struct HeadView<'a> {
   field_count: u16,
   /// What the scan recorded about the fields the core reads back.
   key: KeyFields,
+  /// The exchange this head was read in, when a connection read it as an
+  /// exchange's head.
+  ///
+  /// `Some` on the view an [`Item::Head`](crate::Item::Head) carries, where it
+  /// is that item's own `exchange`, and on the view a
+  /// [`ServerTunnelRequest`](crate::ServerTunnelRequest) carries. `None` on
+  /// every other view: a 101's, a tunnel client's, and one the scanner alone
+  /// produced.
+  ///
+  /// Half of the identity that
+  /// [`Connection::head_binding`](crate::Connection::head_binding) checks, the
+  /// digest of the block being the other half. The bytes say what the request
+  /// was, and this says which exchange read it.
+  exchange: Option<ExchangeId>,
 }
 
 impl<'a> HeadView<'a> {
   /// Wraps a block the scanner has just validated.
+  ///
+  /// No exchange has read it yet. A connection that hands it out as an
+  /// exchange's head records that exchange with
+  /// [`with_exchange`](Self::with_exchange).
   pub(super) const fn new(
     head: &'a [u8],
     start_line_end: u32,
@@ -64,6 +94,7 @@ impl<'a> HeadView<'a> {
       start_line_end,
       field_count,
       key,
+      exchange: None,
     }
   }
 
@@ -132,10 +163,32 @@ impl<'a> HeadView<'a> {
   /// extent, and handing it out would let a consumer re-parse the head with a
   /// grammar of its own instead of reading it back through the accessors above.
   /// What the crate itself needs it for is identity rather than content:
-  /// `connection::head_digest` folds these bytes into the fact a connection
-  /// keeps about WHICH request armed it.
+  /// `connection::head_digest` folds these bytes into one of the two facts a
+  /// connection keeps about WHICH request armed it, the other being the
+  /// exchange the view was read in.
   pub(crate) const fn block(&self) -> &'a [u8] {
     self.head
+  }
+
+  /// The exchange this view was read in, or `None` when no connection read it
+  /// as an exchange's head.
+  pub(crate) const fn exchange(&self) -> Option<ExchangeId> {
+    self.exchange
+  }
+
+  /// This view, recorded as read in `exchange`.
+  ///
+  /// Outside tests the connection is the only caller, at the two places it
+  /// hands a head out as an exchange's: the pump's `commit_head`, with the
+  /// exchange of the [`Item::Head`](crate::Item::Head) it builds, and a server
+  /// tunnel's classification. The view is otherwise unchanged, so every field
+  /// question answers as before.
+  #[must_use]
+  pub(crate) const fn with_exchange(self, exchange: ExchangeId) -> Self {
+    Self {
+      exchange: Some(exchange),
+      ..self
+    }
   }
 
   /// What the scan recorded about the fields whose values the core reads back.
@@ -217,8 +270,8 @@ impl<'a> Iterator for FieldsIter<'a> {
 }
 
 cfg_heap! {
-  /// An owned copy of a validated head: the block, and what the scan recorded
-  /// about it.
+  /// An owned copy of a validated head: the block, what the scan recorded about
+  /// it, and the exchange that read it.
   ///
   /// A [`HeadView`] borrows the input it was scanned out of, so it cannot
   /// outlive the driver's buffer. A caller that has to keep a head longer — a
@@ -232,12 +285,13 @@ cfg_heap! {
   /// validating anything. The block is copied byte for byte, and what the scan
   /// recorded — where the start line ends, how many field lines there are, and
   /// the key fields, whose spans are offsets within the block — travels beside
-  /// it unchanged. So every accessor of the rebuilt view answers what the
-  /// source view answered, and
+  /// it unchanged, as does the exchange the source view was read in. So every
+  /// accessor of the rebuilt view answers what the source view answered, and
   /// [`Connection::head_binding`](crate::Connection::head_binding), which
-  /// digests the block's bytes, answers
-  /// [`Matches`](crate::HeadBinding::Matches) for it wherever it would for the
-  /// borrowed head.
+  /// compares that exchange and digests the block's bytes, answers for it what
+  /// it answers for the borrowed head: [`Matches`](crate::HeadBinding::Matches)
+  /// only for the head that armed the connection, however long the copy was
+  /// kept.
   ///
   /// The only way in is a [`HeadView`], so the block is always one the scanner
   /// accepted. There is no way out: no `AsRef<[u8]>`, no `as_bytes`, no
@@ -272,11 +326,18 @@ cfg_heap! {
     /// within the block rather than pointers into it, so they are as true of
     /// the copy as of the block they were measured on.
     key: KeyFields,
+    /// The exchange the source view was read in, as it recorded it.
+    ///
+    /// Copied rather than dropped because it is half of what
+    /// [`Connection::head_binding`](crate::Connection::head_binding) binds: a
+    /// copy without it would bind nothing, not even on the connection that
+    /// read the source.
+    exchange: Option<ExchangeId>,
   }
 
   impl From<HeadView<'_>> for OwnedHead {
-    /// Copies the view's block, and what its scan recorded, into an owned
-    /// head.
+    /// Copies the view's block, what its scan recorded and the exchange that
+    /// read it into an owned head.
     ///
     /// Allocates the copy: see [`OwnedHead`]'s "Allocation failure" for what a
     /// failed allocation does.
@@ -288,12 +349,14 @@ cfg_heap! {
         start_line_end,
         field_count,
         key,
+        exchange,
       } = view;
       Self {
         block: std::boxed::Box::from(head),
         start_line_end,
         field_count,
         key,
+        exchange,
       }
     }
   }
@@ -305,7 +368,16 @@ cfg_heap! {
     /// It answers every question the source view answered, byte for byte, and
     /// allocates nothing.
     pub fn view(&self) -> HeadView<'_> {
-      HeadView::new(&self.block, self.start_line_end, self.field_count, self.key)
+      // A literal rather than `HeadView::new`, exhaustive for the reason the
+      // destructuring in `From` is: a field added to `HeadView` does not
+      // compile here until the copy hands it back.
+      HeadView {
+        head: &self.block,
+        start_line_end: self.start_line_end,
+        field_count: self.field_count,
+        key: self.key,
+        exchange: self.exchange,
+      }
     }
   }
 
@@ -397,6 +469,7 @@ mod tests {
 mod heap_tests {
   use super::{HeadView, OwnedHead};
   use crate::{
+    event::ExchangeId,
     grammar::Expectations,
     head::{
       request_line::RequestLine,
@@ -450,6 +523,7 @@ mod heap_tests {
     let copy = owned.view();
 
     assert_eq!(copy.block(), source.block());
+    assert_eq!(copy.exchange(), source.exchange(), "exchange");
     assert_eq!(copy.start_line_bytes(), source.start_line_bytes());
     assert_eq!(copy.field_count(), source.field_count());
     match (copy.request_line(), source.request_line()) {
@@ -532,7 +606,9 @@ mod heap_tests {
 
   // An owned head is the view it was copied from, kept: every accessor of
   // `view()` answers what the source answered, at both of the scanner's caps
-  // as well as over the fixtures, and nothing is scanned a second time.
+  // as well as over the fixtures, and nothing is scanned a second time. Each
+  // source is recorded as read in an exchange of its own, as a connection's
+  // pump records the heads it hands out, so the copy has one to carry.
   #[test]
   fn owned_head_answers_as_the_view_did() {
     // Exactly `MAX_HEAD_BYTES`, with two key fields AFTER the padding, so their
@@ -552,12 +628,15 @@ mod heap_tests {
     assert_eq!(scan_head(&at_field_cap).unwrap().field_count(), MAX_HEADERS);
 
     let mut held = [false; 12];
-    for head in FIXTURES
-      .iter()
-      .copied()
-      .chain([at_byte_cap.as_slice(), at_field_cap.as_slice()])
-    {
-      let source = scan_head(head).unwrap();
+    for (number, head) in (1..).zip(
+      FIXTURES
+        .iter()
+        .copied()
+        .chain([at_byte_cap.as_slice(), at_field_cap.as_slice()]),
+    ) {
+      let source = scan_head(head)
+        .unwrap()
+        .with_exchange(ExchangeId::new(number));
       let members = assert_answers_as(source, &OwnedHead::from(source));
       for (seen, now) in held.iter_mut().zip(members) {
         *seen |= now;
