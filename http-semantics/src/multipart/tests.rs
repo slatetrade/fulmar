@@ -224,14 +224,29 @@ fn fold_chunks(boundary: &[u8], max_head: usize, body: &[u8], chunk: usize) -> F
 /// A caller that pulls one event from each cursor and drops the cursor,
 /// then offers what was left unconsumed again, with the next `chunk` bytes of
 /// the body appended. Once `End` has been seen, every suffix it offers must
-/// be consumed whole, with no event. `finish()` is pulled the same way, one
-/// event per cursor.
+/// be consumed whole, with no event. Before each offer it also feeds an empty
+/// input. `finish()` is pulled the same way, one event per cursor.
 fn fold_stopping(boundary: &[u8], max_head: usize, body: &[u8], chunk: usize) -> Fold {
   let mut framer = Framer::new(boundary, max_head).unwrap();
   let mut fold = Fold::new();
   let mut held = Buf::<4096>::new();
   let mut pieces = body.chunks(chunk);
   loop {
+    // An empty input reads nothing: it yields an owed `End` and nothing else,
+    // and consumes nothing.
+    {
+      let mut empty = framer.feed(&[]);
+      if let Some(event) = empty.next() {
+        assert_eq!(
+          event,
+          Ok(Event::End),
+          "an empty feed yields only an owed End"
+        );
+        fold.apply(event);
+        assert_eq!(empty.next(), None, "an empty feed yields nothing after End");
+      }
+      assert_eq!(empty.consumed(), 0, "an empty feed consumes nothing");
+    }
     let ended = fold.end;
     let (yielded, consumed) = {
       let mut events = framer.feed(held.as_slice());
@@ -1120,6 +1135,65 @@ fn an_owed_end_does_not_move_consumed() {
   assert_eq!(events.consumed(), 0);
   assert_eq!(events.next(), None);
   assert_eq!(events.consumed(), 3);
+}
+
+// A cursor dropped right after the `Data` in front of a committed delimiter has
+// read that delimiter already, so an empty feed, which is shorter than what the
+// framer has read at its front, must read nothing and consume nothing.
+#[test]
+fn an_empty_feed_after_a_cursor_dropped_before_a_delimiter_reads_nothing() {
+  let mut framer = Framer::new(b"B", ROOMY).unwrap();
+  {
+    let mut events = framer.feed(TWO_PARTS);
+    assert_eq!(
+      events.next(),
+      Some(Ok(Event::PartStart(PartHead { bytes: b"A: 1\r\n" })))
+    );
+    assert_eq!(events.next(), Some(Ok(Event::Data(b"xy"))));
+    assert_eq!(events.consumed(), 15);
+  }
+  {
+    let mut empty = framer.feed(&[]);
+    assert_eq!(empty.next(), None);
+    assert_eq!(empty.consumed(), 0);
+  }
+  let mut events = framer.feed(&TWO_PARTS[15..]);
+  let expected: [(Event<'_>, usize); 5] = [
+    (Event::PartEnd, 7),
+    (Event::PartStart(PartHead { bytes: b"" }), 9),
+    (Event::Data(b"z"), 10),
+    (Event::PartEnd, 19),
+    (Event::End, 19),
+  ];
+  for (event, consumed) in expected {
+    assert_eq!(events.next(), Some(Ok(event)));
+    assert_eq!(events.consumed(), consumed, "after {event:?}");
+  }
+  assert_eq!(events.next(), None);
+  assert_eq!(events.consumed(), TWO_PARTS.len() - 15);
+}
+
+// Bytes at the end of the preamble that may begin `CRLF --boundary` stay
+// unconsumed, and the caller offers them again with the rest.
+#[test]
+fn a_preamble_ending_in_a_delimiter_prefix_leaves_it_unconsumed() {
+  let mut framer = Framer::new(SEP, ROOMY).unwrap();
+  {
+    let mut events = framer.feed(b"pre\r\n--S");
+    assert_eq!(events.next(), None);
+    assert_eq!(
+      events.consumed(),
+      3,
+      "the 5 bytes of CRLF --S are held back"
+    );
+  }
+  let rest: &[u8] = b"\r\n--SEP\r\n\r\nx\r\n--SEP--\r\n";
+  let mut events = framer.feed(rest);
+  assert_eq!(
+    events.next(),
+    Some(Ok(Event::PartStart(PartHead { bytes: b"" })))
+  );
+  assert_eq!(events.next(), Some(Ok(Event::Data(b"x"))));
 }
 
 // After an error, the cursor's `consumed()` stays where the call that failed
