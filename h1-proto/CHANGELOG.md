@@ -247,6 +247,26 @@ its own.
   rejection is owed" has no success to state (Tunnel's `reject` applies the same
   rule while a rejection is owed). A 3xx is legal — a redirect refuses the
   request as it was put.
+- **`send_body_framing`**: the zero-copy form of `send_body`, on both roles, for a
+  caller that sends the payload itself, by `sendfile`, `writev` or a registered
+  buffer. `Connection::<Role, General>::send_body_framing(n, out)` frames `n`
+  payload octets and counts them as sent, writing only the framing prefix into
+  `out`, and returns a `PayloadFraming` (re-exported at the crate root and from
+  `connection`): the caller puts on the wire `out[..prefix]`, exactly `n`
+  octets, and `suffix`. What `send_body(data, out)` writes is that sequence for
+  `data.len()` octets, under the same plan and with the same refusals in the same
+  order. A counted body and a close-delimited one put nothing around their
+  octets, and a chunked one opens a chunk with its `chunk-size CRLF` line and
+  closes it with a CRLF. Zero octets are framed by nothing on every plan, so the
+  call never writes a zero-size chunk line, which §7.1 spells as the `last-chunk`
+  that ends a body. A prefix that does not fit is `Error::BufferTooSmall` with its
+  exact length as `need`, and a call that fails writes nothing and counts
+  nothing. `n` is a `u64` on every target, and the chunk-size line renders all 64
+  bits. It is the one send call that counts octets the caller has not yet sent: a
+  caller that cannot supply all `n`, such as a `sendfile` that meets the end of
+  its file early, must close the transport and not call `finish_body`, which is
+  documented and not enforced. The `no-panic` link proof shims it once for each
+  role that compiles it.
 - `finish_body` refuses four field names in a trailer section —
   `Content-Length`, `Transfer-Encoding`, `Host`, `Trailer` — per RFC 9110
   §6.5.1's sender MUST NOT. A narrow list on purpose: which other definitions

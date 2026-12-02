@@ -4,17 +4,27 @@
 //! Encode into the CALLER's slice. Every call here takes an `out` and returns
 //! how many of its bytes it wrote, so a message is framed without this core
 //! owning a buffer to frame it in — the same no-alloc contract the receive side
-//! keeps by lending the driver's own bytes back as items. What a heap tier would
-//! add is a queue in front of these calls, not a different encoding path; see
-//! the "Sending" section of the module doc in `crate::connection` for why PR1
-//! ships the slice path on every tier.
+//! keeps by lending the driver's own bytes back as items. The one exception is
+//! [`send_body_framing`](Connection::send_body_framing), for a body the caller
+//! sends itself: it writes the framing prefix alone, so what it returns is a
+//! [`PayloadFraming`] that gives the prefix's length and the suffix, and the
+//! payload never passes through `out`. What a heap tier would add is a queue in
+//! front of these calls, not a different encoding path; see the "Sending"
+//! section of the module doc in `crate::connection` for why PR1 ships the slice
+//! path on every tier.
 //!
 //! NOTHING MOVES UNTIL THE BYTES ARE WRITTEN. Each call validates the state, then
 //! the arguments, then encodes — and only an encode that succeeded advances the
 //! exchange. A short buffer or a refused element therefore leaves the connection
 //! exactly where it was, and the caller retries with a bigger slice or a
 //! corrected message; there is no half-sent head to unsend (RFC 9112 §2.1 makes
-//! a message one thing, and §11.1 is what a partial one becomes).
+//! a message one thing, and §11.1 is what a partial one becomes). The exception
+//! is again `send_body_framing`: it counts the payload octets as sent when it
+//! returns, before the caller has put them on the wire, because this core never
+//! sees them. A call that fails still leaves the connection where it was; what a
+//! successful one cannot know is whether the caller then sent all `n`, which is
+//! why the caller that cannot must close the transport and not call
+//! `finish_body`.
 //!
 //! THE HEAD AND THE BODY MUST STATE THE SAME MESSAGE. A `BodyPlan` says what
 //! this core is about to write; the framing fields in the caller's head are what
@@ -156,6 +166,37 @@ pub const NO_TRAILERS: Option<&'static [(&'static str, &'static [u8])]> = None;
 /// The empty trailer section a `None` stands for, once
 /// [`finish_body`](Connection::finish_body) has decided there is one to write.
 const NO_TRAILER_FIELDS: &[(&str, &[u8])] = &[];
+
+/// The framing around `n` payload octets that the caller sends itself, as
+/// [`send_body_framing`](Connection::send_body_framing) answers it.
+///
+/// The caller puts on the wire, in order: `out[..prefix]`, exactly `n` payload
+/// octets, then `suffix` — `out` and `n` being what it handed that call.
+///
+/// Either part can be empty. On a chunked body the prefix is the
+/// `chunk-size CRLF` line that opens the chunk and the suffix is the CRLF that
+/// closes it (RFC 9112 §7.1). A counted body and a close-delimited one put
+/// nothing around their octets, so both parts are empty there — as they are on
+/// every plan when `n` is zero.
+///
+/// Its fields are public and it is deliberately not `#[non_exhaustive]`, like
+/// [`BodyPlan`]: a payload's framing is the bytes before it and the bytes after
+/// it, so a caller may build one and match it whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadFraming {
+  /// How many bytes at the start of `out` the call wrote: the bytes that go on
+  /// the wire before the payload.
+  pub prefix: usize,
+  /// The bytes that go on the wire after the payload.
+  pub suffix: &'static [u8],
+}
+
+/// The framing of octets that nothing frames: what every plan answers for zero
+/// octets, and what a counted or a close-delimited body answers for any.
+const UNFRAMED: PayloadFraming = PayloadFraming {
+  prefix: 0,
+  suffix: &[],
+};
 
 /// RFC 9112 §6.3 item 1: the one method whose response is bodiless whatever its
 /// head says.
@@ -1138,9 +1179,10 @@ impl Connection<Server, General> {
 // `Role`-bounded, and this is the one place on the send side where the role is
 // a rule rather than a type-state label: a refused body stops a CLIENT's request
 // body and must not stop a SERVER's response body, because the two are writing
-// opposite things (see `REFUSED_RESPONSE_ENDS_THE_REQUEST`). `send_body` and
-// `finish_body` turn on `lifecycle` and `send` for everything else, and the
-// bound reaches them through `body_sendable`, which is the single gate.
+// opposite things (see `REFUSED_RESPONSE_ENDS_THE_REQUEST`). `send_body`,
+// `send_body_framing` and `finish_body` turn on `lifecycle` and `send` for
+// everything else, and the bound reaches them through `body_sendable`, which is
+// the single gate.
 impl<Ro: Role> Connection<Ro, General> {
   /// The lifecycle gate for a BODY write, which differs from [`sendable`] in one
   /// place and for one reason.
@@ -1176,16 +1218,16 @@ impl<Ro: Role> Connection<Ro, General> {
   /// point, by the abandoned-body branch below, and no octet reaches the wire
   /// in either window. What differs is only which reason is quoted.
   ///
-  /// # And it is where both body calls meet the §7.8 phase
+  /// # And it is where every body call meets the §7.8 phase
   ///
   /// A connection that switched protocols has no body to write into: the
-  /// transport is the next protocol's. Both calls consult the phase HERE rather
-  /// than each for itself, which is the same argument this function is built on
-  /// — one gate, two callers, one answer. It has to come first, because a parked
-  /// connection's `send` is not `Sending`: left to the states, the two calls
-  /// would answer `NO_BODY_IN_FLIGHT`, which is true of the message and says
-  /// nothing about the connection. Inert on a SERVER, which has no route to the
-  /// phase in General mode.
+  /// transport is the next protocol's. The body calls consult the phase HERE
+  /// rather than each for itself, which is the same argument this function is
+  /// built on — one gate, one answer, whichever body call asks. It has to come
+  /// first, because a parked connection's `send` is not `Sending`: left to the
+  /// states, the body calls would answer `NO_BODY_IN_FLIGHT`, which is true of
+  /// the message and says nothing about the connection. Inert on a SERVER,
+  /// which has no route to the phase in General mode.
   ///
   /// [`sendable`]: Connection::sendable
   fn body_sendable(&self) -> Result<(), Error> {
@@ -1211,7 +1253,11 @@ impl<Ro: Role> Connection<Ro, General> {
   /// and a close-delimited one (item 8) writes them unframed — nothing in the
   /// stream delimits that body, so there is nothing to add around it. The caller
   /// therefore hands the transport one contiguous slice per call rather than
-  /// having to interleave framing with payload itself.
+  /// having to interleave framing with payload itself. A caller that would
+  /// rather not pay that copy — a file going out by sendfile, or a buffer the
+  /// transport has registered — frames the same body with
+  /// [`send_body_framing`](Self::send_body_framing), which writes only what goes
+  /// around the octets and leaves the octets to the caller.
   ///
   /// A chunk is written whole or not at all: a destination that fits the size
   /// line but not the octets behind it reports the exact `need` and writes
@@ -1256,10 +1302,21 @@ impl<Ro: Role> Connection<Ro, General> {
         (written, SendBody::Counted(left))
       }
       SendBody::Chunked => {
+        // The line states a `u64`, and a `usize` is at most 64 bits on every
+        // target Rust supports, so this cannot fail. Answered rather than
+        // unwrapped, as a codec may not panic on any input, and answered the
+        // way `head::encode` answers a size it cannot represent: a `need` of
+        // `usize::MAX`, which no buffer meets, so nothing is written.
+        let Ok(size) = u64::try_from(data.len()) else {
+          return Err(Error::BufferTooSmall {
+            need: usize::MAX,
+            have: out.len(),
+          });
+        };
         // Sized before anything is written, out of the encoder that writes the
         // line: a second rendering of the same number here is exactly the drift
         // `head::encode`'s two passes exist to prevent.
-        let need = chunk_size_line(data.len())?
+        let need = chunk_size_line(size)?
           .saturating_add(data.len())
           .saturating_add(CHUNK_TERMINATOR.len());
         if need > out.len() {
@@ -1268,7 +1325,7 @@ impl<Ro: Role> Connection<Ro, General> {
             have: out.len(),
           });
         }
-        let at = encode_chunk_header(data.len(), out)?;
+        let at = encode_chunk_header(size, out)?;
         let Some(at) = put(out, at, data).and_then(|at| put(out, at, CHUNK_TERMINATOR)) else {
           // Unreachable: `need` was measured from the same three pieces and
           // checked against `out` above. Answered rather than asserted, since a
@@ -1296,6 +1353,86 @@ impl<Ro: Role> Connection<Ro, General> {
     };
     self.send = SendState::Sending(left);
     Ok(written)
+  }
+
+  /// Frames `n` payload octets that the CALLER sends itself — by sendfile,
+  /// `writev`, or a registered buffer — and counts them as sent. Writes only
+  /// the framing prefix into `out`.
+  ///
+  /// The zero-copy form of [`send_body`](Self::send_body), with the same
+  /// framing: what `send_body(data, out)` writes is exactly `out[..prefix]`,
+  /// then `data`, then `suffix`, from `send_body_framing(data.len(), out)`. A
+  /// counted body (RFC 9112 §6.3 item 6) puts nothing around its octets and
+  /// counts them down, a chunked one (§7.1) opens a chunk with its
+  /// `chunk-size CRLF` line and closes it with a CRLF, and a close-delimited
+  /// one (item 8) puts nothing around them. [`PayloadFraming`] gives the order
+  /// they go on the wire in.
+  ///
+  /// `out` has to hold the prefix and nothing more: the payload never passes
+  /// through it, and no byte of `out` past the prefix is touched. A prefix that
+  /// does not fit is [`Error::BufferTooSmall`] with the prefix's exact length as
+  /// its `need`, and writes nothing.
+  ///
+  /// The refusals are `send_body`'s, in its order: the connection's state
+  /// first, then `n`. Zero octets are framed by nothing on every plan — an
+  /// empty prefix and an empty suffix, exactly as `send_body` answers an empty
+  /// `data` — so this call never writes a zero-size chunk line, which §7.1
+  /// spells as the `last-chunk` that ENDS a body; the one such line comes from
+  /// [`finish_body`](Self::finish_body). Over-sending a counted body is
+  /// [`Error::InvalidState`], since the octets past the count are the next
+  /// message's as far as the peer is concerned (§11.1). A call that fails
+  /// writes nothing and counts nothing, so a short `out` can be retried with a
+  /// longer one.
+  ///
+  /// # The payload is the caller's to send
+  ///
+  /// Before any other output from this connection, the caller sends
+  /// `out[..prefix]`, then exactly `n` octets, then `suffix`. A caller that
+  /// cannot supply all `n` — a sendfile that meets the end of its file early —
+  /// must close the transport and must not call `finish_body`: this core has
+  /// counted those octets as sent and cannot tell that they were not. That is
+  /// documented rather than enforced, as is every other byte the caller moves.
+  pub fn send_body_framing(&mut self, n: u64, out: &mut [u8]) -> Result<PayloadFraming, Error> {
+    self.body_sendable()?;
+    let SendState::Sending(sending) = self.send else {
+      return Err(Error::InvalidState(NO_BODY_IN_FLIGHT));
+    };
+    // Where `send_body` answers an empty `data`, and for the same reason: on a
+    // chunked body the line for zero octets is the `last-chunk`, which would
+    // end the body (§7.1, §11.2).
+    if n == 0 {
+      return Ok(UNFRAMED);
+    }
+
+    let (framing, left) = match sending {
+      // RFC 9112 §6.3 item 6: octets past the count are refused before anything
+      // moves, and the rest are counted down with nothing around them.
+      SendBody::Counted(remaining) => {
+        let Some(left) = remaining.checked_sub(n) else {
+          return Err(Error::InvalidState(OVER_SEND));
+        };
+        (UNFRAMED, SendBody::Counted(left))
+      }
+      // §7.1: the line that opens the chunk is the whole prefix. The encoder
+      // writes it whole, or reports its exact length and writes nothing — so a
+      // short `out` is measured against the line alone, never against the
+      // payload the caller is keeping.
+      SendBody::Chunked => {
+        let prefix = encode_chunk_header(n, out)?;
+        (
+          PayloadFraming {
+            prefix,
+            suffix: CHUNK_TERMINATOR,
+          },
+          SendBody::Chunked,
+        )
+      }
+      // Item 8: nothing in the stream delimits this body, so nothing goes around
+      // its octets and there is no count for them to exceed.
+      SendBody::ToClose => (UNFRAMED, SendBody::ToClose),
+    };
+    self.send = SendState::Sending(left);
+    Ok(framing)
   }
 
   /// Ends the message body, returning the bytes written to `out`.
@@ -1901,7 +2038,7 @@ fn check_framing(plan: BodyPlan, declared: &Declared, request: bool) -> Result<(
 /// kept in step with a writer by hand is the drift `head::encode` is built to
 /// rule out, and this keeps that property while letting a whole chunk be sized
 /// before any part of it is written.
-fn chunk_size_line(size: usize) -> Result<usize, Error> {
+fn chunk_size_line(size: u64) -> Result<usize, Error> {
   match encode_chunk_header(size, &mut []) {
     // A chunk line is never empty, so the sizing pass is always what answers.
     Ok(written) => Ok(written),

@@ -1423,12 +1423,12 @@ fn parked() -> Connection<Client, General> {
 // Every entry point whose signature can carry a refusal names the SWITCH, and
 // none of them can be satisfied by the state the switch left behind.
 //
-// The reason string is what this asserts, not merely `InvalidState`: three of
-// these four calls refused a parked connection already, for reasons that are
+// The reason string is what this asserts, not merely `InvalidState`: four of
+// these five calls refused a parked connection already, for reasons that are
 // true of the message and silent about the connection — `ONE_REQUEST_AT_A_TIME`
-// from the retained exchange, and `NO_BODY_IN_FLIGHT` twice from a send side
-// that is not `Sending`. An assertion on the variant alone would pass with every
-// guard removed.
+// from the retained exchange, and `NO_BODY_IN_FLIGHT` three times from a send
+// side that is not `Sending`. An assertion on the variant alone would pass with
+// every guard removed.
 #[test]
 fn a_parked_connection_refuses_every_call_that_can_refuse() {
   let mut c = parked();
@@ -1438,6 +1438,9 @@ fn a_parked_connection_refuses_every_call_that_can_refuse() {
     matches!(c.open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out), Err(Error::InvalidState(why)) if why == SWITCHED)
   );
   assert!(matches!(c.send_body(b"x", &mut out), Err(Error::InvalidState(why)) if why == SWITCHED));
+  assert!(
+    matches!(c.send_body_framing(1, &mut out), Err(Error::InvalidState(why)) if why == SWITCHED)
+  );
   assert!(
     matches!(c.finish_body(NO_TRAILERS, &mut out), Err(Error::InvalidState(why)) if why == SWITCHED)
   );
@@ -5927,6 +5930,514 @@ fn an_over_send_is_refused_before_the_buffer_is_measured() {
     Err(Error::InvalidState(OVER_SEND))
   );
   assert_eq!(short, [0xAAu8; 2]);
+}
+
+/// The framing of octets nothing frames, which is what every plan answers for
+/// zero octets and what a counted or close-delimited body answers for any.
+/// Spelled out here rather than taken from the code under test.
+const UNFRAMED: PayloadFraming = PayloadFraming {
+  prefix: 0,
+  suffix: b"",
+};
+
+/// One size of `send_body_framing_matches_send_body`, with every byte that
+/// frames it spelled out rather than rendered by the code under test.
+struct FramingRow {
+  /// The payload octets the row sends.
+  len: usize,
+  /// The same number as a `Content-Length` value (RFC 9110 §8.6).
+  length: &'static [u8],
+  /// The `chunk-size CRLF` line a chunked body opens the chunk with.
+  line: &'static [u8],
+  /// What closes that chunk.
+  terminator: &'static [u8],
+}
+
+/// Zero, one, and the two sizes either side of the step from three hex digits
+/// to four: a line measured for one size and written for the other changes
+/// length there, and nowhere else in the table.
+const FRAMING_ROWS: &[FramingRow] = &[
+  FramingRow {
+    len: 0,
+    length: b"0",
+    line: b"",
+    terminator: b"",
+  },
+  FramingRow {
+    len: 1,
+    length: b"1",
+    line: b"1\r\n",
+    terminator: b"\r\n",
+  },
+  FramingRow {
+    len: 4095,
+    length: b"4095",
+    line: b"fff\r\n",
+    terminator: b"\r\n",
+  },
+  FramingRow {
+    len: 4096,
+    length: b"4096",
+    line: b"1000\r\n",
+    terminator: b"\r\n",
+  },
+];
+
+// RFC 9112 §6.3 items 6 and 8, and §7.1: on every plan, what `send_body(data)`
+// writes is the framing call's prefix, then `data`, then its suffix. The two
+// calls are written independently, so each checks the other; the framing is
+// also checked against literal bytes, which a fault both calls shared would
+// still have to match. Each call gets exactly as much `out` as its literal
+// needs — the whole chunk for one, the prefix alone for the other — and both
+// bodies then end on literal bytes, so two equal refusals cannot pass for a
+// balanced body.
+#[test]
+fn send_body_framing_matches_send_body() {
+  let mut payload = [0u8; 4096];
+  for (slot, byte) in payload.iter_mut().zip((0..=u8::MAX).cycle()) {
+    *slot = byte;
+  }
+  for row in FRAMING_ROWS {
+    let data = payload.get(..row.len).unwrap();
+    let n = u64::try_from(row.len).unwrap();
+    let counted: &[(&str, &[u8])] = &[("Content-Length", row.length)];
+    // Each plan, with the framing it puts around `n` octets and the bytes
+    // `finish_body` then ends the body with.
+    for (fields, plan, prefix, suffix, last) in [
+      (
+        counted,
+        BodyPlan::ContentLength(n),
+        b"".as_slice(),
+        b"".as_slice(),
+        b"".as_slice(),
+      ),
+      (
+        TRANSFER_CHUNKED,
+        BodyPlan::Chunked,
+        row.line,
+        row.terminator,
+        b"0\r\n\r\n".as_slice(),
+      ),
+      (
+        NO_FIELDS,
+        BodyPlan::CloseDelimited,
+        b"".as_slice(),
+        b"".as_slice(),
+        b"".as_slice(),
+      ),
+    ] {
+      let mut copying = server_sending(fields, plan);
+      let mut framing = server_sending(fields, plan);
+
+      let mut room_a = [0xAAu8; 4096 + 8];
+      let out_a = room_a
+        .get_mut(..prefix.len() + row.len + suffix.len())
+        .unwrap();
+      let written = copying.send_body(data, out_a).unwrap();
+
+      let mut room_b = [0xAAu8; 6];
+      let out_b = room_b.get_mut(..prefix.len()).unwrap();
+      let answered = framing.send_body_framing(n, out_b).unwrap();
+      assert_eq!(
+        answered,
+        PayloadFraming {
+          prefix: prefix.len(),
+          suffix
+        },
+        "{plan:?}, {n} octets"
+      );
+      let p = answered.prefix;
+      assert_eq!(out_b.get(..p), Some(prefix), "{plan:?}, {n} octets");
+
+      assert_eq!(out_a.get(..p), out_b.get(..p), "{plan:?}, {n} octets");
+      assert_eq!(
+        out_a.get(p..p + row.len),
+        Some(data),
+        "{plan:?}, {n} octets"
+      );
+      assert_eq!(
+        out_a.get(p + row.len..written),
+        Some(suffix),
+        "{plan:?}, {n} octets"
+      );
+      assert_eq!(written, p + row.len + suffix.len(), "{plan:?}, {n} octets");
+      // Both counted the octets alike.
+      assert_eq!(copying.fingerprint(), framing.fingerprint(), "{plan:?}");
+
+      let mut end_a = [0xAAu8; 8];
+      let mut end_b = [0xAAu8; 8];
+      assert_eq!(
+        copying.finish_body(NO_TRAILERS, &mut end_a),
+        Ok(last.len()),
+        "{plan:?}, {n} octets"
+      );
+      assert_eq!(
+        framing.finish_body(NO_TRAILERS, &mut end_b),
+        Ok(last.len()),
+        "{plan:?}, {n} octets"
+      );
+      assert_eq!(end_a.get(..last.len()), Some(last), "{plan:?}, {n} octets");
+      assert_eq!(end_b.get(..last.len()), Some(last), "{plan:?}, {n} octets");
+    }
+  }
+}
+
+// RFC 9112 §7.1 `chunk-size = 1*HEXDIG`: a chunk's size is a `u64` on every
+// target, and its line states all of it. 2³² + 1 is the first size a 32-bit
+// rendering gets wrong and `u64::MAX` the widest line there is. Literal bytes,
+// each into exactly its own length, and no payload: the framing call never
+// needs one.
+#[test]
+fn chunk_size_lines_are_64_bits_wide() {
+  let mut c = server_sending(TRANSFER_CHUNKED, BodyPlan::Chunked);
+  let mut out = [0xAAu8; 11];
+  assert_eq!(
+    c.send_body_framing(0x1_0000_0001, &mut out),
+    Ok(PayloadFraming {
+      prefix: 11,
+      suffix: b"\r\n"
+    })
+  );
+  assert_eq!(out, *b"100000001\r\n");
+
+  let mut c = server_sending(TRANSFER_CHUNKED, BodyPlan::Chunked);
+  let mut out = [0xAAu8; 18];
+  assert_eq!(
+    c.send_body_framing(u64::MAX, &mut out),
+    Ok(PayloadFraming {
+      prefix: 18,
+      suffix: b"\r\n"
+    })
+  );
+  assert_eq!(out, *b"ffffffffffffffff\r\n");
+}
+
+// The framing call writes its prefix and nothing else: `out` past the prefix is
+// not the call's, because the caller's payload goes on the wire by a route of
+// its own. 4096 octets need a six-byte line, and the other 26 bytes stay as
+// they were. A counted body and a close-delimited one put nothing around their
+// octets, so there the call writes nothing at all, however many it counts.
+#[test]
+fn the_framing_call_writes_only_its_prefix() {
+  const CL4096: &[(&str, &[u8])] = &[("Content-Length", b"4096")];
+  let mut c = server_sending(TRANSFER_CHUNKED, BodyPlan::Chunked);
+  let mut out = [0xAAu8; 32];
+  assert_eq!(
+    c.send_body_framing(4096, &mut out),
+    Ok(PayloadFraming {
+      prefix: 6,
+      suffix: b"\r\n"
+    })
+  );
+  assert_eq!(out.get(..6), Some(b"1000\r\n".as_slice()));
+  assert_eq!(out.get(6..), Some([0xAAu8; 26].as_slice()));
+
+  for (fields, plan) in [
+    (CL4096, BodyPlan::ContentLength(4096)),
+    (NO_FIELDS, BodyPlan::CloseDelimited),
+  ] {
+    let mut c = server_sending(fields, plan);
+    let mut out = [0xAAu8; 32];
+    assert_eq!(
+      c.send_body_framing(4096, &mut out),
+      Ok(UNFRAMED),
+      "{plan:?}"
+    );
+    assert_eq!(out, [0xAAu8; 32], "{plan:?}");
+  }
+}
+
+// RFC 9112 §7.1: a size line that does not fit is not written in part. The
+// call is told the line's exact length, writes nothing and moves nothing, so
+// the same call succeeds against a buffer that fits — and the body still ends
+// where `finish_body` ends it. `100000001\r\n` is eleven bytes.
+#[test]
+fn a_framing_call_that_does_not_fit_writes_nothing() {
+  let mut c = server_sending(TRANSFER_CHUNKED, BodyPlan::Chunked);
+  let untouched = server_sending(TRANSFER_CHUNKED, BodyPlan::Chunked);
+  let mut short = [0xAAu8; 10];
+  assert_eq!(
+    c.send_body_framing(0x1_0000_0001, &mut short),
+    Err(Error::BufferTooSmall { need: 11, have: 10 })
+  );
+  assert_eq!(short, [0xAAu8; 10]);
+  assert_eq!(c.fingerprint(), untouched.fingerprint());
+
+  let mut exact = [0xAAu8; 11];
+  assert_eq!(
+    c.send_body_framing(0x1_0000_0001, &mut exact),
+    Ok(PayloadFraming {
+      prefix: 11,
+      suffix: b"\r\n"
+    })
+  );
+  assert_eq!(exact, *b"100000001\r\n");
+  let mut last = [0xAAu8; 5];
+  assert_eq!(c.finish_body(NO_TRAILERS, &mut last), Ok(5));
+  assert_eq!(last, *b"0\r\n\r\n");
+}
+
+/// Writes the head of a chunked request on `c`, so the body that head framed is
+/// in flight.
+fn open_chunked_request(c: &mut Connection<Client, General>) {
+  const CHUNKED_REQUEST: &[(&str, &[u8])] = &[("Host", b"h"), ("Transfer-Encoding", b"chunked")];
+  let mut head = [0u8; 128];
+  c.open_request(
+    "POST",
+    &ORIGIN,
+    CHUNKED_REQUEST,
+    BodyPlan::Chunked,
+    &mut head,
+  )
+  .expect("a chunked request head");
+}
+
+/// A client whose chunked request body is under way when it reads a response
+/// head past its body ceiling, and stops pulling at that head: the refusal is
+/// live in the decoder and not yet resolved — the window
+/// `a_refused_response_stops_the_request_body_before_the_pump_resolves_it`
+/// pins for the copying calls.
+fn client_whose_response_was_refused() -> Connection<Client, General> {
+  let mut c = Connection::<Client, General>::with_limits(
+    Connection::<Client, General>::default_limits().with_max_body_bytes(4),
+  );
+  open_chunked_request(&mut c);
+  {
+    let mut it = c.handle(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+    assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  }
+  c
+}
+
+/// Requires both body calls to refuse a connection `build` makes, with
+/// `InvalidState(reason)`: `send_body` with `data`, and `send_body_framing`
+/// with its length. Each writes into a two-byte sentinel `out` that has to stay
+/// as it was, and each connection has to stay field for field as an untouched
+/// third one built the same way.
+///
+/// The two answers are compared with each other only LAST, beside the named
+/// reason: two answers that were wrong the same way would agree.
+#[track_caller]
+fn both_body_calls_refuse<Ro: Role>(
+  build: impl Fn() -> Connection<Ro, General>,
+  data: &[u8],
+  reason: &'static str,
+) {
+  let n = u64::try_from(data.len()).unwrap();
+  let untouched = build();
+  let mut copying = build();
+  let mut framing = build();
+  let mut out_a = [0xAAu8; 2];
+  let mut out_b = [0xAAu8; 2];
+
+  let copied = copying.send_body(data, &mut out_a);
+  let framed = framing.send_body_framing(n, &mut out_b);
+  assert_eq!(
+    copied,
+    Err(Error::InvalidState(reason)),
+    "send_body, {n} octets"
+  );
+  assert_eq!(
+    framed,
+    Err(Error::InvalidState(reason)),
+    "send_body_framing, {n} octets"
+  );
+  assert_eq!(out_a, [0xAAu8; 2], "send_body wrote, {n} octets");
+  assert_eq!(out_b, [0xAAu8; 2], "send_body_framing wrote, {n} octets");
+  assert_eq!(copying.fingerprint(), untouched.fingerprint(), "{n} octets");
+  assert_eq!(framing.fingerprint(), untouched.fingerprint(), "{n} octets");
+  assert_eq!(copied.err(), framed.err());
+}
+
+// The framing call refuses wherever `send_body` does, with the same named
+// reason, and at zero octets as at one: the connection's state is checked
+// before the zero-octet answer in both. Two bytes of `out` hold no chunk line,
+// so a size check run ahead of the state checks would answer `BufferTooSmall`.
+#[test]
+fn send_body_framing_refuses_with_the_named_reason() {
+  const CL5: &[(&str, &[u8])] = &[("Content-Length", b"5")];
+  let owing = || {
+    let mut c = Connection::<Server, General>::new();
+    feed_request(&mut c, BODILESS);
+    c
+  };
+  let answered_bodiless = || {
+    let mut c = owing();
+    send_bodiless_response(&mut c);
+    c
+  };
+  let finished = || {
+    let mut c = server_sending(TRANSFER_CHUNKED, BodyPlan::Chunked);
+    let mut last = [0u8; 5];
+    assert_eq!(c.finish_body(NO_TRAILERS, &mut last), Ok(5));
+    c
+  };
+  let drained = || {
+    let mut c = server_sending(NO_FIELDS, BodyPlan::CloseDelimited);
+    assert_eq!(c.finish_body(NO_TRAILERS, &mut []), Ok(0));
+    c
+  };
+  for data in [b"".as_slice(), b"x"] {
+    // RFC 9112 §6.3: no head has framed a body yet, the head framed none, or the
+    // body it framed is over on a connection that stays open...
+    both_body_calls_refuse(owing, data, NO_BODY_IN_FLIGHT);
+    both_body_calls_refuse(answered_bodiless, data, NO_BODY_IN_FLIGHT);
+    both_body_calls_refuse(finished, data, NO_BODY_IN_FLIGHT);
+    // ...or over on one its close-delimited body drained (item 8, §9.6).
+    both_body_calls_refuse(drained, data, DRAINED);
+    // A refused response leaves the request body no exchange to complete.
+    both_body_calls_refuse(
+      client_whose_response_was_refused,
+      data,
+      REFUSED_RESPONSE_ENDS_THE_REQUEST,
+    );
+    // RFC 9110 §7.8: after a switch the transport is the next protocol's.
+    both_body_calls_refuse(parked, data, SWITCHED);
+  }
+
+  // RFC 9112 §6.3 item 6: one octet past the count, on a fresh body and on one
+  // whose count is spent.
+  both_body_calls_refuse(
+    || server_sending(CL5, BodyPlan::ContentLength(5)),
+    b"hello!",
+    OVER_SEND,
+  );
+  both_body_calls_refuse(
+    || {
+      let mut c = server_sending(CL5, BodyPlan::ContentLength(5));
+      let mut out = [0u8; 5];
+      assert_eq!(c.send_body(b"hello", &mut out), Ok(5));
+      c
+    },
+    b"x",
+    OVER_SEND,
+  );
+  // And the widest count there is, which no slice can be the twin of.
+  let mut c = server_sending(CL5, BodyPlan::ContentLength(5));
+  let untouched = server_sending(CL5, BodyPlan::ContentLength(5));
+  let mut out = [0xAAu8; 2];
+  assert_eq!(
+    c.send_body_framing(u64::MAX, &mut out),
+    Err(Error::InvalidState(OVER_SEND))
+  );
+  assert_eq!(out, [0xAAu8; 2]);
+  assert_eq!(c.fingerprint(), untouched.fingerprint());
+}
+
+// RFC 9112 §7.1 `last-chunk = 1*("0")`: zero octets are framed by nothing on
+// every plan, exactly as an empty `send_body` is, and move nothing. A zero-size
+// chunk line would END a chunked body, so the call writes none; the one `0`
+// line is `finish_body`'s, after it.
+#[test]
+fn zero_octets_frame_nothing_on_every_plan() {
+  const CL5: &[(&str, &[u8])] = &[("Content-Length", b"5")];
+  for (fields, plan) in [
+    (CL5, BodyPlan::ContentLength(5)),
+    (TRANSFER_CHUNKED, BodyPlan::Chunked),
+    (NO_FIELDS, BodyPlan::CloseDelimited),
+  ] {
+    let mut c = server_sending(fields, plan);
+    let untouched = server_sending(fields, plan);
+    let mut out = [0xAAu8; 8];
+    assert_eq!(c.send_body_framing(0, &mut out), Ok(UNFRAMED), "{plan:?}");
+    assert_eq!(out, [0xAAu8; 8], "{plan:?}");
+    assert_eq!(c.fingerprint(), untouched.fingerprint(), "{plan:?}");
+  }
+
+  let mut c = server_sending(TRANSFER_CHUNKED, BodyPlan::Chunked);
+  assert_eq!(c.send_body_framing(0, &mut []), Ok(UNFRAMED));
+  let mut last = [0xAAu8; 5];
+  assert_eq!(c.finish_body(NO_TRAILERS, &mut last), Ok(5));
+  assert_eq!(last, *b"0\r\n\r\n");
+}
+
+// RFC 9112 §6.3 item 6: the framing call counts a counted body down as
+// `send_body` does, so framing exactly what remains satisfies the count and
+// `finish_body` ends the body, while one octet more is the next message's.
+// It needs no `out` at all: nothing frames a counted body's octets.
+#[test]
+fn the_exact_remaining_count_finishes_a_counted_body() {
+  const CL5: &[(&str, &[u8])] = &[("Content-Length", b"5")];
+  const CL10: &[(&str, &[u8])] = &[("Content-Length", b"10")];
+  const WIDEST: &[(&str, &[u8])] = &[("Content-Length", b"18446744073709551615")];
+  let mut c = server_sending(CL5, BodyPlan::ContentLength(5));
+  assert_eq!(c.send_body_framing(5, &mut []), Ok(UNFRAMED));
+  assert_eq!(c.finish_body(NO_TRAILERS, &mut []), Ok(0));
+
+  // The usual sendfile shape: the start of the body copied, the rest framed.
+  let started = || {
+    let mut c = server_sending(CL10, BodyPlan::ContentLength(10));
+    let mut out = [0u8; 3];
+    assert_eq!(c.send_body(b"abc", &mut out), Ok(3));
+    c
+  };
+  let mut c = started();
+  let untouched = started();
+  let mut out = [0xAAu8; 2];
+  assert_eq!(
+    c.send_body_framing(8, &mut out),
+    Err(Error::InvalidState(OVER_SEND))
+  );
+  assert_eq!(out, [0xAAu8; 2]);
+  assert_eq!(c.fingerprint(), untouched.fingerprint());
+  assert_eq!(c.send_body_framing(7, &mut []), Ok(UNFRAMED));
+  assert_eq!(c.finish_body(NO_TRAILERS, &mut []), Ok(0));
+
+  // The widest count a `Content-Length` can state here, framed in one call.
+  let mut c = server_sending(WIDEST, BodyPlan::ContentLength(u64::MAX));
+  assert_eq!(c.send_body_framing(u64::MAX, &mut []), Ok(UNFRAMED));
+  assert_eq!(c.finish_body(NO_TRAILERS, &mut []), Ok(0));
+}
+
+// RFC 9112 §7.1: a chunked body is any run of chunks, so the chunks this core
+// copies and the ones the caller sends itself interleave on one body. A framing
+// call opens a chunk the caller fills and closes with `suffix`, and the next
+// `send_body` frames the chunk after it.
+#[test]
+fn framing_interleaves_with_send_body_on_one_chunked_body() {
+  let mut c = server_sending(TRANSFER_CHUNKED, BodyPlan::Chunked);
+  let mut wire = [0u8; 64];
+  let mut at = c.send_body(b"abc", &mut wire).unwrap();
+  let framing = c.send_body_framing(5, &mut wire[at..]).unwrap();
+  assert_eq!(
+    framing,
+    PayloadFraming {
+      prefix: 3,
+      suffix: b"\r\n"
+    }
+  );
+  at += framing.prefix;
+  // The caller's own octets, and the suffix behind them.
+  for piece in [b"HELLO".as_slice(), framing.suffix] {
+    wire[at..at + piece.len()].copy_from_slice(piece);
+    at += piece.len();
+  }
+  at += c.send_body(b"de", &mut wire[at..]).unwrap();
+  at += c.finish_body(NO_TRAILERS, &mut wire[at..]).unwrap();
+  assert_eq!(
+    &wire[..at],
+    b"3\r\nabc\r\n5\r\nHELLO\r\n2\r\nde\r\n0\r\n\r\n"
+  );
+}
+
+// The call sits on both roles, as `send_body` does: a client frames the chunks
+// of its request body exactly as a server frames a response's.
+#[test]
+fn a_client_frames_its_request_body_too() {
+  let mut c = Connection::<Client, General>::new();
+  open_chunked_request(&mut c);
+  let mut out = [0xAAu8; 3];
+  assert_eq!(
+    c.send_body_framing(5, &mut out),
+    Ok(PayloadFraming {
+      prefix: 3,
+      suffix: b"\r\n"
+    })
+  );
+  assert_eq!(out, *b"5\r\n");
+  let mut last = [0xAAu8; 5];
+  assert_eq!(c.finish_body(NO_TRAILERS, &mut last), Ok(5));
+  assert_eq!(last, *b"0\r\n\r\n");
 }
 
 // RFC 9112 §9.6: a local close ends keep-alive, and the exchange in flight still

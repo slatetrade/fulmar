@@ -48,7 +48,7 @@ const LAST_CHUNK: &[u8] = b"0\r\n";
 /// (the §11.2 smuggling primitive, self-inflicted). A caller with nothing to
 /// send sends no chunk; the one legitimate `0` line comes from
 /// [`encode_last_chunk_and_trailers`].
-pub(crate) fn encode_chunk_header(size: usize, out: &mut [u8]) -> Result<usize, Error> {
+pub(crate) fn encode_chunk_header(size: u64, out: &mut [u8]) -> Result<usize, Error> {
   if size == 0 {
     return Err(Error::InvalidState(
       "a zero-size chunk header is the last-chunk",
@@ -180,10 +180,17 @@ pub(crate) fn encode_last_chunk_and_trailers<H: Headers + ?Sized>(
   })
 }
 
-/// Hex digits wide enough for any `usize` this platform has: two per byte,
-/// which is 16 on a 64-bit target and 4 on a 16-bit one. Measured rather than
-/// assumed, because this core is built for cores where `usize` is not 64 bits.
-const MAX_SIZE_DIGITS: usize = size_of::<usize>().saturating_mul(2);
+/// Hex digits wide enough for any `u64`: two per byte, which is 16.
+///
+/// A chunk size is a `u64` on every target, whatever width `usize` has there,
+/// because a chunk the caller sends itself is not a slice in this core's memory
+/// and so is not bounded by one. Spelled from the type rather than as a bare 16.
+const MAX_SIZE_DIGITS: usize = size_of::<u64>().saturating_mul(2);
+
+// At module scope, so every `cargo check` evaluates it — the thumbv6m and
+// wasm32 ones included, where a buffer sized from `usize` would hold 8 digits.
+// No test runs on a 32-bit target, so this is what would catch the narrowing.
+const _: () = assert!(MAX_SIZE_DIGITS == 16);
 
 /// A chunk size rendered as RFC 9112 §7.1 `chunk-size = 1*HEXDIG`.
 ///
@@ -201,7 +208,7 @@ struct HexSize {
 
 impl HexSize {
   /// Renders `size`, most significant digit first and with no leading zeros.
-  fn new(size: usize) -> Self {
+  fn new(size: u64) -> Self {
     let mut buffer = [b'0'; MAX_SIZE_DIGITS];
     let mut rest = size;
     let mut start = MAX_SIZE_DIGITS;
@@ -210,14 +217,14 @@ impl HexSize {
       if let Some(slot) = buffer.get_mut(start) {
         *slot = hex_digit(rest);
       }
-      // Four bits is far below `usize::BITS` on every platform Rust supports,
-      // so the shift is always defined; answered rather than unwrapped, as a
-      // codec may not panic on any input.
+      // Four bits is far below `u64::BITS`, so the shift is always defined;
+      // answered rather than unwrapped, as a codec may not panic on any input.
       rest = rest.checked_shr(4).unwrap_or(0);
-      // `MAX_SIZE_DIGITS` nibbles cover the whole of a `usize`, so the second
+      // `MAX_SIZE_DIGITS` nibbles cover the whole of a `u64`, so the second
       // condition cannot be what ends the loop; it is there so that a wrong
       // width would truncate the number rather than run off the front of the
-      // buffer forever.
+      // buffer forever. The assertion beside `MAX_SIZE_DIGITS` keeps the width
+      // right.
       if rest == 0 || start == 0 {
         break;
       }
@@ -241,7 +248,7 @@ impl HexSize {
 /// case is written so that a size has exactly one spelling here. Table-shaped
 /// like the decoder's `hex_value` and total in the same way: every input maps
 /// to a digit, so there is no error path to answer and none to get wrong.
-const fn hex_digit(value: usize) -> u8 {
+const fn hex_digit(value: u64) -> u8 {
   match value & 0xF {
     0 => b'0',
     1 => b'1',
@@ -292,22 +299,22 @@ mod tests {
   fn chunk_sizes_are_lowercase_hex_without_padding() {
     let mut out = [0u8; 32];
     assert_eq!(HexSize::new(0).digits(), b"0");
+    assert_eq!(HexSize::new(u64::MAX).digits(), b"ffffffffffffffff");
     for (size, expected) in [
-      (1usize, b"1\r\n".as_slice()),
+      (1u64, b"1\r\n".as_slice()),
       (0x0A, b"a\r\n"),
       (0x1A, b"1a\r\n"),
       (0xFF, b"ff\r\n"),
       (0x100, b"100\r\n"),
+      // 2³² + 1, the first size a 32-bit rendering gets wrong.
+      (0x1_0000_0001, b"100000001\r\n"),
+      // The widest size there is: sixteen `f` on every target, because the
+      // line renders a `u64` whatever width `usize` has.
+      (u64::MAX, b"ffffffffffffffff\r\n"),
     ] {
       let n = encode_chunk_header(size, &mut out).unwrap();
       assert_eq!(&out[..n], expected, "{size:#x}");
     }
-    // The widest size this platform can express: two hex digits per byte, all
-    // `f`, and the writer's buffer is sized from `usize` rather than assumed.
-    let n = encode_chunk_header(usize::MAX, &mut out).unwrap();
-    let digits = size_of::<usize>() * 2;
-    assert_eq!(&out[..digits], &[b'f'; 16][..digits]);
-    assert_eq!(&out[digits..n], b"\r\n");
   }
 
   // RFC 9112 §7.1 `last-chunk = 1*("0")`: a zero-size chunk header IS that
@@ -388,7 +395,7 @@ mod tests {
   fn an_encoded_chunked_body_decodes_back_to_its_payload() {
     let mut wire = [0u8; 64];
     let mut at = 0usize;
-    at += encode_chunk_header(b"hello".len(), &mut wire[at..]).unwrap();
+    at += encode_chunk_header(5, &mut wire[at..]).unwrap();
     wire[at..at + 5].copy_from_slice(b"hello");
     at += 5;
     wire[at..at + CHUNK_TERMINATOR.len()].copy_from_slice(CHUNK_TERMINATOR);

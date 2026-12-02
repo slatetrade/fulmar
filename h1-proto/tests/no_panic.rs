@@ -27,6 +27,13 @@
 //! read its request outside the shim, because reading one is the receive FSM,
 //! which is a smoke below.
 //!
+//! And so is `send_body_framing`, through two shims, one for each role that
+//! compiles it. `shim_send_body_framing_server` covers the body gate, the three
+//! plans' arms, the chunk-size line a chunked body opens a chunk with, and the
+//! commit. `shim_send_body_framing_client` covers the same call on the role
+//! whose body gate has a branch for a request body whose response was refused.
+//! Both answer the call's own result, so no arm can be dropped as dead.
+//!
 //! Two public calls are ABSENT, deliberately: `OwnedHead::from` and
 //! `OwnedHead::clone`. Each allocates a copy of the block, and a failed
 //! allocation runs the global allocation-error handler: it aborts on `std`, and
@@ -138,7 +145,7 @@ use h1_proto::{
     charge, encode_request_head, find_head_end, head_digest, headroom, overruns, parse_chunk_size,
     parse_request_line, parse_status_line, scan_head, widen,
   },
-  MAX_HEAD_BYTES, OwnedHead, Target,
+  BodyPlan, Error, MAX_HEAD_BYTES, OwnedHead, PayloadFraming, Target,
 };
 
 // ── head-terminator scan ──────────────────────────────────────────────────────
@@ -387,6 +394,120 @@ fn into_tunnel_with_is_panic_free() {
   );
   let idle = h1_proto::Connection::<h1_proto::Server, h1_proto::General>::new();
   assert_eq!(shim_into_tunnel_with(black_box(idle), black_box(true)), 1);
+}
+
+// ── the zero-copy body framing ────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `Connection<Server, General>::send_body_framing`: the body
+  /// gate, the three plans' arms, the chunk-size line a chunked body opens a
+  /// chunk with, and the commit.
+  ///
+  /// Answers the call's own result, which tells a framing apart from every
+  /// error, so no arm can be dropped as dead.
+  fn shim_send_body_framing_server(
+    connection: &mut h1_proto::Connection<h1_proto::Server, h1_proto::General>,
+    n: u64,
+    out: &mut [u8],
+  ) -> Result<PayloadFraming, Error> {
+    connection.send_body_framing(n, out)
+  }
+}
+
+no_panic_shim! {
+  /// The same call on the CLIENT role, the one that compiles the body gate's
+  /// branch for a request body whose response was refused.
+  fn shim_send_body_framing_client(
+    connection: &mut h1_proto::Connection<h1_proto::Client, h1_proto::General>,
+    n: u64,
+    out: &mut [u8],
+  ) -> Result<PayloadFraming, Error> {
+    connection.send_body_framing(n, out)
+  }
+}
+
+/// What a chunked message announces (RFC 9112 §6.1).
+const CHUNKED: &[(&str, &[u8])] = &[("Transfer-Encoding", b"chunked")];
+
+/// A server with a chunked response body in flight, which is where
+/// `send_body_framing` is called. Built outside the shim, for the reason
+/// `server_after` gives.
+fn server_sending_chunks() -> h1_proto::Connection<h1_proto::Server, h1_proto::General> {
+  let mut connection = server_after(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+  let mut head = [0u8; 64];
+  connection
+    .send_response(200, b"OK", CHUNKED, BodyPlan::Chunked, &mut head)
+    .expect("a chunked response head");
+  connection
+}
+
+/// A client with a chunked request body in flight, built the same way.
+fn client_sending_chunks() -> h1_proto::Connection<h1_proto::Client, h1_proto::General> {
+  const REQUEST: &[(&str, &[u8])] = &[("Host", b"h"), ("Transfer-Encoding", b"chunked")];
+  const ORIGIN: Target<'static> = Target::Origin {
+    path_and_query: "/",
+  };
+  let mut connection = h1_proto::Connection::<h1_proto::Client, h1_proto::General>::new();
+  let mut head = [0u8; 128];
+  connection
+    .open_request("POST", &ORIGIN, REQUEST, BodyPlan::Chunked, &mut head)
+    .expect("a chunked request head");
+  connection
+}
+
+#[test]
+fn send_body_framing_is_panic_free() {
+  const NOTHING: PayloadFraming = PayloadFraming {
+    prefix: 0,
+    suffix: b"",
+  };
+  let mut server = server_sending_chunks();
+  let mut client = client_sending_chunks();
+  // Two bytes hold no chunk line, and eighteen hold the widest, `u64::MAX`'s.
+  let mut short = [0u8; 2];
+  let mut room = [0u8; 18];
+  // Each `n` against both: zero octets frame nothing, and otherwise the line
+  // either fits or is refused with its exact length.
+  for (n, in_short, in_room) in [
+    (0, Ok(NOTHING), Ok(NOTHING)),
+    (
+      1,
+      Err(Error::BufferTooSmall { need: 3, have: 2 }),
+      Ok(PayloadFraming {
+        prefix: 3,
+        suffix: b"\r\n",
+      }),
+    ),
+    (
+      u64::MAX,
+      Err(Error::BufferTooSmall { need: 18, have: 2 }),
+      Ok(PayloadFraming {
+        prefix: 18,
+        suffix: b"\r\n",
+      }),
+    ),
+  ] {
+    assert_eq!(
+      shim_send_body_framing_server(black_box(&mut server), black_box(n), black_box(&mut short)),
+      in_short,
+      "server, {n:#x}"
+    );
+    assert_eq!(
+      shim_send_body_framing_server(black_box(&mut server), black_box(n), black_box(&mut room)),
+      in_room,
+      "server, {n:#x}"
+    );
+    assert_eq!(
+      shim_send_body_framing_client(black_box(&mut client), black_box(n), black_box(&mut short)),
+      in_short,
+      "client, {n:#x}"
+    );
+    assert_eq!(
+      shim_send_body_framing_client(black_box(&mut client), black_box(n), black_box(&mut room)),
+      in_room,
+      "client, {n:#x}"
+    );
+  }
 }
 
 // ── the inbound body budget's four leaves ─────────────────────────────────────

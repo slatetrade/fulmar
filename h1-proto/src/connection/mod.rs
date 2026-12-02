@@ -57,6 +57,12 @@
 //! `connection::outbound`; [`BodyPlan`] is what tells them how the body that
 //! follows a head is framed.
 //!
+//! One call reports something else:
+//! [`send_body_framing`](Connection::send_body_framing) is for a body the
+//! caller sends itself, by sendfile or from a registered buffer. It writes the
+//! framing prefix into the slice and no payload, and returns the
+//! [`PayloadFraming`] that says what goes before and after the octets.
+//!
 //! There is NO transmit queue in this crate, on any tier. An HTTP/3-style
 //! `poll_transmit` would need owned per-message storage, which is the one thing
 //! a heap tier could add here — and it would add it in front of exactly these
@@ -91,7 +97,7 @@ use crate::{
   head::Version,
 };
 
-pub use outbound::{BodyPlan, NO_TRAILERS};
+pub use outbound::{BodyPlan, NO_TRAILERS, PayloadFraming};
 use tunnel::TunnelPhase;
 pub use tunnel::{ClientTunnelOutcome, HeadBinding, ServerTunnelRequest, TunnelWithRefused};
 
@@ -2309,7 +2315,7 @@ pub(crate) fn latch(
 /// | `max_body_bytes`, `max_chunk_framing_bytes` | **no** — constants | written once at construction and never a function of any message |
 /// | `send_interim` (General) | **yes** | RFC 9110 §10.1.1 makes a `100` an invitation to send content this end has refused, and a refused exchange owes one final answer and nothing else |
 /// | `send_response` | **yes**, inside `check_response_framing` | the answer must state `close` (RFC 9112 §9.3), and this is the call that SPENDS it |
-/// | `send_body`, `finish_body` | **yes, on a CLIENT only**, through `body_sendable` | a client's outbound body is the REQUEST, and a refused response leaves it no exchange to complete; a server's outbound body IS the answer and must finish |
+/// | `send_body`, `send_body_framing`, `finish_body` | **yes, on a CLIENT only**, through `body_sendable` | a client's outbound body is the REQUEST, and a refused response leaves it no exchange to complete; a server's outbound body IS the answer and must finish |
 /// | `send_error_response` | **no** — vacuous | requires `Lifecycle::Failed` with `SendState::ErrorOwed`, and a refusal never calls [`latch`], so `Failed` is unreachable from it |
 /// | `open_request` (client) | **no** — subsumed | refused in BOTH windows by `ONE_REQUEST_AT_A_TIME`, since a refused body means an exchange is outstanding and the receive side is not idle; and by `sendable()` once the refusal has drained the connection |
 /// | Tunnel `open_upgrade`, `open_connect`, `send_interim`, `accept`, `reject` | **no** — unreachable | reaching any of them needs `into_tunnel` or a server's `into_tunnel_with`, which run the same gates, refused in window one by `REQUEST_INCOMPLETE` (a server's receive side sits in `Body`, not `AwaitingRearm`) or `EXCHANGE_IN_FLIGHT` (a client's exchange is outstanding), and in window two by `take_over`'s `Lifecycle::Open` gate and its queued-`Event` gate |

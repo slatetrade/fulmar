@@ -1,5 +1,48 @@
 # UNRELEASED
 
+## `h1-proto` — `send_body_framing`, a body the driver sends itself
+
+`send_body` copies every payload byte into the caller's slice, so a driver that
+wants to send a response's payload by `sendfile`, `writev` or a registered
+`io_uring` buffer could not use it, and could not borrow the core's framing and
+counting without its copy either.
+
+### Added
+
+- **`Connection::<Role, General>::send_body_framing(n, out)`**, on every tier and
+  both roles: frames `n` payload octets that the CALLER sends itself and counts
+  them as sent, writing only the framing prefix into `out`. It returns a
+  **`PayloadFraming`**, re-exported at the crate root and from `connection`, and
+  the caller puts on the wire, in order, `out[..prefix]`, exactly `n` octets, and
+  `suffix`.
+  - **The same framing as `send_body`.** What `send_body(data, out)` writes is
+    `out[..prefix]`, then `data`, then `suffix`, from
+    `send_body_framing(data.len(), out)`. A counted body and a close-delimited
+    one put nothing around their octets, and a chunked one opens a chunk with its
+    `chunk-size CRLF` line and closes it with a CRLF.
+  - **The same refusals, in the same order**: the connection's state, then `n`.
+    Over-sending a counted body is `Error::InvalidState`, a prefix that does not
+    fit is `Error::BufferTooSmall` with its exact length as `need`, and a call
+    that fails writes nothing and counts nothing. Zero octets are framed by
+    nothing on every plan, so this call never writes a zero-size chunk line, which
+    RFC 9112 §7.1 spells as the `last-chunk` that ends a body.
+  - **`n` is a `u64` on every target**, and the chunk-size line renders all 64
+    bits, whatever width `usize` has.
+  - **The payload is the caller's to send.** A caller that cannot supply all `n`
+    octets, such as a `sendfile` that meets the end of its file early, must close
+    the transport and must not call `finish_body`, because this core has counted
+    them. That is documented, not enforced, like every other byte the caller
+    moves. It is the one send call that returns a `PayloadFraming` and not a
+    count of the bytes of `out` it wrote, and the one that counts octets the
+    caller has not yet sent.
+- **The `no-panic` link proof** shims it once for each role that compiles it.
+
+### Not taken
+
+- **The inbound twin.** A splice hook for a raw `Content-Length` upload would need
+  the core to count octets it never saw. Nothing precludes it, and it cannot apply
+  to multipart, whose every byte has to be scanned for the delimiter.
+
 ## `websocket-proto` — `UpgradeOffer`, a one-call upgrade that stays reversible until the 101 is written
 
 A server that answers ordinary HTTP and WebSocket upgrades on one port reads the
