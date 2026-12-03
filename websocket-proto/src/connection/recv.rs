@@ -2952,15 +2952,15 @@ mod tests {
     #[cfg(miri)]
     const BOMB_BYTES: usize = 16 * 1024;
 
-    // MEASURED on CI at 1934.5 s inside the interpreter, against
-    // `xtask miri-test`'s 3600 s per-test and 4000 s per-crate budgets — this
-    // test and the one below it were 3859.8 s of the crate's 3956.6 s and the
-    // wrapper killed the run. What it asserts is that observation inflates
-    // NOTHING: the output buffer's capacity and `inflated_ever` are unmoved
-    // across a bomb. Miri cannot make an allocation bound wrong — it runs the
-    // same `Vec` growth the same way, only slower — and the bound is the
-    // whole subject, so shrinking the bomb would delete what is being
-    // measured rather than make it cheaper to measure.
+    // MEASURED on CI at 1934.5 s inside the interpreter, against the 3600 s
+    // per-test and 4000 s per-crate budgets `xtask miri-test` held then (2400 s
+    // and 3200 s now) — this test and the one below it were 3859.8 s of the
+    // crate's 3956.6 s and the wrapper killed the run. What it asserts is that
+    // observation inflates NOTHING: the output buffer's capacity and
+    // `inflated_ever` are unmoved across a bomb. Miri cannot make an allocation
+    // bound wrong — it runs the same `Vec` growth the same way, only slower —
+    // and the bound is the whole subject, so shrinking the bomb would delete
+    // what is being measured rather than make it cheaper to measure.
     #[test]
     #[cfg_attr(
       miri,

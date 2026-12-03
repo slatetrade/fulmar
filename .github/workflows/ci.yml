@@ -77,6 +77,11 @@ jobs:
       - run: cargo clippy -p http-semantics --no-default-features -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features no-atomic -- -D warnings
+      # formdata-proto forwards the same three tiers to http-semantics, and
+      # carries the same lint wall.
+      - run: cargo clippy -p formdata-proto --no-default-features -- -D warnings
+      - run: cargo clippy -p formdata-proto --no-default-features --features alloc -- -D warnings
+      - run: cargo clippy -p formdata-proto --no-default-features --features no-atomic -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features alloc -- -D warnings
       # h1-proto carries websocket-proto's `no-atomic` tier (h3-proto has
@@ -116,6 +121,8 @@ jobs:
       - run: cargo hack test -p websocket-proto --each-feature
       - run: cargo hack build -p http-semantics --each-feature
       - run: cargo hack test -p http-semantics --each-feature
+      - run: cargo hack build -p formdata-proto --each-feature
+      - run: cargo hack test -p formdata-proto --each-feature
       - run: cargo hack build -p h1-proto --each-feature
       - run: cargo hack test -p h1-proto --each-feature
       - run: cargo hack build -p h2-proto --each-feature
@@ -157,6 +164,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p websocket-proto --all-features
       - run: cargo test -p http-semantics --all-features
+      - run: cargo test -p formdata-proto --all-features
       - run: cargo test -p h1-proto --all-features
       - run: cargo test -p h2-proto --all-features
       - run: cargo test -p h3-proto --all-features
@@ -261,7 +269,7 @@ jobs:
         # docs.github.com/actions/writing-workflows/workflow-syntax-for-github-actions
         # give the per-OS defaults (`bash` on Linux/macOS, `pwsh` on Windows).
         #
-        # Only this step is changed. The other twelve steps of this job are
+        # Only this step is changed. The other `run:` steps of this job are
         # bare `cargo test -p <crate>` lines with no shell syntax at all, so
         # they run identically under either shell, and every other bash-syntax
         # `run:` block in this file (`fuzz-smoke`, `no-panic`) is in an
@@ -336,6 +344,14 @@ jobs:
       # Bare tier on the host (x86_64), the same reason as h1-proto below: a
       # cross-compiled target cannot execute tests in CI without QEMU.
       - run: cargo test -p http-semantics --no-default-features
+      # formdata-proto bare tier: no std, no alloc, on the same targets and for
+      # the same reasons as http-semantics, the crate its framer comes from.
+      - run: cargo check -p formdata-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p formdata-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p formdata-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p formdata-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p formdata-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo test -p formdata-proto --no-default-features
       # h1-proto bare tier: no std, no alloc — the start-line codecs, the head
       # scanner, the body/chunked decoders and the Connection state machine must
       # compile without an allocator. The `const _: () = assert!(…)` size bounds
@@ -372,9 +388,9 @@ jobs:
       - run: cargo test -p h3-proto --no-default-features --test tiers
       # Umbrella crate no_std core re-exports: bare (no alloc), alloc on wasm32,
       # and no-atomic on Cortex-M0+ (no native atomic CAS).
-      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,websocket,trace --target thumbv7em-none-eabihf
-      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,websocket,trace,alloc --target wasm32-unknown-unknown
-      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,websocket,trace,no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,websocket,trace --target thumbv7em-none-eabihf
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,websocket,trace,alloc --target wasm32-unknown-unknown
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,websocket,trace,no-atomic --target thumbv6m-none-eabi
 
   # Pure crates only: the driver crates do real socket IO, which miri cannot
   # interpret (and their unsafe surface is empty regardless).
@@ -410,6 +426,9 @@ jobs:
       - run: cargo run -p xtask -- miri-test http-semantics
       - run: cargo run -p xtask -- miri-test h1-proto
       - run: cargo run -p xtask -- miri-test h3-proto
+      # formdata-proto runs LAST, so that a budget kill on it cannot leave an
+      # older crate unrun.
+      - run: cargo run -p xtask -- miri-test formdata-proto
 
   # h1-proto is deliberately absent from this job: it ships no `fuzz/`
   # directory, so there is no `cargo fuzz list` to iterate and adding an empty

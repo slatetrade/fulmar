@@ -1,0 +1,38 @@
+[package]
+name = "formdata-proto"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sans-I/O multipart/form-data reader (RFC 7578): an incremental event stream over a heap-free multipart framer, under caller-set limits. no_std, no_alloc capable, panic-free."
+repository.workspace = true
+keywords = ["multipart", "form-data", "rfc7578", "no-std", "sans-io"]
+categories = ["network-programming", "no-std", "embedded", "web-programming"]
+
+[features]
+default = ["std"]
+# `http-semantics` is a required dependency, so each tier reaches it in the
+# plain form. The weak `?/` form is for optional dependencies.
+std = ["http-semantics/std", "thiserror/default"]
+alloc = ["http-semantics/alloc"]
+no-atomic = ["http-semantics/no-atomic"]
+# Internal: the switch the link-time `#[no_panic]` shims in `tests/no_panic.rs`
+# are built under. Implies `std`.
+test-no-panic = ["std"]
+# Internal, and MUST-FAIL by design: adds one `#[no_panic]` shim whose body
+# contains a reachable panic, so building `tests/no_panic.rs` in RELEASE has to
+# fail to LINK. It is the check that the link proof is not vacuous. In debug the
+# guard is off, so `cargo hack --each-feature` and miri build it like any other
+# test.
+test-no-panic-lie = ["test-no-panic"]
+
+[dependencies]
+http-semantics.workspace = true
+thiserror.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

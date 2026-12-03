@@ -14,7 +14,7 @@
 //! **No one crate's tests** may spend more than [`CRATE_BUDGET`] seconds in
 //! total. The first rule cannot see the harm the job actually dies of: a job
 //! has a wall-clock limit and a job dies of the SUM, so five hundred tests of
-//! forty seconds each is 20000 s with no single test within an hour of its own
+//! forty seconds each is 20000 s with no single test anywhere near its own
 //! ceiling and the job dead anyway. The two rules catch disjoint shapes — one
 //! test that ran away, and a crate that grew — and neither implies the other.
 //! [`CRATE_BUDGET`] carries what the number is and how the job's own limit
@@ -49,10 +49,10 @@
 //!
 //! A new brute force looks like every other test in review, passes every other
 //! gate, and its only symptom is a job that takes longer — until the day it
-//! takes six hours. Three tests in `http-semantics` carry the exemption today
-//! and **all three were added after the fact**, each after somebody noticed a
-//! slow job. That is a defect class this workspace closes with a gate rather
-//! than with vigilance.
+//! takes six hours. Three tests in `http-semantics` carried the exemption when
+//! this gate was written, and **all three were added after the fact**, each
+//! after somebody noticed a slow job. That is a defect class this workspace
+//! closes with a gate rather than with vigilance.
 //!
 //! # What the number is, and how it was arrived at
 //!
@@ -126,7 +126,7 @@
 //! `XTASK_MIRI_CRATE_BUDGET=<seconds>` tightens [`CRATE_BUDGET`], each for one
 //! run, and a value looser than the ceiling it tightens is refused rather than
 //! clamped ([`tighten`]). They exist because a check whose failure nobody has
-//! watched is not a check, and these two are an hour and sixty-six minutes
+//! watched is not a check, and these two are forty and fifty-three minutes
 //! away by construction — nobody was ever going to wait for them, so nobody
 //! would ever have found out whether the kill reached the interpreter. With
 //! the knobs it is seconds:
@@ -154,7 +154,7 @@
 //!
 //! `h3-proto`'s 420 tests total 83.3 s and its slowest is 8.7 s, so at a
 //! 20 s crate ceiling the run is stopped partway through with every test that
-//! ran well under the 3600 s per-test budget — which is the whole point: the
+//! ran well under the 2400 s per-test budget — which is the whole point: the
 //! first rule sees nothing here and the second one stops the run.
 //!
 //! Refusing the loose direction is what keeps it from being a way to turn the
@@ -228,27 +228,50 @@ type Error = Box<dyn std::error::Error>;
 /// Re-measure with the command above before moving this number; the slowest
 /// non-exempt test is what decides how low it can go.
 ///
-/// # Why an hour
+/// # What the runner measured
 ///
-/// The floor is 1028.1 s and this is 3600 s, which is 3.5 times it. It is also
-/// one SIXTH of the six-hour limit on the job this protects, and both halves
-/// of that are the argument:
+/// The `miri` job's own log at `da42ebf` is the same census taken on the
+/// machine the gate runs on, one run of it:
+///
+/// ```text
+/// http-semantics  — 581 tests, 1651.2s in total
+/// websocket-proto — 372 tests, 1591.7s in total
+/// h1-proto        — 535 tests,  885.4s in total
+/// h3-proto        — 420 tests,   77.9s in total
+/// ```
+///
+/// Its slowest test took 871.9 s, which this budget is 2.75 times. Every crate
+/// sits under [`CRATE_BUDGET`] and every test under this budget. It is one run,
+/// and a runner's variance is about a third, so these are one run's numbers and
+/// not bounds.
+///
+/// # Why forty minutes
+///
+/// The floor is 1028.1 s and this is 2400 s, which is 2.33 times it. It is also
+/// one NINTH of the six-hour limit on the job this protects (21600 / 9), and
+/// 800 s under [`CRATE_BUDGET`], and all three are the argument:
 ///
 /// - **Above the floor by enough that the runner cannot move it.** The
-///   measurement is not on the machine the gate runs on: CI is a shared
-///   GitHub `ubuntu-latest` x86_64 runner. The one calibration available says
-///   the two are close — `h3-proto` is 83 s here and was reported at
-///   2.6 min there — but "close" measured once is not a budget, and a gate
-///   that fails on which runner it drew is a gate that gets switched off.
+///   laptop's floor is not the machine the gate runs on: CI is a shared GitHub
+///   `ubuntu-latest` x86_64 runner. The calibrations available say the two are
+///   close — `h3-proto` is 83 s here, was reported at 2.6 min there, and
+///   measured 77.9 s in the run above, whose slowest test is 871.9 s against
+///   this floor's 1028.1 s — but "close" measured a few times is not a budget,
+///   and a gate that fails on which runner it drew is a gate that gets switched
+///   off.
 /// - **Below the harm by enough to matter.** The step this was opened over
-///   took 3 h 10 m; one test can now take at most one hour, so it can no
+///   took 3 h 10 m; one test can now take at most forty minutes, so it can no
 ///   longer take the crates queued behind it down with it.
+/// - **Below the crate ceiling by enough that the two budgets still catch
+///   disjoint shapes.** A test over this budget is not by itself a crate over
+///   [`CRATE_BUDGET`], because the 800 s between them is room for the rest of
+///   the crate.
 ///
 /// What that costs is stated rather than left to be discovered: a test at
-/// 50 minutes passes. This catches the class that turns a step from minutes
+/// 35 minutes passes. This catches the class that turns a step from minutes
 /// into hours, and the census printed by [`run`] every time is what makes a
 /// test on its way there visible before it gets there.
-const BUDGET: f64 = 3600.0;
+const BUDGET: f64 = 2400.0;
 
 /// The environment variable that tightens [`BUDGET`] for one run — see
 /// [`tighten`] and the module doc's "Seeing it fail".
@@ -260,47 +283,43 @@ const BUDGET_ENV: &str = "XTASK_MIRI_BUDGET";
 /// # Why a second budget at all
 ///
 /// [`BUDGET`] cannot see the harm. What kills the job is the TOTAL, and a
-/// per-test ceiling of an hour is blind to five hundred tests of forty seconds
-/// each — 20000 s, no single test anywhere near its own limit, and the job
-/// dead. The two budgets catch disjoint shapes: one test that ran away, and a
-/// crate that grew.
+/// per-test ceiling of forty minutes is blind to five hundred tests of forty
+/// seconds each — 20000 s, no single test anywhere near its own limit, and the
+/// job dead. The two budgets catch disjoint shapes: one test that ran away, and
+/// a crate that grew.
 ///
-/// # Where 4000 comes from
+/// # Where 3200 comes from
 ///
 /// The same way [`BUDGET`] comes from its floor: the harm, divided, with the
 /// headroom stated.
 ///
 /// [`JOB_LIMIT`] is 21600 s. The job runs [`JOB_CRATES`] crate steps, and this
-/// ceiling is per crate, so four crates sitting exactly on it spend 16000 s of
+/// ceiling is per crate, so five crates sitting exactly on it spend 16000 s of
 /// TEST time — 74% of the limit. The remaining 5600 s is what the rest of the
 /// job needs and what a red needs to be REPORTED rather than killed mid-print:
-/// `cargo miri setup`, four `cargo miri` builds (roughly 150 s each, from the
+/// `cargo miri setup`, five `cargo miri` builds (roughly 150 s each, from the
 /// difference between the issue's reported step times and this command's test
 /// totals), checkout and cache restore. That arithmetic is not left to be
 /// re-done by a reader — `the_crate_budgets_cannot_reach_the_job_limit` holds
 /// it, and [`crates_the_job_names`] holds [`JOB_CRATES`] against the workflow
 /// rather than trusting it.
 ///
-/// Measured today, with each crate run alone (see [`BUDGET`] for the full
-/// census): `http-semantics` 1597.6 s, `websocket-proto` 1551.8 s,
-/// `h1-proto` 784.3 s, `h3-proto` 83.3 s. **4017 s in total, which is
-/// 18.6% of the job's limit and 25.1% of the 16000 s these four ceilings
-/// allow.** The slowest crate has 2.50 times its own total to grow into, less
-/// headroom than [`BUDGET`]'s 3.50 and necessarily so: a total is already the
-/// sum of everything a crate does, where a single test is one of hundreds.
-///
-/// Two of those figures are UPPER bounds, and both are `websocket-proto`'s:
-/// its run was the only one sharing the machine, and timing it on an aarch64
-/// host at all needed `sha1`'s soft backend. Both inflate rather than deflate,
-/// so neither can have hidden a crate that is closer to this ceiling than it
-/// looks.
+/// Measured on the runner, in the one run of the job's log that [`BUDGET`]
+/// records at `da42ebf`: `http-semantics` 1651.2 s, `websocket-proto` 1591.7 s,
+/// `h1-proto` 885.4 s, `h3-proto` 77.9 s. **4206.2 s in total for those four,
+/// which is 19.5% of the job's limit and 26.3% of the 16000 s these five
+/// ceilings allow.** The slowest crate has 1.94 times its own total to grow
+/// into, less headroom than [`BUDGET`]'s 2.75 over the runner's slowest test
+/// and necessarily so: a total is already the sum of everything a crate does,
+/// where a single test is one of hundreds. `formdata-proto` joined the job
+/// after that run, so none of these figures counts it.
 ///
 /// # What it is a budget ON
 ///
 /// TEST time, which is what the census measures — not the step's wall clock.
 /// A `miri` build is not counted here and is not this command's to bound; the
 /// 5600 s reserve above is where it lives.
-const CRATE_BUDGET: f64 = 4000.0;
+const CRATE_BUDGET: f64 = 3200.0;
 
 /// The environment variable that tightens [`CRATE_BUDGET`] for one run.
 const CRATE_BUDGET_ENV: &str = "XTASK_MIRI_CRATE_BUDGET";
@@ -317,13 +336,13 @@ const JOB_LIMIT: f64 = 21600.0;
 ///
 /// Checked, not trusted: [`run`] reads the workflow and refuses to start when
 /// the two disagree ([`crates_the_job_names`]). Everything [`CRATE_BUDGET`]
-/// claims about the job is this number times that one, so a fifth crate added
-/// to the job without anybody re-deriving the ceiling would make the claim
-/// false silently — which is the exact shape of failure this file exists to
-/// remove. It also fails the other way, on a crate REMOVED from the job, and
-/// that is deliberate: the constant is a mirror, and a mirror that only
-/// tracked one direction would let the job quietly stop interpreting a crate.
-const JOB_CRATES: usize = 4;
+/// claims about the job is this number times that one, so a crate added to the
+/// job without anybody re-deriving the ceiling would make the claim false
+/// silently — which is the exact shape of failure this file exists to remove.
+/// It also fails the other way, on a crate REMOVED from the job, and that is
+/// deliberate: the constant is a mirror, and a mirror that only tracked one
+/// direction would let the job quietly stop interpreting a crate.
+const JOB_CRATES: usize = 5;
 
 /// The workflow the `miri` job is defined in, relative to the workspace root.
 const WORKFLOW: &str = ".github/workflows/ci.yml";
@@ -344,7 +363,7 @@ const SLOWEST: usize = 5;
 /// workflow. Refusing makes that step fail on the value it wrote.
 ///
 /// What it buys is the only thing that makes these gates demonstrable: the
-/// shipped budgets are an hour and sixty-six minutes, so watching either work
+/// shipped budgets are forty and fifty-three minutes, so watching either work
 /// means waiting that long, which means nobody watches and nobody finds out
 /// the kill never reached the interpreter. Seconds, and the same code paths
 /// answer.
@@ -858,12 +877,12 @@ mod tests {
     assert_eq!(tighten(BUDGET_ENV, BUDGET, Some("20")).ok(), Some(20.0));
     assert_eq!(tighten(BUDGET_ENV, BUDGET, Some(" 20.5 ")).ok(), Some(20.5));
     assert_eq!(
-      tighten(BUDGET_ENV, BUDGET, Some("3600")).ok(),
+      tighten(BUDGET_ENV, BUDGET, Some("2400")).ok(),
       Some(BUDGET),
       "exactly the budget is not looser than it"
     );
 
-    for refused in ["3601", "0", "-5", "", "an hour", "inf", "NaN"] {
+    for refused in ["2401", "0", "-5", "", "an hour", "inf", "NaN"] {
       let Err(err) = tighten(BUDGET_ENV, BUDGET, Some(refused)) else {
         panic!("{refused} was accepted");
       };
@@ -874,13 +893,13 @@ mod tests {
     // and a value under the per-TEST ceiling can still be over the per-CRATE
     // one, so the two cannot share a ceiling either.
     assert_eq!(
-      tighten("X", CRATE_BUDGET, Some("4000")).ok(),
+      tighten("X", CRATE_BUDGET, Some("3200")).ok(),
       Some(CRATE_BUDGET)
     );
-    assert!(tighten("X", CRATE_BUDGET, Some("4001")).is_err());
+    assert!(tighten("X", CRATE_BUDGET, Some("3201")).is_err());
     assert!(
-      tighten("X", BUDGET, Some("3700")).is_err(),
-      "3700 is under the crate ceiling and over the per-test one"
+      tighten("X", BUDGET, Some("2500")).is_err(),
+      "2500 is under the crate ceiling and over the per-test one"
     );
   }
 
@@ -899,7 +918,7 @@ mod tests {
     );
     assert!(
       allotted / JOB_LIMIT <= 0.75,
-      "the reserve for `cargo miri setup`, four builds and the margin a red needs \
+      "the reserve for `cargo miri setup`, five builds and the margin a red needs \
        is under a quarter of the limit: {allotted}s of {JOB_LIMIT}s"
     );
   }
@@ -951,7 +970,7 @@ mod tests {
     assert_eq!(
       timed_test("test x ... ok <665.596s>"),
       Some(("x", 665.596)),
-      "the slowest test in the job today"
+      "a test that ran for over ten minutes"
     );
   }
 

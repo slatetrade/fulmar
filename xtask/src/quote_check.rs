@@ -481,6 +481,14 @@ pub const DEFAULT_DIR: &str = ".rfc-cache";
 /// 822's own text. That is the opposite of quoting a dead spec a live one now
 /// governs: the live spec is what sends a reader here.
 ///
+/// RFC 7578, RFC 2183 and RFC 8187 are here for `formdata-proto`, whose docs
+/// are written against their text. RFC 7578 is the `multipart/form-data` format
+/// it reads. RFC 2183 defines the `Content-Disposition` field that RFC 7578
+/// §4.2 requires on every part, with the `name` and `filename` parameters it
+/// reads. RFC 8187 defines the `ext-value` that a `name*` parameter is read in
+/// (§3.2.1). They are fetched before a quotation of them lands, for the reason
+/// RFC 2045 was.
+///
 /// RFC 4647 stands where RFC 2046 does: RFC 9110 hands a production OUT to it.
 /// §12.5.4 spells `Accept-Language`'s element
 /// `language-range  = <language-range, see [RFC4647], Section 2.1>` — a
@@ -489,7 +497,8 @@ pub const DEFAULT_DIR: &str = ".rfc-cache";
 /// is RFC 4647 §2.1's `language-range   = (1*8ALPHA *("-" 1*8alphanum)) / "*"`
 /// and is gradeable only against RFC 4647.
 const FETCHED: &[u32] = &[
-  822, 2045, 2046, 3986, 4647, 5322, 6454, 6455, 7692, 8441, 9110, 9111, 9112, 9113, 9114, 9220,
+  822, 2045, 2046, 2183, 3986, 4647, 5322, 6454, 6455, 7578, 7692, 8187, 8441, 9110, 9111, 9112,
+  9113, 9114, 9220,
 ];
 
 /// The untriaged backlog, per file, as it stands — and the whole of what makes

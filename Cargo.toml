@@ -1,5 +1,5 @@
 [workspace]
-members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar-reactor", "fulmar-h1", "fulmar-h2", "fulmar-h3", "http-semantics", "h1-proto", "h2-proto", "h3-proto", "xtask", "tests/*"]
+members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar-reactor", "fulmar-h1", "fulmar-h2", "fulmar-h3", "http-semantics", "formdata-proto", "h1-proto", "h2-proto", "h3-proto", "xtask", "tests/*"]
 resolver = "3"
 
 [workspace.package]
@@ -11,6 +11,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 websocket-proto = { version = "0.0.0", path = "websocket-proto", default-features = false }
 http-semantics = { version = "0.0.0", path = "http-semantics", default-features = false }
+formdata-proto = { version = "0.0.0", path = "formdata-proto", default-features = false }
 h1-proto = { version = "0.0.0", path = "h1-proto", default-features = false }
 h2-proto = { version = "0.0.0", path = "h2-proto", default-features = false }
 h3-proto = { version = "0.0.0", path = "h3-proto", default-features = false }

@@ -220,15 +220,15 @@ added after somebody noticed a slow job rather than before.
 
 The second budget is the crate's TOTAL, because the first cannot see the harm:
 a job has a wall-clock limit and dies of the sum, so five hundred tests of forty
-seconds each kills it with no single test within an hour of its own ceiling. The
+seconds each kills it with no single test anywhere near its own ceiling. The
 per-crate ceiling times the number of crates the job runs is what bounds the
 job, and that crate count is read out of the workflow rather than trusted. Every
 run prints its crate's total as a percentage of that ceiling, pass or fail.
 
 `XTASK_MIRI_BUDGET=<seconds>` and `XTASK_MIRI_CRATE_BUDGET=<seconds>` tighten
 the two for one run and REFUSE any value looser than the ceiling they tighten,
-so either gate can be watched failing in seconds instead of in an hour. They are
-the only knobs, and the only direction they turn is stricter.
+so either gate can be watched failing in seconds instead of in most of an hour.
+They are the only knobs, and the only direction they turn is stricter.
 ",
     quote_check::DEFAULT_DIR
   );

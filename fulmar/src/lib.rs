@@ -11,6 +11,7 @@
   feature = "h1-proto",
   feature = "h2-proto",
   feature = "h3-proto",
+  feature = "formdata",
   feature = "websocket",
 ))]
 #[cfg_attr(
@@ -20,6 +21,7 @@
     feature = "h1-proto",
     feature = "h2-proto",
     feature = "h3-proto",
+    feature = "formdata",
     feature = "websocket",
   )))
 )]
@@ -46,6 +48,12 @@ pub mod proto {
   #[cfg(feature = "h3-proto")]
   #[cfg_attr(docsrs, doc(cfg(feature = "h3-proto")))]
   pub use h3_proto as h3;
+
+  /// Sans-I/O `multipart/form-data` reader (RFC 7578): an incremental event
+  /// stream over `http-semantics`'s RFC 2046 framer, under caller-set limits.
+  #[cfg(feature = "formdata")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "formdata")))]
+  pub use formdata_proto as formdata;
 
   /// Sans-I/O WebSocket protocol state machines
   /// (RFC 6455 / RFC 7692 / RFC 8441 / RFC 9220).
@@ -115,6 +123,12 @@ mod tests {
   #[test]
   fn reexports_h3_proto() {
     assert_eq!(crate::proto::h3::varint::len_of(0), 1);
+  }
+
+  #[cfg(feature = "formdata")]
+  #[test]
+  fn reexports_formdata() {
+    assert_eq!(crate::proto::formdata::Limits::new().max_parts(), 256);
   }
 
   #[cfg(feature = "websocket")]

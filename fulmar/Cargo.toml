@@ -12,6 +12,7 @@ categories = ["network-programming", "asynchronous", "no-std", "web-programming:
 
 [dependencies]
 http-semantics = { workspace = true, optional = true }
+formdata-proto = { workspace = true, optional = true }
 h1-proto = { workspace = true, optional = true }
 h2-proto = { workspace = true, optional = true }
 h3-proto = { workspace = true, optional = true }
@@ -31,6 +32,7 @@ default = ["std", "websocket", "trace", "tokio"]
 # use one vocabulary across the whole family.
 std = [
   "http-semantics?/std",
+  "formdata-proto?/std",
   "h1-proto?/std",
   "h2-proto?/std",
   "h3-proto?/std",
@@ -38,6 +40,7 @@ std = [
 ]
 alloc = [
   "http-semantics?/alloc",
+  "formdata-proto?/alloc",
   "h1-proto?/alloc",
   "h2-proto?/alloc",
   "h3-proto?/alloc",
@@ -45,6 +48,7 @@ alloc = [
 ]
 no-atomic = [
   "http-semantics?/no-atomic",
+  "formdata-proto?/no-atomic",
   "h1-proto?/no-atomic",
   "h2-proto?/no-atomic",
   "h3-proto?/no-atomic",
@@ -56,6 +60,7 @@ http-semantics = ["dep:http-semantics"]
 h1-proto = ["dep:h1-proto", "http-semantics"]
 h2-proto = ["dep:h2-proto", "http-semantics"]
 h3-proto = ["dep:h3-proto"]
+formdata = ["dep:formdata-proto", "http-semantics"]
 websocket = ["dep:websocket-proto", "h1-proto"]
 
 # Zero-cost tracing shim (`no_std`-capable).
