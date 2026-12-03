@@ -1224,7 +1224,7 @@ impl Core {
 
   /// The boundary the framer was built with: the stored delimiter behind its
   /// `CRLF "--"`.
-  pub(crate) fn boundary(&self) -> &[u8] {
+  fn boundary(&self) -> &[u8] {
     self
       .stored
       .get(OPENING.len()..usize::from(self.delimiter))

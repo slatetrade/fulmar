@@ -5606,7 +5606,8 @@ mod oracle {
   ];
 
   /// What a run compared: how many bodies, how often each class of the base
-  /// reader's answers came up, and at how many bodies G2's exception applied.
+  /// reader's answers came up at a call the two-fault exception does not
+  /// replace, and at how many bodies the exception applied.
   #[derive(Default)]
   struct Tally {
     bodies: usize,
@@ -5615,7 +5616,8 @@ mod oracle {
   }
 
   impl Tally {
-    /// Counts one of the base reader's answers.
+    /// Counts one of the base reader's answers, given at a call the two-fault
+    /// exception does not replace.
     fn count(&mut self, answer: &Result<Option<Part<'_>>, RangeError>) {
       let class = match answer {
         Ok(Some(_)) => "Ok(Some)".to_owned(),
@@ -5652,7 +5654,7 @@ mod oracle {
   }
 
   /// Compares the reader with the base reader over `body`, and counts the base
-  /// reader's answers.
+  /// reader's answers at the calls the two-fault exception does not replace.
   fn compare(body: &[u8], tally: &mut Tally) {
     let shown = body.escape_ascii();
     let mut base = BaseByteRangesReader::new(SEP, body).unwrap();
@@ -5661,10 +5663,10 @@ mod oracle {
     let mut ended = false;
     for call in 0..=body.len().saturating_add(1) {
       let answer = base.next();
-      tally.count(&answer);
       let expected = if exception.is_some_and(|from| call >= from) {
         "Err(MalformedMultipart)".to_owned()
       } else {
+        tally.count(&answer);
         std::format!("{answer:?}")
       };
       assert_eq!(

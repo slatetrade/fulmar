@@ -2966,10 +2966,10 @@ fn read_part_headers<'a>(
     // And that no line of the header block is a boundary delimiter line.
     // §5.1.1 states that rule over the whole `body-part` — a line of one must
     // not start with the specified dash-boundary — and `MIME-part-headers` is
-    // inside it. Asked with the same prefix comparison
-    // `dash_boundary_from` uses, so the two halves of the body part answer one
-    // rule; see this function's own section for why such a line is refused
-    // rather than read as the delimiter it resembles.
+    // inside it. The content half of the body part is the framer's tail rule
+    // for a content line, and this is the same prefix test over a head line, so
+    // the two halves answer one rule; see this function's own section for why
+    // such a line is refused rather than read as the delimiter it resembles.
     if let Some(after) = line.strip_prefix(DASHES)
       && after.starts_with(boundary)
     {
