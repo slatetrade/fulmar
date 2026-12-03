@@ -349,9 +349,9 @@ cfg_heap! {
     /// this method adds to the crate's panic-free claim, and it is confined to
     /// this method: [`decoded`](Self::decoded) and
     /// [`decode_into`](Self::decode_into) allocate nothing.
-    // `self` by value, as a `to_` conversion of a `Copy` type takes it.
+    // `&self`, as `raw`, `decoded` and `decode_into` take it.
     #[must_use]
-    pub fn to_decoded(self) -> std::borrow::Cow<'e, [u8]> {
+    pub fn to_decoded(&self) -> std::borrow::Cow<'e, [u8]> {
       let encoded = self.encoded();
       // Every escape takes at least two bytes and decodes to one, so the two
       // lengths are equal exactly when there is no escape, and the decoded
