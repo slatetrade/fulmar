@@ -1749,8 +1749,8 @@ fn a_body_that_ends_wrongly_has_not_ended_well() {
     matches!(reader.next(), Err(RangeError::MalformedMultipart)),
     "and NOT a part followed by Ok(None)"
   );
-  // The cursor did not move, so the fault is re-reported rather than becoming
-  // a clean close on the call after it.
+  // The reader keeps the answer that ended the body, so the fault is
+  // re-reported rather than becoming a clean close on the call after it.
   assert!(matches!(reader.next(), Err(RangeError::MalformedMultipart)));
 
   // `transport-padding` then the end of the body: `[CRLF epilogue]` is
@@ -2067,7 +2067,7 @@ fn a_parts_content_must_be_the_width_its_content_range_encloses() {
     );
     assert!(
       matches!(reader.next(), Err(RangeError::PartRangeMismatch)),
-      "and the cursor did not move, so the second call reports the same fault"
+      "and the reader keeps its answer, so the second call reports the same fault"
     );
   }
 
@@ -2127,7 +2127,7 @@ fn a_close_delimiter_before_any_part_is_not_a_whole_body() {
     );
     assert!(
       matches!(reader.next(), Err(RangeError::MalformedMultipart)),
-      "and the cursor did not move, so the second call reports the same fault"
+      "and the reader keeps its answer, so the second call reports the same fault"
     );
   }
 
@@ -2157,12 +2157,12 @@ fn a_body_that_ends_before_its_close_delimiter_is_refused() {
   }
 }
 
-// The cursor moves only on `Ok(Some)`, so a second call reports the same fault
-// over the same bytes rather than a different one further in. The third part is
-// what makes that testable: it fails for a DIFFERENT reason, so a cursor that
-// advanced past the second would answer `MalformedContentRange` here.
+// The reader keeps the answer that ended the body, so a second call reports the
+// same fault rather than a different one further in. The third part is what
+// makes that testable: it fails for a DIFFERENT reason, so a reader that read on
+// past the second would answer `MalformedContentRange` here.
 #[test]
-fn an_error_leaves_the_cursor_where_it_was() {
+fn an_error_is_the_answer_of_every_later_call() {
   let body = b"--SEP\r\nContent-Range: bytes 0-1/2\r\n\r\nab\r\n\
                --SEP\r\nContent-Type: text/plain\r\n\r\ncd\r\n\
                --SEP\r\nContent-Range: nonsense\r\n\r\nef\r\n--SEP--\r\n";
@@ -4680,7 +4680,7 @@ fn a_mime_quoted_string_admits_the_ctls_rfc_822_admits() {
   // And the cost of the old refusal, which was never one part's. A body whose
   // FIRST part carries the DEL and whose second is unremarkable: under §5.6.4's
   // scanner the first `next` answered `MalformedMultipart`, and
-  // `an_error_leaves_the_cursor_where_it_was` is why the second part was then
+  // `an_error_is_the_answer_of_every_later_call` is why the second part was then
   // unreachable.
   let body = b"--SEP\r\nContent-Type: text/plain;charset=\"a\x7fb\"\r\n\
                Content-Range: bytes 0-1/4\r\n\r\nab\r\n\
@@ -5041,14 +5041,16 @@ fn a_unit_this_crate_cannot_read_is_reported_as_the_condition_it_is() {
 
 // ── Two faults in one part head ──────────────────────────────────────────────
 
-// Three heads that each carry two faults. The first is a line
-// `read_part_headers` refuses under a variant of its own: a field line outside
-// US-ASCII, or the fold of a field this reader collects. The second is a line
-// beginning with the dash-boundary, and in the second head that line also ends
-// the body, so that head has no empty line either. The head is read one line
-// at a time and the first fault met is the answer, on the call and on the call
-// after it, since an `Err` leaves the cursor where it was. Which of the two
-// faults is the answer depends on that order alone.
+// Three heads that each carry two faults. The first fault, in each head, is a
+// line `read_part_headers` refuses under a variant of its own: a field line
+// outside US-ASCII, or the fold of a field this reader collects. The second is
+// a later line that begins with the dash-boundary, and in the second head that
+// line also ends the body, so that head has no empty line either. The framer
+// reads the whole head before the reader reads a field in it, and refuses the
+// dash-boundary line, so the answer is `MalformedMultipart`, on the call and on
+// the call after it: the framer's own findings in a head outrank the reader's
+// line rules, even where the line the reader would refuse comes first, as it
+// does in all three.
 const NON_ASCII_LINE_THEN_DASH_LINE: &[u8] =
   b"--SEP\r\nX-Note: caf\xc3\xa9\r\n--SEP: x\r\nContent-Range: bytes 0-1/2\r\n\r\nab\r\n--SEP--\r\n";
 const NON_ASCII_LINE_THEN_DASH_LINE_AT_THE_END: &[u8] = b"--SEP\r\nX-Note: caf\xc3\xa9\r\n--SEP: x";
@@ -5065,29 +5067,23 @@ const HEAD_FAULT_THEN_CONTENT_FAULT: &[u8] =
 #[test]
 fn a_head_with_a_non_ascii_line_then_a_dash_boundary_line() {
   let mut reader = multipart::ByteRangesReader::new(b"SEP", NON_ASCII_LINE_THEN_DASH_LINE).unwrap();
-  assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
-  assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
+  assert_eq!(reader.next().unwrap_err(), RangeError::MalformedMultipart);
+  assert_eq!(reader.next().unwrap_err(), RangeError::MalformedMultipart);
 }
 
 #[test]
 fn a_head_with_a_non_ascii_line_then_a_dash_boundary_line_that_ends_the_body() {
   let mut reader =
     multipart::ByteRangesReader::new(b"SEP", NON_ASCII_LINE_THEN_DASH_LINE_AT_THE_END).unwrap();
-  assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
-  assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
+  assert_eq!(reader.next().unwrap_err(), RangeError::MalformedMultipart);
+  assert_eq!(reader.next().unwrap_err(), RangeError::MalformedMultipart);
 }
 
 #[test]
 fn a_head_with_a_folded_content_type_then_a_dash_boundary_line() {
   let mut reader = multipart::ByteRangesReader::new(b"SEP", FOLD_THEN_DASH_LINE).unwrap();
-  assert_eq!(
-    reader.next().unwrap_err(),
-    RangeError::PartValueNotContiguous
-  );
-  assert_eq!(
-    reader.next().unwrap_err(),
-    RangeError::PartValueNotContiguous
-  );
+  assert_eq!(reader.next().unwrap_err(), RangeError::MalformedMultipart);
+  assert_eq!(reader.next().unwrap_err(), RangeError::MalformedMultipart);
 }
 
 #[test]
@@ -5095,6 +5091,27 @@ fn a_head_fault_outranks_a_fault_in_the_content() {
   let mut reader = multipart::ByteRangesReader::new(b"SEP", HEAD_FAULT_THEN_CONTENT_FAULT).unwrap();
   assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
   assert_eq!(reader.next().unwrap_err(), RangeError::NonAsciiPartHeader);
+}
+
+// The reader is `Clone`, and a copy taken part way through a body carries on
+// from the same place: the framer's state, the offset fed and the answers kept
+// are copied with it.
+#[test]
+fn a_copy_of_the_reader_taken_mid_body_answers_as_the_reader_does() {
+  let mut reader = multipart::ByteRangesReader::new(b"SEP", BODY).unwrap();
+  assert_eq!(
+    reader.next().unwrap().unwrap().content(),
+    b"...the first range..."
+  );
+  let mut copy = reader.clone();
+  for each in [&mut reader, &mut copy] {
+    assert_eq!(
+      each.next().unwrap().unwrap().content(),
+      b"...the second range..."
+    );
+    assert!(each.next().unwrap().is_none());
+    assert!(each.next().unwrap().is_none());
+  }
 }
 
 /// Tests whose input is built on the heap: gated to the tiers that have one,
@@ -5188,16 +5205,21 @@ mod heap {
   }
 }
 
-/// The golden file, read back: every `(boundary, body)` the unit tests hand to
-/// `ByteRangesReader::new`, beside what the reader answered. Its format and the
-/// recorder that wrote it are `multipart::golden`'s.
+/// The golden file, read back: every `(boundary, body)` that the base reader's
+/// unit tests handed to `ByteRangesReader::new`, beside what the reader answers
+/// each. The base reader recorded it, from those tests as they stood before the
+/// reader was built on the framer, so a test written since adds no record. Its
+/// format is `multipart::golden`'s.
 #[cfg(feature = "std")]
 mod golden_file {
   use super::{
     BODY, FOLD_THEN_DASH_LINE, HEAD_FAULT_THEN_CONTENT_FAULT, NON_ASCII_LINE_THEN_DASH_LINE,
     NON_ASCII_LINE_THEN_DASH_LINE_AT_THE_END,
   };
-  use crate::range::multipart::{ByteRangesReader, golden};
+  use crate::range::{
+    RangeError,
+    multipart::{BaseByteRangesReader, ByteRangesReader, golden},
+  };
 
   /// The records.
   const GOLDEN: &str = include_str!("byteranges.golden");
@@ -5223,11 +5245,16 @@ mod golden_file {
     "Err(InconsistentContentRange)",
   ];
 
-  /// How many records end on one of [`HEAD_FAULTS`].
-  const HEAD_FAULT_RECORDS: usize = 21;
+  /// How many records end on one of [`HEAD_FAULTS`], read from their answer
+  /// fields: the base reader's 21, less the three two-fault records, which end
+  /// on `Err(MalformedMultipart)`.
+  const HEAD_FAULT_RECORDS: usize = 18;
+
+  /// What each of the three two-fault records answers, on both of its calls.
+  const TWO_FAULT_ANSWERS: &str = "next\tErr(MalformedMultipart)\tErr(MalformedMultipart)";
 
   // Every record against the reader. The records stay in key order, which is
-  // how the recorder writes them. Under miri the sample test below replays six
+  // how the recorder wrote them. Under miri the sample test below replays six
   // of them instead.
   #[test]
   #[cfg_attr(miri, ignore = "corpus-sized")]
@@ -5271,33 +5298,61 @@ mod golden_file {
   // for each two-fault head, at the second call for a head fault in a body's
   // second part, and for a head the body ends inside with no dash-boundary
   // line at all. Each condition is also failed alone: by a fault in a head an
-  // empty line ends, and by a dash-boundary line this reader already refuses
-  // as `MalformedMultipart`.
+  // empty line ends, and by a dash-boundary line the base reader already
+  // refuses as `MalformedMultipart`.
+  //
+  // And it holds for the other two of its four head faults, which
+  // `read_part_headers` finds in a `Content-Range` value once the line below it
+  // shows the value is whole: `bytes` with no range behind it, and a range
+  // whose last position is below its first. The base reader answers each
+  // before it reaches the dash-boundary line below.
   #[test]
-  fn the_g2_exception_holds_where_both_of_its_conditions_do() {
+  fn the_two_fault_exception_holds_where_both_of_its_conditions_do() {
     for body in TWO_FAULT_HEADS {
-      assert_eq!(golden::g2_exception(b"SEP", body), Some(0), "{body:?}");
+      assert_eq!(
+        golden::two_fault_exception(b"SEP", body),
+        Some(0),
+        "{body:?}"
+      );
+    }
+    let unreadable = b"--SEP\r\nContent-Range: bytes\r\nX: y\r\n--SEP: x\r\n\r\nab\r\n--SEP--\r\n";
+    let inconsistent =
+      b"--SEP\r\nContent-Range: bytes 5-1/10\r\nX: y\r\n--SEP: x\r\n\r\nab\r\n--SEP--\r\n";
+    for (body, fault) in [
+      (&unreadable[..], RangeError::MalformedContentRange),
+      (&inconsistent[..], RangeError::InconsistentContentRange),
+    ] {
+      let mut base = BaseByteRangesReader::new(b"SEP", body).unwrap();
+      assert_eq!(base.next().unwrap_err(), fault, "{body:?}");
+      assert_eq!(
+        golden::two_fault_exception(b"SEP", body),
+        Some(0),
+        "{body:?}"
+      );
     }
     let second_part = b"--SEP\r\nContent-Range: bytes 0-1/4\r\n\r\nab\r\n\
                         --SEP\r\nX-Note: caf\xc3\xa9\r\n--SEP: x\r\n\r\ncd\r\n--SEP--\r\n";
-    assert_eq!(golden::g2_exception(b"SEP", second_part), Some(1));
+    assert_eq!(golden::two_fault_exception(b"SEP", second_part), Some(1));
     let cut_short = b"--SEP\r\nX-Note: caf\xc3\xa9\r\nX-Other: y";
-    assert_eq!(golden::g2_exception(b"SEP", cut_short), Some(0));
+    assert_eq!(golden::two_fault_exception(b"SEP", cut_short), Some(0));
     assert_eq!(
-      golden::g2_exception(b"SEP", HEAD_FAULT_THEN_CONTENT_FAULT),
+      golden::two_fault_exception(b"SEP", HEAD_FAULT_THEN_CONTENT_FAULT),
       None
     );
     let refused = b"--SEP\r\nContent-Range: bytes 0-1/2\r\n--SEP: x\r\n\r\nab\r\n--SEP--\r\n";
-    assert_eq!(golden::g2_exception(b"SEP", refused), None);
+    assert_eq!(golden::two_fault_exception(b"SEP", refused), None);
   }
 
   // The predicate over every record: it selects exactly the three two-fault
-  // heads, so those are the only records whose answer G2 changes, and not the
-  // head-plus-content record beside them. The head condition is what narrows
-  // the records ending on one of the four head faults down to those three.
+  // heads, so those are the only records whose answer the two-fault precedence
+  // changes, and not the head-plus-content record beside them. Each of the
+  // three holds the rebuilt reader's answer, and the head-plus-content record
+  // still holds its head fault. The records still ending on a head fault are
+  // heads an empty line ends before any dash-boundary line, which the head
+  // condition passes over.
   #[test]
   #[cfg_attr(miri, ignore = "corpus-sized")]
-  fn the_g2_exception_selects_exactly_the_two_fault_heads_among_the_records() {
+  fn the_two_fault_exception_selects_exactly_the_two_fault_heads_among_the_records() {
     let records: Vec<(&str, Vec<u8>, Vec<u8>)> = GOLDEN
       .lines()
       .map(|line| {
@@ -5306,15 +5361,22 @@ mod golden_file {
         (line, boundary, body)
       })
       .collect();
+    // The answer fields only, which follow the boundary, the body and `next`:
+    // a body may spell a variant's name too.
     let head_faults = records
       .iter()
-      .filter(|(line, ..)| HEAD_FAULTS.into_iter().any(|fault| line.contains(fault)))
+      .filter(|(line, ..)| {
+        line
+          .split('\t')
+          .skip(3)
+          .any(|answer| HEAD_FAULTS.contains(&answer))
+      })
       .count();
     assert_eq!(head_faults, HEAD_FAULT_RECORDS);
     let mut selected: Vec<(String, usize)> = records
       .iter()
       .filter_map(|(_, boundary, body)| {
-        golden::g2_exception(boundary, body).map(|call| (golden::key(boundary, body), call))
+        golden::two_fault_exception(boundary, body).map(|call| (golden::key(boundary, body), call))
       })
       .collect();
     selected.sort();
@@ -5324,11 +5386,335 @@ mod golden_file {
       .collect();
     expected.sort();
     assert_eq!(selected, expected);
-    assert!(
-      records
-        .iter()
-        .any(|(_, boundary, body)| boundary == b"SEP" && body == HEAD_FAULT_THEN_CONTENT_FAULT),
-      "the head-plus-content input is a record"
+    let answers = |body: &[u8]| {
+      let prefix = std::format!("{}\t", golden::key(b"SEP", body));
+      GOLDEN
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no record for {prefix}"))
+    };
+    for body in TWO_FAULT_HEADS {
+      assert_eq!(answers(body), TWO_FAULT_ANSWERS, "{body:?}");
+    }
+    assert_eq!(
+      answers(HEAD_FAULT_THEN_CONTENT_FAULT),
+      "next\tErr(NonAsciiPartHeader)\tErr(NonAsciiPartHeader)",
+      "the head-plus-content input keeps its head fault"
     );
+  }
+}
+
+/// The reader against the base reader it was rebuilt from, which `multipart`
+/// keeps as an oracle, over generated bodies, well formed or not.
+///
+/// The two answer alike, call for call, up to one call past the first answer
+/// that ends the body, compared by `{:?}`. The one exception is the two-fault
+/// precedence: at the call the golden module's `two_fault_exception` names, and at
+/// every call after it, the reader answers `Err(MalformedMultipart)`.
+///
+/// The bodies come from two generators: a template product, each body one
+/// choice per slot, and xorshift64 from a fixed seed over ten symbols.
+#[cfg(feature = "std")]
+mod oracle {
+  use crate::range::{
+    RangeError,
+    multipart::{BaseByteRangesReader, ByteRangesReader, Part, golden},
+  };
+  use std::collections::BTreeMap;
+
+  /// The boundary every generated body is framed with.
+  const SEP: &[u8] = b"SEP";
+
+  // The template product. A body is a preamble, then `--SEP` and the rest of
+  // the opening line, a head, the blank line or none, a content, and a closer.
+
+  /// What stands in front of the opening line: nothing, a line of text, and a
+  /// line that begins with the dash-boundary and is no delimiter.
+  const PREAMBLES: [&[u8]; 3] = [b"", b"preamble\r\n", b"--SEPX\r\n"];
+
+  /// The rest of the opening line: its CRLF; padding and its CRLF; the
+  /// close-delimiter's hyphens, which make a body with no part; and a tail that
+  /// makes it no delimiter line at all.
+  const OPENINGS: [&[u8]; 4] = [b"\r\n", b" \t\r\n", b"--\r\n", b"X\r\n"];
+
+  /// The heads, each line with its CRLF. Each class of answer has a head that
+  /// reaches it:
+  ///
+  /// - a readable head, under `bytes */1`, which no width test reads;
+  /// - a line outside US-ASCII, a folded `Content-Type`, a line that begins
+  ///   with the dash-boundary, and a bare LF inside a line;
+  /// - two-fault heads: a line outside US-ASCII, or a fold, and then a
+  ///   dash-boundary line;
+  /// - an unreadable `Content-Range`, and an inconsistent one;
+  /// - a composite type, and a seven-bit-only one, each under an encoding it
+  ///   refuses;
+  /// - no `Content-Range` at all;
+  /// - two exact widths, of one byte and of two.
+  const HEADS: [&[u8]; 14] = [
+    b"Content-Range: bytes */1\r\n",
+    b"X: \x80\r\nContent-Range: bytes */1\r\n",
+    b"Content-Type: text/plain\r\n ;charset=x\r\nContent-Range: bytes */1\r\n",
+    b"--SEP: x\r\nContent-Range: bytes */1\r\n",
+    b"X: a\nb\r\nContent-Range: bytes */1\r\n",
+    b"X: \x80\r\n--SEP: x\r\nContent-Range: bytes */1\r\n",
+    b"Content-Type: text/plain\r\n ;charset=x\r\n--SEP: x\r\nContent-Range: bytes */1\r\n",
+    b"Content-Range: bytes\r\n",
+    b"Content-Range: bytes 5-1/10\r\n",
+    b"Content-Type: multipart/mixed\r\nContent-Transfer-Encoding: base64\r\nContent-Range: bytes */1\r\n",
+    b"Content-Type: message/partial\r\nContent-Transfer-Encoding: 8bit\r\nContent-Range: bytes */1\r\n",
+    b"",
+    b"Content-Range: bytes 0-0/1\r\n",
+    b"Content-Range: bytes 0-1/2\r\n",
+  ];
+
+  /// The blank line that ends the head, or none, so that the head runs on into
+  /// the content and the closer.
+  const BLANKS: [&[u8]; 2] = [b"\r\n", b""];
+
+  /// The contents: empty; one byte; a bare CR; a proper prefix of the
+  /// delimiter behind a CRLF, and of the dash-boundary at the content's start;
+  /// and a line that begins with the dash-boundary and is no delimiter.
+  const CONTENTS: [&[u8]; 6] = [b"", b"x", b"a\r", b"\r\n--SE", b"--SE", b"a\r\n--SEPX"];
+
+  /// The closers: the close-delimiter line, alone and then with its CRLF and an
+  /// epilogue; that line with a tail that is no padding, and with a CR that no
+  /// LF follows; an ordinary delimiter line the body ends behind; nothing; and
+  /// an ordinary delimiter line with a second part behind it.
+  const CLOSERS: [&[u8]; 7] = [
+    b"\r\n--SEP--",
+    b"\r\n--SEP--\r\nepilogue",
+    b"\r\n--SEP--x",
+    b"\r\n--SEP--\r",
+    b"\r\n--SEP\r\n",
+    b"",
+    b"\r\n--SEP\r\nContent-Range: bytes */1\r\n\r\nb\r\n--SEP--\r\n",
+  ];
+
+  /// How many bodies the template product writes.
+  const TEMPLATES: usize =
+    PREAMBLES.len() * OPENINGS.len() * HEADS.len() * BLANKS.len() * CONTENTS.len() * CLOSERS.len();
+
+  /// The template body with these slots: the preamble, the opening line's
+  /// tail, the head, the blank line, the content and the closer.
+  fn template(slots: [usize; 6]) -> Vec<u8> {
+    let [preamble, opening, head, blank, content, closer] = slots;
+    let pieces: [&[u8]; 7] = [
+      PREAMBLES[preamble],
+      b"--SEP",
+      OPENINGS[opening],
+      HEADS[head],
+      BLANKS[blank],
+      CONTENTS[content],
+      CLOSERS[closer],
+    ];
+    pieces.concat()
+  }
+
+  /// Calls `test` with every template body.
+  fn for_each_template(mut test: impl FnMut(&[u8])) {
+    for preamble in 0..PREAMBLES.len() {
+      for opening in 0..OPENINGS.len() {
+        for head in 0..HEADS.len() {
+          for blank in 0..BLANKS.len() {
+            for content in 0..CONTENTS.len() {
+              for closer in 0..CLOSERS.len() {
+                test(&template([preamble, opening, head, blank, content, closer]));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// The random bodies' symbols: the CRLF, the dash-boundary, a hyphen, a
+  /// space, a bare CR, a bare LF, a content byte, a field the reader collects,
+  /// a line outside US-ASCII, and a tab.
+  const SYMBOLS: [&[u8]; 10] = [
+    b"\r\n",
+    b"--SEP",
+    b"-",
+    b" ",
+    b"\r",
+    b"\n",
+    b"a",
+    b"Content-Range: bytes */1",
+    b"X: \x80",
+    b"\t",
+  ];
+
+  /// How many random bodies the corpus test reads.
+  const RANDOM_BODIES: usize = 8192;
+
+  /// The most symbols one random body holds, beside the opening line three in
+  /// four of them get.
+  const MAX_SYMBOLS: u64 = 14;
+
+  /// xorshift64, from a fixed seed, so that every run reads the same bodies.
+  struct Xorshift(u64);
+
+  impl Xorshift {
+    /// The seed every run starts from.
+    const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    /// The next draw.
+    fn draw(&mut self) -> u64 {
+      let mut x = self.0;
+      x ^= x << 13;
+      x ^= x >> 7;
+      x ^= x << 17;
+      self.0 = x;
+      x
+    }
+
+    /// The next draw, below `bound`.
+    fn below(&mut self, bound: u64) -> u64 {
+      self.draw() % bound
+    }
+  }
+
+  /// Calls `test` with the first `count` random bodies. Three in four open
+  /// with a delimiter line, so that most of them reach a head.
+  fn for_each_random(count: usize, mut test: impl FnMut(&[u8])) {
+    let mut rng = Xorshift(Xorshift::SEED);
+    let mut body = Vec::new();
+    for _ in 0..count {
+      body.clear();
+      if rng.below(4) != 0 {
+        body.extend_from_slice(b"--SEP\r\n");
+      }
+      for _ in 0..rng.below(MAX_SYMBOLS + 1) {
+        body.extend_from_slice(SYMBOLS[rng.below(SYMBOLS.len() as u64) as usize]);
+      }
+      test(&body);
+    }
+  }
+
+  /// Every class of answer `next` gives: a part, the end of the body, or one
+  /// of the errors it answers.
+  const CLASSES: [&str; 10] = [
+    "Ok(Some)",
+    "Ok(None)",
+    "MalformedMultipart",
+    "PartRangeMismatch",
+    "NonAsciiPartHeader",
+    "PartValueNotContiguous",
+    "MalformedContentRange",
+    "InconsistentContentRange",
+    "CompositePartEncoding",
+    "NonSevenBitPartEncoding",
+  ];
+
+  /// What a run compared: how many bodies, how often each class of the base
+  /// reader's answers came up, and at how many bodies G2's exception applied.
+  #[derive(Default)]
+  struct Tally {
+    bodies: usize,
+    classes: BTreeMap<String, usize>,
+    exceptions: usize,
+  }
+
+  impl Tally {
+    /// Counts one of the base reader's answers.
+    fn count(&mut self, answer: &Result<Option<Part<'_>>, RangeError>) {
+      let class = match answer {
+        Ok(Some(_)) => "Ok(Some)".to_owned(),
+        Ok(None) => "Ok(None)".to_owned(),
+        Err(error) => std::format!("{error:?}"),
+      };
+      *self.classes.entry(class).or_default() += 1;
+    }
+
+    /// Prints the counts, and fails unless every class came up, nothing else
+    /// did, and the two-fault exception applied at least once.
+    fn assert_every_class_reached(&self) {
+      println!(
+        "{} bodies, the two-fault exception at {} of them",
+        self.bodies, self.exceptions
+      );
+      for (class, count) in &self.classes {
+        println!("{class}: {count}");
+      }
+      for class in CLASSES {
+        assert!(
+          self.classes.get(class).is_some_and(|count| *count > 0),
+          "no answer was {class}"
+        );
+      }
+      assert_eq!(
+        self.classes.len(),
+        CLASSES.len(),
+        "an answer outside the classes: {:?}",
+        self.classes
+      );
+      assert!(self.exceptions > 0, "the two-fault exception never applied");
+    }
+  }
+
+  /// Compares the reader with the base reader over `body`, and counts the base
+  /// reader's answers.
+  fn compare(body: &[u8], tally: &mut Tally) {
+    let shown = body.escape_ascii();
+    let mut base = BaseByteRangesReader::new(SEP, body).unwrap();
+    let mut rebuilt = ByteRangesReader::new(SEP, body).unwrap();
+    let exception = golden::two_fault_exception(SEP, body);
+    let mut ended = false;
+    for call in 0..=body.len().saturating_add(1) {
+      let answer = base.next();
+      tally.count(&answer);
+      let expected = if exception.is_some_and(|from| call >= from) {
+        "Err(MalformedMultipart)".to_owned()
+      } else {
+        std::format!("{answer:?}")
+      };
+      assert_eq!(
+        std::format!("{:?}", rebuilt.next()),
+        expected,
+        "call {call} over {shown}"
+      );
+      if ended {
+        tally.bodies += 1;
+        tally.exceptions += usize::from(exception.is_some());
+        return;
+      }
+      ended = !matches!(answer, Ok(Some(_)));
+    }
+    panic!("no answer ended {shown}");
+  }
+
+  // Every template body and every random one. Under miri the sample test below
+  // compares ten bodies instead.
+  #[test]
+  #[cfg_attr(miri, ignore = "corpus-sized")]
+  fn the_reader_answers_as_the_base_reader_does_over_generated_bodies() {
+    let mut tally = Tally::default();
+    for_each_template(|body| compare(body, &mut tally));
+    for_each_random(RANDOM_BODIES, |body| compare(body, &mut tally));
+    assert_eq!(tally.bodies, TEMPLATES + RANDOM_BODIES);
+    tally.assert_every_class_reached();
+  }
+
+  // The comparison over a sample small enough for miri. The template bodies
+  // are, in order: a part the body's end hands back, then `Ok(None)`; two parts
+  // behind a preamble and padding; the two-fault exception behind a preamble
+  // line that is no delimiter; a fault in the head above one in the content; a
+  // width that does not fit, at the body's end; and a body with no part. Then
+  // the first four random bodies.
+  #[test]
+  fn the_reader_answers_as_the_base_reader_does_on_a_sample() {
+    let mut tally = Tally::default();
+    for slots in [
+      [0, 0, 0, 0, 1, 0],
+      [1, 1, 0, 0, 2, 6],
+      [2, 0, 5, 0, 1, 1],
+      [0, 0, 1, 0, 5, 0],
+      [0, 0, 12, 0, 2, 0],
+      [0, 2, 0, 0, 0, 0],
+    ] {
+      compare(&template(slots), &mut tally);
+    }
+    for_each_random(4, |body| compare(body, &mut tally));
+    assert_eq!(tally.bodies, 10);
+    assert_eq!(tally.exceptions, 1);
   }
 }

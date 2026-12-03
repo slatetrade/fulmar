@@ -43,6 +43,7 @@ use super::{ContentRange, RangeError, content_range::put};
 use crate::{
   grammar::{ParamValue, eq_ignore_ascii, trim_ows},
   media::{MediaType, is_mime_token_char, keeps_x_token, mime_content_type, skip_cfws},
+  multipart::{Core, Event, is_boundary},
 };
 
 /// The line break every piece of this framing is separated by.
@@ -67,11 +68,6 @@ const CONTENT_RANGE: &[u8] = b"Content-Range: ";
 /// `SP` after the colon is §5.5's optional `OWS` written the way every other
 /// field this module composes writes it.
 const CONTENT_TRANSFER_ENCODING: &[u8] = b"Content-Transfer-Encoding: ";
-
-/// The longest boundary RFC 2046 §5.1.1 admits: "Boundary delimiters must not
-/// appear within the encapsulated material, and must be no longer than 70
-/// characters, not counting the two leading hyphens."
-const MAX_BOUNDARY: usize = 70;
 
 /// Writes one body part's delimiter and header block, returning how many bytes
 /// it took.
@@ -391,53 +387,6 @@ pub fn encode_final_boundary(boundary: &[u8], out: &mut [u8]) -> Result<usize, R
     Some(()) => Ok(len),
     None => Err(RangeError::BufferTooSmall),
   }
-}
-
-/// RFC 2046 §5.1.1's `boundary := 0*69<bchars> bcharsnospace`.
-///
-/// One to seventy characters, which §5.1.1's prose states in words as well:
-/// the boundary parameter "consists of 1 to 70 characters from a set of
-/// characters known to be very robust through mail gateways, and NOT ending
-/// with white space". The production is where the asymmetry lives — every
-/// character but the last may be a `bchars`, which admits `SP`, and the last
-/// may not.
-fn is_boundary(boundary: &[u8]) -> bool {
-  let Some((last, head)) = boundary.split_last() else {
-    // `0*69<bchars> bcharsnospace` names the last character unconditionally, so
-    // the empty boundary is not one.
-    return false;
-  };
-  head.len() <= MAX_BOUNDARY.saturating_sub(1)
-    && head.iter().all(|byte| is_bchar(*byte))
-    && is_bcharsnospace(*last)
-}
-
-/// RFC 2046 §5.1.1's `bchars := bcharsnospace / " "`.
-const fn is_bchar(byte: u8) -> bool {
-  is_bcharsnospace(byte) || byte == b' '
-}
-
-/// RFC 2046 §5.1.1's `bcharsnospace`, transcribed rule for rule:
-///
-/// ```text
-/// bcharsnospace := DIGIT / ALPHA / "'" / "(" / ")" /
-///                  "+" / "_" / "," / "-" / "." /
-///                  "/" / ":" / "=" / "?"
-/// ```
-///
-/// Neither this set nor RFC 9110 §5.6.2's `tchar` contains the other: `(`,
-/// `)`, `,`, `/`, `:`, `=` and `?` are `bcharsnospace` and not `tchar`, while
-/// `!`, `#`, `$`, `%`, `&`, `*`, `^`, `` ` ``, `|` and `~` are `tchar` and not
-/// `bcharsnospace`. So neither check stands in for the other, however many
-/// strings satisfy both. §5.1.1's reason for its own set is the transport
-/// rather than the grammar — "characters known to be very robust through mail
-/// gateways".
-const fn is_bcharsnospace(byte: u8) -> bool {
-  byte.is_ascii_alphanumeric()
-    || matches!(
-      byte,
-      b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?'
-    )
 }
 
 /// How many bytes `delimiter := CRLF dash-boundary` takes.
@@ -1287,9 +1236,9 @@ impl<'a> Part<'a> {
 ///    **It is `*LWSP-char` that is skipped, and nothing else.** Reading such a
 ///    line to its CRLF from wherever the boundary happened to end makes
 ///    `--SEP--JUNK` a close-delimiter, so a body the grammar refuses ends
-///    through `Ok(None)` exactly as a clean one does.
-///    `delimiter_line` is the one place either form is read, and it holds both
-///    tails to this production.
+///    through `Ok(None)` exactly as a clean one does. The
+///    [`Framer`](crate::multipart::Framer) state machine this reader is built
+///    on reads either form, and it holds both tails to this production.
 /// 2. **White space a gateway added.** §5.1.1: "If a boundary delimiter line
 ///    appears to end with white space, the white space must be presumed to have
 ///    been added by a gateway, and must be deleted." That white space is inside
@@ -1339,11 +1288,11 @@ impl<'a> Part<'a> {
 ///    walk past and the search continues to the real `--SEP` beneath it.
 ///    §5.1: "The boundary delimiter MUST NOT appear inside any of the
 ///    encapsulated parts, on a line by itself or as the prefix of any line."
-///    Inside a part the same line is a fault, and this reader refuses. `Scan`
-///    is where those two sentences are carried and it is an argument to the
-///    scan, because a reader that applies either rule everywhere is wrong
-///    somewhere: applying §5.1's everywhere fails a conformant body over its
-///    preamble.
+///    Inside a part the same line is a fault, and this reader refuses. The
+///    framer carries both sentences, and tells the two regions apart by
+///    whether the body's first delimiter line has been read, because a reader
+///    that applies either rule everywhere is wrong somewhere: applying §5.1's
+///    everywhere fails a conformant body over its preamble.
 ///
 ///    So this rule is still the exception it is listed as. Inside a part it
 ///    changes the answer only for input §5.1 already forbids, and it changes
@@ -1358,10 +1307,10 @@ impl<'a> Part<'a> {
 ///    part. Stated here rather than quoted, because that comment is one `;`
 ///    per line in the RFC's own text and no contiguous quotation of it
 ///    exists. `body-part := MIME-part-headers [CRLF *OCTET]`, so a part's
-///    HEADER BLOCK is inside it too — `read_part_headers` holds that half,
-///    and [`next`](Self::next)'s `# Errors` says what the two halves each
-///    answer. A preamble is not inside that production, which is exactly why
-///    the sentence does not reach it.
+///    HEADER BLOCK is inside it too — the framer holds that half, as
+///    `read_part_headers` does, and [`next`](Self::next)'s `# Errors` says
+///    what the two halves each answer. A preamble is not inside that
+///    production, which is exactly why the sentence does not reach it.
 ///
 /// # A part's header block is held to MIME's grammar, not to HTTP's
 ///
@@ -1412,29 +1361,24 @@ impl<'a> Part<'a> {
 /// sender wrote.
 #[derive(Debug, Clone)]
 pub struct ByteRangesReader<'a> {
-  /// The boundary parameter's value, without the `dash-boundary`'s hyphens.
-  boundary: &'a [u8],
   /// The whole body, given once at [`ByteRangesReader::new`].
   body: &'a [u8],
-  /// Where the next scan starts, always the beginning of a line: 0, or the
-  /// start of the boundary delimiter line that ended the last part.
+  /// The framer that reads `body`, under its contiguous feed and with no bound
+  /// on a part head. Its copy of the delimiter is where the boundary is kept.
   ///
-  /// **And there is no second field saying the body ended.** A flag would be
-  /// state nothing could disagree with: [`ByteRangesReader::next`] moves this
-  /// only when it hands a part back, so once the close-delimiter has been read
-  /// this still points at that line's own first hyphen and every later call
-  /// re-reads it to the same answer. The terminal answer therefore has one
-  /// entrance — the `--` test in `next` — rather than a test and a flag that
-  /// could come to disagree about which bodies have ended.
-  at: usize,
+  /// No bound, because the body is already whole, so no head can be longer
+  /// than it, and this reader has never refused a head for its length. The
+  /// framer's `HeadTooLarge` therefore never arises here.
+  core: Core,
+  /// How much of `body` the framer has consumed, which is where the next call
+  /// feeds it from: 0, or the byte behind the delimiter line that ended the
+  /// part the last call handed back.
+  fed: usize,
   /// Whether any part has been handed back yet.
   ///
-  /// **Not the flag the field above refuses**, and the difference is which
-  /// question it answers. That one would have said the body HAS ENDED, which
-  /// the `--` test already decides from the bytes; this one records what the
-  /// bytes no longer show — that a `body-part` was read before the
-  /// close-delimiter line the cursor is now on. RFC 2046 §5.1.1's
-  /// `multipart-body` requires one:
+  /// The framer yields a close-delimiter line's `End` whether a part came
+  /// before it or not, and a body with no part is no `multipart/byteranges`
+  /// body. RFC 2046 §5.1.1's `multipart-body` requires one:
   ///
   /// ```text
   /// multipart-body := [preamble CRLF]
@@ -1451,12 +1395,15 @@ pub struct ByteRangesReader<'a> {
   /// delimiter line is already the close-delimiter is not one, and without this
   /// field nothing in the reader could tell it from a body whose parts were all
   /// read — a truncated 206 answering exactly as a complete one does.
-  ///
-  /// It cannot come to disagree with the `--` test, because it is not a second
-  /// opinion about the same fact: `next` sets it in the one place it moves the
-  /// cursor, on the statement immediately after, and reads it only on the arm
-  /// the `--` test has already taken.
   emitted: bool,
+  /// The answer that ended the body, once a call has given one: `Ok(())` for
+  /// `Ok(None)`, or the error.
+  ///
+  /// Every later call gives it again and reads nothing. So a call after a fault
+  /// reports that fault rather than a different one further in, a call after
+  /// the close-delimiter answers `Ok(None)` again, and the framer is never fed
+  /// after its `finish`: every call that finishes the framer sets this.
+  terminal: Option<Result<(), RangeError>>,
 }
 
 impl<'a> ByteRangesReader<'a> {
@@ -1466,9 +1413,11 @@ impl<'a> ByteRangesReader<'a> {
   ///
   /// Every [`Part`] borrows from this slice and the reader is a cursor over it.
   /// Taking the body once makes a caller feeding a different or extended slice
-  /// between calls unrepresentable rather than merely discouraged. Incremental
-  /// feeding needs a resumable state the parts' borrows would outlive — a second
-  /// constructor, not a hidden mode — and this crate does not have one.
+  /// between calls unrepresentable rather than merely discouraged. The
+  /// resumable state exists, and this reader is built on it, but a body that
+  /// arrives in pieces is read with [`Framer`](crate::multipart::Framer)
+  /// instead: the framer's events borrow each input, while a [`Part`] borrows
+  /// the whole body.
   ///
   /// # The boundary arrives here too, and unquoted
   ///
@@ -1499,22 +1448,18 @@ impl<'a> ByteRangesReader<'a> {
   /// whether it is a multipart body at all is [`next`](Self::next)'s answer, and
   /// answering it would mean walking the body twice.
   pub fn new(boundary: &'a [u8], body: &'a [u8]) -> Result<Self, RangeError> {
-    if !is_boundary(boundary) {
-      // Test builds record both of this function's answers for the golden file
-      // the reader's tests replay; `golden` holds the recorder.
-      #[cfg(all(test, feature = "std"))]
-      golden::record(boundary, body, &Err(RangeError::MalformedBoundary));
+    // The framer refuses exactly the boundaries `encode_part_header` refuses:
+    // both answer through one predicate.
+    let Ok(core) = Core::new(boundary, usize::MAX) else {
       return Err(RangeError::MalformedBoundary);
-    }
-    let reader = Self {
-      boundary,
-      body,
-      at: 0,
-      emitted: false,
     };
-    #[cfg(all(test, feature = "std"))]
-    golden::record(boundary, body, &Ok(reader.clone()));
-    Ok(reader)
+    Ok(Self {
+      body,
+      core,
+      fed: 0,
+      emitted: false,
+      terminal: None,
+    })
   }
 
   /// The next body part, or `Ok(None)` at the close-delimiter.
@@ -1531,9 +1476,8 @@ impl<'a> ByteRangesReader<'a> {
   /// Without that, `--SEP--` on its own would answer exactly as a body whose
   /// parts had all been read, and a truncated 206 would be indistinguishable
   /// from a complete one. Once the close-delimiter is read every later call
-  /// answers `Ok(None)` again — the cursor is still on that line, so the call
-  /// re-reads it — and anything after it, §5.1.1's `[CRLF epilogue]`, is never
-  /// looked at.
+  /// answers `Ok(None)` again, and anything after it, §5.1.1's
+  /// `[CRLF epilogue]`, is never looked at.
   ///
   /// **The close-delimiter is read to its end, not to its hyphens.** §5.1.1
   /// gives it `close-delimiter transport-padding [CRLF epilogue]`, so what may
@@ -1541,17 +1485,15 @@ impl<'a> ByteRangesReader<'a> {
   /// that opens an epilogue. Reading it to its hyphens alone answers `Ok(None)`
   /// for `--SEP--JUNK` too: a body whose TERMINATION the grammar refuses comes
   /// back as one that ended where it said it would, with the junk dropped in
-  /// silence. `delimiter_line` holds both of §5.1.1's delimiters to their
-  /// tails, and the answer for such a body is
-  /// [`RangeError::MalformedMultipart`].
+  /// silence. The framer holds both of §5.1.1's delimiters to their tails, and
+  /// the answer for such a body is [`RangeError::MalformedMultipart`].
   ///
-  /// # The cursor moves only on `Ok(Some)`
+  /// # An `Err` is every later call's answer too
   ///
-  /// An `Err` leaves it exactly where the failing call found it, so calling
-  /// again reports the same fault over the same bytes rather than a second,
-  /// different one further in. There is no recovery mode: a body whose framing
-  /// this cannot follow has no next part to resynchronise to, since the thing
-  /// that would locate one is the framing that failed.
+  /// Calling again reports the same fault rather than a second, different one
+  /// further in, and reads nothing. There is no recovery mode: a body whose
+  /// framing this cannot follow has no next part to resynchronise to, since the
+  /// thing that would locate one is the framing that failed.
   ///
   /// # Errors
   ///
@@ -1806,6 +1748,19 @@ impl<'a> ByteRangesReader<'a> {
   /// — including that a unit other than `bytes` comes back as an opaque span
   /// rather than being forced through a grammar that is not its unit's, and
   /// including the octet rule that span is held to.
+  ///
+  /// **A head with two faults answers the framer's fault.** The framer reads a
+  /// part's head whole before this reader reads a field in it, and it refuses
+  /// a head that holds a line beginning with the `dash-boundary`, or that the
+  /// body ends inside before its empty line. Either is
+  /// [`RangeError::MalformedMultipart`], whatever the head's other lines
+  /// carry: an earlier line this reader would refuse as
+  /// [`RangeError::NonAsciiPartHeader`],
+  /// [`RangeError::PartValueNotContiguous`],
+  /// [`RangeError::MalformedContentRange`] or
+  /// [`RangeError::InconsistentContentRange`] does not change that answer. A
+  /// head the framer accepts is read a line at a time and answers its first
+  /// fault, and a fault in a head still outranks one in the content below it.
   // Not `Iterator`: its `next` would have to answer
   // `Option<Result<Part<'a>, RangeError>>`, which puts a fault of the whole BODY
   // inside the sequence of its parts, and lets `while let Some(Ok(part))` treat a
@@ -1816,66 +1771,134 @@ impl<'a> ByteRangesReader<'a> {
   // does NOT apply here, since a `Part` borrows the body rather than the reader.
   #[allow(clippy::should_implement_trait)]
   pub fn next(&mut self) -> Result<Option<Part<'a>>, RangeError> {
+    if let Some(terminal) = self.terminal {
+      return terminal.map(|()| None);
+    }
+    let answer = self.read();
+    match answer {
+      Ok(Some(_)) => {}
+      Ok(None) => self.terminal = Some(Ok(())),
+      Err(error) => self.terminal = Some(Err(error)),
+    }
+    answer
+  }
+
+  /// What [`next`](Self::next) reads, before its answer is kept.
+  ///
+  /// It feeds the framer the rest of the body and pulls events until a part
+  /// has ended, the body has, or the framing has failed. The cursor stops at a
+  /// part's `PartEnd`: an `End` owed behind it is the next call's, and that
+  /// call's feed yields it. A cursor that runs out first means the body did,
+  /// and the framer's `finish` is then drained to its end within the same
+  /// call, so the framer is never fed after it.
+  fn read(&mut self) -> Result<Option<Part<'a>>, RangeError> {
     let body = self.body;
-    // WHICH region this scan crosses, because a line that begins with the
-    // `dash-boundary` and is no delimiter means opposite things in the two —
-    // §5.1.1 says to ignore it before the first delimiter line and §5.1 forbids
-    // it inside a part. `Scan` carries both sentences.
-    //
-    // The cursor is 0 for exactly the call that crosses §5.1.1's `[preamble
-    // CRLF]`: `new` sets it to 0 and `next` moves it only to a delimiter's own
-    // offset, which stands behind a part's content and so is never 0. On every
-    // later call it is already ON the line the previous call's `Scan::BodyPart`
-    // scan found and classified, so this asks the same question over the same
-    // bytes under the same rule.
-    let scan = if self.at == 0 {
-      Scan::Preamble
-    } else {
-      Scan::BodyPart
+    let Some(input) = body.get(self.fed..) else {
+      return Err(RangeError::MalformedMultipart);
     };
-    // The whole LINE, not the hyphens it opens with: `delimiter_line` is the
-    // one place a boundary delimiter is read, and it reads to the end of the
-    // line the grammar gives that line. Both of this function's delimiters go
-    // through it, so the line that ENDS a part is held to the same production
-    // as the line that begins one.
-    let (_, delimiter) = delimiter_line(body, self.boundary, self.at, scan)?;
-    let Delimiter::Ordinary { body_part: mut at } = delimiter else {
+    // The contiguous feed never reads its scratch.
+    let mut scratch = [0u8; 0];
+    let mut open: Option<OpenPart<'a>> = None;
+    let mut events = self.core.feed(input, &mut scratch);
+    loop {
+      // An event borrows the cursor, and a part is cut out of the body by its
+      // offsets, so a length is all that is kept of an event.
+      let pulled = match events.next() {
+        Some(Ok(Event::PartStart(head))) => Pulled::PartStart(head.len()),
+        Some(Ok(Event::Data(data))) => Pulled::Data(data.len()),
+        Some(Ok(Event::PartEnd)) => Pulled::PartEnd,
+        Some(Ok(Event::End)) => Pulled::End,
+        // Every fault the framer finds is a fault in the framing. With no head
+        // bound, `HeadTooLarge` is not among them.
+        Some(Err(_)) => return Err(RangeError::MalformedMultipart),
+        None => break,
+      };
+      match pulled {
+        Pulled::PartStart(head) => {
+          // The framer ends a part before it starts the next one.
+          if open.is_some() {
+            return Err(RangeError::MalformedMultipart);
+          }
+          // `consumed()` is at the part's first content byte. The head is read
+          // now, before any of the content, so a fault in the head outranks
+          // one in the content.
+          let start = self.fed.saturating_add(events.consumed());
+          open = Some(OpenPart::begin(body, events.boundary(), start, head)?);
+        }
+        Pulled::Data(len) => {
+          let Some(part) = open.as_mut() else {
+            return Err(RangeError::MalformedMultipart);
+          };
+          part.len = part.len.saturating_add(len);
+        }
+        Pulled::PartEnd => {
+          self.fed = self.fed.saturating_add(events.consumed());
+          let Some(part) = open else {
+            return Err(RangeError::MalformedMultipart);
+          };
+          return self.hand_over(part);
+        }
+        Pulled::End => {
+          if open.is_some() {
+            return Err(RangeError::MalformedMultipart);
+          }
+          return self.closed();
+        }
+      }
+    }
+    self.fed = self.fed.saturating_add(events.consumed());
+    // The body has ended. What its end proves is a close-delimiter line the
+    // body ended on the padding of: that line's `PartEnd` when it ends a part,
+    // then `End`. Anything else is a body cut short.
+    let (mut part_end, mut end, mut fault) = (false, false, false);
+    let mut owed = self.core.finish(&mut scratch);
+    while let Some(event) = owed.next() {
+      match event {
+        Ok(Event::PartEnd) => part_end = true,
+        Ok(Event::End) => end = true,
+        Ok(Event::PartStart(_) | Event::Data(_)) | Err(_) => fault = true,
+      }
+    }
+    if fault || !end {
+      return Err(RangeError::MalformedMultipart);
+    }
+    match open {
+      // The line ends this part, which is handed back now, and the body with
+      // it: every later call answers `Ok(None)`.
+      Some(part) if part_end => {
+        self.terminal = Some(Ok(()));
+        self.hand_over(part)
+      }
+      None if !part_end => self.closed(),
+      _ => Err(RangeError::MalformedMultipart),
+    }
+  }
+
+  /// The answer at a close-delimiter line that ends no part: `Ok(None)` behind
+  /// the body's parts, and a refusal for a body that had none.
+  fn closed(&self) -> Result<Option<Part<'a>>, RangeError> {
+    if self.emitted {
+      Ok(None)
+    } else {
       // RFC 2046 §5.1.1's `multipart-body` puts `body-part` between the opening
       // `dash-boundary` and the `close-delimiter`, unbracketed, so a body that
       // reaches this line having produced none is not a multipart body. Read
-      // off the cursor's own history rather than off the bytes, because the
+      // off the reader's own history rather than off the bytes, because the
       // bytes no longer say: this line looks the same whether it is the first
       // delimiter in the body or the seventh.
-      if !self.emitted {
-        return Err(RangeError::MalformedMultipart);
-      }
-      return Ok(None);
-    };
-    let headers = read_part_headers(body, self.boundary, &mut at)?;
-    let Some(content_range) = headers.content_range else {
-      return Err(RangeError::MalformedMultipart);
-    };
-    // WHICH of the two delimiters ends this part is not asked here — either
-    // one ends it, and the next call re-reads this same line to find out
-    // whether another part follows. That it is a delimiter AT ALL is asked,
-    // and it is asked now: a part framed by a line the grammar does not admit
-    // is not one this reader hands over and faults on afterwards.
-    //
-    // `Scan::BodyPart`, because this scan crosses the part's own content:
-    // RFC 2046 §5.1's "The boundary delimiter MUST NOT appear inside any of the
-    // encapsulated parts, on a line by itself or as the prefix of any line."
-    // makes a boundary-prefixed line in there a fault whatever its tail, so
-    // there is nothing here to walk past.
-    let (end, _) = delimiter_line(body, self.boundary, at, Scan::BodyPart)?;
-    // The delimiter's own CRLF is framing, not content — except where the part
-    // enclosed nothing, in which case the header block's empty line supplied it
-    // and there is no second CRLF to take off.
-    let content_end = if end == at {
-      at
-    } else {
-      end.saturating_sub(CRLF.len())
-    };
-    let Some(content) = body.get(at..content_end) else {
+      Err(RangeError::MalformedMultipart)
+    }
+  }
+
+  /// Hands `part` back once the delimiter line that ends it is proven: its
+  /// content by its offsets, the width test, and then the part.
+  fn hand_over(&mut self, part: OpenPart<'a>) -> Result<Option<Part<'a>>, RangeError> {
+    let body = self.body;
+    let Some(content) = part
+      .start
+      .checked_add(part.len)
+      .and_then(|end| body.get(part.start..end))
+    else {
       return Err(RangeError::MalformedMultipart);
     };
     // The two things this call has read, related to each other. RFC 9110
@@ -1926,8 +1949,8 @@ impl<'a> ByteRangesReader<'a> {
     // Checked throughout, and the conversion with it, so the rule is total on
     // every tier: `last >= first` is already `ContentRange::parse`'s guarantee,
     // and a width no `usize` holds is a width no slice on this target can have.
-    if headers.encoding.is_identity()
-      && let Some((first, last)) = content_range.incl_range()
+    if part.encoding.is_identity()
+      && let Some((first, last)) = part.content_range.incl_range()
     {
       let Some(width) = last.checked_sub(first).and_then(|span| span.checked_add(1)) else {
         return Err(RangeError::PartRangeMismatch);
@@ -1939,15 +1962,82 @@ impl<'a> ByteRangesReader<'a> {
         return Err(RangeError::PartRangeMismatch);
       }
     }
-    self.at = end;
     self.emitted = true;
     Ok(Some(Part {
-      content_range,
-      content_type: headers.content_type,
-      content_transfer_encoding: headers.encoding,
+      content_range: part.content_range,
+      content_type: part.content_type,
+      content_transfer_encoding: part.encoding,
       content,
     }))
   }
+}
+
+/// The part a call to [`ByteRangesReader::next`] is reading: its header block,
+/// read, and where its content lies in the body.
+struct OpenPart<'a> {
+  /// The part's `Content-Range`, which its header block has to carry.
+  content_range: ContentRange<'a>,
+  /// The part's `Content-Type`, where its header block carries one.
+  content_type: Option<MediaType<'a>>,
+  /// The part's `Content-Transfer-Encoding`.
+  encoding: PartEncoding<'a>,
+  /// Where the content begins in the body.
+  start: usize,
+  /// How many bytes of content the framer has handed out so far.
+  len: usize,
+}
+
+impl<'a> OpenPart<'a> {
+  /// The part a `PartStart` begins, with its header block read out of `body`.
+  ///
+  /// `start` is where the content begins, and `head` is how long the head is.
+  /// The head ends right in front of the blank line's CRLF, which ends right
+  /// in front of `start`.
+  fn begin(body: &'a [u8], boundary: &[u8], start: usize, head: usize) -> Result<Self, RangeError> {
+    let Some(mut at) = start
+      .checked_sub(CRLF.len())
+      .and_then(|at| at.checked_sub(head))
+    else {
+      return Err(RangeError::MalformedMultipart);
+    };
+    // Out of `body` itself, from the head's first byte: handed the head alone,
+    // `read_part_headers` would run off its end looking for the blank line.
+    // Every header rule, and the order they are asked in, stays that
+    // function's.
+    let headers = read_part_headers(body, boundary, &mut at)?;
+    // The framer and `read_part_headers` both end a line at its CRLF and
+    // nowhere else, so the header block this read is the head the framer read,
+    // and it ends where the content begins. That is checked, not assumed.
+    if at != start {
+      return Err(RangeError::MalformedMultipart);
+    }
+    // §15.3.7.2's MUST, asked as soon as the header block is read.
+    let Some(content_range) = headers.content_range else {
+      return Err(RangeError::MalformedMultipart);
+    };
+    Ok(Self {
+      content_range,
+      content_type: headers.content_type,
+      encoding: headers.encoding,
+      start,
+      len: 0,
+    })
+  }
+}
+
+/// What an event tells [`ByteRangesReader::next`]: the event without the bytes
+/// it borrows from the cursor. A part comes back by its offsets into the body,
+/// so a length is all the reader keeps of a head or of a run of content.
+#[derive(Debug, Copy, Clone)]
+enum Pulled {
+  /// `PartStart`, with the head's length.
+  PartStart(usize),
+  /// `Data`, with its length.
+  Data(usize),
+  /// `PartEnd`.
+  PartEnd,
+  /// `End`.
+  End,
 }
 
 /// Which field the line above belonged to, and — for one this reader collects —
@@ -2795,14 +2885,16 @@ struct PartHeaders<'a> {
 /// `dash-boundary` is inside the rule, and it is
 /// [`RangeError::MalformedMultipart`] here.
 ///
-/// It has to be refused HERE because nothing else can see it. RFC 822's
+/// The field grammar alone cannot see it. RFC 822's
 /// `field-name` is "1*<any CHAR, excluding CTLs, SPACE, and ":">", which
 /// `--SEP` satisfies — so `--SEP: x` is a well-formed field line that
 /// [`ByteRangesReader::next`] would otherwise walk past as a field it does not
-/// recognise, reporting the part that followed as ordinary input. The same
-/// shape appears one production over, on the delimiter's own tail; this is the
-/// header block's half of it, and [`delimiter_line`] is the content's. Between
-/// them §5.1.1's sentence covers every line of a `body-part`.
+/// recognise, reporting the part that followed as ordinary input. The framer
+/// refuses such a line before this function reads the head, and the rule stays
+/// here too, beside every other rule a header line is held to. The same shape
+/// appears one production over, on the delimiter's own tail; this is the
+/// header block's half of it, and the framer's tail rule is the content's.
+/// Between them §5.1.1's sentence covers every line of a `body-part`.
 ///
 /// A line so refused is NOT read as the delimiter it looks like, and the
 /// grammar is why rather than convenience: each field of `MIME-part-headers`
@@ -3019,6 +3111,239 @@ fn read_part_headers<'a>(
   }
 }
 
+/// The reader as it was before it was built on the framer, kept as an oracle:
+/// the tests compare the rebuilt [`ByteRangesReader`] with it over generated
+/// bodies.
+///
+/// Its fields and `next` are the base reader's, unchanged but for this name,
+/// and so are the scanners it reads with: [`Delimiter`], [`Scan`],
+/// [`delimiter_line`], [`delimiter_at`], [`past_padding`] and
+/// [`dash_boundary_from`], which only it uses. `new` is the base reader's
+/// too. [`ByteRangesReader`]'s own documentation describes what both answer:
+/// the two differ only where the two-fault precedence applies: a part's head
+/// with two faults, where the framer's own findings about it outrank the base
+/// reader's line rules. The golden module's `two_fault_exception` decides where.
+#[cfg(all(test, feature = "std"))]
+#[derive(Debug, Clone)]
+pub(super) struct BaseByteRangesReader<'a> {
+  /// The boundary parameter's value, without the `dash-boundary`'s hyphens.
+  boundary: &'a [u8],
+  /// The whole body, given once at [`BaseByteRangesReader::new`].
+  body: &'a [u8],
+  /// Where the next scan starts, always the beginning of a line: 0, or the
+  /// start of the boundary delimiter line that ended the last part.
+  ///
+  /// **And there is no second field saying the body ended.** A flag would be
+  /// state nothing could disagree with: [`BaseByteRangesReader::next`] moves this
+  /// only when it hands a part back, so once the close-delimiter has been read
+  /// this still points at that line's own first hyphen and every later call
+  /// re-reads it to the same answer. The terminal answer therefore has one
+  /// entrance — the `--` test in `next` — rather than a test and a flag that
+  /// could come to disagree about which bodies have ended.
+  at: usize,
+  /// Whether any part has been handed back yet.
+  ///
+  /// **Not the flag the field above refuses**, and the difference is which
+  /// question it answers. That one would have said the body HAS ENDED, which
+  /// the `--` test already decides from the bytes; this one records what the
+  /// bytes no longer show — that a `body-part` was read before the
+  /// close-delimiter line the cursor is now on. RFC 2046 §5.1.1's
+  /// `multipart-body` requires one:
+  ///
+  /// ```text
+  /// multipart-body := [preamble CRLF]
+  ///                   dash-boundary transport-padding CRLF
+  ///                   body-part *encapsulation
+  ///                   close-delimiter transport-padding
+  ///                   [CRLF epilogue]
+  /// ```
+  ///
+  /// with `body-part` unbracketed between the opening `dash-boundary` and the
+  /// `close-delimiter`, and RFC 9110 §14.6 says the same in prose: "The
+  /// "multipart/byteranges" media type includes one or more body parts, each
+  /// with its own Content-Type and Content-Range fields." So a body whose first
+  /// delimiter line is already the close-delimiter is not one, and without this
+  /// field nothing in the reader could tell it from a body whose parts were all
+  /// read — a truncated 206 answering exactly as a complete one does.
+  ///
+  /// It cannot come to disagree with the `--` test, because it is not a second
+  /// opinion about the same fact: `next` sets it in the one place it moves the
+  /// cursor, on the statement immediately after, and reads it only on the arm
+  /// the `--` test has already taken.
+  emitted: bool,
+}
+
+#[cfg(all(test, feature = "std"))]
+impl<'a> BaseByteRangesReader<'a> {
+  /// Opens the oracle over one whole body, as the base reader's `new` did.
+  ///
+  /// # Errors
+  ///
+  /// [`RangeError::MalformedBoundary`] when `boundary` is outside RFC 2046
+  /// §5.1.1's grammar for one.
+  pub fn new(boundary: &'a [u8], body: &'a [u8]) -> Result<Self, RangeError> {
+    if !is_boundary(boundary) {
+      return Err(RangeError::MalformedBoundary);
+    }
+    Ok(Self {
+      boundary,
+      body,
+      at: 0,
+      emitted: false,
+    })
+  }
+
+  /// The next body part, or `Ok(None)` at the close-delimiter, as the base
+  /// reader answered it.
+  ///
+  /// # Errors
+  ///
+  /// The base reader's: [`ByteRangesReader::next`]'s `# Errors`, without the
+  /// two-fault precedence.
+  // Not `Iterator`: its `next` would have to answer
+  // `Option<Result<Part<'a>, RangeError>>`, which puts a fault of the whole BODY
+  // inside the sequence of its parts, and lets `while let Some(Ok(part))` treat a
+  // body that was cut off mid-part exactly like one that reached its
+  // close-delimiter. The two are the distinction this signature exists to keep.
+  // `h1-proto`'s `Item` pump carries the same allow for the same shape of
+  // reason; `h3-proto`'s `Frames::next` carries it for a different one that
+  // does NOT apply here, since a `Part` borrows the body rather than the reader.
+  #[allow(clippy::should_implement_trait)]
+  pub fn next(&mut self) -> Result<Option<Part<'a>>, RangeError> {
+    let body = self.body;
+    // WHICH region this scan crosses, because a line that begins with the
+    // `dash-boundary` and is no delimiter means opposite things in the two —
+    // §5.1.1 says to ignore it before the first delimiter line and §5.1 forbids
+    // it inside a part. `Scan` carries both sentences.
+    //
+    // The cursor is 0 for exactly the call that crosses §5.1.1's `[preamble
+    // CRLF]`: `new` sets it to 0 and `next` moves it only to a delimiter's own
+    // offset, which stands behind a part's content and so is never 0. On every
+    // later call it is already ON the line the previous call's `Scan::BodyPart`
+    // scan found and classified, so this asks the same question over the same
+    // bytes under the same rule.
+    let scan = if self.at == 0 {
+      Scan::Preamble
+    } else {
+      Scan::BodyPart
+    };
+    // The whole LINE, not the hyphens it opens with: `delimiter_line` is the
+    // one place a boundary delimiter is read, and it reads to the end of the
+    // line the grammar gives that line. Both of this function's delimiters go
+    // through it, so the line that ENDS a part is held to the same production
+    // as the line that begins one.
+    let (_, delimiter) = delimiter_line(body, self.boundary, self.at, scan)?;
+    let Delimiter::Ordinary { body_part: mut at } = delimiter else {
+      // RFC 2046 §5.1.1's `multipart-body` puts `body-part` between the opening
+      // `dash-boundary` and the `close-delimiter`, unbracketed, so a body that
+      // reaches this line having produced none is not a multipart body. Read
+      // off the cursor's own history rather than off the bytes, because the
+      // bytes no longer say: this line looks the same whether it is the first
+      // delimiter in the body or the seventh.
+      if !self.emitted {
+        return Err(RangeError::MalformedMultipart);
+      }
+      return Ok(None);
+    };
+    let headers = read_part_headers(body, self.boundary, &mut at)?;
+    let Some(content_range) = headers.content_range else {
+      return Err(RangeError::MalformedMultipart);
+    };
+    // WHICH of the two delimiters ends this part is not asked here — either
+    // one ends it, and the next call re-reads this same line to find out
+    // whether another part follows. That it is a delimiter AT ALL is asked,
+    // and it is asked now: a part framed by a line the grammar does not admit
+    // is not one this reader hands over and faults on afterwards.
+    //
+    // `Scan::BodyPart`, because this scan crosses the part's own content:
+    // RFC 2046 §5.1's "The boundary delimiter MUST NOT appear inside any of the
+    // encapsulated parts, on a line by itself or as the prefix of any line."
+    // makes a boundary-prefixed line in there a fault whatever its tail, so
+    // there is nothing here to walk past.
+    let (end, _) = delimiter_line(body, self.boundary, at, Scan::BodyPart)?;
+    // The delimiter's own CRLF is framing, not content — except where the part
+    // enclosed nothing, in which case the header block's empty line supplied it
+    // and there is no second CRLF to take off.
+    let content_end = if end == at {
+      at
+    } else {
+      end.saturating_sub(CRLF.len())
+    };
+    let Some(content) = body.get(at..content_end) else {
+      return Err(RangeError::MalformedMultipart);
+    };
+    // The two things this call has read, related to each other. RFC 9110
+    // §15.3.7.2 requires the per-part field to correspond "to the range being
+    // enclosed in that body part", and under `bytes` — §14.1.2's unit, where a
+    // position is an octet offset and "the byte positions specified are
+    // inclusive" — the range `first-pos` through `last-pos` encloses
+    // `last - first + 1` octets. The delimiter has just said how many there
+    // are. A part where the two disagree states one width in its header and
+    // another in its framing, and §15.3.7.3's recombination happens AT the
+    // positions the header names.
+    //
+    // `incl_range` is `Some` for exactly the shape this can be asked of: `None`
+    // covers both §14.4's `unsatisfied-range`, which encloses no range and is
+    // reported rather than refused (see `Part::content_range`), and a unit
+    // other than `bytes`, whose positions §14.1.1 leaves to that unit — under
+    // `exampleunit 1.2-4.3` there is no arithmetic this crate may perform.
+    //
+    // And it is a WIRE width, so the comparison is asked only of a part whose
+    // wire octets are its enclosed octets. RFC 2046 §5.1 lets each body part
+    // carry a `Content-Transfer-Encoding` of its own; under one that is not an
+    // identity mechanism the two numbers count different things — `YWJj` is
+    // four octets for the three `bytes 0-2/3` encloses — and this crate cannot
+    // close the gap, being no-alloc. Skipped rather than refused, with
+    // `Part::content_transfer_encoding` telling the caller which of the two
+    // answers it is holding.
+    //
+    // The skip is a branch a SENDER selects, so it may never be selected by
+    // "whatever parses". TWO classifications reach it and they are licensed
+    // differently. `PartEncoding::Undecoded` is one of the two non-identity
+    // mechanisms §6.1 defines, a closed set `is_recognised_mechanism` names in
+    // full. `PartEncoding::Unrecognised` is a mechanism this crate cannot name
+    // at all, and what licenses ITS skip is a rule RFC 2045 §6.4 writes for
+    // exactly that case: "Any entity with an unrecognized
+    // Content-Transfer-Encoding must be treated as if it has a Content-Type of
+    // "application/octet-stream", regardless of what the Content-Type header
+    // field actually says." Under that rule the content is an opaque octet
+    // stream, so there is no claim left that the wire span is the enclosed
+    // span — and a message using a future registration is READ rather than
+    // refused whole, which a closed set of names would cost it.
+    //
+    // Either way the skip is visible in the answer rather than silent: the
+    // variant says which of the two it is, `mechanism` gives the token the
+    // sender wrote, and `Part::is_octet_stream_fallback` says whether the
+    // declared `Content-Type` still governs. `PartEncoding::Unrecognised`
+    // carries the argument, and `is_mechanism_syntax` the four states.
+    //
+    // Checked throughout, and the conversion with it, so the rule is total on
+    // every tier: `last >= first` is already `ContentRange::parse`'s guarantee,
+    // and a width no `usize` holds is a width no slice on this target can have.
+    if headers.encoding.is_identity()
+      && let Some((first, last)) = content_range.incl_range()
+    {
+      let Some(width) = last.checked_sub(first).and_then(|span| span.checked_add(1)) else {
+        return Err(RangeError::PartRangeMismatch);
+      };
+      let Ok(width) = usize::try_from(width) else {
+        return Err(RangeError::PartRangeMismatch);
+      };
+      if content.len() != width {
+        return Err(RangeError::PartRangeMismatch);
+      }
+    }
+    self.at = end;
+    self.emitted = true;
+    Ok(Some(Part {
+      content_range,
+      content_type: headers.content_type,
+      content_transfer_encoding: headers.encoding,
+      content,
+    }))
+  }
+}
+
 /// Which of RFC 2046 §5.1.1's two boundary delimiter lines a candidate line is.
 ///
 /// ```text
@@ -3051,6 +3376,7 @@ fn read_part_headers<'a>(
 /// [`Close`](Self::Close) to point, since §5.1.1 says of the epilogue that
 /// "implementations must ignore anything that appears before the first
 /// boundary delimiter line or after the last one".
+#[cfg(all(test, feature = "std"))]
 #[derive(Debug, Copy, Clone)]
 enum Delimiter {
   /// `dash-boundary transport-padding CRLF`, or the `delimiter
@@ -3095,6 +3421,7 @@ enum Delimiter {
 /// which `body-part := MIME-part-headers [CRLF *OCTET]` puts inside the same
 /// production, and stays a refusal for the reason [`BodyPart`](Self::BodyPart)
 /// is one.
+#[cfg(all(test, feature = "std"))]
 #[derive(Debug, Copy, Clone)]
 enum Scan {
   /// Across §5.1.1's `[preamble CRLF]`, where a prefix candidate that is no
@@ -3132,7 +3459,7 @@ enum Scan {
 /// CRLFs, in which case there are no header fields for the next part." So a
 /// delimiter line carrying anything else before its CRLF is
 /// [`RangeError::MalformedMultipart`], and this is where that is decided for
-/// both of [`ByteRangesReader::next`]'s delimiters.
+/// both of [`BaseByteRangesReader::next`]'s delimiters.
 ///
 /// The tail has to be READ, and the CLOSE-delimiter is where that bites first:
 /// without it `--SEP--JUNK` ends a body exactly as `--SEP--` does, so a body
@@ -3162,6 +3489,7 @@ enum Scan {
 /// Under [`Scan::Preamble`] such a line is not an error but text to walk past,
 /// so the refusal there is the first one: the body held no delimiter line at
 /// all.
+#[cfg(all(test, feature = "std"))]
 fn delimiter_line(
   body: &[u8],
   boundary: &[u8],
@@ -3208,6 +3536,7 @@ fn delimiter_line(
 ///
 /// The productions are quoted on [`delimiter_line`] and [`Delimiter`], which is
 /// where the tail rules and the epilogue argument live.
+#[cfg(all(test, feature = "std"))]
 fn delimiter_at(body: &[u8], boundary: &[u8], start: usize) -> Option<Delimiter> {
   let after = start
     .checked_add(DASHES.len())
@@ -3256,6 +3585,7 @@ fn delimiter_at(body: &[u8], boundary: &[u8], start: usize) -> Option<Delimiter>
 /// composer to emit any, and §5.1.1 says of the same bytes that "If a boundary
 /// delimiter line appears to end with white space, the white space must be
 /// presumed to have been added by a gateway, and must be deleted."
+#[cfg(all(test, feature = "std"))]
 fn past_padding(rest: &[u8]) -> Option<&[u8]> {
   let end = rest
     .iter()
@@ -3282,6 +3612,7 @@ fn past_padding(rest: &[u8]) -> Option<&[u8]> {
 /// skipped as preamble text or refused as a line inside a `body-part`,
 /// depending on which of RFC 2046's two rules covers the region it is in — a
 /// distinction the answer here deliberately does not make.
+#[cfg(all(test, feature = "std"))]
 fn dash_boundary_from(body: &[u8], boundary: &[u8], from: usize) -> Option<usize> {
   let mut at = from;
   loop {
@@ -3300,27 +3631,24 @@ fn dash_boundary_from(body: &[u8], boundary: &[u8], from: usize) -> Option<usize
 ///
 /// Only CRLF: RFC 2046 §5.1.1's framing is spelled in it throughout —
 /// `delimiter := CRLF dash-boundary`, `discard-text := *(*text CRLF) *text` —
-/// and a bare LF is not a line break in it. So a body framed with bare LFs has
-/// no line this can end and no candidate line after its first: it is
-/// [`RangeError::MalformedMultipart`] rather than a silently different parse of
-/// the same bytes.
+/// and a bare LF is not a line break in it. `read_part_headers` ends each field
+/// line of a head with this, and the test oracle ends each line of its
+/// whole-body scans with it. So a bare LF ends nothing, and a body framed with
+/// bare LFs has no line either can end: it is [`RangeError::MalformedMultipart`]
+/// rather than a silently different parse of the same bytes.
 fn past_crlf(body: &[u8], from: usize) -> Option<usize> {
   let rest = body.get(from..)?;
   let at = rest.windows(CRLF.len()).position(|pair| pair == CRLF)?;
   from.checked_add(at)?.checked_add(CRLF.len())
 }
 
-/// The golden file the reader's tests replay: its recorder, its record format,
-/// and G2's exception predicate.
+/// The golden file the reader's tests replay: its record format, and the
+/// two-fault precedence's exception predicate.
 ///
-/// # The recorder
-///
-/// Inert unless [`PATH_VAR`] names a file. With it set,
-/// `cargo test -p http-semantics --all-features` leaves at that path one line
-/// per distinct `(boundary, body)` any unit test hands to `new`, inputs built
-/// inside loops included. The lines are in key order and the file is
-/// rewritten whole on every new record, so its bytes do not depend on the
-/// order the tests ran in.
+/// The file was recorded from the base reader, before the reader was built on
+/// the framer, and the recorder that wrote it is gone, so the file cannot be
+/// regenerated from the reader it now checks. The three two-fault records are
+/// the only lines changed since, each to the rebuilt reader's answer.
 ///
 /// # A record
 ///
@@ -3337,55 +3665,9 @@ fn past_crlf(body: &[u8], from: usize) -> Option<usize> {
 #[cfg(all(test, feature = "std"))]
 pub(super) mod golden {
   use super::{
-    ByteRangesReader, CRLF, DASHES, Delimiter, RangeError, Scan, delimiter_line, is_boundary,
-    past_crlf,
+    BaseByteRangesReader, ByteRangesReader, CRLF, DASHES, Delimiter, RangeError, Scan,
+    delimiter_line, is_boundary, past_crlf,
   };
-  use std::{
-    collections::BTreeMap,
-    env, fs,
-    sync::{Mutex, PoisonError},
-  };
-
-  /// The environment variable that names the file [`record`] writes.
-  const PATH_VAR: &str = "FULMAR_BYTERANGES_GOLDEN";
-
-  /// Every record this test process has taken, by key.
-  static RECORDS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
-
-  /// Records what `new` answered over `boundary` and `body`, when [`PATH_VAR`]
-  /// names a file.
-  ///
-  /// # Panics
-  ///
-  /// When the record does not read back, when one input is recorded with two
-  /// different answers, or when the file cannot be written.
-  pub(super) fn record(
-    boundary: &[u8],
-    body: &[u8],
-    opened: &Result<ByteRangesReader<'_>, RangeError>,
-  ) {
-    let Some(path) = env::var_os(PATH_VAR).filter(|path| !path.is_empty()) else {
-      return;
-    };
-    let text = line(boundary, body, opened);
-    assert!(!text.contains('\n'), "a record across two lines: {text}");
-    assert_eq!(
-      parse(&text),
-      Some((boundary.to_vec(), body.to_vec())),
-      "a record that does not read back: {text}"
-    );
-    let mut records = RECORDS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(held) = records.insert(key(boundary, body), text.clone()) {
-      assert_eq!(held, text, "one input recorded with two answers");
-      return;
-    }
-    let mut file = String::new();
-    for record in records.values() {
-      file.push_str(record);
-      file.push('\n');
-    }
-    fs::write(path, file).expect("the golden file is written");
-  }
 
   /// The record of what `new` answered over `boundary` and `body`, without its
   /// line break.
@@ -3466,14 +3748,14 @@ pub(super) mod golden {
       .and_then(|value| u8::try_from(value).ok())
   }
 
-  /// The call at which G2's two-fault precedence replaces this reader's answer
-  /// with `Err(MalformedMultipart)`, or `None` where it replaces nothing.
+  /// The call at which the two-fault precedence replaces the base reader's
+  /// answer with `Err(MalformedMultipart)`, or `None` where it replaces nothing.
   ///
   /// The two-fault precedence lets the framer's own findings in a part's head
   /// outrank the line rules `read_part_headers` applies. The answer changes at
   /// the call where both of these hold, and at every call after it:
   ///
-  /// - this reader answers `NonAsciiPartHeader`, `PartValueNotContiguous`,
+  /// - the base reader answers `NonAsciiPartHeader`, `PartValueNotContiguous`,
   ///   `MalformedContentRange` or `InconsistentContentRange`, which only
   ///   `read_part_headers` answers;
   /// - that part's head, split on CRLF from its first byte, reaches a line
@@ -3483,13 +3765,13 @@ pub(super) mod golden {
   /// The two encoding refusals `read_part_headers` also makes are decided at
   /// the empty line, so no head they are made in meets the second condition.
   ///
-  /// The reader is built here rather than by `new`, so the predicate's own
-  /// inputs never reach the recorder.
-  pub(crate) fn g2_exception(boundary: &[u8], body: &[u8]) -> Option<usize> {
+  /// It drives the oracle, [`BaseByteRangesReader`], built here, and never the
+  /// rebuilt reader whose answers it predicts.
+  pub(crate) fn two_fault_exception(boundary: &[u8], body: &[u8]) -> Option<usize> {
     if !is_boundary(boundary) {
       return None;
     }
-    let mut reader = ByteRangesReader {
+    let mut reader = BaseByteRangesReader {
       boundary,
       body,
       at: 0,
@@ -3514,11 +3796,11 @@ pub(super) mod golden {
   /// The two-fault precedence's second condition, for the head of the call
   /// `reader` last failed.
   ///
-  /// This reader's cursor moves only on `Ok(Some)`, so it still stands where
+  /// The oracle's cursor moves only on `Ok(Some)`, so it still stands where
   /// the failed call began, and that call's own `delimiter_line` finds the
   /// head's first byte again. The lines are walked with `past_crlf`, and the
   /// dash-boundary test is the prefix comparison of `dash_boundary_from`.
-  fn head_reaches_a_dash_line_or_the_end(reader: &ByteRangesReader<'_>) -> bool {
+  fn head_reaches_a_dash_line_or_the_end(reader: &BaseByteRangesReader<'_>) -> bool {
     let scan = if reader.at == 0 {
       Scan::Preamble
     } else {

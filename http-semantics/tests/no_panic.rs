@@ -17,7 +17,8 @@
 //! `TagList::parse`, `RangesSpecifier::parse`, `RangesSpecifier::resolve`,
 //! `ContentRange::parse`, `ContentRange::encode`, `auth::auth_param`,
 //! `auth::token68_end`, `auth::credentials`, `auth::challenges`,
-//! `auth::auth_info` and `multipart::Framer` are each link-checked via
+//! `auth::auth_info`, `multipart::Framer` and
+//! `range::multipart::ByteRangesReader` are each link-checked via
 //! `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list walk, whose
 //! cursors run over borrowed field lines the caller supplies, whose member
 //! boundaries cross the §5.2 join, and whose `parameter` production is chosen
@@ -38,7 +39,8 @@
 //! entry points that read one credential, a list of challenges, and a bare
 //! parameter list. Then RFC 2046 §5.1's multipart framer: both of its feeds,
 //! the carry and the scratch head, through the one instantiation its event
-//! code needs.
+//! code needs. And the `multipart/byteranges` reader built on that framer,
+//! whose parts come back by their offsets into the body.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -217,7 +219,7 @@ use http_semantics::{
     Acceptability, Direction, VaryMember, accept_charset, accept_encoding, accept_language,
     encoding_acceptability, vary,
   },
-  range::{ContentRange, RangesSpecifier, Resolved},
+  range::{ContentRange, RangesSpecifier, Resolved, multipart::ByteRangesReader},
   validator::{EntityTag, TagList},
 };
 
@@ -2424,6 +2426,126 @@ fn framer_is_panic_free() {
       black_box(64),
       black_box(&held)
     ),
+    0
+  );
+}
+
+// ── multipart/byteranges, read back ───────────────────────────────────────────
+//
+// WHAT IS NOT PROVEN HERE, said where the coverage is claimed rather than left
+// to be inferred from its absence:
+//
+// * **A part's accessors beyond the ones the shim reads.** It reads the
+//   content, the range's positions, whether a type is present and whether the
+//   encoding is an identity. `top_level_type`, `is_octet_stream_fallback` and
+//   the media type's own accessors only classify a value `next` has already
+//   handed back.
+//
+// What IS proven, beyond `new` and `next`: everything `next` reaches. That is
+// the framer's contiguous feed, the offsets each part is cut out of the body
+// by, and the whole re-read of each head behind them, `read_part_headers` and
+// the field parsers it calls. The reader is built inside the shim and then
+// passed through `black_box`, so the state each call starts from is opaque to
+// it.
+
+no_panic_shim! {
+  /// Shim over `range::multipart::ByteRangesReader` — `new`, then `next` up to
+  /// the first answer that is not a part and one call more, with each part's
+  /// content and fields read.
+  ///
+  /// The reader is BUILT inside, from a boundary and a body that each arrive
+  /// opaque, and then goes through `black_box` itself: see the section comment
+  /// above. Its offset arithmetic is what is new — each part is cut out of the
+  /// body at offsets the framer's events give, and each head is read again out
+  /// of the body at an offset worked back from them.
+  ///
+  /// Returns a digest of every answer, so nothing here is optimized out as
+  /// unused.
+  fn shim_byte_ranges_reader(boundary: &[u8], body: &[u8]) -> usize {
+    let Ok(reader) = ByteRangesReader::new(boundary, body) else {
+      return 0;
+    };
+    let mut reader = black_box(reader);
+    let mut seen = 1usize;
+    // Every part takes a delimiter line, so a body holds fewer parts than
+    // bytes; the bound only keeps the loop finite on its face.
+    for _ in 0..=body.len() {
+      match reader.next() {
+        Ok(Some(part)) => {
+          let (first, last) = part.content_range().incl_range().unwrap_or((0, 0));
+          seen = seen
+            .wrapping_add(part.content().len())
+            .wrapping_add(first as usize)
+            .wrapping_add(last as usize)
+            .wrapping_add(usize::from(part.content_type().is_some()))
+            .wrapping_add(usize::from(part.content_transfer_encoding().is_identity()));
+        }
+        Ok(None) => {
+          seen = seen.wrapping_add(2);
+          break;
+        }
+        Err(_) => {
+          seen = seen.wrapping_add(3);
+          break;
+        }
+      }
+    }
+    // One call more, which gives the answer the last one ended on.
+    seen.wrapping_add(match reader.next() {
+      Ok(Some(_)) => 7,
+      Ok(None) => 2,
+      Err(_) => 3,
+    })
+  }
+}
+
+#[test]
+fn byte_ranges_reader_is_panic_free() {
+  // Two parts behind a preamble, with an epilogue behind the close line.
+  let two_parts = b"preamble\r\n--SEP\r\nContent-Type: text/plain\r\n\
+                    Content-Range: bytes 0-1/4\r\n\r\nab\r\n--SEP\r\n\
+                    Content-Range: bytes 2-3/4\r\n\r\ncd\r\n--SEP--\r\nepilogue";
+  assert!(
+    shim_byte_ranges_reader(
+      black_box(b"SEP".as_slice()),
+      black_box(two_parts.as_slice())
+    ) > 3
+  );
+  // A body that ends on its close line's padding, so the part comes back from
+  // the framer's `finish`; and a part under an encoding that is no identity,
+  // whose width is not tested.
+  for body in [
+    b"--SEP\r\nContent-Range: bytes 0-0/1\r\n\r\na\r\n--SEP-- \t".as_slice(),
+    b"--SEP\r\nContent-Type: text/plain; charset=us-ascii (c)\r\n\
+      Content-Transfer-Encoding: base64\r\nContent-Range: bytes 0-2/3\r\n\r\n\
+      YWJj\r\n--SEP--\r\n",
+  ] {
+    assert!(shim_byte_ranges_reader(black_box(b"SEP".as_slice()), black_box(body)) > 3);
+  }
+  // A head with a line outside US-ASCII above a dash-boundary line; a head
+  // fault above a fault in the content; a width that does not fit; a body with
+  // no part; and a body that runs out inside a part.
+  for body in [
+    b"--SEP\r\nX-Note: caf\xc3\xa9\r\n--SEP: x\r\n\r\nab\r\n--SEP--\r\n".as_slice(),
+    b"--SEP\r\nX-Note: caf\xc3\xa9\r\nContent-Range: bytes 0-1/2\r\n\r\nab\r\n--SEPX\r\n--SEP--\r\n",
+    b"--SEP\r\nContent-Range: bytes 0-9/10\r\n\r\nabc\r\n--SEP--\r\n",
+    b"--SEP--\r\n",
+    b"--SEP\r\nContent-Range: bytes 0-1/2\r\n\r\nab",
+  ] {
+    assert!(shim_byte_ranges_reader(black_box(b"SEP".as_slice()), black_box(body)) > 0);
+  }
+  // The 70-byte boundary, over a body that holds none of it.
+  assert!(
+    shim_byte_ranges_reader(
+      black_box(
+        b"----=_Part_123_4567890.abc defghij(klm)nopq+rst,uvwxyz/ABC:DEFG=HIJ?'Z".as_slice()
+      ),
+      black_box(b"x".as_slice())
+    ) > 0
+  );
+  // Refused at construction: a boundary that ends in a space.
+  assert_eq!(
+    shim_byte_ranges_reader(black_box(b"a ".as_slice()), black_box(two_parts.as_slice())),
     0
   );
 }

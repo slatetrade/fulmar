@@ -635,6 +635,12 @@ impl Events<'_> {
     self.consumed
   }
 
+  /// The boundary of the body this cursor reads, without the dash-boundary's
+  /// hyphens.
+  pub(crate) fn boundary(&self) -> &[u8] {
+    self.core.boundary()
+  }
+
   /// One feed cursor's step: the next event, or `None` once the input proves
   /// nothing more.
   fn read(&mut self) -> Option<Step> {
@@ -1214,6 +1220,15 @@ impl Core {
       mark: 0,
       consumed: 0,
     }
+  }
+
+  /// The boundary the framer was built with: the stored delimiter behind its
+  /// `CRLF "--"`.
+  pub(crate) fn boundary(&self) -> &[u8] {
+    self
+      .stored
+      .get(OPENING.len()..usize::from(self.delimiter))
+      .unwrap_or_default()
   }
 
   /// The part of `scratch` the framer works in: at most `max_head` bytes, and
