@@ -535,6 +535,106 @@ fn fold_stopping_alone<S: AsMut<[u8]>>(framer: &mut Framer<S>, body: &[u8], chun
   fold
 }
 
+/// Asserts that the `suffix` a dropped discontiguous cursor left unconsumed may
+/// be offered again in any split: whole, cut once at every point, and a byte
+/// at a time.
+///
+/// Each split is fed, piece by piece, to a copy of `framer` that has folded
+/// `fold` so far, and every piece must be consumed whole. The copy is then fed
+/// `later`, the rest of the body, whole, and finished. Every split must fold to
+/// what the whole suffix folds to.
+fn every_reoffer_folds_alike<const N: usize>(
+  framer: &Framer<[u8; N]>,
+  fold: &Fold,
+  suffix: &[u8],
+  later: &[u8],
+) {
+  let run = |cuts: &[usize]| {
+    let mut copy = framer.clone();
+    let mut folded = fold.clone();
+    let mut from = 0;
+    for to in cuts.iter().copied().chain(core::iter::once(suffix.len())) {
+      let piece = &suffix[from..to];
+      from = to;
+      let consumed = drain(&mut copy.feed(piece), &mut folded);
+      if folded.error.is_none() {
+        assert_eq!(
+          consumed,
+          piece.len(),
+          "a piece of {} is consumed whole: {}",
+          suffix.escape_ascii(),
+          piece.escape_ascii()
+        );
+      }
+    }
+    drain(&mut copy.feed(later), &mut folded);
+    drain(&mut copy.finish(), &mut folded);
+    folded
+  };
+  let whole = run(&[]);
+  for cut in 1..suffix.len() {
+    run(&[cut]).assert_same(
+      &whole,
+      format_args!("{} offered again, cut at {cut}", suffix.escape_ascii()),
+    );
+  }
+  run(bytewise(suffix)).assert_same(
+    &whole,
+    format_args!("{} offered again a byte at a time", suffix.escape_ascii()),
+  );
+}
+
+/// A discontiguous caller that pulls one event from each cursor and drops the
+/// cursor, then offers what was left unconsumed again on its own, with `body`
+/// in `chunk`-byte inputs. At each stop it first checks, with
+/// [`every_reoffer_folds_alike`], every split in which that suffix could come
+/// back.
+fn fold_stopping_and_reoffering<const N: usize>(
+  framer: &mut Framer<[u8; N]>,
+  body: &[u8],
+  chunk: usize,
+) -> Fold {
+  let mut fold = Fold::new();
+  // The current input is `body[at..end]`.
+  let (mut at, mut end) = (0, 0);
+  loop {
+    let rest = &body[at..end];
+    let (yielded, consumed) = {
+      let mut events = framer.feed(rest);
+      let yielded = match events.next() {
+        Some(event) => {
+          fold.apply(event);
+          true
+        }
+        None => false,
+      };
+      (yielded, events.consumed())
+    };
+    if fold.error.is_some() {
+      break;
+    }
+    if yielded {
+      every_reoffer_folds_alike(framer, &fold, &rest[consumed..], &body[end..]);
+    } else {
+      assert_eq!(
+        consumed,
+        rest.len(),
+        "an input is consumed whole once its cursor answers None"
+      );
+    }
+    at += consumed;
+    if at == end {
+      if end < body.len() {
+        end = (end + chunk).min(body.len());
+      } else if !yielded {
+        break;
+      }
+    }
+  }
+  drain(&mut framer.finish(), &mut fold);
+  fold
+}
+
 /// Calls `run` with the cuts of every split of a `len`-byte body into one, two
 /// or three pieces, none of them empty.
 fn for_each_split(len: usize, mut run: impl FnMut(&[usize])) {
@@ -1666,6 +1766,94 @@ fn every_other_body_folds_alike_when_the_caller_stops_after_each_event() {
   });
 }
 
+// A discontiguous caller that stops after each event may offer what was left
+// unconsumed again in any split, pieces shorter than what the framer read past
+// its last event included. Cut once at every point, and a byte at a time, the
+// suffix folds to what it folds to whole, and every piece is consumed whole.
+// Over every compact body, in 5-byte inputs and whole.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn every_split_of_a_dropped_cursors_suffix_folds_alike() {
+  for_each_compact(|generated| {
+    let body = generated.body.as_slice();
+    for chunk in [5, body.len().max(1)] {
+      let mut framer =
+        Framer::with_scratch(generated.boundary, [0u8; BOTH_HEAD], BOTH_HEAD).unwrap();
+      let fold = fold_stopping_and_reoffering(&mut framer, body, chunk);
+      check_generated(
+        generated,
+        &fold,
+        "stopping after each event, every split of each suffix offered again",
+      );
+    }
+  });
+}
+
+// A cursor dropped right after an event it handed out with a read past
+// `consumed()` has read bytes it did not consume: a delimiter it committed, the
+// start of a possible one at an input's end, or the bytes of a broken match
+// behind a carry. The discontiguous feed gives them back, so the unconsumed
+// suffix may come back a byte at first: that byte is consumed, and the rest, in
+// pieces, gives the same events.
+#[test]
+fn a_reoffer_shorter_than_what_was_read_ahead_resumes() {
+  /// Feeds `input` and pulls every event, which must be `expected`, and then
+  /// `None` with the whole input consumed.
+  fn feed_all<const N: usize>(framer: &mut Framer<[u8; N]>, input: &[u8], expected: &[Event<'_>]) {
+    let mut events = framer.feed(input);
+    for event in expected {
+      assert_eq!(events.next(), Some(Ok(*event)), "{}", input.escape_ascii());
+    }
+    assert_eq!(events.next(), None, "{}", input.escape_ascii());
+    assert_eq!(events.consumed(), input.len(), "{}", input.escape_ascii());
+  }
+
+  // A committed delimiter, behind the `Data`: the input that first exposed this.
+  let mut framer = Framer::with_scratch(b"B", [0u8; 0], 0).unwrap();
+  {
+    let mut events = framer.feed(b"--B\r\n\r\nx\r\n--B--\r\n");
+    assert_eq!(
+      events.next(),
+      Some(Ok(Event::PartStart(PartHead { bytes: b"" })))
+    );
+    assert_eq!(events.next(), Some(Ok(Event::Data(b"x"))));
+    assert_eq!(events.consumed(), 8);
+  }
+  feed_all(&mut framer, b"\r", &[]);
+  feed_all(&mut framer, b"\n--", &[]);
+  feed_all(&mut framer, b"B--\r\n", &[Event::PartEnd, Event::End]);
+
+  // The start of a possible delimiter at the input's end, behind the `Data`.
+  let mut framer = Framer::with_scratch(b"B", [0u8; 0], 0).unwrap();
+  {
+    let mut events = framer.feed(b"--B\r\n\r\nx\r\n--");
+    assert!(matches!(events.next(), Some(Ok(Event::PartStart(_)))));
+    assert_eq!(events.next(), Some(Ok(Event::Data(b"x"))));
+    assert_eq!(events.consumed(), 8);
+  }
+  feed_all(&mut framer, b"\r", &[]);
+  feed_all(&mut framer, b"\n--B--\r\n", &[Event::PartEnd, Event::End]);
+
+  // The bytes of a match broken behind a carry: content, handed out after it.
+  let mut framer = Framer::with_scratch(b"B", [0u8; 0], 0).unwrap();
+  feed_all(
+    &mut framer,
+    b"--B\r\n\r\nx\r",
+    &[Event::PartStart(PartHead { bytes: b"" }), Event::Data(b"x")],
+  );
+  {
+    let mut events = framer.feed(b"\n-y\r\n--B--\r\n");
+    assert_eq!(events.next(), Some(Ok(Event::Data(b"\r"))));
+    assert_eq!(events.consumed(), 0);
+  }
+  feed_all(&mut framer, b"\n", &[Event::Data(b"\n")]);
+  feed_all(
+    &mut framer,
+    b"-y\r\n--B--\r\n",
+    &[Event::Data(b"-y"), Event::PartEnd, Event::End],
+  );
+}
+
 /// A body whose close line ends the input.
 const CLOSED: &[u8] = b"--B\r\n\r\nx\r\n--B--\r\n";
 
@@ -1784,8 +1972,11 @@ fn an_owed_end_does_not_move_consumed() {
 }
 
 // A cursor dropped right after the `Data` in front of a committed delimiter has
-// read that delimiter already, so an empty feed, which is shorter than what the
-// framer has read at its front, must read nothing and consume nothing.
+// read that delimiter already. The contiguous feed keeps it read, so an empty
+// feed, shorter than what that framer has read at its front, reads nothing. The
+// discontiguous feed gives it back, and an empty input holds nothing to read.
+// Either way the empty feed yields and consumes nothing, and the suffix offered
+// again gives the same events.
 #[test]
 fn an_empty_feed_after_a_cursor_dropped_before_a_delimiter_reads_nothing() {
   for mut framer in EitherFeed::both(b"B") {
@@ -2694,12 +2885,12 @@ fn a_scratch_that_shrinks_in_content_is_refused_by_the_next_feed() {
   }
 }
 
-// An input shorter than the bytes a dropped cursor had already read at its
-// front reads nothing, but over a scratch that has shrunk it is refused all the
-// same, so the shrink cannot pass unseen: a scratch that comes back whole for
-// the next feed finds the body already ended in the error.
+// An empty feed after a cursor dropped with a delimiter read behind its last
+// event yields nothing over a whole scratch. Over a scratch that has shrunk it
+// is refused all the same, so the shrink cannot pass unseen: a scratch that
+// comes back whole for the next feed finds the body already ended in the error.
 #[test]
-fn an_input_shorter_than_what_was_read_is_refused_over_a_shrunken_scratch() {
+fn an_empty_feed_after_a_dropped_cursor_is_refused_over_a_shrunken_scratch() {
   // Measured at 1 byte and fed with 1, then 0 for the empty feed, then 1 again.
   let body: &[u8] = b"--B\r\n\r\nx\r\n--B--\r\n";
   let mut framer = Framer::with_scratch(b"B", Fickle::new(&[1, 1, 0, 1]), 1).unwrap();
@@ -3145,7 +3336,9 @@ fn a_sample_of_the_corpus_folds_alike() {
 // What the corpus-sized tests above run in both feeds, on a sample small
 // enough for miri: the held-prefix and one-dash rows, each cut into one, two or
 // three pieces at every point; one fixture, cut once at every point; and a
-// discontiguous caller that stops after each event, over the held-prefix rows.
+// discontiguous caller that stops after each event, over the held-prefix rows,
+// offering each suffix again in every split. Those rows' heads are empty, so a
+// bound of `BOTH_HEAD` answers as their own does.
 #[test]
 fn a_sample_of_the_corpus_folds_alike_in_both_feeds() {
   let mut scratch = [0u8; ROOMY];
@@ -3182,6 +3375,13 @@ fn a_sample_of_the_corpus_folds_alike_in_both_feeds() {
       Framer::with_scratch(row.boundary, &mut scratch[..row.max_head], row.max_head).unwrap();
     let fold = fold_stopping_alone(&mut framer, row.body, 1);
     check_row(row, &fold, format_args!("stopping after each event"));
+    let mut framer = Framer::with_scratch(row.boundary, [0u8; BOTH_HEAD], BOTH_HEAD).unwrap();
+    let fold = fold_stopping_and_reoffering(&mut framer, row.body, row.body.len());
+    check_row(
+      row,
+      &fold,
+      format_args!("stopping after each event, every split of each suffix offered again"),
+    );
   }
 }
 

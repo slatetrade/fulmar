@@ -375,12 +375,14 @@ impl<S: AsMut<[u8]>> Framer<S> {
   /// The cursor is lazy, and reads only as far as the event it hands back.
   ///
   /// Under the contiguous feed the bytes after [`Events::consumed`] are not
-  /// consumed: offer them again, at the front of the next input. Under the
+  /// consumed, and the caller must offer them again, at the front of the next
+  /// input. There, an input shorter than the bytes the framer has already read
+  /// at its front is not read at all, and consumes nothing. Under the
   /// discontiguous feed the input is consumed whole once the cursor has
   /// answered `None`. A cursor dropped before then leaves the bytes after
   /// [`Events::consumed`] unconsumed, and they may be offered again on their
-  /// own. In either feed, an input shorter than the bytes the framer has
-  /// already read at its front is not read at all, and consumes nothing.
+  /// own, in pieces of any length: they give the same events as if offered
+  /// whole, and each piece is consumed whole in turn.
   ///
   /// An error is the exception to all of this: the body has ended in it, so
   /// nothing is read, consumed or yielded after it, and the bytes after
@@ -661,19 +663,22 @@ impl Events<'_> {
   /// It is 0 on a [`Framer::finish`] cursor. An `End` that an earlier cursor
   /// left owed does not move it, and neither does a `Data` handed out of the
   /// discontiguous feed's carry, the bytes an earlier input ended on. Once the
-  /// cursor has answered `None`, it points past everything consumed: under the
-  /// discontiguous feed the whole input, and under the contiguous feed the
-  /// whole input but for a part head or bytes that may begin a delimiter
-  /// running past its end. Once the body has ended it is the whole input in
-  /// both. It stays 0 on a cursor that reads nothing: a feed after an error,
-  /// after [`Framer::finish`], or shorter than the bytes the framer has already
+  /// cursor has answered `None` and the body has not failed, it points past
+  /// everything consumed: under the discontiguous feed the whole input, and
+  /// under the contiguous feed the whole input but for a part head or bytes
+  /// that may begin a delimiter running past its end. Once the body has ended
+  /// without an error it is the whole input in both. It stays 0 on a cursor
+  /// that reads nothing: a feed after an error, after [`Framer::finish`], or,
+  /// under the contiguous feed, shorter than the bytes the framer has already
   /// read at its front.
   ///
   /// A cursor may be dropped after any event. Every byte after this point is
   /// then unconsumed, and the next input begins with it: the contiguous feed's
-  /// caller offers it at the front of its next input, and the discontiguous
-  /// feed's may offer it on its own. After an error this stays where it was
-  /// before the call that yielded the error.
+  /// caller must offer it at the front of its next input, and the discontiguous
+  /// feed's may offer it on its own, in pieces of any length. An error is the
+  /// exception, because the body has ended in it and no input is read again:
+  /// there this stays where it was before the call that yielded the error, and
+  /// the bytes after it are not offered.
   pub fn consumed(&self) -> usize {
     self.consumed
   }
@@ -749,8 +754,8 @@ impl Events<'_> {
   }
 
   /// The step of a cursor that reads no input: a feed after
-  /// [`Framer::finish`], or one shorter than the bytes the framer has already
-  /// read at its front. It yields an owed `End`, and nothing else.
+  /// [`Framer::finish`], or a contiguous one shorter than the bytes the framer
+  /// has already read at its front. It yields an owed `End`, and nothing else.
   fn owed(&mut self) -> Option<Step> {
     if self.core.state != State::EndOwed {
       return None;
@@ -935,6 +940,7 @@ impl Events<'_> {
           end: start,
         };
         self.mark = start;
+        self.give_back(start);
         self.settle(start);
         return Flow::Yield(data);
       }
@@ -985,6 +991,7 @@ impl Events<'_> {
             end: start,
           };
           self.mark = self.pos;
+          self.give_back(start);
           self.settle(start);
           Flow::Yield(data)
         } else {
@@ -1001,6 +1008,7 @@ impl Events<'_> {
         }
         // The carry was content after all, and it comes before any of this
         // input's. Nothing more of this input is consumed by it.
+        self.give_back(self.consumed);
         self.settle(self.consumed);
         Flow::Yield(Step::Carry {
           form: current.form,
@@ -1069,13 +1077,36 @@ impl Events<'_> {
     }
   }
 
+  /// Under the discontiguous feed, gives the bytes from `to` to where this
+  /// read stopped back to the input: the read goes on from `to`, in a part's
+  /// content, mid-line.
+  ///
+  /// Three events are handed out with the read past `to`, where they are
+  /// consumed: the `Data` in front of a delimiter that is committed, the
+  /// `Data` in front of bytes at an input's end that may begin one, and a
+  /// carry that proved to be content. The contiguous feed keeps the bytes
+  /// behind them read, and its caller offers them again with more appended.
+  /// The discontiguous feed's caller may offer them again in pieces of any
+  /// length, so it keeps none, and reads them again: at most a delimiter's 74.
+  /// Reading them again from content mid-line finds the same answers. In the
+  /// first two they are a CRLF match that began at `to` with its CR, and in
+  /// the third the matched bytes of a broken match, which hold no CR.
+  fn give_back(&mut self, to: usize) {
+    if self.core.discontiguous {
+      self.core.state = State::Content(MID_LINE);
+      self.pos = to;
+      self.mark = to;
+    }
+  }
+
   /// Records that this input is consumed up to `consumed`, and that the
   /// framer has already read the bytes from there to where this read stopped.
   ///
   /// Those bytes are where the contiguous feed's carry lives: a part head, or
   /// bytes that may begin a delimiter, left at the front of the next input and
-  /// not read twice. Either feed also has them when a cursor is dropped before
-  /// it answers `None`.
+  /// not read twice. The contiguous feed also has them when a cursor is dropped
+  /// before it answers `None`. The discontiguous feed never has them, because
+  /// [`Events::give_back`] hands them back first.
   fn settle(&mut self, consumed: usize) {
     self.consumed = consumed;
     self.core.scanned = self.pos.saturating_sub(consumed);
@@ -1089,8 +1120,9 @@ enum Source {
   Input,
   /// The end of the body: a [`Framer::finish`] cursor.
   End,
-  /// Nothing: a feed before [`Framer::finish`] shorter than the bytes the
-  /// framer has already read at its front.
+  /// Nothing: a contiguous feed before [`Framer::finish`] shorter than the
+  /// bytes the framer has already read at its front. The discontiguous feed
+  /// keeps no such bytes.
   Nothing,
   /// Nothing: a feed after [`Framer::finish`], a caller error. It yields only
   /// an owed `End`, and leaves an owed shrink for the next `finish`.
@@ -1159,11 +1191,12 @@ pub(crate) struct Core {
   max_head: usize,
   /// Where the framer is in the body.
   state: State,
-  /// How many bytes at the front of the next input the framer has already
-  /// read: a part head, or bytes that may begin a delimiter, that the
-  /// contiguous feed left unconsumed; or, in either feed, the bytes a cursor
-  /// had read past the last event it handed out before it was dropped, such
-  /// as a delimiter behind a `Data`.
+  /// How many bytes at the front of the next input the contiguous feed has
+  /// already read: a part head, or bytes that may begin a delimiter, that it
+  /// left unconsumed, or the bytes a cursor had read past the last event it
+  /// handed out before it was dropped, such as a delimiter behind a `Data`.
+  /// Always 0 under the discontiguous feed, which gives such bytes back to
+  /// its input.
   scanned: usize,
   /// How many of the current delimiter match's bytes came in earlier inputs:
   /// the discontiguous feed's carry, which is that many bytes of the match's
