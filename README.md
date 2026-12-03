@@ -96,7 +96,7 @@ Every protocol core is backed by automated conformance, differential, and docume
   verdict pinning), `coding-corpus` (245,049 transfer-coding records across independent readers),
   `handshake-corpus`, plus `h1-proto` `httparse` differential, request-smuggling, and
   arbitrary-split proptests.
-- **Link-time panic-freedom proofs**: release `no-panic` suites across all four pure cores (with
+- **Link-time panic-freedom proofs**: release `no-panic` suites across all five pure cores (with
   fat LTO where required), paired with must-fail `test-no-panic-lie` controls, `assert-contracts`
   link verification, and `xtask shim-check`.
 - **Miri, fuzzing & cross-target checks**: `xtask miri-test` on all five pure cores, bounded

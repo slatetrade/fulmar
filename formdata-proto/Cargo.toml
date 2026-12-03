@@ -30,6 +30,9 @@ test-no-panic-lie = ["test-no-panic"]
 http-semantics.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+no-panic = "0.1"
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

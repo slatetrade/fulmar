@@ -66,7 +66,7 @@
 //!
 //! Three things had to be settled before that worked. The first two are
 //! properties of how a shim is DECLARED, so they live on the `no_panic_shim!`
-//! macro in each of the four files — the macro this check requires to be
+//! macro in each of the five files — the macro this check requires to be
 //! DEFINED there, invoked unqualified, and to apply `#[no_panic::no_panic]` in
 //! the release build the proofs are linked in — and they are what make "this
 //! binary defines `no_panic::<shim>`" mean "this shim was called" rather than
@@ -101,9 +101,9 @@
 //! Neither weakens what `no-panic` proves: the leaves still inline INTO the
 //! body, which is what the fat-LTO steps are for, and the body is compiled
 //! once, standalone, over input `black_box` keeps opaque — the shape every one
-//! of those four files already describes. Measured: with both, all four real
-//! steps still link clean and all four lie-checks still refuse to link, naming
-//! `shim_lie`.
+//! of those files already describes. Measured on the four crates that carried a
+//! proof then: with both, all four real steps still link clean and all four
+//! lie-checks still refuse to link, naming `shim_lie`.
 //!
 //! The third is about the artifact rather than the declaration:
 //!
@@ -214,7 +214,7 @@ struct Proof {
   /// Environment [`build`] sets for this crate's release build, over the
   /// environment it inherits.
   ///
-  /// FAT LTO for the two crates whose shims call leaves across a crate
+  /// FAT LTO for the three crates whose shims call leaves across a crate
   /// boundary. It is not a preference: under the default thin-local LTO the
   /// panic paths of `core` are still separate codegen units at link time, and
   /// `no-panic` reports a panic in EVERY shim — so the build would not produce
@@ -253,6 +253,10 @@ const PROOFS: &[Proof] = &[
   Proof {
     krate: "websocket-proto",
     env: &[],
+  },
+  Proof {
+    krate: "formdata-proto",
+    env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
   },
 ];
 
@@ -296,8 +300,10 @@ const PROOF_TARGET: &str = "no_panic";
 /// rustc's `--test` harness, which synthesises a `main` at the crate ROOT and
 /// hands its address to `std::rt::lang_start` — so it exists in every such
 /// binary, and taking its address is what keeps it from being inlined away.
-/// Measured over all four of this workspace's proof binaries, the two fat-LTO
-/// ones included.
+/// Measured over the four proof binaries this workspace had when that was
+/// written, the two fat-LTO ones included. `formdata-proto`'s is the fifth, and
+/// a third fat-LTO one: [`identity`] refuses a binary that lacks the symbol, so
+/// a fifth without it is a failure and not a guess.
 ///
 /// A binary with no such symbol is REFUSED rather than credited by name: see
 /// [`identity`].
@@ -344,7 +350,7 @@ const BLACK_BOX: &[&str] = &["black_box", "hint::black_box", "core::hint::black_
 /// The callees whose argument list counts as CONSUMING a shim's answer.
 ///
 /// `black_box` and the assertion macros that survive `--release`, which is
-/// exactly the rule each of the four files states in its own module doc: "every
+/// exactly the rule each of the five files states in its own module doc: "every
 /// call either feeds an assertion or is itself wrapped in `black_box`". A `let`
 /// binding is deliberately not here — an answer bound and then dropped is as
 /// dead as one never taken, and no call site in the scanned set uses that
@@ -439,7 +445,7 @@ pub fn run() -> Result<(), Error> {
     report.fail(format!(
       "shim-check governed nothing: no `{SHIM_MACRO}` declaration was found \
        under any of {}.\n  \
-       Those four `tests/no_panic.rs` files are the link proofs this workspace \
+       Those {} `tests/no_panic.rs` files are the link proofs this workspace \
        publishes `panic-free` on. If the declaration shape changed, teach this \
        check the new one; if the proofs were deliberately removed, remove this \
        check and their CI steps with them.",
@@ -447,7 +453,8 @@ pub fn run() -> Result<(), Error> {
         .iter()
         .map(|proof| proof.krate)
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", "),
+      PROOFS.len()
     ));
   }
 
@@ -934,7 +941,7 @@ fn identity(found: &[Symbol]) -> Result<Identity, String> {
 ///
 /// Split from [`instantiation`] so a test can hand it the symbols it wants:
 /// this is the whole of what this half DECIDES, and a rule that can only be
-/// exercised by linking four crates is a rule nothing exercises.
+/// exercised by linking five crates is a rule nothing exercises.
 ///
 /// What satisfies a shim is one symbol that is BOTH a defined function in that
 /// binary and rooted at `<this binary's own crate>::<shim>`. Each half of that
@@ -1635,7 +1642,7 @@ fn shown_at(text: &str, at: usize, len: usize) -> String {
 /// and name the real line.
 ///
 /// Blanking rather than deleting is also what keeps this check from reading its
-/// own subject matter: each of the four files DOCUMENTS the `black_box` rule at
+/// own subject matter: each of the five files DOCUMENTS the `black_box` rule at
 /// length, and a scan over raw text would find `shim_encode(` and
 /// `black_box(…)` in prose and grade the paragraph.
 ///
@@ -2100,7 +2107,7 @@ mod tests {
   /// A `tests/no_panic.rs` in miniature: the macro, one shim declared under
   /// `attributes`, and whatever `items` the caller writes below it.
   ///
-  /// The macro is the one all four live files define, expansion included —
+  /// The macro is the one all five live files define, expansion included —
   /// `#[inline(never)]` and the `black_box` around the shim's ANSWER, which
   /// this module's own doc calls load-bearing. It used to be a shortened
   /// stand-in that dropped the `black_box` wrap, which made every test below
@@ -2108,7 +2115,7 @@ mod tests {
   /// half rather than a rule here — without `#[inline(never)]` there is no
   /// symbol to find, and without the wrap a trivial shim is deleted whole —
   /// so this fixture has to carry them or the tests describe a different
-  /// subject than the one the four files declare.
+  /// subject than the one the five files declare.
   fn file_full(attributes: &str, shim: &str, items: &str) -> String {
     format!(
       "macro_rules! no_panic_shim {{\n  \
@@ -2146,7 +2153,7 @@ mod tests {
   /// coverage as remembering to update it: a rule added to `run` and not here
   /// was a rule no test could fail on, and a rule deleted from `run` left every
   /// test below still green on the copy. The real `run` reads the workspace and
-  /// builds four crates, so this is the seam that lets a test hand it a file
+  /// builds five crates, so this is the seam that lets a test hand it a file
   /// the workspace does not contain.
   fn problems(text: &str) -> Vec<String> {
     let mut counts = Counts::default();
@@ -2173,7 +2180,7 @@ mod tests {
   /// The symbol list rather than a built binary: `verdicts` is the whole of
   /// what this half DECIDES, and the build and the object-file reader on either
   /// side of it are tested where they live — the reader in
-  /// [`crate::symbols`], the build by the four live crates every run examines.
+  /// [`crate::symbols`], the build by the five live crates every run examines.
   fn linked(declared: &[Shim], found: &[Symbol]) -> (Counts, Vec<String>, String) {
     let mut counts = Counts::default();
     let mut report = Report::new("shim-check");
@@ -2213,7 +2220,7 @@ mod tests {
 
   // ── the source half: how a shim is written ────────────────────────────────
 
-  // The shapes the four live files actually use, so a rule tightened past them
+  // The shapes the five live files actually use, so a rule tightened past them
   // fails here rather than in CI.
   #[test]
   fn the_documented_call_shapes_are_accepted() {
@@ -2444,7 +2451,7 @@ mod tests {
 
   // ── separating code from text, which is where the fourth bypass came in ───
 
-  // Every one of the four files documents the `black_box` rule at length and
+  // Every one of the five files documents the `black_box` rule at length and
   // quotes call shapes while doing it. A scan over raw text would grade the
   // prose; this is what stops it.
   #[test]
@@ -2750,7 +2757,7 @@ mod tests {
     }
 
     // The unconditional spelling is the other form this accepts, and the one
-    // the four files use is the `not(debug_assertions)` one above.
+    // the five files use is the `not(debug_assertions)` one above.
     let text = file(
       "fn shim_x(v: &[u8]) -> bool { v.is_empty() }",
       "assert!(shim_x(black_box(b\"a\".as_slice())));",
@@ -3159,7 +3166,7 @@ mod tests {
     let mut report = Report::new("shim-check");
     unclaimed_files(
       root,
-      &["http-semantics", "h1-proto", "h3-proto"],
+      &["http-semantics", "h1-proto", "h3-proto", "formdata-proto"],
       &mut report,
     )
     .expect("the workspace root is readable");
@@ -3176,8 +3183,8 @@ mod tests {
     );
 
     // And the list as the command actually passes it claims every file the
-    // walk finds — so the failure above is the dropped entry and not a fourth
-    // file nobody has noticed.
+    // walk finds — so the failure above is the dropped entry and not some
+    // other file nobody has noticed.
     let mut report = Report::new("shim-check");
     unclaimed_files(
       root,
@@ -3191,10 +3198,10 @@ mod tests {
   // The live files, read through the same helpers the command runs. A unit test
   // over literals cannot notice the day a real call site drops its `black_box`,
   // which is the edit this whole module was written for — so this one reads the
-  // four files themselves and fails the suite, not only the binary.
+  // five files themselves and fails the suite, not only the binary.
   //
-  // The ARTIFACT half is deliberately not here: it needs four release builds,
-  // two of them fat-LTO, which belong to the command and its CI step rather
+  // The ARTIFACT half is deliberately not here: it needs five release builds,
+  // three of them fat-LTO, which belong to the command and its CI step rather
   // than to `cargo test -p xtask`.
   #[test]
   fn the_live_shim_files_pass_and_are_not_empty() {
@@ -3246,12 +3253,12 @@ mod tests {
       total += real;
     }
     // A floor the assertions above do not already imply. Each file is
-    // required to declare at least one real shim, which puts four under this;
-    // the four declare 20 between them, and eight is a floor low enough not
-    // to be a snapshot and high enough that a set shrunk to one real shim per
-    // file — every per-file assertion above still green — fails here. The
-    // assertion this replaced was `total >= PROOFS.len()`, which the per-file
-    // one implied outright and which therefore could not fail at all.
+    // required to declare at least one real shim, which puts five under this;
+    // the five declare many times that between them, and ten is a floor low
+    // enough not to be a snapshot and high enough that a set shrunk to one
+    // real shim per file — every per-file assertion above still green — fails
+    // here. The assertion this replaced was `total >= PROOFS.len()`, which the
+    // per-file one implied outright and which therefore could not fail at all.
     assert!(
       total >= 2 * PROOFS.len(),
       "{total} real shim(s) across {} files",

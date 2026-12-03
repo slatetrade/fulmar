@@ -533,14 +533,14 @@ jobs:
       # artifact has no fifth corner, because it does not read Rust at all.
       #
       # A must-fail mutation per real shim would prove the same thing and cost
-      # twenty-four release builds, four of them fat-LTO, growing with every
-      # shim added. This costs the four builds the job already does, and prints
-      # how many shims it examined, how many the linker instantiated and over
-      # how many symbols — so a green run here is distinguishable from a run
-      # that never looked.
+      # a release build per shim, the fat-LTO ones among them, growing with
+      # every shim added. This costs the five builds the job already does, and
+      # prints how many shims it examined, how many the linker instantiated and
+      # over how many symbols — so a green run here is distinguishable from a
+      # run that never looked.
       - name: no-panic shim structure and instantiation — written opaque, and actually linked
         run: cargo run -p xtask -- shim-check
-      # These two run WITHOUT fat LTO, unlike the two steps below, and that is a
+      # These two run WITHOUT fat LTO, unlike the three steps below, and that is a
       # property of their shims rather than an oversight: the leaves they wrap
       # are `#[inline]`, so they inline into the shim under the default profile
       # and `no-panic` sees the whole body across the crate boundary. Do NOT add
@@ -588,6 +588,16 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
         run: cargo test -p http-semantics --release --features test-no-panic --test no_panic
+      # formdata-proto is built with fat LTO as h1-proto and http-semantics
+      # are: its shims drive `http-semantics`'s framer, media type reader and
+      # `unescape_into` across the crate boundary, which is the shape that needs
+      # it there. Its entry in the lie-check below is how its proof is held to
+      # not being vacuous. Only one of its two shims reaches `media_type`, on
+      # purpose; the module doc of its `tests/no_panic.rs` says why.
+      - name: no-panic link-time verification — formdata-proto (release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p formdata-proto --release --features test-no-panic --test no_panic
       # MUST-FAIL, and it is what makes every step above mean anything.
       # `no-panic` proves a shim panic-free by failing the LINK, so a shim that
       # was never instantiated over opaque input passes with an EMPTY proof and
@@ -626,12 +636,12 @@ jobs:
       # so there is no second, profile-shaped reason their lie build could fail
       # for; drop the grep and nothing stands behind it.
       #
-      # ONE assertion over FOUR subjects, deliberately. Four hand-copied copies
-      # of a must-fail check are four places for one to be weakened without the
+      # ONE assertion over FIVE subjects, deliberately. Five hand-copied copies
+      # of a must-fail check are five places for one to be weakened without the
       # others disagreeing. Nothing is pooled but the assertion itself: each
       # call runs its own crate under its own profile, captures its own log, and
       # names its own crate in the `::error::` it raises — the checks are
-      # sequential, so the first crate to fail stops the step exactly as four
+      # sequential, so the first crate to fail stops the step exactly as five
       # separate steps would.
       #
       # Two shell notes, both load-bearing. `set -e` does NOT fire on a command
@@ -639,11 +649,11 @@ jobs:
       # the negation needs its own `||` guard or a lie-check that BUILT would sail
       # past. And stderr is redirected into the log rather than to /dev/null,
       # because the marker is on it.
-      - name: no-panic lie-checks — the four link proofs must not be vacuous (MUST FAIL)
+      - name: no-panic lie-checks — the five link proofs must not be vacuous (MUST FAIL)
         run: |
           # $1 is the crate; anything after it is an env assignment for that
-          # crate's build, which is how the fat-LTO pair keeps the profile its
-          # real step above was verified under.
+          # crate's build, which is how the fat-LTO crates keep the profile their
+          # real steps above were verified under.
           lie_check() {
             local crate="$1"
             shift
@@ -666,6 +676,7 @@ jobs:
           lie_check h3-proto
           lie_check h1-proto CARGO_PROFILE_RELEASE_LTO=fat
           lie_check http-semantics CARGO_PROFILE_RELEASE_LTO=fat
+          lie_check formdata-proto CARGO_PROFILE_RELEASE_LTO=fat
       # MUST-FAIL, and the same argument one flag over. `assert-contracts` turns
       # CALLER-CONTRACT violations into panics — a `now` that went backwards is
       # the one error routed there so far — so with it on, the link proof has to
