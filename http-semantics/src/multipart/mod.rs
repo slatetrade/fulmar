@@ -69,6 +69,27 @@
 //! (`max_head + 2` bytes), or a whole delimiter (the boundary's length plus 4,
 //! at most 74 bytes).
 //!
+//! # The discontiguous feed
+//!
+//! [`Framer::with_scratch`] builds a framer for a caller whose inputs are
+//! separate buffers, such as the chunks of a chunked body. Each input is
+//! consumed whole, so nothing is offered again:
+//!
+//! - bytes at the end of an input that may yet begin a delimiter are kept as a
+//!   length into the framer's own copy of the delimiter. When the next input
+//!   shows they are content, they are handed out from that copy, before any of
+//!   the next input's bytes;
+//! - a part head that runs past the end of an input is copied into the scratch
+//!   the framer owns, and handed out from there once its blank line arrives.
+//!
+//! Content is never copied. Every [`Event::Data`] borrows the input, or the
+//! framer's copy of the delimiter for the at most 73 bytes held across an
+//! input's end.
+//!
+//! The two feeds are one state machine and differ only in where those bytes
+//! go. A body read through either, however it is cut into inputs, yields the
+//! same events once adjacent [`Event::Data`] are joined.
+//!
 //! # The end of the body
 //!
 //! [`Framer::finish`] says the body has ended. A body may end on its
@@ -139,8 +160,10 @@ const fn is_bcharsnospace(byte: u8) -> bool {
 
 /// Why a multipart body could not be framed, or a framer could not be built.
 ///
-/// Every variant but [`InvalidBoundary`](Self::InvalidBoundary) ends the body:
-/// once a cursor has yielded one, the framer yields nothing more.
+/// [`InvalidBoundary`](Self::InvalidBoundary) and
+/// [`ScratchTooShort`](Self::ScratchTooShort) refuse to build a framer. Every
+/// other variant ends the body: once a cursor has yielded one, the framer
+/// yields nothing more.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MultipartError {
@@ -192,6 +215,23 @@ pub enum MultipartError {
   /// its CR included.
   #[error("the body ended before its close-delimiter line")]
   Unterminated,
+  /// [`Framer::with_scratch`]'s `max_head` is longer than its scratch.
+  ///
+  /// The discontiguous feed copies a part head that runs past an input's end
+  /// into the scratch, so the scratch has to hold the longest head `max_head`
+  /// admits. A `Vec<u8>` gives its length, not its capacity, so one built by
+  /// `Vec::with_capacity` holds no head at all.
+  #[error("max_head is longer than the scratch")]
+  ScratchTooShort,
+  /// The scratch got shorter than `max_head` after the framer was built, and a
+  /// part head needed the room it lost.
+  ///
+  /// The scratch's `as_mut` must give the same slice on every call, as every
+  /// core, alloc and std type does. A later slice shorter than `max_head`
+  /// breaks that. The framer answers it with this error once a head needs room
+  /// past that slice's end, and never with a panic.
+  #[error("the scratch got shorter than max_head")]
+  ScratchShrank,
 }
 
 /// An incremental RFC 2046 §5.1 multipart framer, with no heap.
@@ -201,18 +241,43 @@ pub enum MultipartError {
 /// [`finish`](Self::finish). The module's documentation gives the reading
 /// rules.
 ///
-/// `S` is the framer's scratch, which it owns. [`Framer::new`]'s framer is a
-/// `Framer<[u8; 0]>`, because the contiguous feed keeps no part head of its
-/// own and never reads its scratch.
+/// `S` is the framer's scratch, which it owns.
+///
+/// - [`Framer::new`] builds a framer for the contiguous feed. It is a
+///   `Framer<[u8; 0]>`, because that feed keeps no part head of its own and
+///   never reads its scratch.
+/// - [`Framer::with_scratch`] builds one for the discontiguous feed, which
+///   keeps a part head that runs past an input's end in `S`. That is an owned
+///   `[u8; N]` on every tier, a `Box<[u8]>` or a `Vec<u8>` on the heap tiers,
+///   or a borrowed `&mut [u8]`. Because the framer owns it, an embedder can
+///   hold the framer and its scratch side by side, as two fields of one
+///   struct.
 ///
 /// `Framer<S>` is `Clone` whenever `S` is, and a copy taken part way through a
 /// body carries on from the same place.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is for every `S`, and prints the state machine's counters and flags
+/// alone. It prints no byte of the scratch, which holds every part head copied
+/// into it and keeps the stale heads of earlier parts, and none of the
+/// delimiter: a head carries field names and filenames, and the boundary comes
+/// from the peer's `Content-Type`.
+#[derive(Clone)]
 pub struct Framer<S = [u8; 0]> {
   /// The state machine.
   core: Core,
   /// The scratch, which the framer owns. The contiguous feed never reads it.
   scratch: S,
+}
+
+impl<S> core::fmt::Debug for Framer<S> {
+  /// The state machine alone, and nothing of `S`: the scratch holds every part
+  /// head copied into it, stale bytes of earlier heads included, and a head
+  /// carries field names and filenames.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Framer")
+      .field("core", &self.core)
+      .finish_non_exhaustive()
+  }
 }
 
 impl Framer {
@@ -241,6 +306,47 @@ impl Framer {
 }
 
 impl<S: AsMut<[u8]>> Framer<S> {
+  /// Builds a framer for the discontiguous feed, which keeps its part heads in
+  /// `scratch`.
+  ///
+  /// `boundary` and `max_head` are as in [`Framer::new`]. Each input is
+  /// consumed whole. Bytes that may yet begin a delimiter are kept as a length
+  /// into the framer's own copy of the delimiter, and a part head that runs
+  /// past an input's end is copied into `scratch` and handed out from there.
+  ///
+  /// The scratch's length is read once, here, and a `max_head` longer than it
+  /// is refused. From then on the bound is `max_head`, as in [`Framer::new`],
+  /// and a longer scratch is used only up to `max_head` bytes. A `Vec<u8>`
+  /// gives its length, not its capacity, so build it with `vec![0; n]`.
+  ///
+  /// The scratch's `as_mut` must give the same slice on every call, as every
+  /// core, alloc and std type does, and the framer owns `scratch`, so a caller
+  /// cannot swap it between calls. A later slice shorter than `max_head` is
+  /// [`MultipartError::ScratchShrank`] once a part head needs the room it lost.
+  /// A slice of the right length over other storage cannot be detected: the
+  /// framer then works in whatever that storage holds, and nothing panics and
+  /// nothing is unsound, but the events are unspecified.
+  ///
+  /// # Errors
+  ///
+  /// [`MultipartError::InvalidBoundary`] when `boundary` is not RFC 2046
+  /// §5.1.1's `boundary := 0*69<bchars> bcharsnospace`, and
+  /// [`MultipartError::ScratchTooShort`] when `max_head` is longer than
+  /// `scratch`.
+  pub fn with_scratch(
+    boundary: &[u8],
+    mut scratch: S,
+    max_head: usize,
+  ) -> Result<Self, MultipartError> {
+    let room = scratch.as_mut().len();
+    let mut core = Core::new(boundary, max_head)?;
+    if max_head > room {
+      return Err(MultipartError::ScratchTooShort);
+    }
+    core.discontiguous = true;
+    Ok(Self { core, scratch })
+  }
+
   /// Gives the scratch back, so an embedder can reuse one buffer across bodies.
   pub fn into_scratch(self) -> S {
     self.scratch
@@ -252,9 +358,12 @@ impl<S: AsMut<[u8]>> Framer<S> {
   /// The cursor is lazy, and reads only as far as the event it hands back.
   ///
   /// Under the contiguous feed the bytes after [`Events::consumed`] are not
-  /// consumed: offer them again, at the front of the next input. An input
-  /// shorter than the bytes the framer has already read there is not read at
-  /// all, and consumes nothing.
+  /// consumed: offer them again, at the front of the next input. Under the
+  /// discontiguous feed the input is consumed whole once the cursor has
+  /// answered `None`. A cursor dropped before then leaves the bytes after
+  /// [`Events::consumed`] unconsumed, and they may be offered again on their
+  /// own. In either feed, an input shorter than the bytes the framer has
+  /// already read at its front is not read at all, and consumes nothing.
   ///
   /// An error is the exception to all of this: the body has ended in it, so
   /// nothing is read, consumed or yielded after it, and the bytes after
@@ -264,7 +373,7 @@ impl<S: AsMut<[u8]>> Framer<S> {
   /// input, consumes nothing, and yields only an [`Event::End`] that a dropped
   /// cursor left owed.
   pub fn feed<'c>(&'c mut self, input: &'c [u8]) -> Events<'c> {
-    self.core.feed(input)
+    self.core.feed(input, self.scratch.as_mut())
   }
 
   /// Says the body has ended, and returns a cursor over what that proves, then
@@ -283,7 +392,7 @@ impl<S: AsMut<[u8]>> Framer<S> {
   ///
   /// [`Events::consumed`] is 0 on this cursor, because it has no input.
   pub fn finish(&mut self) -> Events<'_> {
-    self.core.finish()
+    self.core.finish(self.scratch.as_mut())
   }
 }
 
@@ -395,12 +504,19 @@ impl<'e> Iterator for Fields<'e> {
 /// Returned by [`Framer::feed`] and [`Framer::finish`]. It is not an
 /// `Iterator`, because each event borrows the cursor: drop the event before
 /// pulling the next one.
-#[derive(Debug)]
+///
+/// `Debug` prints the framer's state and the cursor's positions, and no byte of
+/// the input or of the scratch: the input is the body's content, which can be a
+/// password, and the scratch holds part heads.
 pub struct Events<'c> {
   /// The framer's state.
   core: &'c mut Core,
   /// The input. Empty on a [`Framer::finish`] cursor.
   input: &'c [u8],
+  /// The part of the scratch the framer works in: at most `max_head` bytes of
+  /// the slice the scratch's `as_mut` gave this call, and none under the
+  /// contiguous feed, which never reads its scratch.
+  scratch: &'c mut [u8],
   /// What the cursor reads.
   source: Source,
   /// The next byte of `input` to read.
@@ -410,6 +526,23 @@ pub struct Events<'c> {
   mark: usize,
   /// What [`Events::consumed`] answers.
   consumed: usize,
+}
+
+impl core::fmt::Debug for Events<'_> {
+  /// The framer's state, what the cursor reads, its positions, and the lengths
+  /// of the input and the scratch, never their bytes: the input is the body's
+  /// content, which can be a password, and the scratch holds part heads.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Events")
+      .field("core", &self.core)
+      .field("source", &self.source)
+      .field("input_len", &self.input.len())
+      .field("scratch_len", &self.scratch.len())
+      .field("pos", &self.pos)
+      .field("mark", &self.mark)
+      .field("consumed", &self.consumed)
+      .finish_non_exhaustive()
+  }
 }
 
 impl Events<'_> {
@@ -437,12 +570,32 @@ impl Events<'_> {
           // are some, so this arm is never taken. It keeps this total.
           _ => continue,
         },
+        // Checked before the stored delimiter is borrowed, so that no borrow of
+        // the cursor is live on the arm that reads on.
+        Step::Carry { form, len } => match form.offset().checked_add(usize::from(len)) {
+          Some(end) if len > 0 && end <= STORED => {
+            Event::Data(self.core.stored.get(form.offset()..end).unwrap_or_default())
+          }
+          // A carry is 1 to 73 bytes of the stored delimiter, so this arm is
+          // never taken. It keeps this total.
+          _ => continue,
+        },
         Step::Start { start, len } => Event::PartStart(PartHead {
           bytes: start
             .checked_add(len)
             .and_then(|end| input.get(start..end))
             .unwrap_or_default(),
         }),
+        Step::Held { len } => match self.scratch.get(..len) {
+          Some(bytes) => Event::PartStart(PartHead { bytes }),
+          // The head was copied into this very slice before the step was
+          // handed back, so this arm is never taken. It keeps this total
+          // without handing out a head that is not the one read.
+          None => {
+            self.core.state = State::Failed;
+            return Some(Err(MultipartError::ScratchShrank));
+          }
+        },
         Step::PartEnd => Event::PartEnd,
         Step::End => Event::End,
         Step::Fail(error) => return Some(Err(error)),
@@ -462,18 +615,22 @@ impl Events<'_> {
   /// | `PartEnd` | the byte after the delimiter line's CRLF |
   /// | `End` | the byte after the close-delimiter line's CRLF |
   ///
-  /// It is 0 on a [`Framer::finish`] cursor, and an `End` that an earlier
-  /// cursor left owed does not move it. Once the cursor has answered `None`, it
-  /// points past everything consumed: the whole input, but for a part head or
-  /// bytes that may begin a delimiter running past its end, and once the body
-  /// has ended, the whole input always. It stays 0 on a cursor that reads
-  /// nothing: a feed after an error, after [`Framer::finish`], or shorter than
-  /// the bytes the framer has already read at its front.
+  /// It is 0 on a [`Framer::finish`] cursor. An `End` that an earlier cursor
+  /// left owed does not move it, and neither does a `Data` handed out of the
+  /// discontiguous feed's carry, the bytes an earlier input ended on. Once the
+  /// cursor has answered `None`, it points past everything consumed: under the
+  /// discontiguous feed the whole input, and under the contiguous feed the
+  /// whole input but for a part head or bytes that may begin a delimiter
+  /// running past its end. Once the body has ended it is the whole input in
+  /// both. It stays 0 on a cursor that reads nothing: a feed after an error,
+  /// after [`Framer::finish`], or shorter than the bytes the framer has already
+  /// read at its front.
   ///
   /// A cursor may be dropped after any event. Every byte after this point is
-  /// then unconsumed, and the contiguous feed reads it again from the front of
-  /// the next input. After an error this stays where it was before the call
-  /// that yielded the error.
+  /// then unconsumed, and the next input begins with it: the contiguous feed's
+  /// caller offers it at the front of its next input, and the discontiguous
+  /// feed's may offer it on its own. After an error this stays where it was
+  /// before the call that yielded the error.
   pub fn consumed(&self) -> usize {
     self.consumed
   }
@@ -552,9 +709,16 @@ impl Events<'_> {
   /// Reads the preamble, looking for the first delimiter line.
   fn preamble(&mut self, current: Match) -> Flow {
     let Some(&byte) = self.input.get(self.pos) else {
-      // The bytes matched so far may still begin the first delimiter, so they
-      // stay unconsumed.
-      self.settle(self.pos.saturating_sub(usize::from(current.len)));
+      if self.core.discontiguous {
+        // The input is consumed whole. The bytes matched so far live on in the
+        // match itself, and before the first delimiter they are never data, so
+        // nothing else needs keeping.
+        self.settle(self.pos);
+      } else {
+        // The bytes matched so far may still begin the first delimiter, so they
+        // stay unconsumed.
+        self.settle(self.pos.saturating_sub(usize::from(current.len)));
+      }
       return Flow::Exhausted;
     };
     if current == MID_LINE {
@@ -629,53 +793,87 @@ impl Events<'_> {
         self.core.state = State::Preamble(MID_LINE);
         Flow::Continue
       }
-      TailStep::Broken => {
-        self.core.state = State::Failed;
-        Flow::Yield(Step::Fail(MultipartError::MalformedDelimiter))
-      }
+      TailStep::Broken => self.fail(MultipartError::MalformedDelimiter),
     }
   }
 
   /// Reads a part head.
   fn head(&mut self, scan: HeadScan) -> Flow {
     let Some(&byte) = self.input.get(self.pos) else {
-      // A head is surfaced whole, from one input, so a head this input ends
-      // inside stays unconsumed. `scanned` keeps the framer's place in it, so
-      // a re-offer resumes where this read stopped.
-      self.settle(self.mark);
+      if !self.core.discontiguous {
+        // A head is surfaced whole, from one input, so a head this input ends
+        // inside stays unconsumed. `scanned` keeps the framer's place in it,
+        // so a re-offer resumes where this read stopped.
+        self.settle(self.mark);
+        return Flow::Exhausted;
+      }
+      // The head read so far joins what the scratch holds of it, and the input
+      // is consumed whole. A CR at a line's start is not one of the head's
+      // bytes until the byte behind it says so, so it stays out: the scratch
+      // may be exactly `max_head` bytes long, and the head may already fill it.
+      let end = if scan.line == HeadLine::StartCr && self.mark < self.pos {
+        self.pos.saturating_sub(1)
+      } else {
+        self.pos
+      };
+      if !self.hold(self.mark, end) {
+        return self.fail(MultipartError::ScratchShrank);
+      }
+      self.mark = self.pos;
+      self.settle(self.pos);
       return Flow::Exhausted;
     };
     self.core.visit();
     match self.core.head_step(scan, byte) {
       HeadStep::Next(next) => {
+        // A CR that began this line at the end of an earlier input was kept
+        // out of the scratch, and this byte makes it one of the head's: it goes
+        // in ahead of this input's bytes.
+        if self.core.discontiguous
+          && scan.line == HeadLine::StartCr
+          && self.pos == self.mark
+          && !self.keep(b"\r")
+        {
+          return self.fail(MultipartError::ScratchShrank);
+        }
         self.pos = self.pos.saturating_add(1);
         self.core.state = State::Head(next);
         Flow::Continue
       }
       HeadStep::Done => {
-        self.pos = self.pos.saturating_add(1);
         let start = self.mark;
+        // The head ends before the blank line's CR. When part of it came in
+        // earlier inputs, the scratch holds that part and the rest joins it
+        // there. Otherwise it is borrowed from this input.
+        let step = if self.core.held == 0 {
+          Step::Start {
+            start,
+            len: scan.len,
+          }
+        } else {
+          let rest = scan.len.saturating_sub(self.core.held);
+          if !self.hold(start, start.saturating_add(rest)) {
+            return self.fail(MultipartError::ScratchShrank);
+          }
+          self.core.held = 0;
+          Step::Held { len: scan.len }
+        };
+        self.pos = self.pos.saturating_add(1);
         self.mark = self.pos;
         self.core.state = State::Content(LINE_START);
         self.settle(self.pos);
-        Flow::Yield(Step::Start {
-          start,
-          len: scan.len,
-        })
+        Flow::Yield(step)
       }
-      HeadStep::Fail(error) => {
-        self.core.state = State::Failed;
-        Flow::Yield(Step::Fail(error))
-      }
+      HeadStep::Fail(error) => self.fail(error),
     }
   }
 
   /// Reads a part's content, looking for the delimiter that ends it.
   fn content(&mut self, current: Match) -> Flow {
     let Some(&byte) = self.input.get(self.pos) else {
-      // The bytes matched so far may still begin the delimiter, so they stay
-      // unconsumed. The content before them is handed out first.
-      let start = self.pos.saturating_sub(usize::from(current.len));
+      // The bytes matched so far may still begin the delimiter. The content
+      // before them is handed out first.
+      let start = self.pos.saturating_sub(self.in_input(current));
       if self.mark < start {
         let data = Step::Data {
           start: self.mark,
@@ -685,7 +883,17 @@ impl Events<'_> {
         self.settle(start);
         return Flow::Yield(data);
       }
-      self.settle(start);
+      if self.core.discontiguous {
+        // The input is consumed whole, and the matched bytes become the carry:
+        // a length into the stored delimiter, in the match's form, handed out
+        // from there if the next input shows they are content.
+        self.core.carry = current.len;
+        self.mark = self.pos;
+        self.settle(self.pos);
+      } else {
+        // They stay unconsumed, and the caller offers them again.
+        self.settle(start);
+      }
       return Flow::Exhausted;
     };
     if current == MID_LINE {
@@ -708,10 +916,14 @@ impl Events<'_> {
         };
         // The delimiter ends where this read did, and the content before it is
         // the part's: the CRLF in front of the dash-boundary is the
-        // delimiter's, not the content's.
-        let start = self
-          .pos
-          .saturating_sub(usize::from(self.core.full(current.form)));
+        // delimiter's, not the content's. So is a carry, which is not in this
+        // input at all.
+        let whole = Match {
+          form: current.form,
+          len: self.core.full(current.form),
+        };
+        let start = self.pos.saturating_sub(self.in_input(whole));
+        self.core.carry = 0;
         if self.mark < start {
           let data = Step::Data {
             start: self.mark,
@@ -728,9 +940,59 @@ impl Events<'_> {
       // CR of the delimiter itself.
       Advance::Broken => {
         self.core.state = State::Content(MID_LINE);
-        Flow::Continue
+        let carry = core::mem::take(&mut self.core.carry);
+        if carry == 0 {
+          return Flow::Continue;
+        }
+        // The carry was content after all, and it comes before any of this
+        // input's. Nothing more of this input is consumed by it.
+        self.settle(self.consumed);
+        Flow::Yield(Step::Carry {
+          form: current.form,
+          len: carry,
+        })
       }
     }
+  }
+
+  /// How many of the bytes `current` has matched are in this input, and not
+  /// in the carry.
+  fn in_input(&self, current: Match) -> usize {
+    usize::from(current.len.saturating_sub(self.core.carry))
+  }
+
+  /// Appends `input[from..to]` to the part head the scratch holds, and answers
+  /// whether it fit.
+  fn hold(&mut self, from: usize, to: usize) -> bool {
+    let input = self.input;
+    input.get(from..to).is_some_and(|bytes| self.keep(bytes))
+  }
+
+  /// Appends `bytes` to the part head the scratch holds, and answers whether
+  /// they fit.
+  ///
+  /// The scratch slice is at most `max_head` bytes, and a head never grows past
+  /// `max_head`, so they fit unless a later slice came back shorter than the
+  /// one [`Framer::with_scratch`] measured.
+  fn keep(&mut self, bytes: &[u8]) -> bool {
+    let held = self.core.held;
+    let Some(slots) = held
+      .checked_add(bytes.len())
+      .and_then(|end| self.scratch.get_mut(held..end))
+    else {
+      return false;
+    };
+    for (slot, byte) in slots.iter_mut().zip(bytes) {
+      *slot = *byte;
+    }
+    self.core.held = held.saturating_add(bytes.len());
+    true
+  }
+
+  /// Ends the body with `error`.
+  fn fail(&mut self, error: MultipartError) -> Flow {
+    self.core.state = State::Failed;
+    Flow::Yield(Step::Fail(error))
   }
 
   /// Moves just past the next CR, which may begin `CRLF --boundary`, and
@@ -757,7 +1019,8 @@ impl Events<'_> {
   ///
   /// Those bytes are where the contiguous feed's carry lives: a part head, or
   /// bytes that may begin a delimiter, left at the front of the next input and
-  /// not read twice.
+  /// not read twice. Either feed also has them when a cursor is dropped before
+  /// it answers `None`.
   fn settle(&mut self, consumed: usize) {
     self.consumed = consumed;
     self.core.scanned = self.pos.saturating_sub(consumed);
@@ -786,10 +1049,25 @@ enum Step {
     /// Where it ends.
     end: usize,
   },
-  /// [`Event::PartStart`], with the head `len` bytes from `start`.
+  /// [`Event::Data`] over the discontiguous feed's carry: the first `len`
+  /// bytes of the stored delimiter's `form`.
+  Carry {
+    /// Which of the delimiter's forms the carry was matched in.
+    form: Form,
+    /// How many of its bytes.
+    len: u8,
+  },
+  /// [`Event::PartStart`], with the head `len` bytes from `start` in the
+  /// input.
   Start {
     /// Where the head begins.
     start: usize,
+    /// How long it is.
+    len: usize,
+  },
+  /// [`Event::PartStart`], with the head the first `len` bytes of the
+  /// scratch: a head that began in an earlier input.
+  Held {
     /// How long it is.
     len: usize,
   },
@@ -813,7 +1091,7 @@ enum Flow {
 
 /// The framer's whole state, and no scratch: the state machine [`Framer`] is
 /// built around.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Core {
   /// The delimiter `CRLF "--" boundary`, in its first `delimiter` bytes.
   stored: [u8; STORED],
@@ -824,15 +1102,46 @@ pub(crate) struct Core {
   /// Where the framer is in the body.
   state: State,
   /// How many bytes at the front of the next input the framer has already
-  /// read: a part head, or bytes that may begin a delimiter, left unconsumed,
-  /// or a delimiter a cursor dropped after the `Data` before it.
+  /// read: a part head, or bytes that may begin a delimiter, that the
+  /// contiguous feed left unconsumed; or, in either feed, the bytes a cursor
+  /// had read past the last event it handed out before it was dropped, such
+  /// as a delimiter behind a `Data`.
   scanned: usize,
+  /// How many of the current delimiter match's bytes came in earlier inputs:
+  /// the discontiguous feed's carry, which is that many bytes of the match's
+  /// form in `stored`. Always 0 under the contiguous feed, which leaves those
+  /// bytes unconsumed instead.
+  carry: u8,
+  /// How many bytes of the current part head the scratch holds: the part of a
+  /// discontiguous feed's head that came in earlier inputs. Always 0 under the
+  /// contiguous feed, and outside a head.
+  held: usize,
+  /// Whether this framer reads the discontiguous feed, which keeps what
+  /// straddles an input's end itself, rather than the contiguous one.
+  discontiguous: bool,
   /// Whether [`Framer::finish`] has been called.
   finished: bool,
   /// How many times a part-head byte has been read: the test-only visit
   /// counter, which shows a re-offered head is not read again.
   #[cfg(test)]
   visits: usize,
+}
+
+impl core::fmt::Debug for Core {
+  /// Every field but the stored delimiter, whose bytes are the boundary the
+  /// peer's `Content-Type` named, so only its length is printed.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Core")
+      .field("delimiter_len", &self.delimiter)
+      .field("max_head", &self.max_head)
+      .field("state", &self.state)
+      .field("scanned", &self.scanned)
+      .field("carry", &self.carry)
+      .field("held", &self.held)
+      .field("discontiguous", &self.discontiguous)
+      .field("finished", &self.finished)
+      .finish_non_exhaustive()
+  }
 }
 
 impl Core {
@@ -859,14 +1168,17 @@ impl Core {
       max_head,
       state: State::Preamble(LINE_START),
       scanned: 0,
+      carry: 0,
+      held: 0,
+      discontiguous: false,
       finished: false,
       #[cfg(test)]
       visits: 0,
     })
   }
 
-  /// [`Framer::feed`].
-  pub(crate) fn feed<'c>(&'c mut self, input: &'c [u8]) -> Events<'c> {
+  /// [`Framer::feed`], over the slice the scratch's `as_mut` gave this call.
+  pub(crate) fn feed<'c>(&'c mut self, input: &'c [u8], scratch: &'c mut [u8]) -> Events<'c> {
     let source = if self.finished || input.len() < self.scanned {
       Source::Nothing
     } else {
@@ -877,9 +1189,11 @@ impl Core {
     } else {
       0
     };
+    let scratch = self.room(scratch);
     Events {
       core: self,
       input,
+      scratch,
       source,
       pos,
       mark: 0,
@@ -887,17 +1201,34 @@ impl Core {
     }
   }
 
-  /// [`Framer::finish`].
-  pub(crate) fn finish(&mut self) -> Events<'_> {
+  /// [`Framer::finish`], over the slice the scratch's `as_mut` gave this call.
+  pub(crate) fn finish<'c>(&'c mut self, scratch: &'c mut [u8]) -> Events<'c> {
     self.finished = true;
+    let scratch = self.room(scratch);
     Events {
       core: self,
       input: &[],
+      scratch,
       source: Source::End,
       pos: 0,
       mark: 0,
       consumed: 0,
     }
+  }
+
+  /// The part of `scratch` the framer works in: at most `max_head` bytes, and
+  /// none under the contiguous feed, which never reads its scratch.
+  ///
+  /// A slice shorter than `max_head` is kept whole. A head that needs room
+  /// past its end is then refused as [`MultipartError::ScratchShrank`] where
+  /// the room runs out.
+  fn room<'s>(&self, scratch: &'s mut [u8]) -> &'s mut [u8] {
+    let room = if self.discontiguous {
+      scratch.len().min(self.max_head)
+    } else {
+      0
+    };
+    scratch.get_mut(..room).unwrap_or_default()
   }
 
   /// How many bytes a delimiter takes in `form`.

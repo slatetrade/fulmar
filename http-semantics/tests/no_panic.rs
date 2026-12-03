@@ -16,8 +16,8 @@
 //! `EntityTag::parse`,
 //! `TagList::parse`, `RangesSpecifier::parse`, `RangesSpecifier::resolve`,
 //! `ContentRange::parse`, `ContentRange::encode`, `auth::auth_param`,
-//! `auth::token68_end`, `auth::credentials`, `auth::challenges` and
-//! `auth::auth_info` are each link-checked via
+//! `auth::token68_end`, `auth::credentials`, `auth::challenges`,
+//! `auth::auth_info` and `multipart::Framer` are each link-checked via
 //! `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list walk, whose
 //! cursors run over borrowed field lines the caller supplies, whose member
 //! boundaries cross the §5.2 join, and whose `parameter` production is chosen
@@ -36,7 +36,9 @@
 //! authentication leaves — the `auth-param`
 //! production with its `BWS`, the `token68` run behind it, and the three
 //! entry points that read one credential, a list of challenges, and a bare
-//! parameter list.
+//! parameter list. Then RFC 2046 §5.1's multipart framer: both of its feeds,
+//! the carry and the scratch head, through the one instantiation its event
+//! code needs.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -210,6 +212,7 @@ use http_semantics::{
   date::{HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from},
   grammar::{ParamSyntax, ParamValue, parameterised_list},
   media::{media_type, weight_for},
+  multipart::{Event, Framer, MultipartError},
   negotiation::{
     Acceptability, Direction, VaryMember, accept_charset, accept_encoding, accept_language,
     encoding_acceptability, vary,
@@ -2241,6 +2244,185 @@ fn encoding_acceptability_is_panic_free() {
       black_box(Direction::Request),
       black_box(Some([0xffu8].as_slice())),
       black_box(&[[0x67u8, 0x3b, 0x71, 0x3d, 0xff].as_slice()])
+    ),
+    0
+  );
+}
+
+// ── RFC 2046 §5.1's multipart framer ─────────────────────────────────────────
+//
+// WHAT IS NOT PROVEN HERE, said where the coverage is claimed rather than left
+// to be inferred from its absence:
+//
+// * **`Framer::new`, and the `[u8; 0]` instantiation of `feed` and `finish`
+//   that its framer runs.** The one shim below is the `S = &mut [u8]`
+//   instantiation. Each other `S` is a thin wrapper: its `feed` and `finish`
+//   call its `as_mut` once and hand the slice to the same event code, which is
+//   not generic, and `new` builds its state with the same constructor
+//   `with_scratch` calls. A second instantiation would prove only that wrapper,
+//   and `[u8; 0]`'s `as_mut` answers an empty slice.
+// * **A caller's own `as_mut`.** A panic inside one is the caller's.
+//
+// What IS proven, beyond the entry points the shim names: both feeds. The
+// feed is a flag the constructor sets, and the shim passes the BUILT framer
+// through `black_box`, so the optimizer cannot fold away the branches of the
+// feed its constructor did not pick: the contiguous feed's held-back suffix,
+// its scan position and its head borrowed from the input are compiled into
+// the one body beside the discontiguous feed's carry and scratch head.
+
+/// What `shim_framer` adds up for one event: every byte a head's accessors
+/// hand out, a `Data`'s length, and a tag for each other event.
+fn digest(event: Result<Event<'_>, MultipartError>) -> usize {
+  match event {
+    Ok(Event::PartStart(head)) => {
+      let mut seen = head.len().wrapping_add(usize::from(head.is_empty()));
+      seen = seen.wrapping_add(head.header(b"content-disposition").map_or(0, <[u8]>::len));
+      for line in head.fields() {
+        seen = seen.wrapping_add(line.len());
+      }
+      seen
+    }
+    Ok(Event::Data(data)) => data.len(),
+    Ok(Event::PartEnd) => 2,
+    Ok(Event::End) => 3,
+    Err(_) => 5,
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `multipart::Framer` — `with_scratch`, `feed` over every input in
+  /// turn, `finish`, and each head's `len`, `header` and `fields`.
+  ///
+  /// The framer is BUILT inside, from a boundary, a scratch and a `max_head`
+  /// that each arrive opaque, so `with_scratch`'s check and its copy of the
+  /// delimiter are proved over unknown input and over every scratch length.
+  /// The built framer then goes through `black_box` itself before its first
+  /// feed: see the section comment above for what that keeps compiled.
+  ///
+  /// `S = &mut [u8]` is the one instantiation, and it covers every `S`,
+  /// because the event code a feed hands its slice to is not generic. It
+  /// crosses no `&mut dyn`, which a shim cannot see through.
+  ///
+  /// Returns a digest of every event and every count, so nothing here is
+  /// optimized out as unused.
+  fn shim_framer(
+    boundary: &[u8],
+    scratch: &mut [u8],
+    max_head: usize,
+    inputs: &[&[u8]],
+  ) -> usize {
+    let Ok(framer) = Framer::with_scratch(boundary, scratch, max_head) else {
+      return 0;
+    };
+    let mut framer = black_box(framer);
+    let mut seen = 1usize;
+    for input in inputs {
+      let mut events = framer.feed(input);
+      while let Some(event) = events.next() {
+        seen = seen.wrapping_add(digest(event));
+      }
+      seen = seen.wrapping_add(events.consumed());
+    }
+    let mut end = framer.finish();
+    while let Some(event) = end.next() {
+      seen = seen.wrapping_add(digest(event));
+    }
+    seen.wrapping_add(end.consumed())
+  }
+}
+
+#[test]
+fn framer_is_panic_free() {
+  let mut scratch = [0u8; 64];
+  // A two-part body in three inputs: a head that runs past the first input's
+  // end, and a close line whose prefix runs past the second's.
+  let held: [&[u8]; 3] = [
+    b"--B\r\nContent-Disposition: form-data; name=a\r",
+    b"\n\r\nab\r\n--B\r\n\r\ncd\r\n-",
+    b"-B--\r\n",
+  ];
+  assert!(
+    shim_framer(
+      black_box(b"B".as_slice()),
+      black_box(&mut scratch[..]),
+      black_box(64),
+      black_box(&held)
+    ) > 3
+  );
+  // A carry that proves to be content, in both of its forms: at a content
+  // start, and behind a CRLF.
+  let carried: [&[u8]; 4] = [b"--B\r\n\r\n-", b"-x\r\n-", b"y\r\n--B--", b" \t"];
+  assert!(
+    shim_framer(
+      black_box(b"B".as_slice()),
+      black_box(&mut scratch[..8]),
+      black_box(8),
+      black_box(&carried)
+    ) > 3
+  );
+  // A head of exactly the bound, in a scratch of exactly the bound, with its
+  // blank line split; and the same head one byte over a bound of 5.
+  let bound: [&[u8]; 3] = [b"--SEP\r\nX: y\r\n", b"\r", b"\nz\r\n--SEP--\r\n"];
+  assert!(
+    shim_framer(
+      black_box(b"SEP".as_slice()),
+      black_box(&mut scratch[..6]),
+      black_box(6),
+      black_box(&bound)
+    ) > 3
+  );
+  assert!(
+    shim_framer(
+      black_box(b"SEP".as_slice()),
+      black_box(&mut scratch[..5]),
+      black_box(5),
+      black_box(&bound)
+    ) > 0
+  );
+  // A line inside a part that begins with the dash-boundary and is no
+  // delimiter, a head line that does, and a body that never ends.
+  for body in [
+    b"--B\r\n\r\na\r\n--B--JUNK".as_slice(),
+    b"--B\r\n--B: x\r\n\r\n",
+    b"preamble\r\n--B\r\nA: 1",
+  ] {
+    assert!(
+      shim_framer(
+        black_box(b"B".as_slice()),
+        black_box(&mut scratch[..]),
+        black_box(64),
+        black_box(&[body])
+      ) > 0
+    );
+  }
+  // The 70-byte boundary, and no input at all.
+  assert!(
+    shim_framer(
+      black_box(
+        b"----=_Part_123_4567890.abc defghij(klm)nopq+rst,uvwxyz/ABC:DEFG=HIJ?'Z".as_slice()
+      ),
+      black_box(&mut scratch[..]),
+      black_box(64),
+      black_box(&[])
+    ) > 0
+  );
+  // Refused at construction: a `max_head` longer than the scratch, and a
+  // boundary that ends in a space.
+  assert_eq!(
+    shim_framer(
+      black_box(b"B".as_slice()),
+      black_box(&mut scratch[..8]),
+      black_box(9),
+      black_box(&held)
+    ),
+    0
+  );
+  assert_eq!(
+    shim_framer(
+      black_box(b"a ".as_slice()),
+      black_box(&mut scratch[..]),
+      black_box(64),
+      black_box(&held)
     ),
     0
   );

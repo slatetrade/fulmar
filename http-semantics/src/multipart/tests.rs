@@ -1,13 +1,16 @@
-// The contiguous feed's tests.
+// The framer's tests: the contiguous feed, the discontiguous feed, and the two
+// side by side.
 //
 // Tier policy: every test here runs on every tier, the bare `no_std` one
-// included. No test allocates: bodies, the inputs a caller keeps, and the folds
-// are all built in fixed buffers. The corpus-sized tests carry
-// `#[cfg_attr(miri, ignore = "corpus-sized")]`, and the sample tests at the end
-// of this file run a small slice of the same corpus under miri.
+// included, except those in the `heap` module at the end, which keep their
+// scratch in a `Box` or a `Vec`. No other test allocates: bodies, the inputs a
+// caller keeps, the scratches and the folds are all built in fixed buffers. The
+// corpus-sized tests carry `#[cfg_attr(miri, ignore = "corpus-sized")]`, and
+// the sample tests near the end of this file run a small slice of the same
+// corpus under miri.
 
 use super::*;
-use core::fmt;
+use core::{fmt, ops::Range};
 
 const SEP: &[u8] = b"SEP";
 
@@ -133,6 +136,36 @@ impl Fold {
   fn content(&self, index: usize) -> &[u8] {
     let (start, end) = self.parts[index].content;
     &self.arena.bytes[start..end]
+  }
+
+  /// Empties the fold, so that a corpus of runs can fold into one.
+  fn reset(&mut self) {
+    self.arena.len = 0;
+    self.count = 0;
+    self.closed = 0;
+    self.end = false;
+    self.error = None;
+  }
+
+  /// Asserts that `self` folded to the same parts and the same ending as
+  /// `other`.
+  fn assert_same(&self, other: &Self, how: fmt::Arguments<'_>) {
+    assert_eq!(self.count, other.count, "{how}: how many parts");
+    for index in 0..self.count {
+      assert_eq!(
+        self.head(index),
+        other.head(index),
+        "{how}: part {index}'s head"
+      );
+      assert_eq!(
+        self.content(index),
+        other.content(index),
+        "{how}: part {index}'s content"
+      );
+    }
+    assert_eq!(self.closed, other.closed, "{how}: the PartEnds");
+    assert_eq!(self.end, other.end, "{how}: the End");
+    assert_eq!(self.error, other.error, "{how}: the error");
   }
 }
 
@@ -281,6 +314,260 @@ fn fold_stopping(boundary: &[u8], max_head: usize, body: &[u8], chunk: usize) ->
     assert_eq!(end.consumed(), 0, "a finish() cursor consumes nothing");
   }
   fold
+}
+
+/// How long the scratch of [`EitherFeed`]'s discontiguous framer is, and the
+/// head bound of both its framers.
+const BOTH_HEAD: usize = 128;
+
+/// A framer of either feed, so that one test body states its answers once for
+/// both.
+enum EitherFeed {
+  Contiguous(Framer),
+  Discontiguous(Framer<[u8; BOTH_HEAD]>),
+}
+
+impl EitherFeed {
+  /// A contiguous framer and a discontiguous one, for `boundary`.
+  fn both(boundary: &[u8]) -> [Self; 2] {
+    [
+      Self::Contiguous(Framer::new(boundary, BOTH_HEAD).unwrap()),
+      Self::Discontiguous(Framer::with_scratch(boundary, [0u8; BOTH_HEAD], BOTH_HEAD).unwrap()),
+    ]
+  }
+
+  fn name(&self) -> &'static str {
+    match self {
+      Self::Contiguous(_) => "contiguous",
+      Self::Discontiguous(_) => "discontiguous",
+    }
+  }
+
+  fn feed<'c>(&'c mut self, input: &'c [u8]) -> Events<'c> {
+    match self {
+      Self::Contiguous(framer) => framer.feed(input),
+      Self::Discontiguous(framer) => framer.feed(input),
+    }
+  }
+
+  fn finish(&mut self) -> Events<'_> {
+    match self {
+      Self::Contiguous(framer) => framer.finish(),
+      Self::Discontiguous(framer) => framer.finish(),
+    }
+  }
+}
+
+/// Pulls every event of `events` into `fold`, and answers how much it
+/// consumed.
+///
+/// Content is never copied: every `Data` must borrow `input`, or, for a
+/// discontiguous framer's carry, at most 73 bytes of the delimiter it stores,
+/// whose bytes lie at `stored`.
+fn drain_from(
+  events: &mut Events<'_>,
+  input: &[u8],
+  stored: Option<&Range<*const u8>>,
+  fold: &mut Fold,
+) -> usize {
+  let within = input.as_ptr_range();
+  while let Some(event) = events.next() {
+    if let Ok(Event::Data(data)) = event {
+      let at = data.as_ptr_range();
+      let in_input = within.start <= at.start && at.end <= within.end;
+      let in_stored = stored
+        .is_some_and(|stored| stored.start <= at.start && at.end <= stored.end && data.len() <= 73);
+      assert!(
+        in_input || in_stored,
+        "a Data that borrows neither the input nor the stored delimiter: {}",
+        data.escape_ascii()
+      );
+    }
+    fold.apply(event);
+  }
+  events.consumed()
+}
+
+/// Folds `body` through the contiguous feed of `framer`, cut before each of
+/// `cuts`. Each piece is appended to what the last input left unconsumed, in
+/// `held`, and offered with it.
+fn fold_contiguous(
+  framer: &mut Framer,
+  body: &[u8],
+  cuts: &[usize],
+  held: &mut Buf<4096>,
+  fold: &mut Fold,
+) {
+  fold.reset();
+  held.len = 0;
+  let mut from = 0;
+  for to in cuts.iter().copied().chain(core::iter::once(body.len())) {
+    held.push(&body[from..to]);
+    from = to;
+    let input = held.as_slice();
+    let consumed = drain_from(&mut framer.feed(input), input, None, fold);
+    held.consume(consumed);
+  }
+  drain(&mut framer.finish(), fold);
+}
+
+/// Folds `body` through the discontiguous feed of `framer`, cut before each of
+/// `cuts`. Each piece is fed on its own, and must be consumed whole.
+fn fold_discontiguous<S: AsMut<[u8]>>(
+  framer: &mut Framer<S>,
+  body: &[u8],
+  cuts: &[usize],
+  fold: &mut Fold,
+) {
+  fold.reset();
+  let stored = framer.core.stored.as_ptr_range();
+  let mut from = 0;
+  for to in cuts.iter().copied().chain(core::iter::once(body.len())) {
+    let piece = &body[from..to];
+    from = to;
+    let failed = fold.error.is_some();
+    let consumed = drain_from(&mut framer.feed(piece), piece, Some(&stored), fold);
+    if !failed && fold.error.is_none() {
+      assert_eq!(consumed, piece.len(), "an input is consumed whole");
+    }
+  }
+  assert_eq!(
+    drain(&mut framer.finish(), fold),
+    0,
+    "a finish() cursor consumes nothing"
+  );
+}
+
+/// A discontiguous caller that pulls one event from each cursor and drops the
+/// cursor, then offers what was left unconsumed again, on its own. Once an
+/// input is consumed whole, it offers the next `chunk` bytes of the body.
+/// Before each offer it feeds an empty input, and once `End` has been seen
+/// every offer must be consumed whole, with no event. `finish()` is pulled the
+/// same way, one event per cursor.
+fn fold_stopping_alone<S: AsMut<[u8]>>(framer: &mut Framer<S>, body: &[u8], chunk: usize) -> Fold {
+  let mut fold = Fold::new();
+  let mut pieces = body.chunks(chunk);
+  let mut rest: &[u8] = &[];
+  loop {
+    {
+      let mut empty = framer.feed(&[]);
+      if let Some(event) = empty.next() {
+        assert_eq!(
+          event,
+          Ok(Event::End),
+          "an empty feed yields only an owed End"
+        );
+        fold.apply(event);
+        assert_eq!(empty.next(), None, "an empty feed yields nothing after End");
+      }
+      assert_eq!(empty.consumed(), 0, "an empty feed consumes nothing");
+    }
+    let ended = fold.end;
+    let (yielded, consumed) = {
+      let mut events = framer.feed(rest);
+      let yielded = match events.next() {
+        Some(event) => {
+          fold.apply(event);
+          true
+        }
+        None => false,
+      };
+      (yielded, events.consumed())
+    };
+    if ended {
+      assert!(!yielded, "an event after End");
+      assert_eq!(consumed, rest.len(), "an input after End is consumed whole");
+    } else if !yielded && fold.error.is_none() {
+      assert_eq!(
+        consumed,
+        rest.len(),
+        "an input is consumed whole once its cursor answers None"
+      );
+    }
+    // After an error nothing is consumed, and nothing is left to offer.
+    rest = if !yielded && fold.error.is_some() {
+      &[]
+    } else {
+      &rest[consumed..]
+    };
+    if rest.is_empty() {
+      match pieces.next() {
+        Some(piece) => rest = piece,
+        None if yielded => {}
+        None => break,
+      }
+    }
+  }
+  loop {
+    let mut end = framer.finish();
+    let Some(event) = end.next() else {
+      break;
+    };
+    fold.apply(event);
+    assert_eq!(end.consumed(), 0, "a finish() cursor consumes nothing");
+  }
+  fold
+}
+
+/// Calls `run` with the cuts of every split of a `len`-byte body into one, two
+/// or three pieces, none of them empty.
+fn for_each_split(len: usize, mut run: impl FnMut(&[usize])) {
+  run(&[]);
+  for first in 1..len {
+    run(&[first]);
+    for second in first + 1..len {
+      run(&[first, second]);
+    }
+  }
+}
+
+/// Every cut point from 1 up, for [`bytewise`]. A `static`, so that a slice of
+/// it lives as long as the program.
+static BYTEWISE: [usize; 2048] = {
+  let mut cuts = [0; 2048];
+  let mut at = 0;
+  while at < cuts.len() {
+    cuts[at] = at + 1;
+    at += 1;
+  }
+  cuts
+};
+
+/// The cuts that feed `body` a byte at a time.
+fn bytewise(body: &[u8]) -> &'static [usize] {
+  &BYTEWISE[..body.len().saturating_sub(1)]
+}
+
+/// Asserts that `body` folds as `reference` does however it is cut: into one,
+/// two or three pieces at every point, and a byte at a time. Each cut runs
+/// through the contiguous feed, and through the discontiguous feed with
+/// `scratch` cut to exactly `max_head` bytes, so that a head that fills its
+/// bound fills the scratch too.
+fn every_split_folds_alike(
+  boundary: &[u8],
+  max_head: usize,
+  body: &[u8],
+  reference: &Fold,
+  scratch: &mut [u8],
+) {
+  let fresh = Framer::new(boundary, max_head).unwrap();
+  let mut held = Buf::<4096>::new();
+  let mut fold = Fold::new();
+  let mut run = |cuts: &[usize]| {
+    fold_contiguous(&mut fresh.clone(), body, cuts, &mut held, &mut fold);
+    fold.assert_same(
+      reference,
+      format_args!("contiguous, cut at {cuts:?}: {}", body.escape_ascii()),
+    );
+    let mut framer = Framer::with_scratch(boundary, &mut scratch[..max_head], max_head).unwrap();
+    fold_discontiguous(&mut framer, body, cuts, &mut fold);
+    fold.assert_same(
+      reference,
+      format_args!("discontiguous, cut at {cuts:?}: {}", body.escape_ascii()),
+    );
+  };
+  for_each_split(body.len(), &mut run);
+  run(bytewise(body));
 }
 
 /// A body, and what it must fold to.
@@ -770,6 +1057,28 @@ fn every_row_folds_alike_however_a_contiguous_caller_cuts_it() {
   }
 }
 
+// Every row folds to its literal parts in both feeds however it is cut: into
+// one, two or three pieces at every point, and a byte at a time. That crosses
+// every close line, puts the blank line's CR and LF of every bound-edge head in
+// separate inputs, and holds every prefix of every delimiter across inputs, in
+// both carry forms.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn every_split_of_every_row_folds_to_its_literal_parts_in_both_feeds() {
+  let mut scratch = [0u8; ROOMY];
+  for row in ROWS {
+    let reference = fold_whole(row.boundary, row.max_head, row.body);
+    check_row(row, &reference, format_args!("unsplit"));
+    every_split_folds_alike(
+      row.boundary,
+      row.max_head,
+      row.body,
+      &reference,
+      &mut scratch,
+    );
+  }
+}
+
 // ── The generated bodies ─────────────────────────────────────────────────────
 
 /// A 70-byte boundary: the longest, with a space and hyphens inside it.
@@ -1005,6 +1314,245 @@ fn the_long_boundary_is_70_bytes() {
   assert!(is_boundary(LONG));
 }
 
+// The generated bodies are up to 861 bytes long, too long to cut into three
+// pieces at every pair of points, so the compact bodies below are what that
+// runs over. These are cut once at every point and fed a byte at a time, in
+// both feeds.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn every_generated_body_folds_to_its_parts_cut_anywhere_in_both_feeds() {
+  let mut scratch = [0u8; ROOMY];
+  let mut held = Buf::<4096>::new();
+  let mut fold = Fold::new();
+  for_each_generated(|generated| {
+    let boundary = generated.boundary;
+    let body = generated.body.as_slice();
+    let fresh = Framer::new(boundary, ROOMY).unwrap();
+    for cut in 0..=body.len() {
+      let once = [cut];
+      let cuts: &[usize] = if cut == 0 || cut == body.len() {
+        &[]
+      } else {
+        &once
+      };
+      fold_contiguous(&mut fresh.clone(), body, cuts, &mut held, &mut fold);
+      check_generated(generated, &fold, "contiguous, cut once");
+      let mut framer = Framer::with_scratch(boundary, &mut scratch[..], ROOMY).unwrap();
+      fold_discontiguous(&mut framer, body, cuts, &mut fold);
+      check_generated(generated, &fold, "discontiguous, cut once");
+    }
+    let mut framer = Framer::with_scratch(boundary, &mut scratch[..], ROOMY).unwrap();
+    fold_discontiguous(&mut framer, body, bytewise(body), &mut fold);
+    check_generated(generated, &fold, "discontiguous, a byte at a time");
+  });
+}
+
+/// Writes a body short enough to be cut into three pieces at every pair of
+/// points, with the parts its generator wrote: content shape `shape` for
+/// `boundary`, in a layout and under a head that the shape picks.
+///
+/// - Layout 0 has no preamble and no padding, and the close line's CRLF.
+/// - Layout 1 has a lone-CRLF preamble and a space of padding on each
+///   delimiter line, and ends on the close line's padding. Under a 1-byte
+///   boundary a second part follows, with an empty head and the content `z`.
+/// - Layout 2 has a preamble line that begins with the dash-boundary and is no
+///   delimiter, a tab of padding, and an epilogue.
+///
+/// Under the 70-byte boundary the head is empty or one short line, which keeps
+/// those bodies under 400 bytes.
+fn compact(boundary: &'static [u8], shape: usize) -> Generated {
+  let long = boundary.len() > 1;
+  let layout = shape % LAYOUTS;
+  let (preamble, pad, close): (&[u8], &[u8], &[u8]) = match layout {
+    0 => (b"", b"", b"\r\n"),
+    1 => (b"\r\n", b" ", b""),
+    _ => (b"", b"\t", b"\r\nepilogue"),
+  };
+  let pick = (shape / LAYOUTS) % HEADS.len();
+  let head: &[u8] = match (long, pick) {
+    (false, _) => HEADS[pick],
+    (true, 1) => b"A: b\r\n",
+    (true, _) => b"",
+  };
+  let mut body = Buf::<2048>::new();
+  body.push(preamble);
+  if layout == 2 {
+    body.push(b"--").push(boundary).push(b"X\r\n");
+  }
+  body.push(b"--").push(boundary).push(pad).push(b"\r\n");
+  let mut content = Buf::<256>::new();
+  let line_start = write_content(shape, boundary, &mut content);
+  let mut parts = [Span::EMPTY; 3];
+  let head_at = body.len;
+  body.push(head);
+  let blank = body.len;
+  body.push(b"\r\n");
+  let start = body.len;
+  body.push(content.as_slice());
+  parts[0] = Span {
+    head: (head_at, blank),
+    content: (start, body.len),
+  };
+  let opener: &[u8] = if line_start { b"--" } else { b"\r\n--" };
+  body.push(opener).push(boundary);
+  let mut count = 1;
+  if layout == 1 && !long {
+    body.push(pad).push(b"\r\n");
+    let blank = body.len;
+    body.push(b"\r\nz\r\n--").push(boundary);
+    parts[1] = Span {
+      head: (blank, blank),
+      content: (blank + 2, blank + 3),
+    };
+    count = 2;
+  }
+  body.push(b"--").push(pad).push(close);
+  Generated {
+    boundary,
+    body,
+    parts,
+    count,
+  }
+}
+
+/// Calls `test` with every compact body: each content shape, under each
+/// boundary.
+fn for_each_compact(mut test: impl FnMut(&Generated)) {
+  for boundary in BOUNDARIES {
+    for shape in 0..SHAPES {
+      test(&compact(boundary, shape));
+    }
+  }
+}
+
+// Every compact body folds to the parts its generator wrote in both feeds,
+// however it is cut: into one, two or three pieces at every point, and a byte
+// at a time.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn every_split_of_every_compact_body_folds_to_its_parts_in_both_feeds() {
+  let mut scratch = [0u8; ROOMY];
+  for_each_compact(|generated| {
+    let body = generated.body.as_slice();
+    let reference = fold_whole(generated.boundary, ROOMY, body);
+    check_generated(generated, &reference, "unsplit");
+    every_split_folds_alike(generated.boundary, ROOMY, body, &reference, &mut scratch);
+  });
+}
+
+// ── The byteranges fixtures ──────────────────────────────────────────────────
+
+/// The byteranges reader's golden file: every body its tests hand the reader.
+/// Each line is one record, whose first two TAB-separated fields are a
+/// boundary and a body, each written by `escape_ascii`.
+const FIXTURES: &str = include_str!("../range/byteranges.golden");
+
+/// How many of [`FIXTURES`]' records have a boundary the framer accepts: all
+/// but the three whose boundary the reader refuses.
+const FIXTURE_COUNT: usize = 342;
+
+/// Reads back a field that `escape_ascii` wrote.
+fn unescape(field: &str) -> Buf<512> {
+  let mut out = Buf::new();
+  let mut rest = field.as_bytes();
+  while let Some((&byte, tail)) = rest.split_first() {
+    rest = tail;
+    if byte != b'\\' {
+      out.push(&[byte]);
+      continue;
+    }
+    let (&escape, tail) = rest
+      .split_first()
+      .expect("a field that ends in a backslash");
+    rest = tail;
+    let byte = match escape {
+      b't' => b'\t',
+      b'r' => b'\r',
+      b'n' => b'\n',
+      b'x' => {
+        let (digits, tail) = rest.split_at(2);
+        rest = tail;
+        u8::from_str_radix(core::str::from_utf8(digits).unwrap(), 16).unwrap()
+      }
+      escaped => escaped,
+    };
+    out.push(&[byte]);
+  }
+  out
+}
+
+/// Calls `test` with the boundary and the body of every fixture whose boundary
+/// the framer accepts.
+fn for_each_fixture(mut test: impl FnMut(&[u8], &[u8])) {
+  let mut count = 0;
+  for line in FIXTURES.lines() {
+    let mut fields = line.split('\t');
+    let boundary = unescape(fields.next().unwrap());
+    let body = unescape(fields.next().unwrap());
+    if is_boundary(boundary.as_slice()) {
+      count += 1;
+      test(boundary.as_slice(), body.as_slice());
+    }
+  }
+  assert_eq!(count, FIXTURE_COUNT, "the fixtures read");
+}
+
+// Every fixture folds in both feeds, however it is cut, as it folds whole in
+// the contiguous feed: into one, two or three pieces at every point, and a
+// byte at a time.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn every_split_of_every_fixture_folds_alike_in_both_feeds() {
+  let mut scratch = [0u8; ROOMY];
+  for_each_fixture(|boundary, body| {
+    let reference = fold_whole(boundary, ROOMY, body);
+    every_split_folds_alike(boundary, ROOMY, body, &reference, &mut scratch);
+  });
+}
+
+/// Calls `test` with every body the every-split runs cut, its head bound, and
+/// what it folds to whole: the rows, checked against their literal parts; the
+/// fixtures; and the compact bodies, checked against the parts their generator
+/// wrote.
+fn for_each_split_body(mut test: impl FnMut(&[u8], usize, &[u8], &Fold)) {
+  for row in ROWS {
+    let reference = fold_whole(row.boundary, row.max_head, row.body);
+    check_row(row, &reference, format_args!("unsplit"));
+    test(row.boundary, row.max_head, row.body, &reference);
+  }
+  for_each_fixture(|boundary, body| {
+    let reference = fold_whole(boundary, ROOMY, body);
+    test(boundary, ROOMY, body, &reference);
+  });
+  for_each_compact(|generated| {
+    let body = generated.body.as_slice();
+    let reference = fold_whole(generated.boundary, ROOMY, body);
+    check_generated(generated, &reference, "unsplit");
+    test(generated.boundary, ROOMY, body, &reference);
+  });
+}
+
+// The discontiguous runs of the every-split tests again, with the scratch an
+// owned array longer than `max_head` rather than a borrowed slice exactly as
+// long. The events are the same.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn every_split_folds_alike_with_an_owned_array_for_a_scratch() {
+  let mut fold = Fold::new();
+  for_each_split_body(|boundary, max_head, body, reference| {
+    let fresh = Framer::with_scratch(boundary, [0u8; ROOMY], max_head).unwrap();
+    let mut run = |cuts: &[usize]| {
+      fold_discontiguous(&mut fresh.clone(), body, cuts, &mut fold);
+      fold.assert_same(
+        reference,
+        format_args!("an owned array, cut at {cuts:?}: {}", body.escape_ascii()),
+      );
+    };
+    for_each_split(body.len(), &mut run);
+    run(bytewise(body));
+  });
+}
+
 // ── Stopping after each event, and the owed End ──────────────────────────────
 
 #[test]
@@ -1034,12 +1582,70 @@ fn every_generated_body_folds_alike_when_the_caller_stops_after_each_event() {
   });
 }
 
+// A discontiguous caller that stops after each event and offers what was left
+// unconsumed again on its own reads every row to its literal parts.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn every_row_folds_alike_when_a_discontiguous_caller_stops_after_each_event() {
+  let mut scratch = [0u8; ROOMY];
+  for row in ROWS {
+    for chunk in [1, 2, 3, 7, row.body.len().max(1)] {
+      let mut framer =
+        Framer::with_scratch(row.boundary, &mut scratch[..row.max_head], row.max_head).unwrap();
+      let fold = fold_stopping_alone(&mut framer, row.body, chunk);
+      check_row(
+        row,
+        &fold,
+        format_args!("stopping after each event, in {chunk}-byte inputs"),
+      );
+    }
+  }
+}
+
+// The same over the generated, compact and fixture bodies, in both feeds.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn every_other_body_folds_alike_when_the_caller_stops_after_each_event() {
+  let mut scratch = [0u8; ROOMY];
+  let mut run = |boundary: &[u8], body: &[u8], reference: &Fold| {
+    for chunk in [1, 5, body.len().max(1)] {
+      let mut framer = Framer::with_scratch(boundary, &mut scratch[..], ROOMY).unwrap();
+      fold_stopping_alone(&mut framer, body, chunk).assert_same(
+        reference,
+        format_args!(
+          "discontiguous, in {chunk}-byte inputs: {}",
+          body.escape_ascii()
+        ),
+      );
+      fold_stopping(boundary, ROOMY, body, chunk).assert_same(
+        reference,
+        format_args!(
+          "contiguous, in {chunk}-byte inputs: {}",
+          body.escape_ascii()
+        ),
+      );
+    }
+  };
+  let mut generated_body = |generated: &Generated| {
+    let body = generated.body.as_slice();
+    let reference = fold_whole(generated.boundary, ROOMY, body);
+    check_generated(generated, &reference, "unsplit");
+    run(generated.boundary, body, &reference);
+  };
+  for_each_generated(&mut generated_body);
+  for_each_compact(generated_body);
+  for_each_fixture(|boundary, body| {
+    let reference = fold_whole(boundary, ROOMY, body);
+    run(boundary, body, &reference);
+  });
+}
+
 /// A body whose close line ends the input.
 const CLOSED: &[u8] = b"--B\r\n\r\nx\r\n--B--\r\n";
 
 /// Pulls `CLOSED` up to its close line's `PartEnd`, and drops the cursor there,
 /// with `End` owed and nothing left unconsumed.
-fn stop_before_the_owed_end(framer: &mut Framer) {
+fn stop_before_the_owed_end(framer: &mut EitherFeed) {
   let mut events = framer.feed(CLOSED);
   assert!(matches!(events.next(), Some(Ok(Event::PartStart(_)))));
   assert_eq!(events.next(), Some(Ok(Event::Data(b"x"))));
@@ -1049,43 +1655,49 @@ fn stop_before_the_owed_end(framer: &mut Framer) {
 
 #[test]
 fn an_end_owed_by_a_dropped_cursor_comes_from_an_empty_feed() {
-  let mut framer = Framer::new(b"B", ROOMY).unwrap();
-  stop_before_the_owed_end(&mut framer);
-  let mut events = framer.feed(&[]);
-  assert_eq!(events.next(), Some(Ok(Event::End)));
-  assert_eq!(events.consumed(), 0);
-  assert_eq!(events.next(), None);
-  assert_eq!(events.consumed(), 0);
-  assert_eq!(framer.finish().next(), None);
+  for mut framer in EitherFeed::both(b"B") {
+    let feed = framer.name();
+    stop_before_the_owed_end(&mut framer);
+    let mut events = framer.feed(&[]);
+    assert_eq!(events.next(), Some(Ok(Event::End)), "{feed}");
+    assert_eq!(events.consumed(), 0, "{feed}");
+    assert_eq!(events.next(), None, "{feed}");
+    assert_eq!(events.consumed(), 0, "{feed}");
+    assert_eq!(framer.finish().next(), None, "{feed}");
+  }
 }
 
 #[test]
 fn an_end_owed_by_a_dropped_cursor_comes_from_finish() {
-  let mut framer = Framer::new(b"B", ROOMY).unwrap();
-  stop_before_the_owed_end(&mut framer);
-  let mut end = framer.finish();
-  assert_eq!(end.next(), Some(Ok(Event::End)));
-  assert_eq!(end.consumed(), 0);
-  assert_eq!(end.next(), None);
+  for mut framer in EitherFeed::both(b"B") {
+    let feed = framer.name();
+    stop_before_the_owed_end(&mut framer);
+    let mut end = framer.finish();
+    assert_eq!(end.next(), Some(Ok(Event::End)), "{feed}");
+    assert_eq!(end.consumed(), 0, "{feed}");
+    assert_eq!(end.next(), None, "{feed}");
+  }
 }
 
 #[test]
 fn a_suffix_offered_again_right_after_end_is_consumed_whole() {
   let body: &[u8] = b"--B\r\n\r\nx\r\n--B--\r\nEPILOGUE";
-  let mut framer = Framer::new(b"B", ROOMY).unwrap();
-  let mut fold = Fold::new();
-  let consumed = {
-    let mut events = framer.feed(body);
-    while !fold.end {
-      let event = events.next().unwrap();
-      fold.apply(event);
-    }
-    events.consumed()
-  };
-  assert_eq!(&body[consumed..], b"EPILOGUE");
-  let mut events = framer.feed(&body[consumed..]);
-  assert_eq!(events.next(), None);
-  assert_eq!(events.consumed(), b"EPILOGUE".len());
+  for mut framer in EitherFeed::both(b"B") {
+    let feed = framer.name();
+    let mut fold = Fold::new();
+    let consumed = {
+      let mut events = framer.feed(body);
+      while !fold.end {
+        let event = events.next().unwrap();
+        fold.apply(event);
+      }
+      events.consumed()
+    };
+    assert_eq!(&body[consumed..], b"EPILOGUE", "{feed}");
+    let mut events = framer.feed(&body[consumed..]);
+    assert_eq!(events.next(), None, "{feed}");
+    assert_eq!(events.consumed(), b"EPILOGUE".len(), "{feed}");
+  }
 }
 
 // ── consumed(), event by event ───────────────────────────────────────────────
@@ -1098,43 +1710,51 @@ const TWO_PARTS: &[u8] = b"--B\r\nA: 1\r\n\r\nxy\r\n--B\r\n\r\nz\r\n--B--\r\nEPI
 
 #[test]
 fn consumed_points_where_the_table_says_after_each_event() {
-  let mut framer = Framer::new(b"B", ROOMY).unwrap();
-  let mut events = framer.feed(TWO_PARTS);
-  let expected: [(Event<'_>, usize); 7] = [
-    (Event::PartStart(PartHead { bytes: b"A: 1\r\n" }), 13),
-    (Event::Data(b"xy"), 15),
-    (Event::PartEnd, 22),
-    (Event::PartStart(PartHead { bytes: b"" }), 24),
-    (Event::Data(b"z"), 25),
-    (Event::PartEnd, 34),
-    (Event::End, 34),
-  ];
-  for (event, consumed) in expected {
-    assert_eq!(events.next(), Some(Ok(event)));
-    assert_eq!(events.consumed(), consumed, "after {event:?}");
+  for mut framer in EitherFeed::both(b"B") {
+    let feed = framer.name();
+    let mut events = framer.feed(TWO_PARTS);
+    let expected: [(Event<'_>, usize); 7] = [
+      (Event::PartStart(PartHead { bytes: b"A: 1\r\n" }), 13),
+      (Event::Data(b"xy"), 15),
+      (Event::PartEnd, 22),
+      (Event::PartStart(PartHead { bytes: b"" }), 24),
+      (Event::Data(b"z"), 25),
+      (Event::PartEnd, 34),
+      (Event::End, 34),
+    ];
+    for (event, consumed) in expected {
+      assert_eq!(events.next(), Some(Ok(event)), "{feed}");
+      assert_eq!(events.consumed(), consumed, "{feed}, after {event:?}");
+    }
+    assert_eq!(events.next(), None, "{feed}");
+    assert_eq!(
+      events.consumed(),
+      TWO_PARTS.len(),
+      "{feed}: the epilogue, unread"
+    );
+    let mut end = framer.finish();
+    assert_eq!(end.next(), None, "{feed}");
+    assert_eq!(end.consumed(), 0, "{feed}: a finish() cursor has no input");
   }
-  assert_eq!(events.next(), None);
-  assert_eq!(events.consumed(), TWO_PARTS.len(), "the epilogue, unread");
-  let mut end = framer.finish();
-  assert_eq!(end.next(), None);
-  assert_eq!(end.consumed(), 0, "a finish() cursor has no input");
 }
 
 #[test]
 fn an_owed_end_does_not_move_consumed() {
-  let mut framer = Framer::new(b"B", ROOMY).unwrap();
-  {
-    let mut events = framer.feed(TWO_PARTS);
-    for _ in 0..6 {
-      assert!(matches!(events.next(), Some(Ok(_))));
+  for mut framer in EitherFeed::both(b"B") {
+    let feed = framer.name();
+    {
+      let mut events = framer.feed(TWO_PARTS);
+      for _ in 0..6 {
+        assert!(matches!(events.next(), Some(Ok(_))), "{feed}");
+      }
+      assert_eq!(events.consumed(), 34, "{feed}");
     }
-    assert_eq!(events.consumed(), 34);
+    let mut events = framer.feed(b"EPI");
+    assert_eq!(events.next(), Some(Ok(Event::End)), "{feed}");
+    assert_eq!(events.consumed(), 0, "{feed}");
+    assert_eq!(events.next(), None, "{feed}");
+    assert_eq!(events.consumed(), 3, "{feed}");
   }
-  let mut events = framer.feed(b"EPI");
-  assert_eq!(events.next(), Some(Ok(Event::End)));
-  assert_eq!(events.consumed(), 0);
-  assert_eq!(events.next(), None);
-  assert_eq!(events.consumed(), 3);
 }
 
 // A cursor dropped right after the `Data` in front of a committed delimiter has
@@ -1142,35 +1762,38 @@ fn an_owed_end_does_not_move_consumed() {
 // framer has read at its front, must read nothing and consume nothing.
 #[test]
 fn an_empty_feed_after_a_cursor_dropped_before_a_delimiter_reads_nothing() {
-  let mut framer = Framer::new(b"B", ROOMY).unwrap();
-  {
-    let mut events = framer.feed(TWO_PARTS);
-    assert_eq!(
-      events.next(),
-      Some(Ok(Event::PartStart(PartHead { bytes: b"A: 1\r\n" })))
-    );
-    assert_eq!(events.next(), Some(Ok(Event::Data(b"xy"))));
-    assert_eq!(events.consumed(), 15);
+  for mut framer in EitherFeed::both(b"B") {
+    let feed = framer.name();
+    {
+      let mut events = framer.feed(TWO_PARTS);
+      assert_eq!(
+        events.next(),
+        Some(Ok(Event::PartStart(PartHead { bytes: b"A: 1\r\n" }))),
+        "{feed}"
+      );
+      assert_eq!(events.next(), Some(Ok(Event::Data(b"xy"))), "{feed}");
+      assert_eq!(events.consumed(), 15, "{feed}");
+    }
+    {
+      let mut empty = framer.feed(&[]);
+      assert_eq!(empty.next(), None, "{feed}");
+      assert_eq!(empty.consumed(), 0, "{feed}");
+    }
+    let mut events = framer.feed(&TWO_PARTS[15..]);
+    let expected: [(Event<'_>, usize); 5] = [
+      (Event::PartEnd, 7),
+      (Event::PartStart(PartHead { bytes: b"" }), 9),
+      (Event::Data(b"z"), 10),
+      (Event::PartEnd, 19),
+      (Event::End, 19),
+    ];
+    for (event, consumed) in expected {
+      assert_eq!(events.next(), Some(Ok(event)), "{feed}");
+      assert_eq!(events.consumed(), consumed, "{feed}, after {event:?}");
+    }
+    assert_eq!(events.next(), None, "{feed}");
+    assert_eq!(events.consumed(), TWO_PARTS.len() - 15, "{feed}");
   }
-  {
-    let mut empty = framer.feed(&[]);
-    assert_eq!(empty.next(), None);
-    assert_eq!(empty.consumed(), 0);
-  }
-  let mut events = framer.feed(&TWO_PARTS[15..]);
-  let expected: [(Event<'_>, usize); 5] = [
-    (Event::PartEnd, 7),
-    (Event::PartStart(PartHead { bytes: b"" }), 9),
-    (Event::Data(b"z"), 10),
-    (Event::PartEnd, 19),
-    (Event::End, 19),
-  ];
-  for (event, consumed) in expected {
-    assert_eq!(events.next(), Some(Ok(event)));
-    assert_eq!(events.consumed(), consumed, "after {event:?}");
-  }
-  assert_eq!(events.next(), None);
-  assert_eq!(events.consumed(), TWO_PARTS.len() - 15);
 }
 
 // Bytes at the end of the preamble that may begin `CRLF --boundary` stay
@@ -1196,19 +1819,186 @@ fn a_preamble_ending_in_a_delimiter_prefix_leaves_it_unconsumed() {
   assert_eq!(events.next(), Some(Ok(Event::Data(b"x"))));
 }
 
+// The discontiguous feed consumes those bytes, and the match carries on in the
+// next input.
+#[test]
+fn a_discontiguous_preamble_ending_in_a_delimiter_prefix_is_consumed_whole() {
+  let mut framer = Framer::with_scratch(SEP, [0u8; 8], 8).unwrap();
+  {
+    let mut events = framer.feed(b"pre\r\n--S");
+    assert_eq!(events.next(), None);
+    assert_eq!(events.consumed(), 8);
+  }
+  let mut events = framer.feed(b"EP\r\n\r\nx\r\n--SEP--\r\n");
+  let expected: [(Event<'_>, usize); 4] = [
+    (Event::PartStart(PartHead { bytes: b"" }), 6),
+    (Event::Data(b"x"), 7),
+    (Event::PartEnd, 18),
+    (Event::End, 18),
+  ];
+  for (event, consumed) in expected {
+    assert_eq!(events.next(), Some(Ok(event)));
+    assert_eq!(events.consumed(), consumed, "after {event:?}");
+  }
+  assert_eq!(events.next(), None);
+}
+
+// Bytes an input ended on that may begin `CRLF --boundary` are the carry. When
+// the next input shows they are content, they come first, borrowed from the
+// delimiter the framer stores, and `consumed()` does not move for them.
+#[test]
+fn a_carry_that_proves_to_be_content_comes_first_and_moves_nothing() {
+  let mut framer = Framer::with_scratch(b"B", [0u8; 8], 8).unwrap();
+  let stored = framer.core.stored.as_ptr_range();
+  {
+    let mut events = framer.feed(b"--B\r\n\r\nx\r\n-");
+    assert_eq!(
+      events.next(),
+      Some(Ok(Event::PartStart(PartHead { bytes: b"" })))
+    );
+    assert_eq!(events.consumed(), 7);
+    assert_eq!(events.next(), Some(Ok(Event::Data(b"x"))));
+    assert_eq!(events.consumed(), 8);
+    assert_eq!(events.next(), None);
+    assert_eq!(events.consumed(), 11, "the held CRLF - is consumed");
+  }
+  let mut events = framer.feed(b"y\r\n--B--\r\n");
+  let Some(Ok(Event::Data(carry))) = events.next() else {
+    panic!("no carry");
+  };
+  assert_eq!(carry, b"\r\n-");
+  assert!(
+    stored.contains(&carry.as_ptr()),
+    "borrowed from the delimiter"
+  );
+  assert_eq!(events.consumed(), 0);
+  let expected: [(Event<'_>, usize); 3] = [
+    (Event::Data(b"y"), 1),
+    (Event::PartEnd, 10),
+    (Event::End, 10),
+  ];
+  for (event, consumed) in expected {
+    assert_eq!(events.next(), Some(Ok(event)));
+    assert_eq!(events.consumed(), consumed, "after {event:?}");
+  }
+  assert_eq!(events.next(), None);
+  assert_eq!(events.consumed(), 10);
+}
+
+// At a part's first content byte the head's blank line stands in for the
+// delimiter's CRLF, so a carry there is a prefix of the dash-boundary alone,
+// and that is what comes back when it proves to be content.
+#[test]
+fn a_carry_at_a_content_start_is_a_prefix_of_the_dash_boundary() {
+  let mut framer = Framer::with_scratch(b"B", [0u8; 8], 8).unwrap();
+  {
+    let mut events = framer.feed(b"--B\r\n\r\n--");
+    assert_eq!(
+      events.next(),
+      Some(Ok(Event::PartStart(PartHead { bytes: b"" })))
+    );
+    assert_eq!(events.next(), None);
+    assert_eq!(events.consumed(), 9);
+  }
+  let mut events = framer.feed(b"x\r\n--B--\r\n");
+  let expected: [(Event<'_>, usize); 4] = [
+    (Event::Data(b"--"), 0),
+    (Event::Data(b"x"), 1),
+    (Event::PartEnd, 10),
+    (Event::End, 10),
+  ];
+  for (event, consumed) in expected {
+    assert_eq!(events.next(), Some(Ok(event)));
+    assert_eq!(events.consumed(), consumed, "after {event:?}");
+  }
+  assert_eq!(events.next(), None);
+}
+
+/// A body whose one part's content opens with the longest proper prefix of
+/// the 70-byte boundary's dash-boundary, 71 bytes, and later holds the longest
+/// proper prefix of its delimiter, 73 bytes. Each is broken by the byte behind
+/// it. Answers the body, the content, and where each prefix ends.
+fn longest_prefixes() -> (Buf<320>, Buf<160>, usize, usize) {
+  let mut dash = Buf::<80>::new();
+  dash.push(b"--").push(LONG);
+  let prefix = &dash.as_slice()[..dash.len - 1];
+  let mut content = Buf::<160>::new();
+  content.push(prefix).push(b"x\r\n").push(prefix).push(b"y");
+  let mut body = Buf::<320>::new();
+  body.push(b"--").push(LONG).push(b"\r\n\r\n");
+  let line_start = body.len + prefix.len();
+  let crlf = line_start + 3 + prefix.len();
+  body
+    .push(content.as_slice())
+    .push(b"\r\n--")
+    .push(LONG)
+    .push(b"--\r\n");
+  (body, content, line_start, crlf)
+}
+
+// The longest carries of the 70-byte boundary, 71 bytes at a content start and
+// 73 bytes anywhere else, are handed out whole when they prove to be content.
+#[test]
+fn the_longest_carries_are_handed_out_whole() {
+  let (body, content, line_start, crlf) = longest_prefixes();
+  let body = body.as_slice();
+  for (cut, carry) in [
+    (line_start, &body[76..line_start]),
+    (crlf, &body[line_start + 1..crlf]),
+  ] {
+    let mut framer = Framer::with_scratch(LONG, [0u8; 0], 0).unwrap();
+    let mut fold = Fold::new();
+    assert_eq!(drain(&mut framer.feed(&body[..cut]), &mut fold), cut);
+    let mut events = framer.feed(&body[cut..]);
+    assert_eq!(events.next(), Some(Ok(Event::Data(carry))));
+    assert_eq!(events.consumed(), 0);
+    fold.apply(Ok(Event::Data(carry)));
+    drain(&mut events, &mut fold);
+    drain(&mut framer.finish(), &mut fold);
+    assert_eq!(fold.count, 1);
+    assert_eq!(fold.content(0), content.as_slice());
+    assert!(fold.end);
+  }
+  assert_eq!(crlf - line_start - 1, 73, "the longest CRLF carry");
+  assert_eq!(line_start - 76, 71, "the longest line-start carry");
+}
+
+// The same body cut into one, two or three pieces at every point, in both
+// feeds, so that each carry straddles every split point.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn the_longest_carries_straddle_every_split_point_in_both_feeds() {
+  let (body, content, ..) = longest_prefixes();
+  let body = body.as_slice();
+  let reference = fold_whole(LONG, 0, body);
+  assert_eq!(reference.count, 1);
+  assert_eq!(reference.content(0), content.as_slice());
+  assert!(reference.end);
+  every_split_folds_alike(LONG, 0, body, &reference, &mut []);
+}
+
 // After an error, the cursor's `consumed()` stays where the call that failed
 // found it.
 #[test]
 fn consumed_does_not_move_on_an_error() {
-  let mut framer = Framer::new(SEP, ROOMY).unwrap();
-  let mut events = framer.feed(b"--SEP\r\n\r\nab\r\n--SEP JUNK");
-  assert!(matches!(events.next(), Some(Ok(Event::PartStart(_)))));
-  assert_eq!(events.consumed(), 9);
-  assert_eq!(events.next(), Some(Ok(Event::Data(b"ab"))));
-  assert_eq!(events.consumed(), 11);
-  assert_eq!(events.next(), Some(Err(MultipartError::MalformedDelimiter)));
-  assert_eq!(events.consumed(), 11);
-  assert_eq!(events.next(), None);
+  for mut framer in EitherFeed::both(SEP) {
+    let feed = framer.name();
+    let mut events = framer.feed(b"--SEP\r\n\r\nab\r\n--SEP JUNK");
+    assert!(
+      matches!(events.next(), Some(Ok(Event::PartStart(_)))),
+      "{feed}"
+    );
+    assert_eq!(events.consumed(), 9, "{feed}");
+    assert_eq!(events.next(), Some(Ok(Event::Data(b"ab"))), "{feed}");
+    assert_eq!(events.consumed(), 11, "{feed}");
+    assert_eq!(
+      events.next(),
+      Some(Err(MultipartError::MalformedDelimiter)),
+      "{feed}"
+    );
+    assert_eq!(events.consumed(), 11, "{feed}");
+    assert_eq!(events.next(), None, "{feed}");
+  }
 }
 
 // ── Part heads ───────────────────────────────────────────────────────────────
@@ -1245,17 +2035,19 @@ fn the_epilogue_and_any_later_input_are_consumed_unread() {
     b"--B--\r\nEPILOGUE".as_slice(),
     b"--B\r\n\r\na\r\n--B--\r\nEPILOGUE",
   ] {
-    let mut framer = Framer::new(b"B", ROOMY).unwrap();
-    let mut fold = Fold::new();
-    let consumed = drain(&mut framer.feed(body), &mut fold);
-    assert!(fold.end, "{}", body.escape_ascii());
-    assert_eq!(consumed, body.len(), "{}", body.escape_ascii());
-    let later: &[u8] = b"--B\r\n\r\nmore\r\n";
-    let mut events = framer.feed(later);
-    assert_eq!(events.next(), None);
-    assert_eq!(events.consumed(), later.len());
-    // And `finish()` after `End` yields nothing: no `Unterminated`.
-    assert_eq!(framer.finish().next(), None);
+    for mut framer in EitherFeed::both(b"B") {
+      let feed = framer.name();
+      let mut fold = Fold::new();
+      let consumed = drain(&mut framer.feed(body), &mut fold);
+      assert!(fold.end, "{feed}: {}", body.escape_ascii());
+      assert_eq!(consumed, body.len(), "{feed}: {}", body.escape_ascii());
+      let later: &[u8] = b"--B\r\n\r\nmore\r\n";
+      let mut events = framer.feed(later);
+      assert_eq!(events.next(), None, "{feed}");
+      assert_eq!(events.consumed(), later.len(), "{feed}");
+      // And `finish()` after `End` yields nothing: no `Unterminated`.
+      assert_eq!(framer.finish().next(), None, "{feed}");
+    }
   }
 }
 
@@ -1283,6 +2075,30 @@ fn a_caller_with_a_128_byte_buffer_reads_10_000_bytes_of_padding() {
       "stalled with a full buffer"
     );
     held.consume(consumed);
+  }
+  drain(&mut framer.finish(), &mut fold);
+  check(
+    &fold,
+    &[(b"", b"a"), (b"", b"b")],
+    Ending::End,
+    format_args!("10 000 bytes of padding"),
+  );
+}
+
+// The discontiguous feed reads the same padding in 128-byte inputs, each
+// consumed whole: past the boundary, nothing is held but the line's state.
+#[test]
+fn a_discontiguous_caller_reads_10_000_bytes_of_padding_in_128_byte_inputs() {
+  let mut whole = Buf::<10_100>::new();
+  whole.push(b"--B\r\n\r\na\r\n--B");
+  for _ in 0..10_000 {
+    whole.push(b" ");
+  }
+  whole.push(b"\r\n\r\nb\r\n--B--\r\n");
+  let mut framer = Framer::with_scratch(b"B", [0u8; 8], 8).unwrap();
+  let mut fold = Fold::new();
+  for piece in whole.as_slice().chunks(128) {
+    assert_eq!(drain(&mut framer.feed(piece), &mut fold), piece.len());
   }
   drain(&mut framer.finish(), &mut fold);
   check(
@@ -1325,70 +2141,107 @@ fn an_empty_feed_consumes_nothing_and_changes_nothing() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn an_empty_feed_consumes_nothing_and_changes_nothing_in_the_discontiguous_feed() {
+  let mut scratch = [0u8; ROOMY];
+  for row in ROWS {
+    for chunk in [1, 3] {
+      let mut framer =
+        Framer::with_scratch(row.boundary, &mut scratch[..row.max_head], row.max_head).unwrap();
+      let mut fold = Fold::new();
+      for piece in row.body.chunks(chunk) {
+        let mut empty = framer.feed(&[]);
+        assert_eq!(empty.next(), None);
+        assert_eq!(empty.consumed(), 0);
+        drain(&mut framer.feed(piece), &mut fold);
+      }
+      let mut empty = framer.feed(&[]);
+      assert_eq!(empty.next(), None);
+      assert_eq!(empty.consumed(), 0);
+      drain(&mut framer.finish(), &mut fold);
+      check_row(
+        row,
+        &fold,
+        format_args!("an empty feed before each {chunk}-byte input"),
+      );
+    }
+  }
+}
+
+#[test]
 fn after_an_error_nothing_is_read_or_yielded() {
-  let mut framer = Framer::new(SEP, ROOMY).unwrap();
-  let mut fold = Fold::new();
-  drain(&mut framer.feed(b"--SEP\r\n--SEP: x\r\n\r\n"), &mut fold);
-  assert_eq!(fold.error, Some(MultipartError::BoundaryInHead));
-  let mut late = framer.feed(b"z\r\n--SEP--\r\n");
-  assert_eq!(late.next(), None);
-  assert_eq!(late.consumed(), 0);
-  assert_eq!(framer.finish().next(), None);
+  for mut framer in EitherFeed::both(SEP) {
+    let feed = framer.name();
+    let mut fold = Fold::new();
+    drain(&mut framer.feed(b"--SEP\r\n--SEP: x\r\n\r\n"), &mut fold);
+    assert_eq!(fold.error, Some(MultipartError::BoundaryInHead), "{feed}");
+    let mut late = framer.feed(b"z\r\n--SEP--\r\n");
+    assert_eq!(late.next(), None, "{feed}");
+    assert_eq!(late.consumed(), 0, "{feed}");
+    assert_eq!(framer.finish().next(), None, "{feed}");
+  }
 }
 
 // A feed after `finish()` reads none of its input and consumes
 // nothing. It yields an `End` a dropped cursor left owed, and nothing else.
 #[test]
 fn a_feed_after_finish_yields_only_an_owed_end() {
-  let mut framer = Framer::new(b"B", ROOMY).unwrap();
-  let mut fold = Fold::new();
-  drain(&mut framer.feed(b"--B\r\n\r\nx\r\n--B--"), &mut fold);
-  assert_eq!(framer.finish().next(), Some(Ok(Event::PartEnd)));
-  let mut late = framer.feed(b"x");
-  assert_eq!(late.next(), Some(Ok(Event::End)));
-  assert_eq!(late.consumed(), 0);
-  assert_eq!(late.next(), None);
-  assert_eq!(late.consumed(), 0);
-  assert_eq!(framer.finish().next(), None);
-  // After `End`, by `finish()` or a feed, a feed reads nothing, empty or not.
-  for input in [b"".as_slice(), b"--B\r\n"] {
-    let mut late = framer.feed(input);
-    assert_eq!(late.next(), None);
-    assert_eq!(late.consumed(), 0);
+  for mut framer in EitherFeed::both(b"B") {
+    let feed = framer.name();
+    let mut fold = Fold::new();
+    drain(&mut framer.feed(b"--B\r\n\r\nx\r\n--B--"), &mut fold);
+    assert_eq!(framer.finish().next(), Some(Ok(Event::PartEnd)), "{feed}");
+    let mut late = framer.feed(b"x");
+    assert_eq!(late.next(), Some(Ok(Event::End)), "{feed}");
+    assert_eq!(late.consumed(), 0, "{feed}");
+    assert_eq!(late.next(), None, "{feed}");
+    assert_eq!(late.consumed(), 0, "{feed}");
+    assert_eq!(framer.finish().next(), None, "{feed}");
+    // After `End`, by `finish()` or a feed, a feed reads nothing, empty or not.
+    for input in [b"".as_slice(), b"--B\r\n"] {
+      let mut late = framer.feed(input);
+      assert_eq!(late.next(), None, "{feed}");
+      assert_eq!(late.consumed(), 0, "{feed}");
+    }
   }
 }
 
 #[test]
 fn a_feed_after_an_unpulled_finish_changes_nothing() {
-  let mut framer = Framer::new(b"B", ROOMY).unwrap();
-  let mut fold = Fold::new();
-  drain(&mut framer.feed(b"--B\r\n\r\nx\r\n--B--"), &mut fold);
-  framer.finish();
-  let mut late = framer.feed(b"\r\n");
-  assert_eq!(late.next(), None);
-  assert_eq!(late.consumed(), 0);
-  drain(&mut framer.finish(), &mut fold);
-  check(
-    &fold,
-    &[(b"", b"x")],
-    Ending::End,
-    format_args!("finish() again"),
-  );
+  for mut framer in EitherFeed::both(b"B") {
+    let feed = framer.name();
+    let mut fold = Fold::new();
+    drain(&mut framer.feed(b"--B\r\n\r\nx\r\n--B--"), &mut fold);
+    framer.finish();
+    let mut late = framer.feed(b"\r\n");
+    assert_eq!(late.next(), None, "{feed}");
+    assert_eq!(late.consumed(), 0, "{feed}");
+    drain(&mut framer.finish(), &mut fold);
+    check(
+      &fold,
+      &[(b"", b"x")],
+      Ending::End,
+      format_args!("{feed}, finish() again"),
+    );
+  }
 }
 
 #[test]
 fn after_unterminated_nothing_is_yielded() {
-  let mut framer = Framer::new(b"B", ROOMY).unwrap();
-  let mut fold = Fold::new();
-  drain(&mut framer.feed(b"--B\r\n\r\nx"), &mut fold);
-  assert_eq!(
-    framer.finish().next(),
-    Some(Err(MultipartError::Unterminated))
-  );
-  let mut late = framer.feed(b"\r\n--B--\r\n");
-  assert_eq!(late.next(), None);
-  assert_eq!(late.consumed(), 0);
-  assert_eq!(framer.finish().next(), None);
+  for mut framer in EitherFeed::both(b"B") {
+    let feed = framer.name();
+    let mut fold = Fold::new();
+    drain(&mut framer.feed(b"--B\r\n\r\nx"), &mut fold);
+    assert_eq!(
+      framer.finish().next(),
+      Some(Err(MultipartError::Unterminated)),
+      "{feed}"
+    );
+    let mut late = framer.feed(b"\r\n--B--\r\n");
+    assert_eq!(late.next(), None, "{feed}");
+    assert_eq!(late.consumed(), 0, "{feed}");
+    assert_eq!(framer.finish().next(), None, "{feed}");
+  }
 }
 
 // ── The head's accessors ─────────────────────────────────────────────────────
@@ -1397,52 +2250,327 @@ fn after_unterminated_nothing_is_yielded() {
 const RAW_HEAD: &[u8] = b"A: x\ny\r\nB: \0\r\n continued\r\nX: a\r\r\n\r\r\nno colon\r\n\
                           content-TYPE: text/plain\r\nContent-Type: second\r\n";
 
+/// Checks that `head` is [`RAW_HEAD`], line by line and field by field.
+fn check_raw_head(head: PartHead<'_>, feed: &str) {
+  assert_eq!(head.bytes, RAW_HEAD, "{feed}");
+  assert_eq!(head.len(), RAW_HEAD.len(), "{feed}");
+  assert!(!head.is_empty(), "{feed}");
+  let mut fields = head.fields();
+  assert_eq!(fields.next(), Some(b"A: x\ny".as_slice()), "{feed}");
+  assert_eq!(fields.next(), Some(b"B: \0".as_slice()), "{feed}");
+  assert_eq!(fields.next(), Some(b" continued".as_slice()), "{feed}");
+  assert_eq!(fields.next(), Some(b"X: a\r".as_slice()), "{feed}");
+  assert_eq!(fields.next(), Some(b"\r".as_slice()), "{feed}");
+  assert_eq!(fields.next(), Some(b"no colon".as_slice()), "{feed}");
+  assert_eq!(
+    fields.next(),
+    Some(b"content-TYPE: text/plain".as_slice()),
+    "{feed}"
+  );
+  assert_eq!(
+    fields.next(),
+    Some(b"Content-Type: second".as_slice()),
+    "{feed}"
+  );
+  assert_eq!(fields.next(), None, "{feed}");
+  assert_eq!(head.header(b"a"), Some(b" x\ny".as_slice()), "{feed}");
+  assert_eq!(head.header(b"B"), Some(b" \0".as_slice()), "{feed}");
+  assert_eq!(head.header(b"x"), Some(b" a\r".as_slice()), "{feed}");
+  assert_eq!(
+    head.header(b"Content-Type"),
+    Some(b" text/plain".as_slice()),
+    "{feed}: the first of two, compared case-insensitively"
+  );
+  assert_eq!(head.header(b"no colon"), None, "{feed}");
+  assert_eq!(head.header(b" continued"), None, "{feed}");
+  assert_eq!(head.header(b"C"), None, "{feed}");
+}
+
 #[test]
 fn a_head_is_handed_over_as_its_raw_lines() {
   let mut body = Buf::<160>::new();
   body.push(b"--SEP\r\n").push(RAW_HEAD).push(b"\r\nz");
-  let mut framer = Framer::new(SEP, ROOMY).unwrap();
-  let mut events = framer.feed(body.as_slice());
-  let Some(Ok(Event::PartStart(head))) = events.next() else {
-    panic!("no PartStart");
-  };
-  assert_eq!(head.bytes, RAW_HEAD);
-  assert_eq!(head.len(), RAW_HEAD.len());
-  assert!(!head.is_empty());
-  let mut fields = head.fields();
-  assert_eq!(fields.next(), Some(b"A: x\ny".as_slice()));
-  assert_eq!(fields.next(), Some(b"B: \0".as_slice()));
-  assert_eq!(fields.next(), Some(b" continued".as_slice()));
-  assert_eq!(fields.next(), Some(b"X: a\r".as_slice()));
-  assert_eq!(fields.next(), Some(b"\r".as_slice()));
-  assert_eq!(fields.next(), Some(b"no colon".as_slice()));
-  assert_eq!(fields.next(), Some(b"content-TYPE: text/plain".as_slice()));
-  assert_eq!(fields.next(), Some(b"Content-Type: second".as_slice()));
-  assert_eq!(fields.next(), None);
-  assert_eq!(head.header(b"a"), Some(b" x\ny".as_slice()));
-  assert_eq!(head.header(b"B"), Some(b" \0".as_slice()));
-  assert_eq!(head.header(b"x"), Some(b" a\r".as_slice()));
-  assert_eq!(
-    head.header(b"Content-Type"),
-    Some(b" text/plain".as_slice()),
-    "the first of two, compared case-insensitively"
-  );
-  assert_eq!(head.header(b"no colon"), None);
-  assert_eq!(head.header(b" continued"), None);
-  assert_eq!(head.header(b"C"), None);
+  for mut framer in EitherFeed::both(SEP) {
+    let feed = framer.name();
+    let mut events = framer.feed(body.as_slice());
+    let Some(Ok(Event::PartStart(head))) = events.next() else {
+      panic!("{feed}: no PartStart");
+    };
+    check_raw_head(head, feed);
+  }
+}
+
+// A head that runs past an input's end is held in the scratch, and handed over
+// from there whole: the same raw lines, whatever inputs they came in.
+#[test]
+fn a_head_held_in_the_scratch_is_handed_over_as_its_raw_lines() {
+  let mut body = Buf::<160>::new();
+  body.push(b"--SEP\r\n").push(RAW_HEAD).push(b"\r\nz");
+  let body = body.as_slice();
+  for cut in [8, 20, 7 + RAW_HEAD.len(), 8 + RAW_HEAD.len()] {
+    let mut framer = Framer::with_scratch(SEP, [0u8; 128], RAW_HEAD.len()).unwrap();
+    let scratch = framer.scratch.as_ptr_range();
+    {
+      let mut events = framer.feed(&body[..cut]);
+      assert_eq!(events.next(), None, "cut at {cut}");
+      assert_eq!(events.consumed(), cut, "cut at {cut}");
+    }
+    let mut events = framer.feed(&body[cut..]);
+    let Some(Ok(Event::PartStart(head))) = events.next() else {
+      panic!("cut at {cut}: no PartStart");
+    };
+    assert!(
+      scratch.contains(&head.bytes.as_ptr()),
+      "cut at {cut}: borrowed from the scratch"
+    );
+    check_raw_head(head, "held");
+  }
 }
 
 #[test]
 fn an_empty_head_has_no_lines() {
-  let mut framer = Framer::new(SEP, ROOMY).unwrap();
-  let mut events = framer.feed(b"--SEP\r\n\r\nz");
-  let Some(Ok(Event::PartStart(head))) = events.next() else {
-    panic!("no PartStart");
-  };
-  assert_eq!(head.len(), 0);
-  assert!(head.is_empty());
-  assert_eq!(head.fields().next(), None);
-  assert_eq!(head.header(b"Content-Type"), None);
+  for mut framer in EitherFeed::both(SEP) {
+    let feed = framer.name();
+    let mut events = framer.feed(b"--SEP\r\n\r\nz");
+    let Some(Ok(Event::PartStart(head))) = events.next() else {
+      panic!("{feed}: no PartStart");
+    };
+    assert_eq!(head.len(), 0, "{feed}");
+    assert!(head.is_empty(), "{feed}");
+    assert_eq!(head.fields().next(), None, "{feed}");
+    assert_eq!(head.header(b"Content-Type"), None, "{feed}");
+  }
+}
+
+// ── The scratch ──────────────────────────────────────────────────────────────
+
+// A head of exactly the bound fills a scratch of exactly the bound, with its
+// blank line's CR at the end of one input and its LF at the start of the next.
+// The CR waits outside the scratch until the LF says it is the blank line's.
+#[test]
+fn a_head_of_exactly_the_bound_fits_a_scratch_of_exactly_the_bound() {
+  let pieces: [&[u8]; 3] = [b"--SEP\r\nX: y\r\n", b"\r", b"\nz\r\n--SEP--\r\n"];
+  let mut framer = Framer::with_scratch(SEP, [0u8; 6], 6).unwrap();
+  let mut fold = Fold::new();
+  for piece in pieces {
+    assert_eq!(drain(&mut framer.feed(piece), &mut fold), piece.len());
+  }
+  drain(&mut framer.finish(), &mut fold);
+  check(
+    &fold,
+    &[(b"X: y\r\n", b"z")],
+    Ending::End,
+    format_args!("a 6-byte head, a 6-byte scratch"),
+  );
+  // And one byte over the bound is refused, never truncated.
+  let mut framer = Framer::with_scratch(SEP, [0u8; 5], 5).unwrap();
+  let mut fold = Fold::new();
+  for piece in pieces {
+    drain(&mut framer.feed(piece), &mut fold);
+  }
+  drain(&mut framer.finish(), &mut fold);
+  check(
+    &fold,
+    &[],
+    Ending::Fail(0, MultipartError::HeadTooLarge),
+    format_args!("a 6-byte head, a 5-byte scratch"),
+  );
+}
+
+// A CR that begins a head line at the end of one input is one of the head's
+// bytes once the next input shows a byte that is not an LF behind it: it joins
+// the scratch ahead of that input's bytes.
+#[test]
+fn a_cr_that_begins_a_head_line_at_an_input_end_joins_the_head() {
+  let mut framer = Framer::with_scratch(SEP, [0u8; 9], 9).unwrap();
+  {
+    let mut events = framer.feed(b"--SEP\r\nA: 1\r\n\r");
+    assert_eq!(events.next(), None);
+    assert_eq!(events.consumed(), 14);
+  }
+  let mut events = framer.feed(b"\r\n\r\nz\r\n--SEP--\r\n");
+  let expected: [(Event<'_>, usize); 4] = [
+    (
+      Event::PartStart(PartHead {
+        bytes: b"A: 1\r\n\r\r\n",
+      }),
+      4,
+    ),
+    (Event::Data(b"z"), 5),
+    (Event::PartEnd, 16),
+    (Event::End, 16),
+  ];
+  for (event, consumed) in expected {
+    assert_eq!(events.next(), Some(Ok(event)));
+    assert_eq!(events.consumed(), consumed, "after {event:?}");
+  }
+  assert_eq!(events.next(), None);
+}
+
+// An empty scratch, with a bound of 0, admits the empty head alone, however the
+// body is cut, and refuses any other at its first byte.
+#[test]
+fn an_empty_scratch_admits_only_an_empty_head() {
+  let rows: [(&[u8], &[Part], Ending); 2] = [
+    (b"--B\r\n\r\nz\r\n--B--\r\n", &[(b"", b"z")], Ending::End),
+    (
+      b"--B\r\nX\r\n\r\nz\r\n--B--\r\n",
+      &[],
+      Ending::Fail(0, MultipartError::HeadTooLarge),
+    ),
+  ];
+  let mut fold = Fold::new();
+  for (body, parts, ending) in rows {
+    for_each_split(body.len(), |cuts| {
+      let mut framer = Framer::with_scratch(b"B", [0u8; 0], 0).unwrap();
+      fold_discontiguous(&mut framer, body, cuts, &mut fold);
+      check(
+        &fold,
+        parts,
+        ending,
+        format_args!("cut at {cuts:?}: {}", body.escape_ascii()),
+      );
+    });
+  }
+}
+
+#[test]
+fn a_max_head_longer_than_the_scratch_is_refused() {
+  assert_eq!(
+    Framer::with_scratch(b"B", [0u8; 8], 9).err(),
+    Some(MultipartError::ScratchTooShort)
+  );
+  assert_eq!(
+    Framer::with_scratch(b"B", [0u8; 0], 1).err(),
+    Some(MultipartError::ScratchTooShort)
+  );
+  assert!(Framer::with_scratch(b"B", [0u8; 8], 8).is_ok());
+  assert!(Framer::with_scratch(b"B", [0u8; 0], 0).is_ok());
+  // The boundary is checked as `new` checks it, and first.
+  assert_eq!(
+    Framer::with_scratch(b"a ", [0u8; 8], 9).err(),
+    Some(MultipartError::InvalidBoundary)
+  );
+  let mut slice = [0u8; 4];
+  assert_eq!(
+    Framer::with_scratch(b"B", &mut slice[..], 5).err(),
+    Some(MultipartError::ScratchTooShort)
+  );
+}
+
+/// A test-only scratch that breaks the same-slice rule: its first
+/// `early_calls` calls to `as_mut` give `early` bytes, and every later one
+/// gives `late` bytes. The first call is the one `with_scratch` measures.
+struct Fickle {
+  bytes: [u8; 32],
+  early: usize,
+  early_calls: usize,
+  late: usize,
+  calls: usize,
+}
+
+impl Fickle {
+  fn new(early: usize, early_calls: usize, late: usize) -> Self {
+    Self {
+      bytes: [0; 32],
+      early,
+      early_calls,
+      late,
+      calls: 0,
+    }
+  }
+}
+
+impl AsMut<[u8]> for Fickle {
+  fn as_mut(&mut self) -> &mut [u8] {
+    self.calls += 1;
+    let len = if self.calls <= self.early_calls {
+      self.early
+    } else {
+      self.late
+    };
+    &mut self.bytes[..len]
+  }
+}
+
+// A scratch that comes back shorter than `max_head` is refused with a terminal
+// error, never a panic, once a head needs the room it lost: here a head that
+// runs past the first input's end, and then one held across two inputs whose
+// rest no longer fits.
+#[test]
+fn a_scratch_that_comes_back_shorter_is_a_terminal_error() {
+  let mut framer = Framer::with_scratch(SEP, Fickle::new(32, 1, 4), 32).unwrap();
+  {
+    let mut events = framer.feed(b"--SEP\r\nX-Long: 12");
+    assert_eq!(events.next(), Some(Err(MultipartError::ScratchShrank)));
+    assert_eq!(events.consumed(), 0);
+    assert_eq!(events.next(), None);
+  }
+  let mut late = framer.feed(b"345\r\n\r\nz\r\n--SEP--\r\n");
+  assert_eq!(late.next(), None);
+  assert_eq!(late.consumed(), 0);
+  assert_eq!(framer.finish().next(), None);
+
+  let mut framer = Framer::with_scratch(SEP, Fickle::new(32, 2, 4), 32).unwrap();
+  {
+    let mut events = framer.feed(b"--SEP\r\nX-Long: 12");
+    assert_eq!(events.next(), None);
+    assert_eq!(events.consumed(), 17);
+  }
+  let mut events = framer.feed(b"345\r\n\r\nz\r\n--SEP--\r\n");
+  assert_eq!(events.next(), Some(Err(MultipartError::ScratchShrank)));
+  assert_eq!(events.consumed(), 0);
+  assert_eq!(events.next(), None);
+}
+
+// The shorter slice is only refused where it is needed: a body whose heads
+// never run past an input's end needs no scratch at all.
+#[test]
+fn a_scratch_that_comes_back_shorter_is_not_read_unless_needed() {
+  let mut framer = Framer::with_scratch(SEP, Fickle::new(32, 1, 0), 32).unwrap();
+  let mut fold = Fold::new();
+  drain(
+    &mut framer.feed(b"--SEP\r\nA: b\r\n\r\nz\r\n--SEP--\r\n"),
+    &mut fold,
+  );
+  drain(&mut framer.finish(), &mut fold);
+  check(
+    &fold,
+    &[(b"A: b\r\n", b"z")],
+    Ending::End,
+    format_args!("a scratch of 0 bytes, never read"),
+  );
+}
+
+// A scratch longer than `max_head` keeps `max_head` as the bound, whether it
+// was longer from the start or came back longer than `with_scratch` measured.
+#[test]
+fn a_scratch_longer_than_max_head_keeps_max_head_as_the_bound() {
+  let pieces: [&[u8]; 2] = [b"--SEP\r\nX: y1", b"\r\n\r\nz\r\n--SEP--\r\n"];
+  let mut array = Framer::with_scratch(SEP, [0u8; 32], 6).unwrap();
+  let mut fickle = Framer::with_scratch(SEP, Fickle::new(6, 1, 32), 6).unwrap();
+  let mut fold = Fold::new();
+  for piece in pieces {
+    drain(&mut array.feed(piece), &mut fold);
+  }
+  drain(&mut array.finish(), &mut fold);
+  check(
+    &fold,
+    &[],
+    Ending::Fail(0, MultipartError::HeadTooLarge),
+    format_args!("a 32-byte array"),
+  );
+  let mut fold = Fold::new();
+  for piece in pieces {
+    drain(&mut fickle.feed(piece), &mut fold);
+  }
+  drain(&mut fickle.finish(), &mut fold);
+  check(
+    &fold,
+    &[],
+    Ending::Fail(0, MultipartError::HeadTooLarge),
+    format_args!("a scratch that came back longer"),
+  );
 }
 
 // ── Construction, and Clone ──────────────────────────────────────────────────
@@ -1505,6 +2633,73 @@ fn a_copy_taken_mid_body_carries_on_from_the_same_place() {
   }
 }
 
+#[test]
+fn the_state_and_an_owned_scratch_are_clone() {
+  fn is_clone<T: Clone>() {}
+  is_clone::<Core>();
+  is_clone::<Framer>();
+  is_clone::<Framer<[u8; 64]>>();
+}
+
+// A copy of a discontiguous framer taken with part of a head in its scratch
+// carries on from the same place: the copy has its own scratch.
+#[test]
+fn a_copy_taken_with_a_head_held_carries_on_from_the_same_place() {
+  let mut framer = Framer::with_scratch(b"B", [0u8; 64], 64).unwrap();
+  let mut fold = Fold::new();
+  assert_eq!(drain(&mut framer.feed(b"--B\r\nA: 1\r\nB"), &mut fold), 12);
+  let mut copy = framer.clone();
+  let mut copied = fold.clone();
+  let rest: &[u8] = b": 2\r\n\r\nxy\r\n--B--\r\n";
+  drain(&mut framer.feed(rest), &mut fold);
+  drain(&mut framer.finish(), &mut fold);
+  drain(&mut copy.feed(rest), &mut copied);
+  drain(&mut copy.finish(), &mut copied);
+  for folded in [&fold, &copied] {
+    check(
+      folded,
+      &[(b"A: 1\r\nB: 2\r\n", b"xy")],
+      Ending::End,
+      format_args!("a copy"),
+    );
+  }
+}
+
+/// An embedder's own state, which owns its framer and the framer's scratch as
+/// fields beside its own.
+struct Upload {
+  framer: Framer<[u8; 64]>,
+  parts: usize,
+  bytes: usize,
+}
+
+#[test]
+fn an_embedder_owns_a_framer_and_its_scratch_beside_its_own_fields() {
+  let mut upload = Upload {
+    framer: Framer::with_scratch(b"B", [0u8; 64], 64).unwrap(),
+    parts: 0,
+    bytes: 0,
+  };
+  let pieces: [&[u8]; 3] = [
+    b"--B\r\nA: 1\r",
+    b"\n\r\nab\r\n--B\r\n\r\ncd",
+    b"\r\n--B--\r\n",
+  ];
+  for piece in pieces {
+    let mut events = upload.framer.feed(piece);
+    while let Some(event) = events.next() {
+      match event {
+        Ok(Event::PartStart(_)) => upload.parts += 1,
+        Ok(Event::Data(data)) => upload.bytes += data.len(),
+        Ok(Event::PartEnd | Event::End) => {}
+        Err(error) => panic!("{error}"),
+      }
+    }
+  }
+  assert_eq!(upload.framer.finish().next(), None);
+  assert_eq!((upload.parts, upload.bytes), (2, 4));
+}
+
 // ── The miri samples ─────────────────────────────────────────────────────────
 
 // What the corpus-sized tests above run, on a sample small enough for miri:
@@ -1535,5 +2730,330 @@ fn a_sample_of_the_corpus_folds_alike() {
     }
     let fold = fold_stopping(row.boundary, row.max_head, row.body, 1);
     check_row(row, &fold, format_args!("stopping after each event"));
+  }
+}
+
+// What the corpus-sized tests above run in both feeds, on a sample small
+// enough for miri: the held-prefix and one-dash rows, each cut into one, two or
+// three pieces at every point; one fixture, cut once at every point; and a
+// discontiguous caller that stops after each event, over the held-prefix rows.
+#[test]
+fn a_sample_of_the_corpus_folds_alike_in_both_feeds() {
+  let mut scratch = [0u8; ROOMY];
+  for row in [&ROWS[6], &ROWS[8]] {
+    let reference = fold_whole(row.boundary, row.max_head, row.body);
+    check_row(row, &reference, format_args!("unsplit"));
+    every_split_folds_alike(
+      row.boundary,
+      row.max_head,
+      row.body,
+      &reference,
+      &mut scratch,
+    );
+  }
+  let mut fixture = None;
+  for_each_fixture(|boundary, body| {
+    if boundary == SEP && fixture.is_none() {
+      let mut held = Buf::<512>::new();
+      held.push(body);
+      fixture = Some(held);
+    }
+  });
+  let fixture = fixture.unwrap();
+  let body = fixture.as_slice();
+  let reference = fold_whole(SEP, ROOMY, body);
+  let mut fold = Fold::new();
+  for cut in 1..body.len() {
+    let mut framer = Framer::with_scratch(SEP, &mut scratch[..], ROOMY).unwrap();
+    fold_discontiguous(&mut framer, body, &[cut], &mut fold);
+    fold.assert_same(&reference, format_args!("a fixture, cut at {cut}"));
+  }
+  for row in &ROWS[6..9] {
+    let mut framer =
+      Framer::with_scratch(row.boundary, &mut scratch[..row.max_head], row.max_head).unwrap();
+    let fold = fold_stopping_alone(&mut framer, row.body, 1);
+    check_row(row, &fold, format_args!("stopping after each event"));
+  }
+}
+
+/// `Debug` shows the framer's state and never a byte the peer sent: not a part
+/// head's, not a content byte's, not the boundary's. Each test renders into a
+/// fixed buffer, so it runs on every tier.
+mod debug {
+  use super::*;
+  use core::fmt;
+
+  /// A filename in a part head, which is in the scratch afterwards.
+  const FILENAME: &str = "q4-layoffs.xlsx";
+
+  /// A form value, which is in the input.
+  const PASSWORD: &str = "hunter2-s3cret";
+
+  /// The boundary, which the framer stores.
+  const BOUNDARY: &str = "bnd-s3cret";
+
+  /// A part whose head names `FILENAME`, then the delimiter line that ends it.
+  /// The framer is left reading the head of a second part.
+  const FIRST: &[u8] = b"--bnd-s3cret\r\n\
+Content-Disposition: form-data; name=\"f\"; filename=\"q4-layoffs.xlsx\"\r\n\
+\r\n\
+data\r\n\
+--bnd-s3cret\r\n";
+
+  /// The second part, shorter in the head than the first, so that the first
+  /// head's bytes outlive it in the scratch, and holding `PASSWORD`.
+  const SECOND: &[u8] = b"A: 1\r\n\
+\r\n\
+hunter2-s3cret\r\n\
+--bnd-s3cret--\r\n";
+
+  /// A fixed-capacity `fmt::Write`. A write that does not fit is an error and
+  /// never a cut, so no test reads a prefix of the text as all of it.
+  struct Sink<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+  }
+
+  impl<const N: usize> Sink<N> {
+    fn text(&self) -> &str {
+      core::str::from_utf8(&self.bytes[..self.len]).unwrap()
+    }
+  }
+
+  impl<const N: usize> fmt::Write for Sink<N> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+      let end = self.len + text.len();
+      let room = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
+      room.copy_from_slice(text.as_bytes());
+      self.len = end;
+      Ok(())
+    }
+  }
+
+  /// `args`, written into a sink of `N` bytes.
+  fn render<const N: usize>(args: fmt::Arguments<'_>) -> Sink<N> {
+    let mut sink = Sink {
+      bytes: [0; N],
+      len: 0,
+    };
+    fmt::write(&mut sink, args).expect("the text is longer than the sink");
+    sink
+  }
+
+  /// Whether `debug` holds `marker` as text, or as the decimal list that a
+  /// derived `Debug` of its bytes prints. That list is its first three bytes,
+  /// `113, 52, 45` for `q4-layoffs.xlsx`, read off the formatter.
+  fn holds(debug: &str, marker: &str) -> bool {
+    let first_three = &marker.as_bytes()[..3];
+    let listed = render::<32>(format_args!("{first_three:?}"));
+    let decimal = listed.text().trim_start_matches('[').trim_end_matches(']');
+    assert_eq!(decimal.matches(", ").count(), 2, "{decimal}");
+    debug.contains(marker) || debug.contains(decimal)
+  }
+
+  // `Debug` is what a driver's trace line prints. The scratch keeps every part
+  // head copied into it, and the first part's head outlives it behind the
+  // second's; the delimiter is the peer's boundary. Neither is printed, as
+  // text or as the decimal list a derived `Debug` would print, before or
+  // after the body's end, and `S` needs no `Debug` of its own.
+  #[test]
+  fn a_framer_prints_no_scratch_byte_and_no_delimiter_byte() {
+    /// A scratch that is no `Debug`.
+    struct Opaque([u8; 96]);
+    impl AsMut<[u8]> for Opaque {
+      fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+      }
+    }
+
+    let mut framer = Framer::with_scratch(BOUNDARY.as_bytes(), Opaque([0; 96]), 96).unwrap();
+    let mut fold = Fold::new();
+    drain(&mut framer.feed(FIRST), &mut fold);
+    drain(&mut framer.feed(&SECOND[..3]), &mut fold);
+    let mid = render::<2048>(format_args!("{framer:?}"));
+    drain(&mut framer.feed(&SECOND[3..]), &mut fold);
+    drain(&mut framer.finish(), &mut fold);
+    let done = render::<2048>(format_args!("{framer:?}"));
+    assert!(fold.end);
+    assert_eq!(fold.error, None);
+
+    // The marker is where the test says it is: in the scratch, behind the
+    // second head, so a derived `Debug` would have printed it.
+    let scratch = framer.into_scratch().0;
+    let raw = render::<2048>(format_args!("{:?}", &scratch[..]));
+    assert!(holds(raw.text(), FILENAME), "{}", raw.text());
+
+    for debug in [mid.text(), done.text()] {
+      assert!(!holds(debug, FILENAME), "{debug}");
+      assert!(!holds(debug, BOUNDARY), "{debug}");
+      assert!(
+        debug.starts_with("Framer { core: Core { delimiter_len: 14, max_head: 96, state: "),
+        "{debug}"
+      );
+      assert!(debug.ends_with(", .. }, .. }"), "{debug}");
+    }
+    assert!(mid.text().contains("finished: false"), "{}", mid.text());
+    assert!(done.text().contains("finished: true"), "{}", done.text());
+  }
+
+  // A cursor holds the input, which is a form's content, and the scratch's
+  // working slice. It prints how long each is, and never what is in either: the
+  // password in the input, the filename in a head, as text or as decimals.
+  #[test]
+  fn a_cursor_prints_no_input_byte_and_no_scratch_byte() {
+    let mut framer = Framer::with_scratch(BOUNDARY.as_bytes(), [0u8; 96], 96).unwrap();
+    let mut fold = Fold::new();
+    drain(&mut framer.feed(FIRST), &mut fold);
+    let mut events = framer.feed(SECOND);
+    let before = render::<2048>(format_args!("{events:?}"));
+    assert!(matches!(events.next(), Some(Ok(Event::PartStart(_)))));
+    let after = render::<2048>(format_args!("{events:?}"));
+    let want = render::<128>(format_args!(
+      "source: Input, input_len: {}, scratch_len: 96, pos: ",
+      SECOND.len()
+    ));
+
+    let scratch = framer.into_scratch();
+    let raw_scratch = render::<2048>(format_args!("{:?}", &scratch[..]));
+    let raw_input = render::<2048>(format_args!("{SECOND:?}"));
+    assert!(
+      holds(raw_scratch.text(), FILENAME),
+      "{}",
+      raw_scratch.text()
+    );
+    assert!(holds(raw_input.text(), PASSWORD), "{}", raw_input.text());
+
+    for debug in [before.text(), after.text()] {
+      assert!(!holds(debug, PASSWORD), "{debug}");
+      assert!(!holds(debug, FILENAME), "{debug}");
+      assert!(!holds(debug, BOUNDARY), "{debug}");
+      assert!(debug.starts_with("Events { core: Core { "), "{debug}");
+      assert!(debug.contains(want.text()), "{debug}");
+      assert!(debug.ends_with(", .. }"), "{debug}");
+    }
+    assert!(
+      before.text().contains("pos: 0, mark: 0, consumed: 0, .. }"),
+      "{}",
+      before.text()
+    );
+  }
+
+  // The contiguous feed keeps no scratch, so its cursor's input is the only
+  // place the peer's bytes are, and a head in it is printed no more than a
+  // value is.
+  #[test]
+  fn a_contiguous_cursor_prints_no_input_byte() {
+    let mut framer = Framer::new(BOUNDARY.as_bytes(), 96).unwrap();
+    let events = framer.feed(FIRST);
+    let debug = render::<2048>(format_args!("{events:?}"));
+    let raw_input = render::<2048>(format_args!("{FIRST:?}"));
+    let want = render::<128>(format_args!(
+      "source: Input, input_len: {}, scratch_len: 0, pos: 0, mark: 0, consumed: 0, .. }}",
+      FIRST.len()
+    ));
+
+    assert!(holds(raw_input.text(), FILENAME), "{}", raw_input.text());
+    let debug = debug.text();
+    assert!(!holds(debug, FILENAME), "{debug}");
+    assert!(!holds(debug, BOUNDARY), "{debug}");
+    assert!(debug.ends_with(want.text()), "{debug}");
+  }
+}
+
+/// The scratch rows that keep their scratch on the heap: gated to the tiers
+/// that have one, since the bare `no_std` tier has neither an allocator nor the
+/// `alloc as std` alias.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+mod heap {
+  use super::*;
+  use std::{boxed::Box, vec::Vec};
+
+  // The discontiguous runs of the every-split tests again, with the scratch a
+  // `Box<[u8]>` that each run hands back through `into_scratch` for the next,
+  // holding whatever the last run left in it. The events are the same.
+  #[test]
+  #[cfg_attr(miri, ignore = "corpus-sized")]
+  fn every_split_folds_alike_with_a_box_for_a_scratch() {
+    let mut scratch: Box<[u8]> = std::vec![0u8; ROOMY].into_boxed_slice();
+    let mut fold = Fold::new();
+    for_each_split_body(|boundary, max_head, body, reference| {
+      let mut run = |cuts: &[usize]| {
+        let mut framer =
+          Framer::with_scratch(boundary, core::mem::take(&mut scratch), max_head).unwrap();
+        fold_discontiguous(&mut framer, body, cuts, &mut fold);
+        fold.assert_same(
+          reference,
+          format_args!("a box, cut at {cuts:?}: {}", body.escape_ascii()),
+        );
+        scratch = framer.into_scratch();
+      };
+      for_each_split(body.len(), &mut run);
+      run(bytewise(body));
+    });
+  }
+
+  // `into_scratch` gives back the very buffer the framer was built with.
+  #[test]
+  fn into_scratch_gives_back_the_same_box() {
+    let scratch: Box<[u8]> = std::vec![0u8; 16].into_boxed_slice();
+    let at = scratch.as_ptr();
+    let mut framer = Framer::with_scratch(b"B", scratch, 16).unwrap();
+    let mut fold = Fold::new();
+    drain(&mut framer.feed(b"--B\r\nA: 1\r\n"), &mut fold);
+    drain(&mut framer.feed(b"\r\nz\r\n--B--\r\n"), &mut fold);
+    drain(&mut framer.finish(), &mut fold);
+    check(
+      &fold,
+      &[(b"A: 1\r\n", b"z")],
+      Ending::End,
+      format_args!("a boxed scratch"),
+    );
+    let back = framer.into_scratch();
+    assert_eq!(back.as_ptr(), at);
+    assert_eq!(back.len(), 16);
+  }
+
+  // A `Vec` gives its length, not its capacity, so one built with
+  // `Vec::with_capacity` holds no head at all.
+  #[test]
+  fn a_vec_built_with_capacity_admits_no_head() {
+    assert_eq!(
+      Framer::with_scratch(b"B", Vec::<u8>::with_capacity(64), 1).err(),
+      Some(MultipartError::ScratchTooShort)
+    );
+    assert!(Framer::with_scratch(b"B", Vec::<u8>::with_capacity(64), 0).is_ok());
+    assert!(Framer::with_scratch(b"B", std::vec![0u8; 64], 64).is_ok());
+  }
+
+  // An owned array, a box, a vec and a borrowed slice give the same events for
+  // a body whose heads and carries are held across inputs: cut once at every
+  // point, and fed a byte at a time. The corpus-sized tests cut every corpus
+  // body into three pieces with the array and with the box.
+  #[test]
+  fn every_kind_of_scratch_gives_the_same_events() {
+    let body: &[u8] = b"--B\r\nA: 1\r\nB: 2\r\n\r\nab\r\n-cd\r\n--B--\r\n";
+    let reference = fold_whole(b"B", 16, body);
+    let mut fold = Fold::new();
+    let mut slice = [0u8; 16];
+    let mut run = |cuts: &[usize]| {
+      let mut array = Framer::with_scratch(b"B", [0u8; 16], 16).unwrap();
+      fold_discontiguous(&mut array, body, cuts, &mut fold);
+      fold.assert_same(&reference, format_args!("an array, cut at {cuts:?}"));
+      let boxed: Box<[u8]> = std::vec![0u8; 16].into_boxed_slice();
+      let mut boxed = Framer::with_scratch(b"B", boxed, 16).unwrap();
+      fold_discontiguous(&mut boxed, body, cuts, &mut fold);
+      fold.assert_same(&reference, format_args!("a box, cut at {cuts:?}"));
+      let mut vec = Framer::with_scratch(b"B", std::vec![0u8; 16], 16).unwrap();
+      fold_discontiguous(&mut vec, body, cuts, &mut fold);
+      fold.assert_same(&reference, format_args!("a vec, cut at {cuts:?}"));
+      let mut borrowed = Framer::with_scratch(b"B", &mut slice[..], 16).unwrap();
+      fold_discontiguous(&mut borrowed, body, cuts, &mut fold);
+      fold.assert_same(&reference, format_args!("a slice, cut at {cuts:?}"));
+    };
+    for cut in 1..body.len() {
+      run(&[cut]);
+    }
+    run(&[]);
+    run(bytewise(body));
   }
 }
