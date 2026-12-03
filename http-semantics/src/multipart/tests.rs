@@ -363,25 +363,41 @@ impl EitherFeed {
 ///
 /// Content is never copied: every `Data` must borrow `input`, or, for a
 /// discontiguous framer's carry, at most 73 bytes of the delimiter it stores,
-/// whose bytes lie at `stored`.
+/// whose bytes lie at `stored`. Every head must borrow a discontiguous
+/// framer's scratch, whose bytes lie at `scratch`, or a contiguous framer's
+/// `input`.
 fn drain_from(
   events: &mut Events<'_>,
   input: &[u8],
   stored: Option<&Range<*const u8>>,
+  scratch: Option<&Range<*const u8>>,
   fold: &mut Fold,
 ) -> usize {
   let within = input.as_ptr_range();
+  let heads = scratch.unwrap_or(&within);
   while let Some(event) = events.next() {
-    if let Ok(Event::Data(data)) = event {
-      let at = data.as_ptr_range();
-      let in_input = within.start <= at.start && at.end <= within.end;
-      let in_stored = stored
-        .is_some_and(|stored| stored.start <= at.start && at.end <= stored.end && data.len() <= 73);
-      assert!(
-        in_input || in_stored,
-        "a Data that borrows neither the input nor the stored delimiter: {}",
-        data.escape_ascii()
-      );
+    match event {
+      Ok(Event::Data(data)) => {
+        let at = data.as_ptr_range();
+        let in_input = within.start <= at.start && at.end <= within.end;
+        let in_stored = stored.is_some_and(|stored| {
+          stored.start <= at.start && at.end <= stored.end && data.len() <= 73
+        });
+        assert!(
+          in_input || in_stored,
+          "a Data that borrows neither the input nor the stored delimiter: {}",
+          data.escape_ascii()
+        );
+      }
+      Ok(Event::PartStart(head)) => {
+        let at = head.bytes.as_ptr_range();
+        assert!(
+          heads.start <= at.start && at.end <= heads.end,
+          "a head that borrows neither the scratch nor the input as its feed says: {}",
+          head.bytes.escape_ascii()
+        );
+      }
+      _ => {}
     }
     fold.apply(event);
   }
@@ -405,14 +421,15 @@ fn fold_contiguous(
     held.push(&body[from..to]);
     from = to;
     let input = held.as_slice();
-    let consumed = drain_from(&mut framer.feed(input), input, None, fold);
+    let consumed = drain_from(&mut framer.feed(input), input, None, None, fold);
     held.consume(consumed);
   }
   drain(&mut framer.finish(), fold);
 }
 
 /// Folds `body` through the discontiguous feed of `framer`, cut before each of
-/// `cuts`. Each piece is fed on its own, and must be consumed whole.
+/// `cuts`. Each piece is fed on its own, and must be consumed whole, and every
+/// head must come out of the scratch.
 fn fold_discontiguous<S: AsMut<[u8]>>(
   framer: &mut Framer<S>,
   body: &[u8],
@@ -421,12 +438,21 @@ fn fold_discontiguous<S: AsMut<[u8]>>(
 ) {
   fold.reset();
   let stored = framer.core.stored.as_ptr_range();
+  // Through the scratch's own `as_mut`, which every `S` here answers with the
+  // same slice the framer works in.
+  let scratch = framer.scratch.as_mut().as_ptr_range();
   let mut from = 0;
   for to in cuts.iter().copied().chain(core::iter::once(body.len())) {
     let piece = &body[from..to];
     from = to;
     let failed = fold.error.is_some();
-    let consumed = drain_from(&mut framer.feed(piece), piece, Some(&stored), fold);
+    let consumed = drain_from(
+      &mut framer.feed(piece),
+      piece,
+      Some(&stored),
+      Some(&scratch),
+      fold,
+    );
     if !failed && fold.error.is_none() {
       assert_eq!(consumed, piece.len(), "an input is consumed whole");
     }
@@ -2327,6 +2353,44 @@ fn a_head_held_in_the_scratch_is_handed_over_as_its_raw_lines() {
   }
 }
 
+// Every head the discontiguous feed hands out comes out of its scratch, one
+// that arrives whole in one input too, while the contiguous feed's head borrows
+// its input. The bytes, and so the lines, are the same.
+#[test]
+fn a_discontiguous_head_comes_out_of_the_scratch_even_when_it_arrives_whole() {
+  fn inside(range: &Range<*const u8>, bytes: &[u8]) -> bool {
+    let at = bytes.as_ptr_range();
+    range.start <= at.start && at.end <= range.end
+  }
+  let body: &[u8] = b"--B\r\nX: y\r\n\r\n--B--\r\n";
+  let mut framer = Framer::with_scratch(b"B", [0u8; 6], 6).unwrap();
+  let scratch = framer.scratch.as_ptr_range();
+  {
+    let mut events = framer.feed(body);
+    let Some(Ok(Event::PartStart(head))) = events.next() else {
+      panic!("discontiguous: no PartStart");
+    };
+    assert_eq!(head.bytes, b"X: y\r\n");
+    assert!(inside(&scratch, head.bytes), "the head borrows the scratch");
+    let field = head.fields().next().unwrap();
+    assert_eq!(field, b"X: y");
+    assert!(
+      inside(&scratch, field),
+      "its first field borrows the scratch"
+    );
+  }
+  let mut framer = Framer::new(b"B", 6).unwrap();
+  let mut events = framer.feed(body);
+  let Some(Ok(Event::PartStart(head))) = events.next() else {
+    panic!("contiguous: no PartStart");
+  };
+  assert_eq!(head.bytes, b"X: y\r\n");
+  assert!(
+    inside(&body.as_ptr_range(), head.bytes),
+    "the head borrows the input"
+  );
+}
+
 #[test]
 fn an_empty_head_has_no_lines() {
   for mut framer in EitherFeed::both(SEP) {
@@ -2458,25 +2522,21 @@ fn a_max_head_longer_than_the_scratch_is_refused() {
   );
 }
 
-/// A test-only scratch that breaks the same-slice rule: its first
-/// `early_calls` calls to `as_mut` give `early` bytes, and every later one
-/// gives `late` bytes. The first call is the one `with_scratch` measures, and
-/// every `feed` and `finish` makes one more.
+/// A test-only scratch that breaks the same-slice rule: its `n`th call to
+/// `as_mut` gives `lens[n]` bytes, and every call past the end of `lens` gives
+/// the last. The first call is the one `with_scratch` measures, and every
+/// `feed` and `finish` makes one more.
 struct Fickle {
   bytes: [u8; 32],
-  early: usize,
-  early_calls: usize,
-  late: usize,
+  lens: &'static [usize],
   calls: usize,
 }
 
 impl Fickle {
-  fn new(early: usize, early_calls: usize, late: usize) -> Self {
+  fn new(lens: &'static [usize]) -> Self {
     Self {
       bytes: [0; 32],
-      early,
-      early_calls,
-      late,
+      lens,
       calls: 0,
     }
   }
@@ -2484,12 +2544,8 @@ impl Fickle {
 
 impl AsMut<[u8]> for Fickle {
   fn as_mut(&mut self) -> &mut [u8] {
+    let len = self.lens[self.calls.min(self.lens.len() - 1)];
     self.calls += 1;
-    let len = if self.calls <= self.early_calls {
-      self.early
-    } else {
-      self.late
-    };
     &mut self.bytes[..len]
   }
 }
@@ -2501,7 +2557,7 @@ impl AsMut<[u8]> for Fickle {
 // nothing is yielded after the error.
 #[test]
 fn a_scratch_that_comes_back_shorter_is_a_terminal_error() {
-  let mut framer = Framer::with_scratch(SEP, Fickle::new(32, 1, 4), 32).unwrap();
+  let mut framer = Framer::with_scratch(SEP, Fickle::new(&[32, 4]), 32).unwrap();
   {
     let mut events = framer.feed(b"--SEP\r\nX-Long: 12");
     assert_eq!(events.next(), Some(Err(MultipartError::ScratchShrank)));
@@ -2513,7 +2569,7 @@ fn a_scratch_that_comes_back_shorter_is_a_terminal_error() {
   assert_eq!(late.consumed(), 0);
   assert_eq!(framer.finish().next(), None);
 
-  let mut framer = Framer::with_scratch(SEP, Fickle::new(32, 2, 4), 32).unwrap();
+  let mut framer = Framer::with_scratch(SEP, Fickle::new(&[32, 32, 4]), 32).unwrap();
   {
     let mut events = framer.feed(b"--SEP\r\nX-Long: 12");
     assert_eq!(events.next(), None);
@@ -2532,7 +2588,7 @@ fn a_scratch_that_comes_back_shorter_is_a_terminal_error() {
 // first feed kept it, and the second feed is refused before the rest joins it.
 #[test]
 fn a_scratch_one_byte_short_is_refused_though_the_head_would_fit() {
-  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 1, 7), 8).unwrap();
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 7]), 8).unwrap();
   {
     let mut events = framer.feed(b"--B\r\nX");
     assert_eq!(events.next(), Some(Err(MultipartError::ScratchShrank)));
@@ -2546,7 +2602,7 @@ fn a_scratch_one_byte_short_is_refused_though_the_head_would_fit() {
   }
   assert_eq!(framer.finish().next(), None);
 
-  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 2, 7), 8).unwrap();
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 8, 7]), 8).unwrap();
   {
     let mut events = framer.feed(b"--B\r\nX");
     assert_eq!(events.next(), None);
@@ -2567,7 +2623,7 @@ fn a_scratch_one_byte_short_is_refused_though_the_head_would_fit() {
 // before the next input is read, so the CR never goes in.
 #[test]
 fn a_scratch_that_shrinks_under_a_held_cr_is_a_terminal_error() {
-  let mut framer = Framer::with_scratch(SEP, Fickle::new(9, 2, 6), 9).unwrap();
+  let mut framer = Framer::with_scratch(SEP, Fickle::new(&[9, 9, 6]), 9).unwrap();
   {
     let mut events = framer.feed(b"--SEP\r\nA: 1\r\n\r");
     assert_eq!(events.next(), None);
@@ -2579,11 +2635,11 @@ fn a_scratch_that_shrinks_under_a_held_cr_is_a_terminal_error() {
   assert_eq!(events.next(), None);
 }
 
-// A shorter slice is refused though no head needs it: this body's head never
-// runs past an input's end, so it would need no scratch at all.
+// A shorter slice is refused by the first feed over it, before that feed reads
+// a byte, though this body's head never runs past an input's end.
 #[test]
-fn a_scratch_that_comes_back_shorter_is_refused_though_no_head_needs_it() {
-  let mut framer = Framer::with_scratch(SEP, Fickle::new(32, 1, 0), 32).unwrap();
+fn a_scratch_that_comes_back_shorter_is_refused_though_no_head_straddles() {
+  let mut framer = Framer::with_scratch(SEP, Fickle::new(&[32, 0]), 32).unwrap();
   let mut fold = Fold::new();
   assert_eq!(
     drain(
@@ -2602,14 +2658,13 @@ fn a_scratch_that_comes_back_shorter_is_refused_though_no_head_needs_it() {
 }
 
 // A scratch that shrinks while the framer is in a part's content, with no head
-// held, is refused by the next feed that reads, before it reads a byte: one
-// holding the rest of a body that needs no scratch at all, and an empty one
-// alike.
+// held, is refused by the next feed, before it reads a byte: one holding the
+// rest of a body that needs no scratch at all, and an empty one alike.
 #[test]
 fn a_scratch_that_shrinks_in_content_is_refused_by_the_next_feed() {
   for rest in [b"\r\n--SEP--\r\n".as_slice(), b""] {
     let how = rest.escape_ascii();
-    let mut framer = Framer::with_scratch(SEP, Fickle::new(32, 2, 31), 32).unwrap();
+    let mut framer = Framer::with_scratch(SEP, Fickle::new(&[32, 32, 31]), 32).unwrap();
     {
       let mut events = framer.feed(b"--SEP\r\nA: b\r\n\r\nz");
       assert_eq!(
@@ -2639,12 +2694,39 @@ fn a_scratch_that_shrinks_in_content_is_refused_by_the_next_feed() {
   }
 }
 
-// A feed that reads none of its input is not refused: here one shorter than
-// the delimiter a dropped cursor had already read at its front. The next feed
-// that reads is refused, before it reads a byte.
+// An input shorter than the bytes a dropped cursor had already read at its
+// front reads nothing, but over a scratch that has shrunk it is refused all the
+// same, so the shrink cannot pass unseen: a scratch that comes back whole for
+// the next feed finds the body already ended in the error.
 #[test]
-fn a_feed_that_reads_nothing_is_not_refused_over_a_shrunken_scratch() {
-  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 2, 7), 8).unwrap();
+fn an_input_shorter_than_what_was_read_is_refused_over_a_shrunken_scratch() {
+  // Measured at 1 byte and fed with 1, then 0 for the empty feed, then 1 again.
+  let body: &[u8] = b"--B\r\n\r\nx\r\n--B--\r\n";
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[1, 1, 0, 1]), 1).unwrap();
+  {
+    let mut events = framer.feed(body);
+    assert_eq!(
+      events.next(),
+      Some(Ok(Event::PartStart(PartHead { bytes: b"" })))
+    );
+    assert_eq!(events.next(), Some(Ok(Event::Data(b"x"))));
+    assert_eq!(events.consumed(), 8);
+  }
+  {
+    let mut empty = framer.feed(&[]);
+    assert_eq!(empty.next(), Some(Err(MultipartError::ScratchShrank)));
+    assert_eq!(empty.consumed(), 0);
+    assert_eq!(empty.next(), None);
+  }
+  {
+    let mut restored = framer.feed(&body[8..]);
+    assert_eq!(restored.next(), None);
+    assert_eq!(restored.consumed(), 0);
+  }
+  assert_eq!(framer.finish().next(), None);
+
+  // The same with a two-part body's delimiter read ahead.
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 8, 7]), 8).unwrap();
   {
     let mut events = framer.feed(TWO_PARTS);
     assert_eq!(
@@ -2656,14 +2738,14 @@ fn a_feed_that_reads_nothing_is_not_refused_over_a_shrunken_scratch() {
   }
   {
     let mut empty = framer.feed(&[]);
-    assert_eq!(empty.next(), None);
+    assert_eq!(empty.next(), Some(Err(MultipartError::ScratchShrank)));
     assert_eq!(empty.consumed(), 0);
+    assert_eq!(empty.next(), None);
   }
   {
-    let mut events = framer.feed(&TWO_PARTS[15..]);
-    assert_eq!(events.next(), Some(Err(MultipartError::ScratchShrank)));
-    assert_eq!(events.consumed(), 0);
-    assert_eq!(events.next(), None);
+    let mut late = framer.feed(&TWO_PARTS[15..]);
+    assert_eq!(late.next(), None);
+    assert_eq!(late.consumed(), 0);
   }
   assert_eq!(framer.finish().next(), None);
 }
@@ -2673,7 +2755,7 @@ fn a_feed_that_reads_nothing_is_not_refused_over_a_shrunken_scratch() {
 // is refused: that feed and every later one consume their input whole, unread.
 #[test]
 fn an_owed_end_is_not_refused_over_a_shrunken_scratch() {
-  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 2, 0), 8).unwrap();
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 8, 0]), 8).unwrap();
   {
     let mut events = framer.feed(CLOSED);
     assert_eq!(
@@ -2699,27 +2781,71 @@ fn an_owed_end_is_not_refused_over_a_shrunken_scratch() {
   assert_eq!(framer.finish().next(), None);
 }
 
-// `finish()` never reads the scratch, so over one that has shrunk it answers as
-// it always does: `Unterminated` for a body cut short, and for a body that ends
-// on its close line's padding that line's `PartEnd`. The `End` owed behind that
-// `PartEnd` comes from a feed after `finish()`, which reads nothing and is not
-// refused.
+// `finish()` over a scratch that has shrunk is refused before it resolves the
+// end of the body: a close line that ends on its padding is not proven, and a
+// body cut short is not called `Unterminated`. A feed after it reads nothing,
+// and is not refused.
 #[test]
-fn finish_and_a_feed_after_it_are_not_refused_over_a_shrunken_scratch() {
-  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 2, 0), 8).unwrap();
+fn finish_over_a_shrunken_scratch_is_refused_before_it_resolves_the_end() {
+  // Measured at 1 byte and fed with 1, then 0 from `finish()` on.
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[1, 1, 0]), 1).unwrap();
   let mut fold = Fold::new();
-  assert_eq!(drain(&mut framer.feed(b"--B\r\n\r\nx"), &mut fold), 8);
-  assert_eq!(
-    framer.finish().next(),
-    Some(Err(MultipartError::Unterminated))
-  );
+  assert_eq!(drain(&mut framer.feed(b"--B--"), &mut fold), 5);
+  {
+    let mut end = framer.finish();
+    assert_eq!(end.next(), Some(Err(MultipartError::ScratchShrank)));
+    assert_eq!(end.consumed(), 0);
+    assert_eq!(end.next(), None);
+  }
+  {
+    let mut late = framer.feed(b"\r\n");
+    assert_eq!(late.next(), None);
+    assert_eq!(late.consumed(), 0);
+  }
+  assert_eq!(framer.finish().next(), None);
 
-  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 2, 0), 8).unwrap();
+  let bodies: [(&[u8], usize); 2] = [(b"--B\r\n\r\nx", 8), (b"--B\r\n\r\nx\r\n--B--", 15)];
+  for (body, consumed) in bodies {
+    let how = body.escape_ascii();
+    let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 8, 0]), 8).unwrap();
+    let mut fold = Fold::new();
+    assert_eq!(drain(&mut framer.feed(body), &mut fold), consumed, "{how}");
+    assert_eq!(
+      framer.finish().next(),
+      Some(Err(MultipartError::ScratchShrank)),
+      "{how}"
+    );
+  }
+}
+
+// An `End` left owed behind the `PartEnd` that `finish()` proved still comes
+// first over a scratch that has since shrunk, from a second `finish()` or from a
+// feed after the first. A feed after `finish()` reads and resolves nothing, so
+// it is not refused even while the body is still open, though a second
+// `finish()` there is.
+#[test]
+fn an_owed_end_and_a_feed_after_finish_are_not_refused_over_a_shrunken_scratch() {
+  let closing: &[u8] = b"--B\r\n\r\nx\r\n--B--";
+  // Whole for the feed and the first `finish()`, then 0.
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 8, 8, 0]), 8).unwrap();
   let mut fold = Fold::new();
-  assert_eq!(
-    drain(&mut framer.feed(b"--B\r\n\r\nx\r\n--B--"), &mut fold),
-    15
-  );
+  assert_eq!(drain(&mut framer.feed(closing), &mut fold), 15);
+  assert_eq!(framer.finish().next(), Some(Ok(Event::PartEnd)));
+  {
+    let mut end = framer.finish();
+    assert_eq!(end.next(), Some(Ok(Event::End)));
+    assert_eq!(end.consumed(), 0);
+    assert_eq!(end.next(), None);
+  }
+  {
+    let mut late = framer.feed(b"x");
+    assert_eq!(late.next(), None);
+    assert_eq!(late.consumed(), 0);
+  }
+
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 8, 8, 0]), 8).unwrap();
+  let mut fold = Fold::new();
+  assert_eq!(drain(&mut framer.feed(closing), &mut fold), 15);
   assert_eq!(framer.finish().next(), Some(Ok(Event::PartEnd)));
   {
     let mut late = framer.feed(b"x");
@@ -2729,6 +2855,21 @@ fn finish_and_a_feed_after_it_are_not_refused_over_a_shrunken_scratch() {
     assert_eq!(late.consumed(), 0);
   }
   assert_eq!(framer.finish().next(), None);
+
+  // A `finish()` that is never pulled leaves the body open.
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 8, 8, 0]), 8).unwrap();
+  let mut fold = Fold::new();
+  assert_eq!(drain(&mut framer.feed(b"--B\r\n\r\nx"), &mut fold), 8);
+  framer.finish();
+  {
+    let mut late = framer.feed(b"\r\n--B--\r\n");
+    assert_eq!(late.next(), None);
+    assert_eq!(late.consumed(), 0);
+  }
+  assert_eq!(
+    framer.finish().next(),
+    Some(Err(MultipartError::ScratchShrank))
+  );
 }
 
 // A scratch longer than `max_head` keeps `max_head` as the bound, whether it
@@ -2737,7 +2878,7 @@ fn finish_and_a_feed_after_it_are_not_refused_over_a_shrunken_scratch() {
 fn a_scratch_longer_than_max_head_keeps_max_head_as_the_bound() {
   let pieces: [&[u8]; 2] = [b"--SEP\r\nX: y1", b"\r\n\r\nz\r\n--SEP--\r\n"];
   let mut array = Framer::with_scratch(SEP, [0u8; 32], 6).unwrap();
-  let mut fickle = Framer::with_scratch(SEP, Fickle::new(6, 1, 32), 6).unwrap();
+  let mut fickle = Framer::with_scratch(SEP, Fickle::new(&[6, 32]), 6).unwrap();
   let mut fold = Fold::new();
   for piece in pieces {
     drain(&mut array.feed(piece), &mut fold);

@@ -79,8 +79,9 @@
 //!   length into the framer's own copy of the delimiter. When the next input
 //!   shows they are content, they are handed out from that copy, before any of
 //!   the next input's bytes;
-//! - a part head that runs past the end of an input is copied into the scratch
-//!   the framer owns, and handed out from there once its blank line arrives.
+//! - every part head is copied into the scratch the framer owns, and handed out
+//!   from there once its blank line arrives, whether it came in one input or
+//!   ran past the end of one.
 //!
 //! Content is never copied. Every [`Event::Data`] borrows the input, or the
 //! framer's copy of the delimiter for the at most 73 bytes held across an
@@ -217,26 +218,26 @@ pub enum MultipartError {
   Unterminated,
   /// [`Framer::with_scratch`]'s `max_head` is longer than its scratch.
   ///
-  /// The discontiguous feed copies a part head that runs past an input's end
-  /// into the scratch, so the scratch has to hold the longest head `max_head`
-  /// admits. A `Vec<u8>` gives its length, not its capacity, so one built by
-  /// `Vec::with_capacity` holds no head at all.
+  /// The discontiguous feed copies every part head into the scratch, so the
+  /// scratch has to hold the longest head `max_head` admits. A `Vec<u8>` gives
+  /// its length, not its capacity, so one built by `Vec::with_capacity` holds
+  /// no head at all.
   #[error("max_head is longer than the scratch")]
   ScratchTooShort,
   /// The scratch got shorter than `max_head` after the framer was built.
   ///
   /// The scratch's `as_mut` must give the same slice on every call, as every
   /// core, alloc and std type does. A later slice shorter than `max_head`
-  /// breaks that, whether or not a part head needs the room it lost. A feed
-  /// that would read its input over such a slice, an empty input included,
-  /// answers this error before it reads any, so nothing is consumed, no head
-  /// byte is kept in the scratch or handed out of it, and nothing panics.
+  /// breaks that, whether or not a part head needs the room it lost. A
+  /// [`Framer::feed`] or [`Framer::finish`] given such a slice answers this
+  /// error first, before it reads, resolves or hands out anything, so nothing
+  /// is consumed and nothing panics. That holds for any input, an empty one
+  /// and one shorter than the bytes already read at its front included, and
+  /// for the end of the body that `finish` would resolve.
   ///
-  /// A feed that would read nothing does not answer it: one that yields an
-  /// owed [`Event::End`], and one that [`Framer::feed`] says reads none of its
-  /// input, after the body has ended, after an error, after
-  /// [`Framer::finish`], or shorter than the bytes the framer has already read
-  /// at its front.
+  /// Not refused, because they read and resolve nothing: an owed
+  /// [`Event::End`], which still comes first; every call once the body has
+  /// ended or after an error; and a feed after `finish`.
   #[error("the scratch got shorter than max_head")]
   ScratchShrank,
 }
@@ -254,11 +255,10 @@ pub enum MultipartError {
 ///   `Framer<[u8; 0]>`, because that feed keeps no part head of its own and
 ///   never reads its scratch.
 /// - [`Framer::with_scratch`] builds one for the discontiguous feed, which
-///   keeps a part head that runs past an input's end in `S`. That is an owned
-///   `[u8; N]` on every tier, a `Box<[u8]>` or a `Vec<u8>` on the heap tiers,
-///   or a borrowed `&mut [u8]`. Because the framer owns it, an embedder can
-///   hold the framer and its scratch side by side, as two fields of one
-///   struct.
+///   keeps every part head in `S`. That is an owned `[u8; N]` on every tier, a
+///   `Box<[u8]>` or a `Vec<u8>` on the heap tiers, or a borrowed `&mut [u8]`.
+///   Because the framer owns it, an embedder can hold the framer and its
+///   scratch side by side, as two fields of one struct.
 ///
 /// `Framer<S>` is `Clone` whenever `S` is, and a copy taken part way through a
 /// body carries on from the same place.
@@ -318,8 +318,8 @@ impl<S: AsMut<[u8]>> Framer<S> {
   ///
   /// `boundary` and `max_head` are as in [`Framer::new`]. Each input is
   /// consumed whole. Bytes that may yet begin a delimiter are kept as a length
-  /// into the framer's own copy of the delimiter, and a part head that runs
-  /// past an input's end is copied into `scratch` and handed out from there.
+  /// into the framer's own copy of the delimiter, and every part head is copied
+  /// into `scratch` and handed out from there.
   ///
   /// The scratch's length is read once, here, and a `max_head` longer than it
   /// is refused. From then on the bound is `max_head`, as in [`Framer::new`],
@@ -329,13 +329,13 @@ impl<S: AsMut<[u8]>> Framer<S> {
   /// The scratch's `as_mut` must give the same slice on every call, as every
   /// core, alloc and std type does, and the framer owns `scratch`, so a caller
   /// cannot swap it between calls. A later slice shorter than `max_head` is
-  /// refused by the first feed that would read over it, whether or not a part
-  /// head needs the room: that feed's first answer is
-  /// [`MultipartError::ScratchShrank`], before any of its input is read or
-  /// consumed, and before any head byte is kept in the scratch or handed out of
-  /// it. A slice of the right length over other storage cannot be detected: the
-  /// framer then works in whatever that storage holds, and nothing panics and
-  /// nothing is unsound, but the events are unspecified.
+  /// refused by the first [`feed`](Self::feed) or [`finish`](Self::finish)
+  /// given it, whether or not a part head needs the room: its first answer is
+  /// [`MultipartError::ScratchShrank`], before it reads, consumes, resolves or
+  /// hands out anything. That variant's documentation says which calls are not
+  /// refused. A slice of the right length over other storage cannot be
+  /// detected: the framer then works in whatever that storage holds, and
+  /// nothing panics and nothing is unsound, but the events are unspecified.
   ///
   /// # Errors
   ///
@@ -382,6 +382,12 @@ impl<S: AsMut<[u8]>> Framer<S> {
   /// [`finish`](Self::finish), a feed is a caller error: it reads none of its
   /// input, consumes nothing, and yields only an [`Event::End`] that a dropped
   /// cursor left owed.
+  ///
+  /// Under the discontiguous feed, a scratch slice shorter than `max_head`
+  /// makes a feed before `finish` answer [`MultipartError::ScratchShrank`]
+  /// first, with nothing read or consumed, while the body is still being read.
+  /// An owed `End` still comes first, and once the body has ended or failed a
+  /// feed answers as above.
   pub fn feed<'c>(&'c mut self, input: &'c [u8]) -> Events<'c> {
     self.core.feed(input, self.scratch.as_mut())
   }
@@ -399,6 +405,11 @@ impl<S: AsMut<[u8]>> Framer<S> {
   /// by a feed or by an earlier `finish`, this yields nothing, and after an
   /// error it yields nothing too. In every other state it yields
   /// `Err(Unterminated)`.
+  ///
+  /// Under the discontiguous feed, a scratch slice shorter than `max_head`
+  /// makes this answer [`MultipartError::ScratchShrank`] instead of resolving
+  /// the end, while the body is still being read. An owed `End` still comes
+  /// first, and once the body has ended or failed this answers as above.
   ///
   /// [`Events::consumed`] is 0 on this cursor, because it has no input.
   pub fn finish(&mut self) -> Events<'_> {
@@ -526,10 +537,14 @@ pub struct Events<'c> {
   /// The part of the scratch the framer works in: the first `max_head` bytes of
   /// the slice the scratch's `as_mut` gave this call. It is empty under the
   /// contiguous feed, which never reads its scratch, and when that slice is
-  /// shorter than `max_head`, over which this cursor reads nothing.
+  /// shorter than `max_head`, which this cursor refuses.
   scratch: &'c mut [u8],
   /// What the cursor reads.
   source: Source,
+  /// Whether this cursor refuses the body while it is still being read: the
+  /// discontiguous feed's scratch slice is shorter than `max_head`. Never on a
+  /// feed after [`Framer::finish`], which reads and resolves nothing.
+  refuses: bool,
   /// The next byte of `input` to read.
   pos: usize,
   /// Where the bytes of `input` not yet handed out begin: the current run of
@@ -569,10 +584,18 @@ impl Events<'_> {
   pub fn next(&mut self) -> Option<Result<Event<'_>, MultipartError>> {
     let input = self.input;
     loop {
-      let step = match self.source {
-        Source::Input => self.read(),
-        Source::End => self.end(),
-        Source::Nothing => self.owed(),
+      // A refusing cursor ends the body before anything is read, resolved or
+      // lent. An owed `End`, the end of the body and an error read and resolve
+      // nothing, so they are answered as on any other cursor.
+      let step = if self.refuses && self.core.state.is_open() {
+        self.core.state = State::Failed;
+        Some(Step::Fail(MultipartError::ScratchShrank))
+      } else {
+        match self.source {
+          Source::Input => self.read(),
+          Source::End => self.end(),
+          Source::Nothing => self.owed(),
+        }
       }?;
       let event = match step {
         Step::Data { start, end } => match input.get(start..end) {
@@ -657,14 +680,6 @@ impl Events<'_> {
   fn read(&mut self) -> Option<Step> {
     loop {
       let flow = match self.core.state {
-        // A scratch slice shorter than `max_head` is refused before this cursor
-        // reads a byte. The other states read nothing, so an owed `End` still
-        // comes first, and after `End` or an error nothing changes.
-        State::Preamble(_) | State::Delimiter { .. } | State::Head(_) | State::Content(_)
-          if self.shrank() =>
-        {
-          self.fail(MultipartError::ScratchShrank)
-        }
         State::Preamble(current) => self.preamble(current),
         State::Delimiter { tail, first } => self.delimiter(tail, first),
         State::Head(scan) => self.head(scan),
@@ -867,21 +882,23 @@ impl Events<'_> {
       }
       HeadStep::Done => {
         let start = self.mark;
-        // The head ends before the blank line's CR. When part of it came in
-        // earlier inputs, the scratch holds that part and the rest joins it
-        // there. Otherwise it is borrowed from this input.
-        let step = if self.core.held == 0 {
-          Step::Start {
-            start,
-            len: scan.len,
-          }
-        } else {
+        // The head ends before the blank line's CR. The discontiguous feed
+        // hands every head out of its scratch: the part that came in earlier
+        // inputs is there already, and the rest joins it, all of it when the
+        // head came whole in this input. The contiguous feed borrows the head
+        // from this input.
+        let step = if self.core.discontiguous {
           let rest = scan.len.saturating_sub(self.core.held);
           if !self.hold(start, start.saturating_add(rest)) {
             return self.fail(MultipartError::ScratchShrank);
           }
           self.core.held = 0;
           Step::Held { len: scan.len }
+        } else {
+          Step::Start {
+            start,
+            len: scan.len,
+          }
         };
         self.pos = self.pos.saturating_add(1);
         self.mark = self.pos;
@@ -986,13 +1003,6 @@ impl Events<'_> {
     usize::from(current.len.saturating_sub(self.core.carry))
   }
 
-  /// Whether the slice the scratch's `as_mut` gave this discontiguous cursor
-  /// is shorter than `max_head`, which breaks the same-slice rule. The cursor
-  /// then works in none of it.
-  fn shrank(&self) -> bool {
-    self.core.discontiguous && self.scratch.len() < self.core.max_head
-  }
-
   /// Appends `input[from..to]` to the part head the scratch holds, and answers
   /// whether it fit.
   fn hold(&mut self, from: usize, to: usize) -> bool {
@@ -1090,7 +1100,7 @@ enum Step {
     len: u8,
   },
   /// [`Event::PartStart`], with the head `len` bytes from `start` in the
-  /// input.
+  /// input: the contiguous feed's, which borrows every head from its input.
   Start {
     /// Where the head begins.
     start: usize,
@@ -1098,7 +1108,7 @@ enum Step {
     len: usize,
   },
   /// [`Event::PartStart`], with the head the first `len` bytes of the
-  /// scratch: a head that began in an earlier input.
+  /// scratch: the discontiguous feed's, which copies every head there.
   Held {
     /// How long it is.
     len: usize,
@@ -1210,6 +1220,10 @@ impl Core {
   }
 
   /// [`Framer::feed`], over the slice the scratch's `as_mut` gave this call.
+  ///
+  /// This and [`Core::finish`] are where that slice is checked, once per call:
+  /// one shorter than `max_head` makes the cursor refuse the body. A feed after
+  /// [`Framer::finish`] reads and resolves nothing, so it refuses nothing.
   pub(crate) fn feed<'c>(&'c mut self, input: &'c [u8], scratch: &'c mut [u8]) -> Events<'c> {
     let source = if self.finished || input.len() < self.scanned {
       Source::Nothing
@@ -1221,27 +1235,32 @@ impl Core {
     } else {
       0
     };
-    let scratch = self.room(scratch);
+    let room = self.room(scratch);
+    let refuses = room.is_none() && !self.finished;
     Events {
       core: self,
       input,
-      scratch,
+      scratch: room.unwrap_or_default(),
       source,
+      refuses,
       pos,
       mark: 0,
       consumed: 0,
     }
   }
 
-  /// [`Framer::finish`], over the slice the scratch's `as_mut` gave this call.
+  /// [`Framer::finish`], over the slice the scratch's `as_mut` gave this call,
+  /// which is checked as [`Core::feed`] checks it.
   pub(crate) fn finish<'c>(&'c mut self, scratch: &'c mut [u8]) -> Events<'c> {
     self.finished = true;
-    let scratch = self.room(scratch);
+    let room = self.room(scratch);
+    let refuses = room.is_none();
     Events {
       core: self,
       input: &[],
-      scratch,
+      scratch: room.unwrap_or_default(),
       source: Source::End,
+      refuses,
       pos: 0,
       mark: 0,
       consumed: 0,
@@ -1258,15 +1277,15 @@ impl Core {
   }
 
   /// The part of `scratch` the framer works in: its first `max_head` bytes, so
-  /// a longer slice is used only that far.
+  /// a longer slice is used only that far, and none under the contiguous feed,
+  /// which never reads its scratch.
   ///
-  /// It is empty under the contiguous feed, which never reads its scratch, and
-  /// when the slice is shorter than `max_head`. A feed cursor refuses to read
-  /// over that one, with [`MultipartError::ScratchShrank`], so no head byte
-  /// goes into a slice that shrank or comes out of it.
-  fn room<'s>(&self, scratch: &'s mut [u8]) -> &'s mut [u8] {
+  /// `None` when the slice is shorter than `max_head`. The cursor then works in
+  /// none of it, and refuses the body with [`MultipartError::ScratchShrank`]
+  /// before anything is read, resolved or lent.
+  fn room<'s>(&self, scratch: &'s mut [u8]) -> Option<&'s mut [u8]> {
     let room = if self.discontiguous { self.max_head } else { 0 };
-    scratch.get_mut(..room).unwrap_or_default()
+    scratch.get_mut(..room)
   }
 
   /// How many bytes a delimiter takes in `form`.
@@ -1410,6 +1429,17 @@ enum State {
   Ended,
   /// An error has been yielded.
   Failed,
+}
+
+impl State {
+  /// Whether the body is still being read: no `End` owed or yielded, and no
+  /// error. These are the states in which a feed reads and `finish` resolves.
+  const fn is_open(self) -> bool {
+    matches!(
+      self,
+      Self::Preamble(_) | Self::Delimiter { .. } | Self::Head(_) | Self::Content(_)
+    )
+  }
 }
 
 /// How much of the stored delimiter the latest bytes match.
