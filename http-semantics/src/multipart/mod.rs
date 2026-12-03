@@ -223,13 +223,20 @@ pub enum MultipartError {
   /// `Vec::with_capacity` holds no head at all.
   #[error("max_head is longer than the scratch")]
   ScratchTooShort,
-  /// The scratch got shorter than `max_head` after the framer was built, and a
-  /// part head needed the room it lost.
+  /// The scratch got shorter than `max_head` after the framer was built.
   ///
   /// The scratch's `as_mut` must give the same slice on every call, as every
   /// core, alloc and std type does. A later slice shorter than `max_head`
-  /// breaks that. The framer answers it with this error once a head needs room
-  /// past that slice's end, and never with a panic.
+  /// breaks that, whether or not a part head needs the room it lost. A feed
+  /// that would read its input over such a slice, an empty input included,
+  /// answers this error before it reads any, so nothing is consumed, no head
+  /// byte is kept in the scratch or handed out of it, and nothing panics.
+  ///
+  /// A feed that would read nothing does not answer it: one that yields an
+  /// owed [`Event::End`], and one that [`Framer::feed`] says reads none of its
+  /// input, after the body has ended, after an error, after
+  /// [`Framer::finish`], or shorter than the bytes the framer has already read
+  /// at its front.
   #[error("the scratch got shorter than max_head")]
   ScratchShrank,
 }
@@ -322,8 +329,11 @@ impl<S: AsMut<[u8]>> Framer<S> {
   /// The scratch's `as_mut` must give the same slice on every call, as every
   /// core, alloc and std type does, and the framer owns `scratch`, so a caller
   /// cannot swap it between calls. A later slice shorter than `max_head` is
-  /// [`MultipartError::ScratchShrank`] once a part head needs the room it lost.
-  /// A slice of the right length over other storage cannot be detected: the
+  /// refused by the first feed that would read over it, whether or not a part
+  /// head needs the room: that feed's first answer is
+  /// [`MultipartError::ScratchShrank`], before any of its input is read or
+  /// consumed, and before any head byte is kept in the scratch or handed out of
+  /// it. A slice of the right length over other storage cannot be detected: the
   /// framer then works in whatever that storage holds, and nothing panics and
   /// nothing is unsound, but the events are unspecified.
   ///
@@ -513,9 +523,10 @@ pub struct Events<'c> {
   core: &'c mut Core,
   /// The input. Empty on a [`Framer::finish`] cursor.
   input: &'c [u8],
-  /// The part of the scratch the framer works in: at most `max_head` bytes of
-  /// the slice the scratch's `as_mut` gave this call, and none under the
-  /// contiguous feed, which never reads its scratch.
+  /// The part of the scratch the framer works in: the first `max_head` bytes of
+  /// the slice the scratch's `as_mut` gave this call. It is empty under the
+  /// contiguous feed, which never reads its scratch, and when that slice is
+  /// shorter than `max_head`, over which this cursor reads nothing.
   scratch: &'c mut [u8],
   /// What the cursor reads.
   source: Source,
@@ -646,6 +657,14 @@ impl Events<'_> {
   fn read(&mut self) -> Option<Step> {
     loop {
       let flow = match self.core.state {
+        // A scratch slice shorter than `max_head` is refused before this cursor
+        // reads a byte. The other states read nothing, so an owed `End` still
+        // comes first, and after `End` or an error nothing changes.
+        State::Preamble(_) | State::Delimiter { .. } | State::Head(_) | State::Content(_)
+          if self.shrank() =>
+        {
+          self.fail(MultipartError::ScratchShrank)
+        }
         State::Preamble(current) => self.preamble(current),
         State::Delimiter { tail, first } => self.delimiter(tail, first),
         State::Head(scan) => self.head(scan),
@@ -967,6 +986,13 @@ impl Events<'_> {
     usize::from(current.len.saturating_sub(self.core.carry))
   }
 
+  /// Whether the slice the scratch's `as_mut` gave this discontiguous cursor
+  /// is shorter than `max_head`, which breaks the same-slice rule. The cursor
+  /// then works in none of it.
+  fn shrank(&self) -> bool {
+    self.core.discontiguous && self.scratch.len() < self.core.max_head
+  }
+
   /// Appends `input[from..to]` to the part head the scratch holds, and answers
   /// whether it fit.
   fn hold(&mut self, from: usize, to: usize) -> bool {
@@ -977,9 +1003,9 @@ impl Events<'_> {
   /// Appends `bytes` to the part head the scratch holds, and answers whether
   /// they fit.
   ///
-  /// The scratch slice is at most `max_head` bytes, and a head never grows past
-  /// `max_head`, so they fit unless a later slice came back shorter than the
-  /// one [`Framer::with_scratch`] measured.
+  /// A discontiguous cursor reads only when its scratch slice is `max_head`
+  /// bytes long, and a head never grows past `max_head`, so they always fit.
+  /// The answer keeps this total.
   fn keep(&mut self, bytes: &[u8]) -> bool {
     let held = self.core.held;
     let Some(slots) = held
@@ -1231,18 +1257,15 @@ impl Core {
       .unwrap_or_default()
   }
 
-  /// The part of `scratch` the framer works in: at most `max_head` bytes, and
-  /// none under the contiguous feed, which never reads its scratch.
+  /// The part of `scratch` the framer works in: its first `max_head` bytes, so
+  /// a longer slice is used only that far.
   ///
-  /// A slice shorter than `max_head` is kept whole. A head that needs room
-  /// past its end is then refused as [`MultipartError::ScratchShrank`] where
-  /// the room runs out.
+  /// It is empty under the contiguous feed, which never reads its scratch, and
+  /// when the slice is shorter than `max_head`. A feed cursor refuses to read
+  /// over that one, with [`MultipartError::ScratchShrank`], so no head byte
+  /// goes into a slice that shrank or comes out of it.
   fn room<'s>(&self, scratch: &'s mut [u8]) -> &'s mut [u8] {
-    let room = if self.discontiguous {
-      scratch.len().min(self.max_head)
-    } else {
-      0
-    };
+    let room = if self.discontiguous { self.max_head } else { 0 };
     scratch.get_mut(..room).unwrap_or_default()
   }
 

@@ -2460,7 +2460,8 @@ fn a_max_head_longer_than_the_scratch_is_refused() {
 
 /// A test-only scratch that breaks the same-slice rule: its first
 /// `early_calls` calls to `as_mut` give `early` bytes, and every later one
-/// gives `late` bytes. The first call is the one `with_scratch` measures.
+/// gives `late` bytes. The first call is the one `with_scratch` measures, and
+/// every `feed` and `finish` makes one more.
 struct Fickle {
   bytes: [u8; 32],
   early: usize,
@@ -2494,9 +2495,10 @@ impl AsMut<[u8]> for Fickle {
 }
 
 // A scratch that comes back shorter than `max_head` is refused with a terminal
-// error, never a panic, once a head needs the room it lost: here a head that
-// runs past the first input's end, and then one held across two inputs whose
-// rest no longer fits.
+// error, never a panic, by the first feed over it, before that feed reads a
+// byte: here one whose head would run past its end, and then one whose head
+// was held from an earlier input. Neither refused feed consumes anything, and
+// nothing is yielded after the error.
 #[test]
 fn a_scratch_that_comes_back_shorter_is_a_terminal_error() {
   let mut framer = Framer::with_scratch(SEP, Fickle::new(32, 1, 4), 32).unwrap();
@@ -2523,10 +2525,46 @@ fn a_scratch_that_comes_back_shorter_is_a_terminal_error() {
   assert_eq!(events.next(), None);
 }
 
-// A CR at a head line's start that ends an input is kept out of the scratch,
-// and goes in once the next input's first byte says it is a head byte. A
-// scratch that came back with no room for it is refused there, not read past:
-// were that result ignored, the head would run on to `HeadTooLarge` instead.
+// A scratch that comes back one byte short is refused though the head would
+// fit what is left, so no head byte is kept in the shorter slice or handed out
+// of it. Shorter from the first feed on, that feed is refused before it reads
+// a byte. Shorter from the second, the first byte of the head stays where the
+// first feed kept it, and the second feed is refused before the rest joins it.
+#[test]
+fn a_scratch_one_byte_short_is_refused_though_the_head_would_fit() {
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 1, 7), 8).unwrap();
+  {
+    let mut events = framer.feed(b"--B\r\nX");
+    assert_eq!(events.next(), Some(Err(MultipartError::ScratchShrank)));
+    assert_eq!(events.consumed(), 0);
+    assert_eq!(events.next(), None);
+  }
+  {
+    let mut late = framer.feed(b": y\r\n\r\n");
+    assert_eq!(late.next(), None);
+    assert_eq!(late.consumed(), 0);
+  }
+  assert_eq!(framer.finish().next(), None);
+
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 2, 7), 8).unwrap();
+  {
+    let mut events = framer.feed(b"--B\r\nX");
+    assert_eq!(events.next(), None);
+    assert_eq!(events.consumed(), 6);
+  }
+  {
+    let mut events = framer.feed(b": y\r\n\r\n");
+    assert_eq!(events.next(), Some(Err(MultipartError::ScratchShrank)));
+    assert_eq!(events.consumed(), 0);
+    assert_eq!(events.next(), None);
+  }
+  assert_eq!(framer.finish().next(), None);
+}
+
+// A CR at a head line's start that ends an input is kept out of the scratch
+// until the next input's first byte says it is a head byte. A scratch that
+// comes back shorter while that CR and the head before it are held is refused
+// before the next input is read, so the CR never goes in.
 #[test]
 fn a_scratch_that_shrinks_under_a_held_cr_is_a_terminal_error() {
   let mut framer = Framer::with_scratch(SEP, Fickle::new(9, 2, 6), 9).unwrap();
@@ -2541,23 +2579,156 @@ fn a_scratch_that_shrinks_under_a_held_cr_is_a_terminal_error() {
   assert_eq!(events.next(), None);
 }
 
-// The shorter slice is only refused where it is needed: a body whose heads
-// never run past an input's end needs no scratch at all.
+// A shorter slice is refused though no head needs it: this body's head never
+// runs past an input's end, so it would need no scratch at all.
 #[test]
-fn a_scratch_that_comes_back_shorter_is_not_read_unless_needed() {
+fn a_scratch_that_comes_back_shorter_is_refused_though_no_head_needs_it() {
   let mut framer = Framer::with_scratch(SEP, Fickle::new(32, 1, 0), 32).unwrap();
   let mut fold = Fold::new();
-  drain(
-    &mut framer.feed(b"--SEP\r\nA: b\r\n\r\nz\r\n--SEP--\r\n"),
-    &mut fold,
+  assert_eq!(
+    drain(
+      &mut framer.feed(b"--SEP\r\nA: b\r\n\r\nz\r\n--SEP--\r\n"),
+      &mut fold,
+    ),
+    0
   );
   drain(&mut framer.finish(), &mut fold);
   check(
     &fold,
-    &[(b"A: b\r\n", b"z")],
-    Ending::End,
-    format_args!("a scratch of 0 bytes, never read"),
+    &[],
+    Ending::Fail(0, MultipartError::ScratchShrank),
+    format_args!("a scratch of 0 bytes, refused before it is read"),
   );
+}
+
+// A scratch that shrinks while the framer is in a part's content, with no head
+// held, is refused by the next feed that reads, before it reads a byte: one
+// holding the rest of a body that needs no scratch at all, and an empty one
+// alike.
+#[test]
+fn a_scratch_that_shrinks_in_content_is_refused_by_the_next_feed() {
+  for rest in [b"\r\n--SEP--\r\n".as_slice(), b""] {
+    let how = rest.escape_ascii();
+    let mut framer = Framer::with_scratch(SEP, Fickle::new(32, 2, 31), 32).unwrap();
+    {
+      let mut events = framer.feed(b"--SEP\r\nA: b\r\n\r\nz");
+      assert_eq!(
+        events.next(),
+        Some(Ok(Event::PartStart(PartHead { bytes: b"A: b\r\n" })))
+      );
+      assert_eq!(events.next(), Some(Ok(Event::Data(b"z"))));
+      assert_eq!(events.next(), None);
+      assert_eq!(events.consumed(), 16);
+    }
+    {
+      let mut events = framer.feed(rest);
+      assert_eq!(
+        events.next(),
+        Some(Err(MultipartError::ScratchShrank)),
+        "{how}"
+      );
+      assert_eq!(events.consumed(), 0, "{how}");
+      assert_eq!(events.next(), None, "{how}");
+    }
+    {
+      let mut late = framer.feed(b"\r\n--SEP--\r\n");
+      assert_eq!(late.next(), None, "{how}");
+      assert_eq!(late.consumed(), 0, "{how}");
+    }
+    assert_eq!(framer.finish().next(), None, "{how}");
+  }
+}
+
+// A feed that reads none of its input is not refused: here one shorter than
+// the delimiter a dropped cursor had already read at its front. The next feed
+// that reads is refused, before it reads a byte.
+#[test]
+fn a_feed_that_reads_nothing_is_not_refused_over_a_shrunken_scratch() {
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 2, 7), 8).unwrap();
+  {
+    let mut events = framer.feed(TWO_PARTS);
+    assert_eq!(
+      events.next(),
+      Some(Ok(Event::PartStart(PartHead { bytes: b"A: 1\r\n" })))
+    );
+    assert_eq!(events.next(), Some(Ok(Event::Data(b"xy"))));
+    assert_eq!(events.consumed(), 15);
+  }
+  {
+    let mut empty = framer.feed(&[]);
+    assert_eq!(empty.next(), None);
+    assert_eq!(empty.consumed(), 0);
+  }
+  {
+    let mut events = framer.feed(&TWO_PARTS[15..]);
+    assert_eq!(events.next(), Some(Err(MultipartError::ScratchShrank)));
+    assert_eq!(events.consumed(), 0);
+    assert_eq!(events.next(), None);
+  }
+  assert_eq!(framer.finish().next(), None);
+}
+
+// An `End` that a dropped cursor left owed comes first, from a feed over a
+// scratch that has since shrunk. Nothing after `End` is read, so nothing there
+// is refused: that feed and every later one consume their input whole, unread.
+#[test]
+fn an_owed_end_is_not_refused_over_a_shrunken_scratch() {
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 2, 0), 8).unwrap();
+  {
+    let mut events = framer.feed(CLOSED);
+    assert_eq!(
+      events.next(),
+      Some(Ok(Event::PartStart(PartHead { bytes: b"" })))
+    );
+    assert_eq!(events.next(), Some(Ok(Event::Data(b"x"))));
+    assert_eq!(events.next(), Some(Ok(Event::PartEnd)));
+    assert_eq!(events.consumed(), CLOSED.len());
+  }
+  {
+    let mut events = framer.feed(b"EPI");
+    assert_eq!(events.next(), Some(Ok(Event::End)));
+    assert_eq!(events.consumed(), 0);
+    assert_eq!(events.next(), None);
+    assert_eq!(events.consumed(), 3);
+  }
+  {
+    let mut late = framer.feed(b"--B\r\n");
+    assert_eq!(late.next(), None);
+    assert_eq!(late.consumed(), 5);
+  }
+  assert_eq!(framer.finish().next(), None);
+}
+
+// `finish()` never reads the scratch, so over one that has shrunk it answers as
+// it always does: `Unterminated` for a body cut short, and for a body that ends
+// on its close line's padding that line's `PartEnd`. The `End` owed behind that
+// `PartEnd` comes from a feed after `finish()`, which reads nothing and is not
+// refused.
+#[test]
+fn finish_and_a_feed_after_it_are_not_refused_over_a_shrunken_scratch() {
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 2, 0), 8).unwrap();
+  let mut fold = Fold::new();
+  assert_eq!(drain(&mut framer.feed(b"--B\r\n\r\nx"), &mut fold), 8);
+  assert_eq!(
+    framer.finish().next(),
+    Some(Err(MultipartError::Unterminated))
+  );
+
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(8, 2, 0), 8).unwrap();
+  let mut fold = Fold::new();
+  assert_eq!(
+    drain(&mut framer.feed(b"--B\r\n\r\nx\r\n--B--"), &mut fold),
+    15
+  );
+  assert_eq!(framer.finish().next(), Some(Ok(Event::PartEnd)));
+  {
+    let mut late = framer.feed(b"x");
+    assert_eq!(late.next(), Some(Ok(Event::End)));
+    assert_eq!(late.consumed(), 0);
+    assert_eq!(late.next(), None);
+    assert_eq!(late.consumed(), 0);
+  }
+  assert_eq!(framer.finish().next(), None);
 }
 
 // A scratch longer than `max_head` keeps `max_head` as the bound, whether it
