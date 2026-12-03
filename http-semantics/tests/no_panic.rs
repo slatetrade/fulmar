@@ -2255,8 +2255,8 @@ fn encoding_acceptability_is_panic_free() {
 // to be inferred from its absence:
 //
 // * **`Framer::new`, and the `[u8; 0]` instantiation of `feed` and `finish`
-//   that its framer runs.** The one shim below is the `S = &mut [u8]`
-//   instantiation. Each other `S` is a thin wrapper: its `feed` and `finish`
+//   that its framer runs.** The one shim below instantiates `S` as `&mut [u8]`.
+//   Each other `S` is a thin wrapper: its `feed` and `finish`
 //   call its `as_mut` once and hand the slice to the same event code, which is
 //   not generic, and `new` builds its state with the same constructor
 //   `with_scratch` calls. A second instantiation would prove only that wrapper,
@@ -2299,7 +2299,7 @@ no_panic_shim! {
   /// The built framer then goes through `black_box` itself before its first
   /// feed: see the section comment above for what that keeps compiled.
   ///
-  /// `S = &mut [u8]` is the one instantiation, and it covers every `S`,
+  /// The one instantiation is `S` as `&mut [u8]`, and it covers every `S`,
   /// because the event code a feed hands its slice to is not generic. It
   /// crosses no `&mut dyn`, which a shim cannot see through.
   ///

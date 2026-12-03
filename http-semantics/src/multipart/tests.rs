@@ -2523,6 +2523,24 @@ fn a_scratch_that_comes_back_shorter_is_a_terminal_error() {
   assert_eq!(events.next(), None);
 }
 
+// A CR at a head line's start that ends an input is kept out of the scratch,
+// and goes in once the next input's first byte says it is a head byte. A
+// scratch that came back with no room for it is refused there, not read past:
+// were that result ignored, the head would run on to `HeadTooLarge` instead.
+#[test]
+fn a_scratch_that_shrinks_under_a_held_cr_is_a_terminal_error() {
+  let mut framer = Framer::with_scratch(SEP, Fickle::new(9, 2, 6), 9).unwrap();
+  {
+    let mut events = framer.feed(b"--SEP\r\nA: 1\r\n\r");
+    assert_eq!(events.next(), None);
+    assert_eq!(events.consumed(), 14);
+  }
+  let mut events = framer.feed(b"X: 2\r\n\r\nz\r\n--SEP--\r\n");
+  assert_eq!(events.next(), Some(Err(MultipartError::ScratchShrank)));
+  assert_eq!(events.consumed(), 0);
+  assert_eq!(events.next(), None);
+}
+
 // The shorter slice is only refused where it is needed: a body whose heads
 // never run past an input's end needs no scratch at all.
 #[test]
