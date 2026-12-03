@@ -148,7 +148,7 @@ use websocket_proto::{
   h1_proto,
   handshake::{
     ExtraHeaders,
-    h1::{Accept, UpgradeOffer},
+    h1::{Accept, ServerHandshakeError, UpgradeOffer},
   },
   negotiation::Negotiated,
   time::Instant,
@@ -763,6 +763,48 @@ fn accept_step(request: &[u8], out: &mut [u8]) -> usize {
   }
 }
 
+/// One stale offer: a General pump reads `request` as A, A is answered, the
+/// pump reads `request` again as B, and `accept` is offered A's head. Answers
+/// whether `accept` refused it at its head check, before any gate.
+///
+/// NOT link-checked: see the section comment above.
+fn stale_accept_step(request: &[u8], out: &mut [u8]) -> bool {
+  const LENGTH_0: &[(&str, &[u8])] = &[("Content-Length", b"0")];
+  let mut general = h1_proto::Connection::<h1_proto::Server, h1_proto::General>::new();
+  let mut stale = None;
+  {
+    let mut items = general.handle(request);
+    while let Ok(Some(item)) = items.next() {
+      if let h1_proto::Item::Head { view, .. } = item {
+        stale = Some(view);
+      }
+    }
+  }
+  let mut answer = [0u8; 64];
+  let answered = general.send_response(
+    400,
+    b"Bad Request",
+    LENGTH_0,
+    h1_proto::BodyPlan::None,
+    &mut answer,
+  );
+  let consumed = {
+    let mut items = general.handle(request);
+    while let Ok(Some(_)) = items.next() {}
+    items.consumed()
+  };
+  let Some(Ok(offer)) = stale.map(|view| UpgradeOffer::from_head(&view)) else {
+    return false;
+  };
+  let leftover = request.get(consumed..).unwrap_or_default();
+  answered.is_ok()
+    && offer
+      .accept(general, &Accept::new(), &ExtraHeaders::new(), leftover, out)
+      .is_err_and(|refused| {
+        *refused.reason() == h1_proto::TunnelWithRefused::Step(ServerHandshakeError::HeadMismatch)
+      })
+}
+
 #[test]
 fn upgrade_offer_accept_runs_clean() {
   let mut out = [0u8; 512];
@@ -780,6 +822,12 @@ fn upgrade_offer_accept_runs_clean() {
     accept_step(black_box(CLOSING_REQUEST), black_box(&mut out[..])),
     0
   );
+  // A refusal ahead of the gates: the offer's head is a request the connection
+  // has already answered, not the one it holds.
+  assert!(stale_accept_step(
+    black_box(UPGRADE_REQUEST),
+    black_box(&mut out[..])
+  ));
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

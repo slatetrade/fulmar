@@ -154,12 +154,26 @@ pub enum ServerHandshakeError {
   #[error("head states no 100-continue expectation, which the connection owes")]
   ExpectationMismatch,
 
-  /// The head handed to [`classify`](ServerHandshake::classify) is not the head
-  /// the adopted connection read: [`HeadBinding::Mismatch`], which is either a
-  /// head the connection was not armed by — another connection's, or one it
-  /// read for an exchange it had already answered, however alike the bytes —
-  /// or a connection armed by RFC 9110 §9.3.6's CONNECT, which made no §7.8
-  /// upgrade offer for any head to be.
+  /// The head handed in is not the head of the request the connection is
+  /// holding, or that request is a CONNECT, which made no upgrade offer. Two
+  /// checks raise it.
+  ///
+  /// [`UpgradeOffer::accept`] asks first, before any gate of the transition:
+  /// [`Connection::head_is_current`] answers `false` for the offer's head. A
+  /// head the General connection read for an exchange it has since settled is
+  /// never current again, however alike the bytes, and no head is current
+  /// while the connection is between exchanges.
+  ///
+  /// [`classify`](ServerHandshake::classify) asks the adopted connection:
+  /// [`HeadBinding::Mismatch`], which is either a head the connection was not
+  /// armed by or a connection armed by RFC 9110 §9.3.6's CONNECT, which made no
+  /// §7.8 upgrade offer for any head to be. The heads the connection was not
+  /// armed by include another connection's, and one it read for an exchange it
+  /// had already answered; that second one is refused however alike the bytes.
+  ///
+  /// Neither check refuses every head another connection read: one read in an
+  /// exchange of the same number can pass, as [`Connection::head_is_current`]
+  /// states under its limit.
   ///
   /// Answering it would answer one request out of another's facts, against RFC
   /// 9110 §7.8's "A server MUST NOT switch to a protocol that was not indicated
@@ -167,7 +181,7 @@ pub enum ServerHandshakeError {
   /// pairing is refused instead. A connection this handshake did not adopt from
   /// a caller cannot produce it: [`handle`](ServerHandshake::handle) reads the
   /// head it validates.
-  #[error("this connection did not read this head, or its handshake is a CONNECT")]
+  #[error("head is not the current exchange's head, or the connection's handshake is a CONNECT")]
   HeadMismatch,
 
   /// The head handed to [`classify`](ServerHandshake::classify) or to
@@ -1489,8 +1503,10 @@ impl<'h> UpgradeOffer<'h> {
   /// `leftover`, then [`validate_accept`](PendingUpgrade::validate_accept) of
   /// `accept`, then [`encode_response`](ServerHandshake::encode_response) of
   /// `extras` into `out`. The switch commits only once the 101 is in `out`, so
-  /// a failure anywhere before that, from the transition's gates to the 101's
-  /// last byte, hands `connection` back as it was, still owing its answer.
+  /// a failure anywhere before that hands `connection` back as it was, owing
+  /// what it owed before the call. The earliest is the check that this offer's
+  /// head is `connection`'s current exchange's, which runs ahead of the
+  /// transition's gates, and the latest is the 101's last byte.
   ///
   /// `out` receives the `100 (Continue)` first when RFC 9110 §7.8 still owes
   /// one, because the request stated `Expect: 100-continue` and no 100 has been
@@ -1515,11 +1531,23 @@ impl<'h> UpgradeOffer<'h> {
   /// legal, and leaves only the 101 to write.
   ///
   /// The decision may come later than the request: keep an `OwnedHead` and
-  /// call [`from_head`](Self::from_head) on its view when ready. An offer
-  /// paired with the wrong connection, or with one that has since answered its
-  /// request and read another, is refused with
-  /// [`HeadMismatch`](ServerHandshakeError::HeadMismatch): the connection
-  /// compares the head with the one that armed it.
+  /// call [`from_head`](Self::from_head) on its view when ready. Before any
+  /// gate, `accept` asks `connection` whether the offer's head is its current
+  /// exchange's, through [`Connection::head_is_current`]. An offer whose
+  /// exchange the connection has SETTLED, with its request read whole and its
+  /// response sent whole, or with its response sent whole and the request's
+  /// body then refused by this end, is refused with
+  /// [`HeadMismatch`](ServerHandshakeError::HeadMismatch), whatever the
+  /// connection has read since, and nothing runs. An exchange answered whole
+  /// while its request body is still arriving, or whose response body is still
+  /// being written, is not settled: its head is still current, and the gates
+  /// answer for it, about the offer's own request (`REQUEST_INCOMPLETE`,
+  /// `ANSWER_BEGUN`).
+  ///
+  /// An offer made from another connection's head is refused the same way,
+  /// except under the limit [`Connection::head_is_current`] states. That limit
+  /// is wider than the byte-identical head
+  /// [`Connection::head_binding`] names.
   ///
   /// `leftover` is what the pump left unconsumed behind the request, in the
   /// caller's buffer: bytes the client sent after its handshake, which belong
@@ -1543,9 +1571,14 @@ impl<'h> UpgradeOffer<'h> {
   ///
   /// # Errors
   ///
-  /// [`AcceptRefused`], with `connection` back unchanged and one of two
-  /// reasons:
+  /// [`AcceptRefused`], with `connection` back unchanged and one of these
+  /// reasons, in the order they are checked:
   ///
+  /// - [`TunnelWithRefused::Step`] with
+  ///   [`HeadMismatch`](ServerHandshakeError::HeadMismatch) when the offer's
+  ///   head is not `connection`'s current exchange's. `accept` builds this
+  ///   `Step` itself, before the transition is tried, so it does not mean that
+  ///   a gate passed. Nothing ran and nothing was written.
   /// - [`TunnelWithRefused::Transition`] when a gate of the transition refuses,
   ///   naming the [`TransitionRefused`](h1_proto::TransitionRefused) that
   ///   [`into_tunnel`](Connection::into_tunnel) would have returned. Nothing
@@ -1553,8 +1586,6 @@ impl<'h> UpgradeOffer<'h> {
   ///   [`from_head`](Self::from_head) still meets one in the three shapes
   ///   listed there.
   /// - [`TunnelWithRefused::Step`] when the handshake refuses, with its error:
-  ///   [`HeadMismatch`](ServerHandshakeError::HeadMismatch) for an offer made
-  ///   from another request's head;
   ///   [`SubprotocolNotOffered`](ServerHandshakeError::SubprotocolNotOffered)
   ///   or [`ExtensionNotOffered`](ServerHandshakeError::ExtensionNotOffered)
   ///   for an `accept` the request's offers do not legalize;
@@ -1582,6 +1613,20 @@ impl<'h> UpgradeOffer<'h> {
     out: &mut [u8],
   ) -> Result<Upgraded<'l>, AcceptRefused> {
     let head = *self.request.head();
+    // Asked before any gate, so a stale offer of this connection's own is
+    // refused as what it is, and never by a gate describing the request the
+    // connection holds now. The connection comes back untouched, and nothing
+    // is written.
+    //
+    // `classify` repeats the binding on the tunnel. Inside `accept` that second
+    // check can no longer fail, and it costs one more pass over a head of at
+    // most 16 KiB. It stays because `classify` is a public entrance of its own.
+    if !connection.head_is_current(&head) {
+      return Err(AcceptRefused {
+        connection,
+        reason: TunnelWithRefused::Step(ServerHandshakeError::HeadMismatch),
+      });
+    }
     let switched = connection.into_tunnel_with(
       |tunnel| -> Result<(usize, Negotiated), ServerHandshakeError> {
         let mut handshake = ServerHandshake::adopt(tunnel);
@@ -1690,19 +1735,38 @@ impl core::fmt::Debug for Upgraded<'_> {
 /// WebSocket layer refuses arrived on an open connection that still owes its
 /// answer.
 ///
+/// A [`Transition`](TunnelWithRefused::Transition) refusal describes the
+/// request the connection is holding. That is the offer's own request whenever
+/// the offer was made from a head this connection handed out, because a stale
+/// offer of its own is refused with `HeadMismatch` before any gate runs. It is
+/// not the offer's request when the head came from another connection and
+/// passed that check under the limit [`Connection::head_is_current`] states.
+/// The case that matters: the other connection's exchange has the same number,
+/// and this connection's current request offered nothing. That pairing still
+/// reaches `NO_UPGRADE_OFFERED`, and the default below then answers a request
+/// the offer was not made from.
+///
 /// No error is mapped to a status here. The defaults:
 ///
 /// - RFC 6455 §4.2.1's 400, for a head `from_head` refuses and for a
 ///   [`Transition`](TunnelWithRefused::Transition) refusal the request itself
 ///   caused: `NO_UPGRADE_OFFERED`, `NOT_OPEN` after the request stated
 ///   `close`, and `READ_CLOSED`.
-/// - Not the client's error, for a [`Step`](TunnelWithRefused::Step) refusal,
-///   which comes from the caller's own `Accept`, extras, buffer or pairing,
-///   nor for `REQUEST_INCOMPLETE` and `ANSWER_BEGUN`, which say the call came
-///   before the request was read or after its answer had begun. Fix the call
-///   and retry, or answer 500, the class RFC 9110 §15.6 gives a server that
-///   knows it erred.
-/// - `NO_EXCHANGE` owes nothing: no request is in flight to answer.
+/// - Not the client's error, for a [`Step`](TunnelWithRefused::Step) refusal
+///   other than `HeadMismatch`, which comes from the caller's own `Accept`,
+///   extras or buffer, nor for `REQUEST_INCOMPLETE` and `ANSWER_BEGUN`, which
+///   say the call came before the request was read or after its answer had
+///   begun. Fix the call and retry, or answer 500, the class RFC 9110 §15.6
+///   gives a server that knows it erred.
+/// - Nothing, for [`HeadMismatch`](ServerHandshakeError::HeadMismatch). The
+///   offer was not made from the request the connection holds, so a response
+///   here would answer that request instead, and nothing is answered on the
+///   offer's behalf. The refusal is final for that offer on that connection:
+///   an exchange the connection has settled never becomes current again, so
+///   drop the offer and do not retry it. Whatever the connection owed before
+///   the call, it still owes, on its own terms. An open connection between
+///   exchanges owes nothing, and a failed one may still owe its one error
+///   response.
 /// - When [`transport()`](h1_proto::Connection::transport) reads
 ///   [`Ending`](h1_proto::Transport::Ending), the response states `close` in
 ///   its `Connection` field, as RFC 9112 §9.6 asks.
@@ -1726,13 +1790,24 @@ impl core::fmt::Debug for Upgraded<'_> {
 pub struct AcceptRefused {
   /// The General connection `accept` was handed, as it was handed.
   connection: Connection<Server, General>,
-  /// The transition's gate, or the handshake's error.
+  /// `accept`'s own head check, a gate of the transition, or the handshake's
+  /// error: the first of the three that refused.
   reason: TunnelWithRefused<ServerHandshakeError>,
 }
 
 impl AcceptRefused {
-  /// Why `accept` refused: a gate of the transition, which ran before
-  /// anything else, or the handshake's own error.
+  /// Why `accept` refused. It checks three things in this order, and the first
+  /// that refuses is the reason:
+  ///
+  /// 1. its own check that the offer's head is the connection's current
+  ///    exchange's, which answers [`Step`](TunnelWithRefused::Step) with
+  ///    [`HeadMismatch`](ServerHandshakeError::HeadMismatch);
+  /// 2. a gate of the transition, which answers
+  ///    [`Transition`](TunnelWithRefused::Transition);
+  /// 3. the handshake's own error, which answers `Step` with that error.
+  ///
+  /// `accept` builds the first `Step` itself, without trying the transition,
+  /// so `Step(HeadMismatch)` does not mean that a gate passed.
   pub const fn reason(&self) -> &TunnelWithRefused<ServerHandshakeError> {
     &self.reason
   }
@@ -5027,6 +5102,13 @@ Sec-WebSocket-Version: 8\r\n\
     /// asks the response to state.
     const CLOSING_400: &[(&str, &[u8])] = &[("Connection", b"close"), ("Content-Length", b"0")];
 
+    /// The fields of any other bodiless final response on a connection that
+    /// stays open.
+    const LENGTH_0: &[(&str, &[u8])] = &[("Content-Length", b"0")];
+
+    /// The 200 `send_response` writes with `LENGTH_0`.
+    const OK_200: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
     /// `UPGRADE` whose `Connection` list holds a member that is not a token. A
     /// list read finds `upgrade` in it, while the connection, which parses the
     /// list, reads no option from it and ends keep-alive.
@@ -5385,13 +5467,13 @@ Sec-WebSocket-Version: 13\r\n\
     /// was never offered, and reads the same items out of the request
     /// pipelined behind.
     ///
-    /// The rows: the four refusals inside the step (an answer naming a
-    /// subprotocol nobody offered, an `out` too small, extras the step refuses,
-    /// an offer from another request's head); the three shapes `from_head`
-    /// passes and the connection will not switch on; and a request not yet
-    /// complete, with its body still arriving and as a bodiless GET whose pump
-    /// stopped at its head. Where keep-alive is over the pipelined request is
-    /// not read; everywhere else it is served.
+    /// The rows: the three refusals inside the step (an answer naming a
+    /// subprotocol nobody offered, an `out` too small, extras the step refuses);
+    /// an offer from another request's head, refused before the transition is
+    /// tried; the three shapes `from_head` passes and the connection will not
+    /// switch on; and a request not yet complete, with its body still arriving
+    /// and as a bodiless GET whose pump stopped at its head. Where keep-alive is
+    /// over the pipelined request is not read; everywhere else it is served.
     #[test]
     fn a_refusal_returns_the_connection_unchanged() {
       let stream = |request: &[u8]| [request, NEXT].concat();
@@ -5855,6 +5937,135 @@ Sec-WebSocket-Version: 13\r\n\
         &stream[consumed..],
         &expected,
       );
+    }
+
+    /// A stale offer on an ordinary request. The connection read upgrade
+    /// request A, gave up on it and answered it with a 503, and read B, an
+    /// ordinary GET, whole. An offer kept from A's head is refused with
+    /// `HeadMismatch` before any gate, and not with the `NO_UPGRADE_OFFERED`
+    /// a gate would describe B with, whose default answer is a 400 that B, a
+    /// valid request, is not owed. Nothing is written, and the connection that
+    /// comes back answers B with a 200.
+    #[test]
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    fn a_stale_offer_on_an_ordinary_request_is_head_mismatch() {
+      let mut general = Connection::<Server, General>::new();
+      let kept = h1_proto::OwnedHead::from(pump_request(&mut general, UPGRADE, false).0);
+      let mut answer = [0u8; 128];
+      general
+        .send_response(
+          503,
+          b"Service Unavailable",
+          LENGTH_0,
+          BodyPlan::None,
+          &mut answer,
+        )
+        .expect("A is answered with an ordinary response");
+      let consumed = pump_request(&mut general, NEXT, false).1;
+      let mut out = [0u8; 1024];
+      let refused = UpgradeOffer::from_head(&kept.view())
+        .expect("A's head passes the pure check")
+        .accept(
+          general,
+          &Accept::new(),
+          &ExtraHeaders::new(),
+          &NEXT[consumed..],
+          &mut out,
+        )
+        .expect_err("an offer made from A's head, on the connection holding B");
+      let (mut back, reason) = refused.into_parts();
+      assert_eq!(
+        reason,
+        TunnelWithRefused::Step(ServerHandshakeError::HeadMismatch)
+      );
+      assert!(out.iter().all(|&byte| byte == 0), "nothing is written");
+
+      let mut ok = [0u8; 128];
+      let n = back
+        .send_response(200, b"OK", LENGTH_0, BodyPlan::None, &mut ok)
+        .expect("B is still owed its own answer");
+      assert_eq!(&ok[..n], OK_200);
+    }
+
+    /// A stale offer between exchanges. The connection answered A, and has
+    /// read nothing of B, which waits in the caller's buffer. An offer made
+    /// from A's head is refused with `HeadMismatch`, and not with the
+    /// `NO_EXCHANGE` a gate would describe the connection with. Nothing is
+    /// written, and the connection that comes back still reads B and answers
+    /// it.
+    #[test]
+    fn a_stale_offer_between_exchanges_is_head_mismatch() {
+      let stream = [UPGRADE, NEXT].concat();
+      let mut general = Connection::<Server, General>::new();
+      let (head_a, consumed) = pump_request(&mut general, &stream, false);
+      assert_eq!(consumed, UPGRADE.len(), "B waits behind A, unread");
+      let mut answer = [0u8; 128];
+      general
+        .send_response(
+          503,
+          b"Service Unavailable",
+          LENGTH_0,
+          BodyPlan::None,
+          &mut answer,
+        )
+        .expect("A is answered with an ordinary response");
+      let mut out = [0u8; 1024];
+      let refused = UpgradeOffer::from_head(&head_a)
+        .expect("A's head passes the pure check")
+        .accept(
+          general,
+          &Accept::new(),
+          &ExtraHeaders::new(),
+          &stream[consumed..],
+          &mut out,
+        )
+        .expect_err("A's exchange is settled, and nothing of B is read");
+      let (mut back, reason) = refused.into_parts();
+      assert_eq!(
+        reason,
+        TunnelWithRefused::Step(ServerHandshakeError::HeadMismatch)
+      );
+      assert!(out.iter().all(|&byte| byte == 0), "nothing is written");
+
+      let (_, read) = pump_request(&mut back, &stream[consumed..], false);
+      assert_eq!(read, NEXT.len(), "B is read whole");
+      let mut ok = [0u8; 128];
+      let n = back
+        .send_response(200, b"OK", LENGTH_0, BodyPlan::None, &mut ok)
+        .expect("B is answered");
+      assert_eq!(&ok[..n], OK_200);
+    }
+
+    /// A KNOWN LIMIT, and the executable witness of what `AcceptRefused`
+    /// documents for it: an offer made from another connection's first
+    /// request, an upgrade, on a connection whose own first request is
+    /// ordinary, is `Transition(NO_UPGRADE_OFFERED)`, not `HeadMismatch`.
+    ///
+    /// Both requests were read in exchange 1, and the ordinary one recorded no
+    /// offer, so no digest was taken to hold the head's bytes to. The head
+    /// passes `head_is_current` under the limit that method states, and the
+    /// gate then describes the request this connection holds. No switch
+    /// follows, and nothing is written.
+    #[test]
+    fn known_limit_another_connections_offer_on_an_ordinary_request_is_no_upgrade_offered() {
+      let mut general = Connection::<Server, General>::new();
+      let consumed = pump_request(&mut general, NEXT, false).1;
+      let mut out = [0u8; 1024];
+      let refused = UpgradeOffer::from_head(&head_of(UPGRADE))
+        .expect("another connection's upgrade request passes the pure check")
+        .accept(
+          general,
+          &Accept::new(),
+          &ExtraHeaders::new(),
+          &NEXT[consumed..],
+          &mut out,
+        )
+        .expect_err("the connection holds an ordinary request");
+      assert_eq!(
+        refused.into_parts().1,
+        TunnelWithRefused::Transition(TransitionRefused::NO_UPGRADE_OFFERED)
+      );
+      assert!(out.iter().all(|&byte| byte == 0), "nothing is written");
     }
 
     /// An offer made from one request's head, paired with a General connection
