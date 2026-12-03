@@ -627,18 +627,27 @@ fn matched_count_outranks_field_order() {
 
 // The three RFC 822 productions the MIME parameter walk is built on — `qtext`,
 // `ctext` and `quoted-pair` — driven through `mime_content_type` rather than
-// through a body part, because the body-part
-// reader refuses a CR or an LF in a header line BEFORE this walk sees one. Two
-// independent rules land on the same input there, and a test that only went
-// through the reader would pin whichever fired first and say nothing about the
-// other. `a_bare_line_break_octet_belongs_to_no_rfc_822_field` in `range::tests`
-// is the reader's half; this is the lexis's.
+// through a body part, because the body-part reader refuses a CR or an LF in a
+// header line BEFORE this walk sees one. Two independent rules land on the same
+// input there, and a test that only went through the reader would pin whichever
+// fired first and say nothing about the other.
+// `a_bare_line_break_octet_belongs_to_no_rfc_822_field` in `range::tests` is the
+// reader's half; this is the lexis's.
+//
+// One level down the same thing happens again, and gets the same answer.
+// `mime_content_type` refuses a value holding a CR or an LF before it walks, so
+// the rows that are ABOUT a line-break octet — the LF `qtext` and `ctext` do not
+// exclude, the CR and the LF behind a `quoted-pair`'s backslash, and the CR both
+// productions do exclude — would be pinned there by the function's own refusal
+// and not by the lexis. Those rows are driven through `MimeParams`, the walk
+// itself, in the last part of this test. The function's refusal is pinned by
+// `a_value_holding_a_line_break_is_refused_before_the_walk`.
 #[test]
 fn the_mime_lexis_is_rfc_822s_and_not_rfc_9110s() {
   // `qtext` takes exactly three characters out of `CHAR`, so every other
   // US-ASCII octet stands unescaped inside a `quoted-string` — DEL and the CTLs
   // included, which is where §5.6.4's `qdtext` and this part company.
-  for interior in [&b"a\x7fb"[..], b"a\x01b", b"a\x00b", b"a\nb", b"a\tb"] {
+  for interior in [&b"a\x7fb"[..], b"a\x01b", b"a\x00b", b"a\tb"] {
     let mut value = [0u8; 64];
     let value = write_value(&mut value, b"text/plain;charset=\"", interior, b"\"");
     let media = mime_content_type(value).expect("RFC 822 `qtext` admits every CHAR but three");
@@ -654,7 +663,7 @@ fn the_mime_lexis_is_rfc_822s_and_not_rfc_9110s() {
   // `quoted-pair` puts no set at all on the character behind the backslash,
   // where §5.6.4's names four. The escape is left in the interior, as the HTTP
   // walk leaves its own.
-  for interior in [&b"a\\\x7fb"[..], b"a\\\x01b", b"a\\\rb", b"a\\\"b"] {
+  for interior in [&b"a\\\x7fb"[..], b"a\\\x01b", b"a\\\"b"] {
     let mut value = [0u8; 64];
     let value = write_value(&mut value, b"text/plain;charset=\"", interior, b"\"");
     let media = mime_content_type(value).expect("`quoted-pair` is a backslash and any CHAR");
@@ -670,19 +679,10 @@ fn the_mime_lexis_is_rfc_822s_and_not_rfc_9110s() {
   // And the exclusions, each of which is a refusal this walk owes to one of the
   // three productions rather than to the reader above it.
   for (value, why) in [
-    // `qtext` excludes the CR by name.
-    (
-      &b"text/plain;charset=\"a\rb\""[..],
-      "a bare CR is no `qtext`",
-    ),
-    // `ctext` excludes it by name too, which a comment walk that only looks for
-    // the closing paren ignores.
-    (b"text/plain (a\rb)", "a bare CR is no `ctext`"),
-    (b"text/plain;charset=us-ascii (a\rb)", "the same, trailing"),
     // `CHAR` is US-ASCII 0-127, so `obs-text` is outside all three productions —
     // the one direction in which RFC 822 is the NARROWER grammar, since
     // §5.6.4's `qdtext` admits `%x80-FF`.
-    (b"text/plain;charset=\"a\x80b\"", "%x80 is no `CHAR`"),
+    (&b"text/plain;charset=\"a\x80b\""[..], "%x80 is no `CHAR`"),
     (b"text/plain (a\x80b)", "nor inside a comment"),
     (b"text/plain;charset=\"a\\\x80b\"", "nor behind a backslash"),
     // The string and the comment that never close.
@@ -692,6 +692,222 @@ fn the_mime_lexis_is_rfc_822s_and_not_rfc_9110s() {
   ] {
     assert!(mime_content_type(value).is_none(), "{why}: {value:?}");
   }
+
+  // The line-break octets, asked of the walk itself. Everything below is a
+  // parameter section as `mime_content_type` would hand it to `MimeParams`, and
+  // none of it can arrive that way through the function, which has refused the
+  // value by then.
+  //
+  // `qtext` excludes the CR and not the LF, and `quoted-pair` is a backslash and
+  // any `CHAR`, so the walk admits all three of these and hands the octet back
+  // inside the parameter's span. That is the whole reason the function refuses
+  // a line break before it walks, and it is why these rows pin a `Some` here
+  // while `a_value_holding_a_line_break_is_refused_before_the_walk` pins the
+  // refusal.
+  for interior in [&b"a\nb"[..], b"a\\\rb", b"a\\\nb"] {
+    let mut params = [0u8; 64];
+    let params = write_value(&mut params, b";charset=\"", interior, b"\"");
+    assert!(
+      matches!(
+        MimeParams::new(params).next(),
+        Some(Ok((b"charset", ParamValue::Quoted(got)))) if got == interior
+      ),
+      "{interior:?}"
+    );
+    assert_eq!(walked(params), Some(1), "{interior:?}");
+  }
+  // And `ctext` is no different: the LF is a `CHAR` it does not exclude, so a
+  // comment holding one is a comment, leading or trailing.
+  assert_eq!(walked(b" (a\nb)"), Some(0));
+  assert_eq!(walked(b";charset=us-ascii (a\nb)"), Some(1));
+
+  // The CR is the one of the two octets both productions DO exclude by name,
+  // which a comment walk that only looks for the closing paren ignores. These
+  // are the three refusals the function's own rule answers first.
+  for (params, why) in [
+    (&b";charset=\"a\rb\""[..], "a bare CR is no `qtext`"),
+    (b" (a\rb)", "a bare CR is no `ctext`"),
+    (b";charset=us-ascii (a\rb)", "the same, trailing"),
+  ] {
+    assert_eq!(walked(params), None, "{why}: {params:?}");
+  }
+  // The control that keeps those from reading as a walk that refuses everything:
+  // the same sections with a space where the CR stood.
+  assert_eq!(walked(b";charset=\"a b\""), Some(1));
+  assert_eq!(walked(b" (a b)"), Some(0));
+  assert_eq!(walked(b";charset=us-ascii (a b)"), Some(1));
+}
+
+/// How many parameters `MimeParams` reads out of `params` before it ends, or
+/// `None` at the first fault.
+///
+/// The walk alone, with no line-break rule in front of it: what
+/// `mime_content_type` hands to `MimeParams` once it has accepted a value.
+fn walked(params: &[u8]) -> Option<usize> {
+  MimeParams::new(params).try_fold(0usize, |read, param| param.ok().map(|_| read + 1))
+}
+
+// RFC 822's `field = field-name ":" [ field-body ] CRLF` admits a CR or an LF
+// inside a field body only as the CRLF of a fold, and the three productions the
+// MIME walk is built on do not say so between them: `qtext` and `ctext` exclude
+// the CR and not the LF, and `quoted-pair` admits both. `mime_content_type` is
+// public, so the rule is the function's own and not its caller's, and what this
+// pins is that it holds before the walk — which the rows in
+// `the_mime_lexis_is_rfc_822s_and_not_rfc_9110s` could not, since they sat on
+// the function's `Some`.
+//
+// The first four rows are the ones the walk ALONE admits, and they are what a
+// refusal left to the caller would let through.
+#[test]
+fn a_value_holding_a_line_break_is_refused_before_the_walk() {
+  for (value, why) in [
+    (
+      &b"text/plain; x=\"a\nb\""[..],
+      "an LF in `qtext`, which RFC 822 does not exclude",
+    ),
+    (
+      b"text/plain; x=\"a\\\rb\"",
+      "a CR behind a backslash, which `quoted-pair` admits",
+    ),
+    (
+      b"text/plain; x=\"a\\\nb\"",
+      "an LF behind a backslash, which `quoted-pair` admits",
+    ),
+    (
+      b"text/plain (a\nb)",
+      "an LF in `ctext`, which RFC 822 does not exclude",
+    ),
+    // And a bare CR, which the lexis would refuse on its own in these positions
+    // and which is still answered by the function's rule first.
+    (b"text/plain; x=\"a\rb\"", "a bare CR in `qtext`"),
+    (b"text/plain (a\rb)", "a bare CR in `ctext`"),
+    (b"text/plain; x=y\r", "a trailing CR"),
+    (b"\rtext/plain", "a leading CR"),
+    (b"text/pl\rain", "a CR inside a token"),
+    // The fold itself: a CRLF and the white space behind it, which is the one
+    // way RFC 822 lets a line break into a field body, and which this function
+    // cannot join into one borrowed span.
+    (b"text/plain;\r\n x=y", "a folded value"),
+  ] {
+    assert!(mime_content_type(value).is_none(), "{why}: {value:?}");
+  }
+
+  // Everywhere a CR or an LF can be put into a value that reads without it, and
+  // the answer is the same. The control is that each base value reads, so that a
+  // refusal here is the octet's and not the value's. The octet goes in at every
+  // offset, the two ends and the inside of a comment and a quoted-string
+  // included.
+  for base in [
+    &b"text/plain"[..],
+    b"text / plain (c)",
+    b"text/plain; charset=us-ascii (Plain text)",
+    b"text/plain;charset=\"a b\"; x=y",
+    b"text/plain;charset=\"a\\\"b\"",
+  ] {
+    assert!(mime_content_type(base).is_some(), "the control: {base:?}");
+    for at in 0..=base.len() {
+      for octet in *b"\r\n" {
+        let mut buf = [0u8; 96];
+        let value = write_value(&mut buf, &base[..at], &[octet], &base[at..]);
+        assert!(
+          mime_content_type(value).is_none(),
+          "{octet:#04x} at {at} of {base:?}"
+        );
+      }
+    }
+  }
+}
+
+// What the rule above is FOR. `encode_part_header` copies a quoted interior into
+// a body part's header block verbatim and checks only that it is US-ASCII, which
+// a CR and an LF both are, so a media type with a line break inside one span is a
+// header injection in the writer. The claim is about every value the function
+// returns, so the corpus is every octet at the positions a CR or an LF has any
+// route into a span — inside a `quoted-string`, behind its backslash, inside a
+// comment, inside a token, and at both ends — and the assertion is on the bytes
+// that come out of the writer rather than on the value that went in.
+//
+// `own` is how many CRLFs the writer puts into a header block of its own, read
+// off one with a plain type rather than written down, so the count follows the
+// writer and not this test.
+#[test]
+fn nothing_mime_content_type_returns_writes_a_line_break_into_a_part_header() {
+  use crate::range::{
+    ContentRange,
+    multipart::{PartEncoding, encode_part_header},
+  };
+
+  let range = ContentRange::bytes(0, 9, Some(10)).expect("a satisfiable byte range");
+  let mut out = [0u8; 256];
+  let plain = mime_content_type(b"text/plain").expect("a media type");
+  let n = encode_part_header(&range, Some(&plain), PartEncoding::Absent, b"B", &mut out)
+    .expect("a header block");
+  let own = crlf_pairs(&out[..n]).expect("the writer's own line ends are CRLFs");
+  assert!(own > 0, "the baseline has line ends of its own to count");
+
+  let mut returned = 0usize;
+  let mut written = 0usize;
+  let mut check = |value: &[u8]| {
+    let Some(media) = mime_content_type(value) else {
+      return;
+    };
+    returned += 1;
+    let mut out = [0u8; 256];
+    let Ok(n) = encode_part_header(&range, Some(&media), PartEncoding::Absent, b"B", &mut out)
+    else {
+      return;
+    };
+    written += 1;
+    assert_eq!(
+      crlf_pairs(&out[..n]),
+      Some(own),
+      "{value:?} wrote {:?}",
+      &out[..n]
+    );
+  };
+
+  // Each pair is what stands either side of the octet under test.
+  for (head, tail) in [
+    (&b"text/plain;x=\"a"[..], &b"b\""[..]),
+    (b"text/plain;x=\"a\\", b"b\""),
+    (b"text/plain (a", b"b)"),
+    (b"text/plain; x=a", b"b"),
+    (b"text/plain;x=\"", b"\""),
+    (b"te", b"xt/plain"),
+    (b"text/plain", b""),
+    (b"", b"text/plain"),
+  ] {
+    for octet in 0..=u8::MAX {
+      let mut buf = [0u8; 96];
+      check(write_value(&mut buf, head, &[octet], tail));
+    }
+    // And the two orders of a CR and an LF together, which is a fold.
+    for pair in [b"\r\n", b"\n\r"] {
+      let mut buf = [0u8; 96];
+      check(write_value(&mut buf, head, pair, tail));
+    }
+  }
+
+  // A corpus that returned nothing would pass for the wrong reason. The
+  // `quoted-string`, `quoted-pair` and comment shapes alone admit over a hundred
+  // octets each.
+  assert!(returned > 400, "{returned} values read");
+  assert!(written > 400, "{written} values written");
+}
+
+/// How many CRLF pairs `bytes` holds, or `None` when a CR or an LF stands
+/// anywhere that is not one.
+fn crlf_pairs(bytes: &[u8]) -> Option<usize> {
+  let mut pairs = 0usize;
+  let mut rest = bytes.iter().copied();
+  while let Some(byte) = rest.next() {
+    match byte {
+      b'\r' if rest.next() == Some(b'\n') => pairs += 1,
+      b'\r' | b'\n' => return None,
+      _ => {}
+    }
+  }
+  Some(pairs)
 }
 
 // The same octets in an HTTP field section, where §5.6.4 is the grammar in force

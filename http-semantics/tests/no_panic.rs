@@ -13,34 +13,34 @@
 //!
 //! Coverage: `parameterised_list`, `parse_qvalue`, `weight_for`,
 //! `parse_http_date`, `format_imf_fixdate`, `HttpDate::from_unix_seconds`,
-//! `EntityTag::parse`,
-//! `TagList::parse`, `RangesSpecifier::parse`, `RangesSpecifier::resolve`,
-//! `ContentRange::parse`, `ContentRange::encode`, `auth::auth_param`,
-//! `auth::token68_end`, `auth::credentials`, `auth::challenges`,
-//! `auth::auth_info`, `multipart::Framer` and
-//! `range::multipart::ByteRangesReader` are each link-checked via
-//! `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list walk, whose
-//! cursors run over borrowed field lines the caller supplies, whose member
-//! boundaries cross the §5.2 join, and whose `parameter` production is chosen
-//! per field (§5.6.6's or §10.1.4's) and driven here as an OPAQUE argument so
-//! that both arms are proved rather than one folded away; the §12.4.2 `qvalue`
-//! reader, whose position-scaled accumulation is this crate's only checked
-//! accumulation; the
-//! §12.5.1 weight selection, driven over the whole walk (the field's lines and
-//! the §5.2 join between them, the range iterator, each range's parameter walk
-//! and the candidate's, and the bounded per-instance match between the two);
-//! §5.6.7's two halves — the reader, three fixed-column walks over an input
-//! whose length it fixes itself plus the epoch conversion behind them, and the
-//! writer, whose one bounds check stands between a caller's buffer and
-//! twenty-nine bytes; the way into an `HttpDate` from a clock, a range check in
-//! front of a floor split and the calendar behind it; and §11's
-//! authentication leaves — the `auth-param`
-//! production with its `BWS`, the `token68` run behind it, and the three
-//! entry points that read one credential, a list of challenges, and a bare
-//! parameter list. Then RFC 2046 §5.1's multipart framer: both of its feeds,
-//! the carry and the scratch head, through the one instantiation its event
-//! code needs. And the `multipart/byteranges` reader built on that framer,
-//! whose parts come back by their offsets into the body.
+//! `EntityTag::parse`, `TagList::parse`, `RangesSpecifier::parse`,
+//! `RangesSpecifier::resolve`, `ContentRange::parse`, `ContentRange::encode`,
+//! `auth::auth_param`, `auth::token68_end`, `auth::credentials`,
+//! `auth::challenges`, `auth::auth_info`, `multipart::Framer`,
+//! `range::multipart::ByteRangesReader` and `media::mime_content_type` are each
+//! link-checked via `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list
+//! walk, whose cursors run over borrowed field lines the caller supplies, whose
+//! member boundaries cross the §5.2 join, and whose `parameter` production is
+//! chosen per field (§5.6.6's or §10.1.4's) and driven here as an OPAQUE
+//! argument so that both arms are proved rather than one folded away; the
+//! §12.4.2 `qvalue` reader, whose position-scaled accumulation is this crate's
+//! only checked accumulation; the §12.5.1 weight selection, driven over the
+//! whole walk (the field's lines and the §5.2 join between them, the range
+//! iterator, each range's parameter walk and the candidate's, and the bounded
+//! per-instance match between the two); §5.6.7's two halves — the reader, three
+//! fixed-column walks over an input whose length it fixes itself plus the epoch
+//! conversion behind them, and the writer, whose one bounds check stands
+//! between a caller's buffer and twenty-nine bytes; the way into an `HttpDate`
+//! from a clock, a range check in front of a floor split and the calendar
+//! behind it; and §11's authentication leaves — the `auth-param` production
+//! with its `BWS`, the `token68` run behind it, and the three entry points that
+//! read one credential, a list of challenges, and a bare parameter list. Then
+//! RFC 2046 §5.1's multipart framer: both of its feeds, the carry and the
+//! scratch head, through the one instantiation its event code needs. And the
+//! `multipart/byteranges` reader built on that framer, whose parts come back by
+//! their offsets into the body. And RFC 2045 §5.1's `Content-Type` reader, the
+//! function that reader and any other reader of a MIME body part share, over
+//! the line-break refusal in front of its walk and the RFC 822 lexis behind it.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -213,7 +213,7 @@ use http_semantics::{
   auth::{auth_info, challenges, credentials},
   date::{HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from},
   grammar::{ParamSyntax, ParamValue, parameterised_list},
-  media::{media_type, weight_for},
+  media::{media_type, mime_content_type, weight_for},
   multipart::{Event, Framer, MultipartError},
   negotiation::{
     Acceptability, Direction, VaryMember, accept_charset, accept_encoding, accept_language,
@@ -2548,6 +2548,90 @@ fn byte_ranges_reader_is_panic_free() {
     shim_byte_ranges_reader(black_box(b"a ".as_slice()), black_box(two_parts.as_slice())),
     0
   );
+}
+
+// ── RFC 2045 §5.1's `Content-Type`, as a MIME body part has it ────────────────
+//
+// WHAT THE SHIM DOES NOT DRIVE, said where the coverage is claimed rather than
+// left to be inferred: the parameters of the media type it gets back.
+// `MediaType::params` is one match over the two grammars a media type can be
+// spelled in, and its HTTP arm is the RFC 9110 §5.6.6 list walk that
+// `shim_parameterised_list` and `shim_weight_for` already own, each through an
+// adapter type of its own (the module doc's section on `fn` pointers says why).
+// That walk is reached from those two shims and from no third, so this one stops
+// at what `mime_content_type` walks itself: the line-break refusal,
+// `type "/" subtype`, and every parameter, which the function reads to the end
+// before it answers. That is the whole of RFC 2045's walk, and none of it goes
+// through the list walk.
+
+no_panic_shim! {
+  /// Shim over `media::mime_content_type` — the refusal of a CR or an LF in
+  /// front of the walk, then RFC 2045 §5.1's `type "/" subtype` and every
+  /// `parameter` behind it, under RFC 822's comments and `quoted-string`.
+  ///
+  /// The value arrives opaque, so both arms of every lexical test are compiled
+  /// for real and each of the function's refusals survives to the link. Returns
+  /// a digest of the answer, with `None` as zero, so nothing here is optimized
+  /// out as unused.
+  fn shim_mime_content_type(value: &[u8]) -> usize {
+    match mime_content_type(value) {
+      Some(media) => 1usize
+        .wrapping_add(media.ty().len())
+        .wrapping_add(media.subtype().len()),
+      None => 0,
+    }
+  }
+}
+
+#[test]
+fn mime_content_type_is_panic_free() {
+  // Each answer is `1 + type + subtype`, so what is asserted is that the value
+  // read, and as which two tokens: a comment between every pair of symbols, a
+  // parameter in each of the two value forms, a `quoted-pair` of a DQUOTE and of
+  // a backslash, a DEL inside a `quoted-string`, and a comment that nests and
+  // holds an escaped paren.
+  for (value, want) in [
+    (b"text/plain".as_slice(), 10),
+    (b"text / plain", 10),
+    (b"(a) text (b) / (c) plain (d)", 10),
+    (b"text/plain; charset=us-ascii (Plain text)", 10),
+    (b"text/plain; charset = us-ascii", 10),
+    (b"text/plain;charset=\"a \\\"b\\\\\"; x=y", 10),
+    (b"text/plain;charset=\"a\x7fb\"", 10),
+    (b"application/x-{foo}", 19),
+    (b"text/plain (a (nested) \\) comment)", 10),
+  ] {
+    assert_eq!(shim_mime_content_type(black_box(value)), want, "{value:?}");
+  }
+  // And every kind of refusal the function makes: the line breaks it answers
+  // before the walk, then a value that is no `content`, an `x-token` with no
+  // tail, a `;` with nothing behind it, a parameter with no `=` or no value, a
+  // byte outside RFC 822's `CHAR`, and a comment and a `quoted-string` that
+  // never close.
+  for value in [
+    b"".as_slice(),
+    b"text",
+    b"text/",
+    b"/plain",
+    b"text/plain; x=\"a\nb\"",
+    b"text/plain; x=\"a\\\rb\"",
+    b"text/plain; x=\"a\\\nb\"",
+    b"text/plain (a\nb)",
+    b"text/plain;\r\n x=y",
+    b"\rtext/plain",
+    b"x-/plain",
+    b"text/x-",
+    b"text/plain;",
+    b"text/plain; x",
+    b"text/plain; x=",
+    b"text/plain; x=\"a\x80b\"",
+    b"text/plain; x=\"a",
+    b"text/plain; x=\"a\\",
+    b"text/plain (a",
+    b"text/plain, text/html",
+  ] {
+    assert_eq!(shim_mime_content_type(black_box(value)), 0, "{value:?}");
+  }
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

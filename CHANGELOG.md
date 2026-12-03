@@ -1,5 +1,23 @@
 # UNRELEASED
 
+## `http-semantics` — `media::mime_content_type` is public, and total over its input
+
+`media::mime_content_type` reads a MIME body part's `Content-Type` in RFC 2045
+§5.1's grammar, and had one caller, `range::multipart`, which was where the rule
+that a value holds no CR and no LF was kept. A second reader of a part head, such
+as `formdata-proto`, would otherwise have had to know that rule too.
+
+### Changed
+
+- **`media::mime_content_type` is `pub`.** It answers `None` for a value that
+  holds a CR or an LF anywhere, before it walks the value, so every span of a
+  media type it returns is free of both octets whoever the caller is. RFC 822's
+  `qtext` and `ctext` exclude the CR by name and say nothing of the LF, and a
+  `quoted-pair` admits either. `range::multipart` still refuses such a line
+  itself, because RFC 822's rule covers every field of a block and not only this
+  one.
+- **The `no-panic` link proof** shims it.
+
 ## `http-semantics` — `multipart`, an incremental RFC 2046 framer, and `ByteRangesReader` rebuilt on it
 
 `ByteRangesReader::new(boundary, body)` took the whole body at once, so nothing

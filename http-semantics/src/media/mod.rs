@@ -9,13 +9,15 @@
 //! result is the caller's, and §12.1 says a user agent "cannot rely on
 //! proactive negotiation preferences being consistently honored".
 //!
-//! A third entry point, `mime_content_type`, is crate-internal and answers
-//! RFC 2045 §5.1's `content` for `range::multipart` — the one place in this
-//! crate that is inside a MIME body part. It lives HERE, and not there, because
-//! reading a media type is this module's work whichever grammar spells it, and
-//! because the two walks belong in one file for anyone comparing them. The
-//! dependency runs one way: `range::multipart` names this module, and nothing
-//! here names `range`.
+//! A third entry point, [`mime_content_type`], is public and answers
+//! RFC 2045 §5.1's `content` wherever a MIME body part's `Content-Type` is read:
+//! `range::multipart` is one such place, and any other reader of a body part's
+//! header block is another. It is total over its input: the one rule the walk
+//! leaves to the grammar above it — no CR and no LF inside a value — it holds
+//! itself. It lives HERE, and not under `range`, because reading a media type is
+//! this module's work whichever grammar spells it, and because the two walks
+//! belong in one file for anyone comparing them. The dependency runs one way:
+//! `range::multipart` names this module, and nothing here names `range`.
 //!
 //! # The MIME grammar and the HTTP grammar disagree, and here is where
 //!
@@ -479,9 +481,9 @@ pub fn media_type(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
 /// ```
 ///
 /// The field name and its colon belong to whoever split the header block: the
-/// `multipart` reader under `range`, which is this function's one caller. What
-/// stands here is the value behind that colon, on the one line RFC 2046 §5.1.1
-/// leaves it on.
+/// `multipart` reader under `range`, or any other reader of a MIME body part.
+/// What stands here is the value behind that colon, on the one line RFC 2046
+/// §5.1.1 leaves it on.
 ///
 /// # Which context this is, and why one parser cannot be both
 ///
@@ -506,7 +508,7 @@ pub fn media_type(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
 /// This module's own summary tabulates every place the two grammars part
 /// company. [`media_type`] stays exactly as strict as §8.3.1 makes it, because
 /// an HTTP field section is where that strictness is right; the difference lives
-/// in [`MimeParams`] and the lexical predicates below it.
+/// in `MimeParams` and the lexical predicates below it.
 ///
 /// # Every span is still borrowed
 ///
@@ -525,44 +527,59 @@ pub fn media_type(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
 /// `atom = [CFWS] 1*atext [CFWS]` puts the comment position outside the token
 /// and never inside it.
 ///
-/// # What the caller must have established
+/// # What this function refuses before it reads a byte
 ///
-/// **That `value` is the body of one RFC 822 `field`**, which is to say that it
-/// carries no bare CR and no bare LF. The three productions this walk is built
-/// on do not settle that between them: `qtext` and `ctext` exclude the CR by
-/// name, but the LF is a `CHAR` neither production mentions, so this walk admits
-/// `charset="a<LF>b"` and would hand the LF back inside a parameter's span. What
-/// forbids it is the grammar one level up —
+/// **A `value` that holds a CR or an LF anywhere is `None`, before the walk.**
+/// The value has to be the body of one RFC 822 `field`, which is to say that it
+/// carries no bare CR and no bare LF, and the three productions the walk is
+/// built on do not settle that between them: `qtext` and `ctext` exclude the CR
+/// by name, but the LF is a `CHAR` neither production mentions, and a
+/// `quoted-pair` admits any `CHAR` behind its backslash, a CR and an LF
+/// included. So the walk alone admits `charset="a<LF>b"` and would hand the LF
+/// back inside a parameter's span. What forbids it is the grammar one level up —
 /// `field = field-name ":" [ field-body ] CRLF`, whose
 /// `field-body = field-body-contents [CRLF LWSP-char field-body]` admits a
-/// line-break octet only as the CRLF of a fold — and the caller is where that
-/// grammar is: `range::multipart` splits a body part's header block at every
-/// CRLF, refuses the fold, and refuses any line with one of those two octets
-/// left inside it.
+/// line-break octet only as the CRLF of a fold — and this function holds that
+/// rule itself rather than leaving it to whoever split the header block.
 ///
-/// The rule has ONE entrance today. A second caller that skipped it would put a
-/// line break into a borrowed span, and
+/// That is what makes it total over its input. The answer is a media type whose
+/// every span is free of both octets, or `None`, whoever the caller is and
+/// whatever it has already checked: a caller that skipped the rule would
+/// otherwise put a line break into a borrowed span, and
 /// [`encode_part_header`](crate::range::multipart::encode_part_header) copies a
 /// quoted interior into a body part's header block verbatim, checking only that
 /// it is US-ASCII — which a CR and an LF both are.
 ///
+/// `range::multipart` still refuses a header line that holds either octet
+/// before it reads any field out of it, because RFC 822's rule covers every
+/// field of the block and not only this one; for its own `Content-Type` the two
+/// refusals are one answer reached twice.
+///
 /// # `None`, and only `None`
 ///
-/// Every fault this grammar has is one refusal to its one caller, so an error
-/// type here would be a distinction nothing reads: a value that is not §5.1's
+/// Every fault this grammar has is one refusal, so an error type here would be a
+/// distinction nothing reads: `range::multipart` reports every one of them as
+/// the same
+/// [`RangeError::MalformedMultipart`](crate::range::RangeError::MalformedMultipart),
+/// and a caller that keeps an unreadable value raw has nothing to tell its
+/// faults apart by either. The faults are a value that holds a CR or an LF, a
+/// value that is not §5.1's
 /// `content` — no `/`, an empty `type` or `subtype` (§5.1: "Note also that a
 /// subtype specification is MANDATORY -- it may not be omitted from a
 /// Content-Type header field.  As such, there are no default subtypes."), a byte
 /// outside §5.1's `token` where a token belongs, a `type` or a `subtype` in the
-/// `X-` namespace that is not an `x-token` ([`keeps_x_token`], which
-/// [`mime_type_and_subtype`] holds each half to), a `;` with no `parameter`
+/// `X-` namespace that is not an `x-token` (`keeps_x_token`, which
+/// `mime_type_and_subtype` holds each half to), a `;` with no `parameter`
 /// behind it, a parameter with no `=` or no value, a comment or a
 /// `quoted-string` the value ends inside of, or anything at all where only a `;`
-/// or the end of the value may be — every one of them reaches
-/// `range::multipart` as the same `None`, and that module turns it into the one
-/// [`RangeError::MalformedMultipart`](crate::range::RangeError::MalformedMultipart)
-/// its `# Errors` promises.
-pub(crate) fn mime_content_type(value: &[u8]) -> Option<MediaType<'_>> {
+/// or the end of the value may be.
+pub fn mime_content_type(value: &[u8]) -> Option<MediaType<'_>> {
+  // Before the walk, and before the value is cut into spans, so that no span
+  // this function can return has a line break inside it. See the section above
+  // for why the lexis below cannot be relied on to say so.
+  if value.iter().any(|byte| matches!(*byte, b'\r' | b'\n')) {
+    return None;
+  }
   let (ty, subtype, params) = mime_type_and_subtype(value)?;
   // Walked HERE, before the value exists, so that every parameter has been read
   // by the time a caller can ask for one. `MimeParams` is the only walk of this
