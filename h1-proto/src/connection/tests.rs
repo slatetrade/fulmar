@@ -11140,6 +11140,284 @@ Connection: Upgrade\r\nExpect: 100-continue\r\n\r\n";
     assert_eq!(edged.head_binding(&view_b), HeadBinding::Matches);
   }
 
+  /// Which head is current on a General server, row by row: a connection in
+  /// one state, a head, and the answer.
+  ///
+  /// The answer is about identity alone, and two pairs of rows pin where it
+  /// changes. A connection that failed with its exchange in flight still holds
+  /// that exchange, so the exchange's head stays current until the one error
+  /// response goes out; a lifecycle check would red the first row of that
+  /// pair. And an exchange answered whole while its request body is still
+  /// arriving is not settled until the body's last octet is read, which
+  /// settles it from the receive side rather than the send side.
+  #[test]
+  fn head_is_current_names_the_exchange_the_connection_holds() {
+    use crate::head::HeadView;
+
+    /// `UPGRADE` as a `POST` with three octets of content, fed head only, so
+    /// the body is still arriving.
+    const OFFER_WITH_CONTENT: &[u8] = b"POST /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n\
+Connection: Upgrade\r\nContent-Length: 3\r\n\r\n";
+    /// An `Upgrade` field without the `upgrade` connection option, which
+    /// records no offer.
+    const UPGRADE_WITHOUT_OPTION: &[u8] =
+      b"GET /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n\r\n";
+    /// `UPGRADE` as a `POST` with a chunked body, fed head only.
+    const CHUNKED_OFFER: &[u8] = b"POST /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n\
+Connection: Upgrade\r\nTransfer-Encoding: chunked\r\n\r\n";
+    /// A chunk-size line that is not `1*HEXDIG` (RFC 9112 §7.1), which fails
+    /// the connection mid-body.
+    const NOT_HEX: &[u8] = b"zz\r\n";
+    /// A request with five octets of content, fed head only, and the content.
+    const COUNTED: &[u8] = b"POST /a HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n";
+    const CONTENT: &[u8] = b"hello";
+
+    let fresh = Connection::<Server, General>::new();
+    let foreign = read_head(&mut Connection::<Server, General>::new(), UPGRADE);
+
+    let mut offered = Connection::<Server, General>::new();
+    let offered_head = read_head(&mut offered, UPGRADE);
+    let mut arriving = Connection::<Server, General>::new();
+    let arriving_head = read_head(&mut arriving, OFFER_WITH_CONTENT);
+    let mut ordinary = Connection::<Server, General>::new();
+    let ordinary_head = read_head(&mut ordinary, BODILESS);
+    let mut unoffered = Connection::<Server, General>::new();
+    let unoffered_head = read_head(&mut unoffered, UPGRADE_WITHOUT_OPTION);
+
+    // Request A, answered and settled: before B's head, after an ordinary B,
+    // and after a B that repeats A byte for byte.
+    let mut between = Connection::<Server, General>::new();
+    let a_between = read_head(&mut between, UPGRADE);
+    send_bodiless_response(&mut between);
+    let mut after_ordinary = Connection::<Server, General>::new();
+    let a_before_ordinary = read_head(&mut after_ordinary, UPGRADE);
+    send_bodiless_response(&mut after_ordinary);
+    read_head(&mut after_ordinary, BODILESS);
+    let mut after_repeat = Connection::<Server, General>::new();
+    let a_before_repeat = read_head(&mut after_repeat, UPGRADE);
+    send_bodiless_response(&mut after_repeat);
+    let b_repeat = read_head(&mut after_repeat, UPGRADE);
+
+    let unstamped = view(UPGRADE);
+    let other = read_head(&mut Connection::<Server, General>::new(), OTHER_UPGRADE);
+
+    // Failed with the exchange in flight, and then answered with the one error
+    // response a failed connection owes.
+    let mut failed = Connection::<Server, General>::new();
+    let failed_head = read_head(&mut failed, CHUNKED_OFFER);
+    assert!(
+      failed.handle(NOT_HEX).next().is_err(),
+      "not a chunk-size line"
+    );
+    let mut failed_answered = Connection::<Server, General>::new();
+    let failed_answered_head = read_head(&mut failed_answered, CHUNKED_OFFER);
+    assert!(
+      failed_answered.handle(NOT_HEX).next().is_err(),
+      "not a chunk-size line"
+    );
+    let mut out = [0u8; 64];
+    failed_answered
+      .send_error_response(400, b"", NO_FIELDS, &mut out)
+      .expect("the one answer a failed connection owes");
+
+    // Answered whole on the head alone, with the content still owed; and the
+    // same once the content's last octet is read.
+    let mut early = Connection::<Server, General>::new();
+    let early_head = read_head(&mut early, COUNTED);
+    send_bodiless_response(&mut early);
+    let mut late = Connection::<Server, General>::new();
+    let late_head = read_head(&mut late, COUNTED);
+    send_bodiless_response(&mut late);
+    drain(&mut late, CONTENT);
+
+    // The states the rows name, so that none passes on a state it does not.
+    let recorded = |c: &Connection<Server, General>| c.exchange.is_some_and(|e| e.upgrade_offered);
+    assert!(
+      recorded(&offered) && recorded(&arriving) && recorded(&failed),
+      "an offer is recorded"
+    );
+    assert!(
+      !recorded(&ordinary) && !recorded(&unoffered),
+      "no offer is recorded"
+    );
+    assert_eq!(failed.transport(), Transport::Failed);
+    assert!(
+      early.wants_read() && !early.is_awaiting_send(),
+      "answered, with the content still owed"
+    );
+    assert_eq!(a_before_repeat.block(), b_repeat.block(), "B repeats A");
+    assert_eq!(
+      (unstamped.block(), unstamped.exchange()),
+      (offered_head.block(), None),
+      "the current bytes, stamped by no connection"
+    );
+    assert_eq!(other.exchange(), offered_head.exchange(), "the same number");
+    assert_ne!(other.block(), offered_head.block(), "other bytes");
+
+    let rows: [(&str, &Connection<Server, General>, HeadView<'_>, bool); 15] = [
+      (
+        "a fresh connection that has read nothing, given a head another connection's pump stamped",
+        &fresh,
+        foreign,
+        false,
+      ),
+      (
+        "the current exchange's own head: upgrade offered, request read whole",
+        &offered,
+        offered_head,
+        true,
+      ),
+      (
+        "the same, after Item::Head only, with the body still arriving",
+        &arriving,
+        arriving_head,
+        true,
+      ),
+      (
+        "the current exchange's own head: an ordinary request",
+        &ordinary,
+        ordinary_head,
+        true,
+      ),
+      (
+        "the current exchange's own head: Upgrade without the upgrade option, no offer recorded",
+        &unoffered,
+        unoffered_head,
+        true,
+      ),
+      (
+        "A's head after A is answered and settled, before B's head",
+        &between,
+        a_between,
+        false,
+      ),
+      (
+        "A's head after an ordinary B is read",
+        &after_ordinary,
+        a_before_ordinary,
+        false,
+      ),
+      (
+        "A's head after B, byte-identical to A, is read",
+        &after_repeat,
+        a_before_repeat,
+        false,
+      ),
+      (
+        "B's own head in that last state",
+        &after_repeat,
+        b_repeat,
+        true,
+      ),
+      (
+        "a scanner-built (unstamped) view of the current exchange's bytes",
+        &offered,
+        unstamped,
+        false,
+      ),
+      (
+        "another connection's head, same number, different bytes, this exchange offered an upgrade",
+        &offered,
+        other,
+        false,
+      ),
+      (
+        "a connection failed with its exchange still in flight, given that exchange's own head",
+        &failed,
+        failed_head,
+        true,
+      ),
+      (
+        "the same connection after send_error_response",
+        &failed_answered,
+        failed_answered_head,
+        false,
+      ),
+      (
+        "the current exchange's own head, its response sent whole, its request body still arriving",
+        &early,
+        early_head,
+        true,
+      ),
+      (
+        "the same head once the last body octet is read",
+        &late,
+        late_head,
+        false,
+      ),
+    ];
+    for (row, connection, head, current) in rows {
+      assert_eq!(connection.head_is_current(&head), current, "{row}");
+    }
+  }
+
+  /// A KNOWN LIMIT, accepted: a head another connection read, byte-identical
+  /// and in an exchange of the same number, is current on this one, and binds
+  /// the tunnel this one turns into.
+  ///
+  /// X and Y each read the same upgrade request as their first exchange, and a
+  /// native `Tunnel` server reads it too, in the one exchange it numbers 1.
+  /// Exchange numbers are per connection and the digest is over the bytes, so
+  /// nothing Y keeps tells the three heads apart.
+  ///
+  /// Accepted, and why: the heads are the same bytes, and everything else an
+  /// answer depends on is Y's own state, so no protocol fact crosses
+  /// connections. What is left is the embedder's own bookkeeping, and no head
+  /// binding can police that. A connection identity added later is meant to
+  /// flip these answers, on purpose.
+  #[test]
+  fn known_limit_a_byte_identical_head_from_another_connection_in_the_same_numbered_exchange_binds()
+  {
+    let x_head = read_head(&mut Connection::<Server, General>::new(), UPGRADE);
+    let mut y = Connection::<Server, General>::new();
+    let y_head = read_head(&mut y, UPGRADE);
+    assert_eq!(x_head.exchange(), y_head.exchange(), "both first exchanges");
+    assert_eq!(x_head.block(), y_head.block(), "the same bytes");
+    assert!(y.head_is_current(&x_head), "X's head on Y");
+
+    let mut native = Connection::<Server, Tunnel>::new();
+    let Ok(ServerTunnelRequest::Upgrade {
+      head: native_head, ..
+    }) = native.handle_request(UPGRADE)
+    else {
+      panic!("a conforming upgrade")
+    };
+    assert!(
+      y.head_is_current(&native_head),
+      "a native tunnel's head on Y"
+    );
+
+    let tunnel = y
+      .into_tunnel()
+      .expect("Y read its own request whole, and it offered a switch");
+    assert_eq!(tunnel.head_binding(&x_head), HeadBinding::Matches);
+  }
+
+  /// A KNOWN LIMIT, accepted: where the current exchange recorded no upgrade
+  /// offer, a head another connection read in an exchange of the same number
+  /// is current, whatever its bytes.
+  ///
+  /// X reads an upgrade request as its first exchange, and Y an ordinary
+  /// request as its own. The exchange numbers match, and there is no second
+  /// comparison: Y's exchange recorded no offer, so no digest was taken to
+  /// hold X's bytes to.
+  ///
+  /// Accepted, and why: no switch can follow from the answer. The transition
+  /// gates Y's own exchange, which offered nothing. A connection identity
+  /// added later is meant to flip this answer, on purpose.
+  #[test]
+  fn known_limit_a_head_from_another_connection_is_current_where_no_offer_was_recorded() {
+    let x_head = read_head(&mut Connection::<Server, General>::new(), UPGRADE);
+    let mut y = Connection::<Server, General>::new();
+    let y_head = read_head(&mut y, BODILESS);
+    assert_eq!(x_head.exchange(), y_head.exchange(), "both first exchanges");
+    assert_ne!(x_head.block(), y_head.block(), "different bytes");
+    assert!(y.head_is_current(&x_head), "X's head on Y");
+
+    let (_, why) = y.into_tunnel().expect_err("Y's request offered nothing");
+    assert_eq!(why, TransitionRefused::NO_UPGRADE_OFFERED);
+  }
+
   // RFC 9110 §15.2 makes a 1xx not the answer, so an interim already sent leaves
   // the exchange being answered rather than answered: the edge still switches,
   // and the ordering MUST §7.8 states is discharged rather than carried.

@@ -23,9 +23,12 @@
 //! `OwnedHead::view`, together with the field walk a `header` lookup runs over
 //! the view it rebuilds. And so is `Connection<Server, General>::into_tunnel_with`,
 //! with a trivial step: the server mode edge's gates, run from a borrow, the
-//! commit, and the hand-back on either refusal. The connection it is handed has
-//! read its request outside the shim, because reading one is the receive FSM,
-//! which is a smoke below.
+//! commit, and the hand-back on either refusal. So is
+//! `Connection<Server, General>::head_is_current`: the comparison of a head's
+//! exchange with the current one and, behind a recorded upgrade offer, the
+//! digest of its block. The connections both are handed have read their
+//! requests outside the shims, because reading one is the receive FSM, which
+//! is a smoke below.
 //!
 //! And so is `send_body_framing`, through two shims, one for each role that
 //! compiles it. `shim_send_body_framing_server` covers the body gate, the three
@@ -394,6 +397,76 @@ fn into_tunnel_with_is_panic_free() {
   );
   let idle = h1_proto::Connection::<h1_proto::Server, h1_proto::General>::new();
   assert_eq!(shim_into_tunnel_with(black_box(idle), black_box(true)), 1);
+}
+
+no_panic_shim! {
+  /// Shim over `Connection<Server, General>::head_is_current`: the comparison
+  /// of the head's exchange with the current one and, behind a recorded
+  /// upgrade offer, the digest of the head's block against the one the
+  /// connection kept.
+  fn shim_head_is_current(
+    connection: &h1_proto::Connection<h1_proto::Server, h1_proto::General>,
+    head: &h1_proto::HeadView<'_>,
+  ) -> bool {
+    connection.head_is_current(head)
+  }
+}
+
+/// A server connection that has read `request` whole, and the head its pump
+/// handed out. Built outside the shim, for the reason `server_after` gives.
+fn server_and_head(
+  request: &[u8],
+) -> (
+  h1_proto::Connection<h1_proto::Server, h1_proto::General>,
+  h1_proto::HeadView<'_>,
+) {
+  let mut connection = h1_proto::Connection::<h1_proto::Server, h1_proto::General>::new();
+  let mut head = None;
+  {
+    let mut items = connection.handle(request);
+    while let Some(item) = items.next().expect("a well-formed request") {
+      if let h1_proto::Item::Head { view, .. } = item {
+        head = Some(view);
+      }
+    }
+  }
+  (connection, head.expect("a request head"))
+}
+
+#[test]
+fn head_is_current_is_panic_free() {
+  const UPGRADE: &[u8] =
+    b"GET /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+  const NO_OFFER: &[u8] = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  const LENGTH_0: &[(&str, &[u8])] = &[("Content-Length", b"0")];
+  // The current exchange recorded an upgrade offer, so its own head is held to
+  // the digest, and passes.
+  let (offered, offered_head) = server_and_head(UPGRADE);
+  assert!(shim_head_is_current(
+    black_box(&offered),
+    black_box(&offered_head)
+  ));
+  // An ordinary request recorded none, so no digest is read.
+  let (ordinary, ordinary_head) = server_and_head(NO_OFFER);
+  assert!(shim_head_is_current(
+    black_box(&ordinary),
+    black_box(&ordinary_head)
+  ));
+  // A stale head: its exchange was answered and settled, and the connection
+  // has read the next request, byte for byte the same.
+  let (mut answered, stale) = server_and_head(UPGRADE);
+  let mut out = [0u8; 64];
+  answered
+    .send_response(200, b"OK", LENGTH_0, BodyPlan::None, &mut out)
+    .expect("a bodiless final response");
+  {
+    let mut items = answered.handle(UPGRADE);
+    while items.next().expect("a well-formed request").is_some() {}
+  }
+  assert!(!shim_head_is_current(
+    black_box(&answered),
+    black_box(&stale)
+  ));
 }
 
 // ── the zero-copy body framing ────────────────────────────────────────────────

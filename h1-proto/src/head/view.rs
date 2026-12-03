@@ -47,8 +47,10 @@ const _: () = assert!(core::mem::size_of::<HeadView<'static>>() <= 128);
 /// A view that a connection hands out as an exchange's head also records which
 /// exchange read it. There is no public accessor for that: it is what lets
 /// [`Connection::head_binding`](crate::Connection::head_binding) tell the head
-/// that armed a connection from a byte-identical one that the same connection
-/// read for another exchange.
+/// that armed a tunnel, and
+/// [`Connection::head_is_current`](crate::Connection::head_is_current) tell the
+/// head a General connection is holding now, from a byte-identical one that the
+/// same connection read for another exchange.
 #[derive(Debug, Copy, Clone)]
 pub struct HeadView<'a> {
   /// The complete head block: start line, field lines, and the empty line that
@@ -71,9 +73,10 @@ pub struct HeadView<'a> {
   /// produced.
   ///
   /// Half of the identity that
-  /// [`Connection::head_binding`](crate::Connection::head_binding) checks, the
-  /// digest of the block being the other half. The bytes say what the request
-  /// was, and this says which exchange read it.
+  /// [`Connection::head_binding`](crate::Connection::head_binding) and
+  /// [`Connection::head_is_current`](crate::Connection::head_is_current) check,
+  /// the digest of the block being the other half. The bytes say what the
+  /// request was, and this says which exchange read it.
   exchange: Option<ExchangeId>,
 }
 
@@ -290,11 +293,14 @@ cfg_heap! {
   /// the key fields, whose spans are offsets within the block — travels beside
   /// it unchanged, as does the exchange the source view was read in. So every
   /// accessor of the rebuilt view answers what the source view answered, and
-  /// [`Connection::head_binding`](crate::Connection::head_binding), which
-  /// compares that exchange and digests the block's bytes, answers for it what
-  /// it answers for the borrowed head: [`Matches`](crate::HeadBinding::Matches)
-  /// only for the head that armed the connection, however long the copy was
-  /// kept.
+  /// [`Connection::head_binding`](crate::Connection::head_binding) and
+  /// [`Connection::head_is_current`](crate::Connection::head_is_current), which
+  /// compare that exchange and digest the block's bytes as each documents,
+  /// answer for it what they answer for the borrowed head, however long the copy
+  /// was kept: [`Matches`](crate::HeadBinding::Matches) for the head that armed
+  /// the connection. Both answer within the limit they document, so a head that
+  /// another connection read in an exchange of the same number can be answered
+  /// the same way.
   ///
   /// The only way in is a [`HeadView`], so the block is always one the scanner
   /// accepted. There is no way out: no `AsRef<[u8]>`, no `as_bytes`, no
@@ -332,9 +338,10 @@ cfg_heap! {
     /// The exchange the source view was read in, as it recorded it.
     ///
     /// Copied rather than dropped because it is half of what
-    /// [`Connection::head_binding`](crate::Connection::head_binding) binds: a
-    /// copy without it would bind nothing, not even on the connection that
-    /// read the source.
+    /// [`Connection::head_binding`](crate::Connection::head_binding) binds and
+    /// [`Connection::head_is_current`](crate::Connection::head_is_current)
+    /// compares: a copy without it would bind nothing, not even on the
+    /// connection that read the source.
     exchange: Option<ExchangeId>,
   }
 

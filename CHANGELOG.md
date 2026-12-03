@@ -99,6 +99,55 @@ counting without its copy either.
   the core to count octets it never saw. Nothing precludes it, and it cannot apply
   to multipart, whose every byte has to be scanned for the delimiter.
 
+## `h1-proto` — a head is stamped with the exchange that read it, and `head_is_current`
+
+A head a General connection hands out carries the bytes of one request, and two
+requests can be byte-identical: an exchange the connection has answered, and the
+one it re-armed on after it. `head_binding` compared the head's digest and
+nothing else, so an offer made from the first request bound to the second, and
+the answer for one request went out against the facts of the other.
+
+### Added
+
+- **`HeadView` and `OwnedHead` record the exchange that read them.** The view of
+  an `Item::Head`, and of a `ServerTunnelRequest`, carries that exchange's
+  `ExchangeId`, and an `OwnedHead` copies it. Every other view names none: a
+  101's, a tunnel client's, and one the scanner alone produced. There is no public
+  accessor, because it is half of two checks and nothing else.
+- **`Connection::<Server, General>::head_is_current(&head)`**, on every tier:
+  whether `head` is the head of the exchange the connection holds now, the request
+  it is reading or answering. It is true when the head names the current exchange
+  and, when that request recorded an RFC 9110 §7.8 upgrade offer, the head's block
+  digests to the digest kept for it. Without an offer no digest was taken, and the
+  exchange alone decides. It is a pure read about identity alone: whether a switch
+  is possible is the gates of `into_tunnel`. An exchange stops being current when
+  the connection settles it, with its request read whole and its response sent, so
+  its head is not current afterwards, byte-identical successors included.
+- **The `no-panic` link proof** shims `head_is_current`.
+
+### Changed
+
+- **`Connection::<Server, Tunnel>::head_binding` compares the exchange and the
+  digest.** The handshake carries the id of the exchange that armed it across the
+  transition, which resets the connection's own counter. A head no connection
+  read as an exchange's binds nothing, and a connection that answered request A
+  and re-armed on request B is bound to B's head alone, even when B repeats A byte
+  for byte. The answer is `Mismatch` for any head of a CONNECT-armed connection,
+  as before. The exchange is compared exactly and the digest is a caller-error
+  check, not a security boundary.
+
+### The known limit
+
+Neither check tells a head from a byte-identical head that ANOTHER connection read
+in an exchange of the same number, because every connection numbers its first
+exchange 1. A native `Tunnel` server reads its one request in exchange 1, so a head
+it handed out binds the tunnel that a `General` connection becomes when its first
+exchange read the same bytes, and the reverse. Where the current request recorded
+no offer, no digest is compared at all, and any head naming that exchange's number
+is current, though no switch can follow, because `into_tunnel` refuses that
+exchange with `NO_UPGRADE_OFFERED`. The tests whose names begin `known_limit`
+pin each of these.
+
 ## `websocket-proto` — `UpgradeOffer`, a one-call upgrade that stays reversible until the 101 is written
 
 A server that answers ordinary HTTP and WebSocket upgrades on one port reads the

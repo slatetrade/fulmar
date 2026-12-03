@@ -851,12 +851,12 @@ impl Connection<Client, General> {
       upgrade_offered: offering,
       // A dead value, and the line above is NOT what makes it a safe one: a
       // permitted offer records `true` there beside this zero. What makes it
-      // safe is the ROLE. The only reader of `Exchange::head_digest` is
-      // `offered_switch`, on `impl Connection<Server, General>`, and the role is
-      // a type parameter — so no exchange a CLIENT built can reach it. A
-      // client-side reader added later is a change to that rule and has to hash
-      // the head here rather than inherit this zero. See `Exchange::head_digest`
-      // for why the field has no absent spelling.
+      // safe is the ROLE. The only readers of `Exchange::head_digest` are
+      // `offered_switch` and `head_is_current`, both on `impl Connection<Server,
+      // General>`, and the role is a type parameter — so no exchange a CLIENT
+      // built can reach either. A client-side reader added later is a change to
+      // that rule and has to hash the head here rather than inherit this zero.
+      // See `Exchange::head_digest` for why the field has no absent spelling.
       head_digest: 0,
       // The RESPONSE this request will draw has not been read, let alone
       // refused. Set by `connection::refuse` and never cleared.

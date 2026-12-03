@@ -128,7 +128,8 @@ pub(crate) const CONNECT: &str = "CONNECT";
 ///
 /// WHAT IT IS FOR, stated sharply, because the guarantee runs in one direction
 /// only. It answers the content half of "did this head arm this connection",
-/// so that [`Connection::head_binding`] can refuse a head the caller took from
+/// so that [`Connection::head_binding`], and [`Connection::head_is_current`]
+/// behind a recorded upgrade offer, can refuse a head the caller took from
 /// another connection. The exchange the head was read in is the other half, and
 /// it is exact for the heads one connection hands out in turn, byte-identical
 /// ones included. Against the mistake this half is for — an application holding
@@ -803,9 +804,10 @@ pub(crate) struct Exchange {
   /// than reporting anything about the exchange, which it leaves outstanding.
   ///
   /// The head of an [`Item::Head`] records it too, and so does the handshake a
-  /// server's [`into_tunnel`](Connection::into_tunnel) arms: the pair is what
-  /// [`head_binding`](Connection::head_binding) compares, beside
-  /// [`head_digest`](Self::head_digest).
+  /// server's [`into_tunnel`](Connection::into_tunnel) arms. The head's copy is
+  /// what [`head_is_current`](Connection::head_is_current) compares with this
+  /// one, and what [`head_binding`](Connection::head_binding) compares with the
+  /// handshake's, each beside [`head_digest`](Self::head_digest).
   pub(crate) id: ExchangeId,
   /// The request used HEAD, so item 1 makes its response bodiless "regardless of
   /// the header fields present in the message".
@@ -863,16 +865,18 @@ pub(crate) struct Exchange {
   /// of them:
   ///
   /// - **A server's exchange** (`inbound`) hashes exactly when
-  ///   [`upgrade_offered`](Self::upgrade_offered) is recorded, and
-  ///   `offered_switch` reads it exactly behind that same fact. Here the fact
-  ///   beside it IS the validity.
+  ///   [`upgrade_offered`](Self::upgrade_offered) is recorded, and both of its
+  ///   readers read it exactly behind that same fact: `offered_switch`, which
+  ///   carries it into the handshake, and
+  ///   [`head_is_current`](Connection::head_is_current), which compares it with
+  ///   a caller's head. Here the fact beside it IS the validity.
   /// - **A client's exchange** (`outbound::open_request`) never hashes, offer or
   ///   no offer: a permitted §7.8 offer records `upgrade_offered: true` beside a
   ///   dead zero, so the rule above does not hold on this side. What holds
-  ///   instead is the ROLE — the sole reader is on `impl Connection<Server,
+  ///   instead is the ROLE — both readers are on `impl Connection<Server,
   ///   General>` and `Ro` is a type parameter, so an exchange a client built
-  ///   cannot reach it. A client-side reader is therefore a change to this rule
-  ///   and must hash the head where the exchange is built.
+  ///   cannot reach either. A client-side reader is therefore a change to this
+  ///   rule and must hash the head where the exchange is built.
   /// - **Past the transition**, a live non-CONNECT handshake, which is the guard
   ///   `Handshake::head_digest` states for itself.
   ///

@@ -1483,6 +1483,14 @@ impl Connection<Server, Tunnel> {
   /// Nor does it defend against a head from a DIFFERENT connection that happens
   /// to be byte-identical and read in an exchange of the same number — that
   /// case answers a request with facts identical to its own.
+  ///
+  /// The native path is one such case. A [`Tunnel`] server reads its one request
+  /// in exchange 1, the number a [`General`] connection gives its first
+  /// exchange. So a head that a native tunnel handed out binds the tunnel that a
+  /// General connection becomes when its first exchange read the same bytes, and
+  /// the reverse holds too. A [`General`] connection asks the same question of
+  /// its own current exchange through
+  /// [`head_is_current`](Connection::head_is_current), under the same limit.
   pub fn head_binding(&self, head: &HeadView<'_>) -> HeadBinding {
     // A FAILED connection is excluded on the terms `live_phase` sets and
     // `owes_continue` restates, and on the same belt-and-braces footing: its one
@@ -1781,7 +1789,7 @@ impl Connection<Server, Tunnel> {
 /// Not `#[non_exhaustive]`, unlike [`ClientTunnelOutcome`]: the call has
 /// exactly two places to fail, so a caller matches both arms with no wildcard. A
 /// third would be a change to what the call does, not to what it reports.
-#[derive(Debug)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum TunnelWithRefused<E> {
   /// One of the gates [`into_tunnel`](Connection::into_tunnel) applies refused
   /// the transition — the same gate, named by the same [`TransitionRefused`],
@@ -1976,6 +1984,76 @@ impl Connection<Server, General> {
       Ok(value) => Ok(value),
       Err(error) => Err((self, TunnelWithRefused::Step(error))),
     }
+  }
+
+  /// Whether `head` is the head of the exchange this connection is holding:
+  /// the request it is reading or answering now.
+  ///
+  /// A head a connection hands out as an exchange's head carries that
+  /// exchange's number, and an `OwnedHead` copied from it keeps the number.
+  /// This compares that number with the current exchange's and, when the
+  /// current request recorded an RFC 9110 §7.8 upgrade offer, compares the
+  /// head's block with that request's by the digest the connection kept of it.
+  /// A view no connection handed out as an exchange's head names no exchange
+  /// and is never current. Through this crate's API those are the 101 head in
+  /// [`Item::Switched`](crate::Item::Switched) and the heads a [`Tunnel`]
+  /// client's [`handle_response`](Connection::handle_response) hands back.
+  ///
+  /// An exchange stops being current when this connection settles it: with its
+  /// request read whole and its response sent, or with its response sent whole
+  /// and this end then refusing the request's body, which ends the reading of
+  /// it. Its head is not current afterwards, whatever the connection reads
+  /// next, byte-identical heads included: the next request is read in an
+  /// exchange of its own.
+  ///
+  /// A pure read, about identity alone. It answers which exchange's head this
+  /// is, not whether a switch is possible: the gates of
+  /// [`into_tunnel`](Self::into_tunnel) answer that. A connection that failed
+  /// with an exchange in flight still holds that exchange, and its head is
+  /// current; writing the one error response ends the exchange.
+  ///
+  /// The block is compared by digest, so that half of the answer is
+  /// probabilistic, and the whole is a caller-error check, not a security
+  /// boundary. [`head_binding`](Connection::head_binding), which compares the
+  /// same two facts on the tunnel, states what that does and does not claim.
+  ///
+  /// # The known limit
+  ///
+  /// This tells apart the heads ONE connection hands out, in turn. It does not
+  /// always tell this connection's head from another connection's, and a later
+  /// connection identity may answer `false` for all of what follows:
+  ///
+  /// - Exchange numbers are per connection, and every connection numbers its
+  ///   first exchange 1. So a head that another connection handed out, for an
+  ///   exchange of the same number, passes the first comparison.
+  /// - When this connection's current exchange recorded an upgrade offer, the
+  ///   digest is the second comparison. Only a byte-identical head passes it,
+  ///   or a head whose digest collides, which
+  ///   [`head_binding`](Connection::head_binding) describes.
+  /// - When it recorded none, there is no second comparison, because no digest
+  ///   was taken. Any head naming that exchange's number is then current,
+  ///   whatever its bytes. No switch can follow from that answer:
+  ///   [`into_tunnel`](Self::into_tunnel) refuses that exchange with
+  ///   [`NO_UPGRADE_OFFERED`](TransitionRefused::NO_UPGRADE_OFFERED).
+  ///
+  /// Another connection includes a native [`Tunnel`] server, which reads its
+  /// one request in exchange 1, and a [`General`] client, whose response heads
+  /// carry its own exchange numbers.
+  #[must_use]
+  pub fn head_is_current(&self, head: &HeadView<'_>) -> bool {
+    let Some(exchange) = self.exchange else {
+      return false;
+    };
+    // The exchange first: it is exact and costs one comparison, where the
+    // digest is a pass over the block.
+    //
+    // The digest only behind the offer, because only an offer took one:
+    // `inbound` hashes the head exactly when it records the offer, and every
+    // other server exchange holds a dead zero. Comparing that zero would call
+    // the current exchange's own head not current whenever no offer was read
+    // in it, such as an `Upgrade` field beside no `upgrade` connection option.
+    head.exchange() == Some(exchange.id)
+      && (!exchange.upgrade_offered || head_digest(head.block()) == exchange.head_digest)
   }
 
   /// The four gates that are about the REQUEST this server is holding, and the
