@@ -24,6 +24,15 @@ use crate::{FormDataError, Limits, MAX_BOUNDARY, read_boundary};
 ///   [`Limits::max_part_head_bytes`] bytes. It is an owned `[u8; N]` on every
 ///   tier, a `Box<[u8]>` or a `Vec<u8>` on the heap tiers, or a borrowed
 ///   `&mut [u8]`, and [`into_scratch`](FormData::into_scratch) gives it back.
+///
+/// # The origin's parser, not a filter's
+///
+/// `FormData` is written to be the parser of the origin that acts on a form,
+/// not a filter in front of another parser. Readers of `multipart/form-data`
+/// disagree about some bodies, and
+/// [`DispositionValue`](crate::DispositionValue) lists the differences known
+/// to remain. A filter that read a body as this reader does could pass one
+/// that the parser behind it reads otherwise.
 #[derive(Debug, Clone)]
 pub struct FormData<S = [u8; 0]> {
   /// The multipart framer, which owns the scratch and bounds each part head

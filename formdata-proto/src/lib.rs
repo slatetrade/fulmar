@@ -23,10 +23,10 @@
 
 // Aliased so heap-gated items can name heap types via `std::` on the `std`,
 // `no_std + alloc`, and `no-atomic` (a no-`std` heap) tiers, the spelling
-// `http-semantics` and `h1-proto` use for the same reason. A build whose items
-// name nothing through the alias must still pass `-Dwarnings`, so the
-// unused-crate lint is allowed on it.
-#[allow(unused_extern_crates)]
+// `http-semantics` and `h1-proto` use for the same reason. The `Cow` that
+// `DispositionValue::to_decoded` returns is the consumer, and `cfg_heap!`
+// compiles that method on every tier this alias exists on, so no tier leaves
+// the alias unused.
 #[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
 extern crate alloc as std;
 
@@ -34,11 +34,16 @@ extern crate alloc as std;
 extern crate std;
 
 mod boundary;
+mod disposition;
 mod error;
+mod head;
 mod limits;
 mod reader;
+mod value;
 
 pub use boundary::{MAX_BOUNDARY, read_boundary};
 pub use error::{DecodeTooLong, FormDataError, PartField};
+pub use head::{Part, PartContentType};
 pub use limits::Limits;
 pub use reader::{Flavour, FormData};
+pub use value::{Decoded, DispositionValue, ValueForm};
