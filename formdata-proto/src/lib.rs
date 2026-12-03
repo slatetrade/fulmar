@@ -33,8 +33,12 @@ extern crate alloc as std;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod boundary;
 mod error;
 mod limits;
+mod reader;
 
+pub use boundary::{MAX_BOUNDARY, read_boundary};
 pub use error::{DecodeTooLong, FormDataError, PartField};
 pub use limits::Limits;
+pub use reader::{Flavour, FormData};

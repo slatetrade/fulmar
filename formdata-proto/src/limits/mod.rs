@@ -27,7 +27,9 @@
 ///
 /// - `max_parts = 0` refuses the first part. A form with no part still ends.
 /// - `max_part_head_bytes = 0` admits only an empty head.
-/// - `max_total_bytes = 0` refuses any non-empty feed.
+/// - `max_total_bytes = 0` refuses any non-empty feed before
+///   [`finish`](crate::FormData::finish). A feed after `finish` is a caller
+///   error that no limit holds, so this one does not refuse it either.
 ///
 /// A caller who wants no limit passes `usize::MAX` or `u64::MAX`. For
 /// `max_part_head_bytes` that holds under the contiguous feed only, where the
@@ -100,7 +102,8 @@ impl Limits {
   }
 
   /// Sets how many bytes a form may hold in all. `0` refuses any non-empty
-  /// feed, and `u64::MAX` is no limit.
+  /// feed before [`finish`](crate::FormData::finish), and `u64::MAX` is no
+  /// limit.
   #[must_use]
   pub const fn with_max_total_bytes(mut self, max_total_bytes: u64) -> Self {
     self.max_total_bytes = max_total_bytes;
