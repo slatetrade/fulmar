@@ -259,13 +259,6 @@ pub enum PartContentType<'e> {
 /// so that no value is interpreted before the line below it has said that it
 /// is not that value's continuation. `http-semantics` reads a byteranges part
 /// head the same way, for the same reason.
-#[cfg_attr(
-  not(test),
-  expect(
-    dead_code,
-    reason = "the cursor reads the head of each part that begins into the Part it yields"
-  )
-)]
 pub(crate) fn interpret<'e>(
   head: PartHead<'e>,
   flavour: Flavour,

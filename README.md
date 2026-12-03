@@ -71,6 +71,11 @@ development; the public API may still change before 1.0.
   permessage-deflate, lending-iterator in-place unmasking, bounded `Connection` slab sizing), and
   `h3-proto` (QUIC varints, static-table QPACK, Extended-CONNECT tunnel and request/response
   streams).
+- **A `multipart/form-data` reader (`formdata-proto`)**: RFC 7578 over the incremental RFC 2046
+  framer in `http-semantics`. Each part's `name`, `filename` and `Content-Type` are read, with a
+  raw and a decoded view of names and filenames, under caller-set limits on parts, head bytes and
+  body bytes. A caller that keeps its input in one buffer and a caller whose inputs are separate
+  buffers each have a feed, and no payload byte is copied.
 - **Panic-free by construction**: `forbid(unsafe_code)` paired with a crate-wide panic-freedom
   clippy lint wall (`deny(clippy::panic, clippy::unwrap_used, clippy::indexing_slicing, ...)`) and
   release-mode `no-panic` link-time proofs over opaque `black_box` inputs.

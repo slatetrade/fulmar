@@ -1,5 +1,127 @@
 # UNRELEASED
 
+## `formdata-proto` — a new crate: the RFC 7578 `multipart/form-data` reader
+
+A server that takes uploads has to read a `multipart/form-data` body while it
+streams in, without buffering a file whole and without a socket or a thread of
+its own to read it with. The family could frame an RFC 2046 multipart body only
+once the body was whole, and read none of RFC 7578's layer over that framing.
+This crate reads it, over the incremental framer that `http-semantics` now has,
+and stops at the first limit the caller sets.
+
+### Added
+
+- **The crate `formdata-proto`**: `no_std`, no-alloc capable,
+  `forbid(unsafe_code)` and panic-free, on the family's three tiers. `std` is
+  the default, `alloc` and `no-atomic` are the heap tiers, and each is forwarded
+  to `http-semantics` in the plain form, because that dependency is required.
+  The heap tiers add one method, `DispositionValue::to_decoded`, and nothing else
+  is gated.
+- **`FormData<S = [u8; 0]>`**, an incremental reader with two feeds over one
+  state machine. They yield the same events once adjacent `Event::Data` are
+  joined, however the body is cut into inputs.
+  - **The contiguous feed**, for a caller that keeps its input in one buffer:
+    `FormData::from_content_type` and `FormData::from_boundary`, which build a
+    `FormData<[u8; 0]>` and need no scratch. A part head, or bytes that may yet
+    begin a delimiter, that run past the end of an input are left unconsumed.
+    `Events::consumed` says where they start, and the caller offers them again at
+    the front of its next input. The buffer has to hold the larger of two
+    things, a whole part head with its blank line (`max_part_head_bytes + 2`
+    bytes) and a whole delimiter (at most 74 bytes), and a smaller one can stall
+    the reader with nothing consumed.
+  - **The discontiguous feed**, for a caller whose inputs are separate buffers,
+    such as the chunks of a chunked body:
+    `FormData::from_content_type_with_scratch` and
+    `FormData::from_boundary_with_scratch`. Each part head is copied into a
+    scratch the reader owns, an `S: AsMut<[u8]>` that is an array on every tier,
+    a `Box<[u8]>` or a `Vec<u8>` on the heap tiers, or a `&mut [u8]`, and that
+    has to be at least `Limits::max_part_head_bytes` long. Each input is
+    consumed whole once its cursor has answered `None` with no error. Because the reader owns
+    its scratch, an embedder holds the two as one ordinary field, with no
+    self-reference and no `unsafe`. `FormData::into_scratch` gives the scratch
+    back, and `FormData<S>` is `Clone` whenever `S` is.
+  - **`FormData::feed` and `FormData::finish`** return an `Events` cursor, which
+    is not an `Iterator` because each event borrows the cursor. `Events::next`
+    yields, for each part, `Event::Part` with its head read, any number of
+    `Event::Data`, and `Event::PartEnd`, and then `Event::End`, or one terminal
+    error. A `Data` piece is a slice of the caller's input, never copied, or of
+    the framer's own copy of its delimiter for bytes held across the end of an
+    input. A form with no part, such as `--B--`, yields `End` alone, because an
+    empty HTML form submits it. The cursor settles the reader's count of consumed
+    bytes when it is dropped, so it borrows the reader and the input until then.
+  - **`Flavour`**: `Form` reads RFC 7578 §4.2's parts, `Nested` the inner parts
+    of §4.3's `multipart/mixed`.
+- **`Part` and `PartContentType`**, the head of a part, read. Only
+  `Content-Disposition`, `Content-Type` and `Content-Transfer-Encoding` are
+  interpreted, and any other field is skipped, as RFC 7578 §4.8 says.
+  - **Every line is walked before any value is read**, and the first line with a
+    fault answers: a bare CR or LF, a folded line of an interpreted field, a
+    line with no valid field name, or a second line of an interpreted field.
+  - **`Part::name` and `Part::filename`** come from the `name` and `filename`
+    groups, each the parameter and every starred spelling of it. Two members of a
+    group are refused whatever their forms, so `name` beside `name*` is
+    `RepeatedName`, and `filename` beside `filename*` is `RepeatedFilename`.
+    That refuses a file part from .NET's `MultipartFormDataContent`, and reading
+    it is tracked in original issue 95.
+  - **`Part::content_type`** is `Absent`, `Parsed` with a `MediaType`, or
+    `Unreadable` with the value as sent. It is read in RFC 2045 §5.1's grammar,
+    since a part head is a MIME header block, and an unreadable value never
+    refuses the part.
+  - **`Part::transfer_encoding`** is the value as sent. It is never checked or
+    decoded, because RFC 7578 §4.7 deprecates the field.
+- **`DispositionValue`, `ValueForm`, `Decoded` and `DecodeTooLong`**: a name or a
+  filename in two views. `raw` is the value as sent. The decoded view undoes the
+  escapes that curl, the WHATWG encoder, Go and reqwest write, except in the
+  residual cases `DispositionValue`'s documentation lists, and a `name*`'s
+  RFC 8187 `ext-value`, UTF-8 only. It is read as borrowed chunks with
+  `decoded`, into a caller's buffer with `decode_into`, which answers
+  `DecodeTooLong` carrying the decoded length, the length `out` needs, or, on
+  the heap tiers, as a `Cow` from `to_decoded`. Neither view strips a directory path, so a filename is
+  never a path.
+- **`Limits`**: `max_parts`, `max_part_head_bytes` and `max_total_bytes`, with
+  `with_*` setters and accessors. The defaults are 256, 2048 and `1 << 30`
+  (1 GiB), sized for a form of 64 files and their fields. Zero is a limit, not
+  the spelling of none. The count of consumed bytes is exact whenever a cursor is
+  dropped, and a cursor leaked with `mem::forget` errs early, never late.
+- **`FormDataError`**, `#[non_exhaustive]`, and `PartField`. A refused
+  `Content-Type`, boundary or scratch fails to build a reader. Every other error
+  ends the body: the cursor that yields it and every later one yield nothing.
+  A part over `max_parts` is `TooManyParts`, whatever its head holds, and an
+  input that runs past `max_total_bytes` is `TotalTooLarge`.
+- **`read_boundary` and `MAX_BOUNDARY`**: the boundary out of a multipart media
+  type, with its escapes undone. The `boundary` group counts as one parameter,
+  two members of it are `RepeatedBoundary`, and a starred member alone is
+  `MissingBoundary`.
+- **A nested `multipart/mixed` part** (RFC 7578 §4.3) is read with a second
+  reader, built with `Flavour::Nested` over the discontiguous feed from the
+  boundary `read_boundary` reads out of the part's media type. The inner `End`
+  comes from the inner `finish`, because the part's content stops before the CRLF
+  of the outer delimiter. `FormData`'s documentation gives the four steps.
+- **The `no-panic` link proof** shims the reader once per feed, each built inside
+  the shim from opaque input and driven through every event. `to_decoded` and
+  the `Display` impls are outside it, and `to_decoded`'s allocation-error
+  handler is the one caveat on the panic-free claim.
+- **The umbrella feature `formdata`** adds `fulmar::proto::formdata`. It implies
+  `http-semantics`, and the umbrella's `std`, `alloc` and `no-atomic` forward to
+  `formdata-proto` weakly.
+- **CI.** `formdata-proto` joins every list that names a core: the clippy
+  shapes, `cargo hack --each-feature`, the bare-tier checks on `thumbv7em`,
+  `thumbv6m` and `wasm32`, `xtask miri-test` (last, so a budget kill on it cannot
+  leave an older crate unrun), `xtask shim-check`, and the fat-LTO link proof
+  with its must-fail control. `xtask quote-check` reads RFC 2183, RFC 7578 and
+  RFC 8187 beside the RFCs it already did.
+
+### Not taken
+
+- **A heap requirement on the bare tier.** Nothing but `to_decoded` allocates.
+- **A reader that copies payload.** Every `Data` borrows the caller's input, or
+  the framer's stored delimiter for the bytes held across an input's end.
+- **A reader that doubles as a filter.** Readers of `multipart/form-data` disagree
+  about some bodies, and this one is written to be the parser of the origin that
+  acts on a form, so a filter in front of another parser should not rely on it to
+  read a body as that parser does. `DispositionValue`'s documentation lists the
+  differences known to remain.
+
 ## `http-semantics` — `media::mime_content_type` is public, and total over its input
 
 `media::mime_content_type` reads a MIME body part's `Content-Type` in RFC 2045
