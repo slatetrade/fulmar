@@ -229,15 +229,20 @@ pub enum MultipartError {
   /// The scratch's `as_mut` must give the same slice on every call, as every
   /// core, alloc and std type does. A later slice shorter than `max_head`
   /// breaks that, whether or not a part head needs the room it lost. A
-  /// [`Framer::feed`] or [`Framer::finish`] given such a slice answers this
-  /// error first, before it reads, resolves or hands out anything, so nothing
-  /// is consumed and nothing panics. That holds for any input, an empty one
-  /// and one shorter than the bytes already read at its front included, and
-  /// for the end of the body that `finish` would resolve.
+  /// [`Framer::feed`] or [`Framer::finish`] given such a slice while the body
+  /// is still being read makes this error owed at once, as an `End` can be
+  /// owed: a cursor dropped unpulled does not lose it, and a slice that grows
+  /// back does not undo it. The first cursor that may answer it then answers
+  /// it first, before it reads, resolves or hands out anything, so nothing is
+  /// consumed and nothing panics. That cursor is the one that saw the shrink,
+  /// or the next feed before `finish`, or the next `finish`, whatever input or
+  /// slice it is given.
   ///
-  /// Not refused, because they read and resolve nothing: an owed
-  /// [`Event::End`], which still comes first; every call once the body has
-  /// ended or after an error; and a feed after `finish`.
+  /// A feed after `finish` neither sees a shrink nor answers one: it leaves
+  /// this error owed for the next `finish`. A shrink seen while an
+  /// [`Event::End`] is owed, once the body has ended, or after an error makes
+  /// nothing owed, because those read and resolve nothing: the owed `End`
+  /// still comes, and nothing after it.
   #[error("the scratch got shorter than max_head")]
   ScratchShrank,
 }
@@ -329,13 +334,15 @@ impl<S: AsMut<[u8]>> Framer<S> {
   /// The scratch's `as_mut` must give the same slice on every call, as every
   /// core, alloc and std type does, and the framer owns `scratch`, so a caller
   /// cannot swap it between calls. A later slice shorter than `max_head` is
-  /// refused by the first [`feed`](Self::feed) or [`finish`](Self::finish)
-  /// given it, whether or not a part head needs the room: its first answer is
-  /// [`MultipartError::ScratchShrank`], before it reads, consumes, resolves or
-  /// hands out anything. That variant's documentation says which calls are not
-  /// refused. A slice of the right length over other storage cannot be
-  /// detected: the framer then works in whatever that storage holds, and
-  /// nothing panics and nothing is unsound, but the events are unspecified.
+  /// refused from the first [`feed`](Self::feed) or [`finish`](Self::finish)
+  /// given it, whether or not a part head needs the room: from that call on
+  /// [`MultipartError::ScratchShrank`] is owed, even if its cursor is dropped
+  /// unpulled or the slice grows back, and the first cursor that may answer it
+  /// gives it before it reads, consumes, resolves or hands out anything. That
+  /// variant's documentation says which calls answer it. A slice of the right
+  /// length over other storage cannot be detected: the framer then works in
+  /// whatever that storage holds, and nothing panics and nothing is unsound,
+  /// but the events are unspecified.
   ///
   /// # Errors
   ///
@@ -384,9 +391,12 @@ impl<S: AsMut<[u8]>> Framer<S> {
   /// cursor left owed.
   ///
   /// Under the discontiguous feed, a scratch slice shorter than `max_head`
-  /// makes a feed before `finish` answer [`MultipartError::ScratchShrank`]
-  /// first, with nothing read or consumed, while the body is still being read.
-  /// An owed `End` still comes first, and once the body has ended or failed a
+  /// given to a feed before `finish` while the body is still being read makes
+  /// [`MultipartError::ScratchShrank`] owed. This feed's cursor, or the next
+  /// feed's before `finish`, answers it first, with nothing read or consumed,
+  /// even if the slice has grown back. A feed after `finish` sees no shrink
+  /// and answers none, and leaves one already owed for the next `finish`. An
+  /// owed `End` still comes first, and once the body has ended or failed a
   /// feed answers as above.
   pub fn feed<'c>(&'c mut self, input: &'c [u8]) -> Events<'c> {
     self.core.feed(input, self.scratch.as_mut())
@@ -407,9 +417,11 @@ impl<S: AsMut<[u8]>> Framer<S> {
   /// `Err(Unterminated)`.
   ///
   /// Under the discontiguous feed, a scratch slice shorter than `max_head`
-  /// makes this answer [`MultipartError::ScratchShrank`] instead of resolving
-  /// the end, while the body is still being read. An owed `End` still comes
-  /// first, and once the body has ended or failed this answers as above.
+  /// while the body is still being read makes this answer
+  /// [`MultipartError::ScratchShrank`] instead of resolving the end, and so
+  /// does a shrink an earlier call saw that no cursor has answered yet, even
+  /// if the slice has grown back. An owed `End` still comes first, and once
+  /// the body has ended or failed this answers as above.
   ///
   /// [`Events::consumed`] is 0 on this cursor, because it has no input.
   pub fn finish(&mut self) -> Events<'_> {
@@ -537,14 +549,10 @@ pub struct Events<'c> {
   /// The part of the scratch the framer works in: the first `max_head` bytes of
   /// the slice the scratch's `as_mut` gave this call. It is empty under the
   /// contiguous feed, which never reads its scratch, and when that slice is
-  /// shorter than `max_head`, which this cursor refuses.
+  /// shorter than `max_head`, over which no cursor reads.
   scratch: &'c mut [u8],
   /// What the cursor reads.
   source: Source,
-  /// Whether this cursor refuses the body while it is still being read: the
-  /// discontiguous feed's scratch slice is shorter than `max_head`. Never on a
-  /// feed after [`Framer::finish`], which reads and resolves nothing.
-  refuses: bool,
   /// The next byte of `input` to read.
   pos: usize,
   /// Where the bytes of `input` not yet handed out begin: the current run of
@@ -584,17 +592,18 @@ impl Events<'_> {
   pub fn next(&mut self) -> Option<Result<Event<'_>, MultipartError>> {
     let input = self.input;
     loop {
-      // A refusing cursor ends the body before anything is read, resolved or
-      // lent. An owed `End`, the end of the body and an error read and resolve
-      // nothing, so they are answered as on any other cursor.
-      let step = if self.refuses && self.core.state.is_open() {
+      // A shrink seen while the body was open is owed, as an `End` can be: the
+      // first cursor that may answer it does, before anything is read,
+      // resolved or lent, whatever slice it got. A feed after `finish()`
+      // leaves it owed for the next `finish()`.
+      let step = if self.core.state == State::ShrinkOwed && self.source != Source::AfterFinish {
         self.core.state = State::Failed;
         Some(Step::Fail(MultipartError::ScratchShrank))
       } else {
         match self.source {
           Source::Input => self.read(),
           Source::End => self.end(),
-          Source::Nothing => self.owed(),
+          Source::Nothing | Source::AfterFinish => self.owed(),
         }
       }?;
       let event = match step {
@@ -695,7 +704,9 @@ impl Events<'_> {
           self.core.scanned = 0;
           Flow::Exhausted
         }
-        State::Failed => Flow::Exhausted,
+        // An owed shrink is answered in `next` before any cursor reads, so
+        // this cursor reads nothing in it, as after an error.
+        State::ShrinkOwed | State::Failed => Flow::Exhausted,
       };
       match flow {
         Flow::Continue => {}
@@ -708,7 +719,9 @@ impl Events<'_> {
   /// The [`Framer::finish`] cursor's step.
   fn end(&mut self) -> Option<Step> {
     let step = match self.core.state {
-      State::Failed | State::Ended => return None,
+      // An owed shrink is answered in `next` before this cursor resolves
+      // anything, so it resolves nothing in it, as after an error.
+      State::ShrinkOwed | State::Failed | State::Ended => return None,
       State::EndOwed => {
         self.core.state = State::Ended;
         Step::End
@@ -1076,9 +1089,12 @@ enum Source {
   Input,
   /// The end of the body: a [`Framer::finish`] cursor.
   End,
-  /// Nothing: a feed after [`Framer::finish`], or one shorter than the bytes
-  /// the framer has already read at its front.
+  /// Nothing: a feed before [`Framer::finish`] shorter than the bytes the
+  /// framer has already read at its front.
   Nothing,
+  /// Nothing: a feed after [`Framer::finish`], a caller error. It yields only
+  /// an owed `End`, and leaves an owed shrink for the next `finish`.
+  AfterFinish,
 }
 
 /// What a cursor hands back, before its bytes are borrowed.
@@ -1221,11 +1237,19 @@ impl Core {
 
   /// [`Framer::feed`], over the slice the scratch's `as_mut` gave this call.
   ///
-  /// This and [`Core::finish`] are where that slice is checked, once per call:
-  /// one shorter than `max_head` makes the cursor refuse the body. A feed after
-  /// [`Framer::finish`] reads and resolves nothing, so it refuses nothing.
+  /// This and [`Core::finish`] are where that slice is checked, once per call,
+  /// and [`Core::latch`] records what the check saw. A feed after
+  /// [`Framer::finish`] reads and resolves nothing, so it checks nothing.
   pub(crate) fn feed<'c>(&'c mut self, input: &'c [u8], scratch: &'c mut [u8]) -> Events<'c> {
-    let source = if self.finished || input.len() < self.scanned {
+    let source = if self.finished {
+      Source::AfterFinish
+    } else if input.len() < self.scanned {
+      // The framer has already read `scanned` bytes at the front of the next
+      // input, and the contiguous feed's caller is to offer those again. An
+      // input shorter than that cannot hold them, so reading would resume past
+      // its end: it reads nothing and consumes nothing, and `scanned` stays for
+      // the input that does hold them. The discontiguous feed keeps `scanned`
+      // at 0, so this arm is the contiguous feed's alone.
       Source::Nothing
     } else {
       Source::Input
@@ -1236,13 +1260,14 @@ impl Core {
       0
     };
     let room = self.room(scratch);
-    let refuses = room.is_none() && !self.finished;
+    if source != Source::AfterFinish {
+      self.latch(room.is_none());
+    }
     Events {
       core: self,
       input,
       scratch: room.unwrap_or_default(),
       source,
-      refuses,
       pos,
       mark: 0,
       consumed: 0,
@@ -1254,16 +1279,28 @@ impl Core {
   pub(crate) fn finish<'c>(&'c mut self, scratch: &'c mut [u8]) -> Events<'c> {
     self.finished = true;
     let room = self.room(scratch);
-    let refuses = room.is_none();
+    self.latch(room.is_none());
     Events {
       core: self,
       input: &[],
       scratch: room.unwrap_or_default(),
       source: Source::End,
-      refuses,
       pos: 0,
       mark: 0,
       consumed: 0,
+    }
+  }
+
+  /// Makes a [`MultipartError::ScratchShrank`] owed when this call's scratch
+  /// slice is `short` while the body is still being read.
+  ///
+  /// It is owed in the state itself, so it outlives a cursor dropped unpulled
+  /// and a slice that grows back. An owed `End`, the end of the body and an
+  /// error are left as they are: a shrink seen there reads and resolves
+  /// nothing, so nothing is owed for it.
+  fn latch(&mut self, short: bool) {
+    if short && self.state.is_open() {
+      self.state = State::ShrinkOwed;
     }
   }
 
@@ -1281,8 +1318,8 @@ impl Core {
   /// which never reads its scratch.
   ///
   /// `None` when the slice is shorter than `max_head`. The cursor then works in
-  /// none of it, and refuses the body with [`MultipartError::ScratchShrank`]
-  /// before anything is read, resolved or lent.
+  /// none of it, and [`Core::latch`] makes the shrink owed while the body is
+  /// still being read.
   fn room<'s>(&self, scratch: &'s mut [u8]) -> Option<&'s mut [u8]> {
     let room = if self.discontiguous { self.max_head } else { 0 };
     scratch.get_mut(..room)
@@ -1425,6 +1462,10 @@ enum State {
   /// A close-delimiter line's `PartEnd` has been yielded, and its `End` not
   /// yet.
   EndOwed,
+  /// A scratch slice shorter than `max_head` was seen while the body was
+  /// being read, and its [`MultipartError::ScratchShrank`] not yielded yet. A
+  /// feed after `finish` leaves it owed; any other cursor yields it first.
+  ShrinkOwed,
   /// `End` has been yielded.
   Ended,
   /// An error has been yielded.
@@ -1432,8 +1473,9 @@ enum State {
 }
 
 impl State {
-  /// Whether the body is still being read: no `End` owed or yielded, and no
-  /// error. These are the states in which a feed reads and `finish` resolves.
+  /// Whether the body is still being read: no `End` or shrink owed, no `End`
+  /// yielded, and no error. These are the states in which a feed reads,
+  /// `finish` resolves, and a short scratch slice makes a shrink owed.
   const fn is_open(self) -> bool {
     matches!(
       self,

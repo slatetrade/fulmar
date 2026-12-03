@@ -2872,6 +2872,85 @@ fn an_owed_end_and_a_feed_after_finish_are_not_refused_over_a_shrunken_scratch()
   );
 }
 
+// A shrink that a `finish()` saw is owed even when that cursor is dropped
+// unpulled: the next `finish()` answers it first, though its own slice has
+// grown back, and resolves nothing.
+#[test]
+fn a_shrink_seen_by_an_unpulled_finish_is_answered_by_the_next_finish() {
+  // Measured at 1 byte and fed with 1, then 0 for the first `finish()`, then 1.
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[1, 1, 0, 1]), 1).unwrap();
+  let mut fold = Fold::new();
+  assert_eq!(drain(&mut framer.feed(b"--B--"), &mut fold), 5);
+  framer.finish();
+  {
+    let mut end = framer.finish();
+    assert_eq!(end.next(), Some(Err(MultipartError::ScratchShrank)));
+    assert_eq!(end.consumed(), 0);
+    assert_eq!(end.next(), None);
+  }
+  assert_eq!(framer.finish().next(), None);
+}
+
+// A shrink that a feed saw is owed even when that cursor is dropped unpulled:
+// the next feed answers it first, though its own slice has grown back, and
+// reads none of its input.
+#[test]
+fn a_shrink_seen_by_an_unpulled_feed_is_answered_by_the_next_feed() {
+  // Whole for the first feed, 7 bytes for the second, whole again after.
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 8, 7, 8]), 8).unwrap();
+  let mut fold = Fold::new();
+  assert_eq!(drain(&mut framer.feed(b"--B\r\n\r\nx"), &mut fold), 8);
+  framer.feed(b"\r\n--B");
+  {
+    let mut events = framer.feed(b"\r\n--B--\r\n");
+    assert_eq!(events.next(), Some(Err(MultipartError::ScratchShrank)));
+    assert_eq!(events.consumed(), 0);
+    assert_eq!(events.next(), None);
+  }
+  assert_eq!(framer.finish().next(), None);
+}
+
+// A feed after `finish()` neither answers an owed shrink nor makes one owed. It
+// yields nothing and consumes nothing, and leaves the shrink an unpulled
+// `finish()` saw for the next `finish()`. Its own short slice makes nothing
+// owed: after a `finish()` that saw no shrink, the next one proves the close
+// line.
+#[test]
+fn a_feed_after_finish_leaves_a_seen_shrink_for_the_next_finish() {
+  let closing: &[u8] = b"--B\r\n\r\nx\r\n--B--";
+  // Whole for the feed, 7 bytes for the first `finish()`, whole again after.
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 8, 7, 8]), 8).unwrap();
+  let mut fold = Fold::new();
+  assert_eq!(drain(&mut framer.feed(closing), &mut fold), 15);
+  framer.finish();
+  {
+    let mut late = framer.feed(b"\r\n");
+    assert_eq!(late.next(), None);
+    assert_eq!(late.consumed(), 0);
+  }
+  {
+    let mut end = framer.finish();
+    assert_eq!(end.next(), Some(Err(MultipartError::ScratchShrank)));
+    assert_eq!(end.consumed(), 0);
+    assert_eq!(end.next(), None);
+  }
+
+  // Whole for the feed and the first `finish()`, 0 for the feed after it.
+  let mut framer = Framer::with_scratch(b"B", Fickle::new(&[8, 8, 8, 0, 8]), 8).unwrap();
+  let mut fold = Fold::new();
+  assert_eq!(drain(&mut framer.feed(closing), &mut fold), 15);
+  framer.finish();
+  {
+    let mut late = framer.feed(b"\r\n");
+    assert_eq!(late.next(), None);
+    assert_eq!(late.consumed(), 0);
+  }
+  let mut end = framer.finish();
+  assert_eq!(end.next(), Some(Ok(Event::PartEnd)));
+  assert_eq!(end.next(), Some(Ok(Event::End)));
+  assert_eq!(end.next(), None);
+}
+
 // A scratch longer than `max_head` keeps `max_head` as the bound, whether it
 // was longer from the start or came back longer than `with_scratch` measured.
 #[test]
