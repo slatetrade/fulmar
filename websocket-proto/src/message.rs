@@ -3,10 +3,11 @@
 //! Two folders turn the lending-iterator events from [`Connection::handle`]
 //! into whole messages:
 //!
-//! - [`SliceAssembler`] reassembles into a **caller-provided buffer** and
-//!   yields a borrowed [`MessageRef`]. It needs no allocator and is available
-//!   on every tier, including the bare `no_std` build; the buffer length is the
-//!   message-size cap.
+//! - [`SliceAssembler`] reassembles into a buffer it **owns**, any
+//!   `AsMut<[u8]>` (an array, a `Box<[u8]>`, a `&mut [u8]` borrowed from the
+//!   caller), and yields a borrowed [`MessageRef`]. It needs no allocator and
+//!   is available on every tier, including the bare `no_std` build; the
+//!   buffer's length is the message-size cap.
 //! - [`MessageAssembler`] (heap tiers) reassembles into **owned** [`Message`]
 //!   values with cheap-clone payloads.
 //!
@@ -23,8 +24,8 @@ use std::{string::String, vec::Vec};
 use crate::connection::{Event, MessageKind};
 
 /// A borrowed assembled WebSocket message, yielded by
-/// [`SliceAssembler::push`]. The slices borrow the assembler's caller-provided
-/// buffer and are valid until the next `push` call — the same lending shape as
+/// [`SliceAssembler::push`]. The slices borrow the assembler's buffer and are
+/// valid until the next `push` call — the same lending shape as
 /// [`Events::next`](crate::connection::Events).
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum MessageRef<'a> {
@@ -74,7 +75,7 @@ pub enum AssembleError {
 
 /// Reassembly state shared by both folders: idle, or mid-message of a kind
 /// with `len` bytes accumulated so far. `SliceAssembler` keeps the bytes in the
-/// caller's buffer; `MessageAssembler` keeps them in an owned `String`/`Vec`.
+/// buffer it owns; `MessageAssembler` keeps them in an owned `String`/`Vec`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum FoldState {
   Idle,
@@ -87,9 +88,23 @@ enum FoldState {
   Discarding,
 }
 
-/// Folds connection events into whole messages in a **caller-provided buffer**,
-/// yielding a borrowed [`MessageRef`]. Allocator-free and available on every
-/// tier.
+/// Folds connection events into whole messages in a buffer the assembler
+/// **owns**, yielding a borrowed [`MessageRef`]. Allocator-free and available
+/// on every tier.
+///
+/// `S` is the buffer: any `AsMut<[u8]>`.
+///
+/// - An owned array, `[u8; N]`.
+/// - A `Box<[u8]>` or a `Vec<u8>`, on the heap tiers. Its LENGTH is the cap
+///   and its capacity is not: build one with `vec![0; n]`.
+///   `Vec::with_capacity(n)` has length 0, so it has room for nothing, and a
+///   non-empty message over it answers [`AssembleError::TooLarge`].
+/// - A borrowed `&mut [u8]` or `&mut [u8; N]`, so that
+///   `SliceAssembler::new(&mut buf)` over a local array works.
+///
+/// The assembler owns its `S`, so an owned `S` makes the assembler borrow
+/// nothing: it can sit in a struct beside a [`Connection`], as the example
+/// below does, and move with it.
 ///
 /// Feed events from [`Connection::handle`] into [`push`](SliceAssembler::push)
 /// one at a time. When a message is complete, `push` returns
@@ -105,23 +120,137 @@ enum FoldState {
 /// its non-idle state for as long as it keeps the folder. The shape is: match
 /// for your own handling, then push unconditionally.
 ///
-/// The buffer length is the message-size cap: a message whose bytes would
-/// exceed it is rejected with [`AssembleError::TooLarge`]. On any error the
-/// assembler resets to idle, so the next [`Event::MessageStart`] begins a fresh
-/// message (the same post-error contract as [`MessageAssembler`]).
+/// The cap is the length of the slice `S::as_mut` returns, read afresh at each
+/// [`push`](SliceAssembler::push): a message whose bytes would exceed it is
+/// rejected with [`AssembleError::TooLarge`]. An `S` whose `as_mut` answers
+/// with a different slice from one call to the next gets unspecified message
+/// contents, and neither a panic nor any unsoundness: every access is checked.
+/// On any error the assembler resets to idle, so the next
+/// [`Event::MessageStart`] begins a fresh message (the same post-error
+/// contract as [`MessageAssembler`]).
 ///
+/// [`into_buf`](SliceAssembler::into_buf) gives the buffer back.
+///
+/// # `Debug`
+///
+/// The impl prints the number of bytes held and the fold state, and never the
+/// buffer: it holds the bytes of a message a peer sent, and a log line that
+/// carried them would carry the peer's data. It asks nothing of `S`, which need
+/// not be `Debug`.
+///
+/// # Example
+///
+/// An owner that holds an assembler over a `Box<[u8]>` beside its connection:
+///
+/// ```
+/// # #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+/// # mod heap_tier {
+/// # use core::time::Duration;
+/// use websocket_proto::{
+///   ConnectionConfig, Negotiated,
+///   connection::{Connection, role::{Role, Server}},
+///   message::SliceAssembler,
+///   time::Instant,
+/// };
+///
+/// // One struct owns the pair. No borrow ties the assembler to a local, so the
+/// // pair moves as a unit, into a task or a map.
+/// pub struct Session<I, Ro> {
+///   conn: Connection<I, Ro>,
+///   assembler: SliceAssembler<Box<[u8]>>,
+/// }
+///
+/// impl<I: Instant, Ro: Role> Session<I, Ro> {
+///   /// How many payload bytes the whole messages in `bytes` come to.
+///   pub fn feed(
+///     &mut self,
+///     now: I,
+///     bytes: &mut [u8],
+///   ) -> Result<usize, Box<dyn std::error::Error>> {
+///     let mut delivered = 0usize;
+///     let mut events = self.conn.handle(now, bytes)?;
+///     while let Some(event) = events.next() {
+///       // Push every event, whatever else this loop does with it.
+///       if let Some(message) = self.assembler.push(&event)? {
+///         delivered += message.len();
+///       }
+///     }
+///     Ok(delivered)
+///   }
+/// }
+///
+/// # #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// # struct Micros(u64);
+/// # impl Instant for Micros {
+/// #   fn checked_add_duration(self, d: Duration) -> Option<Self> {
+/// #     u64::try_from(d.as_micros()).ok().and_then(|m| self.0.checked_add(m)).map(Micros)
+/// #   }
+/// #   fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
+/// #     self.0.checked_sub(earlier.0).map(Duration::from_micros)
+/// #   }
+/// # }
+/// pub fn one_pass() {
+///   let conn = Connection::new(
+///     &Negotiated::none(),
+///     ConnectionConfig::new(),
+///     Server::new(),
+///     Micros(0),
+///   );
+///   // The vector's length, 64 KiB, is the cap.
+///   let buf = vec![0u8; 64 * 1024].into_boxed_slice();
+///   let mut session = Session { conn, assembler: SliceAssembler::new(buf) };
+///   // One masked client-to-server text frame, "hi", under an all-zero key.
+///   let mut inbound = [0x81, 0x82, 0, 0, 0, 0, b'h', b'i'];
+///   assert_eq!(session.feed(Micros(0), &mut inbound).expect("one whole frame"), 2);
+/// }
+/// # }
+/// # fn main() {
+/// #   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+/// #   heap_tier::one_pass();
+/// # }
+/// ```
+///
+/// [`Connection`]: crate::connection::Connection
 /// [`Connection::handle`]: crate::connection::Connection::handle
-#[derive(Debug)]
-pub struct SliceAssembler<'b> {
-  buf: &'b mut [u8],
+pub struct SliceAssembler<S> {
+  buf: S,
   len: usize,
   state: FoldState,
 }
 
-impl<'b> SliceAssembler<'b> {
-  /// Creates an assembler that reassembles into `buf`. The buffer length is
-  /// the message-size cap.
-  pub fn new(buf: &'b mut [u8]) -> Self {
+impl<S: AsMut<[u8]>> SliceAssembler<S> {
+  /// Creates an assembler that reassembles into `buf`, which it owns from here
+  /// on. The length of the slice `buf.as_mut()` returns, read at each
+  /// [`push`](Self::push), is the message-size cap.
+  ///
+  /// # Passing a borrowed buffer
+  ///
+  /// A `&mut [u8]` BINDING passed by name is MOVED into `S`, not reborrowed.
+  /// Any later use of the binding is then an E0382 (use of a moved value).
+  /// Spell the reborrow, `SliceAssembler::new(&mut *buf)`, or take the buffer
+  /// back with [`into_buf`](Self::into_buf). A borrow made in the call,
+  /// `SliceAssembler::new(&mut array)`, moves nothing: it infers
+  /// `S = &mut [u8; N]`.
+  ///
+  /// ```
+  /// use websocket_proto::message::SliceAssembler;
+  ///
+  /// let mut storage = [0u8; 64];
+  /// let buf: &mut [u8] = &mut storage;
+  ///
+  /// // `new(buf)` would move `buf` into the assembler for good.
+  /// let mut asm = SliceAssembler::new(&mut *buf);
+  /// asm.reset();
+  ///
+  /// // The assembler is done, so the reborrow has ended and `buf` is usable.
+  /// assert_eq!(buf.len(), 64);
+  /// ```
+  ///
+  /// A buffer type that is only `DerefMut<Target = [u8]>`, with no
+  /// `AsMut<[u8]>` of its own, does not deref-coerce to the slice either:
+  /// `new(&mut scratch)` infers `S = &mut Scratch`, which is not
+  /// `AsMut<[u8]>`. Spell the deref, `SliceAssembler::new(&mut *scratch)`.
+  pub fn new(buf: S) -> Self {
     Self {
       buf,
       len: 0,
@@ -129,11 +258,22 @@ impl<'b> SliceAssembler<'b> {
     }
   }
 
+  /// Gives the buffer back, as it stands.
+  ///
+  /// Nothing clears it: it still holds the bytes of the last message pushed
+  /// into it, or of a partial one, and those are a peer's bytes. A caller that
+  /// reuses the buffer for anything else, or that does not want them to
+  /// outlive the assembler, clears it first. For a `Box<[u8]>` this is the same
+  /// allocation `new` took, and for a `&mut [u8]` the same referent.
+  pub fn into_buf(self) -> S {
+    self.buf
+  }
+
   /// Appends `bytes` to the buffer at the current offset, or fails (resetting
   /// to idle) if they would overflow the cap.
   fn append(&mut self, bytes: &[u8]) -> Result<(), AssembleError> {
     let new_len = self.len.saturating_add(bytes.len());
-    let Some(dst) = self.buf.get_mut(self.len..new_len) else {
+    let Some(dst) = self.buf.as_mut().get_mut(self.len..new_len) else {
       self.state = FoldState::Idle;
       self.len = 0;
       return Err(AssembleError::TooLarge);
@@ -239,17 +379,20 @@ impl<'b> SliceAssembler<'b> {
       Event::MessageEnd => {
         let finished = core::mem::replace(&mut self.state, FoldState::Idle);
         let len = core::mem::replace(&mut self.len, 0);
-        let bytes = self.buf.get(..len).unwrap_or(&[]);
         let msg = match finished {
+          // Nothing was accumulated, either because no message was open or
+          // because this one was discarded. Both end at `Idle`, which is what
+          // lets the next `MessageStart` be assembled normally. The buffer is
+          // not borrowed here: an `S` whose `as_mut` has a side effect must
+          // not see a write that never happened.
+          FoldState::Idle | FoldState::Discarding => return Ok(None),
           // The accumulated text bytes are a concatenation of validated `str`
           // pieces, hence valid UTF-8; `unwrap_or("")` is the lint-wall
           // spelling of that invariant.
-          FoldState::InText => MessageRef::Text(core::str::from_utf8(bytes).unwrap_or("")),
-          FoldState::InBinary => MessageRef::Binary(bytes),
-          // Nothing was accumulated, either because no message was open or
-          // because this one was discarded. Both end at `Idle`, which is what
-          // lets the next `MessageStart` be assembled normally.
-          FoldState::Idle | FoldState::Discarding => return Ok(None),
+          FoldState::InText => MessageRef::Text(
+            core::str::from_utf8(self.buf.as_mut().get(..len).unwrap_or(&[])).unwrap_or(""),
+          ),
+          FoldState::InBinary => MessageRef::Binary(self.buf.as_mut().get(..len).unwrap_or(&[])),
         };
         Ok(Some(msg))
       }
@@ -285,6 +428,18 @@ impl<'b> SliceAssembler<'b> {
       // Control events: pass through as Ok(None).
       Event::Ping(_) | Event::Pong(_) => Ok(None),
     }
+  }
+}
+
+impl<S> core::fmt::Debug for SliceAssembler<S> {
+  /// The byte count and the fold state, never the buffer: it holds the bytes
+  /// of a message a peer sent, and a derived impl would print them. The impl
+  /// has no `Debug` bound on the buffer type either, so it need not have one.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("SliceAssembler")
+      .field("len", &self.len)
+      .field("state", &self.state)
+      .finish_non_exhaustive()
   }
 }
 
@@ -1333,6 +1488,249 @@ mod tests {
       }
     }
     assert!(saw_too_large);
+  }
+
+  // ── SliceAssembler<S>: one set of answers over every buffer type ──────────
+
+  /// The cap every `scripted` pass runs against.
+  const CAP: usize = 16;
+
+  /// Folds the events of one `handle` call into `asm` and reports what each
+  /// push answered, as text, so that every buffer type is held to one list.
+  fn fold<S: AsMut<[u8]>>(
+    conn: &mut Connection<TestInstant, Server>,
+    asm: &mut SliceAssembler<S>,
+    wire: &mut [u8],
+  ) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut events = conn.handle(TestInstant(0), wire).unwrap();
+    while let Some(ev) = events.next() {
+      match asm.push(&ev) {
+        Ok(Some(MessageRef::Text(t))) => seen.push(format!("text:{t}")),
+        Ok(Some(MessageRef::Binary(b))) => seen.push(format!("binary:{b:?}")),
+        Ok(None) => {}
+        Err(e) => seen.push(format!("err:{e:?}")),
+      }
+    }
+    seen
+  }
+
+  /// One pass over an assembler of any buffer type whose slice is `CAP` bytes:
+  /// a fragmented text message, a binary message of exactly `CAP` bytes, one of
+  /// `CAP + 1`, and a message that fits again. It returns each answer, and the
+  /// buffer, taken back with `into_buf`.
+  fn scripted<S: AsMut<[u8]>>(mut asm: SliceAssembler<S>) -> (Vec<String>, S) {
+    let mut conn = server();
+    let mut seen = Vec::new();
+
+    let mut wire = text_frame("Hello, ", false);
+    wire.extend(cont_frame(b"world", true));
+    seen.extend(fold(&mut conn, &mut asm, &mut wire));
+
+    let mut wire = bin_frame(&[7u8; CAP], true);
+    seen.extend(fold(&mut conn, &mut asm, &mut wire));
+
+    let mut wire = bin_frame(&[7u8; CAP + 1], true);
+    seen.extend(fold(&mut conn, &mut asm, &mut wire));
+
+    let mut wire = text_frame("ok", true);
+    seen.extend(fold(&mut conn, &mut asm, &mut wire));
+
+    (seen, asm.into_buf())
+  }
+
+  /// What `scripted` answers, whatever the buffer type.
+  fn scripted_answers() -> Vec<String> {
+    vec![
+      "text:Hello, world".to_owned(),
+      format!("binary:{:?}", [7u8; CAP]),
+      "err:TooLarge".to_owned(),
+      "text:ok".to_owned(),
+    ]
+  }
+
+  /// The buffer `scripted` leaves: the binary message's `CAP` bytes, with the
+  /// last message, "ok", written over the front of them. The message that was
+  /// one byte too large wrote nothing.
+  fn scripted_buffer() -> [u8; CAP] {
+    let mut expected = [7u8; CAP];
+    expected[..2].copy_from_slice(b"ok");
+    expected
+  }
+
+  #[test]
+  fn slice_over_an_owned_array_gives_back_the_assembled_bytes() {
+    let (seen, buf) = scripted(SliceAssembler::new([0u8; CAP]));
+    assert_eq!(seen, scripted_answers());
+    assert_eq!(buf, scripted_buffer());
+  }
+
+  #[test]
+  fn slice_over_a_borrowed_slice_gives_back_the_same_referent() {
+    let mut storage = [0u8; CAP];
+    let buf: &mut [u8] = &mut storage;
+    let before = buf.as_ptr();
+    // `buf` is a `&mut [u8]` binding, so it moves into the assembler.
+    let (seen, back) = scripted(SliceAssembler::new(buf));
+    assert_eq!(seen, scripted_answers());
+    assert_eq!(back.as_ptr(), before);
+    assert_eq!(back.len(), CAP);
+    assert_eq!(&back[..], &scripted_buffer()[..]);
+  }
+
+  #[test]
+  fn slice_over_a_borrowed_array_gives_back_the_same_referent() {
+    let mut storage = [0u8; CAP];
+    let before = storage.as_ptr();
+    let (seen, back) = scripted(SliceAssembler::new(&mut storage));
+    assert_eq!(seen, scripted_answers());
+    assert_eq!(back.as_ptr(), before);
+    assert_eq!(*back, scripted_buffer());
+  }
+
+  #[test]
+  fn slice_over_a_boxed_slice_gives_back_the_same_allocation() {
+    let boxed: Box<[u8]> = vec![0u8; CAP].into_boxed_slice();
+    // Each pointer is bound to a local before it is compared: one taken from a
+    // temporary would dangle.
+    let before = boxed.as_ptr();
+    let (seen, back) = scripted(SliceAssembler::new(boxed));
+    let after = back.as_ptr();
+    assert_eq!(seen, scripted_answers());
+    assert_eq!(before, after);
+    assert_eq!(&back[..], &scripted_buffer()[..]);
+  }
+
+  #[test]
+  fn slice_over_a_vec_takes_its_length_as_the_cap() {
+    let (seen, back) = scripted(SliceAssembler::new(vec![0u8; CAP]));
+    assert_eq!(seen, scripted_answers());
+    assert_eq!(back.len(), CAP);
+    assert_eq!(back, scripted_buffer());
+  }
+
+  #[test]
+  fn a_vec_with_capacity_only_has_no_room() {
+    // A vector's LENGTH is the cap, and `with_capacity` leaves that at 0: a
+    // non-empty message is answered with the existing too-large error, and
+    // nothing panics.
+    let buf = Vec::<u8>::with_capacity(64);
+    assert_eq!(buf.len(), 0);
+    let mut asm = SliceAssembler::new(buf);
+    let mut conn = server();
+
+    let mut wire = text_frame("x", true);
+    assert_eq!(fold(&mut conn, &mut asm, &mut wire), ["err:TooLarge"]);
+    let mut wire = bin_frame(&[1u8], true);
+    assert_eq!(fold(&mut conn, &mut asm, &mut wire), ["err:TooLarge"]);
+
+    // Nothing was written, and the vector did not grow to make room.
+    let back = asm.into_buf();
+    assert!(back.is_empty());
+  }
+
+  /// A buffer that counts how often it is borrowed mutably.
+  struct Counting {
+    buf: [u8; 8],
+    calls: usize,
+  }
+
+  impl AsMut<[u8]> for Counting {
+    fn as_mut(&mut self) -> &mut [u8] {
+      self.calls += 1;
+      &mut self.buf
+    }
+  }
+
+  #[test]
+  fn a_message_end_with_nothing_assembled_leaves_the_buffer_alone() {
+    // A message end that finishes `Idle` or `Discarding` has nothing to
+    // return, so it must not borrow the buffer: an `S` that marks itself
+    // dirty on `as_mut` would otherwise see a write that never happened.
+    let mut asm = SliceAssembler::new(Counting {
+      buf: [0; 8],
+      calls: 0,
+    });
+
+    // Idle.
+    assert_eq!(asm.push(&Event::MessageEnd).unwrap(), None);
+    assert_eq!(asm.buf.calls, 0, "Idle borrowed the buffer");
+
+    // Discarding: open a message, whose chunk does write, then abandon it.
+    // Only the count ACROSS the `MessageEnd` is asserted.
+    let mut conn = server();
+    let mut wire = text_frame("abc", false);
+    assert!(fold(&mut conn, &mut asm, &mut wire).is_empty());
+    assert_eq!(asm.len, 3);
+    assert_eq!(asm.push(&Event::MessageAbandoned).unwrap(), None);
+    assert!(matches!(asm.state, FoldState::Discarding));
+    let calls = asm.buf.calls;
+    assert!(calls > 0, "the chunk did write");
+    assert_eq!(asm.push(&Event::MessageEnd).unwrap(), None);
+    assert_eq!(asm.buf.calls, calls, "Discarding borrowed the buffer");
+    assert!(matches!(asm.state, FoldState::Idle));
+    assert_eq!(asm.len, 0);
+
+    // The normal path still yields its text, and still borrows the buffer. A
+    // fresh connection: the first one still has its fragmented message open.
+    let mut conn = server();
+    let mut wire = text_frame("hi", true);
+    assert_eq!(fold(&mut conn, &mut asm, &mut wire), ["text:hi"]);
+    assert!(asm.into_buf().calls > calls);
+  }
+
+  /// A buffer type with no `Debug` impl. An assembler over it can be printed
+  /// only if the assembler's own impl asks nothing of `S`.
+  struct Opaque(Vec<u8>);
+
+  impl AsMut<[u8]> for Opaque {
+    fn as_mut(&mut self) -> &mut [u8] {
+      &mut self.0
+    }
+  }
+
+  const MARKER: &str = "peer-secret-marker";
+
+  /// Eight zero bytes, then `MARKER`: a buffer a derived `Debug` would print in
+  /// full, and one a short message does not overwrite the marker of.
+  fn marker_bytes() -> Vec<u8> {
+    let mut bytes = vec![0u8; 8];
+    bytes.extend_from_slice(MARKER.as_bytes());
+    bytes
+  }
+
+  /// Prints `asm` idle and mid-message, and finds neither the marker text nor
+  /// its decimal byte list. It bounds `S` by `AsMut` alone, so it also fails to
+  /// compile if `Debug` ever asks `S` to be `Debug`.
+  fn debug_hides_the_buffer<S: AsMut<[u8]>>(mut asm: SliceAssembler<S>) {
+    let marker_digits = MARKER
+      .bytes()
+      .map(|b| b.to_string())
+      .collect::<Vec<_>>()
+      .join(", ");
+
+    let idle = format!("{asm:?}");
+    assert_eq!(idle, "SliceAssembler { len: 0, state: Idle, .. }");
+
+    let mut conn = server();
+    let mut head = text_frame("abc", false);
+    assert!(fold(&mut conn, &mut asm, &mut head).is_empty());
+    let mid = format!("{asm:?}");
+    assert_eq!(mid, "SliceAssembler { len: 3, state: InText, .. }");
+
+    for shown in [&idle, &mid] {
+      assert!(!shown.contains(MARKER), "the marker text: {shown}");
+      assert!(!shown.contains(&marker_digits), "the marker bytes: {shown}");
+    }
+  }
+
+  #[test]
+  fn slice_debug_prints_len_and_state_and_never_the_buffer() {
+    debug_hides_the_buffer(SliceAssembler::new(marker_bytes()));
+    debug_hides_the_buffer(SliceAssembler::new(marker_bytes().into_boxed_slice()));
+    let mut bytes = marker_bytes();
+    debug_hides_the_buffer(SliceAssembler::new(&mut bytes[..]));
+    debug_hides_the_buffer(SliceAssembler::new(Opaque(marker_bytes())));
   }
 
   #[test]

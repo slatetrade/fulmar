@@ -193,10 +193,11 @@ carries) and ends the handshake.
 With the handshake done, build a [`Connection`] from the [`Negotiated`] result
 and run a `handle` → assemble → echo → drain loop. A
 [`MessageAssembler`] folds the lending events into owned [`Message`]s
-(`alloc`); the allocator-free [`SliceAssembler`] folds them into a
-caller-provided buffer and yields a borrowed [`MessageRef`] on every tier
-(including the bare `no_std` build); drivers that prefer streaming can consume
-the events directly.
+(`alloc`); the allocator-free [`SliceAssembler`] folds them into a buffer it
+owns, any `AsMut<[u8]>` whose length is the size cap (an array, a boxed slice on
+the heap tiers, or a borrowed `&mut [u8]`), and yields a borrowed [`MessageRef`]
+on every tier (including the bare `no_std` build); drivers that prefer streaming
+can consume the events directly.
 
 ```rust,no_run
 # // `Message`/`MessageAssembler` are the heap tiers' owned folder, so the
