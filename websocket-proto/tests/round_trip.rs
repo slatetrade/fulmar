@@ -167,10 +167,10 @@ fn handshake_behind_interims<'a>(
   interims: usize,
 ) -> Result<Negotiated, TestCaseError> {
   let options = ClientOptions::new(host, "/chat").with_subprotocols(offered);
-  let mut client = ClientHandshake::new(options, &mut TestRng(seed | 1))
+  let client = ClientHandshake::new(options, &mut TestRng(seed | 1))
     .expect("every generated option set is valid to emit");
   let mut request = [0u8; 2048];
-  let n = client
+  let (n, mut client) = client
     .encode_request(&mut request)
     .expect("request encodes");
 
@@ -249,11 +249,11 @@ proptest! {
     let options = ClientOptions::new(&host, &path)
       .with_subprotocols(&offered)
       .with_extra_headers(extra_pairs.as_slice());
-    let mut client = ClientHandshake::new(options, &mut TestRng(seed | 1))
+    let client = ClientHandshake::new(options, &mut TestRng(seed | 1))
       .expect("every generated option set is valid to emit");
 
     let mut request = [0u8; 4096];
-    let n = client.encode_request(&mut request).expect("request encodes");
+    let (n, mut client) = client.encode_request(&mut request).expect("request encodes");
 
     let mut server = ServerHandshake::new();
     // Everything the answer depends on is settled WHILE the request is
@@ -327,9 +327,9 @@ proptest! {
     // request has to go out first: the tunnel connection reads a response only
     // for a handshake it opened.
     let options = ClientOptions::new("h", "/");
-    let mut client = ClientHandshake::new(options, &mut TestRng(7)).unwrap();
+    let client = ClientHandshake::new(options, &mut TestRng(7)).unwrap();
     let mut request = [0u8; 1024];
-    client.encode_request(&mut request).expect("request encodes");
+    let (_, mut client) = client.encode_request(&mut request).expect("request encodes");
     let progress = client.handle(&out[..n]).expect("a refusal is an answer, not a fault");
     let ClientProgress::Refused { status: seen, consumed } = progress else {
       panic!("a non-101 answer is a refusal")
@@ -489,12 +489,12 @@ proptest! {
 
     let offer = DeflateOffer::new();
     let options = ClientOptions::new(&host, &path).with_deflate(offer);
-    let mut client = ClientHandshake::new(options, &mut TestRng(seed | 1))
+    let client = ClientHandshake::new(options, &mut TestRng(seed | 1))
       .expect("every generated option set is valid to emit");
     // Opens the handshake the answer is read against; the bytes go unused
     // because the request on the wire is the hand-written split one below.
     let mut unsent = [0u8; 2048];
-    client.encode_request(&mut unsent).expect("request encodes");
+    let (_, mut client) = client.encode_request(&mut unsent).expect("request encodes");
 
     // The second line carries exactly what our own client would have offered,
     // so the grant it provokes is one our client must accept.
@@ -681,11 +681,11 @@ fn what_the_client_emits_our_own_server_accepts() {
     let options = ClientOptions::new("h", "/chat").with_extra_headers(*extras);
     let verdict = match ClientHandshake::new(options, &mut TestRng(0xA11CE)) {
       Err(_) => REPEATED,
-      Ok(mut client) => {
+      Ok(client) => {
         let mut request = [0u8; 4096];
         match client.encode_request(&mut request) {
           Err(_) => NO_CONTENT,
-          Ok(n) => {
+          Ok((n, _)) => {
             let mut server = ServerHandshake::new();
             let progress = server.handle(&request[..n]);
             // The property itself: emitted implies accepted.
@@ -716,9 +716,9 @@ fn the_offer_count_bound_is_symmetric_on_both_transports() {
 
   // h1: the cap encodes and reads back.
   let options = ClientOptions::new("h", "/chat").with_subprotocols(at_cap);
-  let mut client = ClientHandshake::new(options, &mut TestRng(7)).expect("the cap is writable");
+  let client = ClientHandshake::new(options, &mut TestRng(7)).expect("the cap is writable");
   let mut request = [0u8; 4096];
-  let n = client
+  let (n, _) = client
     .encode_request(&mut request)
     .expect("request encodes");
   let mut server = ServerHandshake::new();
@@ -766,11 +766,11 @@ fn sixty_subprotocol_offers_round_trip_through_our_own_server() {
   let offered: Vec<&str> = names.iter().map(String::as_str).collect();
 
   let options = ClientOptions::new("example.com", "/chat").with_subprotocols(&offered);
-  let mut client =
+  let client =
     ClientHandshake::new(options, &mut TestRng(0xC0FF_EE01)).expect("sixty short offers fit");
 
   let mut request = [0u8; 4096];
-  let n = client
+  let (n, mut client) = client
     .encode_request(&mut request)
     .expect("request encodes");
   let head = core::str::from_utf8(&request[..n]).expect("the head is ASCII");
@@ -889,9 +889,9 @@ fn answer_one_upgrade(request: &[u8], out: &mut [u8]) -> usize {
 #[test]
 fn a_server_reads_an_upgrade_through_general_and_completes_the_handshake() {
   let options = ClientOptions::new("example.com", "/chat");
-  let mut client = ClientHandshake::new(options, &mut TestRng(0x5EED)).expect("options are valid");
+  let client = ClientHandshake::new(options, &mut TestRng(0x5EED)).expect("options are valid");
   let mut request = [0u8; 1024];
-  let n = client
+  let (n, mut client) = client
     .encode_request(&mut request)
     .expect("request encodes");
   let request = request
@@ -967,10 +967,10 @@ fn a_pooled_client_connection_completes_a_handshake_after_the_edge() {
     .expect("an idle pooled connection has nothing outstanding to lose");
 
   let options = ClientOptions::new("example.com", "/chat");
-  let mut client = ClientHandshake::with_connection(options, &mut TestRng(0xB0A7), tunnel)
+  let client = ClientHandshake::with_connection(options, &mut TestRng(0xB0A7), tunnel)
     .expect("options are valid");
   let mut request = [0u8; 1024];
-  let n = client
+  let (n, mut client) = client
     .encode_request(&mut request)
     .expect("the adopted connection writes its request");
   let request = request

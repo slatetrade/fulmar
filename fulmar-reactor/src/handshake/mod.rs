@@ -117,10 +117,14 @@ pub(crate) async fn drive_client<S: Duplex>(
   if let Some(offer) = options.deflate {
     popts = popts.with_deflate(offer);
   }
-  let mut hs = ClientHandshake::new(popts, &mut rand::rng())?;
+  let hs = ClientHandshake::new(popts, &mut rand::rng())?;
 
   let mut request = vec![0u8; READ_CHUNK];
-  let n = hs.encode_request(&mut request)?;
+  // A refusal hands the handshake back for a retry into a larger buffer. This
+  // driver reports the error instead.
+  let (n, mut hs) = hs
+    .encode_request(&mut request)
+    .map_err(|(_, error)| error)?;
   stream.write_all(request.get(..n).unwrap_or(&[])).await?;
   // The duplex buffers (adapter and TLS records both); flush puts the
   // request on the wire.

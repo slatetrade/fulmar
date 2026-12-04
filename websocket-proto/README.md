@@ -308,8 +308,9 @@ pub fn one_pass() {
 
 ### Client: connect
 
-The mirror: draw the nonce from an RNG, write the request, then feed the
-accumulating response buffer to [`ClientHandshake::handle`] until it answers.
+The mirror: draw the nonce from an RNG and write the request, which hands back
+a [`PendingClientHandshake`] that borrows nothing, then feed the accumulating
+response buffer to [`PendingClientHandshake::handle`] until it answers.
 Every outcome that consumed a head reports how far it reached — RFC 9110 §15.2
 lets any number of 1xx responses precede the real answer, and a driver that
 does not advance past one re-reads it forever.
@@ -319,11 +320,13 @@ use websocket_proto::handshake::h1::{ClientHandshake, ClientOptions, ClientProgr
 
 fn main() {
   let options = ClientOptions::new("example.com", "/chat").with_subprotocols(&["chat"]);
-  let mut client = ClientHandshake::new(options, &mut SampleNonce).expect("valid options");
+  let client = ClientHandshake::new(options, &mut SampleNonce).expect("valid options");
 
-  // 1. Write the request into the caller's buffer.
+  // 1. Write the request into the caller's buffer. This consumes `client` and
+  //    hands back the handshake that reads the answer, which borrows nothing;
+  //    a failure would hand `client` back beside the error, for a retry.
   let mut request = [0u8; 256];
-  let n = client.encode_request(&mut request).expect("the buffer fits");
+  let (n, mut client) = client.encode_request(&mut request).expect("the buffer fits");
   assert_eq!(
     &request[..n],
     b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\
@@ -460,7 +463,8 @@ Copyright (c) 2026 SlateTrade Authors.
 [`SliceAssembler`]: https://docs.rs/websocket-proto/latest/websocket_proto/message/struct.SliceAssembler.html
 [`MessageRef`]: https://docs.rs/websocket-proto/latest/websocket_proto/message/enum.MessageRef.html
 [`Negotiated`]: https://docs.rs/websocket-proto/latest/websocket_proto/negotiation/struct.Negotiated.html
-[`ClientHandshake::handle`]: https://docs.rs/websocket-proto/latest/websocket_proto/handshake/h1/struct.ClientHandshake.html#method.handle
+[`PendingClientHandshake`]: https://docs.rs/websocket-proto/latest/websocket_proto/handshake/h1/struct.PendingClientHandshake.html
+[`PendingClientHandshake::handle`]: https://docs.rs/websocket-proto/latest/websocket_proto/handshake/h1/struct.PendingClientHandshake.html#method.handle
 [`RequestView`]: https://docs.rs/websocket-proto/latest/websocket_proto/handshake/h1/struct.RequestView.html
 [`PendingUpgrade::validate_accept`]: https://docs.rs/websocket-proto/latest/websocket_proto/handshake/h1/struct.PendingUpgrade.html#method.validate_accept
 [`ServerHandshake::encode_response`]: https://docs.rs/websocket-proto/latest/websocket_proto/handshake/h1/struct.ServerHandshake.html#method.encode_response

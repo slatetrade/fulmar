@@ -6515,7 +6515,7 @@ inline 64-entry header table (~2 KB) is replaced by the borrowed `HeadView`.
 
 ### Added
 
-- `ServerHandshake::handle_eof` and `ClientHandshake::handle_eof`: the
+- `ServerHandshake::handle_eof` and `PendingClientHandshake::handle_eof`: the
   transport's read side ended. Idempotent, and they decide nothing on their own
   — the next `handle` resolves the offer that ran out.
 - `h1::MAX_SUBPROTOCOL_OFFER_BYTES` (512): how much the client's offers may

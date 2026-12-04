@@ -1,4 +1,4 @@
-//! Fuzz: ClientHandshake::handle must never panic on arbitrary response
+//! Fuzz: PendingClientHandshake::handle must never panic on arbitrary response
 //! bytes (fixed deterministic nonce).
 #![no_main]
 
@@ -23,10 +23,12 @@ impl rand_core::TryRng for ZeroRng {
 
 fuzz_target!(|data: &[u8]| {
   let options = ClientOptions::new("example.com", "/").with_subprotocols(&["chat"]);
-  let mut hs = ClientHandshake::new(options, &mut ZeroRng).expect("static options are valid");
+  let hs = ClientHandshake::new(options, &mut ZeroRng).expect("static options are valid");
   // The connection reads a response only for a handshake it opened.
   let mut request = [0u8; 512];
-  hs.encode_request(&mut request)
+  let (_, mut hs) = hs
+    .encode_request(&mut request)
+    .map_err(|(_, error)| error)
     .expect("static options encode");
   // Every outcome that consumed a head says how far it reached, and that can
   // never be past what was offered.

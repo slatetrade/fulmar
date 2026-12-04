@@ -70,9 +70,9 @@ use rand_core::Rng as RngCore;
 /// - `Sec-WebSocket-Protocol: ` and CRLF put the widest line at 538 bytes,
 ///   about 3% of the 16 KiB head an `h1-proto` peer reads, so the joined
 ///   field can never be why a head is refused.
-/// - It keeps `ClientHandshake` under a kilobyte on the bare `no_std` tier,
-///   where it may sit on a task stack. No assertion in this crate measures that
-///   size, so it is a design target and not a checked bound.
+/// - It keeps [`PendingClientHandshake`], which an owner holds while the answer
+///   is on its way, under a kilobyte on every tier, where it may sit on a task
+///   stack. An assertion beside that type checks the bound.
 pub const MAX_SUBPROTOCOL_OFFER_BYTES: usize = 512;
 
 /// The refusal, naming the limit. The assertion beside it keeps the number in
@@ -135,6 +135,27 @@ impl OfferedSubprotocols {
       0 => None,
       len => Some(self.buf.get(..len).unwrap_or_default()),
     }
+  }
+
+  /// Whether `chosen` is one of the offers, compared byte for byte, so case
+  /// counts exactly as it does in `&str` equality.
+  ///
+  /// Read through [`value`](Self::value): with nothing offered there is no
+  /// value, and every input answers `false`. A split of the empty buffer would
+  /// yield one empty element instead, and `b""` would match it.
+  ///
+  /// The split is exact. The value is the offers joined with `", "`,
+  /// [`ClientHandshake::new`] admits only tokens, and a token holds neither a
+  /// comma nor a space (RFC 9110 §5.6.2's `tchar`). So the first element starts
+  /// with the offer itself, and every later one with the single space its
+  /// separator left.
+  fn contains(&self, chosen: &[u8]) -> bool {
+    self.value().is_some_and(|joined| {
+      joined
+        .split(|&byte| byte == b',')
+        .map(|offer| offer.strip_prefix(b" ").unwrap_or(offer))
+        .any(|offer| offer == chosen)
+    })
   }
 }
 
@@ -252,8 +273,9 @@ fn consumed(data: &[u8], leftover: &[u8]) -> usize {
   data.len().saturating_sub(leftover.len())
 }
 
-/// Client handshake configuration. Borrowed: keep it (and the slices it
-/// references) alive for the machine's lifetime.
+/// Client handshake configuration. Borrowed, and only until the request is
+/// written: [`ClientHandshake`] holds it, and the [`PendingClientHandshake`]
+/// that [`ClientHandshake::encode_request`] hands back borrows none of it.
 #[derive(Debug, Copy, Clone)]
 pub struct ClientOptions<'a> {
   host: &'a str,
@@ -319,7 +341,7 @@ impl<'a> ClientOptions<'a> {
   }
 }
 
-/// Outcome of feeding response bytes to [`ClientHandshake::handle`].
+/// Outcome of feeding response bytes to [`PendingClientHandshake::handle`].
 ///
 /// Lifetime-free, and every variant that consumed a head says how far it
 /// reached: a driver advances its buffer by that offset rather than by
@@ -398,26 +420,27 @@ impl ClientComplete {
   }
 }
 
-/// The client side of the h1 opening handshake (RFC 6455 §4.1), driving one
-/// `h1-proto` tunnel connection. Construct, write the request with
-/// [`encode_request`], then feed the accumulating response buffer to
-/// [`handle`] until it completes.
+/// The client side of the h1 opening handshake (RFC 6455 §4.1) up to its
+/// request, driving one `h1-proto` tunnel connection. Construct, then write the
+/// request with [`encode_request`], which consumes this handshake and hands back
+/// a [`PendingClientHandshake`]; feed the accumulating response buffer to that
+/// one's [`handle`] until it completes.
 ///
-/// STATEFUL, and one instance serves ONE handshake: [`encode_request`] opens
-/// the connection and [`handle`] advances it, so a response is classified
-/// exactly once and the bytes cannot be replayed. What the answer is checked
-/// against — the key, the offers, the extension offer — is kept here rather
-/// than re-read from a buffer that has moved on.
+/// One handshake, in two types. This one borrows its [`ClientOptions`] and
+/// reads no response; the [`PendingClientHandshake`] borrows nothing and reads
+/// the answer, so a response read before the request was written is a program
+/// that does not compile. What the answer is checked against (the key, the
+/// offers, the extension offer) is carried across rather than re-read from a
+/// buffer that has moved on.
 ///
 /// [`encode_request`]: ClientHandshake::encode_request
-/// [`handle`]: ClientHandshake::handle
+/// [`handle`]: PendingClientHandshake::handle
 #[derive(Debug)]
 pub struct ClientHandshake<'a> {
   connection: Connection<Client, Tunnel>,
   options: ClientOptions<'a>,
-  /// The `Sec-WebSocket-Key` this handshake sent (RFC 6455 §4.1). The expected
-  /// `Sec-WebSocket-Accept` is derived from it when the 101 arrives — once per
-  /// handshake, since no other outcome needs the SHA-1.
+  /// The `Sec-WebSocket-Key` this handshake sends (RFC 6455 §4.1). Drawn at
+  /// construction, so a request retried after a refusal carries the same one.
   key: [u8; constants::SEC_WEBSOCKET_KEY_LEN],
   /// The offers as one field value, joined at construction (see
   /// [`OfferedSubprotocols`]).
@@ -556,24 +579,41 @@ impl<'a> ClientHandshake<'a> {
     &self.key
   }
 
-  /// Writes the RFC 6455 §4.1 upgrade request, returning its length, and opens
-  /// the handshake this connection then reads the answer to.
+  /// Writes the RFC 6455 §4.1 request and hands back the handshake that reads
+  /// the answer, which borrows nothing. A failure changes nothing and hands
+  /// `self` back, so a short `out` can be retried.
   ///
-  /// Once per handshake: a second successful call is caller-side misuse rather
-  /// than a re-render. A call that FAILS changes nothing — the phase and the
-  /// output buffer are as they were — so a short buffer can be retried.
-  pub fn encode_request(&mut self, out: &mut [u8]) -> Result<usize, ClientHandshakeError> {
+  /// The request's length comes back beside the [`PendingClientHandshake`].
+  /// Nothing reads the options again, so their borrow ends here.
+  ///
+  /// On failure the connection's phase and `out` are as they were, and a retry
+  /// with a larger `out` writes byte-identical output with the same key. `out`
+  /// is untouched because every refusal comes before `h1-proto`'s encoder
+  /// writes, but one: a field section that changes between the encoder's walks,
+  /// which this handshake's cannot, since it is fixed before the first walk.
+  // The large `Err` hands the whole handshake back, as `into_tunnel` hands back
+  // its connection. The lint's remedy is a box, an allocation this crate does
+  // not make on any tier.
+  #[allow(clippy::result_large_err)]
+  pub fn encode_request(
+    mut self,
+    out: &mut [u8],
+  ) -> Result<(usize, PendingClientHandshake), (Self, ClientHandshakeError)> {
     // Rendered ONCE, ahead of the walk: `Headers::for_each` is visited three
     // times on the way out and every walk must yield the identical section, so
     // nothing may be formatted into a shared scratch while it runs.
     #[cfg(feature = "deflate")]
     let mut extension_value = [0u8; crate::negotiation::MAX_EXTENSION_VALUE_BYTES];
+    // Matched by value (`DeflateOffer` is `Copy`), so no borrow of `self` is
+    // alive where the refusal below moves it. That refusal is unreachable:
+    // `validated` refused an offer whose window bits are out of range, and the
+    // widest offer renders well inside the scratch.
     #[cfg(feature = "deflate")]
-    let extensions = match &self.options.deflate {
-      Some(offer) => {
-        let written = offer.write(&mut extension_value)?;
-        extension_value.get(..written)
-      }
+    let extensions = match self.options.deflate {
+      Some(offer) => match offer.write(&mut extension_value) {
+        Ok(written) => extension_value.get(..written),
+        Err(error) => return Err((self, error.into())),
+      },
       None => None,
     };
     #[cfg(not(feature = "deflate"))]
@@ -594,10 +634,150 @@ impl<'a> ClientHandshake<'a> {
     let target = Target::Origin {
       path_and_query: self.options.path,
     };
-    self
-      .connection
-      .open_upgrade(&target, &headers, out)
-      .map_err(from_h1)
+    let opened = self.connection.open_upgrade(&target, &headers, out);
+    match opened {
+      // Committed. What `handle` reads moves across, and the options, which
+      // nothing reads from here on, stay behind.
+      Ok(written) => Ok((
+        written,
+        PendingClientHandshake {
+          connection: self.connection,
+          key: self.key,
+          subprotocols: self.subprotocols,
+          #[cfg(feature = "deflate")]
+          deflate: self.options.deflate,
+        },
+      )),
+      Err(error) => Err((self, from_h1(error))),
+    }
+  }
+}
+
+/// A client handshake whose request is written. Owns everything it reads the
+/// answer against: the connection that wrote the request, the key, the offered
+/// subprotocols and the extension offer.
+///
+/// [`ClientHandshake::encode_request`] builds it, and it borrows nothing, so an
+/// owner can keep it in a field beside the configuration the options were
+/// borrowed from. Feed it the accumulating response buffer through
+/// [`handle`](Self::handle) until it completes.
+///
+/// STATEFUL, and one instance serves ONE handshake: [`handle`](Self::handle)
+/// advances the connection, so a response is classified exactly once and the
+/// bytes cannot be replayed.
+///
+/// # Example
+///
+/// An owner that keeps its configuration and the handshake in flight as two
+/// fields. The options borrow the configuration only inside `connect`:
+///
+/// ```
+/// use websocket_proto::handshake::h1::{
+///   ClientHandshake, ClientHandshakeError, ClientOptions, ClientProgress, PendingClientHandshake,
+/// };
+///
+/// struct Config {
+///   host: String,
+///   path: String,
+/// }
+///
+/// struct Owner {
+///   config: Config,
+///   handshake: Option<PendingClientHandshake>,
+/// }
+///
+/// impl Owner {
+///   /// Writes the request into `out`, and keeps the handshake that reads the
+///   /// answer.
+///   fn connect<R: rand_core::Rng>(
+///     &mut self,
+///     rng: &mut R,
+///     out: &mut [u8],
+///   ) -> Result<usize, ClientHandshakeError> {
+///     let options = ClientOptions::new(&self.config.host, &self.config.path);
+///     let handshake = ClientHandshake::new(options, rng)?;
+///     // A failure hands the handshake back beside the error, so an owner could
+///     // retry into a larger `out`. This one gives up.
+///     let (written, pending) = handshake.encode_request(out).map_err(|(_, error)| error)?;
+///     self.handshake = Some(pending);
+///     Ok(written)
+///   }
+///
+///   /// Reads the response bytes that have arrived so far.
+///   fn read(&mut self, data: &[u8]) -> Option<Result<ClientProgress, ClientHandshakeError>> {
+///     self.handshake.as_mut().map(|handshake| handshake.handle(data))
+///   }
+/// }
+///
+/// let mut owner = Owner {
+///   config: Config {
+///     host: String::from("example.com"),
+///     path: String::from("/chat"),
+///   },
+///   handshake: None,
+/// };
+/// let mut request = [0u8; 256];
+/// let n = owner.connect(&mut SampleNonce, &mut request).expect("valid options");
+/// assert!(request[..n].starts_with(b"GET /chat HTTP/1.1\r\n"));
+///
+/// let response: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+///   Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+/// match owner.read(response) {
+///   Some(Ok(ClientProgress::Complete(complete))) => {
+///     assert_eq!(complete.consumed(), response.len());
+///   }
+///   other => panic!("the switch completes the handshake, got {other:?}"),
+/// }
+/// # // RFC 6455 §1.2's sample nonce, so the accept above is §1.3's answer to it.
+/// # struct SampleNonce;
+/// # impl rand_core::TryRng for SampleNonce {
+/// #   type Error = core::convert::Infallible;
+/// #   fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+/// #     Ok(0)
+/// #   }
+/// #   fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+/// #     Ok(0)
+/// #   }
+/// #   fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+/// #     for (slot, byte) in dest.iter_mut().zip(b"the sample nonce".iter().cycle()) {
+/// #       *slot = *byte;
+/// #     }
+/// #     Ok(())
+/// #   }
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct PendingClientHandshake {
+  connection: Connection<Client, Tunnel>,
+  /// The `Sec-WebSocket-Key` this handshake sent (RFC 6455 §4.1). The expected
+  /// `Sec-WebSocket-Accept` is derived from it when the 101 arrives — once per
+  /// handshake, since no other outcome needs the SHA-1.
+  key: [u8; constants::SEC_WEBSOCKET_KEY_LEN],
+  /// The offers as one field value, joined at construction (see
+  /// [`OfferedSubprotocols`]). The selected subprotocol is checked against it.
+  subprotocols: OfferedSubprotocols,
+  /// The permessage-deflate offer the request carried, which a granted
+  /// extension is read against.
+  #[cfg(feature = "deflate")]
+  deflate: Option<crate::negotiation::DeflateOffer>,
+}
+
+// What an owner pays to keep a handshake in flight, checked at module scope so
+// that every `cargo check` on every tier enforces it. The fields, at most:
+// - `Connection<Client, Tunnel>`, 256, the bound `h1-proto` asserts on every
+//   target;
+// - the key, 24;
+// - `OfferedSubprotocols`, 512 plus one `usize`;
+// - `Option<DeflateOffer>`, 7, on the `deflate` tier;
+// - and padding.
+// That is 807 bytes before padding on a 64-bit target, and 1024 holds it.
+const _: () = assert!(core::mem::size_of::<PendingClientHandshake>() <= 1024);
+
+impl PendingClientHandshake {
+  /// The base64 `Sec-WebSocket-Key` the request carried (exposed for tests and
+  /// diagnostics).
+  pub const fn key(&self) -> &[u8; constants::SEC_WEBSOCKET_KEY_LEN] {
+    &self.key
   }
 
   /// Classifies the accumulated response buffer, ADVANCING the connection.
@@ -695,7 +875,7 @@ impl<'a> ClientHandshake<'a> {
         let Ok(chosen) = core::str::from_utf8(chosen) else {
           return Err(ClientHandshakeError::SubprotocolNotOffered);
         };
-        if !self.options.subprotocols.contains(&chosen) || !is_token(chosen.as_bytes()) {
+        if !self.subprotocols.contains(chosen.as_bytes()) || !is_token(chosen.as_bytes()) {
           return Err(ClientHandshakeError::SubprotocolNotOffered);
         }
         Negotiated::with_subprotocol(chosen)?
@@ -719,7 +899,7 @@ impl<'a> ClientHandshake<'a> {
     #[cfg(feature = "deflate")]
     let negotiated = {
       let mut negotiated = negotiated;
-      match (&self.options.deflate, fields.granted_extensions().present()) {
+      match (&self.deflate, fields.granted_extensions().present()) {
         (_, false) => {}
         (None, true) => return Err(ClientHandshakeError::ExtensionNotOffered),
         (Some(offer), true) => {
@@ -848,15 +1028,15 @@ mod tests {
 
   /// A handshake whose request has been written: the connection is waiting for
   /// the answer, which is the only phase `handle` reads one in.
-  fn opened() -> ClientHandshake<'static> {
-    let mut hs = handshake();
+  fn opened() -> PendingClientHandshake {
     let mut out = [0u8; 1024];
-    hs.encode_request(&mut out)
+    let (_, hs) = handshake()
+      .encode_request(&mut out)
       .expect("the fixture request encodes");
     hs
   }
 
-  fn response_for(hs: &ClientHandshake<'_>, extra: &str) -> Vec<u8> {
+  fn response_for(hs: &PendingClientHandshake, extra: &str) -> Vec<u8> {
     let accept = accept_value(hs.key());
     let mut s = String::from(
       "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
@@ -897,9 +1077,8 @@ mod tests {
 
   #[test]
   fn request_contains_the_required_lines() {
-    let mut hs = handshake();
     let mut buf = [0u8; 1024];
-    let n = hs.encode_request(&mut buf).unwrap();
+    let (n, _) = handshake().encode_request(&mut buf).unwrap();
     let req = core::str::from_utf8(&buf[..n]).unwrap();
     assert!(req.starts_with("GET /chat HTTP/1.1\r\n"), "{req}");
     assert!(req.contains("\r\nHost: server.example.com\r\n"));
@@ -918,30 +1097,67 @@ mod tests {
     assert!(req.ends_with("\r\n\r\n"));
   }
 
-  /// The request is written ONCE: a second call answers a connection whose
-  /// handshake has already begun.
-  #[test]
-  fn the_request_is_written_once() {
-    let mut hs = opened();
-    let mut buf = [0u8; 1024];
-    assert!(matches!(
-      hs.encode_request(&mut buf).unwrap_err(),
-      ClientHandshakeError::Http(_)
-    ));
+  /// The retry the failure path promises, over handshakes `make` builds from the
+  /// same seed each time, so every one of them draws the same key. Returns the
+  /// request a first-time encode writes.
+  ///
+  /// An `out` one byte short of the request hands the handshake back with
+  /// `BufferTooSmall`, having written nothing; the handshake handed back keeps
+  /// its key; and the retry writes the first-time request, byte for byte.
+  fn retried_after_one_byte_short(make: impl Fn() -> ClientHandshake<'static>) -> Vec<u8> {
+    let mut first = [0u8; 1024];
+    let (n, _) = make().encode_request(&mut first).unwrap();
+    let first = first.get(..n).unwrap();
+
+    let hs = make();
+    let key = *hs.key();
+    let mut short = vec![0xAA; n - 1];
+    let (hs, error) = hs.encode_request(&mut short).unwrap_err();
+    let ClientHandshakeError::BufferTooSmall(detail) = error else {
+      panic!("an `out` one byte short, got {error:?}")
+    };
+    assert_eq!((detail.needed(), detail.have()), (n, n - 1));
+    assert!(
+      short.iter().all(|&byte| byte == 0xAA),
+      "a refusal writes nothing"
+    );
+    assert_eq!(hs.key(), &key, "the handshake handed back keeps its key");
+
+    let mut out = vec![0u8; n];
+    let (m, pending) = hs.encode_request(&mut out).unwrap();
+    assert_eq!(
+      out.get(..m),
+      Some(first),
+      "the retry writes the same request"
+    );
+    assert_eq!(pending.key(), &key);
+    first.to_vec()
   }
 
+  /// A short `out` is refused with the handshake handed back whole, so the
+  /// caller grows its buffer and asks again.
   #[test]
   fn buffer_too_small_is_reported() {
-    let mut hs = handshake();
-    let mut small = [0u8; 32];
-    assert!(matches!(
-      hs.encode_request(&mut small).unwrap_err(),
-      ClientHandshakeError::BufferTooSmall(_)
-    ));
-    // Nothing was written and no handshake was opened, so the caller grows its
-    // buffer and asks again.
-    let mut buf = [0u8; 1024];
-    assert!(hs.encode_request(&mut buf).is_ok());
+    retried_after_one_byte_short(handshake);
+  }
+
+  /// The same retry with an extension offer. The deflate value is rendered before
+  /// `open_upgrade` measures the request, so the refusal comes after a render,
+  /// and the retry renders it again: its extension bytes are the first-time
+  /// request's.
+  #[cfg(feature = "deflate")]
+  #[test]
+  fn buffer_too_small_with_a_deflate_offer_retries_to_the_same_extension() {
+    use crate::negotiation::DeflateOffer;
+
+    let request = retried_after_one_byte_short(|| {
+      let options = ClientOptions::new("server.example.com", "/chat")
+        .with_deflate(DeflateOffer::new().with_server_no_context_takeover(true));
+      ClientHandshake::new(options, &mut CountingRng(0)).unwrap()
+    });
+    let line: &[u8] = b"\r\nSec-WebSocket-Extensions: permessage-deflate; \
+      server_no_context_takeover; client_max_window_bits\r\n";
+    assert!(request.windows(line.len()).any(|window| window == line));
   }
 
   #[test]
@@ -1225,9 +1441,9 @@ mod tests {
     {
       let options = ClientOptions::new("server.example.com", "/chat")
         .with_deflate(crate::negotiation::DeflateOffer::new());
-      let mut hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+      let hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
       let mut out = [0u8; 1024];
-      hs.encode_request(&mut out).unwrap();
+      let (_, mut hs) = hs.encode_request(&mut out).unwrap();
       let resp = response_for(&hs, "Sec-WebSocket-Extensions: permessage-deflate;\r\n");
       assert!(matches!(
         hs.handle(&resp).unwrap_err(),
@@ -1249,9 +1465,9 @@ mod tests {
       ClientOptions::new("h", "/").with_deflate(crate::negotiation::DeflateOffer::new());
     #[cfg(not(feature = "deflate"))]
     let options = ClientOptions::new("h", "/");
-    let mut hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+    let hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
     let mut out = [0u8; 1024];
-    hs.encode_request(&mut out).unwrap();
+    let (_, mut hs) = hs.encode_request(&mut out).unwrap();
 
     let mut extra = String::new();
     for line in lines {
@@ -1534,6 +1750,53 @@ mod tests {
     ));
   }
 
+  /// A selected subprotocol is one of the offers, byte for byte. Offered
+  /// `a` and `bc`, each is accepted; a substring of the joined value, a case
+  /// variant, the joined value itself and a name never offered are refused.
+  #[test]
+  fn a_selection_must_be_one_offer_exactly() {
+    let offering_a_and_bc = || {
+      let options = ClientOptions::new("h", "/").with_subprotocols(&["a", "bc"]);
+      let mut out = [0u8; 1024];
+      let (_, hs) = ClientHandshake::new(options, &mut CountingRng(0))
+        .unwrap()
+        .encode_request(&mut out)
+        .unwrap();
+      hs
+    };
+    for chosen in ["a", "bc"] {
+      let mut hs = offering_a_and_bc();
+      let resp = response_for(&hs, &format!("Sec-WebSocket-Protocol: {chosen}\r\n"));
+      let ClientProgress::Complete(done) = hs.handle(&resp).unwrap() else {
+        panic!("{chosen:?} was offered")
+      };
+      assert_eq!(done.negotiated().subprotocol(), Some(chosen));
+    }
+    for chosen in ["b", "A", "a, bc", "c"] {
+      let mut hs = offering_a_and_bc();
+      let resp = response_for(&hs, &format!("Sec-WebSocket-Protocol: {chosen}\r\n"));
+      assert!(
+        matches!(
+          hs.handle(&resp).unwrap_err(),
+          ClientHandshakeError::SubprotocolNotOffered
+        ),
+        "{chosen:?}"
+      );
+    }
+  }
+
+  /// With nothing offered there is no value, so no input is an offer, the
+  /// empty one included. `handle` refuses an empty selection anyway, as not a
+  /// token; this pins the helper's own answer.
+  #[test]
+  fn no_offers_contain_nothing() {
+    let none = OfferedSubprotocols::empty();
+    let inputs: [&[u8]; 5] = [b"", b"a", b",", b", ", b" "];
+    for input in inputs {
+      assert!(!none.contains(input), "{input:?}");
+    }
+  }
+
   #[test]
   fn split_connection_header_lines_are_conforming() {
     // RFC 9110 §5.3: a proxy may split a list across repeated field lines.
@@ -1571,12 +1834,12 @@ mod tests {
 
     /// One offering handshake per response — a connection classifies one — with
     /// the request it wrote.
-    fn offering() -> (ClientHandshake<'static>, Vec<u8>) {
+    fn offering() -> (PendingClientHandshake, Vec<u8>) {
       let options = ClientOptions::new("h", "/")
         .with_deflate(DeflateOffer::new().with_server_no_context_takeover(true));
-      let mut hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+      let hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
       let mut buf = [0u8; 1024];
-      let n = hs.encode_request(&mut buf).unwrap();
+      let (n, hs) = hs.encode_request(&mut buf).unwrap();
       let request = buf.get(..n).unwrap().to_vec();
       (hs, request)
     }
@@ -1660,10 +1923,10 @@ mod tests {
     let names: Vec<String> = (0..60).map(|i| format!("p{i}")).collect();
     let offers: Vec<&str> = names.iter().map(String::as_str).collect();
     let options = ClientOptions::new("h", "/").with_subprotocols(&offers);
-    let mut hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+    let hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
 
     let mut buf = [0u8; 4096];
-    let n = hs.encode_request(&mut buf).unwrap();
+    let (n, _) = hs.encode_request(&mut buf).unwrap();
     let req = core::str::from_utf8(&buf[..n]).unwrap();
     assert_eq!(req.matches("Sec-WebSocket-Protocol").count(), 1, "{req}");
     assert!(
@@ -1686,8 +1949,8 @@ mod tests {
     exact.push(last.as_str());
     assert_eq!(exact.join(", ").len(), MAX_SUBPROTOCOL_OFFER_BYTES);
     let options = ClientOptions::new("h", "/").with_subprotocols(&exact);
-    let mut hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
-    let n = hs.encode_request(&mut buf).unwrap();
+    let hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+    let (n, _) = hs.encode_request(&mut buf).unwrap();
     let req = core::str::from_utf8(&buf[..n]).unwrap();
     assert!(
       req.contains(&format!(
@@ -1838,11 +2101,11 @@ mod tests {
   #[test]
   fn repeated_encodes_of_one_handshake_are_byte_identical() {
     let options = ClientOptions::new("h", "/").with_subprotocols(&["chat", "superchat", "v2"]);
-    let mut first = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
-    let mut second = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+    let first = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+    let second = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
     let (mut a, mut b) = ([0u8; 1024], [0u8; 1024]);
-    let n = first.encode_request(&mut a).unwrap();
-    let m = second.encode_request(&mut b).unwrap();
+    let (n, _) = first.encode_request(&mut a).unwrap();
+    let (m, _) = second.encode_request(&mut b).unwrap();
     assert_eq!(a.get(..n), b.get(..m));
     assert!(
       core::str::from_utf8(&a[..n])
@@ -1860,17 +2123,17 @@ mod tests {
     let options = ClientOptions::new("server.example.com", "/chat")
       .with_subprotocols(&["chat", "superchat"])
       .with_extra_headers(&[("Origin", "http://example.com")]);
-    let mut via_new = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+    let via_new = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
     let tunnel = Connection::<Client, General>::new()
       .into_tunnel()
       .expect("a fresh client connection has nothing outstanding");
-    let mut via_adopted =
+    let via_adopted =
       ClientHandshake::with_connection(options, &mut CountingRng(0), tunnel).unwrap();
 
     let mut a = [0u8; 1024];
     let mut b = [0u8; 1024];
-    let n = via_new.encode_request(&mut a).unwrap();
-    let m = via_adopted.encode_request(&mut b).unwrap();
+    let (n, _) = via_new.encode_request(&mut a).unwrap();
+    let (m, _) = via_adopted.encode_request(&mut b).unwrap();
     assert_eq!(a.get(..n), b.get(..m));
   }
 
@@ -1879,17 +2142,31 @@ mod tests {
   /// spent is still accepted here — and the refusal instead lands where the
   /// bytes would be written, exactly as it would on a connection this crate
   /// misused itself.
+  ///
+  /// The refusal hands back the handshake over the SAME connection, so asking
+  /// again is refused again. A second request after a success does not compile,
+  /// because `encode_request` consumes the handshake; only a refusal hands it
+  /// back to ask again.
   #[test]
   fn adopting_a_spent_connection_is_refused_where_the_bytes_would_be_written() {
     let options = ClientOptions::new("server.example.com", "/chat");
-    let mut hs =
-      ClientHandshake::with_connection(options, &mut CountingRng(0), spent_client_tunnel())
-        .expect("the constructor performs no check on the connection");
+    let hs = ClientHandshake::with_connection(options, &mut CountingRng(0), spent_client_tunnel())
+      .expect("the constructor performs no check on the connection");
     let mut out = [0u8; 1024];
-    assert!(matches!(
-      hs.encode_request(&mut out).unwrap_err(),
-      ClientHandshakeError::Http(_)
-    ));
+    let (hs, error) = hs.encode_request(&mut out).unwrap_err();
+    assert!(matches!(error, ClientHandshakeError::Http(_)), "{error:?}");
+    let (_, error) = hs.encode_request(&mut out).unwrap_err();
+    assert!(matches!(error, ClientHandshakeError::Http(_)), "{error:?}");
+  }
+
+  /// What an owner stores borrows nothing. This alone cannot fail: for a
+  /// type with a lifetime parameter, naming it here infers `'static` and
+  /// compiles. The owner doctest on `PendingClientHandshake`, which names the
+  /// type in a struct field, is what would stop compiling.
+  #[test]
+  fn a_pending_handshake_borrows_nothing() {
+    fn borrows_nothing<T: 'static>() {}
+    borrows_nothing::<PendingClientHandshake>();
   }
 
   /// [`ClientHandshake::with_connection`] validates `options` on the same path
@@ -1925,9 +2202,9 @@ mod tests {
         .with_server_max_window_bits(Some(12))
         .with_client_max_window_bits(Some(11)),
     );
-    let mut hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+    let hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
     let mut buf = [0u8; 1024];
-    hs.encode_request(&mut buf).unwrap();
+    let (_, mut hs) = hs.encode_request(&mut buf).unwrap();
 
     let resp = response_for(
       &hs,

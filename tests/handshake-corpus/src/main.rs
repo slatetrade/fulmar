@@ -383,14 +383,17 @@ mod corpus {
     if offer_deflate {
       options = options.with_deflate(DeflateOffer::new());
     }
-    let mut handshake = match ClientHandshake::new(options, &mut CountingRng(0)) {
+    let handshake = match ClientHandshake::new(options, &mut CountingRng(0)) {
       Ok(handshake) => handshake,
       Err(error) => return Verdict::from_debug("options-error", format!("{error:?}")),
     };
     let mut buf = [0u8; 8192];
-    if let Err(error) = handshake.encode_request(&mut buf) {
-      return Verdict::from_debug("encode-error", format!("{error:?}"));
-    }
+    let mut handshake = match handshake.encode_request(&mut buf) {
+      Ok((_, handshake)) => handshake,
+      // The error alone: the handshake handed back beside it is no part of the
+      // verdict.
+      Err((_, error)) => return Verdict::from_debug("encode-error", format!("{error:?}")),
+    };
 
     let accept = accept_for(handshake.key());
     let mut response = String::from("HTTP/1.1 101 Switching Protocols\r\n");
@@ -577,14 +580,15 @@ mod corpus {
     if !offers.is_empty() {
       options = options.with_subprotocols(offers);
     }
-    let mut handshake = match ClientHandshake::new(options, &mut CountingRng(0)) {
+    let handshake = match ClientHandshake::new(options, &mut CountingRng(0)) {
       Ok(handshake) => handshake,
       Err(error) => return Verdict::from_debug("options-error", format!("{error:?}")),
     };
     let mut buf = [0u8; 32768];
     let written = match handshake.encode_request(&mut buf) {
-      Ok(written) => written,
-      Err(error) => return Verdict::from_debug("encode-error", format!("{error:?}")),
+      Ok((written, _)) => written,
+      // The error alone, as in `h1_client`.
+      Err((_, error)) => return Verdict::from_debug("encode-error", format!("{error:?}")),
     };
     let request = buf.get(..written).unwrap_or_default();
 

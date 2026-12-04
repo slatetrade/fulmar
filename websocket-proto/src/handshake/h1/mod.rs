@@ -17,7 +17,7 @@ mod server;
 // against rather than a second one from a version that has since diverged.
 pub use client::{
   ClientComplete, ClientHandshake, ClientHandshakeError, ClientOptions, ClientProgress,
-  InvalidOptionsDetail, MAX_SUBPROTOCOL_OFFER_BYTES,
+  InvalidOptionsDetail, MAX_SUBPROTOCOL_OFFER_BYTES, PendingClientHandshake,
 };
 pub use server::{
   Accept, AcceptRefused, PendingUpgrade, Rejection, RequestView, ServerHandshake,

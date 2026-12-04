@@ -2,18 +2,19 @@
 //!
 //! Over HTTP/1.1 this crate adds the WebSocket rules to one `h1-proto`
 //! tunnel connection: [`h1::ClientHandshake`] emits the upgrade request and
-//! validates the response; [`h1::ServerHandshake`] classifies the request and
-//! emits the response or a rejection. Both are **stateful** — one instance
-//! serves one handshake and each call ADVANCES it — so feed the whole
-//! accumulated buffer from its unconsumed start, and every outcome that
-//! consumed a head says where the bytes behind it begin. `h1-proto`'s head
-//! cap applies (16 KiB).
+//! hands back the [`h1::PendingClientHandshake`] that validates the response;
+//! [`h1::ServerHandshake`] classifies the request and emits the response or a
+//! rejection. Both sides are **stateful** — one handshake per instance, and
+//! each call ADVANCES it — so feed the whole accumulated buffer from its
+//! unconsumed start, and every outcome that consumed a head says where the
+//! bytes behind it begin. `h1-proto`'s head cap applies (16 KiB).
 //!
 //! Over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220) the HTTP stack owns the
 //! bytes; the `connect` module (plan 3b) expresses the same negotiation as
 //! header data instead.
 //!
 //! [`h1::ClientHandshake`]: crate::handshake::h1::ClientHandshake
+//! [`h1::PendingClientHandshake`]: crate::handshake::h1::PendingClientHandshake
 //! [`h1::ServerHandshake`]: crate::handshake::h1::ServerHandshake
 
 mod extra;

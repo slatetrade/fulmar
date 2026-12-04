@@ -200,10 +200,13 @@ fn client_handshake(stream: &mut TcpStream, path: &str) -> std::io::Result<(Nego
   let host = format!("{HOST}:{PORT}");
   let options = ClientOptions::new(&host, path).with_deflate(DeflateOffer::new());
   let mut rng = SeedRng::from_entropy();
-  let mut handshake = ClientHandshake::new(options, &mut rng).expect("valid client options");
+  let handshake = ClientHandshake::new(options, &mut rng).expect("valid client options");
 
   let mut out = vec![0u8; 1024];
-  let n = handshake.encode_request(&mut out).expect("encode request");
+  let (n, mut handshake) = handshake
+    .encode_request(&mut out)
+    .map_err(|(_, error)| error)
+    .expect("encode request");
   stream.write_all(&out[..n])?;
 
   let mut buf = Vec::new();
