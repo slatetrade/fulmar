@@ -304,6 +304,37 @@ pub(crate) enum Lifecycle {
   Terminal,
 }
 
+/// Access to the role. It needs no bound on `I` or `Ro`, so it is as generic as
+/// the struct: [`role::Server`] is a unit role and has nothing to reach through
+/// it, and [`role::Client`] is the one with state, the RNG.
+impl<I, Ro> Connection<I, Ro> {
+  /// The role this connection was built with.
+  pub const fn role(&self) -> &Ro {
+    &self.role
+  }
+
+  /// The role, mutably. For a client it reaches the RNG that draws the mask
+  /// keys, through [`Client::rng_mut`](role::Client::rng_mut), whose doc says
+  /// what sharing that stream requires.
+  pub fn role_mut(&mut self) -> &mut Ro {
+    &mut self.role
+  }
+
+  /// Ends the connection and gives its role back.
+  ///
+  /// **Output still queued is discarded**: a Close, a Pong owed to the peer or
+  /// a keepalive Ping that has not left yet goes with the rest of the
+  /// connection's state. Drain [`poll_transmit`](Connection::poll_transmit)
+  /// first, until it returns `Ok(None)`, and write what it hands back.
+  ///
+  /// A client's role carries its RNG, still at the point the last mask key left
+  /// it, so [`Client::into_rng`](role::Client::into_rng) of the returned role
+  /// continues the same stream.
+  pub fn into_role(self) -> Ro {
+    self.role
+  }
+}
+
 impl<I, Ro> Connection<I, Ro>
 where
   I: Instant,
@@ -1130,5 +1161,93 @@ pub(crate) mod tests {
         prop_assert_eq!(run(&mut server(), &[&wire]), expected_content);
       }
     }
+  }
+}
+
+/// The role accessors, on a client and a server connection. Plain `core` code on
+/// fixed buffers, so these run on every tier.
+#[cfg(test)]
+mod role_access_tests {
+  use super::{
+    Connection, ConnectionConfig, Nanos,
+    role::{Client, Server, tests::Counter},
+  };
+  use crate::negotiation::Negotiated;
+  use rand_core::Rng as _;
+
+  /// A client connection on a seeded RNG that starts at `seed`.
+  fn client(seed: u8) -> Connection<Nanos, Client<Counter>> {
+    Connection::new(
+      &Negotiated::none(),
+      ConnectionConfig::default(),
+      Client::new(Counter(seed)),
+      Nanos(0),
+    )
+  }
+
+  /// The connection draws mask keys by sending frames, and
+  /// `into_role().into_rng()` continues the SAME stream: its next draw is the
+  /// next draw of an identical RNG advanced by the same count.
+  ///
+  /// The count, by arithmetic and not by a run of the test. One frame is one
+  /// `Client::next_mask`, which is one `fill_bytes` of a `[u8; 4]`, and
+  /// `Counter` advances by the length it fills. Two frames are 2 x 4 = 8 bytes,
+  /// so the stream stands at 8 and the next draw is bytes 8..12. A second mask
+  /// draw per frame would leave it at 2 x 2 x 4 = 16, and the draw would be
+  /// bytes 16..20.
+  #[test]
+  fn into_role_into_rng_continues_the_stream_the_frames_drew_from() {
+    let mut conn = client(0);
+    let mut out = [0u8; 16];
+    conn.encode_text("a", &mut out).unwrap();
+    conn.encode_text("b", &mut out).unwrap();
+    // Drain first, as `into_role`'s doc says. Nothing is queued, so this is
+    // `None`, and it draws no mask key: only a frame written does.
+    assert_eq!(conn.poll_transmit(Nanos(0), &mut out).unwrap(), None);
+
+    let mut rng = conn.into_role().into_rng();
+    let mut next = [0u8; 4];
+    rng.fill_bytes(&mut next);
+
+    let mut reference = Counter(0);
+    let mut advanced = [0u8; 8];
+    reference.fill_bytes(&mut advanced);
+    let mut expected = [0u8; 4];
+    reference.fill_bytes(&mut expected);
+    assert_eq!(next, expected);
+  }
+
+  /// `role_mut` reaches the RNG the connection draws its mask keys from: a draw
+  /// through it advances that stream, so the next frame's key is the one after.
+  #[test]
+  fn role_mut_shares_the_stream_with_the_next_frame() {
+    let mut conn = client(0);
+    let mut out = [0u8; 16];
+    // A masked frame of a one-byte payload is 2 header bytes, then the key.
+    conn.encode_text("a", &mut out).unwrap();
+    assert_eq!(&out[2..6], &[0u8, 1, 2, 3]);
+
+    let mut taken = [0u8; 4];
+    conn.role_mut().rng_mut().fill_bytes(&mut taken);
+    assert_eq!(taken, [4, 5, 6, 7]);
+    let _: &Client<Counter> = conn.role();
+
+    conn.encode_text("b", &mut out).unwrap();
+    assert_eq!(&out[2..6], &[8u8, 9, 10, 11]);
+  }
+
+  /// Nothing changes for `Server`: the accessors are generic and a unit role
+  /// comes back out.
+  #[test]
+  fn a_server_connection_gives_its_unit_role_back() {
+    let mut conn: Connection<Nanos, Server> = Connection::new(
+      &Negotiated::none(),
+      ConnectionConfig::default(),
+      Server::new(),
+      Nanos(0),
+    );
+    let _: &Server = conn.role();
+    let _: &mut Server = conn.role_mut();
+    let _: Server = conn.into_role();
   }
 }
