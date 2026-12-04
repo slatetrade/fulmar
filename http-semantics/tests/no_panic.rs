@@ -13,6 +13,7 @@
 //!
 //! Coverage: `parameterised_list`, `parse_qvalue`, `weight_for`,
 //! `parse_http_date`, `format_imf_fixdate`, `HttpDate::from_unix_seconds`,
+//! `parse_retry_after_from`, `RetryAfter::seconds_from`,
 //! `EntityTag::parse`, `TagList::parse`, `RangesSpecifier::parse`,
 //! `RangesSpecifier::resolve`, `ContentRange::parse`, `ContentRange::encode`,
 //! `auth::auth_param`, `auth::token68_end`, `auth::credentials`,
@@ -32,9 +33,12 @@
 //! conversion behind them, and the writer, whose one bounds check stands
 //! between a caller's buffer and twenty-nine bytes; the way into an `HttpDate`
 //! from a clock, a range check in front of a floor split and the calendar
-//! behind it; and §11's authentication leaves — the `auth-param` production
-//! with its `BWS`, the `token68` run behind it, and the three entry points that
-//! read one credential, a list of challenges, and a bare parameter list. Then
+//! behind it; §10.2.3's `Retry-After`, a split on all digits in front of a
+//! checked fold and §5.6.7's reader, and the wait it names counted from a
+//! receipt instant by an exact difference behind a floor; and §11's
+//! authentication leaves — the `auth-param` production with its `BWS`, the
+//! `token68` run behind it, and the three entry points that read one
+//! credential, a list of challenges, and a bare parameter list. Then
 //! RFC 2046 §5.1's multipart framer: both of its feeds, the carry and the
 //! scratch head, through the one instantiation its event code needs. And the
 //! `multipart/byteranges` reader built on that framer, whose parts come back by
@@ -211,7 +215,9 @@ use core::hint::black_box;
 use http_semantics::{
   __no_panic_internals::{ValueTail, auth_param, parse_qvalue, token68_end},
   auth::{auth_info, challenges, credentials},
-  date::{HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from},
+  date::{
+    DateError, HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from,
+  },
   grammar::{ParamSyntax, ParamValue, parameterised_list},
   media::{media_type, mime_content_type, weight_for},
   multipart::{Event, Framer, MultipartError},
@@ -220,6 +226,7 @@ use http_semantics::{
     encoding_acceptability, vary,
   },
   range::{ContentRange, RangesSpecifier, Resolved, multipart::ByteRangesReader},
+  retry_after::{RetryAfter, RetryAfterError, parse_retry_after_from},
   validator::{EntityTag, TagList},
 };
 
@@ -910,6 +917,141 @@ fn from_unix_seconds_is_panic_free() {
   // range check refuses before the split divides them.
   for unix_seconds in [i64::MIN, -62_167_219_201, 253_402_300_800, i64::MAX] {
     assert_eq!(shim_from_unix_seconds(black_box(unix_seconds)), u16::MAX);
+  }
+}
+
+// ── Retry-After, read and counted ─────────────────────────────────────────────
+
+/// 1999-12-31T23:59:59Z, the instant RFC 9110 §10.2.3's own date example names.
+const LAST_SECOND_OF_1999: i64 = 946_684_799;
+
+no_panic_shim! {
+  /// Shim over `retry_after::parse_retry_after_from` — RFC 9110 §10.2.3's
+  /// reader: the empty check, the split on all digits, the checked `1*DIGIT`
+  /// fold into a `u64`, and §5.6.7's reader behind them for a value that is
+  /// not all digits.
+  ///
+  /// `now_unix_seconds` arrives opaque, as it does for `shim_parse_http_date`,
+  /// so the fifty-year window behind the date form is compiled over every
+  /// `i64` rather than folded for one. `parse_retry_after` is the same split
+  /// with `parse_http_date` as its date reader, whose anchor is a constant
+  /// LLVM folds, so it has no shim of its own: the split's body is the one
+  /// compiled here, and that reader is `shim_parse_http_date`'s subject.
+  ///
+  /// Answers the whole result, so nothing here is optimized out as unused, and
+  /// every call site asserts the exact answer rather than a digest of it.
+  fn shim_parse_retry_after_from(
+    value: &[u8],
+    now_unix_seconds: i64,
+  ) -> Result<RetryAfter, RetryAfterError> {
+    parse_retry_after_from(value, now_unix_seconds)
+  }
+}
+
+#[test]
+fn parse_retry_after_from_is_panic_free() {
+  let last_second_of_1999 =
+    RetryAfter::At(HttpDate::from_unix_seconds(LAST_SECOND_OF_1999).expect("1999-12-31T23:59:59Z"));
+  // Each form, and each refusal with its reason: a delay at both ends of a
+  // `u64` and behind leading zeros, past its end, an empty value, values that
+  // are not all digits and are no date either, and §10.2.3's own date in all
+  // three of §5.6.7's formats.
+  for (value, want) in [
+    (b"120".as_slice(), Ok(RetryAfter::Delay(120))),
+    (b"0", Ok(RetryAfter::Delay(0))),
+    (b"18446744073709551615", Ok(RetryAfter::Delay(u64::MAX))),
+    (b"000000000000000000000120", Ok(RetryAfter::Delay(120))),
+    (&[b'0'; 64], Ok(RetryAfter::Delay(0))),
+    (b"18446744073709551616", Err(RetryAfterError::DelayOverflow)),
+    (&[b'9'; 64], Err(RetryAfterError::DelayOverflow)),
+    (b"", Err(RetryAfterError::Empty)),
+    (b"-5", Err(RetryAfterError::Date(DateError::Length))),
+    (b" 12", Err(RetryAfterError::Date(DateError::Length))),
+    (b"+120", Err(RetryAfterError::Date(DateError::DayName))),
+    (b"Fri, 31 Dec 1999 23:59:59 GMT", Ok(last_second_of_1999)),
+    (b"Fri Dec 31 23:59:59 1999", Ok(last_second_of_1999)),
+    (b"Friday, 31-Dec-99 23:59:59 GMT", Ok(last_second_of_1999)),
+  ] {
+    assert_eq!(
+      shim_parse_retry_after_from(black_box(value), black_box(NOW_2026)),
+      want,
+      "{value:?}"
+    );
+  }
+  // The clock, across its whole domain as `shim_parse_http_date` drives it.
+  // From 2060-01-01 a `99` is 2099, and from either end of `i64` §5.6.7's rule
+  // names a year no `u16` holds, so the window's refusal is compiled here
+  // rather than pruned. A delay reads the same against all three.
+  let last_second_of_2099 =
+    RetryAfter::At(HttpDate::from_unix_seconds(4_102_444_799).expect("2099-12-31T23:59:59Z"));
+  for (now, want) in [
+    (2_840_140_800, Ok(last_second_of_2099)),
+    (
+      i64::MIN,
+      Err(RetryAfterError::Date(DateError::FiftyYearWindow)),
+    ),
+    (
+      i64::MAX,
+      Err(RetryAfterError::Date(DateError::FiftyYearWindow)),
+    ),
+  ] {
+    assert_eq!(
+      shim_parse_retry_after_from(
+        black_box(b"Friday, 31-Dec-99 23:59:59 GMT".as_slice()),
+        black_box(now)
+      ),
+      want
+    );
+    assert_eq!(
+      shim_parse_retry_after_from(black_box(b"120".as_slice()), black_box(now)),
+      Ok(RetryAfter::Delay(120))
+    );
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `RetryAfter::seconds_from` — the wait a `Retry-After` value
+  /// names, counted from the instant its response was received: a delay as it
+  /// stands, or the date's epoch conversion and an exact `abs_diff` behind the
+  /// floor at zero.
+  ///
+  /// The receiver arrives as an opaque REFERENCE and the instant opaque beside
+  /// it, so neither which variant it is nor which side of the date the instant
+  /// lies on is a constant here: both arms are compiled, and both sides of the
+  /// floor. Parsing is left out, for the reason `shim_format_imf_fixdate`
+  /// gives.
+  ///
+  /// Answers the wait, so nothing here is optimized out as unused.
+  fn shim_seconds_from(retry_after: &RetryAfter, received_unix_seconds: i64) -> u64 {
+    retry_after.seconds_from(received_unix_seconds)
+  }
+}
+
+#[test]
+fn seconds_from_is_panic_free() {
+  let last_second_of_1999 =
+    RetryAfter::At(HttpDate::from_unix_seconds(LAST_SECOND_OF_1999).expect("1999-12-31T23:59:59Z"));
+  // A date with the instant two minutes before it, at it, and after it, and
+  // from both ends of `i64`. The earliest is the one whose true answer no
+  // `i64` holds.
+  for (received, want) in [
+    (946_684_679, 120),
+    (LAST_SECOND_OF_1999, 0),
+    (946_684_899, 0),
+    (i64::MIN, 9_223_372_037_801_460_607),
+    (i64::MAX, 0),
+  ] {
+    assert_eq!(
+      shim_seconds_from(black_box(&last_second_of_1999), black_box(received)),
+      want
+    );
+  }
+  // A delay, the same wait from every instant.
+  for received in [i64::MIN, 0, i64::MAX] {
+    assert_eq!(
+      shim_seconds_from(black_box(&RetryAfter::Delay(u64::MAX)), black_box(received)),
+      u64::MAX
+    );
   }
 }
 

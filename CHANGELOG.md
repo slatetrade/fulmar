@@ -120,6 +120,58 @@ marked **Breaking**.
   to seal, asked the buffer for a slice it never returned. For an `S` whose
   `as_mut` has a side effect that was a call for a write that never happened.
 
+## `http-semantics` — `retry_after`, RFC 9110 §10.2.3 read as a date or a delay
+
+A client that is told to wait, by a 503 or by a redirect, reads `Retry-After`,
+whose value is an `HTTP-date` or a count of seconds. The date module read the
+first, and nothing in the family read the field, so each caller would have had
+to tell the two forms apart and choose its own answer for a delay too long to
+count.
+
+### Added
+
+- **`http_semantics::retry_after`**, over raw bytes and with no heap.
+  - **`RetryAfter`** is `At(HttpDate)` or `Delay(u64)`, one variant for each
+    alternative of `Retry-After = HTTP-date / delay-seconds`.
+  - **`parse_retry_after` and `parse_retry_after_from`** read a value that is
+    all ASCII digits as `delay-seconds` and anything else as an `HTTP-date`. No
+    `HTTP-date` is all digits, so the split is exact and nothing is tried twice.
+    They reach the date module's two readers, `parse_http_date` and
+    `parse_http_date_from`, so the fifty-year rule for an `rfc850-date` is the
+    same rule as there, and `parse_retry_after_from` takes the caller's clock
+    for it. A delay, an `IMF-fixdate` and an `asctime-date` read the same
+    against any clock.
+  - **`RetryAfter::seconds_from(received_unix_seconds)`** says how long to wait,
+    counted from the instant the response was received: the delay itself, or the
+    date minus that instant, and 0 when the date is not after it. It is exact
+    for every `i64`, since the difference is an `abs_diff` taken only when the
+    date is the later one, and no two `i64`s are further apart than `u64::MAX`.
+    A leap second counts as the midnight after it, as `HttpDate::unix_seconds`
+    has it.
+  - **`RetryAfterError`**, `#[non_exhaustive]`, one variant for each rule that
+    can refuse: `Empty`, `DelayOverflow`, and `Date`, which carries the date
+    reader's own `DateError` whole. A value that is not all digits is refused
+    for a date's reason.
+  - **Leading zeros are allowed**, because `1*DIGIT` allows them: `007` is seven
+    seconds, and so is a value with twenty zeros in front of the seven. A value
+    is refused for the number it names, never for how many digits spell it.
+  - **A delay past `u64::MAX` is refused, never clamped.** That is the date
+    module's rule, that a caller cannot see a clamp and can see a refusal. RFC
+    9111 §1.2.2 has a cache saturate an overflowing `delta-seconds`, and it was
+    considered and does not govern: it binds a cache, it is about another
+    nonterminal in another RFC, and §10.2.3's `delay-seconds` has no such rule.
+    The documentation names it, so that a later reader does not fix the refusal.
+  - **An empty value is `Empty`**, asked before anything else, because an empty
+    slice is vacuously all digits and would otherwise read as a delay of zero.
+  - **The input is one field value with its OWS already trimmed.** Nothing is
+    trimmed here, so a value with surrounding whitespace is refused. The field
+    is not a list, so a head that carries it twice is the caller's to refuse,
+    and this module is handed one value and cannot see another.
+- **The `no-panic` link proof** shims `parse_retry_after_from`, with its clock
+  through `black_box`, and `RetryAfter::seconds_from`. `parse_retry_after` is
+  the same split with `parse_http_date` as its date reader, and has no shim of
+  its own.
+
 ## `formdata-proto` — a new crate: the RFC 7578 `multipart/form-data` reader
 
 A server that takes uploads has to read a `multipart/form-data` body while it

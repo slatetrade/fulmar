@@ -5,9 +5,9 @@
 
 Version-independent HTTP semantics — the rules RFC 9110 states once and every
 wire format inherits: field grammar, media types, content negotiation, dates,
-validators, conditional requests, range requests, an incremental RFC 2046
-multipart framer, authentication fields, and the status vocabulary they answer
-in.
+`Retry-After`, validators, conditional requests, range requests, an incremental
+RFC 2046 multipart framer, authentication fields, and the status vocabulary
+they answer in.
 
 `no_std`, no-alloc capable, panic-free.
 
