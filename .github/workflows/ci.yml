@@ -4,35 +4,89 @@ on:
   push:
     branches:
       - main
+    # `**.md` and `**.txt` used to be in this list, and each skipped files the
+    # jobs below compile or read:
+    #
+    #   * every crate's `README.md` is its crate root's documentation
+    #     (`#![doc = include_str!("../README.md")]`), so editing one changes
+    #     what `doc` builds under `-D warnings` and which doctests `test` runs;
+    #   * every tracked `.txt` is an input: `websocket-proto/proptest-regressions/`
+    #     holds the seeds `cargo test` replays first, and `xtask/snapshots/`
+    #     the documented-item sets `doc` compares h1-proto and http-semantics
+    #     against.
+    #
+    # A change to only those files skipped this workflow, so a README that broke
+    # a doctest or an intra-doc link, or a snapshot `doc-continuity` disagreed
+    # with, passed its own pull request and turned the NEXT one red. What is
+    # left is compiled by no crate: the licence files, the root `README.md` (no
+    # crate includes it) and the CHANGELOGs. One step does read the Markdown
+    # among them, `cargo test -p xtask`, whose quote-check tests walk every
+    # `.md` file; a change to only these still skips it, and `docs.yml` runs
+    # the quote-check gate itself on every change, which is the trade
+    # `xtask/src/quote_check.rs` records.
     paths-ignore:
-      - 'README'
       - 'COPYRIGHT'
       - 'LICENSE-*'
-      - '**.md'
-      - '**.txt'
+      - 'README.md'
+      - '**/CHANGELOG.md'
   pull_request:
     paths-ignore:
-      - 'README'
       - 'COPYRIGHT'
       - 'LICENSE-*'
-      - '**.md'
-      - '**.txt'
+      - 'README.md'
+      - '**/CHANGELOG.md'
   workflow_dispatch:
   schedule: 
     - cron: "0 1 1 * *"
+
+# Read the repository and nothing else. No job here writes through the token.
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
   RUST_BACKTRACE: 1
 
+# One run per workflow and ref, and a newer push cancels the older one, except
+# on `main`, where each commit gets a group of its own and so a verdict of its
+# own. With one group per ref, a merge into `main` cancelled the run of the
+# merge before it whenever that run had not finished: on 2026-12-04, runs
+# 47308241001, 47313659771 and 47320792775 were each cancelled seconds after
+# the next merge was pushed, and none of those three commits got an answer.
+# Keying `main` on the SHA is what stops that. `cancel-in-progress: false`
+# alone would not: when a run joins a group that already has one in progress,
+# GitHub cancels whichever run was PENDING there, whatever that setting says.
+#
+# The cost is the other side of the same choice: merges that land close
+# together on `main` each run in full, where the later used to cancel the
+# earlier.
+#
+# The workflow name leads the group, so `CI`, `Docs`, `loc` and
+# `Autobahn TestSuite` never share one and no workflow cancels another's run.
+# A scheduled or dispatched run on `main` is keyed on the SHA as a push is.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+# Two settings every job below carries, for one reason: the runners and the
+# cache are shared, and no job should hold either longer than it needs.
+#
+#   * `timeout-minutes`: at least four times the slowest successful run the job
+#     had in the 119 finished runs of this workflow between 2026-08-28 and
+#     2026-12-04, and never under ten. Without it the limit is GitHub's six
+#     hours, so a hung test held a runner slot this account shares with every
+#     other repository for six hours before anything said so. A job past its
+#     limit is CANCELLED, which `gh pr checks` shows as a failure. `miri` keeps
+#     six hours; it says why.
+#   * `save-if` on the cache: only a run on `main` saves. A pull request still
+#     restores `main`'s cache and no longer writes one only it can reuse. On
+#     2026-12-04 the cache held 10.3 GB against GitHub's 10 GB per repository,
+#     3.9 GB of it two pull requests' copies of the same jobs' caches.
 jobs:
   rustfmt:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -42,21 +96,27 @@ jobs:
 
   codegen:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Fail if the committed QPACK tables drift from xtask/src/qpack_data.rs.
       - run: cargo run -p xtask -- qpack-codegen --check
 
   clippy:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-features --tests --examples -- -D warnings
       # `assert-contracts` on its own, because `--all-features` above is not the
       # same question. That run has `std`; this one is the bare `no_std` tier
@@ -95,10 +155,13 @@ jobs:
 
   doc:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo doc with docsrs cfg
         env:
           RUSTDOCFLAGS: --cfg docsrs -Dwarnings
@@ -110,10 +173,13 @@ jobs:
 
   hack:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
@@ -158,10 +224,13 @@ jobs:
           - macos-latest
           - windows-latest
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p websocket-proto --all-features
       - run: cargo test -p http-semantics --all-features
       - run: cargo test -p formdata-proto --all-features
@@ -286,12 +355,15 @@ jobs:
 
   no-std:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv7em-none-eabihf, thumbv6m-none-eabi, wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check -p websocket-proto --no-default-features --target thumbv7em-none-eabihf
       - run: cargo check -p websocket-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p websocket-proto --no-default-features --features alloc,deflate --target thumbv7em-none-eabihf
@@ -411,12 +483,19 @@ jobs:
   # job makes.
   miri:
     runs-on: ubuntu-latest
+    # Six hours, GitHub's ceiling and the default, written down because
+    # `xtask/src/miri_test.rs` divides it among the crate budgets as
+    # `JOB_LIMIT`. Lowering it here without re-deriving those would let the
+    # job be cancelled inside a budget the gate still calls safe.
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo miri setup
       - run: cargo run -p xtask -- miri-test websocket-proto
       # http-semantics holds `grammar` and `media` now, so this step runs their
@@ -445,11 +524,13 @@ jobs:
   # crate gains fuzz targets.
   fuzz-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .
             websocket-proto/fuzz
@@ -490,10 +571,13 @@ jobs:
   # there in the first place.
   no-panic:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # FIRST, because it is the only step here that can tell a real proof from
       # an empty one — and because it BUILDS what the steps below then run, so
       # its cost is theirs and not an addition to them.

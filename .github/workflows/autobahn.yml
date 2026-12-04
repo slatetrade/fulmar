@@ -7,6 +7,21 @@ on:
   workflow_dispatch:
   schedule: [cron: "0 4 * * 0"] # Sundays 04:00 UTC
 
+# A dispatch asks about one ref, and a newer dispatch on that ref is the newer
+# question, usually about a commit pushed since: it cancels the older run rather
+# than spend sixteen to eighteen minutes and a large image pull on an answer
+# nobody is waiting for. The event is part of the group, so a dispatch on
+# `main` never cancels the weekly scheduled run, which is the record, and two
+# scheduled runs are a week apart and cannot meet.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+# Read the repository and nothing else. The report upload authenticates as the
+# runner, not through this token.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -18,11 +33,19 @@ env:
 jobs:
   autobahn:
     runs-on: ubuntu-latest
+    # The slowest of the last twelve runs took 17.9 minutes; ci.yml's header
+    # has the rule. A harness that stops answering would otherwise hold the
+    # runner for six hours.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Only `main` saves a cache, so the weekly run keeps it warm and a
+          # dispatch on a branch stops leaving one only that branch can reuse.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build example harnesses (release)
         run: |
