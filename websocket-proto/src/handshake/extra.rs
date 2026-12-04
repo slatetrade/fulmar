@@ -42,12 +42,27 @@ use http_semantics::grammar::is_token;
 /// The two lifetimes keep the borrows precise: `'s` is the slice storage, `'a`
 /// the header strings — a temporary pair list of long-lived strings does not
 /// pin the strings down to the list's lifetime.
-#[derive(Debug, Copy, Clone)]
+///
+/// `Debug` prints the number of entries and whether the source builder
+/// overflowed, and no name or value. These are the caller's `Authorization`,
+/// `Cookie` and `Set-Cookie`, and a `Debug` can run where nobody asked for it,
+/// such as the `Err` of a failed encode.
+#[derive(Copy, Clone)]
 pub struct ExtraHeaders<'s, 'a> {
   entries: &'s [(&'a str, &'a str)],
   /// The source builder overflowed its capacity — surfaced as a loud
   /// encode-time validation error instead of silently dropping headers.
   overflowed: bool,
+}
+
+impl core::fmt::Debug for ExtraHeaders<'_, '_> {
+  /// The entry count and the overflow flag. Never a name or a value.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ExtraHeaders")
+      .field("len", &self.entries.len())
+      .field("overflowed", &self.overflowed)
+      .finish_non_exhaustive()
+  }
 }
 
 impl ExtraHeaders<'_, '_> {
@@ -247,12 +262,25 @@ pub(crate) use super::fields::SINGLETON;
 /// let _ = b.entries(); // crate-private — borrow `&b` instead
 /// ```
 ///
+/// `Debug` prints the number of pairs added and whether the builder overflowed,
+/// and no name or value, as [`ExtraHeaders`] does.
+///
 /// [`with_header`]: ExtraHeadersBuilder::with_header
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 pub struct ExtraHeadersBuilder<'a, const N: usize = 16> {
   entries: [(&'a str, &'a str); N],
   len: usize,
   overflowed: bool,
+}
+
+impl<const N: usize> core::fmt::Debug for ExtraHeadersBuilder<'_, N> {
+  /// The number of pairs added and the overflow flag. Never a name or a value.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ExtraHeadersBuilder")
+      .field("len", &self.len)
+      .field("overflowed", &self.overflowed)
+      .finish_non_exhaustive()
+  }
 }
 
 impl ExtraHeadersBuilder<'_> {

@@ -333,7 +333,10 @@ fn main() {
   //    hands back the handshake that reads the answer, which borrows nothing;
   //    a failure would hand `client` back beside the error, for a retry.
   let mut request = [0u8; 256];
-  let (n, mut client) = client.encode_request(&mut request).expect("the buffer fits");
+  let (n, mut client) = client
+    .encode_request(&mut request)
+    .map_err(|(_, error)| error)
+    .expect("the buffer fits");
   assert_eq!(
     &request[..n],
     b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\

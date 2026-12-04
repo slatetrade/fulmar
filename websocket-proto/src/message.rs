@@ -125,6 +125,9 @@ enum FoldState {
 /// rejected with [`AssembleError::TooLarge`]. An `S` whose `as_mut` answers
 /// with a different slice from one call to the next gets unspecified message
 /// contents, and neither a panic nor any unsoundness: every access is checked.
+/// The buffer is borrowed mutably through `as_mut` whenever a message is
+/// delivered, an empty one included: only a [`Event::MessageEnd`] that finds the
+/// assembler idle or discarding leaves it alone.
 /// On any error the assembler resets to idle, so the next
 /// [`Event::MessageStart`] begins a fresh message (the same post-error
 /// contract as [`MessageAssembler`]).

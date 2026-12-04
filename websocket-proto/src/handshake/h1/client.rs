@@ -105,10 +105,19 @@ const _: () = assert!(crate::negotiation::MAX_SUBPROTOCOL_OFFERS == 64);
 /// walk and never touched again is not: it is as stable as the `&str`s beside
 /// it, which is what lets the offers travel as one field line instead of one
 /// line each.
-#[derive(Debug)]
 struct OfferedSubprotocols {
   buf: [u8; MAX_SUBPROTOCOL_OFFER_BYTES],
   len: usize,
+}
+
+impl core::fmt::Debug for OfferedSubprotocols {
+  /// The joined length alone. A derived impl would print all 512 bytes of the
+  /// buffer, the unused tail as zeros, and the bytes are the offers.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("OfferedSubprotocols")
+      .field("len", &self.len)
+      .finish_non_exhaustive()
+  }
 }
 
 impl OfferedSubprotocols {
@@ -278,7 +287,12 @@ fn consumed(data: &[u8], leftover: &[u8]) -> usize {
 /// Client handshake configuration. Borrowed, and only until the request is
 /// written: [`ClientHandshake`] holds it, and the [`PendingClientHandshake`]
 /// that [`ClientHandshake::encode_request`] hands back borrows none of it.
-#[derive(Debug, Copy, Clone)]
+///
+/// `Debug` prints counts and flags: how many offers and extra headers there
+/// are, and whether a deflate offer is set. It prints no host, no path, no
+/// offer and no header, because the path can carry a token and the extra
+/// headers are the caller's `Authorization` and `Cookie`.
+#[derive(Copy, Clone)]
 pub struct ClientOptions<'a> {
   host: &'a str,
   path: &'a str,
@@ -286,6 +300,21 @@ pub struct ClientOptions<'a> {
   extra_headers: ExtraHeaders<'a, 'a>,
   #[cfg(feature = "deflate")]
   deflate: Option<crate::negotiation::DeflateOffer>,
+}
+
+impl core::fmt::Debug for ClientOptions<'_> {
+  /// The offer count, the extra headers through their own `Debug` (a count),
+  /// and whether a deflate offer is set. Not the host, not the path and not the
+  /// offers: the path can carry a token.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("ClientOptions");
+    debug
+      .field("subprotocol_count", &self.subprotocols.len())
+      .field("extra_headers", &self.extra_headers);
+    #[cfg(feature = "deflate")]
+    debug.field("deflate_offered", &self.deflate.is_some());
+    debug.finish_non_exhaustive()
+  }
 }
 
 impl<'a> ClientOptions<'a> {
@@ -406,7 +435,7 @@ pub enum ClientProgress<'d> {
   /// back, so a caller that keeps the head for later keeps `status`'s version
   /// and code beside it.
   ///
-  /// A 1xx can appear here, by either of two routes, and the status line is
+  /// A 1xx can appear here, by any of three routes, and the status line is
   /// what tells it apart from a 403. Each route ends the connection's
   /// persistence, so no switch can follow:
   ///
@@ -418,6 +447,11 @@ pub enum ClientProgress<'d> {
   ///   `keep-alive` option, so an `HTTP/1.0 100 Continue` with no `Connection`
   ///   field ends the handshake too. Nothing in that head says why but its
   ///   version, which is `status.version`.
+  /// - A `Connection` field `h1-proto` could not read as RFC 9110 §7.6.1's list
+  ///   of tokens counts as `close`: it cannot know what the peer asked for, and
+  ///   does not keep a connection on a guess. So `HTTP/1.1 100 Continue` with
+  ///   `Connection: @` is a refusal as well. The status line cannot say why;
+  ///   the field is in `head`.
   Refused {
     /// Its status line, as `h1-proto` parsed it. The code says why the switch
     /// did not happen. The version is what RFC 9112 §9.3 reads, beside the
@@ -531,7 +565,6 @@ impl ClientComplete {
 ///
 /// [`encode_request`]: ClientHandshake::encode_request
 /// [`handle`]: PendingClientHandshake::handle
-#[derive(Debug)]
 pub struct ClientHandshake<'a> {
   connection: Connection<Client, Tunnel>,
   options: ClientOptions<'a>,
@@ -541,6 +574,22 @@ pub struct ClientHandshake<'a> {
   /// The offers as one field value, joined at construction (see
   /// [`OfferedSubprotocols`]).
   subprotocols: OfferedSubprotocols,
+}
+
+impl core::fmt::Debug for ClientHandshake<'_> {
+  /// The connection, then the options and the offers through their own `Debug`,
+  /// which print counts alone. Never the key, and so no host, no target, no
+  /// offer and no header value: a failed [`encode_request`] hands this handshake
+  /// back inside its `Err`, where a `{:?}` or an `unwrap` prints it.
+  ///
+  /// [`encode_request`]: ClientHandshake::encode_request
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ClientHandshake")
+      .field("connection", &self.connection)
+      .field("options", &self.options)
+      .field("subprotocols", &self.subprotocols)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> ClientHandshake<'a> {
@@ -846,7 +895,6 @@ impl<'a> ClientHandshake<'a> {
 /// #   }
 /// # }
 /// ```
-#[derive(Debug)]
 pub struct PendingClientHandshake {
   connection: Connection<Client, Tunnel>,
   /// The `Sec-WebSocket-Key` this handshake sent (RFC 6455 §4.1). The expected
@@ -872,6 +920,22 @@ pub struct PendingClientHandshake {
 // - and padding.
 // That is 807 bytes before padding on a 64-bit target, and 1024 holds it.
 const _: () = assert!(core::mem::size_of::<PendingClientHandshake>() <= 1024);
+
+impl core::fmt::Debug for PendingClientHandshake {
+  /// The connection, the offers through their own `Debug` (their joined
+  /// length), and whether a deflate offer is held. Never the key, and never the
+  /// offers themselves. An owner that derives `Debug` and logs itself prints
+  /// this once per handshake in flight.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("PendingClientHandshake");
+    debug
+      .field("connection", &self.connection)
+      .field("subprotocols", &self.subprotocols);
+    #[cfg(feature = "deflate")]
+    debug.field("deflate_offered", &self.deflate.is_some());
+    debug.finish_non_exhaustive()
+  }
+}
 
 impl PendingClientHandshake {
   /// The base64 `Sec-WebSocket-Key` the request carried (exposed for tests and
@@ -914,10 +978,11 @@ impl PendingClientHandshake {
       }
       // RFC 9110 §7.8: "Upgrade cannot be used to insist on a protocol change".
       // A 1xx that ended the connection's persistence arrives here too, by
-      // RFC 9112 §9.6's `close` or by §9.3's HTTP/1.0 rule; the status line is
-      // what tells them apart. An answer, not a fault — and RFC 6455 §4.1's
-      // "handle the response per HTTP procedures" reads the fields of the head
-      // handed over with it, not just the code.
+      // RFC 9112 §9.6's `close`, by §9.3's HTTP/1.0 rule, or by a `Connection`
+      // field `h1-proto` could not read, which it counts as `close`; the status
+      // line is what tells them apart. An answer, not a fault — and RFC 6455
+      // §4.1's "handle the response per HTTP procedures" reads the fields of the
+      // head handed over with it, not just the code.
       ClientTunnelOutcome::Refused {
         head,
         status,
@@ -1745,6 +1810,18 @@ mod tests {
     );
   }
 
+  /// The third route to a refused 1xx: a `Connection` field `h1-proto` could not
+  /// read counts as `close`, because it cannot know what the peer asked for.
+  /// `@` is not a `tchar`, so the field is no list of tokens, and the interim
+  /// ends the handshake as one that states `close` does.
+  #[test]
+  fn an_interim_with_an_unreadable_connection_ends_the_handshake() {
+    assert_eq!(
+      refusal_status(b"HTTP/1.1 100 Continue\r\nConnection: @\r\n\r\n"),
+      100
+    );
+  }
+
   #[test]
   fn a_refusal_carries_its_status_to_the_caller() {
     assert_eq!(
@@ -2052,6 +2129,141 @@ mod tests {
       "{debug}"
     );
     assert!(debug.ends_with(", field_count: 4, .. }"), "{debug}");
+  }
+
+  /// What `marked_handshake` is configured with, none of which a `Debug` may
+  /// print. The header's name is in the list too: the marker stands for an
+  /// `Authorization` that the caller set and the token in the target.
+  const MARKERS: [(&str, &str); 5] = [
+    ("the host", "host-marker.example.com"),
+    ("the path", "PATH-MARKER"),
+    ("an offer", "OFFER-MARKER"),
+    ("a header name", "Authorization"),
+    ("a header value", "HEADER-MARKER"),
+  ];
+
+  /// A handshake whose every option carries a marker: the host, a target with a
+  /// token in its query, one offer that is itself a marker, and an
+  /// `Authorization` header.
+  fn marked_handshake() -> ClientHandshake<'static> {
+    let options = ClientOptions::new("host-marker.example.com", "/ws?token=PATH-MARKER")
+      .with_subprotocols(&["OFFER-MARKER"])
+      .with_extra_headers(&[("Authorization", "Bearer HEADER-MARKER")]);
+    ClientHandshake::new(options, &mut CountingRng(0)).unwrap()
+  }
+
+  /// A failed `encode_request` hands the whole handshake back in its
+  /// `Err`, where `unwrap`, `expect` and a `{:?}` print it. The pair, the
+  /// handshake before the call and its options print no host, no target, no
+  /// offer, no header and no key, neither as text nor as the decimal byte list
+  /// a derived `Debug` prints.
+  #[test]
+  fn a_failed_encode_prints_no_option_and_no_key() {
+    let mut whole = [0u8; 1024];
+    let (needed, _) = marked_handshake().encode_request(&mut whole).unwrap();
+
+    let handshake = marked_handshake();
+    let key = *handshake.key();
+    let before = format!("{handshake:?}");
+    let mut short = vec![0u8; needed - 1];
+    let pair = handshake.encode_request(&mut short).unwrap_err();
+    let pair_debug = format!("{pair:?}");
+    let (handshake, error) = pair;
+    assert!(
+      matches!(error, ClientHandshakeError::BufferTooSmall(_)),
+      "{error:?}"
+    );
+    let options = format!("{:?}", handshake.options);
+
+    for debug in [&before, &pair_debug, &options] {
+      for (what, marker) in MARKERS {
+        assert_withheld(debug, what, marker.as_bytes());
+      }
+    }
+    for debug in [&before, &pair_debug] {
+      assert_withheld(debug, "the key", &key);
+    }
+
+    // What is printed instead: counts, and nothing a count could leak.
+    assert!(
+      pair_debug.starts_with("(ClientHandshake { connection: "),
+      "{pair_debug}"
+    );
+    for debug in [&before, &pair_debug] {
+      assert!(debug.contains("subprotocol_count: 1"), "{debug}");
+      assert!(
+        debug.contains("extra_headers: ExtraHeaders { len: 1, overflowed: false, .. }"),
+        "{debug}"
+      );
+      assert!(
+        debug.contains("subprotocols: OfferedSubprotocols { len: 12, .. }"),
+        "{debug}"
+      );
+    }
+    assert!(
+      options.starts_with("ClientOptions { subprotocol_count: 1, "),
+      "{options}"
+    );
+  }
+
+  /// The handshake an owner keeps in a field prints no key and no offer,
+  /// and not the 512 bytes of the buffer the offers were joined into.
+  #[test]
+  fn a_pending_handshake_prints_no_option_and_no_key() {
+    let handshake = marked_handshake();
+    let key = *handshake.key();
+    let mut out = [0u8; 1024];
+    let (_, pending) = handshake.encode_request(&mut out).unwrap();
+    let debug = format!("{pending:?}");
+
+    for (what, marker) in MARKERS {
+      assert_withheld(&debug, what, marker.as_bytes());
+    }
+    assert_withheld(&debug, "the key", &key);
+    assert!(
+      debug.starts_with("PendingClientHandshake { connection: "),
+      "{debug}"
+    );
+    assert!(
+      debug.contains("subprotocols: OfferedSubprotocols { len: 12, .. }"),
+      "{debug}"
+    );
+    #[cfg(feature = "deflate")]
+    assert!(debug.contains("deflate_offered: false"), "{debug}");
+    assert!(debug.ends_with(", .. }"), "{debug}");
+  }
+
+  /// The control for the two rows above: a plain derived `Debug` over the same
+  /// values does print them, in the two spellings `assert_withheld` looks for,
+  /// and `assert_withheld` fails on each. Without it, a row that passes could be
+  /// a finder that finds nothing.
+  #[test]
+  fn the_finder_sees_the_markers_in_a_derived_debug() {
+    #[allow(dead_code)]
+    #[derive(Debug)]
+    struct Derived {
+      host: &'static str,
+      path: &'static str,
+      headers: &'static [(&'static str, &'static str)],
+      offers: [u8; 12],
+      key: [u8; constants::SEC_WEBSOCKET_KEY_LEN],
+    }
+    let key = *marked_handshake().key();
+    let derived = Derived {
+      host: "host-marker.example.com",
+      path: "/ws?token=PATH-MARKER",
+      headers: &[("Authorization", "Bearer HEADER-MARKER")],
+      offers: *b"OFFER-MARKER",
+      key,
+    };
+    let debug = format!("{derived:?}");
+
+    for (what, marker) in MARKERS {
+      let caught = std::panic::catch_unwind(|| assert_withheld(&debug, what, marker.as_bytes()));
+      assert!(caught.is_err(), "{what} went unseen in {debug}");
+    }
+    let caught = std::panic::catch_unwind(|| assert_withheld(&debug, "the key", &key));
+    assert!(caught.is_err(), "the key went unseen in {debug}");
   }
 
   /// The accepted behaviour change: the status line's version is h1-proto's
