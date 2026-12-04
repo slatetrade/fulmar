@@ -47,7 +47,7 @@ development; the public API may still change before 1.0.
 | Crate | Role |
 |-------|------|
 | [`fulmar`](fulmar) | umbrella facade re-exporting the protocol cores (`proto::*`), tracing shim (`trace`), and opt-in async drivers (`h1`, `h2`, `h3`, `reactor`, `compio`) |
-| [`http-semantics`](http-semantics) | version-independent HTTP semantics — RFC 9110 field grammar, media types, negotiation, `HTTP-date`, validators, conditional & range requests, an incremental RFC 2046 multipart framer, auth, status codes (`no_std`, no-alloc capable, panic-free) |
+| [`http-semantics`](http-semantics) | version-independent HTTP semantics — RFC 9110 field grammar, media types, negotiation, `HTTP-date`, `Retry-After`, validators, conditional & range requests, an incremental RFC 2046 multipart framer, auth, status codes (`no_std`, no-alloc capable, panic-free) |
 | [`formdata-proto`](formdata-proto) | Sans-I/O `multipart/form-data` reader — RFC 7578 over `http-semantics`'s incremental RFC 2046 framer: an event stream of parts and their bytes under caller-set limits, with a contiguous and a discontiguous feed (`no_std`, no-alloc capable, panic-free) |
 | [`h1-proto`](h1-proto) | Sans-I/O HTTP/1.1 connection state machine — RFC 9110 / RFC 9112 request/response and `Tunnel` upgrades (`no_std`, no-alloc capable, panic-free) |
 | [`h2-proto`](h2-proto) | Sans-I/O HTTP/2 protocol core — RFC 9113 / RFC 7541 / RFC 8441 (`no_std`, no-alloc capable, panic-free; *scaffold*) |
@@ -63,9 +63,9 @@ development; the public API may still change before 1.0.
 ## Features
 
 - **Shared HTTP semantics (`http-semantics`)**: RFC 9110 field grammar, media types and `Accept`
-  weight selection, `HTTP-date`, ETags and validators, conditional and range requests,
-  authentication challenges/credentials, and status vocabulary — implemented once and inherited
-  by every wire protocol.
+  weight selection, `HTTP-date`, `Retry-After`, ETags and validators, conditional and range
+  requests, authentication challenges/credentials, and status vocabulary — implemented once and
+  inherited by every wire protocol.
 - **Complete Sans-I/O protocol cores**: `h1-proto` (full HTTP/1.1 connection FSM with atomic
   upgrade handover), `websocket-proto` (RFC 6455 framing and close handshake, RFC 7692
   permessage-deflate, lending-iterator in-place unmasking, bounded `Connection` slab sizing), and

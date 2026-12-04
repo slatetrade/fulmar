@@ -286,7 +286,7 @@ full `Connection` receive machine with arbitrary byte streams.
 
 ## MSRV
 
-Rust 1.91.0. The MSRV may be raised in a minor release.
+MSRV: **1.95**. The MSRV may be raised in a minor release.
 
 ## License
 

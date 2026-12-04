@@ -109,7 +109,7 @@ The bare `no_std`, no-`alloc` tier compiles with `--no-default-features`.
 
 ## MSRV
 
-Rust 1.91.0. The MSRV may be raised in a minor release.
+MSRV: **1.95**. The MSRV may be raised in a minor release.
 
 ## License
 
