@@ -54,7 +54,9 @@ const TRANSFER_ENCODING: &[u8] = b"Content-Transfer-Encoding";
 /// outside the US-ASCII range."
 ///
 /// A field's value is every byte behind its line's first colon, with SP and
-/// HTAB trimmed from both ends.
+/// HTAB trimmed from both ends, except that `Content-Disposition`'s value goes
+/// to its reader untrimmed. That reader skips the OWS itself, so that the
+/// `filename` pair can be held to ending where the field ends.
 ///
 /// # `Content-Disposition`
 ///
@@ -89,17 +91,23 @@ const TRANSFER_ENCODING: &[u8] = b"Content-Transfer-Encoding";
 /// `name*0`, `name*0*` and so on, matched ASCII case-insensitively. `filename`
 /// and its starred forms make the `filename` group the same way.
 ///
-/// - Two members of the `name` group are [`FormDataError::RepeatedName`], and
-///   two members of the `filename` group are
-///   [`FormDataError::RepeatedFilename`], whatever their values and their
-///   forms. So `name` beside `name*` is refused, in either order, and so is
-///   `filename` beside `filename*`. The second member is refused at its
-///   attribute, before anything behind it is read.
+/// - Two members of the `name` group are [`FormDataError::RepeatedName`],
+///   whatever their values and their forms, so `name` beside `name*` is
+///   refused, in either order.
+/// - The `filename` group admits one pair: a `filename` and a `filename*`. Any
+///   other two members of it are [`FormDataError::RepeatedFilename`], whatever
+///   their values: a second `filename`, a second `filename*`, or a
+///   continuation beside any other member.
+/// - A member its group does not admit is refused at its attribute, before
+///   anything behind it is read.
 /// - `name` and `name*` are each read as the name, [`Part::name`].
 /// - `filename` is read as the filename, [`Part::filename`].
-/// - A `filename*`, or a continuation of either group, that is the only
-///   member of its group is skipped.
-/// - Every other parameter is skipped.
+/// - `filename*` is read as a `name*` is, with the same refusals, and is never
+///   the filename. Beside a `filename`, the pair must be spelled as .NET
+///   writes it, which [`FormDataError::FilenameMismatch`] lists, or the head
+///   is refused with that error at the end of the second value.
+/// - A continuation of either group that is the only member of its group is
+///   skipped, and so is every other parameter.
 ///
 /// # The flavours
 ///
@@ -116,7 +124,7 @@ const TRANSFER_ENCODING: &[u8] = b"Content-Transfer-Encoding";
 ///   `form-data` all occur, but it is still a `token`;
 /// - the name is optional, and the filename is read when present;
 /// - everything else above applies unchanged: the lines, the grammar, the two
-///   views of a value, and the refusal of two members of one group.
+///   views of a value, and the rules of the two groups.
 ///
 /// # The order of refusals
 ///
@@ -129,7 +137,8 @@ const TRANSFER_ENCODING: &[u8] = b"Content-Transfer-Encoding";
 /// 2. that field's own faults, in byte order, so the first byte at fault
 ///    answers: [`FormDataError::MalformedDisposition`],
 ///    [`FormDataError::NotFormDataDisposition`],
-///    [`FormDataError::RepeatedName`], [`FormDataError::RepeatedFilename`] or
+///    [`FormDataError::RepeatedName`], [`FormDataError::RepeatedFilename`],
+///    [`FormDataError::FilenameMismatch`] or
 ///    [`FormDataError::UnsupportedCharset`];
 /// 3. [`FormDataError::MissingName`], when a [`Flavour::Form`] head read no
 ///    member of the `name` group.
@@ -190,20 +199,44 @@ impl<'e> Part<'e> {
   ///
   /// # `filename*` and continuations
   ///
-  /// Only a plain `filename` is read. A `filename*`, or an RFC 2231
-  /// continuation such as `filename*0` or `filename*0*`, that is the only
-  /// member of the `filename` group is skipped, and gives no filename.
-  /// RFC 7578 §4.2 says that a sender MUST NOT use `filename*`. Other readers
-  /// differ here:
+  /// The filename is only ever a plain `filename`. A `filename*`, or an
+  /// RFC 2231 continuation such as `filename*0` or `filename*0*`, that is the
+  /// only member of the `filename` group gives no filename. RFC 7578 §4.2 says
+  /// that a sender MUST NOT use `filename*`. Other readers differ here:
   ///
   /// - Go reads a lone `filename*`, and a lone continuation, as the filename;
   /// - undici reads a lone `filename*`, and throws on a continuation.
   ///
-  /// Two members of the group are refused with
-  /// [`FormDataError::RepeatedFilename`], whatever their forms. That refuses
-  /// a .NET upload: `MultipartFormDataContent` writes a file part's `filename`
-  /// and `filename*` together, unless the sender clears `FileNameStar`.
-  /// Reading such a part is tracked in original issue 95.
+  /// A lone `filename*` is nonetheless read as a `name*` is, so a value that a
+  /// `name*` could not hold refuses the head.
+  ///
+  /// # .NET's `filename` beside `filename*`
+  ///
+  /// .NET's `MultipartFormDataContent` writes a `filename` and a `filename*`
+  /// on every file part, as `filename=test.txt; filename*=utf-8''test.txt`.
+  /// Such a part is read only in the spelling .NET writes, the one that every
+  /// reader following RFC 8187 and RFC 7578 reads alike, which
+  /// [`FormDataError::FilenameMismatch`] lists. Its filename is then the
+  /// `filename`, so [`raw`](DispositionValue::raw) is what multer and
+  /// actix-web report, and the `filename*` is not handed out.
+  ///
+  /// Any other pair is [`FormDataError::FilenameMismatch`]. Go and undici
+  /// prefer `filename*`, and multer and actix-web keep `filename`, so a pair
+  /// spelled otherwise could name a different file to each. Any other two
+  /// members of the group are [`FormDataError::RepeatedFilename`].
+  ///
+  /// A .NET filename that holds a `%`, a backslash or a character outside
+  /// US-ASCII is refused. For a name outside US-ASCII, .NET writes its
+  /// `filename` as an RFC 2047 encoded-word, such as `"=?utf-8?B?…?="`.
+  ///
+  /// ## What remains
+  ///
+  /// An admitted pair names the same file to every reader that follows
+  /// RFC 8187. A reader that decodes `filename*` otherwise can see another
+  /// name: Netty, which reads a `+` in it as a space, is the known case. So a
+  /// deployment that forwards the body to another reader should pass on the
+  /// filename this part reports, rather than let that reader parse the head
+  /// again.
   #[must_use]
   pub const fn filename(&self) -> Option<DispositionValue<'e>> {
     self.filename
@@ -301,7 +334,13 @@ pub(crate) fn interpret<'e>(
     if slot.is_some() {
       return Err(FormDataError::RepeatedField(field));
     }
-    *slot = Some(trim_ows(value));
+    // `Content-Disposition` is kept as received: its reader skips the OWS at
+    // either end itself, and needs to see what stands at the field's end.
+    *slot = Some(if field == PartField::Disposition {
+      value
+    } else {
+      trim_ows(value)
+    });
     in_skipped_field = false;
   }
   let (name, filename) = match disposition {

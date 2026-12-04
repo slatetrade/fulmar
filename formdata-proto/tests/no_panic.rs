@@ -399,13 +399,16 @@ fn form_data_contiguous_is_panic_free() {
   }
   // A head with each fault the interpretation has, and a head each of whose
   // values is in another form: a `name*`, a token, an empty quoted value, and a
-  // `Content-Type` that RFC 2045 cannot read.
+  // `Content-Type` that RFC 2045 cannot read. And a `filename` and a
+  // `filename*` spelled as .NET writes the pair, so that the pair is checked
+  // and admitted and the part is read.
   for body in [
     b"--B\r\n\r\nx\r\n--B--\r\n".as_slice(),
     b"--B\r\nContent-Disposition: attachment; name=a\r\n\r\nx\r\n--B--\r\n",
     b"--B\r\nContent-Disposition: form-data\r\n\r\nx\r\n--B--\r\n",
     b"--B\r\nContent-Disposition: form-data; name=a; name*=utf-8''b\r\n\r\nx\r\n--B--\r\n",
     b"--B\r\nContent-Disposition: form-data; name=a; filename=b; filename*=utf-8''c\r\n\r\n",
+    b"--B\r\nContent-Disposition: form-data; name=a; filename=\"c d\"; filename*=utf-8''c%20d\r\n\r\nx\r\n--B--\r\n",
     b"--B\r\nContent-Disposition: form-data; name*=iso-8859-1''a\r\n\r\nx\r\n--B--\r\n",
     b"--B\r\nContent-Disposition: form-data; name=\"a\r\n\r\nx\r\n--B--\r\n",
     b"--B\r\nContent-Disposition: form-data; name=a b\r\n\r\nx\r\n--B--\r\n",
@@ -507,7 +510,10 @@ fn form_data_scratch_is_panic_free() {
     assert!(run_scratch(b"B", flavour, &mut scratch, limits, &[nested], &mut out) > 0);
   }
   // A head with each fault the interpretation has, in each flavour, and a body
-  // that never ends.
+  // that never ends. And a head, within the 64-byte bound, whose `filename`
+  // and `filename*` are spelled as .NET writes the pair: the nested flavour
+  // reads the part, and the form flavour admits the pair and then refuses the
+  // head for its missing name.
   for flavour in [Flavour::Form, Flavour::Nested] {
     for body in [
       b"--B\r\n\r\nx\r\n--B--\r\n".as_slice(),
@@ -515,6 +521,7 @@ fn form_data_scratch_is_panic_free() {
       b"--B\r\nContent-Disposition: form-data\r\n\r\nx\r\n--B--\r\n",
       b"--B\r\nContent-Disposition: form-data; name=a; name*=utf-8''b\r\n\r\nx\r\n--B--\r\n",
       b"--B\r\nContent-Disposition: form-data; name=a; filename=b; filename*=utf-8''c\r\n\r\n",
+      b"--B\r\nContent-Disposition: form-data; filename=c; filename*=utf-8''c\r\n\r\nx\r\n--B--\r\n",
       b"--B\r\nContent-Disposition: form-data; name*=iso-8859-1''a\r\n\r\nx\r\n--B--\r\n",
       b"--B\r\nContent-Disposition: form-data; name=\"a\r\n\r\nx\r\n--B--\r\n",
       b"--B\r\nContent-Disposition: form-data;\r\n name=a\r\n\r\nx\r\n--B--\r\n",

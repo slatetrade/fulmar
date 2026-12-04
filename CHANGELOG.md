@@ -359,9 +359,9 @@ and stops at the first limit the caller sets.
   - **`Part::name` and `Part::filename`** come from the `name` and `filename`
     groups, each the parameter and every starred spelling of it. Two members of a
     group are refused whatever their forms, so `name` beside `name*` is
-    `RepeatedName`, and `filename` beside `filename*` is `RepeatedFilename`.
-    That refuses a file part from .NET's `MultipartFormDataContent`, and reading
-    it is tracked in original issue 95.
+    `RepeatedName` and a second `filename` is `RepeatedFilename`. The one pair
+    the `filename` group admits, a `filename` beside a `filename*`, is under
+    Changed below.
   - **`Part::content_type`** is `Absent`, `Parsed` with a `MediaType`, or
     `Unreadable` with the value as sent. It is read in RFC 2045 §5.1's grammar,
     since a part head is a MIME header block, and an unreadable value never
@@ -409,6 +409,54 @@ and stops at the first limit the caller sets.
   leave an older crate unrun), `xtask shim-check`, and the fat-LTO link proof
   with its must-fail control. `xtask quote-check` reads RFC 2183, RFC 7578 and
   RFC 8187 beside the RFCs it already did.
+
+### Changed
+
+- **A `filename` beside a `filename*` is read when it is spelled as .NET writes
+  it** (original issue 95). .NET's `MultipartFormDataContent` writes both on every
+  file part, as `filename=test.txt; filename*=utf-8''test.txt`, and the
+  `filename` group refused every such head as `RepeatedFilename`.
+  - The group admits one `filename` and one `filename*` together. A second
+    `filename`, a second `filename*`, and an RFC 2231 continuation beside any
+    other member are still `RepeatedFilename`.
+  - `filename*` is read as a `name*` is, with the same refusals, and is never
+    the filename. A lone `filename*` still gives no filename, but its value is
+    now held to a `name*`'s grammar, so it refuses the head exactly when such a
+    `name*` would: a value that is not an RFC 8187 `ext-value` in UTF-8 now
+    refuses it, and one holding a byte such as `(`, which reqwest leaves as it
+    is, no longer does.
+  - The pair is read only in .NET's spelling, the one that every reader
+    following RFC 8187 and RFC 7578 reads alike: `filename` before
+    `filename*`, with `filename*` the parameter straight behind it; both names
+    in lowercase, with no OWS on either side of their `=`; `;` or the end of
+    the field as received straight behind each value; a non-empty `filename`
+    of printable US-ASCII with no `%`, no backslash and no `/`, quoted or a
+    token; and a `filename*` with no language, as in `utf-8''`, whose value
+    holds only RFC 8187 `attr-char` bytes and `%XX` escapes and decodes to
+    exactly the `filename`'s bytes. The filename is then the `filename`, so
+    `raw` is what multer and actix-web report.
+  - The head reader hands the `Content-Disposition` value to its reader
+    untrimmed, so that OWS at the end of the field counts against the pair. The
+    other fields are trimmed as before.
+- **`FormDataError::FilenameMismatch`** refuses any other pair, at the end of
+  its second value, so a refusal later in the field is never reached. Go and
+  undici prefer `filename*`, multer and actix-web keep `filename`, and the
+  readers end, unescape and validate values differently, so a pair spelled
+  otherwise, such as `filename="evil.php"; filename*=UTF-8''safe.jpg`, could
+  name a different file to each.
+
+### Known gaps
+
+- **A .NET filename containing `%`, a backslash or a non-ASCII character is
+  refused**, as `FilenameMismatch`. The first two break the rule on the
+  `filename`'s bytes. For a non-ASCII name, .NET writes the `filename` as an
+  RFC 2047 encoded-word, `"=?utf-8?B?…?="`, which is not decoded, and decoding
+  it was an option original issue 95 did not take.
+- **A reader that departs from RFC 8187 can name an admitted pair's file
+  differently.** Netty reads a `+` in `filename*` as a space, where RFC 8187
+  reads it as itself. A deployment that forwards the body to another reader
+  should pass on the filename this crate reports, rather than let that reader
+  parse the head again.
 
 ### Not taken
 

@@ -335,6 +335,30 @@ const VIEWS: &[Views] = &[
     b"a",
     b"a",
   ),
+  // .NET's file part: a `filename*` behind the `filename`, spelled as .NET
+  // writes the pair. The filename is the `filename`, in its own form, and an
+  // admitted pair's `filename` holds no escape.
+  literal(
+    b"form-data; name=file; filename=test.txt; filename*=utf-8''test.txt",
+    Which::Filename,
+    ValueForm::Token,
+    b"test.txt",
+    b"test.txt",
+  ),
+  literal(
+    b"form-data; name=f; filename=\"my file.txt\"; filename*=UTF-8''my%20file.txt",
+    Which::Filename,
+    ValueForm::Quoted,
+    b"my file.txt",
+    b"my file.txt",
+  ),
+  literal(
+    b"form-data; name=f; filename=\"a;b.txt\"; filename*=utf-8''a%3Bb.txt; size=3",
+    Which::Filename,
+    ValueForm::Quoted,
+    b"a;b.txt",
+    b"a;b.txt",
+  ),
   // The accepted names: a head whose only name is a `name*`, and names
   // matched ASCII case-insensitively, the disposition type's included.
   literal(
@@ -472,15 +496,15 @@ fn each_refused_head_names_its_reason() {
     ),
     (
       b"Content-Disposition: form-data; name=\"f\"; filename=\"a.txt\"; filename*=UTF-8''b.php",
-      FormDataError::RepeatedFilename,
+      FormDataError::FilenameMismatch,
     ),
     (
       b"Content-Disposition: form-data; name=\"f\"; filename*=UTF-8''b.php; filename=\"a.txt\"",
-      FormDataError::RepeatedFilename,
+      FormDataError::FilenameMismatch,
     ),
     (
       b"Content-Disposition: form-data; name=\"f\"; filename=\"a.txt\"; FILENAME*=UTF-8''b.php",
-      FormDataError::RepeatedFilename,
+      FormDataError::FilenameMismatch,
     ),
     (
       b"Content-Disposition: form-data; name=\"f\"; filename*0=\"a\"; filename*1=\"b.php\"",
@@ -494,10 +518,18 @@ fn each_refused_head_names_its_reason() {
       b"Content-Disposition: form-data; name=\"a\"; name*0*=utf-8''b",
       FormDataError::RepeatedName,
     ),
-    // The file part .NET's `MultipartFormDataContent` writes (original issue 95).
+    // The file part .NET's `MultipartFormDataContent` writes for a filename
+    // outside US-ASCII, here `中文.txt`: its `filename` is an RFC 2047
+    // encoded-word, which is not decoded, so the two differ (original issue 95).
     (
-      b"Content-Disposition: form-data; name=file; filename=test.txt; filename*=utf-8''test.txt",
-      FormDataError::RepeatedFilename,
+      b"Content-Disposition: form-data; name=file; filename=\"=?utf-8?B?5Lit5paHLnR4dA==?=\"; filename*=utf-8''%E4%B8%AD%E6%96%87.txt",
+      FormDataError::FilenameMismatch,
+    ),
+    // An empty pair, whose empty `filename*` ends the field: Busboy skips such
+    // a part.
+    (
+      b"Content-Disposition: form-data; name=\"f\"; filename=\"\"; filename*=utf-8''",
+      FormDataError::FilenameMismatch,
     ),
     // A second line of each field read here, the first in another case.
     (
@@ -604,13 +636,16 @@ fn each_refused_value_names_its_reason() {
 }
 
 // A `filename*`, or a continuation, that is the only member of the `filename`
-// group is skipped, and gives no filename. So is a parameter whose quoted
-// value holds what looks like a `filename`.
+// group gives no filename: a `filename*` is read as a `name*` is, a byte a
+// `name*` admits beyond a token's included, but is never the filename, and a
+// continuation is skipped. Nor does a parameter whose quoted value holds what
+// looks like a `filename`.
 #[test]
 fn a_lone_starred_filename_gives_no_filename() {
   for disposition in [
     b"form-data; name=f; filename*=UTF-8''b.php".as_slice(),
     b"form-data; name=f; FileName*=UTF-8''b.php",
+    b"form-data; name=f; filename*=utf-8''b(1).php",
     b"form-data; name=f; filename*0=\"b.php\"",
     b"form-data; name=f; filename*0*=utf-8''b.php",
     b"form-data; name=f; x=\"; filename=g\"",
@@ -626,6 +661,45 @@ fn a_lone_starred_filename_gives_no_filename() {
         "{}",
         disposition.escape_ascii()
       );
+    });
+  }
+}
+
+// The `Content-Disposition` value reaches its reader as received. A line whose
+// `filename` pair ends in OWS behind the `filename*` value is
+// `FilenameMismatch`, because undici reads that OWS into the `filename*`.
+// OWS at the end of a line behind any other value, and OWS before the value,
+// are skipped as before.
+#[test]
+fn the_disposition_reaches_its_reader_as_received() {
+  for head in [
+    b"Content-Disposition: form-data; name=file; filename=a.txt; filename*=utf-8''a.txt\t"
+      .as_slice(),
+    b"Content-Disposition: form-data; name=file; filename=a.txt; filename*=utf-8''a.txt ",
+  ] {
+    assert_eq!(
+      refusal(head, Flavour::Form),
+      Some(FormDataError::FilenameMismatch),
+      "{}",
+      head.escape_ascii()
+    );
+  }
+  for head in [
+    b"Content-Disposition: form-data; name=file; filename=a.txt; filename*=utf-8''a.txt".as_slice(),
+    b"Content-Disposition: form-data; name=file; filename=a.txt; filename*=utf-8''a.txt;\t ",
+    b"Content-Disposition: form-data; name=file; filename=a.txt \t",
+    b"Content-Disposition: form-data; name=file; filename=\"a.txt\"\t",
+    b"Content-Disposition:\t form-data; name=file; filename=a.txt",
+    b"Content-Disposition:form-data; name=file; filename=a.txt",
+  ] {
+    with_part(head, Flavour::Form, |part| match part {
+      Ok(part) => assert_eq!(
+        part.filename().map(|filename| filename.raw()),
+        Some(b"a.txt".as_slice()),
+        "{}",
+        head.escape_ascii()
+      ),
+      Err(error) => panic!("{} refused: {error:?}", head.escape_ascii()),
     });
   }
 }
@@ -906,8 +980,8 @@ fn folds_are_skipped_under_ignored_fields_and_refused_under_read_ones() {
 
 // `Nested` makes `Content-Disposition` optional, does not compare its type,
 // and makes the name optional. Nothing else changes: the type is still a
-// token, the groups' repeat refusal and the line rules still hold, and the
-// values read the same.
+// token, the groups' rules and the line rules still hold, and the values read
+// the same.
 #[test]
 fn nested_heads_relax_exactly_the_nesting_points() {
   let relaxed: &[(&[u8], FormDataError)] = &[
@@ -959,6 +1033,10 @@ fn nested_heads_relax_exactly_the_nesting_points() {
     ),
     (
       b"Content-Disposition: file; filename=\"a\"; filename*=utf-8''b",
+      FormDataError::FilenameMismatch,
+    ),
+    (
+      b"Content-Disposition: file; filename=\"a\"; filename=\"b\"",
       FormDataError::RepeatedFilename,
     ),
     (
@@ -1016,6 +1094,15 @@ fn nested_heads_relax_exactly_the_nesting_points() {
       let filename = part.filename().unwrap();
       let mut out = [0u8; 8];
       assert_eq!(filename.decode_into(&mut out), Ok(b"b\"c".as_slice()));
+    },
+  );
+  // A `filename` beside a `filename*` that agrees with it.
+  with_part(
+    b"Content-Disposition: file; filename=\"a.txt\"; filename*=utf-8''a.txt",
+    Flavour::Nested,
+    |part| {
+      let filename = part.unwrap().filename().map(|filename| filename.raw());
+      assert_eq!(filename, Some(b"a.txt".as_slice()));
     },
   );
 }

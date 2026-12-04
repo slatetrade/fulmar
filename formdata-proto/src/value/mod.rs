@@ -48,8 +48,8 @@ static BYTES: [u8; 256] = [
 /// Which of its three forms a `name` or `filename` value took.
 ///
 /// [`DispositionValue`] says how each form is read. The enum is
-/// `#[non_exhaustive]`: reading a `filename*` beside its `filename`, which
-/// original issue 95 tracks, may add a form.
+/// `#[non_exhaustive]`, so that a later version may read a form this one does
+/// not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ValueForm {
@@ -167,6 +167,10 @@ pub enum ValueForm {
 ///
 /// Every refusal here but the charset's is
 /// [`MalformedDisposition`](crate::FormDataError::MalformedDisposition).
+///
+/// A `filename*` is read by the same rules, with the same refusals, though it
+/// is never handed out: [`Part::filename`](crate::Part::filename) says what it
+/// is read for.
 ///
 /// # Residual cases
 ///

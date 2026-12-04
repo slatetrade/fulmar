@@ -69,12 +69,57 @@ pub enum FormDataError {
   #[error("the part head names its name parameter more than once")]
   RepeatedName,
   /// A part head holds two members of the `filename` group, formed as the
-  /// `name` group is.
+  /// `name` group is, other than the one pair the group admits.
   ///
-  /// A `filename` beside a `filename*` is two members, so a head that carries
-  /// both is refused.
+  /// The group admits one `filename` and one `filename*` together, and
+  /// [`FilenameMismatch`](Self::FilenameMismatch) refuses that pair when it is
+  /// not spelled as .NET writes it. A second `filename`, a second `filename*`,
+  /// and an RFC 2231 continuation such as `filename*0` beside any other member
+  /// are each refused here.
   #[error("the part head names its filename parameter more than once")]
   RepeatedFilename,
+  /// A part head holds a `filename` and a `filename*` that are not spelled as
+  /// .NET writes them.
+  ///
+  /// .NET's `MultipartFormDataContent` writes both on every file part, as
+  /// `filename=test.txt; filename*=utf-8''test.txt`. The `filename` group
+  /// admits that pair only as .NET's template,
+  /// `filename=<plain>; filename*=utf-8''<attr-chars and %XX>`, the one
+  /// spelling that every reader following RFC 8187 and RFC 7578 reads alike:
+  ///
+  /// 1. `filename` comes before `filename*`;
+  /// 2. both names are in lowercase, with no OWS on either side of their `=`;
+  /// 3. `;` or the end of the field as received stands straight behind each
+  ///    value;
+  /// 4. the `filename`'s value is printable US-ASCII, 0x20 to 0x7E, with no `%`
+  ///    and no backslash, quoted or a token;
+  /// 5. the `filename*` decodes to exactly the `filename`'s bytes;
+  /// 6. the `filename*` is the parameter straight behind the `filename`;
+  /// 7. the `filename*`'s value, behind its charset and language, holds only
+  ///    RFC 8187 `attr-char` bytes and `%XX` escapes;
+  /// 8. the `filename*` has no language, as in `utf-8''`, with the charset in
+  ///    any case;
+  /// 9. the name is not empty;
+  /// 10. the `filename`'s value holds no `/`, so that its basename is itself.
+  ///
+  /// The filename is then the `filename`. Any other pair is refused here, at
+  /// the end of its second value. Readers part ways on every other spelling: Go
+  /// and undici prefer `filename*`, multer and actix-web keep `filename`, and
+  /// they end, unescape and validate values differently. So a pair such as
+  /// `filename="evil.php"; filename*=UTF-8''safe.jpg` could name a different
+  /// file to each. [`Part::filename`](crate::Part::filename) says what remains
+  /// for a reader that departs from RFC 8187.
+  ///
+  /// A .NET filename that holds a `%`, a backslash or a character outside
+  /// US-ASCII is therefore refused. For a name outside US-ASCII, .NET writes
+  /// the `filename` as an RFC 2047 encoded-word, `"=?utf-8?B?…?="`. .NET
+  /// refuses an empty file name itself, and a file name holds no `/`.
+  ///
+  /// Like the field's other refusals, this one is reported where it is first
+  /// known, reading from left to right, so a refusal later in the field is
+  /// never reached.
+  #[error("the part head's filename and filename* parameters are not spelled as one pair")]
+  FilenameMismatch,
   /// A part head holds a second line of a field the reader interprets.
   #[error("the part head holds more than one {0} field")]
   RepeatedField(PartField),
@@ -83,7 +128,7 @@ pub enum FormDataError {
   /// is malformed, or something other than whitespace and `;` follows a value.
   #[error("the Content-Disposition value is malformed")]
   MalformedDisposition,
-  /// A `name*` value names a character set other than UTF-8.
+  /// A `name*` or a `filename*` value names a character set other than UTF-8.
   #[error("an extended parameter value is not in UTF-8")]
   UnsupportedCharset,
   /// A bare CR or LF stands inside a field line of a part head.

@@ -5,6 +5,29 @@
 //! knows two escape pairs, because those are the two that the backslash
 //! encoders write. [`DispositionValue`] states the rule, and
 //! [`Part`](crate::Part) states the grammar this module reads.
+//!
+//! A `filename` beside a `filename*` is admitted only as .NET's template,
+//! `filename=<plain>; filename*=utf-8''<attr-chars and %XX>`, the one spelling
+//! that every reader following RFC 8187 and RFC 7578 reads alike:
+//!
+//! 1. `filename` comes before `filename*`;
+//! 2. both names are in lowercase, with no OWS on either side of their `=`;
+//! 3. `;` or the end of the field as received stands straight behind each
+//!    value;
+//! 4. the `filename`'s value is printable US-ASCII, 0x20 to 0x7E, with no `%`
+//!    and no backslash, quoted or a token;
+//! 5. the `filename*` decodes to exactly the `filename`'s bytes;
+//! 6. the `filename*` is the parameter straight behind the `filename`;
+//! 7. the `filename*`'s value, behind its charset and language, holds only
+//!    RFC 8187 `attr-char` bytes and `%XX` escapes;
+//! 8. the `filename*` has no language, as in `utf-8''`, with the charset in
+//!    any case;
+//! 9. the name is not empty;
+//! 10. the `filename`'s value holds no `/`, so that its basename is itself.
+//!
+//! Any other pair is [`FormDataError::FilenameMismatch`]. A reader that decodes
+//! `filename*` against RFC 8187 can still name another file, as
+//! [`Part::filename`](crate::Part::filename) says.
 
 use crate::{DispositionValue, Flavour, FormDataError, ValueForm};
 
@@ -17,7 +40,10 @@ const NAME: &[u8] = b"name";
 /// The base of the `filename` group.
 const FILENAME: &[u8] = b"filename";
 
-/// The one charset a `name*` may name.
+/// `filename*`, spelled as .NET spells it.
+const FILENAME_STAR: &[u8] = b"filename*";
+
+/// The one charset a `name*` or a `filename*` may name.
 const UTF_8: &[u8] = b"UTF-8";
 
 /// RFC 2045 §5.1's fifteen `tspecials`, which an RFC 2045 `token` excludes.
@@ -30,8 +56,8 @@ const CHARSET_SYMBOLS: &[u8] = b"!#$%&+-^_`{}~";
 const ATTR_SYMBOLS: &[u8] = b"!#$&+-.^_`|~";
 
 /// The eleven bytes reqwest's percent-encode set leaves as they are beyond
-/// `attr-char`, which a `name*` value admits as themselves. The twelfth, `;`,
-/// ends the value.
+/// `attr-char`, which a `name*` or a `filename*` value admits as themselves.
+/// The twelfth, `;`, ends the value.
 const REQWEST_SYMBOLS: &[u8] = b"'()*,:=@[\\]";
 
 /// What a `Content-Disposition` value gives a part: its name and its filename,
@@ -48,7 +74,9 @@ pub(crate) struct Disposition<'e> {
 ///
 /// A group is its base together with every parameter named after the base
 /// with a `*`, matched ASCII case-insensitively, so two members of one group
-/// are a repeat whatever their forms.
+/// are a repeat whatever their forms. The one exception is a `filename` and a
+/// `filename*` together, which [`read`] admits as a pair when it is spelled as
+/// the module documentation lists.
 #[derive(Clone, Copy)]
 enum Parameter {
   /// `name`, read as the name.
@@ -60,8 +88,12 @@ enum Parameter {
   NameStarred,
   /// `filename`, read as the filename.
   Filename,
-  /// `filename*`, or any other starred member of the `filename` group:
-  /// skipped.
+  /// `filename*`, read in RFC 8187 §3.2.1's `ext-value` and never as the
+  /// filename. Beside a `filename`, the pair must be spelled as the module
+  /// documentation lists.
+  FilenameExtended,
+  /// Any other member of the `filename` group, such as RFC 2231's
+  /// `filename*0` or `filename*0*`: skipped.
   FilenameStarred,
   /// Any other parameter: skipped.
   Other,
@@ -77,10 +109,10 @@ impl Parameter {
         _ => Self::NameStarred,
       }
     } else if let Some(rest) = member(attribute, FILENAME) {
-      if rest.is_empty() {
-        Self::Filename
-      } else {
-        Self::FilenameStarred
+      match rest {
+        [] => Self::Filename,
+        [b'*'] => Self::FilenameExtended,
+        _ => Self::FilenameStarred,
       }
     } else {
       Self::Other
@@ -98,8 +130,13 @@ fn member<'a>(attribute: &'a [u8], base: &[u8]) -> Option<&'a [u8]> {
   (head.eq_ignore_ascii_case(base) && starred_or_plain).then_some(rest)
 }
 
-/// Reads a `Content-Disposition` value, with its OWS already trimmed from both
-/// ends, under `flavour`'s rules, and refuses it at the first byte at fault.
+/// Reads a `Content-Disposition` value as received, every byte behind its
+/// line's colon, under `flavour`'s rules, and refuses it at the first byte at
+/// fault.
+///
+/// The value arrives untrimmed. OWS at its front is skipped here, and OWS at
+/// its end as OWS behind any value is, so the `filename` pair's third rule
+/// sees where the field really ends.
 ///
 /// In byte order, so the first fault met answers:
 ///
@@ -108,15 +145,21 @@ fn member<'a>(attribute: &'a [u8], base: &[u8]) -> Option<&'a [u8]> {
 /// - then, behind the type and behind every value, OWS and then `;` or the
 ///   end;
 /// - behind each `;`, OWS and then the end, or
-///   `attribute OWS "=" OWS value`. A second member of the `name` or the
-///   `filename` group is refused at its attribute, before anything behind it
-///   is read.
+///   `attribute OWS "=" OWS value`. A member of the `name` or the `filename`
+///   group that its group does not admit is refused at its attribute, before
+///   anything behind it is read;
+/// - the second of a `filename` and a `filename*`, at the end of its value,
+///   when the pair is not spelled as the module documentation lists.
+///
+/// The `name` group admits one member. The `filename` group admits one member,
+/// or one `filename` and one `filename*` together.
 ///
 /// The caller holds a [`Flavour::Form`] part to having a name.
 pub(crate) fn read<'e>(
   value: &'e [u8],
   flavour: Flavour,
 ) -> Result<Disposition<'e>, FormDataError> {
+  let value = skip_ows(value);
   let end = value
     .iter()
     .position(|byte| matches!(*byte, b' ' | b'\t' | b';'))
@@ -135,7 +178,15 @@ pub(crate) fn read<'e>(
     filename: None,
   };
   let mut name_seen = false;
-  let mut filename_seen = false;
+  // The `filename` group's members other than the `filename` itself, which is
+  // `disposition.filename`: whether a `filename*` has been met, and whether a
+  // continuation has.
+  let mut filename_extended = false;
+  let mut filename_starred = false;
+  // Whether the parameter just read is a `filename` that a `filename*` straight
+  // behind it may pair with: one written as the pair's first member must be,
+  // by its own part of the module documentation's rules 2 to 4, 9 and 10.
+  let mut pair_open = false;
   loop {
     // Behind the type, and behind every value: OWS, then `;` or the end.
     rest = skip_ows(rest);
@@ -152,7 +203,7 @@ pub(crate) fn read<'e>(
     if after.is_empty() {
       return Ok(disposition);
     }
-    let (attribute, after) = token(after).ok_or(FormDataError::MalformedDisposition)?;
+    let (attribute, behind_attribute) = token(after).ok_or(FormDataError::MalformedDisposition)?;
     let parameter = Parameter::of(attribute);
     match parameter {
       Parameter::Name | Parameter::NameExtended | Parameter::NameStarred => {
@@ -161,42 +212,136 @@ pub(crate) fn read<'e>(
         }
         name_seen = true;
       }
-      Parameter::Filename | Parameter::FilenameStarred => {
-        if filename_seen {
+      // A `filename` and a `filename*` may stand together, each once. A
+      // continuation stands only alone.
+      Parameter::Filename => {
+        if disposition.filename.is_some() || filename_starred {
           return Err(FormDataError::RepeatedFilename);
         }
-        filename_seen = true;
+      }
+      Parameter::FilenameExtended => {
+        if filename_extended || filename_starred {
+          return Err(FormDataError::RepeatedFilename);
+        }
+      }
+      Parameter::FilenameStarred => {
+        if disposition.filename.is_some() || filename_extended || filename_starred {
+          return Err(FormDataError::RepeatedFilename);
+        }
+        filename_starred = true;
       }
       Parameter::Other => {}
     }
     // OWS on both sides of the `=`, which RFC 822's notation, the one RFC 2183
     // §2 defines the field in, admits between lexical tokens.
-    let after = skip_ows(after)
+    let equals = skip_ows(behind_attribute);
+    let behind_equals = equals
       .strip_prefix(b"=")
       .ok_or(FormDataError::MalformedDisposition)?;
-    let after = skip_ows(after);
+    let at_value = skip_ows(behind_equals);
     let (parsed, after) = match parameter {
-      Parameter::NameExtended => extended(after)?,
+      Parameter::NameExtended | Parameter::FilenameExtended => extended(at_value)?,
       Parameter::Name
       | Parameter::NameStarred
       | Parameter::Filename
       | Parameter::FilenameStarred
-      | Parameter::Other => plain(after)?,
+      | Parameter::Other => plain(at_value)?,
     };
+    // How the parameter is written, which only the `filename` pair asks about:
+    // with no OWS on either side of its `=`, and with `;` or the end of the
+    // field straight behind its value.
+    let tight = equals.len() == behind_attribute.len() && at_value.len() == behind_equals.len();
+    let closed = matches!(after, [] | [b';', ..]);
+    // The pair is held to its spelling at the end of its second member's value,
+    // before anything behind it is read.
     match parameter {
       Parameter::Name | Parameter::NameExtended => disposition.name = Some(parsed),
-      Parameter::Filename => disposition.filename = Some(parsed),
+      Parameter::Filename => {
+        // A `filename` behind the `filename*` breaks rule 1.
+        if filename_extended {
+          return Err(FormDataError::FilenameMismatch);
+        }
+        disposition.filename = Some(parsed);
+      }
+      Parameter::FilenameExtended => {
+        // `pair_open` still speaks of the parameter straight before this one,
+        // which rule 6 holds to being the `filename`.
+        let admitted = disposition.filename.is_none_or(|filename| {
+          pair_open
+            && attribute == FILENAME_STAR
+            && tight
+            && closed
+            && extended_reads_alike(parsed.raw())
+            && agree(&filename, &parsed)
+        });
+        if !admitted {
+          return Err(FormDataError::FilenameMismatch);
+        }
+        filename_extended = true;
+      }
       Parameter::NameStarred | Parameter::FilenameStarred | Parameter::Other => {}
     }
+    // Only the `filename` itself leaves the pair open, and only when it is
+    // written as the pair's first member must be. Every other parameter closes
+    // it, so a parameter between the two members breaks rule 6.
+    pair_open = attribute == FILENAME && tight && closed && plain_reads_alike(parsed.raw());
     rest = after;
   }
+}
+
+/// Whether a `filename`'s value reads the same to every reader: one or more
+/// bytes of printable US-ASCII, 0x20 to 0x7E, with no `%`, no backslash and no
+/// `/`.
+///
+/// No reader then decodes anything in it, and its basename is itself, which
+/// matters to a reader that takes the basename of one member and not of the
+/// other. An empty value is refused because a reader can skip a part whose
+/// empty `filename*` ends the field.
+fn plain_reads_alike(raw: &[u8]) -> bool {
+  !raw.is_empty()
+    && raw
+      .iter()
+      .all(|byte| matches!(*byte, 0x20..=0x7E) && !matches!(*byte, b'%' | b'\\' | b'/'))
+}
+
+/// Whether a `filename*`'s `ext-value`, which [`extended`] has read, reads the
+/// same to every reader: it has no language, and its value holds only RFC 8187
+/// `attr-char` bytes and `%XX` escapes, which is what HttpClient's encoder
+/// writes.
+///
+/// Go reads that value as an RFC 2045 `token`, and refuses the whole field at
+/// any other byte `extended` admits, such as `(`. actix-web refuses a language
+/// that is not a BCP 47 tag. `extended` has held each `%` to two hex digits,
+/// which are `attr-char` bytes themselves.
+fn extended_reads_alike(raw: &[u8]) -> bool {
+  // Neither the charset nor the language holds a `'`, so the language is what
+  // stands between the first two, and the value is everything behind them.
+  let mut parts = raw.splitn(3, |byte| *byte == b'\'');
+  let language = parts.nth(1);
+  let value = parts.next();
+  matches!(language, Some([]))
+    && value.is_some_and(|value| {
+      value
+        .iter()
+        .all(|byte| is_attr_char(*byte) || *byte == b'%')
+    })
+}
+
+/// Whether two values' decoded views are the same bytes.
+///
+/// The two views are walked in step, a byte of each at a time, up to the first
+/// byte that differs or the end of either, so nothing is copied and nothing is
+/// allocated.
+fn agree(one: &DispositionValue<'_>, other: &DispositionValue<'_>) -> bool {
+  one.decoded().flatten().eq(other.decoded().flatten())
 }
 
 /// A quoted value, or an RFC 2045 `token`, at the front of `rest`, and what
 /// follows it.
 ///
-/// Every parameter but `name*` takes its value this way, a parameter that is
-/// skipped included, so that the next parameter is found where it begins.
+/// Every parameter but `name*` and `filename*` takes its value this way, a
+/// parameter that is skipped included, so that the next parameter is found
+/// where it begins.
 fn plain(rest: &[u8]) -> Result<(DispositionValue<'_>, &[u8]), FormDataError> {
   if let Some(inner) = rest.strip_prefix(b"\"") {
     let (raw, after) = quoted(inner).ok_or(FormDataError::MalformedDisposition)?;
@@ -230,8 +375,8 @@ fn quoted(inner: &[u8]) -> Option<(&[u8], &[u8])> {
   }
 }
 
-/// A `name*` value at the front of `rest`, RFC 8187 §3.2.1's `ext-value`, and
-/// what follows it.
+/// A `name*` or a `filename*` value at the front of `rest`, RFC 8187 §3.2.1's
+/// `ext-value`, and what follows it.
 ///
 /// - The charset is one or more `mime-charsetc` bytes closed by a `'`, and it
 ///   must be `UTF-8`, matched ASCII case-insensitively.
@@ -321,10 +466,15 @@ fn is_charset_byte(byte: u8) -> bool {
   byte.is_ascii_alphanumeric() || CHARSET_SYMBOLS.contains(&byte)
 }
 
-/// One byte a `name*` value admits as itself: an RFC 8187 `attr-char`, or one
-/// of the eleven reqwest leaves as they are beyond it.
+/// One byte of RFC 8187 §3.2.1's `attr-char`.
+fn is_attr_char(byte: u8) -> bool {
+  byte.is_ascii_alphanumeric() || ATTR_SYMBOLS.contains(&byte)
+}
+
+/// One byte a `name*` or a `filename*` value admits as itself: an RFC 8187
+/// `attr-char`, or one of the eleven reqwest leaves as they are beyond it.
 fn is_value_byte(byte: u8) -> bool {
-  byte.is_ascii_alphanumeric() || ATTR_SYMBOLS.contains(&byte) || REQWEST_SYMBOLS.contains(&byte)
+  is_attr_char(byte) || REQWEST_SYMBOLS.contains(&byte)
 }
 
 #[cfg(test)]

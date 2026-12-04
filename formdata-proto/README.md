@@ -55,11 +55,22 @@ skipped, as RFC 7578 §4.8 asks:
 
 - `Content-Disposition`, whose type must be `form-data`, with its `name` and
   `filename` parameters. A `name*` is read as RFC 8187's `ext-value`, in UTF-8
-  only. A group of `name` or of `filename` holds one member: `name` beside
-  `name*`, or `filename` beside `filename*`, is refused. That refuses a file
-  part from .NET's `MultipartFormDataContent`, which writes `filename` and
-  `filename*` together unless the sender clears its `FileNameStar`, and reading
-  such a part is tracked in original issue 95.
+  only. A group of `name` or of `filename` holds one member, so `name` beside
+  `name*` is refused. The one exception is a `filename` beside a `filename*`,
+  which .NET's `MultipartFormDataContent` writes on every file part. The
+  `filename*` is read as a `name*` is, and the pair is read only in the
+  spelling .NET writes, which every reader following RFC 8187 and RFC 7578
+  reads alike: `filename` first, with `filename*` the parameter straight
+  behind it, both names in lowercase with no OWS around their `=`, `;` or the
+  end of the field straight behind each value, a non-empty `filename` of
+  printable ASCII with no `%`, no backslash and no `/`, and a `filename*` with
+  no language, as in `utf-8''`, whose value holds only RFC 8187 `attr-char`
+  bytes and `%XX` escapes and decodes to exactly the `filename`'s bytes. The
+  filename is then the `filename`. Any other pair is refused, so a .NET
+  filename that holds a `%`, a backslash or a character outside US-ASCII is
+  refused. A reader that decodes `filename*` against RFC 8187, such as Netty,
+  which reads `+` as a space, can still see another name, so a deployment that
+  forwards the body should pass on the filename this crate reports.
 - `Content-Type`, read in RFC 2045 §5.1's grammar, because a part head is a
   MIME header block. It is absent, parsed into a media type, or unreadable and
   kept as sent. An unreadable value never refuses the part.
