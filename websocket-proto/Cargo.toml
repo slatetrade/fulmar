@@ -85,7 +85,10 @@ h1-proto = { workspace = true }
 http-semantics.workspace = true
 smol_str = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
-miniz_oxide = { workspace = true, optional = true, features = ["with-alloc"] }
+# `block-boundary` exposes `DecompressorOxide::block_boundary_state`, which the
+# inflater reads to confirm that a message ends between two DEFLATE blocks on
+# a byte boundary (`InflateBox::run` in src/connection/recv.rs).
+miniz_oxide = { workspace = true, optional = true, features = ["with-alloc", "block-boundary"] }
 rand = { workspace = true, optional = true, features = ["std_rng"] }
 portable-atomic = { workspace = true, optional = true }
 portable-atomic-util = { workspace = true, optional = true }
