@@ -21,6 +21,19 @@ on:
       - 'art'
   workflow_dispatch:
 
+# Two kinds of run, and only one kind writes. A pull request's run uploads
+# nothing, so a newer push to the pull request cancels it. Every other run (a
+# push to `main`, or a dispatch from any branch) reaches the upload step below,
+# and all of them write the SAME gist, so they share ONE group and a running
+# upload is never cancelled. A run waiting behind it is replaced when a newer
+# one arrives (GitHub cancels a group's pending run when another joins), and
+# that is the right loss: the newest counts are the ones to keep. Keying these
+# runs on the ref instead would let a branch dispatch and a push to `main`
+# upload at the same time, in either order.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   loc:
     runs-on: ubuntu-latest

@@ -26,9 +26,26 @@ env:
   RUSTFLAGS: -Dwarnings
   RUST_BACKTRACE: 1
 
+# One run per workflow and ref, and a newer push cancels the older one, except
+# on `main`, where each commit gets a group of its own and so a verdict of its
+# own. With one group per ref, a merge into `main` cancelled the run of the
+# merge before it whenever that run had not finished: on 2026-12-04, runs
+# 47308241001, 47313659771 and 47320792775 were each cancelled seconds after
+# the next merge was pushed, and none of those three commits got an answer.
+# Keying `main` on the SHA is what stops that. `cancel-in-progress: false`
+# alone would not: when a run joins a group that already has one in progress,
+# GitHub cancels whichever run was PENDING there, whatever that setting says.
+#
+# The cost is the other side of the same choice: merges that land close
+# together on `main` each run in full, where the later used to cancel the
+# earlier.
+#
+# The workflow name leads the group, so `CI`, `Docs`, `loc` and
+# `Autobahn TestSuite` never share one and no workflow cancels another's run.
+# A scheduled or dispatched run on `main` is keyed on the SHA as a push is.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   rustfmt:

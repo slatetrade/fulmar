@@ -4,6 +4,13 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+# `ci.yml`'s rule, and its comment says why: a newer push cancels the older run
+# on every ref but `main`, where each commit keeps a run and a verdict. Without
+# a group, the runs of commits a force-push had replaced stayed queued and held
+# runner slots that the account shares with every other repository.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   quote-check:
     runs-on: ubuntu-latest
