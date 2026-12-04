@@ -111,6 +111,26 @@ marked **Breaking**.
      unaffected.
   3. A buffer type that implements only `DerefMut<Target = [u8]>` no longer
      deref-coerces, so write `SliceAssembler::new(&mut *scratch)`.
+- **The `Debug` of the HTTP/1 handshake types prints counts, lengths and flags,
+  and never a header value, a request target, a host, a key, a subprotocol name
+  or a byte the peer sent.** A failed `encode_request` hands the whole handshake
+  back in its `Err`, where `unwrap` and a log line print it, so a derived
+  `Debug` printed the caller's `Authorization` and `Cookie` there. It is written
+  by hand on both sides, and each impl ends with `..`.
+  - **Client side:** `ExtraHeaders` and `ExtraHeadersBuilder` print the number
+    of entries and the overflow flag. `ClientOptions` prints the offer count,
+    its extra headers through that count, and whether a deflate offer is set.
+    `ClientHandshake` and `PendingClientHandshake` print their connection and
+    those, and `PendingClientHandshake` prints the joined offers' length and
+    whether a deflate offer is held. Neither prints the key.
+  - **Server side:** `RequestView` prints the method, the head's field count and
+    whether the target has a query. `PendingUpgrade` prints its handshake, its
+    view and the length of the leftover bytes. `Accept` says whether a
+    subprotocol was selected, and prints the deflate grant on the `deflate`
+    tier. `Rejection` prints the status, the reason's length and its extra
+    headers' count. `ServerHandshake` prints its connection, the latch, and
+    whether a key and an answer are held. `ServerProgress` keeps its derive,
+    since each variant holds only `PendingUpgrade`.
 
 ### Fixed
 

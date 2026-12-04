@@ -301,7 +301,11 @@ fn from_h1(error: h1_proto::Error, offset: usize) -> ServerHandshakeError {
 /// anything the answer depends on is frozen by
 /// [`validate_accept`](PendingUpgrade::validate_accept) before the view goes
 /// away.
-#[derive(Debug, Copy, Clone)]
+///
+/// `Debug` prints the method, the head's field count and whether the target
+/// carries a query. It prints no field value, no target, no host and no key: the
+/// head carries `Authorization` and `Cookie`, and the target can carry a token.
+#[derive(Copy, Clone)]
 pub struct RequestView<'a> {
   fields: RequestFields<'a>,
   method: &'a str,
@@ -310,6 +314,19 @@ pub struct RequestView<'a> {
   query: Option<&'a str>,
   host: &'a str,
   key: &'a [u8],
+}
+
+impl core::fmt::Debug for RequestView<'_> {
+  /// The method, the head's field count and whether a query is present. Never
+  /// the target, the path, the query, the host, the key or a field: a derived
+  /// impl would print the whole head block as a byte list.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("RequestView")
+      .field("method", &self.method)
+      .field("field_count", &self.fields.head().field_count())
+      .field("has_query", &self.query.is_some())
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> RequestView<'a> {
@@ -513,11 +530,27 @@ pub enum ServerProgress<'h, 'a> {
 /// let second = hs.handle(REQ);
 /// let _ = first.request();
 /// ```
-#[derive(Debug)]
+///
+/// `Debug` prints the handshake and the view through their own `Debug`, and the
+/// length of the leftover. The leftover bytes are the peer's and are never
+/// printed.
 pub struct PendingUpgrade<'h, 'a> {
   handshake: &'h mut ServerHandshake,
   view: RequestView<'a>,
   leftover: &'a [u8],
+}
+
+impl core::fmt::Debug for PendingUpgrade<'_, '_> {
+  /// The handshake and the view through their own `Debug`, and the number of
+  /// leftover bytes. Never the leftover itself: the first frames the peer sent
+  /// behind its request can carry a token.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("PendingUpgrade")
+      .field("handshake", &self.handshake)
+      .field("view", &self.view)
+      .field("leftover_len", &self.leftover.len())
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> PendingUpgrade<'_, 'a> {
@@ -607,11 +640,27 @@ impl<'a> PendingUpgrade<'_, 'a> {
 /// response headers do not: they are server configuration, they are validated
 /// without a request, and they are handed to
 /// [`encode_response`](ServerHandshake::encode_response) instead.
-#[derive(Debug, Copy, Clone, Default)]
+///
+/// `Debug` says whether a subprotocol was selected and never which one: the
+/// name is a request field's, and a deployment can carry a token in
+/// `Sec-WebSocket-Protocol`.
+#[derive(Copy, Clone, Default)]
 pub struct Accept<'a> {
   subprotocol: Option<&'a str>,
   #[cfg(feature = "deflate")]
   deflate: Option<crate::negotiation::DeflateResponse>,
+}
+
+impl core::fmt::Debug for Accept<'_> {
+  /// Whether a subprotocol was selected, never which, and on the `deflate` tier
+  /// the grant, which holds window sizes and flags and nothing the peer sent.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("Accept");
+    debug.field("subprotocol_selected", &self.subprotocol.is_some());
+    #[cfg(feature = "deflate")]
+    debug.field("deflate", &self.deflate);
+    debug.finish_non_exhaustive()
+  }
 }
 
 impl<'a> Accept<'a> {
@@ -668,11 +717,27 @@ struct Answer {
 
 /// A handshake rejection: status code (300–599), reason phrase, extra
 /// headers.
-#[derive(Debug, Copy, Clone)]
+///
+/// `Debug` prints the status, the length of the reason phrase and the extra
+/// headers through their own `Debug` (a count). It prints no reason text and no
+/// header: the extras can carry `Set-Cookie`.
+#[derive(Copy, Clone)]
 pub struct Rejection<'a> {
   status: u16,
   reason: &'a str,
   extra_headers: ExtraHeaders<'a, 'a>,
+}
+
+impl core::fmt::Debug for Rejection<'_> {
+  /// The status, the reason phrase's length and the extras through their own
+  /// `Debug`. Never the reason text, which a caller may build from a request.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Rejection")
+      .field("status", &self.status)
+      .field("reason_len", &self.reason.len())
+      .field("extra_headers", &self.extra_headers)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> Rejection<'a> {
@@ -758,7 +823,10 @@ impl<'a> Rejection<'a> {
 /// about a request the connection took and this layer refused. Everything
 /// downstream of classification — the answer, the 101, the rejection — is one
 /// path for both.
-#[derive(Debug)]
+///
+/// `Debug` prints the connection, the latch and flags saying whether a key and an
+/// answer are held. It prints neither: the key is the request's, and the answer
+/// holds the selected subprotocol.
 pub struct ServerHandshake {
   connection: Connection<Server, Tunnel>,
   /// THE LATCH: whether this handshake has been offered its one request.
@@ -799,6 +867,22 @@ pub struct ServerHandshake {
   /// Kept rather than consumed on the way out: a short output buffer is a
   /// retryable failure, and the answer the retry writes must be the same one.
   answer: Option<Answer>,
+}
+
+impl core::fmt::Debug for ServerHandshake {
+  /// The connection through its own `Debug`, the latch, whether a `100
+  /// (Continue)` is owed, and whether a key and an answer are held. Never the
+  /// key, which is the request's, and never the answer, which holds the
+  /// selected subprotocol.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ServerHandshake")
+      .field("connection", &self.connection)
+      .field("request_offered", &self.request_offered)
+      .field("continue_owed", &self.continue_owed)
+      .field("key_held", &self.key.is_some())
+      .field("answered", &self.answer.is_some())
+      .finish_non_exhaustive()
+  }
 }
 
 impl Default for ServerHandshake {
@@ -2292,6 +2376,198 @@ Sec-WebSocket-Version: 13\r\n\
     assert_eq!(v.target(), "/chat?v=1");
     assert_eq!(v.path(), "/chat");
     assert_eq!(v.query(), Some("v=1"));
+  }
+
+  /// A request that carries a marker wherever a deployment keeps a secret: the
+  /// target's query, the host, a credential, a cookie and the one subprotocol it
+  /// offers. The peer's first bytes follow the head.
+  const MARKED: &[u8] = b"GET /chat?token=TARGET-MARKER HTTP/1.1\r\n\
+Host: HOST-MARKER.example\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Authorization: Bearer AUTH-MARKER\r\n\
+Cookie: s=COOKIE-MARKER\r\n\
+Sec-WebSocket-Protocol: OFFER-MARKER\r\n\
+Sec-WebSocket-Version: 13\r\n\
+\r\n\
+LEFTOVER-MARKER";
+
+  /// The `Sec-WebSocket-Key` of `MARKED`.
+  const MARKED_KEY: &[u8] = b"dGhlIHNhbXBsZSBub25jZQ==";
+
+  /// What no `Debug` of a handshake type may print: `MARKED`'s values, the
+  /// peer's bytes behind it, and the reason and extra header a rejection built
+  /// for the test carries.
+  const MARKERS: [(&str, &str); 9] = [
+    ("the target's query", "TARGET-MARKER"),
+    ("the path", "/chat"),
+    ("the host", "HOST-MARKER"),
+    ("a credential", "AUTH-MARKER"),
+    ("a cookie", "COOKIE-MARKER"),
+    ("an offer", "OFFER-MARKER"),
+    ("the peer's bytes", "LEFTOVER-MARKER"),
+    ("a rejection's reason", "REASON-MARKER"),
+    ("a rejection's header", "SETCOOKIE-MARKER"),
+  ];
+
+  /// `bytes` as a derived `Debug` prints them inside a slice: in decimal, each
+  /// one after the first preceded by a comma and a space.
+  fn decimal(bytes: &[u8]) -> String {
+    bytes
+      .iter()
+      .map(u8::to_string)
+      .collect::<Vec<_>>()
+      .join(", ")
+  }
+
+  /// That `debug` shows none of `withheld`, neither as text nor as the decimal
+  /// byte list a derived `Debug` prints.
+  fn assert_withheld(debug: &str, what: &str, withheld: &[u8]) {
+    let text = String::from_utf8_lossy(withheld);
+    assert!(!debug.contains(&*text), "{what} as text in {debug}");
+    assert!(
+      !debug.contains(&decimal(withheld)),
+      "{what} as bytes in {debug}"
+    );
+  }
+
+  /// `{:?}` and `{:#?}` of `debug`, squeezed so that a pretty-printed byte list
+  /// reads as a compact one does.
+  fn renderings(debug: &dyn core::fmt::Debug) -> [String; 2] {
+    [format!("{debug:?}"), format!("{debug:#?}")]
+      .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+  }
+
+  /// That neither rendering of `debug` holds a marker or the key.
+  fn assert_withholds_everything(debug: &dyn core::fmt::Debug) {
+    for rendering in renderings(debug) {
+      for (what, marker) in MARKERS {
+        assert_withheld(&rendering, what, marker.as_bytes());
+      }
+      assert_withheld(&rendering, "the key", MARKED_KEY);
+    }
+  }
+
+  /// The request view, the pending upgrade that carries it, the progress
+  /// that carries that, and the handshake print no field value, no target, no
+  /// host, no key and none of the peer's bytes, as text or as the decimal byte
+  /// list a derived `Debug` prints. What they print instead is a count, a
+  /// length or a flag.
+  #[test]
+  fn the_request_debug_prints_no_value_target_host_or_key() {
+    let mut hs = ServerHandshake::new();
+    let progress = hs.handle(MARKED).unwrap();
+    assert_withholds_everything(&progress);
+    let progress_debug = format!("{progress:?}");
+    let ServerProgress::Upgrade(mut pending) = progress else {
+      panic!("a conforming request is an upgrade offer")
+    };
+
+    let request = pending.request();
+    assert_withholds_everything(&request);
+    assert_withholds_everything(&pending);
+    assert_eq!(pending.leftover(), b"LEFTOVER-MARKER");
+    assert_eq!(
+      format!("{request:?}"),
+      "RequestView { method: \"GET\", field_count: 8, has_query: true, .. }"
+    );
+    assert!(
+      progress_debug.starts_with("Upgrade(PendingUpgrade { handshake: ServerHandshake { "),
+      "{progress_debug}"
+    );
+    assert!(
+      progress_debug.contains("key_held: true, answered: false, .. }"),
+      "{progress_debug}"
+    );
+    assert!(
+      progress_debug.ends_with(
+        ", view: RequestView { method: \"GET\", field_count: 8, has_query: true, .. }, \
+         leftover_len: 15, .. })"
+      ),
+      "{progress_debug}"
+    );
+
+    // Answered with the offer the request made, the handshake holds the key and
+    // the subprotocol it selected, and prints neither.
+    let accept = Accept::new().with_subprotocol(Some("OFFER-MARKER"));
+    pending
+      .validate_accept(&accept)
+      .expect("the one offered subprotocol is accepted");
+    assert_withholds_everything(&hs);
+    let answered = format!("{hs:?}");
+    assert!(
+      answered.starts_with("ServerHandshake { connection: "),
+      "{answered}"
+    );
+    assert!(
+      answered.ends_with("key_held: true, answered: true, .. }"),
+      "{answered}"
+    );
+  }
+
+  /// An `Accept` says whether a subprotocol was selected and never which
+  /// one, and a `Rejection` says how long its reason is and never what it says.
+  #[test]
+  fn accept_and_rejection_debug_print_no_subprotocol_reason_or_header() {
+    let accept = Accept::new().with_subprotocol(Some("OFFER-MARKER"));
+    assert_withholds_everything(&accept);
+    assert!(
+      format!("{accept:?}").starts_with("Accept { subprotocol_selected: true, "),
+      "{accept:?}"
+    );
+    #[cfg(feature = "deflate")]
+    let unselected = "Accept { subprotocol_selected: false, deflate: None, .. }";
+    #[cfg(not(feature = "deflate"))]
+    let unselected = "Accept { subprotocol_selected: false, .. }";
+    assert_eq!(format!("{:?}", Accept::new()), unselected);
+
+    let rejection = Rejection::new(403, "REASON-MARKER")
+      .with_extra_headers(&[("Set-Cookie", "s=SETCOOKIE-MARKER")]);
+    assert_withholds_everything(&rejection);
+    assert_eq!(
+      format!("{rejection:?}"),
+      "Rejection { status: 403, reason_len: 13, \
+       extra_headers: ExtraHeaders { len: 1, overflowed: false, .. }, .. }"
+    );
+  }
+
+  /// The control for the two rows above: a plain derived `Debug` over the same
+  /// values does print them, and `assert_withheld` fails on each marker and on
+  /// the key. Without it, a row that passes could be a finder that finds nothing.
+  #[test]
+  fn the_finder_sees_the_markers_in_a_derived_debug() {
+    #[allow(dead_code)]
+    #[derive(Debug)]
+    struct Derived {
+      target: &'static str,
+      host: &'static str,
+      headers: &'static [(&'static str, &'static str)],
+      reason: &'static str,
+      key: &'static [u8],
+      leftover: &'static [u8],
+    }
+    let derived = Derived {
+      target: "/chat?token=TARGET-MARKER",
+      host: "HOST-MARKER.example",
+      headers: &[
+        ("Authorization", "Bearer AUTH-MARKER"),
+        ("Cookie", "s=COOKIE-MARKER"),
+        ("Sec-WebSocket-Protocol", "OFFER-MARKER"),
+        ("Set-Cookie", "s=SETCOOKIE-MARKER"),
+      ],
+      reason: "REASON-MARKER",
+      key: MARKED_KEY,
+      leftover: b"LEFTOVER-MARKER",
+    };
+    let debug = format!("{derived:?}");
+
+    for (what, marker) in MARKERS {
+      let caught = std::panic::catch_unwind(|| assert_withheld(&debug, what, marker.as_bytes()));
+      assert!(caught.is_err(), "{what} went unseen in {debug}");
+    }
+    let caught = std::panic::catch_unwind(|| assert_withheld(&debug, "the key", MARKED_KEY));
+    assert!(caught.is_err(), "the key went unseen in {debug}");
   }
 
   #[test]
