@@ -24,9 +24,10 @@ the workspace root:
           present  there from anything else; versions are immutable, so it is
                    left alone.
         MODE `require` fails when a missing crate's NAME is not on crates.io at
-        all, because trusted publishing cannot create a name; `report` prints
-        the same finding as a warning; `skip` does not ask. Writes `missing`
-        (names), `ours` and `present` (name@version) to $GITHUB_OUTPUT.
+        all, because trusted publishing cannot create a name, and says how to
+        publish that first version locally; `report` prints the same finding as
+        a warning; `skip` does not ask. Writes `missing` (names), `ours` and
+        `present` (name@version) to $GITHUB_OUTPUT.
 
     release_plan.py wait NAME VERSION [--timeout SECONDS]
         Polls the sparse index until NAME@VERSION is in it.
@@ -255,10 +256,18 @@ def plan(http, order, commit: str, names: str):
                 continue
             found = retrying(lambda: api_json(http, f"crates/{urllib.parse.quote(name)}"))
             if found is None:
+                # smear's release stance: "bootstrap is local-only; never put a
+                # manual publishing credential in Actions". The first version
+                # goes out by hand, from the owner's machine.
                 problems.append(
                     f"{name} is not on crates.io yet, and trusted publishing cannot create a "
-                    "crate name: publish its first version with use_token, then add its "
-                    "trusted publisher"
+                    "crate name. Publish its first version locally, never from Actions, in the "
+                    "order this plan prints and after every crate it lists as missing before "
+                    f"{name}: on a clean checkout of the release commit, `cargo publish -p "
+                    f"{name}`; or, after a green dry run of release.yml on that commit, "
+                    f"`cargo publish --no-verify -p {name}`. Then add its trusted publisher on "
+                    f"crates.io (repository {REPOSITORY}, workflow release.yml, environment "
+                    "crates-io)"
                 )
             elif found.get("crate", {}).get("trustpub_only") is not True:
                 warnings.append(
@@ -527,6 +536,12 @@ class SelfTest(unittest.TestCase):
                          ["ours", "present", "present", "missing", "missing"])
         self.assertEqual(len(problems), 1)
         self.assertIn("dddd is not on crates.io yet", problems[0])
+        # The refusal names the local bootstrap, both ways, and the publisher
+        # to add after it; never a credential for this workflow.
+        self.assertIn("`cargo publish -p dddd`", problems[0])
+        self.assertIn("`cargo publish --no-verify -p dddd`", problems[0])
+        self.assertIn("workflow release.yml, environment crates-io", problems[0])
+        self.assertNotIn("token", problems[0])
         self.assertEqual(len(warnings), 1)
         self.assertIn("eeee still accepts API-token publishes", warnings[0])
         rows, problems, warnings = plan(FakeHttp({}), order[3:], commit, "skip")

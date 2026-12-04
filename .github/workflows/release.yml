@@ -1,6 +1,6 @@
 name: Release
 run-name: >-
-  Release ${{ inputs.dry_run && 'dry run' || 'PUBLISH' }} of ${{ inputs.commit }}${{ inputs.use_token && ' with an API token' || '' }}
+  Release ${{ inputs.dry_run && 'dry run' || 'PUBLISH' }} of ${{ inputs.commit }}
 
 # ── CRATES.IO PUBLISHING, MODELLED ON SMEAR'S `release.yml` ─────────────────
 #
@@ -14,8 +14,9 @@ run-name: >-
 #   publish  runs only when `dry_run` is false, in the `crates-io`
 #            environment, with `id-token: write`. It repeats verify's reads,
 #            exchanges this workflow's OIDC identity for a crates.io token that
-#            lasts 30 minutes, and publishes crate by crate in dependency
-#            order, waiting for each to reach the index before the next.
+#            lasts 30 minutes and is its only credential, and publishes crate
+#            by crate in dependency order, waiting for each to reach the index
+#            before the next.
 #   release  `contents: write` and no registry credential: an annotated tag
 #            and a GitHub Release for each crate version this commit
 #            published, never moving or replacing one that exists.
@@ -28,19 +29,30 @@ run-name: >-
 # A version crates.io already holds is never published again, and nothing is
 # done to it: versions are immutable there. That makes a re-run safe. If the
 # publish job stops halfway, "Re-run failed jobs" continues with the crates
-# still missing, and a crate an earlier attempt uploaded through OIDC from
-# this commit is recognised as this release's by its provenance record and
-# tagged with the rest. One an API token uploaded carries no such record, so
-# after a token run that stopped halfway, tag the crates it did upload by hand.
+# still missing, and a crate an earlier attempt uploaded from this commit is
+# recognised as this release's by its OIDC provenance record and tagged with
+# the rest. A version published by hand, a crate's first among them, has no
+# such record, and the release job leaves it untagged.
 #
-# THE FIRST VERSION OF A CRATE. Trusted publishing cannot create a crate name
-# on crates.io; a trusted publisher can only be configured for a crate that
-# already exists. So the first version of each new crate is published with an
-# API token: dispatch with `use_token`, and the publish job skips the OIDC
-# exchange and uses the `crates-io` environment's CARGO_REGISTRY_TOKEN secret
-# instead. Without `use_token`, a crate whose name is not on crates.io yet
-# stops a publishing run in verify, before anything is published, and a dry
-# run says the same as a warning.
+# THE FIRST VERSION OF A CRATE is published by hand, locally, never from this
+# workflow. Trusted publishing cannot create a crate name on crates.io: a
+# trusted publisher can only be configured for a crate that already exists, so
+# a crate's first upload needs an API token, and this workflow holds none.
+# That is smear's release stance, in its own words: "bootstrap is local-only;
+# never put a manual publishing credential in Actions". A crate whose name
+# crates.io lacks stops a publishing run in verify, before anything is
+# published (a dry run says the same as a warning), and the message says how
+# to bootstrap it:
+#
+#   1. on a clean checkout of the release commit, `cargo publish -p <crate>`
+#      for each crate the plan reports missing, in the order the plan prints;
+#      or, after a green dry run of this workflow on that commit,
+#      `cargo publish --no-verify -p <crate>` in the same order;
+#   2. then add the crate's trusted publisher on crates.io (repository
+#      slatetrade/fulmar, workflow `release.yml`, environment `crates-io`) and turn
+#      on Trusted Publishing only.
+#
+# Every later version of the crate goes out through this workflow.
 
 on:
   workflow_dispatch:
@@ -54,11 +66,6 @@ on:
         required: false
         type: boolean
         default: true
-      use_token:
-        description: First publish of a new crate name - use the CARGO_REGISTRY_TOKEN secret, not OIDC
-        required: false
-        type: boolean
-        default: false
 
 permissions: {}
 
@@ -172,13 +179,15 @@ jobs:
           fi
 
       # Before the tests, so a run that cannot publish says so in a minute
-      # rather than after them.
+      # rather than after them. A crate name crates.io lacks fails a publishing
+      # run here, with the local bootstrap the header describes; a dry run
+      # reports it and carries on.
       - name: What crates.io already holds
         id: plan
         env:
           ORDER: ${{ steps.order.outputs.order }}
           RELEASE_COMMIT: ${{ inputs.commit }}
-          NAMES: ${{ (inputs.dry_run || inputs.use_token) && 'report' || 'require' }}
+          NAMES: ${{ inputs.dry_run && 'report' || 'require' }}
         run: |
           python3 .github/workflows/release_plan.py plan \
             --order "$ORDER" --commit "$RELEASE_COMMIT" --names "$NAMES"
@@ -285,10 +294,9 @@ jobs:
         env:
           ORDER: ${{ steps.order.outputs.order }}
           RELEASE_COMMIT: ${{ inputs.commit }}
-          NAMES: ${{ inputs.use_token && 'report' || 'require' }}
         run: |
           python3 .github/workflows/release_plan.py plan \
-            --order "$ORDER" --commit "$RELEASE_COMMIT" --names "$NAMES"
+            --order "$ORDER" --commit "$RELEASE_COMMIT" --names require
 
       # The same dry run as verify's, here, immediately before the token: it
       # verifies exactly what this job is about to upload, and it builds every
@@ -307,21 +315,21 @@ jobs:
           for name in $MISSING; do packages+=(--package "$name"); done
           cargo publish --dry-run "${packages[@]}"
 
-      # One exchange for the whole run. It succeeds only if every crate's
-      # trusted publisher names this repository, `release.yml` and the
-      # `crates-io` environment. The action's post step revokes the token.
+      # One exchange for the whole run, and the only registry credential this
+      # workflow ever holds. It succeeds only if every crate's trusted
+      # publisher names this repository, `release.yml` and the `crates-io`
+      # environment. The action's post step revokes the token.
       - name: Exchange this workflow's OIDC identity for a crates.io token
         id: auth
-        if: ${{ !inputs.use_token && steps.plan.outputs.missing != '' }}
+        if: steps.plan.outputs.missing != ''
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish each missing crate in order, waiting for the index
         id: publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ inputs.use_token && secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           ORDER: ${{ steps.order.outputs.order }}
           MISSING: ${{ steps.plan.outputs.missing }}
-          USE_TOKEN: ${{ inputs.use_token }}
         run: |
           set -euo pipefail
           if [ -z "$MISSING" ]; then
@@ -329,11 +337,7 @@ jobs:
             exit 0
           fi
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            if [ "$USE_TOKEN" = "true" ]; then
-              echo "::error::use_token is set and the crates-io environment has no CARGO_REGISTRY_TOKEN secret"
-            else
-              echo "::error::the OIDC exchange returned no token"
-            fi
+            echo "::error::the OIDC exchange returned no token"
             exit 1
           fi
           version_of() {
