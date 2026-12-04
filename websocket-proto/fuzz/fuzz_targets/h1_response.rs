@@ -33,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
   // Every outcome that consumed a head says how far it reached, and that can
   // never be past what was offered.
   match hs.handle(data) {
-    Ok(ClientProgress::Complete(done)) => assert!(done.consumed() <= data.len()),
+    Ok(ClientProgress::Complete { complete: done, .. }) => assert!(done.consumed() <= data.len()),
     Ok(ClientProgress::Interim { consumed, .. }) => assert!(consumed <= data.len()),
     _ => {}
   }

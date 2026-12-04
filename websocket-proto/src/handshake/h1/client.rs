@@ -25,15 +25,16 @@
 //! authentication if it receives a 401 status code; the server might redirect
 //! the client using a 3xx status code…" Authenticating reads
 //! `WWW-Authenticate`, redirecting reads `Location` — so a status code alone
-//! answers neither, and a consumer holding only one would need a second head
-//! parser just to find where the fields were.
+//! answers neither, and a consumer handed only one would need a second reader
+//! of the head to find the fields.
 //!
-//! So a refusal is [`ClientProgress::Refused`], which says where its head
-//! ended, and not an error. An error could not carry that offset honestly: it
-//! is lifetime-free precisely so it can propagate past the buffer, where an
-//! offset would index whatever happens to be at hand. The outcome stays where
-//! the bytes still are, and the caller hands `data[..consumed]` to whatever
-//! HTTP client it already has — which is all §4.1 asks of a WebSocket library.
+//! So a refusal is [`ClientProgress::Refused`], and not an error. It hands over
+//! the head `h1-proto` read, with its parsed status line, so the caller reads
+//! the fields through that head and no second reader of it is needed. The
+//! response's content begins where the head ended, at `consumed`. An error
+//! could not carry the head: it is lifetime-free precisely so it can propagate
+//! past the buffer, and the head borrows the buffer. The outcome stays where
+//! the bytes still are.
 
 use crate::{
   constants,
@@ -42,7 +43,9 @@ use crate::{
   negotiation::{Negotiated, NegotiationError},
 };
 use derive_more::{Display, IsVariant, TryUnwrap};
-use h1_proto::{Client, ClientTunnelOutcome, Connection, Headers, Target, Tunnel};
+use h1_proto::{
+  Client, ClientTunnelOutcome, Connection, HeadView, Headers, StatusLine, Target, Tunnel,
+};
 use http_semantics::grammar::{
   is_token, is_valid_authority, is_valid_path_and_query, token_list_contains,
 };
@@ -183,8 +186,7 @@ impl InvalidOptionsDetail {
 ///
 /// A server that will not switch is NOT one of these. RFC 6455 §4.1 makes its
 /// answer something the caller acts on rather than a fault of this crate, so it
-/// arrives as [`ClientProgress::Refused`] — with the offset that keeps its head
-/// readable.
+/// arrives as [`ClientProgress::Refused`], which hands its head over.
 #[derive(Debug, Clone, Eq, PartialEq, IsVariant, TryUnwrap, thiserror::Error)]
 #[try_unwrap(ref)]
 #[non_exhaustive]
@@ -343,27 +345,48 @@ impl<'a> ClientOptions<'a> {
 
 /// Outcome of feeding response bytes to [`PendingClientHandshake::handle`].
 ///
-/// Lifetime-free, and every variant that consumed a head says how far it
-/// reached: a driver advances its buffer by that offset rather than by
-/// re-finding the head itself.
+/// Every variant that consumed a head hands that head over and says how far it
+/// reached. `head` is the view `h1-proto` produced when it read the response,
+/// so a caller reads the fields through it rather than parsing the head a
+/// second time, and a driver advances its buffer by the offset.
+///
+/// `'d` is the buffer handed to `handle`, and every `head` and `status`
+/// borrows it. A caller that drains or overwrites the buffer while it still
+/// holds one does not compile: read the head, or keep `OwnedHead::from(head)`
+/// on a heap tier, before the buffer moves.
 ///
 /// No `TryUnwrap`: the two variants that report an unfinished or refused
-/// handshake each carry two fields and a driver needs BOTH, so they are matched
-/// rather than unwrapped — and an unwrap of the completion alone would turn an
-/// interim response into the "not yet" arm, which is the read-it-forever loop
+/// handshake each carry three fields, and a driver needs the offset beside
+/// whichever of the other two it reads, so they are matched rather than
+/// unwrapped — and an unwrap of the completion alone would turn an interim
+/// response into the "not yet" arm, which is the read-it-forever loop
 /// [`Interim`](Self::Interim) exists to prevent.
-#[derive(Debug, IsVariant)]
+///
+/// `Debug` is written by hand, and it never prints the head, which can carry
+/// `Set-Cookie` on a 101 and `WWW-Authenticate` on a 401. For an interim or a
+/// refusal it prints the status line's version and code, the offset and the
+/// head's field count; the reason phrase is a slice of the head, so it is left
+/// out. For the switch it prints `complete`, which shows what was negotiated,
+/// and the head's field count.
+#[derive(IsVariant)]
 #[non_exhaustive]
-pub enum ClientProgress {
+pub enum ClientProgress<'d> {
   /// The response head is not complete yet — read more bytes and call again
   /// with the whole accumulated buffer. Consumes nothing.
   NeedMore,
   /// An interim response arrived and was consumed; keep reading (RFC 9110
   /// §15.2: any number of them may precede the final answer).
+  ///
+  /// A `103 (Early Hints)` carries `Link` fields a client may act on
+  /// (RFC 8297): read `head`, or keep `OwnedHead::from(head)` on a heap tier,
+  /// before the buffer advances past `consumed`.
   Interim {
-    /// Which one — a `100 (Continue)` discharges an expectation, a `103 (Early
+    /// Its status line, as `h1-proto` parsed it. The code says which interim
+    /// arrived — a `100 (Continue)` discharges an expectation, a `103 (Early
     /// Hints)` carries links to act on.
-    status: u16,
+    status: StatusLine<'d>,
+    /// The interim head, as `h1-proto` read it.
+    head: HeadView<'d>,
     /// Bytes of the buffer it consumed; the next head starts here.
     consumed: usize,
   },
@@ -375,24 +398,97 @@ pub enum ClientProgress {
   /// perform authentication if it receives a 401 status code; the server might
   /// redirect the client using a 3xx status code". Authenticating reads
   /// `WWW-Authenticate` and redirecting reads `Location`, so the status alone
-  /// answers neither: `consumed` is what keeps them reachable. The refusal's
-  /// head is the offered buffer BELOW this offset — hand it to whatever HTTP
-  /// client the caller already has — and the response's content begins at it.
+  /// answers neither: `head` is the refusing head, and its fields are read
+  /// through it. The response's content begins at `consumed`.
   ///
-  /// A 1xx can appear here. RFC 9112 §9.6 makes a sender of the `close`
-  /// connection option close "after it sends the response containing" it, and
-  /// a 1xx is a response message — so an interim that states `close` has ended
-  /// the handshake as surely as a 403 does, and the status is what tells the
-  /// two apart.
+  /// Read `head` before the buffer advances, or keep `OwnedHead::from(head)` on
+  /// a heap tier. Neither `HeadView` nor `OwnedHead` reads the status line
+  /// back, so a caller that keeps the head for later keeps `status`'s version
+  /// and code beside it.
+  ///
+  /// A 1xx can appear here, by either of two routes, and the status line is
+  /// what tells it apart from a 403. Each route ends the connection's
+  /// persistence, so no switch can follow:
+  ///
+  /// - RFC 9112 §9.6 makes a sender of the `close` connection option close
+  ///   "after it sends the response containing" it, and a 1xx is a response
+  ///   message — so an interim that states `close` has ended the handshake as
+  ///   surely as a 403 does.
+  /// - RFC 9112 §9.3 lets an HTTP/1.0 message persist only when it carries the
+  ///   `keep-alive` option, so an `HTTP/1.0 100 Continue` with no `Connection`
+  ///   field ends the handshake too. Nothing in that head says why but its
+  ///   version, which is `status.version`.
   Refused {
-    /// The status code of the refusing response.
-    status: u16,
-    /// Bytes of the buffer its head consumed: the head is everything below
-    /// this offset, and the response's content everything at and beyond it.
+    /// Its status line, as `h1-proto` parsed it. The code says why the switch
+    /// did not happen. The version is what RFC 9112 §9.3 reads, beside the
+    /// `Connection` field, to decide whether the connection outlives this
+    /// response, which a caller that reads the content and wants to keep the
+    /// connection has to know.
+    status: StatusLine<'d>,
+    /// The refusing head, as `h1-proto` read it.
+    ///
+    /// Its [`header`](h1_proto::HeadView::header) answers a field's FIRST line
+    /// and says nothing of a second. For a field that may appear only once,
+    /// such as `Retry-After`, read
+    /// [`header_all`](h1_proto::HeadView::header_all) and decide what a second
+    /// line means.
+    head: HeadView<'d>,
+    /// Bytes of the buffer its head consumed: the response's content begins at
+    /// this offset.
     consumed: usize,
   },
   /// The switch happened.
-  Complete(ClientComplete),
+  ///
+  /// `complete` answers the fields this crate manages: `Sec-WebSocket-Accept`
+  /// was checked, and `Sec-WebSocket-Protocol` and `-Extensions` are resolved
+  /// into its [`Negotiated`]. `head` is for the fields this crate does not
+  /// manage, such as `Set-Cookie`. Read it, or keep `OwnedHead::from(head)` on
+  /// a heap tier, before the buffer advances by `complete.consumed()`.
+  Complete {
+    /// The negotiation result, and where the frame stream begins.
+    complete: ClientComplete,
+    /// The 101 head, as `h1-proto` read it.
+    head: HeadView<'d>,
+  },
+}
+
+impl core::fmt::Debug for ClientProgress<'_> {
+  /// A status line's version and code, the offset and the head's field count,
+  /// or the switch's `complete` and field count. Never the head itself: the
+  /// reason phrase is a slice of it, so `status` is never handed to the
+  /// formatter whole.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::NeedMore => f.write_str("NeedMore"),
+      Self::Interim {
+        status,
+        head,
+        consumed,
+      } => f
+        .debug_struct("Interim")
+        .field("version", &status.version)
+        .field("code", &status.code)
+        .field("consumed", consumed)
+        .field("field_count", &head.field_count())
+        .finish_non_exhaustive(),
+      Self::Refused {
+        status,
+        head,
+        consumed,
+      } => f
+        .debug_struct("Refused")
+        .field("version", &status.version)
+        .field("code", &status.code)
+        .field("consumed", consumed)
+        .field("field_count", &head.field_count())
+        .finish_non_exhaustive(),
+      Self::Complete { complete, head } => f
+        .debug_struct("Complete")
+        .field("complete", complete)
+        .field("field_count", &head.field_count())
+        .finish_non_exhaustive(),
+    }
+  }
 }
 
 /// A completed client handshake.
@@ -703,8 +799,12 @@ impl<'a> ClientHandshake<'a> {
 ///     Ok(written)
 ///   }
 ///
-///   /// Reads the response bytes that have arrived so far.
-///   fn read(&mut self, data: &[u8]) -> Option<Result<ClientProgress, ClientHandshakeError>> {
+///   /// Reads the response bytes that have arrived so far. What comes back
+///   /// borrows `data`, not the owner.
+///   fn read<'d>(
+///     &mut self,
+///     data: &'d [u8],
+///   ) -> Option<Result<ClientProgress<'d>, ClientHandshakeError>> {
 ///     self.handshake.as_mut().map(|handshake| handshake.handle(data))
 ///   }
 /// }
@@ -723,7 +823,7 @@ impl<'a> ClientHandshake<'a> {
 /// let response: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
 ///   Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
 /// match owner.read(response) {
-///   Some(Ok(ClientProgress::Complete(complete))) => {
+///   Some(Ok(ClientProgress::Complete { complete, .. })) => {
 ///     assert_eq!(complete.consumed(), response.len());
 ///   }
 ///   other => panic!("the switch completes the handshake, got {other:?}"),
@@ -787,35 +887,45 @@ impl PendingClientHandshake {
   /// bytes again with more behind them — while
   /// [`Interim`](ClientProgress::Interim),
   /// [`Refused`](ClientProgress::Refused) and
-  /// [`Complete`](ClientProgress::Complete) each consume one head and say how
-  /// far it reached; a driver that does not advance past an interim response
-  /// re-offers it and reads it forever.
+  /// [`Complete`](ClientProgress::Complete) each consume one head, hand it over
+  /// and say how far it reached; a driver that does not advance past an interim
+  /// response re-offers it and reads it forever.
+  ///
+  /// The outcome borrows `data`, not this handshake: read the head it hands
+  /// over before the buffer moves.
   ///
   /// Not replayable: the response is classified once, and offering bytes after
   /// the switch — they belong to the frame stream — is caller-side misuse.
-  pub fn handle(&mut self, data: &[u8]) -> Result<ClientProgress, ClientHandshakeError> {
+  pub fn handle<'d>(&mut self, data: &'d [u8]) -> Result<ClientProgress<'d>, ClientHandshakeError> {
     let (head, leftover) = match self.connection.handle_response(data).map_err(from_h1)? {
       ClientTunnelOutcome::Switched { head, leftover } => (head, leftover),
       // RFC 9110 §15.2: not the answer, so the handshake stays open — and the
       // offset is what lets the caller reach the head that IS the answer.
       ClientTunnelOutcome::Interim {
-        status, leftover, ..
+        head,
+        status,
+        leftover,
       } => {
         return Ok(ClientProgress::Interim {
-          status: status.code,
+          status,
+          head,
           consumed: consumed(data, leftover),
         });
       }
       // RFC 9110 §7.8: "Upgrade cannot be used to insist on a protocol change".
-      // A 1xx that stated RFC 9112 §9.6's `close` arrives here too; the status
-      // is what tells the two apart. An answer, not a fault — and RFC 6455
-      // §4.1's "handle the response per HTTP procedures" needs the head this
-      // offset delimits, not just the code.
+      // A 1xx that ended the connection's persistence arrives here too, by
+      // RFC 9112 §9.6's `close` or by §9.3's HTTP/1.0 rule; the status line is
+      // what tells them apart. An answer, not a fault — and RFC 6455 §4.1's
+      // "handle the response per HTTP procedures" reads the fields of the head
+      // handed over with it, not just the code.
       ClientTunnelOutcome::Refused {
-        status, leftover, ..
+        head,
+        status,
+        leftover,
       } => {
         return Ok(ClientProgress::Refused {
-          status: status.code,
+          status,
+          head,
           consumed: consumed(data, leftover),
         });
       }
@@ -920,10 +1030,13 @@ impl PendingClientHandshake {
       negotiated
     };
 
-    Ok(ClientProgress::Complete(ClientComplete {
-      negotiated,
-      consumed: consumed(data, leftover),
-    }))
+    Ok(ClientProgress::Complete {
+      complete: ClientComplete {
+        negotiated,
+        consumed: consumed(data, leftover),
+      },
+      head,
+    })
   }
 
   /// Reports that the transport's read side has ended.
@@ -993,7 +1106,7 @@ impl Headers for RequestHeaders<'_> {
 mod tests {
   use super::*;
   use crate::handshake::accept_value;
-  use h1_proto::General;
+  use h1_proto::{General, Version};
 
   /// Deterministic Rng: fills with 0,1,2,3,…
   struct CountingRng(u8);
@@ -1252,7 +1365,7 @@ mod tests {
     let head_len = resp.len();
     resp.extend_from_slice(&[0x81, 0x00]); // first frame bytes after the head
     match hs.handle(&resp).unwrap() {
-      ClientProgress::Complete(done) => {
+      ClientProgress::Complete { complete: done, .. } => {
         assert_eq!(done.consumed(), head_len);
         assert_eq!(done.negotiated().subprotocol(), Some("superchat"));
       }
@@ -1273,7 +1386,7 @@ mod tests {
     }
     assert!(matches!(
       hs.handle(&resp).unwrap(),
-      ClientProgress::Complete(_)
+      ClientProgress::Complete { .. }
     ));
   }
 
@@ -1283,13 +1396,14 @@ mod tests {
     opened().handle(response).unwrap_err()
   }
 
-  /// The status of a refusal, for the cases that only care which one it was.
+  /// The status code of a refusal, for the cases that only care which one it
+  /// was.
   fn refusal_status(response: &[u8]) -> u16 {
     let mut hs = opened();
     let ClientProgress::Refused { status, .. } = hs.handle(response).unwrap() else {
       panic!("a non-101 answer is a refusal")
     };
-    status
+    status.code
   }
 
   #[test]
@@ -1476,7 +1590,7 @@ mod tests {
     let resp = response_for(&hs, &extra);
     match hs.handle(&resp) {
       Err(error) => format!("error: {error:?}"),
-      Ok(ClientProgress::Complete(done)) => {
+      Ok(ClientProgress::Complete { complete: done, .. }) => {
         let negotiated = done.negotiated();
         #[cfg(feature = "deflate")]
         let deflate = format!("{:?}", negotiated.deflate());
@@ -1568,26 +1682,32 @@ mod tests {
   fn an_interim_response_before_the_switch_is_not_a_failure() {
     let mut hs = opened();
     let mut buf = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
-    let ClientProgress::Interim { status, consumed } = hs.handle(&buf).unwrap() else {
+    let ClientProgress::Interim {
+      status, consumed, ..
+    } = hs.handle(&buf).unwrap()
+    else {
       panic!("an interim response is not the final answer")
     };
-    assert_eq!(status, 100);
+    assert_eq!(status.code, 100);
     assert_eq!(consumed, buf.len());
 
     // A second one: §15.2 bounds the number at nothing.
     buf.drain(..consumed);
     buf.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>\r\n\r\n");
-    let ClientProgress::Interim { status, consumed } = hs.handle(&buf).unwrap() else {
+    let ClientProgress::Interim {
+      status, consumed, ..
+    } = hs.handle(&buf).unwrap()
+    else {
       panic!("a second interim response is still not the final answer")
     };
-    assert_eq!(status, 103);
+    assert_eq!(status.code, 103);
     assert_eq!(consumed, buf.len());
 
     buf.drain(..consumed);
     buf.extend_from_slice(&response_for(&hs, ""));
     assert!(matches!(
       hs.handle(&buf).unwrap(),
-      ClientProgress::Complete(_)
+      ClientProgress::Complete { .. }
     ));
   }
 
@@ -1607,7 +1727,7 @@ mod tests {
     assert_eq!(consumed, interim.len());
 
     buf.drain(..consumed);
-    let ClientProgress::Complete(done) = hs.handle(&buf).unwrap() else {
+    let ClientProgress::Complete { complete: done, .. } = hs.handle(&buf).unwrap() else {
       panic!("the second head is the switch")
     };
     assert_eq!(done.consumed(), buf.len());
@@ -1639,67 +1759,299 @@ mod tests {
   /// the client using a 3xx status code…"
   ///
   /// Both of those read FIELDS — `WWW-Authenticate`, `Location` — so the status
-  /// on its own is not enough, and a consumer must be able to get back to the
-  /// head. `consumed` is what does it: the head is the caller's own bytes below
-  /// that offset, and an ordinary HTTP client parses the challenge straight out
-  /// of them.
+  /// on its own is not enough. The refusal hands over the head `h1-proto` read,
+  /// and the challenge is read straight out of it; `consumed` is where the
+  /// response's content begins.
   #[test]
   fn a_refusal_hands_its_head_back_for_http_procedures() {
-    use h1_proto::{BodyPlan, General, Item, StartLine};
-
     let challenge = "Basic realm=\"chat\", charset=\"UTF-8\"";
-    let head = format!(
+    let refusal = format!(
       "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 5\r\n\r\n"
     );
-    let mut data = head.clone().into_bytes();
+    let mut data = refusal.clone().into_bytes();
     data.extend_from_slice(b"nope!");
 
     let mut hs = opened();
-    let ClientProgress::Refused { status, consumed } = hs.handle(&data).unwrap() else {
+    let ClientProgress::Refused {
+      status,
+      head,
+      consumed,
+    } = hs.handle(&data).unwrap()
+    else {
       panic!("a 401 is the peer refusing, not a fault of this crate")
     };
-    assert_eq!(status, 401);
-    // The offset delimits the HEAD: the content the challenge belongs to is
-    // still ahead of it, where §4.1's "HTTP procedures" will look for it.
-    assert_eq!(consumed, head.len());
-    assert_eq!(data.get(consumed..).unwrap(), b"nope!");
-
-    // Hand `data[..consumed]` to an ordinary HTTP client — the whole point of
-    // reporting the offset instead of hiding the bytes behind a status code.
-    let mut http = Connection::<Client, General>::new();
-    let host: &[(&str, &str)] = &[("Host", "server.example.com")];
-    let mut request = [0u8; 128];
-    http
-      .open_request(
-        "GET",
-        &Target::Origin {
-          path_and_query: "/chat",
-        },
-        host,
-        BodyPlan::None,
-        &mut request,
-      )
-      .expect("the probe request encodes");
-
-    let mut items = http.handle(data.get(..consumed).unwrap());
-    let Some(Item::Head { view, line, .. }) = items.next().unwrap() else {
-      panic!("the refusal's head is a complete HTTP head on its own")
-    };
-    let StartLine::Status(status_line) = line else {
-      panic!("a client connection reads status lines")
-    };
-    assert_eq!(status_line.code, 401);
+    assert_eq!(status.code, 401);
     assert_eq!(
-      view.header("www-authenticate"),
+      head.header("www-authenticate"),
       Some(challenge.as_bytes()),
       "RFC 9110 §11.6.1's challenge is what a 401 is answered with"
     );
-    // And nothing else: the slice is the head exactly, so the content the
-    // caller reads next is not already half-eaten.
+    // The offset ends the HEAD: the content the challenge belongs to is still
+    // ahead of it, where §4.1's "HTTP procedures" will look for it.
+    assert_eq!(consumed, refusal.len());
+    assert_eq!(data.get(consumed..).unwrap(), b"nope!");
+    assert_read_out_of(head, &data, consumed);
+  }
+
+  /// Whether `part` sits inside `whole` by ADDRESS. A head read from a copy of
+  /// the buffer yields the same bytes from somewhere else, so comparing
+  /// contents could not tell the two apart.
+  fn lies_inside(part: &[u8], whole: &[u8]) -> bool {
+    let (part, whole) = (part.as_ptr_range(), whole.as_ptr_range());
+    whole.start <= part.start && part.end <= whole.end
+  }
+
+  /// Every name and value `head` yields lies inside `data[..consumed]`.
+  ///
+  /// The field lines are what this crate can reach: `HeadView::block` is
+  /// crate-private to `h1-proto`, so the head's whole extent cannot be checked
+  /// from here. A head with no field line would check nothing, so each head
+  /// this is asked about carries one.
+  fn assert_read_out_of(head: HeadView<'_>, data: &[u8], consumed: usize) {
+    let offered = data.get(..consumed).unwrap();
+    let lines: Vec<(&str, &[u8])> = head.headers().collect();
     assert!(
-      items.next().unwrap().is_none(),
-      "the announced content begins at `consumed`, not below it"
+      !lines.is_empty(),
+      "a head with no field line checks nothing"
     );
+    assert_eq!(lines.len(), head.field_count());
+    for (name, value) in lines {
+      assert!(
+        lies_inside(name.as_bytes(), offered),
+        "{name} was read from somewhere other than the offer"
+      );
+      assert!(
+        lies_inside(value, offered),
+        "{name}'s value was read from somewhere other than the offer"
+      );
+    }
+  }
+
+  /// Every head the handshake consumes is handed over, as
+  /// `h1-proto` read it. One buffer carries a 100, a 103 and the 101 behind
+  /// them, as one read can, and each head reads back its own fields.
+  #[test]
+  fn every_consumed_head_is_handed_over() {
+    let mut hs = opened();
+    let link = "</style.css>; rel=preload; as=style";
+    let cookie = "session=7a1c9e3f5b2d; Path=/chat; HttpOnly";
+    let mut buf = b"HTTP/1.1 100 Continue\r\nX-Request-Id: 4f1e9c2a\r\n\r\n".to_vec();
+    let hints_at = buf.len();
+    buf.extend_from_slice(format!("HTTP/1.1 103 Early Hints\r\nLink: {link}\r\n\r\n").as_bytes());
+    let switch_at = buf.len();
+    buf.extend_from_slice(&response_for(&hs, &format!("Set-Cookie: {cookie}\r\n")));
+    buf.extend_from_slice(b"\x81\x00");
+
+    let data = buf.as_slice();
+    let ClientProgress::Interim {
+      status,
+      head,
+      consumed,
+    } = hs.handle(data).unwrap()
+    else {
+      panic!("a 100 is an interim response")
+    };
+    assert_eq!((status.version, status.code), (Version::Http11, 100));
+    assert_eq!(head.header("x-request-id"), Some(&b"4f1e9c2a"[..]));
+    assert_eq!(consumed, hints_at);
+    assert_read_out_of(head, data, consumed);
+
+    let data = buf.get(hints_at..).unwrap();
+    let ClientProgress::Interim {
+      status,
+      head,
+      consumed,
+    } = hs.handle(data).unwrap()
+    else {
+      panic!("a 103 is an interim response")
+    };
+    assert_eq!((status.version, status.code), (Version::Http11, 103));
+    // RFC 8297: the links an early hint carries are what a client acts on.
+    assert_eq!(head.header("link"), Some(link.as_bytes()));
+    assert_eq!(consumed, switch_at - hints_at);
+    assert_read_out_of(head, data, consumed);
+
+    let data = buf.get(switch_at..).unwrap();
+    let ClientProgress::Complete { complete, head } = hs.handle(data).unwrap() else {
+      panic!("the 101 is the switch")
+    };
+    // A field this crate does not manage is read through `head`.
+    assert_eq!(head.header("set-cookie"), Some(cookie.as_bytes()));
+    assert_eq!(data.get(complete.consumed()..), Some(&b"\x81\x00"[..]));
+    assert_read_out_of(head, data, complete.consumed());
+  }
+
+  /// A refusal's head reads back the field a caller acts on — a 429's
+  /// `Retry-After`, a 302's `Location`, a 401's `WWW-Authenticate` — and its
+  /// status line reads back its version and code.
+  #[test]
+  fn a_refusal_head_reads_back_the_field_a_caller_acts_on() {
+    let cases: [(&[u8], u16, &str, &[u8]); 3] = [
+      (
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n",
+        429,
+        "retry-after",
+        b"120",
+      ),
+      (
+        b"HTTP/1.1 302 Found\r\nLocation: https://example.com/elsewhere\r\n\r\n",
+        302,
+        "location",
+        b"https://example.com/elsewhere",
+      ),
+      (
+        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"chat\"\r\n\r\n",
+        401,
+        "www-authenticate",
+        b"Basic realm=\"chat\"",
+      ),
+    ];
+    for (data, code, name, value) in cases {
+      let ClientProgress::Refused {
+        status,
+        head,
+        consumed,
+      } = opened().handle(data).unwrap()
+      else {
+        panic!("a {code} is the peer refusing")
+      };
+      assert_eq!((status.version, status.code), (Version::Http11, code));
+      assert_eq!(head.header(name), Some(value), "{name} on the {code}");
+      assert_eq!(consumed, data.len());
+      assert_read_out_of(head, data, consumed);
+    }
+  }
+
+  /// An `HTTP/1.0 100 Continue` with no `Connection`
+  /// field ends the handshake, because RFC 9112 §9.3 lets an HTTP/1.0 message
+  /// persist only when it carries `keep-alive`. Nothing in that head says why
+  /// but its version, which is why a refusal carries the status line and not
+  /// the code alone.
+  #[test]
+  fn an_http_1_0_interim_is_a_refusal_whose_status_says_so() {
+    let data = b"HTTP/1.0 100 Continue\r\n\r\n";
+    let ClientProgress::Refused {
+      status,
+      head,
+      consumed,
+    } = opened().handle(data).unwrap()
+    else {
+      panic!("an HTTP/1.0 interim without keep-alive ends the handshake")
+    };
+    assert_eq!(status.version, Version::Http10);
+    assert_eq!(status.code, 100);
+    assert_eq!(head.field_count(), 0);
+    assert_eq!(consumed, data.len());
+
+    // With `keep-alive` the same interim continues the handshake, and its
+    // status line says HTTP/1.0 as well: neither variant fixes the version.
+    let data = b"HTTP/1.0 100 Continue\r\nConnection: keep-alive\r\n\r\n";
+    let ClientProgress::Interim {
+      status, consumed, ..
+    } = opened().handle(data).unwrap()
+    else {
+      panic!("an HTTP/1.0 interim with keep-alive continues the handshake")
+    };
+    assert_eq!(status.version, Version::Http10);
+    assert_eq!(status.code, 100);
+    assert_eq!(consumed, data.len());
+  }
+
+  /// On a heap tier, a refusal kept past its buffer.
+  /// `OwnedHead::from(head)` copies the head `h1-proto` read, so it still
+  /// answers once the buffer is dropped; the status line, which neither
+  /// `HeadView` nor `OwnedHead` reads back, is kept beside it.
+  #[test]
+  fn a_refusal_kept_as_an_owned_head_outlives_its_buffer() {
+    use h1_proto::OwnedHead;
+
+    let data = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n".to_vec();
+    let ClientProgress::Refused { status, head, .. } = opened().handle(&data).unwrap() else {
+      panic!("a 429 is the peer refusing")
+    };
+    let code = status.code;
+    let kept = OwnedHead::from(head);
+    drop(data);
+
+    assert_eq!(code, 429);
+    assert_eq!(kept.view().header("retry-after"), Some(&b"120"[..]));
+  }
+
+  /// `bytes` as a derived `Debug` prints them inside a slice: in decimal, each
+  /// one after the first preceded by a comma and a space.
+  fn decimal(bytes: &[u8]) -> String {
+    bytes
+      .iter()
+      .map(u8::to_string)
+      .collect::<Vec<_>>()
+      .join(", ")
+  }
+
+  /// That `debug` shows none of `withheld`, neither as text nor as the byte
+  /// list a derived `Debug` prints.
+  fn assert_withheld(debug: &str, what: &str, withheld: &[u8]) {
+    let text = String::from_utf8_lossy(withheld);
+    assert!(!debug.contains(&*text), "{what} as text in {debug}");
+    assert!(
+      !debug.contains(&decimal(withheld)),
+      "{what} as bytes in {debug}"
+    );
+  }
+
+  /// `{progress:?}` shows no field value and no reason phrase,
+  /// neither as text nor as the decimal byte list a derived `Debug` prints. A
+  /// 401 carries its challenge, and a 101 can carry a cookie.
+  ///
+  /// The 101 selects neither a subprotocol nor an extension: `ClientComplete`
+  /// prints what was negotiated, by design, so this test's subjects there are
+  /// the cookie and the reason phrase.
+  #[test]
+  fn debug_shows_no_field_value_and_no_reason_phrase() {
+    let refusal: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+      WWW-Authenticate: Basic realm=\"chat\", charset=\"UTF-8\"\r\n\r\n";
+    let progress = opened().handle(refusal).unwrap();
+    let debug = format!("{progress:?}");
+    let ClientProgress::Refused { head, .. } = progress else {
+      panic!("a 401 is the peer refusing")
+    };
+    // Field values first, then the reason: a derived `Debug` prints both, and
+    // `status` handed over whole prints the reason alone.
+    for (name, value) in head.headers() {
+      assert_withheld(&debug, name, value);
+    }
+    assert_withheld(&debug, "the reason phrase", b"Unauthorized");
+    assert_eq!(
+      debug,
+      format!(
+        "Refused {{ version: Http11, code: 401, consumed: {}, field_count: 1, .. }}",
+        refusal.len()
+      )
+    );
+
+    let mut hs = opened();
+    let switch = response_for(
+      &hs,
+      "Set-Cookie: session=7a1c9e3f5b2d; Path=/chat; HttpOnly\r\n",
+    );
+    let progress = hs.handle(&switch).unwrap();
+    let debug = format!("{progress:?}");
+    let ClientProgress::Complete { complete, head } = progress else {
+      panic!("the 101 is the switch")
+    };
+    assert_eq!(
+      complete.negotiated(),
+      &Negotiated::none(),
+      "nothing negotiated, so `complete` prints no field"
+    );
+    for (name, value) in head.headers() {
+      assert_withheld(&debug, name, value);
+    }
+    assert_withheld(&debug, "the reason phrase", b"Switching Protocols");
+    assert!(
+      debug.starts_with("Complete { complete: ClientComplete { "),
+      "{debug}"
+    );
+    assert!(debug.ends_with(", field_count: 4, .. }"), "{debug}");
   }
 
   /// The accepted behaviour change: the status line's version is h1-proto's
@@ -1715,7 +2067,7 @@ mod tests {
     let mut hs = opened();
     let mut resp = response_for(&hs, "");
     resp.extend_from_slice(b"\x81\x03abc");
-    let ClientProgress::Complete(done) = hs.handle(&resp).unwrap() else {
+    let ClientProgress::Complete { complete: done, .. } = hs.handle(&resp).unwrap() else {
       panic!("complete response head")
     };
     assert_eq!(resp.get(done.consumed()..).unwrap(), b"\x81\x03abc");
@@ -1767,7 +2119,7 @@ mod tests {
     for chosen in ["a", "bc"] {
       let mut hs = offering_a_and_bc();
       let resp = response_for(&hs, &format!("Sec-WebSocket-Protocol: {chosen}\r\n"));
-      let ClientProgress::Complete(done) = hs.handle(&resp).unwrap() else {
+      let ClientProgress::Complete { complete: done, .. } = hs.handle(&resp).unwrap() else {
         panic!("{chosen:?} was offered")
       };
       assert_eq!(done.negotiated().subprotocol(), Some(chosen));
@@ -1808,7 +2160,7 @@ mod tests {
     );
     assert!(matches!(
       hs.handle(s.as_bytes()).unwrap(),
-      ClientProgress::Complete(_)
+      ClientProgress::Complete { .. }
     ));
   }
 
@@ -1823,7 +2175,7 @@ mod tests {
     );
     assert!(matches!(
       hs.handle(resp.as_bytes()).unwrap(),
-      ClientProgress::Complete(_)
+      ClientProgress::Complete { .. }
     ));
   }
 
@@ -1856,7 +2208,7 @@ mod tests {
       "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n",
     );
     match hs.handle(&resp).unwrap() {
-      ClientProgress::Complete(done) => {
+      ClientProgress::Complete { complete: done, .. } => {
         let d = done.negotiated().deflate().unwrap();
         assert!(d.server_no_context_takeover());
         assert_eq!(d.client_max_window_bits(), 15);
@@ -1868,7 +2220,9 @@ mod tests {
     let (mut hs, _) = offering();
     let resp = response_for(&hs, "");
     match hs.handle(&resp).unwrap() {
-      ClientProgress::Complete(done) => assert!(done.negotiated().deflate().is_none()),
+      ClientProgress::Complete { complete: done, .. } => {
+        assert!(done.negotiated().deflate().is_none())
+      }
       other => panic!("complete, got {other:?}"),
     }
 
@@ -2212,7 +2566,7 @@ mod tests {
        client_max_window_bits = \"11\"\r\n",
     );
     match hs.handle(&resp).unwrap() {
-      ClientProgress::Complete(done) => {
+      ClientProgress::Complete { complete: done, .. } => {
         let d = done.negotiated().deflate().unwrap();
         assert_eq!(d.server_max_window_bits(), 12);
         assert_eq!(d.client_max_window_bits(), 11);

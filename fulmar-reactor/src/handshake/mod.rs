@@ -159,7 +159,7 @@ pub(crate) async fn drive_client<S: Duplex>(
         drop_consumed(&mut acc, &mut start);
         continue;
       }
-      ClientProgress::Complete(done) => {
+      ClientProgress::Complete { complete: done, .. } => {
         let leftover = acc
           .get(start.saturating_add(done.consumed())..)
           .unwrap_or(&[])
@@ -180,7 +180,9 @@ pub(crate) async fn drive_client<S: Duplex>(
       // spin until the peer closed and surface as an EOF, reporting a network
       // fault for an answer that arrived.
       ClientProgress::Refused { status, .. } => {
-        return Err(ConnectError::Rejected { status });
+        return Err(ConnectError::Rejected {
+          status: status.code,
+        });
       }
       // Nothing consumed: read more and offer the same bytes again.
       ClientProgress::NeedMore => {}

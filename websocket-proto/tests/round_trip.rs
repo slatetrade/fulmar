@@ -207,12 +207,14 @@ fn handshake_behind_interims<'a>(
       .handle(&buffer[offset..])
       .expect("an interim response is not a fault")
     {
-      ClientProgress::Interim { status, consumed } => {
-        prop_assert_eq!(status, 100);
+      ClientProgress::Interim {
+        status, consumed, ..
+      } => {
+        prop_assert_eq!(status.code, 100);
         prop_assert!(consumed > 0, "an interim that consumes nothing is re-read");
         offset += consumed;
       }
-      ClientProgress::Complete(complete) => {
+      ClientProgress::Complete { complete, .. } => {
         prop_assert_eq!(
           offset + complete.consumed(),
           buffer.len(),
@@ -293,7 +295,7 @@ proptest! {
     }
 
     match client.handle(&response[..n]).expect("our response passes our client") {
-      ClientProgress::Complete(complete) => {
+      ClientProgress::Complete { complete, .. } => {
         prop_assert_eq!(complete.negotiated().subprotocol(), chosen);
       }
       _ => panic!("complete response head"),
@@ -331,18 +333,17 @@ proptest! {
     let mut request = [0u8; 1024];
     let (_, mut client) = client.encode_request(&mut request).expect("request encodes");
     let progress = client.handle(&out[..n]).expect("a refusal is an answer, not a fault");
-    let ClientProgress::Refused { status: seen, consumed } = progress else {
+    let ClientProgress::Refused { status: seen, head, consumed } = progress else {
       panic!("a non-101 answer is a refusal")
     };
-    prop_assert_eq!(seen, status);
+    prop_assert_eq!(seen.code, status);
     // RFC 6455 §4.1 sends the caller back to "HTTP procedures", which read the
-    // refusal's FIELDS: the offset has to delimit the head we wrote, so every
-    // extra header on it is still there to be found.
+    // refusal's FIELDS: the head handed over is the one we wrote, so every
+    // extra header on it reads back through it, and the offset ends that head.
     prop_assert_eq!(consumed, n, "the refusal head is the whole message");
-    let head = &out[..consumed];
     for (name, _) in &extra_pairs {
       prop_assert!(
-        head.windows(name.len()).any(|w| w.eq_ignore_ascii_case(name.as_bytes())),
+        head.header(name).is_some(),
         "{name} is missing from the head the client handed back"
       );
     }
@@ -536,7 +537,7 @@ proptest! {
       .expect("our grant encodes");
     prop_assert_eq!(negotiated.deflate(), Some(server_params));
     match client.handle(&response[..n]).expect("our response passes our client") {
-      ClientProgress::Complete(complete) => {
+      ClientProgress::Complete { complete, .. } => {
         prop_assert_eq!(complete.negotiated().deflate(), Some(server_params));
       }
       other => panic!("complete response head: {other:?}"),
@@ -809,7 +810,7 @@ fn sixty_subprotocol_offers_round_trip_through_our_own_server() {
     .handle(&response[..n])
     .expect("our response passes our client")
   {
-    ClientProgress::Complete(complete) => {
+    ClientProgress::Complete { complete, .. } => {
       assert_eq!(complete.negotiated().subprotocol(), chosen);
     }
     other => panic!("complete response head: {other:?}"),
@@ -908,7 +909,7 @@ fn a_server_reads_an_upgrade_through_general_and_completes_the_handshake() {
     .handle(response)
     .expect("our 101 passes our own client")
   {
-    ClientProgress::Complete(_) => {}
+    ClientProgress::Complete { .. } => {}
     other => panic!("the handshake completes across the seam: {other:?}"),
   }
 }
@@ -987,7 +988,7 @@ fn a_pooled_client_connection_completes_a_handshake_after_the_edge() {
     .handle(response)
     .expect("our 101 passes our own client")
   {
-    ClientProgress::Complete(_) => {}
+    ClientProgress::Complete { .. } => {}
     other => panic!("the handshake completes on a connection the edge produced: {other:?}"),
   }
 }

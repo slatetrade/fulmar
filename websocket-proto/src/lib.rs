@@ -64,10 +64,13 @@ mod macros;
 /// [`UpgradeOffer::from_head`](handshake::h1::UpgradeOffer::from_head) and
 /// [`classify`](handshake::h1::ServerHandshake::classify) take a `HeadView`,
 /// [`ServerHandshake::adopt`](handshake::h1::ServerHandshake::adopt) takes a
-/// `Connection<Server, Tunnel>` by value, and
+/// `Connection<Server, Tunnel>` by value,
 /// [`with_connection`](handshake::h1::ClientHandshake::with_connection) takes a
-/// `Connection<Client, Tunnel>`. A type a caller cannot name is one it cannot
-/// build an argument out of.
+/// `Connection<Client, Tunnel>`, and
+/// [`ClientProgress`](handshake::h1::ClientProgress) hands back each head it
+/// consumes as a `HeadView`, and an interim response or a refusal also hands
+/// back its `StatusLine`, whose `version` is a `Version`. A type a caller cannot
+/// name is one it cannot store, or build an argument out of.
 ///
 /// Reaching them through HERE is also what makes them the same types: a
 /// downstream that depends on `h1-proto` directly agrees with this crate only

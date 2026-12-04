@@ -407,7 +407,7 @@ mod corpus {
 
     match handshake.handle(response.as_bytes()) {
       Err(error) => Verdict::from_debug("error", format!("{error:?}")),
-      Ok(ClientProgress::Complete(done)) => {
+      Ok(ClientProgress::Complete { complete: done, .. }) => {
         let negotiated = done.negotiated();
         Verdict::plain(
           "complete",

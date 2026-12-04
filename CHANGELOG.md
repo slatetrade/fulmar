@@ -1,5 +1,125 @@
 # UNRELEASED
 
+## `websocket-proto` — client embedding seams: an owned pending handshake, every head handed over, role access, an owning `SliceAssembler`
+
+A client that embeds this crate keeps a connection, its handshake in flight and
+its message buffer as fields of one struct, and four seams stood in the way. The
+handshake borrowed its options for as long as it waited for the answer, so it
+could not sit beside the configuration they came from. A refusal handed over a
+status code and an offset, and left the caller to find `WWW-Authenticate` or
+`Location` in the bytes itself. A connection's RNG could not be reached, so the
+next handshake's nonce needed a second generator. And `SliceAssembler` borrowed
+its buffer, so it could not move with the connection that fed it. Each is closed
+here. Three of the four change an existing signature, and each of those is
+marked **Breaking**.
+
+### Added
+
+- **`PendingClientHandshake`**, the handshake that reads the answer. It owns
+  what `handle` reads and nothing else: the connection, the 24-byte key, the
+  offered subprotocols as one inline value, and the deflate offer. It borrows
+  nothing, so an owner keeps it in a field beside the configuration that the
+  options were borrowed from. A `const` assertion holds its size to at most 1024
+  bytes on every tier, and the arithmetic sits beside it. It has `key`, as
+  `ClientHandshake` does. `handle` and `handle_eof` moved to it from
+  `ClientHandshake`, with the same checks in the same order, and
+  `ClientHandshake` no longer has them: a response read before the request was
+  written is a program that does not compile.
+- **`Connection::role`, `role_mut` and `into_role`**, on every connection, with
+  no bound on the instant or the role. `into_role` ends the connection and
+  discards the output still queued, so drain `poll_transmit` first.
+- **`role::Client::rng_mut` and `into_rng`**: the RNG that draws the mask keys.
+  `rng_mut`, reached through `Connection::role_mut`, lets an owner draw the next
+  handshake's nonce from the stream while the connection is open, and `into_rng`
+  gives the RNG back in the state the last mask key left it. RFC 6455 §5.3
+  already requires that RNG to be a strong source of entropy, and the
+  documentation says that sharing it is sound under that condition, which binds
+  the RNG whether or not it is shared. `Server` is a unit role and gains
+  nothing.
+- **`SliceAssembler::into_buf`** gives the buffer back as it stands. Nothing
+  clears it, so it still holds the bytes of the last message, which are the
+  peer's.
+
+### Changed
+
+- **Breaking: `ClientHandshake::encode_request(self, out)` consumes the
+  handshake.** It returns `(usize, PendingClientHandshake)`, the length of the
+  request and the handshake that reads the answer, or
+  `(Self, ClientHandshakeError)` on failure. A failure hands the handshake back
+  unchanged, so a short `out` can be retried and writes byte-identical output
+  with the same key. `out` is untouched on failure, but for a field section that
+  changes between the encoder's walks, which this handshake's cannot do. The
+  options' borrow ends when the call returns.
+  - **The subprotocol check** reads the inline joined value that
+    `PendingClientHandshake` carries, split on its `, ` separators. It stays
+    exact and case-sensitive, as `&str` equality was, and with nothing offered
+    every input is refused, the empty one included.
+  - **The in-repo callers moved with it**: both drivers' handshake loops, the
+    Autobahn client example, the fuzz target, the round-trip tests and the
+    handshake corpus. The drivers still report a refusal's status code alone, as
+    `ConnectError::Rejected { status }`.
+- **Breaking: `ClientProgress<'d>` hands over every head it consumes.** `'d` is
+  the buffer given to `handle`.
+  - **`Interim` and `Refused`** carry `status: StatusLine<'d>`,
+    `head: HeadView<'d>` and `consumed`, where `status` was a `u16`.
+    **`Complete`**, a tuple variant over `ClientComplete`, is now
+    `Complete { complete, head }`. `ClientComplete` stays lifetime-free and
+    `Clone`.
+  - **The head is `h1-proto`'s own.** It is the view that read the response and
+    is never re-scanned, so a refusal's fields are read through
+    `head.header(..)` and `head.header_all(..)`, and `consumed` is where the
+    response's content begins and no longer how the head is reached. A 103
+    (Early Hints) carries `Link` fields a caller may act on, and a 101 can carry
+    `Set-Cookie`, so the rule is every consumed head and not the refusal's
+    alone. `Complete`'s `complete` answers the fields this crate manages, and
+    `head` is for the rest.
+  - **`HeadView`, `StatusLine` and `Version`** are reached through the existing
+    `websocket_proto::h1_proto` re-export. `HeadView` has no status-line
+    accessor, which is why the status line travels beside it. A heap-tier caller
+    that acts later keeps `OwnedHead::from(head)` and the status line's fields.
+    The head borrows the whole buffer, so read it before the buffer is drained
+    or overwritten.
+  - **An `HTTP/1.0 100` with no `Connection` field is a `Refused`**, since RFC
+    9112 §9.3 lets an HTTP/1.0 message persist only when it carries the
+    `keep-alive` option. The version in `status` is the one thing in that head
+    that says why, and `Refused`'s documentation says so beside the `close`
+    case.
+  - **`Debug` is written by hand.** Derived, it would print the head's block as
+    a byte list, with `Set-Cookie` on a 101 and `WWW-Authenticate` on a 401. It
+    prints the status line's version and code, `consumed` and the head's field
+    count, and no field value and no reason phrase, which is a slice of the
+    head. `Complete` prints its `complete` and the field count.
+  - **The documentation that sent a caller to hand `data[..consumed]` to a
+    second HTTP parser is rewritten**: the module documentation, the
+    documentation of `ClientHandshakeError` and `handle`, the README, the
+    Autobahn client example and the round-trip test.
+- **Breaking: `SliceAssembler<S: AsMut<[u8]>>` owns its buffer.** `S` is an
+  array, a `Box<[u8]>` or a `Vec<u8>` on the heap tiers, or a borrowed
+  `&mut [u8]` or `&mut [u8; N]`. The cap is the length of the slice `as_mut`
+  returns, read at each `push` with checked access, so for a `Vec<u8>` it is the
+  length and not the capacity: build one with `vec![0; n]`. An `S` whose
+  `as_mut` answers differently from call to call gets unspecified contents, and
+  neither a panic nor any unsoundness. `reset` keeps its name. `Debug` is
+  written by hand, prints `len` and the fold state and never the buffer, and
+  asks nothing of `S`. There are three source-level migrations for a caller
+  outside the crate:
+  1. A type named `SliceAssembler<'a>` becomes `SliceAssembler<&'a mut [u8]>`.
+  2. A `&mut [u8]` binding passed to `new` by name is now moved, where it was
+     reborrowed, so a later use of it is E0382. Write
+     `SliceAssembler::new(&mut *buf)`, or take the buffer back with `into_buf`.
+     A borrow made in the call, `SliceAssembler::new(&mut array)`, is
+     unaffected.
+  3. A buffer type that implements only `DerefMut<Target = [u8]>` no longer
+     deref-coerces, so write `SliceAssembler::new(&mut *scratch)`.
+
+### Fixed
+
+- **A `MessageEnd` that finishes an assembler holding nothing no longer calls
+  the buffer's `as_mut`.** `SliceAssembler` borrowed the buffer before it looked
+  at its state, so an assembler in `Idle` or `Discarding`, which has no message
+  to seal, asked the buffer for a slice it never returned. For an `S` whose
+  `as_mut` has a side effect that was a call for a write that never happened.
+
 ## `formdata-proto` — a new crate: the RFC 7578 `multipart/form-data` reader
 
 A server that takes uploads has to read a `multipart/form-data` body while it
@@ -6419,12 +6539,13 @@ inline 64-entry header table (~2 KB) is replaced by the borrowed `HeadView`.
 ### Breaking
 
 - **The handshakes are stateful, one instance per handshake.** Every method that
-  drives the connection — `handle`, `encode_request`, `encode_response`,
-  `encode_rejection` — takes `&mut self` and ADVANCES it, so `handle` is no
-  longer replayable and a driver that used to re-parse the head must carry the
-  handshake instead. `ServerHandshake` is no longer `Copy`/`Clone`/`Default` and
-  `ClientHandshake` is no longer `Clone` (`http1_proto::Connection` is not
-  `Clone`).
+  drives the connection — `handle`, `encode_response`, `encode_rejection` —
+  takes `&mut self` and ADVANCES it, so `handle` is no longer replayable and a
+  driver that used to re-parse the head must carry the handshake instead. On the
+  client, `encode_request` takes `self` and hands back the
+  `PendingClientHandshake` whose `handle` reads the answer. `ServerHandshake` is
+  no longer `Copy`/`Clone`/`Default` and `ClientHandshake` is no longer `Clone`
+  (`http1_proto::Connection` is not `Clone`).
 - **Answering a request splits in two, and the answer never leaves the
   handshake.** The head's borrow ends before the driver decides, so RFC 6455
   §4.2.2's request-bound checks — the chosen subprotocol was offered, the
@@ -6480,15 +6601,16 @@ inline 64-entry header table (~2 KB) is replaced by the borrowed `HeadView`.
   `query`, `host` and `subprotocols` stay `&str`: each is validated ASCII by
   construction.
 - `ClientHandshakeError::UnexpectedStatus(u16)` is gone, and a refusal is not an
-  error at all: `ClientProgress` gains `Refused { status, consumed }`. A server
+  error at all: `ClientProgress` gains a `Refused` variant. A server
   that will not switch is the peer ANSWERING, and RFC 6455 §4.1 sends the caller
   to "HTTP procedures" for it — "the client might perform authentication if it
   receives a 401 status code; the server might redirect the client using a 3xx
   status code" — which read `WWW-Authenticate` and `Location`. A status code
-  alone cannot even locate those fields, so the outcome carries the offset its
-  head ended at and the caller hands `data[..consumed]` to whatever HTTP client
-  it already has.
-- `ClientProgress` also gains `Interim { status, consumed }` (see *Fixed*).
+  alone cannot even locate those fields, so `Refused { status, head, consumed }`
+  carries the head they are in, as `http1_proto` read it, and the caller reads
+  them through it. `consumed` is where the response's content begins.
+- `ClientProgress` also gains `Interim { status, head, consumed }` (see
+  *Fixed*).
 - The `Head(HeadError)` variant on both error enums is now
   `Http(http1_proto::Error)`, and `handshake::{HeadError, MalformedDetail}` are
   no longer re-exported — name `http1_proto`'s directly.

@@ -222,18 +222,19 @@ fn client_handshake(stream: &mut TcpStream, path: &str) -> std::io::Result<(Nego
         buf.drain(..consumed);
         continue;
       }
-      Ok(ClientProgress::Complete(done)) => {
+      Ok(ClientProgress::Complete { complete: done, .. }) => {
         let consumed = done.consumed();
         let leftover = buf.split_off(consumed);
         return Ok((done.into_negotiated(), leftover));
       }
       // The peer answered, and the answer is no. RFC 6455 §4.1 sends a real
-      // client on to "HTTP procedures" with the head at `buf[..consumed]` —
+      // client on to "HTTP procedures" with the head the refusal hands over —
       // authenticate on a 401, follow a 3xx — but this harness only ever asks
-      // for the switch, so the status is the whole report.
+      // for the switch, so the status code is the whole report.
       Ok(ClientProgress::Refused { status, .. }) => {
         return Err(std::io::Error::other(format!(
-          "server refused the upgrade with status {status}"
+          "server refused the upgrade with status {}",
+          status.code
         )));
       }
       Err(e) => {

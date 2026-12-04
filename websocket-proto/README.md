@@ -313,7 +313,14 @@ a [`PendingClientHandshake`] that borrows nothing, then feed the accumulating
 response buffer to [`PendingClientHandshake::handle`] until it answers.
 Every outcome that consumed a head reports how far it reached — RFC 9110 §15.2
 lets any number of 1xx responses precede the real answer, and a driver that
-does not advance past one re-reads it forever.
+does not advance past one re-reads it forever. Each also hands over that head,
+as the view `h1-proto` read it (`head`), and an interim response or a refusal
+adds the parsed status line beside it (`status`: version, code and reason). A
+refusal's `WWW-Authenticate` or `Location` is read through `head.header(..)`,
+with no second parser, and `consumed` is where the response's content begins.
+Both borrow the response buffer, so read them before it moves. The outcome's
+`Debug` never prints the head or the reason phrase, so a fallback arm can print
+it.
 
 ```rust
 use websocket_proto::handshake::h1::{ClientHandshake, ClientOptions, ClientProgress};
@@ -348,15 +355,16 @@ fn main() {
       // Consumes nothing: read more and offer the whole buffer again.
       ClientProgress::NeedMore => panic!("the whole answer is in this buffer"),
       // RFC 9110 §15.2: informational, and explicitly not the answer.
-      ClientProgress::Interim { status, consumed } => {
-        assert_eq!(status, 100);
+      ClientProgress::Interim { status, consumed, .. } => {
+        assert_eq!(status.code, 100);
         offset += consumed;
       }
       // Not an error — RFC 9110 §7.8: "Upgrade cannot be used to insist on a
-      // protocol change". `consumed` delimits the refusing head, so the caller
-      // can read `WWW-Authenticate` or `Location` out of it and act.
-      ClientProgress::Refused { status, .. } => panic!("the server answered {status}"),
-      ClientProgress::Complete(complete) => {
+      // protocol change". The refusal hands over its `head`, so the caller
+      // reads `WWW-Authenticate` or `Location` through `head.header(..)` and
+      // acts; `consumed` is where the response's content begins.
+      ClientProgress::Refused { status, .. } => panic!("the server answered {}", status.code),
+      ClientProgress::Complete { complete, .. } => {
         offset += complete.consumed();
         break complete.into_negotiated();
       }
