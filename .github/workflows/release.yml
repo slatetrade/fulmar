@@ -1,0 +1,481 @@
+name: Release
+run-name: >-
+  Release ${{ inputs.dry_run && 'dry run' || 'PUBLISH' }} of ${{ inputs.commit }}${{ inputs.use_token && ' with an API token' || '' }}
+
+# ── CRATES.IO PUBLISHING, MODELLED ON SMEAR'S `release.yml` ─────────────────
+#
+# Dispatch only, never a push, a tag or a schedule. The workflow token has no
+# permission by default, and each job asks for the one it needs:
+#
+#   verify   reads. It refuses a dispatch whose ref has moved, checks that
+#            CI and Docs passed on the commit, tests every publishable crate,
+#            asks crates.io what it already holds, and runs
+#            `cargo publish --dry-run` over the rest. No secret, no OIDC.
+#   publish  runs only when `dry_run` is false, in the `crates-io`
+#            environment, with `id-token: write`. It repeats verify's reads,
+#            exchanges this workflow's OIDC identity for a crates.io token that
+#            lasts 30 minutes, and publishes crate by crate in dependency
+#            order, waiting for each to reach the index before the next.
+#   release  `contents: write` and no registry credential: an annotated tag
+#            and a GitHub Release for each crate version this commit
+#            published, never moving or replacing one that exists.
+#
+# The publish order is not written down here. `release_plan.py order` reads it
+# from the workspace's path dependencies on every run, so a crate added,
+# removed or rewired is ordered by the commit that does it, and a member with
+# `publish = false` (xtask and the corpora) is never selected.
+#
+# A version crates.io already holds is never published again, and nothing is
+# done to it: versions are immutable there. That makes a re-run safe. If the
+# publish job stops halfway, "Re-run failed jobs" continues with the crates
+# still missing, and a crate an earlier attempt uploaded through OIDC from
+# this commit is recognised as this release's by its provenance record and
+# tagged with the rest. One an API token uploaded carries no such record, so
+# after a token run that stopped halfway, tag the crates it did upload by hand.
+#
+# THE FIRST VERSION OF A CRATE. Trusted publishing cannot create a crate name
+# on crates.io; a trusted publisher can only be configured for a crate that
+# already exists. So the first version of each new crate is published with an
+# API token: dispatch with `use_token`, and the publish job skips the OIDC
+# exchange and uses the `crates-io` environment's CARGO_REGISTRY_TOKEN secret
+# instead. Without `use_token`, a crate whose name is not on crates.io yet
+# stops a publishing run in verify, before anything is published, and a dry
+# run says the same as a warning.
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The full 40-character SHA of the dispatched ref's tip, the commit to release
+        required: true
+        type: string
+      dry_run:
+        description: Verify and dry-run only; publish nothing
+        required: false
+        type: boolean
+        default: true
+      use_token:
+        description: First publish of a new crate name - use the CARGO_REGISTRY_TOKEN secret, not OIDC
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+# One release at a time, and never one cancelled mid-way: a publish that
+# stopped between two crates is a release half out.
+concurrency:
+  group: fulmar-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  RUST_BACKTRACE: 1
+  # The workflows that must have SUCCEEDED on the exact commit before a real
+  # publish: the full gate set, three operating systems and Miri among it,
+  # which verify's own test step does not repeat.
+  RELEASE_GATES: ci.yml docs.yml
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      order: ${{ steps.order.outputs.order }}
+      toolchain: ${{ steps.toolchain.outputs.toolchain }}
+    steps:
+      - name: Check out the requested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      # Inline, before any code from the checkout runs. A dispatch runs at the
+      # tip of the ref it names, and `commit` is that tip as the dispatcher saw
+      # it: if the two differ, the ref moved in between and nothing is
+      # released. A dry run may name any ref; a publish only `main`.
+      - name: Refuse anything but the dispatched commit
+        env:
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit must be a full 40-character lowercase SHA"
+            exit 1
+          fi
+          if [ "$GITHUB_SHA" != "$RELEASE_COMMIT" ] || [ "$(git rev-parse HEAD)" != "$RELEASE_COMMIT" ]; then
+            echo "::error::$GITHUB_REF is at $GITHUB_SHA, not at $RELEASE_COMMIT"
+            exit 1
+          fi
+          if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::a publish runs only from main; $GITHUB_REF can dry-run"
+            exit 1
+          fi
+
+      # The publish job installs exactly this version, so a stable release
+      # that lands while the publish waits for approval changes nothing.
+      - name: Install stable Rust and record its exact version
+        id: toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          version="$(rustc --version | cut -d' ' -f2)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::no stable version in: $(rustc --version)"
+            exit 1
+          fi
+          rustc -Vv
+          echo "toolchain=$version" >> "$GITHUB_OUTPUT"
+
+      - name: release_plan.py selftest
+        run: python3 .github/workflows/release_plan.py selftest
+
+      - name: Publish order, from the workspace's path dependencies
+        id: order
+        run: python3 .github/workflows/release_plan.py order
+
+      - name: CI and Docs succeeded on this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for workflow in $RELEASE_GATES; do
+            passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$RELEASE_COMMIT&status=success&per_page=1" --jq '.total_count')"
+            if [ "$passed" -gt 0 ]; then
+              echo "ok: $workflow succeeded on $RELEASE_COMMIT"
+            else
+              missing+=("$workflow")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            message="no successful run of ${missing[*]} on $RELEASE_COMMIT; run them on this commit first"
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "::warning::$message (a publish stops here)"
+            else
+              echo "::error::$message"
+              exit 1
+            fi
+          fi
+
+      # Before the tests, so a run that cannot publish says so in a minute
+      # rather than after them.
+      - name: What crates.io already holds
+        id: plan
+        env:
+          ORDER: ${{ steps.order.outputs.order }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          NAMES: ${{ (inputs.dry_run || inputs.use_token) && 'report' || 'require' }}
+        run: |
+          python3 .github/workflows/release_plan.py plan \
+            --order "$ORDER" --commit "$RELEASE_COMMIT" --names "$NAMES"
+
+      # ci.yml's `test` job, one command per publishable crate, on the
+      # toolchain this release publishes with.
+      - name: cargo test --all-features, every publishable crate
+        env:
+          ORDER: ${{ steps.order.outputs.order }}
+        run: |
+          set -euo pipefail
+          for item in $ORDER; do
+            echo "::group::cargo test -p ${item%@*} --all-features"
+            cargo test -p "${item%@*}" --all-features
+            echo "::endgroup::"
+          done
+
+      # ONE command over every crate crates.io does not hold, not one per
+      # crate: cargo packages the selected crates together and verifies each
+      # against the others through a temporary local registry. Checked alone,
+      # a crate would resolve its unpublished siblings from crates.io and fail,
+      # or build against an older version published there. A crate crates.io
+      # already holds is left out on purpose, so its dependents are verified
+      # against the bytes crates.io actually serves.
+      - name: cargo publish --dry-run, every crate crates.io does not hold
+        env:
+          MISSING: ${{ steps.plan.outputs.missing }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MISSING" ]; then
+            echo "crates.io holds every version in this tree; nothing to publish"
+            exit 0
+          fi
+          packages=()
+          for name in $MISSING; do packages+=(--package "$name"); done
+          cargo publish --dry-run "${packages[@]}"
+
+      # For review only: the publish job packages again, and what it uploads
+      # is what the release job attaches.
+      - name: Keep the dry run's packages
+        if: steps.plan.outputs.missing != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run-${{ inputs.commit }}-${{ github.run_attempt }}
+          path: target/package/**/*.crate
+          if-no-files-found: warn
+          retention-days: 30
+
+  publish:
+    name: publish
+    needs: verify
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment:
+      name: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      uploaded: ${{ steps.publish.outputs.uploaded }}
+    steps:
+      - name: Check out the approved commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      # The environment's approval comes before this job starts, possibly much
+      # later than verify: check again before any code from the checkout runs.
+      - name: Recheck the dispatched commit on main
+        env:
+          RELEASE_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+            || [ "$GITHUB_SHA" != "$RELEASE_COMMIT" ] \
+            || [ "$(git rev-parse HEAD)" != "$RELEASE_COMMIT" ] \
+            || [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::a publish runs only from main, at the dispatched commit"
+            exit 1
+          fi
+
+      - name: Install the toolchain verify used
+        env:
+          RELEASE_TOOLCHAIN: ${{ needs.verify.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RELEASE_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RELEASE_TOOLCHAIN"
+          rustc -Vv
+
+      - name: Publish order, the same as verify's
+        id: order
+        env:
+          VERIFIED_ORDER: ${{ needs.verify.outputs.order }}
+        run: python3 .github/workflows/release_plan.py order --expect "$VERIFIED_ORDER"
+
+      # Asked again rather than taken from verify: crates.io may have changed
+      # while the job waited, and on a re-run it holds what the failed attempt
+      # uploaded.
+      - name: What crates.io holds now
+        id: plan
+        env:
+          ORDER: ${{ steps.order.outputs.order }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          NAMES: ${{ inputs.use_token && 'report' || 'require' }}
+        run: |
+          python3 .github/workflows/release_plan.py plan \
+            --order "$ORDER" --commit "$RELEASE_COMMIT" --names "$NAMES"
+
+      # The same dry run as verify's, here, immediately before the token: it
+      # verifies exactly what this job is about to upload, and it builds every
+      # dependency once, so the uploads below spend the token's 30 minutes on
+      # uploading rather than compiling.
+      - name: cargo publish --dry-run, every crate crates.io does not hold
+        env:
+          MISSING: ${{ steps.plan.outputs.missing }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MISSING" ]; then
+            echo "crates.io holds every version in this tree; nothing to publish"
+            exit 0
+          fi
+          packages=()
+          for name in $MISSING; do packages+=(--package "$name"); done
+          cargo publish --dry-run "${packages[@]}"
+
+      # One exchange for the whole run. It succeeds only if every crate's
+      # trusted publisher names this repository, `release.yml` and the
+      # `crates-io` environment. The action's post step revokes the token.
+      - name: Exchange this workflow's OIDC identity for a crates.io token
+        id: auth
+        if: ${{ !inputs.use_token && steps.plan.outputs.missing != '' }}
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish each missing crate in order, waiting for the index
+        id: publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ inputs.use_token && secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+          ORDER: ${{ steps.order.outputs.order }}
+          MISSING: ${{ steps.plan.outputs.missing }}
+          USE_TOKEN: ${{ inputs.use_token }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MISSING" ]; then
+            echo "uploaded=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            if [ "$USE_TOKEN" = "true" ]; then
+              echo "::error::use_token is set and the crates-io environment has no CARGO_REGISTRY_TOKEN secret"
+            else
+              echo "::error::the OIDC exchange returned no token"
+            fi
+            exit 1
+          fi
+          version_of() {
+            local item
+            for item in $ORDER; do
+              if [ "${item%@*}" = "$1" ]; then
+                echo "${item#*@}"
+                return 0
+              fi
+            done
+            echo "::error::$1 is not in the publish order" >&2
+            return 1
+          }
+          uploaded=()
+          for name in $MISSING; do
+            version="$(version_of "$name")"
+            echo "::group::cargo publish --package $name ($version)"
+            cargo publish --package "$name"
+            echo "::endgroup::"
+            # cargo waits for the index too, but gives up after a minute with
+            # a warning and exit 0; the next crate resolves this one from the
+            # index, so wait for it here until it is there.
+            python3 .github/workflows/release_plan.py wait "$name" "$version"
+            uploaded+=("$name@$version")
+            echo "uploaded so far: ${uploaded[*]}"
+          done
+          echo "uploaded=${uploaded[*]}" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: release
+    needs: [verify, publish]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the released commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      # The event's SHA, not `main`'s live tip: `main` may have moved since the
+      # crates went out, and the tags still belong on the commit they came from.
+      - name: Recheck the dispatched commit on main
+        env:
+          RELEASE_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+            || [ "$GITHUB_SHA" != "$RELEASE_COMMIT" ] \
+            || [ "$(git rev-parse HEAD)" != "$RELEASE_COMMIT" ] \
+            || [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::a release runs only from main, at the dispatched commit"
+            exit 1
+          fi
+
+      - name: What crates.io holds from this commit
+        id: plan
+        env:
+          ORDER: ${{ needs.verify.outputs.order }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+        run: |
+          python3 .github/workflows/release_plan.py plan \
+            --order "$ORDER" --commit "$RELEASE_COMMIT" --names skip
+
+      # This release's crates are the ones the publish job uploaded, and the
+      # ones crates.io records as uploaded through OIDC from this commit by an
+      # earlier attempt. Each gets the annotated tag `<crate>-v<version>` on
+      # the commit and a GitHub Release carrying the `.crate` crates.io serves,
+      # checked against the index. An existing tag is accepted only if it is
+      # annotated and points here; an existing Release is left as it is. The
+      # umbrella `fulmar` is the one marked Latest.
+      - name: Tag and release every crate this commit published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ORDER: ${{ needs.verify.outputs.order }}
+          UPLOADED: ${{ needs.publish.outputs.uploaded }}
+          OURS: ${{ steps.plan.outputs.ours }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          from_this_commit() {
+            local item
+            for item in $UPLOADED $OURS; do
+              if [ "$item" = "$1" ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          released=0
+          for item in $ORDER; do
+            if ! from_this_commit "$item"; then
+              continue
+            fi
+            name="${item%@*}"
+            version="${item#*@}"
+            tag="$name-v$version"
+            if found="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type + " " + .object.sha' 2>/dev/null)"; then
+              read -r kind object <<< "$found"
+              if [ "$kind" != "tag" ]; then
+                echo "::error::$tag exists and is not an annotated tag; it is never moved or replaced"
+                exit 1
+              fi
+              target="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object" --jq '.object.sha')"
+              if [ "$target" != "$RELEASE_COMMIT" ]; then
+                echo "::error::$tag points at $target, not $RELEASE_COMMIT; it is never moved or replaced"
+                exit 1
+              fi
+              echo "$tag already points at $RELEASE_COMMIT"
+            else
+              object="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" \
+                -f tag="$tag" -f message="$name $version" -f object="$RELEASE_COMMIT" -f type=commit \
+                --jq '.sha')"
+              gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$object" > /dev/null
+              echo "created $tag at $RELEASE_COMMIT"
+            fi
+            if gh release view "$tag" > /dev/null 2>&1; then
+              echo "the GitHub Release $tag exists; left as it is"
+              continue
+            fi
+            archive="$RUNNER_TEMP/$name-$version.crate"
+            want="$(python3 .github/workflows/release_plan.py cksum "$name" "$version")"
+            curl -sSfL --retry 3 -A "$GITHUB_REPOSITORY release" -o "$archive" \
+              "https://static.crates.io/crates/$name/$name-$version.crate"
+            got="$(sha256sum "$archive" | cut -d' ' -f1)"
+            if [ "$got" != "$want" ]; then
+              echo "::error::$name-$version.crate from static.crates.io has SHA-256 $got; the index says $want"
+              exit 1
+            fi
+            notes="$RUNNER_TEMP/$tag.md"
+            printf '%s %s, published to crates.io from %s: https://crates.io/crates/%s/%s\n\nWhat changed is in CHANGELOG.md at that commit: https://github.com/%s/blob/%s/CHANGELOG.md\n\nThe attached .crate file is the archive crates.io serves, checked against the SHA-256 in its index.\n' \
+              "$name" "$version" "$RELEASE_COMMIT" "$name" "$version" "$GITHUB_REPOSITORY" "$RELEASE_COMMIT" > "$notes"
+            latest=false
+            if [ "$name" = "fulmar" ]; then
+              latest=true
+            fi
+            gh release create "$tag" "$archive" --verify-tag --latest="$latest" \
+              --title "$name $version" --notes-file "$notes"
+            released=$((released + 1))
+          done
+          echo "released $released crate version(s) from $RELEASE_COMMIT"
