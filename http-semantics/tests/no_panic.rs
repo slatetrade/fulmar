@@ -17,16 +17,19 @@
 //! `EntityTag::parse`, `TagList::parse`, `RangesSpecifier::parse`,
 //! `RangesSpecifier::resolve`, `ContentRange::parse`, `ContentRange::encode`,
 //! `auth::auth_param`, `auth::token68_end`, `auth::credentials`,
-//! `auth::challenges`, `auth::auth_info`, `multipart::Framer`,
-//! `range::multipart::ByteRangesReader` and `media::mime_content_type` are each
-//! link-checked via `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list
-//! walk, whose cursors run over borrowed field lines the caller supplies, whose
-//! member boundaries cross the §5.2 join, and whose `parameter` production is
-//! chosen per field (§5.6.6's or §10.1.4's) and driven here as an OPAQUE
-//! argument so that both arms are proved rather than one folded away; the
-//! §12.4.2 `qvalue` reader, whose position-scaled accumulation is this crate's
-//! only checked accumulation; the §12.5.1 weight selection, driven over the
-//! whole walk (the field's lines and the §5.2 join between them, the range
+//! `auth::challenges`, `auth::auth_info`, `negotiation::accept_encoding`,
+//! `negotiation::accept_language`, `negotiation::accept_charset`,
+//! `negotiation::vary`, `negotiation::encoding_acceptability`,
+//! `multipart::Framer`, `range::multipart::ByteRangesReader`,
+//! `media::mime_content_type`, `method::is_safe` and `method::is_idempotent`
+//! are each link-checked via `#[no_panic]` shims — the join-aware RFC 9110
+//! §5.6.1 list walk, whose cursors run over borrowed field lines the caller
+//! supplies, whose member boundaries cross the §5.2 join, and whose `parameter`
+//! production is chosen per field (§5.6.6's or §10.1.4's) and driven here as an
+//! OPAQUE argument so that both arms are proved rather than one folded away;
+//! the §12.4.2 `qvalue` reader, whose position-scaled accumulation is this
+//! crate's only checked accumulation; the §12.5.1 weight selection, driven over
+//! the whole walk (the field's lines and the §5.2 join between them, the range
 //! iterator, each range's parameter walk and the candidate's, and the bounded
 //! per-instance match between the two); §5.6.7's two halves — the reader, three
 //! fixed-column walks over an input whose length it fixes itself plus the epoch
@@ -38,13 +41,17 @@
 //! receipt instant by an exact difference behind a floor; and §11's
 //! authentication leaves — the `auth-param` production with its `BWS`, the
 //! `token68` run behind it, and the three entry points that read one
-//! credential, a list of challenges, and a bare parameter list. Then
-//! RFC 2046 §5.1's multipart framer: both of its feeds, the carry and the
-//! scratch head, through the one instantiation its event code needs. And the
-//! `multipart/byteranges` reader built on that framer, whose parts come back by
-//! their offsets into the body. And RFC 2045 §5.1's `Content-Type` reader, the
-//! function that reader and any other reader of a MIME body part share, over
-//! the line-break refusal in front of its walk and the RFC 822 lexis behind it.
+//! credential, a list of challenges, and a bare parameter list. Then §12.5's
+//! four negotiation fields whose element carries no parameters, and §12.5.3's
+//! acceptability rules over one of them. Then RFC 2046 §5.1's multipart framer:
+//! both of its feeds, the carry and the scratch head, through the one
+//! instantiation its event code needs. And the `multipart/byteranges` reader
+//! built on that framer, whose parts come back by their offsets into the body.
+//! And RFC 2045 §5.1's `Content-Type` reader, the function that reader and any
+//! other reader of a MIME body part share, over the line-break refusal in front
+//! of its walk and the RFC 822 lexis behind it. And RFC 9110 §9.2's two method
+//! tables, each a comparison of the method token against the methods RFC 9110
+//! defines.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -220,6 +227,7 @@ use http_semantics::{
   },
   grammar::{ParamSyntax, ParamValue, parameterised_list},
   media::{media_type, mime_content_type, weight_for},
+  method::{is_idempotent, is_safe},
   multipart::{Event, Framer, MultipartError},
   negotiation::{
     Acceptability, Direction, VaryMember, accept_charset, accept_encoding, accept_language,
@@ -2773,6 +2781,61 @@ fn mime_content_type_is_panic_free() {
     b"text/plain, text/html",
   ] {
     assert_eq!(shim_mime_content_type(black_box(value)), 0, "{value:?}");
+  }
+}
+
+// ── RFC 9110 §9.2's method properties ─────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `method::is_safe` — RFC 9110 §9.2.1's table, the method token
+  /// compared with `GET`, `HEAD`, `OPTIONS` and `TRACE`.
+  ///
+  /// The token arrives opaque, so each comparison is compiled for real rather
+  /// than folded against a constant, and the answer is returned so the call
+  /// cannot be dropped as dead.
+  fn shim_is_safe(method: &str) -> bool {
+    is_safe(method)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `method::is_idempotent` — RFC 9110 §9.2.2's table, the four
+  /// safe methods with `PUT` and `DELETE`.
+  fn shim_is_idempotent(method: &str) -> bool {
+    is_idempotent(method)
+  }
+}
+
+#[test]
+fn method_properties_are_panic_free() {
+  // The eight methods RFC 9110 defines against both tables, then the tokens
+  // outside them: a defined method in another case, two extension methods, the
+  // `*` RFC 9110 §18.2 reserves, the empty token, and a defined method one byte
+  // short and one byte long, so both answers are reached at lengths that match
+  // a defined method and at lengths that match none.
+  for (method, safe, idempotent) in [
+    ("GET", true, true),
+    ("HEAD", true, true),
+    ("OPTIONS", true, true),
+    ("TRACE", true, true),
+    ("PUT", false, true),
+    ("DELETE", false, true),
+    ("POST", false, false),
+    ("CONNECT", false, false),
+    ("get", false, false),
+    ("PATCH", false, false),
+    ("PROPFIND", false, false),
+    ("*", false, false),
+    ("", false, false),
+    ("GE", false, false),
+    ("GETS", false, false),
+  ] {
+    assert_eq!(shim_is_safe(black_box(method)), safe, "{method:?}");
+    assert_eq!(
+      shim_is_idempotent(black_box(method)),
+      idempotent,
+      "{method:?}"
+    );
   }
 }
 

@@ -31,7 +31,10 @@ The scope is a complete HTTP/1.1 **message and connection** layer:
   rejected — plus the RFC 3986 request-target validators.
 - **Start lines**: the RFC 9112 §3 `request-line` with all four §3.2 target
   forms, and the §4 `status-line`. Single-SP separators only; no lenient
-  whitespace-boundary parse.
+  whitespace-boundary parse. A target hands out the scheme, authority and path
+  and query its form carries, split where the parser split them, and
+  `target_uri` reconstructs the §3.3 target URI from them, the `Host` value and
+  a scheme the caller supplies.
 - **Head scanner** (RFC 9112 §2.1, §5): a resumable, bounded scan over the field
   block that yields a lazy zero-copy [`HeadView`] — fields are walked out of the
   borrowed bytes on demand, never copied into a table.
@@ -41,7 +44,11 @@ The scope is a complete HTTP/1.1 **message and connection** layer:
 - **Media** (RFC 9110 §8.3.1, §12.5.1): a `Content-Type` value's `type/subtype`
   and parameters, and an `Accept` field's ranges, walked over the same §5.6.6
   parameter grammar; a candidate is matched against those ranges by composing
-  §12.5.1's precedence with the §12.4.2 `qvalue` weight.
+  §12.5.1's precedence with the §12.4.2 `qvalue` weight. The other four §12.5
+  fields — `Accept-Charset`, `Accept-Encoding`, `Accept-Language` and `Vary` —
+  are read by `negotiation`.
+- **Methods** (RFC 9110 §9.2): whether a method is safe and whether it is
+  idempotent, which RFC 9112 §9.3's retry and pipelining rules turn on.
 - **Bodies**: counted, chunked (RFC 9112 §7.1, with bounded `chunk-ext` and a
   trailer section), read-to-close, and none.
 - **Encoders**: validated request/status heads and chunk framing, written into a
@@ -85,18 +92,19 @@ crate exists; the other three are what that position obligates.
    the family, not once per wire format**, which is where three of those four
    examples have gone: the media precedence, §8.8.3.2's comparison and §13.2.2's
    order are RFC 9110's, and all three live in `http-semantics`. This crate
-   re-exports `grammar` and `media` from it whole, and `SuggestedStatus` is that
-   crate's `status::Status` under an older name — the status VOCABULARY is
-   shared, the mapping from a fault to one of its members is this crate's, and
-   §8.8.3.2 and §13.2.2 are reached the way a caller reaches them, by naming
-   `http-semantics`. What RFC 9112 settles alone — the §6.3 body-length list —
-   is computed here. An algorithm another specification settles — a cache's
-   freshness (RFC 9111 §4.2), a reference resolved against a base URI (RFC 3986
-   §5), a content coding's decode — is your layer's, however pure it is. Where
-   RFC 9110 / 9112 settle nothing and this core still answers — no status names
-   over-large chunk framing, so that refusal suggests a plain 400 — the answer
-   is advice that says so: a `SuggestedStatus` never binds you, and no advisory
-   surface beyond it will be added.
+   re-exports `grammar`, `media`, `method` and `negotiation` from it whole, and
+   `SuggestedStatus` is that crate's `status::Status` under an older name — the
+   status VOCABULARY is shared, the mapping from a fault to one of its members
+   is this crate's, and §8.8.3.2 and §13.2.2 are reached the way a caller
+   reaches them, by naming `http-semantics`. What RFC 9112 settles alone — the
+   §6.3 body-length list, and §3.3's target URI — is computed here. An
+   algorithm another specification settles — a cache's freshness (RFC 9111
+   §4.2), a reference resolved against a base URI (RFC 3986 §5), a content
+   coding's decode — is your layer's, however pure it is. Where RFC 9110 / 9112
+   settle nothing and this core still answers — no status names over-large
+   chunk framing, so that refusal suggests a plain 400 — the answer is advice
+   that says so: a `SuggestedStatus` never binds you, and no advisory surface
+   beyond it will be added.
 4. **Choices the RFCs leave open are not ours.** Which representation to serve,
    which challenge to answer, whether to follow a redirect. The inputs to those
    decisions that RFC 9110 / 9112 themselves define — `Accept`'s media ranges, a
@@ -116,10 +124,10 @@ Today what is missing is a WIRING rather than a rule. §11.3's challenge walk,
 §8.8.3.2's entity-tag comparison and §13.2.2's precondition order all exist in
 `http-semantics` — as `auth::challenges`, `validator::EntityTag`'s two
 comparisons, and `conditional::Preconditions` — and this crate re-exports
-`grammar` and `media` from it and nothing else. A caller therefore reaches them
-by naming `http-semantics` in its own manifest, a public dependency of this
-crate rather than a private one, and hands them the field values a `HeadView`
-walked out. What no code here does is that handing over: nothing feeds a scanned
+`grammar`, `media`, `method` and `negotiation` from it and nothing else. A
+caller therefore reaches them by naming `http-semantics` in its own manifest, a
+public dependency of this crate rather than a private one, and hands them the
+field values a `HeadView` walked out. What no code here does is that handing over: nothing feeds a scanned
 head's `If-*` values into `Preconditions::push`, and no method on a head reads a
 `WWW-Authenticate`. Unwired, not unreachable.
 

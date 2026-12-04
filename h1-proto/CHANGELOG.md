@@ -29,6 +29,16 @@ its own.
   `HTTP-version` is case-sensitive (RFC 9112 §2.3), a higher 1.x minor is
   processed as 1.1 (RFC 9110 §6.2), and any other major is `505` rather than
   malformed.
+- **Target parts and the target URI** (`Target`, `target_uri`):
+  `Target::scheme`, `Target::authority` and `Target::path_and_query` hand out
+  what each form carries, borrowed and as sent, with an absolute-form target
+  split by the same two functions the parser classifies and validates it by.
+  `target_uri` reconstructs the RFC 9112 §3.3 target URI from them, the `Host`
+  value and a scheme the caller supplies, ignoring `Host` for an absolute-form
+  target as §3.2.2 requires. It answers a borrowed `TargetUri`, which hands over
+  an empty authority rather than deciding about it, whose `Display` recombines
+  the parts without allocating, and whose `Debug` prints their lengths and none
+  of the parts.
 - **Head scanner** (`head::scan`): a **resumable** bounded scan — it carries a
   watermark instead of restarting, so a head arriving one byte at a time costs
   O(N) rather than O(N²). Caps: `MAX_HEAD_BYTES = 16384`, `MAX_HEADERS = 64`,
@@ -398,7 +408,8 @@ bare one included.
 
 - **no-panic link test** (`tests/no_panic.rs`): `#[no_panic]` shims prove
   `find_head_end`, `parse_status_line` and `parse_chunk_size` compile to
-  panic-free code at link time, plus four release smokes over the deeper paths.
+  panic-free code at link time, plus five release smokes over the deeper paths,
+  the request-target's accessors with `target_uri` among them.
   The RFC 9110 §5.6.6 parameterised-list walk, the §12.4.2 `qvalue` reader and
   the §12.5.1 weight selection are link-checked too, in `http-semantics`, which
   is where that code lives and where its shims now sit. The owned head's `view`,

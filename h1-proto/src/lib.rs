@@ -69,6 +69,15 @@ pub mod head;
 /// [`http_semantics`]. See [`grammar`] for why this is a re-export and where
 /// the documentation for these items lives.
 pub use http_semantics::media;
+/// RFC 9110 §9.2's method properties, whether a method is safe and whether it
+/// is idempotent, re-exported from [`http_semantics`]. See [`grammar`] for why
+/// this is a re-export and where the documentation for these items lives.
+pub use http_semantics::method;
+/// RFC 9110 §12.5's other four negotiation fields, `Accept-Charset`,
+/// `Accept-Encoding`, `Accept-Language` and `Vary`, re-exported from
+/// [`http_semantics`]. See [`grammar`] for why this is a re-export and where
+/// the documentation for these items lives.
+pub use http_semantics::negotiation;
 /// Role-aware semantics over a scanned head: the RFC 9112 §3.2 `Host` and
 /// target rules, the §6.3 body-framing decision, and the connection directives
 /// a head carries.
@@ -85,10 +94,12 @@ pub use event::{Event, ExchangeId, Item, Items, StartLine};
 // request-line and `ClientTunnelOutcome::Refused` the parsed status-line, so the
 // types those variants are made of have to be nameable where the variants are.
 // The start-line CODECS stay crate-private, since a consumer is handed what
-// they produced rather than the job of running them.
+// they produced rather than the job of running them. `TargetUri` and
+// `target_uri` sit beside `Target`, since they are the RFC 9112 §3.3 rule over
+// it that a server routes with.
 pub use head::{
   FieldsIter, HeadView, Headers, MAX_HEAD_BYTES, MAX_HEADERS, RequestLine, StatusLine, Target,
-  Version,
+  TargetUri, Version, target_uri,
 };
 cfg_heap! {
   pub use head::OwnedHead;

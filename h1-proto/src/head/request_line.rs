@@ -27,6 +27,11 @@ use crate::{
 /// to this crate. A consumer matches all four exhaustively and gets a compile
 /// error if it forgets one, which is what routing code wants.
 ///
+/// [`scheme`](Self::scheme), [`authority`](Self::authority) and
+/// [`path_and_query`](Self::path_and_query) hand out the parts each form
+/// carries, and [`target_uri`](crate::target_uri) reconstructs the RFC 9112
+/// §3.3 target URI from them.
+///
 /// # The derived equality compares SPELLINGS, and RFC 9110 §4.2.3 does not
 ///
 /// `Eq`/`PartialEq` here compare the target as the sender wrote it, byte for
@@ -71,6 +76,73 @@ pub enum Target<'a> {
   /// §3.2.4 `asterisk-form`: a bare `*`, addressing the server rather than a
   /// resource.
   Asterisk,
+}
+
+/// The parts a request-target carries, borrowed from the request-line and
+/// exactly as sent.
+///
+/// An absolute-form target is split where the parser split it while validating
+/// it, by the same two functions: at its first `://`, then at the first `/` or
+/// `?` after that. So on a target this crate parsed the split cannot fail, and
+/// every part is one the parser held to its grammar. The accessors split and do
+/// not validate: an `Absolute` built by hand is split as it stands, and one
+/// whose `uri` has no `://` the parser would split at answers `None` from all
+/// three.
+impl<'a> Target<'a> {
+  /// The absolute-form URI's scheme, as sent. `None` for the other three forms,
+  /// which carry none: RFC 9112 §3.3 gives them the scheme of the connection,
+  /// which [`target_uri`](crate::target_uri) takes from its caller.
+  ///
+  /// The parser admits `http` and `https` in any case, since RFC 3986 §3.1
+  /// makes a scheme case-insensitive, and this is the case the sender wrote.
+  /// RFC 9110 §4.2.3: "The scheme and host are case-insensitive and normally
+  /// provided in lowercase; all other components are compared in a
+  /// case-sensitive manner." A caller comparing a scheme compares it with
+  /// `eq_ignore_ascii_case`.
+  pub fn scheme(&self) -> Option<&'a str> {
+    match *self {
+      Self::Absolute { uri } => split_absolute(uri).map(|(scheme, _, _)| scheme),
+      Self::Origin { .. } | Self::Authority { .. } | Self::Asterisk => None,
+    }
+  }
+
+  /// The authority: the absolute-form URI's, or the authority-form
+  /// `host_port`, as sent. `None` for origin-form and asterisk-form, which carry
+  /// none: RFC 9112 §3.3 gives them the `Host` field value, which
+  /// [`target_uri`](crate::target_uri) takes from its caller.
+  ///
+  /// For absolute-form this is the host information RFC 9112 §3.2.2 has a
+  /// server use in place of the `Host` field. It is never empty on a target the
+  /// parser produced: RFC 9110 §4.2.1 and §4.2.2 make an `http` or `https` URI
+  /// with an empty host invalid, and the parser refuses one.
+  pub fn authority(&self) -> Option<&'a str> {
+    match *self {
+      Self::Absolute { uri } => split_absolute(uri).map(|(_, authority, _)| authority),
+      Self::Authority { host_port } => Some(host_port),
+      Self::Origin { .. } | Self::Asterisk => None,
+    }
+  }
+
+  /// The path and query: the origin-form `path_and_query`, or all that follows
+  /// the absolute-form authority, as sent. `None` for authority-form and
+  /// asterisk-form, whose combined path and query RFC 9112 §3.3 makes empty.
+  ///
+  /// After an absolute-form authority it is empty (`http://h`), a path with an
+  /// optional query (`http://h/p?q`), or a bare query (`http://h?q`). RFC 9110
+  /// §4.2.3 makes the empty path the same as `/`: "When not being used as the
+  /// target of an OPTIONS request, an empty path component is equivalent to an
+  /// absolute path of `/`, so the normal form is to provide a path of `/`
+  /// instead." So a router reads `""` as `/`, and a leading `?` as `/` with the
+  /// query behind it. The OPTIONS that sentence excepts is the server-wide one:
+  /// RFC 9112 §3.2.4 has the last proxy forward an `OPTIONS` to `http://h` as
+  /// `OPTIONS *`.
+  pub fn path_and_query(&self) -> Option<&'a str> {
+    match *self {
+      Self::Origin { path_and_query } => Some(path_and_query),
+      Self::Absolute { uri } => split_absolute(uri).map(|(_, _, rest)| rest),
+      Self::Authority { .. } | Self::Asterisk => None,
+    }
+  }
 }
 
 /// A parsed RFC 9112 §3 request-line, borrowed from the line it was parsed
@@ -184,11 +256,8 @@ pub(super) fn parse_target(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Erro
       Err(malformed(at, "invalid origin-form request-target"))
     };
   }
-  // §3.2.2 absolute-form. A `/` before the `://` means the `://` is data inside
-  // a path, not a scheme delimiter, so the target is not a URI.
-  if let Some((scheme, after_scheme)) = target.split_once("://")
-    && !scheme.contains('/')
-  {
+  // §3.2.2 absolute-form, classified by the split the `Target` accessors repeat.
+  if let Some((scheme, after_scheme)) = split_scheme(target) {
     return parse_absolute(target, scheme, after_scheme, at);
   }
   if is_valid_authority(target) {
@@ -216,9 +285,7 @@ fn parse_absolute<'a>(
   }
   // Past the scheme and the three bytes of `://`.
   let authority_at = at.saturating_add(scheme.len()).saturating_add(3);
-  // The authority ends at the first `/` or `?`, or at the end of the target.
-  let end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
-  let Some((authority, rest)) = after_scheme.split_at_checked(end) else {
+  let Some((authority, rest)) = split_authority(after_scheme) else {
     return Err(malformed(
       authority_at,
       "invalid absolute-form request-target",
@@ -246,15 +313,196 @@ fn parse_absolute<'a>(
   Ok(Target::Absolute { uri })
 }
 
+/// Splits an absolute-form target into its scheme, its authority and all that
+/// follows the authority: the parser's two splits, in the parser's order.
+///
+/// `None` when the target has no `://` that [`split_scheme`] would split at,
+/// which no target the parser classified as absolute-form lacks.
+fn split_absolute(uri: &str) -> Option<(&str, &str, &str)> {
+  let (scheme, after_scheme) = split_scheme(uri)?;
+  let (authority, rest) = split_authority(after_scheme)?;
+  Some((scheme, authority, rest))
+}
+
+/// Splits a request-target at the `://` that ends an absolute-form scheme, into
+/// the scheme and all that follows the `://`.
+///
+/// `None` when there is no `://`, or when a `/` comes before it: the `://` is
+/// then data inside a path rather than a scheme delimiter, and the target is
+/// not a URI. The parser classifies a target as absolute-form by this split, so
+/// the accessors that split a stored one again cannot disagree with it.
+fn split_scheme(target: &str) -> Option<(&str, &str)> {
+  let (scheme, after_scheme) = target.split_once("://")?;
+  if scheme.contains('/') {
+    return None;
+  }
+  Some((scheme, after_scheme))
+}
+
+/// Splits what follows an absolute-form `://` into the authority and the rest,
+/// which is empty, a path with an optional query, or a bare query.
+///
+/// The authority ends at the first `/` or `?`, or at the end of the target. RFC
+/// 3986 §3.2 also ends it at a `#`, which no request-target carries: RFC 9112
+/// §3.2's four forms admit no fragment. Both delimiters are ASCII, so the
+/// index found is always a char boundary and the split cannot fail; `None` is
+/// what it would answer if it could.
+fn split_authority(after_scheme: &str) -> Option<(&str, &str)> {
+  let end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+  after_scheme.split_at_checked(end)
+}
+
 /// Borrows `bytes` as a `str`. `at` is the offset of `bytes` within the line,
 /// so a non-UTF-8 byte is reported at its own position.
 fn as_str<'a>(bytes: &'a [u8], at: usize, what: &'static str) -> Result<&'a str, H1Error> {
   core::str::from_utf8(bytes).map_err(|e| malformed(at.saturating_add(e.valid_up_to()), what))
 }
 
+/// Absolute-form URIs the parser accepts: every one this crate's own tests hand
+/// it, RFC 9112's own two examples, and the shapes the split has to get right.
+///
+/// Shared with the tests of `target_uri`, so the split is pinned on each of
+/// these here and the recombination on each of them there.
+#[cfg(test)]
+pub(super) const ACCEPTED_ABSOLUTE_URIS: &[&str] = &[
+  // From the tests that already feed the parser one: this module's, the
+  // connection's, the head encoder's, validation's, and the integration
+  // suites'.
+  "http://example.com/p?q",
+  "http://example.com/",
+  "http://example.com/chat",
+  "http://example.com/r",
+  "http://h/a%41?q=%41",
+  "http://h?q=%41",
+  "http://ex%41mple.com/a",
+  "http://[2001:db8::1]/x",
+  // RFC 9112 §3.2.2's absolute-form example, and §3.2.4's server-wide OPTIONS
+  // in absolute-form, whose path is empty.
+  "http://www.example.org/pub/WWW/TheProject.html",
+  "http://www.example.org:8001",
+  // No path, a bare query, a path and a query, a port, an IPv6 literal with a
+  // port, an upper-case scheme, `https`, a `://` inside the path, and a `/`
+  // inside a bare query.
+  "http://h",
+  "http://h?q",
+  "http://h/p?q",
+  "http://h:8080/p",
+  "http://[::1]:8080/p",
+  "HTTP://h/p",
+  "https://h/",
+  "http://h/p://x",
+  "http://h?q=/x",
+];
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  // RFC 9112 §3.2.1-§3.2.4 and §3.3: the scheme, the authority and the path and
+  // query each form carries, and `None` for each it does not.
+  #[test]
+  fn each_form_hands_out_its_parts() {
+    fn parts(line: &[u8]) -> (Option<&str>, Option<&str>, Option<&str>) {
+      let target = parse_request_line(line).unwrap().target;
+      (target.scheme(), target.authority(), target.path_and_query())
+    }
+    assert_eq!(
+      parts(b"GET /where?q=now HTTP/1.1\r\n"),
+      (None, None, Some("/where?q=now"))
+    );
+    assert_eq!(
+      parts(b"GET http://www.example.org/where?q=now HTTP/1.1\r\n"),
+      (Some("http"), Some("www.example.org"), Some("/where?q=now"))
+    );
+    assert_eq!(
+      parts(b"CONNECT www.example.com:80 HTTP/1.1\r\n"),
+      (None, Some("www.example.com:80"), None)
+    );
+    assert_eq!(parts(b"OPTIONS * HTTP/1.1\r\n"), (None, None, None));
+  }
+
+  // RFC 9112 §3.2.2 with RFC 3986 §3.2: the absolute-form, split at its `://`
+  // and at the first `/` or `?` after it, on each shape that split has to get
+  // right, with every part asserted on its own.
+  #[test]
+  fn the_absolute_form_splits_into_three_parts() {
+    for (uri, scheme, authority, path_and_query) in [
+      ("http://h", "http", "h", ""),
+      ("http://h?q", "http", "h", "?q"),
+      ("http://h/p?q", "http", "h", "/p?q"),
+      ("http://h:8080/p", "http", "h:8080", "/p"),
+      ("http://[::1]:8080/p", "http", "[::1]:8080", "/p"),
+      ("HTTP://h/p", "HTTP", "h", "/p"),
+      ("https://h/", "https", "h", "/"),
+      ("http://h/p://x", "http", "h", "/p://x"),
+      ("http://h?q=/x", "http", "h", "?q=/x"),
+    ] {
+      let target = parse_target(uri.as_bytes(), 0).unwrap();
+      assert_eq!(target, Target::Absolute { uri }, "{uri}");
+      assert_eq!(target.scheme(), Some(scheme), "{uri}");
+      assert_eq!(target.authority(), Some(authority), "{uri}");
+      assert_eq!(target.path_and_query(), Some(path_and_query), "{uri}");
+    }
+  }
+
+  // The accessors' split is the parser's own, so on every absolute-form URI the
+  // parser accepts, the three parts recombine into the URI byte for byte, and
+  // each is the part the parser held to the grammar: a scheme of `http` or
+  // `https` in any case (RFC 9110 §4.2, RFC 3986 §3.1), a host and an optional
+  // port with no userinfo (RFC 3986 §3.2.2 and §3.2.3, RFC 9110 §4.2.4), and
+  // behind them nothing, a path with an optional query, or a bare query (RFC
+  // 3986 §3.3 and §3.4).
+  #[test]
+  fn the_split_is_the_one_the_parser_validated() {
+    for &uri in ACCEPTED_ABSOLUTE_URIS {
+      let target = parse_target(uri.as_bytes(), 0).unwrap();
+      assert_eq!(target, Target::Absolute { uri }, "{uri}");
+      let (Some(scheme), Some(authority), Some(rest)) =
+        (target.scheme(), target.authority(), target.path_and_query())
+      else {
+        panic!("{uri}: an absolute-form target the parser accepted did not split");
+      };
+      assert_eq!(
+        uri
+          .strip_prefix(scheme)
+          .and_then(|after| after.strip_prefix("://"))
+          .and_then(|after| after.strip_prefix(authority)),
+        Some(rest),
+        "{uri}"
+      );
+      assert!(
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"),
+        "{uri}"
+      );
+      assert!(is_valid_authority(authority), "{uri}");
+      let valid_rest = match rest.strip_prefix('?') {
+        Some(query) => is_valid_query(query),
+        None => rest.is_empty() || is_valid_path_and_query(rest),
+      };
+      assert!(valid_rest, "{uri}");
+    }
+  }
+
+  // The accessors split and do not validate. A target built by hand whose `uri`
+  // has no `://`, or a `/` before one, is not one the parser would call
+  // absolute-form, and answers `None` from all three; one whose scheme the
+  // parser would refuse is split all the same.
+  #[test]
+  fn a_hand_built_absolute_target_is_split_and_not_validated() {
+    for uri in ["example.com", "a/b://c", ""] {
+      let target = Target::Absolute { uri };
+      assert_eq!(
+        (target.scheme(), target.authority(), target.path_and_query()),
+        (None, None, None),
+        "{uri:?}"
+      );
+    }
+    let ftp = Target::Absolute { uri: "ftp://h/p" };
+    assert_eq!(
+      (ftp.scheme(), ftp.authority(), ftp.path_and_query()),
+      (Some("ftp"), Some("h"), Some("/p"))
+    );
+  }
 
   // RFC 9112 §3 + §3.2.1: `method SP request-target SP HTTP-version CRLF` over
   // an origin-form target.

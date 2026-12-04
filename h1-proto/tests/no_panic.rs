@@ -56,10 +56,12 @@
 //! whether one exists. The `fn`-pointer hazard those three carry travelled with
 //! them and is documented where they now live.
 //!
-//! Three paths are exercised as **smoke tests only** (NOT link-checked), each
+//! Five paths are exercised as **smoke tests only** (NOT link-checked), each
 //! for a reason recorded at its own section: `parse_request_line` and
-//! `encode_request_head` both reach `parse_target`, and `scan_head` and the
-//! `Connection::handle` step both fan out too far to inline into one shim.
+//! `encode_request_head` both reach `parse_target`, the request-target's three
+//! accessors and `target_uri` reach the absolute-form split `parse_target`
+//! shares with them, and `scan_head` and the `Connection::handle` step both fan
+//! out too far to inline into one shim.
 //! Their panic-freedom is held by the crate-wide clippy lint wall
 //! (`unwrap_used` / `indexing_slicing` / `arithmetic_side_effects` / …) plus
 //! the split, smuggling and differential suites; the smokes still *run* them in
@@ -148,7 +150,7 @@ use h1_proto::{
     charge, encode_request_head, find_head_end, head_digest, headroom, overruns, parse_chunk_size,
     parse_request_line, parse_status_line, scan_head, widen,
   },
-  BodyPlan, Error, MAX_HEAD_BYTES, OwnedHead, PayloadFraming, Target,
+  BodyPlan, Error, MAX_HEAD_BYTES, OwnedHead, PayloadFraming, Target, target_uri,
 };
 
 // ── head-terminator scan ──────────────────────────────────────────────────────
@@ -735,6 +737,100 @@ fn parse_request_line_runs_clean() {
   assert!(!parse_request_line_run(black_box(
     b"GET /\xff HTTP/1.1\r\n"
   )));
+}
+
+// ── the request-target's parts and the RFC 9112 §3.3 target URI ───────────────
+//
+// NOTE — not wrapped in `#[no_panic]` either, for the request-line codec's
+// reason: the three `Target` accessors split an absolute-form target with the
+// same `str::split_once` and `str::find` the parser classifies it with, so they
+// keep the `core::str` pattern branches described above, and `target_uri`
+// reaches them through the accessors. The smoke runs every form through both in
+// release, and the recombining `Display` with them.
+
+/// The three accessors and `target_uri` over one target: the parts, and the
+/// target URI recombined.
+fn target_uri_run<'a>(
+  target: &Target<'a>,
+  host: Option<&'a str>,
+  scheme: &'a str,
+) -> ([Option<&'a str>; 3], String) {
+  let parts = [target.scheme(), target.authority(), target.path_and_query()];
+  (parts, target_uri(target, host, scheme).to_string())
+}
+
+#[test]
+fn target_uri_runs_clean() {
+  for (target, host, parts, recombined) in [
+    // Every form, the absolute-form in each shape its split takes: a path and
+    // a query, a bare query, and an upper-case scheme with an IP-literal
+    // authority and nothing behind it.
+    (
+      Target::Origin {
+        path_and_query: "/a?b",
+      },
+      Some("h"),
+      [None, None, Some("/a?b")],
+      "http://h/a?b",
+    ),
+    (
+      Target::Absolute {
+        uri: "http://h:8080/p?q",
+      },
+      Some("ignored"),
+      [Some("http"), Some("h:8080"), Some("/p?q")],
+      "http://h:8080/p?q",
+    ),
+    (
+      Target::Absolute { uri: "http://h?q" },
+      None,
+      [Some("http"), Some("h"), Some("?q")],
+      "http://h?q",
+    ),
+    (
+      Target::Absolute {
+        uri: "HTTPS://[2001:db8::1]",
+      },
+      None,
+      [Some("HTTPS"), Some("[2001:db8::1]"), Some("")],
+      "HTTPS://[2001:db8::1]",
+    ),
+    (
+      Target::Authority { host_port: "h:443" },
+      Some("ignored"),
+      [None, Some("h:443"), None],
+      "http://h:443",
+    ),
+    (
+      Target::Asterisk,
+      Some("h:8080"),
+      [None, None, None],
+      "http://h:8080",
+    ),
+    // No `Host` and an empty one, each the empty authority, and an `Absolute`
+    // built by hand with no `://` to split at.
+    (Target::Asterisk, None, [None, None, None], "http://"),
+    (
+      Target::Origin {
+        path_and_query: "/",
+      },
+      Some(""),
+      [None, None, Some("/")],
+      "http:///",
+    ),
+    (
+      Target::Absolute { uri: "example.com" },
+      Some("ignored"),
+      [None, None, None],
+      "http://",
+    ),
+  ] {
+    assert_eq!(
+      target_uri_run(black_box(&target), black_box(host), black_box("http")),
+      (parts, String::from(recombined)),
+      "{target:?}"
+    );
+  }
 }
 
 // ── request-head encoder ──────────────────────────────────────────────────────

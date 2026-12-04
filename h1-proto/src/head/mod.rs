@@ -30,6 +30,7 @@ pub(crate) mod encode;
 pub(crate) mod request_line;
 pub(crate) mod scan;
 pub(crate) mod status_line;
+mod target;
 mod version;
 mod view;
 
@@ -37,6 +38,7 @@ pub use encode::Headers;
 pub use request_line::{RequestLine, Target};
 pub use scan::{MAX_HEAD_BYTES, MAX_HEADERS};
 pub use status_line::StatusLine;
+pub use target::{TargetUri, target_uri};
 pub use version::Version;
 pub use view::{FieldsIter, HeadView};
 cfg_heap! {

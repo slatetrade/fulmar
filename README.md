@@ -47,9 +47,9 @@ development; the public API may still change before 1.0.
 | Crate | Role |
 |-------|------|
 | [`fulmar`](fulmar) | umbrella facade re-exporting the protocol cores (`proto::*`), tracing shim (`trace`), and opt-in async drivers (`h1`, `h2`, `h3`, `reactor`, `compio`) |
-| [`http-semantics`](http-semantics) | version-independent HTTP semantics — RFC 9110 field grammar, media types, negotiation, `HTTP-date`, `Retry-After`, validators, conditional & range requests, an incremental RFC 2046 multipart framer, auth, status codes (`no_std`, no-alloc capable, panic-free) |
+| [`http-semantics`](http-semantics) | version-independent HTTP semantics — RFC 9110 field grammar, media types, negotiation, `HTTP-date`, `Retry-After`, safe & idempotent methods, validators, conditional & range requests, an incremental RFC 2046 multipart framer, auth, status codes (`no_std`, no-alloc capable, panic-free) |
 | [`formdata-proto`](formdata-proto) | Sans-I/O `multipart/form-data` reader — RFC 7578 over `http-semantics`'s incremental RFC 2046 framer: an event stream of parts and their bytes under caller-set limits, with a contiguous and a discontiguous feed (`no_std`, no-alloc capable, panic-free) |
-| [`h1-proto`](h1-proto) | Sans-I/O HTTP/1.1 connection state machine — RFC 9110 / RFC 9112 request/response and `Tunnel` upgrades (`no_std`, no-alloc capable, panic-free) |
+| [`h1-proto`](h1-proto) | Sans-I/O HTTP/1.1 connection state machine — RFC 9110 / RFC 9112 request/response, request-target parts and the §3.3 target URI, and `Tunnel` upgrades (`no_std`, no-alloc capable, panic-free) |
 | [`h2-proto`](h2-proto) | Sans-I/O HTTP/2 protocol core — RFC 9113 / RFC 7541 / RFC 8441 (`no_std`, no-alloc capable, panic-free; *scaffold*) |
 | [`h3-proto`](h3-proto) | Sans-I/O HTTP/3 Extended-CONNECT tunnel & request/response core — RFC 9114 / RFC 9204 / RFC 9220 (`no_std`, no-alloc capable, panic-free) |
 | [`websocket-proto`](websocket-proto) | Sans-I/O WebSocket protocol state machines — RFC 6455 client & server, RFC 7692 permessage-deflate, RFC 8441 / RFC 9220 negotiation (`no_std`, no-alloc capable, panic-free) |
@@ -63,14 +63,15 @@ development; the public API may still change before 1.0.
 ## Features
 
 - **Shared HTTP semantics (`http-semantics`)**: RFC 9110 field grammar, media types and `Accept`
-  weight selection, `HTTP-date`, `Retry-After`, ETags and validators, conditional and range
-  requests, authentication challenges/credentials, and status vocabulary — implemented once and
-  inherited by every wire protocol.
+  weight selection, `HTTP-date`, `Retry-After`, RFC 9110 §9.2's safe and idempotent method
+  properties, ETags and validators, conditional and range requests, authentication
+  challenges/credentials, and status vocabulary — implemented once and inherited by every wire
+  protocol.
 - **Complete Sans-I/O protocol cores**: `h1-proto` (full HTTP/1.1 connection FSM with atomic
-  upgrade handover), `websocket-proto` (RFC 6455 framing and close handshake, RFC 7692
-  permessage-deflate, lending-iterator in-place unmasking, bounded `Connection` slab sizing), and
-  `h3-proto` (QUIC varints, static-table QPACK, Extended-CONNECT tunnel and request/response
-  streams).
+  upgrade handover, the request-target's parts and RFC 9112 §3.3's target URI), `websocket-proto`
+  (RFC 6455 framing and close handshake, RFC 7692 permessage-deflate, lending-iterator in-place
+  unmasking, bounded `Connection` slab sizing), and `h3-proto` (QUIC varints, static-table QPACK,
+  Extended-CONNECT tunnel and request/response streams).
 - **A `multipart/form-data` reader (`formdata-proto`)**: RFC 7578 over the incremental RFC 2046
   framer in `http-semantics`. Each part's `name`, `filename` and `Content-Type` are read, with a
   raw and a decoded view of names and filenames, under caller-set limits on parts, head bytes and
