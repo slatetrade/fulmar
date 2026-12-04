@@ -457,7 +457,11 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   /// Sends a whole text message compressed with permessage-deflate.
   ///
   /// Fails with [`EncodeError::CompressionUnavailable`] when deflate was not
-  /// negotiated (RFC-legal fallback: send plain).
+  /// negotiated (RFC-legal fallback: send plain). It is also returned if the
+  /// compressor fails, which happens only when the buffer for its output
+  /// cannot grow. Nothing was sent and the compressor was dropped, so the
+  /// next compressed message starts a fresh one with no history; this one may
+  /// be sent plain.
   ///
   /// [`EncodeError::CompressionUnavailable`]: websocket_proto::connection::EncodeError::CompressionUnavailable
   #[cfg(feature = "deflate")]

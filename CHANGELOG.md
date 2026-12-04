@@ -1,5 +1,38 @@
 # UNRELEASED
 
+## `websocket-proto` — permessage-deflate completes every message
+
+A compressed message could go out short of its sync flush, and the peer got a
+truncated or corrupt message. The inflater and the size bound had matching
+faults, and the DEFLATE buffers grew by a guess. Each is closed here.
+
+### Fixed
+
+- **The sync flush.** miniz_oxide drains a pending output window and returns
+  before the Sync flush when a mid-way block does not fit, so up to 257 bytes
+  of the message stayed in the compressor. This was the weekly Autobahn failure
+  since 2026-08-30: cases 12.2.9, 12.2.14, 12.5.10 and 12.5.15 to 12.5.18, on
+  both roles. Each message is now one `compress_to_output` call with a Sync
+  flush. Autobahn now reports 0 FAILED out of 1034 cases.
+- **The inflater.** It drained a run only until a partial output window, so
+  output could stay owed to the next run, and a final block across the 32 KiB
+  ring end gave a spurious 1007. It now drains every run fully.
+- **The size bound.** `worst_case_len` counted stored blocks of 65535 bytes,
+  but miniz cuts them at 31 KiB plus one byte. From about 760 KB the bound was
+  too small for the send path's preflight.
+
+### Changed
+
+- **The DEFLATE buffers grow fallibly.** An allocation failure closes with 1009
+  on receive, and returns `EncodeError::CompressionUnavailable` on send. A
+  failed compression drops its compressor, and the next compressed message
+  starts a fresh one with no history.
+
+### What this still does not say
+
+RFC 7692 §7.2.3.4's own example payload still gets a 1007. It is tracked as
+slatetrade/fulmar#18 F2.
+
 ## `websocket-proto` — client embedding seams: an owned pending handshake, every head handed over, role access, an owning `SliceAssembler`
 
 A client that embeds this crate keeps a connection, its handshake in flight and

@@ -211,7 +211,9 @@ pub(crate) mod inflate {
   /// before inflating (the deflate sync-flush boundary the sender removed).
   const SYNC_TAIL: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
 
-  /// Output is drained from the inflater in fixed stack-sized steps.
+  /// The size of the fixed window each `inflate` call writes into. What a
+  /// call wrote is then appended to the run's output buffer, and nothing
+  /// more.
   const INFLATE_CHUNK: usize = 4 * 1024;
 
   /// Why an inflate run could not complete. Both map to a close code at the
@@ -219,18 +221,24 @@ pub(crate) mod inflate {
   pub(crate) enum InflateFail {
     /// The DEFLATE stream is malformed (RFC: fail the connection, 1007).
     Corrupt,
-    /// The inflated message exceeded `max_message_size` (1009).
+    /// The inflated message exceeded `max_message_size`, or the output
+    /// buffer could not grow to hold it (1009).
     TooLarge,
   }
 
-  /// A lazily-created inbound decompressor plus its scratch output buffer.
-  /// Boxed inside `RecvState` so the large dictionary never inflates the
-  /// connection's inline size.
+  /// A lazily-created inbound decompressor plus its output buffer and the
+  /// fixed window each call writes into. Boxed inside `RecvState` so the
+  /// large dictionary never inflates the connection's inline size.
   pub(crate) struct InflateBox {
     state: Box<InflateState>,
     /// Inflated output of the CURRENT frame run; reborrowed by the yielded
-    /// chunk event and overwritten on the next run.
+    /// chunk event and overwritten on the next run. It grows only by what a
+    /// call produced, and fallibly.
     buf: Vec<u8>,
+    /// The window each `inflate` call writes into. A fixed field rather than
+    /// a slice of `buf` grown in advance: a call that produces nothing (the
+    /// closing call of every run) must not grow `buf` to find that out.
+    scratch: [u8; INFLATE_CHUNK],
     /// Inflated bytes accumulated for the in-progress message (reset when a
     /// message completes), checked against `max_message_size`.
     inflated_total: u64,
@@ -265,6 +273,7 @@ pub(crate) mod inflate {
       Box::new(Self {
         state: InflateState::new_boxed(DataFormat::Raw),
         buf: Vec::new(),
+        scratch: [0; INFLATE_CHUNK],
         inflated_total: 0,
         ended: false,
         #[cfg(all(test, feature = "std"))]
@@ -338,22 +347,35 @@ pub(crate) mod inflate {
     }
 
     /// Drives the streaming inflater over `input`, appending decompressed
-    /// output to `buf` until the input is consumed and no further output is
-    /// produced. `MZFlush::None` keeps the stream open across calls/messages.
+    /// output to `buf`, until a call makes no progress with the input
+    /// consumed: a run yields all the output its input determines.
+    /// `MZFlush::None` keeps the stream open across calls/messages.
+    ///
+    /// A partial window does not mark that point. miniz_oxide inflates into a
+    /// 32 KiB ring and returns at the ring's end with its input consumed and
+    /// output still owed, which the next call writes, input or not. So the
+    /// loop goes on while a call writes or consumes anything, and stops at
+    /// the first call that does neither, or that returns `Err(MZError::Buf)`
+    /// because the stream needs input this run does not have. It ends: every
+    /// call it continues past consumed some of a finite input or wrote some of
+    /// the finite output that input determines, and `max` caps that output
+    /// besides.
+    ///
+    /// Each call writes into the fixed `scratch` window. Only afterwards is
+    /// what it wrote appended to `buf`: once that output has been checked
+    /// against `max`, and after room for it has been reserved fallibly. A
+    /// refused reservation is `TooLarge`, never a panic.
     fn feed(&mut self, input: &[u8], max: u64) -> Result<(), InflateFail> {
       let mut cursor = input;
       loop {
-        let base = self.buf.len();
-        self.buf.resize(base.saturating_add(INFLATE_CHUNK), 0);
-        let Some(window) = self.buf.get_mut(base..) else {
-          return Err(InflateFail::Corrupt);
-        };
-        let result = inflate(&mut self.state, cursor, window, MZFlush::None);
+        let result = inflate(&mut self.state, cursor, &mut self.scratch, MZFlush::None);
         let written = result.bytes_written;
         let consumed = result.bytes_consumed;
-        // Trim the resized region back to what was actually produced.
-        self.buf.truncate(base.saturating_add(written));
 
+        // Accounted BEFORE the status is read: a call that returns
+        // `Err(MZError::Buf)` can carry the last bytes owed, and the decoder
+        // does not hand them over a second time. And checked against `max`
+        // BEFORE anything is appended, so an over-cap call grows nothing.
         self.inflated_total = self
           .inflated_total
           .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
@@ -366,8 +388,16 @@ pub(crate) mod inflate {
         if self.inflated_total > max {
           return Err(InflateFail::TooLarge);
         }
+        let Some(produced) = self.scratch.get(..written) else {
+          return Err(InflateFail::Corrupt);
+        };
+        if self.buf.try_reserve(produced.len()).is_err() {
+          return Err(InflateFail::TooLarge);
+        }
+        self.buf.extend_from_slice(produced);
 
         cursor = cursor.get(consumed..).unwrap_or(&[]);
+        let progressed = written > 0 || consumed > 0;
 
         match result.status {
           // Stream finished (a peer sent a final block). Anything still in
@@ -381,20 +411,22 @@ pub(crate) mod inflate {
             self.ended = true;
             return Ok(());
           }
+          // The call moved the stream on, so the next one may too: the ring
+          // can stop a call with output still owed.
+          Ok(_) if progressed => {}
+          // No progress. With the input drained, everything it determines is
+          // out (the open-stream steady state between messages). With input
+          // left, the decoder is refusing bytes of a stream that has not
+          // ended: malformed, and not to be dropped.
           Ok(_) => {
-            // Done with this input once it is drained and the last step made
-            // no progress (the open-stream steady state between messages).
-            if cursor.is_empty() && written == 0 && consumed == 0 {
+            if cursor.is_empty() {
               return Ok(());
             }
-            // All input consumed and the inflater did not fill the whole
-            // window — nothing is buffered waiting to come out.
-            if cursor.is_empty() && written < INFLATE_CHUNK {
-              return Ok(());
-            }
+            return Err(InflateFail::Corrupt);
           }
-          // No progress possible. With the stream still open this just means
-          // "need more input"; that is fine once our input is drained.
+          // The stream needs input this run does not have. That is fine once
+          // our input is drained; this call's output, if any, is accounted
+          // above.
           Err(MZError::Buf) => {
             if cursor.is_empty() {
               return Ok(());
@@ -2726,6 +2758,17 @@ mod tests {
         got,
         [Ev::Start(MessageKind::Binary, true), Ev::Bin(data), Ev::End]
       );
+
+      // Regression: the output buffer grows only by what the inflater
+      // produced. A buffer sized ahead of each call by an inflate window
+      // (`INFLATE_CHUNK`, 4 KiB) would hold at least a window after any run,
+      // since the run's closing call, which produces nothing, would grow it
+      // first and find that out afterwards.
+      let capacity = conn.inflate_buf_capacity();
+      assert!(
+        (200..4 * 1024).contains(&capacity),
+        "{capacity} bytes of capacity for 200 inflated"
+      );
     }
 
     #[test]
@@ -3143,6 +3186,214 @@ mod tests {
         &frame(Opcode::Binary, true, true, &payload),
       ));
       assert_eq!(got, [Ev::Start(MessageKind::Binary, true), Ev::End]);
+    }
+
+    /// Inflated output that leaves miniz's 32 KiB inflate ring 8 bytes short
+    /// of its end. The streaming inflater decodes into that ring and returns
+    /// when it reaches the end, so the next message's output wraps after 8
+    /// bytes.
+    const RING_FILL: u16 = 32_760;
+
+    /// A compressed message that inflates to `RING_FILL` bytes of `b'B'`, as a
+    /// peer's sync flush leaves it on the wire: one stored block, then the
+    /// empty stored block the flush appends, whose `00 00 FF FF` the sender
+    /// strips (RFC 7692 §7.2.1). The next message starts on a byte boundary
+    /// with nothing pending.
+    fn ring_filler() -> Vec<u8> {
+      // BFINAL = 0 and BTYPE = 00 (stored) in the low 3 bits, then padding.
+      let mut payload: Vec<u8> = vec![0x00];
+      payload.extend_from_slice(&RING_FILL.to_le_bytes());
+      payload.extend_from_slice(&(!RING_FILL).to_le_bytes());
+      payload.resize(payload.len() + usize::from(RING_FILL), b'B');
+      // The flush's empty stored block: its 3 header bits and the padding.
+      payload.push(0x00);
+      payload
+    }
+
+    /// One fixed-Huffman block (RFC 1951 §3.2.6) of exactly 32 bits that
+    /// inflates to 20 × `b'A'`: the literal, then a match of length 19 at
+    /// distance 1. In stream order, each byte filled from its low bit, with
+    /// Huffman codes high bit first and the other fields low bit first:
+    ///
+    /// ```text
+    /// bit  0      BFINAL        the argument
+    /// bits 1-2    BTYPE         01, fixed Huffman
+    /// bits 3-10   literal 65    0111 0001
+    /// bits 11-17  length 269    000 1101 (lengths 19 to 22)
+    /// bits 18-19  extra bits    00, so length 19
+    /// bits 20-24  distance 0    0 0000 (distance 1)
+    /// bits 25-31  256           000 0000 (end of block)
+    /// ```
+    ///
+    /// So the bytes are `0x72 | bfinal`, `0xC4`, `0x02` and `0x00`. After
+    /// `ring_filler`, the literal and the first 7 bytes of the match reach the
+    /// ring's end. The call that reads the block returns there with the other
+    /// 12 bytes owed and only the 7 end-of-block bits unread, which is less
+    /// than a byte, so it counts all 4 input bytes as consumed.
+    fn block_of_twenty_a(bfinal: bool) -> [u8; 4] {
+      [0x72 | u8::from(bfinal), 0xC4, 0x02, 0x00]
+    }
+
+    /// An independent miniz inflater in the state the connection's is in after
+    /// `ring_filler`: all of it inflated, the sync tail consumed, nothing
+    /// owed, and the next output byte at ring offset `RING_FILL`.
+    fn reference_after_ring_filler() -> Box<miniz_oxide::inflate::stream::InflateState> {
+      use miniz_oxide::{
+        DataFormat, MZFlush, MZStatus,
+        inflate::stream::{InflateState, inflate},
+      };
+
+      let mut reference = InflateState::new_boxed(DataFormat::Raw);
+      let mut input = ring_filler();
+      input.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+      let mut out = vec![0u8; usize::from(RING_FILL)];
+      let result = inflate(&mut reference, &input, &mut out, MZFlush::None);
+      assert_eq!(
+        (result.status, result.bytes_consumed, result.bytes_written),
+        (Ok(MZStatus::Ok), input.len(), usize::from(RING_FILL)),
+        "the reference inflates the filler whole"
+      );
+      reference
+    }
+
+    /// Regression: a message whose final block (BFINAL = 1) crosses the end of
+    /// the inflate ring decodes whole, and is not failed with 1007.
+    ///
+    /// miniz inflates into a 32 KiB ring and returns when it reaches the end.
+    /// After `ring_filler`, the block's 19-byte match reaches it 7 bytes in, so
+    /// the call that consumes the block's last byte writes 8 bytes and returns
+    /// `Ok` with 12 still owed. Treating that partial window as all the output
+    /// the input determines (`feed` returning once the cursor is empty and a
+    /// call wrote less than `INFLATE_CHUNK`) reds this test: `run` then feeds
+    /// the sync tail, the decoder writes the 12 bytes and ends the stream
+    /// without consuming the tail, and the unconsumed tail fails the
+    /// connection with 1007.
+    ///
+    /// The connection does not expose its inner calls, so the premise is
+    /// asserted on an independent miniz inflater fed the same input; the
+    /// outcome goes through `Connection::handle`.
+    #[test]
+    fn a_final_block_across_the_ring_end_is_not_a_1007() {
+      use miniz_oxide::{
+        MZFlush, MZStatus,
+        inflate::{TINFLStatus, stream::inflate},
+      };
+
+      let mut conn = deflate_server(default_params());
+      let got = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &ring_filler()),
+      ));
+      assert_eq!(
+        got,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(vec![b'B'; usize::from(RING_FILL)]),
+          Ev::End
+        ]
+      );
+
+      let block = block_of_twenty_a(true);
+      let mut reference = reference_after_ring_filler();
+      // The window the inflater steps through, `INFLATE_CHUNK`.
+      let mut window = [0u8; 4 * 1024];
+      let first = inflate(&mut reference, &block, &mut window, MZFlush::None);
+      assert_eq!(
+        (first.status, first.bytes_consumed, first.bytes_written),
+        (Ok(MZStatus::Ok), block.len(), 8),
+        "premise: the first call stops at the ring's end with its input consumed"
+      );
+      assert_eq!(
+        reference.last_status(),
+        TINFLStatus::HasMoreOutput,
+        "premise: with output still owed"
+      );
+
+      let got = drain(&mut conn, &frame(Opcode::Binary, true, true, &block));
+      assert_eq!(
+        got,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(vec![b'A'; 20]),
+          Ev::End
+        ],
+        "the whole message, and no 1007"
+      );
+    }
+
+    /// Regression: a run that ends where the inflate ring wraps yields all the
+    /// output its input determines, in that run.
+    ///
+    /// The symbols of `a_final_block_across_the_ring_end_is_not_a_1007` with
+    /// BFINAL = 0, closed by a sync flush, and sent as a 4-byte non-final frame
+    /// and then a 1-byte final frame that holds the flush's empty stored block
+    /// header. Run 1's first call writes 8 bytes with 12 owed; a second call,
+    /// with no input, writes the 12 and returns `Err(MZError::Buf)`, because
+    /// the block has ended and no input is left for the next block header.
+    /// Two rules red this test: `feed` returning after the first call because
+    /// the cursor is empty and the call wrote less than `INFLATE_CHUNK`, which
+    /// moves the 12 bytes into run 2; and dropping the output of a call that
+    /// returned `Err(MZError::Buf)`, which loses them.
+    #[test]
+    fn a_run_ending_at_the_ring_end_yields_all_its_output() {
+      use miniz_oxide::{MZError, MZFlush, MZStatus, inflate::stream::inflate};
+
+      let mut conn = deflate_server(default_params());
+      let got = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &ring_filler()),
+      ));
+      assert_eq!(
+        got,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(vec![b'B'; usize::from(RING_FILL)]),
+          Ev::End
+        ]
+      );
+
+      let block = block_of_twenty_a(false);
+      let mut reference = reference_after_ring_filler();
+      // The window the inflater steps through, `INFLATE_CHUNK`.
+      let mut window = [0u8; 4 * 1024];
+      let first = inflate(&mut reference, &block, &mut window, MZFlush::None);
+      assert_eq!(
+        (first.status, first.bytes_consumed, first.bytes_written),
+        (Ok(MZStatus::Ok), block.len(), 8),
+        "premise: the first call stops at the ring's end with its input consumed"
+      );
+      let second = inflate(&mut reference, &[], &mut window, MZFlush::None);
+      assert_eq!(
+        (second.status, second.bytes_consumed, second.bytes_written),
+        (Err(MZError::Buf), 0, 12),
+        "premise: the call that finds no input left still carries the 12 owed bytes"
+      );
+
+      let run1 = drain(&mut conn, &frame(Opcode::Binary, false, true, &block));
+      assert_eq!(
+        run1,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(vec![b'A'; 20])
+        ],
+        "run 1 yields all 20 bytes its input determines"
+      );
+      // The flush's empty stored block: BFINAL = 0, BTYPE = 00, then padding.
+      let run2 = drain(
+        &mut conn,
+        &frame(Opcode::Continuation, true, false, &[0x00]),
+      );
+      let mut message = run1;
+      message.extend(run2);
+      assert_eq!(
+        fold(message),
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(vec![b'A'; 20]),
+          Ev::End
+        ],
+        "the message is 20 × b'A'"
+      );
     }
   }
 }

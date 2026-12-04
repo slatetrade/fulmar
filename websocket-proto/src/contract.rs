@@ -53,7 +53,7 @@
 //! | `EncodeError::InvalidCloseCode` | no | a caller echoing a close code it received |
 //! | `EncodeError::InvalidUtf8` | no | a caller forwarding peer bytes into a text frame |
 //! | `EncodeError::BufferTooSmall` | no | a sizing decision, not a bug |
-//! | `EncodeError::CompressionUnavailable` (`deflate`) | no | whether permessage-deflate was negotiated is settled by BOTH peers at the handshake, so the refusal is keyed on peer-decided state |
+//! | `EncodeError::CompressionUnavailable` (`deflate`) | no | whether permessage-deflate was negotiated is settled by BOTH peers at the handshake, so the refusal is keyed on peer-decided state. It is also returned when the compressor's output buffer cannot grow: the compressor is then dropped and the next compressed message starts fresh |
 //! | the three `ClockWentBackwards` | **yes** | routed through this wall already |
 //!
 //! That split is enforced by WHICH ERRORS REACH

@@ -159,10 +159,24 @@ fn echo_loop(
   let mut asm = MessageAssembler::new(MAX_MESSAGE);
   let mut read_buf = [0u8; 64 * 1024];
   let mut out = vec![0u8; 1024];
+  // Whether the message being assembled arrived compressed. It belongs to the
+  // MESSAGE, not to one read: a message whose frames span two reads completes
+  // in a `step` that never saw its `MessageStart`, and a flag local to `step`
+  // would echo it plain, so the compressor would never run on it.
+  let mut compressed_in = false;
 
   // Consume any frame bytes that arrived glued to the handshake first (rare:
   // Autobahn waits for the 101 before sending frames).
-  if !leftover.is_empty() && !step(conn, &mut asm, leftover, stream, &mut out)? {
+  if !leftover.is_empty()
+    && !step(
+      conn,
+      &mut asm,
+      &mut compressed_in,
+      leftover,
+      stream,
+      &mut out,
+    )?
+  {
     return Ok(());
   }
 
@@ -171,7 +185,14 @@ fn echo_loop(
     if n == 0 {
       return Ok(()); // peer closed the socket
     }
-    if !step(conn, &mut asm, read_buf[..n].to_vec(), stream, &mut out)? {
+    if !step(
+      conn,
+      &mut asm,
+      &mut compressed_in,
+      read_buf[..n].to_vec(),
+      stream,
+      &mut out,
+    )? {
       return Ok(());
     }
   }
@@ -179,9 +200,12 @@ fn echo_loop(
 
 /// Feeds one chunk of inbound bytes, echoes any completed messages, and drains
 /// protocol-generated frames. Returns `false` once the connection is terminal.
+/// `compressed_in` is the in-progress message's flag, carried across calls by
+/// `echo_loop`: set at its `MessageStart`, read and cleared when it completes.
 fn step(
   conn: &mut Connection<StdInstant, Server>,
   asm: &mut MessageAssembler,
+  compressed_in: &mut bool,
   mut bytes: Vec<u8>,
   stream: &mut TcpStream,
   out: &mut Vec<u8>,
@@ -189,7 +213,6 @@ fn step(
   // Collect echoes as (message, was_compressed) so we can re-borrow the
   // connection mutably to encode after the events cursor is dropped.
   let mut echoes: Vec<(Message, bool)> = Vec::new();
-  let mut compressed_in = false;
 
   {
     let mut events = match conn.handle(StdInstant::now(), &mut bytes) {
@@ -198,10 +221,10 @@ fn step(
     };
     while let Some(ev) = events.next() {
       if let Event::MessageStart(s) = &ev {
-        compressed_in = s.compressed();
+        *compressed_in = s.compressed();
       }
       if let Some(msg) = asm.push(&ev).expect("assemble") {
-        echoes.push((msg, compressed_in));
+        echoes.push((msg, std::mem::take(compressed_in)));
       }
     }
   }

@@ -58,9 +58,16 @@ pub enum EncodeError {
   /// or the outbound window-bits negotiated below 15 (miniz_oxide cannot bound
   /// its 32 KiB compression window to fewer bits — RFC-legal to send plain
   /// instead).
+  ///
+  /// Also returned if the compressor fails, which happens only when the buffer
+  /// for its output cannot grow. Nothing was sent and the compressor was
+  /// dropped, so the next compressed message starts a fresh one with no
+  /// history; this one may be sent plain.
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
-  #[error("permessage-deflate not negotiated or outbound window bits < 15")]
+  #[error(
+    "permessage-deflate unavailable: not negotiated, window bits < 15, or compressor failure"
+  )]
   CompressionUnavailable,
 }
 
@@ -775,8 +782,9 @@ where
 #[cfg(feature = "deflate")]
 pub(crate) mod compress {
 
+  use super::EncodeError;
   use miniz_oxide::deflate::core::{
-    CompressorOxide, TDEFLFlush, compress, create_comp_flags_from_zip_params,
+    CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output, create_comp_flags_from_zip_params,
   };
   use std::{boxed::Box, vec::Vec};
 
@@ -784,15 +792,28 @@ pub(crate) mod compress {
   /// appends; these are stripped before putting the compressed bytes on the wire.
   const SYNC_TAIL: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
 
-  /// A safe upper bound on the sync-flushed DEFLATE output for `len` input
-  /// bytes. DEFLATE's worst case is stored (uncompressed) blocks: 5 bytes of
-  /// header per 65 535-byte block, plus a handful of bytes for the final
-  /// bit-alignment and the (stripped) sync-flush boundary. The generous
-  /// per-message slack keeps this bound safe across miniz_oxide's block
-  /// placement choices; the regression tests pin it against incompressible
-  /// (uniformly random) payloads.
+  /// The input bytes after which miniz_oxide cuts a literal-dense block: its
+  /// compressor ends a block once `total_bytes > 31 * 1024`. Incompressible
+  /// input is therefore emitted as stored blocks of 31 745 bytes, well short
+  /// of DEFLATE's 65 535-byte maximum.
+  const MINIZ_BLOCK_CUT: usize = 31 * 1024;
+
+  /// An upper bound on the sync-flushed DEFLATE output for `len` input bytes,
+  /// once the trailing `00 00 FF FF` is stripped. DEFLATE's worst case is
+  /// stored (uncompressed) blocks: 5 bytes of header for every
+  /// `MINIZ_BLOCK_CUT` input bytes and one more block for the remainder, plus
+  /// 64 bytes of slack for the final bit alignment and the sync flush's own
+  /// empty block. Dividing by 31 744 where a block holds 31 745 can only
+  /// over-count, which is the safe side.
+  ///
+  /// The bound assumes no material Huffman expansion. Only a literal-dense
+  /// block is cut at `MINIZ_BLOCK_CUT`; a block with matches can run past the
+  /// 32 KiB window, and miniz_oxide has no stored fallback for a block whose
+  /// input has left the window, so its Huffman-coded size is what goes out.
+  /// `worst_case_len_bounds_actual_output` pins the bound empirically against
+  /// incompressible input up to 1 MiB.
   pub(crate) const fn worst_case_len(len: usize) -> usize {
-    let blocks = len.div_euclid(65_535).saturating_add(1);
+    let blocks = len.div_euclid(MINIZ_BLOCK_CUT).saturating_add(1);
     len
       .saturating_add(blocks.saturating_mul(5))
       .saturating_add(64)
@@ -823,65 +844,60 @@ pub(crate) mod compress {
       self.inner.reset();
     }
 
-    /// One output window appended to `buf` per `compress` call. miniz_oxide
-    /// buffers compressed output internally and only emits as much as fits in
-    /// the supplied window, so each call drains at most this many bytes —
-    /// `compress_message` loops until the compressor reports it is fully
-    /// drained.
-    const WINDOW: usize = 8 * 1024;
-
-    /// Compress `data` with a DEFLATE sync-flush, strip the trailing
-    /// `00 00 FF FF` boundary, and return a slice into the internal scratch
-    /// buffer. The slice is valid until the next call to `compress_message`.
-    pub(crate) fn compress_message(&mut self, data: &[u8]) -> &[u8] {
+    /// Compresses `data` as one message with a DEFLATE sync flush, strips the
+    /// trailing `00 00 FF FF` boundary (RFC 7692 §7.2.1), and returns a slice
+    /// into the internal scratch buffer, valid until the next call.
+    ///
+    /// The message is ONE `compress_to_output` call. With an output callback,
+    /// miniz_oxide hands each block to the callback whole, so no call returns
+    /// with a block half delivered: it compresses all of the input and the
+    /// lookahead under `Sync`, then performs the flush. A loop of `compress`
+    /// calls into a fixed window has to infer from a partial window that the
+    /// flush is done, and a block cut inside the flush defeats that inference.
+    /// `compress` is never called on this compressor: a call into a buffer
+    /// that left output pending would turn every later callback call into a
+    /// drain that only a buffer can receive. `reset` clears that state.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::CompressionUnavailable`] when miniz_oxide reports
+    /// anything but success over the whole input. The callback refuses a block
+    /// only when the scratch buffer cannot grow to hold it, and miniz_oxide
+    /// then reports `PutBufFailed`. The compressor is left mid-stream, and the
+    /// caller must DROP it rather than use or reset it: a reset rebuilds the
+    /// compressor's code buffer, which on wasm32 is a 64 KiB allocation that
+    /// cannot fail softly, at the moment the heap has just refused one. A
+    /// fresh compressor in its place references nothing, so a peer that keeps
+    /// its window still decodes the next message.
+    pub(crate) fn compress_message(&mut self, data: &[u8]) -> Result<&[u8], EncodeError> {
       self.buf.clear();
-
-      // Phase 1 — feed all input (no flush). Loop until every input byte is
-      // consumed AND a call leaves the output window non-full: a full window
-      // means the compressor still has buffered output to hand us, so we must
-      // call again even after all input is consumed.
-      let mut cursor = data;
-      loop {
-        let (consumed, written) = self.drive(cursor, TDEFLFlush::None);
-        cursor = cursor.get(consumed..).unwrap_or(&[]);
-        if cursor.is_empty() && written < Self::WINDOW {
-          break;
-        }
+      // The callback appends to the scratch buffer while the compressor is
+      // borrowed mutably: two disjoint fields of `self`. It reserves room for
+      // each block fallibly before appending it, and refuses the block rather
+      // than panic when the buffer cannot grow.
+      let buf = &mut self.buf;
+      let (status, consumed) =
+        compress_to_output(&mut self.inner, data, TDEFLFlush::Sync, |block| {
+          if buf.try_reserve(block.len()).is_err() {
+            return false;
+          }
+          buf.extend_from_slice(block);
+          true
+        });
+      if status != TDEFLStatus::Okay || consumed != data.len() {
+        // Nothing is repaired here: anything that allocates could fail the
+        // same way. The caller drops this compressor.
+        return Err(EncodeError::CompressionUnavailable);
       }
 
-      // Phase 2 — sync-flush. Keep flushing until a call yields a partial (or
-      // empty) window: that signals the flush is fully drained. Leaving any
-      // buffered flush output behind would both truncate this frame and poison
-      // the next message's stream (context takeover reuses the compressor).
-      loop {
-        let (_consumed, written) = self.drive(&[], TDEFLFlush::Sync);
-        if written < Self::WINDOW {
-          break;
-        }
-      }
-
-      // Strip the sync-flush boundary (RFC 7692 §7.2.1).
+      // Strip the sync-flush boundary (RFC 7692 §7.2.1), which a performed
+      // sync flush always leaves last.
       if self.buf.ends_with(&SYNC_TAIL) {
-        let new_len = self.buf.len().saturating_sub(4);
+        let new_len = self.buf.len().saturating_sub(SYNC_TAIL.len());
         self.buf.truncate(new_len);
       }
 
-      &self.buf
-    }
-
-    /// One `compress` call into a freshly-appended `WINDOW`-sized region of
-    /// `buf`, truncated to the bytes actually written. Returns
-    /// `(input_consumed, output_written)`.
-    fn drive(&mut self, input: &[u8], flush: TDEFLFlush) -> (usize, usize) {
-      let base = self.buf.len();
-      self.buf.resize(base.saturating_add(Self::WINDOW), 0);
-      let Some(window) = self.buf.get_mut(base..) else {
-        self.buf.truncate(base);
-        return (input.len(), 0);
-      };
-      let (_status, consumed, written) = compress(&mut self.inner, input, window, flush);
-      self.buf.truncate(base.saturating_add(written));
-      (consumed, written)
+      Ok(self.buf.as_slice())
     }
   }
 
@@ -905,7 +921,10 @@ where
   /// window bits to be 15 (the `miniz_oxide` compressor always uses a 32 KiB
   /// window; emitting a smaller-window stream requires clamp support that
   /// miniz_oxide does not provide — RFC-legal to send plain in that case).
-  /// Returns [`EncodeError::CompressionUnavailable`] otherwise.
+  /// Returns [`EncodeError::CompressionUnavailable`] otherwise, and also if
+  /// the compressor fails because the buffer for its output cannot grow: the
+  /// compressor is then dropped and the next compressed message starts a fresh
+  /// one with no history.
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub fn encode_text_compressed(
@@ -967,11 +986,15 @@ where
 
     // TRANSACTIONALITY: every fallible check must precede the compressor
     // mutation. Under context takeover the compressor's sliding window is
-    // shared peer-visible state — once `compress_message` runs, the message
-    // is committed to that history, and a retry after a late failure would
-    // compress against bytes the peer's inflater never received. So the
+    // shared peer-visible state — once `compress_message` succeeds, the
+    // message is committed to that history, and a retry after a late failure
+    // would compress against bytes the peer's inflater never received. So the
     // output buffer is preflighted against the worst-case encoded size; the
-    // actual frame is then guaranteed to fit and `write_frame` cannot fail.
+    // actual frame then fits (on the assumption `worst_case_len` states) and
+    // `write_frame` cannot fail. `compress_message`'s own failure (its output
+    // buffer could not grow) commits nothing either: the compressor is
+    // dropped, and the next compressed message starts a fresh one, whose
+    // stream references no history the peer could lack.
     let needed_worst =
       crate::constants::MAX_FRAME_HEADER.saturating_add(compress::worst_case_len(payload.len()));
     if out.len() < needed_worst {
@@ -1003,10 +1026,17 @@ where
     if no_takeover && had_compressor {
       compressor.reset();
     }
-    let compressed = compressor.compress_message(payload);
+    // A failed compression returns here, and the `?` DROPS the compressor
+    // instead of restoring it: the failure means an allocation was just
+    // refused, and dropping allocates nothing, where a reset would rebuild
+    // the compressor's code buffer, on wasm32 a fresh 64 KiB allocation that
+    // cannot fail softly. `self.send.deflate` stays `None`, so the next
+    // compressed send creates a fresh compressor, whose stream references no
+    // history the peer could lack, in either takeover mode.
+    let compressed = compressor.compress_message(payload)?;
     let written = self.write_frame(opcode, true, true, compressed, out);
-    // Restore the compressor (and its takeover history) on EVERY path
-    // before surfacing the write result.
+    // Restore the compressor (and its takeover history) whether or not the
+    // write succeeded, before surfacing its result.
     self.send.deflate = Some(compressor);
     let n = written?;
     self.send.message = SendMessageState::Idle;
@@ -1336,6 +1366,87 @@ mod deflate_tests {
     }
   }
 
+  /// Regression (Autobahn 12.2.9/12.2.14 and 12.5.10/12.5.15-18): every
+  /// message ends in a performed sync flush, also when a DEFLATE block
+  /// boundary falls inside that flush.
+  ///
+  /// miniz cuts incompressible input into stored blocks of 31 745 bytes. With
+  /// no flush requested it compresses a position only once 258 bytes of
+  /// lookahead are buffered, so a message's last 257 positions wait for the
+  /// `Sync` call. A cut among them makes that call emit a whole block, and
+  /// when the block does not fit the caller's output window the call returns
+  /// early without performing the flush; the calls after it only drain, and
+  /// the last drain fills less than a window. The rule that a partial window
+  /// means the flush is done (a flush loop that stops at the first `Sync`
+  /// call writing less than its 8 KiB window) reds this test: the message
+  /// comes out short by up to 257 bytes and without its sync marker, and the
+  /// next message starts with the missing bytes. At 31 745 the cut is the
+  /// message's last position, so all of its bytes arrive and only its marker
+  /// is lost: the failure shows at the 100-byte message after it.
+  ///
+  /// So the lengths straddle the first two cuts: 31 745..=32 001 and
+  /// 63 490..=63 746 put a cut inside the flush, and 31 740..=31 744, 32 002
+  /// and 63 747 sit just outside it (a 3-byte match in LCG data can move a cut
+  /// by up to 2 bytes). Every message goes through one context-takeover
+  /// compressor, and one independent reference inflater, context kept,
+  /// decodes each in one call into a buffer one byte longer than the message,
+  /// which catches a message that comes out long as well as one that comes
+  /// out short.
+  #[test]
+  #[cfg_attr(
+    miri,
+    ignore = "a byte-exact round trip over 0.7 MB; the interpreter cannot change what the compressor emits"
+  )]
+  fn messages_round_trip_when_a_block_boundary_falls_inside_the_sync_flush() {
+    use miniz_oxide::{
+      DataFormat, MZFlush, MZStatus,
+      inflate::stream::{InflateState, inflate},
+    };
+
+    let lengths = (31_740..=31_750).chain([
+      31_800, 31_999, 32_001, 32_002, 63_490, 63_600, 63_746, 63_747,
+    ]);
+    let mut server = deflate_server(default_params());
+    let mut reference = InflateState::new_boxed(DataFormat::Raw);
+    let mut x: u32 = 0x1234_5678;
+
+    for len in lengths {
+      for (msg_len, follower) in [(len, false), (100, true)] {
+        let what = if follower {
+          format!("the 100-byte message after {len}")
+        } else {
+          format!("the {len}-byte message")
+        };
+        let mut data = vec![0u8; msg_len];
+        for b in &mut data {
+          x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+          *b = (x >> 24) as u8;
+        }
+
+        let mut wire = vec![0u8; msg_len + 4096];
+        let n = server
+          .encode_binary_compressed(&data, &mut wire)
+          .expect("compressed send");
+        let decoded = match FrameHeader::decode(&wire[..n]).expect("decode header") {
+          Decoded::Complete(d) => d,
+          _ => panic!("{what}: incomplete frame header"),
+        };
+        // RFC 7692 §7.2.2: the sender stripped the sync tail; restore it.
+        let mut payload = wire[decoded.consumed()..n].to_vec();
+        payload.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+
+        let mut out = vec![0u8; msg_len + 1];
+        let result = inflate(&mut reference, &payload, &mut out, MZFlush::None);
+        assert_eq!(
+          (result.status, result.bytes_consumed, result.bytes_written),
+          (Ok(MZStatus::Ok), payload.len(), msg_len),
+          "{what}: the reference call's (status, consumed, written)"
+        );
+        assert!(out[..msg_len] == data[..], "{what}: content");
+      }
+    }
+  }
+
   /// Regression: a compressed send rejected for a too-small output
   /// buffer must NOT advance the compressor's context-takeover history — the
   /// retry with an adequate buffer must produce a stream a conformant peer
@@ -1393,19 +1504,35 @@ mod deflate_tests {
   }
 
   /// `worst_case_len` must dominate the actual sync-flushed output for
-  /// incompressible inputs at and around block boundaries.
+  /// incompressible inputs at and around block boundaries, and at 1 MiB.
+  ///
+  /// miniz emits incompressible input as stored blocks of 31 745 bytes, each
+  /// with a 5-byte header, so the output grows by 5 bytes per 31 745 input
+  /// bytes rather than per 65 535. A bound that assumes 65 535-byte blocks,
+  /// `len + 5 * (len / 65_535 + 1) + 64`, falls below the output from about
+  /// 760 KB on: at 1 MiB the output is 1 048 747 bytes against a bound of
+  /// 1 048 725, so that bound reds the 1 MiB case by 22 bytes.
   #[test]
+  #[cfg_attr(
+    miri,
+    ignore = "a byte count over 1.4 MB of compressor output; the interpreter cannot change it"
+  )]
   fn worst_case_len_bounds_actual_output() {
     let mut compressor = compress::CompressorBox::new();
     let mut x: u32 = 0x9E37_79B9;
-    for len in [0usize, 1, 64, 4096, 65_534, 65_535, 65_536, 131_072] {
+    for len in [
+      0usize, 1, 64, 4096, 65_534, 65_535, 65_536, 131_072, 1_048_576,
+    ] {
       let mut data = vec![0u8; len];
       for b in &mut data {
         x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         *b = (x >> 24) as u8;
       }
       compressor.reset();
-      let actual = compressor.compress_message(&data).len();
+      let actual = compressor
+        .compress_message(&data)
+        .expect("compress a message")
+        .len();
       let bound = compress::worst_case_len(len);
       assert!(
         actual <= bound,

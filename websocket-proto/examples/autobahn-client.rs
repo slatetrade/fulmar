@@ -266,8 +266,23 @@ fn echo_loop(
   let mut asm = MessageAssembler::new(MAX_MESSAGE);
   let mut read_buf = [0u8; 64 * 1024];
   let mut out = vec![0u8; 1024];
+  // Whether the message being assembled arrived compressed. It belongs to the
+  // MESSAGE, not to one read: a message whose frames span two reads completes
+  // in a `step` that never saw its `MessageStart`, and a flag local to `step`
+  // would reply plain, so the compressor would never run on it.
+  let mut compressed_in = false;
 
-  if !leftover.is_empty() && !step(conn, &mut asm, leftover, stream, &mut out, on_message)? {
+  if !leftover.is_empty()
+    && !step(
+      conn,
+      &mut asm,
+      &mut compressed_in,
+      leftover,
+      stream,
+      &mut out,
+      on_message,
+    )?
+  {
     return Ok(());
   }
 
@@ -279,6 +294,7 @@ fn echo_loop(
     if !step(
       conn,
       &mut asm,
+      &mut compressed_in,
       read_buf[..n].to_vec(),
       stream,
       &mut out,
@@ -291,16 +307,18 @@ fn echo_loop(
 
 /// Feeds one chunk of inbound bytes, replies to any completed messages, and
 /// drains protocol-generated frames. Returns `false` once terminal.
+/// `compressed_in` is the in-progress message's flag, carried across calls by
+/// `echo_loop`: set at its `MessageStart`, read and cleared when it completes.
 fn step(
   conn: &mut Connection<StdInstant, Client<SeedRng>>,
   asm: &mut MessageAssembler,
+  compressed_in: &mut bool,
   mut bytes: Vec<u8>,
   stream: &mut TcpStream,
   out: &mut Vec<u8>,
   on_message: &mut impl FnMut(&Message) -> Option<Message>,
 ) -> std::io::Result<bool> {
   let mut replies: Vec<(Message, bool)> = Vec::new();
-  let mut compressed_in = false;
 
   {
     let mut events = match conn.handle(StdInstant::now(), &mut bytes) {
@@ -309,12 +327,14 @@ fn step(
     };
     while let Some(ev) = events.next() {
       if let Event::MessageStart(s) = &ev {
-        compressed_in = s.compressed();
+        *compressed_in = s.compressed();
       }
-      if let Some(msg) = asm.push(&ev).expect("assemble")
-        && let Some(reply) = on_message(&msg)
-      {
-        replies.push((reply, compressed_in));
+      if let Some(msg) = asm.push(&ev).expect("assemble") {
+        // Cleared on completion, whether or not there is a reply.
+        let was_compressed = std::mem::take(compressed_in);
+        if let Some(reply) = on_message(&msg) {
+          replies.push((reply, was_compressed));
+        }
       }
     }
   }
