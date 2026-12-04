@@ -11,17 +11,27 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+# Read the repository and nothing else; `--fetch` reads the RFC editor, not
+# GitHub.
+permissions:
+  contents: read
 jobs:
   quote-check:
     runs-on: ubuntu-latest
+    # Twenty minutes: the slowest of the last forty runs took 1.1, and the
+    # rule is ci.yml's (at least four times the slowest, never under ten).
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Only `main` saves a cache; ci.yml's header says why.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # No paths-ignore on this workflow: the checks it runs are ABOUT
       # documentation, so a change to a .md file is exactly when they matter.
-      # ci.yml ignores '**.md', which is correct for a compile-and-test
-      # workflow and is why these cannot live there.
+      # ci.yml ignores the root README.md and the CHANGELOGs, which is correct
+      # for a compile-and-test workflow and is why these cannot live there.
       - run: cargo run -p xtask -- quote-check --fetch
       # Deliberately WITHOUT `--require-all`, and this is the one place that
       # absence is explained rather than merely being the case. That flag

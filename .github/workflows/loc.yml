@@ -34,11 +34,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Read the repository and nothing else. The upload writes with the GIST_PAT
+# secret, never with this token.
+permissions:
+  contents: read
+
 jobs:
   loc:
     runs-on: ubuntu-latest
     env:
       HAS_GIST_PAT: ${{ secrets.GIST_PAT != '' }}
+    # The slowest of the last forty runs took 1.4 minutes; ci.yml's header has
+    # the rule.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 

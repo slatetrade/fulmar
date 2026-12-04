@@ -17,6 +17,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
+# Read the repository and nothing else. The report upload authenticates as the
+# runner, not through this token.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -28,11 +33,19 @@ env:
 jobs:
   autobahn:
     runs-on: ubuntu-latest
+    # The slowest of the last twelve runs took 17.9 minutes; ci.yml's header
+    # has the rule. A harness that stops answering would otherwise hold the
+    # runner for six hours.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Only `main` saves a cache, so the weekly run keeps it warm and a
+          # dispatch on a branch stops leaving one only that branch can reuse.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build example harnesses (release)
         run: |
