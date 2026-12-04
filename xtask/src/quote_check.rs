@@ -4870,12 +4870,14 @@ mod tests {
   // block, satisfy yourself the paragraph unit's answer is the one you want,
   // and record it here. What it refuses is the same change arriving unread.
   //
-  // Where it does NOT run: `ci.yml` carries `paths-ignore: '**.md'`, so a pull
-  // request touching only Markdown does not reach `cargo test -p xtask`. The
+  // Where it does NOT run: `ci.yml`'s `paths-ignore` lists the root
+  // `README.md` and every `CHANGELOG.md`, which no crate compiles, so a pull
+  // request touching only those does not reach `cargo test -p xtask`. A
+  // crate's own `README.md` does reach it, being that crate's rustdoc. The
   // gate itself still runs on every such request — `docs.yml` has no such
   // filter, for the reason its own comment gives — so nothing escapes the
-  // check; what waits for the next non-Markdown commit is this differential's
-  // notice about it.
+  // check; what waits for the next commit `ci.yml` runs on is this
+  // differential's notice about it.
   #[test]
   fn the_two_masking_units_agree_on_every_graded_span_in_this_workspace() {
     let sources = workspace_sources();
