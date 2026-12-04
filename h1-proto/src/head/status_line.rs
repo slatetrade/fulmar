@@ -21,7 +21,7 @@ use crate::{error::H1Error, grammar::is_field_vchar};
 const CODE_LEN: usize = 3;
 
 /// A parsed RFC 9112 §4 status-line, borrowed from the line it was parsed from.
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 pub struct StatusLine<'a> {
   /// The announced HTTP version.
   pub version: Version,
@@ -38,6 +38,18 @@ pub struct StatusLine<'a> {
   /// Opaque on purpose: §4 gives the phrase no protocol meaning and says a
   /// client SHOULD ignore its content, so nothing here parses or normalizes it.
   pub reason: &'a [u8],
+}
+
+impl core::fmt::Debug for StatusLine<'_> {
+  /// The version, the code and the reason phrase's length; never the phrase,
+  /// which is free-form peer text.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("StatusLine")
+      .field("version", &self.version)
+      .field("code", &self.code)
+      .field("reason_len", &self.reason.len())
+      .finish_non_exhaustive()
+  }
 }
 
 /// Parses one complete status-line, its terminating CRLF included.
@@ -170,6 +182,24 @@ mod tests {
         .unwrap()
         .code,
       500
+    );
+  }
+
+  // The reason phrase is free-form peer text, so `Debug` of the line shows the
+  // version, the code and the phrase's length, and never the phrase: not as
+  // text and not as the decimal list a derived `Debug` of its bytes would print,
+  // compact or pretty.
+  #[test]
+  fn debug_prints_no_reason_phrase() {
+    use crate::debug_probe::{Rendered, assert_withholds_all};
+
+    const LINE: &[u8] = b"HTTP/1.1 403 REASON-MARKER\r\n";
+    let sl = parse_status_line(LINE).unwrap();
+    assert_eq!(sl.reason, b"REASON-MARKER");
+    assert_withholds_all(&sl, LINE, &["REASON-MARKER"]);
+    assert_eq!(
+      Rendered::debug(&sl).as_str(),
+      "StatusLine { version: Http11, code: 403, reason_len: 13, .. }"
     );
   }
 

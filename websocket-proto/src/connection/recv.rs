@@ -47,7 +47,12 @@ pub enum HandleError {
 }
 
 /// Where the receive machine is within the byte stream.
-#[derive(Debug)]
+///
+/// `Debug` is derived for tests alone, as the whole-state oracle a refused call
+/// is compared against. It prints the header bytes accumulated so far and the
+/// masking key, so no build outside the tests has it: `Connection`'s own `Debug`
+/// reaches this state through `FrameDebug`.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum FrameState {
   /// Accumulating a (possibly split) header.
   Header {
@@ -68,6 +73,51 @@ pub(crate) enum FrameState {
     mask: Option<[u8; 4]>,
     offset: u64,
   },
+}
+
+/// A `FrameState` as `Connection`'s `Debug` prints it: the variant, the payload
+/// bytes that remain and the flags, and whether the frame is masked. Never the
+/// header bytes accumulated so far and never the masking key.
+pub(crate) struct FrameDebug<'a>(pub(crate) &'a FrameState);
+
+impl core::fmt::Debug for FrameDebug<'_> {
+  /// The variant, the header bytes held so far as a count, or the payload
+  /// bytes that remain, and whether the frame is masked; never a header byte
+  /// or the key.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    // Exhaustive, with no `..`: a field added to `FrameState` does not compile
+    // here until it is printed or this impl says why it is not.
+    match self.0 {
+      FrameState::Header { buf: _, len } => f
+        .debug_struct("Header")
+        .field("len", len)
+        .finish_non_exhaustive(),
+      FrameState::DataPayload {
+        remaining,
+        mask,
+        offset,
+        fin,
+      } => f
+        .debug_struct("DataPayload")
+        .field("remaining", remaining)
+        .field("offset", offset)
+        .field("fin", fin)
+        .field("masked", &mask.is_some())
+        .finish_non_exhaustive(),
+      FrameState::ControlPayload {
+        opcode,
+        remaining,
+        mask,
+        offset,
+      } => f
+        .debug_struct("ControlPayload")
+        .field("opcode", opcode)
+        .field("remaining", remaining)
+        .field("offset", offset)
+        .field("masked", &mask.is_some())
+        .finish_non_exhaustive(),
+    }
+  }
 }
 
 /// An in-progress fragmented message.
@@ -98,7 +148,13 @@ pub(crate) enum MessageState {
   },
 }
 
-#[derive(Debug)]
+/// The receive half of a connection's state.
+///
+/// `Debug` is derived for tests alone, for the reason `FrameState`'s is: it
+/// prints the control buffer, the queued pong payloads and the carried
+/// character, which are the peer's bytes. `Connection`'s own `Debug` reads the
+/// counts and flags out of this state itself.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct RecvState {
   pub(crate) frame: FrameState,
   pub(crate) message: MessageState,
@@ -461,12 +517,15 @@ pub(crate) mod inflate {
 /// is the borrowed DATA events themselves (the chunks the caller chose not
 /// to read); a driver that needs every byte must drain with
 /// `while let Some(event) = events.next()`.
+///
+/// `Debug` prints how many input bytes are unread, the owed `MessageEnd` and
+/// `Closed`, and whether the cursor observes. It prints no input byte and not
+/// the connection behind the cursor: the input is the peer's.
 // The struct-level bounds are STRUCTURAL (an exception to the
 // bounds-on-methods convention): `Drop` must be implemented for exactly the
 // struct's generics, and the drain it performs needs the same `Instant`/
 // `Role` capabilities as `next` — a bound-free `Events` cannot exist anyway
 // (`handle` is the only constructor and requires both).
-#[derive(Debug)]
 pub struct Events<'a, 'c, I, Ro>
 where
   I: Instant,
@@ -488,6 +547,22 @@ where
   /// set. (It is also why the mode cannot cost a `Connection` field; that
   /// struct's size is const-asserted.)
   pub(crate) observing: bool,
+}
+
+impl<I, Ro> core::fmt::Debug for Events<'_, '_, I, Ro>
+where
+  I: Instant,
+  Ro: Role,
+{
+  /// The unread input's length and the cursor's flags; never the input.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Events")
+      .field("data_len", &self.data.as_ref().map_or(0, |data| data.len()))
+      .field("pending_message_end", &self.pending_message_end)
+      .field("pending_closed", &self.pending_closed)
+      .field("observing", &self.observing)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<I, Ro> Drop for Events<'_, '_, I, Ro>
@@ -1834,6 +1909,53 @@ mod tests {
 
   fn fold(events: Vec<Ev>) -> Vec<Ev> {
     fold_events(events)
+  }
+
+  // The cursor prints how much input is unread and its flags, and none of the
+  // input: the unread bytes are the peer's, and the cursor holds them as a slice
+  // that a derived `Debug` prints whole. The wire is a client's view of a server,
+  // unmasked, so the marker sits in it as written.
+  #[test]
+  fn events_debug_prints_the_unread_length_and_no_input_byte() {
+    use crate::{
+      connection::tests::{client, unmasked_frame},
+      debug_probe::assert_withholds_all,
+    };
+
+    let wire = unmasked_frame(Opcode::Text, true, b"INPUT-MARKER");
+    let mut input = wire.clone();
+    let mut conn = client();
+    let mut events = conn.handle(TestInstant(0), &mut input).unwrap();
+    assert_withholds_all(&events, &wire, &["INPUT-MARKER"]);
+    assert_eq!(
+      format!("{events:?}"),
+      format!(
+        "Events {{ data_len: {}, pending_message_end: false, pending_closed: None, \
+         observing: false, .. }}",
+        wire.len()
+      )
+    );
+
+    // The start, then the chunk that ends the message: the whole input is read
+    // and the `MessageEnd` it owes is the flag that says so.
+    assert!(matches!(events.next(), Some(Event::MessageStart(_))));
+    assert!(matches!(events.next(), Some(Event::TextChunk(_))));
+    assert_eq!(
+      format!("{events:?}"),
+      "Events { data_len: 0, pending_message_end: true, pending_closed: None, \
+       observing: false, .. }"
+    );
+    assert!(matches!(events.next(), Some(Event::MessageEnd)));
+    drop(events);
+
+    // An observing cursor says so.
+    let mut input = wire.clone();
+    let events = conn.observe(TestInstant(0), &mut input).unwrap();
+    assert!(
+      format!("{events:?}").ends_with("observing: true, .. }"),
+      "{events:?}"
+    );
+    assert_withholds_all(&events, &wire, &["INPUT-MARKER"]);
   }
 
   #[test]

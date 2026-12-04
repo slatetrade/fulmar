@@ -146,7 +146,7 @@ const TRANSFER_ENCODING: &[u8] = b"Content-Transfer-Encoding";
 /// A `Content-Type` value never refuses a part, for the reasons
 /// [`PartContentType`] gives, and a `Content-Transfer-Encoding` value is never
 /// read past its bytes. Only their lines can refuse one, as any line can.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Part<'e> {
   /// The value of the `name` or `name*` parameter.
   name: Option<DispositionValue<'e>>,
@@ -156,6 +156,25 @@ pub struct Part<'e> {
   content_type: PartContentType<'e>,
   /// The `Content-Transfer-Encoding` value, raw.
   transfer_encoding: Option<&'e [u8]>,
+}
+
+impl core::fmt::Debug for Part<'_> {
+  /// Whether the part has a name, a filename and a transfer encoding, and
+  /// whether its content type is absent, parsed or unreadable; never a name, a
+  /// filename, a type or an encoding, which are the sender's.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let content_type = match self.content_type {
+      PartContentType::Absent => "Absent",
+      PartContentType::Parsed(_) => "Parsed",
+      PartContentType::Unreadable(_) => "Unreadable",
+    };
+    f.debug_struct("Part")
+      .field("has_name", &self.name.is_some())
+      .field("has_filename", &self.filename.is_some())
+      .field("content_type", &format_args!("{content_type}"))
+      .field("has_transfer_encoding", &self.transfer_encoding.is_some())
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'e> Part<'e> {

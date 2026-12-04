@@ -10842,6 +10842,145 @@ mod tunnel {
     assert_eq!(status.code, 426);
     assert_eq!(status.reason, b"Upgrade Required");
   }
+
+  // A handshake outcome carries the peer's head, its target or its status-line,
+  // and the bytes it sent behind them, which are the new protocol's, the
+  // tunnel's or the refusal's content. A driver logs one with `{:?}` without
+  // meaning to leak any of it, so `Debug` shows the variant, the lengths and the
+  // status code, and never a field, the target, the reason phrase or the
+  // leftover: not as text and not as the decimal list a derived `Debug` of a
+  // byte slice prints, compact or pretty.
+  #[test]
+  fn tunnel_outcome_debug_prints_no_head_target_status_text_or_leftover() {
+    use crate::debug_probe::{Rendered, assert_withholds_all};
+
+    // The server's two classifications, over a head that carries a credential
+    // and a target that carries a path, a query and a host.
+    const UPGRADE_REQUEST: &[u8] = b"GET /PATH-MARKER?QUERY-MARKER HTTP/1.1\r\nHost: HOST-MARKER.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer SECRET-MARKER\r\n\r\nLEFTOVER-MARKER";
+    const CONNECT_REQUEST: &[u8] = b"CONNECT HOST-MARKER.example:443 HTTP/1.1\r\nHost: HOST-MARKER.example:443\r\nProxy-Authorization: Basic SECRET-MARKER\r\n\r\nLEFTOVER-MARKER";
+
+    let mut server = Connection::<Server, Tunnel>::new();
+    let upgrade = server
+      .handle_request(UPGRADE_REQUEST)
+      .expect("a conforming upgrade offer");
+    assert!(
+      matches!(&upgrade, ServerTunnelRequest::Upgrade { leftover, .. } if *leftover == b"LEFTOVER-MARKER"),
+      "{upgrade:?}"
+    );
+    assert_withholds_all(
+      &upgrade,
+      UPGRADE_REQUEST,
+      &[
+        "PATH-MARKER",
+        "QUERY-MARKER",
+        "HOST-MARKER",
+        "SECRET-MARKER",
+        "LEFTOVER-MARKER",
+      ],
+    );
+    let shown = Rendered::debug(&upgrade);
+    let shown = shown.as_str();
+    assert!(
+      shown.starts_with("Upgrade { head: HeadView { head_len: "),
+      "{shown}"
+    );
+    assert!(
+      shown.contains(
+        "request: RequestLine { method: \"GET\", target: Origin { path_and_query_len: 25, .. }, version: Http11 }, leftover_len: 15, .. }"
+      ),
+      "{shown}"
+    );
+
+    let mut server = Connection::<Server, Tunnel>::new();
+    let connect = server
+      .handle_request(CONNECT_REQUEST)
+      .expect("a conforming CONNECT");
+    assert!(
+      matches!(&connect, ServerTunnelRequest::Connect { leftover, .. } if *leftover == b"LEFTOVER-MARKER"),
+      "{connect:?}"
+    );
+    assert_withholds_all(
+      &connect,
+      CONNECT_REQUEST,
+      &["HOST-MARKER", "SECRET-MARKER", "LEFTOVER-MARKER"],
+    );
+    let shown = Rendered::debug(&connect);
+    let shown = shown.as_str();
+    assert!(
+      shown.starts_with("Connect { head: HeadView { head_len: "),
+      "{shown}"
+    );
+    assert!(
+      shown.contains(
+        "request: RequestLine { method: \"CONNECT\", target: Authority { host_port_len: 23, .. }, version: Http11 }, leftover_len: 15, .. }"
+      ),
+      "{shown}"
+    );
+
+    assert_eq!(
+      Rendered::debug(&ServerTunnelRequest::NeedMore).as_str(),
+      "NeedMore"
+    );
+    assert_eq!(
+      Rendered::debug(&ServerTunnelRequest::Closed).as_str(),
+      "Closed"
+    );
+
+    // The client's four answers, each over a head that carries a field value and
+    // is followed by bytes that are not HTTP. `variant` is how the outcome starts,
+    // and `status` is the status-line it prints, which is a code and a length.
+    fn check(
+      mut client: Connection<Client, Tunnel>,
+      wire: &[u8],
+      markers: &[&str],
+      variant: &str,
+      status: &str,
+    ) {
+      let outcome = client
+        .handle_response(wire)
+        .expect("a head this core reads");
+      assert_withholds_all(&outcome, wire, markers);
+      let shown = Rendered::debug(&outcome);
+      let shown = shown.as_str();
+      assert!(shown.starts_with(variant), "{shown}");
+      assert!(shown.contains(status), "{shown}");
+      assert!(shown.ends_with(", leftover_len: 15, .. }"), "{shown}");
+    }
+
+    check(
+      offered(),
+      b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSet-Cookie: SECRET-MARKER\r\n\r\nLEFTOVER-MARKER",
+      &["SECRET-MARKER", "LEFTOVER-MARKER"],
+      "Switched { head: HeadView { head_len: ",
+      "",
+    );
+    check(
+      connected(),
+      b"HTTP/1.1 200 REASON-MARKER\r\nX-Token: SECRET-MARKER\r\n\r\nLEFTOVER-MARKER",
+      &["REASON-MARKER", "SECRET-MARKER", "LEFTOVER-MARKER"],
+      "Tunneled { head: HeadView { head_len: ",
+      "status: StatusLine { version: Http11, code: 200, reason_len: 13, .. }",
+    );
+    check(
+      offered(),
+      b"HTTP/1.1 103 REASON-MARKER\r\nX-Token: SECRET-MARKER\r\n\r\nLEFTOVER-MARKER",
+      &["REASON-MARKER", "SECRET-MARKER", "LEFTOVER-MARKER"],
+      "Interim { head: HeadView { head_len: ",
+      "status: StatusLine { version: Http11, code: 103, reason_len: 13, .. }",
+    );
+    check(
+      offered(),
+      b"HTTP/1.1 426 REASON-MARKER\r\nContent-Length: 0\r\nX-Token: SECRET-MARKER\r\n\r\nLEFTOVER-MARKER",
+      &["REASON-MARKER", "SECRET-MARKER", "LEFTOVER-MARKER"],
+      "Refused { head: HeadView { head_len: ",
+      "status: StatusLine { version: Http11, code: 426, reason_len: 13, .. }",
+    );
+
+    assert_eq!(
+      Rendered::debug(&ClientTunnelOutcome::NeedMore).as_str(),
+      "NeedMore"
+    );
+  }
 }
 
 /// Mode-edge tests: the seam where a `Connection<_, General>` becomes the
@@ -11987,5 +12126,70 @@ Connection: Upgrade, close\r\n\r\n";
       write!(rendered, "{gate}").expect("the rendering is the reason");
       assert!(rendered.rest.is_empty(), "{gate:?} rendered short");
     }
+  }
+
+  // A connection keeps a digest of the head that armed it, on the exchange and
+  // on the tunnel handshake, and the connection's `Debug` is what a driver logs,
+  // and what the WebSocket handshake types print as their `connection` field.
+  // The digest is an unkeyed FNV-1a of the whole head, which carries
+  // `Sec-WebSocket-Key`, and it is invertible one byte at a time, so it is the
+  // peer's bytes under another name. `Debug` says whether a digest was folded,
+  // on every path that holds one, and never its value: the General exchange, the
+  // transition's handshake, and the native handshake.
+  #[test]
+  fn connection_debug_prints_whether_a_digest_was_folded_and_never_the_digest() {
+    use crate::debug_probe::{Rendered, shows};
+
+    let digest = crate::connection::head_digest(UPGRADE);
+    assert_ne!(digest, 0, "a zero digest would read as none");
+    let decimal = Rendered::new(format_args!("{digest}"));
+    let decimal = decimal.as_str();
+    // The control: a derived `Debug` of the digest itself prints this spelling.
+    assert!(shows(&digest, decimal));
+
+    let mut general = Connection::<Server, General>::new();
+    drain(&mut general, UPGRADE);
+    assert!(!shows(&general, decimal));
+    let shown = Rendered::debug(&general);
+    assert!(
+      shown
+        .as_str()
+        .contains("upgrade_offered: true, has_digest: true, body_refused: false, .. }"),
+      "{}",
+      shown.as_str()
+    );
+
+    let edged = general.into_tunnel().expect("every gate passes");
+    assert!(!shows(&edged, decimal));
+    let shown = Rendered::debug(&edged);
+    assert!(
+      shown.as_str().contains("has_digest: true, .. })"),
+      "{}",
+      shown.as_str()
+    );
+
+    let mut native = Connection::<Server, Tunnel>::new();
+    native
+      .handle_request(UPGRADE)
+      .expect("a conforming upgrade");
+    assert!(!shows(&native, decimal));
+    let shown = Rendered::debug(&native);
+    assert!(
+      shown.as_str().contains("has_digest: true, .. })"),
+      "{}",
+      shown.as_str()
+    );
+
+    // No offer, no digest folded: the flag is false rather than absent.
+    let mut plain = Connection::<Server, General>::new();
+    feed_request(&mut plain, BODILESS);
+    let shown = Rendered::debug(&plain);
+    assert!(
+      shown
+        .as_str()
+        .contains("upgrade_offered: false, has_digest: false, body_refused: false, .. }"),
+      "{}",
+      shown.as_str()
+    );
   }
 }

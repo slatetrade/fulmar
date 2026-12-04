@@ -1769,6 +1769,79 @@ fn a_value_spanning_the_join_surfaces_through_weight_for() {
   );
 }
 
+// A media type's parameters, such as a multipart `boundary`, are walked in the
+// grammar the value was read in, and the walk holds their text. `Debug` of it
+// names the grammar and prints how much text is left and where the cursor is,
+// through the walk's own `Debug`, and never a parameter's name or value: not as
+// text and not as the decimal list a derived `Debug` of its bytes prints,
+// compact or pretty. Both grammars are walked, and the markers are in the input
+// and are what the walk hands back, so the check is not vacuous.
+#[test]
+fn debug_of_a_media_type_parameter_walk_prints_no_parameter_byte() {
+  use crate::debug_probe::{Rendered, assert_withholds_all};
+
+  let value: &[u8] = b"text/plain; boundary=BOUNDARY-MARKER; charset=\"CHARSET-MARKER\"";
+  let markers = ["BOUNDARY-MARKER", "CHARSET-MARKER"];
+
+  // RFC 9110 §5.6.6's grammar.
+  let media = media_type(value).unwrap();
+  let params = media.params();
+  assert!(matches!(
+    params.clone().next(),
+    Some(Ok((b"boundary", ParamValue::Token(b"BOUNDARY-MARKER"))))
+  ));
+  assert_withholds_all(&params, value, &markers);
+  let MediaTypeParamsInner::Http(walk) = &params.0 else {
+    panic!("a value read in the HTTP grammar walks in it");
+  };
+  assert_eq!(
+    Rendered::debug(&params).as_str(),
+    Rendered::new(format_args!("MediaTypeParams {{ http: {walk:?}, .. }}")).as_str()
+  );
+  assert!(
+    Rendered::debug(&params)
+      .as_str()
+      .starts_with("MediaTypeParams { http: ParamIter { remaining_len: "),
+    "{}",
+    Rendered::debug(&params).as_str()
+  );
+
+  // RFC 2045 §5.1's grammar.
+  let media = mime_content_type(value).unwrap();
+  let params = media.params();
+  assert!(matches!(
+    params.clone().next(),
+    Some(Ok((b"boundary", ParamValue::Token(b"BOUNDARY-MARKER"))))
+  ));
+  assert_withholds_all(&params, value, &markers);
+  let MediaTypeParamsInner::Mime(walk) = &params.0 else {
+    panic!("a value read in the MIME grammar walks in it");
+  };
+  assert_eq!(
+    Rendered::debug(&params).as_str(),
+    Rendered::new(format_args!(
+      "MediaTypeParams {{ mime: MimeParams {{ remaining_len: {}, done: false, .. }}, .. }}",
+      walk.rest.len()
+    ))
+    .as_str()
+  );
+
+  // After the last parameter the walk is done in both.
+  for media in [
+    media_type(value).unwrap(),
+    mime_content_type(value).unwrap(),
+  ] {
+    let mut params = media.params();
+    while params.next().is_some() {}
+    assert_withholds_all(&params, value, &markers);
+    assert!(
+      Rendered::debug(&params).as_str().contains("done: true"),
+      "{}",
+      Rendered::debug(&params).as_str()
+    );
+  }
+}
+
 /// Tests that collect into a `Vec`: gated to the tiers that have a heap, since
 /// the bare `no_std` tier has neither an allocator nor the `alloc as std` alias.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]

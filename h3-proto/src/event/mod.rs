@@ -124,12 +124,26 @@ pub enum StreamKind {
 /// (zero-copy) — write the two in order with a vectored `writev`. A
 /// [`StreamKind::ResetStream`] transmit carries no slices (an abort: the driver
 /// issues `reset_stream(id, code)` instead of writing).
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Transmit<'a> {
   kind: StreamKind,
   segments: [&'a [u8]; 2],
   seg_count: usize,
   fin: bool,
+}
+
+impl core::fmt::Debug for Transmit<'_> {
+  /// The stream kind, the total length of the segments, their count and the
+  /// FIN flag; never the segments, which are the encoded frames and carry the
+  /// field values of a HEADERS block and the payload of DATA.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Transmit")
+      .field("kind", &self.kind)
+      .field("len", &self.len())
+      .field("seg_count", &self.seg_count)
+      .field("fin", &self.fin)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> Transmit<'a> {

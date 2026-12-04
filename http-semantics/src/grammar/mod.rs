@@ -1817,7 +1817,7 @@ pub(crate) fn has_bare_comma(
 /// `token` a `transfer-parameter` begins with, absent — and it ends this walk,
 /// so nothing behind a `;` the sender never completed is reported as though the
 /// sender had completed it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ParamIter<'a> {
   params: &'a [u8],
   at: usize,
@@ -1832,6 +1832,19 @@ pub struct ParamIter<'a> {
   /// place of [`ListError::ValueSpansFieldLines`].
   joined: Option<ListError>,
   done: bool,
+}
+
+impl core::fmt::Debug for ParamIter<'_> {
+  /// How many bytes of parameter text are left, the cursor in it and whether
+  /// the walk is done; never the text, which holds each parameter's name and
+  /// value.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ParamIter")
+      .field("remaining_len", &self.params.len().saturating_sub(self.at))
+      .field("at", &self.at)
+      .field("done", &self.done)
+      .finish_non_exhaustive()
+  }
 }
 
 /// What ONE repetition of the parameter loop derives, over the slice it occupies

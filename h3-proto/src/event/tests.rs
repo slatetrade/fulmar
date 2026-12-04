@@ -96,3 +96,133 @@ fn transmit_without_fin() {
   assert_eq!(t.bytes(), b"data");
   assert!(t.kind().is_existing());
 }
+
+/// A rendering written into a fixed buffer: the bare `no_std` tier these tests
+/// also run on has no allocator to format into.
+struct Rendered {
+  bytes: [u8; 4096],
+  len: usize,
+}
+
+impl Rendered {
+  /// `args`, formatted.
+  fn new(args: core::fmt::Arguments<'_>) -> Self {
+    let mut out = Self {
+      bytes: [0; 4096],
+      len: 0,
+    };
+    core::fmt::write(&mut out, args).expect("the rendering fits the fixed buffer");
+    out
+  }
+
+  fn as_str(&self) -> &str {
+    core::str::from_utf8(&self.bytes[..self.len]).expect("a rendering is UTF-8")
+  }
+
+  /// This rendering without its whitespace, in which a decimal list is found
+  /// whether `{:?}` wrote it on one line or `{:#?}` wrote one element to a line.
+  fn squeezed(&self) -> Self {
+    use core::fmt::Write as _;
+
+    let mut out = Self {
+      bytes: [0; 4096],
+      len: 0,
+    };
+    for ch in self.as_str().chars().filter(|ch| !ch.is_whitespace()) {
+      out
+        .write_char(ch)
+        .expect("a rendering without its whitespace fits the buffer it fit in");
+    }
+    out
+  }
+}
+
+impl core::fmt::Write for Rendered {
+  fn write_str(&mut self, s: &str) -> core::fmt::Result {
+    let end = self.len + s.len();
+    self
+      .bytes
+      .get_mut(self.len..end)
+      .ok_or(core::fmt::Error)?
+      .copy_from_slice(s.as_bytes());
+    self.len = end;
+    Ok(())
+  }
+}
+
+/// Whether `value`'s compact or pretty `Debug` shows `marker`, as the text or as
+/// the decimal list a derived `Debug` of the marker's bytes prints.
+fn shows<T: core::fmt::Debug + ?Sized>(value: &T, marker: &str) -> bool {
+  let list = Rendered::new(format_args!("{:?}", marker.as_bytes())).squeezed();
+  let list = list.as_str().trim_start_matches('[').trim_end_matches(']');
+  let renderings = [
+    Rendered::new(format_args!("{value:?}")),
+    Rendered::new(format_args!("{value:#?}")),
+  ];
+  renderings
+    .iter()
+    .any(|shown| shown.as_str().contains(marker) || shown.squeezed().as_str().contains(list))
+}
+
+// A transmit is the encoded frames the driver must write: a HEADERS block holds
+// the literal field values of the message, and a DATA frame holds its payload.
+// A driver logs a transmit with `{:?}` without meaning to leak either, so
+// `Debug` shows the stream kind, the total length, the segment count and the
+// FIN flag, and never a segment: not as text and not as the decimal list a
+// derived `Debug` of a byte slice prints, compact or pretty.
+#[test]
+fn transmit_debug_prints_lengths_and_no_frame_bytes() {
+  const HEADERS_FRAME: &[u8] = b"\x01\x0eHEADERS-MARKER";
+  const DATA_HEADER: &[u8] = b"\x00\x0b";
+  const DATA_BODY: &[u8] = b"BODY-MARKER";
+
+  let headers = Transmit::new(StreamKind::OpenRequest, HEADERS_FRAME, true);
+  let data = Transmit::with_segments(
+    StreamKind::Existing(StreamId::new(2)),
+    [DATA_HEADER, DATA_BODY],
+    2,
+    false,
+  );
+
+  // The control: each marker is in the bytes the transmit holds, and a derived
+  // `Debug` of those bytes shows it, so the check below can fail.
+  assert!(headers.bytes().ends_with(b"HEADERS-MARKER"));
+  assert_eq!(data.segments().get(1), Some(&DATA_BODY));
+  assert!(shows(headers.bytes(), "HEADERS-MARKER"));
+  assert!(shows(data.segments(), "BODY-MARKER"));
+
+  for (transmit, marker) in [(headers, "HEADERS-MARKER"), (data, "BODY-MARKER")] {
+    assert!(!shows(&transmit, marker), "{transmit:?}");
+  }
+  assert_eq!(
+    Rendered::new(format_args!("{headers:?}")).as_str(),
+    Rendered::new(format_args!(
+      "Transmit {{ kind: OpenRequest, len: {}, seg_count: 1, fin: true, .. }}",
+      HEADERS_FRAME.len()
+    ))
+    .as_str()
+  );
+  assert_eq!(
+    Rendered::new(format_args!("{data:?}")).as_str(),
+    Rendered::new(format_args!(
+      "Transmit {{ kind: Existing(StreamId(2)), len: {}, seg_count: 2, fin: false, .. }}",
+      DATA_HEADER.len() + DATA_BODY.len()
+    ))
+    .as_str()
+  );
+
+  // A RESET_STREAM transmit carries no slice, so its length is nothing and its
+  // kind says which stream and why.
+  let reset = Transmit::new(
+    StreamKind::ResetStream {
+      id: StreamId::new(4),
+      code: 0x010e,
+    },
+    &[],
+    false,
+  );
+  assert_eq!(
+    Rendered::new(format_args!("{reset:?}")).as_str(),
+    "Transmit { kind: ResetStream { id: StreamId(4), code: 270 }, len: 0, seg_count: 1, fin: false, .. }"
+  );
+}

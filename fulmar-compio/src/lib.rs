@@ -111,7 +111,12 @@ pub async fn accept_pending<S: IntoDuplex>(
 ///
 /// Inspect [`request`](Self::request), then [`accept`](Self::accept) or
 /// [`reject`](Self::reject).
-#[derive(Debug)]
+///
+/// `Debug` prints the handshake and the request summary through their own
+/// `Debug`, and how many bytes the client pipelined behind its request. It
+/// prints no stream, no option and no pipelined byte: the stream is the
+/// caller's, the options carry the response headers, and the pipelined bytes
+/// are the peer's first frames.
 pub struct PendingAccept<D> {
   stream: D,
   /// Classified, carrying RFC 6455 §4.2.2's request-bound answer — settled
@@ -124,6 +129,18 @@ pub struct PendingAccept<D> {
   /// connection machine, not to the handshake.
   buffered: Vec<u8>,
   options: AcceptOptions,
+}
+
+impl<D> core::fmt::Debug for PendingAccept<D> {
+  /// The pipelined byte count, the handshake and the summary through their own
+  /// `Debug`; never the stream, the options or the pipelined bytes.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("PendingAccept")
+      .field("buffered_len", &self.buffered.len())
+      .field("handshake", &self.handshake)
+      .field("summary", &self.summary)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<D: Duplex> PendingAccept<D> {
@@ -171,6 +188,8 @@ fn default_tls_connector() -> compio_tls::TlsConnector {
   compio_tls::TlsConnector::from(std::sync::Arc::new(config))
 }
 
+#[cfg(test)]
+mod debug_probe;
 #[cfg(test)]
 mod duplex;
 
@@ -277,12 +296,29 @@ pub use options::{AcceptOptions, ClientOptions};
 /// The borrowed request view dies with the handshake buffer; this carries
 /// the routing-relevant fields. Applications that need arbitrary request
 /// headers should drive the [`proto`] handshake machines directly.
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the lengths of the path and the host and whether a query and
+/// an origin are present. It prints none of the four: the path and the query can
+/// carry a token, and the caller reads them through the accessors.
+#[derive(Clone)]
 pub struct RequestSummary {
   pub(crate) path: smol_str::SmolStr,
   pub(crate) query: Option<smol_str::SmolStr>,
   pub(crate) host: smol_str::SmolStr,
   pub(crate) origin: Option<smol_str::SmolStr>,
+}
+
+impl core::fmt::Debug for RequestSummary {
+  /// The path's and the host's lengths and whether a query and an origin are
+  /// present; never any of the four.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("RequestSummary")
+      .field("path_len", &self.path.len())
+      .field("has_query", &self.query.is_some())
+      .field("host_len", &self.host.len())
+      .field("has_origin", &self.origin.is_some())
+      .finish_non_exhaustive()
+  }
 }
 
 impl RequestSummary {

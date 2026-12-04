@@ -1107,6 +1107,98 @@ fn nested_heads_relax_exactly_the_nesting_points() {
   );
 }
 
+// A part's head names the part and its file, types its content and may name an
+// encoding, and every one of those is the sender's. `Debug` of the part prints
+// whether it has a name, a filename and a transfer encoding, and which of three
+// states its content type is in, and never a byte of any of them: not as text
+// and not as the decimal list a derived `Debug` of its bytes prints, compact or
+// pretty. Each marker is in the head, and the check sees a marker there.
+#[test]
+fn debug_prints_flags_and_no_name_filename_type_or_encoding_byte() {
+  use crate::debug_probe::{Rendered, assert_withholds_all};
+
+  /// Reads `head`, and checks what `Debug` of the part it gives withholds
+  /// `markers` and prints `want`.
+  fn check(head: &[u8], flavour: Flavour, want: &str, markers: &[&str]) {
+    with_part(head, flavour, |part| {
+      let part = part.unwrap();
+      assert_withholds_all(&part, head, markers);
+      assert_eq!(
+        Rendered::debug(&part).as_str(),
+        want,
+        "{}",
+        head.escape_ascii()
+      );
+    });
+  }
+
+  // Every field, and a content type that RFC 2045's grammar reads. The name,
+  // the filename, the type and its parameter, and the encoding are what a
+  // derived `Debug` would have printed.
+  let head: &[u8] =
+    b"Content-Disposition: form-data; name=\"NAME-MARKER\"; filename=\"FILE-MARKER\"\r\n\
+Content-Type: text/x-TYPE-MARKER; charset=PARAM-MARKER\r\n\
+Content-Transfer-Encoding: ENCODING-MARKER";
+  with_part(head, Flavour::Form, |part| {
+    let part = part.unwrap();
+    assert_eq!(
+      part.name().map(|name| name.raw()),
+      Some(&b"NAME-MARKER"[..])
+    );
+    assert_eq!(
+      part.filename().map(|filename| filename.raw()),
+      Some(&b"FILE-MARKER"[..])
+    );
+    assert!(matches!(part.content_type(), PartContentType::Parsed(_)));
+    assert_eq!(part.transfer_encoding(), Some(&b"ENCODING-MARKER"[..]));
+  });
+  check(
+    head,
+    Flavour::Form,
+    "Part { has_name: true, has_filename: true, content_type: Parsed, has_transfer_encoding: true, .. }",
+    &[
+      "NAME-MARKER",
+      "FILE-MARKER",
+      "TYPE-MARKER",
+      "PARAM-MARKER",
+      "ENCODING-MARKER",
+    ],
+  );
+
+  // A content type that grammar cannot read is kept raw, so its bytes are in
+  // the part, and are not printed.
+  let head: &[u8] = b"Content-Disposition: form-data; name=\"NAME-MARKER\"\r\n\
+Content-Type: TYPE-MARKER";
+  with_part(head, Flavour::Form, |part| {
+    assert!(matches!(
+      part.unwrap().content_type(),
+      PartContentType::Unreadable(raw) if raw == b"TYPE-MARKER"
+    ));
+  });
+  check(
+    head,
+    Flavour::Form,
+    "Part { has_name: true, has_filename: false, content_type: Unreadable, has_transfer_encoding: false, .. }",
+    &["NAME-MARKER", "TYPE-MARKER"],
+  );
+
+  // No content type, no filename and no encoding.
+  check(
+    b"Content-Disposition: form-data; name=\"NAME-MARKER\"",
+    Flavour::Form,
+    "Part { has_name: true, has_filename: false, content_type: Absent, has_transfer_encoding: false, .. }",
+    &["NAME-MARKER"],
+  );
+
+  // A nested part has a filename and no name.
+  check(
+    b"Content-Disposition: file; filename=\"FILE-MARKER\"",
+    Flavour::Nested,
+    "Part { has_name: false, has_filename: true, content_type: Absent, has_transfer_encoding: false, .. }",
+    &["FILE-MARKER"],
+  );
+}
+
 /// The rows that assert what `to_decoded` borrows: gated to the tiers that
 /// have a heap, since the bare `no_std` tier has neither an allocator nor the
 /// `alloc as std` alias.

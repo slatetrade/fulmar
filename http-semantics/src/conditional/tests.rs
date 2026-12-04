@@ -340,6 +340,99 @@ fn a_repeated_field_is_answered_without_choosing_between_the_two() {
   assert!(p.range_ignored());
 }
 
+// The accumulator holds the conditional fields as pushed: entity tags, which are
+// opaque and can be content hashes, and a `Range`, whose set the sender wrote.
+// `Debug` of it prints the clock and the dates, each tag field's state with its
+// tag count and whether it was `*`, whether an `If-Range` was read and what
+// kind, and whether a `Range` was read or ignored; it never prints a tag or a
+// byte of the `Range`, as text or as the decimal list a derived `Debug` of its
+// bytes prints, compact or pretty. Each marker is in the input it was pushed
+// from, and the check sees a marker there.
+#[test]
+fn debug_prints_counts_flags_and_dates_and_no_tag_or_range_byte() {
+  use crate::debug_probe::{Rendered, assert_withholds_all};
+
+  const MATCH_VALUE: &[u8] = br#""TAG-MARKER-A", W/"TAG-MARKER-B""#;
+  const NONE_MATCH_VALUE: &[u8] = br#""TAG-MARKER-C""#;
+  const RANGE_TAG_VALUE: &[u8] = br#""TAG-MARKER-D""#;
+  const RANGE_VALUE: &[u8] = b"exampleunit=RANGE-MARKER";
+  const DATE_VALUE: &[u8] = b"Sun, 06 Nov 1994 08:49:37 GMT";
+
+  let p = push_all(&[
+    (b"If-Match", MATCH_VALUE),
+    (b"If-None-Match", NONE_MATCH_VALUE),
+    (b"If-Modified-Since", DATE_VALUE),
+    (b"If-Range", RANGE_TAG_VALUE),
+    (b"Range", RANGE_VALUE),
+  ]);
+  // The fixture reads as intended: every marker is in a value the accumulator
+  // took.
+  assert_eq!(p.if_match().map(|tags| tags.len()), Some(2));
+  assert_eq!(p.if_none_match().map(|tags| tags.len()), Some(1));
+  assert!(p.if_range_tag().is_some());
+  assert!(p.range().is_some());
+  assert!(matches!(p.if_modified_since(), DateField::Usable(_)));
+
+  assert_withholds_all(&p, MATCH_VALUE, &["TAG-MARKER-A", "TAG-MARKER-B"]);
+  assert_withholds_all(&p, NONE_MATCH_VALUE, &["TAG-MARKER-C"]);
+  assert_withholds_all(&p, RANGE_TAG_VALUE, &["TAG-MARKER-D"]);
+  assert_withholds_all(&p, RANGE_VALUE, &["RANGE-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&p).as_str(),
+    Rendered::new(format_args!(
+      "Preconditions {{ now_unix_seconds: {NOW}, \
+if_match: Read {{ tags: 2, star: false, .. }}, \
+if_none_match: Read {{ tags: 1, star: false, .. }}, \
+if_modified_since: {:?}, \
+if_unmodified_since: Absent, \
+if_range: Tag {{ .. }}, \
+has_range: true, range_ignored: false, .. }}",
+      p.if_modified_since()
+    ))
+    .as_str()
+  );
+
+  // Nothing pushed.
+  assert_eq!(
+    Rendered::debug(&push_all(&[])).as_str(),
+    Rendered::new(format_args!(
+      "Preconditions {{ now_unix_seconds: {NOW}, \
+if_match: Absent, if_none_match: Absent, \
+if_modified_since: Absent, if_unmodified_since: Absent, \
+if_range: Absent, has_range: false, range_ignored: false, .. }}"
+    ))
+    .as_str()
+  );
+
+  // `*` is a state, and holds no tag. A refusal is its own state, and names the
+  // field. An `If-Range` that reads as neither form, and a `Range` that is
+  // ignored, are told apart from an absent one.
+  let star = push_all(&[(b"If-Match", b"*")]);
+  assert!(star.if_match().is_some_and(|tags| tags.is_star()));
+  assert!(
+    Rendered::debug(&star)
+      .as_str()
+      .contains("if_match: Read { tags: 0, star: true, .. }, if_none_match: Absent")
+  );
+  let refused = push_all(&[(b"If-None-Match", b"bad")]);
+  assert!(refused.refusal().is_some());
+  assert!(
+    Rendered::debug(&refused)
+      .as_str()
+      .contains("if_none_match: Refused(Malformed { field: IfNoneMatch }), ")
+  );
+  let ignored = push_all(&[
+    (b"Range", b"bytes=900-800"),
+    (b"If-Range", b"\"unterminated"),
+  ]);
+  assert!(ignored.range_ignored());
+  assert!(
+    Rendered::debug(&ignored)
+      .as_str()
+      .contains("if_range: PresentUnusable, has_range: false, range_ignored: true, .. }")
+  );
+}
+
 // ── What the accumulator costs a caller ──────────────────────────────────────
 
 // The two `const _`s beside `Preconditions` are what ENFORCE its size, on every

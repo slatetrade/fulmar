@@ -105,7 +105,12 @@ pub(crate) enum SendMessageState {
 ///
 /// Application-sent control frames do not come through here at all:
 /// `encode_ping` / `encode_pong` serialize straight into the caller's buffer.
-#[derive(Debug)]
+///
+/// `Debug` is derived for tests alone, as the whole-state oracle a refused call
+/// is compared against. It prints the queued close's and the owed pong's
+/// payloads, so no build outside the tests has it: `Connection`'s own `Debug`
+/// reads the flags out of this state itself.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct SendState {
   pub(crate) message: SendMessageState,
   /// The close frame queued by the protocol or the application. Ordered against
@@ -252,10 +257,22 @@ impl FragmentKind {
 
 /// A serialized frame header for vectored writes
 /// (`writev([header.as_slice(), payload])`).
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+///
+/// `Debug` prints the header's length and never its bytes, which end in a
+/// client's masking key.
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct EncodedHeader {
   buf: [u8; crate::constants::MAX_FRAME_HEADER],
   len: u8,
+}
+
+impl core::fmt::Debug for EncodedHeader {
+  /// The header's length; never its bytes.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("EncodedHeader")
+      .field("len", &self.len)
+      .finish_non_exhaustive()
+  }
 }
 
 impl EncodedHeader {
@@ -1712,6 +1729,32 @@ mod tests {
     let mut payload = first[d1.consumed()..].to_vec();
     crate::frame::mask(&mut payload, d1.header().mask().unwrap(), 0);
     assert_eq!(&payload, b"Hi");
+  }
+
+  // A client's frame header ends in its masking key, so `Debug` of the header
+  // prints its length and never its bytes.
+  #[test]
+  fn encoded_header_debug_prints_the_length_and_never_the_key() {
+    use crate::debug_probe::shows_bytes;
+
+    let mut conn = Connection::new(
+      &Negotiated::none(),
+      ConnectionConfig::default(),
+      Client::new(CountingRng(200)),
+      TestInstant(0),
+    );
+    let mut payload = *b"Hi";
+    let header = conn.prepare_text(&mut payload).unwrap();
+    // Two header bytes, then the key.
+    let key = header.as_slice()[2..6].to_vec();
+    assert_eq!(key, [200u8, 201, 202, 203]);
+
+    assert_eq!(format!("{header:?}"), "EncodedHeader { len: 6, .. }");
+    assert!(!shows_bytes(&header, &key));
+    assert!(
+      shows_bytes(&header.buf, &key),
+      "the control: the key is in the buffer a derived `Debug` prints"
+    );
   }
 
   #[test]

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
   error::H1Error,
-  grammar::{is_token_byte, is_valid_authority, is_valid_path_and_query, is_valid_query},
+  grammar::{is_token, is_token_byte, is_valid_authority, is_valid_path_and_query, is_valid_query},
 };
 
 /// RFC 9112 §3.2 `request-target`, classified by form.
@@ -54,7 +54,7 @@ use crate::{
 /// pick one, over a `&str` this crate parses and does not decode. A caller
 /// deciding that two requests address the same resource normalizes first, on
 /// §4.2.3's rules, and does not ask `==`.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub enum Target<'a> {
   /// §3.2.1 `origin-form`: absolute path plus optional query, the form of an
   /// ordinary request to an origin server.
@@ -76,6 +76,29 @@ pub enum Target<'a> {
   /// §3.2.4 `asterisk-form`: a bare `*`, addressing the server rather than a
   /// resource.
   Asterisk,
+}
+
+impl core::fmt::Debug for Target<'_> {
+  /// The form's name and, for the three forms that carry text, the text's
+  /// length; never the text: the path and query can carry a token, and the
+  /// authority is the request's host.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match *self {
+      Self::Origin { path_and_query } => f
+        .debug_struct("Origin")
+        .field("path_and_query_len", &path_and_query.len())
+        .finish_non_exhaustive(),
+      Self::Absolute { uri } => f
+        .debug_struct("Absolute")
+        .field("uri_len", &uri.len())
+        .finish_non_exhaustive(),
+      Self::Authority { host_port } => f
+        .debug_struct("Authority")
+        .field("host_port_len", &host_port.len())
+        .finish_non_exhaustive(),
+      Self::Asterisk => f.write_str("Asterisk"),
+    }
+  }
 }
 
 /// The parts a request-target carries, borrowed from the request-line and
@@ -147,7 +170,7 @@ impl<'a> Target<'a> {
 
 /// A parsed RFC 9112 §3 request-line, borrowed from the line it was parsed
 /// from.
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 pub struct RequestLine<'a> {
   /// The method: a validated token, compared case-SENSITIVELY (RFC 9110 §9.1).
   pub method: &'a str,
@@ -155,6 +178,31 @@ pub struct RequestLine<'a> {
   pub target: Target<'a>,
   /// The announced HTTP version.
   pub version: Version,
+}
+
+impl core::fmt::Debug for RequestLine<'_> {
+  /// The version, the target through its own `Debug`, which prints lengths, and
+  /// the method when it is a `token`, which cannot carry a line break and is
+  /// not secret; the method's length otherwise. The fields are public, so a
+  /// caller can build a line whose method the parser never checked, and such a
+  /// method may hold a path or a token. Never the target's text.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let token = is_token(self.method.as_bytes());
+    let mut debug = f.debug_struct("RequestLine");
+    if token {
+      debug.field("method", &self.method);
+    } else {
+      debug.field("method_len", &self.method.len());
+    }
+    debug
+      .field("target", &self.target)
+      .field("version", &self.version);
+    if token {
+      debug.finish()
+    } else {
+      debug.finish_non_exhaustive()
+    }
+  }
 }
 
 /// Parses one complete request-line, its terminating CRLF included.
@@ -501,6 +549,112 @@ mod tests {
     assert_eq!(
       (ftp.scheme(), ftp.authority(), ftp.path_and_query()),
       (Some("ftp"), Some("h"), Some("/p"))
+    );
+  }
+
+  // A request-line carries the request's target and so its host, path and query,
+  // which can hold a token. `Debug` of the line and of its target shows the form,
+  // the method, the version and the target's length, never the target: not as
+  // text and not as a decimal list, compact or pretty. The method is a `token`
+  // and prints, as the version does.
+  #[test]
+  fn debug_prints_the_form_and_lengths_and_no_target_text() {
+    use crate::debug_probe::{Rendered, assert_withholds_all};
+
+    fn check(line: &[u8], target: &str, markers: &[&str]) {
+      let parsed = parse_request_line(line).unwrap();
+      assert_withholds_all(&parsed.target, line, markers);
+      assert_withholds_all(&parsed, line, markers);
+      assert_eq!(Rendered::debug(&parsed.target).as_str(), target);
+      assert_eq!(
+        Rendered::debug(&parsed).as_str(),
+        Rendered::new(format_args!(
+          "RequestLine {{ method: {:?}, target: {target}, version: Http11 }}",
+          parsed.method
+        ))
+        .as_str()
+      );
+    }
+
+    // The target texts are 25 bytes (`/PATH-MARKER?QUERY-MARKER`), 38
+    // (`http://HOST-MARKER.example/PATH-MARKER`) and 23
+    // (`HOST-MARKER.example:443`).
+    check(
+      b"GET /PATH-MARKER?QUERY-MARKER HTTP/1.1\r\n",
+      "Origin { path_and_query_len: 25, .. }",
+      &["PATH-MARKER", "QUERY-MARKER"],
+    );
+    check(
+      b"GET http://HOST-MARKER.example/PATH-MARKER HTTP/1.1\r\n",
+      "Absolute { uri_len: 38, .. }",
+      &["HOST-MARKER", "PATH-MARKER"],
+    );
+    check(
+      b"CONNECT HOST-MARKER.example:443 HTTP/1.1\r\n",
+      "Authority { host_port_len: 23, .. }",
+      &["HOST-MARKER"],
+    );
+    check(b"OPTIONS * HTTP/1.1\r\n", "Asterisk", &[]);
+  }
+
+  // The fields of a `RequestLine` are public, so a caller can build one the
+  // parser never saw, with a method that holds a path and a token (RFC 9110 §9.1
+  // makes a method a `token`, and a space is not a `tchar`). `Debug` prints a
+  // method only when it is a token and its length otherwise, so neither the line
+  // nor the `StartLine` that holds it prints that path or token. The control is
+  // a method that is a token, which prints.
+  #[test]
+  fn debug_prints_a_method_only_when_it_is_a_token() {
+    use crate::{
+      debug_probe::{Rendered, assert_withholds_all},
+      event::StartLine,
+    };
+
+    const FORGED: &str = "GET /MARKER?x";
+    let target = Target::Origin {
+      path_and_query: "/",
+    };
+
+    let forged = RequestLine {
+      method: FORGED,
+      target,
+      version: Version::Http11,
+    };
+    assert!(!is_token(FORGED.as_bytes()));
+    assert_withholds_all(&forged, FORGED.as_bytes(), &["MARKER"]);
+    assert_withholds_all(&StartLine::Request(forged), FORGED.as_bytes(), &["MARKER"]);
+    // `"GET /MARKER?x"` is 13 bytes.
+    assert_eq!(
+      Rendered::debug(&forged).as_str(),
+      "RequestLine { method_len: 13, target: Origin { path_and_query_len: 1, .. }, version: Http11, .. }"
+    );
+
+    // Not a token either: empty, and a line break.
+    for (method, len) in [("", 0), ("GET\r\nX", 6)] {
+      let line = RequestLine {
+        method,
+        target,
+        version: Version::Http11,
+      };
+      assert_eq!(
+        Rendered::debug(&line).as_str(),
+        Rendered::new(format_args!(
+          "RequestLine {{ method_len: {len}, target: Origin {{ path_and_query_len: 1, .. }}, version: Http11, .. }}"
+        ))
+        .as_str()
+      );
+    }
+
+    // The control: a token prints as it always did.
+    let patch = RequestLine {
+      method: "PATCH",
+      target,
+      version: Version::Http11,
+    };
+    assert!(is_token(b"PATCH"));
+    assert_eq!(
+      Rendered::debug(&patch).as_str(),
+      "RequestLine { method: \"PATCH\", target: Origin { path_and_query_len: 1, .. }, version: Http11 }"
     );
   }
 

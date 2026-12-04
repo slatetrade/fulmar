@@ -53,6 +53,11 @@ pub mod retry_after;
 pub mod status;
 pub mod validator;
 
+// Test-only: the fixed-buffer formatter the `Debug` redaction tests share. It
+// allocates nothing, so those tests run on the bare `no_std` tier as well.
+#[cfg(test)]
+mod debug_probe;
+
 /// Leaf-path forwarders for the `no-panic` link-time test. Gated behind
 /// `test-no-panic`, doc-hidden, and exempt from semver.
 // The module name carries the leading-underscore marker `h1-proto` and

@@ -958,7 +958,7 @@ impl<'a> PartEncoding<'a> {
 ///
 /// Borrows out of the body [`ByteRangesReader::new`] was given, not out of the
 /// reader, so parts outlive no cursor and several may be held at once.
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 pub struct Part<'a> {
   /// §15.3.7.2's per-part `Content-Range`, which that section makes a MUST.
   content_range: ContentRange<'a>,
@@ -969,6 +969,53 @@ pub struct Part<'a> {
   content_transfer_encoding: PartEncoding<'a>,
   /// Everything between the part's header block and the delimiter that ends it.
   content: &'a [u8],
+}
+
+impl core::fmt::Debug for Part<'_> {
+  /// The content's length, the `Content-Range` as `RangeSummary` prints it, and
+  /// whether a `Content-Type` was read; never a content byte, a unit or span
+  /// this crate does not read, a media type or a transfer-encoding name.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Part")
+      .field("content_len", &self.content.len())
+      .field("content_range", &RangeSummary(self.content_range))
+      .field("has_content_type", &self.content_type.is_some())
+      .finish_non_exhaustive()
+  }
+}
+
+/// A part's `Content-Range` as `Part`'s `Debug` prints it.
+///
+/// `ContentRange`'s own `Debug` is exempt, as a single value a caller asked
+/// for, and prints the span of a unit this crate does not read as the sender
+/// wrote it. A part's `Debug` is not that: it prints the numbers a `bytes`
+/// range holds, and for any other unit the lengths of its name and span.
+struct RangeSummary<'a>(ContentRange<'a>);
+
+impl core::fmt::Debug for RangeSummary<'_> {
+  /// The positions and lengths of a `bytes` range or an unsatisfied one, and
+  /// the unit's and span's lengths and whether the span is unsatisfied for any
+  /// other unit; never the unit or the span.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let range = &self.0;
+    if let Some(span) = range.other_range_resp() {
+      f.debug_struct("Other")
+        .field("unit_len", &range.unit().len())
+        .field("span_len", &span.len())
+        .field("unsatisfied", &range.is_unsatisfied())
+        .finish_non_exhaustive()
+    } else if let Some((first, last)) = range.incl_range() {
+      f.debug_struct("Range")
+        .field("first", &first)
+        .field("last", &last)
+        .field("complete", &range.complete_length())
+        .finish_non_exhaustive()
+    } else {
+      f.debug_struct("Unsatisfied")
+        .field("complete", &range.complete_length())
+        .finish_non_exhaustive()
+    }
+  }
 }
 
 impl<'a> Part<'a> {
@@ -1359,7 +1406,7 @@ impl<'a> Part<'a> {
 /// delimiters and §14.6 adds no other framing, so honouring a length inside a
 /// part would let one sender's arithmetic disagree with the boundary the same
 /// sender wrote.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ByteRangesReader<'a> {
   /// The whole body, given once at [`ByteRangesReader::new`].
   body: &'a [u8],
@@ -1404,6 +1451,22 @@ pub struct ByteRangesReader<'a> {
   /// the close-delimiter answers `Ok(None)` again, and the framer is never fed
   /// after its `finish`: every call that finishes the framer sets this.
   terminal: Option<Result<(), RangeError>>,
+}
+
+impl core::fmt::Debug for ByteRangesReader<'_> {
+  /// The body's length, the framer's state, how far it has been fed, whether a
+  /// part has been handed back, and the answer that ended the body; never a
+  /// byte of the body. The framer's `Debug` prints counters and the delimiter's
+  /// length, and no delimiter byte.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ByteRangesReader")
+      .field("body_len", &self.body.len())
+      .field("core", &self.core)
+      .field("fed", &self.fed)
+      .field("emitted", &self.emitted)
+      .field("terminal", &self.terminal)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> ByteRangesReader<'a> {
@@ -3659,13 +3722,14 @@ fn past_crlf(body: &[u8], from: usize) -> Option<usize> {
 ///   of the fresh reader: every `next()` up to the first `Err` or `Ok(None)`,
 ///   and one call more.
 ///
-/// Every answer is written as `{:?}`, so a record holds each field of a
-/// [`Part`] and not only its content. Escaping leaves no TAB and no line break
-/// in the first two fields, and no answer's `{:?}` writes either.
+/// Every answer is written as `{:?}`, with its [`Part`] written whole by
+/// `golden::whole`, so a record holds each field of a part and not only its
+/// content. Escaping leaves no TAB and no line break in the first two fields,
+/// and no answer's text writes either.
 #[cfg(all(test, feature = "std"))]
 pub(super) mod golden {
   use super::{
-    BaseByteRangesReader, ByteRangesReader, CRLF, DASHES, Delimiter, RangeError, Scan,
+    BaseByteRangesReader, ByteRangesReader, CRLF, DASHES, Delimiter, Part, RangeError, Scan,
     delimiter_line, is_boundary, past_crlf,
   };
 
@@ -3696,8 +3760,29 @@ pub(super) mod golden {
     Some((boundary, body))
   }
 
+  /// `answer` as a derived `{:?}` wrote it, with its part, when it has one,
+  /// written whole: every field, the content included.
+  ///
+  /// `Debug` of a `Part` prints the content's length and never its bytes, and a
+  /// record, or a comparison of two readers, that held only that would pass a
+  /// reader whose content differs. So the part is written here, field by field,
+  /// as the derive wrote it, and no record in the golden file changes.
+  pub(crate) fn whole(answer: &Result<Option<Part<'_>>, RangeError>) -> String {
+    match answer {
+      Ok(Some(part)) => std::format!(
+        "Ok(Some(Part {{ content_range: {:?}, content_type: {:?}, \
+         content_transfer_encoding: {:?}, content: {:?} }}))",
+        part.content_range,
+        part.content_type,
+        part.content_transfer_encoding,
+        part.content
+      ),
+      other => std::format!("{other:?}"),
+    }
+  }
+
   /// Every answer a clone of `reader` gives, up to the first `Err` or
-  /// `Ok(None)` and one call more, each as `{:?}`.
+  /// `Ok(None)` and one call more, each written by [`whole`].
   ///
   /// # Panics
   ///
@@ -3712,7 +3797,7 @@ pub(super) mod golden {
     loop {
       assert!(answers.len() < cap, "{cap} calls and no terminal answer");
       let answer = probe.next();
-      answers.push(std::format!("{answer:?}"));
+      answers.push(whole(&answer));
       if past_terminal {
         return answers;
       }

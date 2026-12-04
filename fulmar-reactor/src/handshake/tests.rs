@@ -440,3 +440,137 @@ async fn sixty_subprotocol_offers_survive_the_driver() {
   assert_eq!(client.negotiated.subprotocol(), Some("p59"));
   assert_eq!(server.negotiated.subprotocol(), Some("p59"));
 }
+
+// What no `Debug` of a pending accept or its summary may print: the stream, a
+// frame the client pipelined behind its request, the four fields of the
+// request, and what the options carry.
+const MARKERS: [&str; 8] = [
+  "STREAM-MARKER",
+  "FRAME-MARKER",
+  "PATH-MARKER",
+  "QUERY-MARKER",
+  "HOST-MARKER",
+  "ORIGIN-MARKER",
+  "OFFER-MARKER",
+  "COOKIE-MARKER",
+];
+
+/// A caller's stream that prints, as a transport can, what it holds.
+struct Leaky;
+
+impl core::fmt::Debug for Leaky {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.write_str("STREAM-MARKER")
+  }
+}
+
+/// A caller's stream with no `Debug` impl at all.
+struct Opaque;
+
+fn marked_summary() -> crate::RequestSummary {
+  crate::RequestSummary {
+    path: SmolStr::new("/PATH-MARKER"),
+    query: Some(SmolStr::new("token=QUERY-MARKER")),
+    host: SmolStr::new("HOST-MARKER.example"),
+    origin: Some(SmolStr::new("https://ORIGIN-MARKER.example")),
+  }
+}
+
+fn marked_options() -> AcceptOptions {
+  AcceptOptions::default()
+    .with_supported_subprotocols(["OFFER-MARKER"])
+    .with_extra_header("Set-Cookie", "s=COOKIE-MARKER")
+}
+
+#[test]
+fn request_summary_debug_prints_lengths_and_flags_and_no_value() {
+  use crate::debug_probe::assert_withholds_all;
+
+  let summary = marked_summary();
+  let input = MARKERS.join(" ");
+  assert_withholds_all(&summary, input.as_bytes(), &MARKERS);
+  assert_eq!(
+    summary.path(),
+    "/PATH-MARKER",
+    "the control: the summary holds it"
+  );
+  assert_eq!(
+    format!("{summary:?}"),
+    format!(
+      "RequestSummary {{ path_len: {}, has_query: true, host_len: {}, has_origin: true, .. }}",
+      summary.path().len(),
+      summary.host().len()
+    )
+  );
+
+  let bare = crate::RequestSummary {
+    path: SmolStr::new("/"),
+    query: None,
+    host: SmolStr::new("h"),
+    origin: None,
+  };
+  assert_eq!(
+    format!("{bare:?}"),
+    "RequestSummary { path_len: 1, has_query: false, host_len: 1, has_origin: false, .. }"
+  );
+}
+
+// A pending accept prints its handshake and summary through their own `Debug`
+// and the count of bytes the client pipelined, and none of the stream, the
+// options or those bytes. It asks nothing of the stream, so a transport with no
+// `Debug` prints too, and a transport that prints its buffers is not asked.
+#[test]
+fn pending_accept_debug_prints_counts_and_no_stream_option_or_peer_byte() {
+  use crate::debug_probe::{assert_withholds_all, shows};
+
+  let pending = crate::PendingAccept::<TokioRuntime, Leaky> {
+    stream: Leaky,
+    handshake: ServerHandshake::new(),
+    summary: marked_summary(),
+    buffered: b"FRAME-MARKER".to_vec(),
+    options: marked_options(),
+    _rt: core::marker::PhantomData,
+  };
+  let input = MARKERS.join(" ");
+  assert_withholds_all(&pending, input.as_bytes(), &MARKERS);
+  assert!(
+    shows(&pending.stream, "STREAM-MARKER"),
+    "the control: the stream prints it"
+  );
+  assert!(
+    shows(&pending.buffered, "FRAME-MARKER"),
+    "the control: the bytes are held"
+  );
+  assert!(
+    shows(&pending.options.extra_headers, "COOKIE-MARKER"),
+    "the control: the options hold the header"
+  );
+
+  let debug = format!("{pending:?}");
+  assert!(
+    debug.starts_with(&format!(
+      "PendingAccept {{ buffered_len: {}, handshake: ServerHandshake {{ ",
+      pending.buffered.len()
+    )),
+    "{debug}"
+  );
+  assert!(
+    debug.ends_with(&format!(
+      ", summary: RequestSummary {{ path_len: {}, has_query: true, host_len: {}, \
+       has_origin: true, .. }}, .. }}",
+      pending.summary.path().len(),
+      pending.summary.host().len()
+    )),
+    "{debug}"
+  );
+
+  let opaque = crate::PendingAccept::<TokioRuntime, Opaque> {
+    stream: Opaque,
+    handshake: ServerHandshake::new(),
+    summary: marked_summary(),
+    buffered: b"FRAME-MARKER".to_vec(),
+    options: marked_options(),
+    _rt: core::marker::PhantomData,
+  };
+  assert_eq!(format!("{opaque:?}"), debug);
+}

@@ -43,7 +43,6 @@ pub(crate) struct ServerOutcome {
 /// it, so those checks run there and settle INSIDE the handshake. That is why
 /// there is no decision field beside it: the answer travels in the one object
 /// that can write it, so nothing here can be paired with another handshake.
-#[derive(Debug)]
 pub(crate) struct PendingRequest {
   /// Advanced past classification, carrying its own validated answer, and owing
   /// the peer one — the 101 or the rejection is written through this same
@@ -53,6 +52,18 @@ pub(crate) struct PendingRequest {
   /// Bytes that arrived behind the request head: frames the client pipelined
   /// with its handshake, which belong to the connection machine.
   pub(crate) buffered: Vec<u8>,
+}
+
+impl core::fmt::Debug for PendingRequest {
+  /// The handshake and the summary through their own `Debug`, and the pipelined
+  /// byte count; never the pipelined bytes, which are the peer's first frames.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("PendingRequest")
+      .field("handshake", &self.handshake)
+      .field("summary", &self.summary)
+      .field("buffered_len", &self.buffered.len())
+      .finish_non_exhaustive()
+  }
 }
 
 // One head's growth is bounded by the proto handshake, not here: `handle` is

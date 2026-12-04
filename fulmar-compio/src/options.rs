@@ -5,7 +5,12 @@ use core::time::Duration;
 use smol_str::SmolStr;
 
 /// Client options for [`connect`](crate::connect) / [`client`](crate::client).
-#[derive(Debug, Clone, Default)]
+///
+/// `Debug` prints counts and flags: how many subprotocols and extra headers are
+/// set, the timers and the cap, and whether a deflate offer and a TLS connector
+/// are set. It prints no subprotocol name and no header, because the extra
+/// headers are the caller's `Authorization` and `Cookie`.
+#[derive(Clone, Default)]
 pub struct ClientOptions {
   pub(crate) subprotocols: Vec<SmolStr>,
   pub(crate) extra_headers: Vec<(SmolStr, SmolStr)>,
@@ -16,6 +21,26 @@ pub struct ClientOptions {
   pub(crate) deflate: Option<websocket_proto::negotiation::DeflateOffer>,
   #[cfg(feature = "tls")]
   pub(crate) tls: Option<compio_tls::TlsConnector>,
+}
+
+impl core::fmt::Debug for ClientOptions {
+  /// The subprotocol and extra-header counts, the timers and the cap, and
+  /// whether a deflate offer and a TLS connector are set; never a name or a
+  /// header.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("ClientOptions");
+    debug
+      .field("subprotocol_count", &self.subprotocols.len())
+      .field("extra_header_count", &self.extra_headers.len())
+      .field("keepalive", &self.keepalive)
+      .field("close_timeout", &self.close_timeout)
+      .field("max_message_size", &self.max_message_size);
+    #[cfg(feature = "deflate")]
+    debug.field("deflate_offered", &self.deflate.is_some());
+    #[cfg(feature = "tls")]
+    debug.field("tls", &self.tls.is_some());
+    debug.finish_non_exhaustive()
+  }
 }
 
 impl ClientOptions {
@@ -100,7 +125,12 @@ impl ClientOptions {
 }
 
 /// Server options for [`accept`](crate::accept).
-#[derive(Debug, Clone, Default)]
+///
+/// `Debug` prints counts and flags: how many subprotocols and extra response
+/// headers are set, the timers and the cap, and whether a deflate policy is set.
+/// It prints no subprotocol name and no header, because the extras can carry a
+/// `Set-Cookie`.
+#[derive(Clone, Default)]
 pub struct AcceptOptions {
   pub(crate) supported_subprotocols: Vec<SmolStr>,
   pub(crate) extra_headers: Vec<(SmolStr, SmolStr)>,
@@ -109,6 +139,26 @@ pub struct AcceptOptions {
   pub(crate) max_message_size: Option<usize>,
   #[cfg(feature = "deflate")]
   pub(crate) deflate: Option<websocket_proto::negotiation::ServerDeflateConfig>,
+}
+
+impl core::fmt::Debug for AcceptOptions {
+  /// The supported-subprotocol and extra-header counts, the timers and the cap,
+  /// and whether a deflate policy is set; never a name or a header.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("AcceptOptions");
+    debug
+      .field(
+        "supported_subprotocol_count",
+        &self.supported_subprotocols.len(),
+      )
+      .field("extra_header_count", &self.extra_headers.len())
+      .field("keepalive", &self.keepalive)
+      .field("close_timeout", &self.close_timeout)
+      .field("max_message_size", &self.max_message_size);
+    #[cfg(feature = "deflate")]
+    debug.field("deflate_configured", &self.deflate.is_some());
+    debug.finish_non_exhaustive()
+  }
 }
 
 impl AcceptOptions {
@@ -181,3 +231,6 @@ impl AcceptOptions {
     self
   }
 }
+
+#[cfg(test)]
+mod tests;

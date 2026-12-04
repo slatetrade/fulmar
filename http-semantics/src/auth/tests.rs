@@ -3560,6 +3560,174 @@ fn a_walk_that_stops_on_a_fault_says_so() {
   assert_eq!(params.walk.stop, Some(Stop::Spent));
 }
 
+// `Debug` is what a trace line prints, and a credential's body is the secret: a
+// `token68`, or a Digest `response`, `nonce` or `cnonce`. A `Credential`
+// prints its scheme, how many field-line regions its body spans, how many bytes
+// that is and whether it is a `token68`, and an `AuthParam` its name and its
+// value's length. Neither prints a byte of the body, as text or as the decimal
+// list a derived `Debug` of its bytes prints, compact or pretty. Each marker is
+// in the input the value was read from, and the check sees a marker there.
+// `BodyLines`'s own `Debug` prints content on purpose, and these never reach
+// it. Every value is formatted into a fixed buffer, so the test runs on every
+// tier.
+#[test]
+fn debug_prints_the_scheme_and_lengths_and_no_credential_byte() {
+  use crate::debug_probe::{Rendered, assert_withholds_all};
+
+  // A parameter list on one line: the body is 70 bytes after `Digest `.
+  let line: &[u8] =
+    b"Digest username=\"USER-MARKER\", nonce=\"NONCE-MARKER\", response=RESPONSE-MARKER";
+  let credential = credentials(line).unwrap();
+  assert_eq!(credential.scheme(), b"Digest");
+  assert_eq!(credential.params().count(), 3);
+  assert_withholds_all(
+    &credential,
+    line,
+    &["USER-MARKER", "NONCE-MARKER", "RESPONSE-MARKER"],
+  );
+  assert_eq!(
+    Rendered::debug(&credential).as_str(),
+    "Credential { scheme: \"Digest\", body_lines: 1, body_len: 70, has_token68: false, .. }"
+  );
+
+  // A `token68`, which is the whole secret of Basic and Bearer: the body is 16
+  // bytes after `Basic `.
+  let line: &[u8] = b"Basic TOKEN68-MARKER==";
+  let credential = credentials(line).unwrap();
+  assert_eq!(credential.token68(), Some(&b"TOKEN68-MARKER=="[..]));
+  assert_withholds_all(&credential, line, &["TOKEN68-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&credential).as_str(),
+    "Credential { scheme: \"Basic\", body_lines: 1, body_len: 16, has_token68: true, .. }"
+  );
+
+  // A list one field line carries the start of and a second carries the rest
+  // of: two regions of 22 and 46 bytes, 68 in all.
+  let first: &[u8] = b"Digest username=\"USER-MARKER\"";
+  let second: &[u8] = b"nonce=\"NONCE-MARKER\", response=RESPONSE-MARKER";
+  let credential = read_credential([first, second]).unwrap();
+  assert_eq!(credential.body.len, 2);
+  assert_eq!(credential.params().count(), 3);
+  assert_withholds_all(&credential, first, &["USER-MARKER"]);
+  assert_withholds_all(&credential, second, &["NONCE-MARKER", "RESPONSE-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&credential).as_str(),
+    "Credential { scheme: \"Digest\", body_lines: 2, body_len: 68, has_token68: false, .. }"
+  );
+
+  // A challenge the walk cut out of a longer value holds less than its line:
+  // `Digest` is not part of this one's body, and neither is `realm=z`.
+  let line: &[u8] = b"Basic a=SECRET-MARKER, Digest realm=z";
+  let [Some(Ok(credential)), Some(Ok(next)), None] = walk::<3>([line]) else {
+    panic!("two challenges");
+  };
+  assert_eq!(credential.scheme(), b"Basic");
+  assert_eq!(next.scheme(), b"Digest");
+  assert_withholds_all(&credential, line, &["SECRET-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&credential).as_str(),
+    "Credential { scheme: \"Basic\", body_lines: 1, body_len: 15, has_token68: false, .. }"
+  );
+}
+
+// One parameter is one value a caller asked for, and still a credential when it
+// is a Digest `response`: the name prints, a token and a quoted-string value
+// print as their length, and the bytes never.
+#[test]
+fn debug_of_a_parameter_prints_its_name_and_the_values_length_and_no_value_byte() {
+  use crate::debug_probe::{Rendered, assert_withholds_all};
+
+  // The quoted-string's DQUOTEs are part of the value as stored, so 17.
+  let element: &[u8] = br#"response="RESPONSE-MARKER""#;
+  let param = auth_param_alone(element).unwrap();
+  assert!(matches!(param.value(), Ok(ParamValue::Quoted(v)) if v == b"RESPONSE-MARKER"));
+  assert_withholds_all(&param, element, &["RESPONSE-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&param).as_str(),
+    "AuthParam { name: \"response\", value_len: 17, .. }"
+  );
+
+  // A bare token is 12.
+  let element: &[u8] = b"nonce=NONCE-MARKER";
+  let param = auth_param_alone(element).unwrap();
+  assert!(matches!(param.value(), Ok(ParamValue::Token(v)) if v == b"NONCE-MARKER"));
+  assert_withholds_all(&param, element, &["NONCE-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&param).as_str(),
+    "AuthParam { name: \"nonce\", value_len: 12, .. }"
+  );
+}
+
+// The walk over a credential's parameters holds the credential's body, so it
+// prints where it is and how much is left, and never what is left: not before
+// the first parameter, not between two, not at the end. The two endings are
+// told apart by the one fact the walk records, and a `token68` is spent before
+// it begins.
+#[test]
+fn debug_of_a_parameter_walk_prints_the_cursor_and_no_credential_byte() {
+  use crate::debug_probe::{Rendered, assert_withholds_all};
+
+  let first: &[u8] = b"Digest username=\"USER-MARKER\"";
+  let second: &[u8] = b"nonce=\"NONCE-MARKER\", response=RESPONSE-MARKER";
+  let credential = read_credential([first, second]).unwrap();
+  let markers = ["USER-MARKER", "NONCE-MARKER", "RESPONSE-MARKER"];
+
+  let mut params = credential.params();
+  assert_withholds_all(&params, first, &markers[..1]);
+  assert_withholds_all(&params, second, &markers[1..]);
+  assert_eq!(
+    Rendered::debug(&params).as_str(),
+    "AuthParamIter { line: 0, at: 0, regions: 2, remaining_len: 68, stop: None, .. }"
+  );
+
+  assert_eq!(
+    params.next().map(|param| param.name()),
+    Some(&b"username"[..])
+  );
+  assert_withholds_all(&params, first, &markers[..1]);
+  assert_withholds_all(&params, second, &markers[1..]);
+  let between = Rendered::debug(&params);
+  assert!(
+    between.as_str().starts_with("AuthParamIter { line: "),
+    "{}",
+    between.as_str()
+  );
+  assert!(
+    between.as_str().contains("regions: 2, remaining_len: "),
+    "{}",
+    between.as_str()
+  );
+  assert!(between.as_str().contains("stop: None, .. }"));
+  assert!(!between.as_str().contains("remaining_len: 68"));
+
+  assert_eq!(params.next().map(|param| param.name()), Some(&b"nonce"[..]));
+  assert_eq!(
+    params.next().map(|param| param.name()),
+    Some(&b"response"[..])
+  );
+  assert!(params.next().is_none());
+  assert_withholds_all(&params, first, &markers[..1]);
+  assert_withholds_all(&params, second, &markers[1..]);
+  let spent = Rendered::debug(&params);
+  assert!(
+    spent
+      .as_str()
+      .contains("remaining_len: 0, stop: Some(Spent), .. }"),
+    "{}",
+    spent.as_str()
+  );
+
+  // A `token68` body is spent before its walk begins: the walk says so, and
+  // prints no byte of the secret it was spent on.
+  let line: &[u8] = b"Basic TOKEN68-MARKER==";
+  let params = credentials(line).unwrap().params();
+  assert_withholds_all(&params, line, &["TOKEN68-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&params).as_str(),
+    "AuthParamIter { line: 0, at: 0, regions: 1, remaining_len: 16, stop: Some(Spent), .. }"
+  );
+}
+
 /// Tests that read a formatted value: gated to the tiers with a heap, since the
 /// bare `no_std` tier has neither an allocator nor the `alloc as std` alias.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]

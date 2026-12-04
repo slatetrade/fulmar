@@ -3051,6 +3051,75 @@ fn one_list_member_written_two_ways_is_compared_by_its_pieces() {
   assert_eq!(tight.params().count(), spaced.params().count());
 }
 
+// A `ParamIter` holds the text of a member's parameters, which is every
+// parameter's name and value. `Debug` of it prints how many bytes of that text
+// are left, where the cursor is and whether the walk is done, and never a byte
+// of the text: not as text and not as the decimal list a derived `Debug` of its
+// bytes prints, compact or pretty, before the walk, between two parameters or
+// after the last. The markers are in the input and are what the walk hands
+// back, so the check is not vacuous.
+#[test]
+fn debug_of_a_parameter_walk_prints_the_cursor_and_no_parameter_byte() {
+  use crate::debug_probe::{Rendered, assert_withholds_all};
+
+  let field: &[u8] = b"ext; name=NAME-MARKER; value=\"VALUE-MARKER\"";
+  let member = parameterised_list([field], ParamSyntax::Parameter)
+    .next()
+    .unwrap()
+    .unwrap();
+  let mut params = member.params();
+  let whole = params.params.len();
+  assert!(whole > 0);
+  assert_withholds_all(&params, field, &["NAME-MARKER", "VALUE-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&params).as_str(),
+    Rendered::new(format_args!(
+      "ParamIter {{ remaining_len: {whole}, at: 0, done: false, .. }}"
+    ))
+    .as_str()
+  );
+
+  assert!(matches!(
+    params.next(),
+    Some(Ok((b"name", ParamValue::Token(b"NAME-MARKER"))))
+  ));
+  assert_withholds_all(&params, field, &["NAME-MARKER", "VALUE-MARKER"]);
+  assert!(params.at > 0);
+  assert_eq!(
+    Rendered::debug(&params).as_str(),
+    Rendered::new(format_args!(
+      "ParamIter {{ remaining_len: {}, at: {}, done: false, .. }}",
+      whole.saturating_sub(params.at),
+      params.at
+    ))
+    .as_str()
+  );
+
+  assert!(matches!(
+    params.next(),
+    Some(Ok((b"value", ParamValue::Quoted(b"VALUE-MARKER"))))
+  ));
+  assert!(params.next().is_none());
+  assert_withholds_all(&params, field, &["NAME-MARKER", "VALUE-MARKER"]);
+  assert!(
+    Rendered::debug(&params)
+      .as_str()
+      .ends_with("done: true, .. }"),
+    "{}",
+    Rendered::debug(&params).as_str()
+  );
+
+  // A member with no parameters has nothing to walk.
+  let bare = parameterised_list([b"ext".as_slice()], ParamSyntax::Parameter)
+    .next()
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    Rendered::debug(&bare.params()).as_str(),
+    "ParamIter { remaining_len: 0, at: 0, done: true, .. }"
+  );
+}
+
 /// Tests that collect into a `Vec`: gated to the tiers that have a heap, since
 /// the bare `no_std` tier has neither an allocator nor the `alloc as std` alias.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]

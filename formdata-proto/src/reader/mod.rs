@@ -451,7 +451,7 @@ impl<S> FormData<S> {
 /// This departs from RFC 2046 §5.1.1, whose `multipart-body` holds at least
 /// one `body-part`, for interoperability. A caller that needs a part counts
 /// the `Part`s it sees.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub enum Event<'e> {
   /// A part begins, and this is its head, read.
   Part(Part<'e>),
@@ -465,6 +465,22 @@ pub enum Event<'e> {
   /// The form has ended at its close-delimiter line. Nothing after that line
   /// is read, though [`Limits::max_total_bytes`] still counts it.
   End,
+}
+
+impl core::fmt::Debug for Event<'_> {
+  /// The variant, a part through its own `Debug`, which prints flags and no
+  /// name or filename, and a content run's length; never a content byte.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Part(part) => f.debug_tuple("Part").field(part).finish(),
+      Self::Data(data) => f
+        .debug_struct("Data")
+        .field("len", &data.len())
+        .finish_non_exhaustive(),
+      Self::PartEnd => f.write_str("PartEnd"),
+      Self::End => f.write_str("End"),
+    }
+  }
 }
 
 /// A cursor over the events one input proves, or the end of the body proves.

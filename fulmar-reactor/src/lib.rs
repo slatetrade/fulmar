@@ -4,6 +4,8 @@
 
 mod conn;
 #[cfg(test)]
+mod debug_probe;
+#[cfg(test)]
 mod duplex;
 mod error;
 mod handshake;
@@ -127,7 +129,12 @@ pub async fn accept_pending<R: RuntimeLite, S: Duplex>(
 /// An upgrade request that has been read but not yet answered. Inspect
 /// [`request`](Self::request), then [`accept`](Self::accept) or
 /// [`reject`](Self::reject).
-#[derive(Debug)]
+///
+/// `Debug` prints the handshake and the request summary through their own
+/// `Debug`, and how many bytes the client pipelined behind its request. It
+/// prints no stream, no option and no pipelined byte: the stream is the
+/// caller's, the options carry the response headers, and the pipelined bytes
+/// are the peer's first frames.
 pub struct PendingAccept<R, S> {
   stream: S,
   /// Classified, carrying RFC 6455 §4.2.2's request-bound answer — settled
@@ -141,6 +148,18 @@ pub struct PendingAccept<R, S> {
   buffered: Vec<u8>,
   options: AcceptOptions,
   _rt: PhantomData<fn() -> R>,
+}
+
+impl<R, S> core::fmt::Debug for PendingAccept<R, S> {
+  /// The pipelined byte count, the handshake and the summary through their own
+  /// `Debug`; never the stream, the options or the pipelined bytes.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("PendingAccept")
+      .field("buffered_len", &self.buffered.len())
+      .field("handshake", &self.handshake)
+      .field("summary", &self.summary)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<R: RuntimeLite, S: Duplex> PendingAccept<R, S> {
@@ -286,12 +305,29 @@ pub mod smol {
 /// The borrowed request view dies with the handshake buffer; this carries
 /// the routing-relevant fields. Applications that need arbitrary request
 /// headers should drive the [`proto`] handshake machines directly.
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the lengths of the path and the host and whether a query and
+/// an origin are present. It prints none of the four: the path and the query can
+/// carry a token, and the caller reads them through the accessors.
+#[derive(Clone)]
 pub struct RequestSummary {
   pub(crate) path: smol_str::SmolStr,
   pub(crate) query: Option<smol_str::SmolStr>,
   pub(crate) host: smol_str::SmolStr,
   pub(crate) origin: Option<smol_str::SmolStr>,
+}
+
+impl core::fmt::Debug for RequestSummary {
+  /// The path's and the host's lengths and whether a query and an origin are
+  /// present; never any of the four.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("RequestSummary")
+      .field("path_len", &self.path.len())
+      .field("has_query", &self.query.is_some())
+      .field("host_len", &self.host.len())
+      .field("has_origin", &self.origin.is_some())
+      .finish_non_exhaustive()
+  }
 }
 
 impl RequestSummary {

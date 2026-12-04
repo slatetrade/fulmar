@@ -5,7 +5,9 @@ use derive_more::{Display, IsVariant, TryUnwrap};
 
 /// A parsed (or to-be-encoded) frame header. RSV bits and reserved opcodes
 /// are carried losslessly; the connection layer applies policy.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+///
+/// `Debug` prints whether the frame is masked and never the masking key.
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub struct FrameHeader {
   fin: bool,
   rsv1: bool,
@@ -14,6 +16,33 @@ pub struct FrameHeader {
   opcode: Opcode,
   mask: Option<[u8; 4]>,
   payload_len: u64,
+}
+
+impl core::fmt::Debug for FrameHeader {
+  /// The flags, the opcode, the payload length and whether the frame is masked;
+  /// never the masking key.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    // Exhaustive, with no `..`: a field added to `FrameHeader` does not compile
+    // here until it is printed or this impl says why it is not.
+    let Self {
+      fin,
+      rsv1,
+      rsv2,
+      rsv3,
+      opcode,
+      mask,
+      payload_len,
+    } = *self;
+    f.debug_struct("FrameHeader")
+      .field("fin", &fin)
+      .field("rsv1", &rsv1)
+      .field("rsv2", &rsv2)
+      .field("rsv3", &rsv3)
+      .field("opcode", &opcode)
+      .field("masked", &mask.is_some())
+      .field("payload_len", &payload_len)
+      .finish_non_exhaustive()
+  }
 }
 
 impl FrameHeader {
@@ -455,6 +484,50 @@ mod tests {
       Decoded::Incomplete(m) => m.at_least(),
       Decoded::Complete(_) => panic!("unexpectedly complete"),
     }
+  }
+
+  // The masking key is the sender's, and a server's `Debug` of a client's header
+  // would otherwise print it. `masked` says whether there is one. A decoded header
+  // and the `Decoded` that carries it print the same.
+  #[test]
+  fn debug_prints_whether_the_frame_is_masked_and_never_the_key() {
+    use crate::debug_probe::shows_bytes;
+
+    const KEY: [u8; 4] = [0xC3, 0x5A, 0x96, 0x1E];
+    let masked = FrameHeader::new(Opcode::Text, 5).with_mask(Some(KEY));
+    assert_eq!(
+      format!("{masked:?}"),
+      "FrameHeader { fin: true, rsv1: false, rsv2: false, rsv3: false, opcode: Text, \
+       masked: true, payload_len: 5, .. }"
+    );
+    assert!(!shows_bytes(&masked, &KEY));
+    assert!(
+      shows_bytes(&masked.mask(), &KEY),
+      "the control: the key, printed as a derived impl prints it"
+    );
+
+    let plain = FrameHeader::new(Opcode::Binary, 0).with_fin(false);
+    assert_eq!(
+      format!("{plain:?}"),
+      "FrameHeader { fin: false, rsv1: false, rsv2: false, rsv3: false, opcode: Binary, \
+       masked: false, payload_len: 0, .. }"
+    );
+
+    let mut wire = [0u8; 14];
+    let n = masked.encode(&mut wire).unwrap();
+    assert!(shows_bytes(&wire[..n], &KEY), "the key is on the wire");
+    let decoded = FrameHeader::decode(&wire[..n]).unwrap();
+    assert!(!shows_bytes(&decoded, &KEY));
+    let debug = format!("{decoded:?}");
+    assert!(
+      debug.starts_with("Complete(DecodedHeader { header: FrameHeader { "),
+      "{debug}"
+    );
+    assert!(debug.contains("masked: true"), "{debug}");
+    let Decoded::Complete(complete) = decoded else {
+      panic!("a whole header decodes")
+    };
+    assert!(!shows_bytes(&complete, &KEY));
   }
 
   #[test]

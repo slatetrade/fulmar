@@ -122,7 +122,11 @@ impl ConnectionConfig {
 
 /// The WebSocket connection state machine. `I` is the caller's monotonic
 /// clock; `Ro` is the [`role`] (client or server), fixed at the type level.
-#[derive(Debug)]
+///
+/// `Debug` prints the lifecycle, the frame and message states with their
+/// lengths, counts and flags, and whether a close deadline is armed. It prints
+/// no buffer, no masking key, no carried character and no payload: they are
+/// the peer's bytes.
 pub struct Connection<I, Ro> {
   pub(crate) role: Ro,
   pub(crate) config: ConnectionConfig,
@@ -143,6 +147,69 @@ pub struct Connection<I, Ro> {
   /// compared against and why it is an `I` rather than an `Option<I>`.
   pub(crate) last_now: I,
   pub(crate) _clock: core::marker::PhantomData<I>,
+}
+
+impl<I, Ro: core::fmt::Debug> core::fmt::Debug for Connection<I, Ro> {
+  /// The role through its own `Debug`, the lifecycle, the frame and message
+  /// states with their lengths, how many control bytes and owed pongs are held,
+  /// the send flags and whether a close deadline is armed; never a buffer, a
+  /// masking key, a carried character or a payload.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    // Exhaustive, with no `..`: a field added to `Connection`, `RecvState` or
+    // `SendState` does not compile here until it is printed or this impl says
+    // why it is not.
+    let Self {
+      role,
+      config: _,
+      #[cfg(feature = "deflate")]
+        deflate: _,
+      recv,
+      send,
+      lifecycle,
+      close_deadline,
+      next_keepalive: _,
+      last_now: _,
+      _clock: _,
+    } = self;
+    let recv::RecvState {
+      frame,
+      message,
+      utf8: _,
+      text_carry: _,
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        pong_overflow: _,
+      control_buf: _,
+      control_len,
+      #[cfg(feature = "deflate")]
+        inflate: _,
+      #[cfg(feature = "deflate")]
+        inflate_poisoned: _,
+    } = recv;
+    let send::SendState {
+      message: _,
+      pending_close,
+      pending_pong,
+      pongs_before_close: _,
+      close_sent,
+      queued_code: _,
+      pending_ping,
+      #[cfg(feature = "deflate")]
+        deflate: _,
+    } = send;
+    f.debug_struct("Connection")
+      .field("role", role)
+      .field("lifecycle", lifecycle)
+      .field("frame", &recv::FrameDebug(frame))
+      .field("message", message)
+      .field("control_len", control_len)
+      .field("pong_queue_len", &recv.queued_pongs())
+      .field("pending_close", &pending_close.is_some())
+      .field("pending_pong", &pending_pong.is_some())
+      .field("pending_ping", pending_ping)
+      .field("close_sent", close_sent)
+      .field("close_deadline_set", &close_deadline.is_some())
+      .finish_non_exhaustive()
+  }
 }
 
 /// What [`Connection::handle_timeout`] refuses.
@@ -644,6 +711,27 @@ pub(crate) mod tests {
     out
   }
 
+  /// Builds one UNMASKED frame (server→client direction) into a `Vec`.
+  pub(crate) fn unmasked_frame(opcode: Opcode, fin: bool, payload: &[u8]) -> Vec<u8> {
+    let header =
+      FrameHeader::new(opcode, u64::try_from(payload.len()).unwrap_or(u64::MAX)).with_fin(fin);
+    let mut out = vec![0u8; header.header_len() + payload.len()];
+    let n = header.encode(&mut out).unwrap();
+    out[n..].copy_from_slice(payload);
+    out
+  }
+
+  /// A fresh client-role connection for testing. Its RNG, `CountingRng`, has no
+  /// `Debug` impl.
+  pub(crate) fn client() -> Connection<TestInstant, Client<CountingRng>> {
+    Connection::new(
+      &Negotiated::none(),
+      ConnectionConfig::default(),
+      Client::new(CountingRng(0)),
+      TestInstant(0),
+    )
+  }
+
   /// Deterministic RngCore: fills with a repeating counter.
   pub(crate) struct CountingRng(pub(crate) u8);
 
@@ -756,6 +844,37 @@ pub(crate) mod tests {
     assert_eq!(conn.poll_timeout(), Some(TestInstant(12_000_000)));
   }
 
+  /// Every field of `conn`, rendered as the derived `Debug` of its parts renders
+  /// it: the buffers, the keys and the instants that `Connection`'s own `Debug`
+  /// withholds included. That `Debug` prints counts and flags, so a comparison
+  /// over it would miss a refusal that changed a payload or a deadline; this is
+  /// what makes the comparison byte-for-byte. Exhaustive, so a field added to
+  /// `Connection` does not compile here until it is rendered.
+  #[cfg(not(feature = "assert-contracts"))]
+  fn snapshot<I: core::fmt::Debug, Ro: core::fmt::Debug>(conn: &Connection<I, Ro>) -> String {
+    let Connection {
+      role,
+      config,
+      #[cfg(feature = "deflate")]
+      deflate,
+      recv,
+      send,
+      lifecycle,
+      close_deadline,
+      next_keepalive,
+      last_now,
+      _clock: _,
+    } = conn;
+    #[allow(unused_mut)]
+    let mut out = format!(
+      "{role:?} {config:?} {recv:?} {send:?} {lifecycle:?} {close_deadline:?} \
+       {next_keepalive:?} {last_now:?}"
+    );
+    #[cfg(feature = "deflate")]
+    out.push_str(&format!(" {deflate:?}"));
+    out
+  }
+
   /// The monotonicity contract, at all FOUR entry points that take a `now`.
   ///
   /// Four entry points over three refusal sites: `handle` and `observe` are
@@ -763,7 +882,7 @@ pub(crate) mod tests {
   /// here rather than assumed to inherit it — a later edit could give it a
   /// body of its own.
   ///
-  /// The state comparison is a `Debug` render taken before and after, which is
+  /// The state comparison is a `snapshot` taken before and after, which is
   /// the cheapest thing that is actually BYTE-identical rather than
   /// spot-checked: it covers the lifecycle, both deadlines, the outbound
   /// control slot, the frame and message cursors and the recorded instant at
@@ -790,7 +909,7 @@ pub(crate) mod tests {
       while ev.next().is_some() {}
     }
 
-    let snapshot = format!("{conn:?}");
+    let before = snapshot(&conn);
     let mut out = [0u8; 32];
     let mut more = masked_frame(Opcode::Ping, true, b"xyz");
     let more_before = more.clone();
@@ -801,7 +920,7 @@ pub(crate) mod tests {
       Err(HandleError::ClockWentBackwards)
     ));
     assert_eq!(more, more_before, "a refused handle unmasks nothing");
-    assert_eq!(format!("{conn:?}"), snapshot);
+    assert_eq!(snapshot(&conn), before);
 
     // `poll_transmit`: refused, and nothing is written or dequeued — the pong
     // is still owed.
@@ -810,14 +929,14 @@ pub(crate) mod tests {
       Err(EncodeError::ClockWentBackwards)
     ));
     assert_eq!(out, [0u8; 32], "a refused drain writes nothing");
-    assert_eq!(format!("{conn:?}"), snapshot);
+    assert_eq!(snapshot(&conn), before);
 
     // `handle_timeout`: refused, no timer moves.
     assert!(matches!(
       conn.handle_timeout(TestInstant(1_999)),
       Err(TimeoutError::ClockWentBackwards)
     ));
-    assert_eq!(format!("{conn:?}"), snapshot);
+    assert_eq!(snapshot(&conn), before);
 
     // `observe`: the fourth entry point, sharing `handle`'s refusal site.
     assert!(matches!(
@@ -825,7 +944,7 @@ pub(crate) mod tests {
       Err(HandleError::ClockWentBackwards)
     ));
     assert_eq!(more, more_before, "a refused observe reads nothing either");
-    assert_eq!(format!("{conn:?}"), snapshot);
+    assert_eq!(snapshot(&conn), before);
 
     // EQUAL is accepted at all four, which is the shape a driver that reads
     // its clock once per wakeup and fans it across a batch depends on.
@@ -1024,6 +1143,232 @@ pub(crate) mod tests {
     }
     assert!(conn.is_terminal());
     assert_eq!(conn.poll_timeout(), None);
+  }
+
+  /// The masking key `masked_frame_payload` signs its frames with.
+  const WIRE_KEY: [u8; 4] = [0x37, 0xFA, 0x21, 0x3D];
+
+  // A connection prints its state as names, counts and flags, and none of what
+  // the peer sent: not the header bytes held so far, not the masking key, not a
+  // carried character, not a control payload, owed or queued, and not a close
+  // reason. Each state below is one the derived `Debug` printed bytes in, and
+  // each has its control: the test-only derived `Debug` of the receive or send
+  // state shows the marker, so a pass is not a finder that finds nothing.
+  #[test]
+  fn connection_debug_prints_names_counts_and_flags_and_no_peer_bytes() {
+    use crate::{
+      debug_probe::{shows, shows_bytes},
+      frame::{CloseCode, Opcode},
+    };
+
+    // Idle: the whole line, which names every field the impl prints.
+    let conn = server();
+    assert_eq!(
+      format!("{conn:?}"),
+      "Connection { role: Server, lifecycle: Open, frame: Header { len: 0, .. }, \
+       message: Idle, control_len: 0, pong_queue_len: 0, pending_close: false, \
+       pending_pong: false, pending_ping: false, close_sent: false, \
+       close_deadline_set: false, .. }"
+    );
+    // A client's role prints as its name alone, over an RNG with no `Debug`.
+    assert!(
+      format!("{:?}", client()).starts_with("Connection { role: Client { .. }, lifecycle: Open, ")
+    );
+
+    // A header cut off inside the masking key: what is held is the peer's.
+    let mut conn = server();
+    let wire = masked_frame(Opcode::Text, true, b"TEXT-MARKER");
+    assert!(drain(&mut conn, &wire[..3]).is_empty());
+    assert!(
+      shows_bytes(&conn.recv, &wire[..3]),
+      "the control: the staged header is in the state"
+    );
+    assert!(!shows_bytes(&conn, &wire[..3]));
+    assert!(format!("{conn:?}").contains("frame: Header { len: 3, .. }"));
+
+    // A payload cut off: five of its eleven bytes arrived and were delivered.
+    drain(&mut conn, &wire[3..11]);
+    let debug = format!("{conn:?}");
+    assert!(
+      debug.contains("frame: DataPayload { remaining: 6, offset: 5, fin: true, masked: true, .. }"),
+      "{debug}"
+    );
+    assert!(
+      debug.contains(
+        "message: InMessage { kind: Text, compressed: false, received: 5, skipped: false }"
+      ),
+      "{debug}"
+    );
+    assert!(
+      shows_bytes(&conn.recv, &WIRE_KEY),
+      "the control: the key is in the state"
+    );
+    assert!(!shows_bytes(&conn, &WIRE_KEY));
+
+    // A character cut off between two calls: its first two bytes are carried.
+    let mut conn = server();
+    let wire = masked_frame(Opcode::Text, false, "A\u{20AC}".as_bytes());
+    drain(&mut conn, &wire[..wire.len() - 1]);
+    let carried = &"\u{20AC}".as_bytes()[..2];
+    assert!(
+      shows_bytes(&conn.recv, carried),
+      "the control: the carry is in the state"
+    );
+    assert!(!shows_bytes(&conn, carried));
+
+    // A control payload cut off: six of a ping's eleven bytes are held.
+    let mut conn = server();
+    let wire = masked_frame(Opcode::Ping, true, b"PING-MARKER");
+    drain(&mut conn, &wire[..12]);
+    let debug = format!("{conn:?}");
+    assert!(
+      debug.contains(
+        "frame: ControlPayload { opcode: Ping, remaining: 5, offset: 6, masked: true, .. }"
+      ),
+      "{debug}"
+    );
+    assert!(debug.contains("control_len: 6, "), "{debug}");
+    assert!(
+      shows(&conn.recv, "PING-M"),
+      "the control: the payload is in the state"
+    );
+    assert!(!shows(&conn, "PING-M"));
+
+    // Two pings in: the first echo waits in the send slot, the second behind it.
+    let mut conn = server();
+    let mut wire = masked_frame(Opcode::Ping, true, b"PING-ONE");
+    wire.extend(masked_frame(Opcode::Ping, true, b"PING-TWO"));
+    drain(&mut conn, &wire);
+    let debug = format!("{conn:?}");
+    assert!(
+      debug.contains(
+        "control_len: 0, pong_queue_len: 1, pending_close: false, pending_pong: true, \
+         pending_ping: false, close_sent: false, close_deadline_set: false, .. }"
+      ),
+      "{debug}"
+    );
+    assert!(
+      shows(&conn.send, "PING-ONE"),
+      "the control: the slot holds it"
+    );
+    assert!(
+      shows(&conn.recv, "PING-TWO"),
+      "the control: the queue holds it"
+    );
+    assert!(!shows(&conn, "PING-ONE"));
+    assert!(!shows(&conn, "PING-TWO"));
+
+    // A close queued with a reason, then drained: the deadline is armed.
+    let mut conn = server();
+    conn.close(CloseCode::Normal, "CLOSE-MARKER").unwrap();
+    let debug = format!("{conn:?}");
+    assert!(debug.contains("lifecycle: CloseSent, "), "{debug}");
+    assert!(
+      debug.contains(
+        "pending_close: true, pending_pong: false, pending_ping: false, close_sent: false, \
+         close_deadline_set: false, .. }"
+      ),
+      "{debug}"
+    );
+    assert!(
+      shows(&conn.send, "CLOSE-MARKER"),
+      "the control: the queued close holds the reason"
+    );
+    assert!(!shows(&conn, "CLOSE-MARKER"));
+    let mut out = [0u8; 32];
+    assert!(
+      conn
+        .poll_transmit(TestInstant(0), &mut out)
+        .unwrap()
+        .is_some()
+    );
+    let debug = format!("{conn:?}");
+    assert!(
+      debug.ends_with("close_sent: true, close_deadline_set: true, .. }"),
+      "{debug}"
+    );
+  }
+
+  // An event prints its variant and the lengths of what it carries, and none of
+  // the payload: not text, not binary, not a ping's or a pong's, and not a close
+  // reason. The wire is a client's view of a server, so it is unmasked and the
+  // markers sit in it as written; the check finds them there, and in a derived
+  // `Debug` of it, before it asks that the events print none.
+  #[test]
+  fn event_debug_prints_lengths_and_no_payload_bytes() {
+    use crate::{
+      debug_probe::assert_withholds_all,
+      frame::{CloseCode, Opcode, encode_close_payload},
+    };
+
+    const MARKERS: [&str; 5] = [
+      "TEXT-MARKER",
+      "BINARY-MARKER",
+      "PING-MARKER",
+      "PONG-MARKER",
+      "REASON-MARKER",
+    ];
+    let mut close = [0u8; 125];
+    let n = encode_close_payload(CloseCode::Normal, "REASON-MARKER", &mut close).unwrap();
+    let mut wire = unmasked_frame(Opcode::Text, true, b"TEXT-MARKER");
+    wire.extend(unmasked_frame(Opcode::Binary, true, b"BINARY-MARKER"));
+    wire.extend(unmasked_frame(Opcode::Ping, true, b"PING-MARKER"));
+    wire.extend(unmasked_frame(Opcode::Pong, true, b"PONG-MARKER"));
+    wire.extend(unmasked_frame(Opcode::Close, true, &close[..n]));
+    let input = wire.clone();
+
+    let mut conn = client();
+    let mut events = conn.handle(TestInstant(0), &mut wire).unwrap();
+    let mut seen = Vec::new();
+    while let Some(event) = events.next() {
+      assert_withholds_all(&event, &input, &MARKERS);
+      seen.push(format!("{event:?}"));
+    }
+    assert_eq!(
+      seen,
+      [
+        "MessageStart(MessageStart { kind: Text, compressed: false, skipped: false })",
+        "TextChunk(TextChunk { len: 11, .. })",
+        "MessageEnd",
+        "MessageStart(MessageStart { kind: Binary, compressed: false, skipped: false })",
+        "BinaryChunk { len: 13, .. }",
+        "MessageEnd",
+        "Ping(ControlPayload { len: 11, .. })",
+        "Pong(ControlPayload { len: 11, .. })",
+        "CloseReceived(CloseReceived { code: Normal, reason_len: 13, .. })",
+        "Closed(Closed { code: Normal, clean: true })",
+      ]
+    );
+  }
+
+  // A text chunk that completes a character split across two calls counts the
+  // carried bytes with the body: the length is of the run the caller reads, not
+  // of the part of it this call brought.
+  #[test]
+  fn a_text_chunk_counts_the_character_carried_from_the_last_call() {
+    use crate::frame::Opcode;
+
+    let whole = unmasked_frame(Opcode::Text, true, "A\u{20AC}B".as_bytes());
+    let (first, second) = whole.split_at(2 + 3);
+    let mut conn = client();
+    let mut lens = Vec::new();
+    for part in [first, second] {
+      let mut bytes = part.to_vec();
+      let mut events = conn.handle(TestInstant(0), &mut bytes).unwrap();
+      while let Some(event) = events.next() {
+        if let Event::TextChunk(chunk) = event {
+          let len = chunk.prefix().len() + chunk.body().len();
+          assert_eq!(
+            format!("{event:?}"),
+            format!("TextChunk(TextChunk {{ len: {len}, .. }})")
+          );
+          lens.push((chunk.prefix().to_owned(), len));
+        }
+      }
+    }
+    // "A" is whole in the first call; the second finishes the euro sign, three
+    // bytes, and brings the "B".
+    assert_eq!(lens, [(String::new(), 1), ("\u{20AC}".to_owned(), 4)]);
   }
 
   mod properties {

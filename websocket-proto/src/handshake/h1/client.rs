@@ -526,10 +526,32 @@ impl core::fmt::Debug for ClientProgress<'_> {
 }
 
 /// A completed client handshake.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` says whether a subprotocol was negotiated and never which one: the
+/// name is the server's, and a deployment can carry a token in it. On the
+/// `deflate` tier it prints the agreed parameters, which are window sizes and
+/// flags.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClientComplete {
   negotiated: Negotiated,
   consumed: usize,
+}
+
+impl core::fmt::Debug for ClientComplete {
+  /// Whether a subprotocol was negotiated, never which, the agreed deflate
+  /// parameters on the `deflate` tier, and the consumed byte count.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("ClientComplete");
+    debug.field(
+      "subprotocol_selected",
+      &self.negotiated.subprotocol().is_some(),
+    );
+    #[cfg(feature = "deflate")]
+    debug.field("deflate", &self.negotiated.deflate());
+    debug
+      .field("consumed", &self.consumed)
+      .finish_non_exhaustive()
+  }
 }
 
 impl ClientComplete {
@@ -2079,9 +2101,9 @@ mod tests {
   /// neither as text nor as the decimal byte list a derived `Debug` prints. A
   /// 401 carries its challenge, and a 101 can carry a cookie.
   ///
-  /// The 101 selects neither a subprotocol nor an extension: `ClientComplete`
-  /// prints what was negotiated, by design, so this test's subjects there are
-  /// the cookie and the reason phrase.
+  /// The 101 selects neither a subprotocol nor an extension, so this test's
+  /// subjects there are the cookie and the reason phrase; the selected
+  /// subprotocol is `a_completed_handshake_prints_no_subprotocol`'s.
   #[test]
   fn debug_shows_no_field_value_and_no_reason_phrase() {
     let refusal: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
@@ -2118,7 +2140,7 @@ mod tests {
     assert_eq!(
       complete.negotiated(),
       &Negotiated::none(),
-      "nothing negotiated, so `complete` prints no field"
+      "nothing negotiated"
     );
     for (name, value) in head.headers() {
       assert_withheld(&debug, name, value);
@@ -2129,6 +2151,43 @@ mod tests {
       "{debug}"
     );
     assert!(debug.ends_with(", field_count: 4, .. }"), "{debug}");
+  }
+
+  /// A completed handshake says whether a subprotocol was negotiated and never
+  /// which one, as itself and inside the `ClientProgress` that carries it. The
+  /// name is the server's choice among the offers, and a deployment can carry a
+  /// token in it. `Negotiated`, which the caller reads the name from, prints it:
+  /// that is the control, and it is why the test selects a name at all.
+  #[test]
+  fn a_completed_handshake_prints_no_subprotocol() {
+    use crate::debug_probe::{assert_withholds_all, shows};
+
+    let mut out = [0u8; 1024];
+    let (_, mut pending) = marked_handshake().encode_request(&mut out).unwrap();
+    let response = response_for(&pending, "Sec-WebSocket-Protocol: OFFER-MARKER\r\n");
+    let progress = pending.handle(&response).unwrap();
+    assert_withholds_all(&progress, &response, &["OFFER-MARKER"]);
+    let ClientProgress::Complete { complete, .. } = progress else {
+      panic!("the 101 is the switch")
+    };
+
+    assert_eq!(complete.negotiated().subprotocol(), Some("OFFER-MARKER"));
+    assert!(
+      shows(complete.negotiated(), "OFFER-MARKER"),
+      "the control: the exempt `Negotiated` prints the name"
+    );
+    assert_withholds_all(&complete, &response, &["OFFER-MARKER"]);
+    #[cfg(feature = "deflate")]
+    let deflate = "deflate: None, ";
+    #[cfg(not(feature = "deflate"))]
+    let deflate = "";
+    assert_eq!(
+      format!("{complete:?}"),
+      format!(
+        "ClientComplete {{ subprotocol_selected: true, {deflate}consumed: {}, .. }}",
+        complete.consumed()
+      )
+    );
   }
 
   /// What `marked_handshake` is configured with, none of which a `Debug` may

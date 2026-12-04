@@ -438,6 +438,12 @@ impl<'a> ConnectRequestFields<'a> {
     Self { headers }
   }
 
+  /// How many header fields the list holds, pseudo-headers included. A count
+  /// and nothing of the fields: what `Debug` of a request view prints.
+  pub(crate) const fn field_count(&self) -> usize {
+    self.headers.len()
+  }
+
   /// `:method` — RFC 9113 §8.3.1 makes every pseudo-header a singleton.
   pub(crate) fn method(self) -> FieldValue<impl Iterator<Item = &'a str> + Clone> {
     list(self.headers, ":method")

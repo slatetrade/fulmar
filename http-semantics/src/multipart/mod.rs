@@ -437,7 +437,7 @@ impl<S: AsMut<[u8]>> Framer<S> {
 /// and `PartEnd`, and then `End`. Adjacent `Data` carry one part's content in
 /// order. Where one input ended and the next began is not part of the content,
 /// so join them to have it whole.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Event<'e> {
   /// A part begins, and this is its head, read whole.
   PartStart(PartHead<'e>),
@@ -451,6 +451,22 @@ pub enum Event<'e> {
   End,
 }
 
+impl core::fmt::Debug for Event<'_> {
+  /// The variant, a head through its own `Debug`, which prints a length, and a
+  /// content run's length; never a byte of either.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::PartStart(head) => f.debug_tuple("PartStart").field(head).finish(),
+      Self::Data(data) => f
+        .debug_struct("Data")
+        .field("len", &data.len())
+        .finish_non_exhaustive(),
+      Self::PartEnd => f.write_str("PartEnd"),
+      Self::End => f.write_str("End"),
+    }
+  }
+}
+
 /// A part's head, raw: every byte from the one after its delimiter line to the
 /// last one before the blank line's CRLF.
 ///
@@ -458,10 +474,20 @@ pub enum Event<'e> {
 /// colon, and lines holding a bare CR, a bare LF or any other octet are all
 /// among them, because what a head may hold is the layer above's decision.
 /// Lines end at CRLF only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PartHead<'e> {
   /// The head's bytes, each field line with its CRLF.
   bytes: &'e [u8],
+}
+
+impl core::fmt::Debug for PartHead<'_> {
+  /// The head's length; never a field line, which carries a part's name, its
+  /// filename and its content type.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("PartHead")
+      .field("len", &self.bytes.len())
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'e> PartHead<'e> {
@@ -506,10 +532,19 @@ impl<'e> PartHead<'e> {
 /// The lines of a [`PartHead`], in order, each without its CRLF.
 ///
 /// Returned by [`PartHead::fields`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Fields<'e> {
   /// The lines not yet handed out.
   rest: &'e [u8],
+}
+
+impl core::fmt::Debug for Fields<'_> {
+  /// How many bytes of field lines are left; never a line.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Fields")
+      .field("remaining_len", &self.rest.len())
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'e> Iterator for Fields<'e> {

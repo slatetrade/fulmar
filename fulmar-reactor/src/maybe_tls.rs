@@ -9,7 +9,10 @@ use std::{
 };
 
 /// Plain TCP (`ws://`) or TLS over TCP (`wss://`, feature `tls`).
-#[derive(Debug)]
+///
+/// `Debug` prints the variant alone and asks nothing of `S`. It prints neither
+/// the stream nor the TLS session over it: a stream the caller supplies prints
+/// what it likes, and a TLS session can hold buffered plaintext.
 pub enum MaybeTls<S> {
   /// `ws://`.
   Plain(S),
@@ -17,6 +20,17 @@ pub enum MaybeTls<S> {
   #[cfg(feature = "tls")]
   #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
   Tls(Box<futures_rustls::client::TlsStream<S>>),
+}
+
+impl<S> core::fmt::Debug for MaybeTls<S> {
+  /// The variant's name alone; never the stream or the TLS session.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Plain(_) => f.debug_struct("Plain").finish_non_exhaustive(),
+      #[cfg(feature = "tls")]
+      Self::Tls(_) => f.debug_struct("Tls").finish_non_exhaustive(),
+    }
+  }
 }
 
 impl<S: futures_util::AsyncRead + futures_util::AsyncWrite + Unpin> futures_util::AsyncRead
@@ -60,3 +74,6 @@ impl<S: futures_util::AsyncRead + futures_util::AsyncWrite + Unpin> futures_util
     }
   }
 }
+
+#[cfg(test)]
+mod tests;

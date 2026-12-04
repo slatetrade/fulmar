@@ -618,7 +618,7 @@ pub struct ValueSpansFieldLines;
 /// spelled them. A caller compares [`name`](Self::name) with
 /// [`crate::grammar::eq_ignore_ascii`] and the value as [`ParamValue`]'s own
 /// doc directs.
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 pub struct AuthParam<'a> {
   /// The `token` in front of the `=`.
   name: &'a [u8],
@@ -627,6 +627,18 @@ pub struct AuthParam<'a> {
   /// [`value`](Self::value) re-derives everything else from these, so nothing
   /// about the walk that produced them is stored beside them.
   value: &'a [u8],
+}
+
+impl core::fmt::Debug for AuthParam<'_> {
+  /// The name and the value's length; never the value, which is a credential
+  /// in a Digest `response`, `nonce` or `cnonce`. The name is a `token`, which
+  /// cannot carry a line break, and is not secret.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("AuthParam")
+      .field("name", &crate::media::ascii(self.name))
+      .field("value_len", &self.value.len())
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> AuthParam<'a> {
@@ -1263,7 +1275,7 @@ fn token68(value: &[u8], at: usize) -> Option<&[u8]> {
 /// holds the `BWS` spans no rule makes significant, and which line each region
 /// came from. [`scheme_is`](Self::scheme_is) is the scheme comparison this
 /// type offers, and [`AuthParam`] says what to do with a parameter.
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 pub struct Credential<'a> {
   /// The `auth-scheme` token, always on the credential's first line: a `token`
   /// carries no comma, so nothing can hold a scheme open across §5.2's join.
@@ -1272,6 +1284,21 @@ pub struct Credential<'a> {
   body: BodyLines<'a>,
   /// The `token68` reading, when that is the one §11.2's choice takes.
   token68: Option<&'a [u8]>,
+}
+
+impl core::fmt::Debug for Credential<'_> {
+  /// The scheme, how many field-line regions the body spans and how many bytes
+  /// it holds, and whether it is a `token68`; never the `token68` or any other
+  /// byte of the body. The scheme is a `token`, which cannot carry a line
+  /// break, and is not secret.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Credential")
+      .field("scheme", &crate::media::ascii(self.scheme))
+      .field("body_lines", &self.body.len)
+      .field("body_len", &self.body.remaining_len(0, 0))
+      .field("has_token68", &self.token68.is_some())
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> Credential<'a> {
@@ -1415,6 +1442,9 @@ struct BodyLines<'a> {
 impl core::fmt::Debug for BodyLines<'_> {
   /// The credential's own bytes, entry by entry — the same regions a reader of
   /// this body sees, rather than the uncut lines they are stored as.
+  ///
+  /// It prints content on purpose, and no public `Debug` reaches it: a
+  /// `Credential` and an `AuthParamIter` print lengths.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_list()
       .entries((0..self.len).map(|at| self.cut(at)))
@@ -1485,6 +1515,17 @@ impl<'a> BodyLines<'a> {
       return region.get(..self.held).unwrap_or(region);
     }
     region
+  }
+
+  /// How many of the credential's bytes lie from offset `at` of region `line`
+  /// to its end: every [`cut`](Self::cut) region from `line` on, less `at`.
+  /// `remaining_len(0, 0)` is the credential's whole body.
+  fn remaining_len(&self, line: usize, at: usize) -> usize {
+    (line..self.len)
+      .fold(0usize, |bytes, region| {
+        bytes.saturating_add(self.cut(region).len())
+      })
+      .saturating_sub(at)
   }
 }
 
@@ -1743,9 +1784,26 @@ impl<'a> BodyCheck<'a> {
 /// validated when the [`Credential`] was built — see
 /// [`Credential::params`]. A caller therefore reads a parameter list without
 /// deciding what to do about a fault that has already been reported once.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthParamIter<'a> {
   walk: ParamWalk<'a>,
+}
+
+impl core::fmt::Debug for AuthParamIter<'_> {
+  /// The walk's cursor, how many regions the body spans, how many bytes of it
+  /// are left, and how the walk ended once it has; never a byte of the body.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("AuthParamIter")
+      .field("line", &self.walk.line)
+      .field("at", &self.walk.at)
+      .field("regions", &self.walk.body.len)
+      .field(
+        "remaining_len",
+        &self.walk.body.remaining_len(self.walk.line, self.walk.at),
+      )
+      .field("stop", &self.walk.stop)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> Iterator for AuthParamIter<'a> {

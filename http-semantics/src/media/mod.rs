@@ -338,8 +338,25 @@ enum MediaParams<'a> {
 /// `parameter := attribute "=" value` and RFC 9110 §5.6.6's
 /// `parameter = parameter-name "=" parameter-value` name a token and either a
 /// token or a quoted-string, and only what may sit BETWEEN those pieces differs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MediaTypeParams<'a>(MediaTypeParamsInner<'a>);
+
+impl core::fmt::Debug for MediaTypeParams<'_> {
+  /// The walk's grammar and, through the walk's own `Debug`, how much
+  /// parameter text is left and where the cursor is; never a parameter.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut walk = f.debug_struct("MediaTypeParams");
+    match &self.0 {
+      MediaTypeParamsInner::Http(params) => {
+        walk.field("http", params);
+      }
+      MediaTypeParamsInner::Mime(params) => {
+        walk.field("mime", params);
+      }
+    }
+    walk.finish_non_exhaustive()
+  }
+}
 
 /// Which walk a [`MediaTypeParams`] is driving.
 #[derive(Debug, Clone)]
@@ -678,7 +695,7 @@ fn mime_type_and_subtype(value: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 /// before returning, and it turns any `Err` into a refusal of the whole value —
 /// so what a caller sees is that refusal, and a re-walk of a value that survived
 /// it yields only `Ok`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct MimeParams<'a> {
   /// What is left of the value: `*( [CFWS] ";" [CFWS] parameter ) [CFWS]`.
   rest: &'a [u8],
@@ -686,6 +703,17 @@ struct MimeParams<'a> {
   /// fault — nothing behind a `;` this walk could not read is a parameter it
   /// could.
   done: bool,
+}
+
+impl core::fmt::Debug for MimeParams<'_> {
+  /// How many bytes of the value are left and whether the walk is done; never
+  /// the bytes, which hold each parameter's name and value.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("MimeParams")
+      .field("remaining_len", &self.rest.len())
+      .field("done", &self.done)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> MimeParams<'a> {

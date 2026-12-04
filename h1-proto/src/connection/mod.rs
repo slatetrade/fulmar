@@ -797,7 +797,7 @@ impl TransitionRefused {
 /// would need a queue of outstanding requests here, which is a storage decision
 /// for the task that adds the request API rather than something the receive path
 /// can invent.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) struct Exchange {
   /// The id every item of this exchange carries. [`Item::Switched`] is not one
   /// of them: RFC 9110 §7.8's switch ends HTTP framing on the CONNECTION rather
@@ -899,6 +899,37 @@ pub(crate) struct Exchange {
   /// resolved the fact lives in the decoder instead — which for a head's
   /// declaration gate is every pull until the pump reaches it.
   pub(crate) body_refused: bool,
+}
+
+impl core::fmt::Debug for Exchange {
+  /// Every fact but the head digest, which prints as whether one was folded;
+  /// never the digest, an unkeyed hash of the whole head that is invertible one
+  /// byte at a time. A digest of zero is how an exchange that folded none reads,
+  /// so the rare head that folds to zero reads the same here.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    // Exhaustive, with no `..`: a field added to `Exchange` does not compile
+    // here until it is printed or this impl says why it is not.
+    let Self {
+      id,
+      method_head,
+      connect,
+      version,
+      expect_unanswered,
+      upgrade_offered,
+      head_digest,
+      body_refused,
+    } = *self;
+    f.debug_struct("Exchange")
+      .field("id", &id)
+      .field("method_head", &method_head)
+      .field("connect", &connect)
+      .field("version", &version)
+      .field("expect_unanswered", &expect_unanswered)
+      .field("upgrade_offered", &upgrade_offered)
+      .field("has_digest", &(head_digest != 0))
+      .field("body_refused", &body_refused)
+      .finish_non_exhaustive()
+  }
 }
 
 /// Where the inbound side of the connection stands.

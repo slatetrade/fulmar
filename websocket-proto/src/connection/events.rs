@@ -101,10 +101,24 @@ impl MessageStart {
 /// complete a character split across `handle` calls; `body` is a borrowed
 /// run valid until the next [`Events::next`](super::Events) call. Their
 /// concatenation is the payload run.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+///
+/// `Debug` prints the run's length and never its text: it is the peer's message.
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct TextChunk<'a> {
   prefix: ([u8; 4], u8),
   body: &'a str,
+}
+
+impl core::fmt::Debug for TextChunk<'_> {
+  /// The run's length, the carried prefix and the body together; never the text.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("TextChunk")
+      .field(
+        "len",
+        &usize::from(self.prefix.1).saturating_add(self.body.len()),
+      )
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> TextChunk<'a> {
@@ -129,10 +143,22 @@ impl<'a> TextChunk<'a> {
 
 /// An owned-inline control payload (≤ 125 bytes), copied out of the input
 /// because a control frame may straddle `handle` calls.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+///
+/// `Debug` prints the payload's length and never its bytes, nor the unused tail
+/// of the buffer they sit in.
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct ControlPayload {
   buf: [u8; MAX_CONTROL_PAYLOAD],
   len: u8,
+}
+
+impl core::fmt::Debug for ControlPayload {
+  /// The payload's length; never its bytes.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ControlPayload")
+      .field("len", &self.len)
+      .finish_non_exhaustive()
+  }
 }
 
 impl ControlPayload {
@@ -147,10 +173,23 @@ impl ControlPayload {
 }
 
 /// The peer's close frame, decoded (reason copied inline, ≤ 123 bytes).
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+///
+/// `Debug` prints the code and the reason's length, and never the reason: it is
+/// the peer's text.
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct CloseReceived {
   code: CloseCode,
   reason: ControlPayload,
+}
+
+impl core::fmt::Debug for CloseReceived {
+  /// The close code and the reason's length; never the reason.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("CloseReceived")
+      .field("code", &self.code)
+      .field("reason_len", &self.reason.len)
+      .finish_non_exhaustive()
+  }
 }
 
 impl CloseReceived {
@@ -199,7 +238,11 @@ impl Closed {
 }
 
 /// One borrowed receive event.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, derive_more::IsVariant)]
+///
+/// `Debug` prints each variant's name and the lengths of the bytes it carries,
+/// and never a payload: a chunk, a ping, a pong and a close reason are the
+/// peer's.
+#[derive(Copy, Clone, PartialEq, Eq, derive_more::IsVariant)]
 #[non_exhaustive]
 pub enum Event<'a> {
   /// A data message began.
@@ -244,4 +287,25 @@ pub enum Event<'a> {
   CloseReceived(CloseReceived),
   /// Terminal.
   Closed(Closed),
+}
+
+impl core::fmt::Debug for Event<'_> {
+  /// The variant, with a chunk's length or its payload through its own `Debug`,
+  /// which prints a length; never a payload byte.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::MessageStart(start) => f.debug_tuple("MessageStart").field(start).finish(),
+      Self::BinaryChunk(chunk) => f
+        .debug_struct("BinaryChunk")
+        .field("len", &chunk.len())
+        .finish_non_exhaustive(),
+      Self::TextChunk(chunk) => f.debug_tuple("TextChunk").field(chunk).finish(),
+      Self::MessageEnd => f.write_str("MessageEnd"),
+      Self::MessageAbandoned => f.write_str("MessageAbandoned"),
+      Self::Ping(payload) => f.debug_tuple("Ping").field(payload).finish(),
+      Self::Pong(payload) => f.debug_tuple("Pong").field(payload).finish(),
+      Self::CloseReceived(close) => f.debug_tuple("CloseReceived").field(close).finish(),
+      Self::Closed(closed) => f.debug_tuple("Closed").field(closed).finish(),
+    }
+  }
 }

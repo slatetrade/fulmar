@@ -554,10 +554,13 @@ cfg_heap! {
   /// same way. So a caller feeding [`Connection::observe`]'s events needs no
   /// special case and no bookkeeping of its own: `push` every event.
   ///
+  /// `Debug` prints the size cap and the state, with the length of the message
+  /// held so far, as [`SliceAssembler`]'s does. It prints no text and no byte:
+  /// the message in progress is the peer's.
+  ///
   /// [`Connection::handle`]: crate::connection::Connection::handle
   /// [`Connection::observe`]: crate::connection::Connection::observe
   /// [`MessageStart::skipped`]: crate::connection::MessageStart::skipped
-  #[derive(Debug)]
   pub struct MessageAssembler {
     max_message_size: usize,
     state: AssemblerState,
@@ -565,7 +568,18 @@ cfg_heap! {
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-#[derive(Debug)]
+impl core::fmt::Debug for MessageAssembler {
+  /// The size cap and the state: idle, a text or binary message with the
+  /// length held so far, or discarding. Never the message held.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("MessageAssembler")
+      .field("max_message_size", &self.max_message_size)
+      .field("state", &self.state)
+      .finish_non_exhaustive()
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 enum AssemblerState {
   Idle,
   InText(String),
@@ -575,6 +589,20 @@ enum AssemblerState {
   /// which is already gone must not start being assembled part-way through:
   /// normal assembly resumes at the next boundary, not at the next chunk.
   Discarding,
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl core::fmt::Debug for AssemblerState {
+  /// The state's name, and for a message in progress the length held so far;
+  /// never the text or the bytes.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Idle => f.write_str("Idle"),
+      Self::InText(text) => f.debug_tuple("Text").field(&text.len()).finish(),
+      Self::InBinary(bytes) => f.debug_tuple("Binary").field(&bytes.len()).finish(),
+      Self::Discarding => f.write_str("Discarding"),
+    }
+  }
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -1734,6 +1762,51 @@ mod tests {
     let mut bytes = marker_bytes();
     debug_hides_the_buffer(SliceAssembler::new(&mut bytes[..]));
     debug_hides_the_buffer(SliceAssembler::new(Opaque(marker_bytes())));
+  }
+
+  // The assembler prints its size cap and its state, with the length of the
+  // message held so far, and never the message: it is the peer's text or bytes.
+  // The control is the state itself, which holds each marker as the test feeds it.
+  #[test]
+  fn assembler_debug_prints_the_state_and_length_and_never_the_message() {
+    use crate::debug_probe::assert_withholds_all;
+
+    let mut asm = assembler(1024);
+    assert_eq!(
+      format!("{asm:?}"),
+      "MessageAssembler { max_message_size: 1024, state: Idle, .. }"
+    );
+
+    let mut conn = server();
+    let mut head = text_frame("TEXT-MARKER", false);
+    assert!(feed(&mut conn, &mut asm, &mut head).is_none());
+    assert!(matches!(&asm.state, AssemblerState::InText(text) if text == "TEXT-MARKER"));
+    assert_eq!(
+      format!("{asm:?}"),
+      "MessageAssembler { max_message_size: 1024, state: Text(11), .. }"
+    );
+    assert_withholds_all(&asm, b"TEXT-MARKER", &["TEXT-MARKER"]);
+
+    // Abandoned, the message is dropped and the rest of it discarded.
+    asm.abandon();
+    assert_eq!(
+      format!("{asm:?}"),
+      "MessageAssembler { max_message_size: 1024, state: Discarding, .. }"
+    );
+
+    let mut asm = assembler(1024);
+    let mut conn = server();
+    let mut head = bin_frame(b"BINARY-MARKER", false);
+    assert!(feed(&mut conn, &mut asm, &mut head).is_none());
+    assert!(matches!(
+      &asm.state,
+      AssemblerState::InBinary(bytes) if bytes.as_slice() == b"BINARY-MARKER".as_slice()
+    ));
+    assert_eq!(
+      format!("{asm:?}"),
+      "MessageAssembler { max_message_size: 1024, state: Binary(13), .. }"
+    );
+    assert_withholds_all(&asm, b"BINARY-MARKER", &["BINARY-MARKER"]);
   }
 
   #[test]

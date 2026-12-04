@@ -118,6 +118,11 @@ mod base64;
 
 mod utf8;
 
+// Test-only: the check the `Debug` redaction tests share. Gated on `std` with
+// the rest of this crate's tests, which format into a `String`.
+#[cfg(all(test, feature = "std"))]
+mod debug_probe;
+
 /// WebSocket frame codec — lossless RFC 6455 §5.2 parsing and serialization.
 pub mod frame;
 

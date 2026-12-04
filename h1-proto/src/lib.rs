@@ -133,3 +133,8 @@ pub mod __no_panic_internals;
 #[doc(hidden)]
 #[path = "differential.rs"]
 pub mod __differential;
+
+// Test-only: the fixed-buffer formatter the `Debug` redaction tests share. It
+// allocates nothing, so those tests run on the bare `no_std` tier as well.
+#[cfg(test)]
+mod debug_probe;

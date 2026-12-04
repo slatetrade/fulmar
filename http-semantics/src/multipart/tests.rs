@@ -3567,6 +3567,97 @@ hunter2-s3cret\r\n\
     assert!(!holds(debug, BOUNDARY), "{debug}");
     assert!(debug.ends_with(want.text()), "{debug}");
   }
+
+  // The events a framer yields are the peer's bytes. A part's head carries its
+  // name, its filename and its content type, and a content run is the form's
+  // content, which can be a password. `Debug` of an event prints which event
+  // it is, a head's length and a content run's length, and never a byte of
+  // either: not as text and not as the decimal list a derived `Debug` of its
+  // bytes prints, compact or pretty. That goes for the head and for the walk
+  // over its lines as well. Each marker is in the body, and the check sees a
+  // marker there.
+  #[test]
+  fn an_event_a_head_and_its_lines_print_lengths_and_no_peer_byte() {
+    use crate::debug_probe::{Rendered, assert_withholds_all};
+
+    /// A part whose head holds three markers, and whose content holds one.
+    const BODY: &[u8] = b"--bnd-s3cret\r\n\
+Content-Disposition: form-data; name=\"NAME-MARKER\"; filename=\"FILE-MARKER\"\r\n\
+Content-Type: TYPE-MARKER\r\n\
+\r\n\
+CONTENT-MARKER\r\n\
+--bnd-s3cret--\r\n";
+    const MARKERS: [&str; 4] = [
+      "NAME-MARKER",
+      "FILE-MARKER",
+      "TYPE-MARKER",
+      "CONTENT-MARKER",
+    ];
+
+    let mut framer = Framer::new(BOUNDARY.as_bytes(), 256).unwrap();
+    let mut events = framer.feed(BODY);
+    let mut seen = [false; 4];
+    loop {
+      match events.next() {
+        Some(Ok(event)) => {
+          assert_withholds_all(&event, BODY, &MARKERS);
+          match event {
+            Event::PartStart(head) => {
+              seen[0] = true;
+              // The head is 103 bytes: its first line is 76 with its CRLF and
+              // its second is 27.
+              assert_eq!(head.len(), 103);
+              assert_eq!(head.header(b"content-type"), Some(&b" TYPE-MARKER"[..]));
+              assert_withholds_all(&head, BODY, &MARKERS);
+              assert_eq!(Rendered::debug(&head).as_str(), "PartHead { len: 103, .. }");
+              assert_eq!(
+                Rendered::debug(&event).as_str(),
+                "PartStart(PartHead { len: 103, .. })"
+              );
+
+              let mut fields = head.fields();
+              assert_withholds_all(&fields, BODY, &MARKERS);
+              assert_eq!(
+                Rendered::debug(&fields).as_str(),
+                "Fields { remaining_len: 103, .. }"
+              );
+              assert!(fields.next().is_some());
+              assert_withholds_all(&fields, BODY, &MARKERS);
+              assert_eq!(
+                Rendered::debug(&fields).as_str(),
+                "Fields { remaining_len: 27, .. }"
+              );
+              assert!(fields.next().is_some());
+              assert!(fields.next().is_none());
+              assert_eq!(
+                Rendered::debug(&fields).as_str(),
+                "Fields { remaining_len: 0, .. }"
+              );
+            }
+            Event::Data(data) => {
+              seen[1] = true;
+              assert!(!data.is_empty());
+              assert_eq!(
+                Rendered::debug(&event).as_str(),
+                Rendered::new(format_args!("Data {{ len: {}, .. }}", data.len())).as_str()
+              );
+            }
+            Event::PartEnd => {
+              seen[2] = true;
+              assert_eq!(Rendered::debug(&event).as_str(), "PartEnd");
+            }
+            Event::End => {
+              seen[3] = true;
+              assert_eq!(Rendered::debug(&event).as_str(), "End");
+            }
+          }
+        }
+        Some(Err(error)) => panic!("{error:?}"),
+        None => break,
+      }
+    }
+    assert_eq!(seen, [true; 4]);
+  }
 }
 
 /// The scratch rows that keep their scratch on the heap: gated to the tiers

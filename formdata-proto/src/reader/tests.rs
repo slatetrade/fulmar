@@ -2037,6 +2037,75 @@ hunter2-s3cret\r\n\
     assert!(!holds(debug, BOUNDARY), "{debug}");
     assert!(debug.contains(want.text()), "{debug}");
   }
+
+  // The events a reader yields are the peer's bytes: a part's name and
+  // filename and type, and its content, which can be a password. `Debug` of an
+  // event prints which event it is, a part through its own `Debug`, which
+  // prints flags, and a content run's length, and never a byte of any of them:
+  // not as text and not as the decimal list a derived `Debug` of its bytes
+  // prints, compact or pretty. Each marker is in the body, and the check sees
+  // a marker there.
+  #[test]
+  fn an_event_prints_flags_and_lengths_and_no_name_filename_or_content_byte() {
+    use crate::debug_probe::{Rendered, assert_withholds_all};
+
+    /// A part whose head holds three markers, and whose content holds one.
+    const BODY: &[u8] = b"--bnd-s3cret\r\n\
+Content-Disposition: form-data; name=\"NAME-MARKER\"; filename=\"FILE-MARKER\"\r\n\
+Content-Type: text/x-TYPE-MARKER\r\n\
+\r\n\
+CONTENT-MARKER\r\n\
+--bnd-s3cret--\r\n";
+    const MARKERS: [&str; 4] = [
+      "NAME-MARKER",
+      "FILE-MARKER",
+      "TYPE-MARKER",
+      "CONTENT-MARKER",
+    ];
+
+    let mut form = FormData::from_boundary(BOUNDARY.as_bytes(), Flavour::Form, ROOMY).unwrap();
+    let mut events = form.feed(BODY);
+    let mut seen = [false; 4];
+    loop {
+      match events.next() {
+        Some(Ok(event)) => {
+          assert_withholds_all(&event, BODY, &MARKERS);
+          match event {
+            Event::Part(part) => {
+              seen[0] = true;
+              assert_eq!(
+                part.name().map(|name| name.raw()),
+                Some(&b"NAME-MARKER"[..])
+              );
+              assert_eq!(
+                Rendered::debug(&event).as_str(),
+                "Part(Part { has_name: true, has_filename: true, content_type: Parsed, has_transfer_encoding: false, .. })"
+              );
+            }
+            Event::Data(data) => {
+              seen[1] = true;
+              assert!(!data.is_empty());
+              assert_eq!(
+                Rendered::debug(&event).as_str(),
+                Rendered::new(format_args!("Data {{ len: {}, .. }}", data.len())).as_str()
+              );
+            }
+            Event::PartEnd => {
+              seen[2] = true;
+              assert_eq!(Rendered::debug(&event).as_str(), "PartEnd");
+            }
+            Event::End => {
+              seen[3] = true;
+              assert_eq!(Rendered::debug(&event).as_str(), "End");
+            }
+          }
+        }
+        Some(Err(error)) => panic!("{error:?}"),
+        None => break,
+      }
+    }
+    assert_eq!(seen, [true; 4]);
+  }
 }
 
 /// The row that keeps its scratch on the heap: gated to the tiers that have

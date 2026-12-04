@@ -365,7 +365,6 @@ const CONNECT_TARGET_FORM: &str = "CONNECT request-target is not in the authorit
 /// the RFCs fixed, so a handshake shape that is worth telling a driver apart
 /// from the four here can be added without a breaking release. A consumer
 /// therefore matches with a `_` arm.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum ClientTunnelOutcome<'a> {
   /// RFC 9110 §15.2.2: the server switched, and `leftover` is the new protocol's
@@ -468,6 +467,52 @@ pub enum ClientTunnelOutcome<'a> {
   NeedMore,
 }
 
+impl core::fmt::Debug for ClientTunnelOutcome<'_> {
+  /// The variant's name, its head and status through their own `Debug`, which
+  /// print lengths, and the length of the bytes behind the head; never those
+  /// bytes, which are the new protocol's, the tunnel's or the refusal's content.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Switched { head, leftover } => f
+        .debug_struct("Switched")
+        .field("head", head)
+        .field("leftover_len", &leftover.len())
+        .finish_non_exhaustive(),
+      Self::Tunneled {
+        head,
+        status,
+        leftover,
+      } => f
+        .debug_struct("Tunneled")
+        .field("head", head)
+        .field("status", status)
+        .field("leftover_len", &leftover.len())
+        .finish_non_exhaustive(),
+      Self::Interim {
+        head,
+        status,
+        leftover,
+      } => f
+        .debug_struct("Interim")
+        .field("head", head)
+        .field("status", status)
+        .field("leftover_len", &leftover.len())
+        .finish_non_exhaustive(),
+      Self::Refused {
+        head,
+        status,
+        leftover,
+      } => f
+        .debug_struct("Refused")
+        .field("head", head)
+        .field("status", status)
+        .field("leftover_len", &leftover.len())
+        .finish_non_exhaustive(),
+      Self::NeedMore => f.write_str("NeedMore"),
+    }
+  }
+}
+
 /// Server-side classification of a tunnel request. `leftover` is REQUIRED here
 /// too: after a CONNECT head the client may already have sent tunnel bytes, and
 /// after an upgrade request it may have pipelined frames of the protocol it is
@@ -482,7 +527,6 @@ pub enum ClientTunnelOutcome<'a> {
 ///
 /// `#[non_exhaustive]` for the same reason [`ClientTunnelOutcome`] is: these are
 /// classifications this core reports, not a set the RFCs closed.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum ServerTunnelRequest<'a> {
   /// RFC 9110 §7.8: a bodiless request stating both halves of an upgrade offer.
@@ -520,6 +564,38 @@ pub enum ServerTunnelRequest<'a> {
   /// Consumes 0, and re-offering says the same thing: the fact it reports is the
   /// transport's, and that does not change.
   Closed,
+}
+
+impl core::fmt::Debug for ServerTunnelRequest<'_> {
+  /// The variant's name, its head and request-line through their own `Debug`,
+  /// which print lengths, and the length of the bytes behind the head; never
+  /// those bytes, which are what the client pipelined behind its request.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Upgrade {
+        head,
+        request,
+        leftover,
+      } => f
+        .debug_struct("Upgrade")
+        .field("head", head)
+        .field("request", request)
+        .field("leftover_len", &leftover.len())
+        .finish_non_exhaustive(),
+      Self::Connect {
+        head,
+        request,
+        leftover,
+      } => f
+        .debug_struct("Connect")
+        .field("head", head)
+        .field("request", request)
+        .field("leftover_len", &leftover.len())
+        .finish_non_exhaustive(),
+      Self::NeedMore => f.write_str("NeedMore"),
+      Self::Closed => f.write_str("Closed"),
+    }
+  }
 }
 
 /// Where the ONE handshake this connection carries stands.
@@ -693,7 +769,7 @@ pub(crate) enum TunnelPhase {
 }
 
 /// What the handshake in flight is, in the facts its answer depends on.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) struct Handshake {
   /// RFC 9110 §9.3.6's CONNECT tunnel rather than §7.8's protocol upgrade —
   /// which decides whether the answer is a 2xx or the 101, and which response
@@ -738,6 +814,31 @@ pub(crate) struct Handshake {
   ///
   /// [`Exchange::head_digest`]: super::Exchange::head_digest
   head_digest: u64,
+}
+
+impl core::fmt::Debug for Handshake {
+  /// Every fact but the head digest, which prints as whether one was folded;
+  /// never the digest, an unkeyed hash of the whole head that is invertible one
+  /// byte at a time. A digest of zero is how a handshake that folded none reads,
+  /// so the rare head that folds to zero reads the same here.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    // Exhaustive, with no `..`: a field added to `Handshake` does not compile
+    // here until it is printed or this impl says why it is not.
+    let Self {
+      connect,
+      interim_owed,
+      version,
+      exchange,
+      head_digest,
+    } = *self;
+    f.debug_struct("Handshake")
+      .field("connect", &connect)
+      .field("interim_owed", &interim_owed)
+      .field("version", &version)
+      .field("exchange", &exchange)
+      .field("has_digest", &(head_digest != 0))
+      .finish_non_exhaustive()
+  }
 }
 
 #[cfg(test)]

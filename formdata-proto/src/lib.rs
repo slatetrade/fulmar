@@ -156,6 +156,11 @@ mod limits;
 mod reader;
 mod value;
 
+// Test-only: the fixed-buffer formatter the `Debug` redaction tests share. It
+// allocates nothing, so those tests run on the bare `no_std` tier as well.
+#[cfg(test)]
+mod debug_probe;
+
 pub use boundary::{MAX_BOUNDARY, read_boundary};
 pub use error::{DecodeTooLong, FormDataError, PartField};
 pub use head::{Part, PartContentType};

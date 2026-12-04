@@ -22,9 +22,19 @@ pub trait Role: sealed::Sealed {
 /// The client role: owns the masking-key RNG. RFC 6455 §10.3 requires keys
 /// be unpredictable — supply a CSPRNG-quality source for public-internet
 /// connections.
-#[derive(Debug)]
+///
+/// `Debug` prints `Client { .. }` and asks nothing of `R`: the RNG is the
+/// masking-key source, and what a caller-supplied one prints of its state is not
+/// this crate's to decide.
 pub struct Client<R> {
   rng: R,
+}
+
+impl<R> core::fmt::Debug for Client<R> {
+  /// The role's name alone; never the RNG, and no `R: Debug` bound.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Client").finish_non_exhaustive()
+  }
 }
 
 impl<R> Client<R> {
@@ -125,6 +135,84 @@ pub(crate) mod tests {
       }
       Ok(())
     }
+  }
+
+  /// A fixed buffer to format into, so the check below runs on every tier.
+  struct Out {
+    bytes: [u8; 64],
+    len: usize,
+  }
+
+  impl Out {
+    fn new() -> Self {
+      Self {
+        bytes: [0; 64],
+        len: 0,
+      }
+    }
+
+    fn as_str(&self) -> &str {
+      core::str::from_utf8(&self.bytes[..self.len]).unwrap()
+    }
+  }
+
+  impl core::fmt::Write for Out {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+      let end = self.len + s.len();
+      self
+        .bytes
+        .get_mut(self.len..end)
+        .ok_or(core::fmt::Error)?
+        .copy_from_slice(s.as_bytes());
+      self.len = end;
+      Ok(())
+    }
+  }
+
+  // The RNG is the masking-key source, so `Debug` of the role names the role and
+  // nothing the RNG holds, compact or pretty. `Counter` is `Debug` and prints
+  // its state, which is what makes the second half a control: the same RNG,
+  // printed itself, shows the byte the first half must not. And the role is
+  // printable over an RNG that is not `Debug` at all.
+  #[test]
+  fn debug_prints_the_role_and_never_the_rng() {
+    use core::fmt::Write as _;
+
+    /// An RNG with no `Debug` impl.
+    struct Opaque;
+
+    impl rand_core::TryRng for Opaque {
+      type Error = core::convert::Infallible;
+
+      fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(0)
+      }
+
+      fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(0)
+      }
+
+      fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        dest.fill(0);
+        Ok(())
+      }
+    }
+
+    let mut compact = Out::new();
+    write!(compact, "{:?}", Client::new(Counter(195))).unwrap();
+    assert_eq!(compact.as_str(), "Client { .. }");
+
+    let mut pretty = Out::new();
+    write!(pretty, "{:#?}", Client::new(Counter(195))).unwrap();
+    assert_eq!(pretty.as_str(), "Client { .. }");
+
+    let mut opaque = Out::new();
+    write!(opaque, "{:?}", Client::new(Opaque)).unwrap();
+    assert_eq!(opaque.as_str(), "Client { .. }");
+
+    let mut control = Out::new();
+    write!(control, "{:?}", Counter(195)).unwrap();
+    assert!(control.as_str().contains("195"), "{}", control.as_str());
   }
 
   #[test]

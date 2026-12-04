@@ -204,7 +204,7 @@ pub enum DateField {
 // impossible state this enum exists to close. The repair costs correctness and
 // saves nothing.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 enum TagSlot<'a> {
   /// No field of this name was pushed.
   Absent,
@@ -212,6 +212,22 @@ enum TagSlot<'a> {
   Refused(PreconditionRefusal),
   /// A field was pushed and its value is a `"*" / #entity-tag`.
   Read(TagList<'a>),
+}
+
+impl core::fmt::Debug for TagSlot<'_> {
+  /// The state and, for a list read, how many tags it holds and whether it was
+  /// `*`; never a tag, whose opaque text is the client's.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Absent => f.write_str("Absent"),
+      Self::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+      Self::Read(list) => f
+        .debug_struct("Read")
+        .field("tags", &list.len())
+        .field("star", &list.is_star())
+        .finish_non_exhaustive(),
+    }
+  }
 }
 
 /// RFC 9110 §13.1.5's `If-Range = entity-tag / HTTP-date`, once the two forms
@@ -225,7 +241,7 @@ enum TagSlot<'a> {
 /// if the If-Range condition evaluates to false." Both accessors answer `None`
 /// for either state, so the distinction is kept here and read by the evaluation
 /// rather than by a caller.
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 enum IfRangeSlot<'a> {
   /// No `If-Range` was pushed.
   Absent,
@@ -236,6 +252,19 @@ enum IfRangeSlot<'a> {
   Tag(EntityTag<'a>),
   /// §13.1.5's `HTTP-date` form.
   Date(HttpDate),
+}
+
+impl core::fmt::Debug for IfRangeSlot<'_> {
+  /// The state, and the date when it is one; a tag is not printed, only that
+  /// there is one.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Absent => f.write_str("Absent"),
+      Self::PresentUnusable => f.write_str("PresentUnusable"),
+      Self::Tag(_) => f.debug_struct("Tag").finish_non_exhaustive(),
+      Self::Date(at) => f.debug_tuple("Date").field(at).finish(),
+    }
+  }
 }
 
 // What the accumulator costs a caller, checked at module scope so that every
@@ -286,7 +315,7 @@ const _: () = assert!(core::mem::size_of::<Preconditions<'_>>() == 728);
 /// [`MAX_RANGE_SPECS`](crate::range::MAX_RANGE_SPECS) in the
 /// [`RangesSpecifier`]. All three are in the binary, so a caller cannot raise
 /// them.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Preconditions<'a> {
   /// The recipient's instant, for RFC 9110 §5.6.7's fifty-year rule. Reaches
   /// only the three date-valued fields, and within them only an `rfc850-date`.
@@ -306,6 +335,24 @@ pub struct Preconditions<'a> {
   range: Option<RangesSpecifier<'a>>,
   /// A `Range` was pushed and is not usable.
   range_ignored: bool,
+}
+
+impl core::fmt::Debug for Preconditions<'_> {
+  /// The clock and the three dates, each tag field's state with its tag count
+  /// and whether it was `*`, whether `If-Range` and `Range` were read, and
+  /// whether a `Range` was ignored; never a tag or the `Range`'s unit or set.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Preconditions")
+      .field("now_unix_seconds", &self.now_unix_seconds)
+      .field("if_match", &self.if_match)
+      .field("if_none_match", &self.if_none_match)
+      .field("if_modified_since", &self.if_modified_since)
+      .field("if_unmodified_since", &self.if_unmodified_since)
+      .field("if_range", &self.if_range)
+      .field("has_range", &self.range.is_some())
+      .field("range_ignored", &self.range_ignored)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> Preconditions<'a> {

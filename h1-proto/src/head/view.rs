@@ -51,7 +51,7 @@ const _: () = assert!(core::mem::size_of::<HeadView<'static>>() <= 128);
 /// [`Connection::head_is_current`](crate::Connection::head_is_current) tell the
 /// head a General connection is holding now, from a byte-identical one that the
 /// same connection read for another exchange.
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 pub struct HeadView<'a> {
   /// The complete head block: start line, field lines, and the empty line that
   /// ends them, both CRLFs of the terminator included.
@@ -233,6 +233,28 @@ impl<'a> HeadView<'a> {
   }
 }
 
+impl core::fmt::Debug for HeadView<'_> {
+  /// The block's length, the field count and whether a connection read it as an
+  /// exchange's head; never the block, which on a request carries
+  /// `Authorization` and `Cookie`.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    // Exhaustive, with no `..`: a field added to `HeadView` does not compile
+    // here until it is printed or this impl says why it is not.
+    let Self {
+      head,
+      start_line_end: _,
+      field_count,
+      key: _,
+      exchange,
+    } = *self;
+    f.debug_struct("HeadView")
+      .field("head_len", &head.len())
+      .field("field_count", &field_count)
+      .field("has_exchange", &exchange.is_some())
+      .finish_non_exhaustive()
+  }
+}
+
 /// Iterator over a head's field lines, yielding `(name, value)` in arrival
 /// order.
 ///
@@ -240,7 +262,7 @@ impl<'a> HeadView<'a> {
 /// a table, and the block was validated by the scan, so a line it cannot split
 /// ends the iteration rather than being reported: there is no such line in a
 /// head the scanner accepted.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FieldsIter<'a> {
   /// The head block being walked.
   head: &'a [u8],
@@ -252,6 +274,17 @@ impl<'a> FieldsIter<'a> {
   /// Starts a walk at the head's first field line.
   fn new(head: &'a [u8], at: usize) -> Self {
     Self { head, at }
+  }
+}
+
+impl core::fmt::Debug for FieldsIter<'_> {
+  /// The block's length and the cursor; never the block, which holds the field
+  /// lines the walk has yet to reach and the ones it has passed.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("FieldsIter")
+      .field("head_len", &self.head.len())
+      .field("at", &self.at)
+      .finish_non_exhaustive()
   }
 }
 
@@ -469,6 +502,62 @@ mod tests {
     assert_eq!(all.next(), Some(b"2".as_slice()));
     assert_eq!(all.next(), None);
     assert_eq!(v.header("a"), Some(b"1".as_slice()));
+  }
+
+  // A request head carries credentials, so `Debug` of the view and of its field
+  // walk, what a driver's trace line prints, shows the block's length, the field
+  // count, whether an exchange read it and the cursor, and never the bytes:
+  // neither as text nor as the decimal list a derived `Debug` of the block would
+  // print, in the compact and the pretty form alike.
+  #[test]
+  fn head_view_and_fields_iter_debug_print_no_head_bytes() {
+    use crate::{
+      debug_probe::{Rendered, assert_withholds_all},
+      event::ExchangeId,
+    };
+
+    const REQUEST: &[u8] = b"GET /PATH-MARKER HTTP/1.1\r\nHost: HOST-MARKER.example\r\nAuthorization: Bearer SECRET-MARKER\r\n\r\n";
+    const MARKERS: [&str; 3] = ["PATH-MARKER", "HOST-MARKER", "SECRET-MARKER"];
+
+    let view = scan_head(REQUEST).unwrap();
+    // The control beside the probe's own: the credential is in the head, and the
+    // accessor hands it out.
+    assert_eq!(
+      view.header("authorization"),
+      Some(b"Bearer SECRET-MARKER".as_slice())
+    );
+    assert_withholds_all(&view, REQUEST, &MARKERS);
+    assert_withholds_all(&view.headers(), REQUEST, &MARKERS);
+
+    assert_eq!(
+      Rendered::debug(&view).as_str(),
+      Rendered::new(format_args!(
+        "HeadView {{ head_len: {}, field_count: 2, has_exchange: false, .. }}",
+        REQUEST.len()
+      ))
+      .as_str()
+    );
+    assert_eq!(
+      Rendered::debug(&view.headers()).as_str(),
+      Rendered::new(format_args!(
+        "FieldsIter {{ head_len: {}, at: {}, .. }}",
+        REQUEST.len(),
+        view.start_line_bytes().len()
+      ))
+      .as_str()
+    );
+
+    // A view an exchange read says so, and still prints no exchange and no byte.
+    let read = view.with_exchange(ExchangeId::new(7));
+    assert_withholds_all(&read, REQUEST, &MARKERS);
+    assert_eq!(
+      Rendered::debug(&read).as_str(),
+      Rendered::new(format_args!(
+        "HeadView {{ head_len: {}, field_count: 2, has_exchange: true, .. }}",
+        REQUEST.len()
+      ))
+      .as_str()
+    );
   }
 }
 

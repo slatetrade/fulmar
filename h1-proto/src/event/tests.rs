@@ -4,8 +4,9 @@
 //! signature freezes for the pump.
 //!
 //! Almost all of it is value and shape assertions over borrowed slices, so it
-//! runs on the bare tier; only the `Debug` renderings need a heap to format
-//! into, and those live in the gated submodule at the bottom.
+//! runs on the bare tier. The `Debug` redaction check formats into a fixed
+//! buffer and runs there too; only the renderings compared with `format!` need a
+//! heap to format into, and those live in the gated submodule at the bottom.
 
 use super::*;
 use crate::{
@@ -276,6 +277,136 @@ fn a_yielded_item_survives_later_next_calls_and_the_iterator() {
   assert_eq!(view.header("host"), Some(b"example.com".as_slice()));
 }
 
+// An item is the peer's bytes in the driver's own buffer, and a driver logs one
+// with `{:?}` without meaning to leak a head. `Debug` shows the exchange, the
+// flags and the lengths of what the item carries, and a head through its own
+// redacting `Debug`; never a body octet, a trailer name or value, a head's
+// field or target, or the bytes behind a switch. Not as text and not as the
+// decimal list a derived `Debug` of a byte slice prints, compact or pretty.
+#[test]
+fn item_debug_prints_lengths_and_no_peer_bytes() {
+  use crate::debug_probe::{Rendered, assert_withholds_all};
+
+  const REQUEST_HEAD: &[u8] = b"GET /PATH-MARKER HTTP/1.1\r\nHost: HOST-MARKER.example\r\nAuthorization: Bearer SECRET-MARKER\r\n\r\n";
+  const STATUS_HEAD: &[u8] = b"HTTP/1.1 103 REASON-MARKER\r\nX-Token: SECRET-MARKER\r\n\r\n";
+  const SWITCH_HEAD: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Token: SECRET-MARKER\r\n\r\n";
+  const BODY: &[u8] = b"BODY-MARKER";
+  const LEFTOVER: &[u8] = b"LEFTOVER-MARKER";
+  let exchange = ExchangeId::new(1);
+
+  // A request head: the request-line's target, host and credential are in the
+  // block, and none of them is in what the item prints.
+  let view = scan_head(REQUEST_HEAD).unwrap();
+  let request = parse_request_line(view.start_line_bytes()).unwrap();
+  assert_eq!(view.header("host"), Some(b"HOST-MARKER.example".as_slice()));
+  assert_eq!(request.target.path_and_query(), Some("/PATH-MARKER"));
+  let head = Item::Head {
+    exchange,
+    view,
+    line: StartLine::Request(request),
+    interim: false,
+  };
+  assert_withholds_all(
+    &head,
+    REQUEST_HEAD,
+    &["PATH-MARKER", "HOST-MARKER", "SECRET-MARKER"],
+  );
+  let shown = Rendered::debug(&head);
+  assert!(
+    shown
+      .as_str()
+      .starts_with("Head { exchange: ExchangeId(1), view: HeadView { head_len: "),
+    "{}",
+    shown.as_str()
+  );
+  assert!(
+    shown
+      .as_str()
+      .contains("line: Request(RequestLine { method: \"GET\", target: Origin { path_and_query_len: 12, .. }, version: Http11 }), interim: false }"),
+    "{}",
+    shown.as_str()
+  );
+
+  // A response head: the reason phrase is in the block, and not in the item.
+  let view = scan_head(STATUS_HEAD).unwrap();
+  let status = parse_status_line(view.start_line_bytes()).unwrap();
+  assert_eq!(status.reason, b"REASON-MARKER");
+  let head = Item::Head {
+    exchange,
+    view,
+    line: StartLine::Status(status),
+    interim: true,
+  };
+  assert_withholds_all(&head, STATUS_HEAD, &["REASON-MARKER", "SECRET-MARKER"]);
+  let shown = Rendered::debug(&head);
+  assert!(
+    shown.as_str().contains(
+      "line: Status(StatusLine { version: Http11, code: 103, reason_len: 13, .. }), interim: true }"
+    ),
+    "{}",
+    shown.as_str()
+  );
+
+  // A body chunk, a trailer field and the bytes behind a switch print their
+  // lengths.
+  let chunk = Item::BodyChunk {
+    exchange,
+    data: BODY,
+  };
+  assert_withholds_all(&chunk, BODY, &["BODY-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&chunk).as_str(),
+    Rendered::new(format_args!(
+      "BodyChunk {{ exchange: ExchangeId(1), data_len: {}, .. }}",
+      BODY.len()
+    ))
+    .as_str()
+  );
+
+  let trailer = Item::Trailer {
+    exchange,
+    name: "NAME-MARKER",
+    value: b"VALUE-MARKER",
+  };
+  assert_withholds_all(&trailer, b"NAME-MARKER", &["NAME-MARKER"]);
+  assert_withholds_all(&trailer, b"VALUE-MARKER", &["VALUE-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&trailer).as_str(),
+    "Trailer { exchange: ExchangeId(1), name_len: 11, value_len: 12, .. }"
+  );
+
+  let view = scan_head(SWITCH_HEAD).unwrap();
+  let switched = Item::Switched {
+    head: view,
+    leftover: LEFTOVER,
+  };
+  assert_withholds_all(&switched, SWITCH_HEAD, &["SECRET-MARKER"]);
+  assert_withholds_all(&switched, LEFTOVER, &["LEFTOVER-MARKER"]);
+  let shown = Rendered::debug(&switched);
+  assert!(
+    shown
+      .as_str()
+      .starts_with("Switched { head: HeadView { head_len: "),
+    "{}",
+    shown.as_str()
+  );
+  assert!(
+    shown.as_str().ends_with(", leftover_len: 15, .. }"),
+    "{}",
+    shown.as_str()
+  );
+
+  // The two items that carry nothing but their exchange.
+  assert_eq!(
+    Rendered::debug(&Item::ExchangeComplete { exchange }).as_str(),
+    "ExchangeComplete { exchange: ExchangeId(1) }"
+  );
+  assert_eq!(
+    Rendered::debug(&Item::ExpectContinue { exchange }).as_str(),
+    "ExpectContinue { exchange: ExchangeId(1) }"
+  );
+}
+
 /// Renderings that format into a `String`: gated to the tiers that have a heap,
 /// since the bare `no_std` tier has neither an allocator nor the
 /// `alloc as std` alias.
@@ -324,7 +455,7 @@ mod heap {
           value: b"1",
         }
       ),
-      "Trailer { exchange: ExchangeId(9), name: \"X-Sum\", value: [49] }"
+      "Trailer { exchange: ExchangeId(9), name_len: 5, value_len: 1, .. }"
     );
   }
 }

@@ -146,7 +146,6 @@ pub enum StartLine<'a> {
 /// a message, and a future item (a parsed `Expect` other than `100-continue`,
 /// say) is an addition to that vocabulary rather than a change to HTTP. A
 /// consumer therefore matches with a `_` arm.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum Item<'a> {
   /// A complete head: the request on a server, a response on a client.
@@ -261,6 +260,56 @@ pub enum Item<'a> {
     /// The bytes after that head, verbatim: they are the new protocol's.
     leftover: &'a [u8],
   },
+}
+
+impl core::fmt::Debug for Item<'_> {
+  /// Each variant's exchange and flags and the lengths of the bytes it carries,
+  /// and a head through its own `Debug`, which prints lengths; never a body
+  /// octet, a trailer name or value, or the bytes behind a switch.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Head {
+        exchange,
+        view,
+        line,
+        interim,
+      } => f
+        .debug_struct("Head")
+        .field("exchange", exchange)
+        .field("view", view)
+        .field("line", line)
+        .field("interim", interim)
+        .finish(),
+      Self::BodyChunk { exchange, data } => f
+        .debug_struct("BodyChunk")
+        .field("exchange", exchange)
+        .field("data_len", &data.len())
+        .finish_non_exhaustive(),
+      Self::Trailer {
+        exchange,
+        name,
+        value,
+      } => f
+        .debug_struct("Trailer")
+        .field("exchange", exchange)
+        .field("name_len", &name.len())
+        .field("value_len", &value.len())
+        .finish_non_exhaustive(),
+      Self::ExchangeComplete { exchange } => f
+        .debug_struct("ExchangeComplete")
+        .field("exchange", exchange)
+        .finish(),
+      Self::ExpectContinue { exchange } => f
+        .debug_struct("ExpectContinue")
+        .field("exchange", exchange)
+        .finish(),
+      Self::Switched { head, leftover } => f
+        .debug_struct("Switched")
+        .field("head", head)
+        .field("leftover_len", &leftover.len())
+        .finish_non_exhaustive(),
+    }
+  }
 }
 
 /// The borrowed iterator a connection returns from `handle`. Drive it with

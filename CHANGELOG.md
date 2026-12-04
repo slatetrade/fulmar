@@ -1,5 +1,103 @@
 # UNRELEASED
 
+## `formdata-proto` — `Part` and `Event` print no names or data
+
+`Debug` of a part and of an event printed the sender's field name, filename and
+content, which callers log by accident. The same sweep covers `h1-proto`,
+`h3-proto`, `websocket-proto`, `fulmar-compio`, `fulmar-reactor` and
+`http-semantics`, each under its own heading below.
+
+### Changed
+
+- **`Part` and `Event`'s `Debug` print only flags and lengths**: whether the
+  part has a name, a filename and a transfer encoding, whether its content type
+  is absent, parsed or unreadable, and a content run's length. A part's name,
+  filename, content type and encoding, and a content byte, are never printed.
+- **Single extracted values keep their `Debug`.** `DispositionValue`, `Decoded`
+  and `PartContentType` are unchanged, and so is `MediaType` in `http-semantics`
+  and `Message` in `websocket-proto`: a caller asked for that one value.
+  Across the sweep the request method, the auth scheme and the auth parameter
+  names are kept too, because each is a `token` and none is secret.
+
+## `http-semantics` — `Debug` prints lengths, counts and flags, not credentials or field bytes
+
+`Credential`'s `Debug` printed the `Authorization` token, and the parameter and
+multipart types printed the field lines and bodies they walk.
+
+### Changed
+
+- **Credentials and parameters.** `Credential` prints its scheme, its body's
+  line count and length and whether it is a `token68`. `AuthParam` prints its
+  name and its value's length. `AuthParamIter`, `ParamIter`, `MediaTypeParams`
+  and `Fields` print the length left and the cursor.
+- **Messages and bodies.** `ByteRangesReader` prints the body's length and the
+  framer's counters. A byteranges `Part` prints its content's length, whether it
+  has a `Content-Type`, and its `Content-Range` as numbers for a `bytes` range
+  and as lengths for any other unit, never the span. The multipart `Event` and
+  `PartHead` print lengths.
+- **`Preconditions`** prints the clock, the dates, and each tag field's state
+  with its tag count, and whether a `Range` was read. No tag and no `Range` byte.
+
+## `fulmar-reactor` — `Debug` of the accept and option types prints counts
+
+### Changed
+
+- **`PendingAccept`, `RequestSummary`, `ClientOptions` and `AcceptOptions`
+  print lengths, counts and flags.** A pending accept printed the frames the
+  client pipelined behind its request, and the options printed their
+  subprotocol and extra-header lists, which hold `Authorization` and `Cookie`.
+  `ClientOptions`'s hand-written impl is rewritten, since it printed both
+  lists as well.
+- **`MaybeTls<S>`** prints which side it is and no `S`, with no bound on `S`.
+
+## `fulmar-compio` — `Debug` of the accept and option types prints counts
+
+### Changed
+
+- **`PendingAccept`, `RequestSummary`, `ClientOptions` and `AcceptOptions`
+  print lengths, counts and flags**, as in `fulmar-reactor`: no pipelined
+  bytes, no stream, and no subprotocol or extra-header value.
+
+## `websocket-proto` — `Debug` prints no frame, payload, key or handshake bytes
+
+### Changed
+
+- **Machines.** `Connection` and `Events` print the state's names, counts and
+  flags, and no buffer or masking key. `MessageAssembler` prints its state and
+  the message's length, and `EncodedHeader` its length. `Client<R>` prints
+  `Client { .. }` with no `R: Debug` bound, since `R` is the masking-key source.
+- **Handshake views.** `ConnectRequest`, `ConnectRequestHeaders`,
+  `ConnectAccept`, `ConnectAcceptHeaders`, `ClientComplete` and the two
+  header iterators print counts and flags and no authority, path or
+  subprotocol; `ConnectRequestView` prints its field count. The handshake types
+  that print their connection no longer print a head digest (see `h1-proto`).
+- **Events and frames.** `TextChunk`, `ControlPayload`, `CloseReceived` and
+  `Event` print lengths and the close code and no payload, text or reason.
+  `FrameHeader`, and `Decoded` and `DecodedHeader` through it, print `masked`
+  and not the masking key.
+
+## `h3-proto` — `Transmit`'s `Debug` prints no frame bytes
+
+### Changed
+
+- **`Transmit` prints its stream kind, its total length, its segment count and
+  `fin`.** It printed the encoded frames, which are HEADERS blocks with literal
+  field values and DATA payloads.
+
+## `h1-proto` — `Debug` prints no head, target, reason or peer bytes
+
+### Changed
+
+- **Heads and lines.** `HeadView` and `FieldsIter` print the head's length and
+  counts. `Target` prints its form and the text's length, `RequestLine` the
+  method, the version and the redacted target, and `StatusLine` the version, the
+  code and the reason phrase's length.
+- **Items and outcomes.** `Item`, `ClientTunnelOutcome` and `ServerTunnelRequest`
+  print lengths, and no body, trailer, leftover or head byte.
+- **`Connection` prints `has_digest`, not the head digest.** The digest is an
+  unkeyed hash of the whole head, so it is invertible step by step, and it
+  reached the `Debug` of the three handshake types that print their connection.
+
 ## `h1-proto` — a request-target's parts, and the RFC 9112 §3.3 target URI
 
 A server routes on the path, and RFC 9112 §3.2.2 makes it accept the

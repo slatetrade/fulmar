@@ -168,7 +168,11 @@ pub enum ConnectResponseError {
 /// An extended-CONNECT request builder. [`headers`](Self::headers) yields a
 /// borrowed view whose iterator emits the full list — pseudo-headers first,
 /// as HTTP/2/3 require.
-#[derive(Debug, Copy, Clone)]
+///
+/// `Debug` prints the scheme, how many subprotocols are offered and whether a
+/// deflate offer is set. It prints no authority, no path and no offer: the path
+/// can carry a token.
+#[derive(Copy, Clone)]
 pub struct ConnectRequest<'a> {
   scheme: Scheme,
   authority: &'a str,
@@ -176,6 +180,20 @@ pub struct ConnectRequest<'a> {
   subprotocols: &'a [&'a str],
   #[cfg(feature = "deflate")]
   deflate: Option<crate::negotiation::DeflateOffer>,
+}
+
+impl core::fmt::Debug for ConnectRequest<'_> {
+  /// The scheme, the offer count and whether a deflate offer is set; never the
+  /// authority, the path or an offered name.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("ConnectRequest");
+    debug
+      .field("scheme", &self.scheme)
+      .field("subprotocol_count", &self.subprotocols.len());
+    #[cfg(feature = "deflate")]
+    debug.field("deflate_offered", &self.deflate.is_some());
+    debug.finish_non_exhaustive()
+  }
 }
 
 impl<'a> ConnectRequest<'a> {
@@ -281,7 +299,10 @@ impl<'a> ConnectRequest<'a> {
 /// A borrowed, allocation-free view of an extended-CONNECT request's header
 /// list. Produced by [`ConnectRequest::headers`]; iterate with
 /// [`iter`](Self::iter).
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the scheme, the offer count and whether a deflate offer is
+/// rendered. It prints no authority, no path, no offer and no rendered value.
+#[derive(Clone)]
 pub struct ConnectRequestHeaders<'a> {
   scheme: Scheme,
   authority: &'a str,
@@ -291,6 +312,20 @@ pub struct ConnectRequestHeaders<'a> {
   /// only when a deflate offer was made.
   #[cfg(feature = "deflate")]
   extensions: Option<([u8; MAX_EXTENSION_VALUE_BYTES], usize)>,
+}
+
+impl core::fmt::Debug for ConnectRequestHeaders<'_> {
+  /// The scheme, the offer count and whether a deflate offer is rendered; never
+  /// the authority, the path, an offer or the rendered extension value.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("ConnectRequestHeaders");
+    debug
+      .field("scheme", &self.scheme)
+      .field("subprotocol_count", &self.subprotocols.len());
+    #[cfg(feature = "deflate")]
+    debug.field("deflate_offered", &self.extensions.is_some());
+    debug.finish_non_exhaustive()
+  }
 }
 
 impl ConnectRequestHeaders<'_> {
@@ -331,10 +366,21 @@ enum ReqState {
 
 /// Iterator over [`ConnectRequestHeaders`]. See
 /// [`ConnectRequestHeaders::iter`].
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the cursor and not the view it walks.
+#[derive(Clone)]
 pub struct ConnectRequestHeadersIter<'a> {
   view: &'a ConnectRequestHeaders<'a>,
   state: ReqState,
+}
+
+impl core::fmt::Debug for ConnectRequestHeadersIter<'_> {
+  /// The cursor's position; never the headers it walks.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ConnectRequestHeadersIter")
+      .field("state", &self.state)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> Iterator for ConnectRequestHeadersIter<'a> {
@@ -391,9 +437,21 @@ impl<'a> Iterator for ConnectRequestHeadersIter<'a> {
 
 /// A validated extended-CONNECT request (server side). Borrowed from the
 /// caller's header list.
-#[derive(Debug, Copy, Clone)]
+///
+/// `Debug` prints how many header fields the list holds and nothing in them: the
+/// list carries the `:path`, the `:authority`, an `authorization` and a `cookie`.
+#[derive(Copy, Clone)]
 pub struct ConnectRequestView<'a> {
   fields: ConnectRequestFields<'a>,
+}
+
+impl core::fmt::Debug for ConnectRequestView<'_> {
+  /// The number of header fields; never a name, a value or a pseudo-header.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ConnectRequestView")
+      .field("field_count", &self.fields.field_count())
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> ConnectRequestView<'a> {
@@ -593,11 +651,26 @@ pub fn validate_connect_request<'a>(
 
 /// Accept configuration for the CONNECT response (the 2xx itself belongs to
 /// the HTTP stack; we contribute the `sec-websocket-*` response headers).
-#[derive(Debug, Copy, Clone, Default)]
+///
+/// `Debug` says whether a subprotocol was selected and never which one: the name
+/// is a request field's.
+#[derive(Copy, Clone, Default)]
 pub struct ConnectAccept<'a> {
   subprotocol: Option<&'a str>,
   #[cfg(feature = "deflate")]
   deflate: Option<crate::negotiation::DeflateResponse>,
+}
+
+impl core::fmt::Debug for ConnectAccept<'_> {
+  /// Whether a subprotocol was selected, never which, and on the `deflate` tier
+  /// the grant, which holds window sizes and flags and nothing the peer sent.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("ConnectAccept");
+    debug.field("subprotocol_selected", &self.subprotocol.is_some());
+    #[cfg(feature = "deflate")]
+    debug.field("deflate", &self.deflate);
+    debug.finish_non_exhaustive()
+  }
 }
 
 impl<'a> ConnectAccept<'a> {
@@ -722,11 +795,26 @@ pub enum ConnectAcceptError {
 /// A borrowed, allocation-free view of an extended-CONNECT response's header
 /// list. Produced by [`ConnectAccept::headers_for`]; iterate with
 /// [`iter`](Self::iter).
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints two flags: whether a subprotocol is selected and whether a
+/// deflate grant is rendered. It prints neither value.
+#[derive(Clone)]
 pub struct ConnectAcceptHeaders<'a> {
   subprotocol: Option<&'a str>,
   #[cfg(feature = "deflate")]
   extensions: Option<([u8; MAX_EXTENSION_VALUE_BYTES], usize)>,
+}
+
+impl core::fmt::Debug for ConnectAcceptHeaders<'_> {
+  /// Whether a subprotocol is selected and whether a deflate grant is rendered;
+  /// never the name or the rendered extension value.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("ConnectAcceptHeaders");
+    debug.field("subprotocol_selected", &self.subprotocol.is_some());
+    #[cfg(feature = "deflate")]
+    debug.field("deflate_granted", &self.extensions.is_some());
+    debug.finish_non_exhaustive()
+  }
 }
 
 impl ConnectAcceptHeaders<'_> {
@@ -759,10 +847,21 @@ enum AcceptState {
 
 /// Iterator over [`ConnectAcceptHeaders`]. See
 /// [`ConnectAcceptHeaders::iter`].
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the cursor and not the view it walks.
+#[derive(Clone)]
 pub struct ConnectAcceptHeadersIter<'a> {
   view: &'a ConnectAcceptHeaders<'a>,
   state: AcceptState,
+}
+
+impl core::fmt::Debug for ConnectAcceptHeadersIter<'_> {
+  /// The cursor's position; never the headers it walks.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ConnectAcceptHeadersIter")
+      .field("state", &self.state)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a> Iterator for ConnectAcceptHeadersIter<'a> {
@@ -895,6 +994,142 @@ mod tests {
 
     // No Key/Accept over h2/h3 (RFC 8441 §5).
     assert_eq!(find(headers.iter(), "sec-websocket-key"), None);
+  }
+
+  // The extended-CONNECT types print counts, flags and cursors, and none of the
+  // authority, the path, an offer or a header: the path can carry a token, and
+  // the request's list carries an `authorization` and a `cookie`. The markers sit
+  // in the request the test builds and in the list the server reads, so the check
+  // finds them there, and in a derived `Debug` of the list, before it asks that
+  // the types print none.
+  #[test]
+  fn connect_types_debug_print_no_authority_path_offer_or_header() {
+    use crate::debug_probe::{assert_withholds_all, shows};
+
+    const AUTHORITY: &str = "AUTHORITY-MARKER.example";
+    const PATH: &str = "/chat?token=PATH-MARKER";
+    const MARKERS: [&str; 5] = [
+      "AUTHORITY-MARKER",
+      "PATH-MARKER",
+      "OFFER-MARKER",
+      "AUTH-MARKER",
+      "COOKIE-MARKER",
+    ];
+    #[cfg(feature = "deflate")]
+    let (offered, granted, grant) = (
+      ", deflate_offered: false",
+      ", deflate_granted: false",
+      ", deflate: None",
+    );
+    #[cfg(not(feature = "deflate"))]
+    let (offered, granted, grant) = ("", "", "");
+
+    let list = [
+      (":method", "CONNECT"),
+      (":protocol", "websocket"),
+      (":scheme", "https"),
+      (":path", PATH),
+      (":authority", AUTHORITY),
+      ("sec-websocket-version", "13"),
+      ("sec-websocket-protocol", "OFFER-MARKER"),
+      ("authorization", "Bearer AUTH-MARKER"),
+      ("cookie", "s=COOKIE-MARKER"),
+    ];
+    let input: Vec<u8> = list
+      .iter()
+      .flat_map(|(name, value)| format!("{name}: {value}\n").into_bytes())
+      .collect();
+
+    // The client's half: the builder, its view, and the cursor over the view.
+    let request = ConnectRequest::new(Scheme::Https, AUTHORITY, PATH)
+      .with_subprotocols(&["OFFER-MARKER", "OTHER"]);
+    assert_withholds_all(&request, &input, &MARKERS);
+    assert_eq!(
+      format!("{request:?}"),
+      format!("ConnectRequest {{ scheme: Https, subprotocol_count: 2{offered}, .. }}")
+    );
+    let headers = request.headers().unwrap();
+    assert_withholds_all(&headers, &input, &MARKERS);
+    assert_eq!(
+      format!("{headers:?}"),
+      format!("ConnectRequestHeaders {{ scheme: Https, subprotocol_count: 2{offered}, .. }}")
+    );
+    let mut cursor = headers.iter();
+    assert_eq!(
+      format!("{cursor:?}"),
+      "ConnectRequestHeadersIter { state: Method, .. }"
+    );
+    assert_eq!(cursor.next(), Some((":method", "CONNECT")));
+    assert_eq!(
+      format!("{cursor:?}"),
+      "ConnectRequestHeadersIter { state: Protocol, .. }"
+    );
+    assert_withholds_all(&cursor, &input, &MARKERS);
+    assert!(
+      shows(&headers.iter().collect::<Vec<_>>(), "PATH-MARKER"),
+      "the control: the headers the cursor yields hold the path"
+    );
+
+    // The server's half: the view of the list, the accept, its headers, and the
+    // cursor over them.
+    let view = validate_connect_request(&list).unwrap();
+    assert_withholds_all(&view, &input, &MARKERS);
+    assert_eq!(
+      format!("{view:?}"),
+      "ConnectRequestView { field_count: 9, .. }"
+    );
+    assert!(
+      shows(&view.fields, "OFFER-MARKER"),
+      "the control: the list a derived `Debug` of the view would print"
+    );
+
+    let accept = ConnectAccept::new().with_subprotocol(Some("OFFER-MARKER"));
+    assert_withholds_all(&accept, &input, &MARKERS);
+    assert_eq!(
+      format!("{accept:?}"),
+      format!("ConnectAccept {{ subprotocol_selected: true{grant}, .. }}")
+    );
+    assert_eq!(
+      format!("{:?}", ConnectAccept::new()),
+      format!("ConnectAccept {{ subprotocol_selected: false{grant}, .. }}")
+    );
+    let (accepted, _negotiated) = accept.headers_for(&view).unwrap();
+    assert_withholds_all(&accepted, &input, &MARKERS);
+    assert_eq!(
+      format!("{accepted:?}"),
+      format!("ConnectAcceptHeaders {{ subprotocol_selected: true{granted}, .. }}")
+    );
+    let mut cursor = accepted.iter();
+    assert_eq!(
+      format!("{cursor:?}"),
+      "ConnectAcceptHeadersIter { state: Subprotocol, .. }"
+    );
+    assert_eq!(
+      cursor.next(),
+      Some(("sec-websocket-protocol", "OFFER-MARKER"))
+    );
+    assert_eq!(
+      format!("{cursor:?}"),
+      "ConnectAcceptHeadersIter { state: Extensions, .. }"
+    );
+    assert_withholds_all(&cursor, &input, &MARKERS);
+  }
+
+  // The flags for a deflate offer and a deflate grant read as flags.
+  #[cfg(feature = "deflate")]
+  #[test]
+  fn connect_deflate_flags_print_as_flags() {
+    let request = ConnectRequest::new(Scheme::Http, "h", "/")
+      .with_deflate(crate::negotiation::DeflateOffer::new());
+    assert_eq!(
+      format!("{request:?}"),
+      "ConnectRequest { scheme: Http, subprotocol_count: 0, deflate_offered: true, .. }"
+    );
+    let headers = request.headers().unwrap();
+    assert_eq!(
+      format!("{headers:?}"),
+      "ConnectRequestHeaders { scheme: Http, subprotocol_count: 0, deflate_offered: true, .. }"
+    );
   }
 
   /// A minimal conforming extended-CONNECT request with `field` spelled as

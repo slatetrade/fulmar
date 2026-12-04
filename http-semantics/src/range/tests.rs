@@ -5114,6 +5114,172 @@ fn a_copy_of_the_reader_taken_mid_body_answers_as_the_reader_does() {
   }
 }
 
+// `ContentRange`'s own `Debug` is exempt, as one value a caller asked for, and
+// for a unit this crate does not read it prints the span as the sender wrote it.
+// A part's `Debug` is not that: it prints a `bytes` range's numbers, and for any
+// other unit the lengths of the unit and the span and whether the span is
+// `unsatisfied-range`'s shape, and never the unit or the span, as text or as the
+// decimal list a derived `Debug` of its bytes prints, compact or pretty. The
+// control is `ContentRange`'s own `Debug`, which the check sees both markers in.
+#[test]
+fn debug_of_a_part_prints_no_unit_or_span_of_a_range_this_crate_does_not_read() {
+  use crate::debug_probe::{Rendered, assert_withholds_all, shows};
+
+  const BODY: &[u8] = b"--SEP\r\n\
+Content-Range: UNIT-MARKER SPAN-MARKER\r\n\
+\r\n\
+CONTENT-MARKER\r\n\
+--SEP\r\n\
+Content-Range: UNIT-MARKER */25\r\n\
+\r\n\
+x\r\n\
+--SEP\r\n\
+Content-Range: bytes */1234\r\n\
+\r\n\
+x\r\n\
+--SEP--\r\n";
+  const MARKERS: [&str; 3] = ["UNIT-MARKER", "SPAN-MARKER", "CONTENT-MARKER"];
+
+  let mut reader = multipart::ByteRangesReader::new(b"SEP", BODY).unwrap();
+
+  // A unit and a span this crate does not read: 11 and 11 bytes.
+  let part = reader.next().unwrap().unwrap();
+  let range = part.content_range();
+  assert_eq!(range.unit(), b"UNIT-MARKER");
+  assert_eq!(range.other_range_resp(), Some(&b"SPAN-MARKER"[..]));
+  assert!(shows(range, "UNIT-MARKER"));
+  assert!(shows(range, "SPAN-MARKER"));
+  assert_withholds_all(&part, BODY, &MARKERS);
+  assert_eq!(
+    Rendered::debug(&part).as_str(),
+    "Part { content_len: 14, content_range: Other { unit_len: 11, span_len: 11, unsatisfied: false, .. }, \
+has_content_type: false, .. }"
+  );
+
+  // The same unit and an `unsatisfied-range`: its span is 4 bytes.
+  let part = reader.next().unwrap().unwrap();
+  assert!(part.content_range().is_unsatisfied());
+  assert_eq!(part.content_range().other_range_resp(), Some(&b"*/25"[..]));
+  assert_withholds_all(&part, BODY, &MARKERS);
+  assert_eq!(
+    Rendered::debug(&part).as_str(),
+    "Part { content_len: 1, content_range: Other { unit_len: 11, span_len: 4, unsatisfied: true, .. }, \
+has_content_type: false, .. }"
+  );
+
+  // A `bytes` range that encloses nothing holds the one number.
+  let part = reader.next().unwrap().unwrap();
+  assert_eq!(part.content_range().complete_length(), Some(1234));
+  assert_eq!(part.content_range().incl_range(), None);
+  assert_withholds_all(&part, BODY, &MARKERS);
+  assert_eq!(
+    Rendered::debug(&part).as_str(),
+    "Part { content_len: 1, content_range: Unsatisfied { complete: Some(1234), .. }, \
+has_content_type: false, .. }"
+  );
+
+  assert!(reader.next().unwrap().is_none());
+}
+
+// A `multipart/byteranges` body is the peer's bytes, and a part of it is a
+// part's content with the fields that describe it. `Debug` of the reader prints
+// the body's length, the framer's counters and how the body ended; `Debug` of a
+// part prints the content's length, the `Content-Range` and whether there was a
+// `Content-Type`. Neither prints a byte of the body: not the content, not a
+// media type or its parameter, not a transfer-encoding name, as text or as the
+// decimal list a derived `Debug` of its bytes prints, compact or pretty. Each
+// marker is in the body, and the check sees a marker there.
+#[test]
+fn debug_of_a_byteranges_reader_and_its_part_prints_lengths_and_no_body_byte() {
+  use crate::debug_probe::{Rendered, assert_withholds_all};
+
+  const BODY: &[u8] = b"--SEP\r\n\
+Content-Type: text/x-TYPE-MARKER; charset=PARAM-MARKER\r\n\
+Content-Range: bytes 0-13/100\r\n\
+Content-Transfer-Encoding: x-ENC-MARKER\r\n\
+\r\n\
+CONTENT-MARKER\r\n\
+--SEP--\r\n";
+  const MARKERS: [&str; 4] = [
+    "TYPE-MARKER",
+    "PARAM-MARKER",
+    "ENC-MARKER",
+    "CONTENT-MARKER",
+  ];
+
+  let mut reader = multipart::ByteRangesReader::new(b"SEP", BODY).unwrap();
+  let opening = Rendered::new(format_args!(
+    "ByteRangesReader {{ body_len: {}, core: Core {{ delimiter_len: 7, max_head: ",
+    BODY.len()
+  ));
+  assert_withholds_all(&reader, BODY, &MARKERS);
+  let before = Rendered::debug(&reader);
+  assert!(
+    before.as_str().starts_with(opening.as_str()),
+    "{}",
+    before.as_str()
+  );
+  assert!(
+    before
+      .as_str()
+      .ends_with("fed: 0, emitted: false, terminal: None, .. }"),
+    "{}",
+    before.as_str()
+  );
+
+  let part = reader.next().unwrap().unwrap();
+  assert_eq!(part.content(), b"CONTENT-MARKER");
+  let content_type = part.content_type().unwrap();
+  assert_eq!(content_type.subtype(), "x-TYPE-MARKER");
+  assert_eq!(
+    part.content_transfer_encoding().mechanism(),
+    Some(&b"x-ENC-MARKER"[..])
+  );
+  assert_withholds_all(&part, BODY, &MARKERS);
+  assert_eq!(
+    Rendered::debug(&part).as_str(),
+    "Part { content_len: 14, content_range: Range { first: 0, last: 13, complete: Some(100), .. }, \
+has_content_type: true, .. }"
+  );
+  assert_withholds_all(&reader, BODY, &MARKERS);
+  let mid = Rendered::debug(&reader);
+  assert!(
+    mid
+      .as_str()
+      .ends_with("emitted: true, terminal: None, .. }"),
+    "{}",
+    mid.as_str()
+  );
+
+  assert!(reader.next().unwrap().is_none());
+  assert_withholds_all(&reader, BODY, &MARKERS);
+  let after = Rendered::debug(&reader);
+  assert!(
+    after
+      .as_str()
+      .ends_with("emitted: true, terminal: Some(Ok(())), .. }"),
+    "{}",
+    after.as_str()
+  );
+
+  // A body that stops short, with its content and no delimiter behind it, ends
+  // in the error, and the reader says which. The cut is the 11 bytes of
+  // `\r\n--SEP--\r\n`, so every marker is still in the body.
+  let cut = &BODY[..BODY.len() - 11];
+  assert!(cut.ends_with(b"CONTENT-MARKER"));
+  let mut reader = multipart::ByteRangesReader::new(b"SEP", cut).unwrap();
+  assert!(matches!(reader.next(), Err(RangeError::MalformedMultipart)));
+  assert_withholds_all(&reader, cut, &MARKERS);
+  let failed = Rendered::debug(&reader);
+  assert!(
+    failed
+      .as_str()
+      .ends_with("terminal: Some(Err(MalformedMultipart)), .. }"),
+    "{}",
+    failed.as_str()
+  );
+}
+
 /// Tests whose input is built on the heap: gated to the tiers that have one,
 /// since the bare `no_std` tier has neither an allocator nor the `alloc as std`
 /// alias.
@@ -5667,10 +5833,10 @@ mod oracle {
         "Err(MalformedMultipart)".to_owned()
       } else {
         tally.count(&answer);
-        std::format!("{answer:?}")
+        golden::whole(&answer)
       };
       assert_eq!(
-        std::format!("{:?}", rebuilt.next()),
+        golden::whole(&rebuilt.next()),
         expected,
         "call {call} over {shown}"
       );
