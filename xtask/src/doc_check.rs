@@ -1036,7 +1036,7 @@ fn impl_arguments(body: &json::Value) -> String {
 /// accessor is told from the `input` field by [`Join`] instead.
 ///
 /// A generic type parameter's name IS kept — `Connection<Ro, Mo>`,
-/// `ParameterisedList<I>` — and the paragraph above is the argument against
+/// `ParameterisedList<I, F>` — and the paragraph above is the argument against
 /// keeping it, so here is why it loses. The hazard transfers whole: rename
 /// `Ro` and every path under every impl that names it re-spells, and
 /// [`continuity`] reports each one as a documentation loss that did not

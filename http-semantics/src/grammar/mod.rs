@@ -1869,15 +1869,27 @@ where
 /// `valueless` is the third thing a field picks separately, and
 /// [`ValuelessParameter`] says why a field picks it here rather than applying it
 /// to what the walk hands back.
+///
+/// # The name rule is a type parameter
+///
+/// `name_ok` is generic rather than a `fn(&[u8]) -> bool` pointer, so each rule
+/// passed as a fn item or a closure gets an instantiation of the walk of its
+/// own, which calls the rule directly. A pointer would put every rule in ONE
+/// instantiation per iterator type, called through the pointer — and two
+/// `#[no_panic]` shims reaching that instantiation with two different rules
+/// leave the indirect call's unwind edge in place, so the fat-LTO link proof of
+/// both fails, naming a shim the change never touched (slatetrade/fulmar#13). A `fn`
+/// pointer passed here brings that sharing back.
 #[inline]
-pub(crate) fn parameterised_list_with<'a, I>(
+pub(crate) fn parameterised_list_with<'a, I, F>(
   lines: I,
-  name_ok: fn(&[u8]) -> bool,
+  name_ok: F,
   syntax: ParamSyntax,
   valueless: ValuelessParameter,
 ) -> impl Iterator<Item = Result<ListMember<'a>, ListError>>
 where
   I: IntoIterator<Item = &'a [u8]>,
+  F: Fn(&[u8]) -> bool,
 {
   ParameterisedList {
     lines: lines.into_iter(),
@@ -2964,7 +2976,7 @@ fn parse_param(
 
 /// The walk [`parameterised_list`] hands out: the field lines still to come, the
 /// one being walked, and where in it the next member starts.
-struct ParameterisedList<'a, I> {
+struct ParameterisedList<'a, I, F> {
   lines: I,
   line: &'a [u8],
   at: usize,
@@ -2996,7 +3008,9 @@ struct ParameterisedList<'a, I> {
   unresolved: bool,
   /// The grammar a member NAME must satisfy. Each public entry point supplies
   /// its own, so each guarantees its own name grammar and no caller re-checks.
-  name_ok: fn(&[u8]) -> bool,
+  /// A type parameter rather than a `fn` pointer, for the reason
+  /// [`parameterised_list_with`] gives.
+  name_ok: F,
   /// The `parameter` production this field spells, which decides where a
   /// quoted-string may open and so where every member ENDS.
   syntax: ParamSyntax,
@@ -3004,9 +3018,10 @@ struct ParameterisedList<'a, I> {
   valueless: ValuelessParameter,
 }
 
-impl<'a, I> Iterator for ParameterisedList<'a, I>
+impl<'a, I, F> Iterator for ParameterisedList<'a, I, F>
 where
   I: Iterator<Item = &'a [u8]>,
+  F: Fn(&[u8]) -> bool,
 {
   type Item = Result<ListMember<'a>, ListError>;
 
@@ -3057,9 +3072,10 @@ where
   }
 }
 
-impl<'a, I> ParameterisedList<'a, I>
+impl<'a, I, F> ParameterisedList<'a, I, F>
 where
   I: Iterator<Item = &'a [u8]>,
+  F: Fn(&[u8]) -> bool,
 {
   /// The next field line of the value, or `None` once there are none left.
   fn next_line(&mut self) -> Option<&'a [u8]> {
