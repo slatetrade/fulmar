@@ -3270,6 +3270,45 @@ mod tests {
       assert!(!conn.is_terminal(), "one frame");
     }
 
+    /// Regression: a payload of two whole raw-DEFLATE streams, each ending in
+    /// a block with BFINAL set and nothing after the second, is delivered
+    /// intact, and nothing closes the connection. The first stream's end
+    /// re-arms the decoder for the second, and the second ends the payload
+    /// exactly where a final block ends, so the tail is not appended. A
+    /// sender that compresses each fragment as its own complete stream writes
+    /// this shape. It arrives as one final frame, and as two frames with one
+    /// stream in each.
+    #[test]
+    fn a_payload_of_two_whole_streams_is_delivered_intact() {
+      let first = miniz_oxide::deflate::compress_to_vec(b"first", 6);
+      let second = miniz_oxide::deflate::compress_to_vec(b"second", 6);
+      let payload = [first.as_slice(), second.as_slice()].concat();
+
+      let one_frame = frame(Opcode::Binary, true, true, &payload);
+      let mut two_frames = frame(Opcode::Binary, false, true, &first);
+      two_frames.extend(frame(Opcode::Continuation, true, false, &second));
+      for (shape, wire) in [("one frame", one_frame), ("two frames", two_frames)] {
+        let mut conn = deflate_server(default_params());
+        let got = fold(drain(&mut conn, &wire));
+        assert!(
+          !got
+            .iter()
+            .any(|event| matches!(event, Ev::Closed(..) | Ev::CloseRecv(..))),
+          "no close and no 1007 ({shape}): {got:?}"
+        );
+        assert_eq!(
+          got,
+          [
+            Ev::Start(MessageKind::Binary, true),
+            Ev::Bin(b"firstsecond".to_vec()),
+            Ev::End
+          ],
+          "{shape}"
+        );
+        assert!(!conn.is_terminal(), "{shape}");
+      }
+    }
+
     /// The final-block messages decode the same however they arrive: the
     /// first payload is split into a first and a final frame at every offset
     /// (an empty frame at either end included), and the wire of it and a
