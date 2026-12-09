@@ -495,47 +495,91 @@ async fn close_budget_starts_at_flush_not_at_batching() {
   use compio_io::{AsyncRead as _, AsyncWrite as _, util::Splittable as _};
 
   // Bounded pipe; 64 KiB of queued data and the Close coalesce into ONE
-  // carrying batch. The protocol arms its deadline when the Close drains
-  // into the batch (t≈0); the raw peer drains at t≈100ms (a slow flush,
-  // within the flush bound) and echoes at t≈250ms — past the protocol's
-  // 200ms deadline but within flush+budget. Without the driver
-  // re-anchoring the budget at flush, the echo is misreported unclean.
+  // carrying batch. The protocol arms its deadline when the Close drains into
+  // that batch, and the batch reaches the wire only once the peer reads, after
+  // that. The peer's echo then arrives AT the protocol's deadline: spent by
+  // the protocol's count, inside the budget counted from the flush. It must be
+  // a clean close. Without the driver re-anchoring the budget at the flush,
+  // the settle at that instant records an unclean close before the echo.
+  //
+  // No step races the wall clock. The budget is an hour, so none of the
+  // driver's timers fires during the test, and "the protocol's deadline" is
+  // handed to the driver through its clock (`Inner::clock`): every instant it
+  // gives the protocol is raised to that one. Each step waits for an event
+  // instead of a sleep: the batch built, the Close flushed, the Ping seen.
+  // The ten-second guard only turns a hang into a failure.
+  async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !done() {
+      assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{what} never happened"
+      );
+      compio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+  }
+  const BUDGET: std::time::Duration = std::time::Duration::from_secs(3600);
+
   let (c, s) = duplex_with_capacity(4 * 1024);
   let negotiated = Negotiated::none();
   let client = WebSocket::<ClientRole, _>::client(
     c.into_duplex(),
     &negotiated,
-    &crate::options::ClientOptions::default()
-      .with_close_timeout(std::time::Duration::from_millis(200)),
+    &crate::options::ClientOptions::default().with_close_timeout(BUDGET),
     Vec::new(),
   );
   let (mut cread, mut cwrite) = client.split();
-  // Enqueue 64 KiB without waiting for delivery (cancel after the first
-  // poll: the frame stays queued), then close — one carrying batch.
+  let probe = cread.inner.clone();
+  // Enqueue 64 KiB and then the Close without waiting for either (cancel
+  // after the first poll: the frame stays queued), both before the pump
+  // first runs — one carrying batch, whatever order the tasks are run in.
   {
     use std::future::Future;
     let payload = vec![0xDD_u8; 64 * 1024];
-    let mut fut = Box::pin(cwrite.send_binary(&payload));
+    let mut send = Box::pin(cwrite.send_binary(&payload));
     futures_util::future::poll_fn(|cx| {
-      assert!(fut.as_mut().poll(cx).is_pending());
+      assert!(send.as_mut().poll(cx).is_pending());
       std::task::Poll::Ready(())
     })
     .await;
   }
-  let closer = compio_runtime::spawn(async move {
-    cwrite.close(CloseCode::Normal, "bye").await.unwrap();
-  });
+  {
+    use std::future::Future;
+    let mut close = Box::pin(cwrite.close(CloseCode::Normal, "bye"));
+    futures_util::future::poll_fn(|cx| {
+      assert!(close.as_mut().poll(cx).is_pending());
+      std::task::Poll::Ready(())
+    })
+    .await;
+  }
   let reader = compio_runtime::spawn(async move {
     while let Some(m) = cread.next().await {
       m.unwrap();
     }
     cread
   });
-  // The raw peer: drains from t≈100ms on, echoes a bare unmasked
-  // Close(1000) frame at t≈250ms.
+
+  // The carrying batch is built: the protocol drained our Close into it and
+  // armed its deadline, one budget after that instant. Nothing has reached
+  // the peer yet; the pipe holds 4 KiB.
+  until("the carrying batch", || probe.borrow().conn.close_sent()).await;
+  let deadline = probe
+    .borrow()
+    .conn
+    .poll_timeout()
+    .expect("the drain armed the protocol's close deadline");
+  let batched = deadline - BUDGET;
+  // The flush can then only complete after the clock has moved past the
+  // batching instant, so the budget it anchors ends strictly after the
+  // protocol's deadline.
+  until("the clock past the batching", || {
+    std::time::Instant::now() > batched
+  })
+  .await;
+
+  // The raw peer drains, so the batch flushes.
   let (mut sr, mut sw) = s.split();
   let drainer = compio_runtime::spawn(async move {
-    compio::time::sleep(std::time::Duration::from_millis(100)).await;
     loop {
       let compio_buf::BufResult(res, _buf) = sr.read(Vec::with_capacity(16 * 1024)).await;
       match res {
@@ -544,18 +588,37 @@ async fn close_budget_starts_at_flush_not_at_batching() {
       }
     }
   });
-  let echoer = compio_runtime::spawn(async move {
-    compio::time::sleep(std::time::Duration::from_millis(250)).await;
-    let frame = vec![0x88, 0x02, 0x03, 0xE8]; // FIN Close, len 2, code 1000
-    let compio_buf::BufResult(res, _buf) = sw.write(frame).await;
-    res.unwrap();
-    sw
-  });
-  compio::time::timeout(std::time::Duration::from_secs(2), closer)
-    .await
-    .expect("the close marker flushes once the peer drains")
-    .unwrap();
-  let cread = compio::time::timeout(std::time::Duration::from_secs(2), reader)
+  until("the Close on the wire", || {
+    probe.borrow().close_flushed_at.is_some()
+  })
+  .await;
+  let flushed = probe
+    .borrow()
+    .close_flushed_at
+    .expect("the carrying batch's flush anchors the echo budget");
+  assert!(flushed > batched, "the flush came after the batching");
+
+  // The driver's clock now reads the protocol's own deadline, an hour ahead
+  // of the real one. The peer pings, and the pump's pass feeds the Ping and
+  // settles its timers at that instant.
+  assert_eq!(
+    probe.borrow_mut().tick_until(deadline),
+    deadline,
+    "premise: the injected instant is ahead of the real clock"
+  );
+  let compio_buf::BufResult(res, _) = sw.write(vec![0x89, 0x00]).await; // FIN Ping, empty
+  res.expect("the Ping");
+  until("the Ping", || probe.borrow().pings_seen == 1).await;
+  assert!(
+    probe.borrow().closed.is_none(),
+    "at the protocol's own deadline the budget counted from the flush is not spent, so no \
+     outcome is settled yet"
+  );
+
+  // The echo, at that same instant.
+  let compio_buf::BufResult(res, _) = sw.write(vec![0x88, 0x02, 0x03, 0xE8]).await; // FIN Close, 1000
+  res.expect("the echo");
+  let cread = compio::time::timeout(std::time::Duration::from_secs(10), reader)
     .await
     .expect("the reader runs to completion")
     .unwrap();
@@ -563,7 +626,7 @@ async fn close_budget_starts_at_flush_not_at_batching() {
     cread.closed().unwrap().clean(),
     "an echo within flush+budget is clean"
   );
-  drop(echoer.await);
+  drop(sw);
   drop(drainer.await);
 }
 
@@ -594,12 +657,15 @@ async fn close_times_out_when_the_peer_never_drains() {
   // - it did not (the Close never drained): `terminate_io` poisons and the arm
   //   answers `Some(Err(TimedOut))`, which the reader receives.
   //
-  // Which one fires is a race between the budget and the wedged pipe, and CI
-  // took the second arm on a shape that had always taken the first. So the
-  // reader treats the timeout as a terminal OBSERVATION rather than unwrapping
-  // it, and the assertions below name what is true on each arm — including
-  // that `closed()` is `None` on the second, because `terminate_io` records
-  // poison rather than an outcome (see S-C1 in the report).
+  // Which one fires turns on whether the Close drained into a batch before the
+  // budget ran out, and here that is task order: the reader's pump may build
+  // its batch before `close()` queues the Close or after it. Once the Close
+  // has drained, the first arm is certain, however close the drain came to the
+  // budget's end (`a_drained_close_settles_with_an_outcome_however_late_it_drained`).
+  // So the reader treats the timeout as a terminal OBSERVATION rather than
+  // unwrapping it, and the assertions below name what is true on each arm —
+  // including that `closed()` is `None` on the second, because `terminate_io`
+  // records poison rather than an outcome (see S-C1 in the report).
   let (c, _wedged_peer) = duplex_with_capacity(4 * 1024);
   let negotiated = Negotiated::none();
   let client = WebSocket::<ClientRole, _>::client(
@@ -663,6 +729,126 @@ async fn close_times_out_when_the_peer_never_drains() {
       "no recorded outcome is only permitted on the arm that returned the timeout to the reader"
     ),
   }
+}
+
+#[compio::test]
+async fn a_drained_close_settles_with_an_outcome_however_late_it_drained() {
+  // `close_flush_timed_out` runs when the flush bound, counted from the close
+  // request, runs out. The protocol's own close deadline counts from the drain
+  // into a batch, which comes later by a gap of any width, so at the bound the
+  // protocol may be short of its deadline. A Close that drained must still
+  // settle as a recorded unclean close, never as the poison of the
+  // never-drained case, whichever of the two instants comes first.
+  //
+  // Every instant is injected through the driver's clock (`Inner::clock`) and
+  // placed an hour ahead, where the real clock cannot overtake it, so the
+  // order of the two instants is the test's choice rather than the
+  // scheduler's. The pump after the settle then hands the protocol an
+  // instant again, so the test also pins that it is not taken for a rewind.
+  const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+  let ms = std::time::Duration::from_millis;
+  // How long after the request the Close drained, and how long after the
+  // bound the settle ran. The first two put the protocol's deadline AFTER the
+  // settle instant; the rest put it at or before.
+  let drained = [
+    (ms(5), ms(0)),
+    (ms(5), ms(4)),
+    (ms(0), ms(0)),
+    (ms(5), ms(5)),
+    (ms(5), ms(9)),
+  ];
+  for (drained_after, settled_after) in drained {
+    let (c, _wedged_peer) = duplex_with_capacity(4 * 1024);
+    let mut client = WebSocket::<ClientRole, _>::client(
+      c.into_duplex(),
+      &Negotiated::none(),
+      &crate::options::ClientOptions::default().with_close_timeout(BUDGET),
+      Vec::new(),
+    );
+    let requested = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+    {
+      let mut guard = client.inner.borrow_mut();
+      guard.conn.close(CloseCode::Normal, "bye").unwrap();
+      guard.close_owed = Some(requested);
+      // The Close drains into the batch that then wedges: the protocol arms
+      // its deadline one budget after this instant.
+      let at = guard.tick_until(requested + drained_after);
+      let mut scratch = [0u8; TRANSMIT_SCRATCH];
+      let n = guard
+        .conn
+        .poll_transmit(at, &mut scratch)
+        .unwrap()
+        .expect("the Close drains");
+      assert!(guard.conn.close_sent());
+      assert_eq!(guard.conn.poll_timeout(), Some(at + BUDGET));
+      guard.pending_write = Some(PendingWrite {
+        bytes: scratch[..n].to_vec(),
+        cursor: 0,
+        states: Vec::new(),
+        carries_close: true,
+      });
+      // The flush bound has run out.
+      let bound = requested + BUDGET + settled_after;
+      assert_eq!(
+        guard.tick_until(bound),
+        bound,
+        "premise: the injected instant is ahead of the real clock"
+      );
+    }
+    let case = format!(
+      "drained {drained_after:?} after the request, settled {settled_after:?} after the bound"
+    );
+
+    let io = PumpIo::take(&client.inner);
+    let returned = close_flush_timed_out(&client.inner, io, &client.doorbell);
+    assert!(
+      returned.is_none(),
+      "a drained Close records its outcome rather than failing the pump ({case}): {returned:?}"
+    );
+    let closed = client.inner.borrow().closed.expect(&case);
+    assert!(!closed.clean(), "{case}");
+    assert_eq!(closed.code(), CloseCode::Normal, "{case}");
+    assert!(client.inner.borrow().poisoned.is_none(), "{case}");
+
+    // The next pass hands the protocol an instant again, in `poll_transmit`,
+    // and must not hand it one earlier than the settle's: the outcome is
+    // delivered as the end of the stream, not as `ClockWentBackwards`.
+    assert!(client.next().await.is_none(), "{case}");
+    assert_eq!(client.closed(), Some(closed), "{case}");
+  }
+
+  // The Close never drained: the protocol has no deadline and no verdict, so
+  // the pump fails with the timeout and records nothing, as before.
+  let (c, _wedged_peer) = duplex_with_capacity(4 * 1024);
+  let mut client = WebSocket::<ClientRole, _>::client(
+    c.into_duplex(),
+    &Negotiated::none(),
+    &crate::options::ClientOptions::default().with_close_timeout(BUDGET),
+    Vec::new(),
+  );
+  let requested = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+  {
+    let mut guard = client.inner.borrow_mut();
+    guard.conn.close(CloseCode::Normal, "bye").unwrap();
+    guard.close_owed = Some(requested);
+    guard.tick_until(requested + BUDGET);
+  }
+  let io = PumpIo::take(&client.inner);
+  let returned = close_flush_timed_out(&client.inner, io, &client.doorbell);
+  assert!(
+    matches!(&returned, Some(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::TimedOut),
+    "{returned:?}"
+  );
+  assert!(client.inner.borrow().closed.is_none());
+  assert_eq!(
+    client.inner.borrow().poisoned,
+    Some(std::io::ErrorKind::TimedOut)
+  );
+  let next = client.next().await;
+  assert!(
+    matches!(&next, Some(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::TimedOut),
+    "the poison is what the pump reports from then on: {next:?}"
+  );
 }
 
 #[compio::test]

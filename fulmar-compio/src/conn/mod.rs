@@ -93,6 +93,17 @@ pub(crate) struct PendingWrite {
 
 pub(crate) struct Inner<Ro, S> {
   conn: Connection<Instant, Ro>,
+  /// The latest instant [`tick`](Inner::tick) has answered. Every instant
+  /// this driver hands `conn` comes from `tick`, so none is earlier than one
+  /// `conn` was given before, and `conn` refuses an earlier one
+  /// (`ClockWentBackwards`, or a panic under `assert-contracts`).
+  ///
+  /// The clock alone would keep that order, being monotonic, and nearly
+  /// always it is what `tick` answers. The exception is the flush-timeout
+  /// settle in [`close_flush_timed_out`], which hands `conn` its own close
+  /// deadline when the clock has not reached it yet. Every later instant is
+  /// then raised to that one, or the next `poll_transmit` would be refused.
+  clock: Instant,
   /// `None` only while a [`PumpIo`] guard owns the stream, or after
   /// teardown.
   stream: Option<S>,
@@ -250,6 +261,23 @@ pub(crate) struct Inner<Ro, S> {
 }
 
 impl<Ro, S> Inner<Ro, S> {
+  /// The instant to hand `conn` next: a fresh reading of the clock, raised to
+  /// the latest instant already answered (see [`Inner::clock`]).
+  fn tick(&mut self) -> Instant {
+    let at = Instant::now().max(self.clock);
+    self.clock = at;
+    at
+  }
+
+  /// [`tick`](Inner::tick), raised to `floor` as well: for handing `conn` an
+  /// instant the clock has not reached yet. Recorded like any other, so every
+  /// later `tick` answers at least this.
+  fn tick_until(&mut self, floor: Instant) -> Instant {
+    let at = self.tick().max(floor);
+    self.clock = at;
+    at
+  }
+
   /// The inbound vector's capacity — this driver's whole retained inbound
   /// bound, and a number a test must be able to READ rather than infer from
   /// an allocator total.
@@ -375,6 +403,9 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
     Self {
       inner: Rc::new(RefCell::new(Inner {
         conn,
+        // Read after `conn` was built from a reading of its own, so not
+        // earlier than the instant `conn` holds.
+        clock: Instant::now(),
         stream: Some(stream),
         inbound: leftover,
         observation_input: false,
@@ -1060,6 +1091,18 @@ async fn teardown<Ro, S: Duplex>(inner: &Rc<RefCell<Inner<Ro, S>>>) {
 /// `None` with the unclean close recorded, or the timeout as an error
 /// when the Close never even drained into a batch (the protocol's
 /// deadline only arms at drain).
+///
+/// **A Close that drained always records its outcome**, whatever the time.
+/// The bound that expired counts from the close request (`close_owed`), and
+/// the protocol's own deadline from the drain, a moment later, so at the bound
+/// the protocol can still be short of its deadline by that gap. Asked at the
+/// clock's reading, it would then have no verdict, and which of the two
+/// answers a never-draining peer got would turn on a race between the timer
+/// and the batching, often under a millisecond wide. So the protocol is
+/// settled at its own deadline when that is the later instant
+/// ([`flush_timeout_floor`]): the budget is spent by the driver's count, and
+/// the protocol is asked for the verdict its own count reaches. Handing it
+/// that instant before the clock gets there is what [`Inner::clock`] is for.
 fn close_flush_timed_out<Ro: role::Role, S: Duplex>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
   mut io: PumpIo<'_, Ro, S>,
@@ -1086,11 +1129,15 @@ fn close_flush_timed_out<Ro: role::Role, S: Duplex>(
     // surface as a clean close.
     guard.staged_close = None;
     // `handle_timeout` refuses an instant earlier than one the connection has
-    // already been given. `std::time::Instant` is monotonic, so that cannot
-    // happen here — it is spelled out rather than unwrapped because this driver
-    // must not panic on a clock it does not own, and a refusal means exactly
-    // what `None` means below: no protocol verdict.
-    let verdict = match guard.conn.handle_timeout(Instant::now()) {
+    // already been given. This one comes from `tick`, so that cannot happen
+    // here — it is spelled out rather than unwrapped because this driver must
+    // not panic on a clock it does not own, and a refusal means exactly what
+    // `None` means below: no protocol verdict.
+    let at = match flush_timeout_floor(&guard.conn) {
+      Some(deadline) => guard.tick_until(deadline),
+      None => guard.tick(),
+    };
+    let verdict = match guard.conn.handle_timeout(at) {
       Ok(verdict) => verdict,
       Err(e) => {
         warn!(error = %e, "clock went backwards settling the flush timeout");
@@ -1115,6 +1162,19 @@ fn close_flush_timed_out<Ro: role::Role, S: Duplex>(
       Some(Err(Error::Io(kind.into())))
     }
   }
+}
+
+/// The floor under the instant [`close_flush_timed_out`] settles the protocol
+/// at: the protocol's own close deadline, once our Close has drained into a
+/// batch and armed it. `None` before that, when no instant would draw a
+/// verdict, and once the handshake has completed and the deadline is gone.
+fn flush_timeout_floor<Ro: role::Role>(conn: &Connection<Instant, Ro>) -> Option<Instant> {
+  if !conn.close_sent() {
+    return None;
+  }
+  // With our Close drained the connection is past `Open`, where the only
+  // other timer it reports, the keepalive, lives: this is the close deadline.
+  conn.poll_timeout()
 }
 
 /// The protocol deadline, corrected for transport flush: while the Close
@@ -1204,7 +1264,7 @@ pub(crate) async fn next_message<Ro: role::Role, S: Duplex>(
           //
           // Which call to make is decided per feed, from the flag taken above,
           // so no mode survives a feed that never happens.
-          let now = Instant::now();
+          let now = inner_mut.tick();
           let fed = if observing {
             inner_mut.conn.observe(now, &mut input)
           } else {
@@ -1297,10 +1357,11 @@ pub(crate) async fn next_message<Ro: role::Role, S: Duplex>(
       // BEFORE message delivery, so a steady inbound flood of ready
       // messages cannot starve the close deadline or the keepalive.
       {
-        let now = Instant::now();
+        let now = guard.tick();
         if effective_deadline(&guard).is_some_and(|at| at <= now) {
-          // The refusal arm is unreachable with a monotonic `Instant::now()`;
-          // see `close_flush_timed_out` for why it is spelled rather than
+          // The refusal arm is unreachable, as `tick` never answers an
+          // instant earlier than one `conn` was given; see
+          // `close_flush_timed_out` for why it is spelled rather than
           // unwrapped.
           match guard.conn.handle_timeout(now) {
             Ok(Some(closed)) => {
@@ -1339,7 +1400,7 @@ pub(crate) async fn next_message<Ro: role::Role, S: Duplex>(
           states.push(frame.state);
         }
         let mut scratch = [0u8; TRANSMIT_SCRATCH];
-        let now = Instant::now();
+        let now = guard.tick();
         // The batch is labelled by its CONTENT, asked of the protocol across
         // the drain: `close_owed` is the driver's "a Close is owed", which
         // stays set until the frame FLUSHES and therefore also labels every
