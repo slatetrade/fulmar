@@ -1,5 +1,7 @@
 //! The errors the reader answers with.
 
+// gate-exempt: filename=<plain>; filename*=utf-8''<attr-chars and %XX> — a shape example with placeholders, not RFC grammar; no spec spells this string
+
 use core::fmt;
 
 use http_semantics::multipart::MultipartError;

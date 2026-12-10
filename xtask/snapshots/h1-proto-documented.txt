@@ -166,6 +166,7 @@ h1_proto::connection::Connection<Ro, General>::inbound_side_is_through
 h1_proto::connection::Connection<Ro, General>::is_awaiting_send
 h1_proto::connection::Connection<Ro, General>::live_general_phase
 h1_proto::connection::Connection<Ro, General>::send_body
+h1_proto::connection::Connection<Ro, General>::send_body_framing
 h1_proto::connection::Connection<Ro, General>::settle
 h1_proto::connection::Connection<Ro, General>::wants_read
 h1_proto::connection::Connection<Ro, Mo>::default_limits
@@ -182,7 +183,9 @@ h1_proto::connection::Connection<Ro, Tunnel>::handshake
 h1_proto::connection::Connection<Ro, Tunnel>::head_end
 h1_proto::connection::Connection<Ro, Tunnel>::idle
 h1_proto::connection::Connection<Ro, Tunnel>::live_phase
+h1_proto::connection::Connection<Server, General>::head_is_current
 h1_proto::connection::Connection<Server, General>::into_tunnel
+h1_proto::connection::Connection<Server, General>::into_tunnel_with
 h1_proto::connection::Connection<Server, General>::offered_switch
 h1_proto::connection::Connection<Server, General>::send_error_response
 h1_proto::connection::Connection<Server, General>::send_interim
@@ -204,6 +207,7 @@ h1_proto::connection::Exchange.id
 h1_proto::connection::Exchange.method_head
 h1_proto::connection::Exchange.upgrade_offered
 h1_proto::connection::Exchange.version
+h1_proto::connection::Exchange::fmt
 h1_proto::connection::FAILED
 h1_proto::connection::General
 h1_proto::connection::Lifecycle
@@ -373,6 +377,9 @@ h1_proto::connection::outbound::OFFER_HAS_NO_CONTENT
 h1_proto::connection::outbound::ONE_HOST_LINE
 h1_proto::connection::outbound::ONE_REQUEST_AT_A_TIME
 h1_proto::connection::outbound::OVER_SEND
+h1_proto::connection::outbound::PayloadFraming
+h1_proto::connection::outbound::PayloadFraming.prefix
+h1_proto::connection::outbound::PayloadFraming.suffix
 h1_proto::connection::outbound::READ_SIDE_ENDED
 h1_proto::connection::outbound::REFUSED_BODY_NEEDS_CLOSE
 h1_proto::connection::outbound::REFUSED_BODY_TAKES_NO_INTERIM
@@ -386,6 +393,7 @@ h1_proto::connection::outbound::TE_WITHOUT_CHUNKED
 h1_proto::connection::outbound::TRANSFER_ENCODING
 h1_proto::connection::outbound::UNCHUNKED_HAS_NO_TRAILERS
 h1_proto::connection::outbound::UNDECIDED_CR
+h1_proto::connection::outbound::UNFRAMED
 h1_proto::connection::outbound::UNFRAMED_RESPONSE
 h1_proto::connection::outbound::UNREAD_TAIL
 h1_proto::connection::outbound::UPGRADE
@@ -431,21 +439,25 @@ h1_proto::connection::tunnel::ClientTunnelOutcome::Tunneled
 h1_proto::connection::tunnel::ClientTunnelOutcome::Tunneled.head
 h1_proto::connection::tunnel::ClientTunnelOutcome::Tunneled.leftover
 h1_proto::connection::tunnel::ClientTunnelOutcome::Tunneled.status
+h1_proto::connection::tunnel::ClientTunnelOutcome::fmt
 h1_proto::connection::tunnel::ESTABLISHED_REASON
 h1_proto::connection::tunnel::GET
 h1_proto::connection::tunnel::HANDSHAKE_HAS_NO_CONTENT
 h1_proto::connection::tunnel::HANDSHAKE_STATES_CLOSE
 h1_proto::connection::tunnel::Handshake
 h1_proto::connection::tunnel::Handshake.connect
+h1_proto::connection::tunnel::Handshake.exchange
 h1_proto::connection::tunnel::Handshake.head_digest
 h1_proto::connection::tunnel::Handshake.interim_owed
 h1_proto::connection::tunnel::Handshake.version
+h1_proto::connection::tunnel::Handshake::fmt
 h1_proto::connection::tunnel::HeadBinding
 h1_proto::connection::tunnel::HeadBinding::Matches
 h1_proto::connection::tunnel::HeadBinding::Mismatch
 h1_proto::connection::tunnel::HeadBinding::NoHandshake
 h1_proto::connection::tunnel::INTERIM_HAS_NO_FRAMING
 h1_proto::connection::tunnel::INTERIM_NEEDS_HTTP_11
+h1_proto::connection::tunnel::NATIVE_EXCHANGE
 h1_proto::connection::tunnel::NOTHING_TO_ANSWER
 h1_proto::connection::tunnel::NOT_A_HANDSHAKE
 h1_proto::connection::tunnel::NOT_INTERIM
@@ -469,6 +481,7 @@ h1_proto::connection::tunnel::ServerTunnelRequest::Upgrade
 h1_proto::connection::tunnel::ServerTunnelRequest::Upgrade.head
 h1_proto::connection::tunnel::ServerTunnelRequest::Upgrade.leftover
 h1_proto::connection::tunnel::ServerTunnelRequest::Upgrade.request
+h1_proto::connection::tunnel::ServerTunnelRequest::fmt
 h1_proto::connection::tunnel::TAKEOVER_STATES_NO_CLOSE
 h1_proto::connection::tunnel::TunnelPhase
 h1_proto::connection::tunnel::TunnelPhase::Handshaking
@@ -476,6 +489,9 @@ h1_proto::connection::tunnel::TunnelPhase::Idle
 h1_proto::connection::tunnel::TunnelPhase::Refused
 h1_proto::connection::tunnel::TunnelPhase::RejectionOwed
 h1_proto::connection::tunnel::TunnelPhase::Switched
+h1_proto::connection::tunnel::TunnelWithRefused
+h1_proto::connection::tunnel::TunnelWithRefused::Step
+h1_proto::connection::tunnel::TunnelWithRefused::Transition
 h1_proto::connection::tunnel::UPGRADE
 h1_proto::connection::tunnel::classify
 h1_proto::connection::tunnel::names_a_protocol
@@ -543,6 +559,7 @@ h1_proto::event::Item::Trailer
 h1_proto::event::Item::Trailer.exchange
 h1_proto::event::Item::Trailer.name
 h1_proto::event::Item::Trailer.value
+h1_proto::event::Item::fmt
 h1_proto::event::Items
 h1_proto::event::Items.aborted
 h1_proto::event::Items.consumed
@@ -632,6 +649,7 @@ h1_proto::head::request_line::RequestLine
 h1_proto::head::request_line::RequestLine.method
 h1_proto::head::request_line::RequestLine.target
 h1_proto::head::request_line::RequestLine.version
+h1_proto::head::request_line::RequestLine::fmt
 h1_proto::head::request_line::Target
 h1_proto::head::request_line::Target::Absolute
 h1_proto::head::request_line::Target::Absolute.uri
@@ -640,11 +658,18 @@ h1_proto::head::request_line::Target::Authority
 h1_proto::head::request_line::Target::Authority.host_port
 h1_proto::head::request_line::Target::Origin
 h1_proto::head::request_line::Target::Origin.path_and_query
+h1_proto::head::request_line::Target::authority
+h1_proto::head::request_line::Target::fmt
+h1_proto::head::request_line::Target::path_and_query
+h1_proto::head::request_line::Target::scheme
 h1_proto::head::request_line::as_str
 h1_proto::head::request_line::parse_absolute
 h1_proto::head::request_line::parse_method
 h1_proto::head::request_line::parse_request_line
 h1_proto::head::request_line::parse_target
+h1_proto::head::request_line::split_absolute
+h1_proto::head::request_line::split_authority
+h1_proto::head::request_line::split_scheme
 h1_proto::head::scan
 h1_proto::head::scan::BARE_CR_OR_LF
 h1_proto::head::scan::FieldSpan
@@ -687,10 +712,21 @@ h1_proto::head::status_line::StatusLine
 h1_proto::head::status_line::StatusLine.code
 h1_proto::head::status_line::StatusLine.reason
 h1_proto::head::status_line::StatusLine.version
+h1_proto::head::status_line::StatusLine::fmt
 h1_proto::head::status_line::is_reason_byte
 h1_proto::head::status_line::parse_code
 h1_proto::head::status_line::parse_status_line
 h1_proto::head::strip_crlf
+h1_proto::head::target
+h1_proto::head::target::TargetUri
+h1_proto::head::target::TargetUri.authority
+h1_proto::head::target::TargetUri.path_and_query
+h1_proto::head::target::TargetUri.scheme
+h1_proto::head::target::TargetUri::authority
+h1_proto::head::target::TargetUri::fmt
+h1_proto::head::target::TargetUri::path_and_query
+h1_proto::head::target::TargetUri::scheme
+h1_proto::head::target::target_uri
 h1_proto::head::validate_field_line
 h1_proto::head::version
 h1_proto::head::version::Version
@@ -701,15 +737,20 @@ h1_proto::head::view
 h1_proto::head::view::FieldsIter
 h1_proto::head::view::FieldsIter.at
 h1_proto::head::view::FieldsIter.head
+h1_proto::head::view::FieldsIter::fmt
 h1_proto::head::view::FieldsIter::new
 h1_proto::head::view::HeadView
+h1_proto::head::view::HeadView.exchange
 h1_proto::head::view::HeadView.field_count
 h1_proto::head::view::HeadView.head
 h1_proto::head::view::HeadView.key
 h1_proto::head::view::HeadView.start_line_end
 h1_proto::head::view::HeadView::block
+h1_proto::head::view::HeadView::exchange
 h1_proto::head::view::HeadView::field_count
 h1_proto::head::view::HeadView::field_lines_at
+h1_proto::head::view::HeadView::fmt
+h1_proto::head::view::HeadView::from
 h1_proto::head::view::HeadView::header
 h1_proto::head::view::HeadView::header_all
 h1_proto::head::view::HeadView::headers
@@ -718,9 +759,20 @@ h1_proto::head::view::HeadView::key_value
 h1_proto::head::view::HeadView::new
 h1_proto::head::view::HeadView::request_line
 h1_proto::head::view::HeadView::start_line_bytes
+h1_proto::head::view::HeadView::with_exchange
+h1_proto::head::view::OwnedHead
+h1_proto::head::view::OwnedHead.block
+h1_proto::head::view::OwnedHead.exchange
+h1_proto::head::view::OwnedHead.field_count
+h1_proto::head::view::OwnedHead.key
+h1_proto::head::view::OwnedHead.start_line_end
+h1_proto::head::view::OwnedHead::fmt
+h1_proto::head::view::OwnedHead::view
 h1_proto::macros
 h1_proto::macros::cfg_heap
 h1_proto::media
+h1_proto::method
+h1_proto::negotiation
 h1_proto::validate
 h1_proto::validate::BodyFraming
 h1_proto::validate::BodyFraming::Chunked

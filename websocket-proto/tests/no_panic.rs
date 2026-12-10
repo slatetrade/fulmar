@@ -507,15 +507,15 @@ fn prepare_text_is_panic_free() {
 // which no other shim in this file spells — the folding hazard the `prepare_*`
 // pair carries does not arise.
 //
-// THIS SHIM IS ALSO THE `assert-contracts` CONTROL, and it needs no gate to be
-// one. Without that feature its body is panic-free and the proof passes; with
-// it, the clock refusal inside `handle_timeout` becomes a reachable `panic!`
-// and the release link MUST fail naming `shim_handle_timeout` — which is what
-// the `no-panic` job's must-fail step greps for. That is the `shim_lie` pattern
-// with the gate supplied by the feature under test instead of by a `cfg`, which
-// is what `shim-check` requires: it rejects any gated shim but the one
-// `shim_lie`, so a second gated control shim is not available here.
+// Under `assert-contracts` the clock refusal inside `handle_timeout` becomes a
+// reachable `panic!`, so this shim proves nothing there and is not built there:
+// it and its test are gated off that feature, and `shim_assert_contracts`
+// below, the same body gated on it, is that build's must-fail control. Both
+// gates are ones `xtask shim-check` admits. The control is declared in its
+// `PROOFS` table, and a real shim may carry the negation of a declared
+// control's gate, which marks it as the shim that control stands in for.
 
+#[cfg(not(feature = "assert-contracts"))]
 no_panic_shim! {
   /// Shim over [`Connection::handle_timeout`] — the timer tick, and with it the
   /// monotonicity comparison every `now`-taking entry point runs.
@@ -528,6 +528,7 @@ no_panic_shim! {
   }
 }
 
+#[cfg(not(feature = "assert-contracts"))]
 #[test]
 fn handle_timeout_is_panic_free() {
   use core::time::Duration;
@@ -559,25 +560,65 @@ fn handle_timeout_is_panic_free() {
   );
   // The refusal arm: an instant earlier than one already seen.
   //
-  // NOT run under `assert-contracts`, and that is the point of the gate rather
-  // than an omission. With that feature the refusal PANICS by design — it is the
-  // one error class routed through `contract::contract_violation` — so driving
-  // it here would abort `cargo test -p websocket-proto --all-features`, which is
-  // a CI step. Measured: it did, before this gate. The feature-on behaviour has
-  // its own coverage, deliberately kept OUT of this file and away from the
-  // proof: `connection::tests::assert_contracts` asserts the panic at all four
-  // `now`-taking entry points with `#[should_panic]` matching the contract's
-  // own words.
-  //
-  // The SHIM itself stays ungated, and must: `xtask shim-check` fails any shim
-  // carrying a `cfg` except the single `shim_lie` control, because a shim the
-  // proof build does not contain is a shim nothing proves. Gating only the call
-  // site keeps the shim in every build and keeps `--all-features` coherent.
-  #[cfg(not(feature = "assert-contracts"))]
+  // With `assert-contracts` this arm PANICS by design — it is the one error
+  // class routed through `contract::contract_violation` — so driving it would
+  // abort `cargo test -p websocket-proto --all-features`, which is a CI step.
+  // That is why the whole test is gated off the feature with its shim. The
+  // feature-on behaviour has its own coverage: the control below for the
+  // link, and `connection::tests::assert_contracts`, which asserts the panic at
+  // all four `now`-taking entry points with `#[should_panic]` matching the
+  // contract's own words.
   assert_eq!(
     shim_handle_timeout(black_box(&mut conn), black_box(0)),
     0,
     "clock went backwards"
+  );
+}
+
+// ── the `assert-contracts` control: this build MUST FAIL to link ─────────────
+//
+// With `assert-contracts` the clock refusal is a reachable panic, so a release
+// build of this file under that feature has to FAIL to link, with `no-panic`'s
+// error naming `shim_assert_contracts` — which is what the `no-panic` job's
+// must-fail step greps for. A feature that turns an error into a panic and has
+// never been seen to produce one is a feature nothing checks: misspelled,
+// `cfg`'d out or routed past, it would leave every job green while the crate
+// answered `Err` exactly as before.
+//
+// The test drives only instants that move forward, so in debug — where the
+// guard is off, and `cargo test --all-features`, `cargo hack --each-feature`
+// and miri run this like any other test — it passes on its assertion. The link
+// sees the shim compiled over an opaque `now`, which reaches the refusal either
+// way.
+#[cfg(feature = "assert-contracts")]
+no_panic_shim! {
+  /// [`Connection::handle_timeout`] under `assert-contracts`, where the clock
+  /// refusal inside it is a reachable panic: the one this build must report.
+  fn shim_assert_contracts(conn: &mut Connection<Clock, Server>, now: u64) -> u8 {
+    match conn.handle_timeout(Clock(now)) {
+      Ok(Some(_)) => 2,
+      Ok(None) => 1,
+      Err(_) => 0,
+    }
+  }
+}
+
+/// Building this test with `--features assert-contracts,test-no-panic
+/// --release` MUST FAIL to link. See the block comment above.
+#[cfg(feature = "assert-contracts")]
+#[test]
+fn the_contract_panic_reaches_the_link() {
+  use core::time::Duration;
+  let mut conn: Connection<Clock, Server> = Connection::new(
+    &Negotiated::none(),
+    ConnectionConfig::new().with_keepalive(Some(Duration::from_secs(5))),
+    Server::new(),
+    Clock(0),
+  );
+  assert_eq!(
+    shim_assert_contracts(black_box(&mut conn), black_box(1)),
+    1,
+    "not due"
   );
 }
 

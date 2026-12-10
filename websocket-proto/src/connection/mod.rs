@@ -24,6 +24,9 @@
 //! close frame, becomes terminal, and yields a final
 //! `Closed` event with `clean == false`; keep draining
 //! [`Connection::poll_transmit`] and then drop the transport.
+//!
+//! [`role::Role`]: crate::connection::role::Role
+//! [`Events`]: crate::connection::Events
 
 mod events;
 mod recv;

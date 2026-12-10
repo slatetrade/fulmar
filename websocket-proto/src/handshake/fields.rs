@@ -605,6 +605,7 @@ mod tests {
   ///
   /// A read this module cannot express belongs HERE as a new accessor, not at
   /// the call site.
+  // gate-exempt: grammar::eq_ignore_ascii — named for contrast: connect.rs calls it to compare a field VALUE, and this test scans for the name-matching call eq_ignore_ascii_case instead
   #[test]
   fn no_handshake_module_reads_a_field_for_itself() {
     const SOURCES: &[(&str, &str, &[&str])] = &[

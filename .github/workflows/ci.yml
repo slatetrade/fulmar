@@ -166,6 +166,14 @@ jobs:
         env:
           RUSTDOCFLAGS: --cfg docsrs -Dwarnings
         run: cargo doc --workspace --all-features --no-deps
+      # The default-feature twin of the step above. A link or a `doc_cfg`
+      # attribute that is sound only with every feature on would pass that step
+      # and break what a default build of the docs shows. `--cfg docsrs` needs
+      # nightly for `doc_cfg`, which is why this lives in this job.
+      - name: cargo doc with docsrs cfg, default features
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -Dwarnings
+        run: cargo doc --workspace --no-deps
       # --require-all makes a SKIPPED check a failure. Without it, the
       # nightly-only doc-continuity check would vanish silently the day this
       # job is edited, and a green run would not say so.
@@ -771,18 +779,22 @@ jobs:
       # refactor, and every job here would stay green while the crate answered
       # `Err` exactly as before. This step is what disagrees.
       #
-      # `shim_handle_timeout` is the subject because `handle_timeout` is the
-      # shallowest of the three `now`-taking entry points and the only one this
-      # crate link-checks (`handle` and `poll_transmit` reach the same
-      # comparison; see the module doc in `tests/no_panic.rs` for why their call
-      # trees are held by the lint wall instead). Naming the SHIM rather than
-      # grepping for any failure is the same discipline as the lie-check above:
-      # "it did not build" is satisfied by a typo or an unrelated breakage,
-      # which would turn this step green while proving nothing.
+      # `shim_assert_contracts` is the subject: a declared control in
+      # `shim-check`'s `PROOFS`, built only under this feature, over
+      # `handle_timeout` — the shallowest of the `now`-taking entry points and
+      # the only one this crate link-checks (`handle` and `poll_transmit` reach
+      # the same comparison; see `tests/no_panic.rs` for why their call trees
+      # are held by the lint wall instead). The production `shim_handle_timeout`
+      # is gated off the feature, so this build names the control and nothing
+      # else. Naming the SHIM rather than grepping for any failure is the same
+      # discipline as the lie-check above: "it did not build" is satisfied by a
+      # typo or an unrelated breakage, which would turn this step green while
+      # proving nothing.
       #
       # The default proof is untouched by this: the step above still runs
       # `--features test-no-panic` with no `assert-contracts` and still links
-      # clean, and `shim-check` reads that same binary.
+      # clean, and `shim-check` reads that same binary and requires the control
+      # ABSENT from it.
       - name: assert-contracts turns the clock refusal into a real panic (MUST FAIL)
         run: |
           log="$(mktemp)"
@@ -791,9 +803,9 @@ jobs:
             echo "::error::websocket-proto linked WITH assert-contracts — the feature panics nowhere"
             exit 1
           }
-          grep -q 'ERROR\[no-panic\]: detected panic in function `shim_handle_timeout`' "$log" || {
-            echo "::error::the assert-contracts build failed, but not with no-panic's link error naming shim_handle_timeout"
+          grep -q 'ERROR\[no-panic\]: detected panic in function `shim_assert_contracts`' "$log" || {
+            echo "::error::the assert-contracts build failed, but not with no-panic's link error naming shim_assert_contracts"
             cat "$log"
             exit 1
           }
-          echo "assert-contracts: the contract panic reached the linker, naming shim_handle_timeout"
+          echo "assert-contracts: the contract panic reached the linker, naming shim_assert_contracts"

@@ -50,6 +50,7 @@ use core::time::Duration;
 /// or when subtracting a later instant from an earlier one, rather than
 /// panicking. The proto crate is `#![deny(clippy::arithmetic_side_effects)]`
 /// and relies on this contract.
+// gate-exempt: contract::contract_violation — named for where the panic comes from: the refusal sites in connection/mod.rs, recv.rs and send.rs call it, and this trait calls nothing
 pub trait Instant: Copy + Ord + Sized {
   /// Returns `self + dur`, or `None` if the operation would overflow.
   fn checked_add_duration(self, dur: Duration) -> Option<Self>;

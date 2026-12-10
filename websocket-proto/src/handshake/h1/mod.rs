@@ -16,6 +16,7 @@ mod server;
 // at `websocket_proto::h1_proto`, which additionally guarantees a caller is
 // holding the copy this crate compiled against rather than a second one from a
 // version that has since diverged.
+// gate-exempt: websocket_proto::h1_proto — named as the other route: lib.rs declares that re-export, and the pub use below carries only the types defined in this module
 pub use client::{
   ClientComplete, ClientHandshake, ClientHandshakeError, ClientOptions, ClientProgress,
   InvalidOptionsDetail, MAX_SUBPROTOCOL_OFFER_BYTES, PendingClientHandshake,

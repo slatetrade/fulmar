@@ -7,6 +7,8 @@
 //! [`MAX_SUBPROTOCOL_LEN`] bytes (registered subprotocol names are short
 //! tokens; the longest in the IANA registry is well under half the cap), so
 //! [`Negotiated`] is `Copy` and fully available on the bare `no_std` tier.
+//!
+//! [`MAX_SUBPROTOCOL_LEN`]: crate::negotiation::MAX_SUBPROTOCOL_LEN
 
 use derive_more::{IsVariant, TryUnwrap};
 use http_semantics::grammar::{is_token, is_token_byte, list_elements, trim_ows};

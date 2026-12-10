@@ -126,12 +126,23 @@
 //! distinguishable from a run that never looked, and this gate has now been
 //! fooled four times.
 //!
-//! The one exemption is the lie-control shim, and it is exactly one: a
-//! `shim_lie` gated on `feature = "test-no-panic-lie"` is not in the build this
-//! reads, because that build is required to FAIL to link. It is named in the
-//! report as excluded and as covered by the must-fail lie-check instead — and
-//! the exemption is tied to that name and that gate, so it cannot be spread
-//! over a real shim.
+//! The one exemption is the DECLARED CONTROLS, a closed list per crate in
+//! [`PROOFS`]. A control is a shim that one feature adds to its crate's file,
+//! in a build that is required to FAIL to link naming it: every crate's
+//! `shim_lie` under `test-no-panic-lie`, and one shim for each feature that
+//! turns a caller's broken contract into a panic, such as `websocket-proto`'s
+//! `assert-contracts`. No control is in the build this reads, so none of them
+//! can be proved here; each is named in the report as covered by its own
+//! must-fail step in CI instead. The exemption is tied to the declared name AND
+//! its feature, so it cannot be spread over a real shim, and it is held from
+//! the other side as well: a control this build DEFINES, or one the file does
+//! not declare, is a failure.
+//!
+//! A real shim may carry one `cfg`, and only the negation of a declared
+//! control's: the shim that control stands in for, out of the build that has
+//! to fail and in the one this reads, where it is still required like any
+//! other. Any other gate is refused, because this check has no `cfg`
+//! evaluator, and a gate it cannot evaluate is a shim it cannot say is here.
 //!
 //! # What the source half still owes
 //!
@@ -207,7 +218,8 @@ use std::{
   process::Command,
 };
 
-/// One crate's link proof: the crate, and the build its proof needs.
+/// One crate's link proof: the crate, the build its proof needs, and the
+/// controls that build must leave out.
 struct Proof {
   /// The crate whose `tests/no_panic.rs` declares the shims.
   krate: &'static str,
@@ -228,7 +240,65 @@ struct Proof {
   /// by `#[inline(never)]` and the call graph, not by the LTO setting. A shim
   /// present in this build is present in the job's.
   env: &'static [(&'static str, &'static str)],
+  /// Every must-fail control this crate's file declares — see [`Control`].
+  ///
+  /// The whole of the exemption from the instantiation requirement, and a
+  /// closed list for the reason [`PROOFS`] is one: a shim recognised as a
+  /// control by its SHAPE would be an opt-out any real shim could take by
+  /// wearing that shape.
+  controls: &'static [Control],
 }
+
+/// A must-fail control: a shim that `feature` adds to its crate's
+/// `tests/no_panic.rs`, in a build that is required to FAIL to link with
+/// `no-panic`'s error naming it.
+///
+/// A control proves that a link proof can still fail — `shim_lie`, which every
+/// crate carries — or that a feature which turns an error into a panic does
+/// panic, such as `websocket-proto`'s `assert-contracts`. Either way its build
+/// is one that cannot link, so there is no binary of it for this check to read;
+/// its proof is a must-fail step in CI that greps for [`Control::shim`].
+///
+/// What this check DOES hold a control to is the other half: it is written
+/// under its feature and nothing else, exactly once, and it is ABSENT from the
+/// build this reads. A control present there means its feature is on in the
+/// build that has to link clean, and that build linked anyway — so the panic
+/// the control exists to show was never reached, and its must-fail step proves
+/// nothing.
+struct Control {
+  /// The shim's name, which is what the control's must-fail step greps
+  /// `no-panic`'s link error for.
+  shim: &'static str,
+  /// The feature that adds the shim, and whose build must fail on it.
+  feature: &'static str,
+}
+
+impl Control {
+  /// The `cfg` predicate the control's shim is written under, spelled the way
+  /// [`gates_of`] reads one.
+  fn gate(&self) -> String {
+    format!(r#"feature = "{}""#, self.feature)
+  }
+
+  /// The one predicate a REAL shim may carry: the negation of this control's.
+  ///
+  /// It marks the shim this control stands in for. With the feature on, that
+  /// shim's own leaf can reach a panic by design, so it is left out of the
+  /// build that must fail; the build this reads never enables a control's
+  /// feature — [`verdicts`] fails one that does — so the shim is compiled
+  /// here, and is required here like any other.
+  fn displaced(&self) -> String {
+    format!("not({})", self.gate())
+  }
+}
+
+/// Every crate's lie-control: a shim with a deliberately reachable panic, fed
+/// through `black_box` like a real one, whose build MUST fail to link. It is
+/// what shows that a crate's link proof can fail at all.
+const LIE: Control = Control {
+  shim: "shim_lie",
+  feature: "test-no-panic-lie",
+};
 
 /// Every crate that carries a link proof, and the build each one needs.
 ///
@@ -241,22 +311,36 @@ const PROOFS: &[Proof] = &[
   Proof {
     krate: "http-semantics",
     env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
+    controls: &[LIE],
   },
   Proof {
     krate: "h1-proto",
     env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
+    controls: &[LIE],
   },
   Proof {
     krate: "h3-proto",
     env: &[],
+    controls: &[LIE],
   },
   Proof {
     krate: "websocket-proto",
     env: &[],
+    controls: &[
+      LIE,
+      // The clock refusal `assert-contracts` turns into a panic, reached
+      // through `handle_timeout`. The production shim over that entry point is
+      // gated off the feature and this one on it.
+      Control {
+        shim: "shim_assert_contracts",
+        feature: "assert-contracts",
+      },
+    ],
   },
   Proof {
     krate: "formdata-proto",
     env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
+    controls: &[LIE],
   },
 ];
 
@@ -308,19 +392,6 @@ const PROOF_TARGET: &str = "no_panic";
 /// A binary with no such symbol is REFUSED rather than credited by name: see
 /// [`identity`].
 const CRATE_ANCHOR: &str = "main";
-
-/// The one shim that is deliberately absent from the build this check reads,
-/// and the gate that keeps it out.
-///
-/// Its build is required to FAIL to link, so there is no binary of it to read;
-/// the must-fail lie-check in CI is its proof instead. The exemption is tied to
-/// BOTH the name and the gate so it cannot be spread: a real shim moved under
-/// this gate would leave the build this reads, and a second shim wearing the
-/// gate would take the lie-check's own `shim_lie` marker with it.
-const LIE_SHIM: &str = "shim_lie";
-
-/// The `#[cfg(…)]` predicate, as written, that [`LIE_SHIM`] carries.
-const LIE_GATE: &str = r#"feature = "test-no-panic-lie""#;
 
 /// The macro every shim is declared through, and the attribute path its
 /// expansion applies.
@@ -472,8 +543,9 @@ pub fn run() -> Result<(), Error> {
     "instantiated — {} of {} declared shim(s) are DEFINED, as a function in an \
      executable section whose mangled path is `{PROOF_TARGET}::<shim>`, in the \
      release test binary their `no-panic` step links; over {} symbol(s) read, \
-     {} of them defined functions; {} lie-control shim(s) excluded and covered \
-     by the must-fail lie-check instead; each crate below names the identity \
+     {} of them defined functions; {} declared control shim(s) excluded, each \
+     required ABSENT from this build and covered by its own must-fail step \
+     instead; each crate below names the identity \
      its binary was bound to, read out of that binary's own \
      `{PROOF_TARGET}::{CRATE_ANCHOR}` — a v0 disambiguator identifies the crate, \
      legacy has none and binds by name alone; per crate: {}",
@@ -481,7 +553,7 @@ pub fn run() -> Result<(), Error> {
     counts.shims,
     counts.symbols,
     counts.functions,
-    counts.lie_shims,
+    counts.controls,
     linked.join(", ")
   ));
   report.finish(true)
@@ -498,9 +570,9 @@ struct Counts {
   arguments: usize,
   /// Declared shims whose code the release test binary actually contains.
   instantiated: usize,
-  /// Shims excluded from that requirement because they are the lie-control,
+  /// Shims excluded from that requirement because they are declared controls,
   /// counted so the exclusion is on the line rather than in this file only.
-  lie_shims: usize,
+  controls: usize,
   /// Symbols read out of the binaries. A denominator for the artifact half
   /// itself: a table this read nothing out of would otherwise look exactly
   /// like a table with no shims in it.
@@ -834,7 +906,7 @@ fn instantiation(
       return format!("{name} UNKNOWN");
     }
   };
-  verdicts(display, name, &binary, declared, &found, counts, report)
+  verdicts(display, proof, &binary, declared, &found, counts, report)
 }
 
 /// Which crate the binary this half read actually IS.
@@ -951,15 +1023,19 @@ fn identity(found: &[Symbol]) -> Result<Identity, String> {
 /// module — INCLUDING another crate of the same name, which is what the
 /// disambiguator in [`Identity`] tells apart — is some other crate's function
 /// that happens to share a name.
+///
+/// A declared control is decided the other way round: [`Control`] says why it
+/// must be ABSENT here, and the same crediting rule is what finds it present.
 fn verdicts(
   display: &str,
-  name: &str,
+  proof: &Proof,
   binary: &Path,
   declared: &[Shim],
   found: &[Symbol],
   counts: &mut Counts,
   report: &mut Report,
 ) -> String {
+  let name = proof.krate;
   counts.symbols += found.len();
   counts.functions += found
     .iter()
@@ -986,30 +1062,84 @@ fn verdicts(
       return format!("{name} UNKNOWN");
     }
   };
+  // Whether this binary DEFINES `ident` as a function at the root of the crate
+  // it IS: the rule a real shim is credited by below, asked of a control.
+  let defines = |ident: &str| {
+    found
+      .iter()
+      .any(|symbol| symbol.defined_function && identity.credits(&symbol.name, ident))
+  };
   let mut instantiated = 0usize;
-  let mut lies = 0usize;
+  let mut controls: Vec<&str> = Vec::new();
   for shim in declared {
-    if shim.gates.iter().any(|gate| gate == LIE_GATE) {
-      // The one exemption, and it is narrow on purpose: see [`LIE_SHIM`].
-      if shim.name != LIE_SHIM || shim.gates.len() != 1 || lies > 0 {
+    if let Some(control) = proof
+      .controls
+      .iter()
+      .find(|control| control.shim == shim.name)
+    {
+      // The exemption, and it is narrow on purpose: see [`Control`].
+      if shim.gates != [control.gate()] || controls.contains(&control.shim) {
         report.fail(format!(
-          "{display}:{}: `{}` is gated on `{LIE_GATE}` and is not the one \
-           lie-control shim.\n  \
-           That gate keeps a shim out of the build this half reads, and the \
-           build it IS in is required to fail to link — so a shim wearing it \
-           is proved by nothing here and by nothing there. Exactly one shim \
-           per file may carry it, it must be `{LIE_SHIM}`, and it must carry \
-           no other gate, because `{LIE_SHIM}` is the name CI's must-fail \
-           lie-check greps `no-panic`'s marker for.",
-          shim.line, shim.name
+          "{display}:{}: `{}` is this crate's must-fail control for `{}` and is \
+           not written as one.\n  \
+           A control is the shim its feature's build is required to FAIL to \
+           link on, so it has to be out of every other build: one shim of that \
+           name per file, gated on `cfg({})` and on nothing else. Written any \
+           other way it is in a build where it proves nothing — this one, \
+           whose link it would fail, or one its must-fail step never runs. \
+           That step greps `no-panic`'s error for this NAME, which is why a \
+           second shim spelling it takes the marker with it.",
+          shim.line,
+          shim.name,
+          control.feature,
+          control.gate()
         ));
         continue;
       }
-      lies += 1;
-      counts.lie_shims += 1;
+      controls.push(control.shim);
+      counts.controls += 1;
+      if defines(shim.name.as_str()) {
+        report.fail(format!(
+          "{display}:{}: `{}` is this crate's must-fail control for `{}`, and \
+           the release test binary its `no-panic` step links DEFINES it.\n  \
+           {}\n  \
+           So `{}` is on in the build that has to link clean, and that build \
+           linked: the panic this control exists to show was never reached, \
+           and the step that must fail on it proves nothing. Find what turns \
+           the feature on there — `{PROOF_FEATURE}` implying it, or a \
+           dependency unifying it in — and take it out.",
+          shim.line,
+          shim.name,
+          control.feature,
+          binary.display(),
+          control.feature
+        ));
+      }
       continue;
     }
-    if !shim.gates.is_empty() {
+    if let Some(control) = proof
+      .controls
+      .iter()
+      .find(|control| shim.gates.iter().any(|gate| *gate == control.gate()))
+    {
+      report.fail(format!(
+        "{display}:{}: `{}` is gated on `cfg({})`, the gate of this crate's \
+         must-fail control `{}`, and is not that control.\n  \
+         That gate keeps a shim out of the build this half reads, and the build \
+         it IS in is required to fail to link — so a shim wearing it is proved \
+         by nothing here and by nothing there.",
+        shim.line,
+        shim.name,
+        control.gate(),
+        control.shim
+      ));
+      continue;
+    }
+    let displaced = proof
+      .controls
+      .iter()
+      .any(|control| shim.gates == [control.displaced()]);
+    if !shim.gates.is_empty() && !displaced {
       report.fail(format!(
         "{display}:{}: `{}` is gated on `cfg({})`, which the build this half \
          reads does not enable.\n  \
@@ -1018,7 +1148,9 @@ fn verdicts(
          no binary here contains, so the linker has nothing to say about it \
          and this check will not say anything on the linker's behalf. Either \
          the gate belongs on the feature that build enables, or the shim needs \
-         a `no-panic` step of its own.",
+         a `no-panic` step of its own. The one gate a real shim may carry is \
+         the negation of a declared control's, written `cfg(not(<its gate>))`, \
+         for the shim that control stands in for.",
         shim.line,
         shim.name,
         shim.gates.join(", ")
@@ -1096,9 +1228,27 @@ fn verdicts(
       binary.display()
     ));
   }
+  // And the list is held from the file's side: a control declared here and
+  // written nowhere is a must-fail step with nothing to fail on.
+  for control in proof.controls {
+    if !declared.iter().any(|shim| shim.name == control.shim) {
+      report.fail(format!(
+        "{display}: declares no `{}`, which `PROOFS` lists as this crate's \
+         must-fail control for `{}`.\n  \
+         The step that builds `{}` and greps `no-panic`'s link error for that \
+         name has no shim to fail on, so it fails for the wrong reason or \
+         passes over nothing. Declare the shim under `cfg({})`, or drop the \
+         control from the list with its step.",
+        control.shim,
+        control.feature,
+        control.feature,
+        control.gate()
+      ));
+    }
+  }
   format!(
     "{name} {instantiated}/{} as {}",
-    declared.len().saturating_sub(lies),
+    declared.len().saturating_sub(controls.len()),
     identity.shown()
   )
 }
@@ -1286,9 +1436,8 @@ struct Shim {
   /// A call site's own gates are checked against THESE rather than against
   /// nothing: a shim and the `#[test]` that reaches it have to be compiled by
   /// the same configurations, or the shim exists in a build where its proof is
-  /// empty. The lie-check's shim and test are both under
-  /// `feature = "test-no-panic-lie"`, which is what that rule is written to
-  /// admit.
+  /// empty. A declared control's shim and its test are both under that
+  /// control's feature, which is what that rule is written to admit.
   gates: Vec<String>,
   /// The declaration's own byte range, so its `fn name(` is not read as a call.
   decl: std::ops::Range<usize>,
@@ -1957,9 +2106,9 @@ fn definition_range(code: &str) -> Option<std::ops::Range<usize>> {
 ///
 /// Read from the SOURCE rather than from the blanked copy, because blanking
 /// replaces a string literal with spaces: over that copy `feature = "one"` and
-/// `feature = "two"` would both read `feature = `, and [`LIE_GATE`] — the one
-/// predicate this module treats specially — would be indistinguishable from
-/// any other feature gate.
+/// `feature = "two"` would both read `feature = `, and a declared control's
+/// gate — the predicates this module treats specially, see [`Control::gate`] —
+/// would be indistinguishable from any other feature gate.
 type GateSet = Vec<String>;
 
 /// The outer attributes written immediately before `at`, in source order.
@@ -2181,12 +2330,29 @@ mod tests {
   /// what this half DECIDES, and the build and the object-file reader on either
   /// side of it are tested where they live — the reader in
   /// [`crate::symbols`], the build by the five live crates every run examines.
+  ///
+  /// For a crate that declares no control, so a test about one rule is not
+  /// also told that the file lacks a `shim_lie`; [`linked_with`] declares them.
   fn linked(declared: &[Shim], found: &[Symbol]) -> (Counts, Vec<String>, String) {
+    linked_with(&[], declared, found)
+  }
+
+  /// [`linked`] for a crate whose `PROOFS` entry declares `controls`.
+  fn linked_with(
+    controls: &'static [Control],
+    declared: &[Shim],
+    found: &[Symbol],
+  ) -> (Counts, Vec<String>, String) {
+    let proof = Proof {
+      krate: "some-crate",
+      env: &[],
+      controls,
+    };
     let mut counts = Counts::default();
     let mut report = Report::new("shim-check");
     let census = verdicts(
       "f",
-      "some-crate",
+      &proof,
       Path::new("/some/no_panic-0"),
       declared,
       found,
@@ -2195,6 +2361,16 @@ mod tests {
     );
     (counts, report.failures.clone(), census)
   }
+
+  /// A crate's controls as `websocket-proto` declares them: the lie-control
+  /// and one feature's.
+  const CONTROLS: &[Control] = &[
+    LIE,
+    Control {
+      shim: "shim_contract",
+      feature: "contracts",
+    },
+  ];
 
   /// The `main` rustc's `--test` harness synthesises at the test crate's own
   /// root, which every symbol list below carries because every real proof
@@ -2988,38 +3164,211 @@ mod tests {
     assert_eq!(census, "some-crate 0/1 as no_panic (legacy, by name)");
   }
 
-  // The one exemption, and both halves of what keeps it narrow: the gate is not
-  // a general opt-out, and the name is the one CI's must-fail lie-check greps
-  // `no-panic`'s marker for.
+  // The exemption, and both halves of what keeps it narrow: a control's gate is
+  // not a general opt-out, and its name is the one its must-fail step greps
+  // `no-panic`'s marker for. Two controls in one crate, which is what a second
+  // panic-producing feature needs and what this check used to refuse.
   #[test]
-  fn the_lie_control_is_excluded_and_the_exemption_does_not_spread() {
-    let (counts, failures, census) =
-      linked(&[shim(LIE_SHIM, &[LIE_GATE])], &[symbol(ANCHOR, true)]);
-    assert_eq!(counts.lie_shims, 1, "{failures:?}");
+  fn a_declared_control_is_excluded_and_the_exemption_does_not_spread() {
+    let lie = LIE.gate();
+    let lie = lie.as_str();
+    let contract = CONTROLS[1].gate();
+    let (counts, failures, census) = linked_with(
+      CONTROLS,
+      &[
+        shim("shim_lie", &[lie]),
+        shim("shim_contract", &[contract.as_str()]),
+      ],
+      &[symbol(ANCHOR, true)],
+    );
+    assert_eq!(counts.controls, 2, "{failures:?}");
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(census, format!("some-crate 0/0 as {BOUND}"));
 
-    // A real shim wearing the lie gate leaves the build this half reads, and
-    // the build it IS in must fail to link — so it would be proved by nothing.
-    let (_, failures, _) = linked(&[shim("shim_x", &[LIE_GATE])], &[symbol(ANCHOR, true)]);
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(
-      failures[0].contains("is not the one lie-control shim"),
-      "{}",
-      failures[0]
-    );
-
-    // And a second one takes the marker with it.
-    let (_, failures, _) = linked(
-      &[shim(LIE_SHIM, &[LIE_GATE]), shim(LIE_SHIM, &[LIE_GATE])],
+    // A real shim wearing a control's gate leaves the build this half reads,
+    // and the build it IS in must fail to link — so it is proved by nothing.
+    let (_, failures, _) = linked_with(
+      &[LIE],
+      &[shim("shim_lie", &[lie]), shim("shim_x", &[lie])],
       &[symbol(ANCHOR, true)],
     );
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(
-      failures[0].contains("is not the one lie-control shim"),
+      failures[0].contains("`shim_x` is gated on") && failures[0].contains("is not that control"),
       "{}",
       failures[0]
     );
+
+    // A second one takes the marker with it, and a control under any gate but
+    // its own — none, another, or its own and another — is in a build where it
+    // proves nothing.
+    let refused = |declared: &[Shim]| {
+      let (counts, failures, _) = linked_with(&[LIE], declared, &[symbol(ANCHOR, true)]);
+      assert_eq!(failures.len(), 1, "{failures:?}");
+      assert!(
+        failures[0].contains("`shim_lie` is this crate's must-fail control")
+          && failures[0].contains("is not written as one"),
+        "{}",
+        failures[0]
+      );
+      assert!(counts.controls <= 1, "{failures:?}");
+    };
+    refused(&[shim("shim_lie", &[lie]), shim("shim_lie", &[lie])]);
+    refused(&[shim("shim_lie", &[])]);
+    refused(&[shim("shim_lie", &["feature = \"other\""])]);
+    refused(&[shim("shim_lie", &[lie, "feature = \"other\""])]);
+  }
+
+  // What a control is held to from the BUILD's side: it must be absent. One
+  // this binary defines had its feature on in the build that has to link
+  // clean, and that build linked — so the panic the control exists to show was
+  // never reached, and its must-fail step proves nothing. The shim is credited
+  // by the rule a real shim is, so another crate's symbol of that name, or an
+  // entry that defines nothing, is not this control.
+  #[test]
+  fn a_declared_control_this_build_defines_is_a_failure() {
+    let contract = CONTROLS[1].gate();
+    let declared = [
+      shim("shim_lie", &[LIE.gate().as_str()]),
+      shim("shim_contract", &[contract.as_str()]),
+    ];
+    let (counts, failures, census) = linked_with(
+      CONTROLS,
+      &declared,
+      &[
+        symbol("_RNvCsg8Ts9hS57d_8no_panic13shim_contract", true),
+        symbol(ANCHOR, true),
+      ],
+    );
+    assert_eq!(counts.controls, 2, "{failures:?}");
+    assert_eq!(census, format!("some-crate 0/0 as {BOUND}"));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+      failures[0].contains("`shim_contract` is this crate's must-fail control for `contracts`")
+        && failures[0].contains("DEFINES it"),
+      "{}",
+      failures[0]
+    );
+
+    for elsewhere in [
+      symbol("_RNvCskTPi6a8sh2G_8no_panic13shim_contract", true),
+      symbol("_RNvCsg8Ts9hS57d_8no_panic13shim_contract", false),
+    ] {
+      let (_, failures, _) = linked_with(CONTROLS, &declared, &[elsewhere, symbol(ANCHOR, true)]);
+      assert!(failures.is_empty(), "{failures:?}");
+    }
+  }
+
+  // And from the FILE's side: a control `PROOFS` lists and the file never
+  // writes is a must-fail step with nothing to fail on.
+  #[test]
+  fn a_declared_control_the_file_does_not_write_is_a_failure() {
+    let (counts, failures, _) = linked_with(
+      CONTROLS,
+      &[shim("shim_lie", &[LIE.gate().as_str()])],
+      &[symbol(ANCHOR, true)],
+    );
+    assert_eq!(counts.controls, 1, "{failures:?}");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+      failures[0].contains("declares no `shim_contract`"),
+      "{}",
+      failures[0]
+    );
+  }
+
+  // The one gate a REAL shim may carry: the negation of a declared control's,
+  // on the shim that control stands in for. It is admitted because the build
+  // this half reads never enables a control's feature, and admitted is all it
+  // is: the shim is still required in that build, so the gate excuses nothing.
+  // Without the control declared, the same negation is a gate like any other.
+  #[test]
+  fn the_shim_a_control_stands_in_for_is_admitted_and_still_required() {
+    let contract = CONTROLS[1].gate();
+    let negated = CONTROLS[1].displaced();
+    let declared = [
+      shim("shim_lie", &[LIE.gate().as_str()]),
+      shim("shim_contract", &[contract.as_str()]),
+      shim("shim_tick", &[negated.as_str()]),
+    ];
+    let tick = "_RNvCsg8Ts9hS57d_8no_panic9shim_tick";
+
+    let (counts, failures, census) = linked_with(
+      CONTROLS,
+      &declared,
+      &[symbol(tick, true), symbol(ANCHOR, true)],
+    );
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!((counts.instantiated, counts.controls), (1, 2));
+    assert_eq!(census, format!("some-crate 1/1 as {BOUND}"));
+
+    let (_, failures, census) = linked_with(CONTROLS, &declared, &[symbol(ANCHOR, true)]);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+      failures[0].contains("`shim_tick` is declared and is NOT INSTANTIATED"),
+      "{}",
+      failures[0]
+    );
+    assert_eq!(census, format!("some-crate 0/1 as {BOUND}"));
+
+    let (_, failures, _) = linked_with(
+      &[LIE],
+      &[
+        shim("shim_lie", &[LIE.gate().as_str()]),
+        shim("shim_tick", &[negated.as_str()]),
+      ],
+      &[symbol(tick, true), symbol(ANCHOR, true)],
+    );
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+      failures[0].contains("which the build this half reads does not enable"),
+      "{}",
+      failures[0]
+    );
+  }
+
+  // A control is exempt here BECAUSE a step in CI builds its feature and
+  // requires the link to fail naming it, so the list is held against the
+  // workflow's own text, the way `miri-test`'s job count is. A control listed
+  // with no such step would be exempt from this check and run nowhere.
+  #[test]
+  fn every_declared_control_is_demonstrated_failing_in_ci() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+      .parent()
+      .expect("the workspace root");
+    let workflow =
+      std::fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("the workflow");
+    let mut demonstrated = 0usize;
+    for proof in PROOFS {
+      for control in proof.controls {
+        let marker = format!("detected panic in function `{}`", control.shim);
+        assert!(
+          workflow.contains(&marker),
+          "{}: no step greps for {marker:?}",
+          proof.krate
+        );
+        assert!(
+          workflow
+            .lines()
+            .any(|line| line.contains("--features") && line.contains(control.feature)),
+          "{}: no step builds with `{}`",
+          proof.krate,
+          control.feature
+        );
+        demonstrated += 1;
+      }
+      // The lie-control's step is one shell function called once per crate,
+      // so the crate has to be among its calls.
+      assert!(
+        workflow.lines().any(|line| {
+          let mut words = line.split_whitespace();
+          words.next() == Some("lie_check") && words.next() == Some(proof.krate)
+        }),
+        "{} is in `PROOFS` and its lie-check never runs",
+        proof.krate
+      );
+    }
+    assert!(demonstrated > 0, "no declared control was checked");
   }
 
   // Any OTHER gate is a shim outside the build this reads, and this half will
@@ -3125,11 +3474,12 @@ mod tests {
       (1, 2, 4, 0)
     );
 
-    let (counts, failures, _) = linked(
+    let (counts, failures, _) = linked_with(
+      &[LIE],
       &[
         shim("shim_a", &[]),
         shim("shim_b", &[]),
-        shim(LIE_SHIM, &[LIE_GATE]),
+        shim("shim_lie", &[LIE.gate().as_str()]),
       ],
       &[
         symbol("_RNvCs_8no_panic6shim_a", true),
@@ -3141,7 +3491,7 @@ mod tests {
     assert_eq!(
       (
         counts.instantiated,
-        counts.lie_shims,
+        counts.controls,
         counts.symbols,
         counts.functions
       ),
@@ -3231,25 +3581,38 @@ mod tests {
         qualified.is_empty(),
         "{name}: `{SHIM_MACRO}` invoked through a path at {qualified:?}"
       );
-      // NOT `!shims.is_empty()`: the lie-control alone satisfies that, and a
-      // file whose only shim is the lie-control has no real proof at all —
-      // its `no-panic` step would link a binary that asserts nothing about
-      // any leaf while its lie-check still refused, both steps behaving.
-      let real = shims.iter().filter(|shim| shim.name != LIE_SHIM).count();
+      // NOT `!shims.is_empty()`: the controls alone satisfy that, and a file
+      // whose only shims are controls has no real proof at all — its
+      // `no-panic` step would link a binary that asserts nothing about any
+      // leaf while its must-fail steps still refused, every step behaving.
+      let real = shims
+        .iter()
+        .filter(|shim| {
+          !proof
+            .controls
+            .iter()
+            .any(|control| control.shim == shim.name)
+        })
+        .count();
       assert!(
         real >= 1,
         "{name} declares {} shim(s) and none of them is a real one",
         shims.len()
       );
-      // Every file's lie-control, spelled the one way the exemption admits.
-      assert_eq!(
-        shims
-          .iter()
-          .filter(|shim| shim.name == LIE_SHIM && shim.gates == [LIE_GATE])
-          .count(),
-        1,
-        "{name} has no single `{LIE_SHIM}` gated on `{LIE_GATE}`"
-      );
+      // Every control the crate declares, spelled the one way the exemption
+      // admits.
+      for control in proof.controls {
+        let gate = control.gate();
+        assert_eq!(
+          shims
+            .iter()
+            .filter(|shim| shim.name == control.shim && shim.gates == [gate.as_str()])
+            .count(),
+          1,
+          "{name} has no single `{}` gated on `{gate}`",
+          control.shim
+        );
+      }
       total += real;
     }
     // A floor the assertions above do not already imply. Each file is

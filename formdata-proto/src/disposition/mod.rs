@@ -29,6 +29,8 @@
 //! `filename*` against RFC 8187 can still name another file, as
 //! [`Part::filename`](crate::Part::filename) says.
 
+// gate-exempt: filename=<plain>; filename*=utf-8''<attr-chars and %XX> — a shape example with placeholders, not RFC grammar; no spec spells this string
+
 use crate::{DispositionValue, Flavour, FormDataError, ValueForm};
 
 /// The disposition type RFC 7578 §4.2 requires of a form's part.

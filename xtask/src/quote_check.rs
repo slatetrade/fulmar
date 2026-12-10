@@ -279,15 +279,20 @@
 //! the first of them, so the masker gave up and emitted the rest of that line
 //! as prose — leaking every quote character inside the span into the block.
 //! An ODD number of leaked quotes displaces every real quotation after it,
-//! since [`quoted_spans`] pairs left to right, and where the prose between the
-//! leak and the quotation falls under the two floors above, [`grade`] returns
-//! before it counts anything: the quotation is then never graded, never
-//! counted and never reported. That is the escape the ABNF bullet above
-//! describes, reached through the quotation path, and
+//! since [`quoted_spans`] pairs left to right where nothing anchors, and where
+//! the prose between the leak and the quotation falls under the two floors
+//! above, [`grade`] returns before it counts anything: the quotation is then
+//! never graded, never counted and never reported. That is the escape the ABNF
+//! bullet above describes, reached through the quotation path, and
 //! `a_code_span_wrapped_across_lines_does_not_leak_its_quotes` is the block it
 //! used to swallow. The unit is the paragraph rather than the whole block
 //! because a code span may not cross a blank line: pairing over a block pairs
 //! two paragraphs' unrelated strays and masks the quotation between them.
+//!
+//! Stray marks a mask cannot see — an author's own, two of them, which parity
+//! does not report — are answered by the pairing itself: [`quoted_spans`]
+//! takes the pairing whose spans anchor in a loaded spec over the
+//! left-to-right one, so strays no longer cut a quotation that anchors.
 //!
 //! What is read is every `//` comment, a comment that FOLLOWS code on the same
 //! line included. Finding one of those means walking the code before it,
@@ -414,14 +419,18 @@ struct Extracted {
   fenced: usize,
   /// Blocks holding an ODD number of quote marks — see [`Unpaired`].
   unpaired: Vec<Unpaired>,
+  /// The first line of each block whose marks [`quoted_spans`] paired by
+  /// anchor rather than left to right.
+  repaired: Vec<usize>,
 }
 
 /// A comment block whose quote marks do not pair, with one left over.
 ///
-/// [`quoted_spans`] pairs left to right across the whole block, so a leftover
-/// mark is not a local mistake: every quotation after the one that consumed
-/// the wrong partner is cut at the wrong place, and the last one in the block
-/// is not extracted at all — it becomes an opener with nothing to close on.
+/// [`quoted_spans`] pairs left to right across the whole block wherever no
+/// quotation's anchor says otherwise, so a leftover mark is not a local
+/// mistake: every quotation after the one that consumed the wrong partner is
+/// cut at the wrong place, and the last one in the block is not extracted at
+/// all — it becomes an opener with nothing to close on.
 /// That is the disappearance [`mask_paragraph`] closed for a leaked quote,
 /// arriving from the author's own prose instead of from a code span, and it is
 /// the one this workspace held off with a hand-maintained convention: a
@@ -598,12 +607,13 @@ const UNTRIAGED: &[(&str, usize)] = &[
 ///
 /// # What this closes
 ///
-/// [`quoted_spans`] pairs marks left to right across a whole BLOCK, so one
-/// leftover mark is not a local mistake: every quotation behind it is cut at
-/// the wrong place and the last is not extracted at all. That is the same
-/// disappearance [`mask_paragraph`] closed for a quote leaked out of a code
-/// span, arriving from the author's own prose instead — and this workspace was
-/// holding it off by CONVENTION. `websocket-proto/src/negotiation.rs` keeps a
+/// [`quoted_spans`] pairs marks left to right across a whole BLOCK wherever no
+/// quotation's anchor says otherwise, so one leftover mark is not a local
+/// mistake: every quotation behind it is cut at the wrong place and the last
+/// is not extracted at all. That is the same disappearance [`mask_paragraph`]
+/// closed for a quote leaked out of a code span, arriving from the author's
+/// own prose instead — and this workspace was holding it off by CONVENTION.
+/// `websocket-proto/src/negotiation.rs` keeps a
 /// `gate-exempt:` marker out of the doc comment below it, in a block of its
 /// own, and its comment says why: the span it names carries a lone mark, and
 /// writing it inside would shift every pairing in that block by one.
@@ -801,11 +811,20 @@ pub fn run(dir: Option<&str>, fetch: bool, include_ignored: bool) -> Result<(), 
   let mut unpaired_blocks = 0usize;
   let mut unpaired_by_file: BTreeMap<String, usize> = BTreeMap::new();
   let mut unpaired_sites: BTreeMap<String, Vec<Unpaired>> = BTreeMap::new();
+  // Blocks whose marks `quoted_spans` paired by anchor rather than left to
+  // right, by the line each begins on.
+  let mut repaired_sites: BTreeMap<String, Vec<usize>> = BTreeMap::new();
   for source in &sources {
     let text = fs::read_to_string(source)?;
     let shown = crate::report::site(source.strip_prefix(&root).unwrap_or(source));
     let untriaged_before = unattributable;
-    let extracted = spans_for(source, &text);
+    let extracted = spans_for(source, &text, &specs);
+    if !extracted.repaired.is_empty() {
+      repaired_sites
+        .entry(shown.clone())
+        .or_default()
+        .extend(extracted.repaired);
+    }
     let (spans, productions) = (extracted.quoted, extracted.productions);
     abnf_skipped += extracted.uncited;
     fences_read += extracted.fences_read;
@@ -1058,6 +1077,21 @@ pub fn run(dir: Option<&str>, fetch: bool, include_ignored: bool) -> Result<(), 
     }
   }
 
+  // Never silent and never a failure. A block paired by anchor is one whose
+  // marks a position would have cut somewhere else — see `quoted_spans` — so
+  // the count says whether that rule is doing anything, and each site is a
+  // block somebody should read once.
+  let repaired: usize = repaired_sites.values().map(Vec::len).sum();
+  println!(
+    "quote-check: {repaired} comment block(s) paired by the anchors of their quotations \
+     rather than left to right"
+  );
+  for (file, lines) in &repaired_sites {
+    for line in lines {
+      println!("  {file}:{line}: the block beginning here");
+    }
+  }
+
   if failures == 0
     && abnf_failures == 0
     && abnf_malformed == 0
@@ -1249,12 +1283,13 @@ fn drift(
 /// `.md` is read as one long comment block ([`markdown_quotations`]);
 /// anything else — in practice always `.rs`, since [`collect_sources`] hands
 /// this only `.rs` or `.md` paths — is read as `.rs`-style comments
-/// ([`quotations`]).
-fn spans_for(path: &Path, text: &str) -> Extracted {
+/// ([`quotations`]). `specs` is what [`quoted_spans`] pairs a block's marks
+/// by, and with none a block pairs left to right.
+fn spans_for(path: &Path, text: &str, specs: &[Spec]) -> Extracted {
   if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
-    markdown_quotations(text)
+    markdown_quotations(text, specs)
   } else {
-    quotations(text)
+    quotations(text, specs)
   }
 }
 
@@ -1382,7 +1417,7 @@ fn grade<'a>(
   narrow: &mut usize,
   fallback: &mut usize,
 ) -> Option<Grade<'a>> {
-  if quoted.split_whitespace().count() < MIN_WORDS || quoted.chars().count() < MIN_CHARS {
+  if !prose_sized(quoted) {
     return None; // not prose-sized: not a quotation
   }
 
@@ -1500,6 +1535,13 @@ fn rfc_list(numbers: &[u32]) -> String {
     .map(|number| format!("RFC {number}"))
     .collect::<Vec<_>>()
     .join(", ")
+}
+
+/// Whether a normalised span is large enough to be a quotation at all — the
+/// [`MIN_WORDS`] and [`MIN_CHARS`] floors, below which [`grade`] has nothing to
+/// say and [`quoted_spans`] takes no evidence from it.
+fn prose_sized(quoted: &str) -> bool {
+  quoted.split_whitespace().count() >= MIN_WORDS && quoted.chars().count() >= MIN_CHARS
 }
 
 /// The first [`ANCHOR_CHARS`] characters of `quoted`, ASCII-lowercased.
@@ -1755,16 +1797,19 @@ fn exempted_spans_for(path: &Path, source: &str) -> HashSet<String> {
 /// for the same reason: the block, not the line, is what was cited. A FENCED
 /// production never joins a block at all — see [`fence_holds_grammar`] for why
 /// its admission is the fence's to answer.
-fn quotations(source: &str) -> Extracted {
-  quotations_masked(source, mask_paragraph)
+///
+/// A block's marks are paired by [`quoted_spans`] against `specs`.
+fn quotations(source: &str, specs: &[Spec]) -> Extracted {
+  quotations_masked(source, mask_paragraph, specs)
 }
 
 /// [`quotations`] with the masking unit named, which is the one thing about it
 /// a test may vary: `mask` decides what a paragraph's lines look like by the
 /// time they are joined into a block, and nothing else here changes with it.
-fn quotations_masked(source: &str, mask: Masker) -> Extracted {
+fn quotations_masked(source: &str, mask: Masker, specs: &[Spec]) -> Extracted {
   let mut out: QuotedSpans = Vec::new();
   let mut unpaired: Vec<Unpaired> = Vec::new();
+  let mut repaired: Vec<usize> = Vec::new();
   let mut productions = Vec::new();
   let mut skipped = 0usize;
   let mut fenced_productions = 0usize;
@@ -1800,7 +1845,11 @@ fn quotations_masked(source: &str, mask: Masker) -> Extracted {
     // one place that question is asked — see [`cited_rfcs`] for why the two
     // readings of the answer still differ.
     let cited = cited_rfcs(block);
-    for (at, span) in quoted_spans(block) {
+    let spans = quoted_spans(block, specs);
+    if spans != quoted_spans(block, &[]) {
+      repaired.push(marks.first().map_or(0, |(_, line)| *line));
+    }
+    for (at, span) in spans {
       out.push((line_of(marks, at), span.to_string(), cited.clone()));
     }
     if let Some(odd) = unpaired_mark(block, marks) {
@@ -1895,6 +1944,7 @@ fn quotations_masked(source: &str, mask: Masker) -> Extracted {
     fences_skipped,
     fenced: fenced_productions,
     unpaired,
+    repaired,
   }
 }
 
@@ -1921,15 +1971,16 @@ fn quotations_masked(source: &str, mask: Masker) -> Extracted {
 /// rather than joined — which is the safer of the two: a fence is far likelier
 /// to separate two unrelated paragraphs than a real quotation is to straddle
 /// one.
-fn markdown_quotations(source: &str) -> Extracted {
-  markdown_quotations_masked(source, mask_paragraph)
+fn markdown_quotations(source: &str, specs: &[Spec]) -> Extracted {
+  markdown_quotations_masked(source, mask_paragraph, specs)
 }
 
 /// [`markdown_quotations`] with the masking unit named, mirroring
 /// [`quotations_masked`] for the same reason.
-fn markdown_quotations_masked(source: &str, mask: Masker) -> Extracted {
+fn markdown_quotations_masked(source: &str, mask: Masker, specs: &[Spec]) -> Extracted {
   let mut out: QuotedSpans = Vec::new();
   let mut unpaired: Vec<Unpaired> = Vec::new();
+  let mut repaired: Vec<usize> = Vec::new();
   let mut productions = Vec::new();
   let mut skipped = 0usize;
   let mut fenced_productions = 0usize;
@@ -1956,7 +2007,11 @@ fn markdown_quotations_masked(source: &str, mask: Masker) -> Extracted {
     // See `quotations`'s `flush` for why this is computed once and reused
     // for both the spans below and the production gate.
     let cited = cited_rfcs(block);
-    for (at, span) in quoted_spans(block) {
+    let spans = quoted_spans(block, specs);
+    if spans != quoted_spans(block, &[]) {
+      repaired.push(marks.first().map_or(0, |(_, line)| *line));
+    }
+    for (at, span) in spans {
       out.push((line_of(marks, at), span.to_string(), cited.clone()));
     }
     if let Some(odd) = unpaired_mark(block, marks) {
@@ -2033,6 +2088,7 @@ fn markdown_quotations_masked(source: &str, mask: Masker) -> Extracted {
     fences_skipped,
     fenced: fenced_productions,
     unpaired,
+    repaired,
   }
 }
 
@@ -2176,12 +2232,13 @@ fn char_literal_ends(bytes: &[u8], at: usize) -> usize {
 
 /// The leftover quote mark in one masked block, when the marks do not pair.
 ///
-/// [`quoted_spans`] takes them two at a time from the left, so an ODD count
-/// leaves the LAST mark without a partner and every pairing behind it one
-/// place out. Which mark the author got wrong is not decidable here — the
-/// leftover is reported as the one the pairing ran out on, together with the
-/// line the block starts at, so a reader has both ends of the run to look
-/// along.
+/// [`quoted_spans`] takes them two at a time from the left unless a loaded
+/// spec's anchors say otherwise, so an ODD count leaves a mark without a
+/// partner — the LAST, where nothing anchors — and every pairing behind the
+/// mistake one place out. Which mark the author got wrong is not decidable
+/// here — the leftover is reported as the last mark in the block, together
+/// with the line the block starts at, so a reader has both ends of the run to
+/// look along.
 ///
 /// Read on the block AFTER masking, because that is the text
 /// [`quoted_spans`] reads: a mark inside a code span is not one of the block's
@@ -2191,15 +2248,15 @@ fn char_literal_ends(bytes: &[u8], at: usize) -> usize {
 /// # The limit, stated rather than left to be rediscovered
 ///
 /// This sees a BLOCK, not a quotation. Parity is the whole of the test, so an
-/// EVEN number of stray or leaked marks is still mis-paired and still
-/// unreported: every quotation between the first stray and the last is cut at
-/// the wrong place, and the count comes out even, and nothing here says a
-/// word. That is the shape #84's own opening case had — the comment that
-/// surfaced the leak held TWO wrapped code spans, which is why it produced
-/// false spans rather than a disappearance. So this narrows the class along
-/// one axis and leaves the other open. Nothing available here closes it: what
-/// would is knowing which mark the author meant, and a rule that guesses that
-/// is a rule that invents failures.
+/// EVEN number of stray or leaked marks is reported by nothing here: the count
+/// comes out even. That is the shape #84's own opening case had — the comment
+/// that surfaced the leak held TWO wrapped code spans, which is why it produced
+/// false spans rather than a disappearance. What answers that case is the
+/// pairing rather than this count: [`quoted_spans`] pairs by anchor, so strays
+/// no longer cut a quotation that opens the way a loaded spec does. A displaced
+/// quotation that anchors in nothing is still cut at the wrong place, and
+/// nothing here says a word about it — knowing which mark its author meant is
+/// the one thing that would, and no rule here guesses that.
 fn unpaired_mark(block: &str, marks: &[(usize, usize)]) -> Option<Unpaired> {
   let quotes = block.matches('"').count();
   if quotes.is_multiple_of(2) {
@@ -2213,25 +2270,102 @@ fn unpaired_mark(block: &str, marks: &[(usize, usize)]) -> Option<Unpaired> {
   })
 }
 
-/// The `"…"` spans in one joined comment block, paired left to right.
-fn quoted_spans(block: &str) -> Vec<(usize, &str)> {
+/// The `"…"` spans in one joined comment block, each beside the offset of its
+/// opening mark.
+///
+/// Marks pair left to right — the first with the second, the third with the
+/// fourth — unless another pairing of the same marks yields MORE spans that
+/// open the way a loaded spec does ([`anchors`]). Position alone cannot see a
+/// stray: two of them pair with each other, every quotation between them is
+/// cut at the wrong place, and parity ([`unpaired_mark`]) is silent because
+/// the count comes out even. A quotation of a spec anchors in it, and the
+/// prose between two quotations almost never does, so the pairing whose spans
+/// anchor is the evidence a position lacks (slatetrade/fulmar#16).
+///
+/// A pairing here is any set of non-overlapping pairs of CONSECUTIVE marks,
+/// since quotations do not nest; a mark left out is a stray. Among them this
+/// takes the one with the most anchoring spans and, on a tie, the most
+/// left-to-right pairs. So a block pairs exactly as it always did while none
+/// of its gaps anchors — the text between one quotation's closing mark and the
+/// next one's opening mark — and every block does when `specs` is empty. A
+/// pairing moves only by recovering more anchoring spans than it gives up:
+/// losing one to gain one is a tie, and left to right keeps it.
+///
+/// What this cannot recover is a displaced quotation that does not anchor —
+/// one reworded inside its first [`ANCHOR_CHARS`] characters, or invented.
+/// Nothing was going to grade that one either. [`run`] prints, every run, how
+/// many blocks this paired differently and where, so a block it moves is one
+/// somebody reads.
+fn quoted_spans<'b>(block: &'b str, specs: &[Spec]) -> Vec<(usize, &'b str)> {
+  let marks: Vec<usize> = block.match_indices('"').map(|(at, _)| at).collect();
+  // Whether each mark opens a pair: left to right, unless a gap anchors.
+  let mut opens: Vec<bool> = (0..marks.len()).map(|at| at.is_multiple_of(2)).collect();
+  // While no gap anchors, no pairing holds more anchoring spans than left to
+  // right does, so it stands and nothing more needs asking.
+  let gap_anchors = (1..marks.len().saturating_sub(1))
+    .step_by(2)
+    .any(|first| anchors(between(block, &marks, first), specs));
+  if gap_anchors {
+    // `best[first]`: over the marks from `first` on, the most anchoring spans
+    // and then the most left-to-right pairs a pairing reaches, and whether
+    // `first` opens a pair in one that reaches both.
+    let mut best = vec![(0usize, 0usize, false); marks.len() + 2];
+    for first in (0..marks.len()).rev() {
+      let skip = (best[first + 1].0, best[first + 1].1);
+      best[first] = (skip.0, skip.1, false);
+      if first + 1 < marks.len() {
+        let rest = best[first + 2];
+        let pair = (
+          rest.0 + usize::from(anchors(between(block, &marks, first), specs)),
+          rest.1 + usize::from(first.is_multiple_of(2)),
+        );
+        if pair >= skip {
+          best[first] = (pair.0, pair.1, true);
+        }
+      }
+    }
+    opens = best.iter().map(|step| step.2).collect();
+  }
   let mut out = Vec::new();
-  let bytes = block.as_bytes();
-  let mut at = 0;
-  while at < bytes.len() {
-    if bytes[at] != b'"' {
-      at += 1;
+  let mut first = 0usize;
+  while first + 1 < marks.len() {
+    if !opens[first] {
+      first += 1;
       continue;
     }
-    let Some(len) = block[at + 1..].find('"') else {
-      break;
-    };
-    if len > 0 {
-      out.push((at, &block[at + 1..at + 1 + len]));
+    let span = between(block, &marks, first);
+    if !span.is_empty() {
+      out.push((marks[first], span));
     }
-    at += len + 2;
+    first += 2;
   }
   out
+}
+
+/// The text between mark `first` and the mark after it, or `""` past the end.
+fn between<'b>(block: &'b str, marks: &[usize], first: usize) -> &'b str {
+  match (marks.get(first), marks.get(first + 1)) {
+    (Some(&open), Some(&close)) => block.get(open + 1..close).unwrap_or_default(),
+    _ => "",
+  }
+}
+
+/// Whether `span` opens the way a loaded spec does: the two questions
+/// [`grade`] asks before it grades anything — is it prose-sized, and do its
+/// first [`ANCHOR_CHARS`] characters appear in a spec — asked of the span's
+/// first segment, which is where [`run`] starts grading it.
+fn anchors(span: &str, specs: &[Spec]) -> bool {
+  let first = span
+    .split(['…'])
+    .flat_map(|part| part.split("..."))
+    .next()
+    .unwrap_or_default();
+  let quoted = normalise(first);
+  if !prose_sized(&quoted) {
+    return false;
+  }
+  let head = anchor(&quoted);
+  specs.iter().any(|spec| spec.lower.contains(&head))
 }
 
 /// The backticked ABNF productions in one PARAGRAPH of comment, each paired
@@ -2947,13 +3081,13 @@ const MASK: &str = "<code>";
 /// through this one. A code span too long for one comment line gets wrapped;
 /// masking a line at a time met an opening backtick with no closer on that
 /// line, and every `"` inside the span leaked into the block. [`quoted_spans`]
-/// pairs quotes left to right, so an ODD number of leaked quotes displaces
-/// every real quotation after it: the author's opening `"` is consumed as a
-/// closer and their closing `"` becomes an opener. Whether anyone found out
-/// depended on the prose between the two — long enough to be graded and the
-/// false span surfaced as untriaged, shorter than [`MIN_WORDS`] / [`MIN_CHARS`]
-/// and [`grade`] returned early without counting it, so the real quotation was
-/// never graded, never counted and never reported.
+/// pairs quotes left to right where nothing anchors, so an ODD number of leaked
+/// quotes displaces every real quotation after it: the author's opening `"` is
+/// consumed as a closer and their closing `"` becomes an opener. Whether anyone
+/// found out depended on the prose between the two — long enough to be graded
+/// and the false span surfaced as untriaged, shorter than [`MIN_WORDS`] /
+/// [`MIN_CHARS`] and [`grade`] returned early without counting it, so the real
+/// quotation was never graded, never counted and never reported.
 ///
 /// # Why the unit is not the whole block
 ///
@@ -3422,9 +3556,9 @@ mod tests {
   /// disappears without moving a single printed number.
   fn graded_spans(path: &Path, source: &str, mask: Masker) -> Vec<(usize, String)> {
     let extracted = if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
-      markdown_quotations_masked(source, mask)
+      markdown_quotations_masked(source, mask, &[])
     } else {
-      quotations_masked(source, mask)
+      quotations_masked(source, mask, &[])
     };
     let mut out = Vec::new();
     for (line, span, _) in extracted.quoted {
@@ -3560,7 +3694,7 @@ mod tests {
   }
 
   fn spans(source: &str) -> Vec<String> {
-    quotations(source)
+    quotations(source, &[])
       .quoted
       .into_iter()
       .map(|(_, s, _)| s)
@@ -3570,7 +3704,7 @@ mod tests {
   // `markdown_quotations` mirrors `spans` above: same shape, different source
   // function, because a `.md` file has no comment prefix to key off of.
   fn markdown_spans(source: &str) -> Vec<String> {
-    markdown_quotations(source)
+    markdown_quotations(source, &[])
       .quoted
       .into_iter()
       .map(|(_, s, _)| s)
@@ -3681,7 +3815,7 @@ mod tests {
   #[test]
   fn spans_for_dispatches_by_extension() {
     let source = "See RFC 9112 §9.6: \"the server MUST NOT process\" further requests.\n";
-    let md = spans_for(Path::new("notes.md"), source);
+    let md = spans_for(Path::new("notes.md"), source, &[]);
     // The span carries its block's own citations as its third element.
     assert_eq!(
       md.quoted,
@@ -3689,7 +3823,7 @@ mod tests {
     );
     assert!(md.productions.is_empty());
     assert_eq!((md.uncited, md.fenced), (0, 0));
-    let rs = spans_for(Path::new("notes.rs"), source);
+    let rs = spans_for(Path::new("notes.rs"), source, &[]);
     assert!(rs.quoted.is_empty());
     assert!(rs.productions.is_empty());
     assert_eq!((rs.uncited, rs.fenced), (0, 0));
@@ -3831,7 +3965,7 @@ mod tests {
   fn a_text_fenced_production_is_read() {
     let fenced =
       "  /// RFC 9112 §7:\n  /// ```text\n  /// transfer-parameter = token BWS\n  /// ```\n";
-    let extracted = quotations(fenced);
+    let extracted = quotations(fenced, &[]);
     assert_eq!(
       triples(&extracted.productions),
       vec![(
@@ -3844,7 +3978,7 @@ mod tests {
     assert_eq!((extracted.fences_skipped, extracted.fenced), (0, 0));
 
     let outside = "  /// RFC 9112 §7: `transfer-parameter = token BWS`\n";
-    let read = quotations(outside);
+    let read = quotations(outside, &[]);
     assert_eq!(read.productions.len(), 1, "the same line, backticked");
     assert_eq!((read.fences_read, read.fenced), (0, 0));
   }
@@ -3859,13 +3993,13 @@ mod tests {
   #[test]
   fn a_text_fenced_production_needs_no_citation() {
     let many = "  /// RFC 9110 and RFC 9112 both:\n  /// ```text\n  /// transfer-parameter = token BWS\n  /// ```\n";
-    let extracted = quotations(many);
+    let extracted = quotations(many, &[]);
     assert_eq!(extracted.productions.len(), 1);
     assert_eq!(extracted.uncited, 0);
 
     let none =
       "  /// No RFC named here:\n  /// ```text\n  /// transfer-parameter = token BWS\n  /// ```\n";
-    assert_eq!(quotations(none).productions.len(), 1);
+    assert_eq!(quotations(none, &[]).productions.len(), 1);
   }
 
   // The false positive the info-string rule exists to avoid, and the one it
@@ -3877,7 +4011,7 @@ mod tests {
   #[test]
   fn a_text_fence_of_rust_offers_nothing() {
     let rust = "  /// ```text\n  /// let hdrs: &[(&str, &[u8])] = &[(\"Host\", b\"x\")];\n  /// connection.finish_body(NO_TRAILERS, &mut out)?;\n  ///   other => unreachable!(),\n  /// ```\n";
-    let extracted = quotations(rust);
+    let extracted = quotations(rust, &[]);
     assert!(extracted.productions.is_empty());
     assert_eq!((extracted.fences_read, extracted.fenced_read), (1, 0));
     assert_eq!(extracted.fenced, 0, "read and declined, not left unreached");
@@ -3890,14 +4024,14 @@ mod tests {
   #[test]
   fn a_fence_tagged_otherwise_is_still_unreached() {
     let bare = "  /// ```\n  /// timeout = 30\n  /// ```\n";
-    let extracted = quotations(bare);
+    let extracted = quotations(bare, &[]);
     assert!(extracted.productions.is_empty());
     assert_eq!((extracted.fences_skipped, extracted.fenced), (1, 1));
     assert_eq!((extracted.fences_read, extracted.fenced_read), (0, 0));
 
     let tagged = "  /// ```abnf\n  /// timeout = 30\n  /// ```\n";
     assert_eq!(
-      quotations(tagged).fenced,
+      quotations(tagged, &[]).fenced,
       1,
       "no tag is admitted on a guess"
     );
@@ -3909,7 +4043,7 @@ mod tests {
   #[test]
   fn a_text_fenced_production_in_markdown_is_read_too() {
     let source = "See RFC 9112 §7:\n\n```text\ntransfer-parameter = token BWS\n```\n";
-    let extracted = markdown_quotations(source);
+    let extracted = markdown_quotations(source, &[]);
     assert_eq!(
       triples(&extracted.productions),
       vec![(
@@ -3922,7 +4056,7 @@ mod tests {
 
     let sh = "```sh\nPORT=8080 cargo run\n```\n";
     assert_eq!(
-      markdown_quotations(sh).fenced,
+      markdown_quotations(sh, &[]).fenced,
       1,
       "a shell assignment fits the shape"
     );
@@ -3934,7 +4068,7 @@ mod tests {
   #[test]
   fn a_markdown_fence_of_rust_counts_nothing() {
     let source = "```rust\nlet last = false;\nmatch outcome {\n  other => panic!(),\n}\n```\n";
-    assert_eq!(markdown_quotations(source).fenced, 0);
+    assert_eq!(markdown_quotations(source, &[]).fenced, 0);
   }
 
   // A block naming an RFC at all is what admits a production inside it: the
@@ -3990,14 +4124,17 @@ mod tests {
   // counted as skipped rather than dropped without a trace.
   #[test]
   fn a_production_survives_in_any_citing_block() {
-    let cited = quotations("  /// RFC 6455 §9.1's `extension-param = token`\n");
+    let cited = quotations("  /// RFC 6455 §9.1's `extension-param = token`\n", &[]);
     assert_eq!(
       triples(&cited.productions),
       vec![(1, "extension-param = token", "extension-param = token")]
     );
     assert_eq!(cited.uncited, 0);
 
-    let several = quotations("  /// RFC 2616 and RFC 9110 both define `token = 1*tchar`\n");
+    let several = quotations(
+      "  /// RFC 2616 and RFC 9110 both define `token = 1*tchar`\n",
+      &[],
+    );
     assert_eq!(
       triples(&several.productions),
       vec![(1, "token = 1*tchar", "token = 1*tchar")],
@@ -4005,7 +4142,7 @@ mod tests {
     );
     assert_eq!(several.uncited, 0);
 
-    let uncited = quotations("  /// see `last = false` above\n");
+    let uncited = quotations("  /// see `last = false` above\n", &[]);
     assert!(uncited.productions.is_empty());
     assert_eq!(uncited.uncited, 1);
   }
@@ -4345,7 +4482,7 @@ mod tests {
   #[test]
   fn a_fenced_rule_wrapped_across_lines_is_judged_whole() {
     let wrapped = "  /// RFC 9110 §12.5.1:\n  /// ```text\n  /// media-range = ( \"*/*\"\n  ///                 / ( type \"/\" subtype )\n  ///               ) parameters\n  /// ```\n";
-    let extracted = quotations(wrapped);
+    let extracted = quotations(wrapped, &[]);
     assert_eq!(
       triples(&extracted.productions),
       vec![(
@@ -4370,7 +4507,7 @@ mod tests {
   #[test]
   fn a_continuation_ends_at_a_blank_line_and_at_the_next_rule() {
     let fence = "  /// ```text\n  /// mechanism := \"7bit\" /\n  ///              ietf-token\n  ///\n  /// prose about the two above\n  /// token := 1*<any CHAR>\n  ///             except tspecials>\n  /// ```\n";
-    let extracted = quotations(fence);
+    let extracted = quotations(fence, &[]);
     assert_eq!(
       triples(&extracted.productions),
       vec![
@@ -4402,7 +4539,7 @@ mod tests {
   #[test]
   fn prose_after_a_truncated_fenced_rule_does_not_close_its_group() {
     let prose = "  /// ```text\n  /// media-range = ( \"*/*\"\n  /// and the group closes somewhere down here )\n  /// ```\n";
-    let extracted = quotations(prose);
+    let extracted = quotations(prose, &[]);
     assert_eq!(
       triples(&extracted.productions),
       vec![(2, "media-range = ( \"*/*\"", "media-range = ( \"*/*\"")],
@@ -4415,7 +4552,7 @@ mod tests {
     );
 
     let continued = "  /// ```text\n  /// media-range = ( \"*/*\"\n  ///               and the group closes somewhere down here )\n  /// ```\n";
-    let extracted = quotations(continued);
+    let extracted = quotations(continued, &[]);
     assert_eq!(
       extracted.productions[0].rule,
       "media-range = ( \"*/*\" and the group closes somewhere down here )",
@@ -4943,7 +5080,7 @@ mod tests {
   /// The spans `quotations` finds under a named masking unit — [`spans`] with
   /// the unit made visible, for the two tests that need to see both answers.
   fn spans_under(source: &str, mask: Masker) -> Vec<String> {
-    quotations_masked(source, mask)
+    quotations_masked(source, mask, &[])
       .quoted
       .into_iter()
       .map(|(_, span, _)| span)
@@ -4955,7 +5092,7 @@ mod tests {
   /// One block's unpaired report flattened to what a test is about: where the
   /// block starts, where the pairing ran out, and how many marks it held.
   fn unpaired_of(source: &str) -> Vec<(usize, usize, usize)> {
-    quotations(source)
+    quotations(source, &[])
       .unpaired
       .into_iter()
       .map(|odd| (odd.at, odd.mark, odd.quotes))
@@ -5077,9 +5214,147 @@ mod tests {
   /// is the one thing the masking unit is chosen to get right.
   fn quoted_spans_of(lines: &[String]) -> Vec<String> {
     let block = lines.join(" ");
-    super::quoted_spans(&block)
+    super::quoted_spans(&block, &[])
       .into_iter()
       .map(|(_, span)| span.to_string())
       .collect()
+  }
+
+  // ==== pairing by anchor ====
+
+  /// RFC 9110 §5.6.1.2's sentence, as the one spec these tests load.
+  const ELEMENTS: &str = "Empty elements do not contribute to the count of elements present.";
+
+  /// A block quoting `quotation` between two stray marks — one left open in a
+  /// field value, one closing it — so that, left to right, each stray pairs
+  /// with the nearer end of the quotation.
+  fn between_strays(quotation: &str) -> String {
+    format!(
+      "{}{quotation}{}",
+      "/// RFC 9110 §5.6.1.2, about a member such as a=\"x: it says \"",
+      "\" and\n/// the x\" closes it.\n"
+    )
+  }
+
+  /// The spans an extraction found, without their lines or citations.
+  fn spans_of(extracted: &super::Extracted) -> Vec<&str> {
+    extracted
+      .quoted
+      .iter()
+      .map(|(_, span, _)| span.as_str())
+      .collect()
+  }
+
+  // The shape slatetrade/fulmar#16 describes. Two strays each take the nearer end of
+  // a real quotation, so the quotation is never extracted, and the block's four
+  // marks are even, so parity says nothing. A spec the quotation anchors in is
+  // what tells the two pairings apart — through both flushes, the `.rs` one
+  // and the Markdown one — and the block is reported as paired by anchor.
+  #[test]
+  fn two_strays_no_longer_cut_a_quotation_that_anchors() {
+    let source = between_strays(ELEMENTS);
+    let specs = [test_spec("rfc9110", ELEMENTS)];
+
+    let by_position = quotations(&source, &[]);
+    assert_eq!(spans_of(&by_position), ["x: it says ", " and the x"]);
+    assert!(by_position.unpaired.is_empty(), "four marks");
+    assert!(by_position.repaired.is_empty());
+
+    let by_anchor = quotations(&source, &specs);
+    assert_eq!(spans_of(&by_anchor), [ELEMENTS]);
+    assert_eq!(by_anchor.repaired, [1]);
+
+    let markdown = markdown_quotations(&source.replace("/// ", ""), &specs);
+    assert_eq!(spans_of(&markdown), [ELEMENTS]);
+    assert_eq!(markdown.repaired, [1]);
+  }
+
+  // What that buys the gate, and the must-fail half of it. The same block with
+  // the quotation's words drifted after its anchor: left to right it is never
+  // extracted, so nothing grades it and nothing fails; paired by anchor it is
+  // graded, and fails as reworded.
+  #[test]
+  fn a_reworded_quotation_two_strays_hid_now_fails() {
+    let reworded = "Empty elements do not contribute to the count of the elements present.";
+    let source = between_strays(reworded);
+    let specs = [test_spec("rfc9110", ELEMENTS)];
+
+    assert!(
+      !spans_of(&quotations(&source, &[])).contains(&reworded),
+      "left to right, the quotation is not among the spans at all"
+    );
+
+    let found = quotations(&source, &specs);
+    assert_eq!(spans_of(&found), [reworded]);
+    let (_, span, cited) = &found.quoted[0];
+    let mut checked = 0;
+    let mut unattributable = 0;
+    let mut narrow = 0;
+    let mut fallback = 0;
+    let graded = super::grade(
+      &normalise(span),
+      cited,
+      &specs,
+      &mut checked,
+      &mut unattributable,
+      &mut narrow,
+      &mut fallback,
+    );
+    assert!(
+      matches!(graded, Some(super::Grade::Reworded(spec, _)) if spec.name == "rfc9110"),
+      "a drifted quotation fails once it is extracted"
+    );
+    assert_eq!((checked, narrow), (1, 1));
+  }
+
+  // The shape this workspace does hold: a quotation of a sentence that quotes
+  // something itself, its inner marks kept. What lies between the inner marks
+  // anchors, and so does each half around them, so left to right — two
+  // anchoring spans against one — keeps the pairing it always had.
+  #[test]
+  fn an_anchoring_gap_does_not_outvote_the_quotations_around_it() {
+    let spec = "Note that the If-Range comparison is by exact match, including when the \
+                validator is an HTTP-date, and so it differs from the earlier than or equal \
+                to comparison used when evaluating an If-Unmodified-Since conditional.";
+    let source = concat!(
+      "/// RFC 9110 §13.1.5: \"Note that the If-Range comparison is by exact match,\n",
+      "/// including when the validator is an HTTP-date, and so it differs from the\n",
+      "/// \"earlier than or equal to\" comparison used when evaluating an\n",
+      "/// If-Unmodified-Since conditional.\"\n",
+    );
+    let specs = [test_spec("rfc9110", spec)];
+
+    assert!(
+      super::anchors("earlier than or equal to", &specs),
+      "the gap is evidence too, or this test proves nothing"
+    );
+    let found = quotations(source, &specs);
+    assert_eq!(spans_of(&found), spans_of(&quotations(source, &[])));
+    assert_eq!(found.quoted.len(), 2);
+    assert!(found.repaired.is_empty());
+  }
+
+  // A tie keeps left to right. Giving up one anchoring span to gain another is
+  // no evidence that the author meant the other pairing.
+  #[test]
+  fn trading_one_anchoring_span_for_another_keeps_left_to_right() {
+    let spec = "the first sentence a spec holds is here and then the second sentence a spec \
+                holds is there";
+    let source = concat!(
+      "/// RFC 9110: \"the first sentence a spec holds is here\" and then the second\n",
+      "/// sentence a spec holds \"x\"\n",
+    );
+    let specs = [test_spec("rfc9110", spec)];
+
+    assert!(super::anchors(
+      " and then the second sentence a spec holds ",
+      &specs
+    ));
+    let found = quotations(source, &specs);
+    assert_eq!(
+      spans_of(&found),
+      ["the first sentence a spec holds is here", "x"]
+    );
+    assert!(found.repaired.is_empty());
   }
 }
