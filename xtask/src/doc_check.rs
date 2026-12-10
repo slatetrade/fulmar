@@ -2410,14 +2410,15 @@ fn names_identifier(haystack: &str, name: &str) -> bool {
   false
 }
 
-/// A minimal JSON reader for rustdoc's `--output-format json` output.
+/// A minimal JSON reader for rustdoc's `--output-format json` output, and for
+/// `cargo metadata`'s, which `unsafe_check` reads through it too.
 ///
 /// Hand-rolled rather than an added `serde_json` dependency: `xtask` stays
 /// dependency-free by policy, the same argument `fetch_specs` (in
 /// `quote_check`) makes for shelling out to `curl` rather than pulling in an
 /// HTTP client. It parses the grammar rustdoc's own output uses; a
 /// well-formed document is the only kind this ever has to read.
-mod json {
+pub(crate) mod json {
   use std::collections::HashMap;
 
   /// A JSON value, generic enough to read rustdoc's output and nothing more:

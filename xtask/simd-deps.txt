@@ -1,0 +1,12 @@
+# The SIMD dependencies whose own `unsafe` puts a crate in the gate set, one
+# package name per line.
+#
+# A library crate whose manifest depends on one of these (a normal dependency,
+# on any target) is run under the sanitizer and valgrind jobs as an allowlisted
+# crate is, though its own code stays safe: the dependency's `unsafe` is on
+# that crate's decode path all the same. miri does not take these crates; a
+# dependency's code is its own to keep miri-clean. `xtask/src/unsafe_check.rs`
+# has the rules.
+fearless_simd
+memchr
+memspan

@@ -1,0 +1,16 @@
+# The modules allowed to lower `unsafe_code`, one per line:
+#
+#   <crate> <module path>
+#
+# `xtask unsafe-check` fails on any `allow`, `expect` or `warn` of
+# `unsafe_code` that sits on a module this file does not name, and on an entry
+# that no attribute uses. Every crate named here is in every gate:
+# `xtask gate-crates` prints it for the sanitizer and valgrind jobs and, with
+# `--miri`, for miri under Stacked and under Tree Borrows. The crate also has
+# to carry `deny(unsafe_op_in_unsafe_fn)` and
+# `deny(clippy::undocumented_unsafe_blocks)` at its root, and cargo-fuzz targets
+# that `fuzz-smoke` runs. `xtask/src/unsafe_check.rs` has the rules.
+#
+# The first entry is the canary: its module of deliberate defects is what each
+# gate runs to prove that it can fail.
+unsafe-canary defects

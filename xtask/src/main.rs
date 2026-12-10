@@ -8,6 +8,7 @@ mod report;
 mod sha256;
 mod shim_check;
 mod symbols;
+mod unsafe_check;
 
 use std::{
   collections::BTreeMap,
@@ -116,14 +117,53 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       shim_check::run()?;
     }
     "miri-test" => {
-      let Some(crate_name) = args.next() else {
+      let mut borrows = None;
+      let mut canary = None;
+      let mut positional = Vec::new();
+      while let Some(arg) = args.next() {
+        if arg == "--borrows" {
+          borrows = Some(args.next().ok_or("--borrows needs `stacked` or `tree`")?);
+        } else if arg == "--canary" {
+          canary = Some(args.next().ok_or("--canary needs a `canary-…` feature")?);
+        } else if arg.starts_with("--") {
+          return Err(format!("unexpected miri-test argument: {arg}").into());
+        } else {
+          positional.push(arg);
+        }
+      }
+      let gate = match borrows {
+        Some(borrows) => Some(miri_test::Gate::new(&borrows, canary)?),
+        None if canary.is_some() => {
+          return Err("--canary needs --borrows: a canary runs under a borrow model".into());
+        }
+        None => None,
+      };
+      let mut positional = positional.into_iter();
+      let Some(crate_name) = positional.next() else {
         return Err("miri-test needs a crate name".into());
       };
-      let filter = args.next();
-      if args.next().is_some() {
+      let filter = positional.next();
+      if positional.next().is_some() {
         return Err("too many miri-test arguments".into());
       }
-      miri_test::run(&crate_name, filter.as_deref())?;
+      miri_test::run(&crate_name, filter.as_deref(), gate.as_ref())?;
+    }
+    "unsafe-check" => {
+      if args.next().is_some() {
+        return Err("unsafe-check takes no arguments".into());
+      }
+      unsafe_check::run()?;
+    }
+    "gate-crates" => {
+      let miri = match args.next().as_deref() {
+        None => false,
+        Some("--miri") => true,
+        Some(other) => return Err(format!("unexpected gate-crates argument: {other}").into()),
+      };
+      if args.next().is_some() {
+        return Err("too many gate-crates arguments".into());
+      }
+      unsafe_check::print_gate_crates(miri)?;
     }
     "-h" | "--help" | "help" => print_help(),
     other => return Err(format!("unknown command: {other}").into()),
@@ -144,6 +184,9 @@ Usage:
   cargo run -p xtask -- doc-check [--require-all] [--bless]
   cargo run -p xtask -- shim-check
   cargo run -p xtask -- miri-test <crate> [test-name-filter]
+  cargo run -p xtask -- miri-test --borrows <stacked|tree> [--canary <feature>] <crate> [test-name-filter]
+  cargo run -p xtask -- unsafe-check
+  cargo run -p xtask -- gate-crates [--miri]
 
 `auth-diff` runs `auth-corpus` against two revisions of `http-semantics` and
 reports every answer that moved, grouped by what moved about it, plus a
@@ -229,6 +272,29 @@ run prints its crate's total as a percentage of that ceiling, pass or fail.
 the two for one run and REFUSE any value looser than the ceiling they tighten,
 so either gate can be watched failing in seconds instead of in most of an hour.
 They are the only knobs, and the only direction they turn is stricter.
+
+`miri-test --borrows stacked` and `--borrows tree` are the runs the
+`miri-gates` job makes over the crates `xtask/unsafe-allowlist.txt` lists:
+`-Zmiri-strict-provenance` under Stacked Borrows, or under Tree Borrows, with
+the same two budgets. Such a run owns `MIRIFLAGS` outright and refuses one the
+caller set, because the flags are the gate. `--canary <feature>` runs that one
+`canary-…` feature in place of `--all-features`, which is how the job runs its
+canary, whose failure it then checks for miri's own words.
+
+`unsafe-check` holds where `unsafe` may be written: every library crate root at
+`forbid` or `deny` of `unsafe_code`; an `allow`, `expect` or `warn` of it only
+on a module the allowlist names; a crate with a listed module carrying
+`deny(unsafe_op_in_unsafe_fn)` and `deny(clippy::undocumented_unsafe_blocks)`
+at its root, and cargo-fuzz targets that `fuzz-smoke` runs. It reads tokens,
+not lines, so prose about the attribute is not the attribute, and it finds the
+module an attribute sits on by walking each crate's module tree from its root
+the way rustc does.
+
+`gate-crates` prints the crates the sanitizer and valgrind jobs run, one per
+line: the allowlisted crates, and every library crate whose manifest depends on
+a crate in `xtask/simd-deps.txt`. `--miri` prints the allowlisted crates alone,
+which is miri's set. The jobs loop over what it prints, so a crate cannot be
+listed and left out of a gate.
 ",
     quote_check::DEFAULT_DIR
   );

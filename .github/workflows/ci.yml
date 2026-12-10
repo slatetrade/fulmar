@@ -105,6 +105,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Fail if the committed QPACK tables drift from xtask/src/qpack_data.rs.
       - run: cargo run -p xtask -- qpack-codegen --check
+      # Where `unsafe` may be written: every library crate root at `forbid` or
+      # `deny` of `unsafe_code`, any `allow` of it only on a module
+      # `xtask/unsafe-allowlist.txt` names, and every crate that list names
+      # carrying the two `unsafe` lints and cargo-fuzz targets `fuzz-smoke`
+      # runs. `xtask/src/unsafe_check.rs` has the rules, and what it prints is
+      # its denominator.
+      - run: cargo run -p xtask -- unsafe-check
 
   clippy:
     runs-on: ubuntu-latest
@@ -160,6 +167,15 @@ jobs:
       # lint wall, and where a library change that breaks it reds on the pull
       # request that makes it rather than on every pull request after it.
       - run: cargo clippy -p perf --benches -- -D warnings
+      # The canary's three defects, linted one configuration each. The
+      # `--workspace --all-features` run above builds the canary with every
+      # canary feature on, which arms none of them (its `build.rs`), so without
+      # these three no lint ever reads the `unsafe` blocks whose `SAFETY:`
+      # comments `clippy::undocumented_unsafe_blocks` checks. Nothing here runs
+      # a test.
+      - run: cargo clippy -p unsafe-canary --features canary-oob --tests -- -D warnings
+      - run: cargo clippy -p unsafe-canary --features canary-uninit --tests -- -D warnings
+      - run: cargo clippy -p unsafe-canary --features canary-alias --tests -- -D warnings
 
   doc:
     runs-on: ubuntu-latest
@@ -199,6 +215,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
+      # `unsafe-canary` is never listed here: `--each-feature` turns its
+      # features on one at a time, which is exactly what arms each deliberate
+      # defect, and `cargo hack test` would then RUN it, outside the only jobs
+      # whose tools can read it.
       - run: cargo hack build -p websocket-proto --each-feature
       - run: cargo hack test -p websocket-proto --each-feature
       - run: cargo hack build -p http-semantics --each-feature
@@ -260,6 +280,13 @@ jobs:
       - run: cargo test -p fulmar-compio --all-features
       - run: cargo test -p fulmar-reactor --all-features
       - run: cargo test -p fulmar --all-features
+      # The canary with no feature on, the configuration its crate root
+      # promises executes no `unsafe`. Every defect sits behind a feature the
+      # gate jobs turn on one at a time, and `--all-features` would arm none of
+      # them either (`tests/unsafe-canary/build.rs`), so this line is safe in
+      # either spelling; it is written without features because that is the
+      # promise it checks.
+      - run: cargo test -p unsafe-canary
       # The gates' own suite. `doc-check` runs in the `doc` job above and
       # `quote-check` in `docs.yml`, but until this step existed nothing in CI
       # ran the tests that check THEM — so a gate that had stopped biting still
@@ -525,6 +552,267 @@ jobs:
       # older crate unrun.
       - run: cargo run -p xtask -- miri-test formdata-proto
 
+  # The gates `unsafe` has to pass, in the three jobs below and in
+  # `fuzz-smoke`. They run over the crates `xtask gate-crates` prints, read
+  # from `xtask/unsafe-allowlist.txt` and `xtask/simd-deps.txt` rather than
+  # written here, so a crate cannot be listed and left out of one. The
+  # sanitizer and valgrind jobs take the whole gate set: fulmar's own `unsafe`,
+  # and every library crate whose manifest depends on a SIMD crate on the
+  # second list. miri takes the allowlisted crates alone (`--miri`); a
+  # dependency's code is its own to keep miri-clean.
+  #
+  # A gate that runs over no `unsafe` passes by construction. So every gate
+  # also runs one deliberate defect from `tests/unsafe-canary` and passes only
+  # when that run FAILS, and fails for the reason the tool exists to report:
+  # its log is matched against the tool's own report text, as the no-panic
+  # lie-checks match theirs. A canary that ran clean says the gate cannot see
+  # the defect. One that failed with other text failed for another reason, a
+  # typo or a broken build, and proves nothing. Both red the job.
+  #
+  # Each gate passes `--all-features` to the crates it loops over, and that
+  # arms no canary defect: a defect compiles only while its feature is the one
+  # canary feature on (`tests/unsafe-canary/build.rs`). Each canary step turns
+  # on exactly one. Every loop also requires a `test result:` line with at
+  # least one test passed, so a crate whose suite ran nothing is a failure and
+  # not a green.
+  miri-gates:
+    strategy:
+      # Each model reports its own answer: a red under one must not cancel the
+      # other, or the log would say nothing about it.
+      fail-fast: false
+      matrix:
+        include:
+          # The help line miri prints for an aliasing violation, and only for
+          # one, under each model: the `StackedBorrowsUb` and `TreeBorrowsUb`
+          # arms of `src/diagnostics.rs` in rust-lang/miri (f4d55e9). Matching
+          # the model's own line is what makes a canary that reds under the
+          # wrong model, or for some other undefined behaviour, a failure.
+          - borrows: stacked
+            signature: Stacked Borrows rules it violated
+          - borrows: tree
+            signature: Tree Borrows rules it violated
+    runs-on: ubuntu-latest
+    # Six hours, as `miri`'s, and for its reason. `xtask/src/miri_test.rs`
+    # holds each cell's runs (one per crate in the miri set, then the canary)
+    # at the per-crate ceiling to three quarters of this, and refuses to start
+    # a run once the allowlist grows past that. The runs are this job's rather
+    # than `miri`'s because `miri`'s budgets already claim 74% of its limit.
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo miri setup
+      # One script that loops, rather than a step per crate, because the crates
+      # come from `gate-crates`. A loop inside a script is also outside what
+      # `xtask/src/miri_test.rs` counts against `miri`'s `JOB_CRATES` (one-line
+      # `run:` steps); this job's own count is `gate_cell_runs` there.
+      - name: The miri set under ${{ matrix.borrows }} borrows and strict provenance
+        env:
+          BORROWS: ${{ matrix.borrows }}
+        run: |
+          set -euo pipefail
+          crates="$(cargo run -q -p xtask -- gate-crates --miri)"
+          test -n "$crates" || { echo "::error::xtask gate-crates --miri printed no crate"; exit 1; }
+          for crate in $crates; do
+            cargo run -p xtask -- miri-test --borrows "$BORROWS" "$crate"
+          done
+      - name: The alias canary under ${{ matrix.borrows }} borrows (MUST FAIL)
+        env:
+          BORROWS: ${{ matrix.borrows }}
+          SIGNATURE: ${{ matrix.signature }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          if cargo run -p xtask -- miri-test --borrows "$BORROWS" --canary canary-alias \
+            unsafe-canary >"$log" 2>&1; then
+            echo "::error::the alias canary ran clean under $BORROWS borrows: miri did not report the violation it exists to catch"
+            cat "$log"
+            exit 1
+          fi
+          grep -qF -- "$SIGNATURE" "$log" || {
+            echo "::error::the alias canary failed under $BORROWS borrows, but its log does not carry: $SIGNATURE"
+            cat "$log"
+            exit 1
+          }
+          echo "alias canary: miri reported it under $BORROWS borrows"
+
+  sanitizers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ASan, which brings LeakSanitizer on Linux; `detect_leaks=1` below
+          # says so rather than leaning on the default. Its canary reads one
+          # byte past a 16-byte heap block. compiler-rt names an access in a
+          # heap redzone `heap-buffer-overflow` and prints the access as
+          # `READ of size 1` (`compiler-rt/lib/asan/asan_errors.cpp`,
+          # llvm-project e1f528a: `ErrorGeneric`'s constructor and `Print`).
+          - sanitizer: address
+            flags: -Zsanitizer=address
+            canary: canary-oob
+            signature: 'ERROR: AddressSanitizer: heap-buffer-overflow'
+            detail: READ of size 1
+          # MSan with origins (`-Zsanitizer-memory-track-origins` alone is level
+          # 2, `parse_sanitizer_memory_track_origins` in rustc's
+          # `compiler/rustc_session/src/options.rs`). Its canary branches on a
+          # word read out of a heap block nothing wrote: `ReportUMR` prints the
+          # warning, and `DescribeOrigin` where the value came from
+          # (`compiler-rt/lib/msan/msan_report.cpp`, llvm-project e1f528a).
+          - sanitizer: memory
+            flags: -Zsanitizer=memory -Zsanitizer-memory-track-origins
+            canary: canary-uninit
+            signature: 'WARNING: MemorySanitizer: use-of-uninitialized-value'
+            detail: Uninitialized value was created by a heap allocation
+    runs-on: ubuntu-latest
+    # No run of this job exists to take four times of. This is a first figure
+    # for a gate set of one small crate, to be re-derived from real runs, by
+    # this file's rule, once step 2 adds crates to the set.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The two cells build every crate, std among them, under different
+          # flags; a shared key would hand each one the other's artifacts.
+          key: ${{ matrix.sanitizer }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # `-Zbuild-std` rebuilds std under the sanitizer. MSan cannot do without
+      # it: the unstable book's sanitizer chapter calls it "strictly
+      # necessary", and rustc refuses to link an MSan crate to an
+      # uninstrumented std, because `-Zsanitizer=memory` is a target modifier
+      # (`target_modifier_consistency_check::sanitizer` in `options.rs`). ASan
+      # would run without it, blind inside std. `--target` keeps RUSTFLAGS off
+      # build scripts and proc macros, as that chapter says to.
+      #
+      # RUSTFLAGS is set on the cargo command, not on the step, so the xtask
+      # that prints the set is built as every other job builds it. It keeps
+      # `-Dwarnings`, which reaches only this workspace's crates: cargo passes
+      # `--cap-lints allow` to every unit that is not local, and build-std's
+      # units are not (`Unit::is_local`, rust-lang/cargo 3aa504d).
+      - name: Each gate-set crate's tests under ${{ matrix.sanitizer }}
+        env:
+          SANITIZER: ${{ matrix.sanitizer }}
+          FLAGS: ${{ matrix.flags }}
+          ASAN_OPTIONS: detect_leaks=1
+        run: |
+          set -euo pipefail
+          crates="$(cargo run -q -p xtask -- gate-crates)"
+          test -n "$crates" || { echo "::error::xtask gate-crates printed no crate"; exit 1; }
+          for crate in $crates; do
+            log="$(mktemp)"
+            RUSTFLAGS="-Dwarnings $FLAGS" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+              -p "$crate" --all-features --tests 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log" || {
+              echo "::error::$crate ran no test under $SANITIZER, which passes over nothing"
+              exit 1
+            }
+          done
+      - name: The ${{ matrix.canary }} canary under ${{ matrix.sanitizer }} (MUST FAIL)
+        env:
+          SANITIZER: ${{ matrix.sanitizer }}
+          FLAGS: ${{ matrix.flags }}
+          ASAN_OPTIONS: detect_leaks=1
+          CANARY: ${{ matrix.canary }}
+          SIGNATURE: ${{ matrix.signature }}
+          DETAIL: ${{ matrix.detail }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          if RUSTFLAGS="-Dwarnings $FLAGS" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+            -p unsafe-canary --features "$CANARY" --tests >"$log" 2>&1; then
+            echo "::error::the $CANARY canary ran clean under $SANITIZER: it did not report the defect it exists to catch"
+            cat "$log"
+            exit 1
+          fi
+          for expected in "$SIGNATURE" "$DETAIL"; do
+            grep -qF -- "$expected" "$log" || {
+              echo "::error::the $CANARY canary failed under $SANITIZER, but its log does not carry: $expected"
+              cat "$log"
+              exit 1
+            }
+          done
+          echo "$CANARY: $SANITIZER reported it, for the expected reason"
+
+  valgrind:
+    runs-on: ubuntu-latest
+    # The same first figure as `sanitizers`, for the same reason.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          valgrind --version
+      # cargo runs each test binary through the runner configured for
+      # `--target`'s triple, so every binary runs the way `cargo test` runs it,
+      # with its working directory and environment, and under memcheck. The
+      # runner is set on the cargo command rather than on the step: on the step
+      # it would also run `cargo run -p xtask` under valgrind, because cargo
+      # applies a host triple's runner to host builds as well.
+      #
+      # `--error-exitcode=1` is what turns a report into a failure; without it
+      # valgrind exits with the program's own status. With `--leak-check=full`
+      # and `--errors-for-leak-kinds=definite`, a definite leak is an error and a
+      # possible one is reported but is not (`memcheck/docs/mc-manual.xml`).
+      # Why not possible: libtest's own thread handle shows as possibly lost.
+      - name: Each gate-set crate's release test binaries under memcheck
+        env:
+          MEMCHECK: valgrind --tool=memcheck --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes
+        run: |
+          set -euo pipefail
+          crates="$(cargo run -q -p xtask -- gate-crates)"
+          test -n "$crates" || { echo "::error::xtask gate-crates printed no crate"; exit 1; }
+          for crate in $crates; do
+            log="$(mktemp)"
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" cargo test --release \
+              --target x86_64-unknown-linux-gnu -p "$crate" --all-features --tests 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log" || {
+              echo "::error::$crate ran no test under memcheck, which passes over nothing"
+              exit 1
+            }
+          done
+      # The canary branches on a word read out of a heap block nothing wrote,
+      # in a release build. memcheck reports the branch, the `Err_Cond` case of
+      # `MC_(pp_Error)` in `memcheck/mc_errors.c`, and with
+      # `--track-origins=yes` that the value came from a heap block
+      # (`mc_pp_origin`, same file), valgrind 7f18bee. Its flags are the gate
+      # loop's, character for character, so it proves the command the loop runs.
+      - name: The canary-uninit canary under memcheck (MUST FAIL)
+        env:
+          MEMCHECK: valgrind --tool=memcheck --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          if CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" cargo test --release \
+            --target x86_64-unknown-linux-gnu -p unsafe-canary --features canary-uninit --tests \
+            >"$log" 2>&1; then
+            echo "::error::the canary-uninit canary ran clean under memcheck: it did not report the defect it exists to catch"
+            cat "$log"
+            exit 1
+          fi
+          for expected in 'Conditional jump or move depends on uninitialised value(s)' \
+            'Uninitialised value was created by a heap allocation'; do
+            grep -qF -- "$expected" "$log" || {
+              echo "::error::the canary-uninit canary failed under memcheck, but its log does not carry: $expected"
+              cat "$log"
+              exit 1
+            }
+          done
+          echo "canary-uninit: memcheck reported it, for the expected reason"
+
   # h1-proto is deliberately absent from this job: it ships no `fuzz/`
   # directory, so there is no `cargo fuzz list` to iterate and adding an empty
   # workspace would only cost a cargo-fuzz build.
@@ -551,6 +839,7 @@ jobs:
             .
             websocket-proto/fuzz
             h3-proto/fuzz
+            tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
@@ -569,6 +858,28 @@ jobs:
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
+      # MUST FAIL. `xtask unsafe-check` requires every allowlisted crate to have
+      # cargo-fuzz targets that this job runs, because cargo-fuzz builds them
+      # under AddressSanitizer; the canary is the allowlist's first entry, and
+      # its one target is the proof that the build reaches a listed crate's own
+      # code. Its manifest turns on `canary-oob` alone, and the target makes the
+      # one-byte read past a heap block on every input, so the first input has
+      # to crash with the report the `sanitizers` job matches as well.
+      - name: Fuzz canary — unsafe-canary must crash under AddressSanitizer (MUST FAIL)
+        working-directory: tests/unsafe-canary
+        run: |
+          log="$(mktemp)"
+          if cargo fuzz run oob --target x86_64-unknown-linux-gnu -- -runs=100 >"$log" 2>&1; then
+            echo "::error::unsafe-canary's fuzz target ran clean: the AddressSanitizer build did not reach the canary's defect"
+            cat "$log"
+            exit 1
+          fi
+          grep -qF 'ERROR: AddressSanitizer: heap-buffer-overflow' "$log" || {
+            echo "::error::unsafe-canary's fuzz target failed, but not with AddressSanitizer's heap-buffer-overflow report"
+            cat "$log"
+            exit 1
+          }
+          echo "unsafe-canary: the fuzz build reported the canary's out-of-bounds read"
 
   # Panic-freedom is enforced statically by the clippy lint wall above; this job
   # adds the link-time half. `no-panic` proves the core leaf primitives compile

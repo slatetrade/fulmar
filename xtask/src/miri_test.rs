@@ -161,6 +161,15 @@
 //! gate off: the only thing a caller can do with it is fail sooner. A CI step
 //! that set it high would fail on the value rather than pass on a budget
 //! nobody notices was lifted.
+//!
+//! # The borrow-model runs
+//!
+//! `--borrows stacked` and `--borrows tree` are the `miri-gates` job's runs
+//! over the crates `xtask/unsafe-allowlist.txt` lists: the same command and the
+//! same two budgets, with `-Zmiri-strict-provenance` under Stacked Borrows or
+//! under Tree Borrows. [`Gate`] carries what they add, including the job's own
+//! arithmetic, which lives in a job of its own because this one's has no room:
+//! [`JOB_CRATES`] crates at [`CRATE_BUDGET`] already claim 74% of the limit.
 
 use std::{
   env,
@@ -354,6 +363,109 @@ const WORKFLOW: &str = ".github/workflows/ci.yml";
 /// came to be added after the fact instead of before.
 const SLOWEST: usize = 5;
 
+/// The `MIRIFLAGS` a plain run gets when its caller set none, and the first
+/// flag of every [`Borrows`] run's.
+const DEFAULT_MIRIFLAGS: &str = "-Zmiri-disable-isolation";
+
+/// The share of [`JOB_LIMIT`] that one job's crate budgets may claim between
+/// them.
+///
+/// The rest is the reserve [`CRATE_BUDGET`] describes: `cargo miri setup`, the
+/// builds, and the margin a red needs to be REPORTED rather than killed
+/// mid-print. `the_crate_budgets_cannot_reach_the_job_limit` holds the `miri`
+/// job to it, and [`gate_cell_fits`] holds each cell of `miri-gates`.
+const ALLOTTED_SHARE: f64 = 0.75;
+
+/// What a `miri-gates` run adds to [`run`]: one borrow model under
+/// `-Zmiri-strict-provenance`, over a crate's whole suite, or over the one
+/// canary defect that `canary` turns on.
+///
+/// That job's matrix gives each model a cell of its own, and each cell runs
+/// every crate `xtask gate-crates --miri` prints and then the canary, so a
+/// cell makes [`gate_cell_runs`] runs. [`run`] refuses to start one when those
+/// runs at [`CRATE_BUDGET`] each could pass [`ALLOTTED_SHARE`] of the job's
+/// [`JOB_LIMIT`]: the reason [`JOB_CRATES`] is held against the `miri` job,
+/// applied to a job whose crate list is the allowlist rather than its steps.
+pub struct Gate {
+  borrows: Borrows,
+  canary: Option<String>,
+}
+
+impl Gate {
+  /// `borrows` is `stacked` or `tree`. `canary`, when given, is a feature
+  /// named `canary-…`, run in place of `--all-features`.
+  ///
+  /// Only a canary's feature: anything else would make the flag a way to run
+  /// a crate under fewer features than the gate does, and every knob in this
+  /// file turns one way, stricter.
+  pub fn new(borrows: &str, canary: Option<String>) -> Result<Self, Error> {
+    let borrows = Borrows::parse(borrows)?;
+    if let Some(feature) = &canary
+      && feature.strip_prefix("canary-").is_none_or(str::is_empty)
+    {
+      return Err(
+        format!(
+          "--canary takes a `canary-…` feature, and `{feature}` is not one: it replaces \
+           --all-features, so it names a canary's defect and nothing else"
+        )
+        .into(),
+      );
+    }
+    Ok(Self { borrows, canary })
+  }
+}
+
+/// A borrow model `miri` checks aliasing under.
+#[derive(Clone, Copy)]
+enum Borrows {
+  /// Stacked Borrows, miri's default.
+  Stacked,
+  /// Tree Borrows, `-Zmiri-tree-borrows`.
+  Tree,
+}
+
+impl Borrows {
+  fn parse(text: &str) -> Result<Self, Error> {
+    match text {
+      "stacked" => Ok(Self::Stacked),
+      "tree" => Ok(Self::Tree),
+      other => Err(format!("--borrows takes `stacked` or `tree`, not `{other}`").into()),
+    }
+  }
+
+  /// The whole of `MIRIFLAGS` for a run under this model.
+  ///
+  /// [`DEFAULT_MIRIFLAGS`] first, for the reason the module doc gives it, then
+  /// the gate's own: strict provenance under both models, and Tree Borrows
+  /// selected for the second.
+  fn miriflags(self) -> &'static str {
+    match self {
+      Self::Stacked => "-Zmiri-disable-isolation -Zmiri-strict-provenance",
+      Self::Tree => "-Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-strict-provenance",
+    }
+  }
+
+  /// The model's name, as miri's own reports spell it.
+  fn name(self) -> &'static str {
+    match self {
+      Self::Stacked => "Stacked Borrows",
+      Self::Tree => "Tree Borrows",
+    }
+  }
+}
+
+/// How many runs one cell of the `miri-gates` job makes for a miri set of
+/// `crates`: each crate once under the cell's model, then the canary.
+fn gate_cell_runs(crates: usize) -> usize {
+  crates + 1
+}
+
+/// Whether one `miri-gates` cell over `crates` crates keeps its crate budgets
+/// inside [`ALLOTTED_SHARE`] of [`JOB_LIMIT`].
+fn gate_cell_fits(crates: usize) -> bool {
+  gate_cell_runs(crates) as f64 * CRATE_BUDGET <= JOB_LIMIT * ALLOTTED_SHARE
+}
+
 /// The budget one run holds: `ceiling`, or the tighter one `set` asks for.
 ///
 /// Only tighter. A value above `ceiling` is an ERROR rather than a clamp, and
@@ -460,7 +572,9 @@ struct Timed {
 /// `filter` is passed to libtest as its test-name filter, for a developer
 /// narrowing a local run. It has no effect on the budget: a test that runs is
 /// held whether it was reached through a filter or not.
-pub fn run(crate_name: &str, filter: Option<&str>) -> Result<(), Error> {
+///
+/// `gate` makes it a `miri-gates` run; see [`Gate`].
+pub fn run(crate_name: &str, filter: Option<&str>, gate: Option<&Gate>) -> Result<(), Error> {
   // Read before the child is spawned: a bad budget should fail the command in a
   // millisecond, not after a `miri` build.
   let budget = budget_from_env(BUDGET_ENV, BUDGET)?;
@@ -486,15 +600,57 @@ pub fn run(crate_name: &str, filter: Option<&str>) -> Result<(), Error> {
       .into(),
     );
   }
+  if let Some(gate) = gate {
+    // Refused rather than defaulted around, unlike a plain run's: the flags are
+    // the gate, so a caller's could only replace the model or the provenance
+    // check it exists to apply.
+    if env::var_os("MIRIFLAGS").is_some() {
+      return Err(
+        "MIRIFLAGS is set, and a --borrows run owns it: the borrow model and strict provenance \
+         it sets are the gate. Unset it"
+          .into(),
+      );
+    }
+    // The `miri-gates` job's own arithmetic, held where `JOB_CRATES` is held
+    // above and for its reason, before anything is spent.
+    let crates = crate::unsafe_check::allowlisted_crates(&root)?.len();
+    if !gate_cell_fits(crates) {
+      let runs = gate_cell_runs(crates);
+      return Err(
+        format!(
+          "{} lists {crates} crate(s), so each miri-gates cell makes {runs} runs, {:.0}s at the \
+           {CRATE_BUDGET:.0}s per-crate ceiling, more than {:.0}% of the {JOB_LIMIT:.0}s job; \
+           split the job's cells further, and re-derive gate_cell_runs in \
+           xtask/src/miri_test.rs, before listing another crate",
+          crate::unsafe_check::ALLOWLIST,
+          runs as f64 * CRATE_BUDGET,
+          ALLOTTED_SHARE * 100.0
+        )
+        .into(),
+      );
+    }
+    println!(
+      "miri-test: {crate_name} under {} with strict provenance, MIRIFLAGS=\"{}\"{}",
+      gate.borrows.name(),
+      gate.borrows.miriflags(),
+      match &gate.canary {
+        Some(feature) => format!(", --features {feature} in place of --all-features"),
+        None => String::new(),
+      }
+    );
+  }
 
   let mut command = Command::new("cargo");
-  command.current_dir(&root).args([
-    "+nightly",
-    "miri",
-    "test",
-    "-p",
-    crate_name,
-    "--all-features",
+  command
+    .current_dir(&root)
+    .args(["+nightly", "miri", "test", "-p", crate_name]);
+  // A canary's run turns on its one defect and nothing else: every other run
+  // is the crate's whole suite under every feature.
+  match gate.and_then(|gate| gate.canary.as_deref()) {
+    Some(feature) => command.args(["--features", feature]),
+    None => command.arg("--all-features"),
+  };
+  command.args([
     "--",
     "-Zunstable-options",
     "--report-time",
@@ -505,12 +661,14 @@ pub fn run(crate_name: &str, filter: Option<&str>) -> Result<(), Error> {
   }
   // Defaulted, never overridden: see the module doc for why a local run has
   // to be the run CI makes, and why a caller who has already chosen is left
-  // alone.
+  // alone. A `--borrows` run is the exception for `MIRIFLAGS`, refused above.
   if env::var_os("PROPTEST_CASES").is_none() {
     command.env("PROPTEST_CASES", "8");
   }
-  if env::var_os("MIRIFLAGS").is_none() {
-    command.env("MIRIFLAGS", "-Zmiri-disable-isolation");
+  if let Some(gate) = gate {
+    command.env("MIRIFLAGS", gate.borrows.miriflags());
+  } else if env::var_os("MIRIFLAGS").is_none() {
+    command.env("MIRIFLAGS", DEFAULT_MIRIFLAGS);
   }
 
   // Streamed rather than collected: this run is minutes at best, and a job
@@ -759,6 +917,13 @@ pub fn run(crate_name: &str, filter: Option<&str>) -> Result<(), Error> {
       "{crate_name}'s tests spent {at:.1}s, over the {crate_budget:.0}s per-crate miri budget"
     ));
   }
+  // A borrow-model run that timed no test is green over nothing. A canary's
+  // run is held to its failure instead, by the job that makes it.
+  if gate.is_some_and(|gate| gate.canary.is_none()) && timed.is_empty() {
+    reasons.push(format!(
+      "no test of {crate_name} ran, and a borrow-model run over no test passes over nothing"
+    ));
+  }
   if reasons.is_empty() {
     return Ok(());
   }
@@ -863,8 +1028,9 @@ fn is_ignored(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
   use super::{
-    BUDGET, BUDGET_ENV, CRATE_BUDGET, JOB_CRATES, JOB_LIMIT, WORKFLOW, crates_the_job_names,
-    is_ignored, starting_test, tighten, timed_test,
+    BUDGET, BUDGET_ENV, Borrows, CRATE_BUDGET, DEFAULT_MIRIFLAGS, Gate, JOB_CRATES, JOB_LIMIT,
+    WORKFLOW, crates_the_job_names, gate_cell_fits, gate_cell_runs, is_ignored, starting_test,
+    tighten, timed_test,
   };
 
   // The knobs may only make a gate stricter, and the loose direction is an
@@ -1029,6 +1195,65 @@ mod tests {
     ] {
       assert_eq!(starting_test(tail), None, "{tail}");
     }
+  }
+
+  // Each model keeps the flag a plain run is defaulted to, for its reason,
+  // adds strict provenance, and selects its own model and not the other's.
+  #[test]
+  fn a_borrow_model_run_keeps_the_isolation_flag_and_adds_only_its_own() {
+    let stacked = Borrows::parse("stacked").expect("stacked").miriflags();
+    let tree = Borrows::parse("tree").expect("tree").miriflags();
+    for flags in [stacked, tree] {
+      assert!(flags.starts_with(DEFAULT_MIRIFLAGS), "{flags}");
+      assert!(
+        flags
+          .split_whitespace()
+          .any(|flag| flag == "-Zmiri-strict-provenance"),
+        "{flags}"
+      );
+    }
+    assert!(!stacked.contains("-Zmiri-tree-borrows"), "{stacked}");
+    assert!(
+      tree
+        .split_whitespace()
+        .any(|flag| flag == "-Zmiri-tree-borrows"),
+      "{tree}"
+    );
+    for refused in ["Tree", "", "tree-borrows", "both"] {
+      assert!(Borrows::parse(refused).is_err(), "{refused}");
+    }
+  }
+
+  // `--canary` replaces `--all-features`, so it may only ever name a canary's
+  // defect; a looser value would be a way to run a crate under fewer features
+  // than the gate does.
+  #[test]
+  fn a_canary_run_names_a_canary_feature_and_nothing_else() {
+    assert!(Gate::new("stacked", Some("canary-alias".to_string())).is_ok());
+    assert!(Gate::new("tree", None).is_ok());
+    for refused in ["alias", "std", "canary-", ""] {
+      assert!(
+        Gate::new("tree", Some(refused.to_string())).is_err(),
+        "{refused}"
+      );
+    }
+  }
+
+  // The `miri-gates` arithmetic at its edges and at today's allowlist. A cell
+  // runs each allowlisted crate, the canary among them, and then the canary's
+  // defect: four listed crates make five runs, 16000 s of the 16200 s three
+  // quarters of the job allows, and a fifth listed crate does not fit.
+  #[test]
+  fn a_gate_cell_fits_the_job_limit_up_to_four_listed_crates() {
+    assert_eq!(gate_cell_runs(1), 2);
+    assert!(gate_cell_fits(4));
+    assert!(!gate_cell_fits(5));
+    let root = crate::workspace_root().expect("workspace root");
+    let crates = crate::unsafe_check::allowlisted_crates(&root)
+      .expect("the allowlist")
+      .len();
+    assert!(crates >= 1, "the canary is the allowlist's first entry");
+    assert!(gate_cell_fits(crates), "{crates} allowlisted crate(s)");
   }
 
   // Everything else in the log is not a result line, and none of it may be

@@ -1,0 +1,17 @@
+[package]
+name = "unsafe-canary"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Each feature compiles ONE deliberate defect, and only while it is the only
+# canary feature on: `build.rs` arms a defect for exactly one of these, so
+# `--all-features`, which turns on all three, arms none. CI's gate jobs turn
+# them on one at a time; `src/lib.rs` says which gate runs which.
+[features]
+canary-oob = []
+canary-uninit = []
+canary-alias = []
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "unsafe-canary-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# `canary-oob` alone, so the build script arms that defect and only that one.
+[dependencies]
+libfuzzer-sys = "0.4"
+unsafe-canary = { path = "..", features = ["canary-oob"] }
+
+[[bin]]
+name = "oob"
+path = "fuzz_targets/oob.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: not a member of the fulmar workspace.
+[workspace]
