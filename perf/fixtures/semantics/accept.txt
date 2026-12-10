@@ -1,0 +1,16 @@
+text/html
+application/xhtml+xml
+application/xml;q=0.9
+image/avif
+image/webp
+image/apng
+*/*;q=0.8
+application/signed-exchange;v=b3;q=0.7
+application/json;charset=utf-8;q=0.95
+text/plain;format=flowed;q=0.5
+application/ld+json;profile="https://www.w3.org/ns/activitystreams";q=0.6
+image/svg+xml;q=0.4
+audio/*;q=0.3
+video/mp4;codecs="avc1.42E01E, mp4a.40.2";q=0.2
+text/*;q=0.1
+application/octet-stream;q=0.05

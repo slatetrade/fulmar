@@ -1,0 +1,381 @@
+name: perf
+
+# ── THE MEASUREMENT LANE ────────────────────────────────────────────────────
+#
+# smear's `perf.yml` (commit `2e5535b9`), ported, in this repository's workflow
+# style. Three readings over one corpus, the `perf` member's workloads W1 to W8:
+# **instruction counts**, the reading to act on, and **peak allocation**, both
+# exact; and **wall clock**, which is coarse. `ci/perf/run.sh` carries the
+# design — both sides built and measured in one run, no committed baseline —
+# and `perf/benches/workloads/mod.rs` the workloads and why each declares two
+# sizes.
+#
+#   perf          a pull request against its merge-base: allocation and clock
+#   perf-floor    a push to `main`, or a dispatch without `base`: `--self`
+#   perf-against  a dispatch with `base`: the ref against that revision itself
+#   icount        every trigger, the counts alone, in a job of its own
+#
+# A comparison needs no pull request. `gh workflow run perf.yml --ref <branch>
+# -f base=<rev>` runs `perf-against` and the count job, each
+# `ci/perf/run.sh --against <rev>`. Without `-f base`, a dispatch runs the
+# self-comparisons, `perf-floor`'s and the count job's, as a push to `main` does.
+#
+# What changed from smear's, and why:
+#
+#   * the workflow style `ci.yml` has had since #103: a concurrency group (each
+#     commit on `main` keyed on its SHA and never cancelled, a newer push to
+#     any other ref cancelling the older run), `timeout-minutes` on every job,
+#     `permissions: contents: read`, and a cache only `main` saves;
+#   * the action pins `ci.yml` uses: `actions/checkout@v7`,
+#     `dtolnay/rust-toolchain@stable` and `Swatinem/rust-cache@v2`, where
+#     smear runs `rustup` and `actions/cache`. The cache keeps the registry and
+#     both sides' target directories (see the first job). The one action
+#     `ci.yml` does not use, `actions/upload-artifact`, takes `release.yml`'s
+#     pin, which is smear's;
+#   * the count job runs on one image, `ubuntu-24.04`. The step-1 design adds
+#     aarch64, `ubuntu-24.04-arm`, with the first NEON path, and this release is
+#     named so the two legs will differ in architecture and nothing else;
+#   * a pull request whose merge-base predates the `perf` member has nothing to
+#     compare against, and is read against itself as well (see the first job);
+#   * no `RUSTFLAGS` at all: see `env` below.
+#
+# ── WHY A LANE OF ITS OWN AND NOT A JOB IN `CI` ─────────────────────────────
+#
+#   1. It answers a different question, and a performance delta is a
+#      NEGOTIABLE finding: a `Perf-accept:` trailer licenses one (`run.sh`),
+#      where a red `CI` job is not licensed by anything.
+#   2. It is informational, and `continue-on-error` inside `CI` would be a
+#      green run over a red job, which reads as "CI passed" to everything that
+#      consumes a conclusion. Here the whole run is the informational thing, so
+#      `gh pr checks` shows `perf` lines a reader can act on or not.
+#   3. It needs `fetch-depth: 0`, because a merge-base cannot be computed from
+#      a shallow checkout.
+#
+# ── INFORMATIONAL, AND WHAT WOULD CHANGE THAT ───────────────────────────────
+#
+# Every job is `continue-on-error: true`, as in smear, and each run writes its
+# per-workload deltas to the job summary, its first line saying what was
+# measured or why nothing was. A failing threshold on instruction counts is
+# the owner's decision, once readings are known to be stable: the count job's
+# `--self` on the trunk reading +0.000% on every row, push after push, is the
+# property the counts assume, and a drift sample (merged commits replayed
+# against their parents with `-f base=<parent>`) is what their +1% line would
+# rest on. The allocation reading's own evidence is `perf-floor` reading
+# exactly zero; the clock's floor is whatever `perf-floor` reports.
+#
+# ── PYTHON ──────────────────────────────────────────────────────────────────
+#
+# `ci/perf/*.py` use nothing newer than Python 3.9, so a run on macOS's
+# `/usr/bin/python3` works. GitHub's Ubuntu images ship newer, and no setup
+# step is needed.
+
+on:
+  push:
+    branches:
+      - main
+    # The push lane is NOT a second copy of the pull-request gate: a merge-base
+    # comparison against the branch you are on is a comparison with nothing. It
+    # runs `--self`, the floor this runner produces for two builds of identical
+    # source.
+    #
+    # `ci.yml`'s list, for its reasons: the licence files, the root
+    # `README.md`, which no crate includes, and the CHANGELOGs are read by no
+    # job here either.
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - 'README.md'
+      - '**/CHANGELOG.md'
+  pull_request:
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - 'README.md'
+      - '**/CHANGELOG.md'
+  workflow_dispatch:
+    # Empty, a dispatch is the self-comparison. Set, it is `perf-against`, and
+    # the count job against the same revision.
+    inputs:
+      base:
+        description: >-
+          Compare the dispatched ref against this revision itself: a hash, a tag
+          or a branch. Empty runs the self-comparison.
+        required: false
+        default: ''
+        type: string
+  # NO `schedule`. A gate that compares a branch against its merge-base has
+  # nothing to say about the passage of time, and `--self` on an unchanged tree
+  # re-proves what the last push proved. `ci.yml`'s cron is the run that meets a
+  # new toolchain or a yanked dependency.
+
+# Read the repository and nothing else. The artifact upload in the count job
+# needs no token permission.
+permissions:
+  contents: read
+
+# `ci.yml`'s rule, and its comment says why: each commit on `main` gets a group
+# of its own and a verdict of its own, and a newer push to any other ref cancels
+# the older run. One addition, smear's: a dispatch with `base` carries the base
+# in its group, so dispatches of different bases on one ref run side by side,
+# while a repeat of the same base replaces the one before it. Without the input
+# the suffix is empty.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}${{ inputs.base && format('-against-{0}', inputs.base) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Every `run:` here is bash, with `-o pipefail`, which the multi-line steps
+# below rely on.
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # `RUSTFLAGS: -Dwarnings` is deliberately NOT set, and it is the one place
+  # this file departs from `ci.yml`'s environment, for smear's reason. The base
+  # side of every comparison compiles the MERGE-BASE's sources, which this
+  # branch has already moved past: a warning a later commit fixed, a new rustc
+  # lint or a deprecation, would fail the base build and leave the run
+  # unmeasured for a defect that no longer exists. `ci.yml` is where a warning
+  # in the instrument is an error: its `clippy` job lints `perf`'s benches.
+
+jobs:
+  # ── THE PULL-REQUEST GATE ───────────────────────────────────────────────────
+  #
+  # One build of each side serves allocation and clock, which is why they share
+  # a job: the build is the expensive half. The counts are the exception, for
+  # the reasons the `icount` job gives.
+  perf:
+    name: perf
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # Two release builds of the five crates and the instrument, and two runs of
+    # each binary; twice that where the bootstrap below runs as well.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # A merge-base cannot be computed from a shallow clone, and checkout
+          # is shallow by default. Without this the gate does not fail: it
+          # computes a merge-base of the wrong commit and reports a delta over
+          # a range nobody asked about.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      # The registry, and both sides' target directories, which `run.sh` builds
+      # under `$RUNNER_TEMP/fulmar-perf`. They are worth caching for the
+      # registry crates alone, which cargo fingerprints by version. They do not
+      # spare the WORKSPACE MEMBERS, and must not: `run.sh` extracts each side
+      # with `tar -m`, so every source is newer than anything restored and cargo
+      # compiles every member on both sides, and `sides.py compiled` stops the
+      # run if it did not. Not `cache-targets`: nothing builds into `./target`.
+      # One `shared-key` for the three jobs that build at cargo's 16 codegen
+      # units; the count job builds at one, and keeps its own.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-targets: false
+          cache-directories: |
+            ${{ runner.temp }}/fulmar-perf/target-head
+            ${{ runner.temp }}/fulmar-perf/target-base
+      - name: ci/perf/run.sh ${{ github.base_ref }}
+        # `origin/` prefixed, because checkout leaves the base branch as a
+        # REMOTE ref. The branch name reaches the script through `env:` and a
+        # quoted variable, never through the text of the command.
+        #
+        # THE BOOTSTRAP. When the merge-base has no `perf/Cargo.toml`, `run.sh`
+        # declines, rightly: the merge-base has no instrument to build. That
+        # leaves the pull request that adds the instrument, and a branch cut
+        # before it, with no evidence that the instrument builds and runs. So in
+        # that case alone the head is also read against itself, `--self`, after
+        # the decline. The decline stays this step's verdict, first in the
+        # summary; the self-comparison follows it, and says in its own first
+        # line that it compared the head with itself. On a merge-base that has
+        # the member this never runs.
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          status=0
+          ci/perf/run.sh "origin/$BASE_REF" || status=$?
+          if [ "$status" -ne 0 ] \
+            && ! git cat-file -e "$(git merge-base HEAD "origin/$BASE_REF"):perf/Cargo.toml" 2>/dev/null; then
+            echo "perf: the merge-base predates the perf member; reading the head against itself"
+            ci/perf/run.sh --self || true
+          fi
+          exit "$status"
+
+  # ── THE FLOOR ───────────────────────────────────────────────────────────────
+  #
+  # `--self` builds the identical source twice, in two directories, into two
+  # target directories, and measures both. Whatever it reports IS this runner's
+  # floor, and every threshold in `ci/perf/run.sh` is a claim about that number.
+  # Running it on the trunk rather than writing the number down once is the
+  # point: a floor measured once is not a floor about next month's runner.
+  #
+  # It is also the allocation reading's reproducibility check in its stronger
+  # form: `perf` compares two READINGS of one binary, and this compares two
+  # independent BUILDS of identical source.
+  perf-floor:
+    name: perf-floor
+    # A push, and a dispatch without `base`. The clause tests the event first,
+    # so neither a push nor a pull request reads `inputs`.
+    if: >-
+      github.event_name != 'pull_request'
+      && !(github.event_name == 'workflow_dispatch' && inputs.base != '')
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-targets: false
+          cache-directories: |
+            ${{ runner.temp }}/fulmar-perf/target-head
+            ${{ runner.temp }}/fulmar-perf/target-base
+      - name: ci/perf/run.sh --self
+        # More interleaved rounds than the pull-request gate, because this
+        # job's output is the floor and not a verdict: the wider the sample, the
+        # less the number depends on which minute of the runner's life it ran in.
+        env:
+          PERF_ROUNDS: 6
+        run: ci/perf/run.sh --self
+
+  # ── A COMPARISON WITHOUT A PULL REQUEST ─────────────────────────────────────
+  #
+  # A dispatch with `base`: the dispatched ref against that revision ITSELF, not
+  # against a merge-base with it. The rest is the `perf` job's comparison. The
+  # input reaches the script through `env:` and a quoted variable, never through
+  # the text of the command.
+  perf-against:
+    name: perf-against
+    if: github.event_name == 'workflow_dispatch' && inputs.base != ''
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # All history, every branch (as `origin/<name>`) and every tag, so
+          # `base` can name any.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-targets: false
+          cache-directories: |
+            ${{ runner.temp }}/fulmar-perf/target-head
+            ${{ runner.temp }}/fulmar-perf/target-base
+      - name: ci/perf/run.sh --against "$PERF_BASE"
+        env:
+          PERF_BASE: ${{ inputs.base }}
+        run: ci/perf/run.sh --against "$PERF_BASE"
+
+  # ── INSTRUCTION COUNTS ──────────────────────────────────────────────────────
+  #
+  # `ci/perf/run.sh`'s count stage, run alone: `PERF_ONLY=icount`, through the
+  # script's own path — the two trees, the instrument laid over the merge-base,
+  # the pinned profile, one lock, every refusal the other readings get — and
+  # then `wall_clock`'s count mode under callgrind on both sides. The script's
+  # header carries what a count reads and every way it refuses.
+  #
+  # A JOB OF ITS OWN, at the cost of a second build of both sides: the count
+  # builds at one codegen unit (`run.sh` says why) where the other readings
+  # build at cargo's sixteen, its verdict is readable apart from theirs, and its
+  # time does not land on theirs. A matrix of one image today, so that the
+  # aarch64 leg the design adds with its first NEON path is one line: a count is
+  # a property of the binary, so that leg is a second exact reading of every
+  # change, compiled by another backend.
+  #
+  # EVERY TRIGGER, mirroring the three jobs above: a pull request against its
+  # merge-base, a push or a dispatch without `base` as the self-comparison, a
+  # dispatch with `base` as `--against`. On the trunk `--self` is the
+  # determinism check: two builds of one source must count alike.
+  icount:
+    name: instruction counts (${{ matrix.image }})
+    strategy:
+      # Each leg is its own reading; under the default a red leg would cancel
+      # the others.
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu-24.04
+    runs-on: ${{ matrix.image }}
+    continue-on-error: true
+    # Two builds and the count stage. Each callgrind run has its own bound in
+    # `run.sh`, `PERF_ICOUNT_TIMEOUT`, so a run that hangs costs its row and not
+    # the job; this is for the rest.
+    timeout-minutes: 60
+    env:
+      PERF_ONLY: icount
+      # Named in each table's heading.
+      PERF_RUNNER_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # The half of the gate that decides, over synthetic readings, and
+      # `icount.py`'s reader of callgrind's files, over lines real runs wrote,
+      # before anything is built: a comparator that passed everything would
+      # leave this job green with the gate off, and a reader stricter than
+      # callgrind would leave every row NOT MEASURED.
+      - name: compare.py and the callgrind reader, self-test before anything is built
+        run: bash ci/perf/compare_selftest.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          valgrind --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Keyed by the image as well, so a leg restores only what a build on
+          # its own image saved.
+          shared-key: perf-icount-${{ matrix.image }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-targets: false
+          cache-directories: |
+            ${{ runner.temp }}/fulmar-perf/target-head
+            ${{ runner.temp }}/fulmar-perf/target-base
+      - name: ci/perf/run.sh ${{ github.base_ref }}, counts only
+        if: github.event_name == 'pull_request'
+        # The `perf` job's step, bootstrap included, for the counts.
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          status=0
+          ci/perf/run.sh "origin/$BASE_REF" || status=$?
+          if [ "$status" -ne 0 ] \
+            && ! git cat-file -e "$(git merge-base HEAD "origin/$BASE_REF"):perf/Cargo.toml" 2>/dev/null; then
+            echo "perf: the merge-base predates the perf member; reading the head against itself"
+            ci/perf/run.sh --self || true
+          fi
+          exit "$status"
+      - name: ci/perf/run.sh --self, counts only
+        if: >-
+          github.event_name != 'pull_request'
+          && !(github.event_name == 'workflow_dispatch' && inputs.base != '')
+        run: ci/perf/run.sh --self
+      - name: ci/perf/run.sh --against "$PERF_BASE", counts only
+        if: github.event_name == 'workflow_dispatch' && inputs.base != ''
+        env:
+          PERF_BASE: ${{ inputs.base }}
+        run: ci/perf/run.sh --against "$PERF_BASE"
+      - name: Keep both sides' readings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # One name per leg: a second artifact of one name in one run fails
+          # the upload.
+          name: icount-readings-${{ matrix.image }}
+          path: ${{ runner.temp }}/fulmar-perf/icount/*.json
+          if-no-files-found: warn

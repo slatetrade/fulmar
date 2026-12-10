@@ -1,0 +1,63 @@
+[package]
+name = "perf"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+# Every target is declared below. A file under `benches/` is a module of the two
+# targets, never a target of its own.
+autobenches = false
+
+# ── THE INSTRUMENT OF THE PERF LANE ─────────────────────────────────────────────
+#
+# Two bench targets and the fixtures they read, and nothing else: no library, no
+# binary, no test. `ci/perf/run.sh` builds both in one run on one runner, twice:
+# in a branch's tree, and in its merge-base's own tree with this member's bench
+# sources and fixtures laid over it from the branch. `ci/perf/run.sh` carries what
+# that comparison can and cannot see, and `benches/workloads/mod.rs` the
+# workloads and why each declares two sizes.
+#
+# WHY A MEMBER OF ITS OWN, where smear keeps its two perf targets inside the
+# crate they measure. They measure five crates, so no one of them can hold them,
+# and one member makes the instrument one tree the overlay can name.
+#
+# WHAT THIS FILE IS TO THE COMPARISON. The overlay lays the bench sources and
+# fixtures over the merge-base, never this manifest. So the merge-base must
+# declare both targets under these names and at these paths, or the run measures
+# nothing and says the two revisions are not comparable; and the base side
+# builds the branch's sources against the merge-base's copy of this file, with
+# its dependency features. A change here, a dependency added for a new workload
+# among them, is therefore unmeasured in the pull request that makes it.
+#
+# WHY `[[bench]]`. Cargo builds a bench target for `cargo bench` and for a
+# command that names it (`--bench`, `--benches`, `--all-targets`), and for no
+# plain `cargo build`, `test`, `check` or `clippy`. So no other job compiles this
+# corpus unasked; `.github/workflows/ci.yml`'s `clippy` job names it.
+#
+# NEITHER USES criterion. A peak-byte figure and an instruction count are exact,
+# and the wall clock takes the fastest of several batches, whose header says
+# why. `harness = false` with a hand-written `main` is all either needs, and it
+# keeps the counting allocator's process to itself.
+
+[dependencies]
+h1-proto = { workspace = true, features = ["std"] }
+http-semantics = { workspace = true, features = ["std"] }
+formdata-proto = { workspace = true, features = ["std"] }
+websocket-proto = { workspace = true, features = ["std", "deflate"] }
+h3-proto = { workspace = true, features = ["std"] }
+# The client role's masking keys come from a `rand_core` generator.
+rand_core.workspace = true
+
+[[bench]]
+name = "peak_alloc"
+path = "benches/peak_alloc.rs"
+harness = false
+
+[[bench]]
+name = "wall_clock"
+path = "benches/wall_clock.rs"
+harness = false
+
+[lints]
+workspace = true

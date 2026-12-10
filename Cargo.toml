@@ -1,5 +1,5 @@
 [workspace]
-members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar-reactor", "fulmar-h1", "fulmar-h2", "fulmar-h3", "http-semantics", "formdata-proto", "h1-proto", "h2-proto", "h3-proto", "xtask", "tests/*"]
+members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar-reactor", "fulmar-h1", "fulmar-h2", "fulmar-h3", "http-semantics", "formdata-proto", "h1-proto", "h2-proto", "h3-proto", "perf", "xtask", "tests/*"]
 resolver = "3"
 
 [workspace.package]

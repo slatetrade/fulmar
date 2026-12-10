@@ -1,0 +1,42 @@
+GET /v2/projects/4821/members?include=roles,teams&page=3&per_page=50 HTTP/1.1
+Host: api.example.com
+User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0
+Accept: application/json, text/plain, */*
+Accept-Language: en-GB,en;q=0.8,de;q=0.6,fr;q=0.4
+Accept-Encoding: gzip, deflate, br, zstd
+Connection: keep-alive
+Origin: https://app.example.com
+Referer: https://app.example.com/dashboard/projects/4821/settings?tab=members
+Sec-Fetch-Dest: empty
+Sec-Fetch-Mode: cors
+Sec-Fetch-Site: same-site
+Priority: u=4
+X-Requested-With: XMLHttpRequest
+X-Request-Id: 5f0c2a9e-8d41-4b7a-9c3e-2f6d1b8a7e45
+X-Correlation-Id: c0ffee00-1234-4abc-8def-0123456789ab
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+tracestate: congo=t61rcWkgMzE,rojo=00f067aa0ba902b7,vendor=opaque-value-42
+baggage: userId=alice,serverNode=DF%2028,isProduction=false,tenant=acme-corp
+X-Forwarded-For: 203.0.113.195, 198.51.100.17, 192.0.2.44
+X-Forwarded-Proto: https
+X-Forwarded-Host: api.example.com
+X-Forwarded-Port: 443
+X-Real-IP: 203.0.113.195
+Forwarded: for=203.0.113.195;proto=https;by=198.51.100.17;host=api.example.com
+Via: 1.1 edge-fra1.cdn.example.net, 1.1 lb-2.internal.example.com
+CDN-Loop: cdn.example.net; loops=1
+CF-Connecting-IP: 203.0.113.195
+CF-IPCountry: DE
+CF-Ray: 8f3a2b1c9d4e5f60-FRA
+X-Amzn-Trace-Id: Root=1-67891233-abcdef012345678912345678;Parent=53995c3f42cd8ad8;Sampled=1
+If-None-Match: W/"5d8c72a5edda8d6a"
+If-Modified-Since: Tue, 09 Dec 2026 21:03:11 GMT
+Cache-Control: no-cache
+Pragma: no-cache
+DNT: 1
+X-CSRF-Token: kD1bL9aZ0qX7sV3mN6pR2tY8uW4eC5hJ0gF1
+X-Client-Version: web/2026.12.3 (build 18422; commit 9f1e2d3)
+X-Feature-Flags: new-nav,dark-mode,beta-search,fast-upload,inline-preview
+Authorization: Bearer 49oFcOOl1uBXOjLF03qBJnQlDhkTWzbEzRM_.qI52EyEsLsr7a8mu9VuVyTKMD96WfK4l8dNnR5WMCuO7rVEA-r4L_zr3pZrKCGo9C3K_miK4gtzCQ09X_pxJDYkAHZyIxzaNWXGdFbafT-UV29dGPu_WFhjUSHcqN_hoP4zztJ8NPHQjxMbvZSiQXUp0j2lAe5faEDJSXe7mbUePVAexbMGefYtGr6_m46-Tbwm_K5ynHBMD1pxgw0UsvkI_1nMp.9vggF0nAzMmWPip22AcI6h9UsAkx3xLRKF7wiaFZymr
+Cookie: _ga=GA1.1.1960213431.1733812311; _ga_X1Y2Z3=GS1.1.1733812311.4.1.1733815911.0.0.0; session_id=xQYXUjrcrVCkWgdU7K1LRVcXSSpE_S1g3cBhTZzskcAHyiTqLvxCAzt-fwjRPQIN; prefs=theme%3Ddark%26lang%3Den-GB%26tz%3DEurope%2FBerlin; csrftoken=kMuY7Nde6Z-BVq6-rclAvjHEhzsGTr6s; ajs_anonymous_id=cg0xBQY_jnPAqXjCAFt3SimzdV_SwGNn3kEf; intercom-session=Xjiq2S-jrqhBwKt_-CFP3i0HeTAtI3sVP0A18APH-45yvMidVDhDxdGxDhfJAE2Wduh2E-rQ_yrHLCl1; remember_me=DiItHzeQmwnXZa7H3uokY1nDId1U96qG6yBLw7aUYCce96UKVX8GLptFrcN04e3VLFabnwPpSzoDq7UB2Mp2Ov8KWLziCpz5iWxj4YX3i0HEiRxW6nL8dDDThpOQNS4DTbNPJTQdqElyjRU4LWaIeks0TkioixjMm4mWBoZGqdZiWvueCHCGgOR-ZFrPwxh3nV9HffCQdJVPfckMdJ0994ZQJJL5aNJvICGwEsrw_ojcz7KfQacO3QtwObB4T-N-W14NHGWHiF7eLnV8JatEt1ctgvRJQ2L9MO7usPeIxC4aboL71PzyBWLAqepNlAn2y6lPMEtGucPEqW-w8M5i1nk2I_a8vzKKlV_HzHsQSj7Lxuv3kYvz9W9176w8pAPkpDSR_GRbE4TBMKfElLsz1oLjB7N8371tmvpgPaMVZCwAvU2ZfBpdPI5ydNAv_E4LlqZcI2i89ajti_KMAX7ytXpk-gPBziofFgst8_u9sDXlklGmsLb_QWMg_SKE6ESTtrcwwtQpFssbPzQTxA5L7NElvzaV6Z_Q5lribPxk8JDDzhsnfb8mbOrnk1xAJPeQx_u0wdYRWEu_5KXFZPuIXsnG5Wckkwd8eAxafcdUbsNvUGJtZBijKtpv7tCQNmVZsTvV5DVs-gwGxGjFaJYJxF45DKRGwbZt9QHoiIzuthKiEowumsrWhNJMST7LcnFtOOvfd3DaZfSZntjEG4s6IaBg6d7H7DU5zUufGy4mVkiAF1RxFLb6aWBzhSOeyuPPKOXXA5ogyg1zoRigSYoZL2ZFP332JpNj-BiDV4bLeohmJr09w5wMraPBzrAqQgLTm8EvSm5dArOx5CiWKsiwX6wDNPpUpdqyKqff_TvX145HdnsHcWFFMAGqW0AiirRdiLTyiBqJLnBA7-i62zqk-uP8j5lJjozQkWQ0mDXIIp2CaVnG3TyILlJEQNhHWYBXz7qFjqX5JPqyUIu6EFLhanJ86nsC8ose9fuGj8KeXACp3FK7uzwNGhKLJt4EPOvRr5vYNWn6av-ov6nyuXCoCayDTLyqgX_Hi9NN2weKa4Y6pheTUx4ykf5TqpwWtLjrljHczBSqOeBEtHi8S_TEGSglHbtjwkmbic75BZpDtaS8ezDPxTIAEY2We8FdtOmt3EaQM1jwlEY_W5ZzBuYbSN2vHa48NBVUXuxmwLFWRdEQsQfnCwjFJWAlOczqgn0hGpjlq5cJ_2ixaSecYGOrKXbBYD2GHPQbfK0ZnqVYEkZS7au4tvo3t0CqHwIvgG-nrJIIMEY8dMLYE-lUUn8S7J-ClV8Hkl5N9-PukdEqGyndwz0AfYBcS6GNkz7S7jqRojCmeVYesLviNz0ULQVwqV422KSYGrEQlXlY_0Mb8EDhENtWb21z3EyY_efNzCgCjE4ccVsDtg0qyFBLBfDrKKUeT1Mov3pMPWhOu9wlv3kjZh4CHkN-0-46oeBw4mX7GZhcnk4veuWjk0yU9QHgTjKLEM5HsGyd1I5RGXNZb3Qzdugj7JHlCIJa3JK9E_C4XLjkB4tTAfQpUC8-useEt023vjoMNH
+

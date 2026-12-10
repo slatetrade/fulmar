@@ -1,0 +1,1 @@
+WebSocket 文本帧必须是有效的 UTF-8。日本語のテキストも、한국어 문장도, русский текст и ελληνικά γράμματα, عربي, עברית, हिन्दी, ไทย. Emoji travel too: 🚀🔥✨🎉👩‍💻🌍🧪📦. Accents: café, naïve, façade, Ærøskøbing, Łódź, Šibenik. 数学记号 ∀x∈ℝ: x² ≥ 0 ⇒ √(x²) = |x|. 

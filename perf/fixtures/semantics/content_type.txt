@@ -1,0 +1,16 @@
+text/html; charset=utf-8
+application/json
+application/json; charset=utf-8
+multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW
+application/x-www-form-urlencoded
+text/plain; charset=ISO-8859-1; format=flowed
+application/octet-stream
+image/png
+application/vnd.api+json; ext="https://jsonapi.org/ext/atomic"
+text/event-stream
+application/grpc+proto
+application/xml; charset="utf-8"
+text/css; charset=utf-8
+application/javascript; charset=utf-8
+multipart/mixed; boundary="simple boundary"
+application/problem+json

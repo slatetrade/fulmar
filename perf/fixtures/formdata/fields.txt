@@ -1,0 +1,16 @@
+username	alice.liddell
+email	alice@example.com
+full_name	Alice Pleasance Liddell
+phone	+44 20 7946 0958
+street	221B Baker Street
+city	London
+postcode	NW1 6XE
+country	GB
+subject	Quarterly report and receipts
+message	Please find the scanned receipts attached. The totals match the ledger except for the March travel claim, which is still with finance.
+category	expenses
+priority	normal
+newsletter	on
+terms	accepted
+csrf_token	kD1bL9aZ0qX7sV3mN6pR2tY8uW4eC5hJ0gF1
+submit	Send

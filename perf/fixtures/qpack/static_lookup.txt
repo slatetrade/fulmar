@@ -1,0 +1,14 @@
+:method	CONNECT
+:protocol	websocket
+:scheme	https
+:path	/
+:authority	example.com
+content-type	application/json
+content-type	application/grpc
+cache-control	no-store
+cache-control	private
+:status	200
+:status	418
+x-frame-options	sameorigin
+user-agent	fulmar-bench
+x-unknown-header	value

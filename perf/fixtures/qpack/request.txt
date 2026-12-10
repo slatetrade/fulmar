@@ -1,0 +1,18 @@
+d1	:method	GET
+d7	:scheme	https
+508cf1e3c2e5f23a6ba0ab90f4ff	:authority	www.example.com
+519861051d849ffced0207521631ffdce94d7f083db610b04f5f	:path	/search?q=sans-io+http&source=hp
+2f004148b1275ad1ffa3fe6f4f61e935b4ff3f7de0fe42c87f9fa53f9d274c50a976c1d527f3f7de0fe44d7f3f	sec-ch-ua	"Chromium";v="131", "Not_A Brand";v="24"
+2f044148b1275ad1ad49e33505023f30	sec-ch-ua-mobile	?0
+2f064148b1275ad1ad5d034ca7b29f07226d61634f5322	sec-ch-ua-platform	"macOS"
+ff1f	upgrade-insecure-requests	1
+5f50d9d07f66a281b0dae053fad0321aa49d13fda992a49685340c8a6adca7e28104416e277fb521aeba0bc8b1e632586d975765c53facd8f7e8cff4a506ea5531149d4ffda97a7b0f49580b215c0b817029b8728ec330db2eaecb9f	user-agent	Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
+5f0ec8497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177fe8d48e62b03ee697e8d48e62b1e0b1d7f46a4731581d754df5f2c7cfdf6800bbd	accept	text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8
+2f034148b4a549275906497f8840e92ac7b0d31aaf	sec-fetch-site	same-origin
+2f034148b4a549275a93c85f86a87dcd30d25f	sec-fetch-mode	navigate
+2f034148b4a549275a42a13f8690e4b692d49f	sec-fetch-dest	document
+5d929d29ad171863c78f0b97c8e9ae82ae43d2c7	referer	https://www.example.com/
+5f10929bd9abfa5242cb40d25fa523b3e94f684c9f	accept-encoding	gzip, deflate, br, zstd
+5f398b2d4b70ddf45abefb4005df	accept-language	en-US,en;q=0.9
+55b58a61c18a10ae15c2fb8010596990ae175965e0899087ed44150831ea88d240f75ec2cb23ece7a7f7c803afc3bb52df3eed5da9cc64	cookie	_ga=GA1.1.1960213431.1733812311; session_id=8kq2Jd93LmZx01Pw7Rt5Yv4Bn6Hc
+2eaec31ec327d785b6007d286f	priority	u=0, i

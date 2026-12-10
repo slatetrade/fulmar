@@ -1,0 +1,16 @@
+form-data; name="username"
+form-data; name="email"
+form-data; name="avatar"; filename="me.png"
+form-data; name="document"; filename="Q3 report \"final\".pdf"
+form-data; name="notes"; filename="line%0D%0Abreak.txt"
+form-data; name="quote%22d"; filename="a%22b%22c.csv"
+form-data; name*=utf-8''%E2%82%AC%20rates
+form-data; name="upload"; filename="C:\\Users\\al\\Desktop\\scan 001.jpg"
+form-data; name=file; filename=test.txt; filename*=utf-8''test.txt
+form-data; name="tags[]"
+form-data; name="profile[address][street]"
+form-data; name="caption"; filename="\"quoted\" & spaced.txt"
+form-data; name="json"; filename="data.json"
+form-data; name=token_name
+form-data; name="empty"; filename=""
+form-data; name="archive"; filename="backup-2026-12-10.tar.gz"

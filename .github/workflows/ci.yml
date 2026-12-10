@@ -152,6 +152,14 @@ jobs:
       - run: cargo clippy -p h2-proto --no-default-features --features no-atomic -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features --features alloc -- -D warnings
+      # The `perf` member's two bench targets, which the workspace line at the
+      # top of this job does not build: `--tests --examples` selects no bench
+      # target, and no other job here builds one. They are the instrument of
+      # `.github/workflows/perf.yml`, which builds them without `-Dwarnings` for
+      # a reason its header gives, so this is where the instrument meets the
+      # lint wall, and where a library change that breaks it reds on the pull
+      # request that makes it rather than on every pull request after it.
+      - run: cargo clippy -p perf --benches -- -D warnings
 
   doc:
     runs-on: ubuntu-latest

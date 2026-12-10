@@ -1,0 +1,12 @@
+d9	:status	200
+f4	content-type	text/html; charset=utf-8
+548469e1059f	content-length	48213
+5696e4593e940814be52282009c500f5c08ae32153168dff	date	Wed, 10 Dec 2026 08:12:31 GMT
+5f159aaec3771a4bf4a523f2b0e62c00fa529b5095ac2f71d0690692ff	cache-control	private, max-age=0, must-revalidate
+57a0fe59646e3524adb61684dca4236d95a91a10c2d3cebedc8fca26e579f91afe7f	etag	"33a64df551425fcc55e4d42a148795d9f25f89d4"
+5a96df697e9403ea5f29141004e2820dc033702153168dff	last-modified	Tue, 09 Dec 2026 21:03:11 GMT
+fb	vary	accept-encoding
+ea	content-encoding	br
+fa	strict-transport-security	max-age=31536000; includesubdomains; preload
+fd	x-content-type-options	nosniff
+5f4d8896da291d8b565b25	server	fulmar-perf
