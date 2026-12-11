@@ -1,0 +1,21 @@
+[package]
+name = "fulmar-jsonrpc"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "JSON-RPC 2.0 for fulmar's async drivers, built on jsonrpc-proto."
+repository.workspace = true
+readme = "README.md"
+keywords = ["json-rpc", "jsonrpc", "websocket", "async", "client"]
+categories = ["network-programming", "asynchronous"]
+
+[dependencies]
+jsonrpc-proto = { workspace = true, features = ["std"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

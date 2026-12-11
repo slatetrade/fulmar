@@ -1,0 +1,34 @@
+#![doc = include_str!("../README.md")]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![deny(unsafe_code)]
+#![deny(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(docsrs, allow(unused_attributes))]
+#![cfg_attr(
+  not(test),
+  deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::integer_division,
+    clippy::arithmetic_side_effects,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::string_slice
+  )
+)]
+
+/// The `serde` this crate is built against. Params and outputs implement its
+/// traits, and re-exporting it keeps a caller on the same version.
+pub use serde;
+
+mod error_code;
+mod id;
+mod method;
+
+pub use error_code::{ErrorCode, ErrorCodeKind};
+pub use id::IdAllocator;
+pub use method::RpcMethod;
