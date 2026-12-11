@@ -5102,8 +5102,8 @@ async fn cancelling_next_during_close_echo_refuses_send_without_bypassing_deadli
     res.unwrap();
 
     {
-      let mut fut = std::pin::pin!(client.next());
-      poll_until_stalled_close(&mut fut, &probe).await;
+      let fut = std::pin::pin!(client.next());
+      poll_until_stalled_close(fut, &probe).await;
     }
     assert!(
       probe
@@ -5235,8 +5235,8 @@ async fn cancelling_next_during_close_echo_refuses_send_without_bypassing_deadli
     );
 
     {
-      let mut fut = std::pin::pin!(client.next());
-      poll_until_stalled_close(&mut fut, &probe).await;
+      let fut = std::pin::pin!(client.next());
+      poll_until_stalled_close(fut, &probe).await;
     }
     assert!(probe.borrow().close_owed.is_some());
     assert!(
@@ -5299,13 +5299,13 @@ async fn poll_until_stalled_close<Ro: role::Role, S>(
   >,
   probe: &Rc<RefCell<Inner<Ro, S>>>,
 ) {
-  use std::{future::Future as _, task::Poll, time::Duration};
+  use std::{task::Poll, time::Duration};
 
   let mut stalled = false;
   for _ in 0..64 {
     let mut pending = false;
     futures_util::future::poll_fn(|cx| {
-      pending = matches!(fut.as_mut().poll(cx), Poll::Pending);
+      pending = matches!(std::future::Future::poll(fut.as_mut(), cx), Poll::Pending);
       Poll::Ready(())
     })
     .await;
@@ -5442,8 +5442,8 @@ async fn split_send_gate_matches_protocol_state_regardless_of_close_batch_locati
           }
           CloseBatch::Restored => {
             {
-              let mut stalled_fut = std::pin::pin!(rh.next());
-              poll_until_stalled_close(stalled_fut.as_mut(), &probe).await;
+              let stalled_fut = std::pin::pin!(rh.next());
+              poll_until_stalled_close(stalled_fut, &probe).await;
             }
             assert!(
               probe
