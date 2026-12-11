@@ -506,8 +506,8 @@ pub const DEFAULT_DIR: &str = ".rfc-cache";
 /// is RFC 4647 §2.1's `language-range   = (1*8ALPHA *("-" 1*8alphanum)) / "*"`
 /// and is gradeable only against RFC 4647.
 const FETCHED: &[u32] = &[
-  822, 2045, 2046, 2183, 3986, 4647, 5322, 6454, 6455, 7578, 7692, 8187, 8441, 9110, 9111, 9112,
-  9113, 9114, 9220,
+  822, 2045, 2046, 2183, 3986, 4647, 5322, 6454, 6455, 7578, 7692, 8187, 8259, 8441, 9110, 9111,
+  9112, 9113, 9114, 9220,
 ];
 
 /// The untriaged backlog, per file, as it stands — and the whole of what makes

@@ -23,6 +23,7 @@ fulmar-h1 = { version = "0.0.0", path = "fulmar-h1", default-features = false }
 fulmar-h2 = { version = "0.0.0", path = "fulmar-h2", default-features = false }
 fulmar-h3 = { version = "0.0.0", path = "fulmar-h3", default-features = false }
 serde = { version = "1", default-features = false }
+serde_json = { version = "1", default-features = false }
 agnostic-net = { version = "0.4", default-features = false }
 agnostic-lite = { version = "0.7", default-features = false }
 futures-rustls = { version = "0.26", default-features = false, features = ["tls12"] }

@@ -12,11 +12,17 @@ categories = ["network-programming", "no-std", "encoding"]
 
 [features]
 default = ["std"]
-std = ["serde/std"]
-alloc = ["serde/alloc"]
+std = ["dep:serde_json", "serde_json?/std", "serde/std", "thiserror/std"]
+alloc = ["dep:serde_json", "serde_json?/alloc", "serde/alloc"]
 
 [dependencies]
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
 
 [package.metadata.docs.rs]
 all-features = true
