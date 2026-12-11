@@ -13,6 +13,7 @@ fuzz_target!(|data: &[u8]| {
       frame::FrameKind::Data => FrameType::Data,
       frame::FrameKind::Headers => FrameType::Headers,
       frame::FrameKind::Settings => FrameType::Settings,
+      frame::FrameKind::GoAway => FrameType::GoAway,
       // Every other kind has no canonical `FrameType` we emit; skip re-encoding.
       _ => return,
     };

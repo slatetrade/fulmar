@@ -64,11 +64,13 @@ pub enum H3Error {
   /// `H3_FRAME_ERROR` (0x0106).
   #[error("H3_FRAME_ERROR")]
   FrameError,
-  /// `H3_REQUEST_INCOMPLETE` (0x010d): the request stream terminated before the
-  /// mandatory CONNECT HEADERS were received. A peer that FINs the request stream
-  /// before sending the CONNECT request / response field section has sent an
-  /// incomplete request (RFC 9114 §8.1), so the connection is closed rather than
-  /// left waiting for HEADERS that will never arrive.
+  /// `H3_REQUEST_INCOMPLETE` (0x010d): a client's request stream terminated before a
+  /// complete request arrived (RFC 9114 §8.1), for instance with a FIN before its
+  /// request field section. The connection reports it only on a server: a client whose
+  /// server ends the stream before a final response reports
+  /// [`MessageError`](Self::MessageError) instead.
+  /// On a CONNECT tunnel the connection is closed rather than left waiting for HEADERS
+  /// that will never arrive; on a `General` connection only that stream is reset.
   #[error("H3_REQUEST_INCOMPLETE")]
   RequestIncomplete,
   /// `H3_MESSAGE_ERROR` (0x010e): a request or response message was malformed
@@ -94,17 +96,25 @@ pub enum H3Error {
   /// `H3_ID_ERROR` (0x0108): the peer used a stream id or push id it was not
   /// permitted to. We never enable server push (we never send `MAX_PUSH_ID`, so
   /// the max push id stays 0), so receiving a push unidirectional stream
-  /// (type 0x01) is this error.
+  /// (type 0x01) is this error. So is a GOAWAY whose identifier is larger than
+  /// the peer's previous one, or one from a server that is not a client-initiated
+  /// bidirectional stream ID (RFC 9114 §5.2 / §7.2.6).
   #[error("H3_ID_ERROR")]
   IdError,
   /// `H3_REQUEST_REJECTED` (0x010b): the request was rejected without being
-  /// processed. Used as a capacity backstop — a stream the driver presents
-  /// beyond the core's `StreamStore` capacity is reset with this code
-  /// (RFC 9114 §8.1) without failing the connection, since HTTP/3 has no
-  /// `SETTINGS_MAX_CONCURRENT_STREAMS` and the real bound is QUIC's
-  /// `MAX_STREAMS`.
+  /// processed. Used by a server as a capacity backstop or after GOAWAY — a
+  /// stream the driver presents beyond the server's `StreamStore` capacity or
+  /// cutoff is reset with this code (RFC 9114 §4.1.1 / §8.1) without failing
+  /// the connection, since HTTP/3 has no `SETTINGS_MAX_CONCURRENT_STREAMS` and
+  /// the real bound is QUIC's `MAX_STREAMS`.
   #[error("H3_REQUEST_REJECTED")]
   RequestRejected,
+  /// `H3_REQUEST_CANCELLED` (0x010c): the request or its response is no longer
+  /// needed (RFC 9114 §8.1). Used when a client cancels an outbound request
+  /// stream, including when the client's local `StreamStore` is at capacity
+  /// (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for servers).
+  #[error("H3_REQUEST_CANCELLED")]
+  RequestCancelled,
   /// `H3_EXCESSIVE_LOAD` (0x0107): the peer placed an implausibly large load on a
   /// bounded resource. Two cases: it opened more inbound unidirectional streams
   /// than the bounded tracking table holds (returned instead of silently dropping
@@ -138,6 +148,7 @@ impl H3Error {
       Self::FrameError => 0x0106,
       Self::RequestIncomplete => 0x010d,
       Self::RequestRejected => 0x010b,
+      Self::RequestCancelled => 0x010c,
       Self::MessageError => 0x010e,
       Self::SettingsError => 0x0109,
       Self::MissingSettings => 0x010a,
@@ -179,6 +190,12 @@ pub enum Error {
   /// the limit, so the request/response must not be sent.
   #[error("header field section exceeds the peer's advertised MAX_FIELD_SECTION_SIZE")]
   FieldSectionTooLarge,
+  /// The connection is shutting down gracefully: the peer sent a GOAWAY, so no new
+  /// request may be opened on it (RFC 9114 §5.2), or this endpoint sent its own with
+  /// `Connection::goaway`. Requests already open continue; open the new one on a new
+  /// connection. Not terminal, and not retriable on this connection.
+  #[error("connection is going away (GOAWAY); open new requests on a new connection")]
+  GoingAway,
   /// A connection-level HTTP/3 protocol violation (terminal).
   #[error(transparent)]
   Protocol(#[from] H3Error),
@@ -206,6 +223,7 @@ mod tests {
     assert_eq!(H3Error::FrameUnexpected.code(), 0x0105);
     assert_eq!(H3Error::RequestIncomplete.code(), 0x010d);
     assert_eq!(H3Error::RequestRejected.code(), 0x010b);
+    assert_eq!(H3Error::RequestCancelled.code(), 0x010c);
     assert_eq!(H3Error::MessageError.code(), 0x010e);
     assert_eq!(H3Error::StreamCreation.code(), 0x0103);
     assert_eq!(H3Error::ClosedCriticalStream.code(), 0x0104);
@@ -255,5 +273,14 @@ mod tests {
   fn request_rejected_code_and_display() {
     assert_eq!(H3Error::RequestRejected.code(), 0x010b);
     assert_eq!(H3Error::RequestRejected.to_string(), "H3_REQUEST_REJECTED");
+  }
+
+  #[test]
+  fn request_cancelled_code_and_display() {
+    assert_eq!(H3Error::RequestCancelled.code(), 0x010c);
+    assert_eq!(
+      H3Error::RequestCancelled.to_string(),
+      "H3_REQUEST_CANCELLED"
+    );
   }
 }

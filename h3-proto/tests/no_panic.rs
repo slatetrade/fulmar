@@ -11,9 +11,10 @@
 //! their code. If a shim contains a reachable panic, the link fails with a
 //! `no-panic` error naming the symbol.
 //!
-//! Coverage: `varint::decode` and `frame::decode_header` are each link-checked
-//! via `#[no_panic]` shims — they are `#[inline]`, so they inline into the
-//! shim where `no-panic` can see the whole body across the crate boundary.
+//! Coverage: `varint::decode`, `frame::decode_header` and the GOAWAY payload
+//! decoder are each link-checked via `#[no_panic]` shims — they are `#[inline]`,
+//! so they inline into the shim where `no-panic` can see the whole body across
+//! the crate boundary.
 //! `qpack::decode_field_section_into` is exercised as a **smoke test only**
 //! (NOT link-checked): its call tree (field-line parser → Huffman decoder →
 //! scratch materializer) is too deep to inline into a single shim across the
@@ -132,7 +133,7 @@ macro_rules! no_panic_shim {
 use core::hint::black_box;
 
 use h3_proto::__no_panic_internals::{
-  frame_decode_header, qpack_decode_field_section_into, varint_decode,
+  frame_decode_header, goaway_decode, qpack_decode_field_section_into, varint_decode,
 };
 
 // ── varint decode ─────────────────────────────────────────────────────────────
@@ -218,6 +219,37 @@ fn frame_decode_is_panic_free() {
   )));
   // Empty.
   assert!(!shim_frame_decode(black_box([].as_slice())));
+}
+
+// ── GOAWAY payload decode ─────────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over the GOAWAY payload decoder — the one varint a peer's control
+  /// stream GOAWAY carries, which must fill the payload exactly.
+  fn shim_goaway_decode(payload: &[u8]) -> bool {
+    goaway_decode(payload).is_ok()
+  }
+}
+
+#[test]
+fn goaway_decode_is_panic_free() {
+  // One varint that is the whole payload, at each of the four widths — the last
+  // the widest stream ID a server can send (2^62-4).
+  assert!(shim_goaway_decode(black_box([0x08].as_slice())));
+  assert!(shim_goaway_decode(black_box([0x40, 0x40].as_slice())));
+  assert!(shim_goaway_decode(black_box(
+    [0x80, 0x00, 0x40, 0x00].as_slice()
+  )));
+  assert!(shim_goaway_decode(black_box(
+    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfc].as_slice()
+  )));
+  // Empty, truncated, or with a byte after the varint — Err, never panic.
+  assert!(!shim_goaway_decode(black_box([].as_slice())));
+  assert!(!shim_goaway_decode(black_box([0x40].as_slice())));
+  assert!(!shim_goaway_decode(black_box([0x08, 0x00].as_slice())));
+  assert!(!shim_goaway_decode(black_box(
+    [0x80, 0x00, 0x00, 0x00, 0x00].as_slice()
+  )));
 }
 
 // ── QPACK decode ─────────────────────────────────────────────────────────────
@@ -350,6 +382,116 @@ fn connection_handle_step_runs_clean() {
     black_box(&mut conn),
     black_box([0xff, 0xfe, 0x00].as_slice()),
     black_box(&mut scratch[..])
+  ));
+}
+
+// ── connection control stream: the peer's GOAWAY (client role) ─────────────────
+
+/// One control-stream receive step on the peer's control stream (id 3):
+/// `handle_stream` → drain frames → drain transmits → drain events.
+///
+/// NOTE — NOT wrapped in `#[no_panic]`, for the reason `handle_step` gives: the
+/// call tree is the whole receive FSM. This smoke still *runs* the GOAWAY parse,
+/// its identifier checks and the coalesced event in release, with its arguments
+/// through `black_box` at the call sites below.
+fn control_step(
+  conn: &mut StaticConnection<h3_proto::Client>,
+  bytes: &[u8],
+  scratch: &mut [u8],
+) -> bool {
+  use h3_proto::event::StreamId;
+  if let Ok(mut frames) = conn.handle_stream(StreamId::new(3), bytes, scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+  while conn.poll_transmit().is_some() {}
+  while conn.poll_event().is_some() {}
+  true
+}
+
+#[test]
+fn connection_goaway_step_runs_clean() {
+  use h3_proto::Connection;
+  let mut conn = Connection::<h3_proto::Client>::new();
+  let mut scratch = [0u8; 256];
+
+  // The peer's control stream: its type byte, then an empty SETTINGS frame.
+  assert!(control_step(
+    black_box(&mut conn),
+    black_box([0x00, 0x04, 0x00].as_slice()),
+    black_box(&mut scratch[..])
+  ));
+  // GOAWAY(8).
+  assert!(control_step(
+    black_box(&mut conn),
+    black_box([0x07, 0x01, 0x08].as_slice()),
+    black_box(&mut scratch[..])
+  ));
+  // GOAWAY(4) as a 2-byte varint, split across two reads.
+  assert!(control_step(
+    black_box(&mut conn),
+    black_box([0x07, 0x02, 0x40].as_slice()),
+    black_box(&mut scratch[..])
+  ));
+  assert!(control_step(
+    black_box(&mut conn),
+    black_box([0x04].as_slice()),
+    black_box(&mut scratch[..])
+  ));
+  // GOAWAY(60), larger than the last: H3_ID_ERROR, and the connection fails.
+  assert!(control_step(
+    black_box(&mut conn),
+    black_box([0x07, 0x01, 0x3c].as_slice()),
+    black_box(&mut scratch[..])
+  ));
+  // Inert once failed.
+  assert!(control_step(
+    black_box(&mut conn),
+    black_box([0x07, 0x01, 0x00].as_slice()),
+    black_box(&mut scratch[..])
+  ));
+}
+
+// ── connection control stream: our own GOAWAY (server role) ────────────────────
+
+/// Registers request stream `request`, sends (or repeats) our GOAWAY, then drains
+/// transmits and events. The same NOTE as `handle_step`: a smoke, not a link
+/// proof, run in release with its arguments through `black_box` below.
+fn goaway_send_step(conn: &mut StaticConnection<h3_proto::Server>, request: u64) -> bool {
+  use h3_proto::event::{StreamId, StreamRole};
+  conn.provide_stream(StreamRole::Request, StreamId::new(request));
+  let sent = conn.goaway().is_ok();
+  while conn.poll_transmit().is_some() {}
+  while conn.poll_event().is_some() {}
+  sent
+}
+
+#[test]
+fn connection_goaway_send_runs_clean() {
+  use h3_proto::{
+    Connection,
+    event::{StreamId, StreamRole},
+  };
+  let mut conn = Connection::<h3_proto::Server>::new();
+  assert!(black_box(conn.start()).is_ok());
+  conn.provide_stream(
+    black_box(StreamRole::ControlOut),
+    black_box(StreamId::new(3)),
+  );
+  // GOAWAY above request 0; then request 8 arrives at or above it and is rejected
+  // (RESET_STREAM then STOP_SENDING), and the repeated GOAWAY sends nothing new.
+  assert!(goaway_send_step(black_box(&mut conn), black_box(0)));
+  assert!(goaway_send_step(black_box(&mut conn), black_box(8)));
+  // A request id past the QUIC range — the largest `u64` that is a client-initiated
+  // bidirectional ID — leaves no ID to carry: no GOAWAY, no overflow.
+  let mut far = Connection::<h3_proto::Server>::new();
+  assert!(black_box(far.start()).is_ok());
+  far.provide_stream(
+    black_box(StreamRole::ControlOut),
+    black_box(StreamId::new(3)),
+  );
+  assert!(goaway_send_step(
+    black_box(&mut far),
+    black_box(u64::MAX - 3)
   ));
 }
 

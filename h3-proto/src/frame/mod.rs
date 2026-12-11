@@ -1,11 +1,12 @@
 //! HTTP/3 frame layer (RFC 9114 §7.1): `[type][length][payload]`, where type
 //! and length are QUIC varints. This module owns the *header* (type+length);
-//! payloads are handled by the stream FSM (HEADERS via QPACK, DATA streamed).
+//! payloads are handled by the stream FSM (HEADERS via QPACK, DATA streamed),
+//! except the GOAWAY payload, a single varint, whose codec lives here too.
 
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 
 use crate::{
-  error::TruncatedDetail,
+  error::{H3Error, TruncatedDetail},
   varint::{self, VarintError},
 };
 
@@ -23,6 +24,8 @@ pub enum FrameType {
   Headers,
   /// `SETTINGS` (0x04) — connection settings (control stream only).
   Settings,
+  /// `GOAWAY` (0x07) — the start of a graceful shutdown (control stream only).
+  GoAway,
 }
 
 impl FrameType {
@@ -33,6 +36,7 @@ impl FrameType {
       Self::Data => 0x00,
       Self::Headers => 0x01,
       Self::Settings => 0x04,
+      Self::GoAway => 0x07,
     }
   }
 
@@ -43,6 +47,7 @@ impl FrameType {
       Self::Data => "DATA",
       Self::Headers => "HEADERS",
       Self::Settings => "SETTINGS",
+      Self::GoAway => "GOAWAY",
     }
   }
 }
@@ -52,7 +57,7 @@ impl FrameType {
 /// Distinguishes every frame type whose placement RFC 9114 §7.2 constrains, so
 /// the request- and control-stream parsers can apply the per-stream policy:
 /// known-but-misplaced and HTTP/2-reserved types are
-/// [`H3Error::FrameUnexpected`](crate::error::H3Error::FrameUnexpected), while
+/// [`H3Error::FrameUnexpected`], while
 /// [`Unknown`](Self::Unknown) (GREASE / unknown extensions) is ignored.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, derive_more::Display)]
 #[display("{}", self.as_str())]
@@ -74,7 +79,7 @@ pub enum FrameKind {
   MaxPushId,
   /// An HTTP/2-reserved frame type (0x02, 0x06, 0x08, 0x09) — forbidden on an
   /// HTTP/3 connection (RFC 9114 §7.2.8): always
-  /// [`H3Error::FrameUnexpected`](crate::error::H3Error::FrameUnexpected).
+  /// [`H3Error::FrameUnexpected`].
   Reserved,
   /// Any other type — GREASE or an unknown extension; ignore the payload
   /// (RFC 9114 §9).
@@ -175,6 +180,47 @@ pub fn decode_header(input: &[u8]) -> Result<(usize, FrameHeader), FrameError> {
   };
   // n0 and n1 are each ≤ 8 (max varint wire size); their sum cannot overflow usize.
   Ok((n0.saturating_add(n1), FrameHeader { kind, length }))
+}
+
+/// The widest a GOAWAY payload can be: one QUIC varint, at most 8 bytes.
+pub(crate) const GOAWAY_PAYLOAD_CAP: usize = 8;
+
+/// Decodes a GOAWAY frame's payload (RFC 9114 §7.2.6) into the stream ID or push ID
+/// it carries.
+///
+/// The payload is exactly one varint, so its length must equal that varint's encoded
+/// width: an empty payload, a truncated varint, or bytes after it are all
+/// [`H3Error::FrameError`] (RFC 9114 §7.1). Whether the identifier is valid for the
+/// sender's role is the receiver's check, not this one's.
+#[inline]
+pub(crate) fn decode_goaway(payload: &[u8]) -> Result<u64, H3Error> {
+  match varint::decode(payload) {
+    Ok((width, id)) if width == payload.len() => Ok(id),
+    _ => Err(H3Error::FrameError),
+  }
+}
+
+/// Encodes a GOAWAY frame (RFC 9114 §7.2.6) carrying `id` into `out` — the header,
+/// then `id` as the payload's one varint — returning the bytes written: at most 10, a
+/// 1-byte type and length and an 8-byte varint. An `id` past the varint range is
+/// [`VarintError::TooLarge`]; an `out` too short is [`VarintError::Buffer`].
+#[inline]
+pub(crate) fn encode_goaway(id: u64, out: &mut [u8]) -> Result<usize, FrameError> {
+  let width = varint::len_of(id);
+  let length = u64::try_from(width).map_err(|_| VarintError::TooLarge)?;
+  let at = encode_header(FrameType::GoAway, length, out)?;
+  let out_len = out.len();
+  // `encode_header` wrote `at` bytes into `out`, so this slice is always `Some`; the
+  // fallback reports the whole frame's size rather than panicking.
+  let rest = out.get_mut(at..).ok_or_else(|| {
+    VarintError::Buffer(crate::error::BufferTooSmallDetail::new(
+      at.saturating_add(width),
+      out_len,
+    ))
+  })?;
+  let n = varint::encode(id, rest)?;
+  // `at` and `n` are each at most 16 and 8; their sum cannot overflow usize.
+  Ok(at.saturating_add(n))
 }
 
 // Map a varint Truncated through as a frame Truncated (so the FSM sees "need more").

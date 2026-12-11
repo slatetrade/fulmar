@@ -268,6 +268,37 @@ pub(crate) enum Advanced {
   Data { start: usize, end: usize },
 }
 
+/// Outcome error from [`Items::advance`], separating local resource limits and
+/// role-dependent `PUSH_PROMISE` placement from wire-framing / protocol violations so
+/// the connection layer can keep local buffer exhaustion stream-scoped in `General`
+/// mode (RFC 9114 §4.2.2) while treating malformed wire framing (RFC 9114 §7.1),
+/// misplaced frames (RFC 9114 §7.2), and peer QPACK decoding violations (RFC 9204
+/// §3.1 / §7.4) as connection-fatal.
+pub(crate) enum AdvanceError {
+  /// A wire-framing, placement, or peer QPACK decoding protocol error.
+  Protocol(H3Error),
+  /// A `PUSH_PROMISE` frame on a request stream (RFC 9114 §7.2.5: `H3_FRAME_UNEXPECTED`
+  /// on a server, `H3_ID_ERROR` on a client that never enabled server push).
+  PushPromise,
+  /// A valid HEADERS section exceeded this stream's local accumulator capacity.
+  HeaderBufferFull,
+  /// A valid HEADERS section exceeded a local QPACK decoder limit (caller Huffman
+  /// scratch capacity or local UTF-8 string representation; not a wire QPACK error).
+  LocalQpackLimit,
+}
+
+impl AdvanceError {
+  /// Projects onto [`H3Error`] for standalone [`Items::next`] callers.
+  const fn into_h3(self) -> H3Error {
+    match self {
+      Self::Protocol(e) => e,
+      Self::PushPromise => H3Error::IdError,
+      Self::HeaderBufferFull => H3Error::FrameError,
+      Self::LocalQpackLimit => H3Error::QpackDecompressionFailed,
+    }
+  }
+}
+
 #[cfg(any(feature = "std", feature = "alloc"))]
 impl Stream<'static> {
   /// A fresh read FSM expecting a HEADERS frame first.
@@ -295,6 +326,14 @@ impl<'buf, B> Stream<'buf, B> {
       hdr_acc,
       _storage: PhantomData,
     }
+  }
+
+  /// Recovers the persistent HEADERS accumulator storage when the stream entry is
+  /// removed, allowing borrowed-buffer connections to recycle their seeded buffer
+  /// across sequential request streams.
+  #[inline]
+  pub(crate) fn into_buffer(self) -> B {
+    self.hdr_acc
   }
 
   /// Feed inbound stream bytes. Returns a lending iterator over the items they
@@ -453,7 +492,7 @@ where
   // reports; the FSM logic lives once in `advance`.
   #[allow(clippy::should_implement_trait)]
   pub fn next(&mut self) -> Result<Option<StreamItem<'_>>, H3Error> {
-    match self.advance()? {
+    match self.advance().map_err(AdvanceError::into_h3)? {
       None => Ok(None),
       Some(Advanced::Headers { acc_end, kind }) => Ok(Some(StreamItem::Headers {
         kind,
@@ -510,7 +549,7 @@ where
   /// once it stops. A completed HEADERS section is fully validated here (the throwaway
   /// QPACK pass), so a malformed section surfaces as `Err` from `advance` regardless of
   /// how the caller re-decodes.
-  pub(crate) fn advance(&mut self) -> Result<Option<Advanced>, H3Error> {
+  pub(crate) fn advance(&mut self) -> Result<Option<Advanced>, AdvanceError> {
     // Destructure into disjoint field borrows so the borrow checker can see that
     // the input and scratch are separate from the FSM's own state, mirroring the
     // technique in `qpack/decode.rs`.
@@ -541,7 +580,9 @@ where
               return Ok(None); // need more bytes
             };
             *pos = pos.saturating_add(1);
-            let slot = hdr_buf.get_mut(*hdr_len).ok_or(H3Error::FrameError)?;
+            let slot = hdr_buf
+              .get_mut(*hdr_len)
+              .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
             *slot = b;
             *hdr_len = hdr_len.saturating_add(1);
             match frame::decode_header(hdr_buf.get(..*hdr_len).unwrap_or(&[])) {
@@ -550,12 +591,12 @@ where
                 if *hdr_len >= MAX_HEADER_LEN {
                   // Two 8-byte varints already buffered yet still truncated: the
                   // header is malformed (a varint claims more than 8 bytes).
-                  return Err(H3Error::FrameError);
+                  return Err(AdvanceError::Protocol(H3Error::FrameError));
                 }
                 continue;
               }
               // A malformed varint.
-              Err(_) => return Err(H3Error::FrameError),
+              Err(_) => return Err(AdvanceError::Protocol(H3Error::FrameError)),
               Ok((_, hdr)) => {
                 *hdr_len = 0;
                 match (&*phase, hdr.kind()) {
@@ -616,7 +657,7 @@ where
                   // trailers: both are frame-placement violations.
                   (Phase::Headers, FrameKind::Data)
                   | (Phase::Trailers, FrameKind::Headers | FrameKind::Data) => {
-                    return Err(H3Error::FrameUnexpected);
+                    return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
                   }
                   // GREASE / unknown extension frames are ignored (RFC 9114 §9).
                   (_, FrameKind::Unknown) => {
@@ -624,12 +665,13 @@ where
                       remaining: hdr.length(),
                     };
                   }
-                  // PUSH_PROMISE carries a push id, but this crate never enables
-                  // server push (it never sends MAX_PUSH_ID, so the max push id
-                  // stays 0). A PUSH_PROMISE therefore references a push id the
-                  // peer was never granted: H3_ID_ERROR (RFC 9114 §7.2.5 / §8.1),
-                  // not a placement (FrameUnexpected) error.
-                  (_, FrameKind::PushPromise) => return Err(H3Error::IdError),
+                  // PUSH_PROMISE is role-dependent on a request stream (RFC 9114 §7.2.5):
+                  // a server treats it as H3_FRAME_UNEXPECTED; a client that never enabled
+                  // server push treats it as H3_ID_ERROR. Preserve it for the connection
+                  // layer to apply the receiving role.
+                  (_, FrameKind::PushPromise) => {
+                    return Err(AdvanceError::PushPromise);
+                  }
                   // Every remaining type is forbidden on the request stream
                   // (RFC 9114 §7.2 frame placement): SETTINGS / CANCEL_PUSH / GOAWAY
                   // / MAX_PUSH_ID (control-stream frames); and the HTTP/2-reserved
@@ -642,7 +684,7 @@ where
                     | FrameKind::MaxPushId
                     | FrameKind::Reserved,
                   ) => {
-                    return Err(H3Error::FrameUnexpected);
+                    return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
                   }
                 }
                 break; // proceed to process `cur`
@@ -657,14 +699,22 @@ where
         } => {
           let avail = input.len().saturating_sub(*pos);
           let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(avail);
-          let end = pos.checked_add(take).ok_or(H3Error::FrameError)?;
-          let src = input.get(*pos..end).ok_or(H3Error::FrameError)?;
-          let acc_end = acc.checked_add(take).ok_or(H3Error::FrameError)?;
+          let end = pos
+            .checked_add(take)
+            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
+          let src = input
+            .get(*pos..end)
+            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
+          let acc_end = acc
+            .checked_add(take)
+            .ok_or(AdvanceError::HeaderBufferFull)?;
           // Accumulate the field section into FSM-owned storage (not the caller's
           // scratch, which may be fresh each call). A field section larger than
-          // the configured accumulator is a graceful frame error, never a panic;
-          // `get_mut` rejects an out-of-range `acc_end` for us.
-          let dst = hdr_acc.get_mut(acc..acc_end).ok_or(H3Error::FrameError)?;
+          // the configured accumulator is surfaced as `HeaderBufferFull` (never a
+          // panic) so `Connection` keeps it stream-scoped in `General` mode.
+          let dst = hdr_acc
+            .get_mut(acc..acc_end)
+            .ok_or(AdvanceError::HeaderBufferFull)?;
           dst.copy_from_slice(src);
           *pos = end;
           let taken = u64::try_from(take).unwrap_or(u64::MAX);
@@ -687,10 +737,27 @@ where
             // itself (via `decode_buffered_headers` / the validator) only if it accepts
             // the placement.
             if !*headers_seen {
-              let fs = hdr_acc.get(..acc_end).ok_or(H3Error::FrameError)?;
-              let mut probe =
-                qpack::decode_field_section_into(fs, scratch).map_err(|e| e.to_h3())?;
-              while probe.next().map_err(|e| e.to_h3())?.is_some() {}
+              let fs = hdr_acc
+                .get(..acc_end)
+                .ok_or(AdvanceError::HeaderBufferFull)?;
+              let mut probe = qpack::decode_field_section_into(fs, scratch)
+                .map_err(|e| AdvanceError::Protocol(e.to_h3()))?;
+              let mut local_err = false;
+              loop {
+                match probe.next() {
+                  Ok(Some(_)) => {}
+                  Ok(None) => break,
+                  Err(
+                    crate::qpack::QpackError::Buffer(_) | crate::qpack::QpackError::InvalidString,
+                  ) => {
+                    local_err = true;
+                  }
+                  Err(other) => return Err(AdvanceError::Protocol(other.to_h3())),
+                }
+              }
+              if local_err {
+                return Err(AdvanceError::LocalQpackLimit);
+              }
             }
             // Validation passed (or was deferred): only now commit the phase transition
             // and report the completed section's length + placement. The bytes stay in
@@ -741,10 +808,14 @@ where
           }
           let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(avail);
           let start = *pos;
-          let end = pos.checked_add(take).ok_or(H3Error::FrameError)?;
+          let end = pos
+            .checked_add(take)
+            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
           // Bounds-check the chunk range now so the caller's `input.get(start..end)`
           // re-slice cannot fail.
-          let _ = input.get(start..end).ok_or(H3Error::FrameError)?;
+          let _ = input
+            .get(start..end)
+            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
           *pos = end;
           let taken = u64::try_from(take).unwrap_or(u64::MAX);
           let remaining = remaining.saturating_sub(taken);
@@ -758,7 +829,9 @@ where
         Cur::Skip { remaining } => {
           let avail = input.len().saturating_sub(*pos);
           let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(avail);
-          let end = pos.checked_add(take).ok_or(H3Error::FrameError)?;
+          let end = pos
+            .checked_add(take)
+            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
           *pos = end;
           let taken = u64::try_from(take).unwrap_or(u64::MAX);
           let remaining = remaining.saturating_sub(taken);

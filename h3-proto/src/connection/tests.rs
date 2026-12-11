@@ -34,9 +34,8 @@ fn connection_value_is_small_with_handle_backed_storage() {
   // buffers. On the heap tiers the transmit ring additionally holds one optional
   // refcounted DATA body (`DataBuf`) per slot so queued DATA is vectored
   // zero-copy; those are still small handles (a refcounted pointer each), but
-  // `TX_N` of them widen the inline ring past the original 1 KiB bound. The
-  // reset-id tombstone set (absorbing late bytes on a just-reset request id) is a
-  // small `Vec` handle on the heap tiers — a few inline words — hence the ceiling here.
+  // `TX_N` of them widen the inline ring past the original 1 KiB bound, hence the
+  // ceiling here.
   assert!(
     borrowed < 1320,
     "borrowed connection should only store buffer handles and state, got {borrowed}"
@@ -172,10 +171,23 @@ struct Captured {
 /// Pairs a client and server connection over a single shared stream-id space
 /// (the same [`StreamId`] identifies a stream on both ends), routing transmits
 /// between them and recording the observable outcomes.
+///
+/// Ids are QUIC stream IDs (RFC 9000 §2.1): a request stream is client-initiated
+/// bidirectional (`4k`), the client's unidirectional streams are `2 + 4k`, and the
+/// server's are `3 + 4k`.
 struct Harness<Mo: Mode = Tunnel> {
   client: StaticConnection<Client, Mo>,
   server: StaticConnection<Server, Mo>,
-  next_id: u64,
+  /// The next client-initiated unidirectional stream id (`2 + 4k`).
+  next_client_uni: u64,
+  /// The next server-initiated unidirectional stream id (`3 + 4k`).
+  next_server_uni: u64,
+  /// The next request stream id (client-initiated bidirectional, `4k`).
+  next_request: u64,
+  /// Request ids the client has registered, by opening them or by one provide.
+  client_requests: std::collections::BTreeSet<u64>,
+  /// Request ids the server has registered, each by one provide.
+  server_requests: std::collections::BTreeSet<u64>,
   client_established: bool,
   server_established: bool,
   server_saw_request: bool,
@@ -204,6 +216,10 @@ struct Harness<Mo: Mode = Tunnel> {
   collect_client_responses: bool,
   /// The id assigned to the bidirectional request stream, once opened.
   request_id: Option<StreamId>,
+  /// The identifier of the last `Event::GoAway` the client observed.
+  client_goaway: Option<u64>,
+  /// The identifier of the last `Event::GoAway` the server observed.
+  server_goaway: Option<u64>,
 }
 
 /// Which peer a captured transmit is being delivered to.
@@ -218,7 +234,11 @@ impl<Mo: Mode> Harness<Mo> {
     Self {
       client: Connection::new(),
       server: Connection::new(),
-      next_id: 0,
+      next_client_uni: 2,
+      next_server_uni: 3,
+      next_request: 0,
+      client_requests: std::collections::BTreeSet::new(),
+      server_requests: std::collections::BTreeSet::new(),
       client_established: false,
       server_established: false,
       server_saw_request: false,
@@ -233,13 +253,36 @@ impl<Mo: Mode> Harness<Mo> {
       client_responses: Vec::new(),
       collect_client_responses: false,
       request_id: None,
+      client_goaway: None,
+      server_goaway: None,
     }
   }
 
-  fn fresh_id(&mut self) -> StreamId {
-    let id = StreamId::new(self.next_id);
-    self.next_id = self.next_id.wrapping_add(1);
+  /// Mints the next unidirectional stream id that `side` initiates.
+  fn fresh_uni(&mut self, side: Side) -> StreamId {
+    let next = match side {
+      Side::Client => &mut self.next_client_uni,
+      Side::Server => &mut self.next_server_uni,
+    };
+    let id = StreamId::new(*next);
+    *next = next.wrapping_add(4);
     id
+  }
+
+  /// Mints the next request stream id.
+  fn fresh_request(&mut self) -> StreamId {
+    let id = StreamId::new(self.next_request);
+    self.next_request = self.next_request.wrapping_add(4);
+    id
+  }
+
+  /// Records that `side` has registered request stream `id`; returns whether this is
+  /// the first time.
+  fn note_request(&mut self, side: Side, id: StreamId) -> bool {
+    match side {
+      Side::Client => self.client_requests.insert(id.get()),
+      Side::Server => self.server_requests.insert(id.get()),
+    }
   }
 
   /// Drains every queued transmit from `from`, assigning ids to opened streams
@@ -283,27 +326,40 @@ impl<Mo: Mode> Harness<Mo> {
     };
     let id = match cap.kind {
       StreamKind::Existing(id) => {
-        // `Existing(id)` only ever targets a bidi request stream (HEADERS / DATA /
-        // FIN). The general `open_request` enqueues its request HEADERS on a
-        // driver-minted id without an `OpenRequest` round-trip, so the receiving
-        // peer learns of the new inbound bidi stream out of band — model that here
-        // by provisioning the stream on the `to` side (idempotent: a re-provide of
-        // an already-registered tunnel id is a no-op).
-        self.provide(to, StreamRole::Request, id);
+        // `Existing(id)` targets a bidi request stream (HEADERS / DATA / FIN) — except
+        // a GOAWAY, which goes on the sender's own control stream after its SETTINGS
+        // and is delivered as control bytes, registering nothing. The general
+        // `open_request` enqueues its request HEADERS on a driver-minted id without an
+        // `OpenRequest` round-trip, so the receiving peer learns of the new inbound
+        // bidi stream out of band. Model that as a driver does: the `to` side is
+        // provided the id once, on the first transmit that reaches it, and the side
+        // that sent on the id is never provided it.
+        let on_control = match from {
+          Side::Client => self.client.role_of(id) == Some(StreamRole::ControlOut),
+          Side::Server => self.server.role_of(id) == Some(StreamRole::ControlOut),
+        };
+        if !on_control {
+          self.note_request(from, id);
+          if self.note_request(to, id) {
+            self.provide(to, StreamRole::Request, id);
+          }
+        }
         id
       }
       StreamKind::OpenUni(role) => {
-        let id = self.fresh_id();
+        let id = self.fresh_uni(from);
         // The opener records its own outbound uni stream's id↔role.
         self.provide(from, role, id);
         id
       }
       StreamKind::OpenRequest => {
-        let id = self.fresh_id();
+        let id = self.fresh_request();
         // Both ends register the bidi request stream (the driver registers the
         // inbound request when the peer opens it).
         self.provide(from, StreamRole::Request, id);
         self.provide(to, StreamRole::Request, id);
+        self.note_request(from, id);
+        self.note_request(to, id);
         self.request_id = Some(id);
         id
       }
@@ -316,6 +372,12 @@ impl<Mo: Mode> Harness<Mo> {
           Side::Server => self.server.handle_stream_reset(id, code),
         }
         self.drain_events();
+        return;
+      }
+      StreamKind::StopSending { .. } => {
+        // A `STOP_SENDING` asks the peer to stop its sending half. This core takes no
+        // input for it — the peer's driver answers with a `RESET_STREAM` of its own —
+        // so there is nothing to deliver.
         return;
       }
     };
@@ -406,16 +468,20 @@ impl<Mo: Mode> Harness<Mo> {
     }
   }
 
-  /// Drains both sides' event queues, recording `Established`.
+  /// Drains both sides' event queues, recording `Established` and `GoAway`.
   fn drain_events(&mut self) {
     while let Some(ev) = self.client.poll_event() {
-      if ev.is_established() {
-        self.client_established = true;
+      match ev {
+        Event::Established => self.client_established = true,
+        Event::GoAway(id) => self.client_goaway = Some(id),
+        _ => {}
       }
     }
     while let Some(ev) = self.server.poll_event() {
-      if ev.is_established() {
-        self.server_established = true;
+      match ev {
+        Event::Established => self.server_established = true,
+        Event::GoAway(id) => self.server_goaway = Some(id),
+        _ => {}
       }
     }
   }
@@ -1101,7 +1167,7 @@ fn two_concurrent_request_streams_reset_is_isolated() {
 // not connection-fatal: `Frames::next` surfaces the `MessageError`, the connection is
 // NOT failed, a `RESET_STREAM` for that stream is enqueued, the stream's slot is freed,
 // and a concurrent general stream keeps working. This is the lazy-carrier
-// (`fail_or_reset` → `pending_reset` → `apply_pending_reset`) path, distinct from the
+// (`fail_or_reset` → `pending_resets` → `reconcile_pending_resets`) path, distinct from the
 // driver-requested `reset_stream` above. The client `open_request` stream is
 // unambiguously non-tunnel (vs `open_with`'s tunnel), so the scope is clear.
 #[test]
@@ -1189,10 +1255,10 @@ fn general_client_with_trailing(id: StreamId, trailing: &[u8]) -> (Harness<Gener
 }
 
 #[test]
-fn live_qpack_malformed_trailers_on_general_stream_resets_not_silent() {
-  // A QPACK-decode-malformed TRAILERS section on a general client stream surfaces as a
-  // RESET_STREAM (a real stream-scoped reset), NOT a silent `Err` that leaves the stream
-  // live. The connection survives.
+fn live_qpack_malformed_trailers_on_general_stream_fails_connection() {
+  // RFC 9204 §4.5.1 / §7.4: a peer QPACK decompression violation (here a non-zero
+  // Required Insert Count) is a connection error (QPACK_DECOMPRESSION_FAILED), not a
+  // silent `Err` or per-stream reset, even on a general stream.
   let id = StreamId::new(0);
   let (mut h, bytes) =
     general_client_with_trailing(id, &headers_frame_from_qpack(&MALFORMED_QPACK_PREFIX));
@@ -1223,29 +1289,21 @@ fn live_qpack_malformed_trailers_on_general_stream_resets_not_silent() {
     );
     drop(frames);
   }
-  // The error was a STREAM error: the connection is NOT failed, and the next API entry
-  // materializes a RESET_STREAM for `id` (not a silent no-op).
   assert!(
-    !h.client.is_failed(),
-    "a malformed trailers on a general stream is not connection-fatal"
+    h.client.is_failed(),
+    "peer QPACK decompression failure on trailers is connection-fatal"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "a RESET_STREAM(QpackDecompressionFailed) for the stream is enqueued, not silently dropped"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
-  assert!(h.client.stream_is_gone(id), "the reset stream is freed");
+  assert!(h.client.poll_transmit().is_none());
 }
 
 #[test]
-fn drop_qpack_malformed_trailers_on_general_stream_resets_like_next() {
+fn drop_qpack_malformed_trailers_on_general_stream_fails_like_next() {
   // The SAME malformed trailers, but the driver DROPS `Frames` without consuming the
-  // section, classifies identically to the live path — the stream resets, the connection
-  // survives.
+  // section, classifies identically to the live path — connection-fatal.
   let id = StreamId::new(0);
   let (mut h, bytes) =
     general_client_with_trailing(id, &headers_frame_from_qpack(&MALFORMED_QPACK_PREFIX));
@@ -1258,22 +1316,14 @@ fn drop_qpack_malformed_trailers_on_general_stream_resets_like_next() {
       .expect("builds iterator");
   }
   assert!(
-    !h.client.is_failed(),
-    "drop path: still not connection-fatal"
+    h.client.is_failed(),
+    "drop path: peer QPACK error is connection-fatal like next"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes on drop")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "drop path resets the stream identically to next"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
-  assert!(
-    h.client.stream_is_gone(id),
-    "drop path frees the reset stream"
-  );
+  assert!(h.client.poll_transmit().is_none());
 }
 
 #[test]
@@ -1429,9 +1479,9 @@ fn interim_then_malformed_interim(malformed_qpack: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn live_qpack_malformed_interim_on_general_stream_resets_not_silent() {
-  // A QPACK-malformed SECOND interim 1xx section on a general client stream resets the
-  // stream (not a silent `Err`); the connection survives.
+fn live_qpack_malformed_interim_on_general_stream_fails_connection() {
+  // RFC 9204 §3.1 / §7.4: a peer QPACK decompression violation on a second interim
+  // section is connection-fatal (QPACK_DECOMPRESSION_FAILED), not a silent `Err`.
   let id = StreamId::new(0);
   let mut h = general_client_after_open(id);
   let bytes = interim_then_malformed_interim(&MALFORMED_QPACK_FIRST_LINE);
@@ -1453,25 +1503,19 @@ fn live_qpack_malformed_interim_on_general_stream_resets_not_silent() {
     assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
   }
   assert!(
-    !h.client.is_failed(),
-    "a malformed interim on a general stream is not connection-fatal"
+    h.client.is_failed(),
+    "peer QPACK error on interim is connection-fatal"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "the malformed interim resets the stream"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
-  assert!(h.client.stream_is_gone(id), "the reset stream is freed");
+  assert!(h.client.poll_transmit().is_none());
 }
 
 #[test]
-fn drop_qpack_malformed_interim_on_general_stream_resets_like_next() {
-  // The SAME malformed interim DROPPED classifies identically — the stream resets, the
-  // connection survives.
+fn drop_qpack_malformed_interim_on_general_stream_fails_like_next() {
+  // The SAME malformed interim DROPPED classifies identically — connection-fatal.
   let id = StreamId::new(0);
   let mut h = general_client_after_open(id);
   let bytes = interim_then_malformed_interim(&MALFORMED_QPACK_FIRST_LINE);
@@ -1483,18 +1527,14 @@ fn drop_qpack_malformed_interim_on_general_stream_resets_like_next() {
       .expect("builds iterator");
   }
   assert!(
-    !h.client.is_failed(),
-    "drop path: still not connection-fatal"
+    h.client.is_failed(),
+    "drop path: peer QPACK error on interim is connection-fatal"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes on drop")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "drop path resets the stream like next"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
+  assert!(h.client.poll_transmit().is_none());
 }
 
 #[test]
@@ -1921,11 +1961,9 @@ fn client_malformed_second_leading_after_final_still_rejected_as_trailers() {
 }
 
 #[test]
-fn live_malformed_first_headers_on_general_stream_resets_not_silent() {
-  // FIRST section: completing the parity set — a malformed FIRST response section on a
-  // general client stream resets the stream on the live path. (The FSM eager-validates the
-  // FIRST section, so this is routed at `advance`; the test pins the per-stream scope and
-  // the next/drop parity below.)
+fn live_malformed_first_headers_on_general_stream_fails_connection() {
+  // RFC 9204 §3.1 / §7.4: a peer QPACK decompression error on the first response
+  // HEADERS section is connection-fatal on General as well as Tunnel.
   let id = StreamId::new(0);
   let mut h = general_client_after_open(id);
   let bytes = headers_frame_from_qpack(&MALFORMED_QPACK_FIRST_LINE);
@@ -1938,24 +1976,20 @@ fn live_malformed_first_headers_on_general_stream_resets_not_silent() {
     assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
   }
   assert!(
-    !h.client.is_failed(),
-    "a malformed first response on a general stream is not connection-fatal"
+    h.client.is_failed(),
+    "peer QPACK decompression failure is connection-fatal"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "the malformed first response resets the stream"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
+  assert!(h.client.poll_transmit().is_none());
 }
 
 #[test]
-fn drop_malformed_first_headers_on_general_stream_resets_like_next() {
-  // FIRST section: the SAME malformed first response DROPPED resets the stream identically
-  // to the live path (the connection survives).
+fn drop_malformed_first_headers_on_general_stream_fails_like_next() {
+  // FIRST section: the SAME malformed first response DROPPED fails the connection
+  // identically to the live path.
   let id = StreamId::new(0);
   let mut h = general_client_after_open(id);
   let bytes = headers_frame_from_qpack(&MALFORMED_QPACK_FIRST_LINE);
@@ -1967,18 +2001,14 @@ fn drop_malformed_first_headers_on_general_stream_resets_like_next() {
       .expect("builds iterator");
   }
   assert!(
-    !h.client.is_failed(),
-    "drop path: a malformed first response on a general stream is not fatal"
+    h.client.is_failed(),
+    "drop path: peer QPACK error is connection-fatal like next"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes on drop")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "drop path resets the stream like next"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
+  assert!(h.client.poll_transmit().is_none());
 }
 
 // ── after a malformed General-mode request records a deferred pending reset, a condemned
@@ -1988,17 +2018,18 @@ fn drop_malformed_first_headers_on_general_stream_resets_like_next() {
 //    send proceeds).
 
 /// Drives a `Mode::General` server to the point where request stream `id` has a malformed
-/// request CONDEMNED (a `pending_reset` recorded by the live `Frames::next`), WITHOUT yet
-/// running any `&mut self` entry that would materialize it. Returns the harness with the
-/// pending reset still latched, so a subsequent send guard is what must reject it.
+/// request CONDEMNED (its abort recorded in `pending_resets` by the live `Frames::next`),
+/// WITHOUT yet running any `&mut self` entry that would materialize it. Returns the
+/// harness with the pending reset still latched, so a subsequent send guard is what must
+/// reject it.
 fn general_server_with_condemned_request(id: StreamId) -> Harness<General> {
   let mut h = Harness::<General>::new();
   h.exchange_settings();
   h.server.provide_stream(StreamRole::Request, id);
   // A request HEADERS section that DECODES but is SEMANTICALLY malformed (no `:method`),
-  // so the server's `Frames::next` validates it, records a per-stream `pending_reset`, and
-  // returns the error — leaving the stream condemned but still present until the reset is
-  // materialized.
+  // so the server's `Frames::next` validates it, records the stream's abort in
+  // `pending_resets`, and returns the error — leaving the stream condemned but still
+  // present until the reset is materialized.
   let bad = request_headers_frame(&[("x", "y")][..]);
   let mut scratch = std::vec![0u8; 2048];
   {
@@ -2200,29 +2231,38 @@ fn reset_purges_queued_same_stream_data() {
     first.0
   );
   assert!(first.1, "a RESET_STREAM carries no bytes");
-  // No further transmits: the queued DATA was purged, not merely reordered behind the reset.
+  // Follow with STOP_SENDING while the peer's sending half is open (RFC 9114 §4.1.1),
+  // then no further transmits: the queued DATA was purged, not reordered behind the abort.
+  assert_eq!(
+    h.server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id,
+      code: H3Error::RequestRejected.code()
+    }),
+    "explicit General reset also stops the peer's open sending half"
+  );
   assert!(
     h.server.poll_transmit().is_none(),
-    "the purged same-stream DATA is gone (only the reset remained)"
+    "the purged same-stream DATA is gone (only the stream abort remained)"
   );
 }
 
 // A stream-scoped reset REMOVES the bidi request entry, but the driver may still deliver
-// buffered bytes on that id afterwards (QUIC streams are unordered). Without a tombstone a
-// store-absent id falls through to the inbound-uni classifier, where a DATA frame's `0x00`
-// type byte aliases the control stream type (`STREAM_TYPE_CONTROL == FrameType::Data ==
-// 0x00`): the payload would be reparsed as a uni/control stream and corrupt control state
-// / fail the whole connection — breaking the per-stream isolation the reset is supposed to
-// guarantee. The tombstone makes `handle_stream` ABSORB the bytes instead: no uni
-// classification, no control/QPACK mutation, no `ConnError`, the connection and every
-// other stream stay live.
+// buffered bytes on that id afterwards (QUIC streams are unordered). Were a store-absent
+// id to fall through to the inbound-uni classifier, a DATA frame's `0x00` type byte would
+// alias the control stream type (`STREAM_TYPE_CONTROL == FrameType::Data == 0x00`): the
+// payload would be reparsed as a uni/control stream and corrupt control state / fail the
+// whole connection — breaking the per-stream isolation the reset is supposed to guarantee.
+// The id's type (client-initiated bidirectional, RFC 9000 §2.1) makes `handle_stream`
+// ABSORB the bytes instead: no uni classification, no control/QPACK mutation, no
+// `ConnError`, the connection and every other stream stay live.
 #[test]
 fn general_reset_id_late_bytes_are_absorbed_not_uni_classified() {
   let mut h = Harness::<General>::new();
   // Two established general streams: A (reset below) and B (must survive A's reset).
   let id_a = h.establish_general_get(StreamId::new(0));
   let id_b = add_general_get(&mut h, StreamId::new(4));
-  // Reset A (driver-requested per-stream cancel): A's entry is freed, A is tombstoned.
+  // Reset A (driver-requested per-stream cancel): A's entry is freed.
   h.server.reset_stream(id_a, H3Error::RequestRejected.code());
   assert!(h.server.stream_is_gone(id_a), "the reset stream A is freed");
   // The driver now delivers late buffered DATA on A (already in flight when the reset
@@ -2272,8 +2312,7 @@ fn general_reset_id_late_bytes_are_absorbed_not_uni_classified() {
 
 // FIN half: a FIN arriving on a just-reset bidi request id is the driver reporting the
 // stream fully closed. It must be absorbed cleanly — no `PeerClosed` (the stream was reset,
-// not gracefully half-closed), no error, no re-classification — and it CLEARS the tombstone
-// so the set stays bounded to reset-but-not-yet-closed ids.
+// not gracefully half-closed), no error, no re-classification.
 #[test]
 fn general_reset_id_late_fin_is_absorbed_cleanly() {
   let mut h = Harness::<General>::new();
@@ -2304,19 +2343,16 @@ fn general_reset_id_late_fin_is_absorbed_cleanly() {
   );
 }
 
-// The reset tombstone is STRUCTURAL — a live tombstone is NEVER evicted under churn. A peer
-// can hold MANY reset-but-unclosed request ids at once, more than `RESET_CAP`. The set is
-// bounded by the actual concurrent-stream limit and never evicts a live tombstone, so even
-// the FIRST-reset id is STILL absorbed: late bytes on a still-tombstoned id never fall
-// through `handle_stream` as an unknown id and get parsed as a NEW inbound uni stream (a
-// DATA frame's `0x00` aliases the control type).
+// A peer can hold MANY reset-but-unclosed request ids at once, more than `RESET_CAP`.
+// Absorbing their late bytes needs no per-stream state — the id's type routes them — so
+// even the FIRST-reset id is STILL absorbed: late bytes on it are never parsed as a NEW
+// inbound uni stream (a DATA frame's `0x00` aliases the control type).
 #[test]
-fn many_reset_ids_first_tombstone_not_evicted_under_churn() {
+fn many_reset_ids_first_reset_id_still_absorbed_under_churn() {
   let mut h = Harness::<General>::new();
   h.exchange_settings();
   // Open and establish `RESET_CAP + 2` general streams (bidi client ids 0, 4, 8, …), then
-  // reset every one WITHOUT closing it — so all their tombstones must be live at once,
-  // exceeding `RESET_CAP`.
+  // reset every one WITHOUT closing it — more reset-but-unclosed ids than `RESET_CAP`.
   let count = super::queue::RESET_CAP + 2;
   let mut ids = Vec::new();
   for i in 0..count {
@@ -2334,15 +2370,14 @@ fn many_reset_ids_first_tombstone_not_evicted_under_churn() {
   // Reset all `count` streams (driver-requested per-stream cancel), none closed afterwards.
   // Drain the `RESET_STREAM` transmit after each so the dedicated reset CHANNEL (bounded at
   // `RESET_CAP`) stays within bound — the driver emits each abort promptly — while the
-  // TOMBSTONES accumulate (they clear only on close, which never happens here). So all
-  // `count > RESET_CAP` tombstones are live at once.
+  // reset-but-unclosed ids accumulate (no close ever arrives here).
   for &id in &ids {
     h.server.reset_stream(id, H3Error::RequestRejected.code());
     assert!(h.server.stream_is_gone(id), "each reset stream is freed");
     while h.server.poll_transmit().is_some() {}
   }
-  // Late buffered DATA arrives on the FIRST-reset id — the earliest tombstone. It must
-  // STILL be absorbed (not uni-classified).
+  // Late buffered DATA arrives on the FIRST-reset id. It must STILL be absorbed (not
+  // uni-classified).
   let first = ids[0];
   let late = data_frame(b"late-on-first");
   let mut scratch = std::vec![0u8; 2048];
@@ -2353,12 +2388,12 @@ fn many_reset_ids_first_tombstone_not_evicted_under_churn() {
       .expect("handle_stream builds an (empty) iterator for the first-reset id");
     assert!(
       matches!(frames.next(), Ok(None)),
-      "late bytes on the first-reset id yield no frame and no error (tombstone survived)"
+      "late bytes on the first-reset id yield no frame and no error"
     );
   }
   assert!(
     !h.server.is_failed(),
-    "the first tombstone was not evicted: late bytes absorbed, connection survives"
+    "late bytes on the first-reset id are absorbed: the connection survives"
   );
   assert!(
     !matches!(h.server.poll_event(), Some(Event::ConnError(_))),
@@ -2376,16 +2411,14 @@ fn many_reset_ids_first_tombstone_not_evicted_under_churn() {
   );
 }
 
-// A PEER-initiated reset records NO tombstone, so repeated peer resets do NOT grow the
-// tombstone set unbounded (heap tiers) / fail it closed (bare tier). A peer `RESET_STREAM`
-// terminates the peer's SENDING side — it is itself the close signal, with no guaranteed
-// later FIN/reset to clear a tombstone — so there is nothing late to absorb and a tombstone
-// would leak.
+// Many PEER-initiated resets, far more than the bounded reset channel holds, each free their
+// stream and never fail the connection: a peer `RESET_STREAM` terminates the peer's SENDING
+// side, and nothing about the stream outlives its freed entry.
 #[test]
-fn many_peer_resets_record_no_tombstones() {
+fn many_peer_resets_park_their_streams_and_never_fail() {
   let mut h = Harness::<General>::new();
-  // Open and establish many general streams, far more than the bounded reset/tombstone cap
-  // (`RESET_CAP` == `RESET_TOMBSTONE_CAP`), then PEER-reset every one without any local reset.
+  // Open and establish many general streams, far more than the bounded reset channel
+  // (`RESET_CAP`), then PEER-reset every one without any local reset.
   let count = super::queue::RESET_CAP + 8;
   let mut ids = Vec::new();
   for i in 0..count {
@@ -2397,60 +2430,26 @@ fn many_peer_resets_record_no_tombstones() {
     }
     ids.push(id);
   }
-  // No tombstones exist before any reset.
-  assert_eq!(
-    h.server.reset_tombstone_count(),
-    0,
-    "no tombstones before any reset"
-  );
-  // The PEER resets every stream (the inbound `handle_stream_reset` path). Each is freed,
-  // the connection stays live, and crucially NONE is tombstoned.
+  // The PEER resets every stream (the inbound `handle_stream_reset` path). Each is gone
+  // to the driver but parked, holding its slot until our RESET_STREAM for it is sent;
+  // the parked cancellations have their own bound (256), outside the reset channel, so
+  // the connection stays live.
   for &id in &ids {
     h.server
-      .handle_stream_reset(id, H3Error::RequestRejected.code());
+      .handle_stream_reset(id, H3Error::RequestCancelled.code());
     assert!(
       h.server.stream_is_gone(id),
-      "each peer-reset stream is freed"
+      "each peer-reset stream is parked until its RESET_STREAM is sent"
     );
   }
-  assert_eq!(
-    h.server.reset_tombstone_count(),
-    0,
-    "peer resets record NO tombstones — the set cannot grow unbounded / fail closed"
-  );
   // The connection survived all `count` peer resets (no `ExcessiveLoad` fail-closed).
   assert!(
     !h.server.is_failed(),
-    "many peer resets must not fail the connection (no tombstone leak / overflow)"
+    "many peer resets must not fail the connection"
   );
   assert!(
     !matches!(h.server.poll_event(), Some(Event::ConnError(_))),
     "no ConnError from peer-reset churn"
-  );
-}
-
-// A LOCAL reset still tombstones (the peer may have in-flight bytes), and the tombstone
-// clears on close — so the LOCAL path's bounded growth holds. Only the peer-reset path skips
-// the tombstone, not the local one.
-#[test]
-fn local_reset_still_tombstones_and_clears_on_close() {
-  let mut h = Harness::<General>::new();
-  let id = h.establish_general_get(StreamId::new(0));
-  assert_eq!(h.server.reset_tombstone_count(), 0, "no tombstone yet");
-  // A LOCAL reset DOES tombstone (late peer bytes must be absorbed, not uni-classified).
-  h.server.reset_stream(id, H3Error::RequestRejected.code());
-  assert_eq!(
-    h.server.reset_tombstone_count(),
-    1,
-    "a local reset tombstones the freed id (late bytes absorbed)"
-  );
-  // The driver reports the stream fully closed (FIN): the tombstone clears, set back to zero.
-  while h.server.poll_transmit().is_some() {}
-  h.server.handle_stream_fin(id);
-  assert_eq!(
-    h.server.reset_tombstone_count(),
-    0,
-    "the tombstone clears once the stream is reported fully closed"
   );
 }
 
@@ -3470,7 +3469,7 @@ fn close_before_request_stream_exists_still_emits_fin() {
   }
   assert!(!saw_early_fin, "no FIN before the request stream exists");
   // The driver opens the request stream and reports its id.
-  let req_id = StreamId::new(99);
+  let req_id = StreamId::new(100);
   c.provide_stream(StreamRole::Request, req_id);
   // Now the deferred FIN is retried on the next poll and emitted exactly once.
   let mut fin_count = 0usize;
@@ -3558,7 +3557,7 @@ fn filling_transmit_queue_returns_would_block() {
 #[test]
 fn grease_uni_stream_is_ignored() {
   let mut c: StaticConnection<Client> = Connection::new();
-  let id = StreamId::new(42);
+  let id = StreamId::new(43);
   let mut scratch = std::vec![0u8; 64];
   // 0x21 is a reserved/GREASE stream type (0x1f * N + 0x21); its bytes are
   // discarded with no frames and no error (RFC 9114 §6.2 / §9).
@@ -3578,31 +3577,39 @@ fn grease_uni_stream_is_ignored() {
 }
 
 #[test]
-fn handle_stream_fin_before_headers_is_request_incomplete() {
-  // The request FSM is fresh (a frame boundary, but BEFORE the mandatory CONNECT
-  // HEADERS were decoded). A FIN here is an incomplete request, not a clean
-  // half-close: it must enqueue ConnError(RequestIncomplete) and make the
-  // connection terminal (so a peer cannot FIN the request stream before the CONNECT
-  // exchange and leave the connection stuck handshaking).
-  let mut c: StaticConnection<Client> = Connection::new();
-  let id = StreamId::new(7);
+fn tunnel_client_fin_before_final_response_fails_with_message_error() {
+  // A CONNECT client sent its request, and the server FINs the stream before any
+  // response HEADERS: the response is incomplete, not a clean half-close. RFC 9114 §8.1
+  // defines H3_REQUEST_INCOMPLETE (0x010d) for a client's stream, so the client fails
+  // the connection with H3_MESSAGE_ERROR (0x010e), the code a General client resets the
+  // stream with. The connection turns terminal, so a peer cannot FIN the request stream
+  // before the CONNECT exchange and leave the connection stuck handshaking.
+  let id = StreamId::new(0);
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
   c.provide_stream(StreamRole::Request, id);
   c.handle_stream_fin(id);
+  let error = match c.poll_event() {
+    Some(Event::ConnError(error)) => error,
+    other => panic!("expected a connection error, got {other:?}"),
+  };
+  assert_eq!(error, H3Error::MessageError);
   assert_eq!(
-    c.poll_event(),
-    Some(Event::ConnError(H3Error::RequestIncomplete))
+    error.code(),
+    0x010e,
+    "H3_MESSAGE_ERROR, not the server's H3_REQUEST_INCOMPLETE (0x010d)"
   );
   assert_eq!(c.poll_event(), None);
   assert!(
     c.is_terminal(),
-    "a FIN before the CONNECT HEADERS makes the connection terminal"
+    "a FIN before the CONNECT response makes the connection terminal"
   );
 }
 
 #[test]
 fn handle_stream_fin_mid_frame_enqueues_conn_error() {
   let mut c: StaticConnection<Client> = Connection::new();
-  let id = StreamId::new(7);
+  let id = StreamId::new(8);
   c.provide_stream(StreamRole::Request, id);
   // Feed one byte of a frame header (0x01 = HEADERS type, length varint missing),
   // leaving the FSM mid-frame; no items are produced yet. Scope the borrow so the
@@ -3632,7 +3639,7 @@ fn malformed_response_headers_does_not_establish_without_draining() {
   // connection becomes terminal and exactly one ConnError(QpackDecompressionFailed)
   // is enqueued (and NO Established).
   let mut c = Connection::<Client>::new();
-  let id = StreamId::new(7);
+  let id = StreamId::new(8);
   c.provide_stream(StreamRole::Request, id);
   // A HEADERS frame: prefix 0x00 0x00; 0xd9 = indexed static `:status 200` (a
   // valid first field line); 0x80 = indexed line with the static (T) bit clear,
@@ -3682,8 +3689,8 @@ fn malformed_response_headers_does_not_establish_without_draining() {
 fn duplicate_control_stream_is_stream_creation_error() {
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  // First control stream (uni type byte 0x00) on id 10 — OK.
-  let _ = c.handle_stream(StreamId::new(10), &[0x00], &mut sc);
+  // First control stream (uni type byte 0x00) on id 7 — OK.
+  let _ = c.handle_stream(StreamId::new(7), &[0x00], &mut sc);
   // Second, different id 11, also control → H3_STREAM_CREATION_ERROR.
   assert!(matches!(
     c.handle_stream(StreamId::new(11), &[0x00], &mut sc).err(),
@@ -3696,18 +3703,18 @@ fn reregistering_same_critical_stream_id_is_ok() {
   // Re-seeing the same id for the same critical role is a no-op, not an error.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let _ = c.handle_stream(StreamId::new(10), &[0x00], &mut sc);
+  let _ = c.handle_stream(StreamId::new(11), &[0x00], &mut sc);
   // Feeding the same id again (its type byte was already consumed; further bytes
   // route through the registered handler) must not be a stream-creation error.
-  assert!(c.handle_stream(StreamId::new(10), &[], &mut sc).is_ok());
+  assert!(c.handle_stream(StreamId::new(11), &[], &mut sc).is_ok());
 }
 
 #[test]
 fn control_stream_fin_is_closed_critical() {
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let _ = c.handle_stream(StreamId::new(10), &[0x00], &mut sc); // register control stream
-  c.handle_stream_fin(StreamId::new(10));
+  let _ = c.handle_stream(StreamId::new(11), &[0x00], &mut sc); // register control stream
+  c.handle_stream_fin(StreamId::new(11));
   assert!(matches!(
     c.poll_event(),
     Some(Event::ConnError(H3Error::ClosedCriticalStream))
@@ -3912,7 +3919,7 @@ fn accept_with_over_peer_max_field_section_size_is_field_section_too_large() {
   let bytes = peer_control_settings(&[0x06, 0x0a]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -4093,7 +4100,7 @@ fn accept_with_after_peer_settings_succeeds() {
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -4126,7 +4133,7 @@ fn server_ready_to_accept() -> StaticConnection<Server> {
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -4284,7 +4291,7 @@ fn accept_with_second_call_is_noop_ok() {
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -4322,7 +4329,7 @@ fn accept_with_requires_request_headers_decoded_first() {
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -4358,7 +4365,7 @@ fn accept_with_requires_request_headers_decoded_first() {
 fn feed_after_settings(frame_bytes: &[u8]) -> Result<(), H3Error> {
   let mut c = Connection::<Server>::new();
   let mut sc = [0u8; 128];
-  let id = StreamId::new(3);
+  let id = StreamId::new(2);
   // First, the control stream + a valid (empty) SETTINGS frame.
   let setup = peer_control_settings(&[]);
   c.handle_stream(id, &setup, &mut sc).map(|_| ())?;
@@ -4410,10 +4417,13 @@ fn reserved_control_frame_after_settings_is_frame_unexpected() {
 }
 
 #[test]
-fn goaway_control_frame_after_settings_is_ignored() {
-  // GOAWAY (0x07) is a valid control-stream frame we do not model: its payload
-  // (here 2 bytes) is skipped (RFC 9114 §7.2.6), not an error.
-  assert_eq!(feed_after_settings(&[0x07, 0x02, 0xaa, 0xbb]), Ok(()));
+fn goaway_control_frame_after_settings_is_accepted() {
+  // GOAWAY (0x07) is a valid control-stream frame after SETTINGS (RFC 9114 §7.2.6).
+  // A client's carries a push ID, so a server takes any value; here push ID 0. (The
+  // payload `[0x07, 0x02, 0xaa, 0xbb]` is not accepted: a 4-byte varint cut to 2 bytes
+  // is an H3_FRAME_ERROR, because GOAWAY is parsed — see
+  // `malformed_goaway_payload_is_frame_error`.)
+  assert_eq!(feed_after_settings(&[0x07, 0x01, 0x00]), Ok(()));
 }
 
 #[test]
@@ -4434,7 +4444,7 @@ fn non_settings_first_control_frame_is_missing_settings() {
   // frame — the first control frame must be SETTINGS (RFC 9114 §6.2.1).
   let bytes = [0x00u8, 0x00, 0x00]; // ctrl type, DATA frame type, length 0
   assert_eq!(
-    c.handle_stream(StreamId::new(3), &bytes, &mut sc).err(),
+    c.handle_stream(StreamId::new(2), &bytes, &mut sc).err(),
     Some(H3Error::MissingSettings)
   );
 }
@@ -4449,7 +4459,7 @@ fn oversized_control_settings_is_excessive_load_not_panic() {
   // (H3_EXCESSIVE_LOAD), NOT a malformed-frame error — and never a panic.
   let bytes = [0x00u8, 0x04, 0x44, 0x01];
   assert_eq!(
-    c.handle_stream(StreamId::new(3), &bytes, &mut sc).err(),
+    c.handle_stream(StreamId::new(2), &bytes, &mut sc).err(),
     Some(H3Error::ExcessiveLoad)
   );
 }
@@ -4542,7 +4552,7 @@ fn grease_uni_continuation_is_discarded_not_reclassified() {
   // are never reinterpreted as a fresh stream-type varint (RFC 9114 §6.2/§9).
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(1000);
+  let id = StreamId::new(1003);
   // First chunk classifies id as GREASE (type 0x21 → Ignored).
   {
     let mut frames = c.handle_stream(id, &[0x21], &mut sc).expect("grease ok");
@@ -4570,7 +4580,7 @@ fn flooding_inbound_uni_streams_past_cap_is_excessive_load() {
   let mut sc = [0u8; 64];
   // The first UNI_CAP distinct GREASE streams are tracked cleanly.
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(1000 + i);
+    let id = StreamId::new(1003 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x21, 0xaa, 0xbb], &mut sc)
       .expect("grease uni stream under cap must not error");
@@ -4595,7 +4605,7 @@ fn control_stream_after_grease_flood_is_still_classified() {
   let mut sc = [0u8; 128];
   // Several GREASE uni streams first (well under UNI_CAP).
   for i in 0..(super::UNI_CAP as u64 - 4) {
-    let id = StreamId::new(2000 + i);
+    let id = StreamId::new(2003 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x21, 0xaa, 0xbb], &mut sc)
       .expect("grease uni stream must not error");
@@ -4628,10 +4638,10 @@ fn duplicate_control_stream_survives_when_table_has_room() {
   // The duplicate-critical check fires by role, independent of GREASE entries.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  // One real control stream (id 10), then some GREASE streams.
-  let _ = c.handle_stream(StreamId::new(10), &[0x00], &mut sc);
+  // One real control stream (id 7), then some GREASE streams.
+  let _ = c.handle_stream(StreamId::new(7), &[0x00], &mut sc);
   for i in 0..3u64 {
-    let _ = c.handle_stream(StreamId::new(20 + i), &[0x21], &mut sc);
+    let _ = c.handle_stream(StreamId::new(23 + 4 * i), &[0x21], &mut sc);
   }
   // A second control stream on a different id is still a creation error.
   assert_eq!(
@@ -4650,7 +4660,7 @@ fn push_uni_stream_is_id_error() {
   let mut sc = [0u8; 64];
   // 0x01 = push stream type, then some would-be push payload.
   assert_eq!(
-    c.handle_stream(StreamId::new(8), &[0x01, 0xaa, 0xbb], &mut sc)
+    c.handle_stream(StreamId::new(7), &[0x01, 0xaa, 0xbb], &mut sc)
       .err(),
     Some(H3Error::IdError),
     "a push unidirectional stream must fail the connection with H3_ID_ERROR"
@@ -4664,7 +4674,7 @@ fn push_uni_stream_with_split_type_varint_is_id_error() {
   // partial first byte stays Pending, then the second byte resolves to push.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(8);
+  let id = StreamId::new(7);
   {
     let mut frames = c
       .handle_stream(id, &[0x40], &mut sc)
@@ -4700,7 +4710,7 @@ fn fin_on_classified_ignored_uni_stream_frees_its_slot() {
   let mut sc = std::vec![0u8; 128];
   // Fill the whole table with classified-Ignored GREASE streams.
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(3000 + i);
+    let id = StreamId::new(3003 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x21, 0xaa, 0xbb], &mut sc)
       .expect("grease uni stream under cap must not error");
@@ -4709,7 +4719,7 @@ fn fin_on_classified_ignored_uni_stream_frees_its_slot() {
   // Cleanly FIN every GREASE stream: each closed extension stream must free its
   // slot, and FINing an Ignored stream is NOT a closed-critical-stream error.
   for i in 0..(super::UNI_CAP as u64) {
-    c.handle_stream_fin(StreamId::new(3000 + i));
+    c.handle_stream_fin(StreamId::new(3003 + 4 * i));
   }
   assert_eq!(
     c.poll_event(),
@@ -4759,7 +4769,7 @@ fn partial_type_varints_do_not_block_a_later_control_stream() {
   // is a truncated (incomplete) type varint, so each of these streams stays
   // Pending. Four such streams, all sharing the one bounded table.
   for i in 0..4u64 {
-    let id = StreamId::new(500 + i);
+    let id = StreamId::new(503 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x40], &mut sc)
       .expect("partial type varint must not error");
@@ -4799,7 +4809,7 @@ fn fin_on_partial_type_varint_stream_frees_its_slot() {
   // fill to the last slot, FIN one, then a fresh stream is accepted — without
   // tripping the overflow on the live connection.)
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(700 + i);
+    let id = StreamId::new(703 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x40], &mut sc)
       .expect("partial type varint under cap must not error");
@@ -4807,12 +4817,12 @@ fn fin_on_partial_type_varint_stream_frees_its_slot() {
   }
   // FIN the first partial stream: closing before declaring a type frees its slot
   // and must NOT be treated as a closed critical stream (no ConnError event).
-  c.handle_stream_fin(StreamId::new(700));
+  c.handle_stream_fin(StreamId::new(703));
   assert_eq!(c.poll_event(), None, "pending-stream FIN is not critical");
   assert!(!c.is_terminal(), "a pending-stream FIN keeps it healthy");
   // With a slot freed, a fresh inbound uni stream is accepted again.
   let mut frames = c
-    .handle_stream(StreamId::new(9001), &[0x21, 0xaa], &mut sc)
+    .handle_stream(StreamId::new(9003), &[0x21, 0xaa], &mut sc)
     .expect("a freed slot lets a new stream be tracked");
   assert!(frames.next().expect("no frames").is_none());
 }
@@ -4825,7 +4835,7 @@ fn flooding_partial_type_varint_streams_past_cap_is_excessive_load() {
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(800 + i);
+    let id = StreamId::new(803 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x40], &mut sc)
       .expect("partial uni stream under cap must not error");
@@ -4833,7 +4843,7 @@ fn flooding_partial_type_varint_streams_past_cap_is_excessive_load() {
   }
   // One more distinct (still-partial) inbound uni stream overflows the table.
   assert_eq!(
-    c.handle_stream(StreamId::new(8888), &[0x40], &mut sc).err(),
+    c.handle_stream(StreamId::new(8891), &[0x40], &mut sc).err(),
     Some(H3Error::ExcessiveLoad)
   );
   // The overflow is connection-fatal — it routes through `fail`, making the
@@ -5442,16 +5452,14 @@ fn duplicate_open_request_same_id_is_rejected_and_enqueues_no_second_headers() {
   );
 }
 
-// A reset request id is SINGLE-USE — re-opening it while it is reset-but-not-yet-closed
-// (still tombstoned) is REJECTED with `StreamCreation`, and enqueues NO HEADERS. A QUIC
-// stream id is single-use (RFC 9114 §4.1); the reset removed the store entry but the
-// tombstone (absorbing the peer's late in-flight bytes) outlives the entry until the driver
-// reports the stream closed, so the duplicate check — which keys only on `streams` — would
-// NOT catch the reuse. Re-registering the id would be a single-use violation, and later
-// inbound bytes would be swallowed by the tombstone guard before the store lookup, wedging
-// the stream.
+// A locally reset request id cannot be re-opened while its abort is still pending: the reset
+// freed the store entry and recorded the abort, and until that abort is polled a re-open is
+// refused with `StreamCreation`, enqueuing NO HEADERS behind it. After the abort is polled
+// the core keeps no record of the id, so opening each request stream once is the driver's
+// contract (RFC 9114 §4.1). The FIN-triggered twin is
+// `repeated_open_request_rejected_while_pending_reset_is_queued`.
 #[test]
-fn open_request_on_reset_tombstoned_id_is_rejected_single_use() {
+fn open_request_on_a_locally_reset_id_is_rejected_while_its_abort_is_pending() {
   let mut h = Harness::<General>::new();
   h.exchange_settings();
   let id = StreamId::new(0);
@@ -5463,31 +5471,38 @@ fn open_request_on_reset_tombstoned_id_is_rejected_single_use() {
   ];
   h.client.open_request(id, get).expect("first open_request");
   while h.client.poll_transmit().is_some() {}
-  // LOCALLY reset the stream (driver-requested cancel): the entry is freed and the id is
-  // tombstoned (so the peer's late in-flight bytes are absorbed until it FINs/resets).
-  h.client.reset_stream(id, H3Error::RequestRejected.code());
+  // LOCALLY reset the stream (driver-requested cancel): the entry is freed and the abort is
+  // recorded, not yet polled.
+  let code = H3Error::RequestCancelled.code();
+  h.client.reset_stream(id, code);
   assert!(h.client.stream_is_gone(id), "the reset stream is freed");
-  // Drain the RESET_STREAM so the only later transmit could be a (forbidden) re-open HEADERS.
-  while h.client.poll_transmit().is_some() {}
-  // Re-opening the SAME id while still tombstoned is REJECTED — a reset id is single-use.
+  // Re-opening the SAME id while its abort is pending is REJECTED.
   assert_eq!(
     h.client.open_request(id, get),
     Err(Error::Protocol(H3Error::StreamCreation)),
-    "re-opening a reset (tombstoned) id is rejected: a QUIC stream id is single-use"
-  );
-  // Crucially: NO HEADERS (and no other transmit) was enqueued on the spent id, and no
-  // fresh entry was registered.
-  assert!(
-    h.client.poll_transmit().is_none(),
-    "the rejected re-open enqueues NO HEADERS on the single-use id"
+    "re-opening an id whose abort is still pending is rejected"
   );
   assert!(
     h.client.stream_is_gone(id),
-    "the rejected re-open registered no fresh entry on the reset id"
+    "the rejected re-open registered no fresh entry"
+  );
+  // The only transmits are the pending abort's — both halves, the peer's still being open —
+  // and NO HEADERS follow them.
+  assert_eq!(
+    h.client.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream { id, code })
+  );
+  assert_eq!(
+    h.client.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending { id, code })
+  );
+  assert!(
+    h.client.poll_transmit().is_none(),
+    "the rejected re-open enqueues NO HEADERS"
   );
   assert!(
     !h.client.is_failed(),
-    "refusing a single-use id reuse is not connection-fatal"
+    "refusing a re-open inside the pending window is not connection-fatal"
   );
 }
 
@@ -5708,7 +5723,7 @@ fn qpack_encoder_stream_instruction_is_encoder_stream_error() {
   // stream code 0x0201, NOT the generic QPACK_DECOMPRESSION_FAILED.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   // Type byte 0x02 classifies the encoder stream; the trailing 0x3f is an
   // instruction byte (Set Dynamic Table Capacity), forbidden here.
   assert_eq!(
@@ -5737,7 +5752,7 @@ fn qpack_encoder_stream_instruction_split_after_type_is_encoder_stream_error() {
   // instruction byte is the encoder-stream error.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   {
     let mut frames = c
       .handle_stream(id, &[0x02], &mut sc)
@@ -5759,7 +5774,7 @@ fn qpack_encoder_stream_set_capacity_zero_is_accepted() {
   // error, no frames), not rejected like a dynamic-table instruction.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   {
     let mut frames = c
       .handle_stream(id, &[0x02, 0x20], &mut sc)
@@ -5776,7 +5791,7 @@ fn qpack_encoder_stream_set_capacity_one_is_encoder_stream_error() {
   // error, NOT accepted like the value-0 special case.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   assert_eq!(
     c.handle_stream(id, &[0x02, 0x21], &mut sc).err(),
     Some(H3Error::QpackEncoderStreamError),
@@ -5790,7 +5805,7 @@ fn qpack_encoder_stream_insert_with_name_ref_is_encoder_stream_error() {
   // instruction, forbidden with QPACK_MAX_TABLE_CAPACITY=0: encoder-stream error.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   assert_eq!(
     c.handle_stream(id, &[0x02, 0x80], &mut sc).err(),
     Some(H3Error::QpackEncoderStreamError),
@@ -5805,7 +5820,7 @@ fn qpack_encoder_stream_set_capacity_zero_split_after_type_is_accepted() {
   // a complete single-byte instruction with no continuation) is accepted.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   {
     let mut frames = c
       .handle_stream(id, &[0x02], &mut sc)
@@ -5880,14 +5895,13 @@ fn cancel_push_on_control_after_settings_is_id_error_for_client_too() {
 }
 
 #[test]
-fn goaway_on_control_after_settings_is_skipped_for_client() {
-  // GOAWAY (0x07) is accepted-and-ignored (v1 limitation): a client skips its
-  // payload after SETTINGS. (The server case is covered by
-  // `goaway_control_frame_after_settings_is_ignored`.)
+fn goaway_on_control_after_settings_is_accepted_for_client() {
+  // A server's GOAWAY carries a client-initiated bidirectional stream ID; 4 is one.
+  // (The server case is `goaway_control_frame_after_settings_is_accepted`.)
   assert_eq!(
-    client_feed_after_settings(&[0x07, 0x02, 0xaa, 0xbb]),
+    client_feed_after_settings(&[0x07, 0x01, 0x04]),
     Ok(()),
-    "GOAWAY is accepted and its payload skipped"
+    "a well-formed GOAWAY is a valid control frame"
   );
 }
 
@@ -5933,7 +5947,7 @@ fn open_with_after_reset_is_closed() {
   let mut c = Connection::<Client>::new();
   c.start().unwrap();
   drain_transmits(&mut c);
-  let req_id = StreamId::new(7);
+  let req_id = StreamId::new(8);
   c.provide_stream(StreamRole::Request, req_id);
   c.handle_stream_reset(req_id, 0x010c);
   assert!(c.is_terminal());
@@ -6027,7 +6041,7 @@ fn out_of_order_calls_do_not_panic() {
   // the request/SETTINGS it would be the retriable WouldBlock; see
   // `server_accept_before_request_errors`.)
   assert_eq!(s.accept_with(&RESPONSE[..]), Err(Error::Closed));
-  s.handle_stream_fin(StreamId::new(1)); // FIN before any stream registered
+  s.handle_stream_fin(StreamId::new(0)); // FIN before any stream registered
 }
 
 // ── provide_stream must not silently rebind a role to a new id ────────
@@ -6080,9 +6094,9 @@ fn provide_stream_rebinding_a_critical_role_to_a_different_id_is_terminal() {
   // id provided for the already-bound ControlOut role is the same
   // duplicate-critical error.
   let mut c = Connection::<Client>::new();
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(0));
-  assert!(!c.is_terminal());
   c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  assert!(!c.is_terminal());
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(6));
   assert!(
     c.is_terminal(),
     "a different-id critical rebind is terminal"
@@ -6186,13 +6200,13 @@ fn critical_stream_fin_is_terminal_and_signals_once() {
   // not enqueue a duplicate event.
   //
   // Drive a server to Established (so send_data would otherwise succeed), then FIN
-  // the peer's inbound control stream (id 3, registered by the SETTINGS feed).
+  // the peer's inbound control stream (id 2, registered by the SETTINGS feed).
   let mut s = server_request_registered_no_peer_settings();
   let mut sc = [0u8; 128];
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -6205,7 +6219,7 @@ fn critical_stream_fin_is_terminal_and_signals_once() {
   drain_transmits(&mut s);
   assert!(!s.is_terminal(), "healthy before the critical-stream FIN");
   // FIN the inbound control stream: a closed critical stream.
-  s.handle_stream_fin(StreamId::new(3));
+  s.handle_stream_fin(StreamId::new(2));
   assert_eq!(
     s.poll_event(),
     Some(Event::ConnError(H3Error::ClosedCriticalStream)),
@@ -6221,7 +6235,7 @@ fn critical_stream_fin_is_terminal_and_signals_once() {
     "send_data after a critical-stream FIN must be Closed"
   );
   // A second critical-stream FIN must NOT enqueue a duplicate event.
-  s.handle_stream_fin(StreamId::new(3));
+  s.handle_stream_fin(StreamId::new(2));
   assert_eq!(
     s.poll_event(),
     None,
@@ -6235,8 +6249,8 @@ fn clean_request_fin_after_headers_is_peer_closed_and_not_a_teardown() {
   // FSM reached Tunnel) is the graceful PeerClosed signal, NOT a connection-fatal
   // error — the peer merely half-closed its send side of an established tunnel, so
   // the connection is not forced terminal here. (Contrast with
-  // `handle_stream_fin_before_headers_is_request_incomplete`: a FIN BEFORE the
-  // HEADERS is fatal.)
+  // `tunnel_client_fin_before_final_response_fails_with_message_error`: a FIN BEFORE
+  // the HEADERS is fatal.)
   //
   // A tunnel-lifecycle `PeerClosed` is gated on the tunnel being established
   // (`tunnel_established`), not merely on the FSM reaching `Tunnel` (the HEADERS
@@ -6246,7 +6260,7 @@ fn clean_request_fin_after_headers_is_peer_closed_and_not_a_teardown() {
   // Tunnel frame boundary — the realistic shape this boundary case exercises.
   // (The pre-establishment FIN — FSM in Tunnel but tunnel NOT established — is the
   // DEFERRED-PeerClosed case covered by the deferred-emit tests below.)
-  let id = StreamId::new(7);
+  let id = StreamId::new(8);
   let mut c = client_open_at_tunnel_boundary(id);
   // A clean FIN now lands at a frame boundary in Tunnel of an established tunnel: a
   // graceful half-close.
@@ -6271,11 +6285,13 @@ fn clean_request_fin_after_headers_is_peer_closed_and_not_a_teardown() {
 }
 
 #[test]
-fn client_interim_then_fin_on_tunnel_is_request_incomplete_conn_error() {
+fn client_interim_then_fin_on_tunnel_is_message_error_conn_error() {
   // A client receives ONLY an interim 1xx (103), then the peer FINs. An interim leaves the
-  // leading message INCOMPLETE (no final response arrived), so the FIN is
-  // `RequestIncomplete`, not a clean / deferred half-close. On the CONNECT tunnel this is
-  // connection-fatal: ConnError(RequestIncomplete), terminal, NO PeerClosed.
+  // leading message INCOMPLETE (no final response arrived), so the FIN is an incomplete
+  // message, not a clean / deferred half-close; on a client that is `MessageError`
+  // (RFC 9114 §8.1 defines `H3_REQUEST_INCOMPLETE` for a client's stream). On the
+  // CONNECT tunnel this is connection-fatal: ConnError(MessageError), terminal, NO
+  // PeerClosed.
   let mut c = Connection::<Client>::new();
   let id = StreamId::new(0);
   c.provide_stream(StreamRole::Request, id); // is_tunnel = true
@@ -6305,8 +6321,8 @@ fn client_interim_then_fin_on_tunnel_is_request_incomplete_conn_error() {
   c.handle_stream_fin(id);
   assert_eq!(
     c.poll_event(),
-    Some(Event::ConnError(H3Error::RequestIncomplete)),
-    "a FIN after only an interim is RequestIncomplete, connection-fatal on the tunnel"
+    Some(Event::ConnError(H3Error::MessageError)),
+    "a FIN after only an interim is MessageError on a client, connection-fatal on the tunnel"
   );
   assert!(
     !matches!(c.poll_event(), Some(Event::PeerClosed)),
@@ -6321,9 +6337,9 @@ fn client_interim_then_fin_on_tunnel_is_request_incomplete_conn_error() {
 #[test]
 fn client_interim_then_fin_on_general_resets_stream() {
   // The SAME 103-then-FIN on a GENERAL client request stream is a STREAM error, not
-  // connection-fatal — a RESET_STREAM(RequestIncomplete) is emitted, the stream is freed,
-  // and the connection stays live (RFC 9114 §4.1.2). Routed through the existing
-  // `fail_or_reset` tunnel-vs-general split via `handle_stream_fin`'s `Err` arm.
+  // connection-fatal — RFC 9114 §8.1 reserves `H3_REQUEST_INCOMPLETE` for servers, so a
+  // General client resets the incomplete response stream with `H3_MESSAGE_ERROR`, frees
+  // the stream, and keeps the connection live (RFC 9114 §4.1.2).
   let id = StreamId::new(0);
   let mut h = general_client_after_open(id); // general (non-tunnel) request stream
   let interim = request_headers_frame(&[(":status", "103")][..]);
@@ -6358,8 +6374,8 @@ fn client_interim_then_fin_on_general_resets_stream() {
     .kind();
   assert!(
     matches!(kind, StreamKind::ResetStream { id: rid, code }
-      if rid == id && code == H3Error::RequestIncomplete.code()),
-    "the incomplete message resets the stream with RequestIncomplete, got {kind:?}"
+      if rid == id && code == H3Error::MessageError.code()),
+    "the incomplete response resets the stream with MessageError, got {kind:?}"
   );
   assert!(h.client.stream_is_gone(id), "the reset stream is freed");
 }
@@ -6420,8 +6436,8 @@ fn client_final_then_fin_on_general_emits_no_connection_peer_closed() {
 // the peer FINs FIRST, then a later `finish` closes the local half — must retire it too:
 // `finish` consults `peer_closed` so the entry does not leak (which would consume
 // `StreamStore` capacity on bare tiers and grow heap state under normal
-// peer-FIN-then-finish churn). A clean full close is NORMAL COMPLETION, not a reset, so the
-// id is NOT tombstoned.
+// peer-FIN-then-finish churn). A clean full close is NORMAL COMPLETION, not a reset, so no
+// abort is recorded.
 #[test]
 fn general_full_close_retires_stream_in_both_orders() {
   // Order (b): the peer FINs FIRST, then the local side `finish`es. The peer FIN records
@@ -6458,12 +6474,7 @@ fn general_full_close_retires_stream_in_both_orders() {
     None,
     "retiring on local finish pushes no connection-level event"
   );
-  // The retirement is normal completion, not a reset: no tombstone, no RESET_STREAM.
-  assert_eq!(
-    h.server.reset_tombstone_count(),
-    0,
-    "a clean full close is not a reset (no tombstone)"
-  );
+  // The retirement is normal completion, not a reset: no RESET_STREAM.
   // Drain the queued FIN; assert no RESET_STREAM rode along.
   while let Some(t) = h.server.poll_transmit() {
     assert!(
@@ -6811,7 +6822,7 @@ fn undrained_request_frames_drop_validates_trailing_forbidden_headers_server() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -6932,7 +6943,7 @@ fn fully_drained_request_frames_drop_is_not_a_spurious_failure() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -7515,7 +7526,7 @@ fn drop_request_frames_unobserved_does_not_grant_request_received_server() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -7614,7 +7625,7 @@ fn drop_malformed_first_headers_unobserved_is_still_fatal() {
   // the structural decode runs on the drop path and a malformed section is fatal —
   // while of course NOT establishing the tunnel.
   let mut c = Connection::<Client>::new();
-  let id = StreamId::new(7);
+  let id = StreamId::new(8);
   c.provide_stream(StreamRole::Request, id);
   // Same malformed section as `malformed_response_headers_does_not_establish_*`:
   // 0xd9 = valid `:status 200`, then 0x80 = a dynamic-table reference this
@@ -7670,7 +7681,7 @@ fn drop_request_frames_unobserved_then_later_data_is_message_error_server() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -7745,7 +7756,7 @@ fn general_server_handshaking_with_peer_settings() -> StaticConnection<Server, G
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -7763,7 +7774,7 @@ fn server_handshaking_with_peer_settings() -> StaticConnection<Server> {
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -8029,7 +8040,7 @@ fn drop_request_frames_unobserved_then_clean_fin_no_peer_closed_server() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -8115,7 +8126,7 @@ fn observe_request_frame_then_drop_grants_request_received_server() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -8651,12 +8662,12 @@ fn terminal_conn_error_survives_saturated_queue_on_duplicate_provide_stream() {
   // id is no longer fatal in the multi-stream core, so a critical role is the
   // duplicate-stream trigger.)
   let mut c = Connection::<Client>::new();
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(0));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
   assert!(!c.is_terminal(), "healthy after the first binding");
   // Saturate the event queue so a queue-only push would be lost.
   saturate_event_queue(&mut c);
   // Trigger the no-return fatal path: a different id for the already-bound critical role.
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(6));
   assert!(
     c.is_terminal(),
     "the duplicate critical stream makes the connection Failed even with a full queue"
@@ -8670,7 +8681,7 @@ fn terminal_conn_error_survives_saturated_queue_on_duplicate_provide_stream() {
   // After it is delivered, the connection is terminal with an empty queue.
   assert_eq!(c.poll_event(), None, "the terminal error is delivered once");
   // A second fatal condition does not re-deliver or overwrite the terminal error.
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(6));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(10));
   assert_eq!(
     c.poll_event(),
     None,
@@ -8685,10 +8696,10 @@ fn terminal_conn_error_survives_saturated_queue_on_critical_stream_fin() {
   // surface (via the dedicated slot), exactly once.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  // Register the peer's inbound control stream (uni type 0x00) on id 10.
+  // Register the peer's inbound control stream (uni type 0x00) on id 11.
   {
     let _ = c
-      .handle_stream(StreamId::new(10), &[0x00], &mut sc)
+      .handle_stream(StreamId::new(11), &[0x00], &mut sc)
       .expect("control stream type byte ok");
   }
   assert!(
@@ -8698,7 +8709,7 @@ fn terminal_conn_error_survives_saturated_queue_on_critical_stream_fin() {
   // Saturate the event queue.
   saturate_event_queue(&mut c);
   // FIN the critical (control) stream: a no-return fatal path.
-  c.handle_stream_fin(StreamId::new(10));
+  c.handle_stream_fin(StreamId::new(11));
   assert!(
     c.is_terminal(),
     "closing a critical stream is terminal even with a full queue"
@@ -8710,7 +8721,7 @@ fn terminal_conn_error_survives_saturated_queue_on_critical_stream_fin() {
   );
   assert_eq!(c.poll_event(), None, "the terminal error is delivered once");
   // A second critical-stream FIN must not re-deliver the terminal error.
-  c.handle_stream_fin(StreamId::new(10));
+  c.handle_stream_fin(StreamId::new(11));
   assert_eq!(
     c.poll_event(),
     None,
@@ -8726,12 +8737,12 @@ fn terminal_conn_error_supersedes_queued_events() {
   // `poll_event` yields EXACTLY the terminal ConnError (from the dedicated slot),
   // then None — no stale queued PeerClosed ahead of it.
   let mut c = Connection::<Client>::new();
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(0));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
   // A couple of benign events (not a saturating flood) precede the failure.
   assert!(c.events.push(Event::PeerClosed).is_ok());
   assert!(c.events.push(Event::PeerClosed).is_ok());
   // No-return fatal path (a duplicate critical stream) with room still in the queue.
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(6));
   assert!(c.is_terminal());
   // The terminal ConnError supersedes the stale queued events: it is delivered
   // first and alone, with the previously-queued PeerClosed events suppressed.
@@ -8862,20 +8873,20 @@ fn handle_stream_after_fail_ignores_control_stream_bytes() {
   // second error) — the connection is terminal.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  // Register the peer's inbound control stream on id 10, then fail via its FIN.
+  // Register the peer's inbound control stream on id 11, then fail via its FIN.
   {
     let _ = c
-      .handle_stream(StreamId::new(10), &[0x00], &mut sc)
+      .handle_stream(StreamId::new(11), &[0x00], &mut sc)
       .expect("control type byte ok");
   }
-  c.handle_stream_fin(StreamId::new(10));
+  c.handle_stream_fin(StreamId::new(11));
   assert!(c.phase.is_failed(), "the critical-stream FIN failed it");
   // A forbidden control-stream frame (a DATA frame) would normally be
   // FrameUnexpected, but on a Failed connection `handle_stream` is a no-op: it must
   // return Ok(empty), not re-error.
   {
     let frames = c
-      .handle_stream(StreamId::new(10), &[0x00, 0x00], &mut sc)
+      .handle_stream(StreamId::new(11), &[0x00, 0x00], &mut sc)
       .expect("a Failed connection ignores further control bytes");
     drop(frames);
   }
@@ -8955,7 +8966,7 @@ fn server_request_observed_not_yet_accepted(req_id: StreamId) -> StaticConnectio
   let mut sc = [0u8; 128];
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -9059,14 +9070,14 @@ fn provide_stream_after_fail_is_a_noop() {
   // terminal core.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  // Register + FIN the inbound control stream (id 10): a no-return fatal path. No
+  // Register + FIN the inbound control stream (id 11): a no-return fatal path. No
   // request stream has been bound yet, so `request_id` is still None.
   {
     let _ = c
-      .handle_stream(StreamId::new(10), &[0x00], &mut sc)
+      .handle_stream(StreamId::new(11), &[0x00], &mut sc)
       .expect("control type byte ok");
   }
-  c.handle_stream_fin(StreamId::new(10));
+  c.handle_stream_fin(StreamId::new(11));
   assert!(c.phase.is_failed(), "the critical-stream FIN failed it");
   // Now the driver provides the request stream LATE. On a Failed connection this is
   // a no-op: no id bound, no FSM created.
@@ -9219,8 +9230,8 @@ fn reset_on_inbound_control_stream_is_closed_critical() {
   // peer's inbound control stream (type 0x00) is H3_CLOSED_CRITICAL_STREAM, terminal.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let _ = c.handle_stream(StreamId::new(10), &[0x00], &mut sc); // register control stream
-  c.handle_stream_reset(StreamId::new(10), 0x010c);
+  let _ = c.handle_stream(StreamId::new(11), &[0x00], &mut sc); // register control stream
+  c.handle_stream_reset(StreamId::new(11), 0x010c);
   assert_eq!(
     c.poll_event(),
     Some(Event::ConnError(H3Error::ClosedCriticalStream)),
@@ -9252,8 +9263,8 @@ fn reset_on_inbound_qpack_decoder_stream_is_closed_critical() {
   // The reset analog for the peer's QPACK DECODER stream (type 0x03).
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let _ = c.handle_stream(StreamId::new(13), &[0x03], &mut sc); // classify QpackDecIn
-  c.handle_stream_reset(StreamId::new(13), 0x010c);
+  let _ = c.handle_stream(StreamId::new(15), &[0x03], &mut sc); // classify QpackDecIn
+  c.handle_stream_reset(StreamId::new(15), 0x010c);
   assert_eq!(
     c.poll_event(),
     Some(Event::ConnError(H3Error::ClosedCriticalStream)),
@@ -9297,7 +9308,7 @@ fn reset_on_classified_ignored_uni_stream_frees_its_slot() {
   let mut sc = std::vec![0u8; 128];
   // Fill the whole table with classified-Ignored GREASE streams (1-byte type 0x21).
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(3000 + i);
+    let id = StreamId::new(3003 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x21, 0xaa, 0xbb], &mut sc)
       .expect("grease uni stream under cap must not error");
@@ -9306,7 +9317,7 @@ fn reset_on_classified_ignored_uni_stream_frees_its_slot() {
   // Reset every GREASE stream: each closed extension stream must free its slot, and
   // resetting an Ignored stream is NOT a closed-critical-stream error.
   for i in 0..(super::UNI_CAP as u64) {
-    c.handle_stream_reset(StreamId::new(3000 + i), 0x010c);
+    c.handle_stream_reset(StreamId::new(3003 + 4 * i), 0x010c);
   }
   assert_eq!(
     c.poll_event(),
@@ -9347,7 +9358,7 @@ fn reset_on_partial_type_varint_stream_frees_its_slot() {
   let mut sc = [0u8; 64];
   // Reserve all UNI_CAP slots as Pending (each sends one byte of a 2-byte varint).
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(700 + i);
+    let id = StreamId::new(703 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x40], &mut sc)
       .expect("partial type varint under cap must not error");
@@ -9355,12 +9366,12 @@ fn reset_on_partial_type_varint_stream_frees_its_slot() {
   }
   // Reset the first partial stream: closing before declaring a type frees its slot and
   // must NOT be treated as a closed critical stream (no ConnError event).
-  c.handle_stream_reset(StreamId::new(700), 0x010c);
+  c.handle_stream_reset(StreamId::new(703), 0x010c);
   assert_eq!(c.poll_event(), None, "pending-stream reset is not critical");
   assert!(!c.is_terminal(), "a pending-stream reset keeps it healthy");
   // With a slot freed, a fresh inbound uni stream is accepted again.
   let mut frames = c
-    .handle_stream(StreamId::new(9001), &[0x21, 0xaa], &mut sc)
+    .handle_stream(StreamId::new(9003), &[0x21, 0xaa], &mut sc)
     .expect("a freed slot lets a new stream be tracked");
   assert!(frames.next().expect("no frames").is_none());
 }
@@ -9373,13 +9384,38 @@ fn reset_on_unknown_id_is_a_noop() {
   let mut c = Connection::<Client>::new();
   c.start().unwrap();
   drain_transmits(&mut c);
-  c.handle_stream_reset(StreamId::new(444), 0x010c);
+  // A server-initiated unidirectional id the peer never opened.
+  c.handle_stream_reset(StreamId::new(447), 0x010c);
   assert_eq!(
     c.poll_event(),
     None,
     "an unknown-id reset enqueues no event"
   );
   assert!(!c.is_terminal(), "an unknown-id reset is not terminal");
+}
+
+#[test]
+fn reset_on_unregistered_request_id_is_a_noop() {
+  // The bidirectional twin of `reset_on_unknown_id_is_a_noop`: a RESET_STREAM on a
+  // client-initiated bidirectional id that no request stream was registered on is
+  // ignored the same way (no panic, no event, no transmit, not terminal).
+  let mut c = Connection::<Client>::new();
+  c.start().unwrap();
+  drain_transmits(&mut c);
+  c.handle_stream_reset(StreamId::new(444), 0x010c);
+  assert_eq!(
+    c.poll_event(),
+    None,
+    "an unregistered request-id reset enqueues no event"
+  );
+  assert!(
+    c.poll_transmit().is_none(),
+    "an unregistered request-id reset enqueues no transmit"
+  );
+  assert!(
+    !c.is_terminal(),
+    "an unregistered request-id reset is not terminal"
+  );
 }
 
 #[test]
@@ -9424,4 +9460,4465 @@ fn two_request_streams_coexist_in_store() {
   let _ = s.handle_stream(StreamId::new(4), &[0x01, 0x03], &mut scratch);
   // No connection-fatal error from independent partial reads.
   assert!(s.poll_event().is_none());
+}
+
+// ── GOAWAY, the receiving side (RFC 9114 §5.2 / §7.2.6) ────────────────────────
+//
+// A peer's GOAWAY is parsed on its control stream, checked, kept as `peer_goaway`
+// and raised as `Event::GoAway`; from then on the client opens no new request. The
+// frame is never skipped unread: its identifier is kept, an event is raised, and a bad
+// payload or identifier is an error.
+
+/// A plain GET, for opening general request streams.
+const GET_REQUEST: [(&str, &str); 4] = [
+  (":method", "GET"),
+  (":scheme", "https"),
+  (":path", "/"),
+  (":authority", "example.com"),
+];
+
+/// A GOAWAY frame carrying `id` — `[type 0x07][length][id varint]` — as a peer
+/// writes it on its control stream.
+fn goaway_frame(id: u64) -> Vec<u8> {
+  let mut payload = [0u8; 8];
+  let n = crate::varint::encode(id, &mut payload).expect("a GOAWAY id fits a varint");
+  let mut v = std::vec![
+    0x07u8,
+    u8::try_from(n).expect("a varint is at most 8 bytes")
+  ];
+  v.extend_from_slice(&payload[..n]);
+  v
+}
+
+/// Feeds `bytes` on the peer control stream — the server's id 3 on a client, the
+/// client's id 2 on a server, where every helper here delivers the peer's SETTINGS —
+/// returning the `handle_stream` result.
+fn feed_control<Ro: Role, Mo: Mode>(
+  c: &mut StaticConnection<Ro, Mo>,
+  bytes: &[u8],
+) -> Result<(), H3Error> {
+  let id = if Ro::IS_CLIENT { 3 } else { 2 };
+  let mut sc = [0u8; 64];
+  c.handle_stream(StreamId::new(id), bytes, &mut sc)
+    .map(|_| ())
+}
+
+/// A fresh GENERAL client whose peer control stream (id 3) has delivered its
+/// SETTINGS, with the setup transmits drained: ready to `open_request`.
+fn general_client_after_peer_settings() -> StaticConnection<Client, General> {
+  let mut c = Connection::<Client, General>::new();
+  c.start().expect("client start");
+  drain_transmits(&mut c);
+  assert_eq!(feed_control(&mut c, &peer_control_settings(&[])), Ok(()));
+  assert!(c.peer_settings().is_some(), "peer SETTINGS decoded");
+  c
+}
+
+#[test]
+fn client_receives_goaway_as_event_and_state() {
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  assert_eq!(c.peer_goaway(), None, "no GOAWAY yet");
+  assert_eq!(feed_control(&mut c, &goaway_frame(8)), Ok(()));
+  assert_eq!(c.peer_goaway(), Some(8));
+  assert_eq!(c.poll_event(), Some(Event::GoAway(8)));
+  assert_eq!(c.poll_event(), None, "one GOAWAY, one event");
+  assert!(
+    !c.is_terminal(),
+    "GOAWAY by itself does not close a connection"
+  );
+  assert!(c.phase.is_handshaking(), "and it moves no phase");
+}
+
+#[test]
+fn server_receives_client_goaway_push_id_and_still_answers() {
+  // A client's GOAWAY carries a push ID, which has no stream-ID form: 3 would be an
+  // H3_ID_ERROR from a server, but from a client it is only a push ID.
+  let mut s = server_handshaking_with_peer_settings();
+  assert_eq!(feed_control(&mut s, &goaway_frame(3)), Ok(()));
+  assert_eq!(s.peer_goaway(), Some(3));
+  assert_eq!(s.poll_event(), Some(Event::GoAway(3)));
+  // The server has no pushes to stop and keeps serving: the request already on
+  // stream 0 is still observed and accepted.
+  deliver_connect_request(&mut s, StreamId::new(0));
+  s.accept_with(&RESPONSE[..])
+    .expect("a request already in flight is still answered");
+  assert!(s.is_established());
+  assert_eq!(s.poll_event(), Some(Event::Established));
+}
+
+#[test]
+fn client_rejects_goaway_that_is_not_a_request_stream_id() {
+  // A server's GOAWAY must carry a client-initiated bidirectional stream ID, low bits
+  // 0b00 (RFC 9114 §7.2.6). 1, 2 and 3 are the other three stream types; 63 is one
+  // of them too.
+  for id in [1u64, 2, 3, 63] {
+    let mut c = client_after_peer_settings(&[0x08, 0x01]);
+    assert_eq!(
+      feed_control(&mut c, &goaway_frame(id)),
+      Err(H3Error::IdError),
+      "GOAWAY({id})"
+    );
+    assert!(c.is_failed(), "GOAWAY({id}) is connection-fatal");
+    assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::IdError)));
+    assert_eq!(
+      c.poll_event(),
+      None,
+      "GOAWAY({id}) raises only the terminal error"
+    );
+    assert_eq!(c.peer_goaway(), None, "a rejected identifier is not kept");
+  }
+}
+
+#[test]
+fn repeated_goaway_with_lower_id_narrows_the_limit() {
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  assert_eq!(feed_control(&mut c, &goaway_frame(8)), Ok(()));
+  assert_eq!(c.poll_event(), Some(Event::GoAway(8)));
+  // The same identifier again is allowed and changes nothing, so it raises nothing.
+  assert_eq!(feed_control(&mut c, &goaway_frame(8)), Ok(()));
+  assert_eq!(c.poll_event(), None, "a repeat raises no event");
+  // A lower one narrows the limit and is raised.
+  assert_eq!(feed_control(&mut c, &goaway_frame(4)), Ok(()));
+  assert_eq!(c.peer_goaway(), Some(4));
+  assert_eq!(c.poll_event(), Some(Event::GoAway(4)));
+  // Down to zero: no request on this connection will be processed.
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert_eq!(c.peer_goaway(), Some(0));
+  assert_eq!(c.poll_event(), Some(Event::GoAway(0)));
+  assert!(!c.is_terminal());
+}
+
+#[test]
+fn server_accepts_the_same_or_lower_client_goaway_push_ids() {
+  // The ordering rule holds for push IDs too: a server takes the same or a lower one.
+  let mut s = server_handshaking_with_peer_settings();
+  for id in [9u64, 9, 5, 0] {
+    assert_eq!(
+      feed_control(&mut s, &goaway_frame(id)),
+      Ok(()),
+      "push ID {id}"
+    );
+  }
+  assert_eq!(s.peer_goaway(), Some(0));
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::GoAway(0)),
+    "one event, carrying the lowest"
+  );
+  assert_eq!(s.poll_event(), None);
+}
+
+#[test]
+fn goaways_before_a_poll_hold_one_event_slot() {
+  // Sixteen lowering GOAWAYs, all before the driver polls — ten in one read, six in
+  // reads of their own — leave ONE queued event carrying the lowest identifier, so a
+  // peer cannot fill the bounded queue with them.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  let mut burst = Vec::new();
+  for id in [64u64, 60, 56, 52, 48, 44, 40, 36, 32, 28] {
+    burst.extend_from_slice(&goaway_frame(id));
+  }
+  assert_eq!(feed_control(&mut c, &burst), Ok(()));
+  for id in [24u64, 20, 16, 12, 8, 4] {
+    assert_eq!(feed_control(&mut c, &goaway_frame(id)), Ok(()));
+  }
+  assert_eq!(c.peer_goaway(), Some(4));
+  assert_eq!(c.poll_event(), Some(Event::GoAway(4)));
+  assert_eq!(c.poll_event(), None, "sixteen GOAWAYs, one event");
+}
+
+#[test]
+fn goaway_flood_does_not_crowd_out_lifecycle_events() {
+  // More GOAWAYs than the event queue has slots, then the peer resets the tunnel: the
+  // GOAWAY notice takes no queue slot, so the `Reset` is queued and comes out first,
+  // and the one coalesced `GoAway` follows it.
+  let tunnel = StreamId::new(0);
+  let mut c = client_open_at_tunnel_boundary(tunnel);
+  for id in (4..=44u64).rev().step_by(4) {
+    assert_eq!(feed_control(&mut c, &goaway_frame(id)), Ok(()));
+  }
+  c.handle_stream_reset(tunnel, 0x010c);
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::Reset(0x010c)),
+    "the lifecycle event is not lost to the GOAWAYs"
+  );
+  assert_eq!(c.poll_event(), Some(Event::GoAway(4)));
+  assert_eq!(c.poll_event(), None);
+}
+
+#[test]
+fn increasing_goaway_is_id_error() {
+  // RFC 9114 §5.2: a larger identifier than previously received is H3_ID_ERROR.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  assert_eq!(feed_control(&mut c, &goaway_frame(4)), Ok(()));
+  assert_eq!(c.poll_event(), Some(Event::GoAway(4)));
+  assert_eq!(
+    feed_control(&mut c, &goaway_frame(8)),
+    Err(H3Error::IdError)
+  );
+  assert!(c.is_failed());
+  assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::IdError)));
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.peer_goaway(),
+    Some(4),
+    "the rejected identifier is not kept"
+  );
+  // A server holds a client's push IDs to the same rule.
+  let mut s = server_handshaking_with_peer_settings();
+  assert_eq!(feed_control(&mut s, &goaway_frame(0)), Ok(()));
+  assert_eq!(
+    feed_control(&mut s, &goaway_frame(1)),
+    Err(H3Error::IdError)
+  );
+  assert!(s.is_failed());
+}
+
+#[test]
+fn increasing_goaway_within_one_read_is_id_error() {
+  // Both frames in one read: the second is still compared with the first, and the
+  // failure leaves only the terminal error — not the `GoAway` the first set up.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  let mut bytes = goaway_frame(4);
+  bytes.extend_from_slice(&goaway_frame(8));
+  assert_eq!(feed_control(&mut c, &bytes), Err(H3Error::IdError));
+  assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::IdError)));
+  assert_eq!(c.poll_event(), None);
+}
+
+#[test]
+fn malformed_goaway_payload_is_frame_error() {
+  // RFC 9114 §7.1: a payload must hold exactly its frame's fields — for GOAWAY one
+  // varint — or it is H3_FRAME_ERROR, on either role.
+  let cases: [(&str, &[u8]); 5] = [
+    ("an empty payload", &[0x07, 0x00]),
+    ("a byte after the varint", &[0x07, 0x02, 0x04, 0x00]),
+    ("a 2-byte varint cut to 1 byte", &[0x07, 0x01, 0x40]),
+    ("a 4-byte varint cut to 2 bytes", &[0x07, 0x02, 0xaa, 0xbb]),
+    (
+      "a payload longer than any varint",
+      &[0x07, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+  ];
+  for (what, bytes) in cases {
+    assert_eq!(
+      feed_after_settings(bytes),
+      Err(H3Error::FrameError),
+      "server: {what}"
+    );
+    assert_eq!(
+      client_feed_after_settings(bytes),
+      Err(H3Error::FrameError),
+      "client: {what}"
+    );
+  }
+}
+
+#[test]
+fn goaway_split_across_reads_reassembles() {
+  // The widest identifier a server can send, 2^62-4, is an 8-byte varint. Fed one
+  // byte per read, every partial read is fine and the frame applies once, whole.
+  let id = crate::varint::MAX - 3;
+  let frame = goaway_frame(id);
+  assert_eq!(frame.len(), 10, "type, length, then an 8-byte varint");
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  for byte in &frame {
+    assert_eq!(feed_control(&mut c, core::slice::from_ref(byte)), Ok(()));
+  }
+  assert_eq!(c.peer_goaway(), Some(id));
+  assert_eq!(c.poll_event(), Some(Event::GoAway(id)));
+  assert_eq!(c.poll_event(), None);
+}
+
+#[test]
+fn client_opens_no_request_after_goaway_even_below_its_id() {
+  // RFC 9114 §5.2: no new request after the peer's GOAWAY, at any stream ID — not
+  // only at or above the GOAWAY's identifier.
+  let mut c = general_client_after_peer_settings();
+  assert_eq!(feed_control(&mut c, &goaway_frame(8)), Ok(()));
+  for id in [0u64, 4, 8, 12] {
+    assert_eq!(
+      c.open_request(StreamId::new(id), &GET_REQUEST[..]),
+      Err(Error::GoingAway),
+      "stream {id}"
+    );
+    assert!(
+      c.stream_is_gone(StreamId::new(id)),
+      "stream {id} was not registered"
+    );
+  }
+  assert!(
+    c.poll_transmit().is_none(),
+    "no request HEADERS were enqueued"
+  );
+  assert!(!c.is_terminal(), "refusing a request is not a teardown");
+}
+
+#[test]
+fn open_with_after_goaway_is_going_away() {
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+  assert!(!c.request_sent, "the CONNECT request stays unsent");
+  assert!(c.poll_transmit().is_none(), "no OpenRequest was enqueued");
+}
+
+#[test]
+fn goaway_withdraws_a_connect_request_not_yet_handed_to_the_driver() {
+  // `open_with` queued the CONNECT request, and the GOAWAY arrives before the driver
+  // polled it. Yielding the `OpenRequest` now would tell the driver to open a request
+  // stream after receipt, which RFC 9114 §5.2 forbids, so it is withdrawn and
+  // `open_with` refuses from then on.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  let mut kinds = Vec::new();
+  while let Some(t) = c.poll_transmit() {
+    kinds.push(t.kind());
+  }
+  assert!(
+    !kinds.contains(&StreamKind::OpenRequest),
+    "the unsent CONNECT request is withdrawn, got {kinds:?}"
+  );
+  assert!(!c.request_sent, "it counts as never sent");
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+}
+
+#[test]
+fn goaway_leaves_a_handed_over_connect_request_to_finish() {
+  // A CONNECT request the driver already holds — here partly written — was initiated
+  // before the GOAWAY arrived: it is not withdrawn, its remainder is re-yielded, and
+  // the repeat `open_with` stays the idempotent no-op.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  let total = {
+    let t = c.poll_transmit().expect("the CONNECT request");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    t.len()
+  };
+  c.consume_transmit(1);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  {
+    let t = c.poll_transmit().expect("the rest of the CONNECT request");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    assert_eq!(t.len(), total - 1, "resumed after the written byte");
+  }
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Ok(()));
+  assert!(c.poll_transmit().is_none(), "sent once, not resent");
+}
+
+#[test]
+fn client_requests_racing_a_goaway() {
+  // Requests opened before the GOAWAY arrived are in transit (RFC 9114 §5.2). The
+  // one below its identifier keeps working; the one at it is not withdrawn by the
+  // core — the server rejects it, which arrives as an ordinary stream reset — and
+  // nothing new is opened.
+  let mut c = general_client_after_peer_settings();
+  let below = StreamId::new(4);
+  let at = StreamId::new(8);
+  c.open_request(below, &GET_REQUEST[..]).expect("open below");
+  c.open_request(at, &GET_REQUEST[..]).expect("open at");
+  assert_eq!(feed_control(&mut c, &goaway_frame(8)), Ok(()));
+  assert_eq!(c.poll_event(), Some(Event::GoAway(8)));
+  let mut headers = Vec::new();
+  while let Some(t) = c.poll_transmit() {
+    if let StreamKind::Existing(id) = t.kind() {
+      headers.push(id);
+    }
+  }
+  assert_eq!(
+    headers,
+    std::vec![below, at],
+    "the GOAWAY purges no request already committed"
+  );
+  c.send_data_on(below, bytes::Bytes::from_static(b"body"))
+    .expect("below the limit, the request continues");
+  c.handle_stream_reset(at, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(at), "the rejected request is freed");
+  assert!(!c.stream_is_gone(below), "the one below is untouched");
+  assert!(!c.is_terminal());
+  assert_eq!(
+    c.open_request(StreamId::new(12), &GET_REQUEST[..]),
+    Err(Error::GoingAway)
+  );
+}
+
+#[test]
+fn goaway_on_an_open_tunnel_keeps_it_open_and_close_unchanged() {
+  // An accepted request completes: a GOAWAY above the tunnel's stream leaves the
+  // tunnel open and DATA flowing, and `close()` behaves exactly as before — one FIN,
+  // `Closing`, the send paths `Closed`.
+  let tunnel = StreamId::new(0);
+  let mut c = client_open_at_tunnel_boundary(tunnel);
+  assert_eq!(feed_control(&mut c, &goaway_frame(4)), Ok(()));
+  assert_eq!(c.poll_event(), Some(Event::GoAway(4)));
+  assert!(
+    c.is_established(),
+    "GOAWAY by itself does not close a connection"
+  );
+  c.send_data(b"still flowing")
+    .expect("the accepted tunnel keeps sending");
+  let mut data = 0usize;
+  while let Some(t) = c.poll_transmit() {
+    if t.kind() == StreamKind::Existing(tunnel) && !t.fin() {
+      data += 1;
+    }
+  }
+  assert_eq!(data, 1, "the DATA went out on the tunnel");
+  c.close();
+  assert!(c.is_terminal(), "close() enters Closing as before");
+  let mut fins = 0usize;
+  while let Some(t) = c.poll_transmit() {
+    if t.kind() == StreamKind::Existing(tunnel) && t.fin() {
+      fins += 1;
+    }
+  }
+  assert_eq!(fins, 1, "close() sends exactly one FIN");
+  c.close();
+  assert!(c.poll_transmit().is_none(), "a second close() is a no-op");
+  assert_eq!(c.send_data(b"late"), Err(Error::Closed));
+  // A lower GOAWAY arriving while Closing is still parsed.
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert_eq!(c.peer_goaway(), Some(0));
+}
+
+// ── GOAWAY, the sending side (RFC 9114 §5.2 / §7.2.6) ──────────────────────────
+//
+// `goaway()` sends our own GOAWAY on our control stream: a server's carries the
+// stream ID just above every request it accepted and rejects later arrivals at or
+// above it; a client's carries push ID 0 and stops its own new requests.
+
+/// Starts `c` and drains its setup transmits the way a driver does — opening each
+/// uni stream it asks for and reporting the id it got — numbering them from
+/// `first_id` in steps of 4, QUIC's spacing between one endpoint's uni streams.
+/// Returns the id our control stream got.
+fn start_and_open_setup<Ro: Role, Mo: Mode>(
+  c: &mut StaticConnection<Ro, Mo>,
+  first_id: u64,
+) -> StreamId {
+  c.start().expect("start");
+  let mut opened = Vec::new();
+  while let Some(t) = c.poll_transmit() {
+    if let StreamKind::OpenUni(role) = t.kind() {
+      opened.push(role);
+    }
+  }
+  let mut control = None;
+  for (role, n) in opened.into_iter().zip(0u64..) {
+    let id = StreamId::new(first_id + 4 * n);
+    c.provide_stream(role, id);
+    if role == StreamRole::ControlOut {
+      control = Some(id);
+    }
+  }
+  control.expect("start opens a control stream")
+}
+
+#[test]
+fn client_goaway_carries_push_id_zero_on_its_control_stream() {
+  let mut c = Connection::<Client>::new();
+  let control = start_and_open_setup(&mut c, 2);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  {
+    let t = c.poll_transmit().expect("the GOAWAY is enqueued at once");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00], "GOAWAY carrying push ID 0");
+    assert!(!t.fin(), "the control stream is never closed");
+  }
+  assert!(c.poll_transmit().is_none());
+  // The identifier is fixed by the first call: a repeat returns it, sends nothing.
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  assert!(c.poll_transmit().is_none(), "one GOAWAY, sent once");
+  assert!(
+    !c.is_terminal(),
+    "GOAWAY by itself does not close a connection"
+  );
+}
+
+#[test]
+fn server_goaway_is_the_stream_id_above_every_accepted_request() {
+  // Nothing accepted yet: GOAWAY(0) — no request will be processed.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  assert_eq!(s.goaway(), Ok(Some(0)));
+  // Requests 0, 8 and 4 accepted, in that order (QUIC streams arrive in any order):
+  // GOAWAY(12), the next request stream after 8.
+  let mut s = Connection::<Server, General>::new();
+  let control = start_and_open_setup(&mut s, 7);
+  for id in [0u64, 8, 4] {
+    s.provide_stream(StreamRole::Request, StreamId::new(id));
+  }
+  assert_eq!(s.goaway(), Ok(Some(12)));
+  let t = s.poll_transmit().expect("the GOAWAY is enqueued at once");
+  assert_eq!(t.kind(), StreamKind::Existing(control));
+  assert_eq!(
+    t.bytes(),
+    &[0x07, 0x01, 0x0c],
+    "GOAWAY carrying stream ID 12"
+  );
+  assert!(!t.fin(), "the control stream is never closed");
+}
+
+#[test]
+fn server_rejects_requests_at_or_above_its_goaway_and_serves_those_below() {
+  // Requests racing the shutdown. 0 and 8 were accepted, so GOAWAY(12). Then the
+  // client's in-flight requests arrive: 4 is below, a request the GOAWAY said might
+  // be processed, so it is accepted; 12 and 16 are at or above it, so each is reset
+  // with H3_REQUEST_REJECTED (RFC 9114 §4.1.1) and never registered.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
+  for id in [0u64, 8] {
+    s.provide_stream(StreamRole::Request, StreamId::new(id));
+  }
+  assert_eq!(s.goaway(), Ok(Some(12)));
+  assert_eq!(drain_transmits(&mut s), 1, "the GOAWAY");
+  for id in [4u64, 12, 16] {
+    s.provide_stream(StreamRole::Request, StreamId::new(id));
+  }
+  let mut resets = Vec::new();
+  while let Some(t) = s.poll_transmit() {
+    if let StreamKind::ResetStream { id, code } = t.kind() {
+      resets.push((id.get(), code));
+    }
+  }
+  let rejected = H3Error::RequestRejected.code();
+  assert_eq!(resets, std::vec![(12, rejected), (16, rejected)]);
+  assert!(s.stream_is_gone(StreamId::new(12)) && s.stream_is_gone(StreamId::new(16)));
+  assert!(
+    !s.stream_is_gone(StreamId::new(4)),
+    "a request below the GOAWAY is accepted"
+  );
+  // The rejected request's HEADERS, already in flight, are absorbed: not misread as
+  // a new uni stream, and not an error.
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut sc = std::vec![0u8; 512];
+  {
+    let mut frames = s
+      .handle_stream(StreamId::new(12), &get, &mut sc)
+      .expect("late bytes on a rejected stream are absorbed");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  // The request below the GOAWAY, and those accepted before it, are all served.
+  for id in [0u64, 4, 8] {
+    let id = StreamId::new(id);
+    {
+      let mut frames = s.handle_stream(id, &get, &mut sc).expect("request HEADERS");
+      let mut saw = false;
+      while let Some(f) = frames.next().expect("request frame") {
+        if let Frame::Request(mut hs) = f {
+          saw = true;
+          while hs.next().expect("request header").is_some() {}
+        }
+      }
+      assert!(saw, "stream {} yields its request", id.get());
+    }
+    s.send_response(id, &RESPONSE[..], true)
+      .expect("an accepted request is answered");
+  }
+  assert!(!s.is_terminal(), "the shutdown is graceful");
+}
+
+#[test]
+fn a_burst_of_requests_after_goaway_does_not_fail_the_connection() {
+  // More in-flight requests at or above the GOAWAY than the reset channel holds, all
+  // before the driver polls. The explicit resets are best effort (RFC 9114 §5.2 asks
+  // for them with a SHOULD), so the overflow skips its reset instead of failing the
+  // graceful shutdown with H3_EXCESSIVE_LOAD; every stream is still rejected.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  assert_eq!(s.goaway(), Ok(Some(0)));
+  drain_transmits(&mut s);
+  for n in 0..8u64 {
+    s.provide_stream(StreamRole::Request, StreamId::new(4 * n));
+  }
+  assert!(!s.is_failed(), "a burst at shutdown is not excessive load");
+  for n in 0..8u64 {
+    assert!(
+      s.stream_is_gone(StreamId::new(4 * n)),
+      "stream {} is rejected",
+      4 * n
+    );
+  }
+  let mut resets = 0usize;
+  while let Some(t) = s.poll_transmit() {
+    if t.kind().is_reset_stream() {
+      resets += 1;
+    }
+  }
+  assert_eq!(
+    resets,
+    super::queue::RESET_CAP,
+    "as many explicit resets as the channel holds"
+  );
+}
+
+#[test]
+fn server_goaway_keeps_the_accepted_tunnel_and_its_close() {
+  // A CONNECT tunnel server. The tunnel (stream 0) was accepted before the GOAWAY, so
+  // GOAWAY(4) leaves it to establish, carry DATA and close exactly as before — one
+  // FIN, `Closing`, the send paths `Closed` — while a second request stream at 4 is
+  // rejected.
+  let mut s = Connection::<Server>::new();
+  let control = start_and_open_setup(&mut s, 7);
+  assert_eq!(
+    feed_control(&mut s, &peer_control_settings(&[0x08, 0x01])),
+    Ok(())
+  );
+  let tunnel = StreamId::new(0);
+  s.provide_stream(StreamRole::Request, tunnel);
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  s.provide_stream(StreamRole::Request, StreamId::new(4));
+  deliver_connect_request(&mut s, tunnel);
+  s.accept_with(&RESPONSE[..])
+    .expect("the tunnel accepted before the GOAWAY establishes");
+  assert!(s.is_established());
+  s.send_data(b"tunnel").expect("DATA flows on the tunnel");
+  s.close();
+  let mut resets = Vec::new();
+  let mut goaways = 0usize;
+  let mut tunnel_fins = 0usize;
+  while let Some(t) = s.poll_transmit() {
+    match t.kind() {
+      StreamKind::ResetStream { id, code } => resets.push((id, code)),
+      StreamKind::Existing(id) if id == control => {
+        assert_eq!(
+          t.bytes(),
+          &[0x07, 0x01, 0x04],
+          "GOAWAY carrying stream ID 4"
+        );
+        goaways += 1;
+      }
+      StreamKind::Existing(id) if id == tunnel && t.fin() => tunnel_fins += 1,
+      _ => {}
+    }
+  }
+  assert_eq!(
+    resets,
+    std::vec![(StreamId::new(4), H3Error::RequestRejected.code())]
+  );
+  assert_eq!(goaways, 1);
+  assert_eq!(tunnel_fins, 1, "close() sends exactly one FIN, as before");
+  assert!(s.is_terminal(), "close() enters Closing, as before");
+  assert_eq!(s.send_data(b"late"), Err(Error::Closed));
+  assert_eq!(s.poll_event(), Some(Event::Established));
+  assert_eq!(s.poll_event(), None, "a rejection raises no event");
+}
+
+#[test]
+fn client_opens_no_request_after_its_own_goaway() {
+  let mut c = general_client_after_peer_settings();
+  c.open_request(StreamId::new(0), &GET_REQUEST[..])
+    .expect("open before the GOAWAY");
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  assert_eq!(
+    c.open_request(StreamId::new(4), &GET_REQUEST[..]),
+    Err(Error::GoingAway)
+  );
+  assert!(c.stream_is_gone(StreamId::new(4)), "nothing was registered");
+  c.send_data_on(StreamId::new(0), bytes::Bytes::from_static(b"body"))
+    .expect("the request opened before the GOAWAY continues");
+}
+
+#[test]
+fn client_goaway_rejects_none_of_its_own_requests() {
+  // A client's GOAWAY carries a push ID, so the server's rule — reject new request
+  // streams at or above the identifier — must not apply to it: the CONNECT request it
+  // sent before is still registered when the driver reports the stream.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  let tunnel = StreamId::new(0);
+  c.provide_stream(StreamRole::Request, tunnel);
+  assert_eq!(c.tunnel_id, Some(tunnel), "registered as the tunnel");
+  assert!(!c.stream_is_gone(tunnel));
+  let mut resets = 0usize;
+  while let Some(t) = c.poll_transmit() {
+    if t.kind().is_reset_stream() {
+      resets += 1;
+    }
+  }
+  assert_eq!(resets, 0, "nothing was rejected");
+}
+
+#[test]
+fn goaway_waits_for_the_control_stream_then_goes_out_once() {
+  // Called before the driver provided our control stream's id, the GOAWAY has no
+  // stream to go on yet: the shutdown takes effect at once, and the frame follows as
+  // soon as the id is known — after the SETTINGS that open that stream.
+  let mut c = Connection::<Client>::new();
+  c.start().expect("start");
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  let mut setup = Vec::new();
+  while let Some(t) = c.poll_transmit() {
+    setup.push(t.kind());
+  }
+  assert_eq!(setup.len(), 3, "only the setup transmits, no GOAWAY yet");
+  assert!(setup.iter().all(|k| k.is_open_uni()));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  {
+    let t = c
+      .poll_transmit()
+      .expect("the GOAWAY follows once the control stream is known");
+    assert_eq!(t.kind(), StreamKind::Existing(StreamId::new(2)));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  assert!(c.poll_transmit().is_none(), "sent once");
+}
+
+#[test]
+fn goaway_under_a_full_ring_is_deferred_not_lost() {
+  // A ring with room for the three setup transmits only: the GOAWAY cannot be
+  // enqueued until one of them drains, and then goes out once, after them.
+  let mut request_headers = [0u8; HDR_CAP];
+  let mut control_payload = [0u8; CTRL_CAP];
+  let mut tx_bytes = [0u8; super::queue::TX_CAP * 3];
+  let mut event_slots = [None; EVENT_QUEUE_CAP];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut c = BorrowedConnection::<Client>::with_buffers(
+    &mut request_headers[..],
+    &mut control_payload[..],
+    &mut tx_bytes[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  c.start().expect("three setup transmits fit");
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  assert_eq!(
+    c.goaway(),
+    Ok(Some(0)),
+    "the shutdown begins even with no room to send it"
+  );
+  let mut sent = Vec::new();
+  while let Some(t) = c.poll_transmit() {
+    sent.push((t.kind(), t.bytes().to_vec()));
+  }
+  assert_eq!(sent.len(), 4, "the three setup transmits, then the GOAWAY");
+  assert_eq!(
+    sent[3],
+    (
+      StreamKind::Existing(StreamId::new(2)),
+      std::vec![0x07, 0x01, 0x00]
+    )
+  );
+}
+
+#[test]
+fn goaway_before_start_or_after_failure_is_closed() {
+  let mut c = Connection::<Client>::new();
+  assert_eq!(
+    c.goaway(),
+    Err(Error::Closed),
+    "no SETTINGS have gone out for it to follow"
+  );
+  // A GOAWAY still waiting for its control stream when the connection fails is never
+  // sent: a failed connection emits nothing.
+  c.start().expect("start");
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  drain_transmits(&mut c);
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(6));
+  assert!(c.is_failed(), "a second control stream is fatal");
+  assert!(c.poll_transmit().is_none(), "no GOAWAY after the failure");
+  assert_eq!(c.goaway(), Err(Error::Closed));
+}
+
+#[test]
+fn goaway_after_close_still_goes_out_and_the_close_is_unchanged() {
+  // The control stream outlives a closed tunnel, so a GOAWAY may follow close(); the
+  // close's single FIN is unaffected.
+  let tunnel = StreamId::new(0);
+  let mut c = client_open_at_tunnel_boundary(tunnel);
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  c.close();
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  let mut fins = 0usize;
+  let mut goaways = 0usize;
+  while let Some(t) = c.poll_transmit() {
+    match t.kind() {
+      StreamKind::Existing(id) if id == tunnel && t.fin() => fins += 1,
+      StreamKind::Existing(id) if id == StreamId::new(2) => goaways += 1,
+      _ => {}
+    }
+  }
+  assert_eq!((fins, goaways), (1, 1));
+  assert!(c.is_terminal(), "still Closing");
+}
+
+#[test]
+fn server_goaway_reaches_the_client_end_to_end() {
+  // Through the harness: the server's GOAWAY travels its control stream to the
+  // client, which raises it and opens no new request, while the request accepted
+  // before it completes.
+  let mut h: Harness<General> = Harness::new();
+  h.exchange_settings();
+  let accepted = StreamId::new(8);
+  h.client
+    .open_request(accepted, &GET_REQUEST[..])
+    .expect("open");
+  h.pump();
+  assert_eq!(h.server_request_ids, std::vec![accepted]);
+  assert_eq!(h.server.goaway(), Ok(Some(12)));
+  h.pump();
+  assert_eq!(h.client_goaway, Some(12));
+  assert_eq!(h.client.peer_goaway(), Some(12));
+  assert_eq!(
+    h.client.open_request(StreamId::new(12), &GET_REQUEST[..]),
+    Err(Error::GoingAway)
+  );
+  h.server
+    .send_response(accepted, &RESPONSE[..], true)
+    .expect("the accepted request is answered");
+  h.server
+    .send_data_on(accepted, bytes::Bytes::from_static(b"done"))
+    .expect("its body flows");
+  h.pump();
+  assert_eq!(h.client_rx_for(accepted), b"done");
+  assert!(!h.client.is_terminal() && !h.server.is_terminal());
+}
+
+#[test]
+fn client_goaway_reaches_the_server_end_to_end() {
+  let mut h: Harness<General> = Harness::new();
+  h.exchange_settings();
+  assert_eq!(h.client.goaway(), Ok(Some(0)));
+  h.pump();
+  assert_eq!(h.server_goaway, Some(0));
+  assert_eq!(h.server.peer_goaway(), Some(0));
+  assert!(!h.server.is_terminal());
+}
+
+// ── GOAWAY's interactions with stream IDs, the rings and the event queue ───────────
+
+#[test]
+fn server_sends_no_goaway_once_request_stream_ids_are_spent() {
+  // A request accepted on the last client-initiated bidirectional stream ID, 2^62-4,
+  // leaves no larger one for a GOAWAY to carry. Saturating onto that same ID would
+  // tell the client a request the server processed was rejected, inviting a retry of
+  // a request that may have run. RFC 9114 §5.2 lets the server send none instead: the
+  // client can open no further request.
+  let last = crate::varint::MAX - 3;
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  s.provide_stream(StreamRole::Request, StreamId::new(last));
+  assert_eq!(s.goaway(), Ok(None), "no ID above the last request stream");
+  assert!(s.poll_transmit().is_none(), "and no GOAWAY frame");
+  assert_eq!(s.goaway(), Ok(None), "the same on a repeat");
+  // An id past the QUIC range spends them too: the largest `u64` that is a
+  // client-initiated bidirectional ID.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  s.provide_stream(StreamRole::Request, StreamId::new(u64::MAX - 3));
+  assert_eq!(s.goaway(), Ok(None));
+  // One request stream before the last: the last is still free, so it is the bound.
+  let mut s = Connection::<Server, General>::new();
+  let control = start_and_open_setup(&mut s, 7);
+  s.provide_stream(StreamRole::Request, StreamId::new(last - 4));
+  assert_eq!(s.goaway(), Ok(Some(last)));
+  let t = s.poll_transmit().expect("the GOAWAY");
+  assert_eq!(t.kind(), StreamKind::Existing(control));
+}
+
+#[test]
+fn a_pending_goaway_goes_out_once_purged_slots_free_the_ring() {
+  // The ring is full of one accepted stream's response, so `goaway()` defers its
+  // frame; the stream is then reset, which purges every slot. Those slots still count
+  // until the head passes them, so the retry must reclaim them first: otherwise it
+  // finds no room, the poll after it empties the ring, and `poll_transmit` reports
+  // nothing to send while the GOAWAY is ready.
+  let mut s = Connection::<Server, General>::new();
+  let control = start_and_open_setup(&mut s, 7);
+  assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
+  let id = StreamId::new(0);
+  s.provide_stream(StreamRole::Request, id);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut sc = std::vec![0u8; 512];
+  {
+    let mut frames = s.handle_stream(id, &get, &mut sc).expect("request HEADERS");
+    while frames.next().expect("request frame").is_some() {}
+  }
+  s.send_response(id, &RESPONSE[..], true)
+    .expect("final response");
+  while s
+    .send_data_on(id, bytes::Bytes::from_static(b"body"))
+    .is_ok()
+  {}
+  assert_eq!(
+    s.send_data_on(id, bytes::Bytes::from_static(b"body")),
+    Err(Error::WouldBlock),
+    "the ring is full"
+  );
+  assert_eq!(s.goaway(), Ok(Some(4)), "deferred: no room for the frame");
+  s.reset_stream(id, 0x010c);
+  let first = s.poll_transmit().map(|t| t.kind());
+  assert_eq!(first, Some(StreamKind::ResetStream { id, code: 0x010c }));
+  let stop = s.poll_transmit().map(|t| t.kind());
+  assert_eq!(stop, Some(StreamKind::StopSending { id, code: 0x010c }));
+  let next = s.poll_transmit().map(|t| (t.kind(), t.bytes().to_vec()));
+  assert_eq!(
+    next,
+    Some((StreamKind::Existing(control), std::vec![0x07, 0x01, 0x04])),
+    "the GOAWAY, not an idle ring"
+  );
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn rejected_streams_closed_before_their_abort_is_polled_never_fail() {
+  // Each rejected stream's FIN arrives before its abort is polled, six times over. A
+  // rejection keeps no per-stream state — the fixed GOAWAY cutoff decides it, and the
+  // rejected id is never registered — so nothing accumulates, and the stream's late
+  // bytes and close are absorbed as a spent request id.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
+  s.provide_stream(StreamRole::Request, StreamId::new(0));
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  drain_transmits(&mut s);
+  for n in 1..=6u64 {
+    let id = StreamId::new(4 * n);
+    s.provide_stream(StreamRole::Request, id);
+    s.handle_stream_fin(id);
+    drain_transmits(&mut s);
+  }
+  assert!(!s.is_failed());
+  // Late bytes on a rejected stream are still absorbed. These would read as a second
+  // control stream — an H3_STREAM_CREATION_ERROR — if misrouted as a new uni stream.
+  let mut sc = [0u8; 64];
+  {
+    let mut frames = s
+      .handle_stream(StreamId::new(4), &[0x00, 0x04, 0x00], &mut sc)
+      .expect("absorbed");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  s.handle_stream_reset(StreamId::new(4), 0x010c);
+  assert!(!s.is_failed(), "nothing on a rejected stream is misrouted");
+  assert_eq!(s.poll_event(), None);
+}
+
+#[test]
+fn a_required_reset_displaces_a_best_effort_rejection() {
+  // Four rejections after the GOAWAY fill the reset channel with best-effort aborts.
+  // A required reset of an accepted stream must still go out: it takes one of their
+  // places instead of failing the connection with H3_EXCESSIVE_LOAD.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  let accepted = StreamId::new(0);
+  s.provide_stream(StreamRole::Request, accepted);
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  drain_transmits(&mut s);
+  for n in 1..=4u64 {
+    s.provide_stream(StreamRole::Request, StreamId::new(4 * n));
+  }
+  s.reset_stream(accepted, 0x010c);
+  assert!(!s.is_failed(), "a required reset is not excessive load");
+  let mut resets = Vec::new();
+  while let Some(t) = s.poll_transmit() {
+    if let StreamKind::ResetStream { id, code } = t.kind() {
+      resets.push((id.get(), code));
+    }
+  }
+  assert!(
+    resets.contains(&(0, 0x010c)),
+    "the required reset goes out: {resets:?}"
+  );
+  assert_eq!(resets.len(), 4, "in one rejection's place: {resets:?}");
+}
+
+#[test]
+fn goaway_notice_and_lifecycle_events_never_displace_each_other() {
+  // A caller-sized event queue of ONE slot. The GOAWAY notice is kept apart from it:
+  // `Established` filling the slot cannot lose the notice, and an undelivered notice
+  // cannot take the slot a later `PeerClosed` needs.
+  let mut request_headers = [0u8; HDR_CAP];
+  let mut control_payload = [0u8; CTRL_CAP];
+  let mut tx_bytes = [0u8; TX_BYTES_CAP];
+  let mut event_slots = [None; 1];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut c = BorrowedConnection::<Client>::with_buffers(
+    &mut request_headers[..],
+    &mut control_payload[..],
+    &mut tx_bytes[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  c.start().expect("start");
+  while c.poll_transmit().is_some() {}
+  let control = StreamId::new(3);
+  let settings = peer_control_settings(&[0x08, 0x01]);
+  let mut sc = std::vec![0u8; 512];
+  {
+    let mut frames = c
+      .handle_stream(control, &settings, &mut sc)
+      .expect("peer SETTINGS");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  while c.poll_transmit().is_some() {}
+  let tunnel = StreamId::new(0);
+  c.provide_stream(StreamRole::Request, tunnel);
+  let response = request_headers_frame(&RESPONSE[..]);
+  {
+    let mut frames = c
+      .handle_stream(tunnel, &response, &mut sc)
+      .expect("response");
+    while frames.next().expect("response frame").is_some() {}
+  }
+  // `Established` fills the one slot, and a GOAWAY arrives before it is polled.
+  let goaway = goaway_frame(4);
+  {
+    let mut frames = c.handle_stream(control, &goaway, &mut sc).expect("GOAWAY");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  assert_eq!(c.poll_event(), Some(Event::Established));
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::GoAway(4)),
+    "not lost behind Established"
+  );
+  assert_eq!(c.poll_event(), None);
+  // A lower GOAWAY, left unpolled, then the peer's clean FIN on the tunnel.
+  let lower = goaway_frame(0);
+  {
+    let mut frames = c.handle_stream(control, &lower, &mut sc).expect("GOAWAY");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  c.handle_stream_fin(tunnel);
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::PeerClosed),
+    "not blocked by the pending notice"
+  );
+  assert_eq!(c.poll_event(), Some(Event::GoAway(0)));
+  assert_eq!(c.poll_event(), None);
+}
+
+#[test]
+fn goaway_after_a_close_before_start_is_closed() {
+  // Closed before `start`, the connection never opens its control stream — `start`
+  // refuses once `Closing` — so a GOAWAY could never be sent: it is refused rather
+  // than promised.
+  let mut c = Connection::<Client>::new();
+  c.close();
+  assert_eq!(c.goaway(), Err(Error::Closed));
+  assert_eq!(c.start(), Err(Error::Closed));
+  // Closed after `start`, the control stream exists, so the GOAWAY is still allowed.
+  let mut c = Connection::<Client>::new();
+  c.start().expect("start");
+  c.close();
+  assert_eq!(c.goaway(), Ok(Some(0)));
+}
+
+#[test]
+fn a_rejected_request_is_aborted_in_both_directions() {
+  // RFC 9114 §4.1.1: a cancelled request is ended in every direction still open, so a
+  // rejected request that may still be sending its body gets STOP_SENDING after the
+  // RESET_STREAM, both H3_REQUEST_REJECTED.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  s.provide_stream(StreamRole::Request, StreamId::new(0));
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  drain_transmits(&mut s);
+  let rejected = StreamId::new(8);
+  s.provide_stream(StreamRole::Request, rejected);
+  let code = H3Error::RequestRejected.code();
+  let first = s.poll_transmit().map(|t| t.kind());
+  let second = s.poll_transmit().map(|t| t.kind());
+  assert_eq!(first, Some(StreamKind::ResetStream { id: rejected, code }));
+  assert_eq!(second, Some(StreamKind::StopSending { id: rejected, code }));
+  assert!(s.poll_transmit().is_none());
+}
+
+// ── GOAWAY scheduling, withdrawal and signal-cleanup tests ──────────────────────
+
+fn transmit_all_bytes(t: &Transmit<'_>) -> Vec<u8> {
+  let mut out = Vec::new();
+  for seg in t.segments() {
+    out.extend_from_slice(seg);
+  }
+  out
+}
+
+/// A General-mode server past setup and peer SETTINGS, with request stream 0
+/// accepted, its GET request observed, and its 200 response HEADERS already drained.
+/// Returns `(server, control_out_id, accepted_stream_id)`.
+fn server_ready_for_response_data() -> (StaticConnection<Server, General>, StreamId, StreamId) {
+  let mut s = Connection::<Server, General>::new();
+  let control = start_and_open_setup(&mut s, 7);
+  assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
+  let accepted = StreamId::new(0);
+  s.provide_stream(StreamRole::Request, accepted);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut sc = std::vec![0u8; 512];
+  {
+    let mut frames = s
+      .handle_stream(accepted, &get, &mut sc)
+      .expect("request HEADERS");
+    while frames.next().expect("request frame").is_some() {}
+  }
+  s.send_response(accepted, &RESPONSE[..], true)
+    .expect("final response");
+  assert_eq!(drain_transmits(&mut s), 1, "response HEADERS drained");
+  (s, control, accepted)
+}
+
+#[test]
+fn goaway_withdraws_a_zero_progress_polled_connect_request() {
+  // After `open_with`, the driver polls `OpenRequest` while QUIC has no bidi stream
+  // credit, reports `consume_transmit(0)` without registering a stream, and GOAWAY
+  // arrives. The unstarted `OpenRequest` must be withdrawn so the next poll does not
+  // tell the driver to open a stream after GOAWAY (RFC 9114 §5.2).
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+  }
+  c.consume_transmit(0);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert!(
+    c.poll_transmit().is_none(),
+    "zero-progress unallocated OpenRequest is withdrawn"
+  );
+  assert!(!c.request_sent, "request counts as unsent once withdrawn");
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+
+  // Sibling ordering: GOAWAY arrives while `OpenRequest` is lent, before the driver
+  // reports `consume_transmit(0)` with no stream allocated.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+  }
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  c.consume_transmit(0);
+  assert!(
+    c.poll_transmit().is_none(),
+    "zero-progress consume after GOAWAY withdraws unallocated OpenRequest"
+  );
+  assert!(!c.request_sent);
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+}
+
+#[test]
+fn goaway_preserves_a_zero_progress_connect_request_once_stream_is_allocated() {
+  // Once the driver has opened the QUIC stream and registered it via `provide_stream`,
+  // a zero-byte write (`consume_transmit(0)` from stream flow control) must still be
+  // preserved after GOAWAY so the allocated stream receives its HEADERS.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  let total = {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    t.len()
+  };
+  let req_id = StreamId::new(0);
+  c.provide_stream(StreamRole::Request, req_id);
+  c.consume_transmit(0);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  {
+    let t = c
+      .poll_transmit()
+      .expect("allocated stream still receives its HEADERS");
+    assert_eq!(t.kind(), StreamKind::Existing(req_id));
+    assert_eq!(t.len(), total);
+  }
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Ok(()));
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn rejection_signal_with_zero_consume_does_not_duplicate_written_data() {
+  // Fully write a response DATA frame using implicit acknowledgment, then
+  // reject a late request, poll its `ResetStream` and `StopSending`, and report
+  // `consume_transmit(0)` for the empty signal. The DATA frame must already have been
+  // reclaimed before the rejection signal returned, so it is never re-emitted.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  assert_eq!(drain_transmits(&mut s), 1, "GOAWAY drained");
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"payload"))
+    .expect("queue response DATA");
+  {
+    let t = s.poll_transmit().expect("response DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+  }
+  // Implicit acknowledgment: driver wrote all bytes without calling consume_transmit.
+  let late = StreamId::new(4);
+  s.provide_stream(StreamRole::Request, late);
+  let rejected = H3Error::RequestRejected.code();
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: late,
+      code: rejected
+    })
+  );
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: late,
+      code: rejected
+    })
+  );
+  s.consume_transmit(0);
+  assert!(
+    s.poll_transmit().is_none(),
+    "zero-byte consume on StopSending must not re-yield already-written DATA"
+  );
+
+  // Sibling: a partially written DATA frame stays intact across rejection signals whose
+  // driver calls `consume_transmit(0)`.
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"hello world"))
+    .expect("queue second DATA");
+  let total = {
+    let t = s.poll_transmit().expect("second DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+    t.len()
+  };
+  s.consume_transmit(3);
+  let late2 = StreamId::new(8);
+  s.provide_stream(StreamRole::Request, late2);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: late2,
+      code: rejected
+    })
+  );
+  s.consume_transmit(0);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: late2,
+      code: rejected
+    })
+  );
+  s.consume_transmit(0);
+  {
+    let t = s.poll_transmit().expect("remaining DATA resumes");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+    assert_eq!(t.len(), total - 3, "exact unwritten remainder");
+  }
+  assert!(s.poll_transmit().is_none());
+
+  // Sibling: implicit-ack DATA followed by a stalled GOAWAY (`consume_transmit(0)` on
+  // GOAWAY) must not rewind the already-written DATA frame either.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"once"))
+    .expect("queue DATA");
+  {
+    let t = s.poll_transmit().expect("DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+  }
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  {
+    let t = s.poll_transmit().expect("GOAWAY");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+  }
+  s.consume_transmit(0);
+  {
+    let t = s.poll_transmit().expect("GOAWAY retried, not DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+  }
+  assert!(s.poll_transmit().is_none(), "DATA was never duplicated");
+}
+
+#[test]
+fn flow_controlled_response_does_not_delay_goaway() {
+  // An accepted response exhausts its QUIC stream credit (`consume_transmit(0)`),
+  // keeping its DATA at the head of the byte ring. `goaway()` must still reach the
+  // control stream on the next poll, and the blocked DATA resumes afterwards.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"blocked response"))
+    .expect("queue DATA");
+  let expected_data = {
+    let t = s.poll_transmit().expect("initial DATA offer");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+    transmit_all_bytes(&t)
+  };
+  s.consume_transmit(0);
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  {
+    let t = s
+      .poll_transmit()
+      .expect("GOAWAY scheduled independently of blocked DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+    assert!(!t.fin());
+  }
+  {
+    let t = s
+      .poll_transmit()
+      .expect("blocked DATA resumes after GOAWAY");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+    assert_eq!(transmit_all_bytes(&t), expected_data);
+  }
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn flow_controlled_client_request_does_not_delay_goaway() {
+  // Client-role counterpart of `flow_controlled_response_does_not_delay_goaway`: a
+  // flow-controlled request body on stream 0 cannot delay the client's GOAWAY(0) on its
+  // control stream.
+  let mut c = Connection::<Client, General>::new();
+  let control = start_and_open_setup(&mut c, 2);
+  assert_eq!(feed_control(&mut c, &peer_control_settings(&[])), Ok(()));
+  let req = StreamId::new(0);
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1, "request HEADERS drained");
+  c.send_data_on(req, bytes::Bytes::from_static(b"blocked upload"))
+    .expect("queue request DATA");
+  let expected_data = {
+    let t = c.poll_transmit().expect("request DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(req));
+    transmit_all_bytes(&t)
+  };
+  c.consume_transmit(0);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  {
+    let t = c
+      .poll_transmit()
+      .expect("client GOAWAY goes out immediately");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  {
+    let t = c.poll_transmit().expect("blocked request DATA resumes");
+    assert_eq!(t.kind(), StreamKind::Existing(req));
+    assert_eq!(transmit_all_bytes(&t), expected_data);
+  }
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn goaway_preserves_settings_order_partial_writes_and_yields_when_stalled() {
+  // Part A: after `provide_stream(ControlOut, control)`, a partial SETTINGS write
+  // resumes on `Existing(control)` (never `OpenUni(ControlOut)`) and finishes BEFORE
+  // GOAWAY is scheduled.
+  let mut c = Connection::<Client>::new();
+  c.start().expect("start");
+  let settings_len = {
+    let t = c.poll_transmit().expect("control stream SETTINGS");
+    assert_eq!(t.kind(), StreamKind::OpenUni(StreamRole::ControlOut));
+    t.len()
+  };
+  let control = StreamId::new(2);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.consume_transmit(1);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  {
+    let t = c
+      .poll_transmit()
+      .expect("SETTINGS remainder finishes on Existing(control) before GOAWAY");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.len(), settings_len - 1);
+  }
+  let mut rest = Vec::new();
+  while let Some(t) = c.poll_transmit() {
+    rest.push((t.kind(), t.bytes().to_vec()));
+  }
+  assert!(
+    rest
+      .iter()
+      .any(|(k, b)| *k == StreamKind::Existing(control) && b.as_slice() == [0x07, 0x01, 0x00]),
+    "GOAWAY follows once SETTINGS completes: {rest:?}"
+  );
+
+  // Server sibling + QPACK outbound uni binding: partial SETTINGS and stalled QPACK
+  // setup both resume on their registered `Existing(id)` rather than reopening uni
+  // streams.
+  let mut s = Connection::<Server>::new();
+  s.start().expect("start");
+  let settings_len = {
+    let t = s.poll_transmit().expect("server SETTINGS");
+    assert_eq!(t.kind(), StreamKind::OpenUni(StreamRole::ControlOut));
+    t.len()
+  };
+  let s_ctrl = StreamId::new(3);
+  s.provide_stream(StreamRole::ControlOut, s_ctrl);
+  s.consume_transmit(1);
+  assert_eq!(s.goaway(), Ok(Some(0)));
+  {
+    let t = s
+      .poll_transmit()
+      .expect("server SETTINGS remainder on Existing(control)");
+    assert_eq!(t.kind(), StreamKind::Existing(s_ctrl));
+    assert_eq!(t.len(), settings_len - 1);
+  }
+  let qpack_enc = StreamId::new(7);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenUni(StreamRole::QpackEncOut))
+  );
+  s.provide_stream(StreamRole::QpackEncOut, qpack_enc);
+  s.consume_transmit(0);
+  {
+    let t = s
+      .poll_transmit()
+      .expect("GOAWAY preempts stalled QPACK setup");
+    assert_eq!(t.kind(), StreamKind::Existing(s_ctrl));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(qpack_enc)),
+    "registered QPACK encoder stream resumes on Existing(id)"
+  );
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenUni(StreamRole::QpackDecOut))
+  );
+  assert!(s.poll_transmit().is_none());
+
+  // Part B: partial writes on GOAWAY itself resume cleanly without resending written bytes.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"after"))
+    .expect("queue DATA");
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  {
+    let t = s.poll_transmit().expect("GOAWAY first offer");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+  }
+  s.consume_transmit(1);
+  {
+    let t = s.poll_transmit().expect("GOAWAY remainder");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x01, 0x04]);
+  }
+  {
+    let t = s.poll_transmit().expect("DATA follows completed GOAWAY");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+  }
+  assert!(s.poll_transmit().is_none());
+
+  // Part C: if the control stream itself stalls (`consume_transmit(0)` on GOAWAY),
+  // a writable response stream still gets a turn, then GOAWAY retries.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"writable"))
+    .expect("queue DATA");
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  {
+    let t = s.poll_transmit().expect("GOAWAY first offer");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+  }
+  s.consume_transmit(0);
+  {
+    let t = s
+      .poll_transmit()
+      .expect("writable response gets a turn while GOAWAY is stalled");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+  }
+  {
+    let t = s.poll_transmit().expect("GOAWAY retries after ring turn");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+  }
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn best_effort_rejections_do_not_starve_goaway_or_accepted_data() {
+  // With GOAWAY and an accepted response queued, a continuous arrival of
+  // late requests (each adding ResetStream + StopSending) must not starve GOAWAY or
+  // the accepted response.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"must progress"))
+    .expect("queue accepted DATA");
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  let mut next_late = 4u64;
+  s.provide_stream(StreamRole::Request, StreamId::new(next_late));
+  next_late += 4;
+
+  let mut saw_goaway_at = None;
+  let mut saw_data_at = None;
+  for step in 1..=8usize {
+    let kind = s.poll_transmit().expect("work remains").kind();
+    if kind == StreamKind::Existing(control) && saw_goaway_at.is_none() {
+      saw_goaway_at = Some(step);
+    } else if kind == StreamKind::Existing(accepted) && saw_data_at.is_none() {
+      saw_data_at = Some(step);
+    }
+    if step.is_multiple_of(2) {
+      // Feed another late request as each rejection pair drains.
+      s.provide_stream(StreamRole::Request, StreamId::new(next_late));
+      next_late += 4;
+    }
+  }
+  assert_eq!(
+    saw_goaway_at,
+    Some(3),
+    "GOAWAY gets a turn right after the first rejection pair"
+  );
+  assert_eq!(
+    saw_data_at,
+    Some(6),
+    "accepted response DATA gets a turn despite ongoing late requests"
+  );
+}
+
+#[test]
+fn required_reset_retains_priority_over_best_effort_rejections() {
+  // Required resets always preempt queued best-effort GOAWAY rejections, even when
+  // best-effort entries arrived earlier in `PendingResets`.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  assert_eq!(drain_transmits(&mut s), 1, "GOAWAY drained");
+  s.provide_stream(StreamRole::Request, StreamId::new(4));
+  s.provide_stream(StreamRole::Request, StreamId::new(8));
+  s.reset_stream(accepted, 0x010c);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: accepted,
+      code: 0x010c
+    }),
+    "required reset preempts earlier best-effort rejections"
+  );
+}
+
+#[test]
+fn peer_reset_or_fin_clears_pending_stop_sending_on_rejected_request() {
+  // Once the peer terminates its sending half on a rejected request
+  // (RESET_STREAM or FIN), any pending `STOP_SENDING` is cleared while an unpolled
+  // response-side `RESET_STREAM` is retained (RFC 9000 §3.5).
+  let (mut s, _control, _accepted) = server_ready_for_response_data();
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  assert_eq!(drain_transmits(&mut s), 1, "GOAWAY drained");
+  let rejected = H3Error::RequestRejected.code();
+
+  // Case 1: peer RESET_STREAM arrives after `ResetStream` was polled.
+  let r1 = StreamId::new(8);
+  s.provide_stream(StreamRole::Request, r1);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r1,
+      code: rejected
+    })
+  );
+  s.handle_stream_reset(r1, 0x010c);
+  assert!(
+    s.poll_transmit().is_none(),
+    "no StopSending after peer already reset its sending half"
+  );
+
+  // Case 2: peer RESET_STREAM arrives BEFORE `ResetStream` is polled — keep our
+  // response-side `ResetStream`, drop `StopSending`.
+  let r2 = StreamId::new(12);
+  s.provide_stream(StreamRole::Request, r2);
+  s.handle_stream_reset(r2, 0x010c);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r2,
+      code: rejected
+    }),
+    "response-side reset is retained"
+  );
+  assert!(
+    s.poll_transmit().is_none(),
+    "no StopSending follows after peer reset"
+  );
+
+  // Case 3: peer FIN arrives after `ResetStream` was polled.
+  let r3 = StreamId::new(16);
+  s.provide_stream(StreamRole::Request, r3);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r3,
+      code: rejected
+    })
+  );
+  s.handle_stream_fin(r3);
+  assert!(
+    s.poll_transmit().is_none(),
+    "no StopSending after peer already FINed its sending half"
+  );
+
+  // Case 4: peer FIN arrives BEFORE `ResetStream` is polled — keep `ResetStream`,
+  // drop `StopSending`.
+  let r4 = StreamId::new(20);
+  s.provide_stream(StreamRole::Request, r4);
+  s.handle_stream_fin(r4);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r4,
+      code: rejected
+    })
+  );
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn cancelled_partially_written_connect_emits_no_headers_after_reset() {
+  // Once `provide_stream` registers an allocated CONNECT stream, the outstanding
+  // `OpenRequest` transmit is bound to `Existing(id)`. A partial write followed by
+  // peer GOAWAY and `reset_stream(id, ..)` must purge the remaining HEADERS suffix so
+  // nothing is emitted after `RESET_STREAM`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  let total = {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    t.len()
+  };
+  assert!(total > 2);
+  let req_id = StreamId::new(0);
+  c.provide_stream(StreamRole::Request, req_id);
+  c.consume_transmit(1);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  c.reset_stream(req_id, 0x010c);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: req_id,
+      code: 0x010c
+    }),
+    "cancellation emits RESET_STREAM"
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: req_id,
+      code: 0x010c
+    }),
+    "cancellation also emits STOP_SENDING while peer send half is open"
+  );
+  assert!(
+    c.poll_transmit().is_none(),
+    "purged CONNECT HEADERS suffix must not follow the stream abort"
+  );
+
+  // Sibling: when not cancelled, the partial write resumes on `Existing(id)` with the
+  // exact unwritten byte offset preserved.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+  }
+  c.consume_transmit(2);
+  c.provide_stream(StreamRole::Request, req_id);
+  {
+    let t = c
+      .poll_transmit()
+      .expect("partial write resumes on Existing(id)");
+    assert_eq!(t.kind(), StreamKind::Existing(req_id));
+    assert_eq!(t.len(), total - 2);
+  }
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn local_client_goaway_withdraws_unstarted_connect_and_preserves_started() {
+  let control = StreamId::new(2);
+
+  // Case 1: unpolled `OpenRequest` queued before local `goaway()` is withdrawn so
+  // `poll_transmit` emits GOAWAY and never opens a CONNECT stream after it.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  {
+    let t = c.poll_transmit().expect("GOAWAY emitted");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  assert!(
+    c.poll_transmit().is_none(),
+    "unpolled OpenRequest must not follow local GOAWAY"
+  );
+  assert!(!c.request_sent);
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+
+  // Case 2: polled `OpenRequest` with `consume_transmit(0)` before local `goaway()`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  c.consume_transmit(0);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  {
+    let t = c.poll_transmit().expect("GOAWAY emitted");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  assert!(
+    c.poll_transmit().is_none(),
+    "zero-progress unallocated OpenRequest withdrawn on local GOAWAY"
+  );
+  assert!(!c.request_sent);
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+
+  // Case 3: local `goaway()` called while `OpenRequest` is lent, followed by
+  // `consume_transmit(0)` confirming zero progress with no stream allocated.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  c.consume_transmit(0);
+  {
+    let t = c.poll_transmit().expect("GOAWAY emitted");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  assert!(
+    c.poll_transmit().is_none(),
+    "late zero-progress consume withdraws OpenRequest under local GOAWAY"
+  );
+  assert!(!c.request_sent);
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+
+  // Case 4: partially written `OpenRequest` is preserved across local `goaway()`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  let total = {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    t.len()
+  };
+  c.consume_transmit(1);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  {
+    let t = c.poll_transmit().expect("GOAWAY emitted first");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  {
+    let t = c
+      .poll_transmit()
+      .expect("partially written CONNECT resumes after local GOAWAY");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    assert_eq!(t.len(), total - 1);
+  }
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn misplaced_goaway_on_general_request_stream_fails_connection() {
+  // RFC 9114 §7.2.6: GOAWAY on a stream other than the control stream is a connection
+  // error of type H3_FRAME_UNEXPECTED in General mode as well as Tunnel mode, both on
+  // explicit iteration (`next`) and on iterator drop (`drain_for_errors`).
+  let goaway = goaway_frame(0);
+  let mut scratch = std::vec![0u8; 256];
+
+  // Client General — explicit `next()`.
+  let mut c = general_client_after_peer_settings();
+  let req = StreamId::new(0);
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let mut frames = c
+      .handle_stream(req, &goaway, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(c.is_failed(), "General client must fail the connection");
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(c.poll_transmit().is_none(), "no stream reset on Failed");
+  assert_eq!(
+    c.open_request(StreamId::new(4), &GET_REQUEST[..]),
+    Err(Error::Closed),
+    "failed client cannot open more requests"
+  );
+
+  // Client General — dropped iterator without calling `next()`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let _frames = c
+      .handle_stream(req, &goaway, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(c.is_failed(), "drop path must fail the connection");
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(c.poll_transmit().is_none());
+  assert_eq!(
+    c.open_request(StreamId::new(4), &GET_REQUEST[..]),
+    Err(Error::Closed)
+  );
+
+  // Server General sibling — explicit `next()` and dropped iterator.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  {
+    let mut frames = s
+      .handle_stream(accepted, &goaway, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(s.is_failed());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(s.poll_transmit().is_none());
+
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  {
+    let _frames = s
+      .handle_stream(accepted, &goaway, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(s.is_failed());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn mid_frame_fin_on_general_stream_fails_connection() {
+  // RFC 9114 §7.1: a clean FIN that truncates a frame requires a connection-level
+  // H3_FRAME_ERROR in General mode on both roles (live and abandoned iterators), while
+  // a frame-boundary FIN before any HEADERS remains a stream-scoped reset
+  // (`H3_REQUEST_INCOMPLETE` on servers, `H3_MESSAGE_ERROR` on clients).
+  let mut scratch = std::vec![0u8; 512];
+
+  // General client — mid-frame FIN inside a response HEADERS frame.
+  let mut c = general_client_after_peer_settings();
+  let req = StreamId::new(0);
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let mut frames = c
+      .handle_stream(req, &[0x01, 0x05, 0x00], &mut scratch)
+      .expect("partial frame ok");
+    assert!(frames.next().expect("no full frame yet").is_none());
+  }
+  c.handle_stream_fin(req);
+  assert!(c.is_failed(), "mid-frame FIN fails General client");
+  assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
+  assert_eq!(c.poll_event(), None, "exactly one terminal ConnError");
+  assert!(c.poll_transmit().is_none());
+
+  // General server — mid-frame FIN inside a request DATA frame.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  {
+    let mut frames = s
+      .handle_stream(accepted, &[0x00, 0x05, b'a'], &mut scratch)
+      .expect("partial DATA ok");
+    let _ = frames.next().expect("partial DATA chunk");
+  }
+  s.handle_stream_fin(accepted);
+  assert!(s.is_failed(), "mid-frame FIN fails General server");
+  assert_eq!(s.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
+  assert_eq!(s.poll_event(), None);
+  assert!(s.poll_transmit().is_none());
+
+  // Abandoned-iterator sibling on General client: valid 200 HEADERS followed by a
+  // truncated trailing HEADERS frame, iterator dropped without polling (marking
+  // `abandoned`), then clean FIN.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  let mut truncated = request_headers_frame(&RESPONSE[..]);
+  truncated.extend_from_slice(&[0x01, 0x05, 0x00]);
+  {
+    let _frames = c
+      .handle_stream(req, &truncated, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(!c.is_failed(), "abandoned stream has not failed yet");
+  c.handle_stream_fin(req);
+  assert!(c.is_failed(), "abandoned mid-frame FIN fails connection");
+  assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
+  assert_eq!(c.poll_event(), None);
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn oversized_headers_buffer_is_stream_scoped_in_general_mode() {
+  // RFC 9114 §4.2.2: a valid HEADERS section that exceeds this stream's local
+  // accumulator resets only that stream in General mode (H3_EXCESSIVE_LOAD) rather
+  // than failing unrelated sibling streams on the connection, on both `next()` and
+  // iterator drop.
+  let mut hdr = [0u8; 16];
+  let claim = (HDR_CAP + 1) as u64;
+  let hn =
+    crate::frame::encode_header(FrameType::Headers, claim, &mut hdr).expect("HEADERS frame header");
+  let mut oversized = Vec::with_capacity(hn + HDR_CAP + 1);
+  oversized.extend_from_slice(&hdr[..hn]);
+  oversized.resize(hn + HDR_CAP + 1, 0u8);
+  let mut scratch = std::vec![0u8; 512];
+
+  // Live `next()` path.
+  let mut c = general_client_after_peer_settings();
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let mut frames = c
+      .handle_stream(s4, &oversized, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+  }
+  assert!(
+    !c.is_failed(),
+    "local HEADERS accumulator overflow must not fail a General connection"
+  );
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(!c.stream_is_gone(s0), "sibling stream s0 stays live");
+
+  // Dropped-iterator path.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let _frames = c
+      .handle_stream(s4, &oversized, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(!c.is_failed(), "drop path keeps General connection live");
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(!c.stream_is_gone(s0), "sibling stream s0 stays live");
+}
+
+#[test]
+fn late_provide_stream_before_next_poll_preserves_connect_across_goaway() {
+  // Stream allocation (`provide_stream`) and write progress (`consume_transmit(0)`)
+  // are reported separately. If a driver polls `OpenRequest`, opens the stream, sees
+  // GOAWAY, reports `consume_transmit(0)`, and THEN registers the stream ID before the
+  // next `poll_transmit`, the HEADERS must bind to `Existing(id)` and be delivered.
+  let req_id = StreamId::new(0);
+
+  // Order 1: peer GOAWAY -> consume_transmit(0) -> provide_stream -> poll_transmit.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  let total = {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    t.len()
+  };
+  assert_eq!(feed_control(&mut c, &goaway_frame(4)), Ok(()));
+  c.consume_transmit(0);
+  c.provide_stream(StreamRole::Request, req_id);
+  {
+    let t = c
+      .poll_transmit()
+      .expect("late-registered stream still receives its HEADERS");
+    assert_eq!(t.kind(), StreamKind::Existing(req_id));
+    assert_eq!(t.len(), total);
+  }
+  assert!(c.poll_transmit().is_none());
+
+  // Order 2: consume_transmit(0) -> peer GOAWAY -> provide_stream -> poll_transmit.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+  }
+  c.consume_transmit(0);
+  assert_eq!(feed_control(&mut c, &goaway_frame(4)), Ok(()));
+  c.provide_stream(StreamRole::Request, req_id);
+  {
+    let t = c
+      .poll_transmit()
+      .expect("late-registered stream still receives its HEADERS");
+    assert_eq!(t.kind(), StreamKind::Existing(req_id));
+    assert_eq!(t.len(), total);
+  }
+  assert!(c.poll_transmit().is_none());
+
+  // Order 3: consume_transmit(0) -> local goaway() -> provide_stream -> poll_transmit.
+  let control = StreamId::new(2);
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+  }
+  c.consume_transmit(0);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  c.provide_stream(StreamRole::Request, req_id);
+  {
+    let t = c.poll_transmit().expect("GOAWAY emitted");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  {
+    let t = c
+      .poll_transmit()
+      .expect("allocated stream resumes on Existing(id) after local GOAWAY");
+    assert_eq!(t.kind(), StreamKind::Existing(req_id));
+    assert_eq!(t.len(), total);
+  }
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn duplicate_peer_control_stream_fails_across_explicit_and_auto_registration() {
+  // RFC 9114 §6.2.1: critical-role ownership must be unified across explicit
+  // `provide_stream` and automatic uni-stream classification in either order, so a
+  // second peer control stream fails with H3_STREAM_CREATION_ERROR instead of
+  // injecting GOAWAY.
+  let mut scratch = std::vec![0u8; 256];
+
+  // Order A: explicit `provide_stream(ControlIn, 3)`, then auto-classified stream 7.
+  let mut c = Connection::<Client>::new();
+  c.start().expect("start");
+  drain_transmits(&mut c);
+  c.provide_stream(StreamRole::ControlIn, StreamId::new(3));
+  assert!(
+    c.handle_stream(StreamId::new(3), &[0x04, 0x02, 0x08, 0x01], &mut scratch)
+      .is_ok()
+  );
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  // Second peer control stream carrying type byte 0x00 + GOAWAY(0) must be rejected.
+  let err = c
+    .handle_stream(StreamId::new(7), &[0x00, 0x07, 0x01, 0x00], &mut scratch)
+    .err();
+  assert_eq!(err, Some(H3Error::StreamCreation));
+  assert!(c.is_failed());
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::StreamCreation))
+  );
+  assert_eq!(c.peer_goaway(), None, "duplicate control stream ignored");
+
+  // Order B: auto-classified stream 3, then idempotent same-id provide_stream, then
+  // conflicting provide_stream on stream 7.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlIn, StreamId::new(3));
+  assert!(
+    !c.is_failed(),
+    "same-id ControlIn registration is idempotent"
+  );
+  c.provide_stream(StreamRole::ControlIn, StreamId::new(7));
+  assert!(
+    c.is_failed(),
+    "distinct ControlIn id fails with StreamCreation"
+  );
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::StreamCreation))
+  );
+
+  // QPACK inbound sibling: explicit QpackEncIn then auto-classified second encoder stream.
+  let mut c = Connection::<Client>::new();
+  c.start().expect("start");
+  drain_transmits(&mut c);
+  c.provide_stream(StreamRole::QpackEncIn, StreamId::new(7));
+  assert_eq!(
+    c.handle_stream(StreamId::new(11), &[0x02], &mut scratch)
+      .err(),
+    Some(H3Error::StreamCreation)
+  );
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::StreamCreation))
+  );
+}
+
+#[test]
+fn deferred_reset_closed_by_peer_before_poll_emits_once_without_stop_sending() {
+  // If a deferred required reset is recorded (e.g. local HEADERS accumulator overflow)
+  // and peer FIN or peer RESET arrives BEFORE `poll_transmit`, reconciliation runs once:
+  // the queued `RESET_STREAM` is emitted exactly once with its original code, and the
+  // peer-closed stream's `STOP_SENDING` is dropped — six times over.
+  let mut hdr = [0u8; 16];
+  let claim = (HDR_CAP + 1) as u64;
+  let hn =
+    crate::frame::encode_header(FrameType::Headers, claim, &mut hdr).expect("HEADERS frame header");
+  let mut oversized = Vec::with_capacity(hn + HDR_CAP + 1);
+  oversized.extend_from_slice(&hdr[..hn]);
+  oversized.resize(hn + HDR_CAP + 1, 0u8);
+  let mut scratch = std::vec![0u8; 512];
+
+  let mut c = general_client_after_peer_settings();
+  for i in 0..6u64 {
+    let id = StreamId::new(i * 4);
+    c.open_request(id, &GET_REQUEST[..]).expect("open");
+    assert_eq!(drain_transmits(&mut c), 1);
+    {
+      let mut frames = c
+        .handle_stream(id, &oversized, &mut scratch)
+        .expect("iterator built");
+      assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+    }
+    if i.is_multiple_of(2) {
+      c.handle_stream_fin(id);
+    } else {
+      c.handle_stream_reset(id, 0x010c);
+    }
+    assert_eq!(
+      c.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert!(c.poll_transmit().is_none());
+  }
+}
+
+#[test]
+fn invalid_qpack_static_index_fails_connection_while_small_scratch_resets_stream() {
+  // RFC 9204 §3.1 / §7.4: an out-of-range static index (index 99: 0x00 0x00 0xff 0x24)
+  // fails the connection with QPACK_DECOMPRESSION_FAILED on both `next()` and `Drop`,
+  // whereas caller Huffman scratch exhaustion (`QpackError::Buffer`) stays stream-scoped
+  // (H3_EXCESSIVE_LOAD) so sibling streams survive.
+  let bad_static = headers_frame_from_qpack(&[0x00, 0x00, 0xff, 0x24]);
+  let mut scratch = std::vec![0u8; 512];
+
+  // Bad static index — explicit `next()`.
+  let mut c = general_client_after_peer_settings();
+  let s0 = StreamId::new(0);
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let mut frames = c
+      .handle_stream(s0, &bad_static, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+  }
+  assert!(c.is_failed());
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Bad static index — dropped iterator.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let _frames = c
+      .handle_stream(s0, &bad_static, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(c.is_failed());
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Local Huffman scratch exhaustion (`QpackError::Buffer`) stays stream-scoped.
+  let mut huff_qpack = std::vec![0x00u8, 0x00]; // prefix: RIC=0, Base=0
+  huff_qpack.push(0xd9); // :status: 200
+  huff_qpack.push(0x26); // literal name, N=0, H=0, len=6
+  huff_qpack.extend_from_slice(b"x-long");
+  huff_qpack.push(0x84); // H=1, len=4
+  huff_qpack.extend_from_slice(&[0x18, 0xc6, 0x31, 0x8f]); // 6 'a's + 11 padding
+  let valid_huff_frame = headers_frame_from_qpack(&huff_qpack);
+  let mut tiny_scratch = [0u8; 1];
+
+  // Live `next()` path with tiny scratch.
+  let mut c = general_client_after_peer_settings();
+  let s4 = StreamId::new(4);
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let mut frames = c
+      .handle_stream(s4, &valid_huff_frame, &mut tiny_scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+  }
+  assert!(!c.is_failed(), "tiny scratch stays stream-scoped");
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(!c.stream_is_gone(s0));
+
+  // Dropped-iterator path with tiny scratch.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let _frames = c
+      .handle_stream(s4, &valid_huff_frame, &mut tiny_scratch)
+      .expect("iterator built");
+  }
+  assert!(!c.is_failed(), "drop path keeps tiny scratch stream-scoped");
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(!c.stream_is_gone(s0));
+}
+
+#[test]
+fn push_promise_on_request_stream_is_frame_unexpected_for_server_and_id_error_for_client() {
+  // RFC 9114 §7.2.5: PUSH_PROMISE (type 0x05) on a request stream is H3_FRAME_UNEXPECTED
+  // for a server and H3_ID_ERROR for a client that never enabled server push, on both
+  // `next()` and iterator drop.
+  let push_promise: &[u8] = &[0x05, 0x01, 0x00];
+  let mut scratch = std::vec![0u8; 256];
+
+  // Server General — explicit `next()` and drop.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  {
+    let mut frames = s
+      .handle_stream(accepted, push_promise, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(s.is_failed());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(s.poll_transmit().is_none());
+
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  {
+    let _frames = s
+      .handle_stream(accepted, push_promise, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(s.is_failed());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(s.poll_transmit().is_none());
+
+  // Client General — explicit `next()` and drop.
+  let mut c = general_client_after_peer_settings();
+  let req = StreamId::new(0);
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let mut frames = c
+      .handle_stream(req, push_promise, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::IdError));
+  }
+  assert!(c.is_failed());
+  assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::IdError)));
+  assert!(c.poll_transmit().is_none());
+
+  let mut c = general_client_after_peer_settings();
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let _frames = c
+      .handle_stream(req, push_promise, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(c.is_failed());
+  assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::IdError)));
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn fin_triggered_and_post_fin_resets_emit_one_reset_without_stop_sending() {
+  // Peer FIN ends the peer's sending half permanently, so neither a FIN-triggered
+  // `RequestIncomplete` reset nor an application `reset_stream` after a clean peer FIN
+  // (observed or abandoned) asks for `STOP_SENDING`: each emits exactly one
+  // `RESET_STREAM`, six times over.
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut scratch = std::vec![0u8; 512];
+
+  // Case A: FIN on incomplete requests (`H3_REQUEST_INCOMPLETE`).
+  let mut s = general_server_handshaking_with_peer_settings();
+  for i in 0..6u64 {
+    let id = StreamId::new(i * 4);
+    s.provide_stream(StreamRole::Request, id);
+    s.handle_stream_fin(id);
+    assert_eq!(
+      s.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id,
+        code: H3Error::RequestIncomplete.code()
+      })
+    );
+    assert!(s.poll_transmit().is_none());
+  }
+
+  // Case B: application `reset_stream` after a clean peer FIN (observed request).
+  let mut s = general_server_handshaking_with_peer_settings();
+  for i in 0..6u64 {
+    let id = StreamId::new(i * 4);
+    s.provide_stream(StreamRole::Request, id);
+    {
+      let mut frames = s.handle_stream(id, &get, &mut scratch).expect("iterator");
+      while frames.next().expect("frame").is_some() {}
+    }
+    s.handle_stream_fin(id);
+    s.reset_stream(id, H3Error::RequestCancelled.code());
+    assert_eq!(
+      s.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id,
+        code: H3Error::RequestCancelled.code()
+      })
+    );
+    assert!(s.poll_transmit().is_none());
+  }
+
+  // Case C: abandoned unobserved server stream clean FIN already rejects with
+  // `H3_REQUEST_REJECTED` (first code wins); a follow-up `reset_stream` is a no-op.
+  let mut s = general_server_handshaking_with_peer_settings();
+  let id = StreamId::new(0);
+  s.provide_stream(StreamRole::Request, id);
+  {
+    let _frames = s.handle_stream(id, &get, &mut scratch).expect("iterator");
+  }
+  s.handle_stream_fin(id);
+  s.reset_stream(id, H3Error::RequestCancelled.code());
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id,
+      code: H3Error::RequestRejected.code()
+    })
+  );
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn non_utf8_field_value_resets_only_stream_while_later_qpack_error_fails_connection() {
+  // RFC 9204 §4.1.2 / RFC 9110 §8.8.3 allow non-UTF-8 octets in field values (e.g. ETag).
+  // Under h3-proto's UTF-8 `&str` `Pair` representation, `QpackError::InvalidString` stays
+  // stream-scoped (`H3_EXCESSIVE_LOAD`) in `General` mode so sibling streams survive,
+  // while any later peer QPACK wire error in the same section still takes precedence and
+  // fails the connection (`QPACK_DECOMPRESSION_FAILED`).
+  let non_utf8_qpack: &[u8] = &[
+    0x00, 0x00, // prefix: RIC=0, Base=0
+    0xd9, // :status: 200
+    0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // etag: <non-UTF-8>
+  ];
+  let non_utf8_frame = headers_frame_from_qpack(non_utf8_qpack);
+  let mut scratch = std::vec![0u8; 512];
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+
+  // Live `next()` path: stream-scoped reset on `s4`, sibling `s0` unaffected.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let mut frames = c
+      .handle_stream(s4, &non_utf8_frame, &mut scratch)
+      .expect("iterator");
+    assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+  }
+  assert!(
+    !c.is_failed(),
+    "non-UTF-8 field value must stay stream-scoped"
+  );
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(!c.stream_is_gone(s0));
+
+  // Dropped-iterator path: identical stream-scoped reset on `s4`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let _frames = c
+      .handle_stream(s4, &non_utf8_frame, &mut scratch)
+      .expect("iterator");
+  }
+  assert!(!c.is_failed());
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(!c.stream_is_gone(s0));
+
+  // Same non-UTF-8 line followed by out-of-range static index 99 (`0xff, 0x24`):
+  // peer QPACK wire error takes precedence on both `next()` and drop.
+  let mut non_utf8_then_bad_idx = non_utf8_qpack.to_vec();
+  non_utf8_then_bad_idx.extend_from_slice(&[0xff, 0x24]);
+  let bad_frame = headers_frame_from_qpack(&non_utf8_then_bad_idx);
+
+  for drop_only in [false, true] {
+    let mut c = general_client_after_peer_settings();
+    c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+    assert_eq!(drain_transmits(&mut c), 1);
+    {
+      let mut frames = c
+        .handle_stream(s0, &bad_frame, &mut scratch)
+        .expect("iterator");
+      if !drop_only {
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(c.is_failed());
+    assert_eq!(
+      c.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+    );
+    assert!(c.poll_transmit().is_none());
+  }
+}
+
+#[test]
+fn http_semantic_error_in_later_section_does_not_mask_trailing_qpack_error() {
+  // RFC 9204 §3.1: in non-first HEADERS sections (trailers or a response after interim
+  // 1xx), an earlier HTTP field error (`MessageError`) or local limit (`InvalidString`)
+  // must not mask a later peer QPACK decompression failure in the same field section.
+  let id = StreamId::new(0);
+  let mut scratch = std::vec![0u8; 2048];
+
+  // Case 1: trailers with uppercase field name (`X-Bad: 1`) then static index 99.
+  let bad_trailers = headers_frame_from_qpack(&[
+    0x00, 0x00, // prefix
+    0x25, b'X', b'-', b'B', b'a', b'd', 0x01, b'1', // HTTP MessageError
+    0xff, 0x24, // QPACK BadStaticIndex
+  ]);
+  for drop_only in [false, true] {
+    let (mut h, bytes) = general_client_with_trailing(id, &bad_trailers);
+    {
+      let mut frames = h
+        .client
+        .handle_stream(id, &bytes, &mut scratch)
+        .expect("iterator");
+      if !drop_only {
+        assert!(matches!(frames.next(), Ok(Some(Frame::Data(_)))));
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(h.client.is_failed());
+    assert_eq!(
+      h.client.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+    );
+    assert!(h.client.poll_transmit().is_none());
+  }
+
+  // Case 2: final response after 100 interim with `:status: 200`, `X-Bad: 1`, then
+  // static index 99.
+  let bad_after_interim = interim_then_malformed_interim(&[
+    0x00, 0x00, // prefix
+    0xd9, // :status: 200
+    0x25, b'X', b'-', b'B', b'a', b'd', 0x01, b'1', // HTTP MessageError
+    0xff, 0x24, // QPACK BadStaticIndex
+  ]);
+  for drop_only in [false, true] {
+    let mut h = general_client_after_open(id);
+    {
+      let mut frames = h
+        .client
+        .handle_stream(id, &bad_after_interim, &mut scratch)
+        .expect("iterator");
+      if !drop_only {
+        assert!(matches!(
+          frames.next(),
+          Ok(Some(Frame::Response { interim: true, .. }))
+        ));
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(h.client.is_failed());
+    assert_eq!(
+      h.client.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+    );
+    assert!(h.client.poll_transmit().is_none());
+  }
+
+  // Case 3: second leading section after 100 interim with non-UTF-8 `etag` BEFORE
+  // `:status: 200` and static index 99 (exercises `response_is_interim_connection`).
+  let non_utf8_then_bad_after_interim = interim_then_malformed_interim(&[
+    0x00, 0x00, // prefix
+    0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // InvalidString (local limit)
+    0xd9, // :status: 200
+    0xff, 0x24, // QPACK BadStaticIndex
+  ]);
+  for drop_only in [false, true] {
+    let mut h = general_client_after_open(id);
+    {
+      let mut frames = h
+        .client
+        .handle_stream(id, &non_utf8_then_bad_after_interim, &mut scratch)
+        .expect("iterator");
+      if !drop_only {
+        assert!(matches!(
+          frames.next(),
+          Ok(Some(Frame::Response { interim: true, .. }))
+        ));
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(h.client.is_failed());
+    assert_eq!(
+      h.client.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+    );
+    assert!(h.client.poll_transmit().is_none());
+  }
+}
+
+#[test]
+fn small_scratch_never_hides_huffman_wire_error_in_same_field() {
+  // Even with a 1-byte or 0-byte Huffman scratch buffer, a Huffman wire error
+  // (bad padding after output space runs out, or bad padding in the Huffman value after
+  // a valid Huffman name overflows scratch) must still fail the connection with
+  // `QPACK_DECOMPRESSION_FAILED` across initial headers, later responses, and trailers.
+  let s0 = StreamId::new(0);
+  // 6 'a's + bad trailing padding `10` (`0x8e` instead of `0x8f`).
+  let bad_pad_val_qpack: &[u8] = &[
+    0x00, 0x00, // prefix
+    0xd9, // :status: 200
+    0x25, b'x', b'-', b'b', b'a', b'd', // literal raw name
+    0x84, 0x18, 0xc6, 0x31, 0x8e, // Huffman value with bad padding
+  ];
+  // Valid Huffman name (6 'a's, overflows 1-byte scratch) + Huffman value with bad padding.
+  let huff_name_bad_val_qpack: &[u8] = &[
+    0x00, 0x00, // prefix
+    0xd9, // :status: 200
+    0x2c, 0x18, 0xc6, 0x31, 0x8f, // Huffman name (H=1, len=4)
+    0x84, 0x18, 0xc6, 0x31, 0x8e, // Huffman value with bad padding
+  ];
+
+  for qpack in [bad_pad_val_qpack, huff_name_bad_val_qpack] {
+    let frame = headers_frame_from_qpack(qpack);
+    for drop_only in [false, true] {
+      for scratch_len in [0usize, 1usize] {
+        let mut scratch = std::vec![0u8; scratch_len];
+        let mut c = general_client_after_peer_settings();
+        c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+        assert_eq!(drain_transmits(&mut c), 1);
+        {
+          let mut frames = c.handle_stream(s0, &frame, &mut scratch).expect("iterator");
+          if !drop_only {
+            assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+          }
+        }
+        assert!(c.is_failed());
+        assert_eq!(
+          c.poll_event(),
+          Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+        );
+        assert!(c.poll_transmit().is_none());
+      }
+    }
+  }
+
+  // Same check in a non-first trailing HEADERS section (deferred QPACK validation).
+  let bad_trailers = headers_frame_from_qpack(&[
+    0x00, 0x00, // prefix
+    0x2c, 0x18, 0xc6, 0x31, 0x8f, // Huffman name overflows 1-byte scratch
+    0x84, 0x18, 0xc6, 0x31, 0x8e, // Huffman value with bad padding
+  ]);
+  for drop_only in [false, true] {
+    let mut scratch = [0u8; 1];
+    let (mut h, bytes) = general_client_with_trailing(s0, &bad_trailers);
+    {
+      let mut frames = h
+        .client
+        .handle_stream(s0, &bytes, &mut scratch)
+        .expect("iterator");
+      if !drop_only {
+        assert!(matches!(frames.next(), Ok(Some(Frame::Data(_)))));
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(h.client.is_failed());
+    assert_eq!(
+      h.client.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+    );
+    assert!(h.client.poll_transmit().is_none());
+  }
+}
+
+#[test]
+fn overflowing_qpack_index_after_scratch_exhaustion_fails_the_connection() {
+  // On a General server, in the first HEADERS section a valid Huffman value overruns a
+  // 1-byte scratch, a local limit, so the scan goes on; then an indexed field line's
+  // static index overflows u64. Read correctly, that is an invalid
+  // static index, a connection error of type QPACK_DECOMPRESSION_FAILED (RFC 9204 §3.1),
+  // and an integer past the implementation's limit is a decoding error (RFC 7541 §5.1).
+  // A lossy shift read it as index 63 instead, a valid entry, which left only the local
+  // limit: a stream-scoped H3_EXCESSIVE_LOAD reset, with the connection still open.
+  let qpack: &[u8] = &[
+    0x00, 0x00, // prefix: Required Insert Count 0, Delta Base 0
+    0x26, b'x', b'-', b'l', b'o', b'n', b'g', // literal name "x-long", raw
+    0x84, 0x18, 0xc6, 0x31, 0x8f, // Huffman value: six 'a's, overruns a 1-byte scratch
+    0xff, // indexed field line, static, index prefix all ones (63)
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, // zero chunks, shifts 0 to 56
+    0x7e, // the chunk at shift 63: only its bit 0 fits u64, and that bit is clear
+  ];
+  let frame = headers_frame_from_qpack(qpack);
+  let id = StreamId::new(0);
+  for drop_only in [false, true] {
+    let mut s = general_server_handshaking_with_peer_settings();
+    let mut scratch = [0u8; 1];
+    {
+      let mut frames = s.handle_stream(id, &frame, &mut scratch).expect("iterator");
+      if !drop_only {
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(s.is_failed(), "drop_only={drop_only}");
+    let error = match s.poll_event() {
+      Some(Event::ConnError(error)) => error,
+      other => panic!("expected a connection error, got {other:?} (drop_only={drop_only})"),
+    };
+    assert_eq!(error, H3Error::QpackDecompressionFailed);
+    assert_eq!(
+      error.code(),
+      0x0200,
+      "QPACK_DECOMPRESSION_FAILED, not H3_EXCESSIVE_LOAD (0x0107)"
+    );
+    assert!(
+      s.poll_transmit().is_none(),
+      "no stream-scoped reset (drop_only={drop_only})"
+    );
+  }
+}
+
+#[test]
+fn abandoned_general_stream_retires_on_clean_fin_when_send_closed() {
+  // Dropping `Frames` containing a valid bodyless final response marks a General stream
+  // abandoned; when local `finish` already closed the send half, clean peer FIN must
+  // retire the entry from the store without emitting any connection event.
+  let mut c = general_client_after_peer_settings();
+  let s0 = StreamId::new(0);
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.finish(s0).expect("finish s0");
+  assert_eq!(drain_transmits(&mut c), 2);
+  let resp = request_headers_frame(&RESPONSE[..]);
+  let mut scratch = std::vec![0u8; 512];
+  {
+    let _frames = c.handle_stream(s0, &resp, &mut scratch).expect("iterator");
+  }
+  c.handle_stream_fin(s0);
+  assert!(!c.is_failed());
+  assert_eq!(c.poll_event(), None);
+  assert!(c.poll_transmit().is_none());
+  assert!(
+    c.stream_is_gone(s0),
+    "abandoned General stream must retire once both halves are cleanly closed"
+  );
+}
+
+#[test]
+fn repeated_open_request_rejected_while_pending_reset_is_queued() {
+  // After a FIN-triggered incomplete-response reset (which asks for no `STOP_SENDING`
+  // because peer FIN already arrived, and uses `H3_MESSAGE_ERROR` on a General client per
+  // RFC 9114 §8.1), repeating `open_request` on the same ID before polling the queued
+  // `RESET_STREAM` must be rejected with `StreamCreation` so fresh HEADERS are never
+  // enqueued behind the pending abort.
+  let mut c = general_client_after_peer_settings();
+  let s0 = StreamId::new(0);
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.handle_stream_fin(s0);
+  assert_eq!(
+    c.open_request(s0, &GET_REQUEST[..]),
+    Err(Error::Protocol(H3Error::StreamCreation))
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::MessageError.code()
+    })
+  );
+  assert!(
+    c.poll_transmit().is_none(),
+    "no fresh HEADERS may follow the queued reset"
+  );
+}
+
+#[test]
+fn client_decoder_limit_after_finish_emits_reset_and_stop_sending() {
+  // When a General client has already finished its request and a response hits a local
+  // decoder limit during drop-drain, aborting both directions (`RESET_STREAM` then
+  // `STOP_SENDING`) stops the server's open response stream (RFC 9114 §4.1.1); a peer
+  // FIN before polling suppresses `STOP_SENDING`.
+  let non_utf8_resp = headers_frame_from_qpack(&[
+    0x00, 0x00, 0xd9, 0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff,
+  ]);
+  let mut scratch = std::vec![0u8; 512];
+  let s0 = StreamId::new(0);
+
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.finish(s0).expect("finish s0");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let _frames = c
+      .handle_stream(s0, &non_utf8_resp, &mut scratch)
+      .expect("iterator");
+  }
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s0,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Sibling: peer FIN before polling suppresses `StopSending`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.finish(s0).expect("finish s0");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let _frames = c
+      .handle_stream(s0, &non_utf8_resp, &mut scratch)
+      .expect("iterator");
+  }
+  c.handle_stream_fin(s0);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn qpack_stream_cancellation_survives_goaway_and_rejects_invalid_decoder_instructions() {
+  // RFC 9204 §2.2.2.2 / §4.4.2: a peer that resets a request (e.g. after receiving our
+  // GOAWAY rejection) may legitimately send `Stream Cancellation` (`01xxxxxx` + 6-bit
+  // prefixed stream ID) on its QPACK decoder stream even with dynamic table capacity 0.
+  // Accepted lower-ID requests must complete normally while non-cancellation decoder
+  // instructions and invalid stream IDs remain `QPACK_DECODER_STREAM_ERROR`.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  assert_eq!(drain_transmits(&mut s), 1, "GOAWAY drained");
+  let rejected = StreamId::new(4);
+  s.provide_stream(StreamRole::Request, rejected);
+  assert_eq!(
+    drain_transmits(&mut s),
+    2,
+    "ResetStream + StopSending drained"
+  );
+
+  let dec_id = StreamId::new(10);
+  let mut sc = [0u8; 64];
+  // Classify QpackDecIn (`0x03`), single-byte Stream Cancellation(4) (`0x44`), and the
+  // leading byte of a multi-byte Stream Cancellation(64) (`0x7f`).
+  {
+    let mut frames = s
+      .handle_stream(dec_id, &[0x03, 0x44, 0x7f], &mut sc)
+      .expect("valid Stream Cancellation must not fail connection");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  // Finish split Stream Cancellation(64) (`0x01`), then max 62-bit stream ID (2^62 - 1).
+  let max_id_cancel: &[u8] = &[
+    0x01, 0x7f, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f,
+  ];
+  {
+    let mut frames = s
+      .handle_stream(dec_id, max_id_cancel, &mut sc)
+      .expect("split and max-62-bit Stream Cancellation must succeed");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  assert!(!s.is_failed());
+  assert_eq!(s.poll_event(), None);
+  // Accepted lower-ID stream 0 continues and finishes cleanly.
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"ok"))
+    .expect("accepted stream still writable");
+  s.finish(accepted).expect("finish accepted stream");
+  assert_eq!(drain_transmits(&mut s), 2);
+
+  // Invalid decoder-stream instructions remain QPACK_DECODER_STREAM_ERROR.
+  let invalid_inputs: &[&[u8]] = &[
+    &[0x03, 0x80], // Section Acknowledgment
+    &[0x03, 0x00], // Insert Count Increment(0)
+    &[0x03, 0x01], // Insert Count Increment(1)
+    &[
+      0x03, 0x7f, 0xc1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f,
+    ], // stream ID == 2^62 (overflows 62-bit QUIC stream ID)
+    &[
+      0x03, 0x7f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+    ], // nonzero chunk at shift 63 (overflows u64 / 62-bit stream ID)
+    &[
+      0x03, 0x7f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    ], // overlong continuation
+  ];
+  for &wire in invalid_inputs {
+    let mut c = Connection::<Client>::new();
+    assert_eq!(
+      c.handle_stream(StreamId::new(11), wire, &mut sc).err(),
+      Some(H3Error::QpackDecoderStreamError)
+    );
+    assert!(c.is_failed());
+    assert_eq!(
+      c.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecoderStreamError))
+    );
+  }
+}
+
+#[test]
+fn dropped_general_final_response_skips_legal_data_and_catches_malformed_trailers() {
+  // On a General client, dropping `Frames` over `[200 OK][DATA][malformed QPACK trailers]`
+  // must recognize legal body DATA via `final_response_seen` (not misclassify it as
+  // `H3_MESSAGE_ERROR` and halt the drain) so the trailing QPACK error still fails the
+  // connection identically to live iteration.
+  let s0 = StreamId::new(0);
+  let mut wire = request_headers_frame(&RESPONSE[..]);
+  wire.extend_from_slice(&data_frame(b"body"));
+  wire.extend_from_slice(&headers_frame_from_qpack(&[0x00, 0x00, 0xff, 0x24]));
+  let mut scratch = std::vec![0u8; 512];
+
+  // Live iteration path.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let mut frames = c.handle_stream(s0, &wire, &mut scratch).expect("iterator");
+    assert!(matches!(
+      frames.next(),
+      Ok(Some(Frame::Response { interim: false, .. }))
+    ));
+    assert!(matches!(frames.next(), Ok(Some(Frame::Data(b"body")))));
+    assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+  }
+  assert!(c.is_failed());
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+  );
+
+  // Drop-drain path: must match live iteration exactly.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let _frames = c.handle_stream(s0, &wire, &mut scratch).expect("iterator");
+  }
+  assert!(c.is_failed());
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+  );
+
+  // Valid `[200 OK][DATA]` dropped stays healthy (no spurious `H3_MESSAGE_ERROR` reset).
+  let mut valid_wire = request_headers_frame(&RESPONSE[..]);
+  valid_wire.extend_from_slice(&data_frame(b"body"));
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let _frames = c
+      .handle_stream(s0, &valid_wire, &mut scratch)
+      .expect("iterator");
+  }
+  assert!(!c.is_failed());
+  assert_eq!(c.poll_event(), None);
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn explicit_general_reset_emits_stop_sending_when_peer_open_and_suppresses_on_close() {
+  // RFC 9114 §4.1.1: cancelling a stream whose peer send half is still open emits
+  // `RESET_STREAM` followed by `STOP_SENDING`; a peer FIN arriving before `STOP_SENDING`
+  // is polled suppresses it.
+  let s0 = StreamId::new(0);
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.finish(s0).expect("finish s0");
+  assert_eq!(drain_transmits(&mut c), 2);
+  c.reset_stream(s0, H3Error::RequestCancelled.code());
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s0,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Sibling: peer FIN after `ResetStream` suppresses `StopSending`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.reset_stream(s0, H3Error::RequestCancelled.code());
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  c.handle_stream_fin(s0);
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn abandoned_unobserved_general_server_request_retires_on_clean_fin() {
+  // Dropping request HEADERS before observation leaves a General server stream in
+  // `Idle` and unobserved (never delivered to the application). Clean peer FIN must
+  // reject the response half with `H3_REQUEST_REJECTED` (safe retry per RFC 9114
+  // §4.1.1) and release the slot, with no `STOP_SENDING`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  let s0 = StreamId::new(0);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut scratch = std::vec![0u8; 512];
+  s.provide_stream(StreamRole::Request, s0);
+  {
+    let _frames = s.handle_stream(s0, &get, &mut scratch).expect("iterator");
+  }
+  s.handle_stream_fin(s0);
+  assert!(!s.is_failed());
+  assert_eq!(s.poll_event(), None);
+  assert!(
+    s.stream_is_gone(s0),
+    "unobserved abandoned General server request must release its slot on clean FIN"
+  );
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestRejected.code()
+    })
+  );
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn tunnel_reset_after_peer_reset_emits_only_reset_stream() {
+  // After peer `RESET_STREAM` on a Tunnel stream (both live and abandoned), the peer's
+  // sending half is already closed (RFC 9000 §3.5). A later explicit `reset_stream`
+  // must emit only the local `RESET_STREAM` — no obsolete `STOP_SENDING`.
+  let req_id = StreamId::new(0);
+  let get_connect = request_headers_frame(&CONNECT_REQUEST[..]);
+  let mut scratch = std::vec![0u8; 512];
+
+  // Case 1: live observed tunnel stream receives peer RESET_STREAM, then local reset.
+  let mut s = server_handshaking_with_peer_settings();
+  s.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut frames = s
+      .handle_stream(req_id, &get_connect, &mut scratch)
+      .expect("iterator");
+    while frames.next().expect("frame").is_some() {}
+  }
+  s.handle_stream_reset(req_id, H3Error::RequestCancelled.code());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::Reset(H3Error::RequestCancelled.code()))
+  );
+  s.reset_stream(req_id, H3Error::RequestCancelled.code());
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: req_id,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(
+    s.poll_transmit().is_none(),
+    "no obsolete STOP_SENDING after peer RESET_STREAM on live tunnel"
+  );
+
+  // Case 2: abandoned unobserved tunnel stream receives peer RESET_STREAM, then local reset.
+  let mut s = server_handshaking_with_peer_settings();
+  s.provide_stream(StreamRole::Request, req_id);
+  {
+    let _frames = s
+      .handle_stream(req_id, &get_connect, &mut scratch)
+      .expect("iterator");
+  }
+  s.handle_stream_reset(req_id, H3Error::RequestCancelled.code());
+  assert_eq!(s.poll_event(), None);
+  s.reset_stream(req_id, H3Error::RequestCancelled.code());
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: req_id,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(
+    s.poll_transmit().is_none(),
+    "no obsolete STOP_SENDING after peer RESET_STREAM on abandoned tunnel"
+  );
+}
+
+#[test]
+fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
+  // When a General client's upload is still open (or has queued upload DATA/FIN) and the
+  // server resets the response stream with `H3_REQUEST_REJECTED` (e.g. during GOAWAY
+  // when a required abort displaced `STOP_SENDING`), the client must purge queued upload
+  // DATA and emit `RESET_STREAM(H3_REQUEST_CANCELLED)` without `STOP_SENDING` so the
+  // upload terminates cleanly without blocking sibling streams.
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+
+  // Case 1: unfinished upload with queued DATA + sibling stream DATA queued behind it.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  c.send_data_on(s4, bytes::Bytes::from_static(b"rejected-upload"))
+    .expect("queue s4 upload");
+  c.send_data_on(s0, bytes::Bytes::from_static(b"sibling-upload"))
+    .expect("queue s0 upload");
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert!(!c.stream_is_gone(s0));
+  assert_eq!(
+    c.open_request(s4, &GET_REQUEST[..]),
+    Err(Error::Protocol(H3Error::StreamCreation)),
+    "parked cancel id stays fenced against reuse until its reset drains"
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(s0)),
+    "purged s4 upload DATA must not transmit or block sibling s0"
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Case 2: `finish(s4)` was already sent on the wire -> no spurious reset.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  c.finish(s4).expect("finish s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert!(
+    c.poll_transmit().is_none(),
+    "already-flushed FIN needs no extra RESET_STREAM"
+  );
+
+  // Case 3: `finish(s4)` was queued in `tx` but NOT yet polled -> purged and replaced by
+  // `RESET_STREAM(H3_REQUEST_CANCELLED)` so the upload still terminates cleanly.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.send_data_on(s4, bytes::Bytes::from_static(b"queued-body"))
+    .expect("queue body");
+  c.finish(s4).expect("queue fin");
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Case 4: GOAWAY burst rejecting more than `RESET_CAP` concurrent uploads before
+  // `poll_transmit` must neither fail the connection nor strand the overflow uploads,
+  // while leaving accepted sibling `s0` below GOAWAY intact.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  let rejected_ids = [
+    StreamId::new(4),
+    StreamId::new(8),
+    StreamId::new(12),
+    StreamId::new(16),
+    StreamId::new(20),
+    StreamId::new(24),
+  ];
+  for id in rejected_ids {
+    c.open_request(id, &GET_REQUEST[..]).expect("open");
+    assert_eq!(drain_transmits(&mut c), 1);
+  }
+  c.send_data_on(
+    rejected_ids[5],
+    bytes::Bytes::from_static(b"overflow-upload"),
+  )
+  .expect("queue overflow upload");
+  c.send_data_on(s0, bytes::Bytes::from_static(b"surviving-sibling"))
+    .expect("queue sibling upload");
+  assert_eq!(feed_control(&mut c, &goaway_frame(4)), Ok(()));
+  for id in rejected_ids {
+    c.handle_stream_reset(id, H3Error::RequestRejected.code());
+  }
+  assert!(
+    !c.is_failed(),
+    "burst of > RESET_CAP peer resets must not fail closed"
+  );
+  // Parked cancellations stay accounted in `streams` until drained, while send/close
+  // APIs treat them as closed and GOAWAY refuses new opens.
+  let overflow = rejected_ids[5];
+  for id in rejected_ids {
+    assert!(
+      c.stream_is_gone(id),
+      "stream {} closed immediately",
+      id.get()
+    );
+  }
+  assert_eq!(
+    c.send_data_on(overflow, bytes::Bytes::from_static(b"late")),
+    Err(Error::Closed)
+  );
+  assert_eq!(c.finish(overflow), Err(Error::Closed));
+  assert_eq!(
+    c.open_request(overflow, &GET_REQUEST[..]),
+    Err(Error::GoingAway),
+    "GOAWAY refuses any new open_request"
+  );
+  c.reset_stream(overflow, H3Error::ExcessiveLoad.code());
+  c.handle_stream_fin(overflow);
+  let mut reset_out = Vec::new();
+  let mut sibling_seen = false;
+  while let Some(t) = c.poll_transmit() {
+    match t.kind() {
+      StreamKind::ResetStream { id, code } => {
+        assert_eq!(code, H3Error::RequestCancelled.code());
+        reset_out.push(id);
+      }
+      StreamKind::Existing(id) if id == s0 => sibling_seen = true,
+      other => panic!("unexpected transmit: {other:?}"),
+    }
+  }
+  assert_eq!(
+    reset_out, rejected_ids,
+    "all 6 cancellations must drain in strict FIFO arrival order"
+  );
+  assert_eq!(
+    c.streams.len(),
+    1,
+    "draining frees every parked slot, leaving only surviving s0"
+  );
+  assert!(sibling_seen, "surviving sibling s0 DATA must transmit");
+  for id in rejected_ids {
+    assert!(c.stream_is_gone(id), "stream {} retired", id.get());
+  }
+  assert!(!c.stream_is_gone(s0));
+  assert!(!c.is_failed());
+
+  // Case 5: zero-byte FIN polled and completed via `consume_transmit(0)` before a peer
+  // reset arrives (no intervening `poll_transmit`) must NOT emit a spurious
+  // `RESET_STREAM(H3_REQUEST_CANCELLED)`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.finish(s4).expect("finish s4");
+  {
+    let t = c.poll_transmit().expect("FIN offered");
+    assert_eq!(t.kind(), StreamKind::Existing(s4));
+    assert!(t.fin() && t.is_empty());
+  }
+  c.consume_transmit(0);
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert!(
+    c.poll_transmit().is_none(),
+    "explicitly completed held FIN must not schedule RESET_STREAM"
+  );
+
+  // Completed DATA at ring front followed by an unpolled FIN STILL cancels the upload.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.send_data_on(s4, bytes::Bytes::from_static(b"body"))
+    .expect("queue body");
+  c.finish(s4).expect("queue fin");
+  let data_len = {
+    let t = c.poll_transmit().expect("DATA offered");
+    assert_eq!(t.kind(), StreamKind::Existing(s4));
+    assert!(!t.fin());
+    t.len()
+  };
+  c.consume_transmit(data_len);
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Case 6: callback-order invariance for 4 peer cancellations + 1 application
+  // `reset_stream`, plus strict FIFO & 1:1 fair alternation so steady new arrivals
+  // never starve an older cancellation.
+  for peer_first in [true, false] {
+    let mut c = general_client_after_peer_settings();
+    let app_id = StreamId::new(0);
+    let peer_ids = [
+      StreamId::new(4),
+      StreamId::new(8),
+      StreamId::new(12),
+      StreamId::new(16),
+    ];
+    for id in core::iter::once(app_id).chain(peer_ids) {
+      c.open_request(id, &GET_REQUEST[..]).expect("open");
+      assert_eq!(drain_transmits(&mut c), 1);
+    }
+    if peer_first {
+      for id in peer_ids {
+        c.handle_stream_reset(id, H3Error::RequestRejected.code());
+      }
+      c.reset_stream(app_id, H3Error::ExcessiveLoad.code());
+    } else {
+      c.reset_stream(app_id, H3Error::ExcessiveLoad.code());
+      for id in peer_ids {
+        c.handle_stream_reset(id, H3Error::RequestRejected.code());
+      }
+    }
+    assert!(
+      !c.is_failed(),
+      "4 peer cancellations + 1 reset_stream must survive (peer_first={peer_first})"
+    );
+    let mut seen_resets = Vec::new();
+    let mut seen_stops = Vec::new();
+    while let Some(t) = c.poll_transmit() {
+      match t.kind() {
+        StreamKind::ResetStream { id, .. } => seen_resets.push(id),
+        StreamKind::StopSending { id, .. } => seen_stops.push(id),
+        other => panic!("unexpected transmit: {other:?}"),
+      }
+    }
+    seen_resets.sort_by_key(|id| id.get());
+    assert_eq!(
+      seen_resets,
+      std::vec![
+        StreamId::new(0),
+        StreamId::new(4),
+        StreamId::new(8),
+        StreamId::new(12),
+        StreamId::new(16)
+      ]
+    );
+    assert_eq!(seen_stops, std::vec![app_id]);
+  }
+
+  // Steady arrival of new peer cancellations + inline resets never starves an older
+  // peer cancellation: older FIFO entries always emit in bounded polls.
+  let mut c = general_client_after_peer_settings();
+  let streams = [
+    StreamId::new(0),
+    StreamId::new(4),
+    StreamId::new(8),
+    StreamId::new(12),
+    StreamId::new(16),
+    StreamId::new(20),
+  ];
+  for id in streams {
+    c.open_request(id, &GET_REQUEST[..]).expect("open");
+    assert_eq!(drain_transmits(&mut c), 1);
+  }
+  c.handle_stream_reset(streams[0], H3Error::RequestRejected.code());
+  c.handle_stream_reset(streams[1], H3Error::RequestRejected.code());
+  c.reset_stream(streams[2], H3Error::ExcessiveLoad.code());
+  let mut emitted = Vec::new();
+  // Poll once, inject a new peer cancellation; repeat — older `streams[0]` and
+  // `streams[1]` must emit ahead of newer arrivals `streams[3]` and `streams[4]`.
+  for next_peer in [streams[3], streams[4], streams[5]] {
+    if let Some(t) = c.poll_transmit() {
+      emitted.push(t.kind());
+    }
+    c.handle_stream_reset(next_peer, H3Error::RequestRejected.code());
+  }
+  while let Some(t) = c.poll_transmit() {
+    emitted.push(t.kind());
+  }
+  let peer_order: Vec<StreamId> = emitted
+    .iter()
+    .filter_map(|k| match *k {
+      StreamKind::ResetStream { id, code } if code == H3Error::RequestCancelled.code() => Some(id),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    peer_order,
+    std::vec![streams[0], streams[1], streams[3], streams[4], streams[5]],
+    "peer cancellations must drain in strict FIFO arrival order without starvation"
+  );
+  assert!(
+    emitted.contains(&StreamKind::ResetStream {
+      id: streams[2],
+      code: H3Error::ExcessiveLoad.code()
+    }),
+    "inline application reset must also emit"
+  );
+  assert!(!c.is_failed());
+}
+
+#[test]
+fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_response() {
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut scratch = [0u8; 512];
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+
+  // Case A: client stops upload with `H3_NO_ERROR` (0x0100) while response DATA is
+  // partially written and FIN is queued -> preserve remaining DATA and FIN (no reset).
+  let mut s = general_server_handshaking_with_peer_settings();
+  s.provide_stream(StreamRole::Request, s0);
+  {
+    let mut frames = s.handle_stream(s0, &get, &mut scratch).expect("frames");
+    assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+  }
+  s.send_response(s0, &RESPONSE[..], true)
+    .expect("send response");
+  s.send_data_on(s0, bytes::Bytes::from_static(b"early-response"))
+    .expect("queue data");
+  s.finish(s0).expect("queue fin");
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(s0))
+  );
+  let data_len = {
+    let t = s.poll_transmit().expect("DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+    assert!(!t.fin());
+    t.len()
+  };
+  s.consume_transmit(2);
+  s.handle_stream_reset(s0, 0x0100);
+  assert!(
+    s.stream_is_gone(s0),
+    "Closed response retires on H3_NO_ERROR"
+  );
+  {
+    let t = s.poll_transmit().expect("remaining response DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+    assert_eq!(t.len(), data_len - 2);
+    assert!(!t.fin());
+  }
+  {
+    let t = s.poll_transmit().expect("queued response FIN");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+    assert!(t.fin() && t.is_empty());
+  }
+  assert!(s.poll_transmit().is_none());
+
+  // Case B: client stops upload with `H3_NO_ERROR` before `finish(s0)` -> retain entry
+  // so server can finish sending response body and FIN cleanly.
+  let mut s = general_server_handshaking_with_peer_settings();
+  s.provide_stream(StreamRole::Request, s0);
+  {
+    let mut frames = s.handle_stream(s0, &get, &mut scratch).expect("frames");
+    assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+  }
+  s.send_response(s0, &RESPONSE[..], true)
+    .expect("send response");
+  assert_eq!(drain_transmits(&mut s), 1);
+  s.handle_stream_reset(s0, 0x0100);
+  assert!(
+    !s.stream_is_gone(s0),
+    "entry retained while response half is open"
+  );
+  s.handle_stream_fin(s0);
+  s.send_data_on(s0, bytes::Bytes::from_static(b"tail"))
+    .expect("response body still allowed");
+  s.finish(s0).expect("finish allowed and retires stream");
+  assert!(s.stream_is_gone(s0));
+  {
+    let t = s.poll_transmit().expect("tail DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+    assert!(!t.fin());
+  }
+  {
+    let t = s.poll_transmit().expect("response FIN");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+    assert!(t.fin() && t.is_empty());
+  }
+  assert!(s.poll_transmit().is_none());
+
+  // Case C: client aborts with `H3_REQUEST_CANCELLED` while response DATA is partially
+  // written and FIN is queued -> purge remaining DATA+FIN and emit response-side
+  // `RESET_STREAM(H3_REQUEST_CANCELLED)` without blocking sibling stream `s0`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  for id in [s0, s4] {
+    s.provide_stream(StreamRole::Request, id);
+    {
+      let mut frames = s.handle_stream(id, &get, &mut scratch).expect("frames");
+      assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    }
+    s.send_response(id, &RESPONSE[..], true)
+      .expect("send response");
+  }
+  assert_eq!(drain_transmits(&mut s), 2);
+  s.send_data_on(s4, bytes::Bytes::from_static(b"aborted-response"))
+    .expect("queue s4 data");
+  s.finish(s4).expect("queue s4 fin");
+  s.send_data_on(s0, bytes::Bytes::from_static(b"sibling-response"))
+    .expect("queue s0 data");
+  {
+    let t = s.poll_transmit().expect("s4 DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(s4));
+  }
+  s.consume_transmit(2);
+  s.handle_stream_reset(s4, H3Error::RequestCancelled.code());
+  assert!(s.stream_is_gone(s4));
+  assert!(!s.stream_is_gone(s0));
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(s0))
+  );
+  assert!(s.poll_transmit().is_none());
+
+  // Case D: burst of > RESET_CAP client aborts before `poll_transmit` emits every
+  // response-side reset without failing the connection or delaying sibling `s0`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  let aborted = [
+    StreamId::new(4),
+    StreamId::new(8),
+    StreamId::new(12),
+    StreamId::new(16),
+    StreamId::new(20),
+    StreamId::new(24),
+  ];
+  for id in core::iter::once(s0).chain(aborted) {
+    s.provide_stream(StreamRole::Request, id);
+    {
+      let mut frames = s.handle_stream(id, &get, &mut scratch).expect("frames");
+      assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    }
+    s.send_response(id, &RESPONSE[..], true)
+      .expect("send response");
+    assert_eq!(drain_transmits(&mut s), 1);
+  }
+  s.send_data_on(aborted[5], bytes::Bytes::from_static(b"aborted-tail"))
+    .expect("queue aborted tail");
+  s.send_data_on(s0, bytes::Bytes::from_static(b"sibling-ok"))
+    .expect("queue sibling");
+  for id in aborted {
+    s.handle_stream_reset(id, H3Error::RequestCancelled.code());
+    assert!(
+      s.stream_is_gone(id),
+      "stream {} freed immediately",
+      id.get()
+    );
+  }
+  assert!(!s.is_failed());
+  let mut resets = Vec::new();
+  let mut sibling_seen = false;
+  while let Some(t) = s.poll_transmit() {
+    match t.kind() {
+      StreamKind::ResetStream { id, code } => {
+        assert_eq!(code, H3Error::RequestCancelled.code());
+        resets.push(id);
+      }
+      StreamKind::Existing(id) if id == s0 => sibling_seen = true,
+      other => panic!("unexpected transmit: {other:?}"),
+    }
+  }
+  resets.sort_by_key(|id| id.get());
+  assert_eq!(resets, aborted);
+  assert!(sibling_seen);
+  assert!(!s.is_failed());
+
+  // Case E: reserved/GREASE, unknown, server-only (including unsolicited
+  // `H3_REQUEST_REJECTED`, `H3_REQUEST_INCOMPLETE`, `H3_VERSION_FALLBACK`), CONNECT-only
+  // (`H3_CONNECT_ERROR`), and connection-only framing/control/QPACK reset codes are all
+  // equivalent to `H3_NO_ERROR` per RFC 9114 §§4.1.1, 8–8.1 and must preserve queued
+  // response DATA and FIN identically to literal 0x0100.
+  for code in [
+    0x21u64,
+    0x40,
+    0x9999,
+    H3Error::RequestRejected.code(),
+    H3Error::RequestIncomplete.code(),
+    0x010f,
+    0x0110,
+    H3Error::FrameUnexpected.code(),
+    H3Error::FrameError.code(),
+    H3Error::SettingsError.code(),
+    H3Error::QpackDecompressionFailed.code(),
+  ] {
+    let mut s = general_server_handshaking_with_peer_settings();
+    s.provide_stream(StreamRole::Request, s0);
+    {
+      let mut frames = s.handle_stream(s0, &get, &mut scratch).expect("frames");
+      assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    }
+    s.send_response(s0, &RESPONSE[..], true)
+      .expect("send response");
+    s.send_data_on(s0, bytes::Bytes::from_static(b"early-response"))
+      .expect("queue data");
+    s.finish(s0).expect("queue fin");
+    assert_eq!(
+      s.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::Existing(s0))
+    );
+    let data_len = {
+      let t = s.poll_transmit().expect("DATA");
+      assert_eq!(t.kind(), StreamKind::Existing(s0));
+      assert!(!t.fin());
+      t.len()
+    };
+    s.consume_transmit(2);
+    s.handle_stream_reset(s0, code);
+    assert!(s.stream_is_gone(s0));
+    {
+      let t = s.poll_transmit().expect("remaining response DATA");
+      assert_eq!(t.kind(), StreamKind::Existing(s0));
+      assert_eq!(t.len(), data_len - 2);
+      assert!(!t.fin());
+    }
+    {
+      let t = s.poll_transmit().expect("queued response FIN");
+      assert_eq!(t.kind(), StreamKind::Existing(s0));
+      assert!(t.fin() && t.is_empty());
+    }
+    assert!(s.poll_transmit().is_none());
+  }
+}
+
+#[test]
+fn pending_resets_displacement_preserves_required_fifo() {
+  // When `PendingResets` is full (`[BE(12), REQ(0), BE(16), BE(20)]`) and a newer
+  // required reset `REQ(4)` displaces `BE(12)` at slot 0, the displaced slot must be
+  // compacted and `REQ(4)` appended at the tail so `REQ(0)` still emits ahead of `REQ(4)`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+  s.provide_stream(StreamRole::Request, s0);
+  s.provide_stream(StreamRole::Request, s4);
+  assert_eq!(s.goaway(), Ok(Some(8)));
+  drain_transmits(&mut s);
+
+  // Fill slots: [BE(8), REQ(0), BE(12), BE(16)].
+  s.provide_stream(StreamRole::Request, StreamId::new(8));
+  s.reset_stream(s0, H3Error::ExcessiveLoad.code());
+  s.provide_stream(StreamRole::Request, StreamId::new(12));
+  s.provide_stream(StreamRole::Request, StreamId::new(16));
+  // Displace BE(8) with newer REQ(4).
+  s.reset_stream(s4, H3Error::MessageError.code());
+  assert!(!s.is_failed());
+
+  let mut required_resets = Vec::new();
+  while let Some(t) = s.poll_transmit() {
+    if let StreamKind::ResetStream { id, code } = t.kind()
+      && (id == s0 || id == s4)
+    {
+      required_resets.push((id, code));
+    }
+  }
+  assert_eq!(
+    required_resets,
+    std::vec![
+      (s0, H3Error::ExcessiveLoad.code()),
+      (s4, H3Error::MessageError.code()),
+    ],
+    "older required reset s0 must emit before newer s4 after displacing an earlier rejection"
+  );
+}
+
+#[test]
+fn open_with_returns_would_block_while_goaway_withdrawal_is_deferred() {
+  // While an unbound zero-progress `OpenRequest` sits in its deferred-withdrawal window
+  // during shutdown (after `poll_transmit` + GOAWAY, before the next `poll_transmit` or
+  // late `provide_stream`), a repeat `open_with` must return `WouldBlock` rather than
+  // falsely claiming `Ok(())`.
+  // Path A: `consume_transmit(0)` + next `poll_transmit` withdraws it -> `GoingAway`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  c.consume_transmit(0);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert_eq!(
+    c.open_with(&CONNECT_REQUEST[..]),
+    Err(Error::WouldBlock),
+    "deferred withdrawal window must not falsely return Ok(())"
+  );
+  assert!(c.poll_transmit().is_none(), "withdrawn on next poll");
+  assert_eq!(
+    c.open_with(&CONNECT_REQUEST[..]),
+    Err(Error::GoingAway),
+    "once withdrawn, open_with definitively returns GoingAway"
+  );
+
+  // Path B: driver binds the stream via `provide_stream` before `poll_transmit` ->
+  // `open_with` preserves idempotent `Ok(())` and HEADERS transmit on `Existing(id)`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  c.consume_transmit(0);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::WouldBlock));
+  let req_id = StreamId::new(0);
+  c.provide_stream(StreamRole::Request, req_id);
+  assert_eq!(
+    c.open_with(&CONNECT_REQUEST[..]),
+    Ok(()),
+    "once bound, repeat open_with preserves idempotent success"
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(req_id))
+  );
+
+  // Path C: no `consume_transmit(0)` -> next `poll_transmit` implicitly acknowledges the
+  // `OpenRequest` (not withdrawn), so `open_with` returns idempotent `Ok(())`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::WouldBlock));
+  assert!(c.poll_transmit().is_none(), "implicitly acknowledged");
+  assert_eq!(
+    c.open_with(&CONNECT_REQUEST[..]),
+    Ok(()),
+    "implicitly acknowledged OpenRequest keeps idempotent Ok(())"
+  );
+
+  // Path D: local `goaway()` enters the same deferred-withdrawal window.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  c.consume_transmit(0);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::WouldBlock));
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(StreamId::new(2))),
+    "GOAWAY transmits while OpenRequest is withdrawn"
+  );
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+}
+
+#[test]
+fn required_resets_and_peer_cancels_do_not_starve_goaway_or_sibling_data() {
+  // Sustained peer cancellations and inline required resets (plus a queued best-effort
+  // GOAWAY rejection) must yield a turn to ready GOAWAY and sibling response DATA after
+  // `RESET_SIGNAL_BURST` signals, without letting best-effort rejections steal the
+  // yielded turn or breaking FIFO / 1:1 alternation.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut scratch = std::vec![0u8; 512];
+  let app_id = StreamId::new(4);
+  let peer_ids = [
+    StreamId::new(8),
+    StreamId::new(12),
+    StreamId::new(16),
+    StreamId::new(20),
+    StreamId::new(24),
+  ];
+  for id in core::iter::once(app_id).chain(peer_ids) {
+    s.provide_stream(StreamRole::Request, id);
+    {
+      let mut frames = s.handle_stream(id, &get, &mut scratch).expect("request");
+      assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    }
+    s.send_response(id, &RESPONSE[..], true)
+      .expect("final response");
+    assert_eq!(drain_transmits(&mut s), 1);
+  }
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"must progress"))
+    .expect("queue sibling DATA");
+  assert_eq!(s.goaway(), Ok(Some(28)));
+  let late = StreamId::new(28);
+  s.provide_stream(StreamRole::Request, late);
+
+  s.reset_stream(app_id, H3Error::ExcessiveLoad.code());
+  s.handle_stream_reset(peer_ids[0], H3Error::RequestCancelled.code());
+  s.handle_stream_reset(peer_ids[1], H3Error::RequestCancelled.code());
+
+  let mut emitted = Vec::new();
+  for (step, next_peer) in [
+    (1usize, Some(peer_ids[2])),
+    (2, Some(peer_ids[3])),
+    (3, Some(peer_ids[4])),
+    (4, None),
+    (5, None),
+    (6, None),
+  ] {
+    let kind = s.poll_transmit().expect("work remains").kind();
+    emitted.push((step, kind));
+    if let Some(pid) = next_peer {
+      s.handle_stream_reset(pid, H3Error::RequestCancelled.code());
+    }
+  }
+  assert_eq!(
+    emitted,
+    std::vec![
+      (
+        1,
+        StreamKind::ResetStream {
+          id: app_id,
+          code: H3Error::ExcessiveLoad.code()
+        }
+      ),
+      (
+        2,
+        StreamKind::ResetStream {
+          id: peer_ids[0],
+          code: H3Error::RequestCancelled.code()
+        }
+      ),
+      (3, StreamKind::Existing(control)),
+      (
+        4,
+        StreamKind::StopSending {
+          id: app_id,
+          code: H3Error::ExcessiveLoad.code()
+        }
+      ),
+      (
+        5,
+        StreamKind::ResetStream {
+          id: peer_ids[1],
+          code: H3Error::RequestCancelled.code()
+        }
+      ),
+      (6, StreamKind::Existing(accepted)),
+    ],
+    "GOAWAY must emit at step 3 and sibling DATA at step 6 despite ongoing required resets"
+  );
+  let mut tail = Vec::new();
+  while let Some(t) = s.poll_transmit() {
+    tail.push(t.kind());
+  }
+  assert_eq!(
+    tail,
+    std::vec![
+      StreamKind::ResetStream {
+        id: peer_ids[2],
+        code: H3Error::RequestCancelled.code()
+      },
+      StreamKind::ResetStream {
+        id: peer_ids[3],
+        code: H3Error::RequestCancelled.code()
+      },
+      StreamKind::ResetStream {
+        id: peer_ids[4],
+        code: H3Error::RequestCancelled.code()
+      },
+      StreamKind::ResetStream {
+        id: late,
+        code: H3Error::RequestRejected.code()
+      },
+      StreamKind::StopSending {
+        id: late,
+        code: H3Error::RequestRejected.code()
+      },
+    ],
+    "remaining peer cancellations drain in FIFO order ahead of best-effort rejection"
+  );
+  assert!(!s.is_failed());
+}
+
+#[test]
+fn general_client_incomplete_response_fin_emits_message_error() {
+  // RFC 9114 §8.1 reserves `H3_REQUEST_INCOMPLETE` (0x010d) for servers: a General
+  // client whose server closes the response stream before any final response HEADERS
+  // (either before any HEADERS or after only an unpolled interim 1xx) must reset the
+  // stream with `H3_MESSAGE_ERROR` (0x010e) while leaving the connection live. A General
+  // server still resets incomplete requests with
+  // `H3_REQUEST_INCOMPLETE`.
+  let mut scratch = std::vec![0u8; 512];
+  let s0 = StreamId::new(0);
+
+  // Case 1: General client FIN before any response HEADERS.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.handle_stream_fin(s0);
+  assert!(!c.is_failed());
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::MessageError.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(c.stream_is_gone(s0));
+
+  // Case 2: General client drops iterator over an interim 103 response, then FIN.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  let interim = request_headers_frame(&[(":status", "103")][..]);
+  {
+    let _frames = c
+      .handle_stream(s0, &interim, &mut scratch)
+      .expect("interim iterator");
+  }
+  c.handle_stream_fin(s0);
+  assert!(!c.is_failed());
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::MessageError.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(c.stream_is_gone(s0));
+
+  // Case 3: General server still resets incomplete requests with `H3_REQUEST_INCOMPLETE`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  s.provide_stream(StreamRole::Request, s0);
+  s.handle_stream_fin(s0);
+  assert!(!s.is_failed());
+  assert_eq!(s.poll_event(), None);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestIncomplete.code()
+    })
+  );
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn parked_peer_cancellations_are_bounded_independent_of_stream_credit() {
+  // On heap tiers (`SlabStore`), parked peer-reset cancellations must stay bounded by
+  // `MAX_PENDING_PEER_CANCELS` even if QUIC returns stream credit and new streams open
+  // faster than `poll_transmit` drains cancellations.
+  let cap = usize::from(MAX_PENDING_PEER_CANCELS);
+  let cap_u64 = u64::from(MAX_PENDING_PEER_CANCELS);
+
+  // Up to the exact bound: survives and drains every cancellation in strict FIFO order.
+  let mut s = general_server_handshaking_with_peer_settings();
+  for i in 0..cap_u64 {
+    let id = StreamId::new(i * 4);
+    s.provide_stream(StreamRole::Request, id);
+    s.handle_stream_reset(id, H3Error::RequestCancelled.code());
+  }
+  assert!(!s.is_failed());
+  assert_eq!(s.streams.len(), cap);
+  assert_eq!(s.cancel_len, MAX_PENDING_PEER_CANCELS);
+  let mut drained = Vec::new();
+  while let Some(t) = s.poll_transmit() {
+    match t.kind() {
+      StreamKind::ResetStream { id, code } => {
+        assert_eq!(code, H3Error::RequestCancelled.code());
+        drained.push(id);
+      }
+      other => panic!("unexpected transmit: {other:?}"),
+    }
+  }
+  let expected: Vec<StreamId> = (0..cap_u64).map(|i| StreamId::new(i * 4)).collect();
+  assert_eq!(drained, expected);
+  assert!(s.streams.is_empty());
+  assert_eq!(s.cancel_len, 0);
+  assert!(!s.is_failed());
+
+  // One past the bound: fails closed with `H3_EXCESSIVE_LOAD` without retaining the
+  // overflowing slot.
+  let mut s = general_server_handshaking_with_peer_settings();
+  for i in 0..=cap_u64 {
+    let id = StreamId::new(i * 4);
+    s.provide_stream(StreamRole::Request, id);
+    s.handle_stream_reset(id, H3Error::RequestCancelled.code());
+  }
+  assert!(s.is_failed());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::ExcessiveLoad))
+  );
+  assert!(s.poll_transmit().is_none());
+  assert_eq!(
+    s.streams.len(),
+    cap,
+    "overflowing cancellation must not grow retained slots past MAX_PENDING_PEER_CANCELS"
+  );
+}
+
+#[test]
+fn implicitly_acked_zero_byte_fin_matches_explicit_consume_across_peer_reset() {
+  // A driver that applies an already-yielded zero-byte FIN and relies on the next
+  // `poll_transmit` for implicit acknowledgment must observe the exact same transmit
+  // sequence across an intervening peer reset as one that explicitly called
+  // `consume_transmit(0)`: no redundant `RESET_STREAM(H3_REQUEST_CANCELLED)`, and the
+  // queued sibling transmit still drains next.
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+
+  for explicit_consume in [false, true] {
+    let mut c = general_client_after_peer_settings();
+    c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+    c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+    assert_eq!(drain_transmits(&mut c), 2);
+    c.finish(s4).expect("finish s4");
+    c.send_data_on(s0, bytes::Bytes::from_static(b"sibling"))
+      .expect("queue s0");
+    {
+      let t = c.poll_transmit().expect("FIN offered");
+      assert_eq!(t.kind(), StreamKind::Existing(s4));
+      assert!(t.fin() && t.is_empty());
+    }
+    if explicit_consume {
+      c.consume_transmit(0);
+    }
+    c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+    assert!(c.stream_is_gone(s4));
+    assert!(!c.stream_is_gone(s0));
+    assert!(!c.is_failed());
+    assert_eq!(
+      c.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::Existing(s0)),
+      "already-yielded FIN must not trigger redundant reset (explicit_consume={explicit_consume})"
+    );
+    assert!(c.poll_transmit().is_none());
+  }
+
+  // Contrast: a FIN still queued behind a sibling transmit (never yielded) MUST still
+  // schedule `RESET_STREAM(H3_REQUEST_CANCELLED)` when the peer resets `s4`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  c.send_data_on(s0, bytes::Bytes::from_static(b"sibling"))
+    .expect("queue s0");
+  c.finish(s4).expect("queue s4 FIN behind s0");
+  {
+    let t = c.poll_transmit().expect("s0 DATA offered");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+  }
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::RequestCancelled.code()
+    }),
+    "unpolled queued FIN must still emit RESET_STREAM(H3_REQUEST_CANCELLED)"
+  );
+  assert!(c.poll_transmit().is_none());
+}
+
+// ── An id with no request entry is routed by its QUIC type ─────────────────────────────
+//
+// Registration admits only client-initiated bidirectional ids, so every stored id is a
+// request stream. An id with no entry is routed by its type (RFC 9000 §2.1): a
+// unidirectional id is the inbound-uni table's; a bidirectional id is a spent request
+// stream, absorbed; and a server-initiated bidirectional id on a client is a
+// stream-creation error (RFC 9114 §6.1).
+
+/// One inbound-uni slot as [`uni_snapshot`] records it: `None` if empty, else the stream
+/// id, its classified role (`None` while its type varint is still pending), and the
+/// pending varint bytes.
+type UniSlotSnapshot = Option<(u64, Option<UniRole>, Vec<u8>)>;
+
+/// A comparable snapshot of the inbound-uni table, one [`UniSlotSnapshot`] per slot.
+fn uni_snapshot(s: &StaticConnection<Server, General>) -> Vec<UniSlotSnapshot> {
+  s.uni
+    .iter()
+    .map(|slot| {
+      slot.entry.map(|e| match e.state {
+        UniState::Pending { buf, len } => (e.id.get(), None, buf[..len].to_vec()),
+        UniState::Classified(role) => (e.id.get(), Some(role), Vec::new()),
+      })
+    })
+    .collect()
+}
+
+#[test]
+fn spent_request_ids_leave_the_uni_table_and_critical_streams_unchanged() {
+  // Heap tier: bytes on spent client-initiated bidirectional ids — reset ones and
+  // never-provided ones — whatever their first byte (`0x00` the control type, `0x01` push,
+  // `0x21` GREASE, `0x40` the first byte of a two-byte varint), never reach the
+  // inbound-uni table, and the peer's control stream, SETTINGS and QPACK streams carry on
+  // exactly as before. (The bare-tier twin proves the same by behaviour, in `tiers.rs`.)
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  assert_eq!(
+    feed_control(&mut s, &peer_control_settings(&[0x08, 0x01])),
+    Ok(())
+  );
+  let mut sc = std::vec![0u8; 512];
+  // The peer's QPACK encoder (type 0x02) and decoder (type 0x03) streams.
+  for (id, ty) in [(6u64, 0x02u8), (10, 0x03)] {
+    let stream_type = [ty];
+    let mut frames = s
+      .handle_stream(StreamId::new(id), &stream_type, &mut sc)
+      .expect("QPACK stream classified");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  let before = uni_snapshot(&s);
+  // Spent ids: even ones reset by us, odd multiples of 4 never provided.
+  for n in 0..8u64 {
+    let id = StreamId::new(4 * n);
+    if n % 2 == 0 {
+      s.provide_stream(StreamRole::Request, id);
+      s.reset_stream(id, H3Error::RequestCancelled.code());
+      drain_transmits(&mut s);
+    }
+    for first in [0x00u8, 0x01, 0x21, 0x40] {
+      let late = [first, 0x04, 0x00];
+      let mut frames = s
+        .handle_stream(id, &late, &mut sc)
+        .expect("bytes on a spent request id are absorbed");
+      assert!(
+        matches!(frames.next(), Ok(None)),
+        "no frame on spent id {}",
+        id.get()
+      );
+    }
+  }
+  assert!(!s.is_failed());
+  assert_eq!(s.poll_event(), None);
+  assert!(
+    s.poll_transmit().is_none(),
+    "absorbed bytes enqueue nothing"
+  );
+  assert!(
+    uni_snapshot(&s) == before,
+    "the inbound-uni table is unchanged"
+  );
+  assert!(
+    s.peer_settings()
+      .is_some_and(|settings| settings.enable_connect_protocol()),
+    "the peer's SETTINGS are unchanged"
+  );
+  // The control stream still takes the peer's frames: a client GOAWAY (push ID 0).
+  assert_eq!(feed_control(&mut s, &goaway_frame(0)), Ok(()));
+  assert_eq!(s.peer_goaway(), Some(0));
+  // The QPACK streams keep their roles: Set Dynamic Table Capacity(0) on the encoder
+  // stream and Stream Cancellation(4) on the decoder stream are both accepted.
+  for (id, instruction) in [(6u64, 0x20u8), (10, 0x44)] {
+    let instruction = [instruction];
+    let mut frames = s
+      .handle_stream(StreamId::new(id), &instruction, &mut sc)
+      .expect("QPACK instruction accepted");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  assert!(!s.is_failed());
+}
+
+/// One mode's run of a server-initiated bidirectional id on a client, through each
+/// inbound entrance on a fresh connection (the first failure makes every later entrance
+/// a no-op), and the same id on a server.
+fn server_initiated_bidi_on_each_entrance<Mo: Mode>() {
+  let id = StreamId::new(1);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut sc = std::vec![0u8; 512];
+  for entrance in ["bytes", "FIN", "RESET_STREAM"] {
+    let mut c = Connection::<Client, Mo>::new();
+    c.start().expect("client start");
+    drain_transmits(&mut c);
+    match entrance {
+      "bytes" => assert_eq!(
+        c.handle_stream(id, &get, &mut sc).err(),
+        Some(H3Error::StreamCreation),
+        "client handle_stream"
+      ),
+      "FIN" => c.handle_stream_fin(id),
+      _ => c.handle_stream_reset(id, H3Error::RequestCancelled.code()),
+    }
+    assert_eq!(
+      c.poll_event(),
+      Some(Event::ConnError(H3Error::StreamCreation)),
+      "client {entrance} (tunnel={})",
+      Mo::IS_TUNNEL
+    );
+    assert!(c.is_failed());
+
+    let mut s = Connection::<Server, Mo>::new();
+    s.start().expect("server start");
+    drain_transmits(&mut s);
+    match entrance {
+      "bytes" => {
+        let mut frames = s
+          .handle_stream(id, &get, &mut sc)
+          .expect("a server absorbs a server-initiated bidirectional id");
+        assert!(matches!(frames.next(), Ok(None)));
+      }
+      "FIN" => s.handle_stream_fin(id),
+      _ => s.handle_stream_reset(id, H3Error::RequestCancelled.code()),
+    }
+    assert_eq!(
+      s.poll_event(),
+      None,
+      "server {entrance} (tunnel={})",
+      Mo::IS_TUNNEL
+    );
+    assert!(!s.is_failed());
+    assert!(s.poll_transmit().is_none());
+  }
+}
+
+#[test]
+fn server_initiated_bidi_stream_fails_a_client_and_is_absorbed_by_a_server() {
+  // RFC 9114 §6.1 makes a server-initiated bidirectional stream a connection error of
+  // type H3_STREAM_CREATION_ERROR on a client, on whichever entrance it arrives: bytes,
+  // FIN, or a lone RESET_STREAM, which is a receipt of the stream too (RFC 9000 §3.2).
+  // `handle_stream` returns the error and every entrance raises the terminal event, in
+  // both modes. A server opens no bidirectional stream, so to it the id is spent.
+  server_initiated_bidi_on_each_entrance::<Tunnel>();
+  server_initiated_bidi_on_each_entrance::<General>();
+}
+
+#[test]
+fn locally_reset_tunnel_absorbs_late_bytes_fin_and_reset_without_an_event() {
+  // Once the CONNECT tunnel's stream is reset locally it is a spent request id like
+  // any other — its late bytes, its FIN and its RESET_STREAM produce no event, no error
+  // and no transmit, on either role.
+  let tunnel = StreamId::new(0);
+  let late = data_frame(b"late");
+  let mut sc = std::vec![0u8; 512];
+
+  let mut c = client_open_at_tunnel_boundary(tunnel);
+  c.reset_stream(tunnel, H3Error::RequestCancelled.code());
+  drain_transmits(&mut c);
+  {
+    let mut frames = c
+      .handle_stream(tunnel, &late, &mut sc)
+      .expect("late bytes on the reset tunnel are absorbed");
+    assert!(matches!(frames.next(), Ok(None)));
+  }
+  assert_eq!(c.poll_event(), None, "client: late bytes");
+  c.handle_stream_fin(tunnel);
+  assert_eq!(c.poll_event(), None, "client: FIN");
+  c.handle_stream_reset(tunnel, H3Error::RequestCancelled.code());
+  assert_eq!(c.poll_event(), None, "client: RESET_STREAM");
+  assert!(!c.is_failed());
+  assert!(c.poll_transmit().is_none());
+
+  let mut s = server_ready_to_accept();
+  s.accept_with(&RESPONSE[..]).expect("accept_with");
+  assert_eq!(s.poll_event(), Some(Event::Established));
+  s.reset_stream(tunnel, H3Error::RequestCancelled.code());
+  drain_transmits(&mut s);
+  {
+    let mut frames = s
+      .handle_stream(tunnel, &late, &mut sc)
+      .expect("late bytes on the reset tunnel are absorbed");
+    assert!(matches!(frames.next(), Ok(None)));
+  }
+  assert_eq!(s.poll_event(), None, "server: late bytes");
+  s.handle_stream_fin(tunnel);
+  assert_eq!(s.poll_event(), None, "server: FIN");
+  s.handle_stream_reset(tunnel, H3Error::RequestCancelled.code());
+  assert_eq!(s.poll_event(), None, "server: RESET_STREAM");
+  assert!(!s.is_failed());
+  assert!(s.poll_transmit().is_none());
+}
+
+/// One mode's run of [`never_provided_request_id_is_spent_on_a_server`].
+fn never_provided_request_id_on<Mo: Mode>() {
+  let id = StreamId::new(4);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut s = Connection::<Server, Mo>::new();
+  start_and_open_setup(&mut s, 7);
+  assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
+  let mut sc = std::vec![0u8; 512];
+  {
+    let mut frames = s
+      .handle_stream(id, &get, &mut sc)
+      .expect("a request's bytes before its provide_stream are absorbed");
+    assert!(matches!(frames.next(), Ok(None)));
+  }
+  s.handle_stream_fin(id);
+  s.handle_stream_reset(id, H3Error::RequestCancelled.code());
+  assert_eq!(s.poll_event(), None, "tunnel={}", Mo::IS_TUNNEL);
+  assert!(s.poll_transmit().is_none(), "tunnel={}", Mo::IS_TUNNEL);
+  assert!(!s.is_failed());
+}
+
+#[test]
+fn never_provided_request_id_is_spent_on_a_server() {
+  // A server's bytes, FIN and RESET_STREAM on a client-initiated bidirectional id its
+  // driver never provided produce no event and no transmit. A request's bytes must follow
+  // its `provide_stream`; bytes delivered earlier are absorbed (its HEADERS type byte,
+  // 0x01, must not be read as a push stream and fail the connection).
+  never_provided_request_id_on::<Tunnel>();
+  never_provided_request_id_on::<General>();
+}
+
+#[test]
+fn reset_channel_takes_four_required_aborts_and_fails_on_the_fifth() {
+  // The channel's boundary: a required abort holds a slot of the reset channel
+  // (`RESET_CAP`, 4) until the driver's own `poll_transmit` drains it — never until a
+  // peer or driver callback. Three undrained plus one fits; four undrained plus one
+  // fails the connection with H3_EXCESSIVE_LOAD. Both recording paths: the explicit
+  // `reset_stream` and the `Frames` carrier's deferred reset.
+  let bad = request_headers_frame(&[(":status", "200")][..]);
+  let mut sc = std::vec![0u8; 512];
+  for carrier in [false, true] {
+    for undrained in [3u64, 4] {
+      let mut s = general_server_handshaking_with_peer_settings();
+      for n in 1..=undrained {
+        let id = StreamId::new(4 * n);
+        s.provide_stream(StreamRole::Request, id);
+        s.reset_stream(id, H3Error::RequestCancelled.code());
+      }
+      assert!(!s.is_failed(), "{undrained} undrained aborts fit");
+      let last = StreamId::new(4 * (undrained + 1));
+      s.provide_stream(StreamRole::Request, last);
+      if carrier {
+        let mut frames = s.handle_stream(last, &bad, &mut sc).expect("iterator");
+        assert_eq!(frames.next().err(), Some(H3Error::MessageError));
+      } else {
+        s.reset_stream(last, H3Error::RequestCancelled.code());
+      }
+      if undrained == 3 {
+        assert!(!s.is_failed(), "3 + 1 fits (carrier={carrier})");
+        assert_eq!(s.poll_event(), None);
+        let mut resets = 0usize;
+        while let Some(t) = s.poll_transmit() {
+          if t.kind().is_reset_stream() {
+            resets += 1;
+          }
+        }
+        assert_eq!(resets, 4, "all four aborts drain (carrier={carrier})");
+      } else {
+        assert!(s.is_failed(), "4 + 1 fails (carrier={carrier})");
+        assert_eq!(
+          s.poll_event(),
+          Some(Event::ConnError(H3Error::ExcessiveLoad)),
+          "carrier={carrier}"
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn request_registration_admits_only_client_initiated_bidi_ids() {
+  // Registration admits only client-initiated bidirectional ids (RFC 9114 §6.1), so
+  // every stored id is a request stream. `provide_stream(Request, ..)` with any other id
+  // fails the connection with H3_STREAM_CREATION_ERROR and registers nothing;
+  // `open_request` refuses one with `StreamCreation` and touches no state.
+  for id in [1u64, 2, 3] {
+    let id = StreamId::new(id);
+    let mut s = Connection::<Server, General>::new();
+    s.provide_stream(StreamRole::Request, id);
+    assert!(
+      s.is_failed(),
+      "server provide_stream(Request, {})",
+      id.get()
+    );
+    assert_eq!(
+      s.poll_event(),
+      Some(Event::ConnError(H3Error::StreamCreation))
+    );
+    assert!(s.streams.get(id).is_none(), "nothing registered");
+    let mut c = Connection::<Client>::new();
+    c.provide_stream(StreamRole::Request, id);
+    assert!(
+      c.is_failed(),
+      "client provide_stream(Request, {})",
+      id.get()
+    );
+    assert_eq!(
+      c.poll_event(),
+      Some(Event::ConnError(H3Error::StreamCreation))
+    );
+    assert_eq!(c.tunnel_id, None, "no tunnel recorded");
+  }
+  for id in [1u64, 2, 3] {
+    let mut c = general_client_after_peer_settings();
+    assert_eq!(
+      c.open_request(StreamId::new(id), &GET_REQUEST[..]),
+      Err(Error::Protocol(H3Error::StreamCreation)),
+      "open_request({id})"
+    );
+    assert!(!c.is_failed());
+    assert_eq!(c.poll_event(), None);
+    assert!(c.poll_transmit().is_none(), "no HEADERS enqueued");
+    assert_eq!(c.streams.len(), 0, "nothing registered");
+    // The slot and the seed buffer are untouched: a request id still opens.
+    c.open_request(StreamId::new(0), &GET_REQUEST[..])
+      .expect("a client-initiated bidirectional id opens");
+  }
+}
+
+#[test]
+fn send_response_on_a_peer_reset_or_spent_stream_is_closed() {
+  // A General server observes request 0, then the client resets it
+  // (H3_REQUEST_CANCELLED). The entry parks as `CancelPending` until `poll_transmit`
+  // sends our own RESET_STREAM, and after that it is gone: the id is spent. In neither
+  // state can the stream take a response, so `send_response` is `Closed`, not the
+  // `WouldBlock` that tells a driver to pump and retry, which it would do forever.
+  // `send_data_on` and `finish` agree in both states.
+  let id = StreamId::new(0);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut scratch = [0u8; 512];
+  let mut s = general_server_handshaking_with_peer_settings();
+  {
+    let mut frames = s.handle_stream(id, &get, &mut scratch).expect("frames");
+    assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+  }
+  s.handle_stream_reset(id, 0x010c);
+  assert!(
+    s.streams
+      .get(id)
+      .is_some_and(StreamEntry::is_cancel_pending),
+    "the peer reset parks the entry until our RESET_STREAM goes out"
+  );
+  assert_eq!(
+    s.send_response(id, &RESPONSE[..], true),
+    Err(Error::Closed),
+    "parked"
+  );
+  assert_eq!(
+    s.send_data_on(id, bytes::Bytes::from_static(b"body")),
+    Err(Error::Closed),
+    "parked"
+  );
+  assert_eq!(s.finish(id), Err(Error::Closed), "parked");
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(s.streams.get(id).is_none(), "sending it frees the entry");
+  assert_eq!(
+    s.send_response(id, &RESPONSE[..], true),
+    Err(Error::Closed),
+    "spent"
+  );
+  assert_eq!(
+    s.send_data_on(id, bytes::Bytes::from_static(b"body")),
+    Err(Error::Closed),
+    "spent"
+  );
+  assert_eq!(s.finish(id), Err(Error::Closed), "spent");
+  assert!(s.poll_transmit().is_none());
+  assert_eq!(s.poll_event(), None);
+  assert!(!s.is_failed());
 }

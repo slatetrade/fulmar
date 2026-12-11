@@ -139,7 +139,22 @@ mod huffman_tests {
 }
 
 mod int_tests {
-  use crate::qpack::{QpackError, int::encode_int};
+  use crate::qpack::{
+    QpackError,
+    int::{decode_int, encode_int},
+  };
+
+  /// The prefix widths the field-section decoder reads: the literal name length (3),
+  /// the name reference (4), the indexed field line (6), a string length or the Delta
+  /// Base (7), and the Required Insert Count (8).
+  const PREFIXES: [u32; 5] = [3, 4, 6, 7, 8];
+
+  /// `u64::MAX` with a `prefix`-bit prefix, as the crate's own encoder writes it.
+  fn encoded_u64_max(prefix: u32) -> ([u8; 16], usize) {
+    let mut buf = [0u8; 16];
+    let n = encode_int(&mut buf, 0, u64::MAX, prefix, 0x00).unwrap();
+    (buf, n)
+  }
 
   #[test]
   fn rfc7541_5_1_1_example() {
@@ -187,6 +202,89 @@ mod int_tests {
       encode_int(&mut [0u8; 1], 0, 1337, 5, 0),
       Err(QpackError::Buffer(_))
     ));
+  }
+
+  #[test]
+  fn u64_max_round_trips_with_every_prefix_width() {
+    for prefix in PREFIXES {
+      let (buf, n) = encoded_u64_max(prefix);
+      // The prefix byte, nine continuation bytes for shifts 0 to 56, and a last chunk
+      // of 1 at shift 63: the top bit of `u64::MAX`.
+      assert_eq!(n, 11, "prefix {prefix}");
+      assert_eq!(buf[n - 1], 0x01, "prefix {prefix}");
+      assert_eq!(
+        decode_int(&buf[..n], prefix),
+        Ok((n, u64::MAX)),
+        "prefix {prefix}"
+      );
+    }
+  }
+
+  #[test]
+  fn an_encoding_past_u64_max_is_bad_integer() {
+    for prefix in PREFIXES {
+      // The last chunk raised by one: 2 at shift 63 needs a 65th bit. A shift that keeps
+      // only bit 0 of the chunk decoded this as `u64::MAX - 2^63` instead.
+      let (mut buf, n) = encoded_u64_max(prefix);
+      buf[n - 1] = 0x02;
+      assert_eq!(
+        decode_int(&buf[..n], prefix),
+        Err(QpackError::BadInteger),
+        "prefix {prefix}: last chunk raised by one"
+      );
+      // One more continuation unit after the last chunk.
+      let (mut buf, n) = encoded_u64_max(prefix);
+      buf[n - 1] |= 0x80;
+      buf[n] = 0x00;
+      assert_eq!(
+        decode_int(&buf[..=n], prefix),
+        Err(QpackError::BadInteger),
+        "prefix {prefix}: one more continuation unit"
+      );
+    }
+  }
+
+  #[test]
+  fn a_chunk_at_shift_63_must_fit_u64() {
+    for prefix in PREFIXES {
+      let max = (1u64 << prefix) - 1;
+      let mut input = [0u8; 11];
+      input[0] = u8::try_from(max).unwrap();
+      // Zero chunks at shifts 0 to 56, then a last chunk at shift 63, where only bit 0
+      // fits `u64`. Any higher bit is an integer past `u64`, so it is `BadInteger`, never
+      // the smaller value a lossy shift leaves: for 0x7e, the prefix value itself, which
+      // for the 6-bit indexed field line is static index 63.
+      input[1..10].fill(0x80);
+      for last in [0x02u8, 0x40, 0x7e, 0x7f] {
+        input[10] = last;
+        assert_eq!(
+          decode_int(&input, prefix),
+          Err(QpackError::BadInteger),
+          "prefix {prefix}, last chunk {last:#04x}"
+        );
+      }
+      input[10] = 0x01;
+      assert_eq!(
+        decode_int(&input, prefix),
+        Ok((11, max + (1 << 63))),
+        "prefix {prefix}: bit 0 alone fits"
+      );
+      // Full chunks at shifts 0 to 56 make the value `max + 2^63 - 1`, so at shift 63 even
+      // bit 0 would carry past `u64::MAX`, while a zero chunk still fits.
+      input[1..10].fill(0xff);
+      input[10] = 0x01;
+      assert_eq!(
+        decode_int(&input, prefix),
+        Err(QpackError::BadInteger),
+        "prefix {prefix}: the carry"
+      );
+      input[10] = 0x00;
+      assert_eq!(
+        decode_int(&input, prefix),
+        Ok((11, max + ((1 << 63) - 1))),
+        "prefix {prefix}: no carry"
+      );
+    }
   }
 }
 

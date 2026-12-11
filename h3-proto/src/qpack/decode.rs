@@ -208,10 +208,13 @@ fn materialize<'a>(
   match (name_src, value_src) {
     (Src::Huff { start: ns, len: nl }, Src::Huff { start: vs, len: vl }) => {
       // Decode name into the front of the scratch, value into the region after
-      // it, then split into two disjoint immutable slices.
+      // it, then split into two disjoint immutable slices. If name decoding
+      // exhausts `buf`, still wire-validate `value_bytes` (zero-byte output) so a
+      // Huffman wire error in the value is never masked by `QpackError::Buffer`.
       let name_bytes = huff_span(input, ns, nl)?;
       let value_bytes = huff_span(input, vs, vl)?;
-      let name_written = huffman::decode(name_bytes, buf)?;
+      let name_written = huffman::decode(name_bytes, buf)
+        .map_err(|err| validate_value_on_name_overflow(value_bytes, err))?;
       let (name_region, rest) = buf
         .split_at_mut_checked(name_written)
         .ok_or(QpackError::BadInteger)?;
@@ -324,4 +327,20 @@ pub fn decode_field_section(input: &[u8]) -> Result<FieldLines<'_>, QpackError> 
     pos,
     scratch: Scratch::Owned(std::vec![0u8; cap]),
   })
+}
+
+/// Wire-validates a Huffman-coded value when decoding the field name already
+/// exhausted the caller's scratch buffer, keeping `materialize`'s normal hot path
+/// free of the error-precedence check.
+#[cold]
+#[inline(never)]
+fn validate_value_on_name_overflow(value_bytes: &[u8], err: QpackError) -> QpackError {
+  if matches!(err, QpackError::Buffer(_)) {
+    match huffman::decode(value_bytes, &mut []) {
+      Ok(_) | Err(QpackError::Buffer(_)) => err,
+      Err(wire) => wire,
+    }
+  } else {
+    err
+  }
 }

@@ -1,5 +1,98 @@
 # UNRELEASED
 
+## `h3-proto` — GOAWAY and graceful shutdown, request resets and cancels, and a QPACK integer overflow
+
+A peer's GOAWAY frame was skipped unread, an endpoint had no way to send one, and
+a stream id with no request entry was routed by its bytes rather than its QUIC
+type. This entry adds RFC 9114 §5.2's graceful shutdown and tightens how request
+streams are reset and cancelled (§4.1.1, §8.1).
+
+### Added
+
+- **`Connection::goaway`** sends our GOAWAY on the control stream, once, and
+  returns the identifier it carries.
+  - A server sends the smallest client-initiated bidirectional stream ID above
+    every request it accepted, and rejects each new request stream at or above it
+    from then on. When a request was accepted on the last such ID (2^62-4), no
+    larger one exists, so it sends none and returns `Ok(None)`.
+  - A client sends push ID 0 and opens no new request from then on.
+  - The frame follows our SETTINGS and waits in its own slot, not in the byte
+    transmit ring, so a full ring or a flow-controlled stream cannot delay it.
+  - A repeat call returns the same identifier and sends nothing. It is
+    `Error::Closed` before `start` and once the connection has failed.
+- **`Connection::peer_goaway` and `Event::GoAway(u64)`**: the identifier the
+  peer's GOAWAY carried. The event is raised for the first GOAWAY and for each
+  one that lowers the identifier. It is held apart from the other events, so it
+  never takes their slots, and it never follows a terminal `ConnError`.
+- **`Error::GoingAway`**: `open_with` and `open_request` return it once the peer
+  has sent a GOAWAY or this endpoint has. A request already open continues, and
+  the error is not terminal.
+- **`H3Error::RequestCancelled`** (`H3_REQUEST_CANCELLED`, 0x010c, RFC 9114
+  §8.1). A client's capacity cancellation uses it, since §4.1.1 reserves
+  `H3_REQUEST_REJECTED` for servers.
+- **`StreamKind::StopSending { id, code }`**: the driver issues `stop_sending(id,
+  code)` instead of a write. It follows the `ResetStream` when both directions
+  of a request stream are aborted while the peer's sending half is open, as for a
+  request rejected after our GOAWAY.
+- **The `no-panic` link proof** shims the GOAWAY payload decoder.
+
+### Changed
+
+- **A peer's GOAWAY is parsed and checked, not skipped.** Its payload is exactly
+  one varint, or the connection fails with `H3_FRAME_ERROR`. A larger identifier
+  than the previous one is `H3_ID_ERROR`, and so is a server's identifier that is
+  not a client-initiated bidirectional stream ID. A GOAWAY on a request stream
+  fails the connection with `H3_FRAME_UNEXPECTED` in `General` mode as in `Tunnel`
+  mode. A client that has received one opens no new request, even below the
+  identifier; a CONNECT request the driver already holds, even partly written,
+  was initiated before the GOAWAY and finishes.
+- **A server rejects requests at or above its GOAWAY id.** The stream is never
+  registered, its late bytes and close are absorbed, and the server queues
+  `RESET_STREAM` and `STOP_SENDING` with `H3_REQUEST_REJECTED`. That abort is
+  best effort: a reset channel full of other aborts skips it rather than failing
+  a graceful shutdown with `H3_EXCESSIVE_LOAD`. A request accepted below the
+  identifier is not touched.
+- **`StreamId` is the QUIC stream ID (RFC 9000 §2.1), no longer opaque.** The core
+  reads its two low bits, so a driver must hand it the real ids. A request stream
+  given to `provide_stream` must be client-initiated bidirectional, or the
+  connection fails with `H3_STREAM_CREATION_ERROR`; `open_request` refuses any
+  other id with `StreamCreation` and changes no state.
+- **A stream id with no request entry is routed by its QUIC type.**
+  - A unidirectional id belongs to the inbound uni table.
+  - A bidirectional id is a spent request stream (reset, retired, rejected or
+    never provided): its bytes, FIN and `RESET_STREAM` are absorbed and no longer
+    read as a new unidirectional stream. A peer's reset or FIN also clears a
+    pending `STOP_SENDING` for it (RFC 9000 §3.5) and keeps a queued
+    `RESET_STREAM`.
+  - A server-initiated bidirectional id on a client is a connection error of
+    type `H3_STREAM_CREATION_ERROR` (RFC 9114 §6.1) on its bytes, its FIN or a
+    lone `RESET_STREAM`. On a server it is a spent id.
+- **A peer's `RESET_STREAM` on a `General` request stream is answered with a
+  cancel**, where the stream's slot was only freed.
+  - A reset carrying `H3_NO_ERROR`, or a code treated as it, on a request a
+    server observed or began answering lets the response finish.
+  - Any other reset purges the stream's queued transmits and parks it until
+    `poll_transmit` sends `RESET_STREAM(H3_REQUEST_CANCELLED)`, with no
+    `STOP_SENDING`. At most 256 streams wait parked; one more fails the
+    connection with `H3_EXCESSIVE_LOAD`.
+  - The reset channel still holds four required aborts that `poll_transmit` has
+    not sent, and a fifth fails the connection with `H3_EXCESSIVE_LOAD`. A
+    best-effort GOAWAY rejection gives up its place to a required abort.
+- **`H3_REQUEST_INCOMPLETE` is reported on a server only.** A client whose server
+  ends a request stream before a final response gets `H3_MESSAGE_ERROR`: a
+  `General` client resets that stream with it, and a `Tunnel` client fails the
+  connection with it.
+
+### Fixed
+
+- **A QPACK prefixed integer past `u64` is `QpackError::BadInteger`, never a
+  smaller value** (RFC 7541 §5.1). At shift 63 the decoder kept only the low bit
+  of the last chunk and dropped the rest, so an overflowing index or length
+  decoded as a small valid one. An overflowing static index after a local
+  Huffman-scratch limit now fails the connection with
+  `QPACK_DECOMPRESSION_FAILED`, where it was read as a valid entry and left
+  only a stream-scoped `H3_EXCESSIVE_LOAD`.
+
 ## `fulmar-reactor` and `fulmar-compio` — an explicit rustls provider, one cached client config, and `TCP_NODELAY`
 
 With the `tls` feature, a `wss://` connection built its client config through rustls's ambient

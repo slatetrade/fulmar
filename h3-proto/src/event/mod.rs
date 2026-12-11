@@ -2,12 +2,20 @@
 
 use derive_more::{Display, IsVariant, TryUnwrap, Unwrap};
 
-/// The driver's opaque identifier for a QUIC stream (the core never mints these).
+/// The QUIC stream ID of a stream (RFC 9000 §2.1), as the driver's QUIC stack assigned
+/// it; the core never mints these.
+///
+/// It is not opaque: the core reads its two low bits, the initiator (`0x01`) and the
+/// direction (`0x02`). A request stream must be client-initiated bidirectional (both
+/// bits clear, RFC 9114 §6.1), and an inbound id with no request entry is routed by its
+/// type — a unidirectional id is a new or tracked uni stream, a bidirectional one a
+/// spent request stream, and a server-initiated bidirectional one on a client a
+/// stream-creation error.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct StreamId(u64);
 
 impl StreamId {
-  /// Wraps a driver-assigned stream id.
+  /// Wraps the QUIC stream ID the driver's QUIC stack assigned.
   #[inline(always)]
   pub const fn new(id: u64) -> Self {
     Self(id)
@@ -110,6 +118,28 @@ pub enum StreamKind {
     /// [`H3Error`]: crate::error::H3Error
     code: u64,
   },
+  /// Abort READING the request stream `id`: ask the peer to stop sending with QUIC
+  /// `STOP_SENDING` carrying application error `code` — NOT "write bytes". Like
+  /// [`ResetStream`](Self::ResetStream) it has empty [`bytes`](Transmit::bytes) and a
+  /// `false` [`fin`](Transmit::fin); the driver issues `stop_sending(id, code)` (for
+  /// example quinn's `RecvStream::stop`) instead of `write`. Emitted right after the
+  /// `ResetStream` whenever both directions of a request stream are aborted while the
+  /// peer's sending half is still open (RFC 9114 §4.1.1) — including requests rejected
+  /// after our GOAWAY with [`H3Error`](crate::error::H3Error)`::RequestRejected`,
+  /// capacity cancellations, deferred stream-error resets, and explicit
+  /// `Connection::reset_stream` calls. Bytes the peer sent before it saw the stop may
+  /// still arrive on `id`; `Connection::handle_stream` absorbs them.
+  // Struct-like, so skipped by `Unwrap` / `TryUnwrap` for the reason `ResetStream` is.
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  StopSending {
+    /// The request stream whose receiving half to abort.
+    id: StreamId,
+    /// The QUIC application error code to stop it with (an [`H3Error`] code).
+    ///
+    /// [`H3Error`]: crate::error::H3Error
+    code: u64,
+  },
 }
 
 /// Bytes the driver must write on a stream, as an ordered vector of slices (so a
@@ -122,8 +152,9 @@ pub enum StreamKind {
 /// **vectored**: segment 0 is the DATA frame header (type + length varints) and
 /// segment 1 is the body, so the body slice points straight at the held buffer
 /// (zero-copy) — write the two in order with a vectored `writev`. A
-/// [`StreamKind::ResetStream`] transmit carries no slices (an abort: the driver
-/// issues `reset_stream(id, code)` instead of writing).
+/// [`StreamKind::ResetStream`] or [`StreamKind::StopSending`] transmit carries no
+/// slices (an abort: the driver issues `reset_stream(id, code)` or
+/// `stop_sending(id, code)` instead of writing).
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Transmit<'a> {
   kind: StreamKind,
@@ -242,6 +273,26 @@ pub enum Event {
   PeerClosed,
   /// The peer reset the request stream with this application error code.
   Reset(u64),
+  /// The peer began a graceful shutdown with a GOAWAY frame (RFC 9114 §5.2), and this
+  /// is the identifier it carried. GOAWAY by itself does not close the connection.
+  ///
+  /// - **From a server** (a client receives this): a client-initiated bidirectional
+  ///   stream ID. Requests on streams at or above it will not be processed, so they
+  ///   may be retried on a new connection; those below it may still complete. No new
+  ///   request may be opened on this connection (`Error::GoingAway`).
+  /// - **From a client** (a server receives this): a push ID. This crate never enables
+  ///   server push, so the server has nothing to stop and only reports it.
+  ///
+  /// Raised for the first GOAWAY and for each that lowers the identifier; a repeat of
+  /// the current one raises nothing. It is held apart from the queue of the other
+  /// events, so it never takes their slots nor waits on them: `Connection::poll_event`
+  /// delivers it once the queued events are out, carrying the lowest identifier by
+  /// then, and never after a terminal `ConnError`. `Connection::peer_goaway` holds the
+  /// current identifier.
+  // No `Unwrap` accessor: the crate's API is panic-free, so only the fallible
+  // `try_unwrap_go_away*` forms exist for it.
+  #[unwrap(ignore)]
+  GoAway(u64),
   /// A terminal connection-level HTTP/3 error; the driver closes the connection.
   ConnError(crate::error::H3Error),
 }

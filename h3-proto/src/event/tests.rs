@@ -90,6 +90,51 @@ fn reset_stream_kind_carries_id_and_code() {
 }
 
 #[test]
+fn stop_sending_kind_carries_id_and_code() {
+  let kind = StreamKind::StopSending {
+    id: StreamId::new(8),
+    code: 0x010b,
+  };
+  assert!(kind.is_stop_sending());
+  assert!(!kind.is_reset_stream());
+  // Like a RESET_STREAM it carries no bytes and is not a FIN (the driver issues a QUIC
+  // stop-sending instead of a write).
+  let t = Transmit::new(kind, &[], false);
+  assert!(t.bytes().is_empty());
+  assert!(!t.fin());
+  assert!(matches!(
+    t.kind(),
+    StreamKind::StopSending { id, code } if id == StreamId::new(8) && code == 0x010b
+  ));
+}
+
+#[test]
+fn goaway_event_has_only_fallible_accessors() {
+  // A method call resolves to an inherent method before a trait's, so these calls reach
+  // the trait below only if the `Unwrap` derive generated no panicking
+  // `unwrap_go_away*` for `Event::GoAway`: the crate's API is panic-free.
+  trait NoPanickingUnwrap {
+    fn unwrap_go_away(self) -> u64
+    where
+      Self: Sized,
+    {
+      u64::MAX
+    }
+    fn unwrap_go_away_ref(&self) -> &u64 {
+      &u64::MAX
+    }
+  }
+  impl NoPanickingUnwrap for Event {}
+  assert_eq!(Event::GoAway(4).unwrap_go_away(), u64::MAX);
+  assert_eq!(Event::GoAway(4).unwrap_go_away_ref(), &u64::MAX);
+  // The fallible forms stay.
+  assert!(Event::GoAway(4).is_go_away());
+  assert_eq!(Event::GoAway(4).try_unwrap_go_away().ok(), Some(4));
+  assert_eq!(Event::GoAway(4).try_unwrap_go_away_ref().ok(), Some(&4));
+  assert!(Event::Established.try_unwrap_go_away().is_err());
+}
+
+#[test]
 fn transmit_without_fin() {
   let t = Transmit::new(StreamKind::Existing(StreamId::new(3)), b"data", false);
   assert!(!t.fin());

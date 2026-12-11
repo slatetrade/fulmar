@@ -111,23 +111,68 @@ enum StatusClass {
 ///   be lowercase;
 /// - **Trailers:** no pseudo-headers; no connection-specific fields.
 pub fn validate(kind: MessageKind, headers: &mut HeaderSet<'_>) -> Result<(), H3Error> {
+  validate_with(kind, headers, crate::qpack::QpackError::to_h3)
+}
+
+/// Connection-layer sibling of [`validate`]: maps local decoder limits
+/// (`QpackError::Buffer`, `QpackError::InvalidString`) to [`H3Error::ExcessiveLoad`]
+/// while keeping peer QPACK wire decompression violations as
+/// [`H3Error::QpackDecompressionFailed`].
+pub(crate) fn validate_connection(
+  kind: MessageKind,
+  headers: &mut HeaderSet<'_>,
+) -> Result<(), H3Error> {
+  validate_with(kind, headers, crate::qpack::QpackError::to_connection_h3)
+}
+
+fn validate_with(
+  kind: MessageKind,
+  headers: &mut HeaderSet<'_>,
+  map_qpack: fn(crate::qpack::QpackError) -> H3Error,
+) -> Result<(), H3Error> {
   let mut scan = Scan::default();
-  while let Some(pair) = headers.next().map_err(|e| e.to_h3())? {
-    let name = pair.name();
-    if let Some(pseudo) = name.strip_prefix(':') {
-      // A pseudo-header. It must precede every regular field, and (for the names
-      // this layer tracks) be single-valued. An unknown or context-wrong pseudo
-      // name is rejected by the per-kind rules below via `unknown_pseudo`.
-      if scan.saw_regular {
-        return Err(H3Error::MessageError);
+  let mut stream_err: Option<H3Error> = None;
+  loop {
+    match headers.next() {
+      Ok(None) => break,
+      Ok(Some(pair)) => {
+        if stream_err.is_some() {
+          // A stream-scoped semantic or local error was already recorded; finish
+          // decoding the remaining lines so any later peer QPACK decompression failure
+          // still surfaces and takes precedence (RFC 9204 §3.1).
+          continue;
+        }
+        let name = pair.name();
+        if let Some(pseudo) = name.strip_prefix(':') {
+          // A pseudo-header. It must precede every regular field, and (for the names
+          // this layer tracks) be single-valued. An unknown or context-wrong pseudo
+          // name is rejected by the per-kind rules below via `unknown_pseudo`.
+          if scan.saw_regular {
+            stream_err = Some(H3Error::MessageError);
+            continue;
+          }
+          scan.any_pseudo = true;
+          record_pseudo(&mut scan, pseudo, pair.value());
+        } else {
+          // A regular field: enforce the §4.2 field rules inline.
+          if let Err(e) = check_field(name, pair.value()) {
+            stream_err = Some(e);
+            continue;
+          }
+          scan.saw_regular = true;
+        }
       }
-      scan.any_pseudo = true;
-      record_pseudo(&mut scan, pseudo, pair.value());
-    } else {
-      // A regular field: enforce the §4.2 field rules inline.
-      check_field(name, pair.value())?;
-      scan.saw_regular = true;
+      Err(qerr) => {
+        let mapped = map_qpack(qerr);
+        if mapped == H3Error::QpackDecompressionFailed {
+          return Err(mapped);
+        }
+        stream_err.get_or_insert(mapped);
+      }
     }
+  }
+  if let Some(err) = stream_err {
+    return Err(err);
   }
   finish(&scan, kind)
 }
@@ -420,12 +465,49 @@ fn check_trailers(scan: &Scan) -> Result<(), H3Error> {
 /// client leading section as interim before choosing the [`MessageKind`] for the
 /// full [`validate`] pass; the full pseudo-header validation lives in [`validate`].
 pub fn response_is_interim(headers: &mut HeaderSet<'_>) -> Result<Option<bool>, H3Error> {
-  while let Some(pair) = headers.next().map_err(|e| e.to_h3())? {
-    if pair.name() == ":status" {
-      return Ok(Some(classify_status(pair.value()) == StatusClass::Interim));
+  response_is_interim_with(headers, crate::qpack::QpackError::to_h3)
+}
+
+/// Connection-layer sibling of [`response_is_interim`]: maps local decoder limits
+/// (`QpackError::Buffer`, `QpackError::InvalidString`) to [`H3Error::ExcessiveLoad`]
+/// while keeping peer QPACK wire decompression violations as
+/// [`H3Error::QpackDecompressionFailed`].
+pub(crate) fn response_is_interim_connection(
+  headers: &mut HeaderSet<'_>,
+) -> Result<Option<bool>, H3Error> {
+  response_is_interim_with(headers, crate::qpack::QpackError::to_connection_h3)
+}
+
+fn response_is_interim_with(
+  headers: &mut HeaderSet<'_>,
+  map_qpack: fn(crate::qpack::QpackError) -> H3Error,
+) -> Result<Option<bool>, H3Error> {
+  let mut local_err: Option<H3Error> = None;
+  let mut interim: Option<bool> = None;
+  loop {
+    match headers.next() {
+      Ok(None) => break,
+      Ok(Some(pair)) => {
+        if interim.is_none() && pair.name() == ":status" {
+          interim = Some(classify_status(pair.value()) == StatusClass::Interim);
+          if local_err.is_none() {
+            return Ok(interim);
+          }
+        }
+      }
+      Err(qerr) => {
+        let mapped = map_qpack(qerr);
+        if mapped == H3Error::QpackDecompressionFailed {
+          return Err(mapped);
+        }
+        local_err.get_or_insert(mapped);
+      }
     }
   }
-  Ok(None)
+  if let Some(err) = local_err {
+    return Err(err);
+  }
+  Ok(interim)
 }
 
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
