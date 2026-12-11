@@ -3982,7 +3982,7 @@ mod tests {
       }
     }
 
-    /// Test 1: after an empty final block (`03 00`), a block that copies 4
+    /// Test 1: after an empty final block (`03 00`), a block that copies 3
     /// bytes at distance 1 with zero history (`02 02 00 00`) must close with
     /// 1007 (RFC 1951 §3.2.3) instead of reading zeros out of the window.
     #[test]
@@ -3991,7 +3991,7 @@ mod tests {
 
       let bad = [0x03u8, 0x00, 0x02, 0x02, 0x00, 0x00];
       let mut reference = InflateState::new_boxed(DataFormat::Raw);
-      assert_eq!(stream_api_decodes_message(&mut reference, &bad), [0u8; 4]);
+      assert_eq!(stream_api_decodes_message(&mut reference, &bad), [0u8; 3]);
 
       let mut conn = deflate_server(default_params());
       let got = fold(drain(&mut conn, &frame(Opcode::Binary, true, true, &bad)));
@@ -4026,7 +4026,7 @@ mod tests {
 
       let bad = [0x02u8, 0x02, 0x00, 0x00];
       let mut reference = InflateState::new_boxed(DataFormat::Raw);
-      assert_eq!(stream_api_decodes_message(&mut reference, &bad), [0u8; 4]);
+      assert_eq!(stream_api_decodes_message(&mut reference, &bad), [0u8; 3]);
 
       let mut conn = deflate_server(default_params());
       let got = fold(drain(&mut conn, &frame(Opcode::Binary, true, true, &bad)));
