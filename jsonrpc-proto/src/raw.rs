@@ -279,6 +279,15 @@ impl fmt::Debug for RawJson<'_> {
 }
 
 cfg_alloc! {
+  impl<'a> RawJson<'a> {
+    /// Decodes this captured JSON value span into `T` using codec `C`.
+    pub fn decode<T: serde::Deserialize<'a>, C: crate::JsonCodec>(
+      &self,
+    ) -> Result<T, crate::DecodeError> {
+      C::decode::<T>(self.as_str())
+    }
+  }
+
   /// Owned form of a [`RawJson`] value span.
   ///
   /// Its `Debug` implementation prints only its byte length and never prints peer

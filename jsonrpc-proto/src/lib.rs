@@ -34,6 +34,9 @@ extern crate std;
 #[macro_use]
 mod macros;
 
+cfg_alloc! {
+  mod codec;
+}
 #[cfg(test)]
 mod debug_probe;
 mod error_code;
@@ -43,6 +46,9 @@ mod method;
 mod raw;
 mod status;
 
+cfg_alloc! {
+  pub use codec::{Category, CodecError, DecodeError, EncodeError, JsonCodec, SerdeJson};
+}
 pub use error_code::{ErrorCode, ErrorCodeKind};
 pub use id::{Id, IdAllocator, IdNumber};
 pub use limits::Limits;
