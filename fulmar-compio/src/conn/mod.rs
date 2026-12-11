@@ -570,11 +570,9 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub async fn send_text_compressed(&mut self, text: &str) -> Result<(), Error> {
     send_frame(&self.inner, &self.doorbell, || {
-      encode_with(
-        &self.inner,
-        text.len().checked_mul(2).unwrap_or(usize::MAX),
-        |conn, out| conn.encode_text_compressed(text, out),
-      )
+      encode_with(&self.inner, text.len().saturating_mul(2), |conn, out| {
+        conn.encode_text_compressed(text, out)
+      })
     })
     .await
   }
@@ -588,11 +586,9 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub async fn send_binary_compressed(&mut self, data: &[u8]) -> Result<(), Error> {
     send_frame(&self.inner, &self.doorbell, || {
-      encode_with(
-        &self.inner,
-        data.len().checked_mul(2).unwrap_or(usize::MAX),
-        |conn, out| conn.encode_binary_compressed(data, out),
-      )
+      encode_with(&self.inner, data.len().saturating_mul(2), |conn, out| {
+        conn.encode_binary_compressed(data, out)
+      })
     })
     .await
   }

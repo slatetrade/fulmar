@@ -5103,22 +5103,7 @@ async fn cancelling_next_during_close_echo_refuses_send_without_bypassing_deadli
 
     {
       let mut fut = std::pin::pin!(client.next());
-      let mut stalled = false;
-      for _ in 0..64 {
-        let mut pending = false;
-        futures_util::future::poll_fn(|cx| {
-          pending = matches!(fut.as_mut().poll(cx), Poll::Pending);
-          Poll::Ready(())
-        })
-        .await;
-        assert!(pending, "client.next() must stay Pending on stalled echo");
-        if probe.borrow().close_owed.is_some() {
-          stalled = true;
-          break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-      }
-      assert!(stalled, "next() must decode peer Close and arm close_owed");
+      poll_until_stalled_close(&mut fut, &probe).await;
     }
     assert!(
       probe
@@ -5251,25 +5236,7 @@ async fn cancelling_next_during_close_echo_refuses_send_without_bypassing_deadli
 
     {
       let mut fut = std::pin::pin!(client.next());
-      let mut stalled = false;
-      for _ in 0..64 {
-        let mut pending = false;
-        futures_util::future::poll_fn(|cx| {
-          pending = matches!(fut.as_mut().poll(cx), Poll::Pending);
-          Poll::Ready(())
-        })
-        .await;
-        assert!(pending, "client.next() must stay Pending on stalled write");
-        if probe.borrow().close_owed.is_some() {
-          stalled = true;
-          break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-      }
-      assert!(
-        stalled,
-        "next() must decode inbound Close and arm close_owed ahead of FlushBound::Close"
-      );
+      poll_until_stalled_close(&mut fut, &probe).await;
     }
     assert!(probe.borrow().close_owed.is_some());
     assert!(
@@ -5326,6 +5293,32 @@ async fn cancelling_next_during_close_echo_refuses_send_without_bypassing_deadli
   }
 }
 
+async fn poll_until_stalled_close<Ro: role::Role, S>(
+  mut fut: std::pin::Pin<
+    &mut (impl std::future::Future<Output = Option<Result<Message, Error>>> + ?Sized),
+  >,
+  probe: &Rc<RefCell<Inner<Ro, S>>>,
+) {
+  use std::{future::Future as _, task::Poll, time::Duration};
+
+  let mut stalled = false;
+  for _ in 0..64 {
+    let mut pending = false;
+    futures_util::future::poll_fn(|cx| {
+      pending = matches!(fut.as_mut().poll(cx), Poll::Pending);
+      Poll::Ready(())
+    })
+    .await;
+    assert!(pending, "next() must stay Pending on stalled batch");
+    if probe.borrow().close_owed.is_some() && probe.borrow().outbound.is_empty() {
+      stalled = true;
+      break;
+    }
+    compio::time::sleep(Duration::from_millis(1)).await;
+  }
+  assert!(stalled, "next() must reach stalled close-owed state");
+}
+
 #[compio::test]
 async fn split_send_gate_matches_protocol_state_regardless_of_close_batch_location() {
   use compio_io::{AsyncRead as _, AsyncWrite as _, util::Splittable as _};
@@ -5344,136 +5337,168 @@ async fn split_send_gate_matches_protocol_state_regardless_of_close_batch_locati
     Restored,
   }
 
+  async fn drain_ping_and_close(
+    mut sr: crate::duplex::PipeReader,
+    mut sw: crate::duplex::PipeWriter,
+    ping_fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + '_>>,
+    next_fut: std::pin::Pin<
+      Box<dyn std::future::Future<Output = Option<Result<Message, Error>>> + '_>,
+    >,
+  ) -> compio_runtime::JoinHandle<Vec<u8>> {
+    let drainer = compio_runtime::spawn(async move {
+      let mut wire = Vec::new();
+      loop {
+        let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
+        match res {
+          Ok(0) | Err(_) => break,
+          Ok(n) => wire.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+        }
+      }
+      wire
+    });
+
+    let (ping_res, next_driver) =
+      match compio::time::timeout(Duration::from_secs(2), select(ping_fut, next_fut))
+        .await
+        .expect("draining pipe must settle enqueued ping")
+      {
+        Either::Left(pair) => pair,
+        Either::Right((item, _)) => {
+          panic!("ReadHalf::next() terminated before peer Close: {item:?}");
+        }
+      };
+    assert!(ping_res.is_ok(), "ping must succeed, got {ping_res:?}");
+
+    let compio_buf::BufResult(res, _) = sw.write(vec![0x88_u8, 0x02, 0x03, 0xE8]).await;
+    res.unwrap();
+    let ended = compio::time::timeout(Duration::from_secs(2), next_driver)
+      .await
+      .expect("ReadHalf::next() finishes close handshake");
+    assert!(ended.is_none());
+    drainer
+  }
+
   for op in [Op::Ping, Op::SendText] {
     for loc in [CloseBatch::InFlight, CloseBatch::Restored] {
-      let (c, s) = duplex_with_capacities(2, 0);
-      let (mut sr, mut sw) = s.split();
-      let ws = WebSocket::client(
-        c.into_duplex(),
-        &Negotiated::none(),
-        &crate::options::ClientOptions::default(),
-        Vec::new(),
-      );
-      let (mut rh, mut wh) = ws.split();
-      let probe = wh.inner.clone();
-
-      {
-        let mut close_fut = std::pin::pin!(wh.close(CloseCode::Normal, "bye"));
-        futures_util::future::poll_fn(|cx| {
-          assert!(matches!(close_fut.as_mut().poll(cx), Poll::Pending));
-          Poll::Ready(())
-        })
-        .await;
-      }
-
-      let mut next_fut = Some(Box::pin(rh.next()));
-      let mut stalled = false;
-      for _ in 0..64 {
-        let mut pending = false;
-        futures_util::future::poll_fn(|cx| {
-          pending = matches!(next_fut.as_mut().unwrap().as_mut().poll(cx), Poll::Pending);
-          Poll::Ready(())
-        })
-        .await;
-        assert!(
-          pending,
-          "ReadHalf::next() must stall Pending on wedged Close"
+      let drainer: Option<compio_runtime::JoinHandle<Vec<u8>>> = {
+        let (c, s) = duplex_with_capacities(2, 0);
+        let (sr, sw) = s.split();
+        let ws = WebSocket::client(
+          c.into_duplex(),
+          &Negotiated::none(),
+          &crate::options::ClientOptions::default(),
+          Vec::new(),
         );
-        if probe.borrow().close_owed.is_some() && probe.borrow().outbound.is_empty() {
-          stalled = true;
-          break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-      }
-      assert!(stalled, "ReadHalf::next() must pick up the Close batch");
+        let (mut rh, mut wh) = ws.split();
+        let probe = wh.inner.clone();
 
-      match loc {
-        CloseBatch::InFlight => {
-          assert!(probe.borrow().pending_write.is_none());
-          assert!(probe.borrow().conn.close_sent());
-        }
-        CloseBatch::Restored => {
-          drop(next_fut.take());
-          assert!(
-            probe
-              .borrow()
-              .pending_write
-              .as_ref()
-              .is_some_and(|w| w.carries_close)
-          );
-        }
-      }
-
-      match op {
-        Op::SendText => {
-          let err = compio::time::timeout(Duration::from_secs(1), wh.send_text("late"))
-            .await
-            .expect("send_text must reject without blocking")
-            .unwrap_err();
-          assert!(
-            matches!(err, Error::Encode(EncodeError::Closing)),
-            "expected Closing for send_text, got {err:?}"
-          );
-          assert_eq!(wh.queued_frames(), 0);
-          drop(next_fut);
-        }
-        Op::Ping => {
-          let mut ping_fut = Box::pin(wh.ping(b"hb"));
+        {
+          let mut close_fut = std::pin::pin!(wh.close(CloseCode::Normal, "bye"));
           futures_util::future::poll_fn(|cx| {
-            assert!(
-              matches!(ping_fut.as_mut().poll(cx), Poll::Pending),
-              "ping during local close must enqueue and await flush, not fail Closing"
-            );
+            assert!(matches!(close_fut.as_mut().poll(cx), Poll::Pending));
             Poll::Ready(())
           })
           .await;
-          assert_eq!(wh.queued_frames(), 1);
+        }
 
-          let drainer = compio_runtime::spawn(async move {
-            let mut wire = Vec::new();
-            loop {
-              let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
-              match res {
-                Ok(0) | Err(_) => break,
-                Ok(n) => wire.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+        match loc {
+          CloseBatch::InFlight => {
+            let mut next_fut = Box::pin(rh.next())
+              as std::pin::Pin<
+                Box<dyn std::future::Future<Output = Option<Result<Message, Error>>> + '_>,
+              >;
+            poll_until_stalled_close(next_fut.as_mut(), &probe).await;
+            assert!(probe.borrow().pending_write.is_none());
+            assert!(probe.borrow().conn.close_sent());
+
+            match op {
+              Op::SendText => {
+                let err = compio::time::timeout(Duration::from_secs(1), wh.send_text("late"))
+                  .await
+                  .expect("send_text must reject without blocking")
+                  .unwrap_err();
+                assert!(
+                  matches!(err, Error::Encode(EncodeError::Closing)),
+                  "expected Closing for send_text, got {err:?}"
+                );
+                assert_eq!(wh.queued_frames(), 0);
+                None
+              }
+              Op::Ping => {
+                let mut ping_fut = Box::pin(wh.ping(b"hb"))
+                  as std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + '_>>;
+                futures_util::future::poll_fn(|cx| {
+                  assert!(
+                    matches!(ping_fut.as_mut().poll(cx), Poll::Pending),
+                    "ping during local close must enqueue and await flush, not fail Closing"
+                  );
+                  Poll::Ready(())
+                })
+                .await;
+                assert_eq!(probe.borrow().outbound.len(), 1);
+                Some(drain_ping_and_close(sr, sw, ping_fut, next_fut).await)
               }
             }
-            wire
-          });
-
-          let next_driver = next_fut.take().unwrap_or_else(|| Box::pin(rh.next()));
-          let (ping_res, next_driver) =
-            match compio::time::timeout(Duration::from_secs(2), select(ping_fut, next_driver))
-              .await
-              .expect("draining pipe must settle enqueued ping")
+          }
+          CloseBatch::Restored => {
             {
-              Either::Left(pair) => pair,
-              Either::Right((item, _)) => {
-                panic!("ReadHalf::next() terminated before peer Close: {item:?}");
+              let mut stalled_fut = std::pin::pin!(rh.next());
+              poll_until_stalled_close(stalled_fut.as_mut(), &probe).await;
+            }
+            assert!(
+              probe
+                .borrow()
+                .pending_write
+                .as_ref()
+                .is_some_and(|w| w.carries_close)
+            );
+
+            match op {
+              Op::SendText => {
+                let err = compio::time::timeout(Duration::from_secs(1), wh.send_text("late"))
+                  .await
+                  .expect("send_text must reject without blocking")
+                  .unwrap_err();
+                assert!(
+                  matches!(err, Error::Encode(EncodeError::Closing)),
+                  "expected Closing for send_text, got {err:?}"
+                );
+                assert_eq!(wh.queued_frames(), 0);
+                None
               }
-            };
-          assert!(ping_res.is_ok(), "ping must succeed, got {ping_res:?}");
-
-          let compio_buf::BufResult(res, _) = sw.write(vec![0x88_u8, 0x02, 0x03, 0xE8]).await;
-          res.unwrap();
-          let ended = compio::time::timeout(Duration::from_secs(2), next_driver)
-            .await
-            .expect("ReadHalf::next() finishes close handshake");
-          assert!(ended.is_none());
-
-          drop(wh);
-          drop(rh);
-          drop(sw);
-          let wire = drainer.await.unwrap();
-          // Masked Close (`bye`, 5B payload => 11B) followed by masked Ping (`hb`, 2B => 8B).
-          assert_eq!(
-            wire.len(),
-            19,
-            "expected Close + Ping on wire, got {wire:02x?}"
-          );
-          assert_eq!(wire[0], 0x88);
-          assert_eq!(wire[11], 0x89);
+              Op::Ping => {
+                let mut ping_fut = Box::pin(wh.ping(b"hb"))
+                  as std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + '_>>;
+                futures_util::future::poll_fn(|cx| {
+                  assert!(
+                    matches!(ping_fut.as_mut().poll(cx), Poll::Pending),
+                    "ping during local close must enqueue and await flush, not fail Closing"
+                  );
+                  Poll::Ready(())
+                })
+                .await;
+                assert_eq!(probe.borrow().outbound.len(), 1);
+                let next_fut = Box::pin(rh.next())
+                  as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Option<Result<Message, Error>>> + '_>,
+                  >;
+                Some(drain_ping_and_close(sr, sw, ping_fut, next_fut).await)
+              }
+            }
+          }
         }
+      };
+
+      if let Some(drainer) = drainer {
+        let wire = drainer.await.unwrap();
+        // Masked Close (`bye`, 5B payload => 11B) followed by masked Ping (`hb`, 2B => 8B).
+        assert_eq!(
+          wire.len(),
+          19,
+          "expected Close + Ping on wire, got {wire:02x?}"
+        );
+        assert_eq!(wire[0], 0x88);
+        assert_eq!(wire[11], 0x89);
       }
     }
   }

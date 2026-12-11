@@ -270,11 +270,9 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
     let inner = self.inner.clone();
     self
       .send_encoded(false, || {
-        encode_with(
-          &inner,
-          text.len().checked_mul(2).unwrap_or(usize::MAX),
-          |conn, out| conn.encode_text_compressed(text, out),
-        )
+        encode_with(&inner, text.len().saturating_mul(2), |conn, out| {
+          conn.encode_text_compressed(text, out)
+        })
       })
       .await
   }
@@ -292,11 +290,9 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
     let inner = self.inner.clone();
     self
       .send_encoded(false, || {
-        encode_with(
-          &inner,
-          data.len().checked_mul(2).unwrap_or(usize::MAX),
-          |conn, out| conn.encode_binary_compressed(data, out),
-        )
+        encode_with(&inner, data.len().saturating_mul(2), |conn, out| {
+          conn.encode_binary_compressed(data, out)
+        })
       })
       .await
   }

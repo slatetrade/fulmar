@@ -205,7 +205,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
       .inner
       .lock()
       .unwrap()
-      .encode_into_buf(text.len().checked_mul(2).unwrap_or(usize::MAX), |c, o| {
+      .encode_into_buf(text.len().saturating_mul(2), |c, o| {
         c.encode_text_compressed(text, o)
       })?;
     self.flush().await
@@ -220,7 +220,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
       .inner
       .lock()
       .unwrap()
-      .encode_into_buf(data.len().checked_mul(2).unwrap_or(usize::MAX), |c, o| {
+      .encode_into_buf(data.len().saturating_mul(2), |c, o| {
         c.encode_binary_compressed(data, o)
       })?;
     self.flush().await

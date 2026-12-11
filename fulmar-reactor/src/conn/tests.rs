@@ -1330,11 +1330,11 @@ impl futures_util::AsyncRead for MockTransport {
   ) -> Poll<std::io::Result<usize>> {
     if !self.inbound.is_empty() {
       let mut n = 0;
-      while n < buf.len() {
+      for slot in buf.iter_mut() {
         let Some(b) = self.inbound.pop_front() else {
           break;
         };
-        buf[n] = b;
+        *slot = b;
         n += 1;
       }
       self.reads += 1;
