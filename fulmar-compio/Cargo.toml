@@ -55,6 +55,7 @@ bytes = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 compio = { workspace = true, features = ["macros", "time"] }
+http-semantics = { workspace = true, features = ["std"] }
 rcgen.workspace = true
 
 [package.metadata.docs.rs]

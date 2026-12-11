@@ -56,7 +56,7 @@ async fn pending_accept_can_reject_before_the_upgrade() {
   // …and turns it away without establishing the connection.
   pending.reject(403, "Forbidden").await.unwrap();
   let err = client.await.unwrap().unwrap_err();
-  assert!(matches!(err, ConnectError::Rejected { status: 403 }));
+  assert!(matches!(err, ConnectError::Rejected { status: 403, .. }));
 }
 
 #[compio::test]
@@ -383,9 +383,15 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
   server_stream.flush().await.unwrap();
   drop(server_stream);
   let err = client.await.unwrap().unwrap_err();
-  assert!(
-    matches!(err, ConnectError::Rejected { status: 401 }),
-    "{err:?}"
+  let ConnectError::Rejected {
+    status: 401, head, ..
+  } = err
+  else {
+    panic!("expected 401 Rejected, got {err:?}");
+  };
+  assert_eq!(
+    head.view().header("www-authenticate"),
+    Some(b"Basic realm=\"fulmar\"".as_slice())
   );
 }
 
@@ -410,7 +416,247 @@ async fn rejected_status_surfaces_as_rejected() {
     .unwrap();
   server_stream.flush().await.unwrap();
   let err = client.await.unwrap().unwrap_err();
-  assert!(matches!(err, ConnectError::Rejected { status: 403 }));
+  assert!(matches!(err, ConnectError::Rejected { status: 403, .. }));
+}
+
+#[compio::test]
+async fn rejected_429_carries_retry_after_and_redacts_head_in_debug() {
+  use crate::debug_probe::assert_withholds_all;
+  use http_semantics::retry_after::{RetryAfter, parse_retry_after};
+  use std::time::Duration;
+
+  const RAW_429: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\n\
+Retry-After: 5\r\n\
+Set-Cookie: secret=abc123\r\n\
+X-Request-Id: r-42\r\n\
+Content-Length: 0\r\n\
+Connection: close\r\n\r\n";
+
+  let (client_stream, server_stream) = duplex();
+  let mut server_stream = server_stream.into_duplex();
+  let client = compio_runtime::spawn(async move {
+    crate::client(
+      client_stream,
+      "example.com",
+      "/limited",
+      ClientOptions::new(),
+    )
+    .await
+    .map(|_| ())
+  });
+
+  let mut sink = vec![0u8; 4096];
+  let got = compio::time::timeout(Duration::from_secs(5), server_stream.read(&mut sink))
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(got > 0, "the request reached the server");
+  compio::time::timeout(Duration::from_secs(5), async {
+    server_stream.write_all(RAW_429).await.unwrap();
+    server_stream.flush().await.unwrap();
+  })
+  .await
+  .unwrap();
+  drop(server_stream);
+
+  let err = compio::time::timeout(Duration::from_secs(5), client)
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap_err();
+  assert_eq!(
+    err.to_string(),
+    "server rejected the upgrade with status 429"
+  );
+  assert_withholds_all(&err, RAW_429, &["secret=abc123", "abc123", "r-42"]);
+
+  let ConnectError::Rejected {
+    status: 429, head, ..
+  } = &err
+  else {
+    panic!("expected 429 Rejected, got {err:?}");
+  };
+  let view = head.view();
+  let retry_after = view.header("retry-after");
+  assert_eq!(retry_after, Some(b"5".as_slice()));
+  assert_eq!(
+    parse_retry_after(retry_after.unwrap()),
+    Ok(RetryAfter::Delay(5))
+  );
+  assert_eq!(
+    view.header("set-cookie"),
+    Some(b"secret=abc123".as_slice()),
+    "control: the head holds the cookie value"
+  );
+  assert_eq!(
+    view.header("x-request-id"),
+    Some(b"r-42".as_slice()),
+    "control: the head holds the request id"
+  );
+}
+
+#[compio::test]
+async fn connect_response_carries_101_head_and_redacts_debug() {
+  use crate::debug_probe::assert_withholds_all;
+  use std::time::Duration;
+
+  let (client_stream, server_stream) = duplex();
+  let mut server = server_stream.into_duplex();
+  let client = compio_runtime::spawn(async move {
+    crate::client(
+      client_stream,
+      "example.com",
+      "/chat",
+      ClientOptions::new().with_subprotocols(["subproto-marker"]),
+    )
+    .await
+  });
+
+  let raw_101 = compio::time::timeout(Duration::from_secs(5), async {
+    let mut hs = ServerHandshake::new();
+    let mut acc = Vec::new();
+    let mut chunk = vec![0u8; 4096];
+    loop {
+      let got = server.read(&mut chunk).await.unwrap();
+      assert!(got > 0, "the request reached the server");
+      acc.extend_from_slice(&chunk[..got]);
+      match hs.handle(&acc).unwrap() {
+        ServerProgress::NeedMore => continue,
+        ServerProgress::Upgrade(mut pending) => {
+          let accept = Accept::new().with_subprotocol(Some("subproto-marker"));
+          pending.validate_accept(&accept).unwrap();
+          break;
+        }
+        other => panic!("expected an upgrade request, got {other:?}"),
+      }
+    }
+    let extras = [("Set-Cookie", "session=xyz789"), ("X-Request-Id", "r-42")];
+    let mut response = vec![0u8; 4096];
+    let (n, _) = hs
+      .encode_response(&ExtraHeaders::from(extras.as_slice()), &mut response)
+      .unwrap();
+    response.truncate(n);
+    server.write_all(&response).await.unwrap();
+    server.flush().await.unwrap();
+    response
+  })
+  .await
+  .unwrap();
+
+  let (_ws, response) = compio::time::timeout(Duration::from_secs(5), client)
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    response.subprotocol(),
+    Some("subproto-marker"),
+    "control: the subprotocol was negotiated"
+  );
+  assert_eq!(
+    response.head().view().header("set-cookie"),
+    Some(b"session=xyz789".as_slice())
+  );
+  assert_eq!(
+    response.head().view().header("x-request-id"),
+    Some(b"r-42".as_slice()),
+    "control: the head holds the request id"
+  );
+  assert_withholds_all(
+    &response,
+    &raw_101,
+    &["subproto-marker", "session=xyz789", "xyz789", "r-42"],
+  );
+}
+
+#[compio::test]
+async fn client_request_head_grows_up_to_max_head_bytes_and_refuses_above() {
+  use std::time::Duration;
+
+  let overhead = match ClientHandshake::new(
+    ProtoClientOptions::new("example.com", "/chat").with_extra_headers(&[("X-Filler", "")]),
+    &mut rand::rng(),
+  )
+  .unwrap()
+  .encode_request(&mut [])
+  {
+    Err((_, ClientHandshakeError::BufferTooSmall(d))) => d.needed(),
+    other => panic!("empty buffer must report exact needed size, got {other:?}"),
+  };
+
+  for target in [READ_CHUNK + 1, MAX_HEAD_BYTES] {
+    let filler = "f".repeat(target - overhead);
+    let opts = ClientOptions::new().with_extra_header("X-Filler", filler.as_str());
+    let (client_stream, server_stream) = duplex();
+    let mut server = server_stream.into_duplex();
+    let client = compio_runtime::spawn(async move {
+      crate::client(client_stream, "example.com", "/chat", opts).await
+    });
+
+    let raw_request = compio::time::timeout(Duration::from_secs(5), async {
+      let mut hs = ServerHandshake::new();
+      let mut acc = Vec::new();
+      let mut chunk = vec![0u8; 4096];
+      loop {
+        let got = server.read(&mut chunk).await.unwrap();
+        assert!(got > 0, "the request reached the server");
+        acc.extend_from_slice(&chunk[..got]);
+        match hs.handle(&acc).unwrap() {
+          ServerProgress::NeedMore => continue,
+          ServerProgress::Upgrade(mut pending) => {
+            pending.validate_accept(&Accept::new()).unwrap();
+            break;
+          }
+          other => panic!("expected an upgrade request, got {other:?}"),
+        }
+      }
+      let mut response = vec![0u8; 4096];
+      let (n, _) = hs
+        .encode_response(&ExtraHeaders::new(), &mut response)
+        .unwrap();
+      server.write_all(&response[..n]).await.unwrap();
+      server.flush().await.unwrap();
+      acc
+    })
+    .await
+    .unwrap();
+
+    let (_ws, _resp) = compio::time::timeout(Duration::from_secs(5), client)
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(raw_request.len(), target);
+    assert!(
+      crate::debug_probe::contains(&raw_request, filler.as_bytes()),
+      "the server's raw bytes must hold the whole filler for {target}-byte head"
+    );
+  }
+
+  let over_filler = "g".repeat((MAX_HEAD_BYTES + 1) - overhead);
+  let opts = ClientOptions::new().with_extra_header("X-Filler", over_filler);
+  let (client_stream, server_stream) = duplex();
+  let mut server = server_stream.into_duplex();
+  let err = compio::time::timeout(
+    Duration::from_secs(5),
+    crate::client(client_stream, "example.com", "/chat", opts),
+  )
+  .await
+  .unwrap()
+  .unwrap_err();
+  let ConnectError::Handshake(ClientHandshakeError::BufferTooSmall(d)) = err else {
+    panic!("expected Handshake(BufferTooSmall), got {err:?}");
+  };
+  assert_eq!(d.needed(), MAX_HEAD_BYTES + 1);
+  assert_eq!(d.have(), MAX_HEAD_BYTES);
+
+  let mut received = Vec::new();
+  let n = compio::time::timeout(Duration::from_secs(5), server.read_to_end(&mut received))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(n, 0);
+  assert!(received.is_empty());
 }
 
 /// Sixty subprotocol offers survive the driver.

@@ -4,6 +4,8 @@ use fulmar_trace::debug;
 use futures_util::{AsyncReadExt, AsyncWriteExt};
 use smol_str::SmolStr;
 use websocket_proto::{
+  BufferTooSmallDetail,
+  h1_proto::{MAX_HEAD_BYTES, OwnedHead},
   handshake::{
     ExtraHeaders,
     h1::{
@@ -23,6 +25,8 @@ use crate::{
 /// What the client handshake leaves behind.
 pub(crate) struct ClientOutcome {
   pub(crate) negotiated: Negotiated,
+  /// The 101 response head.
+  pub(crate) head: OwnedHead,
   /// Frame bytes that arrived after the response head.
   pub(crate) leftover: Vec<u8>,
 }
@@ -131,11 +135,28 @@ pub(crate) async fn drive_client<S: Duplex>(
   let hs = ClientHandshake::new(popts, &mut rand::rng())?;
 
   let mut request = vec![0u8; READ_CHUNK];
-  // A refusal hands the handshake back for a retry into a larger buffer. This
-  // driver reports the error instead.
-  let (n, mut hs) = hs
-    .encode_request(&mut request)
-    .map_err(|(_, error)| error)?;
+  // `encode_request` measures the exact encoded length first and hands the
+  // handshake back on `BufferTooSmall`, so one retry covers every request head
+  // up to `MAX_HEAD_BYTES` (16 KiB) before anything touches the transport.
+  let (n, mut hs) = match hs.encode_request(&mut request) {
+    Ok(encoded) => encoded,
+    Err((hs, ClientHandshakeError::BufferTooSmall(detail))) => {
+      if detail.needed() <= MAX_HEAD_BYTES {
+        request.resize(detail.needed(), 0);
+        hs.encode_request(&mut request)
+          .map_err(|(_, error)| error)?
+      } else {
+        return Err(
+          ClientHandshakeError::BufferTooSmall(BufferTooSmallDetail::new(
+            detail.needed(),
+            MAX_HEAD_BYTES,
+          ))
+          .into(),
+        );
+      }
+    }
+    Err((_, error)) => return Err(error.into()),
+  };
   stream.write_all(request.get(..n).unwrap_or(&[])).await?;
   // The duplex buffers (adapter and TLS records both); flush puts the
   // request on the wire.
@@ -170,7 +191,11 @@ pub(crate) async fn drive_client<S: Duplex>(
         drop_consumed(&mut acc, &mut start);
         continue;
       }
-      ClientProgress::Complete { complete: done, .. } => {
+      ClientProgress::Complete {
+        complete: done,
+        head,
+      } => {
+        let head = OwnedHead::from(head);
         let leftover = acc
           .get(start.saturating_add(done.consumed())..)
           .unwrap_or(&[])
@@ -180,19 +205,21 @@ pub(crate) async fn drive_client<S: Duplex>(
           stream,
           ClientOutcome {
             negotiated: done.into_negotiated(),
+            head,
             leftover,
           },
         ));
       }
-      // The peer answered, and the answer is no. RFC 6455 §4.1 hands a real
-      // client on to "HTTP procedures" — authenticate on a 401, follow a 3xx —
-      // which this driver's callers do not do, so the status is the whole
-      // report. It is NOT a read-more state: a refusal folded into one would
-      // spin until the peer closed and surface as an EOF, reporting a network
-      // fault for an answer that arrived.
-      ClientProgress::Refused { status, .. } => {
+      // The peer answered, and the answer is no. RFC 6455 §4.1 hands a client
+      // on to "HTTP procedures" — authenticate on a 401, follow a 3xx, honour
+      // `Retry-After` — so the refusing head travels back with the status while
+      // any body behind it is left unread. It is NOT a read-more state: a
+      // refusal folded into one would spin until the peer closed and surface as
+      // an EOF, reporting a network fault for an answer that arrived.
+      ClientProgress::Refused { status, head, .. } => {
         return Err(ConnectError::Rejected {
           status: status.code,
+          head: Box::new(OwnedHead::from(head)),
         });
       }
       // Nothing consumed: read more and offer the same bytes again.

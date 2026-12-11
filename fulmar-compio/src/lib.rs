@@ -18,7 +18,13 @@ pub use conn::{ClientRole, ReadHalf, ServerRole, WebSocket, WriteHalf};
 pub use into_duplex::{Duplex, IntoDuplex};
 pub use maybe_tls::MaybeTls;
 use websocket_proto::handshake::h1::ServerHandshake;
-pub use websocket_proto::{Negotiated, connection::Closed, frame::CloseCode, message::Message};
+pub use websocket_proto::{
+  Negotiated,
+  connection::Closed,
+  frame::CloseCode,
+  h1_proto::{HeadView, OwnedHead},
+  message::Message,
+};
 
 /// The connection type [`connect`] returns.
 pub type ClientWebSocket = WebSocket<ClientRole, MaybeTls>;
@@ -113,6 +119,7 @@ pub async fn client<S: IntoDuplex>(
     ws,
     ConnectResponse {
       negotiated: outcome.negotiated,
+      head: outcome.head,
     },
   ))
 }
@@ -373,10 +380,32 @@ impl RequestSummary {
   }
 }
 
-/// The negotiation outcome of a completed client handshake.
-#[derive(Debug, Clone)]
+/// The negotiation outcome and 101 response head of a completed client
+/// handshake.
+///
+/// `Debug` reports whether a subprotocol was selected (never its name), the
+/// agreed deflate parameters when the `deflate` feature is enabled, and
+/// [`OwnedHead`]'s redacted summary of the 101 head.
+#[derive(Clone)]
 pub struct ConnectResponse {
   pub(crate) negotiated: websocket_proto::Negotiated,
+  /// The 101 response head.
+  head: OwnedHead,
+}
+
+impl core::fmt::Debug for ConnectResponse {
+  /// Whether a subprotocol was negotiated, never which, the agreed deflate
+  /// parameters on the `deflate` feature, and the 101 head's redacted `Debug`.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut debug = f.debug_struct("ConnectResponse");
+    debug.field(
+      "subprotocol_selected",
+      &self.negotiated.subprotocol().is_some(),
+    );
+    #[cfg(feature = "deflate")]
+    debug.field("deflate", &self.negotiated.deflate());
+    debug.field("head", &self.head).finish_non_exhaustive()
+  }
 }
 
 impl ConnectResponse {
@@ -390,6 +419,13 @@ impl ConnectResponse {
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub fn deflate(&self) -> Option<websocket_proto::negotiation::DeflateParams> {
     self.negotiated.deflate()
+  }
+
+  /// The 101 response head, carrying fields the handshake does not consume
+  /// itself (such as `Set-Cookie`). Call [`OwnedHead::view`] to inspect its
+  /// status line and header fields.
+  pub fn head(&self) -> &OwnedHead {
+    &self.head
   }
 }
 

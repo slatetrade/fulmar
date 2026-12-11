@@ -4,6 +4,7 @@
 use websocket_proto::{
   connection::{EncodeError, HandleError},
   frame::CloseCode,
+  h1_proto::OwnedHead,
   handshake::h1::{ClientHandshakeError, ServerHandshakeError},
   message::AssembleError,
 };
@@ -34,10 +35,20 @@ pub enum ConnectError {
   Handshake(#[from] ClientHandshakeError),
 
   /// The server answered with a non-101 status.
+  ///
+  /// `head` carries the refusing response's status line and header fields
+  /// (such as `Retry-After`, `Location`, or `WWW-Authenticate`). Any response
+  /// content (body) after the head is not read before the transport is
+  /// dropped; callers that need the refusal body should drive the Sans-I/O
+  /// [`ClientHandshake`](crate::proto::handshake::h1::ClientHandshake)
+  /// directly.
   #[error("server rejected the upgrade with status {status}")]
+  #[non_exhaustive]
   Rejected {
     /// The HTTP status the server answered with.
     status: u16,
+    /// The refusing response head.
+    head: Box<OwnedHead>,
   },
 
   /// The server sent more interim (1xx) responses than this driver reads before
