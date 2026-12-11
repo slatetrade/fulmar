@@ -25,14 +25,30 @@
 /// traits, and re-exporting it keeps a caller on the same version.
 pub use serde;
 
+#[cfg(all(not(feature = "std"), feature = "alloc"))]
+extern crate alloc as std;
+
+#[cfg(feature = "std")]
+extern crate std;
+
+#[macro_use]
+mod macros;
+
+#[cfg(test)]
+mod debug_probe;
 mod error_code;
 mod id;
 mod limits;
 mod method;
+mod raw;
 mod status;
 
 pub use error_code::{ErrorCode, ErrorCodeKind};
-pub use id::IdAllocator;
+pub use id::{Id, IdAllocator, IdNumber};
 pub use limits::Limits;
 pub use method::RpcMethod;
+cfg_alloc! {
+  pub use raw::RawJsonBuf;
+}
+pub use raw::{RawJson, RawStr};
 pub use status::{StatusClass, classify_status};
