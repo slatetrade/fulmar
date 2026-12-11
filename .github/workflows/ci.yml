@@ -152,6 +152,7 @@ jobs:
       # jsonrpc-proto has the two tiers `std` and `alloc`, which are independent.
       - run: cargo clippy -p jsonrpc-proto --no-default-features -- -D warnings
       - run: cargo clippy -p jsonrpc-proto --no-default-features --features alloc -- -D warnings
+      - run: cargo clippy -p jsonrpc-proto -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features alloc -- -D warnings
       # h1-proto carries websocket-proto's `no-atomic` tier (h3-proto has
@@ -487,7 +488,9 @@ jobs:
       - run: cargo check -p jsonrpc-proto --no-default-features --target thumbv6m-none-eabi
       - run: cargo check -p jsonrpc-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p jsonrpc-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p jsonrpc-proto --no-default-features --features alloc --target thumbv6m-none-eabi
       - run: cargo test -p jsonrpc-proto --no-default-features
+      - run: cargo test -p jsonrpc-proto --no-default-features --features alloc
       # h1-proto bare tier: no std, no alloc — the start-line codecs, the head
       # scanner, the body/chunked decoders and the Connection state machine must
       # compile without an allocator. The `const _: () = assert!(…)` size bounds

@@ -1,5 +1,4 @@
-# The SIMD dependencies whose own `unsafe` puts a crate in the gate set, one
-# package name per line.
+# The dependencies whose own `unsafe` puts a crate in the gate set (SIMD crates, and serde_json, which has `unsafe` and reaches memchr), one package name per line.
 #
 # A library crate whose manifest depends on one of these (a normal dependency,
 # on any target) is run under the sanitizer and valgrind jobs as an allowlisted
@@ -10,3 +9,4 @@
 fearless_simd
 memchr
 memspan
+serde_json

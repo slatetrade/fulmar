@@ -5,13 +5,14 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]
 
-/// Sans-I/O HTTP and WebSocket protocol cores (`no_std`-capable, panic-free).
+/// Sans-I/O protocol cores (`no_std`-capable).
 #[cfg(any(
   feature = "http-semantics",
   feature = "h1-proto",
   feature = "h2-proto",
   feature = "h3-proto",
   feature = "formdata",
+  feature = "jsonrpc-proto",
   feature = "websocket",
 ))]
 #[cfg_attr(
@@ -22,6 +23,7 @@
     feature = "h2-proto",
     feature = "h3-proto",
     feature = "formdata",
+    feature = "jsonrpc-proto",
     feature = "websocket",
   )))
 )]
@@ -56,6 +58,12 @@ pub mod proto {
   #[cfg(feature = "formdata")]
   #[cfg_attr(docsrs, doc(cfg(feature = "formdata")))]
   pub use formdata_proto as formdata;
+
+  /// Sans-I/O JSON-RPC 2.0 wire layer: frame classifier, encoders, HTTP
+  /// helpers, and batch correlation.
+  #[cfg(feature = "jsonrpc-proto")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "jsonrpc-proto")))]
+  pub use jsonrpc_proto as jsonrpc;
 
   /// Sans-I/O WebSocket protocol state machines
   /// (RFC 6455 / RFC 7692 / RFC 8441 / RFC 9220).
@@ -131,6 +139,15 @@ mod tests {
   #[test]
   fn reexports_formdata() {
     assert_eq!(crate::proto::formdata::Limits::new().max_parts(), 256);
+  }
+
+  #[cfg(feature = "jsonrpc-proto")]
+  #[test]
+  fn reexports_jsonrpc() {
+    assert_eq!(
+      crate::proto::jsonrpc::ErrorCode::METHOD_NOT_FOUND.get(),
+      -32601
+    );
   }
 
   #[cfg(feature = "websocket")]
