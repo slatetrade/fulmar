@@ -75,7 +75,100 @@ const WRITE_BUF_RETAIN_CAP: usize = 4 * WRITE_BUF_SOFT_CAP;
 /// mutex indefinitely against [`WriteHalf`] sends or `close`.
 const READ_BUDGET: usize = 32;
 
-/// Lock-free liveness timestamps shared across [`WebSocket`], [`ReadHalf`], and
+#[cfg(target_has_atomic = "64")]
+mod liveness_store {
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  pub(super) struct LivenessStore {
+    last_received_nanos: AtomicU64,
+    /// `0` encodes `None`; `Some(t)` is stored as `nanos.saturating_add(1)`.
+    last_pong_nanos: AtomicU64,
+  }
+
+  impl LivenessStore {
+    pub(super) fn new() -> Self {
+      Self {
+        last_received_nanos: AtomicU64::new(0),
+        last_pong_nanos: AtomicU64::new(0),
+      }
+    }
+
+    pub(super) fn load_received(&self) -> u64 {
+      self.last_received_nanos.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn store_received(&self, nanos: u64) {
+      self.last_received_nanos.store(nanos, Ordering::Relaxed);
+    }
+
+    pub(super) fn load_pong(&self) -> u64 {
+      self.last_pong_nanos.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn store_pong(&self, encoded: u64) {
+      self.last_pong_nanos.store(encoded, Ordering::Relaxed);
+    }
+  }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+mod liveness_store {
+  use std::sync::Mutex;
+
+  #[derive(Copy, Clone, Default)]
+  struct LivenessPair {
+    last_received_nanos: u64,
+    /// `0` encodes `None`; `Some(t)` is stored as `nanos.saturating_add(1)`.
+    last_pong_nanos: u64,
+  }
+
+  /// Private lock fallback for targets without 64-bit atomics; independent of
+  /// the connection mutex and held only to copy or store two `u64`s.
+  pub(super) struct LivenessStore {
+    inner: Mutex<LivenessPair>,
+  }
+
+  impl LivenessStore {
+    pub(super) fn new() -> Self {
+      Self {
+        inner: Mutex::new(LivenessPair::default()),
+      }
+    }
+
+    fn snapshot(&self) -> LivenessPair {
+      *self
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn load_received(&self) -> u64 {
+      self.snapshot().last_received_nanos
+    }
+
+    pub(super) fn store_received(&self, nanos: u64) {
+      let mut guard = self
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      guard.last_received_nanos = nanos;
+    }
+
+    pub(super) fn load_pong(&self) -> u64 {
+      self.snapshot().last_pong_nanos
+    }
+
+    pub(super) fn store_pong(&self, encoded: u64) {
+      let mut guard = self
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      guard.last_pong_nanos = encoded;
+    }
+  }
+}
+
+/// Liveness timestamps shared across [`WebSocket`], [`ReadHalf`], and
 /// [`WriteHalf`] without acquiring the [`Inner`] mutex.
 ///
 /// Offsets are stored as nanoseconds elapsed since `anchor` (the construction
@@ -85,17 +178,14 @@ const READ_BUDGET: usize = 32;
 /// anchor.
 pub(crate) struct Liveness {
   anchor: Instant,
-  last_received_nanos: std::sync::atomic::AtomicU64,
-  /// `0` encodes `None`; `Some(t)` is stored as `nanos.saturating_add(1)`.
-  last_pong_nanos: std::sync::atomic::AtomicU64,
+  store: liveness_store::LivenessStore,
 }
 
 impl Liveness {
   fn new(anchor: Instant) -> Self {
     Self {
       anchor,
-      last_received_nanos: std::sync::atomic::AtomicU64::new(0),
-      last_pong_nanos: std::sync::atomic::AtomicU64::new(0),
+      store: liveness_store::LivenessStore::new(),
     }
   }
 
@@ -113,30 +203,24 @@ impl Liveness {
   }
 
   fn record_received(&self, now: Instant) {
-    self
-      .last_received_nanos
-      .store(self.offset_nanos(now), std::sync::atomic::Ordering::Relaxed);
+    self.store.store_received(self.offset_nanos(now));
   }
 
   fn record_pong(&self, now: Instant) {
     let encoded = self.offset_nanos(now).saturating_add(1);
-    self
-      .last_pong_nanos
-      .store(encoded, std::sync::atomic::Ordering::Relaxed);
+    self.store.store_pong(encoded);
   }
 
   pub(crate) fn last_received(&self) -> Instant {
-    let nanos = self
-      .last_received_nanos
-      .load(std::sync::atomic::Ordering::Relaxed);
-    self.rebuild(nanos)
+    self.rebuild(self.store.load_received())
   }
 
   pub(crate) fn last_pong(&self) -> Option<Instant> {
-    let encoded = self
-      .last_pong_nanos
-      .load(std::sync::atomic::Ordering::Relaxed);
-    encoded.checked_sub(1).map(|nanos| self.rebuild(nanos))
+    self
+      .store
+      .load_pong()
+      .checked_sub(1)
+      .map(|nanos| self.rebuild(nanos))
   }
 }
 
@@ -366,6 +450,14 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
     }
   }
 
+  fn poll_flush(&mut self) -> Poll<Result<(), Error>> {
+    self.poll_flush_with(true)
+  }
+
+  fn poll_flush_reader(&mut self) -> Poll<Result<(), Error>> {
+    self.poll_flush_with(false)
+  }
+
   /// Flushes the ordered write buffer to the transport. `Ready(Ok)` once empty;
   /// `Pending` when the transport would block. Polls the transport through the
   /// fan-out `transport_waker` (not the caller's), so transport readiness wakes BOTH
@@ -373,7 +465,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
   /// [`poll_flush_writer`](Self::poll_flush_writer) /
   /// [`poll_ready_writer`](Self::poll_ready_writer) / the read pump. Takes no `cx` for
   /// that reason.
-  fn poll_flush(&mut self) -> Poll<Result<(), Error>> {
+  fn poll_flush_with(&mut self, notify_reader: bool) -> Poll<Result<(), Error>> {
     if let Some(kind) = self.poisoned {
       return Poll::Ready(Err(Error::Io(kind.into())));
     }
@@ -411,9 +503,14 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
         if self.write_buf.capacity() > WRITE_BUF_RETAIN_CAP {
           self.write_buf.shrink_to(WRITE_BUF_RETAIN_CAP);
         }
-        // A real drain (we only reach here with staged data): release a reader parked
-        // at the soft-cap / closing gate and a writer parked at the write-side cap gate.
-        self.wake_both();
+        // Reader-driven flushes notify only parked writers so `poll_next` does not
+        // wake itself while still running; independent writer drains wake both halves
+        // to release a reader parked at the soft-cap or closing gate.
+        if notify_reader {
+          self.wake_both();
+        } else {
+          self.wake_writer();
+        }
         Poll::Ready(Ok(()))
       }
       Poll::Ready(Err(e)) => {
@@ -564,8 +661,10 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
 
       // Flush the write buffer (pongs/echo/Close). A stalled flush is fine — we still
       // try to read below; the transport holds the fan-out waker, so its readiness
-      // wakes us, and a buffer clear wakes us via `wake_both`.
-      let flush = self.poll_flush();
+      // wakes us, and an independent writer drain wakes us via `wake_both`. This
+      // reader-driven flush wakes only parked writers so `poll_next` does not wake
+      // itself mid-poll.
+      let flush = self.poll_flush_reader();
       if let Poll::Ready(Err(e)) = flush {
         return Poll::Ready(Some(Err(e)));
       }

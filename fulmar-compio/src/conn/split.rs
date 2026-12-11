@@ -221,7 +221,9 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
   pub async fn send_text(&mut self, text: &str) -> Result<(), Error> {
     let inner = self.inner.clone();
     self
-      .send_encoded(|| encode_with(&inner, text.len(), |conn, out| conn.encode_text(text, out)))
+      .send_encoded(false, || {
+        encode_with(&inner, text.len(), |conn, out| conn.encode_text(text, out))
+      })
       .await
   }
 
@@ -229,7 +231,7 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
   pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), Error> {
     let inner = self.inner.clone();
     self
-      .send_encoded(|| {
+      .send_encoded(false, || {
         encode_with(&inner, data.len(), |conn, out| {
           conn.encode_binary(data, out)
         })
@@ -243,7 +245,7 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
   pub async fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
     let inner = self.inner.clone();
     self
-      .send_encoded(|| {
+      .send_encoded(true, || {
         encode_with(&inner, payload.len(), |conn, out| {
           conn.encode_ping(payload, out)
         })
@@ -267,7 +269,7 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
   pub async fn send_text_compressed(&mut self, text: &str) -> Result<(), Error> {
     let inner = self.inner.clone();
     self
-      .send_encoded(|| {
+      .send_encoded(false, || {
         encode_with(&inner, text.len().saturating_mul(2), |conn, out| {
           conn.encode_text_compressed(text, out)
         })
@@ -287,7 +289,7 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
   pub async fn send_binary_compressed(&mut self, data: &[u8]) -> Result<(), Error> {
     let inner = self.inner.clone();
     self
-      .send_encoded(|| {
+      .send_encoded(false, || {
         encode_with(&inner, data.len().saturating_mul(2), |conn, out| {
           conn.encode_binary_compressed(data, out)
         })
@@ -316,10 +318,42 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
     self.enqueue(Vec::new()).await
   }
 
+  fn send_gate_error(&self, allow_during_local_close: bool) -> Option<Error> {
+    let inner = self.inner.borrow();
+    if let Some(kind) = inner.poisoned {
+      return Some(Error::Io(kind.into()));
+    }
+    if !inner.read_half_alive {
+      return Some(Error::ReadHalfGone);
+    }
+    if inner.closed.is_some() {
+      return Some(Error::Closed);
+    }
+    if inner
+      .pending_write
+      .as_ref()
+      .is_some_and(|w| w.carries_close)
+      || inner.conn.is_terminal()
+      || inner.staged_close.is_some()
+      || (!allow_during_local_close
+        && (inner.conn.close_sent()
+          || inner.close_owed.is_some()
+          || inner.close_flushed_at.is_some()))
+    {
+      return Some(websocket_proto::connection::EncodeError::Closing.into());
+    }
+    None
+  }
+
   async fn send_encoded(
     &mut self,
+    allow_during_local_close: bool,
     encode: impl FnOnce() -> Result<Vec<u8>, Error>,
   ) -> Result<(), Error> {
+    if let Some(err) = self.send_gate_error(allow_during_local_close) {
+      return Err(err);
+    }
+
     // Hold at most one of this half's frames in `outbound`: wait until any
     // frame an earlier cancelled send left queued has been settled by the pump
     // before encoding the next one.
@@ -335,19 +369,10 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
     }
 
     // Encode and enqueue in one synchronous step (no `.await` between them).
+    if let Some(err) = self.send_gate_error(allow_during_local_close) {
+      return Err(err);
+    }
     let state = {
-      {
-        let inner = self.inner.borrow();
-        if let Some(kind) = inner.poisoned {
-          return Err(Error::Io(kind.into()));
-        }
-        if !inner.read_half_alive {
-          return Err(Error::ReadHalfGone);
-        }
-        if inner.closed.is_some() {
-          return Err(Error::Closed);
-        }
-      }
       let frame = encode()?;
       let state = Rc::new(Cell::new(FrameState::Queued));
       self.inner.borrow_mut().outbound.push_back(OutboundFrame {

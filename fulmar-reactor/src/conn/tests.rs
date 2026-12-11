@@ -699,7 +699,8 @@ fn terminal_shutdown_parks_reader_durably() {
   }
 
   // The read pump processes the Close, echoes it, publishes `closed`, then reaches the
-  // terminal poll_close which stalls — it must park in the reactor's read slot.
+  // terminal poll_close which stalls — it must park in the reactor's read slot without
+  // waking itself during its own echo flush.
   let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
   let rw = Waker::from(reader.clone());
   assert!(
@@ -709,14 +710,26 @@ fn terminal_shutdown_parks_reader_durably() {
     ),
     "the stalled terminal shutdown leaves the read pump pending"
   );
+  assert_eq!(
+    reader.0.load(Ordering::SeqCst),
+    0,
+    "poll_next must not wake itself while flushing its Close echo"
+  );
 
-  // A split writer flushing (empty buffer) clears the buffer and wakes the reader (via
-  // wake_both) to re-attempt teardown — proving the reader parked durably.
+  // A split writer polling an empty flush must not disturb the reader's durable slot;
+  // readiness on the transport's shared shutdown waker still wakes the parked reader
+  // to re-attempt teardown.
   let writer = Waker::from(Arc::new(CountWaker(AtomicUsize::new(0))));
   let _ = inner.poll_flush_writer(&mut Context::from_waker(&writer));
+  assert_eq!(
+    reader.0.load(Ordering::SeqCst),
+    0,
+    "an empty writer flush does not drain anything and must not self-wake"
+  );
+  inner.transport_waker.wake_by_ref();
   assert!(
     reader.0.load(Ordering::SeqCst) >= 1,
-    "a writer flush must wake the reader parked in terminal shutdown"
+    "transport readiness wakes the reader parked in terminal shutdown"
   );
 }
 
@@ -1156,6 +1169,101 @@ fn poll_next_budgets_always_ready_ping_reads_and_wakes_once() {
   ));
   assert_eq!(inner.stream.reads, READ_BUDGET);
   assert_eq!(reader.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn poll_next_with_always_writable_sink_budgets_32_pings_and_wakes_once() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct AlwaysReadyPingAndSink {
+    reads: usize,
+    pending_after: usize,
+    written_bytes: usize,
+  }
+
+  impl futures_util::AsyncRead for AlwaysReadyPingAndSink {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      if self.reads >= self.pending_after {
+        return Poll::Pending;
+      }
+      assert!(buf.len() >= 2);
+      buf[0] = 0x89;
+      buf[1] = 0x00;
+      self.reads += 1;
+      Poll::Ready(Ok(2))
+    }
+  }
+
+  impl futures_util::AsyncWrite for AlwaysReadyPingAndSink {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      self.written_bytes += buf.len();
+      Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  // Always-ready Ping stream + always-writable sink: 32 Pong flushes drain in-poll
+  // without self-waking, and the budget triggers exactly one reader wake at 32.
+  let mut inner = WebSocket::<TokioRuntime, ClientRole, AlwaysReadyPingAndSink>::client(
+    AlwaysReadyPingAndSink {
+      reads: 0,
+      pending_after: usize::MAX,
+      written_bytes: 0,
+    },
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  )
+  .inner;
+
+  let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let rw = Waker::from(reader.clone());
+  assert!(matches!(
+    inner.poll_next(&mut Context::from_waker(&rw)),
+    Poll::Pending
+  ));
+  assert_eq!(inner.stream.reads, READ_BUDGET);
+  assert_eq!(inner.stream.written_bytes, READ_BUDGET * 6);
+  assert_eq!(
+    reader.0.load(Ordering::SeqCst),
+    1,
+    "reader-driven flushes must not wake the reader; only the budget self-wakes once"
+  );
+
+  // Under-budget Poll::Pending after flushing a Pong must wake the reader zero times.
+  let mut single = WebSocket::<TokioRuntime, ClientRole, AlwaysReadyPingAndSink>::client(
+    AlwaysReadyPingAndSink {
+      reads: 0,
+      pending_after: 1,
+      written_bytes: 0,
+    },
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  )
+  .inner;
+  let idle_reader = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let idle_rw = Waker::from(idle_reader.clone());
+  assert!(matches!(
+    single.poll_next(&mut Context::from_waker(&idle_rw)),
+    Poll::Pending
+  ));
+  assert_eq!(single.stream.reads, 1);
+  assert_eq!(single.stream.written_bytes, 6);
+  assert_eq!(idle_reader.0.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

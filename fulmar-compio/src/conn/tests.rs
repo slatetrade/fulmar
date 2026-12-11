@@ -4656,7 +4656,7 @@ async fn compressed_sends_set_rsv1_on_wire_for_unsplit_and_write_half() {
       } else {
         client.send_binary_compressed(b"a").await.unwrap();
       }
-      let compio_buf::BufResult(res, buf) = sr.read(vec![0u8; 64]).await;
+      let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
       let n = res.unwrap();
       assert!(n > 0);
       assert_eq!(buf[0], expected_first);
@@ -4686,7 +4686,7 @@ async fn compressed_sends_set_rsv1_on_wire_for_unsplit_and_write_half() {
       } else {
         cwrite.send_binary_compressed(b"a").await.unwrap();
       }
-      let compio_buf::BufResult(res, buf) = sr.read(vec![0u8; 64]).await;
+      let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
       let n = res.unwrap();
       assert!(n > 0);
       assert_eq!(buf[0], expected_first);
@@ -5071,6 +5071,215 @@ async fn cancelled_split_compressed_sends_keep_at_most_one_shrunk_frame_queued()
       cwrite.outbound_capacity() < 512,
       "shrunk compressed frame must not retain its ~64 KiB encode buffer, got {}",
       cwrite.outbound_capacity()
+    );
+  }
+}
+
+#[compio::test]
+async fn cancelling_next_during_close_echo_refuses_send_without_bypassing_deadline() {
+  use compio_io::{AsyncRead as _, AsyncWrite as _, util::Splittable as _};
+  use std::{future::Future as _, task::Poll, time::Duration};
+  use websocket_proto::connection::EncodeError;
+
+  const BUDGET: Duration = Duration::from_millis(60);
+
+  // Case 1 (`carries_close: true`): `next()` reads peer Close, stages close outcome
+  // and `close_owed`, drains the masked Close echo (8 bytes) into `pending_write`,
+  // partially writes 2 bytes into the 2-byte pipe, then stalls on `room == 0`.
+  // Dropping `next()` preserves the Close batch in `pending_write`.
+  {
+    let (c, s) = duplex_with_capacities(2, 0);
+    let (mut sr, mut sw) = s.split();
+    let mut client = WebSocket::client(
+      c.into_duplex(),
+      &Negotiated::none(),
+      &crate::options::ClientOptions::default().with_close_timeout(BUDGET),
+      Vec::new(),
+    );
+    let probe = client.inner.clone();
+
+    let compio_buf::BufResult(res, _) = sw.write(vec![0x88_u8, 0x02, 0x03, 0xE8]).await;
+    res.unwrap();
+
+    {
+      let mut fut = std::pin::pin!(client.next());
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(fut.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+      })
+      .await;
+    }
+    assert!(
+      probe
+        .borrow()
+        .pending_write
+        .as_ref()
+        .is_some_and(|w| w.carries_close)
+    );
+    assert!(probe.borrow().close_owed.is_some());
+
+    // Transport still wedged: unsplit sends must reject promptly with `Closing`
+    // rather than awaiting the stalled Close batch without a deadline.
+    for result in [
+      compio::time::timeout(Duration::from_secs(1), client.send_text("late"))
+        .await
+        .expect("send_text must reject promptly while closing"),
+      compio::time::timeout(Duration::from_secs(1), client.send_binary(b"late"))
+        .await
+        .expect("send_binary must reject promptly while closing"),
+      compio::time::timeout(Duration::from_secs(1), client.ping(b"hb"))
+        .await
+        .expect("ping must reject promptly while closing"),
+    ] {
+      assert!(
+        matches!(result, Err(Error::Encode(EncodeError::Closing))),
+        "expected EncodeError::Closing, got {result:?}"
+      );
+    }
+    #[cfg(feature = "deflate")]
+    for result in [
+      compio::time::timeout(Duration::from_secs(1), client.send_text_compressed("late"))
+        .await
+        .expect("send_text_compressed must reject promptly while closing"),
+      compio::time::timeout(
+        Duration::from_secs(1),
+        client.send_binary_compressed(b"late"),
+      )
+      .await
+      .expect("send_binary_compressed must reject promptly while closing"),
+    ] {
+      assert!(
+        matches!(result, Err(Error::Encode(EncodeError::Closing))),
+        "expected EncodeError::Closing, got {result:?}"
+      );
+    }
+    assert!(
+      probe
+        .borrow()
+        .pending_write
+        .as_ref()
+        .is_some_and(|w| w.carries_close)
+    );
+    assert!(probe.borrow().close_owed.is_some());
+
+    // Wait past the original close deadline, then make the transport writable again.
+    compio::time::sleep(Duration::from_millis(90)).await;
+    let drainer = compio_runtime::spawn(async move {
+      let mut wire = Vec::new();
+      loop {
+        let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
+        match res {
+          Ok(0) | Err(_) => break,
+          Ok(n) => wire.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+        }
+      }
+      wire
+    });
+    // Let the drainer pull the pre-deadline 2 bytes so the pipe is writable again.
+    compio::time::sleep(Duration::from_millis(10)).await;
+
+    // Even after writability returns post-expiry, a send still rejects `Closing`
+    // instead of flushing the expired Close batch and staging a clean close.
+    let late = compio::time::timeout(Duration::from_secs(1), client.send_text("after-expiry"))
+      .await
+      .expect("post-expiry send_text must reject promptly");
+    assert!(matches!(late, Err(Error::Encode(EncodeError::Closing))));
+
+    // Settling continues through `next()` at the elapsed deadline, not cleanly.
+    let outcome = compio::time::timeout(Duration::from_secs(2), client.next())
+      .await
+      .expect("next() settles promptly after the elapsed close deadline");
+    assert!(
+      matches!(&outcome, Some(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::TimedOut),
+      "expected TimedOut from next(), got {outcome:?}"
+    );
+    assert!(
+      client.closed().is_none(),
+      "an expired peer-Close echo must not publish a clean close outcome"
+    );
+    let wire = drainer.await.unwrap();
+    assert_eq!(
+      wire.len(),
+      2,
+      "only the pre-deadline 2 bytes may reach the peer; got {wire:02x?}"
+    );
+  }
+
+  // Case 2 (`carries_close: false` ahead of an owed Close): a cancelled earlier
+  // open send leaves `pending_write`, then `next()` receives peer Close and stalls
+  // flushing that earlier batch under `close_owed`'s budget; unsplit send still
+  // rejects `Closing` without touching it, and `next()` enforces the deadline.
+  {
+    let (c, s) = duplex_with_capacities(2, 0);
+    let (mut sr, mut sw) = s.split();
+    let mut client = WebSocket::client(
+      c.into_duplex(),
+      &Negotiated::none(),
+      &crate::options::ClientOptions::default().with_close_timeout(BUDGET),
+      Vec::new(),
+    );
+    let probe = client.inner.clone();
+
+    {
+      let mut fut = std::pin::pin!(client.send_text("queued-before-close"));
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(fut.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+      })
+      .await;
+    }
+    assert!(
+      probe
+        .borrow()
+        .pending_write
+        .as_ref()
+        .is_some_and(|w| !w.carries_close)
+    );
+
+    let compio_buf::BufResult(res, _) = sw.write(vec![0x88_u8, 0x02, 0x03, 0xE8]).await;
+    res.unwrap();
+    {
+      let mut fut = std::pin::pin!(client.next());
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(fut.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+      })
+      .await;
+    }
+    assert!(probe.borrow().close_owed.is_some());
+
+    let late = compio::time::timeout(Duration::from_secs(1), client.send_text("late"))
+      .await
+      .expect("send_text must reject promptly while close_owed is armed");
+    assert!(matches!(late, Err(Error::Encode(EncodeError::Closing))));
+
+    compio::time::sleep(Duration::from_millis(90)).await;
+    let drainer = compio_runtime::spawn(async move {
+      let mut wire = Vec::new();
+      loop {
+        let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
+        match res {
+          Ok(0) | Err(_) => break,
+          Ok(n) => wire.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+        }
+      }
+      wire
+    });
+    compio::time::sleep(Duration::from_millis(10)).await;
+
+    let outcome = compio::time::timeout(Duration::from_secs(2), client.next())
+      .await
+      .expect("next() settles at the close deadline");
+    assert!(
+      matches!(&outcome, Some(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::TimedOut),
+      "expected TimedOut from next(), got {outcome:?}"
+    );
+    assert!(client.closed().is_none());
+    let wire = drainer.await.unwrap();
+    assert_eq!(
+      wire.len(),
+      2,
+      "nothing extra written after expiry: {wire:02x?}"
     );
   }
 }

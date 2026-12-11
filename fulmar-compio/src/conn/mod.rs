@@ -1096,6 +1096,27 @@ async fn send_frame<Ro: role::Role, S: Duplex>(
   debug_assert!(!inner.borrow().is_split);
   let mut encode = Some(encode);
   loop {
+    if encode.is_some() {
+      let guard = inner.borrow();
+      if let Some(kind) = guard.poisoned {
+        return Err(Error::Io(kind.into()));
+      }
+      if guard.closed.is_some() {
+        return Err(Error::Closed);
+      }
+      if guard
+        .pending_write
+        .as_ref()
+        .is_some_and(|w| w.carries_close)
+        || guard.conn.is_terminal()
+        || guard.conn.close_sent()
+        || guard.staged_close.is_some()
+        || guard.close_owed.is_some()
+        || guard.close_flushed_at.is_some()
+      {
+        return Err(websocket_proto::connection::EncodeError::Closing.into());
+      }
+    }
     let mut io = PumpIo::take(inner);
     if io.write.is_none() {
       match encode.take() {
