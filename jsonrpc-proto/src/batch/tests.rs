@@ -26,7 +26,17 @@ fn debug_redacts() {
   let _t = builder
     .push::<Echo>(&mut ids, &["BUILDER-SECRET"])
     .expect("push succeeds");
-  debug_probe::assert_withholds_all(&builder, builder.buf.as_slice(), &["BUILDER-SECRET"]);
+  builder
+    .push_notification::<Echo>(&["NOTIF-SECRET-1"])
+    .expect("notif 1 succeeds");
+  builder
+    .push_notification::<Echo>(&["NOTIF-SECRET-2"])
+    .expect("notif 2 succeeds");
+  debug_probe::assert_withholds_all(
+    &builder,
+    builder.buf.as_slice(),
+    &["BUILDER-SECRET", "NOTIF-SECRET-1", "NOTIF-SECRET-2"],
+  );
 
   let mut out = std::vec::Vec::new();
   let correlator = builder.finish(&mut out).expect("finish succeeds");

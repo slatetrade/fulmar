@@ -325,22 +325,22 @@ impl Correlator {
     for msg in messages {
       match msg {
         Message::Response { id, outcome } => {
-          if let Some(num) = id.as_u64() {
-            if let Ok(idx) = self.call_ids.binary_search(&num) {
-              if let Some(slot) = slots.get_mut(idx) {
-                if slot.outcome.is_some() {
-                  slot.duplicated = true;
-                } else {
-                  slot.outcome = Some(outcome);
-                }
+          if let Some(num) = id.as_u64()
+            && let Ok(idx) = self.call_ids.binary_search(&num)
+          {
+            if let Some(slot) = slots.get_mut(idx) {
+              if slot.outcome.is_some() {
+                slot.duplicated = true;
+              } else {
+                slot.outcome = Some(outcome);
               }
-              continue;
             }
-          } else if matches!(id, Id::Null) {
-            if let Outcome::Error(err) = outcome {
-              uncorrelated.push(err);
-              continue;
-            }
+            continue;
+          } else if matches!(id, Id::Null)
+            && let Outcome::Error(err) = outcome
+          {
+            uncorrelated.push(err);
+            continue;
           }
           unexpected.push(Message::Response { id, outcome });
         }
