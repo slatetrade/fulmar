@@ -5552,3 +5552,121 @@ fn encode_with_oom_returns_out_of_memory_error_without_panic() {
     );
   }
 }
+
+#[cfg(feature = "deflate")]
+#[compio::test]
+async fn encode_with_oom_leaves_context_takeover_clean_for_next_send() {
+  use websocket_proto::{
+    BufferTooSmallDetail, connection::EncodeError, negotiation::DeflateParams,
+  };
+
+  let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+  let (c, s) = duplex();
+  let ws = WebSocket::client(
+    c.into_duplex(),
+    &negotiated,
+    &crate::options::ClientOptions::default(),
+    Vec::new(),
+  );
+
+  let first = "first context message ".repeat(16);
+  let frame1 = encode_with(&ws.inner, first.len().saturating_mul(2), |conn, out| {
+    conn.encode_text_compressed(&first, out)
+  })
+  .unwrap();
+
+  let needed = (isize::MAX as usize) + 1;
+  let err = encode_with(&ws.inner, 0, |_, out| {
+    Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+      needed,
+      out.len(),
+    )))
+  })
+  .unwrap_err();
+  assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory));
+
+  let second = "first context message second ".repeat(16);
+  let frame2 = encode_with(&ws.inner, second.len().saturating_mul(2), |conn, out| {
+    conn.encode_text_compressed(&second, out)
+  })
+  .unwrap();
+
+  let mut wire = frame1;
+  wire.extend_from_slice(&frame2);
+  let mut server = WebSocket::server(
+    s.into_duplex(),
+    &negotiated,
+    &crate::options::AcceptOptions::default(),
+    wire,
+  );
+  assert!(matches!(
+    server.next().await,
+    Some(Ok(Message::Text(ref t))) if *t == first
+  ));
+  assert!(matches!(
+    server.next().await,
+    Some(Ok(Message::Text(ref t))) if *t == second
+  ));
+}
+
+#[compio::test]
+async fn next_message_moves_queued_frame_without_copying_payload() {
+  use std::task::Poll;
+
+  let (c, _s) = duplex_with_capacities(2, 0);
+  let ws = WebSocket::client(
+    c.into_duplex(),
+    &Negotiated::none(),
+    &crate::options::ClientOptions::default(),
+    Vec::new(),
+  );
+  let (mut rh, mut wh) = ws.split();
+  let probe = wh.inner.clone();
+
+  let payload = vec![0xAB_u8; 4096];
+  {
+    let mut send_fut = std::pin::pin!(wh.send_binary(&payload));
+    futures_util::future::poll_fn(|cx| {
+      assert!(matches!(
+        std::future::Future::poll(send_fut.as_mut(), cx),
+        Poll::Pending
+      ));
+      Poll::Ready(())
+    })
+    .await;
+  }
+  assert_eq!(probe.borrow().outbound.len(), 1);
+  let orig_addr = probe.borrow().outbound[0].bytes.as_ptr().addr();
+
+  {
+    let mut next_fut = std::pin::pin!(rh.next());
+    for _ in 0..64 {
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(
+          std::future::Future::poll(next_fut.as_mut(), cx),
+          Poll::Pending
+        ));
+        Poll::Ready(())
+      })
+      .await;
+      if probe.borrow().outbound.is_empty() {
+        break;
+      }
+      compio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert!(probe.borrow().outbound.is_empty());
+  }
+
+  assert_eq!(
+    probe
+      .borrow()
+      .pending_write
+      .as_ref()
+      .unwrap()
+      .bytes
+      .as_ptr()
+      .addr(),
+    orig_addr,
+    "Phase 2 must move first queued frame buffer into PendingWrite without copying"
+  );
+}

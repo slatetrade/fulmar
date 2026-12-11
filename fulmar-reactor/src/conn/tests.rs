@@ -1535,3 +1535,131 @@ fn encode_into_buf_oom_returns_out_of_memory_error_without_panic() {
     );
   }
 }
+
+#[test]
+fn encode_into_buf_preserves_prefix_across_tail_encoding_and_oom() {
+  use futures_util::Stream as _;
+  use std::sync::atomic::AtomicUsize;
+  use websocket_proto::{BufferTooSmallDetail, connection::EncodeError};
+
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_pings(0),
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+  ws.inner
+    .encode_into_buf(6, |conn, out| conn.encode_text("prefix", out))
+    .unwrap();
+  let prefix_bytes = ws.inner.write_buf.clone();
+
+  let needed = (isize::MAX as usize) + 1;
+  for hint in [0, needed] {
+    let err = ws
+      .inner
+      .encode_into_buf(hint, |_, out| {
+        Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+          needed,
+          out.len(),
+        )))
+      })
+      .unwrap_err();
+    assert!(
+      matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory),
+      "expected OutOfMemory for hint={hint}, got {err:?}"
+    );
+    assert_eq!(ws.inner.write_buf, prefix_bytes);
+  }
+
+  ws.inner
+    .encode_into_buf(4, |conn, out| conn.encode_text("tail", out))
+    .unwrap();
+
+  let wire = std::mem::take(&mut ws.inner.write_buf);
+  let mut server = WebSocket::<TokioRuntime, ServerRole, MockTransport>::server(
+    MockTransport::with_pings(0),
+    &Negotiated::none(),
+    &AcceptOptions::default(),
+    wire,
+  );
+  let waker = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let raw = Waker::from(waker);
+  let mut cx = Context::from_waker(&raw);
+  let first = Pin::new(&mut server).poll_next(&mut cx);
+  assert!(matches!(first, Poll::Ready(Some(Ok(Message::Text(ref t)))) if t == "prefix"));
+  let second = Pin::new(&mut server).poll_next(&mut cx);
+  assert!(matches!(second, Poll::Ready(Some(Ok(Message::Text(ref t)))) if t == "tail"));
+
+  // Flushing an oversized write_buf releases it directly rather than shrinking.
+  let big = vec![b'x'; WRITE_BUF_RETAIN_CAP + 1024];
+  ws.inner
+    .encode_into_buf(big.len(), |conn, out| conn.encode_binary(&big, out))
+    .unwrap();
+  assert!(ws.inner.write_buf.capacity() > WRITE_BUF_RETAIN_CAP);
+  assert!(matches!(
+    ws.inner.poll_flush_writer(&mut cx),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(ws.inner.write_buf.capacity(), 0);
+}
+
+#[cfg(feature = "deflate")]
+#[test]
+fn encode_into_buf_oom_leaves_context_takeover_clean_for_next_send() {
+  use futures_util::Stream as _;
+  use std::sync::atomic::AtomicUsize;
+  use websocket_proto::{
+    BufferTooSmallDetail, connection::EncodeError, negotiation::DeflateParams,
+  };
+
+  let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_pings(0),
+    &negotiated,
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+
+  let first = "first context message ".repeat(16);
+  ws.inner
+    .encode_into_buf(first.len().saturating_mul(2), |conn, out| {
+      conn.encode_text_compressed(&first, out)
+    })
+    .unwrap();
+  let prefix_bytes = ws.inner.write_buf.clone();
+
+  let needed = (isize::MAX as usize) + 1;
+  let err = ws
+    .inner
+    .encode_into_buf(0, |_, out| {
+      Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        needed,
+        out.len(),
+      )))
+    })
+    .unwrap_err();
+  assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory));
+  assert_eq!(ws.inner.write_buf, prefix_bytes);
+
+  let second = "first context message second ".repeat(16);
+  ws.inner
+    .encode_into_buf(second.len().saturating_mul(2), |conn, out| {
+      conn.encode_text_compressed(&second, out)
+    })
+    .unwrap();
+
+  let wire = std::mem::take(&mut ws.inner.write_buf);
+  let mut server = WebSocket::<TokioRuntime, ServerRole, MockTransport>::server(
+    MockTransport::with_pings(0),
+    &negotiated,
+    &AcceptOptions::default(),
+    wire,
+  );
+  let waker = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let raw = Waker::from(waker);
+  let mut cx = Context::from_waker(&raw);
+  let got1 = Pin::new(&mut server).poll_next(&mut cx);
+  assert!(matches!(got1, Poll::Ready(Some(Ok(Message::Text(ref t)))) if *t == first));
+  let got2 = Pin::new(&mut server).poll_next(&mut cx);
+  assert!(matches!(got2, Poll::Ready(Some(Ok(Message::Text(ref t)))) if *t == second));
+}
