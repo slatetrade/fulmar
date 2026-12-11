@@ -435,6 +435,9 @@ fn debug_redacts<C: JsonCodec>() {
   let ticket = builder
     .push::<SecretParams>(&mut ids, &["SECRET-PARAM-1"])
     .expect("push");
+  builder
+    .push_notification::<SecretParams>(&["SECRET-NOTIF"])
+    .expect("notif");
 
   for rendered in [
     format!("{builder:?}"),
@@ -443,6 +446,7 @@ fn debug_redacts<C: JsonCodec>() {
     format!("{ticket:#?}"),
   ] {
     assert!(!rendered.contains("SECRET-PARAM-1"), "leaked: {rendered}");
+    assert!(!rendered.contains("SECRET-NOTIF"), "leaked: {rendered}");
   }
 
   let mut out = Vec::new();
