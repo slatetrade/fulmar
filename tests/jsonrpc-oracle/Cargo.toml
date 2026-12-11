@@ -1,0 +1,12 @@
+[package]
+name = "jsonrpc-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+jsonrpc-proto = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "arbitrary_precision"] }
+
+[lints]
+workspace = true

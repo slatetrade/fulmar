@@ -352,6 +352,9 @@ jobs:
       # instead of shortening the run and staying green. That is #77's finding
       # about `auth-corpus` above, applied to the corpus written after it.
       - run: cargo test -p coding-corpus
+      # Builds `jsonrpc-proto` under `serde_json/arbitrary_precision` (G12)
+      # and checks the differential oracle against fixed and generated vectors.
+      - run: cargo test -p jsonrpc-oracle
       # `handshake-corpus` is a workspace member (`Cargo.toml` line 2) that no
       # job ran. `cargo test -p handshake-corpus` beside the two lines above
       # would be DECORATION and the count says so: it is a binary crate with no
@@ -857,6 +860,7 @@ jobs:
             .
             websocket-proto/fuzz
             h3-proto/fuzz
+            jsonrpc-proto/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
@@ -876,6 +880,14 @@ jobs:
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
+      - name: Fuzz both targets — jsonrpc-proto (bounded smoke)
+        working-directory: jsonrpc-proto
+        # libFuzzer writes new inputs to the first directory and exits if it
+        # is missing, so the committed vectors never come first.
+        run: |
+          mkdir -p fuzz/corpus/classify
+          cargo fuzz run classify fuzz/corpus/classify ../tests/jsonrpc-oracle/vectors/classify --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+          cargo fuzz run correlate --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
       # MUST FAIL. `xtask unsafe-check` requires every allowlisted crate to have
       # cargo-fuzz targets that this job runs, because cargo-fuzz builds them
       # under AddressSanitizer; the canary is the allowlist's first entry, and

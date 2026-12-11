@@ -1,0 +1,1 @@
+[{"jsonrpc":"2.0","id":1,"method":"req"},1,{"foo":"bar"},{"jsonrpc":"2.0","id":1,"result":1}]
