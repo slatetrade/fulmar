@@ -37,6 +37,8 @@ mod macros;
 cfg_alloc! {
   mod classify;
   mod codec;
+  mod encode;
+  mod escape;
 }
 #[cfg(test)]
 mod debug_probe;
@@ -50,6 +52,7 @@ mod status;
 cfg_alloc! {
   pub use classify::{ErrorObject, Inbound, Member, Message, Outcome, Refusal, classify};
   pub use codec::{Category, CodecError, DecodeError, EncodeError, JsonCodec, SerdeJson};
+  pub use encode::{encode_call, encode_error_response, encode_notification};
 }
 pub use error_code::{ErrorCode, ErrorCodeKind};
 pub use id::{Id, IdAllocator, IdNumber};
