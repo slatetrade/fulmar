@@ -91,6 +91,12 @@ impl ClientOptions {
   }
 
   /// Keepalive ping interval (`None` disables; the default is disabled).
+  ///
+  /// Keepalive Pings are sent while [`WebSocket::next`](crate::WebSocket::next)
+  /// (or [`ReadHalf::next`](crate::ReadHalf::next)) is polled and are never
+  /// checked by the driver for an answer; Pongs received in reply still
+  /// advance [`WebSocket::last_pong`](crate::WebSocket::last_pong) and
+  /// [`WebSocket::last_received`](crate::WebSocket::last_received).
   #[must_use]
   pub fn with_keepalive(mut self, interval: Option<Duration>) -> Self {
     self.keepalive = interval;
@@ -239,6 +245,12 @@ impl AcceptOptions {
   }
 
   /// Keepalive ping interval (`None` disables; the default is disabled).
+  ///
+  /// Keepalive Pings are sent while [`WebSocket::next`](crate::WebSocket::next)
+  /// (or [`ReadHalf::next`](crate::ReadHalf::next)) is polled and are never
+  /// checked by the driver for an answer; Pongs received in reply still
+  /// advance [`WebSocket::last_pong`](crate::WebSocket::last_pong) and
+  /// [`WebSocket::last_received`](crate::WebSocket::last_received).
   #[must_use]
   pub fn with_keepalive(mut self, interval: Option<Duration>) -> Self {
     self.keepalive = interval;

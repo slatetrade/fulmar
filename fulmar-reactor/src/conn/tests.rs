@@ -1005,3 +1005,97 @@ async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
     assert_eq!(nodelay, expected, "TCP_NODELAY on the dialed socket");
   }
 }
+
+#[tokio::test]
+async fn liveness_accessors_track_feeds_and_pongs_across_handles() {
+  use futures_util::AsyncWriteExt as _;
+
+  let (client_pipe, mut raw_server) = duplex();
+  let t0 = Instant::now();
+  let mut ws = client_over(client_pipe);
+  let t1 = Instant::now();
+
+  // 1. Construction bounds and initial `None` pong.
+  let initial_received = ws.last_received();
+  assert!(t0 <= initial_received && initial_received <= t1);
+  assert_eq!(ws.last_pong(), None);
+
+  // 2. Idle pump, our own ping and text, then another pump: neither advances.
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+  tokio::time::timeout(Duration::from_secs(5), async {
+    ws.ping(b"out").await.unwrap();
+    ws.send_text("hello").await.unwrap();
+  })
+  .await
+  .unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+  assert_eq!(ws.last_received(), initial_received);
+  assert_eq!(ws.last_pong(), None);
+
+  // 3. Peer writes a Ping ([0x89, 0x00]); `last_received` advances, `last_pong` stays `None`.
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  let mid = Instant::now();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    raw_server.write_all(&[0x89, 0x00]).await.unwrap();
+    raw_server.flush().await.unwrap();
+  })
+  .await
+  .unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+  assert!(ws.last_received() >= mid);
+  assert_eq!(ws.last_pong(), None);
+
+  // 4. Peer writes an unsolicited Pong ([0x8A, 0x00]); single clock read stamps both.
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    raw_server.write_all(&[0x8A, 0x00]).await.unwrap();
+    raw_server.flush().await.unwrap();
+  })
+  .await
+  .unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+  let pong_instant = ws.last_received();
+  assert_eq!(ws.last_pong(), Some(pong_instant));
+
+  // 5. Peer writes one byte of a frame header (0x81); `last_received` advances, no message.
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    raw_server.write_all(&[0x81]).await.unwrap();
+    raw_server.flush().await.unwrap();
+  })
+  .await
+  .unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+  assert!(ws.last_received() > pong_instant);
+  assert_eq!(ws.last_pong(), Some(pong_instant));
+
+  // 6. Split halves report the exact same timestamps.
+  let expected_received = ws.last_received();
+  let expected_pong = ws.last_pong();
+  let (read_half, write_half) = ws.split();
+  assert_eq!(read_half.last_received(), expected_received);
+  assert_eq!(read_half.last_pong(), expected_pong);
+  assert_eq!(write_half.last_received(), expected_received);
+  assert_eq!(write_half.last_pong(), expected_pong);
+  drop(raw_server);
+}
+
+#[tokio::test]
+async fn solicited_ping_advances_last_pong() {
+  let (mut client, server) = pair();
+  let echo = spawn_echo(server);
+  assert_eq!(client.last_pong(), None);
+
+  tokio::time::timeout(Duration::from_secs(5), async {
+    client.ping(b"probe").await.unwrap();
+    client.send_text("marker").await.unwrap();
+    let msg = client.next().await.unwrap().unwrap();
+    assert_eq!(msg, Message::Text("marker".into()));
+    assert!(client.last_pong().is_some());
+    let closed = client.close(CloseCode::Normal, "").await.unwrap();
+    assert!(closed.clean());
+    echo.await.unwrap();
+  })
+  .await
+  .unwrap();
+}

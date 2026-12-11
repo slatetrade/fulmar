@@ -2,7 +2,10 @@
 //! [`accept`](crate::accept).
 //!
 //! Parity contract: the library imposes no autonomous liveness, write, or close
-//! deadlines — the caller bounds those with `timeout(..)`, a ping loop, or OS TCP
+//! deadlines — the caller bounds those with `timeout(..)`, a ping loop reading
+//! [`WebSocket::last_received`](crate::WebSocket::last_received) and
+//! [`WebSocket::last_pong`](crate::WebSocket::last_pong) (also exposed on
+//! [`ReadHalf`](crate::ReadHalf) and [`WriteHalf`](crate::WriteHalf)), or OS TCP
 //! keepalive. So these options carry only negotiation + sizing knobs, plus the
 //! `TCP_NODELAY` choice for the socket [`connect`](crate::connect) dials.
 

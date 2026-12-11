@@ -72,6 +72,40 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> ReadHalf<Ro, S> {
   pub fn closed(&self) -> Option<Closed> {
     self.inner.borrow().closed
   }
+
+  /// When inbound bytes from the peer were last fed to the protocol, whether
+  /// or not a frame completed (initialized to the connection's construction
+  /// [`Instant`](std::time::Instant)).
+  ///
+  /// - Stamped when bytes are **fed** to the protocol, not when they arrive on
+  ///   the socket: the two differ for leftover bytes read during the opening
+  ///   handshake and for bytes buffered across a cancelled
+  ///   [`next`](Self::next).
+  /// - Advances **only while [`next`](Self::next) is polled**; a reader that
+  ///   stops polling looks like a silent peer.
+  /// - **Freezes** once the connection closes (or once this [`ReadHalf`] is
+  ///   dropped).
+  pub fn last_received(&self) -> std::time::Instant {
+    self.inner.borrow().last_received
+  }
+
+  /// When a Pong frame was last decoded, or `None` before the first Pong.
+  ///
+  /// Any Pong counts, solicited or not — RFC 6455 §5.5.3:
+  /// "A Pong frame MAY be sent unsolicited. This serves as a unidirectional
+  /// heartbeat."
+  ///
+  /// - Stamped with the feed pass's [`Instant`](std::time::Instant) when the
+  ///   bytes carrying the Pong are **fed** to the protocol, not when they
+  ///   arrive on the socket (they differ for handshake leftover bytes and for
+  ///   bytes kept across a cancelled [`next`](Self::next)).
+  /// - Advances **only while [`next`](Self::next) is polled**; a reader that
+  ///   stops polling looks like a silent peer.
+  /// - **Freezes** once the connection closes (or once this [`ReadHalf`] is
+  ///   dropped).
+  pub fn last_pong(&self) -> Option<std::time::Instant> {
+    self.inner.borrow().last_pong
+  }
 }
 
 impl<Ro, S> Drop for ReadHalf<Ro, S> {
@@ -112,6 +146,44 @@ impl<Ro, S> Drop for ReadHalf<Ro, S> {
 }
 
 impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
+  /// When inbound bytes from the peer were last fed to the protocol, whether
+  /// or not a frame completed (initialized to the connection's construction
+  /// [`Instant`](std::time::Instant)).
+  ///
+  /// Exposed on [`WriteHalf`] so a task holding it can check peer liveness
+  /// while the reader task is parked in [`ReadHalf::next`].
+  ///
+  /// - Stamped when bytes are **fed** to the protocol, not when they arrive on
+  ///   the socket: the two differ for leftover bytes read during the opening
+  ///   handshake and for bytes buffered across a cancelled [`ReadHalf::next`].
+  /// - Advances **only while [`ReadHalf::next`] is polled**; a reader that
+  ///   stops polling looks like a silent peer.
+  /// - **Freezes** once the connection closes (or once [`ReadHalf`] is
+  ///   dropped).
+  pub fn last_received(&self) -> std::time::Instant {
+    self.inner.borrow().last_received
+  }
+
+  /// When a Pong frame was last decoded, or `None` before the first Pong.
+  ///
+  /// Exposed on [`WriteHalf`] so a ping loop holding it can observe replies
+  /// while the reader task is parked in [`ReadHalf::next`]. Any Pong counts,
+  /// solicited or not — RFC 6455 §5.5.3:
+  /// "A Pong frame MAY be sent unsolicited. This serves as a unidirectional
+  /// heartbeat."
+  ///
+  /// - Stamped with the feed pass's [`Instant`](std::time::Instant) when the
+  ///   bytes carrying the Pong are **fed** to the protocol, not when they
+  ///   arrive on the socket (they differ for handshake leftover bytes and for
+  ///   bytes kept across a cancelled [`ReadHalf::next`]).
+  /// - Advances **only while [`ReadHalf::next`] is polled**; a reader that
+  ///   stops polling looks like a silent peer.
+  /// - **Freezes** once the connection closes (or once [`ReadHalf`] is
+  ///   dropped).
+  pub fn last_pong(&self) -> Option<std::time::Instant> {
+    self.inner.borrow().last_pong
+  }
+
   /// Sends a whole data message (pumped by the read half).
   pub async fn send(&mut self, message: Message) -> Result<(), Error> {
     match &message {
@@ -136,7 +208,9 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
     self.enqueue(frame).await
   }
 
-  /// Sends a Ping (pumped by the read half).
+  /// Sends a Ping (pumped by [`ReadHalf::next`], which consumes the peer's
+  /// Pong and updates [`last_pong`](Self::last_pong) and
+  /// [`last_received`](Self::last_received)).
   pub async fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
     let frame = encode_with(&self.inner, payload.len(), |conn, out| {
       conn.encode_ping(payload, out)

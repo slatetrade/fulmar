@@ -65,9 +65,83 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> ReadHalf<R, Ro, S> {
   pub fn closed(&self) -> Option<Closed> {
     self.inner.lock().unwrap().closed
   }
+
+  /// When inbound bytes from the peer were last fed to the protocol, whether
+  /// or not a frame completed (initialized to the connection's construction
+  /// [`Instant`](std::time::Instant)).
+  ///
+  /// - Stamped when bytes are **fed** to the protocol, not when they arrive on
+  ///   the socket: the two differ for leftover bytes read during the opening
+  ///   handshake and for bytes buffered across a cancelled
+  ///   [`next`](Self::next).
+  /// - Advances **only while [`next`](Self::next) is polled**; a reader that
+  ///   stops polling looks like a silent peer.
+  /// - **Freezes** once the connection closes, and also once this [`ReadHalf`]
+  ///   is dropped, because [`WriteHalf`] continues writing without polling
+  ///   reads.
+  pub fn last_received(&self) -> std::time::Instant {
+    self.inner.lock().unwrap().last_received
+  }
+
+  /// When a Pong frame was last decoded, or `None` before the first Pong.
+  ///
+  /// Any Pong counts, solicited or not — RFC 6455 §5.5.3:
+  /// "A Pong frame MAY be sent unsolicited. This serves as a unidirectional
+  /// heartbeat."
+  ///
+  /// - Stamped with the feed pass's [`Instant`](std::time::Instant) when the
+  ///   bytes carrying the Pong are **fed** to the protocol, not when they
+  ///   arrive on the socket (they differ for handshake leftover bytes and for
+  ///   bytes kept across a cancelled [`next`](Self::next)).
+  /// - Advances **only while [`next`](Self::next) is polled**; a reader that
+  ///   stops polling looks like a silent peer.
+  /// - **Freezes** once the connection closes, and also once this [`ReadHalf`]
+  ///   is dropped, because [`WriteHalf`] continues writing without polling
+  ///   reads.
+  pub fn last_pong(&self) -> Option<std::time::Instant> {
+    self.inner.lock().unwrap().last_pong
+  }
 }
 
 impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
+  /// When inbound bytes from the peer were last fed to the protocol, whether
+  /// or not a frame completed (initialized to the connection's construction
+  /// [`Instant`](std::time::Instant)).
+  ///
+  /// Exposed on [`WriteHalf`] so a task holding it can check peer liveness
+  /// while the reader task is parked in [`ReadHalf::next`].
+  ///
+  /// - Stamped when bytes are **fed** to the protocol, not when they arrive on
+  ///   the socket: the two differ for leftover bytes read during the opening
+  ///   handshake and for bytes buffered across a cancelled [`ReadHalf::next`].
+  /// - Advances **only while [`ReadHalf::next`] is polled**; a reader that
+  ///   stops polling looks like a silent peer.
+  /// - **Freezes** once the connection closes, and also once [`ReadHalf`] is
+  ///   dropped, even though this [`WriteHalf`] can go on writing.
+  pub fn last_received(&self) -> std::time::Instant {
+    self.inner.lock().unwrap().last_received
+  }
+
+  /// When a Pong frame was last decoded, or `None` before the first Pong.
+  ///
+  /// Exposed on [`WriteHalf`] so a ping loop holding it can observe replies
+  /// while the reader task is parked in [`ReadHalf::next`]. Any Pong counts,
+  /// solicited or not — RFC 6455 §5.5.3:
+  /// "A Pong frame MAY be sent unsolicited. This serves as a unidirectional
+  /// heartbeat."
+  ///
+  /// - Stamped with the feed pass's [`Instant`](std::time::Instant) when the
+  ///   bytes carrying the Pong are **fed** to the protocol, not when they
+  ///   arrive on the socket (they differ for handshake leftover bytes and for
+  ///   bytes kept across a cancelled [`ReadHalf::next`]).
+  /// - Advances **only while [`ReadHalf::next`] is polled**; a reader that
+  ///   stops polling looks like a silent peer.
+  /// - **Freezes** once the connection closes, and also once [`ReadHalf`] is
+  ///   dropped, even though this [`WriteHalf`] can go on writing.
+  pub fn last_pong(&self) -> Option<std::time::Instant> {
+    self.inner.lock().unwrap().last_pong
+  }
+
   /// Backpressure gate: ready once the staged buffer is below the soft cap. Awaited
   /// before each send (so the buffer stays bounded), and it parks in the shared
   /// write-waker so a reader draining the buffer releases it.
@@ -105,7 +179,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
     self.flush().await
   }
 
-  /// Sends a Ping (the peer's Pong is consumed by the read half).
+  /// Sends a Ping; the peer's Pong is consumed by [`ReadHalf::next`] and
+  /// updates [`last_pong`](Self::last_pong) and
+  /// [`last_received`](Self::last_received).
   pub async fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
     self.ready().await?;
     self

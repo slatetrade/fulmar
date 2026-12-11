@@ -10,7 +10,8 @@
 //! returns `Pending` and releases the lock, so reads never head-of-line-block.
 //!
 //! Parity contract (tungstenite/soketto): the library is a state machine, not a
-//! supervisor. The CALLER owns liveness (`timeout(next())` / ping loop / OS
+//! supervisor. The CALLER owns liveness (`timeout(next())` / a ping loop
+//! inspecting [`WebSocket::last_received`] and [`WebSocket::last_pong`] / OS
 //! keepalive), write deadlines (`timeout(send(..))`), and the close handshake
 //! (`timeout(close())`). A single ordered write buffer carries data, pongs, and
 //! the Close in FIFO order, so a close never overtakes queued data. A send not
@@ -148,6 +149,10 @@ pub(crate) struct Inner<R, Ro, S> {
   poisoned: Option<std::io::ErrorKind>,
   /// True once the terminal transport shutdown (`poll_close`) has completed.
   shutdown_done: bool,
+  /// When inbound bytes were last fed to `conn` (seeded at construction).
+  last_received: Instant,
+  /// When an `Event::Pong` was last decoded from `conn`.
+  last_pong: Option<Instant>,
   /// Fan-out reactor: the transport is polled through `transport_waker` (below), and
   /// each half parks by registering its task in `reactor.read` / `reactor.write`, so the
   /// two split tasks never contend for the transport's single waker slot.
@@ -170,7 +175,13 @@ fn build_config(max_message_size: Option<usize>) -> (ConnectionConfig, usize) {
 }
 
 impl<R, Ro, S> Inner<R, Ro, S> {
-  fn new(conn: Connection<Instant, Ro>, cap: usize, leftover: Vec<u8>, stream: S) -> Self {
+  fn new(
+    conn: Connection<Instant, Ro>,
+    cap: usize,
+    leftover: Vec<u8>,
+    stream: S,
+    now: Instant,
+  ) -> Self {
     let reactor = Arc::new(Reactor::default());
     let transport_waker = Waker::from(reactor.clone());
     Self {
@@ -188,6 +199,8 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       closing: false,
       poisoned: None,
       shutdown_done: false,
+      last_received: now,
+      last_pong: None,
       reactor,
       transport_waker,
       _marker: PhantomData,
@@ -410,9 +423,13 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
     }
     let mut input = std::mem::take(&mut self.pending_input);
     let now = Instant::now();
+    self.last_received = now;
     let mut became_closing = false;
     let mut events = self.conn.handle(now, &mut input)?;
     while let Some(event) = events.next() {
+      if matches!(event, Event::Pong(_)) {
+        self.last_pong = Some(now);
+      }
       if let Event::Closed(closed) = &event {
         debug!(code = ?closed.code(), clean = closed.clean(), "connection closed");
         if closed.clean() {
@@ -591,14 +608,15 @@ impl<R: RuntimeLite, S: Duplex> WebSocket<R, ClientRole, S> {
   ) -> Self {
     use rand::SeedableRng;
     let (config, cap) = build_config(opts.max_message_size);
+    let now = Instant::now();
     let conn = Connection::new(
       negotiated,
       config,
       role::Client::new(rand::rngs::StdRng::from_rng(&mut rand::rng())),
-      Instant::now(),
+      now,
     );
     Self {
-      inner: Inner::new(conn, cap, leftover, stream),
+      inner: Inner::new(conn, cap, leftover, stream, now),
     }
   }
 }
@@ -611,9 +629,10 @@ impl<R: RuntimeLite, S: Duplex> WebSocket<R, ServerRole, S> {
     leftover: Vec<u8>,
   ) -> Self {
     let (config, cap) = build_config(opts.max_message_size);
-    let conn = Connection::new(negotiated, config, role::Server::new(), Instant::now());
+    let now = Instant::now();
+    let conn = Connection::new(negotiated, config, role::Server::new(), now);
     Self {
-      inner: Inner::new(conn, cap, leftover, stream),
+      inner: Inner::new(conn, cap, leftover, stream, now),
     }
   }
 }
@@ -628,6 +647,43 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
   /// How the connection ended, once [`next`](Self::next) returned `None`.
   pub fn closed(&self) -> Option<Closed> {
     self.inner.closed
+  }
+
+  /// When inbound bytes from the peer were last fed to the protocol, whether
+  /// or not a frame completed (initialized to the connection's construction
+  /// [`Instant`]).
+  ///
+  /// - Stamped when bytes are **fed** to the protocol, not when they arrive on
+  ///   the socket: the two differ for leftover bytes read during the opening
+  ///   handshake and for bytes buffered across a cancelled
+  ///   [`next`](Self::next).
+  /// - Advances **only while the read side is polled** ([`next`](Self::next),
+  ///   or [`ReadHalf::next`] after [`split`](Self::split)); a reader that stops
+  ///   polling looks like a silent peer.
+  /// - **Freezes** once the connection closes, and after
+  ///   [`split`](Self::split) also freezes once [`ReadHalf`] is dropped,
+  ///   because [`WriteHalf`] continues writing without polling reads.
+  pub fn last_received(&self) -> Instant {
+    self.inner.last_received
+  }
+
+  /// When a Pong frame was last decoded, or `None` before the first Pong.
+  ///
+  /// Any Pong counts, solicited or not — RFC 6455 §5.5.3:
+  /// "A Pong frame MAY be sent unsolicited. This serves as a unidirectional
+  /// heartbeat."
+  ///
+  /// - Stamped with the feed pass's [`Instant`] when the bytes carrying the
+  ///   Pong are **fed** to the protocol, not when they arrive on the socket
+  ///   (they differ for handshake leftover bytes and for bytes kept across a
+  ///   cancelled [`next`](Self::next)).
+  /// - Advances **only while the read side is polled**; a reader that stops
+  ///   polling looks like a silent peer.
+  /// - **Freezes** once the connection closes, and after
+  ///   [`split`](Self::split) also freezes once [`ReadHalf`] is dropped,
+  ///   because [`WriteHalf`] continues writing without polling reads.
+  pub fn last_pong(&self) -> Option<Instant> {
+    self.inner.last_pong
   }
 
   /// Backpressure gate: ready once the staged write buffer is below the soft cap.
@@ -663,7 +719,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
     self.flush().await
   }
 
-  /// Sends a Ping (the peer's Pong is consumed internally).
+  /// Sends a Ping; the peer's Pong is consumed by [`next`](Self::next) and
+  /// updates [`last_pong`](Self::last_pong) and
+  /// [`last_received`](Self::last_received).
   pub async fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
     self.ready().await?;
     self

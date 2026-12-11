@@ -4469,3 +4469,133 @@ async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
     drop(server.await.unwrap());
   }
 }
+
+async fn pump_until_read<Ro: role::Role, S: Duplex>(ws: &mut WebSocket<Ro, S>) {
+  use std::future::Future as _;
+  let before = ws.inner.borrow().reads_seen;
+  compio::time::timeout(std::time::Duration::from_secs(5), async {
+    let mut fut = std::pin::pin!(ws.next());
+    futures_util::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+      std::task::Poll::Ready(item) => {
+        panic!("expected pump to park without a message, got {item:?}")
+      }
+      std::task::Poll::Pending => {
+        if ws.inner.borrow().reads_seen > before {
+          std::task::Poll::Ready(())
+        } else {
+          std::task::Poll::Pending
+        }
+      }
+    })
+    .await;
+  })
+  .await
+  .expect("pump read timed out");
+}
+
+#[compio::test]
+async fn liveness_accessors_track_feeds_and_pongs_across_handles() {
+  use compio_io::{AsyncWrite as _, util::Splittable as _};
+  use std::time::{Duration, Instant};
+
+  let (client_pipe, server_pipe) = duplex();
+  let (sr, mut sw) = server_pipe.split();
+  let t0 = Instant::now();
+  let mut ws = WebSocket::client(
+    client_pipe.into_duplex(),
+    &Negotiated::none(),
+    &crate::options::ClientOptions::default(),
+    Vec::new(),
+  );
+  let t1 = Instant::now();
+
+  // 1. Construction bounds and initial `None` pong.
+  let initial_received = ws.last_received();
+  assert!(t0 <= initial_received && initial_received <= t1);
+  assert_eq!(ws.last_pong(), None);
+
+  // 2. Idle pump, our own ping and text, then another pump: neither advances.
+  assert!(
+    compio::time::timeout(Duration::from_millis(25), ws.next())
+      .await
+      .is_err()
+  );
+  compio::time::timeout(Duration::from_secs(5), async {
+    ws.ping(b"out").await.unwrap();
+    ws.send_text("hello").await.unwrap();
+  })
+  .await
+  .unwrap();
+  assert!(
+    compio::time::timeout(Duration::from_millis(25), ws.next())
+      .await
+      .is_err()
+  );
+  assert_eq!(ws.last_received(), initial_received);
+  assert_eq!(ws.last_pong(), None);
+
+  // 3. Peer writes a Ping ([0x89, 0x00]); `last_received` advances, `last_pong` stays `None`.
+  compio::time::sleep(Duration::from_millis(10)).await;
+  let mid = Instant::now();
+  let compio_buf::BufResult(res, _) = sw.write(vec![0x89_u8, 0x00]).await;
+  res.unwrap();
+  pump_until_read(&mut ws).await;
+  assert!(ws.last_received() >= mid);
+  assert_eq!(ws.last_pong(), None);
+
+  // 4. Peer writes an unsolicited Pong ([0x8A, 0x00]); single clock read stamps both.
+  compio::time::sleep(Duration::from_millis(10)).await;
+  let compio_buf::BufResult(res, _) = sw.write(vec![0x8A_u8, 0x00]).await;
+  res.unwrap();
+  pump_until_read(&mut ws).await;
+  let pong_instant = ws.last_received();
+  assert_eq!(ws.last_pong(), Some(pong_instant));
+
+  // 5. Peer writes one byte of a frame header (0x81); `last_received` advances, no message.
+  compio::time::sleep(Duration::from_millis(10)).await;
+  let compio_buf::BufResult(res, _) = sw.write(vec![0x81_u8]).await;
+  res.unwrap();
+  pump_until_read(&mut ws).await;
+  assert!(ws.last_received() > pong_instant);
+  assert_eq!(ws.last_pong(), Some(pong_instant));
+
+  // 6. Split halves report the exact same timestamps.
+  let expected_received = ws.last_received();
+  let expected_pong = ws.last_pong();
+  let (read_half, write_half) = ws.split();
+  assert_eq!(read_half.last_received(), expected_received);
+  assert_eq!(read_half.last_pong(), expected_pong);
+  assert_eq!(write_half.last_received(), expected_received);
+  assert_eq!(write_half.last_pong(), expected_pong);
+  drop(sw);
+  drop(sr);
+}
+
+#[compio::test]
+async fn solicited_ping_advances_last_pong() {
+  use std::time::Duration;
+
+  let (mut client, mut server) = pair();
+  assert_eq!(client.last_pong(), None);
+
+  let server_task = compio_runtime::spawn(async move {
+    while let Some(Ok(msg)) = server.next().await {
+      if server.send(msg).await.is_err() {
+        break;
+      }
+    }
+  });
+
+  compio::time::timeout(Duration::from_secs(5), async {
+    client.ping(b"probe").await.unwrap();
+    client.send_text("marker").await.unwrap();
+    let msg = client.next().await.unwrap().unwrap();
+    assert_eq!(msg, Message::Text("marker".into()));
+    assert!(client.last_pong().is_some());
+    let closed = client.close(CloseCode::Normal, "").await.unwrap();
+    assert!(closed.clean());
+    server_task.await.unwrap();
+  })
+  .await
+  .unwrap();
+}
