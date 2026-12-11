@@ -4599,3 +4599,242 @@ async fn solicited_ping_advances_last_pong() {
   .await
   .unwrap();
 }
+
+#[test]
+fn build_config_sets_frame_cap_to_message_cap() {
+  let cap = 20 * 1024 * 1024;
+  let (config, got, _budget) = build_config(None, None, Some(cap));
+  assert_eq!(got, cap);
+  assert_eq!(config.max_message_size(), cap as u64);
+  assert_eq!(
+    config.max_frame_payload(),
+    cap as u64,
+    "the frame cap must match the configured message cap"
+  );
+
+  let default_cap = 64 * 1024 * 1024;
+  let (default_config, default_got, _budget) = build_config(None, None, None);
+  assert_eq!(default_got, default_cap);
+  assert_eq!(default_config.max_message_size(), default_cap as u64);
+  assert_eq!(
+    default_config.max_frame_payload(),
+    default_cap as u64,
+    "the default 64 MiB message cap must set the frame cap to 64 MiB"
+  );
+
+  let small_cap = 1024;
+  let (small_config, small_got, _budget) = build_config(None, None, Some(small_cap));
+  assert_eq!(small_got, small_cap);
+  assert_eq!(small_config.max_frame_payload(), small_cap as u64);
+}
+
+#[cfg(feature = "deflate")]
+#[compio::test]
+async fn compressed_sends_set_rsv1_on_wire_for_unsplit_and_write_half() {
+  use compio_io::{AsyncRead as _, AsyncWrite as _, util::Splittable as _};
+  use std::time::Duration;
+  use websocket_proto::negotiation::DeflateParams;
+
+  let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+
+  // Unsplit text -> 0xC1, binary -> 0xC2.
+  for (is_text, expected_first) in [(true, 0xC1_u8), (false, 0xC2_u8)] {
+    let (c, s) = duplex();
+    let (mut sr, _sw) = s.split();
+    let mut client = WebSocket::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    compio::time::timeout(Duration::from_secs(5), async {
+      if is_text {
+        client.send_text_compressed("a").await.unwrap();
+      } else {
+        client.send_binary_compressed(b"a").await.unwrap();
+      }
+      let compio_buf::BufResult(res, buf) = sr.read(vec![0u8; 64]).await;
+      let n = res.unwrap();
+      assert!(n > 0);
+      assert_eq!(buf[0], expected_first);
+    })
+    .await
+    .unwrap();
+  }
+
+  // Split `WriteHalf` text -> 0xC1, binary -> 0xC2 (polled concurrently by `ReadHalf`).
+  for (is_text, expected_first) in [(true, 0xC1_u8), (false, 0xC2_u8)] {
+    let (c, s) = duplex();
+    let (mut sr, mut sw) = s.split();
+    let client = WebSocket::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    let (mut cread, mut cwrite) = client.split();
+    let pump = compio_runtime::spawn(async move {
+      while let Some(Ok(_)) = cread.next().await {}
+      cread
+    });
+    compio::time::timeout(Duration::from_secs(5), async {
+      if is_text {
+        cwrite.send_text_compressed("a").await.unwrap();
+      } else {
+        cwrite.send_binary_compressed(b"a").await.unwrap();
+      }
+      let compio_buf::BufResult(res, buf) = sr.read(vec![0u8; 64]).await;
+      let n = res.unwrap();
+      assert!(n > 0);
+      assert_eq!(buf[0], expected_first);
+      // Let the reader pump exit cleanly via a peer Close.
+      let compio_buf::BufResult(res, _) = sw.write(vec![0x88_u8, 0x02, 0x03, 0xE8]).await;
+      res.unwrap();
+      let _ = pump.await.unwrap();
+    })
+    .await
+    .unwrap();
+  }
+}
+
+#[cfg(feature = "deflate")]
+#[compio::test]
+async fn compressed_sends_round_trip_tiny_and_large_payloads_unsplit_and_split() {
+  use std::time::Duration;
+  use websocket_proto::negotiation::DeflateParams;
+
+  let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+  let big = "fulmar ".repeat(9_500);
+
+  // Unsplit `WebSocket`: `""`, `"a"`, and 65 KiB text and binary.
+  {
+    let (c, s) = duplex();
+    let mut client = WebSocket::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    let mut server = WebSocket::server(
+      s.into_duplex(),
+      &negotiated,
+      &crate::options::AcceptOptions::default(),
+      Vec::new(),
+    );
+    let payloads = ["", "a", big.as_str()];
+    let expected_texts: Vec<String> = payloads.iter().map(|s| (*s).to_owned()).collect();
+    let server_task = compio_runtime::spawn(async move {
+      let mut received = Vec::new();
+      while let Some(item) = server.next().await {
+        received.push(item.unwrap());
+      }
+      assert!(server.closed().unwrap().clean());
+      received
+    });
+
+    compio::time::timeout(Duration::from_secs(5), async {
+      for p in payloads {
+        client.send_text_compressed(p).await.unwrap();
+        client.send_binary_compressed(p.as_bytes()).await.unwrap();
+      }
+      let closed = client.close(CloseCode::Normal, "").await.unwrap();
+      assert!(closed.clean());
+      let received = server_task.await.unwrap();
+      assert_eq!(received.len(), 6);
+      for (i, expect) in expected_texts.iter().enumerate() {
+        assert_eq!(received[i * 2], Message::Text(expect.as_str().into()));
+        assert_eq!(
+          received[i * 2 + 1],
+          Message::Binary(expect.as_bytes().to_vec().into())
+        );
+      }
+    })
+    .await
+    .unwrap();
+  }
+
+  // Split `WriteHalf` with `ReadHalf` polled concurrently: `""`, `"a"`, and 65 KiB.
+  {
+    let (c, s) = duplex();
+    let client = WebSocket::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    let mut server = WebSocket::server(
+      s.into_duplex(),
+      &negotiated,
+      &crate::options::AcceptOptions::default(),
+      Vec::new(),
+    );
+    let (mut cread, mut cwrite) = client.split();
+    let pump = compio_runtime::spawn(async move {
+      while let Some(res) = cread.next().await {
+        res.unwrap();
+      }
+      assert!(cread.closed().unwrap().clean());
+    });
+    let server_task = compio_runtime::spawn(async move {
+      let mut received = Vec::new();
+      while let Some(item) = server.next().await {
+        received.push(item.unwrap());
+      }
+      assert!(server.closed().unwrap().clean());
+      received
+    });
+
+    let payloads = ["", "a", big.as_str()];
+    let expected_texts: Vec<String> = payloads.iter().map(|s| (*s).to_owned()).collect();
+    compio::time::timeout(Duration::from_secs(5), async {
+      for p in payloads {
+        cwrite.send_text_compressed(p).await.unwrap();
+        cwrite.send_binary_compressed(p.as_bytes()).await.unwrap();
+      }
+      cwrite.close(CloseCode::Normal, "").await.unwrap();
+      pump.await.unwrap();
+      let received = server_task.await.unwrap();
+      assert_eq!(received.len(), 6);
+      for (i, expect) in expected_texts.iter().enumerate() {
+        assert_eq!(received[i * 2], Message::Text(expect.as_str().into()));
+        assert_eq!(
+          received[i * 2 + 1],
+          Message::Binary(expect.as_bytes().to_vec().into())
+        );
+      }
+    })
+    .await
+    .unwrap();
+  }
+}
+
+#[compio::test]
+async fn peer_protocol_violation_ends_stream_with_unclean_protocol_error_close() {
+  use futures_util::AsyncWriteExt as _;
+  use std::time::Duration;
+
+  let (raw_client, server_pipe) = duplex();
+  let mut raw_client = raw_client.into_duplex();
+  let mut server = WebSocket::server(
+    server_pipe.into_duplex(),
+    &Negotiated::none(),
+    &crate::options::AcceptOptions::default(),
+    Vec::new(),
+  );
+
+  // Client-to-server frame without the RFC 6455 §5.3 mask bit (`[0x81, 0x02, b'h', b'i']`).
+  compio::time::timeout(Duration::from_secs(5), async {
+    raw_client
+      .write_all(&[0x81, 0x02, b'h', b'i'])
+      .await
+      .unwrap();
+    raw_client.flush().await.unwrap();
+
+    assert!(server.next().await.is_none());
+    let closed = server.closed().expect("protocol failure publishes Closed");
+    assert_eq!(closed.code(), CloseCode::ProtocolError);
+    assert!(!closed.clean());
+  })
+  .await
+  .unwrap();
+}

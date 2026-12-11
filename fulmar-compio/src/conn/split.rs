@@ -64,11 +64,31 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> ReadHalf<Ro, S> {
   /// This is the connection's pump: queued writes from the
   /// [`WriteHalf`], pong echoes, keepalive pings, and the close handshake
   /// all progress inside it.
+  ///
+  /// On a peer protocol violation, any messages completed before the failure
+  /// are handed out first; once the protocol's failure Close reaches the wire,
+  /// `next()` returns `None` and [`closed`](Self::closed) reports the failure
+  /// code with [`Closed::clean`] set to `false`. If that Close cannot be
+  /// flushed (a transport write error, or the close budget expiring before it
+  /// drains), `next()` returns the transport error and
+  /// [`closed`](Self::closed) stays `None`. A close-handshake deadline also
+  /// yields `!clean()`, and is told apart by [`Closed::code`], which on a
+  /// deadline reports the code this side sent.
   pub async fn next(&mut self) -> Option<Result<Message, Error>> {
     next_message(&self.inner, &self.doorbell).await
   }
 
-  /// How the connection ended, once `next()` has returned `None`.
+  /// How the connection ended, once [`next`](Self::next) has returned `None`.
+  ///
+  /// On a peer protocol violation, once any earlier completed messages have
+  /// been handed out and the failure Close has reached the wire,
+  /// [`next`](Self::next) returns `None` and `closed()` returns `Some` with
+  /// the failure [`CloseCode`] and [`Closed::clean`] set to `false`; if
+  /// flushing that Close fails or exhausts the close budget before draining,
+  /// [`next`](Self::next) returns the transport error instead and `closed()`
+  /// stays `None`. An expired close-handshake deadline also reports
+  /// `!clean()`, and is told from a peer protocol failure by [`Closed::code`],
+  /// which on a deadline carries the code this side sent.
   pub fn closed(&self) -> Option<Closed> {
     self.inner.borrow().closed
   }
@@ -214,6 +234,42 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
   pub async fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
     let frame = encode_with(&self.inner, payload.len(), |conn, out| {
       conn.encode_ping(payload, out)
+    })?;
+    self.enqueue(frame).await
+  }
+
+  /// Sends a whole text message compressed with permessage-deflate (pumped by
+  /// the read half).
+  ///
+  /// Fails with [`EncodeError::CompressionUnavailable`] when deflate was not
+  /// negotiated (RFC-legal fallback: send plain). It is also returned if the
+  /// compressor fails, which happens only when the buffer for its output
+  /// cannot grow. Nothing was sent and the compressor was dropped, so the
+  /// next compressed message starts a fresh one with no history; this one may
+  /// be sent plain.
+  ///
+  /// [`EncodeError::CompressionUnavailable`]: websocket_proto::connection::EncodeError::CompressionUnavailable
+  #[cfg(feature = "deflate")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
+  pub async fn send_text_compressed(&mut self, text: &str) -> Result<(), Error> {
+    let frame = encode_with(&self.inner, text.len() * 2, |conn, out| {
+      conn.encode_text_compressed(text, out)
+    })?;
+    self.enqueue(frame).await
+  }
+
+  /// Sends a whole binary message compressed with permessage-deflate (pumped by
+  /// the read half).
+  ///
+  /// Fails with [`EncodeError::CompressionUnavailable`] under the same
+  /// conditions as [`send_text_compressed`](Self::send_text_compressed).
+  ///
+  /// [`EncodeError::CompressionUnavailable`]: websocket_proto::connection::EncodeError::CompressionUnavailable
+  #[cfg(feature = "deflate")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
+  pub async fn send_binary_compressed(&mut self, data: &[u8]) -> Result<(), Error> {
+    let frame = encode_with(&self.inner, data.len() * 2, |conn, out| {
+      conn.encode_binary_compressed(data, out)
     })?;
     self.enqueue(frame).await
   }

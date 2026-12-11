@@ -328,7 +328,12 @@ fn build_config(
     config = config.with_close_timeout(t);
   }
   let cap = max_message_size.unwrap_or(64 << 20);
-  config = config.with_max_message_size(cap as u64);
+  // Set the per-frame cap to the message cap too: proto defaults `max_frame_payload`
+  // to 16 MiB, which would otherwise reject an UNFRAGMENTED message between 16 MiB and
+  // the configured message size (common — many peers send one frame per message).
+  config = config
+    .with_max_message_size(cap as u64)
+    .with_max_frame_payload(cap as u64);
   let budget = config.close_timeout();
   (config, cap, budget)
 }
@@ -427,11 +432,31 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
 
   /// The next data message, or `None` once the connection has closed
   /// (inspect [`closed`](Self::closed) for the outcome).
+  ///
+  /// On a peer protocol violation, any messages completed before the failure
+  /// are handed out first; once the protocol's failure Close reaches the wire,
+  /// `next()` returns `None` and [`closed`](Self::closed) reports the failure
+  /// code with [`Closed::clean`] set to `false`. If that Close cannot be
+  /// flushed (a transport write error, or the close budget expiring before it
+  /// drains), `next()` returns the transport error and
+  /// [`closed`](Self::closed) stays `None`. A close-handshake deadline also
+  /// yields `!clean()`, and is told apart by [`Closed::code`], which on a
+  /// deadline reports the code this side sent.
   pub async fn next(&mut self) -> Option<Result<Message, Error>> {
     next_message(&self.inner, &self.doorbell).await
   }
 
-  /// How the connection ended, once `next()` has returned `None`.
+  /// How the connection ended, once [`next`](Self::next) has returned `None`.
+  ///
+  /// On a peer protocol violation, once any earlier completed messages have
+  /// been handed out and the failure Close has reached the wire,
+  /// [`next`](Self::next) returns `None` and `closed()` returns `Some` with
+  /// the failure [`CloseCode`] and [`Closed::clean`] set to `false`; if
+  /// flushing that Close fails or exhausts the close budget before draining,
+  /// [`next`](Self::next) returns the transport error instead and `closed()`
+  /// stays `None`. An expired close-handshake deadline also reports
+  /// `!clean()`, and is told from a peer protocol failure by [`Closed::code`],
+  /// which on a deadline carries the code this side sent.
   pub fn closed(&self) -> Option<Closed> {
     self.inner.borrow().closed
   }
@@ -613,11 +638,12 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
 fn encode_with<Ro: role::Role, S>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
   payload_hint: usize,
-  encode: impl FnOnce(
+  encode: impl Fn(
     &mut Connection<Instant, Ro>,
     &mut [u8],
   ) -> Result<usize, websocket_proto::connection::EncodeError>,
 ) -> Result<Vec<u8>, Error> {
+  use websocket_proto::connection::EncodeError;
   let mut inner = inner.borrow_mut();
   if let Some(kind) = inner.poisoned {
     return Err(Error::Io(kind.into()));
@@ -625,8 +651,24 @@ fn encode_with<Ro: role::Role, S>(
   if inner.closed.is_some() {
     return Err(Error::Closed);
   }
-  let mut buf = vec![0u8; payload_hint + websocket_proto::constants::MAX_FRAME_HEADER + 64];
-  let n = encode(&mut inner.conn, &mut buf)?;
+  // The hint is a guess; the compressed worst case for a tiny payload (0..=4 B)
+  // exceeds `2 * len + MAX_FRAME_HEADER + 64`. The protocol preflights the
+  // buffer before mutating its compressor, so resizing to `detail.needed()` and
+  // retrying once has no side effect.
+  let mut buf = vec![
+    0u8;
+    payload_hint
+      .saturating_add(websocket_proto::constants::MAX_FRAME_HEADER)
+      .saturating_add(64)
+  ];
+  let n = match encode(&mut inner.conn, &mut buf) {
+    Ok(n) => n,
+    Err(EncodeError::BufferTooSmall(detail)) => {
+      buf.resize(detail.needed(), 0);
+      encode(&mut inner.conn, &mut buf)?
+    }
+    Err(e) => return Err(e.into()),
+  };
   buf.truncate(n);
   Ok(buf)
 }
