@@ -810,7 +810,7 @@ fn frame_edges() {
   assert!(matches!(
     classify_default(br#"{"jsonrpc":"2.0","method":"m"} "#.iter().copied().chain([0xFF]).collect::<Vec<u8>>().as_slice())
       .unwrap_err(),
-    Refusal::NotJson { line: 1, column: 31 }
+    Refusal::NotJson { line: 1, column: 32 }
   ));
 }
 
