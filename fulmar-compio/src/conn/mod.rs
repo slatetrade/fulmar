@@ -497,6 +497,10 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   }
 
   /// Sends a whole data message.
+  ///
+  /// Any earlier pending write is flushed before this message is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   pub async fn send(&mut self, message: Message) -> Result<(), Error> {
     match &message {
       Message::Text(text) => self.send_text(text.as_ref()).await,
@@ -505,32 +509,54 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   }
 
   /// Sends a whole text message.
+  ///
+  /// Any earlier pending write is flushed before this frame is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   pub async fn send_text(&mut self, text: &str) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, text.len(), |conn, out| {
-      conn.encode_text(text, out)
-    })?;
-    send_frame(&self.inner, &self.doorbell, frame).await
+    send_frame(&self.inner, &self.doorbell, || {
+      encode_with(&self.inner, text.len(), |conn, out| {
+        conn.encode_text(text, out)
+      })
+    })
+    .await
   }
 
   /// Sends a whole binary message.
+  ///
+  /// Any earlier pending write is flushed before this frame is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, data.len(), |conn, out| {
-      conn.encode_binary(data, out)
-    })?;
-    send_frame(&self.inner, &self.doorbell, frame).await
+    send_frame(&self.inner, &self.doorbell, || {
+      encode_with(&self.inner, data.len(), |conn, out| {
+        conn.encode_binary(data, out)
+      })
+    })
+    .await
   }
 
   /// Sends a Ping; the peer's Pong is consumed by [`next`](Self::next) and
   /// updates [`last_pong`](Self::last_pong) and
   /// [`last_received`](Self::last_received).
+  ///
+  /// Any earlier pending write is flushed before this frame is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   pub async fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, payload.len(), |conn, out| {
-      conn.encode_ping(payload, out)
-    })?;
-    send_frame(&self.inner, &self.doorbell, frame).await
+    send_frame(&self.inner, &self.doorbell, || {
+      encode_with(&self.inner, payload.len(), |conn, out| {
+        conn.encode_ping(payload, out)
+      })
+    })
+    .await
   }
 
   /// Sends a whole text message compressed with permessage-deflate.
+  ///
+  /// Any earlier pending write is flushed before this frame is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   ///
   /// Fails with [`EncodeError::CompressionUnavailable`] when deflate was not
   /// negotiated (RFC-legal fallback: send plain). It is also returned if the
@@ -543,20 +569,28 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub async fn send_text_compressed(&mut self, text: &str) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, text.len() * 2, |conn, out| {
-      conn.encode_text_compressed(text, out)
-    })?;
-    send_frame(&self.inner, &self.doorbell, frame).await
+    send_frame(&self.inner, &self.doorbell, || {
+      encode_with(&self.inner, text.len().saturating_mul(2), |conn, out| {
+        conn.encode_text_compressed(text, out)
+      })
+    })
+    .await
   }
 
   /// Sends a whole binary message compressed with permessage-deflate.
+  ///
+  /// Any earlier pending write is flushed before this frame is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub async fn send_binary_compressed(&mut self, data: &[u8]) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, data.len() * 2, |conn, out| {
-      conn.encode_binary_compressed(data, out)
-    })?;
-    send_frame(&self.inner, &self.doorbell, frame).await
+    send_frame(&self.inner, &self.doorbell, || {
+      encode_with(&self.inner, data.len().saturating_mul(2), |conn, out| {
+        conn.encode_binary_compressed(data, out)
+      })
+    })
+    .await
   }
 
   /// Starts the close handshake, drives it to completion (peer echo or the
@@ -635,7 +669,7 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
 }
 
 /// Encodes one frame under a short borrow into an owned buffer.
-fn encode_with<Ro: role::Role, S>(
+pub(super) fn encode_with<Ro: role::Role, S>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
   payload_hint: usize,
   encode: impl Fn(
@@ -655,12 +689,8 @@ fn encode_with<Ro: role::Role, S>(
   // exceeds `2 * len + MAX_FRAME_HEADER + 64`. The protocol preflights the
   // buffer before mutating its compressor, so resizing to `detail.needed()` and
   // retrying once has no side effect.
-  let mut buf = vec![
-    0u8;
-    payload_hint
-      .saturating_add(websocket_proto::constants::MAX_FRAME_HEADER)
-      .saturating_add(64)
-  ];
+  let extra = websocket_proto::constants::MAX_FRAME_HEADER + 64;
+  let mut buf = vec![0u8; payload_hint.saturating_add(extra)];
   let n = match encode(&mut inner.conn, &mut buf) {
     Ok(n) => n,
     Err(EncodeError::BufferTooSmall(detail)) => {
@@ -670,6 +700,12 @@ fn encode_with<Ro: role::Role, S>(
     Err(e) => return Err(e.into()),
   };
   buf.truncate(n);
+  // `buf.capacity() >= buf.len() == n`, so the subtraction cannot overflow;
+  // release the `2 * len` headroom left behind by compressible payloads while
+  // leaving plain sends (whose spare capacity is at most `extra`) untouched.
+  if buf.capacity() - n > extra {
+    buf.shrink_to_fit();
+  }
   Ok(buf)
 }
 
@@ -1045,21 +1081,26 @@ async fn drive_pending_write<Ro, S: Duplex>(
   })
 }
 
-/// Direct write of one encoded frame. Only reachable unsplit — `split()`
-/// consumes the `WebSocket`, and the halves enqueue through the doorbell
-/// instead. Settles any write a cancelled earlier call left behind first.
+/// Direct write of one frame. Only reachable unsplit — `split()` consumes the
+/// `WebSocket`, and the halves enqueue through the doorbell instead.
+///
+/// Any write a cancelled earlier call left behind is driven to completion
+/// before `encode` runs, and the encoded frame is installed straight into
+/// `io.write` in the same synchronous step before the next `.await`, so
+/// `PumpIo`'s `Drop` returns it to `Inner` if this call is cancelled.
 async fn send_frame<Ro: role::Role, S: Duplex>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
   doorbell: &Rc<Doorbell>,
-  frame: Vec<u8>,
+  encode: impl FnOnce() -> Result<Vec<u8>, Error>,
 ) -> Result<(), Error> {
   debug_assert!(!inner.borrow().is_split);
-  let mut mine = Some(frame);
+  let mut encode = Some(encode);
   loop {
     let mut io = PumpIo::take(inner);
     if io.write.is_none() {
-      match mine.take() {
-        Some(bytes) => {
+      match encode.take() {
+        Some(f) => {
+          let bytes = f()?;
           io.write = Some(PendingWrite {
             bytes,
             cursor: 0,

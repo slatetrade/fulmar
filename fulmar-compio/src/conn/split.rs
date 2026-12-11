@@ -31,6 +31,7 @@ pub struct ReadHalf<Ro, S> {
 pub struct WriteHalf<Ro, S> {
   pub(crate) inner: Rc<RefCell<Inner<Ro, S>>>,
   pub(crate) doorbell: Rc<Doorbell>,
+  pub(crate) last_queued: Option<Rc<Cell<FrameState>>>,
 }
 
 pub(crate) fn pair<Ro, S>(
@@ -42,7 +43,11 @@ pub(crate) fn pair<Ro, S>(
       inner: inner.clone(),
       doorbell: doorbell.clone(),
     },
-    WriteHalf { inner, doorbell },
+    WriteHalf {
+      inner,
+      doorbell,
+      last_queued: None,
+    },
   )
 }
 
@@ -214,28 +219,36 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
 
   /// Sends a whole text message (pumped by the read half).
   pub async fn send_text(&mut self, text: &str) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, text.len(), |conn, out| {
-      conn.encode_text(text, out)
-    })?;
-    self.enqueue(frame).await
+    let inner = self.inner.clone();
+    self
+      .send_encoded(|| encode_with(&inner, text.len(), |conn, out| conn.encode_text(text, out)))
+      .await
   }
 
   /// Sends a whole binary message (pumped by the read half).
   pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, data.len(), |conn, out| {
-      conn.encode_binary(data, out)
-    })?;
-    self.enqueue(frame).await
+    let inner = self.inner.clone();
+    self
+      .send_encoded(|| {
+        encode_with(&inner, data.len(), |conn, out| {
+          conn.encode_binary(data, out)
+        })
+      })
+      .await
   }
 
   /// Sends a Ping (pumped by [`ReadHalf::next`], which consumes the peer's
   /// Pong and updates [`last_pong`](Self::last_pong) and
   /// [`last_received`](Self::last_received)).
   pub async fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, payload.len(), |conn, out| {
-      conn.encode_ping(payload, out)
-    })?;
-    self.enqueue(frame).await
+    let inner = self.inner.clone();
+    self
+      .send_encoded(|| {
+        encode_with(&inner, payload.len(), |conn, out| {
+          conn.encode_ping(payload, out)
+        })
+      })
+      .await
   }
 
   /// Sends a whole text message compressed with permessage-deflate (pumped by
@@ -252,10 +265,14 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub async fn send_text_compressed(&mut self, text: &str) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, text.len() * 2, |conn, out| {
-      conn.encode_text_compressed(text, out)
-    })?;
-    self.enqueue(frame).await
+    let inner = self.inner.clone();
+    self
+      .send_encoded(|| {
+        encode_with(&inner, text.len().saturating_mul(2), |conn, out| {
+          conn.encode_text_compressed(text, out)
+        })
+      })
+      .await
   }
 
   /// Sends a whole binary message compressed with permessage-deflate (pumped by
@@ -268,10 +285,14 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub async fn send_binary_compressed(&mut self, data: &[u8]) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, data.len() * 2, |conn, out| {
-      conn.encode_binary_compressed(data, out)
-    })?;
-    self.enqueue(frame).await
+    let inner = self.inner.clone();
+    self
+      .send_encoded(|| {
+        encode_with(&inner, data.len().saturating_mul(2), |conn, out| {
+          conn.encode_binary_compressed(data, out)
+        })
+      })
+      .await
   }
 
   /// Starts the close handshake and resolves once the Close frame is on
@@ -293,6 +314,51 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
     // transmits into one write, so its `Written` transition means the write
     // that also carried the Close frame reached the wire.
     self.enqueue(Vec::new()).await
+  }
+
+  async fn send_encoded(
+    &mut self,
+    encode: impl FnOnce() -> Result<Vec<u8>, Error>,
+  ) -> Result<(), Error> {
+    // Hold at most one of this half's frames in `outbound`: wait until any
+    // frame an earlier cancelled send left queued has been settled by the pump
+    // before encoding the next one.
+    if let Some(prev) = &self.last_queued {
+      while prev.get() == FrameState::Queued {
+        let listener = self.doorbell.listen();
+        if prev.get() != FrameState::Queued {
+          break;
+        }
+        listener.await;
+      }
+      self.last_queued = None;
+    }
+
+    // Encode and enqueue in one synchronous step (no `.await` between them).
+    let state = {
+      {
+        let inner = self.inner.borrow();
+        if let Some(kind) = inner.poisoned {
+          return Err(Error::Io(kind.into()));
+        }
+        if !inner.read_half_alive {
+          return Err(Error::ReadHalfGone);
+        }
+        if inner.closed.is_some() {
+          return Err(Error::Closed);
+        }
+      }
+      let frame = encode()?;
+      let state = Rc::new(Cell::new(FrameState::Queued));
+      self.inner.borrow_mut().outbound.push_back(OutboundFrame {
+        bytes: frame,
+        state: state.clone(),
+      });
+      self.last_queued = Some(state.clone());
+      state
+    };
+    self.doorbell.notify(usize::MAX);
+    self.wait_settled(state).await
   }
 
   async fn enqueue(&self, frame: Vec<u8>) -> Result<(), Error> {
@@ -319,6 +385,10 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
       });
     }
     self.doorbell.notify(usize::MAX);
+    self.wait_settled(state).await
+  }
+
+  async fn wait_settled(&self, state: Rc<Cell<FrameState>>) -> Result<(), Error> {
     loop {
       match state.get() {
         FrameState::Queued => {}
@@ -336,5 +406,37 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
       }
       listener.await;
     }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn queued_frames(&self) -> usize {
+    self
+      .inner
+      .borrow()
+      .outbound
+      .iter()
+      .filter(|f| {
+        self
+          .last_queued
+          .as_ref()
+          .is_some_and(|mine| Rc::ptr_eq(&f.state, mine))
+      })
+      .count()
+  }
+
+  #[cfg(test)]
+  pub(crate) fn outbound_len(&self) -> usize {
+    self.inner.borrow().outbound.len()
+  }
+
+  #[cfg(all(test, feature = "deflate"))]
+  pub(crate) fn outbound_capacity(&self) -> usize {
+    self
+      .inner
+      .borrow()
+      .outbound
+      .iter()
+      .map(|f| f.bytes.capacity())
+      .sum()
   }
 }

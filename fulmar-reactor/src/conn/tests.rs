@@ -1099,3 +1099,90 @@ async fn solicited_ping_advances_last_pong() {
   .await
   .unwrap();
 }
+
+#[test]
+fn poll_next_budgets_always_ready_ping_reads_and_wakes_once() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct EndlessPings {
+    reads: usize,
+  }
+
+  impl futures_util::AsyncRead for EndlessPings {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      assert!(buf.len() >= 2);
+      buf[0] = 0x89;
+      buf[1] = 0x00;
+      self.reads += 1;
+      Poll::Ready(Ok(2))
+    }
+  }
+
+  impl futures_util::AsyncWrite for EndlessPings {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      _buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      // Hold queued Pong replies unflushed (32 * 6 B << WRITE_BUF_SOFT_CAP) so
+      // `poll_flush` never fires `wake_both`, isolating the budget self-wake.
+      Poll::Pending
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Pending
+    }
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  let mut inner = WebSocket::<TokioRuntime, ClientRole, EndlessPings>::client(
+    EndlessPings { reads: 0 },
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  )
+  .inner;
+
+  let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let rw = Waker::from(reader.clone());
+  assert!(matches!(
+    inner.poll_next(&mut Context::from_waker(&rw)),
+    Poll::Pending
+  ));
+  assert_eq!(inner.stream.reads, READ_BUDGET);
+  assert_eq!(reader.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn liveness_accessors_read_without_locking_connection_mutex() {
+  use futures_util::AsyncWriteExt as _;
+
+  let (client_pipe, mut raw_server) = duplex();
+  let mut ws = client_over(client_pipe);
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  raw_server.write_all(&[0x8A, 0x00]).await.unwrap();
+  raw_server.flush().await.unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+
+  let expected_rx = ws.last_received();
+  let expected_pong = ws.last_pong();
+  assert_eq!(expected_pong, Some(expected_rx));
+
+  let (read_half, write_half) = ws.split();
+  let _held = read_half.inner.lock().unwrap();
+  let (sampled_rx, sampled_pong) = std::thread::scope(|s| {
+    s.spawn(move || (write_half.last_received(), write_half.last_pong()))
+      .join()
+      .unwrap()
+  });
+  assert_eq!(sampled_rx, expected_rx);
+  assert_eq!(sampled_pong, expected_pong);
+  assert_eq!(read_half.last_received(), expected_rx);
+  assert_eq!(read_half.last_pong(), expected_pong);
+  drop(raw_server);
+}

@@ -20,18 +20,20 @@ use websocket_proto::{
   message::Message,
 };
 
-use super::Inner;
+use super::{Inner, Liveness};
 use crate::{error::Error, runtime::Duplex};
 
 /// The read half: receives decoded messages and keeps the protocol moving
 /// (pong echoes, the close handshake) while it is polled.
 pub struct ReadHalf<R, Ro, S> {
-  inner: Arc<Mutex<Inner<R, Ro, S>>>,
+  pub(crate) inner: Arc<Mutex<Inner<R, Ro, S>>>,
+  liveness: Arc<Liveness>,
 }
 
 /// The write half: sends messages independently of the read half.
 pub struct WriteHalf<R, Ro, S> {
   inner: Arc<Mutex<Inner<R, Ro, S>>>,
+  liveness: Arc<Liveness>,
 }
 
 impl<R, Ro, S> std::fmt::Debug for ReadHalf<R, Ro, S> {
@@ -46,12 +48,14 @@ impl<R, Ro, S> std::fmt::Debug for WriteHalf<R, Ro, S> {
 }
 
 pub(crate) fn pair<R, Ro, S>(inner: Inner<R, Ro, S>) -> (ReadHalf<R, Ro, S>, WriteHalf<R, Ro, S>) {
+  let liveness = inner.liveness.clone();
   let inner = Arc::new(Mutex::new(inner));
   (
     ReadHalf {
       inner: inner.clone(),
+      liveness: liveness.clone(),
     },
-    WriteHalf { inner },
+    WriteHalf { inner, liveness },
   )
 }
 
@@ -80,7 +84,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> ReadHalf<R, Ro, S> {
   ///   is dropped, because [`WriteHalf`] continues writing without polling
   ///   reads.
   pub fn last_received(&self) -> std::time::Instant {
-    self.inner.lock().unwrap().last_received
+    self.liveness.last_received()
   }
 
   /// When a Pong frame was last decoded, or `None` before the first Pong.
@@ -99,7 +103,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> ReadHalf<R, Ro, S> {
   ///   is dropped, because [`WriteHalf`] continues writing without polling
   ///   reads.
   pub fn last_pong(&self) -> Option<std::time::Instant> {
-    self.inner.lock().unwrap().last_pong
+    self.liveness.last_pong()
   }
 }
 
@@ -119,7 +123,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
   /// - **Freezes** once the connection closes, and also once [`ReadHalf`] is
   ///   dropped, even though this [`WriteHalf`] can go on writing.
   pub fn last_received(&self) -> std::time::Instant {
-    self.inner.lock().unwrap().last_received
+    self.liveness.last_received()
   }
 
   /// When a Pong frame was last decoded, or `None` before the first Pong.
@@ -139,7 +143,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
   /// - **Freezes** once the connection closes, and also once [`ReadHalf`] is
   ///   dropped, even though this [`WriteHalf`] can go on writing.
   pub fn last_pong(&self) -> Option<std::time::Instant> {
-    self.inner.lock().unwrap().last_pong
+    self.liveness.last_pong()
   }
 
   /// Backpressure gate: ready once the staged buffer is below the soft cap. Awaited
