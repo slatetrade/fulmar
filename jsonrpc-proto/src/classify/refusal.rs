@@ -40,7 +40,7 @@ impl fmt::Display for Member {
   }
 }
 
-/// Why [`classify`](crate::classify) or an element inside a batch refused an
+/// Why [`classify`](crate::classify()) or an element inside a batch refused an
 /// input.
 ///
 /// Neither `Display` nor `Debug` prints any peer bytes.

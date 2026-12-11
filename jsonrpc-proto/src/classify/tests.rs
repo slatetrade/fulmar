@@ -923,7 +923,7 @@ fn walker_owned_grammar() {
 fn serde_json_stream_contract() {
   for (input, expected_len) in [("1,", 1), ("1}", 1), ("1]", 1), ("null,", 4)] {
     let mut stream = serde_json::Deserializer::from_str(input).into_iter::<IgnoredAny>();
-    assert!(matches!(stream.next(), Some(Ok(()))), "input={input}");
+    assert!(matches!(stream.next(), Some(Ok(IgnoredAny))), "input={input}");
     assert_eq!(stream.byte_offset(), expected_len, "input={input}");
   }
 

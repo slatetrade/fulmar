@@ -335,7 +335,7 @@ fn skip_value(s: &str, pos: usize) -> Result<usize, Refusal> {
   }
 }
 
-fn slice_span<'a>(s: &'a str, start: usize, end: usize) -> Result<&'a str, Refusal> {
+fn slice_span(s: &str, start: usize, end: usize) -> Result<&str, Refusal> {
   s.get(start..end).ok_or_else(|| not_json_at(s, start))
 }
 
