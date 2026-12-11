@@ -235,12 +235,18 @@ jobs:
       - run: cargo hack test -p fulmar-h1 --each-feature
       - run: cargo hack test -p fulmar-h2 --each-feature
       - run: cargo hack test -p fulmar-h3 --each-feature
-      # Powerset (8 combos over tls/deflate/tracing): feature-interaction
-      # bugs (tls+deflate) escape an each-feature pass.
-      - run: cargo hack test -p fulmar-compio --feature-powerset
+      # Powerset over the provider features tls-ring/tls-aws-lc-rs and
+      # deflate/tracing: feature-interaction bugs (tls+deflate, both providers
+      # at once) escape an each-feature pass. Two aliases are excluded, since a
+      # set holding either compiles the same crate as a set the powerset already
+      # runs: `tls` only turns on `tls-aws-lc-rs` and no `cfg` reads it, and
+      # `default` turns on nothing here.
+      - run: cargo hack test -p fulmar-compio --feature-powerset --exclude-features tls,default
       # fulmar-reactor: build-only powerset (the runtime axis tokio/smol plus
-      # tls/deflate/tracing) — the socket tests run --all-features in `test`.
-      - run: cargo hack build -p fulmar-reactor --feature-powerset --no-dev-deps
+      # tls-ring/tls-aws-lc-rs/deflate/tracing) — the socket tests run
+      # --all-features in `test`. `tls` is excluded as above, and `default`
+      # because it only turns on `tokio`, which the powerset already has.
+      - run: cargo hack build -p fulmar-reactor --feature-powerset --no-dev-deps --exclude-features tls,default
       # fulmar umbrella: each-feature covers every re-export feature on its own
       # without exploding the full powerset; `--all-features` runs in `test`.
       - run: cargo hack test -p fulmar --each-feature

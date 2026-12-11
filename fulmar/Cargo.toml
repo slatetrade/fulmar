@@ -76,8 +76,12 @@ smol = ["reactor", "fulmar-reactor/smol"]
 compio = ["dep:fulmar-compio", "websocket", "trace", "std"]
 
 # Cross-cutting capabilities forwarded weakly to whichever cores and drivers
-# are enabled.
+# are enabled. The TLS features name the drivers' rustls crypto provider:
+# `tls` is the aws-lc-rs alias, and with both providers on and no process
+# default installed, the drivers' default connector uses aws-lc-rs.
 tls = ["fulmar-reactor?/tls", "fulmar-compio?/tls"]
+tls-ring = ["fulmar-reactor?/tls-ring", "fulmar-compio?/tls-ring"]
+tls-aws-lc-rs = ["fulmar-reactor?/tls-aws-lc-rs", "fulmar-compio?/tls-aws-lc-rs"]
 deflate = [
   "websocket-proto?/deflate",
   "fulmar-reactor?/deflate",

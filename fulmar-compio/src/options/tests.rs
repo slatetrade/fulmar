@@ -16,7 +16,7 @@ const INPUT: &[u8] = b"Sec-WebSocket-Protocol: OFFER-MARKER\r\n\
   Authorization: Bearer AUTH-MARKER\r\n\
   X-NAME-MARKER: s=COOKIE-MARKER\r\n";
 
-/// What the `deflate` and `tls` features add to the end of a client's `Debug`.
+/// What the `deflate` and TLS features add to the end of a client's `Debug`.
 fn client_tail(deflate: bool, tls: bool) -> String {
   #[allow(unused_mut)]
   let mut tail = String::new();
@@ -24,9 +24,9 @@ fn client_tail(deflate: bool, tls: bool) -> String {
   tail.push_str(&format!(", deflate_offered: {deflate}"));
   #[cfg(not(feature = "deflate"))]
   let _ = deflate;
-  #[cfg(feature = "tls")]
+  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
   tail.push_str(&format!(", tls: {tls}"));
-  #[cfg(not(feature = "tls"))]
+  #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
   let _ = tls;
   tail
 }
@@ -121,9 +121,25 @@ fn the_deflate_flags_read_as_flags() {
   );
 }
 
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
 #[test]
 fn a_tls_connector_reads_as_a_flag() {
-  let options = ClientOptions::new().with_tls_connector(crate::default_tls_connector());
+  let connector = crate::tls::default_tls_connector().expect("the default configuration builds");
+  let options = ClientOptions::new().with_tls_connector(connector);
   assert!(format!("{options:?}").contains("tls: true"), "{options:?}");
+}
+
+// `TCP_NODELAY` is on unless the caller turns it off, through `new` and
+// `Default` alike, and `with_nodelay` keeps whichever choice came last.
+#[test]
+fn nodelay_is_on_by_default_and_with_nodelay_keeps_the_choice() {
+  assert!(ClientOptions::new().nodelay());
+  assert!(ClientOptions::default().nodelay());
+  assert!(!ClientOptions::new().with_nodelay(false).nodelay());
+  assert!(
+    ClientOptions::new()
+      .with_nodelay(false)
+      .with_nodelay(true)
+      .nodelay()
+  );
 }

@@ -4437,3 +4437,35 @@ async fn a_cancelled_read_gives_back_the_window_it_armed() {
     .expect("and not a protocol error over zeros nobody sent");
   assert_eq!(m, Message::Text("after cancel".into()));
 }
+
+// `connect` sets `TCP_NODELAY` on the socket it dials, both ways: on by
+// default, off when the options say so. A fresh socket starts with it off, so
+// the default case is the one a missing `set_nodelay` call fails.
+#[compio::test]
+async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
+  for (options, expected) in [
+    (crate::options::ClientOptions::new(), true),
+    (
+      crate::options::ClientOptions::new().with_nodelay(false),
+      false,
+    ),
+  ] {
+    let listener = compio_net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let server = compio_runtime::spawn(async move {
+      let (tcp, _peer) = listener.accept().await.unwrap();
+      crate::accept(tcp, crate::options::AcceptOptions::new())
+        .await
+        .unwrap()
+    });
+    let (client, _response) = crate::connect(&url, options).await.unwrap();
+    let nodelay = match client.inner.borrow().stream.as_ref() {
+      Some(crate::MaybeTls::Plain(stream)) => stream.get_ref().0.nodelay().unwrap(),
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+      Some(crate::MaybeTls::Tls(_)) => unreachable!("a ws:// URL dials plain TCP"),
+      None => unreachable!("the stream is home between calls"),
+    };
+    assert_eq!(nodelay, expected, "TCP_NODELAY on the dialed socket");
+    drop(server.await.unwrap());
+  }
+}

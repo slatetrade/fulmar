@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
 mod conn;
 #[cfg(test)]
@@ -12,7 +13,7 @@ mod handshake;
 mod maybe_tls;
 mod options;
 mod runtime;
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
 mod tls;
 mod url;
 
@@ -30,17 +31,40 @@ use websocket_proto::handshake::h1::ServerHandshake;
 pub use websocket_proto::{Negotiated, connection::Closed, frame::CloseCode, message::Message};
 
 /// Connects to a `ws://` or `wss://` URL and completes the opening
-/// handshake, dialing and timing over the runtime `N`.
+/// handshake, dialing and timing over the runtime `N`. Prefer the
+/// runtime-specific `tokio::connect` / `smol::connect` wrappers.
 ///
-/// `wss://` needs the `tls` feature. The default trust anchors are the
-/// webpki (Mozilla) roots — the platform certificate store is **not**
-/// consulted, so corporate or custom CAs need a caller-built connector via
-/// `ClientOptions::with_tls_connector`. Prefer the runtime-specific
-/// `tokio::connect` / `smol::connect` wrappers.
+/// The dialed socket gets `TCP_NODELAY` as [`ClientOptions::with_nodelay`]
+/// says: on by default.
 ///
-/// All three are named in plain code rather than linked: each exists only under
-/// its own feature (`tls`, `tokio`, `smol`), and an intra-doc link to a gated
-/// item is a rustdoc error in every build without it.
+/// `wss://` needs a TLS feature, and the feature names rustls's crypto
+/// provider: `tls-aws-lc-rs`, `tls` (an alias of `tls-aws-lc-rs`), or
+/// `tls-ring` for builds that cannot compile aws-lc.
+/// The default trust anchors are the webpki (Mozilla) roots — the platform
+/// certificate store is **not** consulted, so corporate or custom CAs need a
+/// caller-built connector via `ClientOptions::with_tls_connector`.
+///
+/// Without a caller-built connector, the crypto provider is the first of:
+///
+/// 1. the process default, when the application installed one with rustls's
+///    `CryptoProvider::install_default` (a FIPS provider, say); this crate
+///    never installs one itself;
+/// 2. aws-lc-rs, when `tls-aws-lc-rs` is on, so both provider features
+///    together choose aws-lc-rs;
+/// 3. ring.
+///
+/// That default configuration is built by the first `wss://` connection that
+/// uses it and shared by every later one in the process, so TLS 1.3 sessions
+/// resume across reconnects. The cache belongs to this crate: a process that
+/// uses both `fulmar-reactor` and `fulmar-compio` holds two configs and two
+/// TLS session stores. It follows that a process default installed after
+/// that first connection is not picked up, and that a caller wanting isolated
+/// sessions or another provider passes its own connector.
+///
+/// `ClientOptions::with_tls_connector`, `tokio::connect` and `smol::connect`
+/// are named in plain code rather than linked: each exists only under its own
+/// features, and an intra-doc link to a gated item is a rustdoc error in every
+/// build without it.
 pub async fn connect<N: Net>(
   url: &str,
   options: ClientOptions,
@@ -52,25 +76,33 @@ pub async fn connect<N: Net>(
   ConnectError,
 > {
   let parsed = url::WsUrl::parse(url)?;
-  #[cfg(not(feature = "tls"))]
+  #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
   if parsed.tls {
     return Err(ConnectError::UnsupportedScheme);
   }
   fulmar_trace::debug!(url, "connecting");
   let tcp = N::TcpStream::connect((parsed.host_for_dial(), parsed.port)).await?;
+  // Best effort: a socket that keeps Nagle's algorithm is slower, not broken.
+  if let Err(error) = tcp.set_nodelay(options.nodelay) {
+    fulmar_trace::warn!(
+      error = %error,
+      nodelay = options.nodelay,
+      "could not set TCP_NODELAY; the socket keeps the system default"
+    );
+  }
   let stream = if parsed.tls {
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
     {
-      let connector = options
-        .tls
-        .clone()
-        .unwrap_or_else(tls::default_tls_connector);
+      let connector = match options.tls.clone() {
+        Some(connector) => connector,
+        None => tls::default_tls_connector()?,
+      };
       let domain = rustls::pki_types::ServerName::try_from(parsed.host_for_dial().to_string())
         .map_err(|_| ConnectError::InvalidUrl("invalid TLS server name"))?;
       MaybeTls::Tls(Box::new(connector.connect(domain, tcp).await?))
     }
-    #[cfg(not(feature = "tls"))]
-    unreachable!("wss:// is rejected above without the tls feature")
+    #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+    unreachable!("wss:// is rejected above without a TLS feature")
   } else {
     MaybeTls::Plain(tcp)
   };
@@ -79,6 +111,10 @@ pub async fn connect<N: Net>(
 
 /// Completes the client handshake over a caller-provided stream (custom
 /// dialers, proxies, pre-wrapped TLS); `R` supplies the timers.
+///
+/// The stream is used as given: its socket options, `TCP_NODELAY` among them,
+/// are the caller's to set. [`ClientOptions::with_nodelay`] applies only to
+/// the socket [`connect`] dials.
 pub async fn client<R: RuntimeLite, S: Duplex>(
   stream: S,
   host: &str,

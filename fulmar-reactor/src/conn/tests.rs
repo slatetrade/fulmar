@@ -974,3 +974,34 @@ async fn symmetric_large_sends_do_not_deadlock() {
   .await
   .expect("symmetric large sends must not deadlock");
 }
+
+// `connect` sets `TCP_NODELAY` on the socket it dials, both ways: on by
+// default, off when the options say so. A fresh socket starts with it off, so
+// the default case is the one a missing `set_nodelay` call fails.
+#[tokio::test]
+async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
+  use agnostic_net::{Net, TcpListener as _, TcpStream as _};
+  type N = agnostic_net::tokio::Net;
+
+  for (options, expected) in [
+    (ClientOptions::new(), true),
+    (ClientOptions::new().with_nodelay(false), false),
+  ] {
+    let listener = <N as Net>::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let server = async {
+      let (tcp, _peer) = listener.accept().await.unwrap();
+      crate::accept::<TokioRuntime, _>(tcp, AcceptOptions::new())
+        .await
+        .unwrap()
+    };
+    let (client, _server) = futures_util::join!(crate::connect::<N>(&url, options), server);
+    let (client, _response) = client.unwrap();
+    let nodelay = match &client.inner.stream {
+      crate::MaybeTls::Plain(tcp) => tcp.nodelay().unwrap(),
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+      crate::MaybeTls::Tls(_) => unreachable!("a ws:// URL dials plain TCP"),
+    };
+    assert_eq!(nodelay, expected, "TCP_NODELAY on the dialed socket");
+  }
+}

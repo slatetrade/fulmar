@@ -14,7 +14,25 @@ categories = ["network-programming", "asynchronous", "web-programming::websocket
 default = ["tokio"]
 tokio = ["agnostic-net/tokio", "agnostic-lite/tokio"]
 smol = ["agnostic-net/smol", "agnostic-lite/smol"]
-tls = ["dep:futures-rustls", "dep:rustls", "dep:webpki-roots"]
+# `wss://`. Each TLS feature names rustls's crypto provider: `tls` is the
+# aws-lc-rs alias, and `tls-ring` serves builds that cannot compile aws-lc. With
+# both providers on and no process default installed, the default connector
+# uses aws-lc-rs.
+tls = ["tls-aws-lc-rs"]
+tls-ring = [
+  "dep:futures-rustls",
+  "dep:rustls",
+  "dep:webpki-roots",
+  "rustls/ring",
+  "futures-rustls/ring",
+]
+tls-aws-lc-rs = [
+  "dep:futures-rustls",
+  "dep:rustls",
+  "dep:webpki-roots",
+  "rustls/aws_lc_rs",
+  "futures-rustls/aws-lc-rs",
+]
 deflate = ["websocket-proto/deflate"]
 tracing = ["fulmar-trace/tracing"]
 
@@ -26,7 +44,7 @@ agnostic-lite = { workspace = true, features = ["std", "time"] }
 futures-channel = { version = "0.3", default-features = false, features = ["std", "sink"] }
 futures-util = { workspace = true, features = ["std", "async-await", "async-await-macro", "io", "sink"] }
 futures-rustls = { workspace = true, optional = true }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "tls12"] }
 webpki-roots = { version = "1", optional = true }
 rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 thiserror = { workspace = true, features = ["std"] }

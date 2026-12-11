@@ -12,15 +12,15 @@ use compio_net::TcpStream;
 
 use crate::IntoDuplex;
 
-/// Plain TCP (`ws://`) or TLS over TCP (`wss://`, feature `tls`), already
-/// in the driver's poll-based form (see [`IntoDuplex`]).
+/// Plain TCP (`ws://`) or TLS over TCP (`wss://`, under a TLS feature),
+/// already in the driver's poll-based form (see [`IntoDuplex`]).
 #[derive(Debug)]
 pub enum MaybeTls {
   /// `ws://`.
   Plain(Pin<Box<AsyncStream<TcpStream>>>),
   /// `wss://`. Boxed: the TLS state dwarfs the plain variant.
-  #[cfg(feature = "tls")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
+  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
   Tls(Box<compio_tls::TlsStream<TcpStream>>),
 }
 
@@ -46,7 +46,7 @@ impl futures_util::AsyncRead for MaybeTls {
   ) -> Poll<io::Result<usize>> {
     match self.get_mut() {
       Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-      #[cfg(feature = "tls")]
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
       Self::Tls(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
     }
   }
@@ -56,7 +56,7 @@ impl futures_util::AsyncWrite for MaybeTls {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
     match self.get_mut() {
       Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-      #[cfg(feature = "tls")]
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
       Self::Tls(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
     }
   }
@@ -64,7 +64,7 @@ impl futures_util::AsyncWrite for MaybeTls {
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     match self.get_mut() {
       Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
-      #[cfg(feature = "tls")]
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
       Self::Tls(stream) => Pin::new(&mut **stream).poll_flush(cx),
     }
   }
@@ -72,7 +72,7 @@ impl futures_util::AsyncWrite for MaybeTls {
   fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     match self.get_mut() {
       Self::Plain(stream) => Pin::new(stream).poll_close(cx),
-      #[cfg(feature = "tls")]
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
       Self::Tls(stream) => Pin::new(&mut **stream).poll_close(cx),
     }
   }

@@ -8,8 +8,7 @@
 //!   `#![deny(unsafe_code)]`, unconditionally or as
 //!   `#![cfg_attr(not(test), …)]`. Those are the only two forms read as
 //!   holding the lint: any other `cfg_attr` condition leaves some build that is
-//!   not a test build without it. [`ROOTS_PENDING`] names the two crates that
-//!   predate the rule.
+//!   not a test build without it.
 //! - **`unsafe_code` is lowered only on an allowlisted module.** An attribute
 //!   that lowers it (`allow`, `expect` or `warn`, bare or inside a `cfg_attr`)
 //!   sits on a `mod` item, or at the top of a module's own file, whose module
@@ -100,27 +99,6 @@ const NOT_TEST: &str = "not(test)";
 
 /// The target kinds `cargo metadata` gives a library.
 const LIB_KINDS: [&str; 6] = ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
-
-/// Library crates whose roots carry no `unsafe_code` attribute yet, each with
-/// what would hold it.
-///
-/// The rule holds every library crate root to `forbid` or `deny`, and these two
-/// predate it: neither root has ever carried the attribute. Adding it is a
-/// change to a library crate, which the PR that brought this check in was not
-/// to make, so they are named here and printed on every run instead of passing
-/// unremarked. The list only shrinks: a crate on it whose root has gained the
-/// attribute fails the check until its entry is deleted.
-const ROOTS_PENDING: [(&str, &str); 2] = [
-  (
-    "fulmar-compio",
-    "test-only `unsafe` in `src/duplex.rs` and in `src/lib.rs`'s `counting_alloc`; \
-     `#![cfg_attr(not(test), forbid(unsafe_code))]` would hold it",
-  ),
-  (
-    "fulmar-reactor",
-    "no `unsafe` anywhere; `#![forbid(unsafe_code)]` would hold it",
-  ),
-];
 
 /// Why an attribute that lowers `unsafe_code` on something other than a
 /// module is refused.
@@ -261,7 +239,6 @@ fn check(
   let mut used = vec![false; entries.len()];
   let mut forbid = 0usize;
   let mut deny = 0usize;
-  let mut pending: Vec<String> = Vec::new();
   let mut reached = 0usize;
   let mut unreached = 0usize;
   let mut lowered = 0usize;
@@ -276,19 +253,10 @@ fn check(
       ));
     }
 
-    let exempt = ROOTS_PENDING.iter().find(|(name, _)| *name == package.name);
-    match (held(&walked.root, UNSAFE_CODE), exempt) {
-      (Some(_), Some(_)) => report.fail(format!(
-        "{}: the root of `{}` holds `unsafe_code` now, and the crate is still in \
-         `ROOTS_PENDING`.\n  Delete its entry in xtask/src/unsafe_check.rs: that list only \
-         shrinks.",
-        shown(workspace, lib),
-        package.name
-      )),
-      (Some(Level::Forbid), None) => forbid += 1,
-      (Some(_), None) => deny += 1,
-      (None, Some((name, why))) => pending.push(format!("{name} ({why})")),
-      (None, None) => report.fail(format!(
+    match held(&walked.root, UNSAFE_CODE) {
+      Some(Level::Forbid) => forbid += 1,
+      Some(_) => deny += 1,
+      None => report.fail(format!(
         "{}: the root of `{}` carries neither `#![forbid(unsafe_code)]` nor \
          `#![deny(unsafe_code)]`.\n  Every library crate root holds one, unconditionally or as \
          `#![cfg_attr(not(test), …)]`; no other condition counts, because it leaves some build \
@@ -393,17 +361,8 @@ fn check(
   }
 
   report.checked(format!(
-    "crate roots: {} library crate(s), {forbid} at forbid and {deny} at deny{}",
-    libraries.len(),
-    if pending.is_empty() {
-      String::new()
-    } else {
-      format!(
-        "; {} carry neither yet and are named in ROOTS_PENDING: {}",
-        pending.len(),
-        pending.join("; ")
-      )
-    }
+    "crate roots: {} library crate(s), {forbid} at forbid and {deny} at deny",
+    libraries.len()
   ));
   report.checked(format!(
     "allowlist: {reached} file(s) walked from the crate roots and {unreached} more under their \

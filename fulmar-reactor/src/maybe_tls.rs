@@ -8,7 +8,7 @@ use std::{
   task::{Context, Poll},
 };
 
-/// Plain TCP (`ws://`) or TLS over TCP (`wss://`, feature `tls`).
+/// Plain TCP (`ws://`) or TLS over TCP (`wss://`, under a TLS feature).
 ///
 /// `Debug` prints the variant alone and asks nothing of `S`. It prints neither
 /// the stream nor the TLS session over it: a stream the caller supplies prints
@@ -17,8 +17,8 @@ pub enum MaybeTls<S> {
   /// `ws://`.
   Plain(S),
   /// `wss://`. Boxed: the TLS state dwarfs the plain variant.
-  #[cfg(feature = "tls")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
+  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
   Tls(Box<futures_rustls::client::TlsStream<S>>),
 }
 
@@ -27,7 +27,7 @@ impl<S> core::fmt::Debug for MaybeTls<S> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     match self {
       Self::Plain(_) => f.debug_struct("Plain").finish_non_exhaustive(),
-      #[cfg(feature = "tls")]
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
       Self::Tls(_) => f.debug_struct("Tls").finish_non_exhaustive(),
     }
   }
@@ -43,7 +43,7 @@ impl<S: futures_util::AsyncRead + futures_util::AsyncWrite + Unpin> futures_util
   ) -> Poll<io::Result<usize>> {
     match self.get_mut() {
       Self::Plain(s) => Pin::new(s).poll_read(cx, b),
-      #[cfg(feature = "tls")]
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
       Self::Tls(s) => Pin::new(&mut **s).poll_read(cx, b),
     }
   }
@@ -55,21 +55,21 @@ impl<S: futures_util::AsyncRead + futures_util::AsyncWrite + Unpin> futures_util
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
     match self.get_mut() {
       Self::Plain(s) => Pin::new(s).poll_write(cx, b),
-      #[cfg(feature = "tls")]
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
       Self::Tls(s) => Pin::new(&mut **s).poll_write(cx, b),
     }
   }
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     match self.get_mut() {
       Self::Plain(s) => Pin::new(s).poll_flush(cx),
-      #[cfg(feature = "tls")]
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
       Self::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
     }
   }
   fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     match self.get_mut() {
       Self::Plain(s) => Pin::new(s).poll_close(cx),
-      #[cfg(feature = "tls")]
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
       Self::Tls(s) => Pin::new(&mut **s).poll_close(cx),
     }
   }

@@ -90,7 +90,9 @@ flush) before closing.
 |---------|-------------|
 | `tokio` (default) | tokio runtime via [`agnostic-net`]. |
 | `smol` | smol runtime via [`agnostic-net`]. |
-| `tls` | `wss://` via [futures-rustls] (rustls + ring); webpki roots by default, overridable with a full `TlsConnector`. |
+| `tls` | `wss://` via [futures-rustls], an alias of `tls-aws-lc-rs`; webpki roots by default, overridable with a full `TlsConnector`. |
+| `tls-aws-lc-rs` | `wss://` over rustls with the aws-lc-rs crypto provider. |
+| `tls-ring` | `wss://` over rustls with the ring crypto provider. With both features on, aws-lc-rs is chosen; a process default installed with `CryptoProvider::install_default` wins over either. |
 | `deflate` | permessage-deflate: transparent inflate on receive, `send_*_compressed` on send. |
 | `tracing` | structured diagnostics via [`fulmar-trace`]. |
 

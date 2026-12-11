@@ -1,5 +1,37 @@
 # UNRELEASED
 
+## `fulmar-reactor` and `fulmar-compio` — an explicit rustls provider, one cached client config, and `TCP_NODELAY`
+
+With the `tls` feature, a `wss://` connection built its client config through rustls's ambient
+`ClientConfig::builder()`. That panics at run time when both rustls crypto providers are compiled
+in and the application has installed neither as the process default.
+
+### Changed
+
+- **`tls` now means aws-lc-rs.** It is an alias of the new `tls-aws-lc-rs` feature; `tls-ring`
+  selects ring. rustls deprecates ring's default provider, which has no post-quantum key exchange.
+- **The provider is chosen explicitly.** Each driver uses:
+  - a process default the application installed (`CryptoProvider::install_default`) first;
+  - otherwise aws-lc-rs, when `tls-aws-lc-rs` is on;
+  - otherwise ring.
+
+  Both features together choose aws-lc-rs, and no combination panics.
+- **One default client config per process.**
+  - Each driver builds it on the first `wss://` connection that needs it, then shares it, so
+    TLS 1.3 sessions resume across reconnects.
+  - Concurrent first connections build it once.
+  - A failed build is not cached.
+  - A process default installed after that first connection is not picked up.
+  - The cache belongs to each driver crate.
+  - Pass your own connector for isolated sessions or another provider.
+- **`TCP_NODELAY` is on by default** for connections the driver dials. It is set best effort, and a
+  failure is a warning, not an error. A transport you dial yourself is yours to configure.
+
+### Added
+
+- **Features** `tls-aws-lc-rs` and `tls-ring` on both drivers, forwarded by the `fulmar` umbrella.
+- **`ClientOptions::with_nodelay` and `ClientOptions::nodelay`** on both drivers.
+
 ## `formdata-proto` — `Part` and `Event` print no names or data
 
 `Debug` of a part and of an event printed the sender's field name, filename and

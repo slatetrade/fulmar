@@ -100,7 +100,9 @@ where the cancelled one stopped.
 
 | Feature | Description |
 |---------|-------------|
-| `tls` | `wss://` out of the box via [compio-tls] (rustls + ring); default trust roots are [webpki-roots], overridable with a full `TlsConnector`. |
+| `tls` | `wss://` out of the box via [compio-tls], an alias of `tls-aws-lc-rs`; default trust roots are [webpki-roots], overridable with a full `TlsConnector`. |
+| `tls-aws-lc-rs` | `wss://` over rustls with the aws-lc-rs crypto provider. |
+| `tls-ring` | `wss://` over rustls with the ring crypto provider. With both features on, aws-lc-rs is chosen; a process default installed with `CryptoProvider::install_default` wins over either. |
 | `deflate` | permessage-deflate passthrough: transparent inflate on receive, `send_*_compressed` on send. |
 | `tracing` | structured diagnostics via [`fulmar-trace`]. |
 

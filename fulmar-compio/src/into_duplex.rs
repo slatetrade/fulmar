@@ -29,7 +29,7 @@ impl<T: futures_util::AsyncRead + futures_util::AsyncWrite + Unpin + 'static> Du
 /// [`AsyncStream`](compio_io::compat::AsyncStream), whose internal
 /// buffers carry in-flight operations
 /// across cancelled futures), for `compio_tls::TlsStream` (already
-/// poll-based internally; `tls` feature), and for
+/// poll-based internally; under a TLS feature), and for
 /// [`MaybeTls`](crate::MaybeTls), the transport [`connect`](crate::connect)
 /// produces.
 ///
@@ -75,8 +75,8 @@ adapted_into_duplex! {
 #[cfg(test)]
 pub(crate) use adapted_into_duplex;
 
-#[cfg(feature = "tls")]
-#[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
 impl<S> IntoDuplex for compio_tls::TlsStream<S>
 where
   S: compio_io::util::Splittable + 'static,

@@ -10,17 +10,36 @@ use smol_str::SmolStr;
 /// set, the timers and the cap, and whether a deflate offer and a TLS connector
 /// are set. It prints no subprotocol name and no header, because the extra
 /// headers are the caller's `Authorization` and `Cookie`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ClientOptions {
   pub(crate) subprotocols: Vec<SmolStr>,
   pub(crate) extra_headers: Vec<(SmolStr, SmolStr)>,
   pub(crate) keepalive: Option<Duration>,
   pub(crate) close_timeout: Option<Duration>,
   pub(crate) max_message_size: Option<usize>,
+  pub(crate) nodelay: bool,
   #[cfg(feature = "deflate")]
   pub(crate) deflate: Option<websocket_proto::negotiation::DeflateOffer>,
-  #[cfg(feature = "tls")]
+  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
   pub(crate) tls: Option<compio_tls::TlsConnector>,
+}
+
+impl Default for ClientOptions {
+  /// Every knob at its default: `TCP_NODELAY` on, everything else unset.
+  fn default() -> Self {
+    Self {
+      subprotocols: Vec::new(),
+      extra_headers: Vec::new(),
+      keepalive: None,
+      close_timeout: None,
+      max_message_size: None,
+      nodelay: true,
+      #[cfg(feature = "deflate")]
+      deflate: None,
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+      tls: None,
+    }
+  }
 }
 
 impl core::fmt::Debug for ClientOptions {
@@ -37,7 +56,7 @@ impl core::fmt::Debug for ClientOptions {
       .field("max_message_size", &self.max_message_size);
     #[cfg(feature = "deflate")]
     debug.field("deflate_offered", &self.deflate.is_some());
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
     debug.field("tls", &self.tls.is_some());
     debug.finish_non_exhaustive()
   }
@@ -45,7 +64,7 @@ impl core::fmt::Debug for ClientOptions {
 
 impl ClientOptions {
   /// Options with every knob at its default (no subprotocols, no extras,
-  /// proto's default timers, 64 MiB message cap).
+  /// proto's default timers, 64 MiB message cap, `TCP_NODELAY` on).
   pub fn new() -> Self {
     Self::default()
   }
@@ -105,6 +124,31 @@ impl ClientOptions {
     self
   }
 
+  /// Whether [`connect`](crate::connect) sets `TCP_NODELAY` on the socket it
+  /// dials; on by default.
+  ///
+  /// On, each write goes to the wire as soon as it is made. Off keeps Nagle's
+  /// algorithm, which holds a small write back while an earlier segment is
+  /// unacknowledged; against a peer's delayed ACK that stalls a small frame
+  /// for tens to hundreds of milliseconds.
+  ///
+  /// Best effort: a socket that refuses the option is reported as a warning
+  /// (under the `tracing` feature) and the connection goes on, because a
+  /// slower socket is not a failed connection. A transport the caller dials
+  /// and hands to [`client`](crate::client) is the caller's to configure;
+  /// this option does not touch it.
+  #[must_use]
+  pub fn with_nodelay(mut self, nodelay: bool) -> Self {
+    self.nodelay = nodelay;
+    self
+  }
+
+  /// Whether [`connect`](crate::connect) sets `TCP_NODELAY` on the socket it
+  /// dials; `true` unless [`with_nodelay`](Self::with_nodelay) turned it off.
+  pub fn nodelay(&self) -> bool {
+    self.nodelay
+  }
+
   /// Offer permessage-deflate.
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
@@ -114,9 +158,15 @@ impl ClientOptions {
     self
   }
 
-  /// TLS connector for `wss://` (replaces the webpki-roots default).
-  #[cfg(feature = "tls")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
+  /// TLS connector for `wss://`, in place of the default.
+  ///
+  /// The default trusts the webpki (Mozilla) roots over the crypto provider
+  /// [`connect`](crate::connect) describes, and is one configuration shared by
+  /// every default connection in the process. A connector of the caller's own
+  /// is how to trust other roots, use another provider, or keep this
+  /// connection's TLS sessions apart from the others.
+  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
   #[must_use]
   pub fn with_tls_connector(mut self, connector: compio_tls::TlsConnector) -> Self {
     self.tls = Some(connector);

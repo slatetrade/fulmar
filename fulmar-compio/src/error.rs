@@ -11,8 +11,8 @@ use websocket_proto::{
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConnectError {
-  /// The URL was not `ws://` or `wss://` (or was `wss://` without the
-  /// `tls` feature compiled in).
+  /// The URL was not `ws://` or `wss://` (or was `wss://` with no TLS
+  /// feature — `tls`, `tls-ring` or `tls-aws-lc-rs` — compiled in).
   #[error("unsupported url scheme (expected ws:// or wss://)")]
   UnsupportedScheme,
 
@@ -20,7 +20,11 @@ pub enum ConnectError {
   #[error("invalid url: {0}")]
   InvalidUrl(&'static str),
 
-  /// Transport-level failure (TCP connect, read, write, TLS).
+  /// Transport-level failure (TCP connect, read, write, TLS). TLS covers the
+  /// handshake and, for a connection without a caller-built connector, a
+  /// default configuration the crypto provider could not build, which arrives
+  /// as an error of kind [`Other`](std::io::ErrorKind::Other) wrapping the
+  /// rustls error.
   #[error("io: {0}")]
   Io(#[from] std::io::Error),
 
