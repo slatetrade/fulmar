@@ -250,14 +250,15 @@ pub(crate) mod inflate {
   //! A compressed message is a run of DEFLATE blocks whose last one is an
   //! empty stored block. The sender strips that block's `00 00 FF FF` before
   //! sending, so the receiver appends those four octets to the message's
-  //! final frame before inflating, and the message then ends between two
-  //! blocks on a byte boundary. We feed each unmasked frame run through
-  //! [`miniz_oxide`]'s streaming inflater into a reused output buffer and
-  //! never use [`MZFlush::Finish`]: the LZ77 window carries over from one
-  //! message to the next, so context takeover (the next message
-  //! back-referencing this one's output) keeps working. The window is emptied
-  //! per message only when the inbound direction negotiated
-  //! `no_context_takeover`.
+  //! final frame before inflating, and requires that they produce no output
+  //! and leave the decoder between two blocks on a byte boundary. Each
+  //! unmasked frame run is decoded with [`decompress`] over a 32 KiB sliding
+  //! window this crate owns — non-wrapping until it first fills so any
+  //! back-reference past the history produced so far is rejected (RFC 1951
+  //! §3.2.3), and wrapping over the same buffer thereafter — and copied into
+  //! a reused output buffer. The window carries over from one message to the
+  //! next under context takeover, and is reset per message only when the
+  //! inbound direction negotiated `no_context_takeover`.
   //!
   //! A block with BFINAL set ends a raw-DEFLATE stream, but not the message
   //! and not the window. RFC 7692 §7.2.1 lets a sender flush with such
@@ -267,9 +268,15 @@ pub(crate) mod inflate {
   //! next one. A payload that ends exactly where a final block ends is
   //! complete as it is, and the tail is not appended to it.
 
-  use miniz_oxide::{
-    DataFormat, MZError, MZFlush, MZStatus,
-    inflate::stream::{InflateState, inflate},
+  use miniz_oxide::inflate::{
+    TINFLStatus,
+    core::{
+      DecompressorOxide, decompress,
+      inflate_flags::{
+        TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY,
+        TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+      },
+    },
   };
   use std::{boxed::Box, vec::Vec};
 
@@ -277,10 +284,10 @@ pub(crate) mod inflate {
   /// before inflating (the deflate sync-flush boundary the sender removed).
   const SYNC_TAIL: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
 
-  /// The size of the fixed window each `inflate` call writes into. What a
-  /// call wrote is then appended to the run's output buffer, and nothing
-  /// more.
-  const INFLATE_CHUNK: usize = 4 * 1024;
+  /// The 32 KiB LZ77 sliding window (RFC 1951 §3.2.5). [`decompress`] writes
+  /// straight into it, and what each call wrote is copied from here into the
+  /// run's output buffer.
+  const WINDOW: usize = 32 * 1024;
 
   /// Why an inflate run could not complete. Both map to a close code at the
   /// call site (1007 for a corrupt stream, 1009 for an over-cap message).
@@ -292,19 +299,30 @@ pub(crate) mod inflate {
     TooLarge,
   }
 
-  /// A lazily-created inbound decompressor plus its output buffer and the
-  /// fixed window each call writes into. Boxed inside `RecvState` so the
-  /// large dictionary never inflates the connection's inline size.
+  /// A lazily-created inbound decompressor, the 32 KiB sliding window it
+  /// decodes into, and the run's output buffer. Boxed inside `RecvState` so
+  /// the decompressor and window never inflate the connection's inline size.
   pub(crate) struct InflateBox {
-    state: Box<InflateState>,
+    decompressor: DecompressorOxide,
+    /// The 32 KiB LZ77 sliding window. Non-wrapping until it first fills, so
+    /// distances beyond `pos` are rejected; wrapping over the same buffer
+    /// once `full` is set. Output is copied straight from `window` into `buf`
+    /// after each call, so a call that produces nothing never grows `buf`.
+    window: [u8; WINDOW],
+    /// Next write offset in `window`, always strictly less than [`WINDOW`].
+    pos: usize,
+    /// Whether `window` has filled at least once since creation or the last
+    /// [`reset`](Self::reset). While false, [`decompress`] runs in
+    /// non-wrapping mode; once true, in wrapping mode.
+    full: bool,
+    /// Whether the most recent [`TINFLStatus::BlockBoundary`] left zero bits
+    /// in the bit buffer. Cleared whenever an input octet is consumed, and on
+    /// [`reset`](Self::reset).
+    at_aligned_boundary: bool,
     /// Inflated output of the CURRENT frame run; reborrowed by the yielded
     /// chunk event and overwritten on the next run. It grows only by what a
     /// call produced, and fallibly.
     buf: Vec<u8>,
-    /// The window each `inflate` call writes into. A fixed field rather than
-    /// a slice of `buf` grown in advance: a call that produces nothing (the
-    /// closing call of every run) must not grow `buf` to find that out.
-    scratch: [u8; INFLATE_CHUNK],
     /// Inflated bytes accumulated for the in-progress message (reset when a
     /// message completes), checked against `max_message_size`.
     inflated_total: u64,
@@ -326,21 +344,24 @@ pub(crate) mod inflate {
   }
 
   impl InflateBox {
-    /// A fresh raw-DEFLATE decompressor. The inbound window-bits negotiation
-    /// does not change decoding: `miniz_oxide`'s inflater always allocates
-    /// the full 32 KiB dictionary, which correctly decodes any stream a peer
-    /// produced under an equal-or-smaller window. The negotiated bits matter
-    /// only on the SEND side.
-    /// (Deliberate: RFC 7692 §7.1.2 places the window limit on
-    /// the SENDER; no receiver-side rejection of over-distance references
-    /// is required, and with a fixed 32 KiB window the cap's memory
-    /// benefit is structurally absent — a violating peer is tolerated the
-    /// way obs-text is, while every conforming stream decodes exactly.)
+    /// A fresh raw-DEFLATE decompressor with an empty 32 KiB sliding window.
+    ///
+    /// Distances past the output history produced so far are always rejected
+    /// (RFC 1951 §3.2.3) because `window` starts non-wrapping (`!full`,
+    /// `pos` at zero). Within that history, the inbound `max_window_bits`
+    /// negotiation does not narrow `window` below 32 KiB: a 32 KiB window
+    /// decodes every stream a peer produced under an equal-or-smaller window,
+    /// and the negotiated bits govern the SEND side (RFC 7692 §7.1.2 places
+    /// the window-size cap on the sender; a smaller fixed array is not
+    /// selected at runtime).
     pub(crate) fn new() -> Box<Self> {
       Box::new(Self {
-        state: InflateState::new_boxed(DataFormat::Raw),
+        decompressor: DecompressorOxide::new(),
+        window: [0; WINDOW],
+        pos: 0,
+        full: false,
+        at_aligned_boundary: false,
         buf: Vec::new(),
-        scratch: [0; INFLATE_CHUNK],
         inflated_total: 0,
         at_stream_end: false,
         #[cfg(all(test, feature = "std"))]
@@ -372,12 +393,17 @@ pub(crate) mod inflate {
       self.inflated_ever
     }
 
-    /// Resets the decompressor for a new message (inbound
-    /// `no_context_takeover`): drop the back-reference window so the next
-    /// message decodes independently.
+    /// Resets the decompressor and drops the sliding window's history for a
+    /// new message (inbound `no_context_takeover`). `window` does not need to
+    /// be zeroed: rewinding `pos` to zero and clearing `full` puts
+    /// [`decompress`] back in non-wrapping mode, where every back-reference
+    /// past `pos` is rejected before any byte of `window` is read.
     pub(crate) fn reset(&mut self) {
-      self.state.reset(DataFormat::Raw);
+      self.decompressor.init();
+      self.pos = 0;
+      self.full = false;
       self.at_stream_end = false;
+      self.at_aligned_boundary = false;
     }
 
     /// Marks the start of a new message: clears the per-message inflated-byte
@@ -387,8 +413,8 @@ pub(crate) mod inflate {
     /// `no_context_takeover` the receiver "MUST decompress each new message
     /// using the LZ77 sliding window used to process the last compressed
     /// message". A sender that flushes with final blocks may still take over
-    /// its window (a preset dictionary does it), and emptying ours would
-    /// decode its back-references as zeros without an error.
+    /// its window (a preset dictionary does it), and resetting ours would
+    /// reject its back-references into the previous message as out of bounds.
     ///
     /// `at_stream_end` is cleared as well: it describes this message's
     /// payload, and nothing of it has been fed yet.
@@ -398,21 +424,24 @@ pub(crate) mod inflate {
     }
 
     /// Inflates one frame run into `buf` (cleared first). On the message's
-    /// final frame, appends the RFC sync-flush tail, unless the payload ended
-    /// exactly where a final block did, and then requires the decoder to be
-    /// between two blocks on a byte boundary. Accumulates `inflated_total` and
-    /// enforces `max`.
+    /// final frame, unless the payload ended exactly where a final block did,
+    /// appends [`SYNC_TAIL`], requires that those four octets produce no
+    /// output of their own, and requires the decoder to finish either at a
+    /// stream end or at a byte-aligned block boundary. Accumulates
+    /// `inflated_total` and enforces `max`.
     ///
-    /// The check is what makes decoding the payload and the tail as DEFLATE
-    /// a requirement rather than a hope. A conforming message ends with an
-    /// empty stored block whose last four octets are the tail (RFC 7692
-    /// §7.2.1, steps 2 and 3), whatever blocks precede it, final ones
-    /// included, so after the tail its decoder waits for a block header with
-    /// no bit of one read. A message that leaves the decoder anywhere else
-    /// ends inside a block: a payload cut short, or bytes after a final block
-    /// that begin a block and do not finish it. Accepting such a message
-    /// would decode the NEXT message as the rest of that block, so it is
-    /// `Corrupt` here, at the message that caused it.
+    /// A conforming sender ends a message with an empty stored block and
+    /// strips its four trailing `LEN` and `NLEN` octets (`00 00 FF FF`, RFC
+    /// 7692 §7.2.1). Appending [`SYNC_TAIL`] supplies those four octets,
+    /// writes zero output bytes, and finishes that stored block on a byte
+    /// boundary — yielding `at_aligned_boundary` when its `BFINAL` bit was
+    /// clear, or `at_stream_end` when `BFINAL` was set (§7.2.1 fixes only
+    /// `BTYPE`). Requiring `buf` not to grow across the tail stops a peer
+    /// from ending a payload right after a non-empty stored block's `LEN` and
+    /// `NLEN` and having [`SYNC_TAIL`] delivered as four bytes of application
+    /// data; requiring a stream end or an aligned block boundary afterwards
+    /// rejects any payload cut short inside a block before the next message
+    /// can inherit that unfinished block state.
     ///
     /// A payload that ends exactly where a final block ends is complete
     /// without the tail, and is accepted as it is: a raw-DEFLATE stream a
@@ -420,12 +449,11 @@ pub(crate) mod inflate {
     /// which §7.2.3.4 says "This octet is necessary to allow the payload to
     /// be decompressed in the same manner" as other messages, and appended
     /// after it the tail would be read as the start of a stored block that
-    /// never ends. Skipping the tail leaves the decoder where the final block
-    /// left it, re-armed between blocks on a byte boundary, so the check
-    /// below holds and the next message starts at a block header, as after
-    /// any other. Whether the payload ended there is `at_stream_end`, which
-    /// spans the message's runs, so the same answer comes whether the final
-    /// block ends this run or an earlier one followed by empty frames.
+    /// never ends. Skipping the tail leaves `at_stream_end` set and the
+    /// decoder re-armed at the next block header, so the boundary check holds
+    /// and the next message starts cleanly. Because `at_stream_end` spans the
+    /// message's runs, the same answer holds whether the final block ends
+    /// this run or an earlier one followed by empty continuation frames.
     pub(crate) fn run(
       &mut self,
       data: &[u8],
@@ -436,68 +464,73 @@ pub(crate) mod inflate {
       self.feed(data, max)?;
       if final_frame {
         if !self.at_stream_end {
+          let before = self.buf.len();
           self.feed(&SYNC_TAIL, max)?;
+          if self.buf.len() != before {
+            return Err(InflateFail::Corrupt);
+          }
         }
-        if !self.between_blocks() {
+        if !(self.at_stream_end || self.at_aligned_boundary) {
           return Err(InflateFail::Corrupt);
         }
       }
       Ok(())
     }
 
-    /// Whether the decoder is between two DEFLATE blocks on a byte boundary:
-    /// waiting for a block header, with no bit of it read.
+    /// Drives [`decompress`] over `input` with
+    /// [`TINFL_FLAG_HAS_MORE_INPUT`] and
+    /// [`TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY`], copying each call's slice of
+    /// `window` into `buf`, until [`TINFLStatus::NeedsMoreInput`] is reached
+    /// with `input` drained.
     ///
-    /// `block_boundary_state` answers `Some` exactly when the decoder's state
-    /// is the one that reads a block header, and carries the bits it already
-    /// holds of the next byte. miniz documents the method for its
-    /// stop-at-boundary mode; what it reads is the same state after any call
-    /// (miniz_oxide 0.9.1, `inflate/core.rs`, `block_boundary_state`). The
-    /// state is never the decoder's starting one after a `feed`, because the
-    /// last call of every feed runs the decoder past it, a re-armed one
-    /// included. And its one assertion (fewer than 8 bits held) cannot fail
-    /// here: the decoder stops in that state only when a 3-bit header read
-    /// runs out of input, holding at most 2.
-    fn between_blocks(&mut self) -> bool {
-      self
-        .state
-        .decompressor()
-        .block_boundary_state()
-        .is_some_and(|boundary| boundary.num_bits == 0)
-    }
-
-    /// Drives the streaming inflater over `input`, appending decompressed
-    /// output to `buf`, until a call makes no progress with the input
-    /// consumed: a run yields all the output its input determines.
-    /// `MZFlush::None` keeps the stream open across calls/messages.
+    /// While `!full`, [`TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF`] is set on
+    /// each call so distances past `pos` fail in the decoder; as soon as a
+    /// call fills `window`, `pos` wraps to zero and `full` is set before the
+    /// next call derives its flags.
     ///
-    /// A partial window does not mark that point. miniz_oxide inflates into a
-    /// 32 KiB ring and returns at the ring's end with its input consumed and
-    /// output still owed, which the next call writes, input or not. So the
-    /// loop goes on while a call writes or consumes anything, and stops at
-    /// the first call that does neither, or that returns `Err(MZError::Buf)`
-    /// because the stream needs input this run does not have. It ends: every
-    /// call it continues past consumed some of a finite input or wrote some of
-    /// the finite output that input determines, and `max` caps that output
-    /// besides. The one exception is a call that ends a final block, which
-    /// the loop continues past whatever it did; it re-arms the decoder, and
-    /// the next call starts a block, so that call consumes input or finds none
-    /// and ends the loop.
+    /// Termination: `pos` is eagerly wrapped to zero whenever it reaches
+    /// [`WINDOW`], so every call enters [`decompress`] with `pos < WINDOW`
+    /// and room to write. Each call the loop continues past is one of:
+    /// - [`TINFLStatus::BlockBoundary`], after which at most 7 bits remain in
+    ///   the bit buffer (`miniz_oxide` 0.9.1 `core.rs:365`);
+    /// - [`TINFLStatus::Done`], which re-arms the decoder to its initial
+    ///   state with zero bits held (`core.rs:1463-1464`);
+    /// - [`TINFLStatus::HasMoreOutput`] from a call entered with
+    ///   `pos < WINDOW`, which wrote at least one byte before filling
+    ///   `window`.
     ///
-    /// Each call writes into the fixed `scratch` window. Only afterwards is
-    /// what it wrote appended to `buf`: once that output has been checked
-    /// against `max`, and after room for it has been reserved fallibly. A
-    /// refused reservation is `TooLarge`, never a panic.
+    /// Because the shortest valid DEFLATE block is 10 bits (3 header bits and
+    /// a 7-bit fixed-Huffman end-of-block symbol), neither a 7-bit carry nor
+    /// an empty bit buffer can reach another block boundary without consuming
+    /// at least one input octet from finite `input` (or writing pending
+    /// output capped by `max`), and the final no-progress guard turns any
+    /// call that neither consumed input nor wrote output into
+    /// [`InflateFail::Corrupt`] independently of `miniz_oxide`.
+    ///
+    /// Output is accounted against `max` and reserved fallibly in `buf`
+    /// before `buf` grows; a refused reservation returns
+    /// [`InflateFail::TooLarge`], never a panic.
     fn feed(&mut self, input: &[u8], max: u64) -> Result<(), InflateFail> {
       let mut cursor = input;
       loop {
-        let result = inflate(&mut self.state, cursor, &mut self.scratch, MZFlush::None);
-        let written = result.bytes_written;
-        let consumed = result.bytes_consumed;
+        // At every call: pos < WINDOW, and NON_WRAPPING is set exactly while
+        // !full. Derive the flags here, at the call, never hoisted out of the
+        // loop.
+        let mut flags = TINFL_FLAG_HAS_MORE_INPUT | TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
+        if !self.full {
+          flags |= TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+        }
+        let (status, consumed, written) = decompress(
+          &mut self.decompressor,
+          cursor,
+          &mut self.window,
+          self.pos,
+          flags,
+        );
 
         // Accounted BEFORE the status is read: a call that returns
-        // `Err(MZError::Buf)` can carry the last bytes owed, and the decoder
-        // does not hand them over a second time. And checked against `max`
+        // `NeedsMoreInput` or `HasMoreOutput` can carry output bytes that the
+        // decoder does not hand over a second time. Checked against `max`
         // BEFORE anything is appended, so an over-cap call grows nothing.
         self.inflated_total = self
           .inflated_total
@@ -511,7 +544,10 @@ pub(crate) mod inflate {
         if self.inflated_total > max {
           return Err(InflateFail::TooLarge);
         }
-        let Some(produced) = self.scratch.get(..written) else {
+        let Some(end) = self.pos.checked_add(written) else {
+          return Err(InflateFail::Corrupt);
+        };
+        let Some(produced) = self.window.get(self.pos..end) else {
           return Err(InflateFail::Corrupt);
         };
         if self.buf.try_reserve(produced.len()).is_err() {
@@ -519,62 +555,65 @@ pub(crate) mod inflate {
         }
         self.buf.extend_from_slice(produced);
 
+        // Advance, and wrap at once, in this one place. `window.get(pos..end)`
+        // above proved `end <= WINDOW`.
+        //
+        // Switching from non-wrapping to wrapping mid-stream over the same
+        // 32 KiB buffer is not a mode miniz documents (`core.rs:3-26`
+        // documents each mode separately); it rests on miniz_oxide 0.9.1's
+        // `core.rs`:
+        // - `DecompressorOxide` keeps no output position, buffer length, mask
+        //   or mode;
+        // - a pending match is a distance plus a remaining length, and its
+        //   source is recomputed from `out_pos` and the current call's mask on
+        //   every call (`core.rs:1943-1944`; the persisted state is at
+        //   `2053-2058`).
+        self.pos = end;
+        if self.pos == WINDOW {
+          self.pos = 0;
+          self.full = true;
+        }
         cursor = cursor.get(consumed..).unwrap_or(&[]);
-        let progressed = written > 0 || consumed > 0;
-        // An octet consumed is payload past the end of any final block seen
-        // so far. A call that ends a final block sets the flag again below,
-        // after this, so it describes the last octet consumed.
+
+        // An octet consumed moves the decoder off any boundary it sat on.
         if consumed > 0 {
           self.at_stream_end = false;
+          self.at_aligned_boundary = false;
         }
 
-        match result.status {
-          // A block with BFINAL set has ended: its padding is consumed,
-          // nothing is owed (miniz reports the end only once the ring is
-          // drained), and the cursor starts at the byte after it. RFC 7692
-          // §7.2.1: "The next DEFLATE block follows the padded data if any",
-          // and that block may be more of this message or the appended tail.
-          // So the decoder is re-armed to read a block header there, and the
-          // loop goes on. What follows is decoded, never skipped: bytes that
-          // are no valid block fail in the decoder, and bytes that start one
-          // without finishing it fail `run`'s check at the message's end.
-          // If none follows before the message ends, the payload ended with
-          // this block, which `at_stream_end` records for `run`.
-          //
-          // Only the block parser restarts. The window and its position stay,
-          // so a later back-reference reaches the output before the final
-          // block, as RFC 7692 §7.2.2 requires under context takeover; under
-          // `no_context_takeover` the window is emptied per message, as for
-          // any other message. Termination: the re-armed call either consumes
-          // input or, with none left, returns `Err(MZError::Buf)`, which ends
-          // the loop below.
-          Ok(MZStatus::StreamEnd) => {
-            self.state.decompressor().init();
+        match status {
+          // A block with BFINAL set has ended on a byte boundary with zero
+          // bits owed. RFC 7692 §7.2.1: "The next DEFLATE block follows the
+          // padded data if any". Re-arm only the block parser so `window`,
+          // `pos` and `full` carry on across the boundary, and record that
+          // the last octet consumed so far ended a final block.
+          TINFLStatus::Done => {
+            self.decompressor.init();
             self.at_stream_end = true;
           }
-          // The call moved the stream on, so the next one may too: the ring
-          // can stop a call with output still owed.
-          Ok(_) if progressed => {}
-          // No progress. With the input drained, everything it determines is
-          // out (the open-stream steady state between messages). With input
-          // left, the decoder is refusing bytes of a stream that has not
-          // ended: malformed, and not to be dropped.
-          Ok(_) => {
-            if cursor.is_empty() {
-              return Ok(());
-            }
-            return Err(InflateFail::Corrupt);
+          // The documented state in which `block_boundary_state` is valid.
+          TINFLStatus::BlockBoundary => {
+            self.at_aligned_boundary = self
+              .decompressor
+              .block_boundary_state()
+              .is_some_and(|boundary| boundary.num_bits == 0);
           }
-          // The stream needs input this run does not have. That is fine once
-          // our input is drained; this call's output, if any, is accounted
-          // above.
-          Err(MZError::Buf) => {
-            if cursor.is_empty() {
-              return Ok(());
-            }
-            return Err(InflateFail::Corrupt);
+          TINFLStatus::HasMoreOutput => {}
+          TINFLStatus::NeedsMoreInput => {
+            return if cursor.is_empty() {
+              Ok(())
+            } else {
+              Err(InflateFail::Corrupt)
+            };
           }
-          Err(_) => return Err(InflateFail::Corrupt),
+          _ => return Err(InflateFail::Corrupt),
+        }
+
+        // A call the loop continues past made progress. miniz 0.9.1 never
+        // fails this with the eager wrap above; the guard makes termination
+        // independent of miniz.
+        if consumed == 0 && written == 0 {
+          return Err(InflateFail::Corrupt);
         }
       }
     }
@@ -2827,7 +2866,8 @@ mod tests {
     use super::*;
     use crate::{connection::role::Server, negotiation::DeflateParams};
     use miniz_oxide::deflate::core::{
-      CompressorOxide, TDEFLFlush, compress, create_comp_flags_from_zip_params,
+      CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output,
+      create_comp_flags_from_zip_params,
     };
 
     /// A permessage-deflate reference COMPRESSOR mirroring real WebSocket peers
@@ -2843,8 +2883,12 @@ mod tests {
 
     impl RefCompressor {
       fn new() -> Self {
-        // Level 6, raw (window_bits = 0 → no zlib wrapper), default strategy.
-        let flags = create_comp_flags_from_zip_params(6, 0, 0);
+        Self::with_level(6)
+      }
+
+      fn with_level(level: i32) -> Self {
+        // Raw DEFLATE (window_bits is 0 so no zlib wrapper), default strategy.
+        let flags = create_comp_flags_from_zip_params(level, 0, 0);
         Self {
           inner: CompressorOxide::new(flags),
         }
@@ -2859,39 +2903,16 @@ mod tests {
       /// `00 00 FF FF` — the bytes a real peer puts on the wire as the RSV1
       /// payload.
       fn compress(&mut self, data: &[u8]) -> Vec<u8> {
-        let mut out = vec![0u8; data.len() + 512];
-        let mut written = 0;
-        let mut cursor = data;
-        // Feed all input (no flush) until consumed.
-        loop {
-          if written + 64 > out.len() {
-            out.resize(out.len() * 2, 0);
-          }
-          let (_s, cin, cout) = compress(
-            &mut self.inner,
-            cursor,
-            &mut out[written..],
-            TDEFLFlush::None,
-          );
-          written += cout;
-          cursor = &cursor[cin..];
-          if cursor.is_empty() {
-            break;
-          }
-        }
-        // One sync flush to terminate the message with 00 00 FF FF.
-        if written + 512 > out.len() {
-          out.resize(written + 512, 0);
-        }
-        let (_s, _cin, cout) =
-          compress(&mut self.inner, &[], &mut out[written..], TDEFLFlush::Sync);
-        written += cout;
-        out.truncate(written);
+        let mut out = Vec::with_capacity(data.len() + 64);
+        let (status, consumed) =
+          compress_to_output(&mut self.inner, data, TDEFLFlush::Sync, |block| {
+            out.extend_from_slice(block);
+            true
+          });
+        assert_eq!((status, consumed), (TDEFLStatus::Okay, data.len()));
+        assert!(out.ends_with(&[0x00, 0x00, 0xFF, 0xFF]));
         // Strip the trailing sync-flush boundary (RFC 7692 §7.2.1).
-        if out.ends_with(&[0x00, 0x00, 0xFF, 0xFF]) {
-          let n = out.len() - 4;
-          out.truncate(n);
-        }
+        out.truncate(out.len() - 4);
         out
       }
     }
@@ -3884,6 +3905,602 @@ mod tests {
         ],
         "the message is 20 × b'A'"
       );
+    }
+
+    /// Non-periodic history pattern `H[i]` used by the window-boundary and
+    /// wrap vectors: `(7 * i + (i >> 8)) mod 256`.
+    fn h_bytes(len: usize) -> Vec<u8> {
+      let mut out = vec![0u8; len];
+      for (i, slot) in out.iter_mut().enumerate() {
+        *slot = ((7 * i + (i >> 8)) & 0xFF) as u8;
+      }
+      out
+    }
+
+    /// Encodes `data` (`len <= u16::MAX`) as a stored-block WebSocket DEFLATE
+    /// payload: a non-final stored block (`0x00`, `LEN`, `NLEN`, `data`)
+    /// followed by the trailing empty stored block's header octet (`0x00`)
+    /// with its `00 00 FF FF` tail stripped (RFC 7692 §7.2.1).
+    fn stored_message(data: &[u8]) -> Vec<u8> {
+      let len = u16::try_from(data.len()).expect("stored block fits in u16");
+      let mut out = Vec::with_capacity(data.len() + 6);
+      out.push(0x00);
+      out.extend_from_slice(&len.to_le_bytes());
+      out.extend_from_slice(&(!len).to_le_bytes());
+      out.extend_from_slice(data);
+      out.push(0x00);
+      out
+    }
+
+    /// Negotiates `permessage-deflate; client_no_context_takeover` for an
+    /// inbound-resetting server connection.
+    fn client_no_takeover_params() -> DeflateParams {
+      use crate::negotiation::{ServerDeflateConfig, accept_deflate_offer};
+
+      let (params, _) = accept_deflate_offer(
+        [b"permessage-deflate; client_no_context_takeover".as_slice()],
+        &ServerDeflateConfig::new(),
+      )
+      .expect("offer must be accepted");
+      assert!(params.client_no_context_takeover());
+      params
+    }
+
+    /// Drives `miniz_oxide`'s stream-API `inflate` (re-arming on `StreamEnd`)
+    /// over `payload` plus the `00 00 FF FF` sync tail, asserting that the
+    /// stream API decodes all of it with no error. Used as the premise check
+    /// for the 1007 regressions.
+    fn stream_api_decodes_message(
+      reference: &mut miniz_oxide::inflate::stream::InflateState,
+      payload: &[u8],
+    ) -> Vec<u8> {
+      use miniz_oxide::{MZError, MZFlush, MZStatus, inflate::stream::inflate};
+
+      let mut input = Vec::with_capacity(payload.len() + 4);
+      input.extend_from_slice(payload);
+      input.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+      let mut cursor = input.as_slice();
+      let mut scratch = [0u8; 4 * 1024];
+      let mut out = Vec::new();
+      loop {
+        let result = inflate(reference, cursor, &mut scratch, MZFlush::None);
+        out.extend_from_slice(&scratch[..result.bytes_written]);
+        cursor = &cursor[result.bytes_consumed..];
+        let progressed = result.bytes_written > 0 || result.bytes_consumed > 0;
+        match result.status {
+          Ok(MZStatus::StreamEnd) => reference.decompressor().init(),
+          Ok(MZStatus::Ok) if progressed => {}
+          Ok(MZStatus::Ok) | Err(MZError::Buf) => {
+            assert!(
+              cursor.is_empty(),
+              "reference inflater left bytes unconsumed"
+            );
+            return out;
+          }
+          other => panic!("reference inflater failed unexpectedly: {other:?}"),
+        }
+      }
+    }
+
+    /// Test 1: after an empty final block (`03 00`), a block that copies 4
+    /// bytes at distance 1 with zero history (`02 02 00 00`) must close with
+    /// 1007 (RFC 1951 §3.2.3) instead of reading zeros out of the window.
+    #[test]
+    fn back_reference_past_history_after_a_final_block_closes_1007() {
+      use miniz_oxide::{DataFormat, inflate::stream::InflateState};
+
+      let bad = [0x03u8, 0x00, 0x02, 0x02, 0x00, 0x00];
+      let mut reference = InflateState::new_boxed(DataFormat::Raw);
+      assert_eq!(stream_api_decodes_message(&mut reference, &bad), [0u8; 4]);
+
+      let mut conn = deflate_server(default_params());
+      let got = fold(drain(&mut conn, &frame(Opcode::Binary, true, true, &bad)));
+      assert_eq!(
+        got,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Closed(1007, false)
+        ]
+      );
+
+      // Positive twin: one literal `A` precedes the length-3 distance-1 match.
+      let twin = [0x03u8, 0x00, 0x72, 0x04, 0x02, 0x00, 0x00];
+      let mut conn = deflate_server(default_params());
+      let got = fold(drain(&mut conn, &frame(Opcode::Binary, true, true, &twin)));
+      assert_eq!(
+        got,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(b"AAAA".to_vec()),
+          Ev::End
+        ]
+      );
+    }
+
+    /// Test 2a: at the start of a fresh connection's window, a distance-1
+    /// match with zero history (`02 02 00 00`) must close with 1007 (RFC 1951
+    /// §3.2.3).
+    #[test]
+    fn back_reference_at_window_start_closes_1007() {
+      use miniz_oxide::{DataFormat, inflate::stream::InflateState};
+
+      let bad = [0x02u8, 0x02, 0x00, 0x00];
+      let mut reference = InflateState::new_boxed(DataFormat::Raw);
+      assert_eq!(stream_api_decodes_message(&mut reference, &bad), [0u8; 4]);
+
+      let mut conn = deflate_server(default_params());
+      let got = fold(drain(&mut conn, &frame(Opcode::Binary, true, true, &bad)));
+      assert_eq!(
+        got,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Closed(1007, false)
+        ]
+      );
+
+      // Positive twin: one literal `A` precedes the distance-1 match.
+      let twin = [0x72u8, 0x04, 0x02, 0x00, 0x00];
+      let mut conn = deflate_server(default_params());
+      let got = fold(drain(&mut conn, &frame(Opcode::Binary, true, true, &twin)));
+      assert_eq!(
+        got,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(b"AAAA".to_vec()),
+          Ev::End
+        ]
+      );
+    }
+
+    /// Test 2b: under `no_context_takeover`, a second message that
+    /// back-references the first message's output closes with 1007 instead of
+    /// decoding zero bytes.
+    #[test]
+    fn no_context_takeover_rejects_back_reference_into_previous_message() {
+      use miniz_oxide::{DataFormat, inflate::stream::InflateState};
+
+      let mut reference = InflateState::new_boxed(DataFormat::Raw);
+      assert_eq!(
+        stream_api_decodes_message(&mut reference, &RFC_SYNC_HELLO),
+        b"Hello"
+      );
+      reference.reset(DataFormat::Raw);
+      assert_eq!(
+        stream_api_decodes_message(&mut reference, &RFC_TAKEOVER_HELLO),
+        [b'H', 0, 0, 0, 0]
+      );
+
+      let hello_bin = [
+        Ev::Start(MessageKind::Binary, true),
+        Ev::Bin(b"Hello".to_vec()),
+        Ev::End,
+      ];
+      let params = client_no_takeover_params();
+      let mut conn = deflate_server(params);
+      let first = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &RFC_SYNC_HELLO),
+      ));
+      assert_eq!(first, hello_bin);
+      let second = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &RFC_TAKEOVER_HELLO),
+      ));
+      assert_eq!(
+        second,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Closed(1007, false)
+        ]
+      );
+
+      // Positive twin: the self-contained second message under the same
+      // `client_no_context_takeover` negotiation decodes cleanly (and test 3a
+      // below checks the same `RFC_TAKEOVER_HELLO` bytes with takeover kept).
+      let mut conn = deflate_server(params);
+      let first = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &RFC_SYNC_HELLO),
+      ));
+      assert_eq!(first, hello_bin);
+      let second = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &RFC_SYNC_HELLO),
+      ));
+      assert_eq!(second, hello_bin);
+    }
+
+    /// Test 2c: after the window has wrapped (`full` set by a 40 000-byte
+    /// stored message), `reset` under `client_no_context_takeover` returns the
+    /// window to non-wrapping empty state (`pos` at zero, `!full`) without
+    /// needing to zero it, rejecting a distance-5 back-reference with 1007.
+    #[test]
+    fn no_context_takeover_reset_after_a_full_window_rejects_back_reference() {
+      use miniz_oxide::{DataFormat, inflate::stream::InflateState};
+
+      let plain = h_bytes(40_000);
+      let stored = stored_message(&plain);
+      assert_eq!(&stored[..5], &[0x00, 0x40, 0x9c, 0xbf, 0x63]);
+
+      let mut reference = InflateState::new_boxed(DataFormat::Raw);
+      assert_eq!(stream_api_decodes_message(&mut reference, &stored), plain);
+      reference.reset(DataFormat::Raw);
+      assert_eq!(
+        stream_api_decodes_message(&mut reference, &RFC_TAKEOVER_HELLO),
+        [b'H', 0, 0, 0, 0]
+      );
+
+      let params = client_no_takeover_params();
+      let mut conn = deflate_server(params);
+      let first = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &stored),
+      ));
+      assert_eq!(
+        first,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(plain.clone()),
+          Ev::End
+        ]
+      );
+      let second = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &RFC_TAKEOVER_HELLO),
+      ));
+      assert_eq!(
+        second,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Closed(1007, false)
+        ]
+      );
+
+      // Positive twin: second run with `RFC_SYNC_HELLO` after the 40 000-byte
+      // reset decodes to `Hello`.
+      let mut conn = deflate_server(params);
+      let first = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &stored),
+      ));
+      assert_eq!(
+        first,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(plain),
+          Ev::End
+        ]
+      );
+      let second = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &RFC_SYNC_HELLO),
+      ));
+      assert_eq!(
+        second,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(b"Hello".to_vec()),
+          Ev::End
+        ]
+      );
+    }
+
+    /// Test 3a: under context takeover, Binary history is preserved across
+    /// messages both for an ordinary sync-flushed first message and across a
+    /// final block inside the first message.
+    #[test]
+    fn binary_history_is_kept_under_takeover_including_across_a_final_block() {
+      let hello_bin = [
+        Ev::Start(MessageKind::Binary, true),
+        Ev::Bin(b"Hello".to_vec()),
+        Ev::End,
+      ];
+
+      for first_payload in [&RFC_SYNC_HELLO[..], &RFC_FINAL_BLOCK_HELLO[..]] {
+        let mut conn = deflate_server(default_params());
+        let first = fold(drain(
+          &mut conn,
+          &frame(Opcode::Binary, true, true, first_payload),
+        ));
+        assert_eq!(first, hello_bin);
+        let second = fold(drain(
+          &mut conn,
+          &frame(Opcode::Binary, true, true, &RFC_TAKEOVER_HELLO),
+        ));
+        assert_eq!(second, hello_bin);
+      }
+    }
+
+    /// Test 3b: once 32 768 bytes of history exist (`window` has filled and
+    /// wrapped to wrapping mode), a match at the maximum DEFLATE distance
+    /// 32 768 (`02 de ff 0f 00`) decodes the first three bytes `H[0..3]`.
+    #[test]
+    fn distance_32768_decodes_once_32768_bytes_of_history_exist() {
+      let plain = h_bytes(32_768);
+      let first_payload = stored_message(&plain);
+      assert_eq!(&first_payload[..5], &[0x00, 0x00, 0x80, 0xff, 0x7f]);
+
+      let mut conn = deflate_server(default_params());
+      let first = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &first_payload),
+      ));
+      assert_eq!(
+        first,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(plain),
+          Ev::End
+        ]
+      );
+
+      let match_32768 = [0x02u8, 0xde, 0xff, 0x0f, 0x00];
+      let second = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &match_32768),
+      ));
+      assert_eq!(
+        second,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(vec![0x00, 0x07, 0x0e]),
+          Ev::End
+        ]
+      );
+    }
+
+    /// Test 4: with 32 767 bytes of history (one byte short of a full 32 KiB
+    /// window, so still non-wrapping), distance 32 768 (`02 de ff 0f 00`) is
+    /// past the start of output and closes with 1007 (RFC 1951 §3.2.3).
+    #[test]
+    fn distance_32768_with_32767_bytes_of_history_closes_1007() {
+      use miniz_oxide::{DataFormat, inflate::stream::InflateState};
+
+      let plain_32767 = h_bytes(32_767);
+      let stored_32767 = stored_message(&plain_32767);
+      assert_eq!(&stored_32767[..5], &[0x00, 0xff, 0x7f, 0x00, 0x80]);
+      let match_32768 = [0x02u8, 0xde, 0xff, 0x0f, 0x00];
+
+      let mut reference = InflateState::new_boxed(DataFormat::Raw);
+      assert_eq!(
+        stream_api_decodes_message(&mut reference, &stored_32767),
+        plain_32767
+      );
+      assert_eq!(
+        stream_api_decodes_message(&mut reference, &match_32768),
+        [0x00, 0x00, 0x07]
+      );
+
+      let mut conn = deflate_server(default_params());
+      let first = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &stored_32767),
+      ));
+      assert_eq!(
+        first,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(plain_32767),
+          Ev::End
+        ]
+      );
+      let second = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &match_32768),
+      ));
+      assert_eq!(
+        second,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Closed(1007, false)
+        ]
+      );
+
+      // Positive twin: one more byte of history (32 768 bytes) makes the same
+      // distance-32768 block valid.
+      let plain_32768 = h_bytes(32_768);
+      let stored_32768 = stored_message(&plain_32768);
+      let mut conn = deflate_server(default_params());
+      let first = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &stored_32768),
+      ));
+      assert_eq!(
+        first,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(plain_32768),
+          Ev::End
+        ]
+      );
+      let second = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &match_32768),
+      ));
+      assert_eq!(
+        second,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(vec![0x00, 0x07, 0x0e]),
+          Ev::End
+        ]
+      );
+    }
+
+    /// Test 5a: a 19-byte match at distance 1000 (`c2 92 cf 01 00`) starting 8
+    /// bytes before the first wrap (`stored H[0..32760]`) crosses the
+    /// non-wrapping-to-wrapping transition mid-match and decodes all 19
+    /// non-uniform bytes `H[31760..31779]`.
+    #[test]
+    fn a_match_split_by_the_first_window_wrap_decodes() {
+      let plain = h_bytes(32_760);
+      let first_payload = stored_message(&plain);
+
+      let mut conn = deflate_server(default_params());
+      let first = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &first_payload),
+      ));
+      assert_eq!(
+        first,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(plain),
+          Ev::End
+        ]
+      );
+
+      let split_match = [0xc2u8, 0x92, 0xcf, 0x01, 0x00];
+      let expected = vec![
+        0xec, 0xf3, 0xfa, 0x01, 0x08, 0x0f, 0x16, 0x1d, 0x24, 0x2b, 0x32, 0x39, 0x40, 0x47, 0x4e,
+        0x55, 0x5c, 0x63, 0x6a,
+      ];
+      let second = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &split_match),
+      ));
+      assert_eq!(
+        second,
+        [
+          Ev::Start(MessageKind::Binary, true),
+          Ev::Bin(expected),
+          Ev::End
+        ]
+      );
+    }
+
+    /// Test 5b: messages of 32 767, 32 768, 32 769 and 100 000 bytes of `H`
+    /// compressed at levels 0, 1, 6 and 9 over one connection per level under
+    /// context takeover all round-trip to their exact plaintext. Level 0
+    /// exercises stored blocks across the wrap.
+    #[test]
+    #[cfg_attr(
+      miri,
+      ignore = "compressor-driven volume across 32 KiB wraps; hand-built wrap vectors run under miri"
+    )]
+    fn window_wrap_at_volume_across_sizes_and_levels() {
+      let h = h_bytes(100_000);
+      for level in [0, 1, 6, 9] {
+        let mut peer = RefCompressor::with_level(level);
+        let mut conn = deflate_server(default_params());
+        for size in [32_767, 32_768, 32_769, 100_000] {
+          let plain = &h[..size];
+          let payload = peer.compress(plain);
+          let got = fold(drain(
+            &mut conn,
+            &frame(Opcode::Binary, true, true, &payload),
+          ));
+          assert_eq!(
+            got,
+            [
+              Ev::Start(MessageKind::Binary, true),
+              Ev::Bin(plain.to_vec()),
+              Ev::End
+            ],
+            "level {level}, size {size}"
+          );
+        }
+      }
+    }
+
+    /// Test 6: a payload that ends right after a 4-byte stored block's `LEN`
+    /// and `NLEN` (`04 00 fb ff`) — whether preceded by a final block or a
+    /// non-final block — cannot consume the receiver's `00 00 FF FF` sync tail
+    /// as application data, and closes with 1007.
+    #[test]
+    fn sync_tail_cannot_be_delivered_as_stored_block_data() {
+      use miniz_oxide::{DataFormat, inflate::stream::InflateState};
+
+      let bad_final = [
+        0xf3u8, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00, 0x04, 0x00, 0xfb, 0xff,
+      ];
+      let bad_non_final = [
+        0xf2u8, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x04, 0x00, 0xfb, 0xff,
+      ];
+      let twin_final = [
+        0xf3u8, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00, 0x04, 0x00, 0xfb, 0xff, 0x00, 0x00, 0xff,
+        0xff, 0x00,
+      ];
+      let twin_non_final = [
+        0xf2u8, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x04, 0x00, 0xfb, 0xff, 0x00, 0x00, 0xff, 0xff,
+        0x00,
+      ];
+
+      for (bad, twin) in [
+        (&bad_final[..], &twin_final[..]),
+        (&bad_non_final[..], &twin_non_final[..]),
+      ] {
+        let mut reference = InflateState::new_boxed(DataFormat::Raw);
+        assert_eq!(
+          stream_api_decodes_message(&mut reference, bad),
+          b"Hello\x00\x00\xff\xff"
+        );
+
+        let mut conn = deflate_server(default_params());
+        let got = fold(drain(&mut conn, &frame(Opcode::Binary, true, true, bad)));
+        assert_eq!(
+          got,
+          [
+            Ev::Start(MessageKind::Binary, true),
+            Ev::Closed(1007, false)
+          ],
+          "{bad:02x?}"
+        );
+
+        // Positive twin: when those four payload bytes are actually present on
+        // the wire followed by the empty sync-flush header octet, the message
+        // decodes.
+        let mut conn = deflate_server(default_params());
+        let got = fold(drain(&mut conn, &frame(Opcode::Binary, true, true, twin)));
+        assert_eq!(
+          got,
+          [
+            Ev::Start(MessageKind::Binary, true),
+            Ev::Bin(b"Hello\x00\x00\xff\xff".to_vec()),
+            Ev::End
+          ],
+          "{twin:02x?}"
+        );
+      }
+    }
+
+    /// Test 7: a final empty stored block (`BFINAL` set, `BTYPE` stored) whose
+    /// `LEN` and `NLEN` come from the receiver's `00 00 FF FF` sync tail
+    /// finishes with `TINFLStatus::Done` and is accepted, both alone (`01`)
+    /// and after a non-final block (`f2 48 cd c9 c9 07 04`) followed by a
+    /// takeover message.
+    #[test]
+    fn final_empty_stored_block_completed_by_sync_tail_decodes() {
+      let mut conn = deflate_server(default_params());
+      let got = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &[0x01]),
+      ));
+      assert_eq!(got, [Ev::Start(MessageKind::Binary, true), Ev::End]);
+      assert!(!conn.is_terminal());
+
+      let hello_bin = [
+        Ev::Start(MessageKind::Binary, true),
+        Ev::Bin(b"Hello".to_vec()),
+        Ev::End,
+      ];
+      let mut conn = deflate_server(default_params());
+      let first = fold(drain(
+        &mut conn,
+        &frame(
+          Opcode::Binary,
+          true,
+          true,
+          &[0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x04],
+        ),
+      ));
+      assert_eq!(first, hello_bin);
+      let second = fold(drain(
+        &mut conn,
+        &frame(Opcode::Binary, true, true, &RFC_TAKEOVER_HELLO),
+      ));
+      assert_eq!(second, hello_bin);
+      assert!(!conn.is_terminal());
     }
   }
 }
