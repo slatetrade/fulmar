@@ -35,6 +35,7 @@ extern crate std;
 mod macros;
 
 cfg_alloc! {
+  mod batch;
   mod classify;
   mod codec;
   mod encode;
@@ -51,6 +52,9 @@ mod raw;
 mod status;
 
 cfg_alloc! {
+  pub use batch::{
+    BatchBuilder, BatchError, BatchReplyError, CallError, Correlated, Correlator, Ticket,
+  };
   pub use classify::{ErrorObject, Inbound, Member, Message, Outcome, Refusal, classify};
   pub use codec::{Category, CodecError, DecodeError, EncodeError, JsonCodec, SerdeJson};
   pub use encode::{encode_call, encode_error_response, encode_notification};
