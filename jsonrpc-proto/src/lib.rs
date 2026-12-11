@@ -35,6 +35,7 @@ extern crate std;
 mod macros;
 
 cfg_alloc! {
+  mod classify;
   mod codec;
 }
 #[cfg(test)]
@@ -47,6 +48,7 @@ mod raw;
 mod status;
 
 cfg_alloc! {
+  pub use classify::{ErrorObject, Inbound, Member, Message, Outcome, Refusal, classify};
   pub use codec::{Category, CodecError, DecodeError, EncodeError, JsonCodec, SerdeJson};
 }
 pub use error_code::{ErrorCode, ErrorCodeKind};

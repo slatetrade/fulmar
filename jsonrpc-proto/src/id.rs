@@ -52,7 +52,7 @@ pub struct IdNumber<'a> {
 
 impl<'a> IdNumber<'a> {
   /// Wraps the raw JSON number token.
-  #[cfg_attr(not(test), allow(dead_code))]
+  #[cfg_attr(not(any(feature = "std", feature = "alloc")), allow(dead_code))]
   #[inline]
   pub(crate) const fn from_token(token: &'a str) -> Self {
     Self { token }

@@ -17,7 +17,7 @@ pub struct RawStr<'a> {
 
 impl<'a> RawStr<'a> {
   /// Wraps the unquoted escaped content of a JSON string token.
-  #[cfg_attr(not(test), allow(dead_code))]
+  #[cfg_attr(not(any(feature = "std", feature = "alloc")), allow(dead_code))]
   #[inline]
   pub(crate) const fn from_escaped(escaped: &'a str) -> Self {
     Self { escaped }
@@ -228,7 +228,7 @@ pub struct RawJson<'a> {
 
 impl<'a> RawJson<'a> {
   /// Wraps a complete, valid JSON value span.
-  #[cfg_attr(not(test), allow(dead_code))]
+  #[cfg_attr(not(any(feature = "std", feature = "alloc")), allow(dead_code))]
   #[inline]
   pub(crate) const fn from_span(span: &'a str) -> Self {
     Self { span }
