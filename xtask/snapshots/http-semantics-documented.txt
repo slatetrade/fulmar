@@ -429,11 +429,11 @@ http_semantics::grammar::ParameterisedList.recovering
 http_semantics::grammar::ParameterisedList.syntax
 http_semantics::grammar::ParameterisedList.unresolved
 http_semantics::grammar::ParameterisedList.valueless
-http_semantics::grammar::ParameterisedList<I>::member
-http_semantics::grammar::ParameterisedList<I>::next_line
-http_semantics::grammar::ParameterisedList<I>::opens_a_member
-http_semantics::grammar::ParameterisedList<I>::refuse
-http_semantics::grammar::ParameterisedList<I>::seek
+http_semantics::grammar::ParameterisedList<I, F>::member
+http_semantics::grammar::ParameterisedList<I, F>::next_line
+http_semantics::grammar::ParameterisedList<I, F>::opens_a_member
+http_semantics::grammar::ParameterisedList<I, F>::refuse
+http_semantics::grammar::ParameterisedList<I, F>::seek
 http_semantics::grammar::Params
 http_semantics::grammar::Params::Ended
 http_semantics::grammar::Params::Malformed

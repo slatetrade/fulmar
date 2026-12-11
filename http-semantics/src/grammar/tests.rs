@@ -206,6 +206,28 @@ fn a_supplied_predicate_admits_a_name_is_token_refuses() {
   assert!(walk.next().is_none());
 }
 
+// Each member-name rule is a walk of its own. The rule is a type parameter, so
+// two rules over ONE iterator type are two instantiations, each calling its
+// rule directly. While it was a `fn` pointer in a field, every rule shared one
+// instantiation per iterator type, and two `#[no_panic]` shims reaching it with
+// two different rules emptied both link proofs (slatetrade/fulmar#13). Put the
+// pointer back and the first assertion fails; the second is its control, a
+// comparison that does answer equal when the rule is the same.
+#[test]
+fn each_name_rule_is_a_walk_of_its_own() {
+  fn type_of<T: 'static>(_: &T) -> core::any::TypeId {
+    core::any::TypeId::of::<T>()
+  }
+  let lines = [b"text/html".as_slice()];
+  let syntax = ParamSyntax::Parameter;
+  let valueless = ValuelessParameter::Reported;
+  let tokens = parameterised_list_with(lines, is_token, syntax, valueless);
+  let media = parameterised_list_with(lines, crate::media::is_media_name, syntax, valueless);
+  assert_ne!(type_of(&tokens), type_of(&media));
+  let again = parameterised_list_with(lines, is_token, syntax, valueless);
+  assert_eq!(type_of(&tokens), type_of(&again));
+}
+
 #[test]
 fn parameterised_list_still_refuses_a_non_token_name() {
   let mut walk = parameterised_list([b"application/json".as_slice()], ParamSyntax::Parameter);

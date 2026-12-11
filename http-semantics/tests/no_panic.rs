@@ -12,7 +12,8 @@
 //! `no-panic` error naming the symbol.
 //!
 //! Coverage: `parameterised_list`, `parse_qvalue`, `weight_for`,
-//! `parse_http_date`, `format_imf_fixdate`, `HttpDate::from_unix_seconds`,
+//! `media::accept`, `parse_http_date`, `format_imf_fixdate`,
+//! `HttpDate::from_unix_seconds`,
 //! `parse_retry_after_from`, `RetryAfter::seconds_from`,
 //! `EntityTag::parse`, `TagList::parse`, `RangesSpecifier::parse`,
 //! `RangesSpecifier::resolve`, `ContentRange::parse`, `ContentRange::encode`,
@@ -34,7 +35,8 @@
 //! crate's only checked accumulation; the §12.5.1 weight selection, driven over
 //! the whole walk (the field's lines and the §5.2 join between them, the range
 //! iterator, each range's parameter walk and the candidate's, and the bounded
-//! per-instance match between the two); §5.6.7's two halves — the reader, three
+//! per-instance match between the two), and that range walk on its own, over
+//! the adapter the list walk's shim uses; §5.6.7's two halves — the reader, three
 //! fixed-column walks over an input whose length it fixes itself plus the epoch
 //! conversion behind them, and the writer, whose one bounds check stands
 //! between a caller's buffer and twenty-nine bytes; the way into an `HttpDate`
@@ -136,43 +138,37 @@
 //! `black_box`, a profile without LTO, a `no-panic` release that stops
 //! emitting the symbol — turns that step green and reds the build.
 //!
-//! # Two shims may not share one `fn`-pointer instantiation
+//! # A walk takes its rule as a type, never as a `fn` pointer
 //!
 //! The other way a shim here stops being provable, and unlike the one above it
 //! fails LOUDLY — on a shim you did not touch.
 //!
 //! A generic walk that takes its behaviour as a `fn(&[u8]) -> bool` POINTER
 //! rather than as a type parameter monomorphizes ONCE per iterator type, no
-//! matter how many different predicates are passed to it.
+//! matter how many different predicates are passed to it. Two `#[no_panic]`
+//! shims reaching that single instantiation with two different predicate
+//! VALUES leave the pointer un-constant-foldable — LLVM cannot devirtualize it,
+//! the indirect call survives, and the unwind edge it carries empties BOTH
+//! proofs at once. The link reds naming both shims, and the one you just
+//! edited is not necessarily the cause: the fault belongs to the PAIR.
+//!
 //! `grammar::parameterised_list` and the
-//! `parameterised_list_with(…, is_media_name)` behind `media::accept` are that
-//! case: driven from the same adapter they are one and the same
-//! `ParameterisedList<…>`. Two `#[no_panic]` shims reaching that single
-//! instantiation with two different predicate VALUES leave the pointer
-//! un-constant-foldable — LLVM cannot devirtualize it, the indirect call
-//! survives, and the unwind edge it carries empties BOTH proofs at once.
+//! `parameterised_list_with(…, is_media_name)` behind `media::accept` were that
+//! case while the walker carried its member-name rule as a pointer. Measured:
+//! giving [`shim_weight_for`] a field's LINES to walk through `Copied` red the
+//! fat-LTO link naming [`shim_parameterised_list`] beside it, removing either
+//! shim made the build link clean again, and a shim reaching the walk directly
+//! through `accept` did the same (slatetrade/fulmar#13). The rule is a type parameter
+//! now, so each rule is an instantiation of its own that calls its rule
+//! directly, whatever adapter drives it. [`shim_accept`] is that last shape —
+//! `accept` over `Copied`, the adapter [`shim_parameterised_list`] uses — and
+//! the step that links this file fails if the two still share a walk.
 //!
-//! So the link reds naming BOTH of them, and nothing in either body says why.
-//! Giving [`shim_weight_for`] a field's LINES to walk is what reds
-//! [`shim_parameterised_list`] beside it; that is how this was found. A shim
-//! your change never touched appearing in the failure is EXPECTED here rather
-//! than a second bug, and the shim you just edited is not necessarily the
-//! cause: the fault belongs to the PAIR, not to either one. Removing either of
-//! the two named shims makes the whole build link clean again — measured both
-//! ways round, and it is the confirmation that this is what you are looking at.
-//!
-//! The remedy is ONE ADAPTER TYPE PER SHIM, so each gets its own instantiation
-//! and each devirtualizes its own predicate: [`shim_parameterised_list`] drives
-//! the walk through `Copied`, [`shim_weight_for`] through `Map`. A third shim
-//! over one of those walks needs a third. The mechanism, the measurement behind
-//! it, and the `clippy::map_clone` allow that stops the difference being tidied
-//! back into `copied()` are recorded on [`shim_weight_for`] itself.
-//!
-//! Making the name rule a type parameter would remove the hazard by
-//! monomorphizing per predicate. It is deliberately not done: it changes the
-//! walker's signature with the crates built on it, and costs code size on
-//! exactly the no-alloc tier this crate exists for. Filed as a follow-up rather
-//! than owed — this subsection is what states the problem it would solve.
+//! The `negotiation` walk never carried the hazard: its element rule is an enum
+//! matched inside. Its shims still drive it through an adapter each — `Copied`,
+//! `Map` and `Cloned` — as a precaution rather than a requirement: should
+//! either walk take its rule as a pointer again, no two of them share an
+//! instantiation to empty together.
 //!
 //! # Running it
 //!
@@ -240,7 +236,7 @@ use http_semantics::{
   grammar::{
     CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, parameterised_list,
   },
-  media::{media_type, mime_content_type, weight_for},
+  media::{accept, media_type, mime_content_type, weight_for},
   method::{is_idempotent, is_safe},
   multipart::{Event, Framer, MultipartError},
   negotiation::{
@@ -505,24 +501,13 @@ no_panic_shim! {
   ///
   /// Returns the weight so nothing here is optimized out as unused.
   ///
-  /// `map(|line| *line)` where `copied()` reads better, and clippy says so —
-  /// hence the `allow`, which is the guardrail rather than an untidiness. The
-  /// walker carries its member-name rule as a `fn(&[u8]) -> bool` POINTER, not
-  /// as a generic parameter, so `parameterised_list(lines.iter().copied())` and
-  /// the `parameterised_list_with(…, is_media_name)` behind `accept` are the
-  /// SAME `ParameterisedList<Copied<Iter<'_, &[u8]>>>` instantiation. Two
-  /// `#[no_panic]` shims reaching one instantiation with two different
-  /// predicate values leave the pointer un-constant-foldable: LLVM keeps the
-  /// indirect call, its unwind edge survives, and BOTH shims fail to link —
-  /// `shim_parameterised_list` included, which is how this was found. A
-  /// distinct adapter type gives each shim its own instantiation, the predicate
-  /// devirtualizes in each, and both prove. Between the two shims `Copied` and
-  /// `Map` are both covered, so nothing is lost by the split. Measured, not
-  /// assumed: with `copied()` here the fat-LTO link fails naming both shims.
-  #[allow(clippy::map_clone)]
+  /// `copied()`, the adapter `shim_parameterised_list` drives the walker with:
+  /// once a pairing that failed the fat-LTO link naming both shims, while the
+  /// walker carried its member-name rule as a `fn` pointer. The module doc's
+  /// section on `fn` pointers says why it cannot now.
   fn shim_weight_for(candidate: &[u8], lines: &[&[u8]]) -> u16 {
     match media_type(candidate) {
-      Ok(m) => match weight_for(&m, lines.iter().map(|line| *line)) {
+      Ok(m) => match weight_for(&m, lines.iter().copied()) {
         Ok(w) => w.thousandths(),
         Err(_) => 0,
       },
@@ -706,6 +691,63 @@ fn weight_for_is_panic_free() {
     ),
     0
   );
+}
+
+no_panic_shim! {
+  /// Shim over `media::accept` — the §12.5.1 range walk on its own, over a
+  /// field's LINES and through `Copied`, the adapter `shim_parameterised_list`
+  /// drives the same walker with.
+  ///
+  /// That pairing is the shape slatetrade/fulmar#13 measured failing the fat-LTO
+  /// link, naming both shims, while the walker's member-name rule was a `fn`
+  /// pointer: `is_token` behind `parameterised_list` and `is_media_name` behind
+  /// this entry point shared one instantiation per iterator type. Each rule is
+  /// an instantiation of its own now, and this shim is what holds that at the
+  /// link — the module doc's section on `fn` pointers has the mechanism.
+  ///
+  /// Returns what it read, so a call whose result is dead cannot take the
+  /// shim's body with it.
+  fn shim_accept(lines: &[&[u8]]) -> usize {
+    let mut seen = 0usize;
+    for range in accept(lines.iter().copied()) {
+      let Ok(range) = range else { break };
+      seen = seen.wrapping_add(range.ty().map_or(0, str::len));
+      seen = seen.wrapping_add(range.subtype().map_or(0, str::len));
+      seen = seen.wrapping_add(usize::from(range.weight().thousandths()));
+    }
+    seen
+  }
+}
+
+#[test]
+fn accept_is_panic_free() {
+  // One range, and the default weight §12.4.2 gives it.
+  assert_eq!(shim_accept(black_box(&[b"text/html".as_slice()])), 1008);
+  // Over the §5.2 join, and each wildcard shape: `*/*` names neither half and
+  // `type/*` names its type alone.
+  assert_eq!(
+    shim_accept(black_box(&[b"text/html;q=0.5".as_slice(), b"*/*;q=0.1"])),
+    608
+  );
+  assert_eq!(shim_accept(black_box(&[b"text/*;q=0.75".as_slice()])), 754);
+  // A quoted value opened on one line and closed on the next, which latches
+  // the walk with that parameter's fault before any range is handed over.
+  assert_eq!(
+    shim_accept(black_box(&[
+      b"text/html;boundary=\"a".as_slice(),
+      b"b\";q=0.5"
+    ])),
+    0
+  );
+  // A name that is not `type "/" subtype`, a weight that is not a `qvalue`,
+  // bytes no `token` holds, and no field line at all.
+  assert_eq!(shim_accept(black_box(&[b"text".as_slice()])), 0);
+  assert_eq!(shim_accept(black_box(&[b"text/html;q=1.5".as_slice()])), 0);
+  assert_eq!(
+    shim_accept(black_box(&[[0xffu8, 0x2f, 0x61].as_slice()])),
+    0
+  );
+  assert_eq!(shim_accept(black_box(&[])), 0);
 }
 
 // ── HTTP-date, both halves ────────────────────────────────────────────────────
@@ -1953,11 +1995,12 @@ no_panic_shim! {
   ///
   /// Driven through `Copied`, and every other shim over this module through an
   /// adapter of its own, for the reason this file's `fn`-pointer section gives:
-  /// two shims sharing ONE instantiation of a generic walk is the shape that
-  /// empties both proofs at once. The walk here carries no `fn` pointer for an
-  /// indirect call to survive on — its element rule is an enum matched inside —
-  /// so this is the remedy applied where the hazard is not currently present,
-  /// which keeps the proof from depending on that staying true.
+  /// two shims sharing ONE instantiation of a walk that calls its rule through
+  /// a pointer is the shape that empties both proofs at once. The walk here
+  /// carries no `fn` pointer for an indirect call to survive on — its element
+  /// rule is an enum matched inside — so this is the remedy applied where the
+  /// hazard is not currently present, which keeps the proof from depending on
+  /// that staying true.
   ///
   /// Returns what it read, so a call whose result is dead cannot take the
   /// shim's body with it.
@@ -2028,10 +2071,11 @@ no_panic_shim! {
   /// `shim_accept_encoding` drives the first of.
   ///
   /// `map(|line| *line)` where `copied()` reads better, and clippy says so, for
-  /// the reason `shim_weight_for` records at length: one adapter type per shim
-  /// keeps each its own instantiation of the generic walk beneath it, so no two
-  /// proofs here can be emptied together. Between the two shims `Copied` and
-  /// `Map` are both covered.
+  /// the precaution `shim_accept_encoding` gives and this file's `fn`-pointer
+  /// section explains: one adapter type per shim keeps each its own
+  /// instantiation of the generic walk beneath it, so no two proofs here could
+  /// be emptied together even if that walk took its rule as a pointer. Between
+  /// the two shims `Copied` and `Map` are both covered.
   ///
   /// Returns what it read, so a call whose result is dead cannot take the
   /// shim's body with it.
@@ -2095,9 +2139,9 @@ no_panic_shim! {
   /// unproven leaf whatever it forwards to today.
   ///
   /// `cloned()` for the third adapter type, so this shim's instantiation of the
-  /// walk is its own — see `shim_weight_for` for the measurement behind one
-  /// adapter per shim. Between the three, `Copied`, `Map` and `Cloned` are all
-  /// covered.
+  /// walk is its own — see this file's `fn`-pointer section for the measurement
+  /// behind one adapter per shim. Between the three, `Copied`, `Map` and
+  /// `Cloned` are all covered.
   ///
   /// # Why this body is not `shim_accept_encoding`'s
   ///
@@ -2167,9 +2211,9 @@ no_panic_shim! {
   /// `Vary = #( "*" / field-name )`, which is the module's other walk: no
   /// `[ weight ]` bracket, and an element rule of its own.
   ///
-  /// `copied()` rather than a fourth adapter type, and that is not the rule
-  /// this file's `fn`-pointer section states being broken. That rule is about
-  /// two shims reaching ONE instantiation; `vary` is a different generic
+  /// `copied()` rather than a fourth adapter type, and that is not the
+  /// precaution this file's `fn`-pointer section describes being dropped. It is
+  /// about two shims reaching ONE instantiation; `vary` is a different generic
   /// function from the walk `shim_accept_encoding` drives, so at the same
   /// adapter the two are still two instantiations and neither can empty the
   /// other.
@@ -2721,9 +2765,8 @@ fn byte_ranges_reader_is_panic_free() {
 // left to be inferred: the parameters of the media type it gets back.
 // `MediaType::params` is one match over the two grammars a media type can be
 // spelled in, and its HTTP arm is the RFC 9110 §5.6.6 list walk that
-// `shim_parameterised_list` and `shim_weight_for` already own, each through an
-// adapter type of its own (the module doc's section on `fn` pointers says why).
-// That walk is reached from those two shims and from no third, so this one stops
+// `shim_parameterised_list`, `shim_weight_for` and `shim_accept` already own.
+// That walk is reached from those three and needs no fourth, so this one stops
 // at what `mime_content_type` walks itself: the line-break refusal,
 // `type "/" subtype`, and every parameter, which the function reads to the end
 // before it answers. That is the whole of RFC 2045's walk, and none of it goes

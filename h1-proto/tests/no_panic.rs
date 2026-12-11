@@ -53,8 +53,8 @@
 //! injected into `http_semantics::media::parse_qvalue` reddened the link naming
 //! two shims and one injected into `http_semantics::grammar::is_token`
 //! reddened it naming two more. What changed is which crate owns the proof, not
-//! whether one exists. The `fn`-pointer hazard those three carry travelled with
-//! them and is documented where they now live.
+//! whether one exists. The `fn`-pointer hazard those three carried travelled
+//! with them, and is documented where they now live, with what closed it.
 //!
 //! Five paths are exercised as **smoke tests only** (NOT link-checked), each
 //! for a reason recorded at its own section: `parse_request_line` and
