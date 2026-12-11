@@ -393,18 +393,27 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
     }
     // The hint is a guess; the compressed worst case for a tiny payload can exceed
     // it. proto preflights the buffer before mutating its compressor, so on
-    // `BufferTooSmall` we grow to exactly the reported size and retry — side-effect
-    // free, no double compression.
-    let mut size = payload_hint + websocket_proto::constants::MAX_FRAME_HEADER + 64;
+    // `BufferTooSmall` (or when `payload_hint + extra` exceeds `isize::MAX`) we
+    // reserve fallibly to `detail.needed()` and retry — side-effect free, no
+    // double compression.
+    let extra = websocket_proto::constants::MAX_FRAME_HEADER + 64;
+    let mut buf = Vec::new();
+    if let Some(initial) = payload_hint
+      .checked_add(extra)
+      .filter(|&n| n <= isize::MAX as usize)
+    {
+      reserve_zeroed(&mut buf, initial)?;
+    }
     loop {
-      let mut buf = vec![0u8; size];
       match encode(&mut self.conn, &mut buf) {
         Ok(n) => {
-          self.write_buf.extend_from_slice(&buf[..n]);
+          self
+            .write_buf
+            .extend_from_slice(buf.get(..n).unwrap_or(&[]));
           return Ok(());
         }
-        Err(EncodeError::BufferTooSmall(detail)) if detail.needed() > size => {
-          size = detail.needed();
+        Err(EncodeError::BufferTooSmall(detail)) if detail.needed() > buf.len() => {
+          reserve_zeroed(&mut buf, detail.needed())?;
         }
         Err(e) => return Err(e.into()),
       }
@@ -525,10 +534,15 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
   /// slot BEFORE polling: if the transport signals readiness between the poll and the
   /// register, `AtomicWaker` would forget it (a lost wakeup). Registering first means a
   /// readiness edge during [`poll_flush`](Self::poll_flush) wakes this
-  /// already-registered task. A stale registration on the `Ready` path is harmless.
+  /// already-registered task. Clears the slot on `Ready` so nothing stays registered
+  /// while the poller is not parked, leaving it armed only on `Pending`.
   fn poll_flush_writer(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     self.reactor.write.register(cx.waker());
-    self.poll_flush()
+    let poll = self.poll_flush();
+    if poll.is_ready() {
+      let _ = self.reactor.write.take();
+    }
+    poll
   }
 
   /// Backpressure gate shared by every send path: ready once the staged buffer is
@@ -552,10 +566,15 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
 
   /// The write half's backpressure gate. Registers in the reactor's write slot BEFORE
   /// polling, for the same register-before-poll reason as
-  /// [`poll_flush_writer`](Self::poll_flush_writer).
+  /// [`poll_flush_writer`](Self::poll_flush_writer), and clears the slot on `Ready`
+  /// so nothing stays registered while the poller is not parked.
   fn poll_ready_writer(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     self.reactor.write.register(cx.waker());
-    self.poll_ready()
+    let poll = self.poll_ready();
+    if poll.is_ready() {
+      let _ = self.reactor.write.take();
+    }
+    poll
   }
 
   /// Records the first write fault, fails everything queued, and wakes both halves
@@ -636,8 +655,18 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
 
   /// The read pump: drive the connection until a data message completes, the
   /// connection closes (`None`), or an error surfaces. Also flushes pongs / the
-  /// close echo so they go out even when the caller only reads.
+  /// close echo so they go out even when the caller only reads. Clears the read
+  /// slot on `Ready` so a completed poll leaves nothing registered against an
+  /// independent writer drain, keeping it armed only on `Pending`.
   fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Message, Error>>> {
+    let poll = self.poll_next_loop(cx);
+    if poll.is_ready() {
+      let _ = self.reactor.read.take();
+    }
+    poll
+  }
+
+  fn poll_next_loop(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Message, Error>>> {
     let mut reads_this_poll = 0usize;
     loop {
       if let Some(kind) = self.poisoned {
@@ -646,8 +675,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       // Register in the reactor's read slot BEFORE any transport poll below. If the
       // transport (read OR the write side we flush) signals readiness between a poll
       // and a register, `AtomicWaker` would forget it; registering first means any
-      // readiness edge — or a `wake_both` from a writer drain — wakes this task. A
-      // stale registration on a `Ready` return is harmless.
+      // readiness edge — or a `wake_both` from a writer drain — wakes this task.
+      // `poll_next` clears the slot on `Ready` so nothing stays registered while
+      // the poller is not parked.
       self.reactor.read.register(cx.waker());
       // Decode buffered input, then drain proto transmits (pong/echo/Close) into
       // the ordered write buffer. A protocol failure is terminal: record it so a
@@ -757,6 +787,17 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       }
     }
   }
+}
+
+fn reserve_zeroed(buf: &mut Vec<u8>, target_len: usize) -> Result<(), Error> {
+  let Some(additional) = target_len.checked_sub(buf.len()).filter(|&n| n > 0) else {
+    return Ok(());
+  };
+  buf
+    .try_reserve_exact(additional)
+    .map_err(|_| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?;
+  buf.resize(target_len, 0);
+  Ok(())
 }
 
 /// An established WebSocket connection over `S`.
@@ -912,7 +953,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
     self.ready().await?;
     self
       .inner
-      .encode_into_buf(text.len() * 2, |c, o| c.encode_text_compressed(text, o))?;
+      .encode_into_buf(text.len().checked_mul(2).unwrap_or(usize::MAX), |c, o| {
+        c.encode_text_compressed(text, o)
+      })?;
     self.flush().await
   }
 
@@ -923,7 +966,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
     self.ready().await?;
     self
       .inner
-      .encode_into_buf(data.len() * 2, |c, o| c.encode_binary_compressed(data, o))?;
+      .encode_into_buf(data.len().checked_mul(2).unwrap_or(usize::MAX), |c, o| {
+        c.encode_binary_compressed(data, o)
+      })?;
     self.flush().await
   }
 

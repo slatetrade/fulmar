@@ -270,9 +270,11 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
     let inner = self.inner.clone();
     self
       .send_encoded(false, || {
-        encode_with(&inner, text.len().saturating_mul(2), |conn, out| {
-          conn.encode_text_compressed(text, out)
-        })
+        encode_with(
+          &inner,
+          text.len().checked_mul(2).unwrap_or(usize::MAX),
+          |conn, out| conn.encode_text_compressed(text, out),
+        )
       })
       .await
   }
@@ -290,9 +292,11 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
     let inner = self.inner.clone();
     self
       .send_encoded(false, || {
-        encode_with(&inner, data.len().saturating_mul(2), |conn, out| {
-          conn.encode_binary_compressed(data, out)
-        })
+        encode_with(
+          &inner,
+          data.len().checked_mul(2).unwrap_or(usize::MAX),
+          |conn, out| conn.encode_binary_compressed(data, out),
+        )
       })
       .await
   }
@@ -329,16 +333,16 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
     if inner.closed.is_some() {
       return Some(Error::Closed);
     }
-    if inner
-      .pending_write
-      .as_ref()
-      .is_some_and(|w| w.carries_close)
-      || inner.conn.is_terminal()
+    if inner.conn.is_terminal()
       || inner.staged_close.is_some()
       || (!allow_during_local_close
         && (inner.conn.close_sent()
           || inner.close_owed.is_some()
-          || inner.close_flushed_at.is_some()))
+          || inner.close_flushed_at.is_some()
+          || inner
+            .pending_write
+            .as_ref()
+            .is_some_and(|w| w.carries_close)))
     {
       return Some(websocket_proto::connection::EncodeError::Closing.into());
     }

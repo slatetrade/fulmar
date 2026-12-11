@@ -1294,3 +1294,244 @@ async fn liveness_accessors_read_without_locking_connection_mutex() {
   assert_eq!(read_half.last_pong(), expected_pong);
   drop(raw_server);
 }
+
+struct MockTransport {
+  inbound: VecDeque<u8>,
+  writes: Vec<u8>,
+  pings_left: usize,
+  reads: usize,
+}
+
+impl MockTransport {
+  fn with_pings(pings: usize) -> Self {
+    Self {
+      inbound: VecDeque::new(),
+      writes: Vec::new(),
+      pings_left: pings,
+      reads: 0,
+    }
+  }
+
+  fn with_inbound(bytes: &[u8]) -> Self {
+    Self {
+      inbound: bytes.iter().copied().collect(),
+      writes: Vec::new(),
+      pings_left: 0,
+      reads: 0,
+    }
+  }
+}
+
+impl futures_util::AsyncRead for MockTransport {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<std::io::Result<usize>> {
+    if !self.inbound.is_empty() {
+      let mut n = 0;
+      while n < buf.len() {
+        let Some(b) = self.inbound.pop_front() else {
+          break;
+        };
+        buf[n] = b;
+        n += 1;
+      }
+      self.reads += 1;
+      return Poll::Ready(Ok(n));
+    }
+    if self.pings_left > 0 {
+      assert!(buf.len() >= 2);
+      buf[0] = 0x89;
+      buf[1] = 0x00;
+      self.pings_left -= 1;
+      self.reads += 1;
+      return Poll::Ready(Ok(2));
+    }
+    Poll::Pending
+  }
+}
+
+impl futures_util::AsyncWrite for MockTransport {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    self.writes.extend_from_slice(buf);
+    Poll::Ready(Ok(buf.len()))
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+#[test]
+fn flush_ready_then_one_ping_poll_next_wakes_zero_times() {
+  use futures_util::{Sink as _, Stream as _};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  for use_ready in [false, true] {
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+      MockTransport::with_pings(1),
+      &Negotiated::none(),
+      &ClientOptions::default(),
+      Vec::new(),
+    );
+    let waker = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let raw = Waker::from(waker.clone());
+    let mut cx = Context::from_waker(&raw);
+
+    if use_ready {
+      assert!(matches!(
+        Pin::new(&mut ws).poll_ready(&mut cx),
+        Poll::Ready(Ok(()))
+      ));
+    } else {
+      assert!(matches!(
+        Pin::new(&mut ws).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+      ));
+    }
+    assert!(matches!(
+      Pin::new(&mut ws).poll_next(&mut cx),
+      Poll::Pending
+    ));
+    assert_eq!(ws.inner.stream.reads, 1);
+    assert_eq!(ws.inner.stream.writes.len(), 6);
+    assert_eq!(
+      waker.0.load(Ordering::SeqCst),
+      0,
+      "Ready writer gate must clear write waker before subsequent poll_next"
+    );
+  }
+}
+
+#[test]
+fn flush_ready_then_32_ping_poll_next_wakes_once_at_budget() {
+  use futures_util::{Sink as _, Stream as _};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_pings(usize::MAX),
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+  let waker = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let raw = Waker::from(waker.clone());
+  let mut cx = Context::from_waker(&raw);
+
+  assert!(matches!(
+    Pin::new(&mut ws).poll_flush(&mut cx),
+    Poll::Ready(Ok(()))
+  ));
+  assert!(matches!(
+    Pin::new(&mut ws).poll_next(&mut cx),
+    Poll::Pending
+  ));
+  assert_eq!(ws.inner.stream.reads, READ_BUDGET);
+  assert_eq!(ws.inner.stream.writes.len(), READ_BUDGET * 6);
+  assert_eq!(
+    waker.0.load(Ordering::SeqCst),
+    1,
+    "only READ_BUDGET self-wake may fire after Ready flush()"
+  );
+}
+
+#[test]
+fn split_read_ready_then_writer_drain_wakes_reader_zero_times() {
+  use futures_util::{Sink as _, Stream as _};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_inbound(&[0x81, 0x02, b'o', b'k']),
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+  let (mut rh, mut wh) = ws.split();
+
+  let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let rw = Waker::from(reader.clone());
+  let mut rcx = Context::from_waker(&rw);
+  let msg = Pin::new(&mut rh).poll_next(&mut rcx);
+  assert!(matches!(msg, Poll::Ready(Some(Ok(Message::Text(ref t)))) if t == "ok"));
+  assert_eq!(reader.0.load(Ordering::SeqCst), 0);
+
+  let writer = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let ww = Waker::from(writer.clone());
+  let mut wcx = Context::from_waker(&ww);
+  assert!(matches!(
+    Pin::new(&mut wh).poll_ready(&mut wcx),
+    Poll::Ready(Ok(()))
+  ));
+  Pin::new(&mut wh)
+    .start_send(Message::Text("hi".into()))
+    .unwrap();
+  assert!(matches!(
+    Pin::new(&mut wh).poll_flush(&mut wcx),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(
+    reader.0.load(Ordering::SeqCst),
+    0,
+    "writer drain after Ready ReadHalf::next() must wake reader zero times"
+  );
+}
+
+#[cfg(feature = "deflate")]
+#[test]
+fn encode_into_buf_oversized_hint_preflights_before_allocating() {
+  use websocket_proto::connection::EncodeError;
+
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_pings(0),
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+  let err = ws
+    .inner
+    .encode_into_buf((isize::MAX as usize) + 1, |conn, out| {
+      conn.encode_text_compressed("hello", out)
+    })
+    .unwrap_err();
+  assert!(
+    matches!(err, Error::Encode(EncodeError::CompressionUnavailable)),
+    "expected CompressionUnavailable before allocation, got {err:?}"
+  );
+}
+
+#[test]
+fn encode_into_buf_oom_returns_out_of_memory_error_without_panic() {
+  use websocket_proto::{BufferTooSmallDetail, connection::EncodeError};
+
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_pings(0),
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+  let needed = (isize::MAX as usize) + 1;
+  for hint in [0, needed] {
+    let err = ws
+      .inner
+      .encode_into_buf(hint, |_, out| {
+        Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+          needed,
+          out.len(),
+        )))
+      })
+      .unwrap_err();
+    assert!(
+      matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory),
+      "expected OutOfMemory for hint={hint}, got {err:?}"
+    );
+  }
+}

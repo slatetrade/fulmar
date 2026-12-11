@@ -570,9 +570,11 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub async fn send_text_compressed(&mut self, text: &str) -> Result<(), Error> {
     send_frame(&self.inner, &self.doorbell, || {
-      encode_with(&self.inner, text.len().saturating_mul(2), |conn, out| {
-        conn.encode_text_compressed(text, out)
-      })
+      encode_with(
+        &self.inner,
+        text.len().checked_mul(2).unwrap_or(usize::MAX),
+        |conn, out| conn.encode_text_compressed(text, out),
+      )
     })
     .await
   }
@@ -586,9 +588,11 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub async fn send_binary_compressed(&mut self, data: &[u8]) -> Result<(), Error> {
     send_frame(&self.inner, &self.doorbell, || {
-      encode_with(&self.inner, data.len().saturating_mul(2), |conn, out| {
-        conn.encode_binary_compressed(data, out)
-      })
+      encode_with(
+        &self.inner,
+        data.len().checked_mul(2).unwrap_or(usize::MAX),
+        |conn, out| conn.encode_binary_compressed(data, out),
+      )
     })
     .await
   }
@@ -668,6 +672,17 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   }
 }
 
+fn reserve_zeroed(buf: &mut Vec<u8>, target_len: usize) -> Result<(), Error> {
+  let Some(additional) = target_len.checked_sub(buf.len()).filter(|&n| n > 0) else {
+    return Ok(());
+  };
+  buf
+    .try_reserve_exact(additional)
+    .map_err(|_| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?;
+  buf.resize(target_len, 0);
+  Ok(())
+}
+
 /// Encodes one frame under a short borrow into an owned buffer.
 pub(super) fn encode_with<Ro: role::Role, S>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
@@ -687,14 +702,21 @@ pub(super) fn encode_with<Ro: role::Role, S>(
   }
   // The hint is a guess; the compressed worst case for a tiny payload (0..=4 B)
   // exceeds `2 * len + MAX_FRAME_HEADER + 64`. The protocol preflights the
-  // buffer before mutating its compressor, so resizing to `detail.needed()` and
-  // retrying once has no side effect.
+  // buffer before mutating its compressor, so probing `&mut []` when the
+  // hint overflows or exceeds `isize::MAX` and reserving fallibly to
+  // `detail.needed()` avoids panics and premature allocation errors.
   let extra = websocket_proto::constants::MAX_FRAME_HEADER + 64;
-  let mut buf = vec![0u8; payload_hint.saturating_add(extra)];
+  let mut buf = Vec::new();
+  if let Some(initial) = payload_hint
+    .checked_add(extra)
+    .filter(|&n| n <= isize::MAX as usize)
+  {
+    reserve_zeroed(&mut buf, initial)?;
+  }
   let n = match encode(&mut inner.conn, &mut buf) {
     Ok(n) => n,
-    Err(EncodeError::BufferTooSmall(detail)) => {
-      buf.resize(detail.needed(), 0);
+    Err(EncodeError::BufferTooSmall(detail)) if detail.needed() > buf.len() => {
+      reserve_zeroed(&mut buf, detail.needed())?;
       encode(&mut inner.conn, &mut buf)?
     }
     Err(e) => return Err(e.into()),
@@ -703,7 +725,7 @@ pub(super) fn encode_with<Ro: role::Role, S>(
   // `buf.capacity() >= buf.len() == n`, so the subtraction cannot overflow;
   // release the `2 * len` headroom left behind by compressible payloads while
   // leaving plain sends (whose spare capacity is at most `extra`) untouched.
-  if buf.capacity() - n > extra {
+  if buf.capacity().saturating_sub(n) > extra {
     buf.shrink_to_fit();
   }
   Ok(buf)
