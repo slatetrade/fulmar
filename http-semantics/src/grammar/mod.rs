@@ -443,7 +443,7 @@ pub fn scan_quoted(value: &[u8], at: usize, escape: bool) -> QuotedScan {
     at = at.saturating_add(1);
     if escape {
       // `quoted-pair`: this byte is data whatever it is.
-      if !(byte == b'\t' || byte == b' ' || is_field_vchar(byte)) {
+      if !is_quoted_pair_octet(byte) {
         return QuotedScan::Invalid;
       }
       escape = false;
@@ -454,6 +454,154 @@ pub fn scan_quoted(value: &[u8], at: usize, escape: bool) -> QuotedScan {
       b'\\' => escape = true,
       b if b == b'\t' || b == b' ' || is_field_vchar(b) => {}
       _ => return QuotedScan::Invalid,
+    }
+  }
+}
+
+/// The octet RFC 9110 §5.6.4's `quoted-pair` admits behind its backslash —
+/// `quoted-pair    = "\" ( HTAB / SP / VCHAR / obs-text )` — in a
+/// quoted-string and in a §5.6.5 `comment` alike, so [`scan_quoted`] and
+/// [`comment_end`] share this one statement of it.
+const fn is_quoted_pair_octet(b: u8) -> bool {
+  b == b'\t' || b == b' ' || is_field_vchar(b)
+}
+
+/// RFC 9110 §5.6.5 `ctext`: an octet that may stand unescaped inside a
+/// comment.
+///
+/// `ctext          = HTAB / SP / %x21-27 / %x2A-5B / %x5D-7E / obs-text`, so
+/// every `VCHAR` but the two parentheses and the backslash, which a comment
+/// reaches only through arms of their own — the nesting and the `quoted-pair`.
+/// DEL and every other CTL are excluded, and `obs-text` is admitted.
+const fn is_ctext(b: u8) -> bool {
+  matches!(b, b'\t' | b' ' | 0x21..=0x27 | 0x2A..=0x5B | 0x5D..=0x7E | 0x80..=0xFF)
+}
+
+/// How deep RFC 9110 §5.6.5 comments may nest before [`comment_end`] refuses
+/// one, counting the outermost as the first level.
+///
+/// `comment = "(" *( ctext / quoted-pair / comment ) ")"` names itself, and RFC
+/// 9110 bounds the nesting nowhere, so this is a bound of the READER rather
+/// than of the grammar — a constant of the parse, published rather than
+/// configurable. The walk keeps its depth in a counter and costs the same at
+/// any depth; the bound is for what comes AFTER it. Every comment this reader
+/// accepts nests at most this deep, so a consumer that walks one recursively —
+/// to strip it, to print it, to find a product inside it — has a recursion
+/// this crate has already bounded, where a hostile field's `((((…` would
+/// otherwise set the depth of the consumer's stack.
+///
+/// Thirty-two is far past what the fields that carry comments write: a
+/// `User-Agent` or a `Server` (§10.1.5, §10.2.4) nests one level, now and then
+/// two. A comment nested deeper is refused as [`CommentError::TooDeep`] rather
+/// than read in part.
+pub const MAX_COMMENT_DEPTH: usize = 32;
+
+/// Why [`comment_end`] could not read a comment.
+///
+/// Each variant is a fault in the bytes, apart from
+/// [`TooDeep`](Self::TooDeep), which is this reader's own bound.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CommentError {
+  /// No `(` stands where the comment was to begin. RFC 9110 §5.6.5's
+  /// production opens with one, and a field's grammar puts a `comment` at a
+  /// position, so a caller asks this where that grammar does.
+  #[error("no comment opens here")]
+  NotAComment,
+  /// The value ended inside the comment: before the `)` that closes the
+  /// outermost level, or straight after a backslash whose octet never came.
+  #[error("comment is never closed")]
+  Unterminated,
+  /// An octet that none of `ctext`, a `quoted-pair` and a nested `comment`
+  /// admits — a CTL or DEL standing bare, or one standing behind a backslash.
+  #[error("octet forbidden inside a comment")]
+  InvalidOctet,
+  /// A `(` that would open a level past [`MAX_COMMENT_DEPTH`].
+  #[error("comment nests deeper than this reader reads")]
+  TooDeep,
+}
+
+/// The end of the RFC 9110 §5.6.5 `comment` that opens at `at`: the offset just
+/// past its closing `)`, so the comment's extent is `at..end` and a field's
+/// walk resumes at `end`.
+///
+/// ```text
+/// comment        = "(" *( ctext / quoted-pair / comment ) ")"
+/// ctext          = HTAB / SP / %x21-27 / %x2A-5B / %x5D-7E / obs-text
+/// quoted-pair    = "\" ( HTAB / SP / VCHAR / obs-text )
+/// ```
+///
+/// RFC 9110 §5.6.5: "Comments can be included in some HTTP fields by
+/// surrounding the comment text with parentheses.  Comments are only allowed in
+/// fields containing `comment` as part of their field value definition." So
+/// `at` is a position the caller's own field grammar puts a `comment` at — in
+/// §10.1.5's `User-Agent`, §10.2.4's `Server` or §7.6.3's `Via` — and a `(`
+/// anywhere else is that field's business rather than a comment.
+///
+/// # Nesting, counted and bounded
+///
+/// The production names itself, so comments nest. The depth is a counter
+/// rather than a recursion — a recursive walk over a peer's bytes is a stack
+/// whose depth the peer chooses, and a `no_std` target has none to spare — and
+/// the counter stops at [`MAX_COMMENT_DEPTH`], which says why it is bounded at
+/// all.
+///
+/// # A `quoted-pair` is data
+///
+/// RFC 9110 §5.6.4: "The backslash octet (`\`) can be used as a single-octet
+/// quoting mechanism within quoted-string and comment constructs." So `\)`
+/// closes nothing, `\(` opens nothing, and `\\` is one backslash of comment
+/// text. The extent is handed back with every escape in place: what the text of
+/// a comment MEANS is its field's question, as it is for a quoted-string's.
+///
+/// # Errors
+///
+/// - [`CommentError::NotAComment`] when `value` holds no `(` at `at`, an `at`
+///   past its end included.
+/// - [`CommentError::Unterminated`] when the value ends before the outermost
+///   level closes, or straight after a backslash.
+/// - [`CommentError::InvalidOctet`] at the first octet that is no `ctext`,
+///   parenthesis or backslash, or that stands behind a backslash a
+///   `quoted-pair` does not admit it behind.
+/// - [`CommentError::TooDeep`] at the `(` that would open level
+///   `MAX_COMMENT_DEPTH + 1`.
+///
+/// The first fault in the value's own order is the one reported.
+pub fn comment_end(value: &[u8], at: usize) -> Result<usize, CommentError> {
+  if value.get(at) != Some(&b'(') {
+    return Err(CommentError::NotAComment);
+  }
+  let mut depth: usize = 1;
+  let mut at = at.saturating_add(1);
+  loop {
+    let Some(&byte) = value.get(at) else {
+      return Err(CommentError::Unterminated);
+    };
+    at = at.saturating_add(1);
+    match byte {
+      b'(' => {
+        if depth >= MAX_COMMENT_DEPTH {
+          return Err(CommentError::TooDeep);
+        }
+        depth = depth.saturating_add(1);
+      }
+      b')' => {
+        depth = depth.saturating_sub(1);
+        if depth == 0 {
+          return Ok(at);
+        }
+      }
+      b'\\' => {
+        let Some(&escaped) = value.get(at) else {
+          return Err(CommentError::Unterminated);
+        };
+        if !is_quoted_pair_octet(escaped) {
+          return Err(CommentError::InvalidOctet);
+        }
+        at = at.saturating_add(1);
+      }
+      b if is_ctext(b) => {}
+      _ => return Err(CommentError::InvalidOctet),
     }
   }
 }

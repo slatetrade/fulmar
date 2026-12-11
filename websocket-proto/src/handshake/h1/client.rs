@@ -96,6 +96,24 @@ const TOO_MANY_SUBPROTOCOL_OFFERS: &str =
   "subprotocol offers exceed the 64 this crate reads from a peer";
 const _: () = assert!(crate::negotiation::MAX_SUBPROTOCOL_OFFERS == 64);
 
+/// RFC 9110 §10.1.4's `TE`, the one extra header name the client refuses
+/// outright although the handshake does not manage it. Lowercase, because the
+/// comparison is ASCII case-insensitive (RFC 9110 §5.1).
+const TE: &str = "te";
+
+/// The refusal of a `TE` among the extra headers, by name.
+///
+/// RFC 9110 §10.1.4: "A sender of TE MUST also send a `TE` connection option
+/// within the Connection header field (Section 7.6.1) to inform intermediaries
+/// not to forward this field." `Connection` is a header this handshake writes
+/// itself, stating RFC 9110 §7.8's `upgrade` option alone, and an extra naming
+/// it is refused as a managed collision — so no caller can send the option a
+/// `TE` owes. The field is refused here, at construction and in this crate's
+/// words, the way a managed name is, rather than left for `h1-proto`'s
+/// `open_upgrade` to refuse at encode time.
+const TE_NEEDS_ITS_CONNECTION_OPTION: &str =
+  "extra header TE needs a TE option in Connection, which the handshake writes itself";
+
 /// The comma-joined `Sec-WebSocket-Protocol` value, built ONCE by
 /// [`ClientHandshake::new`] and only read afterwards.
 ///
@@ -346,7 +364,9 @@ impl<'a> ClientOptions<'a> {
 
   /// Additional request headers (auth, origin, cookies). Names must be
   /// tokens, must not collide with the managed handshake headers, and
-  /// values must not contain CR/LF.
+  /// values must not contain CR/LF. `TE` is refused as well: RFC 9110
+  /// §10.1.4 sends it beside a `TE` option in `Connection`, and `Connection`
+  /// is a header the handshake writes itself.
   ///
   /// **How many, and how large, is the RECEIVING peer's limit rather than
   /// this one**: nothing here is bounded — a large head violates nothing, and
@@ -717,6 +737,15 @@ impl<'a> ClientHandshake<'a> {
       .extra_headers
       .validate_no_managed_collision(&[])
       .map_err(invalid)?;
+    // A `TE` owes an option in the `Connection` this handshake writes, which no
+    // extra can reach — see `TE_NEEDS_ITS_CONNECTION_OPTION`.
+    if options
+      .extra_headers
+      .iter()
+      .any(|(name, _)| name.eq_ignore_ascii_case(TE))
+    {
+      return Err(invalid(TE_NEEDS_ITS_CONNECTION_OPTION));
+    }
     #[cfg(feature = "deflate")]
     if let Some(offer) = &options.deflate {
       offer
@@ -2718,6 +2747,47 @@ mod tests {
       ]),
       Some("extra header collides with a managed header")
     );
+  }
+
+  /// RFC 9110 §10.1.4: "A sender of TE MUST also send a `TE` connection option
+  /// within the Connection header field (Section 7.6.1) to inform intermediaries
+  /// not to forward this field." The handshake writes `Connection` itself and an
+  /// extra cannot name it, so a `TE` extra is refused at construction, for its
+  /// own reason: in any case, wherever it stands in the list, and whatever it
+  /// names, the empty value RFC 9112 §7.4 prints among its examples included.
+  ///
+  /// A `Connection` extra that would carry the option is still the managed
+  /// collision it was, and the screen compares the whole name, so `Trailer` and
+  /// a name that merely begins with `TE` stay the caller's to send.
+  #[test]
+  fn a_te_extra_header_is_refused_by_name() {
+    let refused = |extras: &[(&str, &str)]| -> Option<&'static str> {
+      let options = ClientOptions::new("h", "/").with_extra_headers(extras);
+      match ClientHandshake::new(options, &mut CountingRng(0)) {
+        Ok(_) => None,
+        Err(ClientHandshakeError::InvalidOptions(detail)) => Some(detail.what()),
+        Err(other) => panic!("invalid options, got {other:?}"),
+      }
+    };
+
+    for extras in [
+      &[("TE", "trailers")][..],
+      &[("te", "deflate")],
+      &[("Te", "")],
+      &[("Origin", "http://a.example"), ("TE", "trailers")],
+    ] {
+      assert_eq!(
+        refused(extras),
+        Some(TE_NEEDS_ITS_CONNECTION_OPTION),
+        "{extras:?}"
+      );
+    }
+    assert_eq!(
+      refused(&[("Connection", "TE"), ("TE", "trailers")]),
+      Some("extra header collides with a managed header")
+    );
+    assert_eq!(refused(&[("Trailer", "X-Late")]), None);
+    assert_eq!(refused(&[("TE-Trace", "1")]), None);
   }
 
   /// The `Headers` contract: every walk of the section yields byte-identical

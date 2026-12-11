@@ -187,6 +187,14 @@ const CORPUS: &[Entry] = &[
     kind: Kind::Server,
     stream: b"POST /e HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\nhi",
   },
+  // RFC 9110 §10.1.1: the member this end cannot meet is surfaced ahead of the
+  // `100-continue` ask, and both before any body octet.
+  Entry {
+    name: "expect-continue and another member, then body",
+    kind: Kind::Server,
+    stream:
+      b"POST /e HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nExpect: 100-continue, x-ext\r\n\r\nhi",
+  },
   // RFC 9112 §9.3.2: the second request waits unconsumed until the first
   // response is written, and the ids the core mints record the order.
   Entry {
@@ -366,6 +374,11 @@ enum Mirror {
     /// The exchange whose request carried the expectation.
     exchange: u64,
   },
+  /// `Item::ExpectOther` (RFC 9110 §10.1.1's 417 case).
+  ExpectOther {
+    /// The exchange whose request stated an expectation this end cannot meet.
+    exchange: u64,
+  },
   /// A message THIS end wrote, verbatim: the request a client opens with, and
   /// the response that discharges RFC 9112 §9.3.2's re-arm gate. In the item
   /// order because it is a boundary in it — the bytes after it are only readable
@@ -426,6 +439,7 @@ impl Mirror {
       | Self::Trailer { .. }
       | Self::Complete { .. }
       | Self::ExpectContinue { .. }
+      | Self::ExpectOther { .. }
       | Self::TunnelInterim { .. }
       | Self::TunnelSwitched { .. }
       | Self::TunnelRefused { .. } => true,
@@ -631,6 +645,9 @@ fn record(log: &mut Vec<Mirror>, item: Item<'_>) {
       exchange: exchange.get(),
     }),
     Item::ExpectContinue { exchange } => log.push(Mirror::ExpectContinue {
+      exchange: exchange.get(),
+    }),
+    Item::ExpectOther { exchange } => log.push(Mirror::ExpectOther {
       exchange: exchange.get(),
     }),
     // `Item` is `#[non_exhaustive]`, so a consumer outside the crate owes this
@@ -947,6 +964,11 @@ fn expect_continue_is_split_invariant() {
   assert_split_invariant(entry("expect-continue then body"));
 }
 
+#[test]
+fn expect_other_is_split_invariant() {
+  assert_split_invariant(entry("expect-continue and another member, then body"));
+}
+
 // RFC 9112 §9.3.2: the second request is processed only after the first response
 // is written, and the ids stay in request order — including when the two
 // requests arrived in one read.
@@ -1238,6 +1260,46 @@ fn the_mirror_records_what_the_expect_continue_stream_states() {
             ("Expect".to_owned(), b"100-continue".to_vec()),
           ],
         },
+        Mirror::ExpectContinue { exchange: 1 },
+        Mirror::Body {
+          exchange: 1,
+          data: b"hi".to_vec(),
+        },
+        Mirror::Complete { exchange: 1 },
+        Mirror::Sent(RESPONSE.to_vec()),
+        Mirror::Eof { completed: None },
+      ],
+      events: vec![],
+      consumed: subject.stream.len(),
+    }
+  );
+}
+
+// RFC 9110 §10.1.1: the member this end cannot meet is surfaced after the head
+// and ahead of the `100-continue` ask, and both before any body octet. The
+// position in the log is the whole assertion.
+#[test]
+fn the_mirror_records_what_the_expect_other_stream_states() {
+  let subject = entry("expect-continue and another member, then body");
+  assert_eq!(
+    drive_entry(subject, &[]),
+    Drive {
+      log: vec![
+        Mirror::Head {
+          exchange: 1,
+          interim: false,
+          line: Line::Request {
+            method: "POST".to_owned(),
+            target: "/e".to_owned(),
+          },
+          field_count: 3,
+          fields: vec![
+            ("Host".to_owned(), b"h".to_vec()),
+            ("Content-Length".to_owned(), b"2".to_vec()),
+            ("Expect".to_owned(), b"100-continue, x-ext".to_vec()),
+          ],
+        },
+        Mirror::ExpectOther { exchange: 1 },
         Mirror::ExpectContinue { exchange: 1 },
         Mirror::Body {
           exchange: 1,

@@ -16,8 +16,9 @@ use super::{
     NO_BODY_IN_FLIGHT, NO_SUCCESS_TO_STATE, OFFER_HAS_NO_CONTENT, OVER_SEND, READ_SIDE_ENDED,
     REFUSED_BODY_NEEDS_CLOSE, REFUSED_BODY_TAKES_NO_INTERIM, REFUSED_RESPONSE_ENDS_THE_REQUEST,
     REQUEST_IS_NEVER_CLOSE_DELIMITED, REQUEST_NEEDS_HOST, SENDER_LIST_EMPTY_ELEMENT,
-    TE_NEEDS_HTTP_11, TE_WITHOUT_CHUNKED, UNCHUNKED_HAS_NO_TRAILERS, UNFRAMED_RESPONSE,
-    UPGRADE_NEEDS_TUNNEL,
+    TE_FIELD_NAMES_NO_CHUNKED, TE_FIELD_NEEDS_TE_OPTION, TE_NEEDS_HTTP_11, TE_PARAMETER_HAS_NO_BWS,
+    TE_TRAILERS_STANDS_ALONE, TE_WEIGHT_COMES_LAST, TE_WEIGHT_IS_A_QVALUE, TE_WITHOUT_CHUNKED,
+    UNCHUNKED_HAS_NO_TRAILERS, UNFRAMED_RESPONSE, UPGRADE_NEEDS_TUNNEL,
   },
   *,
 };
@@ -459,6 +460,200 @@ fn a_request_without_an_expectation_owes_no_continue() {
   drain(&mut c, BODILESS);
   let exchange = c.exchange.expect("the exchange is still in flight");
   assert!(!exchange.expect_unanswered, "nothing asked for a 100");
+}
+
+// RFC 9110 §10.1.1: "A server that receives an Expect field value containing a
+// member other than 100-continue MAY respond with a 417 (Expectation Failed)
+// status code to indicate that the unexpected expectation cannot be met." The
+// fact is handed over right after the head, so a server answers 417 without
+// reading the field a second time. A member carrying an argument is not the
+// bare `100-continue`, and a value that does not parse counts as another member
+// — the `100-continue` in front of its fault included, which is no ask.
+#[test]
+fn an_expectation_other_than_continue_is_handed_over() {
+  for asking in [
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: x-ext\r\n\r\n".as_slice(),
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: ext=v;p=x\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: 100-continue=x\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: 100-continue, @\r\n\r\n",
+  ] {
+    let mut c = Connection::<Server, General>::new();
+    let mut it = c.handle(asking);
+    assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+    let Some(Item::ExpectOther { exchange }) = it.next().unwrap() else {
+      panic!("{asking:?}: the other expectation was not handed over")
+    };
+    assert_eq!(exchange.get(), 1);
+    // Nothing else is owed ahead of the body octet still to come.
+    assert!(it.next().unwrap().is_none(), "{asking:?}");
+  }
+
+  // §10.1.1: "The Expect field value is case-insensitive." So this is the
+  // `100-continue` ask, and no other member rides beside it.
+  let mut c = Connection::<Server, General>::new();
+  let mut it =
+    c.handle(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: 100-CONTINUE\r\n\r\n");
+  assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  assert!(matches!(
+    it.next().unwrap(),
+    Some(Item::ExpectContinue { .. })
+  ));
+  assert!(it.next().unwrap().is_none());
+}
+
+// When the field states both, the 417 case comes first. A final status the head
+// alone decides is the first of the two answers §10.1.1 gives an origin server
+// for a `100-continue` — "an immediate response with a final status code, if
+// that status can be determined by examining just the method, target URI, and
+// header fields" — so a driver learns of the member it may refuse before it is
+// asked whether to invite the content. On one field line or two, which RFC 9110
+// §5.2 makes the same value.
+#[test]
+fn both_expectations_are_handed_over_the_other_first() {
+  for asking in [
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: 100-continue, x-ext\r\n\r\n"
+      .as_slice(),
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: x-ext\r\nExpect: 100-continue\r\n\r\n",
+  ] {
+    let mut c = Connection::<Server, General>::new();
+    let mut it = c.handle(asking);
+    assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+    assert!(
+      matches!(it.next().unwrap(), Some(Item::ExpectOther { .. })),
+      "{asking:?}"
+    );
+    assert!(
+      matches!(it.next().unwrap(), Some(Item::ExpectContinue { .. })),
+      "{asking:?}"
+    );
+    assert!(it.next().unwrap().is_none(), "{asking:?}");
+  }
+}
+
+// RFC 9110 §10.1.1's own example request, verbatim, which states the one
+// expectation the section defines: that ask is handed over and nothing else is.
+// Its `Content-Length` is past the default ceiling, which would refuse the body
+// and the ask with it, so the ceiling here admits any length.
+#[test]
+fn the_rfcs_expect_example_hands_over_the_continue_ask_alone() {
+  let mut c = Connection::<Server, General>::with_limits(
+    Connection::<Server, General>::default_limits().with_max_body_bytes(u64::MAX),
+  );
+  let mut it = c.handle(
+    b"PUT /somewhere/fun HTTP/1.1\r\nHost: origin.example.com\r\nContent-Type: video/h264\r\nContent-Length: 1234567890987\r\nExpect: 100-continue\r\n\r\n",
+  );
+  assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  assert!(matches!(
+    it.next().unwrap(),
+    Some(Item::ExpectContinue { .. })
+  ));
+  assert!(it.next().unwrap().is_none());
+}
+
+// The other fact is ended by a FINAL response and by nothing else. A
+// `100 (Continue)` answers the `100-continue` member, so a driver that sent one
+// without pulling the items is still handed the member it may answer 417; once a
+// final response has gone out it is handed nothing, because the exchange has had
+// its one answer.
+#[test]
+fn only_a_final_response_discharges_the_other_expectation() {
+  const ASKING: &[u8] =
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nExpect: 100-continue, x-ext\r\n\r\n";
+  let none: &[(&str, &[u8])] = &[];
+  let mut out = [0u8; 96];
+
+  let mut c = Connection::<Server, General>::new();
+  {
+    let mut it = c.handle(ASKING);
+    assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  }
+  let n = c.send_interim(100, none, &mut out).unwrap();
+  assert_eq!(&out[..n], b"HTTP/1.1 100 \r\n\r\n");
+  {
+    let mut it = c.handle(b"abc");
+    assert!(
+      matches!(it.next().unwrap(), Some(Item::ExpectOther { .. })),
+      "a 100 discharged the 417 case"
+    );
+    // The `100-continue` ask is the one the 100 answered.
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::BodyChunk { data: b"abc", .. })
+    ));
+  }
+
+  let mut c = Connection::<Server, General>::new();
+  {
+    let mut it = c.handle(ASKING);
+    assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  }
+  // `Content-Length: 0` because RFC 9112 §6.3 item 8 would otherwise
+  // close-delimit a 417 that states no framing field at all.
+  let empty: &[(&str, &[u8])] = &[("Content-Length", b"0")];
+  let answered = c.send_response(417, b"Expectation Failed", empty, BodyPlan::None, &mut out);
+  assert!(answered.is_ok(), "{answered:?}");
+  {
+    let mut it = c.handle(b"abc");
+    let first = it.next().unwrap();
+    assert!(
+      matches!(first, Some(Item::BodyChunk { data: b"abc", .. })),
+      "a stale fact followed the final response: {first:?}"
+    );
+  }
+}
+
+// The MUST-ignore RFC 9110 §10.1.1 writes for HTTP/1.0 names one member: "A
+// server that receives a 100-continue expectation in an HTTP/1.0 request MUST
+// ignore that expectation." The 417 sentence names no version, so a 1.0 request
+// stating another member hands that member over all the same, and the
+// `100-continue` beside it is still ignored.
+#[test]
+fn an_http_10_request_hands_over_another_expectation() {
+  let mut c = Connection::<Server, General>::new();
+  let mut it = c.handle(
+    b"POST / HTTP/1.0\r\nHost: h\r\nContent-Length: 2\r\nExpect: x-ext, 100-continue\r\n\r\nhi",
+  );
+  assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  assert!(matches!(it.next().unwrap(), Some(Item::ExpectOther { .. })));
+  assert!(matches!(
+    it.next().unwrap(),
+    Some(Item::BodyChunk { data: b"hi", .. })
+  ));
+  assert!(matches!(
+    it.next().unwrap(),
+    Some(Item::ExchangeComplete { .. })
+  ));
+}
+
+// A body this end has already refused leaves the exchange one answer, a final
+// status stating the close, and the refusal is what the very next pull reports:
+// the same condition the `100-continue` ask is withheld on.
+#[test]
+fn a_refused_body_hands_over_no_other_expectation() {
+  let mut c = Connection::<Server, General>::with_limits(
+    Connection::<Server, General>::default_limits().with_max_body_bytes(4),
+  );
+  let mut it =
+    c.handle(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nExpect: x-ext\r\n\r\n");
+  assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  assert!(matches!(
+    it.next(),
+    Err(Error::Refused(Refusal::BodyTooLarge { limit: 4, .. }))
+  ));
+}
+
+// `Expect` is a request field (RFC 9110 §10.1.1), so a RESPONSE carrying one
+// hands a client nothing.
+#[test]
+fn a_response_hands_over_no_expectation() {
+  let mut c = Connection::<Client, General>::new();
+  open_bodiless_request(&mut c, "GET");
+  let mut it = c.handle(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nExpect: x-ext\r\n\r\nok");
+  assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  assert!(matches!(
+    it.next().unwrap(),
+    Some(Item::BodyChunk { data: b"ok", .. })
+  ));
 }
 
 // RFC 9110 §7.8's two halves, and the 1.0 MUST-ignore folded into has_upgrade.
@@ -936,6 +1131,424 @@ fn the_offer_gates_report_the_most_fundamental_failure() {
   let mut c = client_general_allowing_upgrade();
   let err = c.open_request("POST", &ORIGIN, half_bodied, BodyPlan::Chunked, &mut out);
   assert!(matches!(err, Err(Error::InvalidState(why)) if why == OFFER_NEEDS_BOTH_HALVES));
+}
+
+// RFC 9112 §7.4's own three examples of TE use, written exactly as given beside
+// the `TE` connection option and refused without it. The EMPTY one is a `TE`
+// too, and the section gives it a meaning of its own: "If the TE field value is
+// empty or if no TE field is present, the only acceptable transfer coding is
+// chunked."
+#[test]
+fn the_rfcs_own_te_examples_go_out_beside_the_te_option() {
+  for (value, wire) in [
+    (
+      b"deflate".as_slice(),
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: deflate\r\n\r\n".as_slice(),
+    ),
+    (
+      b"",
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: \r\n\r\n",
+    ),
+    (
+      b"trailers, deflate;q=0.5",
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: trailers, deflate;q=0.5\r\n\r\n",
+    ),
+  ] {
+    let stated: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE"), ("TE", value)];
+    let mut c = client_general();
+    let mut out = [0u8; 128];
+    let n = c
+      .open_request("GET", &ORIGIN, stated, BodyPlan::None, &mut out)
+      .unwrap_or_else(|e| panic!("{value:?}: {e:?}"));
+    assert_eq!(&out[..n], wire);
+
+    let bare: &[(&str, &[u8])] = &[("Host", b"h"), ("TE", value)];
+    let mut c = client_general();
+    let mut out = [0xAAu8; 128];
+    assert_eq!(
+      c.open_request("GET", &ORIGIN, bare, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NEEDS_TE_OPTION)),
+      "{value:?}"
+    );
+    assert_eq!(out, [0xAAu8; 128], "{value:?}: a refused open wrote");
+  }
+}
+
+// RFC 9112 §7.4: "A client MUST NOT send the chunked transfer coding name in TE;
+// chunked is always acceptable for HTTP/1.1 recipients." Each value below names
+// `chunked` as a member — in another case, with a weight, behind other codings,
+// or on a second field line RFC 9110 §5.2 joins to the first — and states the
+// `TE` option, so the option is not what any of them fails on.
+#[test]
+fn a_te_naming_chunked_is_refused() {
+  for named in [
+    &[
+      ("Host", b"h".as_slice()),
+      ("Connection", b"TE"),
+      ("TE", b"chunked"),
+    ][..],
+    &[("Host", b"h"), ("Connection", b"TE"), ("TE", b"CHUNKED")],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"TE"),
+      ("TE", b"chunked;q=0.5"),
+    ],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"TE"),
+      ("TE", b"trailers, deflate, Chunked"),
+    ],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"TE"),
+      ("TE", b"gzip"),
+      ("TE", b"chunked"),
+    ],
+  ] {
+    let mut c = client_general();
+    let mut out = [0xAAu8; 128];
+    assert_eq!(
+      c.open_request("GET", &ORIGIN, named, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED)),
+      "{named:?}"
+    );
+    assert_eq!(out, [0xAAu8; 128], "{named:?}: a refused open wrote");
+    // Inert: no exchange opened, so a request without the member still goes out.
+    assert!(
+      c.open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
+        .is_ok()
+    );
+  }
+
+  // Both rules broken at once is reported as the member, which is wrong whatever
+  // travels beside it.
+  let both: &[(&str, &[u8])] = &[("Host", b"h"), ("TE", b"chunked")];
+  let mut c = client_general();
+  let mut out = [0u8; 128];
+  assert_eq!(
+    c.open_request("GET", &ORIGIN, both, BodyPlan::None, &mut out),
+    Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED))
+  );
+}
+
+// A coding NAME, found by the walk that delimits a `transfer-coding`: a `chunked`
+// inside a parameter value opens no member, a comma inside a quoted parameter
+// value is data, and RFC 9110 §5.2's join is a comma like any other — so a quoted
+// value spanning two field lines keeps the second line's `chunked` inside it. The
+// refused case is the last of those with the string closed on the first line,
+// where the second line's `chunked` IS a member.
+#[test]
+fn chunked_inside_a_te_parameter_value_names_no_coding() {
+  for (fields, wire) in [
+    (
+      &[
+        ("Host", b"h".as_slice()),
+        ("Connection", b"TE"),
+        ("TE", b"gzip;p=chunked"),
+      ] as &[(&str, &[u8])],
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: gzip;p=chunked\r\n\r\n".as_slice(),
+    ),
+    (
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"gzip;p=\"a, chunked\""),
+      ],
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: gzip;p=\"a, chunked\"\r\n\r\n",
+    ),
+    (
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"gzip;p=\"a"),
+        ("TE", b"chunked\""),
+      ],
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: gzip;p=\"a\r\nTE: chunked\"\r\n\r\n",
+    ),
+  ] {
+    let mut c = client_general();
+    let mut out = [0u8; 128];
+    let n = c
+      .open_request("GET", &ORIGIN, fields, BodyPlan::None, &mut out)
+      .unwrap_or_else(|e| panic!("{fields:?}: {e:?}"));
+    assert_eq!(&out[..n], wire);
+  }
+
+  let closed: &[(&str, &[u8])] = &[
+    ("Host", b"h"),
+    ("Connection", b"TE"),
+    ("TE", b"gzip;p=\"a\""),
+    ("TE", b"chunked"),
+  ];
+  let mut c = client_general();
+  let mut out = [0u8; 128];
+  assert_eq!(
+    c.open_request("GET", &ORIGIN, closed, BodyPlan::None, &mut out),
+    Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED))
+  );
+}
+
+// RFC 9110 §10.1.4's MUST, read over §7.6.1's `Connection`, whose options are
+// tokens compared without regard to case, and whose field lines RFC 9110 §5.2
+// makes one list — so the option may be spelled in any case and stand on any
+// line, before the `TE` or after it. Refused: a `Connection` naming other
+// options, one naming `close`, and one naming a token that merely begins with
+// `te`.
+#[test]
+fn a_te_travels_with_the_te_connection_option() {
+  for stated in [
+    &[
+      ("Host", b"h".as_slice()),
+      ("Connection", b"te"),
+      ("TE", b"trailers"),
+    ][..],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"keep-alive, Te"),
+      ("TE", b"trailers"),
+    ],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"keep-alive"),
+      ("Connection", b"TE"),
+      ("TE", b"trailers"),
+    ],
+    &[("Host", b"h"), ("TE", b"trailers"), ("Connection", b"TE")],
+  ] {
+    let mut c = client_general();
+    let mut out = [0u8; 160];
+    let opened = c.open_request("GET", &ORIGIN, stated, BodyPlan::None, &mut out);
+    assert!(opened.is_ok(), "{stated:?}: {opened:?}");
+  }
+
+  for missing in [
+    &[("Host", b"h".as_slice()), ("TE", b"trailers")][..],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"keep-alive"),
+      ("TE", b"trailers"),
+    ],
+    &[("Host", b"h"), ("Connection", b"close"), ("TE", b"deflate")],
+    &[("Host", b"h"), ("Connection", b"te-x"), ("TE", b"trailers")],
+  ] {
+    let mut c = client_general();
+    let mut out = [0xAAu8; 160];
+    assert_eq!(
+      c.open_request("GET", &ORIGIN, missing, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NEEDS_TE_OPTION)),
+      "{missing:?}"
+    );
+    assert_eq!(out, [0xAAu8; 160], "{missing:?}: a refused open wrote");
+  }
+
+  // The option with no field beside it is no fault: RFC 9110 §7.6.1 says
+  // "Connection options do not always correspond to a field present in the
+  // message".
+  let option_only: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE")];
+  let mut c = client_general();
+  let mut out = [0u8; 128];
+  assert!(
+    c.open_request("GET", &ORIGIN, option_only, BodyPlan::None, &mut out)
+      .is_ok()
+  );
+}
+
+// `TE` is a field the `declared` walk READS now, so it is written in its own
+// grammar and with no empty element, as every field that walk reads is — on
+// every path, Tunnel's `open_upgrade` included. Its EMPTY value stays one a
+// sender may write: RFC 9110 §5.6.1.1 spells a sender's `#element` as
+// `[ 1#element ]`, and RFC 9112 §7.4 prints `TE:` among its examples. Two
+// empty field lines are not that value; RFC 9110 §5.2 joins them into a lone
+// comma.
+#[test]
+fn a_te_is_written_in_its_own_grammar() {
+  for (fields, expected) in [
+    (
+      &[
+        ("Host", b"h".as_slice()),
+        ("Connection", b"TE"),
+        ("TE", b"gzip;"),
+      ] as &[(&str, &[u8])],
+      FIELD_STATES_ITS_GRAMMAR,
+    ),
+    (
+      &[("Host", b"h"), ("Connection", b"TE"), ("TE", b"gzip;p=\"a")],
+      FIELD_STATES_ITS_GRAMMAR,
+    ),
+    (
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"gzip deflate"),
+      ],
+      FIELD_STATES_ITS_GRAMMAR,
+    ),
+    (
+      &[("Host", b"h"), ("Connection", b"TE"), ("TE", b",gzip")],
+      SENDER_LIST_EMPTY_ELEMENT,
+    ),
+    (
+      &[("Host", b"h"), ("Connection", b"TE"), ("TE", b"gzip,")],
+      SENDER_LIST_EMPTY_ELEMENT,
+    ),
+    (
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"gzip"),
+        ("TE", b""),
+      ],
+      SENDER_LIST_EMPTY_ELEMENT,
+    ),
+    (
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b""),
+        ("TE", b""),
+      ],
+      SENDER_LIST_EMPTY_ELEMENT,
+    ),
+  ] {
+    let mut c = client_general();
+    let mut out = [0xAAu8; 128];
+    assert_eq!(
+      c.open_request("GET", &ORIGIN, fields, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(expected)),
+      "{fields:?}"
+    );
+    assert_eq!(out, [0xAAu8; 128], "{fields:?}: a refused open wrote");
+  }
+
+  // The walk is every path's, so a Tunnel offer carrying the same value is
+  // refused for the same reason.
+  let offer: &[(&str, &[u8])] = &[
+    ("Host", b"h"),
+    ("Connection", b"Upgrade"),
+    ("Upgrade", b"websocket"),
+    ("TE", b"gzip;"),
+  ];
+  let mut c = Connection::<Client, Tunnel>::new();
+  let mut out = [0u8; 160];
+  assert_eq!(
+    c.open_upgrade(&ORIGIN, offer, &mut out),
+    Err(Error::InvalidState(FIELD_STATES_ITS_GRAMMAR))
+  );
+}
+
+// RFC 9110 §10.1.4 as a SENDER may write it: four rules beyond the production,
+// each refused by its own name, with the `TE` option present so the option is
+// not what any of them fails on. A weight past three decimals, in either case of
+// `q`, or quoted — RFC 9110 §12.4.2: "A sender of qvalue MUST NOT generate more
+// than three digits after the decimal point." `trailers` with a weight or a
+// parameter, neither of which the keyword takes. The BWS RFC 9110 §5.6.3
+// forbids a sender, on either side of a parameter's `=`. And a parameter behind
+// the weight. The twins are what each rule leaves a sender, and go out as given.
+#[test]
+fn a_te_keeps_the_rules_a_sender_owes() {
+  for (value, expected) in [
+    (b"deflate;q=0.1234".as_slice(), TE_WEIGHT_IS_A_QVALUE),
+    (b"deflate;Q=0.1234", TE_WEIGHT_IS_A_QVALUE),
+    (b"deflate;q=\"0.5\"", TE_WEIGHT_IS_A_QVALUE),
+    (b"trailers;q=0.5", TE_TRAILERS_STANDS_ALONE),
+    (b"trailers;x=y", TE_TRAILERS_STANDS_ALONE),
+    (b"example;mode = fast", TE_PARAMETER_HAS_NO_BWS),
+    (b"example;mode= fast", TE_PARAMETER_HAS_NO_BWS),
+    (b"deflate;q=0.5;level=1", TE_WEIGHT_COMES_LAST),
+  ] {
+    let fields: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE"), ("TE", value)];
+    let mut c = client_general();
+    let mut out = [0xAAu8; 128];
+    assert_eq!(
+      c.open_request("GET", &ORIGIN, fields, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(expected)),
+      "{}",
+      value.escape_ascii()
+    );
+    assert_eq!(
+      out,
+      [0xAAu8; 128],
+      "{}: a refused open wrote",
+      value.escape_ascii()
+    );
+  }
+
+  const HEAD: &[u8] = b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: ";
+  for value in [
+    b"deflate;Q=0.5".as_slice(),
+    b"deflate;level=1;q=0.5",
+    b"example;mode=fast",
+    b"gzip;p=\"a b\"",
+    b"trailers, deflate;q=0.001",
+  ] {
+    let fields: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE"), ("TE", value)];
+    let mut c = client_general();
+    let mut out = [0u8; 128];
+    let n = c
+      .open_request("GET", &ORIGIN, fields, BodyPlan::None, &mut out)
+      .unwrap_or_else(|e| panic!("{}: {e:?}", value.escape_ascii()));
+    let (head, rest) = out[..n].split_at(HEAD.len());
+    assert_eq!(head, HEAD);
+    assert_eq!(
+      rest.strip_suffix(b"\r\n\r\n"),
+      Some(value),
+      "{}",
+      value.escape_ascii()
+    );
+  }
+
+  // One walk serves every path, so the rules hold on the others too: a Tunnel
+  // offer and a CONNECT, and a response, whose `TE` means nothing and is held to
+  // its grammar all the same, as every field that walk reads is.
+  let mut out = [0xAAu8; 160];
+  let offer: &[(&str, &[u8])] = &[
+    ("Host", b"h"),
+    ("Connection", b"Upgrade, TE"),
+    ("Upgrade", b"websocket"),
+    ("TE", b"deflate;q=0.1234"),
+  ];
+  assert_eq!(
+    Connection::<Client, Tunnel>::new().open_upgrade(&ORIGIN, offer, &mut out),
+    Err(Error::InvalidState(TE_WEIGHT_IS_A_QVALUE))
+  );
+  let connect: &[(&str, &[u8])] = &[
+    ("Host", b"example.com:443"),
+    ("Connection", b"TE"),
+    ("TE", b"trailers;q=1"),
+  ];
+  assert_eq!(
+    Connection::<Client, Tunnel>::new().open_connect("example.com:443", connect, &mut out),
+    Err(Error::InvalidState(TE_TRAILERS_STANDS_ALONE))
+  );
+  let mut c = Connection::<Server, General>::new();
+  feed_request(&mut c, BODILESS);
+  let response: &[(&str, &[u8])] = &[("Content-Length", b"0"), ("TE", b"example;mode = fast")];
+  assert_eq!(
+    c.send_response(200, b"OK", response, BodyPlan::None, &mut out),
+    Err(Error::InvalidState(TE_PARAMETER_HAS_NO_BWS))
+  );
+  assert_eq!(out, [0xAAu8; 160], "a refused head wrote");
+}
+
+// RFC 9112 §7.4's two sender MUSTs bind a request, which is what a `TE` asks of
+// the next recipient, so a RESPONSE head states `TE: chunked` with no `TE`
+// connection option and is written: only the field's grammar holds there, and
+// `chunked` is a well-formed coding.
+#[test]
+fn a_response_head_may_state_te_chunked_without_the_te_option() {
+  let mut c = Connection::<Server, General>::new();
+  feed_request(&mut c, BODILESS);
+  let response: &[(&str, &[u8])] = &[("Content-Length", b"0"), ("TE", b"chunked")];
+  let mut out = [0u8; 96];
+  let n = c
+    .send_response(200, b"OK", response, BodyPlan::None, &mut out)
+    .expect("the two request MUSTs do not bind a response head");
+  let written = &out[..n];
+  assert!(
+    written.windows(12).any(|w| w == b"TE: chunked\r"),
+    "{}",
+    written.escape_ascii()
+  );
 }
 
 // RFC 9112 §9.6 on this crate's fourth corner: the General client ORIGINATING
@@ -5011,12 +5624,14 @@ fn server_chunked_response_with_trailers() {
 // routing, authentication, request modifiers, response controls, or content
 // format" among them.
 //
-// The four this core can decide on its own are refused here: a framing field in
+// The names this core can decide on its own are refused here — the fields it
+// interprets itself, and the one that announces the section. A framing field in
 // a trailer section would state a SECOND delimitation of a message already framed
 // by the chunked coding (§11.2, self-inflicted), `Host` is routing evaluated
-// before the content by definition, and `Trailer` announces the section so it
-// cannot be one. The list is deliberately narrow — everything else is the
-// caller's, with its syntax checked and nothing more.
+// before the content by definition, a `TE` would be written past the rules every
+// head's `TE` is held to, and `Trailer` announces the section so it cannot be
+// one. The list is deliberately narrow — everything else is the caller's, with
+// its syntax checked and nothing more.
 #[test]
 fn trailers_refuse_the_fields_that_frame_or_route() {
   /// A server with a chunked response under way and its body written.
@@ -5057,6 +5672,10 @@ fn trailers_refuse_the_fields_that_frame_or_route() {
     // §10.1.1 with §6.5.1's own list: a request modifier exists to be evaluated
     // BEFORE the content, so one delivered after it is a contradiction.
     &[("Expect", b"100-continue")],
+    // §10.1.4: a well-formed `TE` and a malformed one alike, since the refusal
+    // is about the NAME — no rule a head's `TE` is held to reaches a trailer.
+    &[("TE", b"trailers")],
+    &[("te", b"gzip;")],
     // One banned name among benign ones still refuses the section.
     &[("X-Sum", b"ok"), ("Content-Length", b"0")],
     &[("X-Sum", b"ok"), ("Connection", b"close")],
@@ -5084,19 +5703,6 @@ fn trailers_refuse_the_fields_that_frame_or_route() {
     assert_eq!(&out[..n], b"0\r\n\r\n", "{banned:?}");
   }
 
-  // `TE` is deliberately NOT in the set, and the boundary is asserted rather than
-  // assumed: RFC 9110 §10.1.4's field is hop-by-hop, but this core never
-  // generates or interprets it, so it has no decision a trailer `TE` could
-  // contradict. It falls to §6.5.1's delegated remainder like any other name the
-  // registry governs.
-  let (mut c, _) = sending();
-  let mut out = [0u8; 128];
-  let te: &[(&str, &[u8])] = &[("TE", b"trailers")];
-  let n = c
-    .finish_body(Some(te), &mut out)
-    .expect("a field this core never reads is the caller's to state");
-  assert_eq!(out.get(..n), Some(b"0\r\nTE: trailers\r\n\r\n".as_slice()));
-
   // A benign trailer is written exactly as before: the set is a refusal over the
   // names this core itself interprets, not a whitelist.
   let (mut c, _) = sending();
@@ -5109,6 +5715,39 @@ fn trailers_refuse_the_fields_that_frame_or_route() {
     out.get(..n),
     Some(b"0\r\nX-Sum: ok\r\nX-Trace: 1\r\n\r\n".as_slice())
   );
+}
+
+// The same refusal on a REQUEST's trailer section, the one place RFC 9110
+// §10.1.4's `TE` means anything. A request head's `TE` is held to what a sender
+// may write and to RFC 9112 §7.4's two MUSTs; a trailer `TE` would be written
+// past all of them. So `TE: gzip;`, which no head of this core's carries, does
+// not reach the wire this way either — nor does a well-formed one, which would
+// travel with no `TE` connection option beside it.
+#[test]
+fn a_request_trailer_section_states_no_te() {
+  for trailer in [
+    &[("TE", b"gzip;".as_slice())] as &[(&str, &[u8])],
+    &[("TE", b"trailers")],
+    &[("X-Sum", b"ok"), ("Te", b"deflate")],
+  ] {
+    let mut c = client_general();
+    let mut out = [0u8; 128];
+    let head: &[(&str, &[u8])] = &[("Host", b"h"), ("Transfer-Encoding", b"chunked")];
+    c.open_request("POST", &ORIGIN, head, BodyPlan::Chunked, &mut out)
+      .expect("a chunked request opens");
+    let mut out = [0xAAu8; 128];
+    assert_eq!(
+      c.finish_body(Some(trailer), &mut out),
+      Err(Error::InvalidState(FORBIDDEN_TRAILER)),
+      "{trailer:?}"
+    );
+    assert_eq!(out, [0xAAu8; 128], "{trailer:?}: a refused section wrote");
+    // The body is still open, so a corrected section still ends the request.
+    let n = c
+      .finish_body(NO_TRAILERS, &mut out)
+      .unwrap_or_else(|e| panic!("{trailer:?}: the body could not be ended: {e:?}"));
+    assert_eq!(&out[..n], b"0\r\n\r\n", "{trailer:?}");
+  }
 }
 
 // RFC 9112 §6.3 item 8 with §9.3: a response carrying NO framing field is
@@ -6699,7 +7338,7 @@ fn an_interim_response_is_refused_to_an_http_10_peer() {
 // in an HTTP/1.0 request, so the ask never reaches the driver at all — the other
 // half of why §15.2's interim response is never owed to such a peer.
 #[test]
-fn an_http_10_expectation_never_reaches_the_driver() {
+fn an_http_10_continue_expectation_never_reaches_the_driver() {
   let mut c = Connection::<Server, General>::new();
   let mut it =
     c.handle(b"POST / HTTP/1.0\r\nHost: h\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\nhi");
@@ -9740,6 +10379,177 @@ mod tunnel {
     );
   }
 
+  // RFC 9112 §7.4's two sender MUSTs on `TE`, on both request paths this mode
+  // writes: §7.4 states the first over a client and RFC 9110 §10.1.4 the second
+  // over a sender of the field, so neither handshake is exempt. A `TE` naming
+  // `chunked` is refused with the `TE` option present, so the option is not what
+  // it fails on. A `TE` without the option is refused, the empty one §7.4
+  // prints included. A section breaking both is told about the member, on both
+  // paths, which is the order `open_request` reports them in. Every refusal
+  // writes nothing and begins no handshake.
+  //
+  // Here for the reason the `Expect` rule above is: ONE routine applies both
+  // rules on all three request paths, and these are the two the General tests
+  // do not reach.
+  #[test]
+  fn a_handshake_request_keeps_the_te_sender_rules() {
+    for (fields, expected) in [
+      (
+        &[
+          ("Host", b"h".as_slice()),
+          ("Connection", b"Upgrade, TE"),
+          ("Upgrade", b"websocket"),
+          ("TE", b"chunked"),
+        ] as &[(&str, &[u8])],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+      (
+        &[
+          ("Host", b"h"),
+          ("Connection", b"Upgrade, TE"),
+          ("Upgrade", b"websocket"),
+          ("TE", b"trailers, deflate, Chunked"),
+        ],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+      (
+        &[
+          ("Host", b"h"),
+          ("Connection", b"Upgrade"),
+          ("Upgrade", b"websocket"),
+          ("TE", b"trailers"),
+        ],
+        TE_FIELD_NEEDS_TE_OPTION,
+      ),
+      (
+        &[
+          ("Host", b"h"),
+          ("Connection", b"Upgrade"),
+          ("Upgrade", b"websocket"),
+          ("TE", b""),
+        ],
+        TE_FIELD_NEEDS_TE_OPTION,
+      ),
+      (
+        &[
+          ("Host", b"h"),
+          ("Connection", b"Upgrade"),
+          ("Upgrade", b"websocket"),
+          ("TE", b"chunked"),
+        ],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+    ] {
+      let mut c = Connection::<Client, Tunnel>::new();
+      let mut out = [0xAAu8; 160];
+      assert_eq!(
+        c.open_upgrade(&CHAT, fields, &mut out),
+        Err(Error::InvalidState(expected)),
+        "{fields:?}"
+      );
+      assert_eq!(out, [0xAAu8; 160], "{fields:?}: a refused offer wrote");
+      // The handshake never began, so a corrected offer still opens it.
+      assert!(c.open_upgrade(&CHAT, OFFER, &mut out).is_ok(), "{fields:?}");
+    }
+
+    for (fields, expected) in [
+      (
+        &[
+          ("Host", b"example.com:443".as_slice()),
+          ("Connection", b"TE"),
+          ("TE", b"chunked"),
+        ] as &[(&str, &[u8])],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+      (
+        &[
+          ("Host", b"example.com:443"),
+          ("Connection", b"TE"),
+          ("TE", b"trailers, deflate, Chunked"),
+        ],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+      (
+        &[("Host", b"example.com:443"), ("TE", b"trailers")],
+        TE_FIELD_NEEDS_TE_OPTION,
+      ),
+      (
+        &[("Host", b"example.com:443"), ("TE", b"")],
+        TE_FIELD_NEEDS_TE_OPTION,
+      ),
+      (
+        &[("Host", b"example.com:443"), ("TE", b"chunked")],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+    ] {
+      let mut c = Connection::<Client, Tunnel>::new();
+      let mut out = [0xAAu8; 160];
+      assert_eq!(
+        c.open_connect(DESTINATION, fields, &mut out),
+        Err(Error::InvalidState(expected)),
+        "{fields:?}"
+      );
+      assert_eq!(out, [0xAAu8; 160], "{fields:?}: a refused CONNECT wrote");
+      assert!(
+        c.open_connect(DESTINATION, CONNECT_HOST, &mut out).is_ok(),
+        "{fields:?}"
+      );
+    }
+
+    // The same position on all three paths: ahead of the `Host` rule, so a
+    // section that names `chunked` and states no `Host` is told about the
+    // member by each of them.
+    let mut out = [0xAAu8; 160];
+    let hostless_offer: &[(&str, &[u8])] = &[
+      ("Connection", b"Upgrade, TE"),
+      ("Upgrade", b"websocket"),
+      ("TE", b"chunked"),
+    ];
+    let hostless: &[(&str, &[u8])] = &[("Connection", b"TE"), ("TE", b"chunked")];
+    assert_eq!(
+      Connection::<Client, Tunnel>::new().open_upgrade(&CHAT, hostless_offer, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED))
+    );
+    assert_eq!(
+      Connection::<Client, Tunnel>::new().open_connect(DESTINATION, hostless, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED))
+    );
+    assert_eq!(
+      client_general().open_request("GET", &CHAT, hostless, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED))
+    );
+    assert_eq!(out, [0xAAu8; 160]);
+
+    // The twins: a `TE` that keeps both rules is the caller's field, and each
+    // path writes it through as given. On the offer the option shares the
+    // `Connection` line that states the `upgrade` one.
+    let offer: &[(&str, &[u8])] = &[
+      ("Host", b"h"),
+      ("Connection", b"Upgrade, TE"),
+      ("Upgrade", b"websocket"),
+      ("TE", b"trailers"),
+    ];
+    let mut c = Connection::<Client, Tunnel>::new();
+    let mut out = [0u8; 160];
+    let n = c.open_upgrade(&CHAT, offer, &mut out).unwrap();
+    assert_eq!(
+      &out[..n],
+      b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade, TE\r\nUpgrade: websocket\r\nTE: trailers\r\n\r\n"
+    );
+
+    let connect: &[(&str, &[u8])] = &[
+      ("Host", b"example.com:443"),
+      ("Connection", b"TE"),
+      ("TE", b"trailers"),
+    ];
+    let mut c = Connection::<Client, Tunnel>::new();
+    let n = c.open_connect(DESTINATION, connect, &mut out).unwrap();
+    assert_eq!(
+      &out[..n],
+      b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nConnection: TE\r\nTE: trailers\r\n\r\n"
+    );
+  }
+
   // RFC 9110 §15.2: "Since HTTP/1.0 did not define any 1xx status codes, a
   // server MUST NOT send a 1xx response to an HTTP/1.0 client." A CONNECT is the
   // one handshake a 1.0 peer can still make — §7.8 makes a 1.0 `Upgrade` field a
@@ -10065,6 +10875,7 @@ mod tunnel {
       head,
       request,
       leftover,
+      expect_other,
     } = s.handle_request(REQUEST).unwrap()
     else {
       panic!("expected an upgrade")
@@ -10082,6 +10893,8 @@ mod tunnel {
     );
     assert_eq!(request.version, Version::Http11);
     assert_eq!(leftover, b"\x81\x03abc");
+    // No `Expect` at all, so no member other than `100-continue` either.
+    assert!(!expect_other);
 
     let mut out = [0u8; 128];
     let n = s.accept(SWITCH, &mut out).unwrap();
@@ -10114,6 +10927,7 @@ mod tunnel {
       head,
       request,
       leftover,
+      expect_other,
     } = s.handle_request(REQUEST).unwrap()
     else {
       panic!("expected a CONNECT")
@@ -10129,11 +10943,94 @@ mod tunnel {
       }
     );
     assert_eq!(leftover, b"\x16\x03\x01\x00\x05");
+    assert!(!expect_other, "no Expect, so no other member");
 
     let mut out = [0u8; 128];
     let none: &[(&str, &[u8])] = &[];
     let n = s.accept(none, &mut out).unwrap();
     assert_eq!(&out[..n], b"HTTP/1.1 200 Connection Established\r\n\r\n");
+  }
+
+  // RFC 9110 §10.1.1: "A server that receives an Expect field value containing a
+  // member other than 100-continue MAY respond with a 417 (Expectation Failed)
+  // status code to indicate that the unexpected expectation cannot be met." Both
+  // classifications carry that fact, off the directive General's
+  // `Item::ExpectOther` is raised from, so a tunnel server answers 417 without
+  // reading the field a second time. `100-continue` alone is not such a member:
+  // on an upgrade it is the ask `owes_continue` reports instead. And the 1.0
+  // MUST-ignore names `100-continue` alone, so a 1.0 CONNECT stating another
+  // member carries it too.
+  #[test]
+  fn a_classified_request_carries_the_other_expectation() {
+    for (request, other, continue_owed) in [
+      (
+        b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nExpect: x-ext\r\n\r\n".as_slice(),
+        true,
+        false,
+      ),
+      (
+        b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nExpect: 100-continue, x-ext\r\n\r\n",
+        true,
+        true,
+      ),
+      (
+        b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nExpect: 100-continue\r\n\r\n",
+        false,
+        true,
+      ),
+    ] {
+      let mut s = Connection::<Server, Tunnel>::new();
+      let Ok(ServerTunnelRequest::Upgrade { expect_other, .. }) = s.handle_request(request) else {
+        panic!("{}: a conforming upgrade offer", request.escape_ascii())
+      };
+      assert_eq!(expect_other, other, "{}", request.escape_ascii());
+      assert_eq!(s.owes_continue(), continue_owed, "{}", request.escape_ascii());
+    }
+
+    for (request, other) in [
+      (
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nExpect: x-ext\r\n\r\n"
+          .as_slice(),
+        true,
+      ),
+      (
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nExpect: 100-continue\r\n\r\n",
+        false,
+      ),
+      (
+        b"CONNECT example.com:443 HTTP/1.0\r\nHost: example.com:443\r\nExpect: x-ext, 100-continue\r\n\r\n",
+        true,
+      ),
+    ] {
+      let mut s = Connection::<Server, Tunnel>::new();
+      let Ok(ServerTunnelRequest::Connect { expect_other, .. }) = s.handle_request(request) else {
+        panic!("{}: a conforming CONNECT", request.escape_ascii())
+      };
+      assert_eq!(expect_other, other, "{}", request.escape_ascii());
+    }
+
+    // `Debug` prints the fact as the bool it is, and the 417 itself is the
+    // driver's to send, through the call that ends a handshake without the
+    // switch.
+    let mut s = Connection::<Server, Tunnel>::new();
+    let classified = s
+      .handle_request(
+        b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nExpect: x-ext\r\n\r\n",
+      )
+      .expect("a conforming upgrade offer");
+    let shown = crate::debug_probe::Rendered::debug(&classified);
+    assert!(
+      shown
+        .as_str()
+        .ends_with(", leftover_len: 0, expect_other: true, .. }"),
+      "{}",
+      shown.as_str()
+    );
+    let mut out = [0u8; 64];
+    let n = s
+      .reject(417, b"Expectation Failed", NO_FIELDS, &mut out)
+      .unwrap();
+    assert_eq!(&out[..n], b"HTTP/1.1 417 Expectation Failed\r\n\r\n");
   }
 
   // RFC 9110 §7.8: "A server that receives an Upgrade header field in an
@@ -10886,7 +11783,7 @@ mod tunnel {
     );
     assert!(
       shown.contains(
-        "request: RequestLine { method: \"GET\", target: Origin { path_and_query_len: 25, .. }, version: Http11 }, leftover_len: 15, .. }"
+        "request: RequestLine { method: \"GET\", target: Origin { path_and_query_len: 25, .. }, version: Http11 }, leftover_len: 15, expect_other: false, .. }"
       ),
       "{shown}"
     );
@@ -10912,7 +11809,7 @@ mod tunnel {
     );
     assert!(
       shown.contains(
-        "request: RequestLine { method: \"CONNECT\", target: Authority { host_port_len: 23, .. }, version: Http11 }, leftover_len: 15, .. }"
+        "request: RequestLine { method: \"CONNECT\", target: Authority { host_port_len: 23, .. }, version: Http11 }, leftover_len: 15, expect_other: false, .. }"
       ),
       "{shown}"
     );
@@ -11751,6 +12648,7 @@ Connection: Upgrade\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n";
       } => ("trailer", Some(exchange.get()), name.as_bytes(), value),
       Item::ExchangeComplete { exchange } => ("complete", Some(exchange.get()), &[], &[]),
       Item::ExpectContinue { exchange } => ("expect", Some(exchange.get()), &[], &[]),
+      Item::ExpectOther { exchange } => ("expect other", Some(exchange.get()), &[], &[]),
       Item::Switched { head, leftover } => ("switched", None, head.block(), leftover),
     }
   }

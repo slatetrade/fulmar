@@ -87,6 +87,24 @@ mod why {
   /// RFC 9110 §10.1.1: "A client MUST NOT generate a 100-continue expectation in
   /// a request that does not include content."
   pub const CONTINUE_NEEDS_CONTENT: &str = "100-continue states a request with content";
+  /// RFC 9112 §7.4: "A client MUST NOT send the chunked transfer coding name in
+  /// TE; chunked is always acceptable for HTTP/1.1 recipients."
+  pub const TE_FIELD_NAMES_NO_CHUNKED: &str =
+    "a TE field does not name the chunked transfer coding";
+  /// RFC 9110 §10.1.4: "A sender of TE MUST also send a `TE` connection option
+  /// within the Connection header field (Section 7.6.1) to inform
+  /// intermediaries not to forward this field."
+  pub const TE_FIELD_NEEDS_TE_OPTION: &str = "a TE field is sent with Connection: TE";
+  /// RFC 9110 §10.1.4: `trailers` is the one member that is no transfer coding,
+  /// so it carries neither a weight nor a parameter.
+  pub const TE_TRAILERS_STANDS_ALONE: &str = "a TE trailers member takes no parameter or weight";
+  /// RFC 9110 §5.6.3: "A sender MUST NOT generate BWS in messages."
+  pub const TE_PARAMETER_HAS_NO_BWS: &str = "a TE parameter has no whitespace around its =";
+  /// RFC 9110 §12.4.2: "A sender of qvalue MUST NOT generate more than three
+  /// digits after the decimal point."
+  pub const TE_WEIGHT_IS_A_QVALUE: &str = "a TE weight is a qvalue of at most three decimals";
+  /// RFC 9110 §10.1.4's `transfer-coding [ weight ]`: the weight is last.
+  pub const TE_WEIGHT_COMES_LAST: &str = "a TE weight follows every parameter of its coding";
   /// RFC 9112 §6.3 item 4: a `Transfer-Encoding` announcing a body the plan does
   /// not write.
   pub const TE_WITHOUT_CHUNKED: &str = "Transfer-Encoding announces a body the plan does not send";
@@ -1097,6 +1115,83 @@ fn every_interpreted_field_is_written_in_its_own_grammar() {
       why::SENDER_LIST_EMPTY_ELEMENT,
     ),
     (
+      // RFC 9110 §10.1.4's `transfer-parameter` brackets nothing, so a `;`
+      // with no parameter behind it is no `transfer-coding`, on `TE` as on
+      // `Transfer-Encoding`.
+      "a TE coding with an empty parameter slot",
+      &[("Host", b"h"), ("Connection", b"TE"), ("TE", b"deflate;")],
+      BodyPlan::None,
+      why::FIELD_STATES_ITS_GRAMMAR,
+    ),
+    (
+      "a TE list with a leading empty element",
+      &[("Host", b"h"), ("Connection", b"TE"), ("TE", b",deflate")],
+      BodyPlan::None,
+      why::SENDER_LIST_EMPTY_ELEMENT,
+    ),
+    // `TE` as a SENDER may write it, which is more than its production: four
+    // rules RFC 9110 adds, each refused by name.
+    (
+      "a TE weight with four decimals",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"deflate;Q=0.1234"),
+      ],
+      BodyPlan::None,
+      why::TE_WEIGHT_IS_A_QVALUE,
+    ),
+    (
+      "a TE trailers member with a weight",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"trailers;q=0.5"),
+      ],
+      BodyPlan::None,
+      why::TE_TRAILERS_STANDS_ALONE,
+    ),
+    (
+      "a TE trailers member with a parameter",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"trailers;x=y"),
+      ],
+      BodyPlan::None,
+      why::TE_TRAILERS_STANDS_ALONE,
+    ),
+    (
+      "a TE parameter with whitespace around its =",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"example;mode = fast"),
+      ],
+      BodyPlan::None,
+      why::TE_PARAMETER_HAS_NO_BWS,
+    ),
+    (
+      "a TE parameter with whitespace behind its =",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"example;mode= fast"),
+      ],
+      BodyPlan::None,
+      why::TE_PARAMETER_HAS_NO_BWS,
+    ),
+    (
+      "a TE parameter behind the weight",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"deflate;q=0.5;level=1"),
+      ],
+      BodyPlan::None,
+      why::TE_WEIGHT_COMES_LAST,
+    ),
+    (
       // The same value split across §5.2's join, which is the same value.
       "a trailing empty element contributed by a second field line",
       &[
@@ -1218,6 +1313,71 @@ fn every_interpreted_field_is_written_in_its_own_grammar() {
       .open_request("POST", &ORIGIN, fields, plan, &mut out)
       .expect(name);
     assert_eq!(&out[..written], wire, "{name}");
+  }
+}
+
+// RFC 9112 §7.4's two sender MUSTs on `TE`, through the public send API. The
+// section's three examples of TE use go out beside the `TE` connection option
+// exactly as given — the empty one included, since "If the TE field value is
+// empty or if no TE field is present, the only acceptable transfer coding is
+// chunked." — and each is refused without the option. A `chunked` member is
+// refused with the option present, so the option is not what it fails on.
+#[test]
+fn a_te_field_keeps_its_two_sender_rules() {
+  for (value, wire) in [
+    (
+      b"deflate".as_slice(),
+      b"GET /r HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: deflate\r\n\r\n".as_slice(),
+    ),
+    (
+      b"",
+      b"GET /r HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: \r\n\r\n",
+    ),
+    (
+      b"trailers, deflate;q=0.5",
+      b"GET /r HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: trailers, deflate;q=0.5\r\n\r\n",
+    ),
+  ] {
+    let stated: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE"), ("TE", value)];
+    let mut connection = Connection::<Client, General>::new();
+    let mut out = [SENTINEL; 160];
+    let written = connection
+      .open_request("GET", &ORIGIN, stated, BodyPlan::None, &mut out)
+      .expect("an example RFC 9112 prints, with its option");
+    assert_eq!(&out[..written], wire);
+
+    let bare: &[(&str, &[u8])] = &[("Host", b"h"), ("TE", value)];
+    let mut connection = Connection::<Client, General>::new();
+    let mut out = [SENTINEL; 160];
+    refuses(
+      "a TE example without the TE option",
+      connection.open_request("GET", &ORIGIN, bare, BodyPlan::None, &mut out),
+      why::TE_FIELD_NEEDS_TE_OPTION,
+      &out,
+    );
+  }
+
+  for (name, value) in [
+    ("chunked alone", b"chunked".as_slice()),
+    ("chunked with a weight", b"chunked;q=0.5"),
+    ("chunked behind another coding", b"deflate, Chunked"),
+  ] {
+    let named: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE"), ("TE", value)];
+    let mut connection = Connection::<Client, General>::new();
+    let mut out = [SENTINEL; 160];
+    refuses(
+      name,
+      connection.open_request("GET", &ORIGIN, named, BodyPlan::None, &mut out),
+      why::TE_FIELD_NAMES_NO_CHUNKED,
+      &out,
+    );
+    // Inert in the FSM as well as in the buffer.
+    assert!(
+      connection
+        .open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
+        .is_ok(),
+      "{name}: a refused open spent the exchange"
+    );
   }
 }
 
@@ -1541,6 +1701,9 @@ fn trailers_belong_to_a_chunked_body_and_exclude_the_framing_fields() {
       &[("Transfer-Encoding", b"chunked")],
     ),
     ("Host in a trailer section", &[("Host", b"elsewhere")]),
+    // RFC 9110 §10.1.4's `TE`, which every head this core writes is held to and
+    // a trailer section would carry past those rules.
+    ("TE in a trailer section", &[("TE", b"trailers")]),
     ("Trailer in a trailer section", &[("Trailer", b"X-Sum")]),
     (
       "a banned name among benign ones",
@@ -1655,6 +1818,29 @@ fn a_tunnel_handshake_refuses_what_it_cannot_write() {
       ],
       why::HOST_NOT_AUTHORITY,
     ),
+    // RFC 9112 §7.4's two sender MUSTs on `TE` reach Tunnel mode too: §7.4
+    // states the first over a client and RFC 9110 §10.1.4 the second over a
+    // sender of the field, and an offer is a request either way.
+    (
+      "an offer whose TE names chunked",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"Upgrade, TE"),
+        ("Upgrade", b"websocket"),
+        ("TE", b"chunked"),
+      ],
+      why::TE_FIELD_NAMES_NO_CHUNKED,
+    ),
+    (
+      "an offer whose TE travels without the TE option",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"Upgrade"),
+        ("Upgrade", b"websocket"),
+        ("TE", b"trailers"),
+      ],
+      why::TE_FIELD_NEEDS_TE_OPTION,
+    ),
   ] {
     let mut connection = Connection::<Client, Tunnel>::new();
     let mut out = [SENTINEL; 192];
@@ -1753,6 +1939,22 @@ fn a_tunnel_handshake_refuses_what_it_cannot_write() {
       NONE,
       why::REQUEST_NEEDS_HOST,
     ),
+    // RFC 9112 §7.4's two `TE` rules, which this path shares with the other two
+    // as well: a CONNECT is a request to both of them.
+    (
+      "a CONNECT whose TE names chunked",
+      &[
+        ("Host", b"example.com:443"),
+        ("Connection", b"TE"),
+        ("TE", b"chunked"),
+      ],
+      why::TE_FIELD_NAMES_NO_CHUNKED,
+    ),
+    (
+      "a CONNECT whose TE travels without the TE option",
+      &[("Host", b"example.com:443"), ("TE", b"trailers")],
+      why::TE_FIELD_NEEDS_TE_OPTION,
+    ),
   ] {
     let mut connection = Connection::<Client, Tunnel>::new();
     let mut out = [SENTINEL; 192];
@@ -1791,11 +1993,20 @@ fn every_handshake_request_this_core_writes_is_one_it_classifies() {
     ("Upgrade", b"websocket"),
     ("Content-Length", b"0"),
   ];
+  // The `TE` option shares the `Connection` line that states the `upgrade` one,
+  // and the server still reads that line as both halves of the offer.
+  let with_te: &[(&str, &[u8])] = &[
+    ("Host", b"h"),
+    ("Connection", b"Upgrade, TE"),
+    ("Upgrade", b"websocket"),
+    ("TE", b"trailers"),
+  ];
 
   for (name, fields) in [
     ("an ordinary offer", OFFER),
     ("an offer with an empty Host", empty_host),
     ("an offer stating Content-Length: 0", zero_length),
+    ("an offer carrying TE beside its option", with_te),
   ] {
     let mut client = Connection::<Client, Tunnel>::new();
     let mut out = [SENTINEL; 256];

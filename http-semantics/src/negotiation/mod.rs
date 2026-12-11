@@ -787,9 +787,10 @@ pub enum VaryMember<'a> {
   /// out of scope, so a MUST that binds one is stated where a caller meets the
   /// value it governs rather than enforced. That section also carries why
   /// enforcing this one would be worse than stating it — a single prohibition
-  /// beside no `Vary` writer, no `Via` and no `Max-Forwards` is a floor that is
-  /// not there. What this crate owes such a caller is the fact it needs in order
-  /// to obey the rule, and that fact is this variant.
+  /// beside no `Vary` writer, and no writer of `Via` or `Max-Forwards`, which
+  /// `forwarding` only reads, is a floor that is not there. What this crate owes
+  /// such a caller is the fact it needs in order to obey the rule, and that fact
+  /// is this variant.
   Wildcard,
   /// The `field-name` alternative — RFC 9110 §5.1's `field-name     = token`.
   ///

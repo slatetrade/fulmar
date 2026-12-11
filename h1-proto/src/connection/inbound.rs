@@ -74,7 +74,7 @@ const CONNECT_NEEDS_TUNNEL: &str = "CONNECT requires a Tunnel-mode connection";
 /// ONE constant for BOTH statements of the fact and BOTH readers, because it is
 /// one rule about one thing — this peer has committed to closing — and WHICH
 /// head said so is evidence rather than a second rule. The same argument
-/// [`SWITCH_WAS_NEVER_OFFERED`](super::tunnel::SWITCH_WAS_NEVER_OFFERED)
+/// [`SWITCH_WAS_NEVER_OFFERED`]
 /// records for its own two readers. The four sites are the two ways to state it
 /// crossed with the two modes:
 ///
@@ -96,7 +96,7 @@ const CONNECT_NEEDS_TUNNEL: &str = "CONNECT requires a Tunnel-mode connection";
 ///
 /// The four sites are this constant's, not the rule's. The rule is the
 /// one-takeover-no-close invariant, stated once at
-/// [`TunnelPhase::Switched`](super::tunnel::TunnelPhase::Switched) with every
+/// [`TunnelPhase::Switched`] with every
 /// site that arms, makes or accepts a switch and a verdict for each, the CONNECT
 /// corners included. Read that table before concluding this enumeration is the
 /// whole of the rule.
@@ -788,6 +788,12 @@ fn commit_head<'a>(
       // special case anywhere. `Expect` is a request field, and validation
       // already dropped an expectation an HTTP/1.0 request could not state.
       expect_owed: parsed.directives.expect_continue && !decoder.is_refused(),
+      // The 417 case, owed on the same condition. A refused body leaves this
+      // exchange one answer, a final status stating the close, and the refusal
+      // is reported on the very next pull: an item standing between the head
+      // and that refusal would be a second fact about an exchange whose answer
+      // is already set.
+      other_expect_owed: parsed.directives.has_other_expect && !decoder.is_refused(),
       decoder,
     };
   }
@@ -947,6 +953,19 @@ fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
   // INPUT, so the borrow of the receive state ends here and the state can move
   // below.
   let fed = match it.recv {
+    // RFC 9110 §10.1.1's 417 case, ahead of the `100-continue` ask when the
+    // field states both: a final status that the head alone decides is the
+    // first answer §10.1.1 gives for that ask, so the driver learns of it before
+    // it is asked whether to invite the content.
+    RecvState::Body {
+      other_expect_owed: owed,
+      ..
+    } if *owed => {
+      *owed = false;
+      return Ok(Step::Yield(Item::ExpectOther {
+        exchange: exchange.id,
+      }));
+    }
     RecvState::Body {
       expect_owed: owed, ..
     } if *owed => {

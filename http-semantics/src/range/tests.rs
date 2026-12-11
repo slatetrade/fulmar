@@ -345,6 +345,104 @@ fn the_boundary_between_exact_and_beyond_is_u64_max() {
   assert!(RangesSpecifier::parse(b"bytes=18446744073709551616x-").is_err());
 }
 
+// ── §14.3: `Accept-Ranges` ────────────────────────────────────────────────────
+
+// RFC 9110 §14.3's two examples, verbatim: the value a server that supports
+// byte-range requests sends, and the one a server that supports none of any
+// kind sends.
+#[test]
+fn the_rfcs_two_accept_ranges_examples_read_as_their_advice() {
+  let bytes = AcceptRanges::parse([b"bytes".as_slice()]).unwrap();
+  assert!(bytes.accepts_bytes());
+  assert!(!bytes.names_none());
+  assert!(bytes.units().eq([b"bytes".as_slice()]));
+
+  let none = AcceptRanges::parse([b"none".as_slice()]).unwrap();
+  assert!(!none.accepts_bytes());
+  assert!(none.names_none());
+  assert!(none.units().eq([b"none".as_slice()]));
+}
+
+// RFC 9110 §14.1: "All range unit names are case-insensitive", so both
+// accessors read a unit in any case, while `units` hands back the sender's own
+// spelling.
+#[test]
+fn accept_ranges_units_are_matched_without_regard_to_case() {
+  let shouted = AcceptRanges::parse([b"BYTES, None".as_slice()]).unwrap();
+  assert!(shouted.accepts_bytes());
+  assert!(shouted.names_none());
+  assert!(shouted.units().eq([b"BYTES".as_slice(), b"None"]));
+}
+
+// `1#range-unit` is a §5.6.1 list: OWS around an element is not part of it, the
+// empty elements §5.6.1.2 makes a recipient ignore are ignored, and RFC 9110
+// §5.2 joins the field lines into one list, so every line's units are read in
+// order. A unit neither accessor names is a unit all the same.
+#[test]
+fn accept_ranges_is_one_list_across_its_field_lines() {
+  let lines: [&[u8]; 3] = [b" bytes ,, ", b"", b"exampleunit,none"];
+  let ranges = AcceptRanges::parse(lines).unwrap();
+  assert!(ranges.accepts_bytes());
+  assert!(ranges.names_none());
+  assert!(
+    ranges
+      .units()
+      .eq([b"bytes".as_slice(), b"exampleunit", b"none"])
+  );
+  // `units` walks the lines again, so asking twice answers twice.
+  assert_eq!(ranges.units().count(), 3);
+
+  // The same lines through an iterator over them rather than the array.
+  let walked = AcceptRanges::parse(lines.iter().copied()).unwrap();
+  assert!(walked.units().eq(ranges.units()));
+
+  let other = AcceptRanges::parse([b"exampleunit".as_slice()]).unwrap();
+  assert!(!other.accepts_bytes());
+  assert!(!other.names_none());
+  assert!(other.units().eq([b"exampleunit".as_slice()]));
+}
+
+// What `acceptable-ranges = 1#range-unit` does not admit: an element that is
+// not a `token` — a parameter, a quoted string, a space inside a name, a byte no
+// `tchar` is — and a value naming no unit at all, whether empty, all commas,
+// spread over lines that hold nothing, or no line.
+#[test]
+fn an_accept_ranges_that_is_not_a_unit_list_is_refused() {
+  for lines in [
+    &[b"bytes;q=1".as_slice()][..],
+    &[b"\"bytes\""],
+    &[b"by tes"],
+    &[b"bytes, @"],
+    &[b"bytes", b"n\x00ne"],
+    &[b""],
+    &[b", ,"],
+    &[b"", b" "],
+    &[],
+  ] {
+    assert_eq!(
+      AcceptRanges::parse(lines.iter().copied()).map(|ranges| ranges.accepts_bytes()),
+      Err(RangeError::MalformedAcceptRanges),
+      "{lines:?}"
+    );
+  }
+}
+
+// An `AcceptRanges` holds the field lines it was read from, which are the
+// peer's bytes. `Debug` of it prints the two facts its accessors report and
+// never a unit.
+#[test]
+fn debug_of_accept_ranges_prints_its_two_facts_and_no_unit() {
+  use crate::debug_probe::{Rendered, assert_withholds_all};
+
+  let field: &[u8] = b"bytes, UNIT-MARKER";
+  let ranges = AcceptRanges::parse([field]).unwrap();
+  assert_withholds_all(&ranges, field, &["UNIT-MARKER"]);
+  assert_eq!(
+    Rendered::debug(&ranges).as_str(),
+    "AcceptRanges { accepts_bytes: true, names_none: false, .. }"
+  );
+}
+
 // ── §14.4: `Content-Range`, in both directions ───────────────────────────────
 
 // §14.4 prints seven Content-Range values across the section. Each parses, and

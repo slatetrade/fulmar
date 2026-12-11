@@ -21,12 +21,15 @@
 //! `negotiation::accept_language`, `negotiation::accept_charset`,
 //! `negotiation::vary`, `negotiation::encoding_acceptability`,
 //! `multipart::Framer`, `range::multipart::ByteRangesReader`,
-//! `media::mime_content_type`, `method::is_safe` and `method::is_idempotent`
-//! are each link-checked via `#[no_panic]` shims — the join-aware RFC 9110
-//! §5.6.1 list walk, whose cursors run over borrowed field lines the caller
-//! supplies, whose member boundaries cross the §5.2 join, and whose `parameter`
-//! production is chosen per field (§5.6.6's or §10.1.4's) and driven here as an
-//! OPAQUE argument so that both arms are proved rather than one folded away;
+//! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent`,
+//! `grammar::comment_end`, `range::AcceptRanges`,
+//! `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide`,
+//! `forwarding::via` and `te::SenderTe` are each link-checked via `#[no_panic]`
+//! shims — the join-aware RFC 9110 §5.6.1 list walk, whose cursors run over
+//! borrowed field lines the caller supplies, whose member boundaries cross the
+//! §5.2 join, and whose `parameter` production is chosen per field (§5.6.6's or
+//! §10.1.4's) and driven here as an OPAQUE argument so that both arms are proved
+//! rather than one folded away;
 //! the §12.4.2 `qvalue` reader, whose position-scaled accumulation is this
 //! crate's only checked accumulation; the §12.5.1 weight selection, driven over
 //! the whole walk (the field's lines and the §5.2 join between them, the range
@@ -51,7 +54,15 @@
 //! other reader of a MIME body part share, over the line-break refusal in front
 //! of its walk and the RFC 822 lexis behind it. And RFC 9110 §9.2's two method
 //! tables, each a comparison of the method token against the methods RFC 9110
-//! defines.
+//! defines. And §5.6.5's comment walk, whose nesting is a bounded counter
+//! rather than a recursion. And §14.3's `Accept-Ranges`, its parse and the
+//! second walk of the field's lines that hands its units back. And §7.6.2's
+//! `Max-Forwards`: the reader's checked fold, and the forwarding rule's checked
+//! decrement and clamp. And §7.6.3's `Via` walk, whose members end at a comma
+//! the comment reader has not claimed. And §10.1.4's `TE` as a sender may write
+//! it: the member walk across the field's lines, the weight read by the
+//! §12.4.2 reader above, and a quoted value carried across the §5.2 join, an
+//! escape pending at the line's end included.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -225,7 +236,10 @@ use http_semantics::{
   date::{
     DateError, HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from,
   },
-  grammar::{ParamSyntax, ParamValue, parameterised_list},
+  forwarding::{MaxForwards, MaxForwardsError, MaxForwardsValue, parse_max_forwards, via},
+  grammar::{
+    CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, parameterised_list,
+  },
   media::{media_type, mime_content_type, weight_for},
   method::{is_idempotent, is_safe},
   multipart::{Event, Framer, MultipartError},
@@ -233,8 +247,9 @@ use http_semantics::{
     Acceptability, Direction, VaryMember, accept_charset, accept_encoding, accept_language,
     encoding_acceptability, vary,
   },
-  range::{ContentRange, RangesSpecifier, Resolved, multipart::ByteRangesReader},
+  range::{AcceptRanges, ContentRange, RangesSpecifier, Resolved, multipart::ByteRangesReader},
   retry_after::{RetryAfter, RetryAfterError, parse_retry_after_from},
+  te::{SenderTe, TeError},
   validator::{EntityTag, TagList},
 };
 
@@ -2836,6 +2851,308 @@ fn method_properties_are_panic_free() {
       idempotent,
       "{method:?}"
     );
+  }
+}
+
+// ── RFC 9110 §5.6.5's comment ─────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `grammar::comment_end` — the nesting walk: the depth counter and
+  /// its bound, the lookahead behind each backslash, and the `ctext` table.
+  ///
+  /// The offset arrives opaque beside the value, so the opening check runs
+  /// against an `at` the optimizer cannot see, one past the end included, and
+  /// the whole answer is returned so neither arm of it can be dropped as dead.
+  fn shim_comment_end(value: &[u8], at: usize) -> Result<usize, CommentError> {
+    comment_end(value, at)
+  }
+}
+
+#[test]
+fn comment_end_is_panic_free() {
+  // The bound, met and passed: `MAX_COMMENT_DEPTH` levels close, and the `(`
+  // that would open one more is refused.
+  let mut deep = [b')'; 2 * (MAX_COMMENT_DEPTH + 1)];
+  deep[..MAX_COMMENT_DEPTH].fill(b'(');
+  let mut deeper = [b')'; 2 * (MAX_COMMENT_DEPTH + 1)];
+  deeper[..=MAX_COMMENT_DEPTH].fill(b'(');
+
+  for (value, at, want) in [
+    (&deep[..2 * MAX_COMMENT_DEPTH], 0, Ok(2 * MAX_COMMENT_DEPTH)),
+    (&deeper[..], 0, Err(CommentError::TooDeep)),
+    // Text of every kind, an escaped parenthesis inside a nested level, and
+    // the bytes behind the comment, which it does not read.
+    (b"(a (b\\)c) d) e".as_slice(), 0, Ok(12)),
+    (b"x (\t\x80\\\xff\"y)", 2, Ok(10)),
+    (b"()", 0, Ok(2)),
+    // Every refusal: a backslash at the end, a level left open, a CTL bare and
+    // behind a backslash, DEL, no `(` at all, and an offset past the value.
+    (b"(a\\", 0, Err(CommentError::Unterminated)),
+    (b"((a)", 0, Err(CommentError::Unterminated)),
+    (b"(\x00)", 0, Err(CommentError::InvalidOctet)),
+    (b"(\\\x01)", 0, Err(CommentError::InvalidOctet)),
+    (b"(\x7f)", 0, Err(CommentError::InvalidOctet)),
+    (b"a", 0, Err(CommentError::NotAComment)),
+    (b"", 0, Err(CommentError::NotAComment)),
+    (b"(a)", 3, Err(CommentError::NotAComment)),
+    (b"(a)", usize::MAX, Err(CommentError::NotAComment)),
+  ] {
+    assert_eq!(
+      shim_comment_end(black_box(value), black_box(at)),
+      want,
+      "{value:?} at {at}"
+    );
+  }
+}
+
+// ── RFC 9110 §14.3's `Accept-Ranges` ──────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `range::AcceptRanges` — the parse over the field's lines and the
+  /// second walk `units` makes of them.
+  ///
+  /// Returns what both walks read, so neither can be dropped as dead: the two
+  /// facts the accessors report, and the length of every unit.
+  fn shim_accept_ranges(lines: &[&[u8]]) -> usize {
+    match AcceptRanges::parse(lines.iter().copied()) {
+      Ok(ranges) => {
+        let mut seen =
+          usize::from(ranges.accepts_bytes()) | (usize::from(ranges.names_none()) << 1);
+        for unit in ranges.units() {
+          seen = seen.wrapping_add(unit.len());
+        }
+        seen
+      }
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn accept_ranges_is_panic_free() {
+  for (lines, want) in [
+    // RFC 9110 §14.3's two examples, then a list spread over lines with empty
+    // elements, OWS and a unit neither accessor names.
+    (&[b"bytes".as_slice()][..], 1 + 5),
+    (&[b"none"], 2 + 4),
+    (&[b" Bytes ,, ", b"", b"x,none"], 3 + 5 + 1 + 4),
+    // Refused, and answered as nothing: a parameter, a byte no `tchar` is, and
+    // no unit at all.
+    (&[b"bytes;q=1"], 0),
+    (&[b"bytes", b"n\x00ne"], 0),
+    (&[b", ,"], 0),
+    (&[], 0),
+  ] {
+    assert_eq!(shim_accept_ranges(black_box(lines)), want, "{lines:?}");
+  }
+}
+
+// ── RFC 9110 §7.6.2's `Max-Forwards` ──────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `forwarding::parse_max_forwards` — the digit test in front of a
+  /// checked fold, which reads an overflow as a value rather than wrapping it.
+  fn shim_parse_max_forwards(value: &[u8]) -> Result<MaxForwardsValue, MaxForwardsError> {
+    parse_max_forwards(value)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `forwarding::MaxForwards::decide` — the method comparison, the
+  /// checked decrement and the clamp, every argument opaque so no branch of the
+  /// three is folded against a constant.
+  fn shim_max_forwards_decide(
+    method: &str,
+    received: MaxForwardsValue,
+    maximum: u64,
+  ) -> MaxForwards {
+    MaxForwards::decide(method, received, maximum)
+  }
+}
+
+#[test]
+fn max_forwards_is_panic_free() {
+  for (value, want) in [
+    (b"0".as_slice(), Ok(MaxForwardsValue::Count(0))),
+    (b"007", Ok(MaxForwardsValue::Count(7))),
+    (
+      b"18446744073709551615",
+      Ok(MaxForwardsValue::Count(u64::MAX)),
+    ),
+    (b"18446744073709551616", Ok(MaxForwardsValue::AboveU64)),
+    (b"", Err(MaxForwardsError::NotDigits)),
+    (b"1,2", Err(MaxForwardsError::NotDigits)),
+  ] {
+    assert_eq!(shim_parse_max_forwards(black_box(value)), want, "{value:?}");
+  }
+  for (method, received, maximum, want) in [
+    (
+      "TRACE",
+      MaxForwardsValue::Count(0),
+      10,
+      MaxForwards::RespondAsFinal,
+    ),
+    (
+      "OPTIONS",
+      MaxForwardsValue::Count(0),
+      10,
+      MaxForwards::RespondAsFinal,
+    ),
+    (
+      "GET",
+      MaxForwardsValue::Count(0),
+      10,
+      MaxForwards::MayIgnore,
+    ),
+    (
+      "TRACE",
+      MaxForwardsValue::Count(3),
+      10,
+      MaxForwards::Forward(2),
+    ),
+    (
+      "OPTIONS",
+      MaxForwardsValue::Count(u64::MAX),
+      10,
+      MaxForwards::Forward(10),
+    ),
+    (
+      "TRACE",
+      MaxForwardsValue::Count(u64::MAX),
+      u64::MAX,
+      MaxForwards::Forward(u64::MAX - 1),
+    ),
+    (
+      "TRACE",
+      MaxForwardsValue::AboveU64,
+      10,
+      MaxForwards::Forward(10),
+    ),
+    (
+      "GET",
+      MaxForwardsValue::AboveU64,
+      10,
+      MaxForwards::MayIgnore,
+    ),
+  ] {
+    assert_eq!(
+      shim_max_forwards_decide(black_box(method), black_box(received), black_box(maximum)),
+      want,
+      "{method} {received:?} {maximum}"
+    );
+  }
+}
+
+// ── RFC 9110 §7.6.3's `Via` ───────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `forwarding::via` — the member walk across the field's lines,
+  /// the two halves of the protocol, the `received-by` and its port, and the
+  /// comment read to its close by `grammar::comment_end`.
+  ///
+  /// Returns the length of every part it was handed, so no part of the walk
+  /// can be dropped as dead, and stops at the first fault the walk reports.
+  fn shim_via(lines: &[&[u8]]) -> usize {
+    let mut seen = 0usize;
+    for member in via(lines.iter().copied()) {
+      let Ok(member) = member else { break };
+      seen = seen.wrapping_add(member.protocol_name().map_or(0, str::len));
+      seen = seen.wrapping_add(member.protocol_version().len());
+      seen = seen.wrapping_add(member.pseudonym().len());
+      seen = seen.wrapping_add(member.port().map_or(0, str::len));
+      seen = seen.wrapping_add(member.comment().map_or(0, <[u8]>::len));
+    }
+    seen
+  }
+}
+
+#[test]
+fn via_is_panic_free() {
+  for (lines, want) in [
+    // RFC 9110 §7.6.3's first example, then every part a member may write, a
+    // comment holding a nested level, an escape and a comma, and members on
+    // several lines with empty elements between them.
+    (
+      &[b"1.0 fred, 1.1 p.example.net".as_slice()][..],
+      3 + 4 + 3 + 13,
+    ),
+    (
+      &[b"HTTP/1.1 proxy:8080 (a (b) c\\), d)"],
+      4 + 3 + 5 + 4 + 14,
+    ),
+    (&[b" , 1.0 a", b"", b"2 b ,"], 3 + 1 + 1 + 1),
+    // Refused at the first member, so nothing is read: no received-by, an
+    // IPv6 literal, a comment left open on the last line and one left open
+    // where another line follows.
+    (&[b"1.1"], 0),
+    (&[b"1.1 [::1]"], 0),
+    (&[b"1.1 fred (a"], 0),
+    (&[b"1.1 fred (a", b"b)"], 0),
+    (&[], 0),
+  ] {
+    assert_eq!(shim_via(black_box(lines)), want, "{lines:?}");
+  }
+}
+
+// ── RFC 9110 §10.1.4's `TE`, as a sender writes it ────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `te::SenderTe` — every line pushed through the sender's walk:
+  /// the member loop and its separator, `trailers`'s own check, the parameter
+  /// loop with its whitespace test around each `=`, the weight read by
+  /// `media::parse_qvalue`, and a quoted value resumed across the §5.2 join.
+  ///
+  /// Folds the three answers into one small integer — the fault in the low
+  /// bits, `stray_comma` and `names_chunked` above them — so none of the three
+  /// can be dropped as dead.
+  fn shim_sender_te(lines: &[&[u8]]) -> u8 {
+    let mut te = SenderTe::new();
+    for line in lines {
+      te.push(line);
+    }
+    let fault = match te.fault() {
+      None => 0,
+      Some(TeError::Malformed) => 1,
+      Some(TeError::BadWhitespace) => 2,
+      Some(TeError::TrailersNotBare) => 3,
+      Some(TeError::NotAQvalue) => 4,
+      Some(TeError::WeightNotLast) => 5,
+      // `#[non_exhaustive]`: a fault this file has not been taught yet.
+      Some(_) => 6,
+    };
+    fault | (u8::from(te.stray_comma()) << 3) | (u8::from(te.names_chunked()) << 4)
+  }
+}
+
+#[test]
+fn sender_te_is_panic_free() {
+  for (lines, want) in [
+    // What a sender may write: RFC 9112 §7.4's example, a weight in either
+    // case, a coding named `chunked`, and a quoted value across the join — an
+    // escape left pending at the line's end among them.
+    (&[b"trailers, deflate;q=0.5".as_slice()][..], 0),
+    (&[b"gzip;level=1;Q=1.000"], 0),
+    (&[b"chunked;q=1"], 16),
+    (&[b"gzip;p=\"a", b"b\";q=0.5", b"chunked"], 16),
+    (&[b"gzip;p=\"a\\", b"\""], 0),
+    // The empty value, no line at all, and the empty elements a sender may
+    // not write.
+    (&[b""], 0),
+    (&[], 0),
+    (&[b"gzip,"], 8),
+    (&[b"", b""], 8),
+    // Every fault, each with its own number.
+    (&[b"@"], 1),
+    (&[b"gzip;p=\"a"], 1),
+    (&[b"x;p ="], 1),
+    (&[b"example;mode = fast"], 2),
+    (&[b"example;mode= fast"], 2),
+    (&[b"trailers;x=y"], 3),
+    (&[b"deflate;q=0.1234"], 4),
+    (&[b"deflate;q=\"0.5\""], 4),
+    (&[b"deflate;q=0.5;level=1"], 5),
+  ] {
+    assert_eq!(shim_sender_te(black_box(lines)), want, "{lines:?}");
   }
 }
 

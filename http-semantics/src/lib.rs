@@ -43,6 +43,7 @@ extern crate std;
 pub mod auth;
 pub mod conditional;
 pub mod date;
+pub mod forwarding;
 pub mod grammar;
 pub mod media;
 pub mod method;
@@ -51,6 +52,7 @@ pub mod negotiation;
 pub mod range;
 pub mod retry_after;
 pub mod status;
+pub mod te;
 pub mod validator;
 
 // Test-only: the fixed-buffer formatter the `Debug` redaction tests share. It

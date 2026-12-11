@@ -40,7 +40,12 @@ The scope is a complete HTTP/1.1 **message and connection** layer:
   borrowed bytes on demand, never copied into a table.
 - **Semantics** (RFC 9112 §3.2, §6.1, §6.3): the `Host` rule, `Content-Length`
   and `Transfer-Encoding` validation, and the §6.3 body-length decision list
-  applied branch-for-branch **in its stated order**.
+  applied branch-for-branch **in its stated order**. A sent `TE` obeys RFC 9110
+  §10.1.4's grammar on every path that writes a head, and RFC 9112 §7.4's two
+  sender MUSTs (no `chunked`, and the `TE` connection option) on the three
+  request paths only: `open_request`, and Tunnel's `open_upgrade` and
+  `open_connect`. A response head is held to the grammar alone. An `Expect` other than `100-continue` is handed over as
+  `Item::ExpectOther`, so a server can answer 417.
 - **Media** (RFC 9110 §8.3.1, §12.5.1): a `Content-Type` value's `type/subtype`
   and parameters, and an `Accept` field's ranges, walked over the same §5.6.6
   parameter grammar; a candidate is matched against those ranges by composing

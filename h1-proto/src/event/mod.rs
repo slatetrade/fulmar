@@ -143,9 +143,10 @@ pub enum StartLine<'a> {
 /// §3.2's four target forms, §6.3's four framings — and a fifth would mean the
 /// protocol changed, so a consumer is entitled to match them exhaustively. This
 /// is the opposite kind of enum: it is what this core chooses to SURFACE out of
-/// a message, and a future item (a parsed `Expect` other than `100-continue`,
-/// say) is an addition to that vocabulary rather than a change to HTTP. A
-/// consumer therefore matches with a `_` arm.
+/// a message — [`ExpectOther`](Self::ExpectOther) beside
+/// [`ExpectContinue`](Self::ExpectContinue), for one — so an item added later
+/// is an addition to that vocabulary rather than a change to HTTP. A consumer
+/// therefore matches with a `_` arm.
 #[non_exhaustive]
 pub enum Item<'a> {
   /// A complete head: the request on a server, a response on a client.
@@ -214,10 +215,41 @@ pub enum Item<'a> {
   /// so the client is waiting for the head to be approved before it sends the
   /// body.
   ///
-  /// Surfaced right after the head it belongs to. The core states the ask and
-  /// nothing more — answering `100 Continue`, answering a final status, or
-  /// waiting is the driver's policy.
+  /// Surfaced right after the head it belongs to, behind
+  /// [`ExpectOther`](Self::ExpectOther) when the field states both. The core
+  /// states the ask and nothing more — answering `100 Continue`, answering a
+  /// final status, or waiting is the driver's policy.
   ExpectContinue {
+    /// The exchange whose request carried the expectation.
+    exchange: ExchangeId,
+  },
+  /// Server-side: the request's `Expect` states a member other than
+  /// `100-continue` (RFC 9110 §10.1.1) — an expectation this core does not
+  /// implement.
+  ///
+  /// RFC 9110 §10.1.1: "A server that receives an Expect field value containing
+  /// a member other than 100-continue MAY respond with a 417 (Expectation
+  /// Failed) status code to indicate that the unexpected expectation cannot be
+  /// met." The core states the fact and nothing more: answering 417, meeting an
+  /// expectation the driver does implement, or going on as if none had been
+  /// stated is the driver's policy, and no status is suggested for it. Which
+  /// member it was is in the head's own `Expect` field; this says that there is
+  /// one, so a driver that answers 417 need not read the field again.
+  ///
+  /// A value that does not parse counts, as
+  /// [`Expectations::has_other`](crate::grammar::Expectations::has_other)
+  /// counts it: an expectation the server cannot read is one it cannot meet, and
+  /// 417 is the answer for that rather than a framing fault.
+  ///
+  /// Surfaced right after the head it belongs to, before any body octet, and
+  /// ahead of [`ExpectContinue`](Self::ExpectContinue) when the field states
+  /// both: a 417 is a final status the head alone decides, so a driver hears of
+  /// it before it is asked whether to invite the content. Raised for an
+  /// HTTP/1.0 request as well, because the MUST-ignore §10.1.1 writes for that
+  /// version names the `100-continue` expectation alone. Not raised behind a
+  /// final response that has already gone out, nor for a body this core has
+  /// already refused, whose one answer is set.
+  ExpectOther {
     /// The exchange whose request carried the expectation.
     exchange: ExchangeId,
   },
@@ -301,6 +333,10 @@ impl core::fmt::Debug for Item<'_> {
         .finish(),
       Self::ExpectContinue { exchange } => f
         .debug_struct("ExpectContinue")
+        .field("exchange", exchange)
+        .finish(),
+      Self::ExpectOther { exchange } => f
+        .debug_struct("ExpectOther")
         .field("exchange", exchange)
         .finish(),
       Self::Switched { head, leftover } => f

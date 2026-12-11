@@ -6,7 +6,9 @@
 //! [`ContentRange`] and the `multipart/byteranges` body a multi-range 206
 //! carries — share [`RangeError`] with it. §14.4's half goes BOTH ways, since a
 //! `Content-Range` is written by the server that answers a range request and
-//! read by the client that recombines the answer.
+//! read by the client that recombines the answer. [`AcceptRanges`] reads the
+//! field that comes before any of them, §14.3's `Accept-Ranges`: a response's
+//! advice on whether to ask at all.
 //!
 //! **Facts that arrive as arguments, not as state.** The complete length of the
 //! selected representation, and — because §14.1.1 makes satisfiability
@@ -21,6 +23,10 @@
 //! "The range unit name determines what kinds of range-spec are applicable to
 //! its own specifiers", so what a specifier under `exampleunit` MEANS is that
 //! unit's question and not this crate's.
+//!
+//! A unit NAME is not such a span. [`RangesSpecifier::unit`] and
+//! [`AcceptRanges::units`] hand back `token`s, the whole of what
+//! `range-unit = token` admits, and each is checked against that at its parse.
 //!
 //! Not interpreting a span is not the same as not constraining it, and the two
 //! were run together once. §14.1.1 hands the range unit its specifiers'
@@ -139,26 +145,34 @@
 // one writer that crosses into RFC 2046's grammar; this module declares it and
 // calls it nowhere.
 
+mod accept_ranges;
 mod content_range;
 pub mod multipart;
 mod specifier;
 
+pub use accept_ranges::AcceptRanges;
 pub use content_range::ContentRange;
 pub use specifier::{MAX_RANGE_SPECS, Pos, RangeSpec, RangesSpecifier, Resolved};
 
-/// Why a Range field, a `Content-Range`, or a `multipart/byteranges` body could
-/// not be read or written.
+/// Why a Range field, an `Accept-Ranges`, a `Content-Range`, or a
+/// `multipart/byteranges` body could not be read or written.
 ///
-/// One type across four roles — the ranges-specifier parse, `Content-Range`'s
-/// validity and encoding, output-space failures, and `multipart` framing. They
-/// share a caller and a module, and this crate's precedent is one
-/// `#[non_exhaustive]` enum per module rather than one per function.
+/// One type across five roles — the ranges-specifier parse, the
+/// `Accept-Ranges` parse, `Content-Range`'s validity and encoding, output-space
+/// failures, and `multipart` framing. They share a caller and a module, and
+/// this crate's precedent is one `#[non_exhaustive]` enum per module rather
+/// than one per function.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RangeError {
   /// Not a valid `ranges-specifier` (RFC 9110 §14.1.1).
   #[error("not a valid ranges-specifier")]
   MalformedSpecifier,
+  /// Not a valid `Accept-Ranges` (RFC 9110 §14.3): an element that is not the
+  /// §5.6.2 `token` a `range-unit` is, or no element at all, which
+  /// `acceptable-ranges = 1#range-unit` does not admit.
+  #[error("not a valid Accept-Ranges")]
+  MalformedAcceptRanges,
   /// More `range-spec`s than [`MAX_RANGE_SPECS`].
   #[error("more range-specs than this recipient holds")]
   TooManySpecs,

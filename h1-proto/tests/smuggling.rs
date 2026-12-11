@@ -206,6 +206,11 @@ enum Seen {
     /// The exchange whose request carried the expectation.
     exchange: u64,
   },
+  /// `Item::ExpectOther` (RFC 9110 §10.1.1's 417 case).
+  ExpectOther {
+    /// The exchange whose request stated an expectation this end cannot meet.
+    exchange: u64,
+  },
 }
 
 /// Everything one drive of a vector produced, plus the connection it left
@@ -313,6 +318,9 @@ fn record(seen: &mut Vec<Seen>, item: Item<'_>) {
       exchange: exchange.get(),
     }),
     Item::ExpectContinue { exchange } => seen.push(Seen::ExpectContinue {
+      exchange: exchange.get(),
+    }),
+    Item::ExpectOther { exchange } => seen.push(Seen::ExpectOther {
       exchange: exchange.get(),
     }),
     // `Item` is `#[non_exhaustive]`, so a consumer outside the crate owes this

@@ -98,6 +98,17 @@ its own.
   ignore those fields; it is not a licence for this end to write a pair of them
   or an unreadable one. A single well-formed `Content-Length` on a HEAD response
   or a 304 stays legal — that is item 1's own case.
+- A sent **`TE`** obeys RFC 9110 §10.1.4's grammar: `trailers` stands alone, a
+  parameter has no BWS around its `=`, and a weight is a `qvalue` of at most
+  three decimals, written last. That is refused on every path that writes a
+  head, and a trailer section states no `TE` at all. RFC 9112 §7.4's two sender
+  MUSTs (it may not name `chunked`, and it needs the `TE` connection option)
+  bind the three request paths only: `open_request`, and Tunnel's
+  `open_upgrade` and `open_connect`. Each refusal is named. What a recipient
+  reads is unchanged.
+- An `Expect` member other than `100-continue` is handed over as
+  **`Item::ExpectOther`** (RFC 9110 §10.1.1), so a server can answer 417;
+  `ServerTunnelRequest` carries it as `expect_other`.
 - §3.2's `Host` is enforced **in both directions**. Every outbound request path
   — `open_request`, and Tunnel's `open_upgrade` / `open_connect`, CONNECT
   included, since §3.2.3's authority-form target is an addressing rule and not

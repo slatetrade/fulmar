@@ -176,6 +176,18 @@ fn expect_continue_names_only_its_exchange() {
   assert_eq!(at, exchange);
 }
 
+// The other half of §10.1.1: a member other than `100-continue`, which a server
+// MAY answer with 417. The item says that there is one and which exchange it
+// belongs to; which member it was stays in the head's own `Expect` field.
+#[test]
+fn expect_other_names_only_its_exchange() {
+  let exchange = ExchangeId::new(2);
+  let Item::ExpectOther { exchange: at } = (Item::ExpectOther { exchange }) else {
+    panic!("constructed an ExpectOther")
+  };
+  assert_eq!(at, exchange);
+}
+
 // RFC 9112 §9.6: a peer signalling close ends keep-alive, which is a
 // connection-scoped fact with nothing to borrow from the input — so an `Event` is
 // a small owned value a driver can copy out and compare.
@@ -396,7 +408,7 @@ fn item_debug_prints_lengths_and_no_peer_bytes() {
     shown.as_str()
   );
 
-  // The two items that carry nothing but their exchange.
+  // The three items that carry nothing but their exchange.
   assert_eq!(
     Rendered::debug(&Item::ExchangeComplete { exchange }).as_str(),
     "ExchangeComplete { exchange: ExchangeId(1) }"
@@ -404,6 +416,10 @@ fn item_debug_prints_lengths_and_no_peer_bytes() {
   assert_eq!(
     Rendered::debug(&Item::ExpectContinue { exchange }).as_str(),
     "ExpectContinue { exchange: ExchangeId(1) }"
+  );
+  assert_eq!(
+    Rendered::debug(&Item::ExpectOther { exchange }).as_str(),
+    "ExpectOther { exchange: ExchangeId(1) }"
   );
 }
 

@@ -32,6 +32,58 @@ in and the application has installed neither as the process default.
 - **Features** `tls-aws-lc-rs` and `tls-ring` on both drivers, forwarded by the `fulmar` umbrella.
 - **`ClientOptions::with_nodelay` and `ClientOptions::nodelay`** on both drivers.
 
+## `h1-proto` — a sent `TE` obeys its two MUSTs, and an `Expect` other than `100-continue` is handed over
+
+RFC 9112 §7.4 and RFC 9110 §10.1.4 bind a sender of `TE`, and an `Expect` member
+other than `100-continue` reached a server only as raw head bytes, so answering
+417 meant reading the head a second time.
+
+### Added
+
+- **`Item::ExpectOther { exchange }`**: RFC 9110 §10.1.1's expectation the
+  server cannot meet, so it answers 417. `ServerTunnelRequest` carries the same
+  fact as `expect_other`, since a tunnel has no item stream, and a WebSocket
+  handshake, which has no `Expect`, drops it.
+
+### Changed
+
+- **A sent `TE` is refused when it names `chunked`, when `Connection` lacks the
+  `TE` option, or when it breaks its grammar**: RFC 9112 §7.4's two MUSTs and
+  RFC 9110 §10.1.4's `t-codings`. `trailers` stands alone, a parameter has no
+  whitespace around its `=`, and a weight is a `qvalue` of at most three
+  decimals that comes last. Each refusal is named. The two MUSTs bind
+  `open_request` and Tunnel's `open_upgrade` / `open_connect` only; the grammar
+  binds every head, response heads included, and a trailer section, where a `TE`
+  is refused (RFC 9110 §6.5.1). What a recipient reads is unchanged.
+
+## `http-semantics` — `grammar::comment_end`, `range::AcceptRanges`, `forwarding` and `te`
+
+### Added
+
+- **`grammar::comment_end` and `MAX_COMMENT_DEPTH`**: RFC 9110 §5.6.5's
+  `comment`, read to its closing parenthesis, with nesting bounded at 32.
+- **`range::AcceptRanges`**: RFC 9110 §14.3, read across every field line, with
+  `accepts_bytes`, `names_none` and `units`.
+- **`forwarding`**: §7.6.2's `parse_max_forwards`, which reads a `MaxForwardsValue`
+  (a count, or `AboveU64` for digits beyond a `u64`, which is grammatical and no
+  error), and `MaxForwards::decide`, the
+  rule for forwarding a TRACE or OPTIONS request, and §7.6.3's `via()`, whose
+  members carry the received protocol, the `received-by` and the comment. This
+  crate still writes neither field.
+- **`te::SenderTe`**: RFC 9110 §10.1.4's `TE` read as a SENDER may write it,
+  with `TeError` naming each refusal.
+- **The `no-panic` link proof** shims `comment_end`, `AcceptRanges`,
+  `parse_max_forwards`, `MaxForwards::decide`, `via` and `SenderTe`.
+
+## `websocket-proto` — the h1 client handshake refuses an extra `TE`
+
+### Changed
+
+- **`ClientOptions`' extra headers may not carry a `TE`**, in any case and
+  wherever it stands in the list. RFC 9110 §10.1.4 sends `TE` beside a `TE`
+  option in `Connection`, and the handshake writes `Connection` itself, so no
+  extra could send the option. The refusal is `InvalidOptions`, at construction.
+
 ## `formdata-proto` — `Part` and `Event` print no names or data
 
 `Debug` of a part and of an event printed the sender's field name, filename and

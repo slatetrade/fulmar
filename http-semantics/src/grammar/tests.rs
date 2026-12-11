@@ -3120,6 +3120,127 @@ fn debug_of_a_parameter_walk_prints_the_cursor_and_no_parameter_byte() {
   );
 }
 
+// ── RFC 9110 §5.6.5: comment ──────────────────────────────────────────────────
+
+// RFC 9110 prints no example of a comment, so these are the production's own
+// shapes: empty, text, nested, behind other bytes. The extent ends just past
+// the OUTERMOST `)`, and whatever follows it is the field's to walk.
+#[test]
+fn a_comment_ends_past_its_outermost_parenthesis() {
+  assert_eq!(comment_end(b"()", 0), Ok(2));
+  assert_eq!(comment_end(b"(Windows NT 10.0; Win64; x64)", 0), Ok(29));
+  assert_eq!(
+    comment_end(b"(Windows NT 10.0; Win64; x64) rest", 0),
+    Ok(29)
+  );
+  assert_eq!(comment_end(b"Mozilla/5.0 (X11) rest", 12), Ok(17));
+  assert_eq!(comment_end(b"(a (b) c) d", 0), Ok(9));
+  // Siblings do not add up to depth: a hundred comments side by side at the
+  // second level are one level deeper than the first.
+  let mut flat = [b')'; 202];
+  flat[0] = b'(';
+  for pair in flat[1..201].as_chunks_mut::<2>().0 {
+    pair[0] = b'(';
+  }
+  assert_eq!(comment_end(&flat, 0), Ok(202));
+}
+
+// Every octet, standing alone inside a comment, against the RFC 9110 §5.6.5
+// production: `ctext` is HTAB, SP, `%x21-27`, `%x2A-5B`, `%x5D-7E` and
+// `obs-text`, the parentheses nest and close, and the backslash opens a
+// `quoted-pair` — here around the closing `)`, which leaves the comment open.
+// Everything else, DEL and every other CTL, is refused.
+#[test]
+fn a_comment_admits_ctext_and_nothing_else_bare() {
+  for octet in 0..=u8::MAX {
+    let got = comment_end(&[b'(', octet, b')'], 0);
+    let want = match octet {
+      b'(' | b'\\' => Err(CommentError::Unterminated),
+      b')' => Ok(2),
+      b'\t' | b' ' | 0x21..=0x27 | 0x2A..=0x5B | 0x5D..=0x7E | 0x80..=0xFF => Ok(3),
+      _ => Err(CommentError::InvalidOctet),
+    };
+    assert_eq!(got, want, "{octet:#04x}");
+  }
+}
+
+// RFC 9110 §5.6.4: "The backslash octet (`\`) can be used as a single-octet
+// quoting mechanism within quoted-string and comment constructs." So an
+// escaped parenthesis neither closes nor opens a level, an escaped backslash is
+// one backslash of text, and the octet behind a backslash is any `quoted-pair`
+// admits — HTAB, SP, VCHAR, `obs-text` — and no CTL. A sender SHOULD NOT escape
+// more than it must; a recipient reads every escape the production admits.
+#[test]
+fn a_quoted_pair_inside_a_comment_is_text() {
+  assert_eq!(comment_end(b"(a\\)b)", 0), Ok(6));
+  assert_eq!(comment_end(b"(\\()", 0), Ok(4));
+  assert_eq!(comment_end(b"(\\\\)", 0), Ok(4));
+  assert_eq!(comment_end(b"(\\a\\ \\\t\\\xff)", 0), Ok(10));
+  // Inside a nested comment, where the escaped `)` would otherwise close the
+  // inner level and the comment would end one parenthesis early.
+  assert_eq!(comment_end(b"(a (b\\)c) d) e", 0), Ok(12));
+  // Behind a backslash, a CTL is still refused, and nothing at all is
+  // unterminated.
+  assert_eq!(comment_end(b"(\\\x01)", 0), Err(CommentError::InvalidOctet));
+  assert_eq!(comment_end(b"(\\\x7f)", 0), Err(CommentError::InvalidOctet));
+  assert_eq!(comment_end(b"(a\\", 0), Err(CommentError::Unterminated));
+}
+
+// The production opens with a `(`, so a walk asked to read a comment anywhere
+// else reads none, past the end of the value included; and a value that ends
+// before the outermost level closes is unterminated at any depth.
+#[test]
+fn a_comment_that_does_not_open_or_close_is_refused() {
+  for (value, at) in [
+    (b"".as_slice(), 0),
+    (b"a(b)", 0),
+    (b")", 0),
+    (b"(a)", 3),
+    (b"(a)", usize::MAX),
+  ] {
+    assert_eq!(
+      comment_end(value, at),
+      Err(CommentError::NotAComment),
+      "{value:?} at {at}"
+    );
+  }
+  for value in [b"(".as_slice(), b"(a", b"(a (b)", b"((a)"] {
+    assert_eq!(
+      comment_end(value, 0),
+      Err(CommentError::Unterminated),
+      "{value:?}"
+    );
+  }
+}
+
+// The depth bound, at the limit and one past it. Levels are counted from the
+// outermost as the first, so `MAX_COMMENT_DEPTH` of them nest and one more is
+// refused — at the `(` that would open it, which is also why a value cut off
+// there reports the depth rather than the missing closes behind it.
+#[test]
+fn comments_nest_to_the_bound_and_no_further() {
+  let mut buf = [b')'; 2 * (MAX_COMMENT_DEPTH + 1)];
+  buf[..MAX_COMMENT_DEPTH].fill(b'(');
+  let at_limit = &buf[..2 * MAX_COMMENT_DEPTH];
+  assert_eq!(comment_end(at_limit, 0), Ok(2 * MAX_COMMENT_DEPTH));
+
+  let mut buf = [b')'; 2 * (MAX_COMMENT_DEPTH + 1)];
+  buf[..=MAX_COMMENT_DEPTH].fill(b'(');
+  assert_eq!(comment_end(&buf, 0), Err(CommentError::TooDeep));
+  assert_eq!(
+    comment_end(&buf[..=MAX_COMMENT_DEPTH], 0),
+    Err(CommentError::TooDeep)
+  );
+  // The bound is on NESTING: the same parentheses at the limit with text
+  // between them read as before.
+  let mut spaced = [b' '; 4 * MAX_COMMENT_DEPTH];
+  for level in 0..MAX_COMMENT_DEPTH {
+    spaced[2 * level] = b'(';
+    spaced[4 * MAX_COMMENT_DEPTH - 1 - 2 * level] = b')';
+  }
+  assert_eq!(comment_end(&spaced, 0), Ok(4 * MAX_COMMENT_DEPTH));
+}
+
 /// Tests that collect into a `Vec`: gated to the tiers that have a heap, since
 /// the bare `no_std` tier has neither an allocator nor the `alloc as std` alias.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]

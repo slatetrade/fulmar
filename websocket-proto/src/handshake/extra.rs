@@ -8,7 +8,8 @@ use http_semantics::grammar::is_token;
 ///
 /// Header names must be RFC 9110 tokens and values must not contain CR or LF;
 /// these checks run at encode time (the client additionally rejects names that
-/// collide with the headers it manages itself).
+/// collide with the headers it manages itself, and `TE`, whose connection
+/// option would have to ride in the `Connection` header it manages).
 ///
 /// **A name may repeat unless this crate resolves it as a singleton.** RFC 9110
 /// §5.3 lets a sender repeat any field whose definition has a comma-list

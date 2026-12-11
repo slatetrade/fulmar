@@ -483,12 +483,13 @@ pub struct BodyProgress {
   ///    [`Items`] borrows the connection. The order is: pull to the head, drop,
   ///    read the progress, then `handle` again.
   /// 2. **Answer any pending expectation BEFORE waiting.**
-  ///    [`Item::ExpectContinue`] is yielded by the BODY pump, so a driver that
-  ///    stopped at the head has never seen it — the ask has to be re-derived
-  ///    from the `Expect` field of the head just read. RFC 9110 §10.1.1
-  ///    provides for a client that waits for its `100 (Continue)` before sending
-  ///    content, so against one that does both ends wait: the server for octets,
-  ///    the client for permission to send them.
+  ///    [`Item::ExpectContinue`] and [`Item::ExpectOther`] are yielded by the
+  ///    BODY pump, so a driver that stopped at the head has seen neither — the
+  ///    ask has to be re-derived from the `Expect` field of the head just read.
+  ///    RFC 9110 §10.1.1 provides for a client that waits for its
+  ///    `100 (Continue)` before sending content, so against one that does both
+  ///    ends wait: the server for octets, the client for permission to send
+  ///    them.
   ///
   /// # The wait is bounded in magnitude and UNBOUNDED IN TIME
   ///
@@ -967,6 +968,22 @@ pub(crate) enum RecvState {
     ///   the head — before or without pulling the item — must not be told
     ///   afterwards that the ask is still outstanding.
     expect_owed: bool,
+    /// RFC 9110 §10.1.1: the head's `Expect` states a member other than
+    /// `100-continue`, or does not parse, and the fact is still to be
+    /// delivered — the 417 case, which a server MAY answer.
+    ///
+    /// Owed BEFORE `expect_owed`'s ask when the field states both: a 417 is a
+    /// final status "determined by examining just the method, target URI, and
+    /// header fields", which is the first of the two answers §10.1.1 gives an
+    /// origin server for a `100-continue`, so a driver hears of it before it is
+    /// asked whether to invite the content.
+    ///
+    /// The same two writers clear it, with one difference. The PUMP clears it
+    /// when it hands the [`Item::ExpectOther`] over. The SEND side
+    /// ([`discharge_other_expect`]) clears it on a FINAL response alone: a
+    /// `100 (Continue)` answers the `100-continue` member and says nothing about
+    /// this one, and a 417 may still follow it.
+    other_expect_owed: bool,
   },
   /// The inbound side of the exchange is complete, and the connection is holding
   /// everything after it until the outbound side is complete too.
@@ -2240,6 +2257,27 @@ pub(crate) fn latch_read_closed(read_closed: &mut bool) {
 pub(crate) fn discharge_expect(recv: &mut RecvState) {
   if let RecvState::Body { expect_owed, .. } = recv {
     *expect_owed = false;
+  }
+}
+
+/// Discharges the OTHER fact RFC 9110 §10.1.1 hands a server — a member other
+/// than `100-continue` — which only a FINAL response ends.
+///
+/// Not part of [`discharge_expect`], because the two are ended by different
+/// sends. A `100 (Continue)` answers the `100-continue` member and nothing
+/// else, and a 417 may still follow it; a final response is the exchange's
+/// answer, and RFC 9110 §15.2 puts nothing informational behind one, so a fact
+/// still owed then is one a driver would be told about after it had answered.
+///
+/// Called only after the head is in the caller's buffer, and a no-op when the
+/// pump has already handed the item over or there was nothing to hand over —
+/// for the reasons [`discharge_expect`] gives.
+pub(crate) fn discharge_other_expect(recv: &mut RecvState) {
+  if let RecvState::Body {
+    other_expect_owed, ..
+  } = recv
+  {
+    *other_expect_owed = false;
   }
 }
 

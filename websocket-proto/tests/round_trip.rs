@@ -39,8 +39,8 @@ use websocket_proto::{
       ConnectAccept, ConnectRequest, Scheme, validate_connect_request, validate_connect_response,
     },
     h1::{
-      Accept, AcceptRefused, ClientHandshake, ClientOptions, ClientProgress, Rejection,
-      ServerHandshake, ServerProgress, UpgradeOffer,
+      Accept, AcceptRefused, ClientHandshake, ClientHandshakeError, ClientOptions, ClientProgress,
+      Rejection, ServerHandshake, ServerProgress, UpgradeOffer,
     },
   },
 };
@@ -560,7 +560,9 @@ proptest! {
 /// `emitted ⟹ accepted`. `Content-Length: 5` and `Transfer-Encoding` are refused
 /// by the HTTP layer beneath this crate (a handshake message carries no content,
 /// so they never reach the wire); a repeated `Origin` by `ExtraHeaders::validate`;
-/// everything else is emitted and read back.
+/// a `TE` by the client's own screen, since RFC 9110 §10.1.4 sends it beside a
+/// `TE` option in the `Connection` the handshake writes itself; everything else
+/// is emitted and read back.
 ///
 /// The `EMITTED` rows carry the other half of the implication, and the reason the
 /// screen is stated over the singletons instead of over every name: RFC 9110
@@ -576,6 +578,11 @@ fn what_the_client_emits_our_own_server_accepts() {
   const EMITTED: &str = "emitted, and our own server accepted it";
   const REPEATED: &str = "refused by the extras screen (a repeated singleton)";
   const NO_CONTENT: &str = "refused by the HTTP layer (a handshake carries no content)";
+  const TE_OPTION: &str = "refused by the client's screen (TE owes an option in its Connection)";
+  /// The reason the client's screen gives a `TE`, which is what tells that
+  /// refusal apart from a repeat at construction.
+  const TE_REASON: &str =
+    "extra header TE needs a TE option in Connection, which the handshake writes itself";
   /// What the case is called, the extras it injects, and the expected verdict.
   type Candidate = (
     &'static str,
@@ -661,7 +668,7 @@ fn what_the_client_emits_our_own_server_accepts() {
       &[("X-Trace", "a"), ("X-Trace", "b")],
       EMITTED,
     ),
-    ("TE: trailers", &[("TE", "trailers")], EMITTED),
+    ("TE: trailers", &[("TE", "trailers")], TE_OPTION),
     ("Trailer", &[("Trailer", "X-Late")], EMITTED),
     (
       "Cookie and Authorization",
@@ -681,6 +688,9 @@ fn what_the_client_emits_our_own_server_accepts() {
   for (what, extras, expected) in CANDIDATES {
     let options = ClientOptions::new("h", "/chat").with_extra_headers(*extras);
     let verdict = match ClientHandshake::new(options, &mut TestRng(0xA11CE)) {
+      // The `TE` screen refuses at construction as the extras screen does, so
+      // its reason is what tells the two apart.
+      Err(ClientHandshakeError::InvalidOptions(detail)) if detail.what() == TE_REASON => TE_OPTION,
       Err(_) => REPEATED,
       Ok(client) => {
         let mut request = [0u8; 4096];

@@ -68,8 +68,8 @@ pub enum BodyFraming {
 ///
 /// Facts about THIS message, in the version-aware form the connection layer
 /// acts on: the scan records the underlying tokens version-agnostically, and
-/// the HTTP/1.0 MUST-ignores (RFC 9110 §7.8 for `Upgrade`, §10.1.1 for
-/// `Expect`) are applied here, where the start line is known.
+/// the HTTP/1.0 MUST-ignores (RFC 9110 §7.8 for `Upgrade`, §10.1.1 for the
+/// `100-continue` expectation) are applied here, where the start line is known.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) struct HeadDirectives {
   /// The connection does not survive this message: `Connection: close`
@@ -88,9 +88,20 @@ pub(crate) struct HeadDirectives {
   /// `Expect: 100-continue` (RFC 9110 §10.1.1). Requests only, and false on an
   /// HTTP/1.0 request, whose expectation a server MUST ignore.
   pub expect_continue: bool,
-  /// An expectation other than `100-continue`, which §10.1.1 lets a server
-  /// answer with 417. Surfaced rather than rejected: 417 is the semantic
-  /// layer's MAY, not a framing fault, so nothing here suggests it.
+  /// The request's `Expect` states a member other than `100-continue`, or does
+  /// not parse — RFC 9110 §10.1.1's 417 case. Requests only.
+  ///
+  /// Surfaced rather than rejected: 417 is the server's MAY, not a framing
+  /// fault, so this core suggests no status for it. The driver is handed it as
+  /// [`Item::ExpectOther`](crate::Item::ExpectOther), which `commit_head` in
+  /// `connection::inbound` arms from these directives — or, on a tunnel
+  /// server, as the `expect_other` of the
+  /// [`ServerTunnelRequest`](crate::ServerTunnelRequest) that `classify` in
+  /// `connection::tunnel` builds from them.
+  ///
+  /// Not version-guarded, unlike `expect_continue`: the HTTP/1.0 MUST-ignore
+  /// names the `100-continue` expectation, and the 417 sentence names no
+  /// version.
   pub has_other_expect: bool,
 }
 
@@ -137,6 +148,16 @@ pub(crate) struct HeadDirectives {
 /// `Upgrade` and of a 100-continue expectation in an HTTP/1.0 request MUSTs, so
 /// `has_upgrade` and `expect_continue` come out false there however the fields
 /// arrived.
+///
+/// `has_other_expect` is guarded by nothing, and the reason is which entity the
+/// MUST governs. RFC 9110 §10.1.1: "A server that receives a 100-continue
+/// expectation in an HTTP/1.0 request MUST ignore that expectation." That is
+/// the `100-continue` member and no other, while the 417 sentence is written
+/// over a member other than it with no version in it: "A server that receives
+/// an Expect field value containing a member other than 100-continue MAY
+/// respond with a 417 (Expectation Failed) status code to indicate that the
+/// unexpected expectation cannot be met." So an HTTP/1.0 request stating
+/// `Expect: x-ext` still hands the server that choice.
 pub(crate) fn validate_request(
   rl: &RequestLine<'_>,
   v: &HeadView<'_>,
@@ -146,15 +167,15 @@ pub(crate) fn validate_request(
   let framing = request_framing(rl.version, v)?;
 
   let mut directives = connection_directives(rl.version, v);
+  // DERIVED here, from a value the scan has finished accumulating — the
+  // accumulator carries provisional facts and the malformed verdict across
+  // every field line and across §5.2's join, and this is the first point at
+  // which the whole combined value is known to be complete.
+  let expect = v.key_fields().expect;
   if !is_http_10(rl.version) {
-    // DERIVED here, from a value the scan has finished accumulating — the
-    // accumulator carries provisional facts and the malformed verdict across
-    // every field line and across §5.2's join, and this is the first point at
-    // which the whole combined value is known to be complete.
-    let expect = v.key_fields().expect;
     directives.expect_continue = expect.expects_continue();
-    directives.has_other_expect = expect.has_other();
   }
+  directives.has_other_expect = expect.has_other();
   Ok((framing, directives))
 }
 
@@ -712,6 +733,15 @@ fn codings(v: &HeadView<'_>) -> Codings {
 /// them out of a scanned head, while the send side is PUSHED them one at a time
 /// by a caller's `Headers` supplier and has no iterator to offer. Both feed this,
 /// so the element rules — and the order the verdicts are decided in — exist once.
+///
+/// # Not `TE`'s reader
+///
+/// RFC 9110 §10.1.4 builds `TE`'s members out of the same `transfer-coding`,
+/// but this is a RECIPIENT's reading of it: the `BWS` around an `=` is read and
+/// dropped, and a `q` is a parameter like any other. A sender's `TE` is held to
+/// more than that — `trailers` bare, no `BWS`, a weight that is a `qvalue` and
+/// comes last — so the send side's reading of that field is
+/// `http_semantics::te::SenderTe`, and nothing here is asked about it.
 #[derive(Debug)]
 pub(crate) struct CodingList {
   /// How many `chunked` codings the list names.
@@ -971,12 +1001,6 @@ impl CodingList {
     }
   }
 
-  /// Classifies the folded list.
-  ///
-  /// The checks are ordered by the strength of the rule they enforce: §6.3 item
-  /// 4's framing MUST is decided before §6.1's SHOULD-501, so `chunked, gzip`
-  /// (nothing frames the body) is a 400 while `gzip, chunked` (framed, but the
-  /// content beneath it is not decodable here) is a 501.
   /// Whether the whole combined value parsed as RFC 9112 §7's `#transfer-coding`
   /// — asked apart from what the codings MEAN, because the two questions have
   /// different answers on the two sides of the wire.
@@ -990,6 +1014,12 @@ impl CodingList {
     !self.malformed && self.open.is_none()
   }
 
+  /// Classifies the folded list.
+  ///
+  /// The checks are ordered by the strength of the rule they enforce: §6.3 item
+  /// 4's framing MUST is decided before §6.1's SHOULD-501, so `chunked, gzip`
+  /// (nothing frames the body) is a 400 while `gzip, chunked` (framed, but the
+  /// content beneath it is not decodable here) is a 501.
   pub(crate) const fn verdict(&self) -> Codings {
     // First, and it is not merely an ordering: nothing below may be believed
     // about a list that did not parse. `chunked` in particular is never

@@ -1065,6 +1065,15 @@ fn directives() {
     !d(b"POST / HTTP/1.0\r\nHost: h.example\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
       .expect_continue
   );
+  // …and the second guard is the `100-continue` member's alone. §10.1.1's 417
+  // sentence names no version, so another member on a 1.0 request is surfaced,
+  // while the `100-continue` beside it stays ignored and is no other member.
+  let other_10 =
+    d(b"POST / HTTP/1.0\r\nHost: h.example\r\nContent-Length: 4\r\nExpect: 102-processing\r\n\r\n");
+  assert!(other_10.has_other_expect && !other_10.expect_continue);
+  let continue_10 =
+    d(b"POST / HTTP/1.0\r\nHost: h.example\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n");
+  assert!(!continue_10.has_other_expect && !continue_10.expect_continue);
 
   // The same connection rules on the response side, where `Expect` never
   // applies: RFC 9110 §10.1.1 defines it as a request field.

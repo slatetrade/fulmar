@@ -81,12 +81,14 @@ pub(crate) fn encode_chunk_header(size: u64, out: &mut [u8]) -> Result<usize, Er
 /// Which field definitions permit a trailer is a REGISTRY question, and this
 /// core does not carry the registry — so §6.5.1 stays mostly delegated to the
 /// layer that knows what the message is. What this core can decide alone is
-/// exactly this: **the fields it interprets itself.** If a name appears in
-/// `head::scan`'s `KeyFields` — the record of every field this crate reads and
-/// acts on — then the same name in a trailer section either contradicts what
-/// this core already did with it or is silently ignored, and both are a lie told
-/// to the peer. `Trailer` joins them for a reason of its own: it announces the
-/// section, so it cannot BE one (§6.6.2).
+/// exactly this: **the fields it interprets itself**, on either side of the
+/// wire. If a name appears in `head::scan`'s `KeyFields` — the record of every
+/// field this crate reads and acts on as it RECEIVES — or among the fields the
+/// send side's `declared` walk holds a head to before it SENDS, then the same
+/// name in a trailer section either contradicts what this core already did with
+/// it, is silently ignored, or is written past the rules the head was held to —
+/// and each of those is a lie told to the peer. `Trailer` joins them for a
+/// reason of its own: it announces the section, so it cannot BE one (§6.6.2).
 ///
 /// That rule is what makes the set closed and checkable rather than four names
 /// and then a fifth. Name by name:
@@ -109,13 +111,14 @@ pub(crate) fn encode_chunk_header(size: u64, out: &mut [u8]) -> Result<usize, Er
 /// - `Expect` (§10.1.1) — a request modifier, which §6.5.1 names outright. An
 ///   expectation exists to be evaluated BEFORE the content; delivered after it,
 ///   it is a contradiction in terms.
+/// - `TE` (§10.1.4) — interpreted on the way out alone: no `KeyFields` entry
+///   records it, and it joins by the send side's half of the rule. Every head
+///   this core writes has its `TE` held to what a sender may write and, on a
+///   request, to RFC 9112 §7.4's two sender MUSTs, and a trailer `TE` would be
+///   written past all of them — `TE: gzip;` and a `TE` with no `TE` connection
+///   option beside it alike. §6.5.1's own test reaches the same answer, since
+///   §10.1.4's definition does not permit the field to be sent in trailers.
 /// - `Trailer` (§6.6.2) — announces the trailer section, so it cannot be one.
-///
-/// And the boundary, stated so it is not mistaken for an oversight: `TE`
-/// (RFC 9110 §10.1.4) is hop-by-hop and is NOT here. This core never generates
-/// or interprets it — it implements one transfer coding and negotiates none — so
-/// it has no framing or routing decision a trailer `TE` could contradict, and it
-/// falls to §6.5.1's delegated remainder like every other name.
 const FORBIDDEN_TRAILERS: &[&str] = &[
   "Content-Length",
   "Transfer-Encoding",
@@ -123,6 +126,7 @@ const FORBIDDEN_TRAILERS: &[&str] = &[
   "Connection",
   "Upgrade",
   "Expect",
+  "TE",
   "Trailer",
 ];
 
