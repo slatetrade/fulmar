@@ -39,6 +39,7 @@ cfg_alloc! {
   mod codec;
   mod encode;
   mod escape;
+  mod http;
 }
 #[cfg(test)]
 mod debug_probe;
@@ -53,6 +54,9 @@ cfg_alloc! {
   pub use classify::{ErrorObject, Inbound, Member, Message, Outcome, Refusal, classify};
   pub use codec::{Category, CodecError, DecodeError, EncodeError, JsonCodec, SerdeJson};
   pub use encode::{encode_call, encode_error_response, encode_notification};
+  pub use http::{
+    Reply, ResponseError, decode_http_response, decode_notification_reply, decode_response,
+  };
 }
 pub use error_code::{ErrorCode, ErrorCodeKind};
 pub use id::{Id, IdAllocator, IdNumber};
