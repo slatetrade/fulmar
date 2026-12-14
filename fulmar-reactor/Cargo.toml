@@ -1,6 +1,6 @@
 [package]
 name = "fulmar-reactor"
-version = "0.0.0"
+version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Runtime-agnostic (tokio + smol) async WebSocket driver (client + server)."

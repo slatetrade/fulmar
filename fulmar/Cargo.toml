@@ -1,6 +1,6 @@
 [package]
 name = "fulmar"
-version = "0.0.0"
+version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Sans-I/O HTTP & WebSocket protocol cores plus pluggable async drivers, behind one umbrella crate."
