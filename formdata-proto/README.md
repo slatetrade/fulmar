@@ -1,20 +1,20 @@
 <div align="center">
+
 <h1>formdata-proto</h1>
-</div>
-<div align="center">
 
-Sans-I/O `multipart/form-data` reader (RFC 7578): an incremental, heap-free
-stream of parts and their bytes, under limits the caller sets.
+[![Crates.io][crates-badge]][crates-url]
+[![Docs.rs][docs-badge]][docs-url]
+[![CI][ci-badge]][ci-url]
+[![Coverage][codecov-badge]][codecov-url]
+[![License][license-badge]][license-url]
 
-`no_std`, no-alloc capable, panic-free.
+**Sans-I/O `multipart/form-data` reader (RFC 7578).**
 
-[<img alt="github" src="https://img.shields.io/badge/github-slatetrade/fulmar-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
-[<img alt="Build" src="https://img.shields.io/github/actions/workflow/status/slatetrade/fulmar/ci.yml?logo=Github-Actions&style=for-the-badge" height="22">][CI-url]
-[<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-formdata--proto-66c2a5?style=for-the-badge&labelColor=555555&logo=docs.rs" height="20">][doc-url]
-[<img alt="crates.io" src="https://img.shields.io/crates/v/formdata-proto?style=for-the-badge&logo=rust" height="22">][crates-url]
-<img alt="license" src="https://img.shields.io/badge/License-Apache%202.0/MIT-blue.svg?style=for-the-badge" height="22">
+An incremental, heap-free stream of parts and their bytes under limits the caller sets — `no_std`, no-alloc capable, panic-free.
 
 </div>
+
+---
 
 ## What it is
 
@@ -239,7 +239,14 @@ Panic-freedom is held by a crate-wide lint wall and by a release-mode link-time
 proof over the reader on both feeds, which `to_decoded` and the `Display` impls
 of the errors are outside.
 
-[Github-url]: https://github.com/slatetrade/fulmar/
-[CI-url]: https://github.com/slatetrade/fulmar/actions/workflows/ci.yml
-[doc-url]: https://docs.rs/formdata-proto
+[crates-badge]: https://img.shields.io/crates/v/formdata-proto?style=flat-square&logo=rust&logoColor=38BDF8&label=crates.io&labelColor=0E1520&color=0EA5E9
+[docs-badge]: https://img.shields.io/docsrs/formdata-proto?style=flat-square&logo=docsdotrs&logoColor=38BDF8&label=docs.rs&labelColor=0E1520&color=0284C7
+[ci-badge]: https://img.shields.io/github/actions/workflow/status/slatetrade/fulmar/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=38BDF8&label=ci&labelColor=0E1520
+[codecov-badge]: https://img.shields.io/codecov/c/github/slatetrade/fulmar?style=flat-square&logo=codecov&logoColor=2DD4BF&label=coverage&labelColor=0E1520
+[license-badge]: https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2E425B?style=flat-square&labelColor=0E1520
+
 [crates-url]: https://crates.io/crates/formdata-proto
+[docs-url]: https://docs.rs/formdata-proto
+[ci-url]: https://github.com/slatetrade/fulmar/actions/workflows/ci.yml
+[codecov-url]: https://app.codecov.io/gh/slatetrade/fulmar
+[license-url]: https://github.com/slatetrade/fulmar#license

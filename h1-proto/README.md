@@ -1,21 +1,20 @@
 <div align="center">
+
 <h1>h1-proto</h1>
-</div>
-<div align="center">
 
-Sans-I/O HTTP/1.1 connection state machine — the RFC 9110 / 9112 subset needed
-to drive request/response exchanges and hand an upgraded byte stream (e.g.
-WebSocket) to the caller.
+[![Crates.io][crates-badge]][crates-url]
+[![Docs.rs][docs-badge]][docs-url]
+[![CI][ci-badge]][ci-url]
+[![Coverage][codecov-badge]][codecov-url]
+[![License][license-badge]](#license)
 
-`no_std` + no-alloc capable, panic-free codec leaves.
+**Sans-I/O HTTP/1.1 connection state machine for Rust.**
 
-[<img alt="github" src="https://img.shields.io/badge/github-slatetrade/fulmar-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
-[<img alt="Build" src="https://img.shields.io/github/actions/workflow/status/slatetrade/fulmar/ci.yml?logo=Github-Actions&style=for-the-badge" height="22">][CI-url]
-[<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-http1--proto-66c2a5?style=for-the-badge&labelColor=555555&logo=data:image/svg+xml;base64,PHN2ZyByb2xlPSJpbWciIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmlld0JveD0iMCAwIDUxMiA1MTIiPjxwYXRoIGZpbGw9IiNmNWY1ZjUiIGQ9Ik00ODguNiAyNTAuMkwzOTIgMjE0VjEwNS41YzAtMTUtOS4zLTI4LjQtMjMuNC0zMy43bC0xMDAtMzcuNWMtOC4xLTMuMS0xNy4xLTMuMS0yNS4zIDBsLTEwMCAzNy41Yy0xNC4xIDUuMy0yMy40IDE4LjctMjMuNCAzMy43VjIxNGwtOTYuNiAzNi4yQzkuMyAyNTUuNSAwIDI2OC45IDAgMjgzLjlWMzk0YzAgMTMuNiA3LjcgMjYuMSAxOS45IDMyLjJsMTAwIDUwYzEwLjEgNS4xIDIyLjEgNS4xIDMyLjIgMGwxMDMuOS01MiAxMDMuOSA1MmMxMC4xIDUuMSAyMi4xIDUuMSAzMi4yIDBsMTAwLTUwYzEyLjItNi4xIDE5LjktMTguNiAxOS45LTMyLjJWMjgzLjljMC0xNS05LjMtMjguNC0yMy40LTMzLjd6TTM1OCAyMTQuOGwtODUgMzEuOXYtNjguMmw4NS0zN3Y3My4zek0xNTQgMTA0LjFsMTAyLTM4LjIgMTAyIDM4LjJ2LjZsLTEwMiA0MS40LTEwMiA0MS40di0uNnptODQgMjkxLjFsLTg1IDQyLjV2LTc5LjFsODUtMzguOHY3NS40em0wLTExMmwtMTAyIDQxLjQtMTAyLTQxLjR2LS42bDEwMiAzOC4yIDEwMiAzOC4ydi42em0yNDAgMTEybC04NSA0Mi41di03OS4xbDg1LTM4Ljh2NzUuNHptMC0xMTJsLTEwMiA0MS40LTEwMiA0MS40di0uNmwxMDIgMzguMiAxMDIgMzguMnYuNnoiPjwvcGF0aD48L3N2Zz4K" height="20">][doc-url]
-[<img alt="crates.io" src="https://img.shields.io/crates/v/h1-proto?style=for-the-badge&logo=rust" height="22">][crates-url]
-<img alt="license" src="https://img.shields.io/badge/License-Apache%202.0/MIT-blue.svg?style=for-the-badge" height="22">
+The RFC 9110 / 9112 subset needed to drive request/response exchanges and hand an upgraded byte stream (e.g. WebSocket) to the caller — `no_std` + no-alloc capable, panic-free codec leaves.
 
 </div>
+
+---
 
 ## What it is
 
@@ -722,7 +721,13 @@ Copyright (c) 2026 SlateTrade Authors.
 
 [`no-panic`]: https://docs.rs/no-panic
 [`HeadView`]: https://docs.rs/h1-proto/latest/h1_proto/head/struct.HeadView.html
-[Github-url]: https://github.com/slatetrade/fulmar/
-[CI-url]: https://github.com/slatetrade/fulmar/actions/workflows/ci.yml
-[doc-url]: https://docs.rs/h1-proto
+[crates-badge]: https://img.shields.io/crates/v/h1-proto?style=flat-square&logo=rust&logoColor=38BDF8&label=crates.io&labelColor=0E1520&color=0EA5E9
+[docs-badge]: https://img.shields.io/docsrs/h1-proto?style=flat-square&logo=docsdotrs&logoColor=38BDF8&label=docs.rs&labelColor=0E1520&color=0284C7
+[ci-badge]: https://img.shields.io/github/actions/workflow/status/slatetrade/fulmar/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=38BDF8&label=ci&labelColor=0E1520
+[codecov-badge]: https://img.shields.io/codecov/c/github/slatetrade/fulmar?style=flat-square&logo=codecov&logoColor=2DD4BF&label=coverage&labelColor=0E1520
+[license-badge]: https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2E425B?style=flat-square&labelColor=0E1520
+
 [crates-url]: https://crates.io/crates/h1-proto
+[docs-url]: https://docs.rs/h1-proto
+[ci-url]: https://github.com/slatetrade/fulmar/actions/workflows/ci.yml
+[codecov-url]: https://app.codecov.io/gh/slatetrade/fulmar

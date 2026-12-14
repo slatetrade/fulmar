@@ -1,25 +1,20 @@
 <div align="center">
+
 <h1>http-semantics</h1>
-</div>
-<div align="center">
 
-Version-independent HTTP semantics — the rules RFC 9110 states once and every
-wire format inherits: field grammar, media types, content negotiation, dates,
-`Retry-After`, validators, conditional requests, range requests with
-`Accept-Ranges`, an incremental RFC 2046 multipart framer, authentication
-fields, the safe and idempotent method properties, the `comment` of §5.6.5 and
-the `Max-Forwards` and `Via` an intermediary reads, the `TE` a sender may write,
-and the status vocabulary they answer in.
+[![Crates.io][crates-badge]][crates-url]
+[![Docs.rs][docs-badge]][docs-url]
+[![CI][ci-badge]][ci-url]
+[![Coverage][codecov-badge]][codecov-url]
+[![License][license-badge]](#license)
 
-`no_std`, no-alloc capable, panic-free.
+**Version-independent HTTP semantics for Rust.**
 
-[<img alt="github" src="https://img.shields.io/badge/github-slatetrade/fulmar-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
-[<img alt="Build" src="https://img.shields.io/github/actions/workflow/status/slatetrade/fulmar/ci.yml?logo=Github-Actions&style=for-the-badge" height="22">][CI-url]
-[<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-http--semantics-66c2a5?style=for-the-badge&labelColor=555555&logo=data:image/svg+xml;base64,PHN2ZyByb2xlPSJpbWciIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmlld0JveD0iMCAwIDUxMiA1MTIiPjxwYXRoIGZpbGw9IiNmNWY1ZjUiIGQ9Ik00ODguNiAyNTAuMkwzOTIgMjE0VjEwNS41YzAtMTUtOS4zLTI4LjQtMjMuNC0zMy43bC0xMDAtMzcuNWMtOC4xLTMuMS0xNy4xLTMuMS0yNS4zIDBsLTEwMCAzNy41Yy0xNC4xIDUuMy0yMy40IDE4LjctMjMuNCAzMy43VjIxNGwtOTYuNiAzNi4yQzkuMyAyNTUuNSAwIDI2OC45IDAgMjgzLjlWMzk0YzAgMTMuNiA3LjcgMjYuMSAxOS45IDMyLjJsMTAwIDUwYzEwLjEgNS4xIDIyLjEgNS4xIDMyLjIgMGwxMDMuOS01MiAxMDMuOSA1MmMxMC4xIDUuMSAyMi4xIDUuMSAzMi4yIDBsMTAwLTUwYzEyLjItNi4xIDE5LjktMTguNiAxOS45LTMyLjJWMjgzLjljMC0xNS05LjMtMjguNC0yMy40LTMzLjd6TTM1OCAyMTQuOGwtODUgMzEuOXYtNjguMmw4NS0zN3Y3My4zek0xNTQgMTA0LjFsMTAyLTM4LjIgMTAyIDM4LjJ2LjZsLTEwMiA0MS40LTEwMiA0MS40di0uNnptODQgMjkxLjFsLTg1IDQyLjV2LTc5LjFsODUtMzguOHY3NS40em0wLTExMmwtMTAyIDQxLjQtMTAyLTQxLjR2LS42bDEwMiAzOC4yIDEwMiAzOC4ydi42em0yNDAgMTEybC04NSA0Mi41di03OS4xbDg1LTM4Ljh2NzUuNHptMC0xMTJsLTEwMiA0MS40LTEwMiA0MS40di0uNmwxMDIgMzguMiAxMDIgMzguMnYuNnoiPjwvcGF0aD48L3N2Zz4K" height="20">][doc-url]
-[<img alt="crates.io" src="https://img.shields.io/crates/v/http-semantics?style=for-the-badge&logo=rust" height="22">][crates-url]
-<img alt="license" src="https://img.shields.io/badge/License-Apache%202.0/MIT-blue.svg?style=for-the-badge" height="22">
+The rules RFC 9110 states once and every wire format inherits: field grammar, media types, content negotiation, dates, `Retry-After`, validators, conditional requests, range requests with `Accept-Ranges`, an incremental RFC 2046 multipart framer, authentication fields, the safe and idempotent method properties, the `comment` of §5.6.5 and the `Max-Forwards` and `Via` an intermediary reads, the `TE` a sender may write, and the status vocabulary they answer in — `no_std`, no-alloc capable, panic-free.
 
 </div>
+
+---
 
 ## What it is
 
@@ -122,7 +117,13 @@ See [LICENSE-APACHE](../LICENSE-APACHE), [LICENSE-MIT](../LICENSE-MIT) for detai
 
 Copyright (c) 2026 SlateTrade Authors.
 
-[Github-url]: https://github.com/slatetrade/fulmar/
-[CI-url]: https://github.com/slatetrade/fulmar/actions/workflows/ci.yml
-[doc-url]: https://docs.rs/http-semantics
+[crates-badge]: https://img.shields.io/crates/v/http-semantics?style=flat-square&logo=rust&logoColor=38BDF8&label=crates.io&labelColor=0E1520&color=0EA5E9
+[docs-badge]: https://img.shields.io/docsrs/http-semantics?style=flat-square&logo=docsdotrs&logoColor=38BDF8&label=docs.rs&labelColor=0E1520&color=0284C7
+[ci-badge]: https://img.shields.io/github/actions/workflow/status/slatetrade/fulmar/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=38BDF8&label=ci&labelColor=0E1520
+[codecov-badge]: https://img.shields.io/codecov/c/github/slatetrade/fulmar?style=flat-square&logo=codecov&logoColor=2DD4BF&label=coverage&labelColor=0E1520
+[license-badge]: https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2E425B?style=flat-square&labelColor=0E1520
+
 [crates-url]: https://crates.io/crates/http-semantics
+[docs-url]: https://docs.rs/http-semantics
+[ci-url]: https://github.com/slatetrade/fulmar/actions/workflows/ci.yml
+[codecov-url]: https://app.codecov.io/gh/slatetrade/fulmar
