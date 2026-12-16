@@ -558,17 +558,36 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo miri setup
-      - run: cargo run -p xtask -- miri-test websocket-proto
       # http-semantics holds `grammar` and `media` now, so this step runs their
       # unit suites through the interpreter — and, under `--all-features`, the
       # `test-no-panic` shims too, which in debug are plain functions (the link
       # guard is release-only).
       - run: cargo run -p xtask -- miri-test http-semantics
-      - run: cargo run -p xtask -- miri-test h1-proto
       - run: cargo run -p xtask -- miri-test h3-proto
-      # formdata-proto runs LAST, so that a budget kill on it cannot leave an
-      # older crate unrun.
+      # formdata-proto runs LAST in this job, so that a budget kill on it
+      # cannot leave an older crate unrun; the convention holds per job.
       - run: cargo run -p xtask -- miri-test formdata-proto
+
+  miri-2:
+    runs-on: ubuntu-latest
+    # Six hours, GitHub's ceiling and the default, written down because
+    # `xtask/src/miri_test.rs` divides it among the crate budgets as
+    # `JOB_LIMIT`. Lowering it here without re-deriving those would let the
+    # job be cancelled inside a budget the gate still calls safe.
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo miri setup
+      - run: cargo run -p xtask -- miri-test websocket-proto
+      # h1-proto runs LAST in this job, so that a budget kill on it cannot
+      # leave an older crate unrun; the convention holds per job.
+      - run: cargo run -p xtask -- miri-test h1-proto
 
   # The gates `unsafe` has to pass, in the three jobs below and in
   # `fuzz-smoke`. They run over the crates `xtask gate-crates` prints, read
@@ -627,8 +646,8 @@ jobs:
       - run: cargo miri setup
       # One script that loops, rather than a step per crate, because the crates
       # come from `gate-crates`. A loop inside a script is also outside what
-      # `xtask/src/miri_test.rs` counts against `miri`'s `JOB_CRATES` (one-line
-      # `run:` steps); this job's own count is `gate_cell_runs` there.
+      # `xtask/src/miri_test.rs` counts against `MIRI_JOBS` (one-line `run:`
+      # steps); this job's own count is `gate_cell_runs` there.
       - name: The miri set under ${{ matrix.borrows }} borrows and strict provenance
         env:
           BORROWS: ${{ matrix.borrows }}
