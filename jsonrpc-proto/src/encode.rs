@@ -69,6 +69,10 @@ pub(crate) fn encode_envelope<M: RpcMethod, C: JsonCodec>(
 /// `params` serializes to anything other than a JSON array, object, or `null`,
 /// or if payload encoding fails, `out` is truncated back to its length on
 /// entry before returning an error.
+///
+/// Outbound encoding imposes no nesting depth bound and recurses as deep as
+/// the `params` value the caller built; peer-originated values are bounded at
+/// decode.
 pub fn encode_call<M: RpcMethod, C: JsonCodec>(
   id: u64,
   params: &M::Params,
@@ -82,6 +86,10 @@ pub fn encode_call<M: RpcMethod, C: JsonCodec>(
 /// If `params` serializes to JSON `null`, the `params` member is omitted. On
 /// non-structured parameters or codec failure, `out` is truncated back to its
 /// length on entry.
+///
+/// Outbound encoding imposes no nesting depth bound and recurses as deep as
+/// the `params` value the caller built; peer-originated values are bounded at
+/// decode.
 pub fn encode_notification<M: RpcMethod, C: JsonCodec>(
   params: &M::Params,
   out: &mut Vec<u8>,

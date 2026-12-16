@@ -100,6 +100,10 @@ impl<C: JsonCodec> BatchBuilder<C> {
   ///
   /// Checks `max_batch` before drawing an id from `ids`, verifies strictly
   /// increasing call ids, and restores the internal buffer on encoding failure.
+  ///
+  /// Outbound encoding imposes no nesting depth bound and recurses as deep as
+  /// the `params` value the caller built; peer-originated values are bounded at
+  /// decode.
   pub fn push<M: RpcMethod>(
     &mut self,
     ids: &mut IdAllocator,
@@ -131,6 +135,10 @@ impl<C: JsonCodec> BatchBuilder<C> {
   }
 
   /// Appends a notification for method `M`.
+  ///
+  /// Outbound encoding imposes no nesting depth bound and recurses as deep as
+  /// the `params` value the caller built; peer-originated values are bounded at
+  /// decode.
   pub fn push_notification<M: RpcMethod>(
     &mut self,
     params: &M::Params,

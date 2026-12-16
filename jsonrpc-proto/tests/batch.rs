@@ -32,7 +32,7 @@ struct SecretParams;
 impl RpcMethod for SecretParams {
   const METHOD: &'static str = "secret";
   type Params = [&'static str; 1];
-  type Output = u64;
+  type Output = String;
 }
 
 struct ScalarMethod;
@@ -457,6 +457,15 @@ fn debug_redacts<C: JsonCodec>() {
     for marker in ["SECRET-RES", "SECRET-ERR-MSG", "SECRET-ERR-DATA"] {
       assert!(!rendered.contains(marker), "{marker} leaked in {rendered}");
     }
+  }
+
+  let taken = correlated
+    .take::<SecretParams, C>(ticket)
+    .expect("takes string reply");
+  assert!(matches!(&taken, Reply::Result(s) if s == "SECRET-RES"));
+  for rendered in [format!("{taken:?}"), format!("{taken:#?}")] {
+    assert!(!rendered.contains("SECRET-RES"), "leaked in {rendered}");
+    assert_eq!(rendered, "Reply::Result(..)");
   }
 }
 

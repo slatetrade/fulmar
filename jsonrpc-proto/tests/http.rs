@@ -24,6 +24,14 @@ impl RpcMethod for GetValue {
   type Output = serde_json::Value;
 }
 
+struct GetString;
+
+impl RpcMethod for GetString {
+  const METHOD: &'static str = "get_string";
+  type Params = ();
+  type Output = String;
+}
+
 fn each_row_of_the_table<C: JsonCodec>() {
   let limits = Limits::new();
 
@@ -267,3 +275,32 @@ fn response_error_display_redacts<C: JsonCodec>() {
 }
 
 both_codecs!(response_error_display_redacts);
+
+fn reply_debug_redacts<C: JsonCodec>() {
+  let limits = Limits::new();
+  let secret_body = br#"{"jsonrpc":"2.0","id":7,"result":"REPLY-SECRET-VAL"}"#;
+  let reply = decode_response::<GetString, C>(7, secret_body, &limits).expect("decodes");
+  match &reply {
+    Reply::Result(s) => assert_eq!(s, "REPLY-SECRET-VAL"),
+    other => panic!("expected Result, got {other:?}"),
+  }
+  for rendered in [format!("{reply:?}"), format!("{reply:#?}")] {
+    assert!(!rendered.contains("REPLY-SECRET-VAL"), "leaked: {rendered}");
+    assert_eq!(rendered, "Reply::Result(..)");
+  }
+
+  let err_body =
+    br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"REPLY-ERR-MSG","data":"REPLY-ERR-DATA"}}"#;
+  let err_reply = decode_response::<GetString, C>(7, err_body, &limits).expect("decodes error");
+  for rendered in [format!("{err_reply:?}"), format!("{err_reply:#?}")] {
+    assert!(!rendered.contains("REPLY-ERR-MSG"), "leaked: {rendered}");
+    assert!(!rendered.contains("REPLY-ERR-DATA"), "leaked: {rendered}");
+  }
+
+  // Verify no `T: Debug` bound is required.
+  struct NoDebug;
+  let no_debug_reply: Reply<'_, NoDebug> = Reply::Result(NoDebug);
+  assert_eq!(format!("{no_debug_reply:?}"), "Reply::Result(..)");
+}
+
+both_codecs!(reply_debug_redacts);

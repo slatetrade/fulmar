@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 ///
 /// A codec encodes outbound parameter leaves (`params`) and decodes inbound
 /// payloads (`result`, `params`, `error.data`); it never sees a JSON-RPC
-/// envelope. Each codec bounds its own recursion depth; [`SerdeJson`] uses
-/// `serde_json`'s default recursion limit of 128.
+/// envelope. On decode, each codec bounds its own recursion depth
+/// ([`SerdeJson`] uses `serde_json`'s default recursion limit of 128); outbound
+/// encoding imposes no nesting bound beyond the caller-built value.
 pub trait JsonCodec {
   /// Appends the JSON encoding of `value` to `out`. Used only for `params`.
   fn encode<T: Serialize + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<(), CodecError>;

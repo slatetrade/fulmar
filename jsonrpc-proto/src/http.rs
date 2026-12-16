@@ -1,10 +1,15 @@
+use core::fmt;
+
 use crate::{
   DecodeError, ErrorObject, Id, Inbound, JsonCodec, Limits, Message, Outcome, Refusal, RpcMethod,
   StatusClass, classify, classify_status,
 };
 
 /// The decoded outcome of a single correlated JSON-RPC 2.0 response.
-#[derive(Debug)]
+///
+/// Its `Debug` implementation requires no `T: Debug` bound and never prints
+/// peer bytes or decoded result values (`Reply::Result(..)` prints only the
+/// variant; `Reply::Error` uses [`ErrorObject`]'s redacted `Debug`).
 pub enum Reply<'a, T> {
   /// A success response whose `result` decoded as `T`.
   Result(T),
@@ -16,6 +21,19 @@ pub enum Reply<'a, T> {
     /// arrived with `"id": null`.
     correlated: bool,
   },
+}
+
+impl<T> fmt::Debug for Reply<'_, T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Result(_) => f.write_str("Reply::Result(..)"),
+      Self::Error { error, correlated } => f
+        .debug_struct("Error")
+        .field("error", error)
+        .field("correlated", correlated)
+        .finish(),
+    }
+  }
 }
 
 /// Errors returned by HTTP and single-response JSON-RPC decoding helpers.
@@ -146,3 +164,6 @@ pub fn decode_http_response<'a, M: RpcMethod, C: JsonCodec>(
     body_len,
   })
 }
+
+#[cfg(test)]
+mod tests;

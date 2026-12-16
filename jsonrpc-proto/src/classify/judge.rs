@@ -2,19 +2,9 @@ use super::{
   Message, Outcome,
   error_object::ErrorObject,
   refusal::{Member, Refusal},
-  walk::{RawElement, RawEnvelope, RawErrorObject, RawErrorSpan},
+  walk::{RawEnvelope, RawErrorObject, RawErrorSpan},
 };
 use crate::{ErrorCode, Id, IdNumber, Limits, RawJson, RawStr};
-
-pub(crate) fn judge_element<'a>(elem: RawElement<'a>, limits: &Limits) -> Message<'a> {
-  match elem {
-    RawElement::NotAnObject => Message::Invalid(Refusal::NotAnObject),
-    RawElement::Object(env) => match judge_object(env, limits) {
-      Ok(msg) => msg,
-      Err(refusal) => Message::Invalid(refusal),
-    },
-  }
-}
 
 pub(crate) fn judge_object<'a>(
   env: RawEnvelope<'a>,

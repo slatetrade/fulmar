@@ -2,8 +2,8 @@ use std::vec::Vec;
 
 use serde::{Deserialize, de::IgnoredAny};
 
-use super::refusal::Refusal;
-use crate::RawStr;
+use super::{Inbound, Message, judge, refusal::Refusal};
+use crate::{Limits, RawStr};
 
 #[derive(Default)]
 pub(crate) struct RawErrorObject<'a> {
@@ -44,20 +44,7 @@ pub(crate) struct RawEnvelope<'a> {
   pub(crate) unknown_seen: bool,
 }
 
-pub(crate) enum RawElement<'a> {
-  Object(RawEnvelope<'a>),
-  NotAnObject,
-}
-
-pub(crate) enum WalkedFrame<'a> {
-  Single(RawEnvelope<'a>),
-  Batch {
-    total_count: usize,
-    elements: Vec<RawElement<'a>>,
-  },
-}
-
-pub(crate) fn walk_frame<'a>(bytes: &'a [u8], max_batch: usize) -> Result<WalkedFrame<'a>, Refusal> {
+pub(crate) fn walk_frame<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Inbound<'a>, Refusal> {
   if bytes
     .iter()
     .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
@@ -83,10 +70,10 @@ pub(crate) fn walk_frame<'a>(bytes: &'a [u8], max_batch: usize) -> Result<Walked
       if tail != s.len() {
         return Err(Refusal::TrailingBytes);
       }
-      Ok(WalkedFrame::Single(env))
+      judge::judge_object(env, limits).map(Inbound::Single)
     }
     Some(b'[') => {
-      let (end, total_count, elements) = walk_array(s, pos, max_batch)?;
+      let (end, total_count, messages) = walk_array(s, pos, limits)?;
       let tail = skip_ws(s, end);
       if tail != s.len() {
         return Err(Refusal::TrailingBytes);
@@ -94,13 +81,12 @@ pub(crate) fn walk_frame<'a>(bytes: &'a [u8], max_batch: usize) -> Result<Walked
       if total_count == 0 {
         return Err(Refusal::EmptyBatch);
       }
-      if total_count > max_batch {
-        return Err(Refusal::BatchTooLong { max: max_batch });
+      if total_count > limits.max_batch() {
+        return Err(Refusal::BatchTooLong {
+          max: limits.max_batch(),
+        });
       }
-      Ok(WalkedFrame::Batch {
-        total_count,
-        elements,
-      })
+      Ok(Inbound::Batch(messages))
     }
     _ => {
       let mut de = serde_json::Deserializer::from_str(s);
@@ -121,25 +107,30 @@ pub(crate) fn walk_frame<'a>(bytes: &'a [u8], max_batch: usize) -> Result<Walked
 fn walk_array<'a>(
   s: &'a str,
   open_bracket_pos: usize,
-  max_batch: usize,
-) -> Result<(usize, usize, Vec<RawElement<'a>>), Refusal> {
+  limits: &Limits,
+) -> Result<(usize, usize, Vec<Message<'a>>), Refusal> {
+  let max_batch = limits.max_batch();
   let mut pos = skip_ws(s, open_bracket_pos.saturating_add(1));
   if peek_byte(s, pos) == Some(b']') {
     return Ok((pos.saturating_add(1), 0, Vec::new()));
   }
 
-  let mut elements = Vec::with_capacity(max_batch.min(16));
+  let mut messages = Vec::with_capacity(max_batch.min(16));
   let mut count: usize = 0;
 
   loop {
     let end = if count < max_batch {
       if peek_byte(s, pos) == Some(b'{') {
         let (end, env) = walk_object(s, pos)?;
-        elements.push(RawElement::Object(env));
+        let msg = match judge::judge_object(env, limits) {
+          Ok(msg) => msg,
+          Err(refusal) => Message::Invalid(refusal),
+        };
+        messages.push(msg);
         end
       } else {
         let end = skip_value(s, pos)?;
-        elements.push(RawElement::NotAnObject);
+        messages.push(Message::Invalid(Refusal::NotAnObject));
         end
       }
     } else {
@@ -151,7 +142,7 @@ fn walk_array<'a>(
       Some(b',') => {
         pos = skip_ws(s, pos.saturating_add(1));
       }
-      Some(b']') => return Ok((pos.saturating_add(1), count, elements)),
+      Some(b']') => return Ok((pos.saturating_add(1), count, messages)),
       _ => return Err(not_json_at(s, pos)),
     }
   }

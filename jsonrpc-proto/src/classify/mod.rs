@@ -104,19 +104,7 @@ pub enum Outcome<'a> {
 /// Inside a batch, element-level violations produce [`Message::Invalid`] rather
 /// than failing the whole frame.
 pub fn classify<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Inbound<'a>, Refusal> {
-  match walk::walk_frame(bytes, limits.max_batch())? {
-    walk::WalkedFrame::Single(env) => judge::judge_object(env, limits).map(Inbound::Single),
-    walk::WalkedFrame::Batch {
-      total_count,
-      elements,
-    } => {
-      let mut out = Vec::with_capacity(total_count);
-      for elem in elements {
-        out.push(judge::judge_element(elem, limits));
-      }
-      Ok(Inbound::Batch(out))
-    }
-  }
+  walk::walk_frame(bytes, limits)
 }
 
 #[cfg(test)]
