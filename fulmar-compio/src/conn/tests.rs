@@ -5337,13 +5337,16 @@ async fn split_send_gate_matches_protocol_state_regardless_of_close_batch_locati
     Restored,
   }
 
+  type PingFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + 'a>>;
+  type NextFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<Message, Error>>> + 'a>>;
+
   async fn drain_ping_and_close(
     mut sr: crate::duplex::PipeReader,
     mut sw: crate::duplex::PipeWriter,
-    ping_fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + '_>>,
-    next_fut: std::pin::Pin<
-      Box<dyn std::future::Future<Output = Option<Result<Message, Error>>> + '_>,
-    >,
+    ping_fut: PingFuture<'_>,
+    next_fut: NextFuture<'_>,
   ) -> compio_runtime::JoinHandle<Vec<u8>> {
     let drainer = compio_runtime::spawn(async move {
       let mut wire = Vec::new();
@@ -5403,10 +5406,7 @@ async fn split_send_gate_matches_protocol_state_regardless_of_close_batch_locati
 
         match loc {
           CloseBatch::InFlight => {
-            let mut next_fut = Box::pin(rh.next())
-              as std::pin::Pin<
-                Box<dyn std::future::Future<Output = Option<Result<Message, Error>>> + '_>,
-              >;
+            let mut next_fut = Box::pin(rh.next()) as NextFuture<'_>;
             poll_until_stalled_close(next_fut.as_mut(), &probe).await;
             assert!(probe.borrow().pending_write.is_none());
             assert!(probe.borrow().conn.close_sent());
@@ -5425,8 +5425,7 @@ async fn split_send_gate_matches_protocol_state_regardless_of_close_batch_locati
                 None
               }
               Op::Ping => {
-                let mut ping_fut = Box::pin(wh.ping(b"hb"))
-                  as std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + '_>>;
+                let mut ping_fut = Box::pin(wh.ping(b"hb")) as PingFuture<'_>;
                 futures_util::future::poll_fn(|cx| {
                   assert!(
                     matches!(ping_fut.as_mut().poll(cx), Poll::Pending),
@@ -5467,8 +5466,7 @@ async fn split_send_gate_matches_protocol_state_regardless_of_close_batch_locati
                 None
               }
               Op::Ping => {
-                let mut ping_fut = Box::pin(wh.ping(b"hb"))
-                  as std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + '_>>;
+                let mut ping_fut = Box::pin(wh.ping(b"hb")) as PingFuture<'_>;
                 futures_util::future::poll_fn(|cx| {
                   assert!(
                     matches!(ping_fut.as_mut().poll(cx), Poll::Pending),
@@ -5478,10 +5476,7 @@ async fn split_send_gate_matches_protocol_state_regardless_of_close_batch_locati
                 })
                 .await;
                 assert_eq!(probe.borrow().outbound.len(), 1);
-                let next_fut = Box::pin(rh.next())
-                  as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Option<Result<Message, Error>>> + '_>,
-                  >;
+                let next_fut = Box::pin(rh.next()) as NextFuture<'_>;
                 Some(drain_ping_and_close(sr, sw, ping_fut, next_fut).await)
               }
             }
@@ -5526,20 +5521,20 @@ fn encode_with_oversized_hint_preflights_before_allocating() {
   );
 }
 
-#[test]
-fn encode_with_oom_returns_out_of_memory_error_without_panic() {
+#[compio::test]
+async fn encode_with_oom_returns_out_of_memory_error_without_panic() {
   use websocket_proto::{BufferTooSmallDetail, connection::EncodeError};
 
-  let (c, _s) = duplex();
-  let ws = WebSocket::client(
-    c.into_duplex(),
-    &Negotiated::none(),
-    &crate::options::ClientOptions::default(),
-    Vec::new(),
-  );
+  let (mut client, mut server) = pair();
+  let server_task = compio_runtime::spawn(async move {
+    let msg = server.next().await.unwrap().unwrap();
+    assert_eq!(msg, Message::Text("after-oom".into()));
+    let closed = server.next().await;
+    assert!(closed.is_none());
+  });
   let needed = (isize::MAX as usize) + 1;
   for hint in [0, needed] {
-    let err = encode_with(&ws.inner, hint, |_, out| {
+    let err = encode_with(&client.inner, hint, |_, out| {
       Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
         needed,
         out.len(),
@@ -5551,6 +5546,10 @@ fn encode_with_oom_returns_out_of_memory_error_without_panic() {
       "expected OutOfMemory for hint={hint}, got {err:?}"
     );
   }
+  client.send_text("after-oom").await.unwrap();
+  let closed = client.close(CloseCode::Normal, "").await.unwrap();
+  assert!(closed.clean());
+  server_task.await.unwrap();
 }
 
 #[cfg(feature = "deflate")]
@@ -5607,66 +5606,4 @@ async fn encode_with_oom_leaves_context_takeover_clean_for_next_send() {
     server.next().await,
     Some(Ok(Message::Text(ref t))) if *t == second
   ));
-}
-
-#[compio::test]
-async fn next_message_moves_queued_frame_without_copying_payload() {
-  use std::task::Poll;
-
-  let (c, _s) = duplex_with_capacities(2, 0);
-  let ws = WebSocket::client(
-    c.into_duplex(),
-    &Negotiated::none(),
-    &crate::options::ClientOptions::default(),
-    Vec::new(),
-  );
-  let (mut rh, mut wh) = ws.split();
-  let probe = wh.inner.clone();
-
-  let payload = vec![0xAB_u8; 4096];
-  {
-    let mut send_fut = std::pin::pin!(wh.send_binary(&payload));
-    futures_util::future::poll_fn(|cx| {
-      assert!(matches!(
-        std::future::Future::poll(send_fut.as_mut(), cx),
-        Poll::Pending
-      ));
-      Poll::Ready(())
-    })
-    .await;
-  }
-  assert_eq!(probe.borrow().outbound.len(), 1);
-  let orig_addr = probe.borrow().outbound[0].bytes.as_ptr().addr();
-
-  {
-    let mut next_fut = std::pin::pin!(rh.next());
-    for _ in 0..64 {
-      futures_util::future::poll_fn(|cx| {
-        assert!(matches!(
-          std::future::Future::poll(next_fut.as_mut(), cx),
-          Poll::Pending
-        ));
-        Poll::Ready(())
-      })
-      .await;
-      if probe.borrow().outbound.is_empty() {
-        break;
-      }
-      compio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
-    assert!(probe.borrow().outbound.is_empty());
-  }
-
-  assert_eq!(
-    probe
-      .borrow()
-      .pending_write
-      .as_ref()
-      .unwrap()
-      .bytes
-      .as_ptr()
-      .addr(),
-    orig_addr,
-    "Phase 2 must move first queued frame buffer into PendingWrite without copying"
-  );
 }

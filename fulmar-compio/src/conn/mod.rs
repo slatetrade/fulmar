@@ -668,29 +668,6 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   }
 }
 
-fn reserve_zeroed(buf: &mut Vec<u8>, target_len: usize) -> Result<(), Error> {
-  let Some(additional) = target_len.checked_sub(buf.len()).filter(|&n| n > 0) else {
-    return Ok(());
-  };
-  buf
-    .try_reserve_exact(additional)
-    .map_err(|_| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?;
-  buf.resize(target_len, 0);
-  Ok(())
-}
-
-fn try_extend_from_slice(buf: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
-  if !src.is_empty() {
-    if buf.try_reserve(src.len()).is_err() {
-      buf
-        .try_reserve_exact(src.len())
-        .map_err(|_| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?;
-    }
-    buf.extend_from_slice(src);
-  }
-  Ok(())
-}
-
 /// Encodes one frame under a short borrow into an owned buffer.
 pub(super) fn encode_with<Ro: role::Role, S>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
@@ -710,37 +687,35 @@ pub(super) fn encode_with<Ro: role::Role, S>(
   }
   // The hint is a guess; the compressed worst case for a tiny payload (0..=4 B)
   // exceeds `2 * len + MAX_FRAME_HEADER + 64`. The protocol preflights the
-  // buffer before mutating its compressor, so probing `&mut []` when the
-  // hint overflows or exceeds `isize::MAX` and reserving fallibly to
-  // `detail.needed()` avoids panics and premature allocation errors.
+  // buffer before mutating its compressor, so probing `&mut []` when
+  // `payload_hint + extra` overflows or exceeds `isize::MAX` returns the encoder's
+  // own error or `BufferTooSmall(needed)` without mutating state, and any
+  // `needed > isize::MAX` returns `OutOfMemory` before any allocation.
   let extra = websocket_proto::constants::MAX_FRAME_HEADER + 64;
-  let mut buf = Vec::new();
-  if let Some(initial) = payload_hint
+  let initial = payload_hint
     .checked_add(extra)
     .filter(|&n| n <= isize::MAX as usize)
-  {
-    reserve_zeroed(&mut buf, initial)?;
-  }
-  let n = match encode(&mut inner.conn, &mut buf) {
-    Ok(n) => n,
-    Err(EncodeError::BufferTooSmall(detail)) if detail.needed() > buf.len() => {
-      reserve_zeroed(&mut buf, detail.needed())?;
-      encode(&mut inner.conn, &mut buf)?
+    .unwrap_or(0);
+  let mut buf = vec![0u8; initial];
+  let n = loop {
+    match encode(&mut inner.conn, &mut buf) {
+      Ok(n) => break n,
+      Err(EncodeError::BufferTooSmall(detail)) if detail.needed() > buf.len() => {
+        let needed = detail.needed();
+        if needed > isize::MAX as usize {
+          return Err(Error::Io(std::io::ErrorKind::OutOfMemory.into()));
+        }
+        buf.resize(needed, 0);
+      }
+      Err(e) => return Err(e.into()),
     }
-    Err(e) => return Err(e.into()),
   };
   buf.truncate(n);
   // `buf.capacity() >= buf.len() == n`, so the subtraction cannot overflow;
   // release the `2 * len` headroom left behind by compressible payloads while
   // leaving plain sends (whose spare capacity is at most `extra`) untouched.
-  // Compact fallibly (retaining `buf` if compaction fails) instead of calling
-  // `shrink_to_fit`, which can abort if the allocator refuses a shrink.
   if buf.capacity().saturating_sub(n) > extra {
-    let mut compact = Vec::new();
-    if compact.try_reserve_exact(n).is_ok() {
-      compact.extend_from_slice(buf.get(..n).unwrap_or(&[]));
-      buf = compact;
-    }
+    buf.shrink_to_fit();
   }
   Ok(buf)
 }
@@ -1529,34 +1504,12 @@ pub(crate) async fn next_message<Ro: role::Role, S: Duplex>(
       if guard.pending_write.is_none() {
         let mut bytes: Vec<u8> = Vec::new();
         let mut states = Vec::new();
-        let mut err: Option<Error> = None;
-
-        // Move the first queued frame's vector in directly instead of copying
-        // a caller-sized payload; coalesce extra queued frames while reserve
-        // succeeds, leaving any uncoalesced tail queued ahead of `poll_transmit`.
-        if let Some(first) = guard.outbound.pop_front() {
-          if states.try_reserve(1).is_err() {
-            guard.outbound.push_front(first);
-            err = Some(Error::Io(std::io::ErrorKind::OutOfMemory.into()));
-          } else {
-            bytes = first.bytes;
-            states.push(first.state);
-            while let Some(next) = guard.outbound.front() {
-              if states.try_reserve(1).is_err()
-                || (bytes.try_reserve(next.bytes.len()).is_err()
-                  && bytes.try_reserve_exact(next.bytes.len()).is_err())
-              {
-                break;
-              }
-              let Some(next) = guard.outbound.pop_front() else {
-                break;
-              };
-              bytes.extend_from_slice(&next.bytes);
-              states.push(next.state);
-            }
-          }
+        while let Some(frame) = guard.outbound.pop_front() {
+          bytes.extend_from_slice(&frame.bytes);
+          states.push(frame.state);
         }
-
+        let mut scratch = [0u8; TRANSMIT_SCRATCH];
+        let now = Instant::now();
         // The batch is labelled by its CONTENT, asked of the protocol across
         // the drain: `close_owed` is the driver's "a Close is owed", which
         // stays set until the frame FLUSHES and therefore also labels every
@@ -1564,40 +1517,14 @@ pub(crate) async fn next_message<Ro: role::Role, S: Duplex>(
         // all. A mislabelled batch discharges `close_owed` and re-anchors the
         // echo budget on a flush that put no Close on the wire.
         let close_sent_before = guard.conn.close_sent();
-        if err.is_none() && guard.outbound.is_empty() {
-          let mut scratch = [0u8; TRANSMIT_SCRATCH];
-          let now = Instant::now();
-          loop {
-            match guard.conn.poll_transmit(now, &mut scratch) {
-              Ok(Some(n)) => {
-                if let Err(e) = try_extend_from_slice(&mut bytes, scratch.get(..n).unwrap_or(&[])) {
-                  err = Some(e);
-                  break;
-                }
-              }
-              Ok(None) => break,
-              Err(e) => {
-                err = Some(e.into());
-                break;
-              }
-            }
+        loop {
+          match guard.conn.poll_transmit(now, &mut scratch) {
+            Ok(Some(n)) => bytes.extend_from_slice(scratch.get(..n).unwrap_or(&[])),
+            Ok(None) => break,
+            Err(e) => return Some(Err(e.into())),
           }
         }
         let carries_close = !close_sent_before && guard.conn.close_sent();
-        if let Some(e) = err {
-          let kind = match &e {
-            Error::Io(ioe) => ioe.kind(),
-            _ => std::io::ErrorKind::ConnectionReset,
-          };
-          let in_hand = (!bytes.is_empty() || !states.is_empty()).then_some(PendingWrite {
-            bytes,
-            cursor: 0,
-            states,
-            carries_close,
-          });
-          terminate_io(&mut guard, kind, doorbell, in_hand);
-          return Some(Err(e));
-        }
         if !bytes.is_empty() {
           guard.pending_write = Some(PendingWrite {
             bytes,

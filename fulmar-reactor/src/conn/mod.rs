@@ -392,47 +392,30 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       return Err(Error::Closed);
     }
     // The hint is a guess; the compressed worst case for a tiny payload can exceed
-    // it. proto preflights the buffer before mutating its compressor, so encoding
-    // directly into a fallibly reserved tail of `write_buf` (probing `&mut []`
-    // first when `prefix + payload_hint + extra` overflows or exceeds `isize::MAX`)
-    // avoids a second frame-sized allocation after encoding succeeds.
+    // it. proto preflights the buffer before mutating its compressor, so probing `&mut []`
+    // when `payload_hint + extra` overflows or exceeds `isize::MAX` returns the encoder's
+    // own error or `BufferTooSmall(needed)` without mutating compressor state, and any
+    // `needed > isize::MAX` returns `OutOfMemory` before any allocation.
     let extra = websocket_proto::constants::MAX_FRAME_HEADER + 64;
-    let prefix = self.write_buf.len();
-    if let Some(initial) = payload_hint
+    let mut size = payload_hint
       .checked_add(extra)
-      .and_then(|total| prefix.checked_add(total))
       .filter(|&n| n <= isize::MAX as usize)
-      && let Err(e) = reserve_zeroed(&mut self.write_buf, initial)
-    {
-      self.write_buf.truncate(prefix);
-      return Err(e);
-    }
+      .unwrap_or(0);
     loop {
-      let encoded = {
-        let tail = self.write_buf.get_mut(prefix..).unwrap_or(&mut []);
-        encode(&mut self.conn, tail)
-      };
-      match encoded {
+      let mut buf = vec![0u8; size];
+      match encode(&mut self.conn, &mut buf) {
         Ok(n) => {
-          self.write_buf.truncate(prefix.saturating_add(n));
+          self.write_buf.extend_from_slice(&buf[..n]);
           return Ok(());
         }
-        Err(EncodeError::BufferTooSmall(detail))
-          if detail.needed() > self.write_buf.len().saturating_sub(prefix) =>
-        {
-          let Some(target) = prefix.checked_add(detail.needed()) else {
-            self.write_buf.truncate(prefix);
+        Err(EncodeError::BufferTooSmall(detail)) if detail.needed() > size => {
+          let needed = detail.needed();
+          if needed > isize::MAX as usize {
             return Err(Error::Io(std::io::ErrorKind::OutOfMemory.into()));
-          };
-          if let Err(e) = reserve_zeroed(&mut self.write_buf, target) {
-            self.write_buf.truncate(prefix);
-            return Err(e);
           }
+          size = needed;
         }
-        Err(e) => {
-          self.write_buf.truncate(prefix);
-          return Err(e.into());
-        }
+        Err(e) => return Err(e.into()),
       }
     }
   }
@@ -465,7 +448,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
     loop {
       match self.conn.poll_transmit(now, &mut scratch) {
         Ok(Some(n)) => {
-          try_extend_from_slice(&mut self.write_buf, scratch.get(..n).unwrap_or(&[]))?;
+          self
+            .write_buf
+            .extend_from_slice(scratch.get(..n).unwrap_or(&[]));
           self.protocol_unflushed += n;
         }
         Ok(None) => return Ok(()),
@@ -523,10 +508,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
         self.write_buf.clear();
         self.write_cursor = 0;
         self.protocol_unflushed = 0;
-        // Don't retain a ballooned buffer after a single oversized send drains;
-        // dropping the vector directly avoids a shrinking reallocation.
+        // Don't retain a ballooned buffer after a single oversized send drains.
         if self.write_buf.capacity() > WRITE_BUF_RETAIN_CAP {
-          self.write_buf = Vec::new();
+          self.write_buf.shrink_to(WRITE_BUF_RETAIN_CAP);
         }
         // Reader-driven flushes notify only parked writers so `poll_next` does not
         // wake itself while still running; independent writer drains wake both halves
@@ -803,29 +787,6 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       }
     }
   }
-}
-
-fn reserve_zeroed(buf: &mut Vec<u8>, target_len: usize) -> Result<(), Error> {
-  let Some(additional) = target_len.checked_sub(buf.len()).filter(|&n| n > 0) else {
-    return Ok(());
-  };
-  buf
-    .try_reserve_exact(additional)
-    .map_err(|_| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?;
-  buf.resize(target_len, 0);
-  Ok(())
-}
-
-fn try_extend_from_slice(buf: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
-  if !src.is_empty() {
-    if buf.try_reserve(src.len()).is_err() {
-      buf
-        .try_reserve_exact(src.len())
-        .map_err(|_| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?;
-    }
-    buf.extend_from_slice(src);
-  }
-  Ok(())
 }
 
 /// An established WebSocket connection over `S`.

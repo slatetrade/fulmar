@@ -1508,19 +1508,15 @@ fn encode_into_buf_oversized_hint_preflights_before_allocating() {
   );
 }
 
-#[test]
-fn encode_into_buf_oom_returns_out_of_memory_error_without_panic() {
+#[tokio::test]
+async fn encode_into_buf_oom_returns_out_of_memory_error_without_panic() {
   use websocket_proto::{BufferTooSmallDetail, connection::EncodeError};
 
-  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
-    MockTransport::with_pings(0),
-    &Negotiated::none(),
-    &ClientOptions::default(),
-    Vec::new(),
-  );
+  let (mut client, server) = pair();
+  let echo = spawn_echo(server);
   let needed = (isize::MAX as usize) + 1;
   for hint in [0, needed] {
-    let err = ws
+    let err = client
       .inner
       .encode_into_buf(hint, |_, out| {
         Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
@@ -1534,73 +1530,14 @@ fn encode_into_buf_oom_returns_out_of_memory_error_without_panic() {
       "expected OutOfMemory for hint={hint}, got {err:?}"
     );
   }
-}
-
-#[test]
-fn encode_into_buf_preserves_prefix_across_tail_encoding_and_oom() {
-  use futures_util::Stream as _;
-  use std::sync::atomic::AtomicUsize;
-  use websocket_proto::{BufferTooSmallDetail, connection::EncodeError};
-
-  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
-    MockTransport::with_pings(0),
-    &Negotiated::none(),
-    &ClientOptions::default(),
-    Vec::new(),
+  client.send_text("after-oom").await.unwrap();
+  assert_eq!(
+    client.next().await.unwrap().unwrap(),
+    Message::Text("after-oom".into())
   );
-  ws.inner
-    .encode_into_buf(6, |conn, out| conn.encode_text("prefix", out))
-    .unwrap();
-  let prefix_bytes = ws.inner.write_buf.clone();
-
-  let needed = (isize::MAX as usize) + 1;
-  for hint in [0, needed] {
-    let err = ws
-      .inner
-      .encode_into_buf(hint, |_, out| {
-        Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          needed,
-          out.len(),
-        )))
-      })
-      .unwrap_err();
-    assert!(
-      matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory),
-      "expected OutOfMemory for hint={hint}, got {err:?}"
-    );
-    assert_eq!(ws.inner.write_buf, prefix_bytes);
-  }
-
-  ws.inner
-    .encode_into_buf(4, |conn, out| conn.encode_text("tail", out))
-    .unwrap();
-
-  let wire = std::mem::take(&mut ws.inner.write_buf);
-  let mut server = WebSocket::<TokioRuntime, ServerRole, MockTransport>::server(
-    MockTransport::with_pings(0),
-    &Negotiated::none(),
-    &AcceptOptions::default(),
-    wire,
-  );
-  let waker = Arc::new(CountWaker(AtomicUsize::new(0)));
-  let raw = Waker::from(waker);
-  let mut cx = Context::from_waker(&raw);
-  let first = Pin::new(&mut server).poll_next(&mut cx);
-  assert!(matches!(first, Poll::Ready(Some(Ok(Message::Text(ref t)))) if t == "prefix"));
-  let second = Pin::new(&mut server).poll_next(&mut cx);
-  assert!(matches!(second, Poll::Ready(Some(Ok(Message::Text(ref t)))) if t == "tail"));
-
-  // Flushing an oversized write_buf releases it directly rather than shrinking.
-  let big = vec![b'x'; WRITE_BUF_RETAIN_CAP + 1024];
-  ws.inner
-    .encode_into_buf(big.len(), |conn, out| conn.encode_binary(&big, out))
-    .unwrap();
-  assert!(ws.inner.write_buf.capacity() > WRITE_BUF_RETAIN_CAP);
-  assert!(matches!(
-    ws.inner.poll_flush_writer(&mut cx),
-    Poll::Ready(Ok(()))
-  ));
-  assert_eq!(ws.inner.write_buf.capacity(), 0);
+  let closed = client.close(CloseCode::Normal, "").await.unwrap();
+  assert!(closed.clean());
+  let _ = echo.await;
 }
 
 #[cfg(feature = "deflate")]
