@@ -528,35 +528,19 @@ pub(crate) mod inflate {
           flags,
         );
 
-        // Accounted BEFORE the status is read: a call that returns
-        // `NeedsMoreInput` or `HasMoreOutput` can carry output bytes that the
-        // decoder does not hand over a second time. Checked against `max`
-        // BEFORE anything is appended, so an over-cap call grows nothing.
-        self.inflated_total = self
-          .inflated_total
-          .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
-        #[cfg(all(test, feature = "std"))]
-        {
-          self.inflated_ever = self
-            .inflated_ever
-            .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
-        }
-        if self.inflated_total > max {
-          return Err(InflateFail::TooLarge);
-        }
         let Some(end) = self.pos.checked_add(written) else {
           return Err(InflateFail::Corrupt);
         };
         let Some(produced) = self.window.get(self.pos..end) else {
           return Err(InflateFail::Corrupt);
         };
-        if self.buf.try_reserve(produced.len()).is_err() {
-          return Err(InflateFail::TooLarge);
-        }
-        self.buf.extend_from_slice(produced);
 
-        // Advance, and wrap at once, in this one place. `window.get(pos..end)`
-        // above proved `end <= WINDOW`.
+        // Advance, and wrap at once, right after `decompress` returns and
+        // before any `TooLarge` exit below (`max` check or `try_reserve`):
+        // re-entering `run` after `TooLarge` must see `pos` and `full`
+        // matching the decoder's `window` state so a pending match cannot
+        // compute an out-of-range source position in non-wrapping mode.
+        // `window.get(pos..end)` above proved `end <= WINDOW`.
         //
         // Switching from non-wrapping to wrapping mid-stream over the same
         // 32 KiB buffer is not a mode miniz documents (`core.rs:3-26`
@@ -573,13 +557,35 @@ pub(crate) mod inflate {
           self.pos = 0;
           self.full = true;
         }
-        cursor = cursor.get(consumed..).unwrap_or(&[]);
 
         // An octet consumed moves the decoder off any boundary it sat on.
         if consumed > 0 {
           self.at_stream_end = false;
           self.at_aligned_boundary = false;
         }
+
+        // Accounted BEFORE the status is read: a call that returns
+        // `NeedsMoreInput` or `HasMoreOutput` can carry output bytes that the
+        // decoder does not hand over a second time. Checked against `max`
+        // BEFORE anything is appended, so an over-cap call grows nothing.
+        self.inflated_total = self
+          .inflated_total
+          .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
+        #[cfg(all(test, feature = "std"))]
+        {
+          self.inflated_ever = self
+            .inflated_ever
+            .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
+        }
+        if self.inflated_total > max {
+          return Err(InflateFail::TooLarge);
+        }
+        if self.buf.try_reserve(produced.len()).is_err() {
+          return Err(InflateFail::TooLarge);
+        }
+        self.buf.extend_from_slice(produced);
+
+        cursor = cursor.get(consumed..).unwrap_or(&[]);
 
         match status {
           // A block with BFINAL set has ended on a byte boundary with zero
@@ -4501,6 +4507,149 @@ mod tests {
       ));
       assert_eq!(second, hello_bin);
       assert!(!conn.is_terminal());
+    }
+
+    /// Builds the 214-octet RFC 7692 fixed-block payload used by the
+    /// `run`-after-`TooLarge` regression: one literal `A` followed by 130
+    /// matches of length 258 at distance 1 (33 541 bytes total) and a trailing
+    /// empty non-final stored-block header. At byte 32 768 (`WINDOW`), miniz
+    /// pauses mid-match inside `WriteLenBytesToEnd` with 257 bytes still owed.
+    fn fixed_block_33541_a() -> Vec<u8> {
+      struct BitWriter {
+        out: Vec<u8>,
+        acc: u32,
+        bits: u8,
+      }
+
+      impl BitWriter {
+        fn new() -> Self {
+          Self {
+            out: Vec::with_capacity(214),
+            acc: 0,
+            bits: 0,
+          }
+        }
+
+        fn push_bits(&mut self, value: u32, count: u8) {
+          let mask = (1u32 << count) - 1;
+          self.acc |= (value & mask) << self.bits;
+          self.bits += count;
+          while self.bits >= 8 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc >>= 8;
+            self.bits -= 8;
+          }
+        }
+
+        fn push_huff(&mut self, code: u32, count: u8) {
+          for shift in (0..count).rev() {
+            self.push_bits((code >> shift) & 1, 1);
+          }
+        }
+
+        fn push_litlen(&mut self, symbol: u16) {
+          match symbol {
+            0..=143 => self.push_huff(0x30 + u32::from(symbol), 8),
+            144..=255 => self.push_huff(0x190 + u32::from(symbol - 144), 9),
+            256..=279 => self.push_huff(u32::from(symbol - 256), 7),
+            280..=287 => self.push_huff(0xC0 + u32::from(symbol - 280), 8),
+            _ => unreachable!("valid fixed-Huffman litlen symbol"),
+          }
+        }
+
+        fn align(&mut self) {
+          if self.bits > 0 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc = 0;
+            self.bits = 0;
+          }
+        }
+      }
+
+      let mut w = BitWriter::new();
+      // BFINAL = 0, BTYPE = 01 (fixed Huffman), then literal 'A'.
+      w.push_bits(0, 1);
+      w.push_bits(1, 2);
+      w.push_litlen(u16::from(b'A'));
+      // 130 matches of length 258 (symbol 285, 0 extra bits) at distance 1
+      // (code 0, 5 Huffman bits, 0 extra bits).
+      for _ in 0..130 {
+        w.push_litlen(285);
+        w.push_huff(0, 5);
+      }
+      // End-of-block (256), then an empty non-final stored-block header (000)
+      // padded to a byte boundary.
+      w.push_litlen(256);
+      w.push_bits(0, 3);
+      w.align();
+      w.out
+    }
+
+    /// Regression (L1): re-entering `InflateBox::run` after `TooLarge` returns
+    /// an `Err` without panicking inside miniz.
+    ///
+    /// At `max_message_size <= 32 767`, the 214-octet payload fills the 32 KiB
+    /// window (`written == 32 768`) and stops in `WriteLenBytesToEnd` with 257
+    /// bytes still owed. Advancing `pos` and `full` before returning `TooLarge`
+    /// transitions the box to wrapping mode so a second `run` (even with empty
+    /// data) cannot compute `source_pos = 0 - 1` in non-wrapping mode.
+    #[test]
+    fn inflate_box_run_after_too_large_returns_err_without_panicking() {
+      use miniz_oxide::{DataFormat, inflate::stream::InflateState};
+
+      let payload = fixed_block_33541_a();
+      assert_eq!(payload.len(), 214);
+      assert_eq!(
+        &payload[..12],
+        &[
+          0x72, 0x1c, 0x05, 0xa3, 0x60, 0x14, 0x8c, 0x82, 0x51, 0x30, 0x0a, 0x46
+        ]
+      );
+
+      let mut reference = InflateState::new_boxed(DataFormat::Raw);
+      let decoded = stream_api_decodes_message(&mut reference, &payload);
+      assert_eq!(decoded.len(), 1 + 130 * 258);
+      assert!(decoded.iter().all(|&b| b == b'A'));
+
+      for max in [32_767_u64, 20_u64] {
+        let mut infl = inflate::InflateBox::new();
+        infl.begin_message();
+        assert!(matches!(
+          infl.run(&payload, true, max),
+          Err(inflate::InflateFail::TooLarge)
+        ));
+        assert!(
+          matches!(
+            infl.run(&[], false, max),
+            Err(inflate::InflateFail::TooLarge)
+          ),
+          "second run with empty non-final data at max={max} must return TooLarge"
+        );
+
+        let mut infl_final = inflate::InflateBox::new();
+        infl_final.begin_message();
+        assert!(matches!(
+          infl_final.run(&payload, false, max),
+          Err(inflate::InflateFail::TooLarge)
+        ));
+        assert!(
+          matches!(
+            infl_final.run(&[], true, max),
+            Err(inflate::InflateFail::TooLarge)
+          ),
+          "second run with empty final data at max={max} must return TooLarge"
+        );
+      }
+
+      // Even if a second final-frame call raised `max` past the overflow,
+      // `run` still returns `Err` cleanly without panicking in miniz.
+      let mut infl = inflate::InflateBox::new();
+      infl.begin_message();
+      assert!(matches!(
+        infl.run(&payload, true, 32_767),
+        Err(inflate::InflateFail::TooLarge)
+      ));
+      assert!(infl.run(&[], true, u64::MAX).is_err());
     }
   }
 }
