@@ -7,9 +7,10 @@
 //! allocation, no panics, and no state beyond a walk's own cursor.
 //!
 //! The request-target validators (`is_valid_path_and_query`, `is_valid_query`,
-//! `is_valid_authority`) work on `&str` instead: a target is validated ASCII by
-//! the time it reaches them, and they enforce the RFC 3986 grammar that
-//! RFC 9112 §3.2 builds request-target forms out of.
+//! `is_valid_authority`) work on `&str` instead and delegate to
+//! `uri_proto::validate` (`origin_form`, `query`, `host_port`): a target is
+//! validated ASCII by the time it reaches them, and they enforce the RFC 3986
+//! grammar that RFC 9112 §3.2 builds request-target forms out of.
 
 /// RFC 9110 §5.6.2 `tchar`: a byte that may appear in a token (field names,
 /// methods, transfer codings, `Connection` / `Upgrade` list elements).
@@ -128,41 +129,26 @@ pub fn eq_ignore_ascii(a: &[u8], b: &str) -> bool {
   a.eq_ignore_ascii_case(b.as_bytes())
 }
 
-/// RFC 3986 `pchar` byte (plus `/`): what may appear literally in a URI
-/// path segment. Everything else — including `#`, which is a fragment
-/// delimiter and never part of a request-target — must arrive `%XX`-escaped.
-const fn is_path_byte(b: u8) -> bool {
-  matches!(b,
-    // unreserved
-    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
-    // sub-delims
-    | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
-    // pchar extras + segment separator
-    | b':' | b'@' | b'/')
-}
-
 /// Validates an origin-form request-target's path-and-query string
 /// (RFC 9112 §3.2.1) against the RFC 3986 grammar: a leading `/`, `pchar`/`/`
 /// bytes in the path, `pchar`/`/`/`?` bytes after the first `?`, and `%` only
 /// as `%XX` percent-escapes. A fragment is not part of a request-target, so a
 /// raw `#` is rejected in both parts.
+///
+/// Delegates to [`uri_proto::validate::origin_form`], which also reports the
+/// byte offset and kind of a failure.
 pub fn is_valid_path_and_query(s: &str) -> bool {
-  s.starts_with('/') && valid_pq_bytes(s.bytes(), false)
+  uri_proto::validate::origin_form(s).is_ok()
 }
 
 /// Validates bare query bytes (everything after the `?`) under the same
 /// grammar — for the absolute-form `http://host?q` shape, whose path-and-query
 /// `/?q` is assembled positionally rather than borrowed.
+///
+/// Delegates to [`uri_proto::validate::query`], which also reports the byte
+/// offset and kind of a failure.
 pub fn is_valid_query(s: &str) -> bool {
-  valid_pq_bytes(s.bytes(), true)
-}
-
-/// RFC 3986 §3.2.2 `reg-name` byte: unreserved / sub-delims (pct-escapes
-/// handled by the caller). URI delimiters (`/ ? # @ :`) are NOT host bytes.
-const fn is_reg_name_byte(b: u8) -> bool {
-  matches!(b,
-    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
-    | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=')
+  uri_proto::validate::query(s).is_ok()
 }
 
 /// Validates a `Host:` value / authority-form target against the RFC 3986
@@ -174,170 +160,11 @@ const fn is_reg_name_byte(b: u8) -> bool {
 /// an EMPTY `Host` field value for a target that carries no authority, and that
 /// allowance is applied by the message-validation layer, which short-circuits
 /// an empty value as legal before calling this.
+///
+/// Delegates to [`uri_proto::validate::host_port`], which also reports the
+/// byte offset and kind of a failure.
 pub fn is_valid_authority(s: &str) -> bool {
-  let port = match s.strip_prefix('[') {
-    // IP-literal: a real IPv6address or IPvFuture (RFC 3986 §3.2.2) — a
-    // byte filter is not enough (`[127.0.0.1]` and `[::::]` are not
-    // addresses; `[v1.a]` is).
-    Some(rest) => {
-      let Some((lit, after)) = rest.split_once(']') else {
-        return false;
-      };
-      if !is_valid_ipv6(lit) && !is_valid_ipvfuture(lit) {
-        return false;
-      }
-      if after.is_empty() {
-        return true;
-      }
-      let Some(port) = after.strip_prefix(':') else {
-        return false;
-      };
-      port
-    }
-    // reg-name [":" port] — a reg-name carries no `:`, so the LAST colon
-    // starts the port and any earlier colon fails the byte check below.
-    None => {
-      let (host, port) = match s.rsplit_once(':') {
-        Some((host, port)) => (host, port),
-        None => (s, ""),
-      };
-      if host.is_empty() {
-        return false;
-      }
-      let mut pending_hex: u8 = 0;
-      for b in host.bytes() {
-        if pending_hex > 0 {
-          if !b.is_ascii_hexdigit() {
-            return false;
-          }
-          pending_hex = pending_hex.saturating_sub(1);
-          continue;
-        }
-        match b {
-          b'%' => pending_hex = 2,
-          _ if is_reg_name_byte(b) => {}
-          _ => return false,
-        }
-      }
-      if pending_hex > 0 {
-        return false;
-      }
-      port
-    }
-  };
-  // `port = *DIGIT` — empty is grammatically legal ("example.com:").
-  port.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// RFC 3986 `IPv6address`: up to 8 16-bit hex groups, at most one `::`
-/// compression (standing for one or more zero groups), optionally an
-/// IPv4 dotted-quad as the last two groups.
-fn is_valid_ipv6(s: &str) -> bool {
-  let (head, tail, compressed) = match s.split_once("::") {
-    Some((head, tail)) => {
-      if tail.contains("::") {
-        return false; // a second `::`
-      }
-      (head, tail, true)
-    }
-    None => (s, "", false),
-  };
-  // Counts the h16 groups in one side; a trailing dotted-quad counts as 2.
-  let count_groups = |part: &str, v4_may_end: bool| -> Option<usize> {
-    if part.is_empty() {
-      return Some(0);
-    }
-    let mut n = 0usize;
-    let mut groups = part.split(':').peekable();
-    while let Some(group) = groups.next() {
-      let last = groups.peek().is_none();
-      if group.is_empty() {
-        return None; // `:` at an edge, or `:::`
-      }
-      if last && v4_may_end && group.contains('.') {
-        if !is_valid_ipv4(group) {
-          return None;
-        }
-        n = n.saturating_add(2);
-      } else {
-        if group.len() > 4 || !group.bytes().all(|b| b.is_ascii_hexdigit()) {
-          return None;
-        }
-        n = n.saturating_add(1);
-      }
-    }
-    Some(n)
-  };
-  // Without compression the dotted-quad (if any) ends the whole address —
-  // i.e. it sits at the end of `head`; with compression it ends `tail`.
-  let Some(head_groups) = count_groups(head, !compressed) else {
-    return false;
-  };
-  let Some(tail_groups) = count_groups(tail, true) else {
-    return false;
-  };
-  let total = head_groups.saturating_add(tail_groups);
-  if compressed {
-    total <= 7 // `::` expands to at least one more group
-  } else {
-    total == 8
-  }
-}
-
-/// RFC 3986 `dec-octet` ×4: 0–255, no leading zeros.
-fn is_valid_ipv4(s: &str) -> bool {
-  let mut octets = 0usize;
-  for octet in s.split('.') {
-    octets = octets.saturating_add(1);
-    if octet.is_empty()
-      || octet.len() > 3
-      || !octet.bytes().all(|b| b.is_ascii_digit())
-      || (octet.len() > 1 && octet.starts_with('0'))
-    {
-      return false;
-    }
-    match octet.parse::<u16>() {
-      Ok(v) if v <= 255 => {}
-      _ => return false,
-    }
-  }
-  octets == 4
-}
-
-/// RFC 3986 `IPvFuture`: `v` 1*HEXDIG `.` 1*(unreserved / sub-delims / ":")
-/// (ABNF literals are case-insensitive, so `V` matches too).
-fn is_valid_ipvfuture(s: &str) -> bool {
-  let Some(rest) = s.strip_prefix(['v', 'V']) else {
-    return false;
-  };
-  let Some((version, tail)) = rest.split_once('.') else {
-    return false;
-  };
-  !version.is_empty()
-    && version.bytes().all(|b| b.is_ascii_hexdigit())
-    && !tail.is_empty()
-    && tail.bytes().all(|b| is_reg_name_byte(b) || b == b':')
-}
-
-fn valid_pq_bytes(bytes: impl Iterator<Item = u8>, mut in_query: bool) -> bool {
-  let mut pending_hex: u8 = 0;
-  for b in bytes {
-    if pending_hex > 0 {
-      if !b.is_ascii_hexdigit() {
-        return false;
-      }
-      pending_hex = pending_hex.saturating_sub(1);
-      continue;
-    }
-    match b {
-      b'%' => pending_hex = 2,
-      b'?' if !in_query => in_query = true,
-      b'?' => {} // additional `?` is legal query data (RFC 3986 §3.4)
-      _ if is_path_byte(b) => {}
-      _ => return false,
-    }
-  }
-  pending_hex == 0
+  uri_proto::validate::host_port(s).is_ok()
 }
 
 /// Skips RFC 9110 §5.6.3 `OWS` (and `BWS`, which §5.6.3 defines as the same

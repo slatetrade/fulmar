@@ -25,8 +25,10 @@
 //! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent`,
 //! `grammar::comment_end`, `range::AcceptRanges`,
 //! `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide`,
-//! `forwarding::via` and `te::SenderTe` are each link-checked via `#[no_panic]`
-//! shims — the join-aware RFC 9110 §5.6.1 list walk, whose cursors run over
+//! `forwarding::via`, `te::SenderTe`, `grammar::is_valid_authority`,
+//! `grammar::is_valid_path_and_query` and `grammar::is_valid_query` are each
+//! link-checked via `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list
+//! walk, whose cursors run over
 //! borrowed field lines the caller supplies, whose member boundaries cross the
 //! §5.2 join, and whose `parameter` production is chosen per field (§5.6.6's or
 //! §10.1.4's) and driven here as an OPAQUE argument so that both arms are proved
@@ -64,7 +66,11 @@
 //! the comment reader has not claimed. And §10.1.4's `TE` as a sender may write
 //! it: the member walk across the field's lines, the weight read by the
 //! §12.4.2 reader above, and a quoted value carried across the §5.2 join, an
-//! escape pending at the line's end included.
+//! escape pending at the line's end included. And the three request-target
+//! validators in `grammar` (`is_valid_authority`, `is_valid_path_and_query`,
+//! `is_valid_query`), delegated to `uri_proto::validate` (`host_port`,
+//! `origin_form`, `query`), whose byte-indexed scans carry no `core::str`
+//! pattern panics.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -234,7 +240,8 @@ use http_semantics::{
   },
   forwarding::{MaxForwards, MaxForwardsError, MaxForwardsValue, parse_max_forwards, via},
   grammar::{
-    CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, parameterised_list,
+    CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, is_valid_authority,
+    is_valid_path_and_query, is_valid_query, parameterised_list,
   },
   media::{accept, media_type, mime_content_type, weight_for},
   method::{is_idempotent, is_safe},
@@ -3196,6 +3203,94 @@ fn sender_te_is_panic_free() {
     (&[b"deflate;q=0.5;level=1"], 5),
   ] {
     assert_eq!(shim_sender_te(black_box(lines)), want, "{lines:?}");
+  }
+}
+
+// ── Delegated request-target validators (uri-proto) ───────────────────────────
+
+no_panic_shim! {
+  /// Shim over `grammar::is_valid_authority` — RFC 9110 §7.2 `Host` /
+  /// RFC 9112 §3.2.3 authority-form validation delegated to
+  /// `uri_proto::validate::host_port`.
+  fn shim_is_valid_authority(s: &str) -> bool {
+    is_valid_authority(s)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `grammar::is_valid_path_and_query` — RFC 9112 §3.2.1
+  /// origin-form target validation delegated to
+  /// `uri_proto::validate::origin_form`.
+  fn shim_is_valid_path_and_query(s: &str) -> bool {
+    is_valid_path_and_query(s)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `grammar::is_valid_query` — RFC 3986 §3.4 bare query
+  /// validation delegated to `uri_proto::validate::query`.
+  fn shim_is_valid_query(s: &str) -> bool {
+    is_valid_query(s)
+  }
+}
+
+#[test]
+fn target_validators_are_panic_free() {
+  // Authority: IPv6, IPvFuture, pct-encoded, ported, and empty-port inputs.
+  for s in [
+    "[::1]:8080",
+    "[2001:db8::1]",
+    "[::ffff:192.0.2.128]:443",
+    "[v1.fe80::a]",
+    "[v1.a]:80",
+    "ex%41mple.com",
+    "ex%4a%4A.com:443",
+    "example.com:443",
+    "127.0.0.1:8080",
+    "h:",
+  ] {
+    assert!(shim_is_valid_authority(black_box(s)), "{s}");
+  }
+  for s in [
+    "",
+    ":80",
+    "bad host",
+    "user@host",
+    "ex%4z.com",
+    "ex%4:443",
+    "[v1.%41]",
+    "[::1]:%38%30",
+    "[::1/p",
+    "[::1]x",
+    "h:8a",
+  ] {
+    assert!(!shim_is_valid_authority(black_box(s)), "{s}");
+  }
+
+  // Origin-form path-and-query: ported, pct-encoded, colon-bearing, and refused.
+  for s in [
+    "/chat?x=1",
+    "/a:b@c;d=e",
+    "/v1/orders?client_order_id=bot%3Aord-1&instrument=BTC%2FUSDC",
+    "/?",
+  ] {
+    assert!(shim_is_valid_path_and_query(black_box(s)), "{s}");
+  }
+  for s in ["", "a?b", "/sp ace", "/a#b", "/a?b#c", "/%4", "/a?%ZZ"] {
+    assert!(!shim_is_valid_path_and_query(black_box(s)), "{s}");
+  }
+
+  // Bare query: ported, pct-encoded, empty, and refused inputs.
+  for s in [
+    "",
+    "a?b/c",
+    "client_order_id=bot%3Aord-1&instrument=BTC%2FUSDC",
+    "a=b&c=d",
+  ] {
+    assert!(shim_is_valid_query(black_box(s)), "{s}");
+  }
+  for s in ["a#", "a b", "a%4", "a%ZZ", "[::1]:80"] {
+    assert!(!shim_is_valid_query(black_box(s)), "{s}");
   }
 }
 
