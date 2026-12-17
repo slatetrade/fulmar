@@ -342,6 +342,11 @@ const PROOFS: &[Proof] = &[
     env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
     controls: &[LIE],
   },
+  Proof {
+    krate: "uri-proto",
+    env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
+    controls: &[LIE],
+  },
 ];
 
 /// The file, under a crate root, this check reads.
@@ -3516,7 +3521,13 @@ mod tests {
     let mut report = Report::new("shim-check");
     unclaimed_files(
       root,
-      &["http-semantics", "h1-proto", "h3-proto", "formdata-proto"],
+      &[
+        "http-semantics",
+        "h1-proto",
+        "h3-proto",
+        "formdata-proto",
+        "uri-proto",
+      ],
       &mut report,
     )
     .expect("the workspace root is readable");

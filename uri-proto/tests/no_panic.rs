@@ -1,0 +1,233 @@
+//! Link-time panic-freedom verification for `uri-proto` leaf parsers and
+//! validators.
+//!
+//! The crate's panic-freedom is a *production* guarantee enforced statically by
+//! the clippy lint wall (`unwrap_used`, `indexing_slicing`,
+//! `arithmetic_side_effects`, …) in `lib.rs`. That wall is necessary but not
+//! sufficient: a lint-clean expression can still lower to a panicking branch
+//! (slice bounds the optimizer cannot prove away, `core` intrinsics). This test
+//! adds the *sufficient* half — it wraps the crate's leaf entry points in
+//! [`no_panic::no_panic`] shims and `#[test]` callers, so that building the
+//! test binary in **release** with fat LTO forces the linker to materialize
+//! their code. If a shim contains a reachable panic, the link fails with a
+//! `no-panic` error naming the symbol.
+//!
+//! # Coverage
+//!
+//! Shims in this file cover:
+//! - [`Uri::parse`] and every accessor on `Uri`, `Authority`, and `Host`,
+//!   including `Authority::port`;
+//! - [`UriRef::parse`] and every accessor on `UriRef` (`is_relative`,
+//!   `as_uri`, `scheme`, `scheme_is`, `authority`, `path`, `query`, `fragment`);
+//! - [`Authority::parse`] and every accessor on `Authority` and `Host`;
+//! - [`validate::origin_form`], [`validate::query`], and [`validate::host_port`].
+//!
+//! **What is NOT shimmed:**
+//! - every `Display` implementation (`core::fmt::Formatter` internals);
+//! - every `Debug` implementation;
+//! - heap helpers (allocations can panic on capacity overflow).
+//!
+//! # Every argument goes through `black_box`
+//!
+//! Without [`core::hint::black_box`] at every argument and answer, LLVM
+//! constant-folds calls made with literals before `no-panic`'s guard is
+//! evaluated, leaving the proof empty while appearing to pass. Every call site
+//! below wraps every argument in `black_box` and consumes the return value
+//! directly in an assertion or `black_box`.
+//!
+//! [`the_link_proof_is_not_vacuous`] is the permanent check that this still
+//! holds: under the internal `test-no-panic-lie` feature the file grows one
+//! shim with a deliberately reachable panic, fed through `black_box` exactly as
+//! the real ones are, and BUILDING IT MUST FAIL.
+//!
+//! # Running it
+//!
+//! ```sh
+//! CARGO_PROFILE_RELEASE_LTO=fat \
+//!   cargo test -p uri-proto --release --features test-no-panic --test no_panic
+//!
+//! # …and the lie-check, which MUST fail to build:
+//! ! CARGO_PROFILE_RELEASE_LTO=fat \
+//!   cargo test -p uri-proto --release --features test-no-panic-lie --test no_panic
+//! ```
+#![cfg(feature = "test-no-panic")]
+
+// `no-panic` only proves anything once the optimizer has pruned provably-dead
+// panic branches, so the link-time assertion is applied **in release only**
+// (`cargo test --release …`). In debug the shims still run — exercising the
+// code — but without the link guard, which would otherwise false-positive.
+macro_rules! no_panic_shim {
+  ($(#[$meta:meta])* fn $name:ident ($($arg:tt)*) $(-> $ret:ty)? $body:block) => {
+    $(#[$meta])*
+    #[cfg_attr(not(debug_assertions), no_panic::no_panic)]
+    #[inline(never)]
+    fn $name($($arg)*) $(-> $ret)? {
+      ::core::hint::black_box($body)
+    }
+  };
+}
+
+use core::hint::black_box;
+use uri_proto::{Authority, Uri, UriRef, validate};
+
+fn authority_sum(auth: Authority<'_>) -> usize {
+  let mut sum = auth.as_str().len();
+  sum = sum.wrapping_add(auth.userinfo().map_or(0, str::len));
+  sum = sum.wrapping_add(auth.host_str().len());
+  sum = sum.wrapping_add(auth.host().as_str().len());
+  sum = sum.wrapping_add(auth.port_str().map_or(0, str::len));
+  if let Ok(Some(port)) = auth.port() {
+    sum = sum.wrapping_add(usize::from(port));
+  }
+  sum
+}
+
+no_panic_shim! {
+  /// Shim over `Uri::parse` and all `Uri`, `Authority`, and `Host` accessors.
+  fn shim_uri_parse(s: &str) -> usize {
+    match Uri::parse(s) {
+      Ok(u) => {
+        let mut sum = u.as_str().len();
+        sum = sum.wrapping_add(u.scheme().len());
+        sum = sum.wrapping_add(usize::from(u.scheme_is("http")));
+        if let Some(auth) = u.authority() {
+          sum = sum.wrapping_add(authority_sum(auth));
+        }
+        sum = sum.wrapping_add(u.path().len());
+        sum = sum.wrapping_add(u.query().map_or(0, str::len));
+        sum = sum.wrapping_add(u.fragment().map_or(0, str::len));
+        sum
+      }
+      Err(err) => err.at(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `UriRef::parse` and all `UriRef`, `Authority`, and `Host` accessors.
+  fn shim_uri_ref_parse(s: &str) -> usize {
+    match UriRef::parse(s) {
+      Ok(ur) => {
+        let mut sum = ur.as_str().len();
+        sum = sum.wrapping_add(usize::from(ur.is_relative()));
+        sum = sum.wrapping_add(usize::from(ur.as_uri().is_some()));
+        sum = sum.wrapping_add(ur.scheme().map_or(0, str::len));
+        sum = sum.wrapping_add(usize::from(ur.scheme_is("https")));
+        if let Some(auth) = ur.authority() {
+          sum = sum.wrapping_add(authority_sum(auth));
+        }
+        sum = sum.wrapping_add(ur.path().len());
+        sum = sum.wrapping_add(ur.query().map_or(0, str::len));
+        sum = sum.wrapping_add(ur.fragment().map_or(0, str::len));
+        sum
+      }
+      Err(err) => err.at(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Authority::parse` and all `Authority` and `Host` accessors.
+  fn shim_authority_parse(s: &str) -> usize {
+    match Authority::parse(s) {
+      Ok(auth) => authority_sum(auth),
+      Err(err) => err.at(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `validate::origin_form`.
+  fn shim_validate_origin_form(s: &str) -> bool {
+    validate::origin_form(s).is_ok()
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `validate::query`.
+  fn shim_validate_query(s: &str) -> bool {
+    validate::query(s).is_ok()
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `validate::host_port`.
+  fn shim_validate_host_port(s: &str) -> bool {
+    validate::host_port(s).is_ok()
+  }
+}
+
+#[test]
+fn uri_parse_is_panic_free() {
+  for s in [
+    "http://u@example.com:8080/a/b?q=1#f",
+    "https://192.0.2.1:443/",
+    "http://[2001:db8::1]:80/p",
+    "http://[v1.fe80::a]/",
+    "mailto:user@example.com",
+    "http://h:99999999999999999999/",
+  ] {
+    assert!(shim_uri_parse(black_box(s)) > 0);
+  }
+  assert_eq!(shim_uri_parse(black_box("1bad")), 0);
+  assert_eq!(shim_uri_parse(black_box("http://h/%")), 9);
+}
+
+#[test]
+fn uri_ref_parse_is_panic_free() {
+  for s in [
+    "//u@[::1]:8080/p?q#f",
+    "/a/b?q#f",
+    "./p:q",
+    "http://example.com/",
+    "?q",
+    "#f",
+  ] {
+    assert!(shim_uri_ref_parse(black_box(s)) > 0);
+  }
+  assert_eq!(shim_uri_ref_parse(black_box("")), 1);
+  assert_eq!(shim_uri_ref_parse(black_box("1:a")), 1);
+}
+
+#[test]
+fn authority_parse_is_panic_free() {
+  for s in [
+    "user:pw@example.com:443",
+    "127.0.0.1:8080",
+    "[::1]:9001",
+    "[v1.a]:",
+    "example.com",
+  ] {
+    assert!(shim_authority_parse(black_box(s)) > 0);
+  }
+  assert_eq!(shim_authority_parse(black_box("")), 0);
+  assert_eq!(shim_authority_parse(black_box("a b@c")), 1);
+}
+
+#[test]
+fn validators_are_panic_free() {
+  assert!(shim_validate_origin_form(black_box("/chat?x=1")));
+  assert!(!shim_validate_origin_form(black_box("/a#b")));
+  assert!(shim_validate_query(black_box("a=1&b=2?c")));
+  assert!(!shim_validate_query(black_box("a#b")));
+  assert!(shim_validate_host_port(black_box("[::1]:8080")));
+  assert!(!shim_validate_host_port(black_box("user@host")));
+}
+
+// ── the lie-check: this file's own guard against going vacuous ────────────────
+#[cfg(feature = "test-no-panic-lie")]
+no_panic_shim! {
+  /// A shim with a REACHABLE panic, fed the same way the real ones are.
+  #[allow(clippy::indexing_slicing)]
+  fn shim_lie(input: &[u8]) -> u8 {
+    input[0]
+  }
+}
+
+/// Building this test with `--features test-no-panic-lie --release` MUST FAIL to
+/// link. See the module doc above.
+#[cfg(feature = "test-no-panic-lie")]
+#[test]
+fn the_link_proof_is_not_vacuous() {
+  assert_eq!(shim_lie(black_box(b"x")), b'x');
+}
