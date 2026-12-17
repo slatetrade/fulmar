@@ -354,6 +354,8 @@ pub(crate) mod inflate {
     /// and the negotiated bits govern the SEND side (RFC 7692 §7.1.2 places
     /// the window-size cap on the sender; a smaller fixed array is not
     /// selected at runtime).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn new() -> Box<Self> {
       Box::new(Self {
         decompressor: DecompressorOxide::new(),
