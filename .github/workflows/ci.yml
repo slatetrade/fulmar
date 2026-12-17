@@ -543,9 +543,9 @@ jobs:
       - run: cargo test -p h3-proto --no-default-features --test tiers
       # Umbrella crate no_std core re-exports: bare (no alloc), alloc on wasm32,
       # and no-atomic on Cortex-M0+ (no native atomic CAS).
-      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,websocket,trace --target thumbv7em-none-eabihf
-      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,websocket,trace,alloc --target wasm32-unknown-unknown
-      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,websocket,trace,no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace --target thumbv7em-none-eabihf
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,alloc --target wasm32-unknown-unknown
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,no-atomic --target thumbv6m-none-eabi
 
   # Pure crates only: the driver crates do real socket IO, which miri cannot
   # interpret (and their unsafe surface is empty regardless).
@@ -1086,6 +1086,12 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
         run: cargo test -p formdata-proto --release --features test-no-panic --test no_panic
+      # uri-proto needs fat LTO for the same reason: its shims drive parsers and
+      # validators across the crate boundary from `tests/no_panic.rs`.
+      - name: no-panic link-time verification — uri-proto (release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p uri-proto --release --features test-no-panic --test no_panic
       # MUST-FAIL, and it is what makes every step above mean anything.
       # `no-panic` proves a shim panic-free by failing the LINK, so a shim that
       # was never instantiated over opaque input passes with an EMPTY proof and
@@ -1137,7 +1143,7 @@ jobs:
       # the negation needs its own `||` guard or a lie-check that BUILT would sail
       # past. And stderr is redirected into the log rather than to /dev/null,
       # because the marker is on it.
-      - name: no-panic lie-checks — the five link proofs must not be vacuous (MUST FAIL)
+      - name: no-panic lie-checks — the six link proofs must not be vacuous (MUST FAIL)
         run: |
           # $1 is the crate; anything after it is an env assignment for that
           # crate's build, which is how the fat-LTO crates keep the profile their
@@ -1165,6 +1171,7 @@ jobs:
           lie_check h1-proto CARGO_PROFILE_RELEASE_LTO=fat
           lie_check http-semantics CARGO_PROFILE_RELEASE_LTO=fat
           lie_check formdata-proto CARGO_PROFILE_RELEASE_LTO=fat
+          lie_check uri-proto CARGO_PROFILE_RELEASE_LTO=fat
       # MUST-FAIL, and the same argument one flag over. `assert-contracts` turns
       # CALLER-CONTRACT violations into panics — a `now` that went backwards is
       # the one error routed there so far — so with it on, the link proof has to
@@ -1205,3 +1212,14 @@ jobs:
             exit 1
           }
           echo "assert-contracts: the contract panic reached the linker, naming shim_assert_contracts"
+
+  uri-corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p uri-proto --release --test differential -- --ignored
