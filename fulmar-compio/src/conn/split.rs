@@ -70,15 +70,15 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> ReadHalf<Ro, S> {
   /// [`WriteHalf`], pong echoes, keepalive pings, and the close handshake
   /// all progress inside it.
   ///
-  /// On a peer protocol violation, any messages completed before the failure
-  /// are handed out first; once the protocol's failure Close reaches the wire,
-  /// `next()` returns `None` and [`closed`](Self::closed) reports the failure
-  /// code with [`Closed::clean`] set to `false`. If that Close cannot be
-  /// flushed (a transport write error, or the close budget expiring before it
-  /// drains), `next()` returns the transport error and
-  /// [`closed`](Self::closed) stays `None`. A close-handshake deadline also
-  /// yields `!clean()`, and is told apart by [`Closed::code`], which on a
-  /// deadline reports the code this side sent.
+  /// On a peer protocol violation, once the protocol's failure Close reaches
+  /// the wire, any messages completed before the failure are handed out first,
+  /// then `next()` returns `None` and [`closed`](Self::closed) reports the
+  /// failure code with [`Closed::clean`] set to `false`. If that Close cannot
+  /// be flushed (a transport write error, or the close budget expiring before
+  /// it drains), any buffered messages are dropped, `next()` returns the
+  /// transport error, and [`closed`](Self::closed) stays `None`. A
+  /// close-handshake deadline also yields `!clean()`, and is told apart by
+  /// [`Closed::code`], which on a deadline reports the code this side sent.
   pub async fn next(&mut self) -> Option<Result<Message, Error>> {
     next_message(&self.inner, &self.doorbell).await
   }
@@ -297,9 +297,26 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
       .await
   }
 
-  /// Starts the close handshake and resolves once the Close frame is on
-  /// the wire. The [`ReadHalf`] drives the handshake to completion —
-  /// its `next()` returns `None` and its `closed()` carries the outcome.
+  /// Starts the close handshake and resolves once the Close frame is on the
+  /// wire.
+  ///
+  /// - **Resolves only while [`ReadHalf::next`] is polled:** this half never
+  ///   touches the transport; it only queues the Close frame and waits for
+  ///   the read half's pump to write it.
+  /// - **Poll [`ReadHalf::next`] concurrently, or bound this call yourself:**
+  ///   awaiting `close` to completion before polling `next` on a single task
+  ///   never resolves, and the close timeout does not bound that wait because
+  ///   close timers run inside the same pump.
+  /// - **`Ok(())` means the Close was written, not that the handshake
+  ///   finished:** keep polling [`ReadHalf::next`] until it returns `None`,
+  ///   then inspect [`ReadHalf::closed`] for the outcome.
+  /// - **Dropping the future does not withdraw the Close:** a second call
+  ///   returns [`EncodeError::Closing`], or [`Error::Closed`] once the
+  ///   handshake has completed, and does not wait again.
+  /// - **Gone reader:** returns [`Error::ReadHalfGone`] if the [`ReadHalf`]
+  ///   is dropped first.
+  ///
+  /// [`EncodeError::Closing`]: websocket_proto::connection::EncodeError::Closing
   pub async fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), Error> {
     {
       let mut inner = self.inner.borrow_mut();
@@ -323,11 +340,11 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
     if let Some(kind) = inner.poisoned {
       return Some(Error::Io(kind.into()));
     }
-    if !inner.read_half_alive {
-      return Some(Error::ReadHalfGone);
-    }
     if inner.closed.is_some() {
       return Some(Error::Closed);
+    }
+    if !inner.read_half_alive {
+      return Some(Error::ReadHalfGone);
     }
     if inner.conn.is_terminal()
       || inner.staged_close.is_some()
