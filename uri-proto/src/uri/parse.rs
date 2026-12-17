@@ -5,7 +5,7 @@ use crate::{
   error::{UriError, UriErrorKind},
   uri::{
     Authority, FLAG_AUTHORITY, FLAG_FRAGMENT, FLAG_PORT, FLAG_QUERY, FLAG_SCHEME, FLAG_USERINFO,
-    HostKind, UriRef, slice_str,
+    HostKind, UriRef,
   },
 };
 
