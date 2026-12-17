@@ -81,7 +81,9 @@ impl ClientOptions {
   }
 
   /// Appends one extra request header (auth, origin, cookies). Names and
-  /// values are validated by the handshake builder at connect time.
+  /// values are validated by the handshake builder at connect time, and the
+  /// complete encoded request head is bounded by
+  /// [`MAX_HEAD_BYTES`](crate::proto::h1_proto::MAX_HEAD_BYTES) (16 KiB).
   #[must_use]
   pub fn with_extra_header(mut self, name: impl Into<SmolStr>, value: impl Into<SmolStr>) -> Self {
     self.extra_headers.push((name.into(), value.into()));
@@ -89,6 +91,12 @@ impl ClientOptions {
   }
 
   /// Keepalive ping interval (`None` disables; the default is disabled).
+  ///
+  /// Keepalive Pings are sent while [`WebSocket::next`](crate::WebSocket::next)
+  /// (or [`ReadHalf::next`](crate::ReadHalf::next)) is polled and are never
+  /// checked by the driver for an answer; Pongs received in reply still
+  /// advance [`WebSocket::last_pong`](crate::WebSocket::last_pong) and
+  /// [`WebSocket::last_received`](crate::WebSocket::last_received).
   #[must_use]
   pub fn with_keepalive(mut self, interval: Option<Duration>) -> Self {
     self.keepalive = interval;
@@ -237,6 +245,12 @@ impl AcceptOptions {
   }
 
   /// Keepalive ping interval (`None` disables; the default is disabled).
+  ///
+  /// Keepalive Pings are sent while [`WebSocket::next`](crate::WebSocket::next)
+  /// (or [`ReadHalf::next`](crate::ReadHalf::next)) is polled and are never
+  /// checked by the driver for an answer; Pongs received in reply still
+  /// advance [`WebSocket::last_pong`](crate::WebSocket::last_pong) and
+  /// [`WebSocket::last_received`](crate::WebSocket::last_received).
   #[must_use]
   pub fn with_keepalive(mut self, interval: Option<Duration>) -> Self {
     self.keepalive = interval;

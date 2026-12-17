@@ -10,7 +10,8 @@
 //! returns `Pending` and releases the lock, so reads never head-of-line-block.
 //!
 //! Parity contract (tungstenite/soketto): the library is a state machine, not a
-//! supervisor. The CALLER owns liveness (`timeout(next())` / ping loop / OS
+//! supervisor. The CALLER owns liveness (`timeout(next())` / a ping loop
+//! inspecting [`WebSocket::last_received`] and [`WebSocket::last_pong`] / OS
 //! keepalive), write deadlines (`timeout(send(..))`), and the close handshake
 //! (`timeout(close())`). A single ordered write buffer carries data, pongs, and
 //! the Close in FIFO order, so a close never overtakes queued data. A send not
@@ -68,6 +69,160 @@ const WRITE_BUF_SOFT_CAP: usize = 64 * 1024;
 /// the life of the connection). Comfortably above normal traffic, so steady-state
 /// sends never trigger a reallocation.
 const WRITE_BUF_RETAIN_CAP: usize = 4 * WRITE_BUF_SOFT_CAP;
+/// Maximum ready transport reads processed in a single [`Inner::poll_next`]
+/// call before self-waking and yielding `Poll::Pending`, so a continuous stream
+/// of control frames or sub-message fragments cannot hold the split connection
+/// mutex indefinitely against [`WriteHalf`] sends or `close`.
+const READ_BUDGET: usize = 32;
+
+#[cfg(target_has_atomic = "64")]
+mod liveness_store {
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  pub(super) struct LivenessStore {
+    last_received_nanos: AtomicU64,
+    /// `0` encodes `None`; `Some(t)` is stored as `nanos.saturating_add(1)`.
+    last_pong_nanos: AtomicU64,
+  }
+
+  impl LivenessStore {
+    pub(super) fn new() -> Self {
+      Self {
+        last_received_nanos: AtomicU64::new(0),
+        last_pong_nanos: AtomicU64::new(0),
+      }
+    }
+
+    pub(super) fn load_received(&self) -> u64 {
+      self.last_received_nanos.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn store_received(&self, nanos: u64) {
+      self.last_received_nanos.store(nanos, Ordering::Relaxed);
+    }
+
+    pub(super) fn load_pong(&self) -> u64 {
+      self.last_pong_nanos.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn store_pong(&self, encoded: u64) {
+      self.last_pong_nanos.store(encoded, Ordering::Relaxed);
+    }
+  }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+mod liveness_store {
+  use std::sync::Mutex;
+
+  #[derive(Copy, Clone, Default)]
+  struct LivenessPair {
+    last_received_nanos: u64,
+    /// `0` encodes `None`; `Some(t)` is stored as `nanos.saturating_add(1)`.
+    last_pong_nanos: u64,
+  }
+
+  /// Private lock fallback for targets without 64-bit atomics; independent of
+  /// the connection mutex and held only to copy or store two `u64`s.
+  pub(super) struct LivenessStore {
+    inner: Mutex<LivenessPair>,
+  }
+
+  impl LivenessStore {
+    pub(super) fn new() -> Self {
+      Self {
+        inner: Mutex::new(LivenessPair::default()),
+      }
+    }
+
+    fn snapshot(&self) -> LivenessPair {
+      *self
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn load_received(&self) -> u64 {
+      self.snapshot().last_received_nanos
+    }
+
+    pub(super) fn store_received(&self, nanos: u64) {
+      let mut guard = self
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      guard.last_received_nanos = nanos;
+    }
+
+    pub(super) fn load_pong(&self) -> u64 {
+      self.snapshot().last_pong_nanos
+    }
+
+    pub(super) fn store_pong(&self, encoded: u64) {
+      let mut guard = self
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      guard.last_pong_nanos = encoded;
+    }
+  }
+}
+
+/// Liveness timestamps shared across [`WebSocket`], [`ReadHalf`], and
+/// [`WriteHalf`] without acquiring the [`Inner`] mutex.
+///
+/// Offsets are stored as nanoseconds elapsed since `anchor` (the construction
+/// [`Instant`]). Rebuilding an [`Instant`] uses
+/// `anchor.checked_add(Duration::from_nanos(n))` and falls back to `anchor`;
+/// that fallback cannot be reached in practice, about 584 years after the
+/// anchor.
+pub(crate) struct Liveness {
+  anchor: Instant,
+  store: liveness_store::LivenessStore,
+}
+
+impl Liveness {
+  fn new(anchor: Instant) -> Self {
+    Self {
+      anchor,
+      store: liveness_store::LivenessStore::new(),
+    }
+  }
+
+  fn offset_nanos(&self, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(self.anchor).as_nanos()).unwrap_or(u64::MAX)
+  }
+
+  fn rebuild(&self, nanos: u64) -> Instant {
+    // `u64::MAX` nanoseconds is about 584 years after `anchor`, so the fallback
+    // to `anchor` cannot be reached in practice.
+    self
+      .anchor
+      .checked_add(core::time::Duration::from_nanos(nanos))
+      .unwrap_or(self.anchor)
+  }
+
+  fn record_received(&self, now: Instant) {
+    self.store.store_received(self.offset_nanos(now));
+  }
+
+  fn record_pong(&self, now: Instant) {
+    let encoded = self.offset_nanos(now).saturating_add(1);
+    self.store.store_pong(encoded);
+  }
+
+  pub(crate) fn last_received(&self) -> Instant {
+    self.rebuild(self.store.load_received())
+  }
+
+  pub(crate) fn last_pong(&self) -> Option<Instant> {
+    self
+      .store
+      .load_pong()
+      .checked_sub(1)
+      .map(|nanos| self.rebuild(nanos))
+  }
+}
 
 /// A tiny per-connection reactor: the transport is polled through *this* (a stable
 /// waker tied to the connection, not to any task), and on readiness it wakes BOTH
@@ -148,6 +303,9 @@ pub(crate) struct Inner<R, Ro, S> {
   poisoned: Option<std::io::ErrorKind>,
   /// True once the terminal transport shutdown (`poll_close`) has completed.
   shutdown_done: bool,
+  /// Separately synchronized `last_received` and `last_pong` timestamps shared
+  /// with split halves without acquiring the `Inner` mutex.
+  pub(crate) liveness: Arc<Liveness>,
   /// Fan-out reactor: the transport is polled through `transport_waker` (below), and
   /// each half parks by registering its task in `reactor.read` / `reactor.write`, so the
   /// two split tasks never contend for the transport's single waker slot.
@@ -170,7 +328,13 @@ fn build_config(max_message_size: Option<usize>) -> (ConnectionConfig, usize) {
 }
 
 impl<R, Ro, S> Inner<R, Ro, S> {
-  fn new(conn: Connection<Instant, Ro>, cap: usize, leftover: Vec<u8>, stream: S) -> Self {
+  fn new(
+    conn: Connection<Instant, Ro>,
+    cap: usize,
+    leftover: Vec<u8>,
+    stream: S,
+    now: Instant,
+  ) -> Self {
     let reactor = Arc::new(Reactor::default());
     let transport_waker = Waker::from(reactor.clone());
     Self {
@@ -188,6 +352,7 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       closing: false,
       poisoned: None,
       shutdown_done: false,
+      liveness: Arc::new(Liveness::new(now)),
       reactor,
       transport_waker,
       _marker: PhantomData,
@@ -227,10 +392,15 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       return Err(Error::Closed);
     }
     // The hint is a guess; the compressed worst case for a tiny payload can exceed
-    // it. proto preflights the buffer before mutating its compressor, so on
-    // `BufferTooSmall` we grow to exactly the reported size and retry — side-effect
-    // free, no double compression.
-    let mut size = payload_hint + websocket_proto::constants::MAX_FRAME_HEADER + 64;
+    // it. proto preflights the buffer before mutating its compressor, so probing `&mut []`
+    // when `payload_hint + extra` overflows or exceeds `isize::MAX` returns the encoder's
+    // own error or `BufferTooSmall(needed)` without mutating compressor state, and any
+    // `needed > isize::MAX` returns `OutOfMemory` before any allocation.
+    let extra = websocket_proto::constants::MAX_FRAME_HEADER + 64;
+    let mut size = payload_hint
+      .checked_add(extra)
+      .filter(|&n| n <= isize::MAX as usize)
+      .unwrap_or(0);
     loop {
       let mut buf = vec![0u8; size];
       match encode(&mut self.conn, &mut buf) {
@@ -239,7 +409,11 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
           return Ok(());
         }
         Err(EncodeError::BufferTooSmall(detail)) if detail.needed() > size => {
-          size = detail.needed();
+          let needed = detail.needed();
+          if needed > isize::MAX as usize {
+            return Err(Error::Io(std::io::ErrorKind::OutOfMemory.into()));
+          }
+          size = needed;
         }
         Err(e) => return Err(e.into()),
       }
@@ -285,6 +459,14 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
     }
   }
 
+  fn poll_flush(&mut self) -> Poll<Result<(), Error>> {
+    self.poll_flush_with(true)
+  }
+
+  fn poll_flush_reader(&mut self) -> Poll<Result<(), Error>> {
+    self.poll_flush_with(false)
+  }
+
   /// Flushes the ordered write buffer to the transport. `Ready(Ok)` once empty;
   /// `Pending` when the transport would block. Polls the transport through the
   /// fan-out `transport_waker` (not the caller's), so transport readiness wakes BOTH
@@ -292,7 +474,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
   /// [`poll_flush_writer`](Self::poll_flush_writer) /
   /// [`poll_ready_writer`](Self::poll_ready_writer) / the read pump. Takes no `cx` for
   /// that reason.
-  fn poll_flush(&mut self) -> Poll<Result<(), Error>> {
+  fn poll_flush_with(&mut self, notify_reader: bool) -> Poll<Result<(), Error>> {
     if let Some(kind) = self.poisoned {
       return Poll::Ready(Err(Error::Io(kind.into())));
     }
@@ -330,9 +512,14 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
         if self.write_buf.capacity() > WRITE_BUF_RETAIN_CAP {
           self.write_buf.shrink_to(WRITE_BUF_RETAIN_CAP);
         }
-        // A real drain (we only reach here with staged data): release a reader parked
-        // at the soft-cap / closing gate and a writer parked at the write-side cap gate.
-        self.wake_both();
+        // Reader-driven flushes notify only parked writers so `poll_next` does not
+        // wake itself while still running; independent writer drains wake both halves
+        // to release a reader parked at the soft-cap or closing gate.
+        if notify_reader {
+          self.wake_both();
+        } else {
+          self.wake_writer();
+        }
         Poll::Ready(Ok(()))
       }
       Poll::Ready(Err(e)) => {
@@ -347,10 +534,15 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
   /// slot BEFORE polling: if the transport signals readiness between the poll and the
   /// register, `AtomicWaker` would forget it (a lost wakeup). Registering first means a
   /// readiness edge during [`poll_flush`](Self::poll_flush) wakes this
-  /// already-registered task. A stale registration on the `Ready` path is harmless.
+  /// already-registered task. Clears the slot on `Ready` so nothing stays registered
+  /// while the poller is not parked, leaving it armed only on `Pending`.
   fn poll_flush_writer(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     self.reactor.write.register(cx.waker());
-    self.poll_flush()
+    let poll = self.poll_flush();
+    if poll.is_ready() {
+      let _ = self.reactor.write.take();
+    }
+    poll
   }
 
   /// Backpressure gate shared by every send path: ready once the staged buffer is
@@ -374,10 +566,15 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
 
   /// The write half's backpressure gate. Registers in the reactor's write slot BEFORE
   /// polling, for the same register-before-poll reason as
-  /// [`poll_flush_writer`](Self::poll_flush_writer).
+  /// [`poll_flush_writer`](Self::poll_flush_writer), and clears the slot on `Ready`
+  /// so nothing stays registered while the poller is not parked.
   fn poll_ready_writer(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     self.reactor.write.register(cx.waker());
-    self.poll_ready()
+    let poll = self.poll_ready();
+    if poll.is_ready() {
+      let _ = self.reactor.write.take();
+    }
+    poll
   }
 
   /// Records the first write fault, fails everything queued, and wakes both halves
@@ -410,9 +607,15 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
     }
     let mut input = std::mem::take(&mut self.pending_input);
     let now = Instant::now();
+    self.liveness.record_received(now);
+    let mut stamped_pong = false;
     let mut became_closing = false;
     let mut events = self.conn.handle(now, &mut input)?;
     while let Some(event) = events.next() {
+      if !stamped_pong && matches!(event, Event::Pong(_)) {
+        stamped_pong = true;
+        self.liveness.record_pong(now);
+      }
       if let Event::Closed(closed) = &event {
         debug!(code = ?closed.code(), clean = closed.clean(), "connection closed");
         if closed.clean() {
@@ -452,8 +655,19 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
 
   /// The read pump: drive the connection until a data message completes, the
   /// connection closes (`None`), or an error surfaces. Also flushes pongs / the
-  /// close echo so they go out even when the caller only reads.
+  /// close echo so they go out even when the caller only reads. Clears the read
+  /// slot on `Ready` so a completed poll leaves nothing registered against an
+  /// independent writer drain, keeping it armed only on `Pending`.
   fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Message, Error>>> {
+    let poll = self.poll_next_loop(cx);
+    if poll.is_ready() {
+      let _ = self.reactor.read.take();
+    }
+    poll
+  }
+
+  fn poll_next_loop(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Message, Error>>> {
+    let mut reads_this_poll = 0usize;
     loop {
       if let Some(kind) = self.poisoned {
         return Poll::Ready(Some(Err(Error::Io(kind.into()))));
@@ -461,8 +675,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       // Register in the reactor's read slot BEFORE any transport poll below. If the
       // transport (read OR the write side we flush) signals readiness between a poll
       // and a register, `AtomicWaker` would forget it; registering first means any
-      // readiness edge — or a `wake_both` from a writer drain — wakes this task. A
-      // stale registration on a `Ready` return is harmless.
+      // readiness edge — or a `wake_both` from a writer drain — wakes this task.
+      // `poll_next` clears the slot on `Ready` so nothing stays registered while
+      // the poller is not parked.
       self.reactor.read.register(cx.waker());
       // Decode buffered input, then drain proto transmits (pong/echo/Close) into
       // the ordered write buffer. A protocol failure is terminal: record it so a
@@ -476,8 +691,10 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
 
       // Flush the write buffer (pongs/echo/Close). A stalled flush is fine — we still
       // try to read below; the transport holds the fan-out waker, so its readiness
-      // wakes us, and a buffer clear wakes us via `wake_both`.
-      let flush = self.poll_flush();
+      // wakes us, and an independent writer drain wakes us via `wake_both`. This
+      // reader-driven flush wakes only parked writers so `poll_next` does not wake
+      // itself mid-poll.
+      let flush = self.poll_flush_reader();
       if let Poll::Ready(Err(e)) = flush {
         return Poll::Ready(Some(Err(e)));
       }
@@ -542,6 +759,10 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
         // (`wake_both` on clear) or transport readiness wakes us.
         return Poll::Pending;
       }
+      if reads_this_poll >= READ_BUDGET {
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+      }
       let mut scratch = [0u8; READ_CHUNK];
       let waker = self.transport_waker.clone();
       let mut tcx = Context::from_waker(&waker);
@@ -552,6 +773,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
           return Poll::Ready(Some(Err(self.fail(err))));
         }
         Poll::Ready(Ok(n)) => {
+          reads_this_poll += 1;
           trace!(bytes = n, "transport read");
           self
             .pending_input
@@ -591,14 +813,15 @@ impl<R: RuntimeLite, S: Duplex> WebSocket<R, ClientRole, S> {
   ) -> Self {
     use rand::SeedableRng;
     let (config, cap) = build_config(opts.max_message_size);
+    let now = Instant::now();
     let conn = Connection::new(
       negotiated,
       config,
       role::Client::new(rand::rngs::StdRng::from_rng(&mut rand::rng())),
-      Instant::now(),
+      now,
     );
     Self {
-      inner: Inner::new(conn, cap, leftover, stream),
+      inner: Inner::new(conn, cap, leftover, stream, now),
     }
   }
 }
@@ -611,9 +834,10 @@ impl<R: RuntimeLite, S: Duplex> WebSocket<R, ServerRole, S> {
     leftover: Vec<u8>,
   ) -> Self {
     let (config, cap) = build_config(opts.max_message_size);
-    let conn = Connection::new(negotiated, config, role::Server::new(), Instant::now());
+    let now = Instant::now();
+    let conn = Connection::new(negotiated, config, role::Server::new(), now);
     Self {
-      inner: Inner::new(conn, cap, leftover, stream),
+      inner: Inner::new(conn, cap, leftover, stream, now),
     }
   }
 }
@@ -628,6 +852,43 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
   /// How the connection ended, once [`next`](Self::next) returned `None`.
   pub fn closed(&self) -> Option<Closed> {
     self.inner.closed
+  }
+
+  /// When inbound bytes from the peer were last fed to the protocol, whether
+  /// or not a frame completed (initialized to the connection's construction
+  /// [`Instant`]).
+  ///
+  /// - Stamped when bytes are **fed** to the protocol, not when they arrive on
+  ///   the socket: the two differ for leftover bytes read during the opening
+  ///   handshake and for bytes buffered across a cancelled
+  ///   [`next`](Self::next).
+  /// - Advances **only while the read side is polled** ([`next`](Self::next),
+  ///   or [`ReadHalf::next`] after [`split`](Self::split)); a reader that stops
+  ///   polling looks like a silent peer.
+  /// - **Freezes** once the connection closes, and after
+  ///   [`split`](Self::split) also freezes once [`ReadHalf`] is dropped,
+  ///   because [`WriteHalf`] continues writing without polling reads.
+  pub fn last_received(&self) -> Instant {
+    self.inner.liveness.last_received()
+  }
+
+  /// When a Pong frame was last decoded, or `None` before the first Pong.
+  ///
+  /// Any Pong counts, solicited or not — RFC 6455 §5.5.3:
+  /// "A Pong frame MAY be sent unsolicited. This serves as a unidirectional
+  /// heartbeat."
+  ///
+  /// - Stamped with the feed pass's [`Instant`] when the bytes carrying the
+  ///   Pong are **fed** to the protocol, not when they arrive on the socket
+  ///   (they differ for handshake leftover bytes and for bytes kept across a
+  ///   cancelled [`next`](Self::next)).
+  /// - Advances **only while the read side is polled**; a reader that stops
+  ///   polling looks like a silent peer.
+  /// - **Freezes** once the connection closes, and after
+  ///   [`split`](Self::split) also freezes once [`ReadHalf`] is dropped,
+  ///   because [`WriteHalf`] continues writing without polling reads.
+  pub fn last_pong(&self) -> Option<Instant> {
+    self.inner.liveness.last_pong()
   }
 
   /// Backpressure gate: ready once the staged write buffer is below the soft cap.
@@ -663,7 +924,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
     self.flush().await
   }
 
-  /// Sends a Ping (the peer's Pong is consumed internally).
+  /// Sends a Ping; the peer's Pong is consumed by [`next`](Self::next) and
+  /// updates [`last_pong`](Self::last_pong) and
+  /// [`last_received`](Self::last_received).
   pub async fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
     self.ready().await?;
     self
@@ -679,7 +942,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
     self.ready().await?;
     self
       .inner
-      .encode_into_buf(text.len() * 2, |c, o| c.encode_text_compressed(text, o))?;
+      .encode_into_buf(text.len().saturating_mul(2), |c, o| {
+        c.encode_text_compressed(text, o)
+      })?;
     self.flush().await
   }
 
@@ -690,7 +955,9 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
     self.ready().await?;
     self
       .inner
-      .encode_into_buf(data.len() * 2, |c, o| c.encode_binary_compressed(data, o))?;
+      .encode_into_buf(data.len().saturating_mul(2), |c, o| {
+        c.encode_binary_compressed(data, o)
+      })?;
     self.flush().await
   }
 

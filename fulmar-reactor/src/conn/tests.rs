@@ -699,7 +699,8 @@ fn terminal_shutdown_parks_reader_durably() {
   }
 
   // The read pump processes the Close, echoes it, publishes `closed`, then reaches the
-  // terminal poll_close which stalls — it must park in the reactor's read slot.
+  // terminal poll_close which stalls — it must park in the reactor's read slot without
+  // waking itself during its own echo flush.
   let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
   let rw = Waker::from(reader.clone());
   assert!(
@@ -709,14 +710,26 @@ fn terminal_shutdown_parks_reader_durably() {
     ),
     "the stalled terminal shutdown leaves the read pump pending"
   );
+  assert_eq!(
+    reader.0.load(Ordering::SeqCst),
+    0,
+    "poll_next must not wake itself while flushing its Close echo"
+  );
 
-  // A split writer flushing (empty buffer) clears the buffer and wakes the reader (via
-  // wake_both) to re-attempt teardown — proving the reader parked durably.
+  // A split writer polling an empty flush must not disturb the reader's durable slot;
+  // readiness on the transport's shared shutdown waker still wakes the parked reader
+  // to re-attempt teardown.
   let writer = Waker::from(Arc::new(CountWaker(AtomicUsize::new(0))));
   let _ = inner.poll_flush_writer(&mut Context::from_waker(&writer));
+  assert_eq!(
+    reader.0.load(Ordering::SeqCst),
+    0,
+    "an empty writer flush does not drain anything and must not self-wake"
+  );
+  inner.transport_waker.wake_by_ref();
   assert!(
     reader.0.load(Ordering::SeqCst) >= 1,
-    "a writer flush must wake the reader parked in terminal shutdown"
+    "transport readiness wakes the reader parked in terminal shutdown"
   );
 }
 
@@ -1004,4 +1017,586 @@ async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
     };
     assert_eq!(nodelay, expected, "TCP_NODELAY on the dialed socket");
   }
+}
+
+#[tokio::test]
+async fn liveness_accessors_track_feeds_and_pongs_across_handles() {
+  use futures_util::AsyncWriteExt as _;
+
+  let (client_pipe, mut raw_server) = duplex();
+  let t0 = Instant::now();
+  let mut ws = client_over(client_pipe);
+  let t1 = Instant::now();
+
+  // 1. Construction bounds and initial `None` pong.
+  let initial_received = ws.last_received();
+  assert!(t0 <= initial_received && initial_received <= t1);
+  assert_eq!(ws.last_pong(), None);
+
+  // 2. Idle pump, our own ping and text, then another pump: neither advances.
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+  tokio::time::timeout(Duration::from_secs(5), async {
+    ws.ping(b"out").await.unwrap();
+    ws.send_text("hello").await.unwrap();
+  })
+  .await
+  .unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+  assert_eq!(ws.last_received(), initial_received);
+  assert_eq!(ws.last_pong(), None);
+
+  // 3. Peer writes a Ping ([0x89, 0x00]); `last_received` advances, `last_pong` stays `None`.
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  let mid = Instant::now();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    raw_server.write_all(&[0x89, 0x00]).await.unwrap();
+    raw_server.flush().await.unwrap();
+  })
+  .await
+  .unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+  assert!(ws.last_received() >= mid);
+  assert_eq!(ws.last_pong(), None);
+
+  // 4. Peer writes an unsolicited Pong ([0x8A, 0x00]); single clock read stamps both.
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    raw_server.write_all(&[0x8A, 0x00]).await.unwrap();
+    raw_server.flush().await.unwrap();
+  })
+  .await
+  .unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+  let pong_instant = ws.last_received();
+  assert_eq!(ws.last_pong(), Some(pong_instant));
+
+  // 5. Peer writes one byte of a frame header (0x81); `last_received` advances, no message.
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    raw_server.write_all(&[0x81]).await.unwrap();
+    raw_server.flush().await.unwrap();
+  })
+  .await
+  .unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+  assert!(ws.last_received() > pong_instant);
+  assert_eq!(ws.last_pong(), Some(pong_instant));
+
+  // 6. Split halves report the exact same timestamps.
+  let expected_received = ws.last_received();
+  let expected_pong = ws.last_pong();
+  let (read_half, write_half) = ws.split();
+  assert_eq!(read_half.last_received(), expected_received);
+  assert_eq!(read_half.last_pong(), expected_pong);
+  assert_eq!(write_half.last_received(), expected_received);
+  assert_eq!(write_half.last_pong(), expected_pong);
+  drop(raw_server);
+}
+
+#[tokio::test]
+async fn solicited_ping_advances_last_pong() {
+  let (mut client, server) = pair();
+  let echo = spawn_echo(server);
+  assert_eq!(client.last_pong(), None);
+
+  tokio::time::timeout(Duration::from_secs(5), async {
+    client.ping(b"probe").await.unwrap();
+    client.send_text("marker").await.unwrap();
+    let msg = client.next().await.unwrap().unwrap();
+    assert_eq!(msg, Message::Text("marker".into()));
+    assert!(client.last_pong().is_some());
+    let closed = client.close(CloseCode::Normal, "").await.unwrap();
+    assert!(closed.clean());
+    echo.await.unwrap();
+  })
+  .await
+  .unwrap();
+}
+
+#[test]
+fn poll_next_budgets_always_ready_ping_reads_and_wakes_once() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct EndlessPings {
+    reads: usize,
+  }
+
+  impl futures_util::AsyncRead for EndlessPings {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      assert!(buf.len() >= 2);
+      buf[0] = 0x89;
+      buf[1] = 0x00;
+      self.reads += 1;
+      Poll::Ready(Ok(2))
+    }
+  }
+
+  impl futures_util::AsyncWrite for EndlessPings {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      _buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      // Hold queued Pong replies unflushed (32 * 6 B << WRITE_BUF_SOFT_CAP) so
+      // `poll_flush` never fires `wake_both`, isolating the budget self-wake.
+      Poll::Pending
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Pending
+    }
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  let mut inner = WebSocket::<TokioRuntime, ClientRole, EndlessPings>::client(
+    EndlessPings { reads: 0 },
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  )
+  .inner;
+
+  let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let rw = Waker::from(reader.clone());
+  assert!(matches!(
+    inner.poll_next(&mut Context::from_waker(&rw)),
+    Poll::Pending
+  ));
+  assert_eq!(inner.stream.reads, READ_BUDGET);
+  assert_eq!(reader.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn poll_next_with_always_writable_sink_budgets_32_pings_and_wakes_once() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct AlwaysReadyPingAndSink {
+    reads: usize,
+    pending_after: usize,
+    written_bytes: usize,
+  }
+
+  impl futures_util::AsyncRead for AlwaysReadyPingAndSink {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      if self.reads >= self.pending_after {
+        return Poll::Pending;
+      }
+      assert!(buf.len() >= 2);
+      buf[0] = 0x89;
+      buf[1] = 0x00;
+      self.reads += 1;
+      Poll::Ready(Ok(2))
+    }
+  }
+
+  impl futures_util::AsyncWrite for AlwaysReadyPingAndSink {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      self.written_bytes += buf.len();
+      Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  // Always-ready Ping stream + always-writable sink: 32 Pong flushes drain in-poll
+  // without self-waking, and the budget triggers exactly one reader wake at 32.
+  let mut inner = WebSocket::<TokioRuntime, ClientRole, AlwaysReadyPingAndSink>::client(
+    AlwaysReadyPingAndSink {
+      reads: 0,
+      pending_after: usize::MAX,
+      written_bytes: 0,
+    },
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  )
+  .inner;
+
+  let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let rw = Waker::from(reader.clone());
+  assert!(matches!(
+    inner.poll_next(&mut Context::from_waker(&rw)),
+    Poll::Pending
+  ));
+  assert_eq!(inner.stream.reads, READ_BUDGET);
+  assert_eq!(inner.stream.written_bytes, READ_BUDGET * 6);
+  assert_eq!(
+    reader.0.load(Ordering::SeqCst),
+    1,
+    "reader-driven flushes must not wake the reader; only the budget self-wakes once"
+  );
+
+  // Under-budget Poll::Pending after flushing a Pong must wake the reader zero times.
+  let mut single = WebSocket::<TokioRuntime, ClientRole, AlwaysReadyPingAndSink>::client(
+    AlwaysReadyPingAndSink {
+      reads: 0,
+      pending_after: 1,
+      written_bytes: 0,
+    },
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  )
+  .inner;
+  let idle_reader = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let idle_rw = Waker::from(idle_reader.clone());
+  assert!(matches!(
+    single.poll_next(&mut Context::from_waker(&idle_rw)),
+    Poll::Pending
+  ));
+  assert_eq!(single.stream.reads, 1);
+  assert_eq!(single.stream.written_bytes, 6);
+  assert_eq!(idle_reader.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn liveness_accessors_read_without_locking_connection_mutex() {
+  use futures_util::AsyncWriteExt as _;
+
+  let (client_pipe, mut raw_server) = duplex();
+  let mut ws = client_over(client_pipe);
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  raw_server.write_all(&[0x8A, 0x00]).await.unwrap();
+  raw_server.flush().await.unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+
+  let expected_rx = ws.last_received();
+  let expected_pong = ws.last_pong();
+  assert_eq!(expected_pong, Some(expected_rx));
+
+  let (read_half, write_half) = ws.split();
+  let _held = read_half.inner.lock().unwrap();
+  let (sampled_rx, sampled_pong) = std::thread::scope(|s| {
+    s.spawn(move || (write_half.last_received(), write_half.last_pong()))
+      .join()
+      .unwrap()
+  });
+  assert_eq!(sampled_rx, expected_rx);
+  assert_eq!(sampled_pong, expected_pong);
+  assert_eq!(read_half.last_received(), expected_rx);
+  assert_eq!(read_half.last_pong(), expected_pong);
+  drop(raw_server);
+}
+
+struct MockTransport {
+  inbound: VecDeque<u8>,
+  writes: Vec<u8>,
+  pings_left: usize,
+  reads: usize,
+}
+
+impl MockTransport {
+  fn with_pings(pings: usize) -> Self {
+    Self {
+      inbound: VecDeque::new(),
+      writes: Vec::new(),
+      pings_left: pings,
+      reads: 0,
+    }
+  }
+
+  fn with_inbound(bytes: &[u8]) -> Self {
+    Self {
+      inbound: bytes.iter().copied().collect(),
+      writes: Vec::new(),
+      pings_left: 0,
+      reads: 0,
+    }
+  }
+}
+
+impl futures_util::AsyncRead for MockTransport {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<std::io::Result<usize>> {
+    if !self.inbound.is_empty() {
+      let mut n = 0;
+      for slot in buf.iter_mut() {
+        let Some(b) = self.inbound.pop_front() else {
+          break;
+        };
+        *slot = b;
+        n += 1;
+      }
+      self.reads += 1;
+      return Poll::Ready(Ok(n));
+    }
+    if self.pings_left > 0 {
+      assert!(buf.len() >= 2);
+      buf[0] = 0x89;
+      buf[1] = 0x00;
+      self.pings_left -= 1;
+      self.reads += 1;
+      return Poll::Ready(Ok(2));
+    }
+    Poll::Pending
+  }
+}
+
+impl futures_util::AsyncWrite for MockTransport {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    self.writes.extend_from_slice(buf);
+    Poll::Ready(Ok(buf.len()))
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+#[test]
+fn flush_ready_then_one_ping_poll_next_wakes_zero_times() {
+  use futures_util::{Sink as _, Stream as _};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  for use_ready in [false, true] {
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+      MockTransport::with_pings(1),
+      &Negotiated::none(),
+      &ClientOptions::default(),
+      Vec::new(),
+    );
+    let waker = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let raw = Waker::from(waker.clone());
+    let mut cx = Context::from_waker(&raw);
+
+    if use_ready {
+      assert!(matches!(
+        Pin::new(&mut ws).poll_ready(&mut cx),
+        Poll::Ready(Ok(()))
+      ));
+    } else {
+      assert!(matches!(
+        Pin::new(&mut ws).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+      ));
+    }
+    assert!(matches!(
+      Pin::new(&mut ws).poll_next(&mut cx),
+      Poll::Pending
+    ));
+    assert_eq!(ws.inner.stream.reads, 1);
+    assert_eq!(ws.inner.stream.writes.len(), 6);
+    assert_eq!(
+      waker.0.load(Ordering::SeqCst),
+      0,
+      "Ready writer gate must clear write waker before subsequent poll_next"
+    );
+  }
+}
+
+#[test]
+fn flush_ready_then_32_ping_poll_next_wakes_once_at_budget() {
+  use futures_util::{Sink as _, Stream as _};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_pings(usize::MAX),
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+  let waker = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let raw = Waker::from(waker.clone());
+  let mut cx = Context::from_waker(&raw);
+
+  assert!(matches!(
+    Pin::new(&mut ws).poll_flush(&mut cx),
+    Poll::Ready(Ok(()))
+  ));
+  assert!(matches!(
+    Pin::new(&mut ws).poll_next(&mut cx),
+    Poll::Pending
+  ));
+  assert_eq!(ws.inner.stream.reads, READ_BUDGET);
+  assert_eq!(ws.inner.stream.writes.len(), READ_BUDGET * 6);
+  assert_eq!(
+    waker.0.load(Ordering::SeqCst),
+    1,
+    "only READ_BUDGET self-wake may fire after Ready flush()"
+  );
+}
+
+#[test]
+fn split_read_ready_then_writer_drain_wakes_reader_zero_times() {
+  use futures_util::{Sink as _, Stream as _};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_inbound(&[0x81, 0x02, b'o', b'k']),
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+  let (mut rh, mut wh) = ws.split();
+
+  let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let rw = Waker::from(reader.clone());
+  let mut rcx = Context::from_waker(&rw);
+  let msg = Pin::new(&mut rh).poll_next(&mut rcx);
+  assert!(matches!(msg, Poll::Ready(Some(Ok(Message::Text(ref t)))) if t == "ok"));
+  assert_eq!(reader.0.load(Ordering::SeqCst), 0);
+
+  let writer = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let ww = Waker::from(writer.clone());
+  let mut wcx = Context::from_waker(&ww);
+  assert!(matches!(
+    Pin::new(&mut wh).poll_ready(&mut wcx),
+    Poll::Ready(Ok(()))
+  ));
+  Pin::new(&mut wh)
+    .start_send(Message::Text("hi".into()))
+    .unwrap();
+  assert!(matches!(
+    Pin::new(&mut wh).poll_flush(&mut wcx),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(
+    reader.0.load(Ordering::SeqCst),
+    0,
+    "writer drain after Ready ReadHalf::next() must wake reader zero times"
+  );
+}
+
+#[cfg(feature = "deflate")]
+#[test]
+fn encode_into_buf_oversized_hint_preflights_before_allocating() {
+  use websocket_proto::connection::EncodeError;
+
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_pings(0),
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+  let err = ws
+    .inner
+    .encode_into_buf((isize::MAX as usize) + 1, |conn, out| {
+      conn.encode_text_compressed("hello", out)
+    })
+    .unwrap_err();
+  assert!(
+    matches!(err, Error::Encode(EncodeError::CompressionUnavailable)),
+    "expected CompressionUnavailable before allocation, got {err:?}"
+  );
+}
+
+#[tokio::test]
+async fn encode_into_buf_oom_returns_out_of_memory_error_without_panic() {
+  use websocket_proto::{BufferTooSmallDetail, connection::EncodeError};
+
+  let (mut client, server) = pair();
+  let echo = spawn_echo(server);
+  let needed = (isize::MAX as usize) + 1;
+  for hint in [0, needed] {
+    let err = client
+      .inner
+      .encode_into_buf(hint, |_, out| {
+        Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+          needed,
+          out.len(),
+        )))
+      })
+      .unwrap_err();
+    assert!(
+      matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory),
+      "expected OutOfMemory for hint={hint}, got {err:?}"
+    );
+  }
+  client.send_text("after-oom").await.unwrap();
+  assert_eq!(
+    client.next().await.unwrap().unwrap(),
+    Message::Text("after-oom".into())
+  );
+  let closed = client.close(CloseCode::Normal, "").await.unwrap();
+  assert!(closed.clean());
+  let _ = echo.await;
+}
+
+#[cfg(feature = "deflate")]
+#[test]
+fn encode_into_buf_oom_leaves_context_takeover_clean_for_next_send() {
+  use futures_util::Stream as _;
+  use std::sync::atomic::AtomicUsize;
+  use websocket_proto::{
+    BufferTooSmallDetail, connection::EncodeError, negotiation::DeflateParams,
+  };
+
+  let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_pings(0),
+    &negotiated,
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+
+  let first = "first context message ".repeat(16);
+  ws.inner
+    .encode_into_buf(first.len().saturating_mul(2), |conn, out| {
+      conn.encode_text_compressed(&first, out)
+    })
+    .unwrap();
+  let prefix_bytes = ws.inner.write_buf.clone();
+
+  let needed = (isize::MAX as usize) + 1;
+  let err = ws
+    .inner
+    .encode_into_buf(0, |_, out| {
+      Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        needed,
+        out.len(),
+      )))
+    })
+    .unwrap_err();
+  assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory));
+  assert_eq!(ws.inner.write_buf, prefix_bytes);
+
+  let second = "first context message second ".repeat(16);
+  ws.inner
+    .encode_into_buf(second.len().saturating_mul(2), |conn, out| {
+      conn.encode_text_compressed(&second, out)
+    })
+    .unwrap();
+
+  let wire = std::mem::take(&mut ws.inner.write_buf);
+  let mut server = WebSocket::<TokioRuntime, ServerRole, MockTransport>::server(
+    MockTransport::with_pings(0),
+    &negotiated,
+    &AcceptOptions::default(),
+    wire,
+  );
+  let waker = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let raw = Waker::from(waker);
+  let mut cx = Context::from_waker(&raw);
+  let got1 = Pin::new(&mut server).poll_next(&mut cx);
+  assert!(matches!(got1, Poll::Ready(Some(Ok(Message::Text(ref t)))) if *t == first));
+  let got2 = Pin::new(&mut server).poll_next(&mut cx);
+  assert!(matches!(got2, Poll::Ready(Some(Ok(Message::Text(ref t)))) if *t == second));
 }

@@ -1215,6 +1215,7 @@ async fn a_ping_storm_cannot_restart_the_close_flush_budget() {
   let mut pinger = WriteHalf {
     inner: cread.inner.clone(),
     doorbell: cread.doorbell.clone(),
+    last_queued: None,
   };
   {
     let payload = vec![0xAB_u8; 64 * 1024];
@@ -1298,6 +1299,7 @@ async fn a_queued_ping_is_not_written_after_both_close_frames() {
   let mut pinger = WriteHalf {
     inner: cread.inner.clone(),
     doorbell: cread.doorbell.clone(),
+    last_queued: None,
   };
   let closer = compio_runtime::spawn(async move { cwrite.close(CloseCode::Normal, "").await });
   let reader = compio_runtime::spawn(async move {
@@ -4468,4 +4470,1140 @@ async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
     assert_eq!(nodelay, expected, "TCP_NODELAY on the dialed socket");
     drop(server.await.unwrap());
   }
+}
+
+async fn pump_until_read<Ro: role::Role, S: Duplex>(ws: &mut WebSocket<Ro, S>) {
+  use std::future::Future as _;
+  let probe = ws.inner.clone();
+  let before = probe.borrow().reads_seen;
+  compio::time::timeout(std::time::Duration::from_secs(5), async {
+    let mut fut = std::pin::pin!(ws.next());
+    futures_util::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+      std::task::Poll::Ready(item) => {
+        panic!("expected pump to park without a message, got {item:?}")
+      }
+      std::task::Poll::Pending => {
+        if probe.borrow().reads_seen > before {
+          std::task::Poll::Ready(())
+        } else {
+          std::task::Poll::Pending
+        }
+      }
+    })
+    .await;
+  })
+  .await
+  .expect("pump read timed out");
+}
+
+#[compio::test]
+async fn liveness_accessors_track_feeds_and_pongs_across_handles() {
+  use compio_io::{AsyncWrite as _, util::Splittable as _};
+  use std::time::{Duration, Instant};
+
+  let (client_pipe, server_pipe) = duplex();
+  let (sr, mut sw) = server_pipe.split();
+  let t0 = Instant::now();
+  let mut ws = WebSocket::client(
+    client_pipe.into_duplex(),
+    &Negotiated::none(),
+    &crate::options::ClientOptions::default(),
+    Vec::new(),
+  );
+  let t1 = Instant::now();
+
+  // 1. Construction bounds and initial `None` pong.
+  let initial_received = ws.last_received();
+  assert!(t0 <= initial_received && initial_received <= t1);
+  assert_eq!(ws.last_pong(), None);
+
+  // 2. Idle pump, our own ping and text, then another pump: neither advances.
+  assert!(
+    compio::time::timeout(Duration::from_millis(25), ws.next())
+      .await
+      .is_err()
+  );
+  compio::time::timeout(Duration::from_secs(5), async {
+    ws.ping(b"out").await.unwrap();
+    ws.send_text("hello").await.unwrap();
+  })
+  .await
+  .unwrap();
+  assert!(
+    compio::time::timeout(Duration::from_millis(25), ws.next())
+      .await
+      .is_err()
+  );
+  assert_eq!(ws.last_received(), initial_received);
+  assert_eq!(ws.last_pong(), None);
+
+  // 3. Peer writes a Ping ([0x89, 0x00]); `last_received` advances, `last_pong` stays `None`.
+  compio::time::sleep(Duration::from_millis(10)).await;
+  let mid = Instant::now();
+  let compio_buf::BufResult(res, _) = sw.write(vec![0x89_u8, 0x00]).await;
+  res.unwrap();
+  pump_until_read(&mut ws).await;
+  assert!(ws.last_received() >= mid);
+  assert_eq!(ws.last_pong(), None);
+
+  // 4. Peer writes an unsolicited Pong ([0x8A, 0x00]); single clock read stamps both.
+  compio::time::sleep(Duration::from_millis(10)).await;
+  let compio_buf::BufResult(res, _) = sw.write(vec![0x8A_u8, 0x00]).await;
+  res.unwrap();
+  pump_until_read(&mut ws).await;
+  let pong_instant = ws.last_received();
+  assert_eq!(ws.last_pong(), Some(pong_instant));
+
+  // 5. Peer writes one byte of a frame header (0x81); `last_received` advances, no message.
+  compio::time::sleep(Duration::from_millis(10)).await;
+  let compio_buf::BufResult(res, _) = sw.write(vec![0x81_u8]).await;
+  res.unwrap();
+  pump_until_read(&mut ws).await;
+  assert!(ws.last_received() > pong_instant);
+  assert_eq!(ws.last_pong(), Some(pong_instant));
+
+  // 6. Split halves report the exact same timestamps.
+  let expected_received = ws.last_received();
+  let expected_pong = ws.last_pong();
+  let (read_half, write_half) = ws.split();
+  assert_eq!(read_half.last_received(), expected_received);
+  assert_eq!(read_half.last_pong(), expected_pong);
+  assert_eq!(write_half.last_received(), expected_received);
+  assert_eq!(write_half.last_pong(), expected_pong);
+  drop(sw);
+  drop(sr);
+}
+
+#[compio::test]
+async fn solicited_ping_advances_last_pong() {
+  use std::time::Duration;
+
+  let (mut client, mut server) = pair();
+  assert_eq!(client.last_pong(), None);
+
+  let server_task = compio_runtime::spawn(async move {
+    while let Some(Ok(msg)) = server.next().await {
+      if server.send(msg).await.is_err() {
+        break;
+      }
+    }
+  });
+
+  compio::time::timeout(Duration::from_secs(5), async {
+    client.ping(b"probe").await.unwrap();
+    client.send_text("marker").await.unwrap();
+    let msg = client.next().await.unwrap().unwrap();
+    assert_eq!(msg, Message::Text("marker".into()));
+    assert!(client.last_pong().is_some());
+    let closed = client.close(CloseCode::Normal, "").await.unwrap();
+    assert!(closed.clean());
+    server_task.await.unwrap();
+  })
+  .await
+  .unwrap();
+}
+
+#[test]
+fn build_config_sets_frame_cap_to_message_cap() {
+  let cap = 20 * 1024 * 1024;
+  let (config, got, _budget) = build_config(None, None, Some(cap));
+  assert_eq!(got, cap);
+  assert_eq!(config.max_message_size(), cap as u64);
+  assert_eq!(
+    config.max_frame_payload(),
+    cap as u64,
+    "the frame cap must match the configured message cap"
+  );
+
+  let default_cap = 64 * 1024 * 1024;
+  let (default_config, default_got, _budget) = build_config(None, None, None);
+  assert_eq!(default_got, default_cap);
+  assert_eq!(default_config.max_message_size(), default_cap as u64);
+  assert_eq!(
+    default_config.max_frame_payload(),
+    default_cap as u64,
+    "the default 64 MiB message cap must set the frame cap to 64 MiB"
+  );
+
+  let small_cap = 1024;
+  let (small_config, small_got, _budget) = build_config(None, None, Some(small_cap));
+  assert_eq!(small_got, small_cap);
+  assert_eq!(small_config.max_frame_payload(), small_cap as u64);
+}
+
+#[cfg(feature = "deflate")]
+#[compio::test]
+async fn compressed_sends_set_rsv1_on_wire_for_unsplit_and_write_half() {
+  use compio_io::{AsyncRead as _, AsyncWrite as _, util::Splittable as _};
+  use std::time::Duration;
+  use websocket_proto::negotiation::DeflateParams;
+
+  let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+
+  // Unsplit text -> 0xC1, binary -> 0xC2.
+  for (is_text, expected_first) in [(true, 0xC1_u8), (false, 0xC2_u8)] {
+    let (c, s) = duplex();
+    let (mut sr, _sw) = s.split();
+    let mut client = WebSocket::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    compio::time::timeout(Duration::from_secs(5), async {
+      if is_text {
+        client.send_text_compressed("a").await.unwrap();
+      } else {
+        client.send_binary_compressed(b"a").await.unwrap();
+      }
+      let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
+      let n = res.unwrap();
+      assert!(n > 0);
+      assert_eq!(buf[0], expected_first);
+    })
+    .await
+    .unwrap();
+  }
+
+  // Split `WriteHalf` text -> 0xC1, binary -> 0xC2 (polled concurrently by `ReadHalf`).
+  for (is_text, expected_first) in [(true, 0xC1_u8), (false, 0xC2_u8)] {
+    let (c, s) = duplex();
+    let (mut sr, mut sw) = s.split();
+    let client = WebSocket::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    let (mut cread, mut cwrite) = client.split();
+    let pump = compio_runtime::spawn(async move {
+      while let Some(Ok(_)) = cread.next().await {}
+      cread
+    });
+    compio::time::timeout(Duration::from_secs(5), async {
+      if is_text {
+        cwrite.send_text_compressed("a").await.unwrap();
+      } else {
+        cwrite.send_binary_compressed(b"a").await.unwrap();
+      }
+      let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
+      let n = res.unwrap();
+      assert!(n > 0);
+      assert_eq!(buf[0], expected_first);
+      // Let the reader pump exit cleanly via a peer Close.
+      let compio_buf::BufResult(res, _) = sw.write(vec![0x88_u8, 0x02, 0x03, 0xE8]).await;
+      res.unwrap();
+      let _ = pump.await.unwrap();
+    })
+    .await
+    .unwrap();
+  }
+}
+
+#[cfg(feature = "deflate")]
+#[compio::test]
+async fn compressed_sends_round_trip_tiny_and_large_payloads_unsplit_and_split() {
+  use std::time::Duration;
+  use websocket_proto::negotiation::DeflateParams;
+
+  let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+  let big = "fulmar ".repeat(9_500);
+
+  // Unsplit `WebSocket`: `""`, `"a"`, and 65 KiB text and binary.
+  {
+    let (c, s) = duplex();
+    let mut client = WebSocket::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    let mut server = WebSocket::server(
+      s.into_duplex(),
+      &negotiated,
+      &crate::options::AcceptOptions::default(),
+      Vec::new(),
+    );
+    let payloads = ["", "a", big.as_str()];
+    let expected_texts: Vec<String> = payloads.iter().map(|s| (*s).to_owned()).collect();
+    let server_task = compio_runtime::spawn(async move {
+      let mut received = Vec::new();
+      while let Some(item) = server.next().await {
+        received.push(item.unwrap());
+      }
+      assert!(server.closed().unwrap().clean());
+      received
+    });
+
+    compio::time::timeout(Duration::from_secs(5), async {
+      for p in payloads {
+        client.send_text_compressed(p).await.unwrap();
+        client.send_binary_compressed(p.as_bytes()).await.unwrap();
+      }
+      let closed = client.close(CloseCode::Normal, "").await.unwrap();
+      assert!(closed.clean());
+      let received = server_task.await.unwrap();
+      assert_eq!(received.len(), 6);
+      for (i, expect) in expected_texts.iter().enumerate() {
+        assert_eq!(received[i * 2], Message::Text(expect.as_str().into()));
+        assert_eq!(
+          received[i * 2 + 1],
+          Message::Binary(expect.as_bytes().to_vec().into())
+        );
+      }
+    })
+    .await
+    .unwrap();
+  }
+
+  // Split `WriteHalf` with `ReadHalf` polled concurrently: `""`, `"a"`, and 65 KiB.
+  {
+    let (c, s) = duplex();
+    let client = WebSocket::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    let mut server = WebSocket::server(
+      s.into_duplex(),
+      &negotiated,
+      &crate::options::AcceptOptions::default(),
+      Vec::new(),
+    );
+    let (mut cread, mut cwrite) = client.split();
+    let pump = compio_runtime::spawn(async move {
+      while let Some(res) = cread.next().await {
+        res.unwrap();
+      }
+      assert!(cread.closed().unwrap().clean());
+    });
+    let server_task = compio_runtime::spawn(async move {
+      let mut received = Vec::new();
+      while let Some(item) = server.next().await {
+        received.push(item.unwrap());
+      }
+      assert!(server.closed().unwrap().clean());
+      received
+    });
+
+    let payloads = ["", "a", big.as_str()];
+    let expected_texts: Vec<String> = payloads.iter().map(|s| (*s).to_owned()).collect();
+    compio::time::timeout(Duration::from_secs(5), async {
+      for p in payloads {
+        cwrite.send_text_compressed(p).await.unwrap();
+        cwrite.send_binary_compressed(p.as_bytes()).await.unwrap();
+      }
+      cwrite.close(CloseCode::Normal, "").await.unwrap();
+      pump.await.unwrap();
+      let received = server_task.await.unwrap();
+      assert_eq!(received.len(), 6);
+      for (i, expect) in expected_texts.iter().enumerate() {
+        assert_eq!(received[i * 2], Message::Text(expect.as_str().into()));
+        assert_eq!(
+          received[i * 2 + 1],
+          Message::Binary(expect.as_bytes().to_vec().into())
+        );
+      }
+    })
+    .await
+    .unwrap();
+  }
+}
+
+#[compio::test]
+async fn peer_protocol_violation_ends_stream_with_unclean_protocol_error_close() {
+  use futures_util::AsyncWriteExt as _;
+  use std::time::Duration;
+
+  let (raw_client, server_pipe) = duplex();
+  let mut raw_client = raw_client.into_duplex();
+  let mut server = WebSocket::server(
+    server_pipe.into_duplex(),
+    &Negotiated::none(),
+    &crate::options::AcceptOptions::default(),
+    Vec::new(),
+  );
+
+  // Client-to-server frame without the RFC 6455 §5.3 mask bit (`[0x81, 0x02, b'h', b'i']`).
+  compio::time::timeout(Duration::from_secs(5), async {
+    raw_client
+      .write_all(&[0x81, 0x02, b'h', b'i'])
+      .await
+      .unwrap();
+    raw_client.flush().await.unwrap();
+
+    assert!(server.next().await.is_none());
+    let closed = server.closed().expect("protocol failure publishes Closed");
+    assert_eq!(closed.code(), CloseCode::ProtocolError);
+    assert!(!closed.clean());
+  })
+  .await
+  .unwrap();
+}
+
+#[cfg(feature = "deflate")]
+#[compio::test]
+async fn cancelling_an_unsplit_compressed_send_preserves_deflate_history_in_both_cases() {
+  use std::{future::Future as _, task::Poll, time::Duration};
+  use websocket_proto::negotiation::DeflateParams;
+
+  let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+  let seed =
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!@#$%^&*()-_=+[]{}|;:,.<>?/~";
+  let rev =
+    "~/?><.,:;|}{][+=_-)(*&^%$#@!zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210";
+
+  // Case 1: cancel lands at the pending-write gate BEFORE message A is encoded.
+  // While an initial write W sits pending in `Inner::pending_write`, compressed
+  // sends A (`"xy"` and `b"ab"`, 2-byte payloads that hit the `BufferTooSmall`
+  // retry when encoded) are polled once and dropped; neither may encode or
+  // advance the DEFLATE compressor, so peer inflates `[W, B]` in order.
+  {
+    let (c, s) = duplex_with_capacities(8, 0);
+    let mut client = WebSocket::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    let mut server = WebSocket::server(
+      s.into_duplex(),
+      &negotiated,
+      &crate::options::AcceptOptions::default(),
+      Vec::new(),
+    );
+    let probe = client.inner.clone();
+
+    {
+      let mut send_w = std::pin::pin!(client.send_text_compressed(seed));
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(send_w.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+      })
+      .await;
+    }
+    assert!(probe.borrow().pending_write.is_some());
+
+    {
+      let mut send_a_text = std::pin::pin!(client.send_text_compressed("xy"));
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(send_a_text.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+      })
+      .await;
+    }
+    {
+      let mut send_a_bin = std::pin::pin!(client.send_binary_compressed(b"ab"));
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(send_a_bin.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+      })
+      .await;
+    }
+
+    let msg_b = format!("after-gate-cancel/{seed}/{seed}");
+    let reader = compio_runtime::spawn(async move {
+      let mut got = Vec::new();
+      while let Some(item) = server.next().await {
+        got.push(item.unwrap());
+      }
+      assert!(server.closed().unwrap().clean());
+      got
+    });
+    compio::time::timeout(Duration::from_secs(5), async {
+      client.send_text_compressed(&msg_b).await.unwrap();
+      let closed = client.close(CloseCode::Normal, "").await.unwrap();
+      assert!(closed.clean());
+      let got = reader.await.unwrap();
+      assert_eq!(
+        got,
+        vec![
+          Message::Text(seed.into()),
+          Message::Text(msg_b.as_str().into()),
+        ]
+      );
+    })
+    .await
+    .unwrap();
+  }
+
+  // Case 2: cancel lands AFTER message A was encoded and installed in
+  // `io.write` (restored to `Inner::pending_write` by `PumpIo::drop`). Sending
+  // message B flushes A first, so the peer inflates `[A, B]` in order.
+  {
+    let (c, s) = duplex_with_capacities(8, 0);
+    let mut client = WebSocket::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    let mut server = WebSocket::server(
+      s.into_duplex(),
+      &negotiated,
+      &crate::options::AcceptOptions::default(),
+      Vec::new(),
+    );
+    let probe = client.inner.clone();
+
+    let msg_a = format!("{rev}/{seed}");
+    {
+      let mut send_a = std::pin::pin!(client.send_text_compressed(&msg_a));
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(send_a.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+      })
+      .await;
+    }
+    assert!(probe.borrow().pending_write.is_some());
+
+    let msg_b = format!("{seed}/{msg_a}/{rev}");
+    let reader = compio_runtime::spawn(async move {
+      let mut got = Vec::new();
+      while let Some(item) = server.next().await {
+        got.push(item.unwrap());
+      }
+      assert!(server.closed().unwrap().clean());
+      got
+    });
+    compio::time::timeout(Duration::from_secs(5), async {
+      client.send_text_compressed(&msg_b).await.unwrap();
+      let closed = client.close(CloseCode::Normal, "").await.unwrap();
+      assert!(closed.clean());
+      let got = reader.await.unwrap();
+      assert_eq!(
+        got,
+        vec![
+          Message::Text(msg_a.as_str().into()),
+          Message::Text(msg_b.as_str().into()),
+        ]
+      );
+    })
+    .await
+    .unwrap();
+  }
+}
+
+#[compio::test]
+async fn cancelled_split_sends_keep_at_most_one_frame_queued() {
+  use std::{future::Future as _, task::Poll};
+
+  let (c, _s) = duplex_with_capacities(8, 0);
+  let client = WebSocket::client(
+    c.into_duplex(),
+    &Negotiated::none(),
+    &crate::options::ClientOptions::default(),
+    Vec::new(),
+  );
+  let (_cread, mut cwrite) = client.split();
+  assert_eq!(cwrite.queued_frames(), 0);
+  assert_eq!(cwrite.outbound_len(), 0);
+
+  for i in 0..64usize {
+    match i % 3 {
+      0 => {
+        let mut fut = std::pin::pin!(cwrite.send_text("stalled-text"));
+        futures_util::future::poll_fn(|cx| {
+          assert!(matches!(fut.as_mut().poll(cx), Poll::Pending));
+          Poll::Ready(())
+        })
+        .await;
+      }
+      1 => {
+        let mut fut = std::pin::pin!(cwrite.send_binary(b"stalled-bin"));
+        futures_util::future::poll_fn(|cx| {
+          assert!(matches!(fut.as_mut().poll(cx), Poll::Pending));
+          Poll::Ready(())
+        })
+        .await;
+      }
+      _ => {
+        let mut fut = std::pin::pin!(cwrite.ping(b"hb"));
+        futures_util::future::poll_fn(|cx| {
+          assert!(matches!(fut.as_mut().poll(cx), Poll::Pending));
+          Poll::Ready(())
+        })
+        .await;
+      }
+    }
+    assert_eq!(cwrite.queued_frames(), 1);
+    assert_eq!(cwrite.outbound_len(), 1);
+  }
+}
+
+#[cfg(feature = "deflate")]
+#[compio::test]
+async fn cancelled_split_compressed_sends_keep_at_most_one_shrunk_frame_queued() {
+  use std::{future::Future as _, task::Poll};
+  use websocket_proto::negotiation::DeflateParams;
+
+  let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+  let (c, _s) = duplex_with_capacities(8, 0);
+  let client = WebSocket::client(
+    c.into_duplex(),
+    &negotiated,
+    &crate::options::ClientOptions::default(),
+    Vec::new(),
+  );
+  let (_cread, mut cwrite) = client.split();
+
+  let compressible = "A".repeat(32 * 1024);
+  for i in 0..128usize {
+    if i % 2 == 0 {
+      let mut fut = std::pin::pin!(cwrite.send_text_compressed(&compressible));
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(fut.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+      })
+      .await;
+    } else {
+      let mut fut = std::pin::pin!(cwrite.send_binary_compressed(compressible.as_bytes()));
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(fut.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+      })
+      .await;
+    }
+    assert_eq!(cwrite.queued_frames(), 1);
+    assert_eq!(cwrite.outbound_len(), 1);
+    assert!(
+      cwrite.outbound_capacity() < 512,
+      "shrunk compressed frame must not retain its ~64 KiB encode buffer, got {}",
+      cwrite.outbound_capacity()
+    );
+  }
+}
+
+#[compio::test]
+async fn cancelling_next_during_close_echo_refuses_send_without_bypassing_deadline() {
+  use compio_io::{AsyncRead as _, AsyncWrite as _, util::Splittable as _};
+  use std::{future::Future as _, task::Poll, time::Duration};
+  use websocket_proto::connection::EncodeError;
+
+  const BUDGET: Duration = Duration::from_millis(60);
+
+  // Case 1 (`carries_close: true`): `next()` reads peer Close, stages close outcome
+  // and `close_owed`, drains the masked Close echo (8 bytes) into `pending_write`,
+  // partially writes 2 bytes into the 2-byte pipe, then stalls on `room == 0`.
+  // Dropping `next()` preserves the Close batch in `pending_write`.
+  {
+    let (c, s) = duplex_with_capacities(2, 0);
+    let (mut sr, mut sw) = s.split();
+    let mut client = WebSocket::client(
+      c.into_duplex(),
+      &Negotiated::none(),
+      &crate::options::ClientOptions::default().with_close_timeout(BUDGET),
+      Vec::new(),
+    );
+    let probe = client.inner.clone();
+
+    let compio_buf::BufResult(res, _) = sw.write(vec![0x88_u8, 0x02, 0x03, 0xE8]).await;
+    res.unwrap();
+
+    {
+      let fut = std::pin::pin!(client.next());
+      poll_until_stalled_close(fut, &probe).await;
+    }
+    assert!(
+      probe
+        .borrow()
+        .pending_write
+        .as_ref()
+        .is_some_and(|w| w.carries_close)
+    );
+    assert!(probe.borrow().close_owed.is_some());
+
+    // Transport still wedged: unsplit sends must reject promptly with `Closing`
+    // rather than awaiting the stalled Close batch without a deadline.
+    for result in [
+      compio::time::timeout(Duration::from_secs(1), client.send_text("late"))
+        .await
+        .expect("send_text must reject promptly while closing"),
+      compio::time::timeout(Duration::from_secs(1), client.send_binary(b"late"))
+        .await
+        .expect("send_binary must reject promptly while closing"),
+      compio::time::timeout(Duration::from_secs(1), client.ping(b"hb"))
+        .await
+        .expect("ping must reject promptly while closing"),
+    ] {
+      assert!(
+        matches!(result, Err(Error::Encode(EncodeError::Closing))),
+        "expected EncodeError::Closing, got {result:?}"
+      );
+    }
+    #[cfg(feature = "deflate")]
+    for result in [
+      compio::time::timeout(Duration::from_secs(1), client.send_text_compressed("late"))
+        .await
+        .expect("send_text_compressed must reject promptly while closing"),
+      compio::time::timeout(
+        Duration::from_secs(1),
+        client.send_binary_compressed(b"late"),
+      )
+      .await
+      .expect("send_binary_compressed must reject promptly while closing"),
+    ] {
+      assert!(
+        matches!(result, Err(Error::Encode(EncodeError::Closing))),
+        "expected EncodeError::Closing, got {result:?}"
+      );
+    }
+    assert!(
+      probe
+        .borrow()
+        .pending_write
+        .as_ref()
+        .is_some_and(|w| w.carries_close)
+    );
+    assert!(probe.borrow().close_owed.is_some());
+
+    // Wait past the original close deadline, then pull only the pre-deadline
+    // 2 bytes so the pipe is writable again before checking post-expiry behavior.
+    compio::time::sleep(Duration::from_millis(90)).await;
+    let compio_buf::BufResult(res, pre_buf) = sr.read(Vec::with_capacity(64)).await;
+    let pre_len = res.unwrap();
+    assert_eq!(
+      pre_len, 2,
+      "expected 2 pre-deadline bytes on the wire, got {pre_len}: {pre_buf:02x?}"
+    );
+
+    // Even after writability returns post-expiry, a send still rejects `Closing`
+    // instead of flushing the expired Close batch and staging a clean close.
+    let late = compio::time::timeout(Duration::from_secs(1), client.send_text("after-expiry"))
+      .await
+      .expect("post-expiry send_text must reject promptly");
+    assert!(matches!(late, Err(Error::Encode(EncodeError::Closing))));
+
+    // Settling continues through `next()` at the elapsed deadline, not cleanly.
+    let outcome = compio::time::timeout(Duration::from_secs(2), client.next())
+      .await
+      .expect("next() settles promptly after the elapsed close deadline");
+    assert!(
+      matches!(&outcome, Some(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::TimedOut),
+      "expected TimedOut from next(), got {outcome:?}"
+    );
+    assert!(
+      client.closed().is_none(),
+      "an expired peer-Close echo must not publish a clean close outcome"
+    );
+    drop(client);
+    drop(sw);
+    let mut extra = Vec::new();
+    loop {
+      let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
+      match res {
+        Ok(0) | Err(_) => break,
+        Ok(n) => extra.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+      }
+    }
+    assert!(
+      extra.is_empty(),
+      "only the pre-deadline 2 bytes may reach the peer; got extra {extra:02x?}"
+    );
+  }
+
+  // Case 2 (`carries_close: false` ahead of an owed Close): a cancelled earlier
+  // open send leaves `pending_write`, while peer Close arrives in `inbound`
+  // leftover so Phase 1 decodes it and arms `close_owed` before Phase 3 stalls
+  // flushing the earlier batch under `close_owed`'s budget.
+  {
+    let (c, s) = duplex_with_capacities(2, 0);
+    let (mut sr, _sw) = s.split();
+    let mut client = WebSocket::client(
+      c.into_duplex(),
+      &Negotiated::none(),
+      &crate::options::ClientOptions::default().with_close_timeout(BUDGET),
+      vec![0x88_u8, 0x02, 0x03, 0xE8],
+    );
+    let probe = client.inner.clone();
+
+    {
+      let mut fut = std::pin::pin!(client.send_text("queued-before-close"));
+      futures_util::future::poll_fn(|cx| {
+        assert!(matches!(fut.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+      })
+      .await;
+    }
+    assert!(
+      probe
+        .borrow()
+        .pending_write
+        .as_ref()
+        .is_some_and(|w| !w.carries_close)
+    );
+
+    {
+      let fut = std::pin::pin!(client.next());
+      poll_until_stalled_close(fut, &probe).await;
+    }
+    assert!(probe.borrow().close_owed.is_some());
+    assert!(
+      probe
+        .borrow()
+        .pending_write
+        .as_ref()
+        .is_some_and(|w| !w.carries_close)
+    );
+
+    let late = compio::time::timeout(Duration::from_secs(1), client.send_text("late"))
+      .await
+      .expect("send_text must reject promptly while close_owed is armed");
+    assert!(matches!(late, Err(Error::Encode(EncodeError::Closing))));
+
+    compio::time::sleep(Duration::from_millis(90)).await;
+    let compio_buf::BufResult(res, pre_buf) = sr.read(Vec::with_capacity(64)).await;
+    let pre_len = res.unwrap();
+    assert_eq!(
+      pre_len, 2,
+      "expected 2 pre-deadline bytes on the wire, got {pre_len}: {pre_buf:02x?}"
+    );
+
+    let late_after =
+      compio::time::timeout(Duration::from_secs(1), client.send_text("after-expiry"))
+        .await
+        .expect("post-expiry send_text must reject promptly");
+    assert!(matches!(
+      late_after,
+      Err(Error::Encode(EncodeError::Closing))
+    ));
+
+    let outcome = compio::time::timeout(Duration::from_secs(2), client.next())
+      .await
+      .expect("next() settles at the close deadline");
+    assert!(
+      matches!(&outcome, Some(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::TimedOut),
+      "expected TimedOut from next(), got {outcome:?}"
+    );
+    assert!(client.closed().is_none());
+    drop(client);
+    let mut extra = Vec::new();
+    loop {
+      let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
+      match res {
+        Ok(0) | Err(_) => break,
+        Ok(n) => extra.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+      }
+    }
+    assert!(
+      extra.is_empty(),
+      "nothing extra written after expiry: {extra:02x?}"
+    );
+  }
+}
+
+async fn poll_until_stalled_close<Ro: role::Role, S>(
+  mut fut: std::pin::Pin<
+    &mut (impl std::future::Future<Output = Option<Result<Message, Error>>> + ?Sized),
+  >,
+  probe: &Rc<RefCell<Inner<Ro, S>>>,
+) {
+  use std::{task::Poll, time::Duration};
+
+  let mut stalled = false;
+  for _ in 0..64 {
+    let mut pending = false;
+    futures_util::future::poll_fn(|cx| {
+      pending = matches!(std::future::Future::poll(fut.as_mut(), cx), Poll::Pending);
+      Poll::Ready(())
+    })
+    .await;
+    assert!(pending, "next() must stay Pending on stalled batch");
+    if probe.borrow().close_owed.is_some() && probe.borrow().outbound.is_empty() {
+      stalled = true;
+      break;
+    }
+    compio::time::sleep(Duration::from_millis(1)).await;
+  }
+  assert!(stalled, "next() must reach stalled close-owed state");
+}
+
+#[compio::test]
+async fn split_send_gate_matches_protocol_state_regardless_of_close_batch_location() {
+  use compio_io::{AsyncRead as _, AsyncWrite as _, util::Splittable as _};
+  use futures_util::future::{Either, select};
+  use std::{future::Future as _, task::Poll, time::Duration};
+  use websocket_proto::{connection::EncodeError, frame::CloseCode};
+
+  #[derive(Clone, Copy)]
+  enum Op {
+    Ping,
+    SendText,
+  }
+  #[derive(Clone, Copy)]
+  enum CloseBatch {
+    InFlight,
+    Restored,
+  }
+
+  type PingFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + 'a>>;
+  type NextFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<Message, Error>>> + 'a>>;
+
+  async fn drain_ping_and_close(
+    mut sr: crate::duplex::PipeReader,
+    mut sw: crate::duplex::PipeWriter,
+    ping_fut: PingFuture<'_>,
+    next_fut: NextFuture<'_>,
+  ) -> compio_runtime::JoinHandle<Vec<u8>> {
+    let drainer = compio_runtime::spawn(async move {
+      let mut wire = Vec::new();
+      loop {
+        let compio_buf::BufResult(res, buf) = sr.read(Vec::with_capacity(64)).await;
+        match res {
+          Ok(0) | Err(_) => break,
+          Ok(n) => wire.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+        }
+      }
+      wire
+    });
+
+    let (ping_res, next_driver) =
+      match compio::time::timeout(Duration::from_secs(2), select(ping_fut, next_fut))
+        .await
+        .expect("draining pipe must settle enqueued ping")
+      {
+        Either::Left(pair) => pair,
+        Either::Right((item, _)) => {
+          panic!("ReadHalf::next() terminated before peer Close: {item:?}");
+        }
+      };
+    assert!(ping_res.is_ok(), "ping must succeed, got {ping_res:?}");
+
+    let compio_buf::BufResult(res, _) = sw.write(vec![0x88_u8, 0x02, 0x03, 0xE8]).await;
+    res.unwrap();
+    let ended = compio::time::timeout(Duration::from_secs(2), next_driver)
+      .await
+      .expect("ReadHalf::next() finishes close handshake");
+    assert!(ended.is_none());
+    drainer
+  }
+
+  for op in [Op::Ping, Op::SendText] {
+    for loc in [CloseBatch::InFlight, CloseBatch::Restored] {
+      let drainer: Option<compio_runtime::JoinHandle<Vec<u8>>> = {
+        let (c, s) = duplex_with_capacities(2, 0);
+        let (sr, sw) = s.split();
+        let ws = WebSocket::client(
+          c.into_duplex(),
+          &Negotiated::none(),
+          &crate::options::ClientOptions::default(),
+          Vec::new(),
+        );
+        let (mut rh, mut wh) = ws.split();
+        let probe = wh.inner.clone();
+
+        {
+          let mut close_fut = std::pin::pin!(wh.close(CloseCode::Normal, "bye"));
+          futures_util::future::poll_fn(|cx| {
+            assert!(matches!(close_fut.as_mut().poll(cx), Poll::Pending));
+            Poll::Ready(())
+          })
+          .await;
+        }
+
+        match loc {
+          CloseBatch::InFlight => {
+            let mut next_fut = Box::pin(rh.next()) as NextFuture<'_>;
+            poll_until_stalled_close(next_fut.as_mut(), &probe).await;
+            assert!(probe.borrow().pending_write.is_none());
+            assert!(probe.borrow().conn.close_sent());
+
+            match op {
+              Op::SendText => {
+                let err = compio::time::timeout(Duration::from_secs(1), wh.send_text("late"))
+                  .await
+                  .expect("send_text must reject without blocking")
+                  .unwrap_err();
+                assert!(
+                  matches!(err, Error::Encode(EncodeError::Closing)),
+                  "expected Closing for send_text, got {err:?}"
+                );
+                assert_eq!(wh.queued_frames(), 0);
+                None
+              }
+              Op::Ping => {
+                let mut ping_fut = Box::pin(wh.ping(b"hb")) as PingFuture<'_>;
+                futures_util::future::poll_fn(|cx| {
+                  assert!(
+                    matches!(ping_fut.as_mut().poll(cx), Poll::Pending),
+                    "ping during local close must enqueue and await flush, not fail Closing"
+                  );
+                  Poll::Ready(())
+                })
+                .await;
+                assert_eq!(probe.borrow().outbound.len(), 1);
+                Some(drain_ping_and_close(sr, sw, ping_fut, next_fut).await)
+              }
+            }
+          }
+          CloseBatch::Restored => {
+            {
+              let stalled_fut = std::pin::pin!(rh.next());
+              poll_until_stalled_close(stalled_fut, &probe).await;
+            }
+            assert!(
+              probe
+                .borrow()
+                .pending_write
+                .as_ref()
+                .is_some_and(|w| w.carries_close)
+            );
+
+            match op {
+              Op::SendText => {
+                let err = compio::time::timeout(Duration::from_secs(1), wh.send_text("late"))
+                  .await
+                  .expect("send_text must reject without blocking")
+                  .unwrap_err();
+                assert!(
+                  matches!(err, Error::Encode(EncodeError::Closing)),
+                  "expected Closing for send_text, got {err:?}"
+                );
+                assert_eq!(wh.queued_frames(), 0);
+                None
+              }
+              Op::Ping => {
+                let mut ping_fut = Box::pin(wh.ping(b"hb")) as PingFuture<'_>;
+                futures_util::future::poll_fn(|cx| {
+                  assert!(
+                    matches!(ping_fut.as_mut().poll(cx), Poll::Pending),
+                    "ping during local close must enqueue and await flush, not fail Closing"
+                  );
+                  Poll::Ready(())
+                })
+                .await;
+                assert_eq!(probe.borrow().outbound.len(), 1);
+                let next_fut = Box::pin(rh.next()) as NextFuture<'_>;
+                Some(drain_ping_and_close(sr, sw, ping_fut, next_fut).await)
+              }
+            }
+          }
+        }
+      };
+
+      if let Some(drainer) = drainer {
+        let wire = drainer.await.unwrap();
+        // Masked Close (`bye`, 5B payload => 11B) followed by masked Ping (`hb`, 2B => 8B).
+        assert_eq!(
+          wire.len(),
+          19,
+          "expected Close + Ping on wire, got {wire:02x?}"
+        );
+        assert_eq!(wire[0], 0x88);
+        assert_eq!(wire[11], 0x89);
+      }
+    }
+  }
+}
+
+#[cfg(feature = "deflate")]
+#[test]
+fn encode_with_oversized_hint_preflights_before_allocating() {
+  use websocket_proto::connection::EncodeError;
+
+  let (c, _s) = duplex();
+  let ws = WebSocket::client(
+    c.into_duplex(),
+    &Negotiated::none(),
+    &crate::options::ClientOptions::default(),
+    Vec::new(),
+  );
+  let err = encode_with(&ws.inner, (isize::MAX as usize) + 1, |conn, out| {
+    conn.encode_text_compressed("hello", out)
+  })
+  .unwrap_err();
+  assert!(
+    matches!(err, Error::Encode(EncodeError::CompressionUnavailable)),
+    "expected CompressionUnavailable before allocation, got {err:?}"
+  );
+}
+
+#[compio::test]
+async fn encode_with_oom_returns_out_of_memory_error_without_panic() {
+  use websocket_proto::{BufferTooSmallDetail, connection::EncodeError};
+
+  let (mut client, mut server) = pair();
+  let server_task = compio_runtime::spawn(async move {
+    let msg = server.next().await.unwrap().unwrap();
+    assert_eq!(msg, Message::Text("after-oom".into()));
+    let closed = server.next().await;
+    assert!(closed.is_none());
+  });
+  let needed = (isize::MAX as usize) + 1;
+  for hint in [0, needed] {
+    let err = encode_with(&client.inner, hint, |_, out| {
+      Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        needed,
+        out.len(),
+      )))
+    })
+    .unwrap_err();
+    assert!(
+      matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory),
+      "expected OutOfMemory for hint={hint}, got {err:?}"
+    );
+  }
+  client.send_text("after-oom").await.unwrap();
+  let closed = client.close(CloseCode::Normal, "").await.unwrap();
+  assert!(closed.clean());
+  server_task.await.unwrap();
+}
+
+#[cfg(feature = "deflate")]
+#[compio::test]
+async fn encode_with_oom_leaves_context_takeover_clean_for_next_send() {
+  use websocket_proto::{
+    BufferTooSmallDetail, connection::EncodeError, negotiation::DeflateParams,
+  };
+
+  let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+  let (c, s) = duplex();
+  let ws = WebSocket::client(
+    c.into_duplex(),
+    &negotiated,
+    &crate::options::ClientOptions::default(),
+    Vec::new(),
+  );
+
+  let first = "first context message ".repeat(16);
+  let frame1 = encode_with(&ws.inner, first.len().saturating_mul(2), |conn, out| {
+    conn.encode_text_compressed(&first, out)
+  })
+  .unwrap();
+
+  let needed = (isize::MAX as usize) + 1;
+  let err = encode_with(&ws.inner, 0, |_, out| {
+    Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+      needed,
+      out.len(),
+    )))
+  })
+  .unwrap_err();
+  assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory));
+
+  let second = "first context message second ".repeat(16);
+  let frame2 = encode_with(&ws.inner, second.len().saturating_mul(2), |conn, out| {
+    conn.encode_text_compressed(&second, out)
+  })
+  .unwrap();
+
+  let mut wire = frame1;
+  wire.extend_from_slice(&frame2);
+  let mut server = WebSocket::server(
+    s.into_duplex(),
+    &negotiated,
+    &crate::options::AcceptOptions::default(),
+    wire,
+  );
+  assert!(matches!(
+    server.next().await,
+    Some(Ok(Message::Text(ref t))) if *t == first
+  ));
+  assert!(matches!(
+    server.next().await,
+    Some(Ok(Message::Text(ref t))) if *t == second
+  ));
 }

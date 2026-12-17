@@ -2,7 +2,10 @@
 //! [`accept`](crate::accept).
 //!
 //! Parity contract: the library imposes no autonomous liveness, write, or close
-//! deadlines — the caller bounds those with `timeout(..)`, a ping loop, or OS TCP
+//! deadlines — the caller bounds those with `timeout(..)`, a ping loop reading
+//! [`WebSocket::last_received`](crate::WebSocket::last_received) and
+//! [`WebSocket::last_pong`](crate::WebSocket::last_pong) (also exposed on
+//! [`ReadHalf`](crate::ReadHalf) and [`WriteHalf`](crate::WriteHalf)), or OS TCP
 //! keepalive. So these options carry only negotiation + sizing knobs, plus the
 //! `TCP_NODELAY` choice for the socket [`connect`](crate::connect) dials.
 
@@ -78,7 +81,9 @@ impl ClientOptions {
   }
 
   /// Appends one extra request header (auth, origin, cookies). Names and
-  /// values are validated by the handshake builder at connect time.
+  /// values are validated by the handshake builder at connect time, and the
+  /// complete encoded request head is bounded by
+  /// [`MAX_HEAD_BYTES`](crate::proto::h1_proto::MAX_HEAD_BYTES) (16 KiB).
   #[must_use]
   pub fn with_extra_header(mut self, name: impl Into<SmolStr>, value: impl Into<SmolStr>) -> Self {
     self.extra_headers.push((name.into(), value.into()));

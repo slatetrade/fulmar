@@ -216,6 +216,10 @@ pub(crate) struct Inner<Ro, S> {
   poisoned: Option<std::io::ErrorKind>,
   read_half_alive: bool,
   is_split: bool,
+  /// When inbound bytes were last fed to `conn` (seeded at construction).
+  last_received: Instant,
+  /// When an `Event::Pong` was last decoded from `conn`.
+  last_pong: Option<Instant>,
   #[cfg(test)]
   pings_seen: usize,
   /// How many reads the flush phase has taken behind a blocked post-Close
@@ -292,6 +296,11 @@ fn commit_read<Ro, S>(io: &mut PumpIo<'_, Ro, S>, start: usize, n: usize) {
 /// pings, the close handshake, and (after [`split`](Self::split)) queued
 /// writes all progress inside it.
 ///
+/// The driver imposes no autonomous pong deadline (keepalive Pings are not
+/// checked for an answer); callers monitor peer liveness through
+/// [`last_received`](Self::last_received) and [`last_pong`](Self::last_pong),
+/// also exposed on [`ReadHalf`] and [`WriteHalf`].
+///
 /// `next()` and the senders are cancellation-safe: dropping them mid-await
 /// neither loses inbound bytes nor corrupts the outbound stream — the next
 /// call resumes the interrupted work.
@@ -319,7 +328,12 @@ fn build_config(
     config = config.with_close_timeout(t);
   }
   let cap = max_message_size.unwrap_or(64 << 20);
-  config = config.with_max_message_size(cap as u64);
+  // Set the per-frame cap to the message cap too: proto defaults `max_frame_payload`
+  // to 16 MiB, which would otherwise reject an UNFRAGMENTED message between 16 MiB and
+  // the configured message size (common — many peers send one frame per message).
+  config = config
+    .with_max_message_size(cap as u64)
+    .with_max_frame_payload(cap as u64);
   let budget = config.close_timeout();
   (config, cap, budget)
 }
@@ -337,13 +351,14 @@ impl<S: Duplex> WebSocket<ClientRole, S> {
       options.close_timeout,
       options.max_message_size,
     );
+    let now = Instant::now();
     let conn = Connection::new(
       negotiated,
       config,
       role::Client::new(rand::rngs::StdRng::from_rng(&mut rand::rng())),
-      Instant::now(),
+      now,
     );
-    Self::with_conn(stream, conn, cap, budget, leftover)
+    Self::with_conn(stream, conn, cap, budget, leftover, now)
   }
 }
 
@@ -359,8 +374,9 @@ impl<S: Duplex> WebSocket<ServerRole, S> {
       options.close_timeout,
       options.max_message_size,
     );
-    let conn = Connection::new(negotiated, config, role::Server::new(), Instant::now());
-    Self::with_conn(stream, conn, cap, budget, leftover)
+    let now = Instant::now();
+    let conn = Connection::new(negotiated, config, role::Server::new(), now);
+    Self::with_conn(stream, conn, cap, budget, leftover, now)
   }
 }
 
@@ -371,6 +387,7 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
     cap: usize,
     close_budget: core::time::Duration,
     leftover: Vec<u8>,
+    now: Instant,
   ) -> Self {
     Self {
       inner: Rc::new(RefCell::new(Inner {
@@ -392,6 +409,8 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
         poisoned: None,
         read_half_alive: true,
         is_split: false,
+        last_received: now,
+        last_pong: None,
         #[cfg(test)]
         pings_seen: 0,
         #[cfg(test)]
@@ -413,16 +432,75 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
 
   /// The next data message, or `None` once the connection has closed
   /// (inspect [`closed`](Self::closed) for the outcome).
+  ///
+  /// On a peer protocol violation, any messages completed before the failure
+  /// are handed out first; once the protocol's failure Close reaches the wire,
+  /// `next()` returns `None` and [`closed`](Self::closed) reports the failure
+  /// code with [`Closed::clean`] set to `false`. If that Close cannot be
+  /// flushed (a transport write error, or the close budget expiring before it
+  /// drains), `next()` returns the transport error and
+  /// [`closed`](Self::closed) stays `None`. A close-handshake deadline also
+  /// yields `!clean()`, and is told apart by [`Closed::code`], which on a
+  /// deadline reports the code this side sent.
   pub async fn next(&mut self) -> Option<Result<Message, Error>> {
     next_message(&self.inner, &self.doorbell).await
   }
 
-  /// How the connection ended, once `next()` has returned `None`.
+  /// How the connection ended, once [`next`](Self::next) has returned `None`.
+  ///
+  /// On a peer protocol violation, once any earlier completed messages have
+  /// been handed out and the failure Close has reached the wire,
+  /// [`next`](Self::next) returns `None` and `closed()` returns `Some` with
+  /// the failure [`CloseCode`] and [`Closed::clean`] set to `false`; if
+  /// flushing that Close fails or exhausts the close budget before draining,
+  /// [`next`](Self::next) returns the transport error instead and `closed()`
+  /// stays `None`. An expired close-handshake deadline also reports
+  /// `!clean()`, and is told from a peer protocol failure by [`Closed::code`],
+  /// which on a deadline carries the code this side sent.
   pub fn closed(&self) -> Option<Closed> {
     self.inner.borrow().closed
   }
 
+  /// When inbound bytes from the peer were last fed to the protocol, whether
+  /// or not a frame completed (initialized to the connection's construction
+  /// [`Instant`]).
+  ///
+  /// - Stamped when bytes are **fed** to the protocol, not when they arrive on
+  ///   the socket: the two differ for leftover bytes read during the opening
+  ///   handshake and for bytes buffered across a cancelled
+  ///   [`next`](Self::next).
+  /// - Advances **only while the read side is polled** ([`next`](Self::next),
+  ///   or [`ReadHalf::next`] after [`split`](Self::split)); a reader that stops
+  ///   polling looks like a silent peer.
+  /// - **Freezes** once the connection closes (or once [`ReadHalf`] is
+  ///   dropped).
+  pub fn last_received(&self) -> Instant {
+    self.inner.borrow().last_received
+  }
+
+  /// When a Pong frame was last decoded, or `None` before the first Pong.
+  ///
+  /// Any Pong counts, solicited or not — RFC 6455 §5.5.3:
+  /// "A Pong frame MAY be sent unsolicited. This serves as a unidirectional
+  /// heartbeat."
+  ///
+  /// - Stamped with the feed pass's [`Instant`] when the bytes carrying the
+  ///   Pong are **fed** to the protocol, not when they arrive on the socket
+  ///   (they differ for handshake leftover bytes and for bytes kept across a
+  ///   cancelled [`next`](Self::next)).
+  /// - Advances **only while the read side is polled**; a reader that stops
+  ///   polling looks like a silent peer.
+  /// - **Freezes** once the connection closes (or once [`ReadHalf`] is
+  ///   dropped).
+  pub fn last_pong(&self) -> Option<Instant> {
+    self.inner.borrow().last_pong
+  }
+
   /// Sends a whole data message.
+  ///
+  /// Any earlier pending write is flushed before this message is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   pub async fn send(&mut self, message: Message) -> Result<(), Error> {
     match &message {
       Message::Text(text) => self.send_text(text.as_ref()).await,
@@ -431,30 +509,54 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   }
 
   /// Sends a whole text message.
+  ///
+  /// Any earlier pending write is flushed before this frame is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   pub async fn send_text(&mut self, text: &str) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, text.len(), |conn, out| {
-      conn.encode_text(text, out)
-    })?;
-    send_frame(&self.inner, &self.doorbell, frame).await
+    send_frame(&self.inner, &self.doorbell, || {
+      encode_with(&self.inner, text.len(), |conn, out| {
+        conn.encode_text(text, out)
+      })
+    })
+    .await
   }
 
   /// Sends a whole binary message.
+  ///
+  /// Any earlier pending write is flushed before this frame is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, data.len(), |conn, out| {
-      conn.encode_binary(data, out)
-    })?;
-    send_frame(&self.inner, &self.doorbell, frame).await
+    send_frame(&self.inner, &self.doorbell, || {
+      encode_with(&self.inner, data.len(), |conn, out| {
+        conn.encode_binary(data, out)
+      })
+    })
+    .await
   }
 
-  /// Sends a Ping (the peer's Pong is consumed internally).
+  /// Sends a Ping; the peer's Pong is consumed by [`next`](Self::next) and
+  /// updates [`last_pong`](Self::last_pong) and
+  /// [`last_received`](Self::last_received).
+  ///
+  /// Any earlier pending write is flushed before this frame is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   pub async fn ping(&mut self, payload: &[u8]) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, payload.len(), |conn, out| {
-      conn.encode_ping(payload, out)
-    })?;
-    send_frame(&self.inner, &self.doorbell, frame).await
+    send_frame(&self.inner, &self.doorbell, || {
+      encode_with(&self.inner, payload.len(), |conn, out| {
+        conn.encode_ping(payload, out)
+      })
+    })
+    .await
   }
 
   /// Sends a whole text message compressed with permessage-deflate.
+  ///
+  /// Any earlier pending write is flushed before this frame is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   ///
   /// Fails with [`EncodeError::CompressionUnavailable`] when deflate was not
   /// negotiated (RFC-legal fallback: send plain). It is also returned if the
@@ -467,20 +569,28 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub async fn send_text_compressed(&mut self, text: &str) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, text.len() * 2, |conn, out| {
-      conn.encode_text_compressed(text, out)
-    })?;
-    send_frame(&self.inner, &self.doorbell, frame).await
+    send_frame(&self.inner, &self.doorbell, || {
+      encode_with(&self.inner, text.len().saturating_mul(2), |conn, out| {
+        conn.encode_text_compressed(text, out)
+      })
+    })
+    .await
   }
 
   /// Sends a whole binary message compressed with permessage-deflate.
+  ///
+  /// Any earlier pending write is flushed before this frame is encoded, and
+  /// once a frame is encoded it is written before any later frame, even if the
+  /// call that encoded it was cancelled.
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub async fn send_binary_compressed(&mut self, data: &[u8]) -> Result<(), Error> {
-    let frame = encode_with(&self.inner, data.len() * 2, |conn, out| {
-      conn.encode_binary_compressed(data, out)
-    })?;
-    send_frame(&self.inner, &self.doorbell, frame).await
+    send_frame(&self.inner, &self.doorbell, || {
+      encode_with(&self.inner, data.len().saturating_mul(2), |conn, out| {
+        conn.encode_binary_compressed(data, out)
+      })
+    })
+    .await
   }
 
   /// Starts the close handshake, drives it to completion (peer echo or the
@@ -559,14 +669,15 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
 }
 
 /// Encodes one frame under a short borrow into an owned buffer.
-fn encode_with<Ro: role::Role, S>(
+pub(super) fn encode_with<Ro: role::Role, S>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
   payload_hint: usize,
-  encode: impl FnOnce(
+  encode: impl Fn(
     &mut Connection<Instant, Ro>,
     &mut [u8],
   ) -> Result<usize, websocket_proto::connection::EncodeError>,
 ) -> Result<Vec<u8>, Error> {
+  use websocket_proto::connection::EncodeError;
   let mut inner = inner.borrow_mut();
   if let Some(kind) = inner.poisoned {
     return Err(Error::Io(kind.into()));
@@ -574,9 +685,38 @@ fn encode_with<Ro: role::Role, S>(
   if inner.closed.is_some() {
     return Err(Error::Closed);
   }
-  let mut buf = vec![0u8; payload_hint + websocket_proto::constants::MAX_FRAME_HEADER + 64];
-  let n = encode(&mut inner.conn, &mut buf)?;
+  // The hint is a guess; the compressed worst case for a tiny payload (0..=4 B)
+  // exceeds `2 * len + MAX_FRAME_HEADER + 64`. The protocol preflights the
+  // buffer before mutating its compressor, so probing `&mut []` when
+  // `payload_hint + extra` overflows or exceeds `isize::MAX` returns the encoder's
+  // own error or `BufferTooSmall(needed)` without mutating state, and any
+  // `needed > isize::MAX` returns `OutOfMemory` before any allocation.
+  let extra = websocket_proto::constants::MAX_FRAME_HEADER + 64;
+  let initial = payload_hint
+    .checked_add(extra)
+    .filter(|&n| n <= isize::MAX as usize)
+    .unwrap_or(0);
+  let mut buf = vec![0u8; initial];
+  let n = loop {
+    match encode(&mut inner.conn, &mut buf) {
+      Ok(n) => break n,
+      Err(EncodeError::BufferTooSmall(detail)) if detail.needed() > buf.len() => {
+        let needed = detail.needed();
+        if needed > isize::MAX as usize {
+          return Err(Error::Io(std::io::ErrorKind::OutOfMemory.into()));
+        }
+        buf.resize(needed, 0);
+      }
+      Err(e) => return Err(e.into()),
+    }
+  };
   buf.truncate(n);
+  // `buf.capacity() >= buf.len() == n`, so the subtraction cannot overflow;
+  // release the `2 * len` headroom left behind by compressible payloads while
+  // leaving plain sends (whose spare capacity is at most `extra`) untouched.
+  if buf.capacity().saturating_sub(n) > extra {
+    buf.shrink_to_fit();
+  }
   Ok(buf)
 }
 
@@ -952,21 +1092,47 @@ async fn drive_pending_write<Ro, S: Duplex>(
   })
 }
 
-/// Direct write of one encoded frame. Only reachable unsplit — `split()`
-/// consumes the `WebSocket`, and the halves enqueue through the doorbell
-/// instead. Settles any write a cancelled earlier call left behind first.
+/// Direct write of one frame. Only reachable unsplit — `split()` consumes the
+/// `WebSocket`, and the halves enqueue through the doorbell instead.
+///
+/// Any write a cancelled earlier call left behind is driven to completion
+/// before `encode` runs, and the encoded frame is installed straight into
+/// `io.write` in the same synchronous step before the next `.await`, so
+/// `PumpIo`'s `Drop` returns it to `Inner` if this call is cancelled.
 async fn send_frame<Ro: role::Role, S: Duplex>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
   doorbell: &Rc<Doorbell>,
-  frame: Vec<u8>,
+  encode: impl FnOnce() -> Result<Vec<u8>, Error>,
 ) -> Result<(), Error> {
   debug_assert!(!inner.borrow().is_split);
-  let mut mine = Some(frame);
+  let mut encode = Some(encode);
   loop {
+    if encode.is_some() {
+      let guard = inner.borrow();
+      if let Some(kind) = guard.poisoned {
+        return Err(Error::Io(kind.into()));
+      }
+      if guard.closed.is_some() {
+        return Err(Error::Closed);
+      }
+      if guard
+        .pending_write
+        .as_ref()
+        .is_some_and(|w| w.carries_close)
+        || guard.conn.is_terminal()
+        || guard.conn.close_sent()
+        || guard.staged_close.is_some()
+        || guard.close_owed.is_some()
+        || guard.close_flushed_at.is_some()
+      {
+        return Err(websocket_proto::connection::EncodeError::Closing.into());
+      }
+    }
     let mut io = PumpIo::take(inner);
     if io.write.is_none() {
-      match mine.take() {
-        Some(bytes) => {
+      match encode.take() {
+        Some(f) => {
+          let bytes = f()?;
           io.write = Some(PendingWrite {
             bytes,
             cursor: 0,
@@ -1205,6 +1371,7 @@ pub(crate) async fn next_message<Ro: role::Role, S: Duplex>(
           // Which call to make is decided per feed, from the flag taken above,
           // so no mode survives a feed that never happens.
           let now = Instant::now();
+          inner_mut.last_received = now;
           let fed = if observing {
             inner_mut.conn.observe(now, &mut input)
           } else {
@@ -1217,9 +1384,12 @@ pub(crate) async fn next_message<Ro: role::Role, S: Duplex>(
                 if matches!(event, Event::Ping(_)) {
                   inner_mut.pings_seen += 1;
                 }
-                #[cfg(test)]
                 if matches!(event, Event::Pong(_)) {
-                  inner_mut.pongs_seen += 1;
+                  inner_mut.last_pong = Some(now);
+                  #[cfg(test)]
+                  {
+                    inner_mut.pongs_seen += 1;
+                  }
                 }
                 if let Event::Closed(closed) = &event {
                   debug!(code = ?closed.code(), clean = closed.clean(), "connection closed");

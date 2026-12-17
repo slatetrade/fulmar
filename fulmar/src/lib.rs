@@ -170,11 +170,15 @@ mod tests {
   #[test]
   fn reexports_reactor() {
     let _opts = crate::reactor::ClientOptions::new();
+    let _: Option<crate::reactor::OwnedHead> = None;
+    let _: Option<crate::reactor::HeadView<'_>> = None;
   }
 
   #[cfg(feature = "compio")]
   #[test]
   fn reexports_compio() {
     let _opts = crate::compio::ClientOptions::new();
+    let _: Option<crate::compio::OwnedHead> = None;
+    let _: Option<crate::compio::HeadView<'_>> = None;
   }
 }

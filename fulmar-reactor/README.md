@@ -78,10 +78,11 @@ composing with the `StreamExt` / `SinkExt` combinators.
 A send is cancellation-safe — a dropped send never leaves a partial frame on the
 wire and still backpressures the next one. **Liveness, write deadlines, and the
 close handshake are the caller's** (tungstenite / soketto parity): bound them
-with `timeout(next())`, `timeout(send())`, `timeout(close())`, a ping loop, or OS
-TCP keepalive. A single ordered write buffer keeps the Close behind queued data,
-so a close never overtakes it; to guarantee a send is delivered, await it (or
-flush) before closing.
+with `timeout(next())`, `timeout(send())`, `timeout(close())`, a ping loop
+reading `last_received()` and `last_pong()` (exposed on `WebSocket`, `ReadHalf`,
+and `WriteHalf`), or OS TCP keepalive. A single ordered write buffer keeps the
+Close behind queued data, so a close never overtakes it; to guarantee a send is
+delivered, await it (or flush) before closing.
 
 ## Features
 
