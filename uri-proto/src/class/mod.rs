@@ -30,10 +30,10 @@ pub(crate) const QUERY: u16 = PATH | QMARK;
 
 const fn class_of_byte(b: u8) -> u16 {
   let mut bits = 0;
-  if matches!(b, b'A'..=b'Z' | b'a'..=b'z') {
+  if b.is_ascii_alphabetic() {
     bits |= ALPHA | SCHEME | UNRESERVED;
   }
-  if matches!(b, b'0'..=b'9') {
+  if b.is_ascii_digit() {
     bits |= DIGIT | HEX | SCHEME | UNRESERVED;
   }
   if matches!(b, b'A'..=b'F' | b'a'..=b'f') {

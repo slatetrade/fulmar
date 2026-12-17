@@ -2,7 +2,7 @@
 //! the RFC 3986 Appendix B oracle, and the F1/F2 byte-sweep and IPv6 corpora.
 
 use std::collections::BTreeSet;
-use uri_proto::{Authority, Host, Uri, UriRef, validate};
+use uri_proto::{Host, Uri, validate};
 
 /// Copied verbatim from `http-semantics/src/grammar/mod.rs:134-341` at `aa59cbb`,
 /// with two `pub(super)` forwarders at the end for `is_valid_ipv6` and
@@ -805,17 +805,17 @@ fn validator_byte_sweep_f1_f2() {
   let mut buf = String::new();
   let mut total = 0usize;
 
-  let mut expand_one = |tpl: &str, c: char| {
+  fn expand_one(buf: &mut String, tpl: &str, c: char) {
     buf.clear();
     let (head, tail) = tpl.split_once("{}").expect("template placeholder");
     buf.push_str(head);
     buf.push(c);
     buf.push_str(tail);
-  };
+  }
 
   for &tpl in HP_19 {
     for &c in &one_bytes {
-      expand_one(tpl, c);
+      expand_one(&mut buf, tpl, c);
       let got = validate::host_port(&buf);
       let want = legacy::is_valid_authority(&buf);
       assert_eq!(
@@ -852,7 +852,7 @@ fn validator_byte_sweep_f1_f2() {
 
   for &tpl in OF_11 {
     for &c in &one_bytes {
-      expand_one(tpl, c);
+      expand_one(&mut buf, tpl, c);
       let got = validate::origin_form(&buf);
       let want = legacy::is_valid_path_and_query(&buf);
       assert_eq!(
@@ -866,7 +866,7 @@ fn validator_byte_sweep_f1_f2() {
 
   for &tpl in Q_6 {
     for &c in &one_bytes {
-      expand_one(tpl, c);
+      expand_one(&mut buf, tpl, c);
       let got = validate::query(&buf);
       let want = legacy::is_valid_query(&buf);
       assert_eq!(

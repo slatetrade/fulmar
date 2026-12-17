@@ -133,12 +133,12 @@ fn check_uri_invariants(input: &str, u: Uri<'_>) {
 fn pct_str_strategy(alphabet: &'static [u8], max_len: usize) -> impl Strategy<Value = String> {
   prop::collection::vec(
     prop_oneof![
-      3 => prop::sample::select(alphabet).prop_map(|&b| String::from(char::from(b))),
+      3 => prop::sample::select(alphabet).prop_map(|b| String::from(char::from(b))),
       1 => (
         prop::sample::select(b"0123456789abcdefABCDEF".as_slice()),
         prop::sample::select(b"0123456789abcdefABCDEF".as_slice()),
       )
-        .prop_map(|(&h1, &h2)| format!("%{}{}", char::from(h1), char::from(h2))),
+        .prop_map(|(h1, h2)| format!("%{}{}", char::from(h1), char::from(h2))),
     ],
     0..=max_len,
   )
