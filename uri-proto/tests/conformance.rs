@@ -828,9 +828,10 @@ fn pct_heap_vectors_match_section_6_5() {
 
   use pct::{DecodeUtf8Error, EncodeSet, decode_to_vec, decode_utf8, encode_to_cow};
 
-  let borrowed = encode_to_cow(b"abc", EncodeSet::UNRESERVED);
+  let enc_plain = b"abc";
+  let borrowed = encode_to_cow(enc_plain, EncodeSet::UNRESERVED);
   assert!(matches!(borrowed, Cow::Borrowed("abc")));
-  assert_eq!(borrowed.as_ptr(), b"abc".as_ptr());
+  assert_eq!(borrowed.as_ptr(), enc_plain.as_ptr());
 
   let owned = encode_to_cow(b"a b", EncodeSet::UNRESERVED);
   assert!(matches!(owned, Cow::Owned(ref s) if s == "a%20b"));
@@ -841,9 +842,10 @@ fn pct_heap_vectors_match_section_6_5() {
   let dec_owned = decode_utf8(b"%C3%A9").unwrap();
   assert!(matches!(dec_owned, Cow::Owned(ref s) if s == "é"));
 
-  let dec_borrowed = decode_utf8(b"abc").unwrap();
+  let dec_plain = b"abc";
+  let dec_borrowed = decode_utf8(dec_plain).unwrap();
   assert!(matches!(dec_borrowed, Cow::Borrowed("abc")));
-  assert_eq!(dec_borrowed.as_ptr(), b"abc".as_ptr());
+  assert_eq!(dec_borrowed.as_ptr(), dec_plain.as_ptr());
 
   let bad_pct_utf8 = decode_utf8(b"%FF").unwrap_err();
   assert!(matches!(
@@ -946,160 +948,252 @@ fn endpoint_consumer_and_rejection_vectors_match_section_6_3() {
 
 #[test]
 fn endpoint_ports_host_header_target_and_rfc623_vectors_match_section_6_3() {
-  let rows: &[(&str, u16, &str, &str, &str, Option<&str>, &str)] = &[
-    (
-      "http://example.com",
-      80,
-      "example.com",
-      "example.com",
-      "",
-      Some("/"),
-      "/",
-    ),
-    (
-      "http://example.com/",
-      80,
-      "example.com",
-      "example.com",
-      "/",
-      Some("/"),
-      "/",
-    ),
-    (
-      "http://example.com:/",
-      80,
-      "example.com",
-      "example.com",
-      "/",
-      Some("/"),
-      "/",
-    ),
-    (
-      "http://example.com:80/",
-      80,
-      "example.com:80",
-      "example.com",
-      "/",
-      Some("/"),
-      "/",
-    ),
-    (
-      "http://example.com:",
-      80,
-      "example.com",
-      "example.com",
-      "",
-      Some("/"),
-      "/",
-    ),
-    ("https://h:443/", 443, "h:443", "h", "/", Some("/"), "/"),
-    ("https://h:0443/", 443, "h:0443", "h", "/", Some("/"), "/"),
-    (
-      "https://h:8443",
-      8443,
-      "h:8443",
-      "h:8443",
-      "",
-      Some("/"),
-      "/",
-    ),
-    ("http://[::1]", 80, "[::1]", "[::1]", "", Some("/"), "/"),
-    (
-      "ws://[::1]:9001/p",
-      9001,
-      "[::1]:9001",
-      "[::1]:9001",
-      "/p",
-      Some("/p"),
-      "/p",
-    ),
-    ("ws://h:/", 80, "h", "h", "/", Some("/"), "/"),
-    ("ws://h?q=1", 80, "h", "h", "?q=1", None, "/?q=1"),
-    ("ws://h/p?", 80, "h", "h", "/p?", Some("/p"), "/p"),
-    ("ws://h?", 80, "h", "h", "?", Some("/"), "/"),
-    ("http://h/p?", 80, "h", "h", "/p?", Some("/p?"), "/p?"),
-    ("http://h?", 80, "h", "h", "?", None, "/?"),
-    (
-      "ws://h:65535/",
-      65535,
-      "h:65535",
-      "h:65535",
-      "/",
-      Some("/"),
-      "/",
-    ),
-    (
-      "ws://h:0065535/",
-      65535,
-      "h:0065535",
-      "h:0065535",
-      "/",
-      Some("/"),
-      "/",
-    ),
-    (
-      "WSS://Example.COM/Chat",
-      443,
-      "Example.COM",
-      "Example.COM",
-      "/Chat",
-      Some("/Chat"),
-      "/Chat",
-    ),
-    (
-      "http://example.com:80/~smith/home.html",
-      80,
-      "example.com:80",
-      "example.com",
-      "/~smith/home.html",
-      Some("/~smith/home.html"),
-      "/~smith/home.html",
-    ),
-    (
-      "http://EXAMPLE.com/%7Esmith/home.html",
-      80,
-      "EXAMPLE.com",
-      "EXAMPLE.com",
-      "/%7Esmith/home.html",
-      Some("/%7Esmith/home.html"),
-      "/%7Esmith/home.html",
-    ),
-    (
-      "http://EXAMPLE.com:/%7esmith/home.html",
-      80,
-      "EXAMPLE.com",
-      "EXAMPLE.com",
-      "/%7esmith/home.html",
-      Some("/%7esmith/home.html"),
-      "/%7esmith/home.html",
-    ),
-    (
-      "https://01.2.3.4/",
-      443,
-      "01.2.3.4",
-      "01.2.3.4",
-      "/",
-      Some("/"),
-      "/",
-    ),
+  struct EndpointRow<'a> {
+    input: &'a str,
+    port: u16,
+    keep_host: &'a str,
+    omit_host: &'a str,
+    path_and_query: &'a str,
+    target_str: Option<&'a str>,
+    target_disp: &'a str,
+  }
+
+  let rows: &[EndpointRow<'_>] = &[
+    EndpointRow {
+      input: "http://example.com",
+      port: 80,
+      keep_host: "example.com",
+      omit_host: "example.com",
+      path_and_query: "",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://example.com/",
+      port: 80,
+      keep_host: "example.com",
+      omit_host: "example.com",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://example.com:/",
+      port: 80,
+      keep_host: "example.com",
+      omit_host: "example.com",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://example.com:80/",
+      port: 80,
+      keep_host: "example.com:80",
+      omit_host: "example.com",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://example.com:",
+      port: 80,
+      keep_host: "example.com",
+      omit_host: "example.com",
+      path_and_query: "",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "https://h:443/",
+      port: 443,
+      keep_host: "h:443",
+      omit_host: "h",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "https://h:0443/",
+      port: 443,
+      keep_host: "h:0443",
+      omit_host: "h",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "https://h:8443",
+      port: 8443,
+      keep_host: "h:8443",
+      omit_host: "h:8443",
+      path_and_query: "",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://[::1]",
+      port: 80,
+      keep_host: "[::1]",
+      omit_host: "[::1]",
+      path_and_query: "",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "ws://[::1]:9001/p",
+      port: 9001,
+      keep_host: "[::1]:9001",
+      omit_host: "[::1]:9001",
+      path_and_query: "/p",
+      target_str: Some("/p"),
+      target_disp: "/p",
+    },
+    EndpointRow {
+      input: "ws://h:/",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "ws://h?q=1",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "?q=1",
+      target_str: None,
+      target_disp: "/?q=1",
+    },
+    EndpointRow {
+      input: "ws://h/p?",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "/p?",
+      target_str: Some("/p"),
+      target_disp: "/p",
+    },
+    EndpointRow {
+      input: "ws://h?",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "?",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://h/p?",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "/p?",
+      target_str: Some("/p?"),
+      target_disp: "/p?",
+    },
+    EndpointRow {
+      input: "http://h?",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "?",
+      target_str: None,
+      target_disp: "/?",
+    },
+    EndpointRow {
+      input: "ws://h:65535/",
+      port: 65535,
+      keep_host: "h:65535",
+      omit_host: "h:65535",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "ws://h:0065535/",
+      port: 65535,
+      keep_host: "h:0065535",
+      omit_host: "h:0065535",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "WSS://Example.COM/Chat",
+      port: 443,
+      keep_host: "Example.COM",
+      omit_host: "Example.COM",
+      path_and_query: "/Chat",
+      target_str: Some("/Chat"),
+      target_disp: "/Chat",
+    },
+    EndpointRow {
+      input: "http://example.com:80/~smith/home.html",
+      port: 80,
+      keep_host: "example.com:80",
+      omit_host: "example.com",
+      path_and_query: "/~smith/home.html",
+      target_str: Some("/~smith/home.html"),
+      target_disp: "/~smith/home.html",
+    },
+    EndpointRow {
+      input: "http://EXAMPLE.com/%7Esmith/home.html",
+      port: 80,
+      keep_host: "EXAMPLE.com",
+      omit_host: "EXAMPLE.com",
+      path_and_query: "/%7Esmith/home.html",
+      target_str: Some("/%7Esmith/home.html"),
+      target_disp: "/%7Esmith/home.html",
+    },
+    EndpointRow {
+      input: "http://EXAMPLE.com:/%7esmith/home.html",
+      port: 80,
+      keep_host: "EXAMPLE.com",
+      omit_host: "EXAMPLE.com",
+      path_and_query: "/%7esmith/home.html",
+      target_str: Some("/%7esmith/home.html"),
+      target_disp: "/%7esmith/home.html",
+    },
+    EndpointRow {
+      input: "https://01.2.3.4/",
+      port: 443,
+      keep_host: "01.2.3.4",
+      omit_host: "01.2.3.4",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
   ];
 
-  for &(input, port, hk, ho, pq, target_str, target_disp) in rows {
-    let ep = Endpoint::parse(input).unwrap_or_else(|e| panic!("{input:?}: {e}"));
-    assert_eq!(ep.as_str(), input);
-    assert_eq!(ep.to_string(), input);
-    assert_eq!(ep.port(), port, "{input:?}");
-    assert_eq!(ep.host_header(DefaultPort::Keep), hk, "{input:?}");
-    assert_eq!(ep.host_header(DefaultPort::Omit), ho, "{input:?}");
-    assert_eq!(ep.path_and_query(), pq, "{input:?}");
+  for row in rows {
+    let ep = Endpoint::parse(row.input).unwrap_or_else(|e| panic!("{:?}: {e}", row.input));
+    assert_eq!(ep.as_str(), row.input);
+    assert_eq!(ep.to_string(), row.input);
+    assert_eq!(ep.port(), row.port, "{:?}", row.input);
+    assert_eq!(
+      ep.host_header(DefaultPort::Keep),
+      row.keep_host,
+      "{:?}",
+      row.input
+    );
+    assert_eq!(
+      ep.host_header(DefaultPort::Omit),
+      row.omit_host,
+      "{:?}",
+      row.input
+    );
+    assert_eq!(ep.path_and_query(), row.path_and_query, "{:?}", row.input);
 
     let rt = ep.request_target();
-    assert_eq!(rt.as_str(), target_str, "{input:?}");
-    assert_eq!(rt.to_string(), target_disp, "{input:?}");
-    assert_eq!(rt.rendered_len(), target_disp.len(), "{input:?}");
-    let mut buf = vec![0xAAu8; target_disp.len()];
-    assert_eq!(rt.write_into(&mut buf), Ok(target_disp.len()));
-    assert_eq!(buf.as_slice(), target_disp.as_bytes());
+    assert_eq!(rt.as_str(), row.target_str, "{:?}", row.input);
+    assert_eq!(rt.to_string(), row.target_disp, "{:?}", row.input);
+    assert_eq!(rt.rendered_len(), row.target_disp.len(), "{:?}", row.input);
+    let mut buf = vec![0xAAu8; row.target_disp.len()];
+    assert_eq!(rt.write_into(&mut buf), Ok(row.target_disp.len()));
+    assert_eq!(buf.as_slice(), row.target_disp.as_bytes());
   }
 
   let wss_mixed = Endpoint::parse("WSS://Example.COM/Chat").unwrap();
