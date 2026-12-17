@@ -118,11 +118,16 @@ async fn head_rejection_and_liveness_across_handles_over_tcp() {
     assert_eq!(whalf.last_received(), recv_at);
     assert_eq!(whalf.last_pong(), pong_at);
 
-    whalf.close(CloseCode::Normal, "").await.unwrap();
+    // WriteHalf::close parks on the read pump to flush the marker frame, so it
+    // must run concurrently with ReadHalf::next.
+    let closer = compio_runtime::spawn(async move {
+      whalf.close(CloseCode::Normal, "").await.unwrap();
+    });
     while let Some(res) = rhalf.next().await {
       res.unwrap();
     }
     assert!(rhalf.closed().unwrap().clean());
+    closer.await.unwrap();
     server.await.unwrap();
   })
   .await
@@ -197,27 +202,30 @@ async fn split_write_half_compressed_sends_over_tcp() {
     .unwrap();
     assert!(resp.deflate().is_some());
 
-    let (mut rhalf, mut whalf) = ws.split();
+    let (mut rhalf, whalf) = ws.split();
     let big = "fulmar ".repeat(9_500);
     let expect_big = big.clone();
-    let reader = compio_runtime::spawn(async move {
-      let mut got = Vec::new();
-      while let Some(msg) = rhalf.next().await {
-        got.push(msg.unwrap());
-      }
-      assert!(rhalf.closed().unwrap().clean());
-      got
+    let send_big = big.clone();
+    let sender = compio_runtime::spawn(async move {
+      let mut whalf = whalf;
+      whalf.send_text_compressed("").await.unwrap();
+      whalf.send_text_compressed("a").await.unwrap();
+      whalf.send_text_compressed(&send_big).await.unwrap();
+      whalf.send_binary_compressed(b"").await.unwrap();
+      whalf.send_binary_compressed(b"a").await.unwrap();
+      whalf
+        .send_binary_compressed(send_big.as_bytes())
+        .await
+        .unwrap();
+      whalf
     });
 
-    whalf.send_text_compressed("").await.unwrap();
-    whalf.send_text_compressed("a").await.unwrap();
-    whalf.send_text_compressed(&big).await.unwrap();
-    whalf.send_binary_compressed(b"").await.unwrap();
-    whalf.send_binary_compressed(b"a").await.unwrap();
-    whalf.send_binary_compressed(big.as_bytes()).await.unwrap();
-    whalf.close(CloseCode::Normal, "").await.unwrap();
-
-    let got = reader.await.unwrap();
+    // Wait for all echoes before initiating Close so TCP coalescing cannot
+    // deliver Close into the unsplit server ahead of its data echoes.
+    let mut got = Vec::with_capacity(6);
+    while got.len() < 6 {
+      got.push(rhalf.next().await.unwrap().unwrap());
+    }
     assert_eq!(
       got,
       vec![
@@ -229,6 +237,16 @@ async fn split_write_half_compressed_sends_over_tcp() {
         Message::Binary(expect_big.into_bytes().into()),
       ]
     );
+
+    let mut whalf = sender.await.unwrap();
+    let closer = compio_runtime::spawn(async move {
+      whalf.close(CloseCode::Normal, "").await.unwrap();
+    });
+    while let Some(res) = rhalf.next().await {
+      res.unwrap();
+    }
+    assert!(rhalf.closed().unwrap().clean());
+    closer.await.unwrap();
     server.await.unwrap();
   })
   .await
