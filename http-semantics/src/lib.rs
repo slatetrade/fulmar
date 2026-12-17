@@ -89,5 +89,13 @@ mod tests {
     assert_eq!(parsed.path(), "/p");
     assert_eq!(parsed.query(), Some("q=1"));
     assert_eq!(parsed.fragment(), Some("f"));
+
+    let ep = crate::uri::Endpoint::parse("wss://example.com:8443/ws").expect("valid endpoint");
+    assert_eq!(ep.port(), 8443);
+
+    assert_eq!(
+      crate::uri::pct::encoded_len(b"a b", crate::uri::pct::EncodeSet::UNRESERVED),
+      Some(5)
+    );
   }
 }

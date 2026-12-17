@@ -1,5 +1,15 @@
 # UNRELEASED
 
+## `uri-proto` — HTTP(S)/WS(S) endpoints and prefix-preserving path joining
+
+`uri-proto` now provides dial-ready HTTP(S) and WS(S) endpoint parsing, `Host` header and origin-form request-target extraction, and prefix-preserving path joining across all four portability tiers (`no_std`, `no-atomic`, `alloc`, and `std`).
+
+### Added
+
+- **Endpoint parsing (`Endpoint`, `Scheme`, `DefaultPort`):** validates `http`, `https`, `ws`, and `wss` schemes (case-insensitively), requires a non-empty authority host, rejects userinfo, `IPvFuture` literals, and fragments, resolves ports (RFC 3986 §6.2.3 empty/explicit port forms), and exposes `host_for_dial`, `host_header(DefaultPort::Keep | Omit)`, `path_and_query`, and `request_target`, reporting structured byte offsets via `EndpointError` and `EndpointErrorKind`.
+- **Base-prefix-preserving join (`BaseEndpoint`, `Joined`, `RequestTarget`):** parses fragment-free and query-free base endpoints and joins path-and-query suffixes while preserving the base path prefix, exposing `RequestTarget` and full-URI formatting (`Display`, all-or-nothing `write_into`, and heap-gated `RequestTarget::to_cow`).
+- **Traversal and error guards (`JoinError`, `JoinErrorKind`):** rejects `//` network-path references, fragments, malformed path/query syntax, and dot segments across literal `/`, decoded `%2F` / `%5C` separators, and `;` matrix parameter boundaries, with redacted `Debug` formatting withholding hosts, paths, and queries across `Endpoint`, `BaseEndpoint`, `Joined`, and `RequestTarget`.
+
 ## `uri-proto` — RFC 3986 percent-encoding and decoding (`pct`)
 
 `uri-proto` now exposes `uri_proto::pct` for RFC 3986 §2.1 and §2.4 percent-encoding and decoding

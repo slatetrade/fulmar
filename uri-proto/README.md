@@ -17,22 +17,130 @@
 
 ---
 
-## Status
+## Overview
 
-**Early scaffold.** The crate manifest, portability tiers, and CI gates are in
-place; the RFC 3986 URI and URI-reference parsers, HTTP(S)/WS(S) endpoint
-profile, and percent-encoding/decoding APIs land in subsequent PRs.
+`uri-proto` is a Sans-I/O RFC 3986 URI crate with zero runtime dependencies,
+`#![forbid(unsafe_code)]`, and a crate-wide panic-freedom lint wall. Every parse
+borrows slices of the caller's input without allocation, renderers (`write_into`)
+check capacity up front and leave the destination buffer untouched on
+`BufferTooSmall`, and every `Debug` implementation withholds userinfo, host,
+port, path, and query bytes.
 
-## Feature flags
+**Status:** Pre-release. RFC 3986 URI/URI-reference parsing and validators (R1),
+HTTP(S)/WS(S) endpoints and prefix-preserving path joining (R2), and strict
+percent-encoding/decoding (R3) are implemented and verified by CI; public API
+may still change before 1.0.
 
-| Feature | Default | Enables |
-|---------|:-------:|---------|
-| `std` | ✅ | Standard library support and heap-tier helpers |
-| `alloc` | | Heap-tier helpers without `std` |
-| `no-atomic` | | Heap-tier helpers without `std` or native atomic CAS |
+## Examples
 
-Built with `--no-default-features`, the crate is `no_std`, has zero dependencies,
-and requires no allocator.
+All examples below use the bare `no_std`, no-alloc tier (`--no-default-features`).
+
+### RFC 3986 URIs & request-target validators (R1)
+
+Parse `Uri`, `UriRef`, and `Authority`, inspect typed `Host` variants
+(`RegName`, `Ipv4`, `Ipv6`, `IpvFuture`), or run `validate::{origin_form, query, host_port}`:
+
+```rust
+use uri_proto::{Host, Uri};
+
+# fn run() -> Result<(), uri_proto::UriError> {
+let uri = Uri::parse("https://user@[2001:db8::1]:8443/v1/orders?limit=10#top")?;
+assert_eq!(uri.scheme(), "https");
+
+let auth = uri.authority();
+assert!(auth.is_some());
+if let Some(auth) = auth {
+  assert_eq!(auth.userinfo(), Some("user"));
+  assert!(matches!(auth.host(), Host::Ipv6(_)));
+  assert_eq!(auth.host().as_str(), "2001:db8::1");
+  assert_eq!(auth.port_str(), Some("8443"));
+}
+
+assert_eq!(uri.path(), "/v1/orders");
+assert_eq!(uri.query(), Some("limit=10"));
+assert_eq!(uri.fragment(), Some("top"));
+# Ok(())
+# }
+# fn main() { assert!(run().is_ok()); }
+```
+
+### HTTP(S) / WS(S) endpoints & path joining (R2)
+
+Parse dial-ready `http`, `https`, `ws`, and `wss` targets (`Endpoint`), format
+`Host` headers under `DefaultPort::Keep` or `DefaultPort::Omit`, and join
+relative paths with `BaseEndpoint::join` while keeping the base path prefix and
+rejecting `//` network-path references, fragments, and dot segments:
+
+```rust
+use uri_proto::{BaseEndpoint, DefaultPort};
+
+# fn run() -> Option<()> {
+let base = BaseEndpoint::parse("https://api.example.com:443/v2").ok()?;
+assert_eq!(base.endpoint().port(), 443);
+assert_eq!(base.endpoint().host_header(DefaultPort::Omit), "api.example.com");
+assert_eq!(base.endpoint().host_header(DefaultPort::Keep), "api.example.com:443");
+
+let joined = base.join("orders/123?active=true").ok()?;
+
+let mut uri_buf = [0u8; 64];
+let n = joined.write_into(&mut uri_buf).ok()?;
+assert_eq!(n, joined.rendered_len());
+assert_eq!(&uri_buf[..n], b"https://api.example.com:443/v2/orders/123?active=true");
+
+let target = joined.target();
+let mut target_buf = [0u8; 32];
+let m = target.write_into(&mut target_buf).ok()?;
+assert_eq!(m, target.rendered_len());
+assert_eq!(&target_buf[..m], b"/v2/orders/123?active=true");
+# Some(())
+# }
+# fn main() { assert!(run().is_some()); }
+```
+
+### Percent-encoding & decoding (R3)
+
+Encode bytes against precomputed RFC 3986 sets (`EncodeSet::UNRESERVED`,
+`USERINFO`, `PCHAR`, `PATH`, `QUERY`) and decode or validate `%XX` escapes in
+streaming or fixed-buffer form (`encode_into`, `decode_into`):
+
+```rust
+use uri_proto::pct::{EncodeSet, decode_into, encode_into};
+
+# fn run() -> Option<()> {
+let mut enc = [0u8; 16];
+let enc_len = encode_into(b"hello world!", EncodeSet::UNRESERVED, &mut enc).ok()?;
+assert_eq!(&enc[..enc_len], b"hello%20world%21");
+
+let mut dec = [0u8; 16];
+let dec_len = decode_into(&enc[..enc_len], &mut dec).ok()?;
+assert_eq!(&dec[..dec_len], b"hello world!");
+# Some(())
+# }
+# fn main() { assert!(run().is_some()); }
+```
+
+## Portability tiers & feature flags
+
+| Tier / feature | Default | `#![no_std]` | Allocator | What it enables |
+|----------------|:-------:|:------------:|:---------:|-----------------|
+| Bare (`--no-default-features`) | | yes | none | Zero dependencies; all parsers, validators, `write_into` / `Display`, streaming `pct`, and `core::error::Error` |
+| `alloc` | | yes | `alloc` | Adds `RequestTarget::to_cow`, `pct::encode_to_cow`, `pct::decode_to_vec`, and `pct::decode_utf8` |
+| `no-atomic` | | yes | `alloc` | Enables the same heap convenience helpers without `std` on targets lacking native atomic CAS |
+| `std` | ✅ | no | `std` | Enables `std` and the heap convenience helpers above |
+
+`uri-proto` has zero runtime dependencies on all four tiers.
+
+## Not WHATWG
+
+`uri-proto` implements strict RFC 3986 together with the HTTP/WebSocket
+endpoint profile (RFC 9110, RFC 9112, RFC 6455) rather than the WHATWG URL
+Standard:
+
+- No silent stripping of ASCII whitespace or control bytes (`\t`, `\r`, `\n` are rejected).
+- No backslash-to-slash rewriting; `BaseEndpoint::join` rejects dot segments across `/` and encoded `%2F` / `%5C` / `;` boundaries rather than normalizing them away.
+- No IDNA/punycode host translation, decimal/octal IPv4 shorthand expansion, or `file:` special cases.
+- `Endpoint` rejects userinfo (`user:pass@`) and fragments (`#...`) instead of carrying credentials or silently dropping fragments.
+- No lossy error recovery: malformed syntax fails at the first invalid byte offset with a typed error.
 
 ## License
 
