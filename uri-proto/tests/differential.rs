@@ -802,9 +802,6 @@ fn validator_byte_sweep_f1_f2() {
   let mut one_bytes: Vec<char> = (0u8..=0x7F).map(char::from).collect();
   one_bytes.push('\u{00E9}');
 
-  let mut buf = String::new();
-  let mut total = 0usize;
-
   fn expand_one(buf: &mut String, tpl: &str, c: char) {
     buf.clear();
     let (head, tail) = tpl.split_once("{}").expect("template placeholder");
@@ -812,6 +809,9 @@ fn validator_byte_sweep_f1_f2() {
     buf.push(c);
     buf.push_str(tail);
   }
+
+  let mut buf = String::new();
+  let mut total = 0usize;
 
   for &tpl in HP_19 {
     for &c in &one_bytes {

@@ -1,15 +1,15 @@
 use super::*;
 
 fn is_alpha(b: u8) -> bool {
-  matches!(b, b'A'..=b'Z' | b'a'..=b'z')
+  b.is_ascii_alphabetic()
 }
 
 fn is_digit(b: u8) -> bool {
-  matches!(b, b'0'..=b'9')
+  b.is_ascii_digit()
 }
 
 fn is_hex(b: u8) -> bool {
-  matches!(b, b'0'..=b'9' | b'A'..=b'F' | b'a'..=b'f')
+  b.is_ascii_hexdigit()
 }
 
 fn is_scheme(b: u8) -> bool {

@@ -66,23 +66,24 @@ fn host_debug_prints_variant_and_len_only() {
 #[test]
 fn error_debug_and_display_withhold_input_markers() {
   let bad_inputs = [
-    ("SCHEMEMARK!", true),
-    ("http://USERMARK @h/", true),
-    ("http://HOSTMARK /", true),
-    ("http://[IPMARK/", true),
-    ("http://h:PORTMARK/", true),
-    ("http://h/PATHMARK ", true),
-    ("COLONMARK:x", false),
-    ("http://h/?QUERYMARK ", true),
-    ("http://h/#FRAGMARK ", true),
-    ("http://h/%MARK", true),
+    ("SCHEMEMARK!", true, UriErrorKind::Scheme),
+    ("http://USERMARK @h/", true, UriErrorKind::Userinfo),
+    ("http://HOSTMARK /", true, UriErrorKind::Host),
+    ("http://[IPMARK/", true, UriErrorKind::IpLiteral),
+    ("http://h:PORTMARK/", true, UriErrorKind::Port),
+    ("http://h/PATHMARK ", true, UriErrorKind::Path),
+    ("_COLONMARK:x", false, UriErrorKind::ColonInFirstSegment),
+    ("http://h/?QUERYMARK ", true, UriErrorKind::Query),
+    ("http://h/#FRAGMARK ", true, UriErrorKind::Fragment),
+    ("http://h/%MARK", true, UriErrorKind::Percent),
   ];
-  for (input, as_uri) in bad_inputs {
+  for (input, as_uri, want_kind) in bad_inputs {
     let err = if as_uri {
       Uri::parse(input).unwrap_err()
     } else {
       UriRef::parse(input).unwrap_err()
     };
+    assert_eq!(err.kind(), want_kind, "{input}");
     assert_withholds_all(&err, input.as_bytes(), &["MARK"]);
     let disp = Rendered::new(format_args!("{err}"));
     assert!(!disp.as_str().contains("MARK"), "{input}");
