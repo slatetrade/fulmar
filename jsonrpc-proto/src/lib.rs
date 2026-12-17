@@ -75,6 +75,9 @@ pub use status::{StatusClass, classify_status};
 cfg_alloc! {
   /// Appends `value` while capping exact geometric growth at `max` so
   /// non-power-of-two batch limits do not double past `max`.
+  ///
+  /// Precondition: callers must ensure `vec.len() < max`; calling at
+  /// `vec.len() == max` falls through to ordinary `Vec::push` doubling.
   pub(crate) fn push_bounded<T>(vec: &mut std::vec::Vec<T>, value: T, max: usize) {
     if vec.len() == vec.capacity() {
       let remaining = max.saturating_sub(vec.len());

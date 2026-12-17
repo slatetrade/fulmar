@@ -371,6 +371,10 @@ impl Correlator {
 
 impl<'a> Correlated<'a> {
   /// Extracts and decodes the outcome for `ticket`.
+  ///
+  /// Ask [`is_duplicated`](Self::is_duplicated) first if duplicate detection
+  /// matters: `take` consumes `ticket` and returns a duplicated slot's first
+  /// outcome.
   pub fn take<M: RpcMethod, C: JsonCodec>(
     &self,
     ticket: Ticket<M>,
@@ -398,6 +402,8 @@ impl<'a> Correlated<'a> {
 
   /// Returns `true` when the reply held more than one response carrying
   /// `ticket`'s id.
+  ///
+  /// Ask this before calling [`take`](Self::take), which consumes `ticket`.
   #[must_use]
   pub fn is_duplicated<M>(&self, ticket: &Ticket<M>) -> bool {
     self
