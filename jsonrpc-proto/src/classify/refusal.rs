@@ -51,11 +51,14 @@ pub enum Refusal {
   #[error("frame is empty")]
   Empty,
   /// Frame was not valid UTF-8, began with a UTF-8 BOM, or was not valid JSON.
+  ///
+  /// `line` and `column` are diagnostics only; only the leading UTF-8 BOM (`1:1`)
+  /// and `Utf8Error::valid_up_to` coordinates are pinned.
   #[error("malformed JSON at line {line}, column {column}")]
   NotJson {
-    /// 1-based line number of the failure.
+    /// 1-based diagnostic line number of the failure.
     line: usize,
-    /// 1-based column number of the failure.
+    /// 1-based diagnostic column number of the failure.
     column: usize,
   },
   /// Non-whitespace bytes followed the top-level JSON value.

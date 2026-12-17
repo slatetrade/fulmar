@@ -103,6 +103,25 @@ pub enum Outcome<'a> {
 /// syntax, batch limits, member uniqueness, and JSON-RPC 2.0 envelope rules.
 /// Inside a batch, element-level violations produce [`Message::Invalid`] rather
 /// than failing the whole frame.
+///
+/// # Bounds and server requests
+///
+/// - **Frame size:** `bytes` is bounded by the caller; `classify` inspects a
+///   complete frame slice.
+/// - **Linear envelope walk:** envelope scanning imposes no nesting bound of its
+///   own and uses time and retained batch vector capacity linear in the frame
+///   (at most [`Limits::max_batch`] elements), while `serde_json` enforces its
+///   default 128-level recursion limit when skipping nested JSON values.
+/// - **Codec-bounded payloads:** typed decoding of `result`, `params`, and
+///   `error.data` via [`RawJson::decode`] or [`ErrorObject::data_as`] is
+///   bounded by the chosen [`JsonCodec`](crate::JsonCodec)
+///   ([`SerdeJson`](crate::SerdeJson) uses `serde_json`'s 128-level limit).
+/// - **Server requests:** v1 classifies inbound [`Message::Request`] values and
+///   never answers them automatically; call
+///   [`encode_error_response`](crate::encode_error_response) if replying (for
+///   example with `ErrorCode::METHOD_NOT_FOUND`). The `rpc.` reserved method
+///   prefix from the JSON-RPC 2.0 specification is documented rather than
+///   enforced.
 pub fn classify<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Inbound<'a>, Refusal> {
   walk::walk_frame(bytes, limits)
 }

@@ -98,6 +98,10 @@ pub fn encode_notification<M: RpcMethod, C: JsonCodec>(
 }
 
 /// Encodes a JSON-RPC 2.0 error response object echoing `id` into `out`.
+///
+/// v1 never answers an inbound server `Message::Request` automatically; call
+/// this helper (for example with [`ErrorCode::METHOD_NOT_FOUND`], `-32601`)
+/// when an endpoint explicitly replies to a peer request.
 pub fn encode_error_response(id: &Id<'_>, code: ErrorCode, message: &str, out: &mut Vec<u8>) {
   out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
   match id {
