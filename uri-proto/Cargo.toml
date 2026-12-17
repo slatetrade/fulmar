@@ -1,0 +1,34 @@
+[package]
+name = "uri-proto"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sans-I/O RFC 3986 URI parsing, HTTP(S)/WS(S) endpoints and strict percent-encoding. no_std, no_alloc capable, zero-dependency, panic-free."
+repository.workspace = true
+documentation = "https://docs.rs/uri-proto"
+keywords = ["uri", "rfc3986", "percent-encoding", "no-std", "parser"]
+categories = ["network-programming", "no-std", "embedded", "encoding", "parser-implementations"]
+
+[features]
+default = ["std"]
+std = []
+alloc = []
+no-atomic = []
+# Internal: compiles `tests/no_panic.rs`. Implies `std`.
+test-no-panic = ["std"]
+# Internal, and MUST-FAIL by design: one shim with a reachable panic, so the
+# release build of `tests/no_panic.rs` has to fail to LINK. See http-semantics'
+# manifest for the full argument; CI asserts the failure.
+test-no-panic-lie = ["test-no-panic"]
+
+[dev-dependencies]
+no-panic = "0.1"
+proptest = "1"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

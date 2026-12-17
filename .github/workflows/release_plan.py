@@ -434,6 +434,7 @@ class SelfTest(unittest.TestCase):
             member("formdata-proto", ["http-semantics"]),
             member("http-semantics"),
             member("jsonrpc-proto"),
+            member("uri-proto"),
             member("fulmar-jsonrpc", ["jsonrpc-proto"]),
             member("fulmar-compio", ["websocket-proto", "fulmar-trace"]),
             member("fulmar-trace"),
@@ -453,7 +454,7 @@ class SelfTest(unittest.TestCase):
         ]
         self.assertEqual(
             [name for name, _ in publish_order(packages)],
-            ["fulmar-trace", "h3-proto", "http-semantics", "jsonrpc-proto",
+            ["fulmar-trace", "h3-proto", "http-semantics", "jsonrpc-proto", "uri-proto",
              "formdata-proto", "fulmar-h3", "fulmar-jsonrpc", "h1-proto", "h2-proto",
              "fulmar-h1", "fulmar-h2", "websocket-proto",
              "fulmar-compio", "fulmar-reactor",
