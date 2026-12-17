@@ -36,11 +36,12 @@ pub enum ConnectError {
 
   /// The server answered with a non-101 status.
   ///
-  /// `head` carries the refusing response's status line and header fields
-  /// (such as `Retry-After`, `Location`, or `WWW-Authenticate`). Any response
-  /// content (body) after the head is not read before the transport is
-  /// dropped; callers that need the refusal body should drive the Sans-I/O
-  /// [`ClientHandshake`](crate::proto::handshake::h1::ClientHandshake)
+  /// `head` carries the refusing response's header fields (such as
+  /// `Retry-After`, `Location`, or `WWW-Authenticate`; the HTTP status code is
+  /// `status`, since [`HeadView`](crate::HeadView) exposes no response status
+  /// line). Any response content (body) after the head is not read before the
+  /// transport is dropped; callers that need the refusal body should drive the
+  /// Sans-I/O [`ClientHandshake`](crate::proto::handshake::h1::ClientHandshake)
   /// directly.
   #[error("server rejected the upgrade with status {status}")]
   #[non_exhaustive]
