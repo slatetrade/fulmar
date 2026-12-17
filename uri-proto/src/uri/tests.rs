@@ -1,0 +1,185 @@
+use super::*;
+use crate::{
+  debug_probe::{Rendered, assert_withholds_all},
+  error::UriErrorKind,
+};
+
+#[test]
+fn representation_fits_nine_words_and_twelve_word_cap() {
+  assert_eq!(
+    core::mem::size_of::<UriRef<'static>>(),
+    9 * core::mem::size_of::<usize>()
+  );
+  assert_eq!(
+    core::mem::size_of::<Uri<'static>>(),
+    9 * core::mem::size_of::<usize>()
+  );
+  assert!(core::mem::size_of::<UriRef<'static>>() <= 12 * core::mem::size_of::<usize>());
+  assert!(core::mem::size_of::<Uri<'static>>() <= 12 * core::mem::size_of::<usize>());
+}
+
+#[test]
+fn debug_redaction_withholds_all_markers_on_parsed_types() {
+  let full = "SCHEMEMARK://USERMARK:PASSMARK@HOSTMARK:987654321/PATHMARK?QUERYMARK#FRAGMARK";
+  let markers = [
+    "SCHEMEMARK",
+    "USERMARK",
+    "PASSMARK",
+    "HOSTMARK",
+    "987654321",
+    "PATHMARK",
+    "QUERYMARK",
+    "FRAGMARK",
+  ];
+  let uri = Uri::parse(full).expect("full marker URI parses");
+  let uri_ref = UriRef::parse(full).expect("full marker URI-reference parses");
+  assert_withholds_all(&uri, full.as_bytes(), &markers);
+  assert_withholds_all(&uri_ref, full.as_bytes(), &markers);
+
+  let auth = uri.authority().expect("authority present");
+  assert_withholds_all(
+    &auth,
+    auth.as_str().as_bytes(),
+    &["USERMARK", "PASSMARK", "HOSTMARK", "987654321"],
+  );
+
+  let v4 = "http://203.0.113.77/";
+  let host_v4 = Uri::parse(v4).unwrap().authority().unwrap().host();
+  assert_withholds_all(&host_v4, v4.as_bytes(), &["203.0.113.77"]);
+
+  let v6 = "http://[2001:db8::c0de:face]/";
+  let host_v6 = Uri::parse(v6).unwrap().authority().unwrap().host();
+  assert_withholds_all(&host_v6, v6.as_bytes(), &["c0de:face"]);
+
+  let vfut = "http://[v7.MARKFUT]/";
+  let host_vfut = Uri::parse(vfut).unwrap().authority().unwrap().host();
+  assert_withholds_all(&host_vfut, vfut.as_bytes(), &["MARKFUT"]);
+}
+
+#[test]
+fn host_debug_prints_variant_and_len_only() {
+  let u = Uri::parse("http://[::1]/").unwrap();
+  let host = u.authority().unwrap().host();
+  assert_eq!(Rendered::debug(&host).as_str(), "Ipv6 { len: 3, .. }");
+}
+
+#[test]
+fn error_debug_and_display_withhold_input_markers() {
+  let bad_inputs = [
+    ("SCHEMEMARK!", true),
+    ("http://USERMARK @h/", true),
+    ("http://HOSTMARK /", true),
+    ("http://[IPMARK/", true),
+    ("http://h:PORTMARK/", true),
+    ("http://h/PATHMARK ", true),
+    ("COLONMARK:x", false),
+    ("http://h/?QUERYMARK ", true),
+    ("http://h/#FRAGMARK ", true),
+    ("http://h/%MARK", true),
+  ];
+  for (input, as_uri) in bad_inputs {
+    let err = if as_uri {
+      Uri::parse(input).unwrap_err()
+    } else {
+      UriRef::parse(input).unwrap_err()
+    };
+    assert_withholds_all(&err, input.as_bytes(), &["MARK"]);
+    let disp = Rendered::new(format_args!("{err}"));
+    assert!(!disp.as_str().contains("MARK"), "{input}");
+  }
+}
+
+#[test]
+fn display_and_conversions_preserve_input_verbatim() {
+  let s = "HTTPS://u%41@Example.COM:080/a/b?q#f";
+  let uri = Uri::parse(s).unwrap();
+  assert_eq!(Rendered::new(format_args!("{uri}")).as_str(), s);
+  assert!(uri.scheme_is("https"));
+
+  let uri_ref: UriRef<'_> = uri.into();
+  assert!(!uri_ref.is_relative());
+  assert_eq!(Rendered::new(format_args!("{uri_ref}")).as_str(), s);
+  let upgraded = uri_ref.as_uri().expect("has scheme");
+  assert_eq!(upgraded.as_str(), s);
+
+  let rel = UriRef::parse("/rel?q#f").unwrap();
+  assert!(rel.is_relative());
+  assert!(rel.as_uri().is_none());
+  assert!(!rel.scheme_is("http"));
+  assert_eq!(Rendered::new(format_args!("{rel}")).as_str(), "/rel?q#f");
+
+  let auth = Authority::parse("u@[::1]:8080").unwrap();
+  assert_eq!(
+    Rendered::new(format_args!("{auth}")).as_str(),
+    "u@[::1]:8080"
+  );
+  assert_eq!(auth.host().as_str(), "::1");
+  assert_eq!(auth.host_str(), "[::1]");
+  assert_eq!(auth.port_str(), Some("8080"));
+  assert_eq!(auth.port(), Ok(Some(8080)));
+}
+
+#[test]
+fn port_parsing_handles_empty_zero_max_and_overflow() {
+  assert_eq!(Authority::parse("h").unwrap().port(), Ok(None));
+  assert_eq!(Authority::parse("h:").unwrap().port(), Ok(None));
+  assert_eq!(Authority::parse("h:0").unwrap().port(), Ok(Some(0)));
+  assert_eq!(Authority::parse("h:000").unwrap().port(), Ok(Some(0)));
+  assert_eq!(
+    Authority::parse("h:0065535").unwrap().port(),
+    Ok(Some(65535))
+  );
+  assert_eq!(
+    Authority::parse("h:65536").unwrap().port(),
+    Err(PortTooLarge)
+  );
+  assert_eq!(
+    Authority::parse("h:99999999999999999999").unwrap().port(),
+    Err(PortTooLarge)
+  );
+  let err_disp = Rendered::new(format_args!("{PortTooLarge}"));
+  assert_eq!(err_disp.as_str(), "port number exceeds 65535");
+  let _: &dyn core::error::Error = &PortTooLarge;
+}
+
+#[test]
+fn host_kind_disambiguation_and_errors() {
+  assert_eq!(
+    Uri::parse("http://01.2.3.4/")
+      .unwrap()
+      .authority()
+      .unwrap()
+      .host()
+      .as_str(),
+    "01.2.3.4"
+  );
+  assert!(matches!(
+    Uri::parse("http://1.2.3.4/")
+      .unwrap()
+      .authority()
+      .unwrap()
+      .host(),
+    Host::Ipv4("1.2.3.4")
+  ));
+  assert!(matches!(
+    Uri::parse("http://256.1.1.1/")
+      .unwrap()
+      .authority()
+      .unwrap()
+      .host(),
+    Host::RegName("256.1.1.1")
+  ));
+  assert_eq!(
+    Authority::parse("a/b@c").unwrap_err(),
+    UriError::new(UriErrorKind::Host, 1)
+  );
+  assert_eq!(
+    Authority::parse("a b@c").unwrap_err(),
+    UriError::new(UriErrorKind::Userinfo, 1)
+  );
+  assert_eq!(
+    Authority::parse("a:b/c@d").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 3)
+  );
+  assert_eq!(slice_str("abc", 0, 3), "abc");
+}
