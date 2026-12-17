@@ -53,6 +53,16 @@ pub mod range;
 pub mod retry_after;
 pub mod status;
 pub mod te;
+/// RFC 3986 URI parsing, HTTP(S)/WS(S) endpoints, and percent-encoding,
+/// re-exported from [`uri_proto`].
+///
+/// The items live in `uri-proto` because RFC 3986 is independent of HTTP
+/// semantics; this crate re-exports them so `http-semantics` callers — and
+/// [`grammar`] itself, whose request-target validators delegate there — need
+/// no second dependency. **`uri-proto` is where the documentation and the RFC
+/// citations for these items live** — a change to what any of them means is
+/// made there, and this path follows it.
+pub use uri_proto as uri;
 pub mod validator;
 
 // Test-only: the fixed-buffer formatter the `Debug` redaction tests share. It
@@ -69,3 +79,15 @@ mod debug_probe;
 #[doc(hidden)]
 #[path = "no_panic_internals.rs"]
 pub mod __no_panic_internals;
+
+#[cfg(test)]
+mod tests {
+  #[test]
+  fn reexports_uri() {
+    let parsed = crate::uri::Uri::parse("https://example.com/p?q=1#f").expect("valid URI");
+    assert_eq!(parsed.scheme(), "https");
+    assert_eq!(parsed.path(), "/p");
+    assert_eq!(parsed.query(), Some("q=1"));
+    assert_eq!(parsed.fragment(), Some("f"));
+  }
+}

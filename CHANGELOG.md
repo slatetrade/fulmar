@@ -19,6 +19,28 @@ in the core API.
   (`DecodeUtf8Error`), reporting malformed `%` escapes via `DecodeError`, `DecodeErrorKind`
   (`Truncated`, `NotHex`), and `DecodeIntoError`, with redacted `Debug` output on `PercentEncode`,
   `PercentDecode`, and decode errors.
+## `http-semantics` — `grammar` URI validators delegated to `uri-proto`, and `pub use uri_proto as uri`
+
+The three RFC 3986 / RFC 9110 request-target and authority validators now delegate directly to
+`uri-proto`, and the crate re-exports `uri-proto` as `http_semantics::uri` with matching `std`,
+`alloc`, and `no-atomic` feature forwarding.
+
+### Added
+
+- **`http_semantics::uri`**: re-exports `uri_proto` at the crate root so callers can reach `Uri`,
+  `UriRef`, `Authority`, `Host`, and `validate` through `http-semantics`.
+- **Feature forwarding**: the `std`, `alloc`, and `no-atomic` features of `http-semantics` forward
+  to `uri-proto/std`, `uri-proto/alloc`, and `uri-proto/no-atomic` (`uri-proto` is a plain
+  dependency without default features).
+- **The `no-panic` link proof**: added `shim_is_valid_authority`, `shim_is_valid_path_and_query`,
+  and `shim_is_valid_query` in `http-semantics/tests/no_panic.rs`.
+
+### Changed
+
+- **Validator delegation**: `grammar::is_valid_authority`, `grammar::is_valid_path_and_query`,
+  and `grammar::is_valid_query` now call `uri_proto::validate::host_port`,
+  `uri_proto::validate::origin_form`, and `uri_proto::validate::query` with identical acceptance
+  criteria; the six duplicated private parsing helpers in `http-semantics::grammar` were deleted.
 
 ## `websocket-proto` — RFC 7692 final-block decompression and decoder hardening
 
