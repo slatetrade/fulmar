@@ -73,7 +73,7 @@ jobs:
           # `auth-corpus` and `coding-corpus` are dev-only workspace members,
           # and the `fulmar` umbrella crate is a thin re-export counted in the
           # `fulmar` workspace total rather than overwriting `loc-fulmar.json`.
-          crates="websocket-proto http-semantics formdata-proto jsonrpc-proto fulmar-jsonrpc h1-proto h2-proto h3-proto fulmar-trace fulmar-h1 fulmar-h2 fulmar-h3 fulmar-compio fulmar-reactor"
+          crates="websocket-proto http-semantics formdata-proto jsonrpc-proto uri-proto fulmar-jsonrpc h1-proto h2-proto h3-proto fulmar-trace fulmar-h1 fulmar-h2 fulmar-h3 fulmar-compio fulmar-reactor"
           tokeit
           mv tokeit.json loc-fulmar.json
           for c in $crates; do

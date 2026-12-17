@@ -153,6 +153,11 @@ jobs:
       - run: cargo clippy -p jsonrpc-proto --no-default-features -- -D warnings
       - run: cargo clippy -p jsonrpc-proto --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p jsonrpc-proto -- -D warnings
+      # uri-proto carries the same three independent tiers and the crate-root lint wall.
+      - run: cargo clippy -p uri-proto --no-default-features -- -D warnings
+      - run: cargo clippy -p uri-proto --no-default-features --features alloc -- -D warnings
+      - run: cargo clippy -p uri-proto --no-default-features --features no-atomic -- -D warnings
+      - run: cargo clippy -p uri-proto -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features alloc -- -D warnings
       # h1-proto carries websocket-proto's `no-atomic` tier (h3-proto has
@@ -231,6 +236,8 @@ jobs:
       - run: cargo hack test -p formdata-proto --each-feature
       - run: cargo hack build -p jsonrpc-proto --each-feature
       - run: cargo hack test -p jsonrpc-proto --each-feature
+      - run: cargo hack build -p uri-proto --each-feature
+      - run: cargo hack test -p uri-proto --each-feature
       - run: cargo hack build -p h1-proto --each-feature
       - run: cargo hack test -p h1-proto --each-feature
       - run: cargo hack build -p h2-proto --each-feature
@@ -283,6 +290,7 @@ jobs:
       - run: cargo test -p http-semantics --all-features
       - run: cargo test -p formdata-proto --all-features
       - run: cargo test -p jsonrpc-proto --all-features
+      - run: cargo test -p uri-proto --all-features
       - run: cargo test -p h1-proto --all-features
       - run: cargo test -p h2-proto --all-features
       - run: cargo test -p h3-proto --all-features
@@ -491,6 +499,14 @@ jobs:
       - run: cargo check -p jsonrpc-proto --no-default-features --features alloc --target thumbv6m-none-eabi
       - run: cargo test -p jsonrpc-proto --no-default-features
       - run: cargo test -p jsonrpc-proto --no-default-features --features alloc
+      # uri-proto: bare no_std, alloc, and no-atomic tiers on the embedded and wasm targets.
+      - run: cargo check -p uri-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p uri-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p uri-proto --no-default-features --target wasm32-unknown-unknown
+      - run: cargo check -p uri-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p uri-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p uri-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo test -p uri-proto --no-default-features
       # h1-proto bare tier: no std, no alloc — the start-line codecs, the head
       # scanner, the body/chunked decoders and the Connection state machine must
       # compile without an allocator. The `const _: () = assert!(…)` size bounds
@@ -570,9 +586,10 @@ jobs:
       # guard is release-only).
       - run: cargo run -p xtask -- miri-test http-semantics
       - run: cargo run -p xtask -- miri-test h3-proto
-      # formdata-proto runs LAST in this job, so that a budget kill on it
-      # cannot leave an older crate unrun; the convention holds per job.
       - run: cargo run -p xtask -- miri-test formdata-proto
+      # uri-proto runs LAST in this job, so that a budget kill on it cannot
+      # leave an older crate unrun; the convention holds per job.
+      - run: cargo run -p xtask -- miri-test uri-proto
 
   miri-2:
     runs-on: ubuntu-latest
