@@ -892,9 +892,16 @@ jobs:
         # The target is pinned to gnu: recent cargo-fuzz defaults to musl on
         # Linux, where ASAN is incompatible with the statically linked libc
         # (and rustup has no musl std installed here).
+        # libFuzzer writes new inputs to the first directory and exits if it
+        # is missing, so committed seed vectors never come first.
         run: |
           for target in $(cargo fuzz list); do
-            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            if [ -d "fuzz/seeds/$target" ]; then
+              mkdir -p "fuzz/corpus/$target"
+              cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            else
+              cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            fi
           done
       - name: Fuzz all targets — h3-proto (bounded smoke)
         working-directory: h3-proto
