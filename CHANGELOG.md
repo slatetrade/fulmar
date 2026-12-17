@@ -1,5 +1,47 @@
 # UNRELEASED
 
+## `websocket-proto` — RFC 7692 final-block decompression and decoder hardening
+
+A compressed message carrying a DEFLATE block with `BFINAL` set closed with 1007 when RFC 7692
+§7.2.3.4's trailing empty stored-block header followed it, and resetting the stream at a final
+block discarded the sliding window under context takeover. Meanwhile, back-references past the
+output history produced so far could decode zero bytes from miniz's ring instead of failing with
+1007.
+
+### Fixed
+
+- **RFC 7692 final blocks and window continuity:** the inbound decompressor now drives
+  `miniz_oxide`'s core `decompress` directly over an owned 32 KiB sliding window (non-wrapping
+  until it first fills, then wrapping over the same buffer).
+  - After a block with `BFINAL` set (`TINFLStatus::Done`), the block parser re-arms while keeping
+    the sliding window and `pos`/`full` state intact across further blocks and, under context
+    takeover, across subsequent messages; under `no_context_takeover`, resetting rewinds `pos` and
+    clears `full` so back-references past message history close with 1007 (RFC 1951 §3.2.3)
+    without zeroing the 32 KiB buffer.
+  - **Empty stored-block trailer (`00 00 FF FF`):** on a message's final frame, the sync-flush tail
+    is appended unless the payload ended exactly at a `BFINAL` block end (`at_stream_end`). When
+    appended, the tail must produce zero output bytes (stopping a trailing truncated stored block
+    from delivering `00 00 FF FF` as application data) and leave the decoder at a stream end or
+    a byte-aligned block boundary (`block_boundary_state`), or the connection closes with 1007.
+- **Strictness:** empty payloads with RSV1 set, payloads ending mid-block, payloads ending after a
+  non-final block without the empty stored-block header octet, and unstripped non-final sync-flush
+  trailers (`00 00 00 FF FF`) close with 1007. Payloads ending exactly at a `BFINAL` block end with
+  no trailing octet, and sequences of multiple whole raw-DEFLATE streams, stay accepted without
+  appending the tail.
+- **Consistent window state after `TooLarge`:** `InflateBox` now advances `pos` and `full` (and
+  clears boundary flags on consumed input) immediately after `decompress` writes into the window,
+  before checking `max_message_size` or reserving into the run buffer, so re-entering `run` after
+  `TooLarge` cannot compute an out-of-range source offset inside `miniz_oxide`.
+
+### Changed
+
+- **`InflateBox::new` off the hot path:** marked `#[cold]` and `#[inline(never)]` so its ~43 KiB
+  stack initialization stays out of `Events::next`.
+- **Fuzzing:** added `connection_deflate`, a `websocket-proto/fuzz` target that negotiates
+  `permessage-deflate` (selecting role, context-takeover mode, small `max_message_size`, and
+  cursor/observation splits from the leading input bytes), seeded from the RFC 7692 and
+  window-boundary regression vectors and wired into CI's `fuzz-smoke` job.
+
 ## `jsonrpc-proto` — the JSON-RPC 2.0 wire layer
 
 Sans-I/O JSON-RPC 2.0 wire primitives across `no_std`, `alloc`, and `std`, also re-exported behind
