@@ -112,3 +112,53 @@ fn encode_header_rejects_small_buffer() {
     Err(FrameError::Varint(VarintError::Buffer(_)))
   ));
 }
+
+#[test]
+fn goaway_frame_roundtrips_at_every_varint_width() {
+  // The encoder writes the header and then the identifier as the one varint the
+  // decoder reads back — at each varint width, up to the widest stream ID a server
+  // can send (2^62-4).
+  for id in [
+    0u64,
+    63,
+    64,
+    16_383,
+    16_384,
+    (1 << 30) - 1,
+    1 << 30,
+    crate::varint::MAX - 3,
+  ] {
+    let mut buf = [0u8; 16];
+    let n = encode_goaway(id, &mut buf).unwrap();
+    let (consumed, hdr) = decode_header(&buf[..n]).unwrap();
+    assert_eq!(hdr.kind(), FrameKind::GoAway, "id {id}");
+    assert_eq!(hdr.length(), (n - consumed) as u64, "id {id}");
+    assert_eq!(decode_goaway(&buf[consumed..n]), Ok(id), "id {id}");
+  }
+  assert_eq!(FrameType::GoAway.code(), 0x07);
+  assert_eq!(FrameType::GoAway.as_str(), "GOAWAY");
+}
+
+#[test]
+fn goaway_payload_must_be_exactly_one_varint() {
+  assert_eq!(decode_goaway(&[0x04]), Ok(4));
+  // Empty, truncated, and a byte after the varint: all H3_FRAME_ERROR.
+  assert_eq!(decode_goaway(&[]), Err(H3Error::FrameError));
+  assert_eq!(decode_goaway(&[0x40]), Err(H3Error::FrameError));
+  assert_eq!(decode_goaway(&[0x04, 0x00]), Err(H3Error::FrameError));
+}
+
+#[test]
+fn goaway_encode_rejects_an_id_past_the_varint_range_and_a_short_buffer() {
+  let mut buf = [0u8; 16];
+  assert!(matches!(
+    encode_goaway(crate::varint::MAX + 1, &mut buf),
+    Err(FrameError::Varint(VarintError::TooLarge))
+  ));
+  // Room for the header but not the 2-byte varint after it.
+  let mut short = [0u8; 3];
+  assert!(matches!(
+    encode_goaway(64, &mut short),
+    Err(FrameError::Varint(VarintError::Buffer(_)))
+  ));
+}

@@ -1,20 +1,21 @@
 <div align="center">
+
 <h1>h3-proto</h1>
-</div>
-<div align="center">
 
-Sans-I/O HTTP/3 Extended-CONNECT tunnel state machine — the RFC 9114 / 9204 /
-9220 subset needed to carry a tunneled byte stream (e.g. WebSocket) over QUIC.
+[![GitHub][github-badge]][github-url]
+[![Crates.io][crates-badge]][crates-url]
+[![Docs.rs][docs-badge]][docs-url]
+[![CI][ci-badge]][ci-url]
+[![Coverage][codecov-badge]][codecov-url]
+[![License][license-badge]](#license)
 
-`no_std` + no-alloc capable, static-table-only QPACK, panic-free codec leaves.
+**Sans-I/O HTTP/3 Extended-CONNECT tunnel state machine for Rust.**
 
-[<img alt="github" src="https://img.shields.io/badge/github-slatetrade/fulmar-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
-[<img alt="Build" src="https://img.shields.io/github/actions/workflow/status/slatetrade/fulmar/ci.yml?logo=Github-Actions&style=for-the-badge" height="22">][CI-url]
-[<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-http3--proto-66c2a5?style=for-the-badge&labelColor=555555&logo=data:image/svg+xml;base64,PHN2ZyByb2xlPSJpbWciIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmlld0JveD0iMCAwIDUxMiA1MTIiPjxwYXRoIGZpbGw9IiNmNWY1ZjUiIGQ9Ik00ODguNiAyNTAuMkwzOTIgMjE0VjEwNS41YzAtMTUtOS4zLTI4LjQtMjMuNC0zMy43bC0xMDAtMzcuNWMtOC4xLTMuMS0xNy4xLTMuMS0yNS4zIDBsLTEwMCAzNy41Yy0xNC4xIDUuMy0yMy40IDE4LjctMjMuNCAzMy43VjIxNGwtOTYuNiAzNi4yQzkuMyAyNTUuNSAwIDI2OC45IDAgMjgzLjlWMzk0YzAgMTMuNiA3LjcgMjYuMSAxOS45IDMyLjJsMTAwIDUwYzEwLjEgNS4xIDIyLjEgNS4xIDMyLjIgMGwxMDMuOS01MiAxMDMuOSA1MmMxMC4xIDUuMSAyMi4xIDUuMSAzMi4yIDBsMTAwLTUwYzEyLjItNi4xIDE5LjktMTguNiAxOS45LTMyLjJWMjgzLjljMC0xNS05LjMtMjguNC0yMy40LTMzLjd6TTM1OCAyMTQuOGwtODUgMzEuOXYtNjguMmw4NS0zN3Y3My4zek0xNTQgMTA0LjFsMTAyLTM4LjIgMTAyIDM4LjJ2LjZsLTEwMiA0MS40LTEwMiA0MS40di0uNnptODQgMjkxLjFsLTg1IDQyLjV2LTc5LjFsODUtMzguOHY3NS40em0wLTExMmwtMTAyIDQxLjQtMTAyLTQxLjR2LS42bDEwMiAzOC4yIDEwMiAzOC4ydi42em0yNDAgMTEybC04NSA0Mi41di03OS4xbDg1LTM4Ljh2NzUuNHptMC0xMTJsLTEwMiA0MS40LTEwMiA0MS40di0uNmwxMDIgMzguMiAxMDIgMzguMnYuNnoiPjwvcGF0aD48L3N2Zz4K" height="20">][doc-url]
-[<img alt="crates.io" src="https://img.shields.io/crates/v/h3-proto?style=for-the-badge&logo=rust" height="22">][crates-url]
-<img alt="license" src="https://img.shields.io/badge/License-Apache%202.0/MIT-blue.svg?style=for-the-badge" height="22">
+The RFC 9114 / 9204 / 9220 subset needed to carry a tunneled byte stream (e.g. WebSocket) over QUIC — `no_std` + no-alloc capable, static-table-only QPACK, panic-free codec leaves.
 
 </div>
+
+---
 
 ## What it is
 
@@ -193,6 +194,21 @@ peer reset (`handle_stream_reset`), `open_with` / `accept_with` return
 call is a no-op `Ok(())`, never a duplicate control stream) and terminal once
 closing.
 
+### Stream IDs
+
+A `StreamId` is the QUIC stream ID (RFC 9000 §2.1) the driver's QUIC stack
+assigned, not an opaque handle: the core reads its two low bits. A request stream
+must be client-initiated bidirectional (RFC 9114 §6.1), so
+`provide_stream(StreamRole::Request, id)` with any other id fails the connection
+with `H3_STREAM_CREATION_ERROR`, and `open_request` refuses it. An inbound id with
+no request entry is routed by its type: a unidirectional id is a new or tracked
+uni stream; a bidirectional id is a spent request stream (reset, retired, rejected,
+or never provided) whose bytes are absorbed, so a request's bytes must follow its
+`provide_stream`; and on a client a server-initiated bidirectional id is
+`H3_STREAM_CREATION_ERROR`. The driver provides or opens each request stream once
+per QUIC stream (RFC 9114 §4.1); the core does not detect an id reused after its
+abort was polled.
+
 ### Lifecycle
 
 Internally the connection is a single explicit state machine, moving through the
@@ -212,9 +228,11 @@ phase, so the driver-visible contract reduces to:
   clean peer request-stream FIN at a frame boundary *after* the CONNECT HEADERS is
   a *half-close* (`Event::PeerClosed`) and does **not** make the connection
   terminal, so local sends may continue. A request-stream FIN *before* the
-  mandatory CONNECT HEADERS is an incomplete request (`H3_REQUEST_INCOMPLETE`), and
-  one mid-frame is `H3_FRAME_ERROR` — both are connection-fatal (`Event::ConnError`,
-  terminal), like every connection-fatal inbound error.
+  mandatory CONNECT HEADERS is an incomplete message (`H3_REQUEST_INCOMPLETE` on a
+  server; `H3_MESSAGE_ERROR` on a client, since RFC 9114 §8.1 defines the former for
+  a client's stream), and one mid-frame is `H3_FRAME_ERROR` — both are
+  connection-fatal (`Event::ConnError`, terminal), like every connection-fatal
+  inbound error.
 
 ### Field-section size
 
@@ -242,9 +260,19 @@ role-aware policy (RFC 9114 §7.2):
   sends `MAX_PUSH_ID`), so no push id is ever valid.
 - `MAX_PUSH_ID` → `H3_FRAME_UNEXPECTED` for a client (it is client→server only);
   accepted-and-skipped for a server (valid; we simply never push).
-- `GOAWAY` → **accepted and ignored** (v1 limitation): graceful connection
-  shutdown is not modeled by this tunnel core. The frame is parsed and its
-  payload skipped; the driver is not notified.
+- `GOAWAY` → the peer's graceful shutdown (RFC 9114 §5.2). The payload must be
+  exactly one varint (`H3_FRAME_ERROR` otherwise); a client also rejects an
+  identifier that is not a client-initiated bidirectional stream ID, and either
+  role rejects one larger than the last (`H3_ID_ERROR`). The identifier surfaces as
+  `Event::GoAway` and `peer_goaway()`, and a client opens no new request
+  afterwards (`Error::GoingAway`); a CONNECT request it queued but never handed
+  to the driver is withdrawn. `goaway()` sends our own: a server's carries the
+  stream ID just above every request it accepted (none is sent once a request used
+  the last stream ID), and later requests at or above it are never registered and
+  get `RESET_STREAM` and `STOP_SENDING` with `H3_REQUEST_REJECTED`. Those aborts
+  are best effort (RFC 9114 §5.2 asks for them with a SHOULD): one that finds four
+  other aborts waiting to be sent is dropped rather than fail the shutdown, and a
+  queued one gives up its place to a required abort. A client's carries push ID 0.
 - GREASE / unknown extension frames → skipped (RFC 9114 §9).
 
 The peer's SETTINGS payload is buffered into a no-alloc bound (`CTRL_CAP` = 1024
@@ -298,7 +326,15 @@ See [LICENSE-APACHE](../LICENSE-APACHE), [LICENSE-MIT](../LICENSE-MIT) for detai
 Copyright (c) 2026 SlateTrade Authors.
 
 [`no-panic`]: https://docs.rs/no-panic
-[Github-url]: https://github.com/slatetrade/fulmar/
-[CI-url]: https://github.com/slatetrade/fulmar/actions/workflows/ci.yml
-[doc-url]: https://docs.rs/h3-proto
+[github-badge]: https://img.shields.io/badge/github-slatetrade%2Ffulmar-1E3A5F?style=flat-square&logo=github&logoColor=38BDF8&labelColor=0E1520
+[crates-badge]: https://img.shields.io/crates/v/h3-proto?style=flat-square&logo=rust&logoColor=38BDF8&label=crates.io&labelColor=0E1520&color=0EA5E9
+[docs-badge]: https://img.shields.io/docsrs/h3-proto?style=flat-square&logo=docsdotrs&logoColor=38BDF8&label=docs.rs&labelColor=0E1520&color=0284C7
+[ci-badge]: https://img.shields.io/github/actions/workflow/status/slatetrade/fulmar/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=38BDF8&label=ci&labelColor=0E1520
+[codecov-badge]: https://img.shields.io/codecov/c/github/slatetrade/fulmar?style=flat-square&logo=codecov&logoColor=2DD4BF&label=coverage&labelColor=0E1520
+[license-badge]: https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2E425B?style=flat-square&labelColor=0E1520
+
+[github-url]: https://github.com/slatetrade/fulmar
 [crates-url]: https://crates.io/crates/h3-proto
+[docs-url]: https://docs.rs/h3-proto
+[ci-url]: https://github.com/slatetrade/fulmar/actions/workflows/ci.yml
+[codecov-url]: https://app.codecov.io/gh/slatetrade/fulmar

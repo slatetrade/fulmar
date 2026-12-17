@@ -55,7 +55,9 @@ pub fn encode_int(
 ///
 /// The high bits of the first byte above the low `prefix_bits` are flags and are
 /// ignored. Errors with [`QpackError::Truncated`] if `input` ends mid-integer,
-/// or [`QpackError::BadInteger`] if the continuation overflows `u64`.
+/// or [`QpackError::BadInteger`] if the integer does not fit `u64`: an encoding past
+/// the implementation's limit is a decoding error (RFC 7541 §5.1), never a smaller
+/// value.
 pub fn decode_int(input: &[u8], prefix_bits: u32) -> Result<(usize, u64), QpackError> {
   let max = 1u64.wrapping_shl(prefix_bits).wrapping_sub(1);
   let &first = input
@@ -73,9 +75,20 @@ pub fn decode_int(input: &[u8], prefix_bits: u32) -> Result<(usize, u64), QpackE
       .get(consumed)
       .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
     consumed = consumed.saturating_add(1);
-    let add = u64::from(b & 0x7f)
-      .checked_shl(shift)
+    // The chunk must fit beside `value` exactly. `checked_shl` refuses only a shift of
+    // 64 or more: at shift 63 it keeps bit 0 of the chunk and silently drops the rest,
+    // so an integer past `u64` would decode to a smaller value. A chunk above
+    // `(u64::MAX - value) >> shift` would lose a bit or overflow the sum; at or below
+    // it, the shift is exact and the addition cannot overflow.
+    let chunk = u64::from(b & 0x7f);
+    let room = u64::MAX
+      .checked_sub(value)
+      .and_then(|free| free.checked_shr(shift))
       .ok_or(QpackError::BadInteger)?;
+    if chunk > room {
+      return Err(QpackError::BadInteger);
+    }
+    let add = chunk.checked_shl(shift).ok_or(QpackError::BadInteger)?;
     value = value.checked_add(add).ok_or(QpackError::BadInteger)?;
     if b & 0x80 == 0 {
       break;

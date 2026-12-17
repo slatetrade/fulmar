@@ -1,6 +1,6 @@
 [package]
 name = "h3-proto"
-version = "0.0.0"
+version = "0.0.1"
 edition.workspace = true
 # `benches/generated_static_lookup.rs` is `include!`d by the bench below, not a
 # standalone target; disable auto-discovery so it is not built as its own bench.

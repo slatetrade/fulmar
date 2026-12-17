@@ -46,7 +46,7 @@ mod queue;
 use core::marker::PhantomData;
 
 use derive_more::IsVariant;
-use queue::{BoundedQueue, PendingResets, ResetTombstones, TX_CAP, TxError, TxRing};
+use queue::{BoundedQueue, GoAwayTx, PendingResets, TX_CAP, TxError, TxRing};
 
 use crate::{
   Error, HeaderSet,
@@ -56,8 +56,8 @@ use crate::{
   headers::Headers,
   qpack,
   settings::Settings,
-  stream::{Advanced, HeadersKind, ReqBufAlloc, Stream},
-  stream_store::StreamStore,
+  stream::{AdvanceError, Advanced, HeadersKind, ReqBufAlloc, Stream},
+  stream_store::{StreamStore, sealed::StoreToken},
   validate::{self, MessageKind},
   varint,
 };
@@ -146,6 +146,30 @@ const STREAM_TYPE_PUSH: u64 = 0x01;
 const STREAM_TYPE_QPACK_ENC: u64 = 0x02;
 /// The uni-stream type byte for the QPACK decoder stream (RFC 9204 §4.2).
 const STREAM_TYPE_QPACK_DEC: u64 = 0x03;
+
+/// Whether a client's unsolicited `RESET_STREAM` error code on an observed `General`
+/// request stream is a valid client-side stream-abort code (RFC 9114 §§4.1.1, 8–8.1).
+///
+/// Only stream-applicable codes that a client may initiate on a non-CONNECT request
+/// stream match here: `H3_GENERAL_PROTOCOL_ERROR`, `H3_INTERNAL_ERROR`,
+/// `H3_EXCESSIVE_LOAD`, `H3_REQUEST_CANCELLED`, and `H3_MESSAGE_ERROR`.
+///
+/// `H3_NO_ERROR` (`0x0100`), reserved/GREASE codes (`0x1f * N + 0x21`), unknown codes,
+/// server-only codes (`H3_REQUEST_REJECTED`, `H3_REQUEST_INCOMPLETE`,
+/// `H3_VERSION_FALLBACK`), CONNECT-only (`H3_CONNECT_ERROR`), and connection-only
+/// framing / control / QPACK codes (`0x0103..=0x0106`, `0x0108..=0x010a`,
+/// `0x0200..=0x0202`) are treated as equivalent to `H3_NO_ERROR` per RFC 9114 §8 so a
+/// server delivering an early response preserves its queued response DATA and FIN.
+const fn is_client_request_abort_code(code: u64) -> bool {
+  matches!(
+    code,
+    0x0101 // H3_GENERAL_PROTOCOL_ERROR
+      | 0x0102 // H3_INTERNAL_ERROR
+      | 0x0107 // H3_EXCESSIVE_LOAD
+      | 0x010c // H3_REQUEST_CANCELLED
+      | 0x010e // H3_MESSAGE_ERROR
+  )
+}
 
 /// Capacity for accumulating the peer control stream's SETTINGS frame *payload*.
 ///
@@ -311,6 +335,74 @@ enum SendOp {
   Finish,
 }
 
+/// Per-slot recv-FSM wrapper for [`StreamEntry`], shared across all storage tiers.
+///
+/// A live request stream holds its [`Stream`] recv FSM. When a peer `RESET_STREAM`
+/// aborts a `General` stream whose local send half has not yet finished on the wire,
+/// the slot transitions in place to `CancelPending`: any HEADERS accumulator buffer is
+/// immediately recycled (`req_seed`) or dropped (heap unseeded), the slot remains
+/// counted in `streams` until `poll_transmit` emits `RESET_STREAM(H3_REQUEST_CANCELLED)`
+/// (matching RFC 9000 §4.6 stream accounting with no secondary heap queue), and slots
+/// link into an O(1) FIFO intrusive list by stable 1-based slot index
+/// (`Connection::cancel_head`..`cancel_tail`).
+enum StreamSlotFsm<'req, ReqBuf> {
+  Live(Stream<'req, ReqBuf>),
+  CancelPending {
+    next: Option<core::num::NonZeroUsize>,
+  },
+}
+
+impl<'req, ReqBuf> StreamSlotFsm<'req, ReqBuf> {
+  const fn live(fsm: Stream<'req, ReqBuf>) -> Self {
+    Self::Live(fsm)
+  }
+
+  const fn is_cancel_pending(&self) -> bool {
+    matches!(self, Self::CancelPending { .. })
+  }
+
+  const fn as_ref(&self) -> Option<&Stream<'req, ReqBuf>> {
+    match self {
+      Self::Live(fsm) => Some(fsm),
+      Self::CancelPending { .. } => None,
+    }
+  }
+
+  fn as_mut(&mut self) -> Option<&mut Stream<'req, ReqBuf>> {
+    match self {
+      Self::Live(fsm) => Some(fsm),
+      Self::CancelPending { .. } => None,
+    }
+  }
+
+  fn into_buffer(self) -> Option<ReqBuf> {
+    match self {
+      Self::Live(fsm) => Some(fsm.into_buffer()),
+      Self::CancelPending { .. } => None,
+    }
+  }
+
+  fn replace_with_cancel(&mut self, next: Option<core::num::NonZeroUsize>) -> Option<ReqBuf> {
+    match core::mem::replace(self, Self::CancelPending { next }) {
+      Self::Live(fsm) => Some(fsm.into_buffer()),
+      Self::CancelPending { .. } => None,
+    }
+  }
+
+  const fn next_cancel(&self) -> Option<core::num::NonZeroUsize> {
+    match self {
+      Self::CancelPending { next } => *next,
+      Self::Live(_) => None,
+    }
+  }
+
+  fn set_next_cancel(&mut self, next: Option<core::num::NonZeroUsize>) {
+    if let Self::CancelPending { next: slot } = self {
+      *slot = next;
+    }
+  }
+}
+
 /// Per-stream connection-side state: the inbound recv FSM, the local send half-FSM
 /// (`SendState`), plus the per-stream lifecycle markers (one set PER stream, held
 /// in the [`StreamStore`]). The CONNECT tunnel uses exactly one entry, keyed by the
@@ -322,8 +414,9 @@ enum SendOp {
 /// is a public opaque handle around private parser state).
 pub struct StreamEntry<'req, ReqBuf> {
   /// The inbound recv FSM for this stream (the read side of the request/response
-  /// exchange).
-  fsm: Stream<'req, ReqBuf>,
+  /// exchange), or `CancelPending`: a peer-reset stream parked until its local
+  /// `RESET_STREAM` is sent, on every storage tier.
+  fsm: StreamSlotFsm<'req, ReqBuf>,
   /// The first HEADERS was OBSERVED (yielded to the driver via [`Frames::next`]),
   /// not merely decoded. Server: gates [`accept_with`](Connection::accept_with).
   observed: bool,
@@ -351,6 +444,11 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// UNOBSERVED, so the stream is permanently inert to the driver (validated, but
   /// never surfaces tunnel data / grants readiness).
   abandoned: bool,
+  /// Whether this entry owns the connection's seeded HEADERS accumulator buffer
+  /// (`Connection::req_seed`) rather than `ReqBuf::fresh()`. When `true`, removing
+  /// the entry recycles its buffer back into `req_seed` so a borrowed-buffer
+  /// connection can reuse it for the next sequential request stream.
+  seeded: bool,
   /// The per-stream LOCAL send half-FSM: the single source of truth for what may be
   /// enqueued NEXT on this stream's send half. Every send guard validates against it
   /// and every successful send transitions it, so no public-call sequence can produce
@@ -370,18 +468,32 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
   /// The CONNECT-tunnel-vs-general identity is NOT stored per entry: it derives from
   /// the connection's [`Mode`] marker (`Mo::IS_TUNNEL`), the single source of truth for
   /// the error-scope and establish splits.
-  fn new(fsm: Stream<'req, ReqBuf>, send: SendState) -> Self {
+  fn new(fsm: Stream<'req, ReqBuf>, send: SendState, seeded: bool) -> Self {
     Self {
-      fsm,
+      fsm: StreamSlotFsm::live(fsm),
       observed: false,
       established: false,
       final_response_seen: false,
       peer_closed: false,
       peer_fin_pending: false,
       abandoned: false,
+      seeded,
       send,
     }
   }
+
+  /// Whether this slot holds a parked peer-reset cancellation awaiting emission by
+  /// [`Connection::poll_transmit`].
+  const fn is_cancel_pending(&self) -> bool {
+    self.fsm.is_cancel_pending()
+  }
+}
+
+/// Summary returned by [`Connection::remove_stream`] after recycling any seeded
+/// HEADERS accumulator buffer back into `req_seed`.
+struct RemovedStream {
+  /// Whether the peer's sending half was still open (`!peer_closed && !peer_fin_pending`).
+  peer_open: bool,
 }
 
 /// The default per-tier [`StreamStore`] the [`Connection`] holds.
@@ -477,9 +589,9 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   drain_on_drop: fn(&mut RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf>),
   items: crate::stream::Items<'a, 'req, ReqBuf>,
   /// The id of the request stream this carrier drives. Names the stream to free +
-  /// `RESET_STREAM` when a NON-tunnel stream error is recorded into `pending_reset`
-  /// (see [`fail_or_reset`](Self::fail_or_reset)); on the tunnel it is unused (a
-  /// tunnel error fails the connection instead).
+  /// `RESET_STREAM` when a NON-tunnel stream error is recorded into the
+  /// `pending_resets` channel (see [`fail_or_reset`](Self::fail_or_reset)); on the
+  /// tunnel it is unused (a tunnel error fails the connection instead).
   id: StreamId,
   /// A disjoint borrow of the connection's lifecycle phase (see the struct docs).
   phase: &'a mut Phase,
@@ -652,10 +764,7 @@ where
       // the `Err` so the driver learns the code.
       let advanced = match rf.items.advance() {
         Ok(advanced) => advanced,
-        Err(e) => {
-          rf.fail_or_reset(e);
-          return Err(e);
-        }
+        Err(e) => return Err(rf.route_advance_error(e)),
       };
       match advanced {
         None => return Ok(None),
@@ -798,10 +907,33 @@ enum RequestRegister {
   /// re-provide). The caller may enqueue HEADERS on `id`.
   Inserted,
   /// The stream is NOT tracked and the caller must NOT enqueue HEADERS on `id`,
-  /// for one of two reasons: the store was at capacity (the overflow stream was reset
-  /// with [`H3Error::RequestRejected`]), or `id` is a reset-but-not-yet-closed id
-  /// (still tombstoned, single-use per RFC 9114 §4.1 — no fresh entry, no new reset).
+  /// for one of three non-fatal reasons: the store was at capacity (the overflow stream
+  /// was aborted with `H3_REQUEST_REJECTED` / `H3_REQUEST_CANCELLED`), the stream was
+  /// rejected after our GOAWAY, or `id`'s own abort is still pending (recorded but not
+  /// yet polled). The connection remains live.
   Rejected,
+  /// Recording the capacity abort overflowed the reset channel (`RESET_CAP` undrained
+  /// required aborts) and failed the connection
+  /// (`Event::ConnError(H3Error::ExcessiveLoad)`). The connection is now terminal and no
+  /// stream abort will be emitted.
+  Failed,
+}
+
+/// Whether an HTTP/3 request-stream error is connection-fatal even in [`General`]
+/// mode: frame-placement violations (`H3_FRAME_UNEXPECTED`, RFC 9114 §4.1 /
+/// §7.2.3–§7.2.8), frame-layout / truncation errors (`H3_FRAME_ERROR`, RFC 9114
+/// §7.1), invalid push IDs (`H3_ID_ERROR`, RFC 9114 §7.2.5 / §8.1), and peer QPACK
+/// decompression failures (`QPACK_DECOMPRESSION_FAILED`, RFC 9204 §3.1 / §4.5.1 /
+/// §7.4). Local resource limits (`H3_EXCESSIVE_LOAD`) and message-semantic errors
+/// (`H3_MESSAGE_ERROR`, `H3_REQUEST_INCOMPLETE`) remain stream-scoped in `General`.
+const fn is_connection_error(error: H3Error) -> bool {
+  matches!(
+    error,
+    H3Error::FrameUnexpected
+      | H3Error::FrameError
+      | H3Error::IdError
+      | H3Error::QpackDecompressionFailed
+  )
 }
 
 impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
@@ -809,19 +941,21 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// decision point shared by [`Frames::next`] and
   /// [`drain_for_errors`](Self::drain_for_errors) so the two paths cannot drift:
   ///
-  /// - the CONNECT **tunnel** stream ([`is_tunnel`](Self::is_tunnel)): the error is
-  ///   connection-fatal (one tunnel = one connection), routed through
-  ///   [`Phase::fail_into`] — phase → `Failed`, `close_pending` cleared, the stale
-  ///   event queue cleared, exactly one terminal `ConnError` recorded — exactly as
-  ///   before this scoping existed, keeping every tunnel assertion green.
-  /// - a **general** (non-tunnel) request stream: the error is a STREAM error
+  /// - the CONNECT **tunnel** stream (`is_tunnel`), OR a connection-level framing /
+  ///   placement / push-ID violation ([`is_connection_error`]): the error is
+  ///   connection-fatal in both modes, routed through [`Phase::fail_into`] — phase →
+  ///   `Failed`, `close_pending` cleared, the stale event queue cleared, exactly one
+  ///   terminal `ConnError` recorded.
+  /// - any other error on a **general** (non-tunnel) request stream: a STREAM error
   ///   (RFC 9114 §4.1.2 — a malformed message / validator violation / premature DATA
-  ///   / frame-placement on one request stream). It resets ONLY that stream, leaving
-  ///   the connection and every other stream live. The carrier holds per-entry
-  ///   borrows, not `streams` / `tx`, so it records `(id, code)` into `pending_reset`
+  ///   on one request stream). It resets ONLY that stream, leaving the connection and
+  ///   every other stream live. The carrier holds per-entry borrows, not `streams` /
+  ///   `tx`, so it records the abort `(id, code)` into the `pending_resets` channel
   ///   (the stream-scoped twin of `conn_error`); the next `&mut self` API entry
-  ///   materializes the real [`reset_stream`](Connection::reset_stream). The
-  ///   connection `phase` is UNCHANGED.
+  ///   reconciles it (frees the slot, purges the stream's queued DATA), and
+  ///   [`poll_transmit`](Connection::poll_transmit) sends the abort from the channel.
+  ///   The connection `phase` is UNCHANGED, unless the channel is full of required
+  ///   aborts: recording one more fails the connection with `H3_EXCESSIVE_LOAD`.
   ///
   /// The caller still returns the `Err(error)` so the driver learns the code; only
   /// the connection-level effect differs by scope. Operates on `&mut self` (no `items`
@@ -830,7 +964,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   where
     EventBuf: AsMut<[Option<Event>]>,
   {
-    if self.is_tunnel {
+    if self.is_tunnel || is_connection_error(error) {
       Phase::fail_into(
         self.phase,
         self.close_pending,
@@ -859,6 +993,31 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
         );
       }
     }
+  }
+
+  /// Maps an [`AdvanceError`] onto [`H3Error`] and routes it through
+  /// [`fail_or_reset`](Self::fail_or_reset): local HEADERS accumulator or scratch-buffer
+  /// exhaustion becomes [`H3Error::ExcessiveLoad`] (stream-scoped in `General` mode,
+  /// RFC 9114 §4.2.2), `PUSH_PROMISE` resolves by receiving role (RFC 9114 §7.2.5:
+  /// `FrameUnexpected` on a server, `IdError` on a client), and malformed wire framing
+  /// or peer QPACK decoding violations stay connection-fatal.
+  fn route_advance_error(&mut self, error: AdvanceError) -> H3Error
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    let h3 = match error {
+      AdvanceError::Protocol(e) => e,
+      AdvanceError::PushPromise => {
+        if self.is_client {
+          H3Error::IdError
+        } else {
+          H3Error::FrameUnexpected
+        }
+      }
+      AdvanceError::HeaderBufferFull | AdvanceError::LocalQpackLimit => H3Error::ExcessiveLoad,
+    };
+    self.fail_or_reset(h3);
+    h3
   }
 
   /// Whether this carrier already recorded a stream-scoped reset for its
@@ -897,7 +1056,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
         return Err(e);
       }
     };
-    if let Err(e) = validate::validate(kind, &mut hs) {
+    if let Err(e) = validate::validate_connection(kind, &mut hs) {
       self.fail_or_reset(e);
       return Err(e);
     }
@@ -1048,7 +1207,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
         return Err(e);
       }
     };
-    match validate::response_is_interim(&mut hs) {
+    match validate::response_is_interim_connection(&mut hs) {
       Ok(interim) => Ok(interim),
       Err(e) => {
         self.fail_or_reset(e);
@@ -1125,12 +1284,16 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   where
     EventBuf: AsMut<[Option<Event>]>,
   {
-    // A SERVER receiving a `General` request body keys on the LEADING section being
-    // complete (the request HEADERS); every other path (the CONNECT tunnel either role,
-    // and the client's response body) keys on `established`. The connection marker
-    // (`is_tunnel`) + role (`is_client`) pick the gate — not a per-entry guess.
-    let gate_open = if !self.is_client && !self.is_tunnel {
-      self.items.leading_complete()
+    // A `General` stream keys on its completed leading section (`final_response_seen`
+    // on a client, `leading_complete` on a server) so drop-drain can discard legal body
+    // DATA and still reach trailing HEADERS, while application readiness stays gated on
+    // observation in `Frames::next`. A `Tunnel` connection keys on `tunnel_established`.
+    let gate_open = if !self.is_tunnel {
+      if self.is_client {
+        *self.final_response_seen
+      } else {
+        self.items.leading_complete()
+      }
     } else {
       *self.tunnel_established
     };
@@ -1256,11 +1419,11 @@ where
           }
         }
         Err(e) => {
-          // The same scope split the live path uses (`fail_or_reset`): connection-fatal
-          // on the tunnel (phase → `Failed`, `close_pending` cleared, the stale event
-          // queue cleared, one terminal ConnError), a stream reset on a general stream.
-          // Stop.
-          self.fail_or_reset(e);
+          // The same scope split the live path uses (`route_advance_error` →
+          // `fail_or_reset`): connection-fatal on the tunnel or connection-level
+          // framing/placement violations, a stream reset on a general stream (including
+          // local HEADERS buffer exhaustion). Stop.
+          let _ = self.route_advance_error(e);
           return;
         }
       }
@@ -1383,10 +1546,135 @@ enum CtrlCur {
   None,
   /// Accumulating the first SETTINGS frame's payload into `payload[..acc]`.
   Settings { remaining: u64, acc: usize },
-  /// Discarding a skipped payload: GOAWAY, a server-side MAX_PUSH_ID, or a
-  /// GREASE / unknown frame. (CANCEL_PUSH and a client-side MAX_PUSH_ID are
-  /// rejected, not skipped — see [`ControlState::begin_frame`].)
+  /// Accumulating a GOAWAY frame's payload — one varint, so at most
+  /// [`frame::GOAWAY_PAYLOAD_CAP`] bytes — into `buf[..acc]`, with `remaining`
+  /// bytes still to come. The counters are `u8` so the variant stays within the
+  /// width the SETTINGS one already gives the enum.
+  GoAway {
+    buf: [u8; frame::GOAWAY_PAYLOAD_CAP],
+    acc: u8,
+    remaining: u8,
+  },
+  /// Discarding a skipped payload: a server-side MAX_PUSH_ID, or a GREASE /
+  /// unknown frame. (CANCEL_PUSH and a client-side MAX_PUSH_ID are rejected, not
+  /// skipped — see [`ControlState::begin_frame`].)
   Skip { remaining: u64 },
+}
+
+/// Incremental parser for the peer's QPACK decoder stream (RFC 9204 §4.4) on a
+/// static-table-only encoder.
+///
+/// With `QPACK_MAX_TABLE_CAPACITY = 0` we never reference the dynamic table, so
+/// `Section Acknowledgment` (`1xxxxxxx`, §4.4.1) and `Insert Count Increment`
+/// (`00xxxxxx`, §4.4.3) are always `QPACK_DECODER_STREAM_ERROR`. However, a peer
+/// that resets or abandons a request stream (for instance after receiving our
+/// GOAWAY rejection) may legitimately emit `Stream Cancellation` (`01xxxxxx` +
+/// 6-bit prefixed QUIC stream ID, RFC 9204 §2.2.2.2 / §4.4.2). This parser
+/// validates and consumes `Stream Cancellation` across arbitrary chunk boundaries
+/// while rejecting all other instructions and malformed/overflowing stream IDs.
+struct QpackDecoderState {
+  value: u64,
+  /// `u8::MAX` when between instructions; otherwise the bit shift (`0, 7, …, 63`)
+  /// for the next continuation byte of an in-flight `Stream Cancellation` stream ID.
+  shift: u8,
+}
+
+impl QpackDecoderState {
+  const IDLE: u8 = u8::MAX;
+
+  const fn new() -> Self {
+    Self {
+      value: 0,
+      shift: Self::IDLE,
+    }
+  }
+
+  fn feed(&mut self, bytes: &[u8]) -> Result<(), H3Error> {
+    for &b in bytes {
+      if self.shift == Self::IDLE {
+        // Only `Stream Cancellation` (`01xxxxxx`, RFC 9204 §4.4.2) is legal when
+        // dynamic-table capacity is 0; `1xxxxxxx` (Section Ack) and `00xxxxxx`
+        // (Insert Count Increment) are decoder-stream errors.
+        if b & 0xc0 != 0x40 {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        let prefix = b & 0x3f;
+        if prefix == 0x3f {
+          self.value = 63;
+          self.shift = 0;
+        }
+      } else {
+        let chunk = u64::from(b & 0x7f);
+        // Reject any continuation payload whose shifted value would exceed the 62-bit
+        // QUIC stream ID range (RFC 9000 §2.1) — including nonzero chunks at shift 63
+        // that `checked_shl` alone would shift off the top of `u64`.
+        let max_chunk = crate::varint::MAX
+          .checked_shr(u32::from(self.shift))
+          .ok_or(H3Error::QpackDecoderStreamError)?;
+        if chunk > max_chunk {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        let add = chunk
+          .checked_shl(u32::from(self.shift))
+          .ok_or(H3Error::QpackDecoderStreamError)?;
+        self.value = self
+          .value
+          .checked_add(add)
+          .ok_or(H3Error::QpackDecoderStreamError)?;
+        if self.value > crate::varint::MAX {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        if b & 0x80 == 0 {
+          self.value = 0;
+          self.shift = Self::IDLE;
+        } else {
+          let next_shift = self
+            .shift
+            .checked_add(7)
+            .ok_or(H3Error::QpackDecoderStreamError)?;
+          if next_shift >= 64 {
+            return Err(H3Error::QpackDecoderStreamError);
+          }
+          self.shift = next_shift;
+        }
+      }
+    }
+    Ok(())
+  }
+}
+
+/// Compact 8-byte `Option<u64>` for a 62-bit QUIC varint GOAWAY identifier: stores
+/// `id + 1` in a `NonZeroU64` (valid because every QUIC varint satisfies
+/// `id <= crate::varint::MAX < u64::MAX`), halving inline storage vs `Option<u64>`.
+#[derive(Clone, Copy)]
+struct OptGoAwayId(Option<core::num::NonZeroU64>);
+
+impl OptGoAwayId {
+  const NONE: Self = Self(None);
+
+  /// Encodes a 62-bit varint identifier, returning `None` if `id > crate::varint::MAX`.
+  const fn some(id: u64) -> Option<Self> {
+    if id > crate::varint::MAX {
+      return None;
+    }
+    match core::num::NonZeroU64::new(id.wrapping_add(1)) {
+      Some(nz) => Some(Self(Some(nz))),
+      None => None,
+    }
+  }
+
+  /// Decodes the stored GOAWAY identifier, or `None` if unset.
+  const fn get(self) -> Option<u64> {
+    match self.0 {
+      Some(nz) => Some(nz.get().saturating_sub(1)),
+      None => None,
+    }
+  }
+
+  /// Whether a GOAWAY identifier has been stored.
+  const fn is_some(self) -> bool {
+    self.0.is_some()
+  }
 }
 
 /// The peer control stream's continuous frame parser (RFC 9114 §6.2.1 / §7.2).
@@ -1400,16 +1688,26 @@ enum CtrlCur {
 ///   ever valid).
 /// - MAX_PUSH_ID → [`H3Error::FrameUnexpected`] for a client (it is client→server
 ///   only); skipped for a server (valid; we just never push).
-/// - GOAWAY → skipped (graceful shutdown is a v1 limitation: accepted-and-ignored).
+/// - GOAWAY → parsed (RFC 9114 §5.2 / §7.2.6). Its payload must be exactly one
+///   varint, else [`H3Error::FrameError`] (RFC 9114 §7.1). A client also requires a
+///   client-initiated bidirectional stream ID, and neither role accepts an
+///   identifier larger than the last one, else [`H3Error::IdError`] — see
+///   [`accept_goaway`](Self::accept_goaway). The current (lowest) identifier is kept
+///   in `goaway`.
 /// - GREASE / unknown frames → skipped.
 ///
-/// Bounded and no-alloc: a frame header buffers in `hdr_buf` and the SETTINGS
-/// payload in `payload`. An oversize frame header is a graceful
-/// [`H3Error::FrameError`]; a SETTINGS payload over the configured buffer
-/// capacity is [`H3Error::ExcessiveLoad`] (an excessive-load policy). Neither
-/// panics. The default payload storage follows [`DefaultCtrlBuf`].
+/// Bounded and no-alloc: a frame header buffers in `hdr_buf`, the SETTINGS
+/// payload in `payload`, and a GOAWAY payload in its [`CtrlCur::GoAway`] state. An
+/// oversize frame header is a graceful [`H3Error::FrameError`]; a SETTINGS payload
+/// over the configured buffer capacity is [`H3Error::ExcessiveLoad`] (an
+/// excessive-load policy). Neither panics. The default payload storage follows
+/// [`DefaultCtrlBuf`].
 struct ControlState<'a, B = DefaultCtrlBuf<'a>> {
   settings_seen: bool,
+  /// The identifier of the peer's most recent GOAWAY — the lowest it has sent,
+  /// since a larger one is rejected — or `None` before any. Read by
+  /// [`Connection::peer_goaway`] and the new-request gates.
+  goaway: OptGoAwayId,
   cur: CtrlCur,
   hdr_buf: [u8; CTRL_HDR_CAP],
   hdr_len: usize,
@@ -1417,11 +1715,23 @@ struct ControlState<'a, B = DefaultCtrlBuf<'a>> {
   _storage: PhantomData<&'a mut ()>,
 }
 
+/// What one [`ControlState::feed`] call completed on the peer control stream.
+#[derive(Default)]
+struct CtrlFeed {
+  /// The peer's SETTINGS, from the call whose bytes completed that frame (at most
+  /// once per connection).
+  settings: Option<Settings>,
+  /// The peer's GOAWAY identifier, when a GOAWAY frame in this call set or lowered
+  /// it; the lowest, if several did.
+  goaway: Option<u64>,
+}
+
 impl<B> ControlState<'_, B> {
   /// A fresh parser backed by caller-provided SETTINGS payload storage.
   fn with_buffer(payload: B) -> Self {
     Self {
       settings_seen: false,
+      goaway: OptGoAwayId::NONE,
       cur: CtrlCur::None,
       hdr_buf: [0u8; CTRL_HDR_CAP],
       hdr_len: 0,
@@ -1430,37 +1740,74 @@ impl<B> ControlState<'_, B> {
     }
   }
 
-  /// Feeds inbound control-stream `bytes`, advancing the frame loop. Returns
-  /// `Ok(Some(settings))` exactly once — when the first (SETTINGS) frame's
-  /// payload completes — and `Ok(None)` otherwise. A protocol violation takes
-  /// precedence over any settings completed earlier in the same call.
+  /// Feeds inbound control-stream `bytes`, advancing the frame loop. The returned
+  /// [`CtrlFeed`] carries the peer's SETTINGS exactly once — from the call that
+  /// completes the first (SETTINGS) frame's payload — and the GOAWAY identifier
+  /// whenever a GOAWAY frame completed in this call set or lowered it. A protocol
+  /// violation takes precedence over anything completed earlier in the same call.
   ///
-  /// `is_client` selects the role-dependent frame-placement policy (RFC 9114
-  /// §7.2): a client rejects `MAX_PUSH_ID` (it is client→server only), a server
-  /// accepts-and-skips it.
-  fn feed(&mut self, is_client: bool, bytes: &[u8]) -> Result<Option<Settings>, H3Error>
+  /// `is_client` selects the role-dependent policy (RFC 9114 §7.2): a client rejects
+  /// `MAX_PUSH_ID` (it is client→server only), a server accepts-and-skips it; and a
+  /// client requires a GOAWAY to carry a client-initiated bidirectional stream ID.
+  fn feed(&mut self, is_client: bool, bytes: &[u8]) -> Result<CtrlFeed, H3Error>
   where
     B: AsMut<[u8]>,
   {
     let mut pos = 0usize;
-    let mut decoded = None;
+    let mut fed = CtrlFeed::default();
     loop {
       match self.cur {
         CtrlCur::None => match self.read_header(bytes, &mut pos)? {
-          None => return Ok(decoded), // header not yet complete
+          None => return Ok(fed), // header not yet complete
           Some(hdr) => self.begin_frame(is_client, hdr)?,
         },
         CtrlCur::Settings { remaining, acc } => {
           match Self::take_into(self.payload.as_mut(), acc, remaining, bytes, &mut pos)? {
             FramePart::More { remaining, acc } => {
               self.cur = CtrlCur::Settings { remaining, acc };
-              return Ok(decoded);
+              return Ok(fed);
             }
             FramePart::Done { acc } => {
               let payload = self.payload.as_mut().get(..acc).unwrap_or(&[]);
               let settings =
                 Settings::decode_payload(payload).map_err(|_| H3Error::SettingsError)?;
-              decoded = Some(settings);
+              fed.settings = Some(settings);
+              self.cur = CtrlCur::None;
+            }
+          }
+        }
+        CtrlCur::GoAway {
+          mut buf,
+          acc,
+          remaining,
+        } => {
+          let part = Self::take_into(
+            &mut buf,
+            usize::from(acc),
+            u64::from(remaining),
+            bytes,
+            &mut pos,
+          )?;
+          match part {
+            FramePart::More { remaining, acc } => {
+              // Both counters stay within the 8-byte payload `begin_frame` admitted,
+              // so they fit `u8` again; a failed conversion is unreachable and reads
+              // as a malformed frame rather than a panic.
+              let (Ok(acc), Ok(remaining)) = (u8::try_from(acc), u8::try_from(remaining)) else {
+                return Err(H3Error::FrameError);
+              };
+              self.cur = CtrlCur::GoAway {
+                buf,
+                acc,
+                remaining,
+              };
+              return Ok(fed);
+            }
+            FramePart::Done { acc } => {
+              let id = frame::decode_goaway(buf.get(..acc).unwrap_or(&[]))?;
+              if self.accept_goaway(is_client, id)? {
+                fed.goaway = Some(id);
+              }
               self.cur = CtrlCur::None;
             }
           }
@@ -1468,10 +1815,37 @@ impl<B> ControlState<'_, B> {
         CtrlCur::Skip { remaining } => match Self::skip(remaining, bytes, &mut pos) {
           Some(remaining) => {
             self.cur = CtrlCur::Skip { remaining };
-            return Ok(decoded);
+            return Ok(fed);
           }
           None => self.cur = CtrlCur::None,
         },
+      }
+    }
+  }
+
+  /// Applies the identifier `id` of a peer GOAWAY whose payload decoded, returning
+  /// whether it set or lowered the limit — `false` for a repeat of the current one.
+  ///
+  /// - **Type.** A server's GOAWAY, which only a client receives, carries a
+  ///   client-initiated bidirectional stream ID: its two low bits are clear
+  ///   (RFC 9000 §2.1). RFC 9114 §7.2.6: "A client MUST treat receipt of a GOAWAY
+  ///   frame containing a stream ID of any other type as a connection error of type
+  ///   H3_ID_ERROR." A client's GOAWAY carries a push ID, which has no such form.
+  /// - **Order.** RFC 9114 §5.2: "Receiving a GOAWAY containing a larger identifier
+  ///   than previously received MUST be treated as a connection error of type
+  ///   H3_ID_ERROR." The same identifier again changes nothing; a smaller one
+  ///   narrows the limit.
+  fn accept_goaway(&mut self, is_client: bool, id: u64) -> Result<bool, H3Error> {
+    if is_client && !is_client_bidi(id) {
+      return Err(H3Error::IdError);
+    }
+    let encoded = OptGoAwayId::some(id).ok_or(H3Error::IdError)?;
+    match self.goaway.get() {
+      Some(last) if id > last => Err(H3Error::IdError),
+      Some(last) if id == last => Ok(false),
+      _ => {
+        self.goaway = encoded;
+        Ok(true)
       }
     }
   }
@@ -1551,11 +1925,21 @@ impl<B> ControlState<'_, B> {
         };
         Ok(())
       }
-      // GOAWAY (RFC 9114 §7.2.6): graceful shutdown is not modeled by this tunnel
-      // core (a v1 limitation), so it is accepted and its payload skipped.
+      // GOAWAY (RFC 9114 §7.2.6): the payload is one varint, so 1 to 8 bytes. An
+      // empty payload ends before that field and a longer one carries bytes after
+      // it — both H3_FRAME_ERROR (RFC 9114 §7.1) — so they are rejected here without
+      // buffering. Within the range, the varint's own width is checked against the
+      // length once the payload is in (`frame::decode_goaway`).
       frame::FrameKind::GoAway => {
-        self.cur = CtrlCur::Skip {
-          remaining: hdr.length(),
+        let remaining = usize::try_from(hdr.length())
+          .ok()
+          .filter(|len| (1..=frame::GOAWAY_PAYLOAD_CAP).contains(len))
+          .and_then(|len| u8::try_from(len).ok())
+          .ok_or(H3Error::FrameError)?;
+        self.cur = CtrlCur::GoAway {
+          buf: [0u8; frame::GOAWAY_PAYLOAD_CAP],
+          acc: 0,
+          remaining,
         };
         Ok(())
       }
@@ -1757,6 +2141,35 @@ enum SendGuard<T> {
   Proceed(T),
 }
 
+/// Maximum consecutive stream-abort control signals (`RESET_STREAM` / `STOP_SENDING`
+/// from required resets, parked peer-reset cancellations, or best-effort GOAWAY
+/// rejections) emitted before yielding a turn to GOAWAY or the byte ring when either
+/// has work ready (one complete reset+stop pair).
+const RESET_SIGNAL_BURST: u8 = 2;
+
+/// Maximum parked peer-reset cancellations (`CancelPending` slots) retained in
+/// `streams` awaiting `poll_transmit`, independent of transport stream credit.
+/// Exceeding this bound fails the connection closed with [`H3Error::ExcessiveLoad`]
+/// (matching `PendingResets`), capping retained slot memory
+/// on dynamically-growing heap `SlabStore` builds even if transport closures return
+/// stream credit faster than the driver polls transmits.
+const MAX_PENDING_PEER_CANCELS: u16 = 256;
+
+/// Which transmit source the most recent [`Connection::poll_transmit`] lent, so
+/// [`Connection::consume_transmit`] and the next `poll_transmit`'s implicit
+/// acknowledgment apply only to the transmit actually returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastTransmit {
+  /// No transmit is awaiting implicit acknowledgment or `consume_transmit`.
+  None,
+  /// A zero-byte control signal (`RESET_STREAM` or `STOP_SENDING`).
+  Signal,
+  /// The dedicated control-stream GOAWAY frame ([`GoAwayTx`]).
+  GoAway,
+  /// A byte transmit from the [`TxRing`].
+  Ring,
+}
+
 /// The HTTP/3 Extended-CONNECT tunnel connection state machine.
 ///
 /// Parameterized by the [`Role`] ([`Client`] or [`Server`]). See the
@@ -1778,7 +2191,12 @@ enum SendGuard<T> {
 /// OBSERVED — yielded to the driver via [`Frames::next`], not merely decoded),
 /// `tunnel_established` (the tunnel reached `Open` — gates yielding [`Frame::Data`],
 /// and stays `true` across a later `Closing`), `tunnel_id` / `roles` / `uni` /
-/// `close_pending`.
+/// `close_pending`, and the GOAWAY identifiers — the peer's
+/// ([`peer_goaway`](Self::peer_goaway)) and our own ([`goaway`](Self::goaway)). A
+/// GOAWAY is not a phase: it changes none (it does not by itself close the
+/// connection, RFC 9114 §7.2.6). It only stops new requests: the client opens none
+/// ([`Error::GoingAway`]), and a server that sent one rejects each new request stream
+/// at or above its identifier.
 ///
 /// ## Transitions (the only places the phase changes)
 ///
@@ -1804,11 +2222,12 @@ enum SendGuard<T> {
 /// | operation | `Created` | `Handshaking` | `Open` | `Closing` / `Failed` |
 /// |---|---|---|---|---|
 /// | [`start`](Self::start) | enqueue setup → `Handshaking` (ring full → `WouldBlock`) | no-op `Ok` | no-op `Ok` | `Err(Closed)` |
-/// | [`open_with`](Self::open_with) (client) | `Err(Closed)` | no peer SETTINGS → `WouldBlock`; not opted in → `ExtendedConnectUnsupported`; else send (field-size; `request_sent` ⇒ no-op `Ok`) | `request_sent` ⇒ no-op `Ok` | `Err(Closed)` |
+/// | [`open_with`](Self::open_with) (client) | `Err(Closed)` | `request_sent` ⇒ no-op `Ok`; a GOAWAY received or sent → `GoingAway`; no peer SETTINGS → `WouldBlock`; not opted in → `ExtendedConnectUnsupported`; else send (field-size) | `request_sent` ⇒ no-op `Ok` | `Err(Closed)` |
 /// | [`accept_with`](Self::accept_with) (server) | `Err(Closed)` | no `request_received` / no peer SETTINGS → `WouldBlock`; else send + establish (field-size) | no-op `Ok` (response already sent) | `Err(Closed)` |
 /// | [`send_data`](Self::send_data) | `Err(Closed)` | `Err(Closed)` | send (no request stream → `Closed`; oversize → `FrameError`; full ring → `WouldBlock`) | `Err(Closed)` |
 /// | [`close`](Self::close) | → `Closing` (+ deferred FIN) | → `Closing` (+ FIN) | → `Closing` (+ FIN) | no-op |
 /// | [`handle_stream_reset`](Self::handle_stream_reset) | → `Closing` + `Reset` (request id only; no FIN) | → `Closing` + `Reset` | → `Closing` + `Reset` | no-op |
+/// | [`goaway`](Self::goaway) | `Err(Closed)` | send GOAWAY (waits for our control stream and its leading SETTINGS; none once a server's request IDs are spent); no phase change | as `Handshaking` | `Closing`: as `Handshaking` once setup was queued, else `Err(Closed)`; `Failed`: `Err(Closed)` |
 ///
 /// The `Created` terminal guard on the send paths enforces setup-before-traffic:
 /// the control stream's SETTINGS must reach the wire before any request / response
@@ -1881,7 +2300,7 @@ enum SendGuard<T> {
 /// | inbound method | dropped-unobserved (`request_abandoned`) |
 /// |---|---|
 /// | [`handle_stream`](Self::handle_stream) (request stream) | validation-only: drives the FSM/gate, NO `Frame::Data` surfaced (the driver never established the tunnel); a clean read stays non-terminal, premature DATA → terminal `MessageError`, a forbidden frame → its FSM error |
-/// | [`handle_stream_fin`](Self::handle_stream_fin) (request stream) | validation-only: a clean FIN surfaces NO `Event::PeerClosed` (the tunnel was never observed / established) and stays non-terminal; a malformed / mid-frame FIN → terminal (`FrameError` / `RequestIncomplete`) |
+/// | [`handle_stream_fin`](Self::handle_stream_fin) (request stream) | validation-only: a clean FIN surfaces NO `Event::PeerClosed` (the tunnel was never observed / established) and stays non-terminal; a malformed / mid-frame FIN → terminal (`FrameError` mid-frame; an incomplete message is `RequestIncomplete` on a server, `MessageError` on a client) |
 ///
 /// Abandonment ITSELF is not a connection failure: a lazy driver dropping an iterator
 /// is not a protocol violation, so readiness simply stays ungranted (server
@@ -1930,8 +2349,11 @@ enum SendGuard<T> {
 /// closing, so a deferred close FIN can target a late request stream), but
 /// rebinding an already-bound role to a *different* id is a duplicate
 /// critical/request stream — it `fail`s the connection without
-/// rebinding; [`handle_stream_fin`](Self::handle_stream_fin) (each id matches at
-/// most one case; an unknown id is ignored) `fail`s on a
+/// rebinding, as does a request on an id that is not client-initiated
+/// bidirectional; [`handle_stream_fin`](Self::handle_stream_fin) (each id matches at
+/// most one case; an unknown unidirectional id or a spent request id is ignored, and
+/// a server-initiated bidirectional id on a client is
+/// [`H3Error::StreamCreation`]) `fail`s on a
 /// connection-fatal FIN (a request stream ending mid-frame, or a critical stream
 /// closing). A clean request-stream FIN is a *half-close*: it enqueues
 /// [`Event::PeerClosed`] (at most once) WITHOUT changing the phase, so local sends
@@ -1983,10 +2405,14 @@ pub struct Connection<
   /// streams the peer opens are tracked in `uni` instead.
   roles: [Option<StreamId>; ROLE_COUNT],
   /// The peer control stream's continuous frame parser (SETTINGS first, then a
-  /// role-aware policy for the push frames; GOAWAY / GREASE skipped; DATA /
-  /// HEADERS / PUSH_PROMISE / reserved / duplicate SETTINGS rejected). See
-  /// [`ControlState`].
+  /// role-aware policy for the push frames; GOAWAY parsed and checked, its
+  /// identifier kept; GREASE skipped; DATA / HEADERS / PUSH_PROMISE / reserved /
+  /// duplicate SETTINGS rejected). See [`ControlState`].
   ctrl: ControlState<'ctrl, CtrlBuf>,
+  /// Incremental parser for the peer's QPACK decoder stream (RFC 9204 §4.4), accepting
+  /// valid `Stream Cancellation` instructions across chunk boundaries while rejecting
+  /// dynamic-table instructions.
+  qpack_dec: QpackDecoderState,
   /// Every inbound (peer-opened) uni stream we are tracking, by id → state.
   /// Bounded at [`UNI_CAP`]; a stream occupies a slot from its first byte
   /// (`Pending`, while its type varint is mid-parse) through classification: a
@@ -2020,6 +2446,59 @@ pub struct Connection<
   /// once the ring drains and the request id is known, so a close is never lost
   /// under backpressure. Cleared the moment the FIN is enqueued (exactly once).
   close_pending: bool,
+  /// Set once [`start`](Self::start) has queued the setup — our control stream with
+  /// its SETTINGS — and never cleared. The phase cannot say so once it is `Closing`,
+  /// which a `close()` before `start` also reaches; [`goaway`](Self::goaway) needs to
+  /// know, because without a control stream its frame could never be sent.
+  setup_queued: bool,
+  /// The identifier of the GOAWAY this endpoint began with [`goaway`](Self::goaway)
+  /// (RFC 9114 §5.2), or `None` before that. Fixed by the first call. A client then
+  /// opens no new request; a server rejects every new request stream at or above it
+  /// (see [`rejected_by_goaway`](Self::rejected_by_goaway)).
+  local_goaway: OptGoAwayId,
+  /// Dedicated transmit slot for this endpoint's own GOAWAY frame, armed by
+  /// [`goaway`](Self::goaway) and scheduled independently of the byte [`TxRing`] so
+  /// a flow-controlled request/response stream cannot delay GOAWAY indefinitely.
+  /// Waits until the driver provides our control stream's id and the leading
+  /// `OpenUni(ControlOut)` SETTINGS transmit has drained.
+  goaway_tx: GoAwayTx,
+  /// Which source the most recent [`poll_transmit`](Self::poll_transmit) lent, so
+  /// [`consume_transmit`](Self::consume_transmit) and implicit acknowledgment apply
+  /// only to that transmit.
+  last_tx: LastTransmit,
+  /// Consecutive stream-abort control signals emitted while GOAWAY or the byte ring
+  /// had work ready, bounded at [`RESET_SIGNAL_BURST`] before yielding a turn.
+  reset_signal_streak: u8,
+  /// An [`Event::GoAway`] is owed for the peer's current GOAWAY identifier (kept in
+  /// `ctrl`): set when a GOAWAY sets or lowers it, cleared when
+  /// [`poll_event`](Self::poll_event) delivers it. A flag rather than a queued event,
+  /// so the notice never takes or waits on a slot of the caller-sized event queue, and
+  /// several lowering GOAWAYs before a poll make one event carrying the lowest.
+  /// `poll_event` drops it once the connection has `Failed`.
+  goaway_event_due: bool,
+  /// Server only: the smallest client-initiated bidirectional stream ID above every
+  /// request stream accepted so far, `0` before the first — the identifier the
+  /// server's GOAWAY carries, so no accepted request is at or above it. Meaningless
+  /// once `request_ids_spent` is set.
+  accept_bound: u64,
+  /// Server only: a request was accepted on the last client-initiated bidirectional
+  /// stream ID, 2^62-4, or on an id past it, so no larger one exists for a GOAWAY to
+  /// carry. [`goaway`](Self::goaway) then sends none: the client can open no further
+  /// request, so none is needed (RFC 9114 §5.2).
+  request_ids_spent: bool,
+  /// FIFO intrusive singly-linked list (`cancel_head`..`cancel_tail`) of parked
+  /// `CancelPending` slots in `streams` by stable 1-based slot index; drains in O(1)
+  /// via direct slot removal, keeps undrained cancellations accounted inside `streams`
+  /// with zero secondary heap queues, and leaves all `pending_resets` inline slots free.
+  cancel_head: Option<core::num::NonZeroUsize>,
+  cancel_tail: Option<core::num::NonZeroUsize>,
+  /// Number of parked `CancelPending` slots currently linked in `cancel_head`..`cancel_tail`,
+  /// bounded at [`MAX_PENDING_PEER_CANCELS`] across every storage tier.
+  cancel_len: u16,
+  /// Fair 1:1 alternation toggle when BOTH `pending_resets` (required) and the
+  /// peer-cancellation list have work ready, preventing steady arrivals in either
+  /// channel from starving older entries in the other.
+  prefer_peer_cancel: bool,
   /// The terminal connection error, recorded by [`fail`](Self::fail) /
   /// [`Phase::fail_into`] when the `Failed` transition happens (the FIRST fatal
   /// error wins). This dedicated slot — NOT the bounded `events` queue — is what
@@ -2050,39 +2529,17 @@ pub struct Connection<
   /// Recording is DEDUPED by stream id (FIRST code wins — exactly-once per RFC 9114
   /// §4.1.2). The slot bookkeeping (free the entry, clear `tunnel_id`) and DATA purge a
   /// recorded reset still needs run in [`reconcile_pending_resets`](Self::reconcile_pending_resets),
-  /// at the head of every `&mut self` entry that can observe the effect
-  /// ([`handle_stream`](Self::handle_stream) / [`poll_transmit`](Self::poll_transmit) /
-  /// the send guards), DECOUPLED from the abort emission — the abort lives in this channel
-  /// regardless of whether the DATA tombstones have drained. A full channel is
-  /// pathological (`RESET_CAP` distinct undrained resets), so it fails the connection
-  /// closed rather than silently dropping an abort.
+  /// at the head of every `&mut self` entry that can observe the effect (the inbound
+  /// entrances, [`reset_stream`](Self::reset_stream), the registration and send paths,
+  /// and [`poll_transmit`](Self::poll_transmit)), DECOUPLED from the abort emission — the
+  /// abort lives in this channel regardless of whether the DATA tombstones have drained.
+  /// A full channel is pathological (`RESET_CAP` distinct undrained resets), so it fails
+  /// the connection closed rather than silently dropping an abort.
   ///
   /// This is the stream-scoped twin of `conn_error` (the connection-fatal slot): a
   /// distinct `Connection` field so the carrier's borrow of it stays disjoint from
   /// `phase` / `events` / `close_pending` / `conn_error`.
   pending_resets: PendingResets,
-  /// Tombstones for reset BIDIRECTIONAL request ids — the set that keeps a just-reset
-  /// request id from re-classifying as a fresh inbound uni stream.
-  ///
-  /// [`handle_stream`](Self::handle_stream) routes by [`StreamStore`] membership, but a
-  /// stream-scoped reset FREES the request entry, so the reset id reads as unknown and
-  /// its next buffered bytes would otherwise fall through to the inbound-uni path and
-  /// misparse their first byte as a uni stream type (a DATA frame's `0x00` aliases the
-  /// control stream type — corrupting control/QPACK state or failing the connection,
-  /// breaking stream-scoped isolation). An id is recorded here at every reset-removal
-  /// site and consulted in `handle_stream` (and `handle_stream_fin`) BEFORE that
-  /// fallthrough, so the late bytes / FIN are absorbed instead. Cleared when the stream
-  /// is reported fully closed, so the set tracks only reset-but-not-yet-closed ids.
-  ///
-  /// STRUCTURAL: a live tombstone is NEVER evicted (that would re-open the
-  /// uni-misclassify bug under churn). The set is bounded by the actual concurrent-stream
-  /// limit — a reset id keeps counting against QUIC `MAX_STREAMS` (derived from the store
-  /// capacity) until closed — so on the heap tiers it grows unbounded with the slab
-  /// `StreamStore`, and on the bare tier it fails the connection closed on overflow rather
-  /// than drop a tombstone (`tombstone_reset`). See [`ResetTombstones`].
-  ///
-  /// [`StreamStore`]: crate::stream_store::StreamStore
-  reset_tombstones: ResetTombstones,
   _ro: PhantomData<fn() -> Ro>,
   _mo: PhantomData<fn() -> Mo>,
   _storage: PhantomData<(
@@ -2240,15 +2697,27 @@ where
       req_seed: Some(request_headers),
       roles: [None; ROLE_COUNT],
       ctrl: ControlState::with_buffer(control_payload),
+      qpack_dec: QpackDecoderState::new(),
       uni: uni_slots,
       events: BoundedQueue::with_buffer(event_slots),
       tx: TxRing::with_buffer(tx_bytes),
       phase: Phase::Created,
       request_sent: false,
       close_pending: false,
+      setup_queued: false,
+      local_goaway: OptGoAwayId::NONE,
+      goaway_tx: GoAwayTx::new(),
+      last_tx: LastTransmit::None,
+      reset_signal_streak: 0,
+      goaway_event_due: false,
+      accept_bound: 0,
+      request_ids_spent: false,
+      cancel_head: None,
+      cancel_tail: None,
+      cancel_len: 0,
+      prefer_peer_cancel: false,
       conn_error: None,
       pending_resets: PendingResets::new(),
-      reset_tombstones: ResetTombstones::new(),
       _ro: PhantomData,
       _mo: PhantomData,
       _storage: PhantomData,
@@ -2286,6 +2755,43 @@ where
   /// gracefully with [`H3Error::FrameError`]).
   pub const fn peer_settings(&self) -> Option<Settings> {
     self.settings_peer
+  }
+
+  /// The identifier the peer's GOAWAY carried (RFC 9114 §5.2), or `None` before the
+  /// peer sent one. If it sent several this is the latest, which is also the lowest:
+  /// an identifier larger than the last is rejected as [`H3Error::IdError`].
+  ///
+  /// - **From a server** (read by a client): a client-initiated bidirectional stream
+  ///   ID. Requests on streams at or above it will not be processed and may be
+  ///   retried on a new connection; those below it may still complete. Once this is
+  ///   `Some` no new request may be opened here:
+  ///   [`open_with`](Connection::open_with) and
+  ///   [`open_request`](Connection::open_request) return [`Error::GoingAway`].
+  /// - **From a client** (read by a server): a push ID. This crate never enables
+  ///   push, so the server has nothing to stop.
+  ///
+  /// Comparing it with a request stream reads that stream's [`StreamId`] as its QUIC
+  /// stream ID (RFC 9000 §2.1), so a driver that relies on it must hand the core the
+  /// real QUIC stream IDs. [`Event::GoAway`] announces each change.
+  pub const fn peer_goaway(&self) -> Option<u64> {
+    self.ctrl.goaway.get()
+  }
+
+  /// Whether this connection takes no new requests because it is shutting down
+  /// (RFC 9114 §5.2): the peer's GOAWAY arrived, or this endpoint began its own with
+  /// [`goaway`](Self::goaway). The client's request-opening paths refuse with
+  /// [`Error::GoingAway`] from then on.
+  const fn going_away(&self) -> bool {
+    self.ctrl.goaway.is_some() || self.local_goaway.is_some()
+  }
+
+  /// Our outbound control stream's id once the driver has provided it.
+  fn control_out_id(&self) -> Option<StreamId> {
+    self
+      .roles
+      .get(StreamRole::ControlOut.index())
+      .copied()
+      .flatten()
   }
 
   /// Whether the CONNECT HEADERS exchange has completed (the tunnel is open).
@@ -2347,6 +2853,7 @@ where
         // leaves the phase `Created` (nothing enqueued) and a retry is single.
         self.enqueue_setup()?;
         self.phase = Phase::Handshaking;
+        self.setup_queued = true;
         Ok(())
       }
     }
@@ -2424,21 +2931,15 @@ where
     self.phase.is_failed()
   }
 
-  /// Whether `id` no longer names a tracked request stream (its [`StreamEntry`] was
-  /// removed from the [`StreamStore`]). Test-only probe: drives the per-stream-reset
-  /// isolation assertions (a reset stream is freed).
+  /// Whether `id` no longer names a live tracked request stream (either removed from
+  /// `streams` or parked in `CancelPending` awaiting its `RESET_STREAM` transmit).
+  /// Test-only probe: drives per-stream-reset isolation assertions.
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
   pub(crate) fn stream_is_gone(&self, id: StreamId) -> bool {
-    self.streams.get(id).is_none()
-  }
-
-  /// The number of live reset tombstones (reset-but-not-yet-closed request ids).
-  /// Test-only probe: a PEER reset is itself the close signal, so it records NO
-  /// tombstone — this drives the assertion that repeated peer resets cannot grow the set
-  /// unbounded (only LOCAL resets, where the peer may still have in-flight bytes, do).
-  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
-  pub(crate) fn reset_tombstone_count(&self) -> usize {
-    self.reset_tombstones.len()
+    self
+      .streams
+      .get(id)
+      .is_none_or(StreamEntry::is_cancel_pending)
   }
 
   /// The graceful-close phase transition `{Created, Handshaking, Open} → Closing`.
@@ -2503,15 +3004,32 @@ where
   /// for the inbound request stream the peer opens (server side).
   ///
   /// For [`StreamRole::Request`] this inserts a fresh per-stream [`StreamEntry`]
-  /// (its recv FSM + lifecycle markers) into the [`StreamStore`] under `id`. Unlike
-  /// the critical streams, a request stream is **not** write-once-singular: each new
-  /// request `id` gets its own store entry (the multi-stream core). Re-providing the
-  /// SAME request `id` re-binds in place (idempotent). At store capacity the insert
-  /// is dropped and the overflow stream reset with [`H3Error::RequestRejected`] (a
-  /// `RESET_STREAM` transmit) — NOT connection-fatal: the peer learns the request was
-  /// rejected while the connection stays live. On a [`Tunnel`] connection the FIRST
-  /// request id also records `tunnel_id`, the CONNECT tunnel-slot pointer the tunnel
-  /// send paths use; a [`General`] connection records no tunnel pointer.
+  /// (its recv FSM + lifecycle markers) into the [`StreamStore`] under `id`, which must
+  /// be a client-initiated bidirectional stream ID (RFC 9114 §6.1): any other `id` is a
+  /// stream-creation error, treated like a duplicate critical stream below — the
+  /// connection is `fail`ed with [`Event::ConnError`]`(`[`H3Error::StreamCreation`]`)`
+  /// and nothing is registered.
+  /// Unlike the critical streams, a request stream is **not** write-once-singular: each
+  /// new request `id` gets its own store entry (the multi-stream core). At store capacity
+  /// the insert is dropped and the overflow stream is aborted in both directions,
+  /// `RESET_STREAM` then `STOP_SENDING` (RFC 9114 §4.1.1), with
+  /// [`H3Error::RequestRejected`] on a server or [`H3Error::RequestCancelled`] on a
+  /// client (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for servers). That is NOT
+  /// connection-fatal, unless the reset channel already holds four required aborts that
+  /// [`poll_transmit`](Self::poll_transmit) has not yet sent: recording this one then
+  /// fails the connection with [`H3Error::ExcessiveLoad`]. On a
+  /// [`Tunnel`] connection the FIRST request id also records `tunnel_id`, the CONNECT
+  /// tunnel-slot pointer the tunnel send paths use; a [`General`] connection records no
+  /// tunnel pointer.
+  ///
+  /// The driver provides each request stream ONCE per QUIC stream. Re-providing the SAME
+  /// request `id` is an idempotent no-op while its entry is live or its abort is still
+  /// pending (recorded but not yet polled). Re-providing it after that abort was polled
+  /// breaks this contract: the core keeps no record of spent ids, so the call registers a
+  /// fresh entry, and the stream's later bytes may fail the connection (for example DATA
+  /// before HEADERS is [`H3Error::FrameUnexpected`]) — never a panic. RFC 9000 §2.1 forbids
+  /// the QUIC stack to reuse a stream ID, so a driver that takes its ids from the stack
+  /// never re-provides one.
   ///
   /// Binding a *critical* (control / QPACK) role stays write-once: each maps to
   /// exactly one stream id for the connection's lifetime. Re-providing the SAME
@@ -2546,11 +3064,18 @@ where
     }
     // Reconcile any deferred stream-scoped reset FIRST, so a request stream a prior
     // `Frames` carrier condemned is freed before the membership check in
-    // `provide_request_stream` below. Otherwise a condemned `id` would read as an
-    // idempotent re-provide (kept as-is) while its abort is still queued; reconciling
-    // first lets a same-id re-provide register a clean fresh stream instead.
+    // `provide_request_stream` below. Its abort stays recorded, so a same-id re-provide
+    // inside that pending window is refused rather than read as a live re-provide.
     self.reconcile_pending_resets();
     if role.is_request() {
+      // Only a client-initiated bidirectional stream carries a request (RFC 9114 §6.1),
+      // so every id in `streams` has that type and an inbound entrance can route a
+      // store-absent id by its type alone. Any other id is a stream-creation error,
+      // the treatment a duplicate critical stream gets below.
+      if !is_client_bidi(id.get()) {
+        self.fail(H3Error::StreamCreation);
+        return;
+      }
       // The error scope and establish split derive from the connection's `Mode` marker
       // (`Mo::IS_TUNNEL`), the single source of truth — not a per-entry guess. On a
       // `Tunnel` connection the FIRST request id records the `tunnel_id` pointer (so a
@@ -2577,6 +3102,7 @@ where
     }
     if let Some(slot) = self.roles.get_mut(role.index()) {
       *slot = Some(id);
+      self.tx.bind_open_uni(role, id);
     }
   }
 
@@ -2584,10 +3110,12 @@ where
   /// the [`StreamStore`] (seeding the FIRST entry's recv-FSM buffer from the
   /// construction-time `req_seed`, additional entries from `ReqBuf::default()`), and —
   /// on a [`Tunnel`] connection only — records the CONNECT tunnel-slot pointer
-  /// `tunnel_id` the first time. A re-provided id re-binds in place; an at-capacity
-  /// insert is dropped and the overflow stream reset with [`H3Error::RequestRejected`]
-  /// via [`enqueue_stream_reset`](Self::enqueue_stream_reset) (not connection-fatal). See
-  /// [`provide_stream`](Self::provide_stream).
+  /// `tunnel_id` the first time. A re-provide is a no-op while the id's entry is live or
+  /// its abort is still pending (the single-use contract on
+  /// [`provide_stream`](Self::provide_stream)); an at-capacity insert is dropped and the
+  /// overflow stream reset with [`H3Error::RequestRejected`] via
+  /// [`enqueue_stream_reset`](Self::enqueue_stream_reset) (not connection-fatal). The
+  /// caller has already checked that `id` is client-initiated bidirectional.
   ///
   /// Returns the [`RequestRegister`] outcome so a caller that also enqueues request
   /// HEADERS ([`open_request`](Self::open_request)) can tell an accepted/idempotent
@@ -2606,20 +3134,36 @@ where
     TxBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
-    // REJECT a reused id whose prior stream is RESET-but-not-yet-closed (still
-    // tombstoned). A QUIC stream id is single-use (RFC 9114 §4.1): a reset bidi id
-    // must NOT register a fresh entry — its late buffered bytes are still being
-    // absorbed by the tombstone, and the driver was told the stream was reset. No new
-    // entry, no RESET (it is already tombstoned/reset), no `tunnel_id`. The peer's
-    // (or driver's) re-use of a spent id is refused here; `open_request` pre-checks the
-    // same set and reports `StreamCreation`.
-    if self.reset_tombstones.contains(id) {
+    // REFUSE a re-provide inside the id's abort window: its reset is recorded but not yet
+    // polled, so the stream is spent and a fresh entry must not sit behind the queued
+    // abort. No new entry, no second RESET, no `tunnel_id`. `open_request` pre-checks the
+    // same window and reports `StreamCreation`. Once the abort is polled the core keeps
+    // no record of the id; single use is then the driver's contract (see
+    // `provide_stream`).
+    if self.pending_resets.contains(id) {
       return RequestRegister::Rejected;
     }
     // Idempotent re-provide of an already-registered LIVE request id: the entry (and
-    // its in-flight recv FSM) is kept as-is.
-    if self.streams.get(id).is_some() {
-      return RequestRegister::Inserted;
+    // its in-flight recv FSM) is kept as-is. A `CancelPending` entry is already dead and
+    // awaiting its local `RESET_STREAM`, so refuse re-registration identically to
+    // `pending_resets.contains(id)`.
+    if let Some(entry) = self.streams.get(id) {
+      return if entry.is_cancel_pending() {
+        RequestRegister::Rejected
+      } else {
+        RequestRegister::Inserted
+      };
+    }
+    // A server that sent GOAWAY rejects each NEW request stream at or above the
+    // identifier it sent. RFC 9114 §5.2: "Requests or pushes with the indicated
+    // identifier or greater are rejected (Section 4.1.1) by the sender of the GOAWAY."
+    // Only a server's GOAWAY carries a stream ID (a client's carries a push ID), so a
+    // client's own GOAWAY rejects none of its requests. This runs after the live
+    // re-provide above, so a request accepted before the GOAWAY is never rejected by it,
+    // and before the seed buffer is taken, so a rejection consumes nothing.
+    if self.rejected_by_goaway(id) {
+      self.reject_after_goaway(id);
+      return RequestRegister::Rejected;
     }
     // The CONNECT tunnel preallocates exactly one recv FSM, seeded at construction; the
     // first request id takes that buffer. Additional concurrent streams mint a fresh,
@@ -2628,7 +3172,10 @@ where
     // first HEADERS with `FrameError`. (A borrowed-buffer connection's `fresh` is an
     // empty slice, so it supports only the seeded tunnel stream — bare multi-stream
     // buffering is a later task.)
-    let buf = self.req_seed.take().unwrap_or_else(ReqBuf::fresh);
+    let (buf, seeded) = match self.req_seed.take() {
+      Some(buf) => (buf, true),
+      None => (ReqBuf::fresh(), false),
+    };
     // Seed the send half-FSM by role: a CLIENT registers a stream only when it has
     // already enqueued the request HEADERS (`open_request` / `open_with`), so it starts
     // in `RequestSent` (request body may follow); an inbound SERVER request stream has
@@ -2638,30 +3185,255 @@ where
     } else {
       SendState::Idle
     };
-    let entry = StreamEntry::new(Stream::with_buffer(buf), send);
-    if self.streams.insert(id, entry).is_err() {
-      // At store capacity: drop the overflow stream and reset it with
-      // `H3_REQUEST_REJECTED` so the peer learns the request was not accepted (and may
-      // retry it). The entry was never inserted, so `reset_stream`'s `streams.remove`
-      // would no-op — record the abort directly via `enqueue_stream_reset`, which puts it
-      // in the dedicated reset channel (purge is a no-op: an uninserted id has no queued
-      // DATA). `poll_transmit` emits it FIRST and unconditionally — never byte-ring-gated,
-      // so it is delivered even under a full ring (RFC 9114 §4.1 — `H3_REQUEST_REJECTED`
-      // lets the peer safely retry). NOT connection-fatal; the driver also bounds
-      // concurrency via QUIC `MAX_STREAMS`.
-      self.enqueue_stream_reset(id, H3Error::RequestRejected.code());
-      // The rejected id was never inserted, so it is absent from the store exactly like a
-      // freed reset id: tombstone it so the peer's already-in-flight bytes on this id are
-      // absorbed, not misparsed as a fresh inbound uni stream (see `reset_tombstones`).
-      self.tombstone_reset(id);
+    let entry = StreamEntry::new(Stream::with_buffer(buf), send, seeded);
+    if let Err(returned) = self.streams.insert(id, entry) {
+      if returned.seeded
+        && let Some(buf) = returned.fsm.into_buffer()
+      {
+        self.req_seed = Some(buf);
+      }
+      // If a tunnel client already queued / partly wrote an `OpenRequest` for this
+      // stream, bind it to `id` BEFORE enqueueing the capacity reset so `purge_stream`
+      // drops any remaining HEADERS suffix and `poll_transmit` never offers stale
+      // request bytes after `RESET_STREAM`.
+      if Mo::IS_TUNNEL && Ro::IS_CLIENT && self.tunnel_id.is_none() {
+        self.tx.bind_open_request(id);
+      }
+      // At store capacity: drop the overflow stream and abort BOTH directions
+      // (`RESET_STREAM` then `STOP_SENDING`, RFC 9114 §4.1.1) — `H3_REQUEST_REJECTED`
+      // on a server (unprocessed request, safely retriable) or `H3_REQUEST_CANCELLED` on
+      // a client (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for servers). The entry
+      // was never inserted, so `reset_stream`'s `streams.remove` would no-op — record the
+      // abort directly via `enqueue_stream_reset`, which puts it in the dedicated reset
+      // channel (and purges any bound `OpenRequest` suffix). `poll_transmit` emits it
+      // FIRST and unconditionally — never byte-ring-gated, so it is delivered even under
+      // a full ring. NOT connection-fatal; the driver also bounds concurrency via QUIC
+      // `MAX_STREAMS`.
+      // The rejected id was never inserted, so it is absent from the store like a freed
+      // reset id: the inbound entrances absorb the peer's already-in-flight bytes on it
+      // by its type (a store-absent request id), never as a fresh uni stream.
+      self.enqueue_stream_reset(id, Self::capacity_overflow_error().code(), true);
+      if self.phase.is_failed() {
+        return RequestRegister::Failed;
+      }
       return RequestRegister::Rejected;
     }
     // On a `Tunnel` connection the first registered request id names the single CONNECT
     // tunnel slot. A `General` connection records no tunnel pointer (per-stream scoped).
+    // Bind any outstanding `OpenRequest` transmit to `Existing(id)` so a partial write
+    // resumes on this stream and a later `reset_stream(id, ..)` purges its remainder.
     if Mo::IS_TUNNEL && self.tunnel_id.is_none() {
       self.tunnel_id = Some(id);
+      if Ro::IS_CLIENT {
+        self.tx.bind_open_request(id);
+      }
+    }
+    // An accepted request: a server's GOAWAY must stay above it (see `goaway`), however
+    // long ago the request completed, so the bound only grows. A request on the last
+    // client-initiated bidirectional stream ID leaves no larger one: record that the
+    // IDs are spent rather than let the bound saturate onto the accepted request.
+    if !Ro::IS_CLIENT {
+      match next_request_stream_id(id.get()) {
+        Some(next) => self.accept_bound = self.accept_bound.max(next),
+        None => self.request_ids_spent = true,
+      }
     }
     RequestRegister::Inserted
+  }
+
+  /// Removes `id` from `streams`, recycling the seeded HEADERS accumulator buffer back
+  /// into `req_seed` if this entry owned it so the next sequential request stream on a
+  /// borrowed-buffer connection can reuse it.
+  fn remove_stream(&mut self, id: StreamId) -> Option<RemovedStream> {
+    let entry = self.streams.remove(id)?;
+    let peer_open = !entry.peer_closed && !entry.peer_fin_pending;
+    if entry.seeded
+      && let Some(buf) = entry.fsm.into_buffer()
+    {
+      self.req_seed = Some(buf);
+    }
+    Some(RemovedStream { peer_open })
+  }
+
+  /// Removes the stream at stable slot `idx` in O(1), recycling its seeded HEADERS
+  /// accumulator buffer back into `req_seed` if owned and clearing `tunnel_id` if it
+  /// matched the removed stream.
+  fn remove_stream_at(&mut self, idx: usize) {
+    let Some((id, entry)) = self.streams.remove_at(idx, StoreToken::new()) else {
+      return;
+    };
+    if entry.seeded
+      && let Some(buf) = entry.fsm.into_buffer()
+    {
+      self.req_seed = Some(buf);
+    }
+    if self.tunnel_id == Some(id) {
+      self.tunnel_id = None;
+    }
+  }
+
+  /// Schedules a local `RESET_STREAM(H3_REQUEST_CANCELLED)` (without `STOP_SENDING`)
+  /// for the peer-reset `General` stream at already-resolved stable slot `idx` whose
+  /// local send half had not yet finished on the wire, immediately recycling any seeded
+  /// HEADERS buffer (and dropping any unseeded recv buffer).
+  ///
+  /// Kept strictly separate from `pending_resets` on every storage tier so peer
+  /// cancellations never occupy the bounded inline slots required by application
+  /// `reset_stream`, carrier errors, or capacity backstops regardless of callback order:
+  /// the stream parks in place inside its existing `streams` slot (`CancelPending`),
+  /// stays counted against `streams` until emitted with an explicit cap of
+  /// [`MAX_PENDING_PEER_CANCELS`] (failing closed with [`H3Error::ExcessiveLoad`] if
+  /// transport stream closures outpace transmit polling), and links its stable 1-based
+  /// slot index onto the FIFO `cancel_head`..`cancel_tail` list for O(1) direct removal
+  /// in `poll_transmit`.
+  ///
+  /// The stream has no abort recorded in `pending_resets`: the only caller,
+  /// [`handle_stream_reset`](Self::handle_stream_reset), has reconciled deferred resets
+  /// and found it live, and registration refuses an id whose abort is pending.
+  fn schedule_peer_reset_cancel(&mut self, idx: usize)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    if self.cancel_len >= MAX_PENDING_PEER_CANCELS {
+      self.remove_stream_at(idx);
+      self.fail(H3Error::ExcessiveLoad);
+      return;
+    }
+    let Some(slot_tag) = idx.checked_add(1).and_then(core::num::NonZeroUsize::new) else {
+      return;
+    };
+    let Some(entry) = self.streams.get_at_mut(idx, StoreToken::new()) else {
+      return;
+    };
+    let reclaimed = entry.fsm.replace_with_cancel(None);
+    if entry.seeded {
+      if let Some(buf) = reclaimed {
+        self.req_seed = Some(buf);
+      }
+      entry.seeded = false;
+    }
+    entry.peer_closed = true;
+    if let Some(tail_tag) = self.cancel_tail {
+      let tail_idx = tail_tag.get().saturating_sub(1);
+      if let Some(tail) = self.streams.get_at_mut(tail_idx, StoreToken::new()) {
+        tail.fsm.set_next_cancel(Some(slot_tag));
+      }
+      self.cancel_tail = Some(slot_tag);
+    } else {
+      self.cancel_head = Some(slot_tag);
+      self.cancel_tail = Some(slot_tag);
+    }
+    self.cancel_len = self.cancel_len.saturating_add(1);
+  }
+
+  /// Whether at least one parked peer-reset cancellation awaits transmission (O(1)).
+  const fn has_peer_cancel(&self) -> bool {
+    self.cancel_head.is_some()
+  }
+
+  /// Pops the oldest parked peer-reset cancellation in strict FIFO order via O(1)
+  /// direct slot removal, freeing its `streams` slot.
+  fn take_peer_cancel(&mut self) -> Option<StreamId> {
+    let head_tag = self.cancel_head?;
+    let head_idx = head_tag.get().saturating_sub(1);
+    let (id, entry) = self.streams.remove_at(head_idx, StoreToken::new())?;
+    self.cancel_head = entry.fsm.next_cancel();
+    if self.cancel_head.is_none() {
+      self.cancel_tail = None;
+    }
+    self.cancel_len = self.cancel_len.saturating_sub(1);
+    if self.tunnel_id == Some(id) {
+      self.tunnel_id = None;
+    }
+    Some(id)
+  }
+
+  /// Pops the next required stream-abort signal (`RESET_STREAM` or `STOP_SENDING`) from
+  /// `pending_resets` (required entries) or the peer-cancellation list, strictly FIFO
+  /// within each channel and alternating 1:1 when both have work ready.
+  fn pop_required_reset(&mut self) -> Option<StreamKind> {
+    let has_inline_req = self.pending_resets.has_required();
+    let has_peer_cancel = self.has_peer_cancel();
+    if !has_inline_req && !has_peer_cancel {
+      return None;
+    }
+    let take_peer = has_peer_cancel && (!has_inline_req || self.prefer_peer_cancel);
+    if has_inline_req && has_peer_cancel {
+      self.prefer_peer_cancel = !self.prefer_peer_cancel;
+    }
+    if take_peer {
+      self.take_peer_cancel().map(|id| StreamKind::ResetStream {
+        id,
+        code: H3Error::RequestCancelled.code(),
+      })
+    } else {
+      self.pending_resets.pop_required()
+    }
+  }
+
+  /// Maps a request-stream FIN error to the wire error code permitted for this role.
+  /// RFC 9114 §8.1 defines `H3_REQUEST_INCOMPLETE` (`0x010d`) as a server's view of a
+  /// client's stream: "The client's stream terminated without containing a fully formed
+  /// request." So a client, `General` or `Tunnel`, whose server ended the stream before
+  /// a final response uses `H3_MESSAGE_ERROR` (`0x010e`) instead: a `General` client
+  /// resets the stream with it, and a `Tunnel` client fails the connection with it.
+  /// Mid-frame truncation stays `H3_FRAME_ERROR`.
+  const fn map_stream_fin_error(error: H3Error) -> H3Error {
+    if Ro::IS_CLIENT && matches!(error, H3Error::RequestIncomplete) {
+      H3Error::MessageError
+    } else {
+      error
+    }
+  }
+
+  /// Error code for a local `StreamStore` capacity overflow: RFC 9114 §4.1.1 reserves
+  /// `H3_REQUEST_REJECTED` for servers rejecting an unprocessed request; a client
+  /// cancelling its own overflow stream sends `H3_REQUEST_CANCELLED`.
+  const fn capacity_overflow_error() -> H3Error {
+    if Ro::IS_CLIENT {
+      H3Error::RequestCancelled
+    } else {
+      H3Error::RequestRejected
+    }
+  }
+
+  /// Whether this server rejects the new request stream `id` for arriving at or above
+  /// its GOAWAY identifier (RFC 9114 §5.2): a client-initiated bidirectional stream ID
+  /// (RFC 9000 §2.1) at or above `local_goaway`. Never true on a client, whose GOAWAY
+  /// carries a push ID. The caller has already looked `id` up and found no entry, so an
+  /// accepted request — always below the identifier (see [`goaway`](Self::goaway)) —
+  /// never reads as rejected. A rejected id is never registered, so its late bytes and
+  /// close reach the inbound entrances as a store-absent request id and are absorbed by
+  /// its type, with no per-stream state.
+  fn rejected_by_goaway(&self, id: StreamId) -> bool {
+    !Ro::IS_CLIENT
+      && is_client_bidi(id.get())
+      && self
+        .local_goaway
+        .get()
+        .is_some_and(|limit| id.get() >= limit)
+  }
+
+  /// Rejects the new request stream `id`, which arrived at or above this server's
+  /// GOAWAY identifier (RFC 9114 §5.2), with `H3_REQUEST_REJECTED`: the request was not
+  /// processed, which is what that code says (RFC 9114 §4.1.1), so the client may retry
+  /// it on another connection. Both directions are aborted — `RESET_STREAM`, then
+  /// `STOP_SENDING` so a request still sending its body stops — as RFC 9114 §4.1.1
+  /// recommends for a cancelled request.
+  ///
+  /// The id is never registered, so it needs no per-stream state: its late bytes and
+  /// close are absorbed as a store-absent request id. The explicit abort is best effort,
+  /// unlike the capacity backstop's: RFC 9114 §5.2 asks for it with a SHOULD, "in order
+  /// to clean up transport state", and the GOAWAY has already told the peer that this
+  /// stream will not be processed. So a reset channel full of other aborts skips it
+  /// rather than failing a graceful shutdown with `H3_EXCESSIVE_LOAD` when a burst of
+  /// requests was in flight, and a required reset may later take its place.
+  fn reject_after_goaway(&mut self, id: StreamId) {
+    if !self.phase.is_failed() {
+      let _ = self
+        .pending_resets
+        .record_rejection(id, H3Error::RequestRejected.code());
+    }
   }
 
   /// Resets request stream `id` with application error `code`: records the abort in the
@@ -2671,7 +3443,10 @@ where
   /// [`StreamStore`] slot, and leaves the connection and every OTHER stream live. This
   /// is the stream-scoped counterpart to the connection-fatal `fail` transition: the
   /// connection `phase` is unchanged (it stays `Open` / `Handshaking` / `Closing`) and
-  /// no [`Event::ConnError`] is enqueued.
+  /// no [`Event::ConnError`] is enqueued — unless the reset channel is full. It holds
+  /// four required aborts that [`poll_transmit`](Self::poll_transmit) has not yet sent
+  /// (a best-effort GOAWAY rejection gives up its place to one), and recording a fifth
+  /// fails the connection with [`H3Error::ExcessiveLoad`] rather than drop the abort.
   ///
   /// Used for stream-scoped errors on a GENERAL (non-tunnel) request stream — a
   /// malformed message / validator violation / premature DATA (RFC 9114 §4.1.2) — and
@@ -2679,14 +3454,16 @@ where
   /// is connection-fatal instead (one tunnel = one connection), failing the whole
   /// connection rather than resetting here.
   ///
-  /// A no-op if `id` is not a tracked request stream or the connection is already
-  /// `Failed` (a reset is moot then, and a stale `RESET_STREAM` must not follow the
-  /// terminal `ConnError`). If `id` was the tunnel-slot pointer (`tunnel_id`) it is
+  /// A no-op if `id` is not a tracked request stream, if the peer reset it and it is
+  /// parked until our `RESET_STREAM(H3_REQUEST_CANCELLED)` is sent (see
+  /// [`handle_stream_reset`](Self::handle_stream_reset)), or if the connection is
+  /// already `Failed` (a reset is moot then, and a stale `RESET_STREAM` must not follow
+  /// the terminal `ConnError`). If `id` was the tunnel-slot pointer (`tunnel_id`) it is
   /// cleared.
   ///
-  /// EXACTLY-ONCE (RFC 9114 §4.1.2 — at most one `RESET_STREAM` per stream): a
-  /// carrier-recorded reset for `id` is reconciled FIRST (its slot freed + DATA purged),
-  /// so a stream a `Frames` carrier already condemned is gone from `streams` before the
+  /// EXACTLY-ONCE (RFC 9114 §4.1.2 — at most one `RESET_STREAM` per stream): pending
+  /// carrier-recorded resets are reconciled FIRST (their slots freed + DATA purged), so
+  /// a stream a `Frames` carrier already condemned is gone from `streams` before the
   /// membership check below. As a second guard, an `id` already in the reset channel is
   /// left to that recorded abort — the FIRST code wins; this call does not record a
   /// second with a possibly-different `code`.
@@ -2699,46 +3476,75 @@ where
     if self.phase.is_failed() {
       return;
     }
-    // Reconcile any deferred reset for `id` (and every other condemned stream) before
-    // touching `streams`: a carrier reset's slot bookkeeping runs here (entry removed,
-    // DATA purged) while its abort stays recorded in the channel, so the `remove` below
-    // sees `id` as already gone.
+    // Reconcile deferred resets before touching `streams`: a carrier reset for `id` has
+    // its slot freed and DATA purged here while its original abort stays recorded in
+    // `pending_resets`, where `reset_live_stream` finds it.
     self.reconcile_pending_resets();
+    // A parked peer-reset cancellation (`CancelPending`) already owns this stream's
+    // single abort.
+    if self
+      .streams
+      .get(id)
+      .is_some_and(StreamEntry::is_cancel_pending)
+    {
+      return;
+    }
+    self.reset_live_stream(id, code);
+  }
+
+  /// The part of [`reset_stream`](Self::reset_stream) after its store-backed guard:
+  /// unless a reset for `id` is already recorded, frees `id`'s slot (clearing
+  /// `tunnel_id` if it pointed at `id`) and records the abort. A no-op if `id` has no
+  /// entry.
+  ///
+  /// The caller has checked that the connection is not `Failed`, reconciled deferred
+  /// resets, and found that `id` is not a parked `CancelPending` cancellation.
+  /// [`handle_stream_fin`](Self::handle_stream_fin) knows all three from its entrance
+  /// and its one lookup, so its stream-scoped resets call this directly and search the
+  /// store only to remove the entry.
+  fn reset_live_stream(&mut self, id: StreamId, code: u64)
+  where
+    TxBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
+  {
     // A reset for `id` already recorded already owns this stream's single abort — do not
     // record a duplicate with a different code (first code wins).
     if self.pending_resets.contains(id) {
       return;
     }
-    if self.streams.remove(id).is_some() {
+    if let Some(removed) = self.remove_stream(id) {
       if self.tunnel_id == Some(id) {
         self.tunnel_id = None;
       }
-      // Tombstone the freed request id so late buffered bytes are absorbed, not
-      // re-classified as a fresh inbound uni stream (see `reset_tombstones`).
-      self.tombstone_reset(id);
-      self.enqueue_stream_reset(id, code);
+      // Request `STOP_SENDING` only while the peer's sending half is open: once it ended
+      // via FIN or RESET there is nothing left to stop (RFC 9114 §4.1.1 / RFC 9000 §3.5).
+      // The freed id's late bytes and close are absorbed by its type (a store-absent
+      // request id), so no per-stream state outlives the entry.
+      self.enqueue_stream_reset(id, code, removed.peer_open);
     }
   }
 
-  /// Records `id`'s abort into the dedicated reset channel and purges the stream's
-  /// already-queued ordinary transmits ([`Existing(id)`](StreamKind::Existing) DATA/FIN,
-  /// freeing held bodies) from the byte [`TxRing`], so no stale same-stream transmit is
-  /// ever yielded once the stream is reset (RFC 9114 §4.1.2). The abort itself is emitted
-  /// LATER, directly from the channel by [`poll_transmit`](Self::poll_transmit) — never
-  /// from the byte ring — so it can never be ring-slot-gated, dropped, or stranded behind
-  /// a held front transmit. The purge is therefore DECOUPLED from the abort: it only
-  /// drops stale DATA and neither gates nor is gated by emission.
+  /// Records `id`'s abort into the dedicated reset channel (`RESET_STREAM`, and
+  /// `STOP_SENDING` too when `stop` is true, e.g. capacity cancellation per RFC 9114
+  /// §4.1.1) and purges the stream's already-queued ordinary transmits
+  /// ([`Existing(id)`](StreamKind::Existing) DATA/FIN, freeing held bodies) from the
+  /// byte [`TxRing`], so no stale same-stream transmit is ever yielded once the stream
+  /// is reset (RFC 9114 §4.1.2). The abort itself is emitted LATER, directly from the
+  /// channel by [`poll_transmit`](Self::poll_transmit) — never from the byte ring — so
+  /// it can never be ring-slot-gated, dropped, or stranded behind a held front
+  /// transmit. The purge is therefore DECOUPLED from the abort: it only drops stale
+  /// DATA and neither gates nor is gated by emission.
   ///
   /// Requires NO existing [`StreamStore`] entry — the capacity backstop's at-capacity
-  /// stream was never inserted, yet must still be reset on the wire (RFC 9114 §4.1 —
-  /// `H3_REQUEST_REJECTED` lets the peer retry); its purge is a harmless no-op (an
-  /// uninserted id queued no DATA). Callers do their own slot bookkeeping first (free the
-  /// entry, clear `tunnel_id`). A no-op when already `Failed` (a reset is moot — a stale
-  /// `RESET_STREAM` must not follow the terminal `ConnError`). Recording is deduped by id
-  /// (FIRST code wins); a full channel is pathological (`RESET_CAP` distinct undrained
-  /// resets), so the connection fails closed ([`H3Error::ExcessiveLoad`]) rather than
-  /// silently dropping the abort.
-  fn enqueue_stream_reset(&mut self, id: StreamId, code: u64)
+  /// stream was never inserted, yet must still be aborted on the wire; its purge drops
+  /// any bound `OpenRequest` suffix (or no-ops if none was queued). Callers do their
+  /// own slot bookkeeping first, so the recorded entry is marked already-reconciled.
+  /// A no-op when already `Failed` (a reset is moot — a stale
+  /// `RESET_STREAM` must not follow the terminal `ConnError`). Recording is deduped by
+  /// id (FIRST code wins); a full channel is pathological (`RESET_CAP` distinct
+  /// undrained resets), so the connection fails closed ([`H3Error::ExcessiveLoad`])
+  /// rather than silently dropping the abort.
+  fn enqueue_stream_reset(&mut self, id: StreamId, code: u64, stop: bool)
   where
     TxBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
@@ -2749,86 +3555,69 @@ where
     // Purge the stream's queued DATA/FIN so `poll` never yields stale same-stream bytes;
     // decoupled from the abort, which emits from the channel below.
     self.tx.purge_stream(id);
-    if !self.pending_resets.record(id, code) {
+    if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+      self.last_tx = LastTransmit::None;
+    }
+    if !self.pending_resets.record_reconciled(id, code, stop) {
       self.fail(H3Error::ExcessiveLoad);
     }
   }
 
-  /// Reconciles the dedicated reset channel against `streams` / the transmit ring,
-  /// idempotently, WITHOUT emitting (or removing) any abort. For every recorded reset it
-  /// frees the [`StreamStore`] slot (clearing the tunnel-slot pointer `tunnel_id` if it
-  /// matched) and purges the stream's already-queued DATA/FIN from the ring. The recorded
-  /// aborts stay in the channel; [`poll_transmit`](Self::poll_transmit) emits them.
+  /// Reconciles any NOT-YET-RECONCILED entries in the dedicated reset channel against
+  /// `streams` and the transmit ring, ONE-SHOT per reset, WITHOUT emitting (or removing)
+  /// any abort. For each unreconciled deferred carrier reset it frees the
+  /// [`StreamStore`] slot (clearing the tunnel-slot pointer `tunnel_id` if it matched),
+  /// purges the stream's already-queued DATA/FIN from the ring, and clears a pending
+  /// `STOP_SENDING` when the peer's sending half had already ended
+  /// (`peer_closed || peer_fin_pending`). None of these steps can fail the connection
+  /// (with no `EventBuf` bound, `fail` is out of reach), so an entrance's own `Failed`
+  /// check still holds after reconciling.
   ///
-  /// Run at the head of every `&mut self` entry that can observe the effect —
-  /// [`handle_stream`](Self::handle_stream), [`poll_transmit`](Self::poll_transmit), the
-  /// send guards — so a stream the lending [`Frames`] carrier condemned (it holds only
-  /// disjoint per-entry borrows, not `streams` / `tx`, so it could only record the abort)
-  /// reads as GONE before the driver looks: `send_data_on` / `send_response` on it are
-  /// rejected, and no stale same-stream DATA precedes the abort. Idempotent — `remove`
-  /// no-ops on an already-freed slot and re-purging already-tombstoned slots is harmless —
-  /// so running it on every entry is safe. (`poll_event` does not call it: a stream reset
-  /// produces no `Event` — except the fail-closed [`H3Error::ExcessiveLoad`] a bare-tier
-  /// tombstone overflow would raise, which `poll_event` never needs to trigger.)
+  /// Run at the head of every `&mut self` entry that can observe the effect — the inbound
+  /// entrances ([`handle_stream`](Self::handle_stream),
+  /// [`handle_stream_fin`](Self::handle_stream_fin),
+  /// [`handle_stream_reset`](Self::handle_stream_reset)), [`reset_stream`](Self::reset_stream),
+  /// [`provide_stream`](Self::provide_stream), the send guards and
+  /// [`poll_transmit`](Self::poll_transmit) — so a stream the lending [`Frames`] carrier
+  /// condemned (it holds only disjoint per-entry borrows, not `streams` / `tx`, so it
+  /// could only record the abort) reads as GONE before the driver looks. A deferred reset
+  /// is therefore reconciled at whichever entrance comes first, whatever stream that
+  /// entrance is about; that changes only when its slot is freed and its queue purged,
+  /// never which signals are emitted or with what codes.
   fn reconcile_pending_resets(&mut self)
   where
     TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
   {
-    // Snapshot the ids first so the per-id `&mut self` store / ring calls below do not
-    // hold a borrow of `pending_resets`. At most `RESET_CAP` ids; the aborts stay
-    // recorded for `poll_transmit` to emit.
-    for id in self.pending_resets.ids().into_iter().flatten() {
-      // Free the slot (idempotent) so a condemned stream's id reads as gone at the send
-      // guards, and clear the tunnel-slot pointer if this was it. The carrier could not
-      // do this in place; the capacity backstop already did (its stream was never
-      // inserted), so this no-ops there.
-      if self.streams.remove(id).is_some() && self.tunnel_id == Some(id) {
-        self.tunnel_id = None;
-      }
-      // Drop the stream's queued DATA/FIN so `poll` never yields stale same-stream bytes
-      // ahead of (or after) the abort. Decoupled from emission — purging here does not
-      // gate the abort, which `poll_transmit` emits from the channel regardless.
-      self.tx.purge_stream(id);
-      // Tombstone the freed request id so its late buffered bytes are absorbed rather
-      // than re-classified as a fresh inbound uni stream (see `reset_tombstones`).
-      self.tombstone_reset(id);
+    // Snapshot and mark unreconciled ids first so the per-id `&mut self` store / ring
+    // calls below do not hold a borrow of `pending_resets`. At most `RESET_CAP` ids; the
+    // aborts stay recorded for `poll_transmit` to emit.
+    for id in self
+      .pending_resets
+      .take_unreconciled_ids()
+      .into_iter()
+      .flatten()
+    {
+      self.finish_reconcile_reset(id);
     }
   }
 
-  /// Records a reset BIDIRECTIONAL request `id` as a tombstone so its late buffered bytes
-  /// (or FIN) — delivered after the reset already freed the [`StreamStore`] entry — are
-  /// ABSORBED by [`handle_stream`](Self::handle_stream) / [`handle_stream_fin`](Self::handle_stream_fin)
-  /// instead of falling through to the inbound-uni path and misparsing as a uni stream
-  /// type (RFC 9114 §4.1.2 stream-scoped isolation). Called at every reset-removal site;
-  /// idempotent. The tombstone is CLEARED by [`clear_reset_tombstone`](Self::clear_reset_tombstone)
-  /// once the driver reports the stream fully closed, so the set tracks only
-  /// reset-but-not-yet-closed ids. See [`reset_tombstones`](Self::reset_tombstones).
-  ///
-  /// STRUCTURAL no-evict: the tombstone set never evicts a live entry to make room (that
-  /// would re-open the uni-misclassify bug under churn). It is bounded by the actual
-  /// concurrent-stream limit — a reset id keeps counting against QUIC `MAX_STREAMS`
-  /// (derived from the store capacity) until closed — so the heap-tier set grows with it
-  /// and never overflows, while the bare-tier fixed set FAILS THE CONNECTION CLOSED
-  /// ([`H3Error::ExcessiveLoad`]) on overflow rather than drop a live tombstone. On the
-  /// bare tier only the single seeded request stream exists, so this overflow is
-  /// unreachable in practice; it is a fail-closed backstop, mirroring
-  /// [`enqueue_stream_reset`](Self::enqueue_stream_reset)'s full-channel handling.
-  fn tombstone_reset(&mut self, id: StreamId)
+  /// Completes slot removal, DATA purge, and `STOP_SENDING` bookkeeping for an already
+  /// marked-reconciled deferred reset `id`.
+  fn finish_reconcile_reset(&mut self, id: StreamId)
   where
-    EventBuf: AsMut<[Option<Event>]>,
+    TxBuf: AsMut<[u8]>,
   {
-    if !self.reset_tombstones.record(id) {
-      self.fail(H3Error::ExcessiveLoad);
+    let removed = self.remove_stream(id);
+    if removed.is_some() && self.tunnel_id == Some(id) {
+      self.tunnel_id = None;
     }
-  }
-
-  /// Clears `id`'s reset tombstone — the driver reported the stream fully closed (a FIN /
-  /// close on the reset id), so there can be no further late bytes to absorb. Keeps the
-  /// tombstone set bounded to reset-but-not-yet-closed ids; a no-op if `id` is not
-  /// tombstoned. The twin of [`tombstone_reset`](Self::tombstone_reset).
-  fn clear_reset_tombstone(&mut self, id: StreamId) {
-    self.reset_tombstones.remove(id);
+    self.tx.purge_stream(id);
+    if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+      self.last_tx = LastTransmit::None;
+    }
+    if matches!(removed, Some(r) if !r.peer_open) {
+      self.pending_resets.clear_stop(id);
+    }
   }
 
   /// Routes an eager request-stream error by SCOPE (derived from the connection's
@@ -2838,18 +3627,34 @@ where
   ///
   /// - a CONNECT **tunnel** connection: connection-fatal via [`fail`](Self::fail)
   ///   (one tunnel = one connection);
-  /// - a **general** connection: a stream-scoped [`reset_stream`](Self::reset_stream)
-  ///   with the error's [`code`](H3Error::code) (free the slot + enqueue `RESET_STREAM`,
-  ///   RFC 9114 §4.1.2), leaving the connection live.
+  /// - a **general** connection: a stream-scoped reset with the error's
+  ///   [`code`](H3Error::code) (free the slot + enqueue `RESET_STREAM`, RFC 9114
+  ///   §4.1.2), leaving the connection live. It goes through
+  ///   [`reset_live_stream`](Self::reset_live_stream): the FIN branch's own lookup
+  ///   already found `id` live and not `CancelPending`, so
+  ///   [`reset_stream`](Self::reset_stream)'s guard lookup is not repeated.
   fn fail_or_reset_stream(&mut self, id: StreamId, error: H3Error)
   where
     EventBuf: AsMut<[Option<Event>]>,
     TxBuf: AsMut<[u8]>,
   {
-    if Mo::IS_TUNNEL {
+    if Mo::IS_TUNNEL || is_connection_error(error) {
       self.fail(error);
     } else {
-      self.reset_stream(id, error.code());
+      self.reset_live_stream(id, error.code());
+    }
+  }
+
+  /// Withdraws any unpolled [`StreamKind::OpenRequest`] once shutdown has begun (peer
+  /// GOAWAY or local [`goaway`](Self::goaway)); an already-polled zero-progress head is
+  /// deferred until [`poll_transmit`](Self::poll_transmit) so a driver that already
+  /// allocated the stream can still register it via `provide_stream` first.
+  fn withdraw_unstarted_open_requests(&mut self)
+  where
+    TxBuf: AsMut<[u8]>,
+  {
+    if Ro::IS_CLIENT && self.tx.withdraw_open_requests() > 0 {
+      self.request_sent = false;
     }
   }
 
@@ -2894,6 +3699,15 @@ where
         write_type_byte(out, STREAM_TYPE_QPACK_DEC)
       })
       .map_err(map_tx)?;
+    for role in [
+      StreamRole::ControlOut,
+      StreamRole::QpackEncOut,
+      StreamRole::QpackDecOut,
+    ] {
+      if let Some(id) = self.roles.get(role.index()).copied().flatten() {
+        self.tx.bind_open_uni(role, id);
+      }
+    }
     Ok(())
   }
 
@@ -2902,16 +3716,36 @@ where
   /// placement policy is role-aware (see [`ControlState`]): DATA / HEADERS /
   /// PUSH_PROMISE / an HTTP/2-reserved type / a second SETTINGS are protocol
   /// violations, CANCEL_PUSH is [`H3Error::IdError`], a client rejects MAX_PUSH_ID
-  /// (a server skips it), and GOAWAY / GREASE / unknown frames are skipped. When
-  /// the first SETTINGS frame completes its payload is decoded and stored; the
-  /// client then observes [`peer_settings`](Self::peer_settings) becoming `Some`
-  /// and calls [`open_with`](Self::open_with) to send its CONNECT request.
+  /// (a server skips it), GOAWAY is parsed and checked, and GREASE / unknown frames
+  /// are skipped. When the first SETTINGS frame completes its payload is decoded and
+  /// stored; the client then observes [`peer_settings`](Self::peer_settings)
+  /// becoming `Some` and calls [`open_with`](Self::open_with) to send its CONNECT
+  /// request.
+  ///
+  /// A GOAWAY that sets or lowers the peer's identifier owes the driver an
+  /// [`Event::GoAway`] (`goaway_event_due`), kept outside the event queue so it
+  /// neither takes nor waits on a queue slot, and so several GOAWAYs before a poll
+  /// make one event carrying the lowest identifier.
+  ///
+  /// On a client it also withdraws a CONNECT request that was queued but never handed
+  /// to the driver (its `OpenRequest` transmit not yet polled). RFC 9114 §5.2:
+  /// "Endpoints MUST NOT initiate new requests or promise new pushes on the connection
+  /// after receipt of a GOAWAY frame from the peer." Polling that transmit now would
+  /// tell the driver to open the request stream after receipt, so it is dropped and
+  /// [`open_with`](Self::open_with) refuses from then on. A request the driver already
+  /// holds, even partly written, was initiated before receipt and finishes.
   fn handle_control(&mut self, bytes: &[u8]) -> Result<(), H3Error>
   where
     CtrlBuf: AsMut<[u8]>,
+    TxBuf: AsMut<[u8]>,
   {
-    if let Some(settings) = self.ctrl.feed(Ro::IS_CLIENT, bytes)? {
+    let fed = self.ctrl.feed(Ro::IS_CLIENT, bytes)?;
+    if let Some(settings) = fed.settings {
       self.settings_peer = Some(settings);
+    }
+    if fed.goaway.is_some() {
+      self.goaway_event_due = true;
+      self.withdraw_unstarted_open_requests();
     }
     Ok(())
   }
@@ -2922,12 +3756,14 @@ where
   /// first response HEADERS — not on entry — so a split or partial response cannot
   /// flip it a round early; see [`RequestFrames::establish_on_response`]. A lazy
   /// fatal error surfaced while draining the iterator routes through
-  /// [`Phase::fail_into`] (see [`Frames::next`]).
+  /// [`Phase::fail_into`] (see [`Frames::next`]). `observed` is the entry's `observed`
+  /// marker, read by the caller's routing lookup so this path does not search again.
   fn handle_request<'a>(
     &'a mut self,
     id: StreamId,
     bytes: &'a [u8],
     scratch: &'a mut [u8],
+    observed: bool,
   ) -> Result<Frames<'a, 'req, 'event, ReqBuf, EventBuf>, H3Error>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
@@ -2952,7 +3788,6 @@ where
     // even though the connection is no longer `Handshaking`. (Evaluated here because the
     // transition fires from inside the lending iterator over a disjoint borrow.)
     let establish_on_response = is_client;
-    let observed = self.streams.get(id).is_some_and(|e| e.observed);
     let needs_request = !is_client && !observed;
     Ok(Frames {
       inner: self.build_request_frames(id, bytes, scratch, establish_on_response, needs_request),
@@ -3010,7 +3845,7 @@ where
     // Read whether a HEADERS section already completed BEFORE the FSM is moved into the
     // carrier (an immutable read that ends before the `&mut entry.fsm` split below), so
     // the second-HEADERS guard works across `handle_stream` calls too.
-    let first_headers_seen = entry.fsm.headers_seen();
+    let first_headers_seen = entry.fsm.as_ref()?.headers_seen();
     // The tunnel-vs-general identity is the connection marker's const (`Mo::IS_TUNNEL`),
     // not a per-entry field: the client's establish split in `Frames::next` reads it to
     // pick connection-scoped (tunnel) vs per-stream (general) establishment, and
@@ -3021,7 +3856,7 @@ where
     let final_response_seen = &mut entry.final_response_seen;
     let observed = &mut entry.observed;
     let on_first_request = needs_request.then_some(observed);
-    let items = entry.fsm.handle(bytes, scratch);
+    let items = entry.fsm.as_mut()?.handle(bytes, scratch);
     Some(RequestFrames {
       drain_on_drop: RequestFrames::<ReqBuf, EventBuf>::drain_for_errors,
       items,
@@ -3090,10 +3925,13 @@ where
   /// Literal Name (`01xxxxxx`), or Duplicate (`000xxxxx`) — requires the dynamic
   /// table and is rejected.
   ///
-  /// The DECODER stream has no such exception: a static-only encoder never
-  /// references the dynamic table, so the peer's decoder stream is idle and even
-  /// Insert Count Increment(0) is itself illegal — any byte is an error.
-  fn handle_qpack(role: StreamRole, bytes: &[u8]) -> Result<(), H3Error> {
+  /// On the peer's DECODER stream (`QpackDecIn`), a peer that resets or abandons a
+  /// request stream (for instance after receiving our GOAWAY rejection) may still emit
+  /// `Stream Cancellation` (`01xxxxxx` + 6-bit prefixed stream ID, RFC 9204 §2.2.2.2 /
+  /// §4.4.2) even when dynamic-table capacity is 0. Valid `Stream Cancellation`
+  /// instructions are consumed incrementally; `Section Acknowledgment` (`1xxxxxxx`) and
+  /// `Insert Count Increment` (`00xxxxxx`) remain `QPACK_DECODER_STREAM_ERROR`.
+  fn handle_qpack(&mut self, role: StreamRole, bytes: &[u8]) -> Result<(), H3Error> {
     match role {
       StreamRole::QpackEncIn | StreamRole::QpackEncOut => {
         // Set Dynamic Table Capacity(0) == the single byte 0x20 is the only legal
@@ -3104,6 +3942,7 @@ where
           Err(H3Error::QpackEncoderStreamError)
         }
       }
+      StreamRole::QpackDecIn => self.qpack_dec.feed(bytes),
       _ => {
         if bytes.is_empty() {
           Ok(())
@@ -3245,6 +4084,15 @@ where
     UniBuf: AsMut<[UniSlot]>,
   {
     let role = classify_stream_type(ty)?;
+    // Check explicit `roles` ownership first so a peer stream automatically classified
+    // under a critical role already registered via `provide_stream` fails with
+    // `H3_STREAM_CREATION_ERROR` (RFC 9114 §6.2.1 / RFC 9204 §4.2).
+    if let Some(stream_role) = role.stream_role()
+      && let Some(Some(existing)) = self.roles.get(stream_role.index())
+      && *existing != id
+    {
+      return Err(H3Error::StreamCreation);
+    }
     let slots = self.uni.as_mut();
     // A duplicate critical stream (same role, classified under a different id) is
     // a creation error. Pending slots carry no role yet, so they never match.
@@ -3261,6 +4109,13 @@ where
         id,
         state: UniState::Classified(role),
       });
+    }
+    // Mirror critical inbound uni ownership into `roles` so a subsequent explicit
+    // `provide_stream` for the same role is idempotent on `id` and fails on any other id.
+    if let Some(stream_role) = role.stream_role()
+      && let Some(slot) = self.roles.get_mut(stream_role.index())
+    {
+      *slot = Some(id);
     }
     Ok(role)
   }
@@ -3305,12 +4160,20 @@ where
   ///   tunnel DATA in a call whose iterator is dropped early is discarded.
   /// - The peer control stream's SETTINGS frame is parsed and stored.
   /// - QPACK streams must stay idle past their type byte.
-  /// - An unknown id is treated as a new inbound uni stream: its leading type
-  ///   varint is parsed (buffered across calls if split) and classified into the
-  ///   bounded `uni` table. A GREASE / unknown type is recorded as `Ignored` and
-  ///   its bytes discarded; a push stream (type 0x01) is [`H3Error::IdError`]
-  ///   (server push is never enabled); a full table is
-  ///   [`H3Error::ExcessiveLoad`].
+  /// - An id with no request entry is routed by its QUIC type (`id` is the QUIC stream
+  ///   ID, RFC 9000 §2.1):
+  ///   - an unknown unidirectional id is a new inbound uni stream: its leading type
+  ///     varint is parsed (buffered across calls if split) and classified into the
+  ///     bounded `uni` table. A GREASE / unknown type is recorded as `Ignored` and its
+  ///     bytes discarded; a push stream (type 0x01) is [`H3Error::IdError`] (server push
+  ///     is never enabled); a full table is [`H3Error::ExcessiveLoad`].
+  ///   - a bidirectional id is a spent request stream — reset, retired, rejected, or
+  ///     never provided — and its bytes are absorbed: no frame, no error. A request's
+  ///     bytes must therefore follow its [`provide_stream`](Self::provide_stream); bytes
+  ///     delivered earlier are absorbed and that request waits.
+  ///   - except on a client, where a server-initiated bidirectional id is
+  ///     [`H3Error::StreamCreation`] (RFC 9114 §6.1: no extension that permits one is
+  ///     negotiated).
   ///
   /// `scratch` is transient Huffman-decode space for the request stream's HEADERS
   /// decode (see [`Stream::handle`]): an in-progress field section is
@@ -3363,11 +4226,6 @@ where
     TxBuf: AsMut<[u8]>,
     UniBuf: AsRef<[UniSlot]> + AsMut<[UniSlot]>,
   {
-    // Materialize a stream-scoped reset a prior `Frames` carrier deferred (free the
-    // slot + enqueue the `RESET_STREAM`) before routing these bytes, so a reset stream
-    // is already gone — new bytes on it then read as a fresh/unknown id, never the
-    // half-reset entry.
-    self.reconcile_pending_resets();
     // A `Failed` connection is terminal: it must neither process nor yield any
     // inbound bytes, on ANY stream (request, control, QPACK, uni). The terminal
     // `ConnError` is the last observable signal — surfacing application DATA (or
@@ -3380,32 +4238,53 @@ where
     if self.phase.is_failed() {
       return Ok(Frames::empty());
     }
-    // A just-reset BIDIRECTIONAL request id: a stream-scoped reset REMOVED its store
-    // entry, but the driver may still deliver buffered bytes on it (QUIC streams are
-    // unordered). The id is now store-absent, so without this guard it would fall through
-    // to `handle_non_request` below and its first byte would be parsed as a fresh inbound
-    // uni stream's leading type varint — a DATA frame's `0x00` type byte aliases the
-    // control stream type, corrupting control/QPACK state or failing the connection,
-    // breaking the stream-scoped isolation the reset is supposed to guarantee. Absorb the
-    // bytes instead (validate-discard): no uni classification, no control/QPACK mutation,
-    // no connection failure. The tombstone clears once the driver reports the stream fully
-    // closed (`handle_stream_fin`). See `reset_tombstones`.
-    if self.reset_tombstones.contains(id) {
-      return Ok(Frames::empty());
-    }
-    // Non-request streams (any id NOT in the stream store) are fully processed here
-    // (mutating connection state) and yield no frames; their eager errors carry no
-    // escaping borrow, so route them through `fail` and return empty/`Err` here. A
-    // request stream is keyed in `streams`, so store membership — not a single
-    // `tunnel_id` — selects the request path (the multi-stream router).
-    if self.streams.get(id).is_none() {
-      return match self.handle_non_request(id, bytes) {
-        Ok(()) => Ok(Frames::empty()),
-        Err(e) => {
-          self.fail(e);
-          Err(e)
+    // Materialize a stream-scoped reset a prior `Frames` carrier deferred (free the
+    // slot + purge its queued DATA) before routing these bytes, so a reset stream is
+    // already gone — new bytes on it then read as a store-absent id, never the
+    // half-reset entry.
+    self.reconcile_pending_resets();
+    // A request stream is keyed in `streams`, so store membership — not a single
+    // `tunnel_id` — selects the request path (the multi-stream router). ONE lookup
+    // decides it and reads every flag the request path needs. An id with no entry is
+    // routed by its QUIC type alone (RFC 9000 §2.1), with no second lookup:
+    // registration admits only client-initiated bidirectional ids, so every stored id
+    // is a request stream and the routing below is total.
+    let Some((cancel_pending, abandoned, observed)) = self
+      .streams
+      .get(id)
+      .map(|e| (e.is_cancel_pending(), e.abandoned, e.observed))
+    else {
+      return match absent_stream(Ro::IS_CLIENT, id.get()) {
+        // A unidirectional stream (control, QPACK, or a new inbound uni stream) is
+        // fully processed here (mutating connection state) and yields no frames; its
+        // eager errors carry no escaping borrow, so route them through `fail` and
+        // return `Err` here.
+        AbsentStream::Uni => match self.handle_non_request(id, bytes) {
+          Ok(()) => Ok(Frames::empty()),
+          Err(e) => {
+            self.fail(e);
+            Err(e)
+          }
+        },
+        // A spent request id: reset, retired, rejected at capacity or after our GOAWAY,
+        // or never provided. QUIC streams are unordered, so the driver may still deliver
+        // bytes the peer sent before it learned of the reset. Absorb them: parsed as a
+        // new uni stream, a DATA frame's `0x00` type byte would read as the control
+        // stream type and corrupt control/QPACK state or fail the connection.
+        AbsentStream::Spent => Ok(Frames::empty()),
+        // RFC 9114 §6.1: "Clients MUST treat receipt of a server-initiated
+        // bidirectional stream as a connection error of type H3_STREAM_CREATION_ERROR
+        // unless such an extension has been negotiated." No such extension is.
+        AbsentStream::ServerBidi => {
+          self.fail(H3Error::StreamCreation);
+          Err(H3Error::StreamCreation)
         }
       };
+    };
+    // A parked peer-reset cancellation (`CancelPending`): the peer reset the stream and
+    // only our local `RESET_STREAM` is left to send, so absorb the late bytes.
+    if cancel_pending {
+      return Ok(Frames::empty());
     }
     // The request stream was abandoned: a prior `handle_stream` decoded its first
     // HEADERS on the drop-drain WITHOUT the driver ever observing it, which advanced
@@ -3422,12 +4301,15 @@ where
     // empty/inert iterator: the abandoned stream never surfaces tunnel data, yet the
     // peer can no longer smuggle a §4.4 violation past the gate. A clean (violation-
     // free) read leaves the connection non-terminal (abandonment itself is not a fault).
-    if self.streams.get(id).is_some_and(|e| e.abandoned) {
+    if abandoned {
       self.drain_request_abandoned(id, bytes, scratch);
       return Ok(Frames::empty());
     }
-    // The request stream. Lazy FSM errors route through `fail` from `Frames::next`.
-    self.handle_request(id, bytes, scratch)
+    // The request stream. Lazy FSM errors route through `fail` from `Frames::next`. The
+    // carrier takes the entry once more, mutably, in `build_request_frames`: that borrow
+    // escapes into the returned `Frames`, so it cannot come from the lookup above, whose
+    // miss branch needs `&mut self`.
+    self.handle_request(id, bytes, scratch, observed)
   }
 
   /// Processes inbound `bytes` on a NON-request stream `id` (the caller has already
@@ -3439,6 +4321,7 @@ where
   fn handle_non_request(&mut self, id: StreamId, bytes: &[u8]) -> Result<(), H3Error>
   where
     CtrlBuf: AsMut<[u8]>,
+    TxBuf: AsMut<[u8]>,
     UniBuf: AsRef<[UniSlot]> + AsMut<[UniSlot]>,
   {
     // An already-tracked inbound uni stream: route by its recorded role. A
@@ -3477,13 +4360,14 @@ where
   fn dispatch_registered(&mut self, role: StreamRole, bytes: &[u8]) -> Result<(), H3Error>
   where
     CtrlBuf: AsMut<[u8]>,
+    TxBuf: AsMut<[u8]>,
   {
     match role {
       StreamRole::ControlIn | StreamRole::ControlOut => self.handle_control(bytes),
       StreamRole::QpackEncIn
       | StreamRole::QpackDecIn
       | StreamRole::QpackEncOut
-      | StreamRole::QpackDecOut => Self::handle_qpack(role, bytes),
+      | StreamRole::QpackDecOut => self.handle_qpack(role, bytes),
       // A registered request id is handled before role lookup; reaching here for
       // Request means the role table and request id diverged, which is a protocol
       // error from the caller's stream registration sequence.
@@ -3732,6 +4616,7 @@ where
       })?;
     // The FIN is queued: close the local send half so nothing follows it on the wire.
     // Only reached on success, so a backpressure retry does not double-close.
+    let mut retire = false;
     if let Some(entry) = self.streams.get_mut(id) {
       entry.send = SendState::Closed;
       // Both halves are now done, so retire the entry — the mirror of the General
@@ -3743,11 +4628,12 @@ where
       // sees `send == Closed` and removes the entry; if the peer already FINed (this
       // branch), `peer_closed` is set and we remove it now — so a fully-closed general
       // stream is retired exactly once whichever half closes last. A clean full close is
-      // normal completion, NOT a reset, so the id is NOT tombstoned (tombstones absorb a
-      // RESET's late bytes; a peer that FINed sends nothing more).
-      if entry.peer_closed {
-        self.streams.remove(id);
-      }
+      // normal completion, NOT a reset: no abort is recorded, and the retired id is
+      // spent like any other (a peer that FINed sends nothing more).
+      retire = entry.peer_closed;
+    }
+    if retire {
+      self.remove_stream(id);
     }
     Ok(())
   }
@@ -3768,7 +4654,15 @@ where
   /// acknowledges the previous transmit as fully written (the "driver re-polls"
   /// model). Calling this with no transmit in flight is a no-op.
   pub fn consume_transmit(&mut self, n: usize) {
-    self.tx.consume(n);
+    if self.phase.is_failed() {
+      self.last_tx = LastTransmit::None;
+      return;
+    }
+    match self.last_tx {
+      LastTransmit::None | LastTransmit::Signal => {}
+      LastTransmit::GoAway => self.goaway_tx.consume(n),
+      LastTransmit::Ring => self.tx.consume(n),
+    }
   }
 
   /// Attempts to enqueue the pending empty FIN transmit on the request stream.
@@ -3809,9 +4703,9 @@ where
   ///
   /// Materializes a deferred stream-scoped reset FIRST (`reconcile_pending_resets`), so a
   /// stream condemned by a `Frames` carrier (e.g. a malformed General-mode request that
-  /// recorded a `pending_reset`) is already removed from `streams` before the membership
-  /// check — its `id` then reads as unknown (`Error::Closed`), so a condemned stream can
-  /// never be sent on by any of these paths.
+  /// recorded its abort in `pending_resets`) is already removed from `streams` before the
+  /// membership check — its `id` then reads as unknown (`Error::Closed`), so a condemned
+  /// stream can never be sent on by any of these paths.
   ///
   /// The send-state gate is the [`SendState`] transition table for `op` (a local refusal
   /// — [`Error::Protocol`]`(`[`H3Error::FrameUnexpected`]`)`, the connection stays live):
@@ -3842,6 +4736,9 @@ where
     let Some(entry) = self.streams.get(id) else {
       return Err(Error::Closed);
     };
+    if entry.is_cancel_pending() {
+      return Err(Error::Closed);
+    }
     let allowed = match op {
       // A FIN may terminate the send half from a body-open state or after the trailing
       // section; a body / trailers require the body-open window (and never re-open after
@@ -3899,16 +4796,28 @@ where
   /// once the connection is `Failed` (terminal): a reset is moot then, and a `Reset`
   /// event must not land ahead of the terminal `ConnError`. Otherwise the full
   /// matrix — intentionally parallel to [`handle_stream_fin`](Self::handle_stream_fin),
-  /// differing ONLY in the request-stream action (the non-request branches share the
-  /// same `resolve_non_request_close` body) — with each `id` matching at most one
+  /// differing ONLY in the request-stream action (an id with no request entry shares
+  /// the same `resolve_absent_close` body) — with each `id` matching at most one
   /// case:
   ///
   /// - **Request stream**, scoped by whether the connection is a CONNECT tunnel (the
   ///   `Mode` marker `Mo::IS_TUNNEL`):
-  ///   - a **general** connection's request stream is stream-scoped: free its store
-  ///     slot and leave the connection (and every OTHER stream) live — NO
-  ///     [`Event::Reset`], NO phase change. A `RESET_STREAM` carries no frame bytes,
-  ///     and we do not echo a reset back (the peer already aborted its side).
+  ///   - a **general** connection's request stream is stream-scoped: the connection
+  ///     and every OTHER stream stay live — NO [`Event::Reset`], NO phase change. A
+  ///     `RESET_STREAM` carries no frame bytes. For the stream itself:
+  ///     - on a server, a reset carrying `H3_NO_ERROR`, or a code treated as it
+  ///       (RFC 9114 §8.1), on a request it observed or has begun answering keeps an
+  ///       early response going (RFC 9114 §4.1): the stream stays, with its peer half
+  ///       marked closed, so the response can finish; it is freed at once if the
+  ///       response's FIN is already queued;
+  ///     - otherwise the peer aborted the stream: its queued transmits are purged.
+  ///       Unless our send half had already finished on the wire, the stream stays
+  ///       parked until [`poll_transmit`](Self::poll_transmit) sends
+  ///       `RESET_STREAM(H3_REQUEST_CANCELLED)` for it, without `STOP_SENDING`, and is
+  ///       freed then; meanwhile [`reset_stream`](Self::reset_stream) and a second
+  ///       peer reset are no-ops, and the send paths return [`Error::Closed`]. A
+  ///       finished send half frees the stream at once. At most 256 streams wait
+  ///       parked: one more fails the connection with [`H3Error::ExcessiveLoad`].
   ///   - the **CONNECT tunnel** is connection-scoped (one tunnel = one connection): a
   ///     reset of the established tunnel is a teardown. On the abandoned
   ///     (lazily-dropped, never-observed) tunnel stream it is a no-op (there is no
@@ -3931,7 +4840,14 @@ where
   ///     real critical stream into [`H3Error::ExcessiveLoad`].
   ///   - still `Pending` (reset before its type varint completed) → **free the slot**
   ///     for the same reason.
-  /// - **Any other (unknown / untracked) id** is ignored (no panic).
+  /// - **Any other unidirectional id** (unknown / untracked) is ignored (no panic).
+  /// - **A request id with no entry** — a spent stream: reset, retired, rejected, or
+  ///   never provided (on a server, also any server-initiated bidirectional id). The
+  ///   peer's sending half has ended, so a pending `STOP_SENDING` for `id` is cleared
+  ///   (RFC 9000 §3.5) while a queued `RESET_STREAM` is kept; nothing else changes.
+  /// - **A server-initiated bidirectional id on a client** is
+  ///   [`Event::ConnError`]`(`[`H3Error::StreamCreation`]`)` (RFC 9114 §6.1): a lone
+  ///   `RESET_STREAM` is a receipt of the stream (RFC 9000 §3.2).
   pub fn handle_stream_reset(&mut self, id: StreamId, code: u64)
   where
     EventBuf: AsMut<[Option<Event>]>,
@@ -3944,52 +4860,64 @@ where
     if self.phase.is_failed() {
       return;
     }
-    // Reconcile any deferred stream-scoped reset FIRST (free the slot + queue the
-    // `RESET_STREAM` with its ORIGINAL code), so a stream a `Frames` carrier already
-    // condemned is gone from `streams` before the lookup below. Otherwise this would act
-    // on the still-present condemned entry — re-resetting it or pushing a spurious
-    // `Reset` — while its original reset is still queued (a duplicate / wrong-code abort
-    // on the wire). A stream reset does not fail the connection, so this runs live.
+    // Materialize deferred stream-scoped resets first, so a stream a `Frames` carrier
+    // condemned is already gone and routes as a spent id below.
     self.reconcile_pending_resets();
-    // A peer reset on a LOCALLY-reset BIDIRECTIONAL request id (we already reset /
-    // rejected it at capacity — tombstoning it; the peer now resets its side too, a
-    // double-close). The store entry is gone, so this is a definitive "stream fully
-    // closed" signal: a peer reset terminates the sending side, so no further late bytes
-    // will arrive on this id. Absorb it (no re-classification as a non-request close) and
-    // CLEAR the tombstone, keeping the set bounded. See `reset_tombstones`. (Only LOCAL
-    // resets tombstone — a peer reset is itself the close signal — so this fires for the
-    // local-then-peer double-close, not for a peer-only reset. `reconcile_pending_resets`
-    // above checks every condemned id; a DISTINCT id reset here does not touch this
-    // `id`'s tombstone.)
-    if self.reset_tombstones.contains(id) {
-      self.clear_reset_tombstone(id);
-      return;
-    }
-    if let Some(entry) = self.streams.get(id) {
-      let is_tunnel = Mo::IS_TUNNEL;
-      let abandoned = entry.abandoned;
-      if !is_tunnel {
-        // A GENERAL request stream the peer reset is stream-scoped: free its slot and
-        // leave the connection (and every other stream) live — NO `Event::Reset`, NO
-        // phase change. A `RESET_STREAM` carries no frame bytes (nothing to validate),
-        // and we do not echo a reset back (the peer already aborted its side). If it was
-        // the tunnel-slot pointer it is cleared. (The tunnel branch below keeps the
-        // connection-scoped teardown.)
-        //
-        // NO tombstone: a peer RESET_STREAM terminates the peer's SENDING side, so the
-        // peer will deliver no further bytes on this id — there is nothing late to
-        // absorb, and unlike a LOCAL reset (`reset_stream`) the peer reset is itself the
-        // close signal, with no guaranteed later FIN/reset to clear a tombstone. So
-        // tombstoning here would leak: repeated peer resets would grow the set unbounded
-        // on the heap tiers and fail the bare-tier set closed. Tombstones are reserved
-        // for LOCAL resets, where the peer may still have in-flight bytes that must not
-        // re-classify as a fresh inbound uni stream (see `reset_tombstones`).
-        self.streams.remove(id);
-        if self.tunnel_id == Some(id) {
-          self.tunnel_id = None;
-        }
+    // ONE store lookup per mode: a hit takes the request-stream path; a miss routes by
+    // the id's type in `resolve_absent_close`, with no second lookup.
+    if !Mo::IS_TUNNEL
+      && let Some((idx, entry)) = self.streams.get_mut_indexed(id, StoreToken::new())
+    {
+      if entry.is_cancel_pending() {
         return;
       }
+      let send = entry.send;
+      let observed = entry.observed;
+      // RFC 9114 §§4.1, 8–8.1: a server may send `STOP_SENDING(H3_NO_ERROR)` while
+      // delivering an early response, and the client answers with `RESET_STREAM`
+      // carrying `H3_NO_ERROR` or a reserved/unknown/context-inappropriate code (all
+      // equivalent to `H3_NO_ERROR`). Preserve queued response DATA and FIN: retire the
+      // entry if our response FIN is already enqueued (`SendState::Closed`), or keep it
+      // with `peer_closed` set so the server can finish sending its response. Only an
+      // unobserved `Idle` stream has no response path and falls through to abandonment.
+      if !Ro::IS_CLIENT
+        && !is_client_request_abort_code(code)
+        && (observed || send != SendState::Idle)
+      {
+        if send != SendState::Closed {
+          entry.peer_closed = true;
+          return;
+        }
+        self.remove_stream_at(idx);
+        return;
+      }
+      // Otherwise the peer aborted the stream: purge any queued same-stream transmits
+      // so discarded bytes cannot linger or block sibling streams (peer `RESET_STREAM`
+      // already ended the peer's sending half). If our local send half was not already
+      // finished on the wire (or an uncompleted queued transmit or FIN was purged), emit
+      // `RESET_STREAM(H3_REQUEST_CANCELLED)` without `STOP_SENDING` so neither a client
+      // upload nor a partially-processed server response strands open (RFC 9000 §3.5 /
+      // RFC 9114 §4.1.1).
+      let send_open = send != SendState::Closed;
+      let purged = self.tx.purge_stream(id);
+      if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+        self.last_tx = LastTransmit::None;
+      }
+      if send_open || purged {
+        self.schedule_peer_reset_cancel(idx);
+      } else {
+        self.remove_stream_at(idx);
+      }
+      return;
+    }
+    if Mo::IS_TUNNEL
+      && let Some(entry) = self.streams.get_mut(id)
+    {
+      // The peer's `RESET_STREAM` ended its sending half (RFC 9000 §3.5): record it on
+      // the retained tunnel entry (abandoned or live) so a later explicit `reset_stream`
+      // emits only the local `RESET_STREAM` with no obsolete `STOP_SENDING`.
+      entry.peer_closed = true;
+      let abandoned = entry.abandoned;
       // An abandoned tunnel request stream is inert and a `RESET_STREAM` carries no
       // frame bytes, so — unlike a FIN (which `handle_stream_fin` still validates for
       // mid-frame truncation) — there is nothing to validate here: no `Reset` event
@@ -4008,9 +4936,10 @@ where
       }
       return;
     }
-    // The non-request branches resolve identically to FIN (outbound critical / inbound
-    // uni / unknown), so the two matrices share one body and cannot drift.
-    self.resolve_non_request_close(id);
+    // An id with no request entry resolves identically to FIN (by its type: uni,
+    // spent, or a client's server-initiated bidi), so the two matrices share one body
+    // and cannot drift.
+    self.resolve_absent_close(id);
   }
 
   /// Signal the QUIC stream FIN for `id`. A no-op once the connection is `Failed`
@@ -4035,12 +4964,14 @@ where
   ///       also closed (a full close);
   ///   - a malformed FIN — at a frame boundary while the leading message is still
   ///     incomplete (no HEADERS, or only interim 1xx leading sections —
-  ///     [`H3Error::RequestIncomplete`], RFC 9114 §8.1) or mid-frame
-  ///     ([`H3Error::FrameError`], RFC 9114 §7.1) — is scoped by whether the connection is
-  ///     a CONNECT tunnel (the `Mode` marker `Mo::IS_TUNNEL`): on a tunnel it is
-  ///     connection-fatal ([`Event::ConnError`], terminal); on a **general** connection
-  ///     it is a stream-scoped reset (free the slot + a `RESET_STREAM` transmit,
-  ///     RFC 9114 §4.1.2) that leaves the connection live.
+  ///     [`H3Error::RequestIncomplete`] on a server, [`H3Error::MessageError`] on any
+  ///     client since RFC 9114 §8.1 defines `H3_REQUEST_INCOMPLETE` for a client's
+  ///     stream) or mid-frame ([`H3Error::FrameError`], RFC 9114 §7.1, connection-fatal
+  ///     on both modes) — is scoped by whether the connection is a CONNECT tunnel (the
+  ///     `Mode` marker `Mo::IS_TUNNEL`): on a tunnel it is connection-fatal
+  ///     ([`Event::ConnError`], terminal); on a **general** connection a frame-boundary
+  ///     incomplete message is a stream-scoped reset (free the slot + a `RESET_STREAM`
+  ///     transmit, RFC 9114 §4.1.2) that leaves the connection live.
   /// - **An outbound critical stream** (control or QPACK encoder/decoder we
   ///   opened, tracked in `roles`): closing it is
   ///   [`Event::ConnError`]`(`[`H3Error::ClosedCriticalStream`]`)` (RFC 9114
@@ -4055,7 +4986,13 @@ where
   ///     control stream rejected with [`H3Error::ExcessiveLoad`].
   ///   - still `Pending` (closed before its type varint completed) → **free the
   ///     slot** for the same reason.
-  /// - **Any other (unknown / untracked) id** is ignored (no panic).
+  /// - **Any other unidirectional id** (unknown / untracked) is ignored (no panic).
+  /// - **A request id with no entry** — a spent stream: reset, retired, rejected, or
+  ///   never provided (on a server, also any server-initiated bidirectional id). The
+  ///   peer's sending half has ended, so a pending `STOP_SENDING` for `id` is cleared
+  ///   (RFC 9000 §3.5) while a queued `RESET_STREAM` is kept; nothing else changes.
+  /// - **A server-initiated bidirectional id on a client** is
+  ///   [`Event::ConnError`]`(`[`H3Error::StreamCreation`]`)` (RFC 9114 §6.1).
   pub fn handle_stream_fin(&mut self, id: StreamId)
   where
     EventBuf: AsMut<[Option<Event>]>,
@@ -4070,33 +5007,25 @@ where
     if self.phase.is_failed() {
       return;
     }
-    // Reconcile any deferred stream-scoped reset FIRST (free the slot + queue the
-    // `RESET_STREAM` with its ORIGINAL code), so a stream a `Frames` carrier already
-    // condemned is gone from `streams` before the lookup below. Otherwise a clean FIN
-    // would push `PeerClosed` on a condemned stream (or a malformed FIN would re-reset
-    // it with a different code) while its original reset is still queued — a duplicate
-    // abort / spurious event. A stream reset does not fail the connection, so this runs
-    // live; the condemned `id` then reads as unknown here (handled by the non-request
-    // fallthrough, which ignores it).
+    // Materialize deferred stream-scoped resets first, so a stream a `Frames` carrier
+    // condemned is already gone and routes as a spent id below.
     self.reconcile_pending_resets();
-    // A FIN on a just-reset BIDIRECTIONAL request id: the reset already removed the store
-    // entry and emitted the `RESET_STREAM`, so this FIN is the driver reporting the stream
-    // fully closed. Absorb it cleanly — no `PeerClosed` (the stream was reset, not
-    // gracefully half-closed), no error, no re-classification as a non-request close — and
-    // CLEAR the tombstone: with the stream closed there can be no further late bytes to
-    // absorb, so the set stays bounded to reset-but-not-yet-closed ids. See
-    // `reset_tombstones`.
-    if self.reset_tombstones.contains(id) {
-      self.clear_reset_tombstone(id);
-      return;
-    }
-    if let Some(entry) = self.streams.get(id) {
-      // Read the per-stream FIN outcome + markers into locals so the `entry` (and thus
-      // `self.streams`) borrow ends before any `self.fail` / `self.events` mutation
-      // below (those borrow disjoint connection fields, but `self.fail` reborrows all
-      // of `self`).
-      let fin = entry.fsm.fin();
-      let abandoned = entry.abandoned;
+    // ONE store lookup: a hit takes the request-stream path, where the same mutable
+    // borrow reads the guards and records the peer's half-close; a miss routes by the
+    // id's type in `resolve_absent_close`, with no second lookup. A path that then frees
+    // the slot (a retire or a stream-scoped reset) searches once more to remove it: the
+    // store removes only by id.
+    if let Some(entry) = self.streams.get_mut(id) {
+      if entry.is_cancel_pending() || entry.peer_closed {
+        return;
+      }
+      // Read the per-stream FIN outcome first (`Stream::fin` is a pure read). Each path
+      // below is done with `entry` before it calls a `&mut self` method (`fail`,
+      // `remove_stream`, a reset), which reborrows all of `self`.
+      let Some(fsm) = entry.fsm.as_ref() else {
+        return;
+      };
+      let fin = fsm.fin();
       // An abandoned request stream: a prior `handle_stream` decoded its first HEADERS
       // on the drop-drain without the driver observing it, advancing the FSM into its
       // tunnel phase. It is permanently inert to the DRIVER (the tunnel was never
@@ -4110,9 +5039,21 @@ where
       // Only a `Failed` connection (above) skips this validation entirely. Scoped to the
       // request stream so a FIN on a critical stream below still fails; sits alongside
       // the `Failed` (above) and `peer_closed` guards.
-      if abandoned {
+      if entry.abandoned {
+        entry.peer_closed = true;
         if let Err(e) = fin {
-          self.fail_or_reset_stream(id, e);
+          self.fail_or_reset_stream(id, Self::map_stream_fin_error(e));
+        } else if !Mo::IS_TUNNEL {
+          if entry.send == SendState::Closed {
+            self.remove_stream(id);
+          } else if !Ro::IS_CLIENT && !entry.observed && entry.send == SendState::Idle {
+            // An unobserved, abandoned General server request in `Idle` was never
+            // delivered to the application (`send_response` returns `WouldBlock`,
+            // `finish` rejects `Idle`). Reject the response half with
+            // `H3_REQUEST_REJECTED` (safe retry per RFC 9114 §4.1.1) and release the
+            // slot; `peer_closed` is already true so no `STOP_SENDING` is added.
+            self.reset_live_stream(id, H3Error::RequestRejected.code());
+          }
         }
         return;
       }
@@ -4158,50 +5099,72 @@ where
         //   tunnel-gated), so General must not route through the defer arm.
         Ok(()) => {
           if Mo::IS_TUNNEL {
-            // The per-stream markers live on the entry; borrow it and `self.events`
-            // (disjoint fields) to surface / defer the tunnel half-close exactly once.
-            let Self {
-              streams, events, ..
-            } = self;
-            if let Some(entry) = streams.get_mut(id) {
-              if entry.established {
-                if !entry.peer_closed {
-                  entry.peer_closed = true;
-                  let _ = events.push(Event::PeerClosed);
-                }
-              } else {
-                entry.peer_fin_pending = true;
+            // The per-stream markers live on the entry and `self.events` is a disjoint
+            // field, so the tunnel half-close is surfaced / deferred exactly once here.
+            if entry.established {
+              if !entry.peer_closed {
+                entry.peer_closed = true;
+                let _ = self.events.push(Event::PeerClosed);
               }
+            } else {
+              entry.peer_fin_pending = true;
             }
-          } else if let Some(entry) = self.streams.get_mut(id) {
+          } else {
             entry.peer_closed = true;
             // Retire only once the LOCAL send half is also closed (full close); a
             // half-closed stream may still send locally, so keep its entry until then.
             if entry.send == SendState::Closed {
-              self.streams.remove(id);
+              self.remove_stream(id);
             }
           }
         }
         // A FIN with no completed leading message — before any HEADERS or after ONLY
-        // interim 1xx leading sections (`RequestIncomplete`) — or mid-frame
+        // interim 1xx leading sections (`RequestIncomplete` on a server, mapped to
+        // `MessageError` on any client per RFC 9114 §8.1) — or mid-frame
         // (`FrameError`), scoped by `Mo::IS_TUNNEL`: connection-fatal on the tunnel (make
         // it terminal so a later send is rejected, signalled once), a stream-scoped reset
         // on a general connection (RFC 9114 §4.1.2 — free + `RESET_STREAM`, connection live).
-        Err(e) => self.fail_or_reset_stream(id, e),
+        Err(e) => {
+          entry.peer_closed = true;
+          self.fail_or_reset_stream(id, Self::map_stream_fin_error(e));
+        }
       }
       return;
     }
-    // Every non-request stream close (FIN or RESET_STREAM) resolves identically;
-    // the shared body keeps the FIN and reset matrices from drifting.
-    self.resolve_non_request_close(id);
+    // An id with no request entry resolves identically to `RESET_STREAM` (by its type),
+    // so the shared body keeps the FIN and reset matrices from drifting.
+    self.resolve_absent_close(id);
   }
 
-  /// The shared non-request branch of both [`handle_stream_fin`](Self::handle_stream_fin)
+  /// The shared store-miss branch of both [`handle_stream_fin`](Self::handle_stream_fin)
   /// and [`handle_stream_reset`](Self::handle_stream_reset): a close (FIN or
-  /// `RESET_STREAM`) of a stream that is NOT the request stream resolves the same way
-  /// whichever signal arrived, so the two matrices share one body and cannot drift.
-  /// The caller has already handled the `Failed` terminal-priority guard and the
-  /// request-stream case.
+  /// `RESET_STREAM`) of a stream with no request entry resolves by the id's QUIC type
+  /// (RFC 9000 §2.1), the same way whichever signal arrived, so the two matrices share
+  /// one body and cannot drift. The caller has already handled the `Failed`
+  /// terminal-priority guard, reconciled deferred resets, and looked `id` up once.
+  ///
+  /// - A **unidirectional** id resolves in
+  ///   [`resolve_non_request_close`](Self::resolve_non_request_close).
+  /// - A **spent** request id ([`AbsentStream::Spent`]): the peer's sending half has
+  ///   ended, so a pending `STOP_SENDING` for `id` is cleared (RFC 9000 §3.5) while a
+  ///   queued `RESET_STREAM` is kept. Nothing else is touched.
+  /// - A **server-initiated bidirectional** id on a client is a stream-creation error
+  ///   (RFC 9114 §6.1).
+  fn resolve_absent_close(&mut self, id: StreamId)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+    UniBuf: AsMut<[UniSlot]>,
+  {
+    match absent_stream(Ro::IS_CLIENT, id.get()) {
+      AbsentStream::Uni => self.resolve_non_request_close(id),
+      AbsentStream::Spent => self.pending_resets.clear_stop(id),
+      AbsentStream::ServerBidi => self.fail(H3Error::StreamCreation),
+    }
+  }
+
+  /// The unidirectional branch of [`resolve_absent_close`](Self::resolve_absent_close):
+  /// a close (FIN or `RESET_STREAM`) of a stream that is NOT a request stream resolves
+  /// the same way whichever signal arrived.
   ///
   /// - An **outbound critical stream** we opened (control or QPACK encoder/decoder,
   ///   tracked in `roles`, not `uni`): closing it is a closed-critical-stream
@@ -4212,7 +5175,7 @@ where
   ///   wedge the table). A classified *critical* role is
   ///   [`H3Error::ClosedCriticalStream`]; `Pending` and `Classified(Ignored)` are
   ///   non-fatal (no event).
-  /// - **Any other (unknown / untracked) id** is ignored (no panic).
+  /// - **Any other (unknown / untracked) unidirectional id** is ignored (no panic).
   fn resolve_non_request_close(&mut self, id: StreamId)
   where
     EventBuf: AsMut<[Option<Event>]>,
@@ -4270,16 +5233,20 @@ where
   /// after the failure. This mirrors the inbound `Failed` no-op in
   /// [`handle_stream`](Self::handle_stream): once `Failed` the connection is fully
   /// terminal-priority on BOTH directions. `Closing` is NOT short-circuited — a
-  /// graceful close still flushes queued bytes and the deferred close FIN.
+  /// graceful close still flushes queued bytes, the deferred close FIN, and a GOAWAY
+  /// still pending from [`goaway`](Self::goaway).
   ///
   /// Lending: the returned [`Transmit`] borrows the connection's transmit ring
   /// and is valid until the next `poll_transmit`.
   ///
   /// Reset ordering & LIVENESS: a stream reset is a per-stream control SIGNAL, not
-  /// bytes. Pending `RESET_STREAM` aborts come from the dedicated reset channel and are
-  /// emitted FIRST — one per call, BEFORE the byte ring — and unconditionally: an abort
-  /// is never gated by ring slot capacity, so `poll_transmit` can ALWAYS emit a recorded
-  /// abort and can NEVER return `None` while one is pending. This dissolves the whole
+  /// bytes. Pending `RESET_STREAM` aborts — and the `STOP_SENDING` that follows one for
+  /// a request rejected after our GOAWAY — come from the dedicated reset channel and are
+  /// emitted FIRST, one per call, in bounded bursts before yielding a turn to ready
+  /// GOAWAY or byte-ring traffic so sustained cancellations cannot starve live streams
+  /// or shutdown, and unconditionally when nothing else is ready: an abort is never
+  /// gated by ring slot capacity, so `poll_transmit` can ALWAYS emit a recorded abort
+  /// and can NEVER return `None` while one is pending. This dissolves the whole
   /// reset-stranding class (a full ring, tombstone ordering, a held front transmit) by
   /// construction. The stream's stale queued DATA was already purged from the ring when
   /// the reset was recorded (and re-asserted by the reconcile below), so the abort
@@ -4295,27 +5262,81 @@ where
     // this runs on a live (non-`Failed`) connection.
     self.reconcile_pending_resets();
     if self.phase.is_failed() {
+      self.last_tx = LastTransmit::None;
       return None;
     }
-    // Emit one pending abort FIRST, directly from the dedicated reset channel — never the
-    // byte ring, so it is never slot-gated and never stranded. A `RESET_STREAM` carries
-    // no bytes (`fin = false`); the driver issues the QUIC `reset_stream(id, code)`. The
-    // stream's DATA was purged when the reset was recorded / by the reconcile above, so
-    // no `Existing(id)` transmit precedes the abort.
-    if let Some(reset) = self.pending_resets.pop_front() {
-      return Some(Transmit::new(
-        StreamKind::ResetStream {
-          id: reset.id,
-          code: reset.code,
-        },
-        &[],
-        false,
-      ));
+    // Acknowledge ONLY the transmit returned by the previous `poll_transmit` BEFORE
+    // emitting any signal or frame, so an implicitly acknowledged byte-ring or GOAWAY
+    // transmit is retired before a reset/stop signal returns (and a `consume_transmit(0)`
+    // on that empty signal can never rewind the retired frame).
+    match self.last_tx {
+      LastTransmit::None | LastTransmit::Signal => {}
+      LastTransmit::GoAway => self.goaway_tx.reclaim(),
+      LastTransmit::Ring => self.tx.reclaim(),
     }
-    // Retry a close FIN that could not be enqueued under backpressure, so it is
-    // delivered once the ring drains (never lost).
+    self.last_tx = LastTransmit::None;
+    // Defer withdrawal of an already-polled zero-progress `OpenRequest` until here so a
+    // driver that allocated the stream before GOAWAY / `consume_transmit(0)` can still
+    // call `provide_stream` beforehand and bind the HEADERS to `Existing(id)`.
+    if Ro::IS_CLIENT
+      && self.going_away()
+      && self.tunnel_id.is_none()
+      && self.tx.withdraw_unstarted_front_open_request()
+    {
+      self.request_sent = false;
+    }
+    // Drop any leading tombstones when no byte-ring transmit is in flight, then retry a
+    // deferred close FIN so ring availability is current before scheduling below.
+    self.tx.reclaim_tombstones();
     self.try_send_fin();
-    self.tx.poll()
+    let control = self.control_out_id();
+    let goaway_ready =
+      control.is_some() && self.goaway_tx.is_pending() && !self.tx.has_control_setup();
+    let ring_ready = self.tx.has_live();
+    // Schedule GOAWAY independently of blocked request streams once our control stream's
+    // leading SETTINGS have drained. Let unstalled setup transmits finish first, and if
+    // GOAWAY itself stalled with `consume_transmit(0)`, give the byte ring a turn before
+    // retrying GOAWAY.
+    let run_goaway = goaway_ready
+      && (!self.goaway_tx.is_stalled() || !ring_ready)
+      && !self.tx.front_is_unstalled_setup();
+    let data_or_goaway_ready = run_goaway || ring_ready;
+    // Stream-abort signals (required resets and peer cancellations first, then
+    // best-effort GOAWAY rejections) take priority over GOAWAY and byte-ring traffic in
+    // bounded bursts (`RESET_SIGNAL_BURST`) while either has work ready so sustained
+    // resets cannot starve GOAWAY or writable streams. Required channels are strictly
+    // FIFO internally and alternate 1:1 via `prefer_peer_cancel`.
+    if self.reset_signal_streak < RESET_SIGNAL_BURST || !data_or_goaway_ready {
+      let signal = self
+        .pop_required_reset()
+        .or_else(|| self.pending_resets.pop_best_effort());
+      if let Some(kind) = signal {
+        self.reset_signal_streak = if data_or_goaway_ready {
+          self.reset_signal_streak.saturating_add(1)
+        } else {
+          0
+        };
+        self.last_tx = LastTransmit::Signal;
+        return Some(Transmit::new(kind, &[], false));
+      }
+    }
+    if run_goaway && let Some(control) = control {
+      self.reset_signal_streak = 0;
+      self.last_tx = LastTransmit::GoAway;
+      return self.goaway_tx.poll(control);
+    }
+    if ring_ready {
+      self.reset_signal_streak = 0;
+      self.goaway_tx.clear_stall();
+      self.last_tx = LastTransmit::Ring;
+      return self.tx.poll();
+    }
+    // Nothing is pending: the signal block above is skipped only when GOAWAY or the byte
+    // ring is ready, and then one of the two branches above returns. So it ran, found no
+    // signal, and nothing since has queued one; `poll_transmit` never reports idle while
+    // a signal is pending.
+    self.reset_signal_streak = 0;
+    None
   }
 
   /// Enqueues the control + QPACK setup streams: the control stream's type byte
@@ -4350,7 +5371,91 @@ where
     self.start_handshake()
   }
 
-  /// The next queued connection event, or `None` if the queue is empty.
+  /// Begins a graceful shutdown (RFC 9114 §5.2): sends a GOAWAY frame on our control
+  /// stream and returns `Ok(Some(id))` with the identifier it carries, or `Ok(None)`
+  /// when a server needs none (see below). GOAWAY by itself does not close the
+  /// connection, so no phase changes: requests already accepted complete, and the
+  /// driver closes the connection once they have (RFC 9114 §5.2 suggests
+  /// `H3_NO_ERROR`).
+  ///
+  /// The identifier is the one the RFC asks of each role. RFC 9114 §5.2: "The server
+  /// sends a client-initiated bidirectional stream ID; the client sends a push ID."
+  ///
+  /// - **Server:** the smallest client-initiated bidirectional stream ID above every
+  ///   request stream it has accepted (provided and registered), so no accepted
+  ///   request is at or above it — `0` if it accepted none. From then on each NEW
+  ///   request stream at or above it is rejected — `RESET_STREAM` then `STOP_SENDING`,
+  ///   both `H3_REQUEST_REJECTED` (RFC 9114 §4.1.1) — and never registered, while one
+  ///   below it, opened before the client saw the GOAWAY, is still accepted. This reads
+  ///   each [`StreamId`] as the QUIC stream ID (RFC 9000 §2.1).
+  ///
+  ///   The rejection's abort is best effort: RFC 9114 §5.2 asks for it with a SHOULD,
+  ///   and the GOAWAY already tells the client that the request was not processed. So
+  ///   when four other aborts are waiting to be sent, the reset channel's capacity, the
+  ///   abort is dropped rather than fail the shutdown with `H3_EXCESSIVE_LOAD`, and a
+  ///   queued one gives up its place to a required abort. The stream is rejected either
+  ///   way: never registered, its late bytes and close absorbed.
+  ///
+  ///   If a request was accepted on the last client-initiated bidirectional stream ID,
+  ///   2^62-4 (or on an id past it), no larger one exists: any GOAWAY would claim that
+  ///   request unprocessed and invite a retry of a request that may already have run.
+  ///   None is needed either. RFC 9114 §5.2: "If a client has consumed all available
+  ///   bidirectional stream IDs with requests, the server need not send a GOAWAY
+  ///   frame, since the client is unable to make further requests." So the server
+  ///   sends none and returns `Ok(None)`, now and on every repeat.
+  /// - **Client:** push ID `0`. This crate never enables server push (it never sends
+  ///   `MAX_PUSH_ID`), so no push was processed, and RFC 9114 §5.2 allows exactly
+  ///   that: "This identifier MAY be zero if no requests or pushes were processed."
+  ///   The client also opens no new request from then on (`open_with` /
+  ///   `open_request` return [`Error::GoingAway`]); this endpoint has decided to stop
+  ///   using the connection.
+  ///
+  /// The frame follows our SETTINGS on the control stream, so it waits until the
+  /// driver has provided our control stream's id and the leading SETTINGS transmit
+  /// has drained. It occupies its own dedicated slot rather than the byte transmit
+  /// ring, so a full ring or a flow-controlled request/response stream cannot delay
+  /// GOAWAY indefinitely, and [`poll_transmit`](Self::poll_transmit) schedules it
+  /// once the control stream is ready. The shutdown itself — the identifier, the
+  /// rejections, the refused requests — takes effect at once.
+  ///
+  /// Sent once: the identifier is fixed by the first call, which already sits above
+  /// every request accepted, and a repeat returns it again and sends nothing. So
+  /// this endpoint never sends a larger identifier than before, which RFC 9114 §5.2
+  /// forbids. Allowed while `Closing` once [`start`](Self::start) has queued the setup
+  /// (the control stream outlives a closed tunnel).
+  ///
+  /// Returns [`Error::Closed`] before `start` (no SETTINGS have gone out to precede
+  /// it), while `Closing` after a `close()` that came before `start` (no control stream
+  /// will ever carry it), and once the connection has `Failed`.
+  pub fn goaway(&mut self) -> Result<Option<u64>, Error>
+  where
+    TxBuf: AsMut<[u8]>,
+  {
+    match self.phase {
+      Phase::Created | Phase::Failed => return Err(Error::Closed),
+      Phase::Closing if !self.setup_queued => return Err(Error::Closed),
+      Phase::Handshaking | Phase::Open | Phase::Closing => {}
+    }
+    if let Some(id) = self.local_goaway.get() {
+      return Ok(Some(id));
+    }
+    let id = if Ro::IS_CLIENT {
+      0
+    } else if self.request_ids_spent {
+      return Ok(None);
+    } else {
+      self.accept_bound
+    };
+    let Some(encoded) = OptGoAwayId::some(id) else {
+      return Ok(None);
+    };
+    self.local_goaway = encoded;
+    self.goaway_tx.arm(id);
+    self.withdraw_unstarted_open_requests();
+    Ok(Some(id))
+  }
+
+  /// The next connection event, or `None` if there is none.
   ///
   /// The terminal [`Event::ConnError`] is delivered FIRST and supersedes everything
   /// else. It comes from the dedicated, non-droppable `conn_error` slot (set by the
@@ -4360,13 +5465,16 @@ where
   ///
   /// Once the connection is `Failed` it is terminal-priority: the fail transition
   /// already cleared the pending event queue (discarding stale nonfatal lifecycle
-  /// events) and the inbound guards keep a `Failed` connection inert, so after the
-  /// terminal `ConnError` the queue is empty and every further `poll_event` is
-  /// `None`. The driver therefore observes EXACTLY the terminal error — no stale
-  /// `Established` / `PeerClosed` / `Reset` ahead of it.
+  /// events), the inbound guards keep a `Failed` connection inert, and a GOAWAY notice
+  /// still owed is dropped here, so after the terminal `ConnError` every further
+  /// `poll_event` is `None`. The driver therefore observes EXACTLY the terminal error —
+  /// no stale `Established` / `PeerClosed` / `Reset` / `GoAway` ahead of or after it.
   ///
-  /// Before any failure (the `conn_error` slot empty) this drains the normal
-  /// lifecycle queue in FIFO order.
+  /// Before any failure (the `conn_error` slot empty) this drains the lifecycle queue
+  /// in FIFO order, then delivers an [`Event::GoAway`] if one is owed. That notice is
+  /// kept apart from the caller-sized queue (`goaway_event_due`), so it never takes a
+  /// slot a lifecycle event needs nor is lost to a full queue; it carries the peer's
+  /// current, lowest identifier.
   pub fn poll_event(&mut self) -> Option<Event>
   where
     EventBuf: AsMut<[Option<Event>]>,
@@ -4374,7 +5482,17 @@ where
     if let Some(error) = self.conn_error.take() {
       return Some(Event::ConnError(error));
     }
-    self.events.pop()
+    if self.phase.is_failed() {
+      self.goaway_event_due = false;
+      return None;
+    }
+    if let Some(event) = self.events.pop() {
+      return Some(event);
+    }
+    if core::mem::take(&mut self.goaway_event_due) {
+      return self.ctrl.goaway.get().map(Event::GoAway);
+    }
+    None
   }
 }
 
@@ -4418,6 +5536,12 @@ where
   ///   (the sum over every field of name length + value length + 32 bytes of
   ///   overhead, RFC 9114 §4.2.2) exceeds the peer's advertised
   ///   `MAX_FIELD_SECTION_SIZE`.
+  /// - [`Error::GoingAway`] — before the request was sent, the peer sent a GOAWAY (see
+  ///   [`peer_goaway`](Connection::peer_goaway)), so it must not be sent on this
+  ///   connection (RFC 9114 §5.2), or this client began its own shutdown with
+  ///   [`goaway`](Connection::goaway): open the tunnel on a new connection. A request
+  ///   already sent is in transit and is not withdrawn; the repeat call stays the
+  ///   no-op below.
   ///
   /// On success the request HEADERS frame is enqueued as an `OpenRequest`
   /// transmit; the driver pumps [`poll_transmit`](Connection::poll_transmit) to
@@ -4469,9 +5593,27 @@ where
       // SETTINGS (RFC 8441 / RFC 9114 ordering). In practice the peer's SETTINGS
       // cannot arrive before our own `start`, so this only fires on misuse.
       Phase::Created => Err(Error::Closed),
+      // During shutdown, an unbound zero-progress `OpenRequest` at the ring head is in
+      // its deferred-withdrawal window: it may still bind via `provide_stream` before
+      // the next `poll_transmit`, or be withdrawn by `poll_transmit`. Return
+      // `WouldBlock` rather than falsely claiming idempotent success while its fate is
+      // unsettled; once bound it returns `Ok(())`, once withdrawn `Err(GoingAway)`.
+      Phase::Handshaking | Phase::Open
+        if self.request_sent
+          && self.going_away()
+          && self.tunnel_id.is_none()
+          && self.tx.has_unstarted_front_open_request() =>
+      {
+        Err(Error::WouldBlock)
+      }
       // The request is sent exactly once; a repeat is a no-op (only reachable in a
       // non-terminal post-setup phase, so it never resends after a teardown).
       Phase::Handshaking | Phase::Open if self.request_sent => Ok(SendGuard::AlreadyDone),
+      // RFC 9114 §5.2: "Endpoints MUST NOT initiate new requests or promise new pushes
+      // on the connection after receipt of a GOAWAY frame from the peer." Whatever the
+      // identifier, so this does not compare the (not yet known) stream id against it.
+      // Definitive, so it is checked before the retriable SETTINGS gate below.
+      Phase::Handshaking | Phase::Open if self.going_away() => Err(Error::GoingAway),
       Phase::Handshaking | Phase::Open => {
         // The peer's SETTINGS gate the request: the RFC 8441 opt-in and the peer's
         // MAX_FIELD_SECTION_SIZE are both checked synchronously here at send time.
@@ -4511,38 +5653,66 @@ where
   ///
   /// Transactional: it registers the stream entry AND enqueues its leading HEADERS
   /// together, or registers nothing. The transmit slot is preflighted before the entry
-  /// is inserted, so a momentarily full ring returns [`Error::WouldBlock`] having
-  /// touched no state (the retry starts fresh); an entry therefore never lingers without
-  /// its leading HEADERS queued, so a later [`send_data_on`](Connection::send_data_on) /
+  /// is inserted, so a momentarily full ring returns [`Error::WouldBlock`] with no entry
+  /// and no queued HEADERS for the proposed request, and the retry starts fresh. (The
+  /// call may still have reconciled an unrelated deferred reset first, freeing that
+  /// other stream's slot.) An entry therefore never lingers without its leading HEADERS
+  /// queued, so a later [`send_data_on`](Connection::send_data_on) /
   /// [`send_trailers`](Connection::send_trailers) / [`finish`](Connection::finish)
   /// cannot put a body on the wire ahead of the HEADERS.
   ///
-  /// Returns:
-  /// - [`Error::Closed`] — the connection is closing/failed, or setup has not run
-  ///   (`Created`), so the request must not be sent (mirrors `open_with`).
-  /// - [`Error::WouldBlock`] — the peer's SETTINGS have not arrived yet (pump more
-  ///   inbound bytes and retry), or the transmit ring is momentarily full (drain it
-  ///   with [`poll_transmit`](Connection::poll_transmit) and retry). On a full ring
-  ///   nothing is registered, so the retry is a clean re-open.
-  /// - [`Error::Protocol`]`(`[`H3Error::RequestRejected`]`)` — the stream store is at
-  ///   capacity, so the stream cannot be tracked. The overflow id is reset with
-  ///   `H3_REQUEST_REJECTED` (RFC 9114 §4.1; the request may be safely retried on a new
-  ///   id) and NO HEADERS are enqueued for it — the open failed. NOT connection-fatal.
-  /// - [`Error::FieldSectionTooLarge`] — the request's decoded field-section size
-  ///   exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2). The
-  ///   HEADERS are encoded BEFORE the stream is registered, so a size failure leaves no
-  ///   entry and does not consume the construction-time recv-buffer seed.
-  /// - [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` cannot be opened
-  ///   because it is single-use and already spent:
-  ///   - it is ALREADY a tracked LIVE request stream (a duplicate / retried open). Its
-  ///     leading HEADERS are already enqueued and its send half-FSM is past `Idle`, so
-  ///     opening it again would write a SECOND leading field section onto the same QUIC
-  ///     stream (an invalid `HEADERS HEADERS DATA` sequence, RFC 9114 §4.1); OR
-  ///   - it was RESET (locally or rejected at capacity) but the driver has not yet
-  ///     reported it fully closed, so it is still tombstoned. A QUIC stream id is
-  ///     single-use (RFC 9114 §4.1): a reset id must NOT be re-opened — the request
-  ///     must be retried on a NEW id. Rejected BEFORE any transmit or state change — no
-  ///     HEADERS, no entry, no rollback.
+  /// Returns, when several apply, the first in this order:
+  ///
+  /// 1. [`Error::Closed`] — the connection is closing/failed, or setup has not run
+  ///    (`Created`), so the request must not be sent (mirrors `open_with`).
+  /// 2. [`Error::GoingAway`] — the peer sent a GOAWAY (see
+  ///    [`peer_goaway`](Connection::peer_goaway)), so no new request may be opened on
+  ///    this connection, whatever `id` is (RFC 9114 §5.2), or this client began its own
+  ///    shutdown with [`goaway`](Connection::goaway). Nothing is registered or
+  ///    enqueued; open the request on a new connection. Requests opened before the
+  ///    GOAWAY are in transit and continue.
+  /// 3. [`Error::WouldBlock`] — the peer's SETTINGS have not arrived yet: pump more
+  ///    inbound bytes and retry.
+  /// 4. [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` is not a
+  ///    client-initiated bidirectional stream ID, the only kind that carries a request
+  ///    (RFC 9114 §6.1), refused before the call changes any state. No open on such an
+  ///    id can succeed, so this permanent refusal comes before the transient full-ring
+  ///    [`Error::WouldBlock`] below, and the caller does not retry an id that will
+  ///    always fail.
+  /// 5. [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` cannot be opened
+  ///    again, refused BEFORE any transmit (no HEADERS, no entry, no rollback):
+  ///    - its abort is still pending: it was RESET (locally or rejected at capacity) and
+  ///      that abort has not been polled yet. The request must be retried on a NEW id;
+  ///      OR
+  ///    - it is ALREADY a tracked LIVE request stream (a duplicate / retried open). Its
+  ///      leading HEADERS are already enqueued and its send half-FSM is past `Idle`, so
+  ///      opening it again would write a SECOND leading field section onto the same
+  ///      QUIC stream (an invalid `HEADERS HEADERS DATA` sequence, RFC 9114 §4.1).
+  /// 6. [`Error::WouldBlock`] — the transmit ring is momentarily full: drain it with
+  ///    [`poll_transmit`](Connection::poll_transmit) and retry. Nothing is registered,
+  ///    so the retry is a clean re-open.
+  /// 7. [`Error::FieldSectionTooLarge`] — the request's decoded field-section size
+  ///    exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), or the
+  ///    encoded section does not fit a transmit slot, which applies even when the peer
+  ///    advertised no limit. At the same point a malformed request section is refused
+  ///    with [`Error::Protocol`]`(`[`H3Error::MessageError`]`)`, and an error from the
+  ///    `headers` supplier itself is returned unchanged. The HEADERS are encoded and
+  ///    validated BEFORE the stream is registered, so any of these failures leaves no
+  ///    entry and does not consume the construction-time recv-buffer seed.
+  /// 8. [`Error::Protocol`]`(`[`H3Error::RequestCancelled`]`)` — the stream store is at
+  ///    capacity, so the stream cannot be tracked. The overflow id is reset with
+  ///    `H3_REQUEST_CANCELLED` (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for
+  ///    servers) and NO HEADERS are enqueued for it — the open failed. NOT
+  ///    connection-fatal, unless the reset channel is already full: recording that
+  ///    abort then fails the connection with `H3_EXCESSIVE_LOAD`, and this returns
+  ///    [`Error::Closed`].
+  ///
+  /// The driver opens each request stream ONCE per QUIC stream (RFC 9114 §4.1: "A
+  /// client MUST send only a single request on a given stream."). A retry after
+  /// [`Error::WouldBlock`] or a validation error stays legal, since that call registered
+  /// nothing. Re-opening an id after its abort was polled breaks this contract: the core
+  /// keeps no record of spent ids, so the open is not refused, and the stream's later
+  /// bytes may fail the connection — never a panic.
   #[allow(private_bounds)]
   pub fn open_request<H: Headers + ?Sized>(
     &mut self,
@@ -4558,23 +5728,24 @@ where
     // Extended-CONNECT opt-in (a normal request has no `:protocol`). Resolved before
     // any slot is registered so a not-ready call mutates no state.
     let limit = self.guard_open_request()?;
+    // Only a client-initiated bidirectional stream carries a request (RFC 9114 §6.1),
+    // and every id in `streams` has that type. Refused before any state is touched, so
+    // ahead of the reconciliation the checks below need. The refusal is permanent, so
+    // it also precedes the transient full-ring `WouldBlock`: the caller does not retry
+    // an id that will always fail.
+    if !is_client_bidi(id.get()) {
+      return Err(Error::Protocol(H3Error::StreamCreation));
+    }
     // Materialize any deferred stream-scoped reset FIRST so a stream a prior `Frames`
-    // carrier condemned (e.g. a malformed response on this client `id`) is freed AND
-    // tombstoned before the checks below. The freed entry then reads as gone (not a
-    // live duplicate), and the tombstone it left fences the id against reuse — a reset
-    // id is single-use, never re-openable as fresh (RFC 9114 §4.1).
+    // carrier condemned (e.g. a malformed response on this client `id`) is freed before
+    // the checks below. The freed entry then reads as gone (not a live duplicate), while
+    // its abort, still recorded, fences the id for as long as it is pending.
     self.reconcile_pending_resets();
-    // REJECT a reused id whose prior stream is RESET-but-not-yet-closed. A
-    // stream-scoped reset frees the store entry but keeps the id in
-    // `reset_tombstones` until the driver reports it fully closed, so the
-    // duplicate check below (which keys only on `streams`) would NOT catch it —
-    // re-opening here would register a NEW entry and enqueue HEADERS on an
-    // already-reset QUIC stream id (single-use, RFC 9114 §4.1; and a later inbound
-    // byte would be swallowed by the tombstone guard before the store lookup,
-    // wedging the stream). A reset id is single-use: refuse it until the tombstone
-    // clears. (`reconcile_pending_resets` above also tombstoned any id a `Frames`
-    // carrier just condemned, so a freshly-condemned id is fenced here too.)
-    if self.reset_tombstones.contains(id) {
+    // REFUSE a re-open inside the id's abort window: its reset is recorded but not yet
+    // polled, so the stream is spent and HEADERS must not be enqueued behind its queued
+    // abort. After the abort is polled, single use is the driver's contract (see the
+    // method docs); the core keeps no record of spent ids.
+    if self.pending_resets.contains(id) {
       return Err(Error::Protocol(H3Error::StreamCreation));
     }
     // REJECT a duplicate / retried open of an already-tracked LIVE id BEFORE any
@@ -4620,13 +5791,14 @@ where
     // the entry's `established`), never connection-wide (no `Event::Established`, no
     // `Phase::Open`), and records no `tunnel_id` pointer — every id is an independent
     // concurrent stream. An at-capacity STORE rejects the overflow stream (already
-    // reset with `H3_REQUEST_REJECTED` inside, which also PURGES the HEADERS just
+    // reset with `H3_REQUEST_CANCELLED` inside, which also PURGES the HEADERS just
     // enqueued on `id` so nothing for the rejected stream reaches the wire): the id is
-    // NOT tracked, so return the rejection rather than leaving stray HEADERS.
-    if self.provide_request_stream(id) == RequestRegister::Rejected {
-      return Err(Error::Protocol(H3Error::RequestRejected));
+    // NOT tracked, so return the cancellation rather than leaving stray HEADERS.
+    match self.provide_request_stream(id) {
+      RequestRegister::Inserted => Ok(()),
+      RequestRegister::Rejected => Err(Error::Protocol(H3Error::RequestCancelled)),
+      RequestRegister::Failed => Err(Error::Closed),
     }
-    Ok(())
   }
 
   /// The preconditions for [`open_request`](Self::open_request): identical to
@@ -4639,6 +5811,9 @@ where
       // Terminal, or setup not yet run: the request must not be sent (mirrors
       // `guard_open`'s `Closing`/`Failed`/`Created` arms).
       Phase::Closing | Phase::Failed | Phase::Created => Err(Error::Closed),
+      // No new request after the peer's GOAWAY, at any id (RFC 9114 §5.2; see
+      // `guard_open`). Definitive, so ahead of the retriable SETTINGS gate.
+      Phase::Handshaking | Phase::Open if self.going_away() => Err(Error::GoingAway),
       // The peer's SETTINGS gate the request for its `MAX_FIELD_SECTION_SIZE`; until
       // they arrive, block and retry. No `enable_connect_protocol` check.
       Phase::Handshaking | Phase::Open => {
@@ -4802,7 +5977,8 @@ where
         // QUIC stream opens — before any HEADERS — so registration alone is not
         // enough; block until `handle_stream` has yielded `Frame::Request` (which
         // sets the tunnel entry's `observed`). Enforces "accept after the request
-        // arrives". A missing tunnel slot / entry reads as not-yet-observed.
+        // arrives". A missing tunnel slot / entry reads as not-yet-observed. (A tunnel
+        // entry is never `CancelPending`: only a `General` peer reset parks one.)
         let id = self.tunnel_id.ok_or(Error::WouldBlock)?;
         let Some(entry) = self.streams.get(id) else {
           return Err(Error::WouldBlock);
@@ -4878,11 +6054,15 @@ where
   /// phase (it stays whatever the connection-level lifecycle set it to).
   ///
   /// Returns:
-  /// - [`Error::WouldBlock`] — the request on `id` has not been observed yet, the
-  ///   peer's SETTINGS have not arrived (its `MAX_FIELD_SECTION_SIZE` is unknown), or
-  ///   the transmit ring is momentarily full (drain it with
+  /// - [`Error::WouldBlock`] — the request registered on `id` has not been observed yet,
+  ///   the peer's SETTINGS have not arrived (its `MAX_FIELD_SECTION_SIZE` is unknown),
+  ///   or the transmit ring is momentarily full (drain it with
   ///   [`poll_transmit`](Connection::poll_transmit) and retry).
-  /// - [`Error::Closed`] — the connection is closing/failed, or setup has not run.
+  /// - [`Error::Closed`] — the connection is closing/failed, or setup has not run; or
+  ///   `id` can never take a response, because the peer reset the stream or `id` is
+  ///   spent (reset, retired, rejected or never provided).
+  ///   [`send_data_on`](Connection::send_data_on) and [`finish`](Connection::finish)
+  ///   report the same.
   /// - [`Error::Protocol`]`(`[`H3Error::FrameUnexpected`]`)` — an out-of-sequence
   ///   response: a second response after the final one, or any response after
   ///   [`finish`](Connection::finish) (see the sequence rule above).
@@ -4971,11 +6151,19 @@ where
   /// per-`id` (not the single tunnel slot) and has no exactly-once short-circuit
   /// (interim 1xx then final responses are several `send_response` calls).
   ///
-  /// Materializes a deferred stream-scoped reset FIRST (`apply_pending_reset`), so a
-  /// stream condemned by a `Frames` carrier is removed from `streams` before the
-  /// `observed` read — its `id` then reads as not-yet-observed (`Error::WouldBlock`), so
-  /// a condemned stream is never responded on. A malformed request is also never marked
-  /// `observed` (the flip runs only AFTER validation), so the two defenses compose.
+  /// A request id with no entry is spent (reset, retired, rejected or never provided),
+  /// so it is [`Error::Closed`]: the driver responds only to a request it observed, and
+  /// an observed request had an entry, so this id can never take a response. A parked
+  /// peer-reset cancellation (`CancelPending`) can never take one either, so it is
+  /// [`Error::Closed`] too, as it is for [`send_data_on`](Self::send_data_on) and
+  /// [`finish`](Self::finish). [`Error::WouldBlock`] tells the caller to pump inbound
+  /// bytes and retry, so it is kept for a registered request not yet observed.
+  ///
+  /// Materializes deferred stream-scoped resets FIRST (`reconcile_pending_resets`), so a
+  /// stream condemned by a `Frames` carrier is removed from `streams` before the lookup —
+  /// its `id` then reads as spent ([`Error::Closed`]), so a condemned stream is never
+  /// responded on. A malformed request is also never marked `observed` (the flip runs
+  /// only AFTER validation), so the two defenses compose.
   ///
   /// Enforces the SERVER leading-HEADERS sequence (RFC 9114 §4.1.2: zero or more interim
   /// 1xx, then exactly one final response) via the stream's [`SendState`]: a response is
@@ -4998,11 +6186,17 @@ where
       // Terminal, or setup not yet run: the response must not be sent.
       Phase::Closing | Phase::Failed | Phase::Created => Err(Error::Closed),
       Phase::Handshaking | Phase::Open => {
-        // The request on `id` must be observed first (registration alone is not
-        // enough); a missing entry reads as not-yet-observed.
+        // No entry: a spent request id (reset, retired, rejected or never provided); a
+        // request the driver observed had an entry. A `CancelPending` entry is a
+        // peer-reset stream awaiting only its local `RESET_STREAM`. Neither can ever take
+        // a response, so neither is a retriable `WouldBlock`.
         let Some(entry) = self.streams.get(id) else {
-          return Err(Error::WouldBlock);
+          return Err(Error::Closed);
         };
+        if entry.is_cancel_pending() {
+          return Err(Error::Closed);
+        }
+        // The request on `id` must be observed first (registration alone is not enough).
         if !entry.observed {
           return Err(Error::WouldBlock);
         }
@@ -5302,6 +6496,63 @@ const fn classify_stream_type(ty: u64) -> Result<UniRole, H3Error> {
   })
 }
 
+/// Whether `id` is a client-initiated bidirectional QUIC stream ID — the kind every
+/// HTTP/3 request stream is (RFC 9114 §6.1) — read from its two low bits, both clear
+/// for that kind (RFC 9000 §2.1).
+const fn is_client_bidi(id: u64) -> bool {
+  (id & 0x03) == 0
+}
+
+/// How an inbound entrance routes a stream id that has no request entry: by its QUIC
+/// type alone (RFC 9000 §2.1). Registration admits only client-initiated bidirectional
+/// ids, so a stored id is always a request stream and this split is total.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AbsentStream {
+  /// A unidirectional stream (bit `0x02` set): the peer's control or QPACK stream,
+  /// another inbound uni stream, or one of our own, routed through the `uni` table and
+  /// `roles` as before.
+  Uni,
+  /// A request id without an entry — reset, retired, rejected at capacity or after our
+  /// GOAWAY, or never provided — or, on a server, a server-initiated bidirectional id.
+  /// Its bytes are absorbed, and its FIN or `RESET_STREAM` only clears a pending
+  /// `STOP_SENDING` (the peer's sending half has ended, RFC 9000 §3.5).
+  Spent,
+  /// A server-initiated bidirectional stream on a client: a connection error of type
+  /// `H3_STREAM_CREATION_ERROR` (RFC 9114 §6.1), at every inbound entrance, since a lone
+  /// `RESET_STREAM` is a receipt of the stream too (RFC 9000 §3.2).
+  ServerBidi,
+}
+
+/// Classifies stream `id`, which has no request entry, on a client (`is_client`) or a
+/// server. On a server a server-initiated bidirectional id is spent: an HTTP/3 server
+/// opens no bidirectional stream, and the QUIC stack already refuses a peer's frame on
+/// one it has not opened (RFC 9000 §19.8).
+const fn absent_stream(is_client: bool, id: u64) -> AbsentStream {
+  if (id & 0x02) != 0 {
+    AbsentStream::Uni
+  } else if is_client && (id & 0x01) != 0 {
+    AbsentStream::ServerBidi
+  } else {
+    AbsentStream::Spent
+  }
+}
+
+/// The largest client-initiated bidirectional stream ID a varint can hold, 2^62-4:
+/// the largest identifier a server's GOAWAY can carry (RFC 9114 §5.2).
+const MAX_REQUEST_STREAM_ID: u64 = 0x3fff_ffff_ffff_fffc;
+
+/// The smallest client-initiated bidirectional stream ID strictly above `id` — the
+/// next request stream after it (RFC 9000 §2.1) — or `None` for an `id` at or past
+/// [`MAX_REQUEST_STREAM_ID`], above which no request stream ID exists. `None` is
+/// reported, never a saturated value, because saturating would land ON an accepted
+/// request and a GOAWAY carrying it would declare that request unprocessed.
+const fn next_request_stream_id(id: u64) -> Option<u64> {
+  match (id | 0x03).checked_add(1) {
+    Some(next) if next <= MAX_REQUEST_STREAM_ID => Some(next),
+    _ => None,
+  }
+}
+
 /// The inverse of [`StreamRole::index`].
 const fn role_from_index(i: usize) -> Option<StreamRole> {
   Some(match i {
@@ -5317,6 +6568,10 @@ const fn role_from_index(i: usize) -> Option<StreamRole> {
 }
 
 const _: () = assert!(TX_CAP > 16, "a transmit slot must hold a frame header");
+const _: () = assert!(
+  core::mem::size_of::<OptGoAwayId>() == 8,
+  "OptGoAwayId must fit in one 64-bit word"
+);
 
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 mod tests;

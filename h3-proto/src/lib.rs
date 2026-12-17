@@ -102,9 +102,10 @@ pub use connection::{
 /// (`tests/no_panic.rs`). Gated behind `test-no-panic`, doc-hidden, and exempt
 /// from semver: these `pub` forwarders expose the crate's panic-free leaf entry
 /// points so the test can wrap them in `#[no_panic]` shims (`varint_decode`,
-/// `frame_decode_header`) or run as plain smoke tests (`qpack_decode_field_section_into` —
-/// its call tree is too deep to inline into a single shim). A `pub use` of a
-/// `pub(crate)` item is illegal (E0364/E0365), so thin forwarders are used.
+/// `frame_decode_header`, `goaway_decode`) or run as plain smoke tests
+/// (`qpack_decode_field_section_into` — its call tree is too deep to inline into a
+/// single shim). A `pub use` of a `pub(crate)` item is illegal (E0364/E0365), so
+/// thin forwarders are used.
 #[cfg(feature = "test-no-panic")]
 #[doc(hidden)]
 pub mod __no_panic_internals {
@@ -120,6 +121,13 @@ pub mod __no_panic_internals {
     input: &[u8],
   ) -> Result<(usize, crate::frame::FrameHeader), crate::frame::FrameError> {
     crate::frame::decode_header(input)
+  }
+
+  /// Forwards to the crate-private `frame::decode_goaway`, the GOAWAY payload
+  /// decoder.
+  #[inline]
+  pub fn goaway_decode(payload: &[u8]) -> Result<u64, crate::error::H3Error> {
+    crate::frame::decode_goaway(payload)
   }
 
   /// Forwards to [`crate::qpack::decode_field_section_into`].

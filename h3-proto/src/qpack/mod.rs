@@ -57,6 +57,20 @@ impl QpackError {
   pub const fn to_h3(self) -> crate::error::H3Error {
     crate::error::H3Error::QpackDecompressionFailed
   }
+
+  /// Maps a QPACK error for the connection layer: caller scratch-buffer exhaustion
+  /// ([`Self::Buffer`]) and local UTF-8 string representation rejection
+  /// ([`Self::InvalidString`], since RFC 9204 §4.1.2 / RFC 9110 §8.8.3 allow non-UTF-8
+  /// octets in QPACK string literals and HTTP field values) become `H3_EXCESSIVE_LOAD`
+  /// (stream-scoped in `General` mode so a local limit never closes unrelated streams),
+  /// while every peer wire decompression violation becomes `QPACK_DECOMPRESSION_FAILED`
+  /// (connection-fatal per RFC 9204 §3.1 / §4.5.1 / §7.4).
+  pub(crate) const fn to_connection_h3(self) -> crate::error::H3Error {
+    match self {
+      Self::Buffer(_) | Self::InvalidString => crate::error::H3Error::ExcessiveLoad,
+      _ => crate::error::H3Error::QpackDecompressionFailed,
+    }
+  }
 }
 
 #[cfg(test)]

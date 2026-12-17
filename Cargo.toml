@@ -9,19 +9,19 @@ repository = "https://github.com/slatetrade/fulmar"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-websocket-proto = { version = "0.0.0", path = "websocket-proto", default-features = false }
-http-semantics = { version = "0.0.0", path = "http-semantics", default-features = false }
-formdata-proto = { version = "0.0.0", path = "formdata-proto", default-features = false }
-jsonrpc-proto = { version = "0.0.0", path = "jsonrpc-proto", default-features = false }
-h1-proto = { version = "0.0.0", path = "h1-proto", default-features = false }
-h2-proto = { version = "0.0.0", path = "h2-proto", default-features = false }
-h3-proto = { version = "0.0.0", path = "h3-proto", default-features = false }
-fulmar-trace = { version = "0.0.0", path = "fulmar-trace", default-features = false }
-fulmar-compio = { version = "0.0.0", path = "fulmar-compio", default-features = false }
-fulmar-reactor = { version = "0.0.0", path = "fulmar-reactor", default-features = false }
-fulmar-h1 = { version = "0.0.0", path = "fulmar-h1", default-features = false }
-fulmar-h2 = { version = "0.0.0", path = "fulmar-h2", default-features = false }
-fulmar-h3 = { version = "0.0.0", path = "fulmar-h3", default-features = false }
+websocket-proto = { version = "0.0.1", path = "websocket-proto", default-features = false }
+http-semantics = { version = "0.0.1", path = "http-semantics", default-features = false }
+formdata-proto = { version = "0.0.1", path = "formdata-proto", default-features = false }
+jsonrpc-proto = { version = "0.0.1", path = "jsonrpc-proto", default-features = false }
+h1-proto = { version = "0.0.1", path = "h1-proto", default-features = false }
+h2-proto = { version = "0.0.1", path = "h2-proto", default-features = false }
+h3-proto = { version = "0.0.1", path = "h3-proto", default-features = false }
+fulmar-trace = { version = "0.0.1", path = "fulmar-trace", default-features = false }
+fulmar-compio = { version = "0.0.1", path = "fulmar-compio", default-features = false }
+fulmar-reactor = { version = "0.0.1", path = "fulmar-reactor", default-features = false }
+fulmar-h1 = { version = "0.0.1", path = "fulmar-h1", default-features = false }
+fulmar-h2 = { version = "0.0.1", path = "fulmar-h2", default-features = false }
+fulmar-h3 = { version = "0.0.1", path = "fulmar-h3", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", default-features = false }
 agnostic-net = { version = "0.4", default-features = false }
