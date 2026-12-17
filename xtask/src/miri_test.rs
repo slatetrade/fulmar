@@ -17,10 +17,10 @@
 //! forty seconds each is 20000 s with no single test anywhere near its own
 //! ceiling and the job dead anyway. The two rules catch disjoint shapes — one
 //! test that ran away, and a crate that grew — and neither implies the other.
-//! [`CRATE_BUDGET`] carries what the number is and how the job's own limit
-//! divides into it; [`JOB_CRATES`] is held against the workflow rather than
-//! trusted, because the claim "these ceilings bound the job" is a
-//! multiplication and one of its factors lives in a YAML file.
+//! [`CRATE_BUDGET`] carries what the number is and how a job's own limit
+//! divides into it; [`MIRI_JOBS`] is held against the workflow rather than
+//! trusted, because the claim "these ceilings bound each job" is a
+//! multiplication and its factors live in a YAML file.
 //!
 //! Both are enforced as WATCHDOGS rather than as reports, and that is the
 //! difference between naming the harm and stopping it. The harm is the job's
@@ -111,11 +111,11 @@
 //!   named test is running, so a `miri` build that wedges for an hour is the
 //!   job's own timeout to answer, not this. Arming it earlier would mean
 //!   timing out a slow COMPILE, which is a failure invented rather than found.
-//! - **Whether a crate BELONGS in the job.** [`crates_the_job_names`] holds
-//!   the workflow's crate count against [`JOB_CRATES`], so a crate cannot be
-//!   added or dropped without the budget arithmetic being re-derived — but
-//!   nothing here knows which crates the list SHOULD hold, only how many it
-//!   does.
+//! - **Whether a crate BELONGS in a miri job.** [`crates_per_miri_job`] holds
+//!   each job's crate count in the workflow against [`MIRI_JOBS`], so a crate
+//!   cannot be added, moved or dropped without the budget arithmetic being
+//!   re-derived — but nothing here knows which crates each job SHOULD hold,
+//!   only how many it does.
 //! - **Whether an exemption was DESERVED.** `#[cfg_attr(miri, ignore = "…")]`
 //!   is taken at its word; a test wrongly exempted is a test not run, which
 //!   is a different failure from the one this measures.
@@ -168,8 +168,9 @@
 //! over the crates `xtask/unsafe-allowlist.txt` lists: the same command and the
 //! same two budgets, with `-Zmiri-strict-provenance` under Stacked Borrows or
 //! under Tree Borrows. [`Gate`] carries what they add, including the job's own
-//! arithmetic, which lives in a job of its own because this one's has no room:
-//! [`JOB_CRATES`] crates at [`CRATE_BUDGET`] already claim 74% of the limit.
+//! arithmetic, which lives in a job of its own so the miri jobs keep their
+//! headroom: [`MAX_CRATES_PER_JOB`] crates at [`CRATE_BUDGET`] already claim
+//! 74% of a job's limit.
 
 use std::{
   env,
@@ -186,7 +187,7 @@ type Error = Box<dyn std::error::Error>;
 ///
 /// # What was measured
 ///
-/// This command, on each crate the `miri` job runs, one at a time:
+/// This command, on each crate the `miri` jobs run, one at a time:
 ///
 /// ```text
 /// cargo run -p xtask -- miri-test <crate>
@@ -302,38 +303,48 @@ const BUDGET_ENV: &str = "XTASK_MIRI_BUDGET";
 /// The same way [`BUDGET`] comes from its floor: the harm, divided, with the
 /// headroom stated.
 ///
-/// [`JOB_LIMIT`] is 21600 s. The job runs [`JOB_CRATES`] crate steps, and this
-/// ceiling is per crate, so five crates sitting exactly on it spend 16000 s of
-/// TEST time — 74% of the limit. The remaining 5600 s is what the rest of the
-/// job needs and what a red needs to be REPORTED rather than killed mid-print:
-/// `cargo miri setup`, five `cargo miri` builds (roughly 150 s each, from the
-/// difference between the issue's reported step times and this command's test
-/// totals), checkout and cache restore. That arithmetic is not left to be
-/// re-done by a reader — `the_crate_budgets_cannot_reach_the_job_limit` holds
-/// it, and [`crates_the_job_names`] holds [`JOB_CRATES`] against the workflow
-/// rather than trusting it.
+/// [`JOB_LIMIT`] is 21600 s per job. Each job in [`MIRI_JOBS`] holds at most
+/// [`MAX_CRATES_PER_JOB`] (5) crates at 3200 s each, so at most 5 x 3200 =
+/// 16000 s of TEST time per job — 74% of that job's limit (within
+/// [`ALLOTTED_SHARE`] = 75%). The remaining reserve of at least 5600 s is per
+/// job: what the rest of that job needs and what a red needs to be REPORTED
+/// rather than killed mid-print — `cargo miri setup`, up to five `cargo miri`
+/// builds (roughly 150 s each, from the difference between the issue's
+/// reported step times and this command's test totals), checkout and cache
+/// restore. That arithmetic is not left to be re-done by a reader —
+/// `the_crate_budgets_cannot_reach_the_job_limit` holds it per job against
+/// [`MIRI_JOBS`] and verifies [`MAX_CRATES_PER_JOB`], and
+/// [`crates_per_miri_job`] holds [`MIRI_JOBS`] against the workflow rather
+/// than trusting it.
 ///
-/// Measured on the runner, in the one run of the job's log that [`BUDGET`]
-/// records at `da42ebf`: `http-semantics` 1651.2 s, `websocket-proto` 1591.7 s,
-/// `h1-proto` 885.4 s, `h3-proto` 77.9 s. **4206.2 s in total for those four,
-/// which is 19.5% of the job's limit and 26.3% of the 16000 s these five
-/// ceilings allow.** The slowest crate has 1.94 times its own total to grow
-/// into, less headroom than [`BUDGET`]'s 2.75 over the runner's slowest test
-/// and necessarily so: a total is already the sum of everything a crate does,
-/// where a single test is one of hundreds. `formdata-proto` joined the job
-/// after that run, so none of these figures counts it.
+/// Measured on the runner, in the one run of the single job's log that
+/// [`BUDGET`] records at `da42ebf`: `http-semantics` 1651.2 s,
+/// `websocket-proto` 1591.7 s, `h1-proto` 885.4 s, `h3-proto` 77.9 s.
+/// **4206.2 s in total for those four, which is 19.5% of a 21600 s job and
+/// 26.3% of the 16000 s five ceilings allow.** The slowest crate has 1.94 times
+/// its own total to grow into, less headroom than [`BUDGET`]'s 2.75 over the
+/// runner's slowest test and necessarily so: a total is already the sum of
+/// everything a crate does, where a single test is one of hundreds.
+/// `formdata-proto` joined after that run, so none of those test figures
+/// counts it.
+///
+/// On `main`'s last single-job run (`48738711837`), wall clock per step across
+/// the five crates was: `http-semantics` 1420 s, `websocket-proto` 1055 s,
+/// `h1-proto` 792 s, `h3-proto` 329 s, `formdata-proto` 71 s — which the
+/// split divides into `miri` (`http-semantics`, `h3-proto`, `formdata-proto`,
+/// about 1820 s) and `miri-2` (`websocket-proto`, `h1-proto`, about 1847 s).
 ///
 /// # What it is a budget ON
 ///
 /// TEST time, which is what the census measures — not the step's wall clock.
 /// A `miri` build is not counted here and is not this command's to bound; the
-/// 5600 s reserve above is where it lives.
+/// per-job 5600 s reserve above is where it lives.
 const CRATE_BUDGET: f64 = 3200.0;
 
 /// The environment variable that tightens [`CRATE_BUDGET`] for one run.
 const CRATE_BUDGET_ENV: &str = "XTASK_MIRI_CRATE_BUDGET";
 
-/// The hard limit on the `miri` job these budgets protect, in seconds.
+/// The hard limit on each `miri` job these budgets protect, in seconds.
 ///
 /// Six hours, which is GitHub Actions' default maximum for a job. It is the
 /// number the issue is about: the step that opened it took 3 h 10 m, 80% of
@@ -341,19 +352,25 @@ const CRATE_BUDGET_ENV: &str = "XTASK_MIRI_CRATE_BUDGET";
 /// failing.
 const JOB_LIMIT: f64 = 21600.0;
 
-/// How many crates that job runs `miri-test` on.
+/// Each `miri` job in [`WORKFLOW`] and how many `miri-test` steps it runs.
 ///
 /// Checked, not trusted: [`run`] reads the workflow and refuses to start when
-/// the two disagree ([`crates_the_job_names`]). Everything [`CRATE_BUDGET`]
-/// claims about the job is this number times that one, so a crate added to the
-/// job without anybody re-deriving the ceiling would make the claim false
-/// silently — which is the exact shape of failure this file exists to remove.
-/// It also fails the other way, on a crate REMOVED from the job, and that is
-/// deliberate: the constant is a mirror, and a mirror that only tracked one
-/// direction would let the job quietly stop interpreting a crate.
-const JOB_CRATES: usize = 5;
+/// [`crates_per_miri_job`] disagrees with this list (different jobs, different
+/// order, or different counts). Everything [`CRATE_BUDGET`] claims about each
+/// job is its count times that ceiling, so a crate added to a job without
+/// anybody re-deriving the ceiling would make the claim false silently —
+/// which is the exact shape of failure this file exists to remove. It also
+/// fails the other way, on a crate REMOVED from a job, and that is deliberate:
+/// the constant is a mirror, and a mirror that only tracked one direction
+/// would let a job quietly stop interpreting a crate.
+const MIRI_JOBS: &[(&str, usize)] = &[("miri", 3), ("miri-2", 2)];
 
-/// The workflow the `miri` job is defined in, relative to the workspace root.
+/// The most crates one `miri` job may hold at [`CRATE_BUDGET`] each inside
+/// [`ALLOTTED_SHARE`] of [`JOB_LIMIT`]:
+/// `(ALLOTTED_SHARE * JOB_LIMIT / CRATE_BUDGET).floor()`.
+const MAX_CRATES_PER_JOB: usize = 5;
+
+/// The workflow the `miri` jobs are defined in, relative to the workspace root.
 const WORKFLOW: &str = ".github/workflows/ci.yml";
 
 /// How many of the slowest tests to print at the end of a run.
@@ -372,8 +389,8 @@ const DEFAULT_MIRIFLAGS: &str = "-Zmiri-disable-isolation";
 ///
 /// The rest is the reserve [`CRATE_BUDGET`] describes: `cargo miri setup`, the
 /// builds, and the margin a red needs to be REPORTED rather than killed
-/// mid-print. `the_crate_budgets_cannot_reach_the_job_limit` holds the `miri`
-/// job to it, and [`gate_cell_fits`] holds each cell of `miri-gates`.
+/// mid-print. `the_crate_budgets_cannot_reach_the_job_limit` holds each job in
+/// [`MIRI_JOBS`] to it, and [`gate_cell_fits`] holds each cell of `miri-gates`.
 const ALLOTTED_SHARE: f64 = 0.75;
 
 /// What a `miri-gates` run adds to [`run`]: one borrow model under
@@ -384,7 +401,7 @@ const ALLOTTED_SHARE: f64 = 0.75;
 /// every crate `xtask gate-crates --miri` prints and then the canary, so a
 /// cell makes [`gate_cell_runs`] runs. [`run`] refuses to start one when those
 /// runs at [`CRATE_BUDGET`] each could pass [`ALLOTTED_SHARE`] of the job's
-/// [`JOB_LIMIT`]: the reason [`JOB_CRATES`] is held against the `miri` job,
+/// [`JOB_LIMIT`]: the reason [`MIRI_JOBS`] is held against the `miri` jobs,
 /// applied to a job whose crate list is the allowlist rather than its steps.
 pub struct Gate {
   borrows: Borrows,
@@ -527,23 +544,121 @@ fn budget_from_env(name: &str, ceiling: f64) -> Result<f64, Error> {
   }
 }
 
-/// How many crates the `miri` job runs this command on, read out of the
-/// workflow rather than assumed.
-///
-/// Only a step's `run:` is read, which is what keeps the job's own prose about
-/// `xtask miri-test` — there is a paragraph of it above those steps — from
-/// being counted as a step.
-fn crates_the_job_names(workflow: &str) -> usize {
-  workflow
-    .lines()
-    .map(str::trim_start)
-    .filter_map(|line| {
-      line
-        .strip_prefix("- run:")
-        .or_else(|| line.strip_prefix("run:"))
-    })
+/// A job header inside `jobs:`: exactly two spaces, an identifier of ASCII
+/// letters, digits, `-` or `_`, and a trailing colon with nothing else.
+fn job_key(line: &str) -> Option<&str> {
+  let name = line.strip_prefix("  ")?.strip_suffix(':')?;
+  (!name.is_empty()
+    && name
+      .bytes()
+      .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))
+  .then_some(name)
+}
+
+/// The command part of a single-line `run:` step that invokes `miri-test`, or
+/// `None` for comments, prose and multi-line `run: |` lines that do not begin
+/// with `run:`.
+fn miri_test_step(line: &str) -> Option<&str> {
+  let trimmed = line.trim_start();
+  trimmed
+    .strip_prefix("- run:")
+    .or_else(|| trimmed.strip_prefix("run:"))
     .filter(|run| run.contains("miri-test"))
-    .count()
+}
+
+/// Each `jobs:` entry that runs one or more `miri-test` steps, paired with
+/// those steps in file order.
+fn miri_job_steps(workflow: &str) -> Vec<(String, Vec<&str>)> {
+  let mut in_jobs = false;
+  let mut current: Option<(String, Vec<&str>)> = None;
+  let mut jobs = Vec::new();
+
+  for line in workflow.lines() {
+    if !in_jobs {
+      if line.trim_end() == "jobs:" {
+        in_jobs = true;
+      }
+      continue;
+    }
+    if !line.trim().is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
+      break;
+    }
+    if let Some(name) = job_key(line) {
+      if let Some((job, steps)) = current.take()
+        && !steps.is_empty()
+      {
+        jobs.push((job, steps));
+      }
+      current = Some((name.to_string(), Vec::new()));
+      continue;
+    }
+    if let Some((_, steps)) = &mut current
+      && let Some(step) = miri_test_step(line)
+    {
+      steps.push(step);
+    }
+  }
+
+  if let Some((job, steps)) = current
+    && !steps.is_empty()
+  {
+    jobs.push((job, steps));
+  }
+  jobs
+}
+
+/// How many crates each `miri` job runs this command on, read out of the
+/// workflow's `jobs:` map rather than assumed.
+///
+/// Only a step's `run:` is read, which keeps both prose about `xtask miri-test`
+/// and `miri-gates`' multi-line `run: |` loop from being counted; jobs with no
+/// `miri-test` step are omitted.
+fn crates_per_miri_job(workflow: &str) -> Vec<(String, usize)> {
+  miri_job_steps(workflow)
+    .into_iter()
+    .map(|(job, steps)| (job, steps.len()))
+    .collect()
+}
+
+/// Verifies that the workflow's `miri` jobs match [`MIRI_JOBS`] in names,
+/// order and crate counts, and that every job fits within [`ALLOTTED_SHARE`]
+/// of [`JOB_LIMIT`].
+fn check_workflow_jobs(workflow: &str) -> Result<(), Error> {
+  let named = crates_per_miri_job(workflow);
+  let matches = named.len() == MIRI_JOBS.len()
+    && named
+      .iter()
+      .zip(MIRI_JOBS)
+      .all(|((job, count), &(expected_job, expected_count))| {
+        job == expected_job && *count == expected_count
+      });
+  if !matches {
+    return Err(
+      format!(
+        "{WORKFLOW} runs miri-test on {named:?} and MIRI_JOBS says {MIRI_JOBS:?}; \
+         each job's crate count x the {CRATE_BUDGET:.0}s per-crate budget is what bounds \
+         its {JOB_LIMIT:.0}s job, so update MIRI_JOBS and re-check its budget in \
+         xtask/src/miri_test.rs before changing any miri job"
+      )
+      .into(),
+    );
+  }
+  for &(job, count) in MIRI_JOBS {
+    let allotted = count as f64 * CRATE_BUDGET;
+    if allotted > JOB_LIMIT * ALLOTTED_SHARE {
+      return Err(
+        format!(
+          "{WORKFLOW} job `{job}` runs miri-test on {count} crate(s), {allotted:.0}s at the \
+           {CRATE_BUDGET:.0}s per-crate ceiling, more than {:.0}% of the {JOB_LIMIT:.0}s job \
+           (at most {MAX_CRATES_PER_JOB} crate(s) per job); split the job further before \
+           adding another crate",
+          ALLOTTED_SHARE * 100.0
+        )
+        .into(),
+      );
+    }
+  }
+  Ok(())
 }
 
 /// One test the run timed.
@@ -586,20 +701,9 @@ pub fn run(crate_name: &str, filter: Option<&str>, gate: Option<&Gate>) -> Resul
   // about. A workflow that cannot be read is a check that did not happen, and
   // is reported as one rather than passed.
   let workflow = root.join(WORKFLOW);
-  let named = crates_the_job_names(
-    &std::fs::read_to_string(&workflow)
-      .map_err(|err| format!("could not read {}: {err}", workflow.display()))?,
-  );
-  if named != JOB_CRATES {
-    return Err(
-      format!(
-        "{WORKFLOW} runs miri-test on {named} crate(s) and JOB_CRATES says {JOB_CRATES}; \
-         {JOB_CRATES} x the {CRATE_BUDGET:.0}s per-crate budget is what bounds the \
-         {JOB_LIMIT:.0}s job, so re-derive it in xtask/src/miri_test.rs before changing the job"
-      )
-      .into(),
-    );
-  }
+  let workflow_text = std::fs::read_to_string(&workflow)
+    .map_err(|err| format!("could not read {}: {err}", workflow.display()))?;
+  check_workflow_jobs(&workflow_text)?;
   if let Some(gate) = gate {
     // Refused rather than defaulted around, unlike a plain run's: the flags are
     // the gate, so a caller's could only replace the model or the provenance
@@ -611,7 +715,7 @@ pub fn run(crate_name: &str, filter: Option<&str>, gate: Option<&Gate>) -> Resul
           .into(),
       );
     }
-    // The `miri-gates` job's own arithmetic, held where `JOB_CRATES` is held
+    // The `miri-gates` job's own arithmetic, held where `MIRI_JOBS` is held
     // above and for its reason, before anything is spent.
     let crates = crate::unsafe_check::allowlisted_crates(&root)?.len();
     if !gate_cell_fits(crates) {
@@ -851,9 +955,9 @@ pub fn run(crate_name: &str, filter: Option<&str>, gate: Option<&Gate>) -> Resul
   if let Some(at) = crate_over {
     println!(
       "miri-test: {crate_name}'s tests spent {at:.1}s, over the {crate_budget:.0}s a crate's \
-       tests may spend under miri; {JOB_CRATES} crates at that ceiling is {:.0}s of the \
-       job's {JOB_LIMIT:.0}s limit",
-      CRATE_BUDGET * JOB_CRATES as f64
+       tests may spend under miri; up to {MAX_CRATES_PER_JOB} crates per job at that ceiling is \
+       {:.0}s of a {JOB_LIMIT:.0}s job",
+      CRATE_BUDGET * MAX_CRATES_PER_JOB as f64
     );
     println!(
       "  No single test need be over its own {budget:.0}s budget for this to happen, and that \
@@ -1028,10 +1132,11 @@ fn is_ignored(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
   use super::{
-    BUDGET, BUDGET_ENV, Borrows, CRATE_BUDGET, DEFAULT_MIRIFLAGS, Gate, JOB_CRATES, JOB_LIMIT,
-    WORKFLOW, crates_the_job_names, gate_cell_fits, gate_cell_runs, is_ignored, starting_test,
-    tighten, timed_test,
+    ALLOTTED_SHARE, BUDGET, BUDGET_ENV, Borrows, CRATE_BUDGET, DEFAULT_MIRIFLAGS, Gate, JOB_LIMIT,
+    MAX_CRATES_PER_JOB, MIRI_JOBS, WORKFLOW, check_workflow_jobs, crates_per_miri_job,
+    gate_cell_fits, gate_cell_runs, is_ignored, miri_job_steps, starting_test, tighten, timed_test,
   };
+  use std::collections::BTreeSet;
 
   // The knobs may only make a gate stricter, and the loose direction is an
   // ERROR rather than a clamp: a clamp would let a CI step write a budget it
@@ -1069,43 +1174,89 @@ mod tests {
     );
   }
 
-  // The whole of what the per-crate budget claims about the JOB is this
-  // multiplication, so it is asserted rather than left in a doc comment for a
-  // reader to redo. The reserve is what a red needs in order to be REPORTED:
-  // a gate that only reds after the runner has already killed the job says
-  // nothing at all.
+  // The whole of what the per-crate budget claims per JOB is this
+  // multiplication, so it is asserted for every job in `MIRI_JOBS` rather than
+  // left in a doc comment for a reader to redo. The reserve is what a red needs
+  // in order to be REPORTED: a gate that only reds after the runner has already
+  // killed the job says nothing at all.
   #[test]
   fn the_crate_budgets_cannot_reach_the_job_limit() {
-    let allotted = CRATE_BUDGET * JOB_CRATES as f64;
-    assert_eq!(allotted, 16000.0);
-    assert!(
-      allotted < JOB_LIMIT,
-      "{JOB_CRATES} crates at {CRATE_BUDGET}s is {allotted}s, and the job dies at {JOB_LIMIT}s"
+    assert_eq!(
+      (ALLOTTED_SHARE * JOB_LIMIT / CRATE_BUDGET).floor() as usize,
+      MAX_CRATES_PER_JOB
     );
-    assert!(
-      allotted / JOB_LIMIT <= 0.75,
-      "the reserve for `cargo miri setup`, five builds and the margin a red needs \
-       is under a quarter of the limit: {allotted}s of {JOB_LIMIT}s"
-    );
+    let max_allotted = CRATE_BUDGET * MAX_CRATES_PER_JOB as f64;
+    assert_eq!(max_allotted, 16000.0);
+    assert!(max_allotted <= JOB_LIMIT * ALLOTTED_SHARE);
+    assert!((MAX_CRATES_PER_JOB + 1) as f64 * CRATE_BUDGET > JOB_LIMIT * ALLOTTED_SHARE);
+
+    for &(job, crates) in MIRI_JOBS {
+      assert!(crates > 0, "{job} must run at least one crate");
+      assert!(
+        crates <= MAX_CRATES_PER_JOB,
+        "{job} has {crates} crate(s), over MAX_CRATES_PER_JOB ({MAX_CRATES_PER_JOB})"
+      );
+      let allotted = CRATE_BUDGET * crates as f64;
+      assert!(
+        allotted < JOB_LIMIT,
+        "{job}: {crates} crates at {CRATE_BUDGET}s is {allotted}s, and the job dies at {JOB_LIMIT}s"
+      );
+      assert!(
+        allotted <= JOB_LIMIT * ALLOTTED_SHARE,
+        "{job}: the reserve for `cargo miri setup`, {crates} builds and the margin a red needs \
+         is under a quarter of the limit: {allotted}s of {JOB_LIMIT}s"
+      );
+    }
   }
 
-  // `JOB_CRATES` is a mirror of the workflow, and this is the parsing half of
-  // holding it there. Only a step's `run:` counts: the job carries a paragraph
-  // of prose about `xtask miri-test` directly above those steps, and counting
-  // that would put the constant permanently out of step with the thing it
-  // mirrors.
+  // `MIRI_JOBS` is a mirror of the workflow, and this is the parsing half of
+  // holding it there. Only a step's `run:` counts, scoped to each job under
+  // `jobs:`: prose mentioning `xtask miri-test`, two-space comments, jobs with
+  // no `miri-test` step, and multi-line `run: |` blocks (like `miri-gates`'s
+  // loop and canary) are not counted.
   #[test]
   fn only_a_step_counts_as_a_crate_the_job_names() {
-    let workflow = "  # Every step here is `xtask miri-test` rather than a bare
-                      # `cargo miri test`, and miri-test is the gate.
-                      miri:
+    let workflow = "\
+on:
+  push:
+jobs:
+  rustfmt:
+    steps:
+      - run: cargo fmt --all -- --check
+  # Every step here is `xtask miri-test` rather than a bare
+  # `cargo miri test`, and miri-test is the gate.
+  # not-a-job:
+  miri:
     steps:
       - run: cargo miri setup
-                          - run: cargo run -p xtask -- miri-test websocket-proto
-                          - run: cargo run -p xtask -- miri-test http-semantics
+      # Prose inside the job itself mentioning `xtask miri-test` is ignored.
+      - name: Note about xtask miri-test
+        run: cargo run -p xtask -- miri-test http-semantics
+      - run: cargo run -p xtask -- miri-test h3-proto
+  miri-2:
+    steps:
+      - run: cargo run -p xtask -- miri-test websocket-proto
+  miri-gates:
+    steps:
+      - name: The miri set
+        run: |
+          for crate in $crates; do
+            cargo run -p xtask -- miri-test --borrows \"$BORROWS\" \"$crate\"
+          done
+      - name: The alias canary
+        run: |
+          if cargo run -p xtask -- miri-test --borrows \"$BORROWS\" --canary canary-alias unsafe-canary; then
+            exit 1
+          fi
 ";
-    assert_eq!(crates_the_job_names(workflow), 2);
-    assert_eq!(crates_the_job_names(""), 0);
+    assert_eq!(
+      crates_per_miri_job(workflow),
+      vec![("miri".to_string(), 2), ("miri-2".to_string(), 1)]
+    );
+    assert!(crates_per_miri_job("").is_empty());
+    let mismatch = check_workflow_jobs(workflow).unwrap_err().to_string();
+    assert!(mismatch.contains("miri-2"), "{mismatch}");
+    assert!(mismatch.contains("MIRI_JOBS"), "{mismatch}");
   }
 
   // And the mirror itself, against the real file. `run` refuses to start when
@@ -1115,7 +1266,47 @@ mod tests {
   fn the_job_runs_the_crates_the_budget_was_divided_among() {
     let root = crate::workspace_root().expect("workspace root");
     let workflow = std::fs::read_to_string(root.join(WORKFLOW)).expect("the workflow");
-    assert_eq!(crates_the_job_names(&workflow), JOB_CRATES);
+    let expected: Vec<(String, usize)> = MIRI_JOBS
+      .iter()
+      .map(|&(job, count)| (job.to_string(), count))
+      .collect();
+    assert_eq!(crates_per_miri_job(&workflow), expected);
+    check_workflow_jobs(&workflow).expect("real workflow matches MIRI_JOBS and budgets");
+  }
+
+  // The split must not drop any crate the old single job ran: parse the crate
+  // argument out of every `miri-test` step across `MIRI_JOBS` and compare the
+  // set against all five pure crates.
+  #[test]
+  fn miri_jobs_cover_every_crate_the_single_job_ran() {
+    let root = crate::workspace_root().expect("workspace root");
+    let workflow = std::fs::read_to_string(root.join(WORKFLOW)).expect("the workflow");
+    let steps_by_job = miri_job_steps(&workflow);
+    let mut crates = Vec::new();
+    for (_, steps) in &steps_by_job {
+      for &run in steps {
+        let crate_name = run
+          .split_whitespace()
+          .skip_while(|&token| token != "miri-test")
+          .nth(1)
+          .unwrap_or_else(|| panic!("missing crate argument in miri-test step: {run}"));
+        crates.push(crate_name);
+      }
+    }
+    let expected = BTreeSet::from([
+      "websocket-proto",
+      "http-semantics",
+      "h1-proto",
+      "h3-proto",
+      "formdata-proto",
+    ]);
+    let actual: BTreeSet<&str> = crates.iter().copied().collect();
+    assert_eq!(actual, expected);
+    assert_eq!(
+      crates.len(),
+      expected.len(),
+      "duplicate crate across miri jobs: {crates:?}"
+    );
   }
 
   // Every line shape libtest's `--report-time` actually prints, taken from a
