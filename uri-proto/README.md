@@ -13,8 +13,6 @@
 
 `no_std`, no-alloc capable, zero-dependency, panic-free.
 
-English | [简体中文][zh-cn-url]
-
 </div>
 
 ---
@@ -58,4 +56,3 @@ Copyright (c) 2026 SlateTrade Authors.
 [docs-url]: https://docs.rs/uri-proto
 [ci-url]: https://github.com/slatetrade/fulmar/actions/workflows/ci.yml
 [codecov-url]: https://app.codecov.io/gh/slatetrade/fulmar
-[zh-cn-url]: https://github.com/slatetrade/fulmar/blob/main/uri-proto/README-zh_CN.md
