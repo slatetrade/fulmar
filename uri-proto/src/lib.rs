@@ -22,9 +22,8 @@
 
 // Aliased so heap-gated helpers can name heap items via `std::` on the
 // `std`, `no_std + alloc`, and `no-atomic` (a no-`std` heap) tiers, matching
-// `http-semantics` and `h1-proto`. The alias has no user until heap helpers
-// land, so the workspace's `unused_extern_crates` lint is suppressed here.
-#[allow(unused_extern_crates)]
+// `http-semantics`, `formdata-proto`, and `h1-proto`. The heap helpers in `pct`
+// compile on every tier this alias exists on, so no tier leaves it unused.
 #[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
 extern crate alloc as std;
 
@@ -33,6 +32,7 @@ extern crate std;
 
 mod class;
 mod error;
+pub mod pct;
 mod uri;
 pub mod validate;
 
