@@ -10,8 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
 jsonrpc-proto = { path = "..", features = ["std"] }
-# Match workspace floor (lone-surrogate skip behaviour before 1.0.79; R-A15 verified 1.0.102).
-serde_json = { version = "1.0.102", features = ["std", "arbitrary_precision"] }
+serde_json = { version = "1", features = ["std", "arbitrary_precision"] }
 
 [[bin]]
 name = "classify"
