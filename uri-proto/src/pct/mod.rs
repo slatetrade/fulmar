@@ -488,7 +488,7 @@ cfg_heap! {
   ///
   /// Panics on allocation failure or capacity overflow.
   pub fn decode_utf8(input: &[u8]) -> Result<std::borrow::Cow<'_, str>, DecodeUtf8Error> {
-    if !input.iter().any(|&b| b == b'%') {
+    if !input.contains(&b'%') {
       return match core::str::from_utf8(input) {
         Ok(s) => Ok(std::borrow::Cow::Borrowed(s)),
         Err(err) => Err(DecodeUtf8Error::NotUtf8(err)),

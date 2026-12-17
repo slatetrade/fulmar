@@ -292,7 +292,7 @@ fn encode_set_strategy() -> impl Strategy<Value = pct::EncodeSet> {
 fn pct_input_strategy() -> impl Strategy<Value = Vec<u8>> {
   prop::collection::vec(
     prop_oneof![
-      3 => any::<u8>(),
+      3 => any::<u8>().prop_map(|b| vec![b]),
       2 => (
         prop::sample::select(b"0123456789abcdefABCDEFgGzZ% ".as_slice()),
         prop::sample::select(b"0123456789abcdefABCDEFgGzZ% ".as_slice()),
@@ -305,7 +305,7 @@ fn pct_input_strategy() -> impl Strategy<Value = Vec<u8>> {
     ],
     0..=64,
   )
-  .prop_map(|chunks| chunks.into_iter().collect())
+  .prop_map(|chunks| chunks.into_iter().flatten().collect())
 }
 
 fn is_upper_hex(b: u8) -> bool {
