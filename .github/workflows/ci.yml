@@ -412,6 +412,21 @@ jobs:
           echo "handshake-corpus emitted $records records"
           test "$records" -gt 0
 
+  minimal-versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: minimal-versions
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo +nightly update -Z direct-minimal-versions
+      - run: cargo +stable tree -p jsonrpc-proto --all-features --depth 1 --locked
+      - run: cargo +stable test -p jsonrpc-proto --all-features --locked
+
   no-std:
     runs-on: ubuntu-latest
     timeout-minutes: 20
