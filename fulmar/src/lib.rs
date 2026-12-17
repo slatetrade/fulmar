@@ -13,6 +13,7 @@
   feature = "h3-proto",
   feature = "formdata",
   feature = "jsonrpc-proto",
+  feature = "uri",
   feature = "websocket",
 ))]
 #[cfg_attr(
@@ -24,6 +25,7 @@
     feature = "h3-proto",
     feature = "formdata",
     feature = "jsonrpc-proto",
+    feature = "uri",
     feature = "websocket",
   )))
 )]
@@ -64,6 +66,12 @@ pub mod proto {
   #[cfg(feature = "jsonrpc-proto")]
   #[cfg_attr(docsrs, doc(cfg(feature = "jsonrpc-proto")))]
   pub use jsonrpc_proto as jsonrpc;
+
+  /// Sans-I/O RFC 3986 URI parsing, HTTP(S)/WS(S) endpoints, and strict
+  /// percent-encoding.
+  #[cfg(feature = "uri")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "uri")))]
+  pub use uri_proto as uri;
 
   /// Sans-I/O WebSocket protocol state machines
   /// (RFC 6455 / RFC 7692 / RFC 8441 / RFC 9220).
@@ -148,6 +156,13 @@ mod tests {
       crate::proto::jsonrpc::ErrorCode::METHOD_NOT_FOUND.get(),
       -32601
     );
+  }
+
+  #[cfg(feature = "uri")]
+  #[test]
+  fn reexports_uri() {
+    let parsed = crate::proto::uri::Uri::parse("https://example.com/p").expect("valid URI");
+    assert_eq!(parsed.scheme(), "https");
   }
 
   #[cfg(feature = "websocket")]

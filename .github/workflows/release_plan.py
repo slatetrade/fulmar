@@ -428,9 +428,9 @@ def index_line(name, version, cksum="a" * 64):
 class SelfTest(unittest.TestCase):
     def test_the_order_of_this_workspaces_shape(self):
         packages = [
-            member("fulmar", ["http-semantics", "formdata-proto", "jsonrpc-proto", "h1-proto",
-                              "h2-proto", "h3-proto", "websocket-proto", "fulmar-trace", "fulmar-h1",
-                              "fulmar-h2", "fulmar-h3", "fulmar-reactor", "fulmar-compio"]),
+            member("fulmar", ["http-semantics", "formdata-proto", "jsonrpc-proto", "uri-proto",
+                              "h1-proto", "h2-proto", "h3-proto", "websocket-proto", "fulmar-trace",
+                              "fulmar-h1", "fulmar-h2", "fulmar-h3", "fulmar-reactor", "fulmar-compio"]),
             member("formdata-proto", ["http-semantics"]),
             member("http-semantics"),
             member("jsonrpc-proto"),
