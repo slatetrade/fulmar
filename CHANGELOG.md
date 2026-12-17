@@ -1,5 +1,27 @@
 # UNRELEASED
 
+## `jsonrpc-proto` — the JSON-RPC 2.0 wire layer
+
+Sans-I/O JSON-RPC 2.0 wire primitives across `no_std`, `alloc`, and `std`, also re-exported behind
+`fulmar`'s opt-in `jsonrpc-proto` feature as `fulmar::proto::jsonrpc`.
+
+### Added
+
+- **Bare tier (`no_std`, zero allocation):** `ErrorCode` and `ErrorCodeKind`, `Id` and
+  `IdAllocator`, `Limits`, `RpcMethod`, `RawStr` and `RawJson` spans with `eq_str` and strict
+  integer parsing (`IdNumber`), HTTP `StatusClass` and `classify_status`, and re-exported `serde`.
+- **Envelope classification and error redaction (`alloc` / `std`):** `classify` returning
+  `Inbound` (`Single` or `Batch`) and typed `Message` variants without building a DOM, batch
+  element-level isolation via `Message::Invalid`, complete `Refusal` and `Member` sets, validated
+  `ErrorObject` spans, and redacted `Debug` and `Display` formatting across wire types so peer
+  bytes and decoded payloads never appear in logs.
+- **Swappable payload codecs (`alloc` / `std`):** `JsonCodec`, default `SerdeJson`, `Category`,
+  `EncodeError`, `DecodeError`, and `CodecError`.
+- **Outbound encoding and HTTP/batch helpers (`alloc` / `std`):** `encode_call`,
+  `encode_notification`, `encode_error_response` for answering `-32601`, `decode_response`,
+  `decode_http_response`, `decode_notification_reply`, `Reply`, `ResponseError`, `BatchBuilder`,
+  `Ticket`, `Correlator`, `Correlated`, `CallError`, and `BatchReplyError`.
+
 ## `h3-proto` — GOAWAY and graceful shutdown, request resets and cancels, and a QPACK integer overflow
 
 A peer's GOAWAY frame was skipped unread, an endpoint had no way to send one, and

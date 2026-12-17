@@ -16,6 +16,7 @@ formdata-proto = { workspace = true, optional = true }
 h1-proto = { workspace = true, optional = true }
 h2-proto = { workspace = true, optional = true }
 h3-proto = { workspace = true, optional = true }
+jsonrpc-proto = { workspace = true, optional = true }
 websocket-proto = { workspace = true, optional = true }
 fulmar-trace = { workspace = true, optional = true }
 fulmar-h1 = { workspace = true, optional = true }
@@ -36,6 +37,7 @@ std = [
   "h1-proto?/std",
   "h2-proto?/std",
   "h3-proto?/std",
+  "jsonrpc-proto?/std",
   "websocket-proto?/std",
 ]
 alloc = [
@@ -44,6 +46,7 @@ alloc = [
   "h1-proto?/alloc",
   "h2-proto?/alloc",
   "h3-proto?/alloc",
+  "jsonrpc-proto?/alloc",
   "websocket-proto?/alloc",
 ]
 no-atomic = [
@@ -60,6 +63,7 @@ http-semantics = ["dep:http-semantics"]
 h1-proto = ["dep:h1-proto", "http-semantics"]
 h2-proto = ["dep:h2-proto", "http-semantics"]
 h3-proto = ["dep:h3-proto"]
+jsonrpc-proto = ["dep:jsonrpc-proto"]
 formdata = ["dep:formdata-proto", "http-semantics"]
 websocket = ["dep:websocket-proto", "h1-proto"]
 

@@ -46,6 +46,7 @@ http-semantics = { workspace = true, features = ["std"] }
 formdata-proto = { workspace = true, features = ["std"] }
 websocket-proto = { workspace = true, features = ["std", "deflate"] }
 h3-proto = { workspace = true, features = ["std"] }
+jsonrpc-proto = { workspace = true, features = ["std"] }
 # The client role's masking keys come from a `rand_core` generator.
 rand_core.workspace = true
 
