@@ -687,15 +687,18 @@ fn the_body_budget_leaves_are_panic_free() {
 //
 // NOTE — the request-line codec is NOT wrapped in `#[no_panic]`, and the reason
 // is a `no-panic` limitation rather than anything in this crate. `parse_target`
-// classifies a §3.2 target with `str::split_once`, and its authority validator
-// (`grammar::is_valid_authority` → `is_valid_ipv6`) uses `str::rsplit_once` and
-// `str::split`. Every `core::str` PATTERN search — `char` and `&str` patterns
-// alike — keeps a panic branch that LLVM cannot prune even under fat LTO: a
-// bare `#[no_panic] fn(s: &str) -> bool { s.split_once("::").is_some() }` fails
-// to link on its own, while `s.parse::<u16>()` (the other suspect on this path)
-// links clean. The searcher invariants make those branches unreachable in fact,
-// so the path is smoke-tested here and held by the lint wall, exactly as the
-// deep paths below are.
+// still classifies a §3.2 absolute-form target with `core::str` pattern
+// searches (`split_scheme`'s `str::split_once` and `split_authority`'s
+// `str::find`). The delegated authority and request-target validators
+// (`grammar::is_valid_authority`, `is_valid_path_and_query`, `is_valid_query`)
+// no longer search with `core::str` patterns and are proved panic-free in
+// `uri-proto` and `http-semantics`. Every `core::str` PATTERN search — `char`
+// and `&str` patterns alike — keeps a panic branch that LLVM cannot prune even
+// under fat LTO: a bare
+// `#[no_panic] fn(s: &str) -> bool { s.split_once("::").is_some() }` fails to
+// link on its own. The searcher invariants make those branches unreachable in
+// fact, so the path is smoke-tested here and held by the lint wall, exactly as
+// the deep paths below are.
 
 fn parse_request_line_run(line: &[u8]) -> bool {
   parse_request_line(line).is_ok()

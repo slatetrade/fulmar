@@ -88,6 +88,26 @@ fn authorities_with_percent_escapes() {
   }
 }
 
+// §6.2 wiring check: the three inputs separate the three delegated wrappers so
+// that wiring any wrapper to another validator fails at least one assertion.
+#[test]
+fn target_validator_wiring() {
+  // `/a?b` passes `origin_form` and `query`, and fails `host_port`.
+  assert!(is_valid_path_and_query("/a?b"));
+  assert!(is_valid_query("/a?b"));
+  assert!(!is_valid_authority("/a?b"));
+
+  // `a?b` passes `query` only.
+  assert!(!is_valid_path_and_query("a?b"));
+  assert!(is_valid_query("a?b"));
+  assert!(!is_valid_authority("a?b"));
+
+  // `[::1]:80` passes `host_port` only.
+  assert!(!is_valid_path_and_query("[::1]:80"));
+  assert!(!is_valid_query("[::1]:80"));
+  assert!(is_valid_authority("[::1]:80"));
+}
+
 #[test]
 fn parameterised_list_refuses_what_does_not_parse() {
   // A name that is not a token.
