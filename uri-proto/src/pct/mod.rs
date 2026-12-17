@@ -76,7 +76,7 @@ impl EncodeSet {
 
   /// Whether `byte` is encoded literally rather than as `%XX`.
   pub const fn contains(self, byte: u8) -> bool {
-    match 1u128.checked_shl(u32::from(byte)) {
+    match 1u128.checked_shl(byte as u32) {
       Some(bit) => (self.literal & bit) != 0,
       None => false,
     }
@@ -88,7 +88,7 @@ impl EncodeSet {
   /// returns `self` unchanged.
   #[must_use]
   pub const fn remove(self, byte: u8) -> Self {
-    match 1u128.checked_shl(u32::from(byte)) {
+    match 1u128.checked_shl(byte as u32) {
       Some(bit) => Self {
         literal: self.literal & !bit,
       },
@@ -124,7 +124,7 @@ const fn build_unreserved() -> EncodeSet {
   let mut b: u8 = 0;
   while b < 128 {
     if (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
-      && let Some(bit) = 1u128.checked_shl(u32::from(b))
+      && let Some(bit) = 1u128.checked_shl(b as u32)
     {
       literal |= bit;
     }
@@ -133,16 +133,13 @@ const fn build_unreserved() -> EncodeSet {
   EncodeSet { literal }
 }
 
-const fn add_bytes(base: EncodeSet, extra: &[u8]) -> EncodeSet {
+const fn add_bytes(base: EncodeSet, mut extra: &[u8]) -> EncodeSet {
   let mut literal = base.literal;
-  let mut i: usize = 0;
-  while i < extra.len() {
-    if let Some(&b) = extra.get(i)
-      && let Some(bit) = 1u128.checked_shl(u32::from(b))
-    {
+  while let [b, rest @ ..] = extra {
+    if let Some(bit) = 1u128.checked_shl(*b as u32) {
       literal |= bit;
     }
-    i = i.saturating_add(1);
+    extra = rest;
   }
   EncodeSet { literal }
 }
