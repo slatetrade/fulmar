@@ -1,5 +1,25 @@
 # UNRELEASED
 
+## `uri-proto` — RFC 3986 percent-encoding and decoding (`pct`)
+
+`uri-proto` now exposes `uri_proto::pct` for RFC 3986 §2.1 and §2.4 percent-encoding and decoding
+across `no_std`, `no-atomic`, `alloc`, and `std` feature tiers with zero runtime allocations
+in the core API.
+
+### Added
+
+- **Encode sets (`EncodeSet`):** precomputed RFC 3986 unencoded-octet sets (`UNRESERVED`,
+  `USERINFO`, `PCHAR`, `PATH`, `QUERY`), `contains`, and `remove`, with `%`, space, and non-ASCII
+  octets always excluded.
+- **Zero-allocation and heap encoding:** `encoded_len`, `encode_into`, streaming `encode`
+  (`PercentEncode`), and heap-gated `encode_to_cow`, writing uppercase `%XX` escapes and leaving
+  the output buffer untouched on `BufferTooSmall`.
+- **Strict percent-decoding:** `decode` (`PercentDecode`), `decoded_len`, `decode_into`
+  (leaving the output buffer untouched on error), and heap-gated `decode_to_vec` and `decode_utf8`
+  (`DecodeUtf8Error`), reporting malformed `%` escapes via `DecodeError`, `DecodeErrorKind`
+  (`Truncated`, `NotHex`), and `DecodeIntoError`, with redacted `Debug` output on `PercentEncode`,
+  `PercentDecode`, and decode errors.
+
 ## `websocket-proto` — RFC 7692 final-block decompression and decoder hardening
 
 A compressed message carrying a DEFLATE block with `BFINAL` set closed with 1007 when RFC 7692
