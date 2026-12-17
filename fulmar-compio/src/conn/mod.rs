@@ -433,15 +433,15 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   /// The next data message, or `None` once the connection has closed
   /// (inspect [`closed`](Self::closed) for the outcome).
   ///
-  /// On a peer protocol violation, any messages completed before the failure
-  /// are handed out first; once the protocol's failure Close reaches the wire,
-  /// `next()` returns `None` and [`closed`](Self::closed) reports the failure
-  /// code with [`Closed::clean`] set to `false`. If that Close cannot be
-  /// flushed (a transport write error, or the close budget expiring before it
-  /// drains), `next()` returns the transport error and
-  /// [`closed`](Self::closed) stays `None`. A close-handshake deadline also
-  /// yields `!clean()`, and is told apart by [`Closed::code`], which on a
-  /// deadline reports the code this side sent.
+  /// On a peer protocol violation, once the protocol's failure Close reaches
+  /// the wire, any messages completed before the failure are handed out first,
+  /// then `next()` returns `None` and [`closed`](Self::closed) reports the
+  /// failure code with [`Closed::clean`] set to `false`. If that Close cannot
+  /// be flushed (a transport write error, or the close budget expiring before
+  /// it drains), any buffered messages are dropped, `next()` returns the
+  /// transport error, and [`closed`](Self::closed) stays `None`. A
+  /// close-handshake deadline also yields `!clean()`, and is told apart by
+  /// [`Closed::code`], which on a deadline reports the code this side sent.
   pub async fn next(&mut self) -> Option<Result<Message, Error>> {
     next_message(&self.inner, &self.doorbell).await
   }
@@ -649,9 +649,9 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
 
   /// Splits into independently-owned read and write halves.
   ///
-  /// The write half's sends are pumped by the read half: they make progress
-  /// only while [`ReadHalf::next`] is being polled (the same "keep polling"
-  /// contract the timers have).
+  /// The write half's sends and `close` are pumped by the read half: they make
+  /// progress only while [`ReadHalf::next`] is being polled (the same "keep
+  /// polling" contract the timers have).
   pub fn split(self) -> (ReadHalf<Ro, S>, WriteHalf<Ro, S>) {
     self.inner.borrow_mut().is_split = true;
     split::pair(self.inner, self.doorbell)

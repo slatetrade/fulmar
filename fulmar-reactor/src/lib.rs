@@ -277,7 +277,8 @@ impl ConnectResponse {
   }
   /// The 101 response head, carrying fields the handshake does not consume
   /// itself (such as `Set-Cookie`). Call [`OwnedHead::view`] to inspect its
-  /// status line and header fields.
+  /// header fields (the status is always `101`; [`HeadView`] exposes no
+  /// response status line).
   pub fn head(&self) -> &OwnedHead {
     &self.head
   }

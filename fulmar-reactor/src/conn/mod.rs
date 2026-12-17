@@ -242,6 +242,9 @@ struct Reactor {
 }
 
 impl Reactor {
+  fn wake_read(&self) {
+    self.read.wake();
+  }
   fn wake_write(&self) {
     self.write.wake();
   }
@@ -359,13 +362,18 @@ impl<R, Ro, S> Inner<R, Ro, S> {
     }
   }
 
+  /// Wakes a read half parked at the soft-cap or closing gate.
+  fn wake_reader(&self) {
+    self.reactor.wake_read();
+  }
+
   /// Wakes a write half parked on flush/backpressure.
   fn wake_writer(&self) {
     self.reactor.wake_write();
   }
 
-  /// Wakes both halves: used when the buffer clears, poisons, or closes — events
-  /// that can release a parked writer *and* a reader stalled at a gate.
+  /// Wakes both halves: used on transport readiness and terminal failures, which
+  /// can release both a parked writer and a reader stalled at a gate.
   fn wake_both(&self) {
     self.reactor.wake_both();
   }
@@ -513,10 +521,11 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
           self.write_buf.shrink_to(WRITE_BUF_RETAIN_CAP);
         }
         // Reader-driven flushes notify only parked writers so `poll_next` does not
-        // wake itself while still running; independent writer drains wake both halves
-        // to release a reader parked at the soft-cap or closing gate.
+        // wake itself while still running; independent writer drains notify only the
+        // read slot (releasing a reader parked at the soft-cap or closing gate) so the
+        // writer does not wake its own freshly registered slot.
         if notify_reader {
-          self.wake_both();
+          self.wake_reader();
         } else {
           self.wake_writer();
         }
@@ -675,7 +684,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       // Register in the reactor's read slot BEFORE any transport poll below. If the
       // transport (read OR the write side we flush) signals readiness between a poll
       // and a register, `AtomicWaker` would forget it; registering first means any
-      // readiness edge — or a `wake_both` from a writer drain — wakes this task.
+      // readiness edge — or a `wake_reader` from a writer drain — wakes this task.
       // `poll_next` clears the slot on `Ready` so nothing stays registered while
       // the poller is not parked.
       self.reactor.read.register(cx.waker());
@@ -691,7 +700,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
 
       // Flush the write buffer (pongs/echo/Close). A stalled flush is fine — we still
       // try to read below; the transport holds the fan-out waker, so its readiness
-      // wakes us, and an independent writer drain wakes us via `wake_both`. This
+      // wakes us, and an independent writer drain wakes us via `wake_reader`. This
       // reader-driven flush wakes only parked writers so `poll_next` does not wake
       // itself mid-poll.
       let flush = self.poll_flush_reader();
@@ -750,13 +759,13 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       //    and don't miss the drain that lets us publish the close — the echo can be
       //    well below the cap.
       // The buffer empties only on a full clear, which wakes the read slot via
-      // `wake_both`; the fan-out `transport_waker` also wakes us on transport progress.
+      // `wake_reader`; the fan-out `transport_waker` also wakes us on transport progress.
       let flush_stalled = flush.is_pending();
       let protocol_flood = flush_stalled && self.protocol_unflushed >= WRITE_BUF_SOFT_CAP;
       let closing_unflushed = self.closing && !self.write_buf.is_empty();
       if protocol_flood || closing_unflushed {
         // Already registered in the read slot at the top of the loop; a writer drain
-        // (`wake_both` on clear) or transport readiness wakes us.
+        // (`wake_reader` on clear) or transport readiness wakes us.
         return Poll::Pending;
       }
       if reads_this_poll >= READ_BUDGET {

@@ -41,6 +41,63 @@ output history produced so far could decode zero bytes from miniz's ring instead
   `permessage-deflate` (selecting role, context-takeover mode, small `max_message_size`, and
   cursor/observation splits from the leading input bytes), seeded from the RFC 7692 and
   window-boundary regression vectors and wired into CI's `fuzz-smoke` job.
+## `fulmar-reactor` and `fulmar-compio` — handshake heads, liveness timestamps, and compio parity
+
+Both drivers now expose the opening handshake's HTTP head on acceptance and refusal, lock-free
+and split-accessible peer liveness timestamps, a 16 KiB request-head encode retry, and parity
+fixes across split sends, closes, and frame size caps.
+
+### Added
+
+- **Handshake head on acceptance and refusal:** `OwnedHead` and `HeadView` are re-exported at
+  both driver crate roots (and through `fulmar::reactor` and `fulmar::compio`).
+  - `ConnectResponse::head()` returns `&OwnedHead` for the 101 response head, letting callers
+    inspect unconsumed header fields (such as `Set-Cookie`) via `OwnedHead::view()`.
+  - `ConnectError::Rejected` (`#[non_exhaustive]`) now carries `head: Box<OwnedHead>` alongside
+    `status: u16` for inspecting the refusing response's header fields; any trailing response body
+    is left unread.
+  - `OwnedHead` and `ConnectResponse` redact header names and values in `Debug`.
+- **Liveness accessors (`last_received`, `last_pong`):** exposed on `WebSocket`, `ReadHalf`, and
+  `WriteHalf` in both drivers. They record when inbound bytes were last fed to the protocol and
+  when a Pong frame was last decoded, advance only while `next()` or `ReadHalf::next()` is polled,
+  and freeze once the connection closes (or on `ReadHalf` drop when split). In `fulmar-reactor`,
+  both halves share a lock-free `Arc<Liveness>` store (with a private mutex fallback on targets
+  without 64-bit atomics) so reading liveness never contends for the connection mutex.
+- **Compressed sends on `fulmar-compio`'s `WriteHalf`:** `send_text_compressed` and
+  `send_binary_compressed` under the `deflate` feature.
+
+### Changed
+
+- **Request-head 16 KiB retry:** `drive_client` in both drivers retries
+  `ClientHandshake::encode_request` once at `detail.needed()` when it fits within `MAX_HEAD_BYTES`
+  (16 KiB) and fails with `ClientHandshakeError::BufferTooSmall` capped at `MAX_HEAD_BYTES`
+  before writing to the transport if the request head exceeds 16 KiB.
+- **Retryable `close` in `fulmar-reactor`:** `WebSocket::close` and `WriteHalf::close` now gate on
+  a sticky `closing` flag rather than transient `close_pending`, so a `timeout`-cancelled `close`
+  resumes the same handshake instead of returning `Error::Closed`, while `poll_ready` and
+  `encode_into_buf` refuse new frames once `closing` is set.
+- **`fulmar-compio` parity:** `build_config` aligns `max_frame_payload` with `max_message_size`;
+  `WriteHalf` waits for any previously cancelled queued frame to settle before encoding the next;
+  `encode_with` and `send_frame` guard allocation growth against `isize::MAX` (returning
+  `OutOfMemory`), shrink oversized compressed scratch buffers, and gate sends while closing.
+- **Documentation:** `fulmar-compio`'s `WriteHalf::close` and `WebSocket::split` docs now spell
+  out that `close` progresses only while `ReadHalf::next` is polled, is unbounded by the close
+  timeout when awaited sequentially, resolves on wire write rather than handshake completion, cannot
+  be withdrawn or retried once started, and returns `Error::ReadHalfGone` if `ReadHalf` drops
+  first; `fulmar-compio`'s `next()` docs note that pre-violation completed messages are dropped if
+  flushing the failure Close fails; and `ConnectResponse::head()` / `ConnectError::Rejected` docs
+  promise header fields only (`HeadView` exposes no response status line).
+
+### Fixed
+
+- **`fulmar-compio` split send verdict after clean close:** `send_gate_error` now checks `closed`
+  before `!read_half_alive` (after `poisoned`), so split sends after a completed clean close whose
+  `ReadHalf` has been dropped return `Error::Closed` instead of `Error::ReadHalfGone`, while sends
+  during an incomplete close with `ReadHalf` gone still return `Error::ReadHalfGone`.
+- **`fulmar-reactor` writer-driven drain self-wake:** `poll_flush_with(true)` now wakes only the
+  read slot (`reactor.read`) rather than `wake_both()`, eliminating one spurious self-wake of the
+  writer's newly registered waker per writer-driven drain while still waking a reader parked at the
+  soft-cap or closing gate.
 
 ## `jsonrpc-proto` — the JSON-RPC 2.0 wire layer
 

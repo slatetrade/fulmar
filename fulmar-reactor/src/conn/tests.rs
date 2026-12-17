@@ -1485,6 +1485,94 @@ fn split_read_ready_then_writer_drain_wakes_reader_zero_times() {
   );
 }
 
+#[test]
+fn writer_drain_wakes_writer_zero_times() {
+  use futures_util::{Sink as _, Stream as _};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  // Split: a writer-driven `poll_flush` with a parked read slot wakes the reader
+  // once without waking the writer itself.
+  let ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_pings(0),
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+  let (mut rh, mut wh) = ws.split();
+
+  let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let rw = Waker::from(reader.clone());
+  let mut rcx = Context::from_waker(&rw);
+  assert!(matches!(
+    Pin::new(&mut rh).poll_next(&mut rcx),
+    Poll::Pending
+  ));
+  assert_eq!(reader.0.load(Ordering::SeqCst), 0);
+
+  let writer = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let ww = Waker::from(writer.clone());
+  let mut wcx = Context::from_waker(&ww);
+  assert!(matches!(
+    Pin::new(&mut wh).poll_ready(&mut wcx),
+    Poll::Ready(Ok(()))
+  ));
+  Pin::new(&mut wh)
+    .start_send(Message::Text("hi".into()))
+    .unwrap();
+  assert!(matches!(
+    Pin::new(&mut wh).poll_flush(&mut wcx),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(
+    writer.0.load(Ordering::SeqCst),
+    0,
+    "writer-driven poll_flush must wake writer zero times"
+  );
+  assert_eq!(
+    reader.0.load(Ordering::SeqCst),
+    1,
+    "writer-driven poll_flush must still wake the parked read slot"
+  );
+
+  // Split: a writer-driven `poll_ready` draining past the soft cap also wakes the
+  // writer zero times.
+  Pin::new(&mut wh)
+    .start_send(Message::Binary(vec![0u8; WRITE_BUF_SOFT_CAP + 1024].into()))
+    .unwrap();
+  assert!(matches!(
+    Pin::new(&mut wh).poll_ready(&mut wcx),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(
+    writer.0.load(Ordering::SeqCst),
+    0,
+    "writer-driven poll_ready drain must wake writer zero times"
+  );
+
+  // Unsplit: `WebSocket::poll_flush` also wakes the writer zero times.
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, MockTransport>::client(
+    MockTransport::with_pings(0),
+    &Negotiated::none(),
+    &ClientOptions::default(),
+    Vec::new(),
+  );
+  let unsplit_writer = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let uww = Waker::from(unsplit_writer.clone());
+  let mut uwcx = Context::from_waker(&uww);
+  Pin::new(&mut ws)
+    .start_send(Message::Text("hi".into()))
+    .unwrap();
+  assert!(matches!(
+    Pin::new(&mut ws).poll_flush(&mut uwcx),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(
+    unsplit_writer.0.load(Ordering::SeqCst),
+    0,
+    "unsplit writer-driven poll_flush must wake writer zero times"
+  );
+}
+
 #[cfg(feature = "deflate")]
 #[test]
 fn encode_into_buf_oversized_hint_preflights_before_allocating() {

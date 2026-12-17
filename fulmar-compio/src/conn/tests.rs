@@ -5607,3 +5607,171 @@ async fn encode_with_oom_leaves_context_takeover_clean_for_next_send() {
     Some(Ok(Message::Text(ref t))) if *t == second
   ));
 }
+
+async fn assert_all_split_sends_fail<Ro: role::Role, S: Duplex>(
+  wh: &mut WriteHalf<Ro, S>,
+  label: &str,
+  matches_expected: impl Fn(&Error) -> bool,
+) {
+  for (op, res) in [
+    ("send_text", wh.send_text("late").await),
+    ("send_binary", wh.send_binary(b"late").await),
+    ("ping", wh.ping(b"hb").await),
+  ] {
+    let err = res.unwrap_err();
+    assert!(
+      matches_expected(&err),
+      "{op}: expected {label}, got {err:?}"
+    );
+  }
+  #[cfg(feature = "deflate")]
+  for (op, res) in [
+    (
+      "send_text_compressed",
+      wh.send_text_compressed("late").await,
+    ),
+    (
+      "send_binary_compressed",
+      wh.send_binary_compressed(b"late").await,
+    ),
+  ] {
+    let err = res.unwrap_err();
+    assert!(
+      matches_expected(&err),
+      "{op}: expected {label}, got {err:?}"
+    );
+  }
+}
+
+#[compio::test]
+async fn split_sends_after_clean_close_and_drop_read_half_return_closed() {
+  use websocket_proto::frame::CloseCode;
+
+  #[cfg(feature = "deflate")]
+  let negotiated =
+    Negotiated::none().with_deflate(Some(websocket_proto::negotiation::DeflateParams::default()));
+  #[cfg(not(feature = "deflate"))]
+  let negotiated = Negotiated::none();
+
+  let (c, s) = duplex();
+  let client = WebSocket::<ClientRole, _>::client(
+    c.into_duplex(),
+    &negotiated,
+    &crate::options::ClientOptions::default(),
+    Vec::new(),
+  );
+  let mut server = WebSocket::<ServerRole, _>::server(
+    s.into_duplex(),
+    &negotiated,
+    &crate::options::AcceptOptions::default(),
+    Vec::new(),
+  );
+
+  let (mut cread, mut cwrite) = client.split();
+  let server_task = compio_runtime::spawn(async move {
+    assert!(server.next().await.is_none());
+    assert!(server.closed().unwrap().clean());
+  });
+  let reader = compio_runtime::spawn(async move {
+    while cread.next().await.is_some() {}
+    cread
+  });
+  cwrite.close(CloseCode::Normal, "done").await.unwrap();
+  let cread = reader.await.unwrap();
+  assert!(cread.closed().unwrap().clean());
+  server_task.await.unwrap();
+
+  drop(cread);
+  assert!(cwrite.inner.borrow().closed.is_some());
+  assert!(!cwrite.inner.borrow().read_half_alive);
+
+  assert_all_split_sends_fail(&mut cwrite, "Error::Closed", |e| matches!(e, Error::Closed)).await;
+}
+
+#[compio::test]
+async fn split_sends_while_closing_and_read_half_gone_return_read_half_gone() {
+  use compio_io::{AsyncWrite as _, util::Splittable as _};
+  use futures_util::future::{Either, select};
+  use std::time::Duration;
+  use websocket_proto::frame::CloseCode;
+
+  #[cfg(feature = "deflate")]
+  let negotiated =
+    Negotiated::none().with_deflate(Some(websocket_proto::negotiation::DeflateParams::default()));
+  #[cfg(not(feature = "deflate"))]
+  let negotiated = Negotiated::none();
+
+  // Case 1: local close flushed (waiting on peer echo) + ReadHalf dropped.
+  {
+    let (c, _held_open) = duplex();
+    let client = WebSocket::<ClientRole, _>::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    let (mut cread, mut cwrite) = client.split();
+    let probe = cwrite.inner.clone();
+
+    {
+      let close_fut = std::pin::pin!(cwrite.close(CloseCode::Normal, "bye"));
+      let next_fut = std::pin::pin!(cread.next());
+      let (close_res, _next_fut) =
+        match compio::time::timeout(Duration::from_secs(2), select(close_fut, next_fut))
+          .await
+          .expect("unbounded pipe flushes local Close")
+        {
+          Either::Left(pair) => pair,
+          Either::Right((item, _)) => {
+            panic!("ReadHalf::next() terminated while peer kept transport open: {item:?}");
+          }
+        };
+      close_res.unwrap();
+    }
+
+    assert!(probe.borrow().closed.is_none());
+    assert!(probe.borrow().conn.close_sent());
+    assert!(probe.borrow().close_flushed_at.is_some());
+    drop(cread);
+    assert!(!probe.borrow().read_half_alive);
+    assert!(probe.borrow().closed.is_none());
+
+    assert_all_split_sends_fail(&mut cwrite, "Error::ReadHalfGone", |e| {
+      matches!(e, Error::ReadHalfGone)
+    })
+    .await;
+  }
+
+  // Case 2: peer Close staged (echo stalled) + ReadHalf dropped.
+  {
+    let (c, s) = duplex_with_capacities(2, 0);
+    let (_sr, mut sw) = s.split();
+    let client = WebSocket::<ClientRole, _>::client(
+      c.into_duplex(),
+      &negotiated,
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+    let (mut cread, mut cwrite) = client.split();
+    let probe = cwrite.inner.clone();
+
+    let compio_buf::BufResult(res, _) = sw.write(vec![0x88_u8, 0x02, 0x03, 0xE8]).await;
+    res.unwrap();
+
+    {
+      let fut = std::pin::pin!(cread.next());
+      poll_until_stalled_close(fut, &probe).await;
+    }
+
+    assert!(probe.borrow().staged_close.is_some());
+    assert!(probe.borrow().closed.is_none());
+    drop(cread);
+    assert!(!probe.borrow().read_half_alive);
+    assert!(probe.borrow().closed.is_none());
+
+    assert_all_split_sends_fail(&mut cwrite, "Error::ReadHalfGone", |e| {
+      matches!(e, Error::ReadHalfGone)
+    })
+    .await;
+  }
+}
