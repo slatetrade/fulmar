@@ -22,7 +22,10 @@
 //! - [`Authority::parse`] and every accessor on `Authority` and `Host`;
 //! - [`validate::origin_form`], [`validate::query`], and [`validate::host_port`];
 //! - [`pct::encoded_len`], [`pct::encode_into`], [`pct::decoded_len`],
-//!   [`pct::decode_into`], and [`pct::decode`].
+//!   [`pct::decode_into`], and [`pct::decode`];
+//! - [`Endpoint::parse`], [`Endpoint::from_uri`], `RequestTarget::write_into`,
+//!   [`BaseEndpoint::parse`], [`BaseEndpoint::join`], `Joined::write_into`,
+//!   and their accessors.
 //!
 //! **What is NOT shimmed:**
 //! - every `Display` implementation (`core::fmt::Formatter` internals);
@@ -70,7 +73,10 @@ macro_rules! no_panic_shim {
 }
 
 use core::hint::black_box;
-use uri_proto::{Authority, Uri, UriRef, pct, validate};
+use uri_proto::{
+  Authority, BaseEndpoint, DefaultPort, Endpoint, EndpointErrorKind, JoinErrorKind, Uri, UriRef,
+  pct, validate,
+};
 
 fn authority_sum(auth: Authority<'_>) -> usize {
   let mut sum = auth.as_str().len();
@@ -335,6 +341,122 @@ fn pct_decode_is_panic_free() {
   assert!(shim_decode_iter(black_box(b"%41%42".as_slice())) > 0);
   assert_eq!(shim_decode_iter(black_box(b"ok%4".as_slice())), 2);
   assert_eq!(shim_decode_iter(black_box(b"%ZZ".as_slice())), 0);
+}
+
+no_panic_shim! {
+  /// Shim over `Endpoint::parse`, `host_for_dial`, both `host_header` modes,
+  /// and `RequestTarget::write_into`.
+  fn shim_endpoint_parse(s: &str, out: &mut [u8]) -> usize {
+    match Endpoint::parse(s) {
+      Ok(ep) => {
+        let mut sum = ep.as_str().len();
+        sum = sum.wrapping_add(ep.uri().scheme().len());
+        sum = sum.wrapping_add(usize::from(ep.scheme().default_port()));
+        sum = sum.wrapping_add(ep.scheme().as_str().len());
+        sum = sum.wrapping_add(usize::from(ep.is_tls()));
+        sum = sum.wrapping_add(usize::from(ep.scheme().is_websocket()));
+        sum = sum.wrapping_add(usize::from(ep.port()));
+        sum = sum.wrapping_add(ep.host().as_str().len());
+        sum = sum.wrapping_add(ep.host_for_dial().len());
+        sum = sum.wrapping_add(ep.host_header(DefaultPort::Keep).len());
+        sum = sum.wrapping_add(ep.host_header(DefaultPort::Omit).len());
+        sum = sum.wrapping_add(ep.path().len());
+        sum = sum.wrapping_add(ep.query().map_or(0, str::len));
+        sum = sum.wrapping_add(ep.path_and_query().len());
+        let rt = ep.request_target();
+        sum = sum.wrapping_add(rt.as_str().map_or(0, str::len));
+        sum = sum.wrapping_add(rt.rendered_len());
+        let wrote = match rt.write_into(out) {
+          Ok(n) => n,
+          Err(err) => err.need,
+        };
+        sum.wrapping_add(wrote)
+      }
+      Err(err) => err
+        .at()
+        .wrapping_add(usize::from(err.kind() == EndpointErrorKind::EmptyHost)),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `BaseEndpoint::parse`, `BaseEndpoint::join`,
+  /// `Joined::write_into`, and `Joined::target().write_into`.
+  fn shim_base_join(base: &str, path: &str, out: &mut [u8]) -> usize {
+    let b = match BaseEndpoint::parse(base) {
+      Ok(b) => b,
+      Err(err) => return err.at(),
+    };
+    let mut sum = b.as_str().len();
+    sum = sum.wrapping_add(usize::from(b.endpoint().port()));
+    match b.join(path) {
+      Ok(joined) => {
+        sum = sum.wrapping_add(joined.rendered_len());
+        let wrote_uri = match joined.write_into(out) {
+          Ok(n) => n,
+          Err(err) => err.need,
+        };
+        sum = sum.wrapping_add(wrote_uri);
+        let target = joined.target();
+        sum = sum.wrapping_add(target.as_str().map_or(0, str::len));
+        sum = sum.wrapping_add(target.rendered_len());
+        let wrote_target = match target.write_into(out) {
+          Ok(n) => n,
+          Err(err) => err.need,
+        };
+        sum.wrapping_add(wrote_target)
+      }
+      Err(err) => err
+        .at()
+        .wrapping_add(usize::from(err.kind() == JoinErrorKind::DotSegment)),
+    }
+  }
+}
+
+#[test]
+fn endpoint_and_base_join_are_panic_free() {
+  let mut out = [0u8; 64];
+  for s in [
+    "http://example.com",
+    "https://mainnet.helius-rpc.com?api-key=k",
+    "http://[::1]:8080/v1/orders",
+    "ws://h:/",
+    "wss://h/p?",
+    "https://user:pass@h/",
+    "https://host:0/p",
+    "https://host/a b",
+  ] {
+    assert!(shim_endpoint_parse(black_box(s), black_box(out.as_mut_slice())) > 0);
+  }
+  let mut tiny = [0u8; 1];
+  assert!(shim_endpoint_parse(black_box("https://h?q=1"), black_box(tiny.as_mut_slice())) > 0);
+
+  for (base, path) in [
+    ("https://api.venue.com/v1", "/orders"),
+    ("https://api.venue.com/v1/", "/orders"),
+    ("https://api.venue.com", "orders"),
+    ("https://api.venue.com", ""),
+    ("wss://h/v1", "chat?"),
+    ("https://api.venue.com/v1", "../admin"),
+    ("https://api.venue.com/v1", "x/..%2F..%2Fadmin"),
+    ("https://api.venue.com/v1", "orders#x"),
+    ("https://h/v1?q=1", "orders"),
+  ] {
+    assert!(
+      shim_base_join(
+        black_box(base),
+        black_box(path),
+        black_box(out.as_mut_slice())
+      ) > 0
+    );
+  }
+  assert!(
+    shim_base_join(
+      black_box("https://api.venue.com/v1"),
+      black_box("orders"),
+      black_box(tiny.as_mut_slice())
+    ) > 0
+  );
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────
