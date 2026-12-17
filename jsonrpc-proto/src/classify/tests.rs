@@ -995,6 +995,74 @@ fn batch_counts() {
 }
 
 #[test]
+fn batch_vector_capacity_is_bounded() {
+  let make_repeated = |count: usize, elem: &str, trailer: &str| -> Vec<u8> {
+    let mut s = String::from("[");
+    for idx in 0..count {
+      if idx > 0 {
+        s.push(',');
+      }
+      s.push_str(elem);
+    }
+    s.push(']');
+    s.push_str(trailer);
+    s.into_bytes()
+  };
+
+  for max in [17usize, 65] {
+    let limits = Limits::new().with_max_batch(max);
+
+    let objects = make_repeated(max, r#"{"jsonrpc":"2.0","method":"m"}"#, "");
+    match classify(&objects, &limits).expect("batch at max accepted") {
+      Inbound::Batch(msgs) => {
+        assert_eq!(msgs.len(), max);
+        assert!(msgs.capacity() <= max);
+      }
+      other => panic!("unexpected: {other:?}"),
+    }
+
+    let scalars = make_repeated(max, "1", "");
+    match classify(&scalars, &limits).expect("non-object batch at max accepted") {
+      Inbound::Batch(msgs) => {
+        assert_eq!(msgs.len(), max);
+        assert!(msgs.capacity() <= max);
+        assert!(msgs.iter().all(|m| matches!(m, Message::Invalid(Refusal::NotAnObject))));
+      }
+      other => panic!("unexpected: {other:?}"),
+    }
+
+    let over = make_repeated(max + 1, r#"{"jsonrpc":"2.0","method":"m"}"#, "");
+    assert_eq!(classify(&over, &limits).unwrap_err(), Refusal::BatchTooLong { max });
+
+    let trailing_at_max = make_repeated(max, r#"{"jsonrpc":"2.0","method":"m"}"#, " x");
+    assert_eq!(classify(&trailing_at_max, &limits).unwrap_err(), Refusal::TrailingBytes);
+
+    let trailing_over = make_repeated(max + 1, r#"{"jsonrpc":"2.0","method":"m"}"#, " x");
+    assert_eq!(classify(&trailing_over, &limits).unwrap_err(), Refusal::TrailingBytes);
+
+    let mut malformed_tail = make_repeated(max, r#"{"jsonrpc":"2.0","method":"m"}"#, "");
+    malformed_tail.pop();
+    malformed_tail.extend_from_slice(br#",{"jsonrpc":"#);
+    assert!(matches!(
+      classify(&malformed_tail, &limits).unwrap_err(),
+      Refusal::NotJson { .. }
+    ));
+  }
+
+  let zero_limits = Limits::new().with_max_batch(0);
+  let one = make_repeated(1, r#"{"jsonrpc":"2.0","method":"m"}"#, "");
+  assert_eq!(
+    classify(&one, &zero_limits).unwrap_err(),
+    Refusal::BatchTooLong { max: 0 }
+  );
+  let one_trailing = make_repeated(1, r#"{"jsonrpc":"2.0","method":"m"}"#, " x");
+  assert_eq!(
+    classify(&one_trailing, &zero_limits).unwrap_err(),
+    Refusal::TrailingBytes
+  );
+}
+
+#[test]
 fn a_response_ignores_params() {
   match classify_default(br#"{"jsonrpc":"2.0","id":1,"result":42,"params":5}"#)
     .expect("response ignores params per R-A11")

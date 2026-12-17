@@ -71,3 +71,17 @@ cfg_alloc! {
 }
 pub use raw::{RawJson, RawStr};
 pub use status::{StatusClass, classify_status};
+
+cfg_alloc! {
+  /// Appends `value` while capping exact geometric growth at `max` so
+  /// non-power-of-two batch limits do not double past `max`.
+  pub(crate) fn push_bounded<T>(vec: &mut std::vec::Vec<T>, value: T, max: usize) {
+    if vec.len() == vec.capacity() {
+      let remaining = max.saturating_sub(vec.len());
+      if remaining > 0 {
+        vec.reserve_exact(vec.len().max(1).min(remaining));
+      }
+    }
+    vec.push(value);
+  }
+}

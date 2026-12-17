@@ -126,11 +126,15 @@ fn walk_array<'a>(
           Ok(msg) => msg,
           Err(refusal) => Message::Invalid(refusal),
         };
-        messages.push(msg);
+        crate::push_bounded(&mut messages, msg, max_batch);
         end
       } else {
         let end = skip_value(s, pos)?;
-        messages.push(Message::Invalid(Refusal::NotAnObject));
+        crate::push_bounded(
+          &mut messages,
+          Message::Invalid(Refusal::NotAnObject),
+          max_batch,
+        );
         end
       }
     } else {

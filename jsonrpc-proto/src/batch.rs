@@ -126,7 +126,7 @@ impl<C: JsonCodec> BatchBuilder<C> {
 
     self.append_item::<M>(Some(id), params)?;
     let index = self.call_ids.len();
-    self.call_ids.push(id);
+    crate::push_bounded(&mut self.call_ids, id, self.max_batch);
     Ok(Ticket {
       index,
       id,
@@ -318,6 +318,7 @@ impl Correlator {
       Inbound::Batch(messages) => messages,
     };
 
+    let inbound_len = messages.len();
     let mut slots: Vec<Slot<'a>> = self
       .call_ids
       .iter()
@@ -347,12 +348,16 @@ impl Correlator {
           } else if matches!(id, Id::Null)
             && let Outcome::Error(err) = outcome
           {
-            uncorrelated.push(err);
+            crate::push_bounded(&mut uncorrelated, err, inbound_len);
             continue;
           }
-          unexpected.push(Message::Response { id, outcome });
+          crate::push_bounded(
+            &mut unexpected,
+            Message::Response { id, outcome },
+            inbound_len,
+          );
         }
-        other => unexpected.push(other),
+        other => crate::push_bounded(&mut unexpected, other, inbound_len),
       }
     }
 
