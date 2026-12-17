@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 /// encoding imposes no nesting bound beyond the caller-built value.
 pub trait JsonCodec {
   /// Appends the JSON encoding of `value` to `out`. Used only for `params`.
+  ///
+  /// On `Err`, the bytes appended to `out` are unspecified for third-party
+  /// codecs, and [`SerdeJson`] appends none.
   fn encode<T: Serialize + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<(), CodecError>;
 
   /// Decodes a `T` from `json`, one complete JSON value this crate captured.
@@ -30,7 +33,12 @@ impl JsonCodec for SerdeJson {
   fn encode<T: Serialize + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<(), CodecError> {
     #[cfg(feature = "std")]
     {
-      serde_json::to_writer(out, value).map_err(|err| CodecError::from_serde_json(&err))
+      let start = out.len();
+      if let Err(err) = serde_json::to_writer(&mut *out, value) {
+        out.truncate(start);
+        return Err(CodecError::from_serde_json(&err));
+      }
+      Ok(())
     }
     #[cfg(not(feature = "std"))]
     {

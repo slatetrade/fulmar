@@ -108,14 +108,14 @@ pub enum Outcome<'a> {
 ///
 /// - **Frame size:** `bytes` is bounded by the caller; `classify` inspects a
 ///   complete frame slice.
-/// - **Linear envelope walk:** envelope scanning imposes no nesting bound of its
-///   own and uses time and retained batch vector capacity linear in the frame
-///   (at most [`Limits::max_batch`] elements), while `serde_json` enforces its
-///   default 128-level recursion limit when skipping nested JSON values.
-/// - **Codec-bounded payloads:** typed decoding of `result`, `params`, and
-///   `error.data` via [`RawJson::decode`] or [`ErrorObject::data_as`] is
-///   bounded by the chosen [`JsonCodec`](crate::JsonCodec)
-///   ([`SerdeJson`](crate::SerdeJson) uses `serde_json`'s 128-level limit).
+/// - **No nesting bound:** `classify` does not bound nesting. Its time and
+///   `serde_json`'s skip scratch (one byte per level) are linear in the frame,
+///   so the caller's frame bound is the bound; retained batch vector capacity
+///   is capped at [`Limits::max_batch`].
+/// - **Codec-bounded payloads:** only typed decodes of `result`, `params`, and
+///   `error.data` via [`RawJson::decode`] or [`ErrorObject::data_as`] are
+///   depth-bounded, by the chosen [`JsonCodec`](crate::JsonCodec)
+///   ([`SerdeJson`](crate::SerdeJson): 128).
 /// - **Server requests:** v1 classifies inbound [`Message::Request`] values and
 ///   never answers them automatically; call
 ///   [`encode_error_response`](crate::encode_error_response) if replying (for

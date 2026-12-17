@@ -219,6 +219,9 @@ fn parse_hex4(bytes: Option<&[u8]>) -> Option<u32> {
 /// A borrowed span of one complete, valid JSON value captured by the
 /// classifier.
 ///
+/// Because the classifier does not bound nesting, a span may be arbitrarily
+/// deep.
+///
 /// Its `Debug` implementation prints only its byte length and never prints peer
 /// bytes.
 #[derive(Clone, Copy)]

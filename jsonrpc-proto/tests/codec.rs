@@ -6,7 +6,7 @@ mod common;
 use core::error::Error as _;
 
 use jsonrpc_proto::{Category, CodecError, DecodeError, JsonCodec, SerdeJson};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::Error as _};
 use serde_json::value::RawValue;
 
 use common::refusing::RefusingSerdeJson;
@@ -105,4 +105,20 @@ fn alloc_encode_appends() {
   let mut out = b"xy".to_vec();
   SerdeJson::encode(&[1, 2], &mut out).expect("encode succeeds");
   assert_eq!(out, b"xy[1,2]");
+}
+
+#[test]
+fn encode_error_leaves_out_unchanged() {
+  struct Failing;
+
+  impl Serialize for Failing {
+    fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+      Err(S::Error::custom("FAIL"))
+    }
+  }
+
+  let mut out = b"xy".to_vec();
+  let err = SerdeJson::encode(&(1u8, Failing), &mut out).expect_err("encode must fail");
+  assert_eq!(err.category(), Category::Data);
+  assert_eq!(out, b"xy");
 }

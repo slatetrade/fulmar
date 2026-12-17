@@ -40,7 +40,7 @@ The `std` and `alloc` features are independent (`std` does not imply `alloc`):
 |------|---------|
 | Bare (`--no-default-features`) | `no_std`, zero allocation: `ErrorCode`, `ErrorCodeKind`, `Id`, `IdNumber`, `IdAllocator`, `Limits`, `RpcMethod`, `RawStr`, `RawJson`, `StatusClass`, `classify_status`, and re-exported `serde` |
 | `alloc` (`--no-default-features --features alloc`) | `no_std` + allocator (`serde_json/alloc`): `classify` (`Inbound`, `Message`, `Outcome`, `ErrorObject`, `Member`, `Refusal`), encoders (`encode_call`, `encode_notification`, `encode_error_response`), HTTP helpers (`decode_response`, `decode_http_response`, `decode_notification_reply`, `Reply`, `ResponseError`), batches (`BatchBuilder`, `Ticket`, `Correlator`, `Correlated`, `BatchError`, `BatchReplyError`, `CallError`), `JsonCodec`, `SerdeJson`, and `RawJsonBuf` |
-| `std` (default) | `serde/std`, `serde_json/std`, `thiserror/std`, and writer-based encoding in `SerdeJson::encode` |
+| `std` (default) | All `alloc`-tier APIs above (`classify`, encoders, HTTP helpers, batches, `JsonCodec`, `SerdeJson`, `RawJsonBuf`), plus `serde/std`, `serde_json/std`, `thiserror/std`, and writer-based encoding in `SerdeJson::encode` |
 
 ```rust
 use jsonrpc_proto::{ErrorCode, ErrorCodeKind, IdAllocator, RpcMethod};
@@ -70,11 +70,12 @@ assert_eq!(ErrorCode::new(-32050).kind(), ErrorCodeKind::Server);
 - **Bounds:** Frame byte size is bounded by the caller. `Limits` caps inbound
   batch elements (`max_batch`, default `128`, and the sent item count during
   `Correlator::correlate`), non-2xx HTTP error body inspection (`max_error_body`,
-  default `64 KiB`), and unknown members (`reject_unknown_members`). Envelope
-  classification imposes no envelope depth limit of its own and runs linearly in
-  the frame, while `serde_json` enforces its default 128-level recursion limit
-  when skipping nested values and during `SerdeJson` typed decodes; outbound
-  encoding imposes no nesting bound beyond the caller-supplied value.
+  default `64 KiB`), and unknown members (`reject_unknown_members`). The
+  classifier does not bound nesting: time and `serde_json`'s skip scratch
+  (one byte per level) are linear in the frame, so the caller's frame bound is
+  the bound. Only typed decodes are depth-bounded, by the codec (`SerdeJson`:
+  128); outbound encoding imposes no nesting bound beyond the caller-supplied
+  value.
 - **Server requests (`rpc.` and `-32601`):** `v1` classifies inbound
   `Message::Request` elements and never automatically replies to server
   requests; callers choosing to answer (for instance with `-32601` Method Not
