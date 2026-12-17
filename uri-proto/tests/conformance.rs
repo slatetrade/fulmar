@@ -1,6 +1,8 @@
-//! Conformance vectors for §6.1, §6.2, and F2 item 5 using public API only.
+//! Conformance vectors for §6.1, §6.2, §6.5, and F2 item 5 using public API only.
 
-use uri_proto::{Authority, Host, PortTooLarge, Uri, UriErrorKind, UriRef, validate};
+use uri_proto::{
+  Authority, BufferTooSmall, Host, PortTooLarge, Uri, UriErrorKind, UriRef, pct, validate,
+};
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum ExpectedHost<'a> {
@@ -716,4 +718,141 @@ fn validate_vectors_match_section_6_2_and_f2_item_5() {
     let err = validate::host_port(input).unwrap_err();
     assert_eq!((err.kind(), err.at()), (kind, at), "{input:?}");
   }
+}
+
+#[test]
+fn pct_encoding_vectors_match_section_6_5() {
+  use pct::{EncodeSet, encode, encode_into, encoded_len};
+
+  let cases: &[(&[u8], EncodeSet, &str)] = &[
+    (
+      b"bot:ord 1/BTC+ETH~_-.",
+      EncodeSet::UNRESERVED,
+      "bot%3Aord%201%2FBTC%2BETH~_-.",
+    ),
+    (b"", EncodeSet::UNRESERVED, ""),
+    (&[0x00, 0xFF], EncodeSet::UNRESERVED, "%00%FF"),
+    (b"a/b c", EncodeSet::PATH, "a/b%20c"),
+    (b"a/b c", EncodeSet::PCHAR, "a%2Fb%20c"),
+    (b"a&b=c+d", EncodeSet::QUERY, "a&b=c+d"),
+    (b"a&b=c+d", EncodeSet::UNRESERVED, "a%26b%3Dc%2Bd"),
+    (b"user:pw@x", EncodeSet::USERINFO, "user:pw%40x"),
+    ("é".as_bytes(), EncodeSet::UNRESERVED, "%C3%A9"),
+    (
+      b"a&b=c+d/e?",
+      EncodeSet::QUERY.remove(b'&').remove(b'=').remove(b'+'),
+      "a%26b%3Dc%2Bd/e?",
+    ),
+  ];
+
+  for &(input, set, want) in cases {
+    assert_eq!(encoded_len(input, set), Some(want.len()), "{input:?}");
+    assert_eq!(encode(input, set).to_string(), want, "{input:?}");
+    let mut buf = vec![0xAAu8; want.len()];
+    assert_eq!(encode_into(input, set, &mut buf), Ok(want.len()));
+    assert_eq!(buf.as_slice(), want.as_bytes());
+  }
+
+  for set in [
+    EncodeSet::UNRESERVED,
+    EncodeSet::PCHAR,
+    EncodeSet::PATH,
+    EncodeSet::USERINFO,
+    EncodeSet::QUERY,
+  ] {
+    assert_eq!(encode(b"%", set).to_string(), "%25");
+  }
+
+  let mut short = [0u8; 4];
+  assert_eq!(
+    encode_into(b"a b", EncodeSet::UNRESERVED, &mut short),
+    Err(BufferTooSmall { need: 5, have: 4 })
+  );
+  assert_eq!(short, [0u8; 4]);
+}
+
+#[test]
+fn pct_decoding_vectors_match_section_6_5() {
+  use pct::{DecodeErrorKind, DecodeIntoError, decode, decode_into, decoded_len};
+
+  for (input, want) in [(b"%2f%2F".as_slice(), b"//".as_slice()), (b"a+b", b"a+b")] {
+    let streamed: Vec<u8> = decode(input).map(|r| r.unwrap()).collect();
+    assert_eq!(streamed.as_slice(), want);
+    assert_eq!(decoded_len(input), Ok(want.len()));
+    let mut buf = vec![0u8; want.len()];
+    assert_eq!(decode_into(input, &mut buf), Ok(want.len()));
+    assert_eq!(buf.as_slice(), want);
+  }
+
+  let bad_cases = [
+    (b"%".as_slice(), DecodeErrorKind::Truncated, 0usize),
+    (b"%4", DecodeErrorKind::Truncated, 0),
+    (b"ok%4", DecodeErrorKind::Truncated, 2),
+    (b"%ZZ", DecodeErrorKind::NotHex, 0),
+    (b"%4z", DecodeErrorKind::NotHex, 0),
+    (b"%z", DecodeErrorKind::NotHex, 0),
+    (b"%%41", DecodeErrorKind::NotHex, 0),
+  ];
+
+  for (input, want_kind, want_at) in bad_cases {
+    let err = decoded_len(input).unwrap_err();
+    assert_eq!((err.kind(), err.at()), (want_kind, want_at), "{input:?}");
+
+    let iter_err = decode(input).find_map(Result::err).unwrap();
+    assert_eq!(iter_err, err);
+
+    let mut buf = [0xAAu8; 8];
+    assert_eq!(
+      decode_into(input, &mut buf),
+      Err(DecodeIntoError::Invalid(err))
+    );
+    assert_eq!(buf, [0xAAu8; 8]);
+  }
+
+  let mut tiny = [0u8; 1];
+  assert_eq!(
+    decode_into(b"%41%42", &mut tiny),
+    Err(DecodeIntoError::BufferTooSmall(BufferTooSmall {
+      need: 2,
+      have: 1,
+    }))
+  );
+  assert_eq!(tiny, [0u8; 1]);
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn pct_heap_vectors_match_section_6_5() {
+  use std::borrow::Cow;
+
+  use pct::{DecodeUtf8Error, EncodeSet, decode_to_vec, decode_utf8, encode_to_cow};
+
+  let borrowed = encode_to_cow(b"abc", EncodeSet::UNRESERVED);
+  assert!(matches!(borrowed, Cow::Borrowed("abc")));
+  assert_eq!(borrowed.as_ptr(), b"abc".as_ptr());
+
+  let owned = encode_to_cow(b"a b", EncodeSet::UNRESERVED);
+  assert!(matches!(owned, Cow::Owned(ref s) if s == "a%20b"));
+
+  assert_eq!(decode_to_vec(b"%2f%2F").as_deref(), Ok(b"//".as_slice()));
+  assert_eq!(decode_to_vec(b"a+b").as_deref(), Ok(b"a+b".as_slice()));
+
+  let dec_owned = decode_utf8(b"%C3%A9").unwrap();
+  assert!(matches!(dec_owned, Cow::Owned(ref s) if s == "é"));
+
+  let dec_borrowed = decode_utf8(b"abc").unwrap();
+  assert!(matches!(dec_borrowed, Cow::Borrowed("abc")));
+  assert_eq!(dec_borrowed.as_ptr(), b"abc".as_ptr());
+
+  let bad_pct_utf8 = decode_utf8(b"%FF").unwrap_err();
+  assert!(matches!(
+    bad_pct_utf8,
+    DecodeUtf8Error::NotUtf8(err) if err.valid_up_to() == 0
+  ));
+
+  let bad_raw_utf8 = decode_utf8(&[0xFF]).unwrap_err();
+  assert!(matches!(
+    bad_raw_utf8,
+    DecodeUtf8Error::NotUtf8(err) if err.valid_up_to() == 0
+  ));
 }

@@ -20,7 +20,9 @@
 //! - [`UriRef::parse`] and every accessor on `UriRef` (`is_relative`,
 //!   `as_uri`, `scheme`, `scheme_is`, `authority`, `path`, `query`, `fragment`);
 //! - [`Authority::parse`] and every accessor on `Authority` and `Host`;
-//! - [`validate::origin_form`], [`validate::query`], and [`validate::host_port`].
+//! - [`validate::origin_form`], [`validate::query`], and [`validate::host_port`];
+//! - [`pct::encoded_len`], [`pct::encode_into`], [`pct::decoded_len`],
+//!   [`pct::decode_into`], and [`pct::decode`].
 //!
 //! **What is NOT shimmed:**
 //! - every `Display` implementation (`core::fmt::Formatter` internals);
@@ -68,7 +70,7 @@ macro_rules! no_panic_shim {
 }
 
 use core::hint::black_box;
-use uri_proto::{Authority, Uri, UriRef, validate};
+use uri_proto::{Authority, Uri, UriRef, pct, validate};
 
 fn authority_sum(auth: Authority<'_>) -> usize {
   let mut sum = auth.as_str().len();
@@ -212,6 +214,127 @@ fn validators_are_panic_free() {
   assert!(!shim_validate_query(black_box("a#b")));
   assert!(shim_validate_host_port(black_box("[::1]:8080")));
   assert!(!shim_validate_host_port(black_box("user@host")));
+}
+
+no_panic_shim! {
+  /// Shim over `pct::encoded_len` with an opaque `EncodeSet`.
+  fn shim_encoded_len(input: &[u8], set: pct::EncodeSet) -> Option<usize> {
+    pct::encoded_len(input, set)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `pct::encode_into` with an opaque `EncodeSet`.
+  fn shim_encode_into(input: &[u8], set: pct::EncodeSet, out: &mut [u8]) -> usize {
+    match pct::encode_into(input, set, out) {
+      Ok(n) => n,
+      Err(err) => err.need,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `pct::decoded_len`.
+  fn shim_decoded_len(input: &[u8]) -> usize {
+    match pct::decoded_len(input) {
+      Ok(n) => n,
+      Err(err) => err.at(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `pct::decode_into`.
+  fn shim_decode_into(input: &[u8], out: &mut [u8]) -> usize {
+    match pct::decode_into(input, out) {
+      Ok(n) => n,
+      Err(pct::DecodeIntoError::Invalid(err)) => err.at(),
+      Err(pct::DecodeIntoError::BufferTooSmall(err)) => err.need,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `pct::decode`, folding the iterator until its first `Err`.
+  fn shim_decode_iter(input: &[u8]) -> usize {
+    let mut acc: usize = 0;
+    for item in pct::decode(input) {
+      match item {
+        Ok(b) => acc = acc.wrapping_add(usize::from(b)),
+        Err(err) => return err.at(),
+      }
+    }
+    acc
+  }
+}
+
+#[test]
+fn pct_encode_is_panic_free() {
+  for (input, set, want) in [
+    (b"a b".as_slice(), pct::EncodeSet::UNRESERVED, 5usize),
+    (b"a/b c".as_slice(), pct::EncodeSet::PATH, 7),
+    (b"a&b=c".as_slice(), pct::EncodeSet::QUERY, 5),
+    (b"u:p@h".as_slice(), pct::EncodeSet::USERINFO, 7),
+    (b"a/b".as_slice(), pct::EncodeSet::PCHAR, 5),
+  ] {
+    assert_eq!(
+      shim_encoded_len(black_box(input), black_box(set)),
+      Some(want)
+    );
+    let mut buf = [0u8; 32];
+    assert_eq!(
+      shim_encode_into(
+        black_box(input),
+        black_box(set),
+        black_box(buf.as_mut_slice())
+      ),
+      want
+    );
+  }
+  let mut short = [0u8; 2];
+  assert_eq!(
+    shim_encode_into(
+      black_box(b"a b".as_slice()),
+      black_box(pct::EncodeSet::UNRESERVED),
+      black_box(short.as_mut_slice()),
+    ),
+    5
+  );
+}
+
+#[test]
+fn pct_decode_is_panic_free() {
+  assert_eq!(shim_decoded_len(black_box(b"a%20b".as_slice())), 3);
+  assert_eq!(shim_decoded_len(black_box(b"ok%4".as_slice())), 2);
+  assert_eq!(shim_decoded_len(black_box(b"%ZZ".as_slice())), 0);
+
+  let mut out = [0u8; 16];
+  assert_eq!(
+    shim_decode_into(
+      black_box(b"%41%42".as_slice()),
+      black_box(out.as_mut_slice())
+    ),
+    2
+  );
+  assert_eq!(
+    shim_decode_into(
+      black_box(b"ok%ZZ".as_slice()),
+      black_box(out.as_mut_slice())
+    ),
+    2
+  );
+  let mut short = [0u8; 1];
+  assert_eq!(
+    shim_decode_into(
+      black_box(b"%41%42".as_slice()),
+      black_box(short.as_mut_slice())
+    ),
+    2
+  );
+
+  assert!(shim_decode_iter(black_box(b"%41%42".as_slice())) > 0);
+  assert_eq!(shim_decode_iter(black_box(b"ok%4".as_slice())), 2);
+  assert_eq!(shim_decode_iter(black_box(b"%ZZ".as_slice())), 0);
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────
