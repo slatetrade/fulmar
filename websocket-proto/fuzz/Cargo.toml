@@ -47,5 +47,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "connection_deflate"
+path = "fuzz_targets/connection_deflate.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: not a member of the fulmar workspace.
 [workspace]
