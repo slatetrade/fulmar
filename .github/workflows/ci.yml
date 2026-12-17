@@ -591,9 +591,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo miri setup
       - run: cargo run -p xtask -- miri-test websocket-proto
-      # h1-proto runs LAST in this job, so that a budget kill on it cannot
-      # leave an older crate unrun; the convention holds per job.
       - run: cargo run -p xtask -- miri-test h1-proto
+      # jsonrpc-proto runs LAST in this job, so that a budget kill on it cannot
+      # leave an older crate unrun; the convention holds per job.
+      - run: cargo run -p xtask -- miri-test jsonrpc-proto
 
   # The gates `unsafe` has to pass, in the three jobs below and in
   # `fuzz-smoke`. They run over the crates `xtask gate-crates` prints, read
