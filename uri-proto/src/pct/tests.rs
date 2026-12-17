@@ -141,7 +141,7 @@ fn debug_redaction_withholds_markers_on_percent_encode_decode_and_errors() {
   assert_withholds_all(&dec, b"SECRET%5FMARKER", &["SECRET", "MARKER"]);
 
   let mut dec_err = decode(b"SECRET%ZZ");
-  while let Some(res) = dec_err.next() {
+  for res in dec_err.by_ref() {
     if let Err(err) = res {
       assert_withholds_all(&err, b"SECRET%ZZ", &["SECRET"]);
       assert!(
