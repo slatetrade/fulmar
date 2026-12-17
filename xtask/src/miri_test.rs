@@ -329,10 +329,13 @@ const BUDGET_ENV: &str = "XTASK_MIRI_BUDGET";
 /// counts it.
 ///
 /// On `main`'s last single-job run (`48738711837`), wall clock per step across
-/// the five crates was: `http-semantics` 1420 s, `websocket-proto` 1055 s,
+/// those five crates was: `http-semantics` 1420 s, `websocket-proto` 1055 s,
 /// `h1-proto` 792 s, `h3-proto` 329 s, `formdata-proto` 71 s — which the
-/// split divides into `miri` (`http-semantics`, `h3-proto`, `formdata-proto`,
+/// split divided into `miri` (`http-semantics`, `h3-proto`, `formdata-proto`,
 /// about 1820 s) and `miri-2` (`websocket-proto`, `h1-proto`, about 1847 s).
+/// `jsonrpc-proto` joined `miri-2` as the sixth crate (`152 s` wall clock,
+/// `132.3 s` of test time in run `49967513994`), bringing both jobs to three
+/// crates each.
 ///
 /// # What it is a budget ON
 ///
