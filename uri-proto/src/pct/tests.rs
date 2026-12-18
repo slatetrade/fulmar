@@ -326,13 +326,9 @@ fn percent_encode_display_covers_empty_literal_single_heavy_utf8_and_stack_flush
     encode(&exact_flush, EncodeSet::UNRESERVED)
   ));
   assert_eq!(exact_rendered.as_str().len(), 60);
-  assert!(
-    exact_rendered
-      .as_str()
-      .as_bytes()
-      .chunks_exact(3)
-      .all(|chunk| chunk == b"%20")
-  );
+  let (exact_chunks, exact_rem) = exact_rendered.as_str().as_bytes().as_chunks::<3>();
+  assert!(exact_rem.is_empty());
+  assert!(exact_chunks.iter().all(|chunk| chunk == b"%20"));
 
   let over_flush = [b' '; 21];
   let over_rendered = Rendered::new(format_args!(
@@ -340,13 +336,9 @@ fn percent_encode_display_covers_empty_literal_single_heavy_utf8_and_stack_flush
     encode(&over_flush, EncodeSet::UNRESERVED)
   ));
   assert_eq!(over_rendered.as_str().len(), 63);
-  assert!(
-    over_rendered
-      .as_str()
-      .as_bytes()
-      .chunks_exact(3)
-      .all(|chunk| chunk == b"%20")
-  );
+  let (over_chunks, over_rem) = over_rendered.as_str().as_bytes().as_chunks::<3>();
+  assert!(over_rem.is_empty());
+  assert!(over_chunks.iter().all(|chunk| chunk == b"%20"));
 
   let mut mixed = [0xFFu8; 28];
   mixed[25] = b'o';
@@ -354,8 +346,10 @@ fn percent_encode_display_covers_empty_literal_single_heavy_utf8_and_stack_flush
   mixed[27] = b' ';
   let mixed_rendered = Rendered::new(format_args!("{}", encode(&mixed, EncodeSet::UNRESERVED)));
   let mut expected = [0u8; 25 * 3 + 2 + 3];
-  for chunk in expected[..75].chunks_exact_mut(3) {
-    chunk.copy_from_slice(b"%FF");
+  let (prefix_chunks, prefix_rem) = expected[..75].as_chunks_mut::<3>();
+  assert!(prefix_rem.is_empty());
+  for chunk in prefix_chunks {
+    *chunk = *b"%FF";
   }
   expected[75] = b'o';
   expected[76] = b'k';
