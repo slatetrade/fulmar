@@ -3,6 +3,10 @@ use crate::debug_probe::{Rendered, assert_withholds_all};
 
 #[test]
 fn endpoint_representation_fits_cap() {
+  assert_eq!(
+    core::mem::size_of::<Endpoint<'static>>(),
+    10 * core::mem::size_of::<usize>()
+  );
   assert!(core::mem::size_of::<Endpoint<'static>>() <= 12 * core::mem::size_of::<usize>());
 }
 

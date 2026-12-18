@@ -32,4 +32,24 @@ fn validators_spot_checks_and_error_redaction() {
     host_port(":80").unwrap_err(),
     UriError::new(UriErrorKind::Host, 0)
   );
+  assert_eq!(
+    host_port(":8a").unwrap_err(),
+    UriError::new(UriErrorKind::Host, 0)
+  );
+  assert_eq!(
+    host_port(":%zz").unwrap_err(),
+    UriError::new(UriErrorKind::Host, 0)
+  );
+  assert_eq!(
+    host_port("h:%zz").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 2)
+  );
+  assert_eq!(
+    host_port("h:%4").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 2)
+  );
+  assert_eq!(
+    host_port("h:%").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 2)
+  );
 }
