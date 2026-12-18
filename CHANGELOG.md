@@ -1,5 +1,41 @@
 # UNRELEASED
 
+## `fulmar-reactor` and `fulmar-compio` — replace `WsUrl` with `uri_proto::Endpoint`
+
+Both WebSocket drivers now validate URLs through `uri_proto::Endpoint` instead of the duplicated
+`WsUrl` splitter, keeping `client(...)` signatures unchanged while catching invalid hosts, ports,
+paths, and queries before dialing and redacting URL text from connection trace logs.
+
+### Changed
+
+- **Typed endpoint errors and crate-root re-exports:** `ConnectError::InvalidUrl` now wraps
+  `uri_proto::EndpointError` instead of `&'static str`, keeping `#[error("invalid url: {0}")]`. Both
+  crate roots re-export `EndpointError`, `EndpointErrorKind`, and `UriErrorKind`. `fulmar-reactor`
+  adds `ConnectError::InvalidServerName` for invalid `rustls` server names (`fulmar-compio` keeps
+  `ConnectError::Io`).
+- **Leftmost scheme and pre-dial target size guard:** `connect` checks for an ASCII
+  case-insensitive `ws:` or `wss:` prefix first so `http://`, `https://`, `ftp://`, `wsx://h/`,
+  and schemeless inputs (such as `example.com/x`, `127.0.0.1:8080/chat`, `localhost:8080/chat`,
+  and `example.com:443`) all return `ConnectError::UnsupportedScheme`, while invalid `ws:` / `wss:`
+  URLs (including `ws://` and `ws:`) return `ConnectError::InvalidUrl`. Before dialing TCP,
+  `connect` rejects targets whose `rendered_len()` exceeds `MAX_HEAD_BYTES` (16 KiB) with
+  `ClientHandshakeError::BufferTooSmall` (reporting the target length as a lower bound).
+- **Behaviour changes:**
+
+| Input or site | Before | After | Why |
+|---|---|---|---|
+| `ws://h?q=1` | `InvalidUrl("query without a path; write /?query")` | accepted; request target `/?q=1` | bare-query endpoint rule |
+| `ws://h:/` | `InvalidUrl("invalid port")` | accepted; port `80`, `Host: h` | empty port defaults per RFC 6455 §3; empty `:port` elided per RFC 3986 §3.2.3 / §6.2.3 |
+| `ws://h/p?` | request target `/p?` | `/p` | RFC 6455 §3 and §4.1 |
+| `ws://h:+80/` | accepted as port `80` at split; handshake refused `Host: h:+80` with `Handshake(InvalidOptions(..))` after dialing | `InvalidUrl(Syntax(Port))` before dialing | `port = *DIGIT` admits no sign |
+| `ws://ex%41mple.com/` | accepted; DNS failure (`Io`) | `InvalidUrl(EncodedHost)` before dialing | non-IDNA percent-encoded reg-names refused |
+| `ws://[v1.x]/` | accepted; DNS failure (`Io`) | `InvalidUrl(IpvFuture)` before dialing | `IPvFuture` literals unsupported |
+| `ws://[fe80::1%25eth0]/` | accepted; dial of `fe80::1%25eth0` failed (`Io`) | `InvalidUrl(Syntax(IpLiteral))` before dialing | RFC 3986 §3.2.2 excludes zone identifiers |
+| non-RFC 3986 path or query byte, such as `ws://h/a b` | TCP connect, then `Handshake(InvalidOptions(..))` | `InvalidUrl(Syntax(Path))` before dialing | endpoint profile validates full URI up front |
+| non-RFC 3986 host byte, such as `ws://a b/` | accepted; dial failed (`Io`) | `InvalidUrl(Syntax(Host))` before dialing | endpoint profile validates full URI up front |
+| connection trace line | logged raw URL text (including `?api-key=` / `?token=`) | logs redacted `Debug` (`endpoint = ?endpoint`) | peer-bytes `Debug` redaction |
+| `fulmar-reactor`, host refused by `rustls` | `InvalidUrl("invalid TLS server name")` | `InvalidServerName` | `InvalidUrl` now carries `EndpointError` |
+
 ## `uri-proto` — HTTP(S)/WS(S) endpoints and prefix-preserving path joining
 
 `uri-proto` now provides dial-ready HTTP(S) and WS(S) endpoint parsing, `Host` header and origin-form request-target extraction, and prefix-preserving path joining across all four portability tiers (`no_std`, `no-atomic`, `alloc`, and `std`).
