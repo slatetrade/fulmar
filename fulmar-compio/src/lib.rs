@@ -62,6 +62,18 @@ pub type ClientWebSocket = WebSocket<ClientRole, MaybeTls>;
 /// `ClientOptions::with_tls_connector` is named in plain code rather than
 /// linked, because it exists only under the TLS features and an intra-doc link
 /// to a gated item is a rustdoc error in every build without it.
+///
+/// # Errors
+///
+/// Returns [`ConnectError`] if the URL is invalid or uses an unsupported
+/// scheme, if TCP dialing or TLS setup fails, or if the opening handshake
+/// fails or is rejected. If the rendered request target alone already exceeds
+/// [`MAX_HEAD_BYTES`](websocket_proto::h1_proto::MAX_HEAD_BYTES) (16 KiB),
+/// `connect` rejects before dialing with [`ConnectError::Handshake`] wrapping
+/// [`ClientHandshakeError::BufferTooSmall`](websocket_proto::handshake::h1::ClientHandshakeError::BufferTooSmall),
+/// where [`BufferTooSmallDetail::needed`](websocket_proto::BufferTooSmallDetail::needed)
+/// reports the target's rendered length as a lower bound on the full head
+/// length.
 pub async fn connect(
   url: &str,
   options: ClientOptions,
@@ -70,6 +82,19 @@ pub async fn connect(
   #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
   if endpoint.is_tls() {
     return Err(ConnectError::UnsupportedScheme);
+  }
+  let request_target = endpoint.request_target();
+  let target_len = request_target.rendered_len();
+  if target_len > websocket_proto::h1_proto::MAX_HEAD_BYTES {
+    return Err(
+      websocket_proto::handshake::h1::ClientHandshakeError::BufferTooSmall(
+        websocket_proto::BufferTooSmallDetail::new(
+          target_len,
+          websocket_proto::h1_proto::MAX_HEAD_BYTES,
+        ),
+      )
+      .into(),
+    );
   }
   fulmar_trace::debug!(endpoint = ?endpoint, "connecting");
   let tcp = compio_net::TcpStream::connect((endpoint.host_for_dial(), endpoint.port())).await?;
@@ -97,7 +122,7 @@ pub async fn connect(
   } else {
     MaybeTls::plain(tcp)
   };
-  let target = endpoint.request_target().to_cow();
+  let target = request_target.to_cow();
   client(
     stream,
     endpoint.host_header(uri_proto::DefaultPort::Keep),

@@ -1,4 +1,5 @@
 use uri_proto::{DefaultPort, Scheme};
+use websocket_proto::{h1_proto::MAX_HEAD_BYTES, handshake::h1::ClientHandshakeError};
 
 use super::*;
 use crate::{EndpointError, EndpointErrorKind, UriErrorKind};
@@ -59,6 +60,10 @@ fn rejects_non_websocket_and_schemeless_inputs_as_unsupported_scheme() {
     "http://h/",
     "https://h/",
     "ftp://h/",
+    "http://",
+    "https://",
+    "HTTP://a b/",
+    "wsx://h/",
     "example.com/x",
     "127.0.0.1:8080/chat",
     "localhost:8080/chat",
@@ -75,7 +80,7 @@ fn rejects_non_websocket_and_schemeless_inputs_as_unsupported_scheme() {
 }
 
 #[test]
-fn rejects_empty_host_with_typed_endpoint_error() {
+fn rejects_ws_syntax_and_profile_errors_with_typed_endpoint_error() {
   let err: EndpointError = match websocket_endpoint("ws://") {
     Err(ConnectError::InvalidUrl(err)) => err,
     other => panic!("expected InvalidUrl, got {other:?}"),
@@ -83,6 +88,13 @@ fn rejects_empty_host_with_typed_endpoint_error() {
   assert_eq!(err.kind(), EndpointErrorKind::EmptyHost);
   // Confirm crate-root re-export of `UriErrorKind` (gate F6).
   assert_ne!(err.kind(), EndpointErrorKind::Syntax(UriErrorKind::Scheme));
+
+  let missing: EndpointError = match websocket_endpoint("ws:") {
+    Err(ConnectError::InvalidUrl(err)) => err,
+    other => panic!("expected InvalidUrl, got {other:?}"),
+  };
+  assert_eq!(missing.kind(), EndpointErrorKind::MissingAuthority);
+  assert_eq!(missing.at(), 3);
 }
 
 #[test]
@@ -101,5 +113,29 @@ fn invalid_url_error_withholds_host_and_query_markers() {
       !display.contains(marker),
       "{marker} leaked in Display: {display}"
     );
+  }
+}
+
+#[compio::test]
+async fn oversized_bare_query_rejects_before_dialing() {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  drop(listener);
+
+  let url = format!("ws://127.0.0.1:{port}?{}", "a".repeat(MAX_HEAD_BYTES));
+  let rendered_len = websocket_endpoint(&url)
+    .unwrap()
+    .request_target()
+    .rendered_len();
+  assert_eq!(rendered_len, MAX_HEAD_BYTES + 2);
+
+  let result = crate::connect(&url, crate::ClientOptions::new()).await;
+  match result {
+    Err(ConnectError::Handshake(ClientHandshakeError::BufferTooSmall(detail))) => {
+      assert_eq!(detail.needed(), rendered_len);
+      assert_eq!(detail.have(), 16_384);
+    }
+    Err(other) => panic!("expected BufferTooSmall before dialing, got {other:?}"),
+    Ok(_) => panic!("oversized bare-query target unexpectedly connected"),
   }
 }
