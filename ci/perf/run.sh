@@ -402,6 +402,10 @@ headline() {
   else
     echo "::error::perf: $outcome"
   fi
+  if [ -s "$PERF_WORK/summary.md" ]; then
+    echo
+    cat "$PERF_WORK/summary.md"
+  fi
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     {
       printf '**perf: %s**\n\n' "$outcome"
