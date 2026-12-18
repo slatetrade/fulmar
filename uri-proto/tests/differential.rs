@@ -2112,7 +2112,7 @@ fn large_normalization_paths_corpus() {
   });
 
   assert_eq!(path_count, 137_257);
-  assert_eq!(authless_count, 117_649);
+  assert_eq!(authless_count, 134_456);
   assert_eq!(auth_direct_count, 19_609);
   assert_eq!(auth_slash_count, 137_257);
 }

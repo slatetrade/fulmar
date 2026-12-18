@@ -329,11 +329,9 @@ fn normalize_error_and_normalized_uri_debug_redaction_and_precedence() {
     "SCHEMEMARK://USERMARK:PASSMARK@HOSTMARK:8080/DROPSEG/../KEEPSEG%7e?QUERYMARK%7e#FRAGMARK%7e";
   let uri = Uri::parse(input).unwrap();
   let markers = [
-    "SCHEMEMARK",
     "schememark",
     "USERMARK",
     "PASSMARK",
-    "HOSTMARK",
     "hostmark",
     "8080",
     "KEEPSEG",

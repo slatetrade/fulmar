@@ -169,10 +169,11 @@ impl<'a> TwoSlices<'a> {
 ///
 /// Requires `prefix` to be empty or end with `b'/'`, so no segment straddles
 /// `prefix` and `tail`.
-pub(crate) fn walk_path<S: PathSink>(
+#[inline]
+pub(crate) fn walk_path<S: PathSink, F: Fn(&[u8]) -> SegmentClass>(
   prefix: &[u8],
   tail: &[u8],
-  classify: fn(&[u8]) -> SegmentClass,
+  classify: F,
   sink: &mut S,
 ) {
   let slices = TwoSlices { prefix, tail };

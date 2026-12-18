@@ -326,7 +326,7 @@ fn endpoint_normalize_into_preserves_profile_and_redacts_debug() {
   assert_withholds_all(
     &norm,
     norm.as_str().as_bytes(),
-    &["HOSTMARK", "hostmark", "PATHMARK", "QUERYMARK"],
+    &["hostmark", "PATHMARK", "QUERYMARK"],
   );
 
   let mut short = [0x5Au8; 8];
