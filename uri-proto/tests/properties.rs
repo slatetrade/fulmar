@@ -2,7 +2,8 @@
 
 use proptest::prelude::*;
 use uri_proto::{
-  Authority, BaseEndpoint, BufferTooSmall, DefaultPort, Endpoint, Host, Uri, UriRef, pct, validate,
+  Authority, BaseEndpoint, BufferTooSmall, DefaultPort, Endpoint, Host, PortTooLarge, Uri, UriRef,
+  pct, validate,
 };
 
 fn is_borrowed_from(whole: &str, part: &str) -> bool {
@@ -12,13 +13,46 @@ fn is_borrowed_from(whole: &str, part: &str) -> bool {
   p >= base && p + part.len() <= end
 }
 
-fn host_variant_tag(h: Host<'_>) -> u8 {
-  match h {
-    Host::RegName(_) => 0,
-    Host::Ipv4(_) => 1,
-    Host::Ipv6(_) => 2,
-    Host::IpvFuture(_) => 3,
+fn recompose_authority(auth: Authority<'_>) -> String {
+  let mut out = String::new();
+  if let Some(u) = auth.userinfo() {
+    out.push_str(u);
+    out.push('@');
   }
+  out.push_str(auth.host_str());
+  if let Some(p) = auth.port_str() {
+    out.push(':');
+    out.push_str(p);
+  }
+  out
+}
+
+fn recompose_uri_ref(
+  scheme: Option<&str>,
+  authority: Option<Authority<'_>>,
+  path: &str,
+  query: Option<&str>,
+  fragment: Option<&str>,
+) -> String {
+  let mut out = String::new();
+  if let Some(s) = scheme {
+    out.push_str(s);
+    out.push(':');
+  }
+  if let Some(a) = authority {
+    out.push_str("//");
+    out.push_str(&recompose_authority(a));
+  }
+  out.push_str(path);
+  if let Some(q) = query {
+    out.push('?');
+    out.push_str(q);
+  }
+  if let Some(f) = fragment {
+    out.push('#');
+    out.push_str(f);
+  }
+  out
 }
 
 fn check_authority_invariants(input: &str, auth: Authority<'_>) {
@@ -34,17 +68,25 @@ fn check_authority_invariants(input: &str, auth: Authority<'_>) {
     assert!(is_borrowed_from(input, p));
   }
 
-  let again = Authority::parse(auth.as_str()).expect("Authority round-trip");
-  assert_eq!(again.as_str(), auth.as_str());
-  assert_eq!(again.userinfo(), auth.userinfo());
-  assert_eq!(again.host_str(), auth.host_str());
   assert_eq!(
-    host_variant_tag(again.host()),
-    host_variant_tag(auth.host())
+    recompose_authority(auth),
+    input,
+    "authority recomposition for {input:?}"
   );
-  assert_eq!(again.host().as_str(), auth.host().as_str());
-  assert_eq!(again.port_str(), auth.port_str());
-  assert_eq!(again.port(), auth.port());
+  match auth.host() {
+    Host::RegName(h) | Host::Ipv4(h) => assert_eq!(auth.host_str(), h),
+    Host::Ipv6(h) | Host::IpvFuture(h) => assert_eq!(auth.host_str(), format!("[{h}]")),
+  }
+  match auth.port_str() {
+    None | Some("") => assert_eq!(auth.port(), Ok(None)),
+    Some(digits) => {
+      assert!(digits.bytes().all(|b| b.is_ascii_digit()));
+      match digits.parse::<u16>() {
+        Ok(n) => assert_eq!(auth.port(), Ok(Some(n))),
+        Err(_) => assert_eq!(auth.port(), Err(PortTooLarge)),
+      }
+    }
+  }
 }
 
 fn check_uri_ref_invariants(input: &str, ur: UriRef<'_>) {
@@ -71,17 +113,25 @@ fn check_uri_ref_invariants(input: &str, ur: UriRef<'_>) {
     assert!(is_borrowed_from(input, f));
   }
 
-  let again = UriRef::parse(ur.as_str()).expect("UriRef round-trip");
-  assert_eq!(again.as_str(), ur.as_str());
-  assert_eq!(again.is_relative(), ur.is_relative());
-  assert_eq!(again.scheme(), ur.scheme());
-  assert_eq!(
-    again.authority().map(|a| a.as_str()),
-    ur.authority().map(|a| a.as_str())
+  // RFC 3986 §5.3 component recomposition equals the input verbatim.
+  let recomposed = recompose_uri_ref(
+    ur.scheme(),
+    ur.authority(),
+    ur.path(),
+    ur.query(),
+    ur.fragment(),
   );
-  assert_eq!(again.path(), ur.path());
-  assert_eq!(again.query(), ur.query());
-  assert_eq!(again.fragment(), ur.fragment());
+  assert_eq!(
+    recomposed, input,
+    "RFC 3986 §5.3 recomposition for UriRef {input:?}"
+  );
+  if let Some(u) = ur.as_uri() {
+    assert_eq!(u.as_str(), input);
+    assert_eq!(Some(u.scheme()), ur.scheme());
+    assert_eq!(u.path(), ur.path());
+    assert_eq!(u.query(), ur.query());
+    assert_eq!(u.fragment(), ur.fragment());
+  }
 }
 
 fn check_uri_invariants(input: &str, u: Uri<'_>) {
@@ -101,32 +151,18 @@ fn check_uri_invariants(input: &str, u: Uri<'_>) {
     assert!(is_borrowed_from(input, f));
   }
 
-  let again = Uri::parse(u.as_str()).expect("Uri round-trip");
-  assert_eq!(again.as_str(), u.as_str());
-  assert_eq!(again.scheme(), u.scheme());
-  assert_eq!(
-    again.authority().map(|a| (
-      a.as_str(),
-      a.userinfo(),
-      host_variant_tag(a.host()),
-      a.host().as_str(),
-      a.host_str(),
-      a.port_str(),
-      a.port()
-    )),
-    u.authority().map(|a| (
-      a.as_str(),
-      a.userinfo(),
-      host_variant_tag(a.host()),
-      a.host().as_str(),
-      a.host_str(),
-      a.port_str(),
-      a.port()
-    ))
+  // RFC 3986 §5.3 component recomposition equals the input verbatim.
+  let recomposed = recompose_uri_ref(
+    Some(u.scheme()),
+    u.authority(),
+    u.path(),
+    u.query(),
+    u.fragment(),
   );
-  assert_eq!(again.path(), u.path());
-  assert_eq!(again.query(), u.query());
-  assert_eq!(again.fragment(), u.fragment());
+  assert_eq!(
+    recomposed, input,
+    "RFC 3986 §5.3 recomposition for Uri {input:?}"
+  );
 
   let ur: UriRef<'_> = u.into();
   check_uri_ref_invariants(input, ur);
@@ -679,6 +715,11 @@ proptest! {
     check_endpoint_properties(&s, ep);
   }
 
+  // NOTE: arbitrary `String` inputs practically never parse as an `Endpoint`
+  // or `BaseEndpoint`, so this arm only exercises panic-freedom; the structured
+  // tests (`r2_endpoint_host_header_and_request_target_properties` and
+  // `r2_join_reparses_to_same_authority_and_target_with_base_prefix_kept`)
+  // carry the `Ok` properties.
   #[test]
   fn r2_arbitrary_inputs_never_panic_and_valid_endpoints_hold_properties(
     bytes in any::<Vec<u8>>(),

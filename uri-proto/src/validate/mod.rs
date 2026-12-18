@@ -30,9 +30,17 @@ pub fn query(input: &str) -> Result<(), UriError> {
 }
 
 /// RFC 9110 §7.2 `Host = uri-host [ ":" port ]` with a non-empty host and no userinfo:
-/// the shape of a `Host` value and of an RFC 9112 §3.2.3 authority-form target.
+/// the shape of a `Host` header field value.
+///
+/// The port and its `:` delimiter are optional here (and an empty port such as
+/// `example.com:` is accepted), so an RFC 9112 §3.2.3 CONNECT authority-form
+/// target needs the caller's own port check (as `h1-proto` enforces).
 pub fn host_port(input: &str) -> Result<(), UriError> {
-  let parsed = parse_authority_inner(input.as_bytes(), 0, false, false)?;
+  let bytes = input.as_bytes();
+  if bytes.is_empty() || bytes.first() == Some(&b':') {
+    return Err(UriError::new(UriErrorKind::Host, 0));
+  }
+  let parsed = parse_authority_inner(bytes, 0, false, false)?;
   if parsed.host_start == parsed.host_end {
     return Err(UriError::new(UriErrorKind::Host, parsed.host_start));
   }

@@ -24,8 +24,8 @@
 //! - [`pct::encoded_len`], [`pct::encode_into`], [`pct::decoded_len`],
 //!   [`pct::decode_into`], and [`pct::decode`];
 //! - [`Endpoint::parse`], [`Endpoint::from_uri`], `RequestTarget::write_into`,
-//!   [`BaseEndpoint::parse`], [`BaseEndpoint::join`], `Joined::write_into`,
-//!   and their accessors.
+//!   [`BaseEndpoint::parse`], [`BaseEndpoint::from_endpoint`],
+//!   [`BaseEndpoint::join`], `Joined::write_into`, and their accessors.
 //!
 //! **What is NOT shimmed:**
 //! - every `Display` implementation (`core::fmt::Formatter` internals);
@@ -92,12 +92,12 @@ fn authority_sum(auth: Authority<'_>) -> usize {
 
 no_panic_shim! {
   /// Shim over `Uri::parse` and all `Uri`, `Authority`, and `Host` accessors.
-  fn shim_uri_parse(s: &str) -> usize {
+  fn shim_uri_parse(s: &str, scheme_cmp: &str) -> usize {
     match Uri::parse(s) {
       Ok(u) => {
         let mut sum = u.as_str().len();
         sum = sum.wrapping_add(u.scheme().len());
-        sum = sum.wrapping_add(usize::from(u.scheme_is("http")));
+        sum = sum.wrapping_add(usize::from(u.scheme_is(scheme_cmp)));
         if let Some(auth) = u.authority() {
           sum = sum.wrapping_add(authority_sum(auth));
         }
@@ -113,14 +113,14 @@ no_panic_shim! {
 
 no_panic_shim! {
   /// Shim over `UriRef::parse` and all `UriRef`, `Authority`, and `Host` accessors.
-  fn shim_uri_ref_parse(s: &str) -> usize {
+  fn shim_uri_ref_parse(s: &str, scheme_cmp: &str) -> usize {
     match UriRef::parse(s) {
       Ok(ur) => {
         let mut sum = ur.as_str().len();
         sum = sum.wrapping_add(usize::from(ur.is_relative()));
         sum = sum.wrapping_add(usize::from(ur.as_uri().is_some()));
         sum = sum.wrapping_add(ur.scheme().map_or(0, str::len));
-        sum = sum.wrapping_add(usize::from(ur.scheme_is("https")));
+        sum = sum.wrapping_add(usize::from(ur.scheme_is(scheme_cmp)));
         if let Some(auth) = ur.authority() {
           sum = sum.wrapping_add(authority_sum(auth));
         }
@@ -175,10 +175,14 @@ fn uri_parse_is_panic_free() {
     "mailto:user@example.com",
     "http://h:99999999999999999999/",
   ] {
-    assert!(shim_uri_parse(black_box(s)) > 0);
+    assert!(shim_uri_parse(black_box(s), black_box("http")) > 0);
   }
-  assert_eq!(shim_uri_parse(black_box("1bad")), 0);
-  assert_eq!(shim_uri_parse(black_box("http://h/%")), 9);
+  assert!(shim_uri_parse(black_box("https://example.com/"), black_box("https")) > 0);
+  assert_eq!(shim_uri_parse(black_box("1bad"), black_box("http")), 0);
+  assert_eq!(
+    shim_uri_parse(black_box("http://h/%"), black_box("http")),
+    9
+  );
 }
 
 #[test]
@@ -191,10 +195,10 @@ fn uri_ref_parse_is_panic_free() {
     "?q",
     "#f",
   ] {
-    assert!(shim_uri_ref_parse(black_box(s)) > 0);
+    assert!(shim_uri_ref_parse(black_box(s), black_box("https")) > 0);
   }
-  assert_eq!(shim_uri_ref_parse(black_box("")), 1);
-  assert_eq!(shim_uri_ref_parse(black_box("1:a")), 1);
+  assert_eq!(shim_uri_ref_parse(black_box(""), black_box("https")), 1);
+  assert_eq!(shim_uri_ref_parse(black_box("1:a"), black_box("https")), 1);
 }
 
 #[test]
@@ -344,11 +348,16 @@ fn pct_decode_is_panic_free() {
 }
 
 no_panic_shim! {
-  /// Shim over `Endpoint::parse`, `host_for_dial`, both `host_header` modes,
+  /// Shim over `Endpoint::parse`, `Endpoint::from_uri`,
+  /// `BaseEndpoint::from_endpoint`, `host_for_dial`, both `host_header` modes,
   /// and `RequestTarget::write_into`.
   fn shim_endpoint_parse(s: &str, out: &mut [u8]) -> usize {
     match Endpoint::parse(s) {
       Ok(ep) => {
+        let ep = match Endpoint::from_uri(ep.uri()) {
+          Ok(from_uri) => from_uri,
+          Err(err) => return err.at(),
+        };
         let mut sum = ep.as_str().len();
         sum = sum.wrapping_add(ep.uri().scheme().len());
         sum = sum.wrapping_add(usize::from(ep.scheme().default_port()));
@@ -370,7 +379,11 @@ no_panic_shim! {
           Ok(n) => n,
           Err(err) => err.need,
         };
-        sum.wrapping_add(wrote)
+        sum = sum.wrapping_add(wrote);
+        match BaseEndpoint::from_endpoint(ep) {
+          Ok(base) => sum.wrapping_add(base.as_str().len()),
+          Err(err) => sum.wrapping_add(err.at()),
+        }
       }
       Err(err) => err
         .at()

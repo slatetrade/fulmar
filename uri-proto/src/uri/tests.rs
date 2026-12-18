@@ -180,7 +180,65 @@ fn host_kind_disambiguation_and_errors() {
   );
   assert_eq!(
     Authority::parse("a:b/c@d").unwrap_err(),
-    UriError::new(UriErrorKind::Port, 3)
+    UriError::new(UriErrorKind::Port, 2)
+  );
+  assert_eq!(
+    Authority::parse("a:80/c@d").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 4)
+  );
+  assert_eq!(
+    Authority::parse("h:%zz").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 2)
+  );
+  assert_eq!(
+    Authority::parse("u@h:%zz").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 4)
+  );
+  assert_eq!(
+    Uri::parse("http://h:%zz/").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 9)
+  );
+  assert_eq!(
+    Uri::parse("http://[::1]:%zz/").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 13)
+  );
+  assert_eq!(
+    Uri::parse("http://h:%38%zz/").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 9)
+  );
+  assert_eq!(
+    Uri::parse("http://h:%38 /").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 9)
+  );
+  assert_eq!(
+    Uri::parse("http://h:8a /").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 10)
+  );
+  assert_eq!(
+    Uri::parse("http://u:%zz@h/").unwrap_err(),
+    UriError::new(UriErrorKind::Percent, 9)
+  );
+  let user_pct = Uri::parse("http://u:%41@h/").unwrap();
+  assert_eq!(user_pct.authority().unwrap().userinfo(), Some("u:%41"));
+  assert_eq!(
+    Authority::parse(":8a").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 2)
+  );
+  let rel_orders = UriRef::parse("orders/123").unwrap();
+  assert!(rel_orders.is_relative());
+  assert_eq!(rel_orders.path(), "orders/123");
+  let rel_scheme_chars = UriRef::parse("a+b-c.1/x?q#f").unwrap();
+  assert!(rel_scheme_chars.is_relative());
+  assert_eq!(rel_scheme_chars.path(), "a+b-c.1/x");
+  assert_eq!(rel_scheme_chars.query(), Some("q"));
+  assert_eq!(rel_scheme_chars.fragment(), Some("f"));
+  assert_eq!(
+    UriRef::parse("a_b:c").unwrap_err(),
+    UriError::new(UriErrorKind::ColonInFirstSegment, 3)
+  );
+  assert_eq!(
+    UriRef::parse("a%4").unwrap_err(),
+    UriError::new(UriErrorKind::Percent, 1)
   );
   assert_eq!(slice_str("abc", 0, 3), "abc");
 }
