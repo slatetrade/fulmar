@@ -1,0 +1,16 @@
+https://api.example.com/v1/orders
+wss://stream.example.com:9443/ws/trades?pair=BTC-USD
+http://192.0.2.10:8080/healthz
+https://[2001:db8::1]:8443/v2/accounts/summary
+ws://[::1]:9001/chat?room=lobby&mode=compact
+https://gateway.example.net/v1/quote?symbol=ETH%2FUSD&side=buy&size=10.5
+http://service.internal.example:80/api/v1/status
+wss://feed.example.org/market?channel=book&depth=25&interval=100ms
+https://cdn.example.com/assets/v3/bundle-2026.min.js
+http://192.0.2.25/v1/metrics?format=prometheus&limit=500
+wss://[2001:db8:85a3::8a2e:370:7334]/realtime/events
+https://rpc.example.io?method=getSlot&commitment=finalized
+https://orders.example.com:443/v1/batch?client_id=bot%3A01&region=eu-west
+http://192.0.2.1/api
+https://ingest.telemetry.example.com/v2/events/batch?source=edge-node-04&compression=none&format=json&schema=v2
+WSS://Echo.Example.COM/v1/ping

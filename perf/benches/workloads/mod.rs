@@ -20,6 +20,7 @@
 //! | W6 | `ws_recv_*`, `ws_send_*` | WebSocket frames read (unmasked) or written (masked) |
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
 //! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup` | QPACK field sections |
+//! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved` | RFC 3986 endpoint parsing and percent-encoding |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
 //! submodule's header says what its rows hold fixed and what their `n` counts.
@@ -56,6 +57,7 @@ mod formdata;
 mod h1;
 mod qpack;
 mod semantics;
+mod uri;
 mod websocket;
 
 use std::fmt::Write as _;
@@ -86,6 +88,8 @@ pub enum Family {
   WsDeflate,
   /// W8: h3-proto's QPACK.
   Qpack,
+  /// W9: uri-proto's endpoint parser and percent-encoder.
+  Uri,
 }
 
 impl Family {
@@ -100,6 +104,7 @@ impl Family {
       Self::WsFrames => "W6",
       Self::WsDeflate => "W7",
       Self::Qpack => "W8",
+      Self::Uri => "W9",
     }
   }
 }
@@ -374,6 +379,21 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 7,
     hi: 14,
     run: qpack::static_lookup,
+  },
+  // ── W9: uri-proto, n endpoints or query values ──
+  Workload {
+    name: "uri_endpoint_parse",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: uri::endpoint_parse,
+  },
+  Workload {
+    name: "pct_encode_unreserved",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: uri::pct_encode_unreserved,
   },
 ];
 
