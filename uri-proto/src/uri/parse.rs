@@ -121,6 +121,7 @@ pub(crate) fn parse_authority_inner(
   let mut i = start;
   let mut first_colon: Option<usize> = None;
   let mut first_non_digit_after_colon: Option<usize> = None;
+  let mut first_pct_after_colon: Option<usize> = None;
   let mut maybe_ipv4 = true;
 
   while let Some(&b) = bytes.get(i) {
@@ -141,18 +142,33 @@ pub(crate) fn parse_authority_inner(
       }
       i = i.saturating_add(1);
     } else if b == b'%' {
-      let Some(&h1) = bytes.get(i.saturating_add(1)) else {
-        return Err(UriError::new(UriErrorKind::Percent, i));
-      };
-      let Some(&h2) = bytes.get(i.saturating_add(2)) else {
-        return Err(UriError::new(UriErrorKind::Percent, i));
-      };
-      if (class(h1) & HEX) == 0 || (class(h2) & HEX) == 0 {
+      if first_colon.is_some() && !allow_userinfo {
+        return Err(UriError::new(
+          UriErrorKind::Port,
+          first_non_digit_after_colon.unwrap_or(i),
+        ));
+      }
+      let valid_triplet = bytes
+        .get(i.saturating_add(1))
+        .is_some_and(|&h1| (class(h1) & HEX) != 0)
+        && bytes
+          .get(i.saturating_add(2))
+          .is_some_and(|&h2| (class(h2) & HEX) != 0);
+      if !valid_triplet {
+        if first_colon.is_some() && !at_ahead_in_authority(bytes, i) {
+          return Err(UriError::new(
+            UriErrorKind::Port,
+            first_non_digit_after_colon.unwrap_or(i),
+          ));
+        }
         return Err(UriError::new(UriErrorKind::Percent, i));
       }
       if first_colon.is_some() {
         if first_non_digit_after_colon.is_none() {
           first_non_digit_after_colon = Some(i);
+        }
+        if first_pct_after_colon.is_none() {
+          first_pct_after_colon = Some(i);
         }
       } else {
         maybe_ipv4 = false;
@@ -217,7 +233,12 @@ pub(crate) fn parse_authority_inner(
     return Err(UriError::new(UriErrorKind::Userinfo, i));
   }
   if first_colon.is_some() {
-    return Err(UriError::new(UriErrorKind::Port, i));
+    let at = if first_pct_after_colon.is_some() {
+      first_non_digit_after_colon.unwrap_or(i)
+    } else {
+      i
+    };
+    return Err(UriError::new(UriErrorKind::Port, at));
   }
   Err(UriError::new(UriErrorKind::Host, i))
 }
@@ -239,6 +260,7 @@ pub(crate) fn parse_uri_ref(input: &str, require_scheme: bool) -> Result<UriRef<
   let mut flags: u8 = 0;
   let mut scheme_end: usize = 0;
   let mut pos: usize = 0;
+  let mut first_seg_start: usize = 0;
 
   match bytes.first().copied() {
     Some(b0) if (class(b0) & ALPHA) != 0 => {
@@ -249,6 +271,8 @@ pub(crate) fn parse_uri_ref(input: &str, require_scheme: bool) -> Result<UriRef<
         pos = end.saturating_add(1);
       } else if require_scheme {
         return Err(UriError::new(UriErrorKind::Scheme, end));
+      } else {
+        first_seg_start = end;
       }
     }
     _ if require_scheme => return Err(UriError::new(UriErrorKind::Scheme, 0)),
@@ -287,8 +311,15 @@ pub(crate) fn parse_uri_ref(input: &str, require_scheme: bool) -> Result<UriRef<
     && b != b'?'
     && b != b'#'
   {
+    // Every `SCHEME` byte is a `SEG_NC` byte, so `0..first_seg_start` is
+    // already valid `segment-nz-nc` without `:`.
+    let resume = if first_seg_start > path_cursor {
+      first_seg_start
+    } else {
+      path_cursor
+    };
     let seg_end =
-      run(bytes, path_cursor, SEG_NC).map_err(|at| UriError::new(UriErrorKind::Percent, at))?;
+      run(bytes, resume, SEG_NC).map_err(|at| UriError::new(UriErrorKind::Percent, at))?;
     if bytes.get(seg_end) == Some(&b':') {
       return Err(UriError::new(UriErrorKind::ColonInFirstSegment, seg_end));
     }
