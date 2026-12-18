@@ -121,7 +121,6 @@ pub(crate) fn parse_authority_inner(
   let mut i = start;
   let mut first_colon: Option<usize> = None;
   let mut first_non_digit_after_colon: Option<usize> = None;
-  let mut first_pct_after_colon: Option<usize> = None;
   let mut maybe_ipv4 = true;
 
   while let Some(&b) = bytes.get(i) {
@@ -166,9 +165,6 @@ pub(crate) fn parse_authority_inner(
       if first_colon.is_some() {
         if first_non_digit_after_colon.is_none() {
           first_non_digit_after_colon = Some(i);
-        }
-        if first_pct_after_colon.is_none() {
-          first_pct_after_colon = Some(i);
         }
       } else {
         maybe_ipv4 = false;
@@ -233,12 +229,10 @@ pub(crate) fn parse_authority_inner(
     return Err(UriError::new(UriErrorKind::Userinfo, i));
   }
   if first_colon.is_some() {
-    let at = if first_pct_after_colon.is_some() {
-      first_non_digit_after_colon.unwrap_or(i)
-    } else {
-      i
-    };
-    return Err(UriError::new(UriErrorKind::Port, at));
+    return Err(UriError::new(
+      UriErrorKind::Port,
+      first_non_digit_after_colon.unwrap_or(i),
+    ));
   }
   Err(UriError::new(UriErrorKind::Host, i))
 }

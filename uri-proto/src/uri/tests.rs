@@ -180,7 +180,11 @@ fn host_kind_disambiguation_and_errors() {
   );
   assert_eq!(
     Authority::parse("a:b/c@d").unwrap_err(),
-    UriError::new(UriErrorKind::Port, 3)
+    UriError::new(UriErrorKind::Port, 2)
+  );
+  assert_eq!(
+    Authority::parse("a:80/c@d").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 4)
   );
   assert_eq!(
     Authority::parse("h:%zz").unwrap_err(),
@@ -205,6 +209,10 @@ fn host_kind_disambiguation_and_errors() {
   assert_eq!(
     Uri::parse("http://h:%38 /").unwrap_err(),
     UriError::new(UriErrorKind::Port, 9)
+  );
+  assert_eq!(
+    Uri::parse("http://h:8a /").unwrap_err(),
+    UriError::new(UriErrorKind::Port, 10)
   );
   assert_eq!(
     Uri::parse("http://u:%zz@h/").unwrap_err(),
