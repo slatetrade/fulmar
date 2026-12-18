@@ -27,6 +27,7 @@ pub use error::{AcceptError, ConnectError, Error};
 pub use maybe_tls::MaybeTls;
 pub use options::{AcceptOptions, ClientOptions};
 pub use runtime::Duplex;
+pub use uri_proto::{EndpointError, EndpointErrorKind, UriErrorKind};
 use websocket_proto::handshake::h1::ServerHandshake;
 pub use websocket_proto::{
   Negotiated,
@@ -81,13 +82,13 @@ pub async fn connect<N: Net>(
   ),
   ConnectError,
 > {
-  let parsed = url::WsUrl::parse(url)?;
+  let endpoint = url::websocket_endpoint(url)?;
   #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
-  if parsed.tls {
+  if endpoint.is_tls() {
     return Err(ConnectError::UnsupportedScheme);
   }
-  fulmar_trace::debug!(url, "connecting");
-  let tcp = N::TcpStream::connect((parsed.host_for_dial(), parsed.port)).await?;
+  fulmar_trace::debug!(endpoint = ?endpoint, "connecting");
+  let tcp = N::TcpStream::connect((endpoint.host_for_dial(), endpoint.port())).await?;
   // Best effort: a socket that keeps Nagle's algorithm is slower, not broken.
   if let Err(error) = tcp.set_nodelay(options.nodelay) {
     fulmar_trace::warn!(
@@ -96,15 +97,15 @@ pub async fn connect<N: Net>(
       "could not set TCP_NODELAY; the socket keeps the system default"
     );
   }
-  let stream = if parsed.tls {
+  let stream = if endpoint.is_tls() {
     #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
     {
       let connector = match options.tls.clone() {
         Some(connector) => connector,
         None => tls::default_tls_connector()?,
       };
-      let domain = rustls::pki_types::ServerName::try_from(parsed.host_for_dial().to_string())
-        .map_err(|_| ConnectError::InvalidUrl("invalid TLS server name"))?;
+      let domain = rustls::pki_types::ServerName::try_from(endpoint.host_for_dial().to_string())
+        .map_err(|_| ConnectError::InvalidServerName)?;
       MaybeTls::Tls(Box::new(connector.connect(domain, tcp).await?))
     }
     #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
@@ -112,7 +113,14 @@ pub async fn connect<N: Net>(
   } else {
     MaybeTls::Plain(tcp)
   };
-  client::<N::Runtime, _>(stream, parsed.authority, parsed.path_and_query, options).await
+  let target = endpoint.request_target().to_cow();
+  client::<N::Runtime, _>(
+    stream,
+    endpoint.host_header(uri_proto::DefaultPort::Keep),
+    &target,
+    options,
+  )
+  .await
 }
 
 /// Completes the client handshake over a caller-provided stream (custom

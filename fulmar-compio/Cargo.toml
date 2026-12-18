@@ -37,6 +37,7 @@ tracing = ["fulmar-trace/tracing"]
 
 [dependencies]
 websocket-proto = { workspace = true, features = ["std"] }
+uri-proto = { workspace = true, features = ["std"] }
 fulmar-trace.workspace = true
 compio = { workspace = true, features = ["time"] }
 compio-net.workspace = true

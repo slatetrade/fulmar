@@ -66,13 +66,13 @@ pub async fn connect(
   url: &str,
   options: ClientOptions,
 ) -> Result<(ClientWebSocket, ConnectResponse), ConnectError> {
-  let parsed = url::WsUrl::parse(url)?;
+  let endpoint = url::websocket_endpoint(url)?;
   #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
-  if parsed.tls {
+  if endpoint.is_tls() {
     return Err(ConnectError::UnsupportedScheme);
   }
-  fulmar_trace::debug!(url, "connecting");
-  let tcp = compio_net::TcpStream::connect((parsed.host_for_dial(), parsed.port)).await?;
+  fulmar_trace::debug!(endpoint = ?endpoint, "connecting");
+  let tcp = compio_net::TcpStream::connect((endpoint.host_for_dial(), endpoint.port())).await?;
   // Best effort: a socket that keeps Nagle's algorithm is slower, not broken.
   if let Err(error) = tcp.set_nodelay(options.nodelay) {
     fulmar_trace::warn!(
@@ -81,7 +81,7 @@ pub async fn connect(
       "could not set TCP_NODELAY; the socket keeps the system default"
     );
   }
-  let stream = if parsed.tls {
+  let stream = if endpoint.is_tls() {
     #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
     {
       let connector = match options.tls.clone() {
@@ -89,7 +89,7 @@ pub async fn connect(
         None => tls::default_tls_connector()?,
       };
       MaybeTls::Tls(Box::new(
-        connector.connect(parsed.host_for_dial(), tcp).await?,
+        connector.connect(endpoint.host_for_dial(), tcp).await?,
       ))
     }
     #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
@@ -97,7 +97,14 @@ pub async fn connect(
   } else {
     MaybeTls::plain(tcp)
   };
-  client(stream, parsed.authority, parsed.path_and_query, options).await
+  let target = endpoint.request_target().to_cow();
+  client(
+    stream,
+    endpoint.host_header(uri_proto::DefaultPort::Keep),
+    &target,
+    options,
+  )
+  .await
 }
 
 /// Completes the client handshake over a caller-provided transport (custom
@@ -327,6 +334,7 @@ static COUNTING_ALLOCATOR: counting_alloc::Counting = counting_alloc::Counting;
 
 pub use error::{AcceptError, ConnectError, Error};
 pub use options::{AcceptOptions, ClientOptions};
+pub use uri_proto::{EndpointError, EndpointErrorKind, UriErrorKind};
 
 /// Owned snapshot of an accepted upgrade request.
 ///

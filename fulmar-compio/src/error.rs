@@ -17,9 +17,9 @@ pub enum ConnectError {
   #[error("unsupported url scheme (expected ws:// or wss://)")]
   UnsupportedScheme,
 
-  /// The URL failed structural splitting.
+  /// The URL failed RFC 3986 or WebSocket endpoint validation.
   #[error("invalid url: {0}")]
-  InvalidUrl(&'static str),
+  InvalidUrl(#[source] uri_proto::EndpointError),
 
   /// Transport-level failure (TCP connect, read, write, TLS). TLS covers the
   /// handshake and, for a connection without a caller-built connector, a
