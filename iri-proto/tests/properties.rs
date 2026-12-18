@@ -533,7 +533,7 @@ proptest! {
 ))]
 proptest! {
   #[test]
-  fn iri_cower_agrees_with_std_helpers(raw in iri_strategy()) {
+  fn iri_cower_agrees_with_std_helpers(raw in arb_valid_iri()) {
     let iri = Iri::parse(&raw).expect("generated IRI is valid");
 
     let uri_cow: cower::Cow<'_, str> = iri.to_uri_cower();

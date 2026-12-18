@@ -3,7 +3,7 @@
 //!
 //! - `iri_parse` parses `n` mixed ASCII and multi-byte UTF-8 IRIs from
 //!   `perf/fixtures/iri/iris.txt` via [`Iri::parse`], reading scheme, host, and path
-//!   lengths; `hi` (`n = 32`) cycles the 16 fixtures twice.
+//!   lengths; `hi` (32) cycles the 16 fixtures twice.
 //! - `iri_to_uri` maps `n` pre-parsed IRIs from `perf/fixtures/iri/iris.txt` to
 //!   validated RFC 3986 URIs inside a caller-owned scratch buffer via [`Iri::to_uri_into`].
 //! - `iri_from_uri` converts `n` pre-parsed RFC 3986 URIs from
