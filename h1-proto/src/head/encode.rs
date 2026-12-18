@@ -567,7 +567,7 @@ pub(crate) fn encode_status_head<H: Headers + ?Sized>(
 /// target obeys its form's grammar, and the form it obeys is the one the sender
 /// meant — using the reading every recipient of the message will make of those
 /// same bytes rather than a second copy of the grammar to keep in step.
-fn check_target<'a>(target: &Target<'a>) -> Result<&'a str, H1Error> {
+pub(crate) fn check_target<'a>(target: &Target<'a>) -> Result<&'a str, H1Error> {
   let text = match *target {
     Target::Origin { path_and_query } => path_and_query,
     Target::Absolute { uri } => uri,
