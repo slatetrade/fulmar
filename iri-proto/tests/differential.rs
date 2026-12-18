@@ -88,11 +88,12 @@ fn rfc3987_ucschar_and_iprivate_boundary_smoke() {
   }
 }
 
-/// Exhaustive sweep across all 1,114,112 Unicode scalar values (`'\0'..=char::MAX`)
-/// verifying `validate::*` and `Iri::parse` across `ipath`, `iquery`, `ifragment`,
-/// `ireg-name`, and `iuserinfo` against the literal RFC 3987 §2.2 tables.
+/// Exhaustive sweep across all 1,112,064 Unicode scalar values (`'\0'..=char::MAX`,
+/// i.e. `0x11_0000` code points minus 2,048 UTF-16 surrogates) verifying `validate::*`
+/// and `Iri::parse` across `ipath`, `iquery`, `ifragment`, `ireg-name`, and `iuserinfo`
+/// against the literal RFC 3987 §2.2 tables.
 #[test]
-#[ignore = "exhaustive 1,114,112-scalar sweep; run via CI iri-corpus"]
+#[ignore = "exhaustive 1,112,064-scalar sweep; run via CI iri-corpus"]
 fn exhaustive_unicode_scalar_classification() {
   let mut single = String::with_capacity(4);
   let mut path_iri = String::from("http://h/");
@@ -289,5 +290,6 @@ fn exhaustive_unicode_scalar_classification() {
       }
     }
   }
-  assert_eq!(count, 1_114_112);
+  // Total Unicode scalar values: 0x11_0000 code points minus 0x800 UTF-16 surrogates.
+  assert_eq!(count, 0x11_0000 - 0x800);
 }
