@@ -13,7 +13,6 @@ pub struct IriError {
 }
 
 impl IriError {
-  #[allow(dead_code, reason = "constructed by PR 2 parser")]
   pub(crate) const fn new(kind: IriErrorKind, at: usize) -> Self {
     Self { kind, at }
   }

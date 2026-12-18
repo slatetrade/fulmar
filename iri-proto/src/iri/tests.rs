@@ -1,0 +1,505 @@
+use super::*;
+use crate::debug_probe::{Rendered, assert_withholds_all};
+
+#[test]
+fn representation_fits_nine_words_and_twelve_word_cap() {
+  assert_eq!(
+    core::mem::size_of::<IriRef<'static>>(),
+    9 * core::mem::size_of::<usize>()
+  );
+  assert_eq!(
+    core::mem::size_of::<Iri<'static>>(),
+    9 * core::mem::size_of::<usize>()
+  );
+  assert!(core::mem::size_of::<IriRef<'static>>() <= 12 * core::mem::size_of::<usize>());
+  assert!(core::mem::size_of::<Iri<'static>>() <= 12 * core::mem::size_of::<usize>());
+}
+
+#[test]
+fn table_a_parser_and_ucschar_iprivate_boundary_vectors() {
+  let iri = Iri::parse("http://résumé.example.org/").unwrap();
+  assert_eq!(iri.scheme(), "http");
+  assert_eq!(
+    iri.authority().unwrap().host(),
+    IriHost::RegName("résumé.example.org")
+  );
+  assert_eq!(iri.path(), "/");
+  assert!(!iri.is_ascii());
+
+  let iri = Iri::parse("http://www.example.org/Dürst").unwrap();
+  assert_eq!(iri.path(), "/Dürst");
+  assert!(iri.authority().unwrap().is_ascii());
+  assert!(!iri.is_ascii());
+
+  let iri = Iri::parse("http://example.com/\u{10300}\u{10301}\u{10302}").unwrap();
+  assert_eq!(iri.path(), "/\u{10300}\u{10301}\u{10302}");
+
+  let iri = Iri::parse("http://東京.jp/パス?クエリ=\u{E000}#フラグ").unwrap();
+  assert_eq!(iri.authority().unwrap().host(), IriHost::RegName("東京.jp"));
+  assert_eq!(iri.path(), "/パス");
+  assert_eq!(iri.query(), Some("クエリ=\u{E000}"));
+  assert_eq!(iri.fragment(), Some("フラグ"));
+
+  let iri = Iri::parse("http://[::1]/é").unwrap();
+  assert_eq!(iri.authority().unwrap().host(), IriHost::Ipv6("::1"));
+  assert_eq!(iri.authority().unwrap().host_str(), "[::1]");
+  assert_eq!(iri.path(), "/é");
+
+  let iri = Iri::parse("http://[v1.a]/é").unwrap();
+  assert_eq!(iri.authority().unwrap().host(), IriHost::IpvFuture("v1.a"));
+  assert_eq!(iri.authority().unwrap().host_str(), "[v1.a]");
+  assert_eq!(iri.path(), "/é");
+
+  assert_eq!(
+    Iri::parse("http://[v1.é]/").unwrap_err(),
+    IriError::new(IriErrorKind::IpLiteral, 7)
+  );
+  assert_eq!(
+    Iri::parse("http://é:80é/").unwrap_err(),
+    IriError::new(IriErrorKind::Port, 12)
+  );
+
+  // ucschar / iprivate boundary vectors from Table A
+  assert_eq!(
+    Iri::parse("http://h/\u{009F}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert!(Iri::parse("http://h/\u{00A0}").is_ok());
+  assert!(Iri::parse("http://h/\u{D7FF}").is_ok());
+  assert_eq!(
+    Iri::parse("http://h/\u{E000}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert!(Iri::parse("http://h/?\u{E000}").is_ok());
+  assert_eq!(
+    Iri::parse("http://h/#\u{E000}").unwrap_err(),
+    IriError::new(IriErrorKind::Fragment, 10)
+  );
+  assert_eq!(
+    Iri::parse("http://h/\u{F8FF}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert!(Iri::parse("http://h/?\u{F8FF}").is_ok());
+  assert!(Iri::parse("http://h/\u{F900}").is_ok());
+  assert!(Iri::parse("http://h/\u{FDCF}").is_ok());
+  assert_eq!(
+    Iri::parse("http://h/\u{FDD0}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert_eq!(
+    Iri::parse("http://h/\u{FDEF}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert!(Iri::parse("http://h/\u{FDF0}").is_ok());
+  assert!(Iri::parse("http://h/\u{FFEF}").is_ok());
+  assert_eq!(
+    Iri::parse("http://h/\u{FFF0}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert_eq!(
+    Iri::parse("http://h/\u{FFFD}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert!(Iri::parse("http://h/\u{10000}").is_ok());
+  assert!(Iri::parse("http://h/\u{1FFFD}").is_ok());
+  assert_eq!(
+    Iri::parse("http://h/\u{1FFFE}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert_eq!(
+    Iri::parse("http://h/\u{DFFFE}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert!(Iri::parse("http://h/\u{DFFFD}").is_ok());
+  assert_eq!(
+    Iri::parse("http://h/\u{E0000}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert_eq!(
+    Iri::parse("http://h/\u{E0FFF}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert!(Iri::parse("http://h/\u{E1000}").is_ok());
+  assert!(Iri::parse("http://h/\u{EFFFD}").is_ok());
+  assert_eq!(
+    Iri::parse("http://h/\u{EFFFE}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert_eq!(
+    Iri::parse("http://h/\u{F0000}").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 9)
+  );
+  assert!(Iri::parse("http://h/?\u{F0000}").is_ok());
+  assert!(Iri::parse("http://h/?\u{FFFFD}").is_ok());
+  assert_eq!(
+    Iri::parse("http://h/?\u{FFFFE}").unwrap_err(),
+    IriError::new(IriErrorKind::Query, 10)
+  );
+  assert!(Iri::parse("http://h/?\u{100000}").is_ok());
+  assert!(Iri::parse("http://h/?\u{10FFFD}").is_ok());
+  assert_eq!(
+    Iri::parse("http://h/?\u{10FFFE}").unwrap_err(),
+    IriError::new(IriErrorKind::Query, 10)
+  );
+
+  assert_eq!(
+    Iri::parse("é:foo").unwrap_err(),
+    IriError::new(IriErrorKind::Scheme, 0)
+  );
+  assert_eq!(
+    IriRef::parse("é:foo").unwrap_err(),
+    IriError::new(IriErrorKind::ColonInFirstSegment, 2)
+  );
+  assert_eq!(
+    IriRef::parse("aé:foo").unwrap_err(),
+    IriError::new(IriErrorKind::ColonInFirstSegment, 3)
+  );
+
+  let rel = IriRef::parse("./é:foo").unwrap();
+  assert!(rel.is_relative());
+  assert_eq!(rel.scheme(), None);
+  assert_eq!(rel.path(), "./é:foo");
+
+  let net = IriRef::parse("//é/ü").unwrap();
+  assert!(net.is_relative());
+  assert_eq!(net.authority().unwrap().host(), IriHost::RegName("é"));
+  assert_eq!(net.path(), "/ü");
+
+  assert_eq!(
+    Iri::parse("http://a é@h/").unwrap_err(),
+    IriError::new(IriErrorKind::Userinfo, 8)
+  );
+  assert_eq!(
+    Iri::parse("http://\u{E000}@h/").unwrap_err(),
+    IriError::new(IriErrorKind::Userinfo, 7)
+  );
+  assert_eq!(
+    Iri::parse("http://h/é%2").unwrap_err(),
+    IriError::new(IriErrorKind::Percent, 11)
+  );
+}
+
+#[test]
+fn scheme_and_relative_disambiguation_precedence() {
+  assert_eq!(
+    Iri::parse("").unwrap_err(),
+    IriError::new(IriErrorKind::MissingScheme, 0)
+  );
+  assert_eq!(
+    Iri::parse("/path").unwrap_err(),
+    IriError::new(IriErrorKind::MissingScheme, 0)
+  );
+  assert_eq!(
+    Iri::parse("//host/path").unwrap_err(),
+    IriError::new(IriErrorKind::MissingScheme, 0)
+  );
+  assert_eq!(
+    Iri::parse("foo").unwrap_err(),
+    IriError::new(IriErrorKind::MissingScheme, 0)
+  );
+  assert_eq!(
+    Iri::parse(":foo").unwrap_err(),
+    IriError::new(IriErrorKind::MissingScheme, 0)
+  );
+  assert_eq!(
+    Iri::parse("1abc:foo").unwrap_err(),
+    IriError::new(IriErrorKind::Scheme, 0)
+  );
+  assert_eq!(
+    Iri::parse("aé:foo").unwrap_err(),
+    IriError::new(IriErrorKind::Scheme, 1)
+  );
+  assert_eq!(
+    Iri::parse("a_b:foo").unwrap_err(),
+    IriError::new(IriErrorKind::Scheme, 1)
+  );
+  assert_eq!(
+    Iri::parse("a/b:c").unwrap_err(),
+    IriError::new(IriErrorKind::MissingScheme, 0)
+  );
+
+  // Invalid byte before `:` in relative ref reports Path, not ColonInFirstSegment.
+  assert_eq!(
+    IriRef::parse("a b:c").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 1)
+  );
+  assert_eq!(
+    IriRef::parse(":foo").unwrap_err(),
+    IriError::new(IriErrorKind::ColonInFirstSegment, 0)
+  );
+  assert_eq!(
+    IriRef::parse("\u{E000}:foo").unwrap_err(),
+    IriError::new(IriErrorKind::Path, 0)
+  );
+}
+
+#[test]
+fn debug_redaction_withholds_all_nine_spec_markers() {
+  let full =
+    "https://s3cr3t-üs3r:p4ss-ö@priv-höst.internal:8443/s3ns1t1ve/päth?t0k3n=αβγ\u{E000}#fr4g-秘密";
+  let markers = [
+    "s3cr3t",
+    "üs3r",
+    "p4ss",
+    "priv-höst",
+    "8443",
+    "s3ns1t1ve",
+    "t0k3n",
+    "αβγ",
+    "秘密",
+  ];
+  let iri = Iri::parse(full).expect("marker IRI parses");
+  let iri_ref = IriRef::parse(full).expect("marker IRI-reference parses");
+  assert_withholds_all(&iri, full.as_bytes(), &markers);
+  assert_withholds_all(&iri_ref, full.as_bytes(), &markers);
+
+  let auth = iri.authority().expect("authority present");
+  assert_withholds_all(
+    &auth,
+    auth.as_str().as_bytes(),
+    &["s3cr3t", "üs3r", "p4ss", "priv-höst", "8443"],
+  );
+  let host = auth.host();
+  assert_withholds_all(&host, host.as_str().as_bytes(), &["priv-höst"]);
+
+  let v4 = "http://203.0.113.77/";
+  let host_v4 = Iri::parse(v4).unwrap().authority().unwrap().host();
+  assert_withholds_all(&host_v4, v4.as_bytes(), &["203.0.113.77"]);
+
+  let v6 = "http://[2001:db8::c0de:face]/";
+  let host_v6 = Iri::parse(v6).unwrap().authority().unwrap().host();
+  assert_withholds_all(&host_v6, v6.as_bytes(), &["c0de:face"]);
+
+  let vfut = "http://[v7.MARKFUT]/";
+  let host_vfut = Iri::parse(vfut).unwrap().authority().unwrap().host();
+  assert_withholds_all(&host_vfut, vfut.as_bytes(), &["MARKFUT"]);
+}
+
+#[test]
+fn host_debug_and_display_contract() {
+  let u = Iri::parse("http://[::1]/").unwrap();
+  let host = u.authority().unwrap().host();
+  assert_eq!(
+    Rendered::debug(&host).as_str(),
+    "IriHost { variant: \"Ipv6\", len: 3, is_ascii: true, .. }"
+  );
+  assert_eq!(Rendered::new(format_args!("{host}")).as_str(), "[::1]");
+
+  let vfut = Iri::parse("http://[v1.a]/")
+    .unwrap()
+    .authority()
+    .unwrap()
+    .host();
+  assert_eq!(Rendered::new(format_args!("{vfut}")).as_str(), "[v1.a]");
+
+  let reg = Iri::parse("http://東京.jp/")
+    .unwrap()
+    .authority()
+    .unwrap()
+    .host();
+  assert_eq!(Rendered::new(format_args!("{reg}")).as_str(), "東京.jp");
+  assert!(!reg.is_ascii());
+
+  let v4 = Iri::parse("http://192.0.2.1/")
+    .unwrap()
+    .authority()
+    .unwrap()
+    .host();
+  assert_eq!(Rendered::new(format_args!("{v4}")).as_str(), "192.0.2.1");
+  assert!(v4.is_ascii());
+}
+
+#[test]
+fn from_uri_proto_zero_reparse_conversions() {
+  for s in [
+    "http://user:pw@example.com:8080/a/b?q=1#f",
+    "https://192.0.2.1:443/",
+    "http://[2001:db8::1]:80/p",
+    "http://[v1.fe80:a]/",
+    "file:///etc/hosts",
+    "mailto:user@example.com",
+    "urn:example:animal:ferret:nose?q#f",
+    "http://example.com:?#",
+  ] {
+    let uri = uri_proto::Uri::parse(s).unwrap();
+    let iri_from_uri = Iri::from(uri);
+    let iri_parsed = Iri::parse(s).unwrap();
+    assert_eq!(iri_from_uri, iri_parsed);
+    assert!(iri_from_uri.is_ascii());
+    assert_eq!(iri_from_uri.scheme(), iri_parsed.scheme());
+    assert_eq!(iri_from_uri.authority(), iri_parsed.authority());
+    assert_eq!(
+      iri_from_uri.authority().map(|a| a.userinfo()),
+      iri_parsed.authority().map(|a| a.userinfo())
+    );
+    assert_eq!(
+      iri_from_uri.authority().map(|a| a.host()),
+      iri_parsed.authority().map(|a| a.host())
+    );
+    assert_eq!(
+      iri_from_uri.authority().map(|a| a.host_str()),
+      iri_parsed.authority().map(|a| a.host_str())
+    );
+    assert_eq!(
+      iri_from_uri.authority().map(|a| a.port_str()),
+      iri_parsed.authority().map(|a| a.port_str())
+    );
+    assert_eq!(iri_from_uri.path(), iri_parsed.path());
+    assert_eq!(iri_from_uri.query(), iri_parsed.query());
+    assert_eq!(iri_from_uri.fragment(), iri_parsed.fragment());
+  }
+
+  for s in [
+    "",
+    "/",
+    "//u@host:80/p?q#f",
+    "//[::1]/p",
+    "/a/b?q#f",
+    "./rel:seg",
+    "?q",
+    "#f",
+    "http://example.com/",
+  ] {
+    let uref = uri_proto::UriRef::parse(s).unwrap();
+    let iref_from = IriRef::from(uref);
+    let iref_parsed = IriRef::parse(s).unwrap();
+    assert_eq!(iref_from, iref_parsed);
+    assert!(iref_from.is_ascii());
+    assert_eq!(iref_from.is_relative(), iref_parsed.is_relative());
+    assert_eq!(iref_from.scheme(), iref_parsed.scheme());
+    assert_eq!(iref_from.authority(), iref_parsed.authority());
+    assert_eq!(
+      iref_from.authority().map(|a| a.host()),
+      iref_parsed.authority().map(|a| a.host())
+    );
+    assert_eq!(iref_from.path(), iref_parsed.path());
+    assert_eq!(iref_from.query(), iref_parsed.query());
+    assert_eq!(iref_from.fragment(), iref_parsed.fragment());
+  }
+
+  for s in [
+    "u:p@example.com:443",
+    "192.0.2.1:80",
+    "[::1]:8080",
+    "[v1.a]:",
+    "",
+  ] {
+    let auth = uri_proto::Authority::parse(s).unwrap();
+    let iauth_from = IriAuthority::from(auth);
+    let iauth_parsed = IriAuthority::parse(s).unwrap();
+    assert_eq!(iauth_from, iauth_parsed);
+    assert!(iauth_from.is_ascii());
+    assert_eq!(iauth_from.userinfo(), iauth_parsed.userinfo());
+    assert_eq!(iauth_from.host(), iauth_parsed.host());
+    assert_eq!(iauth_from.host_str(), iauth_parsed.host_str());
+    assert_eq!(iauth_from.port_str(), iauth_parsed.port_str());
+    assert_eq!(IriHost::from(auth.host()), iauth_parsed.host());
+  }
+}
+
+#[test]
+fn has_bidi_format_chars_detects_all_twelve_controls() {
+  let ascii = Iri::parse("http://example.com/%E2%80%AE").unwrap();
+  assert!(ascii.is_ascii());
+  assert!(!ascii.has_bidi_format_chars());
+
+  let clean_utf8 = Iri::parse("http://東京.jp/résumé").unwrap();
+  assert!(!clean_utf8.is_ascii());
+  assert!(!clean_utf8.has_bidi_format_chars());
+  assert!(!clean_utf8.authority().unwrap().has_bidi_format_chars());
+
+  let bidi_inputs = [
+    "http://example.com/\u{061C}",
+    "http://example.com/\u{200E}",
+    "http://example.com/\u{200F}",
+    "http://example.com/\u{202A}",
+    "http://example.com/\u{202B}",
+    "http://example.com/\u{202C}",
+    "http://example.com/\u{202D}",
+    "http://example.com/\u{202E}",
+    "http://example.com/\u{2066}",
+    "http://example.com/\u{2067}",
+    "http://example.com/\u{2068}",
+    "http://example.com/\u{2069}",
+  ];
+  for s in bidi_inputs {
+    let iri = Iri::parse(s).unwrap();
+    assert!(iri.has_bidi_format_chars(), "missed bidi in {s:?}");
+    assert!(iri.as_ref_iri().has_bidi_format_chars());
+  }
+
+  let bidi_auth = IriAuthority::parse("a\u{202E}b.example").unwrap();
+  assert!(bidi_auth.has_bidi_format_chars());
+}
+
+#[test]
+fn try_from_display_eq_and_port_edge_cases() {
+  let iri = Iri::parse("HTTPS://ü@bücher.de:0080/a?q#f").unwrap();
+  assert!(iri.scheme_is("https"));
+  assert_eq!(
+    Rendered::new(format_args!("{iri}")).as_str(),
+    "HTTPS://ü@bücher.de:0080/a?q#f"
+  );
+  let iref: IriRef<'_> = iri.into();
+  assert_eq!(iref, iri.as_ref_iri());
+  assert_eq!(Iri::try_from(iref), Ok(iri));
+
+  let rel = IriRef::parse("/rel/é").unwrap();
+  assert!(rel.is_relative());
+  assert!(rel.as_iri().is_none());
+  assert!(!rel.scheme_is("http"));
+  assert_eq!(
+    Iri::try_from(rel),
+    Err(IriError::new(IriErrorKind::MissingScheme, 0))
+  );
+
+  assert_eq!(IriAuthority::parse("h").unwrap().port(), Ok(None));
+  assert_eq!(IriAuthority::parse("h:").unwrap().port(), Ok(None));
+  assert_eq!(IriAuthority::parse("h:0").unwrap().port(), Ok(Some(0)));
+  assert_eq!(
+    IriAuthority::parse("h:0065535").unwrap().port(),
+    Ok(Some(65535))
+  );
+  assert_eq!(
+    IriAuthority::parse("h:65536").unwrap().port(),
+    Err(PortTooLarge)
+  );
+  assert_eq!(
+    IriAuthority::parse("h:99999999999999999999")
+      .unwrap()
+      .port(),
+    Err(PortTooLarge)
+  );
+
+  // IPv6 scoped zone ID is rejected per RFC 3987 §2.2.
+  assert_eq!(
+    Iri::parse("http://[fe80::1%25eth0]/").unwrap_err(),
+    IriError::new(IriErrorKind::IpLiteral, 7)
+  );
+
+  // Leading-zero IPv4 octet falls back to RegName per RFC 3986 §3.2.2.
+  assert_eq!(
+    Iri::parse("http://01.2.3.4/")
+      .unwrap()
+      .authority()
+      .unwrap()
+      .host(),
+    IriHost::RegName("01.2.3.4")
+  );
+  assert_eq!(
+    Iri::parse("http://1.2.3.4/")
+      .unwrap()
+      .authority()
+      .unwrap()
+      .host(),
+    IriHost::Ipv4("1.2.3.4")
+  );
+  assert_eq!(
+    Iri::parse("http://256.1.1.1/")
+      .unwrap()
+      .authority()
+      .unwrap()
+      .host(),
+    IriHost::RegName("256.1.1.1")
+  );
+}

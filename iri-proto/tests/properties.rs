@@ -1,0 +1,299 @@
+//! Property-based tests for RFC 3987 IRI parsing, validation, and zero-reparse
+//! `From<uri_proto::*>` conversions.
+
+use iri_proto::{Iri, IriAuthority, IriHost, IriRef, PortTooLarge, uri, validate};
+use proptest::prelude::*;
+
+fn is_borrowed_from(whole: &str, part: &str) -> bool {
+  let base = whole.as_ptr().addr();
+  let end = base + whole.len();
+  let p = part.as_ptr().addr();
+  p >= base && p + part.len() <= end
+}
+
+fn recompose_authority(auth: IriAuthority<'_>) -> String {
+  let mut out = String::new();
+  if let Some(u) = auth.userinfo() {
+    out.push_str(u);
+    out.push('@');
+  }
+  out.push_str(auth.host_str());
+  if let Some(p) = auth.port_str() {
+    out.push(':');
+    out.push_str(p);
+  }
+  out
+}
+
+fn recompose_iri_ref(ir: IriRef<'_>) -> String {
+  let mut out = String::new();
+  if let Some(s) = ir.scheme() {
+    out.push_str(s);
+    out.push(':');
+  }
+  if let Some(a) = ir.authority() {
+    out.push_str("//");
+    out.push_str(&recompose_authority(a));
+  }
+  out.push_str(ir.path());
+  if let Some(q) = ir.query() {
+    out.push('?');
+    out.push_str(q);
+  }
+  if let Some(f) = ir.fragment() {
+    out.push('#');
+    out.push_str(f);
+  }
+  out
+}
+
+fn check_authority_invariants(input: &str, auth: IriAuthority<'_>) {
+  assert_eq!(auth.as_str(), input);
+  assert_eq!(auth.to_string(), input);
+  assert_eq!(auth.is_ascii(), input.is_ascii());
+  assert!(is_borrowed_from(input, auth.as_str()));
+  if let Some(u) = auth.userinfo() {
+    assert!(is_borrowed_from(input, u));
+    assert_eq!(validate::iuserinfo(u), Ok(()));
+  }
+  assert!(is_borrowed_from(input, auth.host_str()));
+  assert!(is_borrowed_from(input, auth.host().as_str()));
+  assert_eq!(recompose_authority(auth), input);
+  match auth.host() {
+    IriHost::RegName(h) => {
+      assert_eq!(auth.host_str(), h);
+      assert_eq!(auth.host().to_string(), h);
+      assert_eq!(validate::ireg_name(h), Ok(()));
+    }
+    IriHost::Ipv4(h) => {
+      assert_eq!(auth.host_str(), h);
+      assert_eq!(auth.host().to_string(), h);
+      assert!(auth.host().is_ascii());
+    }
+    IriHost::Ipv6(h) | IriHost::IpvFuture(h) => {
+      assert_eq!(auth.host_str(), format!("[{h}]"));
+      assert_eq!(auth.host().to_string(), format!("[{h}]"));
+      assert!(auth.host().is_ascii());
+    }
+  }
+  match auth.port_str() {
+    None | Some("") => assert_eq!(auth.port(), Ok(None)),
+    Some(digits) => {
+      assert!(digits.bytes().all(|b| b.is_ascii_digit()));
+      match digits.parse::<u16>() {
+        Ok(n) => assert_eq!(auth.port(), Ok(Some(n))),
+        Err(_) => assert_eq!(auth.port(), Err(PortTooLarge)),
+      }
+    }
+  }
+}
+
+fn check_iri_ref_invariants(input: &str, ir: IriRef<'_>) {
+  assert_eq!(ir.as_str(), input);
+  assert_eq!(ir.to_string(), input);
+  assert_eq!(ir.is_ascii(), input.is_ascii());
+  assert_eq!(recompose_iri_ref(ir), input);
+  assert!(is_borrowed_from(input, ir.as_str()));
+  assert!(is_borrowed_from(input, ir.path()));
+  assert_eq!(validate::ipath(ir.path()), Ok(()));
+  if let Some(s) = ir.scheme() {
+    assert!(!ir.is_relative());
+    assert!(ir.as_iri().is_some());
+    assert!(Iri::try_from(ir).is_ok());
+    assert!(is_borrowed_from(input, s));
+    assert!(s.is_ascii());
+  } else {
+    assert!(ir.is_relative());
+    assert!(ir.as_iri().is_none());
+    assert!(Iri::try_from(ir).is_err());
+    assert_eq!(validate::irelative_ref(input), Ok(()));
+  }
+  if let Some(a) = ir.authority() {
+    assert!(is_borrowed_from(input, a.as_str()));
+    check_authority_invariants(a.as_str(), a);
+  }
+  if let Some(q) = ir.query() {
+    assert!(is_borrowed_from(input, q));
+    assert_eq!(validate::iquery(q), Ok(()));
+  }
+  if let Some(f) = ir.fragment() {
+    assert!(is_borrowed_from(input, f));
+    assert_eq!(validate::ifragment(f), Ok(()));
+  } else if !ir.is_relative() {
+    assert_eq!(validate::absolute_iri(input), Ok(()));
+  }
+}
+
+fn arb_scheme() -> impl Strategy<Value = String> {
+  prop_oneof![
+    Just("http".to_string()),
+    Just("https".to_string()),
+    Just("urn".to_string()),
+    Just("s+1-2.3".to_string()),
+  ]
+}
+
+fn arb_ucs_atom() -> impl Strategy<Value = &'static str> {
+  prop_oneof![
+    Just("a"),
+    Just("Z"),
+    Just("0"),
+    Just("-"),
+    Just("_"),
+    Just("~"),
+    Just("!"),
+    Just("é"),
+    Just("ü"),
+    Just("東京"),
+    Just("αβ"),
+    Just("\u{10300}"),
+    Just("\u{202E}"),
+    Just("%20"),
+    Just("%C3%A9"),
+  ]
+}
+
+fn arb_host() -> impl Strategy<Value = String> {
+  prop_oneof![
+    Just("example.com".to_string()),
+    Just("résumé.example.org".to_string()),
+    Just("東京.jp".to_string()),
+    Just("192.0.2.1".to_string()),
+    Just("[::1]".to_string()),
+    Just("[2001:db8::1]".to_string()),
+    Just("[v1.a:b]".to_string()),
+    Just("".to_string()),
+  ]
+}
+
+fn arb_valid_iri() -> impl Strategy<Value = String> {
+  (
+    arb_scheme(),
+    proptest::option::of(proptest::collection::vec(arb_ucs_atom(), 0..3)),
+    proptest::option::of(arb_host()),
+    proptest::option::of(prop_oneof![
+      Just("".to_string()),
+      Just("80".to_string()),
+      Just("65535".to_string()),
+      Just("99999".to_string()),
+    ]),
+    proptest::collection::vec(arb_ucs_atom(), 0..4),
+    proptest::option::of(proptest::collection::vec(
+      prop_oneof![
+        arb_ucs_atom(),
+        Just("\u{E000}"),
+        Just("\u{10FFFD}"),
+        Just("?")
+      ],
+      0..4,
+    )),
+    proptest::option::of(proptest::collection::vec(
+      prop_oneof![arb_ucs_atom(), Just("?"), Just("/")],
+      0..3,
+    )),
+  )
+    .prop_map(|(scheme, user, host, port, segs, query, frag)| {
+      let mut s = format!("{scheme}:");
+      if let Some(h) = host {
+        s.push_str("//");
+        if let Some(u) = user {
+          for piece in u {
+            s.push_str(piece);
+          }
+          s.push('@');
+        }
+        s.push_str(&h);
+        if let Some(p) = port {
+          s.push(':');
+          s.push_str(&p);
+        }
+        for seg in segs {
+          s.push('/');
+          s.push_str(seg);
+        }
+      } else {
+        for (idx, seg) in segs.iter().enumerate() {
+          if idx > 0 {
+            s.push('/');
+          }
+          s.push_str(seg);
+        }
+      }
+      if let Some(q) = query {
+        s.push('?');
+        for piece in q {
+          s.push_str(piece);
+        }
+      }
+      if let Some(f) = frag {
+        s.push('#');
+        for piece in f {
+          s.push_str(piece);
+        }
+      }
+      s
+    })
+}
+
+proptest! {
+  #[test]
+  fn arbitrary_utf8_never_panics_and_validators_agree(s in "\\PC{0,64}") {
+    let iri_res = Iri::parse(&s);
+    assert_eq!(iri_res.is_ok(), validate::iri(&s).is_ok());
+    if let Ok(iri) = iri_res {
+      check_iri_ref_invariants(&s, iri.as_ref_iri());
+      assert_eq!(IriRef::parse(&s), Ok(iri.as_ref_iri()));
+    }
+
+    let ref_res = IriRef::parse(&s);
+    assert_eq!(ref_res.is_ok(), validate::iri_reference(&s).is_ok());
+    if let Ok(ir) = ref_res {
+      check_iri_ref_invariants(&s, ir);
+    }
+
+    let auth_res = IriAuthority::parse(&s);
+    assert_eq!(auth_res.is_ok(), validate::iauthority(&s).is_ok());
+    if let Ok(auth) = auth_res {
+      check_authority_invariants(&s, auth);
+    }
+  }
+
+  #[test]
+  fn generated_valid_iris_recompose_and_borrow(s in arb_valid_iri()) {
+    let iri = Iri::parse(&s).expect("generated IRI must parse");
+    check_iri_ref_invariants(&s, iri.as_ref_iri());
+    assert_eq!(validate::iri(&s), Ok(()));
+    assert_eq!(validate::iri_reference(&s), Ok(()));
+    assert_eq!(
+      validate::absolute_iri(&s).is_ok(),
+      iri.fragment().is_none()
+    );
+  }
+
+  #[test]
+  fn valid_uri_upcast_matches_iri_parse(s in "[a-zA-Z0-9:/?#@!$&'()*+,;=._~%\\[\\]-]{0,48}") {
+    if let Ok(u) = uri::Uri::parse(&s) {
+      let from_uri = Iri::from(u);
+      let parsed = Iri::parse(&s).expect("every valid RFC 3986 URI is a valid RFC 3987 IRI");
+      assert_eq!(from_uri, parsed);
+      assert!(from_uri.is_ascii());
+      assert_eq!(from_uri.scheme(), parsed.scheme());
+      assert_eq!(from_uri.authority(), parsed.authority());
+      assert_eq!(from_uri.path(), parsed.path());
+      assert_eq!(from_uri.query(), parsed.query());
+      assert_eq!(from_uri.fragment(), parsed.fragment());
+    }
+    if let Ok(ur) = uri::UriRef::parse(&s) {
+      let from_uref = IriRef::from(ur);
+      let parsed = IriRef::parse(&s).expect("every valid URI-reference is a valid IRI-reference");
+      assert_eq!(from_uref, parsed);
+      assert!(from_uref.is_ascii());
+      assert_eq!(from_uref.is_relative(), parsed.is_relative());
+      assert_eq!(from_uref.scheme(), parsed.scheme());
+      assert_eq!(from_uref.authority(), parsed.authority());
+      assert_eq!(from_uref.path(), parsed.path());
+      assert_eq!(from_uref.query(), parsed.query());
+      assert_eq!(from_uref.fragment(), parsed.fragment());
+    }
+  }
+}
