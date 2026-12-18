@@ -10,7 +10,8 @@
 //!   reg-name, uppercase, control bytes, non-ASCII).
 
 use h1_proto::{
-  Client, Connection, Error, General, Item, Server, ServerTunnelRequest, StartLine, Target, Tunnel,
+  Client, Connection, Error, General, H1Error, Item, Server, ServerTunnelRequest, StartLine,
+  Target, Tunnel,
 };
 use http_semantics::uri::{Authority, Uri, validate};
 
@@ -493,10 +494,12 @@ fn differential_request_target_and_connect_port_parity() {
 }
 
 #[test]
-fn open_connect_invalid_authority_with_port_still_rejects() {
+fn open_connect_splits_invalid_authority_and_missing_port_diagnostics() {
   let headers: &[(&str, &[u8])] = &[("Host", b"h")];
   let mut out = [0u8; 256];
-  for bad in [
+  // Authorities refused by `validate::host_port` return `Malformed` upfront
+  // (the pre-PR #42 error kind, now raised before header checks or encoding).
+  for bad_authority in [
     "bad host:443",
     "user@host:443",
     ":443",
@@ -504,12 +507,52 @@ fn open_connect_invalid_authority_with_port_still_rejects() {
     "ex%4z.com:443",
     "[v1.%41]:80",
     "http://www.example.org:8001",
+    "example.com:8a",
+    "bad host",
+    "",
   ] {
     let mut client = Connection::<Client, Tunnel>::new();
-    let res = client.open_connect(bad, headers, &mut out);
+    let res = client.open_connect(bad_authority, headers, &mut []);
     assert!(
-      matches!(res, Err(Error::InvalidState(_) | Error::Protocol(_))),
-      "expected rejection for invalid CONNECT target {bad:?}, got {res:?}"
+      matches!(res, Err(Error::Protocol(H1Error::Malformed(_)))),
+      "expected Protocol(Malformed) for invalid CONNECT authority {bad_authority:?}, got {res:?}"
+    );
+    assert!(
+      client
+        .open_connect("example.com:443", headers, &mut out)
+        .is_ok(),
+      "refused open for {bad_authority:?} spent or latched the handshake"
+    );
+  }
+
+  // Valid authorities without a valid 1..=65535 port return `CONNECT_NEEDS_A_PORT`.
+  for missing_or_bad_port in [
+    "example.com",
+    "example.com:",
+    "[::1]",
+    "[::1]:",
+    "example.com:0",
+    "example.com:00000",
+    "[::1]:0",
+    "example.com:65536",
+    "example.com:99999",
+    "example.com:184467440737095516160",
+    "[::1]:65536",
+  ] {
+    let mut client = Connection::<Client, Tunnel>::new();
+    let res = client.open_connect(missing_or_bad_port, headers, &mut out);
+    assert_eq!(
+      res,
+      Err(Error::InvalidState(
+        "a CONNECT target states host and a port in 1-65535"
+      )),
+      "expected CONNECT_NEEDS_A_PORT for {missing_or_bad_port:?}, got {res:?}"
+    );
+    assert!(
+      client
+        .open_connect("example.com:443", headers, &mut out)
+        .is_ok(),
+      "refused open for {missing_or_bad_port:?} spent the handshake"
     );
   }
 }

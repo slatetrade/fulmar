@@ -93,7 +93,7 @@ use crate::{
   grammar::lists_a_protocol,
   head::{
     HeadView, Headers, RequestLine, StatusLine, Target, Version,
-    encode::{encode_request_head, encode_status_head},
+    encode::{check_target, encode_request_head, encode_status_head},
     find_head_end, malformed, parse_request_line, parse_status_line, scan_head,
     skip_leading_empty_lines,
   },
@@ -1226,6 +1226,12 @@ impl Connection<Client, Tunnel> {
     out: &mut [u8],
   ) -> Result<usize, Error> {
     self.openable()?;
+    if validate::host_port(host_port).is_err() {
+      // Raise the malformed-target diagnostic `encode_request_head` would emit
+      // upfront, before walking headers or encoding.
+      check_target(&Target::Authority { host_port })?;
+      return Err(malformed(0, "invalid authority-form request-target").into());
+    }
     if !states_a_port(host_port) {
       return Err(Error::InvalidState(CONNECT_NEEDS_A_PORT));
     }

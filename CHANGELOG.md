@@ -11,12 +11,17 @@ pattern searches from both paths.
 
 - **Absolute-form request-target split:** `head::request_line` now uses `Uri::parse` and
   `validate::{origin_form, host_port}` instead of `str::split_once`, `str::contains`, and
-  `str::find`, keeping exact verdict parity over valid and invalid request-targets.
+  `str::find`, keeping exact verdict parity over valid and invalid request-targets. A hand-built
+  `Target::Absolute` with characters outside RFC 3986 now answers `None` from its `scheme`,
+  `authority`, and `path_and_query` accessors.
 - **CONNECT authority-form port check:** `connection::tunnel::states_a_port` now validates via
   `validate::host_port` and parses the port via `Authority::parse` and `Authority::port`
-  (requiring an explicit port in `1..=65535`). Invalid authorities carrying a port suffix (such
-  as `bad host:443`) passed to `Connection::<Client, Tunnel>::open_connect` are now rejected upfront
-  with `Error::InvalidState` instead of later during encoding with `Error::Protocol`.
+  (requiring an explicit port in `1..=65535`). In `Connection::<Client, Tunnel>::open_connect`,
+  invalid authorities refused by `validate::host_port` (such as `bad host:443`, `user@host:443`,
+  and `:443`) keep their `Error::Protocol(H1Error::Malformed(_))` error kind and only fail earlier
+  (upfront before walking headers or encoding), while valid authorities without a port or with an
+  empty port (such as `example.com` and `example.com:`), port `0`, or a port above `65535` return
+  `Error::InvalidState(CONNECT_NEEDS_A_PORT)`.
 - **The `no-panic` link proof:** promoted `parse_request_line` and
   `Target::{scheme, authority, path_and_query}` / `target_uri` from smoke tests to `#[no_panic]`
   shims (`shim_parse_request_line` and `shim_target_uri_parts`) in `h1-proto/tests/no_panic.rs`.
