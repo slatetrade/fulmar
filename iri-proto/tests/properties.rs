@@ -482,7 +482,8 @@ proptest! {
 
   #[test]
   fn iri_pct_encode_produces_valid_component_and_exact_len(s in "\\PC{0,48}") {
-    let validators: [(pct::IriEncodeSet, fn(&str) -> Result<(), iri_proto::IriError>); 5] = [
+    type Validator = fn(&str) -> Result<(), iri_proto::IriError>;
+    let validators: [(pct::IriEncodeSet, Validator); 5] = [
       (pct::IUSERINFO, validate::iuserinfo),
       (pct::IREG_NAME, validate::ireg_name),
       (pct::IPATH, validate::ipath),
