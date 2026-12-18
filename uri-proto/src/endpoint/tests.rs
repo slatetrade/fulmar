@@ -304,3 +304,39 @@ fn request_target_to_cow_borrows_when_as_str_is_some() {
   let joined_cow = joined.target().to_cow();
   assert!(matches!(joined_cow, Cow::Owned(ref s) if s == "/v1/orders"));
 }
+
+#[test]
+fn endpoint_normalize_into_preserves_profile_and_redacts_debug() {
+  let raw = "HTTPS://HOSTMARK.example:0443/DROP/../PATHMARK%7e?k=QUERYMARK%7e";
+  let ep = Endpoint::parse(raw).unwrap();
+  let max_len = ep.normalized_max_len();
+  assert_eq!(max_len, raw.len());
+
+  let mut buf = [0u8; 128];
+  let norm = ep.normalize_into(&mut buf[..max_len]).unwrap();
+  assert_eq!(
+    norm.as_str(),
+    "https://hostmark.example/PATHMARK~?k=QUERYMARK~"
+  );
+  assert_eq!(norm.scheme(), Scheme::Https);
+  assert_eq!(norm.port(), 443);
+  assert_eq!(norm.host_for_dial(), "hostmark.example");
+  assert_eq!(norm.path(), "/PATHMARK~");
+  assert_eq!(norm.query(), Some("k=QUERYMARK~"));
+  assert_withholds_all(
+    &norm,
+    norm.as_str().as_bytes(),
+    &["HOSTMARK", "hostmark", "PATHMARK", "QUERYMARK"],
+  );
+
+  let mut short = [0x5Au8; 8];
+  let err = ep.normalize_into(&mut short).unwrap_err();
+  assert_eq!(
+    err,
+    BufferTooSmall {
+      need: max_len,
+      have: 8,
+    }
+  );
+  assert_eq!(short, [0x5Au8; 8]);
+}

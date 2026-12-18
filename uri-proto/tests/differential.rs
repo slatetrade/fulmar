@@ -2,7 +2,9 @@
 //! the RFC 3986 Appendix B oracle, and the F1/F2 byte-sweep and IPv6 corpora.
 
 use std::collections::BTreeSet;
-use uri_proto::{BufferTooSmall, Host, ResolveError, Uri, UriRef, validate};
+use uri_proto::{
+  BufferTooSmall, Host, NormalizeError, NormalizeMode, ResolveError, Uri, UriRef, validate,
+};
 
 /// Copied verbatim from `http-semantics/src/grammar/mod.rs:134-341` at `aa59cbb`,
 /// with two `pub(super)` forwarders at the end for `is_valid_ipv6` and
@@ -1504,4 +1506,787 @@ fn large_resolution_corpus_part2() {
     }
   }
   assert_eq!(count, 1_094_208);
+}
+
+fn for_each_token_string(tokens: &[&str], max_len: usize, mut f: impl FnMut(&str)) {
+  fn rec(tokens: &[&str], target_toks: usize, buf: &mut String, f: &mut impl FnMut(&str)) {
+    if target_toks == 0 {
+      f(buf.as_str());
+      return;
+    }
+    let saved = buf.len();
+    for &tok in tokens {
+      buf.push_str(tok);
+      rec(tokens, target_toks - 1, buf, f);
+      buf.truncate(saved);
+    }
+  }
+
+  let mut buf = String::new();
+  for n in 0..=max_len {
+    rec(tokens, n, &mut buf, &mut f);
+  }
+}
+
+fn model_pct_norm(s: &str, lower_literals: bool) -> String {
+  let bytes = s.as_bytes();
+  let mut out = String::with_capacity(s.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' && i + 2 < bytes.len() {
+      let hex = &s[i + 1..i + 3];
+      if let Ok(b) = u8::from_str_radix(hex, 16) {
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+          let ch = char::from(b);
+          out.push(if lower_literals {
+            ch.to_ascii_lowercase()
+          } else {
+            ch
+          });
+        } else {
+          out.push('%');
+          out.push_str(&hex.to_ascii_uppercase());
+        }
+        i += 3;
+        continue;
+      }
+    }
+    let ch = char::from(bytes[i]);
+    out.push(if lower_literals {
+      ch.to_ascii_lowercase()
+    } else {
+      ch
+    });
+    i += 1;
+  }
+  out
+}
+
+fn model_scheme_default_port(scheme_lower: &str) -> Option<u16> {
+  match scheme_lower {
+    "http" | "ws" => Some(80),
+    "https" | "wss" => Some(443),
+    _ => None,
+  }
+}
+
+type NormAuthTuple = (Option<String>, String, Option<String>);
+type NormTuple = (
+  String,
+  Option<NormAuthTuple>,
+  String,
+  Option<String>,
+  Option<String>,
+);
+
+fn model_normalize_components(u: Uri<'_>, mode: NormalizeMode) -> NormTuple {
+  let sc = u.scheme().to_ascii_lowercase();
+  let au = u.authority().map(|a| {
+    let ui = a.userinfo().map(|x| model_pct_norm(x, false));
+    let h = model_pct_norm(a.host_str(), true);
+    let p = match (mode, a.port_str()) {
+      (NormalizeMode::Scheme, Some("")) => None,
+      (NormalizeMode::Scheme, Some(digits))
+        if model_scheme_default_port(&sc)
+          .is_some_and(|def| digits.parse::<u16>().ok() == Some(def)) =>
+      {
+        None
+      }
+      (_, p) => p.map(String::from),
+    };
+    (ui, h, p)
+  });
+  let mut pa = rfc_remove_dot_segments(&model_pct_norm(u.path(), false));
+  if mode == NormalizeMode::Scheme && au.is_some() && pa.is_empty() {
+    pa = String::from("/");
+  }
+  let qu = u.query().map(|q| model_pct_norm(q, false));
+  let fr = u.fragment().map(|f| model_pct_norm(f, false));
+  (sc, au, pa, qu, fr)
+}
+
+fn model_normalize(u: Uri<'_>, mode: NormalizeMode) -> Result<String, NormalizeError> {
+  let (sc, au, pa, qu, fr) = model_normalize_components(u, mode);
+  if au.is_none() && pa.starts_with("//") {
+    return Err(NormalizeError::AuthoritylessDoubleSlash);
+  }
+  let mut out = String::new();
+  out.push_str(&sc);
+  out.push(':');
+  if let Some((ui, h, p)) = au {
+    out.push_str("//");
+    if let Some(u) = ui {
+      out.push_str(&u);
+      out.push('@');
+    }
+    out.push_str(&h);
+    if let Some(port) = p {
+      out.push(':');
+      out.push_str(&port);
+    }
+  }
+  out.push_str(&pa);
+  if let Some(q) = qu {
+    out.push('?');
+    out.push_str(&q);
+  }
+  if let Some(f) = fr {
+    out.push('#');
+    out.push_str(&f);
+  }
+  Ok(out)
+}
+
+fn model_eq_normalized(a: Uri<'_>, b: Uri<'_>, mode: NormalizeMode) -> bool {
+  model_normalize_components(a, mode) == model_normalize_components(b, mode)
+}
+
+fn check_normalize_uri(
+  corpus: &str,
+  u: Uri<'_>,
+  mode: NormalizeMode,
+  buf: &mut Vec<u8>,
+  short: &mut Vec<u8>,
+  idem_buf: &mut Vec<u8>,
+) -> Option<String> {
+  let want = model_normalize(u, mode);
+  let max_len = u.normalized_max_len(mode);
+  let mut out_str = None;
+
+  for fill in [0x00u8, b'/'] {
+    buf.clear();
+    buf.resize(max_len, fill);
+    let got = u.normalize_into(mode, buf.as_mut_slice());
+    match (got, &want) {
+      (Ok(norm), Ok(want_str)) => {
+        assert_eq!(
+          norm.as_str(),
+          want_str.as_str(),
+          "{corpus} ({mode:?}): {:?}",
+          u.as_str()
+        );
+        assert!(norm.as_str().len() <= max_len);
+        check_resolved_invariants(norm);
+        if out_str.is_none() {
+          let idem_len = norm.normalized_max_len(mode);
+          idem_buf.clear();
+          idem_buf.resize(idem_len, fill);
+          let norm2 = norm
+            .normalize_into(mode, idem_buf.as_mut_slice())
+            .expect("normalised URI re-normalises");
+          assert_eq!(norm2.as_str(), norm.as_str());
+          out_str = Some(norm.as_str().to_string());
+        }
+      }
+      (Err(e), Err(want_err)) => {
+        assert_eq!(e, *want_err, "{corpus} ({mode:?}): {:?}", u.as_str());
+        assert!(
+          buf.iter().all(|&b| b == fill),
+          "{corpus} ({mode:?}): {:?}: out touched on error",
+          u.as_str()
+        );
+      }
+      (left, right) => panic!(
+        "{corpus} ({mode:?}): {:?}: got {left:?}, want {right:?}",
+        u.as_str()
+      ),
+    }
+  }
+
+  match want {
+    Ok(_) if max_len > 0 => {
+      short.clear();
+      short.resize(max_len - 1, 0x5A);
+      let err = u.normalize_into(mode, short.as_mut_slice()).unwrap_err();
+      assert_eq!(
+        err,
+        NormalizeError::BufferTooSmall(BufferTooSmall {
+          need: max_len,
+          have: max_len - 1,
+        }),
+        "{corpus} ({mode:?}): {:?}",
+        u.as_str()
+      );
+      assert!(short.iter().all(|&b| b == 0x5A));
+    }
+    Err(want_err) => {
+      let empty_err = u.normalize_into(mode, &mut []).unwrap_err();
+      assert_eq!(empty_err, want_err);
+    }
+    Ok(_) => {}
+  }
+
+  out_str
+}
+
+const NORM_TOKENS: &[&str] = &["a", ".", "/", "%2e", "%2E", "%41", "%2f"];
+
+const NORM_SCHEMES: &[&str] = &["http", "HTTP", "s", "wss", "Ws", "https"];
+const NORM_AUTHS: &[Option<&str>] = &[
+  None,
+  Some(""),
+  Some("h"),
+  Some("H"),
+  Some("h:"),
+  Some("h:80"),
+  Some("h:080"),
+  Some("h:443"),
+  Some("h:0443"),
+  Some("h:8080"),
+  Some("h:08080"),
+  Some("u@h"),
+  Some("%41%7e:p@H%2e:80"),
+  Some("@h"),
+  Some("[::1]"),
+  Some("[::A]:80"),
+  Some("[V1.AB]"),
+  Some("%31.2.3.4"),
+  Some("%31%32%37%2e%30%2e%30%2e%31"),
+  Some("1.2.3.4"),
+  Some("%7e"),
+  Some("a%2Db"),
+  Some("%c3%a9"),
+  Some(":80"),
+  Some(":"),
+  Some("h:99999999999999999999"),
+  Some("h:00000000000000000000080"),
+];
+const NORM_PATHS: &[&str] = &[
+  "",
+  "/",
+  "a",
+  "/a",
+  "a/b",
+  "/a/b",
+  ".",
+  "..",
+  "./a",
+  "../a",
+  "/.",
+  "/..",
+  "/./a",
+  "/../a",
+  "a/.",
+  "a/..",
+  "a/../b",
+  "/a/../b",
+  "/a/./b",
+  "/%2e",
+  "/%2E%2e",
+  "/a/%2e%2E/b",
+  "%2e/a",
+  "%2e%2e",
+  "a/%2e",
+  "/.//a",
+  "/%2e//a",
+  "/a/..//b",
+  "a/..//b",
+  ".//a",
+  ".///a",
+  "/a//b",
+  "//a",
+  "/%41%7e%2f",
+  "/%2e%2e%2e",
+  "/..a",
+  "/a%2e",
+  "/%2f../g",
+  "/~%7Bx%7d",
+  "/a/b/../../..//c",
+  "/%2E/%2e/",
+  "a:b/..",
+  "%2e//a",
+  "/a/%2e%2e%2f",
+];
+const NORM_QUERIES: &[Option<&str>] = &[None, Some(""), Some("q%7e%2f"), Some("a/../b")];
+const NORM_FRAGS: &[Option<&str>] = &[None, Some(""), Some("%41")];
+
+fn collect_norm_component_uris(
+  schemes: &[&str],
+  auths: &[Option<&str>],
+  paths: &[&str],
+  queries: &[Option<&str>],
+  frags: &[Option<&str>],
+) -> Vec<String> {
+  let mut uris = Vec::new();
+  for &sc in schemes {
+    for &au in auths {
+      for &p in paths {
+        for &q in queries {
+          for &f in frags {
+            let s = recompose_5(Some(sc), au, p, q, f);
+            if let Ok(u) = Uri::parse(&s)
+              && u.scheme() == sc
+              && u.authority().map(|a| a.as_str()) == au
+              && u.path() == p
+              && u.query() == q
+              && u.fragment() == f
+            {
+              uris.push(s);
+            }
+          }
+        }
+      }
+    }
+  }
+  uris
+}
+
+#[test]
+fn normalize_small_paths_differential() {
+  let max_tok = if cfg!(miri) { 2 } else { 3 };
+  let mut buf = Vec::new();
+  let mut short = Vec::new();
+  let mut idem_buf = Vec::new();
+  let mut candidate = String::new();
+
+  for_each_token_string(NORM_TOKENS, max_tok, |p| {
+    for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+      candidate.clear();
+      candidate.push_str("s:");
+      candidate.push_str(p);
+      if let Ok(u) = Uri::parse(&candidate)
+        && u.authority().is_none()
+        && u.path() == p
+      {
+        check_normalize_uri(
+          "norm_small_authless",
+          u,
+          mode,
+          &mut buf,
+          &mut short,
+          &mut idem_buf,
+        );
+      }
+
+      if p.is_empty() || p.starts_with('/') {
+        candidate.clear();
+        candidate.push_str("s://h");
+        candidate.push_str(p);
+        if let Ok(u) = Uri::parse(&candidate)
+          && u.authority().map(|a| a.as_str()) == Some("h")
+          && u.path() == p
+        {
+          check_normalize_uri(
+            "norm_small_auth",
+            u,
+            mode,
+            &mut buf,
+            &mut short,
+            &mut idem_buf,
+          );
+        }
+      }
+
+      candidate.clear();
+      candidate.push_str("s://h/");
+      candidate.push_str(p);
+      if let Ok(u) = Uri::parse(&candidate) {
+        check_normalize_uri(
+          "norm_small_auth_slash",
+          u,
+          mode,
+          &mut buf,
+          &mut short,
+          &mut idem_buf,
+        );
+      }
+    }
+  });
+}
+
+#[test]
+fn normalize_small_component_corpus_differential() {
+  let (schemes, auths, paths, queries, frags) = if cfg!(miri) {
+    (
+      &["http", "HTTP", "s", "wss"][..],
+      &[
+        None,
+        Some("h"),
+        Some("h:080"),
+        Some("%31.2.3.4"),
+        Some("[::A]:80"),
+      ][..],
+      &[
+        "",
+        "/",
+        "/a/%2e%2E/b",
+        "/.//a",
+        "/%2e//a",
+        "a/..//b",
+        ".//a",
+      ][..],
+      &[None, Some("q%7e%2f")][..],
+      &[None, Some("%41")][..],
+    )
+  } else {
+    (
+      NORM_SCHEMES,
+      &[
+        None,
+        Some(""),
+        Some("h"),
+        Some("h:"),
+        Some("h:80"),
+        Some("h:080"),
+        Some("h:08080"),
+        Some("%41%7e:p@H%2e:80"),
+        Some("[::A]:80"),
+        Some("[V1.AB]"),
+        Some("%31.2.3.4"),
+        Some("%31%32%37%2e%30%2e%30%2e%31"),
+        Some("h:99999999999999999999"),
+      ][..],
+      &[
+        "",
+        "/",
+        "a",
+        "/a",
+        "a/..",
+        "/a/%2e%2E/b",
+        "/.//a",
+        "/%2e//a",
+        "a/..//b",
+        ".//a",
+        ".///a",
+        "/%2f../g",
+        "/a/b/../../..//c",
+      ][..],
+      &[None, Some(""), Some("q%7e%2f")][..],
+      &[None, Some("%41")][..],
+    )
+  };
+  let uris = collect_norm_component_uris(schemes, auths, paths, queries, frags);
+  let mut buf = Vec::new();
+  let mut short = Vec::new();
+  let mut idem_buf = Vec::new();
+  for s in &uris {
+    let u = Uri::parse(s).unwrap();
+    for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+      check_normalize_uri(
+        "norm_small_components",
+        u,
+        mode,
+        &mut buf,
+        &mut short,
+        &mut idem_buf,
+      );
+    }
+  }
+}
+
+#[test]
+fn eq_normalized_small_differential() {
+  let (pair_len, self_len) = if cfg!(miri) { (3, 3) } else { (4, 4) };
+  let mut authless = Vec::new();
+  for_each_token_string(&["a", ".", "/"], pair_len, |p| {
+    if !p.starts_with("//") {
+      let s = format!("s:{p}");
+      if let Ok(u) = Uri::parse(&s)
+        && u.authority().is_none()
+        && u.path() == p
+      {
+        authless.push(s);
+      }
+    }
+  });
+  for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+    for i in 0..authless.len() {
+      let a = Uri::parse(&authless[i]).unwrap();
+      for b_str in &authless[i..] {
+        let b = Uri::parse(b_str).unwrap();
+        let want = model_eq_normalized(a, b, mode);
+        assert_eq!(a.eq_normalized(&b, mode), want, "{mode:?} {a} vs {b}");
+        assert_eq!(b.eq_normalized(&a, mode), want, "{mode:?} {b} vs {a}");
+      }
+    }
+  }
+
+  let mut buf = Vec::new();
+  for_each_token_string(&["a", ".", "/", "%2e", "%2E"], self_len, |p| {
+    for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+      if !p.starts_with("//") {
+        let s = format!("s:{p}");
+        if let Ok(u) = Uri::parse(&s)
+          && u.authority().is_none()
+          && u.path() == p
+        {
+          let red_str = format!("s:{}", rfc_remove_dot_segments(&model_pct_norm(p, false)));
+          if let Ok(red_u) = Uri::parse(&red_str)
+            && red_u.authority().is_none()
+          {
+            assert!(u.eq_normalized(&red_u, mode));
+            assert!(red_u.eq_normalized(&u, mode));
+          }
+          buf.resize(u.normalized_max_len(mode), 0);
+          if let Ok(norm) = u.normalize_into(mode, &mut buf) {
+            assert!(u.eq_normalized(&norm, mode));
+            assert!(norm.eq_normalized(&u, mode));
+          }
+        }
+      }
+      let s_slash = format!("s://h/{p}");
+      if let Ok(u) = Uri::parse(&s_slash) {
+        buf.resize(u.normalized_max_len(mode), 0);
+        let norm = u.normalize_into(mode, &mut buf).unwrap();
+        assert!(u.eq_normalized(&norm, mode));
+        assert!(norm.eq_normalized(&u, mode));
+      }
+    }
+  });
+}
+
+#[test]
+#[ignore = "large corpus: run by the uri-corpus CI job"]
+fn large_normalization_paths_corpus() {
+  let mut path_count = 0usize;
+  let mut authless_count = 0usize;
+  let mut auth_direct_count = 0usize;
+  let mut auth_slash_count = 0usize;
+  let mut buf = Vec::new();
+  let mut short = Vec::new();
+  let mut idem_buf = Vec::new();
+  let mut candidate = String::new();
+
+  for_each_token_string(NORM_TOKENS, 6, |p| {
+    path_count += 1;
+    for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+      candidate.clear();
+      candidate.push_str("s:");
+      candidate.push_str(p);
+      if let Ok(u) = Uri::parse(&candidate)
+        && u.authority().is_none()
+        && u.path() == p
+      {
+        check_normalize_uri(
+          "large_norm_authless",
+          u,
+          mode,
+          &mut buf,
+          &mut short,
+          &mut idem_buf,
+        );
+        if mode == NormalizeMode::Syntax {
+          authless_count += 1;
+        }
+      }
+
+      if p.is_empty() || p.starts_with('/') {
+        candidate.clear();
+        candidate.push_str("s://h");
+        candidate.push_str(p);
+        if let Ok(u) = Uri::parse(&candidate)
+          && u.authority().map(|a| a.as_str()) == Some("h")
+          && u.path() == p
+        {
+          check_normalize_uri(
+            "large_norm_auth",
+            u,
+            mode,
+            &mut buf,
+            &mut short,
+            &mut idem_buf,
+          );
+          if mode == NormalizeMode::Syntax {
+            auth_direct_count += 1;
+          }
+        }
+      }
+
+      candidate.clear();
+      candidate.push_str("s://h/");
+      candidate.push_str(p);
+      let u = Uri::parse(&candidate).unwrap();
+      check_normalize_uri(
+        "large_norm_auth_slash",
+        u,
+        mode,
+        &mut buf,
+        &mut short,
+        &mut idem_buf,
+      );
+      if mode == NormalizeMode::Syntax {
+        auth_slash_count += 1;
+      }
+    }
+  });
+
+  assert_eq!(path_count, 137_257);
+  assert_eq!(authless_count, 117_649);
+  assert_eq!(auth_direct_count, 19_609);
+  assert_eq!(auth_slash_count, 137_257);
+}
+
+#[test]
+#[ignore = "large corpus: run by the uri-corpus CI job"]
+fn large_normalization_components_corpus() {
+  let uris = collect_norm_component_uris(
+    NORM_SCHEMES,
+    NORM_AUTHS,
+    NORM_PATHS,
+    NORM_QUERIES,
+    NORM_FRAGS,
+  );
+  assert_eq!(uris.len(), 53_640);
+
+  let mut buf = Vec::new();
+  let mut short = Vec::new();
+  let mut idem_buf = Vec::new();
+  for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    let mut grew_count = 0usize;
+    for s in &uris {
+      let u = Uri::parse(s).unwrap();
+      if let Some(norm) = check_normalize_uri(
+        "large_norm_comp",
+        u,
+        mode,
+        &mut buf,
+        &mut short,
+        &mut idem_buf,
+      ) {
+        ok_count += 1;
+        if norm.len() > s.len() {
+          grew_count += 1;
+        }
+      } else {
+        err_count += 1;
+      }
+    }
+    assert_eq!(ok_count, 53_208);
+    assert_eq!(err_count, 432);
+    let want_grew = if mode == NormalizeMode::Scheme {
+      570
+    } else {
+      0
+    };
+    assert_eq!(grew_count, want_grew);
+  }
+}
+
+#[test]
+#[ignore = "large corpus: run by the uri-corpus CI job"]
+fn large_eq_normalized_corpus() {
+  // 1. Pairs over {a, ., /} to length 6 without an authority (972 paths -> 472,878 pairs).
+  let mut authless = Vec::new();
+  for_each_token_string(&["a", ".", "/"], 6, |p| {
+    if !p.starts_with("//") {
+      let s = format!("s:{p}");
+      if let Ok(u) = Uri::parse(&s)
+        && u.authority().is_none()
+        && u.path() == p
+      {
+        authless.push(s);
+      }
+    }
+  });
+  assert_eq!(authless.len(), 972);
+
+  let mut pair_count = 0usize;
+  for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+    for i in 0..authless.len() {
+      let a = Uri::parse(&authless[i]).unwrap();
+      let ta = model_normalize_components(a, mode);
+      for b_str in &authless[i..] {
+        let b = Uri::parse(b_str).unwrap();
+        let tb = model_normalize_components(b, mode);
+        let want = ta == tb;
+        assert_eq!(a.eq_normalized(&b, mode), want, "{mode:?} {a} vs {b}");
+        assert_eq!(b.eq_normalized(&a, mode), want, "{mode:?} {b} vs {a}");
+        if mode == NormalizeMode::Syntax {
+          pair_count += 1;
+        }
+      }
+    }
+  }
+  assert_eq!(pair_count, 472_878);
+
+  // 2. eq_normalized(u, normalize(u)) over {a, ., /, %2e, %2E} to length 7 (97,656 paths).
+  let mut self_path_count = 0usize;
+  let mut buf = Vec::new();
+  for_each_token_string(&["a", ".", "/", "%2e", "%2E"], 7, |p| {
+    self_path_count += 1;
+    for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+      if !p.starts_with("//") {
+        let s = format!("s:{p}");
+        if let Ok(u) = Uri::parse(&s)
+          && u.authority().is_none()
+          && u.path() == p
+        {
+          let red_str = format!("s:{}", rfc_remove_dot_segments(&model_pct_norm(p, false)));
+          if let Ok(red_u) = Uri::parse(&red_str)
+            && red_u.authority().is_none()
+          {
+            assert!(u.eq_normalized(&red_u, mode));
+            assert!(red_u.eq_normalized(&u, mode));
+          }
+          buf.resize(u.normalized_max_len(mode), 0);
+          if let Ok(norm) = u.normalize_into(mode, &mut buf) {
+            assert!(u.eq_normalized(&norm, mode));
+            assert!(norm.eq_normalized(&u, mode));
+          }
+        }
+      }
+      if p.is_empty() || p.starts_with('/') {
+        let s_auth = format!("s://h{p}");
+        if let Ok(u) = Uri::parse(&s_auth)
+          && u.authority().map(|a| a.as_str()) == Some("h")
+          && u.path() == p
+        {
+          buf.resize(u.normalized_max_len(mode), 0);
+          let norm = u.normalize_into(mode, &mut buf).unwrap();
+          assert!(u.eq_normalized(&norm, mode));
+          assert!(norm.eq_normalized(&u, mode));
+        }
+      }
+      let s_slash = format!("s://h/{p}");
+      let u = Uri::parse(&s_slash).unwrap();
+      buf.resize(u.normalized_max_len(mode), 0);
+      let norm = u.normalize_into(mode, &mut buf).unwrap();
+      assert!(u.eq_normalized(&norm, mode));
+      assert!(norm.eq_normalized(&u, mode));
+    }
+  });
+  assert_eq!(self_path_count, 97_656);
+
+  // 3. Component corpus: eq_normalized(u, normalize(u)) + spread sample pairwise.
+  let uris = collect_norm_component_uris(
+    NORM_SCHEMES,
+    NORM_AUTHS,
+    NORM_PATHS,
+    NORM_QUERIES,
+    NORM_FRAGS,
+  );
+  assert_eq!(uris.len(), 53_640);
+  let mut self_checks = 0usize;
+  for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+    for s in &uris {
+      let u = Uri::parse(s).unwrap();
+      buf.resize(u.normalized_max_len(mode), 0);
+      if let Ok(norm) = u.normalize_into(mode, &mut buf) {
+        assert!(u.eq_normalized(&norm, mode));
+        assert!(norm.eq_normalized(&u, mode));
+        self_checks += 1;
+      }
+    }
+  }
+  assert_eq!(self_checks, 106_416);
+
+  let step = (uris.len() / 1500).max(1);
+  let sample: Vec<&str> = uris.iter().step_by(step).map(String::as_str).collect();
+  for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+    let tuples: Vec<NormTuple> = sample
+      .iter()
+      .map(|&s| model_normalize_components(Uri::parse(s).unwrap(), mode))
+      .collect();
+    for i in 0..sample.len() {
+      let a = Uri::parse(sample[i]).unwrap();
+      for j in i..sample.len() {
+        let b = Uri::parse(sample[j]).unwrap();
+        let want = tuples[i] == tuples[j];
+        assert_eq!(a.eq_normalized(&b, mode), want);
+      }
+    }
+  }
 }
