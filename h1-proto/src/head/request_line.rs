@@ -5,13 +5,15 @@
 //! taken here — a recipient that disagrees with a stricter one downstream about
 //! where a field ends is the request-smuggling primitive.
 
+use http_semantics::uri::{Uri, validate};
+
 use super::{
   StartLine, malformed, split_before_sp, strip_crlf,
   version::{Version, parse_version},
 };
 use crate::{
   error::H1Error,
-  grammar::{is_token, is_token_byte, is_valid_authority, is_valid_path_and_query, is_valid_query},
+  grammar::{is_token, is_token_byte},
 };
 
 /// RFC 9112 §3.2 `request-target`, classified by form.
@@ -104,13 +106,13 @@ impl core::fmt::Debug for Target<'_> {
 /// The parts a request-target carries, borrowed from the request-line and
 /// exactly as sent.
 ///
-/// An absolute-form target is split where the parser split it while validating
-/// it, by the same two functions: at its first `://`, then at the first `/` or
-/// `?` after that. So on a target this crate parsed the split cannot fail, and
-/// every part is one the parser held to its grammar. The accessors split and do
-/// not validate: an `Absolute` built by hand is split as it stands, and one
-/// whose `uri` has no `://` the parser would split at answers `None` from all
-/// three.
+/// An absolute-form target is split by [`Uri::parse`], which validates the
+/// RFC 3986 syntax and locates the scheme, authority, and trailing path/query.
+/// On a target this crate's parser accepted, the split cannot fail, and every
+/// part is one the parser held to its grammar. A hand-built `Absolute` whose
+/// `uri` fails `Uri::parse` or lacks a `://` authority answers `None` from all
+/// three accessors, while a valid URI with another scheme (such as `ftp://h/p`)
+/// still splits into its parts.
 impl<'a> Target<'a> {
   /// The absolute-form URI's scheme, as sent. `None` for the other three forms,
   /// which carry none: RFC 9112 §3.3 gives them the scheme of the connection,
@@ -287,16 +289,16 @@ pub(super) fn parse_method(bytes: &[u8]) -> Result<&str, H1Error> {
 /// recipient will make of it, rather than against a second copy of the grammar.
 pub(super) fn parse_target(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> {
   let target = as_str(bytes, at, "request-target is not valid UTF-8")?;
-  if target.is_empty() {
+  if bytes.is_empty() {
     return Err(malformed(at, "empty request-target"));
   }
   // §3.2.4 asterisk-form is exactly one `*` — an exact match, not a prefix, is
   // what separates it from a target that merely starts with one.
-  if target == "*" {
+  if bytes == b"*" {
     return Ok(Target::Asterisk);
   }
-  if target.starts_with('/') {
-    return if is_valid_path_and_query(target) {
+  if bytes.first() == Some(&b'/') {
+    return if validate::origin_form(target).is_ok() {
       Ok(Target::Origin {
         path_and_query: target,
       })
@@ -304,11 +306,11 @@ pub(super) fn parse_target(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Erro
       Err(malformed(at, "invalid origin-form request-target"))
     };
   }
-  // §3.2.2 absolute-form, classified by the split the `Target` accessors repeat.
+  // §3.2.2 absolute-form, classified by the `://` prefix and parsed via `Uri::parse`.
   if let Some((scheme, after_scheme)) = split_scheme(target) {
     return parse_absolute(target, scheme, after_scheme, at);
   }
-  if is_valid_authority(target) {
+  if validate::host_port(target).is_ok() {
     Ok(Target::Authority { host_port: target })
   } else {
     Err(malformed(at, "invalid authority-form request-target"))
@@ -333,42 +335,56 @@ fn parse_absolute<'a>(
   }
   // Past the scheme and the three bytes of `://`.
   let authority_at = at.saturating_add(scheme.len()).saturating_add(3);
-  let Some((authority, rest)) = split_authority(after_scheme) else {
+  if let Ok(parsed) = Uri::parse(uri)
+    && let Some(auth) = parsed.authority()
+  {
+    if auth.userinfo().is_some() || auth.host_str().is_empty() {
+      return Err(malformed(
+        authority_at,
+        "invalid authority in absolute-form request-target",
+      ));
+    }
+    if parsed.fragment().is_some() {
+      return Err(malformed(
+        authority_at.saturating_add(auth.as_str().len()),
+        "invalid path or query in absolute-form request-target",
+      ));
+    }
+    return Ok(Target::Absolute { uri });
+  }
+  let Some((authority, _rest)) = split_authority(after_scheme) else {
     return Err(malformed(
       authority_at,
       "invalid absolute-form request-target",
     ));
   };
-  if !is_valid_authority(authority) {
+  if validate::host_port(authority).is_err() {
     return Err(malformed(
       authority_at,
       "invalid authority in absolute-form request-target",
     ));
   }
-  // What follows an authority is nothing, a path (with an optional query), or
-  // a bare query — `http://host?q` has no path to borrow, so its query is
-  // validated on its own.
-  let valid_rest = match rest.strip_prefix('?') {
-    Some(query) => is_valid_query(query),
-    None => rest.is_empty() || is_valid_path_and_query(rest),
-  };
-  if !valid_rest {
-    return Err(malformed(
-      authority_at.saturating_add(authority.len()),
-      "invalid path or query in absolute-form request-target",
-    ));
-  }
-  Ok(Target::Absolute { uri })
+  Err(malformed(
+    authority_at.saturating_add(authority.len()),
+    "invalid path or query in absolute-form request-target",
+  ))
 }
 
 /// Splits an absolute-form target into its scheme, its authority and all that
-/// follows the authority: the parser's two splits, in the parser's order.
+/// follows the authority via [`Uri::parse`].
 ///
-/// `None` when the target has no `://` that [`split_scheme`] would split at,
+/// `None` when the target fails [`Uri::parse`] or carries no `://` authority,
 /// which no target the parser classified as absolute-form lacks.
 fn split_absolute(uri: &str) -> Option<(&str, &str, &str)> {
-  let (scheme, after_scheme) = split_scheme(uri)?;
-  let (authority, rest) = split_authority(after_scheme)?;
+  let parsed = Uri::parse(uri).ok()?;
+  let auth = parsed.authority()?;
+  let scheme = parsed.scheme();
+  let authority = auth.as_str();
+  let rest_start = scheme
+    .len()
+    .saturating_add(3)
+    .saturating_add(authority.len());
+  let rest = uri.get(rest_start..)?;
   Some((scheme, authority, rest))
 }
 
@@ -377,26 +393,38 @@ fn split_absolute(uri: &str) -> Option<(&str, &str, &str)> {
 ///
 /// `None` when there is no `://`, or when a `/` comes before it: the `://` is
 /// then data inside a path rather than a scheme delimiter, and the target is
-/// not a URI. The parser classifies a target as absolute-form by this split, so
-/// the accessors that split a stored one again cannot disagree with it.
+/// not a URI.
 fn split_scheme(target: &str) -> Option<(&str, &str)> {
-  let (scheme, after_scheme) = target.split_once("://")?;
-  if scheme.contains('/') {
-    return None;
+  let bytes = target.as_bytes();
+  let mut i = 0;
+  while let Some(&b) = bytes.get(i) {
+    if b == b'/' {
+      return None;
+    }
+    if b == b':'
+      && bytes.get(i.saturating_add(1)) == Some(&b'/')
+      && bytes.get(i.saturating_add(2)) == Some(&b'/')
+    {
+      let scheme = target.get(..i)?;
+      let after_scheme = target.get(i.saturating_add(3)..)?;
+      return Some((scheme, after_scheme));
+    }
+    i = i.saturating_add(1);
   }
-  Some((scheme, after_scheme))
+  None
 }
 
-/// Splits what follows an absolute-form `://` into the authority and the rest,
-/// which is empty, a path with an optional query, or a bare query.
-///
-/// The authority ends at the first `/` or `?`, or at the end of the target. RFC
-/// 3986 §3.2 also ends it at a `#`, which no request-target carries: RFC 9112
-/// §3.2's four forms admit no fragment. Both delimiters are ASCII, so the
-/// index found is always a char boundary and the split cannot fail; `None` is
-/// what it would answer if it could.
+/// Splits what follows an absolute-form `://` into the authority and the rest
+/// on error paths to distinguish authority faults from path/query faults.
 fn split_authority(after_scheme: &str) -> Option<(&str, &str)> {
-  let end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+  let bytes = after_scheme.as_bytes();
+  let mut end = 0;
+  while let Some(&b) = bytes.get(end) {
+    if b == b'/' || b == b'?' {
+      break;
+    }
+    end = end.saturating_add(1);
+  }
   after_scheme.split_at_checked(end)
 }
 
@@ -522,10 +550,10 @@ mod tests {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"),
         "{uri}"
       );
-      assert!(is_valid_authority(authority), "{uri}");
+      assert!(validate::host_port(authority).is_ok(), "{uri}");
       let valid_rest = match rest.strip_prefix('?') {
-        Some(query) => is_valid_query(query),
-        None => rest.is_empty() || is_valid_path_and_query(rest),
+        Some(query) => validate::query(query).is_ok(),
+        None => rest.is_empty() || validate::origin_form(rest).is_ok(),
       };
       assert!(valid_rest, "{uri}");
     }

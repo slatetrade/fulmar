@@ -74,6 +74,8 @@
 
 use core::{convert::Infallible, marker::PhantomData};
 
+use http_semantics::uri::{Authority, validate};
+
 use crate::{
   connection::{
     CLOSED_BEFORE_RESPONSE, CLOSED_MID_HEAD, CONNECT, Client, Connection, FAILED, General,
@@ -251,13 +253,13 @@ pub(super) const SWITCH_HAS_NO_FRAMING: &str = "a response that switches carries
 
 /// RFC 9112 §3.2.3 `authority-form = uri-host ":" port` with RFC 9110 §9.3.6:
 /// "There is no default port; a client MUST send the port number" — and a
-/// number that addresses a TCP port, which is what [`port_number`] decides.
+/// number that addresses a TCP port, which is what [`states_a_port`] decides.
 pub(super) const CONNECT_NEEDS_A_PORT: &str = "a CONNECT target states host and a port in 1-65535";
 
 /// The server half of the same rule: "A server MUST reject a CONNECT request
 /// that targets an empty or invalid port number, typically by responding with a
 /// 400 (Bad Request) status code" (RFC 9110 §9.3.6). BOTH adjectives are
-/// enforced — see [`port_number`] for what makes one invalid.
+/// enforced — see [`states_a_port`] for what makes one invalid.
 pub(super) const CONNECT_TARGET_NEEDS_A_PORT: &str =
   "CONNECT request-target has an empty or invalid port";
 
@@ -2653,59 +2655,20 @@ pub(crate) fn names_a_protocol(view: &HeadView<'_>) -> bool {
 /// RFC 9112 §3.2.3's `authority-form = uri-host ":" port`, which RFC 9110
 /// §9.3.6 makes a MUST in both directions.
 ///
-/// The authority GRAMMAR is not re-implemented here — RFC 3986 §3.2.2 makes the
-/// port optional and `is_valid_authority` (through the §3.2 target parser, in
-/// both directions) has already accepted or refused the whole string. This adds
-/// the two things that grammar deliberately does not decide, and reads the port
-/// the way it does: an IP-literal's own colons are the address's, so the port is
-/// what follows the `]`.
-///
-/// PRESENCE — §9.3.6 states it outright: "There is no default port; a client
-/// MUST send the port number" — and the NUMBER, which is the same section's
-/// server-side MUST: "A server MUST reject a CONNECT request that targets an
-/// empty or invalid port number". RFC 3986 spells `port = *DIGIT` because a URI
-/// scheme decides what its port means; here the port is the TCP port of the
-/// tunnel's far end, so [`port_number`] is what "invalid" is measured against.
+/// Validates the authority through [`validate::host_port`] and parses the
+/// port through [`Authority::parse`] and [`Authority::port`]. PRESENCE —
+/// §9.3.6 states it outright: "There is no default port; a client MUST send
+/// the port number" — and the NUMBER, which is the same section's server-side
+/// MUST: "A server MUST reject a CONNECT request that targets an empty or
+/// invalid port number". RFC 3986 spells `port = *DIGIT` because a URI scheme
+/// decides what its port means; here the port is the TCP port of the tunnel's
+/// far end, so absent, empty, zero, and above-65535 ports are refused.
 fn states_a_port(host_port: &str) -> bool {
-  let tail = match host_port.strip_prefix('[') {
-    Some(literal) => match literal.split_once(']') {
-      Some((_address, tail)) => tail,
-      None => return false,
-    },
-    None => host_port,
-  };
-  match tail.rsplit_once(':') {
-    Some((_host, port)) => port_number(port).is_some(),
-    None => false,
-  }
-}
-
-/// The TCP port an RFC 9112 §3.2.3 authority-form target names, or `None` when
-/// it names none this core will open a tunnel to.
-///
-/// Three refusals, and the last is a policy decision recorded rather than
-/// implied:
-///
-/// - EMPTY, or anything that is not `1*DIGIT`. RFC 3986 §3.2.3's `port = *DIGIT`
-///   admits the empty string; RFC 9110 §9.3.6 does not, and names an "empty …
-///   port number" as the first thing a server MUST reject.
-/// - PAST 65535. A TCP port is 16 bits, so a longer number addresses nothing —
-///   §9.3.6's "invalid port number", and the reason this parses rather than
-///   merely counting digits. Leading zeros are digits like any other, so `00080`
-///   is port 80 and a string of zeros no length makes overflow.
-/// - ZERO. `0` is a valid 16-bit integer and not a routable destination: it is
-///   the "let the kernel choose" port of a local bind, which is not something a
-///   peer can be asked to connect TO. A CONNECT naming it is a request no
-///   driver could honour, so it is refused here rather than passed on for a
-///   connect() to fail on — the same "invalid port number" §9.3.6 covers.
-fn port_number(port: &str) -> Option<u16> {
-  // `1*DIGIT` first, so the parse below is only asked about a value it could
-  // read: `str::parse` accepts a leading `+`, which the `port` production does
-  // not, and this core does not accept a spelling its own grammar refuses.
-  if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-    return None;
-  }
-  port.parse::<u16>().ok().filter(|&port| port != 0)
+  validate::host_port(host_port).is_ok()
+    && Authority::parse(host_port)
+      .ok()
+      .and_then(|auth| auth.port().ok().flatten())
+      .is_some_and(|port| port != 0)
 }
 
 /// Refuses a head that announces octets this core is not about to write.

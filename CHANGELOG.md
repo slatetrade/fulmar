@@ -1,5 +1,26 @@
 # UNRELEASED
 
+## `h1-proto` — delegate absolute-form split and CONNECT port check to `uri-proto`
+
+The request-line absolute-form split (`Target` accessors and `parse_target`) and the Tunnel-mode
+CONNECT port check (`states_a_port`) now delegate to `http_semantics::uri` (`uri-proto`) with
+`default-features = false`, preserving `no_std` and no-alloc support and removing all `core::str`
+pattern searches from both paths.
+
+### Changed
+
+- **Absolute-form request-target split:** `head::request_line` now uses `Uri::parse` and
+  `validate::{origin_form, host_port}` instead of `str::split_once`, `str::contains`, and
+  `str::find`, keeping exact verdict parity over valid and invalid request-targets.
+- **CONNECT authority-form port check:** `connection::tunnel::states_a_port` now validates via
+  `validate::host_port` and parses the port via `Authority::parse` and `Authority::port`
+  (requiring an explicit port in `1..=65535`). Invalid authorities carrying a port suffix (such
+  as `bad host:443`) passed to `Connection::<Client, Tunnel>::open_connect` are now rejected upfront
+  with `Error::InvalidState` instead of later during encoding with `Error::Protocol`.
+- **The `no-panic` link proof:** promoted `parse_request_line` and
+  `Target::{scheme, authority, path_and_query}` / `target_uri` from smoke tests to `#[no_panic]`
+  shims (`shim_parse_request_line` and `shim_target_uri_parts`) in `h1-proto/tests/no_panic.rs`.
+
 ## `fulmar-reactor` and `fulmar-compio` — replace `WsUrl` with `uri_proto::Endpoint`
 
 Both WebSocket drivers now validate URLs through `uri_proto::Endpoint` instead of the duplicated
