@@ -428,13 +428,14 @@ def index_line(name, version, cksum="a" * 64):
 class SelfTest(unittest.TestCase):
     def test_the_order_of_this_workspaces_shape(self):
         packages = [
-            member("fulmar", ["http-semantics", "formdata-proto", "jsonrpc-proto", "uri-proto",
+            member("fulmar", ["http-semantics", "formdata-proto", "jsonrpc-proto", "uri-proto", "iri-proto",
                               "h1-proto", "h2-proto", "h3-proto", "websocket-proto", "fulmar-trace",
                               "fulmar-h1", "fulmar-h2", "fulmar-h3", "fulmar-reactor", "fulmar-compio"]),
             member("formdata-proto", ["http-semantics"]),
             member("http-semantics", ["uri-proto"]),
             member("jsonrpc-proto"),
             member("uri-proto"),
+            member("iri-proto", ["uri-proto"]),
             member("fulmar-jsonrpc", ["jsonrpc-proto"]),
             member("fulmar-compio", ["websocket-proto", "uri-proto", "fulmar-trace"]),
             member("fulmar-trace"),
@@ -455,7 +456,8 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(
             [name for name, _ in publish_order(packages)],
             ["fulmar-trace", "h3-proto", "jsonrpc-proto", "uri-proto",
-             "fulmar-h3", "fulmar-jsonrpc", "http-semantics", "formdata-proto", "h1-proto", "h2-proto",
+             "fulmar-h3", "fulmar-jsonrpc", "http-semantics", "iri-proto",
+             "formdata-proto", "h1-proto", "h2-proto",
              "fulmar-h1", "fulmar-h2", "websocket-proto",
              "fulmar-compio", "fulmar-reactor",
              "fulmar"],
