@@ -469,17 +469,12 @@ http_semantics::grammar::empty_slot
 http_semantics::grammar::eq_ignore_ascii
 http_semantics::grammar::has_bare_comma
 http_semantics::grammar::is_field_vchar
-http_semantics::grammar::is_path_byte
 http_semantics::grammar::is_protocol
 http_semantics::grammar::is_protocol_list
-http_semantics::grammar::is_reg_name_byte
 http_semantics::grammar::is_sender_token_list
 http_semantics::grammar::is_token
 http_semantics::grammar::is_token_byte
 http_semantics::grammar::is_valid_authority
-http_semantics::grammar::is_valid_ipv4
-http_semantics::grammar::is_valid_ipv6
-http_semantics::grammar::is_valid_ipvfuture
 http_semantics::grammar::is_valid_path_and_query
 http_semantics::grammar::is_valid_query
 http_semantics::grammar::list_elements
