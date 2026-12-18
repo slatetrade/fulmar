@@ -1,0 +1,331 @@
+//! Link-time panic-freedom verification for `iri-proto` leaf parsers,
+//! validators, and zero-reparse conversions.
+//!
+//! The crate's panic-freedom is enforced statically by the clippy lint wall
+//! (`unwrap_used`, `indexing_slicing`, `arithmetic_side_effects`, …) in
+//! `lib.rs`. This test adds the link-time proof: it wraps the crate's leaf
+//! entry points in [`no_panic::no_panic`] shims and `#[test]` callers so that
+//! building the test binary in **release** with fat LTO fails the link if any
+//! panic branch survives optimization.
+//!
+//! # Coverage
+//!
+//! Shims in this file cover:
+//! - [`Iri::parse`] and every accessor on `Iri`, `IriAuthority`, and `IriHost`;
+//! - [`IriRef::parse`], [`Iri::try_from`], and every accessor on `IriRef`;
+//! - [`IriAuthority::parse`] and every accessor on `IriAuthority` and `IriHost`;
+//! - [`validate::iri`], [`validate::iri_reference`], [`validate::absolute_iri`],
+//!   [`validate::irelative_ref`], [`validate::iauthority`],
+//!   [`validate::iuserinfo`], [`validate::ireg_name`], [`validate::ipath`],
+//!   [`validate::iquery`], [`validate::ifragment`], and scalar predicates;
+//! - zero-reparse `From<uri_proto::*>` upcasts;
+//! - `has_bidi_format_chars` across `Iri`, `IriRef`, and `IriAuthority`.
+//!
+//! **What is NOT shimmed:**
+//! - `Display` and `Debug` implementations (`core::fmt::Formatter` internals);
+//! - heap helpers (allocations can panic on capacity overflow).
+//!
+//! # Running it
+//!
+//! ```sh
+//! CARGO_PROFILE_RELEASE_LTO=fat \
+//!   cargo test -p iri-proto --release --features test-no-panic --test no_panic
+//!
+//! # …and the lie-check, which MUST fail to build:
+//! ! CARGO_PROFILE_RELEASE_LTO=fat \
+//!   cargo test -p iri-proto --release --features test-no-panic-lie --test no_panic
+//! ```
+#![cfg(feature = "test-no-panic")]
+
+// `no-panic` only proves anything once the optimizer has pruned provably-dead
+// panic branches, so the link-time assertion is applied **in release only**
+// (`cargo test --release …`). In debug the shims still run — exercising the
+// code — but without the link guard, which would otherwise false-positive.
+macro_rules! no_panic_shim {
+  ($(#[$meta:meta])* fn $name:ident ($($arg:tt)*) $(-> $ret:ty)? $body:block) => {
+    $(#[$meta])*
+    #[cfg_attr(not(debug_assertions), no_panic::no_panic)]
+    #[inline(never)]
+    fn $name($($arg)*) $(-> $ret)? {
+      ::core::hint::black_box($body)
+    }
+  };
+}
+
+use core::hint::black_box;
+use iri_proto::{Iri, IriAuthority, IriHost, IriRef, uri, validate};
+
+fn authority_sum(auth: IriAuthority<'_>) -> usize {
+  let mut sum = auth.as_str().len();
+  sum = sum.wrapping_add(usize::from(auth.is_ascii()));
+  sum = sum.wrapping_add(auth.userinfo().map_or(0, str::len));
+  sum = sum.wrapping_add(auth.host_str().len());
+  let host = auth.host();
+  sum = sum.wrapping_add(host.as_str().len());
+  sum = sum.wrapping_add(usize::from(host.is_ascii()));
+  sum = sum.wrapping_add(auth.port_str().map_or(0, str::len));
+  if let Ok(Some(port)) = auth.port() {
+    sum = sum.wrapping_add(usize::from(port));
+  }
+  sum
+}
+
+no_panic_shim! {
+  /// Shim over `Iri::parse` and all `Iri`, `IriAuthority`, and `IriHost` accessors.
+  fn shim_iri_parse(s: &str, scheme_cmp: &str) -> usize {
+    match Iri::parse(s) {
+      Ok(iri) => {
+        let mut sum = iri.as_str().len();
+        sum = sum.wrapping_add(usize::from(iri.is_ascii()));
+        sum = sum.wrapping_add(iri.as_ref_iri().as_str().len());
+        sum = sum.wrapping_add(iri.scheme().len());
+        sum = sum.wrapping_add(usize::from(iri.scheme_is(scheme_cmp)));
+        if let Some(auth) = iri.authority() {
+          sum = sum.wrapping_add(authority_sum(auth));
+        }
+        sum = sum.wrapping_add(iri.path().len());
+        sum = sum.wrapping_add(iri.query().map_or(0, str::len));
+        sum = sum.wrapping_add(iri.fragment().map_or(0, str::len));
+        sum
+      }
+      Err(err) => err.at(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `IriRef::parse`, `TryFrom<IriRef> for Iri`, and all `IriRef` accessors.
+  fn shim_iri_ref_parse(s: &str, scheme_cmp: &str) -> usize {
+    match IriRef::parse(s) {
+      Ok(ir) => {
+        let mut sum = ir.as_str().len();
+        sum = sum.wrapping_add(usize::from(ir.is_ascii()));
+        sum = sum.wrapping_add(usize::from(ir.is_relative()));
+        sum = sum.wrapping_add(usize::from(ir.as_iri().is_some()));
+        sum = sum.wrapping_add(usize::from(Iri::try_from(ir).is_ok()));
+        sum = sum.wrapping_add(ir.scheme().map_or(0, str::len));
+        sum = sum.wrapping_add(usize::from(ir.scheme_is(scheme_cmp)));
+        if let Some(auth) = ir.authority() {
+          sum = sum.wrapping_add(authority_sum(auth));
+        }
+        sum = sum.wrapping_add(ir.path().len());
+        sum = sum.wrapping_add(ir.query().map_or(0, str::len));
+        sum = sum.wrapping_add(ir.fragment().map_or(0, str::len));
+        sum
+      }
+      Err(err) => err.at(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `IriAuthority::parse` and all `IriAuthority` and `IriHost` accessors.
+  fn shim_iri_authority_parse(s: &str) -> usize {
+    match IriAuthority::parse(s) {
+      Ok(auth) => authority_sum(auth),
+      Err(err) => err.at(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `validate::{iri, iri_reference, absolute_iri, irelative_ref, iauthority, iuserinfo, ireg_name, ipath, ifragment}`.
+  fn shim_validate_iri(s: &str) -> usize {
+    let mut mask = 0usize;
+    if validate::iri(s).is_ok() {
+      mask |= 1 << 0;
+    }
+    if validate::iri_reference(s).is_ok() {
+      mask |= 1 << 1;
+    }
+    if validate::absolute_iri(s).is_ok() {
+      mask |= 1 << 2;
+    }
+    if validate::irelative_ref(s).is_ok() {
+      mask |= 1 << 3;
+    }
+    if validate::iauthority(s).is_ok() {
+      mask |= 1 << 4;
+    }
+    if validate::iuserinfo(s).is_ok() {
+      mask |= 1 << 5;
+    }
+    if validate::ireg_name(s).is_ok() {
+      mask |= 1 << 6;
+    }
+    if validate::ipath(s).is_ok() {
+      mask |= 1 << 7;
+    }
+    if validate::ifragment(s).is_ok() {
+      mask |= 1 << 8;
+    }
+    mask
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `validate::iquery` and the three RFC 3987 / bidi scalar predicates.
+  fn shim_validate_iquery(s: &str, ch: char) -> usize {
+    let mut acc = usize::from(validate::iquery(s).is_ok());
+    acc = acc.wrapping_add(usize::from(validate::is_ucschar(ch)));
+    acc = acc.wrapping_add(usize::from(validate::is_iprivate(ch)));
+    acc = acc.wrapping_add(usize::from(validate::is_bidi_format_char(ch)));
+    acc
+  }
+}
+
+no_panic_shim! {
+  /// Shim over zero-reparse `From<uri_proto::*>` upcasts.
+  fn shim_from_uri_upcast(s: &str) -> usize {
+    let mut sum = 0usize;
+    if let Ok(u) = uri::Uri::parse(s) {
+      let iri = Iri::from(u);
+      sum = sum.wrapping_add(iri.as_str().len());
+      sum = sum.wrapping_add(usize::from(iri.is_ascii()));
+      if let Some(auth) = iri.authority() {
+        sum = sum.wrapping_add(authority_sum(auth));
+      }
+    }
+    if let Ok(ur) = uri::UriRef::parse(s) {
+      let iref = IriRef::from(ur);
+      sum = sum.wrapping_add(iref.path().len());
+    }
+    if let Ok(a) = uri::Authority::parse(s) {
+      let ia = IriAuthority::from(a);
+      let ih = IriHost::from(a.host());
+      sum = sum.wrapping_add(ia.host_str().len());
+      sum = sum.wrapping_add(ih.as_str().len());
+    }
+    sum
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `has_bidi_format_chars` across `Iri`, `IriRef`, and `IriAuthority`.
+  fn shim_has_bidi(s: &str) -> usize {
+    let mut bits = 0usize;
+    if let Ok(iri) = Iri::parse(s) {
+      if iri.has_bidi_format_chars() {
+        bits |= 1 << 0;
+      }
+      if let Some(auth) = iri.authority()
+        && auth.has_bidi_format_chars()
+      {
+        bits |= 1 << 1;
+      }
+    }
+    if let Ok(ir) = IriRef::parse(s)
+      && ir.has_bidi_format_chars()
+    {
+      bits |= 1 << 2;
+    }
+    if let Ok(auth) = IriAuthority::parse(s)
+      && auth.has_bidi_format_chars()
+    {
+      bits |= 1 << 3;
+    }
+    bits
+  }
+}
+
+#[test]
+fn iri_parse_is_panic_free() {
+  for s in [
+    "http://ü@résumé.example.org:8080/a/b?q=\u{E000}#f",
+    "https://192.0.2.1:443/",
+    "http://[2001:db8::1]:80/é",
+    "http://[v1.fe80:a]/é",
+    "mailto:user@example.com",
+    "http://東京.jp:99999999999999999999/",
+  ] {
+    assert!(shim_iri_parse(black_box(s), black_box("http")) > 0);
+  }
+  assert_eq!(shim_iri_parse(black_box("é:foo"), black_box("http")), 0);
+  assert_eq!(
+    shim_iri_parse(black_box("http://h/é%2"), black_box("http")),
+    11
+  );
+}
+
+#[test]
+fn iri_ref_parse_is_panic_free() {
+  for s in [
+    "//ü@[::1]:8080/パス?q#f",
+    "/a/é?q#f",
+    "./é:foo",
+    "http://résumé.example.org/",
+    "?q=\u{E000}",
+    "#フラグ",
+  ] {
+    assert!(shim_iri_ref_parse(black_box(s), black_box("https")) > 0);
+  }
+  assert_eq!(shim_iri_ref_parse(black_box(""), black_box("https")), 2);
+  assert_eq!(
+    shim_iri_ref_parse(black_box("é:foo"), black_box("https")),
+    2
+  );
+}
+
+#[test]
+fn iri_authority_parse_is_panic_free() {
+  for s in [
+    "üser:pw@東京.jp:443",
+    "127.0.0.1:8080",
+    "[::1]:9001",
+    "[v1.a]:",
+    "résumé.example.org",
+  ] {
+    assert!(shim_iri_authority_parse(black_box(s)) > 0);
+  }
+  assert_eq!(shim_iri_authority_parse(black_box("")), 2);
+  assert_eq!(shim_iri_authority_parse(black_box("a é@c")), 1);
+}
+
+#[test]
+fn validators_and_upcasts_are_panic_free() {
+  for s in [
+    "http://東京.jp/パス?q=\u{E000}#f",
+    "http://東京.jp/パス?q=\u{E000}",
+    "/パス/é",
+    "üser:pw@東京.jp:8080",
+    "é:foo",
+  ] {
+    let _ = black_box(shim_validate_iri(black_box(s)));
+  }
+  assert!(shim_validate_iquery(black_box("k=\u{E000}&v=é"), black_box('\u{202E}')) > 0);
+  assert_eq!(shim_validate_iquery(black_box("a#b"), black_box('A')), 0);
+
+  for s in [
+    "http://u@example.com:8080/a?q#f",
+    "//[::1]/p",
+    "192.0.2.1:80",
+    "[v1.a]",
+  ] {
+    assert!(shim_from_uri_upcast(black_box(s)) > 0);
+  }
+
+  assert_eq!(
+    shim_has_bidi(black_box("http://example.com/\u{202E}")),
+    0b0101
+  );
+  assert_eq!(shim_has_bidi(black_box("a\u{2066}b.example")), 0b1100);
+  assert_eq!(shim_has_bidi(black_box("http://example.com/ascii")), 0);
+}
+
+// ── the lie-check: this file's own guard against going vacuous ────────────────
+#[cfg(feature = "test-no-panic-lie")]
+no_panic_shim! {
+  /// A shim with a REACHABLE panic, fed the same way the real ones are.
+  #[allow(clippy::indexing_slicing)]
+  fn shim_lie(input: &[u8]) -> u8 {
+    input[0]
+  }
+}
+
+/// Building this test with `--features test-no-panic-lie --release` MUST FAIL to
+/// link. See the module doc above.
+#[cfg(feature = "test-no-panic-lie")]
+#[test]
+fn the_link_proof_is_not_vacuous() {
+  assert_eq!(shim_lie(black_box(b"x")), b'x');
+}

@@ -1109,6 +1109,12 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
         run: cargo test -p uri-proto --release --features test-no-panic --test no_panic
+      # iri-proto needs fat LTO for the same reason: its shims drive parsers,
+      # validators, and upcasts across the crate boundary from `tests/no_panic.rs`.
+      - name: no-panic link-time verification — iri-proto (release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p iri-proto --release --features test-no-panic --test no_panic
       # MUST-FAIL, and it is what makes every step above mean anything.
       # `no-panic` proves a shim panic-free by failing the LINK, so a shim that
       # was never instantiated over opaque input passes with an EMPTY proof and
@@ -1160,7 +1166,7 @@ jobs:
       # the negation needs its own `||` guard or a lie-check that BUILT would sail
       # past. And stderr is redirected into the log rather than to /dev/null,
       # because the marker is on it.
-      - name: no-panic lie-checks — the six link proofs must not be vacuous (MUST FAIL)
+      - name: no-panic lie-checks — the seven link proofs must not be vacuous (MUST FAIL)
         run: |
           # $1 is the crate; anything after it is an env assignment for that
           # crate's build, which is how the fat-LTO crates keep the profile their
@@ -1189,6 +1195,7 @@ jobs:
           lie_check http-semantics CARGO_PROFILE_RELEASE_LTO=fat
           lie_check formdata-proto CARGO_PROFILE_RELEASE_LTO=fat
           lie_check uri-proto CARGO_PROFILE_RELEASE_LTO=fat
+          lie_check iri-proto CARGO_PROFILE_RELEASE_LTO=fat
       # MUST-FAIL, and the same argument one flag over. `assert-contracts` turns
       # CALLER-CONTRACT violations into panics — a `now` that went backwards is
       # the one error routed there so far — so with it on, the link proof has to
@@ -1246,5 +1253,24 @@ jobs:
           cargo test -p uri-proto --release --test differential -- --ignored 2>&1 | tee "$log"
           grep -Eq '^test result: ok\. 3 passed; 0 failed;' "$log" || {
             echo "::error::uri-corpus did not report 3 passed tests"
+            exit 1
+          }
+
+  iri-corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run ignored differential corpora and require 1 passed
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test -p iri-proto --release --test differential -- --ignored 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" || {
+            echo "::error::iri-corpus did not report 1 passed tests"
             exit 1
           }
