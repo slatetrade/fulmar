@@ -854,3 +854,206 @@ fn heap_resolve_to_string() {
     Err(ResolveError::AuthoritylessDoubleSlash)
   );
 }
+
+#[test]
+fn table_d_normalize_and_eq_normalized_vectors() {
+  use crate::error::NormalizeError;
+
+  let norm_cases: [(NormalizeMode, &str, &str); 9] = [
+    (
+      NormalizeMode::Syntax,
+      "eXAMPLE://a/./b/../b/%63/%7bfoo%7d/ros%C3%A9",
+      "example://a/b/c/%7Bfoo%7D/rosé",
+    ),
+    (
+      NormalizeMode::Syntax,
+      "HTTP://www.EXAMPLE.com/",
+      "http://www.example.com/",
+    ),
+    (
+      NormalizeMode::Syntax,
+      "http://résumé.EXAMPLE.org/",
+      "http://résumé.EXAMPLE.org/",
+    ),
+    (
+      NormalizeMode::Syntax,
+      "http://r%c3%a9sum%C3%A9.EXAMPLE.org/",
+      "http://résumé.EXAMPLE.org/",
+    ),
+    (
+      NormalizeMode::Scheme,
+      "HTTP://résumé.example.org:0080",
+      "http://résumé.example.org/",
+    ),
+    (NormalizeMode::Scheme, "foo://東京.jp:", "foo://東京.jp/"),
+    (
+      NormalizeMode::Syntax,
+      "http://example.org/?\u{E000}&b=%EE%80%80",
+      "http://example.org/?\u{E000}&b=%EE%80%80",
+    ),
+    (
+      NormalizeMode::Syntax,
+      "http://example.org/%e2%80%ae/%e2%81%a6",
+      "http://example.org/%E2%80%AE/%E2%81%A6",
+    ),
+    (
+      NormalizeMode::Syntax,
+      "http://%31%32%37%2e%30%2e%30%2e%31/",
+      "http://127.0.0.1/",
+    ),
+  ];
+
+  for (mode, input, want) in norm_cases {
+    let iri = Iri::parse(input).unwrap();
+    let max_len = iri.normalized_max_len(mode);
+    assert!(max_len >= want.len(), "{input}");
+
+    let mut short = [0xDDu8; 256];
+    let err = iri
+      .normalize_into(mode, &mut short[..max_len - 1])
+      .unwrap_err();
+    assert_eq!(
+      err,
+      NormalizeError::BufferTooSmall(crate::BufferTooSmall {
+        need: max_len,
+        have: max_len - 1,
+      })
+    );
+    assert!(short[..max_len - 1].iter().all(|&b| b == 0xDD));
+
+    let mut buf = [0u8; 256];
+    let normalized = iri.normalize_into(mode, &mut buf[..max_len]).unwrap();
+    assert_eq!(normalized.as_str(), want, "{input}");
+
+    let reparsed = Iri::parse(normalized.as_str()).unwrap();
+    assert_eq!(normalized.scheme(), reparsed.scheme());
+    assert_eq!(normalized.authority(), reparsed.authority());
+    assert_eq!(
+      normalized.authority().map(|a| a.host()),
+      reparsed.authority().map(|a| a.host())
+    );
+    assert_eq!(normalized.path(), reparsed.path());
+    assert_eq!(normalized.query(), reparsed.query());
+    assert_eq!(normalized.fragment(), reparsed.fragment());
+    assert_eq!(normalized.is_ascii(), reparsed.is_ascii());
+
+    if input == "http://%31%32%37%2e%30%2e%30%2e%31/" {
+      assert_eq!(
+        normalized.authority().unwrap().host(),
+        IriHost::Ipv4("127.0.0.1")
+      );
+    }
+  }
+
+  // AuthoritylessDoubleSlash takes precedence over BufferTooSmall, even with empty out.
+  let bad = Iri::parse("s:/%2e//é").unwrap();
+  let mut empty = [];
+  assert_eq!(
+    bad
+      .normalize_into(NormalizeMode::Syntax, &mut empty)
+      .unwrap_err(),
+    NormalizeError::AuthoritylessDoubleSlash
+  );
+
+  // Table D eq_normalized vectors
+  let eq_cases: [(NormalizeMode, &str, &str, bool); 9] = [
+    (
+      NormalizeMode::Syntax,
+      "example://a/b/c/%7Bfoo%7D/rosé",
+      "eXAMPLE://a/./b/../b/%63/%7bfoo%7d/ros%C3%A9",
+      true,
+    ),
+    (
+      NormalizeMode::Syntax,
+      "http://résumé.EXAMPLE.org/",
+      "http://r%c3%a9sum%C3%A9.EXAMPLE.org/",
+      true,
+    ),
+    (
+      NormalizeMode::Syntax,
+      "http://résumé.EXAMPLE.org/",
+      "http://résumé.example.org/",
+      false,
+    ),
+    (
+      NormalizeMode::Scheme,
+      "http://résumé.example.org:0080",
+      "HTTP://r%C3%A9sum%c3%a9.example.org:/",
+      true,
+    ),
+    (
+      NormalizeMode::Syntax,
+      "http://example.org/?\u{E000}",
+      "http://example.org/?%EE%80%80",
+      false,
+    ),
+    (
+      NormalizeMode::Syntax,
+      "http://example.org/\u{202E}",
+      "http://example.org/%E2%80%AE",
+      false,
+    ),
+    (
+      NormalizeMode::Syntax,
+      "http://example.org/%e2%80%ae",
+      "http://example.org/%E2%80%AE",
+      true,
+    ),
+    (NormalizeMode::Syntax, "s:/.//é", "s:/b/..//%c3%a9", true),
+    (NormalizeMode::Syntax, "s:/.//é", "s://é", false),
+  ];
+
+  for (mode, a_s, b_s, want) in eq_cases {
+    let a = Iri::parse(a_s).unwrap();
+    let b = Iri::parse(b_s).unwrap();
+    assert_eq!(a.eq_normalized(&b, mode), want, "{a_s} vs {b_s}");
+    assert_eq!(b.eq_normalized(&a, mode), want, "{b_s} vs {a_s}");
+    assert!(a.eq_normalized(&a, mode));
+    assert!(b.eq_normalized(&b, mode));
+  }
+
+  // IPv6 & IPvFuture lowercasing + default ports (https/ws/wss).
+  let v6 = Iri::parse("HTTPS://[2001:DB8::ABCD]:0443").unwrap();
+  let mut buf = [0u8; 64];
+  let n6 = v6.normalize_into(NormalizeMode::Scheme, &mut buf).unwrap();
+  assert_eq!(n6.as_str(), "https://[2001:db8::abcd]/");
+  assert_eq!(
+    n6.authority().unwrap().host(),
+    IriHost::Ipv6("2001:db8::abcd")
+  );
+  assert!(v6.eq_normalized(&n6, NormalizeMode::Scheme));
+
+  let ws = Iri::parse("WS://example.com:80").unwrap();
+  let wss = Iri::parse("WSS://example.com:443").unwrap();
+  assert_eq!(
+    ws.normalize_into(NormalizeMode::Scheme, &mut buf)
+      .unwrap()
+      .as_str(),
+    "ws://example.com/"
+  );
+  assert_eq!(
+    wss
+      .normalize_into(NormalizeMode::Scheme, &mut buf)
+      .unwrap()
+      .as_str(),
+    "wss://example.com/"
+  );
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn heap_normalize_to_string() {
+  use crate::error::NormalizeError;
+
+  let iri = Iri::parse("HTTP://résumé.example.org:0080/a/../%62").unwrap();
+  assert_eq!(
+    iri.normalize_to_string(NormalizeMode::Scheme),
+    Ok(std::string::String::from("http://résumé.example.org/b"))
+  );
+
+  let bad = Iri::parse("s:/%2e//é").unwrap();
+  assert_eq!(
+    bad.normalize_to_string(NormalizeMode::Syntax),
+    Err(NormalizeError::AuthoritylessDoubleSlash)
+  );
+}

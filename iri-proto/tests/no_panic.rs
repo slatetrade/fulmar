@@ -22,7 +22,10 @@
 //! - `has_bidi_format_chars` across `Iri`, `IriRef`, and `IriAuthority`;
 //! - RFC 3987 §3.1 IRI-to-URI (`uri_len`, `as_uri`, `write_uri_into`, `to_uri_into`);
 //! - RFC 3987 §3.2 URI-to-IRI (`from_uri_len`, `from_uri_into`);
-//! - RFC 3987 §6.5 / RFC 3986 §5.2 reference resolution (`resolved_max_len`, `resolve_into`).
+//! - RFC 3987 §6.5 / RFC 3986 §5.2 reference resolution (`resolved_max_len`, `resolve_into`);
+//! - RFC 3987 §5.3 normalisation and bufferless `eq_normalized` (`normalized_max_len`,
+//!   `normalize_into`, `eq_normalized`);
+//! - IRI percent-encoding (`pct::encoded_len`, `pct::encode_into`).
 //!
 //! **What is NOT shimmed:**
 //! - `Display` and `Debug` implementations (`core::fmt::Formatter` internals);
@@ -56,7 +59,10 @@ macro_rules! no_panic_shim {
 }
 
 use core::hint::black_box;
-use iri_proto::{Iri, IriAuthority, IriHost, IriRef, ResolveError, uri, validate};
+use iri_proto::{
+  Iri, IriAuthority, IriHost, IriRef, NormalizeError, NormalizeMode, ResolveError, pct, uri,
+  validate,
+};
 
 fn authority_sum(auth: IriAuthority<'_>) -> usize {
   let mut sum = auth.as_str().len();
@@ -554,6 +560,135 @@ fn iri_resolution_is_panic_free() {
     let _ = black_box(shim_iri_resolve_into(
       black_box(base),
       black_box(reference),
+      black_box(tiny.as_mut_slice()),
+    ));
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Iri::normalized_max_len`.
+  fn shim_iri_normalized_max_len(s: &str, mode: NormalizeMode) -> usize {
+    match Iri::parse(s) {
+      Ok(iri) => iri.normalized_max_len(mode),
+      Err(err) => err.at(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Iri::normalize_into`.
+  fn shim_iri_normalize_into(s: &str, mode: NormalizeMode, out: &mut [u8]) -> usize {
+    let iri = match Iri::parse(s) {
+      Ok(iri) => iri,
+      Err(err) => return err.at(),
+    };
+    match iri.normalize_into(mode, out) {
+      Ok(norm) => {
+        let mut sum = norm.as_str().len().wrapping_add(usize::from(norm.is_ascii()));
+        if let Some(auth) = norm.authority() {
+          sum = sum.wrapping_add(authority_sum(auth));
+        }
+        sum
+      }
+      Err(NormalizeError::BufferTooSmall(err)) => err.need,
+      Err(NormalizeError::AuthoritylessDoubleSlash) => 1,
+      Err(_) => 2,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Iri::eq_normalized`.
+  fn shim_iri_eq_normalized(a: &str, b: &str, mode: NormalizeMode) -> bool {
+    let Ok(ia) = Iri::parse(a) else {
+      return false;
+    };
+    let Ok(ib) = Iri::parse(b) else {
+      return false;
+    };
+    ia.eq_normalized(&ib, mode)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `pct::encoded_len`.
+  fn shim_iri_pct_encoded_len(input: &str, set: pct::IriEncodeSet) -> Option<usize> {
+    pct::encoded_len(input, set)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `pct::encode_into`.
+  fn shim_iri_pct_encode_into(input: &str, set: pct::IriEncodeSet, out: &mut [u8]) -> usize {
+    match pct::encode_into(input, set, out) {
+      Ok(n) => n,
+      Err(err) => err.need,
+    }
+  }
+}
+
+#[test]
+fn iri_normalize_and_pct_are_panic_free() {
+  let mut out = [0u8; 128];
+  let mut tiny = [0u8; 2];
+
+  for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+    for s in [
+      "eXAMPLE://a/./b/../b/%63/%7bfoo%7d/ros%C3%A9",
+      "HTTP://résumé.example.org:0080",
+      "http://%31%32%37%2e%30%2e%30%2e%31/",
+      "http://example.org/%e2%80%ae/%EE%80%80?%EE%80%80",
+      "s:/%2e//é",
+      "HTTPS://[2001:DB8::1]:443",
+      "1bad",
+    ] {
+      let _ = black_box(shim_iri_normalized_max_len(black_box(s), black_box(mode)));
+      let _ = black_box(shim_iri_normalize_into(
+        black_box(s),
+        black_box(mode),
+        black_box(out.as_mut_slice()),
+      ));
+      let _ = black_box(shim_iri_normalize_into(
+        black_box(s),
+        black_box(mode),
+        black_box(tiny.as_mut_slice()),
+      ));
+    }
+
+    assert!(shim_iri_eq_normalized(
+      black_box("http://résumé.EXAMPLE.org/"),
+      black_box("http://r%c3%a9sum%C3%A9.EXAMPLE.org/"),
+      black_box(mode),
+    ));
+    assert!(shim_iri_eq_normalized(
+      black_box("s:/.//é"),
+      black_box("s:/b/..//%c3%a9"),
+      black_box(mode),
+    ));
+    assert!(!shim_iri_eq_normalized(
+      black_box("s:/.//é"),
+      black_box("s://é"),
+      black_box(mode),
+    ));
+  }
+
+  for (input, set) in [
+    ("café 100%/a?b#c", pct::IUNRESERVED),
+    ("üser:p@ss", pct::IUSERINFO),
+    ("bücher.de:80/a", pct::IREG_NAME),
+    ("/パス/a b/\u{E000}/\u{202E}", pct::IPATH),
+    ("q=東京&p=\u{E000}&b=\u{202E}", pct::IQUERY),
+    ("résumé/\u{E000}#frag", pct::IFRAGMENT),
+  ] {
+    let _ = black_box(shim_iri_pct_encoded_len(black_box(input), black_box(set)));
+    let _ = black_box(shim_iri_pct_encode_into(
+      black_box(input),
+      black_box(set),
+      black_box(out.as_mut_slice()),
+    ));
+    let _ = black_box(shim_iri_pct_encode_into(
+      black_box(input),
+      black_box(set),
       black_box(tiny.as_mut_slice()),
     ));
   }

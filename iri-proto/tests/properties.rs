@@ -1,7 +1,10 @@
 //! Property-based tests for RFC 3987 IRI parsing, validation, and zero-reparse
 //! `From<uri_proto::*>` conversions.
 
-use iri_proto::{Iri, IriAuthority, IriHost, IriRef, PortTooLarge, ResolveError, uri, validate};
+use iri_proto::{
+  Iri, IriAuthority, IriHost, IriRef, NormalizeError, NormalizeMode, PortTooLarge, ResolveError,
+  pct, uri, validate,
+};
 use proptest::prelude::*;
 
 fn is_borrowed_from(whole: &str, part: &str) -> bool {
@@ -438,6 +441,74 @@ proptest! {
         );
       }
       Err(other) => panic!("unexpected resolve error {other:?}"),
+    }
+  }
+
+  #[test]
+  fn iri_normalize_is_idempotent_and_agrees_with_eq_normalized(s in arb_valid_iri()) {
+    let iri = Iri::parse(&s).expect("generated IRI parses");
+    for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+      assert!(iri.eq_normalized(&iri, mode));
+      let max_len = iri.normalized_max_len(mode);
+      let mut buf = vec![0u8; max_len];
+      match iri.normalize_into(mode, &mut buf) {
+        Ok(norm) => {
+          assert!(iri.eq_normalized(&norm, mode));
+          assert!(norm.eq_normalized(&iri, mode));
+          let reparsed = Iri::parse(norm.as_str()).expect("normalized IRI parses");
+          assert_eq!(norm, reparsed);
+          assert_eq!(norm.is_ascii(), reparsed.is_ascii());
+
+          let mut buf2 = vec![0u8; norm.normalized_max_len(mode)];
+          let norm2 = norm
+            .normalize_into(mode, &mut buf2)
+            .expect("second normalize succeeds");
+          assert_eq!(norm2.as_str(), norm.as_str());
+
+          #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+          assert_eq!(iri.normalize_to_string(mode).as_deref(), Ok(norm.as_str()));
+        }
+        Err(NormalizeError::AuthoritylessDoubleSlash) => {
+          let mut empty = [];
+          assert_eq!(
+            iri.normalize_into(mode, &mut empty).unwrap_err(),
+            NormalizeError::AuthoritylessDoubleSlash
+          );
+        }
+        Err(other) => panic!("unexpected normalize error {other:?}"),
+      }
+    }
+  }
+
+  #[test]
+  fn iri_pct_encode_produces_valid_component_and_exact_len(s in "\\PC{0,48}") {
+    let validators: [(pct::IriEncodeSet, fn(&str) -> Result<(), iri_proto::IriError>); 5] = [
+      (pct::IUSERINFO, validate::iuserinfo),
+      (pct::IREG_NAME, validate::ireg_name),
+      (pct::IPATH, validate::ipath),
+      (pct::IQUERY, validate::iquery),
+      (pct::IFRAGMENT, validate::ifragment),
+    ];
+    for (set, validator) in validators {
+      let need = pct::encoded_len(&s, set).expect("small string fits usize");
+      let mut buf = vec![0u8; need];
+      let n = pct::encode_into(&s, set, &mut buf).expect("exact buffer fits");
+      assert_eq!(n, need);
+      let out = core::str::from_utf8(&buf[..n]).expect("valid UTF-8");
+      assert_eq!(pct::encode(&s, set).to_string(), out);
+      assert_eq!(validator(out), Ok(()));
+      // No bidi formatting control ever survives unencoded.
+      assert!(!out.chars().any(validate::is_bidi_format_char));
+
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      {
+        let cow = pct::encode_to_cow(&s, set);
+        assert_eq!(cow.as_ref(), out);
+        assert_eq!(
+          matches!(cow, std::borrow::Cow::Borrowed(_)),
+          need == s.len()
+        );
+      }
     }
   }
 }
