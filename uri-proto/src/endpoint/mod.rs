@@ -140,6 +140,7 @@ impl<'a> Endpoint<'a> {
     Self::from_uri_inner(uri, false)
   }
 
+  #[inline]
   pub(crate) fn from_uri_inner(uri: Uri<'a>, reject_query: bool) -> Result<Self, EndpointError> {
     let Some(scheme) = Scheme::parse(uri.scheme()) else {
       return Err(EndpointError::new(EndpointErrorKind::UnsupportedScheme, 0));
@@ -218,11 +219,13 @@ impl<'a> Endpoint<'a> {
   }
 
   /// The port as written, else the scheme's default. Always in `1..=65535`.
+  #[inline]
   pub const fn port(&self) -> u16 {
     self.port
   }
 
   /// `RegName` (non-empty, no `%`), `Ipv4`, or `Ipv6`; never `IpvFuture`.
+  #[inline]
   pub fn host(&self) -> Host<'a> {
     if let Some(auth) = self.uri.authority() {
       auth.host()
@@ -239,6 +242,7 @@ impl<'a> Endpoint<'a> {
   /// filtering is performed, literals should be converted to numeric form and
   /// filtered based on the numeric value, and not on a prefix or suffix of the
   /// string form."
+  #[inline]
   pub fn host_for_dial(&self) -> &'a str {
     self.host().as_str()
   }
@@ -272,6 +276,7 @@ impl<'a> Endpoint<'a> {
     self.uri.query()
   }
 
+  #[inline]
   pub(crate) fn path_offset(&self) -> usize {
     let auth_len = self.uri.authority().map_or(0, |auth| auth.as_str().len());
     self
@@ -284,6 +289,7 @@ impl<'a> Endpoint<'a> {
 
   /// Verbatim: the path, then `?` and the query when present. It may be empty
   /// (`https://h`) or start with `?` (`https://h?q`).
+  #[inline]
   pub fn path_and_query(&self) -> &'a str {
     let start = self.path_offset();
     self.uri.as_str().get(start..).unwrap_or_default()

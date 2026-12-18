@@ -77,6 +77,7 @@ impl<'a> UriRef<'a> {
   }
 
   /// RFC 3986 §4.2: no scheme.
+  #[inline]
   pub fn is_relative(&self) -> bool {
     (self.flags & FLAG_SCHEME) == 0
   }
@@ -107,6 +108,7 @@ impl<'a> UriRef<'a> {
   }
 
   /// RFC 3986 §3.2. `Some` with an empty authority for `//` and for `file:///p`.
+  #[inline]
   pub fn authority(&self) -> Option<Authority<'a>> {
     if (self.flags & FLAG_AUTHORITY) == 0 {
       return None;
@@ -127,6 +129,7 @@ impl<'a> UriRef<'a> {
   }
 
   /// RFC 3986 §3.3, any of the five productions; may be empty.
+  #[inline]
   pub fn path(&self) -> &'a str {
     let path_start = if (self.flags & FLAG_AUTHORITY) != 0 {
       self.authority_end
@@ -139,6 +142,7 @@ impl<'a> UriRef<'a> {
   }
 
   /// RFC 3986 §3.4, after its `?`. `None` with no `?`; `Some("")` for a trailing `?`.
+  #[inline]
   pub fn query(&self) -> Option<&'a str> {
     if (self.flags & FLAG_QUERY) == 0 {
       None
@@ -152,6 +156,7 @@ impl<'a> UriRef<'a> {
   }
 
   /// RFC 3986 §3.5, after its `#`. `None` with no `#`; `Some("")` for a trailing `#`.
+  #[inline]
   pub fn fragment(&self) -> Option<&'a str> {
     if (self.flags & FLAG_FRAGMENT) == 0 {
       None
@@ -213,6 +218,7 @@ impl<'a> Uri<'a> {
   }
 
   /// RFC 3986 §3.1 scheme, as written.
+  #[inline]
   pub fn scheme(&self) -> &'a str {
     slice_str(self.inner.input, 0, self.inner.scheme_end)
   }
@@ -223,21 +229,25 @@ impl<'a> Uri<'a> {
   }
 
   /// RFC 3986 §3.2 authority, when preceded by `//`.
+  #[inline]
   pub fn authority(&self) -> Option<Authority<'a>> {
     self.inner.authority()
   }
 
   /// RFC 3986 §3.3, any of the five productions; may be empty.
+  #[inline]
   pub fn path(&self) -> &'a str {
     self.inner.path()
   }
 
   /// RFC 3986 §3.4, after its `?`. `None` with no `?`; `Some("")` for a trailing `?`.
+  #[inline]
   pub fn query(&self) -> Option<&'a str> {
     self.inner.query()
   }
 
   /// RFC 3986 §3.5, after its `#`. `None` with no `#`; `Some("")` for a trailing `#`.
+  #[inline]
   pub fn fragment(&self) -> Option<&'a str> {
     self.inner.fragment()
   }
@@ -296,6 +306,7 @@ impl<'a> Authority<'a> {
   }
 
   /// RFC 3986 §3.2.1 userinfo, without its `@`.
+  #[inline]
   pub fn userinfo(&self) -> Option<&'a str> {
     if self.has_userinfo {
       Some(slice_str(self.input, 0, self.userinfo_at))
@@ -304,6 +315,7 @@ impl<'a> Authority<'a> {
     }
   }
 
+  #[inline]
   fn host_bounds(&self) -> (usize, usize) {
     let start = if self.has_userinfo {
       self.userinfo_at.saturating_add(1)
@@ -319,6 +331,7 @@ impl<'a> Authority<'a> {
   }
 
   /// RFC 3986 §3.2.2 host. The payload never carries brackets.
+  #[inline]
   pub fn host(&self) -> Host<'a> {
     let (start, end) = self.host_bounds();
     match self.host_kind {
@@ -338,12 +351,14 @@ impl<'a> Authority<'a> {
   }
 
   /// RFC 3986 §3.2.2 host, as written: an IP literal keeps its brackets.
+  #[inline]
   pub fn host_str(&self) -> &'a str {
     let (start, end) = self.host_bounds();
     slice_str(self.input, start, end)
   }
 
   /// RFC 3986 §3.2.3: `None` when absent, `Some("")` for `host:`, `Some("8080")` for digits.
+  #[inline]
   pub fn port_str(&self) -> Option<&'a str> {
     if self.has_port {
       Some(slice_str(
@@ -406,6 +421,7 @@ pub enum Host<'a> {
 
 impl<'a> Host<'a> {
   /// The payload. Never brackets; [`Authority::host_str`] is the bracketed form.
+  #[inline]
   pub const fn as_str(&self) -> &'a str {
     match *self {
       Self::RegName(s) | Self::Ipv4(s) | Self::Ipv6(s) | Self::IpvFuture(s) => s,
