@@ -313,7 +313,7 @@ fn resolve_to_string_works_on_heap_tiers() {
   );
 
   let big_seg = "a".repeat(1024);
-  let big_base_str = format!("https://h/{big_seg}/p");
+  let big_base_str = std::format!("https://h/{big_seg}/p");
   let big_base = Uri::parse(&big_base_str).unwrap();
   let short_ref = UriRef::parse("../0").unwrap();
   let compact = big_base.resolve_to_string(short_ref).unwrap();
