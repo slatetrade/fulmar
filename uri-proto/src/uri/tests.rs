@@ -241,4 +241,74 @@ fn host_kind_disambiguation_and_errors() {
     UriError::new(UriErrorKind::Percent, 1)
   );
   assert_eq!(slice_str("abc", 0, 3), "abc");
+  assert_eq!(ascii(b"abc"), "abc");
+  assert_eq!(ascii(&[0xFF]), "");
+}
+
+#[test]
+fn resolve_error_and_resolved_uri_debug_redaction_and_precedence() {
+  use core::error::Error as _;
+
+  let base = Uri::parse("SCHEMEMARK://USERMARK:PASSMARK@HOSTMARK:8080/DROPSEG/KEEPSEG").unwrap();
+  let ref_ = UriRef::parse("../NEWPATHMARK?QUERYMARK#FRAGMARK").unwrap();
+  let markers = [
+    "SCHEMEMARK",
+    "USERMARK",
+    "PASSMARK",
+    "HOSTMARK",
+    "8080",
+    "NEWPATHMARK",
+    "QUERYMARK",
+    "FRAGMARK",
+  ];
+  let max_len = base.resolved_max_len(ref_);
+  let mut buf = [0u8; 128];
+  let resolved = base.resolve_into(ref_, &mut buf[..max_len]).unwrap();
+  assert_withholds_all(&resolved, resolved.as_str().as_bytes(), &markers);
+
+  let mut tiny = [0xAAu8; 2];
+  let err_small = base.resolve_into(ref_, &mut tiny).unwrap_err();
+  assert_eq!(
+    err_small,
+    ResolveError::BufferTooSmall(crate::BufferTooSmall {
+      need: max_len,
+      have: 2,
+    })
+  );
+  assert!(err_small.source().is_some());
+  assert_eq!(tiny, [0xAAu8; 2]);
+  assert_withholds_all(&err_small, resolved.as_str().as_bytes(), &markers);
+  let disp_small = Rendered::new(format_args!("{err_small}"));
+  assert!(!disp_small.as_str().contains("MARK"));
+
+  // F12 precedence: AuthoritylessDoubleSlash wins over BufferTooSmall on &mut [].
+  let authless = Uri::parse("s:").unwrap();
+  let dbl = UriRef::parse(".///bar").unwrap();
+  let err_dbl = authless.resolve_into(dbl, &mut []).unwrap_err();
+  assert_eq!(err_dbl, ResolveError::AuthoritylessDoubleSlash);
+  assert!(err_dbl.source().is_none());
+  assert_withholds_all(&err_dbl, b"bar", &["bar"]);
+  let disp_dbl = Rendered::new(format_args!("{err_dbl}"));
+  assert_eq!(
+    disp_dbl.as_str(),
+    "resolved URI has no authority and path begins with '//'"
+  );
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn resolve_to_string_works_on_heap_tiers() {
+  let base = Uri::parse("http://u:p@a:80/b/c?q#f").unwrap();
+  let ref_ = UriRef::parse("../g?y#z").unwrap();
+  assert_eq!(
+    base.resolve_to_string(ref_).as_deref(),
+    Ok("http://u:p@a:80/g?y#z")
+  );
+
+  let authless = Uri::parse("s:").unwrap();
+  let dbl = UriRef::parse(".///bar").unwrap();
+  assert_eq!(
+    authless.resolve_to_string(dbl),
+    Err(ResolveError::AuthoritylessDoubleSlash)
+  );
 }

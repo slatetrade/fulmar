@@ -2,8 +2,8 @@
 
 use proptest::prelude::*;
 use uri_proto::{
-  Authority, BaseEndpoint, BufferTooSmall, DefaultPort, Endpoint, Host, PortTooLarge, Uri, UriRef,
-  pct, validate,
+  Authority, BaseEndpoint, BufferTooSmall, DefaultPort, Endpoint, Host, PortTooLarge, ResolveError,
+  Uri, UriRef, pct, validate,
 };
 
 fn is_borrowed_from(whole: &str, part: &str) -> bool {
@@ -780,5 +780,304 @@ proptest! {
       assert_eq!(jcow.as_ref(), jrt.to_string().as_str());
       assert_eq!(matches!(jcow, Cow::Borrowed(_)), jrt.as_str().is_some());
     }
+  }
+}
+
+fn rfc_remove_dot_segments(path: &str) -> String {
+  let mut inp = String::from(path);
+  let mut out = String::new();
+  while !inp.is_empty() {
+    if let Some(rest) = inp.strip_prefix("../") {
+      inp = String::from(rest);
+    } else if let Some(rest) = inp.strip_prefix("./") {
+      inp = String::from(rest);
+    } else if let Some(rest) = inp.strip_prefix("/./") {
+      inp = format!("/{rest}");
+    } else if inp == "/." {
+      inp = String::from("/");
+    } else if let Some(rest) = inp.strip_prefix("/../") {
+      inp = format!("/{rest}");
+      match out.rfind('/') {
+        Some(k) => out.truncate(k),
+        None => out.clear(),
+      }
+    } else if inp == "/.." {
+      inp = String::from("/");
+      match out.rfind('/') {
+        Some(k) => out.truncate(k),
+        None => out.clear(),
+      }
+    } else if inp == "." || inp == ".." {
+      inp.clear();
+    } else {
+      let start = usize::from(inp.starts_with('/'));
+      let k = inp[start..].find('/').map_or(inp.len(), |off| start + off);
+      out.push_str(&inp[..k]);
+      inp.drain(..k);
+    }
+  }
+  out
+}
+
+fn rfc_merge(base_has_auth: bool, base_path: &str, r_path: &str) -> String {
+  if base_has_auth && base_path.is_empty() {
+    format!("/{r_path}")
+  } else if let Some(k) = base_path.rfind('/') {
+    format!("{}{r_path}", &base_path[..=k])
+  } else {
+    String::from(r_path)
+  }
+}
+
+fn model_resolve(base: Uri<'_>, r: UriRef<'_>) -> Result<String, ResolveError> {
+  let b_auth = base.authority().map(|a| a.as_str());
+  let (t_scheme, t_auth, t_path, t_query) = if let Some(rs) = r.scheme() {
+    (
+      rs,
+      r.authority().map(|a| a.as_str()),
+      rfc_remove_dot_segments(r.path()),
+      r.query(),
+    )
+  } else if let Some(ra) = r.authority() {
+    (
+      base.scheme(),
+      Some(ra.as_str()),
+      rfc_remove_dot_segments(r.path()),
+      r.query(),
+    )
+  } else {
+    let rp = r.path();
+    let (tp, tq) = if rp.is_empty() {
+      (
+        String::from(base.path()),
+        r.query().or_else(|| base.query()),
+      )
+    } else if rp.starts_with('/') {
+      (rfc_remove_dot_segments(rp), r.query())
+    } else {
+      let merged = rfc_merge(b_auth.is_some(), base.path(), rp);
+      (rfc_remove_dot_segments(&merged), r.query())
+    };
+    (base.scheme(), b_auth, tp, tq)
+  };
+  let t_frag = r.fragment();
+
+  if t_auth.is_none() && t_path.starts_with("//") {
+    return Err(ResolveError::AuthoritylessDoubleSlash);
+  }
+
+  let mut out = String::new();
+  out.push_str(t_scheme);
+  out.push(':');
+  if let Some(a) = t_auth {
+    out.push_str("//");
+    out.push_str(a);
+  }
+  out.push_str(&t_path);
+  if let Some(q) = t_query {
+    out.push('?');
+    out.push_str(q);
+  }
+  if let Some(f) = t_frag {
+    out.push('#');
+    out.push_str(f);
+  }
+  Ok(out)
+}
+
+fn dot_path_strategy(leading_slash: bool) -> impl Strategy<Value = String> {
+  (
+    Just(leading_slash),
+    prop::collection::vec(
+      prop_oneof![
+        2 => Just(".".to_string()),
+        2 => Just("..".to_string()),
+        1 => Just("".to_string()),
+        2 => Just("a".to_string()),
+        1 => Just("%2e".to_string()),
+        1 => Just("g;x".to_string()),
+      ],
+      0..=5,
+    ),
+  )
+    .prop_map(|(lead, segs)| {
+      let mut out = String::new();
+      if lead {
+        out.push('/');
+      }
+      out.push_str(&segs.join("/"));
+      out
+    })
+}
+
+fn resolve_base_strategy() -> impl Strategy<Value = String> {
+  prop_oneof![
+    (
+      prop::sample::select(["http", "https", "s", "HTTP"].as_slice()),
+      prop::option::of(authority_strategy()),
+      prop_oneof![dot_path_strategy(true), dot_path_strategy(false)],
+      prop::option::of(pct_str_strategy(b"abc019/?=", 6)),
+      prop::option::of(pct_str_strategy(b"abc019/?", 4)),
+    )
+      .prop_map(|(scheme, auth, path, query, frag)| {
+        let mut out = format!("{scheme}:");
+        if let Some(a) = auth {
+          out.push_str("//");
+          out.push_str(&a);
+          if !path.is_empty() && !path.starts_with('/') {
+            out.push('/');
+          }
+        }
+        out.push_str(&path);
+        if let Some(q) = query {
+          out.push('?');
+          out.push_str(&q);
+        }
+        if let Some(f) = frag {
+          out.push('#');
+          out.push_str(&f);
+        }
+        out
+      }),
+    uri_like_strategy(),
+  ]
+}
+
+fn resolve_ref_strategy() -> impl Strategy<Value = String> {
+  prop_oneof![
+    (
+      prop::option::of(prop::sample::select(["http", "x", "s"].as_slice())),
+      prop::option::of(authority_strategy()),
+      prop_oneof![dot_path_strategy(true), dot_path_strategy(false)],
+      prop::option::of(pct_str_strategy(b"abc019/?=", 6)),
+      prop::option::of(pct_str_strategy(b"abc019/?", 4)),
+    )
+      .prop_map(|(scheme, auth, path, query, frag)| {
+        let mut out = String::new();
+        if let Some(s) = scheme {
+          out.push_str(s);
+          out.push(':');
+        }
+        if let Some(a) = auth {
+          out.push_str("//");
+          out.push_str(&a);
+          if !path.is_empty() && !path.starts_with('/') {
+            out.push('/');
+          }
+        }
+        out.push_str(&path);
+        if let Some(q) = query {
+          out.push('?');
+          out.push_str(&q);
+        }
+        if let Some(f) = frag {
+          out.push('#');
+          out.push_str(&f);
+        }
+        out
+      }),
+    uri_like_strategy(),
+  ]
+}
+
+proptest! {
+  #![proptest_config(ProptestConfig {
+    failure_persistence: None,
+    ..ProptestConfig::default()
+  })]
+
+  #[test]
+  fn r5_resolve_into_matches_rfc_model_and_preserves_uri_invariants(
+    base_str in resolve_base_strategy(),
+    ref_str in resolve_ref_strategy(),
+  ) {
+    let Ok(base) = Uri::parse(&base_str) else {
+      return Ok(());
+    };
+    let Ok(ref_) = UriRef::parse(&ref_str) else {
+      return Ok(());
+    };
+
+    let want = model_resolve(base, ref_);
+    let max_len = base.resolved_max_len(ref_);
+
+    for fill in [0x00u8, b'/'] {
+      let mut out = vec![fill; max_len];
+      match (base.resolve_into(ref_, &mut out), &want) {
+        (Ok(u), Ok(want_str)) => {
+          prop_assert_eq!(u.as_str(), want_str.as_str());
+          prop_assert!(u.as_str().len() <= max_len);
+          check_uri_invariants(u.as_str(), u);
+
+          let reparsed = Uri::parse(u.as_str()).expect("resolved URI re-parses");
+          prop_assert_eq!(u.scheme(), reparsed.scheme());
+          prop_assert_eq!(u.path(), reparsed.path());
+          prop_assert_eq!(u.query(), reparsed.query());
+          prop_assert_eq!(u.fragment(), reparsed.fragment());
+          match (u.authority(), reparsed.authority()) {
+            (Some(a), Some(b)) => {
+              prop_assert_eq!(a.userinfo(), b.userinfo());
+              prop_assert_eq!(a.host_str(), b.host_str());
+              prop_assert_eq!(a.port_str(), b.port_str());
+              prop_assert_eq!(a.port(), b.port());
+              let same_variant = matches!(
+                (a.host(), b.host()),
+                (Host::RegName(x), Host::RegName(y))
+                  | (Host::Ipv4(x), Host::Ipv4(y))
+                  | (Host::Ipv6(x), Host::Ipv6(y))
+                  | (Host::IpvFuture(x), Host::IpvFuture(y)) if x == y
+              );
+              prop_assert!(same_variant);
+            }
+            (None, None) => {}
+            _ => panic!("authority presence mismatch on {:?}", u.as_str()),
+          }
+        }
+        (Err(e), Err(want_err)) => {
+          prop_assert_eq!(e, *want_err);
+          prop_assert!(out.iter().all(|&b| b == fill));
+        }
+        (left, right) => panic!("mismatch on {base_str:?} + {ref_str:?}: {left:?} vs {right:?}"),
+      }
+    }
+
+    if want.is_ok() && max_len > 0 {
+      let mut short = vec![0x5Au8; max_len - 1];
+      let err = base.resolve_into(ref_, &mut short).unwrap_err();
+      prop_assert_eq!(
+        err,
+        ResolveError::BufferTooSmall(BufferTooSmall {
+          need: max_len,
+          have: max_len - 1,
+        })
+      );
+      prop_assert!(short.iter().all(|&b| b == 0x5A));
+    }
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+proptest! {
+  #![proptest_config(ProptestConfig {
+    failure_persistence: None,
+    ..ProptestConfig::default()
+  })]
+
+  #[test]
+  fn r5_resolve_to_string_agrees_with_resolve_into(
+    base_str in resolve_base_strategy(),
+    ref_str in resolve_ref_strategy(),
+  ) {
+    let Ok(base) = Uri::parse(&base_str) else {
+      return Ok(());
+    };
+    let Ok(ref_) = UriRef::parse(&ref_str) else {
+      return Ok(());
+    };
+    let max_len = base.resolved_max_len(ref_);
+    let mut out = vec![0u8; max_len];
+    let into_res = base.resolve_into(ref_, &mut out).map(|u| u.as_str().to_string());
+    let str_res = base.resolve_to_string(ref_);
+    prop_assert_eq!(str_res, into_res);
   }
 }

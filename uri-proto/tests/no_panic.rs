@@ -15,8 +15,9 @@
 //! # Coverage
 //!
 //! Shims in this file cover:
-//! - [`Uri::parse`] and every accessor on `Uri`, `Authority`, and `Host`,
-//!   including `Authority::port`;
+//! - [`Uri::parse`], [`Uri::resolved_max_len`], [`Uri::resolve_into`], and
+//!   every accessor on `Uri`, `Authority`, and `Host`, including
+//!   `Authority::port`;
 //! - [`UriRef::parse`] and every accessor on `UriRef` (`is_relative`,
 //!   `as_uri`, `scheme`, `scheme_is`, `authority`, `path`, `query`, `fragment`);
 //! - [`Authority::parse`] and every accessor on `Authority` and `Host`;
@@ -30,7 +31,9 @@
 //! **What is NOT shimmed:**
 //! - every `Display` implementation (`core::fmt::Formatter` internals);
 //! - every `Debug` implementation;
-//! - heap helpers (allocations can panic on capacity overflow).
+//! - heap helpers (`Uri::resolve_to_string`, `RequestTarget::to_cow`,
+//!   `pct::encode_to_cow`, `pct::decode_to_vec`, `pct::decode_utf8`:
+//!   allocations can panic on capacity overflow).
 //!
 //! # Every argument goes through `black_box`
 //!
@@ -74,8 +77,8 @@ macro_rules! no_panic_shim {
 
 use core::hint::black_box;
 use uri_proto::{
-  Authority, BaseEndpoint, DefaultPort, Endpoint, EndpointErrorKind, JoinErrorKind, Uri, UriRef,
-  pct, validate,
+  Authority, BaseEndpoint, DefaultPort, Endpoint, EndpointErrorKind, JoinErrorKind, ResolveError,
+  Uri, UriRef, pct, validate,
 };
 
 fn authority_sum(auth: Authority<'_>) -> usize {
@@ -90,22 +93,24 @@ fn authority_sum(auth: Authority<'_>) -> usize {
   sum
 }
 
+fn uri_sum(u: Uri<'_>, scheme_cmp: &str) -> usize {
+  let mut sum = u.as_str().len();
+  sum = sum.wrapping_add(u.scheme().len());
+  sum = sum.wrapping_add(usize::from(u.scheme_is(scheme_cmp)));
+  if let Some(auth) = u.authority() {
+    sum = sum.wrapping_add(authority_sum(auth));
+  }
+  sum = sum.wrapping_add(u.path().len());
+  sum = sum.wrapping_add(u.query().map_or(0, str::len));
+  sum = sum.wrapping_add(u.fragment().map_or(0, str::len));
+  sum
+}
+
 no_panic_shim! {
   /// Shim over `Uri::parse` and all `Uri`, `Authority`, and `Host` accessors.
   fn shim_uri_parse(s: &str, scheme_cmp: &str) -> usize {
     match Uri::parse(s) {
-      Ok(u) => {
-        let mut sum = u.as_str().len();
-        sum = sum.wrapping_add(u.scheme().len());
-        sum = sum.wrapping_add(usize::from(u.scheme_is(scheme_cmp)));
-        if let Some(auth) = u.authority() {
-          sum = sum.wrapping_add(authority_sum(auth));
-        }
-        sum = sum.wrapping_add(u.path().len());
-        sum = sum.wrapping_add(u.query().map_or(0, str::len));
-        sum = sum.wrapping_add(u.fragment().map_or(0, str::len));
-        sum
-      }
+      Ok(u) => uri_sum(u, scheme_cmp),
       Err(err) => err.at(),
     }
   }
@@ -469,6 +474,85 @@ fn endpoint_and_base_join_are_panic_free() {
       black_box("orders"),
       black_box(tiny.as_mut_slice())
     ) > 0
+  );
+}
+
+no_panic_shim! {
+  /// Shim over `Uri::resolved_max_len`.
+  fn shim_resolved_max_len(base: &str, reference: &str) -> usize {
+    let Ok(b) = Uri::parse(base) else {
+      return 0;
+    };
+    let Ok(r) = UriRef::parse(reference) else {
+      return 0;
+    };
+    b.resolved_max_len(r)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Uri::resolve_into` and all returned `Uri`, `Authority`, and `Host` accessors.
+  fn shim_resolve_into(base: &str, reference: &str, scheme_cmp: &str, out: &mut [u8]) -> usize {
+    let Ok(b) = Uri::parse(base) else {
+      return 0;
+    };
+    let Ok(r) = UriRef::parse(reference) else {
+      return 0;
+    };
+    match b.resolve_into(r, out) {
+      Ok(u) => uri_sum(u, scheme_cmp),
+      Err(ResolveError::BufferTooSmall(err)) => err.need.wrapping_add(err.have),
+      Err(ResolveError::AuthoritylessDoubleSlash) => 1,
+      Err(_) => 2,
+    }
+  }
+}
+
+#[test]
+fn resolve_is_panic_free() {
+  let mut out = [0u8; 64];
+  let mut tiny = [0u8; 2];
+  let mut empty = [0u8; 0];
+
+  for (base, reference) in [
+    ("http://a/b", "x:a/./b/../c"),
+    ("http://a/b", "x:/.//y"),
+    ("http://a/b", "//u:p@g:80/a/../b"),
+    ("http://a/b?q#f", ""),
+    ("http://a/b?q#f", "#s"),
+    ("http://a/b", "/./g"),
+    ("s:a", "/.//b"),
+    ("http://a", "g"),
+    ("http://u:p@a:80/b/c", "../g?y#z"),
+    ("s:a/b", ".."),
+    ("s:", ".///bar"),
+  ] {
+    assert!(shim_resolved_max_len(black_box(base), black_box(reference)) > 0);
+    assert!(
+      shim_resolve_into(
+        black_box(base),
+        black_box(reference),
+        black_box("http"),
+        black_box(out.as_mut_slice()),
+      ) > 0
+    );
+  }
+  assert!(
+    shim_resolve_into(
+      black_box("http://a/b/c"),
+      black_box("../g"),
+      black_box("http"),
+      black_box(tiny.as_mut_slice()),
+    ) > 0
+  );
+  assert_eq!(
+    shim_resolve_into(
+      black_box("s:"),
+      black_box(".///bar"),
+      black_box("s"),
+      black_box(empty.as_mut_slice()),
+    ),
+    1
   );
 }
 
