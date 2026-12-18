@@ -262,6 +262,11 @@ fn debug_redaction_withholds_all_nine_spec_markers() {
   let host = auth.host();
   assert_withholds_all(&host, host.as_str().as_bytes(), &["priv-höst"]);
 
+  let mapped = iri.to_uri();
+  assert_withholds_all(&mapped, full.as_bytes(), &markers);
+  let mapped_ref = iri_ref.to_uri();
+  assert_withholds_all(&mapped_ref, full.as_bytes(), &markers);
+
   let v4 = "http://203.0.113.77/";
   let host_v4 = Iri::parse(v4).unwrap().authority().unwrap().host();
   assert_withholds_all(&host_v4, v4.as_bytes(), &["203.0.113.77"]);
@@ -502,4 +507,238 @@ fn try_from_display_eq_and_port_edge_cases() {
       .host(),
     IriHost::RegName("256.1.1.1")
   );
+}
+
+#[test]
+fn table_b_iri_to_uri_and_uri_to_iri_vectors() {
+  // RFC 3987 §3.1 IRI -> URI vectors (Table B)
+  let to_uri_cases: [(&str, &str, usize, bool); 6] = [
+    (
+      "http://résumé.example.org",
+      "http://r%C3%A9sum%C3%A9.example.org",
+      35,
+      false,
+    ),
+    (
+      "http://www.example.org/red%09rosé#red",
+      "http://www.example.org/red%09ros%C3%A9#red",
+      42,
+      false,
+    ),
+    (
+      "http://example.com/\u{10300}\u{10301}\u{10302}",
+      "http://example.com/%F0%90%8C%80%F0%90%8C%81%F0%90%8C%82",
+      55,
+      false,
+    ),
+    (
+      "http://example.com/?p=\u{E000}",
+      "http://example.com/?p=%EE%80%80",
+      31,
+      false,
+    ),
+    (
+      "http://example.com/ascii?a=1#f",
+      "http://example.com/ascii?a=1#f",
+      30,
+      true,
+    ),
+    (
+      "http://ü@bücher.de:8080/päth?q=ö#fß",
+      "http://%C3%BC@b%C3%BCcher.de:8080/p%C3%A4th?q=%C3%B6#f%C3%9F",
+      60,
+      false,
+    ),
+  ];
+
+  for (input, want, want_len, want_ascii) in to_uri_cases {
+    let iri = Iri::parse(input).unwrap();
+    assert_eq!(iri.is_ascii(), want_ascii, "{input}");
+    assert_eq!(iri.uri_len(), want_len, "{input}");
+    assert_eq!(want.len(), want_len, "{input}");
+    assert_eq!(iri.as_uri().is_some(), want_ascii, "{input}");
+    if want_ascii {
+      assert_eq!(iri.as_uri().unwrap().as_str(), want);
+    }
+    assert_eq!(
+      Rendered::new(format_args!("{}", iri.to_uri())).as_str(),
+      want,
+      "{input}"
+    );
+
+    // Exact buffer succeeds; 1 byte short returns BufferTooSmall without mutating out.
+    let mut short = [0xAAu8; 64];
+    let err = iri.write_uri_into(&mut short[..want_len - 1]).unwrap_err();
+    assert_eq!(err.need, want_len);
+    assert_eq!(err.have, want_len - 1);
+    assert!(short[..want_len - 1].iter().all(|&b| b == 0xAA));
+
+    let mut buf = [0u8; 128];
+    let n = iri.write_uri_into(&mut buf).unwrap();
+    assert_eq!(n, want_len);
+    assert_eq!(&buf[..n], want.as_bytes());
+
+    let mut uri_buf = [0u8; 128];
+    let uri = iri.to_uri_into(&mut uri_buf).unwrap();
+    assert_eq!(uri.as_str(), want);
+
+    // IriRef parity
+    let iref = iri.as_ref_iri();
+    assert_eq!(iref.uri_len(), want_len);
+    let mut ref_buf = [0u8; 128];
+    let uref = iref.to_uri_into(&mut ref_buf).unwrap();
+    assert_eq!(uref.as_str(), want);
+  }
+
+  // RFC 3987 §3.2 URI -> IRI vectors (Table B)
+  let from_uri_cases: [(&str, &str); 14] = [
+    (
+      "http://www.example.org/D%C3%BCrst",
+      "http://www.example.org/Dürst",
+    ),
+    (
+      "http://www.example.org/D%FCrst",
+      "http://www.example.org/D%FCrst",
+    ),
+    (
+      "http://xn--99zt52a.example.org/%e2%80%ae",
+      "http://xn--99zt52a.example.org/%E2%80%AE",
+    ),
+    (
+      "http://www.example.org/r%E9sum%E9.xml#r%C3%A9sum%C3%A9",
+      "http://www.example.org/r%E9sum%E9.xml#résumé",
+    ),
+    (
+      "http://example.com/%F0%90%8C%80%F0%90%8C%81%F0%90%8C%82",
+      "http://example.com/\u{10300}\u{10301}\u{10302}",
+    ),
+    (
+      "http://example.com/%7e%41%2f%25%20%7b",
+      "http://example.com/~A%2F%25%20%7B",
+    ),
+    ("http://example.com/%C0%AF..", "http://example.com/%C0%AF.."),
+    (
+      "http://example.com/%ED%A0%80",
+      "http://example.com/%ED%A0%80",
+    ),
+    ("http://example.com/%C3%C3%A9", "http://example.com/%C3é"),
+    (
+      "http://example.com/%E0%80%C3%A9",
+      "http://example.com/%E0%80é",
+    ),
+    (
+      "http://example.com/%EE%80%80?%EE%80%80#%EE%80%80",
+      "http://example.com/%EE%80%80?\u{E000}#%EE%80%80",
+    ),
+    (
+      "http://example.com/%E2%80%8E%E2%81%A6%D8%9C",
+      "http://example.com/%E2%80%8E%E2%81%A6%D8%9C",
+    ),
+    ("http://%31.2.3.4/", "http://1.2.3.4/"),
+    (
+      "http://example.com/%C2%9F%C2%A0",
+      "http://example.com/%C2%9F\u{00A0}",
+    ),
+  ];
+
+  for (input, want) in from_uri_cases {
+    let uri = uri_proto::Uri::parse(input).unwrap();
+    let need = Iri::from_uri_len(uri);
+    assert_eq!(need, want.len(), "{input}");
+
+    let mut short = [0x55u8; 128];
+    let err = Iri::from_uri_into(uri, &mut short[..need - 1]).unwrap_err();
+    assert_eq!(err.need, need);
+    assert_eq!(err.have, need - 1);
+    assert!(short[..need - 1].iter().all(|&b| b == 0x55));
+
+    let mut buf = [0u8; 128];
+    let iri = Iri::from_uri_into(uri, &mut buf).unwrap();
+    assert_eq!(iri.as_str(), want, "{input}");
+    assert!(!iri.has_bidi_format_chars(), "{input}");
+
+    // Verify zero-reparse offsets match a fresh full `Iri::parse`.
+    let reparsed = Iri::parse(iri.as_str()).unwrap();
+    assert_eq!(iri.scheme(), reparsed.scheme());
+    assert_eq!(iri.authority(), reparsed.authority());
+    assert_eq!(
+      iri.authority().map(|a| a.host()),
+      reparsed.authority().map(|a| a.host())
+    );
+    assert_eq!(iri.path(), reparsed.path());
+    assert_eq!(iri.query(), reparsed.query());
+    assert_eq!(iri.fragment(), reparsed.fragment());
+    assert_eq!(iri.is_ascii(), reparsed.is_ascii());
+
+    if input == "http://%31.2.3.4/" {
+      assert_eq!(iri.authority().unwrap().host(), IriHost::Ipv4("1.2.3.4"));
+    }
+  }
+
+  // Relative UriRef -> IriRef conversion
+  let uref =
+    uri_proto::UriRef::parse("//%C3%BC@r%C3%A9sum%C3%A9.org:80/p%C3%A4th?%EE%80%80#%C3%B6")
+      .unwrap();
+  let mut buf = [0u8; 128];
+  let iref = IriRef::from_uri_into(uref, &mut buf).unwrap();
+  assert_eq!(iref.as_str(), "//ü@résumé.org:80/päth?\u{E000}#ö");
+  assert!(iref.is_relative());
+  assert_eq!(iref.authority().unwrap().userinfo(), Some("ü"));
+  assert_eq!(
+    iref.authority().unwrap().host(),
+    IriHost::RegName("résumé.org")
+  );
+  assert_eq!(iref.authority().unwrap().port(), Ok(Some(80)));
+  assert_eq!(iref.path(), "/päth");
+  assert_eq!(iref.query(), Some("\u{E000}"));
+  assert_eq!(iref.fragment(), Some("ö"));
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn heap_uri_and_iri_conversion_helpers() {
+  use std::borrow::Cow;
+
+  let ascii = Iri::parse("http://example.com/ascii?a=1#f").unwrap();
+  assert!(matches!(ascii.to_uri_cow(), Cow::Borrowed(s) if s == ascii.as_str()));
+  assert_eq!(ascii.to_uri_string(), ascii.as_str());
+
+  let utf8 = Iri::parse("http://résumé.example.org/Dürst").unwrap();
+  assert!(matches!(
+    utf8.to_uri_cow(),
+    Cow::Owned(ref s) if s == "http://r%C3%A9sum%C3%A9.example.org/D%C3%BCrst"
+  ));
+  assert_eq!(
+    utf8.to_uri_string(),
+    "http://r%C3%A9sum%C3%A9.example.org/D%C3%BCrst"
+  );
+
+  let u_plain = uri_proto::Uri::parse("http://example.com/a").unwrap();
+  assert!(matches!(Iri::from_uri_cow(u_plain), Cow::Borrowed(s) if s == u_plain.as_str()));
+
+  let u_unchanged = uri_proto::Uri::parse("http://example.com/%2F%E2%80%AE").unwrap();
+  assert!(matches!(
+    Iri::from_uri_cow(u_unchanged),
+    Cow::Borrowed(s) if s == u_unchanged.as_str()
+  ));
+
+  let u_lower_hex = uri_proto::Uri::parse("http://example.com/%2f").unwrap();
+  assert!(matches!(
+    Iri::from_uri_cow(u_lower_hex),
+    Cow::Owned(ref s) if s == "http://example.com/%2F"
+  ));
+
+  let u_utf8 = uri_proto::Uri::parse("http://www.example.org/D%C3%BCrst").unwrap();
+  assert!(matches!(
+    Iri::from_uri_cow(u_utf8),
+    Cow::Owned(ref s) if s == "http://www.example.org/Dürst"
+  ));
+  assert_eq!(Iri::from_uri_string(u_utf8), "http://www.example.org/Dürst");
+
+  let ur_utf8 = uri_proto::UriRef::parse("/D%C3%BCrst?%EE%80%80").unwrap();
+  assert_eq!(IriRef::from_uri_string(ur_utf8), "/Dürst?\u{E000}");
+  assert!(matches!(
+    IriRef::from_uri_cow(ur_utf8),
+    Cow::Owned(ref s) if s == "/Dürst?\u{E000}"
+  ));
 }

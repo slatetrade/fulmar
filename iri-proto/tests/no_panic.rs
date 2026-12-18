@@ -19,7 +19,9 @@
 //!   [`validate::iuserinfo`], [`validate::ireg_name`], [`validate::ipath`],
 //!   [`validate::iquery`], [`validate::ifragment`], and scalar predicates;
 //! - zero-reparse `From<uri_proto::*>` upcasts;
-//! - `has_bidi_format_chars` across `Iri`, `IriRef`, and `IriAuthority`.
+//! - `has_bidi_format_chars` across `Iri`, `IriRef`, and `IriAuthority`;
+//! - RFC 3987 §3.1 IRI-to-URI (`uri_len`, `as_uri`, `write_uri_into`, `to_uri_into`);
+//! - RFC 3987 §3.2 URI-to-IRI (`from_uri_len`, `from_uri_into`).
 //!
 //! **What is NOT shimmed:**
 //! - `Display` and `Debug` implementations (`core::fmt::Formatter` internals);
@@ -310,6 +312,176 @@ fn validators_and_upcasts_are_panic_free() {
   );
   assert_eq!(shim_has_bidi(black_box("a\u{2066}b.example")), 0b1100);
   assert_eq!(shim_has_bidi(black_box("http://example.com/ascii")), 0);
+}
+
+no_panic_shim! {
+  /// Shim over `Iri::to_uri_into`, `Iri::as_uri`, and `Iri::uri_len`.
+  fn shim_iri_to_uri_into(s: &str, out: &mut [u8]) -> usize {
+    let iri = match Iri::parse(s) {
+      Ok(iri) => iri,
+      Err(err) => return err.at(),
+    };
+    let mut sum = iri.uri_len();
+    sum = sum.wrapping_add(iri.as_uri().map_or(0, |u| u.as_str().len()));
+    match iri.to_uri_into(out) {
+      Ok(u) => sum.wrapping_add(u.as_str().len()),
+      Err(err) => sum.wrapping_add(err.need),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Iri::write_uri_into`.
+  fn shim_iri_write_uri_into(s: &str, out: &mut [u8]) -> usize {
+    let iri = match Iri::parse(s) {
+      Ok(iri) => iri,
+      Err(err) => return err.at(),
+    };
+    match iri.write_uri_into(out) {
+      Ok(n) => n,
+      Err(err) => err.need,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `IriRef::to_uri_into`, `IriRef::as_uri`, and `IriRef::uri_len`.
+  fn shim_iri_ref_to_uri_into(s: &str, out: &mut [u8]) -> usize {
+    let ir = match IriRef::parse(s) {
+      Ok(ir) => ir,
+      Err(err) => return err.at(),
+    };
+    let mut sum = ir.uri_len();
+    sum = sum.wrapping_add(ir.as_uri().map_or(0, |u| u.as_str().len()));
+    match ir.to_uri_into(out) {
+      Ok(u) => sum.wrapping_add(u.as_str().len()),
+      Err(err) => sum.wrapping_add(err.need),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Iri::from_uri_into`.
+  fn shim_iri_from_uri_into(s: &str, out: &mut [u8]) -> usize {
+    let u = match uri::Uri::parse(s) {
+      Ok(u) => u,
+      Err(err) => return err.at(),
+    };
+    match Iri::from_uri_into(u, out) {
+      Ok(iri) => {
+        let mut sum = iri.as_str().len();
+        if let Some(auth) = iri.authority() {
+          sum = sum.wrapping_add(authority_sum(auth));
+        }
+        sum
+      }
+      Err(err) => err.need,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `IriRef::from_uri_into` and `IriRef::from_uri_len`.
+  fn shim_iri_ref_from_uri_into(s: &str, out: &mut [u8]) -> usize {
+    let ur = match uri::UriRef::parse(s) {
+      Ok(ur) => ur,
+      Err(err) => return err.at(),
+    };
+    let need = IriRef::from_uri_len(ur);
+    match IriRef::from_uri_into(ur, out) {
+      Ok(ir) => need.wrapping_add(ir.as_str().len()),
+      Err(err) => need.wrapping_add(err.need),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Iri::from_uri_len`.
+  fn shim_iri_from_uri_len(s: &str) -> usize {
+    match uri::Uri::parse(s) {
+      Ok(u) => Iri::from_uri_len(u),
+      Err(err) => err.at(),
+    }
+  }
+}
+
+#[test]
+fn iri_uri_conversions_are_panic_free() {
+  let mut out = [0u8; 128];
+  let mut tiny = [0u8; 4];
+
+  for s in [
+    "http://résumé.example.org/Dürst?q=\u{E000}#é",
+    "http://example.com/ascii?a=1#f",
+    "http://example.com/\u{10300}\u{10301}",
+    "é:bad",
+  ] {
+    let _ = black_box(shim_iri_to_uri_into(
+      black_box(s),
+      black_box(out.as_mut_slice()),
+    ));
+    let _ = black_box(shim_iri_to_uri_into(
+      black_box(s),
+      black_box(tiny.as_mut_slice()),
+    ));
+    let _ = black_box(shim_iri_write_uri_into(
+      black_box(s),
+      black_box(out.as_mut_slice()),
+    ));
+    let _ = black_box(shim_iri_write_uri_into(
+      black_box(s),
+      black_box(tiny.as_mut_slice()),
+    ));
+  }
+
+  for s in [
+    "//東京.jp/パス?q=\u{E000}#f",
+    "/ascii/path",
+    "http://résumé.example.org/",
+    "é:bad",
+  ] {
+    let _ = black_box(shim_iri_ref_to_uri_into(
+      black_box(s),
+      black_box(out.as_mut_slice()),
+    ));
+    let _ = black_box(shim_iri_ref_to_uri_into(
+      black_box(s),
+      black_box(tiny.as_mut_slice()),
+    ));
+  }
+
+  for s in [
+    "http://www.example.org/D%C3%BCrst?%EE%80%80#%E2%80%AE",
+    "http://%31.2.3.4/%C3%C3%A9%ED%A0%80",
+    "http://example.com/plain",
+    "1bad",
+  ] {
+    let _ = black_box(shim_iri_from_uri_into(
+      black_box(s),
+      black_box(out.as_mut_slice()),
+    ));
+    let _ = black_box(shim_iri_from_uri_into(
+      black_box(s),
+      black_box(tiny.as_mut_slice()),
+    ));
+    let _ = black_box(shim_iri_from_uri_len(black_box(s)));
+  }
+
+  for s in [
+    "//r%C3%A9sum%C3%A9.org/p%C3%A4th?%EE%80%80#%C3%B6",
+    "/plain",
+    "http://example.com/%7e%2f",
+    ":bad",
+  ] {
+    let _ = black_box(shim_iri_ref_from_uri_into(
+      black_box(s),
+      black_box(out.as_mut_slice()),
+    ));
+    let _ = black_box(shim_iri_ref_from_uri_into(
+      black_box(s),
+      black_box(tiny.as_mut_slice()),
+    ));
+  }
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

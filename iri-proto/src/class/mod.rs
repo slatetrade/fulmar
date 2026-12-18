@@ -30,8 +30,21 @@ pub(crate) const PATH: u16 = PCHAR | SLASH;
 pub(crate) const QUERY: u16 = PATH | QMARK;
 
 /// Uppercase hexadecimal digits for RFC 3987 §3.1 / §5.3.2.1 percent-encoding.
-#[allow(dead_code, reason = "consumed by PR 3 IRI/URI conversion")]
 pub(crate) const HEX_UPPER: [u8; 16] = *b"0123456789ABCDEF";
+
+/// Encodes one octet as an uppercase `%HH` triplet.
+#[inline]
+pub(crate) fn escape_bytes(b: u8) -> [u8; 3] {
+  let hi = HEX_UPPER
+    .get(usize::from(b.checked_shr(4).unwrap_or(0)))
+    .copied()
+    .unwrap_or(b'0');
+  let lo = HEX_UPPER
+    .get(usize::from(b & 0x0F))
+    .copied()
+    .unwrap_or(b'0');
+  [b'%', hi, lo]
+}
 
 const fn class_of_byte(b: u8) -> u16 {
   let mut bits = 0;
@@ -137,7 +150,6 @@ pub(crate) fn run(bytes: &[u8], mut i: usize, mask: u16) -> Result<usize, usize>
 }
 
 /// Returns `true` if `b` is an RFC 3986 / RFC 3987 ASCII `unreserved` byte.
-#[allow(dead_code, reason = "consumed by PR 3 IRI/URI conversion")]
 #[inline]
 pub(crate) const fn is_unreserved_ascii(b: u8) -> bool {
   b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
@@ -189,7 +201,6 @@ pub(crate) const fn is_bidi_format_char(ch: char) -> bool {
 }
 
 /// Decodes one ASCII hexadecimal digit byte to `0..=15`.
-#[allow(dead_code, reason = "consumed by PR 3 IRI/URI conversion")]
 #[inline]
 pub(crate) const fn hex_digit(b: u8) -> Option<u8> {
   match b {
@@ -201,7 +212,6 @@ pub(crate) const fn hex_digit(b: u8) -> Option<u8> {
 }
 
 /// Decodes a `%XX` triplet at `bytes[pos..]` if present and valid.
-#[allow(dead_code, reason = "consumed by PR 3 IRI/URI conversion")]
 #[inline]
 pub(crate) fn parse_pct(bytes: &[u8], pos: usize) -> Option<u8> {
   let rest = bytes.get(pos..)?;
@@ -225,7 +235,6 @@ pub(crate) fn decode_str_char(src: &str, pos: usize) -> Option<(char, usize)> {
 ///
 /// Rejects ASCII bytes, overlong encodings, UTF-16 surrogates (`U+D800..=U+DFFF`),
 /// values above `U+10FFFF`, and truncated or non-continuation trailing bytes.
-#[allow(dead_code, reason = "consumed by PR 3 IRI/URI conversion")]
 #[inline]
 pub(crate) const fn decode_utf8_non_ascii(bytes: &[u8]) -> Option<(char, usize)> {
   let (cp, len) = match bytes {

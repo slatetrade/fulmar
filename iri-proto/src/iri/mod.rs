@@ -1,9 +1,12 @@
 //! RFC 3987 IRI, IRI-reference, authority, and host types.
 
+mod convert;
 mod ip;
 pub(crate) mod parse;
 #[cfg(test)]
 mod tests;
+
+pub use convert::MappedToUri;
 
 use core::hash::{Hash, Hasher};
 

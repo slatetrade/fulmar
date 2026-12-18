@@ -296,4 +296,90 @@ proptest! {
       assert_eq!(from_uref.fragment(), parsed.fragment());
     }
   }
+
+  #[test]
+  fn iri_to_uri_is_valid_idempotent_and_exact_len(s in arb_valid_iri()) {
+    let iri = Iri::parse(&s).expect("generated IRI parses");
+    let need = iri.uri_len();
+    let mut buf = vec![0u8; need];
+    let written = iri.write_uri_into(&mut buf).expect("exact buffer fits");
+    assert_eq!(written, need);
+
+    let mut uri_buf = vec![0u8; need];
+    let mapped = iri.to_uri_into(&mut uri_buf).expect("to_uri_into fits");
+    assert_eq!(mapped.as_str().as_bytes(), &buf[..written]);
+    assert_eq!(iri.to_uri().to_string(), mapped.as_str());
+    assert_eq!(iri.as_uri().is_some(), iri.is_ascii());
+    if let Some(u) = iri.as_uri() {
+      assert_eq!(u.as_str(), mapped.as_str());
+    }
+
+    // §3.1 idempotence: upcasting mapped URI back to IRI and mapping again is identity.
+    let as_iri = Iri::from(mapped);
+    assert!(as_iri.is_ascii());
+    assert_eq!(as_iri.uri_len(), mapped.as_str().len());
+    let mut buf2 = vec![0u8; as_iri.uri_len()];
+    let mapped2 = as_iri.to_uri_into(&mut buf2).expect("second mapping fits");
+    assert_eq!(mapped2.as_str(), mapped.as_str());
+
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    {
+      assert_eq!(iri.to_uri_string(), mapped.as_str());
+      let cow = iri.to_uri_cow();
+      assert_eq!(cow.as_ref(), mapped.as_str());
+      assert_eq!(matches!(cow, std::borrow::Cow::Borrowed(_)), iri.is_ascii());
+    }
+  }
+
+  #[test]
+  fn uri_to_iri_zero_reparse_parity_and_bidi_safety(
+    s in "[a-zA-Z0-9:/?#@!$&'()*+,;=._~%\\-]{0,40}",
+    extra in prop_oneof![
+      Just(""),
+      Just("%C3%A9"),
+      Just("%e2%80%ae"),
+      Just("%EE%80%80"),
+      Just("%C0%AF"),
+      Just("%ED%A0%80"),
+      Just("%C3%C3%A9"),
+      Just("%7e%41%2f"),
+    ],
+  ) {
+    let candidate = format!("http://example.com/{extra}?q={extra}#{extra}");
+    for raw in [candidate.as_str(), s.as_str()] {
+      if let Ok(u) = uri::Uri::parse(raw) {
+        let need = Iri::from_uri_len(u);
+        assert!(need <= u.as_str().len());
+        let mut buf = vec![0u8; need];
+        let iri = Iri::from_uri_into(u, &mut buf).expect("exact buffer fits");
+        assert_eq!(iri.as_str().len(), need);
+        assert!(!iri.has_bidi_format_chars());
+
+        let reparsed = Iri::parse(iri.as_str()).expect("from_uri_into emits valid IRI");
+        assert_eq!(iri.scheme(), reparsed.scheme());
+        assert_eq!(iri.authority(), reparsed.authority());
+        assert_eq!(
+          iri.authority().map(|a| a.host()),
+          reparsed.authority().map(|a| a.host())
+        );
+        assert_eq!(iri.path(), reparsed.path());
+        assert_eq!(iri.query(), reparsed.query());
+        assert_eq!(iri.fragment(), reparsed.fragment());
+        assert_eq!(iri.is_ascii(), reparsed.is_ascii());
+
+        // Round-trip §3.1 -> §3.2 is idempotent.
+        let mut rt_u_buf = vec![0u8; iri.uri_len()];
+        let rt_u = iri.to_uri_into(&mut rt_u_buf).expect("round-trip to_uri_into");
+        let mut rt_i_buf = vec![0u8; Iri::from_uri_len(rt_u)];
+        let rt_i = Iri::from_uri_into(rt_u, &mut rt_i_buf).expect("round-trip from_uri_into");
+        assert_eq!(rt_i.as_str(), iri.as_str());
+
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        {
+          assert_eq!(Iri::from_uri_string(u), iri.as_str());
+          assert_eq!(Iri::from_uri_cow(u).as_ref(), iri.as_str());
+        }
+      }
+    }
+  }
 }
