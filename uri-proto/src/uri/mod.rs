@@ -2,8 +2,11 @@
 
 mod ip;
 pub(crate) mod parse;
+mod resolve;
 #[cfg(test)]
 mod tests;
+
+pub use resolve::ResolveError;
 
 use crate::error::UriError;
 
@@ -25,6 +28,16 @@ pub(crate) enum HostKind {
 #[inline]
 pub(crate) fn slice_str(s: &str, start: usize, end: usize) -> &str {
   s.get(start..end).unwrap_or_default()
+}
+
+/// Interprets ASCII-by-construction bytes as `str`, returning `""` on the
+/// unreachable `Err` arm instead of panicking under the no-panic link proof.
+#[inline]
+pub(crate) const fn ascii(bytes: &[u8]) -> &str {
+  match core::str::from_utf8(bytes) {
+    Ok(s) => s,
+    Err(_) => "",
+  }
 }
 
 /// A borrowed RFC 3986 §4.1 URI-reference (`URI-reference = URI / relative-ref`).

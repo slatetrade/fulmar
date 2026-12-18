@@ -2,7 +2,7 @@
 //! the RFC 3986 Appendix B oracle, and the F1/F2 byte-sweep and IPv6 corpora.
 
 use std::collections::BTreeSet;
-use uri_proto::{Host, Uri, validate};
+use uri_proto::{BufferTooSmall, Host, ResolveError, Uri, UriRef, validate};
 
 /// Copied verbatim from `http-semantics/src/grammar/mod.rs:134-341` at `aa59cbb`,
 /// with two `pub(super)` forwarders at the end for `is_valid_ipv6` and
@@ -990,4 +990,518 @@ fn large_oracle_corpus() {
     count += 1;
   });
   assert_eq!(count, 1_948_717);
+}
+
+fn rfc_remove_dot_segments(path: &str) -> String {
+  let mut inp = String::from(path);
+  let mut out = String::new();
+  while !inp.is_empty() {
+    if let Some(rest) = inp.strip_prefix("../") {
+      inp = String::from(rest);
+    } else if let Some(rest) = inp.strip_prefix("./") {
+      inp = String::from(rest);
+    } else if let Some(rest) = inp.strip_prefix("/./") {
+      inp = format!("/{rest}");
+    } else if inp == "/." {
+      inp = String::from("/");
+    } else if let Some(rest) = inp.strip_prefix("/../") {
+      inp = format!("/{rest}");
+      match out.rfind('/') {
+        Some(k) => out.truncate(k),
+        None => out.clear(),
+      }
+    } else if inp == "/.." {
+      inp = String::from("/");
+      match out.rfind('/') {
+        Some(k) => out.truncate(k),
+        None => out.clear(),
+      }
+    } else if inp == "." || inp == ".." {
+      inp.clear();
+    } else {
+      let start = usize::from(inp.starts_with('/'));
+      let k = inp[start..].find('/').map_or(inp.len(), |off| start + off);
+      out.push_str(&inp[..k]);
+      inp.drain(..k);
+    }
+  }
+  out
+}
+
+fn rfc_merge(base_has_auth: bool, base_path: &str, r_path: &str) -> String {
+  if base_has_auth && base_path.is_empty() {
+    format!("/{r_path}")
+  } else if let Some(k) = base_path.rfind('/') {
+    format!("{}{r_path}", &base_path[..=k])
+  } else {
+    String::from(r_path)
+  }
+}
+
+fn model_resolve(base: Uri<'_>, r: UriRef<'_>) -> Result<String, ResolveError> {
+  let b_auth = base.authority().map(|a| a.as_str());
+  let (t_scheme, t_auth, t_path, t_query) = if let Some(rs) = r.scheme() {
+    (
+      rs,
+      r.authority().map(|a| a.as_str()),
+      rfc_remove_dot_segments(r.path()),
+      r.query(),
+    )
+  } else if let Some(ra) = r.authority() {
+    (
+      base.scheme(),
+      Some(ra.as_str()),
+      rfc_remove_dot_segments(r.path()),
+      r.query(),
+    )
+  } else {
+    let rp = r.path();
+    let (tp, tq) = if rp.is_empty() {
+      (
+        String::from(base.path()),
+        r.query().or_else(|| base.query()),
+      )
+    } else if rp.starts_with('/') {
+      (rfc_remove_dot_segments(rp), r.query())
+    } else {
+      let merged = rfc_merge(b_auth.is_some(), base.path(), rp);
+      (rfc_remove_dot_segments(&merged), r.query())
+    };
+    (base.scheme(), b_auth, tp, tq)
+  };
+  let t_frag = r.fragment();
+
+  if t_auth.is_none() && t_path.starts_with("//") {
+    return Err(ResolveError::AuthoritylessDoubleSlash);
+  }
+
+  let mut out = String::new();
+  out.push_str(t_scheme);
+  out.push(':');
+  if let Some(a) = t_auth {
+    out.push_str("//");
+    out.push_str(a);
+  }
+  out.push_str(&t_path);
+  if let Some(q) = t_query {
+    out.push('?');
+    out.push_str(q);
+  }
+  if let Some(f) = t_frag {
+    out.push('#');
+    out.push_str(f);
+  }
+  Ok(out)
+}
+
+fn check_resolved_invariants(resolved: Uri<'_>) {
+  let reparsed = Uri::parse(resolved.as_str())
+    .unwrap_or_else(|e| panic!("resolved {:?} failed re-parse: {e}", resolved.as_str()));
+  assert_eq!(resolved.scheme(), reparsed.scheme());
+  match (resolved.authority(), reparsed.authority()) {
+    (Some(got), Some(want)) => {
+      assert_eq!(got.as_str(), want.as_str());
+      assert_eq!(got.userinfo(), want.userinfo());
+      assert_eq!(got.host_str(), want.host_str());
+      match (got.host(), want.host()) {
+        (Host::RegName(a), Host::RegName(b))
+        | (Host::Ipv4(a), Host::Ipv4(b))
+        | (Host::Ipv6(a), Host::Ipv6(b))
+        | (Host::IpvFuture(a), Host::IpvFuture(b)) => assert_eq!(a, b),
+        (a, b) => panic!(
+          "host variant mismatch on {:?}: {a:?} vs {b:?}",
+          resolved.as_str()
+        ),
+      }
+      assert_eq!(got.port_str(), want.port_str());
+      assert_eq!(got.port(), want.port());
+    }
+    (None, None) => {}
+    (a, b) => panic!(
+      "authority presence mismatch on {:?}: {a:?} vs {b:?}",
+      resolved.as_str()
+    ),
+  }
+  assert_eq!(resolved.path(), reparsed.path());
+  assert_eq!(resolved.query(), reparsed.query());
+  assert_eq!(resolved.fragment(), reparsed.fragment());
+}
+
+fn check_resolve_pair(
+  corpus: &str,
+  base: Uri<'_>,
+  ref_: UriRef<'_>,
+  buf: &mut Vec<u8>,
+  short: &mut Vec<u8>,
+) {
+  let want = model_resolve(base, ref_);
+  let max_len = base.resolved_max_len(ref_);
+
+  for fill in [0x00u8, b'/'] {
+    buf.clear();
+    buf.resize(max_len, fill);
+    let got = base.resolve_into(ref_, buf.as_mut_slice());
+    match (got, &want) {
+      (Ok(u), Ok(want_str)) => {
+        assert_eq!(
+          u.as_str(),
+          want_str.as_str(),
+          "{corpus}: {:?} + {:?} (fill={fill:#04x})",
+          base.as_str(),
+          ref_.as_str()
+        );
+        assert!(u.as_str().len() <= max_len);
+        check_resolved_invariants(u);
+      }
+      (Err(e), Err(want_err)) => {
+        assert_eq!(
+          e,
+          *want_err,
+          "{corpus}: {:?} + {:?} (fill={fill:#04x})",
+          base.as_str(),
+          ref_.as_str()
+        );
+        assert!(
+          buf.iter().all(|&b| b == fill),
+          "{corpus}: {:?} + {:?}: out touched on error",
+          base.as_str(),
+          ref_.as_str()
+        );
+      }
+      (left, right) => panic!(
+        "{corpus}: {:?} + {:?}: got {left:?}, want {right:?}",
+        base.as_str(),
+        ref_.as_str()
+      ),
+    }
+  }
+
+  match want {
+    Ok(_) if max_len > 0 => {
+      short.clear();
+      short.resize(max_len - 1, 0x5A);
+      let err = base.resolve_into(ref_, short.as_mut_slice()).unwrap_err();
+      assert_eq!(
+        err,
+        ResolveError::BufferTooSmall(BufferTooSmall {
+          need: max_len,
+          have: max_len - 1,
+        }),
+        "{corpus}: {:?} + {:?}",
+        base.as_str(),
+        ref_.as_str()
+      );
+      assert!(short.iter().all(|&b| b == 0x5A));
+    }
+    Err(want_err) => {
+      let empty_err = base.resolve_into(ref_, &mut []).unwrap_err();
+      assert_eq!(empty_err, want_err);
+    }
+    Ok(_) => {}
+  }
+}
+
+fn collect_part1_bases(max_path_len: usize) -> Vec<String> {
+  let mut bases = Vec::new();
+  for au in [None, Some("h")] {
+    for_each_over_alphabet(b"a./", max_path_len, |_, p| {
+      let s = match au {
+        Some(a) => format!("s://{a}{p}"),
+        None => format!("s:{p}"),
+      };
+      if let Ok(u) = Uri::parse(&s)
+        && u.authority().map(|a| a.as_str()) == au
+        && u.path() == p
+      {
+        bases.push(s);
+      }
+    });
+  }
+  bases
+}
+
+fn collect_part1_refs(max_path_len: usize) -> Vec<String> {
+  let mut refs = Vec::new();
+  for_each_over_alphabet(b"a./", max_path_len, |_, p| {
+    if UriRef::parse(p).is_ok() {
+      refs.push(p.to_string());
+    }
+  });
+  refs
+}
+
+fn recompose_5(
+  scheme: Option<&str>,
+  authority: Option<&str>,
+  path: &str,
+  query: Option<&str>,
+  fragment: Option<&str>,
+) -> String {
+  let mut out = String::new();
+  if let Some(s) = scheme {
+    out.push_str(s);
+    out.push(':');
+  }
+  if let Some(a) = authority {
+    out.push_str("//");
+    out.push_str(a);
+  }
+  out.push_str(path);
+  if let Some(q) = query {
+    out.push('?');
+    out.push_str(q);
+  }
+  if let Some(f) = fragment {
+    out.push('#');
+    out.push_str(f);
+  }
+  out
+}
+
+fn collect_part2_bases(
+  auths: &[Option<&str>],
+  paths: &[&str],
+  queries: &[Option<&str>],
+  fragments: &[Option<&str>],
+) -> Vec<String> {
+  let mut bases = Vec::new();
+  for &au in auths {
+    for &p in paths {
+      for &q in queries {
+        for &f in fragments {
+          let s = recompose_5(Some("s"), au, p, q, f);
+          if let Ok(u) = Uri::parse(&s)
+            && u.scheme() == "s"
+            && u.authority().map(|a| a.as_str()) == au
+            && u.path() == p
+            && u.query() == q
+            && u.fragment() == f
+          {
+            bases.push(s);
+          }
+        }
+      }
+    }
+  }
+  bases
+}
+
+fn collect_part2_refs(
+  schemes: &[Option<&str>],
+  auths: &[Option<&str>],
+  paths: &[&str],
+  queries: &[Option<&str>],
+  fragments: &[Option<&str>],
+) -> Vec<String> {
+  let mut refs = Vec::new();
+  for &sc in schemes {
+    for &au in auths {
+      for &p in paths {
+        for &q in queries {
+          for &f in fragments {
+            let s = recompose_5(sc, au, p, q, f);
+            if let Ok(ur) = UriRef::parse(&s)
+              && ur.scheme() == sc
+              && ur.authority().map(|a| a.as_str()) == au
+              && ur.path() == p
+              && ur.query() == q
+              && ur.fragment() == f
+            {
+              refs.push(s);
+            }
+          }
+        }
+      }
+    }
+  }
+  refs
+}
+
+const PART2_BASE_AUTHS: &[Option<&str>] = &[None, Some(""), Some("h"), Some("u@h:8")];
+const PART2_BASE_PATHS: &[&str] = &[
+  "", "/", "a", "/a", "a/b", "/a/b", "/a/b/", "/a/./b", "/a/../b", "a/..", ".", "/..", "/a//b",
+  "a//b/",
+];
+const PART2_BASE_QUERIES: &[Option<&str>] = &[None, Some(""), Some("q"), Some("q/x")];
+const PART2_BASE_FRAGMENTS: &[Option<&str>] = &[None, Some("f")];
+
+const PART2_REF_SCHEMES: &[Option<&str>] = &[None, Some("s"), Some("t")];
+const PART2_REF_AUTHS: &[Option<&str>] = &[None, Some(""), Some("g"), Some("v@g:9")];
+const PART2_REF_PATHS: &[&str] = &[
+  "",
+  "/",
+  "a",
+  "/a",
+  "a/b",
+  ".",
+  "..",
+  "./",
+  "../",
+  "./a",
+  "../a",
+  "../../a",
+  "/.",
+  "/..",
+  "/./a",
+  "/../a",
+  "a/.",
+  "a/..",
+  "a/./b",
+  "a/../b",
+  "/.//a",
+  ".//a",
+  ".///a",
+  "..//a",
+  "/a/..//b",
+  "a/..//b",
+  "//a",
+  "/a//",
+  "a//",
+  "/.a",
+  "/..a",
+  "/a.",
+  "/a..",
+  "...",
+  "/...",
+  "a/...",
+  "./.",
+  "./..",
+  "../.",
+  "../..",
+  "/a/b/../../..//c",
+  "a:b",
+  "./a:b",
+];
+const PART2_REF_QUERIES: &[Option<&str>] = &[None, Some(""), Some("y"), Some("y/../z")];
+const PART2_REF_FRAGMENTS: &[Option<&str>] = &[None, Some(""), Some("z")];
+
+#[test]
+fn resolve_small_part1_differential() {
+  let (base_len, ref_len) = if cfg!(miri) { (2, 3) } else { (3, 4) };
+  let bases = collect_part1_bases(base_len);
+  let refs = collect_part1_refs(ref_len);
+  let mut buf = Vec::new();
+  let mut short = Vec::new();
+  for b_str in &bases {
+    let base = Uri::parse(b_str).unwrap();
+    for r_str in &refs {
+      let ref_ = UriRef::parse(r_str).unwrap();
+      check_resolve_pair("resolve_small_part1", base, ref_, &mut buf, &mut short);
+    }
+  }
+}
+
+#[test]
+fn resolve_small_part2_differential() {
+  let (b_auths, b_paths, b_queries, b_frags) = if cfg!(miri) {
+    (
+      &PART2_BASE_AUTHS[..2],
+      &["", "/a/b", "a/..", "/a/.."][..],
+      &PART2_BASE_QUERIES[..1],
+      &PART2_BASE_FRAGMENTS[..1],
+    )
+  } else {
+    (
+      PART2_BASE_AUTHS,
+      &["", "/", "a", "/a/b", "a/..", "/.."][..],
+      &[None, Some("q/x")][..],
+      PART2_BASE_FRAGMENTS,
+    )
+  };
+  let (r_schemes, r_auths, r_paths, r_queries, r_frags) = if cfg!(miri) {
+    (
+      &[None, Some("t")][..],
+      &PART2_REF_AUTHS[..2],
+      &["", "/", ".", "..", "./a", "/.//a", ".///a", "a/..//b"][..],
+      &PART2_REF_QUERIES[..1],
+      &PART2_REF_FRAGMENTS[..1],
+    )
+  } else {
+    (
+      PART2_REF_SCHEMES,
+      PART2_REF_AUTHS,
+      &[
+        "",
+        "/",
+        "a",
+        ".",
+        "..",
+        "./a",
+        "../a",
+        "/.//a",
+        ".//a",
+        ".///a",
+        "a/..//b",
+        "/a/b/../../..//c",
+        "./a:b",
+      ][..],
+      &[None, Some(""), Some("y/../z")][..],
+      &[None, Some("z")][..],
+    )
+  };
+
+  let bases = collect_part2_bases(b_auths, b_paths, b_queries, b_frags);
+  let refs = collect_part2_refs(r_schemes, r_auths, r_paths, r_queries, r_frags);
+  let mut buf = Vec::new();
+  let mut short = Vec::new();
+  for b_str in &bases {
+    let base = Uri::parse(b_str).unwrap();
+    for r_str in &refs {
+      let ref_ = UriRef::parse(r_str).unwrap();
+      check_resolve_pair("resolve_small_part2", base, ref_, &mut buf, &mut short);
+    }
+  }
+}
+
+#[test]
+#[ignore = "large corpus: run by the uri-corpus CI job"]
+fn large_resolution_corpus_part1() {
+  let bases = collect_part1_bases(5);
+  let refs = collect_part1_refs(7);
+  assert_eq!(bases.len(), 446);
+  assert_eq!(refs.len(), 3_280);
+  let mut count = 0usize;
+  let mut buf = Vec::new();
+  let mut short = Vec::new();
+  for b_str in &bases {
+    let base = Uri::parse(b_str).unwrap();
+    for r_str in &refs {
+      let ref_ = UriRef::parse(r_str).unwrap();
+      check_resolve_pair("resolve_large_part1", base, ref_, &mut buf, &mut short);
+      count += 1;
+    }
+  }
+  assert_eq!(count, 1_462_880);
+}
+
+#[test]
+#[ignore = "large corpus: run by the uri-corpus CI job"]
+fn large_resolution_corpus_part2() {
+  let bases = collect_part2_bases(
+    PART2_BASE_AUTHS,
+    PART2_BASE_PATHS,
+    PART2_BASE_QUERIES,
+    PART2_BASE_FRAGMENTS,
+  );
+  let refs = collect_part2_refs(
+    PART2_REF_SCHEMES,
+    PART2_REF_AUTHS,
+    PART2_REF_PATHS,
+    PART2_REF_QUERIES,
+    PART2_REF_FRAGMENTS,
+  );
+  assert_eq!(bases.len(), 328);
+  assert_eq!(refs.len(), 3_336);
+  let mut count = 0usize;
+  let mut buf = Vec::new();
+  let mut short = Vec::new();
+  for b_str in &bases {
+    let base = Uri::parse(b_str).unwrap();
+    for r_str in &refs {
+      let ref_ = UriRef::parse(r_str).unwrap();
+      check_resolve_pair("resolve_large_part2", base, ref_, &mut buf, &mut short);
+      count += 1;
+    }
+  }
+  assert_eq!(count, 1_094_208);
 }

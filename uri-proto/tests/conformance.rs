@@ -2,7 +2,7 @@
 
 use uri_proto::{
   Authority, BaseEndpoint, BufferTooSmall, DefaultPort, Endpoint, EndpointErrorKind, Host,
-  JoinErrorKind, PortTooLarge, Scheme, Uri, UriErrorKind, UriRef, pct, validate,
+  JoinErrorKind, PortTooLarge, ResolveError, Scheme, Uri, UriErrorKind, UriRef, pct, validate,
 };
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -1618,4 +1618,319 @@ fn endpoint_and_join_request_target_to_cow() {
   let root_joined = root_base.join("/orders").unwrap();
   let root_cow = root_joined.target().to_cow();
   assert!(matches!(root_cow, Cow::Borrowed("/orders")));
+}
+
+fn check_resolved_uri_invariants(resolved: Uri<'_>) {
+  let reparsed = Uri::parse(resolved.as_str())
+    .unwrap_or_else(|e| panic!("resolved URI {:?} failed re-parse: {e}", resolved.as_str()));
+  assert_eq!(resolved.scheme(), reparsed.scheme());
+  match (resolved.authority(), reparsed.authority()) {
+    (Some(got), Some(want)) => {
+      assert_eq!(got.as_str(), want.as_str());
+      assert_eq!(got.userinfo(), want.userinfo());
+      assert_eq!(got.host_str(), want.host_str());
+      match (got.host(), want.host()) {
+        (Host::RegName(a), Host::RegName(b))
+        | (Host::Ipv4(a), Host::Ipv4(b))
+        | (Host::Ipv6(a), Host::Ipv6(b))
+        | (Host::IpvFuture(a), Host::IpvFuture(b)) => assert_eq!(a, b),
+        (a, b) => panic!(
+          "host variant mismatch on {:?}: {a:?} vs {b:?}",
+          resolved.as_str()
+        ),
+      }
+      assert_eq!(got.port_str(), want.port_str());
+      assert_eq!(got.port(), want.port());
+    }
+    (None, None) => {}
+    (a, b) => panic!(
+      "authority presence mismatch on {:?}: {a:?} vs {b:?}",
+      resolved.as_str()
+    ),
+  }
+  assert_eq!(resolved.path(), reparsed.path());
+  assert_eq!(resolved.query(), reparsed.query());
+  assert_eq!(resolved.fragment(), reparsed.fragment());
+}
+
+fn check_resolve_case(base_str: &str, ref_str: &str, want: Result<&str, ResolveError>) {
+  let base = Uri::parse(base_str).unwrap_or_else(|e| panic!("base {base_str:?}: {e}"));
+  let ref_ = UriRef::parse(ref_str).unwrap_or_else(|e| panic!("ref {ref_str:?}: {e}"));
+  let max_len = base.resolved_max_len(ref_);
+
+  for fill in [0x00u8, b'/'] {
+    let mut out = vec![fill; max_len];
+    let got = base.resolve_into(ref_, &mut out);
+    match (got, want) {
+      (Ok(u), Ok(want_str)) => {
+        assert_eq!(
+          u.as_str(),
+          want_str,
+          "{base_str:?} + {ref_str:?} (fill={fill:#04x})"
+        );
+        assert!(u.as_str().len() <= max_len);
+        check_resolved_uri_invariants(u);
+      }
+      (Err(e), Err(want_err)) => {
+        assert_eq!(e, want_err, "{base_str:?} + {ref_str:?} (fill={fill:#04x})");
+        assert!(
+          out.iter().all(|&b| b == fill),
+          "{base_str:?} + {ref_str:?}: buffer touched on error"
+        );
+      }
+      (left, right) => panic!("{base_str:?} + {ref_str:?}: got {left:?}, want {right:?}"),
+    }
+  }
+
+  match want {
+    Ok(_) if max_len > 0 => {
+      let mut short = vec![0x5Au8; max_len - 1];
+      let err = base.resolve_into(ref_, &mut short).unwrap_err();
+      assert_eq!(
+        err,
+        ResolveError::BufferTooSmall(BufferTooSmall {
+          need: max_len,
+          have: max_len - 1,
+        }),
+        "{base_str:?} + {ref_str:?}"
+      );
+      assert!(
+        short.iter().all(|&b| b == 0x5A),
+        "{base_str:?} + {ref_str:?}: short buffer touched on BufferTooSmall"
+      );
+    }
+    Err(want_err) => {
+      let empty_err = base.resolve_into(ref_, &mut []).unwrap_err();
+      assert_eq!(
+        empty_err, want_err,
+        "{base_str:?} + {ref_str:?} with empty out"
+      );
+    }
+    Ok(_) => {}
+  }
+}
+
+const RFC3986_SECTION_5_4_VECTORS: [(&str, &str); 42] = [
+  // 5.4.1 Normal Examples (23)
+  ("g:h", "g:h"),
+  ("g", "http://a/b/c/g"),
+  ("./g", "http://a/b/c/g"),
+  ("g/", "http://a/b/c/g/"),
+  ("/g", "http://a/g"),
+  ("//g", "http://g"),
+  ("?y", "http://a/b/c/d;p?y"),
+  ("g?y", "http://a/b/c/g?y"),
+  ("#s", "http://a/b/c/d;p?q#s"),
+  ("g#s", "http://a/b/c/g#s"),
+  ("g?y#s", "http://a/b/c/g?y#s"),
+  (";x", "http://a/b/c/;x"),
+  ("g;x", "http://a/b/c/g;x"),
+  ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+  ("", "http://a/b/c/d;p?q"),
+  (".", "http://a/b/c/"),
+  ("./", "http://a/b/c/"),
+  ("..", "http://a/b/"),
+  ("../", "http://a/b/"),
+  ("../g", "http://a/b/g"),
+  ("../..", "http://a/"),
+  ("../../", "http://a/"),
+  ("../../g", "http://a/g"),
+  // 5.4.2 Abnormal Examples (19)
+  ("../../../g", "http://a/g"),
+  ("../../../../g", "http://a/g"),
+  ("/./g", "http://a/g"),
+  ("/../g", "http://a/g"),
+  ("g.", "http://a/b/c/g."),
+  (".g", "http://a/b/c/.g"),
+  ("g..", "http://a/b/c/g.."),
+  ("..g", "http://a/b/c/..g"),
+  ("./../g", "http://a/b/g"),
+  ("./g/.", "http://a/b/c/g/"),
+  ("g/./h", "http://a/b/c/g/h"),
+  ("g/../h", "http://a/b/c/h"),
+  ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+  ("g;x=1/../y", "http://a/b/c/y"),
+  ("g?y/./x", "http://a/b/c/g?y/./x"),
+  ("g?y/../x", "http://a/b/c/g?y/../x"),
+  ("g#s/./x", "http://a/b/c/g#s/./x"),
+  ("g#s/../x", "http://a/b/c/g#s/../x"),
+  ("http:g", "http:g"),
+];
+
+const APPENDIX_C_RESOLUTION_ROWS: [(&str, &str, Result<&str, ResolveError>); 48] = [
+  // R1..R48 verbatim from Revision 2 Appendix C
+  (
+    "http://a/b",
+    "x:/.//y",
+    Err(ResolveError::AuthoritylessDoubleSlash),
+  ),
+  ("s:a", "//h/.//x", Ok("s://h//x")),
+  ("s:a", "/.//b", Err(ResolveError::AuthoritylessDoubleSlash)),
+  ("file:///a/b", "/.//c", Ok("file:////c")),
+  ("http://a/b", "x:a/./b/../c", Ok("x:a/c")),
+  ("http://a/b", "x:../a", Ok("x:a")),
+  ("http://a/b", "x:.", Ok("x:")),
+  ("http://a/b", "//g/a/../b", Ok("http://g/b")),
+  ("http://a/b", "//", Ok("http://")),
+  ("http://a/b/../c", "", Ok("http://a/b/../c")),
+  ("http://a/b/../c?q", "#f", Ok("http://a/b/../c?q#f")),
+  ("http://a/b?q", "?", Ok("http://a/b?")),
+  ("http://a/b?q", "#", Ok("http://a/b?q#")),
+  ("http://a/b?q#f", "", Ok("http://a/b?q")),
+  ("http://a/b?q#f", "?y", Ok("http://a/b?y")),
+  ("http://a/b?x/y", "g", Ok("http://a/g")),
+  ("http://a/b/c?x/y/z", "../g", Ok("http://a/g")),
+  ("s:", "a", Ok("s:a")),
+  ("s:", "./a", Ok("s:a")),
+  ("s:", "..", Ok("s:")),
+  ("s:a", "..", Ok("s:")),
+  ("s:a/b", "../c", Ok("s:/c")),
+  ("s:a/b", "..", Ok("s:/")),
+  ("s:/a/b", "c", Ok("s:/a/c")),
+  ("file:///a/b", "../../../c", Ok("file:///c")),
+  ("http://a", "..", Ok("http://a/")),
+  ("http://a", ".", Ok("http://a/")),
+  ("http://a", "./g/..", Ok("http://a/")),
+  ("http://a/b/c/d", "/a/b/../../../g", Ok("http://a/g")),
+  (
+    "http://a/b/c/d",
+    "..a/.b/c../d./...",
+    Ok("http://a/b/c/..a/.b/c../d./..."),
+  ),
+  ("http://a/b//c", "..", Ok("http://a/b/")),
+  ("http://a/b/c//", "../../g", Ok("http://a/b/g")),
+  ("http://a//b", "../../../g", Ok("http://a/g")),
+  ("http://a/b/./c/../d", "g", Ok("http://a/b/g")),
+  ("http://a/b", "g/..", Ok("http://a/")),
+  ("http://a/b", "g/.", Ok("http://a/g/")),
+  ("http://a/b", "/..", Ok("http://a/")),
+  ("http://a/b", "/.", Ok("http://a/")),
+  ("http://a/b", ".", Ok("http://a/")),
+  ("HTTP://a/b", "http:g", Ok("http:g")),
+  ("HTTP://A/b", "g", Ok("HTTP://A/g")),
+  ("http://a/b/..", "g", Ok("http://a/b/g")),
+  ("http://a/b/%2e%2e", "g", Ok("http://a/b/g")),
+  ("http://a/b/.", "g", Ok("http://a/b/g")),
+  ("http://a/b/c", "%2e/g", Ok("http://a/b/%2e/g")),
+  ("http://a/b/%2e%2e/c", "../g", Ok("http://a/b/g")),
+  ("http://u:p@h:80/a", "//g", Ok("http://g")),
+  (
+    "http://u:p@h:80/a/b",
+    "../c?d#e",
+    Ok("http://u:p@h:80/c?d#e"),
+  ),
+];
+
+#[test]
+fn resolve_rfc3986_section_5_4_and_appendix_c_rows() {
+  for (reference, want) in RFC3986_SECTION_5_4_VECTORS {
+    check_resolve_case("http://a/b/c/d;p?q", reference, Ok(want));
+  }
+  for (base, reference, want) in APPENDIX_C_RESOLUTION_ROWS {
+    check_resolve_case(base, reference, want);
+  }
+
+  // F12 error precedence pin: guard wins over BufferTooSmall on empty buffer.
+  let b = Uri::parse("s:").unwrap();
+  let r = UriRef::parse(".///bar").unwrap();
+  assert_eq!(
+    b.resolve_into(r, &mut []).err(),
+    Some(ResolveError::AuthoritylessDoubleSlash)
+  );
+}
+
+#[test]
+fn resolve_authority_offset_rebasing_and_accessors() {
+  // R47: base userinfo and port do not survive a new authority.
+  let b47 = Uri::parse("http://u:p@h:80/a").unwrap();
+  let r47 = UriRef::parse("//g").unwrap();
+  let mut buf47 = [0u8; 32];
+  let u47 = b47.resolve_into(r47, &mut buf47).unwrap();
+  assert_eq!(u47.as_str(), "http://g");
+  let a47 = u47.authority().unwrap();
+  assert_eq!(a47.as_str(), "g");
+  assert_eq!(a47.userinfo(), None);
+  assert!(matches!(a47.host(), Host::RegName("g")));
+  assert_eq!(a47.host_str(), "g");
+  assert_eq!(a47.port_str(), None);
+  assert_eq!(a47.port(), Ok(None));
+
+  // R48: base authority copied verbatim with userinfo and port.
+  let b48 = Uri::parse("http://u:p@h:80/a/b").unwrap();
+  let r48 = UriRef::parse("../c?d#e").unwrap();
+  let mut buf48 = [0u8; 64];
+  let u48 = b48.resolve_into(r48, &mut buf48).unwrap();
+  assert_eq!(u48.as_str(), "http://u:p@h:80/c?d#e");
+  let a48 = u48.authority().unwrap();
+  assert_eq!(a48.userinfo(), Some("u:p"));
+  assert!(matches!(a48.host(), Host::RegName("h")));
+  assert_eq!(a48.host_str(), "h");
+  assert_eq!(a48.port_str(), Some("80"));
+  assert_eq!(a48.port(), Ok(Some(80)));
+  assert_eq!(u48.path(), "/c");
+  assert_eq!(u48.query(), Some("d"));
+  assert_eq!(u48.fragment(), Some("e"));
+
+  // F10: relative //authority with userinfo and port rebased onto a different scheme length.
+  let b_rel = Uri::parse("https://u1:p1@h1:443/a/b").unwrap();
+  let r_rel = UriRef::parse("//u2:p2@[::1]:8443/x/../y?q#f").unwrap();
+  let mut buf_rel = [0u8; 64];
+  let u_rel = b_rel.resolve_into(r_rel, &mut buf_rel).unwrap();
+  assert_eq!(u_rel.as_str(), "https://u2:p2@[::1]:8443/y?q#f");
+  check_resolved_uri_invariants(u_rel);
+  let a_rel = u_rel.authority().unwrap();
+  assert_eq!(a_rel.userinfo(), Some("u2:p2"));
+  assert!(matches!(a_rel.host(), Host::Ipv6("::1")));
+  assert_eq!(a_rel.host_str(), "[::1]");
+  assert_eq!(a_rel.port_str(), Some("8443"));
+  assert_eq!(a_rel.port(), Ok(Some(8443)));
+
+  // F10: R.scheme with userinfo and IPv4 port against authorityless base.
+  let b_sch = Uri::parse("s:a").unwrap();
+  let r_sch = UriRef::parse("https://u3:p3@127.0.0.1:9000/./p").unwrap();
+  let mut buf_sch = [0u8; 64];
+  let u_sch = b_sch.resolve_into(r_sch, &mut buf_sch).unwrap();
+  assert_eq!(u_sch.as_str(), "https://u3:p3@127.0.0.1:9000/p");
+  check_resolved_uri_invariants(u_sch);
+}
+
+#[test]
+fn resolve_error_display_source_and_redaction() {
+  use core::error::Error as _;
+
+  let base = Uri::parse("http://USERMARK@HOSTMARK:8080/PATHMARK").unwrap();
+  let r_ok = UriRef::parse("SUBMARK?QUERYMARK#FRAGMARK").unwrap();
+  let mut short = [0u8; 2];
+  let err_small = base.resolve_into(r_ok, &mut short).unwrap_err();
+  assert!(err_small.source().is_some());
+  let dbg_small = format!("{err_small:?}");
+  let disp_small = format!("{err_small}");
+  assert!(!dbg_small.contains("MARK"));
+  assert!(!disp_small.contains("MARK"));
+
+  let authless = Uri::parse("s:").unwrap();
+  let r_dbl = UriRef::parse(".///SECRETMARK").unwrap();
+  let err_dbl = authless.resolve_into(r_dbl, &mut []).unwrap_err();
+  assert!(err_dbl.source().is_none());
+  assert!(!format!("{err_dbl:?}").contains("SECRETMARK"));
+  assert!(!format!("{err_dbl}").contains("SECRETMARK"));
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn resolve_to_string_matches_rfc_and_appendix_c() {
+  for (reference, want) in RFC3986_SECTION_5_4_VECTORS {
+    let base = Uri::parse("http://a/b/c/d;p?q").unwrap();
+    let ref_ = UriRef::parse(reference).unwrap();
+    assert_eq!(base.resolve_to_string(ref_).as_deref(), Ok(want));
+  }
+  for (base_str, ref_str, want) in APPENDIX_C_RESOLUTION_ROWS {
+    let base = Uri::parse(base_str).unwrap();
+    let ref_ = UriRef::parse(ref_str).unwrap();
+    assert_eq!(
+      base.resolve_to_string(ref_).as_deref(),
+      want.as_deref(),
+      "{base_str:?} + {ref_str:?}"
+    );
+  }
 }
