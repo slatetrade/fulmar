@@ -20,7 +20,7 @@
 //! | W6 | `ws_recv_*`, `ws_send_*` | WebSocket frames read (unmasked) or written (masked) |
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
 //! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup` | QPACK field sections |
-//! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `endpoint_join`, `request_target_write` | uri-proto endpoint parsing, joining, target writing, and percent-encoding |
+//! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `endpoint_join`, `request_target_write`, `iri_parse`, `iri_to_uri`, `iri_from_uri`, `iri_resolve_into`, `iri_normalize_into`, `iri_eq_normalized` | uri-proto & iri-proto parsing, conversion, resolution, normalisation, and percent-encoding |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
 //! submodule's header says what its rows hold fixed and what their `n` counts.
@@ -55,6 +55,7 @@
 
 mod formdata;
 mod h1;
+mod iri;
 mod qpack;
 mod semantics;
 mod uri;
@@ -408,6 +409,49 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 16,
     hi: 32,
     run: uri::request_target_write,
+  },
+  // ── W9: iri-proto, n IRIs, URIs, references, or pairs ──
+  Workload {
+    name: "iri_parse",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: iri::parse,
+  },
+  Workload {
+    name: "iri_to_uri",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: iri::to_uri,
+  },
+  Workload {
+    name: "iri_from_uri",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: iri::from_uri,
+  },
+  Workload {
+    name: "iri_resolve_into",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: iri::resolve_into,
+  },
+  Workload {
+    name: "iri_normalize_into",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: iri::normalize_into,
+  },
+  Workload {
+    name: "iri_eq_normalized",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: iri::eq_normalized,
   },
 ];
 

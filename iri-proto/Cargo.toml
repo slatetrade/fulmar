@@ -12,9 +12,10 @@ categories = ["network-programming", "no-std", "embedded", "encoding", "parser-i
 
 [features]
 default = ["std"]
-std = ["uri-proto/std"]
-alloc = ["uri-proto/alloc"]
-no-atomic = ["uri-proto/no-atomic"]
+std = ["uri-proto/std", "cower?/std"]
+alloc = ["uri-proto/alloc", "cower?/alloc"]
+no-atomic = ["uri-proto/no-atomic", "cower?/alloc"]
+cower = ["dep:cower"]
 # Internal: compiles `tests/no_panic.rs`. Implies `std`.
 test-no-panic = ["std"]
 # Internal, and MUST-FAIL by design: one shim with a reachable panic, so the
@@ -24,6 +25,7 @@ test-no-panic-lie = ["test-no-panic"]
 
 [dependencies]
 uri-proto.workspace = true
+cower = { workspace = true, optional = true }
 
 [dev-dependencies]
 no-panic = "0.1"

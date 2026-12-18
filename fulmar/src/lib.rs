@@ -182,6 +182,69 @@ mod tests {
     assert_eq!(parsed.scheme(), "https");
   }
 
+  #[cfg(all(feature = "iri", feature = "cower"))]
+  #[test]
+  fn reexports_iri_cower() {
+    struct InlinePolicy<const N: usize>;
+
+    struct InlineString<const N: usize> {
+      buf: [u8; N],
+      len: usize,
+    }
+
+    impl<const N: usize> Default for InlineString<N> {
+      fn default() -> Self {
+        Self {
+          buf: [0u8; N],
+          len: 0,
+        }
+      }
+    }
+
+    impl<const N: usize> core::borrow::Borrow<str> for InlineString<N> {
+      fn borrow(&self) -> &str {
+        self
+          .buf
+          .get(..self.len)
+          .and_then(|bytes| core::str::from_utf8(bytes).ok())
+          .unwrap_or("")
+      }
+    }
+
+    impl<const N: usize> core::fmt::Write for InlineString<N> {
+      fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let tail = self.buf.get_mut(self.len..).ok_or(core::fmt::Error)?;
+        let (dst, _) = tail
+          .split_at_mut_checked(bytes.len())
+          .ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(bytes);
+        self.len = self.len.saturating_add(bytes.len());
+        Ok(())
+      }
+    }
+
+    impl<const N: usize> cower::ToOwned<InlinePolicy<N>> for str {
+      type Owned = InlineString<N>;
+      type Storage<'a> = cower::CowRepr<'a, Self, InlinePolicy<N>>;
+    }
+
+    let borrowed = crate::proto::iri::pct::try_encode_to_cower::<InlinePolicy<4>>(
+      "café-world",
+      crate::proto::iri::pct::IUNRESERVED,
+    )
+    .expect("borrowed path ignores capacity");
+    assert!(borrowed.is_borrowed());
+    assert_eq!(borrowed.as_ref(), "café-world");
+
+    let iri = crate::proto::iri::Iri::parse("http://résumé.example.org/").expect("valid IRI");
+    let mapped = iri
+      .try_to_uri_cower::<InlinePolicy<64>>()
+      .expect("fits inline buffer");
+    assert!(mapped.is_owned());
+    assert_eq!(mapped.as_ref(), "http://r%C3%A9sum%C3%A9.example.org/");
+  }
+
   #[cfg(feature = "websocket")]
   #[test]
   fn reexports_websocket() {

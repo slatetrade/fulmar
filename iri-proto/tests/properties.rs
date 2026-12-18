@@ -510,6 +510,64 @@ proptest! {
           need == s.len()
         );
       }
+
+      #[cfg(all(
+        feature = "cower",
+        any(feature = "alloc", feature = "std", feature = "no-atomic")
+      ))]
+      {
+        let cow: cower::Cow<'_, str> = pct::encode_to_cower(&s, set);
+        assert_eq!(cow.as_ref(), out);
+        assert_eq!(cow.is_borrowed(), need == s.len());
+        let tried: cower::Cow<'_, str> = pct::try_encode_to_cower(&s, set).expect("String grows");
+        assert_eq!(tried.as_ref(), out);
+        assert_eq!(tried.is_borrowed(), need == s.len());
+      }
+    }
+  }
+}
+
+#[cfg(all(
+  feature = "cower",
+  any(feature = "alloc", feature = "std", feature = "no-atomic")
+))]
+proptest! {
+  #[test]
+  fn iri_cower_agrees_with_std_helpers(raw in arb_valid_iri()) {
+    let iri = Iri::parse(&raw).expect("generated IRI is valid");
+
+    let uri_cow: cower::Cow<'_, str> = iri.to_uri_cower();
+    let uri_std = iri.to_uri_cow();
+    assert_eq!(uri_cow.as_ref(), uri_std.as_ref());
+    assert_eq!(uri_cow.is_borrowed(), iri.is_ascii());
+
+    let uri_try: cower::Cow<'_, str> = iri.try_to_uri_cower().expect("String grows");
+    assert_eq!(uri_try.as_ref(), uri_std.as_ref());
+    assert_eq!(uri_try.is_borrowed(), iri.is_ascii());
+
+    let parsed_uri = uri::Uri::parse(uri_std.as_ref()).expect("mapped URI is valid");
+    let back_std = Iri::from_uri_cow(parsed_uri);
+    let back_cow: cower::Cow<'_, str> = Iri::from_uri_cower(parsed_uri);
+    let back_try: cower::Cow<'_, str> = Iri::try_from_uri_cower(parsed_uri).expect("String grows");
+    assert_eq!(back_cow.as_ref(), back_std.as_ref());
+    assert_eq!(back_try.as_ref(), back_std.as_ref());
+    assert_eq!(
+      back_cow.is_borrowed(),
+      matches!(back_std, std::borrow::Cow::Borrowed(_))
+    );
+    assert_eq!(back_try.is_borrowed(), back_cow.is_borrowed());
+
+    for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+      let want = iri.normalize_to_string(mode);
+      let got: Result<cower::Cow<'_, str>, NormalizeError> = iri.normalize_to_cower(mode);
+      match (want, got) {
+        (Ok(w), Ok(g)) => {
+          assert_eq!(g.as_ref(), w);
+          assert_eq!(g.is_borrowed(), w == iri.as_str());
+        }
+        (Err(e1), Err(e2)) => assert_eq!(e1, e2),
+        (w, g) => panic!("normalize_to_cower mismatch for {raw:?}: want {w:?}, got {g:?}"),
+      }
     }
   }
 }
