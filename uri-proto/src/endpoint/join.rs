@@ -5,7 +5,7 @@ use super::{
   write_parts,
 };
 use crate::{
-  class::{PCHAR, QUERY, run},
+  class::{PCHAR, QUERY, run, scan},
   error::{BufferTooSmall, UriErrorKind},
   uri::Uri,
 };
@@ -58,6 +58,21 @@ fn is_encoded_sep(seg: &[u8], i: usize) -> bool {
     (Some(&b'%'), Some(&b'2'), Some(&(b'F' | b'f')))
       | (Some(&b'%'), Some(&b'5'), Some(&(b'C' | b'c')))
   )
+}
+
+fn is_plain_dot_segment(seg: &[u8]) -> bool {
+  matches!(
+    seg,
+    [b'.'] | [b'.', b'.'] | [b'.', b';', ..] | [b'.', b'.', b';', ..]
+  )
+}
+
+fn segment_is_dot(seg: &[u8], has_pct: bool) -> bool {
+  if has_pct {
+    segment_has_dot(seg)
+  } else {
+    is_plain_dot_segment(seg)
+  }
 }
 
 fn segment_has_dot(seg: &[u8]) -> bool {
@@ -152,31 +167,37 @@ impl<'a> BaseEndpoint<'a> {
 
     loop {
       let seg_start = i;
-      let seg_end = run(bytes, seg_start, PCHAR)
-        .map_err(|at| JoinError::new(JoinErrorKind::Syntax(UriErrorKind::Percent), at))?;
+      let plain_end = scan(bytes, seg_start, PCHAR);
+      let (seg_end, has_pct) = if bytes.get(plain_end) == Some(&b'%') {
+        let end = run(bytes, plain_end, PCHAR)
+          .map_err(|at| JoinError::new(JoinErrorKind::Syntax(UriErrorKind::Percent), at))?;
+        (end, true)
+      } else {
+        (plain_end, false)
+      };
       let seg = bytes.get(seg_start..seg_end).unwrap_or_default();
       match bytes.get(seg_end) {
         None => {
-          if segment_has_dot(seg) {
+          if segment_is_dot(seg, has_pct) {
             return Err(JoinError::new(JoinErrorKind::DotSegment, seg_start));
           }
           break;
         }
         Some(&b'/') => {
-          if segment_has_dot(seg) {
+          if segment_is_dot(seg, has_pct) {
             return Err(JoinError::new(JoinErrorKind::DotSegment, seg_start));
           }
           i = seg_end.saturating_add(1);
         }
         Some(&b'?') => {
-          if segment_has_dot(seg) {
+          if segment_is_dot(seg, has_pct) {
             return Err(JoinError::new(JoinErrorKind::DotSegment, seg_start));
           }
           query_start = Some(seg_end.saturating_add(1));
           break;
         }
         Some(&b'#') => {
-          if segment_has_dot(seg) {
+          if segment_is_dot(seg, has_pct) {
             return Err(JoinError::new(JoinErrorKind::DotSegment, seg_start));
           }
           return Err(JoinError::new(JoinErrorKind::Fragment, seg_end));

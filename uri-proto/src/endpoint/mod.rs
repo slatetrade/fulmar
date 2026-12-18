@@ -359,21 +359,23 @@ pub(super) fn checked_rendered_len(head_len: usize, slash: bool, tail_len: usize
     .checked_add(tail_len)
 }
 
+fn put<'o>(out: &'o mut [u8], bytes: &[u8]) -> Option<&'o mut [u8]> {
+  let (head, rest) = out.split_at_mut_checked(bytes.len())?;
+  head.copy_from_slice(bytes);
+  Some(rest)
+}
+
 pub(super) fn write_parts(out: &mut [u8], head: &[u8], slash: bool, tail: &[u8]) {
-  let mut iter = out.iter_mut();
-  for &b in head {
-    if let Some(slot) = iter.next() {
-      *slot = b;
-    }
+  let Some(mut rest) = put(out, head) else {
+    return;
+  };
+  if slash {
+    let Some(after) = put(rest, b"/") else {
+      return;
+    };
+    rest = after;
   }
-  if slash && let Some(slot) = iter.next() {
-    *slot = b'/';
-  }
-  for &b in tail {
-    if let Some(slot) = iter.next() {
-      *slot = b;
-    }
-  }
+  let _ = put(rest, tail);
 }
 
 impl<'a> RequestTarget<'a> {

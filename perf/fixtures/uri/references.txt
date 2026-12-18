@@ -1,0 +1,16 @@
+orders/123
+?active=true
+.well-known/x
+v2/accounts/summary?limit=50
+/markets/BTC-USD/orderbook?depth=20
+items/sku%2D100/details
+orders;type=limit/active
+symbols/ETH%2FUSD/quote?side=buy&size=10.5
+users/@me/profile:verify
+batches/2026-12-18/entries;status=open?page=2&sort=desc
+ws/stream?channel=trades&pair=SOL-USDT
+/api/v1/fills/bot%3A01/recent
+reports/daily_summary_v3.json
+positions;market=perp;margin=cross/list
+keys/api%5Fkey%20prod/metadata
+healthz?verbose=false&check=db
