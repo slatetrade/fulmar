@@ -1834,8 +1834,8 @@ fn resolve_rfc3986_section_5_4_and_appendix_c_rows() {
   let b = Uri::parse("s:").unwrap();
   let r = UriRef::parse(".///bar").unwrap();
   assert_eq!(
-    b.resolve_into(r, &mut []),
-    Err(ResolveError::AuthoritylessDoubleSlash)
+    b.resolve_into(r, &mut []).err(),
+    Some(ResolveError::AuthoritylessDoubleSlash)
   );
 }
 
@@ -1929,7 +1929,7 @@ fn resolve_to_string_matches_rfc_and_appendix_c() {
     let ref_ = UriRef::parse(ref_str).unwrap();
     assert_eq!(
       base.resolve_to_string(ref_).as_deref(),
-      want,
+      want.as_deref(),
       "{base_str:?} + {ref_str:?}"
     );
   }

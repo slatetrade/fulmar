@@ -567,6 +567,9 @@ impl Uri<'_> {
     let mut buf = std::vec![0u8; self.resolved_max_len(reference)];
     let len = self.resolve_into(reference, &mut buf)?.as_str().len();
     buf.truncate(len);
+    if buf.capacity() > len.saturating_mul(2) {
+      buf.shrink_to_fit();
+    }
     match std::string::String::from_utf8(buf) {
       Ok(s) => Ok(s),
       Err(_) => Ok(std::string::String::new()),
