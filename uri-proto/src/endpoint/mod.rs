@@ -26,6 +26,7 @@ pub enum Scheme {
 }
 
 impl Scheme {
+  #[inline]
   pub(crate) fn parse(s: &str) -> Option<Self> {
     if s.eq_ignore_ascii_case("http") {
       Some(Self::Http)
