@@ -38,6 +38,7 @@ tracing = ["fulmar-trace/tracing"]
 
 [dependencies]
 websocket-proto = { workspace = true, features = ["std"] }
+uri-proto = { workspace = true, features = ["std"] }
 fulmar-trace.workspace = true
 agnostic-net = { workspace = true, features = ["std"] }
 agnostic-lite = { workspace = true, features = ["std", "time"] }

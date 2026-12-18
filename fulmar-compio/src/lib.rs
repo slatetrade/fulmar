@@ -62,17 +62,42 @@ pub type ClientWebSocket = WebSocket<ClientRole, MaybeTls>;
 /// `ClientOptions::with_tls_connector` is named in plain code rather than
 /// linked, because it exists only under the TLS features and an intra-doc link
 /// to a gated item is a rustdoc error in every build without it.
+///
+/// # Errors
+///
+/// Returns [`ConnectError`] if the URL is invalid or uses an unsupported
+/// scheme, if TCP dialing or TLS setup fails, or if the opening handshake
+/// fails or is rejected. If the rendered request target alone already exceeds
+/// [`MAX_HEAD_BYTES`](websocket_proto::h1_proto::MAX_HEAD_BYTES) (16 KiB),
+/// `connect` rejects before dialing with [`ConnectError::Handshake`] wrapping
+/// [`ClientHandshakeError::BufferTooSmall`](websocket_proto::handshake::h1::ClientHandshakeError::BufferTooSmall),
+/// where [`BufferTooSmallDetail::needed`](websocket_proto::BufferTooSmallDetail::needed)
+/// reports the target's rendered length as a lower bound on the full head
+/// length.
 pub async fn connect(
   url: &str,
   options: ClientOptions,
 ) -> Result<(ClientWebSocket, ConnectResponse), ConnectError> {
-  let parsed = url::WsUrl::parse(url)?;
+  let endpoint = url::websocket_endpoint(url)?;
   #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
-  if parsed.tls {
+  if endpoint.is_tls() {
     return Err(ConnectError::UnsupportedScheme);
   }
-  fulmar_trace::debug!(url, "connecting");
-  let tcp = compio_net::TcpStream::connect((parsed.host_for_dial(), parsed.port)).await?;
+  let request_target = endpoint.request_target();
+  let target_len = request_target.rendered_len();
+  if target_len > websocket_proto::h1_proto::MAX_HEAD_BYTES {
+    return Err(
+      websocket_proto::handshake::h1::ClientHandshakeError::BufferTooSmall(
+        websocket_proto::BufferTooSmallDetail::new(
+          target_len,
+          websocket_proto::h1_proto::MAX_HEAD_BYTES,
+        ),
+      )
+      .into(),
+    );
+  }
+  fulmar_trace::debug!(endpoint = ?endpoint, "connecting");
+  let tcp = compio_net::TcpStream::connect((endpoint.host_for_dial(), endpoint.port())).await?;
   // Best effort: a socket that keeps Nagle's algorithm is slower, not broken.
   if let Err(error) = tcp.set_nodelay(options.nodelay) {
     fulmar_trace::warn!(
@@ -81,7 +106,7 @@ pub async fn connect(
       "could not set TCP_NODELAY; the socket keeps the system default"
     );
   }
-  let stream = if parsed.tls {
+  let stream = if endpoint.is_tls() {
     #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
     {
       let connector = match options.tls.clone() {
@@ -89,7 +114,7 @@ pub async fn connect(
         None => tls::default_tls_connector()?,
       };
       MaybeTls::Tls(Box::new(
-        connector.connect(parsed.host_for_dial(), tcp).await?,
+        connector.connect(endpoint.host_for_dial(), tcp).await?,
       ))
     }
     #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
@@ -97,7 +122,14 @@ pub async fn connect(
   } else {
     MaybeTls::plain(tcp)
   };
-  client(stream, parsed.authority, parsed.path_and_query, options).await
+  let target = request_target.to_cow();
+  client(
+    stream,
+    endpoint.host_header(uri_proto::DefaultPort::Keep),
+    &target,
+    options,
+  )
+  .await
 }
 
 /// Completes the client handshake over a caller-provided transport (custom
@@ -327,6 +359,7 @@ static COUNTING_ALLOCATOR: counting_alloc::Counting = counting_alloc::Counting;
 
 pub use error::{AcceptError, ConnectError, Error};
 pub use options::{AcceptOptions, ClientOptions};
+pub use uri_proto::{EndpointError, EndpointErrorKind, UriErrorKind};
 
 /// Owned snapshot of an accepted upgrade request.
 ///

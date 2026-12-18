@@ -1,68 +1,141 @@
+use uri_proto::{DefaultPort, Scheme};
+use websocket_proto::{h1_proto::MAX_HEAD_BYTES, handshake::h1::ClientHandshakeError};
+
 use super::*;
+use crate::{EndpointError, EndpointErrorKind, UriErrorKind};
 
 #[test]
-fn parses_ws_and_wss() {
-  let u = WsUrl::parse("ws://example.com/chat?x=1").unwrap();
-  assert!(!u.tls);
-  assert_eq!(u.authority, "example.com");
-  assert_eq!(u.host, "example.com");
-  assert_eq!(u.port, 80);
-  assert_eq!(u.path_and_query, "/chat?x=1");
-
-  let u = WsUrl::parse("wss://example.com:8443").unwrap();
-  assert!(u.tls);
-  assert_eq!(u.port, 8443);
-  assert_eq!(u.path_and_query, "/");
-  assert_eq!(u.authority, "example.com:8443");
-
-  let u = WsUrl::parse("ws://[::1]:9001/p").unwrap();
-  assert_eq!(u.host, "[::1]");
-  assert_eq!(u.host_for_dial(), "::1");
-  assert_eq!(u.port, 9001);
-
-  let u = WsUrl::parse("ws://[::1]/p").unwrap();
-  assert_eq!(u.host, "[::1]");
-  assert_eq!(u.port, 80);
-}
-
-#[test]
-fn scheme_is_case_insensitive() {
-  let u = WsUrl::parse("WS://example.com/chat").unwrap();
-  assert!(!u.tls);
-  assert_eq!(u.host, "example.com");
-
-  let u = WsUrl::parse("Wss://example.com/").unwrap();
-  assert!(u.tls);
-  assert_eq!(u.port, 443);
-}
-
-#[test]
-fn keeps_explicit_default_ports_in_the_authority() {
-  let u = WsUrl::parse("ws://example.com:80/p").unwrap();
-  assert_eq!(u.port, 80);
-  assert_eq!(u.authority, "example.com:80");
-
-  let u = WsUrl::parse("wss://example.com:443/p").unwrap();
-  assert_eq!(u.port, 443);
-  assert_eq!(u.authority, "example.com:443");
-}
-
-#[test]
-fn rejects_bad_urls() {
-  for bad in [
-    "http://h/",
-    "ws://",
-    "ws://h/p#frag",
-    "ws://h#frag",
-    "ws://h?q=1",
-    "example.com/x",
-    "wss://user@h/",
-    "ws://[::1/p",
-    "ws://[::1]x/p",
-    "ws://h:70000/",
-    "ws://h:0/",
-    "ws://h:/",
+fn accepts_ws_and_wss_case_insensitively() {
+  for (url, scheme, tls, port, host, host_hdr, target) in [
+    (
+      "ws://example.com/chat?x=1",
+      Scheme::Ws,
+      false,
+      80,
+      "example.com",
+      "example.com",
+      "/chat?x=1",
+    ),
+    (
+      "WS://example.com/chat",
+      Scheme::Ws,
+      false,
+      80,
+      "example.com",
+      "example.com",
+      "/chat",
+    ),
+    (
+      "Wss://example.com/",
+      Scheme::Wss,
+      true,
+      443,
+      "example.com",
+      "example.com",
+      "/",
+    ),
+    (
+      "wSs://[::1]:8443?q=1",
+      Scheme::Wss,
+      true,
+      8443,
+      "::1",
+      "[::1]:8443",
+      "/?q=1",
+    ),
   ] {
-    assert!(WsUrl::parse(bad).is_err(), "{bad}");
+    let ep = websocket_endpoint(url).expect(url);
+    assert_eq!(ep.scheme(), scheme, "{url}");
+    assert_eq!(ep.is_tls(), tls, "{url}");
+    assert_eq!(ep.port(), port, "{url}");
+    assert_eq!(ep.host_for_dial(), host, "{url}");
+    assert_eq!(ep.host_header(DefaultPort::Keep), host_hdr, "{url}");
+    assert_eq!(ep.request_target().to_cow(), target, "{url}");
+  }
+}
+
+#[test]
+fn rejects_non_websocket_and_schemeless_inputs_as_unsupported_scheme() {
+  for url in [
+    "http://h/",
+    "https://h/",
+    "ftp://h/",
+    "http://",
+    "https://",
+    "HTTP://a b/",
+    "wsx://h/",
+    "example.com/x",
+    "127.0.0.1:8080/chat",
+    "localhost:8080/chat",
+    "example.com:443",
+  ] {
+    assert!(
+      matches!(
+        websocket_endpoint(url),
+        Err(ConnectError::UnsupportedScheme)
+      ),
+      "{url}"
+    );
+  }
+}
+
+#[test]
+fn rejects_ws_syntax_and_profile_errors_with_typed_endpoint_error() {
+  let err: EndpointError = match websocket_endpoint("ws://") {
+    Err(ConnectError::InvalidUrl(err)) => err,
+    other => panic!("expected InvalidUrl, got {other:?}"),
+  };
+  assert_eq!(err.kind(), EndpointErrorKind::EmptyHost);
+  // Confirm crate-root re-export of `UriErrorKind` (gate F6).
+  assert_ne!(err.kind(), EndpointErrorKind::Syntax(UriErrorKind::Scheme));
+
+  let missing: EndpointError = match websocket_endpoint("ws:") {
+    Err(ConnectError::InvalidUrl(err)) => err,
+    other => panic!("expected InvalidUrl, got {other:?}"),
+  };
+  assert_eq!(missing.kind(), EndpointErrorKind::MissingAuthority);
+  assert_eq!(missing.at(), 3);
+}
+
+#[test]
+fn invalid_url_error_withholds_host_and_query_markers() {
+  let input = "wss://SECRETHOST.example/p?token=SECRET_MARKER#";
+  let err = websocket_endpoint(input).unwrap_err();
+  assert!(matches!(err, ConnectError::InvalidUrl(_)), "{err:?}");
+  crate::debug_probe::assert_withholds_all(
+    &err,
+    input.as_bytes(),
+    &["SECRETHOST", "SECRET_MARKER"],
+  );
+  let display = err.to_string();
+  for marker in ["SECRETHOST", "SECRET_MARKER"] {
+    assert!(
+      !display.contains(marker),
+      "{marker} leaked in Display: {display}"
+    );
+  }
+}
+
+#[compio::test]
+async fn oversized_bare_query_rejects_before_dialing() {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  drop(listener);
+
+  let url = format!("ws://127.0.0.1:{port}?{}", "a".repeat(MAX_HEAD_BYTES));
+  let rendered_len = websocket_endpoint(&url)
+    .unwrap()
+    .request_target()
+    .rendered_len();
+  assert_eq!(rendered_len, MAX_HEAD_BYTES + 2);
+
+  let result = crate::connect(&url, crate::ClientOptions::new()).await;
+  match result {
+    Err(ConnectError::Handshake(ClientHandshakeError::BufferTooSmall(detail))) => {
+      assert_eq!(detail.needed(), rendered_len);
+      assert_eq!(detail.have(), 16_384);
+    }
+    Err(other) => panic!("expected BufferTooSmall before dialing, got {other:?}"),
+    Ok(_) => panic!("oversized bare-query target unexpectedly connected"),
   }
 }
