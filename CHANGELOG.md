@@ -33,7 +33,7 @@ paths, and queries before dialing and redacting URL text from connection trace l
 | `ws://[fe80::1%25eth0]/` | accepted; dial of `fe80::1%25eth0` failed (`Io`) | `InvalidUrl(Syntax(IpLiteral))` before dialing | RFC 3986 §3.2.2 excludes zone identifiers |
 | non-RFC 3986 path or query byte, such as `ws://h/a b` | TCP connect, then `Handshake(InvalidOptions(..))` | `InvalidUrl(Syntax(Path))` before dialing | endpoint profile validates full URI up front |
 | non-RFC 3986 host byte, such as `ws://a b/` | accepted; dial failed (`Io`) | `InvalidUrl(Syntax(Host))` before dialing | endpoint profile validates full URI up front |
-| connection trace line | logged raw URL text (including `?api-key=` / `?token=`) | logs redacted `Debug` (`endpoint = ?endpoint`) | peer-bytes `Debug` redaction |
+| connection trace line | logged raw URL text (including `?api-key=` / `?token=`) | logs the endpoint's redacted `Debug` summary | peer-bytes `Debug` redaction |
 | `fulmar-reactor`, host refused by `rustls` | `InvalidUrl("invalid TLS server name")` | `InvalidServerName` | `InvalidUrl` now carries `EndpointError` |
 
 ## `uri-proto` — HTTP(S)/WS(S) endpoints and prefix-preserving path joining
