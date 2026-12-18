@@ -9,7 +9,7 @@ pub use join::{BaseEndpoint, JoinError, JoinErrorKind, Joined};
 
 use crate::{
   error::{BufferTooSmall, UriError, UriErrorKind},
-  uri::{Host, Uri},
+  uri::{Host, NormalizeMode, Uri},
 };
 
 /// The four endpoint schemes of RFC 9110 §4.2 and RFC 6455 §3.
@@ -304,6 +304,49 @@ impl<'a> Endpoint<'a> {
       slash,
       tail,
     }
+  }
+
+  /// Worst-case byte length needed by [`Endpoint::normalize_into`].
+  ///
+  /// Equal to [`Uri::normalized_max_len`] under [`NormalizeMode::Scheme`]: runs
+  /// in O(1) without scanning bytes and saturates at `usize::MAX`.
+  #[must_use]
+  pub fn normalized_max_len(&self) -> usize {
+    self.uri.normalized_max_len(NormalizeMode::Scheme)
+  }
+
+  /// Normalises this endpoint under [`NormalizeMode::Scheme`] into `out`.
+  ///
+  /// Because every [`Endpoint`] already carries a non-empty authority, has no
+  /// userinfo or fragment, has no `IPvFuture` host, and has no `%` escapes in
+  /// a registered host name, normalisation only lowercases scheme and host
+  /// ASCII letters, elides an empty `:` or default port (keeping `self.port()`
+  /// identical), normalises path and query percent-encodings, removes dot
+  /// segments, and turns an empty path into `/`. The endpoint profile
+  /// invariants therefore hold without re-running [`Endpoint::from_uri`], and
+  /// `AuthoritylessDoubleSlash` cannot occur.
+  ///
+  /// On `Ok`, bytes in `out` past the returned `Endpoint::as_str().len()` are
+  /// unspecified (they may hold popped path segments). On `Err`, nothing is
+  /// written to `out`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`BufferTooSmall`] when `out.len()` is less than
+  /// [`Endpoint::normalized_max_len`] (with `need` equal to that worst-case
+  /// bound, or `usize::MAX` on length overflow).
+  pub fn normalize_into<'out>(
+    &self,
+    out: &'out mut [u8],
+  ) -> Result<Endpoint<'out>, BufferTooSmall> {
+    let uri = self
+      .uri
+      .normalize_with_authority_into(NormalizeMode::Scheme, out)?;
+    Ok(Endpoint {
+      uri,
+      scheme: self.scheme,
+      port: self.port,
+    })
   }
 }
 

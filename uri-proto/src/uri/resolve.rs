@@ -231,20 +231,20 @@ fn literal_dot_class(seg: &[u8]) -> SegmentClass {
   }
 }
 
-struct Writer<'out> {
-  out: &'out mut [u8],
-  w: usize,
+pub(crate) struct Writer<'out> {
+  pub(crate) out: &'out mut [u8],
+  pub(crate) w: usize,
 }
 
 impl<'out> Writer<'out> {
-  fn push_byte(&mut self, b: u8) {
+  pub(crate) fn push_byte(&mut self, b: u8) {
     if let Some(slot) = self.out.get_mut(self.w) {
       *slot = b;
       self.w = self.w.saturating_add(1);
     }
   }
 
-  fn push_bytes(&mut self, bytes: &[u8]) {
+  pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
     if !bytes.is_empty()
       && let Some(tail) = self.out.get_mut(self.w..)
       && let Some((dst, _)) = tail.split_at_mut_checked(bytes.len())
@@ -254,7 +254,7 @@ impl<'out> Writer<'out> {
     }
   }
 
-  fn finish(self) -> &'out str {
+  pub(crate) fn finish(self) -> &'out str {
     let w = self.w;
     let buf: &'out [u8] = self.out;
     ascii(buf.get(..w).unwrap_or_default())

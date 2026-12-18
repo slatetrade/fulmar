@@ -1,11 +1,13 @@
 //! RFC 3986 URI, URI-reference, authority, and host types.
 
 mod ip;
+mod normalize;
 pub(crate) mod parse;
 mod resolve;
 #[cfg(test)]
 mod tests;
 
+pub use normalize::{NormalizeError, NormalizeMode};
 pub use resolve::ResolveError;
 
 use crate::error::UriError;
@@ -187,9 +189,10 @@ impl core::fmt::Display for UriRef<'_> {
 /// A borrowed RFC 3986 §3 URI (`URI = scheme ":" hier-part [ "?" query ] [ "#" fragment ]`).
 ///
 /// Component accessors return verbatim slices without decoding or case folding,
-/// so there is no `PartialEq` implementation (see RFC 3986 §6). `Display`
-/// writes the input verbatim; `Debug` prints component lengths only and
-/// withholds every input byte.
+/// so there is no `PartialEq` implementation (see RFC 3986 §6; use
+/// [`Uri::eq_normalized`] for equivalence comparison). `Display` writes the
+/// input verbatim; `Debug` prints component lengths only and withholds every
+/// input byte.
 #[derive(Copy, Clone)]
 pub struct Uri<'a> {
   inner: UriRef<'a>,
