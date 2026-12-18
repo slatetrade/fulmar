@@ -2655,8 +2655,8 @@ pub(crate) fn names_a_protocol(view: &HeadView<'_>) -> bool {
 /// RFC 9112 §3.2.3's `authority-form = uri-host ":" port`, which RFC 9110
 /// §9.3.6 makes a MUST in both directions.
 ///
-/// Validates the authority through [`validate::host_port`] and parses the
-/// port through [`Authority::parse`] and [`Authority::port`]. PRESENCE —
+/// Validates the authority through `uri-proto`'s `host_port` validator and parses
+/// the port through [`Authority::parse`] and [`Authority::port`]. PRESENCE —
 /// §9.3.6 states it outright: "There is no default port; a client MUST send
 /// the port number" — and the NUMBER, which is the same section's server-side
 /// MUST: "A server MUST reject a CONNECT request that targets an empty or

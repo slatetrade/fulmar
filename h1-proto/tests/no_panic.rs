@@ -839,16 +839,16 @@ fn target_uri_is_panic_free() {
       "http://",
     ),
   ] {
-    let (got_parts, got_lens) =
-      shim_target_uri_parts(black_box(&target), black_box(host), black_box("http"));
-    assert_eq!(got_parts, parts.map(|p| p.map(str::len)), "{target:?}");
     let built = target_uri(&target, host, "http");
     assert_eq!(
-      got_lens,
+      shim_target_uri_parts(black_box(&target), black_box(host), black_box("http")),
       (
-        built.scheme().len(),
-        built.authority().len(),
-        built.path_and_query().len(),
+        parts.map(|p| p.map(str::len)),
+        (
+          built.scheme().len(),
+          built.authority().len(),
+          built.path_and_query().len(),
+        ),
       ),
       "{target:?}"
     );

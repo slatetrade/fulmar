@@ -160,18 +160,19 @@ fn uri_proto_split_absolute(uri: &str) -> Option<(&str, &str, &str)> {
 // ── Public h1-proto drivers ───────────────────────────────────────────────────
 
 fn h1_parse_target_via_connection(target: &str) -> Result<Target<'_>, ()> {
+  use h1_proto::H1Error;
+
   // Targets containing SP or CR/LF are framing-delimited before `parse_target`,
   // so this helper only drives single-line target tokens through `Connection`.
-  let line = format!("GET {target} HTTP/1.1\r\nHost: h\r\n\r\n");
-  let mut conn = Connection::<Server, General>::new();
-  let mut items = conn.handle(line.as_bytes());
-  match items.next() {
-    Ok(Some(Item::Head {
-      line: StartLine::Request(req),
-      ..
-    })) => {
-      // Tie lifetime back to `target` by matching variant and slice length.
-      match req.target {
+  let drive = |method: &str| -> Result<Target<'_>, H1Error> {
+    let line = format!("{method} {target} HTTP/1.1\r\nHost: h\r\n\r\n");
+    let mut conn = Connection::<Server, General>::new();
+    let mut items = conn.handle(line.as_bytes());
+    match items.next() {
+      Ok(Some(Item::Head {
+        line: StartLine::Request(req),
+        ..
+      })) => match req.target {
         Target::Origin { path_and_query } if path_and_query == target => Ok(Target::Origin {
           path_and_query: target,
         }),
@@ -181,9 +182,24 @@ fn h1_parse_target_via_connection(target: &str) -> Result<Target<'_>, ()> {
         }
         Target::Asterisk if target == "*" => Ok(Target::Asterisk),
         other => panic!("target text mutated for {target:?}: {other:?}"),
-      }
+      },
+      Err(Error::Protocol(err)) => Err(err),
+      other => panic!("unexpected connection outcome for {method} {target:?}: {other:?}"),
     }
-    _ => Err(()),
+  };
+
+  if target == "*" {
+    return drive("OPTIONS").map_err(|_| ());
+  }
+  match drive("GET") {
+    Ok(t) => Ok(t),
+    Err(_) => match drive("CONNECT") {
+      // In General mode, `CONNECT` fails `validate_request` with `Malformed`
+      // unless `parse_target` accepted `Target::Authority` — in which case
+      // `parse_request_head` rejects it later with `H1Error::Framing`.
+      Err(H1Error::Framing(_)) => Ok(Target::Authority { host_port: target }),
+      _ => Err(()),
+    },
   }
 }
 
