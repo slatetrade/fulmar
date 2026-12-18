@@ -355,7 +355,7 @@ where
       .and_then(|bytes| core::str::from_utf8(bytes).ok())
       && !prefix.is_empty()
     {
-      out.write_str(prefix)?;
+      core::fmt::Write::write_str(&mut out, prefix)?;
     }
     write_encoded(input.get(first..).unwrap_or_default(), set, &mut out)?;
     Ok(cower::Cow::owned(out))
