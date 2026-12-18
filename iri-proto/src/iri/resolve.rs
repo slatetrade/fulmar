@@ -1,10 +1,10 @@
 //! RFC 3987 §6.5 / RFC 3986 §5.2 strict reference resolution and shared §5.2.4
 //! path-segment walker.
-//!
-//! Per RFC 3987 §6.5: "Processing of relative IRI references against a base is
-//! handled straightforwardly; the algorithms of [RFC3986] can be applied
-//! directly, treating the characters additionally allowed in IRI references in
-//! the same way that unreserved characters are in URI references."
+
+// Per RFC 3987 §6.5: "Processing of relative IRI references against a base is
+// handled straightforwardly; the algorithms of [RFC3986] can be applied
+// directly, treating the characters additionally allowed in IRI references in
+// the same way that unreserved characters are in URI references."
 
 use uri_proto::BufferTooSmall;
 
