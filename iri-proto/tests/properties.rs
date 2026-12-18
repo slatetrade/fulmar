@@ -1,7 +1,7 @@
 //! Property-based tests for RFC 3987 IRI parsing, validation, and zero-reparse
 //! `From<uri_proto::*>` conversions.
 
-use iri_proto::{Iri, IriAuthority, IriHost, IriRef, PortTooLarge, uri, validate};
+use iri_proto::{Iri, IriAuthority, IriHost, IriRef, PortTooLarge, ResolveError, uri, validate};
 use proptest::prelude::*;
 
 fn is_borrowed_from(whole: &str, part: &str) -> bool {
@@ -380,6 +380,64 @@ proptest! {
           assert_eq!(Iri::from_uri_cow(u).as_ref(), iri.as_str());
         }
       }
+    }
+  }
+
+  #[test]
+  fn iri_resolution_matches_reparse_and_bounds(
+    base_s in arb_valid_iri(),
+    ref_s in prop_oneof![
+      Just("".to_string()),
+      Just("#frag-é".to_string()),
+      Just("?q=\u{E000}".to_string()),
+      Just("../δ".to_string()),
+      Just("./é/./ü/../ö".to_string()),
+      Just("/パス/../ア".to_string()),
+      Just("//東京.jp/パス/../ア".to_string()),
+      Just("x:/.//é".to_string()),
+      Just("..//ö".to_string()),
+      arb_valid_iri(),
+    ],
+  ) {
+    let base = Iri::parse(&base_s).expect("base IRI parses");
+    let reference = IriRef::parse(&ref_s).expect("ref parses");
+    let max_len = base.resolved_max_len(reference);
+    let mut buf = vec![0u8; max_len];
+    match base.resolve_into(reference, &mut buf) {
+      Ok(resolved) => {
+        assert!(resolved.as_str().len() <= max_len);
+        let reparsed = Iri::parse(resolved.as_str()).expect("resolved IRI parses");
+        assert_eq!(resolved, reparsed);
+        assert_eq!(resolved.scheme(), reparsed.scheme());
+        assert_eq!(resolved.authority(), reparsed.authority());
+        assert_eq!(
+          resolved.authority().map(|a| a.host()),
+          reparsed.authority().map(|a| a.host())
+        );
+        assert_eq!(resolved.path(), reparsed.path());
+        assert_eq!(resolved.query(), reparsed.query());
+        assert_eq!(resolved.fragment(), reparsed.fragment());
+        assert_eq!(resolved.is_ascii(), reparsed.is_ascii());
+
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        assert_eq!(
+          base.resolve_to_string(reference).as_deref(),
+          Ok(resolved.as_str())
+        );
+      }
+      Err(ResolveError::AuthoritylessDoubleSlash) => {
+        let mut empty = [];
+        assert_eq!(
+          base.resolve_into(reference, &mut empty).unwrap_err(),
+          ResolveError::AuthoritylessDoubleSlash
+        );
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        assert_eq!(
+          base.resolve_to_string(reference),
+          Err(ResolveError::AuthoritylessDoubleSlash)
+        );
+      }
+      Err(other) => panic!("unexpected resolve error {other:?}"),
     }
   }
 }

@@ -3,6 +3,7 @@
 mod convert;
 mod ip;
 pub(crate) mod parse;
+pub(crate) mod resolve;
 #[cfg(test)]
 mod tests;
 
