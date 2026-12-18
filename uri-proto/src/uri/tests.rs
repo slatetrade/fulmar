@@ -320,3 +320,86 @@ fn resolve_to_string_works_on_heap_tiers() {
   assert_eq!(compact, "https://h/0");
   assert!(compact.capacity() <= compact.len() * 2);
 }
+
+#[test]
+fn normalize_error_and_normalized_uri_debug_redaction_and_precedence() {
+  use core::error::Error as _;
+
+  let input =
+    "SCHEMEMARK://USERMARK:PASSMARK@HOSTMARK:8080/DROPSEG/../KEEPSEG%7e?QUERYMARK%7e#FRAGMARK%7e";
+  let uri = Uri::parse(input).unwrap();
+  let markers = [
+    "schememark",
+    "USERMARK",
+    "PASSMARK",
+    "hostmark",
+    "8080",
+    "KEEPSEG",
+    "QUERYMARK",
+    "FRAGMARK",
+  ];
+  let max_len = uri.normalized_max_len(NormalizeMode::Scheme);
+  let mut buf = [0u8; 128];
+  let norm = uri
+    .normalize_into(NormalizeMode::Scheme, &mut buf[..max_len])
+    .unwrap();
+  assert_withholds_all(&norm, norm.as_str().as_bytes(), &markers);
+
+  let mut tiny = [0xAAu8; 2];
+  let err_small = uri
+    .normalize_into(NormalizeMode::Scheme, &mut tiny)
+    .unwrap_err();
+  assert_eq!(
+    err_small,
+    NormalizeError::BufferTooSmall(crate::BufferTooSmall {
+      need: max_len,
+      have: 2,
+    })
+  );
+  assert!(err_small.source().is_some());
+  assert_eq!(tiny, [0xAAu8; 2]);
+  assert_withholds_all(&err_small, norm.as_str().as_bytes(), &markers);
+  let disp_small = Rendered::new(format_args!("{err_small}"));
+  assert!(!disp_small.as_str().contains("MARK"));
+
+  // F12 precedence: AuthoritylessDoubleSlash wins over BufferTooSmall on &mut [].
+  let authless = Uri::parse("s:/.//SECRETMARK").unwrap();
+  let err_dbl = authless
+    .normalize_into(NormalizeMode::Syntax, &mut [])
+    .unwrap_err();
+  assert_eq!(err_dbl, NormalizeError::AuthoritylessDoubleSlash);
+  assert!(err_dbl.source().is_none());
+  assert_withholds_all(&err_dbl, b"SECRETMARK", &["SECRETMARK"]);
+  let disp_dbl = Rendered::new(format_args!("{err_dbl}"));
+  assert_eq!(
+    disp_dbl.as_str(),
+    "normalized URI has no authority and path begins with '//'"
+  );
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn normalize_to_string_works_on_heap_tiers() {
+  let uri = Uri::parse("HTTP://U%7e@Example.COM:0080/a/../b%7e?q=%7e#f=%41").unwrap();
+  assert_eq!(
+    uri.normalize_to_string(NormalizeMode::Syntax).as_deref(),
+    Ok("http://U~@example.com:0080/b~?q=~#f=A")
+  );
+  assert_eq!(
+    uri.normalize_to_string(NormalizeMode::Scheme).as_deref(),
+    Ok("http://U~@example.com/b~?q=~#f=A")
+  );
+
+  let authless = Uri::parse("s:/%2e//bar").unwrap();
+  assert_eq!(
+    authless.normalize_to_string(NormalizeMode::Syntax),
+    Err(NormalizeError::AuthoritylessDoubleSlash)
+  );
+
+  let big_seg = "a".repeat(1024);
+  let big_uri_str = std::format!("https://H:443/{big_seg}/../0");
+  let big_uri = Uri::parse(&big_uri_str).unwrap();
+  let compact = big_uri.normalize_to_string(NormalizeMode::Scheme).unwrap();
+  assert_eq!(compact, "https://h/0");
+  assert!(compact.capacity() <= compact.len() * 2);
+}
