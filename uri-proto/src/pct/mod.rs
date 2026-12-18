@@ -49,7 +49,13 @@ impl EncodeSet {
   /// RFC 3986 §2.3 `unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"`. 66 bytes.
   ///
   /// The default safe set for one path segment and for query parameter keys or
-  /// values. RFC 3986 §2.3: "For consistency, percent-encoded octets in the
+  /// values. Because `.` (`0x2E`) is unreserved, percent-encoding leaves `.`
+  /// and `..` unescaped; when joining paths onto a base endpoint, rely on
+  /// [`crate::BaseEndpoint::join`] (which rejects dot segments with
+  /// [`crate::JoinErrorKind::DotSegment`]) rather than percent-encoding alone
+  /// to guard against segment traversal.
+  ///
+  /// RFC 3986 §2.3: "For consistency, percent-encoded octets in the
   /// ranges of ALPHA (%41-%5A and %61-%7A), DIGIT (%30-%39), hyphen (%2D),
   /// period (%2E), underscore (%5F), or tilde (%7E) should not be created by
   /// URI producers"
@@ -338,11 +344,16 @@ fn decode_escape_at(input: &[u8], at: usize) -> Result<u8, DecodeError> {
   Ok(hi.wrapping_mul(16) | lo)
 }
 
-/// Returns a streaming strict RFC 3986 percent-decoder over `input`.
+/// Returns a streaming percent-decoder over `input` that checks `%XX` escape
+/// syntax strictly.
 ///
 /// Accepts both uppercase and lowercase hexadecimal digits, leaves `+`
 /// unchanged, and yields one [`Err(DecodeError)`](DecodeError) at the first
-/// malformed `%` escape before terminating.
+/// malformed `%` escape before terminating. Strict validation applies to `%XX`
+/// escape syntax only — it does not check component grammar, UTF-8, or reject
+/// `%00`. RFC 3986 §7.3: "Note, however, that the `%00` percent-encoding (NUL)
+/// may require special handling and should be rejected if the application is
+/// not expecting to receive raw data within a component."
 #[must_use]
 pub fn decode(input: &[u8]) -> PercentDecode<'_> {
   PercentDecode {
@@ -415,7 +426,14 @@ impl Iterator for PercentDecode<'_> {
 
 impl core::iter::FusedIterator for PercentDecode<'_> {}
 
-/// Validates `input` and returns its decoded length in bytes.
+/// Validates `%XX` percent-escapes in `input` and returns its decoded length in
+/// bytes.
+///
+/// Validation covers `%XX` escape syntax only — it does not check component
+/// grammar, UTF-8, or reject `%00`. RFC 3986 §7.3: "Note, however, that the
+/// `%00` percent-encoding (NUL) may require special handling and should be
+/// rejected if the application is not expecting to receive raw data within a
+/// component."
 ///
 /// # Errors
 ///
@@ -429,10 +447,15 @@ pub fn decoded_len(input: &[u8]) -> Result<usize, DecodeError> {
   Ok(len)
 }
 
-/// Validates and percent-decodes `input` into `out`, returning the bytes written.
+/// Validates `%XX` percent-escapes and percent-decodes `input` into `out`,
+/// returning the bytes written.
 ///
-/// Validates everything before writing anything, so on any error `out` is
-/// left untouched.
+/// Validates all `%XX` escapes before writing anything, so on any error `out`
+/// is left untouched. Escape validation covers `%XX` syntax only — it does not
+/// check component grammar, UTF-8, or reject `%00`. RFC 3986 §7.3: "Note,
+/// however, that the `%00` percent-encoding (NUL) may require special handling
+/// and should be rejected if the application is not expecting to receive raw data
+/// within a component."
 ///
 /// # Errors
 ///

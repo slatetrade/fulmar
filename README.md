@@ -21,7 +21,7 @@
 
 Fulmar splits protocol logic from I/O, mirroring the [`quinn-proto`] layering over one shared base
 of HTTP rules that belong to no single version. The protocol cores ([`http-semantics`](http-semantics),
-[`formdata-proto`](formdata-proto), [`h1-proto`](h1-proto), [`h2-proto`](h2-proto), [`h3-proto`](h3-proto), and [`websocket-proto`](websocket-proto))
+[`uri-proto`](uri-proto), [`formdata-proto`](formdata-proto), [`h1-proto`](h1-proto), [`h2-proto`](h2-proto), [`h3-proto`](h3-proto), and [`websocket-proto`](websocket-proto))
 are pure state machines with **no sockets, no clocks, no threads, and no async runtime** — the
 embedding application or driver supplies transport bytes, a monotonic `now`, and randomness, and
 drives each connection through a small `handle` / `poll_transmit` / `poll_timeout` surface.
@@ -34,7 +34,7 @@ the zero-cost tracing shim, and opt-in async drivers behind feature flags.
 ## Status
 
 **Pre-release.** The shared HTTP semantics base (`http-semantics`), the Sans-I/O protocol cores
-(`h1-proto`, `h3-proto`, `websocket-proto`, `formdata-proto`), the zero-cost tracing shim (`fulmar-trace`),
+(`uri-proto`, `h1-proto`, `h3-proto`, `websocket-proto`, `formdata-proto`), the zero-cost tracing shim (`fulmar-trace`),
 the async WebSocket drivers (`fulmar-reactor` for `tokio`/`smol` and `fulmar-compio` for [compio]),
 and the [`fulmar`](fulmar) umbrella crate are implemented and verified by CI (see *Correctness &
 Conformance* below). The HTTP/2 protocol core (`h2-proto`) and versioned async HTTP drivers
@@ -49,6 +49,7 @@ development; the public API may still change before 1.0.
 |-------|------|
 | [`fulmar`](fulmar) | umbrella facade re-exporting the protocol cores (`proto::*`), tracing shim (`trace`), and opt-in async drivers (`h1`, `h2`, `h3`, `reactor`, `compio`) |
 | [`http-semantics`](http-semantics) | version-independent HTTP semantics — RFC 9110 field grammar, media types, negotiation, `HTTP-date`, `Retry-After`, safe & idempotent methods, validators, conditional & range requests, an incremental RFC 2046 multipart framer, auth, status codes (`no_std`, no-alloc capable, panic-free) |
+| [`uri-proto`](uri-proto) | Sans-I/O RFC 3986 URI & URI-reference parser, HTTP(S)/WS(S) endpoints and prefix-preserving join, and strict percent-encoding (`no_std`, no-alloc capable, panic-free) |
 | [`formdata-proto`](formdata-proto) | Sans-I/O `multipart/form-data` reader — RFC 7578 over `http-semantics`'s incremental RFC 2046 framer: an event stream of parts and their bytes under caller-set limits, with a contiguous and a discontiguous feed (`no_std`, no-alloc capable, panic-free) |
 | [`h1-proto`](h1-proto) | Sans-I/O HTTP/1.1 connection state machine — RFC 9110 / RFC 9112 request/response, request-target parts and the §3.3 target URI, and `Tunnel` upgrades (`no_std`, no-alloc capable, panic-free) |
 | [`h2-proto`](h2-proto) | Sans-I/O HTTP/2 protocol core — RFC 9113 / RFC 7541 / RFC 8441 (`no_std`, no-alloc capable, panic-free; *scaffold*) |
@@ -159,6 +160,7 @@ let next_deadline = conn.poll_timeout();
 | `h2-proto` | `proto::h2` + `http-semantics` (RFC 9113 / 7541 / 8441) | no_std |
 | `h3-proto` | `proto::h3` (RFC 9114 / 9204 / 9220) | no_std |
 | `formdata` | `proto::formdata` + `http-semantics` (RFC 7578 / 2046) | no_std |
+| `uri` | `proto::uri` (`uri-proto`: RFC 3986 URIs, HTTP(S)/WS(S) endpoints, strict percent-encoding) | no_std |
 | `websocket` *(default)* | `proto::websocket` + `h1-proto` (RFC 6455 / 7692 / 8441 / 9220) | no_std |
 | `trace` *(default)* | `trace` (`fulmar-trace` zero-cost shim) | no_std |
 | `h1` | `h1` (`fulmar-h1` async HTTP/1.1 driver; implies `h1-proto`, `trace`, `std`) | std |
@@ -188,6 +190,7 @@ Copyright (c) 2026 SlateTrade Authors.
 [`agnostic`]: https://crates.io/search?q=agnostic
 [`fulmar`]: https://crates.io/crates/fulmar
 [`http-semantics`]: https://crates.io/crates/http-semantics
+[`uri-proto`]: https://crates.io/crates/uri-proto
 [`formdata-proto`]: https://crates.io/crates/formdata-proto
 [`h1-proto`]: https://crates.io/crates/h1-proto
 [`h2-proto`]: https://crates.io/crates/h2-proto

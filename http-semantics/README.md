@@ -22,7 +22,7 @@ The rules RFC 9110 states once and every wire format inherits: field grammar, me
 `http-semantics` holds the version-independent half of HTTP: the rules RFC 9110
 states once and every wire format inherits.
 
-This crate depends on no protocol crate, which is the whole reason it exists:
+This crate depends on no HTTP-version crate, which is the whole reason it exists:
 `h1-proto`, `h3-proto` and anything later reach the same rules without
 reaching through each other. A rule that is version-independent only until you
 import a version-specific crate to reach it is not version-independent, and the
@@ -91,14 +91,15 @@ settles is whether a MUST that binds an intermediary is enforced, and it is not.
 
 | Feature | Default | Enables |
 |---------|:-------:|---------|
-| `std` | ✅ | `thiserror/std` |
-| `alloc` | | heap tier without `std` |
-| `no-atomic` | | heap tier without `std` and without native atomic CAS |
+| `std` | ✅ | `thiserror/default` and `uri-proto/std` |
+| `alloc` | | `uri-proto/alloc` (heap tier without `std`) |
+| `no-atomic` | | `uri-proto/no-atomic` (heap tier without `std` and without native atomic CAS) |
 
-`thiserror` is this crate's one dependency and `std` is the only flag that
-reaches it; `alloc` and `no-atomic` pull nothing and carry tier *semantics*
-alone — the same tiers `h1-proto` and `websocket-proto` publish, so a caller
-forwards one flag rather than translating between two vocabularies.
+`thiserror` and `uri-proto` are this crate's only dependencies: `std` enables
+`thiserror`'s default `std` feature and `uri-proto/std`, while `alloc` and
+`no-atomic` forward directly to `uri-proto` — the same tiers `h1-proto` and
+`websocket-proto` publish, so a caller forwards one flag rather than
+translating between two vocabularies.
 `no-atomic` names the heap tier for cores with **no native atomic CAS**
 (Cortex-M0+ / `thumbv6m`, e.g. the RP2040) — it stands in for `alloc` on such a
 core rather than accompanying it.

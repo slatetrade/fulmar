@@ -1,7 +1,8 @@
-//! Conformance vectors for §6.1, §6.2, §6.5, and F2 item 5 using public API only.
+//! Conformance vectors for §6.1–§6.5 and F2 item 5 using public API only.
 
 use uri_proto::{
-  Authority, BufferTooSmall, Host, PortTooLarge, Uri, UriErrorKind, UriRef, pct, validate,
+  Authority, BaseEndpoint, BufferTooSmall, DefaultPort, Endpoint, EndpointErrorKind, Host,
+  JoinErrorKind, PortTooLarge, Scheme, Uri, UriErrorKind, UriRef, pct, validate,
 };
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -827,9 +828,10 @@ fn pct_heap_vectors_match_section_6_5() {
 
   use pct::{DecodeUtf8Error, EncodeSet, decode_to_vec, decode_utf8, encode_to_cow};
 
-  let borrowed = encode_to_cow(b"abc", EncodeSet::UNRESERVED);
+  let enc_plain = b"abc";
+  let borrowed = encode_to_cow(enc_plain, EncodeSet::UNRESERVED);
   assert!(matches!(borrowed, Cow::Borrowed("abc")));
-  assert_eq!(borrowed.as_ptr(), b"abc".as_ptr());
+  assert_eq!(borrowed.as_ptr(), enc_plain.as_ptr());
 
   let owned = encode_to_cow(b"a b", EncodeSet::UNRESERVED);
   assert!(matches!(owned, Cow::Owned(ref s) if s == "a%20b"));
@@ -840,9 +842,10 @@ fn pct_heap_vectors_match_section_6_5() {
   let dec_owned = decode_utf8(b"%C3%A9").unwrap();
   assert!(matches!(dec_owned, Cow::Owned(ref s) if s == "é"));
 
-  let dec_borrowed = decode_utf8(b"abc").unwrap();
+  let dec_plain = b"abc";
+  let dec_borrowed = decode_utf8(dec_plain).unwrap();
   assert!(matches!(dec_borrowed, Cow::Borrowed("abc")));
-  assert_eq!(dec_borrowed.as_ptr(), b"abc".as_ptr());
+  assert_eq!(dec_borrowed.as_ptr(), dec_plain.as_ptr());
 
   let bad_pct_utf8 = decode_utf8(b"%FF").unwrap_err();
   assert!(matches!(
@@ -855,4 +858,704 @@ fn pct_heap_vectors_match_section_6_5() {
     bad_raw_utf8,
     DecodeUtf8Error::NotUtf8(err) if err.valid_up_to() == 0
   ));
+}
+
+#[test]
+fn endpoint_consumer_and_rejection_vectors_match_section_6_3() {
+  let hl = Endpoint::parse("wss://api.hyperliquid.xyz/ws").unwrap();
+  assert_eq!(hl.scheme(), Scheme::Wss);
+  assert!(hl.is_tls());
+  assert_eq!(hl.port(), 443);
+  assert_eq!(hl.host_for_dial(), "api.hyperliquid.xyz");
+  assert_eq!(hl.path_and_query(), "/ws");
+  let hl_rt = hl.request_target();
+  assert_eq!(hl_rt.as_str(), Some("/ws"));
+  assert_eq!(hl_rt.to_string(), "/ws");
+
+  let v6 = Endpoint::parse("http://[::1]:8080/v1/orders").unwrap();
+  assert_eq!(v6.scheme(), Scheme::Http);
+  assert!(!v6.is_tls());
+  assert_eq!(v6.port(), 8080);
+  assert_eq!(v6.host_for_dial(), "::1");
+  assert_eq!(v6.host_header(DefaultPort::Keep), "[::1]:8080");
+  assert_eq!(v6.path_and_query(), "/v1/orders");
+  assert_eq!(v6.request_target().as_str(), Some("/v1/orders"));
+
+  let helius = Endpoint::parse("https://mainnet.helius-rpc.com?api-key=SECRET_MARKER").unwrap();
+  assert_eq!(helius.scheme(), Scheme::Https);
+  assert!(helius.is_tls());
+  assert_eq!(helius.port(), 443);
+  assert_eq!(helius.path_and_query(), "?api-key=SECRET_MARKER");
+  let helius_rt = helius.request_target();
+  assert_eq!(helius_rt.as_str(), None);
+  assert_eq!(helius_rt.to_string(), "/?api-key=SECRET_MARKER");
+  assert!(!format!("{helius:?}").contains("SECRET_MARKER"));
+  assert!(!format!("{helius:#?}").contains("SECRET_MARKER"));
+
+  let omni = Endpoint::parse(
+    "https://omni.variational.io/v1/orders?client_order_id=bot%3Aord-1&instrument=BTC%2FUSDC",
+  )
+  .unwrap();
+  assert_eq!(
+    omni.path_and_query(),
+    "/v1/orders?client_order_id=bot%3Aord-1&instrument=BTC%2FUSDC"
+  );
+  assert_eq!(
+    omni.request_target().as_str(),
+    Some("/v1/orders?client_order_id=bot%3Aord-1&instrument=BTC%2FUSDC")
+  );
+
+  for (input, kind, at) in [
+    ("https://:443/p", EndpointErrorKind::EmptyHost, 8),
+    ("https://user:pass@host/p", EndpointErrorKind::Userinfo, 8),
+    ("https://host/p#frag", EndpointErrorKind::Fragment, 14),
+    (
+      "https://host/a b",
+      EndpointErrorKind::Syntax(UriErrorKind::Path),
+      14,
+    ),
+    (
+      "https://host/%2",
+      EndpointErrorKind::Syntax(UriErrorKind::Percent),
+      13,
+    ),
+    (
+      "https://host/%ZZ",
+      EndpointErrorKind::Syntax(UriErrorKind::Percent),
+      13,
+    ),
+    (
+      "https://[::1/p",
+      EndpointErrorKind::Syntax(UriErrorKind::IpLiteral),
+      8,
+    ),
+    ("https://host:0/p", EndpointErrorKind::PortOutOfRange, 13),
+    (
+      "https://host:65536/p",
+      EndpointErrorKind::PortOutOfRange,
+      13,
+    ),
+    (
+      "https://host/a\r\nb",
+      EndpointErrorKind::Syntax(UriErrorKind::Path),
+      14,
+    ),
+  ] {
+    let err = Endpoint::parse(input).unwrap_err();
+    assert_eq!((err.kind(), err.at()), (kind, at), "{input:?}: {err:?}");
+  }
+}
+
+#[test]
+fn endpoint_ports_host_header_target_and_rfc623_vectors_match_section_6_3() {
+  struct EndpointRow<'a> {
+    input: &'a str,
+    port: u16,
+    keep_host: &'a str,
+    omit_host: &'a str,
+    path_and_query: &'a str,
+    target_str: Option<&'a str>,
+    target_disp: &'a str,
+  }
+
+  let rows: &[EndpointRow<'_>] = &[
+    EndpointRow {
+      input: "http://example.com",
+      port: 80,
+      keep_host: "example.com",
+      omit_host: "example.com",
+      path_and_query: "",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://example.com/",
+      port: 80,
+      keep_host: "example.com",
+      omit_host: "example.com",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://example.com:/",
+      port: 80,
+      keep_host: "example.com",
+      omit_host: "example.com",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://example.com:80/",
+      port: 80,
+      keep_host: "example.com:80",
+      omit_host: "example.com",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://example.com:",
+      port: 80,
+      keep_host: "example.com",
+      omit_host: "example.com",
+      path_and_query: "",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "https://h:443/",
+      port: 443,
+      keep_host: "h:443",
+      omit_host: "h",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "https://h:0443/",
+      port: 443,
+      keep_host: "h:0443",
+      omit_host: "h",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "https://h:8443",
+      port: 8443,
+      keep_host: "h:8443",
+      omit_host: "h:8443",
+      path_and_query: "",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://[::1]",
+      port: 80,
+      keep_host: "[::1]",
+      omit_host: "[::1]",
+      path_and_query: "",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "ws://[::1]:9001/p",
+      port: 9001,
+      keep_host: "[::1]:9001",
+      omit_host: "[::1]:9001",
+      path_and_query: "/p",
+      target_str: Some("/p"),
+      target_disp: "/p",
+    },
+    EndpointRow {
+      input: "ws://h:/",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "ws://h?q=1",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "?q=1",
+      target_str: None,
+      target_disp: "/?q=1",
+    },
+    EndpointRow {
+      input: "ws://h/p?",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "/p?",
+      target_str: Some("/p"),
+      target_disp: "/p",
+    },
+    EndpointRow {
+      input: "ws://h?",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "?",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "http://h/p?",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "/p?",
+      target_str: Some("/p?"),
+      target_disp: "/p?",
+    },
+    EndpointRow {
+      input: "http://h?",
+      port: 80,
+      keep_host: "h",
+      omit_host: "h",
+      path_and_query: "?",
+      target_str: None,
+      target_disp: "/?",
+    },
+    EndpointRow {
+      input: "ws://h:65535/",
+      port: 65535,
+      keep_host: "h:65535",
+      omit_host: "h:65535",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "ws://h:0065535/",
+      port: 65535,
+      keep_host: "h:0065535",
+      omit_host: "h:0065535",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+    EndpointRow {
+      input: "WSS://Example.COM/Chat",
+      port: 443,
+      keep_host: "Example.COM",
+      omit_host: "Example.COM",
+      path_and_query: "/Chat",
+      target_str: Some("/Chat"),
+      target_disp: "/Chat",
+    },
+    EndpointRow {
+      input: "http://example.com:80/~smith/home.html",
+      port: 80,
+      keep_host: "example.com:80",
+      omit_host: "example.com",
+      path_and_query: "/~smith/home.html",
+      target_str: Some("/~smith/home.html"),
+      target_disp: "/~smith/home.html",
+    },
+    EndpointRow {
+      input: "http://EXAMPLE.com/%7Esmith/home.html",
+      port: 80,
+      keep_host: "EXAMPLE.com",
+      omit_host: "EXAMPLE.com",
+      path_and_query: "/%7Esmith/home.html",
+      target_str: Some("/%7Esmith/home.html"),
+      target_disp: "/%7Esmith/home.html",
+    },
+    EndpointRow {
+      input: "http://EXAMPLE.com:/%7esmith/home.html",
+      port: 80,
+      keep_host: "EXAMPLE.com",
+      omit_host: "EXAMPLE.com",
+      path_and_query: "/%7esmith/home.html",
+      target_str: Some("/%7esmith/home.html"),
+      target_disp: "/%7esmith/home.html",
+    },
+    EndpointRow {
+      input: "https://01.2.3.4/",
+      port: 443,
+      keep_host: "01.2.3.4",
+      omit_host: "01.2.3.4",
+      path_and_query: "/",
+      target_str: Some("/"),
+      target_disp: "/",
+    },
+  ];
+
+  for row in rows {
+    let ep = Endpoint::parse(row.input).unwrap_or_else(|e| panic!("{:?}: {e}", row.input));
+    assert_eq!(ep.as_str(), row.input);
+    assert_eq!(ep.to_string(), row.input);
+    assert_eq!(ep.port(), row.port, "{:?}", row.input);
+    assert_eq!(
+      ep.host_header(DefaultPort::Keep),
+      row.keep_host,
+      "{:?}",
+      row.input
+    );
+    assert_eq!(
+      ep.host_header(DefaultPort::Omit),
+      row.omit_host,
+      "{:?}",
+      row.input
+    );
+    assert_eq!(ep.path_and_query(), row.path_and_query, "{:?}", row.input);
+
+    let rt = ep.request_target();
+    assert_eq!(rt.as_str(), row.target_str, "{:?}", row.input);
+    assert_eq!(rt.to_string(), row.target_disp, "{:?}", row.input);
+    assert_eq!(rt.rendered_len(), row.target_disp.len(), "{:?}", row.input);
+    let mut buf = vec![0xAAu8; row.target_disp.len()];
+    assert_eq!(rt.write_into(&mut buf), Ok(row.target_disp.len()));
+    assert_eq!(buf.as_slice(), row.target_disp.as_bytes());
+  }
+
+  let wss_mixed = Endpoint::parse("WSS://Example.COM/Chat").unwrap();
+  assert_eq!(wss_mixed.scheme(), Scheme::Wss);
+  assert_eq!(wss_mixed.host_for_dial(), "Example.COM");
+
+  let rare_num = Endpoint::parse("https://01.2.3.4/").unwrap();
+  check_host(
+    rare_num.host(),
+    ExpectedHost::RegName("01.2.3.4"),
+    "https://01.2.3.4/",
+  );
+
+  // RFC 3986 §6.2.3 four example.com forms agree on port(), target, and host_header(Omit).
+  let rfc623_forms = [
+    "http://example.com",
+    "http://example.com/",
+    "http://example.com:/",
+    "http://example.com:80/",
+  ];
+  for form in rfc623_forms {
+    let ep = Endpoint::parse(form).unwrap();
+    assert_eq!(ep.port(), 80, "{form}");
+    assert_eq!(ep.host_header(DefaultPort::Omit), "example.com", "{form}");
+    assert_eq!(ep.request_target().as_str(), Some("/"), "{form}");
+    let want_keep = if form == "http://example.com:80/" {
+      "example.com:80"
+    } else {
+      "example.com"
+    };
+    assert_eq!(ep.host_header(DefaultPort::Keep), want_keep, "{form}");
+  }
+
+  // RFC 9110 §4.2.3 three smith spellings preserved verbatim.
+  for (smith, want_hk, want_pq) in [
+    (
+      "http://example.com:80/~smith/home.html",
+      "example.com:80",
+      "/~smith/home.html",
+    ),
+    (
+      "http://EXAMPLE.com/%7Esmith/home.html",
+      "EXAMPLE.com",
+      "/%7Esmith/home.html",
+    ),
+    (
+      "http://EXAMPLE.com:/%7esmith/home.html",
+      "EXAMPLE.com",
+      "/%7esmith/home.html",
+    ),
+  ] {
+    let ep = Endpoint::parse(smith).unwrap();
+    assert_eq!(ep.host_header(DefaultPort::Keep), want_hk);
+    assert_eq!(ep.path_and_query(), want_pq);
+    assert_eq!(ep.request_target().as_str(), Some(want_pq));
+  }
+}
+
+#[test]
+fn endpoint_moved_wsurl_and_error_vectors_match_section_6_3() {
+  let moved_ok = [
+    (
+      "ws://example.com/chat?x=1",
+      Scheme::Ws,
+      80u16,
+      "example.com",
+      "example.com",
+      "example.com",
+      "/chat?x=1",
+    ),
+    (
+      "wss://example.com:8443",
+      Scheme::Wss,
+      8443,
+      "example.com:8443",
+      "example.com:8443",
+      "example.com",
+      "/",
+    ),
+    (
+      "ws://[::1]/p",
+      Scheme::Ws,
+      80,
+      "[::1]",
+      "[::1]",
+      "::1",
+      "/p",
+    ),
+    (
+      "WS://example.com/chat",
+      Scheme::Ws,
+      80,
+      "example.com",
+      "example.com",
+      "example.com",
+      "/chat",
+    ),
+    (
+      "Wss://example.com/",
+      Scheme::Wss,
+      443,
+      "example.com",
+      "example.com",
+      "example.com",
+      "/",
+    ),
+    (
+      "ws://example.com:80/p",
+      Scheme::Ws,
+      80,
+      "example.com:80",
+      "example.com",
+      "example.com",
+      "/p",
+    ),
+    (
+      "wss://example.com:443/p",
+      Scheme::Wss,
+      443,
+      "example.com:443",
+      "example.com",
+      "example.com",
+      "/p",
+    ),
+  ];
+  for (input, scheme, port, hk, ho, dial, target) in moved_ok {
+    let ep = Endpoint::parse(input).unwrap_or_else(|e| panic!("{input:?}: {e}"));
+    assert_eq!(ep.scheme(), scheme, "{input:?}");
+    assert_eq!(ep.port(), port, "{input:?}");
+    assert_eq!(ep.host_header(DefaultPort::Keep), hk, "{input:?}");
+    assert_eq!(ep.host_header(DefaultPort::Omit), ho, "{input:?}");
+    assert_eq!(ep.host_for_dial(), dial, "{input:?}");
+    assert_eq!(ep.request_target().to_string(), target, "{input:?}");
+  }
+
+  // http://h/ is accepted by Endpoint; drivers check scheme separately.
+  assert_eq!(Endpoint::parse("http://h/").unwrap().scheme(), Scheme::Http);
+
+  let errors = [
+    // Moved from WsUrl rejects_bad_urls:
+    ("ws://", EndpointErrorKind::EmptyHost, 5),
+    ("ws://h/p#frag", EndpointErrorKind::Fragment, 8),
+    ("ws://h#frag", EndpointErrorKind::Fragment, 6),
+    ("wss://user@h/", EndpointErrorKind::Userinfo, 6),
+    (
+      "ws://[::1/p",
+      EndpointErrorKind::Syntax(UriErrorKind::IpLiteral),
+      5,
+    ),
+    (
+      "ws://[::1]x/p",
+      EndpointErrorKind::Syntax(UriErrorKind::Host),
+      10,
+    ),
+    ("ws://h:70000/", EndpointErrorKind::PortOutOfRange, 7),
+    ("ws://h:0/", EndpointErrorKind::PortOutOfRange, 7),
+    // Endpoint errors table:
+    ("https://ex%41mple.com/", EndpointErrorKind::EncodedHost, 10),
+    ("https://[v1.x]/", EndpointErrorKind::IpvFuture, 8),
+    ("ftp://h/", EndpointErrorKind::UnsupportedScheme, 0),
+    ("http:/p", EndpointErrorKind::MissingAuthority, 5),
+    ("https:p", EndpointErrorKind::MissingAuthority, 6),
+    ("https://h/p#", EndpointErrorKind::Fragment, 11),
+    ("https:///p", EndpointErrorKind::EmptyHost, 8),
+    (
+      "example.com/x",
+      EndpointErrorKind::Syntax(UriErrorKind::Scheme),
+      11,
+    ),
+    (
+      "ws://h:99999999999999999999/",
+      EndpointErrorKind::PortOutOfRange,
+      7,
+    ),
+    (
+      "ws://h:+80/",
+      EndpointErrorKind::Syntax(UriErrorKind::Port),
+      7,
+    ),
+    (
+      "ws://[fe80::1%25eth0]/",
+      EndpointErrorKind::Syntax(UriErrorKind::IpLiteral),
+      5,
+    ),
+    ("wss://@h/", EndpointErrorKind::Userinfo, 6),
+    (
+      "http://h:80:90/",
+      EndpointErrorKind::Syntax(UriErrorKind::Port),
+      11,
+    ),
+    (
+      "https://bücher.de/",
+      EndpointErrorKind::Syntax(UriErrorKind::Host),
+      9,
+    ),
+  ];
+  for (input, kind, at) in errors {
+    let err = Endpoint::parse(input).unwrap_err();
+    assert_eq!((err.kind(), err.at()), (kind, at), "{input:?}: {err:?}");
+  }
+}
+
+#[test]
+fn base_endpoint_and_join_vectors_match_section_6_4() {
+  let ok_rows = [
+    (
+      "https://api.venue.com/v1",
+      "/orders",
+      "https://api.venue.com/v1/orders",
+      "/v1/orders",
+    ),
+    (
+      "https://api.venue.com/v1/",
+      "/orders",
+      "https://api.venue.com/v1/orders",
+      "/v1/orders",
+    ),
+    (
+      "https://api.venue.com/v1",
+      "orders",
+      "https://api.venue.com/v1/orders",
+      "/v1/orders",
+    ),
+    (
+      "https://api.venue.com/v1/",
+      "orders",
+      "https://api.venue.com/v1/orders",
+      "/v1/orders",
+    ),
+    (
+      "https://api.venue.com",
+      "orders",
+      "https://api.venue.com/orders",
+      "/orders",
+    ),
+    (
+      "https://api.venue.com",
+      "/orders",
+      "https://api.venue.com/orders",
+      "/orders",
+    ),
+    ("https://api.venue.com", "", "https://api.venue.com/", "/"),
+    (
+      "https://api.venue.com",
+      "?x=1",
+      "https://api.venue.com/?x=1",
+      "/?x=1",
+    ),
+    (
+      "https://api.venue.com/v1",
+      "",
+      "https://api.venue.com/v1",
+      "/v1",
+    ),
+    (
+      "https://api.venue.com/v1",
+      "?x=1",
+      "https://api.venue.com/v1?x=1",
+      "/v1?x=1",
+    ),
+    (
+      "https://api.venue.com/v1",
+      "orders?symbol=BTC%2DUSD",
+      "https://api.venue.com/v1/orders?symbol=BTC%2DUSD",
+      "/v1/orders?symbol=BTC%2DUSD",
+    ),
+    (
+      "https://api.venue.com/v1",
+      "orders:cancel",
+      "https://api.venue.com/v1/orders:cancel",
+      "/v1/orders:cancel",
+    ),
+    (
+      "https://api.venue.com/v1/",
+      "/",
+      "https://api.venue.com/v1/",
+      "/v1/",
+    ),
+    ("https://h/v1/", "?x", "https://h/v1/?x", "/v1/?x"),
+    (
+      "https://api.venue.com/v1",
+      "a?x=../y",
+      "https://api.venue.com/v1/a?x=../y",
+      "/v1/a?x=../y",
+    ),
+    (
+      "https://api.venue.com/v1",
+      "BTC%2FUSDC",
+      "https://api.venue.com/v1/BTC%2FUSDC",
+      "/v1/BTC%2FUSDC",
+    ),
+    ("wss://h/v1", "chat?", "wss://h/v1/chat?", "/v1/chat"),
+    ("wss://h", "?", "wss://h/?", "/"),
+  ];
+
+  for (base_str, path, want_abs, want_target) in ok_rows {
+    let base = BaseEndpoint::parse(base_str).unwrap_or_else(|e| panic!("{base_str:?}: {e}"));
+    let joined = base
+      .join(path)
+      .unwrap_or_else(|e| panic!("{base_str:?} + {path:?}: {e}"));
+    assert_eq!(joined.to_string(), want_abs, "{base_str:?} + {path:?}");
+    assert_eq!(joined.rendered_len(), want_abs.len());
+
+    let mut uri_buf = vec![0xAAu8; want_abs.len()];
+    assert_eq!(joined.write_into(&mut uri_buf), Ok(want_abs.len()));
+    assert_eq!(uri_buf.as_slice(), want_abs.as_bytes());
+
+    let rt = joined.target();
+    assert_eq!(rt.to_string(), want_target, "{base_str:?} + {path:?}");
+    assert_eq!(rt.rendered_len(), want_target.len());
+    let mut rt_buf = vec![0xBBu8; want_target.len()];
+    assert_eq!(rt.write_into(&mut rt_buf), Ok(want_target.len()));
+    assert_eq!(rt_buf.as_slice(), want_target.as_bytes());
+  }
+
+  let join_errors = [
+    ("//evil.com/x", JoinErrorKind::NetworkPath, 0usize),
+    ("../admin", JoinErrorKind::DotSegment, 0),
+    ("a/./b", JoinErrorKind::DotSegment, 2),
+    ("a/%2E%2E/b", JoinErrorKind::DotSegment, 2),
+    ("/v2/..", JoinErrorKind::DotSegment, 4),
+    ("../a b", JoinErrorKind::DotSegment, 0),
+    ("orders#x", JoinErrorKind::Fragment, 6),
+    ("orders x", JoinErrorKind::Syntax(UriErrorKind::Path), 6),
+    ("a%2", JoinErrorKind::Syntax(UriErrorKind::Percent), 1),
+    ("orders?x#y", JoinErrorKind::Fragment, 8),
+    ("x/..%2F..%2Fadmin", JoinErrorKind::DotSegment, 2),
+    ("..;/admin", JoinErrorKind::DotSegment, 0),
+    ("..%5Cadmin", JoinErrorKind::DotSegment, 0),
+    ("%2e%2e%2fadmin", JoinErrorKind::DotSegment, 0),
+  ];
+  let base = BaseEndpoint::parse("https://api.venue.com/v1").unwrap();
+  for (path, kind, at) in join_errors {
+    let err = base.join(path).unwrap_err();
+    assert_eq!((err.kind(), err.at()), (kind, at), "{path:?}: {err:?}");
+  }
+
+  let base_q = BaseEndpoint::parse("https://h/v1?k=1").unwrap_err();
+  assert_eq!((base_q.kind(), base_q.at()), (EndpointErrorKind::Query, 12));
+  let base_f = BaseEndpoint::parse("https://h/v1#f").unwrap_err();
+  assert_eq!(
+    (base_f.kind(), base_f.at()),
+    (EndpointErrorKind::Fragment, 12)
+  );
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn endpoint_and_join_request_target_to_cow() {
+  use std::borrow::Cow;
+
+  let helius = Endpoint::parse("https://mainnet.helius-rpc.com?api-key=SECRET_MARKER").unwrap();
+  let helius_cow = helius.request_target().to_cow();
+  assert!(matches!(helius_cow, Cow::Owned(ref s) if s == "/?api-key=SECRET_MARKER"));
+
+  let base = BaseEndpoint::parse("https://api.venue.com/v1").unwrap();
+  let joined = base.join("").unwrap();
+  let joined_cow = joined.target().to_cow();
+  assert!(matches!(joined_cow, Cow::Borrowed("/v1")));
+
+  let root_base = BaseEndpoint::parse("https://api.venue.com").unwrap();
+  let root_joined = root_base.join("/orders").unwrap();
+  let root_cow = root_joined.target().to_cow();
+  assert!(matches!(root_cow, Cow::Borrowed("/orders")));
 }

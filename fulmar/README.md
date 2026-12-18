@@ -21,7 +21,7 @@
 
 `fulmar` is the umbrella crate for the Fulmar HTTP, WebSocket, and JSON-RPC protocol family. It
 re-exports the Sans-I/O protocol cores under `proto` (`http-semantics`, `formdata-proto`,
-`h1-proto`, `h2-proto`, `h3-proto`, `jsonrpc-proto`, `websocket-proto`), the zero-cost tracing
+`h1-proto`, `h2-proto`, `h3-proto`, `jsonrpc-proto`, `uri-proto`, `websocket-proto`), the zero-cost tracing
 shim as `trace` (`fulmar-trace`), and pluggable async drivers (`h1`, `h2`, `h3`, `reactor`,
 `compio`), each behind feature flags.
 
@@ -67,7 +67,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 Or drive the Sans-I/O cores directly (`fulmar::proto::websocket`, `fulmar::proto::h1`,
 `fulmar::proto::h2`, `fulmar::proto::h3`, `fulmar::proto::formdata`,
-`fulmar::proto::http_semantics`) on any transport,
+`fulmar::proto::uri`, `fulmar::proto::http_semantics`) on any transport,
 runtime, FFI boundary, or bare-metal target:
 
 ```rust,ignore
@@ -90,6 +90,7 @@ let next_deadline = conn.poll_timeout();
 | `proto::h3` | [`h3-proto`] | `h3-proto` *(implied by `h3`)* | yes |
 | `proto::formdata` | [`formdata-proto`] | `formdata` | yes |
 | `proto::jsonrpc` | [`jsonrpc-proto`] | `jsonrpc-proto` | yes |
+| `proto::uri` | [`uri-proto`] | `uri` | yes |
 | `proto::websocket` | [`websocket-proto`] | `websocket` *(default)* | yes |
 | `trace` | [`fulmar-trace`] | `trace` *(default)* | yes |
 | `h1` | [`fulmar-h1`] | `h1` | std |
@@ -111,6 +112,7 @@ let next_deadline = conn.poll_timeout();
 | `h3-proto` | `proto::h3` (RFC 9114 / 9204 / 9220) | no_std |
 | `formdata` | `proto::formdata` + `http-semantics` (RFC 7578 / 2046) | no_std |
 | `jsonrpc-proto` | `proto::jsonrpc` (JSON-RPC 2.0 wire layer) | no_std |
+| `uri` | `proto::uri` (`uri-proto`: RFC 3986 URIs, HTTP(S)/WS(S) endpoints, strict percent-encoding) | no_std |
 | `websocket` *(default)* | `proto::websocket` + `h1-proto` (RFC 6455 / 7692 / 8441 / 9220) | no_std |
 | `trace` *(default)* | `trace` (`fulmar-trace` zero-cost shim) | no_std |
 | `h1` | `h1` (`fulmar-h1` async HTTP/1.1 driver, implies `h1-proto`, `trace`, `std`) | std |
@@ -141,6 +143,7 @@ Copyright (c) 2026 SlateTrade Authors.
 [`http-semantics`]: https://crates.io/crates/http-semantics
 [`formdata-proto`]: https://crates.io/crates/formdata-proto
 [`jsonrpc-proto`]: https://crates.io/crates/jsonrpc-proto
+[`uri-proto`]: https://crates.io/crates/uri-proto
 [`h1-proto`]: https://crates.io/crates/h1-proto
 [`h2-proto`]: https://crates.io/crates/h2-proto
 [`h3-proto`]: https://crates.io/crates/h3-proto

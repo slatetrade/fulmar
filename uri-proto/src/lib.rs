@@ -31,11 +31,16 @@ extern crate alloc as std;
 extern crate std;
 
 mod class;
+mod endpoint;
 mod error;
 pub mod pct;
 mod uri;
 pub mod validate;
 
+pub use endpoint::{
+  BaseEndpoint, DefaultPort, Endpoint, EndpointError, EndpointErrorKind, JoinError, JoinErrorKind,
+  Joined, RequestTarget, Scheme,
+};
 pub use error::{BufferTooSmall, UriError, UriErrorKind};
 pub use uri::{Authority, Host, PortTooLarge, Uri, UriRef};
 

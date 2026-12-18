@@ -1,7 +1,9 @@
-//! Property-based tests for R1 parsers, validators, and R3 `pct` (§7.2, §9.3, §9.5).
+//! Property-based tests for R1 parsers, validators, R2 endpoints/joins, and R3 `pct` (§7.2, §9.3, §9.5, §9.6).
 
 use proptest::prelude::*;
-use uri_proto::{Authority, BufferTooSmall, Host, Uri, UriRef, pct, validate};
+use uri_proto::{
+  Authority, BaseEndpoint, BufferTooSmall, DefaultPort, Endpoint, Host, Uri, UriRef, pct, validate,
+};
 
 fn is_borrowed_from(whole: &str, part: &str) -> bool {
   let base = whole.as_ptr().addr();
@@ -472,6 +474,270 @@ proptest! {
         }
       },
       (left, right) => panic!("decode_to_vec/decode_utf8 mismatch: {left:?} vs {right:?}"),
+    }
+  }
+}
+
+fn endpoint_scheme_strategy() -> impl Strategy<Value = &'static str> {
+  prop::sample::select(["http", "https", "ws", "wss", "HTTP", "Https", "Ws", "WSS"].as_slice())
+}
+
+fn endpoint_host_strategy() -> impl Strategy<Value = String> {
+  prop_oneof![
+    "[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}",
+    (0u8..=255, 0u8..=255, 0u8..=255, 0u8..=255)
+      .prop_map(|(a, b, c, d)| format!("{a}.{b}.{c}.{d}")),
+    Just("[::1]".to_string()),
+    Just("[2001:db8::1]".to_string()),
+  ]
+}
+
+fn endpoint_port_strategy() -> impl Strategy<Value = Option<String>> {
+  prop::option::of(prop_oneof![
+    Just("".to_string()),
+    (1u16..=65535).prop_map(|p| p.to_string()),
+    (1u16..=65535).prop_map(|p| format!("0{p}")),
+  ])
+}
+
+fn endpoint_path_strategy() -> impl Strategy<Value = String> {
+  prop_oneof![
+    Just("".to_string()),
+    Just("/".to_string()),
+    pct_str_strategy(b"abc019-._~:@/", 12).prop_map(|p| {
+      if p.starts_with('/') {
+        p
+      } else {
+        format!("/{p}")
+      }
+    }),
+  ]
+}
+
+fn endpoint_strategy() -> impl Strategy<Value = String> {
+  (
+    endpoint_scheme_strategy(),
+    endpoint_host_strategy(),
+    endpoint_port_strategy(),
+    endpoint_path_strategy(),
+    prop::option::of(pct_str_strategy(b"abc019-._~:@/?=&", 10)),
+  )
+    .prop_map(|(scheme, host, port, path, query)| {
+      let mut out = format!("{scheme}://{host}");
+      if let Some(p) = port {
+        out.push(':');
+        out.push_str(&p);
+      }
+      out.push_str(&path);
+      if let Some(q) = query {
+        out.push('?');
+        out.push_str(&q);
+      }
+      out
+    })
+}
+
+fn base_endpoint_strategy() -> impl Strategy<Value = String> {
+  (
+    endpoint_scheme_strategy(),
+    endpoint_host_strategy(),
+    endpoint_port_strategy(),
+    endpoint_path_strategy(),
+  )
+    .prop_map(|(scheme, host, port, path)| {
+      let mut out = format!("{scheme}://{host}");
+      if let Some(p) = port {
+        out.push(':');
+        out.push_str(&p);
+      }
+      out.push_str(&path);
+      out
+    })
+}
+
+fn join_rel_strategy() -> impl Strategy<Value = String> {
+  (
+    prop::bool::ANY,
+    prop::collection::vec(pct_str_strategy(b"abc019-_~:@", 6), 0..=4),
+    prop::option::of(pct_str_strategy(b"abc019-._~:@/?=&", 10)),
+  )
+    .prop_map(|(leading_slash, segs, query)| {
+      let mut out = String::new();
+      if leading_slash {
+        out.push('/');
+      }
+      out.push_str(&segs.join("/"));
+      if let Some(q) = query {
+        out.push('?');
+        out.push_str(&q);
+      }
+      out
+    })
+}
+
+fn check_endpoint_properties(input: &str, ep: Endpoint<'_>) {
+  assert_eq!(ep.as_str(), input);
+  assert_eq!(ep.to_string(), input);
+  assert!(ep.port() >= 1);
+  assert_eq!(ep.host_for_dial(), ep.host().as_str());
+  assert!(is_borrowed_from(input, ep.host_for_dial()));
+  assert!(is_borrowed_from(input, ep.path()));
+  assert!(is_borrowed_from(input, ep.path_and_query()));
+
+  // F2 item 4 property 1: validate::host_port(endpoint.host_header(mode)) is Ok.
+  for mode in [DefaultPort::Keep, DefaultPort::Omit] {
+    let hdr = ep.host_header(mode);
+    assert!(is_borrowed_from(input, hdr));
+    assert!(
+      validate::host_port(hdr).is_ok(),
+      "host_header({mode:?}) failed host_port for {input:?}: {hdr:?}"
+    );
+  }
+
+  // F2 item 4 property 2: validate::origin_form(request_target) is Ok.
+  let target = ep.request_target();
+  let rendered = target.to_string();
+  assert_eq!(rendered.len(), target.rendered_len());
+  assert!(
+    validate::origin_form(&rendered).is_ok(),
+    "request_target failed origin_form for {input:?}: {rendered:?}"
+  );
+  if let Some(s) = target.as_str() {
+    assert_eq!(s, rendered);
+    if s != "/" || input.ends_with('/') {
+      // Static "/" when path is empty, otherwise borrowed from input.
+      if !ep.path().is_empty() {
+        assert!(is_borrowed_from(input, s));
+      }
+    }
+  }
+  let mut buf = vec![0xAAu8; rendered.len()];
+  assert_eq!(target.write_into(&mut buf), Ok(rendered.len()));
+  assert_eq!(buf.as_slice(), rendered.as_bytes());
+}
+
+fn check_join_properties(base: &BaseEndpoint<'_>, rel: &str, joined: uri_proto::Joined<'_>) {
+  let abs = joined.to_string();
+  assert_eq!(abs.len(), joined.rendered_len());
+  let mut abs_buf = vec![0x55u8; abs.len()];
+  assert_eq!(joined.write_into(&mut abs_buf), Ok(abs.len()));
+  assert_eq!(abs_buf.as_slice(), abs.as_bytes());
+
+  let target = joined.target();
+  let target_str = target.to_string();
+  assert_eq!(target_str.len(), target.rendered_len());
+  assert!(
+    validate::origin_form(&target_str).is_ok(),
+    "joined target failed origin_form for {:?} + {rel:?}: {target_str:?}",
+    base.as_str()
+  );
+  let mut rt_buf = vec![0x66u8; target_str.len()];
+  assert_eq!(target.write_into(&mut rt_buf), Ok(target_str.len()));
+  assert_eq!(rt_buf.as_slice(), target_str.as_bytes());
+
+  // F2 item 4 property 3: re-parses to the same authority and the same target,
+  // with the base prefix kept.
+  let reparsed = Endpoint::parse(&abs).expect("joined URI re-parses as Endpoint");
+  assert_eq!(reparsed.scheme(), base.endpoint().scheme());
+  assert_eq!(reparsed.port(), base.endpoint().port());
+  assert_eq!(reparsed.host_for_dial(), base.endpoint().host_for_dial());
+  assert_eq!(
+    reparsed.host_header(DefaultPort::Keep),
+    base.endpoint().host_header(DefaultPort::Keep)
+  );
+  assert_eq!(
+    reparsed.host_header(DefaultPort::Omit),
+    base.endpoint().host_header(DefaultPort::Omit)
+  );
+  assert_eq!(
+    reparsed.uri().authority().unwrap().as_str(),
+    base.endpoint().uri().authority().unwrap().as_str()
+  );
+  assert_eq!(reparsed.request_target().to_string(), target_str);
+
+  let base_prefix = base.endpoint().path();
+  if base_prefix.is_empty() {
+    assert!(reparsed.path().starts_with('/'));
+  } else {
+    assert!(
+      reparsed.path().starts_with(base_prefix),
+      "base prefix {base_prefix:?} dropped in {:?}",
+      reparsed.path()
+    );
+  }
+}
+
+proptest! {
+  #![proptest_config(ProptestConfig {
+    failure_persistence: None,
+    ..ProptestConfig::default()
+  })]
+
+  #[test]
+  fn r2_endpoint_host_header_and_request_target_properties(s in endpoint_strategy()) {
+    let ep = Endpoint::parse(&s).expect("generated endpoint is valid");
+    check_endpoint_properties(&s, ep);
+  }
+
+  #[test]
+  fn r2_arbitrary_inputs_never_panic_and_valid_endpoints_hold_properties(
+    bytes in any::<Vec<u8>>(),
+    s in any::<String>(),
+    rel in any::<String>(),
+  ) {
+    if let Ok(utf8) = core::str::from_utf8(&bytes) {
+      let _ = Endpoint::parse(utf8);
+      let _ = BaseEndpoint::parse(utf8);
+    }
+    if let Ok(ep) = Endpoint::parse(&s) {
+      check_endpoint_properties(&s, ep);
+    }
+    if let Ok(base) = BaseEndpoint::parse(&s)
+      && let Ok(joined) = base.join(&rel)
+    {
+      check_join_properties(&base, &rel, joined);
+    }
+  }
+
+  #[test]
+  fn r2_join_reparses_to_same_authority_and_target_with_base_prefix_kept(
+    base_str in base_endpoint_strategy(),
+    rel in prop_oneof![join_rel_strategy(), pct_str_strategy(b"abc019-._~:@/?=&", 16)],
+  ) {
+    let base = BaseEndpoint::parse(&base_str).expect("generated base endpoint is valid");
+    if let Ok(joined) = base.join(&rel) {
+      check_join_properties(&base, &rel, joined);
+    }
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+proptest! {
+  #![proptest_config(ProptestConfig {
+    failure_persistence: None,
+    ..ProptestConfig::default()
+  })]
+
+  #[test]
+  fn r2_request_target_to_cow_agrees_with_display_and_as_str(
+    s in endpoint_strategy(),
+    base_str in base_endpoint_strategy(),
+    rel in join_rel_strategy(),
+  ) {
+    use std::borrow::Cow;
+
+    let ep = Endpoint::parse(&s).unwrap();
+    let rt = ep.request_target();
+    let cow = rt.to_cow();
+    assert_eq!(cow.as_ref(), rt.to_string().as_str());
+    assert_eq!(matches!(cow, Cow::Borrowed(_)), rt.as_str().is_some());
+
+    let base = BaseEndpoint::parse(&base_str).unwrap();
+    if let Ok(joined) = base.join(&rel) {
+      let jrt = joined.target();
+      let jcow = jrt.to_cow();
+      assert_eq!(jcow.as_ref(), jrt.to_string().as_str());
+      assert_eq!(matches!(jcow, Cow::Borrowed(_)), jrt.as_str().is_some());
     }
   }
 }
