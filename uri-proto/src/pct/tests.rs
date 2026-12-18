@@ -304,3 +304,106 @@ fn encode_into_leaves_short_buffer_untouched_and_writes_exact_prefix() {
   let lazy = encode(b"a b", EncodeSet::UNRESERVED);
   assert_eq!(Rendered::new(format_args!("{lazy}")).as_str(), "a%20b");
 }
+
+#[test]
+fn percent_encode_display_covers_empty_literal_single_heavy_utf8_and_stack_flush() {
+  for (input, expected) in [
+    (b"".as_slice(), ""),
+    (b"abc-._~123".as_slice(), "abc-._~123"),
+    (b"a b".as_slice(), "a%20b"),
+    (
+      b"caf\xC3\xA9 & cr\xC3\xA8me".as_slice(),
+      "caf%C3%A9%20%26%20cr%C3%A8me",
+    ),
+  ] {
+    let rendered = Rendered::new(format_args!("{}", encode(input, EncodeSet::UNRESERVED)));
+    assert_eq!(rendered.as_str(), expected);
+  }
+
+  let exact_flush = [b' '; 20];
+  let exact_rendered = Rendered::new(format_args!(
+    "{}",
+    encode(&exact_flush, EncodeSet::UNRESERVED)
+  ));
+  assert_eq!(exact_rendered.as_str().len(), 60);
+  assert!(
+    exact_rendered
+      .as_str()
+      .as_bytes()
+      .chunks_exact(3)
+      .all(|chunk| chunk == b"%20")
+  );
+
+  let over_flush = [b' '; 21];
+  let over_rendered = Rendered::new(format_args!(
+    "{}",
+    encode(&over_flush, EncodeSet::UNRESERVED)
+  ));
+  assert_eq!(over_rendered.as_str().len(), 63);
+  assert!(
+    over_rendered
+      .as_str()
+      .as_bytes()
+      .chunks_exact(3)
+      .all(|chunk| chunk == b"%20")
+  );
+
+  let mut mixed = [0xFFu8; 28];
+  mixed[25] = b'o';
+  mixed[26] = b'k';
+  mixed[27] = b' ';
+  let mixed_rendered = Rendered::new(format_args!("{}", encode(&mixed, EncodeSet::UNRESERVED)));
+  let mut expected = [0u8; 25 * 3 + 2 + 3];
+  for chunk in expected[..75].chunks_exact_mut(3) {
+    chunk.copy_from_slice(b"%FF");
+  }
+  expected[75] = b'o';
+  expected[76] = b'k';
+  expected[77..80].copy_from_slice(b"%20");
+  assert_eq!(mixed_rendered.as_str().as_bytes(), &expected);
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn encode_to_cow_covers_empty_borrowed_single_and_heavy_utf8() {
+  use std::borrow::Cow;
+
+  let empty = b"";
+  let empty_out = encode_to_cow(empty, EncodeSet::UNRESERVED);
+  assert!(matches!(empty_out, Cow::Borrowed("")));
+  assert_eq!(empty_out.as_ptr(), empty.as_ptr());
+
+  let plain = b"abc-._~123";
+  let plain_out = encode_to_cow(plain, EncodeSet::UNRESERVED);
+  assert!(matches!(plain_out, Cow::Borrowed("abc-._~123")));
+  assert_eq!(plain_out.as_ptr(), plain.as_ptr());
+
+  let single_out = encode_to_cow(b"a b", EncodeSet::UNRESERVED);
+  assert!(matches!(single_out, Cow::Owned(ref s) if s == "a%20b"));
+
+  let heavy = "caf\u{00E9} & cr\u{00E8}me".as_bytes();
+  let heavy_out = encode_to_cow(heavy, EncodeSet::UNRESERVED);
+  assert!(matches!(heavy_out, Cow::Owned(ref s) if s == "caf%C3%A9%20%26%20cr%C3%A8me"));
+
+  let raw_out = encode_to_cow(&[0xFF, 0x00, 0x80], EncodeSet::UNRESERVED);
+  assert!(matches!(raw_out, Cow::Owned(ref s) if s == "%FF%00%80"));
+
+  let long_utf8 = "€".repeat(25);
+  let long_out = encode_to_cow(long_utf8.as_bytes(), EncodeSet::UNRESERVED);
+  let need = encoded_len(long_utf8.as_bytes(), EncodeSet::UNRESERVED).unwrap();
+  let mut into_buf = std::vec![0u8; need];
+  assert_eq!(
+    encode_into(long_utf8.as_bytes(), EncodeSet::UNRESERVED, &mut into_buf),
+    Ok(need)
+  );
+  assert!(matches!(long_out, Cow::Owned(_)));
+  assert_eq!(long_out.as_bytes(), into_buf.as_slice());
+  assert_eq!(
+    long_out.as_ref(),
+    Rendered::new(format_args!(
+      "{}",
+      encode(long_utf8.as_bytes(), EncodeSet::UNRESERVED)
+    ))
+    .as_str()
+  );
+}
