@@ -14,6 +14,7 @@
   feature = "formdata",
   feature = "jsonrpc-proto",
   feature = "uri",
+  feature = "iri",
   feature = "websocket",
 ))]
 #[cfg_attr(
@@ -26,6 +27,7 @@
     feature = "formdata",
     feature = "jsonrpc-proto",
     feature = "uri",
+    feature = "iri",
     feature = "websocket",
   )))
 )]
@@ -72,6 +74,12 @@ pub mod proto {
   #[cfg(feature = "uri")]
   #[cfg_attr(docsrs, doc(cfg(feature = "uri")))]
   pub use uri_proto as uri;
+
+  /// Sans-I/O RFC 3987 IRI parsing, IRI/URI conversion, reference resolution,
+  /// normalisation, and percent-encoding.
+  #[cfg(feature = "iri")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "iri")))]
+  pub use iri_proto as iri;
 
   /// Sans-I/O WebSocket protocol state machines
   /// (RFC 6455 / RFC 7692 / RFC 8441 / RFC 9220).
@@ -162,6 +170,15 @@ mod tests {
   #[test]
   fn reexports_uri() {
     let parsed = crate::proto::uri::Uri::parse("https://example.com/p").expect("valid URI");
+    assert_eq!(parsed.scheme(), "https");
+  }
+
+  #[cfg(feature = "iri")]
+  #[test]
+  fn reexports_iri() {
+    let kind = crate::proto::iri::IriErrorKind::MissingScheme;
+    assert_ne!(kind, crate::proto::iri::IriErrorKind::Path);
+    let parsed = crate::proto::iri::uri::Uri::parse("https://example.com/p").expect("valid URI");
     assert_eq!(parsed.scheme(), "https");
   }
 

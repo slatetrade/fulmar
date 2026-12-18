@@ -158,6 +158,11 @@ jobs:
       - run: cargo clippy -p uri-proto --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p uri-proto --no-default-features --features no-atomic -- -D warnings
       - run: cargo clippy -p uri-proto -- -D warnings
+      # iri-proto carries the same three independent tiers and the crate-root lint wall.
+      - run: cargo clippy -p iri-proto --no-default-features -- -D warnings
+      - run: cargo clippy -p iri-proto --no-default-features --features alloc -- -D warnings
+      - run: cargo clippy -p iri-proto --no-default-features --features no-atomic -- -D warnings
+      - run: cargo clippy -p iri-proto -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features alloc -- -D warnings
       # h1-proto carries websocket-proto's `no-atomic` tier (h3-proto has
@@ -238,6 +243,8 @@ jobs:
       - run: cargo hack test -p jsonrpc-proto --each-feature
       - run: cargo hack build -p uri-proto --each-feature
       - run: cargo hack test -p uri-proto --each-feature
+      - run: cargo hack build -p iri-proto --each-feature
+      - run: cargo hack test -p iri-proto --each-feature
       - run: cargo hack build -p h1-proto --each-feature
       - run: cargo hack test -p h1-proto --each-feature
       - run: cargo hack build -p h2-proto --each-feature
@@ -291,6 +298,7 @@ jobs:
       - run: cargo test -p formdata-proto --all-features
       - run: cargo test -p jsonrpc-proto --all-features
       - run: cargo test -p uri-proto --all-features
+      - run: cargo test -p iri-proto --all-features
       - run: cargo test -p h1-proto --all-features
       - run: cargo test -p h2-proto --all-features
       - run: cargo test -p h3-proto --all-features
@@ -507,6 +515,14 @@ jobs:
       - run: cargo check -p uri-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       - run: cargo check -p uri-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
       - run: cargo test -p uri-proto --no-default-features
+      # iri-proto: bare no_std, alloc, and no-atomic tiers on the embedded and wasm targets.
+      - run: cargo check -p iri-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p iri-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p iri-proto --no-default-features --target wasm32-unknown-unknown
+      - run: cargo check -p iri-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p iri-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p iri-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo test -p iri-proto --no-default-features
       # h1-proto bare tier: no std, no alloc — the start-line codecs, the head
       # scanner, the body/chunked decoders and the Connection state machine must
       # compile without an allocator. The `const _: () = assert!(…)` size bounds
@@ -543,9 +559,9 @@ jobs:
       - run: cargo test -p h3-proto --no-default-features --test tiers
       # Umbrella crate no_std core re-exports: bare (no alloc), alloc on wasm32,
       # and no-atomic on Cortex-M0+ (no native atomic CAS).
-      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace --target thumbv7em-none-eabihf
-      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,alloc --target wasm32-unknown-unknown
-      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,iri,websocket,trace --target thumbv7em-none-eabihf
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,iri,websocket,trace,alloc --target wasm32-unknown-unknown
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,iri,websocket,trace,no-atomic --target thumbv6m-none-eabi
 
   # Pure crates only: the driver crates do real socket IO, which miri cannot
   # interpret (and their unsafe surface is empty regardless).
@@ -609,9 +625,10 @@ jobs:
       - run: cargo miri setup
       - run: cargo run -p xtask -- miri-test websocket-proto
       - run: cargo run -p xtask -- miri-test h1-proto
-      # jsonrpc-proto runs LAST in this job, so that a budget kill on it cannot
-      # leave an older crate unrun; the convention holds per job.
       - run: cargo run -p xtask -- miri-test jsonrpc-proto
+      # iri-proto runs LAST in this job, so that a budget kill on it cannot
+      # leave an older crate unrun; the convention holds per job.
+      - run: cargo run -p xtask -- miri-test iri-proto
 
   # The gates `unsafe` has to pass, in the three jobs below and in
   # `fuzz-smoke`. They run over the crates `xtask gate-crates` prints, read

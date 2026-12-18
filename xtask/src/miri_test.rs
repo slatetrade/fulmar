@@ -366,7 +366,7 @@ const JOB_LIMIT: f64 = 21600.0;
 /// fails the other way, on a crate REMOVED from a job, and that is deliberate:
 /// the constant is a mirror, and a mirror that only tracked one direction
 /// would let a job quietly stop interpreting a crate.
-const MIRI_JOBS: &[(&str, usize)] = &[("miri", 4), ("miri-2", 3)];
+const MIRI_JOBS: &[(&str, usize)] = &[("miri", 4), ("miri-2", 4)];
 
 /// The most crates one `miri` job may hold at [`CRATE_BUDGET`] each inside
 /// [`ALLOTTED_SHARE`] of [`JOB_LIMIT`]:
@@ -1304,6 +1304,7 @@ jobs:
       "formdata-proto",
       "jsonrpc-proto",
       "uri-proto",
+      "iri-proto",
     ]);
     let actual: BTreeSet<&str> = crates.iter().copied().collect();
     assert_eq!(actual, expected);
