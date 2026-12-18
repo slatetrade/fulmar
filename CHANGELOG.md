@@ -1,5 +1,36 @@
 # UNRELEASED
 
+## `uri-proto` — PR 2 and PR 5 follow-up fixes, shims, and recomposition tests
+
+Follow-up fixes from the PR 2 and PR 5 post-merge reads covering parser first-segment resumption,
+port and empty-host error corners, `validate::host_port` and `README.md` documentation,
+`no_panic` coverage, and property/conformance suites.
+
+### Fixed
+
+- **First-segment resumption:** `UriRef::parse` now resumes the relative-reference first-segment
+  scan at the scheme scan's stop instead of re-reading scheme-shaped prefixes such as `orders/123`,
+  preserving every verdict, slice, `ColonInFirstSegment` rule, and byte offset.
+- **Port `%` error kind across all entry points:** any `%` in port position now reports
+  `UriErrorKind::Port` at `%` (or the leftmost non-digit in port) across `validate::host_port`,
+  `Authority::parse`, `Uri::parse`, and `UriRef::parse`, whether or not a valid `%XX` triplet
+  follows (for example `h:%zz`), while keeping `%XX` userinfo handling intact.
+- **Empty-host precedence in `validate::host_port`:** inputs beginning with `:` such as `:8a` now
+  report `UriErrorKind::Host` at byte 0 (the leftmost violation), matching empty input and `:80`,
+  while `Authority::parse` and `Uri::parse` continue to accept empty hosts.
+
+### Changed
+
+- **Documentation:** `validate::host_port` clarifies that the port and its `:` delimiter are
+  optional (so a CONNECT authority-form target requires the caller's own port check), and
+  `uri-proto/README.md` clarifies that `Endpoint` prints its `Scheme` and dial port while
+  withholding userinfo, host, path, query, and fragment bytes.
+- **Tests, shims, and CI:** `no_panic` passes `scheme_is` comparands via `black_box` and exercises
+  `Endpoint::from_uri` and `BaseEndpoint::from_endpoint`; `Endpoint` size is pinned at 10 words;
+  `properties.rs` verifies RFC 3986 §5.3 component recomposition and notes the arbitrary `String`
+  arm scope; `conformance.rs` adds the error-corner and join rows (`a?%zz`, `a%2F..`); and
+  `uri-corpus` asserts `3 passed; 0 failed` in CI output.
+
 ## `uri-proto` — HTTP(S)/WS(S) endpoints and prefix-preserving path joining
 
 `uri-proto` now provides dial-ready HTTP(S) and WS(S) endpoint parsing, `Host` header and origin-form request-target extraction, and prefix-preserving path joining across all four portability tiers (`no_std`, `no-atomic`, `alloc`, and `std`).
@@ -51,6 +82,26 @@ The three RFC 3986 / RFC 9110 request-target and authority validators now delega
   and `grammar::is_valid_query` now call `uri_proto::validate::host_port`,
   `uri_proto::validate::origin_form`, and `uri_proto::validate::query` with identical acceptance
   criteria; the six duplicated private parsing helpers in `http-semantics::grammar` were deleted.
+
+## `uri-proto` and `fulmar` — RFC 3986 parser, `validate`, and umbrella `uri` feature
+
+`uri-proto` now implements the zero-allocation RFC 3986 URI, URI-reference, and authority parser
+and component validators across all four portability tiers (`no_std`, `no-atomic`, `alloc`, and
+`std`), re-exported by the `fulmar` umbrella crate behind the new `uri` feature.
+
+### Added
+
+- **Generic RFC 3986 parser (`UriRef`, `Uri`, `Authority`, `Host`, `PortTooLarge`):** parses
+  schemes, userinfo, `IPv4address`, `IPv6address`, `IPvFuture`, `reg-name`, ports, paths, queries,
+  and fragments in one pass with zero allocations, 9-word representation, typed `UriError` /
+  `UriErrorKind` byte offsets, and redacted `Debug` output withholding every input byte.
+- **Component validators (`uri_proto::validate`):** `origin_form`, `query`, and `host_port`
+  reporting `UriError` byte offsets with zero `core::str` pattern searches.
+- **Umbrella `uri` feature (`fulmar::proto::uri`):** optional `uri` feature on `fulmar` forwarding
+  `std`, `alloc`, and `no-atomic` tiers weakly to `uri-proto`.
+- **Verification suites (`no-panic`, differential, and `uri-corpus`):** fat-LTO `no-panic` link
+  proofs and `lie-check` verification, legacy and RFC 3986 Appendix B oracle differentials, byte
+  sweeps, and the dedicated `uri-corpus` CI job.
 
 ## `websocket-proto` — RFC 7692 final-block decompression and decoder hardening
 

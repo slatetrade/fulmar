@@ -24,7 +24,8 @@
 borrows slices of the caller's input without allocation, renderers (`write_into`)
 check capacity up front and leave the destination buffer untouched on
 `BufferTooSmall`, and every `Debug` implementation withholds userinfo, host,
-port, path, and query bytes.
+path, query, and fragment bytes (an `Endpoint` prints its `Scheme` and dial
+port).
 
 **Status:** Pre-release. RFC 3986 URI/URI-reference parsing and validators (R1),
 HTTP(S)/WS(S) endpoints and prefix-preserving path joining (R2), and strict
