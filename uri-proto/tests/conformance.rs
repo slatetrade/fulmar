@@ -1521,6 +1521,24 @@ fn base_endpoint_and_join_vectors_match_section_6_4() {
     ),
     ("wss://h/v1", "chat?", "wss://h/v1/chat?", "/v1/chat"),
     ("wss://h", "?", "wss://h/?", "/"),
+    (
+      "https://api.venue.com/v1",
+      ".x",
+      "https://api.venue.com/v1/.x",
+      "/v1/.x",
+    ),
+    (
+      "https://api.venue.com/v1",
+      "..x",
+      "https://api.venue.com/v1/..x",
+      "/v1/..x",
+    ),
+    (
+      "https://api.venue.com/v1",
+      ".well-known",
+      "https://api.venue.com/v1/.well-known",
+      "/v1/.well-known",
+    ),
   ];
 
   for (base_str, path, want_abs, want_target) in ok_rows {
@@ -1560,6 +1578,12 @@ fn base_endpoint_and_join_vectors_match_section_6_4() {
     ("%2e%2e%2fadmin", JoinErrorKind::DotSegment, 0),
     ("a?%zz", JoinErrorKind::Syntax(UriErrorKind::Percent), 2),
     ("a%2F..", JoinErrorKind::DotSegment, 0),
+    (".;x", JoinErrorKind::DotSegment, 0),
+    ("..;x", JoinErrorKind::DotSegment, 0),
+    ("%2E", JoinErrorKind::DotSegment, 0),
+    (".%2E", JoinErrorKind::DotSegment, 0),
+    ("%2E%2E;x", JoinErrorKind::DotSegment, 0),
+    ("a/.;/b", JoinErrorKind::DotSegment, 2),
   ];
   let base = BaseEndpoint::parse("https://api.venue.com/v1").unwrap();
   for (path, kind, at) in join_errors {
