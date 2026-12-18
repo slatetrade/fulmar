@@ -378,6 +378,25 @@ pub(super) fn write_parts(out: &mut [u8], head: &[u8], slash: bool, tail: &[u8])
   let _ = put(rest, tail);
 }
 
+#[cfg(feature = "cower")]
+pub(super) fn fmt_parts<W: core::fmt::Write>(
+  out: &mut W,
+  head: &str,
+  slash: bool,
+  tail: &str,
+) -> core::fmt::Result {
+  if !head.is_empty() {
+    out.write_str(head)?;
+  }
+  if slash {
+    out.write_str("/")?;
+  }
+  if !tail.is_empty() {
+    out.write_str(tail)?;
+  }
+  Ok(())
+}
+
 impl<'a> RequestTarget<'a> {
   /// `Some` when the target is one contiguous slice of its source, or the static `"/"`.
   ///
@@ -449,6 +468,65 @@ impl<'a> RequestTarget<'a> {
     }
     out.push_str(self.tail);
     std::borrow::Cow::Owned(out)
+  }
+
+  /// Returns the target as a policy-backed [`cower::Cow<'a, str, P>`](cower::Cow),
+  /// borrowing whenever [`RequestTarget::as_str`] is `Some` and writing directly
+  /// into `P::Owned` otherwise (bare `no_std` compatible, zero intermediate `String`).
+  ///
+  /// Note: [`cower::Cow`]'s `Debug` prints the target bytes. Do not `{:?}`-log
+  /// the returned value if the target carries secrets.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`core::fmt::Error`] if `P::Owned` cannot accept the rendered target.
+  #[cfg(feature = "cower")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "cower")))]
+  pub fn try_to_cower<P>(&self) -> Result<cower::Cow<'a, str, P>, core::fmt::Error>
+  where
+    P: ?Sized,
+    str: cower::ToOwned<P>,
+    <str as cower::ToOwned<P>>::Owned: Default + core::fmt::Write,
+  {
+    if let Some(s) = self.as_str() {
+      return Ok(cower::Cow::borrowed(s));
+    }
+    let mut out = <str as cower::ToOwned<P>>::Owned::default();
+    fmt_parts(&mut out, self.head, self.slash, self.tail)?;
+    Ok(cower::Cow::owned(out))
+  }
+
+  /// Returns the target as a heap-backed [`cower::Cow<'a, str, P>`](cower::Cow),
+  /// borrowing whenever [`RequestTarget::as_str`] is `Some`.
+  ///
+  /// Note: [`cower::Cow`]'s `Debug` prints the target bytes. Do not `{:?}`-log
+  /// the returned value if the target carries secrets.
+  ///
+  /// # Panics
+  ///
+  /// Panics on allocation failure or capacity overflow.
+  #[cfg(all(
+    feature = "cower",
+    any(feature = "alloc", feature = "std", feature = "no-atomic")
+  ))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(
+      feature = "cower",
+      any(feature = "alloc", feature = "std", feature = "no-atomic")
+    )))
+  )]
+  #[must_use]
+  pub fn to_cower<P>(&self) -> cower::Cow<'a, str, P>
+  where
+    P: ?Sized,
+    str: cower::ToOwned<P>,
+    <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
+  {
+    match self.to_cow() {
+      std::borrow::Cow::Borrowed(s) => cower::Cow::borrowed(s),
+      std::borrow::Cow::Owned(s) => cower::Cow::owned(s.into()),
+    }
   }
 }
 

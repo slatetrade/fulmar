@@ -12,15 +12,19 @@ categories = ["network-programming", "no-std", "embedded", "encoding", "parser-i
 
 [features]
 default = ["std"]
-std = []
-alloc = []
-no-atomic = []
+std = ["cower?/std"]
+alloc = ["cower?/alloc"]
+no-atomic = ["cower?/alloc"]
+cower = ["dep:cower"]
 # Internal: compiles `tests/no_panic.rs`. Implies `std`.
 test-no-panic = ["std"]
 # Internal, and MUST-FAIL by design: one shim with a reachable panic, so the
 # release build of `tests/no_panic.rs` has to fail to LINK. See http-semantics'
 # manifest for the full argument; CI asserts the failure.
 test-no-panic-lie = ["test-no-panic"]
+
+[dependencies]
+cower = { workspace = true, optional = true }
 
 [dev-dependencies]
 no-panic = "0.1"
