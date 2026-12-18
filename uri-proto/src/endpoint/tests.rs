@@ -304,3 +304,203 @@ fn request_target_to_cow_borrows_when_as_str_is_some() {
   let joined_cow = joined.target().to_cow();
   assert!(matches!(joined_cow, Cow::Owned(ref s) if s == "/v1/orders"));
 }
+
+#[test]
+fn joined_as_str_reflects_zero_copy_fast_path() {
+  let base_path = BaseEndpoint::parse("https://api.venue.com/v1").unwrap();
+  let same_v1 = base_path.join("").unwrap();
+  assert_eq!(same_v1.as_str(), Some("https://api.venue.com/v1"));
+  assert_eq!(
+    same_v1.as_str().unwrap().as_ptr(),
+    base_path.as_str().as_ptr()
+  );
+
+  let with_seg = base_path.join("orders").unwrap();
+  assert_eq!(with_seg.as_str(), None);
+  let with_slash_seg = base_path.join("/orders").unwrap();
+  assert_eq!(with_slash_seg.as_str(), None);
+
+  let base_slash = BaseEndpoint::parse("https://api.venue.com/").unwrap();
+  assert_eq!(
+    base_slash.join("").unwrap().as_str(),
+    Some("https://api.venue.com/")
+  );
+  assert_eq!(
+    base_slash.join("/").unwrap().as_str(),
+    Some("https://api.venue.com/")
+  );
+
+  let base_empty = BaseEndpoint::parse("https://api.venue.com").unwrap();
+  assert_eq!(base_empty.join("").unwrap().as_str(), None);
+  assert_eq!(base_empty.join("/").unwrap().as_str(), None);
+}
+
+#[cfg(feature = "cower")]
+mod cower_tests {
+  use super::*;
+
+  struct InlinePolicy<const N: usize>;
+
+  struct InlineString<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+  }
+
+  impl<const N: usize> Default for InlineString<N> {
+    fn default() -> Self {
+      Self {
+        buf: [0u8; N],
+        len: 0,
+      }
+    }
+  }
+
+  impl<const N: usize> core::borrow::Borrow<str> for InlineString<N> {
+    fn borrow(&self) -> &str {
+      self
+        .buf
+        .get(..self.len)
+        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+        .unwrap_or("")
+    }
+  }
+
+  impl<const N: usize> core::fmt::Write for InlineString<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+      let bytes = s.as_bytes();
+      let tail = self.buf.get_mut(self.len..).ok_or(core::fmt::Error)?;
+      let (dst, _) = tail
+        .split_at_mut_checked(bytes.len())
+        .ok_or(core::fmt::Error)?;
+      dst.copy_from_slice(bytes);
+      self.len = self.len.saturating_add(bytes.len());
+      Ok(())
+    }
+  }
+
+  impl<const N: usize> cower::ToOwned<InlinePolicy<N>> for str {
+    type Owned = InlineString<N>;
+    type Storage<'a> = cower::CowRepr<'a, Self, InlinePolicy<N>>;
+  }
+
+  #[test]
+  fn request_target_and_joined_try_to_cower_bare_no_std() {
+    let uri = "https://h/a?b";
+    let ep_b = Endpoint::parse(uri).unwrap();
+    let rt_b = ep_b
+      .request_target()
+      .try_to_cower::<InlinePolicy<2>>()
+      .unwrap();
+    assert!(rt_b.is_borrowed());
+    assert_eq!(rt_b.as_ref(), "/a?b");
+    assert_eq!(rt_b.as_ref().as_ptr(), uri.as_bytes()[9..].as_ptr());
+
+    let ep_root = Endpoint::parse("https://h").unwrap();
+    let rt_root = ep_root
+      .request_target()
+      .try_to_cower::<InlinePolicy<0>>()
+      .unwrap();
+    assert!(rt_root.is_borrowed());
+    assert_eq!(rt_root.as_ref(), "/");
+
+    let ep_q = Endpoint::parse("https://h?q").unwrap();
+    let rt_q = ep_q
+      .request_target()
+      .try_to_cower::<InlinePolicy<3>>()
+      .unwrap();
+    assert!(rt_q.is_owned());
+    assert_eq!(rt_q.as_ref(), "/?q");
+    assert_eq!(
+      ep_q
+        .request_target()
+        .try_to_cower::<InlinePolicy<2>>()
+        .err(),
+      Some(core::fmt::Error)
+    );
+
+    let base = BaseEndpoint::parse("https://api.venue.com/v1").unwrap();
+    let joined_same = base.join("").unwrap();
+    let j_b = joined_same.try_to_cower::<InlinePolicy<4>>().unwrap();
+    assert!(j_b.is_borrowed());
+    assert_eq!(j_b.as_ref(), "https://api.venue.com/v1");
+    assert_eq!(j_b.as_ref().as_ptr(), base.as_str().as_ptr());
+
+    let joined_ord = base.join("orders").unwrap();
+    let j_o = joined_ord.try_to_cower::<InlinePolicy<32>>().unwrap();
+    assert!(j_o.is_owned());
+    assert_eq!(j_o.as_ref(), "https://api.venue.com/v1/orders");
+
+    let rt_join = joined_ord
+      .target()
+      .try_to_cower::<InlinePolicy<16>>()
+      .unwrap();
+    assert!(rt_join.is_owned());
+    assert_eq!(rt_join.as_ref(), "/v1/orders");
+
+    assert_eq!(
+      joined_ord.try_to_cower::<InlinePolicy<30>>().err(),
+      Some(core::fmt::Error)
+    );
+  }
+
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[test]
+  fn request_target_and_joined_to_cower_heap_policies() {
+    struct ImmutableStrPolicy;
+
+    struct ImmutableStr(std::boxed::Box<str>);
+
+    impl From<std::string::String> for ImmutableStr {
+      fn from(s: std::string::String) -> Self {
+        Self(s.into_boxed_str())
+      }
+    }
+
+    impl core::borrow::Borrow<str> for ImmutableStr {
+      fn borrow(&self) -> &str {
+        &self.0
+      }
+    }
+
+    impl cower::ToOwned<ImmutableStrPolicy> for str {
+      type Owned = ImmutableStr;
+      type Storage<'a> = cower::CowRepr<'a, Self, ImmutableStrPolicy>;
+    }
+
+    let ep_b = Endpoint::parse("https://h/a?b").unwrap();
+    let rt_def_b: cower::Cow<'_, str> = ep_b.request_target().to_cower();
+    assert!(rt_def_b.is_borrowed());
+    assert_eq!(rt_def_b.as_ref(), "/a?b");
+
+    let ep_q = Endpoint::parse("https://h?q").unwrap();
+    let rt_def_o: cower::Cow<'_, str> = ep_q.request_target().to_cower();
+    assert!(rt_def_o.is_owned());
+    assert_eq!(rt_def_o.as_ref(), "/?q");
+
+    let rt_imm_b = ep_b.request_target().to_cower::<ImmutableStrPolicy>();
+    assert!(rt_imm_b.is_borrowed());
+    assert_eq!(rt_imm_b.as_ref(), "/a?b");
+    let rt_imm_o = ep_q.request_target().to_cower::<ImmutableStrPolicy>();
+    assert!(rt_imm_o.is_owned());
+    assert_eq!(rt_imm_o.as_ref(), "/?q");
+
+    let base = BaseEndpoint::parse("https://api.venue.com/v1").unwrap();
+    let j_b: cower::Cow<'_, str> = base.join("").unwrap().to_cower();
+    assert!(j_b.is_borrowed());
+    assert_eq!(j_b.as_ref(), "https://api.venue.com/v1");
+    assert_eq!(j_b.as_ref().as_ptr(), base.as_str().as_ptr());
+
+    let j_o: cower::Cow<'_, str> = base.join("orders").unwrap().to_cower();
+    assert!(j_o.is_owned());
+    assert_eq!(j_o.as_ref(), "https://api.venue.com/v1/orders");
+
+    let j_imm_b = base.join("").unwrap().to_cower::<ImmutableStrPolicy>();
+    assert!(j_imm_b.is_borrowed());
+    let j_imm_o = base
+      .join("orders")
+      .unwrap()
+      .to_cower::<ImmutableStrPolicy>();
+    assert!(j_imm_o.is_owned());
+    assert_eq!(j_imm_o.as_ref(), "https://api.venue.com/v1/orders");
+  }
+}

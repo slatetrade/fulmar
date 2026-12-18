@@ -317,6 +317,96 @@ cfg_heap! {
   }
 }
 
+/// Percent-encodes `input` under `set` into a policy-backed [`cower::Cow`],
+/// borrowing `input` without writing when every byte is already in `set`.
+///
+/// Works on bare `no_std` without an allocator for any fixed-capacity or inline
+/// policy whose owned string implements [`Default`] and [`core::fmt::Write`]
+/// (such as `cower::Heapless<N>`, `cower::ArrayVecPolicy<N>`,
+/// `cower::SmolBytesBufferPolicy`, `cower::CompactStrPolicy`, `cower::EcoPolicy`,
+/// or `cower::DefaultPolicy` on heap tiers).
+///
+/// When every byte of `input` is in `set`, this returns `Ok(Cow::borrowed(..))`
+/// without touching `P::Owned` (even if `input.len()` exceeds a fixed-capacity
+/// policy's capacity).
+///
+/// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not `{:?}`-log
+/// the returned value if `input` carries secrets.
+///
+/// # Errors
+///
+/// Returns [`core::fmt::Error`] if `P::Owned` cannot accept the encoded bytes
+/// (for example, a fixed-capacity buffer ran out of space).
+#[cfg(feature = "cower")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cower")))]
+pub fn try_encode_to_cower<'a, P>(
+  input: &'a [u8],
+  set: EncodeSet,
+) -> Result<cower::Cow<'a, str, P>, core::fmt::Error>
+where
+  P: ?Sized,
+  str: cower::ToOwned<P>,
+  <str as cower::ToOwned<P>>::Owned: Default + core::fmt::Write,
+{
+  if let Some(first) = input.iter().position(|&b| !set.contains(b)) {
+    let mut out = <str as cower::ToOwned<P>>::Owned::default();
+    if let Some(prefix) = input
+      .get(..first)
+      .and_then(|bytes| core::str::from_utf8(bytes).ok())
+      && !prefix.is_empty()
+    {
+      out.write_str(prefix)?;
+    }
+    write_encoded(input.get(first..).unwrap_or_default(), set, &mut out)?;
+    Ok(cower::Cow::owned(out))
+  } else {
+    let s = match core::str::from_utf8(input) {
+      Ok(s) => s,
+      Err(_) => "",
+    };
+    Ok(cower::Cow::borrowed(s))
+  }
+}
+
+/// Percent-encodes `input` under `set` into an infallible heap-backed [`cower::Cow`],
+/// borrowing `input` without allocating when every byte is already in `set`.
+///
+/// Supports every heap string policy whose owned type implements `From<String>`
+/// (including immutable refcounted policies such as `cower::ArcStrPolicy` and
+/// `cower::SmolBytesPolicy`, plus zero-copy move on `cower::DefaultPolicy`).
+/// For inline-capable policies (`CompactStrPolicy`, `EcoPolicy`), prefer
+/// [`try_encode_to_cower`] to avoid an intermediate `String` allocation on short outputs.
+///
+/// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not `{:?}`-log
+/// the returned value if `input` carries secrets.
+///
+/// # Panics
+///
+/// Panics on allocation failure or capacity overflow.
+#[cfg(all(
+  feature = "cower",
+  any(feature = "alloc", feature = "std", feature = "no-atomic")
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "cower",
+    any(feature = "alloc", feature = "std", feature = "no-atomic")
+  )))
+)]
+#[must_use]
+pub fn encode_to_cower<'a, P>(input: &'a [u8], set: EncodeSet) -> cower::Cow<'a, str, P>
+where
+  P: ?Sized,
+  str: cower::ToOwned<P>,
+  <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
+{
+  match encode_to_cow(input, set) {
+    std::borrow::Cow::Borrowed(s) => cower::Cow::borrowed(s),
+    std::borrow::Cow::Owned(s) => cower::Cow::owned(s.into()),
+  }
+}
+
 #[inline]
 const fn hex_digit(byte: u8) -> Option<u8> {
   match byte {
@@ -522,6 +612,80 @@ cfg_heap! {
       Ok(s) => Ok(std::borrow::Cow::Owned(s)),
       Err(err) => Err(DecodeUtf8Error::NotUtf8(err.utf8_error())),
     }
+  }
+}
+
+/// Strictly percent-decodes `input` into a heap-backed [`cower::Cow<'a, [u8], P>`](cower::Cow),
+/// borrowing `input` without allocating when it contains no `%`.
+///
+/// Note: [`cower::Cow`]'s `Debug` prints the decoded bytes. Do not `{:?}`-log
+/// the returned value if `input` carries secrets.
+///
+/// # Errors
+///
+/// Returns [`DecodeError`] at the first malformed `%` escape.
+///
+/// # Panics
+///
+/// Panics on allocation failure or capacity overflow.
+#[cfg(all(
+  feature = "cower",
+  any(feature = "alloc", feature = "std", feature = "no-atomic")
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "cower",
+    any(feature = "alloc", feature = "std", feature = "no-atomic")
+  )))
+)]
+pub fn decode_to_cower<'a, P>(input: &'a [u8]) -> Result<cower::Cow<'a, [u8], P>, DecodeError>
+where
+  P: ?Sized,
+  [u8]: cower::ToOwned<P>,
+  <[u8] as cower::ToOwned<P>>::Owned: From<std::vec::Vec<u8>>,
+{
+  if !input.contains(&b'%') {
+    return Ok(cower::Cow::borrowed(input));
+  }
+  let bytes = decode_to_vec(input)?;
+  Ok(cower::Cow::owned(bytes.into()))
+}
+
+/// Strictly percent-decodes `input` as UTF-8 into a heap-backed [`cower::Cow<'a, str, P>`](cower::Cow),
+/// borrowing `input` without allocating when it contains no `%`.
+///
+/// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not `{:?}`-log
+/// the returned value if `input` carries secrets.
+///
+/// # Errors
+///
+/// Returns [`DecodeUtf8Error::Invalid`] on a malformed `%` escape, or
+/// [`DecodeUtf8Error::NotUtf8`] if the input (or decoded bytes) is not valid UTF-8.
+///
+/// # Panics
+///
+/// Panics on allocation failure or capacity overflow.
+#[cfg(all(
+  feature = "cower",
+  any(feature = "alloc", feature = "std", feature = "no-atomic")
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "cower",
+    any(feature = "alloc", feature = "std", feature = "no-atomic")
+  )))
+)]
+pub fn decode_utf8_cower<'a, P>(input: &'a [u8]) -> Result<cower::Cow<'a, str, P>, DecodeUtf8Error>
+where
+  P: ?Sized,
+  str: cower::ToOwned<P>,
+  <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
+{
+  match decode_utf8(input)? {
+    std::borrow::Cow::Borrowed(s) => Ok(cower::Cow::borrowed(s)),
+    std::borrow::Cow::Owned(s) => Ok(cower::Cow::owned(s.into())),
   }
 }
 

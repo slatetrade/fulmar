@@ -304,3 +304,216 @@ fn encode_into_leaves_short_buffer_untouched_and_writes_exact_prefix() {
   let lazy = encode(b"a b", EncodeSet::UNRESERVED);
   assert_eq!(Rendered::new(format_args!("{lazy}")).as_str(), "a%20b");
 }
+
+#[cfg(feature = "cower")]
+mod cower_tests {
+  use super::*;
+
+  struct InlinePolicy<const N: usize>;
+
+  struct InlineString<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+  }
+
+  impl<const N: usize> Default for InlineString<N> {
+    fn default() -> Self {
+      Self {
+        buf: [0u8; N],
+        len: 0,
+      }
+    }
+  }
+
+  impl<const N: usize> core::borrow::Borrow<str> for InlineString<N> {
+    fn borrow(&self) -> &str {
+      self
+        .buf
+        .get(..self.len)
+        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+        .unwrap_or("")
+    }
+  }
+
+  impl<const N: usize> core::fmt::Write for InlineString<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+      let bytes = s.as_bytes();
+      let tail = self.buf.get_mut(self.len..).ok_or(core::fmt::Error)?;
+      let (dst, _) = tail
+        .split_at_mut_checked(bytes.len())
+        .ok_or(core::fmt::Error)?;
+      dst.copy_from_slice(bytes);
+      self.len = self.len.saturating_add(bytes.len());
+      Ok(())
+    }
+  }
+
+  impl<const N: usize> cower::ToOwned<InlinePolicy<N>> for str {
+    type Owned = InlineString<N>;
+    type Storage<'a> = cower::CowRepr<'a, Self, InlinePolicy<N>>;
+  }
+
+  #[test]
+  fn try_encode_to_cower_borrows_even_past_inline_capacity() {
+    let input = b"already-unreserved-input";
+    let cow = try_encode_to_cower::<InlinePolicy<4>>(input, EncodeSet::UNRESERVED)
+      .expect("borrowed path ignores capacity");
+    assert!(cow.is_borrowed());
+    assert_eq!(cow.as_ref(), "already-unreserved-input");
+    assert_eq!(cow.as_ref().as_ptr(), input.as_ptr());
+
+    let empty = try_encode_to_cower::<InlinePolicy<0>>(b"", EncodeSet::UNRESERVED)
+      .expect("empty input borrows");
+    assert!(empty.is_borrowed());
+    assert_eq!(empty.as_ref(), "");
+  }
+
+  #[test]
+  fn try_encode_to_cower_writes_inline_and_errors_on_overflow() {
+    let exact = try_encode_to_cower::<InlinePolicy<9>>(b"a b%c", EncodeSet::UNRESERVED)
+      .expect("exact 9-byte capacity succeeds");
+    assert!(exact.is_owned());
+    assert_eq!(exact.as_ref(), "a%20b%25c");
+
+    let fits = try_encode_to_cower::<InlinePolicy<12>>(b"a b%c", EncodeSet::UNRESERVED)
+      .expect("12-byte capacity succeeds");
+    assert!(fits.is_owned());
+    assert_eq!(fits.as_ref(), "a%20b%25c");
+
+    let lead_escape = try_encode_to_cower::<InlinePolicy<6>>(b" abc", EncodeSet::UNRESERVED)
+      .expect("leading escape fits");
+    assert!(lead_escape.is_owned());
+    assert_eq!(lead_escape.as_ref(), "%20abc");
+
+    assert_eq!(
+      try_encode_to_cower::<InlinePolicy<4>>(b"a b", EncodeSet::UNRESERVED).err(),
+      Some(core::fmt::Error)
+    );
+    assert_eq!(
+      try_encode_to_cower::<InlinePolicy<8>>(b"a b%c", EncodeSet::UNRESERVED).err(),
+      Some(core::fmt::Error)
+    );
+  }
+
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[test]
+  fn heap_cower_encode_and_decode_support_default_and_immutable_policies() {
+    struct ImmutableStrPolicy;
+
+    struct ImmutableStr(std::boxed::Box<str>);
+
+    impl From<std::string::String> for ImmutableStr {
+      fn from(s: std::string::String) -> Self {
+        Self(s.into_boxed_str())
+      }
+    }
+
+    impl core::borrow::Borrow<str> for ImmutableStr {
+      fn borrow(&self) -> &str {
+        &self.0
+      }
+    }
+
+    impl cower::ToOwned<ImmutableStrPolicy> for str {
+      type Owned = ImmutableStr;
+      type Storage<'a> = cower::CowRepr<'a, Self, ImmutableStrPolicy>;
+    }
+
+    struct ImmutableBytesPolicy;
+
+    struct ImmutableBytes(std::boxed::Box<[u8]>);
+
+    impl From<std::vec::Vec<u8>> for ImmutableBytes {
+      fn from(v: std::vec::Vec<u8>) -> Self {
+        Self(v.into_boxed_slice())
+      }
+    }
+
+    impl core::borrow::Borrow<[u8]> for ImmutableBytes {
+      fn borrow(&self) -> &[u8] {
+        &self.0
+      }
+    }
+
+    impl cower::ToOwned<ImmutableBytesPolicy> for [u8] {
+      type Owned = ImmutableBytes;
+      type Storage<'a> = cower::CowRepr<'a, Self, ImmutableBytesPolicy>;
+    }
+
+    // DefaultPolicy: encode_to_cower + try_encode_to_cower
+    let plain = b"unreserved_123";
+    let enc_b: cower::Cow<'_, str> = encode_to_cower(plain, EncodeSet::UNRESERVED);
+    assert!(enc_b.is_borrowed());
+    assert_eq!(enc_b.as_ref(), "unreserved_123");
+    assert_eq!(enc_b.as_ref().as_ptr(), plain.as_ptr());
+
+    let enc_o: cower::Cow<'_, str> = encode_to_cower(b"a b", EncodeSet::UNRESERVED);
+    assert!(enc_o.is_owned());
+    assert_eq!(enc_o.as_ref(), "a%20b");
+
+    let try_default: cower::Cow<'_, str> =
+      try_encode_to_cower(b"a b", EncodeSet::UNRESERVED).unwrap();
+    assert!(try_default.is_owned());
+    assert_eq!(try_default.as_ref(), "a%20b");
+
+    // Immutable From<String> policy (non-fmt::Write)
+    let imm_b = encode_to_cower::<ImmutableStrPolicy>(plain, EncodeSet::UNRESERVED);
+    assert!(imm_b.is_borrowed());
+    assert_eq!(imm_b.as_ref().as_ptr(), plain.as_ptr());
+    let imm_o = encode_to_cower::<ImmutableStrPolicy>(b"a b", EncodeSet::UNRESERVED);
+    assert!(imm_o.is_owned());
+    assert_eq!(imm_o.as_ref(), "a%20b");
+
+    // decode_to_cower
+    let raw = b"plain-bytes";
+    let dec_b: cower::Cow<'_, [u8]> = decode_to_cower(raw).unwrap();
+    assert!(dec_b.is_borrowed());
+    assert_eq!(dec_b.as_ref(), raw);
+    assert_eq!(dec_b.as_ref().as_ptr(), raw.as_ptr());
+
+    let dec_o: cower::Cow<'_, [u8]> = decode_to_cower(b"a%20b%FF").unwrap();
+    assert!(dec_o.is_owned());
+    assert_eq!(dec_o.as_ref(), b"a b\xFF");
+
+    let dec_imm = decode_to_cower::<ImmutableBytesPolicy>(b"a%20b").unwrap();
+    assert!(dec_imm.is_owned());
+    assert_eq!(dec_imm.as_ref(), b"a b");
+
+    assert_eq!(
+      decode_to_cower::<cower::DefaultPolicy>(b"ok%2").unwrap_err(),
+      DecodeError::new(DecodeErrorKind::Truncated, 2)
+    );
+    assert_eq!(
+      decode_to_cower::<cower::DefaultPolicy>(b"%GG").unwrap_err(),
+      DecodeError::new(DecodeErrorKind::NotHex, 0)
+    );
+
+    // decode_utf8_cower
+    let utf_raw = b"hello";
+    let u_b: cower::Cow<'_, str> = decode_utf8_cower(utf_raw).unwrap();
+    assert!(u_b.is_borrowed());
+    assert_eq!(u_b.as_ref(), "hello");
+    assert_eq!(u_b.as_ref().as_ptr(), utf_raw.as_ptr());
+
+    let u_o: cower::Cow<'_, str> = decode_utf8_cower(b"a%20%C3%A9").unwrap();
+    assert!(u_o.is_owned());
+    assert_eq!(u_o.as_ref(), "a \u{00E9}");
+
+    let u_imm = decode_utf8_cower::<ImmutableStrPolicy>(b"a%20b").unwrap();
+    assert!(u_imm.is_owned());
+    assert_eq!(u_imm.as_ref(), "a b");
+
+    assert!(matches!(
+      decode_utf8_cower::<cower::DefaultPolicy>(b"x%2"),
+      Err(DecodeUtf8Error::Invalid(_))
+    ));
+    assert!(matches!(
+      decode_utf8_cower::<cower::DefaultPolicy>(b"\xFF"),
+      Err(DecodeUtf8Error::NotUtf8(_))
+    ));
+    assert!(matches!(
+      decode_utf8_cower::<cower::DefaultPolicy>(b"a%FF"),
+      Err(DecodeUtf8Error::NotUtf8(_))
+    ));
+  }
+}
