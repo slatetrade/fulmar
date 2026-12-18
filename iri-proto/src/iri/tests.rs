@@ -1057,3 +1057,247 @@ fn heap_normalize_to_string() {
     Err(NormalizeError::AuthoritylessDoubleSlash)
   );
 }
+
+#[cfg(feature = "cower")]
+mod cower_tests {
+  use super::*;
+
+  struct InlinePolicy<const N: usize>;
+
+  struct InlineString<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+  }
+
+  impl<const N: usize> Default for InlineString<N> {
+    fn default() -> Self {
+      Self {
+        buf: [0u8; N],
+        len: 0,
+      }
+    }
+  }
+
+  impl<const N: usize> core::borrow::Borrow<str> for InlineString<N> {
+    fn borrow(&self) -> &str {
+      self
+        .buf
+        .get(..self.len)
+        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+        .unwrap_or("")
+    }
+  }
+
+  impl<const N: usize> core::fmt::Write for InlineString<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+      let bytes = s.as_bytes();
+      let tail = self.buf.get_mut(self.len..).ok_or(core::fmt::Error)?;
+      let (dst, _) = tail
+        .split_at_mut_checked(bytes.len())
+        .ok_or(core::fmt::Error)?;
+      dst.copy_from_slice(bytes);
+      self.len = self.len.saturating_add(bytes.len());
+      Ok(())
+    }
+  }
+
+  impl<const N: usize> cower::ToOwned<InlinePolicy<N>> for str {
+    type Owned = InlineString<N>;
+    type Storage<'a> = cower::CowRepr<'a, Self, InlinePolicy<N>>;
+  }
+
+  #[test]
+  fn try_to_uri_cower_borrows_ascii_even_past_capacity_and_maps_utf8() {
+    let ascii = "https://example.com/very/long/ascii/path?a=1#frag";
+    let iri = Iri::parse(ascii).unwrap();
+    let cow = iri
+      .try_to_uri_cower::<InlinePolicy<4>>()
+      .expect("ASCII IRI borrows without touching InlinePolicy");
+    assert!(cow.is_borrowed());
+    assert_eq!(cow.as_ref(), ascii);
+    assert_eq!(cow.as_ref().as_ptr(), ascii.as_ptr());
+
+    let iri_ref = IriRef::parse("/ascii/only/reference").unwrap();
+    let ref_cow = iri_ref
+      .try_to_uri_cower::<InlinePolicy<4>>()
+      .expect("ASCII IriRef borrows");
+    assert!(ref_cow.is_borrowed());
+    assert_eq!(ref_cow.as_ref().as_ptr(), iri_ref.as_str().as_ptr());
+
+    let utf8 = Iri::parse("http://résumé.example.org").unwrap();
+    let exact = utf8
+      .try_to_uri_cower::<InlinePolicy<35>>()
+      .expect("exact 35-byte capacity succeeds");
+    assert!(exact.is_owned());
+    assert_eq!(exact.as_ref(), "http://r%C3%A9sum%C3%A9.example.org");
+
+    assert_eq!(
+      utf8.try_to_uri_cower::<InlinePolicy<34>>().err(),
+      Some(core::fmt::Error)
+    );
+
+    let utf8_ref = IriRef::parse("/パス?p=\u{E000}#é").unwrap();
+    let mapped_ref = utf8_ref
+      .try_to_uri_cower::<InlinePolicy<64>>()
+      .expect("fits 64 bytes");
+    assert!(mapped_ref.is_owned());
+    assert_eq!(
+      mapped_ref.as_ref(),
+      "/%E3%83%91%E3%82%B9?p=%EE%80%80#%C3%A9"
+    );
+  }
+
+  #[test]
+  fn try_from_uri_cower_borrows_unchanged_and_converts_utf8() {
+    let unchanged = "http://example.com/a%2Fb?k=%E2%80%AE#f";
+    let uri = uri_proto::Uri::parse(unchanged).unwrap();
+    let cow =
+      Iri::try_from_uri_cower::<InlinePolicy<4>>(uri).expect("unchanged URI borrows past capacity");
+    assert!(cow.is_borrowed());
+    assert_eq!(cow.as_ref(), unchanged);
+    assert_eq!(cow.as_ref().as_ptr(), unchanged.as_ptr());
+
+    let uref = uri_proto::UriRef::parse("/plain/path").unwrap();
+    let rcow = IriRef::try_from_uri_cower::<InlinePolicy<2>>(uref).expect("borrows");
+    assert!(rcow.is_borrowed());
+    assert_eq!(rcow.as_ref().as_ptr(), uref.as_str().as_ptr());
+
+    let encoded = uri_proto::Uri::parse(
+      "http://u%C3%BC@b%C3%BCcher.de:8080/D%C3%BCrst/%EE%80%80?p=%EE%80%80#%E2%80%AE",
+    )
+    .unwrap();
+    let converted = Iri::try_from_uri_cower::<InlinePolicy<96>>(encoded).expect("fits 96 bytes");
+    assert!(converted.is_owned());
+    assert_eq!(
+      converted.as_ref(),
+      "http://uü@bücher.de:8080/Dürst/%EE%80%80?p=\u{E000}#%E2%80%AE"
+    );
+
+    // Lowercase hex on a kept bidi sequence forces owned uppercase output.
+    let bidi = uri_proto::Uri::parse("http://example.com/%e2%80%ae").unwrap();
+    let bidi_cow = Iri::try_from_uri_cower::<InlinePolicy<64>>(bidi).expect("fits");
+    assert!(bidi_cow.is_owned());
+    assert_eq!(bidi_cow.as_ref(), "http://example.com/%E2%80%AE");
+
+    // Overflow returns core::fmt::Error.
+    let short = uri_proto::Uri::parse("http://www.example.org/D%C3%BCrst").unwrap();
+    assert_eq!(
+      Iri::try_from_uri_cower::<InlinePolicy<16>>(short).err(),
+      Some(core::fmt::Error)
+    );
+  }
+
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[test]
+  fn heap_cower_methods_support_default_and_immutable_policies() {
+    use crate::error::NormalizeError;
+
+    struct ImmutableStrPolicy;
+
+    struct ImmutableStr(std::boxed::Box<str>);
+
+    impl From<std::string::String> for ImmutableStr {
+      fn from(s: std::string::String) -> Self {
+        Self(s.into_boxed_str())
+      }
+    }
+
+    impl core::borrow::Borrow<str> for ImmutableStr {
+      fn borrow(&self) -> &str {
+        &self.0
+      }
+    }
+
+    impl cower::ToOwned<ImmutableStrPolicy> for str {
+      type Owned = ImmutableStr;
+      type Storage<'a> = cower::CowRepr<'a, Self, ImmutableStrPolicy>;
+    }
+
+    // to_uri_cower (DefaultPolicy + ImmutableStrPolicy)
+    let ascii = Iri::parse("http://example.com/a").unwrap();
+    let b: cower::Cow<'_, str> = ascii.to_uri_cower();
+    assert!(b.is_borrowed());
+    assert_eq!(b.as_ref().as_ptr(), ascii.as_str().as_ptr());
+
+    let non_ascii = Iri::parse("http://résumé.example.org").unwrap();
+    let o: cower::Cow<'_, str> = non_ascii.to_uri_cower();
+    assert!(o.is_owned());
+    assert_eq!(o.as_ref(), "http://r%C3%A9sum%C3%A9.example.org");
+
+    let imm = non_ascii.to_uri_cower::<ImmutableStrPolicy>();
+    assert!(imm.is_owned());
+    assert_eq!(imm.as_ref(), "http://r%C3%A9sum%C3%A9.example.org");
+
+    let rref = IriRef::parse("/café").unwrap();
+    let ref_imm = rref.to_uri_cower::<ImmutableStrPolicy>();
+    assert!(ref_imm.is_owned());
+    assert_eq!(ref_imm.as_ref(), "/caf%C3%A9");
+
+    // from_uri_cower
+    let unchanged_uri = uri_proto::Uri::parse("http://example.com/ok").unwrap();
+    let ub: cower::Cow<'_, str> = Iri::from_uri_cower(unchanged_uri);
+    assert!(ub.is_borrowed());
+    assert_eq!(ub.as_ref().as_ptr(), unchanged_uri.as_str().as_ptr());
+
+    let utf8_uri = uri_proto::Uri::parse("http://www.example.org/D%C3%BCrst").unwrap();
+    let uo = Iri::from_uri_cower::<ImmutableStrPolicy>(utf8_uri);
+    assert!(uo.is_owned());
+    assert_eq!(uo.as_ref(), "http://www.example.org/Dürst");
+
+    let uref = uri_proto::UriRef::parse("/%F0%90%8C%80").unwrap();
+    let uro: cower::Cow<'_, str> = IriRef::from_uri_cower(uref);
+    assert!(uro.is_owned());
+    assert_eq!(uro.as_ref(), "/𐌀");
+
+    // normalize_to_cower: borrowed fast-path vs owned vs AuthoritylessDoubleSlash
+    let norm_non_ascii_host = Iri::parse("http://résumé.EXAMPLE.org/a/b?q=\u{E000}#f").unwrap();
+    let nb: cower::Cow<'_, str> = norm_non_ascii_host
+      .normalize_to_cower(NormalizeMode::Syntax)
+      .unwrap();
+    assert!(nb.is_borrowed());
+    assert_eq!(nb.as_ref().as_ptr(), norm_non_ascii_host.as_str().as_ptr());
+
+    let empty_path = Iri::parse("http://résumé.example.org").unwrap();
+    let ep_syn: cower::Cow<'_, str> = empty_path
+      .normalize_to_cower(NormalizeMode::Syntax)
+      .unwrap();
+    assert!(ep_syn.is_borrowed());
+    let ep_sch: cower::Cow<'_, str> = empty_path
+      .normalize_to_cower(NormalizeMode::Scheme)
+      .unwrap();
+    assert!(ep_sch.is_owned());
+    assert_eq!(ep_sch.as_ref(), "http://résumé.example.org/");
+
+    let upper_ascii = Iri::parse("HTTP://EXAMPLE.COM:0080/a/../%62?k=%2f").unwrap();
+    let u_norm = upper_ascii
+      .normalize_to_cower::<ImmutableStrPolicy>(NormalizeMode::Scheme)
+      .unwrap();
+    assert!(u_norm.is_owned());
+    assert_eq!(u_norm.as_ref(), "http://example.com/b?k=%2F");
+
+    let upper_v6 = Iri::parse("http://[2001:DB8::1]/").unwrap();
+    let v6_norm: cower::Cow<'_, str> = upper_v6.normalize_to_cower(NormalizeMode::Syntax).unwrap();
+    assert!(v6_norm.is_owned());
+    assert_eq!(v6_norm.as_ref(), "http://[2001:db8::1]/");
+
+    let lower_v6 = Iri::parse("http://[2001:db8::1]/").unwrap();
+    let v6_b: cower::Cow<'_, str> = lower_v6.normalize_to_cower(NormalizeMode::Scheme).unwrap();
+    assert!(v6_b.is_borrowed());
+    assert_eq!(v6_b.as_ref().as_ptr(), lower_v6.as_str().as_ptr());
+
+    let bad_pct = Iri::parse("s:/%2e//é").unwrap();
+    assert_eq!(
+      bad_pct
+        .normalize_to_cower::<cower::DefaultPolicy>(NormalizeMode::Syntax)
+        .err(),
+      Some(NormalizeError::AuthoritylessDoubleSlash)
+    );
+    let bad_dot = Iri::parse("s:/.//é").unwrap();
+    assert_eq!(
+      bad_dot
+        .normalize_to_cower::<ImmutableStrPolicy>(NormalizeMode::Scheme)
+        .err(),
+      Some(NormalizeError::AuthoritylessDoubleSlash)
+    );
+  }
+}

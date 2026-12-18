@@ -1,0 +1,16 @@
+g/é
+../δ
+../../ε/ζ?k=1
+./η/θ#frag
+/パス/検索?q=東京
+//東京.jp/パス/../ア
+?query=café&n=2
+#раздел-3
+sub/dir/../file-ü.txt
+https://bücher.de/a/./b/../c
+../items/𐌀𐌁𐌂
+a/b/c/../../d/é
+?lang=日本語#top
+//[::1]:8080/α/../ω
+v2/accounts/summary?limit=50
+/api/v1/fills/bot%3A01/recent

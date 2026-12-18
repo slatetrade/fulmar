@@ -129,3 +129,131 @@ fn heap_encode_to_cow_borrows_when_unchanged() {
     Cow::Owned(ref s) if s == "b=%E2%80%AE"
   ));
 }
+
+#[cfg(feature = "cower")]
+mod cower_tests {
+  use super::*;
+
+  struct InlinePolicy<const N: usize>;
+
+  struct InlineString<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+  }
+
+  impl<const N: usize> Default for InlineString<N> {
+    fn default() -> Self {
+      Self {
+        buf: [0u8; N],
+        len: 0,
+      }
+    }
+  }
+
+  impl<const N: usize> core::borrow::Borrow<str> for InlineString<N> {
+    fn borrow(&self) -> &str {
+      self
+        .buf
+        .get(..self.len)
+        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+        .unwrap_or("")
+    }
+  }
+
+  impl<const N: usize> core::fmt::Write for InlineString<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+      let bytes = s.as_bytes();
+      let tail = self.buf.get_mut(self.len..).ok_or(core::fmt::Error)?;
+      let (dst, _) = tail
+        .split_at_mut_checked(bytes.len())
+        .ok_or(core::fmt::Error)?;
+      dst.copy_from_slice(bytes);
+      self.len = self.len.saturating_add(bytes.len());
+      Ok(())
+    }
+  }
+
+  impl<const N: usize> cower::ToOwned<InlinePolicy<N>> for str {
+    type Owned = InlineString<N>;
+    type Storage<'a> = cower::CowRepr<'a, Self, InlinePolicy<N>>;
+  }
+
+  #[test]
+  fn try_encode_to_cower_borrows_past_capacity_and_writes_inline() {
+    let clean = "café-東京-unreserved_123";
+    let borrowed = try_encode_to_cower::<InlinePolicy<4>>(clean, IUNRESERVED)
+      .expect("borrowed path ignores capacity");
+    assert!(borrowed.is_borrowed());
+    assert_eq!(borrowed.as_ref(), clean);
+    assert_eq!(borrowed.as_ref().as_ptr(), clean.as_ptr());
+
+    let empty = try_encode_to_cower::<InlinePolicy<0>>("", IUNRESERVED).expect("empty borrows");
+    assert!(empty.is_borrowed());
+    assert_eq!(empty.as_ref(), "");
+
+    let ipriv_query = try_encode_to_cower::<InlinePolicy<2>>("p=\u{E000}", IQUERY)
+      .expect("iprivate allowed in IQUERY");
+    assert!(ipriv_query.is_borrowed());
+
+    let ipriv_path =
+      try_encode_to_cower::<InlinePolicy<11>>("p=\u{E000}", IPATH).expect("exact 11 bytes fit");
+    assert!(ipriv_path.is_owned());
+    assert_eq!(ipriv_path.as_ref(), "p=%EE%80%80");
+
+    let bidi = try_encode_to_cower::<InlinePolicy<11>>("b=\u{202E}", IQUERY)
+      .expect("bidi encoded to exact 11 bytes");
+    assert!(bidi.is_owned());
+    assert_eq!(bidi.as_ref(), "b=%E2%80%AE");
+
+    assert_eq!(
+      try_encode_to_cower::<InlinePolicy<10>>("b=\u{202E}", IQUERY).err(),
+      Some(core::fmt::Error)
+    );
+    assert_eq!(
+      try_encode_to_cower::<InlinePolicy<4>>("a b", IUNRESERVED).err(),
+      Some(core::fmt::Error)
+    );
+  }
+
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[test]
+  fn heap_encode_to_cower_supports_default_and_immutable_policies() {
+    struct ImmutableStrPolicy;
+
+    struct ImmutableStr(std::boxed::Box<str>);
+
+    impl From<std::string::String> for ImmutableStr {
+      fn from(s: std::string::String) -> Self {
+        Self(s.into_boxed_str())
+      }
+    }
+
+    impl core::borrow::Borrow<str> for ImmutableStr {
+      fn borrow(&self) -> &str {
+        &self.0
+      }
+    }
+
+    impl cower::ToOwned<ImmutableStrPolicy> for str {
+      type Owned = ImmutableStr;
+      type Storage<'a> = cower::CowRepr<'a, Self, ImmutableStrPolicy>;
+    }
+
+    let plain = "café-123";
+    let b: cower::Cow<'_, str> = encode_to_cower(plain, IUNRESERVED);
+    assert!(b.is_borrowed());
+    assert_eq!(b.as_ref().as_ptr(), plain.as_ptr());
+
+    let o: cower::Cow<'_, str> = encode_to_cower("café 100%", IUNRESERVED);
+    assert!(o.is_owned());
+    assert_eq!(o.as_ref(), "café%20100%25");
+
+    let imm_b = encode_to_cower::<ImmutableStrPolicy>(plain, IUNRESERVED);
+    assert!(imm_b.is_borrowed());
+    assert_eq!(imm_b.as_ref().as_ptr(), plain.as_ptr());
+
+    let imm_o = encode_to_cower::<ImmutableStrPolicy>("café 100%", IUNRESERVED);
+    assert!(imm_o.is_owned());
+    assert_eq!(imm_o.as_ref(), "café%20100%25");
+  }
+}

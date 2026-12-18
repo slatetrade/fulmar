@@ -27,6 +27,26 @@ macro_rules! cfg_heap {
   };
 }
 
+/// Items that require both `cower` and a heap allocator.
+macro_rules! cfg_heap_cower {
+  ($($item:item)*) => {
+    $(
+      #[cfg(all(
+        feature = "cower",
+        any(feature = "alloc", feature = "std", feature = "no-atomic")
+      ))]
+      #[cfg_attr(
+        docsrs,
+        doc(cfg(all(
+          feature = "cower",
+          any(feature = "alloc", feature = "std", feature = "no-atomic")
+        )))
+      )]
+      $item
+    )*
+  };
+}
+
 /// Computes the exact RFC 3987 §3.1 URI byte length, returning `None` on `usize` overflow.
 #[inline]
 fn checked_uri_len(src: &str, is_ascii: bool) -> Option<usize> {
@@ -109,52 +129,57 @@ pub struct MappedToUri<'a> {
   is_ascii: bool,
 }
 
-impl core::fmt::Display for MappedToUri<'_> {
-  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    if self.is_ascii {
-      return f.write_str(self.src);
+/// Writes the RFC 3987 §3.1 URI spelling of `src` directly to `out`.
+fn write_uri_fmt<W: core::fmt::Write>(src: &str, is_ascii: bool, out: &mut W) -> core::fmt::Result {
+  if is_ascii {
+    return out.write_str(src);
+  }
+  let bytes = src.as_bytes();
+  let mut i: usize = 0;
+  let mut buf = [0u8; 63];
+  while i < bytes.len() {
+    let start = i;
+    while let Some(&b) = bytes.get(i) {
+      if !b.is_ascii() {
+        break;
+      }
+      i = i.saturating_add(1);
     }
-    let bytes = self.src.as_bytes();
-    let mut i: usize = 0;
-    let mut buf = [0u8; 63];
-    while i < bytes.len() {
-      let start = i;
-      while let Some(&b) = bytes.get(i) {
-        if !b.is_ascii() {
-          break;
-        }
-        i = i.saturating_add(1);
+    if i > start {
+      out.write_str(slice_str(src, start, i))?;
+    }
+    let mut w: usize = 0;
+    while let Some(&b) = bytes.get(i) {
+      if b.is_ascii() {
+        break;
       }
-      if i > start {
-        f.write_str(slice_str(self.src, start, i))?;
+      let esc = escape_bytes(b);
+      if let Some(tail) = buf.get_mut(w..)
+        && let Some((dst, _)) = tail.split_at_mut_checked(3)
+      {
+        dst.copy_from_slice(&esc);
+        w = w.saturating_add(3);
       }
-      let mut w: usize = 0;
-      while let Some(&b) = bytes.get(i) {
-        if b.is_ascii() {
-          break;
-        }
-        let esc = escape_bytes(b);
-        if let Some(tail) = buf.get_mut(w..)
-          && let Some((dst, _)) = tail.split_at_mut_checked(3)
-        {
-          dst.copy_from_slice(&esc);
-          w = w.saturating_add(3);
-        }
-        i = i.saturating_add(1);
-        if w == buf.len() {
-          let s =
-            core::str::from_utf8(buf.get(..w).unwrap_or_default()).map_err(|_| core::fmt::Error)?;
-          f.write_str(s)?;
-          w = 0;
-        }
-      }
-      if w > 0 {
+      i = i.saturating_add(1);
+      if w == buf.len() {
         let s =
           core::str::from_utf8(buf.get(..w).unwrap_or_default()).map_err(|_| core::fmt::Error)?;
-        f.write_str(s)?;
+        out.write_str(s)?;
+        w = 0;
       }
     }
-    Ok(())
+    if w > 0 {
+      let s =
+        core::str::from_utf8(buf.get(..w).unwrap_or_default()).map_err(|_| core::fmt::Error)?;
+      out.write_str(s)?;
+    }
+  }
+  Ok(())
+}
+
+impl core::fmt::Display for MappedToUri<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    write_uri_fmt(self.src, self.is_ascii, f)
   }
 }
 
@@ -358,7 +383,12 @@ fn push_bytes(out: &mut [u8], w: &mut usize, bytes: &[u8]) {
   }
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(
+  feature = "cower",
+  feature = "alloc",
+  feature = "std",
+  feature = "no-atomic"
+))]
 #[inline]
 fn component_unchanged(src: &str, allow_iprivate: bool) -> bool {
   let bytes = src.as_bytes();
@@ -369,7 +399,12 @@ fn component_unchanged(src: &str, allow_iprivate: bool) -> bool {
 }
 
 /// Returns `true` if RFC 3987 §3.2 conversion of `uri` emits bytes identical to `uri.as_str()`.
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(
+  feature = "cower",
+  feature = "alloc",
+  feature = "std",
+  feature = "no-atomic"
+))]
 pub(crate) fn from_uri_is_unchanged(uri: uri_proto::UriRef<'_>) -> bool {
   if !uri.as_str().as_bytes().contains(&b'%') {
     return true;
@@ -400,6 +435,95 @@ pub(crate) fn from_uri_is_unchanged(uri: uri_proto::UriRef<'_>) -> bool {
     return false;
   }
   true
+}
+
+#[cfg(feature = "cower")]
+fn write_normalized_iri_str<W: core::fmt::Write>(
+  src: &str,
+  allow_iprivate: bool,
+  out: &mut W,
+) -> core::fmt::Result {
+  if !src.as_bytes().contains(&b'%') {
+    return out.write_str(src);
+  }
+  let mut iter = NormalizedIriBytes::new(src.as_bytes(), allow_iprivate, false);
+  let mut buf = [0u8; 64];
+  let mut w: usize = 0;
+  while let Some(b0) = iter.next() {
+    let need: usize = if b0 < 0x80 {
+      1
+    } else if b0 < 0xE0 {
+      2
+    } else if b0 < 0xF0 {
+      3
+    } else {
+      4
+    };
+    if w.saturating_add(need) > buf.len() {
+      let s =
+        core::str::from_utf8(buf.get(..w).unwrap_or_default()).map_err(|_| core::fmt::Error)?;
+      out.write_str(s)?;
+      w = 0;
+    }
+    if let Some(slot) = buf.get_mut(w) {
+      *slot = b0;
+      w = w.saturating_add(1);
+    }
+    let mut rem = need.saturating_sub(1);
+    while rem > 0 {
+      let Some(bk) = iter.next() else {
+        return Err(core::fmt::Error);
+      };
+      if let Some(slot) = buf.get_mut(w) {
+        *slot = bk;
+        w = w.saturating_add(1);
+      }
+      rem = rem.saturating_sub(1);
+    }
+  }
+  if w > 0 {
+    let s = core::str::from_utf8(buf.get(..w).unwrap_or_default()).map_err(|_| core::fmt::Error)?;
+    out.write_str(s)?;
+  }
+  Ok(())
+}
+
+#[cfg(feature = "cower")]
+fn write_from_uri_fmt<W: core::fmt::Write>(
+  uri: uri_proto::UriRef<'_>,
+  out: &mut W,
+) -> core::fmt::Result {
+  if let Some(scheme) = uri.scheme() {
+    out.write_str(scheme)?;
+    out.write_str(":")?;
+  }
+  if let Some(auth) = uri.authority() {
+    out.write_str("//")?;
+    if let Some(ui) = auth.userinfo() {
+      write_normalized_iri_str(ui, false, out)?;
+      out.write_str("@")?;
+    }
+    match auth.host() {
+      uri_proto::Host::RegName(h) => write_normalized_iri_str(h, false, out)?,
+      uri_proto::Host::Ipv4(_) | uri_proto::Host::Ipv6(_) | uri_proto::Host::IpvFuture(_) => {
+        out.write_str(auth.host_str())?;
+      }
+    }
+    if let Some(port) = auth.port_str() {
+      out.write_str(":")?;
+      out.write_str(port)?;
+    }
+  }
+  write_normalized_iri_str(uri.path(), false, out)?;
+  if let Some(q) = uri.query() {
+    out.write_str("?")?;
+    write_normalized_iri_str(q, true, out)?;
+  }
+  if let Some(f) = uri.fragment() {
+    out.write_str("#")?;
+    write_normalized_iri_str(f, false, out)?;
+  }
+  Ok(())
 }
 
 impl<'a> IriRef<'a> {
@@ -498,6 +622,68 @@ impl<'a> IriRef<'a> {
         std::borrow::Cow::Borrowed(self.src)
       } else {
         std::borrow::Cow::Owned(self.to_uri_string())
+      }
+    }
+  }
+
+  /// Maps this reference to an RFC 3986 URI-reference inside a policy-backed
+  /// [`cower::Cow`], borrowing without touching `P::Owned` when
+  /// [`Self::is_ascii`] is `true` and writing directly into `P::Owned`
+  /// otherwise.
+  ///
+  /// Works on bare `no_std` without an allocator for any policy whose owned
+  /// string implements [`Default`] and [`core::fmt::Write`].
+  ///
+  /// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not
+  /// `{:?}`-log the returned value if this reference carries secrets.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`core::fmt::Error`] if `P::Owned` cannot accept the mapped URI
+  /// bytes (for example, a fixed-capacity buffer ran out of space).
+  #[cfg(feature = "cower")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "cower")))]
+  pub fn try_to_uri_cower<P>(&self) -> Result<cower::Cow<'a, str, P>, core::fmt::Error>
+  where
+    P: ?Sized,
+    str: cower::ToOwned<P>,
+    <str as cower::ToOwned<P>>::Owned: Default + core::fmt::Write,
+  {
+    if self.is_ascii() {
+      return Ok(cower::Cow::borrowed(self.src));
+    }
+    let mut out = <str as cower::ToOwned<P>>::Owned::default();
+    write_uri_fmt(self.src, false, &mut out)?;
+    Ok(cower::Cow::owned(out))
+  }
+
+  cfg_heap_cower! {
+    /// Maps this reference to an RFC 3986 URI-reference inside an infallible
+    /// heap-backed [`cower::Cow`], borrowing without allocating when
+    /// [`Self::is_ascii`] is `true`.
+    ///
+    /// Supports every heap string policy whose owned type implements
+    /// `From<String>`. For inline-capable policies, prefer
+    /// [`Self::try_to_uri_cower`] to avoid an intermediate `String` on short
+    /// outputs.
+    ///
+    /// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not
+    /// `{:?}`-log the returned value if this reference carries secrets.
+    ///
+    /// # Panics
+    ///
+    /// Panics on allocation failure or capacity overflow.
+    #[must_use]
+    pub fn to_uri_cower<P>(&self) -> cower::Cow<'a, str, P>
+    where
+      P: ?Sized,
+      str: cower::ToOwned<P>,
+      <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
+    {
+      if self.is_ascii() {
+        cower::Cow::borrowed(self.src)
+      } else {
+        cower::Cow::owned(self.to_uri_string().into())
       }
     }
   }
@@ -710,6 +896,69 @@ impl IriRef<'_> {
       }
     }
   }
+
+  /// Converts `uri` to an RFC 3987 IRI-reference inside a policy-backed
+  /// [`cower::Cow`] per §3.2, borrowing without touching `P::Owned` when no
+  /// percent-escape changes and writing directly into `P::Owned` otherwise.
+  ///
+  /// Works on bare `no_std` without an allocator for any policy whose owned
+  /// string implements [`Default`] and [`core::fmt::Write`].
+  ///
+  /// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not
+  /// `{:?}`-log the returned value if `uri` carries secrets.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`core::fmt::Error`] if `P::Owned` cannot accept the converted IRI
+  /// bytes (for example, a fixed-capacity buffer ran out of space).
+  #[cfg(feature = "cower")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "cower")))]
+  pub fn try_from_uri_cower<'u, P>(
+    uri: uri_proto::UriRef<'u>,
+  ) -> Result<cower::Cow<'u, str, P>, core::fmt::Error>
+  where
+    P: ?Sized,
+    str: cower::ToOwned<P>,
+    <str as cower::ToOwned<P>>::Owned: Default + core::fmt::Write,
+  {
+    if from_uri_is_unchanged(uri) {
+      return Ok(cower::Cow::borrowed(uri.as_str()));
+    }
+    let mut out = <str as cower::ToOwned<P>>::Owned::default();
+    write_from_uri_fmt(uri, &mut out)?;
+    Ok(cower::Cow::owned(out))
+  }
+
+  cfg_heap_cower! {
+    /// Converts `uri` to an RFC 3987 IRI-reference inside an infallible
+    /// heap-backed [`cower::Cow`] per §3.2, borrowing without allocating when
+    /// no percent-escape changes.
+    ///
+    /// Supports every heap string policy whose owned type implements
+    /// `From<String>`. For inline-capable policies, prefer
+    /// [`Self::try_from_uri_cower`] to avoid an intermediate `String` on short
+    /// outputs.
+    ///
+    /// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not
+    /// `{:?}`-log the returned value if `uri` carries secrets.
+    ///
+    /// # Panics
+    ///
+    /// Panics on allocation failure or capacity overflow.
+    #[must_use]
+    pub fn from_uri_cower<'u, P>(uri: uri_proto::UriRef<'u>) -> cower::Cow<'u, str, P>
+    where
+      P: ?Sized,
+      str: cower::ToOwned<P>,
+      <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
+    {
+      if from_uri_is_unchanged(uri) {
+        cower::Cow::borrowed(uri.as_str())
+      } else {
+        cower::Cow::owned(Self::from_uri_string(uri).into())
+      }
+    }
+  }
 }
 
 impl<'a> Iri<'a> {
@@ -797,6 +1046,58 @@ impl<'a> Iri<'a> {
       self.inner.to_uri_cow()
     }
   }
+
+  /// Maps this IRI to an RFC 3986 URI inside a policy-backed [`cower::Cow`],
+  /// borrowing without touching `P::Owned` when [`Self::is_ascii`] is `true`
+  /// and writing directly into `P::Owned` otherwise.
+  ///
+  /// Works on bare `no_std` without an allocator for any policy whose owned
+  /// string implements [`Default`] and [`core::fmt::Write`].
+  ///
+  /// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not
+  /// `{:?}`-log the returned value if this IRI carries secrets.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`core::fmt::Error`] if `P::Owned` cannot accept the mapped URI
+  /// bytes (for example, a fixed-capacity buffer ran out of space).
+  #[cfg(feature = "cower")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "cower")))]
+  pub fn try_to_uri_cower<P>(&self) -> Result<cower::Cow<'a, str, P>, core::fmt::Error>
+  where
+    P: ?Sized,
+    str: cower::ToOwned<P>,
+    <str as cower::ToOwned<P>>::Owned: Default + core::fmt::Write,
+  {
+    self.inner.try_to_uri_cower()
+  }
+
+  cfg_heap_cower! {
+    /// Maps this IRI to an RFC 3986 URI inside an infallible heap-backed
+    /// [`cower::Cow`], borrowing without allocating when [`Self::is_ascii`] is
+    /// `true`.
+    ///
+    /// Supports every heap string policy whose owned type implements
+    /// `From<String>`. For inline-capable policies, prefer
+    /// [`Self::try_to_uri_cower`] to avoid an intermediate `String` on short
+    /// outputs.
+    ///
+    /// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not
+    /// `{:?}`-log the returned value if this IRI carries secrets.
+    ///
+    /// # Panics
+    ///
+    /// Panics on allocation failure or capacity overflow.
+    #[must_use]
+    pub fn to_uri_cower<P>(&self) -> cower::Cow<'a, str, P>
+    where
+      P: ?Sized,
+      str: cower::ToOwned<P>,
+      <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
+    {
+      self.inner.to_uri_cower()
+    }
+  }
 }
 
 impl Iri<'_> {
@@ -847,6 +1148,62 @@ impl Iri<'_> {
     pub fn from_uri_cow<'u>(uri: uri_proto::Uri<'u>) -> std::borrow::Cow<'u, str> {
       let ur: uri_proto::UriRef<'u> = uri.into();
       IriRef::from_uri_cow(ur)
+    }
+  }
+
+  /// Converts `uri` to an RFC 3987 IRI inside a policy-backed [`cower::Cow`]
+  /// per §3.2, borrowing without touching `P::Owned` when no percent-escape
+  /// changes and writing directly into `P::Owned` otherwise.
+  ///
+  /// Works on bare `no_std` without an allocator for any policy whose owned
+  /// string implements [`Default`] and [`core::fmt::Write`].
+  ///
+  /// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not
+  /// `{:?}`-log the returned value if `uri` carries secrets.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`core::fmt::Error`] if `P::Owned` cannot accept the converted IRI
+  /// bytes (for example, a fixed-capacity buffer ran out of space).
+  #[cfg(feature = "cower")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "cower")))]
+  pub fn try_from_uri_cower<'u, P>(
+    uri: uri_proto::Uri<'u>,
+  ) -> Result<cower::Cow<'u, str, P>, core::fmt::Error>
+  where
+    P: ?Sized,
+    str: cower::ToOwned<P>,
+    <str as cower::ToOwned<P>>::Owned: Default + core::fmt::Write,
+  {
+    let ur: uri_proto::UriRef<'u> = uri.into();
+    IriRef::try_from_uri_cower(ur)
+  }
+
+  cfg_heap_cower! {
+    /// Converts `uri` to an RFC 3987 IRI inside an infallible heap-backed
+    /// [`cower::Cow`] per §3.2, borrowing without allocating when no
+    /// percent-escape changes.
+    ///
+    /// Supports every heap string policy whose owned type implements
+    /// `From<String>`. For inline-capable policies, prefer
+    /// [`Self::try_from_uri_cower`] to avoid an intermediate `String` on short
+    /// outputs.
+    ///
+    /// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not
+    /// `{:?}`-log the returned value if `uri` carries secrets.
+    ///
+    /// # Panics
+    ///
+    /// Panics on allocation failure or capacity overflow.
+    #[must_use]
+    pub fn from_uri_cower<'u, P>(uri: uri_proto::Uri<'u>) -> cower::Cow<'u, str, P>
+    where
+      P: ?Sized,
+      str: cower::ToOwned<P>,
+      <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
+    {
+      let ur: uri_proto::UriRef<'u> = uri.into();
+      IriRef::from_uri_cower(ur)
     }
   }
 }
