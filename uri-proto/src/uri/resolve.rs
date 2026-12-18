@@ -330,7 +330,7 @@ fn checked_max_len(base: &Uri<'_>, reference: UriRef<'_>) -> Option<usize> {
     .checked_add(checked_opt_part(reference.fragment())?)
 }
 
-fn merge_prefix<'a>(base_has_auth: bool, base_path: &'a [u8]) -> &'a [u8] {
+fn merge_prefix(base_has_auth: bool, base_path: &[u8]) -> &[u8] {
   if base_has_auth && base_path.is_empty() {
     return b"/";
   }
@@ -344,7 +344,7 @@ fn merge_prefix<'a>(base_has_auth: bool, base_path: &'a [u8]) -> &'a [u8] {
   b""
 }
 
-impl<'a> Uri<'a> {
+impl Uri<'_> {
   /// Worst-case byte length needed by [`Uri::resolve_into`] for `reference`.
   ///
   /// Runs in O(1) without scanning path bytes, and saturates at `usize::MAX`.
