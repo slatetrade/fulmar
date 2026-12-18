@@ -501,8 +501,14 @@ fn generic_uri_error_vectors() {
     ("http://[v1.%41]/", UriErrorKind::IpLiteral, 7),
     ("http://[::%41]/", UriErrorKind::IpLiteral, 7),
     ("http://[::1]:%38%30/", UriErrorKind::Port, 13),
+    ("http://[::1]:%zz/", UriErrorKind::Port, 13),
     ("http://u@h:%38%30/", UriErrorKind::Port, 11),
+    ("http://u@h:%zz/", UriErrorKind::Port, 11),
     ("http://h:%38%30/", UriErrorKind::Port, 9),
+    ("http://h:%zz/", UriErrorKind::Port, 9),
+    ("http://h:%4/", UriErrorKind::Port, 9),
+    ("http://h:%38%zz/", UriErrorKind::Port, 9),
+    ("http://u:%zz@h/", UriErrorKind::Percent, 9),
     // Percent, scheme, authority, path, query, fragment errors
     ("http://h/%", UriErrorKind::Percent, 9),
     ("http://h/a%4", UriErrorKind::Percent, 10),
@@ -615,6 +621,25 @@ fn relative_reference_and_authority_vectors() {
   assert_eq!((e1.kind(), e1.at()), (UriErrorKind::Host, 1));
   let e2 = Authority::parse("a b@c").unwrap_err();
   assert_eq!((e2.kind(), e2.at()), (UriErrorKind::Userinfo, 1));
+  for (input, kind, at) in [
+    ("u@h:%zz", UriErrorKind::Port, 4),
+    ("h:%zz", UriErrorKind::Port, 2),
+    ("[::1]:%zz", UriErrorKind::Port, 6),
+    ("u@h:%41", UriErrorKind::Port, 4),
+  ] {
+    let err = Authority::parse(input).unwrap_err();
+    assert_eq!((err.kind(), err.at()), (kind, at), "{input:?}");
+  }
+  for (input, kind, at) in [
+    ("//h:%zz/", UriErrorKind::Port, 4),
+    ("//u@h:%zz/", UriErrorKind::Port, 6),
+    ("//[::1]:%zz/", UriErrorKind::Port, 8),
+  ] {
+    let err = UriRef::parse(input).unwrap_err();
+    assert_eq!((err.kind(), err.at()), (kind, at), "{input:?}");
+  }
+  let u_pct = Uri::parse("http://u:%41@h/").unwrap();
+  assert_eq!(u_pct.authority().unwrap().userinfo(), Some("u:%41"));
 }
 
 #[test]
@@ -714,6 +739,13 @@ fn validate_vectors_match_section_6_2_and_f2_item_5() {
     ("[v1.%41]", UriErrorKind::IpLiteral, 0),
     ("[::1]:%38%30", UriErrorKind::Port, 6),
     ("h:%38%30", UriErrorKind::Port, 2),
+    ("h:%zz", UriErrorKind::Port, 2),
+    ("h:%4", UriErrorKind::Port, 2),
+    ("h:%", UriErrorKind::Port, 2),
+    ("h:%38%zz", UriErrorKind::Port, 2),
+    ("h:%41@host", UriErrorKind::Port, 2),
+    (":8a", UriErrorKind::Host, 0),
+    (":%zz", UriErrorKind::Host, 0),
     ("b d@h", UriErrorKind::Host, 1),
   ] {
     let err = validate::host_port(input).unwrap_err();
@@ -1524,6 +1556,8 @@ fn base_endpoint_and_join_vectors_match_section_6_4() {
     ("..;/admin", JoinErrorKind::DotSegment, 0),
     ("..%5Cadmin", JoinErrorKind::DotSegment, 0),
     ("%2e%2e%2fadmin", JoinErrorKind::DotSegment, 0),
+    ("a?%zz", JoinErrorKind::Syntax(UriErrorKind::Percent), 2),
+    ("a%2F..", JoinErrorKind::DotSegment, 0),
   ];
   let base = BaseEndpoint::parse("https://api.venue.com/v1").unwrap();
   for (path, kind, at) in join_errors {
