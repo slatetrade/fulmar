@@ -20,7 +20,7 @@
 //! | W6 | `ws_recv_*`, `ws_send_*` | WebSocket frames read (unmasked) or written (masked) |
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
 //! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup` | QPACK field sections |
-//! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved` | RFC 3986 endpoint parsing and percent-encoding |
+//! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved` | uri-proto endpoint parsing and percent-encoding |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
 //! submodule's header says what its rows hold fixed and what their `n` counts.
