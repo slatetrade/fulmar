@@ -360,10 +360,7 @@ where
     write_encoded(input.get(first..).unwrap_or_default(), set, &mut out)?;
     Ok(cower::Cow::owned(out))
   } else {
-    let s = match core::str::from_utf8(input) {
-      Ok(s) => s,
-      Err(_) => "",
-    };
+    let s = core::str::from_utf8(input).unwrap_or_default();
     Ok(cower::Cow::borrowed(s))
   }
 }
