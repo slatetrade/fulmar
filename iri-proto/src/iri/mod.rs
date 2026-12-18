@@ -706,10 +706,10 @@ impl PartialEq<IriHost<'_>> for IriHost<'_> {
   #[inline]
   fn eq(&self, other: &IriHost<'_>) -> bool {
     match (*self, *other) {
-      (Self::Ipv4(a), Self::Ipv4(b))
-      | (Self::Ipv6(a), Self::Ipv6(b))
-      | (Self::IpvFuture(a), Self::IpvFuture(b))
-      | (Self::RegName(a), Self::RegName(b)) => a == b,
+      (IriHost::Ipv4(a), IriHost::Ipv4(b))
+      | (IriHost::Ipv6(a), IriHost::Ipv6(b))
+      | (IriHost::IpvFuture(a), IriHost::IpvFuture(b))
+      | (IriHost::RegName(a), IriHost::RegName(b)) => a == b,
       _ => false,
     }
   }
