@@ -555,7 +555,7 @@ impl<'e> Iterator for Fields<'e> {
     if rest.is_empty() {
       return None;
     }
-    let Some(at) = rest.windows(CRLF.len()).position(|pair| pair == CRLF) else {
+    let Some(at) = find_crlf(rest) else {
       // Every line of a framed head ends on its CRLF, so this is the remainder
       // of a head that has none. Handed out whole, to keep this total.
       self.rest = &[];
@@ -1093,23 +1093,37 @@ impl Events<'_> {
     Flow::Yield(Step::Fail(error))
   }
 
-  /// Moves just past the next CR, which may begin `CRLF --boundary`, and
-  /// answers `true`, or moves to the end of the input and answers `false`.
+  /// Moves just past the next CR that may still begin `CRLF --boundary` (at
+  /// the end of `input`, followed by LF at the end of `input`, or followed by
+  /// `LF '-'`), and answers `true`, or moves to the end of `input` and answers
+  /// `false`.
   fn skip_to_cr(&mut self) -> bool {
-    let found = self
-      .input
-      .get(self.pos..)
-      .and_then(|rest| rest.iter().position(|byte| *byte == b'\r'));
-    match found {
-      Some(at) => {
-        self.pos = self.pos.saturating_add(at).saturating_add(1);
-        true
-      }
-      None => {
+    let mut pos = self.pos;
+    while let Some(rest) = self.input.get(pos..) {
+      let Some(at) = find_byte(b'\r', rest) else {
         self.pos = self.input.len();
-        false
+        return false;
+      };
+      let after_cr = pos.saturating_add(at).saturating_add(1);
+      match self.input.get(after_cr) {
+        None => {
+          self.pos = after_cr;
+          return true;
+        }
+        Some(b'\n') => match self.input.get(after_cr.saturating_add(1)) {
+          None | Some(b'-') => {
+            self.pos = after_cr;
+            return true;
+          }
+          Some(b'\r') => pos = after_cr.saturating_add(1),
+          Some(_) => pos = after_cr.saturating_add(2),
+        },
+        Some(b'\r') => pos = after_cr,
+        Some(_) => pos = after_cr.saturating_add(1),
       }
     }
+    self.pos = self.input.len();
+    false
   }
 
   /// Under the discontiguous feed, gives the bytes from `to` to where this
@@ -1702,6 +1716,55 @@ enum HeadStep {
   Done,
   /// The head is refused.
   Fail(MultipartError),
+}
+
+/// Returns the byte offset of the first occurrence of `needle` in `haystack`,
+/// scanning 8 bytes at a time via 64-bit SWAR with a scalar tail.
+#[inline]
+fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+  const LO: u64 = 0x0101_0101_0101_0101;
+  const HI: u64 = 0x8080_8080_8080_8080;
+
+  let splat = u64::from_le_bytes([needle; 8]);
+  let (chunks, tail) = haystack.as_chunks::<8>();
+  let mut offset = 0usize;
+  for chunk in chunks {
+    // Little-endian lane order places byte 0 in the LSBs so cross-lane borrows
+    // from `wrapping_sub(LO)` only propagate toward higher indices; the lowest
+    // set bit in `zero_mask` is therefore always the exact first match.
+    let x = u64::from_le_bytes(*chunk) ^ splat;
+    let zero_mask = x.wrapping_sub(LO) & !x & HI;
+    if zero_mask != 0 {
+      let lane = usize::try_from(zero_mask.trailing_zeros() >> 3).unwrap_or(0);
+      return Some(offset.saturating_add(lane));
+    }
+    offset = offset.saturating_add(8);
+  }
+  for (i, &b) in tail.iter().enumerate() {
+    if b == needle {
+      return Some(offset.saturating_add(i));
+    }
+  }
+  None
+}
+
+/// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
+/// the CR search with [`find_byte`].
+#[inline]
+fn find_crlf(haystack: &[u8]) -> Option<usize> {
+  let mut pos = 0usize;
+  while let Some(rest) = haystack.get(pos..) {
+    let at = find_byte(b'\r', rest)?;
+    let cr = pos.saturating_add(at);
+    let after = cr.saturating_add(1);
+    match haystack.get(after) {
+      Some(b'\n') => return Some(cr),
+      Some(b'\r') => pos = after,
+      Some(_) => pos = after.saturating_add(1),
+      None => return None,
+    }
+  }
+  None
 }
 
 #[cfg(test)]

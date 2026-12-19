@@ -3663,6 +3663,98 @@ CONTENT-MARKER\r\n\
 /// The scratch rows that keep their scratch on the heap: gated to the tiers
 /// that have one, since the bare `no_std` tier has neither an allocator nor the
 /// `alloc as std` alias.
+#[test]
+fn swar_find_byte_and_find_crlf_edge_cases() {
+  // Lengths 0..=17 across tricky neighbor bytes (`0x0C` = `'\r' ^ 1`,
+  // `0x8D` = `'\r' ^ 0x80`, `0x00`, `0xFF`) with `\r` at every index including
+  // 8-byte chunk boundaries 7, 8, 15, 16.
+  for fill in [0x00u8, 0x0C, 0x0E, 0x8D, 0xFF] {
+    for len in 0..=17usize {
+      let mut buf = [fill; 17];
+      assert_eq!(
+        find_byte(b'\r', &buf[..len]),
+        None,
+        "fill={fill:#04x} len={len}"
+      );
+      for pos in 0..len {
+        buf[pos] = b'\r';
+        assert_eq!(
+          find_byte(b'\r', &buf[..len]),
+          Some(pos),
+          "fill={fill:#04x} len={len} pos={pos}"
+        );
+        // A second CR after `pos` must still report the first.
+        if pos + 1 < len {
+          buf[pos + 1] = b'\r';
+          assert_eq!(find_byte(b'\r', &buf[..len]), Some(pos));
+          buf[pos + 1] = fill;
+        }
+        buf[pos] = fill;
+      }
+    }
+  }
+
+  // `find_crlf` across lengths 0..=17, including CRLF straddling chunk
+  // boundaries `(7, 8)` and `(15, 16)`, and preceded by bare CRs.
+  for len in 0..=17usize {
+    let mut buf = [b'a'; 17];
+    assert_eq!(find_crlf(&buf[..len]), None);
+    if len > 0 {
+      buf[len - 1] = b'\r';
+      assert_eq!(find_crlf(&buf[..len]), None);
+      buf[len - 1] = b'a';
+    }
+    for pos in 0..len.saturating_sub(1) {
+      buf[pos] = b'\r';
+      buf[pos + 1] = b'\n';
+      assert_eq!(find_crlf(&buf[..len]), Some(pos), "len={len} pos={pos}");
+      // A bare CR immediately before CRLF (`\r\r\n`) must find the second CR.
+      if pos > 0 {
+        buf[pos - 1] = b'\r';
+        assert_eq!(
+          find_crlf(&buf[..len]),
+          Some(pos),
+          "cr-crlf len={len} pos={pos}"
+        );
+        buf[pos - 1] = b'a';
+      }
+      buf[pos] = b'a';
+      buf[pos + 1] = b'a';
+    }
+  }
+
+  // `skip_to_cr` false-positive CR / CRLF sequences inside content, including
+  // chunk-boundary alignments and split feeds.
+  let body = b"--B\r\nH1: v1\r\nH2: 12345678\r\n\r\n\
+    0123456\r89abcdef\r\r\n01234567\r\nx89abcdef\r\n-x\r\n-\r\n--B--\r\n";
+  let expected_content = b"0123456\r89abcdef\r\r\n01234567\r\nx89abcdef\r\n-x\r\n-";
+  let reference = fold_whole(b"B", 64, body);
+  assert_eq!(reference.error, None);
+  assert!(reference.end);
+  assert_eq!(reference.count, 1);
+  assert_eq!(reference.content(0), expected_content);
+
+  let head = PartHead {
+    bytes: reference.head(0),
+  };
+  let mut fields = head.fields();
+  assert_eq!(fields.next(), Some(b"H1: v1".as_slice()));
+  assert_eq!(fields.next(), Some(b"H2: 12345678".as_slice()));
+  assert_eq!(fields.next(), None);
+
+  let mut scratch = [0u8; 64];
+  let mut held = Buf::<4096>::new();
+  let mut fold = Fold::new();
+  for cut in 1..body.len() {
+    let mut c = Framer::new(b"B", 64).unwrap();
+    fold_contiguous(&mut c, body, &[cut], &mut held, &mut fold);
+    fold.assert_same(&reference, format_args!("contiguous cut={cut}"));
+    let mut d = Framer::with_scratch(b"B", &mut scratch[..], 64).unwrap();
+    fold_discontiguous(&mut d, body, &[cut], &mut fold);
+    fold.assert_same(&reference, format_args!("discontiguous cut={cut}"));
+  }
+}
+
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 mod heap {
   use super::*;
