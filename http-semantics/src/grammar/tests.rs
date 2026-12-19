@@ -3872,3 +3872,63 @@ fn every_reading_is_carried_over_a_generated_corpus() {
   assert_eq!(walked_shaped, 1_831);
   assert_eq!(deferred, 775);
 }
+
+#[test]
+fn is_token_byte_lut_matches_rfc9110_for_all_256_bytes() {
+  const BANG_OK: bool = is_token_byte(b'!');
+  const SPACE_OK: bool = is_token_byte(b' ');
+  assert!(BANG_OK);
+  assert!(!SPACE_OK);
+
+  for b in 0u8..=u8::MAX {
+    let expected = matches!(
+      b,
+      b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+      | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z'
+    );
+    assert_eq!(is_token_byte(b), expected, "byte {b:#04x}");
+  }
+}
+
+#[test]
+fn validate_field_value_swar_lengths_and_boundaries() {
+  // Valid buffers of lengths 0..=17 filled with printable ASCII, SP, HTAB, and
+  // obs-text boundary bytes (0x80, 0xFE, 0xFF).
+  for fill in [b'a', b' ', b'\t', 0x7E, 0x80, 0xFE, 0xFF] {
+    for len in 0..=17usize {
+      let buf = [fill; 17];
+      assert_eq!(
+        validate_field_value(&buf[..len]),
+        Ok(()),
+        "fill={fill:#04x} len={len}"
+      );
+    }
+  }
+
+  // Every disallowed byte (CTLs except HTAB, plus DEL) at every position in
+  // lengths 1..=17, surrounded by valid ASCII and obs-text bytes.
+  for fill in [b'x', 0x80, 0xFF, b'\t'] {
+    for len in 1..=17usize {
+      for pos in 0..len {
+        for bad in (0x00u8..=0x1F).filter(|&b| b != b'\t').chain([0x7F]) {
+          let mut buf = [fill; 17];
+          buf[pos] = bad;
+          assert_eq!(
+            validate_field_value(&buf[..len]),
+            Err(pos),
+            "fill={fill:#04x} len={len} pos={pos} bad={bad:#04x}"
+          );
+        }
+      }
+    }
+  }
+
+  // HTAB in the same 8-byte chunk ahead of an offending byte must report the
+  // offending byte's exact offset, not the tab's.
+  let mut mixed = *b"ab\tcd\x7Fefgh\tij\x00klm";
+  assert_eq!(validate_field_value(&mixed), Err(5));
+  mixed[5] = b'~';
+  assert_eq!(validate_field_value(&mixed), Err(13));
+  mixed[13] = 0x80;
+  assert_eq!(validate_field_value(&mixed), Ok(()));
+}
