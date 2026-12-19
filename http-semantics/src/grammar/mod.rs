@@ -1961,6 +1961,9 @@ impl core::fmt::Debug for ParamIter<'_> {
   }
 }
 
+/// One derived parameter pair `(name, value)` or its grammar fault.
+type ParamItem<'a> = Result<(&'a [u8], ParamValue<'a>), ListError>;
+
 /// What ONE repetition of the parameter loop derives starting at `at` (the
 /// `OWS` RFC 9110 §5.6.6 puts behind `;`), and where that repetition ends, in
 /// one pass.
@@ -1989,7 +1992,7 @@ fn repetition<'a>(
   tail: QuotedTail,
   syntax: ParamSyntax,
   valueless: ValuelessParameter,
-) -> (Delim, Option<Result<(&'a [u8], ParamValue<'a>), ListError>>) {
+) -> (Delim, Option<ParamItem<'a>>) {
   let start = skip_ows(value, at);
   if matches!(value.get(start), None | Some(&b';' | &b',')) {
     return (Delim::At(start), empty_slot(syntax).map(Err));
@@ -2025,7 +2028,7 @@ const fn empty_slot(syntax: ParamSyntax) -> Option<ListError> {
 }
 
 impl<'a> Iterator for ParamIter<'a> {
-  type Item = Result<(&'a [u8], ParamValue<'a>), ListError>;
+  type Item = ParamItem<'a>;
 
   fn next(&mut self) -> Option<Self::Item> {
     loop {
@@ -2876,7 +2879,7 @@ fn parse_param<'a>(
   tail: QuotedTail,
   syntax: ParamSyntax,
   valueless: ValuelessParameter,
-) -> (Delim, Result<(&'a [u8], ParamValue<'a>), ListError>) {
+) -> (Delim, ParamItem<'a>) {
   let Some(name_end) = token_end(value, start) else {
     return (
       Delim::At(raw_run_end(value, start)),

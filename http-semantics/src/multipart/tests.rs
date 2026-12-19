@@ -3660,9 +3660,6 @@ CONTENT-MARKER\r\n\
   }
 }
 
-/// The scratch rows that keep their scratch on the heap: gated to the tiers
-/// that have one, since the bare `no_std` tier has neither an allocator nor the
-/// `alloc as std` alias.
 #[test]
 fn swar_find_byte_and_find_crlf_edge_cases() {
   // Lengths 0..=17 across tricky neighbor bytes (`0x0C` = `'\r' ^ 1`,
@@ -3755,6 +3752,9 @@ fn swar_find_byte_and_find_crlf_edge_cases() {
   }
 }
 
+/// The scratch rows that keep their scratch on the heap: gated to the tiers
+/// that have one, since the bare `no_std` tier has neither an allocator nor the
+/// `alloc as std` alias.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 mod heap {
   use super::*;
