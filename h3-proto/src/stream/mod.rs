@@ -250,6 +250,7 @@ pub struct Items<'a, 'buf, B = DefaultReqBuf<'buf>> {
   input: &'a [u8],
   pos: usize,
   scratch: &'a mut [u8],
+  hdr_cache: qpack::SectionCache,
 }
 
 /// One advance of the FSM, described WITHOUT borrowing `self` — offsets into the
@@ -353,6 +354,7 @@ impl<'buf, B> Stream<'buf, B> {
       input: bytes,
       pos: 0,
       scratch,
+      hdr_cache: qpack::SectionCache::empty(),
     }
   }
 
@@ -510,24 +512,70 @@ impl<B> Items<'_, '_, B>
 where
   B: AsRef<[u8]>,
 {
-  /// Decodes the completed, already-validated HEADERS field section sitting in the
+  /// Yields a [`HeaderSet`] over the completed HEADERS field section sitting in the
   /// FSM-owned `hdr_acc[..acc_end]` (the section [`advance`](Self::advance) reported as
-  /// [`Advanced::Headers`]). This is the FRESH yield decode: [`advance`](Self::advance)
-  /// has already run the throwaway validation pass that propagates any QPACK error up
-  /// front, so this second decode over the same owned bytes is what the caller drains,
-  /// using the caller's `scratch` purely as Huffman-output space. The `hdr_acc` (immutable) and
-  /// `scratch` borrows are disjoint, so the yielded [`HeaderSet`] may tie to both.
+  /// [`Advanced::Headers`]).
+  ///
+  /// When [`advance`](Self::advance) or [`try_cache_buffered_headers`](Self::try_cache_buffered_headers)
+  /// already populated `hdr_cache` for `acc_end`, returns a cached iterator backed by
+  /// `hdr_acc` and the append-only Huffman regions in `scratch` without re-running QPACK
+  /// parsing or Huffman decoding. Otherwise falls back transparently to a fresh streaming
+  /// decode over `hdr_acc[..acc_end]`.
   pub(crate) fn decode_buffered_headers(
     &mut self,
     acc_end: usize,
   ) -> Result<HeaderSet<'_>, H3Error> {
+    let Self {
+      fsm,
+      scratch,
+      hdr_cache,
+      ..
+    } = self;
+    let scratch: &mut [u8] = scratch;
+    let fs = fsm
+      .hdr_acc
+      .as_ref()
+      .get(..acc_end)
+      .ok_or(H3Error::FrameError)?;
+    if hdr_cache.has_lines_for(acc_end) {
+      let lines = hdr_cache.lines_for(acc_end).unwrap_or(&[]);
+      Ok(qpack::field_lines_from_cache(fs, scratch, lines))
+    } else {
+      if !hdr_cache.is_prepared(acc_end) {
+        hdr_cache.clear();
+      }
+      qpack::decode_field_section_into(fs, scratch).map_err(|e| e.to_h3())
+    }
+  }
+
+  /// Decodes and caches the completed HEADERS section `hdr_acc[..acc_end]` once when
+  /// [`advance`](Self::advance) deferred validation (non-first sections such as
+  /// post-interim responses or trailers). A no-op when `acc_end` was already prepared.
+  ///
+  /// Wire QPACK errors are surfaced immediately (`QPACK_DECOMPRESSION_FAILED`, which
+  /// supersedes every HTTP semantic or local error per RFC 9204 §3.1). Local decoder
+  /// limits (`Buffer` / `InvalidString`) leave the cache empty and return `Ok(())` so
+  /// the caller's streaming validation preserves exact error precedence between
+  /// `H3_MESSAGE_ERROR` and `H3_EXCESSIVE_LOAD`.
+  pub(crate) fn try_cache_buffered_headers(&mut self, acc_end: usize) -> Result<(), H3Error> {
+    if self.hdr_cache.is_prepared(acc_end) {
+      return Ok(());
+    }
     let fs = self
       .fsm
       .hdr_acc
       .as_ref()
       .get(..acc_end)
       .ok_or(H3Error::FrameError)?;
-    qpack::decode_field_section_into(fs, self.scratch).map_err(|e| e.to_h3())
+    match qpack::decode_and_cache(fs, self.scratch, &mut self.hdr_cache) {
+      Ok(()) | Err(qpack::DecodeSectionError::LocalLimit) => Ok(()),
+      Err(qpack::DecodeSectionError::Protocol(e)) => Err(e.to_h3()),
+    }
+  }
+
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  pub(crate) const fn headers_cached_for(&self, acc_end: usize) -> bool {
+    self.hdr_cache.has_lines_for(acc_end)
   }
 }
 
@@ -558,6 +606,7 @@ where
       input,
       pos,
       scratch,
+      hdr_cache,
     } = self;
     let Stream {
       phase,
@@ -606,6 +655,7 @@ where
                   // body. The connection re-tags each completed leading section by
                   // `:status`, so the FSM keeps reporting `Initial` here.
                   (Phase::Headers, FrameKind::Headers) => {
+                    hdr_cache.clear();
                     *cur = Cur::Headers {
                       remaining: hdr.length(),
                       acc: 0,
@@ -647,6 +697,7 @@ where
                   // A HEADERS section after the body has begun: trailers (at most one;
                   // the Body→Trailers transition on completion guards a second one).
                   | (Phase::Body, FrameKind::Headers) => {
+                    hdr_cache.clear();
                     *cur = Cur::Headers {
                       remaining: hdr.length(),
                       acc: 0,
@@ -697,6 +748,7 @@ where
           acc,
           trailers,
         } => {
+          hdr_cache.clear();
           let avail = input.len().saturating_sub(*pos);
           let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(avail);
           let end = pos
@@ -720,43 +772,37 @@ where
           let taken = u64::try_from(take).unwrap_or(u64::MAX);
           let remaining = remaining.saturating_sub(taken);
           if remaining == 0 {
-            // Eager-validate the FIRST field section up front: the yielded `HeaderSet`
-            // is a lazy lending iterator, so a QPACK error in a LATER field line (e.g. a
-            // dynamic/post-base reference after a valid `:status`) would otherwise
-            // surface only if the driver fully drains it — a driver that reads one field
-            // and stops could act on a malformed section. So decode + drain a throwaway
-            // pass here, propagating any error UNCONDITIONALLY. The caller re-decodes a
-            // fresh pass over the same owned `hdr_acc` via `decode_buffered_headers`.
+            // Eager-validate and cache the FIRST field section in one pass: the yielded
+            // `HeaderSet` is a lazy lending iterator, so a QPACK error in a LATER field
+            // line (e.g. a dynamic/post-base reference after a valid `:status`) would
+            // otherwise surface only if the driver fully drains it — a driver that reads
+            // one field and stops could act on a malformed section. `decode_and_cache`
+            // validates every field line up front and records the decoded descriptors into
+            // `hdr_cache` (with Huffman bytes appended into `scratch`), so subsequent
+            // `decode_buffered_headers` calls serve from the cache without re-running
+            // QPACK parsing or Huffman decoding (falling back seamlessly to streaming if
+            // the section exceeds cache capacity or cumulative `scratch` space).
             //
             // A NON-first section (a repeated leading / interim or a trailing HEADERS,
             // i.e. `headers_seen` already set) is NOT eager-validated here: it is
             // reported by placement first, so the caller can apply its own placement
             // policy (the CONNECT tunnel rejects any second HEADERS as
             // `FrameUnexpected`) BEFORE a body decode — matching the legacy
-            // reject-on-frame-kind ordering. Such a caller decodes/validates the section
-            // itself (via `decode_buffered_headers` / the validator) only if it accepts
-            // the placement.
+            // reject-on-frame-kind ordering. Such a caller prepares/validates the section
+            // itself (via `try_cache_buffered_headers` / `decode_buffered_headers`) only
+            // if it accepts the placement.
             if !*headers_seen {
               let fs = hdr_acc
                 .get(..acc_end)
                 .ok_or(AdvanceError::HeaderBufferFull)?;
-              let mut probe = qpack::decode_field_section_into(fs, scratch)
-                .map_err(|e| AdvanceError::Protocol(e.to_h3()))?;
-              let mut local_err = false;
-              loop {
-                match probe.next() {
-                  Ok(Some(_)) => {}
-                  Ok(None) => break,
-                  Err(
-                    crate::qpack::QpackError::Buffer(_) | crate::qpack::QpackError::InvalidString,
-                  ) => {
-                    local_err = true;
-                  }
-                  Err(other) => return Err(AdvanceError::Protocol(other.to_h3())),
+              match qpack::decode_and_cache(fs, scratch, hdr_cache) {
+                Ok(()) => {}
+                Err(qpack::DecodeSectionError::LocalLimit) => {
+                  return Err(AdvanceError::LocalQpackLimit);
                 }
-              }
-              if local_err {
-                return Err(AdvanceError::LocalQpackLimit);
+                Err(qpack::DecodeSectionError::Protocol(e)) => {
+                  return Err(AdvanceError::Protocol(e.to_h3()));
+                }
               }
             }
             // Validation passed (or was deferred): only now commit the phase transition
