@@ -858,6 +858,111 @@ pub(crate) mod tests {
     assert_eq!(conn.poll_timeout(), Some(TestInstant(12_000_000)));
   }
 
+  /// Exclusion (#14): `handle` and `observe` re-arm the keepalive timer only
+  /// on NON-EMPTY input; feeding an empty slice must leave `next_keepalive`
+  /// unchanged so idle polls cannot postpone keepalive indefinitely.
+  #[test]
+  fn empty_input_does_not_rearm_keepalive() {
+    use core::time::Duration;
+    let config = ConnectionConfig::new().with_keepalive(Some(Duration::from_secs(5)));
+    let mut conn: Connection<TestInstant, Server> =
+      Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    assert_eq!(conn.poll_timeout(), Some(TestInstant(5_000_000)));
+
+    let mut empty = [];
+    {
+      let mut ev = conn.handle(TestInstant(3_000_000), &mut empty).unwrap();
+      assert!(ev.next().is_none());
+    }
+    assert_eq!(
+      conn.poll_timeout(),
+      Some(TestInstant(5_000_000)),
+      "empty handle must not re-arm keepalive"
+    );
+
+    {
+      let mut ev = conn.observe(TestInstant(4_000_000), &mut empty).unwrap();
+      assert!(ev.next().is_none());
+    }
+    assert_eq!(
+      conn.poll_timeout(),
+      Some(TestInstant(5_000_000)),
+      "empty observe must not re-arm keepalive"
+    );
+
+    // At the original 5 s deadline, keepalive still fires on time.
+    assert!(
+      conn
+        .handle_timeout(TestInstant(5_000_000))
+        .unwrap()
+        .is_none()
+    );
+    let mut out = [0u8; 16];
+    let n = conn
+      .poll_transmit(TestInstant(5_000_000), &mut out)
+      .unwrap()
+      .expect("keepalive ping fires at the original deadline");
+    assert_eq!(&out[..n], &[0x89, 0x00]);
+  }
+
+  /// Exclusion (#14): `handle_timeout` arms keepalive pings only in
+  /// `Lifecycle::Open` — firing past the keepalive deadline in `CloseSent`
+  /// or `Terminal` must neither queue a ping nor return `Closed` early.
+  #[test]
+  fn handle_timeout_does_not_queue_keepalive_in_close_sent_or_terminal() {
+    use core::time::Duration;
+    let config = ConnectionConfig::new()
+      .with_keepalive(Some(Duration::from_secs(1)))
+      .with_close_timeout(Duration::from_secs(5));
+    let mut conn: Connection<TestInstant, Server> =
+      Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    conn.close(crate::frame::CloseCode::Normal, "").unwrap();
+    let mut out = [0u8; 16];
+    let _ = conn
+      .poll_transmit(TestInstant(0), &mut out)
+      .unwrap()
+      .expect("close drains");
+    assert_eq!(conn.poll_timeout(), Some(TestInstant(5_000_000)));
+
+    // Past the 1 s keepalive, before the 5 s close deadline: no ping queued.
+    assert!(
+      conn
+        .handle_timeout(TestInstant(2_000_000))
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+      conn
+        .poll_transmit(TestInstant(2_000_000), &mut out)
+        .unwrap()
+        .is_none()
+    );
+
+    // Peer echoes close -> Terminal; later timeout ticks do nothing.
+    let mut payload = [0u8; 4];
+    let pn = crate::frame::encode_close_payload(crate::frame::CloseCode::Normal, "", &mut payload)
+      .unwrap();
+    let mut echo = masked_frame_payload(crate::frame::Opcode::Close, true, &payload[..pn]);
+    {
+      let mut ev = conn.handle(TestInstant(2_500_000), &mut echo).unwrap();
+      while ev.next().is_some() {}
+    }
+    assert!(conn.is_terminal());
+    assert_eq!(conn.poll_timeout(), None);
+    assert!(
+      conn
+        .handle_timeout(TestInstant(10_000_000))
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+      conn
+        .poll_transmit(TestInstant(10_000_000), &mut out)
+        .unwrap()
+        .is_none()
+    );
+  }
+
   /// Every field of `conn`, rendered as the derived `Debug` of its parts renders
   /// it: the buffers, the keys and the instants that `Connection`'s own `Debug`
   /// withholds included. That `Debug` prints counts and flags, so a comparison

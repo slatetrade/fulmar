@@ -2696,4 +2696,115 @@ mod tests {
       "the newest ping's echo must survive the shed"
     );
   }
+
+  /// Exclusion (#14): `poll_transmit` drains an armed keepalive `pending_ping`
+  /// only while `Lifecycle::Open`; once `close()` or a peer Close moves the
+  /// connection out of `Open`, a previously armed keepalive ping is suppressed.
+  #[test]
+  fn armed_keepalive_ping_is_suppressed_after_close_and_terminal() {
+    use crate::frame::{Opcode, encode_close_payload, mask as apply_mask};
+    use core::time::Duration;
+
+    let config = ConnectionConfig::new().with_keepalive(Some(Duration::from_secs(5)));
+
+    // Case A: keepalive armed, then local `close()` before `poll_transmit`.
+    let mut conn: Connection<TestInstant, Server> =
+      Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    assert!(
+      conn
+        .handle_timeout(TestInstant(5_000_000))
+        .unwrap()
+        .is_none()
+    );
+    conn.close(CloseCode::Normal, "").unwrap();
+    let mut out = [0u8; 32];
+    let n = conn
+      .poll_transmit(TestInstant(5_000_000), &mut out)
+      .unwrap()
+      .expect("our close drains");
+    assert_eq!(out[0], 0x88);
+    let _ = n;
+    assert!(
+      conn
+        .poll_transmit(TestInstant(5_000_000), &mut out)
+        .unwrap()
+        .is_none(),
+      "armed keepalive ping must not drain after local close"
+    );
+
+    // Case B: keepalive armed, then peer Close arrives before `poll_transmit`.
+    let mut conn: Connection<TestInstant, Server> =
+      Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    assert!(
+      conn
+        .handle_timeout(TestInstant(5_000_000))
+        .unwrap()
+        .is_none()
+    );
+    let key = [1, 2, 3, 4];
+    let mut payload = [0u8; 4];
+    let pn = encode_close_payload(CloseCode::Normal, "", &mut payload).unwrap();
+    let h = FrameHeader::new(Opcode::Close, pn as u64).with_mask(Some(key));
+    let mut peer_close = vec![0u8; h.header_len() + pn];
+    let hn = h.encode(&mut peer_close).unwrap();
+    peer_close[hn..].copy_from_slice(&payload[..pn]);
+    apply_mask(&mut peer_close[hn..], key, 0);
+    {
+      let mut ev = conn
+        .handle(TestInstant(5_000_000), &mut peer_close)
+        .unwrap();
+      while ev.next().is_some() {}
+    }
+    assert!(conn.is_terminal());
+    let n = conn
+      .poll_transmit(TestInstant(5_000_000), &mut out)
+      .unwrap()
+      .expect("close echo drains");
+    assert_eq!(out[0], 0x88);
+    let _ = n;
+    assert!(
+      conn
+        .poll_transmit(TestInstant(5_000_000), &mut out)
+        .unwrap()
+        .is_none(),
+      "armed keepalive ping must not drain after peer close"
+    );
+  }
+
+  /// Exclusion (#14): mid-fragmentation (`InText` and `InBinary`), control
+  /// frames (`encode_ping`, `encode_pong`) and `close()` are excluded from the
+  /// fragmentation-sequence ban (RFC 6455 §5.4, §5.5, §5.5.1).
+  #[test]
+  fn control_frames_and_close_are_allowed_mid_fragmentation() {
+    let mut out = [0u8; 64];
+
+    for kind in [FragmentKind::TextStart, FragmentKind::BinaryStart] {
+      // Interleaving both Ping and Pong mid-fragmentation keeps the message alive.
+      let mut conn = server();
+      conn
+        .encode_fragment(kind, false, b"head", &mut out)
+        .unwrap();
+      let pn = conn.encode_ping(b"pi", &mut out).unwrap();
+      assert_eq!(&out[..pn], &[0x89, 0x02, b'p', b'i']);
+      let pn = conn.encode_pong(b"po", &mut out).unwrap();
+      assert_eq!(&out[..pn], &[0x8A, 0x02, b'p', b'o']);
+      conn
+        .encode_fragment(FragmentKind::Continue, true, b"tail", &mut out)
+        .expect("control frames must not disrupt fragmentation state");
+
+      // Starting a Close handshake mid-fragmentation is permitted, and blocks
+      // subsequent continuation data frames with `Closing`.
+      let mut conn = server();
+      conn
+        .encode_fragment(kind, false, b"head", &mut out)
+        .unwrap();
+      conn
+        .close(CloseCode::Normal, "bye")
+        .expect("close is allowed mid-fragmentation");
+      assert!(matches!(
+        conn.encode_fragment(FragmentKind::Continue, true, b"tail", &mut out),
+        Err(EncodeError::Closing)
+      ));
+    }
+  }
 }

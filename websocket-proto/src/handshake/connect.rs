@@ -2233,4 +2233,27 @@ mod tests {
     let negotiated = validate_connect_response(&resp, &req).unwrap();
     assert_eq!(negotiated.deflate(), Some(params));
   }
+
+  /// Exclusion (#14): `ConnectRequestView::header` routes `Origin` through its
+  /// singleton accessor, whereas unmanaged repeated fields (`x-custom`,
+  /// `cookie`) are excluded from singleton routing and return their first
+  /// occurrence.
+  #[test]
+  fn connect_header_escape_hatch_returns_first_occurrence_for_unmanaged_repeated_fields() {
+    let headers: &[(&str, &str)] = &[
+      (":method", "CONNECT"),
+      (":protocol", "websocket"),
+      (":scheme", "https"),
+      (":path", "/chat"),
+      (":authority", "h"),
+      ("sec-websocket-version", "13"),
+      ("x-custom", "first"),
+      ("x-custom", "second"),
+      ("cookie", "a=1"),
+      ("cookie", "b=2"),
+    ];
+    let view = validate_connect_request(headers).unwrap();
+    assert_eq!(view.header("x-custom"), Some("first"));
+    assert_eq!(view.header("cookie"), Some("a=1"));
+  }
 }

@@ -2869,6 +2869,87 @@ mod tests {
     assert!(!conn.is_terminal(), "4 KiB observed under an 8-byte cap");
   }
 
+  /// Exclusion (#14): `Connection::observe` skips UTF-8 validation on text
+  /// payloads (RFC 6455 §8.1 applies only when interpreting bytes as UTF-8),
+  /// while `Connection::handle` rejects the exact same bytes with 1007.
+  #[test]
+  fn observed_invalid_utf8_text_is_not_validated() {
+    for bad in [&[0xFFu8, 0xFE, 0xC0, 0xAF][..], &[0xE2][..]] {
+      let bytes = frame(Opcode::Text, true, false, bad);
+
+      let mut observed = server();
+      let got = drain_observed(&mut observed, &bytes);
+      assert_eq!(
+        got,
+        [Ev::SkippedStart(MessageKind::Text, false), Ev::End],
+        "observe skips UTF-8 validation for {bad:02x?}"
+      );
+      assert!(!observed.is_terminal());
+
+      // Positive control: `handle` rejects the same frame with 1007.
+      let mut handled = server();
+      let got = drain(&mut handled, &bytes);
+      assert_eq!(
+        got,
+        [Ev::Start(MessageKind::Text, false), Ev::Closed(1007, false)],
+        "handle must still fail 1007 for {bad:02x?}"
+      );
+      assert!(handled.is_terminal());
+    }
+  }
+
+  /// Non-exclusion boundary (#14): `Connection::observe` excludes
+  /// `max_message_size` accounting on payload bytes, but header-level
+  /// `max_frame_payload` is NOT excluded and still fails with 1009.
+  #[test]
+  fn observed_frame_still_enforces_max_frame_payload() {
+    let config = ConnectionConfig::new()
+      .with_max_frame_payload(8)
+      .with_max_message_size(8);
+    let mut conn = Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    let bytes = frame(Opcode::Binary, true, false, &[0xAB; 16]);
+    let got = drain_observed(&mut conn, &bytes);
+    assert_eq!(got, [Ev::Closed(1009, false)]);
+    assert!(conn.is_terminal());
+  }
+
+  /// Exclusion (#14): `Events::fail` replaces a merely-queued close via
+  /// `force_close`, EXCEPT once our own Close has already drained onto the
+  /// wire (`close_sent == true`), where no second Close frame may be queued
+  /// and any post-close owed pong is cleared.
+  #[test]
+  fn failing_after_close_already_sent_does_not_queue_second_close() {
+    let mut conn = server();
+    conn.close(CloseCode::Normal, "bye").unwrap();
+    let mut out = [0u8; 32];
+    let n = conn
+      .poll_transmit(TestInstant(0), &mut out)
+      .unwrap()
+      .expect("our close drains once");
+    assert_eq!(out[0], 0x88);
+    let _ = n;
+    assert!(conn.close_sent());
+
+    // A Ping after our Close drained still owes a Pong until a peer Close arrives.
+    let ping = frame(Opcode::Ping, true, false, b"p");
+    let got = drain(&mut conn, &ping);
+    assert_eq!(got, [Ev::Ping(b"p".to_vec())]);
+
+    // Now a protocol violation fails the connection: Terminal, unclean 1002,
+    // cleared pong, and NO second Close frame queued.
+    let bad = frame(Opcode::Reserved(0xB), true, false, b"");
+    let got = drain(&mut conn, &bad);
+    assert_eq!(got, [Ev::Closed(1002, false)]);
+    assert!(conn.is_terminal());
+    assert!(
+      conn
+        .poll_transmit(TestInstant(0), &mut out)
+        .unwrap()
+        .is_none(),
+      "neither a second Close nor a stale Pong may drain after close_sent failure"
+    );
+  }
+
   #[cfg(feature = "deflate")]
   mod deflate {
     use super::*;
