@@ -248,7 +248,7 @@ mod huffman_tests {
     assert_eq!(codes[0x00], (0x1ff8, 13));
     assert_eq!(codes[0x0a], (0x3fff_fffc, 30));
     assert_eq!(codes[0x30], (0x0, 5));
-    assert_eq!(codes[0xff], (0x3fff_fee, 26));
+    assert_eq!(codes[0xff], (0x03ff_ffee, 26));
     assert_eq!(codes[256], (0x3fff_ffff, 30));
 
     let mut enc_ref = [0u8; 32];
