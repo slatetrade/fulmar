@@ -1688,3 +1688,36 @@ fn encode_into_buf_oom_leaves_context_takeover_clean_for_next_send() {
   let got2 = Pin::new(&mut server).poll_next(&mut cx);
   assert!(matches!(got2, Poll::Ready(Some(Ok(Message::Text(ref t)))) if *t == second));
 }
+
+#[tokio::test]
+async fn role_free_wrapper_methods_compile_without_role_bound() {
+  struct NotARole;
+
+  async fn exercise(
+    ws: Option<WebSocket<TokioRuntime, NotARole, Pipe>>,
+    rh: Option<ReadHalf<TokioRuntime, NotARole, Pipe>>,
+    wh: Option<WriteHalf<TokioRuntime, NotARole, Pipe>>,
+  ) {
+    if let Some(mut w) = ws {
+      let _: Option<Closed> = w.closed();
+      let _: Instant = w.last_received();
+      let _: Option<Instant> = w.last_pong();
+      let _ = w.flush().await;
+      let (r, mut wr) = w.split();
+      let _: Option<Closed> = r.closed();
+      let _: Instant = r.last_received();
+      let _: Option<Instant> = r.last_pong();
+      let _: Instant = wr.last_received();
+      let _: Option<Instant> = wr.last_pong();
+      let _ = wr.flush().await;
+    }
+    if let Some(r) = rh {
+      let _: Option<Closed> = r.closed();
+    }
+    if let Some(mut wr) = wh {
+      let _ = wr.flush().await;
+    }
+  }
+
+  exercise(None, None, None).await;
+}

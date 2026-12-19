@@ -412,6 +412,12 @@ where
 {
   /// Builds a connection from a completed handshake. `now` seeds keepalive
   /// timer if configured.
+  ///
+  /// Bounded on [`Role`] deliberately (like `HashMap::with_hasher`): the
+  /// constructor establishes what a valid connection role is, and because all
+  /// fields of `Connection` are crate-private, keeping the bound here lets
+  /// role-independent methods below drop `Ro: Role` without exposing a way for
+  /// external crates to construct a connection with a foreign marker.
   pub fn new(negotiated: &Negotiated, config: ConnectionConfig, role: Ro, now: I) -> Self {
     let next_keepalive = config.keepalive.and_then(|d| now.checked_add_duration(d));
     #[cfg(not(feature = "deflate"))]
@@ -430,7 +436,12 @@ where
       _clock: core::marker::PhantomData,
     }
   }
+}
 
+impl<I, Ro> Connection<I, Ro>
+where
+  I: Instant,
+{
   /// True once the connection is terminal (cleanly closed or failed):
   /// `handle` refuses further input and the transport can be dropped after
   /// a final [`poll_transmit`](Connection::poll_transmit) drain.
@@ -1597,5 +1608,34 @@ mod role_access_tests {
     let _: &Server = conn.role();
     let _: &mut Server = conn.role_mut();
     let _: Server = conn.into_role();
+  }
+
+  /// Compile-time proof (#12): methods that never inspect `Role` must not
+  /// carry a `Ro: Role` bound, so generic wrappers and callers stay free of
+  /// it. `NotARole` does not implement `Role`, so this compiles only while
+  /// none of these methods requires it.
+  #[test]
+  fn role_free_methods_compile_without_role_bound() {
+    struct NotARole;
+
+    fn exercise(
+      conn: Option<&mut Connection<Nanos, NotARole>>,
+      owned: Option<Connection<Nanos, NotARole>>,
+    ) {
+      if let Some(c) = conn {
+        let _: &NotARole = c.role();
+        let _: &mut NotARole = c.role_mut();
+        let _: bool = c.is_terminal();
+        let _: bool = c.close_sent();
+        let _: Option<Nanos> = c.poll_timeout();
+        let _ = c.handle_timeout(Nanos(0));
+        let _ = c.close(crate::frame::CloseCode::Normal, "");
+      }
+      if let Some(c) = owned {
+        let _: NotARole = c.into_role();
+      }
+    }
+
+    exercise(None, None);
   }
 }
