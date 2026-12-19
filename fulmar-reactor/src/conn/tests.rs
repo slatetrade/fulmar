@@ -1730,10 +1730,9 @@ async fn generic_stream_and_sink_ext_methods_are_not_shadowed() {
   {
     if let Some(mut w) = ws {
       let _: Result<(), <WebSocket<R, Ro, S> as Sink<Message>>::Error> = w.flush().await;
-      let (_sink, _stream): (
-        SplitSink<WebSocket<R, Ro, S>, Message>,
-        SplitStream<WebSocket<R, Ro, S>>,
-      ) = w.split();
+      let (sink, stream) = w.split();
+      let _: SplitSink<WebSocket<R, Ro, S>, Message> = sink;
+      let _: SplitStream<WebSocket<R, Ro, S>> = stream;
     }
   }
 
