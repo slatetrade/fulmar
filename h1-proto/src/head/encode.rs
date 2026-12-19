@@ -1526,7 +1526,10 @@ mod tests {
   fn slice_fast_path_matches_two_pass_for_requests_and_error_precedence() {
     use crate::{BodyPlan, Client, Connection, General};
 
-    let cases: [(&str, Target<'_>, &[(&str, &[u8])], usize); 9] = [
+    type FieldPairs<'a> = &'a [(&'a str, &'a [u8])];
+    type RequestCase<'a> = (&'a str, Target<'a>, FieldPairs<'a>, usize);
+
+    let cases: [RequestCase<'_>; 9] = [
       (
         "GET",
         Target::Origin {
@@ -1627,7 +1630,11 @@ mod tests {
       conn
     };
 
-    let response_cases: [(u16, &[u8], &[(&str, &[u8])], BodyPlan, usize); 7] = [
+    type FieldPairs<'a> = &'a [(&'a str, &'a [u8])];
+    type ResponseCase<'a> = (u16, &'a [u8], FieldPairs<'a>, BodyPlan, usize);
+    type TrailerCase<'a> = (FieldPairs<'a>, usize);
+
+    let response_cases: [ResponseCase<'_>; 7] = [
       (
         200,
         b"OK".as_slice(),
@@ -1721,7 +1728,7 @@ mod tests {
     }
 
     // Chunked trailers: parity between slice fast path and dynamic path.
-    let trailer_cases: [(&[(&str, &[u8])], usize); 4] = [
+    let trailer_cases: [TrailerCase<'_>; 4] = [
       (&[("X-Checksum", b"deadbeef".as_slice())], 128),
       (
         &[
