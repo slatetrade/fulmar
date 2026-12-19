@@ -149,7 +149,7 @@ impl<R, Ro, S> WriteHalf<R, Ro, S> {
   }
 }
 
-impl<R: RuntimeLite, Ro, S: Duplex> WriteHalf<R, Ro, S> {
+impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
   /// Backpressure gate: ready once the staged buffer is below the soft cap. Awaited
   /// before each send (so the buffer stays bounded), and it parks in the shared
   /// write-waker so a reader draining the buffer releases it.
@@ -158,12 +158,12 @@ impl<R: RuntimeLite, Ro, S: Duplex> WriteHalf<R, Ro, S> {
   }
 
   /// Flushes any buffered outbound bytes.
+  // Keeps `Ro: role::Role` matching the `Sink<Message>` impl so this inherent
+  // method does not shadow `futures_util::SinkExt::flush` for generic callers.
   pub async fn flush(&mut self) -> Result<(), Error> {
     futures_util::future::poll_fn(|cx| self.inner.lock().unwrap().poll_flush_writer(cx)).await
   }
-}
 
-impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
   /// Sends a whole data message.
   pub async fn send(&mut self, message: Message) -> Result<(), Error> {
     match message {

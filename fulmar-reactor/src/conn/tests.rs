@@ -1693,31 +1693,59 @@ fn encode_into_buf_oom_leaves_context_takeover_clean_for_next_send() {
 async fn role_free_wrapper_methods_compile_without_role_bound() {
   struct NotARole;
 
-  async fn exercise(
+  fn exercise(
     ws: Option<WebSocket<TokioRuntime, NotARole, Pipe>>,
     rh: Option<ReadHalf<TokioRuntime, NotARole, Pipe>>,
     wh: Option<WriteHalf<TokioRuntime, NotARole, Pipe>>,
   ) {
-    if let Some(mut w) = ws {
+    if let Some(w) = ws {
       let _: Option<Closed> = w.closed();
       let _: Instant = w.last_received();
       let _: Option<Instant> = w.last_pong();
-      let _ = w.flush().await;
-      let (r, mut wr) = w.split();
-      let _: Option<Closed> = r.closed();
-      let _: Instant = r.last_received();
-      let _: Option<Instant> = r.last_pong();
-      let _: Instant = wr.last_received();
-      let _: Option<Instant> = wr.last_pong();
-      let _ = wr.flush().await;
     }
     if let Some(r) = rh {
       let _: Option<Closed> = r.closed();
+      let _: Instant = r.last_received();
+      let _: Option<Instant> = r.last_pong();
     }
-    if let Some(mut wr) = wh {
-      let _ = wr.flush().await;
+    if let Some(wr) = wh {
+      let _: Instant = wr.last_received();
+      let _: Option<Instant> = wr.last_pong();
     }
   }
 
-  exercise(None, None, None).await;
+  exercise(None, None, None);
+}
+
+#[tokio::test]
+async fn generic_stream_and_sink_ext_methods_are_not_shadowed() {
+  use futures_util::{
+    Sink, SinkExt as _, Stream, StreamExt as _,
+    stream::{SplitSink, SplitStream},
+  };
+
+  async fn check_ws<R, Ro, S>(ws: Option<WebSocket<R, Ro, S>>)
+  where
+    WebSocket<R, Ro, S>: Stream + Sink<Message> + Unpin,
+  {
+    if let Some(mut w) = ws {
+      let _: Result<(), <WebSocket<R, Ro, S> as Sink<Message>>::Error> = w.flush().await;
+      let (_sink, _stream): (
+        SplitSink<WebSocket<R, Ro, S>, Message>,
+        SplitStream<WebSocket<R, Ro, S>>,
+      ) = w.split();
+    }
+  }
+
+  async fn check_write_half<R, Ro, S>(wh: Option<WriteHalf<R, Ro, S>>)
+  where
+    WriteHalf<R, Ro, S>: Sink<Message> + Unpin,
+  {
+    if let Some(mut w) = wh {
+      let _: Result<(), <WriteHalf<R, Ro, S> as Sink<Message>>::Error> = w.flush().await;
+    }
+  }
+
+  check_ws::<TokioRuntime, ClientRole, Pipe>(None).await;
+  check_write_half::<TokioRuntime, ClientRole, Pipe>(None).await;
 }

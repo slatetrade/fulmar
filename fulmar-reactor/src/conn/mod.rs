@@ -895,17 +895,20 @@ impl<R, Ro, S> WebSocket<R, Ro, S> {
   pub fn last_pong(&self) -> Option<Instant> {
     self.inner.liveness.last_pong()
   }
+}
 
+impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
   /// Splits into independently-owned read and write halves that share the
   /// connection through a mutex, so two tasks can read and write at once. A
   /// stalled write releases the lock and returns `Pending`, so reads never
   /// head-of-line-block behind it.
+  // Keeps the `Ro: role::Role` bound matching the `Stream`/`Sink` impls so this
+  // inherent method does not shadow `futures_util::StreamExt::split` for generic
+  // callers bounded only on `WebSocket<R, Ro, S>: Stream + Sink<Message>`.
   pub fn split(self) -> (ReadHalf<R, Ro, S>, WriteHalf<R, Ro, S>) {
     split::pair(self.inner)
   }
-}
 
-impl<R: RuntimeLite, Ro, S: Duplex> WebSocket<R, Ro, S> {
   /// Backpressure gate: ready once the staged write buffer is below the soft cap.
   /// Awaited before each send so a stalled transport bounds the buffer (a
   /// cancelled-`timeout(send)` loop cannot grow it without bound).
@@ -914,12 +917,12 @@ impl<R: RuntimeLite, Ro, S: Duplex> WebSocket<R, Ro, S> {
   }
 
   /// Flushes any buffered outbound bytes.
+  // Keeps `Ro: role::Role` so it does not shadow `futures_util::SinkExt::flush`
+  // for generic `Sink<Message>` callers.
   pub async fn flush(&mut self) -> Result<(), Error> {
     futures_util::future::poll_fn(|cx| self.inner.poll_flush_writer(cx)).await
   }
-}
 
-impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
   /// The next data message, or `None` once the connection has closed (inspect
   /// [`closed`](Self::closed) for the outcome).
   pub async fn next(&mut self) -> Option<Result<Message, Error>> {
