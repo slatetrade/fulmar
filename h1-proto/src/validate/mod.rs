@@ -250,9 +250,9 @@ pub(crate) fn validate_response(
   req_connect: bool,
 ) -> Result<(BodyFraming, HeadDirectives), H1Error> {
   // Every condemnation of the head, first and in one place — see
-  // `check_response_head`. What is left below is the CHOICE of framing, which
-  // only a mode that frames bodies has to make.
-  check_response_head(sl, v, req_method_head, req_connect)?;
+  // `check_response_head`. Returning the parsed `Content-Length` avoids
+  // parsing the same field a second time when choosing framing below.
+  let parsed_cl = check_response_head_cl(sl, v, req_method_head, req_connect)?;
 
   let key = v.key_fields();
   let framing = if bodiless_response(sl.code, req_method_head, req_connect) {
@@ -267,11 +267,9 @@ pub(crate) fn validate_response(
     } else {
       BodyFraming::ReadToClose
     }
-  } else if key.content_length_count > 0 {
-    // Items 5-6. `check_response_head` already proved this parses and agrees, so
-    // the `?` here cannot fire; it is written as the same call rather than an
-    // unwrap so the two can never read the field differently.
-    BodyFraming::ContentLength(content_length(v)?)
+  } else if let Some(len) = parsed_cl {
+    // Items 5-6: already parsed and verified in `check_response_head_cl`.
+    BodyFraming::ContentLength(len)
   } else {
     BodyFraming::ReadToClose
   };
@@ -327,6 +325,17 @@ pub(crate) fn check_response_head(
   req_method_head: bool,
   req_connect: bool,
 ) -> Result<(), H1Error> {
+  check_response_head_cl(sl, v, req_method_head, req_connect).map(|_| ())
+}
+
+/// Shared implementation of [`check_response_head`] that also returns the
+/// validated `Content-Length` value when one governs framing.
+fn check_response_head_cl(
+  sl: &StatusLine<'_>,
+  v: &HeadView<'_>,
+  req_method_head: bool,
+  req_connect: bool,
+) -> Result<Option<u64>, H1Error> {
   let key = v.key_fields();
   let has_te = key.transfer_encoding_count > 0;
   let has_cl = key.content_length_count > 0;
@@ -340,7 +349,7 @@ pub(crate) fn check_response_head(
   // Items 1-2: bodiless whatever the fields say, so the fields below are ones a
   // recipient ignores rather than ones that condemn the message.
   if bodiless_response(sl.code, req_method_head, req_connect) {
-    return Ok(());
+    return Ok(None);
   }
   // Item 3, whose request twin is in `request_framing`: one rule, one constant,
   // and neither direction resolves the pair by ignoring a field.
@@ -351,9 +360,9 @@ pub(crate) fn check_response_head(
   // length this recipient cannot read is one the next recipient may read
   // differently (§11.1).
   if has_cl {
-    content_length(v)?;
+    return Ok(Some(content_length(v)?));
   }
-  Ok(())
+  Ok(None)
 }
 
 /// Checked decimal parse of ONE `Content-Length` value: RFC 9110 §8.6 spells it
@@ -375,15 +384,32 @@ pub(crate) fn check_response_head(
 /// [`H1Error::Framing`] when the value is not `1*DIGIT`, or when it exceeds
 /// `u64::MAX` — an overflow is a framing error rather than a wrapped length.
 pub fn parse_content_length(v: &[u8]) -> Result<u64, H1Error> {
-  if v.is_empty() || !v.iter().all(|b| b.is_ascii_digit()) {
+  if v.is_empty() {
     return Err(H1Error::Framing("Content-Length is not 1*DIGIT"));
   }
-  // All-ASCII-digits, so the borrow cannot fail and the parse can only fail by
-  // overflowing the u64 the core frames with.
-  core::str::from_utf8(v)
-    .ok()
-    .and_then(|digits| digits.parse::<u64>().ok())
-    .ok_or(H1Error::Framing("Content-Length exceeds u64"))
+  let mut acc = 0u64;
+  let mut overflow = false;
+  for &b in v {
+    let Some(digit) = b.checked_sub(b'0') else {
+      return Err(H1Error::Framing("Content-Length is not 1*DIGIT"));
+    };
+    if digit > 9 {
+      return Err(H1Error::Framing("Content-Length is not 1*DIGIT"));
+    }
+    if !overflow {
+      match acc
+        .checked_mul(10)
+        .and_then(|n| n.checked_add(u64::from(digit)))
+      {
+        Some(next) => acc = next,
+        None => overflow = true,
+      }
+    }
+  }
+  if overflow {
+    return Err(H1Error::Framing("Content-Length exceeds u64"));
+  }
+  Ok(acc)
 }
 
 /// RFC 9112 §6.1: chunked postdates HTTP/1.0, and a message from a 1.0 peer

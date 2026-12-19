@@ -42,8 +42,9 @@ use crate::{
   error::{Error, H1Error, Refusal},
   event::{ExchangeId, Item, Items, StartLine},
   head::{
-    HeadView, StatusLine, Version, find_head_end, malformed, parse_request_line, parse_status_line,
-    scan::MAX_LEADING_EMPTY_LINES, scan_head, skip_leading_empty_lines,
+    HeadView, StatusLine, Version, find_head_end, malformed, parse_request_line_body,
+    parse_status_line_body, scan::MAX_LEADING_EMPTY_LINES, scan_head, scan_head_from_buffer,
+    skip_leading_empty_lines,
   },
   validate::{
     BodyFraming, HeadDirectives, check_response_head, has_close_option, validate_request,
@@ -360,25 +361,42 @@ fn server_head<'a>(
   };
   let region = rest.get(skip..).unwrap_or_default();
 
-  let end = match find_head_end(region, *it.watermark) {
-    Ok(Some(end)) => end,
-    Ok(None) => {
-      // Need-more: nothing is consumed, and the scan resumes here next time.
-      // `max` rather than assignment: the watermark is progress through ONE
-      // head, so it may never go backwards — and an offer SHORTER than the last
-      // one (an empty re-offer is the easy way to produce one) would otherwise
-      // clobber it and make the next scan restart from a byte already looked at,
-      // which is the linearity property this field exists for.
-      *it.watermark = (*it.watermark).max(region.len());
-      return Ok(Step::Stop);
-    }
-    Err(error) => return Err(fail(it, error)),
-  };
+  let (end, parsed) = if *it.watermark == 0 {
+    let (end, view) = match scan_head_from_buffer(region) {
+      Ok(Some(found)) => found,
+      Ok(None) => {
+        *it.watermark = (*it.watermark).max(region.len());
+        return Ok(Step::Stop);
+      }
+      Err(error) => return Err(fail(it, error)),
+    };
+    let parsed = match parse_request_head_view(view) {
+      Ok(parsed) => parsed,
+      Err(error) => return Err(fail(it, error)),
+    };
+    (end, parsed)
+  } else {
+    let end = match find_head_end(region, *it.watermark) {
+      Ok(Some(end)) => end,
+      Ok(None) => {
+        // Need-more: nothing is consumed, and the scan resumes here next time.
+        // `max` rather than assignment: the watermark is progress through ONE
+        // head, so it may never go backwards — and an offer SHORTER than the last
+        // one (an empty re-offer is the easy way to produce one) would otherwise
+        // clobber it and make the next scan restart from a byte already looked at,
+        // which is the linearity property this field exists for.
+        *it.watermark = (*it.watermark).max(region.len());
+        return Ok(Step::Stop);
+      }
+      Err(error) => return Err(fail(it, error)),
+    };
 
-  let block = region.get(..end).unwrap_or_default();
-  let parsed = match parse_request_head(block) {
-    Ok(parsed) => parsed,
-    Err(error) => return Err(fail(it, error)),
+    let block = region.get(..end).unwrap_or_default();
+    let parsed = match parse_request_head(block) {
+      Ok(parsed) => parsed,
+      Err(error) => return Err(fail(it, error)),
+    };
+    (end, parsed)
   };
 
   // RFC 9110 §7.8's two halves; `&&` short-circuits, so a request without
@@ -444,22 +462,40 @@ fn client_head<'a>(
   // that is expecting to receive and parse a request-line", and §9.2 scopes the
   // client's CRLF discard to a connection with nothing outstanding. With a
   // request in flight, the next byte is the status-line's first.
-  let end = match find_head_end(rest, *it.watermark) {
-    Ok(Some(end)) => end,
-    Ok(None) => {
-      // `max` for the same reason as the server path above: a watermark belongs
-      // to one head and only ever moves forward within it.
-      *it.watermark = (*it.watermark).max(rest.len());
-      return Ok(Step::Stop);
-    }
-    Err(error) => return Err(fail(it, error)),
-  };
+  let (end, parsed) = if *it.watermark == 0 {
+    let (end, view) = match scan_head_from_buffer(rest) {
+      Ok(Some(found)) => found,
+      Ok(None) => {
+        *it.watermark = (*it.watermark).max(rest.len());
+        return Ok(Step::Stop);
+      }
+      Err(error) => return Err(fail(it, error)),
+    };
+    let parsed = match parse_response_head_view(view, exchange, *it.peer_close) {
+      Ok(ResponseHead::Message(parsed)) => parsed,
+      Ok(ResponseHead::Switch(view)) => return Ok(Step::Yield(switch(it, rest, start, end, view))),
+      Err(error) => return Err(fail(it, error)),
+    };
+    (end, parsed)
+  } else {
+    let end = match find_head_end(rest, *it.watermark) {
+      Ok(Some(end)) => end,
+      Ok(None) => {
+        // `max` for the same reason as the server path above: a watermark belongs
+        // to one head and only ever moves forward within it.
+        *it.watermark = (*it.watermark).max(rest.len());
+        return Ok(Step::Stop);
+      }
+      Err(error) => return Err(fail(it, error)),
+    };
 
-  let block = rest.get(..end).unwrap_or_default();
-  let parsed = match parse_response_head(block, exchange, *it.peer_close) {
-    Ok(ResponseHead::Message(parsed)) => parsed,
-    Ok(ResponseHead::Switch(view)) => return Ok(Step::Yield(switch(it, rest, start, end, view))),
-    Err(error) => return Err(fail(it, error)),
+    let block = rest.get(..end).unwrap_or_default();
+    let parsed = match parse_response_head(block, exchange, *it.peer_close) {
+      Ok(ResponseHead::Message(parsed)) => parsed,
+      Ok(ResponseHead::Switch(view)) => return Ok(Step::Yield(switch(it, rest, start, end, view))),
+      Err(error) => return Err(fail(it, error)),
+    };
+    (end, parsed)
   };
 
   // RFC 9110 §15.2.1: an interim response is a head the driver sees without the
@@ -578,7 +614,12 @@ struct ParsedHead<'a> {
 /// Scans, parses, and validates a REQUEST head.
 fn parse_request_head(block: &[u8]) -> Result<ParsedHead<'_>, H1Error> {
   let view = scan_head(block)?;
-  let request_line = parse_request_line(view.start_line_bytes())?;
+  parse_request_head_view(view)
+}
+
+/// Parses and validates a REQUEST head from an already-scanned [`HeadView`].
+fn parse_request_head_view(view: HeadView<'_>) -> Result<ParsedHead<'_>, H1Error> {
+  let request_line = parse_request_line_body(view.start_line_body())?;
   let (framing, directives) = validate_request(&request_line, &view)?;
   // Refused after validation, so that a CONNECT which is ALSO malformed is
   // diagnosed by what is wrong with it. A well-formed one is refused for the
@@ -627,7 +668,16 @@ fn parse_response_head(
   peer_close: bool,
 ) -> Result<ResponseHead<'_>, H1Error> {
   let view = scan_head(block)?;
-  let status_line = parse_status_line(view.start_line_bytes())?;
+  parse_response_head_view(view, exchange, peer_close)
+}
+
+/// Parses and validates a RESPONSE head from an already-scanned [`HeadView`].
+fn parse_response_head_view(
+  view: HeadView<'_>,
+  exchange: Exchange,
+  peer_close: bool,
+) -> Result<ResponseHead<'_>, H1Error> {
+  let status_line = parse_status_line_body(view.start_line_body())?;
   // Answered ahead of validation, which is written to rely on it: a 101 is not a
   // response whose body needs framing, it is the end of HTTP framing on this
   // connection.

@@ -13,6 +13,7 @@
 
 use super::{
   StartLine, malformed, split_before_sp, strip_crlf,
+  swar::validate_field_value,
   version::{Version, parse_version},
 };
 use crate::{error::H1Error, grammar::is_field_vchar};
@@ -72,7 +73,12 @@ impl core::fmt::Debug for StatusLine<'_> {
 // the connection runs this codec over `HeadView::start_line_bytes`.
 pub(crate) fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> {
   let body = strip_crlf(line, StartLine::Status)?;
+  parse_status_line_body(body)
+}
 
+/// Parses an already CRLF-delimited status-line body (without its trailing
+/// CRLF).
+pub(crate) fn parse_status_line_body(body: &[u8]) -> Result<StatusLine<'_>, H1Error> {
   // The version opens the line, so its own offsets are already line offsets.
   let Some((version_bytes, after_version)) = split_before_sp(body) else {
     return Err(malformed(
@@ -89,7 +95,7 @@ pub(crate) fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> 
   // status-line makes optional — an empty phrase after the mandatory SP is a
   // complete status-line, not a truncated one.
   let reason_at = code_at.saturating_add(CODE_LEN).saturating_add(1);
-  if let Some(offset) = reason.iter().position(|&b| !is_reason_byte(b)) {
+  if let Err(offset) = validate_field_value(reason) {
     return Err(malformed(
       reason_at.saturating_add(offset),
       "control byte in the reason-phrase",
@@ -107,7 +113,7 @@ pub(crate) fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> 
 /// the code and the reason-phrase bytes after that SP; `at` is the offset of
 /// `bytes` within the line.
 fn parse_code(bytes: &[u8], at: usize) -> Result<(u16, &[u8]), H1Error> {
-  let Some((digits, rest)) = bytes.split_at_checked(CODE_LEN) else {
+  let Some(([d0, d1, d2], rest)) = bytes.split_first_chunk::<CODE_LEN>() else {
     // The line ended inside the code: name the first byte that is not a digit,
     // or the end of the line if what little arrived was all digits.
     let offset = bytes
@@ -119,9 +125,18 @@ fn parse_code(bytes: &[u8], at: usize) -> Result<(u16, &[u8]), H1Error> {
       "status-code is not three digits",
     ));
   };
-  if let Some(offset) = digits.iter().position(|b| !b.is_ascii_digit()) {
+  if !d0.is_ascii_digit() {
+    return Err(malformed(at, "status-code is not three digits"));
+  }
+  if !d1.is_ascii_digit() {
     return Err(malformed(
-      at.saturating_add(offset),
+      at.saturating_add(1),
+      "status-code is not three digits",
+    ));
+  }
+  if !d2.is_ascii_digit() {
+    return Err(malformed(
+      at.saturating_add(2),
       "status-code is not three digits",
     ));
   }
@@ -134,15 +149,12 @@ fn parse_code(bytes: &[u8], at: usize) -> Result<(u16, &[u8]), H1Error> {
     ));
   };
 
-  // Three ASCII digits are valid UTF-8 and at most 999, so neither step can
-  // fail; both are answered rather than unwrapped, since a parser may not panic
-  // on any input at all.
-  let Some(code) = core::str::from_utf8(digits)
-    .ok()
-    .and_then(|digits| digits.parse::<u16>().ok())
-  else {
-    return Err(malformed(at, "status-code is not a three-digit number"));
-  };
+  // Three ASCII digits are bounded in 0..=999, so wrapping arithmetic is exact
+  // and avoids UTF-8 re-checking and generic radix parsing.
+  let code = u16::from(d0.wrapping_sub(b'0'))
+    .wrapping_mul(100)
+    .wrapping_add(u16::from(d1.wrapping_sub(b'0')).wrapping_mul(10))
+    .wrapping_add(u16::from(d2.wrapping_sub(b'0')));
   Ok((code, reason))
 }
 

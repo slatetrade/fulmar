@@ -7,11 +7,12 @@
 
 use super::{
   StartLine, malformed, split_before_sp, strip_crlf,
+  swar::{first_non_token_byte, is_token_fast},
   version::{Version, parse_version},
 };
 use crate::{
   error::H1Error,
-  grammar::{is_token, is_token_byte, is_valid_authority, is_valid_path_and_query, is_valid_query},
+  grammar::{is_valid_authority, is_valid_path_and_query, is_valid_query},
 };
 
 /// RFC 9112 §3.2 `request-target`, classified by form.
@@ -187,7 +188,7 @@ impl core::fmt::Debug for RequestLine<'_> {
   /// caller can build a line whose method the parser never checked, and such a
   /// method may hold a path or a token. Never the target's text.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    let token = is_token(self.method.as_bytes());
+    let token = is_token_fast(self.method.as_bytes());
     let mut debug = f.debug_struct("RequestLine");
     if token {
       debug.field("method", &self.method);
@@ -226,7 +227,12 @@ impl core::fmt::Debug for RequestLine<'_> {
 // the connection runs this codec over `HeadView::start_line_bytes`.
 pub(crate) fn parse_request_line(line: &[u8]) -> Result<RequestLine<'_>, H1Error> {
   let body = strip_crlf(line, StartLine::Request)?;
+  parse_request_line_body(body)
+}
 
+/// Parses an already CRLF-delimited request-line body (without its trailing
+/// CRLF).
+pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
   let Some((method_bytes, after_method)) = split_before_sp(body) else {
     return Err(malformed(
       body.len(),
@@ -267,7 +273,7 @@ pub(super) fn parse_method(bytes: &[u8]) -> Result<&str, H1Error> {
   }
   // `is_token` over the same `is_token_byte` predicate, unrolled because the
   // error has to carry WHICH byte broke the token.
-  if let Some(at) = bytes.iter().position(|&b| !is_token_byte(b)) {
+  if let Some(at) = first_non_token_byte(bytes) {
     return Err(malformed(at, "method is not a token"));
   }
   // Unreachable: every tchar is ASCII. Answered rather than unwrapped.
@@ -445,6 +451,7 @@ pub(super) const ACCEPTED_ABSOLUTE_URIS: &[&str] = &[
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::grammar::is_token;
 
   // RFC 9112 §3.2.1-§3.2.4 and §3.3: the scheme, the authority and the path and
   // query each form carries, and `None` for each it does not.

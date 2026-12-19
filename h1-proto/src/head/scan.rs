@@ -14,10 +14,12 @@
 //! well-formed, and what is in it?" over the finished block, in one forward
 //! pass.
 
-use super::{LineEnd, delimit_line, malformed, validate_field_line, view::HeadView};
+use super::{
+  LineEnd, delimit_line, malformed, swar::token_end_fast, validate_field_line, view::HeadView,
+};
 use crate::{
   error::H1Error,
-  grammar::{Expectations, eq_ignore_ascii, skip_ows, token_end},
+  grammar::{Expectations, eq_ignore_ascii, skip_ows},
 };
 
 /// Bytes a whole head may occupy, its terminating empty line included.
@@ -277,6 +279,79 @@ pub(crate) fn skip_leading_empty_lines(input: &[u8]) -> Result<usize, H1Error> {
   Ok(at)
 }
 
+/// Fused single-pass head delimitation and validation for a fresh buffer
+/// (`watermark == 0`).
+///
+/// Preserves exact error precedence against [`find_head_end`] followed by
+/// [`scan_head`]: bare CR/LF and byte-cap errors fire immediately, while
+/// field-syntax and header-count errors are deferred until the terminating
+/// empty line arrives so partial buffers still report `Ok(None)`.
+pub(crate) fn scan_head_from_buffer(
+  input: &[u8],
+) -> Result<Option<(usize, HeadView<'_>)>, H1Error> {
+  let limit = input.len().min(MAX_HEAD_BYTES);
+  let bounded = input.get(..limit).unwrap_or(input);
+
+  let start_line_end = match delimit_line(bounded) {
+    LineEnd::Crlf { body: [], .. } => {
+      return Err(malformed(0, "head begins with an empty line"));
+    }
+    LineEnd::Crlf { end, .. } => end,
+    LineEnd::Partial => {
+      return if input.len() >= MAX_HEAD_BYTES {
+        Err(H1Error::RequestLineTooLong(MAX_HEAD_BYTES))
+      } else {
+        Ok(None)
+      };
+    }
+    LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
+  };
+
+  let mut at = start_line_end;
+  let mut field_count: u16 = 0;
+  let mut key = KeyFields::default();
+  let mut deferred_err: Option<H1Error> = None;
+
+  while let Some(rest) = bounded.get(at..) {
+    match delimit_line(rest) {
+      LineEnd::Crlf { body, end } => {
+        if body.is_empty() {
+          if let Some(err) = deferred_err {
+            return Err(err);
+          }
+          let end_of_head = at.saturating_add(end);
+          let Some(block) = input.get(..end_of_head) else {
+            return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+          };
+          let Ok(start_line_end) = u32::try_from(start_line_end) else {
+            return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+          };
+          return Ok(Some((
+            end_of_head,
+            HeadView::new(block, start_line_end, field_count, key, None),
+          )));
+        }
+        if deferred_err.is_none() {
+          field_count = field_count.saturating_add(1);
+          if usize::from(field_count) > MAX_HEADERS {
+            deferred_err = Some(H1Error::TooManyHeaders(MAX_HEADERS));
+          } else if let Err(err) = scan_field(body, at, field_count == 1, &mut key) {
+            deferred_err = Some(err);
+          }
+        }
+        at = at.saturating_add(end);
+      }
+      LineEnd::Partial => break,
+      LineEnd::Bare(offset) => return Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+    }
+  }
+
+  if input.len() >= MAX_HEAD_BYTES {
+    return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+  }
+  Ok(None)
+}
+
 /// Scans and validates a complete head block, returning the lazy view of it.
 ///
 /// `head` is exactly the block `find_head_end` measured: the start line, the
@@ -387,13 +462,26 @@ fn scan_field(body: &[u8], at: usize, first: bool, key: &mut KeyFields) -> Resul
 /// does `malformed`, since one bad line spoils the value they are all part of.
 /// No quoted-string can appear in this grammar, so nothing here spans the join.
 fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
+  // Fast path for the two single-token values that dominate real traffic.
+  match value.len() {
+    5 if eq_ignore_ascii(value, "close") => {
+      key.connection_close = true;
+      return;
+    }
+    10 if eq_ignore_ascii(value, "keep-alive") => {
+      key.connection_keep_alive = true;
+      return;
+    }
+    _ => {}
+  }
+
   let mut at = 0usize;
   loop {
     at = skip_ows(value, at);
     let start = at;
     // §5.6.1.2: an empty element contributes nothing.
     if !matches!(value.get(at), None | Some(b',')) {
-      let Some(end) = token_end(value, at) else {
+      let Some(end) = token_end_fast(value, at) else {
         key.connection_malformed = true;
         return;
       };
@@ -404,9 +492,12 @@ fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
         return;
       }
       let option = value.get(start..end).unwrap_or_default();
-      key.connection_close |= eq_ignore_ascii(option, "close");
-      key.connection_keep_alive |= eq_ignore_ascii(option, "keep-alive");
-      key.connection_upgrade |= eq_ignore_ascii(option, "upgrade");
+      match option.len() {
+        5 if eq_ignore_ascii(option, "close") => key.connection_close = true,
+        7 if eq_ignore_ascii(option, "upgrade") => key.connection_upgrade = true,
+        10 if eq_ignore_ascii(option, "keep-alive") => key.connection_keep_alive = true,
+        _ => {}
+      }
     }
     if value.get(at).is_none() {
       return;
@@ -421,21 +512,31 @@ fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
 /// FIRST line's value: a repeat is what the counts are for, and the value that
 /// decides framing is the one that arrived first.
 fn record_key_field(name: &[u8], value: &[u8], span: FieldSpan, key: &mut KeyFields) {
-  if eq_ignore_ascii(name, "host") {
-    key.host.get_or_insert(span);
-    key.host_count = key.host_count.saturating_add(1);
-  } else if eq_ignore_ascii(name, "content-length") {
-    key.content_length.get_or_insert(span);
-    key.content_length_count = key.content_length_count.saturating_add(1);
-  } else if eq_ignore_ascii(name, "transfer-encoding") {
-    key.transfer_encoding.get_or_insert(span);
-    key.transfer_encoding_count = key.transfer_encoding_count.saturating_add(1);
-  } else if eq_ignore_ascii(name, "connection") {
-    fold_connection_options(key, value);
-  } else if eq_ignore_ascii(name, "upgrade") {
-    key.has_upgrade_field = true;
-  } else if eq_ignore_ascii(name, "expect") {
-    key.expect.push(value);
+  // All six key field names have distinct byte lengths, so matching the length
+  // first skips all case-insensitive comparisons on non-key headers.
+  match name.len() {
+    4 if eq_ignore_ascii(name, "host") => {
+      key.host.get_or_insert(span);
+      key.host_count = key.host_count.saturating_add(1);
+    }
+    6 if eq_ignore_ascii(name, "expect") => {
+      key.expect.push(value);
+    }
+    7 if eq_ignore_ascii(name, "upgrade") => {
+      key.has_upgrade_field = true;
+    }
+    10 if eq_ignore_ascii(name, "connection") => {
+      fold_connection_options(key, value);
+    }
+    14 if eq_ignore_ascii(name, "content-length") => {
+      key.content_length.get_or_insert(span);
+      key.content_length_count = key.content_length_count.saturating_add(1);
+    }
+    17 if eq_ignore_ascii(name, "transfer-encoding") => {
+      key.transfer_encoding.get_or_insert(span);
+      key.transfer_encoding_count = key.transfer_encoding_count.saturating_add(1);
+    }
+    _ => {}
   }
 }
 
@@ -605,6 +706,42 @@ mod tests {
     // The obs-fold continuation line, reported where the line begins (§5.2).
     assert_eq!(offset_of(b"GET / HTTP/1.1\r\nHost: a\r\n b\r\n\r\n"), 25);
   }
+
+  #[test]
+  fn fused_scan_matches_two_step_find_and_scan_across_edges() {
+    let two_step = |input: &[u8]| -> Result<Option<(usize, usize)>, H1Error> {
+      let Some(end) = find_head_end(input, 0)? else {
+        return Ok(None);
+      };
+      let view = scan_head(&input[..end])?;
+      Ok(Some((end, view.field_count())))
+    };
+    let fused = |input: &[u8]| -> Result<Option<(usize, usize)>, H1Error> {
+      Ok(scan_head_from_buffer(input)?.map(|(end, view)| (end, view.field_count())))
+    };
+
+    // Every prefix of a valid head, plus complete head with trailing pipelined bytes.
+    for n in 0..=HEAD.len() {
+      assert_eq!(fused(&HEAD[..n]), two_step(&HEAD[..n]), "prefix {n}");
+    }
+    let pipelined = b"GET / HTTP/1.1\r\nHost: h\r\n\r\nGET /2 HTTP/1.1\r\n\r\n";
+    assert_eq!(fused(pipelined), two_step(pipelined));
+
+    // Error precedence and partial-buffer parity.
+    for sample in [
+      b"".as_slice(),
+      b"\r",
+      b"\r\n",
+      b"\r\nGET / HTTP/1.1\r\n\r\n",
+      b"GET / HTTP/1.1\r\nBad Name: x\r\n",
+      b"GET / HTTP/1.1\r\nBad Name: x\r\n\r\n",
+      b"GET / HTTP/1.1\r\nBad Name: x\r\nFoo: bar\n\r\n",
+      b"GET / HTTP/1.1\r\nBad Name: x\r\nSecond: a\x00b\r\n\r\n",
+      b"GET / HTTP/1.1\nHost: h\r\n\r\n",
+    ] {
+      assert_eq!(fused(sample), two_step(sample), "sample {sample:?}");
+    }
+  }
 }
 
 #[cfg(all(test, any(feature = "std", feature = "alloc", feature = "no-atomic")))]
@@ -691,5 +828,30 @@ mod heap_tests {
     }
     at_cap.extend_from_slice(b"\r\n");
     assert_eq!(scan_head(&at_cap).unwrap().field_count(), MAX_HEADERS);
+
+    // Fused scan matches two-step cap precedence: unterminated >MAX_HEAD_BYTES
+    // with bad field reports HeadTooLarge, and >MAX_HEADERS before CRLFCRLF
+    // reports Ok(None) when still under MAX_HEAD_BYTES.
+    let mut partial_too_many = std::vec::Vec::from(&b"GET / HTTP/1.1\r\n"[..]);
+    for i in 0..65 {
+      partial_too_many.extend_from_slice(std::format!("H{i}: v\r\n").as_bytes());
+    }
+    assert!(scan_head_from_buffer(&partial_too_many).unwrap().is_none());
+
+    let mut over_with_bad_field = std::vec::Vec::from(&b"GET / HTTP/1.1\r\nBad Name: x\r\n"[..]);
+    while over_with_bad_field.len() <= MAX_HEAD_BYTES {
+      over_with_bad_field.extend_from_slice(b"A: b\r\n");
+    }
+    assert!(matches!(
+      scan_head_from_buffer(&over_with_bad_field),
+      Err(H1Error::HeadTooLarge(_))
+    ));
+
+    let mut over_start_line = std::vec::Vec::from(&b"GET /"[..]);
+    over_start_line.resize(MAX_HEAD_BYTES, b'a');
+    assert!(matches!(
+      scan_head_from_buffer(&over_start_line),
+      Err(H1Error::RequestLineTooLong(_))
+    ));
   }
 }

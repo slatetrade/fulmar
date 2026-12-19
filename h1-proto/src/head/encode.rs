@@ -51,11 +51,11 @@
 use super::{
   Target, malformed,
   request_line::{parse_method, parse_target},
-  status_line::is_reason_byte,
+  swar,
 };
 use crate::{
   error::{Error, H1Error, MalformedDetail},
-  grammar::{is_token, is_token_byte, is_valid_path_and_query, validate_field_value},
+  grammar::is_valid_path_and_query,
 };
 
 /// RFC 9112 §2.2's line terminator, and the only one this core writes.
@@ -510,18 +510,15 @@ pub(crate) fn validate_outbound_field(
   name_bytes: &[u8],
   value: &[u8],
 ) -> Result<(), MalformedDetail> {
-  if !is_token(name_bytes) {
-    // `token = 1*tchar` (RFC 9110 §5.6.2) fails two ways, and the diagnosis is
-    // derived only on the failing path: a byte that is not a tchar, or — the
-    // only remaining way — no byte at all.
-    return Err(match name_bytes.iter().position(|&b| !is_token_byte(b)) {
-      Some(at) => MalformedDetail::new(at, "field name is not a token"),
-      None => MalformedDetail::new(0, "empty field name"),
-    });
+  if name_bytes.is_empty() {
+    return Err(MalformedDetail::new(0, "empty field name"));
+  }
+  if let Some(at) = swar::first_non_token_byte(name_bytes) {
+    return Err(MalformedDetail::new(at, "field name is not a token"));
   }
   // RFC 9110 §5.5: `field-vchar` / SP / HTAB, `obs-text` included and every CTL
   // out. The CR and the LF of an injected line break die here.
-  if let Err(at) = validate_field_value(value) {
+  if let Err(at) = swar::validate_field_value(value) {
     return Err(MalformedDetail::new(at, "control byte in the field value"));
   }
   Ok(())
@@ -933,9 +930,9 @@ fn check_target<'a>(target: &Target<'a>) -> Result<&'a str, H1Error> {
 /// status-line makes optional — so an empty phrase passes, and a CRLF inside
 /// one never does.
 fn check_reason(reason: &[u8]) -> Result<(), H1Error> {
-  match reason.iter().position(|&b| !is_reason_byte(b)) {
-    Some(at) => Err(malformed(at, "control byte in the reason-phrase")),
-    None => Ok(()),
+  match swar::validate_field_value(reason) {
+    Err(at) => Err(malformed(at, "control byte in the reason-phrase")),
+    Ok(()) => Ok(()),
   }
 }
 

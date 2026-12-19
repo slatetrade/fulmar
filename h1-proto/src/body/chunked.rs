@@ -64,8 +64,11 @@
 use super::{BodyFault, BodyItem, Budget, MAX_CHUNK_EXT_BYTES, charge, claim, overruns, widen};
 use crate::{
   error::H1Error,
-  grammar::{is_field_vchar, is_token_byte},
-  head::{LineEnd, MAX_HEAD_BYTES, MAX_HEADERS, delimit_line, malformed, validate_field_line},
+  grammar::is_field_vchar,
+  head::{
+    LineEnd, MAX_HEAD_BYTES, MAX_HEADERS, delimit_line, malformed, swar::is_token_byte_fast,
+    validate_field_line,
+  },
 };
 
 /// The `chunk-size`'s share of the line budget below (RFC 9112 §7.1).
@@ -270,19 +273,21 @@ impl Decoder {
 
     let (size, digits) = parse_chunk_size(line)?;
     // Everything past the digits is `chunk-ext`: bounded, parsed, and then
-    // dropped. The line begins at `input`'s first byte, so an offset within it
-    // is already an offset within the fed slice.
-    let ext = line.get(digits..).unwrap_or_default();
-    if ext.len() > MAX_CHUNK_EXT_BYTES {
-      return Err(
-        malformed(
-          digits.saturating_add(MAX_CHUNK_EXT_BYTES),
-          CHUNK_EXT_TOO_LONG,
-        )
-        .into(),
-      );
+    // dropped. Skip extension cap and grammar validation on the common fast
+    // path where the chunk-size digits reach the CRLF directly.
+    if digits < line.len() {
+      let ext = line.get(digits..).unwrap_or_default();
+      if ext.len() > MAX_CHUNK_EXT_BYTES {
+        return Err(
+          malformed(
+            digits.saturating_add(MAX_CHUNK_EXT_BYTES),
+            CHUNK_EXT_TOO_LONG,
+          )
+          .into(),
+        );
+      }
+      validate_chunk_ext(ext, digits)?;
     }
-    validate_chunk_ext(ext, digits)?;
 
     // (c1) The framing budget. Spelled with the leaves the link proof covers —
     // `framing_spent + end as u64` would pass the lint wall and the link proof
@@ -432,6 +437,53 @@ enum Stage {
   Complete,
 }
 
+/// Upper bound on an accumulated chunk size before shifting left by one hex
+/// digit (`size <= MAX_BEFORE_SHIFT` guarantees `(size << 4) | nibble <= u64::MAX`).
+const MAX_BEFORE_SHIFT: u64 = u64::MAX >> 4;
+
+/// Sentinel value stored in [`HEX_LUT`] for non-hexadecimal bytes.
+const NON_HEX: u8 = 0xFF;
+
+/// Const helper mapping a byte to its hexadecimal nibble (`0..=15`) or
+/// [`NON_HEX`].
+const fn hex_nibble(byte: u8) -> u8 {
+  match byte {
+    b'0'..=b'9' => byte.wrapping_sub(b'0'),
+    b'a'..=b'f' => byte.wrapping_sub(b'a').wrapping_add(10),
+    b'A'..=b'F' => byte.wrapping_sub(b'A').wrapping_add(10),
+    _ => NON_HEX,
+  }
+}
+
+/// Builds a 256-byte hexadecimal lookup table without slice indexing.
+macro_rules! build_hex_lut {
+  ($($hi:expr),* $(,)?) => {[
+    $(
+      hex_nibble($hi | 0x0),
+      hex_nibble($hi | 0x1),
+      hex_nibble($hi | 0x2),
+      hex_nibble($hi | 0x3),
+      hex_nibble($hi | 0x4),
+      hex_nibble($hi | 0x5),
+      hex_nibble($hi | 0x6),
+      hex_nibble($hi | 0x7),
+      hex_nibble($hi | 0x8),
+      hex_nibble($hi | 0x9),
+      hex_nibble($hi | 0xA),
+      hex_nibble($hi | 0xB),
+      hex_nibble($hi | 0xC),
+      hex_nibble($hi | 0xD),
+      hex_nibble($hi | 0xE),
+      hex_nibble($hi | 0xF),
+    )*
+  ]};
+}
+
+/// 256-byte lookup table for ASCII `HEXDIG` (RFC 5234).
+const HEX_LUT: [u8; 256] = build_hex_lut!(
+  0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
+);
+
 /// Reads `chunk-size = 1*HEXDIG` (RFC 9112 §7.1) off the front of a chunk-size
 /// line, returning its value and how many digits spelled it.
 ///
@@ -455,10 +507,10 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<(u64, usize), H1Error> {
     let Some(value) = hex_value(byte) else {
       break;
     };
-    let Some(next) = size.checked_mul(16).and_then(|s| s.checked_add(value)) else {
+    if size > MAX_BEFORE_SHIFT {
       return Err(malformed(offset, "chunk-size does not fit in 64 bits"));
-    };
-    size = next;
+    }
+    size = (size << 4) | value;
     digits = offset.saturating_add(1);
   }
   // `1*HEXDIG`: no digit at all is a missing size, not a zero-length chunk.
@@ -470,14 +522,13 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<(u64, usize), H1Error> {
 
 /// The value of one `HEXDIG` (RFC 5234 core rule; ABNF literals are
 /// case-insensitive, so both cases count), or `None` for a byte that is not one.
+#[inline]
 fn hex_value(byte: u8) -> Option<u64> {
-  // Each arm bounds its own subtraction, so the wrapping forms are exact here;
-  // they stand in for the plain operators the crate denies.
-  match byte {
-    b'0'..=b'9' => Some(u64::from(byte.wrapping_sub(b'0'))),
-    b'a'..=b'f' => Some(u64::from(byte.wrapping_sub(b'a').wrapping_add(10))),
-    b'A'..=b'F' => Some(u64::from(byte.wrapping_sub(b'A').wrapping_add(10))),
-    _ => None,
+  let nibble = HEX_LUT.get(usize::from(byte)).copied().unwrap_or(NON_HEX);
+  if nibble <= 15 {
+    Some(u64::from(nibble))
+  } else {
+    None
   }
 }
 
@@ -613,7 +664,7 @@ fn token_end(bytes: &[u8], from: usize) -> usize {
   let rest = bytes.get(from..).unwrap_or_default();
   let run = rest
     .iter()
-    .position(|&byte| !is_token_byte(byte))
+    .position(|&byte| !is_token_byte_fast(byte))
     .unwrap_or(rest.len());
   from.saturating_add(run)
 }
@@ -814,6 +865,41 @@ mod tests {
     );
     assert_eq!(empty.feed(b"\r\n").unwrap(), (2, None));
     assert!(empty.is_finished());
+  }
+
+  #[test]
+  fn hex_lut_and_chunk_size_fast_path_cover_all_bytes_and_boundaries() {
+    for b in 0u8..=255 {
+      let expected = match b {
+        b'0'..=b'9' => Some(u64::from(b - b'0')),
+        b'a'..=b'f' => Some(u64::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u64::from(b - b'A' + 10)),
+        _ => None,
+      };
+      assert_eq!(hex_value(b), expected, "byte {b:#04x}");
+    }
+    assert_eq!(parse_chunk_size(b"0").unwrap(), (0, 1));
+    assert_eq!(
+      parse_chunk_size(b"ffffffffffffffff").unwrap(),
+      (u64::MAX, 16)
+    );
+    assert_eq!(
+      parse_chunk_size(b"0000000000000000ffffffffffffffff").unwrap(),
+      (u64::MAX, 32)
+    );
+    assert!(parse_chunk_size(b"10000000000000000").is_err());
+
+    // Size lines straddling 8-byte SWAR boundaries, with and without extensions.
+    let mut d = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
+    assert_eq!(d.feed(b"00000004\r\n").unwrap(), (10, None));
+    assert_eq!(d.feed(b"test").unwrap(), (4, Some(BodyItem::Data(b"test"))));
+    assert_eq!(d.feed(b"\r\n").unwrap(), (2, None));
+    assert_eq!(
+      d.feed(b"00000000\r\n").unwrap(),
+      (10, Some(BodyItem::TrailersStart))
+    );
+    assert_eq!(d.feed(b"\r\n").unwrap(), (2, None));
+    assert!(d.is_finished());
   }
 }
 

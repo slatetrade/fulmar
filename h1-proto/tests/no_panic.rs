@@ -148,7 +148,8 @@ use core::hint::black_box;
 use h1_proto::{
   __no_panic_internals::{
     charge, encode_request_head, encode_status_head_slice, find_head_end, head_digest, headroom,
-    overruns, parse_chunk_size, parse_request_line, parse_status_line, scan_head, widen,
+    overruns, parse_chunk_size, parse_request_line, parse_status_line, scan_head,
+    validate_field_value, widen,
   },
   BodyPlan, Error, MAX_HEAD_BYTES, OwnedHead, PayloadFraming, Target, target_uri,
 };
@@ -190,6 +191,37 @@ fn find_head_end_is_panic_free() {
     black_box(b"GET / HTTP/1.1\n"),
     black_box(0)
   ));
+}
+
+// ── SWAR field-value validator ────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `head::swar::validate_field_value` — the pure-safe 64-bit SWAR
+  /// field-value validator.
+  fn shim_validate_field_value(bytes: &[u8]) -> Result<(), usize> {
+    validate_field_value(bytes)
+  }
+}
+
+#[test]
+fn validate_field_value_is_panic_free() {
+  assert_eq!(shim_validate_field_value(black_box(b"")), Ok(()));
+  assert_eq!(
+    shim_validate_field_value(black_box(b"text/html; charset=utf-8")),
+    Ok(())
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(b"tab\tinside\xC3\xA9\xFFobs")),
+    Ok(())
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(b"01234567\t\x08abcdef")),
+    Err(9)
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(b"0123456789abcdef\x7F")),
+    Err(16)
+  );
 }
 
 // ── status-line codec ─────────────────────────────────────────────────────────

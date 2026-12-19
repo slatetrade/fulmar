@@ -37,6 +37,13 @@ pub fn find_head_end(input: &[u8], from: usize) -> Result<Option<usize>, H1Error
   crate::head::find_head_end(input, from)
 }
 
+/// Forwards to `crate::head::swar::validate_field_value` — the pure-safe SWAR
+/// field-value and reason-phrase validator.
+#[inline]
+pub fn validate_field_value(bytes: &[u8]) -> Result<(), usize> {
+  crate::head::swar::validate_field_value(bytes)
+}
+
 /// Forwards to `crate::head::parse_request_line` — the RFC 9112 §3
 /// request-line codec.
 #[inline]
