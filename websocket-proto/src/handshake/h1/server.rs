@@ -3963,7 +3963,8 @@ LEFTOVER-MARKER";
     assert!(resp.contains("\r\nX-Obs: café\r\n"), "{resp:?}");
 
     for bad in ["a\0b", "a\x7Fb"] {
-      let rej = Rejection::new(403, "Forbidden").with_extra_headers(&[("X-Bad", bad)]);
+      let extras = [("X-Bad", bad)];
+      let rej = Rejection::new(403, "Forbidden").with_extra_headers(&extras);
       assert!(
         matches!(
           ServerHandshake::new()

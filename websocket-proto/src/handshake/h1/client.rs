@@ -2932,7 +2932,8 @@ mod tests {
     assert!(req.contains("\r\nX-Obs: café\r\n"), "{req:?}");
 
     for bad in ["a\0b", "a\x01b", "a\x7Fb"] {
-      let options = ClientOptions::new("h", "/").with_extra_headers(&[("X-Bad", bad)]);
+      let extras = [("X-Bad", bad)];
+      let options = ClientOptions::new("h", "/").with_extra_headers(&extras);
       assert!(
         matches!(
           ClientHandshake::new(options, &mut CountingRng(0)),
