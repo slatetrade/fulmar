@@ -34,6 +34,8 @@ mod target;
 mod version;
 mod view;
 
+#[doc(hidden)]
+pub use encode::HeaderSlice;
 pub use encode::Headers;
 pub use request_line::{RequestLine, Target};
 pub use scan::{MAX_HEAD_BYTES, MAX_HEADERS};

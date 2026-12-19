@@ -83,17 +83,16 @@ use crate::{
     latch_read_closed,
     outbound::{
       Declared, INTERIM_STATES_NO_CLOSE, READ_SIDE_ENDED, announces_octets, continue_needs_content,
-      declared, requires_host, te_sender_rules,
+      encode_prepared_request_head, encode_prepared_status_head, prepare, requires_host,
+      te_sender_rules,
     },
   },
   error::{Error, H1Error},
   event::ExchangeId,
   grammar::lists_a_protocol,
   head::{
-    HeadView, Headers, RequestLine, StatusLine, Target, Version,
-    encode::{encode_request_head, encode_status_head},
-    find_head_end, malformed, parse_request_line, parse_status_line, scan_head,
-    skip_leading_empty_lines,
+    HeadView, Headers, RequestLine, StatusLine, Target, Version, find_head_end, malformed,
+    parse_request_line, parse_status_line, scan_head, skip_leading_empty_lines,
   },
   validate::{
     BodyFraming, check_response_head, ends_persistence, has_close_option, validate_request,
@@ -1157,13 +1156,14 @@ impl Connection<Client, Tunnel> {
     if matches!(target, Target::Authority { .. } | Target::Asterisk) {
       return Err(Error::InvalidState(SWITCH_TARGET_FORM));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     // Ahead of the `Host` and `Expect` rules, as in `open_request`, so the three
     // request paths name the same fault in a section that breaks several.
-    te_sender_rules(&declared)?;
-    requires_host(&declared)?;
-    no_content(&declared)?;
-    continue_needs_content(&declared, false)?;
+    te_sender_rules(declared)?;
+    requires_host(declared)?;
+    no_content(declared)?;
+    continue_needs_content(declared, false)?;
     if !declared.offers_a_protocol() {
       return Err(Error::InvalidState(OFFER_NEEDS_BOTH_HALVES));
     }
@@ -1175,7 +1175,7 @@ impl Connection<Client, Tunnel> {
       return Err(Error::InvalidState(TAKEOVER_STATES_NO_CLOSE));
     }
 
-    let written = encode_request_head(GET, target, headers, declared.digest, out)?;
+    let written = encode_prepared_request_head(GET, target, headers, &prepared, out)?;
     // Committed: the request is in the caller's buffer, so the handshake it
     // opened exists from here on.
     self.begin(false);
@@ -1227,12 +1227,13 @@ impl Connection<Client, Tunnel> {
     if !states_a_port(host_port) {
       return Err(Error::InvalidState(CONNECT_NEEDS_A_PORT));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     // Where `open_upgrade` and `open_request` apply it, for the same reason.
-    te_sender_rules(&declared)?;
-    requires_host(&declared)?;
-    no_content(&declared)?;
-    continue_needs_content(&declared, false)?;
+    te_sender_rules(declared)?;
+    requires_host(declared)?;
+    no_content(declared)?;
+    continue_needs_content(declared, false)?;
     // §7.8's question, asked where `open_upgrade` asks its own — after the four
     // field rules both openers share — so the two sibling paths decide the same
     // thing at the same point. `open_upgrade` REQUIRES the offer here; this one
@@ -1251,11 +1252,11 @@ impl Connection<Client, Tunnel> {
       return Err(Error::InvalidState(TAKEOVER_STATES_NO_CLOSE));
     }
 
-    let written = encode_request_head(
+    let written = encode_prepared_request_head(
       CONNECT,
       &Target::Authority { host_port },
       headers,
-      declared.digest,
+      &prepared,
       out,
     )?;
     self.begin(true);
@@ -1725,7 +1726,8 @@ impl Connection<Server, Tunnel> {
     if matches!(handshake.version, Version::Http10) {
       return Err(Error::InvalidState(INTERIM_NEEDS_HTTP_11));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     if declared.transfer_encoding > 0 || declared.content_length_lines > 0 {
       return Err(Error::InvalidState(INTERIM_HAS_NO_FRAMING));
     }
@@ -1737,7 +1739,7 @@ impl Connection<Server, Tunnel> {
       return Err(Error::InvalidState(INTERIM_STATES_NO_CLOSE));
     }
 
-    let written = encode_status_head(code, b"", headers, declared.digest, out)?;
+    let written = encode_prepared_status_head(code, b"", headers, &prepared, out)?;
     // Committed. The handshake does not move — an interim response is a fact
     // about one still being decided — except that a 100 discharges §7.8's order.
     if code == CONTINUE {
@@ -1783,7 +1785,8 @@ impl Connection<Server, Tunnel> {
     if handshake.interim_owed {
       return Err(Error::InvalidState(CONTINUE_BEFORE_SWITCH));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     if declared.transfer_encoding > 0 || declared.content_length_lines > 0 {
       return Err(Error::InvalidState(SWITCH_HAS_NO_FRAMING));
     }
@@ -1799,22 +1802,22 @@ impl Connection<Server, Tunnel> {
       return Err(Error::InvalidState(TAKEOVER_STATES_NO_CLOSE));
     }
     let written = if handshake.connect {
-      encode_status_head(
+      encode_prepared_status_head(
         CONNECTION_ESTABLISHED,
         ESTABLISHED_REASON,
         headers,
-        declared.digest,
+        &prepared,
         out,
       )?
     } else {
       if !declared.offers_a_protocol() {
         return Err(Error::InvalidState(SWITCH_NEEDS_BOTH_HALVES));
       }
-      encode_status_head(
+      encode_prepared_status_head(
         SWITCHING_PROTOCOLS,
         SWITCHING_REASON,
         headers,
-        declared.digest,
+        &prepared,
         out,
       )?
     };
@@ -1917,10 +1920,11 @@ impl Connection<Server, Tunnel> {
     if matches!(code, 100..=199) {
       return Err(Error::InvalidState(NOT_INTERIM));
     }
-    let declared = declared(headers)?;
-    no_content(&declared)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
+    no_content(declared)?;
 
-    let written = encode_status_head(code, reason, headers, declared.digest, out)?;
+    let written = encode_prepared_status_head(code, reason, headers, &prepared, out)?;
     // Committed, and spent: the handshake is over either way.
     self.tunnel = TunnelPhase::Refused;
     Ok(written)

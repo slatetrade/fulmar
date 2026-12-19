@@ -147,8 +147,8 @@ use core::hint::black_box;
 
 use h1_proto::{
   __no_panic_internals::{
-    charge, encode_request_head, find_head_end, head_digest, headroom, overruns, parse_chunk_size,
-    parse_request_line, parse_status_line, scan_head, widen,
+    charge, encode_request_head, encode_status_head_slice, find_head_end, head_digest, headroom,
+    overruns, parse_chunk_size, parse_request_line, parse_status_line, scan_head, widen,
   },
   BodyPlan, Error, MAX_HEAD_BYTES, OwnedHead, PayloadFraming, Target, target_uri,
 };
@@ -834,6 +834,113 @@ fn target_uri_runs_clean() {
       "{target:?}"
     );
   }
+}
+
+// ── slice status-head encoder ─────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `head::encode::encode_status_head_slice` — the single-pass slice
+  /// response-head encoder using checked bulk `copy_from_slice` and fixed-width
+  /// array writes.
+  fn shim_encode_status_head_slice(
+    code: u16,
+    reason: &[u8],
+    headers: &[(&str, &[u8])],
+    out: &mut [u8],
+  ) -> Result<usize, Error> {
+    encode_status_head_slice(code, reason, headers, out)
+  }
+}
+
+#[test]
+fn encode_status_head_slice_is_panic_free() {
+  const HEADERS: &[(&str, &[u8])] = &[("Content-Length", b"0"), ("Server", b"fulmar")];
+  const EXPECTED_NEED: usize =
+    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nServer: fulmar\r\n\r\n".len();
+  const BAD_NAME: &[(&str, &[u8])] = &[("Bad Name", b"x")];
+  const BAD_VALUE: &[(&str, &[u8])] = &[("X-Test", b"bad\r\nvalue")];
+  let mut room = [0u8; 128];
+  let mut short = [0u8; 8];
+  let mut empty = [0u8; 0];
+
+  assert_eq!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"OK"),
+      black_box(HEADERS),
+      black_box(&mut room),
+    ),
+    Ok(EXPECTED_NEED)
+  );
+  assert_eq!(
+    shim_encode_status_head_slice(
+      black_box(101),
+      black_box(b""),
+      black_box(&[]),
+      black_box(&mut room),
+    ),
+    Ok(b"HTTP/1.1 101 \r\n\r\n".len())
+  );
+  assert_eq!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"OK"),
+      black_box(HEADERS),
+      black_box(&mut short),
+    ),
+    Err(Error::BufferTooSmall {
+      need: EXPECTED_NEED,
+      have: 8,
+    })
+  );
+  assert_eq!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"OK"),
+      black_box(HEADERS),
+      black_box(&mut empty),
+    ),
+    Err(Error::BufferTooSmall {
+      need: EXPECTED_NEED,
+      have: 0,
+    })
+  );
+  assert!(
+    shim_encode_status_head_slice(
+      black_box(999),
+      black_box(b"Odd"),
+      black_box(HEADERS),
+      black_box(&mut room),
+    )
+    .is_err()
+  );
+  assert!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"Bad\r\n"),
+      black_box(HEADERS),
+      black_box(&mut room),
+    )
+    .is_err()
+  );
+  assert!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"OK"),
+      black_box(BAD_NAME),
+      black_box(&mut room),
+    )
+    .is_err()
+  );
+  assert!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"OK"),
+      black_box(BAD_VALUE),
+      black_box(&mut room),
+    )
+    .is_err()
+  );
 }
 
 // ── request-head encoder ──────────────────────────────────────────────────────

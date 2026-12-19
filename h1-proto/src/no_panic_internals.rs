@@ -83,6 +83,44 @@ pub fn encode_request_head(
   crate::head::encode::encode_request_head(method, target, headers, expect, out)
 }
 
+/// Forwards to `crate::head::encode::encode_status_head_slice` over a
+/// slice-backed header supplier prepared in one pass.
+#[inline]
+pub fn encode_status_head_slice(
+  code: u16,
+  reason: &[u8],
+  headers: &[(&str, &[u8])],
+  out: &mut [u8],
+) -> Result<usize, Error> {
+  let Some(slice) = crate::head::Headers::__as_slice(headers) else {
+    return Err(Error::InvalidState("not a slice"));
+  };
+  let mut fault = None;
+  let mut fields_len = 0usize;
+  slice.for_each_pair(|name, value| {
+    let name_bytes = name.as_bytes();
+    if fault.is_none()
+      && let Err(detail) = crate::head::encode::validate_outbound_field(name_bytes, value)
+    {
+      fault = Some(detail);
+    }
+    fields_len = fields_len.saturating_add(crate::head::encode::field_line_wire_len(
+      name_bytes.len(),
+      value.len(),
+    ));
+  });
+  crate::head::encode::encode_status_head_slice(
+    code,
+    reason,
+    crate::head::encode::PreparedSlice {
+      slice,
+      fault,
+      fields_len,
+    },
+    out,
+  )
+}
+
 /// Forwards to `crate::head::scan_head` — the bounded one-pass field-section
 /// scan.
 ///
