@@ -62,3 +62,20 @@ fn slab_store_dynamic_insert_lookup_remove() {
   assert_eq!(store.len(), 1001);
   assert_eq!(store.capacity(), None);
 }
+
+#[test]
+fn array_store_reinsert_existing_id_at_capacity_succeeds() {
+  // Exclusion: an at-capacity ArrayStore rejects a new ID, but re-inserting an
+  // already-present ID updates it in place without growing len.
+  let mut store: ArrayStore<'_, u32, 2> = ArrayStore::new();
+  let a = StreamId::new(0);
+  let b = StreamId::new(4);
+  let c = StreamId::new(8);
+  assert!(store.insert(a, 10).is_ok());
+  assert!(store.insert(b, 20).is_ok());
+  assert_eq!(store.insert(c, 30), Err(30));
+  assert!(store.insert(a, 99).is_ok());
+  assert_eq!(store.len(), 2);
+  assert_eq!(store.get(a), Some(&99));
+  assert_eq!(store.get(b), Some(&20));
+}

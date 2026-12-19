@@ -668,3 +668,127 @@ fn data_after_trailers_is_frame_unexpected() {
   // scratch), so match the error rather than `unwrap_err()` (which needs `Ok: Debug`).
   assert!(matches!(items.next(), Err(H3Error::FrameUnexpected)));
 }
+
+#[test]
+fn unknown_frame_is_skipped_in_leading_done_body_and_after_trailers() {
+  // Exclusion: GREASE / unknown extension frames (e.g. type 0x21) are skipped in every
+  // phase — including LeadingDone (after complete_leading, before DATA), Body, and
+  // Trailers (where DATA and HEADERS are forbidden).
+  let mut s = Stream::new();
+  let mut scratch = [0u8; 256];
+
+  // Leading HEADERS -> complete_leading() puts FSM in Phase::LeadingDone.
+  let initial = [0x01, 0x03, 0x00, 0x00, 0xd1];
+  {
+    let mut items = s.handle(&initial, &mut scratch);
+    assert!(matches!(
+      items.next().expect("ok").expect("some"),
+      StreamItem::Headers {
+        kind: HeadersKind::Initial,
+        ..
+      }
+    ));
+    assert!(items.next().expect("ok").is_none());
+  }
+  s.complete_leading();
+
+  // Unknown frame in LeadingDone, then DATA, then unknown in Body, then Trailers,
+  // then unknown in Trailers.
+  let wire = [
+    0x21, 0x02, 0xaa, 0xbb, // GREASE in LeadingDone
+    0x00, 0x02, b'o', b'k', // DATA (moves to Body)
+    0x21, 0x01, 0xcc, // GREASE in Body
+    0x01, 0x03, 0x00, 0x00, 0xd1, // Trailers (moves to Trailers)
+    0x21, 0x03, 0x01, 0x02,
+    0x03, // GREASE after Trailers (excluded from nothing-after-trailers)
+  ];
+  {
+    let mut items = s.handle(&wire, &mut scratch);
+    assert!(matches!(
+      items.next().expect("ok").expect("some"),
+      StreamItem::Data(b) if b == b"ok"
+    ));
+    assert!(matches!(
+      items.next().expect("ok").expect("some"),
+      StreamItem::Headers {
+        kind: HeadersKind::Trailers,
+        ..
+      }
+    ));
+    assert!(items.next().expect("ok").is_none());
+  }
+  assert_eq!(s.fin(), Ok(()));
+}
+
+#[test]
+fn non_first_headers_excluded_from_eager_qpack_validation_in_advance() {
+  // Exclusion: `Items::advance` eager-validates the first HEADERS section, but skips
+  // eager QPACK decode on subsequent sections (`headers_seen == true`) so higher layers
+  // can enforce placement rules before decoding the payload.
+  let mut scratch = [0u8; 256];
+  // Malformed QPACK section: RIC=1 (dynamic table reference).
+  let bad_headers = [0x01, 0x02, 0x01, 0x00];
+
+  // Control: as the FIRST HEADERS section, `advance` rejects it eagerly.
+  {
+    let mut s = Stream::new();
+    let mut items = s.handle(&bad_headers, &mut scratch);
+    assert!(matches!(
+      items.advance(),
+      Err(AdvanceError::Protocol(H3Error::QpackDecompressionFailed))
+    ));
+  }
+
+  // Excluded case 1: repeated leading HEADERS (second Initial) defers QPACK decode.
+  {
+    let mut s = Stream::new();
+    let mut wire = std::vec::Vec::new();
+    wire.extend_from_slice(&[0x01, 0x03, 0x00, 0x00, 0xd1]); // valid first Initial
+    wire.extend_from_slice(&bad_headers); // malformed second Initial
+    let mut items = s.handle(&wire, &mut scratch);
+    assert!(matches!(
+      items.advance(),
+      Ok(Some(Advanced::Headers {
+        kind: HeadersKind::Initial,
+        ..
+      }))
+    ));
+    let acc_end = match items.advance() {
+      Ok(Some(Advanced::Headers {
+        acc_end,
+        kind: HeadersKind::Initial,
+      })) => acc_end,
+      _ => panic!("second Initial HEADERS must defer QPACK validation past advance"),
+    };
+    assert!(matches!(
+      items.decode_buffered_headers(acc_end),
+      Err(H3Error::QpackDecompressionFailed)
+    ));
+  }
+
+  // Excluded case 2: trailing HEADERS after DATA also defers QPACK decode past advance.
+  {
+    let mut s = Stream::new();
+    let mut wire = std::vec::Vec::new();
+    wire.extend_from_slice(&[0x01, 0x03, 0x00, 0x00, 0xd1]); // valid Initial
+    wire.extend_from_slice(&[0x00, 0x01, b'a']); // DATA
+    wire.extend_from_slice(&bad_headers); // malformed Trailers
+    let mut items = s.handle(&wire, &mut scratch);
+    assert!(matches!(
+      items.advance(),
+      Ok(Some(Advanced::Headers { .. }))
+    ));
+    assert!(matches!(items.advance(), Ok(Some(Advanced::Data { .. }))));
+    let acc_end = match items.advance() {
+      Ok(Some(Advanced::Headers {
+        acc_end,
+        kind: HeadersKind::Trailers,
+      })) => acc_end,
+      _ => panic!("Trailers HEADERS must defer QPACK validation past advance"),
+    };
+    assert!(matches!(
+      items.decode_buffered_headers(acc_end),
+      Err(H3Error::QpackDecompressionFailed)
+    ));
+  }
+}

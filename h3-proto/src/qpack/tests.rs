@@ -868,4 +868,51 @@ mod decode_tests {
       Err(QpackError::DynamicReference)
     ));
   }
+
+  #[test]
+  fn decodes_static_section_with_multibyte_positive_base() {
+    // Exclusion: nonnegative Base is accepted even with a multi-byte 7-bit prefixed
+    // Delta Base (RIC=0, Sign=0, Delta Base=128 -> [0x00, 0x7f, 0x01]), whereas a
+    // negative multi-byte Base (Sign=1 -> [0x00, 0xff, 0x01]) is rejected.
+    let mut sc = [0u8; 64];
+    let mut d = decode_field_section_into(&[0x00, 0x7f, 0x01, 0xcf], &mut sc).unwrap();
+    let p = d.next().unwrap().unwrap();
+    assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+    assert!(d.next().unwrap().is_none());
+
+    assert!(matches!(
+      decode_field_section_into(&[0x00, 0xff, 0x01, 0xcf], &mut [0u8; 8]),
+      Err(QpackError::DynamicReference)
+    ));
+  }
+
+  #[test]
+  fn to_connection_h3_excludes_buffer_and_invalid_string_from_decompression_failed() {
+    use crate::error::{BufferTooSmallDetail, H3Error, TruncatedDetail};
+    // Exclusion: local decoder limits (Buffer, InvalidString) map to H3_EXCESSIVE_LOAD,
+    // while every wire decompression violation maps to QPACK_DECOMPRESSION_FAILED.
+    assert_eq!(
+      QpackError::Buffer(BufferTooSmallDetail::new(16, 4)).to_connection_h3(),
+      H3Error::ExcessiveLoad
+    );
+    assert_eq!(
+      QpackError::InvalidString.to_connection_h3(),
+      H3Error::ExcessiveLoad
+    );
+    for wire in [
+      QpackError::HuffmanPadding,
+      QpackError::HuffmanEos,
+      QpackError::HuffmanInvalid,
+      QpackError::BadInteger,
+      QpackError::Truncated(TruncatedDetail::new(1)),
+      QpackError::DynamicReference,
+      QpackError::BadStaticIndex,
+    ] {
+      assert_eq!(
+        wire.to_connection_h3(),
+        H3Error::QpackDecompressionFailed,
+        "{wire:?} must remain QPACK_DECOMPRESSION_FAILED"
+      );
+    }
+  }
 }
