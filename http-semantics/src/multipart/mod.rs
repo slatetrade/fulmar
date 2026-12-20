@@ -1100,15 +1100,61 @@ impl Events<'_> {
   fn skip_to_cr(&mut self) -> bool {
     #[cfg(all(feature = "simd", target_endian = "little"))]
     {
-      if self.input.len().saturating_sub(self.pos) >= SIMD_THRESHOLD {
-        let (pos, found) = skip_to_cr_with_level(self.input, self.pos, crate::simd_level());
-        self.pos = pos;
-        return found;
+      let mut pos = self.pos;
+      while let Some(rest) = self.input.get(pos..) {
+        // Probe the leading prefix inline with 64-bit SWAR so short part
+        // bodies inside a large buffered multipart stream hit their closing
+        // `\r\n-` without paying runtime SIMD dispatch.
+        let search = if rest.len() >= SIMD_DISPATCH_MIN {
+          rest.get(..SIMD_PREFIX_PROBE).unwrap_or(rest)
+        } else {
+          rest
+        };
+        let Some(at) = find_byte_swar(b'\r', search) else {
+          if search.len() < rest.len() {
+            let (next_pos, found) =
+              skip_to_cr_simd_dispatch(self.input, pos.saturating_add(search.len()));
+            self.pos = next_pos;
+            return found;
+          }
+          self.pos = self.input.len();
+          return false;
+        };
+        let after_cr = pos.saturating_add(at).saturating_add(1);
+        match self.input.get(after_cr) {
+          None => {
+            self.pos = after_cr;
+            return true;
+          }
+          Some(b'\n') => match self.input.get(after_cr.saturating_add(1)) {
+            None | Some(b'-') => {
+              self.pos = after_cr;
+              return true;
+            }
+            Some(b'\r') => pos = after_cr.saturating_add(1),
+            Some(_) => pos = after_cr.saturating_add(2),
+          },
+          Some(b'\r') => pos = after_cr,
+          Some(_) => pos = after_cr.saturating_add(1),
+        }
+        // After a false-positive CR inside a long stream (e.g. a binary
+        // upload), hand the remainder to a single SIMD dispatch rather than
+        // re-probing in SWAR.
+        if self.input.len().saturating_sub(pos) >= SIMD_THRESHOLD {
+          let (next_pos, found) = skip_to_cr_simd_dispatch(self.input, pos);
+          self.pos = next_pos;
+          return found;
+        }
       }
+      self.pos = self.input.len();
+      false
     }
-    let (pos, found) = skip_to_cr_swar(self.input, self.pos);
-    self.pos = pos;
-    found
+    #[cfg(not(all(feature = "simd", target_endian = "little")))]
+    {
+      let (pos, found) = skip_to_cr_swar(self.input, self.pos);
+      self.pos = pos;
+      found
+    }
   }
 
   /// Under the discontiguous feed, gives the bytes from `to` to where this
@@ -1703,10 +1749,36 @@ enum HeadStep {
   Fail(MultipartError),
 }
 
-/// Minimum slice length to enter SIMD dispatch; shorter slices stay on 64-bit
-/// SWAR with zero detection or dispatch overhead.
+/// Minimum remaining length to enter SIMD dispatch in `skip_to_cr` and
+/// `find_byte`; shorter slices stay on 64-bit SWAR with zero detection or
+/// dispatch overhead.
 #[cfg(all(feature = "simd", target_endian = "little"))]
-const SIMD_THRESHOLD: usize = 32;
+const SIMD_THRESHOLD: usize = 64;
+
+/// Leading bytes probed inline via 64-bit SWAR in `skip_to_cr` before calling
+/// out to runtime SIMD dispatch.
+#[cfg(all(feature = "simd", target_endian = "little"))]
+const SIMD_PREFIX_PROBE: usize = 64;
+
+/// Minimum remaining input length for `skip_to_cr` to bound its SWAR probe to
+/// `SIMD_PREFIX_PROBE` bytes and hand the unread remainder (`>= SIMD_THRESHOLD`)
+/// to SIMD dispatch.
+#[cfg(all(feature = "simd", target_endian = "little"))]
+const SIMD_DISPATCH_MIN: usize = 128;
+
+/// Minimum slice length to enter SIMD dispatch in `find_crlf`; shorter
+/// part-head slices stay on 64-bit SWAR with zero detection or dispatch
+/// overhead.
+#[cfg(all(feature = "simd", target_endian = "little"))]
+const FIND_CRLF_SIMD_THRESHOLD: usize = 128;
+
+/// Outlined runtime SIMD dispatch for `Events::skip_to_cr` so the framer's
+/// event loop keeps its register allocation compact for short fields.
+#[cfg(all(feature = "simd", target_endian = "little"))]
+#[cfg_attr(not(feature = "test-no-panic"), inline(never))]
+fn skip_to_cr_simd_dispatch(input: &[u8], pos: usize) -> (usize, bool) {
+  skip_to_cr_with_level(input, pos, crate::simd_level())
+}
 
 /// Moves from `pos` just past the next CR in `input` that may still begin
 /// `CRLF --boundary`, using 64-bit SWAR via [`find_byte_swar`].
@@ -1899,11 +1971,19 @@ fn find_byte_simd<S: fearless_simd::Simd>(simd: S, needle: u8, haystack: &[u8]) 
 fn find_crlf(haystack: &[u8]) -> Option<usize> {
   #[cfg(all(feature = "simd", target_endian = "little"))]
   {
-    if haystack.len() >= SIMD_THRESHOLD {
-      return find_crlf_with_level(haystack, crate::simd_level());
+    if haystack.len() >= FIND_CRLF_SIMD_THRESHOLD {
+      return find_crlf_simd_dispatch(haystack);
     }
   }
   find_crlf_swar(haystack)
+}
+
+/// Outlined runtime SIMD dispatch for `find_crlf` so `Fields::next` keeps its
+/// short-line loop compact without multi-version dispatch register pressure.
+#[cfg(all(feature = "simd", target_endian = "little"))]
+#[cfg_attr(not(feature = "test-no-panic"), inline(never))]
+fn find_crlf_simd_dispatch(haystack: &[u8]) -> Option<usize> {
+  find_crlf_with_level(haystack, crate::simd_level())
 }
 
 /// 64-bit SWAR implementation of [`find_crlf`], accelerating the CR search

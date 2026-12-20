@@ -74,7 +74,7 @@ pub const fn is_field_vchar(b: u8) -> bool {
 /// Minimum slice length to enter SIMD dispatch in [`validate_field_value`];
 /// shorter slices stay on 64-bit SWAR with zero detection or dispatch overhead.
 #[cfg(all(feature = "simd", target_endian = "little"))]
-const FIELD_VALUE_SIMD_THRESHOLD: usize = 32;
+const FIELD_VALUE_SIMD_THRESHOLD: usize = 64;
 
 /// Validates a raw field value: every byte is `field-vchar`, SP, or HTAB
 /// (RFC 9110 §5.5). CTLs — NUL, VT, FF, and in particular a bare CR or LF, which
@@ -88,13 +88,21 @@ pub fn validate_field_value(v: &[u8]) -> Result<(), usize> {
   #[cfg(all(feature = "simd", target_endian = "little"))]
   {
     if v.len() >= FIELD_VALUE_SIMD_THRESHOLD {
-      return match first_invalid_field_value_with_level(v, crate::simd_level()) {
-        None => Ok(()),
-        Some(offset) => Err(offset),
-      };
+      return validate_field_value_simd_dispatch(v);
     }
   }
   validate_field_value_swar(v)
+}
+
+/// Outlined runtime SIMD dispatch for [`validate_field_value`] so callers keep
+/// their short-field hot loops free of multi-version dispatch register pressure.
+#[cfg(all(feature = "simd", target_endian = "little"))]
+#[cfg_attr(not(feature = "test-no-panic"), inline(never))]
+fn validate_field_value_simd_dispatch(v: &[u8]) -> Result<(), usize> {
+  match first_invalid_field_value_with_level(v, crate::simd_level()) {
+    None => Ok(()),
+    Some(offset) => Err(offset),
+  }
 }
 
 /// 64-bit SWAR implementation of [`validate_field_value`], used unconditionally

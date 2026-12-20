@@ -4002,7 +4002,8 @@ fn simd_find_byte_and_find_crlf_edge_cases() {
 
   // Exact lane-0 CR in the 16-byte remainder chunk followed 8 bytes later by
   // `\n--xy--`: verifies lane 0 is never misreported as lane 8 to fabricate a
-  // closing delimiter.
+  // closing delimiter, both at 32 bytes (direct SIMD dispatch) and past the
+  // 64-byte inline SWAR prefix probe (`64 + 64` bytes before the remainder).
   let decoy_body =
     b"--xy\r\n\r\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\rbbbbbbbb\n--xy--\r\nz\r\n--xy--\r\n";
   let decoy_content = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\rbbbbbbbb\n--xy--\r\nz";
@@ -4011,6 +4012,46 @@ fn simd_find_byte_and_find_crlf_edge_cases() {
   assert!(decoy.end);
   assert_eq!(decoy.count, 1);
   assert_eq!(decoy.content(0), decoy_content);
+
+  let mut long_decoy = Buf::<256>::new();
+  long_decoy.push(b"--xy\r\n\r\n");
+  long_decoy.push(&[b'a'; 128]);
+  long_decoy.push(b"\rbbbbbbbb\n--xy--\r\nz\r\n--xy--\r\n");
+  let mut expected_long_decoy = Buf::<256>::new();
+  expected_long_decoy.push(&[b'a'; 128]);
+  expected_long_decoy.push(b"\rbbbbbbbb\n--xy--\r\nz");
+  let long_decoy_fold = fold_whole(b"xy", 64, long_decoy.as_slice());
+  assert_eq!(long_decoy_fold.error, None);
+  assert!(long_decoy_fold.end);
+  assert_eq!(long_decoy_fold.count, 1);
+  assert_eq!(long_decoy_fold.content(0), expected_long_decoy.as_slice());
+
+  // `find_crlf` above the 128-byte SIMD threshold (`127/128/129/160/192`),
+  // including false-positive CRs and CRLF at chunk boundaries.
+  for len in [127usize, 128, 129, 160, 192] {
+    let mut buf = [b'h'; 192];
+    assert_eq!(
+      find_crlf(&buf[..len]),
+      None,
+      "long find_crlf none len={len}"
+    );
+    for pos in [0usize, 31, 32, 63, 64, 95, 96, 126, len - 2] {
+      if pos + 2 <= len {
+        buf[..len].fill(b'h');
+        if pos >= 4 {
+          buf[2] = b'\r';
+          buf[pos - 1] = b'\r';
+        }
+        buf[pos] = b'\r';
+        buf[pos + 1] = b'\n';
+        assert_eq!(
+          find_crlf(&buf[..len]),
+          Some(pos),
+          "long find_crlf len={len} pos={pos}"
+        );
+      }
+    }
+  }
 }
 
 /// The scratch rows that keep their scratch on the heap: gated to the tiers
