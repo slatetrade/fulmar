@@ -3,9 +3,10 @@
 //! slot overflow, and slot reuse.
 
 use h1_proto::{
-  BodyPlan, Client, Connection, Error, General, H1Error, HeadValidation, HeaderSlots, Item,
-  MAX_HEAD_BYTES, MAX_HEADERS, ParseOptions, Server, StartLine, Target, Version,
-  parse_request_head_into, parse_response_head_into,
+  BodyPlan, Client, ClientTunnelOutcome, Connection, Error, General, H1Error, HeadValidation,
+  HeaderSlots, Item, MAX_HEAD_BYTES, MAX_HEADERS, ParseOptions, ResponseContext, Server,
+  ServerTunnelRequest, StartLine, Target, Tunnel, Version, parse_request_head_into,
+  parse_response_head_into,
 };
 use proptest::prelude::*;
 
@@ -282,7 +283,9 @@ fn strict_request_matches_connection_on_valid_malformed_and_smuggling_corpus() {
     );
   }
 
-  // Stateless parser is mode-agnostic, so valid CONNECT authority-form succeeds.
+  // Stateless parser is mode-agnostic, so valid CONNECT authority-form succeeds
+  // while portless, invalid-port, or content-carrying CONNECT heads match
+  // `Connection<Server, Tunnel>` rejections.
   let connect = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
   let mut slots = HeaderSlots::<8>::new();
   let parsed = parse_request_head_into(connect, &mut slots, ParseOptions::strict())
@@ -296,6 +299,89 @@ fn strict_request_matches_connection_on_valid_malformed_and_smuggling_corpus() {
     }
   );
   assert_eq!(parsed.consumed(), connect.len());
+}
+
+fn tunnel_parse_connect_request(input: &[u8]) -> Result<usize, H1Error> {
+  let mut conn = Connection::<Server, Tunnel>::new();
+  match conn.handle_request(input) {
+    Ok(ServerTunnelRequest::Connect { leftover, .. }) => Ok(input.len() - leftover.len()),
+    Err(Error::Protocol(err)) => Err(err),
+    other => panic!("unexpected server tunnel outcome: {other:?}"),
+  }
+}
+
+#[test]
+fn strict_connect_request_matches_tunnel_port_and_no_content_rules() {
+  let valid_connects: &[&[u8]] = &[
+    b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+    b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",
+    b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 0\r\n\r\n",
+    b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+  ];
+  for &sample in valid_connects {
+    let expected = tunnel_parse_connect_request(sample).expect("tunnel accepts valid CONNECT");
+    let outcome = stateless_parse_request(sample, ParseOptions::strict());
+    match outcome {
+      RequestOutcome::Complete { consumed, .. } => assert_eq!(consumed, expected),
+      other => panic!("expected Complete for {sample:?}, got {other:?}"),
+    }
+  }
+
+  let invalid_connects: &[&[u8]] = &[
+    b"CONNECT example.org HTTP/1.1\r\nHost: example.org\r\n\r\n",
+    b"CONNECT example.org: HTTP/1.1\r\nHost: example.org\r\n\r\n",
+    b"CONNECT example.org:0 HTTP/1.1\r\nHost: example.org:0\r\n\r\n",
+    b"CONNECT example.org:65536 HTTP/1.1\r\nHost: example.org:65536\r\n\r\n",
+    b"CONNECT [::1] HTTP/1.1\r\nHost: [::1]\r\n\r\n",
+    b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nContent-Length: 1\r\n\r\n",
+    b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+    b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nTransfer-Encoding: chunked\r\n\r\n",
+    // Validation errors take precedence over CONNECT-specific rules.
+    b"CONNECT example.org HTTP/1.1\r\n\r\n",
+    b"CONNECT example.org HTTP/1.1\r\nHost: example.org\r\nContent-Length: 1\r\n\r\n",
+    b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nContent-Length: bogus\r\n\r\n",
+  ];
+  for &sample in invalid_connects {
+    let expected =
+      tunnel_parse_connect_request(sample).expect_err("tunnel rejects invalid CONNECT");
+    assert_eq!(
+      stateless_parse_request(sample, ParseOptions::strict()),
+      RequestOutcome::Err(expected),
+      "strict CONNECT error mismatch on {sample:?}"
+    );
+  }
+}
+
+#[test]
+fn strict_repeated_framing_headers_match_connection() {
+  let samples: &[&[u8]] = &[
+    b"POST /a HTTP/1.1\r\nHost: h\r\nContent-Length: 12\r\nContent-Length: 12\r\n\r\n",
+    b"POST /a HTTP/1.1\r\nHost: h\r\nContent-Length: 12\r\nContent-Length: 13\r\n\r\n",
+    b"POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+    b"POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+    b"POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n",
+    b"POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: \r\nTransfer-Encoding: chunked\r\n\r\n",
+  ];
+  for &sample in samples {
+    assert_eq!(
+      stateless_parse_request(sample, ParseOptions::strict()),
+      conn_parse_request(sample),
+      "repeated request framing mismatch on {sample:?}"
+    );
+  }
+
+  let resp_samples: &[&[u8]] = &[
+    b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Length: 12\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Length: 13\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 12, 12\r\nContent-Length: 12\r\n\r\n",
+  ];
+  for &sample in resp_samples {
+    assert_eq!(
+      stateless_parse_response(sample, ParseOptions::strict()),
+      conn_parse_response(sample),
+      "repeated response Content-Length mismatch on {sample:?}"
+    );
+  }
 }
 
 #[test]
@@ -338,10 +424,176 @@ fn strict_response_matches_connection_on_valid_malformed_and_smuggling_corpus() 
   }
 }
 
+fn tunnel_upgrade_parse_response(input: &[u8]) -> Result<usize, H1Error> {
+  let mut conn = Connection::<Client, Tunnel>::new();
+  let mut scratch = [0u8; 128];
+  let headers: &[(&str, &[u8])] = &[
+    ("Host", b"example.com"),
+    ("Connection", b"Upgrade"),
+    ("Upgrade", b"websocket"),
+  ];
+  conn
+    .open_upgrade(&ORIGIN_ROOT, headers, &mut scratch)
+    .expect("opening upgrade succeeds");
+  match conn.handle_response(input) {
+    Ok(ClientTunnelOutcome::Switched { leftover, .. }) => Ok(input.len() - leftover.len()),
+    Err(Error::Protocol(err)) => Err(err),
+    other => panic!("unexpected upgrade tunnel response outcome: {other:?}"),
+  }
+}
+
+fn tunnel_connect_parse_response(input: &[u8]) -> Result<usize, H1Error> {
+  let mut conn = Connection::<Client, Tunnel>::new();
+  let mut scratch = [0u8; 128];
+  conn
+    .open_connect("example.com:443", HOST_ONLY, &mut scratch)
+    .expect("opening CONNECT succeeds");
+  match conn.handle_response(input) {
+    Ok(
+      ClientTunnelOutcome::Tunneled { leftover, .. }
+      | ClientTunnelOutcome::Interim { leftover, .. }
+      | ClientTunnelOutcome::Refused { leftover, .. },
+    ) => Ok(input.len() - leftover.len()),
+    Err(Error::Protocol(err)) => Err(err),
+    other => panic!("unexpected CONNECT tunnel response outcome: {other:?}"),
+  }
+}
+
+fn conn_head_parse_response(input: &[u8]) -> ResponseOutcome {
+  let mut conn = Connection::<Client, General>::new();
+  let mut scratch = [0u8; 64];
+  conn
+    .open_request(
+      "HEAD",
+      &ORIGIN_ROOT,
+      HOST_ONLY,
+      BodyPlan::None,
+      &mut scratch,
+    )
+    .expect("opening HEAD succeeds");
+  let mut items = conn.handle(input);
+  match items.next() {
+    Ok(Some(Item::Head {
+      view,
+      line: StartLine::Status(status),
+      ..
+    })) => {
+      let headers = view
+        .headers()
+        .map(|(n, v)| (n.to_owned(), v.to_vec()))
+        .collect();
+      ResponseOutcome::Complete {
+        consumed: items.consumed(),
+        version: status.version,
+        code: status.code,
+        reason: status.reason.to_vec(),
+        headers,
+      }
+    }
+    Ok(None) => ResponseOutcome::Partial,
+    Err(Error::Protocol(err)) => ResponseOutcome::Err(err),
+    other => panic!("unexpected client HEAD response outcome: {other:?}"),
+  }
+}
+
+#[test]
+fn strict_101_response_matches_connection_switch_requirements() {
+  let valid_101: &[&[u8]] = &[
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, upgrade\r\nUpgrade: \r\nUpgrade: h2c/1\r\n\r\n",
+    b"HTTP/1.0 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+  ];
+  for &sample in valid_101 {
+    let expected = tunnel_upgrade_parse_response(sample).expect("tunnel accepts valid 101");
+    match stateless_parse_response(sample, ParseOptions::strict()) {
+      ResponseOutcome::Complete { consumed, code, .. } => {
+        assert_eq!(code, 101);
+        assert_eq!(consumed, expected);
+      }
+      other => panic!("expected Complete for {sample:?}, got {other:?}"),
+    }
+  }
+
+  let invalid_101: &[&[u8]] = &[
+    b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\n\r\n",
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: \r\n\r\n",
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: /bad\r\n\r\n",
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade, close\r\nUpgrade: websocket\r\n\r\n",
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade, @\r\nUpgrade: websocket\r\n\r\n",
+    b"HTTP/1.0 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\nTransfer-Encoding: chunked\r\n\r\n",
+  ];
+  for &sample in invalid_101 {
+    let expected = tunnel_upgrade_parse_response(sample).expect_err("tunnel rejects invalid 101");
+    assert_eq!(
+      stateless_parse_response(sample, ParseOptions::strict()),
+      ResponseOutcome::Err(expected),
+      "strict 101 error mismatch on {sample:?}"
+    );
+  }
+}
+
+#[test]
+fn strict_response_context_enforces_head_and_connect_precedence() {
+  // HEAD responses ignore Content-Length / Transfer-Encoding framing faults
+  // (RFC 9112 §6.3 item 1), while HTTP/1.0 Transfer-Encoding (§6.1) still fails.
+  let head_opts = ParseOptions::strict().with_response_context(ResponseContext::Head);
+  let head_samples: &[&[u8]] = &[
+    b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nTransfer-Encoding: chunked\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: bogus\r\n\r\n",
+    b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+  ];
+  for &sample in head_samples {
+    assert_eq!(
+      stateless_parse_response(sample, head_opts),
+      conn_head_parse_response(sample),
+      "HEAD response context mismatch on {sample:?}"
+    );
+  }
+
+  // CONNECT 2xx responses ignore Content-Length / Transfer-Encoding (§6.3
+  // item 2), accept HTTP/1.0 200 without Connection: close, reject Connection:
+  // close on 2xx, reject 101 (no upgrade offered), and still validate framing
+  // on non-2xx refusals and HTTP/1.0 Transfer-Encoding.
+  let connect_opts = ParseOptions::strict().with_response_context(ResponseContext::Connect);
+  let connect_valid: &[&[u8]] = &[
+    b"HTTP/1.1 200 Connection Established\r\nContent-Length: ignored\r\n\r\n",
+    b"HTTP/1.1 200 Connection Established\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+    b"HTTP/1.0 200 Connection Established\r\n\r\n",
+    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+  ];
+  for &sample in connect_valid {
+    let expected = tunnel_connect_parse_response(sample).expect("CONNECT tunnel accepts response");
+    match stateless_parse_response(sample, connect_opts) {
+      ResponseOutcome::Complete { consumed, .. } => assert_eq!(consumed, expected),
+      other => panic!("expected Complete for CONNECT response {sample:?}, got {other:?}"),
+    }
+  }
+
+  let connect_invalid: &[&[u8]] = &[
+    b"HTTP/1.1 200 Connection Established\r\nConnection: close\r\n\r\n",
+    b"HTTP/1.1 200 Connection Established\r\nConnection: @\r\n\r\n",
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    b"HTTP/1.0 200 Connection Established\r\nTransfer-Encoding: chunked\r\n\r\n",
+  ];
+  for &sample in connect_invalid {
+    let expected =
+      tunnel_connect_parse_response(sample).expect_err("CONNECT tunnel rejects response");
+    assert_eq!(
+      stateless_parse_response(sample, connect_opts),
+      ResponseOutcome::Err(expected),
+      "CONNECT response context error mismatch on {sample:?}"
+    );
+  }
+}
+
 #[test]
 fn byte_and_header_caps_match_connection_exactly() {
   // 414 RequestLineTooLong when no CRLF appears within MAX_HEAD_BYTES.
-  let mut long_line = Vec::from(&b"GET /"[..]);
+  let mut long_line = b"GET /".to_vec();
   long_line.resize(MAX_HEAD_BYTES, b'a');
   assert_eq!(
     stateless_parse_request(&long_line, ParseOptions::strict()),
@@ -353,7 +605,7 @@ fn byte_and_header_caps_match_connection_exactly() {
   );
 
   // 431 HeadTooLarge when fields exceed MAX_HEAD_BYTES without terminating.
-  let mut long_head = Vec::from(&b"GET / HTTP/1.1\r\nHost: h\r\nX-Pad: "[..]);
+  let mut long_head = b"GET / HTTP/1.1\r\nHost: h\r\nX-Pad: ".to_vec();
   long_head.resize(MAX_HEAD_BYTES, b'p');
   assert_eq!(
     stateless_parse_request(&long_head, ParseOptions::strict()),
@@ -366,7 +618,7 @@ fn byte_and_header_caps_match_connection_exactly() {
 
   // Exact MAX_HEADERS vs MAX_HEADERS + 1.
   let build_headers = |n: usize| {
-    let mut head = Vec::from(&b"GET / HTTP/1.1\r\nHost: h\r\n"[..]);
+    let mut head = b"GET / HTTP/1.1\r\nHost: h\r\n".to_vec();
     for i in 1..n {
       head.extend_from_slice(format!("X-H{i}: v{i}\r\n").as_bytes());
     }
@@ -558,7 +810,7 @@ proptest! {
     fields in prop::collection::vec((token_name_strategy(), field_value_strategy()), 0..=12),
     cut_ratio in 0usize..=100,
   ) {
-    let mut raw = Vec::from(&b"GET /cut HTTP/1.1\r\nHost: h\r\n"[..]);
+    let mut raw = b"GET /cut HTTP/1.1\r\nHost: h\r\n".to_vec();
     for (name, val) in &fields {
       raw.extend_from_slice(name.as_bytes());
       raw.extend_from_slice(b": ");

@@ -105,7 +105,7 @@ const CONNECT_NEEDS_TUNNEL: &str = "CONNECT requires a Tunnel-mode connection";
 /// `pub(super)` so the sibling test module can pin these gates by the reason
 /// they report, and so Tunnel's 101 arm reports the same reason for the same
 /// rule.
-pub(super) const SWITCH_AFTER_CLOSE: &str = "a protocol takeover after the peer stated close";
+pub(crate) const SWITCH_AFTER_CLOSE: &str = "a protocol takeover after the peer stated close";
 
 /// RFC 9112 §9.2: a client that receives data on a connection with no outstanding
 /// request "MUST NOT consider that data to be a valid response" — message

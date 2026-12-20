@@ -40,7 +40,7 @@ pub use request_line::{RequestLine, Target};
 pub use scan::{MAX_HEAD_BYTES, MAX_HEADERS};
 pub use stateless::{
   HeadValidation, HeaderField, HeaderSlots, ParseOptions, ParsedHeaders, ParsedRequestHead,
-  ParsedResponseHead, parse_request_head_into, parse_response_head_into,
+  ParsedResponseHead, ResponseContext, parse_request_head_into, parse_response_head_into,
 };
 pub use status_line::StatusLine;
 pub use target::{TargetUri, target_uri};

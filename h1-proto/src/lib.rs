@@ -100,8 +100,8 @@ pub use event::{Event, ExchangeId, Item, Items, StartLine};
 pub use head::{
   FieldsIter, HeadValidation, HeadView, HeaderField, HeaderSlots, Headers, MAX_HEAD_BYTES,
   MAX_HEADERS, ParseOptions, ParsedHeaders, ParsedRequestHead, ParsedResponseHead, RequestLine,
-  StatusLine, Target, TargetUri, Version, parse_request_head_into, parse_response_head_into,
-  target_uri,
+  ResponseContext, StatusLine, Target, TargetUri, Version, parse_request_head_into,
+  parse_response_head_into, target_uri,
 };
 cfg_heap! {
   pub use head::OwnedHead;

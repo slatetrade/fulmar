@@ -27,12 +27,19 @@ use super::{
   status_line::{StatusLine, parse_code, parse_status_line_body},
   swar,
   version::parse_version,
-  view::HeadView,
 };
 use crate::{
+  connection::{
+    CONNECT, SWITCHING_PROTOCOLS,
+    inbound::SWITCH_AFTER_CLOSE,
+    tunnel::{
+      SWITCH_NEEDS_BOTH_HALVES, SWITCH_WAS_NEVER_OFFERED, check_connect_request_head,
+      names_a_protocol_with,
+    },
+  },
   error::H1Error,
   head::Target,
-  validate::{check_response_head, validate_request},
+  validate::{check_response_head_with, has_close_option_key, validate_request_with},
 };
 
 /// Largest head block representable in compact 16-bit [`HeaderSpan`] offsets.
@@ -81,7 +88,7 @@ impl HeaderSpan {
 
   /// Resolves the field name slice against `head`.
   #[inline]
-  fn name_in<'a>(self, head: &'a [u8]) -> Option<&'a [u8]> {
+  fn name_in(self, head: &[u8]) -> Option<&[u8]> {
     let start = usize::from(self.name_start);
     let end = start.checked_add(usize::from(self.name_len))?;
     head.get(start..end)
@@ -89,7 +96,7 @@ impl HeaderSpan {
 
   /// Resolves the trimmed field value slice against `head`.
   #[inline]
-  fn value_in<'a>(self, head: &'a [u8]) -> Option<&'a [u8]> {
+  fn value_in(self, head: &[u8]) -> Option<&[u8]> {
     let start = usize::from(self.value_start);
     let end = start.checked_add(usize::from(self.value_len))?;
     head.get(start..end)
@@ -97,7 +104,7 @@ impl HeaderSpan {
 
   /// Resolves both name and value slices against `head`.
   #[inline]
-  fn field<'a>(self, head: &'a [u8]) -> Option<HeaderField<'a>> {
+  fn field(self, head: &[u8]) -> Option<HeaderField<'_>> {
     Some(HeaderField {
       name: self.name_in(head)?,
       value: self.value_in(head)?,
@@ -201,10 +208,12 @@ pub enum HeadValidation {
   /// Enforces `tchar` method and field names, `field-value` and
   /// `reason-phrase` CTL/DEL rejection, strict CRLF-only line termination,
   /// single-SP start lines, full RFC 9112 §3.2 `Target` grammar, target-method
-  /// pairing, RFC 9112 §3.2 `Host` cardinality and authority syntax, HTTP/1.0
-  /// `Transfer-Encoding` prohibition, `Content-Length` / `Transfer-Encoding`
-  /// conflict rejection, multi-`Content-Length` agreement, and
-  /// `Transfer-Encoding` coding list checks.
+  /// pairing, RFC 9110 §9.3.6 `CONNECT` port and no-content rules, RFC 9112
+  /// §3.2 `Host` cardinality and authority syntax, HTTP/1.0 `Transfer-Encoding`
+  /// prohibition, `Content-Length` / `Transfer-Encoding` conflict rejection
+  /// with RFC 9112 §6.3 [`ResponseContext`] precedence, multi-`Content-Length`
+  /// agreement, `Transfer-Encoding` coding list checks, and RFC 9110 §7.8
+  /// `101 Switching Protocols` upgrade and close-option rules.
   #[default]
   Strict,
   /// Single-pass raw SWAR framing for trusted internal hops where the caller
@@ -230,18 +239,46 @@ pub enum HeadValidation {
   Relaxed,
 }
 
+/// Request-method context for validating an HTTP/1.x response head under
+/// [`HeadValidation::Strict`].
+///
+/// RFC 9112 §6.3 places responses to `HEAD` requests (item 1) and `2xx`
+/// responses to `CONNECT` requests (item 2) ahead of `Content-Length` and
+/// `Transfer-Encoding` framing checks. Supplying the originating request's
+/// method context lets [`parse_response_head_into`] apply the exact RFC 9112
+/// §6.3 precedence without weakening strict validation.
+///
+/// Ignored by [`parse_request_head_into`] and under [`HeadValidation::Relaxed`].
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ResponseContext {
+  /// Response to an ordinary request (neither `HEAD` nor `CONNECT`).
+  #[default]
+  Ordinary,
+  /// Response to a `HEAD` request (RFC 9112 §6.3 item 1: always bodiless, so
+  /// `Content-Length` and `Transfer-Encoding` framing checks are skipped while
+  /// HTTP/1.0 `Transfer-Encoding` and `101` rules still apply).
+  Head,
+  /// Response to a `CONNECT` request (RFC 9112 §6.3 item 2: `2xx` responses
+  /// establish a tunnel, ignore `Content-Length` and `Transfer-Encoding`, and
+  /// reject `Connection: close`; `101` is rejected because `CONNECT` offers no
+  /// upgrade protocol).
+  Connect,
+}
+
 /// Configuration for [`parse_request_head_into`] and
 /// [`parse_response_head_into`].
 ///
 /// Defaults to [`ParseOptions::strict`], matching the crate's built-in limits
-/// ([`MAX_HEAD_BYTES`], [`MAX_HEADERS`], and 4 leading empty lines on
-/// requests).
+/// ([`MAX_HEAD_BYTES`], [`MAX_HEADERS`], 4 leading empty lines on requests, and
+/// [`ResponseContext::Ordinary`] on responses).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct ParseOptions {
   validation: HeadValidation,
   max_head_bytes: usize,
   max_headers: usize,
   leading_empty_lines: usize,
+  response_context: ResponseContext,
 }
 
 impl ParseOptions {
@@ -254,6 +291,7 @@ impl ParseOptions {
       max_head_bytes: MAX_HEAD_BYTES,
       max_headers: MAX_HEADERS,
       leading_empty_lines: MAX_LEADING_EMPTY_LINES,
+      response_context: ResponseContext::Ordinary,
     }
   }
 
@@ -268,6 +306,7 @@ impl ParseOptions {
       max_head_bytes: MAX_HEAD_BYTES,
       max_headers: MAX_HEADERS,
       leading_empty_lines: MAX_LEADING_EMPTY_LINES,
+      response_context: ResponseContext::Ordinary,
     }
   }
 
@@ -326,6 +365,20 @@ impl ParseOptions {
     }
   }
 
+  /// Sets the [`ResponseContext`] used by [`parse_response_head_into`] under
+  /// [`HeadValidation::Strict`].
+  ///
+  /// Defaults to [`ResponseContext::Ordinary`]. Ignored by
+  /// [`parse_request_head_into`] and under [`HeadValidation::Relaxed`].
+  #[inline]
+  #[must_use]
+  pub const fn with_response_context(self, response_context: ResponseContext) -> Self {
+    Self {
+      response_context,
+      ..self
+    }
+  }
+
   /// Returns the configured [`HeadValidation`] mode.
   #[inline]
   #[must_use]
@@ -353,6 +406,13 @@ impl ParseOptions {
   #[must_use]
   pub const fn leading_empty_lines(&self) -> usize {
     self.leading_empty_lines
+  }
+
+  /// Returns the configured [`ResponseContext`] for strict response parsing.
+  #[inline]
+  #[must_use]
+  pub const fn response_context(&self) -> ResponseContext {
+    self.response_context
   }
 }
 
@@ -500,6 +560,21 @@ impl<'a> Iterator for MatchingSlotHeaders<'a, '_, '_> {
 }
 
 impl FusedIterator for MatchingSlotHeaders<'_, '_, '_> {}
+
+/// Yields every value in `spans` whose field name matches `needle` ASCII
+/// case-insensitively, without re-scanning the wire block.
+#[inline]
+fn matching_span_values<'a, 's, 'n>(
+  head: &'a [u8],
+  spans: &'s [HeaderSpan],
+  needle: &'n str,
+) -> MatchingSlotHeaders<'a, 's, 'n> {
+  MatchingSlotHeaders {
+    head,
+    spans: spans.iter(),
+    needle: needle.as_bytes(),
+  }
+}
 
 /// Result of parsing an HTTP/1.1 request head with [`parse_request_head_into`].
 ///
@@ -691,11 +766,12 @@ impl core::fmt::Debug for ParsedResponseHead<'_, '_> {
 ///
 /// Under [`HeadValidation::Strict`] (the default), every syntax and
 /// anti-smuggling rule enforced by [`Connection`](crate::Connection) on a
-/// request head applies (excluding mode-specific `CONNECT` rejection, because
-/// this entry point is stateless and mode-agnostic). Under
-/// [`HeadValidation::Relaxed`], key-field folding and per-byte field-name,
-/// field-value, and target-grammar checks are skipped for trusted internal
-/// hops; see [`HeadValidation::Relaxed`] for exact guarantees.
+/// request head applies, including RFC 9110 §9.3.6 `CONNECT` port and
+/// no-content requirements (excluding mode-specific `General` refusal of valid
+/// `CONNECT` requests, because this entry point is stateless and
+/// mode-agnostic). Under [`HeadValidation::Relaxed`], key-field folding and
+/// per-byte field-name, field-value, and target-grammar checks are skipped for
+/// trusted internal hops; see [`HeadValidation::Relaxed`] for exact guarantees.
 ///
 /// # Errors
 ///
@@ -739,12 +815,16 @@ pub fn parse_request_head_into<'a, 's, const N: usize>(
 ///   `options`. `slots` is cleared (`slots.is_empty()`).
 ///
 /// Under [`HeadValidation::Strict`] (the default), full RFC 9112 / RFC 9110
-/// response head syntax and framing checks run (HTTP/1.0 `Transfer-Encoding`
-/// prohibition, `Content-Length` / `Transfer-Encoding` conflict on non-1xx /
-/// 204 / 304 responses, and `Content-Length` syntax and multi-line agreement).
-/// Under [`HeadValidation::Relaxed`], key-field folding and per-byte
-/// field-name, field-value, and reason-phrase checks are skipped for trusted
-/// internal hops; see [`HeadValidation::Relaxed`] for exact guarantees.
+/// response head syntax, framing, and takeover checks run: HTTP/1.0
+/// `Transfer-Encoding` prohibition, RFC 9112 §6.3 framing precedence for
+/// `options.response_context()` (`Ordinary`, `Head`, or `Connect`),
+/// `Content-Length` / `Transfer-Encoding` conflict rejection, `Content-Length`
+/// syntax and multi-line agreement, RFC 9110 §7.8 `101 Switching Protocols`
+/// upgrade and close-option checks (leaving offer matching to the exchange
+/// layer), and close-option rejection on `2xx` responses to `CONNECT`. Under
+/// [`HeadValidation::Relaxed`], key-field folding and per-byte field-name,
+/// field-value, and reason-phrase checks are skipped for trusted internal hops;
+/// see [`HeadValidation::Relaxed`] for exact guarantees.
 ///
 /// # Errors
 ///
@@ -829,7 +909,7 @@ fn defer_head_error<T>(
 struct ScannedStrict<'a> {
   block: &'a [u8],
   start_line_body: &'a [u8],
-  start_line_end: u32,
+  start_line_end: usize,
   field_count: usize,
   key: KeyFields,
 }
@@ -871,9 +951,6 @@ fn scan_head_strict<'a, const N: usize>(
         if body.is_empty() {
           let end_of_head = at.saturating_add(end);
           let Some(block) = region.get(..end_of_head) else {
-            return Err(H1Error::HeadTooLarge(max_head_bytes));
-          };
-          let Ok(start_line_end) = u32::try_from(start_line_end) else {
             return Err(H1Error::HeadTooLarge(max_head_bytes));
           };
           return Ok(Some(ScannedStrict {
@@ -958,17 +1035,18 @@ fn parse_request_head_strict<'a, 's, const N: usize>(
   };
 
   let request_line = parse_request_line_body(scanned.start_line_body)?;
-  let Ok(field_count_u16) = u16::try_from(scanned.field_count) else {
-    return Err(H1Error::TooManyHeaders(max_headers));
-  };
-  let view = HeadView::new(
-    scanned.block,
+  let populated = slots.spans.get(..scanned.field_count).unwrap_or_default();
+  let (framing, _directives) = validate_request_with(
+    &request_line,
     scanned.start_line_end,
-    field_count_u16,
-    scanned.key,
-    None,
-  );
-  let _ = validate_request(&request_line, &view)?;
+    &scanned.key,
+    |span| span.value_in(scanned.block),
+    || matching_span_values(scanned.block, populated, "transfer-encoding"),
+    || matching_span_values(scanned.block, populated, "content-length"),
+  )?;
+  if request_line.method == CONNECT {
+    check_connect_request_head(&request_line, framing)?;
+  }
 
   slots.len = scanned.field_count;
   Ok(Some(ParsedRequestHead {
@@ -992,17 +1070,39 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
   };
 
   let status_line = parse_status_line_body(scanned.start_line_body)?;
-  let Ok(field_count_u16) = u16::try_from(scanned.field_count) else {
-    return Err(H1Error::TooManyHeaders(max_headers));
+  let (req_method_head, req_connect) = match options.response_context {
+    ResponseContext::Ordinary => (false, false),
+    ResponseContext::Head => (true, false),
+    ResponseContext::Connect => (false, true),
   };
-  let view = HeadView::new(
-    scanned.block,
-    scanned.start_line_end,
-    field_count_u16,
-    scanned.key,
-    None,
-  );
-  check_response_head(&status_line, &view, false, false)?;
+  let populated = slots.spans.get(..scanned.field_count).unwrap_or_default();
+  let _ = check_response_head_with(
+    &status_line,
+    &scanned.key,
+    req_method_head,
+    req_connect,
+    |span| span.value_in(scanned.block),
+    || matching_span_values(scanned.block, populated, "content-length"),
+  )?;
+  if status_line.code == SWITCHING_PROTOCOLS {
+    if req_connect {
+      return Err(H1Error::Framing(SWITCH_WAS_NEVER_OFFERED));
+    }
+    if has_close_option_key(&scanned.key) {
+      return Err(H1Error::Framing(SWITCH_AFTER_CLOSE));
+    }
+    if !names_a_protocol_with(
+      &scanned.key,
+      matching_span_values(scanned.block, populated, "upgrade"),
+    ) {
+      return Err(H1Error::Framing(SWITCH_NEEDS_BOTH_HALVES));
+    }
+  } else if req_connect
+    && matches!(status_line.code, 200..=299)
+    && has_close_option_key(&scanned.key)
+  {
+    return Err(H1Error::Framing(SWITCH_AFTER_CLOSE));
+  }
 
   slots.len = scanned.field_count;
   Ok(Some(ParsedResponseHead {
@@ -1462,20 +1562,24 @@ mod tests {
     assert_eq!(strict.max_head_bytes(), MAX_HEAD_BYTES);
     assert_eq!(strict.max_headers(), MAX_HEADERS);
     assert_eq!(strict.leading_empty_lines(), MAX_LEADING_EMPTY_LINES);
+    assert_eq!(strict.response_context(), ResponseContext::Ordinary);
 
     let relaxed = ParseOptions::relaxed();
     assert_eq!(relaxed.validation(), HeadValidation::Relaxed);
     assert_eq!(relaxed.max_head_bytes(), MAX_HEAD_BYTES);
+    assert_eq!(relaxed.response_context(), ResponseContext::Ordinary);
 
     let custom = ParseOptions::strict()
       .with_validation(HeadValidation::Relaxed)
       .with_max_head_bytes(usize::MAX)
       .with_max_headers(12)
-      .with_leading_empty_lines(0);
+      .with_leading_empty_lines(0)
+      .with_response_context(ResponseContext::Connect);
     assert_eq!(custom.validation(), HeadValidation::Relaxed);
     assert_eq!(custom.max_head_bytes(), MAX_SLOT_HEAD_BYTES);
     assert_eq!(custom.max_headers(), 12);
     assert_eq!(custom.leading_empty_lines(), 0);
+    assert_eq!(custom.response_context(), ResponseContext::Connect);
   }
 
   #[test]

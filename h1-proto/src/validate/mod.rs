@@ -28,7 +28,10 @@ use crate::{
     QuotedScan, eq_ignore_ascii, is_valid_authority, list_elements, scan_quoted,
     scan_quoted_after_join, skip_ows, token_end,
   },
-  head::{HeadView, RequestLine, StatusLine, Target, Version},
+  head::{
+    HeadView, RequestLine, StatusLine, Target, Version,
+    scan::{FieldSpan, KeyFields},
+  },
 };
 
 /// How the message body is delimited. RFC 9112 §6.3, branch for branch.
@@ -162,16 +165,46 @@ pub(crate) fn validate_request(
   rl: &RequestLine<'_>,
   v: &HeadView<'_>,
 ) -> Result<(BodyFraming, HeadDirectives), H1Error> {
-  check_target_method(rl)?;
-  check_host(rl.version, v)?;
-  let framing = request_framing(rl.version, v)?;
+  validate_request_with(
+    rl,
+    v.start_line_bytes().len(),
+    v.key_fields(),
+    |span| v.key_value(span),
+    || v.header_all("transfer-encoding"),
+    || v.header_all("content-length"),
+  )
+}
 
-  let mut directives = connection_directives(rl.version, v);
+/// Shared implementation of [`validate_request`] accepting caller-supplied
+/// key-field lookup and repeated-field iterators so span-indexed parsers avoid
+/// re-scanning the wire block when framing fields repeat.
+pub(crate) fn validate_request_with<'a, TeIter, ClIter>(
+  rl: &RequestLine<'_>,
+  start_line_len: usize,
+  key: &KeyFields,
+  key_value: impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_te: impl FnOnce() -> TeIter,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<(BodyFraming, HeadDirectives), H1Error>
+where
+  TeIter: Iterator<Item = &'a [u8]>,
+  ClIter: Iterator<Item = &'a [u8]>,
+{
+  check_target_method(rl)?;
+  check_host_with(
+    rl.version,
+    start_line_len,
+    key,
+    key.host.and_then(&key_value),
+  )?;
+  let framing = request_framing_with(rl.version, key, &key_value, repeated_te, repeated_cl)?;
+
+  let mut directives = connection_directives_key(rl.version, key);
   // DERIVED here, from a value the scan has finished accumulating — the
   // accumulator carries provisional facts and the malformed verdict across
   // every field line and across §5.2's join, and this is the first point at
   // which the whole combined value is known to be complete.
-  let expect = v.key_fields().expect;
+  let expect = key.expect;
   if !is_http_10(rl.version) {
     directives.expect_continue = expect.expects_continue();
   }
@@ -336,7 +369,30 @@ fn check_response_head_cl(
   req_method_head: bool,
   req_connect: bool,
 ) -> Result<Option<u64>, H1Error> {
-  let key = v.key_fields();
+  check_response_head_with(
+    sl,
+    v.key_fields(),
+    req_method_head,
+    req_connect,
+    |span| v.key_value(span),
+    || v.header_all("content-length"),
+  )
+}
+
+/// Shared implementation of [`check_response_head`] accepting caller-supplied
+/// key-field lookup and a repeated `Content-Length` iterator so span-indexed
+/// parsers avoid re-scanning the wire block.
+pub(crate) fn check_response_head_with<'a, ClIter>(
+  sl: &StatusLine<'_>,
+  key: &KeyFields,
+  req_method_head: bool,
+  req_connect: bool,
+  key_value: impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<Option<u64>, H1Error>
+where
+  ClIter: Iterator<Item = &'a [u8]>,
+{
   let has_te = key.transfer_encoding_count > 0;
   let has_cl = key.content_length_count > 0;
 
@@ -351,8 +407,8 @@ fn check_response_head_cl(
   if bodiless_response(sl.code, req_method_head, req_connect) {
     return Ok(None);
   }
-  // Item 3, whose request twin is in `request_framing`: one rule, one constant,
-  // and neither direction resolves the pair by ignoring a field.
+  // Item 3, whose request twin is in `request_framing_with`: one rule, one
+  // constant, and neither direction resolves the pair by ignoring a field.
   if has_te && has_cl {
     return Err(H1Error::Framing(TE_WITH_CONTENT_LENGTH));
   }
@@ -360,7 +416,7 @@ fn check_response_head_cl(
   // length this recipient cannot read is one the next recipient may read
   // differently (§11.1).
   if has_cl {
-    return Ok(Some(content_length(v)?));
+    return Ok(Some(content_length_with(key, &key_value, repeated_cl)?));
   }
   Ok(None)
 }
@@ -523,8 +579,12 @@ pub(crate) fn host_value_is_valid(value: &[u8]) -> bool {
 /// no authority component MUST send `Host` with an empty field value, and the
 /// authority grammar is non-empty-strict, so testing it first would reject a
 /// conformant request. Only a NON-empty value is put to the grammar.
-fn check_host(version: Version, v: &HeadView<'_>) -> Result<(), H1Error> {
-  let key = v.key_fields();
+fn check_host_with(
+  version: Version,
+  start_line_len: usize,
+  key: &KeyFields,
+  host_value: Option<&[u8]>,
+) -> Result<(), H1Error> {
   let Some(span) = key.host else {
     if is_http_10(version) {
       return Ok(());
@@ -532,7 +592,7 @@ fn check_host(version: Version, v: &HeadView<'_>) -> Result<(), H1Error> {
     // Where the missing field belongs: the first byte past the request-line is
     // where the field section starts.
     return Err(malformed(
-      v.start_line_bytes().len(),
+      start_line_len,
       "HTTP/1.1 request has no Host field",
     ));
   };
@@ -541,10 +601,10 @@ fn check_host(version: Version, v: &HeadView<'_>) -> Result<(), H1Error> {
   if key.host_count > 1 {
     return Err(malformed(span.value_at(), "more than one Host field line"));
   }
-  // A span that does not resolve cannot happen for a view over the block it was
-  // scanned from; it is answered as an invalid value rather than as the empty
-  // one, which is the legal case.
-  let Some(value) = v.key_value(span) else {
+  // A span that does not resolve cannot happen for a block it was scanned from;
+  // it is answered as an invalid value rather than as the empty one, which is
+  // the legal case.
+  let Some(value) = host_value else {
     return Err(malformed(span.value_at(), "invalid Host field value"));
   };
   if !host_value_is_valid(value) {
@@ -555,8 +615,17 @@ fn check_host(version: Version, v: &HeadView<'_>) -> Result<(), H1Error> {
 
 /// The RFC 9112 §6.3 framing decision for a request: items 3-4 (`chunked`),
 /// items 5-6 (`Content-Length`), then item 7 (no body).
-fn request_framing(version: Version, v: &HeadView<'_>) -> Result<BodyFraming, H1Error> {
-  let key = v.key_fields();
+fn request_framing_with<'a, TeIter, ClIter>(
+  version: Version,
+  key: &KeyFields,
+  key_value: &impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_te: impl FnOnce() -> TeIter,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<BodyFraming, H1Error>
+where
+  TeIter: Iterator<Item = &'a [u8]>,
+  ClIter: Iterator<Item = &'a [u8]>,
+{
   let has_te = key.transfer_encoding_count > 0;
   let has_cl = key.content_length_count > 0;
 
@@ -569,7 +638,7 @@ fn request_framing(version: Version, v: &HeadView<'_>) -> Result<BodyFraming, H1
     if has_cl {
       return Err(H1Error::Framing(TE_WITH_CONTENT_LENGTH));
     }
-    return match codings(v) {
+    return match codings_with(key, key_value, repeated_te) {
       Codings::Chunked => Ok(BodyFraming::Chunked),
       Codings::NotFramed(what) => Err(H1Error::Framing(what)),
       Codings::ChunkedUndecodable(what) | Codings::Undecodable(what) => {
@@ -578,7 +647,11 @@ fn request_framing(version: Version, v: &HeadView<'_>) -> Result<BodyFraming, H1
     };
   }
   if has_cl {
-    return Ok(BodyFraming::ContentLength(content_length(v)?));
+    return Ok(BodyFraming::ContentLength(content_length_with(
+      key,
+      key_value,
+      repeated_cl,
+    )?));
   }
   // Item 7, and the note under item 8: a request is never close-delimited.
   Ok(BodyFraming::None)
@@ -609,7 +682,12 @@ fn request_framing(version: Version, v: &HeadView<'_>) -> Result<BodyFraming, H1
 /// conservative reading [`ends_persistence`] takes and for the same reason — we
 /// cannot know what the peer asked for, and a takeover is not a place to guess.
 pub(crate) fn has_close_option(v: &HeadView<'_>) -> bool {
-  let key = v.key_fields();
+  has_close_option_key(v.key_fields())
+}
+
+/// Key-field predicate backing [`has_close_option`] so callers holding a
+/// [`KeyFields`] directly do not need to construct a [`HeadView`].
+pub(crate) const fn has_close_option_key(key: &KeyFields) -> bool {
   key.connection_malformed || key.connection_close
 }
 
@@ -658,7 +736,11 @@ pub(crate) fn has_close_option(v: &HeadView<'_>) -> bool {
 /// design. Write the qualified form on an assertive sentence when the
 /// distinction from [`has_close_option`] matters enough to be checked.
 pub(crate) fn ends_persistence(version: Version, v: &HeadView<'_>) -> bool {
-  let key = v.key_fields();
+  ends_persistence_key(version, v.key_fields())
+}
+
+/// Key-field predicate backing [`ends_persistence`].
+fn ends_persistence_key(version: Version, key: &KeyFields) -> bool {
   // A `Connection` this recipient could not parse ends persistence, and that is
   // the conservative reading rather than a new error class. We cannot know what
   // the peer asked for, and this crate already answers that question the same
@@ -673,10 +755,14 @@ pub(crate) fn ends_persistence(version: Version, v: &HeadView<'_>) -> bool {
 
 /// The version-aware connection facts both roles share.
 fn connection_directives(version: Version, v: &HeadView<'_>) -> HeadDirectives {
-  let key = v.key_fields();
+  connection_directives_key(version, v.key_fields())
+}
+
+/// Key-field helper backing [`connection_directives`].
+fn connection_directives_key(version: Version, key: &KeyFields) -> HeadDirectives {
   let ten = is_http_10(version);
   HeadDirectives {
-    close: ends_persistence(version, v),
+    close: ends_persistence_key(version, key),
     // RFC 9110 §7.8: a sender of `Upgrade` MUST also send the `upgrade`
     // connection option, and a server MUST ignore an `Upgrade` field in an
     // HTTP/1.0 request.
@@ -738,16 +824,25 @@ impl Codings {
 /// Classifies a message's `Transfer-Encoding`, reading the repeated field lines
 /// only when the peer actually sent more than one.
 fn codings(v: &HeadView<'_>) -> Codings {
-  let key = v.key_fields();
+  codings_with(v.key_fields(), &|span| v.key_value(span), || {
+    v.header_all("transfer-encoding")
+  })
+}
+
+/// Shared implementation of [`codings`] accepting caller-supplied lookup and
+/// repeated-line iteration.
+fn codings_with<'a, TeIter>(
+  key: &KeyFields,
+  key_value: &impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_te: impl FnOnce() -> TeIter,
+) -> Codings
+where
+  TeIter: Iterator<Item = &'a [u8]>,
+{
   if key.transfer_encoding_count > 1 {
-    classify_codings(v.header_all("transfer-encoding"))
+    classify_codings(repeated_te())
   } else {
-    classify_codings(
-      key
-        .transfer_encoding
-        .and_then(|s| v.key_value(s))
-        .into_iter(),
-    )
+    classify_codings(key.transfer_encoding.and_then(key_value).into_iter())
   }
 }
 
@@ -1120,12 +1215,18 @@ fn classify_codings<'a>(values: impl Iterator<Item = &'a [u8]>) -> Codings {
 
 /// The `Content-Length` a message is framed by, reading the repeated field
 /// lines only when the peer actually sent more than one.
-fn content_length(v: &HeadView<'_>) -> Result<u64, H1Error> {
-  let key = v.key_fields();
+fn content_length_with<'a, ClIter>(
+  key: &KeyFields,
+  key_value: &impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<u64, H1Error>
+where
+  ClIter: Iterator<Item = &'a [u8]>,
+{
   if key.content_length_count > 1 {
-    fold_content_length(v.header_all("content-length"))
+    fold_content_length(repeated_cl())
   } else {
-    fold_content_length(key.content_length.and_then(|s| v.key_value(s)).into_iter())
+    fold_content_length(key.content_length.and_then(key_value).into_iter())
   }
 }
 

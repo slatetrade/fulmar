@@ -174,15 +174,15 @@ pub const WORKLOADS: &[Workload] = &[
   Workload {
     name: "h1_parse_response_strict",
     family: Family::H1Recv,
-    lo: 6,
-    hi: 12,
+    lo: 2,
+    hi: 4,
     run: h1::parse_response_strict,
   },
   Workload {
     name: "h1_parse_response_relaxed",
     family: Family::H1Recv,
-    lo: 6,
-    hi: 12,
+    lo: 2,
+    hi: 4,
     run: h1::parse_response_relaxed,
   },
   Workload {

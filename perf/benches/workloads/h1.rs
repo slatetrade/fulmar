@@ -73,11 +73,11 @@ pub(super) fn parse_fields_relaxed(n: usize, region: &mut Region<'_>) {
 }
 
 pub(super) fn parse_response_strict(n: usize, region: &mut Region<'_>) {
-  recv_response_stateless(&cut_head(RESPONSE, n), false, region);
+  recv_response_stateless(n, false, region);
 }
 
 pub(super) fn parse_response_relaxed(n: usize, region: &mut Region<'_>) {
-  recv_response_stateless(&cut_head(RESPONSE, n), true, region);
+  recv_response_stateless(n, true, region);
 }
 
 pub(super) fn send_get(n: usize, region: &mut Region<'_>) {
@@ -164,36 +164,41 @@ fn recv_request_stateless(head: &[u8], relaxed: bool, region: &mut Region<'_>) {
   }
 }
 
-fn recv_response_stateless(head: &[u8], relaxed: bool, region: &mut Region<'_>) {
+fn recv_response_stateless(n: usize, relaxed: bool, region: &mut Region<'_>) {
   #[allow(unused_imports)]
   use stateless_fallback::*;
   {
     #[allow(unused_imports)]
     use h1_proto::*;
 
+    let head = cut_head(RESPONSE, 12);
     let options = if relaxed {
       ParseOptions::relaxed()
     } else {
       ParseOptions::strict()
     };
     let mut slots = HeaderSlots::<MAX_HEADERS>::new();
-    let parse_once = |buf: &[u8], slots: &mut HeaderSlots<MAX_HEADERS>| -> usize {
-      let parsed = parse_response_head_into(buf, slots, options)
-        .expect("the perf response head is valid")
-        .expect("the perf response head is complete");
-      let mut seen = usize::from(parsed.status_line().code) + parsed.status_line().reason.len();
-      for field in parsed.headers() {
-        seen += field.name_bytes().len() + field.value().len();
+    let parse_batch = |buf: &[u8], slots: &mut HeaderSlots<MAX_HEADERS>| -> usize {
+      let mut total = 0usize;
+      for _ in 0..n {
+        let parsed = parse_response_head_into(buf, slots, options)
+          .expect("the perf response head is valid")
+          .expect("the perf response head is complete");
+        let mut seen = usize::from(parsed.status_line().code) + parsed.status_line().reason.len();
+        for field in parsed.headers() {
+          seen += field.name_bytes().len() + field.value().len();
+        }
+        total += seen;
       }
-      seen
+      total
     };
     let mut scratch = vec![0u8; head.len() + 1024];
     assert_eq!(
-      parse_once(head, &mut slots),
-      read_response(head, &mut scratch)
+      parse_batch(&head, &mut slots),
+      read_response(&head, &mut scratch) * n
     );
     region(&mut || {
-      black_box(parse_once(black_box(head), &mut slots));
+      black_box(parse_batch(black_box(&head), &mut slots));
     });
   }
 }
