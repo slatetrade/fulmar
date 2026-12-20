@@ -178,7 +178,7 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
       return find_byte_swar(bytes, needle);
     }
     let baseline = memspan::Tier::baseline();
-    let (search, tail) = if bytes.len() >= MEMSPAN_WIDE_MIN {
+    let (search, tail): (&[u8], &[u8]) = if bytes.len() >= MEMSPAN_WIDE_MIN {
       bytes
         .split_at_checked(MEMSPAN_INLINE_WINDOW)
         .unwrap_or((bytes, &[]))
@@ -208,13 +208,14 @@ pub(crate) fn find_byte_with(tier: Tier, bytes: &[u8], needle: u8) -> Option<usi
       return find_byte_swar(bytes, needle);
     }
     let baseline = memspan::Tier::baseline();
-    let (search, tail) = if tier.inner != baseline && bytes.len() >= MEMSPAN_WIDE_MIN {
-      bytes
-        .split_at_checked(MEMSPAN_INLINE_WINDOW)
-        .unwrap_or((bytes, &[]))
-    } else {
-      (bytes, &[])
-    };
+    let (search, tail): (&[u8], &[u8]) =
+      if tier.inner != baseline && bytes.len() >= MEMSPAN_WIDE_MIN {
+        bytes
+          .split_at_checked(MEMSPAN_INLINE_WINDOW)
+          .unwrap_or((bytes, &[]))
+      } else {
+        (bytes, &[])
+      };
     if let Some(pos) = memspan::skip_until_with(baseline, search, needle) {
       return Some(pos);
     }
@@ -270,13 +271,14 @@ pub(crate) fn find_cr_or_lf_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
       return find_cr_or_lf_swar(bytes);
     }
     let baseline = memspan::Tier::baseline();
-    let (search, tail) = if tier.inner != baseline && bytes.len() >= MEMSPAN_WIDE_MIN {
-      bytes
-        .split_at_checked(MEMSPAN_INLINE_WINDOW)
-        .unwrap_or((bytes, &[]))
-    } else {
-      (bytes, &[])
-    };
+    let (search, tail): (&[u8], &[u8]) =
+      if tier.inner != baseline && bytes.len() >= MEMSPAN_WIDE_MIN {
+        bytes
+          .split_at_checked(MEMSPAN_INLINE_WINDOW)
+          .unwrap_or((bytes, &[]))
+      } else {
+        (bytes, &[])
+      };
     if let Some(pos) = memspan::skip_until_with(baseline, search, *b"\r\n") {
       return Some(pos);
     }
