@@ -20,6 +20,13 @@ use super::{
   validate_field_line,
   view::HeadView,
 };
+#[cfg(feature = "memspan")]
+use super::{
+  ShortLine, delimit_line_after_prefix, delimit_line_short, swar::first_non_token_byte,
+  validate_field_line_swar,
+};
+#[cfg(feature = "memspan")]
+use crate::grammar::skip_ows;
 use crate::{
   error::H1Error,
   grammar::{Expectations, eq_ignore_ascii},
@@ -283,21 +290,99 @@ pub(crate) fn skip_leading_empty_lines(input: &[u8]) -> Result<usize, H1Error> {
   Ok(at)
 }
 
-/// Fused single-pass head delimitation and validation for a fresh buffer
-/// (`watermark == 0`).
-///
-/// Preserves exact error precedence against [`find_head_end`] followed by
-/// [`scan_head`]: bare CR/LF and byte-cap errors fire immediately, while
-/// field-syntax and header-count errors are deferred until the terminating
-/// empty line arrives so partial buffers still report `Ok(None)`.
-pub(crate) fn scan_head_from_buffer(
-  input: &[u8],
-) -> Result<Option<(usize, HeadView<'_>)>, H1Error> {
-  let limit = input.len().min(MAX_HEAD_BYTES);
-  let bounded = input.get(..limit).unwrap_or(input);
-  let tier = Tier::current();
+/// In-flight state carried from [`scan_head_from_buffer`]'s leaf SWAR loop
+/// into its outlined `memspan` continuation when a line exceeds 128 bytes.
+#[cfg(feature = "memspan")]
+struct ScanCursor {
+  /// Offset just past the start line's CRLF.
+  start_line_end: usize,
+  /// Offset of the next line to delimit within `bounded`.
+  at: usize,
+  /// Field lines counted so far.
+  field_count: u16,
+  /// Key fields recorded so far.
+  key: KeyFields,
+  /// First deferred field-syntax or header-count error, if any.
+  deferred_err: Option<H1Error>,
+}
 
-  let start_line_end = match delimit_line_with(tier, bounded) {
+/// Outlined `memspan` tail of [`scan_head_from_buffer`] entered once any line
+/// exceeds the 128-byte inline SWAR prefix, hoisting [`Tier::current`] once
+/// for that line and every remaining line in the head.
+#[cfg(feature = "memspan")]
+#[inline]
+fn scan_head_from_buffer_memspan_loop<'a>(
+  tier: Tier,
+  input: &'a [u8],
+  bounded: &'a [u8],
+  mut cursor: ScanCursor,
+  mut first_after_prefix: bool,
+) -> Result<Option<(usize, HeadView<'a>)>, H1Error> {
+  while let Some(rest) = bounded.get(cursor.at..) {
+    let line = if first_after_prefix {
+      first_after_prefix = false;
+      delimit_line_after_prefix(tier, rest)
+    } else {
+      delimit_line_with(tier, rest)
+    };
+    match line {
+      LineEnd::Crlf { body, end } => {
+        if body.is_empty() {
+          if let Some(err) = cursor.deferred_err {
+            return Err(err);
+          }
+          let end_of_head = cursor.at.saturating_add(end);
+          let Some(block) = input.get(..end_of_head) else {
+            return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+          };
+          let Ok(start_line_end) = u32::try_from(cursor.start_line_end) else {
+            return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+          };
+          return Ok(Some((
+            end_of_head,
+            HeadView::new(block, start_line_end, cursor.field_count, cursor.key, None),
+          )));
+        }
+        if cursor.deferred_err.is_none() {
+          cursor.field_count = cursor.field_count.saturating_add(1);
+          if usize::from(cursor.field_count) > MAX_HEADERS {
+            cursor.deferred_err = Some(H1Error::TooManyHeaders(MAX_HEADERS));
+          } else if let Err(err) = scan_field(
+            body,
+            cursor.at,
+            cursor.field_count == 1,
+            &mut cursor.key,
+            tier,
+          ) {
+            cursor.deferred_err = Some(err);
+          }
+        }
+        cursor.at = cursor.at.saturating_add(end);
+      }
+      LineEnd::Partial => break,
+      LineEnd::Bare(offset) => {
+        return Err(malformed(cursor.at.saturating_add(offset), BARE_CR_OR_LF));
+      }
+    }
+  }
+
+  if input.len() >= MAX_HEAD_BYTES {
+    return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+  }
+  Ok(None)
+}
+
+/// Cold `memspan` entry for [`scan_head_from_buffer`] when the start line
+/// itself has no CR/LF within its first 128 bytes.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn scan_head_from_buffer_memspan_start<'a>(
+  input: &'a [u8],
+  bounded: &'a [u8],
+) -> Result<Option<(usize, HeadView<'a>)>, H1Error> {
+  let tier = Tier::current();
+  let start_line_end = match delimit_line_after_prefix(tier, bounded) {
     LineEnd::Crlf { body: [], .. } => {
       return Err(malformed(0, "head begins with an empty line"));
     }
@@ -311,50 +396,188 @@ pub(crate) fn scan_head_from_buffer(
     }
     LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
   };
+  scan_head_from_buffer_memspan_loop(
+    tier,
+    input,
+    bounded,
+    ScanCursor {
+      start_line_end,
+      at: start_line_end,
+      field_count: 0,
+      key: KeyFields::default(),
+      deferred_err: None,
+    },
+    false,
+  )
+}
 
-  let mut at = start_line_end;
-  let mut field_count: u16 = 0;
-  let mut key = KeyFields::default();
-  let mut deferred_err: Option<H1Error> = None;
+/// Cold `memspan` continuation for [`scan_head_from_buffer`] entered on the
+/// first field line whose CR/LF lies past its first 128 bytes.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn scan_head_from_buffer_memspan_tail<'a>(
+  input: &'a [u8],
+  bounded: &'a [u8],
+  cursor: ScanCursor,
+) -> Result<Option<(usize, HeadView<'a>)>, H1Error> {
+  scan_head_from_buffer_memspan_loop(Tier::current(), input, bounded, cursor, true)
+}
 
-  while let Some(rest) = bounded.get(at..) {
-    match delimit_line_with(tier, rest) {
-      LineEnd::Crlf { body, end } => {
-        if body.is_empty() {
-          if let Some(err) = deferred_err {
-            return Err(err);
-          }
-          let end_of_head = at.saturating_add(end);
-          let Some(block) = input.get(..end_of_head) else {
-            return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
-          };
-          let Ok(start_line_end) = u32::try_from(start_line_end) else {
-            return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
-          };
-          return Ok(Some((
-            end_of_head,
-            HeadView::new(block, start_line_end, field_count, key, None),
-          )));
-        }
-        if deferred_err.is_none() {
-          field_count = field_count.saturating_add(1);
-          if usize::from(field_count) > MAX_HEADERS {
-            deferred_err = Some(H1Error::TooManyHeaders(MAX_HEADERS));
-          } else if let Err(err) = scan_field(body, at, field_count == 1, &mut key, tier) {
-            deferred_err = Some(err);
-          }
-        }
-        at = at.saturating_add(end);
+/// Fused single-pass head delimitation and validation for a fresh buffer
+/// (`watermark == 0`).
+///
+/// Preserves exact error precedence against [`find_head_end`] followed by
+/// [`scan_head`]: bare CR/LF and byte-cap errors fire immediately, while
+/// field-syntax and header-count errors are deferred until the terminating
+/// empty line arrives so partial buffers still report `Ok(None)`.
+pub(crate) fn scan_head_from_buffer(
+  input: &[u8],
+) -> Result<Option<(usize, HeadView<'_>)>, H1Error> {
+  let limit = input.len().min(MAX_HEAD_BYTES);
+  let bounded = input.get(..limit).unwrap_or(input);
+
+  #[cfg(feature = "memspan")]
+  {
+    let start_line_end = match delimit_line_short(bounded) {
+      ShortLine::Done(LineEnd::Crlf { body: [], .. }) => {
+        return Err(malformed(0, "head begins with an empty line"));
       }
-      LineEnd::Partial => break,
-      LineEnd::Bare(offset) => return Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+      ShortLine::Done(LineEnd::Crlf { end, .. }) => end,
+      ShortLine::Done(LineEnd::Partial) => {
+        return if input.len() >= MAX_HEAD_BYTES {
+          Err(H1Error::RequestLineTooLong(MAX_HEAD_BYTES))
+        } else {
+          Ok(None)
+        };
+      }
+      ShortLine::Done(LineEnd::Bare(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
+      ShortLine::Long => return scan_head_from_buffer_memspan_start(input, bounded),
+    };
+
+    let mut at = start_line_end;
+    let mut field_count: u16 = 0;
+    let mut key = KeyFields::default();
+    let mut deferred_err: Option<H1Error> = None;
+
+    while let Some(rest) = bounded.get(at..) {
+      match delimit_line_short(rest) {
+        ShortLine::Done(LineEnd::Crlf { body, end }) => {
+          if body.is_empty() {
+            if let Some(err) = deferred_err {
+              return Err(err);
+            }
+            let end_of_head = at.saturating_add(end);
+            let Some(block) = input.get(..end_of_head) else {
+              return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+            };
+            let Ok(start_line_end) = u32::try_from(start_line_end) else {
+              return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+            };
+            return Ok(Some((
+              end_of_head,
+              HeadView::new(block, start_line_end, field_count, key, None),
+            )));
+          }
+          if deferred_err.is_none() {
+            field_count = field_count.saturating_add(1);
+            if usize::from(field_count) > MAX_HEADERS {
+              deferred_err = Some(H1Error::TooManyHeaders(MAX_HEADERS));
+            } else if let Err(err) = scan_field_swar(body, at, field_count == 1, &mut key) {
+              deferred_err = Some(err);
+            }
+          }
+          at = at.saturating_add(end);
+        }
+        ShortLine::Done(LineEnd::Partial) => break,
+        ShortLine::Done(LineEnd::Bare(offset)) => {
+          return Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF));
+        }
+        ShortLine::Long => {
+          return scan_head_from_buffer_memspan_tail(
+            input,
+            bounded,
+            ScanCursor {
+              start_line_end,
+              at,
+              field_count,
+              key,
+              deferred_err,
+            },
+          );
+        }
+      }
     }
+
+    if input.len() >= MAX_HEAD_BYTES {
+      return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+    }
+    Ok(None)
   }
 
-  if input.len() >= MAX_HEAD_BYTES {
-    return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+  #[cfg(not(feature = "memspan"))]
+  {
+    let tier = Tier::current();
+
+    let start_line_end = match delimit_line_with(tier, bounded) {
+      LineEnd::Crlf { body: [], .. } => {
+        return Err(malformed(0, "head begins with an empty line"));
+      }
+      LineEnd::Crlf { end, .. } => end,
+      LineEnd::Partial => {
+        return if input.len() >= MAX_HEAD_BYTES {
+          Err(H1Error::RequestLineTooLong(MAX_HEAD_BYTES))
+        } else {
+          Ok(None)
+        };
+      }
+      LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
+    };
+
+    let mut at = start_line_end;
+    let mut field_count: u16 = 0;
+    let mut key = KeyFields::default();
+    let mut deferred_err: Option<H1Error> = None;
+
+    while let Some(rest) = bounded.get(at..) {
+      match delimit_line_with(tier, rest) {
+        LineEnd::Crlf { body, end } => {
+          if body.is_empty() {
+            if let Some(err) = deferred_err {
+              return Err(err);
+            }
+            let end_of_head = at.saturating_add(end);
+            let Some(block) = input.get(..end_of_head) else {
+              return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+            };
+            let Ok(start_line_end) = u32::try_from(start_line_end) else {
+              return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+            };
+            return Ok(Some((
+              end_of_head,
+              HeadView::new(block, start_line_end, field_count, key, None),
+            )));
+          }
+          if deferred_err.is_none() {
+            field_count = field_count.saturating_add(1);
+            if usize::from(field_count) > MAX_HEADERS {
+              deferred_err = Some(H1Error::TooManyHeaders(MAX_HEADERS));
+            } else if let Err(err) = scan_field(body, at, field_count == 1, &mut key, tier) {
+              deferred_err = Some(err);
+            }
+          }
+          at = at.saturating_add(end);
+        }
+        LineEnd::Partial => break,
+        LineEnd::Bare(offset) => return Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+      }
+    }
+
+    if input.len() >= MAX_HEAD_BYTES {
+      return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+    }
+    Ok(None)
   }
-  Ok(None)
 }
 
 /// Scans and validates a complete head block, returning the lazy view of it.
@@ -434,6 +657,107 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
     }
     scan_field(body, at, field_count == 1, &mut key, tier)?;
     at = at.saturating_add(end);
+  }
+}
+
+/// Leaf 64-bit SWAR counterpart of [`scan_field`] for lines already proven
+/// shorter than 128 bytes.
+#[cfg(feature = "memspan")]
+#[inline]
+fn scan_field_swar(
+  body: &[u8],
+  at: usize,
+  first: bool,
+  key: &mut KeyFields,
+) -> Result<(), H1Error> {
+  let field = validate_field_line_swar(body, at, first)?;
+
+  let value_at = at.saturating_add(field.value_at);
+  let Some(span) = FieldSpan::new(value_at, field.value.len()) else {
+    return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+  };
+
+  record_key_field_swar(field.name, field.value, span, key);
+  Ok(())
+}
+
+/// Leaf SWAR/LUT counterpart of [`fold_connection_options`] for short lines
+/// (`value.len() < 128`).
+#[cfg(feature = "memspan")]
+fn fold_connection_options_swar(key: &mut KeyFields, value: &[u8]) {
+  match value.len() {
+    5 if eq_ignore_ascii(value, "close") => {
+      key.connection_close = true;
+      return;
+    }
+    10 if eq_ignore_ascii(value, "keep-alive") => {
+      key.connection_keep_alive = true;
+      return;
+    }
+    _ => {}
+  }
+
+  let mut at = 0usize;
+  loop {
+    at = skip_ows(value, at);
+    let start = at;
+    if !matches!(value.get(at), None | Some(b',')) {
+      let Some(rest) = value.get(at..) else {
+        key.connection_malformed = true;
+        return;
+      };
+      let run = first_non_token_byte(rest).unwrap_or(rest.len());
+      if run == 0 {
+        key.connection_malformed = true;
+        return;
+      }
+      let end = at.saturating_add(run);
+      at = skip_ows(value, end);
+      if !matches!(value.get(at), None | Some(b',')) {
+        key.connection_malformed = true;
+        return;
+      }
+      let option = value.get(start..end).unwrap_or_default();
+      match option.len() {
+        5 if eq_ignore_ascii(option, "close") => key.connection_close = true,
+        7 if eq_ignore_ascii(option, "upgrade") => key.connection_upgrade = true,
+        10 if eq_ignore_ascii(option, "keep-alive") => key.connection_keep_alive = true,
+        _ => {}
+      }
+    }
+    if value.get(at).is_none() {
+      return;
+    }
+    at = at.saturating_add(1);
+  }
+}
+
+/// Leaf SWAR counterpart of [`record_key_field`] for short lines.
+#[cfg(feature = "memspan")]
+fn record_key_field_swar(name: &[u8], value: &[u8], span: FieldSpan, key: &mut KeyFields) {
+  match name.len() {
+    4 if eq_ignore_ascii(name, "host") => {
+      key.host.get_or_insert(span);
+      key.host_count = key.host_count.saturating_add(1);
+    }
+    6 if eq_ignore_ascii(name, "expect") => {
+      key.expect.push(value);
+    }
+    7 if eq_ignore_ascii(name, "upgrade") => {
+      key.has_upgrade_field = true;
+    }
+    10 if eq_ignore_ascii(name, "connection") => {
+      fold_connection_options_swar(key, value);
+    }
+    14 if eq_ignore_ascii(name, "content-length") => {
+      key.content_length.get_or_insert(span);
+      key.content_length_count = key.content_length_count.saturating_add(1);
+    }
+    17 if eq_ignore_ascii(name, "transfer-encoding") => {
+      key.transfer_encoding.get_or_insert(span);
+      key.transfer_encoding_count = key.transfer_encoding_count.saturating_add(1);
+    }
+    _ => {}
   }
 }
 
@@ -865,5 +1189,65 @@ mod heap_tests {
       scan_head_from_buffer(&over_start_line),
       Err(H1Error::RequestLineTooLong(_))
     ));
+  }
+
+  #[test]
+  fn scan_head_from_buffer_long_lines_match_two_step_scan() {
+    // Long start-line (> 128 B) transitions on the start line itself.
+    let mut long_start = std::vec::Vec::from(&b"GET /"[..]);
+    long_start.resize(260, b'p');
+    long_start.extend_from_slice(b" HTTP/1.1\r\nHost: example.com\r\nX-Long: ");
+    long_start.extend(core::iter::repeat_n(b'v', 300));
+    long_start.extend_from_slice(b"\r\n\r\n");
+    let (end, view) = scan_head_from_buffer(&long_start).unwrap().unwrap();
+    assert_eq!(end, long_start.len());
+    let two_step = scan_head(&long_start).unwrap();
+    assert_eq!(view.field_count(), two_step.field_count());
+    assert_eq!(view.header("host"), Some(b"example.com".as_slice()));
+    assert_eq!(view.header("x-long").map(<[u8]>::len), Some(300));
+
+    // Short start-line and short headers followed by a long field line (> 256 B)
+    // transitions mid-head and preserves exact field iteration.
+    let mut mid_long = std::vec::Vec::from(
+      &b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nCookie: "[..],
+    );
+    mid_long.extend(core::iter::repeat_n(b'c', 320));
+    mid_long.extend_from_slice(b"\r\nX-Tail: ok\r\n\r\n");
+    let (end, view) = scan_head_from_buffer(&mid_long).unwrap().unwrap();
+    assert_eq!(end, mid_long.len());
+    assert_eq!(view.field_count(), 4);
+    assert!(view.key_fields().connection_keep_alive);
+    assert_eq!(view.header("cookie").map(<[u8]>::len), Some(320));
+    assert_eq!(view.header("x-tail"), Some(b"ok".as_slice()));
+    let walked: std::vec::Vec<_> = view.headers().collect();
+    assert_eq!(walked.len(), 4);
+    assert_eq!(walked[2].0, "Cookie");
+    assert_eq!(walked[2].1.len(), 320);
+
+    // Deferred syntax error on a short header followed by a bare LF inside a
+    // long line (> 128 B) must still report the bare LF immediately.
+    let mut bad_then_bare_lf =
+      std::vec::Vec::from(&b"GET / HTTP/1.1\r\nBad Name: v\r\nX-Long: "[..]);
+    bad_then_bare_lf.extend(core::iter::repeat_n(b'z', 180));
+    bad_then_bare_lf.push(b'\n');
+    assert_eq!(
+      scan_head_from_buffer(&bad_then_bare_lf).unwrap_err(),
+      find_head_end(&bad_then_bare_lf, 0).unwrap_err()
+    );
+
+    // Deferred syntax error on a short header followed by an unterminated long
+    // line (< MAX_HEAD_BYTES) still returns Ok(None).
+    let mut bad_then_partial =
+      std::vec::Vec::from(&b"GET / HTTP/1.1\r\nBad Name: v\r\nX-Long: "[..]);
+    bad_then_partial.extend(core::iter::repeat_n(b'z', 200));
+    assert!(scan_head_from_buffer(&bad_then_partial).unwrap().is_none());
+
+    // Once the terminator arrives, the deferred error from before the long-line
+    // transition surfaces unchanged.
+    bad_then_partial.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(
+      scan_head_from_buffer(&bad_then_partial).unwrap_err(),
+      scan_head(&bad_then_partial).unwrap_err()
+    );
   }
 }

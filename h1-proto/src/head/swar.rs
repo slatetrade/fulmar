@@ -115,15 +115,15 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
 }
 
 /// Number of 8-byte SWAR chunks scanned inline before handing a long search to
-/// `memspan::skip_until_with` (16 × 8 = 128 bytes). Covers standard HTTP/1.1
-/// header lines (15–125 bytes) with one tight loop and no unroll bloat.
+/// `memspan::skip_until` / `memspan::skip_until_with` (16 × 8 = 128 bytes).
+/// Covers standard HTTP/1.1 header lines (15–125 bytes) with one tight loop
+/// and no unroll bloat.
 #[cfg(feature = "memspan")]
 const MEMSPAN_FIND_PREFIX_CHUNKS: usize = 16;
 
-/// Minimum slice length before [`find_byte`] queries [`Tier::current`] for the
-/// `memspan` tail (128-byte SWAR prefix + 64-byte SIMD tail).
+/// Byte width of the inline SWAR prefix (`MEMSPAN_FIND_PREFIX_CHUNKS * 8`).
 #[cfg(feature = "memspan")]
-const MEMSPAN_FIND_MIN: usize = 192;
+const MEMSPAN_FIND_PREFIX_BYTES: usize = 128;
 
 /// Minimum field-value length before [`validate_field_value_with`] enters
 /// `memspan::skip_field_content_with`. Below 256 bytes, inline 64-bit SWAR
@@ -137,24 +137,23 @@ pub(crate) const MEMSPAN_FIELD_VALUE_MIN: usize = 256;
 #[cfg(feature = "memspan")]
 #[cold]
 #[inline(never)]
-fn find_byte_memspan_tail(
-  tier: memspan::Tier,
-  bytes: &[u8],
-  base: usize,
-  needle: u8,
-) -> Option<usize> {
+fn find_byte_memspan_tail(bytes: &[u8], base: usize, needle: u8) -> Option<usize> {
   let rest = bytes.get(base..)?;
   let found = if rest.len() >= 64 {
-    memspan::skip_until_with(tier, rest, needle)
+    memspan::skip_until(rest, needle)
   } else {
     find_byte_swar(rest, needle)
   };
   found.map(|pos| base.wrapping_add(pos))
 }
 
-/// Finds the first occurrence of `needle` in `bytes`, using a hoisted [`Tier`].
+/// Finds the first occurrence of `needle` in `bytes`.
+///
+/// Under `feature = "memspan"`, probes up to 128 bytes with inline 64-bit SWAR
+/// and resolves the SIMD dispatch tier lazily inside the outlined tail only
+/// when a longer slice misses in its prefix.
 #[inline]
-pub(crate) fn find_byte_with(tier: Tier, bytes: &[u8], needle: u8) -> Option<usize> {
+pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
   #[cfg(feature = "memspan")]
   {
     let splat = u64::from(needle).wrapping_mul(LO);
@@ -169,7 +168,7 @@ pub(crate) fn find_byte_with(tier: Tier, bytes: &[u8], needle: u8) -> Option<usi
       base = base.wrapping_add(8);
     }
     if chunks.len() > MEMSPAN_FIND_PREFIX_CHUNKS {
-      return find_byte_memspan_tail(tier.inner, bytes, base, needle);
+      return find_byte_memspan_tail(bytes, base, needle);
     }
     for &b in tail {
       if b == needle {
@@ -181,19 +180,8 @@ pub(crate) fn find_byte_with(tier: Tier, bytes: &[u8], needle: u8) -> Option<usi
   }
   #[cfg(not(feature = "memspan"))]
   {
-    let _ = tier;
     find_byte_swar(bytes, needle)
   }
-}
-
-/// Finds the first occurrence of `needle` in `bytes`.
-#[inline]
-pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
-  #[cfg(feature = "memspan")]
-  if bytes.len() < MEMSPAN_FIND_MIN {
-    return find_byte_swar(bytes, needle);
-  }
-  find_byte_with(Tier::current(), bytes, needle)
 }
 
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes` using 64-bit SWAR.
@@ -231,6 +219,55 @@ fn find_cr_or_lf_memspan_tail(tier: memspan::Tier, bytes: &[u8], base: usize) ->
     find_cr_or_lf_swar(rest)
   };
   found.map(|pos| base.wrapping_add(pos))
+}
+
+/// Outcome of scanning the inline 128-byte SWAR prefix inside a leaf loop
+/// before handing a longer line off to the outlined `memspan` tail.
+#[cfg(feature = "memspan")]
+pub(crate) enum ShortFind {
+  /// Found a matching byte at this offset within the first 128 bytes.
+  Found(usize),
+  /// Slice ended within 128 bytes with no matching byte.
+  NotFound,
+  /// Slice exceeded 128 bytes with no matching byte in the inline prefix.
+  Long,
+}
+
+/// Probes the first 128 bytes of `bytes` for `b'\r'` or `b'\n'` inside a leaf
+/// SWAR loop with no out-of-line calls, returning [`ShortFind::Long`] when a
+/// longer slice has no CR/LF in its prefix.
+#[cfg(feature = "memspan")]
+#[inline]
+pub(crate) fn find_cr_or_lf_short(bytes: &[u8]) -> ShortFind {
+  let (chunks, tail) = bytes.as_chunks::<8>();
+  let prefix_chunks = chunks.get(..MEMSPAN_FIND_PREFIX_CHUNKS).unwrap_or(chunks);
+  let mut base = 0usize;
+  for chunk in prefix_chunks {
+    let word = u64::from_le_bytes(*chunk);
+    let mask = has_zero_byte(word ^ CR_SPLAT) | has_zero_byte(word ^ LF_SPLAT);
+    if mask != 0 {
+      return ShortFind::Found(base.wrapping_add(first_lane(mask)));
+    }
+    base = base.wrapping_add(8);
+  }
+  if chunks.len() > MEMSPAN_FIND_PREFIX_CHUNKS {
+    return ShortFind::Long;
+  }
+  for &b in tail {
+    if b == b'\r' || b == b'\n' {
+      return ShortFind::Found(base);
+    }
+    base = base.wrapping_add(1);
+  }
+  ShortFind::NotFound
+}
+
+/// Finishes a CR/LF search whose first [`MEMSPAN_FIND_PREFIX_BYTES`] bytes
+/// were already proven CR/LF-free by [`find_cr_or_lf_short`].
+#[cfg(feature = "memspan")]
+#[inline]
+pub(crate) fn find_cr_or_lf_after_prefix(tier: Tier, bytes: &[u8]) -> Option<usize> {
+  find_cr_or_lf_memspan_tail(tier.inner, bytes, MEMSPAN_FIND_PREFIX_BYTES)
 }
 
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`, using a hoisted [`Tier`].
@@ -631,10 +668,10 @@ mod tests {
       0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 128, 191, 192, 193, 255, 256, 257, 384,
     ];
 
-    // `find_byte_with`, `find_cr_or_lf_with`, and `delimit_line` across SWAR and `memspan` (>= 192 B) boundaries.
+    // `find_byte`, `find_cr_or_lf_with`, and `delimit_line` across SWAR and `memspan` (>= 192 B) boundaries.
     for len in LENS {
       let mut buf = [b'a'; 384];
-      assert_eq!(find_byte_with(tier, &buf[..len], b':'), None);
+      assert_eq!(find_byte(&buf[..len], b':'), None);
       assert_eq!(find_cr_or_lf_with(tier, &buf[..len]), None);
       for pos in [
         0usize,
@@ -662,7 +699,7 @@ mod tests {
         }
         buf[pos] = b':';
         assert_eq!(
-          find_byte_with(tier, &buf[..len], b':'),
+          find_byte(&buf[..len], b':'),
           Some(pos),
           "find_byte len={len} pos={pos}"
         );

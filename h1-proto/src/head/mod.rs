@@ -119,13 +119,11 @@ pub(crate) fn delimit_line(rest: &[u8]) -> LineEnd<'_> {
   delimit_line_with(swar::Tier::current(), rest)
 }
 
-/// Delimits the line that starts at the beginning of `rest` using a hoisted
-/// [`swar::Tier`].
+/// Classifies the first CR or LF at `at` inside `rest` under RFC 9112 §2.2:
+/// only CRLF terminates a line, a trailing lone CR is partial, and any other
+/// CR or LF is bare.
 #[inline]
-pub(crate) fn delimit_line_with(tier: swar::Tier, rest: &[u8]) -> LineEnd<'_> {
-  let Some(at) = swar::find_cr_or_lf_with(tier, rest) else {
-    return LineEnd::Partial;
-  };
+fn split_line_at(rest: &[u8], at: usize) -> LineEnd<'_> {
   // `at` came from a search over `rest`, so the split is always in range;
   // `Partial` is the conservative answer if it somehow were not, since it
   // claims nothing about bytes the function could not read.
@@ -141,6 +139,51 @@ pub(crate) fn delimit_line_with(tier: swar::Tier, rest: &[u8]) -> LineEnd<'_> {
     // A bare LF, or a CR the next byte disproved.
     _ => LineEnd::Bare(at),
   }
+}
+
+/// Delimits the line that starts at the beginning of `rest` using a hoisted
+/// [`swar::Tier`].
+#[inline]
+pub(crate) fn delimit_line_with(tier: swar::Tier, rest: &[u8]) -> LineEnd<'_> {
+  let Some(at) = swar::find_cr_or_lf_with(tier, rest) else {
+    return LineEnd::Partial;
+  };
+  split_line_at(rest, at)
+}
+
+/// Outcome of delimiting a line within the inline 128-byte SWAR prefix inside
+/// the leaf head-scan loop.
+#[cfg(feature = "memspan")]
+pub(crate) enum ShortLine<'a> {
+  /// Line ended, hit a bare CR/LF, or reached end-of-buffer within 128 bytes.
+  Done(LineEnd<'a>),
+  /// No CR or LF appeared in the first 128 bytes of a longer slice; hand off
+  /// to the outlined `memspan` tail.
+  Long,
+}
+
+/// Delimits a line whose first CR or LF falls within the first 128 bytes
+/// without leaving the leaf SWAR loop, returning [`ShortLine::Long`]
+/// otherwise.
+#[cfg(feature = "memspan")]
+#[inline]
+pub(crate) fn delimit_line_short(rest: &[u8]) -> ShortLine<'_> {
+  match swar::find_cr_or_lf_short(rest) {
+    swar::ShortFind::Found(at) => ShortLine::Done(split_line_at(rest, at)),
+    swar::ShortFind::NotFound => ShortLine::Done(LineEnd::Partial),
+    swar::ShortFind::Long => ShortLine::Long,
+  }
+}
+
+/// Finishes delimiting a line whose first 128 bytes were already proven
+/// CR/LF-free by [`delimit_line_short`].
+#[cfg(feature = "memspan")]
+#[inline]
+pub(crate) fn delimit_line_after_prefix(tier: swar::Tier, rest: &[u8]) -> LineEnd<'_> {
+  let Some(at) = swar::find_cr_or_lf_after_prefix(tier, rest) else {
+    return LineEnd::Partial;
+  };
+  split_line_at(rest, at)
 }
 
 /// Which start line a codec is reading. Selects the wording of the shared
@@ -227,16 +270,24 @@ pub(super) fn split_field_raw(body: &[u8]) -> Option<(&[u8], &[u8])> {
   Some((name, raw))
 }
 
-/// Splits a field line at its first colon. `None` when the line has no colon at
-/// all, which is a field line with no name-value boundary in it.
-fn split_field(tier: swar::Tier, body: &[u8]) -> Option<Field<'_>> {
+/// Splits a field line at its first colon using pure inline SWAR/scalar OWS
+/// trimming with no out-of-line `memspan` calls.
+#[inline]
+fn split_field_swar(body: &[u8]) -> Option<Field<'_>> {
   let colon = swar::find_byte_swar(body, b':')?;
   let (name, rest) = body.split_at_checked(colon)?;
   let (_colon, raw) = rest.split_first()?;
-  // Trim leading and trailing §5.6.3 OWS while measuring `lead` so the
-  // scanner's spans and error offsets stay exact.
-  let lead = swar::skip_ows_with(tier, raw, 0);
-  let mut trimmed = raw.get(lead..).unwrap_or_default();
+  // Trim leading and trailing §5.6.3 OWS in one pass while measuring `lead` so
+  // the scanner's spans and error offsets stay exact.
+  let mut trimmed = raw;
+  let mut lead = 0usize;
+  while let Some((&b, tail)) = trimmed.split_first() {
+    if b != b' ' && b != b'\t' {
+      break;
+    }
+    lead = lead.saturating_add(1);
+    trimmed = tail;
+  }
   while let Some((&b, init)) = trimmed.split_last() {
     if b != b' ' && b != b'\t' {
       break;
@@ -248,6 +299,105 @@ fn split_field(tier: swar::Tier, body: &[u8]) -> Option<Field<'_>> {
     value: trimmed,
     value_at: colon.saturating_add(1).saturating_add(lead),
   })
+}
+
+/// Splits a field line at its first colon. `None` when the line has no colon at
+/// all, which is a field line with no name-value boundary in it.
+fn split_field(tier: swar::Tier, body: &[u8]) -> Option<Field<'_>> {
+  #[cfg(feature = "memspan")]
+  {
+    let colon = swar::find_byte_swar(body, b':')?;
+    let (name, rest) = body.split_at_checked(colon)?;
+    let (_colon, raw) = rest.split_first()?;
+    // Trim leading and trailing §5.6.3 OWS while measuring `lead` so the
+    // scanner's spans and error offsets stay exact.
+    let lead = swar::skip_ows_with(tier, raw, 0);
+    let mut trimmed = raw.get(lead..).unwrap_or_default();
+    while let Some((&b, init)) = trimmed.split_last() {
+      if b != b' ' && b != b'\t' {
+        break;
+      }
+      trimmed = init;
+    }
+    Some(Field {
+      name,
+      value: trimmed,
+      value_at: colon.saturating_add(1).saturating_add(lead),
+    })
+  }
+  #[cfg(not(feature = "memspan"))]
+  {
+    let _ = tier;
+    split_field_swar(body)
+  }
+}
+
+/// Enforces RFC 9110 §5.6.2 (`token = 1*tchar`) and RFC 9112 §5.1 (no
+/// whitespace before the colon) on a split field name.
+#[inline]
+fn validate_field_name(name: &[u8], at: usize) -> Result<(), H1Error> {
+  // RFC 9110 §5.6.2: `token = 1*tchar`, so an empty name is not a degenerate
+  // name but a missing one.
+  let Some((&last, _)) = name.split_last() else {
+    return Err(malformed(at, "empty field name"));
+  };
+  // RFC 9112 §5.1: a server MUST reject whitespace between a field name and its
+  // colon — a recipient that trimmed it instead would disagree with one that
+  // did not about the field's name. Diagnosed ahead of the token check, which
+  // would otherwise report SP and HTAB as ordinary non-token bytes.
+  if last == b' ' || last == b'\t' {
+    return Err(malformed(
+      at.saturating_add(name.len()).saturating_sub(1),
+      "whitespace between the field name and colon",
+    ));
+  }
+  if let Some(offset) = swar::first_non_token_byte(name) {
+    return Err(malformed(
+      at.saturating_add(offset),
+      "field name is not a token",
+    ));
+  }
+  Ok(())
+}
+
+/// Leaf 64-bit SWAR counterpart of [`validate_field_line`] for lines already
+/// proven shorter than 128 bytes, keeping the fast head-scan loop free of
+/// out-of-line `memspan` calls.
+#[cfg(feature = "memspan")]
+#[inline]
+pub(crate) fn validate_field_line_swar(
+  body: &[u8],
+  at: usize,
+  first: bool,
+) -> Result<Field<'_>, H1Error> {
+  if matches!(body.first(), Some(b' ' | b'\t')) {
+    return Err(malformed(
+      at,
+      if first {
+        "whitespace between the start-line and the first field line"
+      } else {
+        "obsolete line folding"
+      },
+    ));
+  }
+
+  let Some(field) = split_field_swar(body) else {
+    return Err(malformed(
+      at.saturating_add(body.len()),
+      "field line has no colon",
+    ));
+  };
+
+  validate_field_name(field.name, at)?;
+
+  if let Err(offset) = swar::validate_field_value_swar(field.value) {
+    return Err(malformed(
+      at.saturating_add(field.value_at).saturating_add(offset),
+      "control byte in the field value",
+    ));
+  }
+
+  Ok(field)
 }
 
 /// Validates one field line and returns its parts.
@@ -296,27 +446,7 @@ pub(crate) fn validate_field_line(
     ));
   };
 
-  // RFC 9110 §5.6.2: `token = 1*tchar`, so an empty name is not a degenerate
-  // name but a missing one.
-  let Some((&last, _)) = field.name.split_last() else {
-    return Err(malformed(at, "empty field name"));
-  };
-  // RFC 9112 §5.1: a server MUST reject whitespace between a field name and its
-  // colon — a recipient that trimmed it instead would disagree with one that
-  // did not about the field's name. Diagnosed ahead of the token check, which
-  // would otherwise report SP and HTAB as ordinary non-token bytes.
-  if last == b' ' || last == b'\t' {
-    return Err(malformed(
-      at.saturating_add(field.name.len()).saturating_sub(1),
-      "whitespace between the field name and colon",
-    ));
-  }
-  if let Some(offset) = swar::first_non_token_byte(field.name) {
-    return Err(malformed(
-      at.saturating_add(offset),
-      "field name is not a token",
-    ));
-  }
+  validate_field_name(field.name, at)?;
 
   // `validate_field_value` reports offsets within the trimmed value it was
   // handed, so they are rebased past the name, the colon, and the OWS.
