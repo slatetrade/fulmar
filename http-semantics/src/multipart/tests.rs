@@ -3754,9 +3754,9 @@ fn swar_find_byte_and_find_crlf_edge_cases() {
 
 #[test]
 fn simd_width_find_byte_find_crlf_and_framing() {
-  const LENS: [usize; 12] = [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96];
+  const LENS: [usize; 14] = [0, 1, 15, 16, 31, 32, 63, 64, 127, 128, 129, 192, 255, 256];
   for len in LENS {
-    let mut buf = [b'x'; 96];
+    let mut buf = [b'x'; 256];
     assert_eq!(find_byte(b'\r', &buf[..len]), None);
     assert_eq!(find_crlf(&buf[..len]), None);
 
@@ -3767,12 +3767,14 @@ fn simd_width_find_byte_find_crlf_and_framing() {
       8,
       15,
       16,
-      17,
       31,
       32,
-      33,
       63,
       64,
+      65,
+      127,
+      128,
+      191,
       len.saturating_sub(2),
       len.saturating_sub(1),
     ] {

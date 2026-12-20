@@ -508,7 +508,11 @@ impl<'e> PartHead<'e> {
     Fields {
       rest: self.bytes,
       #[cfg(feature = "memspan")]
-      tier: memspan::Tier::current(),
+      tier: if self.bytes.len() >= MEMSPAN_FIND_MIN {
+        memspan::Tier::current()
+      } else {
+        memspan::Tier::scalar()
+      },
     }
   }
 
@@ -1740,12 +1744,42 @@ enum HeadStep {
   Fail(MultipartError),
 }
 
+/// Inline 64-bit SWAR prefix length scanned before handing a long search to
+/// `memspan::skip_until_with`. Covers short form fields and part headers
+/// without out-of-line calls or `memspan`'s leading scalar probe.
+#[cfg(feature = "memspan")]
+const MEMSPAN_FIND_PREFIX: usize = 64;
+
+/// Minimum haystack length before [`find_byte_with`] splits out the
+/// [`MEMSPAN_FIND_PREFIX`]-byte SWAR prefix and enters `memspan` on the tail
+/// (leaving at least 64 bytes for AVX2/AVX-512 vector chunks).
+#[cfg(feature = "memspan")]
+const MEMSPAN_FIND_MIN: usize = 128;
+
+/// Outlined `memspan` search for long haystacks so [`find_byte_with`] keeps
+/// its inline SWAR prefix free of SIMD register spills.
+#[cfg(feature = "memspan")]
+#[inline(never)]
+fn find_byte_memspan(tier: memspan::Tier, needle: u8, haystack: &[u8]) -> Option<usize> {
+  memspan::skip_until_with(tier, haystack, needle)
+}
+
 /// Returns the byte offset of the first occurrence of `needle` in `haystack`,
-/// scanning via `memspan` at the hoisted dispatch `tier`.
+/// probing the first [`MEMSPAN_FIND_PREFIX`] bytes with inline 64-bit SWAR and
+/// dispatching longer tails to `memspan` at the hoisted dispatch `tier`.
 #[cfg(feature = "memspan")]
 #[inline]
 fn find_byte_with(tier: memspan::Tier, needle: u8, haystack: &[u8]) -> Option<usize> {
-  memspan::skip_until_with(tier, haystack, needle)
+  if haystack.len() >= MEMSPAN_FIND_MIN
+    && let Some((head, tail)) = haystack.split_first_chunk::<MEMSPAN_FIND_PREFIX>()
+  {
+    if let Some(pos) = find_byte_swar(needle, head) {
+      return Some(pos);
+    }
+    return find_byte_memspan(tier, needle, tail)
+      .map(|pos| MEMSPAN_FIND_PREFIX.saturating_add(pos));
+  }
+  find_byte_swar(needle, haystack)
 }
 
 /// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
@@ -1784,9 +1818,8 @@ fn find_crlf(haystack: &[u8]) -> Option<usize> {
 
 /// Returns the byte offset of the first occurrence of `needle` in `haystack`,
 /// scanning 8 bytes at a time via 64-bit SWAR with a scalar tail.
-#[cfg(not(feature = "memspan"))]
 #[inline]
-fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+fn find_byte_swar(needle: u8, haystack: &[u8]) -> Option<usize> {
   const LO: u64 = 0x0101_0101_0101_0101;
   const HI: u64 = 0x8080_8080_8080_8080;
 
@@ -1811,6 +1844,14 @@ fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
     }
   }
   None
+}
+
+/// Returns the byte offset of the first occurrence of `needle` in `haystack`,
+/// scanning 8 bytes at a time via 64-bit SWAR with a scalar tail.
+#[cfg(not(feature = "memspan"))]
+#[inline]
+fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+  find_byte_swar(needle, haystack)
 }
 
 /// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating

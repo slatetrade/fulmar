@@ -71,6 +71,23 @@ pub const fn is_field_vchar(b: u8) -> bool {
   matches!(b, 0x21..=0x7E | 0x80..=0xFF)
 }
 
+/// Minimum byte length before [`validate_field_value`] dispatches to the
+/// outlined `memspan` SIMD kernel instead of inline 64-bit SWAR.
+///
+/// Below 256 bytes, inline 64-bit SWAR outperforms the out-of-line call and
+/// `memspan`'s leading scalar probe on both AVX2 and AVX-512.
+#[cfg(feature = "memspan")]
+const MEMSPAN_FIELD_VALUE_MIN: usize = 256;
+
+/// Outlined `memspan` path for long field values so [`validate_field_value`]
+/// stays compact and free of SIMD register spills in inline callers.
+#[cfg(feature = "memspan")]
+#[inline(never)]
+fn validate_field_value_memspan(v: &[u8]) -> Result<(), usize> {
+  let valid = memspan::skip_field_content(v);
+  if valid == v.len() { Ok(()) } else { Err(valid) }
+}
+
 /// Validates a raw field value: every byte is `field-vchar`, SP, or HTAB
 /// (RFC 9110 §5.5). CTLs — NUL, VT, FF, and in particular a bare CR or LF, which
 /// would smuggle a line break into the field section — are rejected.
@@ -81,9 +98,8 @@ pub const fn is_field_vchar(b: u8) -> bool {
 #[inline]
 pub fn validate_field_value(v: &[u8]) -> Result<(), usize> {
   #[cfg(feature = "memspan")]
-  if v.len() >= 16 {
-    let valid = memspan::skip_field_content(v);
-    return if valid == v.len() { Ok(()) } else { Err(valid) };
+  if v.len() >= MEMSPAN_FIELD_VALUE_MIN {
+    return validate_field_value_memspan(v);
   }
   validate_field_value_swar(v)
 }
@@ -233,6 +249,22 @@ pub fn is_valid_authority(s: &str) -> bool {
   uri_proto::validate::host_port(s).is_ok()
 }
 
+/// Outlined `memspan` tail for long OWS runs so [`skip_ows`] keeps its inline
+/// hot path free of SIMD dispatch and register spills.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn skip_ows_memspan_tail(tail: &[u8]) -> usize {
+  if tail.len() >= 32 {
+    memspan::skip_while(tail, *b" \t")
+  } else {
+    tail
+      .iter()
+      .position(|&b| b != b' ' && b != b'\t')
+      .unwrap_or(tail.len())
+  }
+}
+
 /// Skips RFC 9110 §5.6.3 `OWS` (and `BWS`, which §5.6.3 defines as the same
 /// bytes) from `at`, returning where the next element begins.
 #[inline]
@@ -241,12 +273,15 @@ pub fn skip_ows(value: &[u8], at: usize) -> usize {
     return at;
   };
   #[cfg(feature = "memspan")]
-  let skipped = match rest {
-    [] => 0,
-    [b, ..] if *b != b' ' && *b != b'\t' => 0,
-    [_] => 1,
-    [_, b, ..] if *b != b' ' && *b != b'\t' => 1,
-    _ => memspan::skip_while(rest, [b' ', b'\t']),
+  let skipped = {
+    let (head, tail) = rest.split_at_checked(16).unwrap_or((rest, &[]));
+    if let Some(pos) = head.iter().position(|&b| b != b' ' && b != b'\t') {
+      pos
+    } else if tail.is_empty() {
+      head.len()
+    } else {
+      16usize.saturating_add(skip_ows_memspan_tail(tail))
+    }
   };
   #[cfg(not(feature = "memspan"))]
   let skipped = rest
@@ -256,30 +291,37 @@ pub fn skip_ows(value: &[u8], at: usize) -> usize {
   at.saturating_add(skipped)
 }
 
+/// Outlined `memspan` tail for long tokens so [`token_end`] keeps its inline
+/// hot path compact and free of SIMD register spills.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn token_end_memspan_tail(tail: &[u8]) -> usize {
+  if tail.len() >= 64 {
+    memspan::skip_tchar(tail)
+  } else {
+    tail
+      .iter()
+      .position(|&b| !is_token_byte(b))
+      .unwrap_or(tail.len())
+  }
+}
+
 /// The end of the RFC 9110 §5.6.2 `token` starting at `at`, or `None` when there
 /// is not one — `token = 1*tchar`, so an empty run is not a token.
 #[inline]
 pub fn token_end(value: &[u8], at: usize) -> Option<usize> {
   let rest = value.get(at..)?;
   #[cfg(feature = "memspan")]
-  let len = if let Some((head, tail)) = rest.split_first_chunk::<16>() {
+  let len = {
+    let (head, tail) = rest.split_at_checked(64).unwrap_or((rest, &[]));
     if let Some(pos) = head.iter().position(|&b| !is_token_byte(b)) {
       pos
-    } else if tail.len() >= 16 {
-      16usize.saturating_add(memspan::skip_tchar(tail))
+    } else if tail.is_empty() {
+      head.len()
     } else {
-      16usize.saturating_add(
-        tail
-          .iter()
-          .position(|&b| !is_token_byte(b))
-          .unwrap_or(tail.len()),
-      )
+      64usize.saturating_add(token_end_memspan_tail(tail))
     }
-  } else {
-    rest
-      .iter()
-      .position(|&b| !is_token_byte(b))
-      .unwrap_or(rest.len())
   };
   #[cfg(not(feature = "memspan"))]
   let len = rest

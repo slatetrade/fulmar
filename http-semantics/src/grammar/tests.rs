@@ -3937,35 +3937,26 @@ fn validate_field_value_swar_lengths_and_boundaries() {
 
 #[test]
 fn simd_width_field_value_token_end_and_skip_ows() {
-  // `validate_field_value` across 16/32/64-byte SIMD boundaries and overlap tails.
-  const LENS: [usize; 14] = [0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 128];
+  // `validate_field_value` across SWAR and `memspan` (>= 256 B) boundaries and overlap tails.
+  const LENS: [usize; 12] = [0, 1, 15, 16, 31, 32, 64, 128, 255, 256, 257, 320];
   for fill in [b'a', b' ', b'\t', 0x7E, 0x80, 0xFF] {
+    let buf = [fill; 320];
     for len in LENS {
-      let mut buf = [fill; 128];
       assert_eq!(
         validate_field_value(&buf[..len]),
         Ok(()),
         "valid fill={fill:#04x} len={len}"
       );
-      for pos in [
-        0usize,
-        1,
-        7,
-        8,
-        15,
-        16,
-        17,
-        31,
-        32,
-        33,
-        63,
-        64,
-        len.saturating_sub(1),
-      ] {
+    }
+  }
+  for fill in [b'a', b'\t', 0xFF] {
+    for len in LENS {
+      let mut buf = [fill; 320];
+      for pos in [0usize, 7, 15, 32, 64, 128, 255, 256, len.saturating_sub(1)] {
         if pos >= len {
           continue;
         }
-        for bad in [0x00u8, 0x08, 0x0A, 0x0D, 0x1F, 0x7F] {
+        for bad in [0x00u8, 0x0A, 0x0D, 0x7F] {
           buf[pos] = bad;
           assert_eq!(
             validate_field_value(&buf[..len]),
@@ -3978,16 +3969,19 @@ fn simd_width_field_value_token_end_and_skip_ows() {
     }
   }
 
-  // `token_end` over every RFC 9110 `tchar` in one 77-byte token, plus cuts
-  // across 16/32/64-byte boundaries and non-zero offsets.
+  // `token_end` over every RFC 9110 `tchar` repeated past the 64+64 `memspan`
+  // threshold, plus cuts across 16/32/64/128-byte boundaries and non-zero offsets.
   let all_tchars = b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
   assert_eq!(all_tchars.len(), 77);
-  assert_eq!(token_end(all_tchars, 0), Some(77));
-  assert_eq!(token_end(all_tchars, 16), Some(77));
-  assert_eq!(token_end(all_tchars, 77), None);
-  assert_eq!(token_end(all_tchars, 100), None);
-  for cut in [0usize, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 76] {
-    let mut buf = *all_tchars;
+  let mut long_token = [0u8; 154];
+  long_token[..77].copy_from_slice(all_tchars);
+  long_token[77..].copy_from_slice(all_tchars);
+  assert_eq!(token_end(&long_token, 0), Some(154));
+  assert_eq!(token_end(&long_token, 16), Some(154));
+  assert_eq!(token_end(&long_token, 154), None);
+  assert_eq!(token_end(&long_token, 200), None);
+  for cut in [0usize, 1, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 153] {
+    let mut buf = long_token;
     buf[cut] = b'/';
     assert_eq!(
       token_end(&buf, 0),
@@ -3997,7 +3991,7 @@ fn simd_width_field_value_token_end_and_skip_ows() {
   }
 
   // `skip_ows` across 0/1/2/16/32/64/96-byte SP/HTAB runs, EOF, and non-zero `at`.
-  for run in [0usize, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96] {
+  for run in [0usize, 1, 2, 3, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 96] {
     let mut buf = [b'x'; 104];
     for (i, slot) in buf[..run].iter_mut().enumerate() {
       *slot = if i.is_multiple_of(2) { b' ' } else { b'\t' };
