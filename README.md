@@ -1,5 +1,11 @@
 <div align="center">
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/slatetrade/fulmar/main/art/logo-white-ink.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/slatetrade/fulmar/main/art/logo-dark-ink.svg">
+  <img alt="Fulmar" src="https://raw.githubusercontent.com/slatetrade/fulmar/main/art/logo-slate.png" height="140">
+</picture>
+
 <h1>fulmar</h1>
 
 [![GitHub][github-badge]][github-url]
