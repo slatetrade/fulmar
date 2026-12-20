@@ -826,255 +826,293 @@ impl Events<'_> {
   }
 
   /// Reads the preamble, looking for the first delimiter line.
-  fn preamble(&mut self, current: Match) -> Flow {
-    let Some(&byte) = self.input.get(self.pos) else {
-      if self.core.discontiguous {
-        // The input is consumed whole. The bytes matched so far live on in the
-        // match itself, and before the first delimiter they are never data, so
-        // nothing else needs keeping.
-        self.settle(self.pos);
-      } else {
-        // The bytes matched so far may still begin the first delimiter, so they
-        // stay unconsumed.
-        self.settle(self.pos.saturating_sub(usize::from(current.len)));
-      }
-      return Flow::Exhausted;
-    };
-    if current == MID_LINE {
-      if self.skip_to_cr() {
-        self.core.state = State::Preamble(CR_MATCHED);
-      }
-      return Flow::Continue;
-    }
-    match self.core.advance(current, byte) {
-      Advance::Partial(next) => {
-        self.pos = self.pos.saturating_add(1);
-        self.core.state = State::Preamble(next);
-      }
-      Advance::Committed => {
-        self.pos = self.pos.saturating_add(1);
-        self.core.state = State::Delimiter {
-          tail: Tail::Boundary,
-          first: true,
+  fn preamble(&mut self, mut current: Match) -> Flow {
+    let mut pos = self.pos;
+    loop {
+      let Some(&byte) = self.input.get(pos) else {
+        self.pos = pos;
+        self.core.state = State::Preamble(current);
+        if self.core.discontiguous {
+          // The input is consumed whole. The bytes matched so far live on in the
+          // match itself, and before the first delimiter they are never data, so
+          // nothing else needs keeping.
+          self.settle(pos);
+        } else {
+          // The bytes matched so far may still begin the first delimiter, so they
+          // stay unconsumed.
+          self.settle(pos.saturating_sub(usize::from(current.len)));
+        }
+        return Flow::Exhausted;
+      };
+      if current == MID_LINE {
+        self.pos = pos;
+        self.core.state = if self.skip_to_cr() {
+          State::Preamble(CR_MATCHED)
+        } else {
+          State::Preamble(MID_LINE)
         };
+        return Flow::Continue;
       }
-      // Preamble text, and the byte that broke the match is read again: it may
-      // be the CR of `CRLF --boundary` itself.
-      Advance::Broken => self.core.state = State::Preamble(MID_LINE),
+      match self.core.advance(current, byte) {
+        Advance::Partial(next) => {
+          pos = pos.saturating_add(1);
+          current = next;
+        }
+        Advance::Committed => {
+          self.pos = pos.saturating_add(1);
+          self.core.state = State::Delimiter {
+            tail: Tail::Boundary,
+            first: true,
+          };
+          return Flow::Continue;
+        }
+        // Preamble text, and the byte that broke the match is read again: it may
+        // be the CR of `CRLF --boundary` itself.
+        Advance::Broken => {
+          self.pos = pos;
+          self.core.state = State::Preamble(MID_LINE);
+          return Flow::Continue;
+        }
+      }
     }
-    Flow::Continue
   }
 
   /// Reads the rest of a line that began with the dash-boundary.
-  fn delimiter(&mut self, tail: Tail, first: bool) -> Flow {
-    let Some(&byte) = self.input.get(self.pos) else {
-      // Once the boundary has matched, the line is read as state, so every
-      // byte of it is consumed whatever the padding's length.
-      self.settle(self.pos);
-      return Flow::Exhausted;
-    };
-    match tail.step(byte) {
-      TailStep::Next(next) => {
-        self.pos = self.pos.saturating_add(1);
-        self.core.state = State::Delimiter { tail: next, first };
-        Flow::Continue
-      }
-      TailStep::Ordinary => {
-        self.pos = self.pos.saturating_add(1);
-        self.mark = self.pos;
-        self.core.state = State::Head(HeadScan::NEW);
-        // The first delimiter line ends no part.
-        if first {
-          Flow::Continue
-        } else {
-          self.settle(self.pos);
-          Flow::Yield(Step::PartEnd)
+  fn delimiter(&mut self, mut tail: Tail, first: bool) -> Flow {
+    let mut pos = self.pos;
+    loop {
+      let Some(&byte) = self.input.get(pos) else {
+        self.pos = pos;
+        self.core.state = State::Delimiter { tail, first };
+        // Once the boundary has matched, the line is read as state, so every
+        // byte of it is consumed whatever the padding's length.
+        self.settle(pos);
+        return Flow::Exhausted;
+      };
+      match tail.step(byte) {
+        TailStep::Next(next) => {
+          pos = pos.saturating_add(1);
+          tail = next;
         }
-      }
-      TailStep::Close => {
-        self.pos = self.pos.saturating_add(1);
-        self.settle(self.pos);
-        if first {
-          // A body with no part.
-          self.core.state = State::Ended;
-          Flow::Yield(Step::End)
-        } else {
+        TailStep::Ordinary => {
+          pos = pos.saturating_add(1);
+          self.pos = pos;
+          self.mark = pos;
+          self.core.state = State::Head(HeadScan::NEW);
+          // The first delimiter line ends no part.
+          if first {
+            return Flow::Continue;
+          }
+          self.settle(pos);
+          return Flow::Yield(Step::PartEnd);
+        }
+        TailStep::Close => {
+          pos = pos.saturating_add(1);
+          self.pos = pos;
+          self.settle(pos);
+          if first {
+            // A body with no part.
+            self.core.state = State::Ended;
+            return Flow::Yield(Step::End);
+          }
           // `End` follows at once, and stays owed if the cursor is dropped
           // first.
           self.core.state = State::EndOwed;
-          Flow::Yield(Step::PartEnd)
+          return Flow::Yield(Step::PartEnd);
+        }
+        // Before the first delimiter line, a line that only began like one is
+        // preamble text, and the byte that broke its tail is read again as
+        // preamble.
+        TailStep::Broken if first => {
+          self.pos = pos;
+          self.core.state = State::Preamble(MID_LINE);
+          return Flow::Continue;
+        }
+        TailStep::Broken => {
+          self.pos = pos;
+          return self.fail(MultipartError::MalformedDelimiter);
         }
       }
-      // Before the first delimiter line, a line that only began like one is
-      // preamble text, and the byte that broke its tail is read again as
-      // preamble.
-      TailStep::Broken if first => {
-        self.core.state = State::Preamble(MID_LINE);
-        Flow::Continue
-      }
-      TailStep::Broken => self.fail(MultipartError::MalformedDelimiter),
     }
   }
 
   /// Reads a part head.
-  fn head(&mut self, scan: HeadScan) -> Flow {
-    let Some(&byte) = self.input.get(self.pos) else {
-      if !self.core.discontiguous {
-        // A head is surfaced whole, from one input, so a head this input ends
-        // inside stays unconsumed. `scanned` keeps the framer's place in it,
-        // so a re-offer resumes where this read stopped.
-        self.settle(self.mark);
-        return Flow::Exhausted;
-      }
-      // The head read so far joins what the scratch holds of it, and the input
-      // is consumed whole. A CR at a line's start is not one of the head's
-      // bytes until the byte behind it says so, so it stays out: the scratch
-      // may be exactly `max_head` bytes long, and the head may already fill it.
-      let end = if scan.line == HeadLine::StartCr && self.mark < self.pos {
-        self.pos.saturating_sub(1)
-      } else {
-        self.pos
-      };
-      if !self.hold(self.mark, end) {
-        return self.fail(MultipartError::ScratchShrank);
-      }
-      self.mark = self.pos;
-      self.settle(self.pos);
-      return Flow::Exhausted;
-    };
-    self.core.visit();
-    match self.core.head_step(scan, byte) {
-      HeadStep::Next(next) => {
-        // A CR that began this line at the end of an earlier input was kept
-        // out of the scratch, and this byte makes it one of the head's: it goes
-        // in ahead of this input's bytes.
-        if self.core.discontiguous
-          && scan.line == HeadLine::StartCr
-          && self.pos == self.mark
-          && !self.keep(b"\r")
-        {
+  fn head(&mut self, mut scan: HeadScan) -> Flow {
+    let mut pos = self.pos;
+    loop {
+      let Some(&byte) = self.input.get(pos) else {
+        self.pos = pos;
+        self.core.state = State::Head(scan);
+        if !self.core.discontiguous {
+          // A head is surfaced whole, from one input, so a head this input ends
+          // inside stays unconsumed. `scanned` keeps the framer's place in it,
+          // so a re-offer resumes where this read stopped.
+          self.settle(self.mark);
+          return Flow::Exhausted;
+        }
+        // The head read so far joins what the scratch holds of it, and the input
+        // is consumed whole. A CR at a line's start is not one of the head's
+        // bytes until the byte behind it says so, so it stays out: the scratch
+        // may be exactly `max_head` bytes long, and the head may already fill it.
+        let end = if scan.line == HeadLine::StartCr && self.mark < pos {
+          pos.saturating_sub(1)
+        } else {
+          pos
+        };
+        if !self.hold(self.mark, end) {
           return self.fail(MultipartError::ScratchShrank);
         }
-        self.pos = self.pos.saturating_add(1);
-        self.core.state = State::Head(next);
-        Flow::Continue
-      }
-      HeadStep::Done => {
-        let start = self.mark;
-        // The head ends before the blank line's CR. The discontiguous feed
-        // hands every head out of its scratch: the part that came in earlier
-        // inputs is there already, and the rest joins it, all of it when the
-        // head came whole in this input. The contiguous feed borrows the head
-        // from this input.
-        let step = if self.core.discontiguous {
-          let rest = scan.len.saturating_sub(self.core.held);
-          if !self.hold(start, start.saturating_add(rest)) {
+        self.mark = pos;
+        self.settle(pos);
+        return Flow::Exhausted;
+      };
+      self.core.visit();
+      match self.core.head_step(scan, byte) {
+        HeadStep::Next(next) => {
+          // A CR that began this line at the end of an earlier input was kept
+          // out of the scratch, and this byte makes it one of the head's: it goes
+          // in ahead of this input's bytes.
+          if self.core.discontiguous
+            && scan.line == HeadLine::StartCr
+            && pos == self.mark
+            && !self.keep(b"\r")
+          {
+            self.pos = pos;
             return self.fail(MultipartError::ScratchShrank);
           }
-          self.core.held = 0;
-          Step::Held { len: scan.len }
-        } else {
-          Step::Start {
-            start,
-            len: scan.len,
-          }
-        };
-        self.pos = self.pos.saturating_add(1);
-        self.mark = self.pos;
-        self.core.state = State::Content(LINE_START);
-        self.settle(self.pos);
-        Flow::Yield(step)
+          pos = pos.saturating_add(1);
+          scan = next;
+        }
+        HeadStep::Done => {
+          let start = self.mark;
+          // The head ends before the blank line's CR. The discontiguous feed
+          // hands every head out of its scratch: the part that came in earlier
+          // inputs is there already, and the rest joins it, all of it when the
+          // head came whole in this input. The contiguous feed borrows the head
+          // from this input.
+          let step = if self.core.discontiguous {
+            let rest = scan.len.saturating_sub(self.core.held);
+            if !self.hold(start, start.saturating_add(rest)) {
+              self.pos = pos;
+              return self.fail(MultipartError::ScratchShrank);
+            }
+            self.core.held = 0;
+            Step::Held { len: scan.len }
+          } else {
+            Step::Start {
+              start,
+              len: scan.len,
+            }
+          };
+          pos = pos.saturating_add(1);
+          self.pos = pos;
+          self.mark = pos;
+          self.core.state = State::Content(LINE_START);
+          self.settle(pos);
+          return Flow::Yield(step);
+        }
+        HeadStep::Fail(error) => {
+          self.pos = pos;
+          return self.fail(error);
+        }
       }
-      HeadStep::Fail(error) => self.fail(error),
     }
   }
 
   /// Reads a part's content, looking for the delimiter that ends it.
-  fn content(&mut self, current: Match) -> Flow {
-    let Some(&byte) = self.input.get(self.pos) else {
-      // The bytes matched so far may still begin the delimiter. The content
-      // before them is handed out first.
-      let start = self.pos.saturating_sub(self.in_input(current));
-      if self.mark < start {
-        let data = Step::Data {
-          start: self.mark,
-          end: start,
-        };
-        self.mark = start;
-        self.give_back(start);
-        self.settle(start);
-        return Flow::Yield(data);
-      }
-      if self.core.discontiguous {
-        // The input is consumed whole, and the matched bytes become the carry:
-        // a length into the stored delimiter, in the match's form, handed out
-        // from there if the next input shows they are content.
-        self.core.carry = current.len;
-        self.mark = self.pos;
-        self.settle(self.pos);
-      } else {
-        // They stay unconsumed, and the caller offers them again.
-        self.settle(start);
-      }
-      return Flow::Exhausted;
-    };
-    if current == MID_LINE {
-      if self.skip_to_cr() {
-        self.core.state = State::Content(CR_MATCHED);
-      }
-      return Flow::Continue;
-    }
-    match self.core.advance(current, byte) {
-      Advance::Partial(next) => {
-        self.pos = self.pos.saturating_add(1);
-        self.core.state = State::Content(next);
-        Flow::Continue
-      }
-      Advance::Committed => {
-        self.pos = self.pos.saturating_add(1);
-        self.core.state = State::Delimiter {
-          tail: Tail::Boundary,
-          first: false,
-        };
-        // The delimiter ends where this read did, and the content before it is
-        // the part's: the CRLF in front of the dash-boundary is the
-        // delimiter's, not the content's. So is a carry, which is not in this
-        // input at all.
-        let whole = Match {
-          form: current.form,
-          len: self.core.full(current.form),
-        };
-        let start = self.pos.saturating_sub(self.in_input(whole));
-        self.core.carry = 0;
+  fn content(&mut self, mut current: Match) -> Flow {
+    let mut pos = self.pos;
+    loop {
+      let Some(&byte) = self.input.get(pos) else {
+        self.pos = pos;
+        self.core.state = State::Content(current);
+        // The bytes matched so far may still begin the delimiter. The content
+        // before them is handed out first.
+        let start = pos.saturating_sub(self.in_input(current));
         if self.mark < start {
           let data = Step::Data {
             start: self.mark,
             end: start,
           };
-          self.mark = self.pos;
+          self.mark = start;
           self.give_back(start);
           self.settle(start);
-          Flow::Yield(data)
-        } else {
-          Flow::Continue
+          return Flow::Yield(data);
         }
+        if self.core.discontiguous {
+          // The input is consumed whole, and the matched bytes become the carry:
+          // a length into the stored delimiter, in the match's form, handed out
+          // from there if the next input shows they are content.
+          self.core.carry = current.len;
+          self.mark = pos;
+          self.settle(pos);
+        } else {
+          // They stay unconsumed, and the caller offers them again.
+          self.settle(start);
+        }
+        return Flow::Exhausted;
+      };
+      if current == MID_LINE {
+        self.pos = pos;
+        self.core.state = if self.skip_to_cr() {
+          State::Content(CR_MATCHED)
+        } else {
+          State::Content(MID_LINE)
+        };
+        return Flow::Continue;
       }
-      // Content, and the byte that broke the match is read again: it may be the
-      // CR of the delimiter itself.
-      Advance::Broken => {
-        self.core.state = State::Content(MID_LINE);
-        let carry = core::mem::take(&mut self.core.carry);
-        if carry == 0 {
+      match self.core.advance(current, byte) {
+        Advance::Partial(next) => {
+          pos = pos.saturating_add(1);
+          current = next;
+        }
+        Advance::Committed => {
+          pos = pos.saturating_add(1);
+          self.pos = pos;
+          self.core.state = State::Delimiter {
+            tail: Tail::Boundary,
+            first: false,
+          };
+          // The delimiter ends where this read did, and the content before it is
+          // the part's: the CRLF in front of the dash-boundary is the
+          // delimiter's, not the content's. So is a carry, which is not in this
+          // input at all.
+          let whole = Match {
+            form: current.form,
+            len: self.core.full(current.form),
+          };
+          let start = pos.saturating_sub(self.in_input(whole));
+          self.core.carry = 0;
+          if self.mark < start {
+            let data = Step::Data {
+              start: self.mark,
+              end: start,
+            };
+            self.mark = pos;
+            self.give_back(start);
+            self.settle(start);
+            return Flow::Yield(data);
+          }
           return Flow::Continue;
         }
-        // The carry was content after all, and it comes before any of this
-        // input's. Nothing more of this input is consumed by it.
-        self.give_back(self.consumed);
-        self.settle(self.consumed);
-        Flow::Yield(Step::Carry {
-          form: current.form,
-          len: carry,
-        })
+        // Content, and the byte that broke the match is read again: it may be the
+        // CR of the delimiter itself.
+        Advance::Broken => {
+          self.pos = pos;
+          self.core.state = State::Content(MID_LINE);
+          let carry = core::mem::take(&mut self.core.carry);
+          if carry == 0 {
+            return Flow::Continue;
+          }
+          // The carry was content after all, and it comes before any of this
+          // input's. Nothing more of this input is consumed by it.
+          self.give_back(self.consumed);
+          self.settle(self.consumed);
+          return Flow::Yield(Step::Carry {
+            form: current.form,
+            len: carry,
+          });
+        }
       }
     }
   }
