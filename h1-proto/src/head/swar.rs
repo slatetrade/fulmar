@@ -114,15 +114,14 @@ fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
   None
 }
 
-/// Inline 64-bit SWAR prefix length scanned before handing a long search to
-/// `memspan::skip_until_with`. Covers standard HTTP/1.1 header lines (typically
-/// 15–125 bytes) without out-of-line calls or `memspan`'s leading scalar probe.
+/// Number of 8-byte SWAR chunks scanned inline before handing a long search to
+/// `memspan::skip_until_with` (16 × 8 = 128 bytes). Covers standard HTTP/1.1
+/// header lines (15–125 bytes) with one tight loop and no unroll bloat.
 #[cfg(feature = "memspan")]
-const MEMSPAN_FIND_PREFIX: usize = 128;
+const MEMSPAN_FIND_PREFIX_CHUNKS: usize = 16;
 
-/// Minimum slice length before [`find_byte_with`] and [`find_cr_or_lf_with`]
-/// split out the [`MEMSPAN_FIND_PREFIX`]-byte SWAR prefix and enter `memspan`
-/// on the tail (leaving at least 64 bytes for AVX2/AVX-512 vector chunks).
+/// Minimum slice length before [`find_byte`] queries [`Tier::current`] for the
+/// `memspan` tail (128-byte SWAR prefix + 64-byte SIMD tail).
 #[cfg(feature = "memspan")]
 const MEMSPAN_FIND_MIN: usize = 192;
 
@@ -133,12 +132,24 @@ const MEMSPAN_FIND_MIN: usize = 192;
 #[cfg(feature = "memspan")]
 const MEMSPAN_FIELD_VALUE_MIN: usize = 256;
 
-/// Outlined `memspan` single-byte search for long tails so [`find_byte_with`]
-/// keeps its inline SWAR prefix free of SIMD register spills.
+/// Outlined `memspan` single-byte tail search entered only when the inline
+/// 128-byte SWAR prefix finds no match in a longer slice.
 #[cfg(feature = "memspan")]
+#[cold]
 #[inline(never)]
-fn find_byte_memspan(tier: memspan::Tier, tail: &[u8], needle: u8) -> Option<usize> {
-  memspan::skip_until_with(tier, tail, needle)
+fn find_byte_memspan_tail(
+  tier: memspan::Tier,
+  bytes: &[u8],
+  base: usize,
+  needle: u8,
+) -> Option<usize> {
+  let rest = bytes.get(base..)?;
+  let found = if rest.len() >= 64 {
+    memspan::skip_until_with(tier, rest, needle)
+  } else {
+    find_byte_swar(rest, needle)
+  };
+  found.map(|pos| base.wrapping_add(pos))
 }
 
 /// Finds the first occurrence of `needle` in `bytes`, using a hoisted [`Tier`].
@@ -146,16 +157,27 @@ fn find_byte_memspan(tier: memspan::Tier, tail: &[u8], needle: u8) -> Option<usi
 pub(crate) fn find_byte_with(tier: Tier, bytes: &[u8], needle: u8) -> Option<usize> {
   #[cfg(feature = "memspan")]
   {
-    if bytes.len() >= MEMSPAN_FIND_MIN
-      && let Some((head, tail)) = bytes.split_first_chunk::<MEMSPAN_FIND_PREFIX>()
-    {
-      if let Some(pos) = find_byte_swar(head, needle) {
-        return Some(pos);
+    let splat = u64::from(needle).wrapping_mul(LO);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let prefix_chunks = chunks.get(..MEMSPAN_FIND_PREFIX_CHUNKS).unwrap_or(chunks);
+    let mut base = 0usize;
+    for chunk in prefix_chunks {
+      let mask = has_zero_byte(u64::from_le_bytes(*chunk) ^ splat);
+      if mask != 0 {
+        return Some(base.wrapping_add(first_lane(mask)));
       }
-      return find_byte_memspan(tier.inner, tail, needle)
-        .map(|pos| MEMSPAN_FIND_PREFIX.wrapping_add(pos));
+      base = base.wrapping_add(8);
     }
-    find_byte_swar(bytes, needle)
+    if chunks.len() > MEMSPAN_FIND_PREFIX_CHUNKS {
+      return find_byte_memspan_tail(tier.inner, bytes, base, needle);
+    }
+    for &b in tail {
+      if b == needle {
+        return Some(base);
+      }
+      base = base.wrapping_add(1);
+    }
+    None
   }
   #[cfg(not(feature = "memspan"))]
   {
@@ -196,12 +218,19 @@ fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
   None
 }
 
-/// Outlined `memspan` CR/LF search for long tails so [`find_cr_or_lf_with`]
-/// keeps its inline SWAR prefix free of SIMD register spills.
+/// Outlined `memspan` CR/LF tail search entered only when the inline 128-byte
+/// SWAR prefix finds no match in a longer slice.
 #[cfg(feature = "memspan")]
+#[cold]
 #[inline(never)]
-fn find_cr_or_lf_memspan(tier: memspan::Tier, tail: &[u8]) -> Option<usize> {
-  memspan::skip_until_with(tier, tail, *b"\r\n")
+fn find_cr_or_lf_memspan_tail(tier: memspan::Tier, bytes: &[u8], base: usize) -> Option<usize> {
+  let rest = bytes.get(base..)?;
+  let found = if rest.len() >= 64 {
+    memspan::skip_until_with(tier, rest, *b"\r\n")
+  } else {
+    find_cr_or_lf_swar(rest)
+  };
+  found.map(|pos| base.wrapping_add(pos))
 }
 
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`, using a hoisted [`Tier`].
@@ -209,16 +238,27 @@ fn find_cr_or_lf_memspan(tier: memspan::Tier, tail: &[u8]) -> Option<usize> {
 pub(crate) fn find_cr_or_lf_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
   #[cfg(feature = "memspan")]
   {
-    if bytes.len() >= MEMSPAN_FIND_MIN
-      && let Some((head, tail)) = bytes.split_first_chunk::<MEMSPAN_FIND_PREFIX>()
-    {
-      if let Some(pos) = find_cr_or_lf_swar(head) {
-        return Some(pos);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let prefix_chunks = chunks.get(..MEMSPAN_FIND_PREFIX_CHUNKS).unwrap_or(chunks);
+    let mut base = 0usize;
+    for chunk in prefix_chunks {
+      let word = u64::from_le_bytes(*chunk);
+      let mask = has_zero_byte(word ^ CR_SPLAT) | has_zero_byte(word ^ LF_SPLAT);
+      if mask != 0 {
+        return Some(base.wrapping_add(first_lane(mask)));
       }
-      return find_cr_or_lf_memspan(tier.inner, tail)
-        .map(|pos| MEMSPAN_FIND_PREFIX.wrapping_add(pos));
+      base = base.wrapping_add(8);
     }
-    find_cr_or_lf_swar(bytes)
+    if chunks.len() > MEMSPAN_FIND_PREFIX_CHUNKS {
+      return find_cr_or_lf_memspan_tail(tier.inner, bytes, base);
+    }
+    for &b in tail {
+      if b == b'\r' || b == b'\n' {
+        return Some(base);
+      }
+      base = base.wrapping_add(1);
+    }
+    None
   }
   #[cfg(not(feature = "memspan"))]
   {
@@ -279,6 +319,7 @@ fn validate_field_value_swar(bytes: &[u8]) -> Result<(), usize> {
 /// Outlined `memspan` field-value validator so [`validate_field_value_with`]
 /// stays compact and free of SIMD register spills in inline callers.
 #[cfg(feature = "memspan")]
+#[cold]
 #[inline(never)]
 fn validate_field_value_memspan(tier: memspan::Tier, bytes: &[u8]) -> Result<(), usize> {
   let valid = memspan::skip_field_content_with(tier, bytes);
@@ -317,18 +358,18 @@ pub(crate) fn is_token_byte_fast(b: u8) -> bool {
   TCHAR_LUT.get(usize::from(b)).copied().unwrap_or(false)
 }
 
-/// Outlined `memspan` tail for long tokens so [`first_non_token_byte_with`]
-/// keeps its inline hot path free of SIMD register spills.
+/// Outlined `memspan` path for long tokens so [`first_non_token_byte_with`]
+/// keeps its inline LUT loop free of SIMD register spills.
 #[cfg(feature = "memspan")]
 #[cold]
 #[inline(never)]
-fn first_non_token_byte_memspan_tail(tier: memspan::Tier, tail: &[u8]) -> Option<usize> {
-  if tail.len() >= 64 {
-    let valid = memspan::skip_tchar_with(tier, tail);
-    (valid < tail.len()).then_some(valid)
-  } else {
-    tail.iter().position(|&b| !is_token_byte_fast(b))
+fn first_non_token_byte_memspan(tier: memspan::Tier, bytes: &[u8]) -> Option<usize> {
+  let (head, tail) = bytes.split_at_checked(64).unwrap_or((bytes, &[]));
+  if let Some(pos) = head.iter().position(|&b| !is_token_byte_fast(b)) {
+    return Some(pos);
   }
+  let valid = memspan::skip_tchar_with(tier, tail);
+  (valid < tail.len()).then_some(head.len().wrapping_add(valid))
 }
 
 /// Returns the offset of the first non-`tchar` byte in `bytes`, or `None` if
@@ -336,21 +377,12 @@ fn first_non_token_byte_memspan_tail(tier: memspan::Tier, tail: &[u8]) -> Option
 #[inline]
 pub(crate) fn first_non_token_byte_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
   #[cfg(feature = "memspan")]
-  {
-    let (head, tail) = bytes.split_at_checked(64).unwrap_or((bytes, &[]));
-    if let Some(pos) = head.iter().position(|&b| !is_token_byte_fast(b)) {
-      return Some(pos);
-    }
-    if tail.is_empty() {
-      return None;
-    }
-    first_non_token_byte_memspan_tail(tier.inner, tail).map(|pos| 64usize.wrapping_add(pos))
+  if bytes.len() >= 128 {
+    return first_non_token_byte_memspan(tier.inner, bytes);
   }
   #[cfg(not(feature = "memspan"))]
-  {
-    let _ = tier;
-    bytes.iter().position(|&b| !is_token_byte_fast(b))
-  }
+  let _ = tier;
+  bytes.iter().position(|&b| !is_token_byte_fast(b))
 }
 
 /// Returns the offset of the first non-`tchar` byte in `bytes`, or `None` if
@@ -391,19 +423,19 @@ pub(crate) fn token_end_fast(bytes: &[u8], at: usize) -> Option<usize> {
   token_end_fast_with(Tier::current(), bytes, at)
 }
 
-/// Outlined `memspan` tail for long OWS runs so [`skip_ows_with`] keeps its
-/// inline hot path free of SIMD register spills.
+/// Outlined `memspan` path for multi-byte OWS runs so [`skip_ows_with`] keeps
+/// its inline 0/1-byte fast path free of SIMD register spills.
 #[cfg(feature = "memspan")]
 #[cold]
 #[inline(never)]
-fn skip_ows_memspan_tail(tier: memspan::Tier, tail: &[u8]) -> usize {
-  if tail.len() >= 32 {
-    memspan::skip_while_with(tier, tail, *b" \t")
+fn skip_ows_memspan(tier: memspan::Tier, rest: &[u8]) -> usize {
+  if rest.len() >= 32 {
+    memspan::skip_while_with(tier, rest, *b" \t")
   } else {
-    tail
+    rest
       .iter()
       .position(|&b| b != b' ' && b != b'\t')
-      .unwrap_or(tail.len())
+      .unwrap_or(rest.len())
   }
 }
 
@@ -415,15 +447,12 @@ pub(crate) fn skip_ows_with(tier: Tier, bytes: &[u8], at: usize) -> usize {
     return at;
   };
   #[cfg(feature = "memspan")]
-  let skipped = {
-    let (head, tail) = rest.split_at_checked(16).unwrap_or((rest, &[]));
-    if let Some(pos) = head.iter().position(|&b| b != b' ' && b != b'\t') {
-      pos
-    } else if tail.is_empty() {
-      head.len()
-    } else {
-      16usize.saturating_add(skip_ows_memspan_tail(tier.inner, tail))
-    }
+  let skipped = match rest {
+    [] => 0,
+    [b, ..] if *b != b' ' && *b != b'\t' => 0,
+    [_] => 1,
+    [_, b, ..] if *b != b' ' && *b != b'\t' => 1,
+    _ => skip_ows_memspan(tier.inner, rest),
   };
   #[cfg(not(feature = "memspan"))]
   let skipped = {
