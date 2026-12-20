@@ -1163,4 +1163,23 @@ fn heap_normalize_to_string() {
     bad.normalize_to_string(NormalizeMode::Syntax),
     Err(NormalizeError::AuthoritylessDoubleSlash)
   );
+  assert_eq!(
+    bad.normalize_to_string(NormalizeMode::Scheme),
+    Err(NormalizeError::AuthoritylessDoubleSlash)
+  );
+
+  // Scheme-mode sizing on empty authoritative path with non-ASCII query adds 1 byte.
+  let empty_path_non_ascii = Iri::parse("http://example.com?q=é").unwrap();
+  assert_eq!(
+    empty_path_non_ascii.normalized_max_len(NormalizeMode::Scheme),
+    empty_path_non_ascii.as_str().len() + 1
+  );
+  assert_eq!(
+    empty_path_non_ascii.normalized_max_len(NormalizeMode::Syntax),
+    empty_path_non_ascii.as_str().len()
+  );
+  assert_eq!(
+    empty_path_non_ascii.normalize_to_string(NormalizeMode::Scheme),
+    Ok(std::string::String::from("http://example.com/?q=é"))
+  );
 }

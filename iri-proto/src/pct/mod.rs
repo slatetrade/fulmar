@@ -348,14 +348,11 @@ impl core::fmt::Debug for IriPercentEncode<'_> {
 )]
 #[must_use]
 pub fn encode_to_cow(input: &str, set: IriEncodeSet) -> std::borrow::Cow<'_, str> {
-  let Some(need) = encoded_len(input, set) else {
-    return std::borrow::Cow::Owned(std::string::String::new());
-  };
+  let need = encoded_len(input, set).unwrap_or(usize::MAX);
   if need == input.len() {
     return std::borrow::Cow::Borrowed(input);
   }
-  let mut buf = std::vec![0u8; need];
-  let len = encode_into(input, set, &mut buf).unwrap_or(0);
-  buf.truncate(len);
-  std::borrow::Cow::Owned(std::string::String::from_utf8(buf).unwrap_or_default())
+  let mut out = std::string::String::with_capacity(need);
+  let _ = write_encoded_str(input, set, &mut out);
+  std::borrow::Cow::Owned(out)
 }
