@@ -19,11 +19,11 @@
 
 ## Status
 
-**Early scaffold.** The crate manifest, portability tiers, RFC 3987 §2.2
-character-class predicates, error types, and CI gates are in place; the
-RFC 3987 IRI and IRI-reference parsers, §3.1/§3.2 IRI/URI conversions, §6.5
-reference resolution, §5.3 normalisation, and IRI percent-encoding APIs land in
-subsequent PRs.
+RFC 3987 §2.2 parsing (`Iri`, `IriRef`, `IriAuthority`, `IriHost`),
+zero-reparse `From<uri_proto::*>` conversions, `validate::*` component
+validators, and bidi control detection are implemented; §3.1/§3.2 IRI/URI
+conversion, §6.5 reference resolution, §5.3 normalisation, and IRI
+percent-encoding land in subsequent PRs.
 
 ## Feature flags
 
