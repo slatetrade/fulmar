@@ -4065,9 +4065,8 @@ fn validate_field_value_simd_lengths_and_boundaries() {
     }
   }
 
-  // Exact lane-0 offset in the 16-byte remainder chunk (both 48 bytes via
-  // direct SIMD dispatch and 80 bytes through `validate_field_value`'s 64-byte
-  // threshold): verifies lane 0 is never reported as lane 8 on any endianness.
+  // Exact lane-0 offset in the 16-byte remainder chunk (both 48 bytes and 80
+  // bytes): verifies lane 0 is never reported as lane 8 on any endianness.
   let mut rem_lane0 = [b'a'; 48];
   rem_lane0[32] = 0x00;
   assert_eq!(validate_field_value(&rem_lane0), Err(32));
