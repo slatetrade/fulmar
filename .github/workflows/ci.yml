@@ -1265,12 +1265,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run ignored differential corpora and require 1 passed
+      - name: Run ignored differential corpora and require 2 passed
         run: |
           set -euo pipefail
           log="$(mktemp)"
           cargo test -p iri-proto --release --test differential -- --ignored 2>&1 | tee "$log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" || {
-            echo "::error::iri-corpus did not report 1 passed tests"
+          grep -Eq '^test result: ok\. 2 passed; 0 failed;' "$log" || {
+            echo "::error::iri-corpus did not report 2 passed tests"
             exit 1
           }

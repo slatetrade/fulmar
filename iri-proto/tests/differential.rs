@@ -3,7 +3,7 @@
 //! Heavy exhaustive sweeps are marked `#[ignore]` and run in the dedicated
 //! `iri-corpus` CI job (`cargo test -p iri-proto --release --test differential -- --ignored`).
 
-use iri_proto::{Iri, IriError, IriErrorKind, validate};
+use iri_proto::{Iri, IriError, IriErrorKind, IriHost, IriRef, uri, validate};
 
 /// Literal RFC 3987 §2.2 `ucschar` ranges (17 disjoint ranges).
 const RFC3987_UCSCHAR_RANGES: [(u32, u32); 17] = [
@@ -292,4 +292,322 @@ fn exhaustive_unicode_scalar_classification() {
   }
   // Total Unicode scalar values: 0x11_0000 code points minus 0x800 UTF-16 surrogates.
   assert_eq!(count, 0x11_0000 - 0x800);
+}
+
+/// Independent literal RFC 3987 §3.2 oracle using `core::str::from_utf8` and
+/// the literal §2.2 / §4.1 scalar range tables.
+fn oracle_uri_component_to_iri(comp: &str, allow_iprivate: bool) -> String {
+  let bytes = comp.as_bytes();
+  let mut out = String::with_capacity(comp.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] != b'%' {
+      out.push(bytes[i] as char);
+      i += 1;
+      continue;
+    }
+    // Collect a contiguous run of %XX triplets.
+    let mut octets = Vec::new();
+    while i + 2 < bytes.len() && bytes[i] == b'%' {
+      let hi = (bytes[i + 1] as char).to_digit(16).expect("valid hex");
+      let lo = (bytes[i + 2] as char).to_digit(16).expect("valid hex");
+      octets.push(((hi << 4) | lo) as u8);
+      i += 3;
+    }
+    let mut k = 0;
+    while k < octets.len() {
+      let b0 = octets[k];
+      if b0 < 0x80 {
+        if oracle_ascii_unreserved(b0) {
+          out.push(b0 as char);
+        } else {
+          out.push_str(&format!("%{b0:02X}"));
+        }
+        k += 1;
+        continue;
+      }
+      // Try 2, 3, 4-byte strictly legal UTF-8 via stdlib `from_utf8`.
+      let mut decoded = None;
+      for len in 2..=4 {
+        if k + len <= octets.len()
+          && let Ok(s) = core::str::from_utf8(&octets[k..k + len])
+        {
+          let mut chars = s.chars();
+          if let (Some(ch), None) = (chars.next(), chars.next()) {
+            decoded = Some((ch, len));
+            break;
+          }
+        }
+      }
+      if let Some((ch, len)) = decoded {
+        let allowed = (oracle_ucschar(ch) && !BIDI_CONTROLS.contains(&(ch as u32)))
+          || (allow_iprivate && oracle_iprivate(ch));
+        if allowed {
+          out.push(ch);
+        } else {
+          for &b in &octets[k..k + len] {
+            out.push_str(&format!("%{b:02X}"));
+          }
+        }
+        k += len;
+      } else {
+        out.push_str(&format!("%{b0:02X}"));
+        k += 1;
+      }
+    }
+  }
+  out
+}
+
+fn check_uri_to_iri_case(uri_str: &str, expected_iri: &str) {
+  let u = uri::Uri::parse(uri_str).expect("corpus URI must be valid RFC 3986");
+  let need = Iri::from_uri_len(u);
+  assert_eq!(
+    need,
+    expected_iri.len(),
+    "from_uri_len mismatch for {uri_str}"
+  );
+
+  let mut buf = vec![0u8; need];
+  let iri = Iri::from_uri_into(u, &mut buf).expect("from_uri_into fits exact buffer");
+  assert_eq!(
+    iri.as_str(),
+    expected_iri,
+    "from_uri_into mismatch for {uri_str}"
+  );
+  assert!(!iri.has_bidi_format_chars(), "bidi leaked for {uri_str}");
+
+  // Zero-reparse parity: freshly parsed `Iri` must agree on every component.
+  let reparsed = Iri::parse(iri.as_str()).expect("converted IRI must be valid RFC 3987");
+  assert_eq!(iri.scheme(), reparsed.scheme());
+  assert_eq!(iri.authority(), reparsed.authority());
+  assert_eq!(
+    iri.authority().map(|a| a.host()),
+    reparsed.authority().map(|a| a.host())
+  );
+  assert_eq!(iri.path(), reparsed.path());
+  assert_eq!(iri.query(), reparsed.query());
+  assert_eq!(iri.fragment(), reparsed.fragment());
+  assert_eq!(iri.is_ascii(), reparsed.is_ascii());
+
+  // RFC 3987 §3.1 round-trip: mapping back to URI produces valid RFC 3986 URI,
+  // and converting THAT URI back to IRI is strictly idempotent.
+  let uri_need = iri.uri_len();
+  let mut rt_uri_buf = vec![0u8; uri_need];
+  let rt_uri = iri
+    .to_uri_into(&mut rt_uri_buf)
+    .expect("to_uri_into succeeds");
+  assert_eq!(iri.to_uri().to_string(), rt_uri.as_str());
+
+  let mut rt_iri_buf = vec![0u8; Iri::from_uri_len(rt_uri)];
+  let rt_iri = Iri::from_uri_into(rt_uri, &mut rt_iri_buf).expect("round-trip from_uri_into");
+  assert_eq!(
+    rt_iri.as_str(),
+    expected_iri,
+    "round-trip drift for {uri_str}"
+  );
+
+  // IriRef parity.
+  let ur: uri::UriRef<'_> = u.into();
+  let mut ref_buf = vec![0u8; IriRef::from_uri_len(ur)];
+  let iref = IriRef::from_uri_into(ur, &mut ref_buf).expect("IriRef::from_uri_into");
+  assert_eq!(iref.as_str(), expected_iri);
+
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  {
+    assert_eq!(Iri::from_uri_string(u), expected_iri);
+    assert_eq!(Iri::from_uri_cow(u).as_ref(), expected_iri);
+    assert_eq!(iri.to_uri_string(), rt_uri.as_str());
+    assert_eq!(iri.to_uri_cow().as_ref(), rt_uri.as_str());
+  }
+}
+
+/// Exhaustive RFC 3987 §3.2 UTF-8 boundary, overlong, surrogate, `ucschar`/`iprivate`,
+/// bidi-control, adversarial stream, and §3.1 round-trip corpus.
+#[test]
+#[ignore = "exhaustive UTF-8 §3.2 boundary and round-trip sweep; run via CI iri-corpus"]
+fn exhaustive_uri_to_iri_utf8_and_roundtrip() {
+  // 1. All 256 single-byte escapes (uppercase and lowercase) across path & query.
+  for b in 0u8..=u8::MAX {
+    for pct in [format!("%{b:02X}"), format!("%{b:02x}")] {
+      let p_uri = format!("http://example.com/{pct}");
+      let p_want = format!(
+        "http://example.com/{}",
+        oracle_uri_component_to_iri(&pct, false)
+      );
+      check_uri_to_iri_case(&p_uri, &p_want);
+
+      let q_uri = format!("http://example.com/?{pct}");
+      let q_want = format!(
+        "http://example.com/?{}",
+        oracle_uri_component_to_iri(&pct, true)
+      );
+      check_uri_to_iri_case(&q_uri, &q_want);
+    }
+  }
+
+  // 2. All 2-byte candidate lead bytes (0xC0..=0xDF) x key second bytes (including
+  //    all overlongs, C1 controls 0x80..=0x9F, and non-continuation bytes).
+  let second_bytes: [u8; 16] = [
+    0x00, 0x2F, 0x41, 0x7F, 0x80, 0x81, 0x8F, 0x90, 0x9F, 0xA0, 0xA9, 0xAF, 0xBF, 0xC0, 0xC3, 0xFF,
+  ];
+  for b0 in 0xC0u8..=0xDFu8 {
+    for &b1 in &second_bytes {
+      let comp = format!("%{b0:02X}%{b1:02x}");
+      let uri_str = format!("http://example.com/{comp}");
+      let want = format!(
+        "http://example.com/{}",
+        oracle_uri_component_to_iri(&comp, false)
+      );
+      check_uri_to_iri_case(&uri_str, &want);
+    }
+  }
+
+  // 3. 3-byte overlongs, UTF-16 surrogates (U+D800..=U+DFFF), and boundary scalars.
+  for (b0, b1, b2) in [
+    (0xE0u8, 0x80u8, 0x80u8), // overlong NUL
+    (0xE0, 0x80, 0xAF),       // overlong '/'
+    (0xE0, 0x9F, 0xBF),       // max overlong 3-byte
+    (0xE0, 0xA0, 0x80),       // min valid 3-byte U+0800
+    (0xED, 0x9F, 0xBF),       // U+D7FF (last valid before surrogates)
+    (0xED, 0xA0, 0x80),       // U+D800 (first surrogate)
+    (0xED, 0xAF, 0xBF),       // U+DBFF (high surrogate end)
+    (0xED, 0xB0, 0x80),       // U+DC00 (low surrogate start)
+    (0xED, 0xBF, 0xBF),       // U+DFFF (last surrogate)
+    (0xEE, 0x80, 0x80),       // U+E000 (iprivate start)
+    (0xEF, 0xA3, 0xBF),       // U+F8FF (iprivate end)
+    (0xEF, 0xA4, 0x80),       // U+F900 (ucschar range 2 start)
+    (0xEF, 0xB7, 0x8F),       // U+FDCF (ucschar range 2 end)
+    (0xEF, 0xB7, 0x90),       // U+FDD0 (noncharacter)
+    (0xEF, 0xB7, 0xAF),       // U+FDEF (noncharacter)
+    (0xEF, 0xB7, 0xB0),       // U+FDF0 (ucschar range 3 start)
+    (0xEF, 0xBF, 0xAF),       // U+FFEF (ucschar range 3 end)
+    (0xEF, 0xBF, 0xB0),       // U+FFF0 (special)
+    (0xEF, 0xBF, 0xBD),       // U+FFFD (replacement char)
+    (0xEF, 0xBF, 0xBE),       // U+FFFE (noncharacter)
+    (0xEF, 0xBF, 0xBF),       // U+FFFF (noncharacter)
+  ] {
+    let comp = format!("%{b0:02x}%{b1:02X}%{b2:02x}");
+    for (prefix, allow_priv) in [
+      ("http://example.com/", false),
+      ("http://example.com/?", true),
+      ("http://example.com/#", false),
+      ("http://", false),
+    ] {
+      let suffix = if prefix == "http://" { "/" } else { "" };
+      let uri_str = format!("{prefix}{comp}{suffix}");
+      let want = format!(
+        "{prefix}{}{suffix}",
+        oracle_uri_component_to_iri(&comp, allow_priv)
+      );
+      check_uri_to_iri_case(&uri_str, &want);
+    }
+  }
+
+  // 4. 4-byte overlongs, >U+10FFFF, and every RFC 3987 §2.2 plane boundary +-1.
+  for (b0, b1, b2, b3) in [
+    (0xF0u8, 0x80u8, 0x80u8, 0x80u8), // overlong NUL
+    (0xF0, 0x80, 0x80, 0xAF),         // overlong '/'
+    (0xF0, 0x8F, 0xBF, 0xBF),         // max overlong 4-byte
+    (0xF0, 0x90, 0x80, 0x80),         // U+10000
+    (0xF4, 0x8F, 0xBF, 0xBD),         // U+10FFFD (iprivate max)
+    (0xF4, 0x8F, 0xBF, 0xBE),         // U+10FFFE (noncharacter)
+    (0xF4, 0x8F, 0xBF, 0xBF),         // U+10FFFF (noncharacter)
+    (0xF4, 0x90, 0x80, 0x80),         // > U+10FFFF
+    (0xF5, 0x80, 0x80, 0x80),         // invalid 4-byte lead
+  ] {
+    let comp = format!("%{b0:02X}%{b1:02x}%{b2:02X}%{b3:02x}");
+    for (prefix, allow_priv) in [
+      ("http://example.com/", false),
+      ("http://example.com/?", true),
+      ("http://example.com/#", false),
+    ] {
+      let uri_str = format!("{prefix}{comp}");
+      let want = format!("{prefix}{}", oracle_uri_component_to_iri(&comp, allow_priv));
+      check_uri_to_iri_case(&uri_str, &want);
+    }
+  }
+
+  // 5. All 17 ucschar and 3 iprivate ranges' +-1 boundaries + all 12 bidi controls.
+  let mut boundary_cps: Vec<u32> = Vec::new();
+  for &(lo, hi) in RFC3987_UCSCHAR_RANGES
+    .iter()
+    .chain(RFC3987_IPRIVATE_RANGES.iter())
+  {
+    for cp in [lo.saturating_sub(1), lo, hi, hi.saturating_add(1)] {
+      boundary_cps.push(cp);
+    }
+  }
+  boundary_cps.extend_from_slice(&BIDI_CONTROLS);
+
+  for cp in boundary_cps {
+    let Some(ch) = char::from_u32(cp) else {
+      continue;
+    };
+    let mut utf8 = [0u8; 4];
+    let encoded = ch.encode_utf8(&mut utf8);
+    let mut comp = String::new();
+    for &b in encoded.as_bytes() {
+      comp.push_str(&format!("%{b:02x}"));
+    }
+    for (prefix, allow_priv) in [
+      ("http://example.com/", false),
+      ("http://example.com/?", true),
+      ("http://example.com/#", false),
+      ("http://", false),
+    ] {
+      let suffix = if prefix == "http://" { "@h/" } else { "" };
+      let uri_str = format!("{prefix}{comp}{suffix}");
+      let want = format!(
+        "{prefix}{}{suffix}",
+        oracle_uri_component_to_iri(&comp, allow_priv)
+      );
+      check_uri_to_iri_case(&uri_str, &want);
+    }
+  }
+
+  // 6. Adversarial streams (zero-backtracking, truncation, mixed literal/encoded,
+  //    and percent-encoded IPv4 host reclassification).
+  let adversarial = [
+    "%C3%C3%A9",
+    "%C3%C3%C3%A9",
+    "%E0%80%C3%A9",
+    "%E2%80%C3%A9",
+    "%F0%90%8C%C3%A9",
+    "%F0%90%C3%A9",
+    "%C0%AF..",
+    "%ED%A0%80%C3%A9",
+    "%C3a%C3%A9",
+    "%E2%80a%C3%A9",
+    "%F0%90%8Ca%F0%90%8C%80",
+    "%80%80%C3%A9",
+    "%FF%FE%C3%A9",
+    "%e2%80%ae%C3%A9%e2%81%a6%d8%9c",
+    "%EE%80%80%C3%A9%F3%B0%80%80%F4%8F%BF%BD",
+    "%7e%2d%2e%5f%30%39%41%5a%61%7a%2f%3f%23%25%20",
+    "r%E9sum%E9%C3%A9",
+    "%C3%A9%E2%80%AE%C3%BC",
+  ];
+  for comp in adversarial {
+    for (prefix, allow_priv) in [
+      ("http://example.com/", false),
+      ("http://example.com/?", true),
+      ("http://example.com/#", false),
+    ] {
+      let uri_str = format!("{prefix}{comp}");
+      let want = format!("{prefix}{}", oracle_uri_component_to_iri(comp, allow_priv));
+      check_uri_to_iri_case(&uri_str, &want);
+    }
+  }
+
+  // Percent-encoded IPv4 reclassification check.
+  let ipv4_uri = uri::Uri::parse("http://%31%39%32%2e%30%2e%32%2e%31:80/").unwrap();
+  let mut buf = [0u8; 64];
+  let ipv4_iri = Iri::from_uri_into(ipv4_uri, &mut buf).unwrap();
+  assert_eq!(ipv4_iri.as_str(), "http://192.0.2.1:80/");
+  assert_eq!(
+    ipv4_iri.authority().unwrap().host(),
+    IriHost::Ipv4("192.0.2.1")
+  );
+  assert!(ipv4_iri.is_ascii());
 }

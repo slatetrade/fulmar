@@ -21,9 +21,9 @@
 
 RFC 3987 §2.2 parsing (`Iri`, `IriRef`, `IriAuthority`, `IriHost`),
 zero-reparse `From<uri_proto::*>` conversions, `validate::*` component
-validators, and bidi control detection are implemented; §3.1/§3.2 IRI/URI
-conversion, §6.5 reference resolution, §5.3 normalisation, and IRI
-percent-encoding land in subsequent PRs.
+validators, bidi control detection, and §3.1/§3.2 IRI/URI conversions
+(`MappedToUri`, `to_uri_*`, `from_uri_*`) are implemented; §6.5 reference
+resolution, §5.3 normalisation, and IRI percent-encoding land in subsequent PRs.
 
 ## Feature flags
 
