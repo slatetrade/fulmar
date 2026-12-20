@@ -130,6 +130,49 @@ impl<'a> HeaderSlice<'a> {
       }
     }
   }
+
+  /// Visits `(index, name, value)` pairs in order, stopping early on `Break`.
+  #[cfg(feature = "memspan")]
+  #[inline]
+  pub(crate) fn try_for_each_pair(
+    self,
+    mut f: impl FnMut(usize, &'a str, &'a [u8]) -> core::ops::ControlFlow<()>,
+  ) {
+    match self.0 {
+      HeaderSliceInner::Bytes(pairs) => {
+        for (idx, &(name, value)) in pairs.iter().enumerate() {
+          if f(idx, name, value).is_break() {
+            break;
+          }
+        }
+      }
+      HeaderSliceInner::Str(pairs) => {
+        for (idx, &(name, value)) in pairs.iter().enumerate() {
+          if f(idx, name, value.as_bytes()).is_break() {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  /// Visits `(name, value)` pairs starting at `start` in order.
+  #[cfg(feature = "memspan")]
+  #[inline]
+  pub(crate) fn for_each_pair_from(self, start: usize, mut f: impl FnMut(&'a str, &'a [u8])) {
+    match self.0 {
+      HeaderSliceInner::Bytes(pairs) => {
+        for &(name, value) in pairs.get(start..).unwrap_or_default() {
+          f(name, value);
+        }
+      }
+      HeaderSliceInner::Str(pairs) => {
+        for &(name, value) in pairs.get(start..).unwrap_or_default() {
+          f(name, value.as_bytes());
+        }
+      }
+    }
+  }
 }
 
 /// Pre-validated, pre-measured immutable slice headers ready for single-pass
@@ -503,6 +546,26 @@ pub(crate) fn two_pass(
   Ok(writer.written)
 }
 
+/// Validates one outbound field name and value using pure inline SWAR/LUT,
+/// keeping short-value slice preparation free of out-of-line calls and spills.
+#[cfg(feature = "memspan")]
+#[inline]
+pub(crate) fn validate_outbound_field_swar(
+  name_bytes: &[u8],
+  value: &[u8],
+) -> Result<(), MalformedDetail> {
+  if name_bytes.is_empty() {
+    return Err(MalformedDetail::new(0, "empty field name"));
+  }
+  if let Some(at) = swar::first_non_token_byte(name_bytes) {
+    return Err(MalformedDetail::new(at, "field name is not a token"));
+  }
+  if let Err(at) = swar::validate_field_value_swar(value) {
+    return Err(MalformedDetail::new(at, "control byte in the field value"));
+  }
+  Ok(())
+}
+
 /// Validates one outbound field name and value, returning the offending
 /// element-relative [`MalformedDetail`] on error.
 #[inline]
@@ -514,7 +577,7 @@ pub(crate) fn validate_outbound_field(
   if name_bytes.is_empty() {
     return Err(MalformedDetail::new(0, "empty field name"));
   }
-  if let Some(at) = swar::first_non_token_byte_with(tier, name_bytes) {
+  if let Some(at) = swar::first_non_token_byte(name_bytes) {
     return Err(MalformedDetail::new(at, "field name is not a token"));
   }
   // RFC 9110 §5.5: `field-vchar` / SP / HTAB, `obs-text` included and every CTL

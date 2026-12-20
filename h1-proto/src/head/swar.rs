@@ -94,7 +94,7 @@ impl Tier {
 
 /// Finds the first occurrence of `needle` in `bytes` using 64-bit SWAR.
 #[inline]
-fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
+pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
   let splat = u64::from(needle).wrapping_mul(LO);
   let (chunks, tail) = bytes.as_chunks::<8>();
   let mut base = 0usize;
@@ -130,7 +130,7 @@ const MEMSPAN_FIND_MIN: usize = 192;
 /// outperforms the out-of-line call and `memspan`'s leading scalar probe on
 /// both AVX2 and AVX-512.
 #[cfg(feature = "memspan")]
-const MEMSPAN_FIELD_VALUE_MIN: usize = 256;
+pub(crate) const MEMSPAN_FIELD_VALUE_MIN: usize = 256;
 
 /// Outlined `memspan` single-byte tail search entered only when the inline
 /// 128-byte SWAR prefix finds no match in a longer slice.
@@ -291,7 +291,7 @@ pub(crate) fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
 /// the 8-byte chunk is inspected byte-by-byte so HTAB passes and the exact
 /// first disallowed offset is returned.
 #[inline]
-fn validate_field_value_swar(bytes: &[u8]) -> Result<(), usize> {
+pub(crate) fn validate_field_value_swar(bytes: &[u8]) -> Result<(), usize> {
   let (chunks, tail) = bytes.as_chunks::<8>();
   let mut base = 0usize;
   for chunk in chunks {
@@ -358,42 +358,11 @@ pub(crate) fn is_token_byte_fast(b: u8) -> bool {
   TCHAR_LUT.get(usize::from(b)).copied().unwrap_or(false)
 }
 
-/// Outlined `memspan` path for long tokens so [`first_non_token_byte_with`]
-/// keeps its inline LUT loop free of SIMD register spills.
-#[cfg(feature = "memspan")]
-#[cold]
-#[inline(never)]
-fn first_non_token_byte_memspan(tier: memspan::Tier, bytes: &[u8]) -> Option<usize> {
-  let (head, tail) = bytes.split_at_checked(64).unwrap_or((bytes, &[]));
-  if let Some(pos) = head.iter().position(|&b| !is_token_byte_fast(b)) {
-    return Some(pos);
-  }
-  let valid = memspan::skip_tchar_with(tier, tail);
-  (valid < tail.len()).then_some(head.len().wrapping_add(valid))
-}
-
-/// Returns the offset of the first non-`tchar` byte in `bytes`, or `None` if
-/// every byte is a valid `tchar`, using a hoisted [`Tier`].
-#[inline]
-pub(crate) fn first_non_token_byte_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
-  #[cfg(feature = "memspan")]
-  if bytes.len() >= 128 {
-    return first_non_token_byte_memspan(tier.inner, bytes);
-  }
-  #[cfg(not(feature = "memspan"))]
-  let _ = tier;
-  bytes.iter().position(|&b| !is_token_byte_fast(b))
-}
-
 /// Returns the offset of the first non-`tchar` byte in `bytes`, or `None` if
 /// every byte is a valid `tchar`.
 #[inline]
 pub(crate) fn first_non_token_byte(bytes: &[u8]) -> Option<usize> {
-  #[cfg(feature = "memspan")]
-  if bytes.len() < 128 {
-    return bytes.iter().position(|&b| !is_token_byte_fast(b));
-  }
-  first_non_token_byte_with(Tier::current(), bytes)
+  bytes.iter().position(|&b| !is_token_byte_fast(b))
 }
 
 /// Fast RFC 9110 §5.6.2 `token = 1*tchar` check via [`TCHAR_LUT`].
@@ -402,12 +371,37 @@ pub(crate) fn is_token_fast(bytes: &[u8]) -> bool {
   !bytes.is_empty() && first_non_token_byte(bytes).is_none()
 }
 
+/// Outlined `memspan` path for long tokens so [`token_end_fast_with`] keeps
+/// its inline LUT loop free of SIMD register spills.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn token_end_fast_memspan(tier: memspan::Tier, rest: &[u8]) -> usize {
+  let (head, tail) = rest.split_at_checked(64).unwrap_or((rest, &[]));
+  if let Some(pos) = head.iter().position(|&b| !is_token_byte_fast(b)) {
+    return pos;
+  }
+  head
+    .len()
+    .wrapping_add(memspan::skip_tchar_with(tier, tail))
+}
+
 /// Offset just past the `token` starting at `at`, or `None` when no `tchar`
 /// begins at `at`, using a hoisted [`Tier`].
 #[inline]
 pub(crate) fn token_end_fast_with(tier: Tier, bytes: &[u8], at: usize) -> Option<usize> {
   let rest = bytes.get(at..)?;
-  let run = first_non_token_byte_with(tier, rest).unwrap_or(rest.len());
+  #[cfg(feature = "memspan")]
+  let run = if rest.len() >= 128 {
+    token_end_fast_memspan(tier.inner, rest)
+  } else {
+    first_non_token_byte(rest).unwrap_or(rest.len())
+  };
+  #[cfg(not(feature = "memspan"))]
+  let run = {
+    let _ = tier;
+    first_non_token_byte(rest).unwrap_or(rest.len())
+  };
   if run == 0 {
     None
   } else {
@@ -723,19 +717,19 @@ mod tests {
       }
     }
 
-    // `first_non_token_byte_with`, `is_token_fast`, and `token_end_fast_with` past the 64+64 `memspan` threshold.
+    // `first_non_token_byte`, `is_token_fast`, and `token_end_fast_with` past the 128-byte `memspan` threshold.
     let all_tchars =
       b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut long_token = [0u8; 154];
     long_token[..77].copy_from_slice(all_tchars);
     long_token[77..].copy_from_slice(all_tchars);
-    assert_eq!(first_non_token_byte_with(tier, &long_token), None);
+    assert_eq!(first_non_token_byte(&long_token), None);
     assert!(is_token_fast(&long_token));
     assert_eq!(token_end_fast_with(tier, &long_token, 0), Some(154));
     for cut in [0usize, 1, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 153] {
       let mut buf = long_token;
       buf[cut] = b':';
-      assert_eq!(first_non_token_byte_with(tier, &buf), Some(cut));
+      assert_eq!(first_non_token_byte(&buf), Some(cut));
       assert!(!is_token_fast(&buf));
       assert_eq!(token_end_fast_with(tier, &buf, 0), (cut > 0).then_some(cut));
     }

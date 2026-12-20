@@ -220,8 +220,8 @@ pub(crate) struct Field<'a> {
 /// Splits a field line at its first colon without trimming OWS around the
 /// value.
 #[inline]
-pub(super) fn split_field_raw(tier: swar::Tier, body: &[u8]) -> Option<(&[u8], &[u8])> {
-  let colon = swar::find_byte_with(tier, body, b':')?;
+pub(super) fn split_field_raw(body: &[u8]) -> Option<(&[u8], &[u8])> {
+  let colon = swar::find_byte_swar(body, b':')?;
   let (name, rest) = body.split_at_checked(colon)?;
   let (_colon, raw) = rest.split_first()?;
   Some((name, raw))
@@ -230,7 +230,7 @@ pub(super) fn split_field_raw(tier: swar::Tier, body: &[u8]) -> Option<(&[u8], &
 /// Splits a field line at its first colon. `None` when the line has no colon at
 /// all, which is a field line with no name-value boundary in it.
 fn split_field(tier: swar::Tier, body: &[u8]) -> Option<Field<'_>> {
-  let colon = swar::find_byte_with(tier, body, b':')?;
+  let colon = swar::find_byte_swar(body, b':')?;
   let (name, rest) = body.split_at_checked(colon)?;
   let (_colon, raw) = rest.split_first()?;
   // Trim leading and trailing §5.6.3 OWS while measuring `lead` so the
@@ -311,7 +311,7 @@ pub(crate) fn validate_field_line(
       "whitespace between the field name and colon",
     ));
   }
-  if let Some(offset) = swar::first_non_token_byte_with(tier, field.name) {
+  if let Some(offset) = swar::first_non_token_byte(field.name) {
     return Err(malformed(
       at.saturating_add(offset),
       "field name is not a token",

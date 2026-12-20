@@ -341,7 +341,7 @@ impl<'a> Iterator for MatchingHeaders<'a, '_> {
     loop {
       let rest = self.head.get(self.at..)?;
       let (body, end) = delimit_validated_line(self.tier, rest)?;
-      let (name_bytes, raw_value) = split_field_raw(self.tier, body)?;
+      let (name_bytes, raw_value) = split_field_raw(body)?;
       self.at = self.at.saturating_add(end);
       if name_bytes.len() == self.needle.len() && name_bytes.eq_ignore_ascii_case(self.needle) {
         return Some(trim_ows(raw_value));
@@ -357,7 +357,7 @@ impl<'a> Iterator for FieldsIter<'a> {
   fn next(&mut self) -> Option<Self::Item> {
     let rest = self.head.get(self.at..)?;
     let (body, end) = delimit_validated_line(self.tier, rest)?;
-    let (name_bytes, raw_value) = split_field_raw(self.tier, body)?;
+    let (name_bytes, raw_value) = split_field_raw(body)?;
     // A validated field name is a token, so it is ASCII and this cannot fail.
     let name = core::str::from_utf8(name_bytes).ok()?;
     self.at = self.at.saturating_add(end);
