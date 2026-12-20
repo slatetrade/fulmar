@@ -11,9 +11,10 @@ categories = ["network-programming", "no-std", "embedded", "web-programming"]
 
 [features]
 default = ["std"]
-std = ["thiserror/default", "uri-proto/std"]
+std = ["thiserror/default", "uri-proto/std", "fearless_simd?/std"]
 alloc = ["uri-proto/alloc"]
 no-atomic = ["uri-proto/no-atomic"]
+simd = ["dep:fearless_simd"]
 # Internal: exposes leaf hot paths for `tests/no_panic.rs`. Implies `std`.
 test-no-panic = ["std"]
 # Internal, and MUST-FAIL by design: adds one `#[no_panic]` shim to
@@ -30,6 +31,7 @@ test-no-panic-lie = ["test-no-panic"]
 [dependencies]
 thiserror.workspace = true
 uri-proto.workspace = true
+fearless_simd = { workspace = true, optional = true }
 
 [dev-dependencies]
 no-panic = "0.1"

@@ -116,3 +116,40 @@ impl From<crate::auth::ValueTail> for ValueTail {
 pub fn token68_end(value: &[u8], at: usize) -> Option<usize> {
   crate::auth::token68_end(value, at)
 }
+
+/// Re-export of `fearless_simd::Level` for `tests/no_panic_simd.rs` so the
+/// release fat-LTO link proof passes an opaque CPU level into each shim while
+/// keeping `Level::new()`'s `std::sync::LazyLock` outside the shim body.
+#[cfg(feature = "simd")]
+pub use fearless_simd::Level as SimdLevel;
+
+/// Forwards to `crate::grammar::first_invalid_field_value_with_level`.
+#[cfg(feature = "simd")]
+#[inline]
+pub fn validate_field_value_with_level(v: &[u8], level: SimdLevel) -> Result<(), usize> {
+  match crate::grammar::first_invalid_field_value_with_level(v, level) {
+    None => Ok(()),
+    Some(offset) => Err(offset),
+  }
+}
+
+/// Forwards to `crate::multipart::find_byte_with_level`.
+#[cfg(feature = "simd")]
+#[inline]
+pub fn find_byte_with_level(needle: u8, haystack: &[u8], level: SimdLevel) -> Option<usize> {
+  crate::multipart::find_byte_with_level(needle, haystack, level)
+}
+
+/// Forwards to `crate::multipart::find_crlf_with_level`.
+#[cfg(feature = "simd")]
+#[inline]
+pub fn find_crlf_with_level(haystack: &[u8], level: SimdLevel) -> Option<usize> {
+  crate::multipart::find_crlf_with_level(haystack, level)
+}
+
+/// Forwards to `crate::multipart::skip_to_cr_with_level`.
+#[cfg(feature = "simd")]
+#[inline]
+pub fn skip_to_cr_with_level(input: &[u8], pos: usize, level: SimdLevel) -> (usize, bool) {
+  crate::multipart::skip_to_cr_with_level(input, pos, level)
+}

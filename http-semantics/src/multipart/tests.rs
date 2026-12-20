@@ -3752,6 +3752,255 @@ fn swar_find_byte_and_find_crlf_edge_cases() {
   }
 }
 
+#[test]
+fn simd_find_byte_and_find_crlf_edge_cases() {
+  const MAX_LEN: usize = 96;
+  const BOUNDARY_LENS: [usize; 17] = [
+    15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96,
+  ];
+
+  // `find_byte`: lengths 0..=96 with no match across tricky neighbor bytes.
+  for fill in [0x00u8, 0x0C, 0x0E, 0x8D, 0xFF] {
+    let buf = [fill; MAX_LEN];
+    for len in 0..=MAX_LEN {
+      assert_eq!(
+        find_byte(b'\r', &buf[..len]),
+        None,
+        "fill={fill:#04x} len={len}"
+      );
+      assert_eq!(
+        find_byte(b'\r', &buf[..len]),
+        find_byte_swar(b'\r', &buf[..len])
+      );
+      #[cfg(feature = "simd")]
+      {
+        assert_eq!(
+          find_byte_with_level(b'\r', &buf[..len], fearless_simd::Level::baseline()),
+          None
+        );
+        #[cfg(feature = "std")]
+        assert_eq!(
+          find_byte_with_level(b'\r', &buf[..len], fearless_simd::Level::new()),
+          None
+        );
+      }
+    }
+  }
+
+  // `find_byte`: every length 1..=96 with matches at start, middle, and end.
+  for len in 1..=MAX_LEN {
+    for pos in [0, len / 2, len - 1] {
+      let mut buf = [0x0Cu8; MAX_LEN];
+      buf[pos] = b'\r';
+      assert_eq!(
+        find_byte(b'\r', &buf[..len]),
+        Some(pos),
+        "len={len} pos={pos}"
+      );
+      assert_eq!(
+        find_byte(b'\r', &buf[..len]),
+        find_byte_swar(b'\r', &buf[..len])
+      );
+    }
+  }
+
+  // `find_byte`: every position across chunk-boundary lengths 15..=96, plus a
+  // second `\r` immediately after `pos` to verify exact first-match ordering.
+  for len in BOUNDARY_LENS {
+    for pos in 0..len {
+      let mut buf = [0x8Du8; MAX_LEN];
+      buf[pos] = b'\r';
+      assert_eq!(
+        find_byte(b'\r', &buf[..len]),
+        Some(pos),
+        "len={len} pos={pos}"
+      );
+      if pos + 1 < len {
+        buf[pos + 1] = b'\r';
+        assert_eq!(find_byte(b'\r', &buf[..len]), Some(pos));
+        #[cfg(feature = "simd")]
+        {
+          assert_eq!(
+            find_byte_with_level(b'\r', &buf[..len], fearless_simd::Level::baseline()),
+            Some(pos)
+          );
+          #[cfg(feature = "std")]
+          assert_eq!(
+            find_byte_with_level(b'\r', &buf[..len], fearless_simd::Level::new()),
+            Some(pos)
+          );
+        }
+      }
+    }
+  }
+
+  // `find_crlf`: lengths 0..=96 with no CRLF, trailing bare CR, and CRLF at
+  // every position across chunk-boundary lengths (including straddling
+  // (15,16), (31,32), (47,48), (63,64), (79,80)) and preceded by `\r\r\n`.
+  for len in 0..=MAX_LEN {
+    let mut buf = [b'a'; MAX_LEN];
+    assert_eq!(find_crlf(&buf[..len]), None);
+    if len > 0 {
+      buf[len - 1] = b'\r';
+      assert_eq!(find_crlf(&buf[..len]), None, "trailing cr len={len}");
+    }
+  }
+
+  for len in BOUNDARY_LENS {
+    for pos in 0..len.saturating_sub(1) {
+      let mut buf = [b'a'; MAX_LEN];
+      buf[pos] = b'\r';
+      buf[pos + 1] = b'\n';
+      assert_eq!(find_crlf(&buf[..len]), Some(pos), "len={len} pos={pos}");
+      assert_eq!(find_crlf(&buf[..len]), find_crlf_swar(&buf[..len]));
+      #[cfg(feature = "simd")]
+      {
+        assert_eq!(
+          find_crlf_with_level(&buf[..len], fearless_simd::Level::baseline()),
+          Some(pos)
+        );
+        #[cfg(feature = "std")]
+        assert_eq!(
+          find_crlf_with_level(&buf[..len], fearless_simd::Level::new()),
+          Some(pos)
+        );
+      }
+
+      // Consecutive `\r\r\n` and `\r\r\r\n` straddling 16B/32B/64B boundaries.
+      if pos > 0 {
+        buf[pos - 1] = b'\r';
+        assert_eq!(
+          find_crlf(&buf[..len]),
+          Some(pos),
+          "cr-crlf len={len} pos={pos}"
+        );
+        if pos > 1 {
+          buf[pos - 2] = b'\r';
+          assert_eq!(
+            find_crlf(&buf[..len]),
+            Some(pos),
+            "cr-cr-crlf len={len} pos={pos}"
+          );
+          buf[pos - 2] = b'a';
+        }
+        buf[pos - 1] = b'a';
+      }
+
+      // Earlier bare CR before a later CRLF in another chunk.
+      if pos >= 2 {
+        buf[0] = b'\r';
+        assert_eq!(
+          find_crlf(&buf[..len]),
+          Some(pos),
+          "early bare cr len={len} pos={pos}"
+        );
+      }
+    }
+  }
+
+  // `Framer` end-to-end with >128-byte payload and long part head exercising
+  // `skip_to_cr` and `PartHead::fields` across multiple 32-byte SIMD chunks,
+  // including false-positive `\r`, `\r\r\n`, `\r\n\r\n`, and `\r\n-x`.
+  let body = b"--BOUND\r\n\
+    Content-Disposition: form-data; name=\"upload\"; filename=\"long-header-exceeding-32-bytes.bin\"\r\n\
+    Content-Type: application/octet-stream\r\n\r\n\
+    0123456789abcdef0123456789abcde\r\
+    0123456789abcdef0123456789abcd\r\r\n\
+    0123456789abcdef0123456789abcde\r\n\r\n\
+    0123456789abcdef0123456789abcdef\r\n-x\
+    0123456789abcdef0123456789abcdef\r\n-\r\n--BOUND--\r\n";
+  let expected_content = b"\
+    0123456789abcdef0123456789abcde\r\
+    0123456789abcdef0123456789abcd\r\r\n\
+    0123456789abcdef0123456789abcde\r\n\r\n\
+    0123456789abcdef0123456789abcdef\r\n-x\
+    0123456789abcdef0123456789abcdef\r\n-";
+  let reference = fold_whole(b"BOUND", 256, body);
+  assert_eq!(reference.error, None);
+  assert!(reference.end);
+  assert_eq!(reference.count, 1);
+  assert_eq!(reference.content(0), expected_content);
+
+  let head = PartHead {
+    bytes: reference.head(0),
+  };
+  let mut fields = head.fields();
+  assert_eq!(
+    fields.next(),
+    Some(
+      b"Content-Disposition: form-data; name=\"upload\"; filename=\"long-header-exceeding-32-bytes.bin\""
+        .as_slice()
+    )
+  );
+  assert_eq!(
+    fields.next(),
+    Some(b"Content-Type: application/octet-stream".as_slice())
+  );
+  assert_eq!(fields.next(), None);
+
+  // Split across chunk-boundary offsets in both contiguous and discontiguous feeds.
+  let mut scratch = [0u8; 256];
+  let mut held = Buf::<4096>::new();
+  let mut fold = Fold::new();
+  for cut in [
+    15usize,
+    16,
+    17,
+    31,
+    32,
+    33,
+    47,
+    48,
+    49,
+    63,
+    64,
+    65,
+    127,
+    128,
+    129,
+    body.len() - 16,
+    body.len() - 8,
+    body.len() - 1,
+  ] {
+    if cut < body.len() {
+      let mut c = Framer::new(b"BOUND", 256).unwrap();
+      fold_contiguous(&mut c, body, &[cut], &mut held, &mut fold);
+      fold.assert_same(&reference, format_args!("simd contiguous cut={cut}"));
+      let mut d = Framer::with_scratch(b"BOUND", &mut scratch[..], 256).unwrap();
+      fold_discontiguous(&mut d, body, &[cut], &mut fold);
+      fold.assert_same(&reference, format_args!("simd discontiguous cut={cut}"));
+    }
+  }
+
+  // `skip_to_cr` parity between SWAR and SIMD across every starting offset.
+  #[cfg(feature = "simd")]
+  for pos in [
+    0usize,
+    15,
+    16,
+    31,
+    32,
+    63,
+    64,
+    128,
+    body.len() - 1,
+    body.len(),
+  ] {
+    let expected = skip_to_cr_swar(body, pos);
+    assert_eq!(
+      skip_to_cr_with_level(body, pos, fearless_simd::Level::baseline()),
+      expected,
+      "skip_to_cr baseline pos={pos}"
+    );
+    #[cfg(feature = "std")]
+    assert_eq!(
+      skip_to_cr_with_level(body, pos, fearless_simd::Level::new()),
+      expected,
+      "skip_to_cr detected pos={pos}"
+    );
+  }
+}
+
 /// The scratch rows that keep their scratch on the heap: gated to the tiers
 /// that have one, since the bare `no_std` tier has neither an allocator nor the
 /// `alloc as std` alias.

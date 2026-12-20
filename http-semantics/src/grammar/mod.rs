@@ -71,6 +71,11 @@ pub const fn is_field_vchar(b: u8) -> bool {
   matches!(b, 0x21..=0x7E | 0x80..=0xFF)
 }
 
+/// Minimum slice length to enter SIMD dispatch in [`validate_field_value`];
+/// shorter slices stay on 64-bit SWAR with zero detection or dispatch overhead.
+#[cfg(feature = "simd")]
+const FIELD_VALUE_SIMD_THRESHOLD: usize = 32;
+
 /// Validates a raw field value: every byte is `field-vchar`, SP, or HTAB
 /// (RFC 9110 §5.5). CTLs — NUL, VT, FF, and in particular a bare CR or LF, which
 /// would smuggle a line break into the field section — are rejected.
@@ -80,6 +85,23 @@ pub const fn is_field_vchar(b: u8) -> bool {
 /// diagnosed. Returns the offset of the first offending byte on error.
 #[inline]
 pub fn validate_field_value(v: &[u8]) -> Result<(), usize> {
+  #[cfg(feature = "simd")]
+  {
+    if v.len() >= FIELD_VALUE_SIMD_THRESHOLD {
+      return match first_invalid_field_value_with_level(v, crate::simd_level()) {
+        None => Ok(()),
+        Some(offset) => Err(offset),
+      };
+    }
+  }
+  validate_field_value_swar(v)
+}
+
+/// 64-bit SWAR implementation of [`validate_field_value`], used unconditionally
+/// without the `simd` feature and for short slices and trailing tails under
+/// `simd`.
+#[inline]
+fn validate_field_value_swar(v: &[u8]) -> Result<(), usize> {
   const LO_MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
   const HI_MASK: u64 = 0x8080_8080_8080_8080;
   const ADD_60: u64 = 0x6060_6060_6060_6060;
@@ -109,6 +131,68 @@ pub fn validate_field_value(v: &[u8]) -> Result<(), usize> {
     }
   }
   Ok(())
+}
+
+/// Dispatches `first_invalid_field_value_simd` at the supplied CPU `level`,
+/// returning `Some(offset)` for the first byte outside `field-vchar / SP / HTAB`.
+#[cfg(feature = "simd")]
+#[inline]
+pub(crate) fn first_invalid_field_value_with_level(
+  v: &[u8],
+  level: fearless_simd::Level,
+) -> Option<usize> {
+  if v.len() < 16 || level.is_fallback() {
+    return validate_field_value_swar(v).err();
+  }
+  fearless_simd::dispatch!(level, simd => first_invalid_field_value_simd(simd, v))
+}
+
+/// Scans `v` in 32-byte (`u8x32`) then 16-byte (`u8x16`) SIMD chunks for the
+/// first byte forbidden by RFC 9110 §5.5 (`< 0x20` except HTAB `0x09`, or DEL
+/// `0x7F`), falling back to [`validate_field_value_swar`] for tails under 16
+/// bytes.
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn first_invalid_field_value_simd<S: fearless_simd::Simd>(simd: S, v: &[u8]) -> Option<usize> {
+  use fearless_simd::{SimdBase as _, SimdMask as _, u8x16, u8x32};
+
+  let mut offset = 0usize;
+  let (chunks32, rest) = v.as_chunks::<32>();
+  if !chunks32.is_empty() {
+    let splat_20 = u8x32::splat(simd, 0x20);
+    let splat_del = u8x32::splat(simd, 0x7F);
+    for chunk in chunks32 {
+      let bytes = u8x32::load_array_ref(simd, chunk);
+      let bad_or_tab = bytes.simd_lt(splat_20) | bytes.simd_eq(splat_del);
+      if bad_or_tab.any_true() {
+        let bits = (bad_or_tab & !bytes.simd_eq(u8x32::splat(simd, b'\t'))).to_bitmask();
+        if bits != 0 {
+          let lane = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+          return Some(offset.saturating_add(lane));
+        }
+      }
+      offset = offset.saturating_add(32);
+    }
+  }
+  let tail = if let Some((chunk, tail)) = rest.split_first_chunk::<16>() {
+    let bytes = u8x16::load_array_ref(simd, chunk);
+    let bad_or_tab =
+      bytes.simd_lt(u8x16::splat(simd, 0x20)) | bytes.simd_eq(u8x16::splat(simd, 0x7F));
+    if bad_or_tab.any_true() {
+      let bits = (bad_or_tab & !bytes.simd_eq(u8x16::splat(simd, b'\t'))).to_bitmask();
+      if bits != 0 {
+        let lane = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+        return Some(offset.saturating_add(lane));
+      }
+    }
+    offset = offset.saturating_add(16);
+    tail
+  } else {
+    rest
+  };
+  validate_field_value_swar(tail)
+    .err()
+    .map(|j| offset.saturating_add(j))
 }
 
 /// Trims OWS (SP/HTAB, RFC 9110 §5.6.3) from both ends, returning the subslice.

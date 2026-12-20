@@ -91,20 +91,23 @@ settles is whether a MUST that binds an intermediary is enforced, and it is not.
 
 | Feature | Default | Enables |
 |---------|:-------:|---------|
-| `std` | ✅ | `thiserror/default` and `uri-proto/std` |
+| `std` | ✅ | `thiserror/default`, `uri-proto/std`, and `fearless_simd?/std` |
 | `alloc` | | `uri-proto/alloc` (heap tier without `std`) |
 | `no-atomic` | | `uri-proto/no-atomic` (heap tier without `std` and without native atomic CAS) |
+| `simd` | | optional `fearless_simd` acceleration for long field-value validation and multipart scanning (`no_std`-capable, zero `unsafe` in this crate) |
 
-`thiserror` and `uri-proto` are this crate's only dependencies: `std` enables
-`thiserror`'s default `std` feature and `uri-proto/std`, while `alloc` and
-`no-atomic` forward directly to `uri-proto` — the same tiers `h1-proto` and
-`websocket-proto` publish, so a caller forwards one flag rather than
-translating between two vocabularies.
+`thiserror` and `uri-proto` are this crate's only required dependencies: `std`
+enables `thiserror`'s default `std` feature, `uri-proto/std`, and weakly
+forwards `fearless_simd?/std` for runtime CPU detection when `simd` is enabled,
+while `alloc` and `no-atomic` forward directly to `uri-proto` — the same tiers
+`h1-proto` and `websocket-proto` publish, so a caller forwards one flag rather
+than translating between two vocabularies.
 `no-atomic` names the heap tier for cores with **no native atomic CAS**
 (Cortex-M0+ / `thumbv6m`, e.g. the RP2040) — it stands in for `alloc` on such a
 core rather than accompanying it.
 
-The bare `no_std`, no-`alloc` tier compiles with `--no-default-features`.
+The bare `no_std`, no-`alloc` tier compiles with `--no-default-features` with
+no SIMD dependency.
 
 ## MSRV
 

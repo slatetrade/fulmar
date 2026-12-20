@@ -3934,3 +3934,134 @@ fn validate_field_value_swar_lengths_and_boundaries() {
   mixed[13] = 0x80;
   assert_eq!(validate_field_value(&mixed), Ok(()));
 }
+
+#[test]
+fn validate_field_value_simd_lengths_and_boundaries() {
+  const MAX_LEN: usize = 96;
+  const BOUNDARY_LENS: [usize; 17] = [
+    15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96,
+  ];
+  const KEY_POSITIONS: [usize; 17] = [
+    0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95,
+  ];
+
+  // Valid buffers across every length 0..=96 with SP, HTAB, VCHAR, and
+  // obs-text boundary bytes (0x80, 0xFE, 0xFF).
+  for fill in [b'a', b' ', b'\t', 0x21, 0x7E, 0x80, 0xFE, 0xFF] {
+    let buf = [fill; MAX_LEN];
+    for len in 0..=MAX_LEN {
+      assert_eq!(
+        validate_field_value(&buf[..len]),
+        Ok(()),
+        "fill={fill:#04x} len={len}"
+      );
+      assert_eq!(
+        validate_field_value(&buf[..len]),
+        validate_field_value_swar(&buf[..len]),
+        "swar parity fill={fill:#04x} len={len}"
+      );
+    }
+  }
+
+  // Every length 1..=96 with a disallowed byte at start, middle, and end.
+  for len in 1..=MAX_LEN {
+    for bad in [0x00u8, b'\r', b'\n', 0x1F, 0x7F] {
+      for pos in [0, len / 2, len - 1] {
+        let mut buf = [b'x'; MAX_LEN];
+        buf[pos] = bad;
+        assert_eq!(
+          validate_field_value(&buf[..len]),
+          Err(pos),
+          "len={len} pos={pos} bad={bad:#04x}"
+        );
+      }
+    }
+  }
+
+  // All 256 byte values at every chunk-boundary lane in a 96-byte buffer.
+  for pos in KEY_POSITIONS {
+    let mut buf = [b'A'; MAX_LEN];
+    for byte in 0u8..=255 {
+      buf[pos] = byte;
+      let expected = if is_field_vchar(byte) || byte == b' ' || byte == b'\t' {
+        Ok(())
+      } else {
+        Err(pos)
+      };
+      assert_eq!(
+        validate_field_value(&buf),
+        expected,
+        "pos={pos} byte={byte:#04x}"
+      );
+      assert_eq!(validate_field_value(&buf), validate_field_value_swar(&buf));
+    }
+  }
+
+  // Every position across chunk-boundary lengths (15..=96) with HTAB ahead of
+  // the offending byte, obs-text neighbours, and a second bad byte after it.
+  for len in BOUNDARY_LENS {
+    for fill in [b'x', b'\t', 0x80, 0xFF] {
+      for pos in 0..len {
+        let bad = if pos % 2 == 0 { 0x00 } else { 0x7F };
+        let mut buf = [fill; MAX_LEN];
+        if pos > 0 {
+          buf[pos - 1] = b'\t';
+        }
+        buf[pos] = bad;
+        if pos + 1 < len {
+          buf[pos + 1] = b'\r';
+        }
+        assert_eq!(
+          validate_field_value(&buf[..len]),
+          Err(pos),
+          "len={len} fill={fill:#04x} pos={pos} bad={bad:#04x}"
+        );
+        #[cfg(feature = "simd")]
+        {
+          assert_eq!(
+            first_invalid_field_value_with_level(&buf[..len], fearless_simd::Level::baseline()),
+            Some(pos),
+            "baseline len={len} fill={fill:#04x} pos={pos}"
+          );
+          #[cfg(feature = "std")]
+          assert_eq!(
+            first_invalid_field_value_with_level(&buf[..len], fearless_simd::Level::new()),
+            Some(pos),
+            "detected len={len} fill={fill:#04x} pos={pos}"
+          );
+        }
+      }
+    }
+  }
+
+  // Multiple HTABs distributed across 32-byte and 16-byte chunks before a late
+  // offending byte in the 16-byte remainder and in the scalar tail.
+  let mut staged = [b'v'; MAX_LEN];
+  for idx in [0usize, 9, 15, 16, 31, 32, 47, 48, 63, 64, 79, 80, 95] {
+    staged[idx] = b'\t';
+  }
+  assert_eq!(validate_field_value(&staged), Ok(()));
+  for (len, bad_pos, bad) in [
+    (48usize, 47usize, 0x01u8),
+    (55, 52, 0x7F),
+    (64, 63, b'\n'),
+    (80, 79, b'\r'),
+    (96, 95, 0x1F),
+  ] {
+    let mut buf = staged;
+    buf[bad_pos] = bad;
+    assert_eq!(validate_field_value(&buf[..len]), Err(bad_pos));
+    #[cfg(feature = "simd")]
+    {
+      assert_eq!(
+        first_invalid_field_value_with_level(&buf[..len], fearless_simd::Level::baseline()),
+        Some(bad_pos)
+      );
+      #[cfg(feature = "std")]
+      assert_eq!(
+        first_invalid_field_value_with_level(&buf[..len], fearless_simd::Level::new()),
+        Some(bad_pos)
+      );
+    }
+  }
+}

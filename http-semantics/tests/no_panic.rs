@@ -25,10 +25,10 @@
 //! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent`,
 //! `grammar::comment_end`, `range::AcceptRanges`,
 //! `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide`,
-//! `forwarding::via`, `te::SenderTe`, `grammar::is_valid_authority`,
-//! `grammar::is_valid_path_and_query` and `grammar::is_valid_query` are each
-//! link-checked via `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list
-//! walk, whose cursors run over
+//! `forwarding::via`, `te::SenderTe`, `grammar::validate_field_value`,
+//! `grammar::is_valid_authority`, `grammar::is_valid_path_and_query` and
+//! `grammar::is_valid_query` are each link-checked via `#[no_panic]` shims —
+//! the join-aware RFC 9110 §5.6.1 list walk, whose cursors run over
 //! borrowed field lines the caller supplies, whose member boundaries cross the
 //! §5.2 join, and whose `parameter` production is chosen per field (§5.6.6's or
 //! §10.1.4's) and driven here as an OPAQUE argument so that both arms are proved
@@ -241,7 +241,7 @@ use http_semantics::{
   forwarding::{MaxForwards, MaxForwardsError, MaxForwardsValue, parse_max_forwards, via},
   grammar::{
     CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, is_valid_authority,
-    is_valid_path_and_query, is_valid_query, parameterised_list,
+    is_valid_path_and_query, is_valid_query, parameterised_list, validate_field_value,
   },
   media::{accept, media_type, mime_content_type, weight_for},
   method::{is_idempotent, is_safe},
@@ -3291,6 +3291,40 @@ fn target_validators_are_panic_free() {
   }
   for s in ["a#", "a b", "a%4", "a%ZZ", "[::1]:80"] {
     assert!(!shim_is_valid_query(black_box(s)), "{s}");
+  }
+}
+
+// ── RFC 9110 §5.5 field-value validation ──────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `grammar::validate_field_value` — the 64-bit SWAR scanner over
+  /// raw field-value bytes (`field-vchar`, SP, and HTAB).
+  fn shim_validate_field_value(v: &[u8]) -> Result<(), usize> {
+    validate_field_value(v)
+  }
+}
+
+#[test]
+fn validate_field_value_is_panic_free() {
+  for (value, want) in [
+    (b"".as_slice(), Ok(())),
+    (b"text/html; charset=utf-8", Ok(())),
+    (b"a\tb \x80\xFE\xFF", Ok(())),
+    (
+      b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      Ok(()),
+    ),
+    (b"a\x00b", Err(1)),
+    (b"a\rb", Err(1)),
+    (b"a\nb", Err(1)),
+    (b"a\x7Fb", Err(1)),
+    (b"ab\tcd\x7Fefgh\tij\x00klm", Err(5)),
+  ] {
+    assert_eq!(
+      shim_validate_field_value(black_box(value)),
+      want,
+      "{value:?}"
+    );
   }
 }
 

@@ -128,6 +128,7 @@ let next_deadline = conn.poll_timeout();
 | `deflate` | RFC 7692 permessage-deflate on `websocket-proto` and enabled drivers | no_std + alloc (core) / std (drivers) |
 | `tracing` | forwards `tracing` instrumentation to `fulmar-trace` and enabled drivers | std |
 | `assert-contracts` | opt-in panic on caller-contract violations in `websocket-proto` | no_std |
+| `simd` | forwards opt-in `fearless_simd` acceleration weakly to enabled cores (`http-semantics`) | no_std |
 
 MSRV: **1.95**.
 

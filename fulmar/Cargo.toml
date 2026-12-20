@@ -105,6 +105,7 @@ tracing = [
   "fulmar-compio?/tracing",
 ]
 assert-contracts = ["websocket-proto?/assert-contracts"]
+simd = ["http-semantics?/simd"]
 
 [package.metadata.docs.rs]
 all-features = true

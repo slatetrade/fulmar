@@ -1098,32 +1098,17 @@ impl Events<'_> {
   /// `LF '-'`), and answers `true`, or moves to the end of `input` and answers
   /// `false`.
   fn skip_to_cr(&mut self) -> bool {
-    let mut pos = self.pos;
-    while let Some(rest) = self.input.get(pos..) {
-      let Some(at) = find_byte(b'\r', rest) else {
-        self.pos = self.input.len();
-        return false;
-      };
-      let after_cr = pos.saturating_add(at).saturating_add(1);
-      match self.input.get(after_cr) {
-        None => {
-          self.pos = after_cr;
-          return true;
-        }
-        Some(b'\n') => match self.input.get(after_cr.saturating_add(1)) {
-          None | Some(b'-') => {
-            self.pos = after_cr;
-            return true;
-          }
-          Some(b'\r') => pos = after_cr.saturating_add(1),
-          Some(_) => pos = after_cr.saturating_add(2),
-        },
-        Some(b'\r') => pos = after_cr,
-        Some(_) => pos = after_cr.saturating_add(1),
+    #[cfg(feature = "simd")]
+    {
+      if self.input.len().saturating_sub(self.pos) >= SIMD_THRESHOLD {
+        let (pos, found) = skip_to_cr_with_level(self.input, self.pos, crate::simd_level());
+        self.pos = pos;
+        return found;
       }
     }
-    self.pos = self.input.len();
-    false
+    let (pos, found) = skip_to_cr_swar(self.input, self.pos);
+    self.pos = pos;
+    found
   }
 
   /// Under the discontiguous feed, gives the bytes from `to` to where this
@@ -1718,10 +1703,98 @@ enum HeadStep {
   Fail(MultipartError),
 }
 
+/// Minimum slice length to enter SIMD dispatch; shorter slices stay on 64-bit
+/// SWAR with zero detection or dispatch overhead.
+#[cfg(feature = "simd")]
+const SIMD_THRESHOLD: usize = 32;
+
+/// Moves from `pos` just past the next CR in `input` that may still begin
+/// `CRLF --boundary`, using 64-bit SWAR via [`find_byte_swar`].
+#[inline]
+fn skip_to_cr_swar(input: &[u8], mut pos: usize) -> (usize, bool) {
+  while let Some(rest) = input.get(pos..) {
+    let Some(at) = find_byte_swar(b'\r', rest) else {
+      return (input.len(), false);
+    };
+    let after_cr = pos.saturating_add(at).saturating_add(1);
+    match input.get(after_cr) {
+      None => return (after_cr, true),
+      Some(b'\n') => match input.get(after_cr.saturating_add(1)) {
+        None | Some(b'-') => return (after_cr, true),
+        Some(b'\r') => pos = after_cr.saturating_add(1),
+        Some(_) => pos = after_cr.saturating_add(2),
+      },
+      Some(b'\r') => pos = after_cr,
+      Some(_) => pos = after_cr.saturating_add(1),
+    }
+  }
+  (input.len(), false)
+}
+
+/// Dispatches `skip_to_cr_simd` once for the entire scan at `level` so
+/// repeated false-positive CRs inside binary payloads pay no re-dispatch.
+#[cfg(feature = "simd")]
+#[inline]
+pub(crate) fn skip_to_cr_with_level(
+  input: &[u8],
+  pos: usize,
+  level: fearless_simd::Level,
+) -> (usize, bool) {
+  if input.len().saturating_sub(pos) < 16 || level.is_fallback() {
+    return skip_to_cr_swar(input, pos);
+  }
+  fearless_simd::dispatch!(level, simd => skip_to_cr_simd(simd, input, pos))
+}
+
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn skip_to_cr_simd<S: fearless_simd::Simd>(simd: S, input: &[u8], mut pos: usize) -> (usize, bool) {
+  while let Some(rest) = input.get(pos..) {
+    let Some(at) = find_byte_simd(simd, b'\r', rest) else {
+      return (input.len(), false);
+    };
+    let mut after_cr = pos.saturating_add(at).saturating_add(1);
+    loop {
+      match input.get(after_cr) {
+        None => return (after_cr, true),
+        Some(b'\n') => match input.get(after_cr.saturating_add(1)) {
+          None | Some(b'-') => return (after_cr, true),
+          Some(b'\r') => after_cr = after_cr.saturating_add(2),
+          Some(_) => {
+            pos = after_cr.saturating_add(2);
+            break;
+          }
+        },
+        Some(b'\r') => after_cr = after_cr.saturating_add(1),
+        Some(_) => {
+          pos = after_cr.saturating_add(1);
+          break;
+        }
+      }
+    }
+  }
+  (input.len(), false)
+}
+
+/// Returns the byte offset of the first occurrence of `needle` in `haystack`,
+/// routing long slices through `fearless_simd` when the `simd` feature is on
+/// and shorter slices through [`find_byte_swar`].
+#[cfg(test)]
+#[inline]
+fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+  #[cfg(feature = "simd")]
+  {
+    if haystack.len() >= SIMD_THRESHOLD {
+      return find_byte_with_level(needle, haystack, crate::simd_level());
+    }
+  }
+  find_byte_swar(needle, haystack)
+}
+
 /// Returns the byte offset of the first occurrence of `needle` in `haystack`,
 /// scanning 8 bytes at a time via 64-bit SWAR with a scalar tail.
 #[inline]
-fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+fn find_byte_swar(needle: u8, haystack: &[u8]) -> Option<usize> {
   const LO: u64 = 0x0101_0101_0101_0101;
   const HI: u64 = 0x8080_8080_8080_8080;
 
@@ -1748,13 +1821,76 @@ fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
   None
 }
 
-/// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
-/// the CR search with [`find_byte`].
+/// Dispatches `find_byte_simd` at the supplied CPU `level`.
+#[cfg(all(feature = "simd", any(test, feature = "test-no-panic")))]
+#[inline]
+pub(crate) fn find_byte_with_level(
+  needle: u8,
+  haystack: &[u8],
+  level: fearless_simd::Level,
+) -> Option<usize> {
+  if haystack.len() < 16 || level.is_fallback() {
+    return find_byte_swar(needle, haystack);
+  }
+  fearless_simd::dispatch!(level, simd => find_byte_simd(simd, needle, haystack))
+}
+
+/// Scans `haystack` in 32-byte (`u8x32`) then 16-byte (`u8x16`) SIMD chunks
+/// for the first occurrence of `needle`, falling back to [`find_byte_swar`] for
+/// tails under 16 bytes.
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn find_byte_simd<S: fearless_simd::Simd>(simd: S, needle: u8, haystack: &[u8]) -> Option<usize> {
+  use fearless_simd::{SimdBase as _, SimdMask as _, u8x16, u8x32};
+
+  let mut offset = 0usize;
+  let (chunks32, rest) = haystack.as_chunks::<32>();
+  if !chunks32.is_empty() {
+    let splat = u8x32::splat(simd, needle);
+    for chunk in chunks32 {
+      let mask = u8x32::load_array_ref(simd, chunk).simd_eq(splat);
+      if mask.any_true() {
+        let lane = usize::try_from(mask.to_bitmask().trailing_zeros()).unwrap_or(0);
+        return Some(offset.saturating_add(lane));
+      }
+      offset = offset.saturating_add(32);
+    }
+  }
+  let tail = if let Some((chunk, tail)) = rest.split_first_chunk::<16>() {
+    let mask = u8x16::load_array_ref(simd, chunk).simd_eq(u8x16::splat(simd, needle));
+    if mask.any_true() {
+      let lane = usize::try_from(mask.to_bitmask().trailing_zeros()).unwrap_or(0);
+      return Some(offset.saturating_add(lane));
+    }
+    offset = offset.saturating_add(16);
+    tail
+  } else {
+    rest
+  };
+  find_byte_swar(needle, tail).map(|i| offset.saturating_add(i))
+}
+
+/// Returns the byte offset of the first `b"\r\n"` in `haystack`, routing long
+/// slices through `fearless_simd` when the `simd` feature is on and shorter
+/// slices through [`find_crlf_swar`].
 #[inline]
 fn find_crlf(haystack: &[u8]) -> Option<usize> {
+  #[cfg(feature = "simd")]
+  {
+    if haystack.len() >= SIMD_THRESHOLD {
+      return find_crlf_with_level(haystack, crate::simd_level());
+    }
+  }
+  find_crlf_swar(haystack)
+}
+
+/// 64-bit SWAR implementation of [`find_crlf`], accelerating the CR search
+/// with [`find_byte_swar`].
+#[inline]
+fn find_crlf_swar(haystack: &[u8]) -> Option<usize> {
   let mut pos = 0usize;
   while let Some(rest) = haystack.get(pos..) {
-    let at = find_byte(b'\r', rest)?;
+    let at = find_byte_swar(b'\r', rest)?;
     let cr = pos.saturating_add(at);
     let after = cr.saturating_add(1);
     match haystack.get(after) {
@@ -1762,6 +1898,39 @@ fn find_crlf(haystack: &[u8]) -> Option<usize> {
       Some(b'\r') => pos = after,
       Some(_) => pos = after.saturating_add(1),
       None => return None,
+    }
+  }
+  None
+}
+
+/// Dispatches `find_crlf_simd` once for the entire scan at `level`.
+#[cfg(feature = "simd")]
+#[inline]
+pub(crate) fn find_crlf_with_level(haystack: &[u8], level: fearless_simd::Level) -> Option<usize> {
+  if haystack.len() < 16 || level.is_fallback() {
+    return find_crlf_swar(haystack);
+  }
+  fearless_simd::dispatch!(level, simd => find_crlf_simd(simd, haystack))
+}
+
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn find_crlf_simd<S: fearless_simd::Simd>(simd: S, haystack: &[u8]) -> Option<usize> {
+  let mut pos = 0usize;
+  while let Some(rest) = haystack.get(pos..) {
+    let at = find_byte_simd(simd, b'\r', rest)?;
+    let mut cr = pos.saturating_add(at);
+    loop {
+      let after = cr.saturating_add(1);
+      match haystack.get(after) {
+        Some(b'\n') => return Some(cr),
+        Some(b'\r') => cr = after,
+        Some(_) => {
+          pos = after.saturating_add(1);
+          break;
+        }
+        None => return None,
+      }
     }
   }
   None

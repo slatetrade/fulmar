@@ -80,6 +80,22 @@ mod debug_probe;
 #[path = "no_panic_internals.rs"]
 pub mod __no_panic_internals;
 
+/// Returns the active SIMD level for opt-in acceleration: runtime CPU feature
+/// detection when `std` is enabled, or the static compile-time baseline on
+/// `no_std`.
+#[cfg(feature = "simd")]
+#[inline]
+pub(crate) fn simd_level() -> fearless_simd::Level {
+  #[cfg(feature = "std")]
+  {
+    fearless_simd::Level::new()
+  }
+  #[cfg(not(feature = "std"))]
+  {
+    fearless_simd::Level::baseline()
+  }
+}
+
 #[cfg(test)]
 mod tests {
   #[test]
