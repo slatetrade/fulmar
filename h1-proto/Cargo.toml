@@ -29,9 +29,9 @@ alloc = ["http-semantics/alloc"]
 # backends above, not a claim to make ahead of it.
 no-atomic = ["http-semantics/no-atomic"]
 # Opt-in portable SIMD acceleration (`fearless_simd`) for head scanning and
-# field-value validation. Implies no tier: with `std`, detects CPU features at
-# runtime; without `std`, uses the target's compile-time SIMD baseline backed
-# by `libm`.
+# field-value validation. Uses the target's compile-time SIMD baseline
+# (`Level::baseline`) on little-endian targets so the crate stays panic-free
+# under fat-LTO `no-panic` on both `std` and `no_std`. Implies no tier.
 simd = ["dep:fearless_simd"]
 # Internal: exposes the crate-private `Transfer-Encoding` reader to the
 # workspace's `transfer-coding` differential (`coding-corpus`). Doc-hidden and

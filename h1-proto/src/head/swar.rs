@@ -73,14 +73,15 @@ fn first_lane(mask: u64) -> usize {
 }
 
 /// Finds the first occurrence of `needle` in `bytes` using 64-bit SWAR (and
-/// portable SIMD when the `simd` feature is enabled and `bytes.len() >= 16`).
+/// portable SIMD on little-endian targets when the `simd` feature is enabled
+/// and `bytes.len() >= 16`).
 #[inline]
 pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
-  #[cfg(feature = "simd")]
+  #[cfg(all(feature = "simd", target_endian = "little"))]
   {
     simd::find_byte(bytes, needle)
   }
-  #[cfg(not(feature = "simd"))]
+  #[cfg(not(all(feature = "simd", target_endian = "little")))]
   {
     find_byte_swar(bytes, needle)
   }
@@ -109,14 +110,15 @@ fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
 }
 
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes` using 64-bit SWAR (and
-/// portable SIMD when the `simd` feature is enabled and `bytes.len() >= 16`).
+/// portable SIMD on little-endian targets when the `simd` feature is enabled
+/// and `bytes.len() >= 16`).
 #[inline]
 pub(crate) fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
-  #[cfg(feature = "simd")]
+  #[cfg(all(feature = "simd", target_endian = "little"))]
   {
     simd::find_cr_or_lf(bytes)
   }
-  #[cfg(not(feature = "simd"))]
+  #[cfg(not(all(feature = "simd", target_endian = "little")))]
   {
     find_cr_or_lf_swar(bytes)
   }
@@ -161,11 +163,11 @@ fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
 /// first disallowed offset is returned.
 #[inline]
 pub(crate) fn validate_field_value(bytes: &[u8]) -> Result<(), usize> {
-  #[cfg(feature = "simd")]
+  #[cfg(all(feature = "simd", target_endian = "little"))]
   {
     simd::validate_field_value(bytes)
   }
-  #[cfg(not(feature = "simd"))]
+  #[cfg(not(all(feature = "simd", target_endian = "little")))]
   {
     validate_field_value_swar(bytes)
   }
@@ -200,37 +202,32 @@ fn validate_field_value_swar(bytes: &[u8]) -> Result<(), usize> {
 
 /// Opt-in portable SIMD acceleration backed by `fearless_simd`.
 ///
-/// Uses a two-tier dispatch strategy with zero unsafe code:
+/// Gated on little-endian targets (`target_endian = "little"`): `fearless_simd`
+/// 1.3's NEON `to_bitmask` packs lane pairs via native-endian `u16`
+/// reinterpretation, which swaps mask halves on big-endian AArch64, so
+/// big-endian targets stay on the endian-independent `from_le_bytes` SWAR
+/// scanners.
+///
+/// Uses compile-time `Level::baseline()` with zero unsafe code:
 /// - slices shorter than 16 bytes fall straight through to 64-bit SWAR;
-/// - slices in `16..96` (and the leading prefix of longer searches) run on
-///   compile-time `Level::baseline()` 16-byte vectors (`SSE2` / `NEON` /
-///   `wasm32` `simd128`), inlining directly without runtime feature-detection
-///   or target-feature call overhead;
-/// - longer slices (`>= 96` bytes) dispatch to runtime-detected 32-byte
-///   vectors (`AVX2` / `AVX-512` on `std`, compile-time baseline on `no_std`).
-#[cfg(feature = "simd")]
+/// - slices of 16 bytes or more run inline on the target's compile-time SIMD
+///   baseline (`SSE2` / `NEON` / `wasm32` `simd128` 16-byte vectors, or
+///   `AVX2` / `AVX-512` 32-byte vectors when enabled in the target CPU),
+///   finishing any non-multiple tail with one overlapping `last_chunk` check;
+/// - targets without a compile-time SIMD baseline (`Level::Fallback`) fold
+///   straight through to 64-bit SWAR.
+///
+/// Staying on `Level::baseline()` avoids `Level::new()`'s `std::sync::LazyLock`
+/// on x86, preserving fat-LTO `no-panic` link verification on both `std` and
+/// `no_std` builds and avoiding runtime detection or 32-byte stack-realignment
+/// overhead on short HTTP heads.
+#[cfg(all(feature = "simd", target_endian = "little"))]
 mod simd {
-  use fearless_simd::{Level, Simd, SimdBase, SimdFrom, SimdMask, dispatch, u8x16, u8x32};
+  #[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+  use fearless_simd::u8x32;
+  use fearless_simd::{Level, Simd, SimdBase, SimdFrom, SimdMask, dispatch, u8x16};
 
   use super::{find_byte_swar, find_cr_or_lf_swar, validate_field_value_swar};
-
-  /// Minimum slice length for escalating to runtime-detected 32-byte SIMD.
-  const WIDE_SIMD_THRESHOLD: usize = 96;
-
-  /// Leading prefix scanned with inline baseline 16-byte SIMD in [`find_byte`]
-  /// before escalating longer slices to 32-byte SIMD.
-  const FIND_BYTE_PREFIX: usize = 32;
-
-  /// Leading prefix scanned with inline baseline 16-byte SIMD in
-  /// [`find_cr_or_lf`] before escalating longer slices to 32-byte SIMD.
-  const FIND_CRLF_PREFIX: usize = 64;
-
-  /// Returns the strongest available SIMD level: runtime-detected on `std` /
-  /// `wasm32`, or compile-time `Level::baseline()` on bare `no_std`.
-  #[inline]
-  fn detect_level() -> Level {
-    Level::try_detect().unwrap_or_else(Level::baseline)
-  }
 
   /// Extracts the lowest set lane index from a non-zero mask as a `usize`.
   #[inline]
@@ -238,8 +235,9 @@ mod simd {
     usize::try_from(mask.trailing_zeros()).unwrap_or(0)
   }
 
-  /// Scans `bytes` in 16-byte SIMD chunks for `needle`, finishing the `< 16`
-  /// byte tail with 64-bit SWAR.
+  /// Scans `bytes` (length `>= 16`) in 16-byte SIMD chunks for `needle`,
+  /// finishing any trailing `< 16` bytes with one overlapping `last_chunk`
+  /// check.
   #[inline(always)]
   fn find_byte_u8x16<S: Simd>(simd: S, bytes: &[u8], needle: u8) -> Option<usize> {
     let needle_v = u8x16::splat(simd, needle);
@@ -254,11 +252,21 @@ mod simd {
       }
       base = base.wrapping_add(16);
     }
-    find_byte_swar(tail, needle).map(|offset| base.wrapping_add(offset))
+    if !tail.is_empty()
+      && let Some(last) = bytes.last_chunk::<16>()
+    {
+      let mask = u8x16::simd_from(simd, *last).simd_eq(needle_v).to_bitmask();
+      if mask != 0 {
+        return Some(bytes.len().wrapping_sub(16).wrapping_add(first_bit(mask)));
+      }
+    }
+    None
   }
 
-  /// Scans `bytes` in 32-byte SIMD chunks for `needle`, followed by an
-  /// optional 16-byte chunk and a `< 16` byte 64-bit SWAR tail.
+  /// Scans `bytes` (length `>= 32`) in 32-byte SIMD chunks for `needle`,
+  /// finishing any trailing `< 32` bytes with one overlapping `last_chunk`
+  /// check.
+  #[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
   #[inline(always)]
   fn find_byte_u8x32<S: Simd>(simd: S, bytes: &[u8], needle: u8) -> Option<usize> {
     let needle_v = u8x32::splat(simd, needle);
@@ -273,39 +281,43 @@ mod simd {
       }
       base = base.wrapping_add(32);
     }
-    find_byte_u8x16(simd, tail, needle).map(|offset| base.wrapping_add(offset))
+    if !tail.is_empty()
+      && let Some(last) = bytes.last_chunk::<32>()
+    {
+      let mask = u8x32::simd_from(simd, *last).simd_eq(needle_v).to_bitmask();
+      if mask != 0 {
+        return Some(bytes.len().wrapping_sub(32).wrapping_add(first_bit(mask)));
+      }
+    }
+    None
+  }
+
+  /// Out-of-line 32-byte baseline dispatch for [`find_byte`], keeping
+  /// 32-byte-aligned vector frames off the `< 32` / 16-byte hot path.
+  #[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+  #[inline(never)]
+  pub(super) fn find_byte_wide(bytes: &[u8], needle: u8) -> Option<usize> {
+    dispatch!(Level::baseline(), simd => find_byte_u8x32(simd, bytes, needle))
   }
 
   /// Finds the first occurrence of `needle` in `bytes` using portable SIMD
   /// with a short-slice guard (`< 16` stays on 64-bit SWAR).
   #[inline]
   pub(super) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
-    if bytes.len() < 16 {
-      return find_byte_swar(bytes, needle);
-    }
     let baseline = Level::baseline();
-    if !baseline.is_fallback() {
-      if bytes.len() < WIDE_SIMD_THRESHOLD {
-        return dispatch!(baseline, simd => find_byte_u8x16(simd, bytes, needle));
-      }
-      if let Some((prefix, rest)) = bytes.split_at_checked(FIND_BYTE_PREFIX) {
-        if let Some(found) = dispatch!(baseline, simd => find_byte_u8x16(simd, prefix, needle)) {
-          return Some(found);
-        }
-        let level = detect_level();
-        return dispatch!(level, simd => find_byte_u8x32(simd, rest, needle))
-          .map(|offset| FIND_BYTE_PREFIX.wrapping_add(offset));
-      }
-    }
-    let level = detect_level();
-    if level.is_fallback() {
+    if bytes.len() < 16 || baseline.is_fallback() {
       return find_byte_swar(bytes, needle);
     }
-    dispatch!(level, simd => find_byte_u8x32(simd, bytes, needle))
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if baseline.as_avx2().is_some() && bytes.len() >= 32 {
+      return find_byte_wide(bytes, needle);
+    }
+    dispatch!(baseline, simd => find_byte_u8x16(simd, bytes, needle))
   }
 
-  /// Scans `bytes` in 16-byte SIMD chunks for `b'\r'` or `b'\n'`, finishing
-  /// the `< 16` byte tail with 64-bit SWAR.
+  /// Scans `bytes` (length `>= 16`) in 16-byte SIMD chunks for `b'\r'` or
+  /// `b'\n'`, finishing any trailing `< 16` bytes with one overlapping
+  /// `last_chunk` check.
   #[inline(always)]
   fn find_cr_or_lf_u8x16<S: Simd>(simd: S, bytes: &[u8]) -> Option<usize> {
     let cr = u8x16::splat(simd, b'\r');
@@ -320,11 +332,22 @@ mod simd {
       }
       base = base.wrapping_add(16);
     }
-    find_cr_or_lf_swar(tail).map(|offset| base.wrapping_add(offset))
+    if !tail.is_empty()
+      && let Some(last) = bytes.last_chunk::<16>()
+    {
+      let v = u8x16::simd_from(simd, *last);
+      let mask = (v.simd_eq(cr) | v.simd_eq(lf)).to_bitmask();
+      if mask != 0 {
+        return Some(bytes.len().wrapping_sub(16).wrapping_add(first_bit(mask)));
+      }
+    }
+    None
   }
 
-  /// Scans `bytes` in 32-byte SIMD chunks for `b'\r'` or `b'\n'`, followed by
-  /// an optional 16-byte chunk and a `< 16` byte 64-bit SWAR tail.
+  /// Scans `bytes` (length `>= 32`) in 32-byte SIMD chunks for `b'\r'` or
+  /// `b'\n'`, finishing any trailing `< 32` bytes with one overlapping
+  /// `last_chunk` check.
+  #[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
   #[inline(always)]
   fn find_cr_or_lf_u8x32<S: Simd>(simd: S, bytes: &[u8]) -> Option<usize> {
     let cr = u8x32::splat(simd, b'\r');
@@ -339,39 +362,44 @@ mod simd {
       }
       base = base.wrapping_add(32);
     }
-    find_cr_or_lf_u8x16(simd, tail).map(|offset| base.wrapping_add(offset))
+    if !tail.is_empty()
+      && let Some(last) = bytes.last_chunk::<32>()
+    {
+      let v = u8x32::simd_from(simd, *last);
+      let mask = (v.simd_eq(cr) | v.simd_eq(lf)).to_bitmask();
+      if mask != 0 {
+        return Some(bytes.len().wrapping_sub(32).wrapping_add(first_bit(mask)));
+      }
+    }
+    None
+  }
+
+  /// Out-of-line 32-byte baseline dispatch for [`find_cr_or_lf`], keeping
+  /// 32-byte-aligned vector frames off the `< 32` / 16-byte hot path.
+  #[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+  #[inline(never)]
+  pub(super) fn find_cr_or_lf_wide(bytes: &[u8]) -> Option<usize> {
+    dispatch!(Level::baseline(), simd => find_cr_or_lf_u8x32(simd, bytes))
   }
 
   /// Finds the first `b'\r'` or `b'\n'` byte in `bytes` using portable SIMD
   /// with a short-slice guard (`< 16` stays on 64-bit SWAR).
   #[inline]
   pub(super) fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < 16 {
-      return find_cr_or_lf_swar(bytes);
-    }
     let baseline = Level::baseline();
-    if !baseline.is_fallback() {
-      if bytes.len() < WIDE_SIMD_THRESHOLD {
-        return dispatch!(baseline, simd => find_cr_or_lf_u8x16(simd, bytes));
-      }
-      if let Some((prefix, rest)) = bytes.split_at_checked(FIND_CRLF_PREFIX) {
-        if let Some(found) = dispatch!(baseline, simd => find_cr_or_lf_u8x16(simd, prefix)) {
-          return Some(found);
-        }
-        let level = detect_level();
-        return dispatch!(level, simd => find_cr_or_lf_u8x32(simd, rest))
-          .map(|offset| FIND_CRLF_PREFIX.wrapping_add(offset));
-      }
-    }
-    let level = detect_level();
-    if level.is_fallback() {
+    if bytes.len() < 16 || baseline.is_fallback() {
       return find_cr_or_lf_swar(bytes);
     }
-    dispatch!(level, simd => find_cr_or_lf_u8x32(simd, bytes))
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if baseline.as_avx2().is_some() && bytes.len() >= 32 {
+      return find_cr_or_lf_wide(bytes);
+    }
+    dispatch!(baseline, simd => find_cr_or_lf_u8x16(simd, bytes))
   }
 
-  /// Validates `bytes` in 16-byte SIMD chunks for RFC 9110 §5.5 field-value
-  /// bytes, finishing the `< 16` byte tail with 64-bit SWAR.
+  /// Validates `bytes` (length `>= 16`) in 16-byte SIMD chunks for RFC 9110
+  /// §5.5 field-value bytes, finishing any trailing `< 16` bytes with one
+  /// overlapping `last_chunk` check.
   #[inline(always)]
   fn validate_field_value_u8x16<S: Simd>(simd: S, bytes: &[u8]) -> Result<(), usize> {
     let sp = u8x16::splat(simd, b' ');
@@ -390,11 +418,25 @@ mod simd {
       }
       base = base.wrapping_add(16);
     }
-    validate_field_value_swar(tail).map_err(|offset| base.wrapping_add(offset))
+    if !tail.is_empty()
+      && let Some(last) = bytes.last_chunk::<16>()
+    {
+      let v = u8x16::simd_from(simd, *last);
+      let flagged = (v.simd_lt(sp) | v.simd_eq(del)).to_bitmask();
+      if flagged != 0 {
+        let bad = flagged & !v.simd_eq(tab).to_bitmask();
+        if bad != 0 {
+          return Err(bytes.len().wrapping_sub(16).wrapping_add(first_bit(bad)));
+        }
+      }
+    }
+    Ok(())
   }
 
-  /// Validates `bytes` in 32-byte SIMD chunks for RFC 9110 §5.5 field-value
-  /// bytes, followed by an optional 16-byte chunk and a `< 16` byte SWAR tail.
+  /// Validates `bytes` (length `>= 32`) in 32-byte SIMD chunks for RFC 9110
+  /// §5.5 field-value bytes, finishing any trailing `< 32` bytes with one
+  /// overlapping `last_chunk` check.
+  #[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
   #[inline(always)]
   fn validate_field_value_u8x32<S: Simd>(simd: S, bytes: &[u8]) -> Result<(), usize> {
     let sp = u8x32::splat(simd, b' ');
@@ -413,7 +455,27 @@ mod simd {
       }
       base = base.wrapping_add(32);
     }
-    validate_field_value_u8x16(simd, tail).map_err(|offset| base.wrapping_add(offset))
+    if !tail.is_empty()
+      && let Some(last) = bytes.last_chunk::<32>()
+    {
+      let v = u8x32::simd_from(simd, *last);
+      let flagged = (v.simd_lt(sp) | v.simd_eq(del)).to_bitmask();
+      if flagged != 0 {
+        let bad = flagged & !v.simd_eq(tab).to_bitmask();
+        if bad != 0 {
+          return Err(bytes.len().wrapping_sub(32).wrapping_add(first_bit(bad)));
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Out-of-line 32-byte baseline dispatch for [`validate_field_value`],
+  /// keeping 32-byte-aligned vector frames off the `< 32` / 16-byte hot path.
+  #[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+  #[inline(never)]
+  pub(super) fn validate_field_value_wide(bytes: &[u8]) -> Result<(), usize> {
+    dispatch!(Level::baseline(), simd => validate_field_value_u8x32(simd, bytes))
   }
 
   /// Validates every byte in `bytes` is a legal RFC 9110 §5.5 field-value
@@ -421,18 +483,15 @@ mod simd {
   /// 64-bit SWAR).
   #[inline]
   pub(super) fn validate_field_value(bytes: &[u8]) -> Result<(), usize> {
-    if bytes.len() < 16 {
-      return validate_field_value_swar(bytes);
-    }
     let baseline = Level::baseline();
-    if !baseline.is_fallback() && bytes.len() < WIDE_SIMD_THRESHOLD {
-      return dispatch!(baseline, simd => validate_field_value_u8x16(simd, bytes));
-    }
-    let level = detect_level();
-    if level.is_fallback() {
+    if bytes.len() < 16 || baseline.is_fallback() {
       return validate_field_value_swar(bytes);
     }
-    dispatch!(level, simd => validate_field_value_u8x32(simd, bytes))
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if baseline.as_avx2().is_some() && bytes.len() >= 32 {
+      return validate_field_value_wide(bytes);
+    }
+    dispatch!(baseline, simd => validate_field_value_u8x16(simd, bytes))
   }
 }
 
@@ -747,6 +806,54 @@ mod tests {
         late_bad[100] = b'\t';
         late_bad[110] = 0x00;
         assert_eq!(validate_field_value(&late_bad[..len]), Err(110));
+      }
+    }
+
+    // Request-line delimiter at lanes 14..=15 and HTAB in the 16-byte overlap
+    // window before a tail error.
+    assert_eq!(
+      find_cr_or_lf(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"),
+      Some(14)
+    );
+    let mut overlap_16 = [b'x'; 24];
+    overlap_16[10] = b'\t';
+    assert_eq!(validate_field_value(&overlap_16), Ok(()));
+    overlap_16[22] = 0x7F;
+    assert_eq!(validate_field_value(&overlap_16), Err(22));
+
+    // Exercise the 32-byte SIMD kernels (including overlapping `last_chunk::<32>()`
+    // tails and HTAB in the overlap window) directly on every little-endian
+    // platform even when the host compiles with a 16-byte baseline.
+    #[cfg(all(feature = "simd", target_endian = "little"))]
+    {
+      for len in [32usize, 33, 47, 48, 63, 64, 65, 95, 96, 97, 128, 132] {
+        buf[..len].fill(b'x');
+        assert_eq!(simd::find_byte_wide(&buf[..len], b':'), None);
+        assert_eq!(simd::find_cr_or_lf_wide(&buf[..len]), None);
+        assert_eq!(simd::validate_field_value_wide(&buf[..len]), Ok(()));
+
+        for &pos in &[0usize, 15, 16, 31, 32, len - 2, len - 1] {
+          if pos >= len {
+            continue;
+          }
+          buf[..len].fill(b'x');
+          buf[pos] = b':';
+          assert_eq!(simd::find_byte_wide(&buf[..len], b':'), Some(pos));
+
+          buf[..len].fill(b'x');
+          buf[pos] = b'\n';
+          assert_eq!(simd::find_cr_or_lf_wide(&buf[..len]), Some(pos));
+
+          buf[..len].fill(b'x');
+          buf[pos] = 0x08;
+          assert_eq!(simd::validate_field_value_wide(&buf[..len]), Err(pos));
+        }
+
+        buf[..len].fill(b'x');
+        buf[len - 20] = b'\t';
+        assert_eq!(simd::validate_field_value_wide(&buf[..len]), Ok(()));
+        buf[len - 1] = 0x7F;
+        assert_eq!(simd::validate_field_value_wide(&buf[..len]), Err(len - 1));
       }
     }
   }

@@ -841,10 +841,23 @@ jobs:
           set -euo pipefail
           crates="$(cargo run -q -p xtask -- gate-crates)"
           test -n "$crates" || { echo "::error::xtask gate-crates printed no crate"; exit 1; }
+          metadata="$(cargo metadata --no-deps --format-version 1)"
           for crate in $crates; do
             log="$(mktemp)"
+            # Exclude release-must-fail and fat-LTO-only control features
+            # (`test-no-panic`, `test-no-panic-lie`, `assert-contracts`), which
+            # are deliberately verified in the dedicated `no-panic` job.
+            features="$(printf '%s' "$metadata" | jq -r --arg c "$crate" '
+              .packages[] | select(.name == $c) | .features | keys
+              | map(select(. != "test-no-panic" and . != "test-no-panic-lie" and . != "assert-contracts"))
+              | join(",")
+            ')"
+            feature_args=()
+            if [ -n "$features" ]; then
+              feature_args=(--no-default-features --features "$features")
+            fi
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" cargo test --release \
-              --target x86_64-unknown-linux-gnu -p "$crate" --all-features --tests 2>&1 | tee "$log"
+              --target x86_64-unknown-linux-gnu -p "$crate" "${feature_args[@]}" --tests 2>&1 | tee "$log"
             grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log" || {
               echo "::error::$crate ran no test under memcheck, which passes over nothing"
               exit 1
