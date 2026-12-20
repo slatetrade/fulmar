@@ -516,11 +516,12 @@ where
   /// FSM-owned `hdr_acc[..acc_end]` (the section [`advance`](Self::advance) reported as
   /// [`Advanced::Headers`]).
   ///
-  /// When [`advance`](Self::advance) or [`try_cache_buffered_headers`](Self::try_cache_buffered_headers)
-  /// already populated `hdr_cache` for `acc_end`, returns a cached iterator backed by
-  /// `hdr_acc` and the append-only Huffman regions in `scratch` without re-running QPACK
-  /// parsing or Huffman decoding. Otherwise falls back transparently to a fresh streaming
-  /// decode over `hdr_acc[..acc_end]`.
+  /// When [`advance`](Self::advance) already populated `hdr_cache` for `acc_end`
+  /// (the first HEADERS section), returns a cached iterator backed by `hdr_acc` and
+  /// the append-only Huffman regions in `scratch` without re-running QPACK parsing
+  /// or Huffman decoding. Otherwise (non-first sections or sections exceeding cache
+  /// or cumulative `scratch` capacity) clears any stale cache entry and falls back
+  /// transparently to a fresh streaming decode over `hdr_acc[..acc_end]`.
   pub(crate) fn decode_buffered_headers(
     &mut self,
     acc_end: usize,
@@ -541,34 +542,9 @@ where
       let lines = hdr_cache.lines_for(acc_end).unwrap_or(&[]);
       Ok(qpack::field_lines_from_cache(fs, scratch, lines))
     } else {
-      if !hdr_cache.is_prepared(acc_end) {
-        hdr_cache.clear();
-      }
+      hdr_cache.clear();
       qpack::decode_field_section_into(fs, scratch).map_err(|e| e.to_h3())
     }
-  }
-
-  /// Opportunistically decodes and caches the completed HEADERS section
-  /// `hdr_acc[..acc_end]` once when [`advance`](Self::advance) deferred validation
-  /// (non-first sections such as post-interim responses or trailers). A no-op when
-  /// `acc_end` was already prepared.
-  ///
-  /// Bails out immediately to streaming mode (marking the cache uncacheable) if the
-  /// section exceeds cache capacity, cumulative Huffman upper bound, or hits a local
-  /// limit, so uncached later sections incur no speculative overflow rescan and
-  /// preserve exact `H3_MESSAGE_ERROR` vs `H3_EXCESSIVE_LOAD` precedence. Wire QPACK
-  /// errors encountered before bailout surface immediately (`QPACK_DECOMPRESSION_FAILED`).
-  pub(crate) fn try_cache_buffered_headers(&mut self, acc_end: usize) -> Result<(), H3Error> {
-    if self.hdr_cache.is_prepared(acc_end) {
-      return Ok(());
-    }
-    let fs = self
-      .fsm
-      .hdr_acc
-      .as_ref()
-      .get(..acc_end)
-      .ok_or(H3Error::FrameError)?;
-    qpack::try_populate_cache(fs, self.scratch, &mut self.hdr_cache).map_err(|e| e.to_h3())
   }
 
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
@@ -786,9 +762,9 @@ where
             // reported by placement first, so the caller can apply its own placement
             // policy (the CONNECT tunnel rejects any second HEADERS as
             // `FrameUnexpected`) BEFORE a body decode — matching the legacy
-            // reject-on-frame-kind ordering. Such a caller prepares/validates the section
-            // itself (via `try_cache_buffered_headers` / `decode_buffered_headers`) only
-            // if it accepts the placement.
+            // reject-on-frame-kind ordering. Such a caller decodes/validates the section
+            // itself (via `decode_buffered_headers` / the validator) only if it accepts
+            // the placement.
             if !*headers_seen {
               let fs = hdr_acc
                 .get(..acc_end)

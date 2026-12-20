@@ -945,7 +945,6 @@ mod decode_tests {
     let mut scratch = [0u8; 64];
     assert!(decode_and_cache(section, &mut scratch, &mut cache).is_ok());
     assert!(cache.has_lines_for(section.len()));
-    assert!(cache.is_prepared(section.len()));
 
     // Two independent cached passes over the same `scratch` yield identical pairs.
     for _ in 0..2 {
@@ -990,12 +989,11 @@ mod decode_tests {
       0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, // :authority: aaaaaa
     ];
 
-    // 8-byte scratch fits each individual line, not 3 cumulatively -> valid uncacheable fallback.
+    // 8-byte scratch fits each individual line, not 3 cumulatively -> valid streaming fallback.
     let mut cache = SectionCache::empty();
     let mut scratch_8 = [0u8; 8];
     assert!(decode_and_cache(section, &mut scratch_8, &mut cache).is_ok());
     assert!(!cache.has_lines_for(section.len()));
-    assert!(cache.is_prepared(section.len()));
 
     let mut iter = decode_field_section_into(section, &mut scratch_8).unwrap();
     for _ in 0..3 {
@@ -1011,7 +1009,6 @@ mod decode_tests {
       Err(DecodeSectionError::LocalLimit)
     ));
     assert!(!cache.has_lines_for(section.len()));
-    assert!(!cache.is_prepared(section.len()));
   }
 
   #[test]
@@ -1040,7 +1037,6 @@ mod decode_tests {
     over_cap[1] = 0x00;
     assert!(decode_and_cache(&over_cap, &mut scratch, &mut cache).is_ok());
     assert!(!cache.has_lines_for(over_cap.len()));
-    assert!(cache.is_prepared(over_cap.len()));
   }
 
   #[test]
@@ -1061,7 +1057,7 @@ mod decode_tests {
       decode_and_cache(bad_huff_after_fill, &mut scratch, &mut cache),
       Err(DecodeSectionError::Protocol(QpackError::HuffmanPadding))
     ));
-    assert!(!cache.is_prepared(bad_huff_after_fill.len()));
+    assert!(!cache.has_lines_for(bad_huff_after_fill.len()));
 
     // Line 1 uses 6/8 scratch; line 2 is non-UTF-8 (local error); line 3 is static index 99.
     let local_then_bad_idx: &[u8] = &[
@@ -1074,12 +1070,12 @@ mod decode_tests {
       decode_and_cache(local_then_bad_idx, &mut scratch, &mut cache),
       Err(DecodeSectionError::Protocol(QpackError::BadStaticIndex))
     ));
-    assert!(!cache.is_prepared(local_then_bad_idx.len()));
+    assert!(!cache.has_lines_for(local_then_bad_idx.len()));
   }
 
   #[test]
-  fn try_populate_cache_bails_before_speculative_huffman_overflow() {
-    use crate::qpack::{SectionCache, try_populate_cache};
+  fn decode_and_cache_handles_tight_1025_scratch_without_speculative_overflow() {
+    use crate::qpack::{DecodeSectionError, SectionCache, decode_and_cache};
 
     // Two valid fields fitting individually in 1,025 B scratch, but not cumulatively:
     // line 1 consumes 2 B (`00`), leaving 1,023 B for a 640-byte Huffman value (1,024 B).
@@ -1092,68 +1088,23 @@ mod decode_tests {
 
     let mut cache = SectionCache::empty();
     let mut scratch = [0xAAu8; 1025];
-    assert_eq!(
-      try_populate_cache(&section, &mut scratch, &mut cache),
-      Ok(())
-    );
+    assert!(decode_and_cache(&section, &mut scratch, &mut cache).is_ok());
     assert!(!cache.has_lines_for(section.len()));
-    assert!(cache.is_prepared(section.len()));
-    // Tight-scratch pre-check bails out before decoding any Huffman line into `scratch`.
-    assert!(scratch.iter().all(|&b| b == 0xAA));
-  }
+    // Line 2 streamed directly into scratch[0..1024], leaving scratch[1024] untouched.
+    assert!(scratch[..1024].iter().all(|&b| b == b'0'));
+    assert_eq!(scratch[1024], 0xAA);
 
-  #[test]
-  fn try_populate_cache_bails_before_huffman_on_over_cap_with_ample_scratch() {
-    use crate::qpack::{
-      SECTION_CACHE_CAP, SectionCache, field_lines_from_cache, try_populate_cache,
-    };
-
-    // Each line is 15 bytes: raw 3-byte name `xNN` + 10 Huffman zero octets (16 '0's).
-    // 64 lines fit (960 B body, 1,088 B upper bound <= 2,048 B scratch); 65 lines exceed
-    // SECTION_CACHE_CAP and must bail out before touching `scratch`.
-    let mut at_cap = [0u8; 2 + SECTION_CACHE_CAP * 15];
-    for i in 0..SECTION_CACHE_CAP {
-      let off = 2 + i * 15;
-      at_cap[off] = 0x23;
-      at_cap[off + 1] = b'x';
-      at_cap[off + 2] = b'0' + (i / 10) as u8;
-      at_cap[off + 3] = b'0' + (i % 10) as u8;
-      at_cap[off + 4] = 0x8a;
-    }
-
-    let mut cache = SectionCache::empty();
-    let mut scratch = [0xAAu8; 2048];
-    assert_eq!(
-      try_populate_cache(&at_cap, &mut scratch, &mut cache),
-      Ok(())
-    );
-    assert!(cache.has_lines_for(at_cap.len()));
-    let lines = cache.lines_for(at_cap.len()).unwrap();
-    assert_eq!(lines.len(), SECTION_CACHE_CAP);
-    let mut iter = field_lines_from_cache(&at_cap, &scratch, lines);
-    for _ in 0..SECTION_CACHE_CAP {
-      let p = iter.next().unwrap().unwrap();
-      assert_eq!(p.value(), "0000000000000000");
-    }
-    assert!(iter.next().unwrap().is_none());
-
-    let mut over_cap = [0u8; 2 + (SECTION_CACHE_CAP + 1) * 15];
-    over_cap[..at_cap.len()].copy_from_slice(&at_cap);
-    let last = at_cap.len();
-    over_cap[last] = 0x23;
-    over_cap[last + 1] = b'x';
-    over_cap[last + 2] = b'6';
-    over_cap[last + 3] = b'4';
-    over_cap[last + 4] = 0x8a;
-
-    scratch.fill(0xAA);
-    assert_eq!(
-      try_populate_cache(&over_cap, &mut scratch, &mut cache),
-      Ok(())
-    );
-    assert!(!cache.has_lines_for(over_cap.len()));
-    assert!(cache.is_prepared(over_cap.len()));
-    // Capacity pre-check bailed out before decoding a single Huffman field into `scratch`.
-    assert!(scratch.iter().all(|&b| b == 0xAA));
+    // Malformed final padding (641 zero bytes) still returns HuffmanPadding at 1,024 B scratch.
+    let mut bad = [0u8; 12 + 641];
+    bad[..12].copy_from_slice(&[
+      0x00, 0x00, // prefix
+      0x21, b'x', 0x82, 0x00, 0x3f, // x: "00"
+      0x21, b'y', 0xff, 0x82, 0x04, // y: 641-byte Huffman value (bad trailing padding)
+    ]);
+    assert!(matches!(
+      decode_and_cache(&bad, &mut scratch[..1024], &mut cache),
+      Err(DecodeSectionError::Protocol(QpackError::HuffmanPadding))
+    ));
+    assert!(!cache.has_lines_for(bad.len()));
   }
 }

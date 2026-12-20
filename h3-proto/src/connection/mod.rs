@@ -1028,36 +1028,22 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     self.pending_resets.contains(self.id)
   }
 
-  /// Populates the single-pass decoded field-line cache for a non-first HEADERS
-  /// section once placement has been accepted (a no-op for the first section, which
-  /// `Items::advance` already prepared), routing any wire QPACK error through
-  /// [`fail_or_reset`](Self::fail_or_reset) before returning it.
-  fn prepare_headers(&mut self, acc_end: usize) -> Result<(), H3Error>
-  where
-    ReqBuf: AsRef<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    if let Err(e) = self.items.try_cache_buffered_headers(acc_end) {
-      self.fail_or_reset(e);
-      return Err(e);
-    }
-    Ok(())
-  }
-
-  /// Runs the semantic validator over the just-completed HEADERS section (reusing
-  /// the single-pass cached decode when available, or streaming on fallback), routing
-  /// a violation by SCOPE via [`fail_or_reset`](Self::fail_or_reset) — connection-fatal
-  /// on the tunnel, a stream-scoped reset on a general request stream (RFC 9114 §4.1.2)
-  /// — before returning it. Each
-  /// [`decode_buffered_headers`](crate::stream::Items::decode_buffered_headers) yields an
-  /// independent cursor over the same buffered/cached section.
+  /// Runs the semantic validator over the just-completed HEADERS section (a fresh,
+  /// dedicated decode pass over the buffered bytes), routing a violation by SCOPE via
+  /// [`fail_or_reset`](Self::fail_or_reset) — connection-fatal on the tunnel, a
+  /// stream-scoped reset on a general request stream (RFC 9114 §4.1.2) — before
+  /// returning it. The decode pass is independent of the yield decode the caller
+  /// performs next (each
+  /// [`decode_buffered_headers`](crate::stream::Items::decode_buffered_headers) is a
+  /// fresh, idempotent decode over the same owned bytes).
   ///
   /// The QPACK DECODE itself is routed too: the recv FSM eager-validates only the
   /// FIRST section (see [`Items::advance`](crate::stream::Items::advance)), so for a
-  /// NON-first accepted section (an interim 1xx or a trailing HEADERS) any fallback
-  /// decode error still funnels through [`fail_or_reset`](Self::fail_or_reset) (not a
-  /// bare `?`), making a malformed interim/trailers section a ConnError on a tunnel
-  /// stream and a RESET_STREAM on a general one instead of a silent `Err`.
+  /// NON-first accepted section (an interim 1xx or a trailing HEADERS) this is where a
+  /// malformed QPACK section first surfaces. Funnelling the decode error through
+  /// [`fail_or_reset`](Self::fail_or_reset) (not a bare `?`) is what makes a malformed
+  /// interim/trailers section a ConnError on a tunnel stream and a RESET_STREAM on a
+  /// general one, instead of a silent `Err` that leaves the stream live.
   fn validate_section(&mut self, kind: MessageKind, acc_end: usize) -> Result<(), H3Error>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
@@ -1126,7 +1112,6 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     // A trailing section is never a placement violation (the FSM enforces
     // at-most-one / nothing-after) and never re-arms `first_headers_seen`.
     if kind.is_trailers() {
-      self.prepare_headers(acc_end)?;
       self.validate_section(MessageKind::Trailers, acc_end)?;
       return Ok(HeadersAccept::Trailers);
     }
@@ -1155,7 +1140,6 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     // across `handle_stream` calls too) before validating, so the placement state is
     // committed identically on both paths even if validation then fails.
     self.first_headers_seen = true;
-    self.prepare_headers(acc_end)?;
     if self.is_client {
       // A response: decide interim vs final by `:status` (a dedicated decode pass),
       // routing the decode AND the missing-`:status` malformed-message error through

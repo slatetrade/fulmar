@@ -15,7 +15,7 @@ pub(crate) use decode::SECTION_CACHE_CAP;
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use decode::decode_field_section;
 pub(crate) use decode::{
-  DecodeSectionError, SectionCache, decode_and_cache, field_lines_from_cache, try_populate_cache,
+  DecodeSectionError, SectionCache, decode_and_cache, field_lines_from_cache,
 };
 pub use decode::{FieldLines, Pair, decode_field_section_into};
 pub use encode::{EncodeError, encode_field_section, encode_field_section_from};

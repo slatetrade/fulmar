@@ -130,17 +130,13 @@ impl CachedLine {
 
 #[derive(Clone, Copy)]
 enum CacheState {
-  /// No field section is currently prepared (or it was cleared before new bytes
-  /// overwrote `hdr_acc`).
+  /// No field section is currently cached (initial state, cleared before new bytes
+  /// overwrite `hdr_acc`, or a validated section exceeded cache/scratch capacity and
+  /// falls back to streaming).
   Empty,
   /// `hdr_acc[..acc_end]` decoded cleanly and all `len` lines live in `lines[..len]`,
   /// with any Huffman-decoded strings written append-only into `scratch`.
   Cached { len: usize, acc_end: usize },
-  /// `hdr_acc[..acc_end]` was already validated, but could not be cached (more than
-  /// `SECTION_CACHE_CAP` lines, a span exceeding `32_767`, or cumulative Huffman
-  /// output exceeding `scratch`); callers stream directly without re-running
-  /// [`decode_and_cache`].
-  Uncacheable { acc_end: usize },
 }
 
 /// Stack-resident single-section cache of decoded QPACK field lines.
@@ -154,7 +150,7 @@ pub(crate) struct SectionCache {
 }
 
 impl SectionCache {
-  /// An empty cache holding no prepared field section.
+  /// An empty cache holding no field section.
   pub(crate) const fn empty() -> Self {
     Self {
       lines: [CachedLine::EMPTY; SECTION_CACHE_CAP],
@@ -167,18 +163,6 @@ impl SectionCache {
   #[inline]
   pub(crate) fn clear(&mut self) {
     self.state = CacheState::Empty;
-  }
-
-  /// Whether `acc_end` was already prepared (cached or confirmed uncacheable), so
-  /// a caller does not re-run [`decode_and_cache`].
-  #[inline]
-  pub(crate) const fn is_prepared(&self, acc_end: usize) -> bool {
-    match self.state {
-      CacheState::Cached { acc_end: n, .. } | CacheState::Uncacheable { acc_end: n } => {
-        n == acc_end
-      }
-      CacheState::Empty => false,
-    }
   }
 
   /// Whether cached lines are ready for `hdr_acc[..acc_end]`.
@@ -809,131 +793,12 @@ pub(crate) fn decode_and_cache(
   if local_err {
     return Err(DecodeSectionError::LocalLimit);
   }
-  cache.state = if caching {
-    CacheState::Cached {
+  if caching {
+    cache.state = CacheState::Cached {
       len: line_count,
       acc_end: input.len(),
-    }
-  } else {
-    CacheState::Uncacheable {
-      acc_end: input.len(),
-    }
-  };
-  Ok(())
-}
-
-#[inline]
-const fn cached_span_fits(src: CachedSrc) -> bool {
-  match src {
-    CachedSrc::Raw { start, len } => start <= MAX_SPAN && len <= MAX_SPAN,
-    _ => true,
-  }
-}
-
-/// Huffman-free pre-scan used by [`try_populate_cache`] whenever a section could
-/// exceed [`SECTION_CACHE_CAP`], `MAX_SPAN`, or `scratch` capacity. Sums
-/// [`huffman_upper_bound`] and checks line count and raw span bounds without
-/// running the Huffman DFA, returning `Ok(false)` as soon as any cache limit
-/// cannot hold so uncacheable later sections incur zero Huffman transitions.
-fn section_fits_cache(
-  input: &[u8],
-  start_pos: usize,
-  scratch_cap: usize,
-) -> Result<bool, QpackError> {
-  let mut pos = start_pos;
-  let mut lines: usize = 0;
-  let mut huff_total: usize = 0;
-  while pos < input.len() {
-    if lines >= SECTION_CACHE_CAP {
-      return Ok(false);
-    }
-    let (name_src, value_src) = parse_line_cached(input, &mut pos)?;
-    if !cached_span_fits(name_src) || !cached_span_fits(value_src) {
-      return Ok(false);
-    }
-    huff_total = huff_total.saturating_add(huffman_upper_bound(name_src, value_src));
-    if huff_total > scratch_cap {
-      return Ok(false);
-    }
-    lines = lines.saturating_add(1);
-  }
-  Ok(true)
-}
-
-/// Opportunistically decodes and caches a non-first QPACK field section (e.g.
-/// post-interim response or trailers) in a single pass.
-///
-/// Whenever the encoded body could exceed [`SECTION_CACHE_CAP`] lines, `MAX_SPAN`,
-/// or `scratch` capacity, runs the Huffman-free [`section_fits_cache`] pre-check
-/// so an uncacheable later section bails out with zero Huffman DFA transitions and
-/// lets the caller's existing streaming validator handle it once. Bails out
-/// immediately on any local `Buffer`/`InvalidString` limit, marking `cache`
-/// uncacheable. Wire QPACK errors encountered before bailout are returned
-/// immediately (`QPACK_DECOMPRESSION_FAILED`).
-pub(crate) fn try_populate_cache(
-  input: &[u8],
-  scratch: &mut [u8],
-  cache: &mut SectionCache,
-) -> Result<(), QpackError> {
-  cache.clear();
-  let mut pos = read_prefix(input)?;
-  let body_len = input.len().saturating_sub(pos);
-  let scratch_cap = scratch.len().min(MAX_SPAN);
-  if (body_len > SECTION_CACHE_CAP
-    || input.len() > MAX_SPAN
-    || max_huffman_decoded_len(body_len) > scratch_cap)
-    && !section_fits_cache(input, pos, scratch_cap)?
-  {
-    cache.state = CacheState::Uncacheable {
-      acc_end: input.len(),
     };
-    return Ok(());
   }
-  let mut scratch_used: usize = 0;
-  let mut line_count: usize = 0;
-
-  while pos < input.len() {
-    if line_count >= SECTION_CACHE_CAP {
-      cache.state = CacheState::Uncacheable {
-        acc_end: input.len(),
-      };
-      return Ok(());
-    }
-    let (name_src, value_src) = parse_line_cached(input, &mut pos)?;
-    let remaining = scratch.len().saturating_sub(scratch_used);
-    if huffman_upper_bound(name_src, value_src) > remaining {
-      cache.state = CacheState::Uncacheable {
-        acc_end: input.len(),
-      };
-      return Ok(());
-    }
-    match materialize_cached(input, scratch, scratch_used, name_src, value_src) {
-      Ok((Some(cached_line), new_used)) => {
-        if let Some(slot) = cache.lines.get_mut(line_count) {
-          *slot = cached_line;
-          line_count = line_count.saturating_add(1);
-          scratch_used = new_used;
-        } else {
-          cache.state = CacheState::Uncacheable {
-            acc_end: input.len(),
-          };
-          return Ok(());
-        }
-      }
-      Ok((None, _)) | Err(QpackError::Buffer(_) | QpackError::InvalidString) => {
-        cache.state = CacheState::Uncacheable {
-          acc_end: input.len(),
-        };
-        return Ok(());
-      }
-      Err(wire) => return Err(wire),
-    }
-  }
-
-  cache.state = CacheState::Cached {
-    len: line_count,
-    acc_end: input.len(),
-  };
   Ok(())
 }
 

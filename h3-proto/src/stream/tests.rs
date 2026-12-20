@@ -848,12 +848,10 @@ fn buffered_headers_cached_on_first_section_and_invalidated_on_next_headers() {
     _ => panic!("expected Trailers HEADERS"),
   };
   assert!(!items.headers_cached_for(trl_acc));
-  assert_eq!(items.try_cache_buffered_headers(trl_acc), Ok(()));
-  assert!(items.headers_cached_for(trl_acc));
   {
     let mut hs = items
       .decode_buffered_headers(trl_acc)
-      .expect("cached trailers");
+      .expect("streaming trailers");
     let p = hs.next().unwrap().unwrap();
     assert_eq!((p.name(), p.value()), ("x-trlr", "aaaaaa"));
     assert!(hs.next().unwrap().is_none());
