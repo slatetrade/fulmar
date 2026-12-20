@@ -918,7 +918,9 @@ mod decode_tests {
 
   #[test]
   fn section_cache_matches_streaming_for_static_raw_and_huffman() {
-    use crate::qpack::{SectionCache, decode_and_cache, field_lines_from_cache};
+    use crate::qpack::{
+      DecodeSectionError, SectionCache, decode_and_cache, field_lines_from_cache,
+    };
 
     // Mixed field section exercising every CachedStr source:
     // 1. Indexed static (`:method: CONNECT`)

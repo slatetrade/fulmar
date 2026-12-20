@@ -969,10 +969,18 @@ fn stream_cache_stays_empty_on_fragmented_headers_and_data_only_reads() {
   }
 
   // Subsequent DATA-only reads never populate the cache.
+  let mut got = std::vec::Vec::new();
   for chunk in data_wire.chunks(1) {
     let mut items = s.handle(chunk, &mut scratch);
     assert!(items.cache_is_empty());
-    let _ = items.advance().unwrap();
+    match items.advance() {
+      Ok(Some(Advanced::Data { start, end })) => {
+        got.extend_from_slice(&items.input()[start..end]);
+      }
+      Ok(None) => {}
+      _ => panic!("expected DATA or Ok(None)"),
+    }
     assert!(items.cache_is_empty());
   }
+  assert_eq!(got, b"hello");
 }
