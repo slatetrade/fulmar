@@ -1126,7 +1126,12 @@ struct ScannedRelaxed<'a> {
 /// Splits a single relaxed field line at `:`, rejecting obs-fold, empty names,
 /// and whitespace immediately before `:`, and trims OWS around the value.
 #[inline]
-fn split_field_relaxed(body: &[u8], at: usize, first: bool) -> Result<HeaderSpan, H1Error> {
+fn split_field_relaxed(
+  body: &[u8],
+  at: usize,
+  first: bool,
+  tier: swar::Tier,
+) -> Result<HeaderSpan, H1Error> {
   if matches!(body.first(), Some(b' ' | b'\t')) {
     return Err(malformed(
       at,
@@ -1138,7 +1143,7 @@ fn split_field_relaxed(body: &[u8], at: usize, first: bool) -> Result<HeaderSpan
     ));
   }
 
-  let Some(colon) = swar::find_byte(body, b':') else {
+  let Some(colon) = swar::find_byte_with(tier, body, b':') else {
     return Err(malformed(
       at.saturating_add(body.len()),
       "field line has no colon",
@@ -1249,7 +1254,7 @@ fn scan_head_relaxed<'a, const N: usize>(
           );
         }
 
-        let slot_span = match split_field_relaxed(body, at, count == 0) {
+        let slot_span = match split_field_relaxed(body, at, count == 0, tier) {
           Ok(span) => span,
           Err(H1Error::HeadTooLarge(_)) => {
             return defer_head_error(

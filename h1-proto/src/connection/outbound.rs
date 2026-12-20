@@ -2021,32 +2021,6 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
   Ok(declared)
 }
 
-/// Finishes validating and reducing a header slice from the first long field
-/// value onward using `memspan`, keeping [`prepare`]'s short-value loop free
-/// of out-of-line calls and register spills.
-#[cfg(feature = "memspan")]
-#[cold]
-#[inline(never)]
-fn prepare_slice_memspan_tail(
-  slice: crate::head::encode::HeaderSlice<'_>,
-  start: usize,
-  declared: &mut Declared,
-  fault: &mut Option<crate::error::MalformedDetail>,
-  fields_len: &mut usize,
-) {
-  let tier = crate::head::swar::Tier::current();
-  slice.for_each_pair_from(start, |name, value| {
-    let name_bytes = name.as_bytes();
-    if fault.is_none()
-      && let Err(detail) = validate_outbound_field(tier, name_bytes, value)
-    {
-      *fault = Some(detail);
-    }
-    *fields_len = fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
-    reduce_field(declared, name_bytes, value);
-  });
-}
-
 /// Reduces a caller's field section and, when backed by an immutable slice,
 /// fuses field grammar validation and wire-length measurement into the same
 /// pass without computing a cross-pass digest.
@@ -2056,42 +2030,17 @@ pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, 
   let slice = if let Some(slice) = headers.__as_slice() {
     let mut fault = None;
     let mut fields_len = 0usize;
-    #[cfg(feature = "memspan")]
-    {
-      let mut resume_at = None;
-      slice.try_for_each_pair(|idx, name, value| {
-        if value.len() >= crate::head::swar::MEMSPAN_FIELD_VALUE_MIN {
-          resume_at = Some(idx);
-          return core::ops::ControlFlow::Break(());
-        }
-        let name_bytes = name.as_bytes();
-        if fault.is_none()
-          && let Err(detail) = crate::head::encode::validate_outbound_field_swar(name_bytes, value)
-        {
-          fault = Some(detail);
-        }
-        fields_len = fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
-        reduce_field(&mut declared, name_bytes, value);
-        core::ops::ControlFlow::Continue(())
-      });
-      if let Some(start) = resume_at {
-        prepare_slice_memspan_tail(slice, start, &mut declared, &mut fault, &mut fields_len);
+    let tier = crate::head::swar::Tier::current();
+    slice.for_each_pair(|name, value| {
+      let name_bytes = name.as_bytes();
+      if fault.is_none()
+        && let Err(detail) = validate_outbound_field(tier, name_bytes, value)
+      {
+        fault = Some(detail);
       }
-    }
-    #[cfg(not(feature = "memspan"))]
-    {
-      let tier = crate::head::swar::Tier::current();
-      slice.for_each_pair(|name, value| {
-        let name_bytes = name.as_bytes();
-        if fault.is_none()
-          && let Err(detail) = validate_outbound_field(tier, name_bytes, value)
-        {
-          fault = Some(detail);
-        }
-        fields_len = fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
-        reduce_field(&mut declared, name_bytes, value);
-      });
-    }
+      fields_len = fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
+      reduce_field(&mut declared, name_bytes, value);
+    });
     Some(PreparedSlice {
       slice,
       fault,
