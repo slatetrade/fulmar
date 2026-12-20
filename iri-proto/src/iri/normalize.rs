@@ -14,10 +14,11 @@ use crate::error::NormalizeError;
 
 use super::{
   FLAG_ASCII, FLAG_AUTHORITY, FLAG_FRAGMENT, FLAG_PORT, FLAG_QUERY, FLAG_SCHEME, FLAG_USERINFO,
-  HostKind, Iri, IriAuthority, IriRef,
+  HostKind, Iri, IriRef,
   convert::NormalizedIriBytes,
   ip::is_ipv4,
   resolve::{DoubleSlashCounter, PathSink, SegmentClass, Writer, pop_segment, walk_path},
+  slice_str,
 };
 
 /// Normalisation depth for [`Iri::normalize_into`] and [`Iri::eq_normalized`].
@@ -74,26 +75,130 @@ fn default_port_for_scheme(scheme: &str) -> Option<u16> {
   }
 }
 
-#[inline]
-fn should_elide_port(scheme: &str, auth: IriAuthority<'_>, port_digits: &str) -> bool {
-  port_digits.is_empty()
-    || default_port_for_scheme(scheme).is_some_and(|default| auth.port() == Ok(Some(default)))
+#[derive(Copy, Clone)]
+struct AuthParts<'a> {
+  src: &'a str,
+  userinfo_end: usize,
+  host_start: usize,
+  host_end: usize,
+  host_kind: HostKind,
+  has_userinfo: bool,
+  has_port: bool,
+}
+
+impl<'a> AuthParts<'a> {
+  #[inline]
+  fn from_iri(iri: &Iri<'a>) -> Option<Self> {
+    let r = &iri.inner;
+    if (r.flags & FLAG_AUTHORITY) == 0 {
+      return None;
+    }
+    let auth_start = r.scheme_end.saturating_add(3);
+    let src = slice_str(r.src, auth_start, r.authority_end);
+    let has_userinfo = (r.flags & FLAG_USERINFO) != 0;
+    let userinfo_end = if has_userinfo {
+      r.userinfo_at.saturating_sub(auth_start)
+    } else {
+      0
+    };
+    let host_start = if has_userinfo {
+      userinfo_end.saturating_add(1)
+    } else {
+      0
+    };
+    let has_port = (r.flags & FLAG_PORT) != 0;
+    let host_end = if has_port {
+      r.port_colon.saturating_sub(auth_start)
+    } else {
+      src.len()
+    };
+    Some(Self {
+      src,
+      userinfo_end,
+      host_start,
+      host_end,
+      host_kind: r.host_kind,
+      has_userinfo,
+      has_port,
+    })
+  }
+
+  #[inline]
+  fn userinfo(&self) -> Option<&'a str> {
+    if self.has_userinfo {
+      Some(slice_str(self.src, 0, self.userinfo_end))
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  fn host_str(&self) -> &'a str {
+    slice_str(self.src, self.host_start, self.host_end)
+  }
+
+  #[inline]
+  fn port_str(&self) -> Option<&'a str> {
+    if self.has_port {
+      Some(slice_str(
+        self.src,
+        self.host_end.saturating_add(1),
+        self.src.len(),
+      ))
+    } else {
+      None
+    }
+  }
 }
 
 #[inline]
-fn effective_port_str<'a>(scheme: &str, auth: IriAuthority<'a>) -> Option<&'a str> {
+fn port_matches_u16(digits: &str, target: u16) -> bool {
+  if digits.is_empty() {
+    return false;
+  }
+  let mut val: u16 = 0;
+  for &b in digits.as_bytes() {
+    let Some(next) = val
+      .checked_mul(10)
+      .and_then(|v| v.checked_add(u16::from(b.saturating_sub(b'0'))))
+    else {
+      return false;
+    };
+    val = next;
+  }
+  val == target
+}
+
+#[inline]
+fn should_elide_port(scheme: &str, port_digits: &str) -> bool {
+  port_digits.is_empty()
+    || default_port_for_scheme(scheme).is_some_and(|default| port_matches_u16(port_digits, default))
+}
+
+#[inline]
+fn effective_port_str<'a>(scheme: &str, auth: AuthParts<'a>) -> Option<&'a str> {
   let digits = auth.port_str()?;
-  if should_elide_port(scheme, auth, digits) {
+  if should_elide_port(scheme, digits) {
     None
   } else {
     Some(digits)
   }
 }
 
+fn is_authorityless_double_slash(iri: &Iri<'_>) -> bool {
+  if (iri.inner.flags & FLAG_AUTHORITY) != 0 {
+    return false;
+  }
+  let mut counter = DoubleSlashCounter::new();
+  walk_path(b"", iri.path().as_bytes(), pct_dot_class, &mut counter);
+  counter.is_double_slash()
+}
+
 #[inline]
 fn checked_normalized_max_len(iri: &Iri<'_>, mode: NormalizeMode) -> Option<usize> {
+  let has_authority = (iri.inner.flags & FLAG_AUTHORITY) != 0;
   let extra = usize::from(
-    mode == NormalizeMode::Scheme && iri.authority().is_some() && iri.path().is_empty(),
+    mode == NormalizeMode::Scheme && has_authority && iri.inner.path_end == iri.inner.authority_end,
   );
   iri.as_str().len().checked_add(extra)
 }
@@ -293,9 +398,9 @@ fn eq_opt_normalized(a: Option<&str>, b: Option<&str>) -> bool {
 
 fn eq_port(
   scheme_a: &str,
-  auth_a: IriAuthority<'_>,
+  auth_a: AuthParts<'_>,
   scheme_b: &str,
-  auth_b: IriAuthority<'_>,
+  auth_b: AuthParts<'_>,
   mode: NormalizeMode,
 ) -> bool {
   match mode {
@@ -355,15 +460,17 @@ impl Iri<'_> {
     mode: NormalizeMode,
     out: &'out mut [u8],
   ) -> Result<Iri<'out>, NormalizeError> {
-    let has_authority = self.authority().is_some();
-    if !has_authority {
-      let mut counter = DoubleSlashCounter::new();
-      walk_path(b"", self.path().as_bytes(), pct_dot_class, &mut counter);
-      if counter.is_double_slash() {
-        return Err(NormalizeError::AuthoritylessDoubleSlash);
-      }
+    if is_authorityless_double_slash(self) {
+      return Err(NormalizeError::AuthoritylessDoubleSlash);
     }
+    self.normalize_checked_into(mode, out)
+  }
 
+  fn normalize_checked_into<'out>(
+    &self,
+    mode: NormalizeMode,
+    out: &'out mut [u8],
+  ) -> Result<Iri<'out>, NormalizeError> {
     let need = checked_normalized_max_len(self, mode).unwrap_or(usize::MAX);
     if out.len() < need {
       return Err(NormalizeError::BufferTooSmall(BufferTooSmall {
@@ -386,7 +493,9 @@ impl Iri<'_> {
     let mut port_colon: usize = 0;
     let mut host_kind = HostKind::None;
 
-    if let Some(auth) = self.authority() {
+    let auth = AuthParts::from_iri(self);
+    let has_authority = auth.is_some();
+    if let Some(auth) = auth {
       flags |= FLAG_AUTHORITY;
       writer.push_bytes(b"//");
       if let Some(ui) = auth.userinfo() {
@@ -419,7 +528,7 @@ impl Iri<'_> {
         }
       }
       if let Some(port_digits) = auth.port_str()
-        && (mode == NormalizeMode::Syntax || !should_elide_port(self.scheme(), auth, port_digits))
+        && (mode == NormalizeMode::Syntax || !should_elide_port(self.scheme(), port_digits))
       {
         flags |= FLAG_PORT;
         port_colon = writer.w;
@@ -484,8 +593,8 @@ impl Iri<'_> {
   /// # Errors
   ///
   /// Returns [`NormalizeError::AuthoritylessDoubleSlash`] if `self` has no
-  /// authority and its reduced path would begin with `//`. Never returns
-  /// [`NormalizeError::BufferTooSmall`].
+  /// authority and its reduced path would begin with `//` (before allocating).
+  /// Never returns [`NormalizeError::BufferTooSmall`].
   ///
   /// # Panics
   ///
@@ -499,8 +608,11 @@ impl Iri<'_> {
     &self,
     mode: NormalizeMode,
   ) -> Result<std::string::String, NormalizeError> {
+    if is_authorityless_double_slash(self) {
+      return Err(NormalizeError::AuthoritylessDoubleSlash);
+    }
     let mut buf = std::vec![0u8; self.normalized_max_len(mode)];
-    let len = self.normalize_into(mode, &mut buf)?.as_str().len();
+    let len = self.normalize_checked_into(mode, &mut buf)?.as_str().len();
     buf.truncate(len);
     if buf.capacity() > len.saturating_mul(2) {
       buf.shrink_to_fit();
@@ -522,8 +634,8 @@ impl Iri<'_> {
       return false;
     }
 
-    let auth_a = self.authority();
-    let auth_b = other.authority();
+    let auth_a = AuthParts::from_iri(self);
+    let auth_b = AuthParts::from_iri(other);
     match (auth_a, auth_b) {
       (Some(a), Some(b)) => {
         if !eq_opt_normalized(a.userinfo(), b.userinfo()) {
@@ -610,7 +722,8 @@ fn is_already_normalized(iri: &Iri<'_>, mode: NormalizeMode) -> bool {
   if iri.scheme().as_bytes().iter().any(u8::is_ascii_uppercase) {
     return false;
   }
-  if let Some(auth) = iri.authority() {
+  let auth = AuthParts::from_iri(iri);
+  if let Some(auth) = auth {
     if let Some(ui) = auth.userinfo()
       && !slice_unchanged(ui.as_bytes(), false)
     {
@@ -633,13 +746,13 @@ fn is_already_normalized(iri: &Iri<'_>, mode: NormalizeMode) -> bool {
     }
     if mode == NormalizeMode::Scheme
       && let Some(port_digits) = auth.port_str()
-      && should_elide_port(iri.scheme(), auth, port_digits)
+      && should_elide_port(iri.scheme(), port_digits)
     {
       return false;
     }
   }
   let path = iri.path();
-  if mode == NormalizeMode::Scheme && iri.authority().is_some() && path.is_empty() {
+  if mode == NormalizeMode::Scheme && auth.is_some() && path.is_empty() {
     return false;
   }
   if !slice_unchanged(path.as_bytes(), false) {

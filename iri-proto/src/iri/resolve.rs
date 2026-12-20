@@ -12,7 +12,7 @@ use crate::error::ResolveError;
 
 use super::{
   FLAG_ASCII, FLAG_AUTHORITY, FLAG_FRAGMENT, FLAG_PORT, FLAG_QUERY, FLAG_SCHEME, FLAG_USERINFO,
-  HostKind, Iri, IriAuthority, IriRef,
+  HostKind, Iri, IriRef, slice_str,
 };
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -252,6 +252,51 @@ impl PathSink for CopyPathSink<'_, '_> {
   }
 }
 
+#[derive(Copy, Clone)]
+struct RawAuthority<'a> {
+  src: &'a str,
+  userinfo_end: usize,
+  host_end: usize,
+  host_kind: HostKind,
+  has_userinfo: bool,
+  has_port: bool,
+}
+
+impl<'a> RawAuthority<'a> {
+  #[inline]
+  fn from_iri_ref(iri_ref: &IriRef<'a>) -> Option<Self> {
+    if (iri_ref.flags & FLAG_AUTHORITY) == 0 {
+      return None;
+    }
+    let auth_start = if iri_ref.is_relative() {
+      2
+    } else {
+      iri_ref.scheme_end.saturating_add(3)
+    };
+    let src = slice_str(iri_ref.src, auth_start, iri_ref.authority_end);
+    let has_userinfo = (iri_ref.flags & FLAG_USERINFO) != 0;
+    let userinfo_end = if has_userinfo {
+      iri_ref.userinfo_at.saturating_sub(auth_start)
+    } else {
+      0
+    };
+    let has_port = (iri_ref.flags & FLAG_PORT) != 0;
+    let host_end = if has_port {
+      iri_ref.port_colon.saturating_sub(auth_start)
+    } else {
+      src.len()
+    };
+    Some(Self {
+      src,
+      userinfo_end,
+      host_end,
+      host_kind: iri_ref.host_kind,
+      has_userinfo,
+      has_port,
+    })
+  }
+}
+
 fn checked_opt_part(part: Option<&str>) -> Option<usize> {
   match part {
     Some(s) => s.len().checked_add(1),
@@ -259,38 +304,31 @@ fn checked_opt_part(part: Option<&str>) -> Option<usize> {
   }
 }
 
-fn checked_auth_part(auth: Option<IriAuthority<'_>>) -> Option<usize> {
-  match auth {
-    Some(a) => a.as_str().len().checked_add(2),
-    None => Some(0),
-  }
-}
-
 fn checked_max_len(base: &Iri<'_>, reference: IriRef<'_>) -> Option<usize> {
-  if reference.scheme().is_some() {
+  if !reference.is_relative() {
     return Some(reference.as_str().len());
   }
-  if reference.authority().is_some() {
+  if (reference.flags & FLAG_AUTHORITY) != 0 {
     return base
-      .scheme()
-      .len()
+      .inner
+      .scheme_end
       .checked_add(1)?
       .checked_add(reference.as_str().len());
   }
+  let base_has_auth = (base.inner.flags & FLAG_AUTHORITY) != 0;
+  let base_prefix = if base_has_auth {
+    base.inner.authority_end
+  } else {
+    base.inner.scheme_end.checked_add(1)?
+  };
   let r_path = reference.path();
-  let b_auth = base.authority();
   let b_path = base.path();
-  let base_prefix = base
-    .scheme()
-    .len()
-    .checked_add(1)?
-    .checked_add(checked_auth_part(b_auth)?)?;
   let (path_bound, query) = if r_path.is_empty() {
     (b_path.len(), reference.query().or_else(|| base.query()))
   } else if r_path.as_bytes().first() == Some(&b'/') {
     (r_path.len(), reference.query())
   } else {
-    let merge_bound = if b_auth.is_some() && b_path.is_empty() {
+    let merge_bound = if base_has_auth && b_path.is_empty() {
       1
     } else {
       b_path.len()
@@ -317,10 +355,196 @@ fn merge_prefix(base_has_auth: bool, base_path: &[u8]) -> &[u8] {
   b""
 }
 
+struct ResolvePlan<'a> {
+  target_scheme: &'a str,
+  target_authority: Option<RawAuthority<'a>>,
+  do_rds: bool,
+  prefix: &'a [u8],
+  tail: &'a [u8],
+  target_query: Option<&'a str>,
+  target_fragment: Option<&'a str>,
+  both_ascii: bool,
+}
+
+impl<'a> ResolvePlan<'a> {
+  fn new(base: &Iri<'a>, reference: IriRef<'a>) -> Self {
+    let both_ascii = base.is_ascii() && reference.is_ascii();
+    if let Some(r_scheme) = reference.scheme() {
+      Self {
+        target_scheme: r_scheme,
+        target_authority: RawAuthority::from_iri_ref(&reference),
+        do_rds: true,
+        prefix: b"",
+        tail: reference.path().as_bytes(),
+        target_query: reference.query(),
+        target_fragment: reference.fragment(),
+        both_ascii,
+      }
+    } else if let Some(r_auth) = RawAuthority::from_iri_ref(&reference) {
+      Self {
+        target_scheme: base.scheme(),
+        target_authority: Some(r_auth),
+        do_rds: true,
+        prefix: b"",
+        tail: reference.path().as_bytes(),
+        target_query: reference.query(),
+        target_fragment: reference.fragment(),
+        both_ascii,
+      }
+    } else {
+      let b_auth = RawAuthority::from_iri_ref(&base.inner);
+      let r_path = reference.path();
+      if r_path.is_empty() {
+        Self {
+          target_scheme: base.scheme(),
+          target_authority: b_auth,
+          do_rds: false,
+          prefix: b"",
+          tail: base.path().as_bytes(),
+          target_query: reference.query().or_else(|| base.query()),
+          target_fragment: reference.fragment(),
+          both_ascii,
+        }
+      } else if r_path.as_bytes().first() == Some(&b'/') {
+        Self {
+          target_scheme: base.scheme(),
+          target_authority: b_auth,
+          do_rds: true,
+          prefix: b"",
+          tail: r_path.as_bytes(),
+          target_query: reference.query(),
+          target_fragment: reference.fragment(),
+          both_ascii,
+        }
+      } else {
+        let prefix = merge_prefix(b_auth.is_some(), base.path().as_bytes());
+        Self {
+          target_scheme: base.scheme(),
+          target_authority: b_auth,
+          do_rds: true,
+          prefix,
+          tail: r_path.as_bytes(),
+          target_query: reference.query(),
+          target_fragment: reference.fragment(),
+          both_ascii,
+        }
+      }
+    }
+  }
+
+  fn is_authorityless_double_slash(&self) -> bool {
+    if !self.do_rds || self.target_authority.is_some() {
+      return false;
+    }
+    let mut counter = DoubleSlashCounter::new();
+    walk_path(self.prefix, self.tail, literal_dot_class, &mut counter);
+    counter.is_double_slash()
+  }
+
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  fn checked_write_bound(&self) -> Option<usize> {
+    let auth_part = match self.target_authority {
+      Some(a) => a.src.len().checked_add(2)?,
+      None => 0,
+    };
+    self
+      .target_scheme
+      .len()
+      .checked_add(1)?
+      .checked_add(auth_part)?
+      .checked_add(self.prefix.len())?
+      .checked_add(self.tail.len())?
+      .checked_add(checked_opt_part(self.target_query)?)?
+      .checked_add(checked_opt_part(self.target_fragment)?)
+  }
+
+  fn write_into<'out>(&self, out: &'out mut [u8]) -> Result<Iri<'out>, ResolveError> {
+    let have = out.len();
+    let mut writer = Writer { out, w: 0 };
+    writer.push_bytes(self.target_scheme.as_bytes());
+    let scheme_end = writer.w;
+    writer.push_byte(b':');
+
+    let mut flags = FLAG_SCHEME;
+    let mut authority_end: usize = 0;
+    let mut userinfo_at: usize = 0;
+    let mut port_colon: usize = 0;
+    let mut host_kind = HostKind::None;
+
+    if let Some(auth) = self.target_authority {
+      flags |= FLAG_AUTHORITY;
+      writer.push_bytes(b"//");
+      let auth_start = writer.w;
+      writer.push_bytes(auth.src.as_bytes());
+      authority_end = writer.w;
+      if auth.has_userinfo {
+        flags |= FLAG_USERINFO;
+        userinfo_at = auth_start.saturating_add(auth.userinfo_end);
+      }
+      if auth.has_port {
+        flags |= FLAG_PORT;
+        port_colon = auth_start.saturating_add(auth.host_end);
+      }
+      host_kind = auth.host_kind;
+    }
+
+    let path_start = writer.w;
+    if self.do_rds {
+      let mut sink = CopyPathSink {
+        writer: &mut writer,
+        path_start,
+      };
+      walk_path(self.prefix, self.tail, literal_dot_class, &mut sink);
+    } else {
+      writer.push_bytes(self.tail);
+    }
+    let path_end = writer.w;
+
+    let mut query_end = path_end;
+    if let Some(q) = self.target_query {
+      flags |= FLAG_QUERY;
+      writer.push_byte(b'?');
+      writer.push_bytes(q.as_bytes());
+      query_end = writer.w;
+    }
+
+    if let Some(f) = self.target_fragment {
+      flags |= FLAG_FRAGMENT;
+      writer.push_byte(b'#');
+      writer.push_bytes(f.as_bytes());
+    }
+
+    let Some(src) = writer.finish() else {
+      return Err(ResolveError::BufferTooSmall(BufferTooSmall {
+        need: usize::MAX,
+        have,
+      }));
+    };
+    if self.both_ascii || src.is_ascii() {
+      flags |= FLAG_ASCII;
+    }
+
+    Ok(Iri {
+      inner: IriRef {
+        src,
+        scheme_end,
+        authority_end,
+        userinfo_at,
+        port_colon,
+        path_end,
+        query_end,
+        flags,
+        host_kind,
+      },
+    })
+  }
+}
+
 impl Iri<'_> {
   /// Worst-case byte length needed by [`Iri::resolve_into`] for `reference`.
   ///
-  /// Runs in O(1) without scanning path bytes, and saturates at `usize::MAX`.
+  /// Runs in O(1) without scanning path or authority bytes, and saturates at
+  /// `usize::MAX`.
   #[must_use]
   pub fn resolved_max_len(&self, reference: IriRef<'_>) -> usize {
     checked_max_len(self, reference).unwrap_or(usize::MAX)
@@ -352,70 +576,9 @@ impl Iri<'_> {
     reference: IriRef<'_>,
     out: &'out mut [u8],
   ) -> Result<Iri<'out>, ResolveError> {
-    let (target_scheme, target_authority, do_rds, prefix, tail, target_query, target_fragment) =
-      if let Some(r_scheme) = reference.scheme() {
-        (
-          r_scheme,
-          reference.authority(),
-          true,
-          b"".as_slice(),
-          reference.path().as_bytes(),
-          reference.query(),
-          reference.fragment(),
-        )
-      } else if let Some(r_auth) = reference.authority() {
-        (
-          self.scheme(),
-          Some(r_auth),
-          true,
-          b"".as_slice(),
-          reference.path().as_bytes(),
-          reference.query(),
-          reference.fragment(),
-        )
-      } else {
-        let b_auth = self.authority();
-        let r_path = reference.path();
-        if r_path.is_empty() {
-          (
-            self.scheme(),
-            b_auth,
-            false,
-            b"".as_slice(),
-            self.path().as_bytes(),
-            reference.query().or_else(|| self.query()),
-            reference.fragment(),
-          )
-        } else if r_path.as_bytes().first() == Some(&b'/') {
-          (
-            self.scheme(),
-            b_auth,
-            true,
-            b"".as_slice(),
-            r_path.as_bytes(),
-            reference.query(),
-            reference.fragment(),
-          )
-        } else {
-          let prefix = merge_prefix(b_auth.is_some(), self.path().as_bytes());
-          (
-            self.scheme(),
-            b_auth,
-            true,
-            prefix,
-            r_path.as_bytes(),
-            reference.query(),
-            reference.fragment(),
-          )
-        }
-      };
-
-    if do_rds && target_authority.is_none() {
-      let mut counter = DoubleSlashCounter::new();
-      walk_path(prefix, tail, literal_dot_class, &mut counter);
-      if counter.is_double_slash() {
-        return Err(ResolveError::AuthoritylessDoubleSlash);
-      }
+    let plan = ResolvePlan::new(self, reference);
+    if plan.is_authorityless_double_slash() {
+      return Err(ResolveError::AuthoritylessDoubleSlash);
     }
 
     let need = checked_max_len(self, reference).unwrap_or(usize::MAX);
@@ -426,84 +589,7 @@ impl Iri<'_> {
       }));
     }
 
-    let have = out.len();
-    let mut writer = Writer { out, w: 0 };
-    writer.push_bytes(target_scheme.as_bytes());
-    let scheme_end = writer.w;
-    writer.push_byte(b':');
-
-    let mut flags = FLAG_SCHEME;
-    let mut authority_end: usize = 0;
-    let mut userinfo_at: usize = 0;
-    let mut port_colon: usize = 0;
-    let mut host_kind = HostKind::None;
-
-    if let Some(auth) = target_authority {
-      flags |= FLAG_AUTHORITY;
-      writer.push_bytes(b"//");
-      let auth_start = writer.w;
-      writer.push_bytes(auth.as_str().as_bytes());
-      authority_end = writer.w;
-      if auth.has_userinfo {
-        flags |= FLAG_USERINFO;
-        userinfo_at = auth_start.saturating_add(auth.userinfo_end);
-      }
-      if auth.has_port {
-        flags |= FLAG_PORT;
-        port_colon = auth_start.saturating_add(auth.host_end);
-      }
-      host_kind = auth.host_kind;
-    }
-
-    let path_start = writer.w;
-    if do_rds {
-      let mut sink = CopyPathSink {
-        writer: &mut writer,
-        path_start,
-      };
-      walk_path(prefix, tail, literal_dot_class, &mut sink);
-    } else {
-      writer.push_bytes(tail);
-    }
-    let path_end = writer.w;
-
-    let mut query_end = path_end;
-    if let Some(q) = target_query {
-      flags |= FLAG_QUERY;
-      writer.push_byte(b'?');
-      writer.push_bytes(q.as_bytes());
-      query_end = writer.w;
-    }
-
-    if let Some(f) = target_fragment {
-      flags |= FLAG_FRAGMENT;
-      writer.push_byte(b'#');
-      writer.push_bytes(f.as_bytes());
-    }
-
-    let Some(src) = writer.finish() else {
-      return Err(ResolveError::BufferTooSmall(BufferTooSmall {
-        need: usize::MAX,
-        have,
-      }));
-    };
-    if (self.is_ascii() && reference.is_ascii()) || src.is_ascii() {
-      flags |= FLAG_ASCII;
-    }
-
-    Ok(Iri {
-      inner: IriRef {
-        src,
-        scheme_end,
-        authority_end,
-        userinfo_at,
-        port_colon,
-        path_end,
-        query_end,
-        flags,
-        host_kind,
-      },
-    })
+    plan.write_into(out)
   }
 
   /// Resolves `reference` against `self` per RFC 3987 §6.5 / RFC 3986 §5.2
@@ -512,8 +598,8 @@ impl Iri<'_> {
   /// # Errors
   ///
   /// Returns [`ResolveError::AuthoritylessDoubleSlash`] if the target has no
-  /// authority and its reduced path would begin with `//`. Never returns
-  /// [`ResolveError::BufferTooSmall`].
+  /// authority and its reduced path would begin with `//` (before allocating).
+  /// Never returns [`ResolveError::BufferTooSmall`].
   ///
   /// # Panics
   ///
@@ -527,8 +613,13 @@ impl Iri<'_> {
     &self,
     reference: IriRef<'_>,
   ) -> Result<std::string::String, ResolveError> {
-    let mut buf = std::vec![0u8; self.resolved_max_len(reference)];
-    let len = self.resolve_into(reference, &mut buf)?.as_str().len();
+    let plan = ResolvePlan::new(self, reference);
+    if plan.is_authorityless_double_slash() {
+      return Err(ResolveError::AuthoritylessDoubleSlash);
+    }
+    let cap = plan.checked_write_bound().unwrap_or(usize::MAX);
+    let mut buf = std::vec![0u8; cap];
+    let len = plan.write_into(&mut buf)?.as_str().len();
     buf.truncate(len);
     if buf.capacity() > len.saturating_mul(2) {
       buf.shrink_to_fit();

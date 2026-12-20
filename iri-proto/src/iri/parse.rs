@@ -94,12 +94,13 @@ fn is_auth_end(bytes: &[u8], i: usize, stop_at_delims: bool) -> bool {
   }
 }
 
-/// Error-path lookahead for `@` before `/`, `?`, `#`, or end of input.
-fn at_ahead_in_authority(bytes: &[u8], mut i: usize) -> bool {
+/// Error-path lookahead for `@` before the authority ends (`/`/`?`/`#` when
+/// `stop_at_delims` is `true`, or end of input otherwise).
+fn at_ahead_in_authority(bytes: &[u8], mut i: usize, stop_at_delims: bool) -> bool {
   while let Some(&b) = bytes.get(i) {
     match b {
       b'@' => return true,
-      b'/' | b'?' | b'#' => return false,
+      b'/' | b'?' | b'#' if stop_at_delims => return false,
       _ => i = i.saturating_add(1),
     }
   }
@@ -164,7 +165,11 @@ fn finish_host_and_port(
     }
     return Err(IriError::new(IriErrorKind::Port, port_end));
   }
-  Err(IriError::new(IriErrorKind::Host, host_end))
+  let kind = match host_kind {
+    HostKind::Ipv6 | HostKind::IpvFuture => IriErrorKind::IpLiteral,
+    HostKind::None | HostKind::Ipv4 | HostKind::RegName => IriErrorKind::Host,
+  };
+  Err(IriError::new(kind, host_end))
 }
 
 /// Parses `[...]` plus optional `:port` starting at `[` (`host_start`).
@@ -195,7 +200,16 @@ pub(crate) fn parse_authority_inner(
 ) -> Result<ParsedAuthority, IriError> {
   let bytes = src.as_bytes();
   if bytes.get(start) == Some(&b'[') {
-    return parse_ip_host_and_port(bytes, None, start, true, stop_at_delims);
+    return match parse_ip_host_and_port(bytes, None, start, true, stop_at_delims) {
+      Ok(parsed) => Ok(parsed),
+      Err(err) => {
+        if at_ahead_in_authority(bytes, start.saturating_add(1), stop_at_delims) {
+          Err(IriError::new(IriErrorKind::Userinfo, start))
+        } else {
+          Err(err)
+        }
+      }
+    };
   }
 
   let mut i = start;
@@ -230,7 +244,7 @@ pub(crate) fn parse_authority_inner(
             .get(i.saturating_add(2))
             .is_some_and(|&h2| (class(h2) & HEX) != 0);
         if !valid_triplet {
-          if first_colon.is_some() && !at_ahead_in_authority(bytes, i) {
+          if first_colon.is_some() && !at_ahead_in_authority(bytes, i, stop_at_delims) {
             return Err(IriError::new(
               IriErrorKind::Port,
               first_non_digit_after_colon.unwrap_or(i),
@@ -329,7 +343,7 @@ pub(crate) fn parse_authority_inner(
     });
   }
 
-  if at_ahead_in_authority(bytes, i) {
+  if at_ahead_in_authority(bytes, i, stop_at_delims) {
     return Err(IriError::new(IriErrorKind::Userinfo, i));
   }
   if first_colon.is_some() {
