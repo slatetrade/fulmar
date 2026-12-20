@@ -234,7 +234,7 @@ pub(crate) struct Field<'a> {
 /// value.
 #[inline]
 pub(super) fn split_field_raw(body: &[u8]) -> Option<(&[u8], &[u8])> {
-  let colon = swar::find_byte_swar(body, b':')?;
+  let colon = swar::find_byte(body, b':')?;
   let (name, rest) = body.split_at_checked(colon)?;
   let (_colon, raw) = rest.split_first()?;
   Some((name, raw))
