@@ -1076,4 +1076,29 @@ mod decode_tests {
     ));
     assert!(!cache.is_prepared(local_then_bad_idx.len()));
   }
+
+  #[test]
+  fn try_populate_cache_bails_before_speculative_huffman_overflow() {
+    use crate::qpack::{SectionCache, try_populate_cache};
+
+    // Two valid fields fitting individually in 1,025 B scratch, but not cumulatively:
+    // line 1 consumes 2 B (`00`), leaving 1,023 B for a 640-byte Huffman value (1,024 B).
+    let mut section = [0u8; 12 + 640];
+    section[..12].copy_from_slice(&[
+      0x00, 0x00, // prefix
+      0x21, b'x', 0x82, 0x00, 0x3f, // x: "00" (2 decoded bytes)
+      0x21, b'y', 0xff, 0x81, 0x04, // y: 640-byte Huffman value (1,024 '0's)
+    ]);
+
+    let mut cache = SectionCache::empty();
+    let mut scratch = [0xAAu8; 1025];
+    assert_eq!(
+      try_populate_cache(&section, &mut scratch, &mut cache),
+      Ok(())
+    );
+    assert!(!cache.has_lines_for(section.len()));
+    assert!(cache.is_prepared(section.len()));
+    // Tight-scratch pre-check bails out before decoding any Huffman line into `scratch`.
+    assert!(scratch.iter().all(|&b| b == 0xAA));
+  }
 }

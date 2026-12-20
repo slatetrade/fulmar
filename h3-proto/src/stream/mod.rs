@@ -548,15 +548,16 @@ where
     }
   }
 
-  /// Decodes and caches the completed HEADERS section `hdr_acc[..acc_end]` once when
-  /// [`advance`](Self::advance) deferred validation (non-first sections such as
-  /// post-interim responses or trailers). A no-op when `acc_end` was already prepared.
+  /// Opportunistically decodes and caches the completed HEADERS section
+  /// `hdr_acc[..acc_end]` once when [`advance`](Self::advance) deferred validation
+  /// (non-first sections such as post-interim responses or trailers). A no-op when
+  /// `acc_end` was already prepared.
   ///
-  /// Wire QPACK errors are surfaced immediately (`QPACK_DECOMPRESSION_FAILED`, which
-  /// supersedes every HTTP semantic or local error per RFC 9204 §3.1). Local decoder
-  /// limits (`Buffer` / `InvalidString`) leave the cache empty and return `Ok(())` so
-  /// the caller's streaming validation preserves exact error precedence between
-  /// `H3_MESSAGE_ERROR` and `H3_EXCESSIVE_LOAD`.
+  /// Bails out immediately to streaming mode (marking the cache uncacheable) if the
+  /// section exceeds cache capacity, cumulative Huffman upper bound, or hits a local
+  /// limit, so uncached later sections incur no speculative overflow rescan and
+  /// preserve exact `H3_MESSAGE_ERROR` vs `H3_EXCESSIVE_LOAD` precedence. Wire QPACK
+  /// errors encountered before bailout surface immediately (`QPACK_DECOMPRESSION_FAILED`).
   pub(crate) fn try_cache_buffered_headers(&mut self, acc_end: usize) -> Result<(), H3Error> {
     if self.hdr_cache.is_prepared(acc_end) {
       return Ok(());
@@ -567,10 +568,7 @@ where
       .as_ref()
       .get(..acc_end)
       .ok_or(H3Error::FrameError)?;
-    match qpack::decode_and_cache(fs, self.scratch, &mut self.hdr_cache) {
-      Ok(()) | Err(qpack::DecodeSectionError::LocalLimit) => Ok(()),
-      Err(qpack::DecodeSectionError::Protocol(e)) => Err(e.to_h3()),
-    }
+    qpack::try_populate_cache(fs, self.scratch, &mut self.hdr_cache).map_err(|e| e.to_h3())
   }
 
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]

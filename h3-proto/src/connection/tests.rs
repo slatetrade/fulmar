@@ -14326,3 +14326,83 @@ fn drop_drain_catches_protocol_errors_after_cached_headers_section() {
     }
   }
 }
+
+#[test]
+fn tight_scratch_trailer_fallback_valid_and_malformed_padding_parity() {
+  // Exercises cumulative scratch exhaustion on a trailing HEADERS section where both
+  // lines fit individually in 1,025 B scratch (`x: "00"` = 2 B, `y: "0"*1024` = 1,024 B)
+  // across both live `Frames::next` and drop-drain, plus a 641-zero-byte malformed
+  // final-padding variant confirming wire error precedence even at 1,024 B scratch.
+  let id = StreamId::new(0);
+  let mut valid_qpack = std::vec![
+    0x00, 0x00, // prefix
+    0x21, b'x', 0x82, 0x00, 0x3f, // x: "00"
+    0x21, b'y', 0xff, 0x81, 0x04, // y: 640 zero bytes -> 1,024 '0's
+  ];
+  valid_qpack.resize(valid_qpack.len() + 640, 0x00);
+  let valid_trailers = headers_frame_from_qpack(&valid_qpack);
+
+  for drop_only in [false, true] {
+    let mut scratch = std::vec![0u8; 1025];
+    let (mut h, bytes) = general_client_with_trailing(id, &valid_trailers);
+    {
+      let mut frames = h
+        .client
+        .handle_stream(id, &bytes, &mut scratch)
+        .expect("iter");
+      if !drop_only {
+        assert!(matches!(frames.next(), Ok(Some(Frame::Data(_)))));
+        match frames.next().expect("ok").expect("trailers") {
+          Frame::Trailers(mut hs) => {
+            let p0 = hs.next().unwrap().unwrap();
+            assert_eq!((p0.name(), p0.value()), ("x", "00"));
+            let p1 = hs.next().unwrap().unwrap();
+            assert_eq!(p1.name(), "y");
+            assert_eq!(p1.value().len(), 1024);
+            assert!(p1.value().bytes().all(|b| b == b'0'));
+            assert!(hs.next().unwrap().is_none());
+          }
+          _ => panic!("expected Frame::Trailers"),
+        }
+        assert!(frames.next().unwrap().is_none());
+      }
+    }
+    assert!(!h.client.is_failed(), "drop_only={drop_only}");
+    assert_eq!(h.client.poll_event(), None);
+  }
+
+  // Malformed final padding: 641 zero bytes (1,025 '0's + 3 zero padding bits -> HuffmanPadding).
+  let mut bad_pad_qpack = std::vec![
+    0x00, 0x00, // prefix
+    0x21, b'x', 0x82, 0x00, 0x3f, // x: "00"
+    0x21, b'y', 0xff, 0x82, 0x04, // y: 641 zero bytes (bad trailing padding)
+  ];
+  bad_pad_qpack.resize(bad_pad_qpack.len() + 641, 0x00);
+  let bad_pad_trailers = headers_frame_from_qpack(&bad_pad_qpack);
+
+  for scratch_len in [1025usize, 1024usize] {
+    for drop_only in [false, true] {
+      let mut scratch = std::vec![0u8; scratch_len];
+      let (mut h, bytes) = general_client_with_trailing(id, &bad_pad_trailers);
+      {
+        let mut frames = h
+          .client
+          .handle_stream(id, &bytes, &mut scratch)
+          .expect("iter");
+        if !drop_only {
+          assert!(matches!(frames.next(), Ok(Some(Frame::Data(_)))));
+          assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+        }
+      }
+      assert!(
+        h.client.is_failed(),
+        "scratch_len={scratch_len}, drop_only={drop_only}"
+      );
+      assert_eq!(
+        h.client.poll_event(),
+        Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+      );
+      assert!(h.client.poll_transmit().is_none());
+    }
+  }
+}

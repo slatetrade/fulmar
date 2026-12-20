@@ -705,17 +705,50 @@ fn materialize_cached(
   }
 }
 
+/// Safe upper bound on the decoded length of `encoded_len` RFC 7541 Huffman bytes
+/// without integer division.
+///
+/// The shortest RFC 7541 Appendix B code is 5 bits, so `encoded_len` bytes decode
+/// to at most `floor(8 * encoded_len / 5)` bytes (`1.6 * encoded_len`). For every
+/// `n >= 1`, `n + (n >> 1) + (n >> 3) + 1 >= floor(8 * n / 5)`, while `n == 0`
+/// decodes to 0 bytes. Pre-checking this against remaining `scratch` before
+/// speculative append ensures `huffman::decode` cannot hit `QpackError::Buffer`
+/// during caching, eliminating speculative tail overflows and redundant
+/// `validate_overflow` rescans.
+#[inline]
+const fn max_huffman_decoded_len(encoded_len: usize) -> usize {
+  if encoded_len == 0 {
+    return 0;
+  }
+  encoded_len
+    .saturating_add(encoded_len.wrapping_shr(1))
+    .saturating_add(encoded_len.wrapping_shr(3))
+    .saturating_add(1)
+}
+
+#[inline]
+const fn huffman_upper_bound(name_src: CachedSrc, value_src: CachedSrc) -> usize {
+  let name_bound = match name_src {
+    CachedSrc::Huff { len, .. } => max_huffman_decoded_len(len),
+    _ => 0,
+  };
+  let value_bound = match value_src {
+    CachedSrc::Huff { len, .. } => max_huffman_decoded_len(len),
+    _ => 0,
+  };
+  name_bound.saturating_add(value_bound)
+}
+
 /// Decodes and validates a complete QPACK field section in a single pass,
 /// recording each field line into `cache` and appending Huffman-decoded strings
 /// disjointly into `scratch`.
 ///
-/// If cumulative Huffman output outgrows `scratch`, the section exceeds
-/// [`SECTION_CACHE_CAP`] lines, or any span exceeds `32_767`, caching is
-/// disabled cleanly and remaining lines (including the overflowing line,
-/// retried against the full `scratch`) are validated in streaming mode so a
-/// caller whose `scratch` fits only the longest single field line succeeds
-/// identically. Wire QPACK errors always supersede local limits across the
-/// entire section.
+/// Used for mandatory eager validation of the first HEADERS section. Before
+/// decoding a Huffman line into `scratch[scratch_used..]`, checks
+/// [`huffman_upper_bound`] against the remaining tail so cumulative exhaustion
+/// transitions directly to streaming validation against the full `scratch` with
+/// zero speculative tail overflow or redundant `validate_overflow` rescan. Wire
+/// QPACK errors always supersede local limits across the entire section.
 pub(crate) fn decode_and_cache(
   input: &[u8],
   scratch: &mut [u8],
@@ -732,7 +765,8 @@ pub(crate) fn decode_and_cache(
     let (name_src, value_src) =
       parse_line_cached(input, &mut pos).map_err(DecodeSectionError::Protocol)?;
     if caching {
-      if line_count < SECTION_CACHE_CAP {
+      let remaining = scratch.len().saturating_sub(scratch_used);
+      if line_count < SECTION_CACHE_CAP && huffman_upper_bound(name_src, value_src) <= remaining {
         match materialize_cached(input, scratch, scratch_used, name_src, value_src) {
           Ok((cached_line, new_used)) => {
             if let Some(cached_line) = cached_line
@@ -747,8 +781,6 @@ pub(crate) fn decode_and_cache(
             continue;
           }
           Err(QpackError::Buffer(_)) if scratch_used > 0 => {
-            // Cumulative append space ran out, not necessarily single-line capacity:
-            // abandon caching and retry this exact line against the full `scratch`.
             caching = false;
           }
           Err(QpackError::Buffer(_) | QpackError::InvalidString) => {
@@ -786,6 +818,107 @@ pub(crate) fn decode_and_cache(
     CacheState::Uncacheable {
       acc_end: input.len(),
     }
+  };
+  Ok(())
+}
+
+/// Huffman-free pre-scan used by [`try_populate_cache`] only when the raw encoded
+/// body could plausibly outgrow `scratch` (`max_huffman_decoded_len(body) > scratch.len()`).
+/// Sums [`huffman_upper_bound`] across all lines without running the Huffman DFA,
+/// returning `Ok(false)` as soon as line count or cumulative Huffman upper bound
+/// cannot fit so uncacheable later sections incur zero Huffman transitions.
+fn section_fits_cache(
+  input: &[u8],
+  start_pos: usize,
+  scratch_len: usize,
+) -> Result<bool, QpackError> {
+  let mut pos = start_pos;
+  let mut lines: usize = 0;
+  let mut huff_total: usize = 0;
+  while pos < input.len() {
+    if lines >= SECTION_CACHE_CAP {
+      return Ok(false);
+    }
+    let (name_src, value_src) = parse_line_cached(input, &mut pos)?;
+    huff_total = huff_total.saturating_add(huffman_upper_bound(name_src, value_src));
+    if huff_total > scratch_len {
+      return Ok(false);
+    }
+    lines = lines.saturating_add(1);
+  }
+  Ok(true)
+}
+
+/// Opportunistically decodes and caches a non-first QPACK field section (e.g.
+/// post-interim response or trailers) in a single pass.
+///
+/// When the encoded body could outgrow `scratch`, runs a Huffman-free
+/// [`section_fits_cache`] pre-check so an uncacheable tight-scratch section bails
+/// out with zero Huffman DFA transitions and lets the caller's existing streaming
+/// validator handle it once. Bails out immediately on any span exceeding `32_767`
+/// or local `Buffer`/`InvalidString` limit, marking `cache` uncacheable. Wire
+/// QPACK errors encountered before bailout are returned immediately
+/// (`QPACK_DECOMPRESSION_FAILED`).
+pub(crate) fn try_populate_cache(
+  input: &[u8],
+  scratch: &mut [u8],
+  cache: &mut SectionCache,
+) -> Result<(), QpackError> {
+  cache.clear();
+  let mut pos = read_prefix(input)?;
+  let body_len = input.len().saturating_sub(pos);
+  if max_huffman_decoded_len(body_len) > scratch.len()
+    && !section_fits_cache(input, pos, scratch.len())?
+  {
+    cache.state = CacheState::Uncacheable {
+      acc_end: input.len(),
+    };
+    return Ok(());
+  }
+  let mut scratch_used: usize = 0;
+  let mut line_count: usize = 0;
+
+  while pos < input.len() {
+    if line_count >= SECTION_CACHE_CAP {
+      cache.state = CacheState::Uncacheable {
+        acc_end: input.len(),
+      };
+      return Ok(());
+    }
+    let (name_src, value_src) = parse_line_cached(input, &mut pos)?;
+    let remaining = scratch.len().saturating_sub(scratch_used);
+    if huffman_upper_bound(name_src, value_src) > remaining {
+      cache.state = CacheState::Uncacheable {
+        acc_end: input.len(),
+      };
+      return Ok(());
+    }
+    match materialize_cached(input, scratch, scratch_used, name_src, value_src) {
+      Ok((Some(cached_line), new_used)) => {
+        if let Some(slot) = cache.lines.get_mut(line_count) {
+          *slot = cached_line;
+          line_count = line_count.saturating_add(1);
+          scratch_used = new_used;
+        } else {
+          cache.state = CacheState::Uncacheable {
+            acc_end: input.len(),
+          };
+          return Ok(());
+        }
+      }
+      Ok((None, _)) | Err(QpackError::Buffer(_) | QpackError::InvalidString) => {
+        cache.state = CacheState::Uncacheable {
+          acc_end: input.len(),
+        };
+        return Ok(());
+      }
+      Err(wire) => return Err(wire),
+    }
+  }
+
+  cache.state = CacheState::Cached {
+    len: line_count,
+    acc_end: input.len(),
   };
   Ok(())
 }
