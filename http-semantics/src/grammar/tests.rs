@@ -3969,12 +3969,12 @@ fn simd_width_field_value_token_end_and_skip_ows() {
     }
   }
 
-  // `token_end` over every RFC 9110 `tchar` repeated past the 512-byte `memspan`
-  // threshold, plus cuts across 16/32/64/512-byte boundaries and non-zero offsets.
+  // `token_end` over every RFC 9110 `tchar` repeated past 512 bytes, plus cuts
+  // across 16/32/64/512-byte boundaries and non-zero offsets.
   let all_tchars = b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
   assert_eq!(all_tchars.len(), 77);
   let mut long_token = [0u8; 616];
-  for chunk in long_token.chunks_exact_mut(77) {
+  for chunk in long_token.as_chunks_mut::<77>().0 {
     chunk.copy_from_slice(all_tchars);
   }
   assert_eq!(token_end(&long_token, 0), Some(616));

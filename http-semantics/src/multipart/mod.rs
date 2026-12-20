@@ -505,15 +505,7 @@ impl<'e> PartHead<'e> {
 
   /// The head's lines, in order, each without its CRLF.
   pub fn fields(&self) -> Fields<'e> {
-    Fields {
-      rest: self.bytes,
-      #[cfg(feature = "memspan")]
-      tier: if self.bytes.len() >= MEMSPAN_FIND_MIN {
-        memspan::Tier::current()
-      } else {
-        memspan::Tier::scalar()
-      },
-    }
+    Fields { rest: self.bytes }
   }
 
   /// The value of the first line whose field name is `name`, compared ASCII
@@ -544,9 +536,6 @@ impl<'e> PartHead<'e> {
 pub struct Fields<'e> {
   /// The lines not yet handed out.
   rest: &'e [u8],
-  /// Hoisted SIMD dispatch tier for CRLF scanning across field lines.
-  #[cfg(feature = "memspan")]
-  tier: memspan::Tier,
 }
 
 impl core::fmt::Debug for Fields<'_> {
@@ -567,9 +556,13 @@ impl<'e> Iterator for Fields<'e> {
       return None;
     }
     #[cfg(feature = "memspan")]
-    let found = find_crlf_with(self.tier, rest);
+    let found = if rest.len() >= MEMSPAN_PART_HEAD_MIN {
+      find_crlf_memspan(rest)
+    } else {
+      find_crlf_swar(rest)
+    };
     #[cfg(not(feature = "memspan"))]
-    let found = find_crlf(rest);
+    let found = find_crlf_swar(rest);
     let Some(at) = found else {
       // Every line of a framed head ends on its CRLF, so this is the remainder
       // of a head that has none. Handed out whole, to keep this total.
@@ -1121,7 +1114,7 @@ impl Events<'_> {
       #[cfg(feature = "memspan")]
       let found = find_byte_with(self.tier, b'\r', rest);
       #[cfg(not(feature = "memspan"))]
-      let found = find_byte(b'\r', rest);
+      let found = find_byte_swar(b'\r', rest);
       let Some(at) = found else {
         self.pos = self.input.len();
         return false;
@@ -1376,7 +1369,11 @@ impl Core {
       mark: 0,
       consumed: 0,
       #[cfg(feature = "memspan")]
-      tier: memspan::Tier::current(),
+      tier: if input.len() >= MEMSPAN_FIND_MIN {
+        memspan::Tier::current()
+      } else {
+        memspan::Tier::scalar()
+      },
     }
   }
 
@@ -1756,12 +1753,27 @@ const MEMSPAN_FIND_PREFIX: usize = 64;
 #[cfg(feature = "memspan")]
 const MEMSPAN_FIND_MIN: usize = 128;
 
+/// Minimum remaining part-head length before `Fields::next` enters the
+/// outlined `memspan` CRLF scanner instead of inline 64-bit SWAR.
+#[cfg(feature = "memspan")]
+const MEMSPAN_PART_HEAD_MIN: usize = 256;
+
 /// Outlined `memspan` search for long haystacks so [`find_byte_with`] keeps
 /// its inline SWAR prefix free of SIMD register spills.
 #[cfg(feature = "memspan")]
+#[cold]
 #[inline(never)]
 fn find_byte_memspan(tier: memspan::Tier, needle: u8, haystack: &[u8]) -> Option<usize> {
   memspan::skip_until_with(tier, haystack, needle)
+}
+
+/// Outlined `memspan` CRLF search for long part heads so `Fields::next`
+/// stays compact and free of SIMD dispatch on typical form part headers.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn find_crlf_memspan(haystack: &[u8]) -> Option<usize> {
+  find_crlf_with(memspan::Tier::current(), haystack)
 }
 
 /// Returns the byte offset of the first occurrence of `needle` in `haystack`,
@@ -1846,22 +1858,13 @@ fn find_byte_swar(needle: u8, haystack: &[u8]) -> Option<usize> {
   None
 }
 
-/// Returns the byte offset of the first occurrence of `needle` in `haystack`,
-/// scanning 8 bytes at a time via 64-bit SWAR with a scalar tail.
-#[cfg(not(feature = "memspan"))]
-#[inline]
-fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
-  find_byte_swar(needle, haystack)
-}
-
 /// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
-/// the CR search with [`find_byte`].
-#[cfg(not(feature = "memspan"))]
+/// the CR search with [`find_byte_swar`].
 #[inline]
-fn find_crlf(haystack: &[u8]) -> Option<usize> {
+fn find_crlf_swar(haystack: &[u8]) -> Option<usize> {
   let mut pos = 0usize;
   while let Some(rest) = haystack.get(pos..) {
-    let at = find_byte(b'\r', rest)?;
+    let at = find_byte_swar(b'\r', rest)?;
     let cr = pos.saturating_add(at);
     let after = cr.saturating_add(1);
     match haystack.get(after) {
@@ -1872,6 +1875,20 @@ fn find_crlf(haystack: &[u8]) -> Option<usize> {
     }
   }
   None
+}
+
+/// Test entry point delegating to [`find_byte_swar`].
+#[cfg(all(test, not(feature = "memspan")))]
+#[inline]
+fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+  find_byte_swar(needle, haystack)
+}
+
+/// Test entry point delegating to [`find_crlf_swar`].
+#[cfg(all(test, not(feature = "memspan")))]
+#[inline]
+fn find_crlf(haystack: &[u8]) -> Option<usize> {
+  find_crlf_swar(haystack)
 }
 
 #[cfg(test)]

@@ -3848,6 +3848,40 @@ fn simd_width_find_byte_find_crlf_and_framing() {
   );
   assert_eq!(fields.next(), None);
 
+  // Part head past the 256-byte `Fields::next` memspan threshold, including a
+  // bare CR before the real CRLF on a long field line.
+  let long_head_bytes = b"Content-Disposition: form-data; name=\"payload\"; \
+    filename=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.bin\"\r\n\
+    X-Long-Header: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+    \r0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\
+    Content-Type: application/octet-stream\r\n";
+  assert!(long_head_bytes.len() >= 256);
+  let mut long_fields = PartHead {
+    bytes: long_head_bytes,
+  }
+  .fields();
+  assert_eq!(
+    long_fields.next(),
+    Some(
+      b"Content-Disposition: form-data; name=\"payload\"; \
+      filename=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.bin\""
+        .as_slice()
+    )
+  );
+  assert_eq!(
+    long_fields.next(),
+    Some(
+      b"X-Long-Header: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+      \r0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        .as_slice()
+    )
+  );
+  assert_eq!(
+    long_fields.next(),
+    Some(b"Content-Type: application/octet-stream".as_slice())
+  );
+  assert_eq!(long_fields.next(), None);
+
   let mut scratch = [0u8; 256];
   let mut held = Buf::<4096>::new();
   let mut fold = Fold::new();
