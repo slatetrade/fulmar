@@ -314,6 +314,8 @@ fn tunnel_parse_connect_request(input: &[u8]) -> Result<usize, H1Error> {
 fn strict_connect_request_matches_tunnel_port_and_no_content_rules() {
   let valid_connects: &[&[u8]] = &[
     b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+    b"CONNECT example.com:443 HTTP/1.0\r\nHost: example.com:443\r\n\r\n",
+    b"CONNECT example.com:443 HTTP/1.0\r\n\r\n",
     b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",
     b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 0\r\n\r\n",
     b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
@@ -336,9 +338,14 @@ fn strict_connect_request_matches_tunnel_port_and_no_content_rules() {
     b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nContent-Length: 1\r\n\r\n",
     b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
     b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nTransfer-Encoding: chunked\r\n\r\n",
-    // Validation errors take precedence over CONNECT-specific rules.
+    b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nConnection: close\r\n\r\n",
+    b"CONNECT example.org:443 HTTP/1.0\r\nHost: example.org:443\r\nConnection: close\r\n\r\n",
+    b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nConnection: @\r\n\r\n",
+    // Validation errors and content-before-port-before-close precedence.
     b"CONNECT example.org HTTP/1.1\r\n\r\n",
     b"CONNECT example.org HTTP/1.1\r\nHost: example.org\r\nContent-Length: 1\r\n\r\n",
+    b"CONNECT example.org HTTP/1.1\r\nHost: example.org\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+    b"CONNECT example.org HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n",
     b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nContent-Length: bogus\r\n\r\n",
   ];
   for &sample in invalid_connects {

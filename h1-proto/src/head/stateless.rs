@@ -208,8 +208,8 @@ pub enum HeadValidation {
   /// Enforces `tchar` method and field names, `field-value` and
   /// `reason-phrase` CTL/DEL rejection, strict CRLF-only line termination,
   /// single-SP start lines, full RFC 9112 §3.2 `Target` grammar, target-method
-  /// pairing, RFC 9110 §9.3.6 `CONNECT` port and no-content rules, RFC 9112
-  /// §3.2 `Host` cardinality and authority syntax, HTTP/1.0 `Transfer-Encoding`
+  /// pairing, RFC 9110 §9.3.6 `CONNECT` port, no-content, and close-option
+  /// rules, RFC 9112 §3.2 `Host` cardinality and authority syntax, HTTP/1.0
   /// prohibition, `Content-Length` / `Transfer-Encoding` conflict rejection
   /// with RFC 9112 §6.3 [`ResponseContext`] precedence, multi-`Content-Length`
   /// agreement, `Transfer-Encoding` coding list checks, and RFC 9110 §7.8
@@ -766,9 +766,9 @@ impl core::fmt::Debug for ParsedResponseHead<'_, '_> {
 ///
 /// Under [`HeadValidation::Strict`] (the default), every syntax and
 /// anti-smuggling rule enforced by [`Connection`](crate::Connection) on a
-/// request head applies, including RFC 9110 §9.3.6 `CONNECT` port and
-/// no-content requirements (excluding mode-specific `General` refusal of valid
-/// `CONNECT` requests, because this entry point is stateless and
+/// request head applies, including RFC 9110 §9.3.6 `CONNECT` port, no-content,
+/// and close-option requirements (excluding mode-specific `General` refusal of
+/// valid `CONNECT` requests, because this entry point is stateless and
 /// mode-agnostic). Under [`HeadValidation::Relaxed`], key-field folding and
 /// per-byte field-name, field-value, and target-grammar checks are skipped for
 /// trusted internal hops; see [`HeadValidation::Relaxed`] for exact guarantees.
@@ -1045,7 +1045,7 @@ fn parse_request_head_strict<'a, 's, const N: usize>(
     || matching_span_values(scanned.block, populated, "content-length"),
   )?;
   if request_line.method == CONNECT {
-    check_connect_request_head(&request_line, framing)?;
+    check_connect_request_head(&request_line, framing, &scanned.key)?;
   }
 
   slots.len = scanned.field_count;

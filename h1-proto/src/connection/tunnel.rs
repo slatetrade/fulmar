@@ -95,7 +95,8 @@ use crate::{
     parse_request_line, parse_status_line, scan::KeyFields, scan_head, skip_leading_empty_lines,
   },
   validate::{
-    BodyFraming, check_response_head, ends_persistence, has_close_option, validate_request,
+    BodyFraming, check_response_head, ends_persistence, has_close_option, has_close_option_key,
+    validate_request,
   },
 };
 
@@ -2541,25 +2542,7 @@ fn classify(
   }
 
   if request.method == CONNECT {
-    check_connect_request_head(&request, framing)?;
-    // The one-takeover-no-close invariant, receive corner — see
-    // [`TunnelPhase::Switched`]. §9.6's other MUST binds a server that RECEIVES
-    // the option to close after the final response to the request carrying it,
-    // and §9.3.6 makes the 2xx that answers a CONNECT the start of a tunnel
-    // rather than the end of anything. A server cannot do both.
-    //
-    // THE STATED OPTION, not `ends_persistence`, and the request side is where
-    // that distinction bites. §9.3 makes an HTTP/1.0 message non-persistent
-    // without `keep-alive`, but a 1.0 peer that sent a CONNECT has SAID nothing
-    // about closing — and §9.3.6 puts no version on CONNECT, which this crate
-    // already relies on. Reading the version default here would refuse every
-    // 1.0 CONNECT, which is a rule no RFC states. The RESPONSE side does ask
-    // `ends_persistence`, and rightly: there the question is whether the
-    // connection continues at all, and a non-persistent message ends it however
-    // it was spelled.
-    if has_close_option(&view) {
-      return Err(H1Error::Framing(HANDSHAKE_STATES_CLOSE));
-    }
+    check_connect_request_head(&request, framing, view.key_fields())?;
     return Ok((
       view,
       request,
@@ -2625,13 +2608,15 @@ fn target_at(method: &str) -> usize {
   method.len().saturating_add(1)
 }
 
-/// Enforces RFC 9110 §9.3.6 and RFC 9112 §3.2.3 on a `CONNECT` request head
-/// once request validation has succeeded: no message content beyond an
-/// explicit `Content-Length: 0`, and a non-empty valid TCP destination port
-/// (`1..=65535`).
+/// Enforces RFC 9110 §9.3.6, RFC 9112 §3.2.3, and RFC 9112 §9.6 on a `CONNECT`
+/// request head once request validation has succeeded: no message content
+/// beyond an explicit `Content-Length: 0`, a non-empty valid TCP destination
+/// port (`1..=65535`), and no explicit `Connection: close` or malformed
+/// `Connection` option (preserving HTTP/1.0 `CONNECT` without `close`).
 pub(crate) fn check_connect_request_head(
   request: &RequestLine<'_>,
   framing: BodyFraming,
+  key: &KeyFields,
 ) -> Result<(), H1Error> {
   if !matches!(framing, BodyFraming::None | BodyFraming::ContentLength(0)) {
     return Err(H1Error::Framing(HANDSHAKE_HAS_NO_CONTENT));
@@ -2647,6 +2632,13 @@ pub(crate) fn check_connect_request_head(
       target_at(request.method),
       CONNECT_TARGET_NEEDS_A_PORT,
     ));
+  }
+  // The one-takeover-no-close invariant, receive corner — see
+  // [`TunnelPhase::Switched`]. Checks only the stated `close` option (or a
+  // malformed `Connection` field) rather than HTTP/1.0's non-persistence
+  // default so HTTP/1.0 CONNECT requests without explicit `close` remain valid.
+  if has_close_option_key(key) {
+    return Err(H1Error::Framing(HANDSHAKE_STATES_CLOSE));
   }
   Ok(())
 }

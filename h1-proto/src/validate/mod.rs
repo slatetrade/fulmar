@@ -191,13 +191,13 @@ where
   ClIter: Iterator<Item = &'a [u8]>,
 {
   check_target_method(rl)?;
-  check_host_with(
+  check_host(
     rl.version,
     start_line_len,
     key,
     key.host.and_then(&key_value),
   )?;
-  let framing = request_framing_with(rl.version, key, &key_value, repeated_te, repeated_cl)?;
+  let framing = request_framing(rl.version, key, &key_value, repeated_te, repeated_cl)?;
 
   let mut directives = connection_directives_key(rl.version, key);
   // DERIVED here, from a value the scan has finished accumulating — the
@@ -407,7 +407,7 @@ where
   if bodiless_response(sl.code, req_method_head, req_connect) {
     return Ok(None);
   }
-  // Item 3, whose request twin is in `request_framing_with`: one rule, one
+  // Item 3, whose request twin is in `request_framing`: one rule, one
   // constant, and neither direction resolves the pair by ignoring a field.
   if has_te && has_cl {
     return Err(H1Error::Framing(TE_WITH_CONTENT_LENGTH));
@@ -416,7 +416,7 @@ where
   // length this recipient cannot read is one the next recipient may read
   // differently (§11.1).
   if has_cl {
-    return Ok(Some(content_length_with(key, &key_value, repeated_cl)?));
+    return Ok(Some(content_length(key, &key_value, repeated_cl)?));
   }
   Ok(None)
 }
@@ -579,7 +579,7 @@ pub(crate) fn host_value_is_valid(value: &[u8]) -> bool {
 /// no authority component MUST send `Host` with an empty field value, and the
 /// authority grammar is non-empty-strict, so testing it first would reject a
 /// conformant request. Only a NON-empty value is put to the grammar.
-fn check_host_with(
+fn check_host(
   version: Version,
   start_line_len: usize,
   key: &KeyFields,
@@ -615,7 +615,7 @@ fn check_host_with(
 
 /// The RFC 9112 §6.3 framing decision for a request: items 3-4 (`chunked`),
 /// items 5-6 (`Content-Length`), then item 7 (no body).
-fn request_framing_with<'a, TeIter, ClIter>(
+fn request_framing<'a, TeIter, ClIter>(
   version: Version,
   key: &KeyFields,
   key_value: &impl Fn(FieldSpan) -> Option<&'a [u8]>,
@@ -647,7 +647,7 @@ where
     };
   }
   if has_cl {
-    return Ok(BodyFraming::ContentLength(content_length_with(
+    return Ok(BodyFraming::ContentLength(content_length(
       key,
       key_value,
       repeated_cl,
@@ -1215,7 +1215,7 @@ fn classify_codings<'a>(values: impl Iterator<Item = &'a [u8]>) -> Codings {
 
 /// The `Content-Length` a message is framed by, reading the repeated field
 /// lines only when the peer actually sent more than one.
-fn content_length_with<'a, ClIter>(
+fn content_length<'a, ClIter>(
   key: &KeyFields,
   key_value: &impl Fn(FieldSpan) -> Option<&'a [u8]>,
   repeated_cl: impl FnOnce() -> ClIter,
