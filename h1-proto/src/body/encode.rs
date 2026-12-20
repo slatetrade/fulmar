@@ -21,7 +21,7 @@ use crate::{
   grammar::eq_ignore_ascii,
   head::encode::{
     CRLF, Emit, FieldDigest, Headers, PreparedSlice, Sink, emit_fields,
-    encode_prefixed_section_slice, field_line_wire_len, two_pass, validate_outbound_field,
+    encode_prefixed_section_slice, field_line_wire_len, two_pass, validate_outbound_field_scan,
   },
 };
 
@@ -201,32 +201,45 @@ pub(crate) fn encode_last_chunk_and_trailers<H: Headers + ?Sized>(
   out: &mut [u8],
 ) -> Result<usize, Error> {
   if let Some(slice) = trailers.__as_slice() {
-    let tier = crate::head::swar::Tier::current();
-    let mut forbidden = false;
-    let mut fault = None;
-    let mut fields_len = 0usize;
-    slice.for_each_pair(|name, value| {
-      let name_bytes = name.as_bytes();
-      forbidden |= is_forbidden_trailer(name_bytes);
-      if fault.is_none()
-        && let Err(detail) = validate_outbound_field(tier, name_bytes, value)
-      {
-        fault = Some(detail);
+    struct PrepareTrailers<'a> {
+      slice: crate::head::HeaderSlice<'a>,
+    }
+
+    impl<'a> crate::head::swar::WithScan for PrepareTrailers<'a> {
+      type Output = (bool, PreparedSlice<'a>);
+
+      #[inline(always)]
+      fn call<S: crate::head::swar::Scan>(self, scan: S) -> (bool, PreparedSlice<'a>) {
+        let mut forbidden = false;
+        let mut fault = None;
+        let mut fields_len = 0usize;
+        self.slice.for_each_pair(|name, value| {
+          let name_bytes = name.as_bytes();
+          forbidden |= is_forbidden_trailer(name_bytes);
+          if fault.is_none()
+            && let Err(detail) = validate_outbound_field_scan(scan, name_bytes, value)
+          {
+            fault = Some(detail);
+          }
+          fields_len =
+            fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
+        });
+        (
+          forbidden,
+          PreparedSlice {
+            slice: self.slice,
+            fault,
+            fields_len,
+          },
+        )
       }
-      fields_len = fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
-    });
+    }
+
+    let (forbidden, prepared) = crate::head::swar::dispatch(PrepareTrailers { slice });
     if forbidden {
       return Err(Error::InvalidState(FORBIDDEN_TRAILER));
     }
-    return encode_prefixed_section_slice(
-      LAST_CHUNK,
-      PreparedSlice {
-        slice,
-        fault,
-        fields_len,
-      },
-      out,
-    );
+    return encode_prefixed_section_slice(LAST_CHUNK, prepared, out);
   }
 
   // One walk of the supplier ahead of the two `two_pass` makes, and the walk

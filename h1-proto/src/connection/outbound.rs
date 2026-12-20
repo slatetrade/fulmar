@@ -86,8 +86,9 @@ use crate::{
   head::{
     Headers, Target, Version,
     encode::{
-      FieldDigest, PreparedSlice, encode_request_head, encode_request_head_slice,
-      encode_status_head, encode_status_head_slice, field_line_wire_len, validate_outbound_field,
+      FieldDigest, HeaderSlice, PreparedSlice, encode_request_head, encode_request_head_slice,
+      encode_status_head, encode_status_head_slice, field_line_wire_len,
+      validate_outbound_field_scan,
     },
   },
   validate::{CodingList, Codings, host_value_is_valid, parse_content_length, target_method_fault},
@@ -2028,24 +2029,42 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
 pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, Error> {
   let mut declared = Declared::new();
   let slice = if let Some(slice) = headers.__as_slice() {
-    let mut fault = None;
-    let mut fields_len = 0usize;
-    let tier = crate::head::swar::Tier::current();
-    slice.for_each_pair(|name, value| {
-      let name_bytes = name.as_bytes();
-      if fault.is_none()
-        && let Err(detail) = validate_outbound_field(tier, name_bytes, value)
-      {
-        fault = Some(detail);
+    struct PrepareSlice<'a, 'd> {
+      slice: HeaderSlice<'a>,
+      declared: &'d mut Declared,
+    }
+
+    impl<'a> crate::head::swar::WithScan for PrepareSlice<'a, '_> {
+      type Output = PreparedSlice<'a>;
+
+      #[inline(always)]
+      fn call<S: crate::head::swar::Scan>(self, scan: S) -> PreparedSlice<'a> {
+        let mut fault = None;
+        let mut fields_len = 0usize;
+        let declared = self.declared;
+        self.slice.for_each_pair(|name, value| {
+          let name_bytes = name.as_bytes();
+          if fault.is_none()
+            && let Err(detail) = validate_outbound_field_scan(scan, name_bytes, value)
+          {
+            fault = Some(detail);
+          }
+          fields_len =
+            fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
+          reduce_field(declared, name_bytes, value);
+        });
+        PreparedSlice {
+          slice: self.slice,
+          fault,
+          fields_len,
+        }
       }
-      fields_len = fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
-      reduce_field(&mut declared, name_bytes, value);
-    });
-    Some(PreparedSlice {
+    }
+
+    Some(crate::head::swar::dispatch(PrepareSlice {
       slice,
-      fault,
-      fields_len,
-    })
+      declared: &mut declared,
+    }))
   } else {
     headers.for_each(&mut |name, value| {
       let name = name.as_bytes();

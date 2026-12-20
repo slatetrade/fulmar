@@ -19,13 +19,7 @@ const HI: u64 = 0x8080_8080_8080_8080;
 const LOW_7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
 /// Splat of SP (`0x20`) across all eight byte lanes of a `u64`.
-#[cfg(not(feature = "memspan"))]
 const SP_SPLAT: u64 = 0x2020_2020_2020_2020;
-
-/// Splat of `0x60` across all eight byte lanes of a `u64`; adding `0x60` to
-/// `(byte & 0x7F)` sets bit 7 iff `(byte & 0x7F) >= 0x20` without carry.
-#[cfg(feature = "memspan")]
-const ADD_60: u64 = 0x6060_6060_6060_6060;
 
 /// Splat of CR (`0x0D`) across all eight byte lanes of a `u64`.
 const CR_SPLAT: u64 = 0x0D0D_0D0D_0D0D_0D0D;
@@ -98,6 +92,214 @@ impl Tier {
   }
 }
 
+/// Entered SIMD scanner interface for multi-line head loops.
+///
+/// Under `feature = "memspan"`, [`dispatch`] enters the active SIMD tier once
+/// and passes a zero-sized proof token whose methods inline straight into the
+/// caller's loop with zero per-line tier branching or cross-feature calls.
+/// Without `feature = "memspan"`, [`dispatch`] passes a zero-sized SWAR token.
+pub(crate) trait Scan: Copy {
+  /// Finds the first occurrence of `needle` in `bytes`.
+  fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize>;
+
+  /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`.
+  fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize>;
+
+  /// Validates every byte in `bytes` as RFC 9110 §5.5 field-value content.
+  fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize>;
+
+  /// Returns the offset of the first non-`tchar` byte in `bytes`.
+  fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize>;
+
+  /// Offset just past the `token` starting at `at`, or `None` when none starts
+  /// there.
+  fn token_end_fast(self, bytes: &[u8], at: usize) -> Option<usize>;
+
+  /// Skips RFC 9110 §5.6.3 `OWS` (SP and HTAB) starting at `at`.
+  fn skip_ows(self, bytes: &[u8], at: usize) -> usize;
+}
+
+/// A computation run inside one dispatched [`Scan`] region via [`dispatch`].
+pub(crate) trait WithScan {
+  /// Value produced by [`call`](Self::call).
+  type Output;
+
+  /// Runs this computation using `scan`.
+  fn call<S: Scan>(self, scan: S) -> Self::Output;
+}
+
+/// Pure-safe 64-bit SWAR scanner used when `feature = "memspan"` is off.
+#[cfg(not(feature = "memspan"))]
+#[derive(Copy, Clone)]
+struct SwarScan;
+
+#[cfg(not(feature = "memspan"))]
+impl Scan for SwarScan {
+  #[inline(always)]
+  fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
+    find_byte_swar(bytes, needle)
+  }
+
+  #[inline(always)]
+  fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize> {
+    find_cr_or_lf_swar(bytes)
+  }
+
+  #[inline(always)]
+  fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
+    validate_field_value_swar(bytes)
+  }
+
+  #[inline(always)]
+  fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize> {
+    first_non_token_byte(bytes)
+  }
+
+  #[inline(always)]
+  fn token_end_fast(self, bytes: &[u8], at: usize) -> Option<usize> {
+    let rest = bytes.get(at..)?;
+    let run = first_non_token_byte(rest).unwrap_or(rest.len());
+    if run == 0 {
+      None
+    } else {
+      Some(at.saturating_add(run))
+    }
+  }
+
+  #[inline(always)]
+  fn skip_ows(self, bytes: &[u8], at: usize) -> usize {
+    let Some(rest) = bytes.get(at..) else {
+      return at;
+    };
+    let skipped = rest
+      .iter()
+      .position(|&b| b != b' ' && b != b'\t')
+      .unwrap_or(rest.len());
+    at.saturating_add(skipped)
+  }
+}
+
+/// Adapter exposing a dispatched `memspan` scanner through [`Scan`].
+#[cfg(feature = "memspan")]
+#[derive(Copy, Clone)]
+struct MemspanScan<S>(S);
+
+#[cfg(feature = "memspan")]
+impl<S: memspan::Scanner> Scan for MemspanScan<S> {
+  #[inline(always)]
+  fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return find_byte_swar(bytes, needle);
+    }
+    self.0.skip_until(bytes, needle)
+  }
+
+  #[inline(always)]
+  fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return find_cr_or_lf_swar(bytes);
+    }
+    self.0.skip_until(bytes, *b"\r\n")
+  }
+
+  #[inline(always)]
+  fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return validate_field_value_swar(bytes);
+    }
+    let valid = self.0.skip_field_content(bytes);
+    if valid == bytes.len() {
+      Ok(())
+    } else {
+      Err(valid)
+    }
+  }
+
+  #[inline(always)]
+  fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return first_non_token_byte_unrolled(bytes);
+    }
+    let run = self.0.skip_tchar(bytes);
+    (run < bytes.len()).then_some(run)
+  }
+
+  #[inline(always)]
+  fn token_end_fast(self, bytes: &[u8], at: usize) -> Option<usize> {
+    let rest = bytes.get(at..)?;
+    let run = if rest.len() < MEMSPAN_SCAN_MIN {
+      first_non_token_byte(rest).unwrap_or(rest.len())
+    } else {
+      self.0.skip_tchar(rest)
+    };
+    if run == 0 {
+      None
+    } else {
+      Some(at.saturating_add(run))
+    }
+  }
+
+  #[inline(always)]
+  fn skip_ows(self, bytes: &[u8], at: usize) -> usize {
+    let Some(rest) = bytes.get(at..) else {
+      return at;
+    };
+    let skipped = match rest {
+      [] => 0,
+      [b, ..] if *b != b' ' && *b != b'\t' => 0,
+      [_] => 1,
+      [_, b, ..] if *b != b' ' && *b != b'\t' => 1,
+      _ if rest.len() < MEMSPAN_SCAN_MIN => rest
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(rest.len()),
+      _ => self.0.skip_while(rest, *b" \t"),
+    };
+    at.saturating_add(skipped)
+  }
+}
+
+/// Bridges a [`WithScan`] computation onto `memspan` tier dispatch.
+#[cfg(feature = "memspan")]
+struct Bridge<F>(F);
+
+#[cfg(feature = "memspan")]
+impl<F: WithScan> memspan::WithTier for Bridge<F> {
+  type Output = F::Output;
+
+  #[inline(always)]
+  fn call<S: memspan::Scanner>(self, scan: S) -> Self::Output {
+    self.0.call(MemspanScan(scan))
+  }
+}
+
+/// Enters the active SIMD region once and runs `f` with a zero-sized [`Scan`].
+#[inline(always)]
+pub(crate) fn dispatch<F: WithScan>(f: F) -> F::Output {
+  #[cfg(feature = "memspan")]
+  {
+    memspan::Tier::current().dispatch(Bridge(f))
+  }
+  #[cfg(not(feature = "memspan"))]
+  {
+    f.call(SwarScan)
+  }
+}
+
+/// Enters `tier`'s SIMD region once and runs `f` with a zero-sized [`Scan`].
+#[inline(always)]
+pub(crate) fn dispatch_with<F: WithScan>(tier: Tier, f: F) -> F::Output {
+  #[cfg(feature = "memspan")]
+  {
+    tier.inner.dispatch(Bridge(f))
+  }
+  #[cfg(not(feature = "memspan"))]
+  {
+    let _ = tier;
+    f.call(SwarScan)
+  }
+}
+
 /// Finds the first occurrence of `needle` in `bytes` using 64-bit SWAR.
 #[inline]
 pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
@@ -120,43 +322,35 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
   None
 }
 
-/// Minimum slice length before byte and CR/LF scans enter inline baseline SIMD
-/// instead of 64-bit SWAR.
+/// Minimum slice length before byte, CR/LF, token, and field-value scans enter
+/// `memspan` SIMD instead of 64-bit SWAR / unrolled LUT.
 #[cfg(feature = "memspan")]
 const MEMSPAN_SCAN_MIN: usize = 16;
 
-/// Prefix bytes scanned inline at the compile-time baseline tier before handing
-/// a longer miss to the wider runtime-dispatched tier (AVX2 / AVX-512).
-/// Covers standard browser and API header lines with zero cross-tier calls.
+/// Prefix bytes scanned inline at the compile-time baseline tier in standalone
+/// [`find_byte`] before handing a longer miss to the wider runtime tier.
 #[cfg(feature = "memspan")]
-const MEMSPAN_INLINE_WINDOW: usize = 160;
+const MEMSPAN_BASELINE_WINDOW: usize = 256;
 
-/// Minimum slice length to split out [`MEMSPAN_INLINE_WINDOW`] and hand the
-/// tail (`>= 32` bytes) to a wider runtime tier.
+/// Inline compile-time baseline single-byte search for standalone [`find_byte`].
 #[cfg(feature = "memspan")]
-const MEMSPAN_WIDE_MIN: usize = 192;
+struct FindByteBaseline<'a> {
+  bytes: &'a [u8],
+  needle: u8,
+}
 
-/// Minimum field-value length before [`validate_field_value_with`] enters the
-/// outlined `memspan` field-content kernel instead of inline 16-byte SWAR.
 #[cfg(feature = "memspan")]
-const MEMSPAN_FIELD_VALUE_MIN: usize = 96;
+impl memspan::WithTier for FindByteBaseline<'_> {
+  type Output = Option<usize>;
 
-/// Minimum field-name length before [`first_non_token_byte_with`] enters the
-/// outlined `memspan` token kernel instead of the inline 4-byte LUT loop.
-#[cfg(feature = "memspan")]
-const MEMSPAN_TCHAR_MIN: usize = 32;
-
-/// Outlined cross-tier single-byte search entered only when the inline baseline
-/// prefix misses in a longer slice (`>= MEMSPAN_WIDE_MIN`).
-#[cfg(feature = "memspan")]
-#[cold]
-#[inline(never)]
-fn find_byte_wide(tier: memspan::Tier, bytes: &[u8], needle: u8) -> Option<usize> {
-  memspan::skip_until_with(tier, bytes, needle)
+  #[inline(always)]
+  fn call<S: memspan::Scanner>(self, scan: S) -> Option<usize> {
+    scan.skip_until(self.bytes, self.needle)
+  }
 }
 
 /// Outlined single-byte tail search resolving the runtime dispatch tier lazily
-/// when no hoisted [`Tier`] was passed in.
+/// when a standalone [`find_byte`] scan misses in its baseline prefix.
 #[cfg(feature = "memspan")]
 #[cold]
 #[inline(never)]
@@ -167,9 +361,9 @@ fn find_byte_wide_current(bytes: &[u8], needle: u8) -> Option<usize> {
 /// Finds the first occurrence of `needle` in `bytes`.
 ///
 /// Under `feature = "memspan"`, slices of at least [`MEMSPAN_SCAN_MIN`] bytes
-/// scan inline at the compile-time baseline tier up to [`MEMSPAN_INLINE_WINDOW`]
-/// bytes and resolve the runtime dispatch tier lazily only if a longer slice
-/// misses in its prefix.
+/// scan inline at the compile-time baseline tier up to
+/// [`MEMSPAN_BASELINE_WINDOW`] bytes and resolve the runtime dispatch tier
+/// lazily only if a longer slice misses in its prefix.
 #[inline]
 pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
   #[cfg(feature = "memspan")]
@@ -178,55 +372,25 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
       return find_byte_swar(bytes, needle);
     }
     let baseline = memspan::Tier::baseline();
-    let (search, tail): (&[u8], &[u8]) = if bytes.len() >= MEMSPAN_WIDE_MIN {
-      bytes
-        .split_at_checked(MEMSPAN_INLINE_WINDOW)
-        .unwrap_or((bytes, &[]))
-    } else {
-      (bytes, &[])
-    };
-    if let Some(pos) = memspan::skip_until_with(baseline, search, needle) {
-      return Some(pos);
+    if bytes.len() > MEMSPAN_BASELINE_WINDOW {
+      let (head, tail) = bytes
+        .split_at_checked(MEMSPAN_BASELINE_WINDOW)
+        .unwrap_or((bytes, &[]));
+      if let Some(pos) = baseline.dispatch(FindByteBaseline {
+        bytes: head,
+        needle,
+      }) {
+        return Some(pos);
+      }
+      if !tail.is_empty() {
+        return find_byte_wide_current(tail, needle).map(|pos| head.len().wrapping_add(pos));
+      }
+      return None;
     }
-    if !tail.is_empty() {
-      return find_byte_wide_current(tail, needle).map(|pos| search.len().wrapping_add(pos));
-    }
-    None
+    baseline.dispatch(FindByteBaseline { bytes, needle })
   }
   #[cfg(not(feature = "memspan"))]
   {
-    find_byte_swar(bytes, needle)
-  }
-}
-
-/// Finds the first occurrence of `needle` in `bytes`, using a hoisted [`Tier`].
-#[inline]
-pub(crate) fn find_byte_with(tier: Tier, bytes: &[u8], needle: u8) -> Option<usize> {
-  #[cfg(feature = "memspan")]
-  {
-    if bytes.len() < MEMSPAN_SCAN_MIN {
-      return find_byte_swar(bytes, needle);
-    }
-    let baseline = memspan::Tier::baseline();
-    let (search, tail): (&[u8], &[u8]) =
-      if tier.inner != baseline && bytes.len() >= MEMSPAN_WIDE_MIN {
-        bytes
-          .split_at_checked(MEMSPAN_INLINE_WINDOW)
-          .unwrap_or((bytes, &[]))
-      } else {
-        (bytes, &[])
-      };
-    if let Some(pos) = memspan::skip_until_with(baseline, search, needle) {
-      return Some(pos);
-    }
-    if !tail.is_empty() {
-      return find_byte_wide(tier.inner, tail, needle).map(|pos| search.len().wrapping_add(pos));
-    }
-    None
-  }
-  #[cfg(not(feature = "memspan"))]
-  {
-    let _ = tier;
     find_byte_swar(bytes, needle)
   }
 }
@@ -253,15 +417,6 @@ fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
   None
 }
 
-/// Outlined cross-tier CR/LF search entered only when the inline baseline
-/// prefix misses in a longer slice (`>= MEMSPAN_WIDE_MIN`).
-#[cfg(feature = "memspan")]
-#[cold]
-#[inline(never)]
-fn find_cr_or_lf_wide(tier: memspan::Tier, bytes: &[u8]) -> Option<usize> {
-  memspan::skip_until_with(tier, bytes, *b"\r\n")
-}
-
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`, using a hoisted [`Tier`].
 #[inline]
 pub(crate) fn find_cr_or_lf_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
@@ -270,22 +425,16 @@ pub(crate) fn find_cr_or_lf_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return find_cr_or_lf_swar(bytes);
     }
-    let baseline = memspan::Tier::baseline();
-    let (search, tail): (&[u8], &[u8]) =
-      if tier.inner != baseline && bytes.len() >= MEMSPAN_WIDE_MIN {
-        bytes
-          .split_at_checked(MEMSPAN_INLINE_WINDOW)
-          .unwrap_or((bytes, &[]))
-      } else {
-        (bytes, &[])
-      };
-    if let Some(pos) = memspan::skip_until_with(baseline, search, *b"\r\n") {
-      return Some(pos);
+    struct FindCrOrLf<'a>(&'a [u8]);
+    impl WithScan for FindCrOrLf<'_> {
+      type Output = Option<usize>;
+
+      #[inline(always)]
+      fn call<S: Scan>(self, scan: S) -> Option<usize> {
+        scan.find_cr_or_lf(self.0)
+      }
     }
-    if !tail.is_empty() {
-      return find_cr_or_lf_wide(tier.inner, tail).map(|pos| search.len().wrapping_add(pos));
-    }
-    None
+    dispatch_with(tier, FindCrOrLf(bytes))
   }
   #[cfg(not(feature = "memspan"))]
   {
@@ -299,73 +448,6 @@ pub(crate) fn find_cr_or_lf_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
 #[inline]
 pub(crate) fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
   find_cr_or_lf_with(Tier::current(), bytes)
-}
-
-/// Sets bit 7 of any byte lane in `word` that is `< 0x20` (including HTAB) or
-/// `== 0x7F`, leaving `0x20..=0x7E` and `obs-text` (`0x80..=0xFF`) clear.
-#[cfg(feature = "memspan")]
-#[inline]
-const fn field_value_word_flags(word: u64) -> u64 {
-  let low = word & LOW_7;
-  (!low.wrapping_add(ADD_60) | low.wrapping_add(LO)) & !word & HI
-}
-
-/// Two-word unrolled 64-bit SWAR validator for field values shorter than
-/// [`MEMSPAN_FIELD_VALUE_MIN`], keeping short and medium headers free of
-/// out-of-line calls and scalar probes.
-#[cfg(feature = "memspan")]
-#[inline]
-fn validate_field_value_swar_fast(bytes: &[u8]) -> Result<(), usize> {
-  let (pairs, rem) = bytes.as_chunks::<16>();
-  let mut base = 0usize;
-  for &pair @ [
-    a0,
-    a1,
-    a2,
-    a3,
-    a4,
-    a5,
-    a6,
-    a7,
-    b0,
-    b1,
-    b2,
-    b3,
-    b4,
-    b5,
-    b6,
-    b7,
-  ] in pairs
-  {
-    let w0 = u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
-    let w1 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-    if (field_value_word_flags(w0) | field_value_word_flags(w1)) != 0 {
-      for (i, &b) in pair.iter().enumerate() {
-        if !is_reason_byte(b) {
-          return Err(base.wrapping_add(i));
-        }
-      }
-    }
-    base = base.wrapping_add(16);
-  }
-  let (chunks, tail) = rem.as_chunks::<8>();
-  for chunk in chunks {
-    if field_value_word_flags(u64::from_le_bytes(*chunk)) != 0 {
-      for (i, &b) in chunk.iter().enumerate() {
-        if !is_reason_byte(b) {
-          return Err(base.wrapping_add(i));
-        }
-      }
-    }
-    base = base.wrapping_add(8);
-  }
-  for &b in tail {
-    if !is_reason_byte(b) {
-      return Err(base);
-    }
-    base = base.wrapping_add(1);
-  }
-  Ok(())
 }
 
 /// Validates that every byte in `bytes` is a legal RFC 9110 §5.5 field value
@@ -384,7 +466,6 @@ fn validate_field_value_swar_fast(bytes: &[u8]) -> Result<(), usize> {
 /// When any lane triggers (either a disallowed byte or the rare HTAB `0x09`),
 /// the 8-byte chunk is inspected byte-by-byte so HTAB passes and the exact
 /// first disallowed offset is returned.
-#[cfg(not(feature = "memspan"))]
 #[inline]
 pub(crate) fn validate_field_value_swar(bytes: &[u8]) -> Result<(), usize> {
   let (chunks, tail) = bytes.as_chunks::<8>();
@@ -411,30 +492,24 @@ pub(crate) fn validate_field_value_swar(bytes: &[u8]) -> Result<(), usize> {
   Ok(())
 }
 
-/// Outlined `memspan` field-value validator for long values, so callers that
-/// inline [`validate_field_value_with`] keep their short-value loops register-
-/// resident.
-#[cfg(feature = "memspan")]
-#[cold]
-#[inline(never)]
-fn validate_field_value_memspan(tier: memspan::Tier, bytes: &[u8]) -> Result<(), usize> {
-  let valid = memspan::skip_field_content_with(tier, bytes);
-  if valid == bytes.len() {
-    Ok(())
-  } else {
-    Err(valid)
-  }
-}
-
 /// Validates RFC 9110 §5.5 field-value bytes using a hoisted [`Tier`].
 #[inline]
 pub(crate) fn validate_field_value_with(tier: Tier, bytes: &[u8]) -> Result<(), usize> {
   #[cfg(feature = "memspan")]
   {
-    if bytes.len() >= MEMSPAN_FIELD_VALUE_MIN {
-      return validate_field_value_memspan(tier.inner, bytes);
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return validate_field_value_swar(bytes);
     }
-    validate_field_value_swar_fast(bytes)
+    struct ValidateFieldValue<'a>(&'a [u8]);
+    impl WithScan for ValidateFieldValue<'_> {
+      type Output = Result<(), usize>;
+
+      #[inline(always)]
+      fn call<S: Scan>(self, scan: S) -> Result<(), usize> {
+        scan.validate_field_value(self.0)
+      }
+    }
+    dispatch_with(tier, ValidateFieldValue(bytes))
   }
   #[cfg(not(feature = "memspan"))]
   {
@@ -447,8 +522,8 @@ pub(crate) fn validate_field_value_with(tier: Tier, bytes: &[u8]) -> Result<(), 
 #[inline]
 pub(crate) fn validate_field_value(bytes: &[u8]) -> Result<(), usize> {
   #[cfg(feature = "memspan")]
-  if bytes.len() < MEMSPAN_FIELD_VALUE_MIN {
-    return validate_field_value_swar_fast(bytes);
+  if bytes.len() < MEMSPAN_SCAN_MIN {
+    return validate_field_value_swar(bytes);
   }
   validate_field_value_with(Tier::current(), bytes)
 }
@@ -467,7 +542,7 @@ pub(crate) fn first_non_token_byte(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Four-byte unrolled `TCHAR_LUT` scan for field names shorter than
-/// [`MEMSPAN_TCHAR_MIN`], combining four table lookups per branch.
+/// [`MEMSPAN_SCAN_MIN`], combining four table lookups per branch.
 #[cfg(feature = "memspan")]
 #[inline]
 fn first_non_token_byte_unrolled(bytes: &[u8]) -> Option<usize> {
@@ -501,26 +576,25 @@ fn first_non_token_byte_unrolled(bytes: &[u8]) -> Option<usize> {
   None
 }
 
-/// Outlined `memspan` token scan for long field names, so callers that inline
-/// [`first_non_token_byte_with`] keep their short-name loops register-resident.
-#[cfg(feature = "memspan")]
-#[cold]
-#[inline(never)]
-fn first_non_token_byte_memspan(tier: memspan::Tier, bytes: &[u8]) -> Option<usize> {
-  let run = memspan::skip_tchar_with(tier, bytes);
-  (run < bytes.len()).then_some(run)
-}
-
 /// Returns the offset of the first non-`tchar` byte in `bytes`, or `None` if
 /// every byte is a valid `tchar`, using a hoisted [`Tier`].
 #[inline]
 pub(crate) fn first_non_token_byte_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
   #[cfg(feature = "memspan")]
   {
-    if bytes.len() >= MEMSPAN_TCHAR_MIN {
-      return first_non_token_byte_memspan(tier.inner, bytes);
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return first_non_token_byte_unrolled(bytes);
     }
-    first_non_token_byte_unrolled(bytes)
+    struct FirstNonToken<'a>(&'a [u8]);
+    impl WithScan for FirstNonToken<'_> {
+      type Output = Option<usize>;
+
+      #[inline(always)]
+      fn call<S: Scan>(self, scan: S) -> Option<usize> {
+        scan.first_non_token_byte(self.0)
+      }
+    }
+    dispatch_with(tier, FirstNonToken(bytes))
   }
   #[cfg(not(feature = "memspan"))]
   {
@@ -535,41 +609,38 @@ pub(crate) fn is_token_fast(bytes: &[u8]) -> bool {
   !bytes.is_empty() && first_non_token_byte(bytes).is_none()
 }
 
-/// Outlined `memspan` path for long tokens so [`token_end_fast_with`] keeps
-/// its inline LUT loop free of SIMD register spills.
-#[cfg(feature = "memspan")]
-#[cold]
-#[inline(never)]
-fn token_end_fast_memspan(tier: memspan::Tier, rest: &[u8]) -> usize {
-  let (head, tail) = rest.split_at_checked(64).unwrap_or((rest, &[]));
-  if let Some(pos) = head.iter().position(|&b| !is_token_byte_fast(b)) {
-    return pos;
-  }
-  head
-    .len()
-    .wrapping_add(memspan::skip_tchar_with(tier, tail))
-}
-
 /// Offset just past the `token` starting at `at`, or `None` when no `tchar`
 /// begins at `at`, using a hoisted [`Tier`].
 #[inline]
 pub(crate) fn token_end_fast_with(tier: Tier, bytes: &[u8], at: usize) -> Option<usize> {
-  let rest = bytes.get(at..)?;
   #[cfg(feature = "memspan")]
-  let run = if rest.len() >= 128 {
-    token_end_fast_memspan(tier.inner, rest)
-  } else {
-    first_non_token_byte(rest).unwrap_or(rest.len())
-  };
+  {
+    let rest = bytes.get(at..)?;
+    if rest.len() < MEMSPAN_SCAN_MIN {
+      let run = first_non_token_byte(rest).unwrap_or(rest.len());
+      return (run > 0).then(|| at.saturating_add(run));
+    }
+    struct TokenEnd<'a>(&'a [u8], usize);
+    impl WithScan for TokenEnd<'_> {
+      type Output = Option<usize>;
+
+      #[inline(always)]
+      fn call<S: Scan>(self, scan: S) -> Option<usize> {
+        scan.token_end_fast(self.0, self.1)
+      }
+    }
+    dispatch_with(tier, TokenEnd(bytes, at))
+  }
   #[cfg(not(feature = "memspan"))]
-  let run = {
+  {
     let _ = tier;
-    first_non_token_byte(rest).unwrap_or(rest.len())
-  };
-  if run == 0 {
-    None
-  } else {
-    Some(at.saturating_add(run))
+    let rest = bytes.get(at..)?;
+    let run = first_non_token_byte(rest).unwrap_or(rest.len());
+    if run == 0 {
+      None
+    } else {
+      Some(at.saturating_add(run))
+    }
   }
 }
 
@@ -581,22 +652,6 @@ pub(crate) fn token_end_fast(bytes: &[u8], at: usize) -> Option<usize> {
   token_end_fast_with(Tier::current(), bytes, at)
 }
 
-/// Outlined `memspan` path for multi-byte OWS runs so [`skip_ows_with`] keeps
-/// its inline 0/1-byte fast path free of SIMD register spills.
-#[cfg(feature = "memspan")]
-#[cold]
-#[inline(never)]
-fn skip_ows_memspan(tier: memspan::Tier, rest: &[u8]) -> usize {
-  if rest.len() >= 32 {
-    memspan::skip_while_with(tier, rest, *b" \t")
-  } else {
-    rest
-      .iter()
-      .position(|&b| b != b' ' && b != b'\t')
-      .unwrap_or(rest.len())
-  }
-}
-
 /// Skips RFC 9110 §5.6.3 `OWS` / `BWS` (SP and HTAB) starting at `at`, using a
 /// hoisted [`Tier`].
 #[inline]
@@ -605,22 +660,42 @@ pub(crate) fn skip_ows_with(tier: Tier, bytes: &[u8], at: usize) -> usize {
     return at;
   };
   #[cfg(feature = "memspan")]
-  let skipped = match rest {
-    [] => 0,
-    [b, ..] if *b != b' ' && *b != b'\t' => 0,
-    [_] => 1,
-    [_, b, ..] if *b != b' ' && *b != b'\t' => 1,
-    _ => skip_ows_memspan(tier.inner, rest),
-  };
+  {
+    match rest {
+      [] => at,
+      [b, ..] if *b != b' ' && *b != b'\t' => at,
+      [_] => at.saturating_add(1),
+      [_, b, ..] if *b != b' ' && *b != b'\t' => at.saturating_add(1),
+      _ if rest.len() < MEMSPAN_SCAN_MIN => {
+        let skipped = rest
+          .iter()
+          .position(|&b| b != b' ' && b != b'\t')
+          .unwrap_or(rest.len());
+        at.saturating_add(skipped)
+      }
+      _ => {
+        struct SkipOws<'a>(&'a [u8], usize);
+        impl WithScan for SkipOws<'_> {
+          type Output = usize;
+
+          #[inline(always)]
+          fn call<S: Scan>(self, scan: S) -> usize {
+            scan.skip_ows(self.0, self.1)
+          }
+        }
+        dispatch_with(tier, SkipOws(bytes, at))
+      }
+    }
+  }
   #[cfg(not(feature = "memspan"))]
-  let skipped = {
+  {
     let _ = tier;
-    rest
+    let skipped = rest
       .iter()
       .position(|&b| b != b' ' && b != b'\t')
-      .unwrap_or(rest.len())
-  };
-  at.saturating_add(skipped)
+      .unwrap_or(rest.len());
+    at.saturating_add(skipped)
+  }
 }
 
 #[cfg(test)]

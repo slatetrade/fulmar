@@ -156,6 +156,16 @@ pub(crate) fn delimit_line_with(tier: swar::Tier, rest: &[u8]) -> LineEnd<'_> {
   split_line_at(rest, at)
 }
 
+/// Delimits the line that starts at the beginning of `rest` inside an entered
+/// [`swar::Scan`] SIMD region.
+#[inline(always)]
+pub(crate) fn delimit_line_scan<S: swar::Scan>(scan: S, rest: &[u8]) -> LineEnd<'_> {
+  let Some(at) = scan.find_cr_or_lf(rest) else {
+    return LineEnd::Partial;
+  };
+  split_line_at(rest, at)
+}
+
 /// Which start line a codec is reading. Selects the wording of the shared
 /// terminator diagnostics; the rules themselves are the same for both, since
 /// RFC 9112 §2.2 delimits every line of a head the same way.
@@ -240,25 +250,17 @@ pub(super) fn split_field_raw(body: &[u8]) -> Option<(&[u8], &[u8])> {
   Some((name, raw))
 }
 
-/// Splits a field line at its first colon using pure inline SWAR/scalar OWS
-/// trimming, the path without `memspan`.
-#[cfg(not(feature = "memspan"))]
-#[inline]
-fn split_field_swar(body: &[u8]) -> Option<Field<'_>> {
-  let colon = swar::find_byte_swar(body, b':')?;
+/// Splits a field line at its first colon inside an entered [`swar::Scan`]
+/// SIMD region.
+#[inline(always)]
+fn split_field_scan<S: swar::Scan>(scan: S, body: &[u8]) -> Option<Field<'_>> {
+  let colon = scan.find_byte(body, b':')?;
   let (name, rest) = body.split_at_checked(colon)?;
   let (_colon, raw) = rest.split_first()?;
-  // Trim leading and trailing §5.6.3 OWS in one pass while measuring `lead` so
-  // the scanner's spans and error offsets stay exact.
-  let mut trimmed = raw;
-  let mut lead = 0usize;
-  while let Some((&b, tail)) = trimmed.split_first() {
-    if b != b' ' && b != b'\t' {
-      break;
-    }
-    lead = lead.saturating_add(1);
-    trimmed = tail;
-  }
+  // Trim leading and trailing §5.6.3 OWS while measuring `lead` so the
+  // scanner's spans and error offsets stay exact.
+  let lead = scan.skip_ows(raw, 0);
+  let mut trimmed = raw.get(lead..).unwrap_or_default();
   while let Some((&b, init)) = trimmed.split_last() {
     if b != b' ' && b != b'\t' {
       break;
@@ -272,41 +274,11 @@ fn split_field_swar(body: &[u8]) -> Option<Field<'_>> {
   })
 }
 
-/// Splits a field line at its first colon. `None` when the line has no colon at
-/// all, which is a field line with no name-value boundary in it.
-fn split_field(tier: swar::Tier, body: &[u8]) -> Option<Field<'_>> {
-  #[cfg(feature = "memspan")]
-  {
-    let colon = swar::find_byte_with(tier, body, b':')?;
-    let (name, rest) = body.split_at_checked(colon)?;
-    let (_colon, raw) = rest.split_first()?;
-    // Trim leading and trailing §5.6.3 OWS while measuring `lead` so the
-    // scanner's spans and error offsets stay exact.
-    let lead = swar::skip_ows_with(tier, raw, 0);
-    let mut trimmed = raw.get(lead..).unwrap_or_default();
-    while let Some((&b, init)) = trimmed.split_last() {
-      if b != b' ' && b != b'\t' {
-        break;
-      }
-      trimmed = init;
-    }
-    Some(Field {
-      name,
-      value: trimmed,
-      value_at: colon.saturating_add(1).saturating_add(lead),
-    })
-  }
-  #[cfg(not(feature = "memspan"))]
-  {
-    let _ = tier;
-    split_field_swar(body)
-  }
-}
-
 /// Enforces RFC 9110 §5.6.2 (`token = 1*tchar`) and RFC 9112 §5.1 (no
-/// whitespace before the colon) on a split field name.
-#[inline]
-fn validate_field_name(name: &[u8], at: usize, tier: swar::Tier) -> Result<(), H1Error> {
+/// whitespace before the colon) on a split field name inside an entered
+/// [`swar::Scan`] SIMD region.
+#[inline(always)]
+fn validate_field_name_scan<S: swar::Scan>(scan: S, name: &[u8], at: usize) -> Result<(), H1Error> {
   // RFC 9110 §5.6.2: `token = 1*tchar`, so an empty name is not a degenerate
   // name but a missing one.
   let Some((&last, _)) = name.split_last() else {
@@ -322,13 +294,53 @@ fn validate_field_name(name: &[u8], at: usize, tier: swar::Tier) -> Result<(), H
       "whitespace between the field name and colon",
     ));
   }
-  if let Some(offset) = swar::first_non_token_byte_with(tier, name) {
+  if let Some(offset) = scan.first_non_token_byte(name) {
     return Err(malformed(
       at.saturating_add(offset),
       "field name is not a token",
     ));
   }
   Ok(())
+}
+
+/// Validates one field line inside an entered [`swar::Scan`] SIMD region and
+/// returns its parts.
+#[inline(always)]
+pub(crate) fn validate_field_line_scan<S: swar::Scan>(
+  scan: S,
+  body: &[u8],
+  at: usize,
+  first: bool,
+) -> Result<Field<'_>, H1Error> {
+  if matches!(body.first(), Some(b' ' | b'\t')) {
+    return Err(malformed(
+      at,
+      if first {
+        "whitespace between the start-line and the first field line"
+      } else {
+        "obsolete line folding"
+      },
+    ));
+  }
+
+  let Some(field) = split_field_scan(scan, body) else {
+    return Err(malformed(
+      at.saturating_add(body.len()),
+      "field line has no colon",
+    ));
+  };
+
+  validate_field_name_scan(scan, field.name, at)?;
+
+  // `validate_field_value` reports offsets within the trimmed value it was
+  // handed, so they are rebased past the name, the colon, and the OWS.
+  if let Err(offset) = scan.validate_field_value(field.value) {
+    return Err(malformed(
+      at.saturating_add(field.value_at).saturating_add(offset),
+      "control byte in the field value",
+    ));
+  }
+  Ok(field)
 }
 
 /// Validates one field line and returns its parts.
@@ -359,33 +371,18 @@ pub(crate) fn validate_field_line(
   first: bool,
   tier: swar::Tier,
 ) -> Result<Field<'_>, H1Error> {
-  if matches!(body.first(), Some(b' ' | b'\t')) {
-    return Err(malformed(
-      at,
-      if first {
-        "whitespace between the start-line and the first field line"
-      } else {
-        "obsolete line folding"
-      },
-    ));
+  struct ValidateFieldLine<'a> {
+    body: &'a [u8],
+    at: usize,
+    first: bool,
   }
+  impl<'a> swar::WithScan for ValidateFieldLine<'a> {
+    type Output = Result<Field<'a>, H1Error>;
 
-  let Some(field) = split_field(tier, body) else {
-    return Err(malformed(
-      at.saturating_add(body.len()),
-      "field line has no colon",
-    ));
-  };
-
-  validate_field_name(field.name, at, tier)?;
-
-  // `validate_field_value` reports offsets within the trimmed value it was
-  // handed, so they are rebased past the name, the colon, and the OWS.
-  if let Err(offset) = swar::validate_field_value_with(tier, field.value) {
-    return Err(malformed(
-      at.saturating_add(field.value_at).saturating_add(offset),
-      "control byte in the field value",
-    ));
+    #[inline(always)]
+    fn call<S: swar::Scan>(self, scan: S) -> Self::Output {
+      validate_field_line_scan(scan, self.body, self.at, self.first)
+    }
   }
-  Ok(field)
+  swar::dispatch_with(tier, ValidateFieldLine { body, at, first })
 }

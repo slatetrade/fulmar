@@ -503,23 +503,24 @@ pub(crate) fn two_pass(
   Ok(writer.written)
 }
 
-/// Validates one outbound field name and value, returning the offending
-/// element-relative [`MalformedDetail`] on error.
-#[inline]
-pub(crate) fn validate_outbound_field(
-  tier: swar::Tier,
+/// Validates one outbound field name and value inside an entered
+/// [`swar::Scan`] SIMD region, returning the offending element-relative
+/// [`MalformedDetail`] on error.
+#[inline(always)]
+pub(crate) fn validate_outbound_field_scan<S: swar::Scan>(
+  scan: S,
   name_bytes: &[u8],
   value: &[u8],
 ) -> Result<(), MalformedDetail> {
   if name_bytes.is_empty() {
     return Err(MalformedDetail::new(0, "empty field name"));
   }
-  if let Some(at) = swar::first_non_token_byte_with(tier, name_bytes) {
+  if let Some(at) = scan.first_non_token_byte(name_bytes) {
     return Err(MalformedDetail::new(at, "field name is not a token"));
   }
   // RFC 9110 §5.5: `field-vchar` / SP / HTAB, `obs-text` included and every CTL
   // out. The CR and the LF of an injected line break die here.
-  if let Err(at) = swar::validate_field_value_with(tier, value) {
+  if let Err(at) = scan.validate_field_value(value) {
     return Err(MalformedDetail::new(at, "control byte in the field value"));
   }
   Ok(())
@@ -605,23 +606,37 @@ pub(crate) fn emit_fields<H: Headers + ?Sized, S: Sink>(
   headers: &H,
   sink: &mut S,
 ) -> Result<(), Error> {
-  let tier = swar::Tier::current();
-  let mut fault: Option<Error> = None;
-  headers.for_each(&mut |name, value| {
-    // The visitor cannot stop the walk — it returns `()` — so a rejected field
-    // turns the rest of the traversal into a no-op and the FIRST fault is the
-    // one the caller hears about.
-    if fault.is_some() {
-      return;
-    }
-    if let Err(e) = emit_field_line(tier, name, value, sink) {
-      fault = Some(e);
-    }
-  })?;
-  match fault {
-    Some(e) => Err(e),
-    None => Ok(()),
+  struct EmitFields<'h, 'k, H: ?Sized, S> {
+    headers: &'h H,
+    sink: &'k mut S,
   }
+
+  impl<H: Headers + ?Sized, S: Sink> swar::WithScan for EmitFields<'_, '_, H, S> {
+    type Output = Result<(), Error>;
+
+    #[inline(always)]
+    fn call<Sc: swar::Scan>(self, scan: Sc) -> Result<(), Error> {
+      let mut fault: Option<Error> = None;
+      let sink = self.sink;
+      self.headers.for_each(&mut |name, value| {
+        // The visitor cannot stop the walk — it returns `()` — so a rejected
+        // field turns the rest of the traversal into a no-op and the FIRST
+        // fault is the one the caller hears about.
+        if fault.is_some() {
+          return;
+        }
+        if let Err(e) = emit_field_line(scan, name, value, sink) {
+          fault = Some(e);
+        }
+      })?;
+      match fault {
+        Some(e) => Err(e),
+        None => Ok(()),
+      }
+    }
+  }
+
+  swar::dispatch(EmitFields { headers, sink })
 }
 
 /// Validates and writes one RFC 9112 §5
@@ -632,14 +647,15 @@ pub(crate) fn emit_fields<H: Headers + ?Sized, S: Sink>(
 /// part of it (RFC 9110 §5.5), so a caller's untrimmed value reaches the peer
 /// as the same field — trimming it here would be mangling, and refusing it
 /// would invent a rule §5 does not have.
-fn emit_field_line<S: Sink>(
-  tier: swar::Tier,
+#[inline(always)]
+fn emit_field_line<Sc: swar::Scan, S: Sink>(
+  scan: Sc,
   name: &str,
   value: &[u8],
   sink: &mut S,
 ) -> Result<(), Error> {
   let name_bytes = name.as_bytes();
-  validate_outbound_field(tier, name_bytes, value).map_err(H1Error::Malformed)?;
+  validate_outbound_field_scan(scan, name_bytes, value).map_err(H1Error::Malformed)?;
 
   // Signed before it is written, and only once the grammar has passed: what the
   // digest covers is the section a caller SUPPLIED, which is the only part of a
