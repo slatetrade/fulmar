@@ -102,12 +102,13 @@ pub fn encode_status_head_slice(
   let Some(slice) = crate::head::Headers::__as_slice(headers) else {
     return Err(Error::InvalidState("not a slice"));
   };
+  let tier = crate::head::swar::Tier::current();
   let mut fault = None;
   let mut fields_len = 0usize;
   slice.for_each_pair(|name, value| {
     let name_bytes = name.as_bytes();
     if fault.is_none()
-      && let Err(detail) = crate::head::encode::validate_outbound_field(name_bytes, value)
+      && let Err(detail) = crate::head::encode::validate_outbound_field(tier, name_bytes, value)
     {
       fault = Some(detail);
     }

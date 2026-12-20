@@ -24,7 +24,7 @@ use super::{
   request_line::{RequestLine, parse_request_line_body},
   scan::{FieldSpan, KeyFields},
   split_field_raw,
-  swar::find_byte,
+  swar::{Tier, find_byte_with},
 };
 use crate::{event::ExchangeId, grammar::trim_ows};
 
@@ -135,6 +135,7 @@ impl<'a> HeadView<'a> {
       head: self.head,
       at: self.field_lines_at(),
       needle: name.as_bytes(),
+      tier: Tier::current(),
     }
   }
 
@@ -280,12 +281,18 @@ pub struct FieldsIter<'a> {
   head: &'a [u8],
   /// Offset of the next field line within that block.
   at: usize,
+  /// Hoisted SIMD dispatch tier for delimiting and splitting field lines.
+  tier: Tier,
 }
 
 impl<'a> FieldsIter<'a> {
   /// Starts a walk at the head's first field line.
   fn new(head: &'a [u8], at: usize) -> Self {
-    Self { head, at }
+    Self {
+      head,
+      at,
+      tier: Tier::current(),
+    }
   }
 }
 
@@ -303,8 +310,8 @@ impl core::fmt::Debug for FieldsIter<'_> {
 /// Delimits the next non-empty CRLF line in an already-validated head block,
 /// returning the line body and the offset just past its CRLF.
 #[inline]
-fn delimit_validated_line(rest: &[u8]) -> Option<(&[u8], usize)> {
-  let cr = find_byte(rest, b'\r')?;
+fn delimit_validated_line(tier: Tier, rest: &[u8]) -> Option<(&[u8], usize)> {
+  let cr = find_byte_with(tier, rest, b'\r')?;
   let (body, terminator) = rest.split_at_checked(cr)?;
   if !matches!(terminator, [b'\r', b'\n', ..]) || body.is_empty() {
     return None;
@@ -322,6 +329,8 @@ struct MatchingHeaders<'a, 'n> {
   at: usize,
   /// Target field name bytes compared ASCII case-insensitively.
   needle: &'n [u8],
+  /// Hoisted SIMD dispatch tier for delimiting and splitting field lines.
+  tier: Tier,
 }
 
 impl<'a> Iterator for MatchingHeaders<'a, '_> {
@@ -331,8 +340,8 @@ impl<'a> Iterator for MatchingHeaders<'a, '_> {
   fn next(&mut self) -> Option<Self::Item> {
     loop {
       let rest = self.head.get(self.at..)?;
-      let (body, end) = delimit_validated_line(rest)?;
-      let (name_bytes, raw_value) = split_field_raw(body)?;
+      let (body, end) = delimit_validated_line(self.tier, rest)?;
+      let (name_bytes, raw_value) = split_field_raw(self.tier, body)?;
       self.at = self.at.saturating_add(end);
       if name_bytes.len() == self.needle.len() && name_bytes.eq_ignore_ascii_case(self.needle) {
         return Some(trim_ows(raw_value));
@@ -347,8 +356,8 @@ impl<'a> Iterator for FieldsIter<'a> {
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     let rest = self.head.get(self.at..)?;
-    let (body, end) = delimit_validated_line(rest)?;
-    let (name_bytes, raw_value) = split_field_raw(body)?;
+    let (body, end) = delimit_validated_line(self.tier, rest)?;
+    let (name_bytes, raw_value) = split_field_raw(self.tier, body)?;
     // A validated field name is a token, so it is ASCII and this cannot fail.
     let name = core::str::from_utf8(name_bytes).ok()?;
     self.at = self.at.saturating_add(end);

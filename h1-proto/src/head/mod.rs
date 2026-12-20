@@ -116,7 +116,14 @@ pub(crate) enum LineEnd<'a> {
 /// the same §2.2 governs, and a second implementation of that rule is exactly
 /// the recipient disagreement §11.2 is about.
 pub(crate) fn delimit_line(rest: &[u8]) -> LineEnd<'_> {
-  let Some(at) = swar::find_cr_or_lf(rest) else {
+  delimit_line_with(swar::Tier::current(), rest)
+}
+
+/// Delimits the line that starts at the beginning of `rest` using a hoisted
+/// [`swar::Tier`].
+#[inline]
+pub(crate) fn delimit_line_with(tier: swar::Tier, rest: &[u8]) -> LineEnd<'_> {
+  let Some(at) = swar::find_cr_or_lf_with(tier, rest) else {
     return LineEnd::Partial;
   };
   // `at` came from a search over `rest`, so the split is always in range;
@@ -213,8 +220,8 @@ pub(crate) struct Field<'a> {
 /// Splits a field line at its first colon without trimming OWS around the
 /// value.
 #[inline]
-pub(super) fn split_field_raw(body: &[u8]) -> Option<(&[u8], &[u8])> {
-  let colon = swar::find_byte(body, b':')?;
+pub(super) fn split_field_raw(tier: swar::Tier, body: &[u8]) -> Option<(&[u8], &[u8])> {
+  let colon = swar::find_byte_with(tier, body, b':')?;
   let (name, rest) = body.split_at_checked(colon)?;
   let (_colon, raw) = rest.split_first()?;
   Some((name, raw))
@@ -222,21 +229,14 @@ pub(super) fn split_field_raw(body: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Splits a field line at its first colon. `None` when the line has no colon at
 /// all, which is a field line with no name-value boundary in it.
-fn split_field(body: &[u8]) -> Option<Field<'_>> {
-  let colon = swar::find_byte(body, b':')?;
+fn split_field(tier: swar::Tier, body: &[u8]) -> Option<Field<'_>> {
+  let colon = swar::find_byte_with(tier, body, b':')?;
   let (name, rest) = body.split_at_checked(colon)?;
   let (_colon, raw) = rest.split_first()?;
-  // Trim leading and trailing §5.6.3 OWS in one pass while measuring `lead` so
-  // the scanner's spans and error offsets stay exact.
-  let mut trimmed = raw;
-  let mut lead = 0usize;
-  while let Some((&b, tail)) = trimmed.split_first() {
-    if b != b' ' && b != b'\t' {
-      break;
-    }
-    lead = lead.saturating_add(1);
-    trimmed = tail;
-  }
+  // Trim leading and trailing §5.6.3 OWS while measuring `lead` so the
+  // scanner's spans and error offsets stay exact.
+  let lead = swar::skip_ows_with(tier, raw, 0);
+  let mut trimmed = raw.get(lead..).unwrap_or_default();
   while let Some((&b, init)) = trimmed.split_last() {
     if b != b' ' && b != b'\t' {
       break;
@@ -276,6 +276,7 @@ pub(crate) fn validate_field_line(
   body: &[u8],
   at: usize,
   first: bool,
+  tier: swar::Tier,
 ) -> Result<Field<'_>, H1Error> {
   if matches!(body.first(), Some(b' ' | b'\t')) {
     return Err(malformed(
@@ -288,7 +289,7 @@ pub(crate) fn validate_field_line(
     ));
   }
 
-  let Some(field) = split_field(body) else {
+  let Some(field) = split_field(tier, body) else {
     return Err(malformed(
       at.saturating_add(body.len()),
       "field line has no colon",
@@ -310,7 +311,7 @@ pub(crate) fn validate_field_line(
       "whitespace between the field name and colon",
     ));
   }
-  if let Some(offset) = swar::first_non_token_byte(field.name) {
+  if let Some(offset) = swar::first_non_token_byte_with(tier, field.name) {
     return Err(malformed(
       at.saturating_add(offset),
       "field name is not a token",
@@ -319,7 +320,7 @@ pub(crate) fn validate_field_line(
 
   // `validate_field_value` reports offsets within the trimmed value it was
   // handed, so they are rebased past the name, the colon, and the OWS.
-  if let Err(offset) = swar::validate_field_value(field.value) {
+  if let Err(offset) = swar::validate_field_value_with(tier, field.value) {
     return Err(malformed(
       at.saturating_add(field.value_at).saturating_add(offset),
       "control byte in the field value",

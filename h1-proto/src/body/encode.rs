@@ -201,6 +201,7 @@ pub(crate) fn encode_last_chunk_and_trailers<H: Headers + ?Sized>(
   out: &mut [u8],
 ) -> Result<usize, Error> {
   if let Some(slice) = trailers.__as_slice() {
+    let tier = crate::head::swar::Tier::current();
     let mut forbidden = false;
     let mut fault = None;
     let mut fields_len = 0usize;
@@ -208,7 +209,7 @@ pub(crate) fn encode_last_chunk_and_trailers<H: Headers + ?Sized>(
       let name_bytes = name.as_bytes();
       forbidden |= is_forbidden_trailer(name_bytes);
       if fault.is_none()
-        && let Err(detail) = validate_outbound_field(name_bytes, value)
+        && let Err(detail) = validate_outbound_field(tier, name_bytes, value)
       {
         fault = Some(detail);
       }

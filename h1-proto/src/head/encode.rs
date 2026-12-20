@@ -507,18 +507,19 @@ pub(crate) fn two_pass(
 /// element-relative [`MalformedDetail`] on error.
 #[inline]
 pub(crate) fn validate_outbound_field(
+  tier: swar::Tier,
   name_bytes: &[u8],
   value: &[u8],
 ) -> Result<(), MalformedDetail> {
   if name_bytes.is_empty() {
     return Err(MalformedDetail::new(0, "empty field name"));
   }
-  if let Some(at) = swar::first_non_token_byte(name_bytes) {
+  if let Some(at) = swar::first_non_token_byte_with(tier, name_bytes) {
     return Err(MalformedDetail::new(at, "field name is not a token"));
   }
   // RFC 9110 §5.5: `field-vchar` / SP / HTAB, `obs-text` included and every CTL
   // out. The CR and the LF of an injected line break die here.
-  if let Err(at) = swar::validate_field_value(value) {
+  if let Err(at) = swar::validate_field_value_with(tier, value) {
     return Err(MalformedDetail::new(at, "control byte in the field value"));
   }
   Ok(())
@@ -604,6 +605,7 @@ pub(crate) fn emit_fields<H: Headers + ?Sized, S: Sink>(
   headers: &H,
   sink: &mut S,
 ) -> Result<(), Error> {
+  let tier = swar::Tier::current();
   let mut fault: Option<Error> = None;
   headers.for_each(&mut |name, value| {
     // The visitor cannot stop the walk — it returns `()` — so a rejected field
@@ -612,7 +614,7 @@ pub(crate) fn emit_fields<H: Headers + ?Sized, S: Sink>(
     if fault.is_some() {
       return;
     }
-    if let Err(e) = emit_field_line(name, value, sink) {
+    if let Err(e) = emit_field_line(tier, name, value, sink) {
       fault = Some(e);
     }
   })?;
@@ -630,9 +632,14 @@ pub(crate) fn emit_fields<H: Headers + ?Sized, S: Sink>(
 /// part of it (RFC 9110 §5.5), so a caller's untrimmed value reaches the peer
 /// as the same field — trimming it here would be mangling, and refusing it
 /// would invent a rule §5 does not have.
-fn emit_field_line<S: Sink>(name: &str, value: &[u8], sink: &mut S) -> Result<(), Error> {
+fn emit_field_line<S: Sink>(
+  tier: swar::Tier,
+  name: &str,
+  value: &[u8],
+  sink: &mut S,
+) -> Result<(), Error> {
   let name_bytes = name.as_bytes();
-  validate_outbound_field(name_bytes, value).map_err(H1Error::Malformed)?;
+  validate_outbound_field(tier, name_bytes, value).map_err(H1Error::Malformed)?;
 
   // Signed before it is written, and only once the grammar has passed: what the
   // digest covers is the section a caller SUPPLIED, which is the only part of a

@@ -222,6 +222,18 @@ fn validate_field_value_is_panic_free() {
     shim_validate_field_value(black_box(b"0123456789abcdef\x7F")),
     Err(16)
   );
+  assert_eq!(
+    shim_validate_field_value(black_box(
+      b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t \x80\xff"
+    )),
+    Ok(())
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(
+      b"0123456789abcdef0123456789abcdef0123456789abcdef\x00tail"
+    )),
+    Err(48)
+  );
 }
 
 // ── status-line codec ─────────────────────────────────────────────────────────

@@ -41,7 +41,7 @@ autobenches = false
 # keeps the counting allocator's process to itself.
 
 [dependencies]
-h1-proto = { workspace = true, features = ["std"] }
+h1-proto = { workspace = true, features = ["std", "memspan"] }
 http-semantics = { workspace = true, features = ["std"] }
 formdata-proto = { workspace = true, features = ["std"] }
 websocket-proto = { workspace = true, features = ["std", "deflate"] }

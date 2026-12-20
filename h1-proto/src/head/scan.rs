@@ -15,11 +15,14 @@
 //! pass.
 
 use super::{
-  LineEnd, delimit_line, malformed, swar::token_end_fast, validate_field_line, view::HeadView,
+  LineEnd, delimit_line_with, malformed,
+  swar::{Tier, skip_ows_with, token_end_fast_with},
+  validate_field_line,
+  view::HeadView,
 };
 use crate::{
   error::H1Error,
-  grammar::{Expectations, eq_ignore_ascii, skip_ows},
+  grammar::{Expectations, eq_ignore_ascii},
 };
 
 /// Bytes a whole head may occupy, its terminating empty line included.
@@ -188,11 +191,12 @@ pub(crate) fn find_head_end(input: &[u8], from: usize) -> Result<Option<usize>, 
   let limit = input.len().min(MAX_HEAD_BYTES);
   let resume = from.min(input.len()).saturating_sub(RESUME_OVERLAP);
   let (mut at, mut line_start) = resume_point(input, resume);
+  let tier = Tier::current();
 
   // `get` returns None once the cursor passes the cap, which ends the walk the
   // same way an unterminated tail does.
   while let Some(rest) = input.get(at..limit) {
-    match delimit_line(rest) {
+    match delimit_line_with(tier, rest) {
       LineEnd::Crlf { body, end } => {
         // An empty line ends the head — but only where a line really begins. A
         // resumed scan can start inside one, and the tail of a field line is
@@ -291,8 +295,9 @@ pub(crate) fn scan_head_from_buffer(
 ) -> Result<Option<(usize, HeadView<'_>)>, H1Error> {
   let limit = input.len().min(MAX_HEAD_BYTES);
   let bounded = input.get(..limit).unwrap_or(input);
+  let tier = Tier::current();
 
-  let start_line_end = match delimit_line(bounded) {
+  let start_line_end = match delimit_line_with(tier, bounded) {
     LineEnd::Crlf { body: [], .. } => {
       return Err(malformed(0, "head begins with an empty line"));
     }
@@ -313,7 +318,7 @@ pub(crate) fn scan_head_from_buffer(
   let mut deferred_err: Option<H1Error> = None;
 
   while let Some(rest) = bounded.get(at..) {
-    match delimit_line(rest) {
+    match delimit_line_with(tier, rest) {
       LineEnd::Crlf { body, end } => {
         if body.is_empty() {
           if let Some(err) = deferred_err {
@@ -335,7 +340,7 @@ pub(crate) fn scan_head_from_buffer(
           field_count = field_count.saturating_add(1);
           if usize::from(field_count) > MAX_HEADERS {
             deferred_err = Some(H1Error::TooManyHeaders(MAX_HEADERS));
-          } else if let Err(err) = scan_field(body, at, field_count == 1, &mut key) {
+          } else if let Err(err) = scan_field(body, at, field_count == 1, &mut key, tier) {
             deferred_err = Some(err);
           }
         }
@@ -377,8 +382,9 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
   if head.len() > MAX_HEAD_BYTES {
     return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
   }
+  let tier = Tier::current();
 
-  let start_line_end = match delimit_line(head) {
+  let start_line_end = match delimit_line_with(tier, head) {
     // RFC 9112 §2.1 puts a start-line before the field lines, so the first
     // empty line of a head can never be its first line.
     LineEnd::Crlf { body: [], .. } => {
@@ -400,7 +406,7 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
         "head does not end with an empty line",
       ));
     };
-    let (body, end) = match delimit_line(rest) {
+    let (body, end) = match delimit_line_with(tier, rest) {
       LineEnd::Crlf { body, end } => (body, end),
       LineEnd::Partial => {
         return Err(malformed(
@@ -426,7 +432,7 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
     if usize::from(field_count) > MAX_HEADERS {
       return Err(H1Error::TooManyHeaders(MAX_HEADERS));
     }
-    scan_field(body, at, field_count == 1, &mut key)?;
+    scan_field(body, at, field_count == 1, &mut key, tier)?;
     at = at.saturating_add(end);
   }
 }
@@ -437,15 +443,21 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
 /// The grammar itself is `super::validate_field_line`, which the body's trailer
 /// section shares (RFC 9112 §7.1.2); what is left here is the span recording
 /// that only a head needs.
-fn scan_field(body: &[u8], at: usize, first: bool, key: &mut KeyFields) -> Result<(), H1Error> {
-  let field = validate_field_line(body, at, first)?;
+fn scan_field(
+  body: &[u8],
+  at: usize,
+  first: bool,
+  key: &mut KeyFields,
+  tier: Tier,
+) -> Result<(), H1Error> {
+  let field = validate_field_line(body, at, first, tier)?;
 
   let value_at = at.saturating_add(field.value_at);
   let Some(span) = FieldSpan::new(value_at, field.value.len()) else {
     return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
   };
 
-  record_key_field(field.name, field.value, span, key);
+  record_key_field(field.name, field.value, span, key, tier);
   Ok(())
 }
 
@@ -461,7 +473,7 @@ fn scan_field(body: &[u8], at: usize, first: bool, key: &mut KeyFields) -> Resul
 /// RFC 9110 §5.2 makes every line one list, so the facts accumulate — and so
 /// does `malformed`, since one bad line spoils the value they are all part of.
 /// No quoted-string can appear in this grammar, so nothing here spans the join.
-fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
+fn fold_connection_options(key: &mut KeyFields, value: &[u8], tier: Tier) {
   // Fast path for the two single-token values that dominate real traffic.
   match value.len() {
     5 if eq_ignore_ascii(value, "close") => {
@@ -477,15 +489,15 @@ fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
 
   let mut at = 0usize;
   loop {
-    at = skip_ows(value, at);
+    at = skip_ows_with(tier, value, at);
     let start = at;
     // §5.6.1.2: an empty element contributes nothing.
     if !matches!(value.get(at), None | Some(b',')) {
-      let Some(end) = token_end_fast(value, at) else {
+      let Some(end) = token_end_fast_with(tier, value, at) else {
         key.connection_malformed = true;
         return;
       };
-      at = skip_ows(value, end);
+      at = skip_ows_with(tier, value, end);
       // Between one option and the next there is a comma and nothing else.
       if !matches!(value.get(at), None | Some(b',')) {
         key.connection_malformed = true;
@@ -511,7 +523,7 @@ fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
 /// Names are compared ASCII case-insensitively (RFC 9110 §5.1). Spans keep the
 /// FIRST line's value: a repeat is what the counts are for, and the value that
 /// decides framing is the one that arrived first.
-fn record_key_field(name: &[u8], value: &[u8], span: FieldSpan, key: &mut KeyFields) {
+fn record_key_field(name: &[u8], value: &[u8], span: FieldSpan, key: &mut KeyFields, tier: Tier) {
   // All six key field names have distinct byte lengths, so matching the length
   // first skips all case-insensitive comparisons on non-key headers.
   match name.len() {
@@ -526,7 +538,7 @@ fn record_key_field(name: &[u8], value: &[u8], span: FieldSpan, key: &mut KeyFie
       key.has_upgrade_field = true;
     }
     10 if eq_ignore_ascii(name, "connection") => {
-      fold_connection_options(key, value);
+      fold_connection_options(key, value, tier);
     }
     14 if eq_ignore_ascii(name, "content-length") => {
       key.content_length.get_or_insert(span);

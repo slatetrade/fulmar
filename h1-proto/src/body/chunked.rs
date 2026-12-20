@@ -66,7 +66,8 @@ use crate::{
   error::H1Error,
   grammar::is_field_vchar,
   head::{
-    LineEnd, MAX_HEAD_BYTES, MAX_HEADERS, delimit_line, malformed, swar::is_token_byte_fast,
+    LineEnd, MAX_HEAD_BYTES, MAX_HEADERS, delimit_line_with, malformed,
+    swar::{Tier, skip_ows_with, token_end_fast_with},
     validate_field_line,
   },
 };
@@ -253,8 +254,9 @@ impl Decoder {
     framing_limit: u64,
     input: &'a [u8],
   ) -> Result<(usize, Option<BodyItem<'a>>), BodyFault> {
+    let tier = Tier::current();
     // (a) Delimit.
-    let (line, end) = match delimit_line(input) {
+    let (line, end) = match delimit_line_with(tier, input) {
       LineEnd::Crlf { body, end } => (body, end),
       // Nothing is proven yet — unless what has arrived is already longer than
       // any chunk-size line this core will read, in which case no continuation
@@ -286,7 +288,7 @@ impl Decoder {
           .into(),
         );
       }
-      validate_chunk_ext(ext, digits)?;
+      validate_chunk_ext(tier, ext, digits)?;
     }
 
     // (c1) The framing budget. Spelled with the leaves the link proof covers —
@@ -364,7 +366,8 @@ impl Decoder {
     lines: usize,
     input: &'a [u8],
   ) -> Result<(usize, Option<BodyItem<'a>>), H1Error> {
-    let (body, end) = match delimit_line(input) {
+    let tier = Tier::current();
+    let (body, end) = match delimit_line_with(tier, input) {
       LineEnd::Crlf { body, end } => (body, end),
       // The section is bounded whether or not its lines terminate, so a peer
       // cannot hold the connection open by never closing one. Measured the same
@@ -396,7 +399,7 @@ impl Decoder {
     // validator's absolute offsets are already relative to the input. `false`
     // because a trailer section has no start-line, which leaves §5.2 obs-fold
     // as the only reading of a line that opens with whitespace.
-    let field = validate_field_line(body, 0, false)?;
+    let field = validate_field_line(body, 0, false, tier)?;
     // A validated field name is a `token` (RFC 9110 §5.6.2) and therefore
     // ASCII, so this cannot fail; it is answered rather than unwrapped, since
     // nothing in this core may panic on wire data.
@@ -548,11 +551,11 @@ fn hex_value(byte: u8) -> Option<u64> {
 /// whitespace has no repetition to belong to.
 ///
 /// `at` rebases every offset onto the fed slice.
-fn validate_chunk_ext(ext: &[u8], at: usize) -> Result<(), H1Error> {
+fn validate_chunk_ext(tier: Tier, ext: &[u8], at: usize) -> Result<(), H1Error> {
   let mut cursor = 0usize;
   loop {
     let before_bws = cursor;
-    cursor = skip_bws(ext, cursor);
+    cursor = skip_bws(tier, ext, cursor);
     if cursor >= ext.len() {
       return if cursor == before_bws {
         Ok(())
@@ -570,8 +573,8 @@ fn validate_chunk_ext(ext: &[u8], at: usize) -> Result<(), H1Error> {
       ));
     }
 
-    cursor = skip_bws(ext, cursor.saturating_add(1));
-    let name_end = token_end(ext, cursor);
+    cursor = skip_bws(tier, ext, cursor.saturating_add(1));
+    let name_end = token_end(tier, ext, cursor);
     // `token = 1*tchar` (RFC 9110 §5.6.2): an extension with no name is not an
     // empty extension, it is a `;` that means nothing.
     if name_end == cursor {
@@ -585,10 +588,10 @@ fn validate_chunk_ext(ext: &[u8], at: usize) -> Result<(), H1Error> {
     // The optional `= value`. Without one, `cursor` stays at the end of the
     // name and the next round's BWS skip walks whatever follows — which is
     // legal only if it leads to another `;`.
-    let after_name = skip_bws(ext, cursor);
+    let after_name = skip_bws(tier, ext, cursor);
     if ext.get(after_name) == Some(&b'=') {
-      let value_at = skip_bws(ext, after_name.saturating_add(1));
-      match chunk_ext_value_end(ext, value_at) {
+      let value_at = skip_bws(tier, ext, after_name.saturating_add(1));
+      match chunk_ext_value_end(tier, ext, value_at) {
         Ok(value_end) => cursor = value_end,
         Err(offset) => {
           return Err(malformed(
@@ -603,11 +606,11 @@ fn validate_chunk_ext(ext: &[u8], at: usize) -> Result<(), H1Error> {
 
 /// Walks one `chunk-ext-val = token / quoted-string` (RFC 9112 §7.1.1),
 /// returning the offset just past it or the offset of the byte that broke it.
-fn chunk_ext_value_end(ext: &[u8], from: usize) -> Result<usize, usize> {
+fn chunk_ext_value_end(tier: Tier, ext: &[u8], from: usize) -> Result<usize, usize> {
   if ext.get(from) == Some(&b'"') {
     return quoted_string_end(ext, from);
   }
-  let end = token_end(ext, from);
+  let end = token_end(tier, ext, from);
   if end == from { Err(from) } else { Ok(end) }
 }
 
@@ -660,13 +663,8 @@ const fn is_quoted_pair_byte(byte: u8) -> bool {
 
 /// Offset just past the `token` (RFC 9110 §5.6.2) beginning at `from`; equal to
 /// `from` when there is no token there at all.
-fn token_end(bytes: &[u8], from: usize) -> usize {
-  let rest = bytes.get(from..).unwrap_or_default();
-  let run = rest
-    .iter()
-    .position(|&byte| !is_token_byte_fast(byte))
-    .unwrap_or(rest.len());
-  from.saturating_add(run)
+fn token_end(tier: Tier, bytes: &[u8], from: usize) -> usize {
+  token_end_fast_with(tier, bytes, from).unwrap_or(from)
 }
 
 /// How much LINE an unterminated read holds — what
@@ -689,13 +687,8 @@ fn unterminated_len(input: &[u8]) -> usize {
 
 /// Offset of the first byte past the `BWS` (RFC 9110 §5.6.3: `BWS = OWS`, i.e.
 /// SP and HTAB) beginning at `from`.
-fn skip_bws(bytes: &[u8], from: usize) -> usize {
-  let rest = bytes.get(from..).unwrap_or_default();
-  let run = rest
-    .iter()
-    .position(|&byte| byte != b' ' && byte != b'\t')
-    .unwrap_or(rest.len());
-  from.saturating_add(run)
+fn skip_bws(tier: Tier, bytes: &[u8], from: usize) -> usize {
+  skip_ows_with(tier, bytes, from)
 }
 
 #[cfg(test)]

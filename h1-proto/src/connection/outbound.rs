@@ -2028,12 +2028,13 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
 pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, Error> {
   let mut declared = Declared::new();
   let slice = if let Some(slice) = headers.__as_slice() {
+    let tier = crate::head::swar::Tier::current();
     let mut fault = None;
     let mut fields_len = 0usize;
     slice.for_each_pair(|name, value| {
       let name_bytes = name.as_bytes();
       if fault.is_none()
-        && let Err(detail) = validate_outbound_field(name_bytes, value)
+        && let Err(detail) = validate_outbound_field(tier, name_bytes, value)
       {
         fault = Some(detail);
       }
