@@ -408,7 +408,11 @@ fn split_authority(after_scheme: &str) -> Option<(&str, &str)> {
 
 /// Borrows `bytes` as a `str`. `at` is the offset of `bytes` within the line,
 /// so a non-UTF-8 byte is reported at its own position.
-fn as_str<'a>(bytes: &'a [u8], at: usize, what: &'static str) -> Result<&'a str, H1Error> {
+pub(super) fn as_str<'a>(
+  bytes: &'a [u8],
+  at: usize,
+  what: &'static str,
+) -> Result<&'a str, H1Error> {
   core::str::from_utf8(bytes).map_err(|e| malformed(at.saturating_add(e.valid_up_to()), what))
 }
 

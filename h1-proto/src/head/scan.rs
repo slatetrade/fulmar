@@ -53,7 +53,7 @@ pub(crate) const MAX_LEADING_EMPTY_LINES: usize = 4;
 const RESUME_OVERLAP: usize = 3;
 
 /// RFC 9112 §2.2, and §11.2 for why it is a MUST rather than a preference.
-const BARE_CR_OR_LF: &str = "bare CR or LF in the head";
+pub(super) const BARE_CR_OR_LF: &str = "bare CR or LF in the head";
 
 /// Byte range of a field value within the head block, OWS already trimmed off
 /// (RFC 9110 §5.5).
@@ -76,7 +76,7 @@ impl FieldSpan {
   /// `None` when they do not fit, which `MAX_HEAD_BYTES` makes impossible for
   /// any block `scan_head` accepted — the conversion is checked rather than
   /// truncating a span onto the wrong bytes if that guard ever moves.
-  fn new(start: usize, len: usize) -> Option<Self> {
+  pub(super) fn new(start: usize, len: usize) -> Option<Self> {
     Some(Self {
       start: u32::try_from(start).ok()?,
       len: u32::try_from(len).ok()?,
@@ -511,7 +511,7 @@ fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
 /// Names are compared ASCII case-insensitively (RFC 9110 §5.1). Spans keep the
 /// FIRST line's value: a repeat is what the counts are for, and the value that
 /// decides framing is the one that arrived first.
-fn record_key_field(name: &[u8], value: &[u8], span: FieldSpan, key: &mut KeyFields) {
+pub(super) fn record_key_field(name: &[u8], value: &[u8], span: FieldSpan, key: &mut KeyFields) {
   // All six key field names have distinct byte lengths, so matching the length
   // first skips all case-insensitive comparisons on non-key headers.
   match name.len() {

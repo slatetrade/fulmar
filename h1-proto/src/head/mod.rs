@@ -26,6 +26,7 @@ use crate::error::{H1Error, MalformedDetail};
 pub(crate) mod encode;
 pub(crate) mod request_line;
 pub(crate) mod scan;
+mod stateless;
 pub(crate) mod status_line;
 pub(crate) mod swar;
 mod target;
@@ -37,6 +38,10 @@ pub use encode::HeaderSlice;
 pub use encode::Headers;
 pub use request_line::{RequestLine, Target};
 pub use scan::{MAX_HEAD_BYTES, MAX_HEADERS};
+pub use stateless::{
+  HeadValidation, HeaderField, HeaderSlots, ParseOptions, ParsedHeaders, ParsedRequestHead,
+  ParsedResponseHead, parse_request_head_into, parse_response_head_into,
+};
 pub use status_line::StatusLine;
 pub use target::{TargetUri, target_uri};
 pub use version::Version;

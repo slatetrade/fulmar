@@ -151,7 +151,8 @@ use h1_proto::{
     overruns, parse_chunk_size, parse_request_line, parse_status_line, scan_head,
     validate_field_value, widen,
   },
-  BodyPlan, Error, MAX_HEAD_BYTES, OwnedHead, PayloadFraming, Target, target_uri,
+  BodyPlan, Error, HeaderSlots, MAX_HEAD_BYTES, OwnedHead, ParseOptions, PayloadFraming, Target,
+  parse_request_head_into, parse_response_head_into, target_uri,
 };
 
 // ── head-terminator scan ──────────────────────────────────────────────────────
@@ -222,6 +223,153 @@ fn validate_field_value_is_panic_free() {
     shim_validate_field_value(black_box(b"0123456789abcdef\x7F")),
     Err(16)
   );
+}
+
+// ── stateless HeaderSlots head parsers ────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `parse_request_head_into` in `Relaxed` mode and `HeaderSlots`
+  /// indexing, iteration, and case-insensitive lookup.
+  fn shim_parse_request_head_into_relaxed(input: &[u8]) -> usize {
+    let mut slots = HeaderSlots::<16>::new();
+    match parse_request_head_into(input, &mut slots, ParseOptions::relaxed()) {
+      Ok(Some(head)) => {
+        let mut acc = head
+          .consumed()
+          .wrapping_add(head.header_count())
+          .wrapping_add(head.request_line().method.len());
+        if let Some(first) = head.get(0) {
+          acc = acc
+            .wrapping_add(first.name_bytes().len())
+            .wrapping_add(first.value().len());
+        }
+        for field in head.headers() {
+          acc = acc
+            .wrapping_add(field.name_bytes().len())
+            .wrapping_add(field.value().len());
+          if let Some(name) = field.name() {
+            acc = acc.wrapping_add(name.len());
+          }
+        }
+        if let Some(host) = head.header("host") {
+          acc = acc.wrapping_add(host.len());
+        }
+        for value in head.header_all("x-a") {
+          acc = acc.wrapping_add(value.len());
+        }
+        acc
+      }
+      Ok(None) => slots.len(),
+      Err(_) => slots.capacity(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `parse_response_head_into` in `Relaxed` mode and `HeaderSlots`
+  /// indexing, iteration, and case-insensitive lookup.
+  fn shim_parse_response_head_into_relaxed(input: &[u8]) -> usize {
+    let mut slots = HeaderSlots::<16>::new();
+    match parse_response_head_into(input, &mut slots, ParseOptions::relaxed()) {
+      Ok(Some(head)) => {
+        let mut acc = head
+          .consumed()
+          .wrapping_add(head.header_count())
+          .wrapping_add(usize::from(head.status_line().code));
+        if let Some(first) = head.get(0) {
+          acc = acc
+            .wrapping_add(first.name_bytes().len())
+            .wrapping_add(first.value().len());
+        }
+        for field in head.headers() {
+          acc = acc
+            .wrapping_add(field.name_bytes().len())
+            .wrapping_add(field.value().len());
+        }
+        if let Some(cl) = head.header("content-length") {
+          acc = acc.wrapping_add(cl.len());
+        }
+        acc
+      }
+      Ok(None) => slots.len(),
+      Err(_) => slots.capacity(),
+    }
+  }
+}
+
+#[test]
+fn stateless_relaxed_head_parsers_are_panic_free() {
+  const REQ: &[u8] =
+    b"GET /search?q=1 HTTP/1.1\r\nHost: example.com\r\nX-A: one\r\nx-a: two\r\n\r\n";
+  const RESP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nServer: fulmar\r\n\r\n";
+  // Complete heads, partial heads, leading empty lines, non-UTF-8 name bytes,
+  // and framing errors.
+  assert!(shim_parse_request_head_into_relaxed(black_box(REQ)) > REQ.len());
+  assert!(
+    shim_parse_request_head_into_relaxed(black_box(
+      b"\r\nGET http://h/p HTTP/1.1\r\nHost: h\r\n\r\n"
+    )) > 0
+  );
+  assert!(
+    shim_parse_request_head_into_relaxed(black_box(b"GET / HTTP/1.1\r\nX-\xff: v\r\n\r\n")) > 0
+  );
+  assert_eq!(
+    shim_parse_request_head_into_relaxed(black_box(b"GET / HTTP/1.1\r\nHost: h\r")),
+    0
+  );
+  assert_eq!(
+    shim_parse_request_head_into_relaxed(black_box(b"GET / HTTP/1.1\nHost: h\r\n\r\n")),
+    16
+  );
+
+  assert!(shim_parse_response_head_into_relaxed(black_box(RESP)) > RESP.len());
+  assert_eq!(
+    shim_parse_response_head_into_relaxed(black_box(b"HTTP/1.1 200 OK\r\n")),
+    0
+  );
+  assert_eq!(
+    shim_parse_response_head_into_relaxed(black_box(b"HTTP/1.1 200 OK\n\r\n")),
+    16
+  );
+}
+
+// Strict stateless head parsing reaches `parse_target` and `validate_request`
+// / `check_response_head` (the same deep call trees as `parse_request_line`
+// and `scan_head`), so it is exercised as a release smoke here and held by the
+// crate-wide lint wall.
+fn parse_stateless_strict_run(request: &[u8], response: &[u8]) -> bool {
+  let mut slots = HeaderSlots::<64>::new();
+  if let Ok(Some(req)) = parse_request_head_into(request, &mut slots, ParseOptions::strict()) {
+    let _ = req.consumed();
+    let _ = req.header("host");
+    for field in req.headers() {
+      let _ = (field.name(), field.value());
+    }
+  }
+  if let Ok(Some(resp)) = parse_response_head_into(response, &mut slots, ParseOptions::strict()) {
+    let _ = resp.consumed();
+    let _ = resp.header("content-length");
+    for field in resp.headers() {
+      let _ = (field.name(), field.value());
+    }
+  }
+  true
+}
+
+#[test]
+fn stateless_strict_head_parsers_run_clean() {
+  assert!(parse_stateless_strict_run(
+    black_box(b"GET /a?b=c HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n"),
+    black_box(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n"),
+  ));
+  assert!(parse_stateless_strict_run(
+    black_box(b"GET /a HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"),
+    black_box(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+  ));
+  assert!(parse_stateless_strict_run(
+    black_box(b"GET /a HTTP/1.1\r\nHost: partial"),
+    black_box(b""),
+  ));
 }
 
 // ── status-line codec ─────────────────────────────────────────────────────────

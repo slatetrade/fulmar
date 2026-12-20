@@ -56,6 +56,30 @@ pub(super) fn recv_response(n: usize, region: &mut Region<'_>) {
   });
 }
 
+pub(super) fn parse_get_strict(n: usize, region: &mut Region<'_>) {
+  recv_request_stateless(&cut_head(GET, n), false, region);
+}
+
+pub(super) fn parse_get_relaxed(n: usize, region: &mut Region<'_>) {
+  recv_request_stateless(&cut_head(GET, n), true, region);
+}
+
+pub(super) fn parse_fields_strict(n: usize, region: &mut Region<'_>) {
+  recv_request_stateless(&cut_head(FIELDS, n), false, region);
+}
+
+pub(super) fn parse_fields_relaxed(n: usize, region: &mut Region<'_>) {
+  recv_request_stateless(&cut_head(FIELDS, n), true, region);
+}
+
+pub(super) fn parse_response_strict(n: usize, region: &mut Region<'_>) {
+  recv_response_stateless(&cut_head(RESPONSE, n), false, region);
+}
+
+pub(super) fn parse_response_relaxed(n: usize, region: &mut Region<'_>) {
+  recv_response_stateless(&cut_head(RESPONSE, n), true, region);
+}
+
 pub(super) fn send_get(n: usize, region: &mut Region<'_>) {
   send_request(&cut_head(GET, n), region);
 }
@@ -108,6 +132,201 @@ fn recv_request(head: &[u8], region: &mut Region<'_>) {
   region(&mut || {
     black_box(read_request(black_box(head)));
   });
+}
+
+fn recv_request_stateless(head: &[u8], relaxed: bool, region: &mut Region<'_>) {
+  #[allow(unused_imports)]
+  use stateless_fallback::*;
+  {
+    #[allow(unused_imports)]
+    use h1_proto::*;
+
+    let options = if relaxed {
+      ParseOptions::relaxed()
+    } else {
+      ParseOptions::strict()
+    };
+    let mut slots = HeaderSlots::<MAX_HEADERS>::new();
+    let parse_once = |buf: &[u8], slots: &mut HeaderSlots<MAX_HEADERS>| -> usize {
+      let parsed = parse_request_head_into(buf, slots, options)
+        .expect("the perf request head is valid")
+        .expect("the perf request head is complete");
+      let mut seen = parsed.request_line().method.len();
+      for field in parsed.headers() {
+        seen += field.name_bytes().len() + field.value().len();
+      }
+      seen
+    };
+    assert_eq!(parse_once(head, &mut slots), read_request(head));
+    region(&mut || {
+      black_box(parse_once(black_box(head), &mut slots));
+    });
+  }
+}
+
+fn recv_response_stateless(head: &[u8], relaxed: bool, region: &mut Region<'_>) {
+  #[allow(unused_imports)]
+  use stateless_fallback::*;
+  {
+    #[allow(unused_imports)]
+    use h1_proto::*;
+
+    let options = if relaxed {
+      ParseOptions::relaxed()
+    } else {
+      ParseOptions::strict()
+    };
+    let mut slots = HeaderSlots::<MAX_HEADERS>::new();
+    let parse_once = |buf: &[u8], slots: &mut HeaderSlots<MAX_HEADERS>| -> usize {
+      let parsed = parse_response_head_into(buf, slots, options)
+        .expect("the perf response head is valid")
+        .expect("the perf response head is complete");
+      let mut seen = usize::from(parsed.status_line().code) + parsed.status_line().reason.len();
+      for field in parsed.headers() {
+        seen += field.name_bytes().len() + field.value().len();
+      }
+      seen
+    };
+    let mut scratch = vec![0u8; head.len() + 1024];
+    assert_eq!(
+      parse_once(head, &mut slots),
+      read_response(head, &mut scratch)
+    );
+    region(&mut || {
+      black_box(parse_once(black_box(head), &mut slots));
+    });
+  }
+}
+
+/// Merge-base compatibility fallback when the base revision predates
+/// `h1_proto::HeaderSlots` and `parse_{request,response}_head_into`.
+///
+/// Inner-block `use h1_proto::*;` shadows these items whenever `h1-proto`
+/// exports them, and falls back to `Connection` on older merge-bases so A/B
+/// perf runs compile and compare cleanly on both sides.
+#[allow(dead_code)]
+mod stateless_fallback {
+  use super::write_minimal_request;
+  use h1_proto::{
+    Client, Connection, General, H1Error, HeadView, Item, RequestLine, Server, StartLine,
+    StatusLine,
+  };
+
+  pub struct HeaderSlots<const N: usize = 64>;
+
+  impl<const N: usize> HeaderSlots<N> {
+    pub const fn new() -> Self {
+      Self
+    }
+  }
+
+  impl<const N: usize> Default for HeaderSlots<N> {
+    fn default() -> Self {
+      Self::new()
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  pub struct ParseOptions;
+
+  impl ParseOptions {
+    pub const fn strict() -> Self {
+      Self
+    }
+
+    pub const fn relaxed() -> Self {
+      Self
+    }
+  }
+
+  pub struct FallbackField<'a> {
+    name: &'a str,
+    value: &'a [u8],
+  }
+
+  impl<'a> FallbackField<'a> {
+    pub const fn name_bytes(&self) -> &'a [u8] {
+      self.name.as_bytes()
+    }
+
+    pub const fn value(&self) -> &'a [u8] {
+      self.value
+    }
+  }
+
+  pub struct FallbackRequestHead<'a> {
+    request_line: RequestLine<'a>,
+    view: HeadView<'a>,
+  }
+
+  impl<'a> FallbackRequestHead<'a> {
+    pub const fn request_line(&self) -> RequestLine<'a> {
+      self.request_line
+    }
+
+    pub fn headers(&self) -> impl Iterator<Item = FallbackField<'a>> {
+      self
+        .view
+        .headers()
+        .map(|(name, value)| FallbackField { name, value })
+    }
+  }
+
+  pub struct FallbackResponseHead<'a> {
+    status_line: StatusLine<'a>,
+    view: HeadView<'a>,
+  }
+
+  impl<'a> FallbackResponseHead<'a> {
+    pub const fn status_line(&self) -> StatusLine<'a> {
+      self.status_line
+    }
+
+    pub fn headers(&self) -> impl Iterator<Item = FallbackField<'a>> {
+      self
+        .view
+        .headers()
+        .map(|(name, value)| FallbackField { name, value })
+    }
+  }
+
+  pub fn parse_request_head_into<'a, const N: usize>(
+    input: &'a [u8],
+    _slots: &mut HeaderSlots<N>,
+    _options: ParseOptions,
+  ) -> Result<Option<FallbackRequestHead<'a>>, H1Error> {
+    let mut conn = Connection::<Server, General>::new();
+    let mut items = conn.handle(input);
+    match items.next() {
+      Ok(Some(Item::Head {
+        view,
+        line: StartLine::Request(request_line),
+        ..
+      })) => Ok(Some(FallbackRequestHead { request_line, view })),
+      Ok(None) => Ok(None),
+      other => panic!("fallback server reading perf request head got {other:?}"),
+    }
+  }
+
+  pub fn parse_response_head_into<'a, const N: usize>(
+    input: &'a [u8],
+    _slots: &mut HeaderSlots<N>,
+    _options: ParseOptions,
+  ) -> Result<Option<FallbackResponseHead<'a>>, H1Error> {
+    let mut conn = Connection::<Client, General>::new();
+    let mut scratch = [0u8; 64];
+    write_minimal_request(&mut conn, &mut scratch);
+    let mut items = conn.handle(input);
+    match items.next() {
+      Ok(Some(Item::Head {
+        view,
+        line: StartLine::Status(status_line),
+        ..
+      })) => Ok(Some(FallbackResponseHead { status_line, view })),
+      Ok(None) => Ok(None),
+      other => panic!("fallback client reading perf response head got {other:?}"),
+    }
+  }
 }
 
 fn send_request(head: &[u8], region: &mut Region<'_>) {
