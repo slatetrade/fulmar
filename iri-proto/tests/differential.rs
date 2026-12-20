@@ -3,7 +3,7 @@
 //! Heavy exhaustive sweeps are marked `#[ignore]` and run in the dedicated
 //! `iri-corpus` CI job (`cargo test -p iri-proto --release --test differential -- --ignored`).
 
-use iri_proto::{Iri, IriError, IriErrorKind, IriHost, IriRef, uri, validate};
+use iri_proto::{Iri, IriError, IriErrorKind, IriHost, IriRef, ResolveError, uri, validate};
 
 /// Literal RFC 3987 §2.2 `ucschar` ranges (17 disjoint ranges).
 const RFC3987_UCSCHAR_RANGES: [(u32, u32); 17] = [
@@ -610,4 +610,266 @@ fn exhaustive_uri_to_iri_utf8_and_roundtrip() {
     IriHost::Ipv4("192.0.2.1")
   );
   assert!(ipv4_iri.is_ascii());
+}
+
+/// Independent literal RFC 3986 §5.2.4 `remove_dot_segments` reference oracle.
+fn oracle_remove_dot_segments(input: &str) -> String {
+  let mut inp = input.to_string();
+  let mut out = String::new();
+  while !inp.is_empty() {
+    if let Some(rest) = inp.strip_prefix("../") {
+      inp = rest.to_string();
+    } else if let Some(rest) = inp.strip_prefix("./") {
+      inp = rest.to_string();
+    } else if let Some(rest) = inp.strip_prefix("/./") {
+      inp = format!("/{rest}");
+    } else if inp == "/." {
+      inp = "/".to_string();
+    } else if let Some(rest) = inp.strip_prefix("/../") {
+      inp = format!("/{rest}");
+      if let Some(pos) = out.rfind('/') {
+        out.truncate(pos);
+      } else {
+        out.clear();
+      }
+    } else if inp == "/.." {
+      inp = "/".to_string();
+      if let Some(pos) = out.rfind('/') {
+        out.truncate(pos);
+      } else {
+        out.clear();
+      }
+    } else if inp == "." || inp == ".." {
+      inp.clear();
+    } else {
+      let split_at = if let Some(rest) = inp.strip_prefix('/') {
+        match rest.find('/') {
+          Some(i) => i + 1,
+          None => inp.len(),
+        }
+      } else {
+        inp.find('/').unwrap_or(inp.len())
+      };
+      out.push_str(&inp[..split_at]);
+      inp = inp[split_at..].to_string();
+    }
+  }
+  out
+}
+
+/// Independent literal RFC 3986 §5.2.2 + §5.2.3 resolution oracle.
+fn oracle_resolve(base: Iri<'_>, r: IriRef<'_>) -> Result<String, ResolveError> {
+  let (t_scheme, t_auth, t_path, t_query, t_frag) = if let Some(rs) = r.scheme() {
+    (
+      rs,
+      r.authority().map(|a| a.as_str()),
+      oracle_remove_dot_segments(r.path()),
+      r.query(),
+      r.fragment(),
+    )
+  } else if let Some(ra) = r.authority() {
+    (
+      base.scheme(),
+      Some(ra.as_str()),
+      oracle_remove_dot_segments(r.path()),
+      r.query(),
+      r.fragment(),
+    )
+  } else if r.path().is_empty() {
+    (
+      base.scheme(),
+      base.authority().map(|a| a.as_str()),
+      base.path().to_string(),
+      r.query().or_else(|| base.query()),
+      r.fragment(),
+    )
+  } else {
+    let raw_path = if r.path().starts_with('/') {
+      r.path().to_string()
+    } else if base.authority().is_some() && base.path().is_empty() {
+      format!("/{}", r.path())
+    } else if let Some(last_slash) = base.path().rfind('/') {
+      format!("{}{}", &base.path()[..=last_slash], r.path())
+    } else {
+      r.path().to_string()
+    };
+    (
+      base.scheme(),
+      base.authority().map(|a| a.as_str()),
+      oracle_remove_dot_segments(&raw_path),
+      r.query(),
+      r.fragment(),
+    )
+  };
+
+  if t_auth.is_none() && t_path.starts_with("//") {
+    return Err(ResolveError::AuthoritylessDoubleSlash);
+  }
+
+  let mut s = format!("{t_scheme}:");
+  if let Some(a) = t_auth {
+    s.push_str("//");
+    s.push_str(a);
+  }
+  s.push_str(&t_path);
+  if let Some(q) = t_query {
+    s.push('?');
+    s.push_str(q);
+  }
+  if let Some(f) = t_frag {
+    s.push('#');
+    s.push_str(f);
+  }
+  Ok(s)
+}
+
+/// Exhaustive cross-product RFC 3987 §6.5 / RFC 3986 §5.2 resolution grid
+/// verified against an independent literal RFC 3986 §5.2 oracle and full re-parse.
+#[test]
+#[ignore = "exhaustive IRI resolution grid; run via CI iri-corpus"]
+fn exhaustive_iri_resolution_grid() {
+  let bases = [
+    "http://résumé.example.org/b/c/d;p?q=\u{E000}#f",
+    "http://東京.jp/α/β/γ",
+    "http://東京.jp/α/β/",
+    "http://東京.jp/",
+    "http://東京.jp",
+    "http://ü:p@[::1]:8080/é/ü?q",
+    "http://192.0.2.1/a/b",
+    "file:///パス/ファイル",
+    "urn:é/ü/ö?q",
+    "s:é/ü",
+    "s:/é/ü",
+    "s:/",
+    "s:é",
+    "s:",
+  ];
+
+  let refs = [
+    "",
+    "#フラグ",
+    "?クエリ=\u{E000}",
+    "?クエリ#フラグ",
+    "g",
+    "./g",
+    "g/é",
+    "/g/é",
+    "//東京.jp/パス/../ア",
+    "//ü:p@bücher.de:8080/.//x",
+    "g?y=\u{E000}",
+    "g#s",
+    "g?y#s",
+    ";x",
+    "g;x",
+    "g;x?y#s",
+    ".",
+    "./",
+    "..",
+    "../",
+    "../g",
+    "../..",
+    "../../",
+    "../../g",
+    "../../../g",
+    "../../../../g",
+    "/./g",
+    "/../g",
+    "g.",
+    ".g",
+    "g..",
+    "..g",
+    "./../g",
+    "./g/.",
+    "g/./h",
+    "g/../h",
+    "g;x=1/./y",
+    "g;x=1/../y",
+    "g?y/./x",
+    "g?y/../x",
+    "g#s/./x",
+    "g#s/../x",
+    "%2e%2e/ö",
+    "%2e/é",
+    "/.//é",
+    "..//ö",
+    "/.//",
+    "../..//é",
+    "x:/.//é",
+    "x://ü/.//é",
+    "x:α/β/../γ?q=\u{E000}#f",
+    "http:g",
+  ];
+
+  let mut checked = 0usize;
+  let mut err_count = 0usize;
+  for base_s in bases {
+    let base = Iri::parse(base_s).expect("grid base must parse");
+    for ref_s in refs {
+      let r = IriRef::parse(ref_s).expect("grid ref must parse");
+      checked += 1;
+      let want = oracle_resolve(base, r);
+      let max_len = base.resolved_max_len(r);
+
+      match want {
+        Err(ResolveError::AuthoritylessDoubleSlash) => {
+          err_count += 1;
+          let mut empty = [];
+          assert_eq!(
+            base.resolve_into(r, &mut empty).unwrap_err(),
+            ResolveError::AuthoritylessDoubleSlash,
+            "{base_s} + {ref_s} (empty buf)"
+          );
+          let mut buf = vec![0u8; max_len];
+          assert_eq!(
+            base.resolve_into(r, &mut buf).unwrap_err(),
+            ResolveError::AuthoritylessDoubleSlash,
+            "{base_s} + {ref_s}"
+          );
+          #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+          assert_eq!(
+            base.resolve_to_string(r),
+            Err(ResolveError::AuthoritylessDoubleSlash)
+          );
+        }
+        Err(other) => panic!("unexpected oracle error {other:?}"),
+        Ok(expected) => {
+          assert!(
+            max_len >= expected.len(),
+            "resolved_max_len {max_len} < {} for {base_s} + {ref_s}",
+            expected.len()
+          );
+          let mut buf = vec![0u8; max_len];
+          let resolved = base
+            .resolve_into(r, &mut buf)
+            .unwrap_or_else(|e| panic!("{base_s} + {ref_s} failed: {e}"));
+          assert_eq!(resolved.as_str(), expected, "{base_s} + {ref_s}");
+
+          let reparsed = Iri::parse(resolved.as_str()).expect("resolved IRI must parse");
+          assert_eq!(resolved.scheme(), reparsed.scheme());
+          assert_eq!(resolved.authority(), reparsed.authority());
+          assert_eq!(
+            resolved.authority().map(|a| a.userinfo()),
+            reparsed.authority().map(|a| a.userinfo())
+          );
+          assert_eq!(
+            resolved.authority().map(|a| a.host()),
+            reparsed.authority().map(|a| a.host())
+          );
+          assert_eq!(
+            resolved.authority().map(|a| a.port_str()),
+            reparsed.authority().map(|a| a.port_str())
+          );
+          assert_eq!(resolved.path(), reparsed.path());
+          assert_eq!(resolved.query(), reparsed.query());
+          assert_eq!(resolved.fragment(), reparsed.fragment());
+          assert_eq!(resolved.is_ascii(), reparsed.is_ascii());
+
+          #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+          assert_eq!(base.resolve_to_string(r), Ok(expected));
+        }
+      }
+    }
+  }
+  assert_eq!(checked, bases.len() * refs.len());
+  assert!(err_count > 0, "grid must exercise AuthoritylessDoubleSlash");
 }

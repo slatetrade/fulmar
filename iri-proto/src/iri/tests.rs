@@ -824,3 +824,140 @@ fn heap_uri_and_iri_conversion_helpers() {
     Cow::Owned(ref s) if s == "/Dürst?\u{E000}"
   ));
 }
+
+#[test]
+fn table_c_iri_reference_resolution_vectors() {
+  use crate::error::ResolveError;
+
+  let ok_cases: [(&str, &str, &str); 7] = [
+    (
+      "http://résumé.example.org/b/c/d;p?q",
+      "g/é",
+      "http://résumé.example.org/b/c/g/é",
+    ),
+    (
+      "http://résumé.example.org/α/β/γ",
+      "../δ",
+      "http://résumé.example.org/α/δ",
+    ),
+    (
+      "http://résumé.example.org/α/β",
+      "//東京.jp/パス/../ア",
+      "http://東京.jp/ア",
+    ),
+    ("s:é", "//ü/.//x", "s://ü//x"),
+    ("http://a/é/ü", "%2e%2e/ö", "http://a/é/%2e%2e/ö"),
+    ("http://é", "g", "http://é/g"),
+    ("http://a/b?q=\u{E000}#é", "", "http://a/b?q=\u{E000}"),
+  ];
+
+  for (base_s, ref_s, want) in ok_cases {
+    let base = Iri::parse(base_s).unwrap();
+    let reference = IriRef::parse(ref_s).unwrap();
+    let max_len = base.resolved_max_len(reference);
+    assert!(max_len >= want.len(), "{base_s} + {ref_s}");
+
+    // Short buffer returns BufferTooSmall without mutating out.
+    let mut short = [0xCCu8; 256];
+    let err = base
+      .resolve_into(reference, &mut short[..max_len - 1])
+      .unwrap_err();
+    assert_eq!(
+      err,
+      ResolveError::BufferTooSmall(crate::BufferTooSmall {
+        need: max_len,
+        have: max_len - 1,
+      })
+    );
+    assert!(short[..max_len - 1].iter().all(|&b| b == 0xCC));
+
+    let mut buf = [0u8; 256];
+    let resolved = base.resolve_into(reference, &mut buf[..max_len]).unwrap();
+    assert_eq!(resolved.as_str(), want, "{base_s} + {ref_s}");
+
+    let reparsed = Iri::parse(resolved.as_str()).unwrap();
+    assert_eq!(resolved.scheme(), reparsed.scheme());
+    assert_eq!(resolved.authority(), reparsed.authority());
+    assert_eq!(
+      resolved.authority().map(|a| a.host()),
+      reparsed.authority().map(|a| a.host())
+    );
+    assert_eq!(resolved.path(), reparsed.path());
+    assert_eq!(resolved.query(), reparsed.query());
+    assert_eq!(resolved.fragment(), reparsed.fragment());
+    assert_eq!(resolved.is_ascii(), reparsed.is_ascii());
+  }
+
+  // AuthoritylessDoubleSlash takes precedence over BufferTooSmall, even with empty out.
+  for (base_s, ref_s) in [("http://a/b", "x:/.//é"), ("s:é/ü", "..//ö")] {
+    let base = Iri::parse(base_s).unwrap();
+    let reference = IriRef::parse(ref_s).unwrap();
+    let mut empty = [];
+    assert_eq!(
+      base.resolve_into(reference, &mut empty).unwrap_err(),
+      ResolveError::AuthoritylessDoubleSlash,
+      "{base_s} + {ref_s}"
+    );
+    let mut untouched = [0x77u8; 64];
+    assert_eq!(
+      base.resolve_into(reference, &mut untouched).unwrap_err(),
+      ResolveError::AuthoritylessDoubleSlash
+    );
+    assert!(untouched.iter().all(|&b| b == 0x77));
+  }
+
+  // Popping all non-ASCII segments restores `is_ascii() == true`.
+  let base = Iri::parse("http://example.com/é/ü").unwrap();
+  let reference = IriRef::parse("../../ascii").unwrap();
+  let mut buf = [0u8; 64];
+  let resolved = base.resolve_into(reference, &mut buf).unwrap();
+  assert_eq!(resolved.as_str(), "http://example.com/ascii");
+  assert!(resolved.is_ascii());
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn heap_resolve_to_string() {
+  use crate::error::ResolveError;
+
+  let base = Iri::parse("http://résumé.example.org/α/β/γ").unwrap();
+  let reference = IriRef::parse("../δ?q=\u{E000}#f").unwrap();
+  assert_eq!(
+    base.resolve_to_string(reference),
+    Ok(std::string::String::from(
+      "http://résumé.example.org/α/δ?q=\u{E000}#f"
+    ))
+  );
+
+  let base2 = Iri::parse("http://a/b").unwrap();
+  let bad = IriRef::parse("x:/.//é").unwrap();
+  assert_eq!(
+    base2.resolve_to_string(bad),
+    Err(ResolveError::AuthoritylessDoubleSlash)
+  );
+
+  // Relative merge producing authorityless `//` fails before allocating.
+  let base3 = Iri::parse("s:/.//tail").unwrap();
+  let rel_bad = IriRef::parse("g").unwrap();
+  assert_eq!(
+    base3.resolve_to_string(rel_bad),
+    Err(ResolveError::AuthoritylessDoubleSlash)
+  );
+
+  // Distinct lifetimes + long ASCII authority on non-ASCII base.
+  let mut long_base = std::string::String::from("s://");
+  for _ in 0..256 {
+    long_base.push('a');
+  }
+  long_base.push_str("/é");
+  let base_owned = Iri::parse(&long_base).unwrap();
+  let ref_owned = std::string::String::from("g");
+  let reference = IriRef::parse(&ref_owned).unwrap();
+  assert_eq!(
+    base_owned.resolved_max_len(reference),
+    long_base.len() + ref_owned.len()
+  );
+  let resolved = base_owned.resolve_to_string(reference).unwrap();
+  assert!(resolved.ends_with("/g"));
+  assert_eq!(resolved.len(), 4 + 256 + 2);
+}

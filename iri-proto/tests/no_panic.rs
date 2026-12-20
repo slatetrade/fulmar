@@ -21,7 +21,8 @@
 //! - zero-reparse `From<uri_proto::*>` upcasts;
 //! - `has_bidi_format_chars` across `Iri`, `IriRef`, and `IriAuthority`;
 //! - RFC 3987 §3.1 IRI-to-URI (`uri_len`, `as_uri`, `write_uri_into`, `to_uri_into`);
-//! - RFC 3987 §3.2 URI-to-IRI (`from_uri_len`, `from_uri_into`).
+//! - RFC 3987 §3.2 URI-to-IRI (`from_uri_len`, `from_uri_into`);
+//! - RFC 3987 §6.5 / RFC 3986 §5.2 reference resolution (`resolved_max_len`, `resolve_into`).
 //!
 //! **What is NOT shimmed:**
 //! - `Display` and `Debug` implementations (`core::fmt::Formatter` internals);
@@ -55,7 +56,7 @@ macro_rules! no_panic_shim {
 }
 
 use core::hint::black_box;
-use iri_proto::{Iri, IriAuthority, IriHost, IriRef, uri, validate};
+use iri_proto::{Iri, IriAuthority, IriHost, IriRef, ResolveError, uri, validate};
 
 fn authority_sum(auth: IriAuthority<'_>) -> usize {
   let mut sum = auth.as_str().len();
@@ -479,6 +480,80 @@ fn iri_uri_conversions_are_panic_free() {
     ));
     let _ = black_box(shim_iri_ref_from_uri_into(
       black_box(s),
+      black_box(tiny.as_mut_slice()),
+    ));
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Iri::resolved_max_len`.
+  fn shim_iri_resolved_max_len(base: &str, reference: &str) -> usize {
+    let b = match Iri::parse(base) {
+      Ok(b) => b,
+      Err(err) => return err.at(),
+    };
+    let r = match IriRef::parse(reference) {
+      Ok(r) => r,
+      Err(err) => return err.at(),
+    };
+    b.resolved_max_len(r)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Iri::resolve_into`.
+  fn shim_iri_resolve_into(base: &str, reference: &str, out: &mut [u8]) -> usize {
+    let b = match Iri::parse(base) {
+      Ok(b) => b,
+      Err(err) => return err.at(),
+    };
+    let r = match IriRef::parse(reference) {
+      Ok(r) => r,
+      Err(err) => return err.at(),
+    };
+    match b.resolve_into(r, out) {
+      Ok(res) => {
+        let mut sum = res.as_str().len().wrapping_add(usize::from(res.is_ascii()));
+        if let Some(auth) = res.authority() {
+          sum = sum.wrapping_add(authority_sum(auth));
+        }
+        sum
+      }
+      Err(ResolveError::BufferTooSmall(err)) => err.need,
+      Err(ResolveError::AuthoritylessDoubleSlash) => 1,
+      Err(_) => 2,
+    }
+  }
+}
+
+#[test]
+fn iri_resolution_is_panic_free() {
+  let mut out = [0u8; 128];
+  let mut tiny = [0u8; 2];
+
+  for (base, reference) in [
+    ("http://résumé.example.org/α/β/γ", "../δ"),
+    ("http://résumé.example.org/α/β", "//東京.jp/パス/../ア"),
+    ("http://a/b", "x:/.//é"),
+    ("s:é", "//ü/.//x"),
+    ("s:é/ü", "..//ö"),
+    ("http://é", "g"),
+    ("http://a/b?q=\u{E000}#é", ""),
+    ("1bad", "x"),
+    ("http://a/b", "é:bad"),
+  ] {
+    let _ = black_box(shim_iri_resolved_max_len(
+      black_box(base),
+      black_box(reference),
+    ));
+    let _ = black_box(shim_iri_resolve_into(
+      black_box(base),
+      black_box(reference),
+      black_box(out.as_mut_slice()),
+    ));
+    let _ = black_box(shim_iri_resolve_into(
+      black_box(base),
+      black_box(reference),
       black_box(tiny.as_mut_slice()),
     ));
   }
