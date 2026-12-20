@@ -822,15 +822,23 @@ pub(crate) fn decode_and_cache(
   Ok(())
 }
 
-/// Huffman-free pre-scan used by [`try_populate_cache`] only when the raw encoded
-/// body could plausibly outgrow `scratch` (`max_huffman_decoded_len(body) > scratch.len()`).
-/// Sums [`huffman_upper_bound`] across all lines without running the Huffman DFA,
-/// returning `Ok(false)` as soon as line count or cumulative Huffman upper bound
-/// cannot fit so uncacheable later sections incur zero Huffman transitions.
+#[inline]
+const fn cached_span_fits(src: CachedSrc) -> bool {
+  match src {
+    CachedSrc::Raw { start, len } => start <= MAX_SPAN && len <= MAX_SPAN,
+    _ => true,
+  }
+}
+
+/// Huffman-free pre-scan used by [`try_populate_cache`] whenever a section could
+/// exceed [`SECTION_CACHE_CAP`], `MAX_SPAN`, or `scratch` capacity. Sums
+/// [`huffman_upper_bound`] and checks line count and raw span bounds without
+/// running the Huffman DFA, returning `Ok(false)` as soon as any cache limit
+/// cannot hold so uncacheable later sections incur zero Huffman transitions.
 fn section_fits_cache(
   input: &[u8],
   start_pos: usize,
-  scratch_len: usize,
+  scratch_cap: usize,
 ) -> Result<bool, QpackError> {
   let mut pos = start_pos;
   let mut lines: usize = 0;
@@ -840,8 +848,11 @@ fn section_fits_cache(
       return Ok(false);
     }
     let (name_src, value_src) = parse_line_cached(input, &mut pos)?;
+    if !cached_span_fits(name_src) || !cached_span_fits(value_src) {
+      return Ok(false);
+    }
     huff_total = huff_total.saturating_add(huffman_upper_bound(name_src, value_src));
-    if huff_total > scratch_len {
+    if huff_total > scratch_cap {
       return Ok(false);
     }
     lines = lines.saturating_add(1);
@@ -852,13 +863,13 @@ fn section_fits_cache(
 /// Opportunistically decodes and caches a non-first QPACK field section (e.g.
 /// post-interim response or trailers) in a single pass.
 ///
-/// When the encoded body could outgrow `scratch`, runs a Huffman-free
-/// [`section_fits_cache`] pre-check so an uncacheable tight-scratch section bails
-/// out with zero Huffman DFA transitions and lets the caller's existing streaming
-/// validator handle it once. Bails out immediately on any span exceeding `32_767`
-/// or local `Buffer`/`InvalidString` limit, marking `cache` uncacheable. Wire
-/// QPACK errors encountered before bailout are returned immediately
-/// (`QPACK_DECOMPRESSION_FAILED`).
+/// Whenever the encoded body could exceed [`SECTION_CACHE_CAP`] lines, `MAX_SPAN`,
+/// or `scratch` capacity, runs the Huffman-free [`section_fits_cache`] pre-check
+/// so an uncacheable later section bails out with zero Huffman DFA transitions and
+/// lets the caller's existing streaming validator handle it once. Bails out
+/// immediately on any local `Buffer`/`InvalidString` limit, marking `cache`
+/// uncacheable. Wire QPACK errors encountered before bailout are returned
+/// immediately (`QPACK_DECOMPRESSION_FAILED`).
 pub(crate) fn try_populate_cache(
   input: &[u8],
   scratch: &mut [u8],
@@ -867,8 +878,11 @@ pub(crate) fn try_populate_cache(
   cache.clear();
   let mut pos = read_prefix(input)?;
   let body_len = input.len().saturating_sub(pos);
-  if max_huffman_decoded_len(body_len) > scratch.len()
-    && !section_fits_cache(input, pos, scratch.len())?
+  let scratch_cap = scratch.len().min(MAX_SPAN);
+  if (body_len > SECTION_CACHE_CAP
+    || input.len() > MAX_SPAN
+    || max_huffman_decoded_len(body_len) > scratch_cap)
+    && !section_fits_cache(input, pos, scratch_cap)?
   {
     cache.state = CacheState::Uncacheable {
       acc_end: input.len(),

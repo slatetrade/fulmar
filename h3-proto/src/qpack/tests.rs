@@ -1101,4 +1101,59 @@ mod decode_tests {
     // Tight-scratch pre-check bails out before decoding any Huffman line into `scratch`.
     assert!(scratch.iter().all(|&b| b == 0xAA));
   }
+
+  #[test]
+  fn try_populate_cache_bails_before_huffman_on_over_cap_with_ample_scratch() {
+    use crate::qpack::{
+      SECTION_CACHE_CAP, SectionCache, field_lines_from_cache, try_populate_cache,
+    };
+
+    // Each line is 15 bytes: raw 3-byte name `xNN` + 10 Huffman zero octets (16 '0's).
+    // 64 lines fit (960 B body, 1,088 B upper bound <= 2,048 B scratch); 65 lines exceed
+    // SECTION_CACHE_CAP and must bail out before touching `scratch`.
+    let mut at_cap = [0u8; 2 + SECTION_CACHE_CAP * 15];
+    for i in 0..SECTION_CACHE_CAP {
+      let off = 2 + i * 15;
+      at_cap[off] = 0x23;
+      at_cap[off + 1] = b'x';
+      at_cap[off + 2] = b'0' + (i / 10) as u8;
+      at_cap[off + 3] = b'0' + (i % 10) as u8;
+      at_cap[off + 4] = 0x8a;
+    }
+
+    let mut cache = SectionCache::empty();
+    let mut scratch = [0xAAu8; 2048];
+    assert_eq!(
+      try_populate_cache(&at_cap, &mut scratch, &mut cache),
+      Ok(())
+    );
+    assert!(cache.has_lines_for(at_cap.len()));
+    let lines = cache.lines_for(at_cap.len()).unwrap();
+    assert_eq!(lines.len(), SECTION_CACHE_CAP);
+    let mut iter = field_lines_from_cache(&at_cap, &scratch, lines);
+    for _ in 0..SECTION_CACHE_CAP {
+      let p = iter.next().unwrap().unwrap();
+      assert_eq!(p.value(), "0000000000000000");
+    }
+    assert!(iter.next().unwrap().is_none());
+
+    let mut over_cap = [0u8; 2 + (SECTION_CACHE_CAP + 1) * 15];
+    over_cap[..at_cap.len()].copy_from_slice(&at_cap);
+    let last = at_cap.len();
+    over_cap[last] = 0x23;
+    over_cap[last + 1] = b'x';
+    over_cap[last + 2] = b'6';
+    over_cap[last + 3] = b'4';
+    over_cap[last + 4] = 0x8a;
+
+    scratch.fill(0xAA);
+    assert_eq!(
+      try_populate_cache(&over_cap, &mut scratch, &mut cache),
+      Ok(())
+    );
+    assert!(!cache.has_lines_for(over_cap.len()));
+    assert!(cache.is_prepared(over_cap.len()));
+    // Capacity pre-check bailed out before decoding a single Huffman field into `scratch`.
+    assert!(scratch.iter().all(|&b| b == 0xAA));
+  }
 }

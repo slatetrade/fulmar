@@ -14406,3 +14406,96 @@ fn tight_scratch_trailer_fallback_valid_and_malformed_padding_parity() {
     }
   }
 }
+
+#[test]
+fn over_cap_trailers_and_post_interim_responses_succeed_on_live_and_drop() {
+  // Exercises 64-field (cached) and 65-field (over-cap precheck bailout) Huffman sections
+  // with ample 2,048 B scratch on both trailing HEADERS and post-interim responses across
+  // live `Frames::next` and drop-drain.
+  let id = StreamId::new(0);
+  for count in [64usize, 65usize] {
+    let mut trailers_qpack = std::vec![0x00, 0x00];
+    let mut resp_qpack = std::vec![0x00, 0x00, 0xd9]; // :status: 200
+    for i in 0..count {
+      let d1 = b'0' + (i / 10) as u8;
+      let d0 = b'0' + (i % 10) as u8;
+      let mut line = [0u8; 15];
+      line[0] = 0x23;
+      line[1] = b'x';
+      line[2] = d1;
+      line[3] = d0;
+      line[4] = 0x8a;
+      trailers_qpack.extend_from_slice(&line);
+      if i + 1 < count {
+        resp_qpack.extend_from_slice(&line);
+      }
+    }
+    let trailers_frame = headers_frame_from_qpack(&trailers_qpack);
+    let post_interim_wire = interim_then_malformed_interim(&resp_qpack);
+
+    for drop_only in [false, true] {
+      let mut scratch = std::vec![0u8; 2048];
+      let (mut h, bytes) = general_client_with_trailing(id, &trailers_frame);
+      {
+        let mut frames = h
+          .client
+          .handle_stream(id, &bytes, &mut scratch)
+          .expect("iter");
+        if !drop_only {
+          assert!(matches!(frames.next(), Ok(Some(Frame::Data(_)))));
+          match frames.next().expect("ok").expect("trailers") {
+            Frame::Trailers(mut hs) => {
+              let mut seen = 0usize;
+              while let Some(p) = hs.next().unwrap() {
+                assert_eq!(p.value(), "0000000000000000");
+                seen += 1;
+              }
+              assert_eq!(seen, count);
+            }
+            _ => panic!("expected Frame::Trailers (count={count})"),
+          }
+          assert!(frames.next().unwrap().is_none());
+        }
+      }
+      assert!(
+        !h.client.is_failed(),
+        "trailers count={count} drop={drop_only}"
+      );
+
+      let mut h2 = general_client_after_open(id);
+      {
+        let mut frames = h2
+          .client
+          .handle_stream(id, &post_interim_wire, &mut scratch)
+          .expect("iter");
+        if !drop_only {
+          assert!(matches!(
+            frames.next(),
+            Ok(Some(Frame::Response { interim: true, .. }))
+          ));
+          match frames.next().expect("ok").expect("final") {
+            Frame::Response {
+              interim: false,
+              headers: mut hs,
+            } => {
+              let p0 = hs.next().unwrap().unwrap();
+              assert_eq!((p0.name(), p0.value()), (":status", "200"));
+              let mut seen = 1usize;
+              while let Some(p) = hs.next().unwrap() {
+                assert_eq!(p.value(), "0000000000000000");
+                seen += 1;
+              }
+              assert_eq!(seen, count);
+            }
+            _ => panic!("expected final Frame::Response (count={count})"),
+          }
+          assert!(frames.next().unwrap().is_none());
+        }
+      }
+      assert!(
+        !h2.client.is_failed(),
+        "post-interim count={count} drop={drop_only}"
+      );
+    }
+  }
+}
