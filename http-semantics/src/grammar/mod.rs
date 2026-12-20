@@ -12,7 +12,9 @@
 //! validated ASCII by the time it reaches them, and they enforce the RFC 3986
 //! grammar that RFC 9112 §3.2 builds request-target forms out of.
 
-/// Evaluates RFC 9110 §5.6.2 `tchar` at compile time to populate [`TCHAR_TABLE`].
+/// Evaluates RFC 9110 §5.6.2 `tchar` at compile time to populate `TCHAR_TABLE`
+/// (and directly under Miri to avoid per-byte slice-splitting overhead in the
+/// interpreter).
 const fn tchar_bit(b: u8) -> bool {
   matches!(
     b,
@@ -22,6 +24,7 @@ const fn tchar_bit(b: u8) -> bool {
 }
 
 /// 256-entry lookup table for RFC 9110 §5.6.2 `tchar`.
+#[cfg(not(miri))]
 #[rustfmt::skip]
 const TCHAR_TABLE: [bool; 256] = [
   tchar_bit(0x00), tchar_bit(0x01), tchar_bit(0x02), tchar_bit(0x03), tchar_bit(0x04), tchar_bit(0x05), tchar_bit(0x06), tchar_bit(0x07), tchar_bit(0x08), tchar_bit(0x09), tchar_bit(0x0a), tchar_bit(0x0b), tchar_bit(0x0c), tchar_bit(0x0d), tchar_bit(0x0e), tchar_bit(0x0f),
@@ -46,9 +49,16 @@ const TCHAR_TABLE: [bool; 256] = [
 /// methods, transfer codings, `Connection` / `Upgrade` list elements).
 #[inline]
 pub const fn is_token_byte(b: u8) -> bool {
-  match TCHAR_TABLE.split_at_checked(b as usize) {
-    Some((_, [hit, ..])) => *hit,
-    _ => false,
+  #[cfg(miri)]
+  {
+    tchar_bit(b)
+  }
+  #[cfg(not(miri))]
+  {
+    match TCHAR_TABLE.split_at_checked(b as usize) {
+      Some((_, [hit, ..])) => *hit,
+      _ => false,
+    }
   }
 }
 
@@ -322,26 +332,31 @@ pub fn is_valid_authority(s: &str) -> bool {
 /// bytes) from `at`, returning where the next element begins.
 #[inline]
 pub fn skip_ows(value: &[u8], at: usize) -> usize {
-  let Some(rest) = value.get(at..) else {
+  let Some(mut rest) = value.get(at..) else {
     return at;
   };
-  let skipped = rest
-    .iter()
-    .position(|&b| b != b' ' && b != b'\t')
-    .unwrap_or(rest.len());
-  at.saturating_add(skipped)
+  while let Some((&b, tail)) = rest.split_first() {
+    if b != b' ' && b != b'\t' {
+      break;
+    }
+    rest = tail;
+  }
+  value.len().saturating_sub(rest.len())
 }
 
 /// The end of the RFC 9110 §5.6.2 `token` starting at `at`, or `None` when there
 /// is not one — `token = 1*tchar`, so an empty run is not a token.
 #[inline]
 pub fn token_end(value: &[u8], at: usize) -> Option<usize> {
-  let rest = value.get(at..)?;
-  let len = rest
-    .iter()
-    .position(|&b| !is_token_byte(b))
-    .unwrap_or(rest.len());
-  (len > 0).then_some(at.saturating_add(len))
+  let mut rest = value.get(at..)?;
+  let start_len = rest.len();
+  while let Some((&b, tail)) = rest.split_first() {
+    if !is_token_byte(b) {
+      break;
+    }
+    rest = tail;
+  }
+  (rest.len() < start_len).then_some(value.len().saturating_sub(rest.len()))
 }
 
 /// Where a RFC 9110 §5.6.4 `quoted-string` scan got to.
@@ -2317,14 +2332,16 @@ fn param_value_at(value: &[u8], at: usize, syntax: ParamSyntax) -> Option<usize>
 /// defaulted.
 #[inline]
 fn raw_run_end(value: &[u8], at: usize) -> usize {
-  let Some(rest) = value.get(at..) else {
+  let Some(mut rest) = value.get(at..) else {
     return at;
   };
-  let len = rest
-    .iter()
-    .position(|&b| matches!(b, b';' | b','))
-    .unwrap_or(rest.len());
-  at.saturating_add(len)
+  while let Some((&b, tail)) = rest.split_first() {
+    if matches!(b, b';' | b',') {
+      break;
+    }
+    rest = tail;
+  }
+  value.len().saturating_sub(rest.len())
 }
 
 /// Where the run at `at` ends when no RFC 9110 §5.6.4 quoted-string is ADMITTED
@@ -2362,11 +2379,16 @@ fn raw_run_end(value: &[u8], at: usize) -> usize {
 /// holds this comma inside a quoted-string, which is [`refused_member_end`].
 #[inline]
 fn raw_comma_end(value: &[u8], at: usize) -> usize {
-  let Some(rest) = value.get(at..) else {
+  let Some(mut rest) = value.get(at..) else {
     return at;
   };
-  let len = rest.iter().position(|&b| b == b',').unwrap_or(rest.len());
-  at.saturating_add(len)
+  while let Some((&b, tail)) = rest.split_first() {
+    if b == b',' {
+      break;
+    }
+    rest = tail;
+  }
+  value.len().saturating_sub(rest.len())
 }
 
 /// The RFC 9110 §5.6.4 positions the readings of one run stand in at an
