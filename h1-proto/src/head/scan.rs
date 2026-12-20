@@ -291,7 +291,7 @@ pub(crate) fn skip_leading_empty_lines(input: &[u8]) -> Result<usize, H1Error> {
 }
 
 /// In-flight state carried from [`scan_head_from_buffer`]'s leaf SWAR loop
-/// into its outlined `memspan` continuation when a line exceeds 128 bytes.
+/// into its outlined `memspan` continuation when a line exceeds 192 bytes.
 #[cfg(feature = "memspan")]
 struct ScanCursor {
   /// Offset just past the start line's CRLF.
@@ -307,7 +307,7 @@ struct ScanCursor {
 }
 
 /// Outlined `memspan` tail of [`scan_head_from_buffer`] entered once any line
-/// exceeds the 128-byte inline SWAR prefix, hoisting [`Tier::current`] once
+/// exceeds the 192-byte inline SWAR prefix, hoisting [`Tier::current`] once
 /// for that line and every remaining line in the head.
 #[cfg(feature = "memspan")]
 #[inline]
@@ -373,7 +373,7 @@ fn scan_head_from_buffer_memspan_loop<'a>(
 }
 
 /// Cold `memspan` entry for [`scan_head_from_buffer`] when the start line
-/// itself has no CR/LF within its first 128 bytes.
+/// itself has no CR/LF within its first 192 bytes.
 #[cfg(feature = "memspan")]
 #[cold]
 #[inline(never)]
@@ -412,7 +412,7 @@ fn scan_head_from_buffer_memspan_start<'a>(
 }
 
 /// Cold `memspan` continuation for [`scan_head_from_buffer`] entered on the
-/// first field line whose CR/LF lies past its first 128 bytes.
+/// first field line whose CR/LF lies past its first 192 bytes.
 #[cfg(feature = "memspan")]
 #[cold]
 #[inline(never)]
@@ -661,7 +661,7 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
 }
 
 /// Leaf 64-bit SWAR counterpart of [`scan_field`] for lines already proven
-/// shorter than 128 bytes.
+/// shorter than 192 bytes.
 #[cfg(feature = "memspan")]
 #[inline]
 fn scan_field_swar(
@@ -682,7 +682,7 @@ fn scan_field_swar(
 }
 
 /// Leaf SWAR/LUT counterpart of [`fold_connection_options`] for short lines
-/// (`value.len() < 128`).
+/// (`value.len() < 192`).
 #[cfg(feature = "memspan")]
 fn fold_connection_options_swar(key: &mut KeyFields, value: &[u8]) {
   match value.len() {
@@ -1193,7 +1193,7 @@ mod heap_tests {
 
   #[test]
   fn scan_head_from_buffer_long_lines_match_two_step_scan() {
-    // Long start-line (> 128 B) transitions on the start line itself.
+    // Long start-line (> 192 B) transitions on the start line itself.
     let mut long_start = std::vec::Vec::from(&b"GET /"[..]);
     long_start.resize(260, b'p');
     long_start.extend_from_slice(b" HTTP/1.1\r\nHost: example.com\r\nX-Long: ");
@@ -1225,10 +1225,10 @@ mod heap_tests {
     assert_eq!(walked[2].1.len(), 320);
 
     // Deferred syntax error on a short header followed by a bare LF inside a
-    // long line (> 128 B) must still report the bare LF immediately.
+    // long line (> 192 B) must still report the bare LF immediately.
     let mut bad_then_bare_lf =
       std::vec::Vec::from(&b"GET / HTTP/1.1\r\nBad Name: v\r\nX-Long: "[..]);
-    bad_then_bare_lf.extend(core::iter::repeat_n(b'z', 180));
+    bad_then_bare_lf.extend(core::iter::repeat_n(b'z', 220));
     bad_then_bare_lf.push(b'\n');
     assert_eq!(
       scan_head_from_buffer(&bad_then_bare_lf).unwrap_err(),
@@ -1239,7 +1239,7 @@ mod heap_tests {
     // line (< MAX_HEAD_BYTES) still returns Ok(None).
     let mut bad_then_partial =
       std::vec::Vec::from(&b"GET / HTTP/1.1\r\nBad Name: v\r\nX-Long: "[..]);
-    bad_then_partial.extend(core::iter::repeat_n(b'z', 200));
+    bad_then_partial.extend(core::iter::repeat_n(b'z', 240));
     assert!(scan_head_from_buffer(&bad_then_partial).unwrap().is_none());
 
     // Once the terminator arrives, the deferred error from before the long-line

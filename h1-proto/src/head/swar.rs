@@ -115,15 +115,15 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
 }
 
 /// Number of 8-byte SWAR chunks scanned inline before handing a long search to
-/// `memspan::skip_until` / `memspan::skip_until_with` (16 × 8 = 128 bytes).
-/// Covers standard HTTP/1.1 header lines (15–125 bytes) with one tight loop
-/// and no unroll bloat.
+/// `memspan::skip_until` / `memspan::skip_until_with` (24 × 8 = 192 bytes).
+/// Covers standard HTTP/1.1 header lines (including 120–160 byte browser
+/// `User-Agent` and `Accept` lines) with one tight loop and no unroll bloat.
 #[cfg(feature = "memspan")]
-const MEMSPAN_FIND_PREFIX_CHUNKS: usize = 16;
+const MEMSPAN_FIND_PREFIX_CHUNKS: usize = 24;
 
 /// Byte width of the inline SWAR prefix (`MEMSPAN_FIND_PREFIX_CHUNKS * 8`).
 #[cfg(feature = "memspan")]
-const MEMSPAN_FIND_PREFIX_BYTES: usize = 128;
+const MEMSPAN_FIND_PREFIX_BYTES: usize = 192;
 
 /// Minimum field-value length before [`validate_field_value_with`] enters
 /// `memspan::skip_field_content_with`. Below 256 bytes, inline 64-bit SWAR
@@ -133,7 +133,7 @@ const MEMSPAN_FIND_PREFIX_BYTES: usize = 128;
 pub(crate) const MEMSPAN_FIELD_VALUE_MIN: usize = 256;
 
 /// Outlined `memspan` single-byte tail search entered only when the inline
-/// 128-byte SWAR prefix finds no match in a longer slice.
+/// 192-byte SWAR prefix finds no match in a longer slice.
 #[cfg(feature = "memspan")]
 #[cold]
 #[inline(never)]
@@ -149,7 +149,7 @@ fn find_byte_memspan_tail(bytes: &[u8], base: usize, needle: u8) -> Option<usize
 
 /// Finds the first occurrence of `needle` in `bytes`.
 ///
-/// Under `feature = "memspan"`, probes up to 128 bytes with inline 64-bit SWAR
+/// Under `feature = "memspan"`, probes up to 192 bytes with inline 64-bit SWAR
 /// and resolves the SIMD dispatch tier lazily inside the outlined tail only
 /// when a longer slice misses in its prefix.
 #[inline]
@@ -206,7 +206,7 @@ fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
   None
 }
 
-/// Outlined `memspan` CR/LF tail search entered only when the inline 128-byte
+/// Outlined `memspan` CR/LF tail search entered only when the inline 192-byte
 /// SWAR prefix finds no match in a longer slice.
 #[cfg(feature = "memspan")]
 #[cold]
@@ -221,19 +221,19 @@ fn find_cr_or_lf_memspan_tail(tier: memspan::Tier, bytes: &[u8], base: usize) ->
   found.map(|pos| base.wrapping_add(pos))
 }
 
-/// Outcome of scanning the inline 128-byte SWAR prefix inside a leaf loop
+/// Outcome of scanning the inline 192-byte SWAR prefix inside a leaf loop
 /// before handing a longer line off to the outlined `memspan` tail.
 #[cfg(feature = "memspan")]
 pub(crate) enum ShortFind {
-  /// Found a matching byte at this offset within the first 128 bytes.
+  /// Found a matching byte at this offset within the first 192 bytes.
   Found(usize),
-  /// Slice ended within 128 bytes with no matching byte.
+  /// Slice ended within 192 bytes with no matching byte.
   NotFound,
-  /// Slice exceeded 128 bytes with no matching byte in the inline prefix.
+  /// Slice exceeded 192 bytes with no matching byte in the inline prefix.
   Long,
 }
 
-/// Probes the first 128 bytes of `bytes` for `b'\r'` or `b'\n'` inside a leaf
+/// Probes the first 192 bytes of `bytes` for `b'\r'` or `b'\n'` inside a leaf
 /// SWAR loop with no out-of-line calls, returning [`ShortFind::Long`] when a
 /// longer slice has no CR/LF in its prefix.
 #[cfg(feature = "memspan")]
@@ -664,8 +664,8 @@ mod tests {
   #[test]
   fn simd_width_scanners_handle_all_boundaries() {
     let tier = Tier::current();
-    const LENS: [usize; 18] = [
-      0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 128, 191, 192, 193, 255, 256, 257, 384,
+    const LENS: [usize; 19] = [
+      0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 128, 191, 192, 193, 200, 255, 256, 257, 384,
     ];
 
     // `find_byte`, `find_cr_or_lf_with`, and `delimit_line` across SWAR and `memspan` (>= 192 B) boundaries.

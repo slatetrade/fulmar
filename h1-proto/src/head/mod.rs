@@ -151,18 +151,18 @@ pub(crate) fn delimit_line_with(tier: swar::Tier, rest: &[u8]) -> LineEnd<'_> {
   split_line_at(rest, at)
 }
 
-/// Outcome of delimiting a line within the inline 128-byte SWAR prefix inside
+/// Outcome of delimiting a line within the inline 192-byte SWAR prefix inside
 /// the leaf head-scan loop.
 #[cfg(feature = "memspan")]
 pub(crate) enum ShortLine<'a> {
-  /// Line ended, hit a bare CR/LF, or reached end-of-buffer within 128 bytes.
+  /// Line ended, hit a bare CR/LF, or reached end-of-buffer within 192 bytes.
   Done(LineEnd<'a>),
-  /// No CR or LF appeared in the first 128 bytes of a longer slice; hand off
+  /// No CR or LF appeared in the first 192 bytes of a longer slice; hand off
   /// to the outlined `memspan` tail.
   Long,
 }
 
-/// Delimits a line whose first CR or LF falls within the first 128 bytes
+/// Delimits a line whose first CR or LF falls within the first 192 bytes
 /// without leaving the leaf SWAR loop, returning [`ShortLine::Long`]
 /// otherwise.
 #[cfg(feature = "memspan")]
@@ -175,7 +175,7 @@ pub(crate) fn delimit_line_short(rest: &[u8]) -> ShortLine<'_> {
   }
 }
 
-/// Finishes delimiting a line whose first 128 bytes were already proven
+/// Finishes delimiting a line whose first 192 bytes were already proven
 /// CR/LF-free by [`delimit_line_short`].
 #[cfg(feature = "memspan")]
 #[inline]
@@ -361,7 +361,7 @@ fn validate_field_name(name: &[u8], at: usize) -> Result<(), H1Error> {
 }
 
 /// Leaf 64-bit SWAR counterpart of [`validate_field_line`] for lines already
-/// proven shorter than 128 bytes, keeping the fast head-scan loop free of
+/// proven shorter than 192 bytes, keeping the fast head-scan loop free of
 /// out-of-line `memspan` calls.
 #[cfg(feature = "memspan")]
 #[inline]
