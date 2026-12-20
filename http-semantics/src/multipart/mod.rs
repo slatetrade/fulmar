@@ -1995,7 +1995,7 @@ fn skip_to_cr_memspan_cold(input: &[u8], pos: usize, tier: memspan::Tier) -> (us
 fn skip_to_cr_memspan(input: &[u8], mut pos: usize, tier: memspan::Tier) -> (usize, bool) {
   let has_wider = tier != memspan::Tier::baseline();
   while let Some(rest) = input.get(pos..) {
-    let (search, tail) = if has_wider && rest.len() > MEMSPAN_CR_INLINE_WINDOW {
+    let (search, tail): (&[u8], &[u8]) = if has_wider && rest.len() > MEMSPAN_CR_INLINE_WINDOW {
       rest
         .split_at_checked(MEMSPAN_CR_INLINE_WINDOW)
         .unwrap_or((rest, &[]))
