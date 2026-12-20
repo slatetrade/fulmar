@@ -12,7 +12,9 @@
 //! validated ASCII by the time it reaches them, and they enforce the RFC 3986
 //! grammar that RFC 9112 §3.2 builds request-target forms out of.
 
-/// Evaluates RFC 9110 §5.6.2 `tchar` at compile time to populate [`TCHAR_MASK`].
+/// Evaluates RFC 9110 §5.6.2 `tchar` at compile time to populate `TCHAR_TABLE`
+/// (and directly under Miri to avoid per-byte slice-splitting overhead in the
+/// interpreter).
 const fn tchar_bit(b: u8) -> bool {
   matches!(
     b,
@@ -21,24 +23,43 @@ const fn tchar_bit(b: u8) -> bool {
   )
 }
 
-/// 128-bit ASCII bitmask for RFC 9110 §5.6.2 `tchar` (every `tchar` is `< 0x80`).
-const TCHAR_MASK: u128 = {
-  let mut mask = 0u128;
-  let mut b = 0u8;
-  while b < 128 {
-    if tchar_bit(b) {
-      mask |= 1u128.wrapping_shl(b as u32);
-    }
-    b = b.wrapping_add(1);
-  }
-  mask
-};
+/// 256-entry lookup table for RFC 9110 §5.6.2 `tchar`.
+#[cfg(not(miri))]
+#[rustfmt::skip]
+const TCHAR_TABLE: [bool; 256] = [
+  tchar_bit(0x00), tchar_bit(0x01), tchar_bit(0x02), tchar_bit(0x03), tchar_bit(0x04), tchar_bit(0x05), tchar_bit(0x06), tchar_bit(0x07), tchar_bit(0x08), tchar_bit(0x09), tchar_bit(0x0a), tchar_bit(0x0b), tchar_bit(0x0c), tchar_bit(0x0d), tchar_bit(0x0e), tchar_bit(0x0f),
+  tchar_bit(0x10), tchar_bit(0x11), tchar_bit(0x12), tchar_bit(0x13), tchar_bit(0x14), tchar_bit(0x15), tchar_bit(0x16), tchar_bit(0x17), tchar_bit(0x18), tchar_bit(0x19), tchar_bit(0x1a), tchar_bit(0x1b), tchar_bit(0x1c), tchar_bit(0x1d), tchar_bit(0x1e), tchar_bit(0x1f),
+  tchar_bit(0x20), tchar_bit(0x21), tchar_bit(0x22), tchar_bit(0x23), tchar_bit(0x24), tchar_bit(0x25), tchar_bit(0x26), tchar_bit(0x27), tchar_bit(0x28), tchar_bit(0x29), tchar_bit(0x2a), tchar_bit(0x2b), tchar_bit(0x2c), tchar_bit(0x2d), tchar_bit(0x2e), tchar_bit(0x2f),
+  tchar_bit(0x30), tchar_bit(0x31), tchar_bit(0x32), tchar_bit(0x33), tchar_bit(0x34), tchar_bit(0x35), tchar_bit(0x36), tchar_bit(0x37), tchar_bit(0x38), tchar_bit(0x39), tchar_bit(0x3a), tchar_bit(0x3b), tchar_bit(0x3c), tchar_bit(0x3d), tchar_bit(0x3e), tchar_bit(0x3f),
+  tchar_bit(0x40), tchar_bit(0x41), tchar_bit(0x42), tchar_bit(0x43), tchar_bit(0x44), tchar_bit(0x45), tchar_bit(0x46), tchar_bit(0x47), tchar_bit(0x48), tchar_bit(0x49), tchar_bit(0x4a), tchar_bit(0x4b), tchar_bit(0x4c), tchar_bit(0x4d), tchar_bit(0x4e), tchar_bit(0x4f),
+  tchar_bit(0x50), tchar_bit(0x51), tchar_bit(0x52), tchar_bit(0x53), tchar_bit(0x54), tchar_bit(0x55), tchar_bit(0x56), tchar_bit(0x57), tchar_bit(0x58), tchar_bit(0x59), tchar_bit(0x5a), tchar_bit(0x5b), tchar_bit(0x5c), tchar_bit(0x5d), tchar_bit(0x5e), tchar_bit(0x5f),
+  tchar_bit(0x60), tchar_bit(0x61), tchar_bit(0x62), tchar_bit(0x63), tchar_bit(0x64), tchar_bit(0x65), tchar_bit(0x66), tchar_bit(0x67), tchar_bit(0x68), tchar_bit(0x69), tchar_bit(0x6a), tchar_bit(0x6b), tchar_bit(0x6c), tchar_bit(0x6d), tchar_bit(0x6e), tchar_bit(0x6f),
+  tchar_bit(0x70), tchar_bit(0x71), tchar_bit(0x72), tchar_bit(0x73), tchar_bit(0x74), tchar_bit(0x75), tchar_bit(0x76), tchar_bit(0x77), tchar_bit(0x78), tchar_bit(0x79), tchar_bit(0x7a), tchar_bit(0x7b), tchar_bit(0x7c), tchar_bit(0x7d), tchar_bit(0x7e), tchar_bit(0x7f),
+  tchar_bit(0x80), tchar_bit(0x81), tchar_bit(0x82), tchar_bit(0x83), tchar_bit(0x84), tchar_bit(0x85), tchar_bit(0x86), tchar_bit(0x87), tchar_bit(0x88), tchar_bit(0x89), tchar_bit(0x8a), tchar_bit(0x8b), tchar_bit(0x8c), tchar_bit(0x8d), tchar_bit(0x8e), tchar_bit(0x8f),
+  tchar_bit(0x90), tchar_bit(0x91), tchar_bit(0x92), tchar_bit(0x93), tchar_bit(0x94), tchar_bit(0x95), tchar_bit(0x96), tchar_bit(0x97), tchar_bit(0x98), tchar_bit(0x99), tchar_bit(0x9a), tchar_bit(0x9b), tchar_bit(0x9c), tchar_bit(0x9d), tchar_bit(0x9e), tchar_bit(0x9f),
+  tchar_bit(0xa0), tchar_bit(0xa1), tchar_bit(0xa2), tchar_bit(0xa3), tchar_bit(0xa4), tchar_bit(0xa5), tchar_bit(0xa6), tchar_bit(0xa7), tchar_bit(0xa8), tchar_bit(0xa9), tchar_bit(0xaa), tchar_bit(0xab), tchar_bit(0xac), tchar_bit(0xad), tchar_bit(0xae), tchar_bit(0xaf),
+  tchar_bit(0xb0), tchar_bit(0xb1), tchar_bit(0xb2), tchar_bit(0xb3), tchar_bit(0xb4), tchar_bit(0xb5), tchar_bit(0xb6), tchar_bit(0xb7), tchar_bit(0xb8), tchar_bit(0xb9), tchar_bit(0xba), tchar_bit(0xbb), tchar_bit(0xbc), tchar_bit(0xbd), tchar_bit(0xbe), tchar_bit(0xbf),
+  tchar_bit(0xc0), tchar_bit(0xc1), tchar_bit(0xc2), tchar_bit(0xc3), tchar_bit(0xc4), tchar_bit(0xc5), tchar_bit(0xc6), tchar_bit(0xc7), tchar_bit(0xc8), tchar_bit(0xc9), tchar_bit(0xca), tchar_bit(0xcb), tchar_bit(0xcc), tchar_bit(0xcd), tchar_bit(0xce), tchar_bit(0xcf),
+  tchar_bit(0xd0), tchar_bit(0xd1), tchar_bit(0xd2), tchar_bit(0xd3), tchar_bit(0xd4), tchar_bit(0xd5), tchar_bit(0xd6), tchar_bit(0xd7), tchar_bit(0xd8), tchar_bit(0xd9), tchar_bit(0xda), tchar_bit(0xdb), tchar_bit(0xdc), tchar_bit(0xdd), tchar_bit(0xde), tchar_bit(0xdf),
+  tchar_bit(0xe0), tchar_bit(0xe1), tchar_bit(0xe2), tchar_bit(0xe3), tchar_bit(0xe4), tchar_bit(0xe5), tchar_bit(0xe6), tchar_bit(0xe7), tchar_bit(0xe8), tchar_bit(0xe9), tchar_bit(0xea), tchar_bit(0xeb), tchar_bit(0xec), tchar_bit(0xed), tchar_bit(0xee), tchar_bit(0xef),
+  tchar_bit(0xf0), tchar_bit(0xf1), tchar_bit(0xf2), tchar_bit(0xf3), tchar_bit(0xf4), tchar_bit(0xf5), tchar_bit(0xf6), tchar_bit(0xf7), tchar_bit(0xf8), tchar_bit(0xf9), tchar_bit(0xfa), tchar_bit(0xfb), tchar_bit(0xfc), tchar_bit(0xfd), tchar_bit(0xfe), tchar_bit(0xff),
+];
 
 /// RFC 9110 §5.6.2 `tchar`: a byte that may appear in a token (field names,
 /// methods, transfer codings, `Connection` / `Upgrade` list elements).
 #[inline]
 pub const fn is_token_byte(b: u8) -> bool {
-  b < 128 && (TCHAR_MASK.wrapping_shr(b as u32) & 1) != 0
+  #[cfg(miri)]
+  {
+    tchar_bit(b)
+  }
+  #[cfg(not(miri))]
+  {
+    match TCHAR_TABLE.split_at_checked(b as usize) {
+      Some((_, [hit, ..])) => *hit,
+      _ => false,
+    }
+  }
 }
 
 /// Whether every byte of `s` is a token byte (and `s` is non-empty).
