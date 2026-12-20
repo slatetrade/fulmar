@@ -34,9 +34,14 @@ bufferless total `eq_normalized`, and bidi-safe IRI percent-encoding
 | `std` | ✅ | Standard library support and heap-tier helpers |
 | `alloc` | | Heap-tier helpers without `std` |
 | `no-atomic` | | Heap-tier helpers without `std` or native atomic CAS |
+| `cower` | | Optional `cower 0.1` policy-parameterised `Cow` helpers (`try_*_cower` on bare `no_std`, `*_cower` on heap tiers) |
 
 Built with `--no-default-features`, the crate is `no_std`, depends only on
-`uri-proto`, and requires no allocator.
+`uri-proto`, and requires no allocator. Enabling `cower` adds policy-backed
+`cower::Cow` helpers (`try_to_uri_cower`, `try_from_uri_cower`,
+`pct::try_encode_to_cower` on bare `no_std`, plus `to_uri_cower`,
+`from_uri_cower`, `pct::encode_to_cower`, and `normalize_to_cower` on heap
+tiers).
 
 ## License
 

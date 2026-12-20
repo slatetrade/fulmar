@@ -1,0 +1,16 @@
+eXAMPLE://a/./b/../b/%63/%7bfoo%7d/ros%C3%A9
+HTTP://www.EXAMPLE.com:80/
+http://résumé.EXAMPLE.org/a/./b
+http://r%c3%a9sum%C3%A9.EXAMPLE.org/path/../done
+HTTP://résumé.example.org:0080
+HTTPS://api.example.com:443/v1/orders
+foo://東京.jp:
+http://example.org/%e2%80%ae/%e2%81%a6
+http://%31%32%37%2e%30%2e%30%2e%31/a/%2e/b
+HTTPS://[2001:DB8::ABCD]:443/α/β/../γ
+WS://Echo.Example.COM:80/v1/ping
+WSS://stream.EXAMPLE.org:0443/ws/%63hat
+https://café.example.fr/menu/crème
+http://www.example.org/D%c3%bcrst/a/b/../../c
+https://example.org/?q=%61%62%63&keep=%2f#f%C3%A9
+http://example.org/already/normalized?x=1#y

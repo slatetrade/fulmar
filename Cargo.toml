@@ -15,6 +15,7 @@ formdata-proto = { version = "0.0.1", path = "formdata-proto", default-features 
 jsonrpc-proto = { version = "0.0.1", path = "jsonrpc-proto", default-features = false }
 uri-proto = { version = "0.0.1", path = "uri-proto", default-features = false }
 iri-proto = { version = "0.0.1", path = "iri-proto", default-features = false }
+cower = { version = "0.1", default-features = false }
 h1-proto = { version = "0.0.1", path = "h1-proto", default-features = false }
 h2-proto = { version = "0.0.1", path = "h2-proto", default-features = false }
 h3-proto = { version = "0.0.1", path = "h3-proto", default-features = false }

@@ -1,0 +1,16 @@
+https://api.example.com/v1/orders
+http://résumé.example.org/Dürst
+https://東京.jp/パス/検索?q=日本語&page=1
+wss://stream.example.com:9443/ws/trades?pair=BTC-USD
+http://bücher.example.de:8080/katalog/über-uns#inhalt
+https://[2001:db8::1]:8443/α/β/γ?lang=el
+http://example.com/𐌀𐌁𐌂/items
+https://пример.рф/документы/отчёт?год=2026#раздел
+http://192.0.2.10:8080/healthz
+https://café.example.fr/menu/crème-brûlée?prix=12
+ws://[::1]:9001/чат/комната?mode=compact
+https://서울.kr/상품/목록?정렬=인기&tag=가나다
+http://www.example.org/red%09rosé#red
+https://üser@münchen.de:8443/straße/42?k=αβγ#ende
+https://cdn.example.com/assets/v3/bundle-2026.min.js
+urn:example:animal:ferret:nose/café

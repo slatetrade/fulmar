@@ -356,3 +356,109 @@ pub fn encode_to_cow(input: &str, set: IriEncodeSet) -> std::borrow::Cow<'_, str
   let _ = write_encoded_str(input, set, &mut out);
   std::borrow::Cow::Owned(out)
 }
+
+#[cfg(feature = "cower")]
+fn first_disallowed_offset(input: &str, set: IriEncodeSet) -> Option<usize> {
+  let bytes = input.as_bytes();
+  let mut i: usize = 0;
+  while let Some(&b) = bytes.get(i) {
+    if b < 0x80 {
+      if !set.contains_ascii(b) {
+        return Some(i);
+      }
+      i = i.saturating_add(1);
+    } else if let Some((ch, len)) = decode_str_char(input, i) {
+      if !set.contains_char(ch) {
+        return Some(i);
+      }
+      i = i.saturating_add(len);
+    } else {
+      return Some(i);
+    }
+  }
+  None
+}
+
+/// Percent-encodes `input` under `set` into a policy-backed [`cower::Cow`],
+/// borrowing `input` without touching `P::Owned` when every scalar is already
+/// allowed by `set`.
+///
+/// Works on bare `no_std` without an allocator for any fixed-capacity or inline
+/// policy whose owned string implements [`Default`] and [`core::fmt::Write`]
+/// (such as `cower::Heapless<N>`, `cower::ArrayVecPolicy<N>`,
+/// `cower::SmolBytesBufferPolicy`, `cower::CompactStrPolicy`, `cower::EcoPolicy`,
+/// or `cower::DefaultPolicy` on heap tiers).
+///
+/// When every scalar of `input` satisfies `set.contains_char(ch)`, this returns
+/// `Ok(Cow::borrowed(input))` without touching `P::Owned` (even if `input.len()`
+/// exceeds a fixed-capacity policy's capacity).
+///
+/// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not `{:?}`-log
+/// the returned value if `input` carries secrets.
+///
+/// # Errors
+///
+/// Returns [`core::fmt::Error`] if `P::Owned` cannot accept the encoded bytes
+/// (for example, a fixed-capacity buffer ran out of space).
+#[cfg(feature = "cower")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cower")))]
+pub fn try_encode_to_cower<'a, P>(
+  input: &'a str,
+  set: IriEncodeSet,
+) -> Result<cower::Cow<'a, str, P>, core::fmt::Error>
+where
+  P: ?Sized,
+  str: cower::ToOwned<P>,
+  <str as cower::ToOwned<P>>::Owned: Default + core::fmt::Write,
+{
+  let Some(first) = first_disallowed_offset(input, set) else {
+    return Ok(cower::Cow::borrowed(input));
+  };
+  let mut out = <str as cower::ToOwned<P>>::Owned::default();
+  if first > 0 {
+    core::fmt::Write::write_str(&mut out, slice_str(input, 0, first))?;
+  }
+  write_encoded_str(slice_str(input, first, input.len()), set, &mut out)?;
+  Ok(cower::Cow::owned(out))
+}
+
+/// Percent-encodes `input` under `set` into an infallible heap-backed
+/// [`cower::Cow`], borrowing `input` without allocating when every scalar is
+/// already allowed by `set`.
+///
+/// Supports every heap string policy whose owned type implements `From<String>`
+/// (including immutable refcounted policies such as `cower::ArcStrPolicy` and
+/// `cower::SmolBytesPolicy`, plus zero-copy move on `cower::DefaultPolicy`).
+/// For inline-capable policies (`CompactStrPolicy`, `EcoPolicy`), prefer
+/// [`try_encode_to_cower`] to avoid an intermediate `String` allocation on
+/// short outputs.
+///
+/// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not `{:?}`-log
+/// the returned value if `input` carries secrets.
+///
+/// # Panics
+///
+/// Panics on allocation failure or capacity overflow.
+#[cfg(all(
+  feature = "cower",
+  any(feature = "alloc", feature = "std", feature = "no-atomic")
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "cower",
+    any(feature = "alloc", feature = "std", feature = "no-atomic")
+  )))
+)]
+#[must_use]
+pub fn encode_to_cower<'a, P>(input: &'a str, set: IriEncodeSet) -> cower::Cow<'a, str, P>
+where
+  P: ?Sized,
+  str: cower::ToOwned<P>,
+  <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
+{
+  match encode_to_cow(input, set) {
+    std::borrow::Cow::Borrowed(s) => cower::Cow::borrowed(s),
+    std::borrow::Cow::Owned(s) => cower::Cow::owned(s.into()),
+  }
+}

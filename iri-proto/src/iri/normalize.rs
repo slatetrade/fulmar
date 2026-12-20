@@ -701,3 +701,124 @@ impl Iri<'_> {
     }
   }
 }
+
+#[cfg(all(
+  feature = "cower",
+  any(feature = "alloc", feature = "std", feature = "no-atomic")
+))]
+#[inline]
+fn slice_unchanged(bytes: &[u8], ascii_lower: bool) -> bool {
+  if !ascii_lower && !bytes.contains(&b'%') {
+    return true;
+  }
+  NormalizedIriBytes::new(bytes, false, ascii_lower).eq(bytes.iter().copied())
+}
+
+#[cfg(all(
+  feature = "cower",
+  any(feature = "alloc", feature = "std", feature = "no-atomic")
+))]
+fn is_already_normalized(iri: &Iri<'_>, mode: NormalizeMode) -> bool {
+  if iri.scheme().as_bytes().iter().any(u8::is_ascii_uppercase) {
+    return false;
+  }
+  let auth = AuthParts::from_iri(iri);
+  if let Some(auth) = auth {
+    if let Some(ui) = auth.userinfo()
+      && !slice_unchanged(ui.as_bytes(), false)
+    {
+      return false;
+    }
+    let host_bytes = auth.host_str().as_bytes();
+    match auth.host_kind {
+      HostKind::None | HostKind::RegName => {
+        let ascii_only = host_is_ascii_only(host_bytes);
+        if !slice_unchanged(host_bytes, ascii_only) {
+          return false;
+        }
+      }
+      HostKind::Ipv4 => {}
+      HostKind::Ipv6 | HostKind::IpvFuture => {
+        if host_bytes.iter().any(u8::is_ascii_uppercase) {
+          return false;
+        }
+      }
+    }
+    if mode == NormalizeMode::Scheme
+      && let Some(port_digits) = auth.port_str()
+      && should_elide_port(iri.scheme(), port_digits)
+    {
+      return false;
+    }
+  }
+  let path = iri.path();
+  if mode == NormalizeMode::Scheme && auth.is_some() && path.is_empty() {
+    return false;
+  }
+  if !slice_unchanged(path.as_bytes(), false) {
+    return false;
+  }
+  if path.split('/').any(|seg| seg == "." || seg == "..") {
+    return false;
+  }
+  if let Some(q) = iri.query()
+    && !slice_unchanged(q.as_bytes(), false)
+  {
+    return false;
+  }
+  if let Some(f) = iri.fragment()
+    && !slice_unchanged(f.as_bytes(), false)
+  {
+    return false;
+  }
+  true
+}
+
+#[cfg(all(
+  feature = "cower",
+  any(feature = "alloc", feature = "std", feature = "no-atomic")
+))]
+impl<'a> Iri<'a> {
+  /// Normalises `self` under `mode` into a heap-backed [`cower::Cow`],
+  /// borrowing `self.as_str()` without allocating when `self` is already
+  /// normalised under `mode`.
+  ///
+  /// Supports every heap string policy whose owned type implements
+  /// `From<String>` (including immutable refcounted policies such as
+  /// `cower::ArcStrPolicy` and `cower::SmolBytesPolicy`, plus zero-copy move
+  /// on `cower::DefaultPolicy`).
+  ///
+  /// Note: [`cower::Cow`]'s `Debug` prints the string contents. Do not
+  /// `{:?}`-log the returned value if this IRI carries secrets.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`NormalizeError::AuthoritylessDoubleSlash`] if `self` has no
+  /// authority and its reduced path would begin with `//`. Never returns
+  /// [`NormalizeError::BufferTooSmall`].
+  ///
+  /// # Panics
+  ///
+  /// Panics on allocation failure or capacity overflow.
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(
+      feature = "cower",
+      any(feature = "alloc", feature = "std", feature = "no-atomic")
+    )))
+  )]
+  pub fn normalize_to_cower<P>(
+    &self,
+    mode: NormalizeMode,
+  ) -> Result<cower::Cow<'a, str, P>, NormalizeError>
+  where
+    P: ?Sized,
+    str: cower::ToOwned<P>,
+    <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
+  {
+    if is_already_normalized(self, mode) {
+      return Ok(cower::Cow::borrowed(self.as_str()));
+    }
+    Ok(cower::Cow::owned(self.normalize_to_string(mode)?.into()))
+  }
+}
