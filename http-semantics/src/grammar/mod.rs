@@ -84,15 +84,15 @@ pub const fn is_field_vchar(b: u8) -> bool {
 /// Minimum byte length before [`validate_field_value`] dispatches to the
 /// outlined `memspan` SIMD kernel instead of inline 64-bit SWAR.
 ///
-/// Below 256 bytes, inline 64-bit SWAR outperforms the out-of-line call and
-/// `memspan`'s leading scalar probe on both AVX2 and AVX-512.
+/// Thirty-two bytes is one AVX2 chunk: `memspan`'s field-content kernels do
+/// vector work from their first byte, with no leading scalar probe.
 #[cfg(feature = "memspan")]
-const MEMSPAN_FIELD_VALUE_MIN: usize = 256;
+const MEMSPAN_FIELD_VALUE_MIN: usize = 32;
 
-/// Outlined `memspan` path for long field values so [`validate_field_value`]
-/// stays compact and free of SIMD register spills in inline callers.
+/// Outlined `memspan` path for field values of at least
+/// [`MEMSPAN_FIELD_VALUE_MIN`] bytes, so [`validate_field_value`] stays compact
+/// and free of SIMD dispatch in inline callers.
 #[cfg(feature = "memspan")]
-#[cold]
 #[inline(never)]
 fn validate_field_value_memspan(v: &[u8]) -> Result<(), usize> {
   let valid = memspan::skip_field_content(v);

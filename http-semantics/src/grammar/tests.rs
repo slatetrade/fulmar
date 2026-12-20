@@ -3945,7 +3945,7 @@ fn validate_field_value_swar_lengths_and_boundaries() {
 
 #[test]
 fn simd_width_field_value_token_end_and_skip_ows() {
-  // `validate_field_value` across SWAR and `memspan` (>= 256 B) boundaries and overlap tails.
+  // `validate_field_value` across SWAR and `memspan` (>= 32 B) boundaries and overlap tails.
   const LENS: [usize; 12] = [0, 1, 15, 16, 31, 32, 64, 128, 255, 256, 257, 320];
   for fill in [b'a', b' ', b'\t', 0x7E, 0x80, 0xFF] {
     let buf = [fill; 320];

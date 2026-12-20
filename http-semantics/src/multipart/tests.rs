@@ -3848,7 +3848,7 @@ fn simd_width_find_byte_find_crlf_and_framing() {
   );
   assert_eq!(fields.next(), None);
 
-  // Part head past the 256-byte `Fields::next` memspan threshold, including a
+  // Part head past the 128-byte `Fields::next` memspan threshold, including a
   // bare CR before the real CRLF on a long field line.
   let long_head_bytes = b"Content-Disposition: form-data; name=\"payload\"; \
     filename=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.bin\"\r\n\
@@ -3914,6 +3914,56 @@ fn simd_width_find_byte_find_crlf_and_framing() {
     let mut d = Framer::with_scratch(b"BoundarySimd123456", &mut scratch[..], 256).unwrap();
     fold_discontiguous(&mut d, body, &[cut], &mut fold);
     fold.assert_same(&reference, format_args!("simd discontiguous cut={cut}"));
+  }
+}
+
+#[test]
+fn long_content_steps_over_every_false_positive_cr() {
+  // Each 64-byte run pushes the next CR past the 64-byte SWAR prefix, so the
+  // scan after the first false positive runs out of line, where it steps over
+  // CR, CR LF CR, CR LF CR LF, CR CR LF and CR LF x without stopping.
+  const CONTENT: &[u8] = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\nx\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  let body = b"--B\r\nH: v\r\n\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\nx\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+    \r\n--B--\r\n";
+  let reference = fold_whole(b"B", 64, body);
+  assert_eq!(reference.error, None);
+  assert!(reference.end);
+  assert_eq!(reference.count, 1);
+  assert_eq!(reference.content(0), CONTENT);
+
+  let mut scratch = [0u8; 64];
+  let mut held = Buf::<4096>::new();
+  let mut fold = Fold::new();
+  for cut in [
+    1usize,
+    13,
+    64,
+    77,
+    78,
+    145,
+    146,
+    213,
+    280,
+    349,
+    body.len() - 1,
+  ] {
+    let mut c = Framer::new(b"B", 64).unwrap();
+    fold_contiguous(&mut c, body, &[cut], &mut held, &mut fold);
+    fold.assert_same(&reference, format_args!("contiguous cut={cut}"));
+    let mut d = Framer::with_scratch(b"B", &mut scratch[..], 64).unwrap();
+    fold_discontiguous(&mut d, body, &[cut], &mut fold);
+    fold.assert_same(&reference, format_args!("discontiguous cut={cut}"));
   }
 }
 
