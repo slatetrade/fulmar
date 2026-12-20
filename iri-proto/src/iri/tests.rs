@@ -935,4 +935,29 @@ fn heap_resolve_to_string() {
     base2.resolve_to_string(bad),
     Err(ResolveError::AuthoritylessDoubleSlash)
   );
+
+  // Relative merge producing authorityless `//` fails before allocating.
+  let base3 = Iri::parse("s:/.//tail").unwrap();
+  let rel_bad = IriRef::parse("g").unwrap();
+  assert_eq!(
+    base3.resolve_to_string(rel_bad),
+    Err(ResolveError::AuthoritylessDoubleSlash)
+  );
+
+  // Distinct lifetimes + long ASCII authority on non-ASCII base.
+  let mut long_base = std::string::String::from("s://");
+  for _ in 0..256 {
+    long_base.push('a');
+  }
+  long_base.push_str("/é");
+  let base_owned = Iri::parse(&long_base).unwrap();
+  let ref_owned = std::string::String::from("g");
+  let reference = IriRef::parse(&ref_owned).unwrap();
+  assert_eq!(
+    base_owned.resolved_max_len(reference),
+    long_base.len() + ref_owned.len()
+  );
+  let resolved = base_owned.resolve_to_string(reference).unwrap();
+  assert!(resolved.ends_with("/g"));
+  assert_eq!(resolved.len(), 4 + 256 + 2);
 }
