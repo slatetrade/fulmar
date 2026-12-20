@@ -80,10 +80,12 @@ mod debug_probe;
 #[path = "no_panic_internals.rs"]
 pub mod __no_panic_internals;
 
-/// Returns the active SIMD level for opt-in acceleration: runtime CPU feature
-/// detection when `std` is enabled, or the static compile-time baseline on
-/// `no_std`.
-#[cfg(feature = "simd")]
+/// Returns the active SIMD level for opt-in acceleration on little-endian
+/// targets: runtime CPU feature detection when `std` is enabled, or the static
+/// compile-time baseline on `no_std`. Big-endian targets route directly to
+/// SWAR because `fearless_simd` 1.3's NEON `to_bitmask` assumes little-endian
+/// lane-to-integer reinterpretation.
+#[cfg(all(feature = "simd", target_endian = "little"))]
 #[inline]
 pub(crate) fn simd_level() -> fearless_simd::Level {
   #[cfg(feature = "std")]

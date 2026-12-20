@@ -3999,6 +3999,18 @@ fn simd_find_byte_and_find_crlf_edge_cases() {
       "skip_to_cr detected pos={pos}"
     );
   }
+
+  // Exact lane-0 CR in the 16-byte remainder chunk followed 8 bytes later by
+  // `\n--xy--`: verifies lane 0 is never misreported as lane 8 to fabricate a
+  // closing delimiter.
+  let decoy_body =
+    b"--xy\r\n\r\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\rbbbbbbbb\n--xy--\r\nz\r\n--xy--\r\n";
+  let decoy_content = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\rbbbbbbbb\n--xy--\r\nz";
+  let decoy = fold_whole(b"xy", 64, decoy_body);
+  assert_eq!(decoy.error, None);
+  assert!(decoy.end);
+  assert_eq!(decoy.count, 1);
+  assert_eq!(decoy.content(0), decoy_content);
 }
 
 /// The scratch rows that keep their scratch on the heap: gated to the tiers

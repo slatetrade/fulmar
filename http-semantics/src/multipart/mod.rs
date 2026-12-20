@@ -1098,7 +1098,7 @@ impl Events<'_> {
   /// `LF '-'`), and answers `true`, or moves to the end of `input` and answers
   /// `false`.
   fn skip_to_cr(&mut self) -> bool {
-    #[cfg(feature = "simd")]
+    #[cfg(all(feature = "simd", target_endian = "little"))]
     {
       if self.input.len().saturating_sub(self.pos) >= SIMD_THRESHOLD {
         let (pos, found) = skip_to_cr_with_level(self.input, self.pos, crate::simd_level());
@@ -1705,7 +1705,7 @@ enum HeadStep {
 
 /// Minimum slice length to enter SIMD dispatch; shorter slices stay on 64-bit
 /// SWAR with zero detection or dispatch overhead.
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", target_endian = "little"))]
 const SIMD_THRESHOLD: usize = 32;
 
 /// Moves from `pos` just past the next CR in `input` that may still begin
@@ -1731,22 +1731,35 @@ fn skip_to_cr_swar(input: &[u8], mut pos: usize) -> (usize, bool) {
   (input.len(), false)
 }
 
-/// Dispatches `skip_to_cr_simd` once for the entire scan at `level` so
-/// repeated false-positive CRs inside binary payloads pay no re-dispatch.
-#[cfg(feature = "simd")]
+/// Dispatches `skip_to_cr_simd` once for the entire scan at `level` on
+/// little-endian targets so repeated false-positive CRs inside binary payloads
+/// pay no re-dispatch. Big-endian targets fall back to SWAR because
+/// `fearless_simd` 1.3's NEON `to_bitmask` assumes little-endian lane order.
+#[cfg(all(
+  feature = "simd",
+  any(target_endian = "little", test, feature = "test-no-panic")
+))]
 #[inline]
 pub(crate) fn skip_to_cr_with_level(
   input: &[u8],
   pos: usize,
   level: fearless_simd::Level,
 ) -> (usize, bool) {
-  if input.len().saturating_sub(pos) < 16 || level.is_fallback() {
-    return skip_to_cr_swar(input, pos);
+  #[cfg(target_endian = "little")]
+  {
+    if input.len().saturating_sub(pos) < 16 || level.is_fallback() {
+      return skip_to_cr_swar(input, pos);
+    }
+    fearless_simd::dispatch!(level, simd => skip_to_cr_simd(simd, input, pos))
   }
-  fearless_simd::dispatch!(level, simd => skip_to_cr_simd(simd, input, pos))
+  #[cfg(not(target_endian = "little"))]
+  {
+    let _ = level;
+    skip_to_cr_swar(input, pos)
+  }
 }
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", target_endian = "little"))]
 #[inline(always)]
 fn skip_to_cr_simd<S: fearless_simd::Simd>(simd: S, input: &[u8], mut pos: usize) -> (usize, bool) {
   while let Some(rest) = input.get(pos..) {
@@ -1782,7 +1795,7 @@ fn skip_to_cr_simd<S: fearless_simd::Simd>(simd: S, input: &[u8], mut pos: usize
 #[cfg(test)]
 #[inline]
 fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
-  #[cfg(feature = "simd")]
+  #[cfg(all(feature = "simd", target_endian = "little"))]
   {
     if haystack.len() >= SIMD_THRESHOLD {
       return find_byte_with_level(needle, haystack, crate::simd_level());
@@ -1821,7 +1834,8 @@ fn find_byte_swar(needle: u8, haystack: &[u8]) -> Option<usize> {
   None
 }
 
-/// Dispatches `find_byte_simd` at the supplied CPU `level`.
+/// Dispatches `find_byte_simd` at the supplied CPU `level` on little-endian
+/// targets, falling back to SWAR on big-endian targets.
 #[cfg(all(feature = "simd", any(test, feature = "test-no-panic")))]
 #[inline]
 pub(crate) fn find_byte_with_level(
@@ -1829,16 +1843,24 @@ pub(crate) fn find_byte_with_level(
   haystack: &[u8],
   level: fearless_simd::Level,
 ) -> Option<usize> {
-  if haystack.len() < 16 || level.is_fallback() {
-    return find_byte_swar(needle, haystack);
+  #[cfg(target_endian = "little")]
+  {
+    if haystack.len() < 16 || level.is_fallback() {
+      return find_byte_swar(needle, haystack);
+    }
+    fearless_simd::dispatch!(level, simd => find_byte_simd(simd, needle, haystack))
   }
-  fearless_simd::dispatch!(level, simd => find_byte_simd(simd, needle, haystack))
+  #[cfg(not(target_endian = "little"))]
+  {
+    let _ = level;
+    find_byte_swar(needle, haystack)
+  }
 }
 
 /// Scans `haystack` in 32-byte (`u8x32`) then 16-byte (`u8x16`) SIMD chunks
 /// for the first occurrence of `needle`, falling back to [`find_byte_swar`] for
 /// tails under 16 bytes.
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", target_endian = "little"))]
 #[inline(always)]
 fn find_byte_simd<S: fearless_simd::Simd>(simd: S, needle: u8, haystack: &[u8]) -> Option<usize> {
   use fearless_simd::{SimdBase as _, SimdMask as _, u8x16, u8x32};
@@ -1875,7 +1897,7 @@ fn find_byte_simd<S: fearless_simd::Simd>(simd: S, needle: u8, haystack: &[u8]) 
 /// slices through [`find_crlf_swar`].
 #[inline]
 fn find_crlf(haystack: &[u8]) -> Option<usize> {
-  #[cfg(feature = "simd")]
+  #[cfg(all(feature = "simd", target_endian = "little"))]
   {
     if haystack.len() >= SIMD_THRESHOLD {
       return find_crlf_with_level(haystack, crate::simd_level());
@@ -1903,17 +1925,29 @@ fn find_crlf_swar(haystack: &[u8]) -> Option<usize> {
   None
 }
 
-/// Dispatches `find_crlf_simd` once for the entire scan at `level`.
-#[cfg(feature = "simd")]
+/// Dispatches `find_crlf_simd` once for the entire scan at `level` on
+/// little-endian targets, falling back to SWAR on big-endian targets.
+#[cfg(all(
+  feature = "simd",
+  any(target_endian = "little", test, feature = "test-no-panic")
+))]
 #[inline]
 pub(crate) fn find_crlf_with_level(haystack: &[u8], level: fearless_simd::Level) -> Option<usize> {
-  if haystack.len() < 16 || level.is_fallback() {
-    return find_crlf_swar(haystack);
+  #[cfg(target_endian = "little")]
+  {
+    if haystack.len() < 16 || level.is_fallback() {
+      return find_crlf_swar(haystack);
+    }
+    fearless_simd::dispatch!(level, simd => find_crlf_simd(simd, haystack))
   }
-  fearless_simd::dispatch!(level, simd => find_crlf_simd(simd, haystack))
+  #[cfg(not(target_endian = "little"))]
+  {
+    let _ = level;
+    find_crlf_swar(haystack)
+  }
 }
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", target_endian = "little"))]
 #[inline(always)]
 fn find_crlf_simd<S: fearless_simd::Simd>(simd: S, haystack: &[u8]) -> Option<usize> {
   let mut pos = 0usize;

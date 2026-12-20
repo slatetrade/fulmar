@@ -4064,4 +4064,16 @@ fn validate_field_value_simd_lengths_and_boundaries() {
       );
     }
   }
+
+  // Exact lane-0 offset in the 16-byte remainder chunk (48 bytes total, single
+  // NUL at offset 32): verifies lane 0 is never reported as lane 8 on any
+  // endianness.
+  let mut rem_lane0 = [b'a'; 48];
+  rem_lane0[32] = 0x00;
+  assert_eq!(validate_field_value(&rem_lane0), Err(32));
+  #[cfg(feature = "simd")]
+  assert_eq!(
+    first_invalid_field_value_with_level(&rem_lane0, fearless_simd::Level::baseline()),
+    Some(32)
+  );
 }

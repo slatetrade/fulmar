@@ -73,7 +73,7 @@ pub const fn is_field_vchar(b: u8) -> bool {
 
 /// Minimum slice length to enter SIMD dispatch in [`validate_field_value`];
 /// shorter slices stay on 64-bit SWAR with zero detection or dispatch overhead.
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", target_endian = "little"))]
 const FIELD_VALUE_SIMD_THRESHOLD: usize = 32;
 
 /// Validates a raw field value: every byte is `field-vchar`, SP, or HTAB
@@ -85,7 +85,7 @@ const FIELD_VALUE_SIMD_THRESHOLD: usize = 32;
 /// diagnosed. Returns the offset of the first offending byte on error.
 #[inline]
 pub fn validate_field_value(v: &[u8]) -> Result<(), usize> {
-  #[cfg(feature = "simd")]
+  #[cfg(all(feature = "simd", target_endian = "little"))]
   {
     if v.len() >= FIELD_VALUE_SIMD_THRESHOLD {
       return match first_invalid_field_value_with_level(v, crate::simd_level()) {
@@ -133,25 +133,38 @@ fn validate_field_value_swar(v: &[u8]) -> Result<(), usize> {
   Ok(())
 }
 
-/// Dispatches `first_invalid_field_value_simd` at the supplied CPU `level`,
-/// returning `Some(offset)` for the first byte outside `field-vchar / SP / HTAB`.
-#[cfg(feature = "simd")]
+/// Dispatches `first_invalid_field_value_simd` at the supplied CPU `level` on
+/// little-endian targets, returning `Some(offset)` for the first byte outside
+/// `field-vchar / SP / HTAB`. Big-endian targets fall back to SWAR because
+/// `fearless_simd` 1.3's NEON `to_bitmask` assumes little-endian lane order.
+#[cfg(all(
+  feature = "simd",
+  any(target_endian = "little", test, feature = "test-no-panic")
+))]
 #[inline]
 pub(crate) fn first_invalid_field_value_with_level(
   v: &[u8],
   level: fearless_simd::Level,
 ) -> Option<usize> {
-  if v.len() < 16 || level.is_fallback() {
-    return validate_field_value_swar(v).err();
+  #[cfg(target_endian = "little")]
+  {
+    if v.len() < 16 || level.is_fallback() {
+      return validate_field_value_swar(v).err();
+    }
+    fearless_simd::dispatch!(level, simd => first_invalid_field_value_simd(simd, v))
   }
-  fearless_simd::dispatch!(level, simd => first_invalid_field_value_simd(simd, v))
+  #[cfg(not(target_endian = "little"))]
+  {
+    let _ = level;
+    validate_field_value_swar(v).err()
+  }
 }
 
 /// Scans `v` in 32-byte (`u8x32`) then 16-byte (`u8x16`) SIMD chunks for the
 /// first byte forbidden by RFC 9110 §5.5 (`< 0x20` except HTAB `0x09`, or DEL
 /// `0x7F`), falling back to [`validate_field_value_swar`] for tails under 16
 /// bytes.
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", target_endian = "little"))]
 #[inline(always)]
 fn first_invalid_field_value_simd<S: fearless_simd::Simd>(simd: S, v: &[u8]) -> Option<usize> {
   use fearless_simd::{SimdBase as _, SimdMask as _, u8x16, u8x32};
