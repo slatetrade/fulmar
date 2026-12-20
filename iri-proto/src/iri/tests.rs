@@ -503,3 +503,85 @@ fn try_from_display_eq_and_port_edge_cases() {
     IriHost::RegName("256.1.1.1")
   );
 }
+
+#[test]
+fn authority_error_precedence_and_ip_literal_suffixes() {
+  // Leading '[' before '@' in the same authority is invalid userinfo at the '[' offset.
+  assert_eq!(
+    Iri::parse("http://[::1]@h/").unwrap_err(),
+    IriError::new(IriErrorKind::Userinfo, 7)
+  );
+  assert_eq!(
+    Iri::parse("http://[bad]@h/").unwrap_err(),
+    IriError::new(IriErrorKind::Userinfo, 7)
+  );
+  assert_eq!(
+    Iri::parse("http://[::1]:abc@h/").unwrap_err(),
+    IriError::new(IriErrorKind::Userinfo, 7)
+  );
+  assert_eq!(
+    Iri::parse("http://[v1.a]@h/").unwrap_err(),
+    IriError::new(IriErrorKind::Userinfo, 7)
+  );
+  assert!(Iri::parse("http://[::1]/@h").is_ok());
+  assert_eq!(
+    Iri::parse("http://[bad]/@h").unwrap_err(),
+    IriError::new(IriErrorKind::IpLiteral, 7)
+  );
+
+  // Standalone authority has no '/', '?', or '#' delimiters; '@' anywhere starts userinfo.
+  assert_eq!(
+    IriAuthority::parse("[::1]@h").unwrap_err(),
+    IriError::new(IriErrorKind::Userinfo, 0)
+  );
+  assert_eq!(
+    IriAuthority::parse("[::1]/x@h").unwrap_err(),
+    IriError::new(IriErrorKind::Userinfo, 0)
+  );
+  assert_eq!(
+    IriAuthority::parse("a/b@h").unwrap_err(),
+    IriError::new(IriErrorKind::Userinfo, 1)
+  );
+  assert_eq!(
+    IriAuthority::parse("a:b/c@h").unwrap_err(),
+    IriError::new(IriErrorKind::Userinfo, 3)
+  );
+  assert_eq!(
+    IriAuthority::parse("a:b%2/c@h").unwrap_err(),
+    IriError::new(IriErrorKind::Percent, 3)
+  );
+
+  // Unexpected non-':' suffix after a closing ']' reports IpLiteral, not Host.
+  assert_eq!(
+    Iri::parse("http://[::1]x/").unwrap_err(),
+    IriError::new(IriErrorKind::IpLiteral, 12)
+  );
+  assert_eq!(
+    Iri::parse("http://[v1.a]x/").unwrap_err(),
+    IriError::new(IriErrorKind::IpLiteral, 13)
+  );
+  assert_eq!(
+    Iri::parse("http://u@[::1]x/").unwrap_err(),
+    IriError::new(IriErrorKind::IpLiteral, 14)
+  );
+  assert_eq!(
+    Iri::parse("http://u@[v1.a]x/").unwrap_err(),
+    IriError::new(IriErrorKind::IpLiteral, 15)
+  );
+  assert_eq!(
+    Iri::parse("http://[::1]:80x/").unwrap_err(),
+    IriError::new(IriErrorKind::Port, 15)
+  );
+  assert_eq!(
+    IriAuthority::parse("[::1]/").unwrap_err(),
+    IriError::new(IriErrorKind::IpLiteral, 5)
+  );
+  assert_eq!(
+    IriAuthority::parse("[v1.a]x").unwrap_err(),
+    IriError::new(IriErrorKind::IpLiteral, 6)
+  );
+  assert_eq!(
+    Iri::parse("http://u@host@other/").unwrap_err(),
+    IriError::new(IriErrorKind::Host, 13)
+  );
+}
