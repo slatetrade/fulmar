@@ -300,6 +300,21 @@ pub(crate) fn dispatch_with<F: WithScan>(tier: Tier, f: F) -> F::Output {
   }
 }
 
+/// Runs `f` inside the compile-time baseline SIMD region with zero runtime
+/// tier detection or cross-feature transitions, for tiny heads and 1–2 header
+/// slices.
+#[inline(always)]
+pub(crate) fn dispatch_baseline<F: WithScan>(f: F) -> F::Output {
+  #[cfg(feature = "memspan")]
+  {
+    memspan::Tier::baseline().dispatch(Bridge(f))
+  }
+  #[cfg(not(feature = "memspan"))]
+  {
+    f.call(SwarScan)
+  }
+}
+
 /// Finds the first occurrence of `needle` in `bytes` using 64-bit SWAR.
 #[inline]
 pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
@@ -577,7 +592,8 @@ fn first_non_token_byte_unrolled(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Returns the offset of the first non-`tchar` byte in `bytes`, or `None` if
-/// every byte is a valid `tchar`, using a hoisted [`Tier`].
+/// every byte is a valid `tchar`, using a hoisted [`Tier`] (test entry point).
+#[cfg(test)]
 #[inline]
 pub(crate) fn first_non_token_byte_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
   #[cfg(feature = "memspan")]

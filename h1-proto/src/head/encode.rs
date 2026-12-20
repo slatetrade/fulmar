@@ -114,6 +114,15 @@ enum HeaderSliceInner<'a> {
 }
 
 impl<'a> HeaderSlice<'a> {
+  /// Number of `(name, value)` pairs in this header slice.
+  #[inline]
+  pub(crate) const fn count(self) -> usize {
+    match self.0 {
+      HeaderSliceInner::Bytes(pairs) => pairs.len(),
+      HeaderSliceInner::Str(pairs) => pairs.len(),
+    }
+  }
+
   /// Visits every `(name, value)` pair in order using a monomorphized closure.
   #[inline]
   pub(crate) fn for_each_pair(self, mut f: impl FnMut(&'a str, &'a [u8])) {

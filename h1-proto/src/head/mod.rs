@@ -251,9 +251,10 @@ pub(super) fn split_field_raw(body: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// Splits a field line at its first colon inside an entered [`swar::Scan`]
-/// SIMD region.
+/// SIMD region. `None` when the line has no colon at all, which is a field
+/// line with no name-value boundary in it.
 #[inline(always)]
-fn split_field_scan<S: swar::Scan>(scan: S, body: &[u8]) -> Option<Field<'_>> {
+fn split_field<S: swar::Scan>(scan: S, body: &[u8]) -> Option<Field<'_>> {
   let colon = scan.find_byte(body, b':')?;
   let (name, rest) = body.split_at_checked(colon)?;
   let (_colon, raw) = rest.split_first()?;
@@ -323,7 +324,7 @@ pub(crate) fn validate_field_line_scan<S: swar::Scan>(
     ));
   }
 
-  let Some(field) = split_field_scan(scan, body) else {
+  let Some(field) = split_field(scan, body) else {
     return Err(malformed(
       at.saturating_add(body.len()),
       "field line has no colon",

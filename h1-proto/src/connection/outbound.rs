@@ -1860,7 +1860,8 @@ pub(super) struct Prepared<'h> {
 /// Folds one `Connection` field line into `declared` in a single pass: checks
 /// §5.6.1.1 empty elements, validates every member as a bare token, and derives
 /// `close` / `upgrade` / `te` only if the whole line parses cleanly.
-#[inline]
+#[cold]
+#[inline(never)]
 fn reduce_connection(declared: &mut Declared, value: &[u8]) {
   let mut named = false;
   let mut valid = true;
@@ -1894,20 +1895,21 @@ fn reduce_connection(declared: &mut Declared, value: &[u8]) {
   }
 }
 
-/// Folds one outbound `(name, value)` field line into `declared`, dispatching
-/// by field-name length first since all seven interpreted header names have
-/// distinct lengths (2, 4, 6, 7, 10, 14, 17).
-#[inline]
-fn reduce_field(declared: &mut Declared, name: &[u8], value: &[u8]) {
-  match name.len() {
-    2 if eq_ignore_ascii(name, TE_FIELD) => {
+/// Outlined handler for a matched key field other than the single-token
+/// `Connection: close` / `Connection: keep-alive` fast path, keeping the
+/// enclosing SIMD validation loop shrink-wrapped and free of vector spills.
+#[cold]
+#[inline(never)]
+fn reduce_key_field_cold(declared: &mut Declared, name_len: usize, value: &[u8]) {
+  match name_len {
+    2 => {
       // RFC 9110 §10.1.4, accumulated for the same reason: a quoted parameter
       // value may span §5.2's join, so which members the list names is a
       // question about the COMBINED value.
       declared.te_field = true;
       declared.te.push(value);
     }
-    4 if eq_ignore_ascii(name, HOST) => {
+    4 => {
       declared.host_lines = declared.host_lines.saturating_add(1);
       // Against the value the RECIPIENT reads: RFC 9110 §5.5 makes the OWS
       // around a field value no part of it, and `head::encode` writes a caller's
@@ -1916,13 +1918,13 @@ fn reduce_field(declared: &mut Declared, name: &[u8], value: &[u8]) {
       // refuse a request the peer accepts.
       declared.host_invalid |= !host_value_is_valid(trim_ows(value));
     }
-    6 if eq_ignore_ascii(name, EXPECT) => {
+    6 => {
       // Accumulated, not decided: both the grammar verdict and §5.6.1.1's shape
       // are questions about the COMBINED value, and they are asked after the
       // walk.
       declared.expect.push(value);
     }
-    7 if eq_ignore_ascii(name, UPGRADE) => {
+    7 => {
       // RFC 9110 §7.8, folded the same way: a section stating `Upgrade` twice
       // states it, and one malformed line names no protocol however many other
       // lines are well formed.
@@ -1930,16 +1932,7 @@ fn reduce_field(declared: &mut Declared, name: &[u8], value: &[u8]) {
       declared.grammar_fault |= !is_protocol_list(value);
       declared.note_shape(value);
     }
-    10 if eq_ignore_ascii(name, CONNECTION) => {
-      // PARSE, then derive — never the reverse. §7.6.1's `connection-option` is
-      // a bare token, so a value carrying anything else is not a `Connection`
-      // header, and no option is read out of one: matching a member of it would
-      // let this core act on a field whose remaining members it never read.
-      // RFC 9110 §5.3 then folds repeated lines into one list, which is what
-      // accumulating rather than assigning makes of them.
-      reduce_connection(declared, value);
-    }
-    14 if eq_ignore_ascii(name, CONTENT_LENGTH) => {
+    14 => {
       declared.content_length_lines = declared.content_length_lines.saturating_add(1);
       // §8.6's production, exactly: ONE value, no list at all. Item 5's
       // identical-list exception is the RECIPIENT's, and reusing it here is what
@@ -1950,10 +1943,36 @@ fn reduce_field(declared: &mut Declared, name: &[u8], value: &[u8]) {
         Ok(_) | Err(_) => declared.length_not_single = true,
       }
     }
-    17 if eq_ignore_ascii(name, TRANSFER_ENCODING) => {
+    17 => {
       declared.transfer_encoding = declared.transfer_encoding.saturating_add(1);
       declared.codings.push(value);
     }
+    _ => {}
+  }
+}
+
+/// Folds one outbound `(name, value)` field line into `declared`, dispatching
+/// by field-name length first since all seven interpreted header names have
+/// distinct lengths (2, 4, 6, 7, 10, 14, 17).
+#[inline]
+fn reduce_field(declared: &mut Declared, name: &[u8], value: &[u8]) {
+  match name.len() {
+    2 if eq_ignore_ascii(name, TE_FIELD) => reduce_key_field_cold(declared, 2, value),
+    4 if eq_ignore_ascii(name, HOST) => reduce_key_field_cold(declared, 4, value),
+    6 if eq_ignore_ascii(name, EXPECT) => reduce_key_field_cold(declared, 6, value),
+    7 if eq_ignore_ascii(name, UPGRADE) => reduce_key_field_cold(declared, 7, value),
+    10 if eq_ignore_ascii(name, CONNECTION) => {
+      // PARSE, then derive — never the reverse. §7.6.1's `connection-option` is
+      // a bare token, so exact `close` and `keep-alive` single-token values
+      // resolve inline while all other values go through `reduce_connection`.
+      match value.len() {
+        5 if eq_ignore_ascii(value, CLOSE_OPTION) => declared.close = true,
+        10 if eq_ignore_ascii(value, "keep-alive") => {}
+        _ => reduce_connection(declared, value),
+      }
+    }
+    14 if eq_ignore_ascii(name, CONTENT_LENGTH) => reduce_key_field_cold(declared, 14, value),
+    17 if eq_ignore_ascii(name, TRANSFER_ENCODING) => reduce_key_field_cold(declared, 17, value),
     _ => {}
   }
 }
@@ -2061,10 +2080,18 @@ pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, 
       }
     }
 
-    Some(crate::head::swar::dispatch(PrepareSlice {
-      slice,
-      declared: &mut declared,
-    }))
+    let prepared = if slice.count() <= 2 {
+      crate::head::swar::dispatch_baseline(PrepareSlice {
+        slice,
+        declared: &mut declared,
+      })
+    } else {
+      crate::head::swar::dispatch(PrepareSlice {
+        slice,
+        declared: &mut declared,
+      })
+    };
+    Some(prepared)
   } else {
     headers.for_each(&mut |name, value| {
       let name = name.as_bytes();

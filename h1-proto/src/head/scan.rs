@@ -392,7 +392,11 @@ pub(crate) fn scan_head_from_buffer(
     }
   }
 
-  swar::dispatch(ScanHeadFromBuffer { input })
+  if input.len() < 64 {
+    swar::dispatch_baseline(ScanHeadFromBuffer { input })
+  } else {
+    swar::dispatch(ScanHeadFromBuffer { input })
+  }
 }
 
 /// Scans and validates a complete head block, returning the lazy view of it.
