@@ -17,6 +17,7 @@ enum Scratch<'a> {
 }
 
 impl Scratch<'_> {
+  #[inline]
   fn buf(&mut self) -> &mut [u8] {
     match self {
       Self::Borrowed(b) => b,
@@ -207,16 +208,39 @@ pub(crate) enum DecodeSectionError {
   LocalLimit,
 }
 
-/// Where a decoded name or value comes from: a static-table entry (carrying both
-/// its index for caching and `&'static str` for zero-lookup streaming), a raw
-/// (un-Huffman-coded) span of the input, or a Huffman-coded span to be decoded
-/// into the scratch.
-#[derive(Clone, Copy)]
+/// Where a decoded name or value comes from in streaming mode: a static-table
+/// `&'static str`, a raw (un-Huffman-coded) span of the input, or a Huffman-coded
+/// span to be decoded into the scratch.
 enum Src {
-  StaticName { index: u8, s: &'static str },
-  StaticValue { index: u8, s: &'static str },
+  Static(&'static str),
   Raw { start: usize, len: usize },
   Huff { start: usize, len: usize },
+}
+
+/// Compact source descriptor for [`decode_and_cache`]: stores static-table entries
+/// by `u8` index so `(CachedSrc, CachedSrc)` stays compact while preserving static
+/// indices for [`CachedStr`].
+#[derive(Clone, Copy)]
+enum CachedSrc {
+  StaticName(u8),
+  StaticValue(u8),
+  Raw { start: usize, len: usize },
+  Huff { start: usize, len: usize },
+}
+
+impl CachedSrc {
+  fn into_src(self) -> Result<Src, QpackError> {
+    match self {
+      Self::StaticName(idx) => static_table::entry(usize::from(idx))
+        .map(|(name, _)| Src::Static(name))
+        .ok_or(QpackError::BadStaticIndex),
+      Self::StaticValue(idx) => static_table::entry(usize::from(idx))
+        .map(|(_, value)| Src::Static(value))
+        .ok_or(QpackError::BadStaticIndex),
+      Self::Raw { start, len } => Ok(Src::Raw { start, len }),
+      Self::Huff { start, len } => Ok(Src::Huff { start, len }),
+    }
+  }
 }
 
 /// A decoded `(name, value)` pair.
@@ -277,6 +301,7 @@ impl FieldLines<'_> {
   // This is a lending iterator: each `Pair` borrows `self` (the per-call scratch
   // is reused), so the borrow `next` returns outlives no `self`-distinct
   // `Item` and `std::iter::Iterator` cannot be implemented.
+  #[inline]
   #[allow(clippy::should_implement_trait)]
   pub fn next(&mut self) -> Result<Option<Pair<'_>>, QpackError> {
     match &mut self.inner {
@@ -284,31 +309,43 @@ impl FieldLines<'_> {
         input,
         pos,
         scratch,
-      } => {
-        if *pos >= input.len() {
-          return Ok(None);
-        }
-        let (name_src, value_src) = parse_line(input, pos)?;
-        let buf = scratch.buf();
-        let (name, value) = materialize(input, buf, name_src, value_src)?;
-        Ok(Some(Pair { name, value }))
-      }
+      } => next_stream(input, pos, scratch.buf()),
       FieldLinesInner::Cached {
         input,
         scratch,
         lines,
         index,
-      } => {
-        let Some(&line) = lines.get(*index) else {
-          return Ok(None);
-        };
-        *index = index.saturating_add(1);
-        let name = line.name.resolve(*input, *scratch)?;
-        let value = line.value.resolve(*input, *scratch)?;
-        Ok(Some(Pair { name, value }))
-      }
+      } => next_cached(input, scratch, lines, index),
     }
   }
+}
+
+fn next_stream<'a>(
+  input: &'a [u8],
+  pos: &mut usize,
+  buf: &'a mut [u8],
+) -> Result<Option<Pair<'a>>, QpackError> {
+  if *pos >= input.len() {
+    return Ok(None);
+  }
+  let (name_src, value_src) = parse_line(input, pos)?;
+  let (name, value) = materialize(input, buf, name_src, value_src)?;
+  Ok(Some(Pair { name, value }))
+}
+
+fn next_cached<'a>(
+  input: &'a [u8],
+  scratch: &'a [u8],
+  lines: &[CachedLine],
+  index: &mut usize,
+) -> Result<Option<Pair<'a>>, QpackError> {
+  let Some(&line) = lines.get(*index) else {
+    return Ok(None);
+  };
+  *index = index.saturating_add(1);
+  let name = line.name.resolve(input, scratch)?;
+  let value = line.value.resolve(input, scratch)?;
+  Ok(Some(Pair { name, value }))
 }
 
 /// Parses ONE field line starting at `*pos`, advancing `*pos` past it and
@@ -328,17 +365,8 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src), QpackError> {
       .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
     let (consumed, index) = decode_int(rest, 6)?;
     *pos = pos.saturating_add(consumed);
-    let (idx, name, value) = static_pair(index)?;
-    Ok((
-      Src::StaticName {
-        index: idx,
-        s: name,
-      },
-      Src::StaticValue {
-        index: idx,
-        s: value,
-      },
-    ))
+    let (name, value) = static_pair(index)?;
+    Ok((Src::Static(name), Src::Static(value)))
   } else if b & 0x40 != 0 {
     // Literal With Name Reference: 0 1 N T nameidx(4+) ; value.
     if b & 0x10 == 0 {
@@ -349,15 +377,9 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src), QpackError> {
       .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
     let (consumed, nameidx) = decode_int(rest, 4)?;
     *pos = pos.saturating_add(consumed);
-    let (idx, name, _) = static_pair(nameidx)?;
+    let (name, _) = static_pair(nameidx)?;
     let value = parse_value(input, pos)?;
-    Ok((
-      Src::StaticName {
-        index: idx,
-        s: name,
-      },
-      value,
-    ))
+    Ok((Src::Static(name), value))
   } else if b & 0x20 != 0 {
     // Literal With Literal Name: 0 0 1 N H namelen(3+) ; name ; value.
     let huff_name = (b & 0x08) != 0;
@@ -419,11 +441,89 @@ fn read_string(input: &[u8], pos: &mut usize, len: u64, huff: bool) -> Result<Sr
 }
 
 /// Looks up a static-table entry, rejecting out-of-range indices.
-fn static_pair(index: u64) -> Result<(u8, &'static str, &'static str), QpackError> {
+fn static_pair(index: u64) -> Result<(&'static str, &'static str), QpackError> {
+  let index = usize::try_from(index).map_err(|_| QpackError::BadStaticIndex)?;
+  static_table::entry(index).ok_or(QpackError::BadStaticIndex)
+}
+
+/// Validates a static-table index for caching, returning its `u8` index.
+fn static_index(index: u64) -> Result<u8, QpackError> {
   let idx = usize::try_from(index).map_err(|_| QpackError::BadStaticIndex)?;
-  let (name, value) = static_table::entry(idx).ok_or(QpackError::BadStaticIndex)?;
-  let idx_u8 = u8::try_from(idx).map_err(|_| QpackError::BadStaticIndex)?;
-  Ok((idx_u8, name, value))
+  let _ = static_table::entry(idx).ok_or(QpackError::BadStaticIndex)?;
+  u8::try_from(idx).map_err(|_| QpackError::BadStaticIndex)
+}
+
+/// Parses ONE field line starting at `*pos` into compact [`CachedSrc`] descriptors.
+fn parse_line_cached(input: &[u8], pos: &mut usize) -> Result<(CachedSrc, CachedSrc), QpackError> {
+  let &b = input
+    .get(*pos)
+    .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
+  if b & 0x80 != 0 {
+    if b & 0x40 == 0 {
+      return Err(QpackError::DynamicReference);
+    }
+    let rest = input
+      .get(*pos..)
+      .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
+    let (consumed, index) = decode_int(rest, 6)?;
+    *pos = pos.saturating_add(consumed);
+    let idx = static_index(index)?;
+    Ok((CachedSrc::StaticName(idx), CachedSrc::StaticValue(idx)))
+  } else if b & 0x40 != 0 {
+    if b & 0x10 == 0 {
+      return Err(QpackError::DynamicReference);
+    }
+    let rest = input
+      .get(*pos..)
+      .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
+    let (consumed, nameidx) = decode_int(rest, 4)?;
+    *pos = pos.saturating_add(consumed);
+    let idx = static_index(nameidx)?;
+    let value = parse_value_cached(input, pos)?;
+    Ok((CachedSrc::StaticName(idx), value))
+  } else if b & 0x20 != 0 {
+    let huff_name = (b & 0x08) != 0;
+    let rest = input
+      .get(*pos..)
+      .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
+    let (consumed, namelen) = decode_int(rest, 3)?;
+    *pos = pos.saturating_add(consumed);
+    let name = read_string_cached(input, pos, namelen, huff_name)?;
+    let value = parse_value_cached(input, pos)?;
+    Ok((name, value))
+  } else {
+    Err(QpackError::DynamicReference)
+  }
+}
+
+fn parse_value_cached(input: &[u8], pos: &mut usize) -> Result<CachedSrc, QpackError> {
+  let &b = input
+    .get(*pos)
+    .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
+  let huff = (b & 0x80) != 0;
+  let rest = input
+    .get(*pos..)
+    .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
+  let (consumed, len) = decode_int(rest, 7)?;
+  *pos = pos.saturating_add(consumed);
+  read_string_cached(input, pos, len, huff)
+}
+
+fn read_string_cached(
+  input: &[u8],
+  pos: &mut usize,
+  len: u64,
+  huff: bool,
+) -> Result<CachedSrc, QpackError> {
+  let len = usize::try_from(len).map_err(|_| QpackError::BadInteger)?;
+  let start = *pos;
+  checked_span(input, start, len)?;
+  *pos = start.saturating_add(len);
+  if huff {
+    Ok(CachedSrc::Huff { start, len })
+  } else {
+    Ok(CachedSrc::Raw { start, len })
+  }
 }
 
 /// Materializes the name and value from their descriptors, Huffman-decoding into
@@ -483,10 +583,10 @@ fn huff_span(input: &[u8], start: usize, len: usize) -> Result<&[u8], QpackError
   checked_span(input, start, len)
 }
 
-/// Resolves a static or `Raw` descriptor to a `&str` borrowing the input.
+/// Resolves a `Static` or `Raw` descriptor to a `&str` borrowing the input.
 fn non_huff_str(input: &[u8], src: Src) -> Result<&str, QpackError> {
   match src {
-    Src::StaticName { s, .. } | Src::StaticValue { s, .. } => Ok(s),
+    Src::Static(s) => Ok(s),
     Src::Raw { start, len } => {
       let bytes = checked_span(input, start, len)?;
       core::str::from_utf8(bytes).map_err(|_| QpackError::InvalidString)
@@ -498,16 +598,16 @@ fn non_huff_str(input: &[u8], src: Src) -> Result<&str, QpackError> {
 
 /// Validates a non-Huffman descriptor and builds its [`CachedStr`]. Returns
 /// `Ok(None)` when a valid raw span exceeds `MAX_SPAN`.
-fn cached_non_huff(input: &[u8], src: Src) -> Result<Option<CachedStr>, QpackError> {
+fn cached_non_huff(input: &[u8], src: CachedSrc) -> Result<Option<CachedStr>, QpackError> {
   match src {
-    Src::StaticName { index, .. } => Ok(Some(CachedStr::static_name(index))),
-    Src::StaticValue { index, .. } => Ok(Some(CachedStr::static_value(index))),
-    Src::Raw { start, len } => {
+    CachedSrc::StaticName(index) => Ok(Some(CachedStr::static_name(index))),
+    CachedSrc::StaticValue(index) => Ok(Some(CachedStr::static_value(index))),
+    CachedSrc::Raw { start, len } => {
       let bytes = checked_span(input, start, len)?;
       let _ = core::str::from_utf8(bytes).map_err(|_| QpackError::InvalidString)?;
       Ok(CachedStr::raw(start, len))
     }
-    Src::Huff { .. } => Err(QpackError::InvalidString),
+    CachedSrc::Huff { .. } => Err(QpackError::InvalidString),
   }
 }
 
@@ -523,11 +623,11 @@ fn materialize_cached(
   input: &[u8],
   scratch: &mut [u8],
   scratch_used: usize,
-  name_src: Src,
-  value_src: Src,
+  name_src: CachedSrc,
+  value_src: CachedSrc,
 ) -> Result<(Option<CachedLine>, usize), QpackError> {
   match (name_src, value_src) {
-    (Src::Huff { start: ns, len: nl }, Src::Huff { start: vs, len: vl }) => {
+    (CachedSrc::Huff { start: ns, len: nl }, CachedSrc::Huff { start: vs, len: vl }) => {
       let name_bytes = huff_span(input, ns, nl)?;
       let value_bytes = huff_span(input, vs, vl)?;
       let tail = scratch
@@ -557,7 +657,7 @@ fn materialize_cached(
       };
       Ok((line, new_used))
     }
-    (Src::Huff { start, len }, value_src) => {
+    (CachedSrc::Huff { start, len }, value_src) => {
       let name_bytes = huff_span(input, start, len)?;
       let tail = scratch
         .get_mut(scratch_used..)
@@ -575,7 +675,7 @@ fn materialize_cached(
       };
       Ok((line, new_used))
     }
-    (name_src, Src::Huff { start, len }) => {
+    (name_src, CachedSrc::Huff { start, len }) => {
       let value_bytes = huff_span(input, start, len)?;
       let tail = scratch
         .get_mut(scratch_used..)
@@ -630,7 +730,7 @@ pub(crate) fn decode_and_cache(
 
   while pos < input.len() {
     let (name_src, value_src) =
-      parse_line(input, &mut pos).map_err(DecodeSectionError::Protocol)?;
+      parse_line_cached(input, &mut pos).map_err(DecodeSectionError::Protocol)?;
     if caching {
       if line_count < SECTION_CACHE_CAP {
         match materialize_cached(input, scratch, scratch_used, name_src, value_src) {
@@ -663,7 +763,9 @@ pub(crate) fn decode_and_cache(
       }
     }
 
-    match materialize(input, scratch, name_src, value_src) {
+    let name_stream = name_src.into_src().map_err(DecodeSectionError::Protocol)?;
+    let value_stream = value_src.into_src().map_err(DecodeSectionError::Protocol)?;
+    match materialize(input, scratch, name_stream, value_stream) {
       Ok(_) => {}
       Err(QpackError::Buffer(_) | QpackError::InvalidString) => {
         local_err = true;
@@ -742,6 +844,7 @@ fn read_prefix(input: &[u8]) -> Result<usize, QpackError> {
 /// The scratch must fit any single field line's decoded name+value. Raw string
 /// literals borrow `input` directly; only Huffman literals use the scratch.
 /// Errors if the 2-byte prefix is malformed or references the dynamic table.
+#[inline]
 pub fn decode_field_section_into<'a>(
   input: &'a [u8],
   scratch: &'a mut [u8],

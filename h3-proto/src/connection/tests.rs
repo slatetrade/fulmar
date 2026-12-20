@@ -14145,7 +14145,7 @@ fn cached_headers_decode_serves_connect_and_large_huffman_sections_across_roles(
   // tested under both full-cache and cumulative-scratch-fallback sizes.
   let interim_frame = headers_frame_from_qpack(&[
     0x00, 0x00, // prefix
-    0xfd, // :status: 100 (static 61)
+    0xff, 0x00, // :status: 100 (static 63)
     0x24, b'l', b'i', b'n', b'k', 0x84, 0x18, 0xc6, 0x31, 0x8f,
   ]);
   let mut final_qpack = std::vec![0x00, 0x00, 0xd9]; // :status: 200
