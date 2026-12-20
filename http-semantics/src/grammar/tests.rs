@@ -3876,10 +3876,18 @@ fn every_reading_is_carried_over_a_generated_corpus() {
 #[test]
 fn is_token_byte_lut_matches_rfc9110_for_all_256_bytes() {
   const BANG_OK: bool = is_token_byte(b'!');
+  const TILDE_OK: bool = is_token_byte(b'~');
   const SPACE_OK: bool = is_token_byte(b' ');
+  const DEL_OK: bool = is_token_byte(0x7F);
+  const HI_START_OK: bool = is_token_byte(0x80);
+  const HI_END_OK: bool = is_token_byte(0xFF);
   const {
     assert!(BANG_OK);
+    assert!(TILDE_OK);
     assert!(!SPACE_OK);
+    assert!(!DEL_OK);
+    assert!(!HI_START_OK);
+    assert!(!HI_END_OK);
   }
 
   for b in 0u8..=u8::MAX {
