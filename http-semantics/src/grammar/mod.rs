@@ -80,6 +80,18 @@ pub const fn is_field_vchar(b: u8) -> bool {
 /// diagnosed. Returns the offset of the first offending byte on error.
 #[inline]
 pub fn validate_field_value(v: &[u8]) -> Result<(), usize> {
+  #[cfg(feature = "memspan")]
+  if v.len() >= 16 {
+    let valid = memspan::skip_field_content(v);
+    return if valid == v.len() { Ok(()) } else { Err(valid) };
+  }
+  validate_field_value_swar(v)
+}
+
+/// Validates a raw field value 8 bytes at a time via 64-bit SWAR with a scalar
+/// tail, returning the offset of the first offending byte on error.
+#[inline]
+fn validate_field_value_swar(v: &[u8]) -> Result<(), usize> {
   const LO_MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
   const HI_MASK: u64 = 0x8080_8080_8080_8080;
   const ADD_60: u64 = 0x6060_6060_6060_6060;
@@ -228,6 +240,15 @@ pub fn skip_ows(value: &[u8], at: usize) -> usize {
   let Some(rest) = value.get(at..) else {
     return at;
   };
+  #[cfg(feature = "memspan")]
+  let skipped = match rest {
+    [] => 0,
+    [b, ..] if *b != b' ' && *b != b'\t' => 0,
+    [_] => 1,
+    [_, b, ..] if *b != b' ' && *b != b'\t' => 1,
+    _ => memspan::skip_while(rest, [b' ', b'\t']),
+  };
+  #[cfg(not(feature = "memspan"))]
   let skipped = rest
     .iter()
     .position(|&b| b != b' ' && b != b'\t')
@@ -240,6 +261,27 @@ pub fn skip_ows(value: &[u8], at: usize) -> usize {
 #[inline]
 pub fn token_end(value: &[u8], at: usize) -> Option<usize> {
   let rest = value.get(at..)?;
+  #[cfg(feature = "memspan")]
+  let len = if let Some((head, tail)) = rest.split_first_chunk::<16>() {
+    if let Some(pos) = head.iter().position(|&b| !is_token_byte(b)) {
+      pos
+    } else if tail.len() >= 16 {
+      16usize.saturating_add(memspan::skip_tchar(tail))
+    } else {
+      16usize.saturating_add(
+        tail
+          .iter()
+          .position(|&b| !is_token_byte(b))
+          .unwrap_or(tail.len()),
+      )
+    }
+  } else {
+    rest
+      .iter()
+      .position(|&b| !is_token_byte(b))
+      .unwrap_or(rest.len())
+  };
+  #[cfg(not(feature = "memspan"))]
   let len = rest
     .iter()
     .position(|&b| !is_token_byte(b))

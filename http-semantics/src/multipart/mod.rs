@@ -505,7 +505,11 @@ impl<'e> PartHead<'e> {
 
   /// The head's lines, in order, each without its CRLF.
   pub fn fields(&self) -> Fields<'e> {
-    Fields { rest: self.bytes }
+    Fields {
+      rest: self.bytes,
+      #[cfg(feature = "memspan")]
+      tier: memspan::Tier::current(),
+    }
   }
 
   /// The value of the first line whose field name is `name`, compared ASCII
@@ -536,6 +540,9 @@ impl<'e> PartHead<'e> {
 pub struct Fields<'e> {
   /// The lines not yet handed out.
   rest: &'e [u8],
+  /// Hoisted SIMD dispatch tier for CRLF scanning across field lines.
+  #[cfg(feature = "memspan")]
+  tier: memspan::Tier,
 }
 
 impl core::fmt::Debug for Fields<'_> {
@@ -555,7 +562,11 @@ impl<'e> Iterator for Fields<'e> {
     if rest.is_empty() {
       return None;
     }
-    let Some(at) = find_crlf(rest) else {
+    #[cfg(feature = "memspan")]
+    let found = find_crlf_with(self.tier, rest);
+    #[cfg(not(feature = "memspan"))]
+    let found = find_crlf(rest);
+    let Some(at) = found else {
       // Every line of a framed head ends on its CRLF, so this is the remainder
       // of a head that has none. Handed out whole, to keep this total.
       self.rest = &[];
@@ -597,6 +608,9 @@ pub struct Events<'c> {
   mark: usize,
   /// What [`Events::consumed`] answers.
   consumed: usize,
+  /// Hoisted SIMD dispatch tier for CR scanning across the input.
+  #[cfg(feature = "memspan")]
+  tier: memspan::Tier,
 }
 
 impl core::fmt::Debug for Events<'_> {
@@ -1100,7 +1114,11 @@ impl Events<'_> {
   fn skip_to_cr(&mut self) -> bool {
     let mut pos = self.pos;
     while let Some(rest) = self.input.get(pos..) {
-      let Some(at) = find_byte(b'\r', rest) else {
+      #[cfg(feature = "memspan")]
+      let found = find_byte_with(self.tier, b'\r', rest);
+      #[cfg(not(feature = "memspan"))]
+      let found = find_byte(b'\r', rest);
+      let Some(at) = found else {
         self.pos = self.input.len();
         return false;
       };
@@ -1353,6 +1371,8 @@ impl Core {
       pos,
       mark: 0,
       consumed: 0,
+      #[cfg(feature = "memspan")]
+      tier: memspan::Tier::current(),
     }
   }
 
@@ -1370,6 +1390,8 @@ impl Core {
       pos: 0,
       mark: 0,
       consumed: 0,
+      #[cfg(feature = "memspan")]
+      tier: memspan::Tier::scalar(),
     }
   }
 
@@ -1719,7 +1741,50 @@ enum HeadStep {
 }
 
 /// Returns the byte offset of the first occurrence of `needle` in `haystack`,
+/// scanning via `memspan` at the hoisted dispatch `tier`.
+#[cfg(feature = "memspan")]
+#[inline]
+fn find_byte_with(tier: memspan::Tier, needle: u8, haystack: &[u8]) -> Option<usize> {
+  memspan::skip_until_with(tier, haystack, needle)
+}
+
+/// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
+/// the CR search with [`find_byte_with`].
+#[cfg(feature = "memspan")]
+#[inline]
+fn find_crlf_with(tier: memspan::Tier, haystack: &[u8]) -> Option<usize> {
+  let mut pos = 0usize;
+  while let Some(rest) = haystack.get(pos..) {
+    let at = find_byte_with(tier, b'\r', rest)?;
+    let cr = pos.saturating_add(at);
+    let after = cr.saturating_add(1);
+    match haystack.get(after) {
+      Some(b'\n') => return Some(cr),
+      Some(b'\r') => pos = after,
+      Some(_) => pos = after.saturating_add(1),
+      None => return None,
+    }
+  }
+  None
+}
+
+/// Test entry point delegating to [`find_byte_with`] at [`memspan::Tier::current`].
+#[cfg(all(test, feature = "memspan"))]
+#[inline]
+fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+  find_byte_with(memspan::Tier::current(), needle, haystack)
+}
+
+/// Test entry point delegating to [`find_crlf_with`] at [`memspan::Tier::current`].
+#[cfg(all(test, feature = "memspan"))]
+#[inline]
+fn find_crlf(haystack: &[u8]) -> Option<usize> {
+  find_crlf_with(memspan::Tier::current(), haystack)
+}
+
+/// Returns the byte offset of the first occurrence of `needle` in `haystack`,
 /// scanning 8 bytes at a time via 64-bit SWAR with a scalar tail.
+#[cfg(not(feature = "memspan"))]
 #[inline]
 fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
   const LO: u64 = 0x0101_0101_0101_0101;
@@ -1750,6 +1815,7 @@ fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
 
 /// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
 /// the CR search with [`find_byte`].
+#[cfg(not(feature = "memspan"))]
 #[inline]
 fn find_crlf(haystack: &[u8]) -> Option<usize> {
   let mut pos = 0usize;

@@ -3752,6 +3752,135 @@ fn swar_find_byte_and_find_crlf_edge_cases() {
   }
 }
 
+#[test]
+fn simd_width_find_byte_find_crlf_and_framing() {
+  const LENS: [usize; 12] = [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96];
+  for len in LENS {
+    let mut buf = [b'x'; 96];
+    assert_eq!(find_byte(b'\r', &buf[..len]), None);
+    assert_eq!(find_crlf(&buf[..len]), None);
+
+    for pos in [
+      0usize,
+      1,
+      7,
+      8,
+      15,
+      16,
+      17,
+      31,
+      32,
+      33,
+      63,
+      64,
+      len.saturating_sub(2),
+      len.saturating_sub(1),
+    ] {
+      if pos >= len {
+        continue;
+      }
+      buf[pos] = b'\r';
+      assert_eq!(
+        find_byte(b'\r', &buf[..len]),
+        Some(pos),
+        "find_byte len={len} pos={pos}"
+      );
+      if pos + 1 < len {
+        buf[pos + 1] = b'\n';
+        assert_eq!(
+          find_crlf(&buf[..len]),
+          Some(pos),
+          "find_crlf len={len} pos={pos}"
+        );
+        if pos > 0 {
+          buf[pos - 1] = b'\r';
+          assert_eq!(
+            find_crlf(&buf[..len]),
+            Some(pos),
+            "find_crlf cr-crlf len={len} pos={pos}"
+          );
+          buf[pos - 1] = b'x';
+        }
+        buf[pos + 1] = b'x';
+      } else {
+        assert_eq!(
+          find_crlf(&buf[..len]),
+          None,
+          "trailing cr len={len} pos={pos}"
+        );
+      }
+      buf[pos] = b'x';
+    }
+  }
+
+  // Long multipart body spanning 16/32/64-byte boundaries in both part heads
+  // and content, with false-positive CR/CRLF sequences straddling boundaries.
+  let body = b"--BoundarySimd123456\r\n\
+    Content-Disposition: form-data; name=\"payload\"; filename=\"0123456789abcdef0123456789abcdef.bin\"\r\n\
+    X-Long-Header: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\
+    \r\n\
+    0123456789abcdef0123456789abcde\r0123456789abcdef0123456789abcde\r\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\r\n-not-a-boundary\r\n\
+    --BoundarySimd123456--\r\n";
+  let reference = fold_whole(b"BoundarySimd123456", 256, body);
+  assert_eq!(reference.error, None);
+  assert!(reference.end);
+  assert_eq!(reference.count, 1);
+
+  let head = PartHead {
+    bytes: reference.head(0),
+  };
+  let mut fields = head.fields();
+  assert_eq!(
+    fields.next(),
+    Some(
+      b"Content-Disposition: form-data; name=\"payload\"; filename=\"0123456789abcdef0123456789abcdef.bin\""
+        .as_slice()
+    )
+  );
+  assert_eq!(
+    fields.next(),
+    Some(
+      b"X-Long-Header: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".as_slice()
+    )
+  );
+  assert_eq!(fields.next(), None);
+
+  let mut scratch = [0u8; 256];
+  let mut held = Buf::<4096>::new();
+  let mut fold = Fold::new();
+  for cut in [
+    1usize,
+    15,
+    16,
+    17,
+    31,
+    32,
+    33,
+    63,
+    64,
+    65,
+    127,
+    128,
+    191,
+    192,
+    body.len() - 10,
+    body.len() - 3,
+    body.len() - 2,
+    body.len() - 1,
+  ] {
+    if cut >= body.len() {
+      continue;
+    }
+    let mut c = Framer::new(b"BoundarySimd123456", 256).unwrap();
+    fold_contiguous(&mut c, body, &[cut], &mut held, &mut fold);
+    fold.assert_same(&reference, format_args!("simd contiguous cut={cut}"));
+    let mut d = Framer::with_scratch(b"BoundarySimd123456", &mut scratch[..], 256).unwrap();
+    fold_discontiguous(&mut d, body, &[cut], &mut fold);
+    fold.assert_same(&reference, format_args!("simd discontiguous cut={cut}"));
+  }
+}
+
 /// The scratch rows that keep their scratch on the heap: gated to the tiers
 /// that have one, since the bare `no_std` tier has neither an allocator nor the
 /// `alloc as std` alias.

@@ -25,7 +25,8 @@
 //! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent`,
 //! `grammar::comment_end`, `range::AcceptRanges`,
 //! `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide`,
-//! `forwarding::via`, `te::SenderTe`, `grammar::is_valid_authority`,
+//! `forwarding::via`, `te::SenderTe`, `grammar::validate_field_value`,
+//! `grammar::is_valid_authority`,
 //! `grammar::is_valid_path_and_query` and `grammar::is_valid_query` are each
 //! link-checked via `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list
 //! walk, whose cursors run over
@@ -241,7 +242,7 @@ use http_semantics::{
   forwarding::{MaxForwards, MaxForwardsError, MaxForwardsValue, parse_max_forwards, via},
   grammar::{
     CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, is_valid_authority,
-    is_valid_path_and_query, is_valid_query, parameterised_list,
+    is_valid_path_and_query, is_valid_query, parameterised_list, validate_field_value,
   },
   media::{accept, media_type, mime_content_type, weight_for},
   method::{is_idempotent, is_safe},
@@ -3204,6 +3205,41 @@ fn sender_te_is_panic_free() {
   ] {
     assert_eq!(shim_sender_te(black_box(lines)), want, "{lines:?}");
   }
+}
+
+// ── Field-value validator (SWAR / memspan) ────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `grammar::validate_field_value` — RFC 9110 §5.5 field-content
+  /// validation over short (< 16 B) and SIMD-width (>= 16/32/64 B) inputs.
+  fn shim_validate_field_value(v: &[u8]) -> Result<(), usize> {
+    validate_field_value(v)
+  }
+}
+
+#[test]
+fn validate_field_value_is_panic_free() {
+  assert_eq!(shim_validate_field_value(black_box(b"".as_slice())), Ok(()));
+  assert_eq!(
+    shim_validate_field_value(black_box(b"a b\tc\x80\xff".as_slice())),
+    Ok(())
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(
+      b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t \x80\xff".as_slice()
+    )),
+    Ok(())
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(b"bad\rvalue".as_slice())),
+    Err(3)
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(
+      b"0123456789abcdef0123456789abcdef0123456789abcdef\x7Ftail".as_slice()
+    )),
+    Err(48)
+  );
 }
 
 // ── Delegated request-target validators (uri-proto) ───────────────────────────

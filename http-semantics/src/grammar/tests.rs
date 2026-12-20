@@ -3934,3 +3934,79 @@ fn validate_field_value_swar_lengths_and_boundaries() {
   mixed[13] = 0x80;
   assert_eq!(validate_field_value(&mixed), Ok(()));
 }
+
+#[test]
+fn simd_width_field_value_token_end_and_skip_ows() {
+  // `validate_field_value` across 16/32/64-byte SIMD boundaries and overlap tails.
+  const LENS: [usize; 14] = [0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 128];
+  for fill in [b'a', b' ', b'\t', 0x7E, 0x80, 0xFF] {
+    for len in LENS {
+      let mut buf = [fill; 128];
+      assert_eq!(
+        validate_field_value(&buf[..len]),
+        Ok(()),
+        "valid fill={fill:#04x} len={len}"
+      );
+      for pos in [
+        0usize,
+        1,
+        7,
+        8,
+        15,
+        16,
+        17,
+        31,
+        32,
+        33,
+        63,
+        64,
+        len.saturating_sub(1),
+      ] {
+        if pos >= len {
+          continue;
+        }
+        for bad in [0x00u8, 0x08, 0x0A, 0x0D, 0x1F, 0x7F] {
+          buf[pos] = bad;
+          assert_eq!(
+            validate_field_value(&buf[..len]),
+            Err(pos),
+            "bad fill={fill:#04x} len={len} pos={pos} bad={bad:#04x}"
+          );
+          buf[pos] = fill;
+        }
+      }
+    }
+  }
+
+  // `token_end` over every RFC 9110 `tchar` in one 77-byte token, plus cuts
+  // across 16/32/64-byte boundaries and non-zero offsets.
+  let all_tchars = b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  assert_eq!(all_tchars.len(), 77);
+  assert_eq!(token_end(all_tchars, 0), Some(77));
+  assert_eq!(token_end(all_tchars, 16), Some(77));
+  assert_eq!(token_end(all_tchars, 77), None);
+  assert_eq!(token_end(all_tchars, 100), None);
+  for cut in [0usize, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 76] {
+    let mut buf = *all_tchars;
+    buf[cut] = b'/';
+    assert_eq!(
+      token_end(&buf, 0),
+      (cut > 0).then_some(cut),
+      "token_end cut={cut}"
+    );
+  }
+
+  // `skip_ows` across 0/1/2/16/32/64/96-byte SP/HTAB runs, EOF, and non-zero `at`.
+  for run in [0usize, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96] {
+    let mut buf = [b'x'; 104];
+    for (i, slot) in buf[..run].iter_mut().enumerate() {
+      *slot = if i.is_multiple_of(2) { b' ' } else { b'\t' };
+    }
+    assert_eq!(skip_ows(&buf[..run], 0), run, "ows-only run={run}");
+    assert_eq!(skip_ows(&buf[..run + 4], 0), run, "ows-prefix run={run}");
+    if run >= 2 {
+      assert_eq!(skip_ows(&buf[..run + 4], 2), run, "ows-offset run={run}");
+    }
+  }
+  assert_eq!(skip_ows(b"  ", 5), 5);
+}

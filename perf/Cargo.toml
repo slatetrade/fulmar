@@ -42,7 +42,7 @@ autobenches = false
 
 [dependencies]
 h1-proto = { workspace = true, features = ["std"] }
-http-semantics = { workspace = true, features = ["std"] }
+http-semantics = { workspace = true, features = ["std", "memspan"] }
 formdata-proto = { workspace = true, features = ["std"] }
 websocket-proto = { workspace = true, features = ["std", "deflate"] }
 h3-proto = { workspace = true, features = ["std"] }
