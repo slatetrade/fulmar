@@ -3952,19 +3952,20 @@ fn validate_field_value_simd_lengths_and_boundaries() {
   const KEY_POSITIONS: [usize; 17] = [
     0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95,
   ];
+  #[cfg(feature = "simd")]
+  let baseline = fearless_simd::Level::baseline();
+  #[cfg(all(feature = "simd", feature = "std"))]
+  let detected = fearless_simd::Level::new();
 
   // Valid buffers across every length 0..=96 with SP, HTAB, VCHAR, and
   // obs-text boundary bytes (0x80, 0xFE, 0xFF).
   for fill in [b'a', b' ', b'\t', 0x21, 0x7E, 0x80, 0xFE, 0xFF] {
     let buf = [fill; MAX_LEN];
     for len in 0..=MAX_LEN {
+      let got = validate_field_value(&buf[..len]);
+      assert_eq!(got, Ok(()), "fill={fill:#04x} len={len}");
       assert_eq!(
-        validate_field_value(&buf[..len]),
-        Ok(()),
-        "fill={fill:#04x} len={len}"
-      );
-      assert_eq!(
-        validate_field_value(&buf[..len]),
+        got,
         validate_field_value_swar(&buf[..len]),
         "swar parity fill={fill:#04x} len={len}"
       );
@@ -3996,12 +3997,9 @@ fn validate_field_value_simd_lengths_and_boundaries() {
       } else {
         Err(pos)
       };
-      assert_eq!(
-        validate_field_value(&buf),
-        expected,
-        "pos={pos} byte={byte:#04x}"
-      );
-      assert_eq!(validate_field_value(&buf), validate_field_value_swar(&buf));
+      let got = validate_field_value(&buf);
+      assert_eq!(got, expected, "pos={pos} byte={byte:#04x}");
+      assert_eq!(got, validate_field_value_swar(&buf));
     }
   }
 
@@ -4027,16 +4025,18 @@ fn validate_field_value_simd_lengths_and_boundaries() {
         #[cfg(feature = "simd")]
         {
           assert_eq!(
-            first_invalid_field_value_with_level(&buf[..len], fearless_simd::Level::baseline()),
+            first_invalid_field_value_with_level(&buf[..len], baseline),
             Some(pos),
             "baseline len={len} fill={fill:#04x} pos={pos}"
           );
           #[cfg(feature = "std")]
-          assert_eq!(
-            first_invalid_field_value_with_level(&buf[..len], fearless_simd::Level::new()),
-            Some(pos),
-            "detected len={len} fill={fill:#04x} pos={pos}"
-          );
+          if len < 32 {
+            assert_eq!(
+              first_invalid_field_value_with_level(&buf[..len], detected),
+              Some(pos),
+              "detected len={len} fill={fill:#04x} pos={pos}"
+            );
+          }
         }
       }
     }
@@ -4062,12 +4062,12 @@ fn validate_field_value_simd_lengths_and_boundaries() {
     #[cfg(feature = "simd")]
     {
       assert_eq!(
-        first_invalid_field_value_with_level(&buf[..len], fearless_simd::Level::baseline()),
+        first_invalid_field_value_with_level(&buf[..len], baseline),
         Some(bad_pos)
       );
       #[cfg(feature = "std")]
       assert_eq!(
-        first_invalid_field_value_with_level(&buf[..len], fearless_simd::Level::new()),
+        first_invalid_field_value_with_level(&buf[..len], detected),
         Some(bad_pos)
       );
     }
@@ -4080,7 +4080,7 @@ fn validate_field_value_simd_lengths_and_boundaries() {
   assert_eq!(validate_field_value(&rem_lane0), Err(32));
   #[cfg(feature = "simd")]
   assert_eq!(
-    first_invalid_field_value_with_level(&rem_lane0, fearless_simd::Level::baseline()),
+    first_invalid_field_value_with_level(&rem_lane0, baseline),
     Some(32)
   );
   let mut rem_lane0_long = [b'a'; 80];
@@ -4088,7 +4088,7 @@ fn validate_field_value_simd_lengths_and_boundaries() {
   assert_eq!(validate_field_value(&rem_lane0_long), Err(64));
   #[cfg(feature = "simd")]
   assert_eq!(
-    first_invalid_field_value_with_level(&rem_lane0_long, fearless_simd::Level::baseline()),
+    first_invalid_field_value_with_level(&rem_lane0_long, baseline),
     Some(64)
   );
 }

@@ -3759,30 +3759,23 @@ fn simd_find_byte_and_find_crlf_edge_cases() {
     15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96,
   ];
 
+  #[cfg(feature = "simd")]
+  let baseline = fearless_simd::Level::baseline();
+  #[cfg(all(feature = "simd", feature = "std"))]
+  let detected = fearless_simd::Level::new();
+
   // `find_byte`: lengths 0..=96 with no match across tricky neighbor bytes.
   for fill in [0x00u8, 0x0C, 0x0E, 0x8D, 0xFF] {
     let buf = [fill; MAX_LEN];
     for len in 0..=MAX_LEN {
-      assert_eq!(
-        find_byte(b'\r', &buf[..len]),
-        None,
-        "fill={fill:#04x} len={len}"
-      );
-      assert_eq!(
-        find_byte(b'\r', &buf[..len]),
-        find_byte_swar(b'\r', &buf[..len])
-      );
+      let got = find_byte(b'\r', &buf[..len]);
+      assert_eq!(got, None, "fill={fill:#04x} len={len}");
+      assert_eq!(got, find_byte_swar(b'\r', &buf[..len]));
       #[cfg(feature = "simd")]
       {
-        assert_eq!(
-          find_byte_with_level(b'\r', &buf[..len], fearless_simd::Level::baseline()),
-          None
-        );
+        assert_eq!(find_byte_with_level(b'\r', &buf[..len], baseline), None);
         #[cfg(feature = "std")]
-        assert_eq!(
-          find_byte_with_level(b'\r', &buf[..len], fearless_simd::Level::new()),
-          None
-        );
+        assert_eq!(find_byte_with_level(b'\r', &buf[..len], detected), None);
       }
     }
   }
@@ -3792,15 +3785,9 @@ fn simd_find_byte_and_find_crlf_edge_cases() {
     for pos in [0, len / 2, len - 1] {
       let mut buf = [0x0Cu8; MAX_LEN];
       buf[pos] = b'\r';
-      assert_eq!(
-        find_byte(b'\r', &buf[..len]),
-        Some(pos),
-        "len={len} pos={pos}"
-      );
-      assert_eq!(
-        find_byte(b'\r', &buf[..len]),
-        find_byte_swar(b'\r', &buf[..len])
-      );
+      let got = find_byte(b'\r', &buf[..len]);
+      assert_eq!(got, Some(pos), "len={len} pos={pos}");
+      assert_eq!(got, find_byte_swar(b'\r', &buf[..len]));
     }
   }
 
@@ -3821,12 +3808,12 @@ fn simd_find_byte_and_find_crlf_edge_cases() {
         #[cfg(feature = "simd")]
         {
           assert_eq!(
-            find_byte_with_level(b'\r', &buf[..len], fearless_simd::Level::baseline()),
+            find_byte_with_level(b'\r', &buf[..len], baseline),
             Some(pos)
           );
           #[cfg(feature = "std")]
           assert_eq!(
-            find_byte_with_level(b'\r', &buf[..len], fearless_simd::Level::new()),
+            find_byte_with_level(b'\r', &buf[..len], detected),
             Some(pos)
           );
         }
@@ -3851,19 +3838,14 @@ fn simd_find_byte_and_find_crlf_edge_cases() {
       let mut buf = [b'a'; MAX_LEN];
       buf[pos] = b'\r';
       buf[pos + 1] = b'\n';
-      assert_eq!(find_crlf(&buf[..len]), Some(pos), "len={len} pos={pos}");
-      assert_eq!(find_crlf(&buf[..len]), find_crlf_swar(&buf[..len]));
+      let got = find_crlf(&buf[..len]);
+      assert_eq!(got, Some(pos), "len={len} pos={pos}");
+      assert_eq!(got, find_crlf_swar(&buf[..len]));
       #[cfg(feature = "simd")]
       {
-        assert_eq!(
-          find_crlf_with_level(&buf[..len], fearless_simd::Level::baseline()),
-          Some(pos)
-        );
+        assert_eq!(find_crlf_with_level(&buf[..len], baseline), Some(pos));
         #[cfg(feature = "std")]
-        assert_eq!(
-          find_crlf_with_level(&buf[..len], fearless_simd::Level::new()),
-          Some(pos)
-        );
+        assert_eq!(find_crlf_with_level(&buf[..len], detected), Some(pos));
       }
 
       // Consecutive `\r\r\n` and `\r\r\r\n` straddling 16B/32B/64B boundaries.
