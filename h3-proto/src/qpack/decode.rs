@@ -5,6 +5,8 @@
 //! buffer, so a yielded [`Pair`] is valid only until the next [`FieldLines::next`]
 //! call (the scratch is reused per call).
 
+use core::num::NonZeroUsize;
+
 use super::{QpackError, huffman, int::decode_int, static_table};
 use crate::error::TruncatedDetail;
 
@@ -128,15 +130,23 @@ impl CachedLine {
   };
 }
 
-#[derive(Clone, Copy)]
-enum CacheState {
-  /// No field section is currently cached (initial state, cleared before new bytes
-  /// overwrite `hdr_acc`, or a validated section exceeded cache/scratch capacity and
-  /// falls back to streaming).
-  Empty,
-  /// `hdr_acc[..acc_end]` decoded cleanly and all `len` lines live in `lines[..len]`,
-  /// with any Huffman-decoded strings written append-only into `scratch`.
-  Cached { len: usize, acc_end: usize },
+/// Validated descriptor payload stored inside [`SectionCache`] once mandatory
+/// first-section decoding begins.
+struct CachedSection {
+  lines: [CachedLine; SECTION_CACHE_CAP],
+  len: usize,
+  acc_end: NonZeroUsize,
+}
+
+impl CachedSection {
+  #[inline]
+  const fn empty(acc_end: NonZeroUsize) -> Self {
+    Self {
+      lines: [CachedLine::EMPTY; SECTION_CACHE_CAP],
+      len: 0,
+      acc_end,
+    }
+  }
 }
 
 /// Stack-resident single-section cache of decoded QPACK field lines.
@@ -144,39 +154,51 @@ enum CacheState {
 /// Lives on `stream::Items` (not on `Stream` or `Connection`) so persistent state
 /// machines keep their compact inline footprint and cached scratch spans never
 /// outlive the transient `scratch` slice of a single `handle` / `handle_stream` call.
+///
+/// The empty state uses a payload-free `Option::None` (niche-packed on
+/// `CachedSection::acc_end`), so `Stream::handle` writes only the discriminant on
+/// DATA-only, post-`headers_seen`, and fragmented HEADERS reads without
+/// initializing the descriptor array.
 pub(crate) struct SectionCache {
-  lines: [CachedLine; SECTION_CACHE_CAP],
-  state: CacheState,
+  inner: Option<CachedSection>,
 }
 
 impl SectionCache {
   /// An empty cache holding no field section.
-  pub(crate) const fn empty() -> Self {
-    Self {
-      lines: [CachedLine::EMPTY; SECTION_CACHE_CAP],
-      state: CacheState::Empty,
-    }
+  #[inline]
+  pub(crate) fn empty() -> Self {
+    Self { inner: None }
   }
 
   /// Drops any cached state; called before new HEADERS bytes overwrite `hdr_acc`
   /// or `scratch`.
   #[inline]
   pub(crate) fn clear(&mut self) {
-    self.state = CacheState::Empty;
+    self.inner = None;
+  }
+
+  /// Whether this cache currently holds no section payload (`Option::None`).
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.inner.is_none()
   }
 
   /// Whether cached lines are ready for `hdr_acc[..acc_end]`.
   #[inline]
-  pub(crate) const fn has_lines_for(&self, acc_end: usize) -> bool {
-    matches!(self.state, CacheState::Cached { acc_end: n, .. } if n == acc_end)
+  pub(crate) fn has_lines_for(&self, acc_end: usize) -> bool {
+    self
+      .inner
+      .as_ref()
+      .is_some_and(|section| section.acc_end.get() == acc_end)
   }
 
   /// Returns the cached line slice when this cache holds validated lines for
   /// `hdr_acc[..acc_end]`.
   #[inline]
   pub(crate) fn lines_for(&self, acc_end: usize) -> Option<&[CachedLine]> {
-    match self.state {
-      CacheState::Cached { len, acc_end: n } if n == acc_end => self.lines.get(..len),
+    match &self.inner {
+      Some(section) if section.acc_end.get() == acc_end => section.lines.get(..section.len),
       _ => None,
     }
   }
@@ -727,19 +749,52 @@ const fn huffman_upper_bound(name_src: CachedSrc, value_src: CachedSrc) -> usize
 /// recording each field line into `cache` and appending Huffman-decoded strings
 /// disjointly into `scratch`.
 ///
-/// Used for mandatory eager validation of the first HEADERS section. Before
-/// decoding a Huffman line into `scratch[scratch_used..]`, checks
+/// Used for mandatory eager validation of the first HEADERS section. The
+/// descriptor array is initialized only here (after the QPACK prefix check
+/// passes), keeping `Stream::handle` and `Items::advance` free of cache
+/// initialization on DATA-only, post-`headers_seen`, and fragmented HEADERS
+/// paths. Before decoding a Huffman line into `scratch[scratch_used..]`, checks
 /// [`huffman_upper_bound`] against the remaining tail so cumulative exhaustion
 /// transitions directly to streaming validation against the full `scratch` with
 /// zero speculative tail overflow or redundant `validate_overflow` rescan. Wire
 /// QPACK errors always supersede local limits across the entire section.
+#[inline(never)]
 pub(crate) fn decode_and_cache(
   input: &[u8],
   scratch: &mut [u8],
   cache: &mut SectionCache,
 ) -> Result<(), DecodeSectionError> {
   cache.clear();
-  let mut pos = read_prefix(input).map_err(DecodeSectionError::Protocol)?;
+  let pos = read_prefix(input).map_err(DecodeSectionError::Protocol)?;
+  let Some(acc_end) = NonZeroUsize::new(input.len()) else {
+    return Err(DecodeSectionError::Protocol(QpackError::Truncated(
+      TruncatedDetail::new(1),
+    )));
+  };
+  let slot = cache.inner.insert(CachedSection::empty(acc_end));
+  match decode_into_slot(input, pos, scratch, slot) {
+    Ok(true) => Ok(()),
+    Ok(false) => {
+      cache.clear();
+      Ok(())
+    }
+    Err(err) => {
+      cache.clear();
+      Err(err)
+    }
+  }
+}
+
+/// Inner loop of [`decode_and_cache`], writing validated descriptors directly
+/// into `slot.lines`. Returns `Ok(true)` when every line fit in `slot`,
+/// `Ok(false)` when validation succeeded via streaming fallback, or `Err` on
+/// wire/local error.
+fn decode_into_slot(
+  input: &[u8],
+  mut pos: usize,
+  scratch: &mut [u8],
+  slot: &mut CachedSection,
+) -> Result<bool, DecodeSectionError> {
   let mut scratch_used: usize = 0;
   let mut line_count: usize = 0;
   let mut caching = true;
@@ -754,9 +809,9 @@ pub(crate) fn decode_and_cache(
         match materialize_cached(input, scratch, scratch_used, name_src, value_src) {
           Ok((cached_line, new_used)) => {
             if let Some(cached_line) = cached_line
-              && let Some(slot) = cache.lines.get_mut(line_count)
+              && let Some(entry) = slot.lines.get_mut(line_count)
             {
-              *slot = cached_line;
+              *entry = cached_line;
               line_count = line_count.saturating_add(1);
               scratch_used = new_used;
               continue;
@@ -793,13 +848,8 @@ pub(crate) fn decode_and_cache(
   if local_err {
     return Err(DecodeSectionError::LocalLimit);
   }
-  if caching {
-    cache.state = CacheState::Cached {
-      len: line_count,
-      acc_end: input.len(),
-    };
-  }
-  Ok(())
+  slot.len = line_count;
+  Ok(caching)
 }
 
 /// Constructs a [`FieldLines`] lending iterator backed by previously validated

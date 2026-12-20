@@ -926,3 +926,53 @@ fn stream_handles_cumulative_scratch_fallback_and_over_cap_headers() {
   }
   assert!(items.next().unwrap().is_none());
 }
+
+#[test]
+fn stream_cache_stays_empty_on_fragmented_headers_and_data_only_reads() {
+  let req_qpack: &[u8] = &[0x00, 0x00, 0xcf]; // :method: CONNECT
+  let mut req_frame = std::vec::Vec::new();
+  let mut hdr = [0u8; 16];
+  let rn = encode_header(FrameType::Headers, req_qpack.len() as u64, &mut hdr).unwrap();
+  req_frame.extend_from_slice(&hdr[..rn]);
+  req_frame.extend_from_slice(req_qpack);
+
+  let data_wire = data_frame(b"hello");
+
+  let mut s = Stream::new();
+  let mut scratch = [0u8; 64];
+
+  // Fragmented first HEADERS: cache stays empty (`None`) while incomplete.
+  {
+    let mut items = s.handle(&req_frame[..req_frame.len() - 1], &mut scratch);
+    assert!(items.cache_is_empty());
+    assert!(matches!(items.advance(), Ok(None)));
+    assert!(items.cache_is_empty());
+  }
+
+  // Final byte completes the first HEADERS section and populates the cache.
+  {
+    let mut items = s.handle(&req_frame[req_frame.len() - 1..], &mut scratch);
+    assert!(items.cache_is_empty());
+    let acc_end = match items.advance() {
+      Ok(Some(Advanced::Headers {
+        acc_end,
+        kind: HeadersKind::Initial,
+      })) => acc_end,
+      _ => panic!("expected Initial HEADERS"),
+    };
+    assert!(!items.cache_is_empty());
+    assert!(items.headers_cached_for(acc_end));
+    let mut hs = items.decode_buffered_headers(acc_end).unwrap();
+    let p = hs.next().unwrap().unwrap();
+    assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+    assert!(hs.next().unwrap().is_none());
+  }
+
+  // Subsequent DATA-only reads never populate the cache.
+  for chunk in data_wire.chunks(1) {
+    let mut items = s.handle(chunk, &mut scratch);
+    assert!(items.cache_is_empty());
+    let _ = items.advance().unwrap();
+    assert!(items.cache_is_empty());
+  }
+}

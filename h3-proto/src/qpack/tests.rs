@@ -942,8 +942,10 @@ mod decode_tests {
     ];
 
     let mut cache = SectionCache::empty();
+    assert!(cache.is_empty());
     let mut scratch = [0u8; 64];
     assert!(decode_and_cache(section, &mut scratch, &mut cache).is_ok());
+    assert!(!cache.is_empty());
     assert!(cache.has_lines_for(section.len()));
 
     // Two independent cached passes over the same `scratch` yield identical pairs.
@@ -974,6 +976,13 @@ mod decode_tests {
     assert!(lines.is_empty());
     let mut empty_iter = field_lines_from_cache(&empty, &[], lines);
     assert!(empty_iter.next().unwrap().is_none());
+    // Malformed prefix clears any prior cache entry and leaves the cache empty.
+    assert!(matches!(
+      decode_and_cache(&[0x01, 0x00], &mut [], &mut cache),
+      Err(DecodeSectionError::Protocol(QpackError::DynamicReference))
+    ));
+    assert!(cache.is_empty());
+    assert!(!cache.has_lines_for(2));
   }
 
   #[test]
@@ -993,6 +1002,7 @@ mod decode_tests {
     let mut cache = SectionCache::empty();
     let mut scratch_8 = [0u8; 8];
     assert!(decode_and_cache(section, &mut scratch_8, &mut cache).is_ok());
+    assert!(cache.is_empty());
     assert!(!cache.has_lines_for(section.len()));
 
     let mut iter = decode_field_section_into(section, &mut scratch_8).unwrap();
@@ -1008,6 +1018,7 @@ mod decode_tests {
       decode_and_cache(section, &mut scratch_5, &mut cache),
       Err(DecodeSectionError::LocalLimit)
     ));
+    assert!(cache.is_empty());
     assert!(!cache.has_lines_for(section.len()));
   }
 

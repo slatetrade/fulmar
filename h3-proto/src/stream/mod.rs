@@ -548,8 +548,13 @@ where
   }
 
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
-  pub(crate) const fn headers_cached_for(&self, acc_end: usize) -> bool {
+  pub(crate) fn headers_cached_for(&self, acc_end: usize) -> bool {
     self.hdr_cache.has_lines_for(acc_end)
+  }
+
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  pub(crate) fn cache_is_empty(&self) -> bool {
+    self.hdr_cache.is_empty()
   }
 }
 
