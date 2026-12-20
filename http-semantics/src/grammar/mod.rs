@@ -289,40 +289,11 @@ pub fn skip_ows(value: &[u8], at: usize) -> usize {
   at.saturating_add(skipped)
 }
 
-/// Minimum remaining slice length before [`token_end`] delegates to the
-/// outlined `memspan` token scanner instead of the inline LUT loop.
-#[cfg(feature = "memspan")]
-const MEMSPAN_TOKEN_MIN: usize = 512;
-
-/// Outlined `memspan` path for long candidate slices so [`token_end`] keeps
-/// its inline LUT loop free of SIMD register spills.
-#[cfg(feature = "memspan")]
-#[cold]
-#[inline(never)]
-fn token_end_memspan(rest: &[u8]) -> usize {
-  let (head, tail) = rest.split_at_checked(32).unwrap_or((rest, &[]));
-  if let Some(pos) = head.iter().position(|&b| !is_token_byte(b)) {
-    pos
-  } else {
-    head.len().saturating_add(memspan::skip_tchar(tail))
-  }
-}
-
 /// The end of the RFC 9110 §5.6.2 `token` starting at `at`, or `None` when there
 /// is not one — `token = 1*tchar`, so an empty run is not a token.
 #[inline]
 pub fn token_end(value: &[u8], at: usize) -> Option<usize> {
   let rest = value.get(at..)?;
-  #[cfg(feature = "memspan")]
-  let len = if rest.len() >= MEMSPAN_TOKEN_MIN {
-    token_end_memspan(rest)
-  } else {
-    rest
-      .iter()
-      .position(|&b| !is_token_byte(b))
-      .unwrap_or(rest.len())
-  };
-  #[cfg(not(feature = "memspan"))]
   let len = rest
     .iter()
     .position(|&b| !is_token_byte(b))
