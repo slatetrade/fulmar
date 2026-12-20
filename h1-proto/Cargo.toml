@@ -12,7 +12,7 @@ categories = ["network-programming", "no-std", "embedded", "web-programming"]
 
 [features]
 default = ["std"]
-std = ["thiserror/default", "http-semantics/std"]
+std = ["thiserror/default", "http-semantics/std", "fearless_simd?/std"]
 # Heap tiers. The outbound path is encode-into-caller-slice on every tier; what
 # `alloc`, `std` and `no-atomic` turn on is the owned head, `OwnedHead`, which
 # keeps its block in a box. They enable no dependency of their own beyond what
@@ -28,6 +28,11 @@ alloc = ["http-semantics/alloc"]
 # becomes a `compile_error!` is a decision for the change that attaches the
 # backends above, not a claim to make ahead of it.
 no-atomic = ["http-semantics/no-atomic"]
+# Opt-in portable SIMD acceleration (`fearless_simd`) for head scanning and
+# field-value validation. Implies no tier: with `std`, detects CPU features at
+# runtime; without `std`, uses the target's compile-time SIMD baseline backed
+# by `libm`.
+simd = ["dep:fearless_simd"]
 # Internal: exposes the crate-private `Transfer-Encoding` reader to the
 # workspace's `transfer-coding` differential (`coding-corpus`). Doc-hidden and
 # exempt from semver; it adds no rule and enables no dependency, and it is a
@@ -51,6 +56,7 @@ test-no-panic-lie = ["test-no-panic"]
 http-semantics.workspace = true
 thiserror.workspace = true
 derive_more.workspace = true
+fearless_simd = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = "1"

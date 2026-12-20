@@ -147,9 +147,9 @@ use core::hint::black_box;
 
 use h1_proto::{
   __no_panic_internals::{
-    charge, encode_request_head, encode_status_head_slice, find_head_end, head_digest, headroom,
-    overruns, parse_chunk_size, parse_request_line, parse_status_line, scan_head,
-    validate_field_value, widen,
+    charge, encode_request_head, encode_status_head_slice, find_byte, find_cr_or_lf, find_head_end,
+    head_digest, headroom, overruns, parse_chunk_size, parse_request_line, parse_status_line,
+    scan_head, validate_field_value, widen,
   },
   BodyPlan, Error, HeaderSlots, MAX_HEAD_BYTES, OwnedHead, ParseOptions, PayloadFraming, Target,
   parse_request_head_into, parse_response_head_into, target_uri,
@@ -194,10 +194,58 @@ fn find_head_end_is_panic_free() {
   ));
 }
 
-// ── SWAR field-value validator ────────────────────────────────────────────────
+// ── SWAR / SIMD scanners & field-value validator ─────────────────────────────
 
 no_panic_shim! {
-  /// Shim over `head::swar::validate_field_value` — the pure-safe 64-bit SWAR
+  /// Shim over `head::swar::find_byte` — the SWAR/SIMD single-byte scanner.
+  fn shim_find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    find_byte(bytes, needle)
+  }
+}
+
+#[test]
+fn find_byte_is_panic_free() {
+  const LONG: &[u8] =
+    b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567:tail";
+  assert_eq!(shim_find_byte(black_box(b""), black_box(b':')), None);
+  assert_eq!(
+    shim_find_byte(black_box(b"Host: example.com"), black_box(b':')),
+    Some(4)
+  );
+  assert_eq!(
+    shim_find_byte(
+      black_box(b"Strict-Transport-Security: max-age=63072000"),
+      black_box(b':')
+    ),
+    Some(25)
+  );
+  assert_eq!(shim_find_byte(black_box(LONG), black_box(b':')), Some(104));
+  assert_eq!(shim_find_byte(black_box(LONG), black_box(b'?')), None);
+}
+
+no_panic_shim! {
+  /// Shim over `head::swar::find_cr_or_lf` — the SWAR/SIMD line-ending scanner.
+  fn shim_find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
+    find_cr_or_lf(bytes)
+  }
+}
+
+#[test]
+fn find_cr_or_lf_is_panic_free() {
+  const LONG: &[u8] =
+    b"Authorization: Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\r\n";
+  assert_eq!(shim_find_cr_or_lf(black_box(b"")), None);
+  assert_eq!(shim_find_cr_or_lf(black_box(b"Host: h\r\n")), Some(7));
+  assert_eq!(
+    shim_find_cr_or_lf(black_box(b"Content-Type: text/html; charset=utf-8\r\n")),
+    Some(38)
+  );
+  assert_eq!(shim_find_cr_or_lf(black_box(LONG)), Some(110));
+  assert_eq!(shim_find_cr_or_lf(black_box(&LONG[..LONG.len() - 2])), None);
+}
+
+no_panic_shim! {
+  /// Shim over `head::swar::validate_field_value` — the pure-safe SWAR/SIMD
   /// field-value validator.
   fn shim_validate_field_value(bytes: &[u8]) -> Result<(), usize> {
     validate_field_value(bytes)
@@ -206,6 +254,10 @@ no_panic_shim! {
 
 #[test]
 fn validate_field_value_is_panic_free() {
+  const LONG_OK: &[u8] =
+    b"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\t\xC3\xA9";
+  const LONG_BAD: &[u8] =
+    b"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\t\x08";
   assert_eq!(shim_validate_field_value(black_box(b"")), Ok(()));
   assert_eq!(
     shim_validate_field_value(black_box(b"text/html; charset=utf-8")),
@@ -223,6 +275,8 @@ fn validate_field_value_is_panic_free() {
     shim_validate_field_value(black_box(b"0123456789abcdef\x7F")),
     Err(16)
   );
+  assert_eq!(shim_validate_field_value(black_box(LONG_OK)), Ok(()));
+  assert_eq!(shim_validate_field_value(black_box(LONG_BAD)), Err(118));
 }
 
 // ── stateless HeaderSlots head parsers ────────────────────────────────────────

@@ -37,8 +37,22 @@ pub fn find_head_end(input: &[u8], from: usize) -> Result<Option<usize>, H1Error
   crate::head::find_head_end(input, from)
 }
 
+/// Forwards to `crate::head::swar::find_byte` — the SWAR/SIMD single-byte
+/// scanner.
+#[inline]
+pub fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+  crate::head::swar::find_byte(bytes, needle)
+}
+
+/// Forwards to `crate::head::swar::find_cr_or_lf` — the SWAR/SIMD line-ending
+/// scanner.
+#[inline]
+pub fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
+  crate::head::swar::find_cr_or_lf(bytes)
+}
+
 /// Forwards to `crate::head::swar::validate_field_value` — the pure-safe SWAR
-/// field-value and reason-phrase validator.
+/// / SIMD field-value and reason-phrase validator.
 #[inline]
 pub fn validate_field_value(bytes: &[u8]) -> Result<(), usize> {
   crate::head::swar::validate_field_value(bytes)
