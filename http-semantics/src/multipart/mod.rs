@@ -841,7 +841,8 @@ impl Events<'_> {
         return Flow::Continue;
       }
       #[cfg(feature = "memspan")]
-      if let Some(need) = self.core.remaining_delimiter(current)
+      if pos == self.pos
+        && let Some(need) = self.core.remaining_delimiter(current)
         && let Some(rest) = self.input.get(pos..)
         && rest.starts_with(need)
       {
@@ -1090,7 +1091,8 @@ impl Events<'_> {
         return Flow::Continue;
       }
       #[cfg(feature = "memspan")]
-      if let Some(need) = self.core.remaining_delimiter(current)
+      if pos == self.pos
+        && let Some(need) = self.core.remaining_delimiter(current)
         && let Some(rest) = self.input.get(pos..)
         && rest.starts_with(need)
       {

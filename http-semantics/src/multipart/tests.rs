@@ -3992,6 +3992,32 @@ fn long_content_steps_over_every_false_positive_cr() {
   assert!(exact_fit.end);
   let one_short = fold_whole(b"BoundaryWide123456", 43, &wide_body);
   assert_eq!(one_short.error, Some(MultipartError::HeadTooLarge));
+
+  // Near-matching 70-byte nested boundaries differing only on their final byte
+  // in both preamble and content exercise the single-probe delimiter fast path.
+  const OUTER_70: &[u8] = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234A";
+  const INNER_70: &[u8] = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234B";
+  let mut nested = Buf::<512>::new();
+  nested
+    .push(b"preamble\r\n--")
+    .push(INNER_70)
+    .push(b"\r\n--")
+    .push(OUTER_70)
+    .push(b"\r\nH: v\r\n\r\nbody\r\n--")
+    .push(INNER_70)
+    .push(b"\r\ntail\r\n--")
+    .push(OUTER_70)
+    .push(b"--\r\n");
+  let nested_fold = fold_whole(OUTER_70, 64, nested.as_slice());
+  assert_eq!(nested_fold.error, None);
+  assert!(nested_fold.end);
+  assert_eq!(nested_fold.count, 1);
+  let mut expect_content = Buf::<128>::new();
+  expect_content
+    .push(b"body\r\n--")
+    .push(INNER_70)
+    .push(b"\r\ntail");
+  assert_eq!(nested_fold.content(0), expect_content.as_slice());
 }
 
 /// The scratch rows that keep their scratch on the heap: gated to the tiers
