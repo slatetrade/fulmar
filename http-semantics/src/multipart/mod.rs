@@ -559,7 +559,7 @@ impl<'e> Iterator for Fields<'e> {
     let found = if rest.len() >= MEMSPAN_PART_HEAD_MIN {
       find_crlf_memspan_cold(rest)
     } else {
-      find_crlf_swar(rest)
+      find_crlf_inline(rest)
     };
     #[cfg(not(feature = "memspan"))]
     let found = find_crlf_swar(rest);
@@ -840,6 +840,18 @@ impl Events<'_> {
         };
         return Flow::Continue;
       }
+      #[cfg(feature = "memspan")]
+      if let Some(need) = self.core.remaining_delimiter(current)
+        && let Some(rest) = self.input.get(pos..)
+        && rest.starts_with(need)
+      {
+        self.pos = pos.saturating_add(need.len());
+        self.core.state = State::Delimiter {
+          tail: Tail::Boundary,
+          first: true,
+        };
+        return Flow::Continue;
+      }
       match self.core.advance(current, byte) {
         Advance::Partial(next) => {
           pos = pos.saturating_add(1);
@@ -953,6 +965,35 @@ impl Events<'_> {
         self.settle(pos);
         return Flow::Exhausted;
       };
+      #[cfg(feature = "memspan")]
+      if scan.line == HeadLine::Text
+        && let Some(rest) = self.input.get(pos..)
+      {
+        let budget = self.core.max_head.saturating_sub(scan.len);
+        let window_len = rest.len().min(budget);
+        if window_len > 0
+          && let Some(window) = rest.get(..window_len)
+        {
+          match find_byte_inline(b'\r', window) {
+            Some(at) => {
+              let step = at.saturating_add(1);
+              self.core.visit_n(step);
+              pos = pos.saturating_add(step);
+              scan = HeadScan {
+                len: scan.len.saturating_add(step),
+                line: HeadLine::TextCr,
+              };
+              continue;
+            }
+            None => {
+              self.core.visit_n(window_len);
+              pos = pos.saturating_add(window_len);
+              scan.len = scan.len.saturating_add(window_len);
+              continue;
+            }
+          }
+        }
+      }
       self.core.visit();
       match self.core.head_step(scan, byte) {
         HeadStep::Next(next) => {
@@ -1046,6 +1087,35 @@ impl Events<'_> {
         } else {
           State::Content(MID_LINE)
         };
+        return Flow::Continue;
+      }
+      #[cfg(feature = "memspan")]
+      if let Some(need) = self.core.remaining_delimiter(current)
+        && let Some(rest) = self.input.get(pos..)
+        && rest.starts_with(need)
+      {
+        pos = pos.saturating_add(need.len());
+        self.pos = pos;
+        self.core.state = State::Delimiter {
+          tail: Tail::Boundary,
+          first: false,
+        };
+        let whole = Match {
+          form: current.form,
+          len: self.core.full(current.form),
+        };
+        let start = pos.saturating_sub(self.in_input(whole));
+        self.core.carry = 0;
+        if self.mark < start {
+          let data = Step::Data {
+            start: self.mark,
+            end: start,
+          };
+          self.mark = pos;
+          self.give_back(start);
+          self.settle(start);
+          return Flow::Yield(data);
+        }
         return Flow::Continue;
       }
       match self.core.advance(current, byte) {
@@ -1538,6 +1608,21 @@ impl Core {
     self.stored.get(at).copied()
   }
 
+  /// The bytes of the stored delimiter still needed to complete `current`,
+  /// non-empty whenever `current.len < self.full(current.form)`.
+  #[cfg(feature = "memspan")]
+  #[inline]
+  fn remaining_delimiter(&self, current: Match) -> Option<&[u8]> {
+    let full = self.full(current.form);
+    if current.len >= full {
+      return None;
+    }
+    let offset = current.form.offset();
+    let start = offset.checked_add(usize::from(current.len))?;
+    let end = offset.checked_add(usize::from(full))?;
+    self.stored.get(start..end)
+  }
+
   /// What `byte` does to the match `current`.
   fn advance(&self, current: Match, byte: u8) -> Advance {
     if self.expected(current) != Some(byte) {
@@ -1631,9 +1716,19 @@ impl Core {
     self.visits = self.visits.saturating_add(1);
   }
 
+  /// Counts `n` reads of part-head bytes skipped in one scan.
+  #[cfg(all(test, feature = "memspan"))]
+  fn visit_n(&mut self, n: usize) {
+    self.visits = self.visits.saturating_add(n);
+  }
+
   /// Counts one read of a part-head byte, which only test builds keep.
   #[cfg(not(test))]
   fn visit(&mut self) {}
+
+  /// Counts `n` reads of part-head bytes, which only test builds keep.
+  #[cfg(all(not(test), feature = "memspan"))]
+  fn visit_n(&mut self, _n: usize) {}
 }
 
 /// Where the framer is in the body.
@@ -1846,9 +1941,39 @@ const MEMSPAN_PREFIX_PROBE: usize = 64;
 const MEMSPAN_DISPATCH_MIN: usize = 128;
 
 /// Minimum remaining part-head length before `Fields::next` enters the
-/// outlined `memspan` CRLF scanner instead of inline 64-bit SWAR.
+/// outlined `memspan` CRLF scanner instead of inline baseline SIMD.
 #[cfg(feature = "memspan")]
-const MEMSPAN_PART_HEAD_MIN: usize = 128;
+const MEMSPAN_PART_HEAD_MIN: usize = 256;
+
+/// Window scanned inline at the compile-time baseline tier before handing a
+/// longer CR-free span to the runtime-dispatched `memspan` tier.
+///
+/// Binary uploads average one CR every 256 bytes, so a 1024-byte baseline
+/// window absorbs almost all false-positive CRs without leaving the loop for a
+/// cross-tier call, while long CR-free spans still run at the wider runtime
+/// tier.
+#[cfg(feature = "memspan")]
+const MEMSPAN_CR_INLINE_WINDOW: usize = 1024;
+
+/// Finds `needle` using compile-time baseline SIMD ([`memspan::Tier::baseline`])
+/// for slices of at least 16 bytes and inline 64-bit SWAR below.
+#[cfg(feature = "memspan")]
+#[inline]
+fn find_byte_inline(needle: u8, haystack: &[u8]) -> Option<usize> {
+  if haystack.len() >= 16 {
+    return memspan::skip_until_with(memspan::Tier::baseline(), haystack, needle);
+  }
+  find_byte_swar(needle, haystack)
+}
+
+/// Outlined cross-tier CR search for long CR-free spans when the runtime CPU
+/// tier is wider than the compile-time baseline tier.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn find_cr_wide(tier: memspan::Tier, haystack: &[u8]) -> Option<usize> {
+  memspan::skip_until_with(tier, haystack, b'\r')
+}
 
 /// Cold trampoline for `Events::skip_to_cr`, so the framer's state-machine
 /// loop keeps its registers while the scan itself runs at full optimization.
@@ -1860,16 +1985,30 @@ fn skip_to_cr_memspan_cold(input: &[u8], pos: usize, tier: memspan::Tier) -> (us
 }
 
 /// Moves from `pos` just past the next CR in `input` that may still begin
-/// `CRLF --boundary`, searching every CR through `memspan` at `tier`.
+/// `CRLF --boundary`, searching CRs inline at the baseline tier within
+/// [`MEMSPAN_CR_INLINE_WINDOW`] and handing longer CR-free spans to `tier`.
 ///
 /// False-positive CRs are stepped over here, so a long binary part costs one
 /// call from the framer however many CRs its content holds.
 #[cfg(feature = "memspan")]
 #[inline(never)]
 fn skip_to_cr_memspan(input: &[u8], mut pos: usize, tier: memspan::Tier) -> (usize, bool) {
+  let has_wider = tier != memspan::Tier::baseline();
   while let Some(rest) = input.get(pos..) {
-    let Some(at) = memspan::skip_until_with(tier, rest, b'\r') else {
-      return (input.len(), false);
+    let (search, tail) = if has_wider && rest.len() > MEMSPAN_CR_INLINE_WINDOW {
+      rest
+        .split_at_checked(MEMSPAN_CR_INLINE_WINDOW)
+        .unwrap_or((rest, &[]))
+    } else {
+      (rest, &[])
+    };
+    let at = match find_byte_inline(b'\r', search) {
+      Some(at) => at,
+      None if !tail.is_empty() => match find_cr_wide(tier, tail) {
+        Some(at) => search.len().saturating_add(at),
+        None => return (input.len(), false),
+      },
+      None => return (input.len(), false),
     };
     let mut after_cr = pos.saturating_add(at).saturating_add(1);
     loop {
@@ -1894,8 +2033,33 @@ fn skip_to_cr_memspan(input: &[u8], mut pos: usize, tier: memspan::Tier) -> (usi
   (input.len(), false)
 }
 
+/// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
+/// the CR search with [`find_byte_inline`].
+#[cfg(feature = "memspan")]
+#[inline]
+fn find_crlf_inline(haystack: &[u8]) -> Option<usize> {
+  let mut pos = 0usize;
+  while let Some(rest) = haystack.get(pos..) {
+    let at = find_byte_inline(b'\r', rest)?;
+    let mut cr = pos.saturating_add(at);
+    loop {
+      let after = cr.saturating_add(1);
+      match haystack.get(after) {
+        Some(b'\n') => return Some(cr),
+        Some(b'\r') => cr = after,
+        Some(_) => {
+          pos = after.saturating_add(1);
+          break;
+        }
+        None => return None,
+      }
+    }
+  }
+  None
+}
+
 /// Cold trampoline for `Fields::next`, so the short-line scan loop keeps its
-/// registers while long part heads take the `memspan` scan.
+/// registers while long part heads take the wider `memspan` scan.
 #[cfg(feature = "memspan")]
 #[cold]
 #[inline(never)]
@@ -1930,25 +2094,26 @@ fn find_crlf_memspan(haystack: &[u8]) -> Option<usize> {
 }
 
 /// Test entry point: `memspan` from [`MEMSPAN_THRESHOLD`] bytes, as
-/// `Events::skip_to_cr` hands a remainder over, and SWAR below.
+/// `Events::skip_to_cr` hands a remainder over, and inline baseline SIMD / SWAR
+/// below.
 #[cfg(all(test, feature = "memspan"))]
 #[inline]
 fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
   if haystack.len() >= MEMSPAN_THRESHOLD {
     return memspan::skip_until_with(memspan::Tier::current(), haystack, needle);
   }
-  find_byte_swar(needle, haystack)
+  find_byte_inline(needle, haystack)
 }
 
 /// Test entry point: [`find_crlf_memspan`] from [`MEMSPAN_PART_HEAD_MIN`]
-/// bytes, as `Fields::next` routes a part head, and SWAR below.
+/// bytes, as `Fields::next` routes a part head, and [`find_crlf_inline`] below.
 #[cfg(all(test, feature = "memspan"))]
 #[inline]
 fn find_crlf(haystack: &[u8]) -> Option<usize> {
   if haystack.len() >= MEMSPAN_PART_HEAD_MIN {
     return find_crlf_memspan(haystack);
   }
-  find_crlf_swar(haystack)
+  find_crlf_inline(haystack)
 }
 
 /// Returns the byte offset of the first occurrence of `needle` in `haystack`,
@@ -1983,6 +2148,7 @@ fn find_byte_swar(needle: u8, haystack: &[u8]) -> Option<usize> {
 
 /// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
 /// the CR search with [`find_byte_swar`].
+#[cfg(not(feature = "memspan"))]
 #[inline]
 fn find_crlf_swar(haystack: &[u8]) -> Option<usize> {
   let mut pos = 0usize;

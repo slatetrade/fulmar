@@ -3848,7 +3848,7 @@ fn simd_width_find_byte_find_crlf_and_framing() {
   );
   assert_eq!(fields.next(), None);
 
-  // Part head past the 128-byte `Fields::next` memspan threshold, including a
+  // Part head past the 256-byte `Fields::next` memspan threshold, including a
   // bare CR before the real CRLF on a long field line.
   let long_head_bytes = b"Content-Disposition: form-data; name=\"payload\"; \
     filename=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.bin\"\r\n\
@@ -3965,6 +3965,33 @@ fn long_content_steps_over_every_false_positive_cr() {
     fold_discontiguous(&mut d, body, &[cut], &mut fold);
     fold.assert_same(&reference, format_args!("discontiguous cut={cut}"));
   }
+
+  // A CR-free run past the 1024-byte inline baseline window exercises the
+  // cross-tier tail search, and a long head line exercises the `HeadLine::Text`
+  // fast-scan and its exact `max_head` bound.
+  let mut wide_body = [b'a'; 1280];
+  let prefix = b"--BoundaryWide123456\r\nX-Header: 0123456789abcdef0123456789abcdef\r\n\r\n";
+  let suffix = b"\r\n--BoundaryWide123456--\r\n";
+  wide_body[..prefix.len()].copy_from_slice(prefix);
+  let tail_at = wide_body.len() - suffix.len();
+  wide_body[tail_at..].copy_from_slice(suffix);
+  let wide = fold_whole(b"BoundaryWide123456", 128, &wide_body);
+  assert_eq!(wide.error, None);
+  assert!(wide.end);
+  assert_eq!(wide.count, 1);
+  assert_eq!(
+    wide.head(0),
+    b"X-Header: 0123456789abcdef0123456789abcdef\r\n"
+  );
+  assert_eq!(wide.content(0).len(), tail_at - prefix.len());
+
+  // Exact `max_head` boundary inside `HeadLine::Text` fast-scan (44 bytes fits,
+  // 43 bytes fails with `HeadTooLarge`).
+  let exact_fit = fold_whole(b"BoundaryWide123456", 44, &wide_body);
+  assert_eq!(exact_fit.error, None);
+  assert!(exact_fit.end);
+  let one_short = fold_whole(b"BoundaryWide123456", 43, &wide_body);
+  assert_eq!(one_short.error, Some(MultipartError::HeadTooLarge));
 }
 
 /// The scratch rows that keep their scratch on the heap: gated to the tiers
