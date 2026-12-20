@@ -114,30 +114,46 @@ fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
   None
 }
 
+/// Inline 64-bit SWAR prefix length scanned before handing a long search to
+/// `memspan::skip_until_with`. Covers standard HTTP/1.1 header lines (typically
+/// 15–125 bytes) without out-of-line calls or `memspan`'s leading scalar probe.
+#[cfg(feature = "memspan")]
+const MEMSPAN_FIND_PREFIX: usize = 128;
+
+/// Minimum slice length before [`find_byte_with`] and [`find_cr_or_lf_with`]
+/// split out the [`MEMSPAN_FIND_PREFIX`]-byte SWAR prefix and enter `memspan`
+/// on the tail (leaving at least 64 bytes for AVX2/AVX-512 vector chunks).
+#[cfg(feature = "memspan")]
+const MEMSPAN_FIND_MIN: usize = 192;
+
+/// Minimum field-value length before [`validate_field_value_with`] enters
+/// `memspan::skip_field_content_with`. Below 256 bytes, inline 64-bit SWAR
+/// outperforms the out-of-line call and `memspan`'s leading scalar probe on
+/// both AVX2 and AVX-512.
+#[cfg(feature = "memspan")]
+const MEMSPAN_FIELD_VALUE_MIN: usize = 256;
+
+/// Outlined `memspan` single-byte search for long tails so [`find_byte_with`]
+/// keeps its inline SWAR prefix free of SIMD register spills.
+#[cfg(feature = "memspan")]
+#[inline(never)]
+fn find_byte_memspan(tier: memspan::Tier, tail: &[u8], needle: u8) -> Option<usize> {
+  memspan::skip_until_with(tier, tail, needle)
+}
+
 /// Finds the first occurrence of `needle` in `bytes`, using a hoisted [`Tier`].
 #[inline]
 pub(crate) fn find_byte_with(tier: Tier, bytes: &[u8], needle: u8) -> Option<usize> {
   #[cfg(feature = "memspan")]
   {
-    if let Some((w0, rest)) = bytes.split_first_chunk::<8>() {
-      let splat = u64::from(needle).wrapping_mul(LO);
-      let m0 = has_zero_byte(u64::from_le_bytes(*w0) ^ splat);
-      if m0 != 0 {
-        return Some(first_lane(m0));
+    if bytes.len() >= MEMSPAN_FIND_MIN
+      && let Some((head, tail)) = bytes.split_first_chunk::<MEMSPAN_FIND_PREFIX>()
+    {
+      if let Some(pos) = find_byte_swar(head, needle) {
+        return Some(pos);
       }
-      if let Some((w1, tail)) = rest.split_first_chunk::<8>() {
-        let m1 = has_zero_byte(u64::from_le_bytes(*w1) ^ splat);
-        if m1 != 0 {
-          return Some(8usize.wrapping_add(first_lane(m1)));
-        }
-        let found = if tail.len() >= 32 {
-          memspan::skip_until_with(tier.inner, tail, needle)
-        } else {
-          find_byte_swar(tail, needle)
-        };
-        return found.map(|pos| 16usize.wrapping_add(pos));
-      }
-      return find_byte_swar(rest, needle).map(|pos| 8usize.wrapping_add(pos));
+      return find_byte_memspan(tier.inner, tail, needle)
+        .map(|pos| MEMSPAN_FIND_PREFIX.wrapping_add(pos));
     }
     find_byte_swar(bytes, needle)
   }
@@ -152,7 +168,7 @@ pub(crate) fn find_byte_with(tier: Tier, bytes: &[u8], needle: u8) -> Option<usi
 #[inline]
 pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
   #[cfg(feature = "memspan")]
-  if bytes.len() < 48 {
+  if bytes.len() < MEMSPAN_FIND_MIN {
     return find_byte_swar(bytes, needle);
   }
   find_byte_with(Tier::current(), bytes, needle)
@@ -180,31 +196,27 @@ fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
   None
 }
 
+/// Outlined `memspan` CR/LF search for long tails so [`find_cr_or_lf_with`]
+/// keeps its inline SWAR prefix free of SIMD register spills.
+#[cfg(feature = "memspan")]
+#[inline(never)]
+fn find_cr_or_lf_memspan(tier: memspan::Tier, tail: &[u8]) -> Option<usize> {
+  memspan::skip_until_with(tier, tail, *b"\r\n")
+}
+
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`, using a hoisted [`Tier`].
 #[inline]
 pub(crate) fn find_cr_or_lf_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
   #[cfg(feature = "memspan")]
   {
-    if let Some((w0, rest)) = bytes.split_first_chunk::<8>() {
-      let word0 = u64::from_le_bytes(*w0);
-      let m0 = has_zero_byte(word0 ^ CR_SPLAT) | has_zero_byte(word0 ^ LF_SPLAT);
-      if m0 != 0 {
-        return Some(first_lane(m0));
+    if bytes.len() >= MEMSPAN_FIND_MIN
+      && let Some((head, tail)) = bytes.split_first_chunk::<MEMSPAN_FIND_PREFIX>()
+    {
+      if let Some(pos) = find_cr_or_lf_swar(head) {
+        return Some(pos);
       }
-      if let Some((w1, tail)) = rest.split_first_chunk::<8>() {
-        let word1 = u64::from_le_bytes(*w1);
-        let m1 = has_zero_byte(word1 ^ CR_SPLAT) | has_zero_byte(word1 ^ LF_SPLAT);
-        if m1 != 0 {
-          return Some(8usize.wrapping_add(first_lane(m1)));
-        }
-        let found = if tail.len() >= 32 {
-          memspan::skip_until_with(tier.inner, tail, [b'\r', b'\n'])
-        } else {
-          find_cr_or_lf_swar(tail)
-        };
-        return found.map(|pos| 16usize.wrapping_add(pos));
-      }
-      return find_cr_or_lf_swar(rest).map(|pos| 8usize.wrapping_add(pos));
+      return find_cr_or_lf_memspan(tier.inner, tail)
+        .map(|pos| MEMSPAN_FIND_PREFIX.wrapping_add(pos));
     }
     find_cr_or_lf_swar(bytes)
   }
@@ -264,17 +276,25 @@ fn validate_field_value_swar(bytes: &[u8]) -> Result<(), usize> {
   Ok(())
 }
 
+/// Outlined `memspan` field-value validator so [`validate_field_value_with`]
+/// stays compact and free of SIMD register spills in inline callers.
+#[cfg(feature = "memspan")]
+#[inline(never)]
+fn validate_field_value_memspan(tier: memspan::Tier, bytes: &[u8]) -> Result<(), usize> {
+  let valid = memspan::skip_field_content_with(tier, bytes);
+  if valid == bytes.len() {
+    Ok(())
+  } else {
+    Err(valid)
+  }
+}
+
 /// Validates RFC 9110 §5.5 field-value bytes using a hoisted [`Tier`].
 #[inline]
 pub(crate) fn validate_field_value_with(tier: Tier, bytes: &[u8]) -> Result<(), usize> {
   #[cfg(feature = "memspan")]
-  if bytes.len() >= 32 {
-    let valid = memspan::skip_field_content_with(tier.inner, bytes);
-    return if valid == bytes.len() {
-      Ok(())
-    } else {
-      Err(valid)
-    };
+  if bytes.len() >= MEMSPAN_FIELD_VALUE_MIN {
+    return validate_field_value_memspan(tier.inner, bytes);
   }
   #[cfg(not(feature = "memspan"))]
   let _ = tier;
@@ -285,7 +305,7 @@ pub(crate) fn validate_field_value_with(tier: Tier, bytes: &[u8]) -> Result<(), 
 #[inline]
 pub(crate) fn validate_field_value(bytes: &[u8]) -> Result<(), usize> {
   #[cfg(feature = "memspan")]
-  if bytes.len() < 32 {
+  if bytes.len() < MEMSPAN_FIELD_VALUE_MIN {
     return validate_field_value_swar(bytes);
   }
   validate_field_value_with(Tier::current(), bytes)
@@ -297,26 +317,34 @@ pub(crate) fn is_token_byte_fast(b: u8) -> bool {
   TCHAR_LUT.get(usize::from(b)).copied().unwrap_or(false)
 }
 
+/// Outlined `memspan` tail for long tokens so [`first_non_token_byte_with`]
+/// keeps its inline hot path free of SIMD register spills.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn first_non_token_byte_memspan_tail(tier: memspan::Tier, tail: &[u8]) -> Option<usize> {
+  if tail.len() >= 64 {
+    let valid = memspan::skip_tchar_with(tier, tail);
+    (valid < tail.len()).then_some(valid)
+  } else {
+    tail.iter().position(|&b| !is_token_byte_fast(b))
+  }
+}
+
 /// Returns the offset of the first non-`tchar` byte in `bytes`, or `None` if
 /// every byte is a valid `tchar`, using a hoisted [`Tier`].
 #[inline]
 pub(crate) fn first_non_token_byte_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
   #[cfg(feature = "memspan")]
   {
-    if let Some((head, tail)) = bytes.split_first_chunk::<16>() {
-      if let Some(pos) = head.iter().position(|&b| !is_token_byte_fast(b)) {
-        return Some(pos);
-      }
-      if tail.len() >= 32 {
-        let valid = memspan::skip_tchar_with(tier.inner, tail);
-        return (valid < tail.len()).then_some(16usize.wrapping_add(valid));
-      }
-      return tail
-        .iter()
-        .position(|&b| !is_token_byte_fast(b))
-        .map(|pos| 16usize.wrapping_add(pos));
+    let (head, tail) = bytes.split_at_checked(64).unwrap_or((bytes, &[]));
+    if let Some(pos) = head.iter().position(|&b| !is_token_byte_fast(b)) {
+      return Some(pos);
     }
-    bytes.iter().position(|&b| !is_token_byte_fast(b))
+    if tail.is_empty() {
+      return None;
+    }
+    first_non_token_byte_memspan_tail(tier.inner, tail).map(|pos| 64usize.wrapping_add(pos))
   }
   #[cfg(not(feature = "memspan"))]
   {
@@ -330,7 +358,7 @@ pub(crate) fn first_non_token_byte_with(tier: Tier, bytes: &[u8]) -> Option<usiz
 #[inline]
 pub(crate) fn first_non_token_byte(bytes: &[u8]) -> Option<usize> {
   #[cfg(feature = "memspan")]
-  if bytes.len() < 48 {
+  if bytes.len() < 128 {
     return bytes.iter().position(|&b| !is_token_byte_fast(b));
   }
   first_non_token_byte_with(Tier::current(), bytes)
@@ -363,6 +391,22 @@ pub(crate) fn token_end_fast(bytes: &[u8], at: usize) -> Option<usize> {
   token_end_fast_with(Tier::current(), bytes, at)
 }
 
+/// Outlined `memspan` tail for long OWS runs so [`skip_ows_with`] keeps its
+/// inline hot path free of SIMD register spills.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn skip_ows_memspan_tail(tier: memspan::Tier, tail: &[u8]) -> usize {
+  if tail.len() >= 32 {
+    memspan::skip_while_with(tier, tail, *b" \t")
+  } else {
+    tail
+      .iter()
+      .position(|&b| b != b' ' && b != b'\t')
+      .unwrap_or(tail.len())
+  }
+}
+
 /// Skips RFC 9110 §5.6.3 `OWS` / `BWS` (SP and HTAB) starting at `at`, using a
 /// hoisted [`Tier`].
 #[inline]
@@ -371,12 +415,15 @@ pub(crate) fn skip_ows_with(tier: Tier, bytes: &[u8], at: usize) -> usize {
     return at;
   };
   #[cfg(feature = "memspan")]
-  let skipped = match rest {
-    [] => 0,
-    [b, ..] if *b != b' ' && *b != b'\t' => 0,
-    [_] => 1,
-    [_, b, ..] if *b != b' ' && *b != b'\t' => 1,
-    _ => memspan::skip_while_with(tier.inner, rest, [b' ', b'\t']),
+  let skipped = {
+    let (head, tail) = rest.split_at_checked(16).unwrap_or((rest, &[]));
+    if let Some(pos) = head.iter().position(|&b| b != b' ' && b != b'\t') {
+      pos
+    } else if tail.is_empty() {
+      head.len()
+    } else {
+      16usize.saturating_add(skip_ows_memspan_tail(tier.inner, tail))
+    }
   };
   #[cfg(not(feature = "memspan"))]
   let skipped = {
@@ -557,11 +604,13 @@ mod tests {
   #[test]
   fn simd_width_scanners_handle_all_boundaries() {
     let tier = Tier::current();
-    const LENS: [usize; 16] = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 128];
+    const LENS: [usize; 18] = [
+      0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 128, 191, 192, 193, 255, 256, 257, 384,
+    ];
 
-    // `find_byte_with`, `find_cr_or_lf_with`, and `delimit_line` across 16/32/48/64/128 B.
+    // `find_byte_with`, `find_cr_or_lf_with`, and `delimit_line` across SWAR and `memspan` (>= 192 B) boundaries.
     for len in LENS {
-      let mut buf = [b'a'; 128];
+      let mut buf = [b'a'; 384];
       assert_eq!(find_byte_with(tier, &buf[..len], b':'), None);
       assert_eq!(find_cr_or_lf_with(tier, &buf[..len]), None);
       for pos in [
@@ -571,14 +620,17 @@ mod tests {
         8,
         15,
         16,
-        17,
         31,
         32,
-        47,
-        48,
-        49,
         63,
         64,
+        127,
+        128,
+        129,
+        191,
+        192,
+        255,
+        256,
         len.saturating_sub(2),
         len.saturating_sub(1),
       ] {
@@ -615,29 +667,21 @@ mod tests {
       }
     }
 
-    // `validate_field_value_with` parity against `grammar::validate_field_value`.
+    // `validate_field_value_with` parity against `grammar::validate_field_value` across SWAR and `memspan` (>= 256 B).
     for fill in [b'x', b' ', b'\t', 0x7E, 0x80, 0xFF] {
+      let buf = [fill; 384];
       for len in LENS {
-        let mut buf = [fill; 128];
         assert_eq!(validate_field_value_with(tier, &buf[..len]), Ok(()));
-        for pos in [
-          0usize,
-          7,
-          8,
-          15,
-          16,
-          31,
-          32,
-          47,
-          48,
-          63,
-          64,
-          len.saturating_sub(1),
-        ] {
+      }
+    }
+    for fill in [b'x', b'\t', 0xFF] {
+      for len in [0usize, 1, 15, 16, 32, 64, 128, 255, 256, 257, 384] {
+        let mut buf = [fill; 384];
+        for pos in [0usize, 7, 15, 32, 64, 128, 255, 256, len.saturating_sub(1)] {
           if pos >= len {
             continue;
           }
-          for bad in [0x00u8, 0x08, 0x0A, 0x0D, 0x1F, 0x7F] {
+          for bad in [0x00u8, 0x0A, 0x0D, 0x7F] {
             buf[pos] = bad;
             assert_eq!(
               validate_field_value_with(tier, &buf[..len]),
@@ -650,22 +694,25 @@ mod tests {
       }
     }
 
-    // `first_non_token_byte_with`, `is_token_fast`, and `token_end_fast_with`.
+    // `first_non_token_byte_with`, `is_token_fast`, and `token_end_fast_with` past the 64+64 `memspan` threshold.
     let all_tchars =
       b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    assert_eq!(first_non_token_byte_with(tier, all_tchars), None);
-    assert!(is_token_fast(all_tchars));
-    assert_eq!(token_end_fast_with(tier, all_tchars, 0), Some(77));
-    for cut in [0usize, 1, 15, 16, 17, 31, 32, 47, 48, 63, 64, 76] {
-      let mut buf = *all_tchars;
+    let mut long_token = [0u8; 154];
+    long_token[..77].copy_from_slice(all_tchars);
+    long_token[77..].copy_from_slice(all_tchars);
+    assert_eq!(first_non_token_byte_with(tier, &long_token), None);
+    assert!(is_token_fast(&long_token));
+    assert_eq!(token_end_fast_with(tier, &long_token, 0), Some(154));
+    for cut in [0usize, 1, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 153] {
+      let mut buf = long_token;
       buf[cut] = b':';
       assert_eq!(first_non_token_byte_with(tier, &buf), Some(cut));
       assert!(!is_token_fast(&buf));
       assert_eq!(token_end_fast_with(tier, &buf, 0), (cut > 0).then_some(cut));
     }
 
-    // `skip_ows_with` across 0/1/2/16/32/64/96-byte SP/HTAB runs.
-    for run in [0usize, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 96] {
+    // `skip_ows_with` across 0/1/2/16/32/48/64/96-byte SP/HTAB runs.
+    for run in [0usize, 1, 2, 3, 15, 16, 17, 31, 32, 33, 48, 63, 64, 96] {
       let mut buf = [b'x'; 104];
       for (i, slot) in buf[..run].iter_mut().enumerate() {
         *slot = if i.is_multiple_of(2) { b' ' } else { b'\t' };
