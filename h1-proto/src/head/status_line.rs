@@ -112,7 +112,7 @@ pub(crate) fn parse_status_line_body(body: &[u8]) -> Result<StatusLine<'_>, H1Er
 /// RFC 9112 §4 `status-code = 3DIGIT` plus the SP that must follow it. Returns
 /// the code and the reason-phrase bytes after that SP; `at` is the offset of
 /// `bytes` within the line.
-fn parse_code(bytes: &[u8], at: usize) -> Result<(u16, &[u8]), H1Error> {
+pub(super) fn parse_code(bytes: &[u8], at: usize) -> Result<(u16, &[u8]), H1Error> {
   let Some(([d0, d1, d2], rest)) = bytes.split_first_chunk::<CODE_LEN>() else {
     // The line ended inside the code: name the first byte that is not a digit,
     // or the end of the line if what little arrived was all digits.

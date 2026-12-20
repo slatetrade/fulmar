@@ -98,8 +98,10 @@ pub use event::{Event, ExchangeId, Item, Items, StartLine};
 // `target_uri` sit beside `Target`, since they are the RFC 9112 §3.3 rule over
 // it that a server routes with.
 pub use head::{
-  FieldsIter, HeadView, Headers, MAX_HEAD_BYTES, MAX_HEADERS, RequestLine, StatusLine, Target,
-  TargetUri, Version, target_uri,
+  FieldsIter, HeadValidation, HeadView, HeaderField, HeaderSlots, Headers, MAX_HEAD_BYTES,
+  MAX_HEADERS, ParseOptions, ParsedHeaders, ParsedRequestHead, ParsedResponseHead, RequestLine,
+  ResponseContext, StatusLine, Target, TargetUri, Version, parse_request_head_into,
+  parse_response_head_into, target_uri,
 };
 cfg_heap! {
   pub use head::OwnedHead;
