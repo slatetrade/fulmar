@@ -1941,38 +1941,86 @@ const MEMSPAN_PREFIX_PROBE: usize = 64;
 const MEMSPAN_DISPATCH_MIN: usize = 128;
 
 /// Minimum remaining part-head length before `Fields::next` enters the
-/// outlined `memspan` CRLF scanner instead of inline baseline SIMD.
+/// outlined enter-once CRLF scanner instead of inline baseline SIMD.
 #[cfg(feature = "memspan")]
 const MEMSPAN_PART_HEAD_MIN: usize = 256;
 
-/// Window scanned inline at the compile-time baseline tier before handing a
-/// longer CR-free span to the runtime-dispatched `memspan` tier.
-///
-/// Binary uploads average one CR every 256 bytes, so a 1024-byte baseline
-/// window absorbs almost all false-positive CRs without leaving the loop for a
-/// cross-tier call, while long CR-free spans still run at the wider runtime
-/// tier.
+/// Single-byte search kernel for compile-time baseline SIMD dispatch.
 #[cfg(feature = "memspan")]
-const MEMSPAN_CR_INLINE_WINDOW: usize = 1024;
+struct FindByteBaseline<'a> {
+  needle: u8,
+  haystack: &'a [u8],
+}
 
-/// Finds `needle` using compile-time baseline SIMD ([`memspan::Tier::baseline`])
-/// for slices of at least 16 bytes and inline 64-bit SWAR below.
+#[cfg(feature = "memspan")]
+impl memspan::WithTier for FindByteBaseline<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: memspan::Scanner>(self, scan: S) -> Option<usize> {
+    scan.skip_until(self.haystack, self.needle)
+  }
+}
+
+/// Finds `needle` using inline compile-time baseline SIMD via `memspan` for
+/// slices of at least 16 bytes and inline 64-bit SWAR below.
 #[cfg(feature = "memspan")]
 #[inline]
 fn find_byte_inline(needle: u8, haystack: &[u8]) -> Option<usize> {
   if haystack.len() >= 16 {
-    return memspan::skip_until_with(memspan::Tier::baseline(), haystack, needle);
+    return memspan::Tier::baseline().dispatch(FindByteBaseline { needle, haystack });
   }
   find_byte_swar(needle, haystack)
 }
 
-/// Outlined cross-tier CR search for long CR-free spans when the runtime CPU
-/// tier is wider than the compile-time baseline tier.
+/// Enter-once SIMD loop stepping over false-positive CRs inside a single
+/// dispatched `memspan` region without per-CR tier dispatch or cross-feature
+/// calls.
 #[cfg(feature = "memspan")]
-#[cold]
-#[inline(never)]
-fn find_cr_wide(tier: memspan::Tier, haystack: &[u8]) -> Option<usize> {
-  memspan::skip_until_with(tier, haystack, b'\r')
+struct SkipToCr<'a> {
+  input: &'a [u8],
+  pos: usize,
+}
+
+#[cfg(feature = "memspan")]
+impl memspan::WithTier for SkipToCr<'_> {
+  type Output = (usize, bool);
+
+  #[inline(always)]
+  fn call<S: memspan::Scanner>(self, scan: S) -> (usize, bool) {
+    let input = self.input;
+    let mut pos = self.pos;
+    while let Some(rest) = input.get(pos..) {
+      let at = if rest.len() < 16 {
+        find_byte_swar(b'\r', rest)
+      } else {
+        scan.skip_until(rest, b'\r')
+      };
+      let Some(at) = at else {
+        return (input.len(), false);
+      };
+      let mut after_cr = pos.saturating_add(at).saturating_add(1);
+      loop {
+        match input.get(after_cr) {
+          None => return (after_cr, true),
+          Some(b'\n') => match input.get(after_cr.saturating_add(1)) {
+            None | Some(b'-') => return (after_cr, true),
+            Some(b'\r') => after_cr = after_cr.saturating_add(2),
+            Some(_) => {
+              pos = after_cr.saturating_add(2);
+              break;
+            }
+          },
+          Some(b'\r') => after_cr = after_cr.saturating_add(1),
+          Some(_) => {
+            pos = after_cr.saturating_add(1);
+            break;
+          }
+        }
+      }
+    }
+    (input.len(), false)
+  }
 }
 
 /// Cold trampoline for `Events::skip_to_cr`, so the framer's state-machine
@@ -1985,52 +2033,15 @@ fn skip_to_cr_memspan_cold(input: &[u8], pos: usize, tier: memspan::Tier) -> (us
 }
 
 /// Moves from `pos` just past the next CR in `input` that may still begin
-/// `CRLF --boundary`, searching CRs inline at the baseline tier within
-/// [`MEMSPAN_CR_INLINE_WINDOW`] and handing longer CR-free spans to `tier`.
+/// `CRLF --boundary`, entering `tier`'s SIMD region once for the whole scan.
 ///
-/// False-positive CRs are stepped over here, so a long binary part costs one
-/// call from the framer however many CRs its content holds.
+/// False-positive CRs are stepped over inside the dispatched region, so a long
+/// binary part pays one dispatch and zero per-CR cross-feature calls however
+/// many CRs its content holds.
 #[cfg(feature = "memspan")]
 #[inline(never)]
-fn skip_to_cr_memspan(input: &[u8], mut pos: usize, tier: memspan::Tier) -> (usize, bool) {
-  let has_wider = tier != memspan::Tier::baseline();
-  while let Some(rest) = input.get(pos..) {
-    let (search, tail): (&[u8], &[u8]) = if has_wider && rest.len() > MEMSPAN_CR_INLINE_WINDOW {
-      rest
-        .split_at_checked(MEMSPAN_CR_INLINE_WINDOW)
-        .unwrap_or((rest, &[]))
-    } else {
-      (rest, &[])
-    };
-    let at = match find_byte_inline(b'\r', search) {
-      Some(at) => at,
-      None if !tail.is_empty() => match find_cr_wide(tier, tail) {
-        Some(at) => search.len().saturating_add(at),
-        None => return (input.len(), false),
-      },
-      None => return (input.len(), false),
-    };
-    let mut after_cr = pos.saturating_add(at).saturating_add(1);
-    loop {
-      match input.get(after_cr) {
-        None => return (after_cr, true),
-        Some(b'\n') => match input.get(after_cr.saturating_add(1)) {
-          None | Some(b'-') => return (after_cr, true),
-          Some(b'\r') => after_cr = after_cr.saturating_add(2),
-          Some(_) => {
-            pos = after_cr.saturating_add(2);
-            break;
-          }
-        },
-        Some(b'\r') => after_cr = after_cr.saturating_add(1),
-        Some(_) => {
-          pos = after_cr.saturating_add(1);
-          break;
-        }
-      }
-    }
-  }
-  (input.len(), false)
+fn skip_to_cr_memspan(input: &[u8], pos: usize, tier: memspan::Tier) -> (usize, bool) {
+  tier.dispatch(SkipToCr { input, pos })
 }
 
 /// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
@@ -2058,6 +2069,45 @@ fn find_crlf_inline(haystack: &[u8]) -> Option<usize> {
   None
 }
 
+/// Enter-once SIMD loop locating the first `b"\r\n"` inside a single
+/// dispatched `memspan` region.
+#[cfg(feature = "memspan")]
+struct FindCrlf<'a> {
+  haystack: &'a [u8],
+}
+
+#[cfg(feature = "memspan")]
+impl memspan::WithTier for FindCrlf<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: memspan::Scanner>(self, scan: S) -> Option<usize> {
+    let haystack = self.haystack;
+    let mut pos = 0usize;
+    while let Some(rest) = haystack.get(pos..) {
+      let at = if rest.len() < 16 {
+        find_byte_swar(b'\r', rest)?
+      } else {
+        scan.skip_until(rest, b'\r')?
+      };
+      let mut cr = pos.saturating_add(at);
+      loop {
+        let after = cr.saturating_add(1);
+        match haystack.get(after) {
+          Some(b'\n') => return Some(cr),
+          Some(b'\r') => cr = after,
+          Some(_) => {
+            pos = after.saturating_add(1);
+            break;
+          }
+          None => return None,
+        }
+      }
+    }
+    None
+  }
+}
+
 /// Cold trampoline for `Fields::next`, so the short-line scan loop keeps its
 /// registers while long part heads take the wider `memspan` scan.
 #[cfg(feature = "memspan")]
@@ -2067,30 +2117,12 @@ fn find_crlf_memspan_cold(haystack: &[u8]) -> Option<usize> {
   find_crlf_memspan(haystack)
 }
 
-/// Returns the byte offset of the first `b"\r\n"` in `haystack`, searching
-/// every CR through `memspan` at a tier taken once for the whole scan.
+/// Returns the byte offset of the first `b"\r\n"` in `haystack`, entering the
+/// active `memspan` SIMD region once for the whole scan.
 #[cfg(feature = "memspan")]
 #[inline(never)]
 fn find_crlf_memspan(haystack: &[u8]) -> Option<usize> {
-  let tier = memspan::Tier::current();
-  let mut pos = 0usize;
-  while let Some(rest) = haystack.get(pos..) {
-    let at = memspan::skip_until_with(tier, rest, b'\r')?;
-    let mut cr = pos.saturating_add(at);
-    loop {
-      let after = cr.saturating_add(1);
-      match haystack.get(after) {
-        Some(b'\n') => return Some(cr),
-        Some(b'\r') => cr = after,
-        Some(_) => {
-          pos = after.saturating_add(1);
-          break;
-        }
-        None => return None,
-      }
-    }
-  }
-  None
+  memspan::dispatch(FindCrlf { haystack })
 }
 
 /// Test entry point: `memspan` from [`MEMSPAN_THRESHOLD`] bytes, as
