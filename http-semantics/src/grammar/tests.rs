@@ -3969,18 +3969,20 @@ fn simd_width_field_value_token_end_and_skip_ows() {
     }
   }
 
-  // `token_end` over every RFC 9110 `tchar` repeated past the 64+64 `memspan`
-  // threshold, plus cuts across 16/32/64/128-byte boundaries and non-zero offsets.
+  // `token_end` over every RFC 9110 `tchar` repeated past the 512-byte `memspan`
+  // threshold, plus cuts across 16/32/64/512-byte boundaries and non-zero offsets.
   let all_tchars = b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
   assert_eq!(all_tchars.len(), 77);
-  let mut long_token = [0u8; 154];
-  long_token[..77].copy_from_slice(all_tchars);
-  long_token[77..].copy_from_slice(all_tchars);
-  assert_eq!(token_end(&long_token, 0), Some(154));
-  assert_eq!(token_end(&long_token, 16), Some(154));
-  assert_eq!(token_end(&long_token, 154), None);
-  assert_eq!(token_end(&long_token, 200), None);
-  for cut in [0usize, 1, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 153] {
+  let mut long_token = [0u8; 616];
+  for chunk in long_token.chunks_exact_mut(77) {
+    chunk.copy_from_slice(all_tchars);
+  }
+  assert_eq!(token_end(&long_token, 0), Some(616));
+  assert_eq!(token_end(&long_token, 16), Some(616));
+  assert_eq!(token_end(&long_token, 512), Some(616));
+  assert_eq!(token_end(&long_token, 616), None);
+  assert_eq!(token_end(&long_token, 700), None);
+  for cut in [0usize, 1, 15, 16, 31, 32, 33, 63, 64, 511, 512, 544, 615] {
     let mut buf = long_token;
     buf[cut] = b'/';
     assert_eq!(

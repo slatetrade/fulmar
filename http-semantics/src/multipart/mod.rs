@@ -1744,42 +1744,65 @@ enum HeadStep {
   Fail(MultipartError),
 }
 
-/// Inline 64-bit SWAR prefix length scanned before handing a long search to
-/// `memspan::skip_until_with`. Covers short form fields and part headers
-/// without out-of-line calls or `memspan`'s leading scalar probe.
+/// Number of 8-byte SWAR chunks scanned inline before handing a long search to
+/// `memspan::skip_until_with` (8 × 8 = 64 bytes).
 #[cfg(feature = "memspan")]
-const MEMSPAN_FIND_PREFIX: usize = 64;
+const MEMSPAN_FIND_PREFIX_CHUNKS: usize = 8;
 
-/// Minimum haystack length before [`find_byte_with`] splits out the
-/// [`MEMSPAN_FIND_PREFIX`]-byte SWAR prefix and enters `memspan` on the tail
-/// (leaving at least 64 bytes for AVX2/AVX-512 vector chunks).
+/// Minimum haystack length before [`PartHead::fields`] queries [`memspan::Tier::current`].
 #[cfg(feature = "memspan")]
 const MEMSPAN_FIND_MIN: usize = 128;
 
-/// Outlined `memspan` search for long haystacks so [`find_byte_with`] keeps
-/// its inline SWAR prefix free of SIMD register spills.
+/// Outlined `memspan` tail search entered after the inline 64-byte SWAR prefix
+/// finds no match in a long haystack.
 #[cfg(feature = "memspan")]
 #[inline(never)]
-fn find_byte_memspan(tier: memspan::Tier, needle: u8, haystack: &[u8]) -> Option<usize> {
-  memspan::skip_until_with(tier, haystack, needle)
+fn find_byte_memspan_tail(
+  tier: memspan::Tier,
+  needle: u8,
+  haystack: &[u8],
+  offset: usize,
+) -> Option<usize> {
+  let rest = haystack.get(offset..)?;
+  let found = if rest.len() >= 64 {
+    memspan::skip_until_with(tier, rest, needle)
+  } else {
+    find_byte_swar(needle, rest)
+  };
+  found.map(|pos| offset.saturating_add(pos))
 }
 
 /// Returns the byte offset of the first occurrence of `needle` in `haystack`,
-/// probing the first [`MEMSPAN_FIND_PREFIX`] bytes with inline 64-bit SWAR and
-/// dispatching longer tails to `memspan` at the hoisted dispatch `tier`.
+/// probing up to 64 bytes with a single inline 64-bit SWAR loop and dispatching
+/// longer misses to `memspan` at the hoisted dispatch `tier`.
 #[cfg(feature = "memspan")]
 #[inline]
 fn find_byte_with(tier: memspan::Tier, needle: u8, haystack: &[u8]) -> Option<usize> {
-  if haystack.len() >= MEMSPAN_FIND_MIN
-    && let Some((head, tail)) = haystack.split_first_chunk::<MEMSPAN_FIND_PREFIX>()
-  {
-    if let Some(pos) = find_byte_swar(needle, head) {
-      return Some(pos);
+  const LO: u64 = 0x0101_0101_0101_0101;
+  const HI: u64 = 0x8080_8080_8080_8080;
+
+  let splat = u64::from_le_bytes([needle; 8]);
+  let (chunks, tail) = haystack.as_chunks::<8>();
+  let prefix_chunks = chunks.get(..MEMSPAN_FIND_PREFIX_CHUNKS).unwrap_or(chunks);
+  let mut offset = 0usize;
+  for chunk in prefix_chunks {
+    let x = u64::from_le_bytes(*chunk) ^ splat;
+    let zero_mask = x.wrapping_sub(LO) & !x & HI;
+    if zero_mask != 0 {
+      let lane = usize::try_from(zero_mask.trailing_zeros() >> 3).unwrap_or(0);
+      return Some(offset.saturating_add(lane));
     }
-    return find_byte_memspan(tier, needle, tail)
-      .map(|pos| MEMSPAN_FIND_PREFIX.saturating_add(pos));
+    offset = offset.saturating_add(8);
   }
-  find_byte_swar(needle, haystack)
+  if chunks.len() > MEMSPAN_FIND_PREFIX_CHUNKS {
+    return find_byte_memspan_tail(tier, needle, haystack, offset);
+  }
+  for (i, &b) in tail.iter().enumerate() {
+    if b == needle {
+      return Some(offset.saturating_add(i));
+    }
+  }
+  None
 }
 
 /// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating

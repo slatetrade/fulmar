@@ -82,6 +82,7 @@ const MEMSPAN_FIELD_VALUE_MIN: usize = 256;
 /// Outlined `memspan` path for long field values so [`validate_field_value`]
 /// stays compact and free of SIMD register spills in inline callers.
 #[cfg(feature = "memspan")]
+#[cold]
 #[inline(never)]
 fn validate_field_value_memspan(v: &[u8]) -> Result<(), usize> {
   let valid = memspan::skip_field_content(v);
@@ -249,19 +250,19 @@ pub fn is_valid_authority(s: &str) -> bool {
   uri_proto::validate::host_port(s).is_ok()
 }
 
-/// Outlined `memspan` tail for long OWS runs so [`skip_ows`] keeps its inline
-/// hot path free of SIMD dispatch and register spills.
+/// Outlined `memspan` path for multi-byte OWS runs so [`skip_ows`] keeps its
+/// inline 0/1-byte fast path free of SIMD dispatch and register spills.
 #[cfg(feature = "memspan")]
 #[cold]
 #[inline(never)]
-fn skip_ows_memspan_tail(tail: &[u8]) -> usize {
-  if tail.len() >= 32 {
-    memspan::skip_while(tail, *b" \t")
+fn skip_ows_memspan(rest: &[u8]) -> usize {
+  if rest.len() >= 32 {
+    memspan::skip_while(rest, *b" \t")
   } else {
-    tail
+    rest
       .iter()
       .position(|&b| b != b' ' && b != b'\t')
-      .unwrap_or(tail.len())
+      .unwrap_or(rest.len())
   }
 }
 
@@ -273,15 +274,12 @@ pub fn skip_ows(value: &[u8], at: usize) -> usize {
     return at;
   };
   #[cfg(feature = "memspan")]
-  let skipped = {
-    let (head, tail) = rest.split_at_checked(16).unwrap_or((rest, &[]));
-    if let Some(pos) = head.iter().position(|&b| b != b' ' && b != b'\t') {
-      pos
-    } else if tail.is_empty() {
-      head.len()
-    } else {
-      16usize.saturating_add(skip_ows_memspan_tail(tail))
-    }
+  let skipped = match rest {
+    [] => 0,
+    [b, ..] if *b != b' ' && *b != b'\t' => 0,
+    [_] => 1,
+    [_, b, ..] if *b != b' ' && *b != b'\t' => 1,
+    _ => skip_ows_memspan(rest),
   };
   #[cfg(not(feature = "memspan"))]
   let skipped = rest
@@ -291,19 +289,22 @@ pub fn skip_ows(value: &[u8], at: usize) -> usize {
   at.saturating_add(skipped)
 }
 
-/// Outlined `memspan` tail for long tokens so [`token_end`] keeps its inline
-/// hot path compact and free of SIMD register spills.
+/// Minimum remaining slice length before [`token_end`] delegates to the
+/// outlined `memspan` token scanner instead of the inline LUT loop.
+#[cfg(feature = "memspan")]
+const MEMSPAN_TOKEN_MIN: usize = 512;
+
+/// Outlined `memspan` path for long candidate slices so [`token_end`] keeps
+/// its inline LUT loop free of SIMD register spills.
 #[cfg(feature = "memspan")]
 #[cold]
 #[inline(never)]
-fn token_end_memspan_tail(tail: &[u8]) -> usize {
-  if tail.len() >= 64 {
-    memspan::skip_tchar(tail)
+fn token_end_memspan(rest: &[u8]) -> usize {
+  let (head, tail) = rest.split_at_checked(32).unwrap_or((rest, &[]));
+  if let Some(pos) = head.iter().position(|&b| !is_token_byte(b)) {
+    pos
   } else {
-    tail
-      .iter()
-      .position(|&b| !is_token_byte(b))
-      .unwrap_or(tail.len())
+    head.len().saturating_add(memspan::skip_tchar(tail))
   }
 }
 
@@ -313,15 +314,13 @@ fn token_end_memspan_tail(tail: &[u8]) -> usize {
 pub fn token_end(value: &[u8], at: usize) -> Option<usize> {
   let rest = value.get(at..)?;
   #[cfg(feature = "memspan")]
-  let len = {
-    let (head, tail) = rest.split_at_checked(64).unwrap_or((rest, &[]));
-    if let Some(pos) = head.iter().position(|&b| !is_token_byte(b)) {
-      pos
-    } else if tail.is_empty() {
-      head.len()
-    } else {
-      64usize.saturating_add(token_end_memspan_tail(tail))
-    }
+  let len = if rest.len() >= MEMSPAN_TOKEN_MIN {
+    token_end_memspan(rest)
+  } else {
+    rest
+      .iter()
+      .position(|&b| !is_token_byte(b))
+      .unwrap_or(rest.len())
   };
   #[cfg(not(feature = "memspan"))]
   let len = rest
