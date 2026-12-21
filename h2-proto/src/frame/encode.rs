@@ -15,7 +15,9 @@ use crate::{
 /// Encodes a 9-octet HTTP/2 frame header into `out`, returning
 /// [`FRAME_HEADER_LEN`] (`9`).
 ///
-/// Always clears the reserved high bit of the stream identifier (RFC 9113 §4.1).
+/// Clears the reserved high bit of the stream identifier and masks off any
+/// flag bits undefined for known frame types (RFC 9113 §4.1), while preserving
+/// all flag bits for unknown extension types.
 #[inline]
 pub fn encode_header(header: FrameHeader, out: &mut [u8]) -> Result<usize, FrameError> {
   let len = header.length();
@@ -36,12 +38,13 @@ pub fn encode_header(header: FrameHeader, out: &mut [u8]) -> Result<usize, Frame
   };
   let [_, l0, l1, l2] = len.to_be_bytes();
   let [s0, s1, s2, s3] = header.stream_id().get().to_be_bytes();
+  let flags = header.flags().bits() & header.frame_type().defined_flags_mask();
   *dst = [
     l0,
     l1,
     l2,
     header.frame_type().code(),
-    header.flags().bits(),
+    flags,
     s0,
     s1,
     s2,

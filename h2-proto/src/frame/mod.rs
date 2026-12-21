@@ -133,6 +133,26 @@ impl FrameType {
       Self::Unknown(_) => "UNKNOWN",
     }
   }
+
+  /// Returns the bitmask of flags defined for this frame type (RFC 9113 §4.1 /
+  /// §6 and RFC 9218 §7.1). Unknown extension types return `0xff` so their
+  /// flags are preserved verbatim.
+  #[inline]
+  pub const fn defined_flags_mask(self) -> u8 {
+    match self {
+      Self::Data => Flags::END_STREAM | Flags::PADDED,
+      Self::Headers => Flags::END_STREAM | Flags::END_HEADERS | Flags::PADDED | Flags::PRIORITY,
+      Self::Priority
+      | Self::RstStream
+      | Self::GoAway
+      | Self::WindowUpdate
+      | Self::PriorityUpdate => 0x00,
+      Self::Settings | Self::Ping => Flags::ACK,
+      Self::PushPromise => Flags::END_HEADERS | Flags::PADDED,
+      Self::Continuation => Flags::END_HEADERS,
+      Self::Unknown(_) => 0xff,
+    }
+  }
 }
 
 /// 8-bit HTTP/2 frame flags field (RFC 9113 §4.1).

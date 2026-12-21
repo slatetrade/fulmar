@@ -66,6 +66,49 @@ fn header_encode_decode_and_reserved_bit_ignored() {
 }
 
 #[test]
+fn encode_header_clears_undefined_flags_for_known_types_and_preserves_unknown() {
+  let known_types = [
+    FrameType::Data,
+    FrameType::Headers,
+    FrameType::Priority,
+    FrameType::RstStream,
+    FrameType::Settings,
+    FrameType::PushPromise,
+    FrameType::Ping,
+    FrameType::GoAway,
+    FrameType::WindowUpdate,
+    FrameType::Continuation,
+    FrameType::PriorityUpdate,
+  ];
+  let mut out = [0u8; 9];
+  for ft in known_types {
+    let mask = ft.defined_flags_mask();
+    for raw_flags in 0u8..=u8::MAX {
+      let wire = [0, 0, 8, ft.code(), raw_flags, 0, 0, 0, 0];
+      let decoded = decode_header(&wire).unwrap();
+      // Decoder retains raw flags per RFC 9113 §4.1.
+      assert_eq!(decoded.flags().bits(), raw_flags);
+      // Encoder clears every undefined flag bit.
+      encode_header(decoded, &mut out).unwrap();
+      assert_eq!(out[4], raw_flags & mask, "type={ft:?}, raw={raw_flags:#x}");
+    }
+  }
+  // Unknown extension frame type preserves all 256 flag combinations verbatim.
+  for raw_flags in 0u8..=u8::MAX {
+    let hdr = FrameHeader::new(
+      0,
+      FrameType::Unknown(0xfe),
+      Flags::from_bits(raw_flags),
+      sid(1),
+    )
+    .unwrap();
+    encode_header(hdr, &mut out).unwrap();
+    assert_eq!(out[4], raw_flags);
+    assert_eq!(decode_header(&out).unwrap().flags().bits(), raw_flags);
+  }
+}
+
+#[test]
 fn header_truncated_and_oversize_errors() {
   for n in 0..FRAME_HEADER_LEN {
     let buf = [0u8; 9];
@@ -665,13 +708,17 @@ mod prop_tests {
       raw_sid in 0u32..=0x7fff_ffffu32,
     ) {
       let sid = StreamId::new(raw_sid).unwrap();
-      let hdr = FrameHeader::new(length, FrameType::from_code(ty), Flags::from_bits(flags), sid).unwrap();
+      let ft = FrameType::from_code(ty);
+      let hdr = FrameHeader::new(length, ft, Flags::from_bits(flags), sid).unwrap();
       let mut buf = [0u8; 9];
       let n = encode_header(hdr, &mut buf).unwrap();
       prop_assert_eq!(n, 9);
       prop_assert_eq!(buf[5] & 0x80, 0);
       let decoded = decode_header(&buf).unwrap();
-      prop_assert_eq!(decoded, hdr);
+      prop_assert_eq!(decoded.length(), length);
+      prop_assert_eq!(decoded.frame_type(), ft);
+      prop_assert_eq!(decoded.flags().bits(), flags & ft.defined_flags_mask());
+      prop_assert_eq!(decoded.stream_id(), sid);
     }
 
     #[test]
