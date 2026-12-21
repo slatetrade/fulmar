@@ -178,20 +178,22 @@ fn connection_specific_and_te_rules_rfc9113_8_2_2() {
     );
   }
 
-  // TE: trailers valid only in Request.
-  check(
-    MessageKind::Request,
-    &[
-      (":method", "GET"),
-      (":scheme", "https"),
-      (":path", "/"),
-      ("te", "trailers"),
-    ],
-  )
-  .expect("te: trailers allowed in request");
+  // TE: trailers (ASCII case-insensitive per RFC 9110 §10.1.4) valid only in Request.
+  for ok_te in ["trailers", "Trailers", "TRAILERS"] {
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("te", ok_te),
+      ],
+    )
+    .expect("te: trailers allowed in request");
+  }
 
-  // TE with any other value (including uppercase "Trailers" or "trailers, deflate") rejected.
-  for bad_te in ["Trailers", "trailers, deflate", "gzip", ""] {
+  // TE with any other value rejected.
+  for bad_te in ["trailers, deflate", "gzip", ""] {
     assert_eq!(
       check(
         MessageKind::Request,
@@ -438,6 +440,64 @@ fn path_authority_and_host_consistency_rules() {
     ],
   )
   .expect("https IPv6 case and empty/443 port match");
+
+  // Unreserved percent-encoding normalization (RFC 3986 §6.2.2.2 / RFC 9110 §4.2.3).
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "%65xample.%6Frg:443"),
+      (":path", "/"),
+      ("host", "example.org"),
+    ],
+  )
+  .expect("unreserved percent-encoded reg-name matches");
+
+  // Non-HTTP relative path rejected when authority is present (RFC 3986 §3.3),
+  // allowed when authority is absent; empty and query-only paths allowed with authority.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "ftp"),
+        (":authority", "files.example"),
+        (":path", "reports"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidPath
+  );
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "GET"),
+      (":scheme", "urn"),
+      (":path", "isbn:0451450523"),
+    ],
+  )
+  .expect("relative path allowed without authority on non-http scheme");
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "GET"),
+      (":scheme", "ftp"),
+      (":authority", "files.example"),
+      (":path", "?list"),
+    ],
+  )
+  .expect("query-only path allowed with authority on non-http scheme");
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "OPTIONS"),
+      (":scheme", "ftp"),
+      (":authority", "files.example"),
+      (":path", "*"),
+    ],
+  )
+  .expect("OPTIONS * preserved with authority");
 
   // Mismatched port or host rejected.
   assert_eq!(
@@ -808,4 +868,124 @@ fn validate_headers_supplier_and_end_to_end_continuation_hpack_pipeline() {
     .expect("hpack decode");
   let decoded_meta = validator.finish().expect("semantic validation");
   assert_eq!(decoded_meta, meta);
+}
+
+#[test]
+fn outbound_sender_must_rules_rfc9113_and_rfc9110() {
+  let out = ValidationConfig::outbound();
+
+  // Outbound HTTP(S) request MUST include non-empty :authority.
+  assert_eq!(
+    check_with(
+      MessageKind::Request,
+      out,
+      &[(":method", "GET"), (":scheme", "https"), (":path", "/")],
+    )
+    .unwrap_err(),
+    ValidationError::MissingPseudoHeader
+  );
+  // Outbound HTTP(S) request with Host alone (no :authority) rejected.
+  assert_eq!(
+    check_with(
+      MessageKind::Request,
+      out,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::AuthorityHostMismatch
+  );
+  // Outbound HTTP(S) request with empty Host and no :authority rejected.
+  assert_eq!(
+    check_with(
+      MessageKind::Request,
+      out,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", ""),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::MissingPseudoHeader
+  );
+  // Outbound non-HTTP request without authority (e.g. urn) allowed.
+  check_with(
+    MessageKind::Request,
+    out,
+    &[
+      (":method", "GET"),
+      (":scheme", "urn"),
+      (":path", "isbn:0451450523"),
+    ],
+  )
+  .expect("outbound non-http without authority allowed");
+
+  // Outbound 1xx, 204, and 2xx CONNECT responses MUST NOT carry Content-Length.
+  assert_eq!(
+    check_with(
+      MessageKind::Interim,
+      out,
+      &[(":status", "103"), ("content-length", "0")],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidContentLength
+  );
+  assert_eq!(
+    check_with(
+      MessageKind::Response,
+      out,
+      &[(":status", "204"), ("content-length", "0")],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidContentLength
+  );
+  assert_eq!(
+    check_with(
+      MessageKind::Response,
+      out.with_response_to_connect(true),
+      &[(":status", "200"), ("content-length", "0")],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidContentLength
+  );
+  // Outbound 304 and HEAD (200) responses MAY carry Content-Length.
+  check_with(
+    MessageKind::Response,
+    out,
+    &[(":status", "304"), ("content-length", "42")],
+  )
+  .expect("304 may carry content-length");
+  check_with(
+    MessageKind::Response,
+    out,
+    &[(":status", "200"), ("content-length", "42")],
+  )
+  .expect("200 may carry content-length");
+
+  // Outbound duplicate Content-Length and trailing Content-Length rejected.
+  assert_eq!(
+    check_with(
+      MessageKind::Response,
+      out,
+      &[
+        (":status", "200"),
+        ("content-length", "7"),
+        ("content-length", "7"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidContentLength
+  );
+  assert_eq!(
+    check_with(MessageKind::Trailers, out, &[("content-length", "7")]).unwrap_err(),
+    ValidationError::InvalidContentLength
+  );
+  // Inbound trailers still tolerate content-length syntax per RFC 9110 §6.5.1.
+  check(MessageKind::Trailers, &[("content-length", "7")]).expect("inbound trailers tolerate CL");
 }

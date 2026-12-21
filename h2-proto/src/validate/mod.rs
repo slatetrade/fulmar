@@ -1,29 +1,35 @@
 //! RFC 9113 §8 and RFC 8441 HTTP/2 message semantic validation.
 //!
 //! Provides a single borrow-free, zero-allocation streaming validator
-//! ([`HeaderValidator`]) shared by both inbound HPACK decoding callbacks and
-//! outbound single-pass header encoding:
+//! ([`HeaderValidator`]) supporting both peer-received ([`ValidationDirection::Inbound`])
+//! and locally generated ([`ValidationDirection::Outbound`]) field sections:
 //! - **RFC 9113 §8.2.1**: lowercase non-empty RFC 9110 `token` field names;
 //!   field values forbid NUL, CR, LF, CTLs, and leading/trailing SP/HTAB.
 //! - **RFC 9113 §8.2.2**: rejects connection-specific headers (`connection`,
 //!   `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`); `te` is
-//!   permitted only in requests with exact value `"trailers"`.
+//!   permitted only in requests with ASCII case-insensitive `"trailers"`
+//!   (RFC 9110 §10.1.4).
 //! - **RFC 9113 §8.3**: pseudo-headers must precede regular fields, must not be
 //!   duplicated, must be known and valid for the [`MessageKind`], and are
 //!   forbidden in trailers.
-//! - **RFC 9113 §8.3.1 / §8.5**: validates `:method`, `:scheme`, `:path`
-//!   (non-empty origin-form for `http`/`https`, `*` only for `OPTIONS`),
+//! - **RFC 9113 §8.3.1 / §8.5 / RFC 3986 §3.3 / §6.2.3**: validates `:method`,
+//!   `:scheme`, `:path` (non-empty origin-form for `http`/`https`, `*` only for
+//!   `OPTIONS`, no relative non-empty path when authority is present),
 //!   `:authority` (no userinfo for `http`/`https`, mandatory `host:port` for
-//!   plain `CONNECT`), and RFC 3986 §6.2.3 scheme-normalized consistency
-//!   between `:authority` and `host`.
+//!   plain `CONNECT`, mandatory non-empty `:authority` for outbound `http`/`https`
+//!   requests), and full scheme-based normalization between `:authority` and
+//!   `host` (case-folding, unreserved percent-decoding, uppercase hex escapes,
+//!   and default-port removal).
 //! - **RFC 9113 §8.3.2 / §8.6**: validates 3-digit `:status` (`100..=599`,
 //!   rejecting `101` Switching Protocols) and interim (`1xx`) vs final
 //!   (`2xx`–`5xx`) classification.
 //! - **RFC 8441 §3–§4**: validates Extended `CONNECT` (`:protocol` gated on
 //!   `SETTINGS_ENABLE_CONNECT_PROTOCOL`, requiring `:method=CONNECT`,
 //!   `:scheme`, `:path`, and `:authority`).
-//! - **RFC 9113 §8.1.1 / RFC 9110 §8.6**: validates decimal `content-length`
-//!   syntax and equality across repeated lines.
+//! - **RFC 9113 §8.1.1 / RFC 9110 §5.3 / §6.5.1 / §8.6**: validates decimal
+//!   `content-length` syntax and inbound consistency while enforcing outbound
+//!   prohibitions (no duplicate lines, no `content-length` in trailers, and no
+//!   `content-length` on `1xx`, `204`, or `2xx` `CONNECT` responses).
 
 use derive_more::{IsVariant, TryUnwrap};
 use http_semantics::grammar;
@@ -36,7 +42,8 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// Maximum inline byte snapshot size for `:authority` / `host` comparison.
+/// Maximum inline byte snapshot size for normalized `:authority` / `host`
+/// comparison.
 const INLINE_HOST_CAP: usize = 256;
 
 /// The HTTP/2 field-section role and placement being validated.
@@ -57,19 +64,70 @@ pub enum MessageKind {
   Trailers,
 }
 
+/// Whether a field section is being validated on reception or before
+/// transmission.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, IsVariant)]
+pub enum ValidationDirection {
+  /// Peer-received field section: enforces RFC 9113 §8.1.1 malformed-message
+  /// rules while retaining recipient tolerance permitted by RFC 9110 §8.6 and
+  /// RFC 9113 §8.3.1.
+  #[default]
+  Inbound,
+  /// Locally generated outbound field section: additionally enforces sender
+  /// MUST requirements (RFC 9113 §8.3.1 non-empty `:authority` on `http`/`https`
+  /// requests; RFC 9110 §5.3 / §6.5.1 / §8.6 no duplicate `content-length`, no
+  /// `content-length` in trailers, and no `content-length` on `1xx`, `204`, or
+  /// `2xx` responses to `CONNECT`).
+  Outbound,
+}
+
 /// Configuration flags governing HTTP/2 header validation.
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
 pub struct ValidationConfig {
   enable_connect_protocol: bool,
+  direction: ValidationDirection,
+  response_to_connect: bool,
 }
 
 impl ValidationConfig {
-  /// Creates a default configuration (`SETTINGS_ENABLE_CONNECT_PROTOCOL = 0`).
+  /// Creates a default inbound configuration (`SETTINGS_ENABLE_CONNECT_PROTOCOL = 0`).
   #[inline]
   pub const fn new() -> Self {
     Self {
       enable_connect_protocol: false,
+      direction: ValidationDirection::Inbound,
+      response_to_connect: false,
     }
+  }
+
+  /// Creates an inbound (peer-received) validation configuration.
+  #[inline]
+  pub const fn inbound() -> Self {
+    Self::new()
+  }
+
+  /// Creates an outbound (locally generated) validation configuration.
+  #[inline]
+  pub const fn outbound() -> Self {
+    Self {
+      enable_connect_protocol: false,
+      direction: ValidationDirection::Outbound,
+      response_to_connect: false,
+    }
+  }
+
+  /// Sets whether validation enforces inbound or outbound rules.
+  #[must_use]
+  #[inline]
+  pub const fn with_direction(mut self, direction: ValidationDirection) -> Self {
+    self.direction = direction;
+    self
+  }
+
+  /// Returns the configured validation direction.
+  #[inline]
+  pub const fn direction(&self) -> ValidationDirection {
+    self.direction
   }
 
   /// Enables or disables RFC 8441 Extended `CONNECT` (`:protocol` pseudo-header).
@@ -84,6 +142,22 @@ impl ValidationConfig {
   #[inline]
   pub const fn enable_connect_protocol(&self) -> bool {
     self.enable_connect_protocol
+  }
+
+  /// Records whether a response being validated answers a plain or Extended
+  /// `CONNECT` request (so outbound `2xx` responses reject `content-length` per
+  /// RFC 9110 §8.6).
+  #[must_use]
+  #[inline]
+  pub const fn with_response_to_connect(mut self, is_connect: bool) -> Self {
+    self.response_to_connect = is_connect;
+    self
+  }
+
+  /// Returns `true` when response validation applies `CONNECT`-request context.
+  #[inline]
+  pub const fn response_to_connect(&self) -> bool {
+    self.response_to_connect
   }
 }
 
@@ -195,7 +269,7 @@ pub enum ValidationError {
   #[error("prohibited connection-specific header field")]
   ConnectionSpecificHeader,
   /// A `te` header appeared outside a request or carried a value other than
-  /// `"trailers"` (RFC 9113 §8.2.2).
+  /// ASCII case-insensitive `"trailers"` (RFC 9113 §8.2.2 / RFC 9110 §10.1.4).
   #[error("invalid TE header field")]
   InvalidTeHeader,
   /// A pseudo-header appeared after a regular field (RFC 9113 §8.3).
@@ -220,8 +294,8 @@ pub enum ValidationError {
   /// `:scheme` was empty or not a valid RFC 3986 §3.1 scheme.
   #[error("invalid :scheme pseudo-header")]
   InvalidScheme,
-  /// `:path` was malformed, empty for `http`/`https`, or `*` for a non-`OPTIONS`
-  /// method (RFC 9113 §8.3.1).
+  /// `:path` was malformed, empty for `http`/`https`, relative alongside an
+  /// authority, or `*` for a non-`OPTIONS` method (RFC 9113 §8.3.1 / RFC 3986 §3.3).
   #[error("invalid :path pseudo-header")]
   InvalidPath,
   /// `:authority` was empty, syntactically invalid, carried userinfo for
@@ -249,9 +323,10 @@ pub enum ValidationError {
   /// (RFC 8441 §4).
   #[error("invalid :protocol pseudo-header")]
   InvalidProtocol,
-  /// `content-length` was not valid `1*DIGIT` `u64` or disagreed across
-  /// repeated field lines (RFC 9110 §8.6 / RFC 9113 §8.1.1).
-  #[error("invalid or inconsistent content-length header")]
+  /// `content-length` was malformed, inconsistent, duplicated on outbound
+  /// generation, present in outbound trailers, or present on an outbound `1xx`,
+  /// `204`, or `2xx` `CONNECT` response (RFC 9110 §5.3 / §6.5.1 / §8.6).
+  #[error("invalid, prohibited, or inconsistent content-length header")]
   InvalidContentLength,
 }
 
@@ -301,19 +376,21 @@ pub const fn status_is_2xx(value: &[u8]) -> bool {
   matches!(parse_status(value), Some(200..=299))
 }
 
-/// Validates an entire [`Headers`] supplier in a single zero-allocation pass.
+/// Validates an outbound [`Headers`] supplier in a single zero-allocation pass,
+/// enforcing [`ValidationDirection::Outbound`] sender rules.
 pub fn validate_headers<H: Headers + ?Sized>(
   kind: MessageKind,
   config: ValidationConfig,
   headers: &H,
 ) -> Result<ValidatedMeta, Error> {
-  let mut validator = HeaderValidator::new(kind, config);
+  let mut validator =
+    HeaderValidator::new(kind, config.with_direction(ValidationDirection::Outbound));
   headers.for_each(&mut |name, value| validator.observe(name, value))?;
   validator.finish().map_err(Error::InvalidHeaders)
 }
 
 /// Validates a slice of raw `(name, value)` byte pairs in a single
-/// zero-allocation pass.
+/// zero-allocation pass according to `config`.
 pub fn validate_slice(
   kind: MessageKind,
   config: ValidationConfig,
@@ -346,7 +423,8 @@ enum PathKind {
   Empty,
   Asterisk,
   OriginForm,
-  NonHttpValid,
+  QueryOnly,
+  Relative,
   Invalid,
 }
 
@@ -391,53 +469,122 @@ impl PortSnap {
   }
 }
 
+/// Zero-allocation streaming iterator normalizing a registered host name per
+/// RFC 3986 §6.2.2.1 / §6.2.2.2 and RFC 9110 §4.2.3:
+/// - percent-encoded unreserved octets (`ALPHA / DIGIT / "-" / "." / "_" / "~"`)
+///   are decoded and ASCII-lowercased;
+/// - percent-encoded non-unreserved octets are preserved intact with uppercase
+///   hex digits (`%2f` -> `%2F`);
+/// - literal octets are ASCII-lowercased.
+struct NormalizedHostBytes<'a> {
+  rest: &'a [u8],
+  pending_hi: u8,
+  pending_lo: u8,
+  pending_len: u8,
+}
+
+impl<'a> NormalizedHostBytes<'a> {
+  #[inline]
+  const fn new(host: &'a [u8]) -> Self {
+    Self {
+      rest: host,
+      pending_hi: 0,
+      pending_lo: 0,
+      pending_len: 0,
+    }
+  }
+}
+
+impl Iterator for NormalizedHostBytes<'_> {
+  type Item = u8;
+
+  #[inline]
+  fn next(&mut self) -> Option<u8> {
+    if self.pending_len > 0 {
+      if self.pending_len == 2 {
+        self.pending_len = 1;
+        return Some(self.pending_hi);
+      }
+      self.pending_len = 0;
+      return Some(self.pending_lo);
+    }
+    let (&b, tail) = self.rest.split_first()?;
+    if b == b'%'
+      && let Some((&h1, tail1)) = tail.split_first()
+      && let Some((&h2, tail2)) = tail1.split_first()
+      && let (Some(hi), Some(lo)) = (hex_nibble(h1), hex_nibble(h2))
+    {
+      self.rest = tail2;
+      let decoded = hi.wrapping_shl(4) | lo;
+      if is_unreserved(decoded) {
+        return Some(decoded.to_ascii_lowercase());
+      }
+      self.pending_hi = h1.to_ascii_uppercase();
+      self.pending_lo = h2.to_ascii_uppercase();
+      self.pending_len = 2;
+      return Some(b'%');
+    }
+    self.rest = tail;
+    Some(b.to_ascii_lowercase())
+  }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-enum HostSnap {
-  Inline {
-    buf: [u8; INLINE_HOST_CAP],
-    len: u16,
-  },
-  Hashed {
-    len: usize,
-    h1: u64,
-    h2: u64,
-  },
+struct HostSnap {
+  inline: [u8; INLINE_HOST_CAP],
+  norm_len: usize,
+  h1: u64,
+  h2: u64,
 }
 
 impl HostSnap {
   fn from_bytes(host: &[u8]) -> Self {
-    if host.len() <= INLINE_HOST_CAP
-      && let Ok(len_u16) = u16::try_from(host.len())
-    {
-      let mut buf = [0u8; INLINE_HOST_CAP];
-      if let Some(dst) = buf.get_mut(..host.len()) {
-        dst.copy_from_slice(host);
-        return Self::Inline { buf, len: len_u16 };
+    let mut inline = [0u8; INLINE_HOST_CAP];
+    let mut norm_len = 0usize;
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x517c_c1b7_2722_0a95;
+    for nb in NormalizedHostBytes::new(host) {
+      if let Some(slot) = inline.get_mut(norm_len) {
+        *slot = nb;
       }
+      h1 ^= u64::from(nb);
+      h1 = h1.wrapping_mul(0x0100_0000_01b3);
+      h2 = h2.rotate_left(7) ^ u64::from(nb);
+      h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+      norm_len = norm_len.saturating_add(1);
     }
-    let (h1, h2) = hash_lower_pair(host);
-    Self::Hashed {
-      len: host.len(),
+    Self {
+      inline,
+      norm_len,
       h1,
       h2,
     }
   }
 
   fn eq_host(&self, other: &[u8]) -> bool {
-    match *self {
-      Self::Inline { ref buf, len } => {
-        let n = usize::from(len);
-        buf
-          .get(..n)
-          .is_some_and(|stored| stored.eq_ignore_ascii_case(other))
-      }
-      Self::Hashed { len, h1, h2 } => {
-        if len != other.len() {
+    if self.norm_len <= INLINE_HOST_CAP {
+      let Some(stored) = self.inline.get(..self.norm_len) else {
+        return false;
+      };
+      let mut iter = NormalizedHostBytes::new(other);
+      for &expected in stored {
+        if iter.next() != Some(expected) {
           return false;
         }
-        let (oh1, oh2) = hash_lower_pair(other);
-        h1 == oh1 && h2 == oh2
       }
+      iter.next().is_none()
+    } else {
+      let mut other_len = 0usize;
+      let mut oh1: u64 = 0xcbf2_9ce4_8422_2325;
+      let mut oh2: u64 = 0x517c_c1b7_2722_0a95;
+      for nb in NormalizedHostBytes::new(other) {
+        oh1 ^= u64::from(nb);
+        oh1 = oh1.wrapping_mul(0x0100_0000_01b3);
+        oh2 = oh2.rotate_left(7) ^ u64::from(nb);
+        oh2 = oh2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        other_len = other_len.saturating_add(1);
+      }
+      other_len == self.norm_len && oh1 == self.h1 && oh2 == self.h2
     }
   }
 }
@@ -487,6 +634,7 @@ pub struct HeaderValidator {
   status: Option<u16>,
   protocol: bool,
   saw_host: bool,
+  saw_nonempty_host: bool,
   content_length: Option<u64>,
 }
 
@@ -508,14 +656,21 @@ impl HeaderValidator {
       status: None,
       protocol: false,
       saw_host: false,
+      saw_nonempty_host: false,
       content_length: None,
     }
   }
 
-  /// Constructs a validator for `kind` with default [`ValidationConfig`].
+  /// Constructs an inbound validator for `kind` with default [`ValidationConfig`].
   #[inline]
   pub const fn for_kind(kind: MessageKind) -> Self {
-    Self::new(kind, ValidationConfig::new())
+    Self::new(kind, ValidationConfig::inbound())
+  }
+
+  /// Constructs an outbound validator for `kind` enforcing sender MUST rules.
+  #[inline]
+  pub const fn outbound(kind: MessageKind, config: ValidationConfig) -> Self {
+    Self::new(kind, config.with_direction(ValidationDirection::Outbound))
   }
 
   /// Observes one `(name, value)` pair in wire order.
@@ -632,9 +787,10 @@ impl HeaderValidator {
     ) {
       return Err(ValidationError::ConnectionSpecificHeader);
     }
-    // RFC 9113 §8.2.2: `TE` is allowed ONLY in requests with exact value `"trailers"`.
+    // RFC 9113 §8.2.2 / RFC 9110 §10.1.4: `TE` is allowed ONLY in requests
+    // with ASCII case-insensitive `"trailers"`.
     if name == b"te" {
-      if self.kind != MessageKind::Request || value != b"trailers" {
+      if self.kind != MessageKind::Request || !value.eq_ignore_ascii_case(b"trailers") {
         return Err(ValidationError::InvalidTeHeader);
       }
       return Ok(());
@@ -655,19 +811,29 @@ impl HeaderValidator {
       if !grammar::is_valid_authority(host_str) {
         return Err(ValidationError::InvalidHost);
       }
-      if let Some(ref snap) = self.authority_snap
-        && !snap.matches_host(self.scheme, value)
-      {
+      self.saw_nonempty_host = true;
+      if let Some(ref snap) = self.authority_snap {
+        if !snap.matches_host(self.scheme, value) {
+          return Err(ValidationError::AuthorityHostMismatch);
+        }
+      } else if self.config.direction.is_outbound() {
+        // RFC 9113 §8.3.1: directly generated HTTP/2 requests MUST convey
+        // authority information in `:authority` rather than `host` alone.
         return Err(ValidationError::AuthorityHostMismatch);
       }
       return Ok(());
     }
-    // RFC 9110 §8.6 / RFC 9113 §8.1.1: decimal `content-length` consistency on
-    // request and response header sections (trailers do not frame bodies).
-    if name == b"content-length" && self.kind != MessageKind::Trailers {
+    // RFC 9110 §5.3 / §6.5.1 / §8.6 & RFC 9113 §8.1.1: `content-length`.
+    if name == b"content-length" {
+      if self.kind == MessageKind::Trailers {
+        if self.config.direction.is_outbound() {
+          return Err(ValidationError::InvalidContentLength);
+        }
+        return Ok(());
+      }
       let parsed = parse_content_length(value).ok_or(ValidationError::InvalidContentLength)?;
       if let Some(prev) = self.content_length
-        && prev != parsed
+        && (self.config.direction.is_outbound() || prev != parsed)
       {
         return Err(ValidationError::InvalidContentLength);
       }
@@ -712,7 +878,7 @@ impl HeaderValidator {
         .authority_kind
         .ok_or(ValidationError::MissingPseudoHeader)?;
       check_scheme_authority(scheme, auth)?;
-      check_scheme_path(scheme, path, MethodKind::Connect)?;
+      check_scheme_path(scheme, path, MethodKind::Connect, true)?;
       return Ok(ValidatedMeta {
         method_head: false,
         is_connect: false,
@@ -744,13 +910,21 @@ impl HeaderValidator {
     }
 
     // Standard HTTP/2 request (RFC 9113 §8.3.1): :method, :scheme, and :path
-    // are mandatory; :authority is optional.
+    // are mandatory; outbound `http`/`https` requests MUST also carry a
+    // non-empty `:authority` (RFC 9110 §7.2 / RFC 9113 §8.3.1).
     let scheme = self.scheme.ok_or(ValidationError::MissingPseudoHeader)?;
     let path = self.path.ok_or(ValidationError::MissingPseudoHeader)?;
+    if self.config.direction.is_outbound()
+      && matches!(scheme, SchemeKind::Http | SchemeKind::Https)
+      && self.authority_kind.is_none()
+    {
+      return Err(ValidationError::MissingPseudoHeader);
+    }
     if let Some(auth) = self.authority_kind {
       check_scheme_authority(scheme, auth)?;
     }
-    check_scheme_path(scheme, path, method)?;
+    let has_authority = self.authority_kind.is_some() || self.saw_nonempty_host;
+    check_scheme_path(scheme, path, method, has_authority)?;
 
     Ok(ValidatedMeta {
       method_head: method == MethodKind::Head,
@@ -778,6 +952,15 @@ impl HeaderValidator {
     };
     if !valid_for_mode {
       return Err(ValidationError::InvalidStatus);
+    }
+    // RFC 9110 §8.6: a server MUST NOT send Content-Length in any 1xx, 204, or
+    // 2xx response to CONNECT (while HEAD and 304 responses MAY carry it).
+    if self.config.direction.is_outbound()
+      && self.content_length.is_some()
+      && (matches!(code, 100..=199 | 204)
+        || (self.config.response_to_connect && matches!(code, 200..=299)))
+    {
+      return Err(ValidationError::InvalidContentLength);
     }
     Ok(ValidatedMeta {
       method_head: false,
@@ -845,26 +1028,27 @@ fn is_valid_scheme(bytes: &[u8]) -> bool {
 }
 
 #[inline]
+const fn is_unreserved(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+#[inline]
 const fn is_unreserved_or_subdelim(b: u8) -> bool {
-  b.is_ascii_alphanumeric()
+  is_unreserved(b)
     || matches!(
       b,
-      b'-'
-        | b'.'
-        | b'_'
-        | b'~'
-        | b'!'
-        | b'$'
-        | b'&'
-        | b'\''
-        | b'('
-        | b')'
-        | b'*'
-        | b'+'
-        | b','
-        | b';'
-        | b'='
+      b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
     )
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+  match b {
+    b'0'..=b'9' => Some(b.saturating_sub(b'0')),
+    b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
+    b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
+    _ => None,
+  }
 }
 
 fn is_valid_non_http_path(bytes: &[u8]) -> bool {
@@ -926,8 +1110,15 @@ fn classify_path(value: &[u8]) -> PathKind {
   if grammar::is_valid_path_and_query(s) {
     return PathKind::OriginForm;
   }
+  if let Some(query) = s.strip_prefix('?') {
+    return if grammar::is_valid_query(query) {
+      PathKind::QueryOnly
+    } else {
+      PathKind::Invalid
+    };
+  }
   if is_valid_non_http_path(value) {
-    PathKind::NonHttpValid
+    PathKind::Relative
   } else {
     PathKind::Invalid
   }
@@ -937,6 +1128,7 @@ fn check_scheme_path(
   scheme: SchemeKind,
   path: PathKind,
   method: MethodKind,
+  has_authority: bool,
 ) -> Result<(), ValidationError> {
   match (scheme, path) {
     (_, PathKind::Invalid) => Err(ValidationError::InvalidPath),
@@ -948,10 +1140,20 @@ fn check_scheme_path(
       }
     }
     (SchemeKind::Http | SchemeKind::Https, PathKind::OriginForm) => Ok(()),
-    (SchemeKind::Http | SchemeKind::Https, PathKind::Empty | PathKind::NonHttpValid) => {
-      Err(ValidationError::InvalidPath)
+    (
+      SchemeKind::Http | SchemeKind::Https,
+      PathKind::Empty | PathKind::QueryOnly | PathKind::Relative,
+    ) => Err(ValidationError::InvalidPath),
+    (SchemeKind::Other, PathKind::Empty | PathKind::OriginForm | PathKind::QueryOnly) => Ok(()),
+    // RFC 3986 §3.3: if a URI contains an authority component, any non-empty
+    // path component MUST begin with `/` (relative paths are invalid).
+    (SchemeKind::Other, PathKind::Relative) => {
+      if has_authority {
+        Err(ValidationError::InvalidPath)
+      } else {
+        Ok(())
+      }
     }
-    (SchemeKind::Other, PathKind::Empty | PathKind::OriginForm | PathKind::NonHttpValid) => Ok(()),
   }
 }
 

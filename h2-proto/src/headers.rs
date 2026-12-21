@@ -65,7 +65,7 @@ impl<'a, const N: usize> Headers for [(&'a str, &'a str); N] {
 }
 
 /// Blanket implementation for slices of decoded [`HeaderField`] values.
-impl<'a> Headers for [HeaderField<'a>] {
+impl Headers for [HeaderField<'_>] {
   #[inline]
   fn for_each(&self, f: &mut dyn FnMut(&[u8], &[u8])) -> Result<(), Error> {
     for field in self {
@@ -76,7 +76,7 @@ impl<'a> Headers for [HeaderField<'a>] {
 }
 
 /// Blanket implementation for fixed-length arrays of decoded [`HeaderField`] values.
-impl<'a, const N: usize> Headers for [HeaderField<'a>; N] {
+impl<const N: usize> Headers for [HeaderField<'_>; N] {
   #[inline]
   fn for_each(&self, f: &mut dyn FnMut(&[u8], &[u8])) -> Result<(), Error> {
     self.as_slice().for_each(f)

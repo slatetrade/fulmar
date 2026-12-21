@@ -68,7 +68,8 @@ pub use continuation::{
 // Carries its own inner `//!` module doc.
 pub mod validate;
 pub use validate::{
-  HeaderValidator, MessageKind, ValidatedMeta, ValidationConfig, ValidationError,
+  HeaderValidator, MessageKind, ValidatedMeta, ValidationConfig, ValidationDirection,
+  ValidationError,
 };
 
 /// Shared version-independent HTTP semantics re-exported from [`http_semantics`].
