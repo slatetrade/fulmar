@@ -35,9 +35,10 @@ use core::hint::black_box;
 
 use h2_proto::{
   __no_panic_internals::{
-    continuation_bare_roundtrip, frame_decode, frame_decode_header, frame_encode_header,
-    frame_encode_variants, hpack_huffman_roundtrip, hpack_int_roundtrip, hpack_static_lookup,
-    settings_roundtrip, stream_id_ops, validate_fields_roundtrip,
+    continuation_bare_roundtrip, flow_window_ops, frame_decode, frame_decode_header,
+    frame_encode_header, frame_encode_variants, hpack_huffman_roundtrip, hpack_int_roundtrip,
+    hpack_static_lookup, settings_roundtrip, stream_fsm_ops, stream_id_ops,
+    validate_fields_roundtrip,
   },
   DEFAULT_MAX_FRAME_SIZE, Flags, FrameHeader, FrameType, StreamId,
 };
@@ -138,6 +139,20 @@ no_panic_shim! {
     fields: &[(&[u8], &[u8])],
   ) -> usize {
     validate_fields_roundtrip(kind_code, enable_connect, fields)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over RFC 9113 §6.9 send/receive flow-control windows.
+  fn shim_flow_window_ops(initial: u32, consume: u32, update: u32, new_initial: u32) -> i64 {
+    flow_window_ops(initial, consume, update, new_initial)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over RFC 9113 §5.1 stream FSM, ID tracker, concurrency, and bare `ArrayStore`.
+  fn shim_stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: u32) -> u32 {
+    stream_fsm_ops(is_client, peer_id_raw, data_len, wu_inc)
   }
 }
 
@@ -361,6 +376,36 @@ fn continuation_and_validate_are_panic_free() {
     shim_validate_fields(black_box(4u8), black_box(false), black_box(bad)),
     0
   );
+}
+
+#[test]
+fn flow_and_stream_fsm_are_panic_free() {
+  black_box(shim_flow_window_ops(
+    black_box(65_535u32),
+    black_box(16_384u32),
+    black_box(32_768u32),
+    black_box(4_096u32),
+  ));
+  black_box(shim_flow_window_ops(
+    black_box(u32::MAX),
+    black_box(u32::MAX),
+    black_box(0u32),
+    black_box(u32::MAX),
+  ));
+  assert!(
+    shim_stream_fsm_ops(
+      black_box(true),
+      black_box(2u32),
+      black_box(128u32),
+      black_box(1024u32),
+    ) > 0
+  );
+  black_box(shim_stream_fsm_ops(
+    black_box(false),
+    black_box(0u32),
+    black_box(u32::MAX),
+    black_box(0u32),
+  ));
 }
 
 #[cfg(feature = "test-no-panic-lie")]

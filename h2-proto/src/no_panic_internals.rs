@@ -4,9 +4,12 @@
 use crate::{
   continuation::{AssemblyOutput, ContinuationAssembler},
   error::{FrameError, H2Error},
+  flow::{RecvWindow, SendWindow},
   frame::{self, ContinuationFrame, FrameHeader, HeadersFrame, PrioritySpec, RawFrame, Settings},
   hpack,
+  stream::{ConcurrencyTracker, StreamEntry, StreamIdTracker},
   stream_id::StreamId,
+  stream_store::{ArrayStore, StreamStore},
   validate::{
     HeaderValidator, MessageKind, ValidationConfig, ignores_content_length_for_status,
     status_is_2xx, status_is_interim,
@@ -222,4 +225,66 @@ pub fn validate_fields_roundtrip(
     }
     Err(_) => aux,
   }
+}
+
+/// Forwards to [`SendWindow`] and [`RecvWindow`] checked flow-control
+/// arithmetic.
+#[inline]
+pub fn flow_window_ops(initial: u32, consume: u32, update: u32, new_initial: u32) -> i64 {
+  let mut sw = match SendWindow::new(initial) {
+    Ok(w) => w,
+    Err(_) => SendWindow::default_initial(),
+  };
+  let _ = sw.consume(consume);
+  let _ = sw.apply_settings_delta(initial, new_initial);
+  let _ = sw.apply_window_update(update);
+
+  let mut rw = match RecvWindow::new(initial) {
+    Ok(w) => w,
+    Err(_) => RecvWindow::default_initial(),
+  };
+  let _ = rw.receive(consume);
+  let _ = rw.release(consume);
+  let inc = rw.take_window_update(1).unwrap_or(0);
+  let _ = rw.apply_local_settings_delta(initial, new_initial);
+
+  sw.size()
+    .wrapping_add(rw.available())
+    .wrapping_add(i64::from(inc))
+}
+
+/// Forwards to [`StreamIdTracker`], [`ConcurrencyTracker`], [`StreamEntry`],
+/// and bare [`ArrayStore`] state transitions.
+#[inline]
+pub fn stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: u32) -> u32 {
+  let mut ids = StreamIdTracker::new(is_client);
+  let local_id = ids.allocate_local().unwrap_or(StreamId::ZERO);
+  let peer_id = StreamId::from_wire(peer_id_raw);
+  let _ = ids.accept_peer_open(peer_id);
+  let _ = ids.classify_absent(peer_id);
+
+  let mut conc = ConcurrencyTracker::new(16, 16);
+  let _ = conc.check_local_open();
+
+  let mut store: ArrayStore<'_, StreamEntry, 2> = ArrayStore::new();
+  if let Ok(entry) = StreamEntry::new_idle(false, 65_535, 65_535) {
+    let _ = store.insert(local_id, entry);
+  }
+  if let Some(entry) = store.get_mut(local_id) {
+    let before = entry.state();
+    let mut v = HeaderValidator::for_kind(MessageKind::Request);
+    v.observe(b":method", b"POST");
+    v.observe(b":scheme", b"https");
+    v.observe(b":path", b"/");
+    if let Ok(meta) = v.finish() {
+      let _ = entry.on_send_headers(true, meta, false);
+    }
+    let _ = entry.on_recv_window_update(wu_inc);
+    let _ = entry.on_send_data(true, data_len, true);
+    conc.record_transition(entry.initiated_by_peer(), before, entry.state());
+  }
+  local_id
+    .get()
+    .wrapping_add(conc.local_active())
+    .wrapping_add(u32::try_from(store.len()).unwrap_or(0))
 }

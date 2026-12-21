@@ -72,6 +72,24 @@ pub use validate::{
   ValidationError,
 };
 
+// Carries its own inner `//!` module doc.
+pub mod flow;
+pub use flow::{FlowError, MAX_WINDOW_SIZE, RecvWindow, SendWindow};
+
+// Carries its own inner `//!` module doc.
+pub mod stream_store;
+pub use stream_store::{ArraySlot, ArrayStore, StreamStore};
+cfg_heap! {
+  pub use stream_store::SlabStore;
+}
+
+// Carries its own inner `//!` module doc.
+pub mod stream;
+pub use stream::{
+  AbsentStreamState, BodyProgress, ClosedReason, ConcurrencyTracker, RecvDisposition, RequestPhase,
+  ResponsePhase, StreamEntry, StreamError, StreamIdTracker, StreamState,
+};
+
 /// Shared version-independent HTTP semantics re-exported from [`http_semantics`].
 pub use http_semantics as semantics;
 
