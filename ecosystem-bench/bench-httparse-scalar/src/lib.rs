@@ -12,7 +12,10 @@ use bench_common::fixtures::{
 use bench_common::{BenchCase, BuildProvenance, CaseMeta};
 
 pub fn build_provenance() -> BuildProvenance {
-  bench_common::crate_build_provenance!("none")
+  bench_common::crate_build_provenance!(
+    "none",
+    bench_common::probe_httparse_backend!(httparse::Error)
+  )
 }
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {

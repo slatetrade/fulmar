@@ -1,156 +1,14 @@
 //! Shared build-script provenance and compiler-override guards for isolated
 //! `ecosystem-bench` binary crates.
 
-use std::collections::BTreeSet;
+#[path = "sha256.rs"]
+mod sha256;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
-
-const SHA256_H0: [u32; 8] = [
-  0x6a09_e667,
-  0xbb67_ae85,
-  0x3c6e_f372,
-  0xa54f_f53a,
-  0x510e_527f,
-  0x9b05_688c,
-  0x1f83_d9ab,
-  0x5be0_cd19,
-];
-
-const SHA256_K: [u32; 64] = [
-  0x428a_2f98,
-  0x7137_4491,
-  0xb5c0_fbcf,
-  0xe9b5_dba5,
-  0x3956_c25b,
-  0x59f1_11f1,
-  0x923f_82a4,
-  0xab1c_5ed5,
-  0xd807_aa98,
-  0x1283_5b01,
-  0x2431_85be,
-  0x550c_7dc3,
-  0x72be_5d74,
-  0x80de_b1fe,
-  0x9bdc_06a7,
-  0xc19b_f174,
-  0xe49b_69c1,
-  0xefbe_4786,
-  0x0fc1_9dc6,
-  0x240c_a1cc,
-  0x2de9_2c6f,
-  0x4a74_84aa,
-  0x5cb0_a9dc,
-  0x76f9_88da,
-  0x983e_5152,
-  0xa831_c66d,
-  0xb003_27c8,
-  0xbf59_7fc7,
-  0xc6e0_0bf3,
-  0xd5a7_9147,
-  0x06ca_6351,
-  0x1429_2967,
-  0x27b7_0a85,
-  0x2e1b_2138,
-  0x4d2c_6dfc,
-  0x5338_0d13,
-  0x650a_7354,
-  0x766a_0abb,
-  0x81c2_c92e,
-  0x9272_2c85,
-  0xa2bf_e8a1,
-  0xa81a_664b,
-  0xc24b_8b70,
-  0xc76c_51a3,
-  0xd192_e819,
-  0xd699_0624,
-  0xf40e_3585,
-  0x106a_a070,
-  0x19a4_c116,
-  0x1e37_6c08,
-  0x2748_774c,
-  0x34b0_bcb5,
-  0x391c_0cb3,
-  0x4ed8_aa4a,
-  0x5b9c_ca4f,
-  0x682e_6ff3,
-  0x748f_82ee,
-  0x78a5_636f,
-  0x84c8_7814,
-  0x8cc7_0208,
-  0x90be_fffa,
-  0xa450_6ceb,
-  0xbef9_a3f7,
-  0xc671_78f2,
-];
-
-fn sha256_hex(data: &[u8]) -> String {
-  let mut h = SHA256_H0;
-  let bit_len = (data.len() as u64).wrapping_mul(8);
-
-  let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-  padded.extend_from_slice(data);
-  padded.push(0x80);
-  while padded.len() % 64 != 56 {
-    padded.push(0);
-  }
-  padded.extend_from_slice(&bit_len.to_be_bytes());
-
-  for chunk in padded.chunks_exact(64) {
-    let mut w = [0u32; 64];
-    for i in 0..16 {
-      let off = i * 4;
-      w[i] = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
-    }
-    for i in 16..64 {
-      let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-      let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16]
-        .wrapping_add(s0)
-        .wrapping_add(w[i - 7])
-        .wrapping_add(s1);
-    }
-
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-    for i in 0..64 {
-      let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-      let ch = (e & f) ^ ((!e) & g);
-      let temp1 = hh
-        .wrapping_add(s1)
-        .wrapping_add(ch)
-        .wrapping_add(SHA256_K[i])
-        .wrapping_add(w[i]);
-      let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-      let maj = (a & b) ^ (a & c) ^ (b & c);
-      let temp2 = s0.wrapping_add(maj);
-
-      hh = g;
-      g = f;
-      f = e;
-      e = d.wrapping_add(temp1);
-      d = c;
-      c = b;
-      b = a;
-      a = temp1.wrapping_add(temp2);
-    }
-
-    h[0] = h[0].wrapping_add(a);
-    h[1] = h[1].wrapping_add(b);
-    h[2] = h[2].wrapping_add(c);
-    h[3] = h[3].wrapping_add(d);
-    h[4] = h[4].wrapping_add(e);
-    h[5] = h[5].wrapping_add(f);
-    h[6] = h[6].wrapping_add(g);
-    h[7] = h[7].wrapping_add(hh);
-  }
-
-  let mut out = String::with_capacity(64);
-  for word in h {
-    let _ = write!(out, "{word:08x}");
-  }
-  out
-}
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
   let Some(raw) = env::var_os("CARGO_ENCODED_RUSTFLAGS") else {
@@ -227,18 +85,202 @@ fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
   }
 }
 
+fn check_cargo_config_overrides(manifest_dir: &Path, is_release: bool) {
+  if !is_release {
+    return;
+  }
+  let mut candidates: Vec<PathBuf> = Vec::new();
+  let mut cur = Some(manifest_dir);
+  while let Some(dir) = cur {
+    candidates.push(dir.join(".cargo").join("config.toml"));
+    candidates.push(dir.join(".cargo").join("config"));
+    cur = dir.parent();
+  }
+  if let Some(cargo_home) = env::var_os("CARGO_HOME") {
+    let ch = PathBuf::from(cargo_home);
+    candidates.push(ch.join("config.toml"));
+    candidates.push(ch.join("config"));
+  }
+  let mut seen = BTreeSet::new();
+  for cfg_path in candidates {
+    if !seen.insert(cfg_path.clone()) || !cfg_path.is_file() {
+      continue;
+    }
+    println!("cargo:rerun-if-changed={}", cfg_path.display());
+    if let Ok(text) = fs::read_to_string(&cfg_path) {
+      for (lineno, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+          continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("[profile.release")
+          || low.starts_with("profile.release")
+          || low.starts_with("[patch")
+        {
+          panic!(
+            "release benchmark forbids Cargo config override at {}:{}: {trimmed}",
+            cfg_path.display(),
+            lineno + 1
+          );
+        }
+      }
+    }
+  }
+}
+
+fn collect_source_tree(
+  repo_root: &Path,
+  dir: &Path,
+  out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+  println!("cargo:rerun-if-changed={}", dir.display());
+  let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+  let mut paths: Vec<PathBuf> = Vec::new();
+  for entry in entries {
+    let entry = entry.map_err(|e| format!("dir entry in {}: {e}", dir.display()))?;
+    paths.push(entry.path());
+  }
+  paths.sort();
+  for path in paths {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+      continue;
+    };
+    if name == "target" || name == ".git" || name == "Cargo.lock" {
+      continue;
+    }
+    if path.is_dir() {
+      collect_source_tree(repo_root, &path, out)?;
+    } else if path.is_file() {
+      let include = name == "Cargo.toml"
+        || name.ends_with(".rs")
+        || name.ends_with(".c")
+        || name.ends_with(".h");
+      if !include {
+        continue;
+      }
+      println!("cargo:rerun-if-changed={}", path.display());
+      let rel = path
+        .strip_prefix(repo_root)
+        .map_err(|e| format!("strip_prefix {}: {e}", path.display()))?;
+      let rel_posix = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+      let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+      out.insert(rel_posix, bytes);
+    }
+  }
+  Ok(())
+}
+
+fn compute_local_source_sha256(manifest_dir: &Path) -> String {
+  let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) else {
+    return String::new();
+  };
+  let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+  let root_manifest = repo_root.join("Cargo.toml");
+  if root_manifest.is_file() {
+    println!("cargo:rerun-if-changed={}", root_manifest.display());
+    if let Ok(bytes) = fs::read(&root_manifest) {
+      files.insert(String::from("Cargo.toml"), bytes);
+    }
+  }
+  for rel_file in [
+    "h1-proto/Cargo.toml",
+    "http-semantics/Cargo.toml",
+    "uri-proto/Cargo.toml",
+    "h3-proto/Cargo.toml",
+  ] {
+    let p = repo_root.join(rel_file);
+    if !p.is_file() {
+      return String::new();
+    }
+    println!("cargo:rerun-if-changed={}", p.display());
+    let Ok(bytes) = fs::read(&p) else {
+      return String::new();
+    };
+    files.insert(rel_file.to_string(), bytes);
+  }
+  for rel_dir in [
+    "h1-proto/src",
+    "http-semantics/src",
+    "uri-proto/src",
+    "h3-proto/src",
+    "ecosystem-bench/bench-common",
+    "ecosystem-bench/bench-h1",
+    "ecosystem-bench/bench-h1-swar",
+    "ecosystem-bench/bench-httparse-scalar",
+    "ecosystem-bench/bench-semantics",
+    "ecosystem-bench/bench-qpack",
+  ] {
+    let d = repo_root.join(rel_dir);
+    if !d.is_dir() || collect_source_tree(repo_root, &d, &mut files).is_err() {
+      return String::new();
+    }
+  }
+  let mut buf = Vec::new();
+  for (rel_path, bytes) in files {
+    buf.extend_from_slice(rel_path.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    buf.extend_from_slice(&bytes);
+    buf.push(0);
+  }
+  sha256::sha256_hex(&buf)
+}
+
+fn detect_git_dirty(manifest_dir: &Path) -> bool {
+  let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) else {
+    return true;
+  };
+  for git_file in ["HEAD", "index"] {
+    if let Ok(out) = Command::new("git")
+      .arg("-C")
+      .arg(repo_root)
+      .args(["rev-parse", "--git-path", git_file])
+      .output()
+      && out.status.success()
+    {
+      let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+      if !p.is_empty() {
+        let abs = if Path::new(&p).is_absolute() {
+          PathBuf::from(p)
+        } else {
+          repo_root.join(p)
+        };
+        println!("cargo:rerun-if-changed={}", abs.display());
+      }
+    }
+  }
+  let Ok(out) = Command::new("git")
+    .arg("-C")
+    .arg(repo_root)
+    .args(["status", "--porcelain", "--untracked-files=no"])
+    .output()
+  else {
+    return true;
+  };
+  if !out.status.success() {
+    return true;
+  }
+  !out.stdout.is_empty()
+}
+
 pub fn emit_crate_build_provenance(is_bench_h1: bool) {
   assert_eq!(
-    sha256_hex(b""),
+    sha256::sha256_hex(b""),
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   );
   assert_eq!(
-    sha256_hex(b"abc"),
+    sha256::sha256_hex(b"abc"),
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
   );
 
   println!("cargo:rerun-if-changed=build.rs");
   println!("cargo:rerun-if-changed=../bench-common/src/build_support.rs");
+  println!("cargo:rerun-if-changed=../bench-common/src/sha256.rs");
   println!("cargo:rerun-if-changed=Cargo.toml");
   println!("cargo:rerun-if-changed=Cargo.lock");
 
@@ -247,6 +289,7 @@ pub fn emit_crate_build_provenance(is_bench_h1: bool) {
     "OPT_LEVEL",
     "DEBUG",
     "TARGET",
+    "CARGO_HOME",
     "CARGO_CFG_TARGET_FEATURE",
     "CARGO_ENCODED_RUSTFLAGS",
     "RUSTFLAGS",
@@ -265,25 +308,24 @@ pub fn emit_crate_build_provenance(is_bench_h1: bool) {
   let is_release = profile == "release";
 
   if is_release {
-    if let Ok(v) = env::var("CARGO_PROFILE_RELEASE_OPT_LEVEL")
-      && v.trim() != "3"
-    {
-      panic!("release benchmark requires CARGO_PROFILE_RELEASE_OPT_LEVEL=3, got `{v}`");
-    }
-    if let Ok(v) = env::var("CARGO_PROFILE_RELEASE_LTO")
-      && v.trim() != "fat"
-    {
-      panic!("release benchmark requires CARGO_PROFILE_RELEASE_LTO=fat, got `{v}`");
-    }
-    if let Ok(v) = env::var("CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
-      && v.trim() != "1"
-    {
-      panic!("release benchmark requires CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1, got `{v}`");
-    }
-    if let Ok(v) = env::var("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS")
-      && v.trim() != "false"
-    {
-      panic!("release benchmark requires CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false, got `{v}`");
+    for (k, v) in env::vars() {
+      if !k.starts_with("CARGO_PROFILE_RELEASE_") {
+        continue;
+      }
+      println!("cargo:rerun-if-env-changed={k}");
+      let val = v.trim();
+      let allowed = matches!(
+        (k.as_str(), val),
+        ("CARGO_PROFILE_RELEASE_OPT_LEVEL", "3")
+          | ("CARGO_PROFILE_RELEASE_LTO", "fat")
+          | ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")
+          | ("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS", "false")
+          | ("CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS", "false")
+          | ("CARGO_PROFILE_RELEASE_INCREMENTAL", "false")
+      );
+      if !allowed {
+        panic!("release benchmark forbids profile override `{k}={v}`");
+      }
     }
   }
 
@@ -315,7 +357,9 @@ pub fn emit_crate_build_provenance(is_bench_h1: bool) {
     }
   }
 
+  let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
   check_encoded_rustflags(is_bench_h1, is_release);
+  check_cargo_config_overrides(&manifest_dir, is_release);
 
   let target_features = env::var("CARGO_CFG_TARGET_FEATURE")
     .unwrap_or_default()
@@ -338,13 +382,14 @@ pub fn emit_crate_build_provenance(is_bench_h1: bool) {
     .collect::<Vec<_>>()
     .join(",");
 
-  let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
   let lockfile_sha256 = fs::read(manifest_dir.join("Cargo.lock"))
-    .map(|bytes| sha256_hex(&bytes))
+    .map(|bytes| sha256::sha256_hex(&bytes))
     .unwrap_or_default();
   let manifest_sha256 = fs::read(manifest_dir.join("Cargo.toml"))
-    .map(|bytes| sha256_hex(&bytes))
+    .map(|bytes| sha256::sha256_hex(&bytes))
     .unwrap_or_default();
+  let source_sha256 = compute_local_source_sha256(&manifest_dir);
+  let git_dirty = detect_git_dirty(&manifest_dir);
 
   println!("cargo:rustc-env=BENCH_BUILD_PROFILE={profile}");
   println!("cargo:rustc-env=BENCH_BUILD_OPT_LEVEL={opt_level}");
@@ -352,5 +397,7 @@ pub fn emit_crate_build_provenance(is_bench_h1: bool) {
   println!("cargo:rustc-env=BENCH_BUILD_TARGET_FEATURES={target_features}");
   println!("cargo:rustc-env=BENCH_BUILD_LOCKFILE_SHA256={lockfile_sha256}");
   println!("cargo:rustc-env=BENCH_BUILD_MANIFEST_SHA256={manifest_sha256}");
+  println!("cargo:rustc-env=BENCH_BUILD_SOURCE_SHA256={source_sha256}");
+  println!("cargo:rustc-env=BENCH_BUILD_GIT_DIRTY={git_dirty}");
   println!("cargo:rustc-env=BENCH_BUILD_CRATE_FEATURES={crate_features}");
 }

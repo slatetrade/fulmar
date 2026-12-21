@@ -17,7 +17,7 @@ use h1_proto::{
 };
 
 pub fn build_provenance() -> BuildProvenance {
-  bench_common::crate_build_provenance!("none")
+  bench_common::crate_build_provenance!("none", "none")
 }
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {

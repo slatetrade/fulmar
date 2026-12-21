@@ -40,7 +40,10 @@ pub fn effective_memspan_tier() -> &'static str {
 }
 
 pub fn build_provenance() -> BuildProvenance {
-  bench_common::crate_build_provenance!(effective_memspan_tier())
+  bench_common::crate_build_provenance!(
+    effective_memspan_tier(),
+    bench_common::probe_httparse_backend!(httparse::Error)
+  )
 }
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {

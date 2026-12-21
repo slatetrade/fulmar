@@ -2,6 +2,7 @@
 //! `fulmar` cross-machine HTTP ecosystem benchmarks.
 
 pub mod fixtures;
+pub mod sha256;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,8 +12,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// Raw per-binary JSON schema version (v5: embedded build profile, lockfile/manifest SHA-256, and effective memspan tier).
-const SCHEMA_VERSION: u32 = 5;
+/// Raw per-binary JSON schema version (v6: embedded build profile, lockfile/manifest/source/exe SHA-256, git_dirty, httparse_backend, and effective memspan tier).
+const SCHEMA_VERSION: u32 = 6;
 /// Target wall-clock duration per calibrated timing batch (>= 50 ms).
 const TARGET_BATCH: Duration = Duration::from_millis(55);
 /// Minimum acceptable duration for a calibrated timing round.
@@ -187,8 +188,9 @@ pub struct BenchCase {
   pub run: Box<dyn FnMut() -> u64>,
 }
 
-/// Compile-time build profile, target, manifest/lockfile digest, and runtime
-/// `memspan` tier provenance embedded directly into each benchmark binary.
+/// Compile-time build profile, target, manifest/lockfile/source/exe digests,
+/// dependency backend probes, and runtime `memspan` tier provenance embedded
+/// directly into each benchmark binary.
 #[derive(Clone, Debug)]
 pub struct BuildProvenance {
   pub profile: &'static str,
@@ -198,15 +200,62 @@ pub struct BuildProvenance {
   pub target_features: &'static str,
   pub lockfile_sha256: &'static str,
   pub manifest_sha256: &'static str,
+  pub source_sha256: &'static str,
+  pub git_dirty: bool,
   pub crate_features: &'static str,
   pub memspan_tier: &'static str,
+  pub httparse_backend: &'static str,
+  pub exe_sha256: String,
+}
+
+/// Computes the SHA-256 digest of the currently executing binary image before
+/// allocation instrumentation is armed.
+pub fn current_exe_sha256() -> String {
+  let Ok(path) = std::env::current_exe() else {
+    return String::new();
+  };
+  std::fs::read(&path)
+    .map(|bytes| sha256::sha256_hex(&bytes))
+    .unwrap_or_default()
+}
+
+/// Detects at compile time whether `httparse` was compiled with its `std`
+/// feature enabled (`httparse::Error: std::error::Error` is `std`-gated)
+/// via zero-unsafe autoref specialization.
+#[macro_export]
+macro_rules! probe_httparse_backend {
+  ($err_ty:ty) => {{
+    struct Probe<T>(::core::marker::PhantomData<T>);
+    #[allow(
+      dead_code,
+      reason = "autoref specialization selects only one trait branch per feature configuration"
+    )]
+    trait HasStdError {
+      fn has_std(&self) -> bool {
+        true
+      }
+    }
+    impl<T: ::std::error::Error> HasStdError for &Probe<T> {}
+    #[allow(
+      dead_code,
+      reason = "autoref specialization selects only one trait branch per feature configuration"
+    )]
+    trait NoStdError {
+      fn has_std(&self) -> bool {
+        false
+      }
+    }
+    impl<T> NoStdError for Probe<T> {}
+    let probe = Probe::<$err_ty>(::core::marker::PhantomData);
+    if (&&probe).has_std() { "std" } else { "no_std" }
+  }};
 }
 
 /// Captures compile-time build provenance from the invoking binary crate's own
 /// `build.rs` environment variables and `cfg!(debug_assertions)`.
 #[macro_export]
 macro_rules! crate_build_provenance {
-  ($memspan_tier:expr) => {
+  ($memspan_tier:expr, $httparse_backend:expr) => {
     $crate::BuildProvenance {
       profile: env!("BENCH_BUILD_PROFILE"),
       opt_level: env!("BENCH_BUILD_OPT_LEVEL"),
@@ -215,8 +264,12 @@ macro_rules! crate_build_provenance {
       target_features: env!("BENCH_BUILD_TARGET_FEATURES"),
       lockfile_sha256: env!("BENCH_BUILD_LOCKFILE_SHA256"),
       manifest_sha256: env!("BENCH_BUILD_MANIFEST_SHA256"),
+      source_sha256: env!("BENCH_BUILD_SOURCE_SHA256"),
+      git_dirty: env!("BENCH_BUILD_GIT_DIRTY") == "true",
       crate_features: env!("BENCH_BUILD_CRATE_FEATURES"),
       memspan_tier: $memspan_tier,
+      httparse_backend: $httparse_backend,
+      exe_sha256: $crate::current_exe_sha256(),
     }
   };
 }
@@ -538,6 +591,18 @@ fn verify_memspan_tier(
       build.memspan_tier, host.best_isa, host.isa_features
     ));
   }
+  if binary == "bench-h1" && build.httparse_backend != "std" {
+    return Err(format!(
+      "[{binary}] expected httparse `std` backend, got `{}`",
+      build.httparse_backend
+    ));
+  }
+  if binary == "bench-httparse-scalar" && build.httparse_backend != "no_std" {
+    return Err(format!(
+      "[{binary}] expected httparse `no_std` scalar backend, got `{}` (recompiled with --features httparse/std?)",
+      build.httparse_backend
+    ));
+  }
   Ok(())
 }
 
@@ -612,13 +677,29 @@ fn write_host_and_versions(
   );
   let _ = writeln!(
     out,
+    "    \"source_sha256\": {},",
+    json_escape(build.source_sha256)
+  );
+  let _ = writeln!(out, "    \"git_dirty\": {},", build.git_dirty);
+  let _ = writeln!(
+    out,
     "    \"crate_features\": {},",
     json_escape(build.crate_features)
   );
   let _ = writeln!(
     out,
-    "    \"memspan_tier\": {}",
+    "    \"memspan_tier\": {},",
     json_escape(build.memspan_tier)
+  );
+  let _ = writeln!(
+    out,
+    "    \"httparse_backend\": {},",
+    json_escape(build.httparse_backend)
+  );
+  let _ = writeln!(
+    out,
+    "    \"exe_sha256\": {}",
+    json_escape(&build.exe_sha256)
   );
   let _ = writeln!(out, "  }},");
   let _ = writeln!(out, "  \"crate_versions\": {{");
