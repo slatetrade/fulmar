@@ -574,5 +574,196 @@ fn response_is_interim_with(
   Ok(interim)
 }
 
+/// Order-sensitive 128-bit digest of a decompressed field section used to
+/// verify RFC 9114 §7.2.5 header consistency when the same Push ID appears in
+/// multiple `PUSH_PROMISE` frames without heap-copying every promised header.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub(crate) struct FieldFingerprint {
+  lo: u64,
+  hi: u64,
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl FieldFingerprint {
+  /// Initial digest state using two distinct 64-bit FNV-1a / golden-ratio seeds.
+  pub(crate) const fn new() -> Self {
+    Self {
+      lo: 0xcbf2_9ce4_8422_2325,
+      hi: 0x9e37_79b9_7f4a_7c15,
+    }
+  }
+
+  /// Mixes one `(name, value)` header pair into the digest, length-delimiting
+  /// both strings so boundaries and field order remain unambiguous.
+  pub(crate) fn update(&mut self, name: &str, value: &str) {
+    self.mix_len(name.len());
+    for &b in name.as_bytes() {
+      self.mix_byte(b);
+    }
+    self.mix_byte(0xff);
+    self.mix_len(value.len());
+    for &b in value.as_bytes() {
+      self.mix_byte(b);
+    }
+    self.mix_byte(0xfe);
+  }
+
+  #[inline]
+  fn mix_len(&mut self, len: usize) {
+    let n = u64::try_from(len).unwrap_or(u64::MAX);
+    self.lo ^= n;
+    self.lo = self.lo.wrapping_mul(0x0000_0100_0000_01b3);
+    self.hi = self.hi.rotate_left(13) ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    self.hi = self.hi.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  }
+
+  #[inline]
+  fn mix_byte(&mut self, b: u8) {
+    let v = u64::from(b);
+    self.lo ^= v;
+    self.lo = self.lo.wrapping_mul(0x0000_0100_0000_01b3);
+    self.hi = self.hi.rotate_left(7) ^ v;
+    self.hi = self.hi.wrapping_mul(0x94d0_49bb_1331_11eb);
+  }
+}
+
+/// Validates an RFC 9114 §4.6 / §7.2.5 promised request field section in one
+/// pass, returning its order-sensitive [`FieldFingerprint`] for duplicate
+/// `PUSH_PROMISE` consistency verification.
+///
+/// Enforces:
+/// - full RFC 9114 §4.2 / §4.3 request validity;
+/// - safe and cacheable method (`GET` or `HEAD`, RFC 9114 §4.6);
+/// - `:scheme`, `:path`, and `:authority` all present (no `:protocol`);
+/// - no non-zero `content-length` header (pushed requests carry no body).
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) fn validate_push_promise_connection(
+  headers: &mut HeaderSet<'_>,
+) -> Result<FieldFingerprint, H3Error> {
+  let mut scan = Scan::new();
+  let mut fp = FieldFingerprint::new();
+  let mut safe_cacheable = false;
+  let mut has_body_cl = false;
+  let mut stream_err: Option<H3Error> = None;
+
+  loop {
+    match headers.next() {
+      Ok(None) => break,
+      Ok(Some(pair)) => {
+        if stream_err.is_some() {
+          continue;
+        }
+        let name = pair.name();
+        let value = pair.value();
+        fp.update(name, value);
+        if let Some(pseudo) = name.strip_prefix(':') {
+          if scan.saw_regular {
+            stream_err = Some(H3Error::MessageError);
+            continue;
+          }
+          scan.any_pseudo = true;
+          if pseudo == "method" {
+            safe_cacheable = matches!(value, "GET" | "HEAD");
+          }
+          record_pseudo(&mut scan, pseudo, value);
+        } else {
+          if let Err(e) = check_field(name, value) {
+            stream_err = Some(e);
+            continue;
+          }
+          if name == "content-length" && value != "0" {
+            has_body_cl = true;
+          }
+          scan.saw_regular = true;
+        }
+      }
+      Err(qerr) => {
+        let mapped = qerr.to_connection_h3();
+        if mapped == H3Error::QpackDecompressionFailed {
+          return Err(mapped);
+        }
+        stream_err.get_or_insert(mapped);
+      }
+    }
+  }
+  if let Some(err) = stream_err {
+    return Err(err);
+  }
+  finish(&scan, MessageKind::Request)?;
+  if !safe_cacheable || !scan.authority || scan.protocol || has_body_cl {
+    return Err(H3Error::MessageError);
+  }
+  Ok(fp)
+}
+
+/// Outbound single-pass validator + fingerprint accumulator for server
+/// `PUSH_PROMISE` frames (RFC 9114 §4.6 / §7.2.5), matching
+/// [`validate_push_promise_connection`] identically.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) struct OutboundPushScan {
+  scan: Scan,
+  fp: FieldFingerprint,
+  safe_cacheable: bool,
+  has_body_cl: bool,
+  field_err: bool,
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl Default for OutboundPushScan {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl OutboundPushScan {
+  /// A fresh outbound `PUSH_PROMISE` scan.
+  pub(crate) const fn new() -> Self {
+    Self {
+      scan: Scan::new(),
+      fp: FieldFingerprint::new(),
+      safe_cacheable: false,
+      has_body_cl: false,
+      field_err: false,
+    }
+  }
+
+  /// Observes one outbound `(name, value)` pair during QPACK encoding.
+  pub(crate) fn observe(&mut self, name: &str, value: &str) {
+    self.fp.update(name, value);
+    if let Some(pseudo) = name.strip_prefix(':') {
+      if self.scan.saw_regular {
+        self.field_err = true;
+      }
+      self.scan.any_pseudo = true;
+      if pseudo == "method" {
+        self.safe_cacheable = matches!(value, "GET" | "HEAD");
+      }
+      record_pseudo(&mut self.scan, pseudo, value);
+    } else {
+      if check_field(name, value).is_err() {
+        self.field_err = true;
+      }
+      if name == "content-length" && value != "0" {
+        self.has_body_cl = true;
+      }
+      self.scan.saw_regular = true;
+    }
+  }
+
+  /// Finalizes validation and returns the order-sensitive field fingerprint.
+  pub(crate) fn finish(&self) -> Result<FieldFingerprint, H3Error> {
+    if self.field_err {
+      return Err(H3Error::MessageError);
+    }
+    finish(&self.scan, MessageKind::Request)?;
+    if !self.safe_cacheable || !self.scan.authority || self.scan.protocol || self.has_body_cl {
+      return Err(H3Error::MessageError);
+    }
+    Ok(self.fp)
+  }
+}
+
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 mod tests;

@@ -416,6 +416,18 @@ pub enum Event {
   /// if the driver does not drain `poll_event` between bursts.
   #[unwrap(ignore)]
   PriorityUpdate(PriorityUpdate),
+  /// The client advertised a new maximum Push ID in an RFC 9114 §7.2.7
+  /// `MAX_PUSH_ID` frame (`0x0d`, server `General` mode).
+  #[unwrap(ignore)]
+  MaxPushId(u64),
+  /// The peer cancelled a server push via an RFC 9114 §7.2.3 `CANCEL_PUSH`
+  /// frame (`0x03`, `General` mode).
+  #[unwrap(ignore)]
+  CancelPush(u64),
+  /// The server opened an inbound unidirectional push stream (`0x01`, client
+  /// `General` mode). Read its associated Push ID with `Connection::push_id_of`.
+  #[unwrap(ignore)]
+  PushStream(StreamId),
   /// A terminal connection-level HTTP/3 error; the driver closes the connection.
   ConnError(crate::error::H3Error),
 }

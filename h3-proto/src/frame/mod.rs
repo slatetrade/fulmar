@@ -12,8 +12,17 @@ use crate::{
   varint::{self, VarintError},
 };
 
+/// Wire frame type code for RFC 9114 `CANCEL_PUSH` (`0x03`).
+pub const CANCEL_PUSH_FRAME_TYPE: u64 = 0x03;
+
+/// Wire frame type code for RFC 9114 `PUSH_PROMISE` (`0x05`).
+pub const PUSH_PROMISE_FRAME_TYPE: u64 = 0x05;
+
 /// Wire frame type code for RFC 9412 `ORIGIN` (`0x0c`).
 pub const ORIGIN_FRAME_TYPE: u64 = 0x0c;
+
+/// Wire frame type code for RFC 9114 `MAX_PUSH_ID` (`0x0d`).
+pub const MAX_PUSH_ID_FRAME_TYPE: u64 = 0x0d;
 
 /// Wire frame type code for RFC 9218 request-stream `PRIORITY_UPDATE` (`0xf0700`).
 pub const PRIORITY_UPDATE_REQUEST_FRAME_TYPE: u64 = 0xf0700;
@@ -223,6 +232,34 @@ pub fn decode_header(input: &[u8]) -> Result<(usize, FrameHeader), FrameError> {
 /// The widest a GOAWAY payload can be: one QUIC varint, at most 8 bytes.
 pub(crate) const GOAWAY_PAYLOAD_CAP: usize = 8;
 
+/// Decodes a single-varint control frame payload (used by `GOAWAY`,
+/// `CANCEL_PUSH`, and `MAX_PUSH_ID`). Empty, truncated, or trailing bytes
+/// return [`H3Error::FrameError`] (RFC 9114 §7.1).
+#[inline]
+pub(crate) fn decode_single_varint_payload(payload: &[u8]) -> Result<u64, H3Error> {
+  match varint::decode(payload) {
+    Ok((width, id)) if width == payload.len() => Ok(id),
+    _ => Err(H3Error::FrameError),
+  }
+}
+
+/// Encodes a single-varint control frame (`[type][len][varint]`) into `out`.
+#[inline]
+fn encode_single_varint_frame(ty_code: u64, id: u64, out: &mut [u8]) -> Result<usize, FrameError> {
+  let width = varint::len_of(id);
+  let length = u64::try_from(width).map_err(|_| VarintError::TooLarge)?;
+  let at = encode_header_raw(ty_code, length, out)?;
+  let out_len = out.len();
+  let rest = out.get_mut(at..).ok_or_else(|| {
+    VarintError::Buffer(crate::error::BufferTooSmallDetail::new(
+      at.saturating_add(width),
+      out_len,
+    ))
+  })?;
+  let n = varint::encode(id, rest)?;
+  Ok(at.saturating_add(n))
+}
+
 /// Decodes a GOAWAY frame's payload (RFC 9114 §7.2.6) into the stream ID or push ID
 /// it carries.
 ///
@@ -232,10 +269,7 @@ pub(crate) const GOAWAY_PAYLOAD_CAP: usize = 8;
 /// sender's role is the receiver's check, not this one's.
 #[inline]
 pub(crate) fn decode_goaway(payload: &[u8]) -> Result<u64, H3Error> {
-  match varint::decode(payload) {
-    Ok((width, id)) if width == payload.len() => Ok(id),
-    _ => Err(H3Error::FrameError),
-  }
+  decode_single_varint_payload(payload)
 }
 
 /// Encodes a GOAWAY frame (RFC 9114 §7.2.6) carrying `id` into `out` — the header,
@@ -244,21 +278,52 @@ pub(crate) fn decode_goaway(payload: &[u8]) -> Result<u64, H3Error> {
 /// [`VarintError::TooLarge`]; an `out` too short is [`VarintError::Buffer`].
 #[inline]
 pub(crate) fn encode_goaway(id: u64, out: &mut [u8]) -> Result<usize, FrameError> {
-  let width = varint::len_of(id);
-  let length = u64::try_from(width).map_err(|_| VarintError::TooLarge)?;
-  let at = encode_header(FrameType::GoAway, length, out)?;
-  let out_len = out.len();
-  // `encode_header` wrote `at` bytes into `out`, so this slice is always `Some`; the
-  // fallback reports the whole frame's size rather than panicking.
-  let rest = out.get_mut(at..).ok_or_else(|| {
-    VarintError::Buffer(crate::error::BufferTooSmallDetail::new(
-      at.saturating_add(width),
-      out_len,
-    ))
-  })?;
-  let n = varint::encode(id, rest)?;
-  // `at` and `n` are each at most 16 and 8; their sum cannot overflow usize.
-  Ok(at.saturating_add(n))
+  encode_single_varint_frame(FrameType::GoAway.code(), id, out)
+}
+
+/// Decodes a `CANCEL_PUSH` frame's payload (RFC 9114 §7.2.3) into its Push ID.
+///
+/// Empty, truncated, or trailing-byte payloads return [`H3Error::FrameError`].
+/// Panic-free leaf primitive link-checked in `tests/no_panic.rs`.
+#[inline]
+pub fn decode_cancel_push(payload: &[u8]) -> Result<u64, H3Error> {
+  decode_single_varint_payload(payload)
+}
+
+/// Encodes a `CANCEL_PUSH` frame (`0x03`, RFC 9114 §7.2.3) carrying `push_id`
+/// into `out`, returning bytes written.
+#[inline]
+pub fn encode_cancel_push(push_id: u64, out: &mut [u8]) -> Result<usize, FrameError> {
+  encode_single_varint_frame(CANCEL_PUSH_FRAME_TYPE, push_id, out)
+}
+
+/// Decodes a `MAX_PUSH_ID` frame's payload (RFC 9114 §7.2.7) into its maximum
+/// Push ID.
+///
+/// Empty, truncated, or trailing-byte payloads return [`H3Error::FrameError`].
+/// Panic-free leaf primitive link-checked in `tests/no_panic.rs`.
+#[inline]
+pub fn decode_max_push_id(payload: &[u8]) -> Result<u64, H3Error> {
+  decode_single_varint_payload(payload)
+}
+
+/// Encodes a `MAX_PUSH_ID` frame (`0x0d`, RFC 9114 §7.2.7) carrying
+/// `max_push_id` into `out`, returning bytes written.
+#[inline]
+pub fn encode_max_push_id(max_push_id: u64, out: &mut [u8]) -> Result<usize, FrameError> {
+  encode_single_varint_frame(MAX_PUSH_ID_FRAME_TYPE, max_push_id, out)
+}
+
+/// Splits an RFC 9114 §7.2.5 `PUSH_PROMISE` frame payload into its leading
+/// Push ID varint and the trailing QPACK-encoded request field section.
+///
+/// Empty payloads or truncated Push ID varints return [`H3Error::FrameError`].
+/// Panic-free leaf primitive link-checked in `tests/no_panic.rs`.
+#[inline]
+pub fn split_push_promise(payload: &[u8]) -> Result<(u64, &[u8]), H3Error> {
+  let (width, push_id) = varint::decode(payload).map_err(|_| H3Error::FrameError)?;
+  let section = payload.get(width..).unwrap_or(&[]);
+  Ok((push_id, section))
 }
 
 /// Splits an RFC 9218 `PRIORITY_UPDATE` payload into its leading Prioritized

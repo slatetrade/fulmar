@@ -413,6 +413,34 @@ impl PendingResets {
     })
   }
 
+  /// Records a deferred REQUIRED `STOP_SENDING`-only abort for a peer-initiated
+  /// unidirectional push stream `id` (RFC 9000 §3.5: a receiver has no send half
+  /// on a peer uni stream). Marked unreconciled so the next `&mut self` entry
+  /// frees the stream slot cleanly.
+  pub(crate) fn record_stop(&mut self, id: StreamId, code: u64) -> bool {
+    self.insert(PendingReset {
+      id,
+      code,
+      reset: false,
+      stop: true,
+      best_effort: false,
+      reconciled: false,
+    })
+  }
+
+  /// Records a REQUIRED `STOP_SENDING`-only abort whose stream-slot cleanup has
+  /// already run synchronously (e.g. client push cancellation).
+  pub(crate) fn record_stop_reconciled(&mut self, id: StreamId, code: u64) -> bool {
+    self.insert(PendingReset {
+      id,
+      code,
+      reset: false,
+      stop: true,
+      best_effort: false,
+      reconciled: true,
+    })
+  }
+
   /// Records a server's best-effort rejection of request stream `id` after its GOAWAY:
   /// `RESET_STREAM` then `STOP_SENDING`, both with `code`, so both directions of the
   /// unprocessed request are aborted (RFC 9114 §4.1.1). DEDUPED by id like

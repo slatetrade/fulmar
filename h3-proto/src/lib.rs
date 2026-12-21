@@ -66,6 +66,12 @@ pub mod settings;
 pub mod origin;
 pub use origin::{OriginError, OriginIter, PeerOrigins};
 
+/// RFC 9114 §4.6 / §6.2.2 / §7.2.3 / §7.2.5 / §7.2.7 Server Push state tracking.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) mod push;
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub use push::MAX_TRACKED_PUSHES;
+
 /// RFC 9297 HTTP Datagrams over HTTP/3 and Quarter Stream ID framing.
 pub mod datagram;
 pub use datagram::{DatagramError, HttpDatagram};
@@ -209,6 +215,27 @@ pub mod __no_panic_internals {
     input: &[u8],
   ) -> Result<crate::connect_ip::IpPayload<'_>, crate::connect_ip::ConnectIpError> {
     crate::connect_ip::decode_ip_payload(input)
+  }
+
+  /// Forwards to [`crate::frame::decode_cancel_push`], the RFC 9114 §7.2.3
+  /// `CANCEL_PUSH` payload decoder.
+  #[inline]
+  pub fn cancel_push_decode(payload: &[u8]) -> Result<u64, crate::error::H3Error> {
+    crate::frame::decode_cancel_push(payload)
+  }
+
+  /// Forwards to [`crate::frame::decode_max_push_id`], the RFC 9114 §7.2.7
+  /// `MAX_PUSH_ID` payload decoder.
+  #[inline]
+  pub fn max_push_id_decode(payload: &[u8]) -> Result<u64, crate::error::H3Error> {
+    crate::frame::decode_max_push_id(payload)
+  }
+
+  /// Forwards to [`crate::frame::split_push_promise`], the RFC 9114 §7.2.5
+  /// `PUSH_PROMISE` Push ID splitter.
+  #[inline]
+  pub fn push_promise_split(payload: &[u8]) -> Result<(u64, &[u8]), crate::error::H3Error> {
+    crate::frame::split_push_promise(payload)
   }
 
   /// Forwards to [`crate::qpack::decode_field_section_into`].

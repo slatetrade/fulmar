@@ -133,9 +133,9 @@ macro_rules! no_panic_shim {
 use core::hint::black_box;
 
 use h3_proto::__no_panic_internals::{
-  capsule_decode_header, datagram_decode, frame_decode_header, goaway_decode, ip_payload_decode,
-  origin_decode_entry, priority_update_split, qpack_decode_field_section_into, udp_payload_decode,
-  varint_decode,
+  cancel_push_decode, capsule_decode_header, datagram_decode, frame_decode_header, goaway_decode,
+  ip_payload_decode, max_push_id_decode, origin_decode_entry, priority_update_split,
+  push_promise_split, qpack_decode_field_section_into, udp_payload_decode, varint_decode,
 };
 
 // ── varint decode ─────────────────────────────────────────────────────────────
@@ -338,6 +338,69 @@ fn origin_and_priority_update_smoke_runs_clean() {
     decode_priority_update(black_box(false), black_box(b"\x04u=1,".as_slice()))
       .expect("ignored")
       .is_none()
+  );
+}
+
+// ── RFC 9114 Server Push leaf codecs ─────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `frame::decode_cancel_push` — RFC 9114 §7.2.3 single-varint payload.
+  fn shim_cancel_push_decode(payload: &[u8]) -> bool {
+    cancel_push_decode(payload).is_ok()
+  }
+}
+
+#[test]
+fn cancel_push_decode_is_panic_free() {
+  assert!(shim_cancel_push_decode(black_box([0x00].as_slice())));
+  assert!(shim_cancel_push_decode(black_box([0x40, 0x40].as_slice())));
+  assert!(!shim_cancel_push_decode(black_box([].as_slice())));
+  assert!(!shim_cancel_push_decode(black_box([0x40].as_slice())));
+  assert!(!shim_cancel_push_decode(black_box([0x00, 0x01].as_slice())));
+}
+
+no_panic_shim! {
+  /// Shim over `frame::decode_max_push_id` — RFC 9114 §7.2.7 single-varint payload.
+  fn shim_max_push_id_decode(payload: &[u8]) -> bool {
+    max_push_id_decode(payload).is_ok()
+  }
+}
+
+#[test]
+fn max_push_id_decode_is_panic_free() {
+  assert!(shim_max_push_id_decode(black_box([0x05].as_slice())));
+  assert!(shim_max_push_id_decode(black_box(
+    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff].as_slice()
+  )));
+  assert!(!shim_max_push_id_decode(black_box([].as_slice())));
+  assert!(!shim_max_push_id_decode(black_box([0x80, 0x00].as_slice())));
+  assert!(!shim_max_push_id_decode(black_box([0x05, 0x00].as_slice())));
+}
+
+no_panic_shim! {
+  /// Shim over `frame::split_push_promise` — splits RFC 9114 §7.2.5 Push ID and field section.
+  fn shim_push_promise_split(payload: &[u8]) -> usize {
+    match push_promise_split(payload) {
+      Ok((id, rest)) => usize::try_from(id).unwrap_or(0).wrapping_add(rest.len()),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn push_promise_split_is_panic_free() {
+  assert_eq!(
+    shim_push_promise_split(black_box([0x02, 0x00, 0x00, 0xd1].as_slice())),
+    5
+  );
+  assert_eq!(
+    shim_push_promise_split(black_box([0x40, 0x40].as_slice())),
+    64
+  );
+  assert_eq!(shim_push_promise_split(black_box([].as_slice())), 0);
+  assert_eq!(
+    shim_push_promise_split(black_box([0x80, 0x00].as_slice())),
+    0
   );
 }
 

@@ -155,6 +155,9 @@ enum Cur {
     acc: usize,
     trailers: bool,
   },
+  /// Accumulating a `PUSH_PROMISE` payload (`[push_id varint][field section]`)
+  /// into `hdr_acc[0..acc]` on an enabled client `General` request stream.
+  PushPromise { remaining: u64, acc: usize },
   /// Streaming a DATA payload.
   Data { remaining: u64 },
   /// Discarding an unknown (GREASE / extension) frame's payload.
@@ -264,6 +267,13 @@ pub(crate) enum Advanced {
   /// (already validated by [`Items::advance`]), tagged by placement; decode it with
   /// [`Items::decode_buffered_headers`].
   Headers { acc_end: usize, kind: HeadersKind },
+  /// A completed `PUSH_PROMISE` frame (`0x05`) now lives in
+  /// `hdr_acc[section_start..acc_end]` (with its QPACK encoding already validated).
+  PushPromise {
+    push_id: u64,
+    section_start: usize,
+    acc_end: usize,
+  },
   /// A DATA-frame payload chunk occupies `input[start..end]` (an empty `start == end`
   /// for a zero-length DATA frame). Re-slice it with [`Items::input`].
   Data { start: usize, end: usize },
@@ -500,6 +510,7 @@ where
         kind,
         headers: self.decode_buffered_headers(acc_end)?,
       })),
+      Some(Advanced::PushPromise { .. }) => Err(H3Error::IdError),
       Some(Advanced::Data { start, end }) => {
         let chunk = self.input.get(start..end).ok_or(H3Error::FrameError)?;
         Ok(Some(StreamItem::Data(chunk)))
@@ -526,6 +537,16 @@ where
     &mut self,
     acc_end: usize,
   ) -> Result<HeaderSet<'_>, H3Error> {
+    self.decode_buffered_slice(0, acc_end)
+  }
+
+  /// Yields a [`HeaderSet`] over `hdr_acc[start..end]` (used by both HEADERS
+  /// with `start == 0` and `PUSH_PROMISE` with `start == push_id_varint_len`).
+  pub(crate) fn decode_buffered_slice(
+    &mut self,
+    start: usize,
+    end: usize,
+  ) -> Result<HeaderSet<'_>, H3Error> {
     let Self {
       fsm,
       scratch,
@@ -536,10 +557,10 @@ where
     let fs = fsm
       .hdr_acc
       .as_ref()
-      .get(..acc_end)
+      .get(start..end)
       .ok_or(H3Error::FrameError)?;
-    if hdr_cache.has_lines_for(acc_end) {
-      let lines = hdr_cache.lines_for(acc_end).unwrap_or(&[]);
+    if hdr_cache.has_lines_for(fs.len()) {
+      let lines = hdr_cache.lines_for(fs.len()).unwrap_or(&[]);
       Ok(qpack::field_lines_from_cache(fs, scratch, lines))
     } else {
       hdr_cache.clear();
@@ -578,15 +599,17 @@ where
   /// how the caller re-decodes.
   /// Advances the FSM to the next item (ordinary non-CONNECT request stream).
   pub(crate) fn advance(&mut self) -> Result<Option<Advanced>, AdvanceError> {
-    self.advance_with(false)
+    self.advance_with(false, false)
   }
 
   /// Advances the FSM to the next item, enforcing RFC 9114 §4.4 established
-  /// CONNECT tunnel restrictions when `connect_tunnel_open` is `true` (rejecting
-  /// known non-DATA frames such as `ORIGIN` with [`H3Error::FrameUnexpected`]).
+  /// CONNECT tunnel restrictions when `connect_tunnel_open` is `true` and
+  /// accepting RFC 9114 §7.2.5 `PUSH_PROMISE` frames when `allow_push_promise`
+  /// is `true` (client `General` request stream with server push enabled).
   pub(crate) fn advance_with(
     &mut self,
     connect_tunnel_open: bool,
+    allow_push_promise: bool,
   ) -> Result<Option<Advanced>, AdvanceError> {
     // Destructure into disjoint field borrows so the borrow checker can see that
     // the input and scratch are separate from the FSM's own state, mirroring the
@@ -713,10 +736,21 @@ where
                       remaining: hdr.length(),
                     };
                   }
-                  // PUSH_PROMISE is role-dependent on a request stream (RFC 9114 §7.2.5):
-                  // a server treats it as H3_FRAME_UNEXPECTED; a client that never enabled
-                  // server push treats it as H3_ID_ERROR. Preserve it for the connection
-                  // layer to apply the receiving role.
+                  // PUSH_PROMISE (RFC 9114 §7.2.5): permitted anywhere on a client
+                  // `General` request stream when server push is enabled (and not an
+                  // established CONNECT tunnel). Otherwise rejected role-dependently
+                  // via `AdvanceError::PushPromise` (`FrameUnexpected` on server /
+                  // push stream / CONNECT tunnel; `IdError` when push is disabled).
+                  (_, FrameKind::PushPromise) if allow_push_promise && !connect_tunnel_open => {
+                    if hdr.length() == 0 {
+                      return Err(AdvanceError::Protocol(H3Error::FrameError));
+                    }
+                    hdr_cache.clear();
+                    *cur = Cur::PushPromise {
+                      remaining: hdr.length(),
+                      acc: 0,
+                    };
+                  }
                   (_, FrameKind::PushPromise) => {
                     return Err(AdvanceError::PushPromise);
                   }
@@ -830,6 +864,55 @@ where
             trailers,
           };
           return Ok(None); // need more
+        }
+        Cur::PushPromise { remaining, acc } => {
+          hdr_cache.clear();
+          let avail = input.len().saturating_sub(*pos);
+          let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(avail);
+          let end = pos
+            .checked_add(take)
+            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
+          let src = input
+            .get(*pos..end)
+            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
+          let acc_end = acc
+            .checked_add(take)
+            .ok_or(AdvanceError::HeaderBufferFull)?;
+          let dst = hdr_acc
+            .get_mut(acc..acc_end)
+            .ok_or(AdvanceError::HeaderBufferFull)?;
+          dst.copy_from_slice(src);
+          *pos = end;
+          let taken = u64::try_from(take).unwrap_or(u64::MAX);
+          let remaining = remaining.saturating_sub(taken);
+          if remaining == 0 {
+            let full = hdr_acc
+              .get(..acc_end)
+              .ok_or(AdvanceError::HeaderBufferFull)?;
+            let (push_id, section) =
+              frame::split_push_promise(full).map_err(AdvanceError::Protocol)?;
+            let section_start = acc_end.saturating_sub(section.len());
+            match qpack::decode_and_cache(section, scratch, hdr_cache) {
+              Ok(()) => {}
+              Err(qpack::DecodeSectionError::LocalLimit) => {
+                return Err(AdvanceError::LocalQpackLimit);
+              }
+              Err(qpack::DecodeSectionError::Protocol(e)) => {
+                return Err(AdvanceError::Protocol(e.to_h3()));
+              }
+            }
+            *cur = Cur::None;
+            return Ok(Some(Advanced::PushPromise {
+              push_id,
+              section_start,
+              acc_end,
+            }));
+          }
+          *cur = Cur::PushPromise {
+            remaining,
+            acc: acc_end,
+          };
+          return Ok(None);
         }
         Cur::Data { remaining } => {
           // A zero-length DATA frame yields ONE empty occurrence, then advances.

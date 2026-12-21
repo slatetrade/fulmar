@@ -292,5 +292,46 @@ mod properties {
     ) {
       let _ = decode_priority_update(push, &bytes);
     }
+
+    #[test]
+    fn server_push_varint_frames_roundtrip(push_id in 0u64..=crate::varint::MAX) {
+      let mut buf = [0u8; 16];
+      let n1 = encode_cancel_push(push_id, &mut buf).unwrap();
+      let (h1, hdr1) = decode_header(&buf[..n1]).unwrap();
+      prop_assert_eq!(hdr1.kind(), FrameKind::CancelPush);
+      prop_assert_eq!(decode_cancel_push(&buf[h1..n1]), Ok(push_id));
+
+      let n2 = encode_max_push_id(push_id, &mut buf).unwrap();
+      let (h2, hdr2) = decode_header(&buf[..n2]).unwrap();
+      prop_assert_eq!(hdr2.kind(), FrameKind::MaxPushId);
+      prop_assert_eq!(decode_max_push_id(&buf[h2..n2]), Ok(push_id));
+    }
   }
+}
+
+#[test]
+fn cancel_push_max_push_id_and_push_promise_codecs() {
+  let mut buf = [0u8; 16];
+  for id in [0u64, 63, 64, 16383, 16384, crate::varint::MAX] {
+    let n = encode_cancel_push(id, &mut buf).unwrap();
+    let (h, hdr) = decode_header(&buf[..n]).unwrap();
+    assert_eq!(hdr.kind(), FrameKind::CancelPush);
+    assert_eq!(decode_cancel_push(&buf[h..n]), Ok(id));
+
+    let n = encode_max_push_id(id, &mut buf).unwrap();
+    let (h, hdr) = decode_header(&buf[..n]).unwrap();
+    assert_eq!(hdr.kind(), FrameKind::MaxPushId);
+    assert_eq!(decode_max_push_id(&buf[h..n]), Ok(id));
+  }
+  assert_eq!(decode_cancel_push(&[]), Err(H3Error::FrameError));
+  assert_eq!(decode_cancel_push(&[0x40]), Err(H3Error::FrameError));
+  assert_eq!(decode_cancel_push(&[0x00, 0x00]), Err(H3Error::FrameError));
+  assert_eq!(decode_max_push_id(&[]), Err(H3Error::FrameError));
+  assert_eq!(decode_max_push_id(&[0x00, 0x01]), Err(H3Error::FrameError));
+  assert_eq!(
+    split_push_promise(&[0x07, 0x00, 0x00, 0xd1]),
+    Ok((7, [0x00, 0x00, 0xd1].as_slice()))
+  );
+  assert_eq!(split_push_promise(&[]), Err(H3Error::FrameError));
+  assert_eq!(split_push_promise(&[0x80, 0x00]), Err(H3Error::FrameError));
 }

@@ -3246,3 +3246,62 @@ fn bare_tier_http_datagrams_capsule_connect_udp_and_ip() {
   dec.fin().expect("capsule fin");
   assert_eq!(count, 2);
 }
+
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+#[test]
+fn bare_tier_server_push_codecs_and_monotonic_max_push_id() {
+  use h3_proto::frame::{
+    FrameKind, decode_cancel_push, decode_header, decode_max_push_id, encode_cancel_push,
+    encode_max_push_id, split_push_promise,
+  };
+
+  let mut buf = [0u8; 16];
+  let n = encode_max_push_id(5, &mut buf).unwrap();
+  let (h, hdr) = decode_header(&buf[..n]).unwrap();
+  assert_eq!(hdr.kind(), FrameKind::MaxPushId);
+  assert_eq!(decode_max_push_id(&buf[h..n]), Ok(5));
+
+  let n = encode_cancel_push(2, &mut buf).unwrap();
+  let (h, hdr) = decode_header(&buf[..n]).unwrap();
+  assert_eq!(hdr.kind(), FrameKind::CancelPush);
+  assert_eq!(decode_cancel_push(&buf[h..n]), Ok(2));
+
+  assert_eq!(
+    split_push_promise(&[0x03, 0x00, 0x00]),
+    Ok((3, [0x00, 0x00].as_slice()))
+  );
+
+  // Bare server accepts monotonic MAX_PUSH_ID and rejects decreasing MAX_PUSH_ID with H3_ID_ERROR.
+  let mut req_buf = [0u8; HDR_CAP];
+  let mut ctrl_buf = [0u8; CTRL_CAP];
+  let mut tx_buf = [0u8; TX_BYTES_CAP];
+  let mut ev = [None; EVENT_QUEUE_CAP];
+  let mut uni = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+  let mut server = BorrowedConnection::<Server, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut ev[..],
+    &mut uni[..],
+    &mut slots[..],
+  );
+  server.start().unwrap();
+  let mut sc = [0u8; 64];
+  // Control stream (id=2): type 0x00 + empty SETTINGS + MAX_PUSH_ID(5) + CANCEL_PUSH(2).
+  let ok_wire: &[u8] = &[0x00, 0x04, 0x00, 0x0d, 0x01, 0x05, 0x03, 0x01, 0x02];
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), ok_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.peer_max_push_id(), Some(5));
+  // Decreasing MAX_PUSH_ID(4) -> H3_ID_ERROR.
+  assert_eq!(
+    server
+      .handle_stream(StreamId::new(2), &[0x0d, 0x01, 0x04], &mut sc)
+      .err(),
+    Some(H3Error::IdError)
+  );
+}
