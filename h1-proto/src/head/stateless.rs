@@ -54,7 +54,7 @@ const MAX_SLOT_HEAD_BYTES: usize = u16::MAX as usize;
 /// without truncation; [`HeaderSpan::from_bounded`] narrows offsets once the
 /// head slice is clamped to [`MAX_SLOT_HEAD_BYTES`].
 #[derive(Copy, Clone, Eq, PartialEq)]
-struct HeaderSpan {
+pub(crate) struct HeaderSpan {
   /// Start offset of the field name within the head block.
   name_start: u16,
   /// Byte length of the field name.
@@ -78,7 +78,7 @@ impl HeaderSpan {
   /// Builds a 16-bit span from offsets already bounded by
   /// [`MAX_SLOT_HEAD_BYTES`] (`u16::MAX`).
   #[inline(always)]
-  const fn from_bounded(
+  pub(crate) const fn from_bounded(
     name_start: usize,
     name_len: usize,
     value_start: usize,
@@ -110,7 +110,7 @@ impl HeaderSpan {
 
   /// Resolves both name and value slices against `head`.
   #[inline]
-  fn field(self, head: &[u8]) -> Option<HeaderField<'_>> {
+  pub(crate) fn field(self, head: &[u8]) -> Option<HeaderField<'_>> {
     Some(HeaderField {
       name: self.name_in(head)?,
       value: self.value_in(head)?,
@@ -180,8 +180,22 @@ impl<const N: usize> HeaderSlots<N> {
 
   /// The populated prefix of header spans.
   #[inline]
-  fn as_slice(&self) -> &[HeaderSpan] {
+  pub(crate) fn as_slice(&self) -> &[HeaderSpan] {
     self.spans.get(..self.len).unwrap_or_default()
+  }
+
+  /// Mutable view over the underlying span array for crate-internal parsers.
+  #[inline]
+  pub(crate) fn spans_mut(&mut self) -> &mut [HeaderSpan] {
+    &mut self.spans
+  }
+
+  /// Commits `len` populated spans (clamped to `N`) and returns them as a
+  /// shared slice.
+  #[inline]
+  pub(crate) fn commit(&mut self, len: usize) -> &[HeaderSpan] {
+    self.len = len.min(N);
+    self.as_slice()
   }
 }
 
@@ -488,7 +502,7 @@ pub struct ParsedHeaders<'a, 's> {
 
 impl<'a, 's> ParsedHeaders<'a, 's> {
   #[inline]
-  fn new(head: &'a [u8], spans: &'s [HeaderSpan]) -> Self {
+  pub(crate) fn new(head: &'a [u8], spans: &'s [HeaderSpan]) -> Self {
     Self {
       head,
       spans: spans.iter(),
@@ -539,7 +553,7 @@ impl core::fmt::Debug for ParsedHeaders<'_, '_> {
 /// Compares the stored `name_len` against the target name before slicing the
 /// input buffer so non-matching fields skip memory reads into `head`.
 #[derive(Clone)]
-struct MatchingSlotHeaders<'a, 's, 'n> {
+pub(crate) struct MatchingSlotHeaders<'a, 's, 'n> {
   head: &'a [u8],
   spans: core::slice::Iter<'s, HeaderSpan>,
   needle: &'n [u8],
@@ -570,7 +584,7 @@ impl FusedIterator for MatchingSlotHeaders<'_, '_, '_> {}
 /// Yields every value in `spans` whose field name matches `needle` ASCII
 /// case-insensitively, without re-scanning the wire block.
 #[inline]
-fn matching_span_values<'a, 's, 'n>(
+pub(crate) fn matching_span_values<'a, 's, 'n>(
   head: &'a [u8],
   spans: &'s [HeaderSpan],
   needle: &'n str,

@@ -92,7 +92,7 @@ const MAX_CHUNK_LINE_BYTES: usize = MAX_CHUNK_SIZE_DIGITS.saturating_add(MAX_CHU
 
 /// RFC 9112 §2.2, and §11.2 for why it is a MUST rather than a preference: a
 /// chunked body's own framing lines are delimited by CRLF exactly like a head's.
-const BARE_CR_OR_LF: &str = "bare CR or LF in the chunked body";
+pub(super) const BARE_CR_OR_LF: &str = "bare CR or LF in the chunked body";
 
 /// A chunk-size line past the budget. Bounded work, not a grammar rule: the
 /// line is refused whether it broke `1*HEXDIG` or merely padded it.
@@ -104,7 +104,7 @@ const CHUNK_EXT_TOO_LONG: &str = "chunk extensions are too long";
 
 /// RFC 9112 §7.1: the CRLF after `chunk-data` is what separates a chunk's last
 /// octet from the next chunk's size.
-const CHUNK_DATA_CRLF: &str = "chunk-data is not followed by CRLF";
+pub(super) const CHUNK_DATA_CRLF: &str = "chunk-data is not followed by CRLF";
 
 /// Incremental decoder for ONE chunked body (RFC 9112 §7.1).
 ///
@@ -273,43 +273,9 @@ impl Decoder {
     framing_limit: u64,
     input: &'a [u8],
   ) -> Result<(usize, Option<BodyItem<'a>>), BodyFault> {
-    let tier = Tier::current();
-    // (a) Delimit.
-    let (line, end) = match delimit_line_with(tier, input) {
-      LineEnd::Crlf { body, end } => (body, end),
-      // Nothing is proven yet — unless what has arrived is already longer than
-      // any chunk-size line this core will read, in which case no continuation
-      // can rescue it and waiting would be an unbounded buffer the peer
-      // controls.
-      LineEnd::Partial if unterminated_len(input) > MAX_CHUNK_LINE_BYTES => {
-        return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG).into());
-      }
-      LineEnd::Partial => return Ok((0, None)),
-      LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF).into()),
+    let Some((size, end)) = parse_size_line_slow(input)? else {
+      return Ok((0, None));
     };
-    // (b) Syntax, in full, before either budget is consulted.
-    if line.len() > MAX_CHUNK_LINE_BYTES {
-      return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG).into());
-    }
-
-    let (size, digits) = parse_chunk_size(line)?;
-    // Everything past the digits is `chunk-ext`: bounded, parsed, and then
-    // dropped. Skip extension cap and grammar validation on the common fast
-    // path where the chunk-size digits reach the CRLF directly.
-    if digits < line.len() {
-      let ext = line.get(digits..).unwrap_or_default();
-      if ext.len() > MAX_CHUNK_EXT_BYTES {
-        return Err(
-          malformed(
-            digits.saturating_add(MAX_CHUNK_EXT_BYTES),
-            CHUNK_EXT_TOO_LONG,
-          )
-          .into(),
-        );
-      }
-      validate_chunk_ext(tier, ext, digits)?;
-    }
-
     self.commit_size_line(size, end, headroom, framing_limit)
   }
 
@@ -538,7 +504,7 @@ const HEX_LUT: [u8; 256] = build_hex_lut!(
 /// other input returns `None` so the full RFC 9112 §7.1 path produces exact
 /// diagnostics, offsets, and extension/partial handling.
 #[inline(always)]
-fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, usize)> {
+pub(super) fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, usize)> {
   let first = hex_value(*input.first()?)?;
   let mut size = first;
   let mut i = 1usize;
@@ -558,6 +524,54 @@ fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, usize)> {
   } else {
     None
   }
+}
+
+/// Outlined full RFC 9112 §7.1 chunk-size line parser for partial lines,
+/// chunk extensions, >16-digit zero-padded lines, length caps, and
+/// malformed/bare-CR/LF diagnostics.
+///
+/// Shared by both the stateful chunked [`Decoder`] and the stateless chunked
+/// entry points so both enforce identical line-length caps, extension caps,
+/// `chunk-ext` grammar, `u64` overflow checks, bare CR/LF rejection, and
+/// split-CRLF partial handling.
+#[cold]
+#[inline(never)]
+pub(super) fn parse_size_line_slow(input: &[u8]) -> Result<Option<(u64, usize)>, H1Error> {
+  let tier = Tier::current();
+  // (a) Delimit.
+  let (line, end) = match delimit_line_with(tier, input) {
+    LineEnd::Crlf { body, end } => (body, end),
+    // Nothing is proven yet — unless what has arrived is already longer than
+    // any chunk-size line this core will read, in which case no continuation
+    // can rescue it and waiting would be an unbounded buffer the peer
+    // controls.
+    LineEnd::Partial if unterminated_len(input) > MAX_CHUNK_LINE_BYTES => {
+      return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG));
+    }
+    LineEnd::Partial => return Ok(None),
+    LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
+  };
+  // (b) Syntax, in full, before any budget is consulted.
+  if line.len() > MAX_CHUNK_LINE_BYTES {
+    return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG));
+  }
+
+  let (size, digits) = parse_chunk_size(line)?;
+  // Everything past the digits is `chunk-ext`: bounded, parsed, and then
+  // dropped. Skip extension cap and grammar validation on the common fast
+  // path where the chunk-size digits reach the CRLF directly.
+  if digits < line.len() {
+    let ext = line.get(digits..).unwrap_or_default();
+    if ext.len() > MAX_CHUNK_EXT_BYTES {
+      return Err(malformed(
+        digits.saturating_add(MAX_CHUNK_EXT_BYTES),
+        CHUNK_EXT_TOO_LONG,
+      ));
+    }
+    validate_chunk_ext(tier, ext, digits)?;
+  }
+
+  Ok(Some((size, end)))
 }
 
 /// Reads `chunk-size = 1*HEXDIG` (RFC 9112 §7.1) off the front of a chunk-size
