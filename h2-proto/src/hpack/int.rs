@@ -49,54 +49,40 @@ pub fn encode(
   if (flags & prefix_mask) != 0 {
     return Err(HpackError::BadInteger);
   }
-  if out.len() < needed {
-    return Err(HpackError::Buffer(BufferTooSmallDetail::new(
-      needed,
-      out.len(),
-    )));
+  let have = out.len();
+  if have < needed {
+    return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
   }
 
   if value < max {
     let first = u8::try_from(value).map_err(|_| HpackError::BadInteger)?;
-    let slot = out
-      .first_mut()
-      .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-        needed,
-        out.len(),
-      )))?;
+    let Some(slot) = out.first_mut() else {
+      return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+    };
     *slot = flags | first;
     return Ok(1);
   }
 
-  let first_slot = out
-    .first_mut()
-    .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-      needed,
-      out.len(),
-    )))?;
+  let Some(first_slot) = out.first_mut() else {
+    return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+  };
   *first_slot = flags | prefix_mask;
 
   let mut at = 1usize;
   let mut rem = value.wrapping_sub(max);
   while rem >= 128 {
     let byte = u8::try_from((rem & 0x7f) | 0x80).map_err(|_| HpackError::BadInteger)?;
-    let slot = out
-      .get_mut(at)
-      .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-        needed,
-        out.len(),
-      )))?;
+    let Some(slot) = out.get_mut(at) else {
+      return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+    };
     *slot = byte;
     at = at.saturating_add(1);
     rem = rem.wrapping_shr(7);
   }
   let last = u8::try_from(rem).map_err(|_| HpackError::BadInteger)?;
-  let slot = out
-    .get_mut(at)
-    .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-      needed,
-      out.len(),
-    )))?;
+  let Some(slot) = out.get_mut(at) else {
+    return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+  };
   *slot = last;
   Ok(at.saturating_add(1))
 }

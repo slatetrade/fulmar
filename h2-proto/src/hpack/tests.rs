@@ -621,6 +621,8 @@ mod heap_tests {
   #[test]
   fn rfc7541_appendix_c5_responses_without_huffman() {
     let mut enc = Encoder::new(256).with_huffman_mode(HuffmanMode::Never);
+    // RFC 7541 Appendix C.5 assumes both endpoints start pre-negotiated at 256 octets.
+    let _ = enc.flush_table_size_updates(&mut [0u8; 4]).unwrap();
     let mut dec = Decoder::new(256);
 
     // C.5.1 First Response.
@@ -717,6 +719,8 @@ mod heap_tests {
   #[test]
   fn rfc7541_appendix_c6_responses_with_huffman() {
     let mut enc = Encoder::new(256).with_huffman_mode(HuffmanMode::Always);
+    // RFC 7541 Appendix C.6 assumes both endpoints start pre-negotiated at 256 octets.
+    let _ = enc.flush_table_size_updates(&mut [0u8; 4]).unwrap();
     let mut dec = Decoder::new(256);
 
     // C.6.1 First Response.
@@ -875,6 +879,69 @@ mod heap_tests {
       decode_all(&mut dec, &[0x82]).unwrap(),
       std::vec![(b":method".to_vec(), b"GET".to_vec(), false)]
     );
+
+    // RFC 9113 §4.3.1: after 4096 -> 0 -> 4096, the VERY FIRST update MUST satisfy <= 0;
+    // a later `0x20` MUST NOT conceal an invalid first update `0x21` (size 1).
+    let mut strict_dec = Decoder::new(DEFAULT_HEADER_TABLE_SIZE);
+    strict_dec.set_protocol_max_size(0).unwrap();
+    strict_dec
+      .set_protocol_max_size(DEFAULT_HEADER_TABLE_SIZE)
+      .unwrap();
+    assert_eq!(
+      decode_all(&mut strict_dec, &[0x21, 0x20, 0x82]),
+      Err(HpackError::InvalidTableSizeUpdate)
+    );
+    assert_eq!(
+      strict_dec.dynamic_table().max_size(),
+      DEFAULT_HEADER_TABLE_SIZE
+    );
+    // Compliant first update (0x20) followed by growth back to 4096 succeeds.
+    let mut compliant = std::vec![0x20u8];
+    let mut grow_buf = [0u8; 4];
+    let n = int::encode(u64::from(DEFAULT_HEADER_TABLE_SIZE), 5, 0x20, &mut grow_buf).unwrap();
+    compliant.extend_from_slice(&grow_buf[..n]);
+    compliant.push(0x82);
+    assert_eq!(
+      decode_all(&mut strict_dec, &compliant).unwrap(),
+      std::vec![(b":method".to_vec(), b"GET".to_vec(), false)]
+    );
+    assert_eq!(
+      strict_dec.dynamic_table().max_size(),
+      DEFAULT_HEADER_TABLE_SIZE
+    );
+
+    // Zero-capacity encoders (disabled, new(0), from_buffers(0, ..)) MUST emit initial
+    // 0x20 reduction when peer reduces 4096 -> 0 (RFC 9113 §4.3.1).
+    let mut wire = [0u8; 16];
+    let mut e_dis = Encoder::disabled();
+    e_dis.set_peer_max_table_size(0).unwrap();
+    let n = e_dis
+      .encode_field(b":method", b"GET", IndexingPolicy::Index, &mut wire)
+      .unwrap();
+    assert_eq!(&wire[..n], &[0x20, 0x82]);
+
+    let mut e_zero = Encoder::new(0);
+    e_zero.set_peer_max_table_size(0).unwrap();
+    let n = e_zero
+      .encode_field(b":method", b"GET", IndexingPolicy::Index, &mut wire)
+      .unwrap();
+    assert_eq!(&wire[..n], &[0x20, 0x82]);
+
+    let mut empty_b = [0u8; 0];
+    let mut empty_m = [EntryMeta::default(); 0];
+    let mut e_bare = Encoder::from_buffers(0, &mut empty_b, &mut empty_m).unwrap();
+    e_bare.set_peer_max_table_size(0).unwrap();
+    let n = e_bare
+      .encode_field(b":method", b"GET", IndexingPolicy::Index, &mut wire)
+      .unwrap();
+    assert_eq!(&wire[..n], &[0x20, 0x82]);
+
+    let mut peer_dec = Decoder::new(DEFAULT_HEADER_TABLE_SIZE);
+    peer_dec.set_protocol_max_size(0).unwrap();
+    assert_eq!(
+      decode_all(&mut peer_dec, &wire[..n]).unwrap(),
+      std::vec![(b":method".to_vec(), b"GET".to_vec(), false)]
+    );
   }
 
   #[test]
@@ -965,6 +1032,51 @@ mod heap_tests {
     huff_eos.extend_from_slice(&val_enc[..n]);
     huff_eos.extend_from_slice(&[0xff, 0xff, 0xff, 0xfc]);
     assert_eq!(decode_all(&mut dec, &huff_eos), Err(HpackError::HuffmanEos));
+
+    // Oversized Huffman name MUST still validate trailing value framing and Huffman
+    // padding consistently across both heap decode and bare decode_into!
+    let mut dec_32 = Decoder::new(4096).with_max_header_list_size(Some(32));
+    assert_eq!(
+      decode_all(&mut dec_32, &[0x00, 0x81, 0x1f, 0x81, 0xff]),
+      Err(HpackError::HuffmanPadding)
+    );
+    assert_eq!(
+      decode_all(&mut dec_32, &[0x00, 0x81, 0x1f]),
+      Err(HpackError::Truncated(TruncatedDetail::new(1)))
+    );
+    assert_eq!(
+      decode_all(&mut dec_32, &[0x00, 0x81, 0x1f, 0x01, b'x']),
+      Err(HpackError::HeaderListTooLarge(34))
+    );
+    let mut fixed_scratch = [0u8; 0];
+    let mut bare_32 = Decoder::disabled().with_max_header_list_size(Some(32));
+    assert_eq!(
+      bare_32.decode_into(&[0x00, 0x81, 0x1f, 0x81, 0xff], &mut fixed_scratch, |_| {}),
+      Err(HpackError::HuffmanPadding)
+    );
+    assert_eq!(
+      bare_32.decode_into(&[0x00, 0x81, 0x1f], &mut fixed_scratch, |_| {}),
+      Err(HpackError::Truncated(TruncatedDetail::new(1)))
+    );
+    assert_eq!(
+      bare_32.decode_into(&[0x00, 0x81, 0x1f, 0x01, b'x'], &mut fixed_scratch, |_| {}),
+      Err(HpackError::HeaderListTooLarge(34))
+    );
+  }
+
+  #[test]
+  fn heap_dynamic_table_steady_state_amortized_fifo_replacements() {
+    let mut table = DynamicTable::new(DEFAULT_HEADER_TABLE_SIZE);
+    for i in 0u32..1000 {
+      let [b0, b1, b2, b3] = i.to_be_bytes();
+      let name = [b'x', b'-', b'h', b'0' + (b3 % 10), b'0' + (b2 % 10)];
+      let val = [b'v', b'a', b'l', b'-', b0, b1, b2, b3];
+      table.insert(&name, &val).unwrap();
+      assert!(table.size() <= DEFAULT_HEADER_TABLE_SIZE as usize);
+      assert_eq!(table.get(0), Some((name.as_slice(), val.as_slice())));
+    }
+    assert_eq!(table.len(), 91);
+    assert_eq!(table.size(), 91 * (5 + 8 + 32));
   }
 }
 

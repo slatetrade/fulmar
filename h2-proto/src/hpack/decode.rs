@@ -30,6 +30,12 @@ enum ValSrc<'b> {
   Scratch(usize, usize),
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HuffOutcome {
+  Fit(usize),
+  OverBudget(usize),
+}
+
 enum Scratch<'s> {
   Fixed(&'s mut [u8]),
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -48,9 +54,14 @@ impl Scratch<'_> {
 
   #[inline]
   fn copy_at(&mut self, offset: usize, src: &[u8]) -> Result<usize, HpackError> {
-    let needed = offset.checked_add(src.len()).ok_or_else(|| {
-      HpackError::Buffer(BufferTooSmallDetail::new(usize::MAX, self.as_slice().len()))
-    })?;
+    let cur_len = self.as_slice().len();
+    let needed =
+      offset
+        .checked_add(src.len())
+        .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+          usize::MAX,
+          cur_len,
+        )))?;
     match self {
       Self::Fixed(buf) => {
         let have = buf.len();
@@ -68,12 +79,13 @@ impl Scratch<'_> {
         if vec.len() < needed {
           vec.resize(needed, 0);
         }
-        let rest = vec
-          .get_mut(offset..)
-          .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(needed, vec.len())))?;
-        let (dst, _) = rest
-          .split_at_mut_checked(src.len())
-          .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(needed, vec.len())))?;
+        let have = vec.len();
+        let Some(rest) = vec.get_mut(offset..) else {
+          return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+        };
+        let Some((dst, _)) = rest.split_at_mut_checked(src.len()) else {
+          return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+        };
         dst.copy_from_slice(src);
         Ok(src.len())
       }
@@ -82,10 +94,11 @@ impl Scratch<'_> {
 
   /// Decodes a Huffman string `raw` into scratch at `offset`.
   ///
-  /// For heap-backed scratch, caps temporary allocation to the remaining
-  /// `max_header_list_size` budget so an oversized Huffman literal never
-  /// allocates beyond the header-list limit while still validating every
-  /// remaining nibble for wire EOS/padding errors.
+  /// Returns [`HuffOutcome::OverBudget`] (carrying the exact validated decoded
+  /// length) when a valid Huffman string exceeds the remaining
+  /// `max_header_list_size` budget, allowing callers to still validate any
+  /// trailing value wire framing before reporting
+  /// [`HpackError::HeaderListTooLarge`].
   fn decode_huffman_at(
     &mut self,
     offset: usize,
@@ -93,7 +106,7 @@ impl Scratch<'_> {
     decoded_list_size: usize,
     already_field_bytes: usize,
     max_header_list_size: Option<usize>,
-  ) -> Result<usize, HpackError> {
+  ) -> Result<HuffOutcome, HpackError> {
     match self {
       Self::Fixed(buf) => {
         let have = buf.len();
@@ -104,7 +117,18 @@ impl Scratch<'_> {
             have,
           )))?;
         match huffman::decode(raw, tail) {
-          Ok(n) => Ok(n),
+          Ok(n) => {
+            if let Some(cap) = max_header_list_size {
+              let total = decoded_list_size
+                .saturating_add(ENTRY_OVERHEAD)
+                .saturating_add(already_field_bytes)
+                .saturating_add(n);
+              if total > cap {
+                return Ok(HuffOutcome::OverBudget(n));
+              }
+            }
+            Ok(HuffOutcome::Fit(n))
+          }
           Err(HpackError::Buffer(detail)) => {
             if let Some(cap) = max_header_list_size {
               let overflow_total = decoded_list_size
@@ -112,7 +136,7 @@ impl Scratch<'_> {
                 .saturating_add(already_field_bytes)
                 .saturating_add(detail.needed());
               if overflow_total > cap {
-                return Err(HpackError::HeaderListTooLarge(overflow_total));
+                return Ok(HuffOutcome::OverBudget(detail.needed()));
               }
             }
             Err(HpackError::Buffer(BufferTooSmallDetail::new(
@@ -139,26 +163,30 @@ impl Scratch<'_> {
         };
         let target_end = offset
           .checked_add(alloc_for_str)
-          .ok_or_else(|| HpackError::HeaderListTooLarge(usize::MAX))?;
+          .ok_or(HpackError::HeaderListTooLarge(usize::MAX))?;
         if vec.len() < target_end {
           vec.resize(target_end, 0);
         }
-        let slice =
-          vec
-            .get_mut(offset..target_end)
-            .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-              target_end,
-              vec.len(),
-            )))?;
+        let have = vec.len();
+        let Some(slice) = vec.get_mut(offset..target_end) else {
+          return Err(HpackError::Buffer(BufferTooSmallDetail::new(
+            target_end, have,
+          )));
+        };
         match huffman::decode(raw, slice) {
-          Ok(n) => Ok(n),
-          Err(HpackError::Buffer(detail)) => {
-            let overflow_total = decoded_list_size
-              .saturating_add(ENTRY_OVERHEAD)
-              .saturating_add(already_field_bytes)
-              .saturating_add(detail.needed());
-            Err(HpackError::HeaderListTooLarge(overflow_total))
+          Ok(n) => {
+            if let Some(cap) = max_header_list_size {
+              let total = decoded_list_size
+                .saturating_add(ENTRY_OVERHEAD)
+                .saturating_add(already_field_bytes)
+                .saturating_add(n);
+              if total > cap {
+                return Ok(HuffOutcome::OverBudget(n));
+              }
+            }
+            Ok(HuffOutcome::Fit(n))
           }
+          Err(HpackError::Buffer(detail)) => Ok(HuffOutcome::OverBudget(detail.needed())),
           Err(err) => Err(err),
         }
       }
@@ -219,7 +247,9 @@ cfg_heap! {
         scratch: std::vec::Vec::new(),
       }
     }
+  }
 
+  impl<'a> Decoder<'a> {
     /// Decodes a complete HPACK header block using the decoder's reusable
     /// internal scratch buffer, invoking `on_field` for every decoded
     /// [`HeaderField`].
@@ -409,6 +439,36 @@ fn account_field_size(
   Ok(total)
 }
 
+/// Validates the value string literal without allocating once a valid name
+/// already exceeds `max_header_list_size`, ensuring wire truncation or Huffman
+/// errors are never masked behind [`HpackError::HeaderListTooLarge`].
+#[cold]
+#[inline(never)]
+fn validate_value_then_overflow(
+  rest: &[u8],
+  decoded_list_size: usize,
+  name_len: usize,
+) -> HpackError {
+  let (val_huff, raw_val, _) = match split_wire_string(rest) {
+    Ok(parts) => parts,
+    Err(err) => return err,
+  };
+  let val_len = if val_huff {
+    match huffman::decode(raw_val, &mut []) {
+      Ok(n) => n,
+      Err(HpackError::Buffer(detail)) => detail.needed(),
+      Err(err) => return err,
+    }
+  } else {
+    raw_val.len()
+  };
+  let total = decoded_list_size
+    .saturating_add(ENTRY_OVERHEAD)
+    .saturating_add(name_len)
+    .saturating_add(val_len);
+  HpackError::HeaderListTooLarge(total)
+}
+
 fn decode_core<F>(
   table: &mut DynamicTable<'_>,
   protocol_max_size: u32,
@@ -458,10 +518,15 @@ where
         return Err(HpackError::InvalidTableSizeUpdate);
       }
       let new_size = u32::try_from(new_size_u64).map_err(|_| HpackError::InvalidTableSizeUpdate)?;
-      table.set_max_size(new_size)?;
-      if pending_min_table_size.is_some_and(|min| new_size <= min) {
-        *pending_min_table_size = None;
+      // RFC 9113 §4.3.1 / RFC 7541 §4.2: when a protocol reduction is pending,
+      // the very first dynamic table size update MUST satisfy that reduction.
+      if let Some(req_min) = *pending_min_table_size
+        && new_size > req_min
+      {
+        return Err(HpackError::InvalidTableSizeUpdate);
       }
+      table.set_max_size(new_size)?;
+      *pending_min_table_size = None;
     } else {
       // RFC 7541 §6.2: Literal Header Field Representation.
       if pending_min_table_size.is_some() {
@@ -488,10 +553,21 @@ where
           .get(str_consumed..)
           .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
         if is_huff {
-          let n =
-            scratch.decode_huffman_at(0, raw_name, decoded_list_size, 0, max_header_list_size)?;
-          scratch_used = n;
-          (NameSrc::Scratch(n), n)
+          match scratch.decode_huffman_at(
+            0,
+            raw_name,
+            decoded_list_size,
+            0,
+            max_header_list_size,
+          )? {
+            HuffOutcome::Fit(n) => {
+              scratch_used = n;
+              (NameSrc::Scratch(n), n)
+            }
+            HuffOutcome::OverBudget(n) => {
+              return Err(validate_value_then_overflow(rest, decoded_list_size, n));
+            }
+          }
         } else {
           (NameSrc::Block(raw_name), raw_name.len())
         }
@@ -506,30 +582,13 @@ where
           if mode == LiteralMode::Index {
             // RFC 7541 §4.4: copy referenced dynamic name before inserting so
             // evicting the source entry cannot invalidate the name bytes.
-            // If this field already exceeds `max_header_list_size`, still
-            // validate the value wire encoding without allocating so wire
-            // truncation/Huffman errors are never masked by HeaderListTooLarge.
             if let Some(cap) = max_header_list_size
               && decoded_list_size
                 .saturating_add(ENTRY_OVERHEAD)
                 .saturating_add(len)
                 > cap
             {
-              let (val_huff, raw_val, _) = split_wire_string(rest)?;
-              let val_len = if val_huff {
-                match huffman::decode(raw_val, &mut []) {
-                  Ok(n) => n,
-                  Err(HpackError::Buffer(detail)) => detail.needed(),
-                  Err(err) => return Err(err),
-                }
-              } else {
-                raw_val.len()
-              };
-              let total = decoded_list_size
-                .saturating_add(ENTRY_OVERHEAD)
-                .saturating_add(len)
-                .saturating_add(val_len);
-              return Err(HpackError::HeaderListTooLarge(total));
+              return Err(validate_value_then_overflow(rest, decoded_list_size, len));
             }
             let copied = scratch.copy_at(0, d_name)?;
             scratch_used = copied;
@@ -545,14 +604,22 @@ where
         .get(val_consumed..)
         .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
       let (val_src, val_len) = if val_huff {
-        let n = scratch.decode_huffman_at(
+        match scratch.decode_huffman_at(
           scratch_used,
           raw_val,
           decoded_list_size,
           name_len,
           max_header_list_size,
-        )?;
-        (ValSrc::Scratch(scratch_used, n), n)
+        )? {
+          HuffOutcome::Fit(n) => (ValSrc::Scratch(scratch_used, n), n),
+          HuffOutcome::OverBudget(n) => {
+            let total = decoded_list_size
+              .saturating_add(ENTRY_OVERHEAD)
+              .saturating_add(name_len)
+              .saturating_add(n);
+            return Err(HpackError::HeaderListTooLarge(total));
+          }
+        }
       } else {
         (ValSrc::Block(raw_val), raw_val.len())
       };

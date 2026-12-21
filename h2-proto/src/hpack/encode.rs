@@ -6,7 +6,7 @@ use super::{
   DynamicTable, ENTRY_OVERHEAD, EntryMeta, HpackError, HuffmanMode, IndexingPolicy, huffman, int,
   static_table, table::DynamicLookup,
 };
-use crate::error::BufferTooSmallDetail;
+use crate::{DEFAULT_HEADER_TABLE_SIZE, error::BufferTooSmallDetail};
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum EncodedFieldPlan {
@@ -40,16 +40,22 @@ pub struct Encoder<'a> {
 }
 
 impl Encoder<'static> {
-  /// Constructs an encoder with dynamic indexing disabled (`max_size == 0`)
+  /// Constructs an encoder with dynamic indexing disabled (`target == 0`)
   /// using zero backing memory.
+  ///
+  /// Tracks the RFC 9113 §6.5.2 initial HTTP/2 peer table limit (`4_096`) and
+  /// queues an initial `0`-octet dynamic table size update (`0x20`) on the
+  /// first emitted header block so a peer initialized at `4_096` (including one
+  /// that reduces `SETTINGS_HEADER_TABLE_SIZE` from `4_096` to `0`) receives a
+  /// compliant RFC 9113 §4.3.1 size update.
   #[inline]
   pub const fn disabled() -> Self {
     Self {
       table: DynamicTable::disabled(),
       huffman: HuffmanMode::Auto,
-      peer_max_table_size: 0,
+      peer_max_table_size: DEFAULT_HEADER_TABLE_SIZE,
       target_table_size: 0,
-      pending_min_update: None,
+      pending_min_update: Some(0),
       pending_final_update: None,
     }
   }
@@ -57,20 +63,36 @@ impl Encoder<'static> {
 
 cfg_heap! {
   impl Encoder<'static> {
-    /// Constructs a lazily heap-backed encoder initialized to peer table limit
-    /// `max_table_size` (typically `4_096`, RFC 9113 §6.5.2).
+    /// Constructs a lazily heap-backed encoder targeting `max_table_size`
+    /// octets.
+    ///
+    /// When `max_table_size` differs from the RFC 9113 §6.5.2 default
+    /// (`4_096`), schedules a dynamic table size update on the first emitted
+    /// header block so peers starting at `4_096` stay synchronized.
     #[inline]
     pub const fn new(max_table_size: u32) -> Self {
+      let peer_max = if max_table_size > DEFAULT_HEADER_TABLE_SIZE {
+        max_table_size
+      } else {
+        DEFAULT_HEADER_TABLE_SIZE
+      };
+      let pending = if max_table_size != DEFAULT_HEADER_TABLE_SIZE {
+        Some(max_table_size)
+      } else {
+        None
+      };
       Self {
         table: DynamicTable::new(max_table_size),
         huffman: HuffmanMode::Auto,
-        peer_max_table_size: max_table_size,
+        peer_max_table_size: peer_max,
         target_table_size: max_table_size,
-        pending_min_update: None,
+        pending_min_update: pending,
         pending_final_update: None,
       }
     }
+  }
 
+  impl<'a> Encoder<'a> {
     /// Appends any pending RFC 7541 §4.2 dynamic table size updates followed
     /// by one encoded header field to `out`.
     #[inline]
@@ -86,11 +108,16 @@ cfg_heap! {
       let start = out.len();
       let end = start
         .checked_add(needed)
-        .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(usize::MAX, out.len())))?;
+        .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+          usize::MAX,
+          start,
+        )))?;
       out.resize(end, 0);
-      let dst = out
-        .get_mut(start..end)
-        .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(end, out.len())))?;
+      let have = out.len();
+      let Some(dst) = out.get_mut(start..end) else {
+        out.truncate(start);
+        return Err(HpackError::Buffer(BufferTooSmallDetail::new(end, have)));
+      };
       match self.write_planned(name, value, plan, needed, dst) {
         Ok(written) => {
           out.truncate(start.saturating_add(written));
@@ -124,11 +151,16 @@ cfg_heap! {
         let upd_len = self.pending_updates_len()?;
         let end = start
           .checked_add(upd_len)
-          .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(usize::MAX, out.len())))?;
+          .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+            usize::MAX,
+            start,
+          )))?;
         out.resize(end, 0);
-        let dst = out
-          .get_mut(start..end)
-          .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(end, out.len())))?;
+        let have = out.len();
+        let Some(dst) = out.get_mut(start..end) else {
+          out.truncate(start);
+          return Err(HpackError::Buffer(BufferTooSmallDetail::new(end, have)));
+        };
         let written = self.flush_table_size_updates(dst)?;
         out.truncate(start.saturating_add(written));
         total = written;
@@ -141,6 +173,10 @@ cfg_heap! {
 impl<'a> Encoder<'a> {
   /// Constructs a bare `no_std` encoder backed by caller-owned dynamic table
   /// slices.
+  ///
+  /// When `max_table_size` differs from the RFC 9113 §6.5.2 default (`4_096`),
+  /// schedules a dynamic table size update on the first emitted header block
+  /// so peers starting at `4_096` stay synchronized.
   #[inline]
   pub fn from_buffers(
     max_table_size: u32,
@@ -148,12 +184,22 @@ impl<'a> Encoder<'a> {
     table_meta: &'a mut [EntryMeta],
   ) -> Result<Self, HpackError> {
     let table = DynamicTable::from_buffers(max_table_size, table_bytes, table_meta)?;
+    let peer_max = if max_table_size > DEFAULT_HEADER_TABLE_SIZE {
+      max_table_size
+    } else {
+      DEFAULT_HEADER_TABLE_SIZE
+    };
+    let pending = if max_table_size != DEFAULT_HEADER_TABLE_SIZE {
+      Some(max_table_size)
+    } else {
+      None
+    };
     Ok(Self {
       table,
       huffman: HuffmanMode::Auto,
-      peer_max_table_size: max_table_size,
+      peer_max_table_size: peer_max,
       target_table_size: max_table_size,
-      pending_min_update: None,
+      pending_min_update: pending,
       pending_final_update: None,
     })
   }
@@ -197,16 +243,23 @@ impl<'a> Encoder<'a> {
     &self.table
   }
 
-  /// Records a new peer `SETTINGS_HEADER_TABLE_SIZE` limit (RFC 7541 §4.2).
+  /// Records a new peer `SETTINGS_HEADER_TABLE_SIZE` limit (RFC 7541 §4.2 /
+  /// RFC 9113 §4.3.1).
   ///
   /// If the active dynamic table size exceeds `peer_max`, shrinks it
   /// immediately to `peer_max` and schedules the required dynamic table size
-  /// update for the next header block.
+  /// update. Even when `target_table_size() <= peer_max`, a reduction in
+  /// `peer_max` below the previous `peer_max_table_size()` ensures a compliant
+  /// size update is pending for the next header block.
   #[inline]
   pub fn set_peer_max_table_size(&mut self, peer_max: u32) -> Result<(), HpackError> {
+    let prev_peer_max = self.peer_max_table_size;
     self.peer_max_table_size = peer_max;
     if self.target_table_size > peer_max {
       self.set_max_table_size(peer_max)?;
+    } else if peer_max < prev_peer_max && self.pending_min_update.is_none() {
+      self.pending_min_update = Some(self.target_table_size);
+      self.pending_final_update = None;
     }
     Ok(())
   }
@@ -305,24 +358,25 @@ impl<'a> Encoder<'a> {
   }
 
   fn write_pending_updates(&self, out: &mut [u8]) -> Result<usize, HpackError> {
+    let have = out.len();
     let mut at = 0usize;
     if let Some(min) = self.pending_min_update {
-      let rest = out
-        .get_mut(at..)
-        .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+      let Some(rest) = out.get_mut(at..) else {
+        return Err(HpackError::Buffer(BufferTooSmallDetail::new(
           at.saturating_add(1),
-          out.len(),
-        )))?;
+          have,
+        )));
+      };
       let n = int::encode(u64::from(min), 5, 0x20, rest)?;
       at = at.saturating_add(n);
     }
     if let Some(final_size) = self.pending_final_update {
-      let rest = out
-        .get_mut(at..)
-        .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+      let Some(rest) = out.get_mut(at..) else {
+        return Err(HpackError::Buffer(BufferTooSmallDetail::new(
           at.saturating_add(1),
-          out.len(),
-        )))?;
+          have,
+        )));
+      };
       let n = int::encode(u64::from(final_size), 5, 0x20, rest)?;
       at = at.saturating_add(n);
     }
@@ -353,16 +407,17 @@ impl<'a> Encoder<'a> {
   }
 
   fn write_string(&self, bytes: &[u8], out: &mut [u8]) -> Result<usize, HpackError> {
+    let have = out.len();
     let (use_huff, payload_len) = self.choose_huffman(bytes)?;
     let len_u64 = u64::try_from(payload_len).map_err(|_| HpackError::BadInteger)?;
     let h_flag = if use_huff { 0x80 } else { 0x00 };
     let int_len = int::encode(len_u64, 7, h_flag, out)?;
-    let tail = out
-      .get_mut(int_len..)
-      .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+    let Some(tail) = out.get_mut(int_len..) else {
+      return Err(HpackError::Buffer(BufferTooSmallDetail::new(
         int_len.saturating_add(payload_len),
-        out.len(),
-      )))?;
+        have,
+      )));
+    };
     if use_huff {
       let written = huffman::encode(bytes, tail)?;
       Ok(int_len.saturating_add(written))
@@ -370,7 +425,7 @@ impl<'a> Encoder<'a> {
       let Some((dst, _)) = tail.split_at_mut_checked(bytes.len()) else {
         return Err(HpackError::Buffer(BufferTooSmallDetail::new(
           int_len.saturating_add(bytes.len()),
-          out.len(),
+          have,
         )));
       };
       dst.copy_from_slice(bytes);
@@ -480,16 +535,14 @@ impl<'a> Encoder<'a> {
     needed: usize,
     out: &mut [u8],
   ) -> Result<usize, HpackError> {
+    let have = out.len();
     let mut at = self.write_pending_updates(out)?;
     match plan {
       EncodedFieldPlan::Indexed(idx) => {
         let idx_u64 = u64::try_from(idx).map_err(|_| HpackError::InvalidIndex)?;
-        let rest = out
-          .get_mut(at..)
-          .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-            needed,
-            out.len(),
-          )))?;
+        let Some(rest) = out.get_mut(at..) else {
+          return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+        };
         let n = int::encode(idx_u64, 7, 0x80, rest)?;
         at = at.saturating_add(n);
       }
@@ -500,32 +553,23 @@ impl<'a> Encoder<'a> {
         insert,
       } => {
         let idx_u64 = u64::try_from(name_index).map_err(|_| HpackError::InvalidIndex)?;
-        let rest = out
-          .get_mut(at..)
-          .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-            needed,
-            out.len(),
-          )))?;
+        let Some(rest) = out.get_mut(at..) else {
+          return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+        };
         let n = int::encode(idx_u64, prefix_bits, prefix_flags, rest)?;
         at = at.saturating_add(n);
 
         if name_index == 0 {
-          let rest = out
-            .get_mut(at..)
-            .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-              needed,
-              out.len(),
-            )))?;
+          let Some(rest) = out.get_mut(at..) else {
+            return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+          };
           let n = self.write_string(name, rest)?;
           at = at.saturating_add(n);
         }
 
-        let rest = out
-          .get_mut(at..)
-          .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-            needed,
-            out.len(),
-          )))?;
+        let Some(rest) = out.get_mut(at..) else {
+          return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+        };
         let n = self.write_string(value, rest)?;
         at = at.saturating_add(n);
 

@@ -42,13 +42,13 @@ pub fn encoded_len(input: &[u8]) -> usize {
 /// required length in [`BufferTooSmallDetail::needed`].
 #[inline]
 pub fn encode(input: &[u8], out: &mut [u8]) -> Result<usize, HpackError> {
-  let needed = checked_encoded_len(input)
-    .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(usize::MAX, out.len())))?;
-  if out.len() < needed {
-    return Err(HpackError::Buffer(BufferTooSmallDetail::new(
-      needed,
-      out.len(),
-    )));
+  let have = out.len();
+  let needed = checked_encoded_len(input).ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+    usize::MAX,
+    have,
+  )))?;
+  if have < needed {
+    return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
   }
 
   let mut acc: u64 = 0;
@@ -63,9 +63,9 @@ pub fn encode(input: &[u8], out: &mut [u8]) -> Result<usize, HpackError> {
     while nbits >= 8 {
       nbits = nbits.saturating_sub(8);
       let out_byte = u8::try_from(acc.wrapping_shr(nbits) & 0xff).unwrap_or(0);
-      let slot = out
-        .get_mut(written)
-        .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(needed, out.len())))?;
+      let Some(slot) = out.get_mut(written) else {
+        return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+      };
       *slot = out_byte;
       written = written.saturating_add(1);
     }
@@ -75,9 +75,9 @@ pub fn encode(input: &[u8], out: &mut [u8]) -> Result<usize, HpackError> {
     let pad = 8u32.saturating_sub(nbits);
     let pad_mask = (1u64.wrapping_shl(pad)).wrapping_sub(1);
     let tail = u8::try_from((acc.wrapping_shl(pad) | pad_mask) & 0xff).unwrap_or(0);
-    let slot = out
-      .get_mut(written)
-      .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(needed, out.len())))?;
+    let Some(slot) = out.get_mut(written) else {
+      return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
+    };
     *slot = tail;
     written = written.saturating_add(1);
   }

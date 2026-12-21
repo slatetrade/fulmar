@@ -287,18 +287,21 @@ impl<'a> DynamicTable<'a> {
     #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
     if matches!(self.storage, TableStorage::Owned { .. }) {
       let max_slots = max_entries_for_size(new_max_usize);
+      let max_arena = new_max_usize
+        .saturating_mul(2)
+        .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
       if self.count == 0 {
         if let TableStorage::Owned { bytes, meta } = &mut self.storage {
-          bytes.truncate(new_max_usize);
+          bytes.truncate(max_arena);
           meta.truncate(max_slots);
         }
       } else {
         if let TableStorage::Owned { bytes, .. } = &self.storage
-          && bytes.len() > new_max_usize
+          && bytes.len() > max_arena
         {
           self.compact();
           if let TableStorage::Owned { bytes, .. } = &mut self.storage {
-            bytes.truncate(new_max_usize);
+            bytes.truncate(max_arena);
           }
         }
         if let TableStorage::Owned { meta, .. } = &mut self.storage
@@ -353,24 +356,56 @@ impl<'a> DynamicTable<'a> {
       .ok_or(HpackError::TableCapacityExceeded)?;
 
     // Ensure byte arena has contiguous space at `self.write_pos..need_write_end`.
+    // For heap-backed tables, grow lazily up to `2 * max_size` before compacting
+    // so steady-state FIFO replacement amortizes compaction to O(1) per byte
+    // while keeping memory strictly bounded by `2 * max_size`.
     let bytes_len = self.slices().0.len();
     if need_write_end > bytes_len {
-      self.compact();
-      let compacted_end = self
-        .write_pos
-        .checked_add(raw_len)
-        .ok_or(HpackError::TableCapacityExceeded)?;
-      match &mut self.storage {
-        TableStorage::Disabled => return Err(HpackError::TableCapacityExceeded),
-        TableStorage::Borrowed { bytes, .. } => {
-          if compacted_end > bytes.len() {
-            return Err(HpackError::TableCapacityExceeded);
-          }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      let grew_without_compact = if let TableStorage::Owned { bytes, .. } = &mut self.storage {
+        let arena_cap = max_usize
+          .saturating_mul(2)
+          .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+        if need_write_end <= arena_cap {
+          let next_len = bytes
+            .len()
+            .max(256)
+            .saturating_mul(2)
+            .max(need_write_end)
+            .min(arena_cap);
+          bytes.resize(next_len, 0);
+          true
+        } else {
+          false
         }
-        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-        TableStorage::Owned { bytes, .. } => {
-          if compacted_end > bytes.len() {
-            bytes.resize(compacted_end, 0);
+      } else {
+        false
+      };
+      #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+      let grew_without_compact = false;
+
+      if !grew_without_compact {
+        self.compact();
+        let compacted_end = self
+          .write_pos
+          .checked_add(raw_len)
+          .ok_or(HpackError::TableCapacityExceeded)?;
+        match &mut self.storage {
+          TableStorage::Disabled => return Err(HpackError::TableCapacityExceeded),
+          TableStorage::Borrowed { bytes, .. } => {
+            if compacted_end > bytes.len() {
+              return Err(HpackError::TableCapacityExceeded);
+            }
+          }
+          #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+          TableStorage::Owned { bytes, .. } => {
+            if compacted_end > bytes.len() {
+              let arena_cap = max_usize
+                .saturating_mul(2)
+                .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+              let next_len = compacted_end.max(bytes.len()).min(arena_cap);
+              bytes.resize(next_len, 0);
+            }
           }
         }
       }
@@ -403,6 +438,8 @@ impl<'a> DynamicTable<'a> {
 
     let start = self.write_pos;
     let start_u32 = u32::try_from(start).map_err(|_| HpackError::TableCapacityExceeded)?;
+    let head = self.head;
+    let count = self.count;
     let (bytes, meta) = self.slices_mut();
     let dst = bytes
       .get_mut(start..)
@@ -416,7 +453,7 @@ impl<'a> DynamicTable<'a> {
       .ok_or(HpackError::TableCapacityExceeded)?;
     val_dst.copy_from_slice(value);
 
-    let slot = ring_slot(self.head, self.count, meta.len());
+    let slot = ring_slot(head, count, meta.len());
     let meta_slot = meta
       .get_mut(slot)
       .ok_or(HpackError::TableCapacityExceeded)?;
@@ -427,7 +464,7 @@ impl<'a> DynamicTable<'a> {
     };
 
     self.write_pos = start.saturating_add(raw_len);
-    self.count = self.count.saturating_add(1);
+    self.count = count.saturating_add(1);
     self.size = self.size.saturating_add(entry_size);
     Ok(())
   }
@@ -437,11 +474,13 @@ impl<'a> DynamicTable<'a> {
     if self.count == 0 {
       return false;
     }
-    let meta = self.slices().1;
-    let cap = meta.len();
-    let Some(&oldest) = meta.get(self.head) else {
-      self.clear();
-      return false;
+    let (cap, oldest) = {
+      let meta = self.slices().1;
+      let Some(&oldest) = meta.get(self.head) else {
+        self.clear();
+        return false;
+      };
+      (meta.len(), oldest)
     };
     let raw_len = usize::try_from(oldest.name_len)
       .unwrap_or(0)
@@ -457,8 +496,13 @@ impl<'a> DynamicTable<'a> {
     }
     let next_head = self.head.saturating_add(1);
     self.head = if next_head >= cap { 0 } else { next_head };
-    if let Some(&new_oldest) = meta.get(self.head) {
-      self.read_pos = usize::try_from(new_oldest.name_offset).unwrap_or(0);
+    let next_offset = self
+      .slices()
+      .1
+      .get(self.head)
+      .map(|entry| entry.name_offset);
+    if let Some(off) = next_offset {
+      self.read_pos = usize::try_from(off).unwrap_or(0);
     } else {
       self.clear();
     }
