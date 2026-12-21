@@ -254,6 +254,25 @@ impl Decoder {
     framing_limit: u64,
     input: &'a [u8],
   ) -> Result<(usize, Option<BodyItem<'a>>), BodyFault> {
+    // Fast path for plain `1..=16 HEXDIG CRLF` chunk-size lines (no chunk
+    // extensions, no >16-digit zero padding): parses hex digits and verifies
+    // `\r\n` inline without entering SIMD line delimitation on 3–18 byte lines.
+    if let Some((size, end)) = parse_plain_size_line_fast(input) {
+      return self.commit_size_line(size, end, headroom, framing_limit);
+    }
+    self.read_size_line_slow(headroom, framing_limit, input)
+  }
+
+  /// Outlined full RFC 9112 §7.1 chunk-size line parser for partial lines,
+  /// chunk extensions, >16-digit lines, and malformed/bare-CR/LF diagnostics.
+  #[cold]
+  #[inline(never)]
+  fn read_size_line_slow<'a>(
+    &mut self,
+    headroom: u64,
+    framing_limit: u64,
+    input: &'a [u8],
+  ) -> Result<(usize, Option<BodyItem<'a>>), BodyFault> {
     let tier = Tier::current();
     // (a) Delimit.
     let (line, end) = match delimit_line_with(tier, input) {
@@ -291,6 +310,19 @@ impl Decoder {
       validate_chunk_ext(tier, ext, digits)?;
     }
 
+    self.commit_size_line(size, end, headroom, framing_limit)
+  }
+
+  /// Steps (c1), (c2), and (d) of `read_size_line`: enforces the chunk-framing
+  /// and payload budgets before committing the tally and next stage.
+  #[inline(always)]
+  fn commit_size_line<'a>(
+    &mut self,
+    size: u64,
+    end: usize,
+    headroom: u64,
+    framing_limit: u64,
+  ) -> Result<(usize, Option<BodyItem<'a>>), BodyFault> {
     // (c1) The framing budget. Spelled with the leaves the link proof covers —
     // `framing_spent + end as u64` would pass the lint wall and the link proof
     // alike, since a release profile has overflow checks off, and would admit a
@@ -366,6 +398,17 @@ impl Decoder {
     lines: usize,
     input: &'a [u8],
   ) -> Result<(usize, Option<BodyItem<'a>>), H1Error> {
+    // Fast path for the common empty trailer section (`0\r\n\r\n`), avoiding
+    // SIMD tier lookup and line delimitation on a 2-byte terminator.
+    if matches!(input, [b'\r', b'\n', ..]) {
+      let next_bytes = bytes.saturating_add(2);
+      if next_bytes > MAX_HEAD_BYTES {
+        return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+      }
+      self.stage = Stage::Complete;
+      return Ok((2, None));
+    }
+
     let tier = Tier::current();
     let (body, end) = match delimit_line_with(tier, input) {
       LineEnd::Crlf { body, end } => (body, end),
@@ -486,6 +529,36 @@ macro_rules! build_hex_lut {
 const HEX_LUT: [u8; 256] = build_hex_lut!(
   0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
 );
+
+/// Inline fast path for plain `1..=16 HEXDIG CRLF` chunk-size lines without
+/// chunk extensions or leading-zero padding beyond 16 digits.
+///
+/// Returns `Some((size, consumed_including_crlf))` only when `input` begins
+/// with `1..=16` ASCII hex digits immediately followed by `b"\r\n"`. Every
+/// other input returns `None` so the full RFC 9112 §7.1 path produces exact
+/// diagnostics, offsets, and extension/partial handling.
+#[inline(always)]
+fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, usize)> {
+  let first = hex_value(*input.first()?)?;
+  let mut size = first;
+  let mut i = 1usize;
+  let max_digits = input.len().min(MAX_CHUNK_SIZE_DIGITS);
+  while i < max_digits {
+    let Some(&byte) = input.get(i) else {
+      break;
+    };
+    let Some(value) = hex_value(byte) else {
+      break;
+    };
+    size = (size << 4) | value;
+    i = i.wrapping_add(1);
+  }
+  if matches!(input.get(i..), Some([b'\r', b'\n', ..])) {
+    Some((size, i.wrapping_add(2)))
+  } else {
+    None
+  }
+}
 
 /// Reads `chunk-size = 1*HEXDIG` (RFC 9112 §7.1) off the front of a chunk-size
 /// line, returning its value and how many digits spelled it.
@@ -797,6 +870,45 @@ mod tests {
     let mut cut = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
     assert_eq!(cut.feed(b"5\r\n").unwrap(), (3, None));
     assert!(cut.eof().is_err());
+  }
+
+  #[test]
+  fn plain_size_line_fast_path_handles_boundaries_and_defers_non_plain_lines() {
+    assert_eq!(parse_plain_size_line_fast(b"0\r\n"), Some((0, 3)));
+    assert_eq!(parse_plain_size_line_fast(b"40\r\nrest"), Some((0x40, 4)));
+    assert_eq!(parse_plain_size_line_fast(b"aBcD\r\n"), Some((0xABCD, 6)));
+    assert_eq!(
+      parse_plain_size_line_fast(b"ffffffffffffffff\r\n"),
+      Some((u64::MAX, 18))
+    );
+    // All non-plain shapes fall back to `read_size_line_slow`.
+    for slow in [
+      b"".as_slice(),
+      b"40",
+      b"40\r",
+      b"40\n",
+      b"40\rx",
+      b"40;ext=1\r\n",
+      b"40 \r\n",
+      b" 40\r\n",
+      b"zz\r\n",
+      b"00000000000000001\r\n",
+      b"10000000000000000\r\n",
+    ] {
+      assert_eq!(parse_plain_size_line_fast(slow), None, "{slow:?}");
+    }
+
+    // 17-digit zero-padded size still decodes via the slow fallback.
+    let mut padded = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
+    assert_eq!(padded.feed(b"00000000000000001\r\n").unwrap(), (19, None));
+    assert_eq!(padded.feed(b"x").unwrap(), (1, Some(BodyItem::Data(b"x"))));
+    assert_eq!(padded.feed(b"\r\n").unwrap(), (2, None));
+    assert_eq!(
+      padded.feed(b"0\r\n").unwrap(),
+      (3, Some(BodyItem::TrailersStart))
+    );
+    assert_eq!(padded.feed(b"\r\n").unwrap(), (2, None));
+    assert!(padded.is_finished());
   }
 
   // RFC 9112 §7.1: `chunk-data` is `1*OCTET` counted by the chunk-size, so it
