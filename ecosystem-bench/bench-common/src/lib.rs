@@ -845,6 +845,7 @@ pub fn run_time_cli(
         let n = idxs.len();
         let mut iters = vec![0u64; n];
         let mut samples = vec![Vec::with_capacity(cli.rounds); n];
+        let mut round_durs_ns = vec![Vec::with_capacity(cli.rounds); n];
         let mut round_durs_ms = vec![Vec::with_capacity(cli.rounds); n];
         let mut min_round_dur = vec![Duration::MAX; n];
         for (pos, &cidx) in idxs.iter().enumerate() {
@@ -857,6 +858,7 @@ pub fn run_time_cli(
             let cidx = idxs[pos];
             let (ns, dur) = time_batch(cases[cidx].run.as_mut(), iters[pos]);
             samples[pos].push(ns);
+            round_durs_ns[pos].push(dur.as_nanos());
             round_durs_ms[pos].push(dur.as_secs_f64() * 1000.0);
             if dur < min_round_dur[pos] {
               min_round_dur[pos] = dur;
@@ -884,6 +886,11 @@ pub fn run_time_cli(
             .map(|_| iters[pos].to_string())
             .collect::<Vec<_>>()
             .join(", ");
+          let round_elapsed_ns_list: String = round_durs_ns[pos]
+            .iter()
+            .map(u128::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
           let round_ms_list: String = round_durs_ms[pos]
             .iter()
             .map(|v| format!("{v:.3}"))
@@ -891,7 +898,7 @@ pub fn run_time_cli(
             .join(", ");
           let _ = writeln!(
             json,
-            "    {{\"suite_id\":{},\"workload_id\":{},\"workload_label\":{},\"operation_group\":{},\"contender_id\":{},\"input_bytes\":{},\"implementation\":{},\"is_fulmar\":{},\"fulmar_variant\":{},\"is_reference_floor\":{},\"scope_note\":{},\"rounds\":{},\"iters_per_round\":{},\"median_ns\":{:.4},\"min_ns\":{:.4},\"max_ns\":{:.4},\"mean_ns\":{:.4},\"cv_pct\":{:.3},\"throughput_mib_s\":{:.2},\"min_round_ms\":{:.3},\"target_met\":{},\"round_ids\":[{}],\"round_iters\":[{}],\"round_ms\":[{}],\"round_ns\":[{}]}}{}",
+            "    {{\"suite_id\":{},\"workload_id\":{},\"workload_label\":{},\"operation_group\":{},\"contender_id\":{},\"input_bytes\":{},\"implementation\":{},\"is_fulmar\":{},\"fulmar_variant\":{},\"is_reference_floor\":{},\"scope_note\":{},\"rounds\":{},\"iters_per_round\":{},\"median_ns\":{:.4},\"min_ns\":{:.4},\"max_ns\":{:.4},\"mean_ns\":{:.4},\"cv_pct\":{:.3},\"throughput_mib_s\":{:.2},\"min_round_ms\":{:.3},\"target_met\":{},\"round_ids\":[{}],\"round_iters\":[{}],\"round_elapsed_ns\":[{}],\"round_ms\":[{}],\"round_ns\":[{}]}}{}",
             json_escape(meta.suite_id),
             json_escape(meta.workload_id),
             json_escape(meta.workload_label),
@@ -915,6 +922,7 @@ pub fn run_time_cli(
             target_met,
             round_ids_list,
             round_iters_list,
+            round_elapsed_ns_list,
             round_ms_list,
             round_list,
             comma,

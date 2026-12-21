@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
-use std::io::Cursor;
 
 use bench_common::fixtures::{QPACK_REQUEST_SRC, QPACK_RESPONSE_SRC, QpackFixture};
 use bench_common::{BenchCase, CaseMeta};
+use bytes::Bytes;
 use h3_proto::qpack as fulmar_qpack;
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {
@@ -36,14 +36,14 @@ fn qpack_cases(
         suite_id: "suite5",
         workload_id,
         workload_label,
-        operation_group: "qpack_decode",
+        operation_group: "qpack_decode_borrowed",
         contender_id: "fulmar",
         input_bytes,
         implementation: "h3-proto::qpack::decode_field_section_into",
         is_fulmar: true,
         fulmar_variant: "default",
         is_reference_floor: false,
-        scope_note: "",
+        scope_note: "zero-copy borrowed streaming",
       },
       check: Box::new(move || {
         let mut buf = vec![0u8; wire_check.len() * 4 + 64];
@@ -87,26 +87,26 @@ fn qpack_cases(
 
   // h3::qpack::decode_stateless
   {
-    let wire_check = fixture.wire.clone();
+    let wire_check = Bytes::from(fixture.wire.clone());
     let expected = fixture.expected.clone();
-    let wire_run = fixture.wire.clone();
+    let wire_run = Bytes::from(fixture.wire.clone());
     out.push(BenchCase {
       meta: CaseMeta {
         suite_id: "suite5",
         workload_id,
         workload_label,
-        operation_group: "qpack_decode",
+        operation_group: "qpack_decode_owned",
         contender_id: "h3",
         input_bytes,
         implementation: "h3::qpack::decode_stateless",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "",
+        scope_note: "Bytes input -> owned Vec<HeaderField>",
       },
       check: Box::new(move || {
-        let mut cur = Cursor::new(wire_check.as_slice());
-        let decoded = h3::qpack::decode_stateless(&mut cur, u64::MAX)
+        let mut buf = wire_check.clone();
+        let decoded = h3::qpack::decode_stateless(&mut buf, u64::MAX)
           .map_err(|e| format!("h3 qpack failed: {e:?}"))?;
         if decoded.fields.len() != expected.len() {
           return Err(format!(
@@ -123,9 +123,9 @@ fn qpack_cases(
         Ok(())
       }),
       run: Box::new(move || {
-        let mut cur = Cursor::new(black_box(wire_run.as_slice()));
+        let mut buf = black_box(wire_run.clone());
         let decoded =
-          h3::qpack::decode_stateless(&mut cur, u64::MAX).expect("h3 qpack decode_stateless");
+          h3::qpack::decode_stateless(&mut buf, u64::MAX).expect("h3 qpack decode_stateless");
         let mut acc = 0u64;
         for f in &decoded.fields {
           let name = black_box(f.name.as_ref());
@@ -139,26 +139,26 @@ fn qpack_cases(
 
   // qpack::decode_stateless
   {
-    let wire_check = fixture.wire.clone();
+    let wire_check = Bytes::from(fixture.wire.clone());
     let expected = fixture.expected;
-    let wire_run = fixture.wire;
+    let wire_run = Bytes::from(fixture.wire);
     out.push(BenchCase {
       meta: CaseMeta {
         suite_id: "suite5",
         workload_id,
         workload_label,
-        operation_group: "qpack_decode",
+        operation_group: "qpack_decode_owned",
         contender_id: "qpack",
         input_bytes,
         implementation: "qpack::decode_stateless",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "",
+        scope_note: "Bytes input -> owned Vec<HeaderField>",
       },
       check: Box::new(move || {
-        let mut cur = Cursor::new(wire_check.as_slice());
-        let decoded = qpack::decode_stateless(&mut cur, u64::MAX)
+        let mut buf = wire_check.clone();
+        let decoded = qpack::decode_stateless(&mut buf, u64::MAX)
           .map_err(|e| format!("qpack failed: {e:?}"))?;
         if decoded.fields.len() != expected.len() {
           return Err(format!(
@@ -175,8 +175,8 @@ fn qpack_cases(
         Ok(())
       }),
       run: Box::new(move || {
-        let mut cur = Cursor::new(black_box(wire_run.as_slice()));
-        let decoded = qpack::decode_stateless(&mut cur, u64::MAX).expect("qpack decode_stateless");
+        let mut buf = black_box(wire_run.clone());
+        let decoded = qpack::decode_stateless(&mut buf, u64::MAX).expect("qpack decode_stateless");
         let mut acc = 0u64;
         for f in &decoded.fields {
           let name = black_box(f.name.as_ref());

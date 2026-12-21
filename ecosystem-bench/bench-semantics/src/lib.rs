@@ -624,14 +624,14 @@ fn suite_4d() -> Vec<BenchCase> {
         suite_id: "suite4",
         workload_id: "4d_multipart",
         workload_label: "4d. multipart/form-data (64 KiB bin)",
-        operation_group: "multipart",
+        operation_group: "multipart_framing",
         contender_id: "fulmar",
         input_bytes,
         implementation: "http-semantics::multipart::Framer",
         is_fulmar: true,
         fulmar_variant: "default",
         is_reference_floor: false,
-        scope_note: "",
+        scope_note: "zero-copy borrowed boundary framer",
       },
       check: Box::new(move || {
         let mut framer = multipart::Framer::new(MULTIPART_BOUNDARY, 1024)
@@ -639,9 +639,24 @@ fn suite_4d() -> Vec<BenchCase> {
         let mut events = framer.feed(&body_check);
         let mut len = 0usize;
         let mut hash = FNV_OFFSET;
+        let mut saw_part_head = false;
         let mut ended = false;
         while let Some(ev) = events.next() {
           match ev.map_err(|e| format!("framer err: {e:?}"))? {
+            multipart::Event::PartStart(head) => {
+              let cd = head
+                .header(b"content-disposition")
+                .ok_or_else(|| String::from("missing Content-Disposition part header"))?;
+              let ct = head
+                .header(b"content-type")
+                .ok_or_else(|| String::from("missing Content-Type part header"))?;
+              if !cd.windows(6).any(|w| w == b"upload")
+                || !ct.windows(24).any(|w| w == b"application/octet-stream")
+              {
+                return Err(String::from("part header metadata mismatch"));
+              }
+              saw_part_head = true;
+            }
             multipart::Event::Data(d) => {
               len += d.len();
               hash = fnv1a_bytes(hash, d);
@@ -650,9 +665,9 @@ fn suite_4d() -> Vec<BenchCase> {
             _ => {}
           }
         }
-        if !ended || len != exp_len || hash != exp_hash {
+        if !saw_part_head || !ended || len != exp_len || hash != exp_hash {
           return Err(format!(
-            "multipart mismatch ended={ended} len={len}/{exp_len} hash={hash:#x}/{exp_hash:#x}"
+            "multipart mismatch head={saw_part_head} ended={ended} len={len}/{exp_len} hash={hash:#x}/{exp_hash:#x}"
           ));
         }
         Ok(())
@@ -663,6 +678,9 @@ fn suite_4d() -> Vec<BenchCase> {
         let mut total = 0u64;
         while let Some(ev) = events.next() {
           match ev.expect("multipart event") {
+            multipart::Event::PartStart(head) => {
+              total = total.wrapping_add(black_box(head.len()) as u64);
+            }
             multipart::Event::Data(d) => {
               let chunk = black_box(d);
               total = total.wrapping_add(chunk.len() as u64);
@@ -686,14 +704,14 @@ fn suite_4d() -> Vec<BenchCase> {
         suite_id: "suite4",
         workload_id: "4d_multipart",
         workload_label: "4d. multipart/form-data (64 KiB bin)",
-        operation_group: "multipart",
+        operation_group: "multipart_parsed",
         contender_id: "multer",
         input_bytes,
         implementation: "multer::Multipart (noop-waker poll)",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "",
+        scope_note: "full async HeaderMap + BytesMut parser",
       },
       check: Box::new(move || {
         let waker = Waker::noop();
@@ -702,6 +720,7 @@ fn suite_4d() -> Vec<BenchCase> {
           multer::Multipart::new(OneChunkStream(Some(body_bytes_check.clone())), boundary_str);
         let mut len = 0usize;
         let mut hash = FNV_OFFSET;
+        let mut saw_part_meta = false;
         loop {
           let mut fut = std::pin::pin!(mp.next_field());
           let mut field = match fut.as_mut().poll(&mut cx) {
@@ -709,6 +728,14 @@ fn suite_4d() -> Vec<BenchCase> {
             Poll::Ready(Ok(None)) => break,
             other => return Err(format!("multer next_field unexpected: {other:?}")),
           };
+          if field.name() != Some("upload") || field.file_name() != Some("capture.bin") {
+            return Err(format!(
+              "multer part metadata mismatch name={:?} file_name={:?}",
+              field.name(),
+              field.file_name()
+            ));
+          }
+          saw_part_meta = true;
           loop {
             let mut cfut = std::pin::pin!(field.chunk());
             match cfut.as_mut().poll(&mut cx) {
@@ -721,9 +748,9 @@ fn suite_4d() -> Vec<BenchCase> {
             }
           }
         }
-        if len != exp_len || hash != exp_hash {
+        if !saw_part_meta || len != exp_len || hash != exp_hash {
           return Err(format!(
-            "multer mismatch len={len}/{exp_len} hash={hash:#x}/{exp_hash:#x}"
+            "multer mismatch meta={saw_part_meta} len={len}/{exp_len} hash={hash:#x}/{exp_hash:#x}"
           ));
         }
         Ok(())

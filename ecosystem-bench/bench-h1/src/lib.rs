@@ -794,14 +794,14 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
-        operation_group: "head_parse_walk",
+        operation_group: "head_parse_transport",
         contender_id: "trillium-http",
         input_bytes,
         implementation: "trillium-http parse_head_for_bench",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "allocating header map",
+        scope_note: "async transport + conn setup",
       },
       check: Box::new(move || {
         let conn = block_on(parse_head_for_bench(
