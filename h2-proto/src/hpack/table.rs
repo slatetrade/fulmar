@@ -474,57 +474,39 @@ impl<'a> DynamicTable<'a> {
           .min(usize::try_from(isize::MAX).unwrap_or(usize::MAX));
         let arena_cap = max_usize.saturating_mul(2).min(alloc_limit);
         let need_write_end = sim_write_pos.checked_add(raw_len);
-
-        let plan = if need_write_end.is_some_and(|end| end <= bytes.len()) {
-          ArenaPlan::Append
-        } else if let Some(end) = need_write_end
-          && end <= arena_cap
-        {
-          let geom = bytes
-            .len()
-            .max(256)
-            .saturating_mul(2)
-            .max(end)
-            .min(arena_cap);
-          let geom_reserved = if geom <= bytes.capacity() {
-            true
-          } else {
-            bytes
-              .try_reserve_exact(geom.saturating_sub(bytes.len()))
-              .is_ok()
-          };
-          if geom_reserved {
-            ArenaPlan::GrowAppend(geom)
-          } else if compacted_end <= bytes.len() {
-            // Fall back to compaction in existing storage when geometric
-            // growth exceeds allocator or 32-bit limits.
-            ArenaPlan::Compact
-          } else if compacted_end <= arena_cap {
-            if compacted_end > bytes.capacity() {
-              bytes
-                .try_reserve_exact(compacted_end.saturating_sub(bytes.len()))
-                .map_err(|_| HpackError::TableCapacityExceeded)?;
-            }
-            ArenaPlan::CompactGrow(compacted_end)
-          } else {
-            return Err(HpackError::TableCapacityExceeded);
-          }
-        } else if compacted_end <= bytes.len() {
-          ArenaPlan::Compact
-        } else if compacted_end <= arena_cap {
-          if compacted_end > bytes.capacity() {
-            bytes
-              .try_reserve_exact(compacted_end.saturating_sub(bytes.len()))
-              .map_err(|_| HpackError::TableCapacityExceeded)?;
-          }
-          ArenaPlan::CompactGrow(compacted_end)
-        } else {
+        let bytes_can_append_in_place = need_write_end.is_some_and(|end| end <= bytes.len());
+        let bytes_need_min_growth = !bytes_can_append_in_place && compacted_end > bytes.len();
+        if bytes_need_min_growth && compacted_end > arena_cap {
           return Err(HpackError::TableCapacityExceeded);
-        };
+        }
 
-        if sim_count >= meta.len() {
+        // Phase 1: secure minimum required storage for both buffers before
+        // attempting optional geometric growth, so speculative arena growth can
+        // never starve required metadata slots (or vice versa).
+        let need_meta_growth = sim_count >= meta.len();
+        let min_slots = sim_count.saturating_add(1);
+        if need_meta_growth && min_slots > meta.capacity() {
+          meta
+            .try_reserve_exact(min_slots.saturating_sub(meta.len()))
+            .map_err(|_| HpackError::TableCapacityExceeded)?;
+        }
+        if bytes_need_min_growth
+          && compacted_end > bytes.capacity()
+          && bytes
+            .try_reserve_exact(compacted_end.saturating_sub(bytes.len()))
+            .is_err()
+        {
+          if meta.is_empty() {
+            *meta = std::vec::Vec::new();
+          }
+          return Err(HpackError::TableCapacityExceeded);
+        }
+
+        // Phase 2: both minimum requirements are now satisfied; optionally grow
+        // geometrically for amortized O(1) steady-state throughput, falling
+        // back to the already-reserved minimum on allocator pressure.
+        if need_meta_growth {
           let max_slots = max_entries_for_size(max_usize);
-          let min_slots = sim_count.saturating_add(1);
           let geom_slots = meta
             .len()
             .max(4)
@@ -537,20 +519,39 @@ impl<'a> DynamicTable<'a> {
               .is_ok()
           {
             geom_slots
-          } else if min_slots < geom_slots
-            && (min_slots <= meta.capacity()
-              || meta
-                .try_reserve_exact(min_slots.saturating_sub(meta.len()))
-                .is_ok())
-          {
-            min_slots
           } else {
-            return Err(HpackError::TableCapacityExceeded);
+            min_slots
           };
           meta_target = Some(chosen);
         }
 
-        plan
+        if bytes_can_append_in_place {
+          ArenaPlan::Append
+        } else if let Some(end) = need_write_end
+          && end <= arena_cap
+        {
+          let geom = bytes
+            .len()
+            .max(256)
+            .saturating_mul(2)
+            .max(end)
+            .min(arena_cap);
+          let geom_reserved = geom <= bytes.capacity()
+            || bytes
+              .try_reserve_exact(geom.saturating_sub(bytes.len()))
+              .is_ok();
+          if geom_reserved {
+            ArenaPlan::GrowAppend(geom)
+          } else if compacted_end <= bytes.len() {
+            ArenaPlan::Compact
+          } else {
+            ArenaPlan::CompactGrow(compacted_end)
+          }
+        } else if compacted_end <= bytes.len() {
+          ArenaPlan::Compact
+        } else {
+          ArenaPlan::CompactGrow(compacted_end)
+        }
       }
     };
 

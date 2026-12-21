@@ -62,9 +62,10 @@ cfg_heap! {
     Ok(())
   }
 
-  /// Resizes `vec` up to `new_len` using fallible amortized reservation so
-  /// repeated appends stay O(1) amortized while allocation failure or 32-bit
-  /// `isize::MAX` overflow returns [`HpackError::Buffer`] instead of panicking.
+  /// Resizes `vec` up to `new_len` using fallible amortized reservation with an
+  /// exact-fit fallback so repeated appends stay O(1) amortized while
+  /// constrained heaps and 32-bit `isize::MAX` boundaries still succeed
+  /// whenever `new_len` itself is representable and allocatable.
   #[inline]
   pub(crate) fn try_resize_amortized<T: Copy>(
     vec: &mut std::vec::Vec<T>,
@@ -75,9 +76,11 @@ cfg_heap! {
       if new_len > vec.capacity() {
         let additional = new_len.saturating_sub(vec.len());
         let cap = vec.capacity();
-        vec
-          .try_reserve(additional)
-          .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(new_len, cap)))?;
+        if vec.try_reserve(additional).is_err() {
+          vec
+            .try_reserve_exact(additional)
+            .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(new_len, cap)))?;
+        }
       }
       vec.resize(new_len, fill);
     }
