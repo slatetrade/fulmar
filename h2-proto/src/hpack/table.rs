@@ -100,11 +100,35 @@ fn reserve_owned_minimums(
         return Err(HpackError::TableCapacityExceeded);
       }
       let min_slots = sim.sim_count.saturating_add(1);
-      if sim.sim_count >= m.len() && min_slots > m.capacity() {
+      let need_meta_alloc = sim.sim_count >= m.len() && min_slots > m.capacity();
+      let need_bytes_alloc = need_bytes && sim.compacted_end > b.capacity();
+
+      if need_meta_alloc && need_bytes_alloc {
+        // Under allocate-copy-free reallocation, growing buffer A then B peaks at
+        // `H + max(new_a, (new_a - old_a) + new_b)`. Pick the order with the
+        // smaller peak live footprint so neither replacement blocks the other.
+        let meta_elem = core::mem::size_of::<EntryMeta>();
+        let old_m = m.capacity().saturating_mul(meta_elem);
+        let new_m = min_slots.saturating_mul(meta_elem);
+        let old_b = b.capacity();
+        let new_b = sim.compacted_end;
+        let peak_meta_first = new_m.max(new_m.saturating_sub(old_m).saturating_add(new_b));
+        let peak_bytes_first = new_b.max(new_b.saturating_sub(old_b).saturating_add(new_m));
+        if peak_bytes_first < peak_meta_first {
+          b.try_reserve_exact(sim.compacted_end.saturating_sub(b.len()))
+            .map_err(|_| HpackError::TableCapacityExceeded)?;
+          m.try_reserve_exact(min_slots.saturating_sub(m.len()))
+            .map_err(|_| HpackError::TableCapacityExceeded)?;
+        } else {
+          m.try_reserve_exact(min_slots.saturating_sub(m.len()))
+            .map_err(|_| HpackError::TableCapacityExceeded)?;
+          b.try_reserve_exact(sim.compacted_end.saturating_sub(b.len()))
+            .map_err(|_| HpackError::TableCapacityExceeded)?;
+        }
+      } else if need_meta_alloc {
         m.try_reserve_exact(min_slots.saturating_sub(m.len()))
           .map_err(|_| HpackError::TableCapacityExceeded)?;
-      }
-      if need_bytes && sim.compacted_end > b.capacity() {
+      } else if need_bytes_alloc {
         b.try_reserve_exact(sim.compacted_end.saturating_sub(b.len()))
           .map_err(|_| HpackError::TableCapacityExceeded)?;
       }

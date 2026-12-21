@@ -218,6 +218,82 @@ impl Scratch<'_> {
           (None, None) => None,
         };
 
+        // When existing scratch already has reusable capacity past `offset` and
+        // the conservative estimate exceeds it, decode directly into existing
+        // storage first (zero allocation) so strings that actually fit never
+        // trigger speculative growth (important on bump/constrained allocators).
+        if vec.capacity() > offset && maybe_target.is_none_or(|t| t > vec.capacity()) {
+          let existing_cap = vec.capacity();
+          if vec.len() < existing_cap {
+            vec.resize(existing_cap, 0);
+          }
+          if let Some(existing_slice) = vec.get_mut(offset..existing_cap) {
+            match huffman::decode(raw, existing_slice) {
+              Ok(n) => {
+                if account_field_size(
+                  decoded_list_size,
+                  already_field_bytes,
+                  n,
+                  max_header_list_size,
+                )
+                .is_err()
+                {
+                  return Ok(HuffOutcome::OverBudget(n));
+                }
+                return Ok(HuffOutcome::Fit(n));
+              }
+              Err(HpackError::Buffer(detail)) => {
+                let decoded_len = detail.needed();
+                if account_field_size(
+                  decoded_list_size,
+                  already_field_bytes,
+                  decoded_len,
+                  max_header_list_size,
+                )
+                .is_err()
+                {
+                  return Ok(HuffOutcome::OverBudget(decoded_len));
+                }
+                let Some(exact_end) = offset.checked_add(decoded_len) else {
+                  return Ok(HuffOutcome::ScratchTooSmall {
+                    decoded_len,
+                    needed_scratch: usize::MAX,
+                    have_scratch: existing_cap,
+                  });
+                };
+                if super::try_resize_amortized(vec, exact_end, 0).is_err() {
+                  if offset == 0 {
+                    **vec = std::vec::Vec::new();
+                    if super::try_resize_exact(vec, exact_end, 0).is_err() {
+                      return Ok(HuffOutcome::ScratchTooSmall {
+                        decoded_len,
+                        needed_scratch: exact_end,
+                        have_scratch: 0,
+                      });
+                    }
+                  } else {
+                    return Ok(HuffOutcome::ScratchTooSmall {
+                      decoded_len,
+                      needed_scratch: exact_end,
+                      have_scratch: existing_cap,
+                    });
+                  }
+                }
+                if let Some(slice) = vec.get_mut(offset..exact_end) {
+                  let n = huffman::decode(raw, slice)?;
+                  return Ok(HuffOutcome::Fit(n));
+                }
+                return Ok(HuffOutcome::ScratchTooSmall {
+                  decoded_len,
+                  needed_scratch: exact_end,
+                  have_scratch: vec.capacity(),
+                });
+              }
+              Err(err) => return Err(err),
+            }
+          }
+        }
+
         let reserved_target = match maybe_target {
           Some(target_end) if super::try_resize_amortized(vec, target_end, 0).is_ok() => {
             Some(target_end)
@@ -915,13 +991,30 @@ impl DecoderCore<'_> {
             && scratch.is_growable()
           {
             self.table.reclaim_slack();
-            scratch.decode_huffman_at(
+            let retry = scratch.decode_huffman_at(
               scratch_used,
               raw_val,
               decoded_list_size,
               name_len,
               self.max_header_list_size,
-            )?
+            )?;
+            if let HuffOutcome::ScratchTooSmall { decoded_len, .. } = retry
+              && scratch_used > 0
+              && let Scratch::Growable(vec) = scratch
+            {
+              // Releasing the replayable name allocation frees its bytes
+              // before allocating one exact combined scratch buffer under
+              // allocate-copy-free allocators.
+              self.replay_name_and_huffman_value(
+                vec,
+                name_replay,
+                scratch_used,
+                raw_val,
+                decoded_len,
+              )?
+            } else {
+              retry
+            }
           } else {
             val_outcome
           };
@@ -1050,6 +1143,72 @@ impl DecoderCore<'_> {
     }
 
     Ok(())
+  }
+
+  /// Releases the current scratch buffer holding a replayable name prefix,
+  /// allocates one exact buffer sized for `name_scratch + decoded_val_len`,
+  /// replays the name, and decodes the already-validated Huffman value into it.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[cold]
+  #[inline(never)]
+  fn replay_name_and_huffman_value(
+    &self,
+    vec: &mut std::vec::Vec<u8>,
+    name_replay: NameReplay<'_>,
+    name_scratch: usize,
+    raw_val: &[u8],
+    decoded_val_len: usize,
+  ) -> Result<HuffOutcome, HpackError> {
+    let Some(exact_total) = name_scratch.checked_add(decoded_val_len) else {
+      return Ok(HuffOutcome::ScratchTooSmall {
+        decoded_len: decoded_val_len,
+        needed_scratch: usize::MAX,
+        have_scratch: vec.capacity(),
+      });
+    };
+    if vec.capacity() < exact_total {
+      *vec = std::vec::Vec::new();
+    }
+    if super::try_resize_exact(vec, exact_total, 0).is_err() {
+      return Ok(HuffOutcome::ScratchTooSmall {
+        decoded_len: decoded_val_len,
+        needed_scratch: exact_total,
+        have_scratch: vec.capacity(),
+      });
+    }
+    match name_replay {
+      NameReplay::Huffman(raw_n, n) => {
+        let have = vec.len();
+        let dst = vec
+          .get_mut(..n)
+          .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(n, have)))?;
+        let decoded_n = huffman::decode(raw_n, dst)?;
+        if decoded_n != n {
+          return Err(HpackError::HuffmanPadding);
+        }
+      }
+      NameReplay::Dynamic(idx, n) => {
+        let (d_name, _) = self.table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
+        let have = vec.len();
+        let dst = vec
+          .get_mut(..n)
+          .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(n, have)))?;
+        if d_name.len() != dst.len() {
+          return Err(HpackError::InvalidIndex);
+        }
+        dst.copy_from_slice(d_name);
+      }
+      NameReplay::Static(_) | NameReplay::Raw(_) => {}
+    }
+    let have = vec.len();
+    let val_dst = vec
+      .get_mut(name_scratch..exact_total)
+      .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+        exact_total,
+        have,
+      )))?;
+    let n = huffman::decode(raw_val, val_dst)?;
+    Ok(HuffOutcome::Fit(n))
   }
 
   /// Releases dispensable scratch capacity (from conservative 2x Huffman

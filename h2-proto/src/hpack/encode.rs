@@ -165,10 +165,22 @@ cfg_heap! {
           if start == 0 && out.capacity() > 0 {
             *out = std::vec::Vec::new();
           }
-          self.table.reserve_min_for_insert(name, value)?;
-          if let Err(err) = super::try_resize_exact(out, end, 0) {
-            self.table.release_if_empty();
-            return Err(err);
+          let table_first_ok = self.table.reserve_min_for_insert(name, value).is_ok()
+            && super::try_resize_exact(out, end, 0).is_ok();
+          if !table_first_ok {
+            // Reclaim any partial table growth and try growing `out` first in
+            // case `out`'s allocate-copy-free peak is smaller before `table`
+            // grows.
+            self.table.reclaim_slack();
+            if let Err(err) = super::try_resize_exact(out, end, 0) {
+              self.table.release_if_empty();
+              return Err(err);
+            }
+            if let Err(err) = self.table.reserve_min_for_insert(name, value) {
+              out.truncate(start);
+              self.table.release_if_empty();
+              return Err(err);
+            }
           }
         }
       } else if super::try_resize_amortized(out, end, 0).is_err() {
@@ -189,31 +201,36 @@ cfg_heap! {
           Ok((written, did_insert || had_pending))
         }
         Err(HpackError::TableCapacityExceeded)
-          if did_insert && start == 0 && out.capacity() > end && !self.invalidated =>
+          if did_insert && out.capacity() > end && !self.invalidated =>
         {
-          // Caller supplied an empty `out` with dispensable excess capacity
-          // that starved this field's table insertion: reclaim excess capacity
-          // and retry once with coordinated minimums.
-          *out = std::vec::Vec::new();
+          // `out` holds dispensable excess capacity (`cap > end`) that starved
+          // this field's table insertion (even when `start > 0`): trim `out`
+          // to exact `end` (copying the prefix if nonempty) and retry once.
+          out.truncate(start);
+          if start == 0 {
+            *out = std::vec::Vec::new();
+          } else {
+            super::try_shrink_exact(out, end);
+          }
           self.table.reserve_min_for_insert(name, value)?;
           if let Err(err) = super::try_resize_exact(out, end, 0) {
             self.table.release_if_empty();
             return Err(err);
           }
           let retry_have = out.len();
-          let Some(retry_dst) = out.get_mut(0..end) else {
-            out.clear();
+          let Some(retry_dst) = out.get_mut(start..end) else {
+            out.truncate(start);
             return Err(HpackError::Buffer(BufferTooSmallDetail::new(
               end, retry_have,
             )));
           };
           match self.write_planned(name, value, plan, needed, retry_dst) {
             Ok(written) => {
-              out.truncate(written);
+              out.truncate(start.saturating_add(written));
               Ok((written, true))
             }
             Err(err) => {
-              out.clear();
+              out.truncate(start);
               Err(err)
             }
           }
