@@ -422,7 +422,8 @@ enum SchemeKind {
 enum PathKind {
   Empty,
   Asterisk,
-  OriginForm,
+  AbsoluteSingleSlash,
+  AbsoluteDoubleSlash,
   QueryOnly,
   Relative,
   Invalid,
@@ -787,16 +788,30 @@ impl HeaderValidator {
     ) {
       return Err(ValidationError::ConnectionSpecificHeader);
     }
-    // RFC 9113 §8.2.2 / RFC 9110 §10.1.4: `TE` is allowed ONLY in requests
-    // with ASCII case-insensitive `"trailers"`.
+    // RFC 9113 §8.2.2 / RFC 9110 §5.3 / §5.6.1.2 / §10.1.4: `TE` is allowed
+    // ONLY in requests and every substantive comma-separated list member MUST
+    // equal `"trailers"` ASCII case-insensitively.
     if name == b"te" {
-      if self.kind != MessageKind::Request || !value.eq_ignore_ascii_case(b"trailers") {
+      if self.kind != MessageKind::Request
+        || !is_valid_te_value(value, self.config.direction.is_outbound())
+      {
         return Err(ValidationError::InvalidTeHeader);
       }
       return Ok(());
     }
-    // RFC 9110 §7.2 / RFC 9113 §8.3.1: validate `host` and consistency with `:authority`.
-    if name == b"host" && self.kind == MessageKind::Request {
+    // RFC 9110 §6.5.1 / §7.2 / RFC 9113 §8.3.1: reject `host` in outbound
+    // trailers, and validate `host` syntax and `:authority` consistency on
+    // requests.
+    if name == b"host" {
+      if self.kind == MessageKind::Trailers {
+        if self.config.direction.is_outbound() {
+          return Err(ValidationError::InvalidHost);
+        }
+        return Ok(());
+      }
+      if self.kind != MessageKind::Request {
+        return Ok(());
+      }
       if self.saw_host {
         return Err(ValidationError::InvalidHost);
       }
@@ -823,12 +838,25 @@ impl HeaderValidator {
       }
       return Ok(());
     }
-    // RFC 9110 §5.3 / §6.5.1 / §8.6 & RFC 9113 §8.1.1: `content-length`.
+    // RFC 9110 §5.3 / §6.5.1 / §8.6 / §9.3.6 & RFC 9113 §8.1.1: `content-length`.
     if name == b"content-length" {
       if self.kind == MessageKind::Trailers {
         if self.config.direction.is_outbound() {
           return Err(ValidationError::InvalidContentLength);
         }
+        return Ok(());
+      }
+      // RFC 9110 §9.3.6: a client MUST ignore any Content-Length received in a
+      // successful (2xx) response to CONNECT (after generic RFC 9113 §8.2.1
+      // field validity has already been enforced above).
+      if self.config.direction.is_inbound()
+        && self.config.response_to_connect
+        && matches!(
+          self.kind,
+          MessageKind::Response | MessageKind::Interim | MessageKind::ResponseAny
+        )
+        && matches!(self.status, Some(200..=299))
+      {
         return Ok(());
       }
       let parsed = parse_content_length(value).ok_or(ValidationError::InvalidContentLength)?;
@@ -1097,6 +1125,24 @@ fn is_valid_userinfo(bytes: &[u8]) -> bool {
   true
 }
 
+fn is_valid_te_value(value: &[u8], outbound: bool) -> bool {
+  let mut saw_member = false;
+  for part in value.split(|&b| b == b',') {
+    let item = grammar::trim_ows(part);
+    if item.is_empty() {
+      if outbound {
+        return false;
+      }
+      continue;
+    }
+    if !item.eq_ignore_ascii_case(b"trailers") {
+      return false;
+    }
+    saw_member = true;
+  }
+  saw_member
+}
+
 fn classify_path(value: &[u8]) -> PathKind {
   if value.is_empty() {
     return PathKind::Empty;
@@ -1107,8 +1153,15 @@ fn classify_path(value: &[u8]) -> PathKind {
   let Ok(s) = core::str::from_utf8(value) else {
     return PathKind::Invalid;
   };
-  if grammar::is_valid_path_and_query(s) {
-    return PathKind::OriginForm;
+  if s.starts_with('/') {
+    if !grammar::is_valid_path_and_query(s) {
+      return PathKind::Invalid;
+    }
+    return if s.starts_with("//") {
+      PathKind::AbsoluteDoubleSlash
+    } else {
+      PathKind::AbsoluteSingleSlash
+    };
   }
   if let Some(query) = s.strip_prefix('?') {
     return if grammar::is_valid_query(query) {
@@ -1139,12 +1192,24 @@ fn check_scheme_path(
         Err(ValidationError::InvalidPath)
       }
     }
-    (SchemeKind::Http | SchemeKind::Https, PathKind::OriginForm) => Ok(()),
+    (SchemeKind::Http | SchemeKind::Https, PathKind::AbsoluteSingleSlash) => Ok(()),
+    // RFC 3986 §3.3: a path beginning with `//` is valid only when an authority
+    // component is present; without an authority it would be reparsed as an
+    // authority delimiter on URI reconstruction.
+    (_, PathKind::AbsoluteDoubleSlash) => {
+      if has_authority {
+        Ok(())
+      } else {
+        Err(ValidationError::InvalidPath)
+      }
+    }
     (
       SchemeKind::Http | SchemeKind::Https,
       PathKind::Empty | PathKind::QueryOnly | PathKind::Relative,
     ) => Err(ValidationError::InvalidPath),
-    (SchemeKind::Other, PathKind::Empty | PathKind::OriginForm | PathKind::QueryOnly) => Ok(()),
+    (SchemeKind::Other, PathKind::Empty | PathKind::AbsoluteSingleSlash | PathKind::QueryOnly) => {
+      Ok(())
+    }
     // RFC 3986 §3.3: if a URI contains an authority component, any non-empty
     // path component MUST begin with `/` (relative paths are invalid).
     (SchemeKind::Other, PathKind::Relative) => {

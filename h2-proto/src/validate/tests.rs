@@ -178,8 +178,16 @@ fn connection_specific_and_te_rules_rfc9113_8_2_2() {
     );
   }
 
-  // TE: trailers (ASCII case-insensitive per RFC 9110 §10.1.4) valid only in Request.
-  for ok_te in ["trailers", "Trailers", "TRAILERS"] {
+  // TE: trailers (ASCII case-insensitive, comma-combined per RFC 9110 §5.3/§10.1.4)
+  // valid only in Request.
+  for ok_te in [
+    "trailers",
+    "Trailers",
+    "TRAILERS",
+    "trailers, Trailers",
+    "trailers , , trailers",
+    ",trailers",
+  ] {
     check(
       MessageKind::Request,
       &[
@@ -189,11 +197,40 @@ fn connection_specific_and_te_rules_rfc9113_8_2_2() {
         ("te", ok_te),
       ],
     )
-    .expect("te: trailers allowed in request");
+    .expect("te: trailers allowed in inbound request");
   }
+  // Outbound rejects empty list elements in TE (RFC 9110 §5.6.1.1) while
+  // accepting combined non-empty trailers elements.
+  check_with(
+    MessageKind::Request,
+    ValidationConfig::outbound(),
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "/"),
+      ("te", "trailers, Trailers"),
+    ],
+  )
+  .expect("outbound combined trailers ok");
+  assert_eq!(
+    check_with(
+      MessageKind::Request,
+      ValidationConfig::outbound(),
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/"),
+        ("te", ",trailers"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidTeHeader
+  );
 
-  // TE with any other value rejected.
-  for bad_te in ["trailers, deflate", "gzip", ""] {
+  // TE with any other value or no substantive member rejected.
+  for bad_te in ["trailers, deflate", "gzip", "", ",", ",,"] {
     assert_eq!(
       check(
         MessageKind::Request,
@@ -498,6 +535,30 @@ fn path_authority_and_host_consistency_rules() {
     ],
   )
   .expect("OPTIONS * preserved with authority");
+
+  // RFC 3986 §3.3: leading `//` path rejected without authority, allowed with authority.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "foo"),
+        (":path", "//example.test/a"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidPath
+  );
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "GET"),
+      (":scheme", "foo"),
+      (":authority", "files.example"),
+      (":path", "//double/slash"),
+    ],
+  )
+  .expect("leading // allowed when authority is present");
 
   // Mismatched port or host rejected.
   assert_eq!(
@@ -986,6 +1047,43 @@ fn outbound_sender_must_rules_rfc9113_and_rfc9110() {
     check_with(MessageKind::Trailers, out, &[("content-length", "7")]).unwrap_err(),
     ValidationError::InvalidContentLength
   );
-  // Inbound trailers still tolerate content-length syntax per RFC 9110 §6.5.1.
-  check(MessageKind::Trailers, &[("content-length", "7")]).expect("inbound trailers tolerate CL");
+  // Inbound trailers still tolerate content-length and host syntax per RFC 9110 §6.5.1;
+  // outbound trailers reject both content-length and host.
+  assert_eq!(
+    check_with(MessageKind::Trailers, out, &[("host", "example.test")]).unwrap_err(),
+    ValidationError::InvalidHost
+  );
+  check(
+    MessageKind::Trailers,
+    &[("content-length", "7"), ("host", "example.test")],
+  )
+  .expect("inbound trailers tolerate CL and host");
+
+  // Inbound 2xx CONNECT responses MUST ignore malformed/conflicting Content-Length
+  // (RFC 9110 §9.3.6), while non-2xx CONNECT responses still validate it.
+  let in_connect = ValidationConfig::inbound().with_response_to_connect(true);
+  for kind in [MessageKind::Response, MessageKind::ResponseAny] {
+    let ok_200 = check_with(
+      kind,
+      in_connect,
+      &[
+        (":status", "200"),
+        ("content-length", "not-a-number"),
+        ("content-length", "99999999999999999999999999"),
+      ],
+    )
+    .expect("inbound 2xx CONNECT ignores Content-Length");
+    assert_eq!(ok_200.status_code(), Some(200));
+    assert_eq!(ok_200.content_length(), None);
+
+    assert_eq!(
+      check_with(
+        kind,
+        in_connect,
+        &[(":status", "403"), ("content-length", "not-a-number")],
+      )
+      .unwrap_err(),
+      ValidationError::InvalidContentLength
+    );
+  }
 }
