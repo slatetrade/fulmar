@@ -87,6 +87,7 @@ pub struct ValidationConfig {
   enable_connect_protocol: bool,
   direction: ValidationDirection,
   response_to_connect: bool,
+  default_scheme_port: Option<u16>,
 }
 
 impl ValidationConfig {
@@ -97,6 +98,7 @@ impl ValidationConfig {
       enable_connect_protocol: false,
       direction: ValidationDirection::Inbound,
       response_to_connect: false,
+      default_scheme_port: None,
     }
   }
 
@@ -113,6 +115,7 @@ impl ValidationConfig {
       enable_connect_protocol: false,
       direction: ValidationDirection::Outbound,
       response_to_connect: false,
+      default_scheme_port: None,
     }
   }
 
@@ -158,6 +161,23 @@ impl ValidationConfig {
   #[inline]
   pub const fn response_to_connect(&self) -> bool {
     self.response_to_connect
+  }
+
+  /// Configures a fallback default port for custom non-HTTP URI schemes
+  /// (built-in defaults already cover `http`/`ws` = `80`, `https`/`wss` = `443`,
+  /// and `ftp` = `21`) when normalizing `:authority` against `host`
+  /// (RFC 3986 §6.2.3).
+  #[must_use]
+  #[inline]
+  pub const fn with_default_scheme_port(mut self, port: Option<u16>) -> Self {
+    self.default_scheme_port = port;
+    self
+  }
+
+  /// Returns the configured fallback default port for custom non-HTTP schemes.
+  #[inline]
+  pub const fn default_scheme_port(&self) -> Option<u16> {
+    self.default_scheme_port
   }
 }
 
@@ -328,6 +348,11 @@ pub enum ValidationError {
   /// `204`, or `2xx` `CONNECT` response (RFC 9110 §5.3 / §6.5.1 / §8.6).
   #[error("invalid, prohibited, or inconsistent content-length header")]
   InvalidContentLength,
+  /// A header field ineligible for outbound trailer sections (such as
+  /// `content-type`, `content-encoding`, routing, auth, or control fields,
+  /// RFC 9110 §6.5.1) appeared in an outbound trailer block.
+  #[error("prohibited header field in outbound trailers")]
+  ProhibitedTrailerField,
 }
 
 impl ValidationError {
@@ -460,11 +485,9 @@ impl PortSnap {
     }
   }
 
-  const fn normalized(self, scheme: Option<SchemeKind>) -> Self {
-    match (scheme, self) {
-      (Some(SchemeKind::Http), Self::Num(80)) | (Some(SchemeKind::Https), Self::Num(443)) => {
-        Self::Empty
-      }
+  const fn normalized(self, default_port: Option<u16>) -> Self {
+    match (default_port, self) {
+      (Some(d), Self::Num(p)) if d == p => Self::Empty,
       (_, other) => other,
     }
   }
@@ -605,12 +628,12 @@ impl AuthoritySnap {
     })
   }
 
-  fn matches_host(&self, scheme: Option<SchemeKind>, host_header: &[u8]) -> bool {
+  fn matches_host(&self, default_port: Option<u16>, host_header: &[u8]) -> bool {
     let Some((other_host, other_port)) = split_host_port(host_header) else {
       return false;
     };
-    let a_port = self.port.normalized(scheme);
-    let b_port = PortSnap::from_digits(other_port).normalized(scheme);
+    let a_port = self.port.normalized(default_port);
+    let b_port = PortSnap::from_digits(other_port).normalized(default_port);
     a_port == b_port && self.host.eq_host(other_host)
   }
 }
@@ -629,6 +652,7 @@ pub struct HeaderValidator {
   any_pseudo: bool,
   method: Option<MethodKind>,
   scheme: Option<SchemeKind>,
+  scheme_default_port: Option<u16>,
   path: Option<PathKind>,
   authority_kind: Option<AuthorityKind>,
   authority_snap: Option<AuthoritySnap>,
@@ -636,6 +660,8 @@ pub struct HeaderValidator {
   protocol: bool,
   saw_host: bool,
   saw_nonempty_host: bool,
+  saw_te: bool,
+  saw_te_member: bool,
   content_length: Option<u64>,
 }
 
@@ -651,6 +677,7 @@ impl HeaderValidator {
       any_pseudo: false,
       method: None,
       scheme: None,
+      scheme_default_port: None,
       path: None,
       authority_kind: None,
       authority_snap: None,
@@ -658,6 +685,8 @@ impl HeaderValidator {
       protocol: false,
       saw_host: false,
       saw_nonempty_host: false,
+      saw_te: false,
+      saw_te_member: false,
       content_length: None,
     }
   }
@@ -732,14 +761,21 @@ impl HeaderValidator {
         if !is_valid_scheme(value) {
           return Err(ValidationError::InvalidScheme);
         }
-        let kind = if value.eq_ignore_ascii_case(b"http") {
-          SchemeKind::Http
+        let (kind, default_port) = if value.eq_ignore_ascii_case(b"http") {
+          (SchemeKind::Http, Some(80))
         } else if value.eq_ignore_ascii_case(b"https") {
-          SchemeKind::Https
+          (SchemeKind::Https, Some(443))
+        } else if value.eq_ignore_ascii_case(b"ws") {
+          (SchemeKind::Other, Some(80))
+        } else if value.eq_ignore_ascii_case(b"wss") {
+          (SchemeKind::Other, Some(443))
+        } else if value.eq_ignore_ascii_case(b"ftp") {
+          (SchemeKind::Other, Some(21))
         } else {
-          SchemeKind::Other
+          (SchemeKind::Other, self.config.default_scheme_port)
         };
         self.scheme = Some(kind);
+        self.scheme_default_port = default_port;
         Ok(())
       }
       b"path" => {
@@ -788,27 +824,51 @@ impl HeaderValidator {
     ) {
       return Err(ValidationError::ConnectionSpecificHeader);
     }
-    // RFC 9113 §8.2.2 / RFC 9110 §5.3 / §5.6.1.2 / §10.1.4: `TE` is allowed
-    // ONLY in requests and every substantive comma-separated list member MUST
-    // equal `"trailers"` ASCII case-insensitively.
+    // RFC 9113 §8.2.2 / RFC 9110 §5.2 / §5.3 / §5.6.1.2 / §10.1.4: `TE` is
+    // allowed ONLY in requests and every substantive comma-separated list member
+    // across all `te` field lines MUST equal `"trailers"` ASCII case-insensitively.
     if name == b"te" {
-      if self.kind != MessageKind::Request
-        || !is_valid_te_value(value, self.config.direction.is_outbound())
-      {
+      if self.kind != MessageKind::Request {
+        return Err(ValidationError::InvalidTeHeader);
+      }
+      self.saw_te = true;
+      let outbound = self.config.direction.is_outbound();
+      let mut line_member = false;
+      for part in value.split(|&b| b == b',') {
+        let item = grammar::trim_ows(part);
+        if item.is_empty() {
+          if outbound {
+            return Err(ValidationError::InvalidTeHeader);
+          }
+          continue;
+        }
+        if !item.eq_ignore_ascii_case(b"trailers") {
+          return Err(ValidationError::InvalidTeHeader);
+        }
+        line_member = true;
+        self.saw_te_member = true;
+      }
+      if outbound && !line_member {
         return Err(ValidationError::InvalidTeHeader);
       }
       return Ok(());
     }
-    // RFC 9110 §6.5.1 / §7.2 / RFC 9113 §8.3.1: reject `host` in outbound
-    // trailers, and validate `host` syntax and `:authority` consistency on
-    // requests.
-    if name == b"host" {
-      if self.kind == MessageKind::Trailers {
-        if self.config.direction.is_outbound() {
-          return Err(ValidationError::InvalidHost);
-        }
-        return Ok(());
+    // RFC 9110 §6.5.1: outbound trailer field eligibility checks.
+    if self.kind == MessageKind::Trailers && self.config.direction.is_outbound() {
+      if name == b"content-length" {
+        return Err(ValidationError::InvalidContentLength);
       }
+      if name == b"host" {
+        return Err(ValidationError::InvalidHost);
+      }
+      if is_prohibited_outbound_trailer(name) {
+        return Err(ValidationError::ProhibitedTrailerField);
+      }
+      return Ok(());
+    }
+    // RFC 9110 §7.2 / RFC 9113 §8.3.1: validate `host` syntax and `:authority`
+    // consistency on requests.
+    if name == b"host" {
       if self.kind != MessageKind::Request {
         return Ok(());
       }
@@ -828,7 +888,7 @@ impl HeaderValidator {
       }
       self.saw_nonempty_host = true;
       if let Some(ref snap) = self.authority_snap {
-        if !snap.matches_host(self.scheme, value) {
+        if !snap.matches_host(self.scheme_default_port, value) {
           return Err(ValidationError::AuthorityHostMismatch);
         }
       } else if self.config.direction.is_outbound() {
@@ -889,6 +949,9 @@ impl HeaderValidator {
     if self.status.is_some() {
       return Err(ValidationError::MisplacedPseudoHeader);
     }
+    if self.saw_te && !self.saw_te_member {
+      return Err(ValidationError::InvalidTeHeader);
+    }
     let method = self.method.ok_or(ValidationError::MissingPseudoHeader)?;
 
     if self.protocol {
@@ -938,15 +1001,18 @@ impl HeaderValidator {
     }
 
     // Standard HTTP/2 request (RFC 9113 §8.3.1): :method, :scheme, and :path
-    // are mandatory; outbound `http`/`https` requests MUST also carry a
-    // non-empty `:authority` (RFC 9110 §7.2 / RFC 9113 §8.3.1).
+    // are mandatory; outbound `http`/`https` requests MUST carry a non-empty
+    // `:authority`, and outbound authority-less non-HTTP requests MUST include
+    // an empty `host` header (RFC 9110 §7.2 / RFC 9113 §8.3.1).
     let scheme = self.scheme.ok_or(ValidationError::MissingPseudoHeader)?;
     let path = self.path.ok_or(ValidationError::MissingPseudoHeader)?;
-    if self.config.direction.is_outbound()
-      && matches!(scheme, SchemeKind::Http | SchemeKind::Https)
-      && self.authority_kind.is_none()
-    {
-      return Err(ValidationError::MissingPseudoHeader);
+    if self.config.direction.is_outbound() && self.authority_kind.is_none() {
+      if matches!(scheme, SchemeKind::Http | SchemeKind::Https) {
+        return Err(ValidationError::MissingPseudoHeader);
+      }
+      if !self.saw_host {
+        return Err(ValidationError::InvalidHost);
+      }
     }
     if let Some(auth) = self.authority_kind {
       check_scheme_authority(scheme, auth)?;
@@ -1125,22 +1191,41 @@ fn is_valid_userinfo(bytes: &[u8]) -> bool {
   true
 }
 
-fn is_valid_te_value(value: &[u8], outbound: bool) -> bool {
-  let mut saw_member = false;
-  for part in value.split(|&b| b == b',') {
-    let item = grammar::trim_ows(part);
-    if item.is_empty() {
-      if outbound {
-        return false;
-      }
-      continue;
-    }
-    if !item.eq_ignore_ascii_case(b"trailers") {
-      return false;
-    }
-    saw_member = true;
-  }
-  saw_member
+/// Returns `true` for standard HTTP fields ineligible for generation in
+/// outbound trailers (framing, routing, content-format, authentication,
+/// caching, conditionals, and response-control fields per RFC 9110 §6.5.1).
+#[inline]
+fn is_prohibited_outbound_trailer(name: &[u8]) -> bool {
+  matches!(
+    name,
+    b"age"
+      | b"authorization"
+      | b"cache-control"
+      | b"content-encoding"
+      | b"content-language"
+      | b"content-location"
+      | b"content-range"
+      | b"content-type"
+      | b"date"
+      | b"expect"
+      | b"expires"
+      | b"if-match"
+      | b"if-modified-since"
+      | b"if-none-match"
+      | b"if-range"
+      | b"if-unmodified-since"
+      | b"location"
+      | b"max-forwards"
+      | b"pragma"
+      | b"proxy-authenticate"
+      | b"proxy-authorization"
+      | b"range"
+      | b"retry-after"
+      | b"trailer"
+      | b"vary"
+      | b"warning"
+      | b"www-authenticate"
+  )
 }
 
 fn classify_path(value: &[u8]) -> PathKind {

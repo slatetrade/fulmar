@@ -199,6 +199,19 @@ fn connection_specific_and_te_rules_rfc9113_8_2_2() {
     )
     .expect("te: trailers allowed in inbound request");
   }
+  // Section-wide inbound TE: empty line followed by `te: Trailers` passes (RFC 9110 §5.2/§5.6.1.2).
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      ("te", ""),
+      ("te", "Trailers"),
+    ],
+  )
+  .expect("empty inbound te line followed by te: Trailers passes");
+
   // Outbound rejects empty list elements in TE (RFC 9110 §5.6.1.1) while
   // accepting combined non-empty trailers elements.
   check_with(
@@ -490,6 +503,31 @@ fn path_authority_and_host_consistency_rules() {
     ],
   )
   .expect("unreserved percent-encoded reg-name matches");
+
+  // Non-HTTP default port normalization (RFC 1738 §3.2 ftp=21, plus custom default port).
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "GET"),
+      (":scheme", "ftp"),
+      (":authority", "example.com:21"),
+      (":path", "/file"),
+      ("host", "example.com"),
+    ],
+  )
+  .expect("ftp default port 21 matches omitted port");
+  check_with(
+    MessageKind::Request,
+    ValidationConfig::inbound().with_default_scheme_port(Some(9000)),
+    &[
+      (":method", "GET"),
+      (":scheme", "custom"),
+      (":authority", "example.com:9000"),
+      (":path", "/file"),
+      ("host", "example.com"),
+    ],
+  )
+  .expect("custom default port matches omitted port");
 
   // Non-HTTP relative path rejected when authority is present (RFC 3986 §3.3),
   // allowed when authority is absent; empty and query-only paths allowed with authority.
@@ -975,7 +1013,20 @@ fn outbound_sender_must_rules_rfc9113_and_rfc9110() {
     .unwrap_err(),
     ValidationError::MissingPseudoHeader
   );
-  // Outbound non-HTTP request without authority (e.g. urn) allowed.
+  // Outbound non-HTTP request without :authority requires empty Host (RFC 9110 §7.2).
+  assert_eq!(
+    check_with(
+      MessageKind::Request,
+      out,
+      &[
+        (":method", "GET"),
+        (":scheme", "file"),
+        (":path", "/manual"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidHost
+  );
   check_with(
     MessageKind::Request,
     out,
@@ -983,9 +1034,10 @@ fn outbound_sender_must_rules_rfc9113_and_rfc9110() {
       (":method", "GET"),
       (":scheme", "urn"),
       (":path", "isbn:0451450523"),
+      ("host", ""),
     ],
   )
-  .expect("outbound non-http without authority allowed");
+  .expect("outbound authority-less non-http with empty host allowed");
 
   // Outbound 1xx, 204, and 2xx CONNECT responses MUST NOT carry Content-Length.
   assert_eq!(
@@ -1047,17 +1099,32 @@ fn outbound_sender_must_rules_rfc9113_and_rfc9110() {
     check_with(MessageKind::Trailers, out, &[("content-length", "7")]).unwrap_err(),
     ValidationError::InvalidContentLength
   );
-  // Inbound trailers still tolerate content-length and host syntax per RFC 9110 §6.5.1;
-  // outbound trailers reject both content-length and host.
+  // Inbound trailers still tolerate content-length, host, and content-format fields;
+  // outbound trailers reject ineligible RFC 9110 §6.5.1 fields.
   assert_eq!(
     check_with(MessageKind::Trailers, out, &[("host", "example.test")]).unwrap_err(),
     ValidationError::InvalidHost
   );
+  for bad_trailer in [
+    "content-type",
+    "content-encoding",
+    "authorization",
+    "cache-control",
+  ] {
+    assert_eq!(
+      check_with(MessageKind::Trailers, out, &[(bad_trailer, "x")]).unwrap_err(),
+      ValidationError::ProhibitedTrailerField
+    );
+  }
   check(
     MessageKind::Trailers,
-    &[("content-length", "7"), ("host", "example.test")],
+    &[
+      ("content-length", "7"),
+      ("host", "example.test"),
+      ("content-type", "text/plain"),
+    ],
   )
-  .expect("inbound trailers tolerate CL and host");
+  .expect("inbound trailers tolerate CL, host, and content-type");
 
   // Inbound 2xx CONNECT responses MUST ignore malformed/conflicting Content-Length
   // (RFC 9110 §9.3.6), while non-2xx CONNECT responses still validate it.
