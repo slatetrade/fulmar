@@ -30,6 +30,7 @@ pub(crate) mod stateless;
 pub(crate) mod status_line;
 pub(crate) mod swar;
 mod target;
+pub(crate) mod unchecked;
 mod version;
 mod view;
 
@@ -376,4 +377,113 @@ pub(crate) fn validate_field_line(
     }
   }
   swar::dispatch_with(tier, ValidateFieldLine { body, at, first })
+}
+
+/// Action returned by [`classify_strict_line_error`] for a strict field line
+/// that exited the fast cursor scan.
+pub(crate) enum StrictErrorAction {
+  /// Confirmed bare CR or bare LF at this offset (report ahead of partial/cap).
+  BareCrLf(usize),
+  /// Line did not reach CRLF before the end of `bounded`.
+  Partial,
+  /// Confirmed RFC 9112 §5 field-syntax error on a CRLF-delimited line whose
+  /// next line begins at `next_at`.
+  Deferred { next_at: usize, err: H1Error },
+}
+
+/// Single-pass cold classifier for a strict field line stopped at `stop_at`
+/// with `kind`. Resumes delimitation strictly past already-validated bytes so
+/// duplicate work stays zero while preserving exact RFC 9112 §5 diagnostic
+/// messages, offsets, and bare-CR/LF / partial / byte-cap precedence.
+#[cold]
+#[inline(never)]
+pub(crate) fn classify_strict_line_error(
+  bounded: &[u8],
+  stop_at: usize,
+  kind: unchecked::StrictStopKind,
+  first: bool,
+) -> StrictErrorAction {
+  use unchecked::StrictStopKind;
+
+  fn delimit_tail(bounded: &[u8], from: usize, err: H1Error) -> StrictErrorAction {
+    let tail = bounded.get(from..).unwrap_or_default();
+    match delimit_line(tail) {
+      LineEnd::Crlf { end, .. } => StrictErrorAction::Deferred {
+        next_at: from.saturating_add(end),
+        err,
+      },
+      LineEnd::Partial => StrictErrorAction::Partial,
+      LineEnd::Bare(off) => StrictErrorAction::BareCrLf(from.saturating_add(off)),
+    }
+  }
+
+  match kind {
+    StrictStopKind::Partial | StrictStopKind::LongValue { .. } => StrictErrorAction::Partial,
+    StrictStopKind::BareCrLf => StrictErrorAction::BareCrLf(stop_at),
+    StrictStopKind::ValueControl => delimit_tail(
+      bounded,
+      stop_at.saturating_add(1),
+      malformed(stop_at, "control byte in the field value"),
+    ),
+    StrictStopKind::NameInvalid { at_line_start } => {
+      let Some(&b) = bounded.get(stop_at) else {
+        return StrictErrorAction::Partial;
+      };
+      if at_line_start && (b == b' ' || b == b'\t') {
+        let msg = if first {
+          "whitespace between the start-line and the first field line"
+        } else {
+          "obsolete line folding"
+        };
+        return delimit_tail(bounded, stop_at.saturating_add(1), malformed(stop_at, msg));
+      }
+      if at_line_start && b == b':' {
+        return delimit_tail(
+          bounded,
+          stop_at.saturating_add(1),
+          malformed(stop_at, "empty field name"),
+        );
+      }
+      if b == b'\r' {
+        return match bounded.get(stop_at.saturating_add(1)) {
+          Some(&b'\n') => StrictErrorAction::Deferred {
+            next_at: stop_at.saturating_add(2),
+            err: malformed(stop_at, "field line has no colon"),
+          },
+          Some(_) => StrictErrorAction::BareCrLf(stop_at),
+          None => StrictErrorAction::Partial,
+        };
+      }
+      if b == b'\n' {
+        return StrictErrorAction::BareCrLf(stop_at);
+      }
+      let after = stop_at.saturating_add(1);
+      let rest = bounded.get(after..).unwrap_or_default();
+      let Some(rel) = swar::find_colon_or_eol(rest) else {
+        return StrictErrorAction::Partial;
+      };
+      let hit = after.saturating_add(rel);
+      match bounded.get(hit) {
+        Some(&b'\n') => StrictErrorAction::BareCrLf(hit),
+        Some(&b'\r') => match bounded.get(hit.saturating_add(1)) {
+          Some(&b'\n') => StrictErrorAction::Deferred {
+            next_at: hit.saturating_add(2),
+            err: malformed(hit, "field line has no colon"),
+          },
+          Some(_) => StrictErrorAction::BareCrLf(hit),
+          None => StrictErrorAction::Partial,
+        },
+        Some(&b':') => {
+          let prev_at = hit.saturating_sub(1);
+          let err = if matches!(bounded.get(prev_at), Some(b' ' | b'\t')) {
+            malformed(prev_at, "whitespace between the field name and colon")
+          } else {
+            malformed(stop_at, "field name is not a token")
+          };
+          delimit_tail(bounded, hit.saturating_add(1), err)
+        }
+        _ => StrictErrorAction::Partial,
+      }
+    }
+  }
 }

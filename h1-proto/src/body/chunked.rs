@@ -530,14 +530,18 @@ impl Decoder {
     lines: usize,
     input: &'a [u8],
   ) -> Result<(usize, Option<BodyItem<'a>>), H1Error> {
+    // Bound delimiter scanning to the remaining section budget so a bare LF or
+    // oversized run past `MAX_HEAD_BYTES` is never read and a full-cap
+    // unterminated trailer fails immediately instead of stalling a
+    // fixed-capacity receiver.
+    let remaining_budget = MAX_HEAD_BYTES.saturating_sub(bytes);
+    let bounded = input
+      .get(..input.len().min(remaining_budget))
+      .unwrap_or(input);
     let tier = Tier::current();
-    let (body, end) = match delimit_line_with(tier, input) {
+    let (body, end) = match delimit_line_with(tier, bounded) {
       LineEnd::Crlf { body, end } => (body, end),
-      // The section is bounded whether or not its lines terminate, so a peer
-      // cannot hold the connection open by never closing one. Measured the same
-      // way the chunk-size line's budget is — the terminator's first byte is
-      // not line content — so where a read split cannot decide the answer.
-      LineEnd::Partial if bytes.saturating_add(unterminated_len(input)) > MAX_HEAD_BYTES => {
+      LineEnd::Partial if input.len() >= remaining_budget => {
         return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
       }
       LineEnd::Partial => return Ok((0, None)),
@@ -553,6 +557,11 @@ impl Decoder {
     if body.is_empty() {
       self.stage = Stage::Complete;
       return Ok((end, None));
+    }
+    // A non-empty trailer line consuming the full budget leaves zero bytes for
+    // the closing empty line, so no legal completion fits within `MAX_HEAD_BYTES`.
+    if bytes >= MAX_HEAD_BYTES {
+      return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
     }
 
     let lines = lines.saturating_add(1);
@@ -660,28 +669,7 @@ const HEX_LUT: [u8; 256] = build_hex_lut!(
 /// produces exact diagnostics, offsets, and extension/partial handling.
 #[inline]
 pub(super) fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, &[u8], usize)> {
-  let (&first_byte, mut tail) = input.split_first()?;
-  let mut size = hex_value(first_byte)?;
-  let mut digits = 1usize;
-  loop {
-    let (&byte, next) = tail.split_first()?;
-    if let Some(value) = hex_value(byte) {
-      if digits == MAX_CHUNK_SIZE_DIGITS {
-        return None;
-      }
-      size = (size << 4) | value;
-      digits = digits.wrapping_add(1);
-      tail = next;
-    } else if byte == b'\r' {
-      let (&lf, after_crlf) = next.split_first()?;
-      if lf == b'\n' {
-        return Some((size, after_crlf, digits.wrapping_add(2)));
-      }
-      return None;
-    } else {
-      return None;
-    }
-  }
+  crate::head::unchecked::parse_plain_chunk_size_fast(input, &HEX_LUT)
 }
 
 /// Outlined full RFC 9112 §7.1 chunk-size line parser for partial lines,
@@ -1563,6 +1551,53 @@ mod heap_tests {
     assert!(matches!(
       run(&[too_big.as_slice()]),
       Err(BodyFault::Violation(H1Error::HeadTooLarge(_)))
+    ));
+
+    // Exact-cap valid trailer section (field + closing CRLF == MAX_HEAD_BYTES)
+    // succeeds both in one read and when the final CRLF splits at cap - 1.
+    let mut exact = std::vec::Vec::with_capacity(3 + MAX_HEAD_BYTES);
+    exact.extend_from_slice(b"0\r\nX: ");
+    exact.resize(3 + MAX_HEAD_BYTES - 4, b'a');
+    exact.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(exact.len(), 3 + MAX_HEAD_BYTES);
+    assert_eq!(decode(&[exact.as_slice()]).unwrap().trailers.len(), 1);
+    let split_at = exact.len() - 1;
+    assert_eq!(
+      decode(&[&exact[..split_at], &exact[split_at..]])
+        .unwrap()
+        .trailers
+        .len(),
+      1
+    );
+
+    // Unterminated trailer at exact cap (both plain and trailing lone CR) must
+    // fail immediately with HeadTooLarge instead of stalling a fixed buffer.
+    let mut full_plain = std::vec::Vec::with_capacity(3 + MAX_HEAD_BYTES);
+    full_plain.extend_from_slice(b"0\r\n");
+    full_plain.resize(3 + MAX_HEAD_BYTES, b'a');
+    assert!(matches!(
+      run(&[full_plain.as_slice()]),
+      Err(BodyFault::Violation(H1Error::HeadTooLarge(MAX_HEAD_BYTES)))
+    ));
+    let mut full_cr = full_plain.clone();
+    *full_cr.last_mut().unwrap() = b'\r';
+    assert!(matches!(
+      run(&[full_cr.as_slice()]),
+      Err(BodyFault::Violation(H1Error::HeadTooLarge(MAX_HEAD_BYTES)))
+    ));
+
+    // Bare LF beyond MAX_HEAD_BYTES must yield HeadTooLarge consistently across
+    // one read and a split immediately before that LF.
+    let mut bare_past_cap = full_plain;
+    bare_past_cap.push(b'\n');
+    assert!(matches!(
+      run(&[bare_past_cap.as_slice()]),
+      Err(BodyFault::Violation(H1Error::HeadTooLarge(MAX_HEAD_BYTES)))
+    ));
+    let cap_split = bare_past_cap.len() - 1;
+    assert!(matches!(
+      run(&[&bare_past_cap[..cap_split], &bare_past_cap[cap_split..]]),
+      Err(BodyFault::Violation(H1Error::HeadTooLarge(MAX_HEAD_BYTES)))
     ));
   }
 

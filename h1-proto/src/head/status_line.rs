@@ -14,6 +14,7 @@
 use super::{
   StartLine, malformed, split_before_sp, strip_crlf,
   swar::validate_field_value,
+  unchecked,
   version::{Version, parse_version},
 };
 use crate::{error::H1Error, grammar::is_field_vchar};
@@ -80,9 +81,7 @@ pub(crate) fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> 
 /// CRLF).
 #[inline]
 pub(crate) fn parse_status_line_body(body: &[u8]) -> Result<StatusLine<'_>, H1Error> {
-  if body == b"HTTP/1.1 200 OK"
-    && let Some(reason) = body.get(13..15)
-  {
+  if let Some(reason) = unchecked::match_http11_200_ok_body(body) {
     return Ok(StatusLine {
       version: Version::Http11,
       code: 200,

@@ -14,3 +14,4 @@
 # The first entry is the canary: its module of deliberate defects is what each
 # gate runs to prove that it can fail.
 unsafe-canary defects
+h1-proto head::unchecked

@@ -1,31 +1,11 @@
-//! Pure-safe 64-bit SWAR scanners and lookup tables for HTTP/1.1 head and
+//! 64-bit SWAR / SIMD scanners and lookup tables for HTTP/1.1 head and
 //! chunked-body parsing.
 //!
-//! Every primitive works over borrowed slices using `slice::as_chunks::<8>()`
-//! and `u64::from_le_bytes`, with zero unsafe code, zero indexing, and zero
-//! panicking arithmetic. Little-endian decoding keeps the lowest matching byte
-//! lane in the least-significant bits on every target endianness so
-//! `trailing_zeros() >> 3` always names the exact first matching byte offset.
+//! Low-level pointer-walk SWAR primitives live in `head::unchecked`; this
+//! module owns the lookup tables, SIMD tier dispatch (`memspan`), and
+//! case-insensitive key-field comparisons.
 
-use super::status_line::is_reason_byte;
-
-/// Low bit set in every byte lane of a `u64`.
-const LO: u64 = 0x0101_0101_0101_0101;
-
-/// High bit set in every byte lane of a `u64`.
-const HI: u64 = 0x8080_8080_8080_8080;
-
-/// Lower seven bits set in every byte lane of a `u64`.
-const LOW_7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-
-/// Splat of SP (`0x20`) across all eight byte lanes of a `u64`.
-const SP_SPLAT: u64 = 0x2020_2020_2020_2020;
-
-/// Splat of CR (`0x0D`) across all eight byte lanes of a `u64`.
-const CR_SPLAT: u64 = 0x0D0D_0D0D_0D0D_0D0D;
-
-/// Splat of LF (`0x0A`) across all eight byte lanes of a `u64`.
-const LF_SPLAT: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+use super::unchecked;
 
 /// Builds a 256-entry `[bool; 256]` lookup table from
 /// `crate::grammar::is_token_byte` without slice indexing so the table stays
@@ -90,7 +70,7 @@ const fn is_reg_name_fast_byte(b: u8) -> bool {
 /// Every byte after the leading `/` of an origin-form request-target without
 /// `%` is valid iff every byte belongs to this set: bytes before the first `?`
 /// are `PATH` (a subset of `QUERY`), and the first `?` transitions to `QUERY`.
-const fn is_origin_fast_byte(b: u8) -> bool {
+pub(super) const fn is_origin_fast_byte(b: u8) -> bool {
   is_reg_name_fast_byte(b) || matches!(b, b':' | b'@' | b'/' | b'?')
 }
 
@@ -140,7 +120,7 @@ const REG_NAME_LUT: [bool; 256] = build_byte_lut!(
 );
 
 /// 256-byte lookup table for literal RFC 3986 `origin-form` tail bytes.
-const ORIGIN_FAST_LUT: [bool; 256] = build_byte_lut!(
+pub(super) const ORIGIN_FAST_LUT: [bool; 256] = build_byte_lut!(
   is_origin_fast_byte,
   0x00,
   0x10,
@@ -166,39 +146,16 @@ fn is_reg_name_lut(b: u8) -> bool {
   REG_NAME_LUT.get(usize::from(b)).copied().unwrap_or(false)
 }
 
-/// Fast lookup in [`ORIGIN_FAST_LUT`].
-#[inline(always)]
-fn is_origin_lut(b: u8) -> bool {
-  ORIGIN_FAST_LUT
-    .get(usize::from(b))
-    .copied()
-    .unwrap_or(false)
-}
-
 /// Returns `true` if `bytes` is a provably valid RFC 9112 §3.2.1 `origin-form`
 /// request-target with no `%`-escapes. Returns `false` for invalid targets AND
 /// for valid targets containing `%XX` escapes (callers fall back to
 /// `is_valid_path_and_query`).
-#[inline]
+#[inline(always)]
 pub(crate) fn is_origin_fast_bytes(bytes: &[u8]) -> bool {
-  let Some((&first, tail)) = bytes.split_first() else {
-    return false;
-  };
-  if first != b'/' {
-    return false;
-  }
-  let (quads, rem) = tail.as_chunks::<4>();
-  for &[a, b, c, d] in quads {
-    if !(is_origin_lut(a) & is_origin_lut(b) & is_origin_lut(c) & is_origin_lut(d)) {
-      return false;
-    }
-  }
-  for &b in rem {
-    if !is_origin_lut(b) {
-      return false;
-    }
-  }
-  true
+  matches!(
+    unchecked::scan_strict_origin_fast(bytes),
+    unchecked::StrictOriginScan::Complete(_)
+  )
 }
 
 /// Returns `true` if `bytes` is a provably valid non-empty RFC 3986 §3.2.2
@@ -396,20 +353,6 @@ pub(crate) fn eq_ascii_transfer_encoding(bytes: &[u8]) -> bool {
     })
 }
 
-/// Sets bit 7 of the lowest byte lane in `word` that equals zero and clears
-/// bit 7 of every lane strictly below it.
-#[inline]
-const fn has_zero_byte(word: u64) -> u64 {
-  word.wrapping_sub(LO) & !word & HI
-}
-
-/// Converts a non-zero SWAR bit-7 lane mask into the 0..=7 byte offset of its
-/// lowest matching lane.
-#[inline]
-fn first_lane(mask: u64) -> usize {
-  usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0)
-}
-
 /// Hoisted SIMD dispatch tier (`memspan::Tier` when `feature = "memspan"` is
 /// enabled; zero-sized token otherwise).
 #[derive(Copy, Clone)]
@@ -440,6 +383,9 @@ pub(crate) trait Scan: Copy {
   /// Finds the first occurrence of `needle` in `bytes`.
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize>;
 
+  /// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes`.
+  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize>;
+
   /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`.
   fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize>;
 
@@ -450,6 +396,10 @@ pub(crate) trait Scan: Copy {
   /// Returns the leading run length of RFC 9110 §5.5 field-value content bytes
   /// (`HTAB / SP / VCHAR / obs-text`, stopping at `\r`, `\n`, CTL, or DEL).
   fn skip_field_content(self, bytes: &[u8]) -> usize;
+
+  /// Unpeeled continuation of [`skip_field_content`](Self::skip_field_content)
+  /// for field values already proven longer than the short-value prefix.
+  fn skip_field_content_long(self, bytes: &[u8]) -> usize;
 
   /// Validates every byte in `bytes` as RFC 9110 §5.5 field-value content.
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize>;
@@ -481,37 +431,47 @@ struct SwarScan;
 
 #[cfg(not(feature = "memspan"))]
 impl Scan for SwarScan {
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
     find_byte_swar(bytes, needle)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
+    find_colon_or_eol_swar(bytes)
+  }
+
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize> {
     find_cr_or_lf_swar(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_tchar(self, bytes: &[u8]) -> usize {
     first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len())
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_field_content(self, bytes: &[u8]) -> usize {
     skip_field_content_swar(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  fn skip_field_content_long(self, bytes: &[u8]) -> usize {
+    skip_field_content_swar(bytes)
+  }
+
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
     validate_field_value_swar(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize> {
     first_non_token_byte_unrolled(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn token_end_fast(self, bytes: &[u8], at: usize) -> Option<usize> {
     let rest = bytes.get(at..)?;
     let run = first_non_token_byte(rest).unwrap_or(rest.len());
@@ -522,7 +482,7 @@ impl Scan for SwarScan {
     }
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_ows(self, bytes: &[u8], at: usize) -> usize {
     let Some(rest) = bytes.get(at..) else {
       return at;
@@ -542,10 +502,10 @@ struct MemspanScan<S>(S);
 
 #[cfg(feature = "memspan")]
 impl<S: memspan::Scanner> Scan for MemspanScan<S> {
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
-    if self.0.kind() == memspan::TierKind::Neon {
-      let Some((prefix, tail)) = bytes.split_first_chunk::<NEON_FIND_BYTE_PEEL>() else {
+    if self.0.kind() != memspan::TierKind::Avx2 {
+      let Some((prefix, tail)) = bytes.split_first_chunk::<FIND_BYTE_PEEL>() else {
         return find_byte_swar(bytes, needle);
       };
       if let Some(pos) = find_byte_swar(prefix, needle) {
@@ -556,7 +516,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       } else {
         self.0.skip_until(tail, needle)?
       };
-      return Some(NEON_FIND_BYTE_PEEL.wrapping_add(pos));
+      return Some(FIND_BYTE_PEEL.wrapping_add(pos));
     }
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return find_byte_swar(bytes, needle);
@@ -564,7 +524,29 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     self.0.skip_until(bytes, needle)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
+    if self.0.kind() != memspan::TierKind::Avx2 {
+      let Some((prefix, tail)) = bytes.split_first_chunk::<FIND_BYTE_PEEL>() else {
+        return find_colon_or_eol_swar(bytes);
+      };
+      if let Some(pos) = find_colon_or_eol_swar(prefix) {
+        return Some(pos);
+      }
+      let pos = if tail.len() < MEMSPAN_SCAN_MIN {
+        find_colon_or_eol_swar(tail)?
+      } else {
+        self.0.skip_until(tail, *b":\r\n")?
+      };
+      return Some(FIND_BYTE_PEEL.wrapping_add(pos));
+    }
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return find_colon_or_eol_swar(bytes);
+    }
+    self.0.skip_until(bytes, *b":\r\n")
+  }
+
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize> {
     if self.0.kind() == memspan::TierKind::Neon {
       let Some((prefix, tail)) = bytes.split_first_chunk::<NEON_FIND_EOL_PEEL>() else {
@@ -580,13 +562,16 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       };
       return Some(NEON_FIND_EOL_PEEL.wrapping_add(pos));
     }
+    if self.0.kind() == memspan::TierKind::Avx512 && bytes.len() < 64 {
+      return find_cr_or_lf_swar(bytes);
+    }
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return find_cr_or_lf_swar(bytes);
     }
     self.0.skip_until(bytes, *b"\r\n")
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_tchar(self, bytes: &[u8]) -> usize {
     if self.0.kind() == memspan::TierKind::Avx2 {
       if bytes.len() < MEMSPAN_SCAN_MIN {
@@ -613,7 +598,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     TCHAR_LUT_PEEL.wrapping_add(tail_run)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_field_content(self, bytes: &[u8]) -> usize {
     if self.0.kind() == memspan::TierKind::Avx512 {
       // Undelimited strict-head value scans pass the entire remaining head
@@ -641,7 +626,15 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     self.0.skip_field_content(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  fn skip_field_content_long(self, bytes: &[u8]) -> usize {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return skip_field_content_swar(bytes);
+    }
+    self.0.skip_field_content(bytes)
+  }
+
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return validate_field_value_swar(bytes);
@@ -654,13 +647,13 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     }
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize> {
     let run = self.skip_tchar(bytes);
     (run < bytes.len()).then_some(run)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn token_end_fast(self, bytes: &[u8], at: usize) -> Option<usize> {
     let rest = bytes.get(at..)?;
     let run = self.skip_tchar(rest);
@@ -671,7 +664,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     }
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_ows(self, bytes: &[u8], at: usize) -> usize {
     let Some(rest) = bytes.get(at..) else {
       return at;
@@ -699,14 +692,14 @@ struct Bridge<F>(F);
 impl<F: WithScan> memspan::WithTier for Bridge<F> {
   type Output = F::Output;
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn call<S: memspan::Scanner>(self, scan: S) -> Self::Output {
     self.0.call(MemspanScan(scan))
   }
 }
 
 /// Enters the active SIMD region once and runs `f` with a zero-sized [`Scan`].
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn dispatch<F: WithScan>(f: F) -> F::Output {
   #[cfg(feature = "memspan")]
   {
@@ -719,7 +712,7 @@ pub(crate) fn dispatch<F: WithScan>(f: F) -> F::Output {
 }
 
 /// Enters `tier`'s SIMD region once and runs `f` with a zero-sized [`Scan`].
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn dispatch_with<F: WithScan>(tier: Tier, f: F) -> F::Output {
   #[cfg(feature = "memspan")]
   {
@@ -735,7 +728,7 @@ pub(crate) fn dispatch_with<F: WithScan>(tier: Tier, f: F) -> F::Output {
 /// Runs `f` inside the compile-time baseline SIMD region with zero runtime
 /// tier detection or cross-feature transitions, for tiny heads and 1–2 header
 /// slices.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn dispatch_baseline<F: WithScan>(f: F) -> F::Output {
   #[cfg(feature = "memspan")]
   {
@@ -748,25 +741,9 @@ pub(crate) fn dispatch_baseline<F: WithScan>(f: F) -> F::Output {
 }
 
 /// Finds the first occurrence of `needle` in `bytes` using 64-bit SWAR.
-#[inline]
+#[inline(always)]
 pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
-  let splat = u64::from(needle).wrapping_mul(LO);
-  let (chunks, tail) = bytes.as_chunks::<8>();
-  let mut base = 0usize;
-  for chunk in chunks {
-    let mask = has_zero_byte(u64::from_le_bytes(*chunk) ^ splat);
-    if mask != 0 {
-      return Some(base.wrapping_add(first_lane(mask)));
-    }
-    base = base.wrapping_add(8);
-  }
-  for &b in tail {
-    if b == needle {
-      return Some(base);
-    }
-    base = base.wrapping_add(1);
-  }
-  None
+  unchecked::find_byte_swar_fast(bytes, needle)
 }
 
 /// Minimum slice length before byte, CR/LF, token, and field-value scans enter
@@ -787,10 +764,11 @@ const AVX512_FIELD_CONTENT_PEEL: usize = 64;
 #[cfg(feature = "memspan")]
 const TCHAR_LUT_PEEL: usize = 32;
 
-/// Leading bytes peeled through 64-bit SWAR before entering NEON `skip_until`
-/// for single-byte searches (`:` in header lines and `SP` in start lines).
+/// Leading bytes peeled through 64-bit SWAR before entering `skip_until` for
+/// single-byte searches (`:` in header lines and `SP` in start lines) on
+/// non-AVX2 tiers (NEON, AVX-512, SSE2, scalar).
 #[cfg(feature = "memspan")]
-const NEON_FIND_BYTE_PEEL: usize = 32;
+const FIND_BYTE_PEEL: usize = 32;
 
 /// Leading bytes peeled through 64-bit SWAR before entering NEON `skip_until`
 /// for `\r`/`\n` line delimitation, keeping typical 20–48 B HTTP header lines
@@ -847,21 +825,21 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     }
     let baseline = memspan::Tier::baseline();
     if baseline.kind() == memspan::TierKind::Neon {
-      let Some((prefix, tail)) = bytes.split_first_chunk::<NEON_FIND_BYTE_PEEL>() else {
+      let Some((prefix, tail)) = bytes.split_first_chunk::<FIND_BYTE_PEEL>() else {
         return find_byte_swar(bytes, needle);
       };
       if let Some(pos) = find_byte_swar(prefix, needle) {
         return Some(pos);
       }
       if tail.len() < MEMSPAN_SCAN_MIN {
-        return find_byte_swar(tail, needle).map(|pos| NEON_FIND_BYTE_PEEL.wrapping_add(pos));
+        return find_byte_swar(tail, needle).map(|pos| FIND_BYTE_PEEL.wrapping_add(pos));
       }
       return baseline
         .dispatch(FindByteBaseline {
           bytes: tail,
           needle,
         })
-        .map(|pos| NEON_FIND_BYTE_PEEL.wrapping_add(pos));
+        .map(|pos| FIND_BYTE_PEEL.wrapping_add(pos));
     }
     if bytes.len() > MEMSPAN_BASELINE_WINDOW {
       let (head, tail) = bytes
@@ -886,26 +864,17 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
   }
 }
 
+/// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes` using 64-bit
+/// SWAR.
+#[inline(always)]
+fn find_colon_or_eol_swar(bytes: &[u8]) -> Option<usize> {
+  unchecked::find_colon_or_eol_swar_fast(bytes)
+}
+
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes` using 64-bit SWAR.
-#[inline]
+#[inline(always)]
 fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
-  let (chunks, tail) = bytes.as_chunks::<8>();
-  let mut base = 0usize;
-  for chunk in chunks {
-    let word = u64::from_le_bytes(*chunk);
-    let mask = has_zero_byte(word ^ CR_SPLAT) | has_zero_byte(word ^ LF_SPLAT);
-    if mask != 0 {
-      return Some(base.wrapping_add(first_lane(mask)));
-    }
-    base = base.wrapping_add(8);
-  }
-  for &b in tail {
-    if b == b'\r' || b == b'\n' {
-      return Some(base);
-    }
-    base = base.wrapping_add(1);
-  }
-  None
+  unchecked::find_cr_or_lf_swar_fast(bytes)
 }
 
 /// Returns the leading run length of RFC 9110 §5.5 field-value content bytes
@@ -915,6 +884,31 @@ fn skip_field_content_swar(bytes: &[u8]) -> usize {
   match validate_field_value_swar(bytes) {
     Ok(()) => bytes.len(),
     Err(pos) => pos,
+  }
+}
+
+/// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes`.
+#[inline]
+pub(crate) fn find_colon_or_eol(bytes: &[u8]) -> Option<usize> {
+  #[cfg(feature = "memspan")]
+  {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return find_colon_or_eol_swar(bytes);
+    }
+    struct FindColonOrEol<'a>(&'a [u8]);
+    impl WithScan for FindColonOrEol<'_> {
+      type Output = Option<usize>;
+
+      #[inline(always)]
+      fn call<S: Scan>(self, scan: S) -> Option<usize> {
+        scan.find_colon_or_eol(self.0)
+      }
+    }
+    dispatch(FindColonOrEol(bytes))
+  }
+  #[cfg(not(feature = "memspan"))]
+  {
+    find_colon_or_eol_swar(bytes)
   }
 }
 
@@ -954,43 +948,9 @@ pub(crate) fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
 /// Validates that every byte in `bytes` is a legal RFC 9110 §5.5 field value
 /// byte (or RFC 9112 §4 reason-phrase byte): `0x09 | 0x20..=0x7E | 0x80..=0xFF`,
 /// using 64-bit SWAR.
-///
-/// Returns the exact offset of the first disallowed byte (`0x00..=0x08`,
-/// `0x0A..=0x1F`, or `0x7F`) on failure. Each 8-byte word check is carry- and
-/// borrow-free across lanes:
-/// - `((low | HI) - 0x20)` clears bit 7 iff `(b & 0x7F) < 0x20` without ever
-///   borrowing from a neighbouring lane;
-/// - `(low + 0x01)` sets bit 7 iff `(b & 0x7F) == 0x7F` without ever carrying
-///   into a neighbouring lane;
-/// - masking with `!word & HI` excludes `obs-text` (`0x80..=0xFF`).
-///
-/// When any lane triggers (either a disallowed byte or the rare HTAB `0x09`),
-/// the 8-byte chunk is inspected byte-by-byte so HTAB passes and the exact
-/// first disallowed offset is returned.
-#[inline]
+#[inline(always)]
 pub(crate) fn validate_field_value_swar(bytes: &[u8]) -> Result<(), usize> {
-  let (chunks, tail) = bytes.as_chunks::<8>();
-  let mut base = 0usize;
-  for chunk in chunks {
-    let word = u64::from_le_bytes(*chunk);
-    let low = word & LOW_7;
-    let flagged = (!((low | HI).wrapping_sub(SP_SPLAT)) | low.wrapping_add(LO)) & !word & HI;
-    if flagged != 0 {
-      for (i, &b) in chunk.iter().enumerate() {
-        if !is_reason_byte(b) {
-          return Err(base.wrapping_add(i));
-        }
-      }
-    }
-    base = base.wrapping_add(8);
-  }
-  for &b in tail {
-    if !is_reason_byte(b) {
-      return Err(base);
-    }
-    base = base.wrapping_add(1);
-  }
-  Ok(())
+  unchecked::validate_field_value_swar_fast(bytes)
 }
 
 /// Validates RFC 9110 §5.5 field-value bytes using a hoisted [`Tier`].
@@ -1045,36 +1005,9 @@ pub(crate) fn first_non_token_byte(bytes: &[u8]) -> Option<usize> {
 /// Four-byte unrolled `TCHAR_LUT` scan for field names shorter than
 /// `MEMSPAN_SCAN_MIN` or SWAR-only builds, combining four table lookups per
 /// branch.
-#[inline]
+#[inline(always)]
 fn first_non_token_byte_unrolled(bytes: &[u8]) -> Option<usize> {
-  let (quads, tail) = bytes.as_chunks::<4>();
-  let mut base = 0usize;
-  for &[a, b, c, d] in quads {
-    if !(is_token_byte_fast(a)
-      & is_token_byte_fast(b)
-      & is_token_byte_fast(c)
-      & is_token_byte_fast(d))
-    {
-      if !is_token_byte_fast(a) {
-        return Some(base);
-      }
-      if !is_token_byte_fast(b) {
-        return Some(base.wrapping_add(1));
-      }
-      if !is_token_byte_fast(c) {
-        return Some(base.wrapping_add(2));
-      }
-      return Some(base.wrapping_add(3));
-    }
-    base = base.wrapping_add(4);
-  }
-  for &b in tail {
-    if !is_token_byte_fast(b) {
-      return Some(base);
-    }
-    base = base.wrapping_add(1);
-  }
-  None
+  unchecked::first_non_token_byte_fast(bytes, &TCHAR_LUT)
 }
 
 /// Returns the offset of the first non-`tchar` byte in `bytes`, or `None` if
@@ -1663,7 +1596,7 @@ mod tests {
         Option<usize>,
       );
 
-      #[inline(always)]
+      #[inline]
       fn call<S: Scan>(self, scan: S) -> Self::Output {
         (
           scan.skip_tchar(self.0),
@@ -1672,6 +1605,16 @@ mod tests {
           scan.find_byte(self.0, b':'),
           scan.find_cr_or_lf(self.0),
         )
+      }
+    }
+
+    struct ProbeColonOrEol<'a>(&'a [u8]);
+    impl WithScan for ProbeColonOrEol<'_> {
+      type Output = Option<usize>;
+
+      #[inline]
+      fn call<S: Scan>(self, scan: S) -> Self::Output {
+        scan.find_colon_or_eol(self.0)
       }
     }
 
@@ -1687,6 +1630,8 @@ mod tests {
         dispatch_baseline(Probe(slice)),
         (len, len, Ok(()), None, None)
       );
+      assert_eq!(dispatch(ProbeColonOrEol(slice)), None);
+      assert_eq!(dispatch_baseline(ProbeColonOrEol(slice)), None);
       for pos in [
         0usize,
         1,
@@ -1713,6 +1658,7 @@ mod tests {
           let expected_fc = if stop == b':' { len } else { pos };
           let expected_val = if stop == b':' { Ok(()) } else { Err(pos) };
           let expected_colon = (stop == b':').then_some(pos);
+          let expected_colon_or_eol = matches!(stop, b':' | b'\r' | b'\n').then_some(pos);
           let expected_eol = matches!(stop, b'\r' | b'\n').then_some(pos);
           let expected = (pos, expected_fc, expected_val, expected_colon, expected_eol);
           assert_eq!(
@@ -1724,6 +1670,16 @@ mod tests {
             dispatch_baseline(Probe(&buf[..len])),
             expected,
             "baseline len={len} pos={pos} stop={stop:#04x}"
+          );
+          assert_eq!(
+            dispatch(ProbeColonOrEol(&buf[..len])),
+            expected_colon_or_eol,
+            "dispatch colon_or_eol len={len} pos={pos} stop={stop:#04x}"
+          );
+          assert_eq!(
+            dispatch_baseline(ProbeColonOrEol(&buf[..len])),
+            expected_colon_or_eol,
+            "baseline colon_or_eol len={len} pos={pos} stop={stop:#04x}"
           );
         }
       }

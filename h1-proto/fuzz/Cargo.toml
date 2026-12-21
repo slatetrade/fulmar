@@ -1,0 +1,43 @@
+[package]
+name = "h1-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+h1-proto = { path = "..", features = ["std", "memspan"] }
+
+[[bin]]
+name = "parse_request_head"
+path = "fuzz_targets/parse_request_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_response_head"
+path = "fuzz_targets/parse_response_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stateless_chunked"
+path = "fuzz_targets/stateless_chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connection_handle"
+path = "fuzz_targets/connection_handle.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: not a member of the fulmar workspace.
+[workspace]
