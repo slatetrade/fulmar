@@ -11,7 +11,7 @@ use std::{collections::VecDeque, string::String, vec::Vec};
 use super::{
   QpackError,
   dynamic_table::{
-    DynamicTable, InsertJournal, MAX_DYNAMIC_TABLE_CAPACITY, MAX_QPACK_STRING_LEN,
+    DynamicTable, ENTRY_OVERHEAD, InsertJournal, MAX_DYNAMIC_TABLE_CAPACITY, MAX_QPACK_STRING_LEN,
     decode_required_insert_count, encode_required_insert_count, entry_size,
   },
   encode::EncodeError,
@@ -67,6 +67,15 @@ const MAX_TOTAL_UNACKED_REFS: usize = 2048;
 /// calls, kept separate from the protocol `SETTINGS_QPACK_BLOCKED_STREAMS`
 /// budget.
 const MAX_READY_PARKED_STREAMS: usize = 64;
+
+/// Upper bound on decoder-stream instructions held pending confirmation of an
+/// unconsumed in-flight encoder or field-section transmit (RFC 9204 §4.4).
+const MAX_DEFERRED_DECODER_INSTRS: usize = 256;
+
+/// Bounded FIFO of recently peer-cancelled stream IDs remembered by
+/// [`QpackEncoder`] so subsequent encodes on those streams avoid dynamic
+/// references even outside a live `Connection` stream entry (RFC 9204 §2.2.2.2).
+const MAX_CANCELLED_STREAMS_MEMO: usize = 64;
 
 /// Decoded RFC 9204 §4.5.1 QPACK field-section prefix.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -142,15 +151,56 @@ pub fn parse_dynamic_prefix(
   })
 }
 
+/// Outcome of decoding one QPACK string literal within a remaining decoded-byte
+/// budget, avoiding oversized temporary allocations while still validating
+/// wire Huffman coding.
+enum DecodedString<'a> {
+  Borrowed(&'a [u8]),
+  Owned(Vec<u8>),
+  /// Wire-valid literal that exceeded the remaining local decoded budget (or
+  /// arrived after an earlier local limit).
+  OverBudget,
+}
+
+impl DecodedString<'_> {
+  fn as_bytes(&self) -> Option<&[u8]> {
+    match self {
+      Self::Borrowed(s) => Some(s),
+      Self::Owned(v) => Some(v.as_slice()),
+      Self::OverBudget => None,
+    }
+  }
+}
+
+/// Remaining byte budget for the next literal string inside
+/// [`decode_field_section_body`], or `None` once a local limit has already
+/// triggered or the fixed per-line / name overhead leaves no room.
+#[inline]
+fn remaining_string_budget(
+  local_err: bool,
+  line_count: usize,
+  decoded_bytes: usize,
+  overhead: usize,
+) -> Option<usize> {
+  if local_err || line_count >= MAX_DECODED_FIELD_LINES {
+    return None;
+  }
+  let used = decoded_bytes.checked_add(overhead)?;
+  MAX_DECODED_FIELD_SECTION_BYTES.checked_sub(used)
+}
+
 /// Decodes a prefixed string (raw or Huffman-coded) from `input[*pos..]`,
-/// advancing `*pos`. Returns raw decoded octets so wire Huffman validation
-/// always precedes UTF-8 representation checks.
-fn decode_string_bytes(
-  input: &[u8],
+/// advancing `*pos`. Borrows raw literals directly from `input` with zero
+/// allocation and caps Huffman output materialization by `max_bytes` while
+/// continuing full wire Huffman validation so protocol errors retain
+/// precedence over [`DynamicDecodeError::LocalLimit`].
+fn decode_string_bounded<'a>(
+  input: &'a [u8],
   pos: &mut usize,
   prefix_bits: u32,
   huff_mask: u8,
-) -> Result<Vec<u8>, QpackError> {
+  max_bytes: Option<usize>,
+) -> Result<DecodedString<'a>, QpackError> {
   let &b = input
     .get(*pos)
     .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
@@ -169,20 +219,34 @@ fn decode_string_bytes(
     .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
   *pos = end;
   if !huff {
-    return Ok(raw.to_vec());
+    if max_bytes.is_none_or(|budget| raw.len() > budget) {
+      return Ok(DecodedString::OverBudget);
+    }
+    return Ok(DecodedString::Borrowed(raw));
   }
   if raw.is_empty() {
-    return Ok(Vec::new());
+    return Ok(DecodedString::Borrowed(&[]));
   }
-  let bound = raw
+  let Some(budget) = max_bytes.filter(|&b| b > 0) else {
+    return match huffman::decode(raw, &mut []) {
+      Ok(_) | Err(QpackError::Buffer(_)) => Ok(DecodedString::OverBudget),
+      Err(err) => Err(err),
+    };
+  };
+  let est = raw
     .len()
     .saturating_add(raw.len().wrapping_shr(1))
     .saturating_add(raw.len().wrapping_shr(3))
     .saturating_add(1);
-  let mut decoded = std::vec![0u8; bound];
-  let written = huffman::decode(raw, &mut decoded)?;
-  decoded.truncate(written);
-  Ok(decoded)
+  let mut decoded = std::vec![0u8; est.min(budget)];
+  match huffman::decode(raw, &mut decoded) {
+    Ok(written) => {
+      decoded.truncate(written);
+      Ok(DecodedString::Owned(decoded))
+    }
+    Err(QpackError::Buffer(_)) => Ok(DecodedString::OverBudget),
+    Err(err) => Err(err),
+  }
 }
 
 /// Decodes an entire RFC 9204 §4.5 field section using `table` (supporting all
@@ -285,30 +349,56 @@ fn decode_field_section_body(
           .map_err(DynamicDecodeError::Protocol)?
           .0
       };
-      let val_bytes =
-        decode_string_bytes(input, &mut pos, 7, 0x80).map_err(DynamicDecodeError::Protocol)?;
-      push_bytes_pair(
-        name_bytes,
-        &val_bytes,
-        out,
-        &mut decoded_bytes,
-        &mut line_count,
-        &mut local_err,
+      let val_budget = remaining_string_budget(
+        local_err,
+        line_count,
+        decoded_bytes,
+        ENTRY_OVERHEAD.saturating_add(name_bytes.len()),
       );
+      let val = decode_string_bounded(input, &mut pos, 7, 0x80, val_budget)
+        .map_err(DynamicDecodeError::Protocol)?;
+      if let Some(val_bytes) = val.as_bytes() {
+        push_bytes_pair(
+          name_bytes,
+          val_bytes,
+          out,
+          &mut decoded_bytes,
+          &mut line_count,
+          &mut local_err,
+        );
+      } else {
+        local_err = true;
+        out.clear();
+      }
     } else if b & 0x20 != 0 {
       // RFC 9204 §4.5.6: Literal Field Line With Literal Name (0 0 1 N H NameLen(3+)).
-      let name_bytes =
-        decode_string_bytes(input, &mut pos, 3, 0x08).map_err(DynamicDecodeError::Protocol)?;
-      let val_bytes =
-        decode_string_bytes(input, &mut pos, 7, 0x80).map_err(DynamicDecodeError::Protocol)?;
-      push_bytes_pair(
-        &name_bytes,
-        &val_bytes,
-        out,
-        &mut decoded_bytes,
-        &mut line_count,
-        &mut local_err,
-      );
+      let name_budget =
+        remaining_string_budget(local_err, line_count, decoded_bytes, ENTRY_OVERHEAD);
+      let name = decode_string_bounded(input, &mut pos, 3, 0x08, name_budget)
+        .map_err(DynamicDecodeError::Protocol)?;
+      let val_budget = name.as_bytes().and_then(|nb| {
+        remaining_string_budget(
+          local_err,
+          line_count,
+          decoded_bytes,
+          ENTRY_OVERHEAD.saturating_add(nb.len()),
+        )
+      });
+      let val = decode_string_bounded(input, &mut pos, 7, 0x80, val_budget)
+        .map_err(DynamicDecodeError::Protocol)?;
+      if let (Some(name_bytes), Some(val_bytes)) = (name.as_bytes(), val.as_bytes()) {
+        push_bytes_pair(
+          name_bytes,
+          val_bytes,
+          out,
+          &mut decoded_bytes,
+          &mut line_count,
+          &mut local_err,
+        );
+      } else {
+        local_err = true;
+        out.clear();
+      }
     } else if b & 0x10 != 0 {
       // RFC 9204 §4.5.3: Indexed Field Line With Post-Base Index (0 0 0 1 Index(4+)).
       let (n, idx) = decode_int(rest, 4).map_err(DynamicDecodeError::Protocol)?;
@@ -331,16 +421,27 @@ fn decode_field_section_body(
       let (name_b, _) = table
         .get_post_base(prefix.base, prefix.ric, idx)
         .map_err(DynamicDecodeError::Protocol)?;
-      let val_bytes =
-        decode_string_bytes(input, &mut pos, 7, 0x80).map_err(DynamicDecodeError::Protocol)?;
-      push_bytes_pair(
-        name_b,
-        &val_bytes,
-        out,
-        &mut decoded_bytes,
-        &mut line_count,
-        &mut local_err,
+      let val_budget = remaining_string_budget(
+        local_err,
+        line_count,
+        decoded_bytes,
+        ENTRY_OVERHEAD.saturating_add(name_b.len()),
       );
+      let val = decode_string_bounded(input, &mut pos, 7, 0x80, val_budget)
+        .map_err(DynamicDecodeError::Protocol)?;
+      if let Some(val_bytes) = val.as_bytes() {
+        push_bytes_pair(
+          name_b,
+          val_bytes,
+          out,
+          &mut decoded_bytes,
+          &mut line_count,
+          &mut local_err,
+        );
+      } else {
+        local_err = true;
+        out.clear();
+      }
     }
   }
   if local_err {
@@ -643,6 +744,19 @@ pub struct QpackEncoder {
   /// Number of encoder-stream insert instructions confirmed transmitted (via
   /// explicit consumption or implicit full-write completion).
   tx_insert_count: u64,
+  /// FIFO of decoder-stream instructions awaiting confirmation of an unconsumed
+  /// in-flight encoder or field-section transmit before mutating encoder state
+  /// (RFC 9204 §4.4).
+  pending_decoder_instrs: VecDeque<DecoderInstruction>,
+  /// Aggregate `InsertCountIncrement` delta currently waiting in
+  /// `pending_decoder_instrs`.
+  pending_decoder_inc: u64,
+  /// Fatal decoder-stream error detected when explicit consumption or purge
+  /// disproved a previously deferred provisional acknowledgment.
+  deferred_decoder_error: Option<H3Error>,
+  /// Bounded FIFO of peer-cancelled stream IDs remembered so subsequent encodes
+  /// on those streams fall back to static-only encoding (RFC 9204 §2.2.2.2).
+  cancelled_streams: VecDeque<StreamId>,
   pub(crate) out: QpackOutBuf,
 }
 
@@ -665,6 +779,10 @@ impl QpackEncoder {
       next_section_token: 1,
       pending_insert_ends: VecDeque::new(),
       tx_insert_count: 0,
+      pending_decoder_instrs: VecDeque::new(),
+      pending_decoder_inc: 0,
+      deferred_decoder_error: None,
+      cancelled_streams: VecDeque::new(),
       out: QpackOutBuf::new(),
     }
   }
@@ -697,6 +815,7 @@ impl QpackEncoder {
   pub fn poll_encoder_stream(&mut self) -> Option<&[u8]> {
     let _ = self.out.reclaim();
     self.commit_tx_insert_count();
+    let _ = self.flush_deferred_decoder_instrs(None, |_| {});
     self.out.poll()
   }
 
@@ -704,8 +823,16 @@ impl QpackEncoder {
   /// [`poll_encoder_stream`](Self::poll_encoder_stream) were written to the
   /// transport.
   pub fn consume_encoder_stream(&mut self, n: usize) {
+    self.consume_encoder_stream_with(n, |_| {});
+  }
+
+  /// Crate-internal twin of [`consume_encoder_stream`](Self::consume_encoder_stream)
+  /// that notifies `on_cancel` for any deferred `StreamCancellation` flushed on
+  /// confirmation.
+  pub(crate) fn consume_encoder_stream_with(&mut self, n: usize, on_cancel: impl FnMut(StreamId)) {
     self.out.consume(n);
     self.commit_tx_insert_count();
+    let _ = self.flush_deferred_decoder_instrs(None, on_cancel);
   }
 
   /// Explicitly acknowledges the slice last lent by
@@ -714,6 +841,28 @@ impl QpackEncoder {
   pub fn ack_encoder_stream(&mut self) {
     let _ = self.out.reclaim();
     self.commit_tx_insert_count();
+    let _ = self.flush_deferred_decoder_instrs(None, |_| {});
+  }
+
+  /// Fatal decoder-stream error detected when explicit consumption or purge
+  /// disproved a previously deferred provisional acknowledgment.
+  #[inline]
+  pub const fn decoder_stream_error(&self) -> Option<H3Error> {
+    self.deferred_decoder_error
+  }
+
+  /// Takes any pending fatal decoder-stream error recorded during transmit
+  /// consumption or purge.
+  #[inline]
+  pub(crate) fn take_decoder_stream_error(&mut self) -> Option<H3Error> {
+    self.deferred_decoder_error.take()
+  }
+
+  /// Whether peer `StreamCancellation(id)` was recorded in the encoder's
+  /// recent-cancellation memo.
+  #[inline]
+  pub(crate) fn is_stream_cancelled(&self, id: StreamId) -> bool {
+    self.cancelled_streams.contains(&id)
   }
 
   /// Advances committed `tx_insert_count` across every queued insert
@@ -777,77 +926,252 @@ impl QpackEncoder {
 
   /// Feeds inbound peer decoder-stream (`0x03`) bytes, processing `SectionAck`,
   /// `StreamCancellation`, and `InsertCountIncrement`.
+  ///
+  /// Feedback that depends on an unconsumed in-flight encoder-stream poll is
+  /// deferred in FIFO order until explicit consumption or re-poll confirms
+  /// transmission, and turns into [`H3Error::QpackDecoderStreamError`] if a
+  /// zero/short write disproves completion (RFC 9204 §4.4).
   pub fn feed_decoder_stream(&mut self, bytes: &[u8]) -> Result<(), H3Error> {
-    self.feed_decoder_stream_with_provisional(bytes, None)
+    self.feed_decoder_stream_with_provisional(bytes, None, |_| {})
   }
 
   /// Crate-internal twin of [`feed_decoder_stream`](Self::feed_decoder_stream)
   /// accepting an optional provisional `(stream_id, token)` for an unconsumed
   /// in-flight `TxRing` dynamic field section under the poll-advances contract
-  /// without mutating transmit completion permanently across unrelated reads.
+  /// and notifying `on_cancel` whenever a `StreamCancellation` executes.
   pub(crate) fn feed_decoder_stream_with_provisional(
     &mut self,
     bytes: &[u8],
     provisional_section: Option<(StreamId, u16)>,
+    mut on_cancel: impl FnMut(StreamId),
   ) -> Result<(), H3Error> {
+    if let Some(err) = self.deferred_decoder_error {
+      return Err(err);
+    }
     self.commit_tx_insert_count();
-    let tx_ic = self.effective_tx_insert_count();
-    let table = &mut self.table;
-    let unacked = &mut self.unacked;
-    let total_sections = &mut self.total_unacked_sections;
-    let total_refs = &mut self.total_unacked_refs;
-    self
-      .dec_stream
-      .feed(bytes, |instr| match instr {
-        DecoderInstruction::SectionAck(id) => {
-          let Some(pos) = unacked.iter().position(|(sid, _)| *sid == id) else {
-            return Err(H3Error::QpackDecoderStreamError);
-          };
-          let Some((_, queue)) = unacked.get_mut(pos) else {
-            return Err(H3Error::QpackDecoderStreamError);
-          };
-          let Some(front) = queue.front() else {
-            return Err(H3Error::QpackDecoderStreamError);
-          };
-          let transmitted = front.transmitted || provisional_section == Some((id, front.token));
-          if !transmitted || front.ric > tx_ic {
-            return Err(H3Error::QpackDecoderStreamError);
-          }
-          let Some(sec) = queue.pop_front() else {
-            return Err(H3Error::QpackDecoderStreamError);
-          };
-          *total_sections = total_sections.saturating_sub(1);
-          *total_refs = total_refs.saturating_sub(sec.refs.len());
-          for abs in sec.refs {
-            table.release_ref(abs);
-          }
-          table.note_acknowledged_ric(sec.ric);
-          if queue.is_empty() {
-            let _ = unacked.swap_remove(pos);
-          }
-          Ok(())
-        }
-        DecoderInstruction::StreamCancellation(id) => {
-          if let Some(pos) = unacked.iter().position(|(sid, _)| *sid == id) {
-            let (_, queue) = unacked.swap_remove(pos);
-            *total_sections = total_sections.saturating_sub(queue.len());
-            for sec in queue {
-              *total_refs = total_refs.saturating_sub(sec.refs.len());
-              for abs in sec.refs {
-                table.release_ref(abs);
-              }
-            }
-          }
-          Ok(())
-        }
-        DecoderInstruction::InsertCountIncrement(inc) => table
-          .increment_known_received_up_to(inc, tx_ic)
-          .map_err(|_| H3Error::QpackDecoderStreamError),
+    self.flush_deferred_decoder_instrs(provisional_section, &mut on_cancel)?;
+    let mut dec = core::mem::replace(&mut self.dec_stream, DecoderStreamDecoder::new());
+    let res = dec
+      .feed(bytes, |instr| {
+        self.process_decoder_instruction(instr, provisional_section, &mut on_cancel)
       })
       .map_err(|e| match e {
         Ok(_) => H3Error::QpackDecoderStreamError,
         Err(h3) => h3,
-      })
+      });
+    self.dec_stream = dec;
+    res
+  }
+
+  fn apply_section_ack_front(&mut self, id: StreamId) -> Result<(), H3Error> {
+    let Some(pos) = self.unacked.iter().position(|(sid, _)| *sid == id) else {
+      return Err(H3Error::QpackDecoderStreamError);
+    };
+    let Some((_, queue)) = self.unacked.get_mut(pos) else {
+      return Err(H3Error::QpackDecoderStreamError);
+    };
+    let Some(sec) = queue.pop_front() else {
+      return Err(H3Error::QpackDecoderStreamError);
+    };
+    self.total_unacked_sections = self.total_unacked_sections.saturating_sub(1);
+    self.total_unacked_refs = self.total_unacked_refs.saturating_sub(sec.refs.len());
+    for abs in sec.refs {
+      self.table.release_ref(abs);
+    }
+    self.table.note_acknowledged_ric(sec.ric);
+    if queue.is_empty() {
+      let _ = self.unacked.swap_remove(pos);
+    }
+    Ok(())
+  }
+
+  fn apply_stream_cancellation(&mut self, id: StreamId, on_cancel: &mut impl FnMut(StreamId)) {
+    if let Some(pos) = self.unacked.iter().position(|(sid, _)| *sid == id) {
+      let (_, queue) = self.unacked.swap_remove(pos);
+      self.total_unacked_sections = self.total_unacked_sections.saturating_sub(queue.len());
+      for sec in queue {
+        self.total_unacked_refs = self.total_unacked_refs.saturating_sub(sec.refs.len());
+        for abs in sec.refs {
+          self.table.release_ref(abs);
+        }
+      }
+    }
+    if !self.cancelled_streams.contains(&id) {
+      if self.cancelled_streams.len() >= MAX_CANCELLED_STREAMS_MEMO {
+        let _ = self.cancelled_streams.pop_front();
+      }
+      self.cancelled_streams.push_back(id);
+    }
+    on_cancel(id);
+  }
+
+  fn process_decoder_instruction(
+    &mut self,
+    instr: DecoderInstruction,
+    provisional_section: Option<(StreamId, u16)>,
+    on_cancel: &mut impl FnMut(StreamId),
+  ) -> Result<(), H3Error> {
+    let committed_tx_ic = self.tx_insert_count;
+    let provisional_tx_ic = self.effective_tx_insert_count();
+    let ceiling = provisional_tx_ic.min(self.table.insert_count());
+
+    if !self.pending_decoder_instrs.is_empty() {
+      if let DecoderInstruction::InsertCountIncrement(inc) = instr {
+        if inc == 0 {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        let next_pending = self
+          .pending_decoder_inc
+          .checked_add(inc)
+          .ok_or(H3Error::QpackDecoderStreamError)?;
+        let next_total = self
+          .table
+          .known_received_count()
+          .checked_add(next_pending)
+          .ok_or(H3Error::QpackDecoderStreamError)?;
+        if next_total > ceiling {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        if self.pending_decoder_instrs.len() >= MAX_DEFERRED_DECODER_INSTRS {
+          return Err(H3Error::ExcessiveLoad);
+        }
+        self.pending_decoder_inc = next_pending;
+        self.pending_decoder_instrs.push_back(instr);
+        return Ok(());
+      }
+      if self.pending_decoder_instrs.len() >= MAX_DEFERRED_DECODER_INSTRS {
+        return Err(H3Error::ExcessiveLoad);
+      }
+      self.pending_decoder_instrs.push_back(instr);
+      return Ok(());
+    }
+
+    match instr {
+      DecoderInstruction::StreamCancellation(id) => {
+        self.apply_stream_cancellation(id, on_cancel);
+        Ok(())
+      }
+      DecoderInstruction::InsertCountIncrement(inc) => {
+        if inc == 0 {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        let next = self
+          .table
+          .known_received_count()
+          .checked_add(inc)
+          .ok_or(H3Error::QpackDecoderStreamError)?;
+        if next > ceiling {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        if next <= committed_tx_ic {
+          self
+            .table
+            .increment_known_received_up_to(inc, committed_tx_ic)
+            .map_err(|_| H3Error::QpackDecoderStreamError)
+        } else {
+          self.pending_decoder_inc = self.pending_decoder_inc.saturating_add(inc);
+          self.pending_decoder_instrs.push_back(instr);
+          Ok(())
+        }
+      }
+      DecoderInstruction::SectionAck(id) => {
+        let Some((_, queue)) = self.unacked.iter().find(|(sid, _)| *sid == id) else {
+          return Err(H3Error::QpackDecoderStreamError);
+        };
+        let Some(front) = queue.front() else {
+          return Err(H3Error::QpackDecoderStreamError);
+        };
+        let confirmed = front.transmitted && front.ric <= committed_tx_ic;
+        let provisional = (front.transmitted || provisional_section == Some((id, front.token)))
+          && front.ric <= provisional_tx_ic;
+        if !provisional {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        if confirmed {
+          self.apply_section_ack_front(id)
+        } else {
+          self.pending_decoder_instrs.push_back(instr);
+          Ok(())
+        }
+      }
+    }
+  }
+
+  /// Flushes any deferred decoder-stream instructions whose underlying
+  /// encoder-stream or `TxRing` transmits have now been confirmed, or records
+  /// [`H3Error::QpackDecoderStreamError`] if explicit consumption or purge
+  /// disproved a provisional transmit.
+  pub(crate) fn flush_deferred_decoder_instrs(
+    &mut self,
+    provisional_section: Option<(StreamId, u16)>,
+    mut on_cancel: impl FnMut(StreamId),
+  ) -> Result<(), H3Error> {
+    if let Some(err) = self.deferred_decoder_error {
+      return Err(err);
+    }
+    if self.pending_decoder_instrs.is_empty() {
+      return Ok(());
+    }
+    self.commit_tx_insert_count();
+    let committed_tx_ic = self.tx_insert_count;
+    let provisional_tx_ic = self.effective_tx_insert_count();
+    let ceiling = provisional_tx_ic.min(self.table.insert_count());
+
+    while let Some(&instr) = self.pending_decoder_instrs.front() {
+      match instr {
+        DecoderInstruction::StreamCancellation(id) => {
+          let _ = self.pending_decoder_instrs.pop_front();
+          self.apply_stream_cancellation(id, &mut on_cancel);
+        }
+        DecoderInstruction::InsertCountIncrement(inc) => {
+          let next = self.table.known_received_count().checked_add(inc);
+          let Some(next) = next.filter(|&n| inc > 0 && n <= ceiling) else {
+            self.pending_decoder_instrs.clear();
+            self.pending_decoder_inc = 0;
+            self.deferred_decoder_error = Some(H3Error::QpackDecoderStreamError);
+            return Err(H3Error::QpackDecoderStreamError);
+          };
+          if next <= committed_tx_ic {
+            let _ = self.pending_decoder_instrs.pop_front();
+            self.pending_decoder_inc = self.pending_decoder_inc.saturating_sub(inc);
+            let _ = self
+              .table
+              .increment_known_received_up_to(inc, committed_tx_ic);
+          } else {
+            break;
+          }
+        }
+        DecoderInstruction::SectionAck(id) => {
+          let Some(front) = self
+            .unacked
+            .iter()
+            .find(|(sid, _)| *sid == id)
+            .and_then(|(_, q)| q.front())
+          else {
+            self.pending_decoder_instrs.clear();
+            self.pending_decoder_inc = 0;
+            self.deferred_decoder_error = Some(H3Error::QpackDecoderStreamError);
+            return Err(H3Error::QpackDecoderStreamError);
+          };
+          let confirmed = front.transmitted && front.ric <= committed_tx_ic;
+          let provisional = (front.transmitted || provisional_section == Some((id, front.token)))
+            && front.ric <= provisional_tx_ic;
+          if !provisional {
+            self.pending_decoder_instrs.clear();
+            self.pending_decoder_inc = 0;
+            self.deferred_decoder_error = Some(H3Error::QpackDecoderStreamError);
+            return Err(H3Error::QpackDecoderStreamError);
+          }
+          if confirmed {
+            let _ = self.pending_decoder_instrs.pop_front();
+            let _ = self.apply_section_ack_front(id);
+          } else {
+            break;
+          }
+        }
+      }
+    }
+    Ok(())
   }
 
   /// Rolls back any wholly unstarted (not yet transmitted) dynamic field
@@ -1037,7 +1361,11 @@ impl QpackEncoder {
         })
     };
 
-    let Some(id) = stream_id.filter(|_| self.table.capacity() > 0) else {
+    let Some(id) = stream_id.filter(|id| {
+      self.table.capacity() > 0
+        && self.deferred_decoder_error.is_none()
+        && !self.cancelled_streams.contains(id)
+    }) else {
       return encode_static(out);
     };
 
@@ -1324,9 +1652,14 @@ pub struct QpackDecoder {
 impl QpackDecoder {
   /// Constructs a decoder configured with local `SETTINGS_QPACK_MAX_TABLE_CAPACITY`
   /// and `SETTINGS_QPACK_BLOCKED_STREAMS`.
+  ///
+  /// Honors the exact `max_table_capacity` supplied by the caller for both
+  /// `Set Dynamic Table Capacity` validation and Required Insert Count prefix
+  /// reconstruction (RFC 9204 §4.5.1.1). `Connection::configure_qpack` enforces
+  /// [`MAX_DYNAMIC_TABLE_CAPACITY`] separately before constructing this decoder.
   pub fn new(max_table_capacity: usize, max_blocked_streams: u64) -> Self {
     Self {
-      table: DynamicTable::new(max_table_capacity.min(MAX_DYNAMIC_TABLE_CAPACITY)),
+      table: DynamicTable::new(max_table_capacity),
       max_blocked_streams,
       enc_stream: EncoderStreamDecoder::new(),
       decoder_known_received: 0,
@@ -1758,6 +2091,10 @@ pub struct DynamicQpack {
   /// unstalled and writable, bounded by `QPACK_TX_BURST` so continuous peer
   /// insertions cannot starve queued application traffic.
   pub(crate) qpack_tx_streak: u8,
+  /// Count of consecutive `QpackEncOut` transmits while `QpackDecOut` is also
+  /// unstalled and writable, bounded by `QPACK_ENC_DEC_BURST` independently of
+  /// `TxRing` turns so continuous encoder writes cannot starve decoder feedback.
+  pub(crate) qpack_enc_streak: u8,
 }
 
 impl DynamicQpack {
@@ -1772,6 +2109,7 @@ impl DynamicQpack {
       decoded: Vec::new(),
       stall_rr: 0,
       qpack_tx_streak: 0,
+      qpack_enc_streak: 0,
     }
   }
 

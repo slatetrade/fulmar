@@ -684,6 +684,124 @@ fn r2b_standalone_prefix_retention_provisional_tx_cancel_and_atomic_encode() {
   ));
 }
 
+#[test]
+fn r3_provisional_deferral_cancel_memo_unclamped_decoder_and_bounded_literals() {
+  // R3-1: Matching InsertCountIncrement(1) during an unconsumed poll_encoder_stream()
+  // must defer until confirmed; consume_encoder_stream(0) disproves it, keeps
+  // known_received_count at 0, and surfaces QpackDecoderStreamError.
+  let mut enc = QpackEncoder::new(128);
+  enc.configure_peer(128, 0);
+  let pair = std::vec![(String::from("x-r3-1"), String::from("val"))];
+  let mut wire = [0u8; 128];
+  let _ = enc
+    .encode_pairs(Some(StreamId::new(0)), &pair, &mut wire)
+    .unwrap();
+  assert_eq!(enc.table().insert_count(), 1);
+  let _ = enc.poll_encoder_stream().unwrap();
+  let mut inc1 = Vec::new();
+  push_insert_count_increment(&mut inc1, 1).unwrap();
+  // Deferred (not rejected yet because poll-advances driver has not called consume(0)).
+  enc.feed_decoder_stream(&inc1).unwrap();
+  assert_eq!(
+    enc.table().known_received_count(),
+    0,
+    "provisional increment must NOT advance known_received_count before confirmation"
+  );
+  // Zero-byte consume disproves the provisional write!
+  enc.consume_encoder_stream(0);
+  assert_eq!(enc.table().known_received_count(), 0);
+  assert_eq!(
+    enc.decoder_stream_error(),
+    Some(crate::error::H3Error::QpackDecoderStreamError)
+  );
+  assert_eq!(
+    enc.feed_decoder_stream(&[]),
+    Err(crate::error::H3Error::QpackDecoderStreamError)
+  );
+
+  // Positive path: poll-advances driver confirms on next ack/poll -> applies deferred inc!
+  let mut enc_ok = QpackEncoder::new(128);
+  enc_ok.configure_peer(128, 0);
+  let _ = enc_ok
+    .encode_pairs(Some(StreamId::new(0)), &pair, &mut wire)
+    .unwrap();
+  let _ = enc_ok.poll_encoder_stream().unwrap();
+  enc_ok.feed_decoder_stream(&inc1).unwrap();
+  assert_eq!(enc_ok.table().known_received_count(), 0);
+  enc_ok.ack_encoder_stream();
+  assert_eq!(enc_ok.decoder_stream_error(), None);
+  assert_eq!(enc_ok.table().known_received_count(), 1);
+
+  // R3-2: Standalone QpackEncoder remembers peer StreamCancellation(id) and falls
+  // back to static-only encoding (RIC=0) for subsequent sections on id.
+  let mut cancel4 = Vec::new();
+  push_stream_cancellation(&mut cancel4, StreamId::new(4)).unwrap();
+  enc_ok.feed_decoder_stream(&cancel4).unwrap();
+  let n_cancelled = enc_ok
+    .encode_pairs(Some(StreamId::new(4)), &pair, &mut wire)
+    .unwrap();
+  assert!(n_cancelled > 0);
+  assert_eq!(
+    wire[0], 0x00,
+    "peer-cancelled stream 4 must not create new dynamic references"
+  );
+
+  // R3-5: Standalone QpackDecoder::new(2 MiB, 4) honors the exact 2 MiB ceiling
+  // for RIC reconstruction (RIC 65_536 -> EncRIC 65_537) without clamping to 1 MiB.
+  let two_mib: usize = 2 * 1024 * 1024;
+  let dec2m = QpackDecoder::new(two_mib, 4);
+  assert_eq!(dec2m.table().max_capacity(), two_mib);
+  let enc_ric = encode_required_insert_count(65_536, two_mib as u64).unwrap();
+  assert_eq!(enc_ric, 65_537);
+  let dec_ric =
+    decode_required_insert_count(enc_ric, dec2m.table().max_capacity() as u64, 65_538).unwrap();
+  assert_eq!(dec_ric, 65_536);
+
+  // R3-6: Oversized raw and Huffman literals trigger LocalLimit without losing
+  // wire-over-local error precedence (trailing invalid Huffman EOS still reports
+  // Protocol(HuffmanEos)!).
+  let table = DynamicTable::new(0);
+  let mut out = Vec::new();
+  // Literal with static name ref 1 (:path), raw value of 70_000 bytes (> 64 KiB).
+  let mut oversized_raw = std::vec![0x00u8, 0x00, 0x51];
+  let mut len_buf = [0u8; 10];
+  let ln = encode_int(&mut len_buf, 0, 70_000, 7, 0x00).unwrap();
+  oversized_raw.extend_from_slice(&len_buf[..ln]);
+  oversized_raw.extend(core::iter::repeat_n(b'a', 70_000));
+  assert_eq!(
+    decode_field_section_dynamic(&oversized_raw, &table, &mut out),
+    Err(DynamicDecodeError::LocalLimit)
+  );
+  // Append a second line with Huffman EOS (0xff 0xff 0xff 0xff -> 32 one-bits = EOS):
+  // wire Huffman error MUST win even after local_err is already set!
+  oversized_raw.extend_from_slice(&[0x51, 0x84, 0xff, 0xff, 0xff, 0xff]);
+  assert_eq!(
+    decode_field_section_dynamic(&oversized_raw, &table, &mut out),
+    Err(DynamicDecodeError::Protocol(QpackError::HuffmanEos))
+  );
+
+  // Oversized Huffman literal (45_000 bytes of 0x00 -> 0x00 encodes '0' in 5 bits,
+  // expanding to ~72_000 bytes > 64 KiB) with valid trailing padding (0x07? No, 45_000
+  // bytes = 360_000 bits, 360_000 / 5 = 72_000 exact '0' symbols with 0 padding bits!).
+  let mut oversized_huff = std::vec![0x00u8, 0x00, 0x51];
+  let hn = encode_int(&mut len_buf, 0, 45_000, 7, 0x80).unwrap();
+  oversized_huff.extend_from_slice(&len_buf[..hn]);
+  oversized_huff.extend(core::iter::repeat_n(0x00u8, 45_000));
+  assert_eq!(
+    decode_field_section_dynamic(&oversized_huff, &table, &mut out),
+    Err(DynamicDecodeError::LocalLimit)
+  );
+  // Corrupt the last 5 bytes on an exact 5-bit symbol boundary (44_995 * 8 = 71_992 * 5)
+  // to trigger HuffmanEos inside the oversized Huffman literal!
+  let mut bad_huff = oversized_huff;
+  let last_idx = bad_huff.len() - 5;
+  bad_huff[last_idx..].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff]);
+  assert_eq!(
+    decode_field_section_dynamic(&bad_huff, &table, &mut out),
+    Err(DynamicDecodeError::Protocol(QpackError::HuffmanEos))
+  );
+}
+
 mod properties {
   use super::*;
   use proptest::prelude::*;

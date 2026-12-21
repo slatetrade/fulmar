@@ -572,6 +572,12 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// push stream (`0x01`, [`General`] mode only) rather than a client-initiated
   /// bidirectional request stream.
   is_push: bool,
+  /// Whether the peer has sent QPACK `StreamCancellation` for this stream
+  /// (RFC 9204 §2.2.2.2), disabling subsequent dynamic-table references on it
+  /// so references cannot remain permanently pinned if cancellation arrived
+  /// before the QUIC abort. Fits in existing trailing padding (0 extra bytes).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  qpack_peer_cancelled: bool,
   /// The per-stream LOCAL send half-FSM: the single source of truth for what may be
   /// enqueued NEXT on this stream's send half. Every send guard validates against it
   /// and every successful send transitions it, so no public-call sequence can produce
@@ -659,6 +665,8 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
       connect_open: false,
       datagrams: DatagramState::Disabled,
       is_push: false,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      qpack_peer_cancelled: false,
       send,
     }
   }
@@ -687,6 +695,7 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
       connect_open: false,
       datagrams: DatagramState::Disabled,
       is_push: true,
+      qpack_peer_cancelled: false,
       send: if is_client {
         SendState::Closed
       } else {
@@ -4749,14 +4758,15 @@ where
 
   /// Reconciles dynamic QPACK field sections reported in `summary` after
   /// purging queued transmits for `id`: marks any implicitly completed head
-  /// section transmitted first, then rolls back wholly unstarted sections.
+  /// section transmitted first, then rolls back wholly unstarted sections, and
+  /// flushes any deferred provisional decoder feedback.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn reconcile_purged_qpack_tokens(&mut self, id: StreamId, summary: &queue::PurgeSummary) {
     let count = usize::from(summary.purged_qpack_count);
-    if summary.completed_qpack_token == 0 && count == 0 {
-      return;
-    }
-    if let Some(q) = self.qpack_mut() {
+    let Self {
+      streams, extras, ..
+    } = self;
+    if let Some(q) = extras.as_deref_mut().and_then(HeapExtras::qpack_mut) {
       if summary.completed_qpack_token != 0 {
         q.encoder
           .mark_section_transmitted(id, summary.completed_qpack_token);
@@ -4764,7 +4774,66 @@ where
       for &tok in summary.purged_qpack_tokens.get(..count).unwrap_or(&[]) {
         q.encoder.rollback_section(id, tok);
       }
+      let _ = q.encoder.flush_deferred_decoder_instrs(None, |cid| {
+        if let Some(entry) = streams.get_mut(cid) {
+          entry.qpack_peer_cancelled = true;
+        }
+      });
     }
+  }
+
+  /// Whether outbound encoding on `id` may reference the QPACK dynamic table:
+  /// requires active encoder capacity and that the peer has not already sent
+  /// QPACK `StreamCancellation(id)` (RFC 9204 §2.2.2.2).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn can_encode_dynamic_on(&self, id: StreamId) -> bool {
+    self
+      .qpack_ref()
+      .is_some_and(|q| q.encoder.active_capacity() > 0 && !q.encoder.is_stream_cancelled(id))
+      && !self
+        .streams
+        .get(id)
+        .is_some_and(|entry| entry.qpack_peer_cancelled)
+  }
+
+  /// Flushes deferred QPACK decoder-stream instructions against updated
+  /// transmit state, updating `qpack_peer_cancelled` on any cancelled stream.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn flush_qpack_deferred_decoder(&mut self, provisional_section: Option<(StreamId, u16)>) {
+    let Self {
+      streams, extras, ..
+    } = self;
+    if let Some(q) = extras.as_deref_mut().and_then(HeapExtras::qpack_mut) {
+      let _ = q
+        .encoder
+        .flush_deferred_decoder_instrs(provisional_section, |cid| {
+          if let Some(entry) = streams.get_mut(cid) {
+            entry.qpack_peer_cancelled = true;
+          }
+        });
+    }
+  }
+
+  /// Fails the connection if a prior `consume_transmit` or purge disproved a
+  /// deferred provisional QPACK decoder-stream acknowledgment.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn reconcile_qpack_decoder_error(&mut self)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    if let Some(err) = self
+      .qpack_mut()
+      .and_then(|q| q.encoder.take_decoder_stream_error())
+    {
+      self.fail(err);
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn reconcile_qpack_decoder_error(&mut self)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
   }
 
   /// Configures RFC 9204 QPACK dynamic-table support before [`start`](Self::start)
@@ -5691,6 +5760,7 @@ where
     TxBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
+    self.reconcile_qpack_decoder_error();
     if self.phase.is_failed() {
       return;
     }
@@ -6280,6 +6350,11 @@ where
                 for &tok in ps.purged_qpack_tokens.get(..q_count).unwrap_or(&[]) {
                   q.encoder.rollback_section(bound_id, tok);
                 }
+                q.encoder.flush_deferred_decoder_instrs(None, |cid| {
+                  if let Some(entry) = streams.get_mut(cid) {
+                    entry.qpack_peer_cancelled = true;
+                  }
+                })?;
               }
             }
             if !had_deferred_fin && !pending_resets.contains(bound_id) {
@@ -6558,35 +6633,45 @@ where
       None
     };
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if let Some(q) = self.qpack_mut() {
-      return match role {
-        StreamRole::QpackEncIn => {
-          let mut unblocked = std::vec::Vec::new();
-          q.decoder
-            .feed_encoder_stream(bytes, |id| unblocked.push(id))?;
-          for id in unblocked {
-            q.decoder.push_unblocked(id);
-          }
-          Ok(())
-        }
-        StreamRole::QpackDecIn => q
-          .encoder
-          .feed_decoder_stream_with_provisional(bytes, provisional_section),
-        StreamRole::QpackEncOut => {
-          if bytes.is_empty() {
+    {
+      let Self {
+        streams, extras, ..
+      } = self;
+      if let Some(q) = extras.as_deref_mut().and_then(HeapExtras::qpack_mut) {
+        return match role {
+          StreamRole::QpackEncIn => {
+            let mut unblocked = std::vec::Vec::new();
+            q.decoder
+              .feed_encoder_stream(bytes, |id| unblocked.push(id))?;
+            for id in unblocked {
+              q.decoder.push_unblocked(id);
+            }
             Ok(())
-          } else {
-            Err(H3Error::QpackEncoderStreamError)
           }
-        }
-        _ => {
-          if bytes.is_empty() {
-            Ok(())
-          } else {
-            Err(H3Error::QpackDecoderStreamError)
+          StreamRole::QpackDecIn => {
+            q.encoder
+              .feed_decoder_stream_with_provisional(bytes, provisional_section, |cid| {
+                if let Some(entry) = streams.get_mut(cid) {
+                  entry.qpack_peer_cancelled = true;
+                }
+              })
           }
-        }
-      };
+          StreamRole::QpackEncOut => {
+            if bytes.is_empty() {
+              Ok(())
+            } else {
+              Err(H3Error::QpackEncoderStreamError)
+            }
+          }
+          _ => {
+            if bytes.is_empty() {
+              Ok(())
+            } else {
+              Err(H3Error::QpackDecoderStreamError)
+            }
+          }
+        };
+      }
     }
     match role {
       StreamRole::QpackEncIn | StreamRole::QpackEncOut => {
@@ -6999,6 +7084,7 @@ where
     // `close()` the peer may still legitimately send on its half until it FINs, so
     // `Closing` keeps processing inbound DATA (and a forbidden frame received while
     // `Closing` still supersedes the close — see `drain_for_errors`).
+    self.reconcile_qpack_decoder_error();
     if self.phase.is_failed() {
       return Ok(Frames::empty());
     }
@@ -7373,10 +7459,7 @@ where
       .max_field_section_size();
     let trailers = OutboundValidator::new(headers);
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if self
-      .qpack_ref()
-      .is_some_and(|q| q.encoder.active_capacity() > 0)
-    {
+    if self.can_encode_dynamic_on(id) {
       if !self.tx.has_capacity_mut(1) {
         return Err(Error::WouldBlock);
       }
@@ -7517,6 +7600,7 @@ where
     TxBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
+    self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
     match self.phase {
       Phase::Created | Phase::Closing | Phase::Failed => return Err(Error::Closed),
@@ -7623,8 +7707,15 @@ where
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::QpackEnc => {
         data_channel = true;
-        if let Some(q) = self.qpack_mut() {
-          q.encoder.consume_encoder_stream(n);
+        let Self {
+          streams, extras, ..
+        } = self;
+        if let Some(q) = extras.as_deref_mut().and_then(HeapExtras::qpack_mut) {
+          q.encoder.consume_encoder_stream_with(n, |cid| {
+            if let Some(entry) = streams.get_mut(cid) {
+              entry.qpack_peer_cancelled = true;
+            }
+          });
         }
       }
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
@@ -7643,6 +7734,11 @@ where
         }
         let completion = self.tx.take_front_completion();
         self.apply_tx_completion(completion);
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        {
+          let prov = self.tx.provisional_front_qpack_section();
+          self.flush_qpack_deferred_decoder(prov);
+        }
       }
     }
     if data_channel && n > 0 {
@@ -7713,6 +7809,7 @@ where
     TxBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
+    self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
     match self.phase {
       Phase::Closing | Phase::Failed | Phase::Created => return Err(Error::Closed),
@@ -7842,6 +7939,7 @@ where
     // A `Failed` connection is terminal: a reset is moot. Do nothing — no `Reset`
     // (it would be delivered, FIFO, BEFORE the terminal `ConnError` from the
     // dedicated slot, breaking terminal ordering) and no second `ConnError`.
+    self.reconcile_qpack_decoder_error();
     if self.phase.is_failed() {
       return;
     }
@@ -8010,6 +8108,7 @@ where
     // that `poll_event` surfaces from the dedicated slot, breaking terminal
     // ordering) and no second `ConnError` (`fail` is idempotent, but the FIN is
     // simply irrelevant once a fatal error already occurred).
+    self.reconcile_qpack_decoder_error();
     if self.phase.is_failed() {
       return;
     }
@@ -8233,6 +8332,7 @@ where
     // queued DATA) BEFORE the `Failed` guard, so a condemned stream reads as gone and no
     // stale same-stream DATA is yielded. A stream reset does not fail the connection, so
     // this runs on a live (non-`Failed`) connection.
+    self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
     if self.phase.is_failed() {
       self.last_tx = LastTransmit::None;
@@ -8255,6 +8355,7 @@ where
           made_progress = q.encoder.out.reclaim();
           q.encoder.commit_tx_insert_count();
         }
+        self.flush_qpack_deferred_decoder(None);
       }
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::QpackDec => {
@@ -8266,9 +8367,15 @@ where
         let completion = self.tx.reclaim();
         made_progress = completion.implicit_ack;
         self.apply_tx_completion(completion);
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        self.flush_qpack_deferred_decoder(None);
       }
     }
     self.last_tx = LastTransmit::None;
+    self.reconcile_qpack_decoder_error();
+    if self.phase.is_failed() {
+      return None;
+    }
     if made_progress {
       self.clear_tx_stalls();
     }
@@ -8379,12 +8486,17 @@ where
     // Two-pass fair channel selection across independent transmit streams:
     // Pass 1 picks the highest-priority UNSTALLED eligible channel so a
     // flow-controlled stream (`consume_transmit(0)`) never starves independent
-    // writable streams (e.g. QPACK decoder feedback), while bounding
-    // consecutive QPACK transmits (`QPACK_TX_BURST`) so continuous peer
-    // insertions cannot starve a writable `TxRing`. Pass 2 rotates round-robin
-    // when every eligible channel is stalled.
+    // writable streams (e.g. QPACK decoder feedback), while bounding:
+    // - consecutive QPACK transmits ahead of a writable `TxRing` (`QPACK_TX_BURST`),
+    //   preserved across GOAWAY retries so a stalled GOAWAY cannot reset it; and
+    // - consecutive `QpackEnc` transmits ahead of writable `QpackDec`
+    //   (`QPACK_ENC_DEC_BURST`), tracked independently of `TxRing` turns so
+    //   continuous encoder writes cannot starve decoder feedback.
+    // Pass 2 rotates round-robin when every eligible channel is stalled.
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     const QPACK_TX_BURST: u8 = 4;
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    const QPACK_ENC_DEC_BURST: u8 = 2;
     #[derive(Clone, Copy)]
     enum TxPick {
       GoAway,
@@ -8397,18 +8509,29 @@ where
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let ring_unstalled = ring_elig && !self.tx.is_stalled();
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let enc_unstalled = qpack_enc_elig && !qpack_enc_stalled;
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let dec_unstalled = qpack_dec_elig && !qpack_dec_stalled;
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let yield_qpack_to_ring = ring_unstalled
       && self
         .qpack_ref()
         .is_some_and(|q| q.qpack_tx_streak >= QPACK_TX_BURST);
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let yield_enc_to_dec = dec_unstalled
+      && self
+        .qpack_ref()
+        .is_some_and(|q| q.qpack_enc_streak >= QPACK_ENC_DEC_BURST);
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let pick = if goaway_elig && !self.goaway_tx.is_stalled() {
       Some(TxPick::GoAway)
     } else if yield_qpack_to_ring {
       Some(TxPick::Ring)
-    } else if qpack_enc_elig && !qpack_enc_stalled {
+    } else if yield_enc_to_dec {
+      Some(TxPick::QpackDec)
+    } else if enc_unstalled {
       Some(TxPick::QpackEnc)
-    } else if qpack_dec_elig && !qpack_dec_stalled {
+    } else if dec_unstalled {
       Some(TxPick::QpackDec)
     } else if ring_unstalled {
       Some(TxPick::Ring)
@@ -8466,7 +8589,6 @@ where
           #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
           if let Some(q) = self.qpack_mut() {
             q.stall_rr = 1;
-            q.qpack_tx_streak = 0;
           }
           self.last_tx = LastTransmit::GoAway;
           return self.goaway_tx.poll(control);
@@ -8485,6 +8607,11 @@ where
               q.stall_rr = 2;
               q.qpack_tx_streak = if ring_unstalled {
                 q.qpack_tx_streak.saturating_add(1)
+              } else {
+                0
+              };
+              q.qpack_enc_streak = if dec_unstalled {
+                q.qpack_enc_streak.saturating_add(1)
               } else {
                 0
               };
@@ -8509,6 +8636,7 @@ where
               } else {
                 0
               };
+              q.qpack_enc_streak = 0;
               q.decoder.out.poll()
             })
             .map(|slice| Transmit::new(StreamKind::Existing(dec_id), slice, false));
@@ -8533,6 +8661,7 @@ where
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if let Some(q) = self.qpack_mut() {
       q.qpack_tx_streak = 0;
+      q.qpack_enc_streak = 0;
     }
     None
   }
@@ -8994,6 +9123,7 @@ where
   where
     EventBuf: AsMut<[Option<Event>]>,
   {
+    self.reconcile_qpack_decoder_error();
     if let Some(error) = self.conn_error.take() {
       return Some(Event::ConnError(error));
     }
@@ -9419,6 +9549,7 @@ where
     ReqBuf: ReqBufAlloc,
     EventBuf: AsMut<[Option<Event>]>,
   {
+    self.reconcile_qpack_decoder_error();
     // Same phase + peer-SETTINGS preconditions as `open_with`, resolving both
     // `MAX_FIELD_SECTION_SIZE` and peer `ENABLE_CONNECT_PROTOCOL` before any
     // state is mutated. Extended CONNECT (`:protocol`) requests enforce peer
@@ -9474,10 +9605,7 @@ where
     // HEADERS never reached the wire). The single encode pass mirrors `open_with`.
     let request = OutboundValidator::new(headers);
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if self
-      .qpack_ref()
-      .is_some_and(|q| q.encoder.active_capacity() > 0)
-    {
+    if self.can_encode_dynamic_on(id) {
       if !self.tx.has_capacity_mut(1) {
         return Err(Error::WouldBlock);
       }
@@ -9708,6 +9836,7 @@ where
     // On a `Tunnel` connection an error on the tunnel stream is connection-fatal (it never
     // records a per-stream reset), so this is a defensive no-op for the tunnel slot, kept
     // for uniformity with the other `&mut self` entries.
+    self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
     let (id, limit) = match self.guard_accept()? {
       SendGuard::AlreadyDone => return Ok(()),
@@ -9725,10 +9854,7 @@ where
     // `Event::Established`).
     let observer = OutboundValidator::new(response);
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if self
-      .qpack_ref()
-      .is_some_and(|q| q.encoder.active_capacity() > 0)
-    {
+    if self.can_encode_dynamic_on(id) {
       if !self.tx.has_capacity_mut(1) {
         return Err(Error::WouldBlock);
       }
@@ -9930,10 +10056,7 @@ where
     // the wire and the `established` / `SendState` transition below is NOT reached.
     let observer = OutboundValidator::new(headers);
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if self
-      .qpack_ref()
-      .is_some_and(|q| q.encoder.active_capacity() > 0)
-    {
+    if self.can_encode_dynamic_on(id) {
       if !self.tx.has_capacity_mut(1) {
         return Err(Error::WouldBlock);
       }
@@ -10069,6 +10192,7 @@ where
     TxBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
+    self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
     match self.phase {
       // Terminal, or setup not yet run: the response must not be sent.
@@ -10121,6 +10245,7 @@ where
     TxBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
+    self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
     match self.phase {
       Phase::Created | Phase::Closing | Phase::Failed => return Err(Error::Closed),
@@ -10159,10 +10284,7 @@ where
       return Err(Error::WouldBlock);
     }
     let validator = OutboundPushValidator::new(headers);
-    if self
-      .qpack_ref()
-      .is_some_and(|q| q.encoder.active_capacity() > 0)
-    {
+    if self.can_encode_dynamic_on(request_stream) {
       let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
       let (pairs, _) = qpack::collect_headers_with_limit(&validator, max_decoded)
         .map_err(map_dynamic_encode_err)?;
