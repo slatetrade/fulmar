@@ -15,17 +15,25 @@ use crate::error::BufferTooSmallDetail;
 use generated::{CODE_TABLE, HUFFMAN_ROOT};
 
 /// Computes the exact Huffman-encoded length in octets for `input`, returning
-/// `None` if the total bit count overflows `usize`.
+/// `None` if the encoded octet count overflows `usize`.
+///
+/// Accumulates complete octets and residual bits (`0..=7`) separately so large
+/// inputs on 32-bit targets never overflow an intermediate bit counter while
+/// the encoded octet length itself fits in `usize`.
 #[inline]
 pub(crate) fn checked_encoded_len(input: &[u8]) -> Option<usize> {
-  let mut bits: usize = 0;
+  let mut octets: usize = 0;
+  let mut rem_bits: usize = 0;
   for &byte in input {
     let len = usize::from(CODE_TABLE.get(usize::from(byte)).map_or(0, |&(_, l)| l));
-    bits = bits.checked_add(len)?;
+    let total_bits = rem_bits.saturating_add(len);
+    octets = octets.checked_add(total_bits.wrapping_shr(3))?;
+    rem_bits = total_bits & 7;
   }
-  let whole = bits.wrapping_shr(3);
-  let rem = usize::from((bits & 7) != 0);
-  whole.checked_add(rem)
+  if rem_bits != 0 {
+    octets = octets.checked_add(1)?;
+  }
+  Some(octets)
 }
 
 /// Returns the number of octets `input` occupies when Huffman-encoded

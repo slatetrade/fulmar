@@ -47,6 +47,23 @@ pub(crate) enum DynamicLookup {
   Exact(usize),
 }
 
+/// Shared arena-placement decision computed once during preflight and executed
+/// verbatim after eviction so preflight and insertion can never diverge.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum ArenaPlan {
+  /// Append at `self.write_pos` using existing byte-arena length.
+  Append,
+  /// Grow the owned byte arena to the pre-reserved length and append.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  GrowAppend(usize),
+  /// Compact live bytes to offset `0` and append inside existing storage.
+  Compact,
+  /// Compact live bytes to offset `0`, then grow the owned arena to the
+  /// pre-reserved length.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  CompactGrow(usize),
+}
+
 #[derive(Debug)]
 enum TableStorage<'a> {
   Disabled,
@@ -428,59 +445,114 @@ impl<'a> DynamicTable<'a> {
       .checked_add(raw_len)
       .ok_or(HpackError::TableCapacityExceeded)?;
 
-    match &mut self.storage {
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    let mut meta_target: Option<usize> = None;
+
+    let arena_plan = match &mut self.storage {
       TableStorage::Disabled => return Err(HpackError::TableCapacityExceeded),
       TableStorage::Borrowed { bytes, meta } => {
-        if compacted_end > bytes.len() || sim_count >= meta.len() {
+        if sim_count >= meta.len() {
+          return Err(HpackError::TableCapacityExceeded);
+        }
+        if sim_write_pos
+          .checked_add(raw_len)
+          .is_some_and(|end| end <= bytes.len())
+        {
+          ArenaPlan::Append
+        } else if compacted_end <= bytes.len() {
+          ArenaPlan::Compact
+        } else {
           return Err(HpackError::TableCapacityExceeded);
         }
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       TableStorage::Owned { bytes, meta } => {
+        // Bound the owned arena to both `u32::MAX` (for `EntryMeta::name_offset`)
+        // and `isize::MAX` (for `Vec` allocation representability on 32-bit).
+        let alloc_limit = usize::try_from(u32::MAX)
+          .unwrap_or(usize::MAX)
+          .min(usize::try_from(isize::MAX).unwrap_or(usize::MAX));
+        let arena_cap = max_usize.saturating_mul(2).min(alloc_limit);
         let need_write_end = sim_write_pos.checked_add(raw_len);
-        let arena_cap = max_usize
-          .saturating_mul(2)
-          .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
-        let target_bytes_len = if need_write_end.is_some_and(|end| end <= bytes.len()) {
-          bytes.len()
+
+        let plan = if need_write_end.is_some_and(|end| end <= bytes.len()) {
+          ArenaPlan::Append
         } else if let Some(end) = need_write_end
           && end <= arena_cap
         {
-          bytes
+          let geom = bytes
             .len()
             .max(256)
             .saturating_mul(2)
             .max(end)
-            .min(arena_cap)
-        } else {
-          if compacted_end > arena_cap {
+            .min(arena_cap);
+          let geom_reserved = if geom <= bytes.capacity() {
+            true
+          } else {
+            bytes
+              .try_reserve_exact(geom.saturating_sub(bytes.len()))
+              .is_ok()
+          };
+          if geom_reserved {
+            ArenaPlan::GrowAppend(geom)
+          } else if compacted_end <= bytes.len() {
+            // Fall back to compaction in existing storage when geometric
+            // growth exceeds allocator or 32-bit limits.
+            ArenaPlan::Compact
+          } else if compacted_end <= arena_cap {
+            if compacted_end > bytes.capacity() {
+              bytes
+                .try_reserve_exact(compacted_end.saturating_sub(bytes.len()))
+                .map_err(|_| HpackError::TableCapacityExceeded)?;
+            }
+            ArenaPlan::CompactGrow(compacted_end)
+          } else {
             return Err(HpackError::TableCapacityExceeded);
           }
-          compacted_end.max(bytes.len()).min(arena_cap)
+        } else if compacted_end <= bytes.len() {
+          ArenaPlan::Compact
+        } else if compacted_end <= arena_cap {
+          if compacted_end > bytes.capacity() {
+            bytes
+              .try_reserve_exact(compacted_end.saturating_sub(bytes.len()))
+              .map_err(|_| HpackError::TableCapacityExceeded)?;
+          }
+          ArenaPlan::CompactGrow(compacted_end)
+        } else {
+          return Err(HpackError::TableCapacityExceeded);
         };
-        if target_bytes_len > bytes.capacity() {
-          let add = target_bytes_len.saturating_sub(bytes.len());
-          bytes
-            .try_reserve_exact(add)
-            .map_err(|_| HpackError::TableCapacityExceeded)?;
-        }
+
         if sim_count >= meta.len() {
           let max_slots = max_entries_for_size(max_usize);
-          let target_meta_len = meta
+          let min_slots = sim_count.saturating_add(1);
+          let geom_slots = meta
             .len()
             .max(4)
             .saturating_mul(2)
             .min(max_slots)
-            .max(sim_count.saturating_add(1));
-          if target_meta_len > meta.capacity() {
-            let add = target_meta_len.saturating_sub(meta.len());
-            meta
-              .try_reserve_exact(add)
-              .map_err(|_| HpackError::TableCapacityExceeded)?;
-          }
+            .max(min_slots);
+          let chosen = if geom_slots <= meta.capacity()
+            || meta
+              .try_reserve_exact(geom_slots.saturating_sub(meta.len()))
+              .is_ok()
+          {
+            geom_slots
+          } else if min_slots < geom_slots
+            && (min_slots <= meta.capacity()
+              || meta
+                .try_reserve_exact(min_slots.saturating_sub(meta.len()))
+                .is_ok())
+          {
+            min_slots
+          } else {
+            return Err(HpackError::TableCapacityExceeded);
+          };
+          meta_target = Some(chosen);
         }
+
+        plan
       }
-    }
+    };
 
     while self.size > target_size {
       if !self.evict_one() {
@@ -489,91 +561,40 @@ impl<'a> DynamicTable<'a> {
       }
     }
 
-    let need_write_end = self.write_pos.checked_add(raw_len);
-
-    // Ensure byte arena has contiguous space at `self.write_pos..need_write_end`.
-    // For heap-backed tables, grow lazily with exact fallible reservation up to
-    // `2 * max_size` before compacting so steady-state FIFO replacement
-    // amortizes compaction to O(1) per byte without exceeding the capacity cap.
-    let bytes_len = self.slices().0.len();
-    if !need_write_end.is_some_and(|end| end <= bytes_len) {
+    match arena_plan {
+      ArenaPlan::Append => {}
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      let grew_without_compact = if let Some(end) = need_write_end
-        && let TableStorage::Owned { bytes, .. } = &mut self.storage
-      {
-        let arena_cap = max_usize
-          .saturating_mul(2)
-          .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
-        if end <= arena_cap {
-          let next_len = bytes
-            .len()
-            .max(256)
-            .saturating_mul(2)
-            .max(end)
-            .min(arena_cap);
-          super::try_resize_exact(bytes, next_len, 0)
-            .map_err(|_| HpackError::TableCapacityExceeded)?;
-          true
-        } else {
-          false
+      ArenaPlan::GrowAppend(target) => {
+        if let TableStorage::Owned { bytes, .. } = &mut self.storage
+          && target > bytes.len()
+        {
+          bytes.resize(target, 0);
         }
-      } else {
-        false
-      };
-      #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-      let grew_without_compact = false;
-
-      if !grew_without_compact {
+      }
+      ArenaPlan::Compact => {
         self.compact();
-        let compacted_end = self
-          .write_pos
-          .checked_add(raw_len)
-          .ok_or(HpackError::TableCapacityExceeded)?;
-        match &mut self.storage {
-          TableStorage::Disabled => return Err(HpackError::TableCapacityExceeded),
-          TableStorage::Borrowed { bytes, .. } => {
-            if compacted_end > bytes.len() {
-              return Err(HpackError::TableCapacityExceeded);
-            }
-          }
-          #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-          TableStorage::Owned { bytes, .. } => {
-            if compacted_end > bytes.len() {
-              let arena_cap = max_usize
-                .saturating_mul(2)
-                .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
-              let next_len = compacted_end.max(bytes.len()).min(arena_cap);
-              super::try_resize_exact(bytes, next_len, 0)
-                .map_err(|_| HpackError::TableCapacityExceeded)?;
-            }
-          }
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      ArenaPlan::CompactGrow(target) => {
+        self.compact();
+        if let TableStorage::Owned { bytes, .. } = &mut self.storage
+          && target > bytes.len()
+        {
+          bytes.resize(target, 0);
         }
       }
     }
 
-    // Ensure metadata ring has at least one free slot.
-    let meta_len = self.slices().1.len();
-    if self.count >= meta_len {
-      match &mut self.storage {
-        TableStorage::Disabled | TableStorage::Borrowed { .. } => {
-          return Err(HpackError::TableCapacityExceeded);
-        }
-        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-        TableStorage::Owned { meta, .. } => {
-          if self.head > 0 && self.head < meta.len() {
-            meta.rotate_left(self.head);
-          }
-          self.head = 0;
-          let max_slots = max_entries_for_size(max_usize);
-          let next_cap = meta
-            .len()
-            .max(4)
-            .saturating_mul(2)
-            .min(max_slots)
-            .max(self.count.saturating_add(1));
-          super::try_resize_exact(meta, next_cap, EntryMeta::default())
-            .map_err(|_| HpackError::TableCapacityExceeded)?;
-        }
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    if let Some(target_slots) = meta_target
+      && let TableStorage::Owned { meta, .. } = &mut self.storage
+    {
+      if self.head > 0 && self.head < meta.len() {
+        meta.rotate_left(self.head);
+      }
+      self.head = 0;
+      if target_slots > meta.len() {
+        meta.resize(target_slots, EntryMeta::default());
       }
     }
 
