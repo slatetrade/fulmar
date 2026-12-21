@@ -247,6 +247,7 @@ jobs:
           python3 ci/ecosystem_bench.py --combine-slot \
             --expected-rounds "$BENCH_ROUNDS" \
             --expected-binaries "${pkgs[@]}" \
+            --workspace-manifest Cargo.toml \
             --time "${time_files[@]}" \
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
@@ -255,6 +256,7 @@ jobs:
             --expected-rounds "$BENCH_ROUNDS" \
             --expected-binaries "${pkgs[@]}" \
             --expected-slots "${BENCH_SLOT}=linux/x86_64" \
+            --workspace-manifest Cargo.toml \
             --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload slot JSON
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -393,6 +395,7 @@ jobs:
           python3 ci/ecosystem_bench.py --combine-slot \
             --expected-rounds "$BENCH_ROUNDS" \
             --expected-binaries "${pkgs[@]}" \
+            --workspace-manifest Cargo.toml \
             --time "${time_files[@]}" \
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
@@ -401,6 +404,7 @@ jobs:
             --expected-rounds "$BENCH_ROUNDS" \
             --expected-binaries "${pkgs[@]}" \
             --expected-slots "${BENCH_SLOT}=${slot_os}/aarch64" \
+            --workspace-manifest Cargo.toml \
             --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload slot JSON
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -448,6 +452,7 @@ jobs:
               x86_64-6=linux/x86_64 \
               aarch64-linux-aarch64=linux/aarch64 \
               aarch64-macos-aarch64=macos/aarch64 \
+            --workspace-manifest Cargo.toml \
             --json "${files[@]}" \
             --out-md report/ecosystem-bench-summary.md \
             --out-merged-json report/ecosystem-bench-merged.json \

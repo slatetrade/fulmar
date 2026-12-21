@@ -719,6 +719,19 @@ def validate_suites_participation(
                 f"expected binaries {sorted(exp_set)}"
             )
 
+    if suites_filter != "all":
+        all_known_sw = {
+            (spec[0], spec[1])
+            for specs in KNOWN_BINARY_ROW_INVENTORY.values()
+            for spec in specs
+        }
+        for tok in suites_filter.split(","):
+            if not any(suite_filter_matches(tok, sid, wid) for sid, wid in all_known_sw):
+                die(
+                    f"{ctx}: suites_filter selector `{tok}` in {suites_filter!r} "
+                    f"matches no known benchmark suite or workload"
+                )
+
     for b, specs in active_specs_by_bin.items():
         for spec in sorted(specs):
             sid, wid = spec[0], spec[1]
@@ -803,11 +816,118 @@ def semver_caret_compatible(
     return (rmaj, rmin, rpat) == (0, 0, dpat)
 
 
+def parse_workspace_memspan_spec(manifest_path: str | None) -> dict[str, str] | None:
+    if not manifest_path:
+        return None
+    if not os.path.isfile(manifest_path):
+        die(f"workspace manifest does not exist: `{manifest_path}`")
+    try:
+        with open(manifest_path, encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError as exc:
+        die(f"cannot read workspace manifest `{manifest_path}`: {exc}")
+
+    if tomllib is not None:
+        try:
+            doc = tomllib.loads(text)
+        except Exception as exc:
+            die(f"invalid TOML in workspace manifest `{manifest_path}`: {exc}")
+        deps = doc.get("workspace", {}).get("dependencies", {})
+        if not isinstance(deps, dict) or "memspan" not in deps:
+            die(f"workspace manifest `{manifest_path}` lacks `[workspace.dependencies].memspan`")
+        entry = deps["memspan"]
+        if isinstance(entry, str):
+            return {"version": entry}
+        if isinstance(entry, dict):
+            spec: dict[str, str] = {}
+            for key in ("git", "rev", "branch", "tag", "version", "path"):
+                if key in entry:
+                    spec[key] = require_str(entry[key], f"`{manifest_path}` memspan.{key}", nonempty=True)
+            if not spec:
+                die(f"workspace manifest `{manifest_path}` memspan entry has no source/version")
+            return spec
+        die(f"unsupported memspan dependency entry in `{manifest_path}`: {entry!r}")
+
+    # Fallback parser for Python 3.9/3.10 without tomllib.
+    for raw_line in text.splitlines():
+        line = _strip_toml_comment(raw_line).strip()
+        if line.startswith("memspan") and "=" in line:
+            rhs = line.split("=", 1)[1].strip()
+            if rhs.startswith('"') and rhs.endswith('"'):
+                return {"version": rhs[1:-1]}
+            spec = {}
+            for key in ("git", "rev", "branch", "tag", "version", "path"):
+                m = re.search(rf'\b{key}\s*=\s*"([^"]+)"', rhs)
+                if m:
+                    spec[key] = m.group(1)
+            if spec:
+                return spec
+    die(f"workspace manifest `{manifest_path}` lacks `[workspace.dependencies].memspan`")
+
+
+def extract_resolved_source(res_val: str) -> str:
+    """Extract the parenthesized source identity from `<ver> (<source>[; sha256:...])`."""
+    m = re.search(r"\(([^)]+)\)\s*$", res_val.strip())
+    if not m:
+        return ""
+    inner = m.group(1).strip()
+    return inner.split(";", 1)[0].strip()
+
+
+def validate_memspan_resolution(
+    res_val: str,
+    memspan_spec: dict[str, str] | None,
+    ctx: str,
+) -> None:
+    res_ver = parse_semver(res_val)
+    if res_ver is None:
+        die(f"{ctx}: resolved `memspan` is not a valid semver: {res_val!r}")
+    src = extract_resolved_source(res_val)
+    if not src or src == "workspace":
+        die(
+            f"{ctx}: `memspan` must resolve from an external Cargo source (git+ or registry+), "
+            f"got {res_val!r}"
+        )
+    if not (src.startswith("git+") or src.startswith("registry+")):
+        die(f"{ctx}: `memspan` has unexpected source identity {src!r} in {res_val!r}")
+    if memspan_spec is None:
+        return
+    if "git" in memspan_spec:
+        exp_git = memspan_spec["git"].rstrip("/")
+        if not src.startswith(f"git+{exp_git}"):
+            die(
+                f"{ctx}: resolved `memspan` source {src!r} does not match workspace manifest "
+                f"git={memspan_spec['git']!r}"
+            )
+        if "rev" in memspan_spec:
+            if "#" not in src:
+                die(f"{ctx}: resolved git `memspan` source {src!r} lacks commit hash `#<rev>`")
+            got_rev = src.rsplit("#", 1)[1]
+            if not got_rev.startswith(memspan_spec["rev"]):
+                die(
+                    f"{ctx}: resolved `memspan` git rev {got_rev!r} does not match workspace "
+                    f"manifest rev {memspan_spec['rev']!r}"
+                )
+    elif "version" in memspan_spec:
+        if not src.startswith("registry+"):
+            die(
+                f"{ctx}: workspace manifest requires published `memspan` {memspan_spec['version']!r}, "
+                f"got source {src!r}"
+            )
+        decl_ver = parse_semver(memspan_spec["version"])
+        if decl_ver is not None and not semver_caret_compatible(decl_ver, res_ver):
+            die(
+                f"{ctx}: resolved `memspan` {res_val!r} is incompatible with workspace manifest "
+                f"version {memspan_spec['version']!r}"
+            )
+
+
 def validate_binary_lock_provenance(
     binary: str,
     declared: dict[str, str],
     resolved: dict[str, str],
     ctx: str,
+    memspan_spec: dict[str, str] | None = None,
 ) -> None:
     if not resolved:
         die(f"{ctx}: empty resolved crate set for binary `{binary}`")
@@ -837,16 +957,24 @@ def validate_binary_lock_provenance(
                     f"{ctx}: workspace package `{lock_pkg}` in `{binary}` resolved unexpected "
                     f"prerelease {res_val!r}"
                 )
-            if "+memspan" in dv_low and "memspan" not in resolved:
-                die(
-                    f"{ctx}: binary `{binary}` declares `{decl_name}`={decl_val!r} "
-                    f"but lockfile does not resolve `memspan`"
-                )
+            if "+memspan" in dv_low:
+                if "memspan" not in resolved:
+                    die(
+                        f"{ctx}: binary `{binary}` declares `{decl_name}`={decl_val!r} "
+                        f"but lockfile does not resolve `memspan`"
+                    )
+                validate_memspan_resolution(resolved["memspan"], memspan_spec, ctx)
         else:
-            if res_val.endswith(" (workspace)"):
+            src = extract_resolved_source(res_val)
+            if not src or src == "workspace":
                 die(
-                    f"{ctx}: external dependency `{lock_pkg}` in `{binary}` unexpectedly resolved "
-                    f"as a local workspace package ({res_val!r})"
+                    f"{ctx}: external dependency `{lock_pkg}` in `{binary}` must carry a non-local "
+                    f"Cargo source identity (got {res_val!r})"
+                )
+            if not (src.startswith("registry+") or src.startswith("git+")):
+                die(
+                    f"{ctx}: external dependency `{lock_pkg}` in `{binary}` has unexpected source "
+                    f"{src!r} ({res_val!r})"
                 )
             decl_ver = parse_semver(decl_val)
             if decl_ver is None:
@@ -898,10 +1026,20 @@ def _parse_lockfile_packages(text: str, path: str) -> list[dict[str, Any]]:
             ver = require_str(p.get("version"), f"`{path}` package[{idx}].version", nonempty=True)
             src_raw = p.get("source", "")
             src = require_str(src_raw, f"`{path}` package[{idx}].source")
+            chk_raw = p.get("checksum", "")
+            chk = require_str(chk_raw, f"`{path}` package[{idx}].checksum")
             deps_raw = p.get("dependencies", [])
             if not isinstance(deps_raw, list) or not all(type(d) is str for d in deps_raw):
                 die(f"lockfile `{path}` package[{idx}].dependencies must be a list of strings")
-            out.append({"name": name, "version": ver, "source": src, "dependencies": list(deps_raw)})
+            out.append(
+                {
+                    "name": name,
+                    "version": ver,
+                    "source": src,
+                    "checksum": chk,
+                    "dependencies": list(deps_raw),
+                }
+            )
         return out
 
     # Fallback parser for Python 3.9/3.10 without tomllib: strips comments outside quotes
@@ -922,6 +1060,7 @@ def _parse_lockfile_packages(text: str, path: str) -> list[dict[str, Any]]:
                     "name": cur["name"],
                     "version": cur["version"],
                     "source": cur.get("source", ""),
+                    "checksum": cur.get("checksum", ""),
                     "dependencies": list(cur.get("dependencies", [])),
                 }
             )
@@ -1035,15 +1174,14 @@ def parse_single_lockfile(path: str, expected_root_pkg: str) -> dict[str, str]:
     versions: dict[str, str] = {}
     for idx in sorted(reachable):
         p = packages[idx]
-        name, ver, src = p["name"], p["version"], p["source"]
+        name, ver, src, chk = p["name"], p["version"], p["source"], p.get("checksum", "")
         if name in LOCK_CRATES_OF_INTEREST:
             if not src:
                 label = f"{ver} (workspace)"
-            elif src.startswith("git+") and "#" in src:
-                rev = src.rsplit("#", 1)[1][:12]
-                label = f"{ver} (git {rev})"
+            elif chk:
+                label = f"{ver} ({src}; sha256:{chk})"
             else:
-                label = ver
+                label = f"{ver} ({src})"
             if name in versions and versions[name] != label:
                 die(
                     f"ambiguous duplicate reachable versions for `{name}` in `{path}`: "
@@ -1133,6 +1271,7 @@ def combine_slot(
     out_path: str,
     expected_rounds: int | None = None,
     expected_binaries: list[str] | None = None,
+    workspace_manifest: str | None = None,
 ) -> dict[str, Any]:
     """Merge per-binary time (including multi-round files) and alloc JSONs for one slot."""
     if not time_paths:
@@ -1378,7 +1517,8 @@ def combine_slot(
         "combine_slot",
     )
 
-    # Resolve per-binary lockfile versions while preserving declared build metadata separately.
+    # Resolve per-binary lockfile versions while preserving full source provenance.
+    memspan_spec = parse_workspace_memspan_spec(workspace_manifest)
     resolved_by_binary: dict[str, dict[str, str]] = {}
     if lock_specs:
         for spec in lock_specs:
@@ -1396,6 +1536,7 @@ def combine_slot(
                 binary_declared_versions[lock_bin],
                 resolved_map,
                 f"--lockfile `{lock_path}`",
+                memspan_spec=memspan_spec,
             )
             resolved_by_binary[lock_bin] = resolved_map
         missing_locks = sorted(all_binaries - set(resolved_by_binary.keys()))
@@ -1537,6 +1678,7 @@ def load_slot(
     path: str,
     expected_rounds: int | None = None,
     expected_binaries: list[str] | None = None,
+    workspace_manifest: str | None = None,
 ) -> dict[str, Any]:
     doc = read_json(path)
     if doc.get("mode") != "slot":
@@ -1654,6 +1796,7 @@ def load_slot(
             f"`{path}` inconsistent lockfile resolution across binaries: "
             f"some binaries have resolved versions while others are empty"
         )
+    memspan_spec = parse_workspace_memspan_spec(workspace_manifest)
     expected_declared: dict[str, str] = {}
     expected_resolved: dict[str, str] = {}
     for b in sorted(all_bin_versions.keys()):
@@ -1663,6 +1806,7 @@ def load_slot(
                 all_bin_versions[b]["declared"],
                 all_bin_versions[b]["resolved"],
                 f"`{path}` binary_versions[{b}]",
+                memspan_spec=memspan_spec,
             )
         for ck, cv in all_bin_versions[b]["declared"].items():
             if ck in expected_declared and expected_declared[ck] != cv:
@@ -2235,12 +2379,43 @@ def merge_slots(
 
 
 def evaluate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute contender-deduplicated competition ranks on valid (`target_met`) non-floor rows."""
-    ranked_rows = [
-        r for r in rows if (not r["is_reference_floor"]) and bool(r.get("target_met", False))
-    ]
+    """Compute contender-deduplicated competition ranks only when EVERY non-floor row met >= 20 ms."""
+    non_floor_rows = [r for r in rows if not r["is_reference_floor"]]
+    has_fulmar = any(r["is_fulmar"] for r in non_floor_rows)
+    ranking_complete = all(bool(r.get("target_met", False)) for r in non_floor_rows)
+
+    has_invalid_fulmar = any(
+        r["is_fulmar"] and (not bool(r.get("target_met", False))) for r in non_floor_rows
+    )
+    has_invalid_comp = any(
+        (not r["is_fulmar"]) and (not bool(r.get("target_met", False))) for r in non_floor_rows
+    )
+
+    if not ranking_complete:
+        rank_map: dict[tuple[str, str], str] = {}
+        for r in rows:
+            rk = (r["binary"], r["implementation"])
+            if r["is_reference_floor"]:
+                rank_map[rk] = "floor"
+            elif not bool(r.get("target_met", False)):
+                rank_map[rk] = "invalid"
+            else:
+                rank_map[rk] = "unranked"
+        return {
+            "ranking_complete": False,
+            "has_fulmar": has_fulmar,
+            "best_fulmar": None,
+            "best_comp": None,
+            "fulmar_rank": None,
+            "fulmar_tied_first": False,
+            "fulmar_wins": False,
+            "has_invalid_fulmar": has_invalid_fulmar,
+            "has_invalid_comp": has_invalid_comp,
+            "rank_map": rank_map,
+        }
+
     by_contender: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in ranked_rows:
+    for r in non_floor_rows:
         by_contender[r["contender_id"]].append(r)
 
     contender_best: dict[str, dict[str, Any]] = {
@@ -2275,24 +2450,11 @@ def evaluate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
     )
     fulmar_wins = best_fulmar is not None and best_comp is not None and fulmar_rank == 1
 
-    has_invalid_fulmar = any(
-        r["is_fulmar"] and (not r["is_reference_floor"]) and (not bool(r.get("target_met", False)))
-        for r in rows
-    )
-    has_invalid_comp = any(
-        (not r["is_fulmar"])
-        and (not r["is_reference_floor"])
-        and (not bool(r.get("target_met", False)))
-        for r in rows
-    )
-
-    rank_map: dict[tuple[str, str], str] = {}
+    rank_map = {}
     for r in rows:
         rk = (r["binary"], r["implementation"])
         if r["is_reference_floor"]:
             rank_map[rk] = "floor"
-        elif not bool(r.get("target_met", False)):
-            rank_map[rk] = "invalid"
         else:
             cid = r["contender_id"]
             best_for_cid = contender_best[cid]
@@ -2305,15 +2467,36 @@ def evaluate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 rank_map[rk] = "alt"
 
     return {
+        "ranking_complete": True,
+        "has_fulmar": has_fulmar,
         "best_fulmar": best_fulmar,
         "best_comp": best_comp,
         "fulmar_rank": fulmar_rank,
         "fulmar_tied_first": fulmar_tied_first,
         "fulmar_wins": fulmar_wins,
-        "has_invalid_fulmar": has_invalid_fulmar,
-        "has_invalid_comp": has_invalid_comp,
+        "has_invalid_fulmar": False,
+        "has_invalid_comp": False,
         "rank_map": rank_map,
     }
+
+
+def format_resolved_for_markdown(res_val: str) -> str:
+    """Abbreviate full Cargo source provenance for human-readable Markdown tables only."""
+    if res_val.endswith(" (workspace)"):
+        return res_val
+    m = re.match(r"^([^\s]+)\s+\(([^)]+)\)\s*$", res_val.strip())
+    if not m:
+        return res_val
+    ver, inner = m.group(1), m.group(2)
+    parts = [p.strip() for p in inner.split(";")]
+    src = parts[0]
+    chk = next((p for p in parts[1:] if p.startswith("sha256:")), "")
+    if src == "registry+https://github.com/rust-lang/crates.io-index":
+        return f"{ver} (crates.io, {chk[:15]}…)" if chk else f"{ver} (crates.io)"
+    if src.startswith("git+") and "#" in src:
+        rev = src.rsplit("#", 1)[1][:12]
+        return f"{ver} (git {rev})"
+    return res_val
 
 
 def fmt_ns(ns: float) -> str:
@@ -2405,8 +2588,7 @@ def render_markdown(merged: dict[str, Any]) -> str:
         gkey = w["group_key"]
         dlabel = w["display_label"]
         if not any(
-            (ev := evaluate_group(g["workloads"].get(gkey, [])))["best_fulmar"] is not None
-            or ev["has_invalid_fulmar"]
+            evaluate_group(g["workloads"].get(gkey, []))["has_fulmar"]
             for g in groups
         ):
             continue
@@ -2417,15 +2599,16 @@ def render_markdown(merged: dict[str, Any]) -> str:
                 cells.append("—")
                 continue
             ev = evaluate_group(rows)
+            if not ev["has_fulmar"]:
+                cells.append("—")
+                continue
+            if not ev["ranking_complete"]:
+                cells.append(f"incomplete (< {MIN_VALID_ROUND_MS:.0f} ms)")
+                continue
             bf = ev["best_fulmar"]
             bc = ev["best_comp"]
             rank = ev["fulmar_rank"]
-            if bf is None:
-                if ev["has_invalid_fulmar"]:
-                    cells.append(f"invalid (< {MIN_VALID_ROUND_MS:.0f} ms)")
-                else:
-                    cells.append("—")
-                continue
+            assert bf is not None
             tag = short_fulmar_tag(bf)
             if bc is not None:
                 compared_per_group[gi] += 1
@@ -2441,10 +2624,6 @@ def render_markdown(merged: dict[str, Any]) -> str:
                     cells.append(
                         f"#{rank} `{fmt_ns(bf['median_ns'])} ns` ({tag}) — {ratio:.2f}x vs `{cname}` (`{fmt_ns(bc['median_ns'])}`)"
                     )
-            elif ev["has_invalid_comp"]:
-                cells.append(
-                    f"`{fmt_ns(bf['median_ns'])} ns` ({tag}; comps < {MIN_VALID_ROUND_MS:.0f} ms)"
-                )
             else:
                 cells.append(f"`{fmt_ns(bf['median_ns'])} ns` ({tag})")
         lines.append(f"| **{dlabel}** | " + " | ".join(cells) + " |")
@@ -2570,7 +2749,7 @@ def render_markdown(merged: dict[str, Any]) -> str:
                     impl_str = f"`{r['implementation']}`"
                     med_col = med_str
                 rng_str = f"{fmt_ns(r['min_ns'])}..{fmt_ns(r['max_ns'])} ({r['cv_pct']:.2f}%)"
-                if bc is not None and bool(r.get("target_met", False)):
+                if ev["ranking_complete"] and bc is not None and bool(r.get("target_met", False)):
                     ratio_str = f"{r['median_ns'] / bc['median_ns']:.2f}x"
                 else:
                     ratio_str = "—"
@@ -2596,7 +2775,7 @@ def render_markdown(merged: dict[str, Any]) -> str:
         lines.append("| Crate | Resolved (`Cargo.lock`) | Declared Build / Features |")
         lines.append("|---|---|---|")
         for k in all_crate_keys:
-            rv = f"`{resolved_versions[k]}`" if k in resolved_versions else "—"
+            rv = f"`{format_resolved_for_markdown(resolved_versions[k])}`" if k in resolved_versions else "—"
             dv = f"`{declared_versions[k]}`" if k in declared_versions else "—"
             lines.append(f"| `{k}` | {rv} | {dv} |")
         lines.append("")
@@ -3120,13 +3299,57 @@ def _selftest() -> int:
             json.dump(sb, fh)
         sb_merged = merge_slots([load_slot(short_slot_path)])
         sb_ev = evaluate_group(sb_merged["groups"][0]["workloads"]["suite1::1a_get_browser::head_parse_walk"])
+        assert not sb_ev["ranking_complete"], "group with sub-floor row must withhold competitive ranking"
         assert sb_ev["rank_map"][("bench-synth-h1", "h1-proto HeaderSlots Relaxed (memspan)")] == "invalid"
-        assert sb_ev["best_fulmar"]["fulmar_variant"] == "swar_relaxed"
+        assert sb_ev["rank_map"][("bench-synth-h1", "h1-proto HeaderSlots Relaxed (SWAR)")] == "unranked"
         assert not sb_ev["fulmar_wins"]
         sb_md = render_markdown(sb_merged)
-        assert "| **Ecosystem #1 Score** | **0/1 #1** |" in sb_md
+        assert "| **Ecosystem #1 Score** | **0/0 #1** |" in sb_md
+        assert "incomplete (< 20 ms)" in sb_md
         assert "invalid (< 20 ms)" in sb_md
-        print("  ok: sub-floor (< 20 ms) rows excluded from ranking and A/B ratios")
+        print("  ok: sub-floor (< 20 ms) row withholds group ranking and A/B ratios")
+
+        # 21b. One sub-floor competitor batch across two matching slots MUST NOT reverse pooled winner!
+        rev_a = os.path.join(tmp, "rev_a.json")
+        rev_b = os.path.join(tmp, "rev_b.json")
+        for out_p, slot_name, fast_comp_iters in [(rev_a, "x86_64-r1", 500_000), (rev_b, "x86_64-r2", 19_999)]:
+            with open(s_feat_a, encoding="utf-8") as fh:
+                rd = json.load(fh)
+            rd["host"]["runner_slot"] = slot_name
+            rd["rows"] = [
+                dict(
+                    make_time_row(
+                        "suite1", "1a_get_browser", "1a. get_browser (658 B, 14h)",
+                        "head_parse_walk", "fulmar", "h1-proto HeaderSlots Relaxed (memspan)",
+                        [1000.0] * 3, round_ids=[0, 1, 2], iters_each=500_000,
+                        is_fulmar=True, variant="memspan_relaxed",
+                    ),
+                    binary="bench-synth-h1", ops=100, allocs_per_op=0.0, bytes_per_op=0.0, peak_bytes=0,
+                ),
+                dict(
+                    make_time_row(
+                        "suite1", "1a_get_browser", "1a. get_browser (658 B, 14h)",
+                        "head_parse_walk", "verilith-http", "verilith-http parse_request + walk",
+                        [800.0] * 3, round_ids=[0, 1, 2], iters_each=fast_comp_iters,
+                    ),
+                    binary="bench-synth-h1", ops=100, allocs_per_op=0.0, bytes_per_op=0.0, peak_bytes=0,
+                ),
+                dict(
+                    make_time_row(
+                        "suite1", "1a_get_browser", "1a. get_browser (658 B, 14h)",
+                        "head_parse_walk", "httparse", "httparse SIMD (parse + walk)",
+                        [1250.0] * 3, round_ids=[0, 1, 2], iters_each=500_000,
+                    ),
+                    binary="bench-synth-h1", ops=100, allocs_per_op=0.0, bytes_per_op=0.0, peak_bytes=0,
+                ),
+            ]
+            with open(out_p, "w", encoding="utf-8") as fh:
+                json.dump(rd, fh)
+        rev_merged = merge_slots([load_slot(rev_a), load_slot(rev_b)])
+        rev_ev = evaluate_group(rev_merged["groups"][0]["workloads"]["suite1::1a_get_browser::head_parse_walk"])
+        assert not rev_ev["ranking_complete"] and not rev_ev["fulmar_wins"]
+        assert "| **Ecosystem #1 Score** | **0/0 #1** |" in render_markdown(rev_merged)
+        print("  ok: short competitor batch in pooled slot cannot reverse headline winner")
 
         # 22. Different CPU family/model/ISA features or unknown CPUs MUST NOT pool together,
         # while identical CPUs with differently-ordered isa_features DO pool cleanly!
@@ -3169,8 +3392,61 @@ def _selftest() -> int:
         validate_binary_lock_provenance(
             "bench-httparse-scalar",
             {"httparse-scalar": "1.10.1 (no_std)"},
-            {"httparse": "1.10.1"},
+            {"httparse": "1.10.1 (registry+https://github.com/rust-lang/crates.io-index; sha256:abcd)"},
             "selftest-scalar",
+        )
+        # Alternate registry source MUST NOT merge with crates.io source for the same crate version!
+        lock_alt_reg = os.path.join(tmp, "alt_reg.lock")
+        with open(lock_alt_reg, "w", encoding="utf-8") as fh:
+            fh.write(
+                '[[package]]\nname = "bench-synth-h1"\nversion = "0.0.0"\n'
+                'dependencies = [\n "h1-proto",\n "httparse",\n]\n'
+                '[[package]]\nname = "h1-proto"\nversion = "0.0.1"\n'
+                'dependencies = [\n "memspan",\n]\n'
+                '[[package]]\nname = "memspan"\nversion = "0.1.3"\n'
+                'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
+                '[[package]]\nname = "httparse"\nversion = "1.10.1"\n'
+                'source = "registry+https://other.example/index"\n'
+            )
+        alt_slot = os.path.join(tmp, "alt_reg_slot.json")
+        alt_h1_t = os.path.join(tmp, "alt_reg_t.json")
+        alt_h1_a = os.path.join(tmp, "alt_reg_a.json")
+        with open(os.path.join(tmp, "feat_a_h1_time_0.json"), encoding="utf-8") as fh:
+            d_t = json.load(fh)
+        d_t["host"]["runner_slot"] = "x86_64-altreg"
+        with open(alt_h1_t, "w", encoding="utf-8") as fh:
+            json.dump(d_t, fh)
+        with open(os.path.join(tmp, "feat_a_h1_alloc.json"), encoding="utf-8") as fh:
+            d_a = json.load(fh)
+        d_a["host"]["runner_slot"] = "x86_64-altreg"
+        with open(alt_h1_a, "w", encoding="utf-8") as fh:
+            json.dump(d_a, fh)
+        combine_slot([alt_h1_t], [alt_h1_a], [f"bench-synth-h1={lock_alt_reg}"], alt_slot, expected_rounds=3)
+        expect_fail(
+            "conflicting registry source for same crate version across slots",
+            lambda: merge_slots([load_slot(s_feat_a), load_slot(alt_slot)]),
+        )
+        # Workspace manifest memspan rev mismatch MUST fail!
+        fake_manifest = os.path.join(tmp, "Cargo.toml")
+        with open(fake_manifest, "w", encoding="utf-8") as fh:
+            fh.write(
+                '[workspace.dependencies]\n'
+                'memspan = { git = "https://github.com/al8n/memspan", rev = "ffffffffffff", default-features = false }\n'
+            )
+        expect_fail(
+            "memspan git rev mismatch against --workspace-manifest",
+            lambda: load_slot(s_feat_a, workspace_manifest=fake_manifest),
+        )
+        # Unknown selector in mixed suites_filter ("suite1,suite4b") MUST fail!
+        bad_sel_slot = os.path.join(tmp, "bad_selector_slot.json")
+        with open(s_feat_a, encoding="utf-8") as fh:
+            bsd = json.load(fh)
+        bsd["suites_filter"] = "1a,suite4b"
+        with open(bad_sel_slot, "w", encoding="utf-8") as fh:
+            json.dump(bsd, fh)
+        expect_fail(
+            "unknown selector `suite4b` in mixed suites_filter",
+            lambda: load_slot(bad_sel_slot),
         )
         expect_fail(
             "SWAR alias missing h1-proto in lockfile",
@@ -3513,6 +3789,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Expected runner fleet as `<slot_id>=<os>/<arch>` entries for --json merge/render",
     )
+    parser.add_argument(
+        "--workspace-manifest",
+        default=None,
+        help="Optional root Cargo.toml to verify resolved memspan source/revision provenance",
+    )
     parser.add_argument("--out", help="Output slot JSON path for --combine-slot")
     parser.add_argument("--json", nargs="+", default=[], help="Combined slot JSON file(s) to merge/render")
     parser.add_argument("--out-md", help="Write rendered Markdown report to this path")
@@ -3532,6 +3813,7 @@ def main(argv: list[str] | None = None) -> int:
             args.out,
             expected_rounds=args.expected_rounds,
             expected_binaries=args.expected_binaries,
+            workspace_manifest=args.workspace_manifest,
         )
         return 0
 
@@ -3543,6 +3825,7 @@ def main(argv: list[str] | None = None) -> int:
             p,
             expected_rounds=args.expected_rounds,
             expected_binaries=args.expected_binaries,
+            workspace_manifest=args.workspace_manifest,
         )
         for p in args.json
     ]
