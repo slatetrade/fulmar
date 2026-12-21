@@ -76,7 +76,7 @@ fn incremental_decoder_skips_unknown_and_reassembles_byte_by_byte() {
 
   // Bare-tier style small 16-byte buffer (smaller than the 50-byte unknown capsule!).
   let mut storage = [0u8; 16];
-  let mut dec = CapsuleDecoder::with_buffer(&mut storage[..], CapsuleFilter::DatagramOnly);
+  let mut dec = CapsuleDecoder::with_buffer(&mut storage[..]);
 
   let mut collected_count = 0usize;
   let expected: [&[u8]; 3] = [b"hello", b"", b"world!"];
@@ -96,7 +96,7 @@ fn incremental_decoder_skips_unknown_and_reassembles_byte_by_byte() {
 #[test]
 fn incremental_decoder_rejects_oversize_recognized_and_truncated_fin() {
   let mut storage = [0u8; 4];
-  let mut dec = CapsuleDecoder::with_buffer(&mut storage[..], CapsuleFilter::DatagramOnly);
+  let mut dec = CapsuleDecoder::with_buffer(&mut storage[..]);
   let mut wire = [0u8; 16];
   let n = encode_datagram_capsule(b"12345", &mut wire).unwrap();
   assert_eq!(
@@ -106,14 +106,14 @@ fn incremental_decoder_rejects_oversize_recognized_and_truncated_fin() {
 
   // Truncated mid-payload on FIN -> Truncated.
   let mut storage2 = [0u8; 16];
-  let mut dec2 = CapsuleDecoder::with_buffer(&mut storage2[..], CapsuleFilter::DatagramOnly);
+  let mut dec2 = CapsuleDecoder::with_buffer(&mut storage2[..]);
   let n2 = encode_datagram_capsule(b"abcdef", &mut wire).unwrap();
   assert_eq!(dec2.feed(&wire[..n2 - 1]).next(), Ok(None));
   assert!(matches!(dec2.fin(), Err(CapsuleError::Truncated(_))));
 
   // Truncated mid-skip of unknown capsule on FIN -> Truncated.
   let mut storage3 = [0u8; 4];
-  let mut dec3 = CapsuleDecoder::with_buffer(&mut storage3[..], CapsuleFilter::DatagramOnly);
+  let mut dec3 = CapsuleDecoder::with_buffer(&mut storage3[..]);
   assert_eq!(dec3.feed(&[0x21, 0x05, 0xaa, 0xbb]).next(), Ok(None));
   assert!(matches!(dec3.fin(), Err(CapsuleError::Truncated(_))));
 }
@@ -122,7 +122,7 @@ fn incremental_decoder_rejects_oversize_recognized_and_truncated_fin() {
 #[test]
 fn heap_decoder_new_with_usize_max_never_panics() {
   // Constructing with `usize::MAX` must not eagerly allocate or panic.
-  let mut dec = CapsuleDecoder::new(CapsuleFilter::DatagramOnly, usize::MAX);
+  let mut dec = CapsuleDecoder::new(usize::MAX);
   let mut wire = [0u8; 32];
   let n = encode_datagram_capsule(b"hello", &mut wire).unwrap();
   // Contiguous fast path decodes without allocating.
@@ -149,9 +149,9 @@ fn heap_decoder_new_with_usize_max_never_panics() {
 fn capsule_header_alone_does_not_allocate_declared_payload() {
   // Declare a 100_000_000-byte DATAGRAM capsule (4-byte QUIC varint length
   // 0x85_f5_e1_00) under a huge max ceiling, supplying zero payload bytes.
-  let mut dec = CapsuleDecoder::new(CapsuleFilter::DatagramOnly, usize::MAX);
+  let mut dec = CapsuleDecoder::new(usize::MAX);
   let mut hdr = [0u8; 16];
-  let n = encode_capsule_header(CapsuleHeader::new(0, 100_000_000), &mut hdr).unwrap();
+  let n = encode_capsule_header(0, 100_000_000, &mut hdr).unwrap();
   {
     let mut items = dec.feed(&hdr[..n]);
     assert_eq!(items.next(), Ok(None));
@@ -176,7 +176,7 @@ fn dropping_capsule_items_early_preserves_framing_and_errors() {
   // 2-byte DATAGRAM capsule [0, 2, b'A']. Consuming only the first capsule and
   // dropping the iterator must NOT lose the partial second capsule.
   let mut storage = [0u8; 16];
-  let mut dec = CapsuleDecoder::with_buffer(&mut storage[..], CapsuleFilter::DatagramOnly);
+  let mut dec = CapsuleDecoder::with_buffer(&mut storage[..]);
   {
     let mut items = dec.feed(&[0, 0, 0, 2, b'A']);
     let first = items.next().unwrap().expect("first empty capsule");
@@ -198,7 +198,7 @@ fn dropping_capsule_items_early_preserves_framing_and_errors() {
 
   // Dropping early ahead of an oversized second capsule latches PayloadTooLarge.
   let mut storage2 = [0u8; 4];
-  let mut dec2 = CapsuleDecoder::with_buffer(&mut storage2[..], CapsuleFilter::DatagramOnly);
+  let mut dec2 = CapsuleDecoder::with_buffer(&mut storage2[..]);
   {
     let mut items = dec2.feed(&[0, 0, 0, 10, 1, 2]);
     let first = items.next().unwrap().expect("first empty capsule");
@@ -227,7 +227,7 @@ mod properties {
       let n = encode_datagram_capsule(&payload, &mut wire).unwrap();
       let cut = split.min(n);
       let mut storage = [0u8; 64];
-      let mut dec = CapsuleDecoder::with_buffer(&mut storage[..], CapsuleFilter::DatagramOnly);
+      let mut dec = CapsuleDecoder::with_buffer(&mut storage[..]);
       let mut found = false;
       {
         let mut items = dec.feed(&wire[..cut]);

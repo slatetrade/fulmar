@@ -16434,8 +16434,10 @@ fn h3_datagram_negotiation_and_roundtrip_client_and_server() {
   h.client.enable_h3_datagram(1200).unwrap();
   h.server.enable_h3_datagram(1200).unwrap();
 
-  h.client.set_peer_max_datagram_size(1200);
-  h.server.set_peer_max_datagram_size(1200);
+  h.client.set_peer_max_datagram_size(Some(1200));
+  h.server.set_peer_max_datagram_size(Some(1200));
+  assert_eq!(h.client.peer_max_datagram_size(), Some(1200));
+  assert_eq!(h.client.local_max_datagram_size(), 1200);
   h.exchange_settings();
 
   // Calling enable_h3_datagram after start() is rejected.
@@ -16571,7 +16573,7 @@ fn h3_datagram_error_paths_limits_and_stream_reset_purge() {
   // Send errors: WouldBlock before peer SETTINGS, DatagramUnsupported if peer lacks opt-in or QUIC size.
   let mut h_no_dgram = Harness::<General>::new();
   h_no_dgram.client.enable_h3_datagram(1200).unwrap();
-  h_no_dgram.client.set_peer_max_datagram_size(1200);
+  h_no_dgram.client.set_peer_max_datagram_size(Some(1200));
   h_no_dgram.client.start().unwrap();
   assert_eq!(
     h_no_dgram.client.send_datagram(StreamId::new(0), b"x"),
@@ -16594,7 +16596,7 @@ fn h3_datagram_error_paths_limits_and_stream_reset_purge() {
   );
   // RFC 9297 §2.1.1: server that did NOT send SETTINGS_H3_DATAGRAM=1 locally
   // MUST NOT send datagrams even if the client enabled it.
-  h_no_dgram.server.set_peer_max_datagram_size(1200);
+  h_no_dgram.server.set_peer_max_datagram_size(Some(1200));
   assert!(!h_no_dgram.server.can_send_datagrams());
   assert_eq!(
     h_no_dgram.server.send_datagram(StreamId::new(0), b"x"),
@@ -16605,8 +16607,8 @@ fn h3_datagram_error_paths_limits_and_stream_reset_purge() {
   let mut h = Harness::<General>::new();
   h.client.enable_h3_datagram(16).unwrap();
   h.server.enable_h3_datagram(16).unwrap();
-  h.client.set_peer_max_datagram_size(16);
-  h.server.set_peer_max_datagram_size(16);
+  h.client.set_peer_max_datagram_size(Some(16));
+  h.server.set_peer_max_datagram_size(Some(16));
   h.exchange_settings();
 
   let udp_req: &[(&str, &str)] = &[
@@ -16668,7 +16670,7 @@ fn h3_datagram_codex_r1_invariants_settings_gate_eligibility_closure_and_frame_b
   // 1. Local SETTINGS must finish transmitting before datagrams can be sent (RFC 9297 §2.1.1).
   let mut client = Connection::<Client, General>::new();
   client.enable_h3_datagram(1200).unwrap();
-  client.set_peer_max_datagram_size(1200);
+  client.set_peer_max_datagram_size(Some(1200));
   client.start().unwrap();
   // Stall local ControlOut SETTINGS with consume_transmit(0).
   let ctrl_tx = client.poll_transmit().expect("ControlOut setup");
@@ -16703,7 +16705,7 @@ fn h3_datagram_codex_r1_invariants_settings_gate_eligibility_closure_and_frame_b
 
   // 2. Peer max_datagram_frame_size == 1 leaves 0 usable bytes (RFC 9221 §3);
   //    == 2 allows 1-byte QSID + empty payload.
-  client.set_peer_max_datagram_size(1);
+  client.set_peer_max_datagram_size(Some(1));
   assert!(!client.can_send_datagrams());
   assert_eq!(client.max_datagram_payload_size(s0), None);
   let mut small_out = [0u8; 8];
@@ -16713,7 +16715,14 @@ fn h3_datagram_codex_r1_invariants_settings_gate_eligibility_closure_and_frame_b
   );
   // Previously queued datagram is dropped on poll_datagram when budget shrinks.
   assert!(client.poll_datagram().is_none());
-  client.set_peer_max_datagram_size(2);
+  client.set_peer_max_datagram_size(None);
+  assert_eq!(client.peer_max_datagram_size(), None);
+  assert!(!client.can_send_datagrams());
+  assert_eq!(
+    client.encode_datagram(s0, b"", &mut small_out),
+    Err(Error::DatagramUnsupported)
+  );
+  client.set_peer_max_datagram_size(Some(2));
   assert_eq!(client.max_datagram_payload_size(s0), Some(0));
   assert_eq!(client.encode_datagram(s0, b"", &mut small_out), Ok(1));
 
@@ -16724,8 +16733,10 @@ fn h3_datagram_codex_r1_invariants_settings_gate_eligibility_closure_and_frame_b
   let mut h = Harness::<General>::new();
   h.client.enable_h3_datagram(1200).unwrap();
   h.server.enable_h3_datagram(1200).unwrap();
-  h.client.set_peer_max_datagram_size(1200);
-  h.server.set_peer_max_datagram_size(1200);
+  h.client.set_peer_max_datagram_size(Some(1200));
+  h.server.set_peer_max_datagram_size(Some(1200));
+  assert_eq!(h.client.peer_max_datagram_size(), Some(1200));
+  assert_eq!(h.client.local_max_datagram_size(), 1200);
   h.exchange_settings();
 
   let get: &[(&str, &str)] = &[
@@ -16807,8 +16818,10 @@ fn h3_datagram_codex_r2_protocol_eligibility_rejection_negotiation_and_budget() 
   let mut h = Harness::<General>::new();
   h.client.enable_h3_datagram(1200).unwrap();
   h.server.enable_h3_datagram(1200).unwrap();
-  h.client.set_peer_max_datagram_size(1200);
-  h.server.set_peer_max_datagram_size(1200);
+  h.client.set_peer_max_datagram_size(Some(1200));
+  h.server.set_peer_max_datagram_size(Some(1200));
+  assert_eq!(h.client.peer_max_datagram_size(), Some(1200));
+  assert_eq!(h.client.local_max_datagram_size(), 1200);
   h.exchange_settings();
 
   let ws_req: &[(&str, &str)] = &[
@@ -16837,7 +16850,7 @@ fn h3_datagram_codex_r2_protocol_eligibility_rejection_negotiation_and_budget() 
   // Tunnel server: pre-header datagram discarded; observed GET fails with 0x33.
   let mut ts = Connection::<Server, Tunnel>::new();
   ts.enable_h3_datagram(1200).unwrap();
-  ts.set_peer_max_datagram_size(1200);
+  ts.set_peer_max_datagram_size(Some(1200));
   ts.start().unwrap();
   while ts.poll_transmit().is_some() {}
   ts.provide_stream(StreamRole::Request, StreamId::new(0));
@@ -16926,7 +16939,7 @@ fn h3_datagram_codex_r2_protocol_eligibility_rejection_negotiation_and_budget() 
   //    SETTINGS_ENABLE_CONNECT_PROTOCOL=1, without registering the stream.
   let mut c_no_ec = Connection::<Client, General>::new();
   c_no_ec.enable_h3_datagram(1200).unwrap();
-  c_no_ec.set_peer_max_datagram_size(1200);
+  c_no_ec.set_peer_max_datagram_size(Some(1200));
   c_no_ec.start().unwrap();
   while c_no_ec.poll_transmit().is_some() {}
   // Peer control stream: type 0x00, SETTINGS frame len 2, H3_DATAGRAM(0x33)=1 (no 0x08).
@@ -16965,9 +16978,30 @@ fn h3_datagram_codex_r2_protocol_eligibility_rejection_negotiation_and_budget() 
     shared_ref.encode_datagram(s_close, b"\x00ok", &mut enc_out),
     Ok(4)
   );
-  h.client.close();
+  // Terminal connection failure drops can_send_datagrams and payload budget.
+  assert_eq!(h.client.handle_datagram(b""), Err(H3Error::DatagramError));
   assert!(!h.client.can_send_datagrams());
   assert_eq!(h.client.max_datagram_payload_size(s_close), None);
+
+  // Tunnel close() (Phase::Closing) also drops can_send_datagrams and budget.
+  let mut tc = Connection::<Client, Tunnel>::new();
+  tc.enable_h3_datagram(1200).unwrap();
+  tc.set_peer_max_datagram_size(Some(1200));
+  tc.start().unwrap();
+  while tc.poll_transmit().is_some() {}
+  let peer_ctrl_ok: &[u8] = &[0x00, 0x04, 0x04, 0x08, 0x01, 0x33, 0x01];
+  {
+    let mut frames = tc
+      .handle_stream(StreamId::new(3), peer_ctrl_ok, &mut scratch)
+      .unwrap();
+    while frames.next().unwrap().is_some() {}
+  }
+  tc.open_with(udp_req).unwrap();
+  tc.provide_stream(StreamRole::Request, StreamId::new(0));
+  assert_eq!(tc.max_datagram_payload_size(StreamId::new(0)), Some(1198));
+  tc.close();
+  assert!(!tc.can_send_datagrams());
+  assert_eq!(tc.max_datagram_payload_size(StreamId::new(0)), None);
 }
 
 #[test]
@@ -17041,14 +17075,13 @@ fn h3_tunnel_allows_optimistic_capsules_for_connect_udp_and_ip_only() {
     }
     assert!(!srv.is_failed());
     let mut cap_buf = [0u8; 32];
-    let mut dec = crate::capsule::CapsuleDecoder::with_buffer(
-      &mut cap_buf[..],
-      crate::capsule::CapsuleFilter::DatagramOnly,
-    );
-    let mut items = dec.feed(&got_data);
-    let cap = items.next().unwrap().expect("decoded optimistic capsule");
-    assert_eq!(cap.payload(), b"\x00opt-pkt");
-    assert!(items.next().unwrap().is_none());
+    let mut dec = crate::capsule::CapsuleDecoder::with_buffer(&mut cap_buf[..]);
+    {
+      let mut items = dec.feed(&got_data);
+      let cap = items.next().unwrap().expect("decoded optimistic capsule");
+      assert_eq!(cap.payload(), b"\x00opt-pkt");
+      assert!(items.next().unwrap().is_none());
+    }
     assert_eq!(dec.fin(), Ok(()));
 
     // Drop-drain path also does not falsely fail on optimistic capsule DATA.
@@ -17150,7 +17183,7 @@ fn h3_connect_ip_capsule_fallback_over_data_stream() {
 
   // Client decodes capsules from the received DATA bytes chunk-by-chunk (1 byte at a time).
   let rx = h.client_rx_for(s0);
-  let mut dec = CapsuleDecoder::new(CapsuleFilter::ConnectIp, DEFAULT_MAX_CAPSULE_PAYLOAD);
+  let mut dec = CapsuleDecoder::with_filter(CapsuleFilter::ConnectIp, DEFAULT_MAX_CAPSULE_PAYLOAD);
   let mut got_assign = None;
   let mut got_route = None;
   let mut got_ip = Vec::new();

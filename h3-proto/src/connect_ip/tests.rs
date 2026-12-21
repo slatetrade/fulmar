@@ -95,6 +95,50 @@ fn connect_ip_request_and_response_validation() {
     ]),
     Err(ConnectIpError::InvalidRequest)
   );
+
+  // RFC 9114 §§4.1.2-4.2: TE: trailers is request-only; invalid field names
+  // and CR/LF/NUL/leading-trailing OWS values are rejected in both directions.
+  assert_eq!(
+    validate_connect_ip_request([
+      (":method", "CONNECT"),
+      (":protocol", "connect-ip"),
+      (":scheme", "https"),
+      (":authority", "vpn.example"),
+      (":path", "/ip"),
+      ("te", "trailers"),
+    ]),
+    Ok(())
+  );
+  assert_eq!(
+    validate_connect_ip_response([(":status", "200"), ("te", "trailers")]),
+    Err(ConnectIpError::InvalidResponse)
+  );
+  for bad_field in [
+    ("bad name", "ok"),
+    ("", "ok"),
+    ("x-ctl", "a\r\nb"),
+    ("x-nul", "a\0b"),
+    ("x-ows", " leading"),
+    ("x-ows2", "trailing\t"),
+  ] {
+    assert_eq!(
+      validate_connect_ip_request([
+        (":method", "CONNECT"),
+        (":protocol", "connect-ip"),
+        (":scheme", "https"),
+        (":authority", "vpn.example"),
+        (":path", "/ip"),
+        bad_field,
+      ]),
+      Err(ConnectIpError::InvalidRequest),
+      "bad request field {bad_field:?}"
+    );
+    assert_eq!(
+      validate_connect_ip_response([(":status", "200"), bad_field]),
+      Err(ConnectIpError::InvalidResponse),
+      "bad response field {bad_field:?}"
+    );
+  }
 }
 
 #[test]
@@ -216,7 +260,7 @@ fn address_assign_and_request_codecs_validate_prefixes_and_host_bits() {
     .map(|id| RequestedAddress::new(id, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 32).unwrap());
   let mut big_buf = [0u8; 1024];
   let n64 = encode_address_request(exact_64, &mut big_buf).unwrap();
-  let mut it64 = decode_address_request(&big_buf[..n64]).unwrap();
+  let it64 = decode_address_request(&big_buf[..n64]).unwrap();
   let mut seen64 = 0usize;
   for res in it64 {
     assert!(res.is_ok());

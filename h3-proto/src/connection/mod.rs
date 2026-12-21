@@ -504,10 +504,10 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// (forbidding known non-DATA frames such as `ORIGIN`).
   connect_open: bool,
   /// Per-stream RFC 9297 HTTP Datagram eligibility state: starts [`DatagramState::Disabled`],
-  /// becomes [`DatagramState::Enabled`] for recognized datagram Extended CONNECT
-  /// protocols (`"connect-udp"` / `"connect-ip"`) or explicit
-  /// [`Connection::enable_stream_datagrams`] opt-in, and transitions terminally
-  /// to a rejected state on any non-2xx final response.
+  /// becomes [`DatagramState::EnabledProtocol`] for recognized datagram Extended CONNECT
+  /// protocols (`"connect-udp"` / `"connect-ip"`) or [`DatagramState::EnabledExplicit`] via
+  /// [`Connection::enable_stream_datagrams`], and transitions terminally to a rejected
+  /// state on any non-2xx final response.
   datagrams: DatagramState,
   /// The per-stream LOCAL send half-FSM: the single source of truth for what may be
   /// enqueued NEXT on this stream's send half. Every send guard validates against it
@@ -3665,6 +3665,23 @@ where
     self.ctrl.peer_origins()
   }
 
+  /// Converts a compact `u32` datagram size ceiling into `usize`, saturating
+  /// at `usize::MAX` on 16-bit targets.
+  const fn u32_to_usize_sat(v: u32) -> usize {
+    #[cfg(target_pointer_width = "16")]
+    {
+      if v > u16::MAX as u32 {
+        usize::MAX
+      } else {
+        v as usize
+      }
+    }
+    #[cfg(not(target_pointer_width = "16"))]
+    {
+      v as usize
+    }
+  }
+
   /// Enables or disables local RFC 9297 HTTP/3 Datagrams (`SETTINGS_H3_DATAGRAM`)
   /// with the local QUIC transport `max_datagram_frame_size` ceiling (RFC 9221
   /// §3, which includes the QUIC `DATAGRAM` frame header).
@@ -3677,7 +3694,7 @@ where
   /// `u32::MAX`). Note that the QUIC transport remains responsible for
   /// enforcing the full wire `DATAGRAM` frame size including any optional
   /// length varint on type `0x31` frames.
-  pub fn enable_h3_datagram(&mut self, local_max_datagram_size: u64) -> Result<(), Error> {
+  pub fn enable_h3_datagram(&mut self, local_max_datagram_size: usize) -> Result<(), Error> {
     if self.is_terminal() {
       return Err(Error::Closed);
     }
@@ -3693,47 +3710,43 @@ where
 
   /// Local QUIC `max_datagram_frame_size` ceiling configured via
   /// [`enable_h3_datagram`](Self::enable_h3_datagram) (`0` if disabled).
-  pub const fn local_max_datagram_size(&self) -> u64 {
-    self.local_max_datagram_size as u64
+  pub const fn local_max_datagram_size(&self) -> usize {
+    Self::u32_to_usize_sat(self.local_max_datagram_size)
   }
 
   /// Records the peer's QUIC transport `max_datagram_frame_size` (RFC 9221 §3,
-  /// which includes the QUIC `DATAGRAM` frame header), or `0` if the peer does
-  /// not support QUIC `DATAGRAM` frames.
+  /// which includes the QUIC `DATAGRAM` frame header), or `None` (or `Some(0)`)
+  /// if the peer does not support QUIC `DATAGRAM` frames.
   ///
   /// May be updated dynamically if the transport adjusts its effective datagram
   /// size limit (for instance due to PMTU changes). Values above `u32::MAX`
   /// saturate at `u32::MAX`. A no-op once `Failed`.
-  pub fn set_peer_max_datagram_size(&mut self, max_size: u64) {
+  pub fn set_peer_max_datagram_size(&mut self, max_size: Option<usize>) {
     if self.phase.is_failed() {
       return;
     }
-    self.peer_max_datagram_size = u32::try_from(max_size).unwrap_or(u32::MAX);
+    self.peer_max_datagram_size = match max_size {
+      Some(n) => u32::try_from(n).unwrap_or(u32::MAX),
+      None => 0,
+    };
   }
 
   /// Peer QUIC `max_datagram_frame_size` ceiling reported via
-  /// [`set_peer_max_datagram_size`](Self::set_peer_max_datagram_size).
-  pub const fn peer_max_datagram_size(&self) -> u64 {
-    self.peer_max_datagram_size as u64
+  /// [`set_peer_max_datagram_size`](Self::set_peer_max_datagram_size), or
+  /// `None` if disabled / unset.
+  pub const fn peer_max_datagram_size(&self) -> Option<usize> {
+    if self.peer_max_datagram_size == 0 {
+      None
+    } else {
+      Some(Self::u32_to_usize_sat(self.peer_max_datagram_size))
+    }
   }
 
   /// Maximum usable RFC 9221 QUIC `DATAGRAM` frame data length (Quarter Stream
   /// ID + HTTP Datagram payload) allowed by `max_frame_size`, accounting for
   /// the 1-byte minimum QUIC `DATAGRAM` frame type (`0x30`, RFC 9221 §4).
   const fn usable_datagram_data(max_frame_size: u32) -> usize {
-    let data = max_frame_size.saturating_sub(1);
-    #[cfg(target_pointer_width = "16")]
-    {
-      if data > u16::MAX as u32 {
-        usize::MAX
-      } else {
-        data as usize
-      }
-    }
-    #[cfg(not(target_pointer_width = "16"))]
-    {
-      data as usize
-    }
+    Self::u32_to_usize_sat(max_frame_size.saturating_sub(1))
   }
 
   /// Whether this endpoint has advertised support for receiving HTTP/3

@@ -141,6 +141,51 @@ fn connect_udp_request_and_response_validation() {
     ]),
     Err(ConnectUdpError::InvalidRequest)
   );
+
+  // RFC 9114 §§4.1.2-4.2: TE: trailers is request-only (rejected in responses);
+  // invalid regular field names and CR/LF/NUL/leading-trailing OWS values are
+  // rejected in both requests and responses.
+  assert_eq!(
+    validate_connect_udp_request([
+      (":method", "CONNECT"),
+      (":protocol", "connect-udp"),
+      (":scheme", "https"),
+      (":authority", "proxy.example"),
+      (":path", "/.well-known/masque/udp/192.0.2.6/443/"),
+      ("te", "trailers"),
+    ]),
+    Ok(())
+  );
+  assert_eq!(
+    validate_connect_udp_response([(":status", "200"), ("te", "trailers")]),
+    Err(ConnectUdpError::InvalidResponse)
+  );
+  for bad_field in [
+    ("bad name", "ok"),
+    ("", "ok"),
+    ("x-ctl", "a\r\nb"),
+    ("x-nul", "a\0b"),
+    ("x-ows", " leading"),
+    ("x-ows2", "trailing\t"),
+  ] {
+    assert_eq!(
+      validate_connect_udp_request([
+        (":method", "CONNECT"),
+        (":protocol", "connect-udp"),
+        (":scheme", "https"),
+        (":authority", "proxy.example"),
+        (":path", "/.well-known/masque/udp/192.0.2.6/443/"),
+        bad_field,
+      ]),
+      Err(ConnectUdpError::InvalidRequest),
+      "bad request field {bad_field:?}"
+    );
+    assert_eq!(
+      validate_connect_udp_response([(":status", "200"), bad_field]),
+      Err(ConnectUdpError::InvalidResponse),
+      "bad response field {bad_field:?}"
+    );
+  }
 }
 
 #[test]

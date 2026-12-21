@@ -3105,8 +3105,8 @@ fn bare_tier_http_datagrams_capsule_connect_udp_and_ip() {
 
   client.enable_h3_datagram(1200).expect("client enable");
   server.enable_h3_datagram(1200).expect("server enable");
-  client.set_peer_max_datagram_size(1200);
-  server.set_peer_max_datagram_size(1200);
+  client.set_peer_max_datagram_size(Some(1200));
+  server.set_peer_max_datagram_size(Some(1200));
 
   client.start().expect("client start");
   server.start().expect("server start");
@@ -3226,7 +3226,7 @@ fn bare_tier_http_datagrams_capsule_connect_udp_and_ip() {
   let c2 = encode_datagram_capsule(&ip_pkt[..ilen], &mut cap_wire[c1..]).unwrap();
 
   let mut dec_buf = [0u8; 64];
-  let mut dec = CapsuleDecoder::with_buffer(&mut dec_buf[..], CapsuleFilter::All);
+  let mut dec = CapsuleDecoder::with_buffer_and_filter(&mut dec_buf[..], CapsuleFilter::All);
   let mut count = 0usize;
   for byte in cap_wire[..c1 + c2].chunks(1) {
     let mut items = dec.feed(byte);

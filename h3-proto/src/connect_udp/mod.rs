@@ -141,7 +141,9 @@ where
 
   for (name, value) in headers {
     scan.observe(name, value);
-    if capsule::is_forbidden_capsule_header(name) {
+    if capsule::is_forbidden_capsule_header(name)
+      || !capsule::is_valid_connect_field(name, value, true)
+    {
       forbidden_capsule_hdr = true;
     }
     match name {
@@ -202,7 +204,9 @@ where
 
   for (name, value) in headers {
     scan.observe(name, value);
-    if capsule::is_forbidden_capsule_header(name) {
+    if capsule::is_forbidden_capsule_header(name)
+      || !capsule::is_valid_connect_field(name, value, false)
+    {
       forbidden_capsule_hdr = true;
     }
     match name {

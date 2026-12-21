@@ -490,6 +490,39 @@ pub(crate) fn host_matches_authority(
   }
 }
 
+/// Validates one regular (non-pseudo) HTTP/3 header field in an Extended
+/// CONNECT handshake per RFC 9114 §§4.1.2–4.2 and RFC 9110 §§5.5–5.6.2:
+/// - `name` must be a non-empty lowercase HTTP token (`tchar`, no uppercase,
+///   spaces, colons, or CTLs);
+/// - `value` must contain only `field-vchar` / SP / HTAB (rejecting CR, LF,
+///   NUL, DEL, and other CTLs) and must not begin or end with SP / HTAB;
+/// - `te` is permitted only in requests (with value `"trailers"`), never in
+///   responses.
+#[inline]
+pub(crate) fn is_valid_connect_field(name: &str, value: &str, is_request: bool) -> bool {
+  if name.starts_with(':') {
+    return true;
+  }
+  if name.is_empty()
+    || !name
+      .bytes()
+      .all(|b| is_token_byte(b) && !b.is_ascii_uppercase())
+  {
+    return false;
+  }
+  let v = value.as_bytes();
+  if http_semantics::grammar::validate_field_value(v).is_err() {
+    return false;
+  }
+  if matches!(v.first(), Some(b' ' | b'\t')) || matches!(v.last(), Some(b' ' | b'\t')) {
+    return false;
+  }
+  if name == "te" && (!is_request || value != "trailers") {
+    return false;
+  }
+  true
+}
+
 /// Lazily growing heap buffer for [`CapsuleDecoder::new`] that never panics on
 /// huge `max_payload_len` ceilings and grows fallibly via `try_reserve_exact`
 /// only when split recognized capsule bytes arrive.
@@ -651,13 +684,25 @@ pub struct CapsuleDecoder<'a, B = DefaultCapsuleBuf<'a>> {
   doc(cfg(any(feature = "std", feature = "alloc", feature = "no-atomic")))
 )]
 impl CapsuleDecoder<'static, OwnedCapsuleBuf> {
+  /// Creates a heap-backed capsule decoder accepting RFC 9297 `DATAGRAM`
+  /// capsules (`0x00`) with payloads up to `max_payload_len` bytes, skipping
+  /// unknown capsule types in O(1) memory.
+  ///
+  /// Does not eagerly allocate `max_payload_len` bytes and never panics on
+  /// large ceilings: storage grows fallibly as split recognized payload bytes
+  /// arrive. Use [`with_filter`](Self::with_filter) to recognize additional
+  /// capsule types (such as RFC 9484 `CONNECT-IP` capsules).
+  pub const fn new(max_payload_len: usize) -> Self {
+    Self::with_filter(CapsuleFilter::DatagramOnly, max_payload_len)
+  }
+
   /// Creates a heap-backed capsule decoder accepting capsules matched by
   /// `filter` with payloads up to `max_payload_len` bytes.
   ///
   /// Does not eagerly allocate `max_payload_len` bytes and never panics on
   /// large ceilings: storage grows fallibly as split recognized payload bytes
   /// arrive.
-  pub const fn new(filter: CapsuleFilter, max_payload_len: usize) -> Self {
+  pub const fn with_filter(filter: CapsuleFilter, max_payload_len: usize) -> Self {
     Self {
       buf: OwnedCapsuleBuf::new(max_payload_len),
       filter,
@@ -678,9 +723,18 @@ impl CapsuleDecoder<'static, OwnedCapsuleBuf> {
 
 impl<'a, B> CapsuleDecoder<'a, B> {
   /// Creates a capsule decoder backed by caller-provided payload storage `buf`
-  /// (whose length bounds recognized capsule payloads). Works on all tiers
-  /// including bare `no_std`.
-  pub fn with_buffer(buf: B, filter: CapsuleFilter) -> Self {
+  /// (whose length bounds recognized `DATAGRAM` capsule payloads), skipping
+  /// unknown capsule types in O(1) memory. Works on all tiers including bare
+  /// `no_std`. Use [`with_buffer_and_filter`](Self::with_buffer_and_filter) to
+  /// recognize additional capsule types.
+  pub fn with_buffer(buf: B) -> Self {
+    Self::with_buffer_and_filter(buf, CapsuleFilter::DatagramOnly)
+  }
+
+  /// Creates a capsule decoder backed by caller-provided payload storage `buf`
+  /// accepting capsules matched by `filter`. Works on all tiers including bare
+  /// `no_std`.
+  pub fn with_buffer_and_filter(buf: B, filter: CapsuleFilter) -> Self {
     Self {
       buf,
       filter,

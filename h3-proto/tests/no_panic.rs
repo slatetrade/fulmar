@@ -447,7 +447,7 @@ fn ip_payload_decode_is_panic_free() {
 fn datagrams_capsule_connect_udp_and_ip_smoke_runs_clean() {
   use core::net::{IpAddr, Ipv4Addr};
   use h3_proto::{
-    capsule::{CapsuleDecoder, CapsuleFilter, encode_datagram_capsule, parse_capsule_protocol},
+    capsule::{CapsuleDecoder, encode_datagram_capsule, parse_capsule_protocol},
     connect_ip::{AssignedAddress, decode_address_assign, encode_address_assign},
     connect_udp::{parse_well_known_masque_udp_path, validate_connect_udp_request},
   };
@@ -459,7 +459,7 @@ fn datagrams_capsule_connect_udp_and_ip_smoke_runs_clean() {
   let n = encode_datagram_capsule(black_box(b"\x00ok".as_slice()), black_box(&mut wire[..]))
     .expect("encode capsule");
   let mut buf = [0u8; 32];
-  let mut dec = CapsuleDecoder::with_buffer(black_box(&mut buf[..]), CapsuleFilter::DatagramOnly);
+  let mut dec = CapsuleDecoder::with_buffer(black_box(&mut buf[..]));
   let mut saw = false;
   {
     let mut items = dec.feed(black_box(&wire[..n]));
