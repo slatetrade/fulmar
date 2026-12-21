@@ -1,0 +1,212 @@
+use super::*;
+
+#[test]
+fn connect_ip_request_and_response_validation() {
+  let valid_req = [
+    (":method", "CONNECT"),
+    (":protocol", "connect-ip"),
+    (":scheme", "https"),
+    (":authority", "vpn.example"),
+    (":path", "/.well-known/masque/ip/*/*/"),
+    ("capsule-protocol", "?1"),
+  ];
+  assert_eq!(validate_connect_ip_request(valid_req), Ok(()));
+  assert_eq!(
+    validate_connect_ip_request([
+      (":method", "CONNECT"),
+      (":protocol", "connect-udp"),
+      (":scheme", "https"),
+      (":authority", "vpn.example"),
+      (":path", "/ip"),
+    ]),
+    Err(ConnectIpError::InvalidRequest)
+  );
+  assert_eq!(
+    validate_connect_ip_response([(":status", "200"), ("capsule-protocol", "?1")]),
+    Ok(())
+  );
+  assert_eq!(
+    validate_connect_ip_response([(":status", "502")]),
+    Err(ConnectIpError::InvalidResponse)
+  );
+}
+
+#[test]
+fn ip_payload_context_zero_roundtrip() {
+  let pkt = b"\x45\x00\x00\x14ipv4-hdr";
+  let mut buf = [0u8; 32];
+  let n = encode_ip_payload(pkt, &mut buf[..1 + pkt.len()]).unwrap();
+  assert_eq!(n, 1 + pkt.len());
+  let dec = decode_ip_payload(&buf[..n]).unwrap();
+  assert!(dec.is_ip_packet());
+  assert_eq!(dec.context_id(), 0);
+  assert_eq!(dec.payload(), pkt);
+}
+
+#[test]
+fn address_assign_and_request_codecs_validate_prefixes_and_host_bits() {
+  let v4 = AssignedAddress::new(0, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24).unwrap();
+  let v6 = AssignedAddress::new(
+    1,
+    IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+    128,
+  )
+  .unwrap();
+  let any_v4 = AssignedAddress::new(2, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).unwrap();
+
+  // Prefix length > max or non-zero host bits rejected per RFC 9484 §4.7.1–§4.7.2.
+  assert_eq!(
+    AssignedAddress::new(0, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 24),
+    Err(ConnectIpError::InvalidPrefixLength)
+  );
+  assert_eq!(
+    AssignedAddress::new(0, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 33),
+    Err(ConnectIpError::InvalidPrefixLength)
+  );
+  assert_eq!(
+    AssignedAddress::new(0, IpAddr::V4(Ipv4Addr::new(1, 0, 0, 0)), 0),
+    Err(ConnectIpError::InvalidPrefixLength)
+  );
+  assert_eq!(
+    AssignedAddress::new(
+      0,
+      IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+      64
+    ),
+    Err(ConnectIpError::InvalidPrefixLength)
+  );
+  assert_eq!(
+    AssignedAddress::new(0, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 129),
+    Err(ConnectIpError::InvalidPrefixLength)
+  );
+
+  let needed = v4.encoded_len() + v6.encoded_len() + any_v4.encoded_len();
+  let mut buf = [0u8; 64];
+  let n = encode_address_assign([v4, v6, any_v4], &mut buf[..needed]).unwrap();
+  assert_eq!(n, needed);
+  let mut iter = decode_address_assign(&buf[..n]);
+  assert_eq!(iter.next(), Some(Ok(v4)));
+  assert_eq!(iter.next(), Some(Ok(v6)));
+  assert_eq!(iter.next(), Some(Ok(any_v4)));
+  assert_eq!(iter.next(), None);
+
+  // Empty ADDRESS_ASSIGN is valid.
+  assert_eq!(encode_address_assign([], &mut buf).unwrap(), 0);
+  assert_eq!(decode_address_assign(&[]).next(), None);
+
+  // ADDRESS_REQUEST requires at least one entry (RFC 9484 §4.7.2).
+  assert_eq!(
+    encode_address_request([], &mut buf),
+    Err(ConnectIpError::EmptyAddressRequest)
+  );
+  assert!(matches!(
+    decode_address_request(&[]),
+    Err(ConnectIpError::EmptyAddressRequest)
+  ));
+
+  let req = RequestedAddress::new(7, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 32).unwrap();
+  let rn = encode_address_request([req], &mut buf[..req.encoded_len()]).unwrap();
+  let mut riter = decode_address_request(&buf[..rn]).unwrap();
+  assert_eq!(riter.next(), Some(Ok(req)));
+  assert_eq!(riter.next(), None);
+
+  // RFC 9484 §4.7.2: Request ID 0 is forbidden in ADDRESS_REQUEST (both construct and decode).
+  assert_eq!(
+    RequestedAddress::new(0, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 32),
+    Err(ConnectIpError::InvalidRequestId)
+  );
+  let zero_req_wire = [0x00u8, 4, 0, 0, 0, 0, 32];
+  assert_eq!(
+    decode_address_request(&zero_req_wire).unwrap().next(),
+    Some(Err(ConnectIpError::InvalidRequestId))
+  );
+
+  // Invalid IP version (e.g. 5) rejected on decode.
+  let bad_ver = [0x00u8, 5, 0, 0, 0, 0, 32];
+  assert_eq!(
+    decode_address_assign(&bad_ver).next(),
+    Some(Err(ConnectIpError::InvalidIpVersion(5)))
+  );
+}
+
+#[test]
+fn route_advertisement_codec_validates_ordering_and_versions() {
+  let r4 = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+    IpAddr::V4(Ipv4Addr::new(10, 255, 255, 255)),
+    0,
+  )
+  .unwrap();
+  let r6 = IpAddressRange::new(
+    IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0)),
+    IpAddr::V6(Ipv6Addr::new(
+      0x2001, 0x0db8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+    )),
+    6,
+  )
+  .unwrap();
+
+  // Reversed range or mismatched address families rejected.
+  assert_eq!(
+    IpAddressRange::new(
+      IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+      IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+      0
+    ),
+    Err(ConnectIpError::InvalidAddressRange)
+  );
+  assert_eq!(
+    IpAddressRange::new(
+      IpAddr::V4(Ipv4Addr::LOCALHOST),
+      IpAddr::V6(Ipv6Addr::LOCALHOST),
+      0
+    ),
+    Err(ConnectIpError::InvalidAddressRange)
+  );
+
+  let needed = r4.encoded_len() + r6.encoded_len();
+  let mut buf = [0u8; 64];
+  let n = encode_route_advertisement([r4, r6], &mut buf[..needed]).unwrap();
+  assert_eq!(n, needed);
+  let mut iter = decode_route_advertisement(&buf[..n]);
+  assert_eq!(iter.next(), Some(Ok(r4)));
+  assert_eq!(iter.next(), Some(Ok(r6)));
+  assert_eq!(iter.next(), None);
+
+  // Truncated IPv4 range rejected.
+  assert!(matches!(
+    decode_route_advertisement(&buf[..9]).next(),
+    Some(Err(ConnectIpError::Truncated(_)))
+  ));
+}
+
+mod properties {
+  use super::*;
+  use proptest::prelude::*;
+
+  proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 8 } else { 64 }))]
+
+    #[test]
+    fn decode_capsules_arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..=128)) {
+      let _ = decode_ip_payload(&bytes);
+      for item in decode_address_assign(&bytes) {
+        if item.is_err() {
+          break;
+        }
+      }
+      if let Ok(iter) = decode_address_request(&bytes) {
+        for item in iter {
+          if item.is_err() {
+            break;
+          }
+        }
+      }
+      for item in decode_route_advertisement(&bytes) {
+        if item.is_err() {
+          break;
+        }
+      }
+    }
+  }
+}

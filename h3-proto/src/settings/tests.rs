@@ -159,8 +159,8 @@ fn encode_rejects_small_buffer() {
 
 #[test]
 fn duplicate_known_settings_rejected_while_duplicate_unknown_grease_ignored() {
-  // Known identifiers (0x01, 0x06, 0x07, 0x08) each reject duplicates.
-  for id in [0x01u8, 0x06, 0x07, 0x08] {
+  // Known identifiers (0x01, 0x06, 0x07, 0x08, 0x33) each reject duplicates.
+  for id in [0x01u8, 0x06, 0x07, 0x08, 0x33] {
     assert_eq!(
       Settings::decode_payload(&[id, 0x00, id, 0x00]),
       Err(SettingsError::Duplicate(u64::from(id))),
@@ -170,4 +170,37 @@ fn duplicate_known_settings_rejected_while_duplicate_unknown_grease_ignored() {
   // Exclusion: unknown / GREASE identifiers are ignored without duplicate tracking.
   let got = Settings::decode_payload(&[0x21, 0x00, 0x21, 0x01]).unwrap();
   assert_eq!(got, Settings::for_client());
+}
+
+#[test]
+fn h3_datagram_setting_roundtrip_and_strict_bool_validation() {
+  assert!(!Settings::for_client().enable_h3_datagram());
+  assert!(!Settings::for_server().enable_h3_datagram());
+
+  let enabled = Settings::for_client().with_h3_datagram(true);
+  assert!(enabled.enable_h3_datagram());
+  let mut buf = [0u8; 64];
+  let n = enabled.encode_payload(&mut buf).unwrap();
+  assert!(buf[..n].windows(2).any(|w| w == [0x33, 0x01]));
+  let decoded = Settings::decode_payload(&buf[..n]).unwrap();
+  assert!(decoded.enable_h3_datagram());
+
+  assert!(
+    !Settings::decode_payload(&[0x33, 0x00])
+      .unwrap()
+      .enable_h3_datagram()
+  );
+  assert!(
+    Settings::decode_payload(&[0x33, 0x01])
+      .unwrap()
+      .enable_h3_datagram()
+  );
+  assert_eq!(
+    Settings::decode_payload(&[0x33, 0x02]),
+    Err(SettingsError::InvalidH3Datagram(2))
+  );
+  assert_eq!(
+    Settings::decode_payload(&[0x33, 0x00, 0x33, 0x01]),
+    Err(SettingsError::Duplicate(0x33))
+  );
 }

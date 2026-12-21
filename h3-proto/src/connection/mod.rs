@@ -196,6 +196,14 @@ pub const TX_SLOT_CAP: usize = queue::TX_CAP;
 /// Total byte storage needed by the default transmit ring.
 pub const TX_BYTES_CAP: usize = queue::TX_BYTES_CAP;
 
+/// Maximum number of outbound RFC 9297 HTTP Datagrams buffered on heap tiers
+/// before `Connection::send_datagram` returns [`Error::WouldBlock`].
+///
+/// Named in plain code rather than linked on `no_std` bare builds where
+/// `send_datagram` does not exist (bare callers use
+/// [`Connection::encode_datagram`] directly).
+pub const MAX_QUEUED_DATAGRAMS: usize = 64;
+
 /// Lifecycle-event queue slots needed by the default connection.
 ///
 /// The public alias of the internal `queue::EVENT_CAP`.
@@ -3249,6 +3257,18 @@ pub struct Connection<
   /// This is the stream-scoped twin of `conn_error` (the connection-fatal slot): a
   /// distinct `Connection` field so the carrier's borrow of it stays disjoint from
   /// `phase` / `events` / `close_pending` / `conn_error`.
+  /// Local QUIC `max_datagram_frame_size` transport parameter ceiling (RFC 9221),
+  /// or `0` when HTTP/3 Datagrams are disabled.
+  local_max_datagram_size: u64,
+  /// Peer QUIC `max_datagram_frame_size` transport parameter ceiling (RFC 9221),
+  /// reported by the QUIC driver via [`set_peer_max_datagram_size`](Self::set_peer_max_datagram_size).
+  peer_max_datagram_size: u64,
+  /// Bounded FIFO queue of outbound framed HTTP Datagrams (`[Quarter Stream ID][payload]`)
+  /// tagged with their source [`StreamId`] so stream resets purge stale datagrams.
+  /// Boxed behind `Option` so idle connections carry only an 8-byte null pointer inline.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  dgram_tx:
+    Option<std::boxed::Box<std::collections::VecDeque<(StreamId, crate::backend::DataBuf)>>>,
   pending_resets: PendingResets,
   _ro: PhantomData<fn() -> Ro>,
   _mo: PhantomData<fn() -> Mo>,
@@ -3428,6 +3448,10 @@ where
       cancel_len: 0,
       prefer_peer_cancel: false,
       conn_error: None,
+      local_max_datagram_size: 0,
+      peer_max_datagram_size: 0,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      dgram_tx: None,
       pending_resets: PendingResets::new(),
       _ro: PhantomData,
       _mo: PhantomData,
@@ -3504,6 +3528,113 @@ where
   {
     self.ctrl.peer_origins()
   }
+
+  /// Enables or disables local RFC 9297 HTTP/3 Datagrams (`SETTINGS_H3_DATAGRAM`)
+  /// with the local QUIC transport `max_datagram_frame_size` ceiling (RFC 9221).
+  ///
+  /// Must be called before [`start`](Self::start) so the advertised
+  /// `SETTINGS_H3_DATAGRAM` value matches what is sent on the control stream.
+  /// Passing `0` disables local HTTP Datagram reception; passing a non-zero
+  /// value advertises `SETTINGS_H3_DATAGRAM` enabled and enforces
+  /// `local_max_datagram_size` on inbound datagrams.
+  pub fn enable_h3_datagram(&mut self, local_max_datagram_size: u64) -> Result<(), Error> {
+    if self.is_terminal() {
+      return Err(Error::Closed);
+    }
+    if !self.phase.is_created() {
+      return Err(Error::Protocol(H3Error::SettingsError));
+    }
+    self.local_max_datagram_size = local_max_datagram_size;
+    self.settings_local = self
+      .settings_local
+      .with_h3_datagram(local_max_datagram_size > 0);
+    Ok(())
+  }
+
+  /// Local QUIC `max_datagram_frame_size` ceiling configured via
+  /// [`enable_h3_datagram`](Self::enable_h3_datagram) (`0` if disabled).
+  pub const fn local_max_datagram_size(&self) -> u64 {
+    self.local_max_datagram_size
+  }
+
+  /// Records the peer's QUIC transport `max_datagram_frame_size` (RFC 9221 §3),
+  /// or `0` if the peer does not support QUIC `DATAGRAM` frames.
+  ///
+  /// May be updated dynamically if the transport adjusts its effective datagram
+  /// size limit (for instance due to PMTU changes). A no-op once `Failed`.
+  pub fn set_peer_max_datagram_size(&mut self, max_size: u64) {
+    if self.phase.is_failed() {
+      return;
+    }
+    self.peer_max_datagram_size = max_size;
+  }
+
+  /// Peer QUIC `max_datagram_frame_size` ceiling reported via
+  /// [`set_peer_max_datagram_size`](Self::set_peer_max_datagram_size).
+  pub const fn peer_max_datagram_size(&self) -> u64 {
+    self.peer_max_datagram_size
+  }
+
+  /// Whether this endpoint has advertised support for receiving HTTP/3
+  /// Datagrams (`SETTINGS_H3_DATAGRAM` enabled and `local_max_datagram_size > 0`).
+  pub const fn can_receive_datagrams(&self) -> bool {
+    self.settings_local.enable_h3_datagram() && self.local_max_datagram_size > 0
+  }
+
+  /// Whether HTTP/3 Datagrams may be sent on this connection (RFC 9297
+  /// §2.1.1: `SETTINGS_H3_DATAGRAM` has been BOTH sent locally and received
+  /// enabled from the peer, and the peer advertised QUIC
+  /// `max_datagram_frame_size > 0`).
+  pub const fn can_send_datagrams(&self) -> bool {
+    if !self.setup_queued || !self.can_receive_datagrams() {
+      return false;
+    }
+    match self.settings_peer {
+      Some(s) => s.enable_h3_datagram() && self.peer_max_datagram_size > 0,
+      None => false,
+    }
+  }
+
+  /// Whether HTTP/3 Datagrams are negotiated in both directions.
+  pub const fn datagrams_negotiated(&self) -> bool {
+    self.can_receive_datagrams() && self.can_send_datagrams()
+  }
+
+  /// Maximum RFC 9297 HTTP Datagram payload byte length (excluding the leading
+  /// Quarter Stream ID varint) that fits within the peer's QUIC
+  /// `max_datagram_frame_size` on request stream `id`, or `None` if datagrams
+  /// cannot currently be sent on `id`.
+  pub fn max_datagram_payload_size(&self, id: StreamId) -> Option<usize> {
+    if !self.can_send_datagrams() {
+      return None;
+    }
+    let qsid = crate::datagram::quarter_stream_id(id).ok()?;
+    let hdr = u64::try_from(varint::len_of(qsid)).ok()?;
+    let rem = self.peer_max_datagram_size.checked_sub(hdr)?;
+    Some(usize::try_from(rem).unwrap_or(usize::MAX))
+  }
+
+  /// Clears any queued outbound HTTP Datagrams (heap tiers only).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn clear_datagrams(&mut self) {
+    if let Some(q) = self.dgram_tx.as_mut() {
+      q.clear();
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn clear_datagrams(&mut self) {}
+
+  /// Drops any queued outbound HTTP Datagrams associated with `id` (heap tiers).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn purge_datagrams(&mut self, id: StreamId) {
+    if let Some(q) = self.dgram_tx.as_mut() {
+      q.retain(|(sid, _)| *sid != id);
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn purge_datagrams(&mut self, _id: StreamId) {}
 
   /// Whether this connection takes no new requests because it is shutting down
   /// (RFC 9114 §5.2): the peer's GOAWAY arrived, or this endpoint began its own with
@@ -3718,6 +3849,7 @@ where
   where
     EventBuf: AsMut<[Option<Event>]>,
   {
+    self.clear_datagrams();
     Phase::fail_into(
       &mut self.phase,
       &mut self.close_pending,
@@ -4283,6 +4415,7 @@ where
     // Purge the stream's queued DATA/FIN so `poll` never yields stale same-stream bytes;
     // decoupled from the abort, which emits from the channel below.
     self.tx.purge_stream(id);
+    self.purge_datagrams(id);
     if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
       self.last_tx = LastTransmit::None;
     }
@@ -4340,6 +4473,7 @@ where
       self.tunnel_id = None;
     }
     self.tx.purge_stream(id);
+    self.purge_datagrams(id);
     if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
       self.last_tx = LastTransmit::None;
     }
@@ -5643,6 +5777,7 @@ where
       // RFC 9114 §4.1.1).
       let send_open = send != SendState::Closed;
       let purged = self.tx.purge_stream(id);
+      self.purge_datagrams(id);
       if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
         self.last_tx = LastTransmit::None;
       }
@@ -6084,6 +6219,173 @@ where
     // signal, and nothing since has queued one; `poll_transmit` never reports idle while
     // a signal is pending.
     self.reset_signal_streak = 0;
+    None
+  }
+
+  /// Feeds an inbound QUIC `DATAGRAM` frame payload (RFC 9221) into the HTTP/3
+  /// connection state machine, validating RFC 9297 framing and associating the
+  /// datagram with a live client-initiated bidirectional request stream.
+  ///
+  /// - Once `Failed`, ignores the datagram and returns `Ok(None)`.
+  /// - Unsolicited datagrams (before [`start`](Self::start) or without
+  ///   [`enable_h3_datagram`](Self::enable_h3_datagram)), datagrams exceeding
+  ///   `local_max_datagram_size`, and malformed/truncated/overflowing Quarter
+  ///   Stream IDs fail the connection with [`H3Error::DatagramError`].
+  /// - Valid datagrams targeting an unknown, closed, cancelled, or abandoned
+  ///   request stream are dropped cleanly (`Ok(None)`) per RFC 9297 §2.1 without
+  ///   failing the connection.
+  pub fn handle_datagram<'a>(
+    &mut self,
+    datagram: &'a [u8],
+  ) -> Result<Option<crate::datagram::HttpDatagram<'a>>, H3Error>
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+    TxBuf: AsMut<[u8]>,
+  {
+    self.reconcile_pending_resets();
+    if self.phase.is_failed() {
+      return Ok(None);
+    }
+    if !self.setup_queued || !self.can_receive_datagrams() {
+      self.fail(H3Error::DatagramError);
+      return Err(H3Error::DatagramError);
+    }
+    if !u64::try_from(datagram.len()).is_ok_and(|n| n <= self.local_max_datagram_size) {
+      self.fail(H3Error::DatagramError);
+      return Err(H3Error::DatagramError);
+    }
+    let Ok(decoded) = crate::datagram::decode_http_datagram(datagram) else {
+      self.fail(H3Error::DatagramError);
+      return Err(H3Error::DatagramError);
+    };
+    let Some(entry) = self.streams.get(decoded.stream_id()) else {
+      return Ok(None);
+    };
+    if entry.is_cancel_pending() || entry.abandoned {
+      return Ok(None);
+    }
+    Ok(Some(decoded))
+  }
+
+  /// Validates outbound HTTP/3 Datagram preconditions for `id` and `payload_len`,
+  /// returning the exact wire byte length `[Quarter Stream ID][payload]`.
+  fn guard_send_datagram(&mut self, id: StreamId, payload_len: usize) -> Result<usize, Error>
+  where
+    TxBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    self.reconcile_pending_resets();
+    if !self.setup_queued || self.is_terminal() {
+      return Err(Error::Closed);
+    }
+    if !self.can_receive_datagrams() {
+      return Err(Error::DatagramUnsupported);
+    }
+    if self.settings_peer.is_none() {
+      return Err(Error::WouldBlock);
+    }
+    if !self.can_send_datagrams() {
+      return Err(Error::DatagramUnsupported);
+    }
+    let Some(entry) = self.streams.get(id) else {
+      return Err(Error::Closed);
+    };
+    if entry.is_cancel_pending() || entry.abandoned || entry.send == SendState::Closed {
+      return Err(Error::Closed);
+    }
+    if !entry.send.can_send_body() {
+      return Err(Error::Protocol(H3Error::FrameUnexpected));
+    }
+    let wire_len = match crate::datagram::encoded_len(id, payload_len) {
+      Ok(n) => n,
+      Err(crate::datagram::DatagramError::InvalidStreamId) => {
+        return Err(Error::Protocol(H3Error::DatagramError));
+      }
+      Err(_) => return Err(Error::DatagramTooLarge),
+    };
+    if !u64::try_from(wire_len).is_ok_and(|n| n <= self.peer_max_datagram_size) {
+      return Err(Error::DatagramTooLarge);
+    }
+    Ok(wire_len)
+  }
+
+  /// Encodes an outbound RFC 9297 HTTP Datagram for request stream `id`
+  /// directly into caller-provided `out`, returning the bytes written.
+  ///
+  /// Available on all feature tiers (including bare `no_std`, zero heap
+  /// allocation). Enforces negotiation (`SETTINGS_H3_DATAGRAM` and peer QUIC
+  /// `max_datagram_frame_size`), live stream state, and size bounds before
+  /// writing.
+  pub fn encode_datagram(
+    &mut self,
+    id: StreamId,
+    payload: &[u8],
+    out: &mut [u8],
+  ) -> Result<usize, Error>
+  where
+    TxBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    let wire_len = self.guard_send_datagram(id, payload.len())?;
+    if out.len() < wire_len {
+      return Err(Error::DatagramTooLarge);
+    }
+    crate::datagram::encode_http_datagram(id, payload, out).map_err(|_| Error::DatagramTooLarge)
+  }
+
+  /// Enqueues an outbound RFC 9297 HTTP Datagram for request stream `id` into
+  /// the connection's bounded datagram queue for retrieval via
+  /// `poll_datagram` (heap tiers).
+  ///
+  /// Returns [`Error::WouldBlock`] if peer `SETTINGS` have not arrived yet or
+  /// if [`MAX_QUEUED_DATAGRAMS`] datagrams are already queued,
+  /// [`Error::DatagramUnsupported`] if the peer does not support HTTP
+  /// Datagrams, [`Error::DatagramTooLarge`] if the framed datagram exceeds
+  /// `peer_max_datagram_size`, and [`Error::Closed`] if the connection or
+  /// stream is closed.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub fn send_datagram(&mut self, id: StreamId, payload: &[u8]) -> Result<(), Error>
+  where
+    TxBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    let wire_len = self.guard_send_datagram(id, payload.len())?;
+    if self
+      .dgram_tx
+      .as_ref()
+      .is_some_and(|q| q.len() >= MAX_QUEUED_DATAGRAMS)
+    {
+      return Err(Error::WouldBlock);
+    }
+    let mut buf = std::vec![0u8; wire_len];
+    let n = crate::datagram::encode_http_datagram(id, payload, &mut buf)
+      .map_err(|_| Error::DatagramTooLarge)?;
+    buf.truncate(n);
+    let queue = self
+      .dgram_tx
+      .get_or_insert_with(|| std::boxed::Box::new(std::collections::VecDeque::new()));
+    queue.push_back((id, crate::backend::from_vec(buf)));
+    Ok(())
+  }
+
+  /// Pops the next outbound QUIC `DATAGRAM` frame payload (already prefixed
+  /// with its RFC 9297 Quarter Stream ID) queued by `send_datagram` (heap
+  /// tiers).
+  ///
+  /// Returns `None` once `Failed` (clearing any stale queued datagrams) and
+  /// skips any datagrams whose stream was condemned for reset.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub fn poll_datagram(&mut self) -> Option<crate::backend::DataBuf> {
+    if self.phase.is_failed() {
+      self.clear_datagrams();
+      return None;
+    }
+    let queue = self.dgram_tx.as_mut()?;
+    while let Some((sid, data)) = queue.pop_front() {
+      if !self.pending_resets.contains(sid) {
+        return Some(data);
+      }
+    }
     None
   }
 

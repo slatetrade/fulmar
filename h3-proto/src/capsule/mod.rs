@@ -1,0 +1,725 @@
+//! RFC 9297 §3 HTTP Capsule Protocol codec and incremental Sans-I/O decoder.
+//!
+//! Capsules travel inside the `DATA` stream of a request/response carrying the
+//! `Capsule-Protocol: ?1` header field, with TLV wire format
+//! `[Capsule Type (varint)][Capsule Length (varint)][Capsule Value]`.
+//!
+//! Unknown capsule types are skipped in O(1) memory without buffering per
+//! RFC 9297 §3.2, recognized capsule types are reassembled up to a configured
+//! bound, and stream FIN mid-capsule is rejected. Works across all feature
+//! tiers including bare `no_std` (zero allocation).
+
+use core::{fmt, marker::PhantomData};
+
+use http_semantics::grammar::is_token_byte;
+
+use crate::{
+  error::{BufferTooSmallDetail, TruncatedDetail},
+  varint::{self, VarintError},
+};
+
+/// RFC 9297 §3.5 `DATAGRAM` capsule type (`0x00`).
+pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
+
+/// Canonical lowercase HTTP/3 header pair enabling the Capsule Protocol
+/// (RFC 9297 §3.4).
+pub const CAPSULE_PROTOCOL_HEADER: (&str, &str) = ("capsule-protocol", "?1");
+
+/// Default maximum payload byte size buffered for a recognized capsule.
+pub const DEFAULT_MAX_CAPSULE_PAYLOAD: usize = 65_536;
+
+/// Maximum capsule header width: two 8-byte QUIC varints (`type` + `length`).
+const CAPSULE_HDR_CAP: usize = 16;
+
+/// Errors returned while encoding, decoding, or validating capsules.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CapsuleError {
+  /// Input ended mid-header or mid-capsule.
+  #[error(transparent)]
+  Truncated(#[from] TruncatedDetail),
+  /// Output buffer was too small for the encoded capsule.
+  #[error(transparent)]
+  Buffer(#[from] BufferTooSmallDetail),
+  /// A capsule type or length varint was malformed or out of range.
+  #[error(transparent)]
+  Varint(#[from] VarintError),
+  /// A recognized capsule's payload exceeded the decoder's configured buffer cap.
+  #[error("capsule payload exceeds configured maximum length")]
+  PayloadTooLarge,
+  /// A `Capsule-Protocol` header field value was not a valid RFC 8941 Boolean
+  /// Item (RFC 9297 §3.4).
+  #[error("invalid Capsule-Protocol structured field boolean")]
+  InvalidCapsuleProtocol,
+}
+
+/// Decoded RFC 9297 §3.2 capsule header (`type` + `length`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct CapsuleHeader {
+  ty: u64,
+  length: u64,
+}
+
+impl CapsuleHeader {
+  /// Constructs a capsule header.
+  #[inline(always)]
+  pub const fn new(ty: u64, length: u64) -> Self {
+    Self { ty, length }
+  }
+
+  /// The capsule type identifier.
+  #[inline(always)]
+  pub const fn ty(&self) -> u64 {
+    self.ty
+  }
+
+  /// The capsule payload length in bytes.
+  #[inline(always)]
+  pub const fn length(&self) -> u64 {
+    self.length
+  }
+
+  /// Returns `true` when this header is an RFC 9297 `DATAGRAM` capsule (`0x00`).
+  #[inline(always)]
+  pub const fn is_datagram(&self) -> bool {
+    self.ty == CAPSULE_TYPE_DATAGRAM
+  }
+}
+
+/// A decoded RFC 9297 capsule borrowing its payload slice.
+///
+/// `Debug` prints the capsule type and payload length, never raw payload bytes.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct Capsule<'a> {
+  ty: u64,
+  payload: &'a [u8],
+}
+
+impl fmt::Debug for Capsule<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Capsule")
+      .field("ty", &self.ty)
+      .field("payload_len", &self.payload.len())
+      .finish_non_exhaustive()
+  }
+}
+
+impl<'a> Capsule<'a> {
+  /// Constructs a capsule borrowing `payload`.
+  #[inline(always)]
+  pub const fn new(ty: u64, payload: &'a [u8]) -> Self {
+    Self { ty, payload }
+  }
+
+  /// The capsule type identifier.
+  #[inline(always)]
+  pub const fn ty(&self) -> u64 {
+    self.ty
+  }
+
+  /// The capsule payload bytes.
+  #[inline(always)]
+  pub const fn payload(&self) -> &'a [u8] {
+    self.payload
+  }
+
+  /// Returns `true` when this capsule is an RFC 9297 `DATAGRAM` capsule (`0x00`).
+  #[inline(always)]
+  pub const fn is_datagram(&self) -> bool {
+    self.ty == CAPSULE_TYPE_DATAGRAM
+  }
+}
+
+/// Decodes a capsule header (`[type][length]` varints) from the front of
+/// `input`, returning `(bytes_consumed, header)`.
+///
+/// Panic-free leaf primitive link-checked in `tests/no_panic.rs`.
+#[inline]
+pub fn decode_capsule_header(input: &[u8]) -> Result<(usize, CapsuleHeader), CapsuleError> {
+  let (n0, ty) = map_varint(varint::decode(input))?;
+  let rest = input.get(n0..).unwrap_or(&[]);
+  let (n1, length) = map_varint(varint::decode(rest))?;
+  Ok((n0.saturating_add(n1), CapsuleHeader { ty, length }))
+}
+
+/// Encodes a capsule header (`[type][length]` varints) into `out`, returning
+/// bytes written.
+#[inline]
+pub fn encode_capsule_header(ty: u64, length: u64, out: &mut [u8]) -> Result<usize, CapsuleError> {
+  let n0 = varint::encode(ty, out)?;
+  let out_len = out.len();
+  let rest = out.get_mut(n0..).ok_or_else(|| {
+    CapsuleError::Buffer(BufferTooSmallDetail::new(
+      n0.saturating_add(varint::len_of(length)),
+      out_len,
+    ))
+  })?;
+  let n1 = varint::encode(length, rest)?;
+  Ok(n0.saturating_add(n1))
+}
+
+/// Returns the exact encoded wire byte length of a capsule with type `ty` and
+/// `payload_len` payload bytes.
+#[inline]
+pub fn encoded_capsule_len(ty: u64, payload_len: usize) -> Result<usize, CapsuleError> {
+  if ty > varint::MAX {
+    return Err(CapsuleError::Varint(VarintError::TooLarge));
+  }
+  let plen64 =
+    u64::try_from(payload_len).map_err(|_| CapsuleError::Varint(VarintError::TooLarge))?;
+  if plen64 > varint::MAX {
+    return Err(CapsuleError::Varint(VarintError::TooLarge));
+  }
+  varint::len_of(ty)
+    .checked_add(varint::len_of(plen64))
+    .and_then(|n| n.checked_add(payload_len))
+    .ok_or(CapsuleError::Varint(VarintError::TooLarge))
+}
+
+/// Encodes a complete RFC 9297 capsule (`[type][length][payload]`) into `out`,
+/// returning the exact bytes written. Accepts exact-size buffers.
+#[inline]
+pub fn encode_capsule(ty: u64, payload: &[u8], out: &mut [u8]) -> Result<usize, CapsuleError> {
+  let total = encoded_capsule_len(ty, payload.len())?;
+  let out_len = out.len();
+  if out_len < total {
+    return Err(CapsuleError::Buffer(BufferTooSmallDetail::new(
+      total, out_len,
+    )));
+  }
+  let plen64 =
+    u64::try_from(payload.len()).map_err(|_| CapsuleError::Varint(VarintError::TooLarge))?;
+  let hlen = encode_capsule_header(ty, plen64, out)?;
+  let dst = out
+    .get_mut(hlen..total)
+    .ok_or_else(|| CapsuleError::Buffer(BufferTooSmallDetail::new(total, out_len)))?;
+  dst.copy_from_slice(payload);
+  Ok(total)
+}
+
+/// Encodes an RFC 9297 §3.5 `DATAGRAM` capsule (type `0x00`) carrying
+/// `payload` into `out`, returning bytes written.
+#[inline]
+pub fn encode_datagram_capsule(payload: &[u8], out: &mut [u8]) -> Result<usize, CapsuleError> {
+  encode_capsule(CAPSULE_TYPE_DATAGRAM, payload, out)
+}
+
+/// Parses a `Capsule-Protocol` header field value as an RFC 8941 Structured
+/// Field Boolean Item (RFC 9297 §3.4: `?1` or `?0`, with optional leading and
+/// trailing SP and optional RFC 8941 parameters).
+///
+/// Rejects non-ASCII bytes, leading or trailing HTAB, non-boolean items, and
+/// malformed parameters.
+pub fn parse_capsule_protocol(value: &[u8]) -> Result<bool, CapsuleError> {
+  if !value.is_ascii() {
+    return Err(CapsuleError::InvalidCapsuleProtocol);
+  }
+  let mut p = SfBoolParser {
+    bytes: value,
+    pos: 0,
+  };
+  p.skip_sp();
+  let flag = p.parse_bool()?;
+  p.parse_parameters()?;
+  p.skip_sp();
+  if p.peek().is_some() {
+    return Err(CapsuleError::InvalidCapsuleProtocol);
+  }
+  Ok(flag)
+}
+
+/// Minimal zero-allocation RFC 8941 Boolean Item + parameters parser for
+/// `Capsule-Protocol` (RFC 9297 §3.4).
+struct SfBoolParser<'a> {
+  bytes: &'a [u8],
+  pos: usize,
+}
+
+impl<'a> SfBoolParser<'a> {
+  #[inline]
+  fn peek(&self) -> Option<u8> {
+    self.bytes.get(self.pos).copied()
+  }
+
+  #[inline]
+  fn bump(&mut self) -> Option<u8> {
+    let b = self.bytes.get(self.pos).copied()?;
+    self.pos = self.pos.saturating_add(1);
+    Some(b)
+  }
+
+  fn skip_sp(&mut self) {
+    while self.peek() == Some(b' ') {
+      self.pos = self.pos.saturating_add(1);
+    }
+  }
+
+  fn parse_bool(&mut self) -> Result<bool, CapsuleError> {
+    if self.bump() != Some(b'?') {
+      return Err(CapsuleError::InvalidCapsuleProtocol);
+    }
+    match self.bump() {
+      Some(b'0') => Ok(false),
+      Some(b'1') => Ok(true),
+      _ => Err(CapsuleError::InvalidCapsuleProtocol),
+    }
+  }
+
+  fn parse_parameters(&mut self) -> Result<(), CapsuleError> {
+    while self.peek() == Some(b';') {
+      self.pos = self.pos.saturating_add(1);
+      self.skip_sp();
+      self.parse_key()?;
+      if self.peek() == Some(b'=') {
+        self.pos = self.pos.saturating_add(1);
+        self.parse_bare_item()?;
+      }
+    }
+    Ok(())
+  }
+
+  fn parse_key(&mut self) -> Result<(), CapsuleError> {
+    let first = self.bump().ok_or(CapsuleError::InvalidCapsuleProtocol)?;
+    if !matches!(first, b'a'..=b'z' | b'*') {
+      return Err(CapsuleError::InvalidCapsuleProtocol);
+    }
+    while let Some(b) = self.peek() {
+      if matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'*') {
+        self.pos = self.pos.saturating_add(1);
+      } else {
+        break;
+      }
+    }
+    Ok(())
+  }
+
+  fn parse_bare_item(&mut self) -> Result<(), CapsuleError> {
+    match self.peek() {
+      Some(b'-' | b'0'..=b'9') => self.parse_number(),
+      Some(b'"') => self.parse_string(),
+      Some(b'a'..=b'z' | b'A'..=b'Z' | b'*') => self.parse_token(),
+      Some(b':') => self.parse_byte_seq(),
+      Some(b'?') => self.parse_bool().map(|_| ()),
+      _ => Err(CapsuleError::InvalidCapsuleProtocol),
+    }
+  }
+
+  fn parse_number(&mut self) -> Result<(), CapsuleError> {
+    if self.peek() == Some(b'-') {
+      self.pos = self.pos.saturating_add(1);
+    }
+    let mut int_digits: usize = 0;
+    while let Some(b) = self.peek() {
+      if !b.is_ascii_digit() {
+        break;
+      }
+      self.pos = self.pos.saturating_add(1);
+      int_digits = int_digits.saturating_add(1);
+      if int_digits > 15 {
+        return Err(CapsuleError::InvalidCapsuleProtocol);
+      }
+    }
+    if int_digits == 0 {
+      return Err(CapsuleError::InvalidCapsuleProtocol);
+    }
+    if self.peek() == Some(b'.') {
+      if int_digits > 12 {
+        return Err(CapsuleError::InvalidCapsuleProtocol);
+      }
+      self.pos = self.pos.saturating_add(1);
+      let mut frac_digits: usize = 0;
+      while let Some(b) = self.peek() {
+        if !b.is_ascii_digit() {
+          break;
+        }
+        self.pos = self.pos.saturating_add(1);
+        frac_digits = frac_digits.saturating_add(1);
+        if frac_digits > 3 {
+          return Err(CapsuleError::InvalidCapsuleProtocol);
+        }
+      }
+      if frac_digits == 0 {
+        return Err(CapsuleError::InvalidCapsuleProtocol);
+      }
+    }
+    Ok(())
+  }
+
+  fn parse_string(&mut self) -> Result<(), CapsuleError> {
+    if self.bump() != Some(b'"') {
+      return Err(CapsuleError::InvalidCapsuleProtocol);
+    }
+    loop {
+      let b = self.bump().ok_or(CapsuleError::InvalidCapsuleProtocol)?;
+      if b == b'\\' {
+        let esc = self.bump().ok_or(CapsuleError::InvalidCapsuleProtocol)?;
+        if esc != b'"' && esc != b'\\' {
+          return Err(CapsuleError::InvalidCapsuleProtocol);
+        }
+      } else if b == b'"' {
+        return Ok(());
+      } else if !(0x20..=0x7e).contains(&b) {
+        return Err(CapsuleError::InvalidCapsuleProtocol);
+      }
+    }
+  }
+
+  fn parse_token(&mut self) -> Result<(), CapsuleError> {
+    let first = self.bump().ok_or(CapsuleError::InvalidCapsuleProtocol)?;
+    if !first.is_ascii_alphabetic() && first != b'*' {
+      return Err(CapsuleError::InvalidCapsuleProtocol);
+    }
+    while let Some(b) = self.peek() {
+      if is_token_byte(b) || b == b':' || b == b'/' {
+        self.pos = self.pos.saturating_add(1);
+      } else {
+        break;
+      }
+    }
+    Ok(())
+  }
+
+  fn parse_byte_seq(&mut self) -> Result<(), CapsuleError> {
+    if self.bump() != Some(b':') {
+      return Err(CapsuleError::InvalidCapsuleProtocol);
+    }
+    let mut data_len: usize = 0;
+    let mut pad_len: usize = 0;
+    loop {
+      let b = self.bump().ok_or(CapsuleError::InvalidCapsuleProtocol)?;
+      if b == b':' {
+        break;
+      }
+      if b == b'=' {
+        pad_len = pad_len.saturating_add(1);
+        if pad_len > 2 {
+          return Err(CapsuleError::InvalidCapsuleProtocol);
+        }
+      } else if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' {
+        if pad_len > 0 {
+          return Err(CapsuleError::InvalidCapsuleProtocol);
+        }
+        data_len = data_len.saturating_add(1);
+      } else {
+        return Err(CapsuleError::InvalidCapsuleProtocol);
+      }
+    }
+    if (data_len & 3) == 1 || (pad_len > 0 && (data_len.saturating_add(pad_len) & 3) != 0) {
+      return Err(CapsuleError::InvalidCapsuleProtocol);
+    }
+    Ok(())
+  }
+}
+
+/// Selects which capsule types [`CapsuleDecoder`] buffers and delivers vs skips
+/// in O(1) memory (RFC 9297 §3.2).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CapsuleFilter {
+  /// Deliver only RFC 9297 `DATAGRAM` (`0x00`); skip all other capsule types.
+  DatagramOnly,
+  /// Deliver RFC 9297 `DATAGRAM` (`0x00`) and RFC 9484 CONNECT-IP capsules
+  /// (`0x01`, `0x02`, `0x03`); skip all other capsule types.
+  ConnectIp,
+  /// Deliver all capsule types listed in this slice; skip all others.
+  Types(&'static [u64]),
+  /// Deliver every capsule type up to the decoder's buffer ceiling.
+  All,
+}
+
+impl CapsuleFilter {
+  /// Returns `true` when `ty` should be delivered rather than skipped.
+  #[inline]
+  pub fn accepts(&self, ty: u64) -> bool {
+    match self {
+      Self::DatagramOnly => ty == CAPSULE_TYPE_DATAGRAM,
+      Self::ConnectIp => matches!(ty, 0x00..=0x03),
+      Self::Types(allowed) => allowed.contains(&ty),
+      Self::All => true,
+    }
+  }
+}
+
+/// Default backing buffer for [`CapsuleDecoder`].
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub type DefaultCapsuleBuf<'a> = std::vec::Vec<u8>;
+
+/// Default backing buffer for [`CapsuleDecoder`] on the bare `no_std` tier.
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+pub type DefaultCapsuleBuf<'a> = &'a mut [u8];
+
+/// Active state of [`CapsuleDecoder`].
+#[derive(Debug, Clone, Copy)]
+enum CapsuleCur {
+  /// Reading a capsule header (bytes accumulated in `hdr_buf[..hdr_len]`).
+  Header,
+  /// Accumulating a recognized capsule's payload into `payload[..acc]`.
+  Payload {
+    ty: u64,
+    acc: usize,
+    remaining: usize,
+  },
+  /// Discarding an unrecognized capsule's payload in O(1) memory.
+  Skip { remaining: u64 },
+}
+
+/// Incremental Sans-I/O RFC 9297 Capsule Protocol decoder over chunked `DATA`
+/// bytes.
+///
+/// Reassembles split capsule headers and recognized payloads across arbitrary
+/// chunk boundaries while skipping unknown capsule types in O(1) memory.
+pub struct CapsuleDecoder<'a, B = DefaultCapsuleBuf<'a>> {
+  buf: B,
+  filter: CapsuleFilter,
+  hdr_buf: [u8; CAPSULE_HDR_CAP],
+  hdr_len: usize,
+  cur: CapsuleCur,
+  failed: bool,
+  _lifetime: PhantomData<&'a mut ()>,
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(feature = "std", feature = "alloc", feature = "no-atomic")))
+)]
+impl CapsuleDecoder<'static, std::vec::Vec<u8>> {
+  /// Creates a heap-backed capsule decoder accepting capsules matched by
+  /// `filter` with payloads up to `max_payload_len` bytes.
+  pub fn new(filter: CapsuleFilter, max_payload_len: usize) -> Self {
+    Self::with_buffer(std::vec![0u8; max_payload_len], filter)
+  }
+}
+
+impl<'a, B> CapsuleDecoder<'a, B> {
+  /// Creates a capsule decoder backed by caller-provided payload storage `buf`
+  /// (whose length bounds recognized capsule payloads). Works on all tiers
+  /// including bare `no_std`.
+  pub fn with_buffer(buf: B, filter: CapsuleFilter) -> Self {
+    Self {
+      buf,
+      filter,
+      hdr_buf: [0u8; CAPSULE_HDR_CAP],
+      hdr_len: 0,
+      cur: CapsuleCur::Header,
+      failed: false,
+      _lifetime: PhantomData,
+    }
+  }
+
+  /// Returns the configured [`CapsuleFilter`].
+  #[inline]
+  pub const fn filter(&self) -> CapsuleFilter {
+    self.filter
+  }
+
+  /// Signals end-of-stream (`FIN`) on the enclosing HTTP/3 `DATA` stream.
+  ///
+  /// Returns `Ok(())` only if the decoder sits cleanly on a capsule boundary;
+  /// returns [`CapsuleError::Truncated`] if a header, recognized payload, or
+  /// skipped unknown capsule was incomplete (RFC 9297 §3.2).
+  pub fn fin(&self) -> Result<(), CapsuleError> {
+    if self.failed {
+      return Err(CapsuleError::PayloadTooLarge);
+    }
+    match self.cur {
+      CapsuleCur::Header if self.hdr_len == 0 => Ok(()),
+      CapsuleCur::Header => Err(CapsuleError::Truncated(TruncatedDetail::new(1))),
+      CapsuleCur::Payload { remaining, .. } => Err(CapsuleError::Truncated(TruncatedDetail::new(
+        remaining.max(1),
+      ))),
+      CapsuleCur::Skip { remaining } => {
+        let need = usize::try_from(remaining).unwrap_or(usize::MAX).max(1);
+        Err(CapsuleError::Truncated(TruncatedDetail::new(need)))
+      }
+    }
+  }
+
+  /// Feeds a chunk of HTTP/3 `DATA` bytes, returning a lending iterator over
+  /// the complete recognized capsules produced from this chunk.
+  pub fn feed<'i>(&'i mut self, input: &'i [u8]) -> CapsuleItems<'i, 'a, B>
+  where
+    B: AsRef<[u8]> + AsMut<[u8]>,
+  {
+    CapsuleItems {
+      decoder: self,
+      input,
+      pos: 0,
+    }
+  }
+}
+
+/// Lending iterator returned by [`CapsuleDecoder::feed`].
+pub struct CapsuleItems<'i, 'a, B> {
+  decoder: &'i mut CapsuleDecoder<'a, B>,
+  input: &'i [u8],
+  pos: usize,
+}
+
+impl<'i, 'a, B> CapsuleItems<'i, 'a, B>
+where
+  B: AsRef<[u8]> + AsMut<[u8]>,
+{
+  /// Advances the decoder and yields the next complete recognized [`Capsule`],
+  /// `Ok(None)` when `input` is exhausted, or `Err(CapsuleError)` if a
+  /// recognized capsule exceeds the configured buffer ceiling.
+  pub fn next(&mut self) -> Result<Option<Capsule<'_>>, CapsuleError> {
+    if self.decoder.failed {
+      return Err(CapsuleError::PayloadTooLarge);
+    }
+    loop {
+      match self.decoder.cur {
+        CapsuleCur::Header => {
+          let Some(hdr) = self.read_header()? else {
+            return Ok(None);
+          };
+          if !self.decoder.filter.accepts(hdr.ty) {
+            if hdr.length > 0 {
+              self.decoder.cur = CapsuleCur::Skip {
+                remaining: hdr.length,
+              };
+            }
+            continue;
+          }
+          let cap = self.decoder.buf.as_ref().len();
+          let Ok(len) = usize::try_from(hdr.length) else {
+            self.decoder.failed = true;
+            return Err(CapsuleError::PayloadTooLarge);
+          };
+          if len > cap {
+            self.decoder.failed = true;
+            return Err(CapsuleError::PayloadTooLarge);
+          }
+          if len == 0 {
+            return Ok(Some(Capsule::new(hdr.ty, &[])));
+          }
+          // Zero-copy fast path: if the entire payload sits contiguously in the
+          // current input chunk, borrow straight from `self.input`.
+          let avail = self.input.len().saturating_sub(self.pos);
+          if avail >= len {
+            let start = self.pos;
+            let end = start.saturating_add(len);
+            self.pos = end;
+            let payload = self.input.get(start..end).unwrap_or(&[]);
+            return Ok(Some(Capsule::new(hdr.ty, payload)));
+          }
+          self.decoder.cur = CapsuleCur::Payload {
+            ty: hdr.ty,
+            acc: 0,
+            remaining: len,
+          };
+        }
+        CapsuleCur::Payload { ty, acc, remaining } => {
+          let avail = self.input.len().saturating_sub(self.pos);
+          if avail == 0 {
+            return Ok(None);
+          }
+          let take = remaining.min(avail);
+          let src_end = self.pos.saturating_add(take);
+          let acc_end = acc.saturating_add(take);
+          let src = self.input.get(self.pos..src_end).unwrap_or(&[]);
+          let Some(dst) = self.decoder.buf.as_mut().get_mut(acc..acc_end) else {
+            self.decoder.failed = true;
+            return Err(CapsuleError::PayloadTooLarge);
+          };
+          dst.copy_from_slice(src);
+          self.pos = src_end;
+          let rem = remaining.saturating_sub(take);
+          if rem == 0 {
+            self.decoder.cur = CapsuleCur::Header;
+            let payload = self.decoder.buf.as_ref().get(..acc_end).unwrap_or(&[]);
+            return Ok(Some(Capsule::new(ty, payload)));
+          }
+          self.decoder.cur = CapsuleCur::Payload {
+            ty,
+            acc: acc_end,
+            remaining: rem,
+          };
+          return Ok(None);
+        }
+        CapsuleCur::Skip { remaining } => {
+          let avail = self.input.len().saturating_sub(self.pos);
+          if avail == 0 {
+            return Ok(None);
+          }
+          let avail_u64 = u64::try_from(avail).unwrap_or(u64::MAX);
+          let take_u64 = remaining.min(avail_u64);
+          let take = usize::try_from(take_u64).unwrap_or(avail);
+          self.pos = self.pos.saturating_add(take);
+          let rem = remaining.saturating_sub(take_u64);
+          if rem == 0 {
+            self.decoder.cur = CapsuleCur::Header;
+          } else {
+            self.decoder.cur = CapsuleCur::Skip { remaining: rem };
+            return Ok(None);
+          }
+        }
+      }
+    }
+  }
+
+  /// Incrementally parses a capsule header from `self.input[self.pos..]`,
+  /// staging split header bytes in `self.decoder.hdr_buf`.
+  fn read_header(&mut self) -> Result<Option<CapsuleHeader>, CapsuleError> {
+    if self.decoder.hdr_len == 0 {
+      let rest = self.input.get(self.pos..).unwrap_or(&[]);
+      if rest.is_empty() {
+        return Ok(None);
+      }
+      match decode_capsule_header(rest) {
+        Ok((consumed, hdr)) => {
+          self.pos = self.pos.saturating_add(consumed);
+          return Ok(Some(hdr));
+        }
+        Err(CapsuleError::Truncated(_)) => {}
+        Err(e) => {
+          self.decoder.failed = true;
+          return Err(e);
+        }
+      }
+    }
+
+    while self.pos < self.input.len() {
+      let Some(&byte) = self.input.get(self.pos) else {
+        break;
+      };
+      let Some(slot) = self.decoder.hdr_buf.get_mut(self.decoder.hdr_len) else {
+        self.decoder.failed = true;
+        return Err(CapsuleError::Varint(VarintError::TooLarge));
+      };
+      *slot = byte;
+      self.decoder.hdr_len = self.decoder.hdr_len.saturating_add(1);
+      self.pos = self.pos.saturating_add(1);
+      let slice = self
+        .decoder
+        .hdr_buf
+        .get(..self.decoder.hdr_len)
+        .unwrap_or(&[]);
+      match decode_capsule_header(slice) {
+        Ok((consumed, hdr)) => {
+          debug_assert_eq!(consumed, self.decoder.hdr_len);
+          self.decoder.hdr_len = 0;
+          return Ok(Some(hdr));
+        }
+        Err(CapsuleError::Truncated(_)) => {}
+        Err(e) => {
+          self.decoder.failed = true;
+          return Err(e);
+        }
+      }
+    }
+    Ok(None)
+  }
+}
+
+#[inline]
+fn map_varint(r: Result<(usize, u64), VarintError>) -> Result<(usize, u64), CapsuleError> {
+  match r {
+    Ok(v) => Ok(v),
+    Err(VarintError::Truncated(t)) => Err(CapsuleError::Truncated(t)),
+    Err(e) => Err(CapsuleError::Varint(e)),
+  }
+}
+
+#[cfg(test)]
+mod tests;

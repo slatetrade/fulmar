@@ -3051,3 +3051,185 @@ fn bare_tier_origin_and_priority_update() {
     )))
   );
 }
+
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+#[test]
+fn bare_tier_http_datagrams_capsule_connect_udp_and_ip() {
+  use core::net::{IpAddr, Ipv4Addr};
+  use h3_proto::{
+    capsule::{
+      CAPSULE_PROTOCOL_HEADER, CapsuleDecoder, CapsuleFilter, encode_capsule,
+      encode_datagram_capsule, parse_capsule_protocol,
+    },
+    connect_ip::{
+      AssignedAddress, CAPSULE_ADDRESS_ASSIGN, decode_address_assign, decode_ip_payload,
+      encode_address_assign, encode_ip_payload, validate_connect_ip_request,
+      validate_connect_ip_response,
+    },
+    connect_udp::{
+      decode_udp_payload, encode_udp_payload, parse_well_known_masque_udp_path,
+      validate_connect_udp_request, validate_connect_udp_response,
+    },
+  };
+
+  let mut c_req = [0u8; HDR_CAP];
+  let mut c_ctrl = [0u8; CTRL_CAP];
+  let mut c_tx = [0u8; TX_BYTES_CAP];
+  let mut c_ev = [None; EVENT_QUEUE_CAP];
+  let mut c_uni = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut c_slots: [StreamSlot<'_, &mut [u8]>; 2] = [StreamSlot::EMPTY, StreamSlot::EMPTY];
+
+  let mut s_req = [0u8; HDR_CAP];
+  let mut s_ctrl = [0u8; CTRL_CAP];
+  let mut s_tx = [0u8; TX_BYTES_CAP];
+  let mut s_ev = [None; EVENT_QUEUE_CAP];
+  let mut s_uni = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut s_slots: [StreamSlot<'_, &mut [u8]>; 2] = [StreamSlot::EMPTY, StreamSlot::EMPTY];
+
+  let mut client = BorrowedConnection::<Client, General>::with_buffers(
+    &mut c_req[..],
+    &mut c_ctrl[..],
+    &mut c_tx[..],
+    &mut c_ev[..],
+    &mut c_uni[..],
+    &mut c_slots[..],
+  );
+  let mut server = BorrowedConnection::<Server, General>::with_buffers(
+    &mut s_req[..],
+    &mut s_ctrl[..],
+    &mut s_tx[..],
+    &mut s_ev[..],
+    &mut s_uni[..],
+    &mut s_slots[..],
+  );
+
+  client.enable_h3_datagram(1200).expect("client enable");
+  server.enable_h3_datagram(1200).expect("server enable");
+  client.set_peer_max_datagram_size(1200);
+  server.set_peer_max_datagram_size(1200);
+
+  client.start().expect("client start");
+  server.start().expect("server start");
+  client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+
+  let mut scratch = [0u8; 512];
+  let mut wire = [0u8; 256];
+
+  // Exchange control SETTINGS between client and server without heap allocation.
+  let mut idx = 0usize;
+  while let Some(tx) = server.poll_transmit() {
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    if idx == 0 {
+      if let Ok(mut f) = client.handle_stream(StreamId::new(3), &wire[..n], &mut scratch) {
+        while let Ok(Some(_)) = f.next() {}
+      }
+    }
+    idx += 1;
+  }
+  idx = 0;
+  while let Some(tx) = client.poll_transmit() {
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    if idx == 0 {
+      if let Ok(mut f) = server.handle_stream(StreamId::new(2), &wire[..n], &mut scratch) {
+        while let Ok(Some(_)) = f.next() {}
+      }
+    }
+    idx += 1;
+  }
+  assert!(client.datagrams_negotiated());
+  assert!(server.datagrams_negotiated());
+
+  // Open CONNECT-UDP stream 0 and validate request/response headers.
+  let udp_req = [
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.6/443/"),
+    CAPSULE_PROTOCOL_HEADER,
+  ];
+  validate_connect_udp_request(udp_req).expect("valid connect-udp req");
+  assert_eq!(
+    parse_well_known_masque_udp_path("/.well-known/masque/udp/192.0.2.6/443/"),
+    Ok(("192.0.2.6", 443))
+  );
+  validate_connect_udp_response([(":status", "200"), CAPSULE_PROTOCOL_HEADER])
+    .expect("valid connect-udp resp");
+  assert_eq!(parse_capsule_protocol(b"?1"), Ok(true));
+
+  let sid = StreamId::new(0);
+  client
+    .open_request(sid, &udp_req[..])
+    .expect("open_request");
+  server.provide_stream(StreamRole::Request, sid);
+
+  // Zero-alloc encode_datagram -> handle_datagram carrying Context ID 0 UDP payload.
+  let mut udp_pkt = [0u8; 32];
+  let ulen = encode_udp_payload(b"bare-udp", &mut udp_pkt).expect("encode_udp_payload");
+  let mut dgram_wire = [0u8; 64];
+  let dlen = client
+    .encode_datagram(sid, &udp_pkt[..ulen], &mut dgram_wire)
+    .expect("encode_datagram");
+  let decoded = server
+    .handle_datagram(&dgram_wire[..dlen])
+    .expect("handle_datagram")
+    .expect("live stream datagram");
+  assert_eq!(decoded.stream_id(), sid);
+  let inner = decode_udp_payload(decoded.payload()).expect("decode_udp_payload");
+  assert!(inner.is_udp_packet());
+  assert_eq!(inner.payload(), b"bare-udp");
+
+  // Zero-alloc CONNECT-IP validation + Context ID 0 + ADDRESS_ASSIGN capsule via CapsuleDecoder.
+  let ip_req = [
+    (":method", "CONNECT"),
+    (":protocol", "connect-ip"),
+    (":scheme", "https"),
+    (":authority", "vpn.example"),
+    (":path", "/ip"),
+    CAPSULE_PROTOCOL_HEADER,
+  ];
+  validate_connect_ip_request(ip_req).expect("valid connect-ip req");
+  validate_connect_ip_response([(":status", "200"), CAPSULE_PROTOCOL_HEADER])
+    .expect("valid connect-ip resp");
+  let mut ip_pkt = [0u8; 32];
+  let ilen = encode_ip_payload(b"\x45\x00\x00\x14", &mut ip_pkt).expect("encode_ip_payload");
+  let decoded_ip = decode_ip_payload(&ip_pkt[..ilen]).expect("decode_ip_payload");
+  assert!(decoded_ip.is_ip_packet());
+  assert_eq!(decoded_ip.payload(), b"\x45\x00\x00\x14");
+
+  let assign = AssignedAddress::new(7, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8).unwrap();
+  let mut assign_payload = [0u8; 32];
+  let ap_len = encode_address_assign([assign], &mut assign_payload).unwrap();
+  let mut cap_wire = [0u8; 64];
+  let c1 = encode_capsule(
+    CAPSULE_ADDRESS_ASSIGN,
+    &assign_payload[..ap_len],
+    &mut cap_wire,
+  )
+  .unwrap();
+  let c2 = encode_datagram_capsule(&ip_pkt[..ilen], &mut cap_wire[c1..]).unwrap();
+
+  let mut dec_buf = [0u8; 64];
+  let mut dec = CapsuleDecoder::with_buffer(&mut dec_buf[..], CapsuleFilter::All);
+  let mut count = 0usize;
+  for byte in cap_wire[..c1 + c2].chunks(1) {
+    let mut items = dec.feed(byte);
+    while let Some(cap) = items.next().expect("capsule feed") {
+      if count == 0 {
+        assert_eq!(cap.ty(), CAPSULE_ADDRESS_ASSIGN);
+        let mut it = decode_address_assign(cap.payload());
+        assert_eq!(it.next(), Some(Ok(assign)));
+        assert_eq!(it.next(), None);
+      } else {
+        assert!(cap.is_datagram());
+        assert_eq!(cap.payload(), &ip_pkt[..ilen]);
+      }
+      count += 1;
+    }
+  }
+  dec.fin().expect("capsule fin");
+  assert_eq!(count, 2);
+}

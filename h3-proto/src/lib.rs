@@ -66,6 +66,27 @@ pub mod settings;
 pub mod origin;
 pub use origin::{OriginError, OriginIter, PeerOrigins};
 
+/// RFC 9297 HTTP Datagrams over HTTP/3 and Quarter Stream ID framing.
+pub mod datagram;
+pub use datagram::{DatagramError, HttpDatagram};
+
+/// RFC 9297 §3 HTTP Capsule Protocol codec and incremental Sans-I/O decoder.
+pub mod capsule;
+pub use capsule::{
+  CAPSULE_PROTOCOL_HEADER, CAPSULE_TYPE_DATAGRAM, Capsule, CapsuleDecoder, CapsuleError,
+  CapsuleFilter, CapsuleHeader, CapsuleItems, DefaultCapsuleBuf,
+};
+
+/// RFC 9298 Proxying UDP in HTTP (`connect-udp`) validation and Context ID `0` framing.
+pub mod connect_udp;
+pub use connect_udp::{ConnectUdpError, UdpPayload};
+
+/// RFC 9484 Proxying IP in HTTP (`connect-ip`) validation, Context ID `0` framing, and capsules.
+pub mod connect_ip;
+pub use connect_ip::{
+  AssignedAddress, ConnectIpError, IpAddressRange, IpPayload, RequestedAddress,
+};
+
 /// Driver-facing vocabulary: stream identity, transmit intents, and connection events.
 pub mod event;
 pub use event::{
@@ -150,6 +171,42 @@ pub mod __no_panic_internals {
   #[inline]
   pub fn priority_update_split(payload: &[u8]) -> Result<(u64, &[u8]), crate::error::H3Error> {
     crate::frame::split_priority_update(payload)
+  }
+
+  /// Forwards to [`crate::datagram::decode_http_datagram`], the RFC 9297 HTTP
+  /// Datagram Quarter Stream ID decoder.
+  #[inline]
+  pub fn datagram_decode(
+    input: &[u8],
+  ) -> Result<crate::datagram::HttpDatagram<'_>, crate::datagram::DatagramError> {
+    crate::datagram::decode_http_datagram(input)
+  }
+
+  /// Forwards to [`crate::capsule::decode_capsule_header`], the RFC 9297
+  /// capsule header (`type` + `length` varints) decoder.
+  #[inline]
+  pub fn capsule_decode_header(
+    input: &[u8],
+  ) -> Result<(usize, crate::capsule::CapsuleHeader), crate::capsule::CapsuleError> {
+    crate::capsule::decode_capsule_header(input)
+  }
+
+  /// Forwards to [`crate::connect_udp::decode_udp_payload`], the RFC 9298
+  /// Context ID + UDP payload decoder.
+  #[inline]
+  pub fn udp_payload_decode(
+    input: &[u8],
+  ) -> Result<crate::connect_udp::UdpPayload<'_>, crate::connect_udp::ConnectUdpError> {
+    crate::connect_udp::decode_udp_payload(input)
+  }
+
+  /// Forwards to [`crate::connect_ip::decode_ip_payload`], the RFC 9484
+  /// Context ID + IP packet payload decoder.
+  #[inline]
+  pub fn ip_payload_decode(
+    input: &[u8],
+  ) -> Result<crate::connect_ip::IpPayload<'_>, crate::connect_ip::ConnectIpError> {
+    crate::connect_ip::decode_ip_payload(input)
   }
 
   /// Forwards to [`crate::qpack::decode_field_section_into`].

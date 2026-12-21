@@ -1,0 +1,359 @@
+//! RFC 9298 Proxying UDP in HTTP (`connect-udp`) validation and Context ID `0`
+//! datagram / capsule payload framing.
+//!
+//! Covers:
+//! - Extended CONNECT request/response header validation (`:protocol` set to
+//!   `connect-udp`, `:scheme`, `:authority`, `:path`, and `Capsule-Protocol: ?1`);
+//! - RFC 9298 §3.1 default well-known URI template parsing
+//!   (`/.well-known/masque/udp/{target_host}/{target_port}/`);
+//! - RFC 9298 §5 Context ID `0` HTTP Datagram / `DATAGRAM` capsule payload codec.
+//!
+//! Transport-agnostic, `no_std`, zero-allocation, and panic-free.
+
+use core::fmt;
+
+use crate::{
+  capsule,
+  error::{BufferTooSmallDetail, TruncatedDetail},
+  validate::{MessageKind, OutboundScan},
+  varint::{self, VarintError},
+};
+
+/// RFC 9298 Extended CONNECT `:protocol` token (`"connect-udp"`).
+pub const PROTOCOL: &str = "connect-udp";
+
+/// RFC 9298 §5 Context ID for proxied UDP payloads (`0`).
+pub const CONTEXT_ID_UDP: u64 = 0;
+
+/// RFC 9298 §3.1 well-known default URI template prefix.
+const WELL_KNOWN_UDP_PREFIX: &str = "/.well-known/masque/udp/";
+
+/// Errors returned by RFC 9298 `CONNECT-UDP` validators and codecs.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConnectUdpError {
+  /// The request headers do not form a valid RFC 9298 `connect-udp` Extended
+  /// CONNECT request.
+  #[error("invalid connect-udp request headers")]
+  InvalidRequest,
+  /// The response headers do not form a valid 2xx `connect-udp` response.
+  #[error("invalid connect-udp response headers")]
+  InvalidResponse,
+  /// The `:path` does not match the RFC 9298 §3.1 default well-known URI
+  /// template or carries an invalid target host/port.
+  #[error("invalid connect-udp well-known target path")]
+  InvalidTargetPath,
+  /// A `capsule-protocol` header was duplicated or did not carry `?1`.
+  #[error("invalid or unsupported Capsule-Protocol header")]
+  InvalidCapsuleProtocol,
+  /// Input ended mid-Context-ID varint.
+  #[error(transparent)]
+  Truncated(#[from] TruncatedDetail),
+  /// Output buffer was too small for the encoded payload.
+  #[error(transparent)]
+  Buffer(#[from] BufferTooSmallDetail),
+  /// Encoding or decoding the Context ID varint failed.
+  #[error(transparent)]
+  Varint(#[from] VarintError),
+}
+
+/// A decoded RFC 9298 §5 HTTP Datagram / `DATAGRAM` capsule payload carrying
+/// its leading Context ID varint and borrowed payload bytes.
+///
+/// `Debug` prints the context ID and payload length, never raw payload bytes.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct UdpPayload<'a> {
+  context_id: u64,
+  payload: &'a [u8],
+}
+
+impl fmt::Debug for UdpPayload<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("UdpPayload")
+      .field("context_id", &self.context_id)
+      .field("payload_len", &self.payload.len())
+      .finish_non_exhaustive()
+  }
+}
+
+impl<'a> UdpPayload<'a> {
+  /// Constructs a `UdpPayload` from a `context_id` and borrowed `payload`.
+  #[inline(always)]
+  pub const fn new(context_id: u64, payload: &'a [u8]) -> Self {
+    Self {
+      context_id,
+      payload,
+    }
+  }
+
+  /// The leading RFC 9298 §5 Context ID (`0` for standard UDP payloads).
+  #[inline(always)]
+  pub const fn context_id(&self) -> u64 {
+    self.context_id
+  }
+
+  /// Returns `true` when `context_id == CONTEXT_ID_UDP` (`0`).
+  #[inline(always)]
+  pub const fn is_udp_packet(&self) -> bool {
+    self.context_id == CONTEXT_ID_UDP
+  }
+
+  /// The UDP payload bytes following the Context ID varint.
+  #[inline(always)]
+  pub const fn payload(&self) -> &'a [u8] {
+    self.payload
+  }
+}
+
+/// Validates an RFC 9298 `connect-udp` Extended CONNECT request's header pairs.
+///
+/// Enforces:
+/// - full RFC 9114 §4.2 / §4.3 / RFC 9220 request structure (pseudo-headers
+///   first, no duplicates, lowercase field names, no forbidden connection fields);
+/// - `:method` is `CONNECT`, `:protocol` is `connect-udp`;
+/// - `:scheme` is `http` or `https`;
+/// - `:authority` passes [`http_semantics::grammar::is_valid_authority`];
+/// - `:path` passes [`http_semantics::grammar::is_valid_path_and_query`];
+/// - if `capsule-protocol` is present, it appears at most once and parses as
+///   RFC 8941 Boolean `?1` (RFC 9297 §3.4).
+pub fn validate_connect_udp_request<'a, I>(headers: I) -> Result<(), ConnectUdpError>
+where
+  I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+  let mut scan = OutboundScan::new();
+  let mut is_connect = false;
+  let mut protocol_ok = false;
+  let mut scheme_ok = false;
+  let mut authority_ok = false;
+  let mut path_ok = false;
+  let mut seen_capsule_proto = false;
+
+  for (name, value) in headers {
+    scan.observe(name, value);
+    match name {
+      ":method" => is_connect = value == "CONNECT",
+      ":protocol" => protocol_ok = value == PROTOCOL,
+      ":scheme" => scheme_ok = value == "https" || value == "http",
+      ":authority" => authority_ok = http_semantics::grammar::is_valid_authority(value),
+      ":path" => path_ok = http_semantics::grammar::is_valid_path_and_query(value),
+      "capsule-protocol" => {
+        if seen_capsule_proto {
+          return Err(ConnectUdpError::InvalidCapsuleProtocol);
+        }
+        seen_capsule_proto = true;
+        if capsule::parse_capsule_protocol(value.as_bytes()) != Ok(true) {
+          return Err(ConnectUdpError::InvalidCapsuleProtocol);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  scan
+    .finish(MessageKind::Request)
+    .map_err(|_| ConnectUdpError::InvalidRequest)?;
+  if !(is_connect && protocol_ok && scheme_ok && authority_ok && path_ok) {
+    return Err(ConnectUdpError::InvalidRequest);
+  }
+  Ok(())
+}
+
+/// Validates an RFC 9298 `connect-udp` 2xx response's header pairs.
+///
+/// Enforces full RFC 9114 response structure, a `2xx` `:status`, and (if
+/// present) a single `capsule-protocol` header parsing as RFC 8941 `?1`.
+pub fn validate_connect_udp_response<'a, I>(headers: I) -> Result<(), ConnectUdpError>
+where
+  I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+  let mut scan = OutboundScan::new();
+  let mut status_2xx = false;
+  let mut seen_capsule_proto = false;
+
+  for (name, value) in headers {
+    scan.observe(name, value);
+    match name {
+      ":status" => {
+        let bytes = value.as_bytes();
+        status_2xx =
+          bytes.len() == 3 && bytes.first() == Some(&b'2') && bytes.iter().all(u8::is_ascii_digit);
+      }
+      "capsule-protocol" => {
+        if seen_capsule_proto {
+          return Err(ConnectUdpError::InvalidCapsuleProtocol);
+        }
+        seen_capsule_proto = true;
+        if capsule::parse_capsule_protocol(value.as_bytes()) != Ok(true) {
+          return Err(ConnectUdpError::InvalidCapsuleProtocol);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  scan
+    .finish(MessageKind::Response)
+    .map_err(|_| ConnectUdpError::InvalidResponse)?;
+  if !status_2xx {
+    return Err(ConnectUdpError::InvalidResponse);
+  }
+  Ok(())
+}
+
+/// Parses an RFC 9298 §3.1 default well-known MASQUE UDP target path
+/// (`/.well-known/masque/udp/{target_host}/{target_port}/`), returning the raw
+/// `{target_host}` segment and numeric UDP port (`1..=65535`).
+///
+/// Enforces the exact prefix and trailing `/`, rejects query/fragment suffixes,
+/// empty hosts, extra path segments, invalid percent-escapes, port `0`, and
+/// leading zeros on ports. Percent-encoded IPv6 addresses (e.g.
+/// `2001%3Adb8%3A%3A1`) are accepted as valid `{target_host}` segments per
+/// RFC 9298 §3.1.
+pub fn parse_well_known_masque_udp_path(path: &str) -> Result<(&str, u16), ConnectUdpError> {
+  let rest = path
+    .strip_prefix(WELL_KNOWN_UDP_PREFIX)
+    .ok_or(ConnectUdpError::InvalidTargetPath)?;
+  let rest = rest
+    .strip_suffix('/')
+    .ok_or(ConnectUdpError::InvalidTargetPath)?;
+  let (host, port_str) = rest
+    .split_once('/')
+    .ok_or(ConnectUdpError::InvalidTargetPath)?;
+  if host.is_empty()
+    || port_str.is_empty()
+    || port_str.contains('/')
+    || !is_valid_target_host_segment(host.as_bytes())
+  {
+    return Err(ConnectUdpError::InvalidTargetPath);
+  }
+  let port = parse_udp_port(port_str.as_bytes())?;
+  Ok((host, port))
+}
+
+/// Validates a `{target_host}` URI path segment: non-empty RFC 3986
+/// `unreserved / sub-delims / pct-encoded` (no raw `/`, `?`, `#`, `@`, `:`).
+fn is_valid_target_host_segment(bytes: &[u8]) -> bool {
+  if bytes.is_empty() {
+    return false;
+  }
+  let mut i = 0usize;
+  while let Some(&b) = bytes.get(i) {
+    if b == b'%' {
+      let ok = bytes
+        .get(i.saturating_add(1))
+        .is_some_and(u8::is_ascii_hexdigit)
+        && bytes
+          .get(i.saturating_add(2))
+          .is_some_and(u8::is_ascii_hexdigit);
+      if !ok {
+        return false;
+      }
+      i = i.saturating_add(3);
+    } else if b.is_ascii_alphanumeric()
+      || matches!(
+        b,
+        b'-'
+          | b'.'
+          | b'_'
+          | b'~'
+          | b'!'
+          | b'$'
+          | b'&'
+          | b'\''
+          | b'('
+          | b')'
+          | b'*'
+          | b'+'
+          | b','
+          | b';'
+          | b'='
+      )
+    {
+      i = i.saturating_add(1);
+    } else {
+      return false;
+    }
+  }
+  true
+}
+
+/// Parses a canonical decimal UDP port (`1..=65535`, no leading zeros).
+fn parse_udp_port(bytes: &[u8]) -> Result<u16, ConnectUdpError> {
+  if bytes.is_empty() || bytes.first() == Some(&b'0') {
+    return Err(ConnectUdpError::InvalidTargetPath);
+  }
+  let mut port: u16 = 0;
+  for &b in bytes {
+    if !b.is_ascii_digit() {
+      return Err(ConnectUdpError::InvalidTargetPath);
+    }
+    let digit = u16::from(b.wrapping_sub(b'0'));
+    port = port
+      .checked_mul(10)
+      .and_then(|v| v.checked_add(digit))
+      .ok_or(ConnectUdpError::InvalidTargetPath)?;
+  }
+  if port == 0 {
+    return Err(ConnectUdpError::InvalidTargetPath);
+  }
+  Ok(port)
+}
+
+/// Decodes an RFC 9298 §5 HTTP Datagram / `DATAGRAM` capsule payload into its
+/// leading Context ID varint and trailing payload bytes.
+///
+/// Non-zero Context IDs are returned cleanly (`is_udp_packet() == false`) so
+/// callers can inspect or drop unknown extensions per RFC 9298 §5.
+/// Panic-free leaf primitive link-checked in `tests/no_panic.rs`.
+#[inline]
+pub fn decode_udp_payload(input: &[u8]) -> Result<UdpPayload<'_>, ConnectUdpError> {
+  let (width, context_id) = match varint::decode(input) {
+    Ok(pair) => pair,
+    Err(VarintError::Truncated(t)) => return Err(ConnectUdpError::Truncated(t)),
+    Err(e) => return Err(ConnectUdpError::Varint(e)),
+  };
+  let payload = input.get(width..).unwrap_or(&[]);
+  Ok(UdpPayload {
+    context_id,
+    payload,
+  })
+}
+
+/// Encodes a UDP packet payload with RFC 9298 §5 Context ID `0` into `out`,
+/// returning exact bytes written (`1 + payload.len()`).
+#[inline]
+pub fn encode_udp_payload(payload: &[u8], out: &mut [u8]) -> Result<usize, ConnectUdpError> {
+  encode_udp_context_payload(CONTEXT_ID_UDP, payload, out)
+}
+
+/// Encodes a payload with an explicit RFC 9298 §5 `context_id` varint into
+/// `out`, returning exact bytes written. Accepts exact-size buffers.
+#[inline]
+pub fn encode_udp_context_payload(
+  context_id: u64,
+  payload: &[u8],
+  out: &mut [u8],
+) -> Result<usize, ConnectUdpError> {
+  if context_id > varint::MAX {
+    return Err(ConnectUdpError::Varint(VarintError::TooLarge));
+  }
+  let id_len = varint::len_of(context_id);
+  let total = id_len
+    .checked_add(payload.len())
+    .ok_or(ConnectUdpError::Varint(VarintError::TooLarge))?;
+  let out_len = out.len();
+  if out_len < total {
+    return Err(ConnectUdpError::Buffer(BufferTooSmallDetail::new(
+      total, out_len,
+    )));
+  }
+  let n = varint::encode(context_id, out)?;
+  let dst = out
+    .get_mut(n..total)
+    .ok_or_else(|| ConnectUdpError::Buffer(BufferTooSmallDetail::new(total, out_len)))?;
+  dst.copy_from_slice(payload);
+  Ok(total)
+}
+
+#[cfg(test)]
+mod tests;

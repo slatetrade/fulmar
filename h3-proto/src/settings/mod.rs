@@ -12,6 +12,7 @@ const QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
 const MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 const QPACK_BLOCKED_STREAMS: u64 = 0x07;
 const ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
+const H3_DATAGRAM: u64 = 0x33;
 
 /// HTTP/3 connection settings (the tunnel-relevant subset).
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -20,6 +21,7 @@ pub struct Settings {
   qpack_blocked_streams: u64,
   max_field_section_size: Option<u64>,
   enable_connect_protocol: bool,
+  enable_h3_datagram: bool,
 }
 
 impl Settings {
@@ -39,6 +41,7 @@ impl Settings {
       qpack_blocked_streams: 0,
       max_field_section_size: None,
       enable_connect_protocol: false,
+      enable_h3_datagram: false,
     }
   }
 
@@ -54,6 +57,7 @@ impl Settings {
       qpack_blocked_streams: 0,
       max_field_section_size: None,
       enable_connect_protocol: true,
+      enable_h3_datagram: false,
     }
   }
 
@@ -77,6 +81,20 @@ impl Settings {
     self.enable_connect_protocol
   }
 
+  /// Whether RFC 9297 HTTP Datagrams (`SETTINGS_H3_DATAGRAM`, `0x33`) are
+  /// enabled.
+  pub const fn enable_h3_datagram(&self) -> bool {
+    self.enable_h3_datagram
+  }
+
+  /// Returns a copy with `SETTINGS_H3_DATAGRAM` (`0x33`) set to `enabled`.
+  #[inline]
+  #[must_use = "returns the updated Settings without mutating self"]
+  pub const fn with_h3_datagram(mut self, enabled: bool) -> Self {
+    self.enable_h3_datagram = enabled;
+    self
+  }
+
   /// Encodes this settings set as a SETTINGS frame payload, returning bytes written.
   pub fn encode_payload(&self, out: &mut [u8]) -> Result<usize, SettingsError> {
     let mut at = put_setting(
@@ -92,14 +110,17 @@ impl Settings {
     if self.enable_connect_protocol {
       at = put_setting(out, at, ENABLE_CONNECT_PROTOCOL, 1)?;
     }
+    if self.enable_h3_datagram {
+      at = put_setting(out, at, H3_DATAGRAM, 1)?;
+    }
     Ok(at)
   }
 
   /// Decodes and validates a peer's SETTINGS frame payload.
   pub fn decode_payload(input: &[u8]) -> Result<Self, SettingsError> {
     let mut s = Self::for_client(); // start from all-default (0 / None / false)
-    let (mut seen_cap, mut seen_blocked, mut seen_max, mut seen_connect) =
-      (false, false, false, false);
+    let (mut seen_cap, mut seen_blocked, mut seen_max, mut seen_connect, mut seen_dgram) =
+      (false, false, false, false, false);
     let mut pos = 0usize;
     while pos < input.len() {
       let (n1, id) = varint::decode(input.get(pos..).unwrap_or(&[])).map_err(map_varint)?;
@@ -137,6 +158,16 @@ impl Settings {
           }
           seen_connect = true;
           s.enable_connect_protocol = value == 1;
+        }
+        H3_DATAGRAM => {
+          if seen_dgram {
+            return Err(SettingsError::Duplicate(id));
+          }
+          if value > 1 {
+            return Err(SettingsError::InvalidH3Datagram(value));
+          }
+          seen_dgram = true;
+          s.enable_h3_datagram = value == 1;
         }
         0x02..=0x05 => return Err(SettingsError::Reserved(id)),
         _ => {} // unknown / GREASE — ignore
@@ -183,6 +214,10 @@ pub enum SettingsError {
   /// (RFC 8441 §3 / RFC 9220).
   #[error("invalid ENABLE_CONNECT_PROTOCOL value {0}")]
   InvalidConnectProtocol(u64),
+  /// SETTINGS_H3_DATAGRAM (`0x33`) carried a value other than 0 or 1
+  /// (RFC 9297 §2.1.1).
+  #[error("invalid H3_DATAGRAM value {0}")]
+  InvalidH3Datagram(u64),
   /// A setting identifier or value varint was malformed.
   #[error(transparent)]
   Varint(#[from] VarintError),

@@ -16416,3 +16416,338 @@ fn priority_update_burst_does_not_starve_lifecycle_events() {
     "advisory PRIORITY_UPDATE burst must not drop Reset"
   );
 }
+
+#[test]
+fn h3_datagram_negotiation_and_roundtrip_client_and_server() {
+  use core::ops::Deref;
+
+  let mut h = Harness::<General>::new();
+  assert!(!h.client.can_receive_datagrams());
+  assert!(!h.client.can_send_datagrams());
+  assert!(!h.client.datagrams_negotiated());
+
+  // Toggle on/off before start() is allowed.
+  h.client.enable_h3_datagram(1200).unwrap();
+  assert!(h.client.can_receive_datagrams());
+  h.client.enable_h3_datagram(0).unwrap();
+  assert!(!h.client.can_receive_datagrams());
+  h.client.enable_h3_datagram(1200).unwrap();
+  h.server.enable_h3_datagram(1200).unwrap();
+
+  h.client.set_peer_max_datagram_size(1200);
+  h.server.set_peer_max_datagram_size(1200);
+  h.exchange_settings();
+
+  // Calling enable_h3_datagram after start() is rejected.
+  assert_eq!(
+    h.client.enable_h3_datagram(1500),
+    Err(Error::Protocol(H3Error::SettingsError))
+  );
+  assert!(h.client.datagrams_negotiated());
+  assert!(h.server.datagrams_negotiated());
+  assert_eq!(
+    h.client.max_datagram_payload_size(StreamId::new(0)),
+    Some(1199)
+  );
+  // Quarter Stream ID 64 (stream 256) uses a 2-byte varint.
+  assert_eq!(
+    h.client.max_datagram_payload_size(StreamId::new(256)),
+    Some(1198)
+  );
+  assert_eq!(h.client.max_datagram_payload_size(StreamId::new(1)), None);
+
+  let s0 = StreamId::new(0);
+  let udp_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+    crate::capsule::CAPSULE_PROTOCOL_HEADER,
+  ];
+  crate::connect_udp::validate_connect_udp_request(udp_req.iter().copied()).unwrap();
+  h.client.open_request(s0, udp_req).unwrap();
+  h.pump();
+
+  // Server cannot send datagrams before sending its final response (SendState::Idle).
+  assert_eq!(
+    h.server.send_datagram(s0, b"\x00early"),
+    Err(Error::Protocol(H3Error::FrameUnexpected))
+  );
+
+  // Client CAN send optimistic datagrams immediately after open_request.
+  let mut udp_buf = [0u8; 32];
+  let ulen = crate::connect_udp::encode_udp_payload(b"client-hello", &mut udp_buf).unwrap();
+  h.client.send_datagram(s0, &udp_buf[..ulen]).unwrap();
+  let wire = h.client.poll_datagram().expect("queued client datagram");
+  assert!(h.client.poll_datagram().is_none());
+  let rx = h
+    .server
+    .handle_datagram(wire.deref())
+    .unwrap()
+    .expect("live stream datagram");
+  assert_eq!(rx.stream_id(), s0);
+  let inner = crate::connect_udp::decode_udp_payload(rx.payload()).unwrap();
+  assert!(inner.is_udp_packet());
+  assert_eq!(inner.payload(), b"client-hello");
+
+  // Server accepts CONNECT-UDP and sends a server->client datagram.
+  let resp: &[(&str, &str)] = &[(":status", "200"), crate::capsule::CAPSULE_PROTOCOL_HEADER];
+  crate::connect_udp::validate_connect_udp_response(resp.iter().copied()).unwrap();
+  h.server.send_response(s0, resp, true).unwrap();
+  h.pump();
+
+  let slen = crate::connect_udp::encode_udp_payload(b"server-pong", &mut udp_buf).unwrap();
+  h.server.send_datagram(s0, &udp_buf[..slen]).unwrap();
+  let swire = h.server.poll_datagram().expect("queued server datagram");
+  let crx = h
+    .client
+    .handle_datagram(swire.deref())
+    .unwrap()
+    .expect("client rx datagram");
+  assert_eq!(crx.stream_id(), s0);
+  let cinner = crate::connect_udp::decode_udp_payload(crx.payload()).unwrap();
+  assert_eq!(cinner.payload(), b"server-pong");
+
+  // Zero-alloc encode_datagram works on the exact same stream.
+  let mut exact = [0u8; 6];
+  let n = h
+    .client
+    .encode_datagram(s0, b"\x00abcd", &mut exact)
+    .unwrap();
+  assert_eq!(n, 6);
+  assert_eq!(&exact[..n], b"\x00\x00abcd");
+  let mut too_small = [0u8; 5];
+  assert_eq!(
+    h.client.encode_datagram(s0, b"\x00abcd", &mut too_small),
+    Err(Error::DatagramTooLarge)
+  );
+}
+
+#[test]
+fn h3_datagram_error_paths_limits_and_stream_reset_purge() {
+  use core::ops::Deref;
+
+  // Unsolicited datagram when disabled fails connection with H3_DATAGRAM_ERROR.
+  let mut c_disabled = Connection::<Client, General>::new();
+  c_disabled.start().unwrap();
+  assert_eq!(
+    c_disabled.handle_datagram(b"\x00hi"),
+    Err(H3Error::DatagramError)
+  );
+  assert!(c_disabled.is_failed());
+  assert_eq!(
+    c_disabled.poll_event(),
+    Some(Event::ConnError(H3Error::DatagramError))
+  );
+  // Once failed, further handle_datagram calls are no-ops.
+  assert_eq!(c_disabled.handle_datagram(b"\x00hi"), Ok(None));
+
+  // Unsolicited datagram before start() fails connection with H3_DATAGRAM_ERROR.
+  let mut c_unstarted = Connection::<Client, General>::new();
+  c_unstarted.enable_h3_datagram(1200).unwrap();
+  assert_eq!(
+    c_unstarted.handle_datagram(b"\x00hi"),
+    Err(H3Error::DatagramError)
+  );
+  assert!(c_unstarted.is_failed());
+
+  // Oversize, empty, truncated, and overflow Quarter Stream ID all fail with H3_DATAGRAM_ERROR.
+  for bad in [
+    &b""[..],
+    &b"\x40"[..],
+    &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff][..],
+    &[0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..], // len 11 > local_max 10
+  ] {
+    let mut s = Connection::<Server, General>::new();
+    s.enable_h3_datagram(10).unwrap();
+    s.start().unwrap();
+    assert_eq!(s.handle_datagram(bad), Err(H3Error::DatagramError));
+    assert!(s.is_failed());
+  }
+
+  // Send errors: WouldBlock before peer SETTINGS, DatagramUnsupported if peer lacks opt-in or QUIC size.
+  let mut h_no_dgram = Harness::<General>::new();
+  h_no_dgram.client.enable_h3_datagram(1200).unwrap();
+  h_no_dgram.client.set_peer_max_datagram_size(1200);
+  h_no_dgram.client.start().unwrap();
+  assert_eq!(
+    h_no_dgram.client.send_datagram(StreamId::new(0), b"x"),
+    Err(Error::WouldBlock)
+  );
+  h_no_dgram.exchange_settings(); // server did NOT enable H3_DATAGRAM
+  let get: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":path", "/"),
+    (":authority", "x"),
+  ];
+  h_no_dgram
+    .client
+    .open_request(StreamId::new(0), get)
+    .unwrap();
+  assert_eq!(
+    h_no_dgram.client.send_datagram(StreamId::new(0), b"x"),
+    Err(Error::DatagramUnsupported)
+  );
+  // RFC 9297 §2.1.1: server that did NOT send SETTINGS_H3_DATAGRAM=1 locally
+  // MUST NOT send datagrams even if the client enabled it.
+  h_no_dgram.server.set_peer_max_datagram_size(1200);
+  assert!(!h_no_dgram.server.can_send_datagrams());
+  assert_eq!(
+    h_no_dgram.server.send_datagram(StreamId::new(0), b"x"),
+    Err(Error::DatagramUnsupported)
+  );
+
+  // Full negotiation: queue cap, size limit, unknown stream drop, reset purge, fail clear.
+  let mut h = Harness::<General>::new();
+  h.client.enable_h3_datagram(16).unwrap();
+  h.server.enable_h3_datagram(16).unwrap();
+  h.client.set_peer_max_datagram_size(16);
+  h.server.set_peer_max_datagram_size(16);
+  h.exchange_settings();
+
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+  h.client.open_request(s0, get).unwrap();
+  h.client.open_request(s4, get).unwrap();
+  h.pump();
+
+  // Unknown / untracked stream 8 is dropped cleanly without failing connection.
+  assert_eq!(h.server.handle_datagram(b"\x02orphan"), Ok(None));
+  assert!(!h.server.is_failed());
+
+  // Size limit: 1-byte qsid + 15-byte payload = 16 fits; 16-byte payload = 17 fails.
+  assert_eq!(
+    h.client.send_datagram(s0, &[0u8; 16]),
+    Err(Error::DatagramTooLarge)
+  );
+
+  // Queue cap at MAX_QUEUED_DATAGRAMS (64), split across s0 and s4.
+  for i in 0..MAX_QUEUED_DATAGRAMS {
+    let target = if i % 2 == 0 { s0 } else { s4 };
+    h.client.send_datagram(target, &[i as u8]).unwrap();
+  }
+  assert_eq!(h.client.send_datagram(s0, b"full"), Err(Error::WouldBlock));
+
+  // Resetting s0 purges all 32 datagrams for s0 while preserving all 32 for s4.
+  h.client.reset_stream(s0, H3Error::RequestCancelled.code());
+  let mut kept = 0usize;
+  while let Some(d) = h.client.poll_datagram() {
+    let dec = crate::datagram::decode_http_datagram(d.deref()).unwrap();
+    assert_eq!(dec.stream_id(), s4);
+    kept += 1;
+  }
+  assert_eq!(kept, MAX_QUEUED_DATAGRAMS / 2);
+
+  // Receiving a datagram on reset stream s0 is dropped cleanly.
+  assert_eq!(h.client.handle_datagram(b"\x00late"), Ok(None));
+  assert!(!h.client.is_failed());
+
+  // Failing the connection clears queued datagrams and returns None from poll_datagram.
+  h.client.send_datagram(s4, b"queued").unwrap();
+  assert_eq!(h.client.handle_datagram(b""), Err(H3Error::DatagramError));
+  assert!(h.client.poll_datagram().is_none());
+}
+
+#[test]
+fn h3_connect_ip_capsule_fallback_over_data_stream() {
+  use crate::{
+    capsule::{
+      CAPSULE_PROTOCOL_HEADER, CapsuleDecoder, CapsuleFilter, DEFAULT_MAX_CAPSULE_PAYLOAD,
+      encode_capsule, encode_datagram_capsule,
+    },
+    connect_ip::{
+      AssignedAddress, CAPSULE_ADDRESS_ASSIGN, CAPSULE_ROUTE_ADVERTISEMENT, IpAddressRange,
+      decode_address_assign, decode_ip_payload, decode_route_advertisement, encode_address_assign,
+      encode_ip_payload, encode_route_advertisement, validate_connect_ip_request,
+      validate_connect_ip_response,
+    },
+  };
+  use core::net::{IpAddr, Ipv4Addr};
+
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+  let s0 = StreamId::new(0);
+  let req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-ip"),
+    (":scheme", "https"),
+    (":authority", "vpn.example"),
+    (":path", "/ip-tunnel"),
+    CAPSULE_PROTOCOL_HEADER,
+  ];
+  validate_connect_ip_request(req.iter().copied()).unwrap();
+  h.client.open_request(s0, req).unwrap();
+  h.pump();
+
+  let resp: &[(&str, &str)] = &[(":status", "200"), CAPSULE_PROTOCOL_HEADER];
+  validate_connect_ip_response(resp.iter().copied()).unwrap();
+  h.server.send_response(s0, resp, true).unwrap();
+  h.pump();
+
+  // Server sends ADDRESS_ASSIGN + ROUTE_ADVERTISEMENT + unknown extension + DATAGRAM capsules over DATA.
+  let assign = AssignedAddress::new(0, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24).unwrap();
+  let route = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+    IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
+    0,
+  )
+  .unwrap();
+  let mut p_assign = [0u8; 32];
+  let n_assign = encode_address_assign([assign], &mut p_assign).unwrap();
+  let mut p_route = [0u8; 32];
+  let n_route = encode_route_advertisement([route], &mut p_route).unwrap();
+  let mut p_ip = [0u8; 32];
+  let n_ip = encode_ip_payload(b"\x45\x00\x00\x14ip!", &mut p_ip).unwrap();
+
+  let mut stream_payload = Vec::new();
+  let mut tmp = [0u8; 64];
+  let c1 = encode_capsule(CAPSULE_ADDRESS_ASSIGN, &p_assign[..n_assign], &mut tmp).unwrap();
+  stream_payload.extend_from_slice(&tmp[..c1]);
+  let c_unk = encode_capsule(0x4242, b"skip-me-unknown-capsule", &mut tmp).unwrap();
+  stream_payload.extend_from_slice(&tmp[..c_unk]);
+  let c2 = encode_capsule(CAPSULE_ROUTE_ADVERTISEMENT, &p_route[..n_route], &mut tmp).unwrap();
+  stream_payload.extend_from_slice(&tmp[..c2]);
+  let c3 = encode_datagram_capsule(&p_ip[..n_ip], &mut tmp).unwrap();
+  stream_payload.extend_from_slice(&tmp[..c3]);
+
+  h.server
+    .send_data_on(s0, crate::backend::copy_from_slice(&stream_payload))
+    .unwrap();
+  h.pump();
+
+  // Client decodes capsules from the received DATA bytes chunk-by-chunk (1 byte at a time).
+  let rx = h.client_rx_for(s0);
+  let mut dec = CapsuleDecoder::new(CapsuleFilter::ConnectIp, DEFAULT_MAX_CAPSULE_PAYLOAD);
+  let mut got_assign = None;
+  let mut got_route = None;
+  let mut got_ip = Vec::new();
+  for chunk in rx.chunks(1) {
+    let mut items = dec.feed(chunk);
+    while let Some(cap) = items.next().unwrap() {
+      match cap.ty() {
+        CAPSULE_ADDRESS_ASSIGN => {
+          let mut it = decode_address_assign(cap.payload());
+          got_assign = it.next().map(Result::unwrap);
+          assert!(it.next().is_none());
+        }
+        CAPSULE_ROUTE_ADVERTISEMENT => {
+          let mut it = decode_route_advertisement(cap.payload());
+          got_route = it.next().map(Result::unwrap);
+          assert!(it.next().is_none());
+        }
+        crate::capsule::CAPSULE_TYPE_DATAGRAM => {
+          let ip = decode_ip_payload(cap.payload()).unwrap();
+          assert!(ip.is_ip_packet());
+          got_ip.extend_from_slice(ip.payload());
+        }
+        other => panic!("unexpected capsule type {other:#x}"),
+      }
+    }
+  }
+  dec.fin().unwrap();
+  assert_eq!(got_assign, Some(assign));
+  assert_eq!(got_route, Some(route));
+  assert_eq!(got_ip, b"\x45\x00\x00\x14ip!");
+}
