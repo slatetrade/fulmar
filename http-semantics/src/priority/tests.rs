@@ -211,3 +211,76 @@ fn parse_accepts_unpadded_and_padded_byte_sequences() {
   assert_eq!(Priority::parse(b"b=:YWI=:, u=4"), Priority::new(4, false));
   assert_eq!(Priority::parse(b"b=:YWI:, u=4"), Priority::new(4, false));
 }
+
+#[test]
+fn priority_override_preserves_explicit_response_defaults_and_merges() {
+  // RFC 9218 §8: response `u=1` leaves client's `i` unchanged; `u=1, i=?0`
+  // explicitly overrides `i` to false; `u=3` explicitly overrides urgency back to 3.
+  let req = Priority::new(5, true).unwrap();
+
+  let ov_u1 = PriorityOverride::parse(b"u=1").unwrap();
+  assert_eq!(ov_u1.urgency(), Some(1));
+  assert_eq!(ov_u1.incremental(), None);
+  assert_eq!(req.apply_override(ov_u1), Priority::new(1, true).unwrap());
+
+  let ov_u1_i0 = PriorityOverride::parse(b"u=1, i=?0").unwrap();
+  assert_eq!(ov_u1_i0.urgency(), Some(1));
+  assert_eq!(ov_u1_i0.incremental(), Some(false));
+  assert_eq!(
+    req.apply_override(ov_u1_i0),
+    Priority::new(1, false).unwrap()
+  );
+
+  let ov_u3 = PriorityOverride::parse(b"u=3").unwrap();
+  assert_eq!(ov_u3.urgency(), Some(3));
+  assert_eq!(ov_u3.incremental(), None);
+  assert_eq!(req.apply_override(ov_u3), Priority::new(3, true).unwrap());
+
+  // Duplicate key overwritten by out-of-range value becomes omitted (`None`).
+  let ov_dup = PriorityOverride::parse(b"u=1, u=9, i=?0").unwrap();
+  assert_eq!(ov_dup.urgency(), None);
+  assert_eq!(ov_dup.incremental(), Some(false));
+  assert_eq!(req.apply_override(ov_dup), Priority::new(5, false).unwrap());
+
+  // Lenient fallback on malformed response dictionary yields EMPTY (leaves request unchanged).
+  assert_eq!(
+    PriorityOverride::parse_lenient(b"u=1,"),
+    PriorityOverride::EMPTY
+  );
+  assert_eq!(
+    req.apply_override(PriorityOverride::parse_lenient(b"u=1,")),
+    req
+  );
+
+  // Full roundtrip across every (Option<u8>, Option<bool>) combination.
+  for u in [None, Some(0), Some(3), Some(7)] {
+    for inc in [None, Some(false), Some(true)] {
+      let ov = PriorityOverride::new(u, inc).unwrap();
+      let mut buf = [0u8; MAX_OVERRIDE_ENCODED_LEN];
+      let n = ov.format_into(&mut buf).unwrap();
+      assert_eq!(n, ov.encoded_len());
+      assert_eq!(PriorityOverride::parse(&buf[..n]), Ok(ov));
+      if n > 0 {
+        assert_eq!(
+          ov.format_into(&mut buf[..n - 1]),
+          Err(PriorityError::BufferTooSmall)
+        );
+      }
+    }
+  }
+  assert_eq!(
+    PriorityOverride::new(Some(8), None),
+    Err(PriorityError::InvalidUrgency(8))
+  );
+  let mut buf = [0u8; MAX_OVERRIDE_ENCODED_LEN];
+  let n = PriorityOverride::new(Some(3), Some(false))
+    .unwrap()
+    .format_into(&mut buf)
+    .unwrap();
+  assert_eq!(&buf[..n], b"u=3, i=?0");
+  let n = PriorityOverride::new(None, Some(false))
+    .unwrap()
+    .format_into(&mut buf)
+    .unwrap();
+  assert_eq!(&buf[..n], b"i=?0");
+}

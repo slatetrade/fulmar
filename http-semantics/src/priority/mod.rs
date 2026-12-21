@@ -64,6 +64,10 @@ pub const DEFAULT_INCREMENTAL: bool = false;
 /// Maximum byte length of a canonical formatted [`Priority`] (`u=0, i`).
 pub const MAX_ENCODED_LEN: usize = 6;
 
+/// Maximum byte length of a canonical formatted [`PriorityOverride`]
+/// (`u=0, i=?0`).
+pub const MAX_OVERRIDE_ENCODED_LEN: usize = 9;
+
 /// Maximum number of digits in an RFC 8941 §3.3.1 integer.
 const MAX_SF_INT_DIGITS: usize = 15;
 
@@ -154,6 +158,15 @@ impl Priority {
     }
   }
 
+  /// Applies a response-side [`PriorityOverride`] onto `self` (RFC 9218 §8):
+  /// explicitly present parameters replace the corresponding field in `self`,
+  /// while omitted parameters preserve `self`'s value.
+  #[inline]
+  #[must_use = "returns the merged Priority without mutating self"]
+  pub const fn apply_override(self, override_: PriorityOverride) -> Self {
+    override_.apply_to(self)
+  }
+
   /// Exact byte length that [`format_into`](Self::format_into) will write.
   ///
   /// Returns `0` for [`Priority::DEFAULT`], `1` for `(3, true)`, `3` for
@@ -205,11 +218,7 @@ impl Priority {
   /// `0x7f`, or [`PriorityError::MalformedDictionary`] if `input` violates RFC
   /// 8941 dictionary syntax.
   pub fn parse(input: &[u8]) -> Result<Self, PriorityError> {
-    if !input.is_ascii() {
-      return Err(PriorityError::NonAscii);
-    }
-    let mut parser = Parser::new(input);
-    parser.parse_dictionary()
+    PriorityOverride::parse(input).map(PriorityOverride::resolve)
   }
 
   /// Parses an RFC 9218 `Priority` field value leniently, returning
@@ -217,6 +226,225 @@ impl Priority {
   #[inline]
   pub fn parse_lenient(input: &[u8]) -> Self {
     Self::parse(input).unwrap_or(Self::DEFAULT)
+  }
+}
+
+/// Presence-preserving RFC 9218 priority parameters for HTTP responses
+/// (RFC 9218 §8).
+///
+/// Unlike [`Priority`], which resolves omitted parameters to RFC 9218 defaults
+/// (for request `Priority` headers and `PRIORITY_UPDATE` frames),
+/// `PriorityOverride` distinguishes omitted parameters (`None`, leave the
+/// request's value unchanged) from explicitly specified defaults
+/// (`Some(DEFAULT_URGENCY)` or `Some(false)`, override the request's value).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Default)]
+pub struct PriorityOverride {
+  /// Explicit urgency override (`0..=7`), or `None` when omitted.
+  urgency: Option<u8>,
+  /// Explicit incremental override, or `None` when omitted.
+  incremental: Option<bool>,
+}
+
+impl PriorityOverride {
+  /// An empty override carrying neither `u` nor `i`.
+  pub const EMPTY: Self = Self {
+    urgency: None,
+    incremental: None,
+  };
+
+  /// Constructs a [`PriorityOverride`] from optional `urgency` (`0..=7`) and
+  /// `incremental` fields.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`PriorityError::InvalidUrgency`] when `urgency` is `Some(u)` with
+  /// `u > MAX_URGENCY`.
+  #[inline]
+  pub const fn new(urgency: Option<u8>, incremental: Option<bool>) -> Result<Self, PriorityError> {
+    if let Some(u) = urgency
+      && u > MAX_URGENCY
+    {
+      return Err(PriorityError::InvalidUrgency(u));
+    }
+    Ok(Self {
+      urgency,
+      incremental,
+    })
+  }
+
+  /// Returns the explicitly specified urgency (`0..=7`), or `None` if omitted.
+  #[inline]
+  pub const fn urgency(self) -> Option<u8> {
+    self.urgency
+  }
+
+  /// Returns the explicitly specified incremental flag, or `None` if omitted.
+  #[inline]
+  pub const fn incremental(self) -> Option<bool> {
+    self.incremental
+  }
+
+  /// Returns `true` when neither `u` nor `i` was specified.
+  #[inline]
+  pub const fn is_empty(self) -> bool {
+    self.urgency.is_none() && self.incremental.is_none()
+  }
+
+  /// Returns a copy with `urgency` replaced.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`PriorityError::InvalidUrgency`] when `urgency` is `Some(u)` with
+  /// `u > MAX_URGENCY`.
+  #[inline]
+  #[must_use = "returns the updated PriorityOverride without mutating self"]
+  pub const fn with_urgency(self, urgency: Option<u8>) -> Result<Self, PriorityError> {
+    if let Some(u) = urgency
+      && u > MAX_URGENCY
+    {
+      return Err(PriorityError::InvalidUrgency(u));
+    }
+    Ok(Self {
+      urgency,
+      incremental: self.incremental,
+    })
+  }
+
+  /// Returns a copy with `incremental` replaced.
+  #[inline]
+  #[must_use = "returns the updated PriorityOverride without mutating self"]
+  pub const fn with_incremental(self, incremental: Option<bool>) -> Self {
+    Self {
+      urgency: self.urgency,
+      incremental,
+    }
+  }
+
+  /// Resolves omitted parameters to RFC 9218 defaults ([`DEFAULT_URGENCY`] and
+  /// [`DEFAULT_INCREMENTAL`]).
+  #[inline]
+  pub const fn resolve(self) -> Priority {
+    Priority {
+      urgency: match self.urgency {
+        Some(u) => u,
+        None => DEFAULT_URGENCY,
+      },
+      incremental: match self.incremental {
+        Some(i) => i,
+        None => DEFAULT_INCREMENTAL,
+      },
+    }
+  }
+
+  /// Merges this response-side override onto a request's [`Priority`] per
+  /// RFC 9218 §8: explicitly specified members override `base`, while omitted
+  /// members keep `base`'s values.
+  #[inline]
+  pub const fn apply_to(self, base: Priority) -> Priority {
+    Priority {
+      urgency: match self.urgency {
+        Some(u) => u,
+        None => base.urgency,
+      },
+      incremental: match self.incremental {
+        Some(i) => i,
+        None => base.incremental,
+      },
+    }
+  }
+
+  /// Exact byte length that [`format_into`](Self::format_into) will write
+  /// (at most [`MAX_OVERRIDE_ENCODED_LEN`]).
+  #[inline]
+  pub const fn encoded_len(self) -> usize {
+    match (self.urgency, self.incremental) {
+      (None, None) => 0,
+      (None, Some(true)) => 1,
+      (None, Some(false)) => 4,
+      (Some(_), None) => 3,
+      (Some(_), Some(true)) => 6,
+      (Some(_), Some(false)) => 9,
+    }
+  }
+
+  /// Writes the presence-preserving canonical RFC 8941 dictionary encoding into
+  /// `out`, returning the number of bytes written (at most
+  /// [`MAX_OVERRIDE_ENCODED_LEN`]).
+  ///
+  /// Explicit defaults are preserved (`u=3`, `i=?0`), while omitted members are
+  /// not emitted.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`PriorityError::BufferTooSmall`] when `out.len() < self.encoded_len()`.
+  pub fn format_into(self, out: &mut [u8]) -> Result<usize, PriorityError> {
+    let len = self.encoded_len();
+    let dst = out.get_mut(..len).ok_or(PriorityError::BufferTooSmall)?;
+    match (self.urgency, self.incremental) {
+      (None, None) => {}
+      (None, Some(true)) => dst.copy_from_slice(b"i"),
+      (None, Some(false)) => dst.copy_from_slice(b"i=?0"),
+      (Some(u), None) => dst.copy_from_slice(&[b'u', b'=', b'0'.wrapping_add(u)]),
+      (Some(u), Some(true)) => {
+        dst.copy_from_slice(&[b'u', b'=', b'0'.wrapping_add(u), b',', b' ', b'i'])
+      }
+      (Some(u), Some(false)) => dst.copy_from_slice(&[
+        b'u',
+        b'=',
+        b'0'.wrapping_add(u),
+        b',',
+        b' ',
+        b'i',
+        b'=',
+        b'?',
+        b'0',
+      ]),
+    }
+    Ok(len)
+  }
+
+  /// Parses an RFC 9218 `Priority` field value as an RFC 8941 Structured Field
+  /// Dictionary while preserving member presence for response merging
+  /// (RFC 9218 §8).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`PriorityError::NonAscii`] if `input` contains a byte above
+  /// `0x7f`, or [`PriorityError::MalformedDictionary`] if `input` violates RFC
+  /// 8941 dictionary syntax.
+  pub fn parse(input: &[u8]) -> Result<Self, PriorityError> {
+    if !input.is_ascii() {
+      return Err(PriorityError::NonAscii);
+    }
+    let mut parser = Parser::new(input);
+    parser.parse_dictionary()
+  }
+
+  /// Parses an RFC 9218 response `Priority` field value leniently, returning
+  /// [`PriorityOverride::EMPTY`] if RFC 8941 dictionary parsing fails
+  /// (RFC 9218 §5 / §8).
+  #[inline]
+  pub fn parse_lenient(input: &[u8]) -> Self {
+    Self::parse(input).unwrap_or(Self::EMPTY)
+  }
+}
+
+impl fmt::Display for PriorityOverride {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut buf = [0u8; MAX_OVERRIDE_ENCODED_LEN];
+    let len = self.format_into(&mut buf).map_err(|_| fmt::Error)?;
+    let bytes = buf.get(..len).ok_or(fmt::Error)?;
+    let text = core::str::from_utf8(bytes).map_err(|_| fmt::Error)?;
+    f.write_str(text)
+  }
+}
+
+impl FromStr for PriorityOverride {
+  type Err = PriorityError;
+
+  #[inline]
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    Self::parse(s.as_bytes())
   }
 }
 
@@ -319,12 +547,13 @@ impl<'a> Parser<'a> {
     }
   }
 
-  /// Parses an RFC 8941 §4.2 dictionary and extracts RFC 9218 `u` and `i`.
-  fn parse_dictionary(&mut self) -> Result<Priority, PriorityError> {
+  /// Parses an RFC 8941 §4.2 dictionary and extracts RFC 9218 `u` and `i` while
+  /// preserving presence.
+  fn parse_dictionary(&mut self) -> Result<PriorityOverride, PriorityError> {
     // RFC 8941 §4.2 step 2: discard leading SP.
     self.skip_sp();
     if self.peek().is_none() {
-      return Ok(Priority::DEFAULT);
+      return Ok(PriorityOverride::EMPTY);
     }
 
     let mut urgency: Option<u8> = None;
@@ -349,7 +578,7 @@ impl<'a> Parser<'a> {
       };
 
       // RFC 8941 §4.2.2 step 4: duplicate keys overwrite the previous value.
-      // RFC 9218 §4: out-of-range or wrong-typed values revert to default.
+      // RFC 9218 §4: out-of-range or wrong-typed values are ignored.
       if key == b"u" {
         urgency = match value {
           BareItem::Int(v) if (i64::from(MIN_URGENCY)..=i64::from(MAX_URGENCY)).contains(&v) => {
@@ -379,9 +608,9 @@ impl<'a> Parser<'a> {
       }
     }
 
-    Ok(Priority {
-      urgency: urgency.unwrap_or(DEFAULT_URGENCY),
-      incremental: incremental.unwrap_or(DEFAULT_INCREMENTAL),
+    Ok(PriorityOverride {
+      urgency,
+      incremental,
     })
   }
 

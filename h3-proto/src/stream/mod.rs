@@ -690,7 +690,9 @@ where
                     return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
                   }
                   // GREASE / unknown extension frames are ignored (RFC 9114 §9).
-                  (_, FrameKind::Unknown) => {
+                  // RFC 9412 §2.1 / RFC 8336 §2.2: ORIGIN frames on any stream
+                  // other than the server's control stream MUST be ignored.
+                  (_, FrameKind::Unknown | FrameKind::Origin) => {
                     *cur = Cur::Skip {
                       remaining: hdr.length(),
                     };
@@ -704,15 +706,15 @@ where
                   }
                   // Every remaining type is forbidden on the request stream
                   // (RFC 9114 §7.2 frame placement): SETTINGS / CANCEL_PUSH / GOAWAY
-                  // / MAX_PUSH_ID (control-stream frames); and the HTTP/2-reserved
-                  // types (§7.2.8). All are H3_FRAME_UNEXPECTED.
+                  // / MAX_PUSH_ID (control-stream frames); PRIORITY_UPDATE
+                  // (RFC 9218 §7.2); and the HTTP/2-reserved types (§7.2.8). All
+                  // are H3_FRAME_UNEXPECTED.
                   (
                     _,
                     FrameKind::Settings
                     | FrameKind::CancelPush
                     | FrameKind::GoAway
                     | FrameKind::MaxPushId
-                    | FrameKind::Origin
                     | FrameKind::PriorityUpdateRequest
                     | FrameKind::PriorityUpdatePush
                     | FrameKind::Reserved,

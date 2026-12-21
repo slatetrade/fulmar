@@ -44,89 +44,486 @@ pub enum OriginError {
   Frame(#[from] FrameError),
 }
 
-/// Validates that `origin` is a strict ASCII serialization of an origin
-/// (`scheme://host[:port]`, RFC 6454 §6.2 / RFC 9412 §2.1):
+/// Validates that `origin` is a strict canonical ASCII serialization of an
+/// origin (`scheme://host[:port]`, RFC 6454 §6.2 / RFC 9412 §2.1):
 ///
 /// - non-empty visible ASCII bytes (`0x21..=0x7e`, no whitespace or controls);
 /// - RFC 3986 scheme (`ALPHA *(ALPHA / DIGIT / '+' / '-' / '.')`) followed by
 ///   `://`;
-/// - non-empty authority with no userinfo (`@`), path (`/`), query (`?`), or
-///   fragment (`#`), passing [`http_semantics::grammar::is_valid_authority`];
-/// - if a port separator `:` appears after the host, the port must be a valid
-///   decimal `u16` (non-empty and at most `65535`).
+/// - non-empty RFC 3986 `reg-name`, IPv4, or bracketed IPv6 / IPvFuture host
+///   with no userinfo (`@`), path (`/`), query (`?`), or fragment (`#`);
+/// - optional `:port` with a canonical base-10 `u16` (non-empty, no leading
+///   zeros on multi-digit ports) that is not the scheme's default port (`80`
+///   for `http`/`ws`, `443` for `https`/`wss`, RFC 6454 §6.2).
+#[inline]
 pub fn is_valid_ascii_origin(origin: &[u8]) -> bool {
-  if origin.is_empty() || !origin.iter().all(|&b| (0x21..=0x7e).contains(&b)) {
-    return false;
-  }
-  let Ok(text) = core::str::from_utf8(origin) else {
-    return false;
-  };
-  let Some((scheme, authority)) = text.split_once("://") else {
-    return false;
-  };
-  if !is_valid_scheme(scheme.as_bytes()) {
-    return false;
-  }
-  if authority.is_empty()
-    || authority
-      .bytes()
-      .any(|b| matches!(b, b'@' | b'/' | b'?' | b'#'))
-  {
-    return false;
-  }
-  if !http_semantics::grammar::is_valid_authority(authority) {
-    return false;
-  }
-  has_valid_optional_port(authority)
+  let mut validator = OriginValidator::new();
+  validator.feed(origin);
+  validator.finish()
 }
 
-/// Validates an RFC 3986 §3.1 scheme (`ALPHA *(ALPHA / DIGIT / '+' / '-' / '.')`).
-fn is_valid_scheme(bytes: &[u8]) -> bool {
-  let Some((&first, rest)) = bytes.split_first() else {
-    return false;
-  };
-  first.is_ascii_alphabetic()
-    && rest
-      .iter()
-      .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+/// Matched scheme prefix for RFC 6454 §6.2 default-port rejection.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum SchemeTag {
+  Start,
+  H,
+  Ht,
+  Htt,
+  Http,
+  Https,
+  W,
+  Ws,
+  Wss,
+  Other,
 }
 
-/// Validates that any trailing `:port` on `authority` (after an IPv6 bracketed
-/// host or reg-name/IPv4 host) is non-empty and fits in `u16`.
-fn has_valid_optional_port(authority: &str) -> bool {
-  let bytes = authority.as_bytes();
-  let port_bytes = if bytes.first() == Some(&b'[') {
-    let Some(close) = bytes.iter().position(|&b| b == b']') else {
-      return false;
-    };
-    let after = bytes.get(close.saturating_add(1)..).unwrap_or(&[]);
-    if after.is_empty() {
-      return true;
-    }
-    let Some((&b':', port)) = after.split_first() else {
-      return false;
-    };
-    port
-  } else if let Some(colon) = bytes.iter().position(|&b| b == b':') {
-    bytes.get(colon.saturating_add(1)..).unwrap_or(&[])
-  } else {
-    return true;
-  };
-  if port_bytes.is_empty() {
-    return false;
-  }
-  let mut port: u32 = 0;
-  for &b in port_bytes {
-    if !b.is_ascii_digit() {
-      return false;
-    }
-    let digit = u32::from(b.wrapping_sub(b'0'));
-    port = port.saturating_mul(10).saturating_add(digit);
-    if port > u32::from(u16::MAX) {
-      return false;
+impl SchemeTag {
+  #[inline]
+  const fn advance(self, b: u8) -> Self {
+    let lower = b.to_ascii_lowercase();
+    match (self, lower) {
+      (Self::Start, b'h') => Self::H,
+      (Self::Start, b'w') => Self::W,
+      (Self::H, b't') => Self::Ht,
+      (Self::Ht, b't') => Self::Htt,
+      (Self::Htt, b'p') => Self::Http,
+      (Self::Http, b's') => Self::Https,
+      (Self::W, b's') => Self::Ws,
+      (Self::Ws, b's') => Self::Wss,
+      _ => Self::Other,
     }
   }
-  true
+
+  #[inline]
+  const fn default_port(self) -> Option<u16> {
+    match self {
+      Self::Http | Self::Ws => Some(80),
+      Self::Https | Self::Wss => Some(443),
+      _ => None,
+    }
+  }
+}
+
+/// Sub-state of the streaming [`OriginValidator`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum OriginValState {
+  SchemeFirst,
+  SchemeRest,
+  Slash1,
+  Slash2,
+  HostStart,
+  RegName,
+  RegNamePct1,
+  RegNamePct2,
+  IpLitStart,
+  IpFutVerFirst,
+  IpFutVerRest,
+  IpFutTailFirst,
+  IpFutTailRest,
+  Ipv6LeadColon,
+  Ipv6AfterDoubleColon,
+  Ipv6AfterSingleColon,
+  Ipv6Group,
+  Ipv6V4Octet,
+  AfterBracket,
+  PortStart,
+  PortRest,
+  Invalid,
+}
+
+const FLAG_COMPRESSED: u8 = 0x01;
+const FLAG_ALL_DEC: u8 = 0x02;
+const FLAG_LEADING_ZERO: u8 = 0x04;
+const V4_OCTET_SHIFT: u32 = 3;
+const V4_OCTET_MASK: u8 = 0b0001_1000;
+
+/// Incremental, zero-allocation byte-by-byte validator for canonical RFC 6454
+/// §6.2 ASCII origins. Used both by [`is_valid_ascii_origin`] and by the
+/// connection control-stream parser so invalid entries are ignored even when
+/// retained origin storage is saturated.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OriginValidator {
+  state: OriginValState,
+  scheme_tag: SchemeTag,
+  flags: u8,
+  /// IPv6 group count (0..=8).
+  count_a: u8,
+  /// Current IPv6 hex-digit count (0..=4) or IPv4 octet digit count (0..=3).
+  count_b: u8,
+  /// Accumulated decimal value (current IPv4 octet or port number).
+  val: u16,
+}
+
+const _: () = assert!(
+  core::mem::size_of::<OriginValidator>() <= 8,
+  "OriginValidator must remain compact (<= 8 bytes)"
+);
+
+impl OriginValidator {
+  /// Constructs a fresh validator positioned at the first byte of an origin.
+  #[inline]
+  pub(crate) const fn new() -> Self {
+    Self {
+      state: OriginValState::SchemeFirst,
+      scheme_tag: SchemeTag::Start,
+      flags: 0,
+      count_a: 0,
+      count_b: 0,
+      val: 0,
+    }
+  }
+
+  /// Feeds a slice of bytes into the validator.
+  #[inline]
+  pub(crate) fn feed(&mut self, bytes: &[u8]) {
+    for &b in bytes {
+      self.push(b);
+      if self.state == OriginValState::Invalid {
+        return;
+      }
+    }
+  }
+
+  /// Starts a new IPv6 hex group with `b` (caller verified `b.is_ascii_hexdigit()`).
+  #[inline]
+  fn start_ipv6_group(&mut self, b: u8) {
+    self.count_b = 1;
+    self.flags &= !(FLAG_ALL_DEC | FLAG_LEADING_ZERO);
+    if b.is_ascii_digit() {
+      self.flags |= FLAG_ALL_DEC;
+      if b == b'0' {
+        self.flags |= FLAG_LEADING_ZERO;
+      }
+      self.val = u16::from(b.wrapping_sub(b'0'));
+    } else {
+      self.val = 0;
+    }
+    self.state = OriginValState::Ipv6Group;
+  }
+
+  /// Feeds one byte into the incremental validator.
+  #[inline]
+  pub(crate) fn push(&mut self, b: u8) {
+    if self.state == OriginValState::Invalid {
+      return;
+    }
+    if !(0x21..=0x7e).contains(&b) {
+      self.state = OriginValState::Invalid;
+      return;
+    }
+    match self.state {
+      OriginValState::SchemeFirst => {
+        if b.is_ascii_alphabetic() {
+          self.scheme_tag = self.scheme_tag.advance(b);
+          self.state = OriginValState::SchemeRest;
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::SchemeRest => {
+        if b == b':' {
+          self.state = OriginValState::Slash1;
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+          self.scheme_tag = self.scheme_tag.advance(b);
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::Slash1 => {
+        self.state = if b == b'/' {
+          OriginValState::Slash2
+        } else {
+          OriginValState::Invalid
+        };
+      }
+      OriginValState::Slash2 => {
+        self.state = if b == b'/' {
+          OriginValState::HostStart
+        } else {
+          OriginValState::Invalid
+        };
+      }
+      OriginValState::HostStart => {
+        if b == b'[' {
+          self.flags = 0;
+          self.count_a = 0;
+          self.count_b = 0;
+          self.val = 0;
+          self.state = OriginValState::IpLitStart;
+        } else if b == b'%' {
+          self.state = OriginValState::RegNamePct1;
+        } else if is_reg_name_byte(b) {
+          self.state = OriginValState::RegName;
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::RegName => {
+        if b == b':' {
+          self.state = OriginValState::PortStart;
+        } else if b == b'%' {
+          self.state = OriginValState::RegNamePct1;
+        } else if !is_reg_name_byte(b) {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::RegNamePct1 => {
+        self.state = if b.is_ascii_hexdigit() {
+          OriginValState::RegNamePct2
+        } else {
+          OriginValState::Invalid
+        };
+      }
+      OriginValState::RegNamePct2 => {
+        self.state = if b.is_ascii_hexdigit() {
+          OriginValState::RegName
+        } else {
+          OriginValState::Invalid
+        };
+      }
+      OriginValState::IpLitStart => {
+        if matches!(b, b'v' | b'V') {
+          self.state = OriginValState::IpFutVerFirst;
+        } else if b == b':' {
+          self.state = OriginValState::Ipv6LeadColon;
+        } else if b.is_ascii_hexdigit() {
+          self.start_ipv6_group(b);
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::IpFutVerFirst => {
+        self.state = if b.is_ascii_hexdigit() {
+          OriginValState::IpFutVerRest
+        } else {
+          OriginValState::Invalid
+        };
+      }
+      OriginValState::IpFutVerRest => {
+        if b == b'.' {
+          self.state = OriginValState::IpFutTailFirst;
+        } else if !b.is_ascii_hexdigit() {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::IpFutTailFirst => {
+        self.state = if is_ipfut_tail_byte(b) {
+          OriginValState::IpFutTailRest
+        } else {
+          OriginValState::Invalid
+        };
+      }
+      OriginValState::IpFutTailRest => {
+        if b == b']' {
+          self.state = OriginValState::AfterBracket;
+        } else if !is_ipfut_tail_byte(b) {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::Ipv6LeadColon => {
+        if b == b':' {
+          self.flags |= FLAG_COMPRESSED;
+          self.state = OriginValState::Ipv6AfterDoubleColon;
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::Ipv6AfterDoubleColon => {
+        if b == b']' {
+          self.state = OriginValState::AfterBracket;
+        } else if b.is_ascii_hexdigit() {
+          self.start_ipv6_group(b);
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::Ipv6AfterSingleColon => {
+        if b == b':' {
+          if (self.flags & FLAG_COMPRESSED) != 0 {
+            self.state = OriginValState::Invalid;
+          } else {
+            self.flags |= FLAG_COMPRESSED;
+            self.state = OriginValState::Ipv6AfterDoubleColon;
+          }
+        } else if b.is_ascii_hexdigit() {
+          self.start_ipv6_group(b);
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::Ipv6Group => {
+        if b.is_ascii_hexdigit() {
+          if self.count_b >= 4 {
+            self.state = OriginValState::Invalid;
+          } else {
+            self.count_b = self.count_b.saturating_add(1);
+            if (self.flags & FLAG_ALL_DEC) != 0 && b.is_ascii_digit() {
+              self.val = self
+                .val
+                .saturating_mul(10)
+                .saturating_add(u16::from(b.wrapping_sub(b'0')));
+            } else {
+              self.flags &= !FLAG_ALL_DEC;
+            }
+          }
+        } else if b == b':' {
+          self.count_a = self.count_a.saturating_add(1);
+          if self.count_a >= 8 {
+            self.state = OriginValState::Invalid;
+          } else {
+            self.state = OriginValState::Ipv6AfterSingleColon;
+          }
+        } else if b == b']' {
+          self.count_a = self.count_a.saturating_add(1);
+          let compressed = (self.flags & FLAG_COMPRESSED) != 0;
+          if (compressed && self.count_a <= 7) || (!compressed && self.count_a == 8) {
+            self.state = OriginValState::AfterBracket;
+          } else {
+            self.state = OriginValState::Invalid;
+          }
+        } else if b == b'.' {
+          let all_dec = (self.flags & FLAG_ALL_DEC) != 0;
+          let leading_zero = (self.flags & FLAG_LEADING_ZERO) != 0;
+          if all_dec
+            && (1..=3).contains(&self.count_b)
+            && self.val <= 255
+            && !(leading_zero && self.count_b > 1)
+          {
+            // Enter IPv4 tail at octet index 1 (second octet; first already validated).
+            self.flags = (self.flags & FLAG_COMPRESSED) | 1u8.wrapping_shl(V4_OCTET_SHIFT);
+            self.count_b = 0;
+            self.val = 0;
+            self.state = OriginValState::Ipv6V4Octet;
+          } else {
+            self.state = OriginValState::Invalid;
+          }
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::Ipv6V4Octet => {
+        if b.is_ascii_digit() {
+          let digit = u16::from(b.wrapping_sub(b'0'));
+          if self.count_b == 0 {
+            if b == b'0' {
+              self.flags |= FLAG_LEADING_ZERO;
+            } else {
+              self.flags &= !FLAG_LEADING_ZERO;
+            }
+            self.val = digit;
+            self.count_b = 1;
+          } else if (self.flags & FLAG_LEADING_ZERO) != 0 || self.count_b >= 3 {
+            self.state = OriginValState::Invalid;
+          } else {
+            let next = self.val.saturating_mul(10).saturating_add(digit);
+            if next > 255 {
+              self.state = OriginValState::Invalid;
+            } else {
+              self.val = next;
+              self.count_b = self.count_b.saturating_add(1);
+            }
+          }
+        } else if b == b'.' {
+          let octet = (self.flags & V4_OCTET_MASK).wrapping_shr(V4_OCTET_SHIFT);
+          if self.count_b == 0 || octet >= 3 {
+            self.state = OriginValState::Invalid;
+          } else {
+            let next_octet = octet.saturating_add(1);
+            self.flags = (self.flags & FLAG_COMPRESSED) | next_octet.wrapping_shl(V4_OCTET_SHIFT);
+            self.count_b = 0;
+            self.val = 0;
+          }
+        } else if b == b']' {
+          let octet = (self.flags & V4_OCTET_MASK).wrapping_shr(V4_OCTET_SHIFT);
+          if self.count_b == 0 || octet != 3 {
+            self.state = OriginValState::Invalid;
+          } else {
+            let groups = self.count_a.saturating_add(2);
+            let compressed = (self.flags & FLAG_COMPRESSED) != 0;
+            if (compressed && groups <= 7) || (!compressed && groups == 8) {
+              self.state = OriginValState::AfterBracket;
+            } else {
+              self.state = OriginValState::Invalid;
+            }
+          }
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::AfterBracket => {
+        self.state = if b == b':' {
+          OriginValState::PortStart
+        } else {
+          OriginValState::Invalid
+        };
+      }
+      OriginValState::PortStart => {
+        if b.is_ascii_digit() {
+          self.flags = if b == b'0' { FLAG_LEADING_ZERO } else { 0 };
+          self.val = u16::from(b.wrapping_sub(b'0'));
+          self.state = OriginValState::PortRest;
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::PortRest => {
+        if b.is_ascii_digit() && (self.flags & FLAG_LEADING_ZERO) == 0 {
+          let digit = u16::from(b.wrapping_sub(b'0'));
+          match self.val.checked_mul(10).and_then(|v| v.checked_add(digit)) {
+            Some(next) => self.val = next,
+            None => self.state = OriginValState::Invalid,
+          }
+        } else {
+          self.state = OriginValState::Invalid;
+        }
+      }
+      OriginValState::Invalid => {}
+    }
+  }
+
+  /// Finalizes validation at end-of-entry, enforcing canonical non-default
+  /// ports per RFC 6454 §6.2.
+  #[inline]
+  pub(crate) const fn finish(self) -> bool {
+    match self.state {
+      OriginValState::RegName | OriginValState::AfterBracket => true,
+      OriginValState::PortRest => match (self.scheme_tag.default_port(), self.val) {
+        (Some(default_port), port) => port != default_port,
+        (None, _) => true,
+      },
+      _ => false,
+    }
+  }
+}
+
+/// RFC 3986 §3.2.2 `unreserved / sub-delims` byte permitted in `reg-name`.
+#[inline]
+const fn is_reg_name_byte(b: u8) -> bool {
+  b.is_ascii_alphanumeric()
+    || matches!(
+      b,
+      b'-'
+        | b'.'
+        | b'_'
+        | b'~'
+        | b'!'
+        | b'$'
+        | b'&'
+        | b'\''
+        | b'('
+        | b')'
+        | b'*'
+        | b'+'
+        | b','
+        | b';'
+        | b'='
+    )
+}
+
+/// RFC 3986 §3.2.2 `unreserved / sub-delims / ":"` byte permitted in `IPvFuture` tail.
+#[inline]
+const fn is_ipfut_tail_byte(b: u8) -> bool {
+  is_reg_name_byte(b) || b == b':'
 }
 
 /// Decodes one raw `[Origin-Len (u16 BE)][bytes]` entry from the front of

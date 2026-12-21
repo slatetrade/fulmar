@@ -133,6 +133,21 @@ impl<B> BoundedQueue<'_, Event, B>
 where
   B: AsMut<[Option<Event>]>,
 {
+  /// Whether the queue is empty or its front item is an advisory
+  /// [`Event::PriorityUpdate`], so out-of-band shutdown notifications
+  /// (`Event::GoAway`) cannot be starved by continuous priority updates while
+  /// preserving FIFO delivery for lifecycle events (`Established`,
+  /// `PeerClosed`, `Reset`).
+  pub(crate) fn front_is_empty_or_advisory(&mut self) -> bool {
+    if self.len == 0 {
+      return true;
+    }
+    matches!(
+      self.slots.as_mut().get(self.head).copied().flatten(),
+      Some(Event::PriorityUpdate(_))
+    )
+  }
+
   /// Pushes a non-advisory lifecycle event (`Established`, `PeerClosed`,
   /// `Reset`), evicting the oldest queued advisory [`Event::PriorityUpdate`] if
   /// the queue is full so advisory updates can never suppress lifecycle signals

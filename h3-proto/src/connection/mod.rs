@@ -57,7 +57,7 @@ use crate::{
   },
   frame::{self, FrameType},
   headers::Headers,
-  origin::{self, PeerOrigins},
+  origin::{self, OriginValidator, PeerOrigins},
   qpack,
   settings::Settings,
   stream::{AdvanceError, Advanced, HeadersKind, ReqBufAlloc, Stream},
@@ -1575,13 +1575,16 @@ enum CtrlCur {
   },
   /// Streaming an RFC 9412 `ORIGIN` frame entry-by-entry on the client's peer
   /// control stream, deduplicating against `payload[..pending_len]` and
-  /// ignoring individual invalid `ASCII-Origin` entries per RFC 8336 §2.2.
+  /// validating incrementally with [`OriginValidator`] so invalid individual
+  /// `ASCII-Origin` entries are ignored per RFC 8336 §2.2 even when retained
+  /// storage is full.
   Origin {
     frame_remaining: u16,
     pending_len: u16,
     entry_len: u16,
     entry_pos: u16,
     dup_mask: u64,
+    validator: OriginValidator,
     pending_count: u8,
     frame_entries: u8,
     phase: OriginPhase,
@@ -1894,6 +1897,7 @@ impl<B> ControlState<'_, B> {
           mut entry_len,
           mut entry_pos,
           mut dup_mask,
+          mut validator,
           mut pending_count,
           mut frame_entries,
           mut phase,
@@ -1921,6 +1925,7 @@ impl<B> ControlState<'_, B> {
                     entry_len,
                     entry_pos,
                     dup_mask,
+                    validator,
                     pending_count,
                     frame_entries,
                     phase,
@@ -1942,6 +1947,7 @@ impl<B> ControlState<'_, B> {
                     entry_len,
                     entry_pos,
                     dup_mask,
+                    validator,
                     pending_count,
                     frame_entries,
                     phase,
@@ -1971,6 +1977,7 @@ impl<B> ControlState<'_, B> {
                 let cap = payload.len().min(origin::MAX_ORIGIN_PAYLOAD_LEN);
                 let retained = payload.get(..p_len).unwrap_or(&[]);
                 dup_mask = init_origin_dup_mask(retained, e_len);
+                validator = OriginValidator::new();
                 let end = p_len.checked_add(2).and_then(|n| n.checked_add(e_len));
                 staged = end.is_some_and(|e| e <= cap);
                 if staged && let Some(hdr_dst) = payload.get_mut(p_len..p_len.saturating_add(2)) {
@@ -1989,6 +1996,7 @@ impl<B> ControlState<'_, B> {
                     entry_len,
                     entry_pos,
                     dup_mask,
+                    validator,
                     pending_count,
                     frame_entries,
                     phase,
@@ -2011,6 +2019,7 @@ impl<B> ControlState<'_, B> {
                   if staged && let Some(dst) = scratch.get_mut(2usize.saturating_add(cur_pos)) {
                     *dst = b;
                   }
+                  validator.push(b);
                   dup_mask = narrow_origin_dup_mask(retained, dup_mask, cur_pos, b);
                 }
                 pos = pos.saturating_add(take);
@@ -2018,24 +2027,15 @@ impl<B> ControlState<'_, B> {
                 entry_pos = entry_pos.saturating_add(take_u16);
                 frame_remaining = frame_remaining.saturating_sub(take_u16);
                 if entry_pos == entry_len {
-                  if dup_mask == 0 {
-                    if staged {
-                      let e_len = usize::from(entry_len);
-                      let entry_slice = scratch.get(2..2usize.saturating_add(e_len)).unwrap_or(&[]);
-                      if origin::is_valid_ascii_origin(entry_slice) {
-                        if usize::from(pending_count) >= origin::MAX_ORIGINS_PER_FRAME {
-                          return Err(H3Error::ExcessiveLoad);
-                        }
-                        let entry_total =
-                          2u16.checked_add(entry_len).ok_or(H3Error::ExcessiveLoad)?;
-                        pending_len = pending_len
-                          .checked_add(entry_total)
-                          .ok_or(H3Error::ExcessiveLoad)?;
-                        pending_count = pending_count.saturating_add(1);
-                      }
-                    } else {
+                  if dup_mask == 0 && validator.finish() {
+                    if !staged || usize::from(pending_count) >= origin::MAX_ORIGINS_PER_FRAME {
                       return Err(H3Error::ExcessiveLoad);
                     }
+                    let entry_total = 2u16.checked_add(entry_len).ok_or(H3Error::ExcessiveLoad)?;
+                    pending_len = pending_len
+                      .checked_add(entry_total)
+                      .ok_or(H3Error::ExcessiveLoad)?;
+                    pending_count = pending_count.saturating_add(1);
                   }
                   phase = OriginPhase::LenHi;
                 }
@@ -2221,13 +2221,18 @@ impl<B> ControlState<'_, B> {
         };
         Ok(())
       }
-      // ORIGIN (RFC 9412 §2.1 / RFC 8336 §2.2–§2.3): server→client control-stream
-      // frame only. Multiple ORIGIN frames accumulate distinct valid origins into
-      // the connection's Origin Set (union semantics); invalid individual
-      // ASCII-Origin entries are ignored, while truncated framing is fatal.
+      // ORIGIN (RFC 9412 §2.1 / RFC 8336 §2.2–§2.3): meaningful only on the
+      // server's control stream; a server receiving ORIGIN from a client after
+      // SETTINGS MUST ignore it. Multiple ORIGIN frames accumulate distinct
+      // canonical valid origins into the connection's Origin Set; invalid
+      // individual ASCII-Origin entries are ignored, while truncated framing is
+      // fatal.
       frame::FrameKind::Origin => {
         if !is_client {
-          return Err(H3Error::FrameUnexpected);
+          self.cur = CtrlCur::Skip {
+            remaining: hdr.length(),
+          };
+          return Ok(());
         }
         let remaining = hdr.length();
         let rem_usize = usize::try_from(remaining).map_err(|_| H3Error::ExcessiveLoad)?;
@@ -2247,6 +2252,7 @@ impl<B> ControlState<'_, B> {
           entry_len: 0,
           entry_pos: 0,
           dup_mask: 0,
+          validator: OriginValidator::new(),
           pending_count,
           frame_entries: 0,
           phase: OriginPhase::LenHi,
@@ -3122,9 +3128,9 @@ where
   /// Returns `Some(empty)` after receiving a valid zero-length `ORIGIN` frame
   /// with no prior origins; an empty `ORIGIN` frame arriving after earlier
   /// origins preserves the accumulated set. Only meaningful on a [`Client`]
-  /// connection; a server rejects inbound `ORIGIN` frames with
-  /// [`H3Error::FrameUnexpected`]. Authority verification and connection
-  /// coalescing policy stay with the driver.
+  /// connection; a server ignores inbound `ORIGIN` frames received after
+  /// `SETTINGS` per RFC 9412 §2.1 / RFC 8336 §2.2. Authority verification and
+  /// connection coalescing policy stay with the driver.
   pub fn peer_origins(&self) -> Option<PeerOrigins<'_>>
   where
     CtrlBuf: AsRef<[u8]>,
@@ -5857,6 +5863,10 @@ where
       self.goaway_event_due = false;
       self.origin_event_due = None;
       return None;
+    }
+    if self.goaway_event_due && self.events.front_is_empty_or_advisory() {
+      self.goaway_event_due = false;
+      return self.ctrl.goaway.get().map(Event::GoAway);
     }
     if let Some(event) = self.events.pop() {
       return Some(event);

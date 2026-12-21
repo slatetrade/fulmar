@@ -251,7 +251,7 @@ use http_semantics::{
     Acceptability, Direction, VaryMember, accept_charset, accept_encoding, accept_language,
     encoding_acceptability, vary,
   },
-  priority::{MAX_ENCODED_LEN, Priority},
+  priority::{MAX_ENCODED_LEN, MAX_OVERRIDE_ENCODED_LEN, Priority, PriorityOverride},
   range::{AcceptRanges, ContentRange, RangesSpecifier, Resolved, multipart::ByteRangesReader},
   retry_after::{RetryAfter, RetryAfterError, parse_retry_after_from},
   te::{SenderTe, TeError},
@@ -3299,25 +3299,38 @@ fn target_validators_are_panic_free() {
 // ── RFC 9218 priority parser and formatter ───────────────────────────────────
 
 no_panic_shim! {
-  /// Shim over `priority::Priority::parse` and `priority::Priority::parse_lenient`
+  /// Shim over `priority::Priority::parse`, `priority::Priority::parse_lenient`,
+  /// `priority::PriorityOverride::parse`, and `priority::PriorityOverride::parse_lenient`
   /// — the RFC 8941 Structured Field Dictionary reader for RFC 9218 priority.
   fn shim_priority_parse(input: &[u8]) -> u8 {
     let lenient = Priority::parse_lenient(input);
+    let ov = PriorityOverride::parse_lenient(input);
+    let merged = lenient.apply_override(ov);
     match Priority::parse(input) {
       Ok(p) => p.urgency().wrapping_shl(1) | u8::from(p.incremental()),
-      Err(_) => lenient.urgency(),
+      Err(_) => merged.urgency(),
     }
   }
 }
 
 no_panic_shim! {
-  /// Shim over `priority::Priority::new` and `priority::Priority::format_into`
+  /// Shim over `priority::Priority::new`, `priority::Priority::format_into`,
+  /// `priority::PriorityOverride::new`, and `priority::PriorityOverride::format_into`
   /// — canonical zero-allocation RFC 9218 priority encoding.
-  fn shim_priority_format(urgency: u8, incremental: bool, out: &mut [u8]) -> usize {
-    match Priority::new(urgency, incremental) {
+  fn shim_priority_format(
+    urgency: Option<u8>,
+    incremental: Option<bool>,
+    out: &mut [u8],
+  ) -> usize {
+    let ov_len = match PriorityOverride::new(urgency, incremental) {
+      Ok(ov) => ov.format_into(out).unwrap_or(0),
+      Err(_) => 0,
+    };
+    let req_len = match Priority::new(urgency.unwrap_or(3), incremental.unwrap_or(false)) {
       Ok(p) => p.format_into(out).unwrap_or(0),
       Err(_) => 0,
-    }
+    };
+    ov_len.wrapping_add(req_len)
   }
 }
 
@@ -3326,6 +3339,7 @@ fn priority_is_panic_free() {
   for input in [
     b"".as_slice(),
     b"u=0, i",
+    b"u=3, i=?0",
     b"u=7, i=?0",
     b"u=1;p=\"a\\\\b\", x=(1 :YWJj: tok -12.345), i",
     b"u=9, u=2, i=1, i=?1",
@@ -3336,22 +3350,42 @@ fn priority_is_panic_free() {
     assert!(shim_priority_parse(black_box(input)) <= 15);
   }
 
-  let mut buf = [0u8; MAX_ENCODED_LEN];
+  let mut buf = [0u8; MAX_OVERRIDE_ENCODED_LEN];
   assert_eq!(
-    shim_priority_format(black_box(0), black_box(true), black_box(&mut buf[..])),
-    6
+    shim_priority_format(
+      black_box(Some(0)),
+      black_box(Some(true)),
+      black_box(&mut buf[..])
+    ),
+    12
   );
   assert_eq!(
-    shim_priority_format(black_box(3), black_box(false), black_box(&mut buf[..])),
+    shim_priority_format(
+      black_box(Some(3)),
+      black_box(Some(false)),
+      black_box(&mut buf[..])
+    ),
+    9
+  );
+  assert_eq!(
+    shim_priority_format(black_box(None), black_box(None), black_box(&mut buf[..])),
     0
   );
   assert_eq!(
-    shim_priority_format(black_box(8), black_box(true), black_box(&mut buf[..])),
+    shim_priority_format(
+      black_box(Some(8)),
+      black_box(Some(true)),
+      black_box(&mut buf[..])
+    ),
     0
   );
-  let mut tiny = [0u8; 2];
+  let mut tiny = [0u8; MAX_ENCODED_LEN - 4];
   assert_eq!(
-    shim_priority_format(black_box(1), black_box(true), black_box(&mut tiny[..])),
+    shim_priority_format(
+      black_box(Some(1)),
+      black_box(Some(true)),
+      black_box(&mut tiny[..])
+    ),
     0
   );
 }

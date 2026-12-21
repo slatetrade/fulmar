@@ -14590,7 +14590,8 @@ fn multiple_origin_frames_coalesced_in_one_read_and_interleaved_with_grease() {
 
 #[test]
 fn origin_role_and_malformed_rejections() {
-  // Server receiving ORIGIN from client -> H3_FRAME_UNEXPECTED (RFC 9412 §2.1).
+  // Server receiving ORIGIN from client after SETTINGS MUST ignore it
+  // (RFC 9412 §2.1 / RFC 8336 §2.2), keeping the connection live.
   let mut server = Connection::<Server, General>::new();
   server.start().unwrap();
   let mut scratch = [0u8; 256];
@@ -14598,16 +14599,17 @@ fn origin_role_and_malformed_rejections() {
   let mut buf = [0u8; 64];
   let n = origin::encode_origin_frame(["https://client.example"], &mut buf).unwrap();
   wire.extend_from_slice(&buf[..n]);
-  let err = server
-    .handle_stream(StreamId::new(2), &wire, &mut scratch)
-    .err();
-  assert_eq!(err, Some(H3Error::FrameUnexpected));
-  assert_eq!(
-    server.poll_event(),
-    Some(Event::ConnError(H3Error::FrameUnexpected))
-  );
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!server.is_failed());
+  assert!(server.peer_origins().is_none());
+  assert_eq!(server.poll_event(), None);
 
-  // Client receiving ORIGIN before SETTINGS -> H3_MISSING_SETTINGS.
+  // Client receiving ORIGIN before SETTINGS -> H3_MISSING_SETTINGS (RFC 9114 §6.2.1).
   let mut client = Connection::<Client, General>::new();
   client.start().unwrap();
   let err = client
@@ -14624,13 +14626,16 @@ fn origin_role_and_malformed_rejections() {
     .err();
   assert_eq!(err, Some(H3Error::FrameError));
 
-  // Client receiving validly-delimited invalid ASCII-Origin (with path) between
-  // valid origins ignores the invalid entry and stays live (RFC 9412 §2 / RFC 8336 §2.2).
+  // Client receiving invalid or non-canonical default-port ASCII-Origin entries
+  // between valid origins ignores the invalid entries and stays live
+  // (RFC 9412 §2 / RFC 8336 §2.2 / RFC 6454 §6.2).
   let mut client_skip = Connection::<Client, General>::new();
   client_skip.start().unwrap();
   let mut payload = Vec::new();
   for raw in [
     b"https://a.example".as_slice(),
+    b"https://a.example:443",
+    b"http://a.example:80",
     b"https://bad.example/path",
     b"",
     b"https://b.example:8443",
@@ -14657,24 +14662,65 @@ fn origin_role_and_malformed_rejections() {
   let kept: Vec<&str> = client_skip.peer_origins().unwrap().collect();
   assert_eq!(kept, ["https://a.example", "https://b.example:8443"]);
 
-  // Client receiving ORIGIN on a request stream -> H3_FRAME_UNEXPECTED.
-  let mut client3 = Connection::<Client, General>::new();
-  client3.start().unwrap();
-  client3.provide_stream(StreamRole::Request, StreamId::new(0));
+  // Misplaced ORIGIN frame on an ordinary HTTP/3 GET response stream between
+  // HEADERS and DATA MUST be ignored without failing the connection
+  // (RFC 9412 §2.1 / RFC 8336 §2.2).
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+  let req_id = StreamId::new(0);
+  h.client
+    .open_request(
+      req_id,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        (":authority", "example.com"),
+      ][..],
+    )
+    .unwrap();
+  h.pump();
+  // Synthesize a response: 200 HEADERS + empty ORIGIN(0x0c, 0x00) + DATA("ok").
+  let mut resp_wire = Vec::new();
+  let mut qbuf = [0u8; 64];
+  let qlen = qpack::encode_field_section(&[(":status", "200")][..], &mut qbuf).unwrap();
+  let mut fh = [0u8; 8];
+  let fhlen = frame::encode_header(FrameType::Headers, qlen as u64, &mut fh).unwrap();
+  resp_wire.extend_from_slice(&fh[..fhlen]);
+  resp_wire.extend_from_slice(&qbuf[..qlen]);
+  resp_wire.extend_from_slice(&[0x0c, 0x00]); // misplaced ORIGIN frame
+  resp_wire.extend_from_slice(&[0x00, 0x02, b'o', b'k']); // DATA("ok")
+  let mut saw_resp = false;
+  let mut body = Vec::new();
   {
-    let mut frames = client3
-      .handle_stream(StreamId::new(0), &[0x0c, 0x00], &mut scratch)
+    let mut frames = h
+      .client
+      .handle_stream(req_id, &resp_wire, &mut scratch)
       .unwrap();
-    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+    while let Some(frame) = frames.next().unwrap() {
+      match frame {
+        Frame::Response(_) => saw_resp = true,
+        Frame::Data(chunk) => body.extend_from_slice(chunk),
+        _ => {}
+      }
+    }
   }
+  assert!(saw_resp);
+  assert_eq!(body, b"ok");
+  assert!(!h.client.is_failed());
 
-  // Server send_origin rejects invalid origin without failing the connection.
+  // Server send_origin rejects invalid and non-canonical default-port origins
+  // locally without failing the connection.
   let mut server2 = Connection::<Server, General>::new();
   server2.start().unwrap();
   server2.provide_stream(StreamRole::ControlOut, StreamId::new(3));
   while server2.poll_transmit().is_some() {}
   assert_eq!(
     server2.send_origin(["not-an-origin"]),
+    Err(Error::Protocol(H3Error::FrameError))
+  );
+  assert_eq!(
+    server2.send_origin(["https://a.co:443"]),
     Err(Error::Protocol(H3Error::FrameError))
   );
   assert!(!server2.is_failed());
@@ -14974,6 +15020,102 @@ fn origin_deduplicates_across_65_frames_and_when_retained_buffer_is_full() {
       .handle_stream(StreamId::new(3), &buf[..extra_n], &mut scratch)
       .err(),
     Some(H3Error::ExcessiveLoad)
+  );
+}
+
+#[test]
+fn origin_ignores_invalid_entries_even_when_retained_storage_is_full() {
+  let mut scratch = [0u8; 256];
+  // 11-byte control buffer: holds exactly `https://a` (2 + 9 = 11 bytes).
+  let mut req_buf = std::vec![0u8; HDR_CAP];
+  let mut ctrl_buf = [0u8; 11];
+  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+  let mut event_slots = [None; 8];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+  let mut client = BorrowedConnection::<Client, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  client.start().unwrap();
+
+  let mut frame_buf = [0u8; 64];
+  let n_a = origin::encode_origin_frame(["https://a"], &mut frame_buf).unwrap();
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  wire.extend_from_slice(&frame_buf[..n_a]);
+  // Saturated buffer now receives an invalid 1-byte origin `!` (`0c 03 00 01 21`),
+  // a non-canonical default-port origin `https://a:443`, and a duplicate `https://a`.
+  wire.extend_from_slice(&[0x0c, 0x03, 0x00, 0x01, b'!']);
+  let noncanon = b"https://a:443";
+  wire.extend_from_slice(&[0x0c, (2 + noncanon.len()) as u8, 0x00, noncanon.len() as u8]);
+  wire.extend_from_slice(noncanon);
+  wire.extend_from_slice(&frame_buf[..n_a]);
+
+  // Feed 1 byte at a time: invalid, non-canonical, and duplicate entries MUST
+  // all be ignored cleanly without closing the connection.
+  for chunk in wire.chunks(1) {
+    let mut f = client
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  let retained: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(retained, ["https://a"]);
+
+  // A genuinely valid distinct origin (`https://b`) STILL triggers ExcessiveLoad.
+  let n_b = origin::encode_origin_frame(["https://b"], &mut frame_buf).unwrap();
+  assert_eq!(
+    client
+      .handle_stream(StreamId::new(3), &frame_buf[..n_b], &mut scratch)
+      .err(),
+    Some(H3Error::ExcessiveLoad)
+  );
+}
+
+#[test]
+fn goaway_not_starved_by_continuous_priority_updates() {
+  let mut server = Connection::<Server, General>::new();
+  server.start().unwrap();
+  let mut scratch = [0u8; 256];
+
+  let mut prio_frame = [0u8; 32];
+  let plen = frame::encode_priority_update(
+    PriorityTarget::Request(StreamId::new(0)),
+    Priority::new(1, true).unwrap(),
+    &mut prio_frame,
+  )
+  .unwrap();
+
+  // Initial control stream: SETTINGS + PRIORITY_UPDATE + GOAWAY(0).
+  let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+  init.extend_from_slice(&prio_frame[..plen]);
+  init.extend_from_slice(&[0x07, 0x01, 0x00]);
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &init, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+
+  // Feed another PRIORITY_UPDATE on every read while polling only one event per
+  // read: Event::GoAway(0) must be delivered immediately rather than starved.
+  let mut saw_goaway = false;
+  for _ in 0..4 {
+    if server.poll_event() == Some(Event::GoAway(0)) {
+      saw_goaway = true;
+      break;
+    }
+    let mut f = server
+      .handle_stream(StreamId::new(2), &prio_frame[..plen], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(
+    saw_goaway,
+    "Event::GoAway must not be starved by continuous PRIORITY_UPDATE frames"
   );
 }
 

@@ -71,7 +71,7 @@ pub mod event;
 pub use event::{
   Event, OriginInfo, PriorityTarget, PriorityUpdate, StreamId, StreamKind, StreamRole, Transmit,
 };
-pub use http_semantics::priority::{Priority, PriorityError};
+pub use http_semantics::priority::{Priority, PriorityError, PriorityOverride};
 
 /// Outbound-header supplier trait and blanket slice impl.
 pub mod headers;

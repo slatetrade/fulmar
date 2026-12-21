@@ -4,14 +4,26 @@ use super::*;
 fn ascii_origin_validation() {
   for valid in [
     "https://example.com",
-    "https://example.com:443",
+    "https://example.com:8443",
+    "https://example.com:80",
     "http://127.0.0.1:8080",
+    "http://example.com:443",
     "https://[::1]:8443",
     "https://[2001:db8::1]",
+    "https://[::ffff:192.0.2.128]:8443",
+    "https://[::]",
+    "https://[2001:db8:1:2:3:4:5:6]",
+    "https://[v1.fe80::1]",
     "https://sub.example.co.uk:65535",
-    "h3+tls://a-b.example",
+    "h3+tls://a-b.example:443",
   ] {
     assert!(is_valid_ascii_origin(valid.as_bytes()), "{valid}");
+    // Incremental byte-by-byte validator must agree identically.
+    let mut v = OriginValidator::new();
+    for &b in valid.as_bytes() {
+      v.push(b);
+    }
+    assert!(v.finish(), "streaming {valid}");
   }
 
   for invalid in [
@@ -26,16 +38,40 @@ fn ascii_origin_validation() {
     "https://example.com#frag",
     "https://user@example.com",
     "https://example.com:",
+    "https://example.com:443",
+    "HTTPS://EXAMPLE.COM:443",
+    "https://[::1]:443",
+    "http://example.com:80",
+    "ws://example.com:80",
+    "wss://example.com:443",
+    "https://example.com:0443",
+    "https://example.com:08443",
+    "https://example.com:00",
     "https://example.com:65536",
     "https://example.com:abc",
     "https://[::1]:",
     "https://[::1]extra",
+    "https://[]",
+    "https://[:1]",
+    "https://[1:]",
+    "https://[1:2:3:4:5:6:7:8:9]",
+    "https://[1::2::3]",
+    "https://[::ffff:256.0.0.1]",
+    "https://[::ffff:01.0.0.1]",
+    "https://[::ffff:1.2.3]",
     "https://bad host",
     " https://example.com",
     "https://example.com\r\n",
     "https://caf\u{00e9}.example",
+    "https://example.com%2",
+    "https://example.com%ZZ",
   ] {
     assert!(!is_valid_ascii_origin(invalid.as_bytes()), "{invalid:?}");
+    let mut v = OriginValidator::new();
+    for &b in invalid.as_bytes() {
+      v.push(b);
+    }
+    assert!(!v.finish(), "streaming {invalid:?}");
   }
 }
 
@@ -136,7 +172,7 @@ fn origin_bounds_enforced() {
 
 #[test]
 fn encode_origin_frame_roundtrips_with_frame_header() {
-  let origins = ["https://a.example", "https://[::1]:443"];
+  let origins = ["https://a.example", "https://[::1]:8443"];
   let mut buf = [0u8; 128];
   let n = encode_origin_frame(origins, &mut buf).expect("encode frame");
   let (hdr_len, hdr) = frame::decode_header(&buf[..n]).expect("decode header");
