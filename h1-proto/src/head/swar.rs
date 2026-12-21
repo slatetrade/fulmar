@@ -244,37 +244,43 @@ pub(crate) fn is_simple_host_authority(bytes: &[u8]) -> bool {
   true
 }
 
-/// Skips leading RFC 9110 §5.6.3 OWS (SP/HTAB) with an inline fast path for
-/// the overwhelmingly common 0- or 1-space prefix.
+/// Skips leading RFC 9110 §5.6.3 OWS (SP/HTAB) and returns `(skipped, rest)`
+/// with a leaf-inline fast path for the overwhelmingly common 0- or 1-space
+/// prefix, avoiding a second slice bounds check in callers.
 ///
 /// Kept 100% leaf-inline (no `#[inline(never)]` helper call) so hot SIMD head
 /// scanning loops retain full register allocation and vector hoisting without
 /// caller-saved spills.
 #[inline(always)]
-pub(crate) fn skip_ows_fast(bytes: &[u8]) -> usize {
-  match bytes {
-    [b' ', b, ..] if *b != b' ' && *b != b'\t' => 1,
-    [b, ..] if *b != b' ' && *b != b'\t' => 0,
-    [] => 0,
-    _ => {
-      let mut i = 0usize;
-      while let Some(&b) = bytes.get(i) {
-        if b != b' ' && b != b'\t' {
-          break;
-        }
-        i = i.wrapping_add(1);
-      }
-      i
+pub(crate) fn split_ows_fast(bytes: &[u8]) -> (usize, &[u8]) {
+  let Some((&first, after_first)) = bytes.split_first() else {
+    return (0, bytes);
+  };
+  if first != b' ' && first != b'\t' {
+    return (0, bytes);
+  }
+  if first == b' ' {
+    match after_first.first() {
+      Some(&b) if b != b' ' && b != b'\t' => return (1, after_first),
+      None => return (1, after_first),
+      _ => {}
     }
   }
+  let mut i = 1usize;
+  while let Some(&b) = bytes.get(i) {
+    if b != b' ' && b != b'\t' {
+      break;
+    }
+    i = i.wrapping_add(1);
+  }
+  (i, bytes.get(i..).unwrap_or_default())
 }
 
 /// Trims leading and trailing RFC 9110 §5.6.3 OWS (SP/HTAB) inline with a fast
 /// path for the common 0/1 leading space and 0 trailing spaces.
 #[inline(always)]
 pub(crate) fn trim_ows_fast(bytes: &[u8]) -> &[u8] {
-  let lead = skip_ows_fast(bytes);
-  let mut trimmed = bytes.get(lead..).unwrap_or_default();
+  let (_, mut trimmed) = split_ows_fast(bytes);
   if matches!(trimmed.last(), Some(b' ' | b'\t')) {
     while let Some((&b, init)) = trimmed.split_last() {
       if b != b' ' && b != b'\t' {
@@ -538,6 +544,20 @@ struct MemspanScan<S>(S);
 impl<S: memspan::Scanner> Scan for MemspanScan<S> {
   #[inline(always)]
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
+    if self.0.kind() == memspan::TierKind::Neon {
+      let Some((prefix, tail)) = bytes.split_first_chunk::<NEON_FIND_BYTE_PEEL>() else {
+        return find_byte_swar(bytes, needle);
+      };
+      if let Some(pos) = find_byte_swar(prefix, needle) {
+        return Some(pos);
+      }
+      let pos = if tail.len() < MEMSPAN_SCAN_MIN {
+        find_byte_swar(tail, needle)?
+      } else {
+        self.0.skip_until(tail, needle)?
+      };
+      return Some(NEON_FIND_BYTE_PEEL.wrapping_add(pos));
+    }
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return find_byte_swar(bytes, needle);
     }
@@ -546,6 +566,20 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[inline(always)]
   fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize> {
+    if self.0.kind() == memspan::TierKind::Neon {
+      let Some((prefix, tail)) = bytes.split_first_chunk::<NEON_FIND_EOL_PEEL>() else {
+        return find_cr_or_lf_swar(bytes);
+      };
+      if let Some(pos) = find_cr_or_lf_swar(prefix) {
+        return Some(pos);
+      }
+      let pos = if tail.len() < MEMSPAN_SCAN_MIN {
+        find_cr_or_lf_swar(tail)?
+      } else {
+        self.0.skip_until(tail, *b"\r\n")?
+      };
+      return Some(NEON_FIND_EOL_PEEL.wrapping_add(pos));
+    }
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return find_cr_or_lf_swar(bytes);
     }
@@ -554,10 +588,31 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[inline(always)]
   fn skip_tchar(self, bytes: &[u8]) -> usize {
-    if bytes.len() < MEMSPAN_SCAN_MIN {
-      return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
+    if matches!(
+      self.0.kind(),
+      memspan::TierKind::Avx2 | memspan::TierKind::Avx512
+    ) {
+      if bytes.len() < MEMSPAN_SCAN_MIN {
+        return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
+      }
+      return self.0.skip_tchar(bytes);
     }
-    self.0.skip_tchar(bytes)
+    // Tiers without fast 32/64-byte `vpshufb + vpmovmskb` (ARM64 NEON
+    // 2-register `vqtbl2q_u8` + cross-domain `fmov`, x86 baseline SSE2
+    // 21-compare chain) peel short header names through the 4× `TCHAR_LUT`
+    // prefix and enter SIMD only when a token exceeds `TCHAR_LUT_PEEL` bytes.
+    let Some((prefix, tail)) = bytes.split_first_chunk::<TCHAR_LUT_PEEL>() else {
+      return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
+    };
+    if let Some(stop) = first_non_token_byte_unrolled(prefix) {
+      return stop;
+    }
+    let tail_run = if tail.len() < MEMSPAN_SCAN_MIN {
+      first_non_token_byte_unrolled(tail).unwrap_or(tail.len())
+    } else {
+      self.0.skip_tchar(tail)
+    };
+    TCHAR_LUT_PEEL.wrapping_add(tail_run)
   }
 
   #[inline(always)]
@@ -583,21 +638,14 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[inline(always)]
   fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < MEMSPAN_SCAN_MIN {
-      return first_non_token_byte_unrolled(bytes);
-    }
-    let run = self.0.skip_tchar(bytes);
+    let run = self.skip_tchar(bytes);
     (run < bytes.len()).then_some(run)
   }
 
   #[inline(always)]
   fn token_end_fast(self, bytes: &[u8], at: usize) -> Option<usize> {
     let rest = bytes.get(at..)?;
-    let run = if rest.len() < MEMSPAN_SCAN_MIN {
-      first_non_token_byte(rest).unwrap_or(rest.len())
-    } else {
-      self.0.skip_tchar(rest)
-    };
+    let run = self.skip_tchar(rest);
     if run == 0 {
       None
     } else {
@@ -708,6 +756,24 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
 #[cfg(feature = "memspan")]
 const MEMSPAN_SCAN_MIN: usize = 16;
 
+/// Leading bytes peeled through the 4× `TCHAR_LUT` scanner before entering
+/// `memspan::Scanner::skip_tchar` on tiers without fast `vpshufb + vpmovmskb`
+/// (NEON 2-register `vqtbl2q_u8` and baseline SSE2).
+#[cfg(feature = "memspan")]
+const TCHAR_LUT_PEEL: usize = 32;
+
+/// Leading bytes peeled through 64-bit SWAR before entering NEON `skip_until`
+/// for single-byte searches (`:` in header lines and `SP` in start lines).
+#[cfg(feature = "memspan")]
+const NEON_FIND_BYTE_PEEL: usize = 32;
+
+/// Leading bytes peeled through 64-bit SWAR before entering NEON `skip_until`
+/// for `\r`/`\n` line delimitation, keeping typical 20–48 B HTTP header lines
+/// out of NEON's speculative 64-byte 4×-quad loop while retaining full NEON
+/// throughput on long header values.
+#[cfg(feature = "memspan")]
+const NEON_FIND_EOL_PEEL: usize = 48;
+
 /// Prefix bytes scanned inline at the compile-time baseline tier in standalone
 /// [`find_byte`] before handing a longer miss to the wider runtime tier.
 #[cfg(feature = "memspan")]
@@ -741,10 +807,12 @@ fn find_byte_wide_current(bytes: &[u8], needle: u8) -> Option<usize> {
 
 /// Finds the first occurrence of `needle` in `bytes`.
 ///
-/// Under `feature = "memspan"`, slices of at least [`MEMSPAN_SCAN_MIN`] bytes
+/// Under `feature = "memspan"`, slices of at least `MEMSPAN_SCAN_MIN` bytes
 /// scan inline at the compile-time baseline tier up to
-/// [`MEMSPAN_BASELINE_WINDOW`] bytes and resolve the runtime dispatch tier
-/// lazily only if a longer slice misses in its prefix.
+/// `MEMSPAN_BASELINE_WINDOW` bytes and resolve the runtime dispatch tier
+/// lazily only if a longer slice misses in its prefix. On NEON baselines, the
+/// first `NEON_FIND_BYTE_PEEL` bytes are peeled in 64-bit SWAR to avoid
+/// NEON-to-GPR latency on short field-name `:` and start-line `SP` searches.
 #[inline]
 pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
   #[cfg(feature = "memspan")]
@@ -753,6 +821,23 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
       return find_byte_swar(bytes, needle);
     }
     let baseline = memspan::Tier::baseline();
+    if baseline.kind() == memspan::TierKind::Neon {
+      let Some((prefix, tail)) = bytes.split_first_chunk::<NEON_FIND_BYTE_PEEL>() else {
+        return find_byte_swar(bytes, needle);
+      };
+      if let Some(pos) = find_byte_swar(prefix, needle) {
+        return Some(pos);
+      }
+      if tail.len() < MEMSPAN_SCAN_MIN {
+        return find_byte_swar(tail, needle).map(|pos| NEON_FIND_BYTE_PEEL.wrapping_add(pos));
+      }
+      return baseline
+        .dispatch(FindByteBaseline {
+          bytes: tail,
+          needle,
+        })
+        .map(|pos| NEON_FIND_BYTE_PEEL.wrapping_add(pos));
+    }
     if bytes.len() > MEMSPAN_BASELINE_WINDOW {
       let (head, tail) = bytes
         .split_at_checked(MEMSPAN_BASELINE_WINDOW)
@@ -1531,13 +1616,13 @@ mod tests {
 
   #[test]
   fn cursor_scanners_and_fast_ows_match_scalar_reference() {
-    assert_eq!(skip_ows_fast(b""), 0);
-    assert_eq!(skip_ows_fast(b"a"), 0);
-    assert_eq!(skip_ows_fast(b" a"), 1);
-    assert_eq!(skip_ows_fast(b" "), 1);
-    assert_eq!(skip_ows_fast(b"  a"), 2);
-    assert_eq!(skip_ows_fast(b"\ta"), 1);
-    assert_eq!(skip_ows_fast(b" \t a"), 3);
+    assert_eq!(split_ows_fast(b""), (0, b"".as_slice()));
+    assert_eq!(split_ows_fast(b"a"), (0, b"a".as_slice()));
+    assert_eq!(split_ows_fast(b" a"), (1, b"a".as_slice()));
+    assert_eq!(split_ows_fast(b" "), (1, b"".as_slice()));
+    assert_eq!(split_ows_fast(b"  a"), (2, b"a".as_slice()));
+    assert_eq!(split_ows_fast(b"\ta"), (1, b"a".as_slice()));
+    assert_eq!(split_ows_fast(b" \t a"), (3, b"a".as_slice()));
     assert_eq!(trim_ows_fast(b""), b"");
     assert_eq!(trim_ows_fast(b"   "), b"");
     assert_eq!(trim_ows_fast(b" val"), b"val");
@@ -1545,28 +1630,62 @@ mod tests {
 
     struct Probe<'a>(&'a [u8]);
     impl WithScan for Probe<'_> {
-      type Output = (usize, usize);
+      type Output = (usize, usize, Option<usize>, Option<usize>);
 
       #[inline(always)]
       fn call<S: Scan>(self, scan: S) -> Self::Output {
-        (scan.skip_tchar(self.0), scan.skip_field_content(self.0))
+        (
+          scan.skip_tchar(self.0),
+          scan.skip_field_content(self.0),
+          scan.find_byte(self.0, b':'),
+          scan.find_cr_or_lf(self.0),
+        )
       }
     }
 
-    for len in 0..=33 {
-      let mut buf = [b'a'; 33];
+    // Exercise every length and stop offset across 16/32/48/64-byte peel and
+    // SIMD boundaries on both `dispatch` and `dispatch_baseline`.
+    for len in [
+      0usize, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 80,
+    ] {
+      let mut buf = [b'a'; 80];
       let slice = &buf[..len];
-      assert_eq!(dispatch(Probe(slice)), (len, len));
-      for pos in 0..len {
+      assert_eq!(dispatch(Probe(slice)), (len, len, None, None));
+      assert_eq!(dispatch_baseline(Probe(slice)), (len, len, None, None));
+      for pos in [
+        0usize,
+        1,
+        15,
+        16,
+        31,
+        32,
+        33,
+        47,
+        48,
+        49,
+        63,
+        64,
+        len.saturating_sub(1),
+      ] {
+        if pos >= len {
+          continue;
+        }
         for &stop in b":\r\n\x00\x7F" {
           buf[..len].fill(b'a');
           buf[pos] = stop;
-          let (tchar_run, fc_run) = dispatch(Probe(&buf[..len]));
           let expected_fc = if stop == b':' { len } else { pos };
-          assert_eq!(tchar_run, pos, "tchar len={len} pos={pos} stop={stop:#04x}");
+          let expected_colon = (stop == b':').then_some(pos);
+          let expected_eol = matches!(stop, b'\r' | b'\n').then_some(pos);
+          let expected = (pos, expected_fc, expected_colon, expected_eol);
           assert_eq!(
-            fc_run, expected_fc,
-            "field_content len={len} pos={pos} stop={stop:#04x}"
+            dispatch(Probe(&buf[..len])),
+            expected,
+            "dispatch len={len} pos={pos} stop={stop:#04x}"
+          );
+          assert_eq!(
+            dispatch_baseline(Probe(&buf[..len])),
+            expected,
+            "baseline len={len} pos={pos} stop={stop:#04x}"
           );
         }
       }
