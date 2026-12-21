@@ -1,0 +1,418 @@
+//! HTTP/2 `SETTINGS` parameters (RFC 9113 §6.5.2, RFC 8441 §3, RFC 9218 §5.1).
+
+use crate::{
+  DEFAULT_HEADER_TABLE_SIZE, DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE,
+  MAX_MAX_FRAME_SIZE,
+  error::{BufferTooSmallDetail, FrameError},
+  stream_id::MAX_STREAM_ID,
+};
+
+/// Wire length in octets of a single `SETTINGS` parameter (`id: u16` + `value: u32`).
+pub const SETTING_LEN: usize = 6;
+
+/// `SETTINGS_HEADER_TABLE_SIZE` (`0x01`, RFC 9113 §6.5.2).
+pub const SETTING_HEADER_TABLE_SIZE: u16 = 0x01;
+/// `SETTINGS_ENABLE_PUSH` (`0x02`, RFC 9113 §6.5.2).
+pub const SETTING_ENABLE_PUSH: u16 = 0x02;
+/// `SETTINGS_MAX_CONCURRENT_STREAMS` (`0x03`, RFC 9113 §6.5.2).
+pub const SETTING_MAX_CONCURRENT_STREAMS: u16 = 0x03;
+/// `SETTINGS_INITIAL_WINDOW_SIZE` (`0x04`, RFC 9113 §6.5.2).
+pub const SETTING_INITIAL_WINDOW_SIZE: u16 = 0x04;
+/// `SETTINGS_MAX_FRAME_SIZE` (`0x05`, RFC 9113 §6.5.2).
+pub const SETTING_MAX_FRAME_SIZE: u16 = 0x05;
+/// `SETTINGS_MAX_HEADER_LIST_SIZE` (`0x06`, RFC 9113 §6.5.2).
+pub const SETTING_MAX_HEADER_LIST_SIZE: u16 = 0x06;
+/// `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, RFC 8441 §3).
+pub const SETTING_ENABLE_CONNECT_PROTOCOL: u16 = 0x08;
+/// `SETTINGS_NO_RFC7540_PRIORITIES` (`0x09`, RFC 9218 §5.1).
+pub const SETTING_NO_RFC7540_PRIORITIES: u16 = 0x09;
+
+/// A single raw `(identifier, value)` parameter carried inside a `SETTINGS` frame
+/// (RFC 9113 §6.5.1).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct Setting {
+  id: u16,
+  value: u32,
+}
+
+impl Setting {
+  /// Constructs a raw `SETTINGS` parameter pair.
+  #[inline]
+  pub const fn new(id: u16, value: u32) -> Self {
+    Self { id, value }
+  }
+
+  /// Returns the 16-bit setting identifier.
+  #[inline]
+  pub const fn id(&self) -> u16 {
+    self.id
+  }
+
+  /// Returns the 32-bit setting value.
+  #[inline]
+  pub const fn value(&self) -> u32 {
+    self.value
+  }
+}
+
+/// Zero-allocation iterator over the 6-octet `(identifier, value)` entries of a
+/// validated `SETTINGS` frame payload (RFC 9113 §6.5.1).
+#[derive(Debug, Clone)]
+pub struct SettingsIter<'a> {
+  chunks: core::slice::ChunksExact<'a, u8>,
+}
+
+impl<'a> SettingsIter<'a> {
+  pub(crate) fn new(payload: &'a [u8]) -> Self {
+    Self {
+      chunks: payload.chunks_exact(SETTING_LEN),
+    }
+  }
+}
+
+impl Iterator for SettingsIter<'_> {
+  type Item = Setting;
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    let chunk = self.chunks.next()?;
+    let [i0, i1, v0, v1, v2, v3] = *chunk.first_chunk::<SETTING_LEN>()?;
+    Some(Setting {
+      id: u16::from_be_bytes([i0, i1]),
+      value: u32::from_be_bytes([v0, v1, v2, v3]),
+    })
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.chunks.size_hint()
+  }
+}
+
+impl ExactSizeIterator for SettingsIter<'_> {}
+
+/// Validated HTTP/2 connection settings (RFC 9113 §6.5.2, RFC 8441 §3,
+/// RFC 9218 §5.1).
+///
+/// Every field is held within its RFC-defined legal range:
+/// `initial_window_size <= 2^31 - 1` and
+/// `16_384 <= max_frame_size <= 16_777_215`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct Settings {
+  header_table_size: u32,
+  enable_push: bool,
+  max_concurrent_streams: Option<u32>,
+  initial_window_size: u32,
+  max_frame_size: u32,
+  max_header_list_size: Option<u32>,
+  enable_connect_protocol: bool,
+  no_rfc7540_priorities: bool,
+}
+
+impl Default for Settings {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl Settings {
+  /// Returns the RFC 9113 §6.5.2 initial settings baseline (table size 4096,
+  /// push enabled, unlimited concurrent streams, window 65535, max frame size
+  /// 16384, unlimited header list size, Extended CONNECT off, RFC 7540
+  /// priorities enabled).
+  #[inline]
+  pub const fn new() -> Self {
+    Self {
+      header_table_size: DEFAULT_HEADER_TABLE_SIZE,
+      enable_push: true,
+      max_concurrent_streams: None,
+      initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
+      max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+      max_header_list_size: None,
+      enable_connect_protocol: false,
+      no_rfc7540_priorities: false,
+    }
+  }
+
+  /// Recommended client baseline: disables server push (`ENABLE_PUSH = 0`) and
+  /// caps decoded header lists at 64 KiB.
+  #[inline]
+  pub const fn for_client() -> Self {
+    Self {
+      header_table_size: DEFAULT_HEADER_TABLE_SIZE,
+      enable_push: false,
+      max_concurrent_streams: Some(128),
+      initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
+      max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+      max_header_list_size: Some(65_536),
+      enable_connect_protocol: false,
+      no_rfc7540_priorities: false,
+    }
+  }
+
+  /// Recommended server baseline: advertises Extended CONNECT (RFC 8441 §3),
+  /// 128 concurrent streams, and a 64 KiB header-list cap.
+  ///
+  /// Keeps `enable_push` at its RFC default (`true`) so [`encode_payload`]
+  /// omits `SETTINGS_ENABLE_PUSH` on the wire (RFC 9113 §6.5.2 forbids servers
+  /// from sending `ENABLE_PUSH = 1`).
+  ///
+  /// [`encode_payload`]: Self::encode_payload
+  #[inline]
+  pub const fn for_server() -> Self {
+    Self {
+      header_table_size: DEFAULT_HEADER_TABLE_SIZE,
+      enable_push: true,
+      max_concurrent_streams: Some(128),
+      initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
+      max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+      max_header_list_size: Some(65_536),
+      enable_connect_protocol: true,
+      no_rfc7540_priorities: false,
+    }
+  }
+
+  /// Returns `SETTINGS_HEADER_TABLE_SIZE`.
+  #[inline]
+  pub const fn header_table_size(&self) -> u32 {
+    self.header_table_size
+  }
+
+  /// Returns `SETTINGS_ENABLE_PUSH`.
+  #[inline]
+  pub const fn enable_push(&self) -> bool {
+    self.enable_push
+  }
+
+  /// Returns `SETTINGS_MAX_CONCURRENT_STREAMS` (`None` means unlimited).
+  #[inline]
+  pub const fn max_concurrent_streams(&self) -> Option<u32> {
+    self.max_concurrent_streams
+  }
+
+  /// Returns `SETTINGS_INITIAL_WINDOW_SIZE`.
+  #[inline]
+  pub const fn initial_window_size(&self) -> u32 {
+    self.initial_window_size
+  }
+
+  /// Returns `SETTINGS_MAX_FRAME_SIZE`.
+  #[inline]
+  pub const fn max_frame_size(&self) -> u32 {
+    self.max_frame_size
+  }
+
+  /// Returns `SETTINGS_MAX_HEADER_LIST_SIZE` (`None` means unlimited).
+  #[inline]
+  pub const fn max_header_list_size(&self) -> Option<u32> {
+    self.max_header_list_size
+  }
+
+  /// Returns `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441 §3).
+  #[inline]
+  pub const fn enable_connect_protocol(&self) -> bool {
+    self.enable_connect_protocol
+  }
+
+  /// Returns `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218 §5.1).
+  #[inline]
+  pub const fn no_rfc7540_priorities(&self) -> bool {
+    self.no_rfc7540_priorities
+  }
+
+  /// Sets `SETTINGS_HEADER_TABLE_SIZE`.
+  #[must_use]
+  #[inline]
+  pub const fn with_header_table_size(mut self, size: u32) -> Self {
+    self.header_table_size = size;
+    self
+  }
+
+  /// Sets `SETTINGS_ENABLE_PUSH`.
+  #[must_use]
+  #[inline]
+  pub const fn with_enable_push(mut self, enable: bool) -> Self {
+    self.enable_push = enable;
+    self
+  }
+
+  /// Sets `SETTINGS_MAX_CONCURRENT_STREAMS`.
+  #[must_use]
+  #[inline]
+  pub const fn with_max_concurrent_streams(mut self, max: Option<u32>) -> Self {
+    self.max_concurrent_streams = max;
+    self
+  }
+
+  /// Sets `SETTINGS_INITIAL_WINDOW_SIZE`, rejecting values above `2^31 - 1`
+  /// with [`FrameError::FlowControlError`] (RFC 9113 §6.5.2).
+  #[inline]
+  pub const fn with_initial_window_size(mut self, size: u32) -> Result<Self, FrameError> {
+    if size > MAX_STREAM_ID {
+      return Err(FrameError::FlowControlError);
+    }
+    self.initial_window_size = size;
+    Ok(self)
+  }
+
+  /// Sets `SETTINGS_MAX_FRAME_SIZE`, rejecting values outside
+  /// `16_384..=16_777_215` with [`FrameError::ProtocolError`] (RFC 9113 §6.5.2).
+  #[inline]
+  pub const fn with_max_frame_size(mut self, size: u32) -> Result<Self, FrameError> {
+    if size < DEFAULT_MAX_FRAME_SIZE || size > MAX_MAX_FRAME_SIZE {
+      return Err(FrameError::ProtocolError);
+    }
+    self.max_frame_size = size;
+    Ok(self)
+  }
+
+  /// Sets `SETTINGS_MAX_HEADER_LIST_SIZE`.
+  #[must_use]
+  #[inline]
+  pub const fn with_max_header_list_size(mut self, size: Option<u32>) -> Self {
+    self.max_header_list_size = size;
+    self
+  }
+
+  /// Sets `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441 §3).
+  #[must_use]
+  #[inline]
+  pub const fn with_enable_connect_protocol(mut self, enable: bool) -> Self {
+    self.enable_connect_protocol = enable;
+    self
+  }
+
+  /// Sets `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218 §5.1).
+  #[must_use]
+  #[inline]
+  pub const fn with_no_rfc7540_priorities(mut self, disable: bool) -> Self {
+    self.no_rfc7540_priorities = disable;
+    self
+  }
+
+  /// Validates and applies one raw [`Setting`] parameter (RFC 9113 §6.5.2).
+  ///
+  /// Unknown setting identifiers are ignored. Duplicate identifiers are
+  /// permitted by HTTP/2 and applied in wire order (last value wins).
+  #[inline]
+  pub fn apply_setting(&mut self, setting: Setting) -> Result<(), FrameError> {
+    match setting.id {
+      SETTING_HEADER_TABLE_SIZE => {
+        self.header_table_size = setting.value;
+      }
+      SETTING_ENABLE_PUSH => match setting.value {
+        0 => self.enable_push = false,
+        1 => self.enable_push = true,
+        _ => return Err(FrameError::ProtocolError),
+      },
+      SETTING_MAX_CONCURRENT_STREAMS => {
+        self.max_concurrent_streams = Some(setting.value);
+      }
+      SETTING_INITIAL_WINDOW_SIZE => {
+        if setting.value > MAX_STREAM_ID {
+          return Err(FrameError::FlowControlError);
+        }
+        self.initial_window_size = setting.value;
+      }
+      SETTING_MAX_FRAME_SIZE => {
+        if setting.value < DEFAULT_MAX_FRAME_SIZE || setting.value > MAX_MAX_FRAME_SIZE {
+          return Err(FrameError::ProtocolError);
+        }
+        self.max_frame_size = setting.value;
+      }
+      SETTING_MAX_HEADER_LIST_SIZE => {
+        self.max_header_list_size = Some(setting.value);
+      }
+      SETTING_ENABLE_CONNECT_PROTOCOL => match setting.value {
+        0 => self.enable_connect_protocol = false,
+        1 => self.enable_connect_protocol = true,
+        _ => return Err(FrameError::ProtocolError),
+      },
+      SETTING_NO_RFC7540_PRIORITIES => match setting.value {
+        0 => self.no_rfc7540_priorities = false,
+        1 => self.no_rfc7540_priorities = true,
+        _ => return Err(FrameError::ProtocolError),
+      },
+      // RFC 9113 §6.5.2: unknown setting identifiers MUST be ignored.
+      _ => {}
+    }
+    Ok(())
+  }
+
+  /// Decodes and validates a raw `SETTINGS` payload from the RFC 9113 §6.5.2
+  /// default baseline, returning the resulting [`Settings`].
+  ///
+  /// Rejects payloads whose length is not a multiple of 6 octets with
+  /// [`FrameError::FrameSizeError`].
+  #[inline]
+  pub fn decode_payload(payload: &[u8]) -> Result<Self, FrameError> {
+    if !payload.chunks_exact(SETTING_LEN).remainder().is_empty() {
+      return Err(FrameError::FrameSizeError);
+    }
+    let mut settings = Self::new();
+    for setting in SettingsIter::new(payload) {
+      settings.apply_setting(setting)?;
+    }
+    Ok(settings)
+  }
+
+  /// Encodes all settings that differ from the RFC 9113 §6.5.2 default baseline
+  /// as 6-octet `(id, value)` pairs into `out`, returning the bytes written.
+  #[inline]
+  pub fn encode_payload(&self, out: &mut [u8]) -> Result<usize, FrameError> {
+    let mut at = 0usize;
+    if self.header_table_size != DEFAULT_HEADER_TABLE_SIZE {
+      at = write_setting(out, at, SETTING_HEADER_TABLE_SIZE, self.header_table_size)?;
+    }
+    if !self.enable_push {
+      at = write_setting(out, at, SETTING_ENABLE_PUSH, 0)?;
+    }
+    if let Some(max) = self.max_concurrent_streams {
+      at = write_setting(out, at, SETTING_MAX_CONCURRENT_STREAMS, max)?;
+    }
+    if self.initial_window_size != DEFAULT_INITIAL_WINDOW_SIZE {
+      at = write_setting(
+        out,
+        at,
+        SETTING_INITIAL_WINDOW_SIZE,
+        self.initial_window_size,
+      )?;
+    }
+    if self.max_frame_size != DEFAULT_MAX_FRAME_SIZE {
+      at = write_setting(out, at, SETTING_MAX_FRAME_SIZE, self.max_frame_size)?;
+    }
+    if let Some(max) = self.max_header_list_size {
+      at = write_setting(out, at, SETTING_MAX_HEADER_LIST_SIZE, max)?;
+    }
+    if self.enable_connect_protocol {
+      at = write_setting(out, at, SETTING_ENABLE_CONNECT_PROTOCOL, 1)?;
+    }
+    if self.no_rfc7540_priorities {
+      at = write_setting(out, at, SETTING_NO_RFC7540_PRIORITIES, 1)?;
+    }
+    Ok(at)
+  }
+}
+
+/// Writes one 6-octet setting entry into `out` at `at`, returning `at + 6`.
+#[inline]
+pub(crate) fn write_setting(
+  out: &mut [u8],
+  at: usize,
+  id: u16,
+  value: u32,
+) -> Result<usize, FrameError> {
+  let have = out.len();
+  let needed = at.saturating_add(SETTING_LEN);
+  let Some(rest) = out.get_mut(at..) else {
+    return Err(FrameError::Buffer(BufferTooSmallDetail::new(needed, have)));
+  };
+  let Some((dst, _)) = rest.split_first_chunk_mut::<SETTING_LEN>() else {
+    return Err(FrameError::Buffer(BufferTooSmallDetail::new(needed, have)));
+  };
+  let [i0, i1] = id.to_be_bytes();
+  let [v0, v1, v2, v3] = value.to_be_bytes();
+  *dst = [i0, i1, v0, v1, v2, v3];
+  Ok(needed)
+}

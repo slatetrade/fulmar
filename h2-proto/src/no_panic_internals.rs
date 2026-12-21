@@ -1,0 +1,86 @@
+//! Leaf-path forwarders for `tests/no_panic.rs`. Gated behind
+//! `test-no-panic`, doc-hidden, and exempt from semver.
+
+use crate::{
+  error::{FrameError, H2Error},
+  frame::{self, FrameHeader, PrioritySpec, RawFrame, Settings},
+  stream_id::StreamId,
+};
+
+/// Forwards to [`StreamId`] construction and parity/stepping helpers.
+#[inline]
+pub fn stream_id_ops(raw: u32) -> u32 {
+  let wire = StreamId::from_wire(raw);
+  let checked = StreamId::new(raw).map_or(0, StreamId::get);
+  let next = wire.next().map_or(0, StreamId::get);
+  let flags = u32::from(wire.is_zero())
+    .wrapping_add(u32::from(wire.is_client_initiated()))
+    .wrapping_add(u32::from(wire.is_server_initiated()));
+  wire
+    .get()
+    .wrapping_add(checked)
+    .wrapping_add(next)
+    .wrapping_add(flags)
+}
+
+/// Forwards to [`frame::decode_header`].
+#[inline]
+pub fn frame_decode_header(input: &[u8]) -> Result<FrameHeader, FrameError> {
+  frame::decode_header(input)
+}
+
+/// Forwards to [`frame::encode_header`].
+#[inline]
+pub fn frame_encode_header(header: FrameHeader, out: &mut [u8]) -> Result<usize, FrameError> {
+  frame::encode_header(header, out)
+}
+
+/// Forwards to [`frame::decode_frame`].
+#[inline]
+pub fn frame_decode(
+  input: &[u8],
+  max_frame_size: u32,
+) -> Result<(usize, RawFrame<'_>), FrameError> {
+  frame::decode_frame(input, max_frame_size)
+}
+
+/// Forwards to [`Settings::decode_payload`] and [`Settings::encode_payload`].
+#[inline]
+pub fn settings_roundtrip(payload: &[u8], out: &mut [u8]) -> Result<usize, FrameError> {
+  let settings = Settings::decode_payload(payload)?;
+  settings.encode_payload(out)
+}
+
+/// Forwards to outbound frame encoders for DATA, HEADERS, RST_STREAM, SETTINGS,
+/// PING, GOAWAY, WINDOW_UPDATE, CONTINUATION, and PRIORITY_UPDATE.
+#[inline]
+pub fn frame_encode_variants(
+  stream_id: StreamId,
+  payload: &[u8],
+  opaque: &[u8; 8],
+  increment: u32,
+  code: u32,
+  out: &mut [u8],
+) -> usize {
+  let err = H2Error::from_code(code);
+  let mut sum = frame::encode_data(stream_id, payload, true, out).unwrap_or(0);
+  sum = sum.wrapping_add(
+    frame::encode_headers(
+      stream_id,
+      payload,
+      false,
+      true,
+      Some(PrioritySpec::new(true, stream_id, 16)),
+      out,
+    )
+    .unwrap_or(0),
+  );
+  sum = sum.wrapping_add(frame::encode_rst_stream(stream_id, err, out).unwrap_or(0));
+  sum = sum.wrapping_add(frame::encode_settings_ack(out).unwrap_or(0));
+  sum = sum.wrapping_add(frame::encode_ping(opaque, true, out).unwrap_or(0));
+  sum = sum.wrapping_add(frame::encode_goaway(stream_id, err, payload, out).unwrap_or(0));
+  sum = sum.wrapping_add(frame::encode_window_update(stream_id, increment, out).unwrap_or(0));
+  sum = sum.wrapping_add(frame::encode_continuation(stream_id, payload, true, out).unwrap_or(0));
+  sum = sum.wrapping_add(frame::encode_priority_update(stream_id, payload, out).unwrap_or(0));
+  sum
+}

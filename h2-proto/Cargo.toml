@@ -4,7 +4,7 @@ version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Sans-I/O HTTP/2 connection state machine (RFC 9113/7541/8441; no_std, no_alloc capable, panic-free)."
+description = "Sans-I/O HTTP/2 connection state machine (RFC 9113/7541/8441/9218; no_std, no_alloc capable, panic-free)."
 repository.workspace = true
 documentation = "https://docs.rs/h2-proto"
 keywords = ["h2", "http2", "no-std", "sans-io", "websocket"]
@@ -12,14 +12,57 @@ categories = ["network-programming", "no-std", "embedded", "web-programming"]
 
 [features]
 default = ["std"]
-std = ["thiserror/default", "http-semantics/std"]
-alloc = ["http-semantics/alloc"]
-no-atomic = ["http-semantics/no-atomic"]
+std = [
+  "thiserror/default",
+  "http-semantics/std",
+  "dep:bytes",
+  "bytes?/std",
+  "dep:slab",
+  "slab?/std",
+  "dep:hashbrown",
+  "hashbrown?/default-hasher",
+]
+alloc = [
+  "http-semantics/alloc",
+  "dep:bytes",
+  "dep:slab",
+  "dep:hashbrown",
+  "hashbrown?/default-hasher",
+]
+# `no-atomic`: the alloc tier for cores without native atomic CAS (Cortex-M0+ /
+# thumbv6m / RP2040). Uses `portable_atomic_util::Arc<[u8]>` for refcounted DATA
+# buffers instead of `bytes::Bytes`.
+no-atomic = [
+  "http-semantics/no-atomic",
+  "dep:portable-atomic",
+  "dep:portable-atomic-util",
+  "portable-atomic?/critical-section",
+  "dep:slab",
+  "dep:hashbrown",
+  "hashbrown?/default-hasher",
+]
+slab = ["dep:slab"]
+# Internal: exposes leaf hot paths for `tests/no_panic.rs`. Implies `std`.
+test-no-panic = ["std"]
+# Internal, and MUST-FAIL by design: adds one `#[no_panic]` shim to
+# `tests/no_panic.rs` whose body contains a reachable panic, so building that
+# test in release with fat LTO must fail to link. CI asserts the failure; see
+# the `no-panic` job in `.github/workflows/ci.yml`.
+test-no-panic-lie = ["test-no-panic"]
 
 [dependencies]
 http-semantics.workspace = true
 thiserror.workspace = true
 derive_more.workspace = true
+bytes = { workspace = true, optional = true }
+slab = { version = "0.4", default-features = false, optional = true }
+hashbrown = { version = "0.17", default-features = false, optional = true }
+portable-atomic = { workspace = true, optional = true }
+portable-atomic-util = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = "1"
+no-panic = "0.1"
 
 [package.metadata.docs.rs]
 all-features = true
