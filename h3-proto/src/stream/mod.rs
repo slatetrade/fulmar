@@ -576,7 +576,18 @@ where
   /// once it stops. A completed HEADERS section is fully validated here (the throwaway
   /// QPACK pass), so a malformed section surfaces as `Err` from `advance` regardless of
   /// how the caller re-decodes.
+  /// Advances the FSM to the next item (ordinary non-CONNECT request stream).
   pub(crate) fn advance(&mut self) -> Result<Option<Advanced>, AdvanceError> {
+    self.advance_with(false)
+  }
+
+  /// Advances the FSM to the next item, enforcing RFC 9114 §4.4 established
+  /// CONNECT tunnel restrictions when `connect_tunnel_open` is `true` (rejecting
+  /// known non-DATA frames such as `ORIGIN` with [`H3Error::FrameUnexpected`]).
+  pub(crate) fn advance_with(
+    &mut self,
+    connect_tunnel_open: bool,
+  ) -> Result<Option<Advanced>, AdvanceError> {
     // Destructure into disjoint field borrows so the borrow checker can see that
     // the input and scratch are separate from the FSM's own state, mirroring the
     // technique in `qpack/decode.rs`.
@@ -689,9 +700,14 @@ where
                   | (Phase::Trailers, FrameKind::Headers | FrameKind::Data) => {
                     return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
                   }
+                  // RFC 9114 §4.4: once a CONNECT tunnel is established, known
+                  // non-DATA frames such as ORIGIN are H3_FRAME_UNEXPECTED.
+                  (_, FrameKind::Origin) if connect_tunnel_open => {
+                    return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
+                  }
                   // GREASE / unknown extension frames are ignored (RFC 9114 §9).
-                  // RFC 9412 §2.1 / RFC 8336 §2.2: ORIGIN frames on any stream
-                  // other than the server's control stream MUST be ignored.
+                  // RFC 9412 §2.1 / RFC 8336 §2.2: ORIGIN frames on an ordinary
+                  // request stream MUST be ignored.
                   (_, FrameKind::Unknown | FrameKind::Origin) => {
                     *cur = Cur::Skip {
                       remaining: hdr.length(),

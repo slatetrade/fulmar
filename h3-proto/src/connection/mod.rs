@@ -454,6 +454,13 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// the entry recycles its buffer back into `req_seed` so a borrowed-buffer
   /// connection can reuse it for the next sequential request stream.
   seeded: bool,
+  /// Whether this stream carries a `CONNECT` request (always `true` in [`Tunnel`]
+  /// mode, or when `:method` is `CONNECT` on a [`General`] stream).
+  is_connect: bool,
+  /// Whether a `CONNECT` tunnel has been established on this stream (`2xx`
+  /// response sent/accepted), gating RFC 9114 §4.4 tunnel frame restrictions
+  /// (forbidding known non-DATA frames such as `ORIGIN`).
+  connect_open: bool,
   /// The per-stream LOCAL send half-FSM: the single source of truth for what may be
   /// enqueued NEXT on this stream's send half. Every send guard validates against it
   /// and every successful send transitions it, so no public-call sequence can produce
@@ -473,7 +480,7 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
   /// The CONNECT-tunnel-vs-general identity is NOT stored per entry: it derives from
   /// the connection's [`Mode`] marker (`Mo::IS_TUNNEL`), the single source of truth for
   /// the error-scope and establish splits.
-  fn new(fsm: Stream<'req, ReqBuf>, send: SendState, seeded: bool) -> Self {
+  fn new(fsm: Stream<'req, ReqBuf>, send: SendState, seeded: bool, is_connect: bool) -> Self {
     Self {
       fsm: StreamSlotFsm::live(fsm),
       observed: false,
@@ -483,6 +490,8 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
       peer_fin_pending: false,
       abandoned: false,
       seeded,
+      is_connect,
+      connect_open: false,
       send,
     }
   }
@@ -691,6 +700,13 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   /// yield): placement state must be path-shared, establishment must stay live-only.
   /// Yet another distinct entry-field borrow, disjoint from the rest.
   final_response_seen: &'a mut bool,
+  /// Disjoint borrow of the stream's `is_connect` flag (set on server CONNECT
+  /// request validation, or pre-set for client CONNECT / `Tunnel` streams).
+  is_connect: &'a mut bool,
+  /// Disjoint borrow of the stream's `connect_open` flag (set on a `2xx` final
+  /// response for a CONNECT stream, enforcing RFC 9114 §4.4 tunnel restrictions
+  /// on both live iteration and drop-draining).
+  connect_open: &'a mut bool,
   /// Whether a HEADERS section already completed on this stream (initialized from
   /// the recv FSM's [`headers_seen`](crate::stream::Stream::headers_seen) at build
   /// time, then set `true` the moment this carrier first observes / abandons a
@@ -768,7 +784,8 @@ where
       // `Closed`), or a stream-scoped reset on a general request stream (RFC 9114
       // §4.1.2 — the connection stays live; only this stream is aborted). Still returns
       // the `Err` so the driver learns the code.
-      let advanced = match rf.items.advance() {
+      let connect_tunnel_open = *rf.connect_open || (rf.is_tunnel && *rf.tunnel_established);
+      let advanced = match rf.items.advance_with(connect_tunnel_open) {
         Ok(advanced) => advanced,
         Err(e) => return Err(rf.route_advance_error(e)),
       };
@@ -1050,7 +1067,11 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// [`fail_or_reset`](Self::fail_or_reset) (not a bare `?`) is what makes a malformed
   /// interim/trailers section a ConnError on a tunnel stream and a RESET_STREAM on a
   /// general one, instead of a silent `Err` that leaves the stream live.
-  fn validate_section(&mut self, kind: MessageKind, acc_end: usize) -> Result<(), H3Error>
+  fn validate_section(
+    &mut self,
+    kind: MessageKind,
+    acc_end: usize,
+  ) -> Result<validate::ValidatedSection, H3Error>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
@@ -1062,11 +1083,13 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
         return Err(e);
       }
     };
-    if let Err(e) = validate::validate_connection(kind, &mut hs) {
-      self.fail_or_reset(e);
-      return Err(e);
+    match validate::validate_connection(kind, &mut hs) {
+      Ok(summary) => Ok(summary),
+      Err(e) => {
+        self.fail_or_reset(e);
+        Err(e)
+      }
     }
-    Ok(())
   }
 
   /// Validates and classifies ONE accepted HEADERS section, the single routine
@@ -1168,8 +1191,11 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
         *self.final_response_seen = true;
         MessageKind::Response
       };
-      self.validate_section(kind, acc_end)?;
+      let summary = self.validate_section(kind, acc_end)?;
       if !interim {
+        if (self.is_tunnel || *self.is_connect) && summary.is_2xx {
+          *self.connect_open = true;
+        }
         // The leading message is complete on the FINAL (non-interim) response: signal the
         // recv FSM so the NEXT HEADERS section is classified as the trailing section even
         // with NO intervening DATA (bodyless trailers, RFC 9114 §4.1). An interim 1xx does
@@ -1187,7 +1213,10 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     } else {
       // A request: validate under `Request` (pseudo-header presence/ordering, CONNECT
       // / Extended-CONNECT shape, field rules).
-      self.validate_section(MessageKind::Request, acc_end)?;
+      let summary = self.validate_section(MessageKind::Request, acc_end)?;
+      if summary.is_connect {
+        *self.is_connect = true;
+      }
       // The server's single request IS the whole leading message: signal the recv FSM so
       // the next HEADERS section is trailers even with no DATA in between (bodyless
       // trailers). Shared routine ⇒ runs on the live and drop paths identically.
@@ -1368,7 +1397,8 @@ where
       return;
     }
     loop {
-      match self.items.advance() {
+      let connect_tunnel_open = *self.connect_open || (self.is_tunnel && *self.tunnel_established);
+      match self.items.advance_with(connect_tunnel_open) {
         // No protocol error in the remaining bytes: every supplied byte is now
         // validated. Discarding the items is intentional (the driver abandoned them).
         Ok(None) => return,
@@ -1807,6 +1837,114 @@ impl<B> ControlState<'_, B> {
     }
     let slice = self.payload.as_ref().get(..usize::from(self.origin_len))?;
     Some(PeerOrigins::new(slice))
+  }
+
+  /// Removes `target` from the committed RFC 9412 Origin Set (for example,
+  /// after receiving an HTTP `421 Misdirected Request` response per RFC 8336
+  /// §2.3), returning `true` if the origin was present.
+  ///
+  /// Safe to call even while another `ORIGIN` frame is partially buffered across
+  /// fragmented reads: updates `pending_len`, `pending_count`, `dup_mask`, and
+  /// any in-flight staged bytes in place without losing partial progress.
+  fn remove_peer_origin(&mut self, target: &str) -> bool
+  where
+    B: AsMut<[u8]>,
+  {
+    if !self.origin_received || self.origin_len == 0 {
+      return false;
+    }
+    let target_bytes = target.as_bytes();
+    let orig_len = usize::from(self.origin_len);
+    let payload = self.payload.as_mut();
+    let Some(committed) = payload.get(..orig_len) else {
+      return false;
+    };
+    let mut pos = 0usize;
+    let mut idx = 0u32;
+    let mut found: Option<(u32, usize, usize)> = None;
+    while pos < committed.len() {
+      let rest = committed.get(pos..).unwrap_or(&[]);
+      let Ok((consumed, entry)) = origin::decode_origin_entry(rest) else {
+        break;
+      };
+      let end = pos.saturating_add(consumed);
+      if entry == target_bytes {
+        found = Some((idx, pos, end));
+        break;
+      }
+      pos = end;
+      idx = idx.saturating_add(1);
+    }
+    let Some((rm_idx, rm_start, rm_end)) = found else {
+      return false;
+    };
+    let rm_width = rm_end.saturating_sub(rm_start);
+    let Ok(rm_width_u16) = u16::try_from(rm_width) else {
+      return false;
+    };
+
+    match &mut self.cur {
+      CtrlCur::Origin {
+        pending_len,
+        entry_len,
+        entry_pos,
+        dup_mask,
+        pending_count,
+        phase,
+        staged,
+        ..
+      } => {
+        let p_len = usize::from(*pending_len);
+        let bit_k = 1u64.checked_shl(rm_idx).unwrap_or(0);
+        let matched_removed = (*dup_mask & bit_k) != 0;
+        let low_mask = 1u64
+          .checked_shl(rm_idx)
+          .map_or(u64::MAX, |b| b.wrapping_sub(1));
+        *dup_mask = (*dup_mask & low_mask) | (dup_mask.wrapping_shr(1) & !low_mask);
+
+        if matches!(phase, OriginPhase::Body) && *staged {
+          let tail = p_len
+            .saturating_add(2)
+            .saturating_add(usize::from(*entry_pos));
+          if rm_end < tail && payload.get(..tail).is_some() {
+            payload.copy_within(rm_end..tail, rm_start);
+          }
+        } else if matches!(phase, OriginPhase::Body) && !*staged && matched_removed {
+          let cap = payload.len().min(origin::MAX_ORIGIN_PAYLOAD_LEN);
+          let new_p_len = p_len.saturating_sub(rm_width);
+          let needed_end = new_p_len
+            .saturating_add(2)
+            .saturating_add(usize::from(*entry_len));
+          if needed_end <= cap
+            && let Some(region) = payload.get_mut(rm_start..p_len)
+            && rm_width <= region.len()
+          {
+            // Rotating the removed entry to the end of `payload[..p_len]` both
+            // compacts surviving entries left and places `[entry_len][prefix]`
+            // at the exact staging offset `new_p_len` for the in-flight entry.
+            region.rotate_left(rm_width);
+            *staged = true;
+          } else if rm_end < p_len && payload.get(..p_len).is_some() {
+            payload.copy_within(rm_end..p_len, rm_start);
+          }
+        } else if rm_end < p_len && payload.get(..p_len).is_some() {
+          payload.copy_within(rm_end..p_len, rm_start);
+        }
+
+        self.origin_len = self.origin_len.saturating_sub(rm_width_u16);
+        self.origin_count = self.origin_count.saturating_sub(1);
+        *pending_len = pending_len.saturating_sub(rm_width_u16);
+        *pending_count = pending_count.saturating_sub(1);
+      }
+      _ => {
+        if rm_end < orig_len && payload.get(..orig_len).is_some() {
+          payload.copy_within(rm_end..orig_len, rm_start);
+        }
+        self.origin_len = self.origin_len.saturating_sub(rm_width_u16);
+        self.origin_count = self.origin_count.saturating_sub(1);
+      }
+    }
+    true
   }
 
   /// Feeds inbound control-stream `bytes`, advancing the frame loop. The returned
@@ -3546,7 +3684,7 @@ where
     } else {
       SendState::Idle
     };
-    let entry = StreamEntry::new(Stream::with_buffer(buf), send, seeded);
+    let entry = StreamEntry::new(Stream::with_buffer(buf), send, seeded, Mo::IS_TUNNEL);
     if let Err(returned) = self.streams.insert(id, entry) {
       if returned.seeded
         && let Some(buf) = returned.fsm.into_buffer()
@@ -4103,7 +4241,7 @@ where
   {
     let events = &mut self.events;
     let fed = self.ctrl.feed(Ro::IS_CLIENT, bytes, &mut |update| {
-      let _ = events.push(Event::PriorityUpdate(update));
+      events.push_priority_update(update);
     })?;
     if let Some(settings) = fed.settings {
       self.settings_peer = Some(settings);
@@ -4224,6 +4362,8 @@ where
     let request_abandoned = &mut entry.abandoned;
     let tunnel_established = &mut entry.established;
     let final_response_seen = &mut entry.final_response_seen;
+    let is_connect = &mut entry.is_connect;
+    let connect_open = &mut entry.connect_open;
     let observed = &mut entry.observed;
     let on_first_request = needs_request.then_some(observed);
     let fsm = entry.fsm.as_mut()?;
@@ -4243,6 +4383,8 @@ where
       on_first_request,
       tunnel_established,
       final_response_seen,
+      is_connect,
+      connect_open,
       first_headers_seen,
     })
   }
@@ -5864,15 +6006,15 @@ where
       self.origin_event_due = None;
       return None;
     }
-    if self.goaway_event_due && self.events.front_is_empty_or_advisory() {
+    if self.goaway_event_due {
+      if let Some(lifecycle) = self.events.pop_lifecycle() {
+        return Some(lifecycle);
+      }
       self.goaway_event_due = false;
       return self.ctrl.goaway.get().map(Event::GoAway);
     }
     if let Some(event) = self.events.pop() {
       return Some(event);
-    }
-    if core::mem::take(&mut self.goaway_event_due) {
-      return self.ctrl.goaway.get().map(Event::GoAway);
     }
     if let Some(info) = self.origin_event_due.take() {
       return Some(Event::Origin(info));
@@ -5931,6 +6073,27 @@ where
   Mo: Mode,
   St: StreamStore<StreamEntry<'req, ReqBuf>>,
 {
+  /// Removes `origin` from this client's accumulated RFC 9412 Origin Set
+  /// (for instance, after receiving an HTTP `421 Misdirected Request` response
+  /// per RFC 8336 §2.3), returning `true` if it was present.
+  ///
+  /// Removing an origin frees its retained slot and lets a subsequent server
+  /// `ORIGIN` frame re-advertise it visibly. Safe to call even while another
+  /// `ORIGIN` frame is partially received across fragmented reads.
+  pub fn remove_peer_origin(&mut self, origin: &str) -> bool
+  where
+    CtrlBuf: AsMut<[u8]>,
+  {
+    let removed = self.ctrl.remove_peer_origin(origin);
+    if removed && self.origin_event_due.is_some() {
+      self.origin_event_due = Some(OriginInfo::new(
+        self.ctrl.origin_count,
+        self.ctrl.origin_len,
+      ));
+    }
+    removed
+  }
+
   /// Sends an RFC 9218 `PRIORITY_UPDATE` frame (`0xf0700` for request streams,
   /// `0xf0701` for push streams) on the client's control stream.
   ///
@@ -6276,8 +6439,14 @@ where
     // reset with `H3_REQUEST_CANCELLED` inside, which also PURGES the HEADERS just
     // enqueued on `id` so nothing for the rejected stream reaches the wire): the id is
     // NOT tracked, so return the cancellation rather than leaving stray HEADERS.
+    let is_connect = request.is_connect();
     match self.provide_request_stream(id) {
-      RequestRegister::Inserted => Ok(()),
+      RequestRegister::Inserted => {
+        if is_connect && let Some(entry) = self.streams.get_mut(id) {
+          entry.is_connect = true;
+        }
+        Ok(())
+      }
       RequestRegister::Rejected => Err(Error::Protocol(H3Error::RequestCancelled)),
       RequestRegister::Failed => Err(Error::Closed),
     }
@@ -6430,6 +6599,7 @@ where
     // own body would be rejected as premature by `guard_send_on`.
     if let Some(entry) = self.streams.get_mut(id) {
       entry.send = SendState::FinalSent;
+      entry.connect_open = true;
     }
     // The single `Handshaking → Open` transition: flips the phase and enqueues
     // `Event::Established` exactly once — only after the response is committed.
@@ -6617,6 +6787,9 @@ where
       && !interim
     {
       entry.established = true;
+      if entry.is_connect && observer.require_2xx().is_ok() {
+        entry.connect_open = true;
+      }
       // The FINAL response leading section is now SENT: move the send half to `FinalSent`
       // so response body / trailers / FIN may follow (`send_data_on` / `send_trailers` /
       // `finish`). An interim response leaves it `Idle` — a body before the FINAL response
@@ -6779,6 +6952,14 @@ impl<'a, H: Headers + ?Sized> OutboundValidator<'a, H> {
     let res = scan.finish(kind);
     self.scan.set(scan);
     res.map_err(Error::Protocol)
+  }
+
+  /// Whether `:method` observed during the encode pass was `CONNECT`.
+  fn is_connect(&self) -> bool {
+    let scan = self.scan.take();
+    let res = scan.is_connect();
+    self.scan.set(scan);
+    res
   }
 
   /// The recorded finality of the encoded section: `Ok(true)` interim (`1xx`),
@@ -6956,8 +7137,8 @@ fn init_origin_dup_mask(retained: &[u8], entry_len: usize) -> u64 {
   mask
 }
 
-/// Clears bits in `mask` for retained origins whose byte at `byte_pos` does not
-/// ASCII-case-insensitively match `byte`.
+/// Clears bits in `mask` for retained canonical origins whose byte at
+/// `byte_pos` does not match `byte`.
 fn narrow_origin_dup_mask(retained: &[u8], mut mask: u64, byte_pos: usize, byte: u8) -> u64 {
   if mask == 0 {
     return 0;
@@ -6971,9 +7152,7 @@ fn narrow_origin_dup_mask(retained: &[u8], mut mask: u64, byte_pos: usize, byte:
     };
     if let Some(bit) = 1u64.checked_shl(idx)
       && (mask & bit) != 0
-      && !entry
-        .get(byte_pos)
-        .is_some_and(|b| b.eq_ignore_ascii_case(&byte))
+      && entry.get(byte_pos) != Some(&byte)
     {
       mask &= !bit;
     }

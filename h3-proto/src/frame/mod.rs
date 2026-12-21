@@ -12,10 +12,26 @@ use crate::{
   varint::{self, VarintError},
 };
 
-/// A frame type we emit.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, derive_more::Display)]
-#[display("{}", self.as_str())]
-#[non_exhaustive]
+/// Wire frame type code for RFC 9412 `ORIGIN` (`0x0c`).
+pub const ORIGIN_FRAME_TYPE: u64 = 0x0c;
+
+/// Wire frame type code for RFC 9218 request-stream `PRIORITY_UPDATE` (`0xf0700`).
+pub const PRIORITY_UPDATE_REQUEST_FRAME_TYPE: u64 = 0xf0700;
+
+/// Wire frame type code for RFC 9218 push-stream `PRIORITY_UPDATE` (`0xf0701`).
+pub const PRIORITY_UPDATE_PUSH_FRAME_TYPE: u64 = 0xf0701;
+
+// `as_str`/`IsVariant` (rust-type-conventions) are intentionally omitted on
+// `FrameType`: its canonical projection is `code()` and no diagnostic consumer
+// needs a string slug yet. `FrameKind` carries both (it drives frame-placement
+// policy and benefits from a human-readable name).
+/// A core RFC 9114 frame type we emit.
+///
+/// Extension frame types (such as RFC 9412 [`ORIGIN_FRAME_TYPE`] and RFC 9218
+/// [`PRIORITY_UPDATE_REQUEST_FRAME_TYPE`] / [`PRIORITY_UPDATE_PUSH_FRAME_TYPE`])
+/// use [`encode_header_raw`] so existing exhaustive matches on `FrameType`
+/// remain compatible.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum FrameType {
   /// `DATA` (0x00) — tunnel payload.
   Data,
@@ -25,12 +41,6 @@ pub enum FrameType {
   Settings,
   /// `GOAWAY` (0x07) — the start of a graceful shutdown (control stream only).
   GoAway,
-  /// `ORIGIN` (0x0c) — server origin advertisement (RFC 9412, server control stream only).
-  Origin,
-  /// `PRIORITY_UPDATE` for request streams (0xf0700, RFC 9218, client control stream only).
-  PriorityUpdateRequest,
-  /// `PRIORITY_UPDATE` for push streams (0xf0701, RFC 9218, client control stream only).
-  PriorityUpdatePush,
 }
 
 impl FrameType {
@@ -42,23 +52,6 @@ impl FrameType {
       Self::Headers => 0x01,
       Self::Settings => 0x04,
       Self::GoAway => 0x07,
-      Self::Origin => 0x0c,
-      Self::PriorityUpdateRequest => 0xf0700,
-      Self::PriorityUpdatePush => 0xf0701,
-    }
-  }
-
-  /// Returns the string name of this frame type (for diagnostics).
-  #[inline(always)]
-  pub const fn as_str(self) -> &'static str {
-    match self {
-      Self::Data => "DATA",
-      Self::Headers => "HEADERS",
-      Self::Settings => "SETTINGS",
-      Self::GoAway => "GOAWAY",
-      Self::Origin => "ORIGIN",
-      Self::PriorityUpdateRequest => "PRIORITY_UPDATE_REQUEST",
-      Self::PriorityUpdatePush => "PRIORITY_UPDATE_PUSH",
     }
   }
 }
@@ -167,10 +160,11 @@ pub enum FrameError {
   InvalidElementId,
 }
 
-/// Encodes a frame header (`type` + `length`) into `out`, returning bytes written.
+/// Encodes a frame header (`type` + `length`) from a raw QUIC varint type code
+/// into `out`, returning bytes written.
 #[inline]
-pub fn encode_header(ty: FrameType, length: u64, out: &mut [u8]) -> Result<usize, FrameError> {
-  let n0 = varint::encode(ty.code(), out)?;
+pub fn encode_header_raw(ty: u64, length: u64, out: &mut [u8]) -> Result<usize, FrameError> {
+  let n0 = varint::encode(ty, out)?;
   let out_len = out.len();
   // Unreachable in practice: `varint::encode` above wrote `n0` bytes, so
   // `out.len() >= n0` and this slice is always `Some`. Kept as a panic-free
@@ -184,6 +178,12 @@ pub fn encode_header(ty: FrameType, length: u64, out: &mut [u8]) -> Result<usize
   let n1 = varint::encode(length, rest)?;
   // n0 and n1 are each ≤ 8 (max varint wire size); their sum cannot overflow usize.
   Ok(n0.saturating_add(n1))
+}
+
+/// Encodes a frame header (`type` + `length`) into `out`, returning bytes written.
+#[inline]
+pub fn encode_header(ty: FrameType, length: u64, out: &mut [u8]) -> Result<usize, FrameError> {
+  encode_header_raw(ty.code(), length, out)
 }
 
 /// Decodes a frame header from the front of `input`: (bytes consumed, header).
@@ -306,15 +306,15 @@ pub fn encode_priority_update(
   priority: Priority,
   out: &mut [u8],
 ) -> Result<usize, FrameError> {
-  let (ty, id) = match target {
+  let (ty_code, id) = match target {
     PriorityTarget::Request(sid) => {
       let raw = sid.get();
       if (raw & 0x03) != 0 {
         return Err(FrameError::InvalidElementId);
       }
-      (FrameType::PriorityUpdateRequest, raw)
+      (PRIORITY_UPDATE_REQUEST_FRAME_TYPE, raw)
     }
-    PriorityTarget::Push(pid) => (FrameType::PriorityUpdatePush, pid),
+    PriorityTarget::Push(pid) => (PRIORITY_UPDATE_PUSH_FRAME_TYPE, pid),
   };
   if id > varint::MAX {
     return Err(FrameError::Varint(VarintError::TooLarge));
@@ -324,7 +324,7 @@ pub fn encode_priority_update(
   let payload_len = id_len.saturating_add(prio_len);
   let payload_len64 = u64::try_from(payload_len).map_err(|_| VarintError::TooLarge)?;
   let out_len = out.len();
-  let at = encode_header(ty, payload_len64, out)?;
+  let at = encode_header_raw(ty_code, payload_len64, out)?;
   let id_dst = out.get_mut(at..).ok_or_else(|| {
     VarintError::Buffer(crate::error::BufferTooSmallDetail::new(
       at.saturating_add(payload_len),

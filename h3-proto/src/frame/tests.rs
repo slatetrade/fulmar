@@ -136,7 +136,6 @@ fn goaway_frame_roundtrips_at_every_varint_width() {
     assert_eq!(decode_goaway(&buf[consumed..n]), Ok(id), "id {id}");
   }
   assert_eq!(FrameType::GoAway.code(), 0x07);
-  assert_eq!(FrameType::GoAway.as_str(), "GOAWAY");
 }
 
 #[test]
@@ -166,25 +165,21 @@ fn goaway_encode_rejects_an_id_past_the_varint_range_and_a_short_buffer() {
 #[test]
 fn origin_and_priority_update_frame_types_decode() {
   let mut buf = [0u8; 32];
-  for (ty, expected_kind, expected_code, expected_name) in [
-    (FrameType::Origin, FrameKind::Origin, 0x0c, "ORIGIN"),
+  for (code, expected_kind, expected_name) in [
+    (ORIGIN_FRAME_TYPE, FrameKind::Origin, "ORIGIN"),
     (
-      FrameType::PriorityUpdateRequest,
+      PRIORITY_UPDATE_REQUEST_FRAME_TYPE,
       FrameKind::PriorityUpdateRequest,
-      0xf0700,
       "PRIORITY_UPDATE_REQUEST",
     ),
     (
-      FrameType::PriorityUpdatePush,
+      PRIORITY_UPDATE_PUSH_FRAME_TYPE,
       FrameKind::PriorityUpdatePush,
-      0xf0701,
       "PRIORITY_UPDATE_PUSH",
     ),
   ] {
-    assert_eq!(ty.code(), expected_code);
-    assert_eq!(ty.as_str(), expected_name);
     assert_eq!(expected_kind.as_str(), expected_name);
-    let n = encode_header(ty, 5, &mut buf).unwrap();
+    let n = encode_header_raw(code, 5, &mut buf).unwrap();
     let (consumed, hdr) = decode_header(&buf[..n]).unwrap();
     assert_eq!(consumed, n);
     assert_eq!(hdr.kind(), expected_kind);

@@ -87,10 +87,22 @@ impl Scan {
 enum StatusClass {
   /// An interim informational status (`100..=199`, RFC 9110 §15.2).
   Interim,
-  /// A final status (`200..=599`).
-  Final,
+  /// A successful final status (`200..=299`).
+  Final2xx,
+  /// A non-2xx final status (`300..=599`).
+  FinalOther,
   /// Not exactly three ASCII digits, or three digits outside `100..=599`.
   Invalid,
+}
+
+/// Summary of validated section semantics returned to the connection layer
+/// without retaining borrows into the decoded field section.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct ValidatedSection {
+  /// Whether `:method` was `CONNECT` (for request sections).
+  pub(crate) is_connect: bool,
+  /// Whether `:status` was in the `2xx` (`200..=299`) class (for response sections).
+  pub(crate) is_2xx: bool,
 }
 
 /// Validates a decoded field section for `kind`, draining `headers`. Returns
@@ -111,17 +123,18 @@ enum StatusClass {
 ///   be lowercase;
 /// - **Trailers:** no pseudo-headers; no connection-specific fields.
 pub fn validate(kind: MessageKind, headers: &mut HeaderSet<'_>) -> Result<(), H3Error> {
-  validate_with(kind, headers, crate::qpack::QpackError::to_h3)
+  validate_with(kind, headers, crate::qpack::QpackError::to_h3).map(|_| ())
 }
 
 /// Connection-layer sibling of [`validate`]: maps local decoder limits
 /// (`QpackError::Buffer`, `QpackError::InvalidString`) to [`H3Error::ExcessiveLoad`]
 /// while keeping peer QPACK wire decompression violations as
-/// [`H3Error::QpackDecompressionFailed`].
+/// [`H3Error::QpackDecompressionFailed`], and returns the validated CONNECT/2xx
+/// summary needed for RFC 9114 §4.4 tunnel placement checks.
 pub(crate) fn validate_connection(
   kind: MessageKind,
   headers: &mut HeaderSet<'_>,
-) -> Result<(), H3Error> {
+) -> Result<ValidatedSection, H3Error> {
   validate_with(kind, headers, crate::qpack::QpackError::to_connection_h3)
 }
 
@@ -129,7 +142,7 @@ fn validate_with(
   kind: MessageKind,
   headers: &mut HeaderSet<'_>,
   map_qpack: fn(crate::qpack::QpackError) -> H3Error,
-) -> Result<(), H3Error> {
+) -> Result<ValidatedSection, H3Error> {
   let mut scan = Scan::default();
   let mut stream_err: Option<H3Error> = None;
   loop {
@@ -174,7 +187,11 @@ fn validate_with(
   if let Some(err) = stream_err {
     return Err(err);
   }
-  finish(&scan, kind)
+  finish(&scan, kind)?;
+  Ok(ValidatedSection {
+    is_connect: scan.method == Some(true),
+    is_2xx: scan.status == Some(StatusClass::Final2xx),
+  })
 }
 
 /// The shared finalizer for a completed [`Scan`]: the duplicate-pseudo check then
@@ -245,6 +262,11 @@ impl OutboundScan {
       }
       self.scan.saw_regular = true;
     }
+  }
+
+  /// Whether `:method` observed in this outbound section was `CONNECT`.
+  pub(crate) const fn is_connect(&self) -> bool {
+    matches!(self.scan.method, Some(true))
   }
 
   /// Finalizes the accumulated scan for `kind`: any latched inline field-rule
@@ -319,7 +341,8 @@ fn classify_status(value: &str) -> StatusClass {
   // The leading digit alone determines the class for an in-shape three-digit code.
   match d0 {
     b'1' => StatusClass::Interim,
-    b'2'..=b'5' => StatusClass::Final,
+    b'2' => StatusClass::Final2xx,
+    b'3'..=b'5' => StatusClass::FinalOther,
     // `0xx` (`< 100`, incl. leading-zero `099`) and `6xx`–`9xx` (`> 599`).
     _ => StatusClass::Invalid,
   }
@@ -336,7 +359,7 @@ fn classify_status(value: &str) -> StatusClass {
 pub fn status_class_is_interim(value: &str) -> Option<bool> {
   match classify_status(value) {
     StatusClass::Interim => Some(true),
-    StatusClass::Final => Some(false),
+    StatusClass::Final2xx | StatusClass::FinalOther => Some(false),
     StatusClass::Invalid => None,
   }
 }

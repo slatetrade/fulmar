@@ -14644,7 +14644,8 @@ fn origin_role_and_malformed_rejections() {
     payload.extend_from_slice(raw);
   }
   let mut hdr_buf = [0u8; 8];
-  let hlen = frame::encode_header(FrameType::Origin, payload.len() as u64, &mut hdr_buf).unwrap();
+  let hlen =
+    frame::encode_header_raw(frame::ORIGIN_FRAME_TYPE, payload.len() as u64, &mut hdr_buf).unwrap();
   let mut skip_wire = Vec::from([0x00u8, 0x04, 0x00]);
   skip_wire.extend_from_slice(&hdr_buf[..hlen]);
   skip_wire.extend_from_slice(&payload);
@@ -14683,7 +14684,7 @@ fn origin_role_and_malformed_rejections() {
   // Synthesize a response: 200 HEADERS + empty ORIGIN(0x0c, 0x00) + DATA("ok").
   let mut resp_wire = Vec::new();
   let mut qbuf = [0u8; 64];
-  let qlen = qpack::encode_field_section(&[(":status", "200")][..], &mut qbuf).unwrap();
+  let qlen = qpack::encode_field_section([(":status", "200")].into_iter(), &mut qbuf).unwrap();
   let mut fh = [0u8; 8];
   let fhlen = frame::encode_header(FrameType::Headers, qlen as u64, &mut fh).unwrap();
   resp_wire.extend_from_slice(&fh[..fhlen]);
@@ -14699,7 +14700,7 @@ fn origin_role_and_malformed_rejections() {
       .unwrap();
     while let Some(frame) = frames.next().unwrap() {
       match frame {
-        Frame::Response(_) => saw_resp = true,
+        Frame::Response { .. } => saw_resp = true,
         Frame::Data(chunk) => body.extend_from_slice(chunk),
         _ => {}
       }
@@ -14784,8 +14785,12 @@ fn client_priority_update_roundtrips_and_handles_edge_cases() {
 
   // Malformed Priority Field Value (trailing comma) is ignored per RFC 9218 §7.1.
   let mut malformed_frame = [0u8; 32];
-  let hlen =
-    frame::encode_header(FrameType::PriorityUpdateRequest, 5, &mut malformed_frame).unwrap();
+  let hlen = frame::encode_header_raw(
+    frame::PRIORITY_UPDATE_REQUEST_FRAME_TYPE,
+    5,
+    &mut malformed_frame,
+  )
+  .unwrap();
   malformed_frame[hlen..hlen + 5].copy_from_slice(b"\x08u=1,");
   {
     let mut f = server
@@ -14799,8 +14804,8 @@ fn client_priority_update_roundtrips_and_handles_edge_cases() {
   // Unknown extension parameters and invalid urgency ignored; valid incremental kept.
   let payload = b"\x0cu=9, x-ext=(1 2), i";
   let mut ext_frame = [0u8; 64];
-  let hlen = frame::encode_header(
-    FrameType::PriorityUpdateRequest,
+  let hlen = frame::encode_header_raw(
+    frame::PRIORITY_UPDATE_REQUEST_FRAME_TYPE,
     payload.len() as u64,
     &mut ext_frame,
   )
@@ -14864,7 +14869,8 @@ fn priority_update_role_placement_and_id_errors() {
   server2.start().unwrap();
   let mut bad_id_wire = Vec::from([0x00u8, 0x04, 0x00]);
   let mut bad_hdr = [0u8; 16];
-  let hlen = frame::encode_header(FrameType::PriorityUpdateRequest, 4, &mut bad_hdr).unwrap();
+  let hlen =
+    frame::encode_header_raw(frame::PRIORITY_UPDATE_REQUEST_FRAME_TYPE, 4, &mut bad_hdr).unwrap();
   bad_id_wire.extend_from_slice(&bad_hdr[..hlen]);
   bad_id_wire.extend_from_slice(b"\x02u=1");
   assert_eq!(
@@ -14896,7 +14902,8 @@ fn priority_update_role_placement_and_id_errors() {
   let mut server4 = Connection::<Server, General>::new();
   server4.start().unwrap();
   let mut empty_wire = Vec::from([0x00u8, 0x04, 0x00]);
-  let hlen = frame::encode_header(FrameType::PriorityUpdateRequest, 0, &mut bad_hdr).unwrap();
+  let hlen =
+    frame::encode_header_raw(frame::PRIORITY_UPDATE_REQUEST_FRAME_TYPE, 0, &mut bad_hdr).unwrap();
   empty_wire.extend_from_slice(&bad_hdr[..hlen]);
   assert_eq!(
     server4
@@ -14966,19 +14973,21 @@ fn origin_deduplicates_across_65_frames_and_when_retained_buffer_is_full() {
   let mut scratch = [0u8; 256];
   let mut buf = [0u8; 128];
 
-  // 65 separate ORIGIN frames all advertising the same origin (with case
-  // variants) retain a single entry and never hit ExcessiveLoad.
+  // 65 separate ORIGIN frames all advertising the same canonical origin
+  // (interleaved with raw non-canonical uppercase frames) retain a single entry
+  // and never hit ExcessiveLoad.
   let mut c = Connection::<Client, General>::new();
   c.start().unwrap();
   let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
   for i in 0..65usize {
-    let origin = if i % 2 == 0 {
-      "https://a.example"
+    if i % 2 == 0 {
+      let n = origin::encode_origin_frame(["https://a.example"], &mut buf).unwrap();
+      wire.extend_from_slice(&buf[..n]);
     } else {
-      "HTTPS://A.EXAMPLE"
-    };
-    let n = origin::encode_origin_frame([origin], &mut buf).unwrap();
-    wire.extend_from_slice(&buf[..n]);
+      let raw = b"HTTPS://B.EXAMPLE";
+      wire.extend_from_slice(&[0x0c, (2 + raw.len()) as u8, 0x00, raw.len() as u8]);
+      wire.extend_from_slice(raw);
+    }
   }
   for chunk in wire.chunks(1) {
     let mut f = c
@@ -15117,6 +15126,224 @@ fn goaway_not_starved_by_continuous_priority_updates() {
     saw_goaway,
     "Event::GoAway must not be starved by continuous PRIORITY_UPDATE frames"
   );
+}
+
+#[test]
+fn same_target_priority_update_coalesces_to_newest_in_1_slot_and_default_queues() {
+  let mut scratch = [0u8; 256];
+  let mut f1 = [0u8; 32];
+  let mut f2 = [0u8; 32];
+  let n1 = frame::encode_priority_update(
+    PriorityTarget::Request(StreamId::new(0)),
+    Priority::new(7, false).unwrap(),
+    &mut f1,
+  )
+  .unwrap();
+  let n2 = frame::encode_priority_update(
+    PriorityTarget::Request(StreamId::new(0)),
+    Priority::new(0, true).unwrap(),
+    &mut f2,
+  )
+  .unwrap();
+
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  wire.extend_from_slice(&f1[..n1]);
+  wire.extend_from_slice(&f2[..n2]);
+
+  // 1-slot caller-provided queue: second update for stream 0 replaces u=7 with u=0, i.
+  let mut req_buf = std::vec![0u8; HDR_CAP];
+  let mut ctrl_buf = std::vec![0u8; CTRL_CAP];
+  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+  let mut event_slots = [None; 1];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+  let mut server = BorrowedConnection::<Server, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  server.start().unwrap();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_request(
+      StreamId::new(0),
+      Priority::new(0, true).unwrap()
+    )))
+  );
+  assert_eq!(server.poll_event(), None);
+}
+
+#[test]
+fn goaway_never_delays_queued_lifecycle_events_behind_advisory() {
+  let mut scratch = [0u8; 256];
+  let mut h = Harness::<Tunnel>::new();
+  h.exchange_settings();
+
+  // Client sends PRIORITY_UPDATE first, then CONNECT request, then server
+  // accepts (queue has [PriorityUpdate, Established]), then client sends
+  // decreasing GOAWAY(8) and GOAWAY(4).
+  let mut pbuf = [0u8; 32];
+  let plen = frame::encode_priority_update(
+    PriorityTarget::Request(StreamId::new(0)),
+    Priority::new(2, false).unwrap(),
+    &mut pbuf,
+  )
+  .unwrap();
+  {
+    let mut f = h
+      .server
+      .handle_stream(StreamId::new(2), &pbuf[..plen], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  h.client.open_with(&CONNECT_REQUEST[..]).unwrap();
+  let req_wire = h.client.poll_transmit().unwrap().bytes().to_vec();
+  h.server
+    .provide_stream(StreamRole::Request, StreamId::new(0));
+  {
+    let mut f = h
+      .server
+      .handle_stream(StreamId::new(0), &req_wire, &mut scratch)
+      .unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    assert!(f.next().unwrap().is_none());
+  }
+  h.server.accept_with(&RESPONSE[..]).unwrap();
+  // Client sends GOAWAY(8) on control stream.
+  {
+    let mut f = h
+      .server
+      .handle_stream(StreamId::new(2), &[0x07, 0x01, 0x08], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Poll 1 MUST deliver Established ahead of GOAWAY despite PriorityUpdate at head!
+  assert_eq!(h.server.poll_event(), Some(Event::Established));
+  // Decreasing GOAWAY(4) arrives: next poll delivers GoAway(4), then PriorityUpdate.
+  {
+    let mut f = h
+      .server
+      .handle_stream(StreamId::new(2), &[0x07, 0x01, 0x04], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(h.server.poll_event(), Some(Event::GoAway(4)));
+  assert!(matches!(
+    h.server.poll_event(),
+    Some(Event::PriorityUpdate(_))
+  ));
+}
+
+#[test]
+fn established_connect_tunnel_rejects_origin_on_next_and_drop_drain() {
+  let mut scratch = [0u8; 256];
+  // Case 1: Live `Frames::next` on established CONNECT tunnel rejects ORIGIN.
+  let mut h = Harness::<Tunnel>::new();
+  h.run_until_established();
+  {
+    let mut frames = h
+      .server
+      .handle_stream(
+        StreamId::new(0),
+        &[0x0c, 0x00, 0x00, 0x02, b'h', b'i'],
+        &mut scratch,
+      )
+      .unwrap();
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(h.server.is_failed());
+  assert_eq!(
+    h.server.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+
+  // Case 2: Drop-draining `Frames` on established CONNECT tunnel also rejects ORIGIN.
+  let mut h2 = Harness::<Tunnel>::new();
+  h2.run_until_established();
+  {
+    let _frames = h2
+      .server
+      .handle_stream(StreamId::new(0), &[0x0c, 0x00], &mut scratch)
+      .unwrap();
+  }
+  assert!(h2.server.is_failed());
+  assert_eq!(
+    h2.server.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+}
+
+#[test]
+fn remove_peer_origin_after_421_allows_readvertisement_including_mid_fragment() {
+  let mut scratch = [0u8; 256];
+  // 22-byte control buffer fits exactly `https://a` (11B) + `https://b` (11B).
+  let mut req_buf = std::vec![0u8; HDR_CAP];
+  let mut ctrl_buf = [0u8; 22];
+  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+  let mut event_slots = [None; 8];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+  let mut client = BorrowedConnection::<Client, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  client.start().unwrap();
+
+  let mut fbuf = [0u8; 64];
+  let n_ab = origin::encode_origin_frame(["https://a", "https://b"], &mut fbuf).unwrap();
+  let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+  init.extend_from_slice(&fbuf[..n_ab]);
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &init, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(matches!(
+    client.poll_event(),
+    Some(Event::Origin(info)) if info.count() == 2
+  ));
+
+  // Start feeding a re-advertisement of `https://a` while the 22-byte buffer is
+  // completely full, split mid-entry at byte 5 (`https`).
+  let n_a = origin::encode_origin_frame(["https://a"], &mut fbuf).unwrap();
+  let split = 4 + 5; // 2-byte frame hdr + 2-byte entry len + 5 body bytes ("https")
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[..split], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Driver handles HTTP 421 and removes `https://a` mid-fragment!
+  assert!(client.remove_peer_origin("https://a"));
+  assert!(!client.remove_peer_origin("https://a"));
+  let mid: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(mid, ["https://b"]);
+
+  // Finish feeding the remaining bytes of the re-advertisement of `https://a`:
+  // must re-add `https://a` cleanly without ExcessiveLoad or corruption!
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[split..n_a], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  assert!(matches!(
+    client.poll_event(),
+    Some(Event::Origin(info)) if info.count() == 2
+  ));
+  let after: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(after, ["https://b", "https://a"]);
 }
 
 #[test]

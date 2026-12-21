@@ -421,8 +421,8 @@ pub enum Event {
 }
 
 const _: () = assert!(
-  core::mem::size_of::<Event>() == 16,
-  "Event must stay compact (16 bytes) across all tiers"
+  core::mem::size_of::<Event>() <= 16,
+  "Event must stay compact (<= 16 bytes) across all tiers and target architectures"
 );
 
 #[cfg(test)]

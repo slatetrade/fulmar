@@ -133,19 +133,93 @@ impl<B> BoundedQueue<'_, Event, B>
 where
   B: AsMut<[Option<Event>]>,
 {
-  /// Whether the queue is empty or its front item is an advisory
-  /// [`Event::PriorityUpdate`], so out-of-band shutdown notifications
-  /// (`Event::GoAway`) cannot be starved by continuous priority updates while
-  /// preserving FIFO delivery for lifecycle events (`Established`,
-  /// `PeerClosed`, `Reset`).
-  pub(crate) fn front_is_empty_or_advisory(&mut self) -> bool {
-    if self.len == 0 {
-      return true;
+  /// Removes and returns the oldest non-advisory lifecycle event anywhere in
+  /// the ring (`Established`, `PeerClosed`, `Reset`) while preserving FIFO
+  /// ordering among all remaining items. Returns `None` when the queue is empty
+  /// or holds only advisory [`Event::PriorityUpdate`] items.
+  ///
+  /// Used by `Connection::poll_event` when `goaway_event_due` is armed so
+  /// queued lifecycle events are never delayed behind repeated GOAWAYs AND
+  /// continuous priority updates cannot starve GOAWAY delivery.
+  pub(crate) fn pop_lifecycle(&mut self) -> Option<Event> {
+    let capacity = self.slots.as_mut().len();
+    if capacity == 0 || self.len == 0 {
+      return None;
     }
-    matches!(
-      self.slots.as_mut().get(self.head).copied().flatten(),
-      Some(Event::PriorityUpdate(_))
-    )
+    let mut found: Option<(usize, Event)> = None;
+    for offset in 0..self.len {
+      let idx = wrap_add(self.head, offset, capacity);
+      if let Some(ev) = self.slots.as_mut().get(idx).copied().flatten()
+        && !matches!(ev, Event::PriorityUpdate(_))
+      {
+        found = Some((offset, ev));
+        break;
+      }
+    }
+    let (victim_offset, ev) = found?;
+    let last_offset = self.len.saturating_sub(1);
+    for offset in victim_offset..last_offset {
+      let dst_idx = wrap_add(self.head, offset, capacity);
+      let src_idx = wrap_add(self.head, offset.saturating_add(1), capacity);
+      let next_val = self.slots.as_mut().get(src_idx).copied().flatten();
+      if let Some(slot) = self.slots.as_mut().get_mut(dst_idx) {
+        *slot = next_val;
+      }
+    }
+    let tail_idx = wrap_add(self.head, last_offset, capacity);
+    if let Some(slot) = self.slots.as_mut().get_mut(tail_idx) {
+      *slot = None;
+    }
+    self.len = last_offset;
+    Some(ev)
+  }
+
+  /// Enqueues an advisory [`Event::PriorityUpdate`], coalescing in place if an
+  /// update for the same target is already queued so the newest priority is
+  /// always retained (RFC 9218 §7), or evicting the oldest advisory when full
+  /// without ever displacing a lifecycle event.
+  pub(crate) fn push_priority_update(&mut self, update: crate::event::PriorityUpdate) {
+    let capacity = self.slots.as_mut().len();
+    if capacity == 0 {
+      return;
+    }
+    let target = update.target();
+    let mut oldest_advisory: Option<usize> = None;
+    for offset in 0..self.len {
+      let idx = wrap_add(self.head, offset, capacity);
+      if let Some(Event::PriorityUpdate(existing)) = self.slots.as_mut().get(idx).copied().flatten()
+      {
+        if existing.target() == target {
+          if let Some(slot) = self.slots.as_mut().get_mut(idx) {
+            *slot = Some(Event::PriorityUpdate(update));
+          }
+          return;
+        }
+        oldest_advisory.get_or_insert(offset);
+      }
+    }
+    if self.len < capacity {
+      let _ = self.push(Event::PriorityUpdate(update));
+      return;
+    }
+    // Queue is full and no matching target exists: evict the oldest advisory
+    // (never a lifecycle event) and append the newest priority update.
+    let Some(victim_offset) = oldest_advisory else {
+      return;
+    };
+    let last_offset = self.len.saturating_sub(1);
+    for offset in victim_offset..last_offset {
+      let dst_idx = wrap_add(self.head, offset, capacity);
+      let src_idx = wrap_add(self.head, offset.saturating_add(1), capacity);
+      let next_val = self.slots.as_mut().get(src_idx).copied().flatten();
+      if let Some(slot) = self.slots.as_mut().get_mut(dst_idx) {
+        *slot = next_val;
+      }
+    }
+    let tail_idx = wrap_add(self.head, last_offset, capacity);
+    if let Some(slot) = self.slots.as_mut().get_mut(tail_idx) {
+      *slot = Some(Event::PriorityUpdate(update));
+    }
   }
 
   /// Pushes a non-advisory lifecycle event (`Established`, `PeerClosed`,

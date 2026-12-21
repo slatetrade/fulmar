@@ -9,7 +9,7 @@
 
 use crate::{
   error::{BufferTooSmallDetail, TruncatedDetail},
-  frame::{self, FrameError, FrameType},
+  frame::{self, FrameError, ORIGIN_FRAME_TYPE},
   varint,
 };
 
@@ -80,8 +80,7 @@ enum SchemeTag {
 impl SchemeTag {
   #[inline]
   const fn advance(self, b: u8) -> Self {
-    let lower = b.to_ascii_lowercase();
-    match (self, lower) {
+    match (self, b) {
       (Self::Start, b'h') => Self::H,
       (Self::Start, b'w') => Self::W,
       (Self::H, b't') => Self::Ht,
@@ -213,7 +212,8 @@ impl OriginValidator {
     }
     match self.state {
       OriginValState::SchemeFirst => {
-        if b.is_ascii_alphabetic() {
+        // RFC 6454 §4 / §6.2: canonical ASCII origin scheme is lowercase.
+        if b.is_ascii_lowercase() {
           self.scheme_tag = self.scheme_tag.advance(b);
           self.state = OriginValState::SchemeRest;
         } else {
@@ -223,7 +223,7 @@ impl OriginValidator {
       OriginValState::SchemeRest => {
         if b == b':' {
           self.state = OriginValState::Slash1;
-        } else if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.') {
           self.scheme_tag = self.scheme_tag.advance(b);
         } else {
           self.state = OriginValState::Invalid;
@@ -282,18 +282,19 @@ impl OriginValidator {
         };
       }
       OriginValState::IpLitStart => {
-        if matches!(b, b'v' | b'V') {
+        // RFC 6454 §4 / RFC 5952 §4.3: canonical IPv6 hex and IPvFuture tag are lowercase.
+        if b == b'v' {
           self.state = OriginValState::IpFutVerFirst;
         } else if b == b':' {
           self.state = OriginValState::Ipv6LeadColon;
-        } else if b.is_ascii_hexdigit() {
+        } else if is_lower_hexdigit(b) {
           self.start_ipv6_group(b);
         } else {
           self.state = OriginValState::Invalid;
         }
       }
       OriginValState::IpFutVerFirst => {
-        self.state = if b.is_ascii_hexdigit() {
+        self.state = if is_lower_hexdigit(b) {
           OriginValState::IpFutVerRest
         } else {
           OriginValState::Invalid
@@ -302,7 +303,7 @@ impl OriginValidator {
       OriginValState::IpFutVerRest => {
         if b == b'.' {
           self.state = OriginValState::IpFutTailFirst;
-        } else if !b.is_ascii_hexdigit() {
+        } else if !is_lower_hexdigit(b) {
           self.state = OriginValState::Invalid;
         }
       }
@@ -331,7 +332,7 @@ impl OriginValidator {
       OriginValState::Ipv6AfterDoubleColon => {
         if b == b']' {
           self.state = OriginValState::AfterBracket;
-        } else if b.is_ascii_hexdigit() {
+        } else if is_lower_hexdigit(b) {
           self.start_ipv6_group(b);
         } else {
           self.state = OriginValState::Invalid;
@@ -345,14 +346,14 @@ impl OriginValidator {
             self.flags |= FLAG_COMPRESSED;
             self.state = OriginValState::Ipv6AfterDoubleColon;
           }
-        } else if b.is_ascii_hexdigit() {
+        } else if is_lower_hexdigit(b) {
           self.start_ipv6_group(b);
         } else {
           self.state = OriginValState::Invalid;
         }
       }
       OriginValState::Ipv6Group => {
-        if b.is_ascii_hexdigit() {
+        if is_lower_hexdigit(b) {
           if self.count_b >= 4 {
             self.state = OriginValState::Invalid;
           } else {
@@ -496,10 +497,18 @@ impl OriginValidator {
   }
 }
 
-/// RFC 3986 §3.2.2 `unreserved / sub-delims` byte permitted in `reg-name`.
+/// Lowercase ASCII hexadecimal digit (`0-9`, `a-f`).
+#[inline]
+const fn is_lower_hexdigit(b: u8) -> bool {
+  matches!(b, b'0'..=b'9' | b'a'..=b'f')
+}
+
+/// Canonical lowercase RFC 3986 §3.2.2 `unreserved / sub-delims` byte permitted
+/// in an RFC 6454 §4 / §6.2 ASCII origin host.
 #[inline]
 const fn is_reg_name_byte(b: u8) -> bool {
-  b.is_ascii_alphanumeric()
+  b.is_ascii_lowercase()
+    || b.is_ascii_digit()
     || matches!(
       b,
       b'-'
@@ -733,7 +742,7 @@ where
     encode_origin_payload(origins, workspace)?
   };
   let plen64 = u64::try_from(payload_len).map_err(|_| OriginError::PayloadTooLarge)?;
-  let hdr_len = varint::len_of(FrameType::Origin.code()).saturating_add(varint::len_of(plen64));
+  let hdr_len = varint::len_of(ORIGIN_FRAME_TYPE).saturating_add(varint::len_of(plen64));
   let frame_len = hdr_len
     .checked_add(payload_len)
     .ok_or(OriginError::PayloadTooLarge)?;
@@ -753,7 +762,7 @@ where
     }
     out.copy_within(MIN_HDR..src_end, hdr_len);
   }
-  let written_hdr = frame::encode_header(FrameType::Origin, plen64, out)?;
+  let written_hdr = frame::encode_header_raw(ORIGIN_FRAME_TYPE, plen64, out)?;
   if written_hdr != hdr_len {
     return Err(OriginError::PayloadTooLarge);
   }

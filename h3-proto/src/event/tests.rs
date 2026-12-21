@@ -276,7 +276,7 @@ fn transmit_debug_prints_lengths_and_no_frame_bytes() {
 fn origin_and_priority_update_events_are_compact_and_fallible() {
   use http_semantics::priority::Priority;
 
-  assert_eq!(core::mem::size_of::<Event>(), 16);
+  assert!(core::mem::size_of::<Event>() <= 16);
 
   let info = OriginInfo::new(2, 40);
   assert_eq!(info.count(), 2);
