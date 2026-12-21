@@ -7494,13 +7494,6 @@ where
   Mo: Mode,
   St: StreamStore<StreamEntry<'req, ReqBuf>>,
 {
-  /// Reports that the driver wrote `n` bytes of the transmit last returned by
-  /// [`poll_transmit`](Self::poll_transmit) — a partial QUIC `writev`. The next
-  /// `poll_transmit` re-yields that transmit's remaining segments (re-sliced past
-  /// the `n` already-written bytes); the transmit is only dropped once every byte
-  /// is written. A `poll_transmit` with no intervening `consume_transmit`
-  /// acknowledges the previous transmit as fully written (the "driver re-polls"
-  /// model). Calling this with no transmit in flight is a no-op.
   /// Clears zero-progress stall markers across all transmit channels after any
   /// channel makes positive forward progress.
   fn clear_tx_stalls(&mut self) {
@@ -7513,6 +7506,13 @@ where
     }
   }
 
+  /// Reports that the driver wrote `n` bytes of the transmit last returned by
+  /// [`poll_transmit`](Self::poll_transmit) — a partial QUIC `writev`. The next
+  /// `poll_transmit` re-yields that transmit's remaining segments (re-sliced past
+  /// the `n` already-written bytes); the transmit is only dropped once every byte
+  /// is written. A `poll_transmit` with no intervening `consume_transmit`
+  /// acknowledges the previous transmit as fully written (the "driver re-polls"
+  /// model). Calling this with no transmit in flight is a no-op.
   pub fn consume_transmit(&mut self, n: usize) {
     if self.phase.is_failed() {
       self.last_tx = LastTransmit::None;
