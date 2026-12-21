@@ -15,10 +15,10 @@
 //! pass.
 
 use super::{
-  LineEnd, delimit_line, delimit_line_scan, malformed,
+  LineEnd, StrictErrorAction, classify_strict_line_error, delimit_line, delimit_line_scan,
+  malformed,
   swar::{self, Scan, WithScan},
-  unchecked::{BoundedCursor, CursorEmptyLine},
-  validate_field_line,
+  unchecked::{BoundedCursor, CursorEmptyLine, StrictStopKind},
   view::HeadView,
 };
 use crate::{error::H1Error, grammar::Expectations};
@@ -367,35 +367,30 @@ fn finish_overflow_from_buffer<T>(
 }
 
 /// Cold error classifier for a field line in `scan_head_from_buffer` that left
-/// the fast cursor path: delimits the line first (preserving bare CR/LF and
-/// partial precedence), runs the shared RFC 9112 §5 validator for exact
-/// diagnostic and offset parity, and defers the resulting field error until the
-/// empty line arrives.
+/// the fast cursor path: classifies the recorded stop point in one forward pass
+/// without rescanning already-validated bytes and defers the resulting field
+/// error until the empty line arrives.
 #[cold]
 #[inline(never)]
 fn finish_invalid_from_buffer<T>(
   bounded: &[u8],
   input_len: usize,
-  at: usize,
+  stop_at: usize,
+  stop_kind: StrictStopKind,
   first: bool,
 ) -> Result<Option<T>, H1Error> {
-  let rest = bounded.get(at..).unwrap_or_default();
-  match delimit_line(rest) {
-    LineEnd::Crlf { body, end } => {
-      let err = match validate_field_line(body, at, first, swar::Tier::current()) {
-        Err(err) => err,
-        Ok(_) => malformed(at, BARE_CR_OR_LF),
-      };
-      defer_scan_error(bounded, input_len, at.saturating_add(end), err)
-    }
-    LineEnd::Partial => {
+  match classify_strict_line_error(bounded, stop_at, stop_kind, first) {
+    StrictErrorAction::BareCrLf(at) => Err(malformed(at, BARE_CR_OR_LF)),
+    StrictErrorAction::Partial => {
       if input_len >= MAX_HEAD_BYTES {
         Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
       } else {
         Ok(None)
       }
     }
-    LineEnd::Bare(offset) => Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+    StrictErrorAction::Deferred { next_at, err } => {
+      defer_scan_error(bounded, input_len, next_at, err)
+    }
   }
 }
 
@@ -419,20 +414,19 @@ fn finish_overflow_head_block<T>(head: &[u8], at: usize) -> Result<T, H1Error> {
 /// left the fast cursor path.
 #[cold]
 #[inline(never)]
-fn finish_invalid_head_block<T>(head: &[u8], at: usize, first: bool) -> Result<T, H1Error> {
-  let rest = head.get(at..).unwrap_or_default();
-  match delimit_line(rest) {
-    LineEnd::Crlf { body, .. } => {
-      match validate_field_line(body, at, first, swar::Tier::current()) {
-        Err(err) => Err(err),
-        Ok(_) => Err(malformed(at, BARE_CR_OR_LF)),
-      }
-    }
-    LineEnd::Partial => Err(malformed(
+fn finish_invalid_head_block<T>(
+  head: &[u8],
+  stop_at: usize,
+  stop_kind: StrictStopKind,
+  first: bool,
+) -> Result<T, H1Error> {
+  match classify_strict_line_error(head, stop_at, stop_kind, first) {
+    StrictErrorAction::BareCrLf(at) => Err(malformed(at, BARE_CR_OR_LF)),
+    StrictErrorAction::Partial => Err(malformed(
       head.len(),
       "head does not end with an empty line",
     )),
-    LineEnd::Bare(offset) => Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+    StrictErrorAction::Deferred { err, .. } => Err(err),
   }
 }
 
@@ -504,17 +498,15 @@ pub(crate) fn scan_head_from_buffer(
           return finish_overflow_from_buffer(cursor.bounded(), input.len(), cursor.pos());
         }
 
-        let Some(field) = cursor.step_strict_line(
-          |rest| scan.skip_tchar(rest),
-          |val_rest| scan.skip_field_content(val_rest),
-        ) else {
-          if cursor.is_at_end() {
+        let Some(field) = cursor.step_strict_line(scan) else {
+          if cursor.is_partial_stop() {
             break;
           }
           return finish_invalid_from_buffer(
             cursor.bounded(),
             input.len(),
             cursor.pos(),
+            cursor.stop_kind(),
             field_count == 0,
           );
         };
@@ -630,17 +622,19 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
           return finish_overflow_head_block(head, cursor.pos());
         }
 
-        let Some(field) = cursor.step_strict_line(
-          |rest| scan.skip_tchar(rest),
-          |val_rest| scan.skip_field_content(val_rest),
-        ) else {
-          if cursor.is_at_end() {
+        let Some(field) = cursor.step_strict_line(scan) else {
+          if cursor.is_partial_stop() {
             return Err(malformed(
               head.len(),
               "head does not end with an empty line",
             ));
           }
-          return finish_invalid_head_block(head, cursor.pos(), field_count == 0);
+          return finish_invalid_head_block(
+            head,
+            cursor.pos(),
+            cursor.stop_kind(),
+            field_count == 0,
+          );
         };
         record_key_field(
           field.name,

@@ -21,11 +21,10 @@ use super::chunked::{
 use crate::{
   error::H1Error,
   head::{
-    HeaderField, HeaderSlots, LineEnd, MAX_HEAD_BYTES, MAX_HEADERS, ParsedHeaders, delimit_line,
-    malformed,
+    HeaderField, HeaderSlots, LineEnd, MAX_HEAD_BYTES, MAX_HEADERS, ParsedHeaders,
+    StrictErrorAction, classify_strict_line_error, delimit_line, malformed,
     swar::{self, Scan, WithScan},
-    unchecked::{self, BoundSpans, ChunkDataSplit, EmptyLineOutcome, FinishedHead},
-    validate_field_line,
+    unchecked::{self, BoundSpans, ChunkDataSplit, EmptyLineOutcome, FinishedHead, StrictStopKind},
   },
 };
 
@@ -434,39 +433,31 @@ fn finish_overflow_trailer<T>(
 }
 
 /// Cold handler for a trailer line that left the single-pass cursor fast
-/// path: delimits the line first so bare CR/LF, `HeadTooLarge`, and incomplete
-/// lines take precedence, runs the shared RFC 9112 §5 field validator for
-/// exact diagnostics and byte-offset parity, and defers the resulting field
-/// error until the terminating empty line.
+/// path: classifies the recorded stop point in one forward pass without
+/// rescanning already-validated bytes and defers the resulting field error
+/// until the terminating empty line.
 #[cold]
 #[inline(never)]
 fn finish_invalid_trailer_line<T>(
   bounded: &[u8],
   input_len: usize,
-  at: usize,
+  stop_at: usize,
+  stop_kind: StrictStopKind,
 ) -> Result<Option<T>, H1Error> {
-  let rest = bounded.get(at..).unwrap_or_default();
-  match delimit_line(rest) {
-    LineEnd::Crlf { body, end } => {
-      // A trailer section has no start-line, so leading whitespace on any line
-      // is RFC 9112 §5.2 obs-fold (passing `false` for `first`).
-      let err = match validate_field_line(body, at, false, swar::Tier::current()) {
-        Err(err) => err,
-        Ok(field) if core::str::from_utf8(field.name).is_err() => {
-          malformed(at, "trailer field name is not a token")
-        }
-        Ok(_) => malformed(at, BARE_CR_OR_LF),
-      };
-      defer_trailer_error(bounded, input_len, at.saturating_add(end), err)
-    }
-    LineEnd::Partial => {
+  // A trailer section has no start-line, so leading whitespace on any line
+  // is RFC 9112 §5.2 obs-fold (passing `false` for `first`).
+  match classify_strict_line_error(bounded, stop_at, stop_kind, false) {
+    StrictErrorAction::BareCrLf(at) => Err(malformed(at, BARE_CR_OR_LF)),
+    StrictErrorAction::Partial => {
       if input_len >= MAX_HEAD_BYTES {
         Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
       } else {
         Ok(None)
       }
     }
-    LineEnd::Bare(offset) => Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+    StrictErrorAction::Deferred { next_at, err } => {
+      defer_trailer_error(bounded, input_len, next_at, err)
+    }
   }
 }
 
@@ -509,17 +500,16 @@ fn scan_chunk_trailers<'a, 's, const N: usize>(
           return finish_overflow_trailer(writer.bounded(), input.len(), writer.pos(), max_headers);
         }
 
-        if writer
-          .step_strict_line(
-            |rest| scan.skip_tchar(rest),
-            |val_rest| scan.skip_field_content(val_rest),
-          )
-          .is_none()
-        {
-          if writer.is_at_end() {
+        if writer.step_strict_line(scan).is_none() {
+          if writer.is_partial_stop() {
             break;
           }
-          return finish_invalid_trailer_line(writer.bounded(), input.len(), writer.pos());
+          return finish_invalid_trailer_line(
+            writer.bounded(),
+            input.len(),
+            writer.pos(),
+            writer.stop_kind(),
+          );
         }
       }
 

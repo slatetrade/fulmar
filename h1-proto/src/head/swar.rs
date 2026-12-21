@@ -394,6 +394,10 @@ pub(crate) trait Scan: Copy {
   /// (`HTAB / SP / VCHAR / obs-text`, stopping at `\r`, `\n`, CTL, or DEL).
   fn skip_field_content(self, bytes: &[u8]) -> usize;
 
+  /// Unpeeled continuation of [`skip_field_content`](Self::skip_field_content)
+  /// for field values already proven longer than the short-value prefix.
+  fn skip_field_content_long(self, bytes: &[u8]) -> usize;
+
   /// Validates every byte in `bytes` as RFC 9110 §5.5 field-value content.
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize>;
 
@@ -446,6 +450,11 @@ impl Scan for SwarScan {
 
   #[inline(always)]
   fn skip_field_content(self, bytes: &[u8]) -> usize {
+    skip_field_content_swar(bytes)
+  }
+
+  #[inline(always)]
+  fn skip_field_content_long(self, bytes: &[u8]) -> usize {
     skip_field_content_swar(bytes)
   }
 
@@ -608,6 +617,14 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       };
       return AVX512_FIELD_CONTENT_PEEL.wrapping_add(tail_run);
     }
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return skip_field_content_swar(bytes);
+    }
+    self.0.skip_field_content(bytes)
+  }
+
+  #[inline(always)]
+  fn skip_field_content_long(self, bytes: &[u8]) -> usize {
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return skip_field_content_swar(bytes);
     }
@@ -864,6 +881,31 @@ fn skip_field_content_swar(bytes: &[u8]) -> usize {
   match validate_field_value_swar(bytes) {
     Ok(()) => bytes.len(),
     Err(pos) => pos,
+  }
+}
+
+/// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes`.
+#[inline]
+pub(crate) fn find_colon_or_eol(bytes: &[u8]) -> Option<usize> {
+  #[cfg(feature = "memspan")]
+  {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return find_colon_or_eol_swar(bytes);
+    }
+    struct FindColonOrEol<'a>(&'a [u8]);
+    impl WithScan for FindColonOrEol<'_> {
+      type Output = Option<usize>;
+
+      #[inline(always)]
+      fn call<S: Scan>(self, scan: S) -> Option<usize> {
+        scan.find_colon_or_eol(self.0)
+      }
+    }
+    dispatch(FindColonOrEol(bytes))
+  }
+  #[cfg(not(feature = "memspan"))]
+  {
+    find_colon_or_eol_swar(bytes)
   }
 }
 

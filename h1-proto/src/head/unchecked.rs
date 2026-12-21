@@ -52,154 +52,28 @@ const _: () = {
   assert!(is_reason_byte(b'\t'));
 };
 
-/// Maximum strict field-value prefix scanned inline before handing longer
-/// values to [`scan_strict_long_value`], bounding worst-case trailing-OWS
-/// duplicate inspection to a constant 256 bytes regardless of `MAX_HEAD_BYTES`.
+/// Maximum strict field-value prefix scanned before continuing in 256-byte
+/// windows, bounding worst-case trailing-OWS duplicate inspection to a constant
+/// 256 bytes regardless of `MAX_HEAD_BYTES`.
 const STRICT_SHORT_VALUE_CAP: usize = 256;
 
-/// Outcome of validating and trimming a strict field value exceeding
-/// [`STRICT_SHORT_VALUE_CAP`] bytes in a single entered SIMD region.
-enum StrictLongVal {
-  /// Valid field-content ending at `val_raw_len` followed by `\r\n`, with
-  /// trailing OWS trimmed to `val_len <= val_raw_len`.
-  Complete { val_raw_len: usize, val_len: usize },
-  /// Exhausted `val_rest` in valid field-content or ended at a lone trailing CR.
+/// Classification of why [`BoundedCursor::step_strict_line`] stopped without
+/// producing a valid strict field line, allowing cold error handlers to report
+/// exact RFC 9112 §5 diagnostics without rescanning already-validated bytes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StrictStopKind {
+  /// Incomplete valid prefix (exhausted in `tchar+`, after `:`, in OWS, in
+  /// valid field-content, or ending at a lone trailing `b'\r'`).
   Partial,
-  /// CTL, DEL, bare LF, or bare CR followed by a non-LF byte.
-  Invalid,
-}
-
-/// Outlined single-pass validator and trailing-OWS trimmer for strict field
-/// values whose first [`STRICT_SHORT_VALUE_CAP`] bytes are already validated
-/// field-content starting at a non-OWS byte (`val_rest.len() > 256`).
-///
-/// Enters `swar::dispatch` once, scans 256-byte windows via
-/// `scan.skip_field_content`, and whenever a window ends on SP/HTAB skips the
-/// entire contiguous OWS run forward once via `scan.skip_ows` (both SP and
-/// HTAB are valid strict field-content). Trailing-OWS trimming therefore never
-/// inspects more than the single final `<= 256`-byte window.
-#[cold]
-#[inline(never)]
-fn scan_strict_long_value(val_rest: &[u8]) -> StrictLongVal {
-  struct ScanStrictLong<'a>(&'a [u8]);
-
-  impl swar::WithScan for ScanStrictLong<'_> {
-    type Output = StrictLongVal;
-
-    #[inline(always)]
-    fn call<S: swar::Scan>(self, scan: S) -> Self::Output {
-      let val_rest = self.0;
-      let len = val_rest.len();
-      if len <= STRICT_SHORT_VALUE_CAP {
-        return StrictLongVal::Partial;
-      }
-
-      // `val_rest[..STRICT_SHORT_VALUE_CAP]` is already validated field-content
-      // and `val_rest[0]` is non-OWS, so any trailing OWS inside the initial
-      // 256-byte window stops at `>= 1`.
-      let mut off = STRICT_SHORT_VALUE_CAP;
-      // SAFETY: `len > STRICT_SHORT_VALUE_CAP`, so `STRICT_SHORT_VALUE_CAP - 1 < len`.
-      let init_last = unsafe { *val_rest.get_unchecked(STRICT_SHORT_VALUE_CAP.wrapping_sub(1)) };
-      if init_last == b' ' || init_last == b'\t' {
-        let skipped = scan.skip_ows(val_rest, STRICT_SHORT_VALUE_CAP);
-        if skipped >= len {
-          return StrictLongVal::Partial;
-        }
-        // SAFETY: `skipped < len == val_rest.len()`.
-        let b = unsafe { *val_rest.get_unchecked(skipped) };
-        if b == b'\r' {
-          let lf_idx = skipped.wrapping_add(1);
-          if lf_idx >= len {
-            return StrictLongVal::Partial;
-          }
-          // SAFETY: `lf_idx < len == val_rest.len()`.
-          if unsafe { *val_rest.get_unchecked(lf_idx) } == b'\n' {
-            let val_len = trim_trailing_ows_inline(val_rest, 0, STRICT_SHORT_VALUE_CAP);
-            return StrictLongVal::Complete {
-              val_raw_len: skipped,
-              val_len,
-            };
-          }
-          return StrictLongVal::Invalid;
-        }
-        if !is_reason_byte(b) {
-          return StrictLongVal::Invalid;
-        }
-        off = skipped.wrapping_add(1);
-      }
-
-      // Loop invariant: `val_rest[..off]` is validated field-content and
-      // `val_rest[off - 1]` is non-OWS, so trailing-OWS trimming at EOL can
-      // never cross `off` (at most `STRICT_SHORT_VALUE_CAP` bytes).
-      while off < len {
-        let chunk_end = len.min(off.wrapping_add(STRICT_SHORT_VALUE_CAP));
-        // SAFETY: `off < chunk_end <= len == val_rest.len()`.
-        let chunk = unsafe { val_rest.get_unchecked(off..chunk_end) };
-        let run = scan.skip_field_content(chunk);
-        if run < chunk.len() {
-          let stop = off.wrapping_add(run);
-          let lf_idx = stop.wrapping_add(1);
-          // SAFETY: `stop < chunk_end <= len`.
-          let b0 = unsafe { *val_rest.get_unchecked(stop) };
-          if lf_idx >= len {
-            return if b0 == b'\r' {
-              StrictLongVal::Partial
-            } else {
-              StrictLongVal::Invalid
-            };
-          }
-          // SAFETY: `lf_idx < len`.
-          let b1 = unsafe { *val_rest.get_unchecked(lf_idx) };
-          if b0 == b'\r' && b1 == b'\n' {
-            let val_len = trim_trailing_ows_inline(val_rest, off, stop);
-            return StrictLongVal::Complete {
-              val_raw_len: stop,
-              val_len,
-            };
-          }
-          return StrictLongVal::Invalid;
-        }
-        if chunk_end == len {
-          return StrictLongVal::Partial;
-        }
-        // SAFETY: `off < chunk_end < len`, so `chunk_end - 1 < len`.
-        let last = unsafe { *val_rest.get_unchecked(chunk_end.wrapping_sub(1)) };
-        if last != b' ' && last != b'\t' {
-          off = chunk_end;
-          continue;
-        }
-        let skipped = scan.skip_ows(val_rest, chunk_end);
-        if skipped >= len {
-          return StrictLongVal::Partial;
-        }
-        // SAFETY: `skipped < len`.
-        let b = unsafe { *val_rest.get_unchecked(skipped) };
-        if b == b'\r' {
-          let lf_idx = skipped.wrapping_add(1);
-          if lf_idx >= len {
-            return StrictLongVal::Partial;
-          }
-          // SAFETY: `lf_idx < len`.
-          if unsafe { *val_rest.get_unchecked(lf_idx) } == b'\n' {
-            let val_len = trim_trailing_ows_inline(val_rest, off, chunk_end);
-            return StrictLongVal::Complete {
-              val_raw_len: skipped,
-              val_len,
-            };
-          }
-          return StrictLongVal::Invalid;
-        }
-        if !is_reason_byte(b) {
-          return StrictLongVal::Invalid;
-        }
-        off = skipped.wrapping_add(1);
-      }
-
-      StrictLongVal::Partial
-    }
-  }
-
-  swar::dispatch(ScanStrictLong(val_rest))
+  /// Confirmed bare `b'\r'` (followed by non-LF) or bare `b'\n'` at `pos()`.
+  BareCrLf,
+  /// Disallowed control byte (CTL or DEL, never CR or LF) inside a field value
+  /// at `pos()`, after a valid `1*tchar` field name and `:`.
+  ValueControl,
+  /// First non-`tchar` byte in the field name at `pos()`, which either begins
+  /// the line (`at_line_start == true`) or immediately follows `1*tchar`
+  /// (`at_line_start == false`).
+  NameInvalid { at_line_start: bool },
 }
 
 /// Sets bit 7 of the lowest byte lane in `word` that equals zero and clears
@@ -530,6 +404,7 @@ pub(crate) struct StrictField<'a> {
 pub(crate) struct BoundedCursor<'a> {
   bounded: &'a [u8],
   pos: usize,
+  stop_kind: StrictStopKind,
 }
 
 impl<'a> BoundedCursor<'a> {
@@ -540,7 +415,11 @@ impl<'a> BoundedCursor<'a> {
     // SAFETY: `end <= input.len()`.
     let bounded = unsafe { input.get_unchecked(..end) };
     let pos = start_pos.min(end);
-    Self { bounded, pos }
+    Self {
+      bounded,
+      pos,
+      stop_kind: StrictStopKind::Partial,
+    }
   }
 
   /// The full clamped head buffer.
@@ -555,10 +434,19 @@ impl<'a> BoundedCursor<'a> {
     self.pos
   }
 
-  /// Returns `true` when `self.pos` has reached the end of `self.bounded`.
+  /// Classification recorded by the most recent `None` return from
+  /// [`step_strict_line`](Self::step_strict_line).
   #[inline(always)]
-  pub(crate) const fn is_at_end(&self) -> bool {
-    self.pos >= self.bounded.len()
+  pub(crate) const fn stop_kind(&self) -> StrictStopKind {
+    self.stop_kind
+  }
+
+  /// Returns `true` when the last `None` return from
+  /// [`step_strict_line`](Self::step_strict_line) was an incomplete valid
+  /// prefix requiring no cold error classification.
+  #[inline(always)]
+  pub(crate) const fn is_partial_stop(&self) -> bool {
+    matches!(self.stop_kind, StrictStopKind::Partial)
   }
 
   /// Unscanned suffix `self.bounded[self.pos..]`.
@@ -607,80 +495,136 @@ impl<'a> BoundedCursor<'a> {
   }
 
   /// Advances past one strict RFC 9112 §5 field line (`tchar+ ":" OWS
-  /// field-content* OWS "\r\n"`).
+  /// field-content* OWS "\r\n"`) inside the caller's entered SIMD region.
   ///
-  /// When the remaining bytes form an incomplete valid prefix (exhausted in
-  /// `tchar+`, after `:`, in OWS, in valid field-content, or ending at a lone
-  /// trailing `b'\r'`) with zero bare CR/LF, advances `self.pos` to
-  /// `self.bounded.len()` (`self.is_at_end() == true`) and returns `None` so
-  /// callers handle partial / byte-cap termination directly without rescanning.
-  /// On syntax violations or bare CR/LF, leaves `self.pos` unchanged
-  /// (`self.is_at_end() == false`) and returns `None` for exact cold
-  /// diagnostics.
+  /// On incomplete valid prefixes, advances `self.pos` to `self.bounded.len()`,
+  /// sets `self.stop_kind = StrictStopKind::Partial`, and returns `None`.
+  /// On confirmed bare CR/LF, value CTL/DEL, or non-`tchar` field names, sets
+  /// `self.pos` to the exact offending byte offset, records the matching
+  /// [`StrictStopKind`], and returns `None` so cold handlers resume strictly
+  /// past already-validated bytes without rescanning.
   #[inline(always)]
-  pub(crate) fn step_strict_line<FName, FVal>(
-    &mut self,
-    skip_name: FName,
-    skip_val: FVal,
-  ) -> Option<StrictField<'a>>
-  where
-    FName: FnOnce(&'a [u8]) -> usize,
-    FVal: FnOnce(&'a [u8]) -> usize,
-  {
+  pub(crate) fn step_strict_line<S: swar::Scan>(&mut self, scan: S) -> Option<StrictField<'a>> {
     let line_start = self.pos;
-    // SAFETY: `line_start <= self.bounded.len()` by invariant.
+    // SAFETY: `line_start <= self.bounded.len()` by cursor invariant.
     let rest = unsafe { self.bounded.get_unchecked(line_start..) };
     let rest_len = rest.len();
-    let name_len = skip_name(rest);
+    let name_len = scan.skip_tchar(rest);
     if name_len == 0 {
+      if rest_len == 0 {
+        self.pos = self.bounded.len();
+        self.stop_kind = StrictStopKind::Partial;
+        return None;
+      }
+      // SAFETY: `rest_len > 0`.
+      let first = unsafe { *rest.get_unchecked(0) };
+      self.pos = line_start;
+      self.stop_kind = if first == b'\n' {
+        StrictStopKind::BareCrLf
+      } else if first == b'\r' {
+        if rest_len == 1 {
+          self.pos = self.bounded.len();
+          StrictStopKind::Partial
+        } else {
+          // SAFETY: `rest_len >= 2`.
+          if unsafe { *rest.get_unchecked(1) } == b'\n' {
+            StrictStopKind::NameInvalid {
+              at_line_start: true,
+            }
+          } else {
+            StrictStopKind::BareCrLf
+          }
+        }
+      } else {
+        StrictStopKind::NameInvalid {
+          at_line_start: true,
+        }
+      };
       return None;
     }
     if name_len >= rest_len {
       // Every byte in `rest` is a `tchar` (never CR or LF).
       self.pos = self.bounded.len();
+      self.stop_kind = StrictStopKind::Partial;
       return None;
     }
     // SAFETY: `name_len < rest_len == rest.len()`.
     let delim = unsafe { *rest.get_unchecked(name_len) };
     if delim != b':' {
-      if delim == b'\r' && name_len.wrapping_add(1) == rest_len {
-        self.pos = self.bounded.len();
+      let abs_delim = line_start.wrapping_add(name_len);
+      if delim == b'\r' {
+        let lf_idx = name_len.wrapping_add(1);
+        if lf_idx >= rest_len {
+          self.pos = self.bounded.len();
+          self.stop_kind = StrictStopKind::Partial;
+        } else {
+          // SAFETY: `lf_idx < rest_len`.
+          let next = unsafe { *rest.get_unchecked(lf_idx) };
+          self.pos = abs_delim;
+          self.stop_kind = if next == b'\n' {
+            StrictStopKind::NameInvalid {
+              at_line_start: false,
+            }
+          } else {
+            StrictStopKind::BareCrLf
+          };
+        }
+      } else if delim == b'\n' {
+        self.pos = abs_delim;
+        self.stop_kind = StrictStopKind::BareCrLf;
+      } else {
+        self.pos = abs_delim;
+        self.stop_kind = StrictStopKind::NameInvalid {
+          at_line_start: false,
+        };
       }
       return None;
     }
+
     // SAFETY: `name_len < rest_len`.
     let name = unsafe { rest.get_unchecked(..name_len) };
     let after_colon_off = name_len.wrapping_add(1);
     // SAFETY: `name_len < rest_len`, so `after_colon_off <= rest_len`.
     let after_colon = unsafe { rest.get_unchecked(after_colon_off..) };
     let (lead_ows, val_rest) = split_leading_ows_fast(after_colon);
+    let value_at = line_start
+      .wrapping_add(after_colon_off)
+      .wrapping_add(lead_ows);
     let val_rest_len = val_rest.len();
     let probe_len = val_rest_len.min(STRICT_SHORT_VALUE_CAP);
     // SAFETY: `probe_len <= val_rest_len == val_rest.len()`.
     let val_probe = unsafe { val_rest.get_unchecked(..probe_len) };
-    let val_raw_len = skip_val(val_probe);
+    let val_raw_len = scan.skip_field_content(val_probe);
     let (val_raw_len, val_len) = if val_raw_len < probe_len {
+      // SAFETY: `val_raw_len < probe_len <= val_rest_len`.
+      let b0 = unsafe { *val_rest.get_unchecked(val_raw_len) };
       if val_raw_len >= val_rest_len.saturating_sub(1) {
-        // `val_raw_len + 1 == val_rest_len`: check for an undecided lone CR.
-        // SAFETY: `val_raw_len < probe_len <= val_rest_len`.
-        if unsafe { *val_rest.get_unchecked(val_raw_len) } == b'\r' {
+        if b0 == b'\r' {
           self.pos = self.bounded.len();
+          self.stop_kind = StrictStopKind::Partial;
+        } else {
+          self.pos = value_at.wrapping_add(val_raw_len);
+          self.stop_kind = if b0 == b'\n' {
+            StrictStopKind::BareCrLf
+          } else {
+            StrictStopKind::ValueControl
+          };
         }
         return None;
       }
-      // SAFETY: `val_raw_len < val_rest_len - 1` implies `val_raw_len + 1 < val_rest_len`.
-      let (cr, lf) = unsafe {
-        (
-          *val_rest.get_unchecked(val_raw_len),
-          *val_rest.get_unchecked(val_raw_len.wrapping_add(1)),
-        )
-      };
-      if cr != b'\r' || lf != b'\n' {
+      // SAFETY: `val_raw_len < val_rest_len - 1`, so `val_raw_len + 1 < val_rest_len`.
+      let b1 = unsafe { *val_rest.get_unchecked(val_raw_len.wrapping_add(1)) };
+      if b0 != b'\r' || b1 != b'\n' {
+        self.pos = value_at.wrapping_add(val_raw_len);
+        self.stop_kind = if b0 == b'\r' || b0 == b'\n' {
+          StrictStopKind::BareCrLf
+        } else {
+          StrictStopKind::ValueControl
+        };
         return None;
       }
       let trimmed = if val_raw_len > 0 {
-        // SAFETY: `val_raw_len > 0` and `val_raw_len < val_rest_len`, so
-        // `val_raw_len - 1 < val_rest_len`.
+        // SAFETY: `0 < val_raw_len < val_rest_len`.
         let last = unsafe { *val_rest.get_unchecked(val_raw_len.wrapping_sub(1)) };
         if last == b' ' || last == b'\t' {
           trim_trailing_ows_slow(val_rest, 0, val_raw_len.wrapping_sub(1))
@@ -694,28 +638,125 @@ impl<'a> BoundedCursor<'a> {
     } else if probe_len == val_rest_len {
       // Every byte in `val_rest` is valid field-content (never CR or LF).
       self.pos = self.bounded.len();
+      self.stop_kind = StrictStopKind::Partial;
       return None;
     } else {
-      match scan_strict_long_value(val_rest) {
-        StrictLongVal::Complete {
-          val_raw_len,
-          val_len,
-        } => (val_raw_len, val_len),
-        StrictLongVal::Partial => {
+      // Long value (`> 256 B`): continue in 256-byte windows inside the
+      // caller's entered SIMD region (`scan`) so hot loops incur zero vector
+      // spills, backward OWS trimming never inspects more than 256 bytes, and
+      // any invalid byte or bare CR/LF reports its exact offset directly.
+      let mut off = STRICT_SHORT_VALUE_CAP;
+      let mut trim_floor = 0usize;
+      loop {
+        // Invariant at loop entry:
+        // - `trim_floor < off < val_rest_len` and `off - trim_floor <= 256`,
+        // - `val_rest[..off]` is validated field-content, and
+        // - either `trim_floor == 0` (where `val_rest[0]` is non-OWS) or
+        //   `val_rest[trim_floor - 1]` is non-OWS, so trailing-OWS trimming
+        //   never crosses `trim_floor`.
+        // SAFETY: `0 < off < val_rest_len`, so `off - 1 < val_rest_len`.
+        let prev = unsafe { *val_rest.get_unchecked(off.wrapping_sub(1)) };
+        if prev == b' ' || prev == b'\t' {
+          let skipped = scan.skip_ows(val_rest, off);
+          if skipped >= val_rest_len {
+            self.pos = self.bounded.len();
+            self.stop_kind = StrictStopKind::Partial;
+            return None;
+          }
+          // SAFETY: `skipped < val_rest_len`.
+          let b = unsafe { *val_rest.get_unchecked(skipped) };
+          if b == b'\r' {
+            let lf_idx = skipped.wrapping_add(1);
+            if lf_idx >= val_rest_len {
+              self.pos = self.bounded.len();
+              self.stop_kind = StrictStopKind::Partial;
+              return None;
+            }
+            // SAFETY: `lf_idx < val_rest_len`.
+            if unsafe { *val_rest.get_unchecked(lf_idx) } == b'\n' {
+              let trimmed = trim_trailing_ows_slow(val_rest, trim_floor, off.wrapping_sub(1));
+              break (skipped, trimmed);
+            }
+            self.pos = value_at.wrapping_add(skipped);
+            self.stop_kind = StrictStopKind::BareCrLf;
+            return None;
+          }
+          if !is_reason_byte(b) {
+            self.pos = value_at.wrapping_add(skipped);
+            self.stop_kind = if b == b'\n' {
+              StrictStopKind::BareCrLf
+            } else {
+              StrictStopKind::ValueControl
+            };
+            return None;
+          }
+          off = skipped.wrapping_add(1);
+          if off >= val_rest_len {
+            self.pos = self.bounded.len();
+            self.stop_kind = StrictStopKind::Partial;
+            return None;
+          }
+        }
+        trim_floor = off;
+        let chunk_end = val_rest_len.min(off.wrapping_add(STRICT_SHORT_VALUE_CAP));
+        // SAFETY: `off < chunk_end <= val_rest_len`.
+        let chunk = unsafe { val_rest.get_unchecked(off..chunk_end) };
+        let run = scan.skip_field_content_long(chunk);
+        if run < chunk.len() {
+          let stop = off.wrapping_add(run);
+          // SAFETY: `stop < chunk_end <= val_rest_len`.
+          let b0 = unsafe { *val_rest.get_unchecked(stop) };
+          let lf_idx = stop.wrapping_add(1);
+          if lf_idx >= val_rest_len {
+            if b0 == b'\r' {
+              self.pos = self.bounded.len();
+              self.stop_kind = StrictStopKind::Partial;
+            } else {
+              self.pos = value_at.wrapping_add(stop);
+              self.stop_kind = if b0 == b'\n' {
+                StrictStopKind::BareCrLf
+              } else {
+                StrictStopKind::ValueControl
+              };
+            }
+            return None;
+          }
+          // SAFETY: `lf_idx < val_rest_len`.
+          let b1 = unsafe { *val_rest.get_unchecked(lf_idx) };
+          if b0 != b'\r' || b1 != b'\n' {
+            self.pos = value_at.wrapping_add(stop);
+            self.stop_kind = if b0 == b'\r' || b0 == b'\n' {
+              StrictStopKind::BareCrLf
+            } else {
+              StrictStopKind::ValueControl
+            };
+            return None;
+          }
+          let trimmed = if stop > trim_floor {
+            // SAFETY: `trim_floor < stop < val_rest_len`.
+            let last = unsafe { *val_rest.get_unchecked(stop.wrapping_sub(1)) };
+            if last == b' ' || last == b'\t' {
+              trim_trailing_ows_slow(val_rest, trim_floor, stop.wrapping_sub(1))
+            } else {
+              stop
+            }
+          } else {
+            stop
+          };
+          break (stop, trimmed);
+        }
+        if chunk_end >= val_rest_len {
           self.pos = self.bounded.len();
+          self.stop_kind = StrictStopKind::Partial;
           return None;
         }
-        StrictLongVal::Invalid => return None,
+        off = chunk_end;
       }
     };
-    // SAFETY: `val_len <= val_raw_len < val_rest_len` (on both the short path
-    // and `StrictLongVal::Complete`).
+    // SAFETY: `val_len <= val_raw_len < val_rest_len`.
     let value = unsafe { val_rest.get_unchecked(..val_len) };
-    let value_at = line_start
-      .wrapping_add(after_colon_off)
-      .wrapping_add(lead_ows);
-    // `value_at + val_raw_len + 2 <= self.bounded.len()` because
-    // `val_rest` begins at `value_at` and `val_raw_len + 2 <= val_rest_len`.
+    // `value_at + val_raw_len + 2 <= self.bounded.len()` because `val_rest`
+    // begins at `value_at` and `val_raw_len + 2 <= val_rest_len`.
     self.pos = value_at.wrapping_add(val_raw_len).wrapping_add(2);
     Some(StrictField {
       name,
@@ -810,10 +851,19 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     self.written
   }
 
-  /// Returns `true` when `self.pos()` has reached the end of `self.bounded()`.
+  /// Classification recorded by the most recent `None` return from
+  /// [`step_strict_line`](Self::step_strict_line).
   #[inline(always)]
-  pub(crate) const fn is_at_end(&self) -> bool {
-    self.cursor.is_at_end()
+  pub(crate) const fn stop_kind(&self) -> StrictStopKind {
+    self.cursor.stop_kind()
+  }
+
+  /// Returns `true` when the last `None` return from
+  /// [`step_strict_line`](Self::step_strict_line) was an incomplete valid
+  /// prefix.
+  #[inline(always)]
+  pub(crate) const fn is_partial_stop(&self) -> bool {
+    self.cursor.is_partial_stop()
   }
 
   /// Returns `true` when `written >= cap`.
@@ -855,27 +905,23 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     }
   }
 
-  /// Scans one strict field line and appends its span into `self.storage`
-  /// without bounds checks when `self.written < self.cap`.
+  /// Scans one strict field line inside the caller's entered SIMD region and
+  /// appends its span into `self.storage` without bounds checks when
+  /// `self.written < self.cap`.
   ///
-  /// Returns `None` with `self.is_at_end() == true` on an incomplete valid
-  /// prefix (no rescan needed), or `None` with `self.is_at_end() == false` and
-  /// `self.pos()` unchanged on syntax error / bare CR/LF / full storage.
+  /// On `None`, [`is_partial_stop`](Self::is_partial_stop) and
+  /// [`stop_kind`](Self::stop_kind) distinguish incomplete valid prefixes from
+  /// syntax errors / bare CR/LF at [`pos`](Self::pos).
   #[inline(always)]
-  pub(crate) fn step_strict_line<FName, FVal>(
-    &mut self,
-    skip_name: FName,
-    skip_val: FVal,
-  ) -> Option<StrictField<'a>>
-  where
-    FName: FnOnce(&'a [u8]) -> usize,
-    FVal: FnOnce(&'a [u8]) -> usize,
-  {
+  pub(crate) fn step_strict_line<S: swar::Scan>(&mut self, scan: S) -> Option<StrictField<'a>> {
     if self.written >= self.cap {
+      self.cursor.stop_kind = StrictStopKind::NameInvalid {
+        at_line_start: true,
+      };
       return None;
     }
     let line_start = self.cursor.pos();
-    let field = self.cursor.step_strict_line(skip_name, skip_val)?;
+    let field = self.cursor.step_strict_line(scan)?;
     let span = HeaderSpan::from_bounded(
       line_start,
       field.name.len(),
@@ -984,10 +1030,10 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
 
   /// Processes one relaxed header line whose CR/LF offset `cr`, optional `:`
   /// offset `colon`, and OWS-trimmed value range `(val_start_rel, val_len)`
-  /// were already resolved in a single pass by the out-of-line long-line
-  /// handler. Independently validates and clamps all offsets inside this
-  /// module so no span can exceed `line_start..abs_cr <= bounded.len()`.
-  #[inline]
+  /// were already resolved in a single pass by the caller's long-line scanner.
+  /// Independently validates and clamps all offsets inside this module so no
+  /// span can exceed `line_start..abs_cr <= bounded.len()`.
+  #[inline(always)]
   pub(crate) fn step_relaxed_resolved(
     &mut self,
     cr: usize,
@@ -2228,14 +2274,22 @@ mod tests {
 
   #[test]
   fn step_strict_line_distinguishes_partial_from_invalid_in_one_pass() {
-    let skip_tchar = |b: &[u8]| first_non_token_byte(b).unwrap_or(b.len());
-    let skip_val = |b: &[u8]| match validate_field_value_swar_fast(b) {
-      Ok(()) => b.len(),
-      Err(pos) => pos,
-    };
+    fn run_step(buf: &[u8]) -> (bool, usize, StrictStopKind) {
+      struct Step<'a>(&'a [u8]);
+      impl swar::WithScan for Step<'_> {
+        type Output = (bool, usize, StrictStopKind);
 
-    // Valid incomplete lines must advance cursor to end (`is_at_end() == true`)
-    // and return `None` without re-scanning.
+        fn call<S: swar::Scan>(self, scan: S) -> Self::Output {
+          let mut cur = BoundedCursor::new(self.0, self.0.len(), 0);
+          let ok = cur.step_strict_line(scan).is_some();
+          (ok, cur.pos(), cur.stop_kind())
+        }
+      }
+      swar::dispatch(Step(buf))
+    }
+
+    // Valid incomplete lines must record `StrictStopKind::Partial` and advance
+    // cursor to end without re-scanning.
     for partial in [
       b"Host".as_slice(),
       b"Host\r",
@@ -2244,32 +2298,98 @@ mod tests {
       b"Host: example.com",
       b"Host: example.com\r",
     ] {
-      let mut cur = BoundedCursor::new(partial, partial.len(), 0);
-      assert!(
-        cur.step_strict_line(skip_tchar, skip_val).is_none(),
-        "expected None for {partial:?}"
-      );
-      assert!(cur.is_at_end(), "expected is_at_end for {partial:?}");
+      let (ok, pos, kind) = run_step(partial);
+      assert!(!ok, "expected None for {partial:?}");
+      assert_eq!(pos, partial.len(), "expected pos==len for {partial:?}");
+      assert_eq!(kind, StrictStopKind::Partial, "{partial:?}");
     }
 
-    // Bare LF, syntax violations, and CTL bytes must leave cursor at 0
-    // (`is_at_end() == false`) so cold diagnostics classify the exact offset.
-    for invalid in [
-      b": empty\r\n".as_slice(),
-      b" Host: a\r\n",
-      b"Host : a\r\n",
-      b"Host: a\n",
-      b"Host: a\rX",
-      b"Host: a\x00b\r\n",
-      b"Host\r\n",
+    // Syntax violations, bare CR/LF, and value CTL/DEL report their exact stop
+    // offset and classification without rewinding to line start.
+    for (invalid, expected_pos, expected_kind) in [
+      (
+        b": empty\r\n".as_slice(),
+        0,
+        StrictStopKind::NameInvalid {
+          at_line_start: true,
+        },
+      ),
+      (
+        b" Host: a\r\n",
+        0,
+        StrictStopKind::NameInvalid {
+          at_line_start: true,
+        },
+      ),
+      (
+        b"Host : a\r\n",
+        4,
+        StrictStopKind::NameInvalid {
+          at_line_start: false,
+        },
+      ),
+      (b"Host: a\n", 7, StrictStopKind::BareCrLf),
+      (b"Host: a\rX", 7, StrictStopKind::BareCrLf),
+      (b"Host: a\x00b\r\n", 7, StrictStopKind::ValueControl),
+      (
+        b"Host\r\n",
+        4,
+        StrictStopKind::NameInvalid {
+          at_line_start: false,
+        },
+      ),
+      (b"Host\n", 4, StrictStopKind::BareCrLf),
+      (b"Host\rX", 4, StrictStopKind::BareCrLf),
     ] {
-      let mut cur = BoundedCursor::new(invalid, invalid.len(), 0);
-      assert!(
-        cur.step_strict_line(skip_tchar, skip_val).is_none(),
-        "expected None for {invalid:?}"
-      );
-      assert!(!cur.is_at_end(), "expected !is_at_end for {invalid:?}");
-      assert_eq!(cur.pos(), 0);
+      let (ok, pos, kind) = run_step(invalid);
+      assert!(!ok, "expected None for {invalid:?}");
+      assert_eq!(pos, expected_pos, "{invalid:?}");
+      assert_eq!(kind, expected_kind, "{invalid:?}");
+    }
+
+    // Long strict value (> 256 B) with 4,096 spaces followed by DEL / bare LF /
+    // bare CR preserves the exact offending offset and category in one pass.
+    let mut long_del = std::vec::Vec::from(&b"X: a"[..]);
+    long_del.resize(long_del.len() + 4096, b' ');
+    let bad_at = long_del.len();
+    long_del.push(0x7F);
+    long_del.extend_from_slice(b"\r\n");
+    assert_eq!(
+      run_step(&long_del),
+      (false, bad_at, StrictStopKind::ValueControl)
+    );
+
+    let mut long_lf = long_del.clone();
+    long_lf[bad_at] = b'\n';
+    assert_eq!(
+      run_step(&long_lf),
+      (false, bad_at, StrictStopKind::BareCrLf)
+    );
+
+    let mut long_cr = long_del;
+    long_cr[bad_at] = b'\r';
+    long_cr[bad_at + 1] = b'X';
+    assert_eq!(
+      run_step(&long_cr),
+      (false, bad_at, StrictStopKind::BareCrLf)
+    );
+
+    // Long valid value across 256/257 boundary trims trailing OWS accurately.
+    for pad in [254usize, 255, 256, 257, 1024] {
+      let mut buf = std::vec::Vec::from(&b"X: a"[..]);
+      buf.resize(buf.len() + pad, b' ');
+      buf.extend_from_slice(b"\r\n");
+      struct Check<'a>(&'a [u8]);
+      impl swar::WithScan for Check<'_> {
+        type Output = (usize, usize);
+
+        fn call<S: swar::Scan>(self, scan: S) -> Self::Output {
+          let mut cur = BoundedCursor::new(self.0, self.0.len(), 0);
+          let f = cur.step_strict_line(scan).expect("valid field");
+          (f.value.len(), cur.pos())
+        }
+      }
+      assert_eq!(swar::dispatch(Check(&buf)), (1, buf.len()), "pad={pad}");
     }
   }
 

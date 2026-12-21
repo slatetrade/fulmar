@@ -17,7 +17,8 @@
 use core::iter::FusedIterator;
 
 use super::{
-  LineEnd, delimit_line, delimit_line_scan, malformed,
+  LineEnd, StrictErrorAction, classify_strict_line_error, delimit_line, delimit_line_scan,
+  malformed,
   request_line::{RequestLine, as_str, parse_request_line_body},
   scan::{
     BARE_CR_OR_LF, FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS, MAX_LEADING_EMPTY_LINES,
@@ -28,9 +29,8 @@ use super::{
   swar::{self, Scan, WithScan},
   unchecked::{
     self, BoundSpans, BoundSpansIter, EmptyLineOutcome, FinishedHead, HeadSpanWriter,
-    MAX_SLOT_HEAD_BYTES, RelaxedOriginH11, RelaxedStep, SpanStorage,
+    MAX_SLOT_HEAD_BYTES, RelaxedOriginH11, RelaxedStep, SpanStorage, StrictStopKind,
   },
-  validate_field_line,
   version::{Version, parse_version},
 };
 use crate::{
@@ -846,41 +846,31 @@ fn finish_overflow_head<T>(
 }
 
 /// Cold error classifier for a strict field line that left the single-pass
-/// cursor fast path: delimits the line first (preserving bare CR/LF and
-/// partial precedence), runs the shared RFC 9112 §5 validator for exact
-/// diagnostic and byte-offset parity, and defers the resulting field error.
+/// cursor fast path: classifies the recorded stop point in one forward pass
+/// without rescanning already-validated bytes and defers the resulting field
+/// error until the terminating empty line.
 #[cold]
 #[inline(never)]
 fn finish_invalid_strict_line<T>(
   bounded: &[u8],
   region_len: usize,
   max_head_bytes: usize,
-  at: usize,
+  stop_at: usize,
+  stop_kind: StrictStopKind,
   first: bool,
 ) -> Result<Option<T>, H1Error> {
-  let rest = bounded.get(at..).unwrap_or_default();
-  match delimit_line(rest) {
-    LineEnd::Crlf { body, end } => {
-      let err = match validate_field_line(body, at, first, swar::Tier::current()) {
-        Err(err) => err,
-        Ok(_) => malformed(at, BARE_CR_OR_LF),
-      };
-      defer_head_error(
-        bounded,
-        region_len,
-        max_head_bytes,
-        at.saturating_add(end),
-        err,
-      )
-    }
-    LineEnd::Partial => {
+  match classify_strict_line_error(bounded, stop_at, stop_kind, first) {
+    StrictErrorAction::BareCrLf(at) => Err(malformed(at, BARE_CR_OR_LF)),
+    StrictErrorAction::Partial => {
       if region_len >= max_head_bytes {
         Err(H1Error::HeadTooLarge(max_head_bytes))
       } else {
         Ok(None)
       }
     }
-    LineEnd::Bare(offset) => Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+    StrictErrorAction::Deferred { next_at, err } => {
+      defer_head_error(bounded, region_len, max_head_bytes, next_at, err)
+    }
   }
 }
 
@@ -978,11 +968,8 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
           );
         }
 
-        let Some(field) = writer.step_strict_line(
-          |rest| scan.skip_tchar(rest),
-          |val_rest| scan.skip_field_content(val_rest),
-        ) else {
-          if writer.is_at_end() {
+        let Some(field) = writer.step_strict_line(scan) else {
+          if writer.is_partial_stop() {
             break;
           }
           return finish_invalid_strict_line(
@@ -990,6 +977,7 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
             region.len(),
             max_head_bytes,
             writer.pos(),
+            writer.stop_kind(),
             writer.written() == 0,
           );
         };
@@ -1202,14 +1190,14 @@ fn finish_invalid_relaxed_obs_fold<T>(
 }
 
 /// Maximum prefix length checked by the relaxed short-line fast path before
-/// handing longer lines to [`scan_relaxed_long_line`]. Caps duplicate work on
-/// both field names and OWS trimming at O(1) (`<= 256 B` per phase) regardless
-/// of `max_head_bytes`, while keeping typical header lines on the single-SIMD
-/// hot loop.
+/// continuing through [`scan_relaxed_long_line_in_region`]. Caps duplicate work
+/// on both field names and OWS trimming at O(1) (`<= 256 B` per phase)
+/// regardless of `max_head_bytes`, while keeping typical header lines on the
+/// single-SIMD hot loop.
 const RELAXED_SHORT_LINE_CAP: usize = 256;
 
 /// Resolved coordinates of a long (`> RELAXED_SHORT_LINE_CAP`) relaxed field
-/// line scanned in a single entered SIMD region without escaping `&mut writer`.
+/// line scanned inside the caller's entered SIMD region.
 struct LongRelaxedLine {
   cr: usize,
   colon: Option<usize>,
@@ -1220,7 +1208,7 @@ struct LongRelaxedLine {
 /// Trims trailing SP/HTAB inside `bytes[floor..end]`, returning the trimmed
 /// end offset (`floor <= result <= end`). Called only on the single final
 /// `<= 256`-byte window of a long relaxed field value.
-#[inline]
+#[inline(always)]
 fn trim_trailing_ows_in_window(bytes: &[u8], floor: usize, mut end: usize) -> usize {
   while end > floor {
     let idx = end.wrapping_sub(1);
@@ -1232,117 +1220,140 @@ fn trim_trailing_ows_in_window(bytes: &[u8], floor: usize, mut end: usize) -> us
   end
 }
 
-/// Outlined single-pass relaxed line scanner for lines exceeding
+/// Single-pass relaxed line scanner for lines exceeding
 /// [`RELAXED_SHORT_LINE_CAP`] bytes (where `rest[..RELAXED_SHORT_LINE_CAP]`
 /// has already been proven free of CR and LF).
 ///
-/// Enters `swar::dispatch` once for the entire long line and takes `rest` by
-/// value (no `&mut HeadSpanWriter` escape) so the hot short-line loop keeps
-/// `writer` entirely in registers.
-#[cold]
-#[inline(never)]
-fn scan_relaxed_long_line(rest: &[u8]) -> Option<LongRelaxedLine> {
-  struct ScanRelaxedLong<'a>(&'a [u8]);
+/// Runs inline inside the caller's already-entered `scan` region so the hot
+/// short-line loop incurs zero vector-register spills, skips re-scanning the
+/// already-proven CR/LF-free prefix on normal long values, and bounds trailing
+/// OWS trimming to `<= 256` bytes.
+#[inline(always)]
+fn scan_relaxed_long_line_in_region<S: Scan>(scan: S, rest: &[u8]) -> Option<LongRelaxedLine> {
+  let prefix_len = RELAXED_SHORT_LINE_CAP.min(rest.len());
+  let prefix = rest.get(..prefix_len).unwrap_or(rest);
+  let tail = rest.get(prefix_len..).unwrap_or_default();
 
-  impl WithScan for ScanRelaxedLong<'_> {
-    type Output = Option<LongRelaxedLine>;
+  let colon = if let Some(c) = scan.find_byte(prefix, b':') {
+    c
+  } else {
+    let delim_rel = scan.find_colon_or_eol(tail)?;
+    let delim = prefix_len.wrapping_add(delim_rel);
+    if rest.get(delim) != Some(&b':') {
+      return Some(LongRelaxedLine {
+        cr: delim,
+        colon: None,
+        val_start: 0,
+        val_len: 0,
+      });
+    }
+    delim
+  };
 
-    #[inline(always)]
-    fn call<S: Scan>(self, scan: S) -> Self::Output {
-      let rest = self.0;
-      let prefix_len = RELAXED_SHORT_LINE_CAP.min(rest.len());
-      let prefix = rest.get(..prefix_len).unwrap_or(rest);
-      let tail = rest.get(prefix_len..).unwrap_or_default();
+  let raw_off = colon.wrapping_add(1);
+  let after_colon = rest.get(raw_off..).unwrap_or_default();
+  if colon == 0 || matches!(rest.get(colon.wrapping_sub(1)), Some(b' ' | b'\t')) {
+    let skip_known = prefix_len.saturating_sub(raw_off);
+    let search = after_colon.get(skip_known..).unwrap_or_default();
+    let rel = scan.find_cr_or_lf(search)?;
+    return Some(LongRelaxedLine {
+      cr: raw_off.wrapping_add(skip_known).wrapping_add(rel),
+      colon: Some(colon),
+      val_start: raw_off,
+      val_len: 0,
+    });
+  }
 
-      let colon = if let Some(c) = scan.find_byte(prefix, b':') {
-        c
-      } else {
-        let delim_rel = scan.find_colon_or_eol(tail)?;
-        let delim = prefix_len.wrapping_add(delim_rel);
-        if rest.get(delim) != Some(&b':') {
-          return Some(LongRelaxedLine {
-            cr: delim,
-            colon: None,
-            val_start: 0,
-            val_len: 0,
-          });
-        }
-        delim
-      };
+  let lead = scan.skip_ows(after_colon, 0);
+  let val_start = raw_off.wrapping_add(lead);
+  let after_lead = after_colon.get(lead..).unwrap_or_default();
 
-      let raw_off = colon.wrapping_add(1);
-      let after_colon = rest.get(raw_off..).unwrap_or_default();
-      let lead = scan.skip_ows(after_colon, 0);
-      let val_start = raw_off.wrapping_add(lead);
-      let after_lead = after_colon.get(lead..).unwrap_or_default();
-
-      match after_lead.first() {
+  // `rest[..prefix_len]` is already proven free of CR and LF, so when
+  // `val_start < prefix_len`, `after_lead[..prefix_len - val_start]` needs no
+  // CR/LF re-scan; only check its boundary byte for OWS before resuming at
+  // `prefix_len - val_start`.
+  let mut off = if val_start < prefix_len {
+    let init_end = prefix_len.wrapping_sub(val_start);
+    if matches!(after_lead.get(init_end.wrapping_sub(1)), Some(b' ' | b'\t')) {
+      let skipped = scan.skip_ows(after_lead, init_end);
+      match after_lead.get(skipped) {
         None => return None,
         Some(b'\r' | b'\n') => {
+          let val_len = trim_trailing_ows_in_window(after_lead, 0, init_end);
           return Some(LongRelaxedLine {
-            cr: val_start,
-            colon: Some(colon),
-            val_start,
-            val_len: 0,
-          });
-        }
-        Some(_) => {}
-      }
-
-      // Loop invariant: `after_lead[..off]` contains no CR/LF, and either
-      // `off == 0` (where `after_lead[0]` is non-OWS, non-EOL) or `off > 0`
-      // and `after_lead[off - 1]` is non-OWS. Thus trailing-OWS trimming at
-      // EOL can never cross `off`, bounding backward trim to `<= 256` bytes.
-      let mut off = 0usize;
-      while off < after_lead.len() {
-        let chunk_end = after_lead
-          .len()
-          .min(off.wrapping_add(RELAXED_SHORT_LINE_CAP));
-        let chunk = after_lead.get(off..chunk_end).unwrap_or_default();
-        if let Some(rel) = scan.find_cr_or_lf(chunk) {
-          let eol_rel = off.wrapping_add(rel);
-          let val_len = trim_trailing_ows_in_window(after_lead, off, eol_rel);
-          return Some(LongRelaxedLine {
-            cr: val_start.wrapping_add(eol_rel),
+            cr: val_start.wrapping_add(skipped),
             colon: Some(colon),
             val_start,
             val_len,
           });
         }
-        if chunk_end == after_lead.len() {
-          return None;
-        }
-        if !matches!(
-          after_lead.get(chunk_end.wrapping_sub(1)),
-          Some(b' ' | b'\t')
-        ) {
-          off = chunk_end;
-          continue;
-        }
-        let skipped = scan.skip_ows(after_lead, chunk_end);
-        match after_lead.get(skipped) {
-          None => return None,
-          Some(b'\r' | b'\n') => {
-            let val_len = trim_trailing_ows_in_window(after_lead, off, chunk_end);
-            return Some(LongRelaxedLine {
-              cr: val_start.wrapping_add(skipped),
-              colon: Some(colon),
-              val_start,
-              val_len,
-            });
-          }
-          Some(_) => {
-            // `after_lead[skipped]` is non-OWS and non-EOL; advancing past it
-            // preserves the loop invariant without scanning the skipped OWS again.
-            off = skipped.wrapping_add(1);
-          }
-        }
+        Some(_) => skipped.wrapping_add(1),
       }
-      None
+    } else {
+      init_end
+    }
+  } else {
+    match after_lead.first() {
+      None => return None,
+      Some(b'\r' | b'\n') => {
+        return Some(LongRelaxedLine {
+          cr: val_start,
+          colon: Some(colon),
+          val_start,
+          val_len: 0,
+        });
+      }
+      Some(_) => 0,
+    }
+  };
+
+  // Loop invariant: `after_lead[..off]` contains no CR/LF, and either
+  // `off == 0` (where `after_lead[0]` is non-OWS, non-EOL) or `off > 0`
+  // and `after_lead[off - 1]` is non-OWS. Thus trailing-OWS trimming at
+  // EOL can never cross `off`, bounding backward trim to `<= 256` bytes.
+  while off < after_lead.len() {
+    let chunk_end = after_lead
+      .len()
+      .min(off.wrapping_add(RELAXED_SHORT_LINE_CAP));
+    let chunk = after_lead.get(off..chunk_end).unwrap_or_default();
+    if let Some(rel) = scan.find_cr_or_lf(chunk) {
+      let eol_rel = off.wrapping_add(rel);
+      let val_len = trim_trailing_ows_in_window(after_lead, off, eol_rel);
+      return Some(LongRelaxedLine {
+        cr: val_start.wrapping_add(eol_rel),
+        colon: Some(colon),
+        val_start,
+        val_len,
+      });
+    }
+    if chunk_end == after_lead.len() {
+      return None;
+    }
+    if !matches!(
+      after_lead.get(chunk_end.wrapping_sub(1)),
+      Some(b' ' | b'\t')
+    ) {
+      off = chunk_end;
+      continue;
+    }
+    let skipped = scan.skip_ows(after_lead, chunk_end);
+    match after_lead.get(skipped) {
+      None => return None,
+      Some(b'\r' | b'\n') => {
+        let val_len = trim_trailing_ows_in_window(after_lead, off, chunk_end);
+        return Some(LongRelaxedLine {
+          cr: val_start.wrapping_add(skipped),
+          colon: Some(colon),
+          val_start,
+          val_len,
+        });
+      }
+      Some(_) => {
+        off = skipped.wrapping_add(1);
+      }
     }
   }
-
-  swar::dispatch(ScanRelaxedLong(rest))
+  None
 }
 
 /// Outlined handler for deferred relaxed field-line errors so the hot relaxed
@@ -1406,8 +1417,8 @@ fn finish_relaxed_step_error<T>(
 /// entered SIMD region so the loop-carried cursor advance depends only on a
 /// single `\r\n` search while colon lookup, leaf-inline OWS trimming, and span
 /// recording overlap out of order with zero register spills; lines exceeding
-/// 256 bytes route to [`scan_relaxed_long_line`] so long field names and long
-/// OWS values never incur input-length rescans.
+/// 256 bytes continue through [`scan_relaxed_long_line_in_region`] so long
+/// field names and long OWS values never incur input-length rescans.
 fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   region: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
@@ -1511,7 +1522,7 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
         if probe.len() == rem.len() {
           break;
         }
-        let Some(long) = scan_relaxed_long_line(rem) else {
+        let Some(long) = scan_relaxed_long_line_in_region(scan, rem) else {
           break;
         };
         match writer.step_relaxed_resolved(long.cr, long.colon, long.val_start, long.val_len) {
@@ -2524,16 +2535,103 @@ mod heap_tests {
       ));
     }
 
-    // 6. Strict mode still rejects a CTL byte immediately after a long OWS run
-    //    at its exact byte offset.
-    let mut ctl_after_ows = std::vec::Vec::from(&b"GET / HTTP/1.1\r\nHost: h\r\nX-Bad: a"[..]);
-    ctl_after_ows.resize(ctl_after_ows.len() + 512, b' ');
-    let ctl_at = ctl_after_ows.len();
-    ctl_after_ows.push(0x01);
-    ctl_after_ows.extend_from_slice(b"\r\n\r\n");
+    // 6. Strict mode still rejects a CTL/DEL byte immediately after a long OWS
+    //    run at its exact byte offset, preserves `Ok(None)` when the
+    //    terminating empty line is missing, lets a subsequent bare LF take
+    //    precedence, and enforces `HeadTooLarge` at cap across all four strict
+    //    callers.
+    let mut del_after_ows = std::vec::Vec::from(&b"GET / HTTP/1.1\r\nHost: h\r\nX-Bad: a"[..]);
+    del_after_ows.resize(del_after_ows.len() + 4096, b' ');
+    let del_at = del_after_ows.len();
+    del_after_ows.push(0x7F);
+    del_after_ows.extend_from_slice(b"\r\n");
+
+    // Missing terminating empty line -> Ok(None) (partial takes precedence).
+    assert!(
+      parse_request_head_into(&del_after_ows, &mut slots, ParseOptions::strict())
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+      crate::head::scan::scan_head_from_buffer(&del_after_ows)
+        .unwrap()
+        .is_none()
+    );
+
+    // Subsequent bare LF after DEL on the same line takes precedence over DEL.
+    let mut bare_after_del = del_after_ows.clone();
+    let tail_lf_at = bare_after_del.len() - 2;
+    bare_after_del[tail_lf_at] = b'\n';
     assert!(matches!(
-      parse_request_head_into(&ctl_after_ows, &mut slots, ParseOptions::strict()),
-      Err(H1Error::Malformed(detail)) if detail.at() == ctl_at
+      parse_request_head_into(&bare_after_del, &mut slots, ParseOptions::strict()),
+      Err(H1Error::Malformed(detail)) if detail.at() == tail_lf_at
+    ));
+    assert!(matches!(
+      crate::head::scan::scan_head_from_buffer(&bare_after_del),
+      Err(H1Error::Malformed(detail)) if detail.at() == tail_lf_at
+    ));
+
+    // Complete head -> deferred DEL diagnostic at exact offset.
+    let mut complete_del = del_after_ows;
+    complete_del.extend_from_slice(b"\r\n");
+    assert!(matches!(
+      parse_request_head_into(&complete_del, &mut slots, ParseOptions::strict()),
+      Err(H1Error::Malformed(detail)) if detail.at() == del_at
+    ));
+    assert!(matches!(
+      crate::head::scan::scan_head_from_buffer(&complete_del),
+      Err(H1Error::Malformed(detail)) if detail.at() == del_at
+    ));
+    assert!(matches!(
+      crate::head::scan::scan_head(&complete_del),
+      Err(H1Error::Malformed(detail)) if detail.at() == del_at
+    ));
+
+    // Stateless chunk trailers: same exact DEL / partial / bare-LF precedence.
+    let mut tr_del = std::vec::Vec::from(&b"X-Bad: a"[..]);
+    tr_del.resize(tr_del.len() + 4096, b' ');
+    let tr_del_at = tr_del.len();
+    tr_del.push(0x7F);
+    tr_del.extend_from_slice(b"\r\n");
+    assert!(
+      crate::parse_chunk_trailers_into(&tr_del, &mut slots)
+        .unwrap()
+        .is_none()
+    );
+    let mut tr_complete = tr_del;
+    tr_complete.extend_from_slice(b"\r\n");
+    assert!(matches!(
+      crate::parse_chunk_trailers_into(&tr_complete, &mut slots),
+      Err(H1Error::Malformed(detail)) if detail.at() == tr_del_at
+    ));
+
+    // 7. Long strict field-name errors (4,096 tchar prefix + space-before-colon
+    //    / non-token / no-colon / bare-LF) preserve exact diagnostic precedence.
+    let mut long_ws_colon = std::vec::Vec::from(&b"GET / HTTP/1.1\r\nHost: h\r\n"[..]);
+    long_ws_colon.resize(long_ws_colon.len() + 4096, b'a');
+    let ws_at = long_ws_colon.len();
+    long_ws_colon.extend_from_slice(b" : v\r\n\r\n");
+    assert!(matches!(
+      parse_request_head_into(&long_ws_colon, &mut slots, ParseOptions::strict()),
+      Err(H1Error::Malformed(detail)) if detail.at() == ws_at
+    ));
+
+    let mut long_non_token = std::vec::Vec::from(&b"GET / HTTP/1.1\r\nHost: h\r\n"[..]);
+    long_non_token.resize(long_non_token.len() + 4096, b'a');
+    let bad_tok_at = long_non_token.len();
+    long_non_token.extend_from_slice(b"(x: v\r\n\r\n");
+    assert!(matches!(
+      parse_request_head_into(&long_non_token, &mut slots, ParseOptions::strict()),
+      Err(H1Error::Malformed(detail)) if detail.at() == bad_tok_at
+    ));
+
+    let mut long_no_colon = std::vec::Vec::from(&b"GET / HTTP/1.1\r\nHost: h\r\n"[..]);
+    long_no_colon.resize(long_no_colon.len() + 4096, b'a');
+    let eol_at = long_no_colon.len();
+    long_no_colon.extend_from_slice(b"\r\n\r\n");
+    assert!(matches!(
+      parse_request_head_into(&long_no_colon, &mut slots, ParseOptions::strict()),
+      Err(H1Error::Malformed(detail)) if detail.at() == eol_at
     ));
   }
 }
