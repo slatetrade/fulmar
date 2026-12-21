@@ -38,7 +38,7 @@ MIN_VALID_ROUND_MS = 20.0
 MIN_ROUND_MS_TOL = 0.002
 
 BINARY_SCHEMA_VERSION = 6
-SLOT_SCHEMA_VERSION = 11
+SLOT_SCHEMA_VERSION = 12
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -596,7 +596,30 @@ EXPECTED_WORKSPACE_REL_PATHS: dict[str, str] = {
 }
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-BUILD_RECORD_SCHEMA_VERSION = 2
+BUILD_RECORD_SCHEMA_VERSION = 3
+
+RUSTC_ALLOWED_VALUE_LONG_OPTS = frozenset(
+    {
+        "--allow",
+        "--cap-lints",
+        "--check-cfg",
+        "--color",
+        "--deny",
+        "--diagnostic-width",
+        "--edition",
+        "--emit",
+        "--error-format",
+        "--extern",
+        "--forbid",
+        "--force-warn",
+        "--json",
+        "--out-dir",
+        "--remap-path-prefix",
+        "--sysroot",
+        "--target",
+        "--warn",
+    }
+)
 
 RUSTC_FORBIDDEN_CODEGEN_OPTS = frozenset(
     {
@@ -1835,6 +1858,13 @@ def validate_binary_manifest_file(
         die(f"{ctx}: canonical benchmark manifest forbids [patch] and [replace] tables")
     if "target" in doc:
         die(f"{ctx}: canonical benchmark manifest forbids [target] dependency tables")
+    allowed_top_keys = {"workspace", "package", "dependencies", "build-dependencies", "profile"}
+    extra_top_keys = sorted(set(doc.keys()) - allowed_top_keys)
+    if extra_top_keys:
+        die(
+            f"{ctx}: canonical benchmark manifest forbids top-level table(s) {extra_top_keys} "
+            "(no custom [lib]/[[bin]]/[[bench]]/[features]/[lints] overrides)"
+        )
     ws = doc.get("workspace")
     if not isinstance(ws, dict) or ws != {}:
         die(
@@ -1845,9 +1875,13 @@ def validate_binary_manifest_file(
     pkg = doc.get("package", {})
     if not isinstance(pkg, dict) or pkg.get("name") != expected_binary or pkg.get("version") != "0.0.0":
         die(f"{ctx}: [package] must declare name={expected_binary!r}, version='0.0.0'")
-    feats = doc.get("features", {})
-    if feats:
-        die(f"{ctx}: canonical benchmark crate must not declare [features], got {feats!r}")
+    allowed_pkg_keys = {"name", "version", "edition", "publish", "description"}
+    extra_pkg_keys = sorted(set(pkg.keys()) - allowed_pkg_keys)
+    if extra_pkg_keys:
+        die(
+            f"{ctx}: [package] forbids extra key(s) {extra_pkg_keys} "
+            "(no redirected build script or target auto-discovery overrides)"
+        )
 
     profiles = doc.get("profile", {})
     if not isinstance(profiles, dict) or set(profiles.keys()) != {"release"}:
@@ -2131,55 +2165,82 @@ def _parse_rustc_invocations(stderr_path: str, ctx: str) -> dict[str, list[dict[
         i = 0
         while i < len(argv):
             tok = argv[i]
-            if tok == "--crate-name" and i + 1 < len(argv):
-                crate_name = argv[i + 1]
-                i += 2
-                continue
-            if tok.startswith("--crate-name="):
-                crate_name = tok[len("--crate-name="):]
-                i += 1
-                continue
-            if tok == "--crate-type" and i + 1 < len(argv):
-                crate_types.extend(argv[i + 1].split(","))
-                i += 2
-                continue
-            if tok.startswith("--crate-type="):
-                crate_types.extend(tok[len("--crate-type="):].split(","))
-                i += 1
-                continue
-            if tok == "--test":
+            if tok == "--":
+                break
+            if tok.startswith("--"):
+                if "=" in tok:
+                    opt_name, eq_val = tok.split("=", 1)
+                else:
+                    opt_name, eq_val = tok, None
+                if opt_name == "--crate-name":
+                    if eq_val is not None:
+                        crate_name = eq_val
+                        i += 1
+                    elif i + 1 < len(argv):
+                        crate_name = argv[i + 1]
+                        i += 2
+                    else:
+                        forbidden_flags.append(tok)
+                        i += 1
+                    continue
+                if opt_name == "--crate-type":
+                    if eq_val is not None:
+                        crate_types.extend(eq_val.split(","))
+                        i += 1
+                    elif i + 1 < len(argv):
+                        crate_types.extend(argv[i + 1].split(","))
+                        i += 2
+                    else:
+                        forbidden_flags.append(tok)
+                        i += 1
+                    continue
+                if opt_name == "--codegen":
+                    if eq_val is not None:
+                        apply_codegen_opt(eq_val)
+                        i += 1
+                    elif i + 1 < len(argv):
+                        apply_codegen_opt(argv[i + 1])
+                        i += 2
+                    else:
+                        forbidden_flags.append(tok)
+                        i += 1
+                    continue
+                if opt_name == "--cfg":
+                    if eq_val is not None:
+                        cfgs.append(eq_val)
+                        i += 1
+                    elif i + 1 < len(argv):
+                        cfgs.append(argv[i + 1])
+                        i += 2
+                    else:
+                        forbidden_flags.append(tok)
+                        i += 1
+                    continue
+                if opt_name in RUSTC_ALLOWED_VALUE_LONG_OPTS:
+                    if eq_val is not None:
+                        i += 1
+                    elif i + 1 < len(argv):
+                        i += 2
+                    else:
+                        forbidden_flags.append(tok)
+                        i += 1
+                    continue
+                # Reject EVERY non-allowlisted long option (including --C, --C=, --O, --g, --Z, --test).
                 forbidden_flags.append(tok)
                 i += 1
                 continue
-            if tok in ("-C", "--codegen"):
-                if i + 1 >= len(argv):
-                    forbidden_flags.append(tok)
-                    i += 1
-                else:
-                    apply_codegen_opt(argv[i + 1])
-                    i += 2
-                continue
-            if tok.startswith("--codegen="):
-                apply_codegen_opt(tok[len("--codegen="):])
-                i += 1
-                continue
-            if tok == "--cfg":
-                if i + 1 >= len(argv):
-                    forbidden_flags.append(tok)
-                    i += 1
-                else:
-                    cfgs.append(argv[i + 1])
-                    i += 2
-                continue
-            if tok.startswith("--cfg="):
-                cfgs.append(tok[len("--cfg="):])
-                i += 1
-                continue
-            if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            if tok.startswith("-") and len(tok) > 1:
                 short_ch = tok[1]
                 if short_ch == "C":
-                    apply_codegen_opt(tok[2:])
-                    i += 1
+                    if len(tok) > 2:
+                        apply_codegen_opt(tok[2:])
+                        i += 1
+                    elif i + 1 < len(argv):
+                        apply_codegen_opt(argv[i + 1])
+                        i += 2
+                    else:
+                        forbidden_flags.append(tok)
+                        i += 1
                     continue
                 if short_ch in ("L", "l", "A", "W", "D", "F", "o"):
                     i += 2 if len(tok) == 2 else 1
@@ -2602,7 +2663,12 @@ def validate_binary_build_record(
                 die(f"{ctx}: Cargo build did not finish successfully at `{log_path}`:{lineno}")
             saw_finished_ok = True
             continue
-        def _verify_local_path_pkg(pname_chk: str, sdetail_chk: str, loc_ctx: str) -> None:
+        def _verify_local_path_pkg(
+            pname_chk: str,
+            sdetail_chk: str,
+            loc_ctx: str,
+            src_path_chk: str | None = None,
+        ) -> None:
             if checkout_root is None:
                 return
             dep_prefix, dep_parts = _normalize_abs_fs_path(sdetail_chk, loc_ctx)
@@ -2626,6 +2692,27 @@ def validate_binary_build_record(
                     f"{loc_ctx}: compiled local crate `{pname_chk}` resolved `{rel_ws}`, "
                     f"expected `{exp_ws}` (unhashed local path crates are forbidden)"
                 )
+            if src_path_chk is not None:
+                dep_real = os.path.realpath(sdetail_chk) if os.path.exists(sdetail_chk) else sdetail_chk
+                sp_real = os.path.realpath(src_path_chk) if os.path.exists(src_path_chk) else src_path_chk
+                dr_prefix, dr_parts = _normalize_abs_fs_path(dep_real, f"{loc_ctx}.package_dir")
+                sp_prefix, sp_parts = _normalize_abs_fs_path(sp_real, f"{loc_ctx}.target.src_path")
+                if (
+                    sp_prefix != dr_prefix
+                    or len(sp_parts) <= len(dr_parts)
+                    or sp_parts[: len(dr_parts)] != dr_parts
+                ):
+                    die(
+                        f"{loc_ctx}: local target src_path `{src_path_chk}` for `{pname_chk}` "
+                        f"escapes canonical package directory `{sdetail_chk}`"
+                    )
+                rel_in_pkg = sp_parts[len(dr_parts) :]
+                if pname_chk in ("h1-proto", "http-semantics", "uri-proto", "h3-proto"):
+                    if not rel_in_pkg or rel_in_pkg[0] != "src":
+                        die(
+                            f"{loc_ctx}: workspace crate `{pname_chk}` target src_path "
+                            f"`{src_path_chk}` lies outside hashed `src/` directory"
+                        )
 
         if reason == "build-script-executed":
             pkg_id = require_str(msg.get("package_id"), f"{ctx}:{lineno}.package_id", nonempty=True)
@@ -2650,10 +2737,11 @@ def validate_binary_build_record(
         if not isinstance(kinds, list) or not all(type(k) is str for k in kinds):
             die(f"{ctx}:{lineno}: compiler-artifact target.kind must be a list of strings")
 
-        # Validate local path provenance BEFORE skipping proc-macro / custom-build artifacts so
-        # external local proc-macros or build scripts cannot escape hashed workspace verification.
+        # Validate local path AND target.src_path provenance BEFORE skipping proc-macro /
+        # custom-build artifacts so external local files cannot escape the hashed source digest.
         if skind == "path":
-            _verify_local_path_pkg(pname, sdetail, f"{ctx}:{lineno}")
+            src_path = require_str(target.get("src_path"), f"{ctx}:{lineno}.target.src_path", nonempty=True)
+            _verify_local_path_pkg(pname, sdetail, f"{ctx}:{lineno}", src_path_chk=src_path)
 
         if any(k in ("custom-build", "proc-macro") for k in kinds):
             continue
@@ -5788,6 +5876,8 @@ def _selftest() -> int:
         cached_httparse: bool = False,
         bench_common_path_override: str | None = None,
         target_dir_override: str | None = None,
+        lib_src_path_override: str | None = None,
+        h1_src_path_override: str | None = None,
         extra_jsonl_entry: dict[str, Any] | None = None,
         omit_bench_common: bool = False,
         scalar_leak_std_artifact: bool = False,
@@ -5835,15 +5925,22 @@ def _selftest() -> int:
             embed_bc: str = "",
             fresh: bool = False,
             extra_flags: str = "",
+            src_path: str | None = None,
         ) -> None:
             cname = name.replace("-", "_")
             prof = dict(rel_prof)
             prof["opt_level"] = opt_lvl
+            target_obj: dict[str, Any] = {"kind": ["lib"], "name": cname}
+            if src_path is not None:
+                target_obj["src_path"] = src_path
+            elif pkg_id.startswith("path+file://"):
+                pkg_dir = pkg_id[len("path+file://"):].rsplit("#", 1)[0]
+                target_obj["src_path"] = f"{pkg_dir}/src/lib.rs"
             entries.append(
                 {
                     "reason": "compiler-artifact",
                     "package_id": pkg_id,
-                    "target": {"kind": ["lib"], "name": cname},
+                    "target": target_obj,
                     "profile": prof,
                     "features": feats,
                     "executable": None,
@@ -5867,7 +5964,12 @@ def _selftest() -> int:
                 [],
             )
         if binary == "bench-h1":
-            add_lib(f"path+file://{checkout_root}/h1-proto#0.0.1", "h1-proto", ["memspan", "std"])
+            add_lib(
+                f"path+file://{checkout_root}/h1-proto#0.0.1",
+                "h1-proto",
+                ["memspan", "std"],
+                src_path=h1_src_path_override,
+            )
             add_lib("git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#0.1.3", "memspan", ["std"])
             add_lib(f"{reg}#verilith-http@0.1.0", "verilith-http", ["default", "std"])
             add_lib(f"{reg}#thhp@0.2.0", "thhp", ["default", "std"])
@@ -5935,7 +6037,7 @@ def _selftest() -> int:
             add_lib(f"{reg}#bytes@1.12.2", "bytes", ["default", "std"])
 
         root_pkg_id = f"path+file://{checkout_root}/ecosystem-bench/{binary}#0.0.0"
-        add_lib(root_pkg_id, binary, [])
+        add_lib(root_pkg_id, binary, [], src_path=lib_src_path_override)
         lto_flag = f"-C lto={bin_lto}" if bin_lto else ""
         xbf = f" {extra_bin_flags}" if extra_bin_flags else ""
         abs_time_exe = os.path.abspath(time_exe_path)
@@ -5950,7 +6052,11 @@ def _selftest() -> int:
                 {
                     "reason": "compiler-artifact",
                     "package_id": root_pkg_id,
-                    "target": {"kind": ["bin"], "name": bname},
+                    "target": {
+                        "kind": ["bin"],
+                        "name": bname,
+                        "src_path": f"{checkout_root}/ecosystem-bench/{binary}/src/bin/{bname}.rs",
+                    },
                     "profile": rel_prof,
                     "features": [],
                     "executable": bpath,
@@ -7509,7 +7615,11 @@ def _selftest() -> int:
             extra_jsonl_entry={
                 "reason": "compiler-artifact",
                 "package_id": "path+file:///repo/vendor/evil-macro#0.1.0",
-                "target": {"kind": ["proc-macro"], "name": "evil_macro"},
+                "target": {
+                    "kind": ["proc-macro"],
+                    "name": "evil_macro",
+                    "src_path": "/repo/vendor/evil-macro/src/lib.rs",
+                },
                 "profile": {
                     "opt_level": "0",
                     "debuginfo": 2,
@@ -7598,6 +7708,104 @@ def _selftest() -> int:
             ),
         )
         print("  ok: R18 grouped options, @response-files, local proc-macros, slot v11 policy, and capture lock validation verified")
+
+        # 21. R19: Double-dash rustc aliases, target.src_path confinement, and slot v12 / build record v3 policy!
+        for flag_label, xbf in [
+            ("--C=panic=abort double-dash alias", "--C=panic=abort"),
+            ("--C panic=abort double-dash alias", "--C panic=abort"),
+            ("--C=no-vectorize-loops double-dash alias", "--C=no-vectorize-loops"),
+            ("--O double-dash alias", "--O"),
+            ("--g double-dash alias", "--g"),
+            ("--Z=mir-opt-level=0 double-dash alias", "--Z=mir-opt-level=0"),
+            ("--unknown-flag non-allowlisted long opt", "--unknown-flag"),
+        ]:
+            slug = f"r19_{abs(hash(flag_label))}"
+            rec_r19_flag = write_canonical_build_record(
+                os.path.join(tmp, slug),
+                "bench-h1",
+                exe_time_map["bench-h1"],
+                exe_alloc_map["bench-h1"],
+                tree_h1,
+                lock_h1,
+                man_h1,
+                extra_bin_flags=xbf,
+            )
+            expect_fail(
+                f"rustc `{flag_label}` rejected",
+                lambda r=rec_r19_flag, s=slug: write_2a_slot(
+                    s,
+                    make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-r9"),
+                    h1_rec=r,
+                ),
+            )
+
+        man_lib_redir = write_canonical_manifest(
+            os.path.join(tmp, "sc_lib_redir.toml"),
+            "bench-httparse-scalar",
+            extra_toml='[lib]\npath = "../../generated/harness.rs"\n',
+        )
+        expect_fail(
+            "manifest with [lib] path = '../../generated/harness.rs' rejected",
+            lambda: validate_binary_manifest_file(
+                man_lib_redir, "bench-httparse-scalar", parse_workspace_memspan_spec(good_manifest)
+            ),
+        )
+        rec_ext_src = write_canonical_build_record(
+            os.path.join(tmp, "h1_ext_src"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+            lib_src_path_override="/repo/generated/harness.rs",
+        )
+        expect_fail(
+            "local artifact with target.src_path=/repo/generated/harness.rs rejected",
+            lambda: write_2a_slot(
+                "ext_src",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-es"),
+                h1_rec=rec_ext_src,
+            ),
+        )
+        rec_h1_non_src = write_canonical_build_record(
+            os.path.join(tmp, "h1_non_src"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+            h1_src_path_override="/repo/h1-proto/examples/alt.rs",
+        )
+        expect_fail(
+            "workspace h1-proto target.src_path outside src/ rejected",
+            lambda: write_2a_slot(
+                "h1_non_src",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ns"),
+                h1_rec=rec_h1_non_src,
+            ),
+        )
+
+        legacy_v11 = os.path.join(tmp, "legacy_v11.json")
+        with open(s_full, encoding="utf-8") as fh:
+            d11 = json.load(fh)
+        d11["schema_version"] = 11
+        with open(legacy_v11, "w", encoding="utf-8") as fh:
+            json.dump(d11, fh)
+        expect_fail("legacy schema_version=11 slot rejected under v12 policy", lambda: load_slot(legacy_v11))
+
+        bad_brsv2 = os.path.join(tmp, "bad_brsv2.json")
+        with open(s_full, encoding="utf-8") as fh:
+            dbs2 = json.load(fh)
+        dbs2["binary_versions"]["bench-h1"]["build"]["build_record_schema_version"] = 2
+        with open(bad_brsv2, "w", encoding="utf-8") as fh:
+            json.dump(dbs2, fh)
+        expect_fail(
+            "slot claiming build_log_verified=true with legacy build_record_schema_version=2 rejected",
+            lambda: load_slot(bad_brsv2, workspace_manifest=good_manifest),
+        )
+        print("  ok: R19 double-dash rustc allowlist, target.src_path confinement, and slot v12 / build record v3 policy verified")
 
     print("selftest: ok")
     return 0

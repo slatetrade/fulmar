@@ -40,10 +40,63 @@ fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
   let mut idx = 0usize;
   while idx < flags.len() {
     let tok = flags[idx];
-    if is_release && tok == "--test" {
-      panic!("release benchmark forbids `--test` in RUSTFLAGS");
-    }
-    if is_release && tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1 {
+    if tok.starts_with("--") {
+      let (opt_name, eq_val) = match tok.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (tok, None),
+      };
+      if opt_name == "--cfg" {
+        let cfg_expr = match eq_val {
+          Some(v) => v,
+          None => {
+            idx += 1;
+            match flags.get(idx).copied() {
+              Some(v) => v,
+              None => panic!("benchmark forbids dangling `--cfg` in RUSTFLAGS"),
+            }
+          }
+        };
+        let name = cfg_expr.split('=').next().unwrap_or(cfg_expr).trim();
+        if name == "miri" {
+          panic!("benchmark forbids `--cfg miri` in RUSTFLAGS");
+        }
+        if is_bench_h1 && (name.starts_with("memspan_") || name.starts_with("httparse_")) {
+          panic!("bench-h1 forbids compiler override cfg `{cfg_expr}` in RUSTFLAGS");
+        }
+        idx += 1;
+        continue;
+      }
+      if opt_name != "--codegen" {
+        if is_release {
+          let allowed_long = matches!(
+            opt_name,
+            "--allow"
+              | "--warn"
+              | "--deny"
+              | "--forbid"
+              | "--force-warn"
+              | "--cap-lints"
+              | "--check-cfg"
+              | "--remap-path-prefix"
+              | "--color"
+              | "--error-format"
+              | "--json"
+              | "--diagnostic-width"
+          );
+          if !allowed_long {
+            panic!("release benchmark forbids long rustc flag `{tok}` in RUSTFLAGS");
+          }
+          if eq_val.is_none() {
+            idx += 1;
+            if idx >= flags.len() {
+              panic!("release benchmark forbids dangling `{opt_name}` in RUSTFLAGS");
+            }
+          }
+        }
+        idx += 1;
+        continue;
+      }
+    } else if is_release && tok.starts_with('-') && tok.len() > 1 {
       let short_ch = tok.as_bytes()[1] as char;
       if !matches!(short_ch, 'C' | 'L' | 'l' | 'A' | 'W' | 'D' | 'F' | 'o') {
         panic!("release benchmark forbids short/grouped rustc flag `{tok}` in RUSTFLAGS");
@@ -54,27 +107,6 @@ fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
       }
     }
 
-    let cfg_val = if tok == "--cfg" {
-      idx += 1;
-      match flags.get(idx).copied() {
-        Some(v) => Some(v),
-        None => panic!("benchmark forbids dangling `--cfg` in RUSTFLAGS"),
-      }
-    } else {
-      tok.strip_prefix("--cfg=")
-    };
-    if let Some(cfg_expr) = cfg_val {
-      let name = cfg_expr.split('=').next().unwrap_or(cfg_expr).trim();
-      if name == "miri" {
-        panic!("benchmark forbids `--cfg miri` in RUSTFLAGS");
-      }
-      if is_bench_h1 && (name.starts_with("memspan_") || name.starts_with("httparse_")) {
-        panic!("bench-h1 forbids compiler override cfg `{cfg_expr}` in RUSTFLAGS");
-      }
-      idx += 1;
-      continue;
-    }
-
     let c_arg = if tok == "-C" || tok == "--codegen" {
       idx += 1;
       match flags.get(idx).copied() {
@@ -83,7 +115,7 @@ fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
       }
     } else if let Some(rest) = tok.strip_prefix("--codegen=") {
       Some(rest)
-    } else if tok.len() > 2 {
+    } else if tok.len() > 2 && tok.starts_with("-C") {
       tok.strip_prefix("-C")
     } else {
       None
