@@ -462,7 +462,7 @@ fn finish_invalid_trailer_line<T>(
 }
 
 /// Cold tail-exit continuation for [`scan_chunk_trailers`] once a trailer value
-/// exceeds 256 bytes, keeping the short-line hot loop depth-1 with zero
+/// exceeds 2048 bytes, keeping the short-line hot loop depth-1 with zero
 /// non-exit calls.
 #[cold]
 #[inline(never)]
@@ -480,7 +480,7 @@ fn finish_long_trailers<'a, 's, const N: usize>(
   impl<'a, 's, const N: usize> WithScan for FinishLongTrailers<'a, 's, N> {
     type Output = Result<Option<FinishedHead<'a, 's, N>>, H1Error>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let mut writer = self.writer;
       let input_len = self.input_len;
@@ -569,7 +569,7 @@ fn scan_chunk_trailers<'a, 's, const N: usize>(
   impl<'a, 's, const N: usize> WithScan for ScanTrailers<'a, 's, N> {
     type Output = TrailersExit<'a, 's, N>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let input = self.input;
       let slots = self.slots;

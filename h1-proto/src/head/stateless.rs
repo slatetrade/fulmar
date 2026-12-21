@@ -29,7 +29,8 @@ use super::{
   swar::{self, Scan, WithScan},
   unchecked::{
     self, BoundSpans, BoundSpansIter, EmptyLineOutcome, FinishedHead, HeadSpanWriter,
-    MAX_SLOT_HEAD_BYTES, RelaxedOriginH11, RelaxedStep, SpanStorage, StrictStopKind,
+    MAX_SLOT_HEAD_BYTES, RELAXED_SHORT_LINE_CAP, RelaxedOriginH11, RelaxedSpanWriter, RelaxedStep,
+    SpanStorage, StrictStopKind,
   },
   version::{Version, parse_version},
 };
@@ -105,7 +106,7 @@ impl<const N: usize> HeaderSlots<N> {
     self.storage.clear();
   }
 
-  /// Begins a transactional bounded scan into this slot buffer.
+  /// Begins a transactional bounded strict scan into this slot buffer.
   #[inline(always)]
   pub(crate) fn begin_write<'a, 's>(
     &'s mut self,
@@ -115,6 +116,24 @@ impl<const N: usize> HeaderSlots<N> {
     max_headers: usize,
   ) -> HeadSpanWriter<'a, 's, N> {
     HeadSpanWriter::new(
+      &mut self.storage,
+      region,
+      max_head_bytes,
+      start_pos,
+      max_headers,
+    )
+  }
+
+  /// Begins a transactional bounded relaxed scan into this slot buffer.
+  #[inline(always)]
+  pub(crate) fn begin_write_relaxed<'a, 's>(
+    &'s mut self,
+    region: &'a [u8],
+    max_head_bytes: usize,
+    start_pos: usize,
+    max_headers: usize,
+  ) -> RelaxedSpanWriter<'a, 's, N> {
+    RelaxedSpanWriter::new(
       &mut self.storage,
       region,
       max_head_bytes,
@@ -911,7 +930,7 @@ fn finish_long_head_strict<'a, 's, const N: usize>(
   impl<'a, 's, const N: usize> WithScan for FinishLongStrict<'a, 's, N> {
     type Output = Result<Option<ScannedStrict<'a, 's, N>>, H1Error>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let mut writer = self.writer;
       let mut key = self.key;
@@ -1049,7 +1068,7 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   {
     type Output = StrictFastExit<'a, 's, N>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let region = self.region;
       let slots = self.slots;
@@ -1250,7 +1269,7 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
 
   let block = scanned.finished.block();
   let status_line = if scanned.fast_start_line
-    && let Some(reason) = unchecked::match_http11_200_ok_reason(block)
+    && let Some(reason) = block.get(13..15)
   {
     StatusLine {
       version: Version::Http11,
@@ -1359,13 +1378,6 @@ fn finish_invalid_relaxed_obs_fold<T>(
   }
 }
 
-/// Maximum prefix length checked by the relaxed short-line fast path before
-/// exiting to [`finish_long_head_relaxed`] (2 KiB, covering real-world
-/// `Authorization` and `Cookie` headers on the depth-1 SIMD loop while capping
-/// worst-case duplicate work on field names and OWS trimming at a fixed O(1)
-/// constant regardless of `max_head_bytes`).
-const RELAXED_SHORT_LINE_CAP: usize = 2048;
-
 /// Window size for continuation scans after [`RELAXED_SHORT_LINE_CAP`].
 const RELAXED_LONG_WINDOW: usize = 256;
 
@@ -1442,7 +1454,7 @@ fn scan_relaxed_long_line_in_region<S: Scan>(scan: S, rest: &[u8]) -> Option<Lon
   let mut off = if val_start < prefix_len {
     let init_end = prefix_len.wrapping_sub(val_start);
     if matches!(after_lead.get(init_end.wrapping_sub(1)), Some(b' ' | b'\t')) {
-      let skipped = scan.skip_ows(after_lead, init_end);
+      let skipped = scan.skip_ows(after_lead, init_end).max(init_end);
       match after_lead.get(skipped) {
         None => return None,
         Some(b'\r' | b'\n') => {
@@ -1501,7 +1513,7 @@ fn scan_relaxed_long_line_in_region<S: Scan>(scan: S, rest: &[u8]) -> Option<Lon
       off = chunk_end;
       continue;
     }
-    let skipped = scan.skip_ows(after_lead, chunk_end);
+    let skipped = scan.skip_ows(after_lead, chunk_end).max(chunk_end);
     match after_lead.get(skipped) {
       None => return None,
       Some(b'\r' | b'\n') => {
@@ -1522,7 +1534,7 @@ fn scan_relaxed_long_line_in_region<S: Scan>(scan: S, rest: &[u8]) -> Option<Lon
 }
 
 /// Outlined handler for deferred relaxed field-line errors so the hot relaxed
-/// loop only branches on `Ok` / `Partial` / `Bare` inline.
+/// loop only branches on `Ok` / `Partial` / `LongLine` / `Bare` inline.
 #[cold]
 #[inline(never)]
 fn finish_relaxed_step_error<T>(
@@ -1537,7 +1549,7 @@ fn finish_relaxed_step_error<T>(
       bounded,
       region_len,
       max_head_bytes,
-      next_pos,
+      usize::from(next_pos),
       H1Error::TooManyHeaders(max_headers),
     ),
     RelaxedStep::NoColon {
@@ -1547,8 +1559,8 @@ fn finish_relaxed_step_error<T>(
       bounded,
       region_len,
       max_head_bytes,
-      next_pos,
-      malformed(line_end_at, "field line has no colon"),
+      usize::from(next_pos),
+      malformed(usize::from(line_end_at), "field line has no colon"),
     ),
     RelaxedStep::EmptyName {
       line_start,
@@ -1557,18 +1569,21 @@ fn finish_relaxed_step_error<T>(
       bounded,
       region_len,
       max_head_bytes,
-      next_pos,
-      malformed(line_start, "empty field name"),
+      usize::from(next_pos),
+      malformed(usize::from(line_start), "empty field name"),
     ),
     RelaxedStep::WhitespaceBeforeColon { ws_at, next_pos } => defer_head_error(
       bounded,
       region_len,
       max_head_bytes,
-      next_pos,
-      malformed(ws_at, "whitespace between the field name and colon"),
+      usize::from(next_pos),
+      malformed(
+        usize::from(ws_at),
+        "whitespace between the field name and colon",
+      ),
     ),
-    RelaxedStep::Bare(offset) => Err(malformed(offset, BARE_CR_OR_LF)),
-    RelaxedStep::Ok | RelaxedStep::Partial => {
+    RelaxedStep::Bare(offset) => Err(malformed(usize::from(offset), BARE_CR_OR_LF)),
+    RelaxedStep::Ok | RelaxedStep::Partial | RelaxedStep::LongLine => {
       if region_len >= max_head_bytes {
         Err(H1Error::HeadTooLarge(max_head_bytes))
       } else {
@@ -1585,7 +1600,7 @@ fn finish_relaxed_step_error<T>(
 #[cold]
 #[inline(never)]
 fn finish_long_head_relaxed<'a, 's, const N: usize>(
-  writer: HeadSpanWriter<'a, 's, N>,
+  writer: RelaxedSpanWriter<'a, 's, N>,
   region_len: usize,
   max_head_bytes: usize,
   max_headers: usize,
@@ -1593,7 +1608,7 @@ fn finish_long_head_relaxed<'a, 's, const N: usize>(
   fast_start_line: bool,
 ) -> Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error> {
   struct FinishLongRelaxed<'a, 's, const N: usize> {
-    writer: HeadSpanWriter<'a, 's, N>,
+    writer: RelaxedSpanWriter<'a, 's, N>,
     region_len: usize,
     max_head_bytes: usize,
     max_headers: usize,
@@ -1604,7 +1619,7 @@ fn finish_long_head_relaxed<'a, 's, const N: usize>(
   impl<'a, 's, const N: usize> WithScan for FinishLongRelaxed<'a, 's, N> {
     type Output = Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let mut writer = self.writer;
       let region_len = self.region_len;
@@ -1634,7 +1649,7 @@ fn finish_long_head_relaxed<'a, 's, const N: usize>(
             Ok(None)
           };
         }
-        RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
+        RelaxedStep::Bare(offset) => return Err(malformed(usize::from(offset), BARE_CR_OR_LF)),
         other => {
           return finish_relaxed_step_error(
             writer.bounded(),
@@ -1677,34 +1692,31 @@ fn finish_long_head_relaxed<'a, 's, const N: usize>(
           }
         }
 
-        let probe = writer.remaining_capped(RELAXED_SHORT_LINE_CAP);
-        if let Some(cr) = scan.find_cr_or_lf(probe) {
-          match writer.step_relaxed_short_line(cr, |body| scan.find_byte(body, b':')) {
-            RelaxedStep::Ok => continue,
-            RelaxedStep::Partial => break,
-            RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
-            other => {
-              return finish_relaxed_step_error(
-                writer.bounded(),
-                region_len,
-                max_head_bytes,
-                max_headers,
-                other,
-              );
+        match writer.step_relaxed_short_line(scan) {
+          RelaxedStep::Ok => continue,
+          RelaxedStep::Partial => break,
+          RelaxedStep::Bare(offset) => return Err(malformed(usize::from(offset), BARE_CR_OR_LF)),
+          RelaxedStep::LongLine => {
+            let Some(long) = scan_relaxed_long_line_in_region(scan, writer.remaining()) else {
+              break;
+            };
+            match writer.step_relaxed_resolved(long.cr, long.colon, long.val_start, long.val_len) {
+              RelaxedStep::Ok => {}
+              RelaxedStep::Partial => break,
+              RelaxedStep::Bare(offset) => {
+                return Err(malformed(usize::from(offset), BARE_CR_OR_LF));
+              }
+              other => {
+                return finish_relaxed_step_error(
+                  writer.bounded(),
+                  region_len,
+                  max_head_bytes,
+                  max_headers,
+                  other,
+                );
+              }
             }
           }
-        }
-        let rem = writer.remaining();
-        if probe.len() == rem.len() {
-          break;
-        }
-        let Some(long) = scan_relaxed_long_line_in_region(scan, rem) else {
-          break;
-        };
-        match writer.step_relaxed_resolved(long.cr, long.colon, long.val_start, long.val_len) {
-          RelaxedStep::Ok => {}
-          RelaxedStep::Partial => break,
-          RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
           other => {
             return finish_relaxed_step_error(
               writer.bounded(),
@@ -1735,24 +1747,12 @@ fn finish_long_head_relaxed<'a, 's, const N: usize>(
   })
 }
 
-/// Exit outcome of the short-line relaxed fast pass before any non-nested cold
-/// long-line continuation runs.
-enum RelaxedFastExit<'a, 's, const N: usize> {
-  Done(Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error>),
-  Long {
-    writer: HeadSpanWriter<'a, 's, N>,
-    start_line_end: usize,
-    fast_start_line: bool,
-  },
-}
-
 /// Single-pass relaxed head scan: delimits short lines (`<= 2048 B`) inside one
 /// entered SIMD region so the loop-carried cursor advance depends only on a
 /// single `\r\n` search while colon lookup, leaf-inline OWS trimming, and span
 /// recording overlap out of order with zero register spills; lines exceeding
-/// 2048 bytes exit into [`finish_long_head_relaxed`] outside the fast SIMD
-/// frame so long field names and long OWS values never incur input-length
-/// rescans.
+/// 2048 bytes exit into [`finish_long_head_relaxed`] so long field names and
+/// long OWS values never incur input-length rescans.
 fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   region: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
@@ -1769,9 +1769,9 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
     for ScanHeadRelaxed<'a, 's, N, IS_RESPONSE>
   {
-    type Output = RelaxedFastExit<'a, 's, N>;
+    type Output = Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let region = self.region;
       let slots = self.slots;
@@ -1788,44 +1788,43 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
         } else {
           match delimit_line_scan(scan, bounded) {
             LineEnd::Crlf { body: [], .. } => {
-              return RelaxedFastExit::Done(Err(malformed(0, "head begins with an empty line")));
+              return Err(malformed(0, "head begins with an empty line"));
             }
             LineEnd::Crlf { end, .. } => (end, false),
             LineEnd::Partial => {
-              return RelaxedFastExit::Done(if region.len() >= max_head_bytes {
+              return if region.len() >= max_head_bytes {
                 Err(H1Error::RequestLineTooLong(max_head_bytes))
               } else {
                 Ok(None)
-              });
+              };
             }
-            LineEnd::Bare(at) => return RelaxedFastExit::Done(Err(malformed(at, BARE_CR_OR_LF))),
+            LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
           }
         };
 
-      let mut writer = slots.begin_write(region, max_head_bytes, start_line_end, max_headers);
+      let mut writer =
+        slots.begin_write_relaxed(region, max_head_bytes, start_line_end, max_headers);
 
       while let Some(first) = writer.peek() {
         if first <= b' ' {
           if first == b'\r' {
             match writer.finish_if_empty_line() {
               Ok(finished) => {
-                return RelaxedFastExit::Done(Ok(Some(ScannedRelaxed {
+                return Ok(Some(ScannedRelaxed {
                   finished,
                   start_line_end,
                   fast_start_line,
-                })));
+                }));
               }
               Err(EmptyLineOutcome::Partial) => break,
-              Err(EmptyLineOutcome::BareCr(at)) => {
-                return RelaxedFastExit::Done(Err(malformed(at, BARE_CR_OR_LF)));
-              }
+              Err(EmptyLineOutcome::BareCr(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
             }
           }
           if first == b'\n' {
-            return RelaxedFastExit::Done(Err(malformed(writer.pos(), BARE_CR_OR_LF)));
+            return Err(malformed(writer.pos(), BARE_CR_OR_LF));
           }
           if first == b' ' || first == b'\t' {
-            return RelaxedFastExit::Done(finish_invalid_relaxed_obs_fold(
+            return finish_invalid_relaxed_obs_fold(
               writer.bounded(),
               region.len(),
               max_head_bytes,
@@ -1833,44 +1832,41 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
               writer.written() == 0,
               writer.is_full(),
               max_headers,
-            ));
+            );
           }
         }
 
-        let probe = writer.remaining_capped(RELAXED_SHORT_LINE_CAP);
-        let Some(cr) = scan.find_cr_or_lf(probe) else {
-          if probe.len() == writer.remaining().len() {
-            break;
-          }
-          return RelaxedFastExit::Long {
-            writer,
-            start_line_end,
-            fast_start_line,
-          };
-        };
-        match writer.step_relaxed_short_line(cr, |body| scan.find_byte(body, b':')) {
+        match writer.step_relaxed_short_line(scan) {
           RelaxedStep::Ok => {}
           RelaxedStep::Partial => break,
-          RelaxedStep::Bare(offset) => {
-            return RelaxedFastExit::Done(Err(malformed(offset, BARE_CR_OR_LF)));
+          RelaxedStep::LongLine => {
+            return finish_long_head_relaxed(
+              writer,
+              region.len(),
+              max_head_bytes,
+              max_headers,
+              start_line_end,
+              fast_start_line,
+            );
           }
+          RelaxedStep::Bare(offset) => return Err(malformed(usize::from(offset), BARE_CR_OR_LF)),
           other => {
-            return RelaxedFastExit::Done(finish_relaxed_step_error(
+            return finish_relaxed_step_error(
               writer.bounded(),
               region.len(),
               max_head_bytes,
               max_headers,
               other,
-            ));
+            );
           }
         }
       }
 
-      RelaxedFastExit::Done(if region.len() >= max_head_bytes {
+      if region.len() >= max_head_bytes {
         Err(H1Error::HeadTooLarge(max_head_bytes))
       } else {
         Ok(None)
-      })
+      }
     }
   }
 
@@ -1880,25 +1876,10 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
     max_head_bytes,
     max_headers,
   };
-  let exit = if region.len().min(max_head_bytes) < 128 {
+  if region.len().min(max_head_bytes) < 128 {
     swar::dispatch_baseline(task)
   } else {
     swar::dispatch(task)
-  };
-  match exit {
-    RelaxedFastExit::Done(res) => res,
-    RelaxedFastExit::Long {
-      writer,
-      start_line_end,
-      fast_start_line,
-    } => finish_long_head_relaxed(
-      writer,
-      region.len(),
-      max_head_bytes,
-      max_headers.min(N),
-      start_line_end,
-      fast_start_line,
-    ),
   }
 }
 
@@ -2118,7 +2099,7 @@ fn parse_response_head_relaxed<'a, 's, const N: usize>(
 
   let block = scanned.finished.block();
   let status_line = if scanned.fast_start_line
-    && let Some(reason) = unchecked::match_http11_200_ok_reason(block)
+    && let Some(reason) = block.get(13..15)
   {
     StatusLine {
       version: Version::Http11,
@@ -2814,7 +2795,7 @@ mod heap_tests {
   }
 
   #[test]
-  fn long_ows_values_trim_accurately_across_window_boundaries_in_strict_and_relaxed() {
+  fn long_ows_values_trim_accurately_in_strict_and_relaxed() {
     let mut slots = HeaderSlots::<8>::new();
     for opts in [ParseOptions::strict(), ParseOptions::relaxed()] {
       // 1. All-OWS 4,096-byte value trims to empty.
@@ -2874,8 +2855,13 @@ mod heap_tests {
         Err(H1Error::Malformed(detail)) if detail.at() == lf_at
       ));
     }
+  }
 
-    // 6. Strict mode still rejects a CTL/DEL byte immediately after a long OWS
+  #[test]
+  fn long_strict_value_and_name_errors_preserve_precedence() {
+    let mut slots = HeaderSlots::<8>::new();
+
+    // 1. Strict mode still rejects a CTL/DEL byte immediately after a long OWS
     //    run at its exact byte offset, preserves `Ok(None)` when the
     //    terminating empty line is missing, lets a subsequent bare LF take
     //    precedence, and enforces `HeadTooLarge` at cap across all four strict
@@ -2945,7 +2931,7 @@ mod heap_tests {
       Err(H1Error::Malformed(detail)) if detail.at() == tr_del_at
     ));
 
-    // 7. Long strict field-name errors (4,096 tchar prefix + space-before-colon
+    // 2. Long strict field-name errors (4,096 tchar prefix + space-before-colon
     //    / non-token / no-colon / bare-LF) preserve exact diagnostic precedence.
     let mut long_ws_colon = std::vec::Vec::from(&b"GET / HTTP/1.1\r\nHost: h\r\n"[..]);
     long_ws_colon.resize(long_ws_colon.len() + 4096, b'a');

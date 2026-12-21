@@ -62,6 +62,13 @@ const STRICT_SHORT_VALUE_CAP: usize = 2048;
 /// Window size for continuation scans after [`STRICT_SHORT_VALUE_CAP`].
 const STRICT_LONG_WINDOW: usize = 256;
 
+/// Maximum prefix length checked by the relaxed short-line fast path before
+/// exiting to a cold windowed continuation (2 KiB, covering real-world
+/// `Authorization` and `Cookie` headers on the depth-1 SIMD loop while capping
+/// worst-case duplicate work on field names and OWS trimming at a fixed O(1)
+/// constant regardless of `max_head_bytes`).
+pub(crate) const RELAXED_SHORT_LINE_CAP: usize = 2048;
+
 /// Classification of why [`BoundedCursor::step_strict_short_line`] or
 /// [`BoundedCursor::step_strict_windowed_line`] stopped without producing a
 /// valid strict field line, allowing cold error handlers to report exact
@@ -108,8 +115,8 @@ const fn has_zero_byte(word: u64) -> u64 {
 /// Compact 8-byte span of one parsed header field within a bounded head block
 /// (at most `u16::MAX` bytes).
 ///
-/// Fields are private to this module so only [`HeadSpanWriter`] can mint spans
-/// against a matching bounded head slice.
+/// Fields are private to this module so only [`HeadSpanWriter`] and
+/// [`RelaxedSpanWriter`] can mint spans against a matching bounded head slice.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HeaderSpan {
   name_start: u16,
@@ -477,22 +484,6 @@ impl<'a> BoundedCursor<'a> {
     matches!(self.stop_kind, StrictStopKind::LongValue { .. })
   }
 
-  /// Unscanned suffix `self.bounded[self.pos..]`.
-  #[inline(always)]
-  pub(crate) fn remaining(&self) -> &'a [u8] {
-    // SAFETY: `self.pos <= self.bounded.len()` by cursor invariant.
-    unsafe { self.bounded.get_unchecked(self.pos..) }
-  }
-
-  /// Unscanned suffix capped at `max_len` bytes.
-  #[inline(always)]
-  pub(crate) fn remaining_capped(&self, max_len: usize) -> &'a [u8] {
-    let rem = self.bounded.len().wrapping_sub(self.pos);
-    let end = self.pos.wrapping_add(rem.min(max_len));
-    // SAFETY: `self.pos <= end <= self.bounded.len()`.
-    unsafe { self.bounded.get_unchecked(self.pos..end) }
-  }
-
   /// Next byte at `self.pos`, or `None` at the end of `self.bounded`.
   #[inline(always)]
   pub(crate) fn peek(&self) -> Option<u8> {
@@ -522,7 +513,7 @@ impl<'a> BoundedCursor<'a> {
     CursorEmptyLine::Partial
   }
 
-  /// Advances past one short (`<= 256 B` value) strict RFC 9112 §5 field line
+  /// Advances past one short (`<= 2048 B` value) strict RFC 9112 §5 field line
   /// (`tchar+ ":" OWS field-content* OWS "\r\n"`) inside the caller's entered
   /// SIMD region with zero nested loops or non-exit calls.
   ///
@@ -532,7 +523,7 @@ impl<'a> BoundedCursor<'a> {
   /// caller exits the hot loop into a cold tail handler that calls
   /// [`finish_strict_long_value`](Self::finish_strict_long_value) without
   /// rescanning any byte.
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   pub(crate) fn step_strict_short_line<S: swar::Scan>(
     &mut self,
     scan: S,
@@ -680,7 +671,9 @@ impl<'a> BoundedCursor<'a> {
     } else {
       0
     };
-    // SAFETY: `val_len <= val_raw_len < val_rest_len`.
+    // SAFETY: Both loop exits guarantee `val_len <= val_raw_len < val_rest_len`
+    // (the OWS-skip exit checks `off <= skipped < val_rest_len` and trims
+    // `<= off - 1 < skipped`; the chunk-stop exit trims `<= stop < val_rest_len`).
     let value = unsafe { val_rest.get_unchecked(..val_len) };
     // `value_at + val_raw_len + 2 <= self.bounded.len()` because `val_rest`
     // begins at `value_at` and `val_raw_len + 2 <= val_rest_len`.
@@ -743,7 +736,7 @@ impl<'a> BoundedCursor<'a> {
       let prev = unsafe { *val_rest.get_unchecked(off.wrapping_sub(1)) };
       if prev == b' ' || prev == b'\t' {
         let skipped = scan.skip_ows(val_rest, off);
-        if skipped >= val_rest_len {
+        if skipped < off || skipped >= val_rest_len {
           self.pos = self.bounded.len();
           self.stop_kind = StrictStopKind::Partial;
           return None;
@@ -837,7 +830,9 @@ impl<'a> BoundedCursor<'a> {
       }
       off = chunk_end;
     };
-    // SAFETY: `val_len <= val_raw_len < val_rest_len`.
+    // SAFETY: Both loop exits guarantee `val_len <= val_raw_len < val_rest_len`
+    // (the OWS-skip exit checks `off <= skipped < val_rest_len` and trims
+    // `<= off - 1 < skipped`; the chunk-stop exit trims `<= stop < val_rest_len`).
     let value = unsafe { val_rest.get_unchecked(..val_len) };
     self.pos = value_at.wrapping_add(val_raw_len).wrapping_add(2);
     self.stop_kind = StrictStopKind::Partial;
@@ -864,7 +859,8 @@ impl<'a> BoundedCursor<'a> {
   }
 }
 
-/// Failure cases for [`HeadSpanWriter::finish_if_empty_line`].
+/// Failure cases for [`HeadSpanWriter::finish_if_empty_line`] and
+/// [`RelaxedSpanWriter::finish_if_empty_line`].
 pub(crate) enum EmptyLineOutcome {
   /// Lone trailing `b'\r'` at the end of the bounded buffer.
   Partial,
@@ -873,26 +869,31 @@ pub(crate) enum EmptyLineOutcome {
 }
 
 /// Outcome of one relaxed header line step in
-/// [`HeadSpanWriter::step_relaxed_short_line`] or
-/// [`HeadSpanWriter::step_relaxed_resolved`].
+/// [`RelaxedSpanWriter::step_relaxed_short_line`] or
+/// [`RelaxedSpanWriter::step_relaxed_resolved`].
 pub(crate) enum RelaxedStep {
   /// Valid relaxed header line recorded into storage; cursor advanced past CRLF.
   Ok,
   /// Input ended mid-line or with a lone trailing CR.
   Partial,
+  /// Line had no CR or LF within [`RELAXED_SHORT_LINE_CAP`] bytes while more
+  /// input remains; caller exits into the cold long-line continuation.
+  LongLine,
   /// Bare CR or bare LF at this absolute offset in the head block.
-  Bare(usize),
+  Bare(u16),
   /// Header count reached `cap`; `next_pos` is just past this line's CRLF.
-  Overflow { next_pos: usize },
+  Overflow { next_pos: u16 },
   /// Line had no `:` delimiter; `line_end_at` is the line's `\r` offset.
-  NoColon { line_end_at: usize, next_pos: usize },
+  NoColon { line_end_at: u16, next_pos: u16 },
   /// Line opened with `:`; `line_start` is the line's first byte.
-  EmptyName { line_start: usize, next_pos: usize },
+  EmptyName { line_start: u16, next_pos: u16 },
   /// SP or HTAB immediately preceded `:`; `ws_at` is that whitespace's offset.
-  WhitespaceBeforeColon { ws_at: usize, next_pos: usize },
+  WhitespaceBeforeColon { ws_at: u16, next_pos: u16 },
 }
 
-/// Unified bounded head cursor and transactional span writer.
+const _: () = assert!(core::mem::size_of::<RelaxedStep>() <= 8);
+
+/// Unified bounded strict head cursor and transactional span writer.
 ///
 /// Invariants:
 /// - `self.cursor.bounded.len() <= MAX_SLOT_HEAD_BYTES` (`u16::MAX`).
@@ -909,7 +910,7 @@ pub(crate) struct HeadSpanWriter<'a, 's, const N: usize> {
 }
 
 impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
-  /// Begins a transactional scan over `region` clamped to
+  /// Begins a transactional strict scan over `region` clamped to
   /// `min(max_head_bytes, MAX_SLOT_HEAD_BYTES)`, positioned at `start_pos`.
   #[inline(always)]
   pub(crate) fn new(
@@ -975,18 +976,6 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     self.written >= self.cap
   }
 
-  /// Unscanned suffix starting at `self.pos()`.
-  #[inline(always)]
-  pub(crate) fn remaining(&self) -> &'a [u8] {
-    self.cursor.remaining()
-  }
-
-  /// Unscanned suffix capped at `max_len` bytes.
-  #[inline(always)]
-  pub(crate) fn remaining_capped(&self, max_len: usize) -> &'a [u8] {
-    self.cursor.remaining_capped(max_len)
-  }
-
   /// Next byte at `self.pos()`, or `None` at end of bounded buffer.
   #[inline(always)]
   pub(crate) fn peek(&self) -> Option<u8> {
@@ -1008,10 +997,10 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     }
   }
 
-  /// Scans one short (`<= 256 B` value) strict field line inside the caller's
+  /// Scans one short (`<= 2048 B` value) strict field line inside the caller's
   /// entered SIMD region and appends its span into `self.storage` without
   /// bounds checks when `self.written < self.cap`.
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   pub(crate) fn step_strict_short_line<S: swar::Scan>(
     &mut self,
     scan: S,
@@ -1095,70 +1084,192 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
       None => None,
     }
   }
+}
 
-  /// Processes one bounded-length relaxed header line given the candidate
-  /// CR/LF offset `cr` within `self.remaining()`, finding `:` via `find_colon`,
-  /// trimming OWS leaf-inline, recording the span, and advancing the cursor.
+/// Strict-state-free bounded cursor and transactional span writer for relaxed
+/// head parsing.
+///
+/// Invariants:
+/// - `self.bounded.len() <= MAX_SLOT_HEAD_BYTES` (`u16::MAX`).
+/// - `self.pos <= self.bounded.len()`.
+/// - `self.cap <= N` and `self.written <= self.cap`.
+/// - `self.storage.len == 0` until [`FinishedHead::commit`] runs.
+/// - `self.storage.spans[..self.written]` are initialized [`HeaderSpan`]s whose
+///   `name` and `value` ranges lie strictly within `0..self.pos`.
+pub(crate) struct RelaxedSpanWriter<'a, 's, const N: usize> {
+  bounded: &'a [u8],
+  pos: usize,
+  storage: &'s mut SpanStorage<N>,
+  cap: usize,
+  written: usize,
+}
+
+impl<'a, 's, const N: usize> RelaxedSpanWriter<'a, 's, N> {
+  /// Begins a transactional relaxed scan over `region` clamped to
+  /// `min(max_head_bytes, MAX_SLOT_HEAD_BYTES)`, positioned at `start_pos`.
   #[inline(always)]
-  pub(crate) fn step_relaxed_short_line<F>(&mut self, cr: usize, find_colon: F) -> RelaxedStep
-  where
-    F: FnOnce(&'a [u8]) -> Option<usize>,
-  {
-    let bounded = self.cursor.bounded;
-    let line_start = self.cursor.pos;
-    let rem = bounded.len().wrapping_sub(line_start);
-    if cr >= rem.saturating_sub(1) {
+  pub(crate) fn new(
+    storage: &'s mut SpanStorage<N>,
+    region: &'a [u8],
+    max_head_bytes: usize,
+    start_pos: usize,
+    max_headers: usize,
+  ) -> Self {
+    storage.clear();
+    let end = region.len().min(max_head_bytes).min(MAX_SLOT_HEAD_BYTES);
+    // SAFETY: `end <= region.len()`.
+    let bounded = unsafe { region.get_unchecked(..end) };
+    let pos = start_pos.min(end);
+    let cap = max_headers.min(N);
+    Self {
+      bounded,
+      pos,
+      storage,
+      cap,
+      written: 0,
+    }
+  }
+
+  /// The clamped head buffer (`len <= u16::MAX`).
+  #[inline(always)]
+  pub(crate) const fn bounded(&self) -> &'a [u8] {
+    self.bounded
+  }
+
+  /// Current cursor byte offset.
+  #[inline(always)]
+  pub(crate) const fn pos(&self) -> usize {
+    self.pos
+  }
+
+  /// Number of header spans written so far (not yet committed to `storage.len`).
+  #[inline(always)]
+  pub(crate) const fn written(&self) -> usize {
+    self.written
+  }
+
+  /// Returns `true` when `written >= cap`.
+  #[inline(always)]
+  pub(crate) const fn is_full(&self) -> bool {
+    self.written >= self.cap
+  }
+
+  /// Unscanned suffix `self.bounded[self.pos..]`.
+  #[inline(always)]
+  pub(crate) fn remaining(&self) -> &'a [u8] {
+    // SAFETY: `self.pos <= self.bounded.len()` by writer invariant.
+    unsafe { self.bounded.get_unchecked(self.pos..) }
+  }
+
+  /// Next byte at `self.pos()`, or `None` at end of bounded buffer.
+  #[inline(always)]
+  pub(crate) fn peek(&self) -> Option<u8> {
+    if self.pos < self.bounded.len() {
+      // SAFETY: `self.pos < self.bounded.len()`.
+      Some(unsafe { *self.bounded.get_unchecked(self.pos) })
+    } else {
+      None
+    }
+  }
+
+  /// Finishes the head when `self.peek() == Some(b'\r')`, producing a
+  /// [`FinishedHead`] whose `storage.len` remains `0` until `commit`.
+  #[inline(always)]
+  pub(crate) fn finish_if_empty_line(self) -> Result<FinishedHead<'a, 's, N>, EmptyLineOutcome> {
+    let rem = self.bounded.len().wrapping_sub(self.pos);
+    if rem >= 2 {
+      // SAFETY: `rem >= 2` implies `self.pos + 1 < self.bounded.len()`.
+      if unsafe { *self.bounded.get_unchecked(self.pos.wrapping_add(1)) } == b'\n' {
+        let end = self.pos.wrapping_add(2);
+        // SAFETY: `rem >= 2` implies `end <= self.bounded.len()`.
+        let block = unsafe { self.bounded.get_unchecked(..end) };
+        return Ok(FinishedHead {
+          block,
+          storage: self.storage,
+          written: self.written,
+        });
+      }
+      return Err(EmptyLineOutcome::BareCr(self.pos));
+    }
+    Err(EmptyLineOutcome::Partial)
+  }
+
+  /// Scans and records one short (`<= 2048 B`) relaxed header line inside the
+  /// caller's entered SIMD region, returning [`RelaxedStep::LongLine`] when no
+  /// CR/LF appears within [`RELAXED_SHORT_LINE_CAP`] bytes and more input
+  /// remains.
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  pub(crate) fn step_relaxed_short_line<S: swar::Scan>(&mut self, scan: S) -> RelaxedStep {
+    let line_start = self.pos;
+    // SAFETY: `line_start <= self.bounded.len()` by writer invariant.
+    let rest = unsafe { self.bounded.get_unchecked(line_start..) };
+    let rem = rest.len();
+    if rem == 0 {
+      return RelaxedStep::Partial;
+    }
+    let probe_len = rem.min(RELAXED_SHORT_LINE_CAP);
+    // SAFETY: `probe_len <= rem == rest.len()`.
+    let probe = unsafe { rest.get_unchecked(..probe_len) };
+    let Some(cr) = scan.find_cr_or_lf(probe) else {
+      return if probe_len == rem {
+        RelaxedStep::Partial
+      } else {
+        RelaxedStep::LongLine
+      };
+    };
+    if cr >= rem.wrapping_sub(1) {
       if cr < rem {
-        let abs_cr = line_start.wrapping_add(cr);
-        // SAFETY: `cr < rem` implies `abs_cr < bounded.len()`.
-        if unsafe { *bounded.get_unchecked(abs_cr) } == b'\r' {
+        // SAFETY: `cr < rem == rest.len()`.
+        if unsafe { *rest.get_unchecked(cr) } == b'\r' {
           return RelaxedStep::Partial;
         }
-        return RelaxedStep::Bare(abs_cr);
+        return RelaxedStep::Bare(line_start.wrapping_add(cr) as u16);
       }
       return RelaxedStep::Partial;
     }
-    let abs_cr = line_start.wrapping_add(cr);
-    // SAFETY: `cr < rem - 1` implies `abs_cr + 1 < bounded.len()`.
+    // SAFETY: `cr < rem - 1` implies `cr + 1 < rem == rest.len()`.
     let (b0, b1) = unsafe {
       (
-        *bounded.get_unchecked(abs_cr),
-        *bounded.get_unchecked(abs_cr.wrapping_add(1)),
+        *rest.get_unchecked(cr),
+        *rest.get_unchecked(cr.wrapping_add(1)),
       )
     };
+    let abs_cr = line_start.wrapping_add(cr);
     if b0 != b'\r' || b1 != b'\n' {
-      return RelaxedStep::Bare(abs_cr);
+      return RelaxedStep::Bare(abs_cr as u16);
     }
     let next_pos = abs_cr.wrapping_add(2);
     if self.written >= self.cap {
-      return RelaxedStep::Overflow { next_pos };
+      return RelaxedStep::Overflow {
+        next_pos: next_pos as u16,
+      };
     }
-    // SAFETY: `line_start <= abs_cr < bounded.len()`.
-    let body = unsafe { bounded.get_unchecked(line_start..abs_cr) };
-    let Some(colon) = find_colon(body) else {
+    // SAFETY: `cr < rem == rest.len()`.
+    let body = unsafe { rest.get_unchecked(..cr) };
+    let Some(colon) = scan.find_byte(body, b':') else {
       return RelaxedStep::NoColon {
-        line_end_at: abs_cr,
-        next_pos,
+        line_end_at: abs_cr as u16,
+        next_pos: next_pos as u16,
       };
     };
     if colon >= cr {
       return RelaxedStep::NoColon {
-        line_end_at: abs_cr,
-        next_pos,
+        line_end_at: abs_cr as u16,
+        next_pos: next_pos as u16,
       };
     }
     if colon == 0 {
       return RelaxedStep::EmptyName {
-        line_start,
-        next_pos,
+        line_start: line_start as u16,
+        next_pos: next_pos as u16,
       };
     }
     // SAFETY: `0 < colon < cr == body.len()`, so `colon - 1 < body.len()`.
     let last_name = unsafe { *body.get_unchecked(colon.wrapping_sub(1)) };
     if last_name == b' ' || last_name == b'\t' {
       return RelaxedStep::WhitespaceBeforeColon {
-        ws_at: line_start.wrapping_add(colon).wrapping_sub(1),
-        next_pos,
+        ws_at: line_start.wrapping_add(colon).wrapping_sub(1) as u16,
+        next_pos: next_pos as u16,
       };
     }
     let raw_off = colon.wrapping_add(1);
@@ -1169,7 +1280,7 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     let span = HeaderSpan::from_bounded(line_start, colon, value_at, val_len);
     // SAFETY: `self.written < self.cap <= N`, so `self.written` is strictly in
     // bounds of `self.storage.spans`. All four coordinates lie inside
-    // `line_start..abs_cr < next_pos <= bounded.len() <= u16::MAX`.
+    // `line_start..abs_cr < next_pos <= self.bounded.len() <= u16::MAX`.
     unsafe {
       self
         .storage
@@ -1178,8 +1289,7 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
         .write(span);
     }
     self.written = self.written.wrapping_add(1);
-    self.cursor.pos = next_pos;
-    self.cursor.stop_kind = StrictStopKind::Partial;
+    self.pos = next_pos;
     RelaxedStep::Ok
   }
 
@@ -1196,8 +1306,8 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     val_start_rel: usize,
     val_len: usize,
   ) -> RelaxedStep {
-    let bounded = self.cursor.bounded;
-    let line_start = self.cursor.pos;
+    let bounded = self.bounded;
+    let line_start = self.pos;
     let rem = bounded.len().wrapping_sub(line_start);
     if cr >= rem.saturating_sub(1) {
       if cr < rem {
@@ -1206,7 +1316,7 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
         if unsafe { *bounded.get_unchecked(abs_cr) } == b'\r' {
           return RelaxedStep::Partial;
         }
-        return RelaxedStep::Bare(abs_cr);
+        return RelaxedStep::Bare(abs_cr as u16);
       }
       return RelaxedStep::Partial;
     }
@@ -1219,38 +1329,40 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
       )
     };
     if b0 != b'\r' || b1 != b'\n' {
-      return RelaxedStep::Bare(abs_cr);
+      return RelaxedStep::Bare(abs_cr as u16);
     }
     let next_pos = abs_cr.wrapping_add(2);
     if self.written >= self.cap {
-      return RelaxedStep::Overflow { next_pos };
+      return RelaxedStep::Overflow {
+        next_pos: next_pos as u16,
+      };
     }
     let Some(colon) = colon else {
       return RelaxedStep::NoColon {
-        line_end_at: abs_cr,
-        next_pos,
+        line_end_at: abs_cr as u16,
+        next_pos: next_pos as u16,
       };
     };
     if colon >= cr {
       return RelaxedStep::NoColon {
-        line_end_at: abs_cr,
-        next_pos,
+        line_end_at: abs_cr as u16,
+        next_pos: next_pos as u16,
       };
     }
     // SAFETY: `line_start <= abs_cr < bounded.len()`.
     let body = unsafe { bounded.get_unchecked(line_start..abs_cr) };
     if colon == 0 {
       return RelaxedStep::EmptyName {
-        line_start,
-        next_pos,
+        line_start: line_start as u16,
+        next_pos: next_pos as u16,
       };
     }
     // SAFETY: `0 < colon < cr == body.len()`, so `colon - 1 < body.len()`.
     let last_name = unsafe { *body.get_unchecked(colon.wrapping_sub(1)) };
     if last_name == b' ' || last_name == b'\t' {
       return RelaxedStep::WhitespaceBeforeColon {
-        ws_at: line_start.wrapping_add(colon).wrapping_sub(1),
-        next_pos,
+        ws_at: line_start.wrapping_add(colon).wrapping_sub(1) as u16,
+        next_pos: next_pos as u16,
       };
     }
     let raw_off = colon.wrapping_add(1);
@@ -1269,8 +1381,7 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
         .write(span);
     }
     self.written = self.written.wrapping_add(1);
-    self.cursor.pos = next_pos;
-    self.cursor.stop_kind = StrictStopKind::Partial;
+    self.pos = next_pos;
     RelaxedStep::Ok
   }
 }
@@ -1297,9 +1408,9 @@ impl<'a, 's, const N: usize> FinishedHead<'a, 's, N> {
   /// (used by strict semantic validation so errors still leave `slots` empty).
   #[inline(always)]
   pub(crate) fn as_bound_spans(&self) -> BoundSpans<'a, '_> {
-    // SAFETY: By `HeadSpanWriter` invariant, `self.written <= N`,
-    // `self.storage.spans[..self.written]` are initialized, and every span lies
-    // within `self.block`.
+    // SAFETY: By `HeadSpanWriter` / `RelaxedSpanWriter` invariant,
+    // `self.written <= N`, `self.storage.spans[..self.written]` are
+    // initialized, and every span lies within `self.block`.
     let spans = unsafe {
       core::slice::from_raw_parts(
         self.storage.spans.as_ptr().cast::<HeaderSpan>(),
@@ -1389,11 +1500,18 @@ fn trim_ows_range(raw: &[u8]) -> (usize, usize) {
     if len > 1 {
       // SAFETY: `len > 1`, so index `1` is in bounds.
       let b1 = unsafe { *raw.get_unchecked(1) };
-      if b1 == b' ' || b1 == b'\t' {
-        skip_ows_from_inline(raw, 2)
-      } else {
-        1
+      if b1 != b' ' && b1 != b'\t' {
+        // Common single-leading-space fast path (`start == 1 < len`).
+        // SAFETY: `len > 1`, so `len - 1 < raw.len()`.
+        let last = unsafe { *raw.get_unchecked(len.wrapping_sub(1)) };
+        let end = if last == b' ' || last == b'\t' {
+          trim_trailing_ows_inline(raw, 1, len.wrapping_sub(1))
+        } else {
+          len
+        };
+        return (1, end.wrapping_sub(1));
       }
+      skip_ows_from_inline(raw, 2)
     } else {
       return (1, 0);
     }
@@ -1473,18 +1591,6 @@ pub(crate) fn match_get_root_h11_body(body: &[u8]) -> Option<(&str, &str)> {
       let slash = core::str::from_utf8_unchecked(body.get_unchecked(4..5));
       Some((method, slash))
     }
-  } else {
-    None
-  }
-}
-
-/// Matches `block.starts_with(b"HTTP/1.1 200 OK\r\n")`, returning the
-/// input-borrowed `b"OK"` reason slice.
-#[inline(always)]
-pub(crate) fn match_http11_200_ok_reason(block: &[u8]) -> Option<&[u8]> {
-  if block.starts_with(b"HTTP/1.1 200 OK\r\n") {
-    // SAFETY: `starts_with(b"HTTP/1.1 200 OK\r\n")` proves `block.len() >= 17`.
-    Some(unsafe { block.get_unchecked(13..15) })
   } else {
     None
   }
@@ -2413,32 +2519,40 @@ mod tests {
     let empty_clone = storage.clone();
     assert_eq!(empty_clone.len(), 0);
 
-    // Populate 2 of 8 slots via HeadSpanWriter, clone, and verify only the
+    // Populate 2 of 8 slots via RelaxedSpanWriter, clone, and verify only the
     // initialized prefix is observable (exercised under MSan, Valgrind, and Miri).
     let head = b"GET / HTTP/1.1\r\nHost: a.example\r\nX-Tag: \tone \r\n\r\n";
-    let mut writer = HeadSpanWriter::new(&mut storage, head, head.len(), 16, 8);
-    assert!(!writer.is_full());
-    assert_eq!(writer.peek(), Some(b'H'));
-    assert!(matches!(
-      writer.step_relaxed_short_line(15, |b| find_byte_swar_fast(b, b':')),
-      RelaxedStep::Ok
-    ));
-    assert!(matches!(
-      writer.step_relaxed_short_line(12, |b| find_byte_swar_fast(b, b':')),
-      RelaxedStep::Ok
-    ));
-    assert_eq!(writer.written(), 2);
-    let Ok(finished) = writer.finish_if_empty_line() else {
-      panic!("expected empty line");
-    };
-    assert_eq!(finished.block(), head);
-    let bound = finished.commit();
-    assert_eq!(bound.len(), 2);
-    assert_eq!(bound.get(0).unwrap().name_bytes(), b"Host");
-    assert_eq!(bound.get(0).unwrap().value(), b"a.example");
-    assert_eq!(bound.get(1).unwrap().name_bytes(), b"X-Tag");
-    assert_eq!(bound.get(1).unwrap().value(), b"one");
-    assert_eq!(bound.get(2), None);
+    struct Fill<'a, 's, const N: usize>(&'s mut SpanStorage<N>, &'a [u8]);
+    impl<const N: usize> swar::WithScan for Fill<'_, '_, N> {
+      type Output = ();
+
+      fn call<S: swar::Scan>(self, scan: S) {
+        let mut writer = RelaxedSpanWriter::new(self.0, self.1, self.1.len(), 16, 8);
+        assert!(!writer.is_full());
+        assert_eq!(writer.peek(), Some(b'H'));
+        assert!(matches!(
+          writer.step_relaxed_short_line(scan),
+          RelaxedStep::Ok
+        ));
+        assert!(matches!(
+          writer.step_relaxed_short_line(scan),
+          RelaxedStep::Ok
+        ));
+        assert_eq!(writer.written(), 2);
+        let Ok(finished) = writer.finish_if_empty_line() else {
+          panic!("expected empty line");
+        };
+        assert_eq!(finished.block(), self.1);
+        let bound = finished.commit();
+        assert_eq!(bound.len(), 2);
+        assert_eq!(bound.get(0).unwrap().name_bytes(), b"Host");
+        assert_eq!(bound.get(0).unwrap().value(), b"a.example");
+        assert_eq!(bound.get(1).unwrap().name_bytes(), b"X-Tag");
+        assert_eq!(bound.get(1).unwrap().value(), b"one");
+        assert_eq!(bound.get(2), None);
+      }
+    }
+    swar::dispatch(Fill(&mut storage, head));
 
     let cloned = storage.clone();
     assert_eq!(cloned.len(), 2);
@@ -2448,14 +2562,20 @@ mod tests {
     let mut zero = SpanStorage::<0>::new();
     let zero_clone = zero.clone();
     assert_eq!(zero_clone.len(), 0);
-    {
-      let mut zw = HeadSpanWriter::new(&mut zero, head, head.len(), 16, 8);
-      assert!(zw.is_full());
-      assert!(matches!(
-        zw.step_relaxed_short_line(15, |b| find_byte_swar_fast(b, b':')),
-        RelaxedStep::Overflow { next_pos: 33 }
-      ));
+    struct ZeroCap<'a, 's>(&'s mut SpanStorage<0>, &'a [u8]);
+    impl swar::WithScan for ZeroCap<'_, '_> {
+      type Output = ();
+
+      fn call<S: swar::Scan>(self, scan: S) {
+        let mut zw = RelaxedSpanWriter::new(self.0, self.1, self.1.len(), 16, 8);
+        assert!(zw.is_full());
+        assert!(matches!(
+          zw.step_relaxed_short_line(scan),
+          RelaxedStep::Overflow { next_pos: 33 }
+        ));
+      }
     }
+    swar::dispatch(ZeroCap(&mut zero, head));
     assert_eq!(zero.len(), 0);
   }
 
@@ -2463,18 +2583,24 @@ mod tests {
   fn unfinished_head_rolls_back_storage_transactionally() {
     let mut storage = SpanStorage::<4>::new();
     let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-    {
-      let mut writer = HeadSpanWriter::new(&mut storage, head, head.len(), 16, 4);
-      assert!(matches!(
-        writer.step_relaxed_short_line(7, |b| find_byte_swar_fast(b, b':')),
-        RelaxedStep::Ok
-      ));
-      let Ok(finished) = writer.finish_if_empty_line() else {
-        panic!("expected empty line");
-      };
-      assert_eq!(finished.as_bound_spans().len(), 1);
-      // Leaving scope without `commit` leaves `storage.len() == 0`.
+    struct Rollback<'a, 's>(&'s mut SpanStorage<4>, &'a [u8]);
+    impl swar::WithScan for Rollback<'_, '_> {
+      type Output = ();
+
+      fn call<S: swar::Scan>(self, scan: S) {
+        let mut writer = RelaxedSpanWriter::new(self.0, self.1, self.1.len(), 16, 4);
+        assert!(matches!(
+          writer.step_relaxed_short_line(scan),
+          RelaxedStep::Ok
+        ));
+        let Ok(finished) = writer.finish_if_empty_line() else {
+          panic!("expected empty line");
+        };
+        assert_eq!(finished.as_bound_spans().len(), 1);
+        // Leaving scope without `commit` leaves `storage.len() == 0`.
+      }
     }
+    swar::dispatch(Rollback(&mut storage, head));
     assert_eq!(storage.len(), 0);
   }
 
@@ -2605,47 +2731,128 @@ mod tests {
       );
     }
 
-    // Advancing the cursor via a relaxed step after a strict `LongValue` stop
-    // invalidates the pending continuation so it cannot rewind or double-count.
-    let mut mixed = [b'a'; 4 + 2100 + 8];
-    mixed[..4].copy_from_slice(b"X: a");
-    mixed[4 + 2100..].copy_from_slice(b"\r\nY: b\r\n");
-    struct MixedCheck<'a>(&'a [u8]);
-    impl swar::WithScan for MixedCheck<'_> {
-      type Output = (bool, usize, usize);
-
-      fn call<S: swar::Scan>(self, scan: S) -> Self::Output {
-        let mut storage = SpanStorage::<4>::new();
-        let mut w = HeadSpanWriter::new(&mut storage, self.0, self.0.len(), 0, 4);
-        assert!(w.step_strict_short_line(scan).is_none());
-        assert!(w.is_long_value_stop());
-        assert!(matches!(
-          w.step_relaxed_resolved(4 + 2100, Some(1), 3, 2101),
-          RelaxedStep::Ok
-        ));
-        let resumed = w.finish_strict_long_value(scan).is_some();
-        (resumed, w.pos(), w.written())
+    // `finish_strict_long_value` is consume-once and rejects bogus `Scan`
+    // implementations (e.g. `skip_ows` returning `< off`) without panicking,
+    // rewinding `pos`, or forming out-of-bounds spans.
+    #[derive(Copy, Clone)]
+    struct BogusScan;
+    impl swar::Scan for BogusScan {
+      fn find_byte(self, _bytes: &[u8], _needle: u8) -> Option<usize> {
+        Some(usize::MAX)
+      }
+      fn find_colon_or_eol(self, _bytes: &[u8]) -> Option<usize> {
+        Some(usize::MAX)
+      }
+      fn find_cr_or_lf(self, _bytes: &[u8]) -> Option<usize> {
+        Some(usize::MAX)
+      }
+      fn skip_tchar(self, bytes: &[u8]) -> usize {
+        first_non_token_byte(bytes).unwrap_or(bytes.len())
+      }
+      fn skip_field_content(self, bytes: &[u8]) -> usize {
+        bytes.len()
+      }
+      fn skip_field_content_long(self, bytes: &[u8]) -> usize {
+        bytes.len()
+      }
+      fn validate_field_value(self, _bytes: &[u8]) -> Result<(), usize> {
+        Ok(())
+      }
+      fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize> {
+        first_non_token_byte(bytes)
+      }
+      fn token_end_fast(self, _bytes: &[u8], _at: usize) -> Option<usize> {
+        None
+      }
+      fn skip_ows(self, _bytes: &[u8], _at: usize) -> usize {
+        // Deliberately violates `skip_ows >= at`.
+        0
       }
     }
-    let (resumed, pos_after, written) = swar::dispatch(MixedCheck(&mixed));
-    assert!(!resumed);
-    assert_eq!(pos_after, 4 + 2100 + 2);
-    assert_eq!(written, 1);
+
+    let mut bogus_long = [b' '; 4 + 2100 + 2];
+    bogus_long[..4].copy_from_slice(b"X: a");
+    bogus_long[4 + 2100..].copy_from_slice(b"\r\n");
+    let mut storage = SpanStorage::<4>::new();
+    let mut w = HeadSpanWriter::new(&mut storage, &bogus_long, bogus_long.len(), 0, 4);
+    assert!(w.step_strict_short_line(BogusScan).is_none());
+    assert!(w.is_long_value_stop());
+    assert!(w.finish_strict_long_value(BogusScan).is_none());
+    assert!(w.is_partial_stop());
+    assert_eq!(w.pos(), bogus_long.len());
+    assert_eq!(w.written(), 0);
+    // Replay after consumption must also return None.
+    assert!(w.finish_strict_long_value(BogusScan).is_none());
+
+    // Bogus `find_cr_or_lf` returning `Some(usize::MAX)` safely returns Partial,
+    // and bogus `find_byte` returning `Some(usize::MAX)` safely returns NoColon.
+    let mut rw = RelaxedSpanWriter::new(&mut storage, b"Host: a\r\n", 9, 0, 4);
+    assert!(matches!(
+      rw.step_relaxed_short_line(BogusScan),
+      RelaxedStep::Partial
+    ));
+
+    #[derive(Copy, Clone)]
+    struct BogusColonScan;
+    impl swar::Scan for BogusColonScan {
+      fn find_byte(self, _bytes: &[u8], _needle: u8) -> Option<usize> {
+        Some(usize::MAX)
+      }
+      fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
+        find_colon_or_eol_swar_fast(bytes)
+      }
+      fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize> {
+        find_cr_or_lf_swar_fast(bytes)
+      }
+      fn skip_tchar(self, bytes: &[u8]) -> usize {
+        first_non_token_byte(bytes).unwrap_or(bytes.len())
+      }
+      fn skip_field_content(self, bytes: &[u8]) -> usize {
+        bytes.len()
+      }
+      fn skip_field_content_long(self, bytes: &[u8]) -> usize {
+        bytes.len()
+      }
+      fn validate_field_value(self, _bytes: &[u8]) -> Result<(), usize> {
+        Ok(())
+      }
+      fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize> {
+        first_non_token_byte(bytes)
+      }
+      fn token_end_fast(self, _bytes: &[u8], _at: usize) -> Option<usize> {
+        None
+      }
+      fn skip_ows(self, _bytes: &[u8], at: usize) -> usize {
+        at
+      }
+    }
+    assert!(matches!(
+      rw.step_relaxed_short_line(BogusColonScan),
+      RelaxedStep::NoColon {
+        line_end_at: 7,
+        next_pos: 9
+      }
+    ));
   }
 
   #[test]
   fn step_relaxed_line_preserves_precedence_in_single_pass() {
     fn step_short(buf: &[u8], cap: usize) -> RelaxedStep {
-      let mut storage = SpanStorage::<4>::new();
-      let mut w = HeadSpanWriter::new(&mut storage, buf, buf.len(), 0, cap);
-      let Some(cr) = find_cr_or_lf_swar_fast(buf) else {
-        return RelaxedStep::Partial;
-      };
-      w.step_relaxed_short_line(cr, |b| find_byte_swar_fast(b, b':'))
+      struct Step<'a>(&'a [u8], usize);
+      impl swar::WithScan for Step<'_> {
+        type Output = RelaxedStep;
+
+        fn call<S: swar::Scan>(self, scan: S) -> RelaxedStep {
+          let mut storage = SpanStorage::<4>::new();
+          let mut w = RelaxedSpanWriter::new(&mut storage, self.0, self.0.len(), 0, self.1);
+          w.step_relaxed_short_line(scan)
+        }
+      }
+      swar::dispatch(Step(buf, cap))
     }
     fn step_resolved(buf: &[u8], cap: usize) -> RelaxedStep {
       let mut storage = SpanStorage::<4>::new();
-      let mut w = HeadSpanWriter::new(&mut storage, buf, buf.len(), 0, cap);
+      let mut w = RelaxedSpanWriter::new(&mut storage, buf, buf.len(), 0, cap);
       let Some(cr) = find_cr_or_lf_swar_fast(buf) else {
         return RelaxedStep::Partial;
       };
@@ -2659,6 +2866,12 @@ mod tests {
       };
       w.step_relaxed_resolved(cr, colon, val_start, val_len)
     }
+
+    // Line exceeding `RELAXED_SHORT_LINE_CAP` signals `LongLine`.
+    let mut over_cap = [b'a'; RELAXED_SHORT_LINE_CAP + 8];
+    over_cap[..4].copy_from_slice(b"X: a");
+    over_cap[RELAXED_SHORT_LINE_CAP + 6..].copy_from_slice(b"\r\n");
+    assert!(matches!(step_short(&over_cap, 4), RelaxedStep::LongLine));
 
     // Partial cases before and after `:`.
     for partial in [
@@ -2808,10 +3021,6 @@ mod tests {
     assert_eq!(
       match_get_root_h11_body(b"GET / HTTP/1.1"),
       Some(("GET", "/"))
-    );
-    assert_eq!(
-      match_http11_200_ok_reason(b"HTTP/1.1 200 OK\r\n\r\n"),
-      Some(b"OK".as_slice())
     );
     assert_eq!(
       match_http11_200_ok_body(b"HTTP/1.1 200 OK"),

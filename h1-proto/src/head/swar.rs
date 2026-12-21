@@ -431,47 +431,47 @@ struct SwarScan;
 
 #[cfg(not(feature = "memspan"))]
 impl Scan for SwarScan {
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
     find_byte_swar(bytes, needle)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
     find_colon_or_eol_swar(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize> {
     find_cr_or_lf_swar(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_tchar(self, bytes: &[u8]) -> usize {
     first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len())
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_field_content(self, bytes: &[u8]) -> usize {
     skip_field_content_swar(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_field_content_long(self, bytes: &[u8]) -> usize {
     skip_field_content_swar(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
     validate_field_value_swar(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize> {
     first_non_token_byte_unrolled(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn token_end_fast(self, bytes: &[u8], at: usize) -> Option<usize> {
     let rest = bytes.get(at..)?;
     let run = first_non_token_byte(rest).unwrap_or(rest.len());
@@ -482,7 +482,7 @@ impl Scan for SwarScan {
     }
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_ows(self, bytes: &[u8], at: usize) -> usize {
     let Some(rest) = bytes.get(at..) else {
       return at;
@@ -502,7 +502,7 @@ struct MemspanScan<S>(S);
 
 #[cfg(feature = "memspan")]
 impl<S: memspan::Scanner> Scan for MemspanScan<S> {
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
     if self.0.kind() != memspan::TierKind::Avx2 {
       let Some((prefix, tail)) = bytes.split_first_chunk::<FIND_BYTE_PEEL>() else {
@@ -524,7 +524,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     self.0.skip_until(bytes, needle)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
     if self.0.kind() != memspan::TierKind::Avx2 {
       let Some((prefix, tail)) = bytes.split_first_chunk::<FIND_BYTE_PEEL>() else {
@@ -546,7 +546,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     self.0.skip_until(bytes, *b":\r\n")
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize> {
     if self.0.kind() == memspan::TierKind::Neon {
       let Some((prefix, tail)) = bytes.split_first_chunk::<NEON_FIND_EOL_PEEL>() else {
@@ -571,7 +571,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     self.0.skip_until(bytes, *b"\r\n")
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_tchar(self, bytes: &[u8]) -> usize {
     if self.0.kind() == memspan::TierKind::Avx2 {
       if bytes.len() < MEMSPAN_SCAN_MIN {
@@ -598,7 +598,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     TCHAR_LUT_PEEL.wrapping_add(tail_run)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_field_content(self, bytes: &[u8]) -> usize {
     if self.0.kind() == memspan::TierKind::Avx512 {
       // Undelimited strict-head value scans pass the entire remaining head
@@ -626,7 +626,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     self.0.skip_field_content(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_field_content_long(self, bytes: &[u8]) -> usize {
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return skip_field_content_swar(bytes);
@@ -634,7 +634,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     self.0.skip_field_content(bytes)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return validate_field_value_swar(bytes);
@@ -647,13 +647,13 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     }
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize> {
     let run = self.skip_tchar(bytes);
     (run < bytes.len()).then_some(run)
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn token_end_fast(self, bytes: &[u8], at: usize) -> Option<usize> {
     let rest = bytes.get(at..)?;
     let run = self.skip_tchar(rest);
@@ -664,7 +664,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
     }
   }
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_ows(self, bytes: &[u8], at: usize) -> usize {
     let Some(rest) = bytes.get(at..) else {
       return at;
@@ -692,14 +692,14 @@ struct Bridge<F>(F);
 impl<F: WithScan> memspan::WithTier for Bridge<F> {
   type Output = F::Output;
 
-  #[inline(always)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
   fn call<S: memspan::Scanner>(self, scan: S) -> Self::Output {
     self.0.call(MemspanScan(scan))
   }
 }
 
 /// Enters the active SIMD region once and runs `f` with a zero-sized [`Scan`].
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn dispatch<F: WithScan>(f: F) -> F::Output {
   #[cfg(feature = "memspan")]
   {
@@ -712,7 +712,7 @@ pub(crate) fn dispatch<F: WithScan>(f: F) -> F::Output {
 }
 
 /// Enters `tier`'s SIMD region once and runs `f` with a zero-sized [`Scan`].
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn dispatch_with<F: WithScan>(tier: Tier, f: F) -> F::Output {
   #[cfg(feature = "memspan")]
   {
@@ -728,7 +728,7 @@ pub(crate) fn dispatch_with<F: WithScan>(tier: Tier, f: F) -> F::Output {
 /// Runs `f` inside the compile-time baseline SIMD region with zero runtime
 /// tier detection or cross-feature transitions, for tiny heads and 1–2 header
 /// slices.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn dispatch_baseline<F: WithScan>(f: F) -> F::Output {
   #[cfg(feature = "memspan")]
   {

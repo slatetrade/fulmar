@@ -200,7 +200,7 @@ pub(crate) fn find_head_end(input: &[u8], from: usize) -> Result<Option<usize>, 
   impl WithScan for FindHeadEnd<'_> {
     type Output = Result<Option<usize>, H1Error>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let input = self.input;
       let limit = self.limit;
@@ -431,7 +431,7 @@ fn finish_invalid_head_block<T>(
 }
 
 /// Cold tail-exit continuation for [`scan_head_from_buffer`] once a field value
-/// exceeds 256 bytes, keeping the short-line hot loop depth-1 with zero
+/// exceeds 2048 bytes, keeping the short-line hot loop depth-1 with zero
 /// non-exit calls.
 #[cold]
 #[inline(never)]
@@ -453,7 +453,7 @@ fn finish_long_from_buffer<'a>(
   impl<'a> WithScan for FinishLongFromBuffer<'a> {
     type Output = Result<Option<(usize, HeadView<'a>)>, H1Error>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let mut cursor = self.cursor;
       let mut field_count = self.field_count;
@@ -543,7 +543,7 @@ fn finish_long_from_buffer<'a>(
 }
 
 /// Cold tail-exit continuation for complete-block [`scan_head`] once a field
-/// value exceeds 256 bytes, keeping the short-line hot loop depth-1 with zero
+/// value exceeds 2048 bytes, keeping the short-line hot loop depth-1 with zero
 /// non-exit calls.
 #[cold]
 #[inline(never)]
@@ -563,7 +563,7 @@ fn finish_long_head_block<'a>(
   impl<'a> WithScan for FinishLongHeadBlock<'a> {
     type Output = Result<HeadView<'a>, H1Error>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let mut cursor = self.cursor;
       let mut field_count = self.field_count;
@@ -699,7 +699,7 @@ pub(crate) fn scan_head_from_buffer(
   impl<'a> WithScan for ScanHeadFromBuffer<'a> {
     type Output = FromBufferExit<'a>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let input = self.input;
       let limit = input.len().min(MAX_HEAD_BYTES);
@@ -842,7 +842,7 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
   impl<'a> WithScan for ScanHead<'a> {
     type Output = HeadBlockExit<'a>;
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let head = self.head;
 
