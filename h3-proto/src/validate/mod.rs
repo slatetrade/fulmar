@@ -58,8 +58,20 @@ struct Scan {
   authority: bool,
   /// `:status` class, if a `:status` was present.
   status: Option<StatusClass>,
-  /// `:protocol` was present (Extended CONNECT, RFC 8441/9220).
-  protocol: bool,
+  /// `:protocol` classification, if present (Extended CONNECT, RFC 8441/9220).
+  protocol: Option<ProtocolKind>,
+}
+
+/// Classification of the Extended CONNECT `:protocol` pseudo-header value
+/// (RFC 8441 / RFC 9220).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProtocolKind {
+  /// Recognized HTTP Datagram protocol (`"connect-udp"` per RFC 9298 or
+  /// `"connect-ip"` per RFC 9484).
+  Datagram,
+  /// Any other `:protocol` token (e.g. `"websocket"`), which does not define
+  /// RFC 9297 HTTP Datagram semantics on its own.
+  Other,
 }
 
 impl Scan {
@@ -76,7 +88,7 @@ impl Scan {
       path: false,
       authority: false,
       status: None,
-      protocol: false,
+      protocol: None,
     }
   }
 }
@@ -101,9 +113,9 @@ enum StatusClass {
 pub(crate) struct ValidatedSection {
   /// Whether `:method` was `CONNECT` (for request sections).
   pub(crate) is_connect: bool,
-  /// Whether `:method` was `CONNECT` and `:protocol` was present (Extended
-  /// CONNECT per RFC 8441 / RFC 9220).
-  pub(crate) is_extended_connect: bool,
+  /// Whether `:method` was `CONNECT` and `:protocol` was a recognized HTTP
+  /// Datagram protocol (`"connect-udp"` or `"connect-ip"`).
+  pub(crate) is_datagram_protocol: bool,
   /// Whether `:status` was in the `2xx` (`200..=299`) class (for response sections).
   pub(crate) is_2xx: bool,
 }
@@ -193,7 +205,8 @@ fn validate_with(
   finish(&scan, kind)?;
   Ok(ValidatedSection {
     is_connect: scan.method == Some(true),
-    is_extended_connect: scan.method == Some(true) && scan.protocol,
+    is_datagram_protocol: scan.method == Some(true)
+      && matches!(scan.protocol, Some(ProtocolKind::Datagram)),
     is_2xx: scan.status == Some(StatusClass::Final2xx),
   })
 }
@@ -276,7 +289,14 @@ impl OutboundScan {
   /// Whether `:method` was `CONNECT` and `:protocol` was present (Extended
   /// CONNECT, RFC 8441 / RFC 9220).
   pub(crate) const fn is_extended_connect(&self) -> bool {
-    matches!(self.scan.method, Some(true)) && self.scan.protocol
+    matches!(self.scan.method, Some(true)) && self.scan.protocol.is_some()
+  }
+
+  /// Whether `:method` was `CONNECT` and `:protocol` was a recognized HTTP
+  /// Datagram protocol (`"connect-udp"` or `"connect-ip"`).
+  pub(crate) const fn is_datagram_protocol(&self) -> bool {
+    matches!(self.scan.method, Some(true))
+      && matches!(self.scan.protocol, Some(ProtocolKind::Datagram))
   }
 
   /// Finalizes the accumulated scan for `kind`: any latched inline field-rule
@@ -306,7 +326,15 @@ fn record_pseudo(scan: &mut Scan, name: &str, value: &str) {
       classify_status(value),
       &mut scan.dup_pseudo,
     ),
-    "protocol" => set_once(&mut scan.protocol, &mut scan.dup_pseudo),
+    "protocol" => set_once_value(
+      &mut scan.protocol,
+      if value == crate::connect_udp::PROTOCOL || value == crate::connect_ip::PROTOCOL {
+        ProtocolKind::Datagram
+      } else {
+        ProtocolKind::Other
+      },
+      &mut scan.dup_pseudo,
+    ),
     _ => scan.unknown_pseudo = true,
   }
 }
@@ -426,7 +454,7 @@ fn check_request(scan: &Scan) -> Result<(), H3Error> {
     return Err(H3Error::MessageError);
   };
   if is_connect {
-    if scan.protocol {
+    if scan.protocol.is_some() {
       // Extended CONNECT (RFC 8441/9220): :method=CONNECT + :protocol, and the
       // request takes the normal-method origin form (:scheme + :path +
       // :authority).
@@ -447,7 +475,7 @@ fn check_request(scan: &Scan) -> Result<(), H3Error> {
   } else {
     // A normal method: :scheme + :path required; :authority is optional; a stray
     // :protocol (only valid with CONNECT) is rejected.
-    if scan.scheme && scan.path && !scan.protocol {
+    if scan.scheme && scan.path && scan.protocol.is_none() {
       Ok(())
     } else {
       Err(H3Error::MessageError)
@@ -464,7 +492,7 @@ fn check_response(scan: &Scan, interim: bool) -> Result<(), H3Error> {
     || scan.scheme
     || scan.path
     || scan.authority
-    || scan.protocol
+    || scan.protocol.is_some()
     || scan.unknown_pseudo
   {
     return Err(H3Error::MessageError);

@@ -556,11 +556,21 @@ impl CapsuleBuf for OwnedCapsuleBuf {
       return Err(CapsuleError::PayloadTooLarge);
     }
     if len > self.buf.len() {
-      let grow = len.saturating_sub(self.buf.len());
-      self
-        .buf
-        .try_reserve_exact(grow)
-        .map_err(|_| CapsuleError::PayloadTooLarge)?;
+      if len > self.buf.capacity() {
+        // Bounded amortized growth capped at `self.max_len` so split payload
+        // delivery stays O(n) while a capsule header alone never reserves
+        // past arrived payload bytes.
+        let doubled = self.buf.capacity().saturating_mul(2).max(64);
+        let target = doubled.max(len).min(self.max_len);
+        let additional = target.saturating_sub(self.buf.len());
+        if self.buf.try_reserve_exact(additional).is_err() {
+          let exact = len.saturating_sub(self.buf.len());
+          self
+            .buf
+            .try_reserve_exact(exact)
+            .map_err(|_| CapsuleError::PayloadTooLarge)?;
+        }
+      }
       self.buf.resize(len, 0);
     }
     Ok(self.buf.as_mut_slice())
@@ -606,7 +616,7 @@ pub struct CapsuleDecoder<'a, B = DefaultCapsuleBuf<'a>> {
   hdr_buf: [u8; CAPSULE_HDR_CAP],
   hdr_len: usize,
   cur: CapsuleCur,
-  failed: bool,
+  failed: Option<CapsuleError>,
   _lifetime: PhantomData<&'a mut ()>,
 }
 
@@ -620,8 +630,8 @@ impl CapsuleDecoder<'static, OwnedCapsuleBuf> {
   /// `filter` with payloads up to `max_payload_len` bytes.
   ///
   /// Does not eagerly allocate `max_payload_len` bytes and never panics on
-  /// large ceilings: storage grows fallibly via `try_reserve_exact` only when
-  /// a split recognized capsule arrives.
+  /// large ceilings: storage grows fallibly as split recognized payload bytes
+  /// arrive.
   pub const fn new(filter: CapsuleFilter, max_payload_len: usize) -> Self {
     Self {
       buf: OwnedCapsuleBuf::new(max_payload_len),
@@ -629,9 +639,15 @@ impl CapsuleDecoder<'static, OwnedCapsuleBuf> {
       hdr_buf: [0u8; CAPSULE_HDR_CAP],
       hdr_len: 0,
       cur: CapsuleCur::Header,
-      failed: false,
+      failed: None,
       _lifetime: PhantomData,
     }
+  }
+
+  /// Allocated heap capacity of the reassembly buffer (test-only helper).
+  #[cfg(test)]
+  pub(crate) fn allocated_capacity(&self) -> usize {
+    self.buf.buf.capacity()
   }
 }
 
@@ -646,7 +662,7 @@ impl<'a, B> CapsuleDecoder<'a, B> {
       hdr_buf: [0u8; CAPSULE_HDR_CAP],
       hdr_len: 0,
       cur: CapsuleCur::Header,
-      failed: false,
+      failed: None,
       _lifetime: PhantomData,
     }
   }
@@ -663,8 +679,8 @@ impl<'a, B> CapsuleDecoder<'a, B> {
   /// returns [`CapsuleError::Truncated`] if a header, recognized payload, or
   /// skipped unknown capsule was incomplete (RFC 9297 §3.2).
   pub fn fin(&self) -> Result<(), CapsuleError> {
-    if self.failed {
-      return Err(CapsuleError::PayloadTooLarge);
+    if let Some(err) = self.failed {
+      return Err(err);
     }
     match self.cur {
       CapsuleCur::Header if self.hdr_len == 0 => Ok(()),
@@ -681,12 +697,17 @@ impl<'a, B> CapsuleDecoder<'a, B> {
 
   /// Feeds a chunk of HTTP/3 `DATA` bytes, returning a lending iterator over
   /// the complete recognized capsules produced from this chunk.
+  ///
+  /// Dropping the returned iterator early drains any remaining unread input
+  /// through the framing state machine so partial capsules and framing errors
+  /// are never silently discarded.
   #[allow(private_bounds)]
   pub fn feed<'i>(&'i mut self, input: &'i [u8]) -> CapsuleItems<'i, 'a, B>
   where
     B: CapsuleBuf,
   {
     CapsuleItems {
+      drain_on_drop: CapsuleItems::<B>::drain_unread,
       decoder: self,
       input,
       pos: 0,
@@ -696,9 +717,18 @@ impl<'a, B> CapsuleDecoder<'a, B> {
 
 /// Lending iterator returned by [`CapsuleDecoder::feed`].
 pub struct CapsuleItems<'i, 'a, B> {
+  drain_on_drop: fn(&mut Self),
   decoder: &'i mut CapsuleDecoder<'a, B>,
   input: &'i [u8],
   pos: usize,
+}
+
+impl<B> Drop for CapsuleItems<'_, '_, B> {
+  fn drop(&mut self) {
+    if self.pos < self.input.len() && self.decoder.failed.is_none() {
+      (self.drain_on_drop)(self);
+    }
+  }
 }
 
 #[allow(private_bounds)]
@@ -706,6 +736,12 @@ impl<B> CapsuleItems<'_, '_, B>
 where
   B: CapsuleBuf,
 {
+  /// Drains any unread bytes from `self.input` on early drop so framing state,
+  /// partial-capsule tracking, and terminal errors stay synchronized.
+  fn drain_unread(&mut self) {
+    while matches!(self.next(), Ok(Some(_))) {}
+  }
+
   /// Advances the decoder and yields the next complete recognized [`Capsule`],
   /// `Ok(None)` when `input` is exhausted, or `Err(CapsuleError)` if a
   /// recognized capsule exceeds the configured buffer ceiling.
@@ -713,8 +749,8 @@ where
   // reassembly buffer, so `core::iter::Iterator` cannot be implemented.
   #[allow(clippy::should_implement_trait)]
   pub fn next(&mut self) -> Result<Option<Capsule<'_>>, CapsuleError> {
-    if self.decoder.failed {
-      return Err(CapsuleError::PayloadTooLarge);
+    if let Some(err) = self.decoder.failed {
+      return Err(err);
     }
     loop {
       match self.decoder.cur {
@@ -732,11 +768,11 @@ where
           }
           let cap = self.decoder.buf.max_cap();
           let Ok(len) = usize::try_from(hdr.length) else {
-            self.decoder.failed = true;
+            self.decoder.failed = Some(CapsuleError::PayloadTooLarge);
             return Err(CapsuleError::PayloadTooLarge);
           };
           if len > cap {
-            self.decoder.failed = true;
+            self.decoder.failed = Some(CapsuleError::PayloadTooLarge);
             return Err(CapsuleError::PayloadTooLarge);
           }
           if len == 0 {
@@ -752,10 +788,8 @@ where
             let payload = self.input.get(start..end).unwrap_or(&[]);
             return Ok(Some(Capsule::new(hdr.ty, payload)));
           }
-          if self.decoder.buf.ensure_writable(len).is_err() {
-            self.decoder.failed = true;
-            return Err(CapsuleError::PayloadTooLarge);
-          }
+          // Defer storage growth until payload bytes actually arrive so a
+          // capsule header alone never allocates for its declared length.
           self.decoder.cur = CapsuleCur::Payload {
             ty: hdr.ty,
             acc: 0,
@@ -772,11 +806,11 @@ where
           let acc_end = acc.saturating_add(take);
           let src = self.input.get(self.pos..src_end).unwrap_or(&[]);
           let Ok(buf_mut) = self.decoder.buf.ensure_writable(acc_end) else {
-            self.decoder.failed = true;
+            self.decoder.failed = Some(CapsuleError::PayloadTooLarge);
             return Err(CapsuleError::PayloadTooLarge);
           };
           let Some(dst) = buf_mut.get_mut(acc..acc_end) else {
-            self.decoder.failed = true;
+            self.decoder.failed = Some(CapsuleError::PayloadTooLarge);
             return Err(CapsuleError::PayloadTooLarge);
           };
           dst.copy_from_slice(src);
@@ -830,7 +864,7 @@ where
         }
         Err(CapsuleError::Truncated(_)) => {}
         Err(e) => {
-          self.decoder.failed = true;
+          self.decoder.failed = Some(e);
           return Err(e);
         }
       }
@@ -841,8 +875,9 @@ where
         break;
       };
       let Some(slot) = self.decoder.hdr_buf.get_mut(self.decoder.hdr_len) else {
-        self.decoder.failed = true;
-        return Err(CapsuleError::Varint(VarintError::TooLarge));
+        let err = CapsuleError::Varint(VarintError::TooLarge);
+        self.decoder.failed = Some(err);
+        return Err(err);
       };
       *slot = byte;
       self.decoder.hdr_len = self.decoder.hdr_len.saturating_add(1);
@@ -860,7 +895,7 @@ where
         }
         Err(CapsuleError::Truncated(_)) => {}
         Err(e) => {
-          self.decoder.failed = true;
+          self.decoder.failed = Some(e);
           return Err(e);
         }
       }

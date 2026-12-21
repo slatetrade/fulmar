@@ -144,6 +144,73 @@ fn heap_decoder_new_with_usize_max_never_panics() {
   assert_eq!(dec.fin(), Ok(()));
 }
 
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[test]
+fn capsule_header_alone_does_not_allocate_declared_payload() {
+  // Declare a 100_000_000-byte DATAGRAM capsule (4-byte QUIC varint length
+  // 0x85_f5_e1_00) under a huge max ceiling, supplying zero payload bytes.
+  let mut dec = CapsuleDecoder::new(CapsuleFilter::DatagramOnly, usize::MAX);
+  let mut hdr = [0u8; 16];
+  let n = encode_capsule_header(CapsuleHeader::new(0, 100_000_000), &mut hdr).unwrap();
+  {
+    let mut items = dec.feed(&hdr[..n]);
+    assert_eq!(items.next(), Ok(None));
+  }
+  assert_eq!(
+    dec.allocated_capacity(),
+    0,
+    "capsule header alone must not pre-allocate declared payload"
+  );
+  // Feeding 8 payload bytes grows storage by a small bounded increment only.
+  {
+    let mut items = dec.feed(b"12345678");
+    assert_eq!(items.next(), Ok(None));
+  }
+  assert!(dec.allocated_capacity() <= 64);
+  assert!(matches!(dec.fin(), Err(CapsuleError::Truncated(_))));
+}
+
+#[test]
+fn dropping_capsule_items_early_preserves_framing_and_errors() {
+  // Input contains an empty DATAGRAM capsule [0, 0] followed by a partial
+  // 2-byte DATAGRAM capsule [0, 2, b'A']. Consuming only the first capsule and
+  // dropping the iterator must NOT lose the partial second capsule.
+  let mut storage = [0u8; 16];
+  let mut dec = CapsuleDecoder::with_buffer(&mut storage[..], CapsuleFilter::DatagramOnly);
+  {
+    let mut items = dec.feed(&[0, 0, 0, 2, b'A']);
+    let first = items.next().unwrap().expect("first empty capsule");
+    assert_eq!(first.payload(), b"");
+    // Drop `items` early with [0, 2, b'A'] unread.
+  }
+  assert!(
+    matches!(dec.fin(), Err(CapsuleError::Truncated(_))),
+    "early drop must preserve mid-capsule truncation on FIN"
+  );
+  // Feeding the remaining byte completes the second capsule cleanly.
+  {
+    let mut items = dec.feed(&[b'B']);
+    let second = items.next().unwrap().expect("completed second capsule");
+    assert_eq!(second.payload(), b"AB");
+    assert_eq!(items.next(), Ok(None));
+  }
+  assert_eq!(dec.fin(), Ok(()));
+
+  // Dropping early ahead of an oversized second capsule latches PayloadTooLarge.
+  let mut storage2 = [0u8; 4];
+  let mut dec2 = CapsuleDecoder::with_buffer(&mut storage2[..], CapsuleFilter::DatagramOnly);
+  {
+    let mut items = dec2.feed(&[0, 0, 0, 10, 1, 2]);
+    let first = items.next().unwrap().expect("first empty capsule");
+    assert_eq!(first.payload(), b"");
+  }
+  assert_eq!(dec2.fin(), Err(CapsuleError::PayloadTooLarge));
+  assert_eq!(
+    dec2.feed(&[3, 4]).next(),
+    Err(CapsuleError::PayloadTooLarge)
+  );
+}
+
 mod properties {
   use super::*;
   use proptest::prelude::*;

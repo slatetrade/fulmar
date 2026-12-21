@@ -503,11 +503,12 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// response sent/accepted), gating RFC 9114 §4.4 tunnel frame restrictions
   /// (forbidding known non-DATA frames such as `ORIGIN`).
   connect_open: bool,
-  /// Whether this request stream defines RFC 9297 HTTP Datagram semantics
-  /// (always `true` for [`Tunnel`] Extended CONNECT streams, automatically
-  /// enabled for Extended CONNECT requests in [`General`] mode, or explicitly
-  /// opted in via [`Connection::enable_stream_datagrams`]).
-  datagrams_enabled: bool,
+  /// Per-stream RFC 9297 HTTP Datagram eligibility state: starts [`DatagramState::Disabled`],
+  /// becomes [`DatagramState::Enabled`] for recognized datagram Extended CONNECT
+  /// protocols (`"connect-udp"` / `"connect-ip"`) or explicit
+  /// [`Connection::enable_stream_datagrams`] opt-in, and transitions terminally
+  /// to a rejected state on any non-2xx final response.
+  datagrams: DatagramState,
   /// The per-stream LOCAL send half-FSM: the single source of truth for what may be
   /// enqueued NEXT on this stream's send half. Every send guard validates against it
   /// and every successful send transitions it, so no public-call sequence can produce
@@ -515,6 +516,46 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// the full role-shaped transition table; it is orthogonal to the inbound recv FSM
   /// and to `peer_closed` (the PEER's half-close).
   send: SendState,
+}
+
+/// Per-stream RFC 9297 HTTP Datagram eligibility state (1 byte inline).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DatagramState {
+  /// Stream has not established HTTP Datagram semantics.
+  Disabled,
+  /// Stream supports RFC 9297 HTTP Datagrams.
+  Enabled,
+  /// Stream was datagram-enabled and then received or sent a non-2xx final
+  /// response: permanently ineligible (cannot be re-enabled). On a server,
+  /// late in-flight optimistic client datagrams are discarded silently without
+  /// resetting our own rejection response; on a client, peer datagrams abort
+  /// with `H3_DATAGRAM_ERROR`.
+  RejectedAfterEnabled,
+  /// Stream was not datagram-enabled and received or sent a non-2xx final
+  /// response: permanently ineligible (cannot be enabled), and peer datagrams
+  /// abort with `H3_DATAGRAM_ERROR`.
+  RejectedClosed,
+}
+
+impl DatagramState {
+  /// Returns `true` iff this stream currently permits HTTP Datagrams.
+  const fn is_enabled(self) -> bool {
+    matches!(self, Self::Enabled)
+  }
+
+  /// Returns `true` iff a non-2xx final response permanently closed datagram
+  /// eligibility for this stream.
+  const fn is_rejected(self) -> bool {
+    matches!(self, Self::RejectedAfterEnabled | Self::RejectedClosed)
+  }
+
+  /// Transitions this stream into its terminal non-2xx rejected state.
+  const fn reject(self) -> Self {
+    match self {
+      Self::Enabled | Self::RejectedAfterEnabled => Self::RejectedAfterEnabled,
+      Self::Disabled | Self::RejectedClosed => Self::RejectedClosed,
+    }
+  }
 }
 
 impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
@@ -539,7 +580,7 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
       seeded,
       is_connect,
       connect_open: false,
-      datagrams_enabled: is_connect,
+      datagrams: DatagramState::Disabled,
       send,
     }
   }
@@ -755,9 +796,15 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   /// response for a CONNECT stream, enforcing RFC 9114 §4.4 tunnel restrictions
   /// on both live iteration and drop-draining).
   connect_open: &'a mut bool,
-  /// Disjoint borrow of the stream's `datagrams_enabled` flag (set on inbound
-  /// Extended CONNECT requests and cleared on non-2xx client final responses).
-  datagrams_enabled: &'a mut bool,
+  /// Disjoint borrow of the stream's `datagrams` eligibility state (enabled on
+  /// recognized datagram Extended CONNECT requests and terminally rejected on
+  /// non-2xx client final responses).
+  datagrams: &'a mut DatagramState,
+  /// Disjoint borrow of the outbound datagram queue (heap tiers) so a non-2xx
+  /// final response immediately purges queued optimistic client datagrams for
+  /// `self.id`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  dgram_tx: &'a mut Option<std::boxed::Box<DatagramTxQueue>>,
   /// Whether a HEADERS section already completed on this stream (initialized from
   /// the recv FSM's [`headers_seen`](crate::stream::Stream::headers_seen) at build
   /// time, then set `true` the moment this carrier first observes / abandons a
@@ -1246,9 +1293,15 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
         if (self.is_tunnel || *self.is_connect) && summary.is_2xx {
           *self.connect_open = true;
         } else if !summary.is_2xx {
-          // A non-2xx final response closes any optimistic client datagram
-          // eligibility on this request stream (RFC 9297 §2).
-          *self.datagrams_enabled = false;
+          // A non-2xx final response permanently terminates HTTP Datagram
+          // eligibility on this request stream (RFC 9297 §2) and immediately
+          // purges any queued optimistic client datagrams.
+          *self.datagrams = self.datagrams.reject();
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          if let Some(q) = self.dgram_tx.as_mut() {
+            let sid = self.id;
+            q.retain(|(s, _)| *s != sid);
+          }
         }
         // The leading message is complete on the FINAL (non-interim) response: signal the
         // recv FSM so the NEXT HEADERS section is classified as the trailing section even
@@ -1271,8 +1324,8 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       if summary.is_connect {
         *self.is_connect = true;
       }
-      if summary.is_extended_connect {
-        *self.datagrams_enabled = true;
+      if summary.is_datagram_protocol && !self.datagrams.is_rejected() {
+        *self.datagrams = DatagramState::Enabled;
       }
       // The server's single request IS the whole leading message: signal the recv FSM so
       // the next HEADERS section is trailers even with no DATA in between (bodyless
@@ -3205,6 +3258,10 @@ pub struct Connection<
   /// the tunnel's `StreamEntry` exists. The general per-stream send marker is wired
   /// with the per-stream send API in a later task.
   request_sent: bool,
+  /// Client [`Tunnel`] only: whether the request committed by [`open_with`](Self::open_with)
+  /// carried a recognized HTTP Datagram `:protocol` (`"connect-udp"` / `"connect-ip"`),
+  /// carried forward to the tunnel [`StreamEntry`] when `provide_stream(Request, id)` binds it.
+  tunnel_request_datagrams: bool,
   /// Set by [`close`](Self::close) when the empty FIN transmit could not be
   /// enqueued immediately (the transmit ring was full) or the request stream did
   /// not exist yet. [`poll_transmit`](Self::poll_transmit) retries the enqueue
@@ -3489,6 +3546,7 @@ where
       tx: TxRing::with_buffer(tx_bytes),
       phase: Phase::Created,
       request_sent: false,
+      tunnel_request_datagrams: false,
       close_pending: false,
       setup_queued: false,
       local_settings_sent: false,
@@ -3664,12 +3722,17 @@ where
   }
 
   /// Whether HTTP/3 Datagrams may be sent on this connection (RFC 9297
-  /// §2.1.1: local `SETTINGS_H3_DATAGRAM` has finished transmitting to the
-  /// transport, peer `SETTINGS_H3_DATAGRAM` was received enabled, and the peer
-  /// advertised a QUIC `max_datagram_frame_size` large enough to carry at least
-  /// a 1-byte frame type plus a 1-byte Quarter Stream ID, i.e. `>= 2`).
+  /// §2.1.1: non-terminal post-setup connection, local `SETTINGS_H3_DATAGRAM`
+  /// has finished transmitting to the transport, peer `SETTINGS_H3_DATAGRAM`
+  /// was received enabled, and the peer advertised a QUIC
+  /// `max_datagram_frame_size` large enough to carry at least a 1-byte frame
+  /// type plus a 1-byte Quarter Stream ID, i.e. `>= 2`).
   pub const fn can_send_datagrams(&self) -> bool {
-    if !self.local_settings_sent || !self.can_receive_datagrams() {
+    if !self.setup_queued
+      || self.is_terminal()
+      || !self.local_settings_sent
+      || !self.can_receive_datagrams()
+    {
       return false;
     }
     match self.settings_peer {
@@ -3683,13 +3746,29 @@ where
     self.can_receive_datagrams() && self.can_send_datagrams()
   }
 
+  /// Read-only send-eligibility predicate for stream `id`, shared across
+  /// [`max_datagram_payload_size`](Self::max_datagram_payload_size),
+  /// `guard_send_datagram`, and `poll_datagram`.
+  fn stream_can_send_datagrams(&self, id: StreamId) -> bool {
+    if !self.can_send_datagrams() || self.pending_resets.contains(id) {
+      return false;
+    }
+    self.streams.get(id).is_some_and(|entry| {
+      !entry.is_cancel_pending()
+        && !entry.abandoned
+        && entry.datagrams.is_enabled()
+        && entry.send.can_send_body()
+    })
+  }
+
   /// Maximum RFC 9297 HTTP Datagram payload byte length (excluding the leading
   /// 1-byte minimum QUIC `DATAGRAM` frame type and the Quarter Stream ID
   /// varint) that fits within the peer's QUIC `max_datagram_frame_size` on
   /// request stream `id`, or `None` if datagrams cannot currently be sent on
-  /// `id`.
+  /// `id` (connection closed/unnegotiated, stream absent/pending-reset/closed,
+  /// stream not datagram-eligible, or stream send half not accepting body).
   pub fn max_datagram_payload_size(&self, id: StreamId) -> Option<usize> {
-    if !self.can_send_datagrams() {
+    if !self.stream_can_send_datagrams(id) {
       return None;
     }
     let qsid = crate::datagram::quarter_stream_id(id).ok()?;
@@ -4128,7 +4207,10 @@ where
     } else {
       SendState::Idle
     };
-    let entry = StreamEntry::new(Stream::with_buffer(buf), send, seeded, Mo::IS_TUNNEL);
+    let mut entry = StreamEntry::new(Stream::with_buffer(buf), send, seeded, Mo::IS_TUNNEL);
+    if Mo::IS_TUNNEL && Ro::IS_CLIENT && self.tunnel_request_datagrams {
+      entry.datagrams = DatagramState::Enabled;
+    }
     if let Err(returned) = self.streams.insert(id, entry) {
       if returned.seeded
         && let Some(buf) = returned.fsm.into_buffer()
@@ -4600,6 +4682,7 @@ where
   {
     if Ro::IS_CLIENT && self.tx.withdraw_open_requests() > 0 {
       self.request_sent = false;
+      self.tunnel_request_datagrams = false;
     }
   }
 
@@ -4793,6 +4876,8 @@ where
       close_pending,
       conn_error,
       pending_resets,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      dgram_tx,
       ..
     } = self;
     let entry = streams.get_mut(id)?;
@@ -4810,7 +4895,7 @@ where
     let final_response_seen = &mut entry.final_response_seen;
     let is_connect = &mut entry.is_connect;
     let connect_open = &mut entry.connect_open;
-    let datagrams_enabled = &mut entry.datagrams_enabled;
+    let datagrams = &mut entry.datagrams;
     let observed = &mut entry.observed;
     let on_first_request = needs_request.then_some(observed);
     let fsm = entry.fsm.as_mut()?;
@@ -4832,7 +4917,9 @@ where
       final_response_seen,
       is_connect,
       connect_open,
-      datagrams_enabled,
+      datagrams,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      dgram_tx,
       first_headers_seen,
     })
   }
@@ -6256,6 +6343,7 @@ where
       && self.tx.withdraw_unstarted_front_open_request()
     {
       self.request_sent = false;
+      self.tunnel_request_datagrams = false;
     }
     // Drop any leading tombstones when no byte-ring transmit is in flight, then retry a
     // deferred close FIN so ring availability is current before scheduling below.
@@ -6321,9 +6409,12 @@ where
 
   /// Explicitly enables RFC 9297 HTTP Datagrams on live request stream `id`
   /// for HTTP/3 extensions that define datagram semantics without using
-  /// Extended CONNECT (`:protocol`). Extended CONNECT streams (including
-  /// `connect-udp`, `connect-ip`, and [`Tunnel`] connections) are enabled
-  /// automatically.
+  /// recognized Extended CONNECT datagram protocols (`"connect-udp"` /
+  /// `"connect-ip"`, which are enabled automatically).
+  ///
+  /// Returns [`Error::DatagramUnsupported`] if a non-2xx final response has
+  /// already terminally rejected datagrams on `id`, and [`Error::Closed`] if
+  /// the connection or stream is closed/abandoned.
   pub fn enable_stream_datagrams(&mut self, id: StreamId) -> Result<(), Error>
   where
     TxBuf: AsMut<[u8]>,
@@ -6338,7 +6429,10 @@ where
     if entry.is_cancel_pending() || entry.abandoned {
       return Err(Error::Closed);
     }
-    entry.datagrams_enabled = true;
+    if entry.datagrams.is_rejected() {
+      return Err(Error::DatagramUnsupported);
+    }
+    entry.datagrams = DatagramState::Enabled;
     Ok(())
   }
 
@@ -6354,13 +6448,15 @@ where
   ///   malformed/truncated/overflowing Quarter Stream IDs fail the connection
   ///   with [`H3Error::DatagramError`].
   /// - Valid datagrams targeting an unknown, closed, peer-half-closed
-  ///   (`FIN`/`RESET`), cancelled, abandoned, or pre-header server stream are
-  ///   silently discarded (`Ok(None)`) per RFC 9297 §2.1.
+  ///   (`FIN`/`RESET`), cancelled, abandoned, or pre-header server stream (as
+  ///   well as late in-flight client datagrams on a server stream after a
+  ///   non-2xx rejection of a datagram-enabled request) are silently discarded
+  ///   (`Ok(None)`) per RFC 9297 §2.1.
   /// - Valid datagrams targeting a request whose headers do not define HTTP
-  ///   Datagram semantics (such as an ordinary `GET` or a non-2xx rejected
-  ///   Extended CONNECT) abort the stream with [`H3Error::DatagramError`]
-  ///   (stream-scoped in [`General`] mode, connection-fatal in [`Tunnel`] mode)
-  ///   per RFC 9297 §2.
+  ///   Datagram semantics (such as an ordinary `GET`, `"websocket"` Extended
+  ///   CONNECT, or a client stream after a non-2xx rejection) abort the stream
+  ///   with [`H3Error::DatagramError`] (stream-scoped in [`General`] mode,
+  ///   connection-fatal in [`Tunnel`] mode) per RFC 9297 §2.
   pub fn handle_datagram<'a>(
     &mut self,
     datagram: &'a [u8],
@@ -6392,21 +6488,33 @@ where
     if entry.is_cancel_pending() || entry.abandoned || entry.peer_closed || entry.peer_fin_pending {
       return Ok(None);
     }
-    if !entry.datagrams_enabled {
-      // On a server, datagrams may arrive ahead of request HEADERS due to QUIC
-      // stream/datagram reordering; silently discard until request headers
-      // establish whether the request supports datagrams (RFC 9297 §2.1).
+    // On a server, datagrams may arrive ahead of request HEADERS due to QUIC
+    // stream/datagram reordering; silently discard until request headers are
+    // known, independently of datagram eligibility (RFC 9297 §2.1).
+    if !Ro::IS_CLIENT {
       let headers_known = entry.observed || entry.fsm.as_ref().is_some_and(Stream::headers_seen);
-      if !Ro::IS_CLIENT && !headers_known {
+      if !headers_known {
         return Ok(None);
       }
-      // Once request semantics are known (or on a client stream whose request
-      // did not enable datagrams / received a non-2xx final response), receiving
-      // a datagram violates RFC 9297 §2 and aborts the stream with 0x33.
-      self.fail_or_reset_stream(sid, H3Error::DatagramError);
-      return Err(H3Error::DatagramError);
     }
-    Ok(Some(decoded))
+    match entry.datagrams {
+      DatagramState::Enabled => Ok(Some(decoded)),
+      DatagramState::RejectedAfterEnabled if !Ro::IS_CLIENT => {
+        // Late in-flight optimistic client datagrams after a server non-2xx
+        // rejection are discarded silently without resetting our own response
+        // stream (RFC 9297 §2.1).
+        Ok(None)
+      }
+      DatagramState::Disabled
+      | DatagramState::RejectedClosed
+      | DatagramState::RejectedAfterEnabled => {
+        // Request semantics do not permit HTTP Datagrams on this stream (or
+        // peer sent datagrams on a rejected tunnel): abort with 0x33 per
+        // RFC 9297 §2.
+        self.fail_or_reset_stream(sid, H3Error::DatagramError);
+        Err(H3Error::DatagramError)
+      }
+    }
   }
 
   /// Validates outbound HTTP/3 Datagram preconditions for `id` and `payload_len`,
@@ -6438,7 +6546,7 @@ where
     if entry.is_cancel_pending() || entry.abandoned || entry.send == SendState::Closed {
       return Err(Error::Closed);
     }
-    if !entry.datagrams_enabled {
+    if !entry.datagrams.is_enabled() {
       return Err(Error::DatagramUnsupported);
     }
     if !entry.send.can_send_body() {
@@ -6536,8 +6644,11 @@ where
     if !self.local_settings_sent {
       return None;
     }
-    let peer_ok =
-      self.can_receive_datagrams() && self.settings_peer.is_some_and(Settings::enable_h3_datagram);
+    let peer_ok = self.can_receive_datagrams()
+      && self
+        .settings_peer
+        .as_ref()
+        .is_some_and(Settings::enable_h3_datagram);
     let budget = if peer_ok {
       Self::usable_datagram_data(self.peer_max_datagram_size)
     } else {
@@ -6557,7 +6668,7 @@ where
       let eligible = streams.get(sid).is_some_and(|entry| {
         !entry.is_cancel_pending()
           && !entry.abandoned
-          && entry.datagrams_enabled
+          && entry.datagrams.is_enabled()
           && entry.send.can_send_body()
       });
       if eligible {
@@ -6949,6 +7060,7 @@ where
       })
       .map_err(map_tx)?;
     self.request_sent = true;
+    self.tunnel_request_datagrams = request.is_datagram_protocol();
     Ok(())
   }
 
@@ -7020,9 +7132,12 @@ where
   ///   `OpenRequest`/`provide_stream` round-trip and no single-outstanding-request
   ///   limit — call it repeatedly with DISTINCT ids for genuinely concurrent request
   ///   streams, each its own slot.
-  /// - **No Extended-CONNECT opt-in.** A normal request does not require
-  ///   `SETTINGS_ENABLE_CONNECT_PROTOCOL`, so (unlike `open_with`) this does not
-  ///   check it. It still requires a non-terminal post-setup phase and the peer's
+  /// - **Per-request Extended-CONNECT opt-in.** A normal request does not require
+  ///   `SETTINGS_ENABLE_CONNECT_PROTOCOL`; an Extended CONNECT request
+  ///   (`CONNECT` carrying `:protocol`) requires the peer to have advertised
+  ///   `SETTINGS_ENABLE_CONNECT_PROTOCOL` enabled and returns
+  ///   [`Error::ExtendedConnectUnsupported`] pre-commit otherwise (RFC 8441 §3 /
+  ///   RFC 9220 §3). Both require a non-terminal post-setup phase and the peer's
   ///   SETTINGS for the `MAX_FIELD_SECTION_SIZE` size check.
   ///
   /// Transactional: it registers the stream entry AND enqueues its leading HEADERS
@@ -7098,10 +7213,11 @@ where
     ReqBuf: ReqBufAlloc,
     EventBuf: AsMut<[Option<Event>]>,
   {
-    // Same phase + peer-SETTINGS preconditions as `open_with`, minus the
-    // Extended-CONNECT opt-in (a normal request has no `:protocol`). Resolved before
-    // any slot is registered so a not-ready call mutates no state.
-    let limit = self.guard_open_request()?;
+    // Same phase + peer-SETTINGS preconditions as `open_with`, resolving both
+    // `MAX_FIELD_SECTION_SIZE` and peer `ENABLE_CONNECT_PROTOCOL` before any
+    // state is mutated. Extended CONNECT (`:protocol`) requests enforce peer
+    // `ENABLE_CONNECT_PROTOCOL` inside the transactional encode closure below.
+    let (limit, peer_enable_connect) = self.guard_open_request()?;
     // Only a client-initiated bidirectional stream carries a request (RFC 9114 §6.1),
     // and every id in `streams` has that type. Refused before any state is touched, so
     // ahead of the reconciliation the checks below need. The refusal is permanent, so
@@ -7154,6 +7270,9 @@ where
     if let Err(e) = self.tx.enqueue(StreamKind::Existing(id), false, |out| {
       let frame_len = write_headers_frame(out, &request, limit)?;
       request.validate(MessageKind::Request)?;
+      if request.is_extended_connect() && !peer_enable_connect {
+        return Err(Error::ExtendedConnectUnsupported);
+      }
       Ok(frame_len)
     }) {
       return Err(map_tx(e));
@@ -7169,15 +7288,15 @@ where
     // enqueued on `id` so nothing for the rejected stream reaches the wire): the id is
     // NOT tracked, so return the cancellation rather than leaving stray HEADERS.
     let is_connect = request.is_connect();
-    let is_extended_connect = request.is_extended_connect();
+    let is_datagram_protocol = request.is_datagram_protocol();
     match self.provide_request_stream(id) {
       RequestRegister::Inserted => {
         if let Some(entry) = self.streams.get_mut(id) {
           if is_connect {
             entry.is_connect = true;
           }
-          if is_extended_connect {
-            entry.datagrams_enabled = true;
+          if is_datagram_protocol {
+            entry.datagrams = DatagramState::Enabled;
           }
         }
         Ok(())
@@ -7187,12 +7306,11 @@ where
     }
   }
 
-  /// The preconditions for [`open_request`](Self::open_request): identical to
-  /// [`guard_open`](Self::guard_open) MINUS the Extended-CONNECT opt-in check (a
-  /// general request carries no `:protocol`) and MINUS the exactly-once
-  /// `request_sent` short-circuit (each `open_request` call opens a distinct id).
-  /// Returns the resolved `MAX_FIELD_SECTION_SIZE` limit, or the appropriate `Err`.
-  fn guard_open_request(&self) -> Result<Option<u64>, Error> {
+  /// The preconditions for [`open_request`](Self::open_request): resolves the
+  /// peer's `MAX_FIELD_SECTION_SIZE` and `ENABLE_CONNECT_PROTOCOL` flag once
+  /// peer `SETTINGS` arrive (Extended CONNECT opt-in is checked inside
+  /// `open_request` only when the request carries `:protocol`).
+  fn guard_open_request(&self) -> Result<(Option<u64>, bool), Error> {
     match self.phase {
       // Terminal, or setup not yet run: the request must not be sent (mirrors
       // `guard_open`'s `Closing`/`Failed`/`Created` arms).
@@ -7200,11 +7318,14 @@ where
       // No new request after the peer's GOAWAY, at any id (RFC 9114 §5.2; see
       // `guard_open`). Definitive, so ahead of the retriable SETTINGS gate.
       Phase::Handshaking | Phase::Open if self.going_away() => Err(Error::GoingAway),
-      // The peer's SETTINGS gate the request for its `MAX_FIELD_SECTION_SIZE`; until
-      // they arrive, block and retry. No `enable_connect_protocol` check.
+      // The peer's SETTINGS gate the request for `MAX_FIELD_SECTION_SIZE` and
+      // (for Extended CONNECT requests) `ENABLE_CONNECT_PROTOCOL`.
       Phase::Handshaking | Phase::Open => {
         let settings = self.settings_peer.ok_or(Error::WouldBlock)?;
-        Ok(settings.max_field_section_size())
+        Ok((
+          settings.max_field_section_size(),
+          settings.enable_connect_protocol(),
+        ))
       }
     }
   }
@@ -7518,18 +7639,28 @@ where
     // `Frame::Data`) but pushes NO connection `Event` — general streams are not
     // connection-scoped (see the doc above); an interim response leaves it unestablished.
     // A missing entry was already rejected by the guard.
+    let is_2xx = !interim && observer.require_2xx().is_ok();
     if let Some(entry) = self.streams.get_mut(id)
       && !interim
     {
       entry.established = true;
-      if entry.is_connect && observer.require_2xx().is_ok() {
-        entry.connect_open = true;
+      if is_2xx {
+        if entry.is_connect {
+          entry.connect_open = true;
+        }
+      } else {
+        // A non-2xx final response permanently terminates HTTP Datagram
+        // eligibility for this request stream (RFC 9297 §2).
+        entry.datagrams = entry.datagrams.reject();
       }
       // The FINAL response leading section is now SENT: move the send half to `FinalSent`
       // so response body / trailers / FIN may follow (`send_data_on` / `send_trailers` /
       // `finish`). An interim response leaves it `Idle` — a body before the FINAL response
       // would be premature DATA (RFC 9114 §4.1).
       entry.send = SendState::FinalSent;
+    }
+    if !interim && !is_2xx {
+      self.purge_datagrams(id);
     }
     Ok(())
   }
@@ -7702,6 +7833,15 @@ impl<'a, H: Headers + ?Sized> OutboundValidator<'a, H> {
   fn is_extended_connect(&self) -> bool {
     let scan = self.scan.take();
     let res = scan.is_extended_connect();
+    self.scan.set(scan);
+    res
+  }
+
+  /// Whether `:method` was `CONNECT` and `:protocol` was a recognized HTTP
+  /// Datagram protocol (`"connect-udp"` or `"connect-ip"`).
+  fn is_datagram_protocol(&self) -> bool {
+    let scan = self.scan.take();
+    let res = scan.is_datagram_protocol();
     self.scan.set(scan);
     res
   }

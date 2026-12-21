@@ -148,6 +148,29 @@ fn address_assign_and_request_codecs_validate_prefixes_and_host_bits() {
     Some(Err(ConnectIpError::InvalidRequestId))
   );
 
+  // RFC 9484 §4.7.2: duplicate Request IDs within one ADDRESS_REQUEST capsule
+  // are rejected on both encode and decode; distinct Request IDs succeed.
+  let req7_a = RequestedAddress::new(7, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 32).unwrap();
+  let req7_b = RequestedAddress::new(7, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 128).unwrap();
+  let req9 = RequestedAddress::new(9, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 128).unwrap();
+  assert_eq!(
+    encode_address_request([req7_a, req7_b], &mut buf),
+    Err(ConnectIpError::DuplicateRequestId)
+  );
+  let n_ok = encode_address_request([req7_a, req9], &mut buf).unwrap();
+  let mut ok_it = decode_address_request(&buf[..n_ok]).unwrap();
+  assert_eq!(ok_it.next(), Some(Ok(req7_a)));
+  assert_eq!(ok_it.next(), Some(Ok(req9)));
+  assert_eq!(ok_it.next(), None);
+  // Hand-crafted wire payload with reused Request ID 7 across two records.
+  let mut dup_wire = [0u8; 64];
+  let n1 = encode_address_request([req7_a], &mut dup_wire).unwrap();
+  let n2 = encode_address_request([req7_b], &mut dup_wire[n1..]).unwrap();
+  let mut dup_it = decode_address_request(&dup_wire[..n1 + n2]).unwrap();
+  assert_eq!(dup_it.next(), Some(Ok(req7_a)));
+  assert_eq!(dup_it.next(), Some(Err(ConnectIpError::DuplicateRequestId)));
+  assert_eq!(dup_it.next(), None);
+
   // Invalid IP version (e.g. 5) rejected on decode.
   let bad_ver = [0x00u8, 5, 0, 0, 0, 0, 32];
   assert_eq!(

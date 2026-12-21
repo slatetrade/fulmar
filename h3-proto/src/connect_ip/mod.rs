@@ -60,6 +60,10 @@ pub enum ConnectIpError {
   /// (RFC 9484 §4.7.2 forbids `request_id == 0`).
   #[error("ADDRESS_REQUEST capsule request_id must be non-zero")]
   InvalidRequestId,
+  /// An `ADDRESS_REQUEST` capsule reused a `request_id` across two records
+  /// (RFC 9484 §4.7.2 forbids identifier reuse within a capsule).
+  #[error("ADDRESS_REQUEST capsule reuses a request_id")]
+  DuplicateRequestId,
   /// An `ADDRESS_REQUEST` capsule contained zero requested addresses
   /// (RFC 9484 §4.7.2 requires at least one).
   #[error("ADDRESS_REQUEST capsule must contain at least one requested address")]
@@ -648,10 +652,42 @@ impl Iterator for AddressAssignIter<'_> {
   }
 }
 
+/// Returns `true` when `target` already appears as the `request_id` of any
+/// validated `(request_id, ip_version, ip, prefix_len)` record in `encoded`.
+///
+/// Zero-allocation scan over already-validated wire bytes so both
+/// `encode_address_request` and `AddressRequestIter` reject duplicate request
+/// identifiers on every feature tier (RFC 9484 §4.7.2).
+fn contains_request_id(encoded: &[u8], target: u64) -> bool {
+  let mut pos = 0usize;
+  while pos < encoded.len() {
+    let rest = encoded.get(pos..).unwrap_or(&[]);
+    let Ok((n, id)) = varint::decode(rest) else {
+      break;
+    };
+    if id == target {
+      return true;
+    }
+    let ver_pos = pos.saturating_add(n);
+    let Some(&ver) = encoded.get(ver_pos) else {
+      break;
+    };
+    let tail_len = match ver {
+      4 => 6usize,  // 1 version + 4 IPv4 + 1 prefix_len
+      6 => 18usize, // 1 version + 16 IPv6 + 1 prefix_len
+      _ => break,
+    };
+    pos = ver_pos.saturating_add(tail_len);
+  }
+  false
+}
+
 /// Encodes an RFC 9484 §4.7.2 `ADDRESS_REQUEST` capsule payload (`0x02`) into
 /// `out`, returning bytes written.
 ///
-/// Rejects empty iterators with [`ConnectIpError::EmptyAddressRequest`] per
+/// Rejects empty iterators with [`ConnectIpError::EmptyAddressRequest`], zero
+/// request IDs with [`ConnectIpError::InvalidRequestId`], and duplicate request
+/// IDs within the capsule with [`ConnectIpError::DuplicateRequestId`] per
 /// RFC 9484 §4.7.2.
 pub fn encode_address_request<I>(addresses: I, out: &mut [u8]) -> Result<usize, ConnectIpError>
 where
@@ -660,6 +696,12 @@ where
   let mut at = 0usize;
   let mut count = 0usize;
   for addr in addresses {
+    if addr.request_id == 0 {
+      return Err(ConnectIpError::InvalidRequestId);
+    }
+    if contains_request_id(out.get(..at).unwrap_or(&[]), addr.request_id) {
+      return Err(ConnectIpError::DuplicateRequestId);
+    }
     count = count.saturating_add(1);
     at = encode_ip_prefix_record(addr.request_id, addr.ip, addr.prefix_len, out, at)?;
   }
@@ -710,6 +752,10 @@ impl Iterator for AddressRequestIter<'_> {
         if request_id == 0 {
           self.failed = true;
           return Some(Err(ConnectIpError::InvalidRequestId));
+        }
+        if contains_request_id(self.payload.get(..self.pos).unwrap_or(&[]), request_id) {
+          self.failed = true;
+          return Some(Err(ConnectIpError::DuplicateRequestId));
         }
         self.pos = self.pos.saturating_add(consumed);
         Some(Ok(RequestedAddress {
