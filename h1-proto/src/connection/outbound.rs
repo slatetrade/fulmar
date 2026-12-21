@@ -87,8 +87,7 @@ use crate::{
     Headers, Target, Version,
     encode::{
       FieldDigest, HeaderSlice, PreparedSlice, encode_request_head, encode_request_head_slice,
-      encode_status_head, encode_status_head_slice, field_line_wire_len,
-      validate_outbound_field_scan,
+      encode_status_head, encode_status_head_slice, validate_outbound_field_scan,
     },
   },
   validate::{CodingList, Codings, host_value_is_valid, parse_content_length, target_method_fault},
@@ -2055,8 +2054,9 @@ pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, 
           {
             fault = Some(detail);
           }
-          fields_len =
-            fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
+          fields_len = fields_len
+            .saturating_add(name_bytes.len())
+            .saturating_add(value.len());
           // Record `Host` and `Content-Length` inline and defer their value
           // validation until after the SIMD region exits, keeping the common
           // request/response loops completely free of out-of-line cold calls
@@ -2090,6 +2090,8 @@ pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, 
             _ => {}
           }
         });
+        // Each field line adds `: ` (2 B) and `\r\n` (2 B) = 4 B of framing.
+        fields_len = fields_len.saturating_add(self.slice.count().saturating_mul(4));
         PrepareOut {
           prepared: PreparedSlice {
             slice: self.slice,

@@ -525,13 +525,18 @@ pub(crate) fn validate_outbound_field_scan<S: swar::Scan>(
   if name_bytes.is_empty() {
     return Err(MalformedDetail::new(0, "empty field name"));
   }
-  if let Some(at) = scan.first_non_token_byte(name_bytes) {
-    return Err(MalformedDetail::new(at, "field name is not a token"));
+  let name_ok = scan.skip_tchar(name_bytes);
+  if name_ok != name_bytes.len() {
+    return Err(MalformedDetail::new(name_ok, "field name is not a token"));
   }
   // RFC 9110 §5.5: `field-vchar` / SP / HTAB, `obs-text` included and every CTL
   // out. The CR and the LF of an injected line break die here.
-  if let Err(at) = scan.validate_field_value(value) {
-    return Err(MalformedDetail::new(at, "control byte in the field value"));
+  let val_ok = scan.skip_field_content(value);
+  if val_ok != value.len() {
+    return Err(MalformedDetail::new(
+      val_ok,
+      "control byte in the field value",
+    ));
   }
   Ok(())
 }

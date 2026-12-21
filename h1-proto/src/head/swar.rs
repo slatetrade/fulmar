@@ -27,9 +27,6 @@ const CR_SPLAT: u64 = 0x0D0D_0D0D_0D0D_0D0D;
 /// Splat of LF (`0x0A`) across all eight byte lanes of a `u64`.
 const LF_SPLAT: u64 = 0x0A0A_0A0A_0A0A_0A0A;
 
-/// Splat of `:` (`0x3A`) across all eight byte lanes of a `u64`.
-const COLON_SPLAT: u64 = 0x3A3A_3A3A_3A3A_3A3A;
-
 /// Builds a 256-entry `[bool; 256]` lookup table from
 /// `crate::grammar::is_token_byte` without slice indexing so the table stays
 /// derived from the single source of truth under `clippy::indexing_slicing`.
@@ -249,24 +246,27 @@ pub(crate) fn is_simple_host_authority(bytes: &[u8]) -> bool {
 
 /// Skips leading RFC 9110 §5.6.3 OWS (SP/HTAB) with an inline fast path for
 /// the overwhelmingly common 0- or 1-space prefix.
+///
+/// Kept 100% leaf-inline (no `#[inline(never)]` helper call) so hot SIMD head
+/// scanning loops retain full register allocation and vector hoisting without
+/// caller-saved spills.
 #[inline(always)]
 pub(crate) fn skip_ows_fast(bytes: &[u8]) -> usize {
   match bytes {
     [b' ', b, ..] if *b != b' ' && *b != b'\t' => 1,
     [b, ..] if *b != b' ' && *b != b'\t' => 0,
     [] => 0,
-    _ => skip_ows_slow(bytes),
+    _ => {
+      let mut i = 0usize;
+      while let Some(&b) = bytes.get(i) {
+        if b != b' ' && b != b'\t' {
+          break;
+        }
+        i = i.wrapping_add(1);
+      }
+      i
+    }
   }
-}
-
-/// Outlined fallback for multi-byte or HTAB-leading OWS runs.
-#[cold]
-#[inline(never)]
-fn skip_ows_slow(bytes: &[u8]) -> usize {
-  bytes
-    .iter()
-    .position(|&b| b != b' ' && b != b'\t')
-    .unwrap_or(bytes.len())
 }
 
 /// Trims leading and trailing RFC 9110 §5.6.3 OWS (SP/HTAB) inline with a fast
@@ -791,30 +791,6 @@ fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
   }
   for &b in tail {
     if b == b'\r' || b == b'\n' {
-      return Some(base);
-    }
-    base = base.wrapping_add(1);
-  }
-  None
-}
-
-/// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes` using 64-bit SWAR.
-#[inline]
-pub(crate) fn find_colon_or_eol_swar(bytes: &[u8]) -> Option<usize> {
-  let (chunks, tail) = bytes.as_chunks::<8>();
-  let mut base = 0usize;
-  for chunk in chunks {
-    let word = u64::from_le_bytes(*chunk);
-    let mask = has_zero_byte(word ^ COLON_SPLAT)
-      | has_zero_byte(word ^ CR_SPLAT)
-      | has_zero_byte(word ^ LF_SPLAT);
-    if mask != 0 {
-      return Some(base.wrapping_add(first_lane(mask)));
-    }
-    base = base.wrapping_add(8);
-  }
-  for &b in tail {
-    if b == b':' || b == b'\r' || b == b'\n' {
       return Some(base);
     }
     base = base.wrapping_add(1);
@@ -1569,37 +1545,24 @@ mod tests {
 
     struct Probe<'a>(&'a [u8]);
     impl WithScan for Probe<'_> {
-      type Output = (Option<usize>, usize, usize);
+      type Output = (usize, usize);
 
       #[inline(always)]
       fn call<S: Scan>(self, scan: S) -> Self::Output {
-        (
-          find_colon_or_eol_swar(self.0),
-          scan.skip_tchar(self.0),
-          scan.skip_field_content(self.0),
-        )
+        (scan.skip_tchar(self.0), scan.skip_field_content(self.0))
       }
     }
 
     for len in 0..=33 {
       let mut buf = [b'a'; 33];
       let slice = &buf[..len];
-      assert_eq!(dispatch(Probe(slice)), (None, len, len));
+      assert_eq!(dispatch(Probe(slice)), (len, len));
       for pos in 0..len {
         for &stop in b":\r\n\x00\x7F" {
           buf[..len].fill(b'a');
           buf[pos] = stop;
-          let (colon_or_eol, tchar_run, fc_run) = dispatch(Probe(&buf[..len]));
-          let expected_colon_or_eol = if matches!(stop, b':' | b'\r' | b'\n') {
-            Some(pos)
-          } else {
-            None
-          };
+          let (tchar_run, fc_run) = dispatch(Probe(&buf[..len]));
           let expected_fc = if stop == b':' { len } else { pos };
-          assert_eq!(
-            colon_or_eol, expected_colon_or_eol,
-            "colon_or_eol len={len} pos={pos} stop={stop:#04x}"
-          );
           assert_eq!(tchar_run, pos, "tchar len={len} pos={pos} stop={stop:#04x}");
           assert_eq!(
             fc_run, expected_fc,
