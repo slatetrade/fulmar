@@ -32,15 +32,21 @@ pub enum FlowError {
   /// A `WINDOW_UPDATE` carried an increment of `0` (`PROTOCOL_ERROR`, RFC 9113 §6.9).
   #[error("WINDOW_UPDATE increment must be non-zero")]
   ZeroIncrement,
-  /// A `WINDOW_UPDATE` or `SETTINGS_INITIAL_WINDOW_SIZE` adjustment pushed a
-  /// flow-control window past `2^31 - 1` (`FLOW_CONTROL_ERROR`, RFC 9113 §6.9.1 / §6.9.2).
+  /// A `WINDOW_UPDATE` pushed a flow-control window past `2^31 - 1`
+  /// (`FLOW_CONTROL_ERROR`, RFC 9113 §6.9.1).
   #[error("flow-control window overflowed 2^31 - 1")]
   Overflow,
+  /// A peer `SETTINGS_INITIAL_WINDOW_SIZE` adjustment pushed a stream send
+  /// window past `2^31 - 1` (connection-scoped `FLOW_CONTROL_ERROR`,
+  /// RFC 9113 §6.9.2).
+  #[error("SETTINGS_INITIAL_WINDOW_SIZE adjustment overflowed 2^31 - 1")]
+  SettingsWindowOverflow,
   /// Inbound flow-controlled `DATA` octets exceeded the available receive
   /// window (`FLOW_CONTROL_ERROR`, RFC 9113 §6.9).
   #[error("inbound DATA exceeded flow-control receive window")]
   Underflow,
-  /// An initial window size exceeded `2^31 - 1` (`FLOW_CONTROL_ERROR`, RFC 9113 §6.5.2).
+  /// A peer initial window size exceeded `2^31 - 1` (connection-scoped
+  /// `FLOW_CONTROL_ERROR`, RFC 9113 §6.5.2).
   #[error("initial window size exceeded 2^31 - 1")]
   InvalidInitialWindowSize,
   /// Local caller attempted to send more octets than the current send window
@@ -50,9 +56,9 @@ pub enum FlowError {
   /// Local caller attempted to release more bytes than currently unconsumed.
   #[error("released byte count exceeds unconsumed received data")]
   ExcessiveRelease,
-  /// Local caller attempted an invalid local window grant or local settings
-  /// update (zero increment, out-of-range initial window, or `2^31 - 1`
-  /// overflow).
+  /// Local caller attempted an invalid local receive-window initialization,
+  /// window grant, or local settings update (zero increment, out-of-range
+  /// initial window, or `2^31 - 1` overflow).
   #[error("invalid local flow-control update")]
   InvalidLocalUpdate,
 }
@@ -64,9 +70,10 @@ impl FlowError {
   pub const fn to_h2(self) -> Option<H2Error> {
     match self {
       Self::ZeroIncrement => Some(H2Error::ProtocolError),
-      Self::Overflow | Self::Underflow | Self::InvalidInitialWindowSize => {
-        Some(H2Error::FlowControlError)
-      }
+      Self::Overflow
+      | Self::SettingsWindowOverflow
+      | Self::Underflow
+      | Self::InvalidInitialWindowSize => Some(H2Error::FlowControlError),
       Self::InsufficientSendWindow | Self::ExcessiveRelease | Self::InvalidLocalUpdate => None,
     }
   }
@@ -186,8 +193,9 @@ impl SendWindow {
   /// Adjusts a stream send window by `new_initial - old_initial` on receipt of
   /// a peer `SETTINGS_INITIAL_WINDOW_SIZE` change (RFC 9113 §6.9.2).
   ///
-  /// May drive the window temporarily negative; returns [`FlowError::Overflow`]
-  /// without mutating the window if the resulting size exceeds `2^31 - 1`.
+  /// May drive the window temporarily negative; returns
+  /// [`FlowError::SettingsWindowOverflow`] without mutating the window if the
+  /// resulting size exceeds `2^31 - 1`.
   #[inline]
   pub const fn apply_settings_delta(
     &mut self,
@@ -199,10 +207,10 @@ impl SendWindow {
     }
     let delta = (new_initial as i64).saturating_sub(old_initial as i64);
     let Some(next) = self.size.checked_add(delta) else {
-      return Err(FlowError::Overflow);
+      return Err(FlowError::SettingsWindowOverflow);
     };
     if next > MAX_WINDOW_SIZE_I64 {
-      return Err(FlowError::Overflow);
+      return Err(FlowError::SettingsWindowOverflow);
     }
     self.size = next;
     Ok(())
@@ -240,11 +248,13 @@ impl RecvWindow {
     }
   }
 
-  /// Creates a receive window initialized to `initial` octets (`<= 2^31 - 1`).
+  /// Creates a receive window initialized to `initial` octets (`<= 2^31 - 1`),
+  /// returning [`FlowError::InvalidLocalUpdate`] (a local-only configuration
+  /// error with `to_h2() == None`) if `initial > 2^31 - 1`.
   #[inline]
   pub const fn new(initial: u32) -> Result<Self, FlowError> {
     if initial > MAX_WINDOW_SIZE {
-      return Err(FlowError::InvalidInitialWindowSize);
+      return Err(FlowError::InvalidLocalUpdate);
     }
     Ok(Self {
       available: initial as i64,

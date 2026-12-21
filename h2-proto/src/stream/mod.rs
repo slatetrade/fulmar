@@ -184,9 +184,10 @@ impl StreamError {
   pub const fn from_connection_flow(err: FlowError) -> Self {
     match err {
       FlowError::ZeroIncrement => Self::ProtocolError,
-      FlowError::Overflow | FlowError::Underflow | FlowError::InvalidInitialWindowSize => {
-        Self::ConnectionFlowControlError
-      }
+      FlowError::Overflow
+      | FlowError::SettingsWindowOverflow
+      | FlowError::Underflow
+      | FlowError::InvalidInitialWindowSize => Self::ConnectionFlowControlError,
       FlowError::InsufficientSendWindow
       | FlowError::ExcessiveRelease
       | FlowError::InvalidLocalUpdate => Self::InvalidLocalAction("local flow-control error"),
@@ -194,11 +195,14 @@ impl StreamError {
   }
 
   /// Explicitly converts a stream-level flow-control error into a [`StreamError`],
-  /// preserving connection scope for [`FlowError::InvalidInitialWindowSize`].
+  /// preserving connection scope for [`FlowError::InvalidInitialWindowSize`] and
+  /// [`FlowError::SettingsWindowOverflow`].
   #[inline]
   pub const fn from_stream_flow(err: FlowError) -> Self {
     match err {
-      FlowError::InvalidInitialWindowSize => Self::ConnectionFlowControlError,
+      FlowError::InvalidInitialWindowSize | FlowError::SettingsWindowOverflow => {
+        Self::ConnectionFlowControlError
+      }
       other => Self::Flow(other),
     }
   }
@@ -219,7 +223,8 @@ impl StreamError {
     match self {
       Self::ProtocolError => Some((ErrorScope::Connection, H2Error::ProtocolError)),
       Self::StreamClosedConnection => Some((ErrorScope::Connection, H2Error::StreamClosed)),
-      Self::ConnectionFlowControlError | Self::Flow(FlowError::InvalidInitialWindowSize) => {
+      Self::ConnectionFlowControlError
+      | Self::Flow(FlowError::InvalidInitialWindowSize | FlowError::SettingsWindowOverflow) => {
         Some((ErrorScope::Connection, H2Error::FlowControlError))
       }
       Self::StreamClosed => Some((scope, H2Error::StreamClosed)),
@@ -805,7 +810,7 @@ impl StreamEntry {
         Ok(next_state)
       }
       StreamState::Open | StreamState::HalfClosedRemote => {
-        let next_phase = match advance_request_trailers(self.req_phase, end_stream) {
+        let next_phase = match advance_request_trailers(self.req_phase, meta, end_stream) {
           Ok(p) => p,
           Err(_) => {
             return Err(StreamError::InvalidLocalAction(
@@ -938,7 +943,7 @@ impl StreamEntry {
         Ok(RecvDisposition::Process)
       }
       StreamState::Open | StreamState::HalfClosedLocal => {
-        let next_phase = match advance_request_trailers(self.req_phase, end_stream) {
+        let next_phase = match advance_request_trailers(self.req_phase, meta, end_stream) {
           Ok(p) => p,
           Err(e) => return Err(e),
         };
@@ -1318,6 +1323,9 @@ const fn start_request_phase(
   meta: ValidatedMeta,
   end_stream: bool,
 ) -> Result<RequestPhase, StreamError> {
+  if meta.status_code().is_some() {
+    return Err(StreamError::MalformedMessage);
+  }
   if meta.is_any_connect() {
     return Ok(if end_stream {
       RequestPhase::Done
@@ -1380,9 +1388,10 @@ const fn advance_request_data(
 
 const fn advance_request_trailers(
   phase: RequestPhase,
+  meta: ValidatedMeta,
   end_stream: bool,
 ) -> Result<RequestPhase, StreamError> {
-  if !end_stream {
+  if !end_stream || meta.status_code().is_some() || meta.is_any_connect() || meta.method_head() {
     return Err(StreamError::MalformedMessage);
   }
   match phase {
@@ -1408,6 +1417,9 @@ const fn advance_response_headers(
 ) -> Result<ResponsePhase, StreamError> {
   match phase {
     ResponsePhase::AwaitingHeaders => {
+      if meta.status_code().is_none() {
+        return Err(StreamError::MalformedMessage);
+      }
       if meta.is_interim() {
         // RFC 9113 §8.1: a HEADERS frame with END_STREAM carrying an
         // informational status code is malformed.
@@ -1448,7 +1460,8 @@ const fn advance_response_headers(
       }
     }
     ResponsePhase::Body(progress) => {
-      if !end_stream {
+      if !end_stream || meta.status_code().is_some() || meta.is_any_connect() || meta.method_head()
+      {
         return Err(StreamError::MalformedMessage);
       }
       if let Err(e) = progress.check_complete() {
@@ -1457,7 +1470,8 @@ const fn advance_response_headers(
       Ok(ResponsePhase::Done)
     }
     ResponsePhase::BodilessBody => {
-      if !end_stream {
+      if !end_stream || meta.status_code().is_some() || meta.is_any_connect() || meta.method_head()
+      {
         return Err(StreamError::MalformedMessage);
       }
       Ok(ResponsePhase::Done)

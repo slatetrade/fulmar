@@ -722,4 +722,64 @@ fn idle_ownership_flow_scope_no_content_trailers_and_refused_connect() {
     Ok(RecvDisposition::Process)
   );
   assert_eq!(cs.state(), StreamState::Closed(ClosedReason::EndStream));
+
+  // 5. Duplicate final response headers rejected as trailers (both Body and BodilessBody,
+  // inbound MalformedMessage and outbound InvalidLocalAction) and missing status rejected
+  // while awaiting response headers.
+  let mut dup_c = StreamEntry::new_idle(false, 65_535, 65_535).expect("dup_c");
+  dup_c.on_send_headers(true, get_req, true).expect("get");
+  assert_eq!(
+    dup_c.on_recv_headers(true, trailers, true),
+    Err(StreamError::MalformedMessage)
+  );
+  dup_c.on_recv_headers(true, ok_200, false).expect("200");
+  assert_eq!(
+    dup_c.on_recv_headers(true, no_content_204, true),
+    Err(StreamError::MalformedMessage)
+  );
+  assert_eq!(dup_c.state(), StreamState::HalfClosedLocal);
+
+  let mut dup_s = StreamEntry::new_idle(true, 65_535, 65_535).expect("dup_s");
+  dup_s.on_recv_headers(false, head_req, true).expect("head");
+  assert!(
+    dup_s
+      .on_send_headers(false, trailers, true)
+      .unwrap_err()
+      .is_invalid_local_action()
+  );
+  dup_s.on_send_headers(false, ok_200, false).expect("200");
+  assert!(
+    dup_s
+      .on_send_headers(false, no_content_204, true)
+      .unwrap_err()
+      .is_invalid_local_action()
+  );
+  assert_eq!(dup_s.state(), StreamState::HalfClosedRemote);
+
+  // 6. Invalid local receive-window init is local-only (not connection error), and
+  // SendWindow SETTINGS overflow preserves connection scope through both conversions.
+  let bad_local_init = StreamEntry::new_idle(false, 65_535, MAX_WINDOW_SIZE + 1).unwrap_err();
+  assert_eq!(bad_local_init, FlowError::InvalidLocalUpdate);
+  assert_eq!(
+    StreamError::from_stream_flow(bad_local_init).wire_error(sid(1)),
+    None
+  );
+  assert_eq!(
+    StreamError::from_connection_flow(bad_local_init).wire_error(StreamId::ZERO),
+    None
+  );
+
+  let mut sw = SendWindow::new(65_535).expect("sw");
+  sw.apply_window_update(MAX_WINDOW_SIZE - 65_535)
+    .expect("max");
+  let settings_ov = sw.apply_settings_delta(65_535, 65_536).unwrap_err();
+  assert_eq!(settings_ov, FlowError::SettingsWindowOverflow);
+  assert_eq!(
+    StreamError::from_stream_flow(settings_ov).wire_error(sid(1)),
+    Some((ErrorScope::Connection, H2Error::FlowControlError))
+  );
+  assert_eq!(
+    StreamError::from_connection_flow(settings_ov).wire_error(StreamId::ZERO),
+    Some((ErrorScope::Connection, H2Error::FlowControlError))
+  );
 }

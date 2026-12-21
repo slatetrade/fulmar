@@ -55,12 +55,17 @@ fn send_window_overflow_and_zero_increment_errors() {
   assert_eq!(err.to_h2(), Some(H2Error::FlowControlError));
   assert_eq!(w.size(), i64::from(MAX_WINDOW_SIZE));
 
-  // SETTINGS increase overflowing 2^31 - 1 -> FLOW_CONTROL_ERROR, unchanged.
+  // SETTINGS increase overflowing 2^31 - 1 -> distinct SettingsWindowOverflow, unchanged.
   assert_eq!(
     w.apply_settings_delta(100, 101).unwrap_err(),
-    FlowError::Overflow
+    FlowError::SettingsWindowOverflow
   );
   assert_eq!(w.size(), i64::from(MAX_WINDOW_SIZE));
+
+  // Local RecvWindow::new out-of-range -> InvalidLocalUpdate (to_h2() == None).
+  let bad_recv = RecvWindow::new(MAX_WINDOW_SIZE + 1).unwrap_err();
+  assert_eq!(bad_recv, FlowError::InvalidLocalUpdate);
+  assert_eq!(bad_recv.to_h2(), None);
 
   // Extreme negative bound: -(2^31 - 1) then recover to 2^31 - 1 in two updates.
   w.consume(MAX_WINDOW_SIZE).expect("drain");
