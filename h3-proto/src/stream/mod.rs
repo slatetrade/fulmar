@@ -263,6 +263,8 @@ pub struct Items<'a, 'buf, B = DefaultReqBuf<'buf>> {
   fsm: &'a mut Stream<'buf, B>,
   input: &'a [u8],
   pos: usize,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  tail_next: &'a [u8],
   scratch: &'a mut [u8],
   hdr_cache: qpack::SectionCache,
 }
@@ -410,8 +412,36 @@ impl<'buf, B> Stream<'buf, B> {
       fsm: self,
       input: bytes,
       pos: 0,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      tail_next: &[],
       scratch,
       hdr_cache: qpack::SectionCache::empty(),
+    }
+  }
+
+  /// Feeds two sequential borrowed slices (`first` followed by `second`) without
+  /// concatenating or copying `second`, used by QPACK blocked-stream replay so a
+  /// parked tail (`<= MAX_BLOCKED_TAIL_BYTES`) and a large fresh read stream
+  /// sequentially with zero copy of `second`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) fn handle_chained<'a>(
+    &'a mut self,
+    first: &'a [u8],
+    second: &'a [u8],
+    scratch: &'a mut [u8],
+  ) -> Items<'a, 'buf, B> {
+    if first.is_empty() {
+      self.handle(second, scratch)
+    } else {
+      Items {
+        fsm: self,
+        input: first,
+        pos: 0,
+        tail_next: second,
+        scratch,
+        hdr_cache: qpack::SectionCache::empty(),
+      }
     }
   }
 
@@ -517,17 +547,19 @@ impl<'a, B> Items<'a, '_, B> {
     self.input
   }
 
-  /// Unconsumed tail bytes remaining in `input` after the current cursor.
+  /// Unconsumed tail bytes remaining across the active segment and any chained
+  /// second segment after the current cursor.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  pub(crate) fn remaining_input(&self) -> &'a [u8] {
-    self.input.get(self.pos..).unwrap_or(&[])
+  pub(crate) fn remaining_inputs(&self) -> (&'a [u8], &'a [u8]) {
+    (self.input.get(self.pos..).unwrap_or(&[]), self.tail_next)
   }
 
-  /// Marks all remaining bytes in `input` consumed (used after parking the
-  /// tail of a QPACK-blocked stream).
+  /// Marks all remaining bytes in `input` (and any chained segment) consumed
+  /// (used after parking the tail of a QPACK-blocked stream).
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) fn consume_all_input(&mut self) {
     self.pos = self.input.len();
+    self.tail_next = &[];
   }
 
   /// Evaluates [`Stream::fin`] on the underlying FSM (used when a deferred FIN
@@ -719,6 +751,8 @@ where
       fsm,
       input,
       pos,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      tail_next,
       scratch,
       hdr_cache,
     } = self;
@@ -733,12 +767,22 @@ where
     } = &mut **fsm;
     let hdr_acc = hdr_acc.as_mut();
     loop {
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      if *pos >= input.len() && !tail_next.is_empty() {
+        *input = core::mem::take(tail_next);
+        *pos = 0;
+      }
       match *cur {
         Cur::None => {
           // Assemble a frame header byte-by-byte into `hdr_buf` so a header
           // straddling two reads reassembles and we never over-consume the
           // payload that follows it.
           loop {
+            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+            if *pos >= input.len() && !tail_next.is_empty() {
+              *input = core::mem::take(tail_next);
+              *pos = 0;
+            }
             let Some(&b) = input.get(*pos) else {
               return Ok(None); // need more bytes
             };
@@ -1001,6 +1045,10 @@ where
             acc: acc_end,
             trailers,
           };
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          if !tail_next.is_empty() {
+            continue;
+          }
           return Ok(None); // need more
         }
         Cur::PushPromise { remaining, acc } => {
@@ -1078,6 +1126,10 @@ where
             remaining,
             acc: acc_end,
           };
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          if !tail_next.is_empty() {
+            continue;
+          }
           return Ok(None);
         }
         Cur::Data { remaining } => {
@@ -1134,6 +1186,10 @@ where
             *cur = Cur::None; // loop to the next frame
           } else {
             *cur = Cur::Skip { remaining };
+            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+            if !tail_next.is_empty() {
+              continue;
+            }
             return Ok(None);
           }
         }

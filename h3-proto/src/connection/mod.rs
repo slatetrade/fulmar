@@ -982,6 +982,8 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   replay_prefix: Option<qpack::DynamicPrefix>,
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   blocked_now: bool,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  retired_now: bool,
   /// Whether a HEADERS section already completed on this stream (initialized from
   /// the recv FSM's [`headers_seen`](crate::stream::Stream::headers_seen) at build
   /// time, then set `true` the moment this carrier first observes / abandons a
@@ -1349,6 +1351,28 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     );
   }
 
+  /// Retires an inbound client push stream whose peer already sent FIN
+  /// (cancelling QPACK decoding and scheduling `uni`-slot release without
+  /// emitting a redundant `STOP_SENDING`, RFC 9000 §3.5).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn retire_closed_client_push(&mut self)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    self.retired_now = true;
+    let mut cancel_err = None;
+    if let Some(decoder) = self.qpack_dec.as_deref_mut() {
+      if let Err(h3) = decoder.on_stream_cancelled(self.id) {
+        cancel_err = Some(h3);
+      } else {
+        decoder.deferred_retire.push((self.id, true));
+      }
+    }
+    if let Some(h3) = cancel_err {
+      self.fail_connection(h3);
+    }
+  }
+
   fn fail_or_reset(&mut self, error: H3Error)
   where
     EventBuf: AsMut<[Option<Event>]>,
@@ -1356,6 +1380,16 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     if self.is_tunnel || is_connection_error(error) {
       self.fail_connection(error);
     } else {
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      if self.deferred_fin {
+        self.deferred_fin = false;
+        *self.peer_closed = true;
+      }
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      if self.is_push && self.is_client && *self.peer_closed {
+        self.retire_closed_client_push();
+        return;
+      }
       // Record the abort into the dedicated reset channel (deduped by id, FIRST code
       // wins — a later error on the same already-condemned stream neither overwrites
       // the code nor adds a duplicate). Inbound server-initiated push streams carry no
@@ -1446,8 +1480,10 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       self.fail_or_reset(H3Error::QpackDecompressionFailed);
       return Err(H3Error::QpackDecompressionFailed);
     };
-    let tail = self.items.remaining_input();
-    if let Err(h3) = decoder.park_blocked(self.id, ric, tail, self.deferred_fin) {
+    let (tail_head, tail_next) = self.items.remaining_inputs();
+    if let Err(h3) =
+      decoder.park_blocked_parts(self.id, ric, tail_head, tail_next, self.deferred_fin)
+    {
       self.fail_or_reset(h3);
       return Err(h3);
     }
@@ -1512,20 +1548,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
           e
         };
         if !self.is_tunnel && !is_connection_error(mapped) && self.is_push && self.is_client {
-          // Peer already sent FIN on this inbound push stream and client has no
-          // send half (RFC 9000 §3.5): cancel QPACK decoding and retire the
-          // stream + its `uni` slot without emitting a redundant STOP_SENDING.
-          let mut cancel_err = None;
-          if let Some(decoder) = self.qpack_dec.as_deref_mut() {
-            if let Err(h3) = decoder.on_stream_cancelled(self.id) {
-              cancel_err = Some(h3);
-            } else {
-              decoder.deferred_retire.push((self.id, true));
-            }
-          }
-          if let Some(h3) = cancel_err {
-            self.fail_connection(h3);
-          }
+          self.retire_closed_client_push();
         } else {
           self.fail_or_reset(mapped);
         }
@@ -1654,6 +1677,10 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// stream-scoped twin of the `phase.is_failed()` fuse the tunnel path uses, keeping
   /// [`Frames::next`] and [`drain_for_errors`](Self::drain_for_errors) at parity.
   fn stream_reset_recorded(&self) -> bool {
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if self.retired_now {
+      return true;
+    }
     self.pending_resets.contains(self.id)
   }
 
@@ -4720,15 +4747,20 @@ where
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   fn clear_qpack_outbound(&mut self) {}
 
-  /// Rolls back any wholly unstarted dynamic QPACK field sections reported in
-  /// `summary` after purging queued transmits for `id`.
+  /// Reconciles dynamic QPACK field sections reported in `summary` after
+  /// purging queued transmits for `id`: marks any implicitly completed head
+  /// section transmitted first, then rolls back wholly unstarted sections.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn rollback_qpack_tokens(&mut self, id: StreamId, summary: &queue::PurgeSummary) {
+  fn reconcile_purged_qpack_tokens(&mut self, id: StreamId, summary: &queue::PurgeSummary) {
     let count = usize::from(summary.purged_qpack_count);
-    if count == 0 {
+    if summary.completed_qpack_token == 0 && count == 0 {
       return;
     }
     if let Some(q) = self.qpack_mut() {
+      if summary.completed_qpack_token != 0 {
+        q.encoder
+          .mark_section_transmitted(id, summary.completed_qpack_token);
+      }
       for &tok in summary.purged_qpack_tokens.get(..count).unwrap_or(&[]) {
         q.encoder.rollback_section(id, tok);
       }
@@ -5699,6 +5731,13 @@ where
       return;
     }
     if let Some(removed) = self.remove_stream_defer_push_binding(id) {
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      let had_deferred_fin = self
+        .qpack_ref()
+        .is_some_and(|q| q.decoder.has_deferred_fin(id));
+      #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+      let had_deferred_fin = false;
+      let peer_open = removed.peer_open && !had_deferred_fin;
       if !(removed.is_push && !Ro::IS_CLIENT) {
         self.qpack_cancel_inbound_stream(id);
       }
@@ -5709,14 +5748,20 @@ where
         self.clear_push_stream_binding(id);
         // Inbound server-initiated push stream: receiver has no local send half,
         // so emit `STOP_SENDING` only while the peer's sending half is still open
-        // (RFC 9000 §3.5).
-        if removed.peer_open {
+        // (RFC 9000 §3.5); if a deferred FIN already closed it, release its `uni`
+        // slot instead.
+        if peer_open {
           self.enqueue_stream_stop(id, code);
+        } else {
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          if let Some(q) = self.qpack_mut() {
+            q.decoder.deferred_uni_free.push(id);
+          }
         }
       } else {
         // Request stream or server outbound push stream (for server push streams
-        // `removed.peer_open` is false, so only `RESET_STREAM` is emitted).
-        let purge = self.enqueue_stream_reset_with_purge(id, code, removed.peer_open);
+        // `peer_open` is false, so only `RESET_STREAM` is emitted).
+        let purge = self.enqueue_stream_reset_with_purge(id, code, peer_open);
         #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         if removed.is_push {
           self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
@@ -5771,7 +5816,7 @@ where
     if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
       self.last_tx = LastTransmit::None;
     }
-    self.rollback_qpack_tokens(bound_sid, &ps);
+    self.reconcile_purged_qpack_tokens(bound_sid, &ps);
     if let Some(push) = self
       .extras
       .as_deref_mut()
@@ -5838,7 +5883,7 @@ where
       self.last_tx = LastTransmit::None;
     }
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    self.rollback_qpack_tokens(id, &summary);
+    self.reconcile_purged_qpack_tokens(id, &summary);
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if !Ro::IS_CLIENT {
       for _ in 0..summary.completed_promises {
@@ -6212,25 +6257,32 @@ where
                 *tunnel_id = None;
               }
             }
+            let mut had_deferred_fin = false;
             if Ro::IS_CLIENT {
               if let Some(q) = qpack.as_deref_mut() {
+                had_deferred_fin = q.decoder.has_deferred_fin(bound_id);
                 q.decoder.on_stream_cancelled(bound_id)?;
+                if had_deferred_fin {
+                  q.decoder.deferred_uni_free.push(bound_id);
+                }
               }
             } else {
               let ps = tx.purge_stream(bound_id);
               if *last_tx == LastTransmit::Ring && !tx.has_front() {
                 *last_tx = LastTransmit::None;
               }
-              let q_count = usize::from(ps.purged_qpack_count);
-              if q_count > 0
-                && let Some(q) = qpack.as_deref_mut()
-              {
+              if let Some(q) = qpack.as_deref_mut() {
+                if ps.completed_qpack_token != 0 {
+                  q.encoder
+                    .mark_section_transmitted(bound_id, ps.completed_qpack_token);
+                }
+                let q_count = usize::from(ps.purged_qpack_count);
                 for &tok in ps.purged_qpack_tokens.get(..q_count).unwrap_or(&[]) {
                   q.encoder.rollback_section(bound_id, tok);
                 }
               }
             }
-            if !pending_resets.contains(bound_id) {
+            if !had_deferred_fin && !pending_resets.contains(bound_id) {
               tracker.queue_abort(bound_id, Ro::IS_CLIENT);
             }
           }
@@ -6397,7 +6449,7 @@ where
     let send_idle = entry.send == SendState::Idle;
     let fsm = entry.fsm.as_mut()?;
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let (qpack_dec, qpack_decoded, input) = match qpack {
+    let (qpack_dec, qpack_decoded, items) = match qpack {
       Some(q) => {
         let qpack::DynamicQpack {
           decoder,
@@ -6405,20 +6457,20 @@ where
           replay_buf,
           ..
         } = q;
-        let input: &'a [u8] = if use_replay {
-          replay_buf.as_slice()
+        let items = if use_replay {
+          fsm.handle_chained(replay_buf.as_slice(), bytes, scratch)
         } else {
-          bytes
+          fsm.handle(bytes, scratch)
         };
-        (Some(decoder), Some(decoded), input)
+        (Some(decoder), Some(decoded), items)
       }
-      None => (None, None, bytes),
+      None => (None, None, fsm.handle(bytes, scratch)),
     };
     #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    let input = bytes;
+    let items = fsm.handle(bytes, scratch);
     Some(RequestFrames {
       drain_on_drop: RequestFrames::<ReqBuf, EventBuf>::drain_for_errors,
-      items: fsm.handle(input, scratch),
+      items,
       id,
       phase,
       events,
@@ -6460,6 +6512,8 @@ where
       replay_prefix,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       blocked_now: false,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      retired_now: false,
       first_headers_seen,
     })
   }
@@ -6498,6 +6552,12 @@ where
 
   fn handle_qpack(&mut self, role: StreamRole, bytes: &[u8]) -> Result<(), H3Error> {
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let provisional_section = if self.last_tx == LastTransmit::Ring {
+      self.tx.provisional_front_qpack_section()
+    } else {
+      None
+    };
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if let Some(q) = self.qpack_mut() {
       return match role {
         StreamRole::QpackEncIn => {
@@ -6509,7 +6569,9 @@ where
           }
           Ok(())
         }
-        StreamRole::QpackDecIn => q.encoder.feed_decoder_stream(bytes),
+        StreamRole::QpackDecIn => q
+          .encoder
+          .feed_decoder_stream_with_provisional(bytes, provisional_section),
         StreamRole::QpackEncOut => {
           if bytes.is_empty() {
             Ok(())
@@ -6997,11 +7059,15 @@ where
       if let Some(q) = self.qpack_mut()
         && q.decoder.is_blocked(id)
       {
-        if let Some(mut parked) = q.decoder.take_ready(id) {
-          parked.tail.extend_from_slice(bytes);
-          q.replay_buf = parked.tail;
+        if let Some(parked) = q.decoder.take_ready(id) {
+          let use_replay = !parked.tail.is_empty();
+          if use_replay {
+            q.replay_buf = parked.tail;
+          } else {
+            q.replay_buf.clear();
+          }
           args = ReplayArgs {
-            use_replay: true,
+            use_replay,
             deferred_fin: parked.deferred_fin,
             replay_prefix: parked.prefix,
           };
@@ -7496,12 +7562,21 @@ where
       .map_err(Error::Protocol)?;
     if let Some(sid) = outcome.bound_stream {
       let _ = self.remove_stream(sid);
+      let mut had_deferred_fin = false;
       if Ro::IS_CLIENT {
+        had_deferred_fin = self
+          .qpack_ref()
+          .is_some_and(|q| q.decoder.has_deferred_fin(sid));
         self.qpack_cancel_inbound_stream(sid);
+        if had_deferred_fin && let Some(q) = self.qpack_mut() {
+          q.decoder.deferred_uni_free.push(sid);
+        }
       } else {
         let _ = self.purge_stream_tx_summary(sid);
       }
-      self.queue_push_abort(sid, Ro::IS_CLIENT);
+      if !had_deferred_fin {
+        self.queue_push_abort(sid, Ro::IS_CLIENT);
+      }
     }
     Ok(())
   }
@@ -8089,6 +8164,16 @@ where
         #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         UniState::Classified(UniRole::PushStream) => {}
       }
+      return;
+    }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if !is_fin && Ro::IS_CLIENT && self.client_push_enabled() && is_server_uni(id.get()) {
+      // QUIC can deliver RESET_STREAM for a server-initiated uni stream before
+      // any bytes reach the client (no `uni` slot yet). When push is enabled,
+      // the stream may have carried dynamic push headers, so emit Stream
+      // Cancellation (RFC 9204 §2.2.2.2). Local and known critical streams were
+      // already filtered out by `role_of` and `take_uni_state` above.
+      self.qpack_cancel_inbound_stream(id);
     }
     // Otherwise `id` is unknown / untracked: ignore it (no panic).
   }
@@ -8168,7 +8253,7 @@ where
       LastTransmit::QpackEnc => {
         if let Some(q) = self.qpack_mut() {
           made_progress = q.encoder.out.reclaim();
-          q.encoder.advance_tx_insert_count();
+          q.encoder.commit_tx_insert_count();
         }
       }
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
@@ -8294,8 +8379,12 @@ where
     // Two-pass fair channel selection across independent transmit streams:
     // Pass 1 picks the highest-priority UNSTALLED eligible channel so a
     // flow-controlled stream (`consume_transmit(0)`) never starves independent
-    // writable streams (e.g. QPACK decoder feedback). Pass 2 rotates
-    // round-robin when every eligible channel is stalled.
+    // writable streams (e.g. QPACK decoder feedback), while bounding
+    // consecutive QPACK transmits (`QPACK_TX_BURST`) so continuous peer
+    // insertions cannot starve a writable `TxRing`. Pass 2 rotates round-robin
+    // when every eligible channel is stalled.
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    const QPACK_TX_BURST: u8 = 4;
     #[derive(Clone, Copy)]
     enum TxPick {
       GoAway,
@@ -8306,13 +8395,22 @@ where
       Ring,
     }
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let ring_unstalled = ring_elig && !self.tx.is_stalled();
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let yield_qpack_to_ring = ring_unstalled
+      && self
+        .qpack_ref()
+        .is_some_and(|q| q.qpack_tx_streak >= QPACK_TX_BURST);
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let pick = if goaway_elig && !self.goaway_tx.is_stalled() {
       Some(TxPick::GoAway)
+    } else if yield_qpack_to_ring {
+      Some(TxPick::Ring)
     } else if qpack_enc_elig && !qpack_enc_stalled {
       Some(TxPick::QpackEnc)
     } else if qpack_dec_elig && !qpack_dec_stalled {
       Some(TxPick::QpackDec)
-    } else if ring_elig && !self.tx.is_stalled() {
+    } else if ring_unstalled {
       Some(TxPick::Ring)
     } else {
       let start = self.qpack_ref().map_or_else(
@@ -8368,6 +8466,7 @@ where
           #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
           if let Some(q) = self.qpack_mut() {
             q.stall_rr = 1;
+            q.qpack_tx_streak = 0;
           }
           self.last_tx = LastTransmit::GoAway;
           return self.goaway_tx.poll(control);
@@ -8384,6 +8483,11 @@ where
             .and_then(HeapExtras::qpack_mut)
             .and_then(|q| {
               q.stall_rr = 2;
+              q.qpack_tx_streak = if ring_unstalled {
+                q.qpack_tx_streak.saturating_add(1)
+              } else {
+                0
+              };
               q.encoder.out.poll()
             })
             .map(|slice| Transmit::new(StreamKind::Existing(enc_id), slice, false));
@@ -8400,6 +8504,11 @@ where
             .and_then(HeapExtras::qpack_mut)
             .and_then(|q| {
               q.stall_rr = 3;
+              q.qpack_tx_streak = if ring_unstalled {
+                q.qpack_tx_streak.saturating_add(1)
+              } else {
+                0
+              };
               q.decoder.out.poll()
             })
             .map(|slice| Transmit::new(StreamKind::Existing(dec_id), slice, false));
@@ -8410,6 +8519,7 @@ where
         #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         if let Some(q) = self.qpack_mut() {
           q.stall_rr = 0;
+          q.qpack_tx_streak = 0;
         }
         self.last_tx = LastTransmit::Ring;
         return self.tx.poll();
@@ -8420,6 +8530,10 @@ where
     // is eligible, and then one of the arms above returns. So `poll_transmit`
     // never reports idle while a signal or frame is pending.
     self.reset_signal_streak = 0;
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if let Some(q) = self.qpack_mut() {
+      q.qpack_tx_streak = 0;
+    }
     None
   }
 

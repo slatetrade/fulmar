@@ -59,6 +59,25 @@ impl DynamicEntry {
   }
 }
 
+/// One atomic reversible table mutation recorded by [`InsertJournal`].
+enum TableOp {
+  Evicted(DynamicEntry),
+  Inserted,
+}
+
+/// Undo log recording entries evicted and inserted during a staged encoder
+/// pass so failed field-section framing restores the exact prior table state
+/// in O(changes) without cloning live entries.
+pub(crate) struct InsertJournal {
+  ops: Vec<TableOp>,
+}
+
+impl InsertJournal {
+  pub(crate) const fn new() -> Self {
+    Self { ops: Vec::new() }
+  }
+}
+
 /// Computes the RFC 9204 §3.2.1 size of a dynamic table entry (`name.len() +
 /// value.len() + 32`), returning `None` on overflow.
 #[inline]
@@ -292,6 +311,65 @@ impl DynamicTable {
     self.entries.push_back(entry);
     self.insert_count = next_ic;
     Ok(abs)
+  }
+
+  /// Inserts `(name, value)` like [`insert`](Self::insert) while recording all
+  /// evictions and the insertion into `journal` so [`rollback_staged`](Self::rollback_staged)
+  /// can restore the exact prior table state if framing fails.
+  pub(crate) fn insert_staged(
+    &mut self,
+    name: &[u8],
+    value: &[u8],
+    journal: &mut InsertJournal,
+  ) -> Result<u64, QpackError> {
+    let need = entry_size(name.len(), value.len()).ok_or(QpackError::EntryTooLarge)?;
+    if need > self.capacity {
+      return Err(QpackError::EntryTooLarge);
+    }
+    let next_ic = self
+      .insert_count
+      .checked_add(1)
+      .ok_or(QpackError::BadInteger)?;
+    let target = self.capacity.saturating_sub(need);
+    if !self.can_evict_to(target) {
+      return Err(QpackError::EvictionBlocked);
+    }
+    let entry = DynamicEntry::new(name, value)?;
+    while self.size > target {
+      let Some(old) = self.entries.pop_front() else {
+        self.size = 0;
+        break;
+      };
+      self.size = self.size.saturating_sub(old.entry_size());
+      self.dropped_count = self.dropped_count.saturating_add(1);
+      journal.ops.push(TableOp::Evicted(old));
+    }
+    let abs = self.insert_count;
+    self.size = self.size.saturating_add(entry.entry_size());
+    self.entries.push_back(entry);
+    self.insert_count = next_ic;
+    journal.ops.push(TableOp::Inserted);
+    Ok(abs)
+  }
+
+  /// Reverts every mutation recorded in `journal` in strict LIFO order,
+  /// restoring `entries`, `size`, `insert_count`, and `dropped_count` exactly.
+  pub(crate) fn rollback_staged(&mut self, mut journal: InsertJournal) {
+    while let Some(op) = journal.ops.pop() {
+      match op {
+        TableOp::Inserted => {
+          if let Some(entry) = self.entries.pop_back() {
+            self.size = self.size.saturating_sub(entry.entry_size());
+            self.insert_count = self.insert_count.saturating_sub(1);
+          }
+        }
+        TableOp::Evicted(old) => {
+          self.size = self.size.saturating_add(old.entry_size());
+          self.dropped_count = self.dropped_count.saturating_sub(1);
+          self.entries.push_front(old);
+        }
+      }
+    }
   }
 
   /// Duplicates an existing dynamic entry by encoder-relative index (RFC 9204

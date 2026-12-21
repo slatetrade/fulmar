@@ -151,7 +151,7 @@ fn rfc_9204_appendix_b_interop_vectors() {
   // Out-of-bounds dynamic index (`abs >= ric`) is QPACK_DECOMPRESSION_FAILED.
   let bad_ric: &[u8] = &[0x00, 0x00, 0x80]; // RIC=0 with dynamic ref
   assert!(matches!(
-    dec.decode_section(StreamId::new(12), bad_ric, &mut out),
+    dec.decode_section(StreamId::new(16), bad_ric, &mut out),
     Err(DynamicDecodeError::Protocol(QpackError::BadDynamicIndex))
   ));
 }
@@ -532,6 +532,156 @@ fn r1_ready_streams_free_blocked_budget_and_ceiling_precedes_tail_cap() {
     dec0.park_blocked(StreamId::new(0), 1, &big_tail, false),
     Err(crate::error::H3Error::QpackDecompressionFailed)
   );
+}
+
+#[test]
+fn r2b_standalone_prefix_retention_provisional_tx_cancel_and_atomic_encode() {
+  // R2-3: Standalone QpackDecoder::decode_section retains resolved prefix per
+  // blocked stream, enforces max_blocked_streams, fires on_unblocked, and
+  // rejects evicted entry 0 after insert-count wrap-around (RFC 9204 §2.2.3).
+  let mut dec = QpackDecoder::new(64, 1);
+  let mut out = Vec::new();
+  // Capacity 64 -> MaxEntries = 2, FullRange = 4. [0x02, 0x00, 0x80] resolves
+  // to RIC=1, Base=1, referencing abs 0.
+  let sec = [0x02u8, 0x00, 0x80];
+  assert_eq!(
+    dec.decode_section(StreamId::new(0), &sec, &mut out),
+    Err(DynamicDecodeError::Blocked(1))
+  );
+  assert_eq!(dec.blocked_count(), 1);
+  // Second distinct stream exceeds max_blocked_streams == 1.
+  assert_eq!(
+    dec.decode_section(StreamId::new(4), &sec, &mut out),
+    Err(DynamicDecodeError::Protocol(
+      QpackError::BlockedStreamsExceeded
+    ))
+  );
+  // Feed 5 distinct 34-byte inserts (1+1+32=34 -> 1 fits in cap 64 -> ic=5, dropped=4).
+  let mut enc_wire = Vec::new();
+  push_set_capacity(&mut enc_wire, 64).unwrap();
+  for k in 0..5u8 {
+    let name = [b'a' + k];
+    let val = [b'0' + k];
+    push_insert_literal(&mut enc_wire, &name, &val).unwrap();
+  }
+  let mut unblocked = Vec::new();
+  dec
+    .feed_encoder_stream(&enc_wire, |id| unblocked.push(id))
+    .unwrap();
+  assert_eq!(unblocked, std::vec![StreamId::new(0)]);
+  assert_eq!(dec.table().insert_count(), 5);
+  assert_eq!(dec.table().dropped_count(), 4);
+  // Retrying stream 0 MUST use the saved RIC=1 prefix and reject evicted entry 0!
+  assert_eq!(
+    dec.decode_section(StreamId::new(0), &sec, &mut out),
+    Err(DynamicDecodeError::Protocol(QpackError::BadDynamicIndex))
+  );
+
+  // R2-5: Interleaved feed_decoder_stream(&[]) before consume_encoder_stream(0)
+  // must NOT permanently credit unwritten inserts.
+  let mut enc = QpackEncoder::new(4096);
+  enc.configure_peer(4096, 4);
+  let p = std::vec![(String::from("x-prov"), String::from("val"))];
+  let mut wire = [0u8; 128];
+  let _ = enc
+    .encode_pairs(Some(StreamId::new(0)), &p, &mut wire)
+    .unwrap();
+  let _ = enc.poll_encoder_stream().unwrap();
+  enc.feed_decoder_stream(&[]).unwrap();
+  enc.consume_encoder_stream(0);
+  let mut inc1 = Vec::new();
+  push_insert_count_increment(&mut inc1, 1).unwrap();
+  assert_eq!(
+    enc.feed_decoder_stream(&inc1),
+    Err(crate::error::H3Error::QpackDecoderStreamError)
+  );
+  let full_len = enc.poll_encoder_stream().unwrap().len();
+  enc.consume_encoder_stream(full_len);
+  enc.feed_decoder_stream(&inc1).unwrap();
+  assert_eq!(enc.table().known_received_count(), 1);
+
+  // R2-6: Local cancel_stream preserves transmitted sections so their
+  // dynamic references remain protected until peer SectionAck/StreamCancellation.
+  enc.cancel_stream(StreamId::new(0));
+  let mut ack0 = Vec::new();
+  push_section_ack(&mut ack0, StreamId::new(0)).unwrap();
+  enc.feed_decoder_stream(&ack0).unwrap();
+
+  // Unstarted tracked section IS rolled back by cancel_stream.
+  let (_, tok) = enc
+    .encode_pairs_tracked(Some(StreamId::new(4)), &p, &mut wire)
+    .unwrap();
+  assert_ne!(tok, 0);
+  enc.cancel_stream(StreamId::new(4));
+  let mut ack4 = Vec::new();
+  push_section_ack(&mut ack4, StreamId::new(4)).unwrap();
+  assert_eq!(
+    enc.feed_decoder_stream(&ack4),
+    Err(crate::error::H3Error::QpackDecoderStreamError)
+  );
+
+  // R2-7: Failed encode_pairs (BufferExhausted) restores DynamicTable and
+  // encoder-stream buffer bit-for-bit, even across staged evictions.
+  let mut enc_atom = QpackEncoder::new(96);
+  enc_atom.configure_peer(96, 4);
+  let seed = std::vec![(String::from("x-a"), String::from("1234567"))]; // 3+7+32 = 42 B (<= 48)
+  let _ = enc_atom
+    .encode_pairs(Some(StreamId::new(0)), &seed, &mut wire)
+    .unwrap();
+  let n_enc = enc_atom.poll_encoder_stream().unwrap().len();
+  enc_atom.consume_encoder_stream(n_enc);
+  let mut ack_s0 = Vec::new();
+  push_section_ack(&mut ack_s0, StreamId::new(0)).unwrap();
+  enc_atom.feed_decoder_stream(&ack_s0).unwrap();
+  assert_eq!(enc_atom.table().insert_count(), 1);
+  assert_eq!(enc_atom.table().dropped_count(), 0);
+  assert_eq!(enc_atom.pending_encoder_bytes(), 0);
+
+  // Trigger two inserts (second evicting entry 0!) plus a huge literal that
+  // overflows a tiny 16-byte output buffer.
+  let fail_pairs = std::vec![
+    (String::from("x-b"), String::from("1234567")),
+    (String::from("x-c"), String::from("1234567")),
+    (
+      String::from("cookie"),
+      String::from("0123456789abcdef0123456789abcdef")
+    ),
+  ];
+  let mut tiny = [0u8; 16];
+  assert!(matches!(
+    enc_atom.encode_pairs(Some(StreamId::new(4)), &fail_pairs, &mut tiny),
+    Err(EncodeError::BufferExhausted)
+  ));
+  assert_eq!(enc_atom.table().insert_count(), 1);
+  assert_eq!(enc_atom.table().dropped_count(), 0);
+  assert_eq!(enc_atom.table().len(), 1);
+  assert_eq!(
+    enc_atom.table().get_abs(0),
+    Ok((&b"x-a"[..], &b"1234567"[..]))
+  );
+  assert_eq!(enc_atom.pending_encoder_bytes(), 0);
+  assert!(enc_atom.poll_encoder_stream().is_none());
+
+  // R2-9: collect_headers_with_limit enforces independent local byte and line ceilings.
+  struct ManyHeaders(usize);
+  impl crate::headers::Headers for ManyHeaders {
+    fn for_each(&self, f: &mut dyn FnMut(&str, &str)) -> Result<(), crate::Error> {
+      for _ in 0..self.0 {
+        f("x-k", "v");
+      }
+      Ok(())
+    }
+  }
+  assert!(matches!(
+    collect_headers_with_limit(&ManyHeaders(MAX_DECODED_FIELD_LINES + 1), None),
+    Err(EncodeError::TooLarge)
+  ));
+  let big_val = String::from_utf8(std::vec![b'z'; MAX_DECODED_FIELD_SECTION_BYTES]).unwrap();
+  let big_slice: &[(&str, &str)] = &[("x-big", big_val.as_str())];
+  assert!(matches!(
+    collect_headers_with_limit(big_slice, None),
+    Err(EncodeError::TooLarge)
+  ));
 }
 
 mod properties {

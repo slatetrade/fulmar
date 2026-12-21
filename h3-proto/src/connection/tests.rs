@@ -19405,3 +19405,353 @@ fn qpack_dynamic_r2_split_push_reset_wrap_replay_and_untransmitted_section_ack()
   );
   assert!(cli.is_failed());
 }
+
+#[test]
+fn qpack_dynamic_r2b_purge_completion_deferred_fin_push_leak_and_fairness() {
+  let mut sc = [0u8; 4096];
+
+  // Helper to complete setup & SETTINGS exchange between dynamic client and server.
+  let setup_pair = || {
+    let mut cli = Connection::<Client, General>::new();
+    let mut svr = Connection::<Server, General>::new();
+    cli.configure_qpack(4096, 4).unwrap();
+    svr.configure_qpack(4096, 4).unwrap();
+    cli.start().unwrap();
+    svr.start().unwrap();
+    cli.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+    cli.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+    cli.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+    svr.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+    svr.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+    svr.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+    let mut sbuf = [0u8; 4096];
+    while let Some(tx) = cli.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        let mut f = svr.handle_stream(sid, &b, &mut sbuf).unwrap();
+        while f.next().unwrap().is_some() {}
+      }
+    }
+    while let Some(tx) = svr.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        let mut f = cli.handle_stream(sid, &b, &mut sbuf).unwrap();
+        while f.next().unwrap().is_some() {}
+      }
+    }
+    (cli, svr)
+  };
+
+  // R2-1: Implicit full write of polled dynamic HEADERS followed by reset_stream
+  // before next poll must still mark the section transmitted so an in-flight
+  // peer SectionAck is accepted without failing the connection!
+  {
+    let (mut cli, mut svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    let req: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "r2-1.example"),
+      (":path", "/implicit-purge"),
+      ("x-r2-1", "keep-transmitted"),
+    ];
+    cli.open_request(s0, req).unwrap();
+    // Poll 1: QpackEncOut -> deliver to server.
+    let enc_tx = cli.poll_transmit().unwrap();
+    assert_eq!(enc_tx.kind(), StreamKind::Existing(StreamId::new(6)));
+    let enc_bytes = enc_tx.bytes().to_vec();
+    let _ = svr
+      .handle_stream(StreamId::new(6), &enc_bytes, &mut sc)
+      .unwrap();
+    // Poll 2: HEADERS on s0 (implicit full write: no consume_transmit, no 3rd poll!).
+    let hdr_tx = cli.poll_transmit().unwrap();
+    assert_eq!(hdr_tx.kind(), StreamKind::Existing(s0));
+    let hdr_bytes = hdr_tx.bytes().to_vec();
+    svr.provide_stream(StreamRole::Request, s0);
+    {
+      let mut f = svr.handle_stream(s0, &hdr_bytes, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+      assert!(f.next().unwrap().is_none());
+    }
+    // Collect server's SectionAck(0) on QpackDecOut (stream 11).
+    let mut ack_bytes = Vec::new();
+    while let Some(tx) = svr.poll_transmit() {
+      if tx.kind() == StreamKind::Existing(StreamId::new(11)) {
+        ack_bytes.extend_from_slice(tx.bytes());
+      }
+    }
+    assert!(!ack_bytes.is_empty());
+    // Client resets s0 BEFORE polling again -> purge sees head_completed!
+    cli.reset_stream(s0, H3Error::RequestCancelled.code());
+    // In-flight SectionAck(0) MUST succeed!
+    let _ = cli
+      .handle_stream(StreamId::new(11), &ack_bytes, &mut sc)
+      .unwrap();
+    assert!(!cli.is_failed());
+  }
+
+  // R2-5 sibling: Polled dynamic HEADERS + unrelated handle_stream + consume_transmit(0)
+  // must NOT mark the unstarted section transmitted.
+  {
+    let (mut cli, _svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    let req: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "r2-5.example"),
+      (":path", "/sib"),
+      ("x-r2-5", "provisional"),
+    ];
+    cli.open_request(s0, req).unwrap();
+    // Flush QpackEncOut explicitly.
+    let enc_tx = cli.poll_transmit().unwrap();
+    assert_eq!(enc_tx.kind(), StreamKind::Existing(StreamId::new(6)));
+    let enc_len = enc_tx.bytes().len();
+    cli.consume_transmit(enc_len);
+    // Poll HEADERS on s0, interleave empty read on QpackDecIn, then consume_transmit(0)!
+    let hdr_tx = cli.poll_transmit().unwrap();
+    assert_eq!(hdr_tx.kind(), StreamKind::Existing(s0));
+    let _ = cli.handle_stream(StreamId::new(11), &[], &mut sc).unwrap();
+    cli.consume_transmit(0);
+    let mut forged_ack = Vec::new();
+    qpack::push_section_ack(&mut forged_ack, s0).unwrap();
+    assert_eq!(
+      cli
+        .handle_stream(StreamId::new(11), &forged_ack, &mut sc)
+        .err(),
+      Some(H3Error::QpackDecoderStreamError)
+    );
+    assert!(cli.is_failed());
+  }
+
+  // R2-7 (connection-level): Rejected open_request (FieldSectionTooLarge) emits
+  // ZERO encoder-stream bytes and leaves encoder dynamic table untouched!
+  {
+    let (mut cli, _svr) = setup_pair();
+    // Drain SetCapacity emitted during peer SETTINGS exchange.
+    while cli.poll_transmit().is_some() {}
+    let big_cookie = std::string::String::from_utf8(std::vec![b'c'; 3072]).unwrap();
+    let oversized: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "r2-7.example"),
+      (":path", "/oversized"),
+      ("x-secret-id", "must-not-leak"),
+      ("cookie", big_cookie.as_str()),
+    ];
+    assert_eq!(
+      cli.open_request(StreamId::new(0), oversized),
+      Err(Error::FieldSectionTooLarge)
+    );
+    assert_eq!(cli.qpack_encoder_table().unwrap().insert_count(), 0);
+    assert!(
+      cli.poll_transmit().is_none(),
+      "rejected open_request must not transmit any encoder-stream instructions"
+    );
+  }
+
+  // R2-2 + R2-4: Replay validation errors (missing :status -> MessageError) after
+  // deferred FIN on blocked client push streams release uni slots with NO STOP_SENDING,
+  // and untracked server uni reset before first byte emits StreamCancellation!
+  {
+    let mut cli = Connection::<Client, General>::new();
+    cli.configure_qpack(4096, 4).unwrap();
+    cli.start().unwrap();
+    let c_ctrl = StreamId::new(2);
+    let c_enc = StreamId::new(6);
+    let c_dec = StreamId::new(10);
+    cli.provide_stream(StreamRole::ControlOut, c_ctrl);
+    cli.provide_stream(StreamRole::QpackEncOut, c_enc);
+    cli.provide_stream(StreamRole::QpackDecOut, c_dec);
+    while cli.poll_transmit().is_some() {}
+    cli.set_max_push_id(24).unwrap();
+    while cli.poll_transmit().is_some() {}
+    let _ = cli
+      .handle_stream(StreamId::new(3), &[0x00, 0x04, 0x00], &mut sc)
+      .unwrap();
+    let _ = cli
+      .handle_stream(StreamId::new(7), &[0x02], &mut sc)
+      .unwrap();
+
+    // R2-4: Reset of untracked server-initiated uni stream 99 before any bytes arrive
+    // MUST emit StreamCancellation(99)!
+    let untracked_uni = StreamId::new(99);
+    cli.handle_stream_reset(untracked_uni, H3Error::RequestCancelled.code());
+    let mut dec_bytes = Vec::new();
+    while let Some(tx) = cli.poll_transmit() {
+      if tx.kind() == StreamKind::Existing(c_dec) {
+        dec_bytes.extend_from_slice(tx.bytes());
+      }
+    }
+    let mut dec_instrs = Vec::new();
+    qpack::DecoderStreamDecoder::new()
+      .feed(&dec_bytes, |i| {
+        dec_instrs.push(i);
+        Ok::<(), ()>(())
+      })
+      .unwrap();
+    assert!(
+      dec_instrs.contains(&qpack::DecoderInstruction::StreamCancellation(
+        untracked_uni
+      )),
+      "pre-first-byte reset of server uni stream must emit StreamCancellation(99), got {dec_instrs:?}"
+    );
+
+    // Set decoder capacity 4096.
+    let mut set_cap = Vec::new();
+    qpack::push_set_capacity(&mut set_cap, 4096).unwrap();
+    let _ = cli
+      .handle_stream(StreamId::new(7), &set_cap, &mut sc)
+      .unwrap();
+
+    // Repeat 18 times (> UNI_CAP = 16!): each push stream blocks on RIC = k+1 with
+    // a HEADERS frame missing :status (only dynamic rel 0), receives FIN while
+    // blocked, unblocks, and fails validation with MessageError on replay.
+    for k in 0..18u64 {
+      let ps_id = StreamId::new(15 + k * 4);
+      let ric = k + 1;
+      let enc_ric = qpack::encode_required_insert_count(ric, 4096).unwrap() as u8;
+      // Missing :status -> only dynamic index 0 (0x80).
+      let bad_fs = [enc_ric, 0x00, 0x80];
+      let mut wire = std::vec![0x01u8];
+      let mut vbuf = [0u8; 8];
+      let vn = varint::encode(k, &mut vbuf).unwrap();
+      wire.extend_from_slice(&vbuf[..vn]);
+      let mut fh = [0u8; 16];
+      let fn_ = frame::encode_header(FrameType::Headers, bad_fs.len() as u64, &mut fh).unwrap();
+      wire.extend_from_slice(&fh[..fn_]);
+      wire.extend_from_slice(&bad_fs);
+      {
+        let mut f = cli.handle_stream(ps_id, &wire, &mut sc).unwrap();
+        assert!(f.next().unwrap().is_none());
+      }
+      cli.handle_stream_fin(ps_id);
+      let mut ins = Vec::new();
+      let name = std::format!("x-push-{k}");
+      qpack::push_insert_literal(&mut ins, name.as_bytes(), b"v").unwrap();
+      let _ = cli.handle_stream(StreamId::new(7), &ins, &mut sc).unwrap();
+      while cli.poll_event().is_some() {}
+      {
+        let mut f = cli.handle_stream(ps_id, &[], &mut sc).unwrap();
+        assert_eq!(f.next().err(), Some(H3Error::MessageError));
+        assert!(f.next().unwrap().is_none());
+      }
+      while let Some(tx) = cli.poll_transmit() {
+        assert!(
+          !matches!(tx.kind(), StreamKind::StopSending { id, .. } if id == ps_id),
+          "deferred-FIN push replay error must not emit STOP_SENDING on push {k}"
+        );
+      }
+      assert!(cli.stream_is_gone(ps_id));
+      assert!(!cli.is_failed());
+    }
+  }
+
+  // R2-8: Ready-stream replay streams parked tail + large fresh DATA read
+  // sequentially without copying unbounded fresh bytes into replay_buf!
+  {
+    let (mut cli, mut svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    svr.provide_stream(StreamRole::Request, s0);
+    // Blocked dynamic HEADERS (RIC=1, Base=1) + small parked tail DATA frame.
+    let fs = [0x02u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a', 0x80];
+    let mut first_read = Vec::new();
+    let mut fh = [0u8; 16];
+    let fn_ = frame::encode_header(FrameType::Headers, fs.len() as u64, &mut fh).unwrap();
+    first_read.extend_from_slice(&fh[..fn_]);
+    first_read.extend_from_slice(&fs);
+    let dn1 = frame::encode_header(FrameType::Data, 4, &mut fh).unwrap();
+    first_read.extend_from_slice(&fh[..dn1]);
+    first_read.extend_from_slice(b"head");
+    {
+      let mut f = svr.handle_stream(s0, &first_read, &mut sc).unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    // Unblock stream 0 via client encoder stream (stream 6).
+    let mut enc_wire = Vec::new();
+    qpack::push_set_capacity(&mut enc_wire, 4096).unwrap();
+    qpack::push_insert_literal(&mut enc_wire, b"x-r2-8", b"ok").unwrap();
+    let _ = svr
+      .handle_stream(StreamId::new(6), &enc_wire, &mut sc)
+      .unwrap();
+    assert_eq!(svr.poll_event(), Some(Event::StreamUnblocked(s0)));
+    // Replay with a 131072-byte (128 KiB > MAX_BLOCKED_TAIL_BYTES!) fresh DATA frame!
+    let fresh_len = 131_072usize;
+    let mut big_fresh = Vec::with_capacity(fresh_len + 16);
+    let dn2 = frame::encode_header(FrameType::Data, fresh_len as u64, &mut fh).unwrap();
+    big_fresh.extend_from_slice(&fh[..dn2]);
+    big_fresh.extend(core::iter::repeat_n(b'B', fresh_len));
+    let mut got_req = false;
+    let mut got_body = Vec::new();
+    {
+      let mut f = svr.handle_stream(s0, &big_fresh, &mut sc).unwrap();
+      while let Some(frame) = f.next().unwrap() {
+        match frame {
+          Frame::Request(mut hs) => {
+            got_req = true;
+            while hs.next().unwrap().is_some() {}
+          }
+          Frame::Data(chunk) => got_body.extend_from_slice(chunk),
+          _ => {}
+        }
+      }
+    }
+    assert!(got_req);
+    assert_eq!(got_body.len(), 4 + fresh_len);
+    assert_eq!(&got_body[..4], b"head");
+    assert!(got_body[4..].iter().all(|&b| b == b'B'));
+    let _ = &mut cli;
+  }
+
+  // R2-10: Continuous peer insertions generating QpackDecOut feedback on every
+  // poll MUST NOT starve writable application traffic queued in TxRing!
+  {
+    let (_cli, mut svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    svr.provide_stream(StreamRole::Request, s0);
+    let req_fs = [0x00u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a'];
+    let mut req_frame = Vec::new();
+    let mut fh = [0u8; 16];
+    let fn_ = frame::encode_header(FrameType::Headers, req_fs.len() as u64, &mut fh).unwrap();
+    req_frame.extend_from_slice(&fh[..fn_]);
+    req_frame.extend_from_slice(&req_fs);
+    {
+      let mut f = svr.handle_stream(s0, &req_frame, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+      assert!(f.next().unwrap().is_none());
+    }
+    // Queue response HEADERS + DATA on s0 in TxRing; drain QpackEncOut first so
+    // only TxRing (s0) competes with continuous QpackDecOut (stream 11) feedback!
+    let resp: &[(&str, &str)] = &[(":status", "200")];
+    svr.send_response(s0, resp, true).unwrap();
+    svr
+      .send_data_on(s0, crate::backend::copy_from_slice(b"app-payload"))
+      .unwrap();
+    // Set decoder capacity on peer encoder stream (stream 6).
+    let mut init_cap = Vec::new();
+    qpack::push_set_capacity(&mut init_cap, 4096).unwrap();
+    let _ = svr
+      .handle_stream(StreamId::new(6), &init_cap, &mut sc)
+      .unwrap();
+    // Before every poll_transmit, peer feeds a fresh insert so QpackDecOut (11)
+    // ALWAYS has a pending InsertCountIncrement!
+    let mut saw_ring_s0 = false;
+    for step in 0..8u8 {
+      let mut ins = Vec::new();
+      let name = std::format!("x-flood-{step}");
+      qpack::push_insert_literal(&mut ins, name.as_bytes(), b"1").unwrap();
+      let _ = svr.handle_stream(StreamId::new(6), &ins, &mut sc).unwrap();
+      let tx = svr.poll_transmit().unwrap();
+      if tx.kind() == StreamKind::Existing(s0) {
+        saw_ring_s0 = true;
+        break;
+      }
+      let len = tx.bytes().len();
+      svr.consume_transmit(len);
+    }
+    assert!(
+      saw_ring_s0,
+      "continuous QpackDecOut feedback must yield a guaranteed turn to writable TxRing"
+    );
+  }
+}

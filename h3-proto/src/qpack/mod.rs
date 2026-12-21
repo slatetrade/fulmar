@@ -91,6 +91,10 @@ pub enum QpackError {
   /// A dynamic-table index was evicted, out of bounds, or `>= ric`.
   #[error("qpack dynamic table index out of range")]
   BadDynamicIndex,
+  /// A field section would exceed the negotiated `SETTINGS_QPACK_BLOCKED_STREAMS`
+  /// ceiling (RFC 9204 §2.1.2).
+  #[error("qpack blocked streams limit exceeded")]
+  BlockedStreamsExceeded,
   /// A decoded string was not valid UTF-8.
   #[error("qpack string is not valid utf-8")]
   InvalidString,

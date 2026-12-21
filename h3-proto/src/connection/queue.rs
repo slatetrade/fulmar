@@ -877,6 +877,11 @@ pub(crate) struct PurgeSummary {
   /// Whether the stream's push-stream preamble was purged with zero bytes sent.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) purged_unstarted_preamble: bool,
+  /// Non-zero QPACK dynamic section rollback token belonging to an
+  /// already-completed head slot purged from the ring (must be marked
+  /// transmitted so an in-flight peer `SectionAck` is accepted).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) completed_qpack_token: u16,
   /// Non-zero QPACK dynamic section rollback tokens belonging to wholly
   /// unstarted slots purged from the ring.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
@@ -1302,12 +1307,12 @@ impl<B> TxRing<'_, B> {
     completion
   }
 
-  /// Extracts push wire-completion flags (`PUSH_PROMISE` / `MAX_PUSH_ID`) and
-  /// dynamic QPACK section completion from an already-polled head slot that has
-  /// either not recorded a partial write (implicit poll-advances acknowledgment)
-  /// or recorded full consumption. Leaves explicit zero-progress (`consume(0)`)
-  /// and partial-write fronts untouched, and clears the per-slot flags so
-  /// [`reclaim`](Self::reclaim) will not double-apply them.
+  /// Extracts push wire-completion flags (`PUSH_PROMISE` / `MAX_PUSH_ID`) from
+  /// an already-polled head slot that has either not recorded a partial write
+  /// (implicit poll-advances acknowledgment) or recorded full consumption.
+  /// Leaves explicit zero-progress (`consume(0)`), partial-write fronts, and
+  /// `qpack_token` untouched so unrelated inbound reads never permanently mark
+  /// an unconsumed dynamic field section transmitted.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) fn take_front_implicit_completion(&mut self) -> TxCompletion {
     let Some(front) = self.front else {
@@ -1329,12 +1334,26 @@ impl<B> TxRing<'_, B> {
         completion.max_push_id = true;
         slot.is_max_push_id = false;
       }
-      if slot.qpack_token != 0 {
-        completion.qpack_section = Some((sid, slot.qpack_token));
-        slot.qpack_token = 0;
-      }
     }
     completion
+  }
+
+  /// Pure read of `(stream_id, qpack_token)` if the in-flight head slot carries
+  /// an unconsumed dynamic QPACK field section (poll-advances model), without
+  /// mutating the slot so a subsequent `consume(0)` revokes provisional credit.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) fn provisional_front_qpack_section(&self) -> Option<(StreamId, u16)> {
+    let front = self.front?;
+    let slot = self.slots.get(self.head)?;
+    if !slot.tombstone
+      && slot.qpack_token != 0
+      && (!front.consume_seen || front.consumed >= slot_total(slot))
+      && let StreamKind::Existing(sid) = slot.kind
+    {
+      Some((sid, slot.qpack_token))
+    } else {
+      None
+    }
   }
 
   /// Whether a transmit is currently held in `front`.
@@ -1533,7 +1552,9 @@ where
         if slot.qpack_token != 0 {
           let tok = slot.qpack_token;
           slot.qpack_token = 0;
-          if !head_started {
+          if head_completed {
+            summary.completed_qpack_token = tok;
+          } else if !head_started {
             let idx = usize::from(summary.purged_qpack_count);
             if let Some(dst) = summary.purged_qpack_tokens.get_mut(idx) {
               *dst = tok;
