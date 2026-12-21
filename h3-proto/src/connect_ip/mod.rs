@@ -31,6 +31,12 @@ pub const CAPSULE_ADDRESS_REQUEST: u64 = 0x02;
 /// RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` capsule type (`0x03`).
 pub const CAPSULE_ROUTE_ADVERTISEMENT: u64 = 0x03;
 
+/// Maximum number of requested address records accepted in a single RFC 9484
+/// §4.7.2 `ADDRESS_REQUEST` capsule (`64`). Bounds zero-allocation duplicate
+/// `request_id` verification to a small constant number of record comparisons
+/// across all feature tiers (including bare `no_std`).
+pub const MAX_ADDRESS_REQUEST_RECORDS: usize = 64;
+
 /// Errors returned by RFC 9484 `CONNECT-IP` validators and codecs.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -68,6 +74,9 @@ pub enum ConnectIpError {
   /// (RFC 9484 §4.7.2 requires at least one).
   #[error("ADDRESS_REQUEST capsule must contain at least one requested address")]
   EmptyAddressRequest,
+  /// An `ADDRESS_REQUEST` capsule exceeded [`MAX_ADDRESS_REQUEST_RECORDS`].
+  #[error("ADDRESS_REQUEST capsule exceeds maximum supported record count")]
+  TooManyAddressRequests,
   /// Input ended mid-varint or mid-capsule record.
   #[error(transparent)]
   Truncated(#[from] TruncatedDetail),
@@ -136,7 +145,10 @@ where
   let mut is_connect = false;
   let mut protocol_ok = false;
   let mut scheme_ok = false;
+  let mut authority: Option<&'a str> = None;
   let mut authority_ok = false;
+  let mut host: Option<&'a str> = None;
+  let mut dup_host = false;
   let mut path_ok = false;
   let mut seen_capsule_proto = false;
   let mut forbidden_capsule_hdr = false;
@@ -150,7 +162,17 @@ where
       ":method" => is_connect = value == "CONNECT",
       ":protocol" => protocol_ok = value == PROTOCOL,
       ":scheme" => scheme_ok = value == "https" || value == "http",
-      ":authority" => authority_ok = http_semantics::grammar::is_valid_authority(value),
+      ":authority" => {
+        authority = Some(value);
+        authority_ok = http_semantics::grammar::is_valid_authority(value);
+      }
+      "host" => {
+        if host.is_some() {
+          dup_host = true;
+        } else {
+          host = Some(value);
+        }
+      }
       ":path" => path_ok = http_semantics::grammar::is_valid_path_and_query(value),
       "capsule-protocol" => {
         if seen_capsule_proto {
@@ -168,7 +190,10 @@ where
   scan
     .finish(MessageKind::Request)
     .map_err(|_| ConnectIpError::InvalidRequest)?;
-  if forbidden_capsule_hdr || !(is_connect && protocol_ok && scheme_ok && authority_ok && path_ok) {
+  if forbidden_capsule_hdr
+    || !(is_connect && protocol_ok && scheme_ok && authority_ok && path_ok)
+    || !capsule::host_matches_authority(authority, host, dup_host)
+  {
     return Err(ConnectIpError::InvalidRequest);
   }
   Ok(())
@@ -686,9 +711,10 @@ fn contains_request_id(encoded: &[u8], target: u64) -> bool {
 /// `out`, returning bytes written.
 ///
 /// Rejects empty iterators with [`ConnectIpError::EmptyAddressRequest`], zero
-/// request IDs with [`ConnectIpError::InvalidRequestId`], and duplicate request
-/// IDs within the capsule with [`ConnectIpError::DuplicateRequestId`] per
-/// RFC 9484 §4.7.2.
+/// request IDs with [`ConnectIpError::InvalidRequestId`], duplicate request
+/// IDs within the capsule with [`ConnectIpError::DuplicateRequestId`], and
+/// capsules exceeding [`MAX_ADDRESS_REQUEST_RECORDS`] with
+/// [`ConnectIpError::TooManyAddressRequests`] per RFC 9484 §4.7.2.
 pub fn encode_address_request<I>(addresses: I, out: &mut [u8]) -> Result<usize, ConnectIpError>
 where
   I: IntoIterator<Item = RequestedAddress>,
@@ -696,6 +722,9 @@ where
   let mut at = 0usize;
   let mut count = 0usize;
   for addr in addresses {
+    if count >= MAX_ADDRESS_REQUEST_RECORDS {
+      return Err(ConnectIpError::TooManyAddressRequests);
+    }
     if addr.request_id == 0 {
       return Err(ConnectIpError::InvalidRequestId);
     }
@@ -717,6 +746,7 @@ where
 pub struct AddressRequestIter<'a> {
   payload: &'a [u8],
   pos: usize,
+  count: usize,
   failed: bool,
 }
 
@@ -724,7 +754,9 @@ pub struct AddressRequestIter<'a> {
 /// zero-allocation iterator of [`RequestedAddress`] records.
 ///
 /// Rejects empty payloads immediately with
-/// [`ConnectIpError::EmptyAddressRequest`].
+/// [`ConnectIpError::EmptyAddressRequest`]. Caps total records per capsule at
+/// [`MAX_ADDRESS_REQUEST_RECORDS`] so duplicate-ID verification stays bounded
+/// in constant time without heap allocation.
 #[inline]
 pub const fn decode_address_request(
   payload: &[u8],
@@ -735,6 +767,7 @@ pub const fn decode_address_request(
   Ok(AddressRequestIter {
     payload,
     pos: 0,
+    count: 0,
     failed: false,
   })
 }
@@ -745,6 +778,10 @@ impl Iterator for AddressRequestIter<'_> {
   fn next(&mut self) -> Option<Self::Item> {
     if self.failed || self.pos >= self.payload.len() {
       return None;
+    }
+    if self.count >= MAX_ADDRESS_REQUEST_RECORDS {
+      self.failed = true;
+      return Some(Err(ConnectIpError::TooManyAddressRequests));
     }
     let rest = self.payload.get(self.pos..).unwrap_or(&[]);
     match decode_ip_prefix_record(rest) {
@@ -757,6 +794,7 @@ impl Iterator for AddressRequestIter<'_> {
           self.failed = true;
           return Some(Err(ConnectIpError::DuplicateRequestId));
         }
+        self.count = self.count.saturating_add(1);
         self.pos = self.pos.saturating_add(consumed);
         Some(Ok(RequestedAddress {
           request_id,
@@ -801,52 +839,76 @@ const fn range_follows_strictly(prev: IpAddressRange, cur: IpAddressRange) -> bo
   }
 }
 
-/// Checks whether IPv4 range `[s, e]` overlaps any already-encoded IPv4
-/// wildcard (`ip_protocol == 0`) range in `encoded_wc` (`10`-byte records).
-fn overlaps_v4_wildcard(encoded_wc: &[u8], s: u32, e: u32) -> bool {
-  let mut pos = 0usize;
-  while pos.saturating_add(10) <= encoded_wc.len() {
-    let ws = encoded_wc
-      .get(pos.saturating_add(1)..pos.saturating_add(5))
-      .and_then(|b| <[u8; 4]>::try_from(b).ok())
-      .map(u32::from_be_bytes);
-    let we = encoded_wc
+/// Checks whether IPv4 range `[s, e]` overlaps any already-encoded sorted,
+/// disjoint IPv4 wildcard (`ip_protocol == 0`) range in `encoded_wc` (`count`
+/// fixed `10`-byte records) in `O(log count)` time.
+fn overlaps_v4_wildcard(encoded_wc: &[u8], count: usize, s: u32, e: u32) -> bool {
+  let mut lo = 0usize;
+  let mut hi = count;
+  while lo < hi {
+    let mid = lo.saturating_add(hi.saturating_sub(lo) >> 1);
+    let pos = mid.saturating_mul(10);
+    let Some(we) = encoded_wc
       .get(pos.saturating_add(5)..pos.saturating_add(9))
       .and_then(|b| <[u8; 4]>::try_from(b).ok())
-      .map(u32::from_be_bytes);
-    if let (Some(ws), Some(we)) = (ws, we)
-      && s <= we
-      && e >= ws
-    {
-      return true;
+      .map(u32::from_be_bytes)
+    else {
+      return false;
+    };
+    if we < s {
+      lo = mid.saturating_add(1);
+    } else {
+      hi = mid;
     }
-    pos = pos.saturating_add(10);
   }
-  false
+  if lo >= count {
+    return false;
+  }
+  let pos = lo.saturating_mul(10);
+  let Some(ws) = encoded_wc
+    .get(pos.saturating_add(1)..pos.saturating_add(5))
+    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+    .map(u32::from_be_bytes)
+  else {
+    return false;
+  };
+  ws <= e
 }
 
-/// Checks whether IPv6 range `[s, e]` overlaps any already-encoded IPv6
-/// wildcard (`ip_protocol == 0`) range in `encoded_wc` (`34`-byte records).
-fn overlaps_v6_wildcard(encoded_wc: &[u8], s: u128, e: u128) -> bool {
-  let mut pos = 0usize;
-  while pos.saturating_add(34) <= encoded_wc.len() {
-    let ws = encoded_wc
-      .get(pos.saturating_add(1)..pos.saturating_add(17))
-      .and_then(|b| <[u8; 16]>::try_from(b).ok())
-      .map(u128::from_be_bytes);
-    let we = encoded_wc
+/// Checks whether IPv6 range `[s, e]` overlaps any already-encoded sorted,
+/// disjoint IPv6 wildcard (`ip_protocol == 0`) range in `encoded_wc` (`count`
+/// fixed `34`-byte records) in `O(log count)` time.
+fn overlaps_v6_wildcard(encoded_wc: &[u8], count: usize, s: u128, e: u128) -> bool {
+  let mut lo = 0usize;
+  let mut hi = count;
+  while lo < hi {
+    let mid = lo.saturating_add(hi.saturating_sub(lo) >> 1);
+    let pos = mid.saturating_mul(34);
+    let Some(we) = encoded_wc
       .get(pos.saturating_add(17)..pos.saturating_add(33))
       .and_then(|b| <[u8; 16]>::try_from(b).ok())
-      .map(u128::from_be_bytes);
-    if let (Some(ws), Some(we)) = (ws, we)
-      && s <= we
-      && e >= ws
-    {
-      return true;
+      .map(u128::from_be_bytes)
+    else {
+      return false;
+    };
+    if we < s {
+      lo = mid.saturating_add(1);
+    } else {
+      hi = mid;
     }
-    pos = pos.saturating_add(34);
   }
-  false
+  if lo >= count {
+    return false;
+  }
+  let pos = lo.saturating_mul(34);
+  let Some(ws) = encoded_wc
+    .get(pos.saturating_add(1)..pos.saturating_add(17))
+    .and_then(|b| <[u8; 16]>::try_from(b).ok())
+    .map(u128::from_be_bytes)
+  else {
+    return false;
+  };
+  ws <= e
 }
 
 /// Encodes an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` capsule payload (`0x03`)
@@ -855,7 +917,7 @@ fn overlaps_v6_wildcard(encoded_wc: &[u8], s: u128, e: u128) -> bool {
 /// Enforces ascending `(ip_version, ip_protocol)` ordering, strict address
 /// separation (`prev.end < cur.start`) within each group, and rejects
 /// outbound overlaps between wildcard (`ip_protocol == 0`) and specific
-/// protocols of the same address family.
+/// protocols of the same address family in `O(log N)` per range.
 pub fn encode_route_advertisement<I>(ranges: I, out: &mut [u8]) -> Result<usize, ConnectIpError>
 where
   I: IntoIterator<Item = IpAddressRange>,
@@ -864,8 +926,10 @@ where
   let out_len = out.len();
   let mut prev: Option<IpAddressRange> = None;
   let mut v4_wc_end = 0usize;
+  let mut v4_wc_count = 0usize;
   let mut v6_wc_start: Option<usize> = None;
   let mut v6_wc_end = 0usize;
+  let mut v6_wc_count = 0usize;
   for range in ranges {
     if let Some(p) = prev
       && !range_follows_strictly(p, range)
@@ -874,10 +938,11 @@ where
     }
     match (range.start, range.end) {
       (IpAddr::V4(s), IpAddr::V4(e)) => {
-        if range.ip_protocol != 0 && v4_wc_end > 0 {
+        if range.ip_protocol != 0 && v4_wc_count > 0 {
           let wc = out.get(..v4_wc_end).unwrap_or(&[]);
           if overlaps_v4_wildcard(
             wc,
+            v4_wc_count,
             u32::from_be_bytes(s.octets()),
             u32::from_be_bytes(e.octets()),
           ) {
@@ -887,12 +952,13 @@ where
       }
       (IpAddr::V6(s), IpAddr::V6(e)) => {
         if range.ip_protocol != 0
+          && v6_wc_count > 0
           && let Some(start) = v6_wc_start
-          && v6_wc_end > start
         {
           let wc = out.get(start..v6_wc_end).unwrap_or(&[]);
           if overlaps_v6_wildcard(
             wc,
+            v6_wc_count,
             u128::from_be_bytes(s.octets()),
             u128::from_be_bytes(e.octets()),
           ) {
@@ -928,6 +994,7 @@ where
         }
         if range.ip_protocol == 0 {
           v4_wc_end = end;
+          v4_wc_count = v4_wc_count.saturating_add(1);
         }
       }
       (IpAddr::V6(s), IpAddr::V6(e)) => {
@@ -949,6 +1016,7 @@ where
         if range.ip_protocol == 0 {
           v6_wc_start.get_or_insert(at);
           v6_wc_end = end;
+          v6_wc_count = v6_wc_count.saturating_add(1);
         }
       }
       _ => return Err(ConnectIpError::InvalidAddressRange),

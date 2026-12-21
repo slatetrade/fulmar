@@ -56,6 +56,45 @@ fn connect_ip_request_and_response_validation() {
       Err(ConnectIpError::InvalidResponse)
     );
   }
+
+  // RFC 9114 §4.3.1: Host matching :authority is accepted; conflicting, empty,
+  // or duplicate Host is rejected.
+  assert_eq!(
+    validate_connect_ip_request([
+      (":method", "CONNECT"),
+      (":protocol", "connect-ip"),
+      (":scheme", "https"),
+      (":authority", "vpn.example"),
+      (":path", "/ip"),
+      ("host", "vpn.example"),
+    ]),
+    Ok(())
+  );
+  for bad_host in ["other.example", ""] {
+    assert_eq!(
+      validate_connect_ip_request([
+        (":method", "CONNECT"),
+        (":protocol", "connect-ip"),
+        (":scheme", "https"),
+        (":authority", "vpn.example"),
+        (":path", "/ip"),
+        ("host", bad_host),
+      ]),
+      Err(ConnectIpError::InvalidRequest)
+    );
+  }
+  assert_eq!(
+    validate_connect_ip_request([
+      (":method", "CONNECT"),
+      (":protocol", "connect-ip"),
+      (":scheme", "https"),
+      (":authority", "vpn.example"),
+      (":path", "/ip"),
+      ("host", "vpn.example"),
+      ("host", "vpn.example"),
+    ]),
+    Err(ConnectIpError::InvalidRequest)
+  );
 }
 
 #[test]
@@ -170,6 +209,39 @@ fn address_assign_and_request_codecs_validate_prefixes_and_host_bits() {
   assert_eq!(dup_it.next(), Some(Ok(req7_a)));
   assert_eq!(dup_it.next(), Some(Err(ConnectIpError::DuplicateRequestId)));
   assert_eq!(dup_it.next(), None);
+
+  // Bounded record count: MAX_ADDRESS_REQUEST_RECORDS (64) succeeds; 65th fails
+  // on both encode and decode to prevent quadratic duplicate scans.
+  let exact_64 = (1u64..=(MAX_ADDRESS_REQUEST_RECORDS as u64))
+    .map(|id| RequestedAddress::new(id, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 32).unwrap());
+  let mut big_buf = [0u8; 1024];
+  let n64 = encode_address_request(exact_64, &mut big_buf).unwrap();
+  let mut it64 = decode_address_request(&big_buf[..n64]).unwrap();
+  let mut seen64 = 0usize;
+  for res in it64 {
+    assert!(res.is_ok());
+    seen64 += 1;
+  }
+  assert_eq!(seen64, MAX_ADDRESS_REQUEST_RECORDS);
+
+  let over_65 = (1u64..=((MAX_ADDRESS_REQUEST_RECORDS + 1) as u64))
+    .map(|id| RequestedAddress::new(id, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 32).unwrap());
+  assert_eq!(
+    encode_address_request(over_65, &mut big_buf),
+    Err(ConnectIpError::TooManyAddressRequests)
+  );
+  // Append one extra distinct record (ID 65) onto the valid 64-record wire -> decode stops at 65th.
+  let extra = RequestedAddress::new(65, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 32).unwrap();
+  let nextra = encode_address_request([extra], &mut big_buf[n64..]).unwrap();
+  let mut it65 = decode_address_request(&big_buf[..n64 + nextra]).unwrap();
+  for _ in 0..MAX_ADDRESS_REQUEST_RECORDS {
+    assert!(it65.next().unwrap().is_ok());
+  }
+  assert_eq!(
+    it65.next(),
+    Some(Err(ConnectIpError::TooManyAddressRequests))
+  );
+  assert_eq!(it65.next(), None);
 
   // Invalid IP version (e.g. 5) rejected on decode.
   let bad_ver = [0x00u8, 5, 0, 0, 0, 0, 32];
@@ -302,21 +374,35 @@ fn route_advertisement_codec_validates_ordering_and_versions() {
     Some(Err(ConnectIpError::InvalidAddressRange))
   );
 
-  // 4. Outbound wildcard protocol (0) overlapping a specific protocol rejected.
-  let wc = IpAddressRange::new(
+  // 4. Outbound wildcard protocol (0) overlapping a specific protocol rejected
+  //    (tested across multiple disjoint wildcard ranges for binary search).
+  let wc1 = IpAddressRange::new(
     IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
     IpAddr::V4(Ipv4Addr::new(10, 0, 0, 255)),
     0,
   )
   .unwrap();
-  let overlap_tcp = IpAddressRange::new(
-    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)),
-    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20)),
+  let wc2 = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(10, 0, 2, 0)),
+    IpAddr::V4(Ipv4Addr::new(10, 0, 2, 255)),
+    0,
+  )
+  .unwrap();
+  let gap_tcp = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+    IpAddr::V4(Ipv4Addr::new(10, 0, 1, 20)),
     6,
   )
   .unwrap();
+  let overlap_tcp = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(10, 0, 2, 10)),
+    IpAddr::V4(Ipv4Addr::new(10, 0, 2, 20)),
+    6,
+  )
+  .unwrap();
+  assert!(encode_route_advertisement([wc1, wc2, gap_tcp], &mut buf).is_ok());
   assert_eq!(
-    encode_route_advertisement([wc, overlap_tcp], &mut buf),
+    encode_route_advertisement([wc1, wc2, overlap_tcp], &mut buf),
     Err(ConnectIpError::InvalidAddressRange)
   );
 }

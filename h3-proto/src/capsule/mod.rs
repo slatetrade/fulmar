@@ -465,6 +465,31 @@ pub(crate) fn is_valid_capsule_2xx_status(status: &str) -> bool {
     && status != "206"
 }
 
+/// Validates RFC 9114 §4.3.1 authority/`Host` consistency on Extended CONNECT
+/// requests: `:authority` must be present and non-empty, `host` must not be
+/// duplicated, and when `host` is present it must be non-empty and match
+/// `:authority` identically.
+#[inline]
+pub(crate) fn host_matches_authority(
+  authority: Option<&str>,
+  host: Option<&str>,
+  dup_host: bool,
+) -> bool {
+  if dup_host {
+    return false;
+  }
+  let Some(auth) = authority else {
+    return false;
+  };
+  if auth.is_empty() {
+    return false;
+  }
+  match host {
+    Some(h) => !h.is_empty() && h == auth,
+    None => true,
+  }
+}
+
 /// Lazily growing heap buffer for [`CapsuleDecoder::new`] that never panics on
 /// huge `max_payload_len` ceilings and grows fallibly via `try_reserve_exact`
 /// only when split recognized capsule bytes arrive.

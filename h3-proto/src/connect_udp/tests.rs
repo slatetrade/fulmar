@@ -102,6 +102,45 @@ fn connect_udp_request_and_response_validation() {
       Err(ConnectUdpError::InvalidResponse)
     );
   }
+
+  // RFC 9114 §4.3.1: Host matching :authority is accepted; conflicting, empty,
+  // or duplicate Host is rejected.
+  assert_eq!(
+    validate_connect_udp_request([
+      (":method", "CONNECT"),
+      (":protocol", "connect-udp"),
+      (":scheme", "https"),
+      (":authority", "proxy.example"),
+      (":path", "/.well-known/masque/udp/192.0.2.6/443/"),
+      ("host", "proxy.example"),
+    ]),
+    Ok(())
+  );
+  for bad_host in ["other.example", ""] {
+    assert_eq!(
+      validate_connect_udp_request([
+        (":method", "CONNECT"),
+        (":protocol", "connect-udp"),
+        (":scheme", "https"),
+        (":authority", "proxy.example"),
+        (":path", "/.well-known/masque/udp/192.0.2.6/443/"),
+        ("host", bad_host),
+      ]),
+      Err(ConnectUdpError::InvalidRequest)
+    );
+  }
+  assert_eq!(
+    validate_connect_udp_request([
+      (":method", "CONNECT"),
+      (":protocol", "connect-udp"),
+      (":scheme", "https"),
+      (":authority", "proxy.example"),
+      (":path", "/.well-known/masque/udp/192.0.2.6/443/"),
+      ("host", "proxy.example"),
+      ("host", "proxy.example"),
+    ]),
+    Err(ConnectUdpError::InvalidRequest)
+  );
 }
 
 #[test]
@@ -115,6 +154,10 @@ fn well_known_masque_udp_path_parsing() {
     Ok(("example.com", 53))
   );
   assert_eq!(
+    parse_well_known_masque_udp_path("/.well-known/masque/udp/example.org/00443/"),
+    Ok(("example.org", 443))
+  );
+  assert_eq!(
     parse_well_known_masque_udp_path("/.well-known/masque/udp/2001%3Adb8%3A%3A1/65535/"),
     Ok(("2001%3Adb8%3A%3A1", 65535))
   );
@@ -123,7 +166,7 @@ fn well_known_masque_udp_path_parsing() {
     "/.well-known/masque/udp/192.0.2.6/443",
     "/.well-known/masque/udp//443/",
     "/.well-known/masque/udp/192.0.2.6/0/",
-    "/.well-known/masque/udp/192.0.2.6/0443/",
+    "/.well-known/masque/udp/192.0.2.6/000/",
     "/.well-known/masque/udp/192.0.2.6/65536/",
     "/.well-known/masque/udp/192.0.2.6/443/extra/",
     "/.well-known/masque/udp/192.0.2.6/443/?q=1",

@@ -131,7 +131,10 @@ where
   let mut is_connect = false;
   let mut protocol_ok = false;
   let mut scheme_ok = false;
+  let mut authority: Option<&'a str> = None;
   let mut authority_ok = false;
+  let mut host: Option<&'a str> = None;
+  let mut dup_host = false;
   let mut path_ok = false;
   let mut seen_capsule_proto = false;
   let mut forbidden_capsule_hdr = false;
@@ -145,7 +148,17 @@ where
       ":method" => is_connect = value == "CONNECT",
       ":protocol" => protocol_ok = value == PROTOCOL,
       ":scheme" => scheme_ok = value == "https" || value == "http",
-      ":authority" => authority_ok = http_semantics::grammar::is_valid_authority(value),
+      ":authority" => {
+        authority = Some(value);
+        authority_ok = http_semantics::grammar::is_valid_authority(value);
+      }
+      "host" => {
+        if host.is_some() {
+          dup_host = true;
+        } else {
+          host = Some(value);
+        }
+      }
       ":path" => path_ok = http_semantics::grammar::is_valid_path_and_query(value),
       "capsule-protocol" => {
         if seen_capsule_proto {
@@ -163,7 +176,10 @@ where
   scan
     .finish(MessageKind::Request)
     .map_err(|_| ConnectUdpError::InvalidRequest)?;
-  if forbidden_capsule_hdr || !(is_connect && protocol_ok && scheme_ok && authority_ok && path_ok) {
+  if forbidden_capsule_hdr
+    || !(is_connect && protocol_ok && scheme_ok && authority_ok && path_ok)
+    || !capsule::host_matches_authority(authority, host, dup_host)
+  {
     return Err(ConnectUdpError::InvalidRequest);
   }
   Ok(())
@@ -220,8 +236,9 @@ where
 /// `{target_host}` segment and numeric UDP port (`1..=65535`).
 ///
 /// Enforces the exact prefix and trailing `/`, rejects query/fragment suffixes,
-/// empty hosts, extra path segments, invalid percent-escapes, port `0`, and
-/// leading zeros on ports. Percent-encoded IPv6 addresses (e.g.
+/// empty hosts, extra path segments, invalid percent-escapes, and port `0` or
+/// ports above `65535`. Leading decimal zeros (e.g. `00443`) are accepted per
+/// RFC 9298 §3 / RFC 3986 §3.2.3. Percent-encoded IPv6 addresses (e.g.
 /// `2001%3Adb8%3A%3A1`) are accepted as valid `{target_host}` segments per
 /// RFC 9298 §3.1.
 pub fn parse_well_known_masque_udp_path(path: &str) -> Result<(&str, u16), ConnectUdpError> {
@@ -292,9 +309,11 @@ fn is_valid_target_host_segment(bytes: &[u8]) -> bool {
   true
 }
 
-/// Parses a canonical decimal UDP port (`1..=65535`, no leading zeros).
+/// Parses a non-empty decimal UDP port (`1..=65535`, RFC 9298 §3 / RFC 3986
+/// §3.2.3). Leading decimal zeros are accepted; port `0` and values above
+/// `65535` are rejected.
 fn parse_udp_port(bytes: &[u8]) -> Result<u16, ConnectUdpError> {
-  if bytes.is_empty() || bytes.first() == Some(&b'0') {
+  if bytes.is_empty() {
     return Err(ConnectUdpError::InvalidTargetPath);
   }
   let mut port: u16 = 0;

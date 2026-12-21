@@ -16958,9 +16958,127 @@ fn h3_datagram_codex_r2_protocol_eligibility_rejection_negotiation_and_budget() 
   let s_close = StreamId::new(12);
   h.client.open_request(s_close, udp_req).unwrap();
   assert_eq!(h.client.max_datagram_payload_size(s_close), Some(1198));
+  // encode_datagram works through a shared `&Connection` reference.
+  let shared_ref: &Connection<'_, '_, '_, '_, '_, Client, General> = &h.client;
+  let mut enc_out = [0u8; 16];
+  assert_eq!(
+    shared_ref.encode_datagram(s_close, b"\x00ok", &mut enc_out),
+    Ok(4)
+  );
   h.client.close();
   assert!(!h.client.can_send_datagrams());
   assert_eq!(h.client.max_datagram_payload_size(s_close), None);
+}
+
+#[test]
+fn h3_tunnel_allows_optimistic_capsules_for_connect_udp_and_ip_only() {
+  // Helper: craft coalesced [HEADERS(req)][DATA(DATAGRAM capsule)] bytes.
+  let build_coalesced = |req: &[(&str, &str)]| -> Vec<u8> {
+    let mut qbuf = [0u8; 256];
+    let qlen = crate::qpack::encode_field_section(req.iter().copied(), &mut qbuf).unwrap();
+    let mut out = Vec::new();
+    let mut fh = [0u8; 16];
+    let flen =
+      crate::frame::encode_header(crate::frame::FrameType::Headers, qlen as u64, &mut fh).unwrap();
+    out.extend_from_slice(&fh[..flen]);
+    out.extend_from_slice(&qbuf[..qlen]);
+    let mut cap = [0u8; 32];
+    let clen = crate::capsule::encode_datagram_capsule(b"\x00opt-pkt", &mut cap).unwrap();
+    let dlen =
+      crate::frame::encode_header(crate::frame::FrameType::Data, clen as u64, &mut fh).unwrap();
+    out.extend_from_slice(&fh[..dlen]);
+    out.extend_from_slice(&cap[..clen]);
+    out
+  };
+
+  let udp_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+    crate::capsule::CAPSULE_PROTOCOL_HEADER,
+  ];
+  let ip_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-ip"),
+    (":scheme", "https"),
+    (":authority", "vpn.example"),
+    (":path", "/ip"),
+    crate::capsule::CAPSULE_PROTOCOL_HEADER,
+  ];
+  let ws_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "websocket"),
+    (":scheme", "https"),
+    (":authority", "ws.example"),
+    (":path", "/chat"),
+  ];
+  let mut scratch = [0u8; 512];
+
+  // 1. CONNECT-UDP and CONNECT-IP in Tunnel mode accept coalesced optimistic
+  //    capsule DATA on both live iteration and drop-drain before accept_with.
+  for req in [udp_req, ip_req] {
+    let wire = build_coalesced(req);
+    let mut srv = Connection::<Server, Tunnel>::new();
+    srv.start().unwrap();
+    while srv.poll_transmit().is_some() {}
+    srv.provide_stream(StreamRole::Request, StreamId::new(0));
+    let mut got_data = Vec::new();
+    {
+      let mut frames = srv
+        .handle_stream(StreamId::new(0), &wire, &mut scratch)
+        .unwrap();
+      assert!(matches!(frames.next().unwrap(), Some(Frame::Request(_))));
+      match frames.next().unwrap() {
+        Some(Frame::Data(chunk)) => got_data.extend_from_slice(chunk),
+        other => panic!(
+          "expected optimistic capsule Frame::Data, got {:?}",
+          other.is_some()
+        ),
+      }
+      assert!(frames.next().unwrap().is_none());
+    }
+    assert!(!srv.is_failed());
+    let mut cap_buf = [0u8; 32];
+    let mut dec = crate::capsule::CapsuleDecoder::with_buffer(
+      &mut cap_buf[..],
+      crate::capsule::CapsuleFilter::DatagramOnly,
+    );
+    let mut items = dec.feed(&got_data);
+    let cap = items.next().unwrap().expect("decoded optimistic capsule");
+    assert_eq!(cap.payload(), b"\x00opt-pkt");
+    assert!(items.next().unwrap().is_none());
+    assert_eq!(dec.fin(), Ok(()));
+
+    // Drop-drain path also does not falsely fail on optimistic capsule DATA.
+    let mut srv_drop = Connection::<Server, Tunnel>::new();
+    srv_drop.start().unwrap();
+    while srv_drop.poll_transmit().is_some() {}
+    srv_drop.provide_stream(StreamRole::Request, StreamId::new(0));
+    {
+      let _frames = srv_drop
+        .handle_stream(StreamId::new(0), &wire, &mut scratch)
+        .unwrap();
+    }
+    assert!(!srv_drop.is_failed());
+  }
+
+  // 2. Non-datagram Tunnel protocol ("websocket") still rejects premature
+  //    coalesced DATA with H3_MESSAGE_ERROR.
+  let ws_wire = build_coalesced(ws_req);
+  let mut srv_ws = Connection::<Server, Tunnel>::new();
+  srv_ws.start().unwrap();
+  while srv_ws.poll_transmit().is_some() {}
+  srv_ws.provide_stream(StreamRole::Request, StreamId::new(0));
+  {
+    let mut frames = srv_ws
+      .handle_stream(StreamId::new(0), &ws_wire, &mut scratch)
+      .unwrap();
+    assert!(matches!(frames.next().unwrap(), Some(Frame::Request(_))));
+    assert_eq!(frames.next().err(), Some(H3Error::MessageError));
+  }
+  assert!(srv_ws.is_failed());
 }
 
 #[test]
