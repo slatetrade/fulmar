@@ -1585,6 +1585,15 @@ enum OriginPhase {
   Body,
 }
 
+/// Sentinel `CtrlCur::Origin::src_idx` indicating the in-flight entry's bytes
+/// are staged directly in `payload[pending_len..cap]` with bounded overflow in
+/// the inactive `ControlState::hdr_buf`.
+const ORIGIN_STAGE_DIRECT: u8 = 0xfe;
+
+/// Sentinel `CtrlCur::Origin::src_idx` indicating the in-flight entry exceeded
+/// retained prefix + scratch + `hdr_buf` spill storage.
+const ORIGIN_STAGE_LOST: u8 = 0xff;
+
 /// The frame currently being consumed on the peer control stream (after its
 /// header has been parsed).
 enum CtrlCur {
@@ -1611,6 +1620,7 @@ enum CtrlCur {
     pending_len: u16,
     entry_len: u16,
     entry_pos: u16,
+    prefix_len: u16,
     dup_mask: u64,
     readvertised_mask: u64,
     validator: OriginValidator,
@@ -1618,7 +1628,7 @@ enum CtrlCur {
     frame_entries: u8,
     phase: OriginPhase,
     len_hi: u8,
-    staged: bool,
+    src_idx: u8,
   },
   /// Accumulating an RFC 9218 `PRIORITY_UPDATE` frame's payload into
   /// `payload[..acc]` (server peer control stream only).
@@ -1880,7 +1890,15 @@ impl<B> ControlState<'_, B> {
     }
     let target_bytes = target.as_bytes();
     let orig_len = usize::from(self.origin_len);
-    let payload = self.payload.as_mut();
+    let Self {
+      origin_len,
+      origin_count,
+      cur,
+      hdr_buf,
+      payload,
+      ..
+    } = self;
+    let payload = payload.as_mut();
     let Some(committed) = payload.get(..orig_len) else {
       return false;
     };
@@ -1908,15 +1926,16 @@ impl<B> ControlState<'_, B> {
       return false;
     };
 
-    match &mut self.cur {
+    match cur {
       CtrlCur::Origin {
         pending_len,
         entry_pos,
+        prefix_len,
         dup_mask,
         readvertised_mask,
         pending_count,
         phase,
-        staged,
+        src_idx,
         ..
       } => {
         let p_len = usize::from(*pending_len);
@@ -1944,71 +1963,102 @@ impl<B> ControlState<'_, B> {
             let new_idx = u32::from(pending_count.saturating_sub(1));
             *dup_mask |= 1u64.checked_shl(new_idx).unwrap_or(0);
           }
-          self.origin_len = self.origin_len.saturating_sub(rm_width_u16);
-          self.origin_count = self.origin_count.saturating_sub(1);
+          if *src_idx < ORIGIN_STAGE_DIRECT {
+            let cur_src = u32::from(*src_idx);
+            if cur_src == rm_idx {
+              *src_idx = pending_count.saturating_sub(1);
+            } else if cur_src > rm_idx {
+              *src_idx = src_idx.saturating_sub(1);
+            }
+          }
+          *origin_len = origin_len.saturating_sub(rm_width_u16);
+          *origin_count = origin_count.saturating_sub(1);
         } else {
           let cap = payload.len().min(origin::MAX_ORIGIN_PAYLOAD_LEN);
+          let old_slack = cap.saturating_sub(p_len);
           let new_p_len = p_len.saturating_sub(rm_width);
+          let new_slack = cap.saturating_sub(new_p_len);
           let e_pos = usize::from(*entry_pos);
-          if matches!(phase, OriginPhase::Body) && *staged {
-            let tail = p_len.saturating_add(e_pos);
+          if matches!(phase, OriginPhase::Body) && *src_idx == ORIGIN_STAGE_DIRECT {
+            let in_scratch = e_pos.min(old_slack);
+            let in_hdr = e_pos.saturating_sub(old_slack);
+            let tail = p_len.saturating_add(in_scratch);
             if rm_end < tail && payload.get(..tail).is_some() {
               payload.copy_within(rm_end..tail, rm_start);
             }
-          } else if matches!(phase, OriginPhase::Body) && !*staged {
-            if matched_removed
-              && let Some(region) = payload.get_mut(rm_start..p_len)
-              && rm_width <= region.len()
-            {
-              // Rotate the removed record to `new_p_len..p_len`, then strip its
-              // 2-byte length prefix so `payload[new_p_len..new_p_len + e_pos]`
-              // holds the exact body prefix for the in-flight entry.
-              region.rotate_left(rm_width);
-              let body_src = new_p_len.saturating_add(2);
-              let body_end = body_src.saturating_add(e_pos);
-              if body_end <= p_len {
-                payload.copy_within(body_src..body_end, new_p_len);
-                *staged = true;
+            let free = new_slack.saturating_sub(in_scratch);
+            pull_origin_hdr_spill(
+              payload,
+              new_p_len.saturating_add(in_scratch),
+              free,
+              hdr_buf,
+              in_hdr,
+            );
+          } else if matches!(phase, OriginPhase::Body) && *src_idx < ORIGIN_STAGE_DIRECT {
+            let pref = usize::from(*prefix_len);
+            let suffix_len = e_pos.saturating_sub(pref);
+            let suf_scratch = suffix_len.min(old_slack);
+            let suf_hdr = suffix_len.saturating_sub(old_slack);
+            let cur_src = u32::from(*src_idx);
+            if cur_src == rm_idx {
+              // Removing the entry that holds our matched prefix: rotate its
+              // record to `new_p_len..p_len` (guaranteed >= `pref + 2`),
+              // materialize `[prefix][suf_scratch]` into `new_scratch`, and
+              // pull `suf_hdr` from `hdr_buf` behind it.
+              if let Some(region) = payload.get_mut(rm_start..p_len)
+                && rm_width <= region.len()
+              {
+                region.rotate_left(rm_width);
+                let body_src = new_p_len.saturating_add(2);
+                let body_end = body_src.saturating_add(pref);
+                if body_end <= p_len {
+                  if pref > 0 {
+                    payload.copy_within(body_src..body_end, new_p_len);
+                  }
+                  let suf_src_end = p_len.saturating_add(suf_scratch);
+                  if suf_scratch > 0 && suf_src_end <= cap {
+                    payload.copy_within(p_len..suf_src_end, new_p_len.saturating_add(pref));
+                  }
+                  let in_scratch = pref.saturating_add(suf_scratch);
+                  let free = new_slack.saturating_sub(in_scratch);
+                  pull_origin_hdr_spill(
+                    payload,
+                    new_p_len.saturating_add(in_scratch),
+                    free,
+                    hdr_buf,
+                    suf_hdr,
+                  );
+                  *src_idx = ORIGIN_STAGE_DIRECT;
+                  *prefix_len = 0;
+                } else {
+                  *src_idx = ORIGIN_STAGE_LOST;
+                }
+              } else {
+                *src_idx = ORIGIN_STAGE_LOST;
               }
             } else {
-              if rm_end < p_len && payload.get(..p_len).is_some() {
-                payload.copy_within(rm_end..p_len, rm_start);
+              if cur_src > rm_idx {
+                *src_idx = src_idx.saturating_sub(1);
               }
-              if *dup_mask != 0 && new_p_len.saturating_add(e_pos) <= cap {
-                // A surviving retained entry matches the entire received prefix;
-                // copy its body prefix into `payload[new_p_len..new_p_len + e_pos]`.
-                let target_idx = dup_mask.trailing_zeros();
-                let mut walk = 0usize;
-                let mut cur_idx = 0u32;
-                let mut src_start: Option<usize> = None;
-                while walk < new_p_len {
-                  let rest = payload.get(walk..new_p_len).unwrap_or(&[]);
-                  let Ok((consumed, _)) = origin::decode_origin_entry(rest) else {
-                    break;
-                  };
-                  if cur_idx == target_idx {
-                    src_start = Some(walk);
-                    break;
-                  }
-                  walk = walk.saturating_add(consumed);
-                  cur_idx = cur_idx.saturating_add(1);
-                }
-                if let Some(src) = src_start {
-                  let body_src = src.saturating_add(2);
-                  let body_end = body_src.saturating_add(e_pos);
-                  if body_end <= new_p_len {
-                    payload.copy_within(body_src..body_end, new_p_len);
-                    *staged = true;
-                  }
-                }
+              let tail = p_len.saturating_add(suf_scratch);
+              if rm_end < tail && payload.get(..tail).is_some() {
+                payload.copy_within(rm_end..tail, rm_start);
               }
+              let free = new_slack.saturating_sub(suf_scratch);
+              pull_origin_hdr_spill(
+                payload,
+                new_p_len.saturating_add(suf_scratch),
+                free,
+                hdr_buf,
+                suf_hdr,
+              );
             }
           } else if rm_end < p_len && payload.get(..p_len).is_some() {
             payload.copy_within(rm_end..p_len, rm_start);
           }
 
-          self.origin_len = self.origin_len.saturating_sub(rm_width_u16);
-          self.origin_count = self.origin_count.saturating_sub(1);
+          *origin_len = origin_len.saturating_sub(rm_width_u16);
+          *origin_count = origin_count.saturating_sub(1);
           *pending_len = pending_len.saturating_sub(rm_width_u16);
           *pending_count = pending_count.saturating_sub(1);
         }
@@ -2017,8 +2067,8 @@ impl<B> ControlState<'_, B> {
         if rm_end < orig_len && payload.get(..orig_len).is_some() {
           payload.copy_within(rm_end..orig_len, rm_start);
         }
-        self.origin_len = self.origin_len.saturating_sub(rm_width_u16);
-        self.origin_count = self.origin_count.saturating_sub(1);
+        *origin_len = origin_len.saturating_sub(rm_width_u16);
+        *origin_count = origin_count.saturating_sub(1);
       }
     }
     true
@@ -2111,6 +2161,7 @@ impl<B> ControlState<'_, B> {
           mut pending_len,
           mut entry_len,
           mut entry_pos,
+          mut prefix_len,
           mut dup_mask,
           mut readvertised_mask,
           mut validator,
@@ -2118,7 +2169,7 @@ impl<B> ControlState<'_, B> {
           mut frame_entries,
           mut phase,
           mut len_hi,
-          mut staged,
+          mut src_idx,
         } => {
           loop {
             if frame_remaining == 0 && matches!(phase, OriginPhase::LenHi) {
@@ -2140,6 +2191,7 @@ impl<B> ControlState<'_, B> {
                     pending_len,
                     entry_len,
                     entry_pos,
+                    prefix_len,
                     dup_mask,
                     readvertised_mask,
                     validator,
@@ -2147,7 +2199,7 @@ impl<B> ControlState<'_, B> {
                     frame_entries,
                     phase,
                     len_hi,
-                    staged,
+                    src_idx,
                   };
                   return Ok(fed);
                 };
@@ -2163,6 +2215,7 @@ impl<B> ControlState<'_, B> {
                     pending_len,
                     entry_len,
                     entry_pos,
+                    prefix_len,
                     dup_mask,
                     readvertised_mask,
                     validator,
@@ -2170,7 +2223,7 @@ impl<B> ControlState<'_, B> {
                     frame_entries,
                     phase,
                     len_hi,
-                    staged,
+                    src_idx,
                   };
                   return Ok(fed);
                 };
@@ -2194,10 +2247,12 @@ impl<B> ControlState<'_, B> {
                 let retained = payload.get(..p_len).unwrap_or(&[]);
                 dup_mask = init_origin_prefix_mask(retained);
                 validator = OriginValidator::new();
-                // Retain body prefix bytes greedily in unused control storage
-                // starting at `payload[p_len..]`; the 2-byte length header is
-                // prepended at commit so even tight slack recovers across 421s.
-                staged = true;
+                // Retain body bytes greedily in unused control storage starting
+                // at `payload[p_len..]` with bounded overflow into the inactive
+                // `hdr_buf`, falling back to retained prefix + suffix spill when
+                // storage is tight so mid-frame 421 removals reconstruct cleanly.
+                src_idx = ORIGIN_STAGE_DIRECT;
+                prefix_len = 0;
                 entry_pos = 0;
                 phase = OriginPhase::Body;
               }
@@ -2210,6 +2265,7 @@ impl<B> ControlState<'_, B> {
                     pending_len,
                     entry_len,
                     entry_pos,
+                    prefix_len,
                     dup_mask,
                     readvertised_mask,
                     validator,
@@ -2217,13 +2273,14 @@ impl<B> ControlState<'_, B> {
                     frame_entries,
                     phase,
                     len_hi,
-                    staged,
+                    src_idx,
                   };
                   return Ok(fed);
                 }
                 let take = rem_entry.min(avail);
                 let p_len = usize::from(pending_len);
                 let payload = self.payload.as_mut();
+                let hdr_buf = &mut self.hdr_buf;
                 let cap = payload.len().min(origin::MAX_ORIGIN_PAYLOAD_LEN);
                 let usable = payload.get_mut(..cap).unwrap_or(&mut []);
                 let Some((retained, scratch)) = usable.split_at_mut_checked(p_len) else {
@@ -2234,15 +2291,55 @@ impl<B> ControlState<'_, B> {
                     return Err(H3Error::FrameError);
                   };
                   let cur_pos = usize::from(entry_pos).saturating_add(offset);
-                  if staged {
+                  let next_dup_mask = narrow_origin_prefix_mask(retained, dup_mask, cur_pos, b);
+                  if src_idx == ORIGIN_STAGE_DIRECT {
                     if let Some(dst) = scratch.get_mut(cur_pos) {
                       *dst = b;
+                    } else if cur_pos == scratch.len() && next_dup_mask != 0 {
+                      if let Ok(idx) = u8::try_from(next_dup_mask.trailing_zeros())
+                        && let Ok(next_len) = u16::try_from(cur_pos.saturating_add(1))
+                      {
+                        src_idx = idx;
+                        prefix_len = next_len;
+                      } else {
+                        src_idx = ORIGIN_STAGE_LOST;
+                      }
+                    } else if cur_pos == scratch.len() && dup_mask != 0 {
+                      if let Ok(idx) = u8::try_from(dup_mask.trailing_zeros())
+                        && let Ok(pref_len) = u16::try_from(cur_pos)
+                      {
+                        src_idx = idx;
+                        prefix_len = pref_len;
+                        if !write_origin_spill_byte(scratch, hdr_buf, 0, b) {
+                          src_idx = ORIGIN_STAGE_LOST;
+                        }
+                      } else {
+                        src_idx = ORIGIN_STAGE_LOST;
+                      }
+                    } else if !write_origin_spill_byte(scratch, hdr_buf, cur_pos, b) {
+                      src_idx = ORIGIN_STAGE_LOST;
+                    }
+                  } else if src_idx < ORIGIN_STAGE_DIRECT {
+                    let pref = usize::from(prefix_len);
+                    if pref == cur_pos && next_dup_mask != 0 {
+                      if let Ok(idx) = u8::try_from(next_dup_mask.trailing_zeros())
+                        && let Ok(next_len) = u16::try_from(cur_pos.saturating_add(1))
+                      {
+                        src_idx = idx;
+                        prefix_len = next_len;
+                      } else {
+                        src_idx = ORIGIN_STAGE_LOST;
+                      }
+                    } else if let Some(suf_off) = cur_pos.checked_sub(pref) {
+                      if !write_origin_spill_byte(scratch, hdr_buf, suf_off, b) {
+                        src_idx = ORIGIN_STAGE_LOST;
+                      }
                     } else {
-                      staged = false;
+                      src_idx = ORIGIN_STAGE_LOST;
                     }
                   }
                   validator.push(b);
-                  dup_mask = narrow_origin_prefix_mask(retained, dup_mask, cur_pos, b);
+                  dup_mask = next_dup_mask;
                 }
                 pos = pos.saturating_add(take);
                 let take_u16 = u16::try_from(take).map_err(|_| H3Error::ExcessiveLoad)?;
@@ -2261,14 +2358,40 @@ impl<B> ControlState<'_, B> {
                     let new_end = p_len
                       .checked_add(usize::from(entry_total))
                       .ok_or(H3Error::ExcessiveLoad)?;
-                    if !staged
+                    if src_idx == ORIGIN_STAGE_LOST
                       || new_end > cap
                       || usize::from(pending_count) >= origin::MAX_ORIGINS_PER_FRAME
                     {
                       return Err(H3Error::ExcessiveLoad);
                     }
-                    // Shift staged body right by 2 bytes and prepend its big-endian length.
-                    usable.copy_within(p_len..p_len.saturating_add(e_len), p_len.saturating_add(2));
+                    if src_idx == ORIGIN_STAGE_DIRECT {
+                      // `new_end <= cap` implies `e_len <= slack - 2`, so every
+                      // body byte is already in `usable[p_len..p_len + e_len]`.
+                      usable
+                        .copy_within(p_len..p_len.saturating_add(e_len), p_len.saturating_add(2));
+                    } else {
+                      let pref = usize::from(prefix_len);
+                      let suffix_len = e_len.saturating_sub(pref);
+                      let src_entry = find_origin_entry_start(
+                        usable.get(..p_len).unwrap_or(&[]),
+                        u32::from(src_idx),
+                      )
+                      .ok_or(H3Error::ExcessiveLoad)?;
+                      let body_src = src_entry.saturating_add(2);
+                      let body_end = body_src.saturating_add(pref);
+                      if body_end > p_len {
+                        return Err(H3Error::ExcessiveLoad);
+                      }
+                      if suffix_len > 0 {
+                        usable.copy_within(
+                          p_len..p_len.saturating_add(suffix_len),
+                          p_len.saturating_add(2).saturating_add(pref),
+                        );
+                      }
+                      if pref > 0 {
+                        usable.copy_within(body_src..body_end, p_len.saturating_add(2));
+                      }
+                    }
                     if let Some(hdr_dst) = usable.get_mut(p_len..p_len.saturating_add(2)) {
                       hdr_dst.copy_from_slice(&entry_len.to_be_bytes());
                     }
@@ -2491,6 +2614,7 @@ impl<B> ControlState<'_, B> {
           pending_len: self.origin_len,
           entry_len: 0,
           entry_pos: 0,
+          prefix_len: 0,
           dup_mask: 0,
           readvertised_mask: 0,
           validator: OriginValidator::new(),
@@ -2498,7 +2622,7 @@ impl<B> ControlState<'_, B> {
           frame_entries: 0,
           phase: OriginPhase::LenHi,
           len_hi: 0,
-          staged: false,
+          src_idx: ORIGIN_STAGE_DIRECT,
         };
         Ok(())
       }
@@ -7238,6 +7362,71 @@ fn too_large() -> Error {
   Error::Protocol(H3Error::FrameError)
 }
 
+/// Writes one staged `ORIGIN` body or suffix byte at `offset` into `scratch`
+/// (`payload[pending_len..cap]`), overflowing into the inactive `hdr_buf`.
+fn write_origin_spill_byte(
+  scratch: &mut [u8],
+  hdr_buf: &mut [u8; CTRL_HDR_CAP],
+  offset: usize,
+  b: u8,
+) -> bool {
+  if let Some(dst) = scratch.get_mut(offset) {
+    *dst = b;
+    true
+  } else if let Some(hdr_off) = offset.checked_sub(scratch.len())
+    && let Some(dst) = hdr_buf.get_mut(hdr_off)
+  {
+    *dst = b;
+    true
+  } else {
+    false
+  }
+}
+
+/// Pulls up to `free_in_scratch` bytes from the front of `hdr_buf[..in_hdr]`
+/// into `payload[dst_start..]` and compacts any remaining spill bytes to
+/// `hdr_buf[0..]`.
+fn pull_origin_hdr_spill(
+  payload: &mut [u8],
+  dst_start: usize,
+  free_in_scratch: usize,
+  hdr_buf: &mut [u8; CTRL_HDR_CAP],
+  in_hdr: usize,
+) {
+  let pull = in_hdr.min(free_in_scratch);
+  if pull == 0 {
+    return;
+  }
+  let dst_end = dst_start.saturating_add(pull);
+  if let Some(dst) = payload.get_mut(dst_start..dst_end)
+    && let Some(src) = hdr_buf.get(..pull)
+  {
+    dst.copy_from_slice(src);
+  }
+  if pull < in_hdr && in_hdr <= hdr_buf.len() {
+    hdr_buf.copy_within(pull..in_hdr, 0);
+  }
+}
+
+/// Returns the byte offset of the `target_idx`-th `[u16 BE len][bytes]` record
+/// inside `retained`.
+fn find_origin_entry_start(retained: &[u8], target_idx: u32) -> Option<usize> {
+  let mut walk = 0usize;
+  let mut cur_idx = 0u32;
+  while walk < retained.len() {
+    let rest = retained.get(walk..).unwrap_or(&[]);
+    let Ok((consumed, _)) = origin::decode_origin_entry(rest) else {
+      break;
+    };
+    if cur_idx == target_idx {
+      return Some(walk);
+    }
+    walk = walk.saturating_add(consumed);
+    cur_idx = cur_idx.saturating_add(1);
+  }
+  None
+}
+
 /// Builds a bitmask covering every retained origin in `retained`
 /// (`[u16 BE len][bytes]…`), regardless of length, so unequal-length retained
 /// entries with identical prefixes can reconstruct in-flight prefixes across
@@ -7431,6 +7620,10 @@ const _: () = assert!(TX_CAP > 16, "a transmit slot must hold a frame header");
 const _: () = assert!(
   core::mem::size_of::<OptGoAwayId>() == 8,
   "OptGoAwayId must fit in one 64-bit word"
+);
+const _: () = assert!(
+  core::mem::size_of::<CtrlCur>() <= 40,
+  "CtrlCur must not grow past 40 bytes"
 );
 
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]

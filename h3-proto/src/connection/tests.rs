@@ -15616,6 +15616,181 @@ fn unequal_length_retained_origins_recover_fragmented_prefix_across_421() {
 }
 
 #[test]
+fn origin_divergent_suffix_recovers_before_and_after_421_on_16b_and_1024b_buffers() {
+  let mut scratch = [0u8; 256];
+  let mut fbuf = [0u8; 1040];
+
+  // 1) 16-byte control buffer retaining `https://a.xyz` (15 encoded bytes):
+  //    feed `https://a.uk` up to both before (`https://a.`) and after (`https://a.u`)
+  //    the divergent byte, remove `https://a.xyz` via 421, then feed the tail.
+  let n_old = origin::encode_origin_frame(["https://a.xyz"], &mut fbuf).unwrap();
+  let old_frame = fbuf[..n_old].to_vec();
+  let n_new = origin::encode_origin_frame(["https://a.uk"], &mut fbuf).unwrap();
+  let new_frame = fbuf[..n_new].to_vec();
+  // 2B frame header + 2B entry length + 10B `"https://a."` (14) or 11B `"https://a.u"` (15).
+  for split in [14usize, 15usize] {
+    let mut req_buf = std::vec![0u8; HDR_CAP];
+    let mut ctrl_buf = [0u8; 16];
+    let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+    let mut event_slots = [None; 8];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+    let mut client = BorrowedConnection::<Client, General>::with_buffers(
+      &mut req_buf[..],
+      &mut ctrl_buf[..],
+      &mut tx_buf[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+    );
+    client.start().unwrap();
+    let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+    init.extend_from_slice(&old_frame);
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &init, &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    let _ = client.poll_event();
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &new_frame[..split], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(client.remove_peer_origin("https://a.xyz"));
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &new_frame[split..], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(!client.is_failed(), "16B recovery failed at split={split}");
+    assert_eq!(
+      client.poll_event(),
+      Some(Event::Origin(OriginInfo::new(1, 14)))
+    );
+    let origins: Vec<&str> = client.peer_origins().unwrap().collect();
+    assert_eq!(origins, ["https://a.uk"]);
+  }
+
+  // 2) Default 1024-byte control buffer with 63 x 16B origins (1008B) +
+  //    `https://a.xyz` (15B) = 1023B (1B slack): test 421 before and after `u`.
+  let mut names = Vec::new();
+  for i in 0..63u8 {
+    names.push(std::format!("https://s{i:02}.uk"));
+  }
+  names.push(std::string::String::from("https://a.xyz"));
+  let n_init = origin::encode_origin_frame(names.iter().map(String::as_str), &mut fbuf).unwrap();
+  let init_frame = fbuf[..n_init].to_vec();
+  for split in [14usize, 15usize] {
+    let mut client = Connection::<Client, General>::new();
+    client.start().unwrap();
+    let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+    init.extend_from_slice(&init_frame);
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &init, &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    let _ = client.poll_event();
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &new_frame[..split], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(client.remove_peer_origin("https://a.xyz"));
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &new_frame[split..], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(
+      !client.is_failed(),
+      "1024B recovery failed at split={split}"
+    );
+    assert_eq!(
+      client.poll_event(),
+      Some(Event::Origin(OriginInfo::new(64, 1022)))
+    );
+    let origins: Vec<&str> = client.peer_origins().unwrap().collect();
+    assert_eq!(origins.len(), 64);
+    assert_eq!(origins.last().copied(), Some("https://a.uk"));
+  }
+
+  // 3) Full 1024-byte buffer (0B slack) with a >16B shared prefix + divergent
+  //    suffix: verify recovery both when removing the prefix-source origin and
+  //    when removing a different origin (shifting src_idx before commit).
+  let long_old = "https://shared-long-prefix.example.com"; // 38B (40B encoded)
+  let long_new = "https://shared-long-prefix.example.org"; // 38B (40B encoded)
+  let mut full_names = Vec::new();
+  full_names.push(std::string::String::from(
+    "https://other-host-0.example.net",
+  )); // 32B (34B)
+  full_names.push(std::string::String::from(long_old)); // 40B -> running total 74B
+  // Add 50 x 19B records (950B -> total 1024B exact).
+  for i in 0..50u8 {
+    full_names.push(std::format!("https://n{i:02}.xx.uk")); // 17B body + 2B len = 19B
+  }
+  let n_full =
+    origin::encode_origin_frame(full_names.iter().map(String::as_str), &mut fbuf).unwrap();
+  let full_frame = fbuf[..n_full].to_vec();
+  let n_long_new = origin::encode_origin_frame([long_new], &mut fbuf).unwrap();
+  let long_new_frame = fbuf[..n_long_new].to_vec();
+  // Split after `"https://shared-long-prefix.example.or"` (2B hdr + 2B len + 37B = 41).
+  let long_split = 41usize;
+  for remove_target in [long_old, "https://other-host-0.example.net"] {
+    let mut client = Connection::<Client, General>::new();
+    client.start().unwrap();
+    let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+    init.extend_from_slice(&full_frame);
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &init, &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert_eq!(
+      client.poll_event(),
+      Some(Event::Origin(OriginInfo::new(52, 1024)))
+    );
+    {
+      let mut f = client
+        .handle_stream(
+          StreamId::new(3),
+          &long_new_frame[..long_split],
+          &mut scratch,
+        )
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(client.remove_peer_origin(remove_target));
+    if remove_target != long_old {
+      // Remove a second 19B entry so total freed space (34 + 19 = 53B) accommodates the 40B replacement.
+      assert!(client.remove_peer_origin("https://n00.xx.uk"));
+    }
+    {
+      let mut f = client
+        .handle_stream(
+          StreamId::new(3),
+          &long_new_frame[long_split..],
+          &mut scratch,
+        )
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(
+      !client.is_failed(),
+      "long-prefix recovery failed when removing {remove_target}"
+    );
+    let origins: Vec<&str> = client.peer_origins().unwrap().collect();
+    assert_eq!(origins.last().copied(), Some(long_new));
+  }
+}
+
+#[test]
 fn proxy_client_set_ignore_origin_skips_oversized_and_mid_fragment_origin_frames() {
   let mut scratch = [0u8; 256];
   let mut client = Connection::<Client, General>::new();
