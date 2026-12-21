@@ -23,12 +23,12 @@ fn req_cases(
   oracle: RequestOracle,
 ) -> Vec<BenchCase> {
   let input_bytes = oracle.wire.len();
+  let wire_static: &'static [u8] = Box::leak(oracle.wire.clone().into_boxed_slice());
   let mut out = Vec::new();
 
   // parse only
   {
     let o_check = oracle.clone();
-    let o_run = oracle.clone();
     let mut headers_buf = [httparse::EMPTY_HEADER; 64];
     out.push(BenchCase {
       meta: CaseMeta {
@@ -45,7 +45,7 @@ fn req_cases(
       check: Box::new(move || check_httparse_req(&o_check)),
       run: Box::new(move || {
         let mut req = httparse::Request::new(&mut headers_buf);
-        match req.parse(black_box(&o_run.wire)) {
+        match req.parse(black_box(wire_static)) {
           Ok(httparse::Status::Complete(n)) => n as u64 ^ req.headers.len() as u64,
           other => panic!("httparse scalar req parse failed: {other:?}"),
         }
@@ -55,8 +55,7 @@ fn req_cases(
 
   // parse + walk
   {
-    let o_check = oracle.clone();
-    let o_run = oracle;
+    let o_check = oracle;
     let mut headers_buf = [httparse::EMPTY_HEADER; 64];
     out.push(BenchCase {
       meta: CaseMeta {
@@ -73,7 +72,7 @@ fn req_cases(
       check: Box::new(move || check_httparse_req(&o_check)),
       run: Box::new(move || {
         let mut req = httparse::Request::new(&mut headers_buf);
-        match req.parse(black_box(&o_run.wire)) {
+        match req.parse(black_box(wire_static)) {
           Ok(httparse::Status::Complete(n)) => {
             let mut acc = n as u64
               + req.method.map_or(0, str::len) as u64
@@ -139,11 +138,11 @@ fn check_httparse_req(oracle: &RequestOracle) -> Result<(), String> {
 
 fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
   let input_bytes = oracle.wire.len();
+  let wire_static: &'static [u8] = Box::leak(oracle.wire.clone().into_boxed_slice());
   let mut out = Vec::new();
 
   {
     let o_check = oracle.clone();
-    let o_run = oracle.clone();
     let mut headers_buf = [httparse::EMPTY_HEADER; 64];
     out.push(BenchCase {
       meta: CaseMeta {
@@ -160,7 +159,7 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
       check: Box::new(move || check_httparse_resp(&o_check)),
       run: Box::new(move || {
         let mut resp = httparse::Response::new(&mut headers_buf);
-        match resp.parse(black_box(&o_run.wire)) {
+        match resp.parse(black_box(wire_static)) {
           Ok(httparse::Status::Complete(n)) => n as u64 ^ resp.headers.len() as u64,
           other => panic!("httparse scalar resp parse failed: {other:?}"),
         }
@@ -169,8 +168,7 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
   }
 
   {
-    let o_check = oracle.clone();
-    let o_run = oracle;
+    let o_check = oracle;
     let mut headers_buf = [httparse::EMPTY_HEADER; 64];
     out.push(BenchCase {
       meta: CaseMeta {
@@ -187,7 +185,7 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
       check: Box::new(move || check_httparse_resp(&o_check)),
       run: Box::new(move || {
         let mut resp = httparse::Response::new(&mut headers_buf);
-        match resp.parse(black_box(&o_run.wire)) {
+        match resp.parse(black_box(wire_static)) {
           Ok(httparse::Status::Complete(n)) => {
             let mut acc =
               n as u64 + u64::from(resp.code.unwrap_or(0)) + resp.reason.map_or(0, str::len) as u64;

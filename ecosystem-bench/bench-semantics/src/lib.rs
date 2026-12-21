@@ -73,13 +73,14 @@ fn content_type_oracle(lines: &[&'static str]) -> Result<u64, String> {
     let mut params = Vec::new();
     for p in mt.params() {
       let (k, v) = p.map_err(|e| format!("http-semantics param failed: {e:?}"))?;
+      let name = std::str::from_utf8(k).unwrap_or_default().to_string();
       let val = match v {
         ParamValue::Token(b) | ParamValue::Quoted(b) => {
           std::str::from_utf8(b).unwrap_or_default().to_string()
         }
-        _ => String::new(),
+        ParamValue::None => String::new(),
       };
-      params.push((k.to_string(), val));
+      params.push((name, val));
     }
     h = hash_media_type(h, mt.ty(), mt.subtype(), None, params.into_iter());
   }
@@ -125,7 +126,7 @@ fn suite_4a() -> Vec<BenchCase> {
             let (k, v) = p.expect("param");
             let vlen = match v {
               ParamValue::Token(b) | ParamValue::Quoted(b) => b.len(),
-              _ => 0,
+              ParamValue::None => 0,
             };
             acc = acc.wrapping_add(k.len() as u64 + vlen as u64);
           }
@@ -263,13 +264,14 @@ fn accept_oracle(joined: &str) -> Result<(usize, u64), String> {
     let mut params = Vec::new();
     for p in r.params() {
       let (k, v) = p.map_err(|e| format!("http-semantics accept param failed: {e:?}"))?;
+      let name = std::str::from_utf8(k).unwrap_or_default().to_string();
       let val = match v {
         ParamValue::Token(b) | ParamValue::Quoted(b) => {
           std::str::from_utf8(b).unwrap_or_default().to_string()
         }
-        _ => String::new(),
+        ParamValue::None => String::new(),
       };
-      params.push((k.to_string(), val));
+      params.push((name, val));
     }
     h = hash_media_type(h, ty, sub, None, params.into_iter());
     h = fnv1a_bytes(h, &q.to_le_bytes());
@@ -322,7 +324,7 @@ fn suite_4b() -> Vec<BenchCase> {
             let (k, v) = p.expect("accept param");
             let vlen = match v {
               ParamValue::Token(b) | ParamValue::Quoted(b) => b.len(),
-              _ => 0,
+              ParamValue::None => 0,
             };
             acc = acc.wrapping_add(k.len() as u64 + vlen as u64);
           }
