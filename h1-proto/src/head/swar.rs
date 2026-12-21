@@ -541,20 +541,6 @@ impl Scan for SwarScan {
 struct MemspanScan<S>(S);
 
 #[cfg(feature = "memspan")]
-impl<S: memspan::Scanner> MemspanScan<S> {
-  /// Minimum slice length before this tier enters `memspan` SIMD instead of
-  /// inline 64-bit SWAR / unrolled LUT.
-  #[inline(always)]
-  fn scan_min(self) -> usize {
-    if self.0.kind() == memspan::TierKind::Avx512 {
-      AVX512_SCAN_MIN
-    } else {
-      MEMSPAN_SCAN_MIN
-    }
-  }
-}
-
-#[cfg(feature = "memspan")]
 impl<S: memspan::Scanner> Scan for MemspanScan<S> {
   #[inline(always)]
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
@@ -572,7 +558,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       };
       return Some(NEON_FIND_BYTE_PEEL.wrapping_add(pos));
     }
-    if bytes.len() < self.scan_min() {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
       return find_byte_swar(bytes, needle);
     }
     self.0.skip_until(bytes, needle)
@@ -594,7 +580,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       };
       return Some(NEON_FIND_EOL_PEEL.wrapping_add(pos));
     }
-    if bytes.len() < self.scan_min() {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
       return find_cr_or_lf_swar(bytes);
     }
     self.0.skip_until(bytes, *b"\r\n")
@@ -602,19 +588,17 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[inline(always)]
   fn skip_tchar(self, bytes: &[u8]) -> usize {
-    if matches!(
-      self.0.kind(),
-      memspan::TierKind::Avx2 | memspan::TierKind::Avx512
-    ) {
-      if bytes.len() < self.scan_min() {
+    if self.0.kind() == memspan::TierKind::Avx2 {
+      if bytes.len() < MEMSPAN_SCAN_MIN {
         return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
       }
       return self.0.skip_tchar(bytes);
     }
-    // Tiers without fast 32/64-byte `vpshufb + vpmovmskb` (ARM64 NEON
-    // 2-register `vqtbl2q_u8` + cross-domain `fmov`, x86 baseline SSE2
-    // 21-compare chain) peel short header names through the 4× `TCHAR_LUT`
-    // prefix and enter SIMD only when a token exceeds `TCHAR_LUT_PEEL` bytes.
+    // Tiers where short 4–16 B header names pay more for SIMD setup than a 4×
+    // `TCHAR_LUT` loop (AVX-512 64-byte ZMM unaligned load + `kmovq`, ARM64
+    // NEON 2-register `vqtbl2q_u8` + cross-domain `fmov`, baseline SSE2
+    // 21-compare chain) peel `TCHAR_LUT_PEEL` bytes first and enter SIMD only
+    // when a token exceeds that prefix.
     let Some((prefix, tail)) = bytes.split_first_chunk::<TCHAR_LUT_PEEL>() else {
       return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
     };
@@ -631,7 +615,27 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[inline(always)]
   fn skip_field_content(self, bytes: &[u8]) -> usize {
-    if bytes.len() < self.scan_min() {
+    if self.0.kind() == memspan::TierKind::Avx512 {
+      // Undelimited strict-head value scans pass the entire remaining head
+      // buffer (`>= 64 B`) while most values end at `\r\n` within 64 bytes.
+      // Peel 64 bytes in 64-bit SWAR to skip ZMM load/mask setup on typical
+      // values, while handing long values (`Authorization`, `Cookie`) straight
+      // to 64-byte AVX-512.
+      let Some((prefix, tail)) = bytes.split_first_chunk::<AVX512_FIELD_CONTENT_PEEL>() else {
+        return skip_field_content_swar(bytes);
+      };
+      let head_run = skip_field_content_swar(prefix);
+      if head_run < AVX512_FIELD_CONTENT_PEEL {
+        return head_run;
+      }
+      let tail_run = if tail.len() < MEMSPAN_SCAN_MIN {
+        skip_field_content_swar(tail)
+      } else {
+        self.0.skip_field_content(tail)
+      };
+      return AVX512_FIELD_CONTENT_PEEL.wrapping_add(tail_run);
+    }
+    if bytes.len() < MEMSPAN_SCAN_MIN {
       return skip_field_content_swar(bytes);
     }
     self.0.skip_field_content(bytes)
@@ -639,7 +643,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[inline(always)]
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
-    if bytes.len() < self.scan_min() {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
       return validate_field_value_swar(bytes);
     }
     let valid = self.0.skip_field_content(bytes);
@@ -677,7 +681,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       [b, ..] if *b != b' ' && *b != b'\t' => 0,
       [_] => 1,
       [_, b, ..] if *b != b' ' && *b != b'\t' => 1,
-      _ if rest.len() < self.scan_min() => rest
+      _ if rest.len() < MEMSPAN_SCAN_MIN => rest
         .iter()
         .position(|&b| b != b' ' && b != b'\t')
         .unwrap_or(rest.len()),
@@ -770,19 +774,16 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
 #[cfg(feature = "memspan")]
 const MEMSPAN_SCAN_MIN: usize = 16;
 
-/// Minimum slice length before `Avx512` scans enter `memspan` instead of
-/// inline 64-bit SWAR / unrolled LUT.
-///
-/// Matching AVX-512's 64-byte vector width keeps `< 64 B` inputs inline and
-/// lets LLVM fold away `Avx512Scanner`'s sub-64-byte `avx2`/`v3` helper
-/// branches whose `f16c,fma` target features prevent inlining into
-/// `enter_avx512`, preserving ZMM table hoisting across header loops.
+/// Leading bytes peeled through 64-bit SWAR before `Avx512` strict-head value
+/// scans enter `memspan::Scanner::skip_field_content`, keeping typical `< 64 B`
+/// header values out of 64-byte ZMM load/mask setup while preserving full
+/// AVX-512 throughput on long values (`Authorization`, `Cookie`).
 #[cfg(feature = "memspan")]
-const AVX512_SCAN_MIN: usize = 64;
+const AVX512_FIELD_CONTENT_PEEL: usize = 64;
 
 /// Leading bytes peeled through the 4× `TCHAR_LUT` scanner before entering
-/// `memspan::Scanner::skip_tchar` on tiers without fast `vpshufb + vpmovmskb`
-/// (NEON 2-register `vqtbl2q_u8` and baseline SSE2).
+/// `memspan::Scanner::skip_tchar` on non-AVX2 tiers (AVX-512, NEON, baseline
+/// SSE2, and scalar/Wasm).
 #[cfg(feature = "memspan")]
 const TCHAR_LUT_PEEL: usize = 32;
 

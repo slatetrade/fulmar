@@ -531,10 +531,9 @@ pub(crate) fn validate_outbound_field_scan<S: swar::Scan>(
   }
   // RFC 9110 §5.5: `field-vchar` / SP / HTAB, `obs-text` included and every CTL
   // out. The CR and the LF of an injected line break die here.
-  let val_ok = scan.skip_field_content(value);
-  if val_ok != value.len() {
+  if let Err(val_bad) = scan.validate_field_value(value) {
     return Err(MalformedDetail::new(
-      val_ok,
+      val_bad,
       "control byte in the field value",
     ));
   }
