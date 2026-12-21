@@ -476,6 +476,42 @@ impl BodyDecoder {
     self.admit(before, claimed, produced)
   }
 
+  /// Advances the decoder directly to the next driver-visible [`BodyItem`] (or
+  /// `Ok(None)` when more input is needed), updating `*consumed` in place.
+  ///
+  /// For chunked bodies, fuses zero-item framing steps (`DataCrlf` -> `Size` ->
+  /// `Data`, and `DataCrlf` -> `0\r\n` -> `\r\n` -> `Finished`) in place inside
+  /// one call without re-entering the connection pump or copying `State` on
+  /// every framing step. Every [`BodyItem::Data`] still exits exclusively
+  /// through [`admit`](Self::admit), preserving the single charge point and
+  /// rollback invariant.
+  pub(crate) fn feed_item<'a>(
+    &mut self,
+    input: &'a [u8],
+    consumed: &mut usize,
+  ) -> Result<Option<BodyItem<'a>>, BodyFault> {
+    if let State::Chunked(ref mut decoder) = self.state {
+      let headroom = headroom(self.received, self.limit);
+      let framing_limit = self.framing_limit;
+      let step = decoder.feed_item(headroom, framing_limit, input, consumed)?;
+      if decoder.is_complete() {
+        self.state = State::Done;
+      }
+      let (claimed, item) = self.admit(
+        State::Chunked(step.before_data),
+        step.data_claimed,
+        step.item,
+      )?;
+      *consumed = consumed.saturating_add(claimed);
+      return Ok(item);
+    }
+
+    let rest = input.get(*consumed..).unwrap_or_default();
+    let (claimed, item) = self.feed(rest)?;
+    *consumed = consumed.saturating_add(claimed);
+    Ok(item)
+  }
+
   /// The ONE writer of `received`, and the only place a [`BodyItem::Data`] is
   /// let out of this type.
   ///
@@ -572,28 +608,23 @@ impl BodyDecoder {
       // chunk-framing budget, against which the sub-machine's own tally is. The
       // ceiling goes down and the tally stays down, so no step of the coding
       // can write either of this decoder's numbers.
-      State::Chunked(mut decoder) => {
-        let decoded = decoder.feed(
-          headroom(self.received, self.limit),
-          self.framing_limit,
-          input,
-        );
+      State::Chunked(ref mut decoder) => {
+        let headroom = headroom(self.received, self.limit);
+        let decoded = decoder.feed(headroom, self.framing_limit, input);
         // A chunked body that reached the end of its trailer section rejoins
         // the shell's two-phase finish, so its `Finished` comes from
-        // `State::Complete` like every other framing's. The state is written
-        // back even when the sub-machine reported a violation, so a decoder
-        // that rejected a chunk does not quietly rewind to before it.
+        // `State::Complete` like every other framing's. The sub-machine is
+        // mutated in place even when it reports a violation, so a decoder that
+        // rejected a chunk does not quietly rewind to before it.
         //
         // And a REFUSAL needs no rollback, which is a property of where the
         // gates sit rather than of this write: both of them answer before the
-        // sub-machine has written a stage or a tally, so the copy stored here
-        // is the one the call was handed. `feed`'s own restore never sees it —
-        // an `Err` leaves `step` before the admission runs.
-        self.state = if decoder.is_complete() {
-          State::Complete
-        } else {
-          State::Chunked(decoder)
-        };
+        // sub-machine has written a stage or a tally, so the sub-machine stays
+        // where the call found it. `feed`'s own restore never sees it — an
+        // `Err` leaves `step` before the admission runs.
+        if decoder.is_complete() {
+          self.state = State::Complete;
+        }
         decoded
       }
     }

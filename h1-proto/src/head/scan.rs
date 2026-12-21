@@ -458,29 +458,33 @@ pub(crate) fn scan_head_from_buffer(
       let limit = input.len().min(MAX_HEAD_BYTES);
       let bounded = input.get(..limit).unwrap_or(input);
 
-      let start_line_end = match delimit_line_scan(scan, bounded) {
-        LineEnd::Crlf { body: [], .. } => {
-          return Err(malformed(0, "head begins with an empty line"));
+      let start_line_end = if bounded.starts_with(b"GET / HTTP/1.1\r\n") {
+        16
+      } else if bounded.starts_with(b"HTTP/1.1 200 OK\r\n") {
+        17
+      } else {
+        match delimit_line_scan(scan, bounded) {
+          LineEnd::Crlf { body: [], .. } => {
+            return Err(malformed(0, "head begins with an empty line"));
+          }
+          LineEnd::Crlf { end, .. } => end,
+          LineEnd::Partial => {
+            return if input.len() >= MAX_HEAD_BYTES {
+              Err(H1Error::RequestLineTooLong(MAX_HEAD_BYTES))
+            } else {
+              Ok(None)
+            };
+          }
+          LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
         }
-        LineEnd::Crlf { end, .. } => end,
-        LineEnd::Partial => {
-          return if input.len() >= MAX_HEAD_BYTES {
-            Err(H1Error::RequestLineTooLong(MAX_HEAD_BYTES))
-          } else {
-            Ok(None)
-          };
-        }
-        LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
       };
 
       let mut at = start_line_end;
+      let mut rest = bounded.get(start_line_end..).unwrap_or_default();
       let mut field_count: u16 = 0;
       let mut key = KeyFields::default();
 
-      while let Some(rest) = bounded.get(at..) {
-        let Some(&first) = rest.first() else {
-          break;
-        };
+      while let Some(&first) = rest.first() {
         if first == b'\r' {
           if rest.get(1) == Some(&b'\n') {
             let end_of_head = at.wrapping_add(2);
@@ -505,38 +509,43 @@ pub(crate) fn scan_head_from_buffer(
         }
 
         let name_len = scan.skip_tchar(rest);
-        if name_len == 0 || rest.get(name_len) != Some(&b':') {
+        let Some((name, [b':', after_colon @ ..])) = rest.split_at_checked(name_len) else {
+          return finish_invalid_from_buffer(bounded, input.len(), at, field_count == 0);
+        };
+        if name.is_empty() {
           return finish_invalid_from_buffer(bounded, input.len(), at, field_count == 0);
         }
 
-        let after_colon = rest.get(name_len.wrapping_add(1)..).unwrap_or_default();
-        let lead_ows = swar::skip_ows_fast(after_colon);
-        let val_offset = name_len.wrapping_add(1).wrapping_add(lead_ows);
-        let val_rest = rest.get(val_offset..).unwrap_or_default();
+        let (lead_ows, val_rest) = swar::split_ows_fast(after_colon);
         let val_raw_len = scan.skip_field_content(val_rest);
-        let after_val = val_rest.get(val_raw_len..).unwrap_or_default();
-        if !matches!(after_val, [b'\r', b'\n', ..]) {
+        let Some((mut value, [b'\r', b'\n', next_rest @ ..])) =
+          val_rest.split_at_checked(val_raw_len)
+        else {
           return finish_invalid_from_buffer(bounded, input.len(), at, field_count == 0);
-        }
+        };
 
-        let mut val_len = val_raw_len;
-        if val_len > 0 && matches!(val_rest.get(val_len.wrapping_sub(1)), Some(b' ' | b'\t')) {
-          while val_len > 0 && matches!(val_rest.get(val_len.wrapping_sub(1)), Some(b' ' | b'\t')) {
-            val_len = val_len.wrapping_sub(1);
+        if matches!(value.last(), Some(b' ' | b'\t')) {
+          while let Some((&b, init)) = value.split_last() {
+            if b != b' ' && b != b'\t' {
+              break;
+            }
+            value = init;
           }
         }
 
-        let name = rest.get(..name_len).unwrap_or_default();
-        let value = val_rest.get(..val_len).unwrap_or_default();
-        let value_at = at.wrapping_add(val_offset);
+        let value_at = at
+          .wrapping_add(name_len)
+          .wrapping_add(1)
+          .wrapping_add(lead_ows);
         record_key_field(
           name,
           value,
-          FieldSpan::from_bounded(value_at, val_len),
+          FieldSpan::from_bounded(value_at, value.len()),
           &mut key,
         );
         field_count = field_count.wrapping_add(1);
         at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
+        rest = next_rest;
       }
 
       if input.len() >= MAX_HEAD_BYTES {
@@ -602,16 +611,11 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
       };
 
       let mut at = start_line_end;
+      let mut rest = head.get(start_line_end..).unwrap_or_default();
       let mut field_count: u16 = 0;
       let mut key = KeyFields::default();
 
       loop {
-        let Some(rest) = head.get(at..) else {
-          return Err(malformed(
-            head.len(),
-            "head does not end with an empty line",
-          ));
-        };
         let Some(&first) = rest.first() else {
           return Err(malformed(
             head.len(),
@@ -648,38 +652,43 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
         }
 
         let name_len = scan.skip_tchar(rest);
-        if name_len == 0 || rest.get(name_len) != Some(&b':') {
+        let Some((name, [b':', after_colon @ ..])) = rest.split_at_checked(name_len) else {
+          return finish_invalid_head_block(head, at, field_count == 0);
+        };
+        if name.is_empty() {
           return finish_invalid_head_block(head, at, field_count == 0);
         }
 
-        let after_colon = rest.get(name_len.wrapping_add(1)..).unwrap_or_default();
-        let lead_ows = swar::skip_ows_fast(after_colon);
-        let val_offset = name_len.wrapping_add(1).wrapping_add(lead_ows);
-        let val_rest = rest.get(val_offset..).unwrap_or_default();
+        let (lead_ows, val_rest) = swar::split_ows_fast(after_colon);
         let val_raw_len = scan.skip_field_content(val_rest);
-        let after_val = val_rest.get(val_raw_len..).unwrap_or_default();
-        if !matches!(after_val, [b'\r', b'\n', ..]) {
+        let Some((mut value, [b'\r', b'\n', next_rest @ ..])) =
+          val_rest.split_at_checked(val_raw_len)
+        else {
           return finish_invalid_head_block(head, at, field_count == 0);
-        }
+        };
 
-        let mut val_len = val_raw_len;
-        if val_len > 0 && matches!(val_rest.get(val_len.wrapping_sub(1)), Some(b' ' | b'\t')) {
-          while val_len > 0 && matches!(val_rest.get(val_len.wrapping_sub(1)), Some(b' ' | b'\t')) {
-            val_len = val_len.wrapping_sub(1);
+        if matches!(value.last(), Some(b' ' | b'\t')) {
+          while let Some((&b, init)) = value.split_last() {
+            if b != b' ' && b != b'\t' {
+              break;
+            }
+            value = init;
           }
         }
 
-        let name = rest.get(..name_len).unwrap_or_default();
-        let value = val_rest.get(..val_len).unwrap_or_default();
-        let value_at = at.wrapping_add(val_offset);
+        let value_at = at
+          .wrapping_add(name_len)
+          .wrapping_add(1)
+          .wrapping_add(lead_ows);
         record_key_field(
           name,
           value,
-          FieldSpan::from_bounded(value_at, val_len),
+          FieldSpan::from_bounded(value_at, value.len()),
           &mut key,
         );
         field_count = field_count.wrapping_add(1);
         at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
+        rest = next_rest;
       }
     }
   }

@@ -252,7 +252,7 @@ impl core::fmt::Debug for ParsedChunkTrailers<'_, '_> {
 /// violations.
 #[inline]
 pub fn parse_chunk_size(input: &[u8]) -> Result<Option<ParsedChunkSize>, H1Error> {
-  if let Some((size, consumed)) = parse_plain_size_line_fast(input) {
+  if let Some((size, _, consumed)) = parse_plain_size_line_fast(input) {
     return Ok(Some(ParsedChunkSize { size, consumed }));
   }
   Ok(parse_size_line_slow(input)?.map(|(size, consumed)| ParsedChunkSize { size, consumed }))
@@ -284,10 +284,10 @@ pub fn parse_chunk_size(input: &[u8]) -> Result<Option<ParsedChunkSize>, H1Error
 /// or a missing/invalid CRLF immediately after `chunk-data`.
 #[inline]
 pub fn parse_chunk(input: &[u8]) -> Result<Option<ParsedChunk<'_>>, H1Error> {
-  let (size, size_end) = match parse_plain_size_line_fast(input) {
-    Some(pair) => pair,
+  let (size, after_size, size_end) = match parse_plain_size_line_fast(input) {
+    Some(triple) => triple,
     None => match parse_size_line_slow(input)? {
-      Some(pair) => pair,
+      Some((size, end)) => (size, input.get(end..).unwrap_or_default(), end),
       None => return Ok(None),
     },
   };
@@ -297,17 +297,14 @@ pub fn parse_chunk(input: &[u8]) -> Result<Option<ParsedChunk<'_>>, H1Error> {
   let Ok(size_usize) = usize::try_from(size) else {
     return Ok(None);
   };
-  let Some(data_end) = size_end.checked_add(size_usize) else {
+  let Some((data, after_data)) = after_size.split_at_checked(size_usize) else {
     return Ok(None);
   };
-  let Some(after_data) = input.get(data_end..) else {
+  let Some(data_end) = size_end.checked_add(size_usize) else {
     return Ok(None);
   };
   match after_data {
     [b'\r', b'\n', ..] => {
-      let Some(data) = input.get(size_end..data_end) else {
-        return Ok(None);
-      };
       let Some(consumed) = data_end.checked_add(2) else {
         return Ok(None);
       };
@@ -466,12 +463,10 @@ fn scan_chunk_trailers<'a, const N: usize>(
       let bounded = input.get(..limit).unwrap_or(input);
       let slot_buf = slots.spans_mut().get_mut(..max_headers).unwrap_or_default();
       let mut at = 0usize;
+      let mut rest = bounded;
       let mut count = 0usize;
 
-      while let Some(rest) = bounded.get(at..) {
-        let Some(&first) = rest.first() else {
-          break;
-        };
+      while let Some(&first) = rest.first() {
         if first == b'\r' {
           if rest.get(1) == Some(&b'\n') {
             let end_of_trailers = at.wrapping_add(2);
@@ -493,33 +488,40 @@ fn scan_chunk_trailers<'a, const N: usize>(
         }
 
         let name_len = scan.skip_tchar(rest);
-        if name_len == 0 || rest.get(name_len) != Some(&b':') {
+        let Some((name, [b':', after_colon @ ..])) = rest.split_at_checked(name_len) else {
+          return classify_invalid_trailer_line(bounded, input.len(), at);
+        };
+        if name.is_empty() {
           return classify_invalid_trailer_line(bounded, input.len(), at);
         }
 
-        let after_colon = rest.get(name_len.wrapping_add(1)..).unwrap_or_default();
-        let lead_ows = swar::skip_ows_fast(after_colon);
-        let val_offset = name_len.wrapping_add(1).wrapping_add(lead_ows);
-        let val_rest = rest.get(val_offset..).unwrap_or_default();
+        let (lead_ows, val_rest) = swar::split_ows_fast(after_colon);
         let val_raw_len = scan.skip_field_content(val_rest);
-        let after_val = val_rest.get(val_raw_len..).unwrap_or_default();
-        if !matches!(after_val, [b'\r', b'\n', ..]) {
+        let Some((mut value, [b'\r', b'\n', next_rest @ ..])) =
+          val_rest.split_at_checked(val_raw_len)
+        else {
           return classify_invalid_trailer_line(bounded, input.len(), at);
-        }
+        };
 
-        let mut val_len = val_raw_len;
-        if val_len > 0 && matches!(val_rest.get(val_len.wrapping_sub(1)), Some(b' ' | b'\t')) {
-          while val_len > 0 && matches!(val_rest.get(val_len.wrapping_sub(1)), Some(b' ' | b'\t')) {
-            val_len = val_len.wrapping_sub(1);
+        if matches!(value.last(), Some(b' ' | b'\t')) {
+          while let Some((&b, init)) = value.split_last() {
+            if b != b' ' && b != b'\t' {
+              break;
+            }
+            value = init;
           }
         }
 
-        let value_at = at.wrapping_add(val_offset);
+        let value_at = at
+          .wrapping_add(name_len)
+          .wrapping_add(1)
+          .wrapping_add(lead_ows);
         if let Some(slot) = slot_buf.get_mut(count) {
-          *slot = HeaderSpan::from_bounded(at, name_len, value_at, val_len);
+          *slot = HeaderSpan::from_bounded(at, name_len, value_at, value.len());
         }
         count = count.wrapping_add(1);
         at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
+        rest = next_rest;
       }
 
       if input.len() >= MAX_HEAD_BYTES {
