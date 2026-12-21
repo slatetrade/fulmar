@@ -851,6 +851,26 @@ fn find_colon_or_eol_swar(bytes: &[u8]) -> Option<usize> {
   unchecked::find_colon_or_eol_swar_fast(bytes)
 }
 
+/// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes`, using a
+/// hoisted [`Tier`].
+#[inline]
+pub(crate) fn find_colon_or_eol_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
+  #[cfg(feature = "memspan")]
+  if bytes.len() < MEMSPAN_SCAN_MIN {
+    return find_colon_or_eol_swar(bytes);
+  }
+  struct FindColonOrEol<'a>(&'a [u8]);
+  impl WithScan for FindColonOrEol<'_> {
+    type Output = Option<usize>;
+
+    #[inline(always)]
+    fn call<S: Scan>(self, scan: S) -> Option<usize> {
+      scan.find_colon_or_eol(self.0)
+    }
+  }
+  dispatch_with(tier, FindColonOrEol(bytes))
+}
+
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes` using 64-bit SWAR.
 #[inline(always)]
 fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {

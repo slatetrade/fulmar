@@ -28,7 +28,7 @@ use super::{
   swar::{self, Scan, WithScan},
   unchecked::{
     self, BoundSpans, BoundSpansIter, EmptyLineOutcome, FinishedHead, HeadSpanWriter,
-    MAX_SLOT_HEAD_BYTES, RelaxedOriginH11, RelaxedStep, SpanStorage, StrictLineStep,
+    MAX_SLOT_HEAD_BYTES, RelaxedOriginH11, RelaxedStep, SpanStorage, StrictStep,
   },
   validate_field_line,
   version::{Version, parse_version},
@@ -981,17 +981,18 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
         match writer.step_strict_line(
           |rest| scan.skip_tchar(rest),
           |val_rest| scan.skip_field_content(val_rest),
-        ) {
-          StrictLineStep::Field(field) => {
+          |field| {
             record_key_field(
               field.name,
               field.value,
               FieldSpan::from_bounded(field.value_at, field.value.len()),
               &mut key,
             );
-          }
-          StrictLineStep::Partial => break,
-          StrictLineStep::Invalid => {
+          },
+        ) {
+          StrictStep::Field => {}
+          StrictStep::Partial => break,
+          StrictStep::Invalid => {
             return finish_invalid_strict_line(
               writer.bounded(),
               region.len(),
@@ -1203,10 +1204,54 @@ fn finish_invalid_relaxed_obs_fold<T>(
   }
 }
 
-/// Single-pass relaxed head scan: advances one forward cursor inside a single
-/// entered SIMD region, searching each field name once for `:`, CR, or LF and
-/// searching only the post-colon tail for CR/LF so no field-name byte is ever
-/// scanned twice.
+/// Maximum prefix length checked by the relaxed short-line fast path before
+/// handing longer lines to [`step_relaxed_long_line`]. Caps any duplicate
+/// field-name work at a constant 256 bytes regardless of `max_head_bytes`
+/// while keeping 100% of typical header lines on the single-SIMD hot loop.
+const RELAXED_SHORT_LINE_CAP: usize = 256;
+
+/// Outlined single-pass relaxed line stepper for lines exceeding
+/// [`RELAXED_SHORT_LINE_CAP`] bytes (where `rest[..RELAXED_SHORT_LINE_CAP]`
+/// has already been proven free of CR and LF): locates `:` within the bounded
+/// prefix and resumes CR/LF discovery at `RELAXED_SHORT_LINE_CAP`, or (for
+/// long field names) searches jointly for `:`, CR, or LF from
+/// `RELAXED_SHORT_LINE_CAP` and continues CR/LF discovery only after `:`.
+#[cold]
+#[inline(never)]
+fn step_relaxed_long_line<const N: usize>(writer: &mut HeadSpanWriter<'_, '_, N>) -> RelaxedStep {
+  let rest = writer.remaining();
+  let prefix_len = RELAXED_SHORT_LINE_CAP.min(rest.len());
+  let prefix = rest.get(..prefix_len).unwrap_or(rest);
+  let tail = rest.get(prefix_len..).unwrap_or_default();
+  let tier = swar::Tier::current();
+
+  if let Some(colon) = unchecked::find_byte_swar_fast(prefix, b':') {
+    let Some(eol_rel) = swar::find_cr_or_lf_with(tier, tail) else {
+      return RelaxedStep::Partial;
+    };
+    return writer.step_relaxed_resolved(prefix_len.wrapping_add(eol_rel), Some(colon));
+  }
+
+  let Some(delim_rel) = swar::find_colon_or_eol_with(tier, tail) else {
+    return RelaxedStep::Partial;
+  };
+  let delim = prefix_len.wrapping_add(delim_rel);
+  if rest.get(delim) != Some(&b':') {
+    return writer.step_relaxed_resolved(delim, None);
+  }
+  let after_colon = rest.get(delim.wrapping_add(1)..).unwrap_or_default();
+  let Some(eol_rel) = swar::find_cr_or_lf_with(tier, after_colon) else {
+    return RelaxedStep::Partial;
+  };
+  writer.step_relaxed_resolved(delim.wrapping_add(1).wrapping_add(eol_rel), Some(delim))
+}
+
+/// Single-pass relaxed head scan: delimits short lines (`<= 256 B`) inside one
+/// entered SIMD region so the loop-carried cursor advance depends only on a
+/// single `\r\n` search while pure-SWAR colon lookup, leaf-inline OWS trimming,
+/// and span recording overlap out of order with zero register spills; lines
+/// exceeding 256 bytes route to [`step_relaxed_long_line`] so long field names
+/// never incur input-length rescans.
 fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   region: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
@@ -1289,10 +1334,15 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
           }
         }
 
-        match writer.step_relaxed_line(
-          |rest| scan.find_colon_or_eol(rest),
-          |after_colon| scan.find_cr_or_lf(after_colon),
-        ) {
+        let probe = writer.remaining_capped(RELAXED_SHORT_LINE_CAP);
+        let step = if let Some(cr) = scan.find_cr_or_lf(probe) {
+          writer.step_relaxed_short_line(cr)
+        } else if probe.len() == writer.remaining().len() {
+          break;
+        } else {
+          step_relaxed_long_line(&mut writer)
+        };
+        match step {
           RelaxedStep::Ok => {}
           RelaxedStep::Partial => break,
           RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
@@ -2131,7 +2181,7 @@ mod tests {
     let bad_utf8 = b"GET /0123456789\xff /b HTTP/1.1\r\nHost: h\r\n\r\n";
     assert!(matches!(
       parse_request_head_into(bad_utf8, &mut slots, ParseOptions::relaxed()),
-      Err(H1Error::Malformed(detail)) if detail.offset() == 15
+      Err(H1Error::Malformed(detail)) if detail.at() == 15
     ));
 
     for bad_req in [
@@ -2146,27 +2196,61 @@ mod tests {
       );
     }
 
-    // Relaxed long field names (> 64 B, crossing SWAR + SIMD peels): valid,
-    // missing colon, whitespace before colon, and bare LF.
-    let mut long_name_req = [b'X'; 128];
+    // Relaxed long field names and values crossing the 256-byte short-line cap:
+    // valid long value, valid long name, no-colon, bare LF, and split CRLF at 255/256.
+    let mut long_val_req = [b'v'; 384];
+    long_val_req[..22].copy_from_slice(b"GET / HTTP/1.1\r\nX-Big:");
+    long_val_req[22] = b' ';
+    long_val_req[350..354].copy_from_slice(b"\r\n\r\n");
+    let parsed_lv =
+      parse_request_head_into(&long_val_req[..354], &mut slots, ParseOptions::relaxed())
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed_lv.header_count(), 1);
+    assert_eq!(parsed_lv.get(0).unwrap().name_bytes(), b"X-Big");
+    assert_eq!(parsed_lv.get(0).unwrap().value().len(), 327);
+
+    let mut long_name_req = [b'X'; 384];
     long_name_req[..16].copy_from_slice(b"GET / HTTP/1.1\r\n");
-    long_name_req[96..103].copy_from_slice(b": val\r\n");
-    long_name_req[103..105].copy_from_slice(b"\r\n");
+    long_name_req[340..349].copy_from_slice(b": val\r\n\r\n");
     let parsed_long =
-      parse_request_head_into(&long_name_req[..105], &mut slots, ParseOptions::relaxed())
+      parse_request_head_into(&long_name_req[..349], &mut slots, ParseOptions::relaxed())
         .unwrap()
         .unwrap();
     assert_eq!(parsed_long.header_count(), 1);
-    assert_eq!(parsed_long.get(0).unwrap().name_bytes().len(), 80);
+    assert_eq!(parsed_long.get(0).unwrap().name_bytes().len(), 324);
     assert_eq!(parsed_long.get(0).unwrap().value(), b"val");
 
-    let mut long_no_colon = [b'X'; 128];
+    let mut long_no_colon = [b'X'; 384];
     long_no_colon[..16].copy_from_slice(b"GET / HTTP/1.1\r\n");
-    long_no_colon[96..100].copy_from_slice(b"\r\n\r\n");
+    long_no_colon[340..344].copy_from_slice(b"\r\n\r\n");
     assert!(matches!(
-      parse_request_head_into(&long_no_colon[..100], &mut slots, ParseOptions::relaxed()),
-      Err(H1Error::Malformed(detail)) if detail.offset() == 96
+      parse_request_head_into(&long_no_colon[..344], &mut slots, ParseOptions::relaxed()),
+      Err(H1Error::Malformed(detail)) if detail.at() == 340
     ));
+
+    // CRLF straddling the exact 255/256 short-line boundary (`\r` at 255, `\n` at 256).
+    let mut straddle = [b'a'; 300];
+    straddle[..16].copy_from_slice(b"GET / HTTP/1.1\r\n");
+    straddle[20] = b':';
+    straddle[21] = b' ';
+    straddle[16 + 255] = b'\r';
+    straddle[16 + 256] = b'\n';
+    straddle[16 + 257] = b'\r';
+    straddle[16 + 258] = b'\n';
+    let parsed_straddle =
+      parse_request_head_into(&straddle[..16 + 259], &mut slots, ParseOptions::relaxed())
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed_straddle.header_count(), 1);
+    assert_eq!(parsed_straddle.get(0).unwrap().name_bytes(), b"aaaa");
+    assert_eq!(parsed_straddle.get(0).unwrap().value().len(), 249);
+    // Truncating after the `\r` at offset 255 stays Partial (`Ok(None)`).
+    assert!(
+      parse_request_head_into(&straddle[..16 + 256], &mut slots, ParseOptions::relaxed())
+        .unwrap()
+        .is_none()
+    );
 
     // Relaxed header names beginning with a non-CRLF/non-OWS byte <= 0x20
     // (e.g. NUL) still parse as field lines without tripping the fast `<= ' '`

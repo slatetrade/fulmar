@@ -17,7 +17,7 @@
 use super::{
   LineEnd, delimit_line, delimit_line_scan, malformed,
   swar::{self, Scan, WithScan},
-  unchecked::{BoundedCursor, CursorEmptyLine, StrictLineStep},
+  unchecked::{BoundedCursor, CursorEmptyLine, StrictStep},
   validate_field_line,
   view::HeadView,
 };
@@ -507,8 +507,7 @@ pub(crate) fn scan_head_from_buffer(
         match cursor.step_strict_line(
           |rest| scan.skip_tchar(rest),
           |val_rest| scan.skip_field_content(val_rest),
-        ) {
-          StrictLineStep::Field(field) => {
+          |field| {
             record_key_field(
               field.name,
               field.value,
@@ -516,9 +515,11 @@ pub(crate) fn scan_head_from_buffer(
               &mut key,
             );
             field_count = field_count.wrapping_add(1);
-          }
-          StrictLineStep::Partial => break,
-          StrictLineStep::Invalid => {
+          },
+        ) {
+          StrictStep::Field => {}
+          StrictStep::Partial => break,
+          StrictStep::Invalid => {
             return finish_invalid_from_buffer(
               cursor.bounded(),
               input.len(),
@@ -635,8 +636,7 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
         match cursor.step_strict_line(
           |rest| scan.skip_tchar(rest),
           |val_rest| scan.skip_field_content(val_rest),
-        ) {
-          StrictLineStep::Field(field) => {
+          |field| {
             record_key_field(
               field.name,
               field.value,
@@ -644,14 +644,16 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
               &mut key,
             );
             field_count = field_count.wrapping_add(1);
-          }
-          StrictLineStep::Partial => {
+          },
+        ) {
+          StrictStep::Field => {}
+          StrictStep::Partial => {
             return Err(malformed(
               head.len(),
               "head does not end with an empty line",
             ));
           }
-          StrictLineStep::Invalid => {
+          StrictStep::Invalid => {
             return finish_invalid_head_block(head, cursor.pos(), field_count == 0);
           }
         }

@@ -373,10 +373,15 @@ pub(crate) struct StrictField<'a> {
 }
 
 /// Outcome of stepping one strict RFC 9112 §5 header line.
-pub(crate) enum StrictLineStep<'a> {
-  /// Complete valid strict field line (`name ":" OWS value OWS "\r\n"`);
-  /// cursor has advanced past the terminating CRLF.
-  Field(StrictField<'a>),
+///
+/// One-byte discriminant (returned in a single register) while the parsed
+/// [`StrictField`] is handed directly to an inline callback so hot SIMD loops
+/// avoid spilling a 48-byte enum on every header iteration.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum StrictStep {
+  /// Complete valid strict field line (`name ":" OWS value OWS "\r\n"`)
+  /// delivered to the callback; cursor has advanced past the terminating CRLF.
+  Field,
   /// Remaining bytes form a valid prefix of a strict field line (exhausted in
   /// `tchar+`, after `:`, in OWS, in valid field-content, or ending at a lone
   /// trailing CR) with zero bare CR/LF; `delimit_line` would return `Partial`.
@@ -417,6 +422,22 @@ impl<'a> BoundedCursor<'a> {
     self.pos
   }
 
+  /// Unscanned suffix `self.bounded[self.pos..]`.
+  #[inline(always)]
+  pub(crate) fn remaining(&self) -> &'a [u8] {
+    // SAFETY: `self.pos <= self.bounded.len()` by cursor invariant.
+    unsafe { self.bounded.get_unchecked(self.pos..) }
+  }
+
+  /// Unscanned suffix capped at `max_len` bytes.
+  #[inline(always)]
+  pub(crate) fn remaining_capped(&self, max_len: usize) -> &'a [u8] {
+    let rem = self.bounded.len().wrapping_sub(self.pos);
+    let end = self.pos.wrapping_add(rem.min(max_len));
+    // SAFETY: `self.pos <= end <= self.bounded.len()`.
+    unsafe { self.bounded.get_unchecked(self.pos..end) }
+  }
+
   /// Next byte at `self.pos`, or `None` at the end of `self.bounded`.
   #[inline(always)]
   pub(crate) fn peek(&self) -> Option<u8> {
@@ -447,21 +468,24 @@ impl<'a> BoundedCursor<'a> {
   }
 
   /// Advances past one strict RFC 9112 §5 field line (`tchar+ ":" OWS
-  /// field-content* OWS "\r\n"`).
+  /// field-content* OWS "\r\n"`), delivering the parsed [`StrictField`] to
+  /// `on_field`.
   ///
-  /// Returns [`StrictLineStep::Partial`] directly without re-scanning when a
+  /// Returns [`StrictStep::Partial`] directly without re-scanning when a
   /// valid name or value exhausts `self.bounded` or ends at a lone trailing
-  /// `b'\r'`. Returns [`StrictLineStep::Invalid`] without modifying `self.pos`
+  /// `b'\r'`. Returns [`StrictStep::Invalid`] without modifying `self.pos`
   /// on syntax errors or bare CR/LF so cold diagnostics report exact offsets.
   #[inline(always)]
-  pub(crate) fn step_strict_line<FName, FVal>(
+  pub(crate) fn step_strict_line<FName, FVal, FOnField>(
     &mut self,
     skip_name: FName,
     skip_val: FVal,
-  ) -> StrictLineStep<'a>
+    on_field: FOnField,
+  ) -> StrictStep
   where
     FName: FnOnce(&'a [u8]) -> usize,
     FVal: FnOnce(&'a [u8]) -> usize,
+    FOnField: FnOnce(StrictField<'a>),
   {
     let line_start = self.pos;
     // SAFETY: `line_start <= self.bounded.len()` by invariant.
@@ -469,19 +493,19 @@ impl<'a> BoundedCursor<'a> {
     let rest_len = rest.len();
     let name_len = skip_name(rest);
     if name_len == 0 {
-      return StrictLineStep::Invalid;
+      return StrictStep::Invalid;
     }
     if name_len >= rest_len {
       // Every byte in `rest` is a `tchar` (never CR or LF).
-      return StrictLineStep::Partial;
+      return StrictStep::Partial;
     }
     // SAFETY: `name_len < rest_len == rest.len()`.
     let delim = unsafe { *rest.get_unchecked(name_len) };
     if delim != b':' {
       if delim == b'\r' && name_len.wrapping_add(1) == rest_len {
-        return StrictLineStep::Partial;
+        return StrictStep::Partial;
       }
-      return StrictLineStep::Invalid;
+      return StrictStep::Invalid;
     }
     // SAFETY: `name_len < rest_len`.
     let name = unsafe { rest.get_unchecked(..name_len) };
@@ -494,14 +518,14 @@ impl<'a> BoundedCursor<'a> {
     if val_raw_len >= val_rest_len.saturating_sub(1) {
       if val_raw_len >= val_rest_len {
         // Every byte in `val_rest` is valid field-content (never CR or LF).
-        return StrictLineStep::Partial;
+        return StrictStep::Partial;
       }
       // `val_raw_len + 1 == val_rest_len`: check for an undecided lone CR.
       // SAFETY: `val_raw_len < val_rest_len`.
       if unsafe { *val_rest.get_unchecked(val_raw_len) } == b'\r' {
-        return StrictLineStep::Partial;
+        return StrictStep::Partial;
       }
-      return StrictLineStep::Invalid;
+      return StrictStep::Invalid;
     }
     // SAFETY: `val_raw_len < val_rest_len - 1` implies `val_raw_len + 1 < val_rest_len`.
     let (cr, lf) = unsafe {
@@ -511,7 +535,7 @@ impl<'a> BoundedCursor<'a> {
       )
     };
     if cr != b'\r' || lf != b'\n' {
-      return StrictLineStep::Invalid;
+      return StrictStep::Invalid;
     }
     let val_len = if val_raw_len > 0 {
       // SAFETY: `val_raw_len > 0` and `val_raw_len < val_rest_len`, so
@@ -533,11 +557,12 @@ impl<'a> BoundedCursor<'a> {
     // `value_at + val_raw_len + 2 <= self.bounded.len()` because
     // `val_rest` begins at `value_at` and `val_raw_len + 2 <= val_rest_len`.
     self.pos = value_at.wrapping_add(val_raw_len).wrapping_add(2);
-    StrictLineStep::Field(StrictField {
+    on_field(StrictField {
       name,
       value,
       value_at,
-    })
+    });
+    StrictStep::Field
   }
 }
 
@@ -630,6 +655,18 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     self.written >= self.cap
   }
 
+  /// Unscanned suffix starting at `self.pos()`.
+  #[inline(always)]
+  pub(crate) fn remaining(&self) -> &'a [u8] {
+    self.cursor.remaining()
+  }
+
+  /// Unscanned suffix capped at `max_len` bytes.
+  #[inline(always)]
+  pub(crate) fn remaining_capped(&self, max_len: usize) -> &'a [u8] {
+    self.cursor.remaining_capped(max_len)
+  }
+
   /// Next byte at `self.pos()`, or `None` at end of bounded buffer.
   #[inline(always)]
   pub(crate) fn peek(&self) -> Option<u8> {
@@ -651,124 +688,70 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     }
   }
 
-  /// Scans one strict field line and appends its span into `self.storage`
-  /// without bounds checks when `self.written < self.cap`.
+  /// Scans one strict field line, appends its span into `self.storage` without
+  /// bounds checks when `self.written < self.cap`, and invokes `on_field`.
   #[inline(always)]
-  pub(crate) fn step_strict_line<FName, FVal>(
+  pub(crate) fn step_strict_line<FName, FVal, FOnField>(
     &mut self,
     skip_name: FName,
     skip_val: FVal,
-  ) -> StrictLineStep<'a>
+    on_field: FOnField,
+  ) -> StrictStep
   where
     FName: FnOnce(&'a [u8]) -> usize,
     FVal: FnOnce(&'a [u8]) -> usize,
+    FOnField: FnOnce(StrictField<'a>),
   {
     if self.written >= self.cap {
-      return StrictLineStep::Invalid;
+      return StrictStep::Invalid;
     }
     let line_start = self.cursor.pos();
-    match self.cursor.step_strict_line(skip_name, skip_val) {
-      StrictLineStep::Field(field) => {
-        let span = HeaderSpan::from_bounded(
-          line_start,
-          field.name.len(),
-          field.value_at,
-          field.value.len(),
-        );
-        // SAFETY: `self.written < self.cap <= N`, so `self.written` is strictly
-        // in bounds of `self.storage.spans: [MaybeUninit<HeaderSpan>; N]`. Both
-        // `name` and `value` lie inside `line_start..self.cursor.pos() <= u16::MAX`.
-        unsafe {
-          self
-            .storage
-            .spans
-            .get_unchecked_mut(self.written)
-            .write(span);
-        }
-        self.written = self.written.wrapping_add(1);
-        StrictLineStep::Field(field)
+    let storage = &mut *self.storage;
+    let written = &mut self.written;
+    self.cursor.step_strict_line(skip_name, skip_val, |field| {
+      let span = HeaderSpan::from_bounded(
+        line_start,
+        field.name.len(),
+        field.value_at,
+        field.value.len(),
+      );
+      // SAFETY: Checked `*written < self.cap <= N` above, so `*written` is
+      // strictly in bounds of `storage.spans: [MaybeUninit<HeaderSpan>; N]`.
+      // Both `name` and `value` lie inside `line_start..self.cursor.pos() <= u16::MAX`.
+      unsafe {
+        storage.spans.get_unchecked_mut(*written).write(span);
       }
-      StrictLineStep::Partial => StrictLineStep::Partial,
-      StrictLineStep::Invalid => StrictLineStep::Invalid,
-    }
+      *written = written.wrapping_add(1);
+      on_field(field);
+    })
   }
 
-  /// Processes one relaxed header line in a single forward pass: finds the
-  /// first `:`, CR, or LF via `find_colon_or_eol`, then (only after `:`) finds
-  /// the line's CR/LF via `find_eol` so field-name bytes are never scanned
-  /// twice. Checks CRLF termination, enforces `cap`, checks empty-name and
-  /// whitespace-before-colon rules, trims OWS, records the span, and advances
-  /// the cursor.
+  /// Processes one bounded-length relaxed header line given the candidate
+  /// CR/LF offset `cr` within `self.remaining()`, finding `:` with pure 64-bit
+  /// SWAR (`find_byte_swar_fast`) so the hot SIMD loop keeps only a single
+  /// `\r\n` SIMD engine in registers with full loop-carried ILP.
   #[inline(always)]
-  pub(crate) fn step_relaxed_line<FColon, FEol>(
-    &mut self,
-    find_colon_or_eol: FColon,
-    find_eol: FEol,
-  ) -> RelaxedStep
-  where
-    FColon: FnOnce(&'a [u8]) -> Option<usize>,
-    FEol: FnOnce(&'a [u8]) -> Option<usize>,
-  {
+  pub(crate) fn step_relaxed_short_line(&mut self, cr: usize) -> RelaxedStep {
     let bounded = self.cursor.bounded;
     let line_start = self.cursor.pos;
-    // SAFETY: `line_start <= bounded.len()` by `BoundedCursor` invariant.
-    let rest = unsafe { bounded.get_unchecked(line_start..) };
-    let rem = rest.len();
-    let Some(delim) = find_colon_or_eol(rest) else {
-      return RelaxedStep::Partial;
-    };
-    if delim >= rem {
-      return RelaxedStep::Partial;
-    }
-    // SAFETY: `delim < rem == rest.len()`.
-    let delim_byte = unsafe { *rest.get_unchecked(delim) };
-    if delim_byte != b':' {
-      let abs_eol = line_start.wrapping_add(delim);
-      if delim >= rem.saturating_sub(1) {
-        if delim_byte == b'\r' {
-          return RelaxedStep::Partial;
-        }
-        return RelaxedStep::Bare(abs_eol);
-      }
-      // SAFETY: `delim < rem - 1`, so `delim + 1 < rest.len()`.
-      let next_byte = unsafe { *rest.get_unchecked(delim.wrapping_add(1)) };
-      if delim_byte != b'\r' || next_byte != b'\n' {
-        return RelaxedStep::Bare(abs_eol);
-      }
-      let next_pos = abs_eol.wrapping_add(2);
-      if self.written >= self.cap {
-        return RelaxedStep::Overflow { next_pos };
-      }
-      return RelaxedStep::NoColon {
-        line_end_at: abs_eol,
-        next_pos,
-      };
-    }
-
-    let raw_off = delim.wrapping_add(1);
-    // SAFETY: `delim < rem`, so `raw_off <= rest.len()`.
-    let after_colon = unsafe { rest.get_unchecked(raw_off..) };
-    let after_rem = after_colon.len();
-    let Some(cr_rel) = find_eol(after_colon) else {
-      return RelaxedStep::Partial;
-    };
-    let abs_cr = line_start.wrapping_add(raw_off).wrapping_add(cr_rel);
-    if cr_rel >= after_rem.saturating_sub(1) {
-      if cr_rel < after_rem {
-        // SAFETY: `cr_rel < after_rem == after_colon.len()`.
-        if unsafe { *after_colon.get_unchecked(cr_rel) } == b'\r' {
+    let rem = bounded.len().wrapping_sub(line_start);
+    if cr >= rem.saturating_sub(1) {
+      if cr < rem {
+        let abs_cr = line_start.wrapping_add(cr);
+        // SAFETY: `cr < rem` implies `abs_cr < bounded.len()`.
+        if unsafe { *bounded.get_unchecked(abs_cr) } == b'\r' {
           return RelaxedStep::Partial;
         }
         return RelaxedStep::Bare(abs_cr);
       }
       return RelaxedStep::Partial;
     }
-    // SAFETY: `cr_rel < after_rem - 1`, so `cr_rel` and `cr_rel + 1` lie within
-    // `after_colon`.
+    let abs_cr = line_start.wrapping_add(cr);
+    // SAFETY: `cr < rem - 1` implies `abs_cr + 1 < bounded.len()`.
     let (b0, b1) = unsafe {
       (
-        *after_colon.get_unchecked(cr_rel),
-        *after_colon.get_unchecked(cr_rel.wrapping_add(1)),
+        *bounded.get_unchecked(abs_cr),
+        *bounded.get_unchecked(abs_cr.wrapping_add(1)),
       )
     };
     if b0 != b'\r' || b1 != b'\n' {
@@ -778,25 +761,118 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     if self.written >= self.cap {
       return RelaxedStep::Overflow { next_pos };
     }
-    if delim == 0 {
+    // SAFETY: `line_start <= abs_cr < bounded.len()`.
+    let body = unsafe { bounded.get_unchecked(line_start..abs_cr) };
+    let Some(colon) = find_byte_swar_fast(body, b':') else {
+      return RelaxedStep::NoColon {
+        line_end_at: abs_cr,
+        next_pos,
+      };
+    };
+    if colon == 0 {
       return RelaxedStep::EmptyName {
         line_start,
         next_pos,
       };
     }
-    // SAFETY: `0 < delim < rem == rest.len()`, so `delim - 1 < rest.len()`.
-    let last_name = unsafe { *rest.get_unchecked(delim.wrapping_sub(1)) };
+    // SAFETY: `0 < colon < body.len()`, so `colon - 1 < body.len()`.
+    let last_name = unsafe { *body.get_unchecked(colon.wrapping_sub(1)) };
     if last_name == b' ' || last_name == b'\t' {
       return RelaxedStep::WhitespaceBeforeColon {
-        ws_at: line_start.wrapping_add(delim).wrapping_sub(1),
+        ws_at: line_start.wrapping_add(colon).wrapping_sub(1),
         next_pos,
       };
     }
-    // SAFETY: `cr_rel < after_rem == after_colon.len()`.
-    let raw = unsafe { after_colon.get_unchecked(..cr_rel) };
+    let raw_off = colon.wrapping_add(1);
+    // SAFETY: `colon < body.len()`, so `raw_off <= body.len()`.
+    let raw = unsafe { body.get_unchecked(raw_off..) };
     let (lead, val_len) = trim_ows_range(raw);
     let value_at = line_start.wrapping_add(raw_off).wrapping_add(lead);
-    let span = HeaderSpan::from_bounded(line_start, delim, value_at, val_len);
+    let span = HeaderSpan::from_bounded(line_start, colon, value_at, val_len);
+    // SAFETY: `self.written < self.cap <= N`, so `self.written` is strictly in
+    // bounds of `self.storage.spans`. All four coordinates lie inside
+    // `line_start..abs_cr < next_pos <= bounded.len() <= u16::MAX`.
+    unsafe {
+      self
+        .storage
+        .spans
+        .get_unchecked_mut(self.written)
+        .write(span);
+    }
+    self.written = self.written.wrapping_add(1);
+    self.cursor.pos = next_pos;
+    RelaxedStep::Ok
+  }
+
+  /// Processes one relaxed header line whose CR/LF offset `cr` and optional
+  /// `:` offset `colon` were already resolved in a single pass (used by the
+  /// out-of-line long-line handler). Independently validates all bounds inside
+  /// this module.
+  #[inline]
+  pub(crate) fn step_relaxed_resolved(&mut self, cr: usize, colon: Option<usize>) -> RelaxedStep {
+    let bounded = self.cursor.bounded;
+    let line_start = self.cursor.pos;
+    let rem = bounded.len().wrapping_sub(line_start);
+    if cr >= rem.saturating_sub(1) {
+      if cr < rem {
+        let abs_cr = line_start.wrapping_add(cr);
+        // SAFETY: `cr < rem` implies `abs_cr < bounded.len()`.
+        if unsafe { *bounded.get_unchecked(abs_cr) } == b'\r' {
+          return RelaxedStep::Partial;
+        }
+        return RelaxedStep::Bare(abs_cr);
+      }
+      return RelaxedStep::Partial;
+    }
+    let abs_cr = line_start.wrapping_add(cr);
+    // SAFETY: `cr < rem - 1` implies `abs_cr + 1 < bounded.len()`.
+    let (b0, b1) = unsafe {
+      (
+        *bounded.get_unchecked(abs_cr),
+        *bounded.get_unchecked(abs_cr.wrapping_add(1)),
+      )
+    };
+    if b0 != b'\r' || b1 != b'\n' {
+      return RelaxedStep::Bare(abs_cr);
+    }
+    let next_pos = abs_cr.wrapping_add(2);
+    if self.written >= self.cap {
+      return RelaxedStep::Overflow { next_pos };
+    }
+    let Some(colon) = colon else {
+      return RelaxedStep::NoColon {
+        line_end_at: abs_cr,
+        next_pos,
+      };
+    };
+    if colon >= cr {
+      return RelaxedStep::NoColon {
+        line_end_at: abs_cr,
+        next_pos,
+      };
+    }
+    // SAFETY: `line_start <= abs_cr < bounded.len()`.
+    let body = unsafe { bounded.get_unchecked(line_start..abs_cr) };
+    if colon == 0 {
+      return RelaxedStep::EmptyName {
+        line_start,
+        next_pos,
+      };
+    }
+    // SAFETY: `0 < colon < cr == body.len()`, so `colon - 1 < body.len()`.
+    let last_name = unsafe { *body.get_unchecked(colon.wrapping_sub(1)) };
+    if last_name == b' ' || last_name == b'\t' {
+      return RelaxedStep::WhitespaceBeforeColon {
+        ws_at: line_start.wrapping_add(colon).wrapping_sub(1),
+        next_pos,
+      };
+    }
+    let raw_off = colon.wrapping_add(1);
+    // SAFETY: `colon < body.len()`, so `raw_off <= body.len()`.
+    let raw = unsafe { body.get_unchecked(raw_off..) };
+    let (lead, val_len) = trim_ows_range(raw);
+    let value_at = line_start.wrapping_add(raw_off).wrapping_add(lead);
+    let span = HeaderSpan::from_bounded(line_start, colon, value_at, val_len);
     // SAFETY: `self.written < self.cap <= N`, so `self.written` is strictly in
     // bounds of `self.storage.spans`. All four coordinates lie inside
     // `line_start..abs_cr < next_pos <= bounded.len() <= u16::MAX`.
@@ -1908,11 +1984,11 @@ mod tests {
     assert!(!writer.is_full());
     assert_eq!(writer.peek(), Some(b'H'));
     assert!(matches!(
-      writer.step_relaxed_line(find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast),
+      writer.step_relaxed_short_line(15),
       RelaxedStep::Ok
     ));
     assert!(matches!(
-      writer.step_relaxed_line(find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast),
+      writer.step_relaxed_short_line(12),
       RelaxedStep::Ok
     ));
     assert_eq!(writer.written(), 2);
@@ -1940,7 +2016,7 @@ mod tests {
       let mut zw = HeadSpanWriter::new(&mut zero, head, head.len(), 16, 8);
       assert!(zw.is_full());
       assert!(matches!(
-        zw.step_relaxed_line(find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast),
+        zw.step_relaxed_short_line(15),
         RelaxedStep::Overflow { next_pos: 33 }
       ));
     }
@@ -1953,10 +2029,7 @@ mod tests {
     let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
     {
       let mut writer = HeadSpanWriter::new(&mut storage, head, head.len(), 16, 4);
-      assert!(matches!(
-        writer.step_relaxed_line(find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast),
-        RelaxedStep::Ok
-      ));
+      assert!(matches!(writer.step_relaxed_short_line(7), RelaxedStep::Ok));
       let Ok(finished) = writer.finish_if_empty_line() else {
         panic!("expected empty line");
       };
@@ -1984,11 +2057,9 @@ mod tests {
       b"Host: example.com\r",
     ] {
       let mut cur = BoundedCursor::new(partial, partial.len(), 0);
-      assert!(
-        matches!(
-          cur.step_strict_line(skip_tchar, skip_val),
-          StrictLineStep::Partial
-        ),
+      assert_eq!(
+        cur.step_strict_line(skip_tchar, skip_val, |_| panic!("unexpected field")),
+        StrictStep::Partial,
         "expected Partial for {partial:?}"
       );
       assert_eq!(cur.pos(), 0);
@@ -2005,11 +2076,9 @@ mod tests {
       b"Host\r\n",
     ] {
       let mut cur = BoundedCursor::new(invalid, invalid.len(), 0);
-      assert!(
-        matches!(
-          cur.step_strict_line(skip_tchar, skip_val),
-          StrictLineStep::Invalid
-        ),
+      assert_eq!(
+        cur.step_strict_line(skip_tchar, skip_val, |_| panic!("unexpected field")),
+        StrictStep::Invalid,
         "expected Invalid for {invalid:?}"
       );
       assert_eq!(cur.pos(), 0);
@@ -2019,9 +2088,20 @@ mod tests {
   #[test]
   fn step_relaxed_line_preserves_precedence_in_single_pass() {
     let mut storage = SpanStorage::<4>::new();
-    let step = |buf: &[u8], cap: usize| {
+    let mut step_short = |buf: &[u8], cap: usize| {
       let mut w = HeadSpanWriter::new(&mut storage, buf, buf.len(), 0, cap);
-      w.step_relaxed_line(find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast)
+      let Some(cr) = find_cr_or_lf_swar_fast(buf) else {
+        return RelaxedStep::Partial;
+      };
+      w.step_relaxed_short_line(cr)
+    };
+    let mut step_resolved = |buf: &[u8], cap: usize| {
+      let mut w = HeadSpanWriter::new(&mut storage, buf, buf.len(), 0, cap);
+      let Some(cr) = find_cr_or_lf_swar_fast(buf) else {
+        return RelaxedStep::Partial;
+      };
+      let colon = find_byte_swar_fast(&buf[..cr], b':');
+      w.step_relaxed_resolved(cr, colon)
     };
 
     // Partial cases before and after `:`.
@@ -2033,55 +2113,77 @@ mod tests {
       b"Host: value\r",
     ] {
       assert!(
-        matches!(step(partial, 4), RelaxedStep::Partial),
+        matches!(step_short(partial, 4), RelaxedStep::Partial),
+        "{partial:?}"
+      );
+      assert!(
+        matches!(step_resolved(partial, 4), RelaxedStep::Partial),
         "{partial:?}"
       );
     }
 
     // Bare CR/LF outranks NoColon, EmptyName, WhitespaceBeforeColon, and Overflow.
-    assert!(matches!(step(b"NoColon\n", 0), RelaxedStep::Bare(7)));
-    assert!(matches!(step(b"NoColon\rX", 0), RelaxedStep::Bare(7)));
-    assert!(matches!(step(b": val\n", 0), RelaxedStep::Bare(5)));
-    assert!(matches!(step(b"Host : val\rX", 0), RelaxedStep::Bare(10)));
+    assert!(matches!(step_short(b"NoColon\n", 0), RelaxedStep::Bare(7)));
+    assert!(matches!(
+      step_resolved(b"NoColon\n", 0),
+      RelaxedStep::Bare(7)
+    ));
+    assert!(matches!(step_short(b"NoColon\rX", 0), RelaxedStep::Bare(7)));
+    assert!(matches!(step_short(b": val\n", 0), RelaxedStep::Bare(5)));
+    assert!(matches!(
+      step_short(b"Host : val\rX", 0),
+      RelaxedStep::Bare(10)
+    ));
 
     // Overflow outranks NoColon, EmptyName, and WhitespaceBeforeColon.
     assert!(matches!(
-      step(b"NoColon\r\n", 0),
+      step_short(b"NoColon\r\n", 0),
       RelaxedStep::Overflow { next_pos: 9 }
     ));
     assert!(matches!(
-      step(b": val\r\n", 0),
+      step_resolved(b"NoColon\r\n", 0),
+      RelaxedStep::Overflow { next_pos: 9 }
+    ));
+    assert!(matches!(
+      step_short(b": val\r\n", 0),
       RelaxedStep::Overflow { next_pos: 7 }
     ));
     assert!(matches!(
-      step(b"Host : val\r\n", 0),
+      step_short(b"Host : val\r\n", 0),
       RelaxedStep::Overflow { next_pos: 12 }
     ));
 
     // Exact syntax error offsets when capacity remains.
     assert!(matches!(
-      step(b"NoColon\r\n", 4),
+      step_short(b"NoColon\r\n", 4),
       RelaxedStep::NoColon {
         line_end_at: 7,
         next_pos: 9
       }
     ));
     assert!(matches!(
-      step(b": val\r\n", 4),
+      step_resolved(b"NoColon\r\n", 4),
+      RelaxedStep::NoColon {
+        line_end_at: 7,
+        next_pos: 9
+      }
+    ));
+    assert!(matches!(
+      step_short(b": val\r\n", 4),
       RelaxedStep::EmptyName {
         line_start: 0,
         next_pos: 7
       }
     ));
     assert!(matches!(
-      step(b"Host : val\r\n", 4),
+      step_short(b"Host : val\r\n", 4),
       RelaxedStep::WhitespaceBeforeColon {
         ws_at: 4,
         next_pos: 12
       }
     ));
     assert!(matches!(
-      step(b"Host\t: val\r\n", 4),
+      step_resolved(b"Host\t: val\r\n", 4),
       RelaxedStep::WhitespaceBeforeColon {
         ws_at: 4,
         next_pos: 12

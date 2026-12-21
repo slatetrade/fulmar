@@ -24,7 +24,7 @@ use crate::{
     HeaderField, HeaderSlots, LineEnd, MAX_HEAD_BYTES, MAX_HEADERS, ParsedHeaders, delimit_line,
     malformed,
     swar::{self, Scan, WithScan},
-    unchecked::{self, BoundSpans, ChunkDataSplit, EmptyLineOutcome, FinishedHead, StrictLineStep},
+    unchecked::{self, BoundSpans, ChunkDataSplit, EmptyLineOutcome, FinishedHead, StrictStep},
     validate_field_line,
   },
 };
@@ -512,10 +512,11 @@ fn scan_chunk_trailers<'a, 's, const N: usize>(
         match writer.step_strict_line(
           |rest| scan.skip_tchar(rest),
           |val_rest| scan.skip_field_content(val_rest),
+          |_| {},
         ) {
-          StrictLineStep::Field(_) => {}
-          StrictLineStep::Partial => break,
-          StrictLineStep::Invalid => {
+          StrictStep::Field => {}
+          StrictStep::Partial => break,
+          StrictStep::Invalid => {
             return finish_invalid_trailer_line(writer.bounded(), input.len(), writer.pos());
           }
         }
