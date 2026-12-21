@@ -546,7 +546,8 @@ impl<'a> SettingsFrame<'a> {
   /// Constructs a non-ACK `SETTINGS` frame from raw 6-octet parameter bytes.
   #[inline]
   pub fn new(raw_params: &'a [u8]) -> Result<Self, FrameError> {
-    if !raw_params.chunks_exact(SETTING_LEN).remainder().is_empty() {
+    let (_, remainder) = raw_params.as_chunks::<SETTING_LEN>();
+    if !remainder.is_empty() {
       return Err(FrameError::FrameSizeError);
     }
     let len = u32::try_from(raw_params.len()).map_err(|_| FrameError::PayloadTooLarge(u32::MAX))?;
@@ -574,7 +575,7 @@ impl<'a> SettingsFrame<'a> {
   /// Returns the number of 6-octet parameters in this frame.
   #[inline]
   pub fn param_count(&self) -> usize {
-    self.raw_params.chunks_exact(SETTING_LEN).len()
+    self.raw_params.as_chunks::<SETTING_LEN>().0.len()
   }
 
   /// Returns the raw encoded parameter bytes.
@@ -582,6 +583,20 @@ impl<'a> SettingsFrame<'a> {
   pub const fn raw_params(&self) -> &'a [u8] {
     self.raw_params
   }
+}
+
+/// Validates `PUSH_PROMISE` stream identifier parity per RFC 9113 §5.1.1 and §6.6:
+/// the associated stream must be client-initiated (odd) and the promised stream
+/// must be server-initiated (even, non-zero).
+#[inline]
+pub(crate) const fn validate_push_promise_ids(
+  stream_id: StreamId,
+  promised_stream_id: StreamId,
+) -> Result<(), FrameError> {
+  if !stream_id.is_client_initiated() || !promised_stream_id.is_server_initiated() {
+    return Err(FrameError::ProtocolError);
+  }
+  Ok(())
 }
 
 /// Decoded or outbound `PUSH_PROMISE` frame payload (RFC 9113 §6.6).
@@ -595,8 +610,9 @@ pub struct PushPromiseFrame<'a> {
 }
 
 impl<'a> PushPromiseFrame<'a> {
-  /// Constructs an unpadded `PUSH_PROMISE` frame, rejecting stream 0 for either
-  /// identifier and payloads over [`MAX_MAX_FRAME_SIZE`].
+  /// Constructs an unpadded `PUSH_PROMISE` frame, enforcing RFC 9113 §5.1.1 / §6.6
+  /// stream-ID parity (odd associated stream, even non-zero promised stream) and
+  /// payloads within [`MAX_MAX_FRAME_SIZE`].
   #[inline]
   pub fn new(
     stream_id: StreamId,
@@ -604,9 +620,7 @@ impl<'a> PushPromiseFrame<'a> {
     fragment: &'a [u8],
     end_headers: bool,
   ) -> Result<Self, FrameError> {
-    if stream_id.is_zero() || promised_stream_id.is_zero() {
-      return Err(FrameError::ProtocolError);
-    }
+    validate_push_promise_ids(stream_id, promised_stream_id)?;
     let total = fragment
       .len()
       .checked_add(4)

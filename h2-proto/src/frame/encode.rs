@@ -204,28 +204,24 @@ pub fn encode_settings_ack(out: &mut [u8]) -> Result<usize, FrameError> {
 
 /// Encodes a `SETTINGS` frame from a validated [`Settings`] struct into `out`,
 /// emitting only parameters that differ from the RFC 9113 §6.5.2 defaults.
+///
+/// Rejects undersized destinations before writing any bytes and reports the
+/// complete required length (`9 + settings.encoded_len()`) in
+/// [`BufferTooSmallDetail::needed`].
 #[inline]
 pub fn encode_settings(settings: &Settings, out: &mut [u8]) -> Result<usize, FrameError> {
-  let have = out.len();
-  let Some(payload_dst) = out.get_mut(FRAME_HEADER_LEN..) else {
+  let payload_len = settings.encoded_len();
+  let (len_u32, total) = reserve_frame(out, payload_len)?;
+  let hdr = FrameHeader::new(len_u32, FrameType::Settings, Flags::EMPTY, StreamId::ZERO)?;
+  let at = encode_header(hdr, out)?;
+  let Some(payload_dst) = out.get_mut(at..total) else {
     return Err(FrameError::Buffer(BufferTooSmallDetail::new(
-      FRAME_HEADER_LEN,
-      have,
+      total,
+      out.len(),
     )));
   };
-  let payload_len = settings
-    .encode_payload(payload_dst)
-    .map_err(|err| match err {
-      FrameError::Buffer(detail) => FrameError::Buffer(BufferTooSmallDetail::new(
-        detail.needed().saturating_add(FRAME_HEADER_LEN),
-        have,
-      )),
-      other => other,
-    })?;
-  let len_u32 = u32::try_from(payload_len).map_err(|_| FrameError::PayloadTooLarge(u32::MAX))?;
-  let hdr = FrameHeader::new(len_u32, FrameType::Settings, Flags::EMPTY, StreamId::ZERO)?;
-  let _ = encode_header(hdr, out)?;
-  Ok(FRAME_HEADER_LEN.saturating_add(payload_len))
+  let written = settings.encode_payload(payload_dst)?;
+  Ok(at.saturating_add(written))
 }
 
 /// Encodes a `SETTINGS` frame from an explicit slice of raw [`Setting`]
@@ -245,7 +241,9 @@ pub fn encode_settings_params(params: &[Setting], out: &mut [u8]) -> Result<usiz
   Ok(total)
 }
 
-/// Encodes an unpadded `PUSH_PROMISE` frame into `out`.
+/// Encodes an unpadded `PUSH_PROMISE` frame into `out`, enforcing RFC 9113
+/// §5.1.1 / §6.6 stream-ID parity (odd associated stream, even non-zero
+/// promised stream).
 #[inline]
 pub fn encode_push_promise(
   stream_id: StreamId,
@@ -254,9 +252,7 @@ pub fn encode_push_promise(
   end_headers: bool,
   out: &mut [u8],
 ) -> Result<usize, FrameError> {
-  if stream_id.is_zero() || promised_stream_id.is_zero() {
-    return Err(FrameError::ProtocolError);
-  }
+  crate::frame::validate_push_promise_ids(stream_id, promised_stream_id)?;
   let payload_len = fragment
     .len()
     .checked_add(4)
@@ -406,7 +402,7 @@ pub fn encode_frame(frame: &RawFrame<'_>, out: &mut [u8]) -> Result<usize, Frame
         encode_settings_ack(out)
       } else {
         let raw_params = f.raw_params();
-        if !raw_params.chunks_exact(SETTING_LEN).remainder().is_empty() {
+        if !raw_params.as_chunks::<SETTING_LEN>().1.is_empty() {
           return Err(FrameError::FrameSizeError);
         }
         let (len_u32, total) = reserve_frame(out, raw_params.len())?;

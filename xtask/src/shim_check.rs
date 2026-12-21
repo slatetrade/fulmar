@@ -3529,6 +3529,7 @@ mod tests {
       &[
         "http-semantics",
         "h1-proto",
+        "h2-proto",
         "h3-proto",
         "formdata-proto",
         "uri-proto",

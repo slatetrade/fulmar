@@ -163,7 +163,7 @@ fn settings_and_encoders_are_panic_free() {
       black_box(raw_settings.as_slice()),
       black_box(out.as_mut_slice())
     ),
-    6
+    27
   );
   assert_eq!(
     shim_settings_roundtrip(

@@ -237,7 +237,7 @@ fn decode_push_promise(
   header: FrameHeader,
   payload: &[u8],
 ) -> Result<PushPromiseFrame<'_>, FrameError> {
-  if header.stream_id().is_zero() {
+  if !header.stream_id().is_client_initiated() {
     return Err(FrameError::ProtocolError);
   }
   let flags = header.flags();
@@ -254,9 +254,7 @@ fn decode_push_promise(
     return Err(FrameError::FrameSizeError);
   };
   let promised = StreamId::from_wire(u32::from_be_bytes(*id_bytes));
-  if promised.is_zero() {
-    return Err(FrameError::ProtocolError);
-  }
+  crate::frame::validate_push_promise_ids(header.stream_id(), promised)?;
   let fragment = strip_padding(rest, pad_len)?;
   Ok(PushPromiseFrame::from_decoded(
     header.stream_id(),

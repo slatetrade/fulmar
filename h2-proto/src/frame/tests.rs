@@ -397,6 +397,46 @@ fn settings_roundtrip_duplicates_unknowns_and_errors() {
     s.apply_setting(Setting::new(SETTING_NO_RFC7540_PRIORITIES, 2)),
     Err(FrameError::ProtocolError)
   );
+
+  // Every undersized destination reports the complete required length and leaves
+  // the buffer untouched so a single retry with `needed()` always succeeds.
+  let client_settings = Settings::for_client();
+  let payload_need = client_settings.encoded_len();
+  assert_eq!(payload_need, 18);
+  for have in 0..payload_need {
+    let mut dst = [0xaau8; 32];
+    assert_eq!(
+      client_settings.encode_payload(&mut dst[..have]),
+      Err(FrameError::Buffer(BufferTooSmallDetail::new(
+        payload_need,
+        have
+      )))
+    );
+    assert!(dst.iter().all(|&b| b == 0xaa));
+  }
+  let mut exact_payload = [0u8; 18];
+  assert_eq!(
+    client_settings.encode_payload(&mut exact_payload),
+    Ok(payload_need)
+  );
+
+  let frame_need = FRAME_HEADER_LEN + payload_need;
+  assert_eq!(frame_need, 27);
+  for have in 0..frame_need {
+    let mut dst = [0xbbu8; 32];
+    assert_eq!(
+      encode_settings(&client_settings, &mut dst[..have]),
+      Err(FrameError::Buffer(BufferTooSmallDetail::new(
+        frame_need, have
+      )))
+    );
+    assert!(dst.iter().all(|&b| b == 0xbb));
+  }
+  let mut exact_frame = [0u8; 27];
+  assert_eq!(
+    encode_settings(&client_settings, &mut exact_frame),
+    Ok(frame_need)
+  );
 }
 
 #[test]
@@ -418,6 +458,44 @@ fn push_promise_ping_goaway_window_update_continuation_roundtrip() {
     decode_payload(bad_pp, &[0, 0, 0, 0]),
     Err(FrameError::ProtocolError)
   );
+  // PUSH_PROMISE parity rules (RFC 9113 §5.1.1 / §6.6): associated stream must be
+  // client-initiated (odd), promised stream must be server-initiated (even, non-zero).
+  // Odd promised stream (including with reserved high bit set) -> PROTOCOL_ERROR.
+  assert_eq!(
+    decode_payload(bad_pp, &[0x80, 0, 0, 3]),
+    Err(FrameError::ProtocolError)
+  );
+  assert_eq!(
+    PushPromiseFrame::new(sid(1), sid(3), b"h", true),
+    Err(FrameError::ProtocolError)
+  );
+  assert_eq!(
+    encode_push_promise(sid(1), sid(3), b"h", true, &mut buf),
+    Err(FrameError::ProtocolError)
+  );
+  // Even associated stream -> PROTOCOL_ERROR across decode, new, and encode.
+  let even_assoc = FrameHeader::new(4, FrameType::PushPromise, Flags::EMPTY, sid(2)).unwrap();
+  assert_eq!(
+    decode_payload(even_assoc, &[0, 0, 0, 4]),
+    Err(FrameError::ProtocolError)
+  );
+  assert_eq!(
+    PushPromiseFrame::new(sid(2), sid(4), b"h", true),
+    Err(FrameError::ProtocolError)
+  );
+  assert_eq!(
+    encode_push_promise(sid(2), sid(4), b"h", true, &mut buf),
+    Err(FrameError::ProtocolError)
+  );
+  // Valid odd associated + even promised with reserved bits set on wire -> accepted.
+  let reserved_pp = FrameHeader::new(5, FrameType::PushPromise, Flags::EMPTY, sid(1)).unwrap();
+  let decoded_pp = decode_payload(reserved_pp, &[0x80, 0, 0, 4, 0x82])
+    .expect("reserved bit masked before parity check")
+    .try_unwrap_push_promise()
+    .unwrap();
+  assert_eq!(decoded_pp.stream_id(), sid(1));
+  assert_eq!(decoded_pp.promised_stream_id(), sid(4));
+  assert_eq!(decoded_pp.fragment(), &[0x82]);
 
   // PING.
   let opaque = [1, 2, 3, 4, 5, 6, 7, 8];

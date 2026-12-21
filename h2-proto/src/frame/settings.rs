@@ -59,13 +59,14 @@ impl Setting {
 /// validated `SETTINGS` frame payload (RFC 9113 §6.5.1).
 #[derive(Debug, Clone)]
 pub struct SettingsIter<'a> {
-  chunks: core::slice::ChunksExact<'a, u8>,
+  chunks: core::slice::Iter<'a, [u8; SETTING_LEN]>,
 }
 
 impl<'a> SettingsIter<'a> {
   pub(crate) fn new(payload: &'a [u8]) -> Self {
+    let (chunks, _) = payload.as_chunks::<SETTING_LEN>();
     Self {
-      chunks: payload.chunks_exact(SETTING_LEN),
+      chunks: chunks.iter(),
     }
   }
 }
@@ -75,8 +76,7 @@ impl Iterator for SettingsIter<'_> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    let chunk = self.chunks.next()?;
-    let [i0, i1, v0, v1, v2, v3] = *chunk.first_chunk::<SETTING_LEN>()?;
+    let [i0, i1, v0, v1, v2, v3] = *self.chunks.next()?;
     Some(Setting {
       id: u16::from_be_bytes([i0, i1]),
       value: u32::from_be_bytes([v0, v1, v2, v3]),
@@ -347,7 +347,8 @@ impl Settings {
   /// [`FrameError::FrameSizeError`].
   #[inline]
   pub fn decode_payload(payload: &[u8]) -> Result<Self, FrameError> {
-    if !payload.chunks_exact(SETTING_LEN).remainder().is_empty() {
+    let (_, remainder) = payload.as_chunks::<SETTING_LEN>();
+    if !remainder.is_empty() {
       return Err(FrameError::FrameSizeError);
     }
     let mut settings = Self::new();
@@ -357,10 +358,54 @@ impl Settings {
     Ok(settings)
   }
 
+  /// Returns the exact payload length in octets that [`encode_payload`] will
+  /// write for this settings set.
+  ///
+  /// [`encode_payload`]: Self::encode_payload
+  #[inline]
+  pub const fn encoded_len(&self) -> usize {
+    let mut len = 0usize;
+    if self.header_table_size != DEFAULT_HEADER_TABLE_SIZE {
+      len = len.saturating_add(SETTING_LEN);
+    }
+    if !self.enable_push {
+      len = len.saturating_add(SETTING_LEN);
+    }
+    if self.max_concurrent_streams.is_some() {
+      len = len.saturating_add(SETTING_LEN);
+    }
+    if self.initial_window_size != DEFAULT_INITIAL_WINDOW_SIZE {
+      len = len.saturating_add(SETTING_LEN);
+    }
+    if self.max_frame_size != DEFAULT_MAX_FRAME_SIZE {
+      len = len.saturating_add(SETTING_LEN);
+    }
+    if self.max_header_list_size.is_some() {
+      len = len.saturating_add(SETTING_LEN);
+    }
+    if self.enable_connect_protocol {
+      len = len.saturating_add(SETTING_LEN);
+    }
+    if self.no_rfc7540_priorities {
+      len = len.saturating_add(SETTING_LEN);
+    }
+    len
+  }
+
   /// Encodes all settings that differ from the RFC 9113 §6.5.2 default baseline
   /// as 6-octet `(id, value)` pairs into `out`, returning the bytes written.
+  ///
+  /// Rejects undersized destinations before writing any bytes and reports the
+  /// complete required length in [`BufferTooSmallDetail::needed`].
   #[inline]
   pub fn encode_payload(&self, out: &mut [u8]) -> Result<usize, FrameError> {
+    let needed = self.encoded_len();
+    if out.len() < needed {
+      return Err(FrameError::Buffer(BufferTooSmallDetail::new(
+        needed,
+        out.len(),
+      )));
+    }
     let mut at = 0usize;
     if self.header_table_size != DEFAULT_HEADER_TABLE_SIZE {
       at = write_setting(out, at, SETTING_HEADER_TABLE_SIZE, self.header_table_size)?;

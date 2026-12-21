@@ -44,15 +44,19 @@ pub fn frame_decode(
   frame::decode_frame(input, max_frame_size)
 }
 
-/// Forwards to [`Settings::decode_payload`] and [`Settings::encode_payload`].
+/// Forwards to [`Settings::decode_payload`], [`Settings::encoded_len`],
+/// [`Settings::encode_payload`], and [`frame::encode_settings`].
 #[inline]
 pub fn settings_roundtrip(payload: &[u8], out: &mut [u8]) -> Result<usize, FrameError> {
   let settings = Settings::decode_payload(payload)?;
-  settings.encode_payload(out)
+  let n1 = settings.encoded_len();
+  let n2 = settings.encode_payload(out)?;
+  let n3 = frame::encode_settings(&settings, out).unwrap_or(0);
+  Ok(n1.wrapping_add(n2).wrapping_add(n3))
 }
 
 /// Forwards to outbound frame encoders for DATA, HEADERS, RST_STREAM, SETTINGS,
-/// PING, GOAWAY, WINDOW_UPDATE, CONTINUATION, and PRIORITY_UPDATE.
+/// PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION, and PRIORITY_UPDATE.
 #[inline]
 pub fn frame_encode_variants(
   stream_id: StreamId,
@@ -63,6 +67,7 @@ pub fn frame_encode_variants(
   out: &mut [u8],
 ) -> usize {
   let err = H2Error::from_code(code);
+  let promised = StreamId::from_wire(increment);
   let mut sum = frame::encode_data(stream_id, payload, true, out).unwrap_or(0);
   sum = sum.wrapping_add(
     frame::encode_headers(
@@ -77,6 +82,8 @@ pub fn frame_encode_variants(
   );
   sum = sum.wrapping_add(frame::encode_rst_stream(stream_id, err, out).unwrap_or(0));
   sum = sum.wrapping_add(frame::encode_settings_ack(out).unwrap_or(0));
+  sum = sum
+    .wrapping_add(frame::encode_push_promise(stream_id, promised, payload, true, out).unwrap_or(0));
   sum = sum.wrapping_add(frame::encode_ping(opaque, true, out).unwrap_or(0));
   sum = sum.wrapping_add(frame::encode_goaway(stream_id, err, payload, out).unwrap_or(0));
   sum = sum.wrapping_add(frame::encode_window_update(stream_id, increment, out).unwrap_or(0));
