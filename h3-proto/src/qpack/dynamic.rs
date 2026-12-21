@@ -206,6 +206,16 @@ pub fn decode_field_section_dynamic(
   if prefix.ric > table.insert_count() {
     return Err(DynamicDecodeError::Blocked(prefix.ric));
   }
+  decode_field_section_body(input, prefix, table, out)
+}
+
+fn decode_field_section_body(
+  input: &[u8],
+  prefix: DynamicPrefix,
+  table: &DynamicTable,
+  out: &mut Vec<(String, String)>,
+) -> Result<u64, DynamicDecodeError> {
+  out.clear();
   let mut pos = prefix.body_offset;
   let mut local_err = false;
   let mut decoded_bytes = 0usize;
@@ -578,6 +588,10 @@ impl QpackOutBuf {
 struct UnackedSection {
   ric: u64,
   token: u16,
+  /// Whether this field section has completed transmission on the wire (`true`
+  /// immediately for standalone `encode_pairs`; flips `true` once `TxRing`
+  /// completes transmission when driven by `Connection`).
+  transmitted: bool,
   refs: Vec<u64>,
 }
 
@@ -737,7 +751,7 @@ impl QpackEncoder {
           let Some(front) = queue.front() else {
             return Err(H3Error::QpackDecoderStreamError);
           };
-          if front.ric > tx_ic {
+          if !front.transmitted || front.ric > tx_ic {
             return Err(H3Error::QpackDecoderStreamError);
           }
           let Some(sec) = queue.pop_front() else {
@@ -788,6 +802,19 @@ impl QpackEncoder {
           self.table.release_ref(abs);
         }
       }
+    }
+  }
+
+  /// Marks the queued dynamic field section identified by `(id, token)` as
+  /// transmitted on the wire so a subsequent `SectionAck(id)` may release it.
+  pub(crate) fn mark_section_transmitted(&mut self, id: StreamId, token: u16) {
+    if token == 0 {
+      return;
+    }
+    if let Some((_, queue)) = self.unacked.iter_mut().find(|(sid, _)| *sid == id)
+      && let Some(sec) = queue.iter_mut().find(|s| s.token == token)
+    {
+      sec.transmitted = true;
     }
   }
 
@@ -901,18 +928,29 @@ impl QpackEncoder {
     pairs: &[(String, String)],
     out: &mut [u8],
   ) -> Result<usize, EncodeError> {
-    let (written, _) = self.encode_pairs_tracked(stream_id, pairs, out)?;
+    let (written, _) = self.encode_pairs_inner(stream_id, pairs, out, true)?;
     Ok(written)
   }
 
   /// Internal tracked twin of [`encode_pairs`](Self::encode_pairs) returning
   /// `(bytes_written, rollback_token)` (`0` when no dynamic section was
-  /// committed, non-zero when an `UnackedSection` was appended for `stream_id`).
+  /// committed, non-zero when an unstarted `UnackedSection` awaiting `TxRing`
+  /// completion was appended for `stream_id`).
   pub(crate) fn encode_pairs_tracked(
     &mut self,
     stream_id: Option<StreamId>,
     pairs: &[(String, String)],
     out: &mut [u8],
+  ) -> Result<(usize, u16), EncodeError> {
+    self.encode_pairs_inner(stream_id, pairs, out, false)
+  }
+
+  fn encode_pairs_inner(
+    &mut self,
+    stream_id: Option<StreamId>,
+    pairs: &[(String, String)],
+    out: &mut [u8],
+    initially_transmitted: bool,
   ) -> Result<(usize, u16), EncodeError> {
     let encode_static = |out: &mut [u8]| {
       super::encode::encode_field_section(pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())), out)
@@ -1126,6 +1164,7 @@ impl QpackEncoder {
       let sec = UnackedSection {
         ric,
         token: tok,
+        transmitted: initially_transmitted,
         refs: final_refs,
       };
       if let Some((_, queue)) = self.unacked.iter_mut().find(|(sid, _)| *sid == id) {
@@ -1156,6 +1195,9 @@ fn is_sensitive_header(name: &str) -> bool {
 pub(crate) struct BlockedEntry {
   pub(crate) id: StreamId,
   pub(crate) ric: u64,
+  /// Resolved field-section prefix captured when the section first blocked, so
+  /// replay never re-parses `EncodedInsertCount` against a wrapped `insert_count`.
+  pub(crate) prefix: Option<DynamicPrefix>,
   pub(crate) tail: Vec<u8>,
   pub(crate) deferred_fin: bool,
   pub(crate) signalled: bool,
@@ -1169,6 +1211,9 @@ pub struct QpackDecoder {
   max_blocked_streams: u64,
   enc_stream: EncoderStreamDecoder,
   decoder_known_received: u64,
+  /// Prefix captured on the most recent `DynamicDecodeError::Blocked` return so
+  /// `park_blocked` can preserve the exact original `(ric, base, body_offset)`.
+  last_blocked_prefix: Option<DynamicPrefix>,
   blocked: Vec<BlockedEntry>,
   /// Guaranteed-delivery FIFO of newly unblocked stream IDs awaiting
   /// `Connection::poll_event()` (bounded by `max_blocked_streams` and
@@ -1189,6 +1234,7 @@ impl QpackDecoder {
       max_blocked_streams,
       enc_stream: EncoderStreamDecoder::new(),
       decoder_known_received: 0,
+      last_blocked_prefix: None,
       blocked: Vec::new(),
       pending_unblocked: VecDeque::new(),
       deferred_retire: Vec::new(),
@@ -1320,6 +1366,7 @@ impl QpackDecoder {
     tail: &[u8],
     deferred_fin: bool,
   ) -> Result<(), H3Error> {
+    let prefix = self.last_blocked_prefix.take().filter(|p| p.ric == ric);
     let ic = self.table.insert_count();
     if let Some(pos) = self.blocked.iter().position(|b| b.id == id) {
       let was_blocked = self.blocked.get(pos).is_some_and(|b| b.ric > ic);
@@ -1334,6 +1381,7 @@ impl QpackDecoder {
       }
       if let Some(existing) = self.blocked.get_mut(pos) {
         existing.ric = ric;
+        existing.prefix = prefix;
         existing.tail.clear();
         existing.tail.extend_from_slice(tail);
         existing.deferred_fin |= deferred_fin;
@@ -1359,6 +1407,7 @@ impl QpackDecoder {
     self.blocked.push(BlockedEntry {
       id,
       ric,
+      prefix,
       tail: tail.to_vec(),
       deferred_fin,
       signalled: false,
@@ -1402,7 +1451,34 @@ impl QpackDecoder {
     input: &[u8],
     out: &mut Vec<(String, String)>,
   ) -> Result<(), DynamicDecodeError> {
-    let ric = decode_field_section_dynamic(input, &self.table, out)?;
+    self.decode_section_replayed(stream_id, input, None, out)
+  }
+
+  /// Internal replay-aware twin of [`decode_section`](Self::decode_section):
+  /// when `pre_parsed` carries the [`DynamicPrefix`] captured when this
+  /// section originally blocked, decodes using that exact `(ric, base,
+  /// body_offset)` rather than re-decoding `EncodedInsertCount` against a
+  /// potentially wrapped `insert_count`.
+  pub(crate) fn decode_section_replayed(
+    &mut self,
+    stream_id: StreamId,
+    input: &[u8],
+    pre_parsed: Option<DynamicPrefix>,
+    out: &mut Vec<(String, String)>,
+  ) -> Result<(), DynamicDecodeError> {
+    let prefix = match pre_parsed {
+      Some(p) => p,
+      None => {
+        let max_cap_u64 = u64::try_from(self.table.max_capacity()).unwrap_or(u64::MAX);
+        parse_dynamic_prefix(input, max_cap_u64, self.table.insert_count())
+          .map_err(DynamicDecodeError::Protocol)?
+      }
+    };
+    if prefix.ric > self.table.insert_count() {
+      self.last_blocked_prefix = Some(prefix);
+      return Err(DynamicDecodeError::Blocked(prefix.ric));
+    }
+    let ric = decode_field_section_body(input, prefix, &self.table, out)?;
     if ric > 0 {
       let mut tmp = Vec::with_capacity(10);
       if push_section_ack(&mut tmp, stream_id).is_err() || !self.out.extend(&tmp) {

@@ -18570,7 +18570,10 @@ fn qpack_dynamic_connection_end_to_end_insert_reuse_and_acks() {
         if let Frame::Request(mut hs) = frame {
           let mut got = Vec::new();
           while let Some(p) = hs.next().unwrap() {
-            got.push((p.name().to_owned(), p.value().to_owned()));
+            got.push((
+              std::string::String::from(p.name()),
+              std::string::String::from(p.value()),
+            ));
           }
           assert_eq!(got.len(), req_headers.len());
           assert_eq!(got[4], ("x-app-tenant".into(), "acme-corp-prod".into()));
@@ -18612,7 +18615,10 @@ fn qpack_dynamic_connection_end_to_end_insert_reuse_and_acks() {
         if let Frame::Request(mut hs) = frame {
           let mut got = Vec::new();
           while let Some(p) = hs.next().unwrap() {
-            got.push((p.name().to_owned(), p.value().to_owned()));
+            got.push((
+              std::string::String::from(p.name()),
+              std::string::String::from(p.value()),
+            ));
           }
           assert_eq!(got[4], ("x-app-tenant".into(), "acme-corp-prod".into()));
         }
@@ -19249,4 +19255,153 @@ fn qpack_dynamic_r1_stale_unblock_rejected_cancel_and_deferred_fin_parity() {
     "post-GOAWAY ignored push stream must emit QPACK StreamCancellation(23), got {c_instrs:?}"
   );
   assert!(!client.is_failed());
+}
+
+#[test]
+fn qpack_dynamic_r2_split_push_reset_wrap_replay_and_untransmitted_section_ack() {
+  let mut sc = [0u8; 4096];
+
+  // 1) Reset during a split Push ID varint must emit QPACK StreamCancellation.
+  let mut client = Connection::<Client, General>::new();
+  client.configure_qpack(4096, 4).unwrap();
+  client.start().unwrap();
+  let c_ctrl = StreamId::new(2);
+  let c_enc = StreamId::new(6);
+  let c_dec = StreamId::new(10);
+  client.provide_stream(StreamRole::ControlOut, c_ctrl);
+  client.provide_stream(StreamRole::QpackEncOut, c_enc);
+  client.provide_stream(StreamRole::QpackDecOut, c_dec);
+  while client.poll_transmit().is_some() {}
+  client.set_max_push_id(100).unwrap();
+  while client.poll_transmit().is_some() {}
+  let _ = client
+    .handle_stream(StreamId::new(3), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let ps = StreamId::new(15);
+  // Push stream type 0x01 + first byte 0x40 of a 2-byte Push ID varint -> PushIdPending.
+  let _ = client.handle_stream(ps, &[0x01, 0x40], &mut sc).unwrap();
+  client.handle_stream_reset(ps, H3Error::RequestCancelled.code());
+  let mut dec_bytes = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    if tx.kind() == StreamKind::Existing(c_dec) {
+      dec_bytes.extend_from_slice(tx.bytes());
+    }
+  }
+  let mut instrs = Vec::new();
+  qpack::DecoderStreamDecoder::new()
+    .feed(&dec_bytes, |i| {
+      instrs.push(i);
+      Ok::<(), ()>(())
+    })
+    .unwrap();
+  assert!(
+    instrs.contains(&qpack::DecoderInstruction::StreamCancellation(ps)),
+    "reset during split Push ID must emit StreamCancellation(15), got {instrs:?}"
+  );
+
+  // 2) Blocked-stream replay after insert_count wraps FullRange must use the
+  //    originally resolved prefix (RIC=1, Base=1), NEVER silently decoding a wrapped entry!
+  let mut srv = Connection::<Server, General>::new();
+  // max_cap = 64 -> MaxEntries = 2, FullRange = 4.
+  srv.configure_qpack(64, 4).unwrap();
+  srv.start().unwrap();
+  srv.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  srv.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+  srv.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+  while srv.poll_transmit().is_some() {}
+  let _ = srv
+    .handle_stream(StreamId::new(2), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let _ = srv
+    .handle_stream(StreamId::new(6), &[0x02], &mut sc)
+    .unwrap();
+
+  let s0 = StreamId::new(0);
+  srv.provide_stream(StreamRole::Request, s0);
+  // EncRIC=2 at ic=0 -> RIC=1, Base=1; references dynamic rel 0 (abs 0) + GET/https/example/path.
+  let fs = [0x02u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a', 0x80];
+  let mut hdr_frame = Vec::new();
+  let mut fh = [0u8; 16];
+  let fn_ = frame::encode_header(FrameType::Headers, fs.len() as u64, &mut fh).unwrap();
+  hdr_frame.extend_from_slice(&fh[..fn_]);
+  hdr_frame.extend_from_slice(&fs);
+  {
+    let mut f = srv.handle_stream(s0, &hdr_frame, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Insert 5 entries (32-byte empty entries fit 2 at a time -> ic=5, dropped=3, entry 0 evicted).
+  // Re-parsing EncRIC=2 at ic=5 would compute RIC=5 and silently decode entry 4 instead of failing!
+  let mut enc_wrap = Vec::new();
+  qpack::push_set_capacity(&mut enc_wrap, 64).unwrap();
+  for k in 0..5u8 {
+    let val = [b'a' + k];
+    qpack::push_insert_literal(&mut enc_wrap, b"x-hdr", &val).unwrap();
+  }
+  let _ = srv
+    .handle_stream(StreamId::new(6), &enc_wrap, &mut sc)
+    .unwrap();
+  assert_eq!(srv.poll_event(), Some(Event::StreamUnblocked(s0)));
+  {
+    let mut f = srv.handle_stream(s0, &[], &mut sc).unwrap();
+    assert_eq!(
+      f.next().err(),
+      Some(H3Error::QpackDecompressionFailed),
+      "replay after insert_count wrap must use saved RIC=1 (evicted -> QPACK_DECOMPRESSION_FAILED)"
+    );
+  }
+  assert!(srv.is_failed());
+
+  // 3) SectionAck for a dynamic field section still waiting unstarted in TxRing
+  //    must be rejected with QPACK_DECODER_STREAM_ERROR even after QpackEncOut flushes!
+  let mut cli = Connection::<Client, General>::new();
+  let mut svr = Connection::<Server, General>::new();
+  cli.configure_qpack(4096, 4).unwrap();
+  svr.configure_qpack(4096, 4).unwrap();
+  cli.start().unwrap();
+  svr.start().unwrap();
+  cli.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  cli.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+  cli.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+  svr.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  svr.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+  svr.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+  while let Some(tx) = cli.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = svr.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  while let Some(tx) = svr.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = cli.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  let r0 = StreamId::new(0);
+  let req: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "unstarted-ack.example"),
+    (":path", "/check"),
+    ("x-unstarted", "hold-in-ring"),
+  ];
+  cli.open_request(r0, req).unwrap();
+  // Poll ONLY QpackEncOut (flushing inserts!) and hold r0 HEADERS unstarted via consume(0)!
+  let tx_enc = cli.poll_transmit().unwrap();
+  assert_eq!(tx_enc.kind(), StreamKind::Existing(StreamId::new(6)));
+  let enc_len = tx_enc.bytes().len();
+  cli.consume_transmit(enc_len);
+  let tx_hdr = cli.poll_transmit().unwrap();
+  assert_eq!(tx_hdr.kind(), StreamKind::Existing(r0));
+  cli.consume_transmit(0);
+  // Premature SectionAck(r0) before r0 HEADERS left TxRing -> QPACK_DECODER_STREAM_ERROR!
+  let mut ack_r0 = Vec::new();
+  qpack::push_section_ack(&mut ack_r0, r0).unwrap();
+  assert_eq!(
+    cli.handle_stream(StreamId::new(11), &ack_r0, &mut sc).err(),
+    Some(H3Error::QpackDecoderStreamError)
+  );
+  assert!(cli.is_failed());
 }

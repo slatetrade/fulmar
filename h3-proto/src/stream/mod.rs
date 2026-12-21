@@ -342,6 +342,7 @@ pub(crate) struct DynamicDecodeCtx<'q> {
   pub(crate) stream_id: crate::event::StreamId,
   pub(crate) decoder: &'q mut qpack::QpackDecoder,
   pub(crate) decoded: &'q mut std::vec::Vec<(std::string::String, std::string::String)>,
+  pub(crate) replay_prefix: &'q mut Option<qpack::DynamicPrefix>,
   pub(crate) second_initial_illegal: bool,
 }
 
@@ -914,7 +915,11 @@ where
               && (trailers || !ctx.second_initial_illegal)
               && !is_static_qpack_prefix(fs)
             {
-              match ctx.decoder.decode_section(ctx.stream_id, fs, ctx.decoded) {
+              let pre = ctx.replay_prefix.take();
+              match ctx
+                .decoder
+                .decode_section_replayed(ctx.stream_id, fs, pre, ctx.decoded)
+              {
                 Ok(()) => {
                   *cur = Cur::None;
                   *headers_seen = true;
@@ -1028,9 +1033,10 @@ where
             if let Some(ctx) = dyn_ctx.as_deref_mut()
               && !is_static_qpack_prefix(section)
             {
+              let pre = ctx.replay_prefix.take();
               match ctx
                 .decoder
-                .decode_section(ctx.stream_id, section, ctx.decoded)
+                .decode_section_replayed(ctx.stream_id, section, pre, ctx.decoded)
               {
                 Ok(()) => {
                   *cur = Cur::None;

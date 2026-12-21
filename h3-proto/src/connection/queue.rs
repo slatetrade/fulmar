@@ -856,6 +856,10 @@ pub(crate) struct TxCompletion {
   /// Whether an outbound client `MAX_PUSH_ID` control frame completed on wire.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) max_push_id: bool,
+  /// Completed dynamic QPACK field section `(stream_id, rollback_token)` whose
+  /// frame just finished writing to the transport.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) qpack_section: Option<(StreamId, u16)>,
 }
 
 /// Summary returned by [`TxRing::purge_stream`].
@@ -1071,7 +1075,8 @@ where
             slot.is_max_push_id = false;
           }
           #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-          {
+          if slot.qpack_token != 0 {
+            completion.qpack_section = Some((sid, slot.qpack_token));
             slot.qpack_token = 0;
           }
         }
@@ -1289,19 +1294,20 @@ impl<B> TxRing<'_, B> {
         slot.is_max_push_id = false;
       }
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      {
+      if slot.qpack_token != 0 {
+        completion.qpack_section = Some((sid, slot.qpack_token));
         slot.qpack_token = 0;
       }
     }
     completion
   }
 
-  /// Extracts push wire-completion flags (`PUSH_PROMISE` / `MAX_PUSH_ID`) from
-  /// an already-polled head slot that has either not recorded a partial write
-  /// (implicit poll-advances acknowledgment) or recorded full consumption.
-  /// Leaves explicit zero-progress (`consume(0)`) and partial-write fronts
-  /// untouched, and clears the per-slot flags so [`reclaim`](Self::reclaim)
-  /// will not double-apply them.
+  /// Extracts push wire-completion flags (`PUSH_PROMISE` / `MAX_PUSH_ID`) and
+  /// dynamic QPACK section completion from an already-polled head slot that has
+  /// either not recorded a partial write (implicit poll-advances acknowledgment)
+  /// or recorded full consumption. Leaves explicit zero-progress (`consume(0)`)
+  /// and partial-write fronts untouched, and clears the per-slot flags so
+  /// [`reclaim`](Self::reclaim) will not double-apply them.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) fn take_front_implicit_completion(&mut self) -> TxCompletion {
     let Some(front) = self.front else {
@@ -1323,7 +1329,10 @@ impl<B> TxRing<'_, B> {
         completion.max_push_id = true;
         slot.is_max_push_id = false;
       }
-      slot.qpack_token = 0;
+      if slot.qpack_token != 0 {
+        completion.qpack_section = Some((sid, slot.qpack_token));
+        slot.qpack_token = 0;
+      }
     }
     completion
   }

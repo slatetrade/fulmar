@@ -801,14 +801,29 @@ pub struct Frames<
 ///
 /// [`on_headers_decoded`]: RequestFrames::on_headers_decoded
 /// Per-call mode flags passed into `Connection::build_request_frames`.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[derive(Clone, Copy)]
+struct ReplayArgs {
+  use_replay: bool,
+  deferred_fin: bool,
+  replay_prefix: Option<qpack::DynamicPrefix>,
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl ReplayArgs {
+  const NONE: Self = Self {
+    use_replay: false,
+    deferred_fin: false,
+    replay_prefix: None,
+  };
+}
+
 #[derive(Clone, Copy)]
 struct RequestFrameFlags {
   establish_on_response: bool,
   needs_request: bool,
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  use_replay: bool,
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  deferred_fin: bool,
+  replay: ReplayArgs,
 }
 
 struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
@@ -963,6 +978,8 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   send_idle: bool,
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   deferred_fin: bool,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  replay_prefix: Option<qpack::DynamicPrefix>,
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   blocked_now: bool,
   /// Whether a HEADERS section already completed on this stream (initialized from
@@ -1402,6 +1419,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
           stream_id: self.id,
           decoder,
           decoded,
+          replay_prefix: &mut self.replay_prefix,
           second_initial_illegal,
         }),
         _ => None,
@@ -4509,6 +4527,12 @@ where
     if completion.max_push_id {
       self.ack_queued_max_push_id();
     }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if let Some((sid, token)) = completion.qpack_section
+      && let Some(q) = self.qpack_mut()
+    {
+      q.encoder.mark_section_transmitted(sid, token);
+    }
   }
 
   /// Clears push-owned abort and event queues on terminal failure.
@@ -6278,8 +6302,7 @@ where
     bytes: &'a [u8],
     scratch: &'a mut [u8],
     observed: bool,
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] use_replay: bool,
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] deferred_fin: bool,
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] replay: ReplayArgs,
   ) -> Result<Frames<'a, 'req, 'event, ReqBuf, EventBuf>, H3Error>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
@@ -6290,9 +6313,7 @@ where
       establish_on_response: is_client,
       needs_request: !is_client && !observed,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      use_replay,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      deferred_fin,
+      replay,
     };
     Ok(Frames {
       inner: self.build_request_frames(id, bytes, scratch, flags),
@@ -6321,9 +6342,11 @@ where
       establish_on_response,
       needs_request,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      use_replay,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      deferred_fin,
+        replay: ReplayArgs {
+        use_replay,
+        deferred_fin,
+        replay_prefix,
+      },
     } = flags;
     // Destructure `self` into disjoint field borrows: the per-stream FSM + markers come
     // from the looked-up entry in `streams` (one field), the rest are distinct
@@ -6434,6 +6457,8 @@ where
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       deferred_fin,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      replay_prefix,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       blocked_now: false,
       first_headers_seen,
     })
@@ -6446,8 +6471,7 @@ where
     id: StreamId,
     bytes: &[u8],
     scratch: &mut [u8],
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] use_replay: bool,
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] deferred_fin: bool,
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] replay: ReplayArgs,
   ) where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
@@ -6456,15 +6480,15 @@ where
       establish_on_response: false,
       needs_request: false,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      use_replay,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      deferred_fin,
+      replay,
     };
     if let Some(mut rf) = self.build_request_frames(id, bytes, scratch, flags) {
       rf.drain_for_errors();
     }
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if use_replay && let Some(q) = self.qpack_mut() {
+    if replay.use_replay
+      && let Some(q) = self.qpack_mut()
+    {
       q.replay_buf.clear();
       if q.replay_buf.capacity() > 4096 {
         q.replay_buf.shrink_to(4096);
@@ -6947,9 +6971,7 @@ where
               scratch,
               false,
               #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-              false,
-              #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-              false,
+              ReplayArgs::NONE,
             )
           }
           Err(e) => {
@@ -6968,9 +6990,8 @@ where
       return Ok(Frames::empty());
     }
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let (use_replay, deferred_fin) = {
-      let mut replay = false;
-      let mut fin = false;
+    let replay = {
+      let mut args = ReplayArgs::NONE;
       let mut tail_overflow = false;
       let mut still_blocked = false;
       if let Some(q) = self.qpack_mut()
@@ -6979,8 +7000,11 @@ where
         if let Some(mut parked) = q.decoder.take_ready(id) {
           parked.tail.extend_from_slice(bytes);
           q.replay_buf = parked.tail;
-          replay = true;
-          fin = parked.deferred_fin;
+          args = ReplayArgs {
+            use_replay: true,
+            deferred_fin: parked.deferred_fin,
+            replay_prefix: parked.prefix,
+          };
         } else {
           still_blocked = true;
           if !q.decoder.append_blocked_tail(id, bytes) {
@@ -6995,7 +7019,7 @@ where
       if still_blocked {
         return Ok(Frames::empty());
       }
-      (replay, fin)
+      args
     };
     if abandoned {
       self.drain_request_abandoned(
@@ -7003,9 +7027,7 @@ where
         bytes,
         scratch,
         #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        use_replay,
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        deferred_fin,
+        replay,
       );
       return Ok(Frames::empty());
     }
@@ -7015,9 +7037,7 @@ where
       scratch,
       observed,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      use_replay,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      deferred_fin,
+      replay,
     )
   }
 
@@ -8054,9 +8074,18 @@ where
         UniState::PushIdPending { .. } if is_fin => {
           self.fail(H3Error::FrameError);
         }
-        UniState::Pending { .. }
-        | UniState::PushIdPending { .. }
-        | UniState::Classified(UniRole::Ignored) => {}
+        UniState::PushIdPending { .. } => {
+          // Server reset an inbound push stream mid-Push-ID varint: emit QPACK
+          // StreamCancellation so the peer can release any dynamic references
+          // encoded for this push stream (RFC 9204 §2.2.2.2).
+          self.qpack_cancel_inbound_stream(id);
+        }
+        UniState::Pending { .. } if !is_fin && self.client_push_enabled() => {
+          // An unclassified server uni stream reset while push is enabled may
+          // have been a push stream carrying dynamic field sections.
+          self.qpack_cancel_inbound_stream(id);
+        }
+        UniState::Pending { .. } | UniState::Classified(UniRole::Ignored) => {}
         #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         UniState::Classified(UniRole::PushStream) => {}
       }
