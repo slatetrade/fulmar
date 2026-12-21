@@ -409,6 +409,14 @@ def short_fulmar_tag(row: dict[str, Any]) -> str:
         return "memspan-strict"
     if variant == "swar_strict":
         return "SWAR-strict"
+    if variant == "memspan_stateless_chunked":
+        return "memspan-chunk"
+    if variant == "swar_stateless_chunked":
+        return "SWAR-chunk"
+    if variant == "memspan_chunk_size":
+        return "memspan-sz"
+    if variant == "swar_chunk_size":
+        return "SWAR-sz"
     if variant in ("memspan", "memspan_keepalive", "memspan_fresh"):
         return "memspan"
     if variant in ("swar", "swar_keepalive", "swar_fresh"):
@@ -697,8 +705,12 @@ def render_markdown(merged: dict[str, Any]) -> str:
         ("1e_minimal_api_get", "memspan_relaxed", "swar_relaxed", "1e Minimal GET Relaxed"),
         ("1e_minimal_api_get", "memspan_strict", "swar_strict", "1e Minimal GET Strict"),
         ("1f_keep_alive", "memspan_keepalive", "swar_keepalive", "1f Keep-Alive Reuse"),
-        ("2a_chunked_4k", "memspan", "swar", "2a Chunked 4 KiB"),
-        ("2b_chunked_64k", "memspan", "swar", "2b Chunked 64 KiB"),
+        ("2a_chunked_4k", "memspan_stateless_chunked", "swar_stateless_chunked", "2a Chunked 4 KiB (`parse_chunk`+trailers)"),
+        ("2a_chunked_4k", "memspan_chunk_size", "swar_chunk_size", "2a Chunked 4 KiB (`parse_chunk_size`)"),
+        ("2a_chunked_4k", "memspan", "swar", "2a Chunked 4 KiB (`Connection::handle`)"),
+        ("2b_chunked_64k", "memspan_stateless_chunked", "swar_stateless_chunked", "2b Chunked 64 KiB (`parse_chunk`+trailers)"),
+        ("2b_chunked_64k", "memspan_chunk_size", "swar_chunk_size", "2b Chunked 64 KiB (`parse_chunk_size`)"),
+        ("2b_chunked_64k", "memspan", "swar", "2b Chunked 64 KiB (`Connection::handle`)"),
         ("3a_encode_get_browser", "memspan", "swar", "3a Encode `get_browser`"),
         ("3b_encode_request_fields", "memspan", "swar", "3b Encode `request_fields`"),
         ("3c_encode_response", "memspan", "swar", "3c Encode `response`"),

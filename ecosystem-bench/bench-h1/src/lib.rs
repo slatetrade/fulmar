@@ -21,8 +21,9 @@ use bytes::{BufMut, BytesMut};
 use futures_lite::future::block_on;
 use futures_lite::io::{AsyncRead, AsyncWrite};
 use h1_proto::{
-  BodyPlan, Client, Connection, General, HeaderSlots, Item, ParseOptions, Server, StartLine,
-  Target, Version, parse_request_head_into, parse_response_head_into,
+  BodyPlan, Client, Connection, General, HeaderSlots, Item, ParseOptions, ParsedChunk, Server,
+  StartLine, Target, Version, parse_chunk, parse_chunk_size, parse_chunk_trailers_into,
+  parse_request_head_into, parse_response_head_into,
 };
 use trillium_http::{HttpConfig, HttpContext, parse_head_for_bench};
 
@@ -1583,7 +1584,161 @@ fn chunked_cases(
   let full_static: &'static [u8] = Box::leak(fixture.full_request.into_boxed_slice());
   let mut out = Vec::new();
 
-  // 1. h1-proto Connection::handle head+chunked (memspan)
+  // 1a. h1-proto parse_chunk + parse_chunk_trailers_into (memspan)
+  {
+    let mut slots: HeaderSlots<16> = HeaderSlots::new();
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite2",
+        workload_id,
+        workload_label,
+        input_bytes,
+        implementation: "h1-proto parse_chunk + parse_chunk_trailers_into (memspan)",
+        is_fulmar: true,
+        fulmar_variant: "memspan_stateless_chunked",
+        is_reference_floor: false,
+        scope_note: "raw body only, stateless + trailers",
+      },
+      check: Box::new(move || {
+        let mut s: HeaderSlots<16> = HeaderSlots::new();
+        let mut pos = 0usize;
+        let mut decoded = 0usize;
+        let mut hash = FNV_OFFSET;
+        loop {
+          match parse_chunk(&raw_static[pos..])
+            .map_err(|e| format!("h1-proto parse_chunk err: {e:?}"))?
+          {
+            Some(ParsedChunk::Data(slice)) => {
+              let data = slice.data();
+              decoded += data.len();
+              hash = fnv1a_bytes(hash, data);
+              pos += slice.consumed();
+            }
+            Some(ParsedChunk::Last(last)) => {
+              pos += last.consumed();
+              let tr = parse_chunk_trailers_into(&raw_static[pos..], &mut s)
+                .map_err(|e| format!("h1-proto parse_chunk_trailers_into err: {e:?}"))?
+                .ok_or_else(|| String::from("h1-proto trailers incomplete"))?;
+              if !tr.is_empty() {
+                return Err(format!("unexpected trailer count {}", tr.header_count()));
+              }
+              pos += tr.consumed();
+              break;
+            }
+            None => return Err(String::from("h1-proto parse_chunk returned None")),
+          }
+        }
+        if pos != raw_static.len() || decoded != exp_len || hash != exp_hash {
+          return Err(format!(
+            "h1-proto stateless chunked mismatch pos={pos}/{} len={decoded}/{exp_len} hash={hash:#x}/{exp_hash:#x}",
+            raw_static.len()
+          ));
+        }
+        Ok(())
+      }),
+      run: Box::new(move || {
+        let data = black_box(raw_static);
+        let mut pos = 0usize;
+        let mut total = 0u64;
+        loop {
+          match parse_chunk(&data[pos..]).expect("parse_chunk") {
+            Some(ParsedChunk::Data(slice)) => {
+              let chunk = slice.data();
+              total = total
+                .wrapping_add(chunk.len() as u64)
+                .wrapping_add(u64::from(chunk[0]));
+              pos += slice.consumed();
+            }
+            Some(ParsedChunk::Last(last)) => {
+              pos += last.consumed();
+              let tr = parse_chunk_trailers_into(&data[pos..], &mut slots)
+                .expect("parse_chunk_trailers_into")
+                .expect("complete trailers");
+              pos += tr.consumed();
+              break;
+            }
+            None => panic!("parse_chunk returned None"),
+          }
+        }
+        total ^ pos as u64
+      }),
+    });
+  }
+
+  // 1b. h1-proto parse_chunk_size (memspan)
+  out.push(BenchCase {
+    meta: CaseMeta {
+      suite_id: "suite2",
+      workload_id,
+      workload_label,
+      input_bytes,
+      implementation: "h1-proto parse_chunk_size (memspan)",
+      is_fulmar: true,
+      fulmar_variant: "memspan_chunk_size",
+      is_reference_floor: false,
+      scope_note: "raw body only, size-line",
+    },
+    check: Box::new(move || {
+      let mut pos = 0usize;
+      let mut decoded = 0usize;
+      let mut hash = FNV_OFFSET;
+      loop {
+        let ps = parse_chunk_size(&raw_static[pos..])
+          .map_err(|e| format!("h1-proto parse_chunk_size err: {e:?}"))?
+          .ok_or_else(|| String::from("h1-proto parse_chunk_size returned None"))?;
+        pos += ps.consumed();
+        if ps.is_last() {
+          if raw_static.get(pos..pos + 2) != Some(b"\r\n") {
+            return Err(String::from("missing final CRLF"));
+          }
+          pos += 2;
+          break;
+        }
+        let sz = ps.size() as usize;
+        let chunk = raw_static
+          .get(pos..pos + sz)
+          .ok_or_else(|| String::from("truncated chunk"))?;
+        hash = fnv1a_bytes(hash, chunk);
+        decoded += sz;
+        pos += sz;
+        if raw_static.get(pos..pos + 2) != Some(b"\r\n") {
+          return Err(String::from("missing chunk CRLF"));
+        }
+        pos += 2;
+      }
+      if pos != raw_static.len() || decoded != exp_len || hash != exp_hash {
+        return Err(format!(
+          "h1-proto parse_chunk_size mismatch pos={pos}/{} len={decoded}/{exp_len} hash={hash:#x}/{exp_hash:#x}",
+          raw_static.len()
+        ));
+      }
+      Ok(())
+    }),
+    run: Box::new(move || {
+      let data = black_box(raw_static);
+      let mut pos = 0usize;
+      let mut total = 0u64;
+      loop {
+        let ps = parse_chunk_size(&data[pos..])
+          .expect("parse_chunk_size")
+          .expect("complete chunk size");
+        pos += ps.consumed();
+        if ps.is_last() {
+          pos += 2;
+          break;
+        }
+        let sz = ps.size() as usize;
+        let chunk = &data[pos..pos + sz];
+        total = total
+          .wrapping_add(sz as u64)
+          .wrapping_add(u64::from(chunk[0]));
+        pos += sz + 2;
+      }
+      total ^ pos as u64
+    }),
+  });
+
+  // 1c. h1-proto Connection::handle head+chunked (memspan)
   out.push(BenchCase {
     meta: CaseMeta {
       suite_id: "suite2",

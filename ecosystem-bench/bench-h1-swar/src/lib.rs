@@ -11,8 +11,9 @@ use bench_common::fixtures::{
 };
 use bench_common::{BenchCase, CaseMeta};
 use h1_proto::{
-  BodyPlan, Client, Connection, General, HeaderSlots, Item, ParseOptions, Server, StartLine,
-  Target, Version, parse_request_head_into, parse_response_head_into,
+  BodyPlan, Client, Connection, General, HeaderSlots, Item, ParseOptions, ParsedChunk, Server,
+  StartLine, Target, Version, parse_chunk, parse_chunk_size, parse_chunk_trailers_into,
+  parse_request_head_into, parse_response_head_into,
 };
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {
@@ -609,20 +610,177 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
   out
 }
 
-fn chunked_case(
+fn chunked_cases(
   workload_id: &'static str,
   workload_label: &'static str,
   chunk_size: usize,
   chunk_count: usize,
-) -> BenchCase {
+) -> Vec<BenchCase> {
   let fixture = ChunkedFixture::build(chunk_size, chunk_count);
   let input_bytes = fixture.expected_payload.len();
   let exp_len = fixture.expected_payload.len();
   let exp_hash = fixture.payload_hash;
+  let raw_static: &'static [u8] = Box::leak(fixture.raw_body.into_boxed_slice());
   let full_check = fixture.full_request.clone();
   let full_run = fixture.full_request;
+  let mut out = Vec::new();
 
-  BenchCase {
+  // parse_chunk + parse_chunk_trailers_into (SWAR)
+  {
+    let mut slots: HeaderSlots<16> = HeaderSlots::new();
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite2",
+        workload_id,
+        workload_label,
+        input_bytes,
+        implementation: "h1-proto parse_chunk + parse_chunk_trailers_into (SWAR)",
+        is_fulmar: true,
+        fulmar_variant: "swar_stateless_chunked",
+        is_reference_floor: false,
+        scope_note: "raw body only, stateless + trailers",
+      },
+      check: Box::new(move || {
+        let mut s: HeaderSlots<16> = HeaderSlots::new();
+        let mut pos = 0usize;
+        let mut decoded = 0usize;
+        let mut hash = FNV_OFFSET;
+        loop {
+          match parse_chunk(&raw_static[pos..])
+            .map_err(|e| format!("h1-proto parse_chunk err: {e:?}"))?
+          {
+            Some(ParsedChunk::Data(slice)) => {
+              let data = slice.data();
+              decoded += data.len();
+              hash = fnv1a_bytes(hash, data);
+              pos += slice.consumed();
+            }
+            Some(ParsedChunk::Last(last)) => {
+              pos += last.consumed();
+              let tr = parse_chunk_trailers_into(&raw_static[pos..], &mut s)
+                .map_err(|e| format!("h1-proto parse_chunk_trailers_into err: {e:?}"))?
+                .ok_or_else(|| String::from("h1-proto trailers incomplete"))?;
+              if !tr.is_empty() {
+                return Err(format!("unexpected trailer count {}", tr.header_count()));
+              }
+              pos += tr.consumed();
+              break;
+            }
+            None => return Err(String::from("h1-proto parse_chunk returned None")),
+          }
+        }
+        if pos != raw_static.len() || decoded != exp_len || hash != exp_hash {
+          return Err(format!(
+            "h1-proto stateless chunked mismatch pos={pos}/{} len={decoded}/{exp_len} hash={hash:#x}/{exp_hash:#x}",
+            raw_static.len()
+          ));
+        }
+        Ok(())
+      }),
+      run: Box::new(move || {
+        let data = black_box(raw_static);
+        let mut pos = 0usize;
+        let mut total = 0u64;
+        loop {
+          match parse_chunk(&data[pos..]).expect("parse_chunk") {
+            Some(ParsedChunk::Data(slice)) => {
+              let chunk = slice.data();
+              total = total
+                .wrapping_add(chunk.len() as u64)
+                .wrapping_add(u64::from(chunk[0]));
+              pos += slice.consumed();
+            }
+            Some(ParsedChunk::Last(last)) => {
+              pos += last.consumed();
+              let tr = parse_chunk_trailers_into(&data[pos..], &mut slots)
+                .expect("parse_chunk_trailers_into")
+                .expect("complete trailers");
+              pos += tr.consumed();
+              break;
+            }
+            None => panic!("parse_chunk returned None"),
+          }
+        }
+        total ^ pos as u64
+      }),
+    });
+  }
+
+  // parse_chunk_size (SWAR)
+  out.push(BenchCase {
+    meta: CaseMeta {
+      suite_id: "suite2",
+      workload_id,
+      workload_label,
+      input_bytes,
+      implementation: "h1-proto parse_chunk_size (SWAR)",
+      is_fulmar: true,
+      fulmar_variant: "swar_chunk_size",
+      is_reference_floor: false,
+      scope_note: "raw body only, size-line",
+    },
+    check: Box::new(move || {
+      let mut pos = 0usize;
+      let mut decoded = 0usize;
+      let mut hash = FNV_OFFSET;
+      loop {
+        let ps = parse_chunk_size(&raw_static[pos..])
+          .map_err(|e| format!("h1-proto parse_chunk_size err: {e:?}"))?
+          .ok_or_else(|| String::from("h1-proto parse_chunk_size returned None"))?;
+        pos += ps.consumed();
+        if ps.is_last() {
+          if raw_static.get(pos..pos + 2) != Some(b"\r\n") {
+            return Err(String::from("missing final CRLF"));
+          }
+          pos += 2;
+          break;
+        }
+        let sz = ps.size() as usize;
+        let chunk = raw_static
+          .get(pos..pos + sz)
+          .ok_or_else(|| String::from("truncated chunk"))?;
+        hash = fnv1a_bytes(hash, chunk);
+        decoded += sz;
+        pos += sz;
+        if raw_static.get(pos..pos + 2) != Some(b"\r\n") {
+          return Err(String::from("missing chunk CRLF"));
+        }
+        pos += 2;
+      }
+      if pos != raw_static.len() || decoded != exp_len || hash != exp_hash {
+        return Err(format!(
+          "h1-proto parse_chunk_size mismatch pos={pos}/{} len={decoded}/{exp_len} hash={hash:#x}/{exp_hash:#x}",
+          raw_static.len()
+        ));
+      }
+      Ok(())
+    }),
+    run: Box::new(move || {
+      let data = black_box(raw_static);
+      let mut pos = 0usize;
+      let mut total = 0u64;
+      loop {
+        let ps = parse_chunk_size(&data[pos..])
+          .expect("parse_chunk_size")
+          .expect("complete chunk size");
+        pos += ps.consumed();
+        if ps.is_last() {
+          pos += 2;
+          break;
+        }
+        let sz = ps.size() as usize;
+        let chunk = &data[pos..pos + sz];
+        total = total
+          .wrapping_add(sz as u64)
+          .wrapping_add(u64::from(chunk[0]));
+        pos += sz + 2;
+      }
+      total ^ pos as u64
+    }),
+  });
+
+  // Connection::handle head+chunked (SWAR)
+  out.push(BenchCase {
     meta: CaseMeta {
       suite_id: "suite2",
       workload_id,
@@ -673,7 +831,9 @@ fn chunked_case(
       }
       total
     }),
-  }
+  });
+
+  out
 }
 
 fn encode_req_case(
@@ -851,13 +1011,13 @@ pub fn build_cases() -> Vec<BenchCase> {
     minimal,
   ));
   cases.extend(keep_alive_cases(get_browser.wire.clone()));
-  cases.push(chunked_case(
+  cases.extend(chunked_cases(
     "2a_chunked_4k",
     "2a. Chunked 4 KiB (64x64 B)",
     64,
     64,
   ));
-  cases.push(chunked_case(
+  cases.extend(chunked_cases(
     "2b_chunked_64k",
     "2b. Chunked 64 KiB (16x4 KiB)",
     4096,
