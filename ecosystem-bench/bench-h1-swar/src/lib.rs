@@ -227,7 +227,9 @@ fn req_cases(
           parse_request_head_into(black_box(&o_run.wire), &mut slots, ParseOptions::relaxed())
             .expect("slots relaxed")
             .expect("complete");
-        let mut acc = head.consumed() as u64 + head.request_line().method.len() as u64;
+        let rl = head.request_line();
+        let mut acc =
+          head.consumed() as u64 + rl.method.len() as u64 + target_bytes(rl.target).len() as u64;
         for f in head.headers() {
           acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
         }
@@ -261,7 +263,9 @@ fn req_cases(
           parse_request_head_into(black_box(&o_run.wire), &mut slots, ParseOptions::strict())
             .expect("slots strict")
             .expect("complete");
-        let mut acc = head.consumed() as u64 + head.request_line().method.len() as u64;
+        let rl = head.request_line();
+        let mut acc =
+          head.consumed() as u64 + rl.method.len() as u64 + target_bytes(rl.target).len() as u64;
         for f in head.headers() {
           acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
         }
@@ -296,7 +300,7 @@ fn req_cases(
           Ok(Some(Item::Head {
             line: StartLine::Request(rl),
             ..
-          })) => rl.method.len() as u64,
+          })) => rl.method.len() as u64 + target_bytes(rl.target).len() as u64,
           other => panic!("conn head-only failed: {other:?}"),
         }
       }),
@@ -331,7 +335,7 @@ fn req_cases(
             line: StartLine::Request(rl),
             ..
           })) => {
-            let mut acc = rl.method.len() as u64;
+            let mut acc = rl.method.len() as u64 + target_bytes(rl.target).len() as u64;
             for (k, v) in view.headers() {
               acc = acc.wrapping_add(k.len() as u64 + v.len() as u64);
             }
@@ -374,7 +378,9 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
           parse_response_head_into(black_box(&o_run.wire), &mut slots, ParseOptions::relaxed())
             .expect("slots resp relaxed")
             .expect("complete");
-        let mut acc = u64::from(head.status_line().code) + head.status_line().reason.len() as u64;
+        let mut acc = head.consumed() as u64
+          + u64::from(head.status_line().code)
+          + head.status_line().reason.len() as u64;
         for f in head.headers() {
           acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
         }
@@ -407,7 +413,9 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
           parse_response_head_into(black_box(&o_run.wire), &mut slots, ParseOptions::strict())
             .expect("slots resp strict")
             .expect("complete");
-        let mut acc = u64::from(head.status_line().code) + head.status_line().reason.len() as u64;
+        let mut acc = head.consumed() as u64
+          + u64::from(head.status_line().code)
+          + head.status_line().reason.len() as u64;
         for f in head.headers() {
           acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
         }

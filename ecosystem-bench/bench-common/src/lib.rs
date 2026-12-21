@@ -4,7 +4,7 @@
 pub mod fixtures;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::process::Command;
@@ -21,6 +21,8 @@ const CALIBRATE_PROBE_MIN: Duration = Duration::from_millis(2);
 const MAX_ITERS: u64 = 100_000_000;
 /// Default number of interleaved measurement rounds.
 const DEFAULT_ROUNDS: usize = 7;
+/// Maximum allowed rounds per CLI invocation to bound memory and runtime.
+const MAX_ROUNDS: usize = 10_000;
 /// Default number of measured operations for allocation counting.
 const DEFAULT_ALLOC_OPS: usize = 100;
 
@@ -618,8 +620,10 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
         rounds = v
           .parse()
           .map_err(|e| format!("invalid --rounds `{v}`: {e}"))?;
-        if rounds == 0 {
-          return Err(String::from("--rounds must be >= 1"));
+        if rounds == 0 || rounds > MAX_ROUNDS {
+          return Err(format!(
+            "--rounds must be in 1..={MAX_ROUNDS}, got {rounds}"
+          ));
         }
       }
       "--round-seed" => {
@@ -675,6 +679,10 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
     i += 1;
   }
 
+  round_seed
+    .checked_add(rounds)
+    .ok_or_else(|| String::from("--round-seed + --rounds overflows usize"))?;
+
   let mode = if list {
     CliMode::List
   } else if check {
@@ -704,17 +712,37 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
   })
 }
 
+fn normalize_suites_filter(filter: &Option<Vec<String>>) -> (String, Option<Vec<String>>) {
+  let Some(items) = filter else {
+    return (String::from("all"), None);
+  };
+  let mut set = BTreeSet::new();
+  for item in items {
+    let norm = item.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+      continue;
+    }
+    if norm == "all" {
+      return (String::from("all"), None);
+    }
+    set.insert(norm);
+  }
+  if set.is_empty() {
+    return (String::from("all"), None);
+  }
+  let list: Vec<String> = set.into_iter().collect();
+  (list.join(","), Some(list))
+}
+
 fn suite_matches(filter: &Option<Vec<String>>, meta: &CaseMeta) -> bool {
   let Some(items) = filter else {
     return true;
   };
-  items.iter().any(|f| {
-    let f = f.as_str();
-    f.eq_ignore_ascii_case("all")
-      || f.eq_ignore_ascii_case(meta.suite_id)
-      || f.eq_ignore_ascii_case(meta.workload_id)
-      || meta.workload_id.starts_with(f)
-  })
+  let suite_low = meta.suite_id.to_ascii_lowercase();
+  let work_low = meta.workload_id.to_ascii_lowercase();
+  items
+    .iter()
+    .any(|f| f == "all" || f == &suite_low || f == &work_low || work_low.starts_with(f.as_str()))
 }
 
 /// Entry point for wall-clock timing binaries (running on `std::alloc::System`).
@@ -730,7 +758,8 @@ pub fn run_time_cli(
       std::process::exit(2);
     }
   };
-  cases.retain(|c| suite_matches(&cli.suites, &c.meta));
+  let (suites_filter, norm_suites) = normalize_suites_filter(&cli.suites);
+  cases.retain(|c| suite_matches(&norm_suites, &c.meta));
   let host = gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc);
 
   match cli.mode {
@@ -792,15 +821,24 @@ pub fn run_time_cli(
 
       let mut json = String::new();
       write_host_and_versions(&mut json, binary, "time", &host, &versions);
+      let _ = writeln!(
+        json,
+        "  \"suites_filter\": {},",
+        json_escape(&suites_filter)
+      );
       let _ = writeln!(json, "  \"round_seed\": {},", cli.round_seed);
       let _ = writeln!(json, "  \"requested_rounds\": {},", cli.rounds);
       let _ = writeln!(json, "  \"rows\": [");
       let total_rows = cases.len();
       let mut emitted = 0usize;
-      let round_ids_list: String = (0..cli.rounds)
-        .map(|r| (cli.round_seed + r).to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
+      let round_ids_list: String = if total_rows == 0 {
+        String::new()
+      } else {
+        (0..cli.rounds)
+          .map(|r| (cli.round_seed + r).to_string())
+          .collect::<Vec<_>>()
+          .join(", ")
+      };
 
       for wid in workload_order {
         let idxs = &groups[wid];
@@ -813,9 +851,9 @@ pub fn run_time_cli(
           iters[pos] = calibrate_iters(cases[cidx].run.as_mut());
         }
         for round in 0..cli.rounds {
-          let offset = round.wrapping_add(cli.round_seed);
+          let base_offset = (round % n + cli.round_seed % n) % n;
           for step in 0..n {
-            let pos = (step + offset) % n;
+            let pos = (step + base_offset) % n;
             let cidx = idxs[pos];
             let (ns, dur) = time_batch(cases[cidx].run.as_mut(), iters[pos]);
             samples[pos].push(ns);
@@ -913,7 +951,8 @@ pub fn run_alloc_cli(
       std::process::exit(2);
     }
   };
-  cases.retain(|c| suite_matches(&cli.suites, &c.meta));
+  let (suites_filter, norm_suites) = normalize_suites_filter(&cli.suites);
+  cases.retain(|c| suite_matches(&norm_suites, &c.meta));
   let host = gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc);
 
   match cli.mode {
@@ -955,6 +994,11 @@ pub fn run_alloc_cli(
 
       let mut json = String::new();
       write_host_and_versions(&mut json, binary, "alloc", &host, &versions);
+      let _ = writeln!(
+        json,
+        "  \"suites_filter\": {},",
+        json_escape(&suites_filter)
+      );
       let _ = writeln!(json, "  \"rows\": [");
       let total = cases.len();
       for (idx, c) in cases.iter_mut().enumerate() {

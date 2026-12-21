@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::hint::black_box;
 use std::pin::Pin;
@@ -508,7 +509,53 @@ fn suite_4c() -> Vec<BenchCase> {
     }),
   });
 
-  // httpdate (parse + fmt)
+  // httpdate::HttpDate (FromStr + Display into reused buffer, zero alloc)
+  {
+    let mut buf = String::with_capacity(64);
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite4",
+        workload_id: "4c_http_date",
+        workload_label: "4c. HTTP-Date (8 timestamps)",
+        operation_group: "http_date",
+        contender_id: "httpdate",
+        input_bytes,
+        implementation: "httpdate::HttpDate (FromStr + Display)",
+        is_fulmar: false,
+        fulmar_variant: "",
+        is_reference_floor: false,
+        scope_note: "reused String buffer",
+      },
+      check: Box::new(|| {
+        let mut b = String::with_capacity(64);
+        for &(input, expected) in HTTP_DATES {
+          let dt = httpdate::HttpDate::from_str(input)
+            .map_err(|e| format!("HttpDate parse failed on `{input}`: {e}"))?;
+          b.clear();
+          write!(&mut b, "{dt}").map_err(|e| format!("HttpDate fmt failed: {e}"))?;
+          if b != expected {
+            return Err(format!(
+              "httpdate::HttpDate mismatch on `{input}`: `{b}` != `{expected}`"
+            ));
+          }
+        }
+        Ok(())
+      }),
+      run: Box::new(move || {
+        let mut acc = 0u64;
+        for &(input, _) in black_box(HTTP_DATES) {
+          let dt = httpdate::HttpDate::from_str(input).expect("HttpDate parse");
+          buf.clear();
+          write!(&mut buf, "{dt}").expect("HttpDate fmt");
+          let bytes = black_box(buf.as_bytes());
+          acc = acc.wrapping_add(bytes.len() as u64);
+        }
+        acc
+      }),
+    });
+  }
+
+  // httpdate convenience API (SystemTime + String alloc)
   out.push(BenchCase {
     meta: CaseMeta {
       suite_id: "suite4",
@@ -517,11 +564,11 @@ fn suite_4c() -> Vec<BenchCase> {
       operation_group: "http_date",
       contender_id: "httpdate",
       input_bytes,
-      implementation: "httpdate (parse + fmt)",
+      implementation: "httpdate (parse_http_date + fmt_http_date)",
       is_fulmar: false,
       fulmar_variant: "",
       is_reference_floor: false,
-      scope_note: "",
+      scope_note: "convenience String API",
     },
     check: Box::new(|| {
       for &(input, expected) in HTTP_DATES {

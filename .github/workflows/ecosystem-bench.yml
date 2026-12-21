@@ -246,11 +246,15 @@ jobs:
           slot_json="out-json/ecosystem-bench-${BENCH_SLOT}.json"
           python3 ci/ecosystem_bench.py --combine-slot \
             --expected-rounds "$BENCH_ROUNDS" \
+            --expected-binaries "${pkgs[@]}" \
             --time "${time_files[@]}" \
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
             --out "$slot_json"
-          python3 ci/ecosystem_bench.py --expected-rounds "$BENCH_ROUNDS" --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 ci/ecosystem_bench.py \
+            --expected-rounds "$BENCH_ROUNDS" \
+            --expected-binaries "${pkgs[@]}" \
+            --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload slot JSON
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -382,11 +386,15 @@ jobs:
           slot_json="out-json/ecosystem-bench-${BENCH_SLOT}.json"
           python3 ci/ecosystem_bench.py --combine-slot \
             --expected-rounds "$BENCH_ROUNDS" \
+            --expected-binaries "${pkgs[@]}" \
             --time "${time_files[@]}" \
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
             --out "$slot_json"
-          python3 ci/ecosystem_bench.py --expected-rounds "$BENCH_ROUNDS" --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 ci/ecosystem_bench.py \
+            --expected-rounds "$BENCH_ROUNDS" \
+            --expected-binaries "${pkgs[@]}" \
+            --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload slot JSON
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -423,6 +431,7 @@ jobs:
           fi
           python3 ci/ecosystem_bench.py \
             --expected-rounds "$BENCH_ROUNDS" \
+            --expected-binaries bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack \
             --json "${files[@]}" \
             --out-md report/ecosystem-bench-summary.md \
             --out-merged-json report/ecosystem-bench-merged.json \

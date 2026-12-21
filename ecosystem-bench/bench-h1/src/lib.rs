@@ -186,7 +186,9 @@ fn req_cases(
           parse_request_head_into(black_box(wire_static), &mut slots, ParseOptions::relaxed())
             .expect("slots relaxed")
             .expect("complete");
-        let mut acc = head.consumed() as u64 + head.request_line().method.len() as u64;
+        let rl = head.request_line();
+        let mut acc =
+          head.consumed() as u64 + rl.method.len() as u64 + target_bytes(rl.target).len() as u64;
         for f in head.headers() {
           acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
         }
@@ -236,7 +238,9 @@ fn req_cases(
           parse_request_head_into(black_box(wire_static), &mut slots, ParseOptions::strict())
             .expect("slots strict")
             .expect("complete");
-        let mut acc = head.consumed() as u64 + head.request_line().method.len() as u64;
+        let rl = head.request_line();
+        let mut acc =
+          head.consumed() as u64 + rl.method.len() as u64 + target_bytes(rl.target).len() as u64;
         for f in head.headers() {
           acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
         }
@@ -292,7 +296,7 @@ fn req_cases(
           Ok(Some(Item::Head {
             line: StartLine::Request(rl),
             ..
-          })) => rl.method.len() as u64,
+          })) => rl.method.len() as u64 + target_bytes(rl.target).len() as u64,
           other => panic!("conn head-only failed: {other:?}"),
         }
       }),
@@ -325,8 +329,10 @@ fn req_cases(
             line: StartLine::Request(rl),
             ..
           })) => {
-            if rl.method != o_check.method.as_str() {
-              return Err(String::from("method mismatch"));
+            if rl.method != o_check.method.as_str()
+              || target_bytes(rl.target) != o_check.target.as_bytes()
+            {
+              return Err(String::from("request line mismatch"));
             }
             verify_ordered_headers(
               o_check.headers.len(),
@@ -346,7 +352,7 @@ fn req_cases(
             line: StartLine::Request(rl),
             ..
           })) => {
-            let mut acc = rl.method.len() as u64;
+            let mut acc = rl.method.len() as u64 + target_bytes(rl.target).len() as u64;
             for (k, v) in view.headers() {
               acc = acc.wrapping_add(k.len() as u64 + v.len() as u64);
             }
@@ -899,7 +905,9 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
           parse_response_head_into(black_box(wire_static), &mut slots, ParseOptions::relaxed())
             .expect("slots resp relaxed")
             .expect("complete");
-        let mut acc = u64::from(head.status_line().code) + head.status_line().reason.len() as u64;
+        let mut acc = head.consumed() as u64
+          + u64::from(head.status_line().code)
+          + head.status_line().reason.len() as u64;
         for f in head.headers() {
           acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
         }
@@ -945,7 +953,9 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
           parse_response_head_into(black_box(wire_static), &mut slots, ParseOptions::strict())
             .expect("slots resp strict")
             .expect("complete");
-        let mut acc = u64::from(head.status_line().code) + head.status_line().reason.len() as u64;
+        let mut acc = head.consumed() as u64
+          + u64::from(head.status_line().code)
+          + head.status_line().reason.len() as u64;
         for f in head.headers() {
           acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
         }
@@ -1947,7 +1957,7 @@ fn chunked_cases(
         suite_id: "suite2",
         workload_id,
         workload_label,
-        operation_group: "chunked_raw_body",
+        operation_group: "chunked_raw_body_copy",
         contender_id: "picohttpparser-sys",
         input_bytes,
         implementation: "picohttpparser-sys phr_decode_chunked (incl memcpy)",
@@ -2073,7 +2083,7 @@ fn chunked_cases(
         suite_id: "suite2",
         workload_id,
         workload_label,
-        operation_group: "chunked_raw_body",
+        operation_group: "chunked_raw_body_copy",
         contender_id: "verilith-http",
         input_bytes,
         implementation: "verilith-http ChunkedDecoder (incl memcpy)",
@@ -2117,14 +2127,14 @@ fn chunked_cases(
         suite_id: "suite2",
         workload_id,
         workload_label,
-        operation_group: "chunked_raw_body",
+        operation_group: "chunked_raw_body_copy",
         contender_id: "chunked_transfer",
         input_bytes,
         implementation: "chunked_transfer::Decoder",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "raw body std::io::Read",
+        scope_note: "raw body std::io::Read copy",
       },
       check: Box::new(move || {
         let mut dec = chunked_transfer::Decoder::new(raw_static);
@@ -2168,14 +2178,14 @@ fn chunked_cases(
       suite_id: "suite2",
       workload_id,
       workload_label,
-      operation_group: "chunked_full_request",
+      operation_group: "chunked_full_request_owned",
       contender_id: "httpcodec",
       input_bytes,
       implementation: "httpcodec BodyDecoder (alloc Vec)",
       is_fulmar: false,
       fulmar_variant: "",
       is_reference_floor: false,
-      scope_note: "incl. POST head + alloc Vec",
+      scope_note: "incl. POST head + owned Vec",
     },
     check: Box::new(move || {
       let opts = httpcodec::DecodeOptions {
