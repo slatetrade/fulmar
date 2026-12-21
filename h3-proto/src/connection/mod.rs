@@ -4756,86 +4756,6 @@ where
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   fn clear_qpack_outbound(&mut self) {}
 
-  /// Reconciles dynamic QPACK field sections reported in `summary` after
-  /// purging queued transmits for `id`: marks any implicitly completed head
-  /// section transmitted first, then rolls back wholly unstarted sections, and
-  /// flushes any deferred provisional decoder feedback.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn reconcile_purged_qpack_tokens(&mut self, id: StreamId, summary: &queue::PurgeSummary) {
-    let count = usize::from(summary.purged_qpack_count);
-    let Self {
-      streams, extras, ..
-    } = self;
-    if let Some(q) = extras.as_deref_mut().and_then(HeapExtras::qpack_mut) {
-      if summary.completed_qpack_token != 0 {
-        q.encoder
-          .mark_section_transmitted(id, summary.completed_qpack_token);
-      }
-      for &tok in summary.purged_qpack_tokens.get(..count).unwrap_or(&[]) {
-        q.encoder.rollback_section(id, tok);
-      }
-      let _ = q.encoder.flush_deferred_decoder_instrs(None, |cid| {
-        if let Some(entry) = streams.get_mut(cid) {
-          entry.qpack_peer_cancelled = true;
-        }
-      });
-    }
-  }
-
-  /// Whether outbound encoding on `id` may reference the QPACK dynamic table:
-  /// requires active encoder capacity and that the peer has not already sent
-  /// QPACK `StreamCancellation(id)` (RFC 9204 §2.2.2.2).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn can_encode_dynamic_on(&self, id: StreamId) -> bool {
-    self
-      .qpack_ref()
-      .is_some_and(|q| q.encoder.active_capacity() > 0 && !q.encoder.is_stream_cancelled(id))
-      && !self
-        .streams
-        .get(id)
-        .is_some_and(|entry| entry.qpack_peer_cancelled)
-  }
-
-  /// Flushes deferred QPACK decoder-stream instructions against updated
-  /// transmit state, updating `qpack_peer_cancelled` on any cancelled stream.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn flush_qpack_deferred_decoder(&mut self, provisional_section: Option<(StreamId, u16)>) {
-    let Self {
-      streams, extras, ..
-    } = self;
-    if let Some(q) = extras.as_deref_mut().and_then(HeapExtras::qpack_mut) {
-      let _ = q
-        .encoder
-        .flush_deferred_decoder_instrs(provisional_section, |cid| {
-          if let Some(entry) = streams.get_mut(cid) {
-            entry.qpack_peer_cancelled = true;
-          }
-        });
-    }
-  }
-
-  /// Fails the connection if a prior `consume_transmit` or purge disproved a
-  /// deferred provisional QPACK decoder-stream acknowledgment.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn reconcile_qpack_decoder_error(&mut self)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    if let Some(err) = self
-      .qpack_mut()
-      .and_then(|q| q.encoder.take_decoder_stream_error())
-    {
-      self.fail(err);
-    }
-  }
-
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn reconcile_qpack_decoder_error(&mut self)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-  }
-
   /// Configures RFC 9204 QPACK dynamic-table support before [`start`](Self::start)
   /// (heap tiers only).
   ///
@@ -5200,6 +5120,86 @@ where
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   fn pop_qpack_unblocked_event(&mut self) -> Option<Event> {
     None
+  }
+
+  /// Reconciles dynamic QPACK field sections reported in `summary` after
+  /// purging queued transmits for `id`: marks any implicitly completed head
+  /// section transmitted first, then rolls back wholly unstarted sections, and
+  /// flushes any deferred provisional decoder feedback.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn reconcile_purged_qpack_tokens(&mut self, id: StreamId, summary: &queue::PurgeSummary) {
+    let count = usize::from(summary.purged_qpack_count);
+    let Self {
+      streams, extras, ..
+    } = self;
+    if let Some(q) = extras.as_deref_mut().and_then(HeapExtras::qpack_mut) {
+      if summary.completed_qpack_token != 0 {
+        q.encoder
+          .mark_section_transmitted(id, summary.completed_qpack_token);
+      }
+      for &tok in summary.purged_qpack_tokens.get(..count).unwrap_or(&[]) {
+        q.encoder.rollback_section(id, tok);
+      }
+      let _ = q.encoder.flush_deferred_decoder_instrs(None, |cid| {
+        if let Some(entry) = streams.get_mut(cid) {
+          entry.qpack_peer_cancelled = true;
+        }
+      });
+    }
+  }
+
+  /// Whether outbound encoding on `id` may reference the QPACK dynamic table:
+  /// requires active encoder capacity and that the peer has not already sent
+  /// QPACK `StreamCancellation(id)` (RFC 9204 §2.2.2.2).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn can_encode_dynamic_on(&self, id: StreamId) -> bool {
+    self
+      .qpack_ref()
+      .is_some_and(|q| q.encoder.active_capacity() > 0 && !q.encoder.is_stream_cancelled(id))
+      && !self
+        .streams
+        .get(id)
+        .is_some_and(|entry| entry.qpack_peer_cancelled)
+  }
+
+  /// Flushes deferred QPACK decoder-stream instructions against updated
+  /// transmit state, updating `qpack_peer_cancelled` on any cancelled stream.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn flush_qpack_deferred_decoder(&mut self, provisional_section: Option<(StreamId, u16)>) {
+    let Self {
+      streams, extras, ..
+    } = self;
+    if let Some(q) = extras.as_deref_mut().and_then(HeapExtras::qpack_mut) {
+      let _ = q
+        .encoder
+        .flush_deferred_decoder_instrs(provisional_section, |cid| {
+          if let Some(entry) = streams.get_mut(cid) {
+            entry.qpack_peer_cancelled = true;
+          }
+        });
+    }
+  }
+
+  /// Fails the connection if a prior `consume_transmit` or purge disproved a
+  /// deferred provisional QPACK decoder-stream acknowledgment.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn reconcile_qpack_decoder_error(&mut self)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    if let Some(err) = self
+      .qpack_mut()
+      .and_then(|q| q.encoder.take_decoder_stream_error())
+    {
+      self.fail(err);
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn reconcile_qpack_decoder_error(&mut self)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
   }
 
   /// Notifies the QPACK decoder that inbound stream `id` was cancelled/reset
