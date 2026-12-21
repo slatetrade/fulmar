@@ -15442,6 +15442,110 @@ fn remove_other_origin_recovers_fragmented_entry_from_surviving_prefix() {
 }
 
 #[test]
+fn greedy_origin_prefix_retains_in_slack_until_421_frees_space() {
+  let mut scratch = [0u8; 256];
+  // 16-byte control buffer retains `https://a` (11B), leaving 5B slack.
+  let mut req_buf = std::vec![0u8; HDR_CAP];
+  let mut ctrl_buf = [0u8; 16];
+  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+  let mut event_slots = [None; 8];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+  let mut client = BorrowedConnection::<Client, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  client.start().unwrap();
+
+  let mut fbuf = [0u8; 64];
+  let n_a = origin::encode_origin_frame(["https://a"], &mut fbuf).unwrap();
+  let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+  init.extend_from_slice(&fbuf[..n_a]);
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &init, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = client.poll_event();
+
+  // Feed `0c 0c 00 0a 68` (`https://bb` through `'h'`): 12-byte entry doesn't fit yet,
+  // but `'h'` fits in the 5-byte slack and must be retained until 421 removes `https://a`.
+  let n_bb = origin::encode_origin_frame(["https://bb"], &mut fbuf).unwrap();
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[..5], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(client.remove_peer_origin("https://a"));
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[5..n_bb], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(1, 12)))
+  );
+  let origins: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(origins, ["https://bb"]);
+}
+
+#[test]
+fn readvertised_committed_origin_preserved_when_removed_before_frame_completes() {
+  let mut scratch = [0u8; 256];
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+
+  let mut fbuf = [0u8; 128];
+  let n1 = origin::encode_origin_frame(["https://a"], &mut fbuf).unwrap();
+  let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+  init.extend_from_slice(&fbuf[..n1]);
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &init, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = client.poll_event();
+
+  // Frame 2 advertises [B, A, C]; pause right after A completes (before C starts).
+  let n2 = origin::encode_origin_frame(["https://b", "https://a", "https://c"], &mut fbuf).unwrap();
+  let split = 2 + 11 + 11; // 2-byte frame hdr + B (11B) + A (11B)
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[..split], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // 421 removes committed A immediately; B is not committed yet so removal returns false.
+  assert!(client.remove_peer_origin("https://a"));
+  assert!(!client.remove_peer_origin("https://b"));
+  let mid: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert!(mid.is_empty());
+
+  // Finishing C commits the full pending frame [B, A, C] cleanly.
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[split..n2], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(3, 33)))
+  );
+  let after: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(after, ["https://b", "https://a", "https://c"]);
+}
+
+#[test]
 fn proxy_client_set_ignore_origin_skips_oversized_and_mid_fragment_origin_frames() {
   let mut scratch = [0u8; 256];
   let mut client = Connection::<Client, General>::new();
