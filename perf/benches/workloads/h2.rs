@@ -22,7 +22,7 @@ use h2_proto::{
     self, Settings, encode_data, encode_headers, encode_ping, encode_priority_update,
     encode_settings, encode_window_update,
   },
-  hpack::{Decoder, Encoder, IndexingPolicy},
+  hpack::{Decoder, Encoder, EntryMeta, IndexingPolicy},
 };
 
 use super::Region;
@@ -153,17 +153,19 @@ pub(super) fn loopback_streams(n: usize, region: &mut Region<'_>) {
   let mut c_rx_frame = [0u8; 512];
   let mut c_cont = [0u8; 512];
   let mut c_hpack_rx = [0u8; 512];
-  let mut c_tx_ctrl = [0u8; 512];
-  let mut c_tx_stream = [0u8; 1024];
+  let mut c_tx_buf = [0u8; 1536];
   let mut c_tx_hpack = [0u8; 512];
+  let mut c_dec_bytes = [0u8; 4096];
+  let mut c_dec_meta = [EntryMeta::default(); 128];
   let mut c_streams = [ArraySlot::<StreamEntry>::EMPTY; 4];
 
   let mut s_rx_frame = [0u8; 512];
   let mut s_cont = [0u8; 512];
   let mut s_hpack_rx = [0u8; 512];
-  let mut s_tx_ctrl = [0u8; 512];
-  let mut s_tx_stream = [0u8; 1024];
+  let mut s_tx_buf = [0u8; 1536];
   let mut s_tx_hpack = [0u8; 512];
+  let mut s_dec_bytes = [0u8; 4096];
+  let mut s_dec_meta = [EntryMeta::default(); 128];
   let mut s_streams = [ArraySlot::<StreamEntry>::EMPTY; 4];
 
   let c_limits = Limits::for_client()
@@ -177,8 +179,8 @@ pub(super) fn loopback_streams(n: usize, region: &mut Region<'_>) {
     c_limits,
     BareBuffers::new(
       BareRxBuffers::new(&mut c_rx_frame, &mut c_cont, &mut c_hpack_rx),
-      BareTxBuffers::new(&mut c_tx_ctrl, &mut c_tx_stream, &mut c_tx_hpack),
-      BareHpackBuffers::disabled(),
+      BareTxBuffers::new(&mut c_tx_buf, &mut c_tx_hpack),
+      BareHpackBuffers::decoder_only(&mut c_dec_bytes, &mut c_dec_meta),
       &mut c_streams,
     ),
   )
@@ -187,8 +189,8 @@ pub(super) fn loopback_streams(n: usize, region: &mut Region<'_>) {
     s_limits,
     BareBuffers::new(
       BareRxBuffers::new(&mut s_rx_frame, &mut s_cont, &mut s_hpack_rx),
-      BareTxBuffers::new(&mut s_tx_ctrl, &mut s_tx_stream, &mut s_tx_hpack),
-      BareHpackBuffers::disabled(),
+      BareTxBuffers::new(&mut s_tx_buf, &mut s_tx_hpack),
+      BareHpackBuffers::decoder_only(&mut s_dec_bytes, &mut s_dec_meta),
       &mut s_streams,
     ),
   )

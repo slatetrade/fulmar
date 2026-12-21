@@ -5,7 +5,7 @@
 mod decode;
 mod encode;
 mod settings;
-mod sf;
+pub(crate) mod sf;
 
 use derive_more::{Display, IsVariant, TryUnwrap};
 

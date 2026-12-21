@@ -24,7 +24,7 @@
 - **`continuation` & `validate`**: Strict RFC 9113 §6.10 `CONTINUATION` frame-contiguity reassembler and RFC 9113 §8 / RFC 8441 inbound & outbound header semantic validator reusing [`http-semantics`].
 - **`flow`, `stream`, & `stream_store`**: Exact signed 64-bit flow-control windows (handling temporary negative stream send windows per RFC 9113 §6.9.2), RFC 9113 §5.1 7-state stream lifecycle and `Content-Length` / `204` / `304` / `HEAD` / `CONNECT` framing FSM, stream-ID monotonicity, concurrency accounting, and sealed `StreamStore` (`ArrayStore` on bare `no_std`, `SlabStore` on heap tiers).
 - **`priority` & `limits`**: RFC 9218 Extensible Priority parser/formatter and explicit resource/rate protection budgets (`Limits`: rapid-reset budget, `CONTINUATION` caps, `PING`/`SETTINGS` burst caps, consecutive empty-frame cap, and outbound control-response cap).
-- **`connection` & `event`**: Compile-time typed `Connection<Ro, St>` (`Client` / `Server`), 24-octet client preface & prior-knowledge `h2c`, high-priority control TX + zero-copy vectored `DATA` TX with partial-write `consume_transmit`, arbitrary split-read `handle_bytes`, and two-phase graceful `GOAWAY` shutdown.
+- **`connection` & `event`**: Compile-time typed `Connection<Ro, St>` (`Client` / `Server`), 24-octet client preface & prior-knowledge `h2c`, strict FIFO outbound framing with zero-copy vectored `DATA` TX and partial-write `consume_transmit`, arbitrary split-read `handle_bytes`, and two-phase graceful `GOAWAY` shutdown.
 
 ## Features
 

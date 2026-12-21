@@ -1,8 +1,19 @@
-//! Outbound HTTP/2 transmission scheduler: high-priority control frames
-//! (`SETTINGS`, `PING`, `GOAWAY`, `RST_STREAM`, `WINDOW_UPDATE`,
-//! `PRIORITY_UPDATE`) prioritized ahead of stream frames (`HEADERS` +
-//! `CONTINUATION*`, `DATA`) with indivisible frame boundaries and zero-copy
-//! vectored `DATA` delivery on heap tiers.
+//! Unified ordered HTTP/2 transmission queue (`TxEngine`).
+//!
+//! All outbound frames (`SETTINGS`, `SETTINGS ACK`, `PING`, `PING ACK`,
+//! `GOAWAY`, `RST_STREAM`, `WINDOW_UPDATE`, `PRIORITY_UPDATE`, indivisible
+//! `HEADERS` + `CONTINUATION*` blocks, and zero-copy vectored `DATA` frames)
+//! travel in strict FIFO order so:
+//! - `SETTINGS ACK` never overtakes frames encoded under earlier peer limits
+//!   (RFC 9113 §6.5.3 / RFC 7541 §4.2);
+//! - `RST_STREAM` never overtakes an unsent opening `HEADERS` frame
+//!   (RFC 9113 §6.4), while unsent queued `DATA` frames for a reset stream are
+//!   suppressed and their connection flow-control credit is refunded;
+//! - `poll_transmit(&mut self)` locks the head entry so subsequent enqueues
+//!   never redirect `consume_transmit` onto a different frame;
+//! - peer-triggered control responses (`SETTINGS ACK`, `PING ACK`, `RST_STREAM`)
+//!   track per-frame completion and decrement the pending counter as soon as
+//!   each individual response finishes draining.
 
 use crate::{
   FRAME_HEADER_LEN,
@@ -15,219 +26,41 @@ use crate::{
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 use crate::backend::DataBuf;
 
-/// Maximum number of indivisible stream frame entries buffered simultaneously
-/// in a bare `no_std` transmit slice.
-const BARE_STREAM_RING_CAP: usize = 32;
+/// Maximum number of queued frame entries in a bare `no_std` transmit ring.
+const BARE_RING_CAP: usize = 64;
 
-/// Tracks which transmit lane currently owns an in-flight partial write so a
-/// control frame can never be interleaved mid-frame or between `HEADERS` and
-/// `CONTINUATION` frames (RFC 9113 §6.10).
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-enum ActiveLane {
-  None,
-  Ctrl { remaining: usize },
-  Stream,
+/// Minimum bare transmit buffer size (holds client preface + initial settings
+/// or any control response such as `PING ACK` / `GOAWAY`).
+pub(crate) const MIN_BARE_TX_BUF_LEN: usize = 128;
+
+#[derive(Debug, Copy, Clone)]
+struct BareEntry {
+  len: usize,
+  stream_id: StreamId,
+  is_data: bool,
+  payload_len: u32,
+  peer_response: bool,
+  suppressed: bool,
+  locked: bool,
 }
 
-#[derive(Debug)]
-enum CtrlBuf<'a> {
-  Bare {
-    buf: &'a mut [u8],
-    read: usize,
-    write: usize,
-  },
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Heap { buf: std::vec::Vec<u8>, read: usize },
-}
-
-impl<'a> CtrlBuf<'a> {
-  #[inline]
-  const fn bare(buf: &'a mut [u8]) -> Self {
-    Self::Bare {
-      buf,
-      read: 0,
-      write: 0,
-    }
-  }
-
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  #[inline]
-  const fn heap() -> Self {
-    Self::Heap {
-      buf: std::vec::Vec::new(),
-      read: 0,
-    }
-  }
-
-  #[inline]
-  fn unread(&self) -> &[u8] {
-    match self {
-      Self::Bare { buf, read, write } => buf.get(*read..*write).unwrap_or(&[]),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { buf, read } => buf.get(*read..).unwrap_or(&[]),
-    }
-  }
-
-  #[inline]
-  fn len(&self) -> usize {
-    self.unread().len()
-  }
-
-  #[inline]
-  fn is_empty(&self) -> bool {
-    self.len() == 0
-  }
-
-  fn compact_if_needed(&mut self, needed: usize) {
-    match self {
-      Self::Bare { buf, read, write } => {
-        if *read == *write {
-          *read = 0;
-          *write = 0;
-          return;
-        }
-        let tail = buf.len().saturating_sub(*write);
-        if tail < needed && *read > 0 {
-          let active = write.saturating_sub(*read);
-          buf.copy_within(*read..*write, 0);
-          *read = 0;
-          *write = active;
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { buf, read } => {
-        if *read >= buf.len() {
-          buf.clear();
-          *read = 0;
-          return;
-        }
-        if *read > 0 && (*read >= 4096 || buf.capacity().saturating_sub(buf.len()) < needed) {
-          let active = buf.len().saturating_sub(*read);
-          buf.copy_within(*read.., 0);
-          buf.truncate(active);
-          *read = 0;
-        }
-      }
-    }
-  }
-
-  fn push_pair(&mut self, a: &[u8], b: &[u8]) -> Result<(), Error> {
-    let Some(total) = a.len().checked_add(b.len()) else {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        usize::MAX,
-        0,
-      )));
-    };
-    if total == 0 {
-      return Ok(());
-    }
-    self.compact_if_needed(total);
-    match self {
-      Self::Bare { buf, write, .. } => {
-        let have = buf.len().saturating_sub(*write);
-        if have < total {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-            total, have,
-          )));
-        }
-        let Some(rest) = buf.get_mut(*write..) else {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(total, 0)));
-        };
-        let Some((dst_a, rest)) = rest.split_at_mut_checked(a.len()) else {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-            total, have,
-          )));
-        };
-        let Some((dst_b, _)) = rest.split_at_mut_checked(b.len()) else {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-            total, have,
-          )));
-        };
-        dst_a.copy_from_slice(a);
-        dst_b.copy_from_slice(b);
-        *write = write.saturating_add(total);
-        Ok(())
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { buf, .. } => {
-        let cap = buf.capacity();
-        if buf.try_reserve(total).is_err() {
-          buf
-            .try_reserve_exact(total)
-            .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(total, cap)))?;
-        }
-        buf.extend_from_slice(a);
-        buf.extend_from_slice(b);
-        Ok(())
-      }
-    }
-  }
-
-  fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
-    if bytes.is_empty() {
-      return Ok(());
-    }
-    self.compact_if_needed(bytes.len());
-    match self {
-      Self::Bare { buf, read, write } => {
-        let _ = read;
-        let have = buf.len().saturating_sub(*write);
-        let Some(rest) = buf.get_mut(*write..) else {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-            bytes.len(),
-            0,
-          )));
-        };
-        let Some((dst, _)) = rest.split_at_mut_checked(bytes.len()) else {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-            bytes.len(),
-            have,
-          )));
-        };
-        dst.copy_from_slice(bytes);
-        *write = write.saturating_add(bytes.len());
-        Ok(())
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { buf, .. } => {
-        let cap = buf.capacity();
-        if buf.try_reserve(bytes.len()).is_err() {
-          buf
-            .try_reserve_exact(bytes.len())
-            .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(bytes.len(), cap)))?;
-        }
-        buf.extend_from_slice(bytes);
-        Ok(())
-      }
-    }
-  }
-
-  fn consume(&mut self, n: usize) {
-    match self {
-      Self::Bare { read, write, .. } => {
-        *read = read.saturating_add(n).min(*write);
-        if *read == *write {
-          *read = 0;
-          *write = 0;
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { buf, read } => {
-        *read = read.saturating_add(n).min(buf.len());
-        if *read >= buf.len() {
-          buf.clear();
-          *read = 0;
-        }
-      }
-    }
-  }
+impl BareEntry {
+  const EMPTY: Self = Self {
+    len: 0,
+    stream_id: StreamId::ZERO,
+    is_data: false,
+    payload_len: 0,
+    peer_response: false,
+    suppressed: false,
+    locked: false,
+  };
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 #[derive(Debug)]
-enum HeapStreamItem {
-  /// Indivisible serialized frame(s) — e.g. a complete `HEADERS` +
-  /// `CONTINUATION*` sequence or an empty `DATA(END_STREAM)` frame.
+enum HeapItemKind {
+  /// Serialized control frame(s) or an indivisible `HEADERS` + `CONTINUATION*`
+  /// block.
   Bytes { data: std::vec::Vec<u8>, pos: usize },
   /// Zero-copy vectored `DATA` frame: 9-octet header + shared `DataBuf` slice.
   Data {
@@ -240,10 +73,22 @@ enum HeapStreamItem {
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-impl HeapStreamItem {
+#[derive(Debug)]
+struct HeapEntry {
+  kind: HeapItemKind,
+  stream_id: StreamId,
+  is_stream_item: bool,
+  is_data: bool,
+  payload_len: u32,
+  peer_response: bool,
+  locked: bool,
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl HeapEntry {
   fn transmit(&self) -> Option<Transmit<'_>> {
-    match self {
-      Self::Bytes { data, pos } => {
+    match &self.kind {
+      HeapItemKind::Bytes { data, pos } => {
         let rest = data.get(*pos..)?;
         if rest.is_empty() {
           None
@@ -251,7 +96,7 @@ impl HeapStreamItem {
           Some(Transmit::new(rest))
         }
       }
-      Self::Data {
+      HeapItemKind::Data {
         header,
         header_pos,
         body,
@@ -271,9 +116,9 @@ impl HeapStreamItem {
   }
 
   fn remaining(&self) -> usize {
-    match self {
-      Self::Bytes { data, pos } => data.len().saturating_sub(*pos),
-      Self::Data {
+    match &self.kind {
+      HeapItemKind::Bytes { data, pos } => data.len().saturating_sub(*pos),
+      HeapItemKind::Data {
         header_pos,
         body_offset,
         body_end,
@@ -284,13 +129,23 @@ impl HeapStreamItem {
     }
   }
 
+  fn is_untouched(&self) -> bool {
+    if self.locked {
+      return false;
+    }
+    match &self.kind {
+      HeapItemKind::Bytes { pos, .. } => *pos == 0,
+      HeapItemKind::Data { header_pos, .. } => *header_pos == 0,
+    }
+  }
+
   fn consume(&mut self, mut n: usize) -> bool {
-    match self {
-      Self::Bytes { data, pos } => {
+    match &mut self.kind {
+      HeapItemKind::Bytes { data, pos } => {
         *pos = pos.saturating_add(n).min(data.len());
         *pos >= data.len()
       }
-      Self::Data {
+      HeapItemKind::Data {
         header_pos,
         body_offset,
         body_end,
@@ -310,177 +165,182 @@ impl HeapStreamItem {
 }
 
 #[derive(Debug)]
-enum StreamQueue<'a> {
+enum Inner<'a> {
   Bare {
     buf: &'a mut [u8],
     read: usize,
     write: usize,
-    item_lens: [usize; BARE_STREAM_RING_CAP],
-    item_head: usize,
-    item_count: usize,
+    entries: [BareEntry; BARE_RING_CAP],
+    head: usize,
+    count: usize,
   },
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   Heap {
-    items: std::collections::VecDeque<HeapStreamItem>,
-    max_items: usize,
+    items: std::collections::VecDeque<HeapEntry>,
+    queued_stream_items: usize,
+    max_stream_items: usize,
   },
 }
 
-impl<'a> StreamQueue<'a> {
+#[derive(Debug, Copy, Clone)]
+struct PushMeta {
+  stream_id: StreamId,
+  is_stream_item: bool,
+  is_data: bool,
+  payload_len: u32,
+  peer_response: bool,
+}
+
+impl PushMeta {
+  const CTRL_LOCAL: Self = Self {
+    stream_id: StreamId::ZERO,
+    is_stream_item: false,
+    is_data: false,
+    payload_len: 0,
+    peer_response: false,
+  };
+
+  const CTRL_PEER: Self = Self {
+    stream_id: StreamId::ZERO,
+    is_stream_item: false,
+    is_data: false,
+    payload_len: 0,
+    peer_response: true,
+  };
+}
+
+/// Ordered HTTP/2 transmit scheduler supporting both bare `no_std` fixed
+/// buffers and heap vectored `DATA` transmits.
+#[derive(Debug)]
+pub(crate) struct TxEngine<'a> {
+  inner: Inner<'a>,
+  peer_triggered_pending: u32,
+  max_pending_ctrl: u32,
+}
+
+impl<'a> TxEngine<'a> {
   #[inline]
-  const fn bare(buf: &'a mut [u8]) -> Self {
-    Self::Bare {
-      buf,
-      read: 0,
-      write: 0,
-      item_lens: [0; BARE_STREAM_RING_CAP],
-      item_head: 0,
-      item_count: 0,
+  pub(crate) const fn bare(tx_buf: &'a mut [u8], max_pending_ctrl: u32) -> Self {
+    Self {
+      inner: Inner::Bare {
+        buf: tx_buf,
+        read: 0,
+        write: 0,
+        entries: [BareEntry::EMPTY; BARE_RING_CAP],
+        head: 0,
+        count: 0,
+      },
+      peer_triggered_pending: 0,
+      max_pending_ctrl,
     }
   }
 
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   #[inline]
-  fn heap(max_items: usize) -> Self {
-    Self::Heap {
-      items: std::collections::VecDeque::new(),
-      max_items: max_items.max(1),
+  pub(crate) fn heap(max_outbound_frames: usize, max_pending_ctrl: u32) -> Self {
+    Self {
+      inner: Inner::Heap {
+        items: std::collections::VecDeque::new(),
+        queued_stream_items: 0,
+        max_stream_items: max_outbound_frames.max(1),
+      },
+      peer_triggered_pending: 0,
+      max_pending_ctrl,
     }
   }
 
+  /// Returns `true` if a control frame of `bytes` octets can be enqueued now.
   #[inline]
-  fn is_empty(&self) -> bool {
-    match self {
-      Self::Bare { item_count, .. } => *item_count == 0,
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { items, .. } => items.is_empty(),
-    }
-  }
-
-  /// Checks whether one indivisible stream item of up to `max_bytes` can be
-  /// enqueued right now without failing after HPACK/stream state mutation.
-  fn can_enqueue(&self, max_bytes: usize) -> bool {
-    match self {
-      Self::Bare {
+  pub(crate) fn can_enqueue_control(&self, bytes: usize) -> bool {
+    match &self.inner {
+      Inner::Bare {
         buf,
         read,
         write,
-        item_count,
+        count,
         ..
       } => {
-        if *item_count >= BARE_STREAM_RING_CAP {
+        if *count >= BARE_RING_CAP {
+          return false;
+        }
+        let used = write.saturating_sub(*read);
+        buf.len().saturating_sub(used) >= bytes
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Inner::Heap { .. } => {
+        let _ = bytes;
+        true
+      }
+    }
+  }
+
+  /// Returns `true` if a stream frame (`HEADERS`+`CONTINUATION*` or `DATA`) of
+  /// up to `max_bytes` can be enqueued now.
+  #[inline]
+  pub(crate) fn can_enqueue_stream(&self, max_bytes: usize) -> bool {
+    match &self.inner {
+      Inner::Bare {
+        buf,
+        read,
+        write,
+        count,
+        ..
+      } => {
+        if *count >= BARE_RING_CAP {
           return false;
         }
         let used = write.saturating_sub(*read);
         buf.len().saturating_sub(used) >= max_bytes
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { items, max_items } => {
+      Inner::Heap {
+        queued_stream_items,
+        max_stream_items,
+        ..
+      } => {
         let _ = max_bytes;
-        items.len() < *max_items
+        *queued_stream_items < *max_stream_items
       }
     }
   }
 
-  fn head_transmit(&self) -> Option<Transmit<'_>> {
-    match self {
-      Self::Bare {
-        buf,
-        read,
-        write,
-        item_lens,
-        item_head,
-        item_count,
-      } => {
-        if *item_count == 0 {
-          return None;
-        }
-        let item_len = *item_lens.get(*item_head)?;
-        let end = read.saturating_add(item_len).min(*write);
-        let slice = buf.get(*read..end)?;
-        if slice.is_empty() {
-          None
-        } else {
-          Some(Transmit::new(slice))
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { items, .. } => items.front().and_then(HeapStreamItem::transmit),
+  /// Checks whether a peer-triggered control response of `bytes` octets can be
+  /// queued: returns `Err(H2Error::EnhanceYourCalm)` if the pending-response
+  /// flood cap is reached, `Ok(false)` if bare buffer space is temporarily
+  /// exhausted, or `Ok(true)` if space is available.
+  #[inline]
+  pub(crate) fn check_peer_response_capacity(&self, bytes: usize) -> Result<bool, H2Error> {
+    if self.peer_triggered_pending >= self.max_pending_ctrl {
+      return Err(H2Error::EnhanceYourCalm);
     }
+    Ok(self.can_enqueue_control(bytes))
   }
 
-  fn head_remaining(&self) -> usize {
-    match self {
-      Self::Bare {
-        item_lens,
-        item_head,
-        item_count,
-        ..
-      } => {
-        if *item_count == 0 {
-          0
-        } else {
-          item_lens.get(*item_head).copied().unwrap_or(0)
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { items, .. } => items.front().map_or(0, HeapStreamItem::remaining),
-    }
+  /// Appends a locally initiated control frame (or pair of slices).
+  pub(crate) fn queue_control_local(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    self.push_bytes_entry(bytes, &[], PushMeta::CTRL_LOCAL)
   }
 
-  fn consume_head(&mut self, n: usize) -> bool {
-    match self {
-      Self::Bare {
-        read,
-        write,
-        item_lens,
-        item_head,
-        item_count,
-        ..
-      } => {
-        if *item_count == 0 {
-          return true;
-        }
-        let Some(slot) = item_lens.get_mut(*item_head) else {
-          return true;
-        };
-        let take = n.min(*slot);
-        *read = read.saturating_add(take).min(*write);
-        *slot = slot.saturating_sub(take);
-        if *slot == 0 {
-          let next_head = item_head.saturating_add(1);
-          *item_head = if next_head >= BARE_STREAM_RING_CAP {
-            0
-          } else {
-            next_head
-          };
-          *item_count = item_count.saturating_sub(1);
-          if *item_count == 0 || *read == *write {
-            *read = 0;
-            *write = 0;
-          }
-          true
-        } else {
-          false
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { items, .. } => {
-        let Some(front) = items.front_mut() else {
-          return true;
-        };
-        let finished = front.consume(n);
-        if finished {
-          let _ = items.pop_front();
-        }
-        finished
-      }
-    }
+  /// Atomically appends a locally initiated control frame formed from two
+  /// contiguous slices (e.g. `GOAWAY` fixed header + debug data).
+  pub(crate) fn queue_control_local_pair(&mut self, a: &[u8], b: &[u8]) -> Result<(), Error> {
+    self.push_bytes_entry(a, b, PushMeta::CTRL_LOCAL)
   }
 
-  /// Appends a complete `HEADERS` + `CONTINUATION*` wire sequence split at
-  /// `peer_max_frame_size` as one indivisible stream transmit item.
-  fn push_header_block(
+  /// Appends a peer-triggered control response (`SETTINGS ACK`, `PING ACK`,
+  /// `RST_STREAM`), enforcing `max_pending_control_frames`.
+  pub(crate) fn queue_control_peer_response(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    if self.peer_triggered_pending >= self.max_pending_ctrl {
+      return Err(Error::Protocol(H2Error::EnhanceYourCalm));
+    }
+    self.push_bytes_entry(bytes, &[], PushMeta::CTRL_PEER)?;
+    self.peer_triggered_pending = self.peer_triggered_pending.saturating_add(1);
+    Ok(())
+  }
+
+  /// Enqueues an indivisible `HEADERS` + `CONTINUATION*` frame sequence into
+  /// bare storage (caller must have pre-checked `can_enqueue_stream`).
+  pub(crate) fn queue_header_block_bare(
     &mut self,
     stream_id: StreamId,
     encoded_block: &[u8],
@@ -491,27 +351,19 @@ impl<'a> StreamQueue<'a> {
       .unwrap_or(16_384)
       .max(1);
     let total_len = framed_header_block_len(encoded_block.len(), max_frag)?;
-    match self {
-      Self::Bare {
+    match &mut self.inner {
+      Inner::Bare {
         buf,
         read,
         write,
-        item_lens,
-        item_head,
-        item_count,
+        entries,
+        head,
+        count,
       } => {
-        if *item_count >= BARE_STREAM_RING_CAP {
+        if *count >= BARE_RING_CAP {
           return Err(Error::WouldBlock);
         }
-        if *read == *write {
-          *read = 0;
-          *write = 0;
-        } else if buf.len().saturating_sub(*write) < total_len && *read > 0 {
-          let active = write.saturating_sub(*read);
-          buf.copy_within(*read..*write, 0);
-          *read = 0;
-          *write = active;
-        }
+        compact_bare(buf, read, write, total_len);
         let avail = buf.len().saturating_sub(*write);
         if avail < total_len {
           return Err(Error::WouldBlock);
@@ -521,94 +373,119 @@ impl<'a> StreamQueue<'a> {
           .ok_or(Error::WouldBlock)?;
         let written =
           write_header_block_frames(stream_id, encoded_block, end_stream, max_frag, dst)?;
-        let tail_idx = ring_index(*item_head, *item_count, BARE_STREAM_RING_CAP);
-        if let Some(slot) = item_lens.get_mut(tail_idx) {
-          *slot = written;
+        let tail = ring_index(*head, *count, BARE_RING_CAP);
+        if let Some(slot) = entries.get_mut(tail) {
+          *slot = BareEntry {
+            len: written,
+            stream_id,
+            is_data: false,
+            payload_len: 0,
+            peer_response: false,
+            suppressed: false,
+            locked: false,
+          };
         }
         *write = write.saturating_add(written);
-        *item_count = item_count.saturating_add(1);
+        *count = count.saturating_add(1);
         Ok(())
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { items, max_items } => {
-        if items.len() >= *max_items {
+      Inner::Heap { .. } => Err(Error::InvalidState(
+        "queue_header_block_bare called on heap transmit engine",
+      )),
+    }
+  }
+
+  /// Enqueues an indivisible `HEADERS` + `CONTINUATION*` sequence using a
+  /// caller-preallocated `Vec<u8>` (so enqueueing cannot fail allocation after
+  /// HPACK dynamic-table mutation).
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  pub(crate) fn queue_header_block_preallocated(
+    &mut self,
+    stream_id: StreamId,
+    encoded_block: &[u8],
+    end_stream: bool,
+    peer_max_frame_size: u32,
+    mut prealloc: std::vec::Vec<u8>,
+  ) -> Result<(), Error> {
+    let max_frag = usize::try_from(peer_max_frame_size)
+      .unwrap_or(16_384)
+      .max(1);
+    let total_len = framed_header_block_len(encoded_block.len(), max_frag)?;
+    match &mut self.inner {
+      Inner::Heap {
+        items,
+        queued_stream_items,
+        max_stream_items,
+      } => {
+        if *queued_stream_items >= *max_stream_items {
           return Err(Error::WouldBlock);
         }
-        let mut data = std::vec::Vec::new();
-        data
-          .try_reserve_exact(total_len)
-          .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(total_len, 0)))?;
-        data.resize(total_len, 0);
+        if prealloc.capacity() < total_len {
+          let cap = prealloc.capacity();
+          prealloc
+            .try_reserve_exact(total_len.saturating_sub(prealloc.len()))
+            .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(total_len, cap)))?;
+        }
+        prealloc.resize(total_len, 0);
         let written = write_header_block_frames(
           stream_id,
           encoded_block,
           end_stream,
           max_frag,
-          data.as_mut_slice(),
+          prealloc.as_mut_slice(),
         )?;
-        data.truncate(written);
-        items.push_back(HeapStreamItem::Bytes { data, pos: 0 });
+        prealloc.truncate(written);
+        items.push_back(HeapEntry {
+          kind: HeapItemKind::Bytes {
+            data: prealloc,
+            pos: 0,
+          },
+          stream_id,
+          is_stream_item: true,
+          is_data: false,
+          payload_len: 0,
+          peer_response: false,
+          locked: false,
+        });
+        *queued_stream_items = queued_stream_items.saturating_add(1);
         Ok(())
+      }
+      Inner::Bare { .. } => {
+        self.queue_header_block_bare(stream_id, encoded_block, end_stream, peer_max_frame_size)
       }
     }
   }
 
   /// Appends one `DATA` frame from a borrowed slice (bare copies into the
-  /// stream TX buffer; heap wraps into a `DataBuf`).
-  fn push_data_slice(
+  /// unified TX buffer; heap wraps non-empty payloads in `DataBuf`).
+  pub(crate) fn queue_data_slice(
     &mut self,
     stream_id: StreamId,
     payload: &[u8],
     end_stream: bool,
   ) -> Result<(), Error> {
     let header = build_data_header(stream_id, payload.len(), end_stream)?;
-    let total_len = FRAME_HEADER_LEN
-      .checked_add(payload.len())
-      .ok_or(Error::Protocol(H2Error::FrameSizeError))?;
-    match self {
-      Self::Bare {
-        buf,
-        read,
-        write,
-        item_lens,
-        item_head,
-        item_count,
-      } => {
-        if *item_count >= BARE_STREAM_RING_CAP {
-          return Err(Error::WouldBlock);
-        }
-        if *read == *write {
-          *read = 0;
-          *write = 0;
-        } else if buf.len().saturating_sub(*write) < total_len && *read > 0 {
-          let active = write.saturating_sub(*read);
-          buf.copy_within(*read..*write, 0);
-          *read = 0;
-          *write = active;
-        }
-        let avail = buf.len().saturating_sub(*write);
-        if avail < total_len {
-          return Err(Error::WouldBlock);
-        }
-        let dst = buf
-          .get_mut(*write..write.saturating_add(total_len))
-          .ok_or(Error::WouldBlock)?;
-        let (hdr_dst, body_dst) = dst
-          .split_at_mut_checked(FRAME_HEADER_LEN)
-          .ok_or(Error::WouldBlock)?;
-        hdr_dst.copy_from_slice(&header);
-        body_dst.copy_from_slice(payload);
-        let tail_idx = ring_index(*item_head, *item_count, BARE_STREAM_RING_CAP);
-        if let Some(slot) = item_lens.get_mut(tail_idx) {
-          *slot = total_len;
-        }
-        *write = write.saturating_add(total_len);
-        *item_count = item_count.saturating_add(1);
-        Ok(())
-      }
+    let payload_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    match &mut self.inner {
+      Inner::Bare { .. } => self.push_bytes_entry(
+        &header,
+        payload,
+        PushMeta {
+          stream_id,
+          is_stream_item: true,
+          is_data: true,
+          payload_len: payload_u32,
+          peer_response: false,
+        },
+      ),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap { items, max_items } => {
-        if items.len() >= *max_items {
+      Inner::Heap {
+        items,
+        queued_stream_items,
+        max_stream_items,
+      } => {
+        if *queued_stream_items >= *max_stream_items {
           return Err(Error::WouldBlock);
         }
         if payload.is_empty() {
@@ -617,27 +494,43 @@ impl<'a> StreamQueue<'a> {
             .try_reserve_exact(FRAME_HEADER_LEN)
             .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(FRAME_HEADER_LEN, 0)))?;
           data.extend_from_slice(&header);
-          items.push_back(HeapStreamItem::Bytes { data, pos: 0 });
+          items.push_back(HeapEntry {
+            kind: HeapItemKind::Bytes { data, pos: 0 },
+            stream_id,
+            is_stream_item: true,
+            is_data: true,
+            payload_len: 0,
+            peer_response: false,
+            locked: false,
+          });
         } else {
           let body = crate::backend::copy_from_slice(payload);
           let body_end = body.as_ref().len();
-          items.push_back(HeapStreamItem::Data {
-            header,
-            header_pos: 0,
-            body,
-            body_offset: 0,
-            body_end,
+          items.push_back(HeapEntry {
+            kind: HeapItemKind::Data {
+              header,
+              header_pos: 0,
+              body,
+              body_offset: 0,
+              body_end,
+            },
+            stream_id,
+            is_stream_item: true,
+            is_data: true,
+            payload_len: payload_u32,
+            peer_response: false,
+            locked: false,
           });
         }
+        *queued_stream_items = queued_stream_items.saturating_add(1);
         Ok(())
       }
     }
   }
 
-  /// Appends one zero-copy vectored `DATA` frame backed by `body[..len]` on
-  /// heap tiers.
+  /// Appends one zero-copy vectored `DATA` frame backed by `body[..len]`.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  fn push_data_buf(
+  pub(crate) fn queue_data_buf(
     &mut self,
     stream_id: StreamId,
     body: DataBuf,
@@ -645,35 +538,361 @@ impl<'a> StreamQueue<'a> {
     end_stream: bool,
   ) -> Result<(), Error> {
     let clamped = len.min(body.as_ref().len());
-    match self {
-      Self::Bare { .. } => {
+    match &mut self.inner {
+      Inner::Bare { .. } => {
         let slice = body.as_ref().get(..clamped).unwrap_or(&[]);
-        self.push_data_slice(stream_id, slice, end_stream)
+        self.queue_data_slice(stream_id, slice, end_stream)
       }
-      Self::Heap { items, max_items } => {
-        if items.len() >= *max_items {
+      Inner::Heap {
+        items,
+        queued_stream_items,
+        max_stream_items,
+      } => {
+        if *queued_stream_items >= *max_stream_items {
           return Err(Error::WouldBlock);
         }
         let header = build_data_header(stream_id, clamped, end_stream)?;
+        let payload_u32 = u32::try_from(clamped).unwrap_or(u32::MAX);
         if clamped == 0 {
           let mut data = std::vec::Vec::new();
           data
             .try_reserve_exact(FRAME_HEADER_LEN)
             .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(FRAME_HEADER_LEN, 0)))?;
           data.extend_from_slice(&header);
-          items.push_back(HeapStreamItem::Bytes { data, pos: 0 });
-        } else {
-          items.push_back(HeapStreamItem::Data {
-            header,
-            header_pos: 0,
-            body,
-            body_offset: 0,
-            body_end: clamped,
+          items.push_back(HeapEntry {
+            kind: HeapItemKind::Bytes { data, pos: 0 },
+            stream_id,
+            is_stream_item: true,
+            is_data: true,
+            payload_len: 0,
+            peer_response: false,
+            locked: false,
           });
+        } else {
+          items.push_back(HeapEntry {
+            kind: HeapItemKind::Data {
+              header,
+              header_pos: 0,
+              body,
+              body_offset: 0,
+              body_end: clamped,
+            },
+            stream_id,
+            is_stream_item: true,
+            is_data: true,
+            payload_len: payload_u32,
+            peer_response: false,
+            locked: false,
+          });
+        }
+        *queued_stream_items = queued_stream_items.saturating_add(1);
+        Ok(())
+      }
+    }
+  }
+
+  /// Suppresses all untouched (not-yet-offered / not-yet-written) queued `DATA`
+  /// frames for `stream_id` and returns the sum of their payload octets so the
+  /// connection send window can reclaim unused flow-control credit.
+  ///
+  /// Preserves any queued `HEADERS` frames (so HPACK remains synchronized and
+  /// `RST_STREAM` never precedes opening `HEADERS`) and any already-locked
+  /// front frame currently being transmitted.
+  pub(crate) fn suppress_unsent_data(&mut self, stream_id: StreamId) -> u32 {
+    let mut refunded = 0u32;
+    match &mut self.inner {
+      Inner::Bare {
+        read,
+        write,
+        entries,
+        head,
+        count,
+        ..
+      } => {
+        for offset in 0..*count {
+          let idx = ring_index(*head, offset, BARE_RING_CAP);
+          if let Some(entry) = entries.get_mut(idx)
+            && entry.is_data
+            && entry.stream_id == stream_id
+            && !entry.locked
+            && !entry.suppressed
+          {
+            entry.suppressed = true;
+            refunded = refunded.saturating_add(entry.payload_len);
+          }
+        }
+        skip_suppressed_bare_front(read, write, entries, head, count);
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Inner::Heap {
+        items,
+        queued_stream_items,
+        ..
+      } => {
+        let mut idx = 0usize;
+        while idx < items.len() {
+          let drop_it = items
+            .get(idx)
+            .is_some_and(|e| e.is_data && e.stream_id == stream_id && e.is_untouched());
+          if drop_it {
+            if let Some(removed) = items.remove(idx) {
+              refunded = refunded.saturating_add(removed.payload_len);
+              if removed.is_stream_item {
+                *queued_stream_items = queued_stream_items.saturating_sub(1);
+              }
+            }
+          } else {
+            idx = idx.saturating_add(1);
+          }
+        }
+      }
+    }
+    refunded
+  }
+
+  /// Offers the next wire transmit and locks the head entry so subsequent
+  /// enqueues cannot displace it before [`TxEngine::consume_transmit`].
+  pub(crate) fn poll_transmit(&mut self) -> Option<Transmit<'_>> {
+    match &mut self.inner {
+      Inner::Bare {
+        buf,
+        read,
+        write,
+        entries,
+        head,
+        count,
+      } => {
+        skip_suppressed_bare_front(read, write, entries, head, count);
+        if *count == 0 {
+          return None;
+        }
+        let entry = entries.get_mut(*head)?;
+        entry.locked = true;
+        let end = read.saturating_add(entry.len).min(*write);
+        let slice = buf.get(*read..end)?;
+        if slice.is_empty() {
+          None
+        } else {
+          Some(Transmit::new(slice))
+        }
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Inner::Heap { items, .. } => {
+        let front = items.front_mut()?;
+        front.locked = true;
+        front.transmit()
+      }
+    }
+  }
+
+  /// Advances the currently offered head entry by `written` bytes.
+  pub(crate) fn consume_transmit(&mut self, written: usize) -> Result<(), Error> {
+    if written == 0 {
+      return Ok(());
+    }
+    match &mut self.inner {
+      Inner::Bare {
+        read,
+        write,
+        entries,
+        head,
+        count,
+        ..
+      } => {
+        skip_suppressed_bare_front(read, write, entries, head, count);
+        if *count == 0 {
+          return Err(Error::InvalidState("no pending transmit to consume"));
+        }
+        let Some(entry) = entries.get_mut(*head) else {
+          return Err(Error::InvalidState("no pending transmit to consume"));
+        };
+        if written > entry.len {
+          return Err(Error::InvalidState(
+            "consumed more bytes than offered by poll_transmit",
+          ));
+        }
+        entry.locked = true;
+        *read = read.saturating_add(written).min(*write);
+        entry.len = entry.len.saturating_sub(written);
+        if entry.len == 0 {
+          let was_peer = entry.peer_response;
+          *entry = BareEntry::EMPTY;
+          *head = ring_index(*head, 1, BARE_RING_CAP);
+          *count = count.saturating_sub(1);
+          if was_peer {
+            self.peer_triggered_pending = self.peer_triggered_pending.saturating_sub(1);
+          }
+          skip_suppressed_bare_front(read, write, entries, head, count);
+        }
+        Ok(())
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Inner::Heap {
+        items,
+        queued_stream_items,
+        ..
+      } => {
+        let Some(front) = items.front_mut() else {
+          return Err(Error::InvalidState("no pending transmit to consume"));
+        };
+        if written > front.remaining() {
+          return Err(Error::InvalidState(
+            "consumed more bytes than offered by poll_transmit",
+          ));
+        }
+        front.locked = true;
+        let finished = front.consume(written);
+        if finished && let Some(popped) = items.pop_front() {
+          if popped.peer_response {
+            self.peer_triggered_pending = self.peer_triggered_pending.saturating_sub(1);
+          }
+          if popped.is_stream_item {
+            *queued_stream_items = queued_stream_items.saturating_sub(1);
+          }
         }
         Ok(())
       }
     }
+  }
+
+  fn push_bytes_entry(&mut self, a: &[u8], b: &[u8], meta: PushMeta) -> Result<(), Error> {
+    let Some(total) = a.len().checked_add(b.len()) else {
+      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
+        usize::MAX,
+        0,
+      )));
+    };
+    if total == 0 {
+      return Ok(());
+    }
+    match &mut self.inner {
+      Inner::Bare {
+        buf,
+        read,
+        write,
+        entries,
+        head,
+        count,
+      } => {
+        skip_suppressed_bare_front(read, write, entries, head, count);
+        if *count >= BARE_RING_CAP {
+          return Err(if meta.is_stream_item {
+            Error::WouldBlock
+          } else {
+            Error::BufferTooSmall(BufferTooSmallDetail::new(total, 0))
+          });
+        }
+        compact_bare(buf, read, write, total);
+        let have = buf.len().saturating_sub(*write);
+        if have < total {
+          return Err(if meta.is_stream_item {
+            Error::WouldBlock
+          } else {
+            Error::BufferTooSmall(BufferTooSmallDetail::new(total, have))
+          });
+        }
+        let Some(rest) = buf.get_mut(*write..) else {
+          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(total, 0)));
+        };
+        let Some((dst_a, rest)) = rest.split_at_mut_checked(a.len()) else {
+          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
+            total, have,
+          )));
+        };
+        let Some((dst_b, _)) = rest.split_at_mut_checked(b.len()) else {
+          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
+            total, have,
+          )));
+        };
+        dst_a.copy_from_slice(a);
+        dst_b.copy_from_slice(b);
+        let tail = ring_index(*head, *count, BARE_RING_CAP);
+        if let Some(slot) = entries.get_mut(tail) {
+          *slot = BareEntry {
+            len: total,
+            stream_id: meta.stream_id,
+            is_data: meta.is_data,
+            payload_len: meta.payload_len,
+            peer_response: meta.peer_response,
+            suppressed: false,
+            locked: false,
+          };
+        }
+        *write = write.saturating_add(total);
+        *count = count.saturating_add(1);
+        Ok(())
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Inner::Heap {
+        items,
+        queued_stream_items,
+        max_stream_items,
+      } => {
+        if meta.is_stream_item && *queued_stream_items >= *max_stream_items {
+          return Err(Error::WouldBlock);
+        }
+        let mut data = std::vec::Vec::new();
+        data
+          .try_reserve_exact(total)
+          .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(total, 0)))?;
+        data.extend_from_slice(a);
+        data.extend_from_slice(b);
+        items.push_back(HeapEntry {
+          kind: HeapItemKind::Bytes { data, pos: 0 },
+          stream_id: meta.stream_id,
+          is_stream_item: meta.is_stream_item,
+          is_data: meta.is_data,
+          payload_len: meta.payload_len,
+          peer_response: meta.peer_response,
+          locked: false,
+        });
+        if meta.is_stream_item {
+          *queued_stream_items = queued_stream_items.saturating_add(1);
+        }
+        Ok(())
+      }
+    }
+  }
+}
+
+#[inline]
+fn compact_bare(buf: &mut [u8], read: &mut usize, write: &mut usize, needed: usize) {
+  if *read == *write {
+    *read = 0;
+    *write = 0;
+    return;
+  }
+  let tail = buf.len().saturating_sub(*write);
+  if tail < needed && *read > 0 {
+    let active = write.saturating_sub(*read);
+    buf.copy_within(*read..*write, 0);
+    *read = 0;
+    *write = active;
+  }
+}
+
+fn skip_suppressed_bare_front(
+  read: &mut usize,
+  write: &mut usize,
+  entries: &mut [BareEntry; BARE_RING_CAP],
+  head: &mut usize,
+  count: &mut usize,
+) {
+  while *count > 0 {
+    let Some(entry) = entries.get_mut(*head) else {
+      break;
+    };
+    if !entry.suppressed {
+      break;
+    }
+    *read = read.saturating_add(entry.len).min(*write);
+    *entry = BareEntry::EMPTY;
+    *head = ring_index(*head, 1, BARE_RING_CAP);
+    *count = count.saturating_sub(1);
+  }
+  if *count == 0 || *read == *write {
+    *read = 0;
+    *write = 0;
   }
 }
 
@@ -733,6 +952,7 @@ fn write_header_block_frames(
   max_frag: usize,
   dst: &mut [u8],
 ) -> Result<usize, Error> {
+  let dst_len = dst.len();
   let max_frag = max_frag.max(1);
   let mut at = 0usize;
   if encoded_block.is_empty() {
@@ -746,10 +966,9 @@ fn write_header_block_frames(
       .get_mut(..FRAME_HEADER_LEN)
       .ok_or(Error::BufferTooSmall(BufferTooSmallDetail::new(
         FRAME_HEADER_LEN,
-        dst.len(),
+        dst_len,
       )))?;
-    let n = encode_header(hdr, hdr_dst).map_err(frame_err_to_conn_err)?;
-    return Ok(n);
+    return encode_header(hdr, hdr_dst).map_err(frame_err_to_conn_err);
   }
 
   let mut offset = 0usize;
@@ -781,16 +1000,14 @@ fn write_header_block_frames(
       dst
         .get_mut(at..hdr_end)
         .ok_or(Error::BufferTooSmall(BufferTooSmallDetail::new(
-          body_end,
-          dst.len(),
+          body_end, dst_len,
         )))?;
     let _ = encode_header(hdr, hdr_dst).map_err(frame_err_to_conn_err)?;
     let body_dst =
       dst
         .get_mut(hdr_end..body_end)
         .ok_or(Error::BufferTooSmall(BufferTooSmallDetail::new(
-          body_end,
-          dst.len(),
+          body_end, dst_len,
         )))?;
     body_dst.copy_from_slice(frag);
     at = body_end;
@@ -808,187 +1025,5 @@ fn frame_err_to_conn_err(err: FrameError) -> Error {
       Some(code) => Error::Protocol(code),
       None => Error::InvalidState("unexpected frame error during transmit"),
     },
-  }
-}
-
-/// Outbound two-lane HTTP/2 transmit scheduler.
-#[derive(Debug)]
-pub(crate) struct TxEngine<'a> {
-  ctrl: CtrlBuf<'a>,
-  stream: StreamQueue<'a>,
-  active: ActiveLane,
-  peer_triggered_ctrl: u32,
-  max_pending_ctrl: u32,
-}
-
-impl<'a> TxEngine<'a> {
-  #[inline]
-  pub(crate) const fn bare(
-    tx_ctrl: &'a mut [u8],
-    tx_stream: &'a mut [u8],
-    max_pending_ctrl: u32,
-  ) -> Self {
-    Self {
-      ctrl: CtrlBuf::bare(tx_ctrl),
-      stream: StreamQueue::bare(tx_stream),
-      active: ActiveLane::None,
-      peer_triggered_ctrl: 0,
-      max_pending_ctrl,
-    }
-  }
-
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  #[inline]
-  pub(crate) fn heap(max_outbound_frames: usize, max_pending_ctrl: u32) -> Self {
-    Self {
-      ctrl: CtrlBuf::heap(),
-      stream: StreamQueue::heap(max_outbound_frames),
-      active: ActiveLane::None,
-      peer_triggered_ctrl: 0,
-      max_pending_ctrl,
-    }
-  }
-
-  #[inline]
-  pub(crate) fn queue_control_local(&mut self, bytes: &[u8]) -> Result<(), Error> {
-    self.ctrl.push_bytes(bytes)
-  }
-
-  #[inline]
-  pub(crate) fn queue_control_local_pair(&mut self, a: &[u8], b: &[u8]) -> Result<(), Error> {
-    self.ctrl.push_pair(a, b)
-  }
-
-  /// Queues a peer-triggered control response (`SETTINGS ACK`, `PING ACK`,
-  /// `RST_STREAM`, etc.), enforcing `max_pending_control_frames` so an unread
-  /// transport cannot accumulate unbounded outbound control responses.
-  #[inline]
-  pub(crate) fn queue_control_peer_response(&mut self, bytes: &[u8]) -> Result<(), Error> {
-    if self.peer_triggered_ctrl >= self.max_pending_ctrl {
-      return Err(Error::Protocol(H2Error::EnhanceYourCalm));
-    }
-    self.ctrl.push_bytes(bytes)?;
-    self.peer_triggered_ctrl = self.peer_triggered_ctrl.saturating_add(1);
-    Ok(())
-  }
-
-  #[inline]
-  pub(crate) fn can_enqueue_stream(&self, max_bytes: usize) -> bool {
-    self.stream.can_enqueue(max_bytes)
-  }
-
-  #[inline]
-  pub(crate) fn queue_header_block(
-    &mut self,
-    stream_id: StreamId,
-    encoded_block: &[u8],
-    end_stream: bool,
-    peer_max_frame_size: u32,
-  ) -> Result<(), Error> {
-    self
-      .stream
-      .push_header_block(stream_id, encoded_block, end_stream, peer_max_frame_size)
-  }
-
-  #[inline]
-  pub(crate) fn queue_data_slice(
-    &mut self,
-    stream_id: StreamId,
-    payload: &[u8],
-    end_stream: bool,
-  ) -> Result<(), Error> {
-    self.stream.push_data_slice(stream_id, payload, end_stream)
-  }
-
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  #[inline]
-  pub(crate) fn queue_data_buf(
-    &mut self,
-    stream_id: StreamId,
-    body: DataBuf,
-    len: usize,
-    end_stream: bool,
-  ) -> Result<(), Error> {
-    self.stream.push_data_buf(stream_id, body, len, end_stream)
-  }
-
-  pub(crate) fn poll_transmit(&self) -> Option<Transmit<'_>> {
-    match self.active {
-      ActiveLane::Ctrl { remaining } => {
-        let slice = self.ctrl.unread().get(..remaining)?;
-        if slice.is_empty() {
-          None
-        } else {
-          Some(Transmit::new(slice))
-        }
-      }
-      ActiveLane::Stream => self.stream.head_transmit(),
-      ActiveLane::None => {
-        if !self.ctrl.is_empty() {
-          Some(Transmit::new(self.ctrl.unread()))
-        } else {
-          self.stream.head_transmit()
-        }
-      }
-    }
-  }
-
-  pub(crate) fn consume_transmit(&mut self, written: usize) -> Result<(), Error> {
-    if written == 0 {
-      return Ok(());
-    }
-    let lane = match self.active {
-      ActiveLane::None => {
-        if !self.ctrl.is_empty() {
-          ActiveLane::Ctrl {
-            remaining: self.ctrl.len(),
-          }
-        } else if !self.stream.is_empty() {
-          ActiveLane::Stream
-        } else {
-          return Err(Error::InvalidState("no pending transmit to consume"));
-        }
-      }
-      active => active,
-    };
-
-    match lane {
-      ActiveLane::Ctrl { remaining } => {
-        if written > remaining {
-          return Err(Error::InvalidState(
-            "consumed more bytes than offered by poll_transmit",
-          ));
-        }
-        self.ctrl.consume(written);
-        let next_rem = remaining.saturating_sub(written);
-        if next_rem == 0 {
-          self.active = ActiveLane::None;
-          if self.ctrl.is_empty() {
-            self.peer_triggered_ctrl = 0;
-          }
-        } else {
-          self.active = ActiveLane::Ctrl {
-            remaining: next_rem,
-          };
-        }
-        Ok(())
-      }
-      ActiveLane::Stream => {
-        let rem = self.stream.head_remaining();
-        if written > rem {
-          return Err(Error::InvalidState(
-            "consumed more bytes than offered by poll_transmit",
-          ));
-        }
-        let finished = self.stream.consume_head(written);
-        self.active = if finished {
-          ActiveLane::None
-        } else {
-          ActiveLane::Stream
-        };
-        Ok(())
-      }
-      ActiveLane::None => Err(Error::InvalidState("no pending transmit to consume")),
-    }
   }
 }
