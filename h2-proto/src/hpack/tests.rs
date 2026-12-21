@@ -1286,6 +1286,25 @@ mod heap_tests {
     bare.set_peer_max_table_size(1024).unwrap();
     assert_eq!(bare.target_table_size(), 64);
 
+    // Verify state-change tracking for encode_block retryability:
+    // static-only prefix without pending updates leaves compression state unchanged.
+    let mut track = Encoder::new(DEFAULT_HEADER_TABLE_SIZE);
+    let mut tmp = Vec::new();
+    let (n, changed) = track
+      .encode_field_vec_tracked(b":method", b"GET", IndexingPolicy::Index, &mut tmp)
+      .unwrap();
+    assert_eq!(n, 1);
+    assert!(!changed);
+    let (_, changed_ins) = track
+      .encode_field_vec_tracked(b"x-new", b"1", IndexingPolicy::Index, &mut tmp)
+      .unwrap();
+    assert!(changed_ins);
+    let mut pending_enc = Encoder::new(256);
+    let (_, changed_upd) = pending_enc
+      .encode_field_vec_tracked(b":method", b"GET", IndexingPolicy::Index, &mut tmp)
+      .unwrap();
+    assert!(changed_upd);
+
     // Once invalidated, every mutating or wire-emitting Encoder method fails with
     // EncoderInvalidated (mapped to INTERNAL_ERROR) rather than emitting desynced state.
     let mut inv = Encoder::new(DEFAULT_HEADER_TABLE_SIZE);

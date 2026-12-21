@@ -50,8 +50,8 @@ pub use stream_id::{MAX_STREAM_ID, StreamId};
 pub mod frame;
 pub use frame::{Flags, FrameHeader, FrameType, RawFrame, Setting, Settings};
 
-/// Complete RFC 7541 HPACK header compression (static table, 4-bit nibble DFA
-/// Huffman codec, FIFO dynamic table, stateful decoder and encoder).
+// Carries its own inner `//!` module doc (with sibling intra-doc links) so
+// rustdoc resolves those links in `hpack`'s own scope across all Rust versions.
 pub mod hpack;
 pub use hpack::{HeaderField, HpackError, HuffmanMode, IndexingPolicy};
 

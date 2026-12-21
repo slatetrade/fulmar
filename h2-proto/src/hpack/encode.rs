@@ -122,10 +122,28 @@ cfg_heap! {
       policy: IndexingPolicy,
       out: &mut std::vec::Vec<u8>,
     ) -> Result<usize, HpackError> {
+      self
+        .encode_field_vec_tracked(name, value, policy, out)
+        .map(|(written, _)| written)
+    }
+
+    /// Internal twin of [`Encoder::encode_field_vec`] that also reports whether
+    /// this field mutated encoder compression state (inserted into the dynamic
+    /// table or consumed pending size updates).
+    #[inline]
+    pub(super) fn encode_field_vec_tracked(
+      &mut self,
+      name: &[u8],
+      value: &[u8],
+      policy: IndexingPolicy,
+      out: &mut std::vec::Vec<u8>,
+    ) -> Result<(usize, bool), HpackError> {
       if self.invalidated {
         return Err(HpackError::EncoderInvalidated);
       }
+      let had_pending = self.pending_min_update.is_some() || self.pending_final_update.is_some();
       let plan = self.plan_field(name, value, policy);
+      let did_insert = matches!(plan, EncodedFieldPlan::Literal { insert: true, .. });
       let needed = self.planned_wire_len(name, value, plan)?;
       let start = out.len();
       let end = start
@@ -143,7 +161,7 @@ cfg_heap! {
       match self.write_planned(name, value, plan, needed, dst) {
         Ok(written) => {
           out.truncate(start.saturating_add(written));
-          Ok(written)
+          Ok((written, did_insert || had_pending))
         }
         Err(err) => {
           out.truncate(start);
@@ -155,11 +173,13 @@ cfg_heap! {
     /// Appends a complete sequence of `(name, value, policy)` fields to `out`,
     /// emitting any pending dynamic table size updates first.
     ///
-    /// On error, rolls `out` back to its initial length. If at least one field
-    /// had already committed dynamic-table or size-update state before the
-    /// failure, marks the encoder invalidated ([`Encoder::is_invalidated`]) so
+    /// On error, rolls `out` back to its initial length. If at least one prior
+    /// field in the block mutated dynamic-table or pending size-update state,
+    /// marks the encoder invalidated ([`Encoder::is_invalidated`]) so
     /// subsequent calls return [`HpackError::EncoderInvalidated`] instead of
-    /// emitting references desynchronized from the peer.
+    /// emitting references desynchronized from the peer; if the rolled-back
+    /// prefix did not change compression state (for example, static-only
+    /// indexed fields with no pending updates), the encoder stays reusable.
     #[inline]
     pub fn encode_block<'b, I>(
       &mut self,
@@ -174,14 +194,16 @@ cfg_heap! {
       }
       let start = out.len();
       let mut total = 0usize;
+      let mut state_changed = false;
       for (name, value, policy) in fields {
-        match self.encode_field_vec(name, value, policy, out) {
-          Ok(written) => {
+        match self.encode_field_vec_tracked(name, value, policy, out) {
+          Ok((written, changed)) => {
             total = total.saturating_add(written);
+            state_changed |= changed;
           }
           Err(err) => {
             out.truncate(start);
-            if total > 0 {
+            if state_changed {
               self.invalidated = true;
             }
             return Err(err);

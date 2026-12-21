@@ -139,6 +139,14 @@ impl<'a> DynamicTable<'a> {
     if bytes.len() < max_usize || meta.len() < max_entries_for_size(max_usize) {
       return Err(HpackError::TableCapacityExceeded);
     }
+    // Cap the borrowed byte arena at `u32::MAX` octets so every arena offset
+    // stays representable in `EntryMeta::name_offset` (`u32`) on 64-bit
+    // targets and compaction triggers before `write_pos` can exceed `u32::MAX`.
+    let max_arena = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+    let capped_len = bytes.len().min(max_arena);
+    let bytes = bytes
+      .get_mut(..capped_len)
+      .ok_or(HpackError::TableCapacityExceeded)?;
     Ok(Self {
       storage: TableStorage::Borrowed { bytes, meta },
       max_size,
@@ -370,6 +378,10 @@ impl<'a> DynamicTable<'a> {
 
     let name_len_u32 = u32::try_from(name.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
     let val_len_u32 = u32::try_from(value.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
+    // `entry_size <= max_usize` was checked above, so `max_usize - entry_size`
+    // is exact and avoids `usize::MAX` saturation on 32-bit targets with
+    // `max_size == u32::MAX`.
+    let target_size = max_usize.saturating_sub(entry_size);
 
     // Simulate post-eviction arena and ring occupancy before mutating `self`
     // so any fallible heap reservation failure leaves live entries untouched.
@@ -381,7 +393,7 @@ impl<'a> DynamicTable<'a> {
     {
       let meta = self.slices().1;
       let cap = meta.len();
-      while sim_size.saturating_add(entry_size) > max_usize && sim_count > 0 {
+      while sim_size > target_size && sim_count > 0 {
         let Some(&oldest) = meta.get(sim_head) else {
           sim_count = 0;
           sim_read_pos = 0;
@@ -470,35 +482,34 @@ impl<'a> DynamicTable<'a> {
       }
     }
 
-    while self.size.saturating_add(entry_size) > max_usize {
+    while self.size > target_size {
       if !self.evict_one() {
         self.clear();
         break;
       }
     }
 
-    let need_write_end = self
-      .write_pos
-      .checked_add(raw_len)
-      .ok_or(HpackError::TableCapacityExceeded)?;
+    let need_write_end = self.write_pos.checked_add(raw_len);
 
     // Ensure byte arena has contiguous space at `self.write_pos..need_write_end`.
     // For heap-backed tables, grow lazily with exact fallible reservation up to
     // `2 * max_size` before compacting so steady-state FIFO replacement
     // amortizes compaction to O(1) per byte without exceeding the capacity cap.
     let bytes_len = self.slices().0.len();
-    if need_write_end > bytes_len {
+    if !need_write_end.is_some_and(|end| end <= bytes_len) {
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      let grew_without_compact = if let TableStorage::Owned { bytes, .. } = &mut self.storage {
+      let grew_without_compact = if let Some(end) = need_write_end
+        && let TableStorage::Owned { bytes, .. } = &mut self.storage
+      {
         let arena_cap = max_usize
           .saturating_mul(2)
           .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
-        if need_write_end <= arena_cap {
+        if end <= arena_cap {
           let next_len = bytes
             .len()
             .max(256)
             .saturating_mul(2)
-            .max(need_write_end)
+            .max(end)
             .min(arena_cap);
           super::try_resize_exact(bytes, next_len, 0)
             .map_err(|_| HpackError::TableCapacityExceeded)?;
