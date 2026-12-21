@@ -2,12 +2,16 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+#[path = "../bench-common/src/build_support.rs"]
+mod build_support;
+
 // Fail compilation if the effective C compiler environment enables `__SSE4_2__`.
 // `picohttpparser-sys 1.0.0` selects its range-table SIMD path via `#ifdef __SSE4_2__`
 // even when its `sse4` Cargo feature is disabled, so inherited `CFLAGS` such as
 // `-march=x86-64-v3` or `-mavx2` would silently reactivate it.
 fn main() {
-  println!("cargo:rerun-if-changed=build.rs");
+  build_support::emit_crate_build_provenance(true);
+
   for var in [
     "CC",
     "CFLAGS",
@@ -18,17 +22,6 @@ fn main() {
     "CFLAGS_x86_64_apple_darwin",
   ] {
     println!("cargo:rerun-if-env-changed={var}");
-  }
-
-  for var in [
-    "CARGO_CFG_HTTPARSE_DISABLE_SIMD",
-    "CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME",
-    "CARGO_CFG_MIRI",
-  ] {
-    println!("cargo:rerun-if-env-changed={var}");
-    if env::var_os(var).is_some() {
-      panic!("bench-h1 requires httparse SIMD enabled; clear `{var}` before building");
-    }
   }
 
   let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR set by Cargo"));

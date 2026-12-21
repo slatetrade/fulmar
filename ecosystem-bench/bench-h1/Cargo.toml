@@ -10,6 +10,7 @@ description = "Isolated HTTP/1.1 ecosystem benchmark harness (h1-proto with mems
 [dependencies]
 bench-common = { path = "../bench-common" }
 h1-proto = { path = "../../h1-proto", default-features = false, features = ["std", "memspan"] }
+memspan = { git = "https://github.com/al8n/memspan", rev = "3d5ccf1ce4539c672f8ba8dc0cf453013083f11d", default-features = false }
 httparse = { version = "1.10.1", features = ["std"] }
 verilith-http = "0.1.0"
 thhp = "0.2.0"

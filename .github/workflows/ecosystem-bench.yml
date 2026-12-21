@@ -73,7 +73,10 @@ jobs:
       - name: Verify all contenders compile, isolate features, and pass correctness checks
         run: |
           set -euo pipefail
-          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
+          for v in $(compgen -v | grep -E '^(CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_RELEASE_|CARGO_CFG_MEMSPAN_)' || true); do
+            unset "$v"
+          done
           if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
             export CFLAGS_x86_64_unknown_linux_gnu="-mno-sse4.2"
           fi
@@ -127,18 +130,30 @@ jobs:
           test -n "$h1_tree"
           assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
 
-          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/debug/build -path '*/httparse-*/output' -print -quit)"
-          test -n "$httparse_h1_out"
-          grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"
-          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/debug/build -path '*/httparse-*/output' -print -quit)"
-          test -n "$httparse_sc_out"
+          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/debug/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
+          if [ -z "$httparse_h1_out" ]; then
+            echo "::error::could not locate httparse build-script output in bench-h1/target/debug/build"
+            exit 1
+          fi
+          if ! grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"; then
+            echo "::error::httparse SIMD cfg missing in bench-h1 (${httparse_h1_out})"
+            exit 1
+          fi
+          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/debug/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
+          if [ -z "$httparse_sc_out" ]; then
+            echo "::error::could not locate httparse build-script output in bench-httparse-scalar/target/debug/build"
+            exit 1
+          fi
           httparse_sc_text="$(cat "$httparse_sc_out")"
           assert_absent '^cargo:rustc-cfg=httparse_simd' "$httparse_sc_text" "httparse SIMD cfg enabled in bench-httparse-scalar (${httparse_sc_out})" "-q"
           echo "httparse build-script SIMD cfg verified (bench-h1 ON, bench-httparse-scalar OFF)"
 
           if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
             pico_lib="$(find ecosystem-bench/bench-h1/target/debug/build -name 'libpicohttpparser.a' -print -quit)"
-            test -n "$pico_lib"
+            if [ -z "$pico_lib" ]; then
+              echo "::error::could not locate libpicohttpparser.a in bench-h1/target/debug/build"
+              exit 1
+            fi
             pico_disasm="$(objdump -d "$pico_lib")"
             test -n "$pico_disasm"
             assert_absent 'pcmpestri' "$pico_disasm" "picohttpparser compiled with SSE4.2 pcmpestri instruction in ${pico_lib}" "-qi"
@@ -171,7 +186,10 @@ jobs:
         run: |
           set -euo pipefail
           case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
-          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
+          for v in $(compgen -v | grep -E '^(CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_RELEASE_|CARGO_CFG_MEMSPAN_)' || true); do
+            unset "$v"
+          done
           export CFLAGS_x86_64_unknown_linux_gnu="-mno-sse4.2"
 
           assert_absent() {
@@ -197,6 +215,7 @@ jobs:
           pkg_count="${#pkgs[@]}"
           lock_files=()
           tree_files=()
+          manifest_files=()
 
           # Phase 1: build every isolated binary before any timing sample is collected.
           for pkg in "${pkgs[@]}"; do
@@ -208,6 +227,7 @@ jobs:
             echo "::endgroup::"
             lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
             tree_files+=("${pkg}=raw-json/${base}_tree.txt")
+            manifest_files+=("${pkg}=${manifest}")
           done
 
           # Verify feature isolation and scalar Pico backend on the exact resolved builds.
@@ -223,16 +243,28 @@ jobs:
           test -n "$h1_tree"
           assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
 
-          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/release/build -path '*/httparse-*/output' -print -quit)"
-          test -n "$httparse_h1_out"
-          grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"
-          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/release/build -path '*/httparse-*/output' -print -quit)"
-          test -n "$httparse_sc_out"
+          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/release/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
+          if [ -z "$httparse_h1_out" ]; then
+            echo "::error::could not locate httparse build-script output in bench-h1/target/release/build"
+            exit 1
+          fi
+          if ! grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"; then
+            echo "::error::httparse SIMD cfg missing in bench-h1 (${httparse_h1_out})"
+            exit 1
+          fi
+          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/release/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
+          if [ -z "$httparse_sc_out" ]; then
+            echo "::error::could not locate httparse build-script output in bench-httparse-scalar/target/release/build"
+            exit 1
+          fi
           httparse_sc_text="$(cat "$httparse_sc_out")"
           assert_absent '^cargo:rustc-cfg=httparse_simd' "$httparse_sc_text" "httparse SIMD cfg enabled in bench-httparse-scalar (${httparse_sc_out})" "-q"
 
           pico_lib="$(find ecosystem-bench/bench-h1/target/release/build -name 'libpicohttpparser.a' -print -quit)"
-          test -n "$pico_lib"
+          if [ -z "$pico_lib" ]; then
+            echo "::error::could not locate libpicohttpparser.a in bench-h1/target/release/build"
+            exit 1
+          fi
           pico_disasm="$(objdump -d "$pico_lib")"
           test -n "$pico_disasm"
           assert_absent 'pcmpestri' "$pico_disasm" "picohttpparser compiled with SSE4.2 pcmpestri instruction in ${pico_lib}" "-qi"
@@ -285,6 +317,7 @@ jobs:
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
             --feature-tree "${tree_files[@]}" \
+            --manifest "${manifest_files[@]}" \
             --out "$slot_json"
           python3 ci/ecosystem_bench.py \
             --expected-rounds "$BENCH_ROUNDS" \
@@ -334,7 +367,10 @@ jobs:
         run: |
           set -euo pipefail
           case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
-          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
+          for v in $(compgen -v | grep -E '^(CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_RELEASE_|CARGO_CFG_MEMSPAN_)' || true); do
+            unset "$v"
+          done
 
           assert_absent() {
             local pattern="$1"
@@ -359,6 +395,7 @@ jobs:
           pkg_count="${#pkgs[@]}"
           lock_files=()
           tree_files=()
+          manifest_files=()
 
           # Phase 1: build every isolated binary before any timing sample is collected.
           for pkg in "${pkgs[@]}"; do
@@ -370,6 +407,7 @@ jobs:
             echo "::endgroup::"
             lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
             tree_files+=("${pkg}=raw-json/${base}_tree.txt")
+            manifest_files+=("${pkg}=${manifest}")
           done
 
           # Verify feature isolation on the exact resolved builds.
@@ -385,11 +423,20 @@ jobs:
           test -n "$h1_tree"
           assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
 
-          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/release/build -path '*/httparse-*/output' -print -quit)"
-          test -n "$httparse_h1_out"
-          grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"
-          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/release/build -path '*/httparse-*/output' -print -quit)"
-          test -n "$httparse_sc_out"
+          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/release/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
+          if [ -z "$httparse_h1_out" ]; then
+            echo "::error::could not locate httparse build-script output in bench-h1/target/release/build"
+            exit 1
+          fi
+          if ! grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"; then
+            echo "::error::httparse SIMD cfg missing in bench-h1 (${httparse_h1_out})"
+            exit 1
+          fi
+          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/release/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
+          if [ -z "$httparse_sc_out" ]; then
+            echo "::error::could not locate httparse build-script output in bench-httparse-scalar/target/release/build"
+            exit 1
+          fi
           httparse_sc_text="$(cat "$httparse_sc_out")"
           assert_absent '^cargo:rustc-cfg=httparse_simd' "$httparse_sc_text" "httparse SIMD cfg enabled in bench-httparse-scalar (${httparse_sc_out})" "-q"
 
@@ -446,6 +493,7 @@ jobs:
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
             --feature-tree "${tree_files[@]}" \
+            --manifest "${manifest_files[@]}" \
             --out "$slot_json"
           python3 ci/ecosystem_bench.py \
             --expected-rounds "$BENCH_ROUNDS" \

@@ -11,8 +11,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// Raw per-binary JSON schema version (v4: mandatory compile-time provenance + exact 34-feature ISA detection).
-const SCHEMA_VERSION: u32 = 4;
+/// Raw per-binary JSON schema version (v5: embedded build profile, lockfile/manifest SHA-256, and effective memspan tier).
+const SCHEMA_VERSION: u32 = 5;
 /// Target wall-clock duration per calibrated timing batch (>= 50 ms).
 const TARGET_BATCH: Duration = Duration::from_millis(55);
 /// Minimum acceptable duration for a calibrated timing round.
@@ -187,6 +187,40 @@ pub struct BenchCase {
   pub run: Box<dyn FnMut() -> u64>,
 }
 
+/// Compile-time build profile, target, manifest/lockfile digest, and runtime
+/// `memspan` tier provenance embedded directly into each benchmark binary.
+#[derive(Clone, Debug)]
+pub struct BuildProvenance {
+  pub profile: &'static str,
+  pub opt_level: &'static str,
+  pub debug_assertions: bool,
+  pub target: &'static str,
+  pub target_features: &'static str,
+  pub lockfile_sha256: &'static str,
+  pub manifest_sha256: &'static str,
+  pub crate_features: &'static str,
+  pub memspan_tier: &'static str,
+}
+
+/// Captures compile-time build provenance from the invoking binary crate's own
+/// `build.rs` environment variables and `cfg!(debug_assertions)`.
+#[macro_export]
+macro_rules! crate_build_provenance {
+  ($memspan_tier:expr) => {
+    $crate::BuildProvenance {
+      profile: env!("BENCH_BUILD_PROFILE"),
+      opt_level: env!("BENCH_BUILD_OPT_LEVEL"),
+      debug_assertions: cfg!(debug_assertions),
+      target: env!("BENCH_BUILD_TARGET"),
+      target_features: env!("BENCH_BUILD_TARGET_FEATURES"),
+      lockfile_sha256: env!("BENCH_BUILD_LOCKFILE_SHA256"),
+      manifest_sha256: env!("BENCH_BUILD_MANIFEST_SHA256"),
+      crate_features: env!("BENCH_BUILD_CRATE_FEATURES"),
+      memspan_tier: $memspan_tier,
+    }
+  };
+}
+
 /// Host platform, CPU model, and runtime ISA capability metadata.
 #[derive(Clone, Debug)]
 pub struct HostInfo {
@@ -296,7 +330,13 @@ fn detect_isa() -> (String, String) {
 
   #[cfg(target_arch = "aarch64")]
   {
-    let mut feats: Vec<&'static str> = vec!["neon"];
+    let mut feats: Vec<&'static str> = Vec::new();
+    let best = if cfg!(all(target_feature = "neon", target_endian = "little")) {
+      feats.push("neon");
+      "neon"
+    } else {
+      "scalar"
+    };
     if std::arch::is_aarch64_feature_detected!("crc") {
       feats.push("crc");
     }
@@ -312,7 +352,7 @@ fn detect_isa() -> (String, String) {
     if std::arch::is_aarch64_feature_detected!("dotprod") {
       feats.push("dotprod");
     }
-    ("neon".to_string(), feats.join(","))
+    (best.to_string(), feats.join(","))
   }
 
   #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -487,11 +527,26 @@ fn json_escape(s: &str) -> String {
   out
 }
 
+fn verify_memspan_tier(
+  binary: &str,
+  host: &HostInfo,
+  build: &BuildProvenance,
+) -> Result<(), String> {
+  if build.memspan_tier != "none" && build.memspan_tier != host.best_isa {
+    return Err(format!(
+      "[{binary}] effective memspan tier `{}` disagrees with detected host ISA `{}` (features: `{}`)",
+      build.memspan_tier, host.best_isa, host.isa_features
+    ));
+  }
+  Ok(())
+}
+
 fn write_host_and_versions(
   out: &mut String,
   binary: &str,
   mode: &str,
   host: &HostInfo,
+  build: &BuildProvenance,
   versions: &BTreeMap<&'static str, &'static str>,
 ) {
   let _ = writeln!(out, "{{");
@@ -533,6 +588,37 @@ fn write_host_and_versions(
     out,
     "    \"runner_slot\": {}",
     json_escape(&host.runner_slot)
+  );
+  let _ = writeln!(out, "  }},");
+  let _ = writeln!(out, "  \"build\": {{");
+  let _ = writeln!(out, "    \"profile\": {},", json_escape(build.profile));
+  let _ = writeln!(out, "    \"opt_level\": {},", json_escape(build.opt_level));
+  let _ = writeln!(out, "    \"debug_assertions\": {},", build.debug_assertions);
+  let _ = writeln!(out, "    \"target\": {},", json_escape(build.target));
+  let _ = writeln!(
+    out,
+    "    \"target_features\": {},",
+    json_escape(build.target_features)
+  );
+  let _ = writeln!(
+    out,
+    "    \"lockfile_sha256\": {},",
+    json_escape(build.lockfile_sha256)
+  );
+  let _ = writeln!(
+    out,
+    "    \"manifest_sha256\": {},",
+    json_escape(build.manifest_sha256)
+  );
+  let _ = writeln!(
+    out,
+    "    \"crate_features\": {},",
+    json_escape(build.crate_features)
+  );
+  let _ = writeln!(
+    out,
+    "    \"memspan_tier\": {}",
+    json_escape(build.memspan_tier)
   );
   let _ = writeln!(out, "  }},");
   let _ = writeln!(out, "  \"crate_versions\": {{");
@@ -827,6 +913,7 @@ fn suite_matches(filter: &Option<Vec<String>>, meta: &CaseMeta) -> bool {
 /// Entry point for wall-clock timing binaries (running on `std::alloc::System`).
 pub fn run_time_cli(
   binary: &str,
+  build: BuildProvenance,
   versions: BTreeMap<&'static str, &'static str>,
   mut cases: Vec<BenchCase>,
 ) {
@@ -863,9 +950,13 @@ pub fn run_time_cli(
       }
     }
     CliMode::Check => {
+      if let Err(err) = verify_memspan_tier(binary, &host, &build) {
+        eprintln!("{err}");
+        std::process::exit(1);
+      }
       println!(
-        "[{binary}] host={} ({}/{} isa={})",
-        host.cpu_model, host.os, host.arch, host.best_isa
+        "[{binary}] host={} ({}/{} isa={} memspan_tier={})",
+        host.cpu_model, host.os, host.arch, host.best_isa, build.memspan_tier
       );
       let mut failed = 0usize;
       for c in &mut cases {
@@ -884,9 +975,13 @@ pub fn run_time_cli(
       println!("[{binary}] checked {} rows ok", cases.len());
     }
     CliMode::Run { json_path } => {
+      if let Err(err) = verify_memspan_tier(binary, &host, &build) {
+        eprintln!("{err}");
+        std::process::exit(1);
+      }
       println!(
-        "[{binary}] host={} ({}/{} isa={} slot={})",
-        host.cpu_model, host.os, host.arch, host.best_isa, host.runner_slot
+        "[{binary}] host={} ({}/{} isa={} memspan_tier={} slot={})",
+        host.cpu_model, host.os, host.arch, host.best_isa, build.memspan_tier, host.runner_slot
       );
       // Always run 100% correctness pre-checks before timing.
       for c in &mut cases {
@@ -911,7 +1006,7 @@ pub fn run_time_cli(
       }
 
       let mut json = String::new();
-      write_host_and_versions(&mut json, binary, "time", &host, &versions);
+      write_host_and_versions(&mut json, binary, "time", &host, &build, &versions);
       let _ = writeln!(
         json,
         "  \"suites_filter\": {},",
@@ -1040,6 +1135,7 @@ pub fn run_time_cli(
 /// Entry point for allocation-counting binaries (with `CountingAlloc` installed).
 pub fn run_alloc_cli(
   binary: &str,
+  build: BuildProvenance,
   versions: BTreeMap<&'static str, &'static str>,
   mut cases: Vec<BenchCase>,
 ) {
@@ -1076,6 +1172,10 @@ pub fn run_alloc_cli(
       }
     }
     CliMode::Check => {
+      if let Err(err) = verify_memspan_tier(binary, &host, &build) {
+        eprintln!("{err}");
+        std::process::exit(1);
+      }
       let mut failed = 0usize;
       for c in &mut cases {
         if let Err(err) = (c.check)() {
@@ -1093,6 +1193,10 @@ pub fn run_alloc_cli(
       println!("[{binary}] checked {} alloc rows ok", cases.len());
     }
     CliMode::Run { json_path } => {
+      if let Err(err) = verify_memspan_tier(binary, &host, &build) {
+        eprintln!("{err}");
+        std::process::exit(1);
+      }
       for c in &mut cases {
         if let Err(err) = (c.check)() {
           eprintln!(
@@ -1104,7 +1208,7 @@ pub fn run_alloc_cli(
       }
 
       let mut json = String::new();
-      write_host_and_versions(&mut json, binary, "alloc", &host, &versions);
+      write_host_and_versions(&mut json, binary, "alloc", &host, &build, &versions);
       let _ = writeln!(
         json,
         "  \"suites_filter\": {},",

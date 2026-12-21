@@ -14,7 +14,7 @@ use bench_common::fixtures::{
   REQUEST_FIELDS_SRC, RESPONSE_SRC, RequestOracle, ResponseOracle, fnv1a_bytes,
   hash_header_ordered, hash_header_pair, normalize_crlf_head,
 };
-use bench_common::{BenchCase, CaseMeta};
+use bench_common::{BenchCase, BuildProvenance, CaseMeta};
 use bytecodec::bytes::RemainingBytesDecoder;
 use bytecodec::{DecodeExt, EncodeExt};
 use bytes::{BufMut, BytesMut};
@@ -26,6 +26,22 @@ use h1_proto::{
   parse_request_head_into, parse_response_head_into,
 };
 use trillium_http::{HttpConfig, HttpContext, parse_head_for_bench};
+
+pub fn effective_memspan_tier() -> &'static str {
+  match memspan::Tier::current().kind() {
+    memspan::TierKind::Avx512 => "avx512",
+    memspan::TierKind::Avx2 => "avx2",
+    memspan::TierKind::Sse2 => "sse2",
+    memspan::TierKind::Neon => "neon",
+    memspan::TierKind::Simd128 => "simd128",
+    memspan::TierKind::Scalar => "scalar",
+    _ => "unknown",
+  }
+}
+
+pub fn build_provenance() -> BuildProvenance {
+  bench_common::crate_build_provenance!(effective_memspan_tier())
+}
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {
   let mut m = BTreeMap::new();
@@ -2158,9 +2174,7 @@ fn chunked_cases(
         let mut dec = chunked_transfer::Decoder::new(black_box(raw_static));
         let mut written = 0usize;
         loop {
-          let n = dec
-            .read(&mut scratch[written..])
-            .expect("chunked_transfer");
+          let n = dec.read(&mut scratch[written..]).expect("chunked_transfer");
           if n == 0 {
             break;
           }

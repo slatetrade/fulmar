@@ -35,8 +35,8 @@ MIN_VALID_ROUND_NS = 20_000_000
 MIN_VALID_ROUND_MS = 20.0
 MIN_ROUND_MS_TOL = 0.002
 
-BINARY_SCHEMA_VERSION = 4
-SLOT_SCHEMA_VERSION = 8
+BINARY_SCHEMA_VERSION = 5
+SLOT_SCHEMA_VERSION = 9
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -457,6 +457,7 @@ CANONICAL_BINARY_PACKAGES: dict[str, dict[str, Any]] = {
             "forbidden_active": frozenset(),
             "required_features": {
                 "h1-proto": frozenset({"std", "memspan"}),
+                "memspan": frozenset({"std"}),
                 "httparse": frozenset({"std"}),
             },
             "forbidden_features": {
@@ -583,6 +584,14 @@ DECLARED_CRATE_TO_LOCK_PKG: dict[str, str] = {
     "h1-proto-swar": "h1-proto",
     "httparse-scalar": "httparse",
 }
+
+EXPECTED_WORKSPACE_REL_PATHS: dict[str, str] = {
+    "h1-proto": "workspace:h1-proto",
+    "http-semantics": "workspace:http-semantics",
+    "h3-proto": "workspace:h3-proto",
+}
+
+VALID_MEMSPAN_TIERS = frozenset({"avx512", "avx2", "sse2", "neon", "simd128", "scalar"})
 
 SEMVER_PREFIX_RE = re.compile(
     r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?(?:\s|\(|$)"
@@ -1392,7 +1401,15 @@ def compute_feature_tree_sha256(active_features: dict[str, dict[str, Any]]) -> s
 
 
 def _validate_feature_source_id(source_id: str, ctx: str) -> None:
-    if source_id in ("workspace", "registry"):
+    if source_id == "registry":
+        return
+    if source_id.startswith("workspace:"):
+        rel = source_id[len("workspace:"):]
+        if not rel or rel.startswith("/") or "\\" in rel:
+            die(f"{ctx}: invalid workspace relative source identity {source_id!r}")
+        parts = rel.split("/")
+        if any(p in ("", ".", "..") for p in parts):
+            die(f"{ctx}: invalid workspace relative source path {source_id!r}")
         return
     if source_id.startswith("registry+"):
         if len(source_id) <= len("registry+"):
@@ -1425,7 +1442,14 @@ def _cross_check_tree_entry_against_lock(
             f"Cargo.lock version `{lock_ver_str}`"
         )
     if lock_src == "workspace":
-        if tree_src != "workspace":
+        exp_ws = EXPECTED_WORKSPACE_REL_PATHS.get(pkg)
+        if exp_ws is not None:
+            if tree_src != exp_ws:
+                die(
+                    f"{ctx}: active feature-tree source `{tree_src}` for workspace package `{pkg}` "
+                    f"disagrees with expected checkout-relative source `{exp_ws}`"
+                )
+        elif not tree_src.startswith("workspace:"):
             die(
                 f"{ctx}: active feature-tree source `{tree_src}` for workspace package `{pkg}` "
                 f"disagrees with Cargo.lock workspace resolution"
@@ -1494,6 +1518,16 @@ def validate_binary_feature_provenance(
             die(
                 f"{ctx}: required package `{req_pkg}` is missing from `{binary}` active feature tree"
             )
+    req_sources = CANONICAL_BINARY_PACKAGES[binary]["resolved_sources"]
+    for pkg, exp_kind in sorted(req_sources.items()):
+        if exp_kind == "workspace" and pkg in active_features:
+            exp_ws = EXPECTED_WORKSPACE_REL_PATHS.get(pkg)
+            got_src = active_features[pkg]["source"]
+            if exp_ws is not None and got_src != exp_ws:
+                die(
+                    f"{ctx}: workspace dependency `{pkg}` in `{binary}` must resolve to "
+                    f"`{exp_ws}`, got `{got_src}`"
+                )
     for pkg, req_feats in sorted(rules["required_features"].items()):
         got = set(active_features.get(pkg, {}).get("features", []))
         missing_f = sorted(req_feats - got)
@@ -1536,10 +1570,271 @@ def parse_feature_tree_spec(spec: str) -> tuple[str, str]:
     return binary, path
 
 
+def parse_manifest_spec(spec: str) -> tuple[str, str]:
+    if "=" not in spec:
+        die(f"--manifest requires `<binary>=<path>`, got `{spec}`")
+    binary, path = spec.split("=", 1)
+    binary = binary.strip()
+    if not binary or not path.strip():
+        die(f"invalid --manifest `{spec}` (expected `<binary>=<path>`)")
+    return binary, path
+
+
+def sha256_file(path: str, ctx: str) -> str:
+    if not os.path.isfile(path):
+        die(f"{ctx} does not exist: `{path}`")
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except OSError as exc:
+        die(f"cannot read {ctx} `{path}`: {exc}")
+
+
+def validate_binary_build(
+    raw: Any,
+    binary: str,
+    host: dict[str, str],
+    ctx: str,
+    *,
+    expect_manifest_verified: bool = False,
+) -> dict[str, Any]:
+    expected_keys = {
+        "profile",
+        "opt_level",
+        "debug_assertions",
+        "target",
+        "target_features",
+        "lockfile_sha256",
+        "manifest_sha256",
+        "crate_features",
+        "memspan_tier",
+    }
+    if expect_manifest_verified:
+        expected_keys.add("manifest_verified")
+    if not isinstance(raw, dict):
+        die(f"{ctx} missing `build` object")
+    if set(raw.keys()) != expected_keys:
+        die(
+            f"{ctx}.build must have exact keys {sorted(expected_keys)}, "
+            f"got {sorted(raw.keys())}"
+        )
+    profile = require_str(raw["profile"], f"{ctx}.build.profile", nonempty=True)
+    opt_level = require_str(raw["opt_level"], f"{ctx}.build.opt_level", nonempty=True)
+    debug_assertions = require_bool(raw["debug_assertions"], f"{ctx}.build.debug_assertions")
+    target = require_str(raw["target"], f"{ctx}.build.target", nonempty=True)
+    target_features = require_str(raw["target_features"], f"{ctx}.build.target_features")
+    lock_sha = require_str(raw["lockfile_sha256"], f"{ctx}.build.lockfile_sha256", nonempty=True)
+    man_sha = require_str(raw["manifest_sha256"], f"{ctx}.build.manifest_sha256", nonempty=True)
+    crate_features = require_str(raw["crate_features"], f"{ctx}.build.crate_features")
+    memspan_tier = require_str(raw["memspan_tier"], f"{ctx}.build.memspan_tier", nonempty=True)
+
+    if profile != "release" or opt_level != "3" or debug_assertions is not False:
+        die(
+            f"{ctx}.build requires release profile with opt_level=3 and debug_assertions=false, "
+            f"got profile={profile!r}, opt_level={opt_level!r}, debug_assertions={debug_assertions!r}"
+        )
+    if not SHA256_HEX_RE.match(lock_sha):
+        die(f"{ctx}.build.lockfile_sha256 must be a 64-char lowercase hex sha256, got {lock_sha!r}")
+    if not SHA256_HEX_RE.match(man_sha):
+        die(f"{ctx}.build.manifest_sha256 must be a 64-char lowercase hex sha256, got {man_sha!r}")
+    if crate_features != "":
+        die(f"{ctx}.build.crate_features must be empty for canonical binary `{binary}`, got {crate_features!r}")
+
+    if target_features:
+        tf_parts = target_features.split(",")
+        if any(not t or t != t.strip().lower() for t in tf_parts) or tf_parts != sorted(set(tf_parts)):
+            die(f"{ctx}.build.target_features must be sorted unique lowercase tokens, got {target_features!r}")
+
+    if not target.startswith(f"{host['arch']}-"):
+        die(f"{ctx}.build.target `{target}` disagrees with host arch `{host['arch']}`")
+    if host["os"] == "linux" and "linux" not in target:
+        die(f"{ctx}.build.target `{target}` disagrees with host os `linux`")
+    if host["os"] == "macos" and "apple-darwin" not in target:
+        die(f"{ctx}.build.target `{target}` disagrees with host os `macos`")
+
+    if binary == "bench-h1":
+        if memspan_tier not in VALID_MEMSPAN_TIERS:
+            die(f"{ctx}.build.memspan_tier `{memspan_tier}` is not a recognized memspan tier")
+        if memspan_tier != host["best_isa"]:
+            die(
+                f"{ctx}.build.memspan_tier `{memspan_tier}` disagrees with detected host ISA "
+                f"`{host['best_isa']}`"
+            )
+    elif memspan_tier != "none":
+        die(
+            f"{ctx}.build.memspan_tier must be `none` for non-memspan binary `{binary}`, "
+            f"got {memspan_tier!r}"
+        )
+
+    out: dict[str, Any] = {
+        "profile": profile,
+        "opt_level": opt_level,
+        "debug_assertions": debug_assertions,
+        "target": target,
+        "target_features": target_features,
+        "lockfile_sha256": lock_sha,
+        "manifest_sha256": man_sha,
+        "crate_features": crate_features,
+        "memspan_tier": memspan_tier,
+    }
+    if expect_manifest_verified:
+        out["manifest_verified"] = require_bool(
+            raw["manifest_verified"], f"{ctx}.build.manifest_verified"
+        )
+    return out
+
+
+def _dep_features_set(dep_entry: Any, ctx: str) -> tuple[bool | None, set[str]]:
+    if isinstance(dep_entry, str):
+        return None, set()
+    if not isinstance(dep_entry, dict):
+        die(f"{ctx}: invalid Cargo dependency entry {dep_entry!r}")
+    df = dep_entry.get("default-features")
+    if df is not None and type(df) is not bool:
+        die(f"{ctx}: `default-features` must be boolean, got {df!r}")
+    raw_f = dep_entry.get("features", [])
+    if not isinstance(raw_f, list) or not all(type(x) is str for x in raw_f):
+        die(f"{ctx}: `features` must be a list of strings, got {raw_f!r}")
+    return df, set(raw_f)
+
+
+def validate_binary_manifest_file(
+    path: str,
+    expected_binary: str,
+    memspan_spec: dict[str, str] | None,
+) -> str:
+    """Validate a benchmark crate Cargo.toml release profile and backend isolation, returning its SHA-256."""
+    if expected_binary not in CANONICAL_BINARY_PACKAGES:
+        die(f"unregistered binary `{expected_binary}` for --manifest `{path}`")
+    if not os.path.isfile(path):
+        die(f"binary manifest does not exist: `{path}`")
+    if tomllib is None:
+        die(f"binary manifest `{path}` verification requires Python 3.11+ with stdlib `tomllib`")
+    try:
+        with open(path, "rb") as handle:
+            raw_bytes = handle.read()
+    except OSError as exc:
+        die(f"cannot read binary manifest `{path}`: {exc}")
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    ctx = f"--manifest `{path}` ({expected_binary})"
+    try:
+        doc = tomllib.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        die(f"invalid TOML in {ctx}: {exc}")
+
+    pkg = doc.get("package", {})
+    if not isinstance(pkg, dict) or pkg.get("name") != expected_binary or pkg.get("version") != "0.0.0":
+        die(f"{ctx}: [package] must declare name={expected_binary!r}, version='0.0.0'")
+    feats = doc.get("features", {})
+    if feats:
+        die(f"{ctx}: canonical benchmark crate must not declare [features], got {feats!r}")
+
+    rel = doc.get("profile", {}).get("release", {})
+    if not isinstance(rel, dict):
+        die(f"{ctx}: missing [profile.release] table")
+    if rel.get("opt-level") != 3 or rel.get("lto") != "fat" or rel.get("codegen-units") != 1:
+        die(
+            f"{ctx}: [profile.release] must set opt-level=3, lto='fat', codegen-units=1; "
+            f"got {rel!r}"
+        )
+    if rel.get("debug-assertions") is True:
+        die(f"{ctx}: [profile.release] must not enable debug-assertions")
+
+    deps = doc.get("dependencies", {})
+    if not isinstance(deps, dict):
+        die(f"{ctx}: missing [dependencies] table")
+
+    if expected_binary == "bench-h1":
+        h1 = deps.get("h1-proto")
+        if not isinstance(h1, dict) or h1.get("path") != "../../h1-proto":
+            die(f"{ctx}: `h1-proto` must reference path `../../h1-proto`")
+        df, fs = _dep_features_set(h1, f"{ctx} h1-proto")
+        if df is not False or fs != {"std", "memspan"}:
+            die(f"{ctx}: `h1-proto` must set default-features=false, features=['std','memspan']")
+        ms = deps.get("memspan")
+        if not isinstance(ms, dict):
+            die(f"{ctx}: `bench-h1` must declare direct `memspan` dependency with default-features=false")
+        ms_df, ms_fs = _dep_features_set(ms, f"{ctx} memspan")
+        if ms_df is not False or ms_fs:
+            die(f"{ctx}: `bench-h1` direct `memspan` dependency must keep default-features=false and no features")
+        ms_spec_vals = {
+            k: require_str(ms[k], f"{ctx} memspan.{k}", nonempty=True)
+            for k in ("git", "rev", "version")
+            if k in ms
+        }
+        ms_norm = _validate_memspan_spec_dict(set(ms.keys()), ms_spec_vals, f"{ctx} memspan")
+        if memspan_spec is not None and ms_norm != memspan_spec:
+            die(
+                f"{ctx}: `bench-h1` memspan spec {ms_norm} disagrees with workspace manifest "
+                f"{memspan_spec}"
+            )
+        pico = deps.get("picohttpparser-sys")
+        pico_df, pico_fs = _dep_features_set(pico, f"{ctx} picohttpparser-sys")
+        if pico_df is not False or pico_fs:
+            die(f"{ctx}: `picohttpparser-sys` must disable default-features and enable no features")
+        hp = deps.get("httparse")
+        hp_df, hp_fs = _dep_features_set(hp, f"{ctx} httparse")
+        if hp_df is False and "std" not in hp_fs:
+            die(f"{ctx}: `httparse` in bench-h1 must enable `std`")
+    elif expected_binary == "bench-h1-swar":
+        if "memspan" in deps:
+            die(f"{ctx}: `bench-h1-swar` must not depend on `memspan`")
+        h1 = deps.get("h1-proto")
+        if not isinstance(h1, dict) or h1.get("path") != "../../h1-proto":
+            die(f"{ctx}: `h1-proto` must reference path `../../h1-proto`")
+        df, fs = _dep_features_set(h1, f"{ctx} h1-proto")
+        if df is not False or fs != {"std"}:
+            die(f"{ctx}: `h1-proto` in bench-h1-swar must set default-features=false, features=['std']")
+    elif expected_binary == "bench-httparse-scalar":
+        hp = deps.get("httparse")
+        hp_df, hp_fs = _dep_features_set(hp, f"{ctx} httparse")
+        if hp_df is not False or hp_fs:
+            die(f"{ctx}: `httparse` in bench-httparse-scalar must set default-features=false with no features")
+    elif expected_binary == "bench-semantics":
+        hs = deps.get("http-semantics")
+        if not isinstance(hs, dict) or hs.get("path") != "../../http-semantics":
+            die(f"{ctx}: `http-semantics` must reference path `../../http-semantics`")
+        df, fs = _dep_features_set(hs, f"{ctx} http-semantics")
+        if df is not False or fs != {"std"}:
+            die(f"{ctx}: `http-semantics` must set default-features=false, features=['std']")
+    elif expected_binary == "bench-qpack":
+        h3p = deps.get("h3-proto")
+        if not isinstance(h3p, dict) or h3p.get("path") != "../../h3-proto":
+            die(f"{ctx}: `h3-proto` must reference path `../../h3-proto`")
+        df, fs = _dep_features_set(h3p, f"{ctx} h3-proto")
+        if df is not False or fs != {"std"}:
+            die(f"{ctx}: `h3-proto` must set default-features=false, features=['std']")
+
+    return digest
+
+
 TREE_PKG_HEADER_RE = re.compile(r"^([^\s]+)\s+v([^\s(]+)(?:\s+\((.+)\))?$")
 
 
-def _parse_tree_source_id(loc: str | None, ctx: str) -> str:
+def _normalize_abs_fs_path(raw_path: str, ctx: str) -> tuple[str, tuple[str, ...]]:
+    s = raw_path.strip()
+    if s.startswith("/"):
+        if "\\" in s:
+            die(f"{ctx}: unexpected backslash in POSIX path `{s}`")
+        raw_parts = [p for p in s.split("/") if p != ""]
+        if any(p in (".", "..") for p in raw_parts) or not raw_parts:
+            die(f"{ctx}: non-canonical local path `{s}`")
+        return "/", tuple(raw_parts)
+    if len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in ("/", "\\"):
+        prefix = f"{s[0].lower()}:"
+        rest = s[3:].replace("\\", "/")
+        raw_parts = [p for p in rest.split("/") if p != ""]
+        if any(p in (".", "..") for p in raw_parts) or not raw_parts:
+            die(f"{ctx}: non-canonical Windows local path `{s}`")
+        return prefix, tuple(raw_parts)
+    die(f"{ctx}: expected absolute local filesystem path, got `{s}`")
+
+
+def _parse_tree_source_id(
+    loc: str | None,
+    ctx: str,
+    checkout_root: tuple[str, tuple[str, ...]],
+) -> str:
     if loc is None:
         return "registry"
     s = loc.strip()
@@ -1553,8 +1848,20 @@ def _parse_tree_source_id(loc: str | None, ctx: str) -> str:
             die(f"{ctx}: git package source `{s}` lacks valid commit hash fragment `#<rev>`")
         scheme, netloc, path = _canonical_git_repo_identity(s)
         return f"git:{scheme}://{netloc}{path}#{frag}"
-    if s.startswith("/") or s.startswith("\\") or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\")):
-        return "workspace"
+    if s.startswith("/") or (len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in ("/", "\\")):
+        dep_prefix, dep_parts = _normalize_abs_fs_path(s, ctx)
+        root_prefix, root_parts = checkout_root
+        if (
+            dep_prefix != root_prefix
+            or len(dep_parts) <= len(root_parts)
+            or dep_parts[: len(root_parts)] != root_parts
+        ):
+            die(
+                f"{ctx}: local dependency path `{s}` lies outside checkout root "
+                f"`{root_prefix}{'/'.join(root_parts)}`"
+            )
+        rel = "/".join(dep_parts[len(root_parts) :])
+        return f"workspace:{rel}"
     die(f"{ctx}: unrecognized package source `{s}` in cargo tree output")
 
 
@@ -1562,7 +1869,7 @@ def parse_feature_tree(
     path: str,
     expected_root_pkg: str,
     resolved: dict[str, str],
-) -> tuple[dict[str, dict[str, Any]], str]:
+) -> tuple[dict[str, dict[str, Any]], str, tuple[str, tuple[str, ...]]]:
     """Parse `cargo tree --locked --color never -e normal --prefix none --format '{p} | {f}'`."""
     if not os.path.isfile(path):
         die(f"feature tree file does not exist: `{path}`")
@@ -1578,7 +1885,7 @@ def parse_feature_tree(
     forbidden_active = rules["forbidden_active"]
 
     active_features: dict[str, dict[str, Any]] = {}
-    saw_root = False
+    checkout_root: tuple[str, tuple[str, ...]] | None = None
     for lineno, raw in enumerate(raw_lines, 1):
         if "\x1b" in raw:
             die(
@@ -1605,16 +1912,22 @@ def parse_feature_tree(
         pkg_name, pkg_ver, loc = hm.group(1), hm.group(2), hm.group(3)
         if not FULL_SEMVER_RE.match(pkg_ver):
             die(f"invalid package version `{pkg_ver}` at `{path}`:{lineno}")
-        source_id = _parse_tree_source_id(loc, f"`{path}`:{lineno}")
         feats = sorted({tok.strip() for tok in right.split(",") if tok.strip()})
-        if not saw_root:
-            if pkg_name != expected_root_pkg or pkg_ver != "0.0.0" or source_id != "workspace":
+        if checkout_root is None:
+            if pkg_name != expected_root_pkg or pkg_ver != "0.0.0" or loc is None:
                 die(
-                    f"feature tree `{path}` root must be local `{expected_root_pkg} v0.0.0`, "
-                    f"got `{pkg_name} v{pkg_ver}` ({source_id})"
+                    f"feature tree `{path}` root must be local `{expected_root_pkg} v0.0.0 (<path>)`, "
+                    f"got `{pkg_name} v{pkg_ver}` ({loc!r})"
                 )
-            saw_root = True
+            r_prefix, r_parts = _normalize_abs_fs_path(loc, f"`{path}`:{lineno}")
+            if len(r_parts) < 3 or r_parts[-2:] != ("ecosystem-bench", expected_root_pkg):
+                die(
+                    f"feature tree `{path}` root path `{loc}` must match "
+                    f"`<checkout>/ecosystem-bench/{expected_root_pkg}`"
+                )
+            checkout_root = (r_prefix, r_parts[:-2])
             continue
+        source_id = _parse_tree_source_id(loc, f"`{path}`:{lineno}", checkout_root)
         if pkg_name in forbidden_active:
             die(
                 f"feature tree `{path}` for `{expected_root_pkg}` activates forbidden "
@@ -1631,14 +1944,14 @@ def parse_feature_tree(
             else:
                 active_features[pkg_name] = entry
 
-    if not saw_root:
+    if checkout_root is None:
         die(f"feature tree `{path}` is empty")
     ordered_features = dict(sorted(active_features.items()))
     fsha = compute_feature_tree_sha256(ordered_features)
     validate_binary_feature_provenance(
         expected_root_pkg, ordered_features, fsha, resolved, f"--feature-tree `{path}`"
     )
-    return ordered_features, fsha
+    return ordered_features, fsha, checkout_root
 
 
 def validate_binary_lock_provenance(
@@ -2050,6 +2363,7 @@ def combine_slot(
     expected_binaries: list[str] | None = None,
     workspace_manifest: str | None = None,
     feature_tree_specs: list[str] | None = None,
+    manifest_specs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Merge per-binary time (including multi-round files) and alloc JSONs for one slot."""
     if not time_paths:
@@ -2061,6 +2375,8 @@ def combine_slot(
 
     host_ref: dict[str, str] | None = None
     suites_filter_ref: str | None = None
+    slot_target_ref: tuple[str, str] | None = None
+    binary_build_info: dict[str, dict[str, Any]] = {}
     binary_declared_versions: dict[str, dict[str, str]] = {}
     binary_declared_intervals: dict[str, list[tuple[int, int]]] = defaultdict(list)
     time_binaries_keys: dict[str, list[set[tuple[str, str, str, str, str]]]] = defaultdict(list)
@@ -2083,6 +2399,24 @@ def combine_slot(
             host_ref = host
         elif host != host_ref:
             die(f"host/build identity mismatch in time file `{tp}`: {host} != {host_ref}")
+
+        build = validate_binary_build(doc.get("build"), binary, host, f"`{tp}`")
+        t_pair = (build["target"], build["target_features"])
+        if slot_target_ref is None:
+            slot_target_ref = t_pair
+        elif t_pair != slot_target_ref:
+            die(
+                f"compile target/features mismatch across binaries in slot (`{tp}` binary `{binary}`): "
+                f"{t_pair} != {slot_target_ref}"
+            )
+        if binary in binary_build_info:
+            if binary_build_info[binary] != build:
+                die(
+                    f"build provenance mismatch across round files for binary `{binary}` "
+                    f"(`{tp}`): {build} != {binary_build_info[binary]}"
+                )
+        else:
+            binary_build_info[binary] = build
 
         sf = normalize_suites_filter(doc.get("suites_filter"), f"`{tp}`.suites_filter")
         if suites_filter_ref is None:
@@ -2259,6 +2593,12 @@ def combine_slot(
                 f"crate_versions mismatch between time and alloc for binary `{binary}` "
                 f"(`{ap}`): {alloc_cv} != {binary_declared_versions[binary]}"
             )
+        alloc_build = validate_binary_build(doc.get("build"), binary, host, f"`{ap}`")
+        if alloc_build != binary_build_info[binary]:
+            die(
+                f"build provenance mismatch between time and alloc for binary `{binary}` "
+                f"(`{ap}`): {alloc_build} != {binary_build_info[binary]}"
+            )
 
         raw_rows = doc.get("rows")
         if not isinstance(raw_rows, list):
@@ -2308,12 +2648,14 @@ def combine_slot(
         "combine_slot",
     )
 
-    # Resolve per-binary lockfile versions and active feature trees while preserving provenance.
+    # Resolve per-binary lockfile versions, manifests, and active feature trees while preserving provenance.
     memspan_spec = parse_workspace_memspan_spec(workspace_manifest)
     if memspan_spec is not None and not lock_specs:
         die("--workspace-manifest requires --lockfile for every participating binary")
     if memspan_spec is not None and not feature_tree_specs:
         die("--workspace-manifest requires --feature-tree for every participating binary")
+    if memspan_spec is not None and not manifest_specs:
+        die("--workspace-manifest requires --manifest for every participating binary")
     resolved_by_binary: dict[str, dict[str, str]] = {}
     graph_digest_by_binary: dict[str, str] = {}
     if lock_specs:
@@ -2326,6 +2668,14 @@ def combine_slot(
                 )
             if lock_bin in resolved_by_binary:
                 die(f"duplicate --lockfile for binary `{lock_bin}`")
+            actual_lock_sha = sha256_file(lock_path, f"--lockfile for `{lock_bin}`")
+            embedded_lock_sha = binary_build_info[lock_bin]["lockfile_sha256"]
+            if actual_lock_sha != embedded_lock_sha:
+                die(
+                    f"stale or mismatched binary `{lock_bin}`: embedded build.lockfile_sha256 "
+                    f"`{embedded_lock_sha}` disagrees with --lockfile `{lock_path}` SHA-256 "
+                    f"`{actual_lock_sha}`"
+                )
             resolved_map, graph_sha = parse_single_lockfile(lock_path, expected_root_pkg=lock_bin)
             validate_binary_lock_provenance(
                 lock_bin,
@@ -2340,8 +2690,33 @@ def combine_slot(
         if missing_locks:
             die(f"missing --lockfile for participating binary(ies): {missing_locks}")
 
-    features_by_binary: dict[str, dict[str, list[str]]] = {}
+    verified_manifests: set[str] = set()
+    if manifest_specs:
+        for spec in manifest_specs:
+            man_bin, man_path = parse_manifest_spec(spec)
+            if man_bin not in all_binaries:
+                die(
+                    f"--manifest specifies unknown binary `{man_bin}` "
+                    f"(participating binaries: {sorted(all_binaries)})"
+                )
+            if man_bin in verified_manifests:
+                die(f"duplicate --manifest for binary `{man_bin}`")
+            actual_man_sha = validate_binary_manifest_file(man_path, man_bin, memspan_spec)
+            embedded_man_sha = binary_build_info[man_bin]["manifest_sha256"]
+            if actual_man_sha != embedded_man_sha:
+                die(
+                    f"stale or mismatched binary `{man_bin}`: embedded build.manifest_sha256 "
+                    f"`{embedded_man_sha}` disagrees with --manifest `{man_path}` SHA-256 "
+                    f"`{actual_man_sha}`"
+                )
+            verified_manifests.add(man_bin)
+        missing_mans = sorted(all_binaries - verified_manifests)
+        if missing_mans:
+            die(f"missing --manifest for participating binary(ies): {missing_mans}")
+
+    features_by_binary: dict[str, dict[str, dict[str, Any]]] = {}
     feature_digest_by_binary: dict[str, str] = {}
+    slot_checkout_root: tuple[str, tuple[str, ...]] | None = None
     if feature_tree_specs:
         for spec in feature_tree_specs:
             tree_bin, tree_path = parse_feature_tree_spec(spec)
@@ -2352,11 +2727,19 @@ def combine_slot(
                 )
             if tree_bin in features_by_binary:
                 die(f"duplicate --feature-tree for binary `{tree_bin}`")
-            active_feats, fsha = parse_feature_tree(
+            active_feats, fsha, croot = parse_feature_tree(
                 tree_path,
                 expected_root_pkg=tree_bin,
                 resolved=resolved_by_binary.get(tree_bin, {}),
             )
+            if slot_checkout_root is None:
+                slot_checkout_root = croot
+            elif croot != slot_checkout_root:
+                die(
+                    f"feature tree `{tree_path}` for `{tree_bin}` comes from checkout root "
+                    f"`{croot[0]}{'/'.join(croot[1])}`, disagreeing with slot checkout root "
+                    f"`{slot_checkout_root[0]}{'/'.join(slot_checkout_root[1])}`"
+                )
             features_by_binary[tree_bin] = active_feats
             feature_digest_by_binary[tree_bin] = fsha
         missing_trees = sorted(all_binaries - set(features_by_binary.keys()))
@@ -2386,22 +2769,28 @@ def combine_slot(
 
     binary_versions: dict[str, dict[str, Any]] = {}
     for b in sorted(active_binaries):
+        b_build = dict(binary_build_info[b])
+        b_build["manifest_verified"] = b in verified_manifests
         binary_versions[b] = {
             "declared": dict(sorted(binary_declared_versions[b].items())),
             "resolved": dict(sorted(resolved_by_binary.get(b, {}).items())),
             "lock_graph_sha256": graph_digest_by_binary.get(b, ""),
             "active_features": dict(sorted(features_by_binary.get(b, {}).items())),
             "feature_tree_sha256": feature_digest_by_binary.get(b, ""),
+            "build": b_build,
         }
 
     filtered_out_versions: dict[str, dict[str, Any]] = {}
     for b in filtered_out_binaries:
+        b_build = dict(binary_build_info[b])
+        b_build["manifest_verified"] = b in verified_manifests
         filtered_out_versions[b] = {
             "declared": dict(sorted(binary_declared_versions[b].items())),
             "resolved": dict(sorted(resolved_by_binary.get(b, {}).items())),
             "lock_graph_sha256": graph_digest_by_binary.get(b, ""),
             "active_features": dict(sorted(features_by_binary.get(b, {}).items())),
             "feature_tree_sha256": feature_digest_by_binary.get(b, ""),
+            "build": b_build,
         }
 
     # Preserve both declared and resolved versions without overwriting declared annotations.
@@ -2490,13 +2879,19 @@ def combine_slot(
     return combined
 
 
-def validate_binary_version_record(raw: Any, ctx: str) -> dict[str, Any]:
+def validate_binary_version_record(
+    raw: Any,
+    binary: str,
+    host: dict[str, str],
+    ctx: str,
+) -> dict[str, Any]:
     expected_keys = {
         "declared",
         "resolved",
         "lock_graph_sha256",
         "active_features",
         "feature_tree_sha256",
+        "build",
     }
     if not isinstance(raw, dict):
         die(f"{ctx} must be an object with keys {sorted(expected_keys)}")
@@ -2557,13 +2952,46 @@ def validate_binary_version_record(raw: Any, ctx: str) -> dict[str, Any]:
     elif fsha != "":
         die(f"{ctx}.feature_tree_sha256 must be empty when active_features is empty, got {fsha!r}")
 
+    build = validate_binary_build(
+        raw["build"],
+        binary,
+        host,
+        ctx,
+        expect_manifest_verified=True,
+    )
+
     return {
         "declared": declared,
         "resolved": resolved,
         "lock_graph_sha256": digest,
         "active_features": dict(sorted(active_features.items())),
         "feature_tree_sha256": fsha,
+        "build": build,
     }
+
+
+def portable_binary_versions(bv: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Extract cross-architecture portable provenance for cross-slot equality checks."""
+    out: dict[str, dict[str, Any]] = {}
+    for b in sorted(bv.keys()):
+        rec = bv[b]
+        binfo = rec["build"]
+        out[b] = {
+            "declared": rec["declared"],
+            "resolved": rec["resolved"],
+            "lock_graph_sha256": rec["lock_graph_sha256"],
+            "active_features": rec["active_features"],
+            "feature_tree_sha256": rec["feature_tree_sha256"],
+            "build_portable": {
+                "profile": binfo["profile"],
+                "opt_level": binfo["opt_level"],
+                "debug_assertions": binfo["debug_assertions"],
+                "manifest_sha256": binfo["manifest_sha256"],
+                "crate_features": binfo["crate_features"],
+                "manifest_verified": binfo["manifest_verified"],
+            },
+        }
+    return out
 
 
 def load_slot(
@@ -2602,11 +3030,11 @@ def load_slot(
     raw_bv = doc.get("binary_versions")
     if not isinstance(raw_bv, dict) or not raw_bv:
         die(f"`{path}` missing non-empty `binary_versions` object")
-    binary_versions: dict[str, dict[str, dict[str, str]]] = {}
+    binary_versions: dict[str, dict[str, Any]] = {}
     for bk, bv in raw_bv.items():
         bname = require_str(bk, f"`{path}`.binary_versions key", nonempty=True)
         binary_versions[bname] = validate_binary_version_record(
-            bv, f"`{path}`.binary_versions[{bname}]"
+            bv, bname, host, f"`{path}`.binary_versions[{bname}]"
         )
 
     raw_filtered = doc.get("filtered_out_binaries", [])
@@ -2631,7 +3059,7 @@ def load_slot(
             f"!= filtered_out_binaries {sorted(filtered_out)}"
         )
     filtered_out_versions = {
-        b: validate_binary_version_record(raw_fv[b], f"`{path}`.filtered_out_versions[{b}]")
+        b: validate_binary_version_record(raw_fv[b], b, host, f"`{path}`.filtered_out_versions[{b}]")
         for b in sorted(filtered_out)
     }
 
@@ -2688,6 +3116,15 @@ def load_slot(
 
     all_bin_versions = dict(binary_versions)
     all_bin_versions.update(filtered_out_versions)
+    slot_target_pairs = {
+        (v["build"]["target"], v["build"]["target_features"])
+        for v in all_bin_versions.values()
+    }
+    if len(slot_target_pairs) > 1:
+        die(
+            f"`{path}` inconsistent compile target/features across binaries in slot: "
+            f"{sorted(slot_target_pairs)}"
+        )
     has_resolved_flags = {bool(v["resolved"]) for v in all_bin_versions.values()}
     if len(has_resolved_flags) > 1:
         die(
@@ -2700,6 +3137,12 @@ def load_slot(
             f"`{path}` inconsistent feature-tree provenance across binaries: "
             f"some binaries have active_features while others are empty"
         )
+    has_manifest_flags = {bool(v["build"]["manifest_verified"]) for v in all_bin_versions.values()}
+    if len(has_manifest_flags) > 1:
+        die(
+            f"`{path}` inconsistent manifest verification across binaries: "
+            f"some binaries are manifest-verified while others are not"
+        )
     memspan_spec = parse_workspace_memspan_spec(workspace_manifest)
     if memspan_spec is not None and not all(bool(v["resolved"]) for v in all_bin_versions.values()):
         die(
@@ -2711,6 +3154,13 @@ def load_slot(
     ):
         die(
             f"`{path}`: --workspace-manifest requires non-empty active feature-tree provenance "
+            f"for every binary"
+        )
+    if memspan_spec is not None and not all(
+        bool(v["build"]["manifest_verified"]) for v in all_bin_versions.values()
+    ):
+        die(
+            f"`{path}`: --workspace-manifest requires verified Cargo.toml manifest provenance "
             f"for every binary"
         )
     expected_declared: dict[str, str] = {}
@@ -2777,6 +3227,7 @@ def load_slot(
             and bool(v["lock_graph_sha256"])
             and bool(v["active_features"])
             and bool(v["feature_tree_sha256"])
+            and bool(v["build"]["manifest_verified"])
             for v in all_bin_versions.values()
         )
     )
@@ -2988,9 +3439,9 @@ def merge_slots(
     ref_crate_versions = slots[0]["crate_versions"]
     ref_declared_cv = slots[0]["declared_crate_versions"]
     ref_resolved_cv = slots[0]["resolved_crate_versions"]
-    ref_binary_versions = slots[0]["binary_versions"]
+    ref_binary_versions = portable_binary_versions(slots[0]["binary_versions"])
     ref_filtered_out = slots[0]["filtered_out_binaries"]
-    ref_filtered_ver = slots[0]["filtered_out_versions"]
+    ref_filtered_ver = portable_binary_versions(slots[0]["filtered_out_versions"])
     ref_row_meta: dict[tuple[str, str, str, str, str], tuple[Any, ...]] | None = None
 
     fulmar_obs_count = 0
@@ -3038,20 +3489,22 @@ def merge_slots(
                 f"resolved_crate_versions mismatch in slot `{slot_id}`: "
                 f"{s['resolved_crate_versions']} != {ref_resolved_cv}"
             )
-        if s["binary_versions"] != ref_binary_versions:
+        cur_portable_bv = portable_binary_versions(s["binary_versions"])
+        if cur_portable_bv != ref_binary_versions:
             die(
                 f"binary_versions mismatch in slot `{slot_id}`: "
-                f"{s['binary_versions']} != {ref_binary_versions}"
+                f"{cur_portable_bv} != {ref_binary_versions}"
             )
         if s["filtered_out_binaries"] != ref_filtered_out:
             die(
                 f"filtered_out_binaries mismatch in slot `{slot_id}`: "
                 f"{s['filtered_out_binaries']} != {ref_filtered_out}"
             )
-        if s["filtered_out_versions"] != ref_filtered_ver:
+        cur_portable_fv = portable_binary_versions(s["filtered_out_versions"])
+        if cur_portable_fv != ref_filtered_ver:
             die(
                 f"filtered_out_versions mismatch in slot `{slot_id}`: "
-                f"{s['filtered_out_versions']} != {ref_filtered_ver}"
+                f"{cur_portable_fv} != {ref_filtered_ver}"
             )
 
         cur_meta: dict[tuple[str, str, str, str, str], tuple[Any, ...]] = {}
@@ -3185,6 +3638,31 @@ def merge_slots(
         host0 = entries[0]["host"]
         slot_names = [e["host"]["runner_slot"] for e in entries]
 
+        # Every slot pooled into the same CPU group must share identical per-binary target,
+        # compile-time target features, and effective memspan dispatch tier.
+        def _host_build_sig(slot_doc: dict[str, Any]) -> dict[str, tuple[str, str, str]]:
+            sig: dict[str, tuple[str, str, str]] = {}
+            for bmap in (slot_doc["binary_versions"], slot_doc["filtered_out_versions"]):
+                for bk, brec in bmap.items():
+                    bi = brec["build"]
+                    sig[bk] = (bi["target"], bi["target_features"], bi["memspan_tier"])
+            return sig
+
+        ref_host_sig = _host_build_sig(entries[0])
+        for e in entries[1:]:
+            esig = _host_build_sig(e)
+            if esig != ref_host_sig:
+                die(
+                    f"build target/features/memspan_tier mismatch within CPU group `{cpu_model}` "
+                    f"({e['host']['runner_slot']}): {esig} != {ref_host_sig}"
+                )
+        any_bi = next(iter(entries[0]["binary_versions"].values()))["build"]
+        group_memspan_tier = (
+            entries[0]["binary_versions"]["bench-h1"]["build"]["memspan_tier"]
+            if "bench-h1" in entries[0]["binary_versions"]
+            else "none"
+        )
+
         by_key: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
         for e in entries:
             for r in e["rows"]:
@@ -3260,6 +3738,9 @@ def merge_slots(
                 "hypervisor": hypervisor,
                 "best_isa": best_isa,
                 "isa_features": norm_isa,
+                "build_target": any_bi["target"],
+                "build_target_features": any_bi["target_features"],
+                "memspan_tier": group_memspan_tier,
                 "rustc_version": host0["rustc_version"],
                 "git_sha": host0["git_sha"],
                 "runs": len(entries),
@@ -3999,20 +4480,112 @@ def _selftest() -> int:
             fh.write("".join(lines))
         return out_path
 
+    def write_canonical_manifest(
+        out_path: str,
+        binary: str,
+        *,
+        lto: str = "fat",
+        memspan_rev: str = valid_memspan_rev,
+    ) -> str:
+        lines = [
+            "[workspace]\n\n",
+            "[package]\n",
+            f'name = "{binary}"\n',
+            'version = "0.0.0"\n',
+            'edition = "2024"\n',
+            "publish = false\n\n",
+            "[dependencies]\n",
+            'bench-common = { path = "../bench-common" }\n',
+        ]
+        if binary == "bench-h1":
+            lines.extend([
+                'h1-proto = { path = "../../h1-proto", default-features = false, features = ["std", "memspan"] }\n',
+                f'memspan = {{ git = "https://github.com/al8n/memspan", rev = "{memspan_rev}", default-features = false }}\n',
+                'httparse = { version = "1.10.1", features = ["std"] }\n',
+                'picohttpparser-sys = { version = "1.0.0", default-features = false }\n',
+            ])
+        elif binary == "bench-h1-swar":
+            lines.append(
+                'h1-proto = { path = "../../h1-proto", default-features = false, features = ["std"] }\n'
+            )
+        elif binary == "bench-httparse-scalar":
+            lines.append('httparse = { version = "1.10.1", default-features = false }\n')
+        elif binary == "bench-semantics":
+            lines.append(
+                'http-semantics = { path = "../../http-semantics", default-features = false, features = ["std"] }\n'
+            )
+        elif binary == "bench-qpack":
+            lines.append(
+                'h3-proto = { path = "../../h3-proto", default-features = false, features = ["std"] }\n'
+            )
+        else:
+            raise AssertionError(f"unknown binary {binary}")
+        lines.extend([
+            "\n[profile.release]\n",
+            "opt-level = 3\n",
+            f'lto = "{lto}"\n',
+            "codegen-units = 1\n",
+        ])
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write("".join(lines))
+        return out_path
+
+    def make_build(
+        binary: str,
+        host: dict[str, str],
+        lock_path: str,
+        manifest_path: str,
+        *,
+        profile: str = "release",
+        opt_level: str = "3",
+        debug_assertions: bool = False,
+        target_features: str | None = None,
+        memspan_tier: str | None = None,
+    ) -> dict[str, Any]:
+        if host["os"] == "macos":
+            target = f"{host['arch']}-apple-darwin"
+            tf = "aes,crc,neon" if target_features is None else target_features
+        elif host["arch"] == "aarch64":
+            target = "aarch64-unknown-linux-gnu"
+            tf = "neon" if target_features is None else target_features
+        else:
+            target = "x86_64-unknown-linux-gnu"
+            tf = "fxsr,sse,sse2" if target_features is None else target_features
+        ms_tier = (
+            (host["best_isa"] if binary == "bench-h1" else "none")
+            if memspan_tier is None
+            else memspan_tier
+        )
+        return {
+            "profile": profile,
+            "opt_level": opt_level,
+            "debug_assertions": debug_assertions,
+            "target": target,
+            "target_features": tf,
+            "lockfile_sha256": sha256_file(lock_path, "selftest lock"),
+            "manifest_sha256": sha256_file(manifest_path, "selftest manifest"),
+            "crate_features": "",
+            "memspan_tier": ms_tier,
+        }
+
     def write_canonical_tree(
         out_path: str,
         binary: str,
         *,
+        checkout_root: str = "/repo",
         swar_leak_memspan: bool = False,
         scalar_leak_std: bool = False,
         pico_leak_sse4: bool = False,
+        memspan_feats: str = "std",
+        h1_proto_path_override: str | None = None,
     ) -> str:
-        lines = [f"{binary} v0.0.0 (/repo/ecosystem-bench/{binary}) | "]
+        h1_path = h1_proto_path_override or f"{checkout_root}/h1-proto"
+        lines = [f"{binary} v0.0.0 ({checkout_root}/ecosystem-bench/{binary}) | "]
         if binary == "bench-h1":
             pico_f = "default,sse4" if pico_leak_sse4 else ""
             lines.extend([
-                "h1-proto v0.0.1 (/repo/h1-proto) | memspan,std",
-                "memspan v0.1.3 (https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c67) | default,std",
+                f"h1-proto v0.0.1 ({h1_path}) | memspan,std",
+                f"memspan v0.1.3 (https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c67) | {memspan_feats}",
                 "verilith-http v0.1.0 | default,std",
                 "thhp v0.2.0 | default,std",
                 "httparse v1.10.1 | default,std",
@@ -4027,15 +4600,15 @@ def _selftest() -> int:
             ])
         elif binary == "bench-h1-swar":
             if swar_leak_memspan:
-                lines.append("h1-proto v0.0.1 (/repo/h1-proto) | memspan,std")
+                lines.append(f"h1-proto v0.0.1 ({h1_path}) | memspan,std")
                 lines.append("memspan v0.1.3 (https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c67) | std")
             else:
-                lines.append("h1-proto v0.0.1 (/repo/h1-proto) | std")
+                lines.append(f"h1-proto v0.0.1 ({h1_path}) | std")
         elif binary == "bench-httparse-scalar":
             lines.append(f"httparse v1.10.1 | {'std' if scalar_leak_std else ''}")
         elif binary == "bench-semantics":
             lines.extend([
-                "http-semantics v0.0.1 (/repo/http-semantics) | std",
+                f"http-semantics v0.0.1 ({checkout_root}/http-semantics) | std",
                 "mime v0.3.18 | ",
                 "mediatype v0.23.0 | std",
                 "httpdate v1.0.4 | ",
@@ -4044,7 +4617,7 @@ def _selftest() -> int:
             ])
         elif binary == "bench-qpack":
             lines.extend([
-                "h3-proto v0.0.1 (/repo/h3-proto) | std",
+                f"h3-proto v0.0.1 ({checkout_root}/h3-proto) | std",
                 "h3 v0.0.9 | ",
                 "qpack v0.1.0 | ",
                 "bytes v1.12.2 | default,std",
@@ -4173,6 +4746,11 @@ def _selftest() -> int:
         lock_scalar = write_canonical_lock(os.path.join(tmp, "scalar.lock"), "bench-httparse-scalar")
         lock_sem = write_canonical_lock(os.path.join(tmp, "sem.lock"), "bench-semantics")
 
+        man_h1 = write_canonical_manifest(os.path.join(tmp, "h1.toml"), "bench-h1")
+        man_swar = write_canonical_manifest(os.path.join(tmp, "swar.toml"), "bench-h1-swar")
+        man_scalar = write_canonical_manifest(os.path.join(tmp, "scalar.toml"), "bench-httparse-scalar")
+        man_sem = write_canonical_manifest(os.path.join(tmp, "sem.toml"), "bench-semantics")
+
         tree_h1 = write_canonical_tree(os.path.join(tmp, "h1.tree"), "bench-h1")
         tree_swar = write_canonical_tree(os.path.join(tmp, "swar.tree"), "bench-h1-swar")
         tree_scalar = write_canonical_tree(os.path.join(tmp, "scalar.tree"), "bench-httparse-scalar")
@@ -4276,12 +4854,18 @@ def _selftest() -> int:
             split_rounds: bool = False,
             with_locks: bool = True,
             with_trees: bool = True,
+            with_manifests: bool = True,
             manifest: str | None = good_manifest,
             h1_lock: str = lock_h1,
+            h1_embedded_lock: str | None = None,
+            h1_man: str = man_h1,
             swar_tree: str = tree_swar,
             h1_tree: str = tree_h1,
             scalar_tree: str = tree_scalar,
+            sem_tree: str = tree_sem,
             h1_decl_override: dict[str, str] | None = None,
+            h1_build_override: dict[str, Any] | None = None,
+            h1_alloc_build_override: dict[str, Any] | None = None,
             fulmar_chunk_ns: float = 110.0,
             simoom_ns: float = 140.0,
             fulmar_iters: int = 500_000,
@@ -4299,18 +4883,32 @@ def _selftest() -> int:
                 "bench-httparse-scalar": lock_scalar,
                 "bench-semantics": lock_sem,
             }
+            man_map = {
+                "bench-h1": h1_man,
+                "bench-h1-swar": man_swar,
+                "bench-httparse-scalar": man_scalar,
+                "bench-semantics": man_sem,
+            }
             tree_map = {
                 "bench-h1": h1_tree,
                 "bench-h1-swar": swar_tree,
                 "bench-httparse-scalar": scalar_tree,
-                "bench-semantics": tree_sem,
+                "bench-semantics": sem_tree,
             }
             tfs: list[str] = []
             afs: list[str] = []
             locks: list[str] = []
             trees: list[str] = []
+            mans: list[str] = []
             for b in bins:
                 cv = h1_decl_override if (b == "bench-h1" and h1_decl_override is not None) else canonical_declared(b)
+                emb_lock = h1_embedded_lock if (b == "bench-h1" and h1_embedded_lock is not None) else lock_map[b]
+                binfo = make_build(b, host, emb_lock, man_map[b])
+                if b == "bench-h1" and h1_build_override is not None:
+                    binfo.update(h1_build_override)
+                alloc_binfo = dict(binfo)
+                if b == "bench-h1" and h1_alloc_build_override is not None:
+                    alloc_binfo.update(h1_alloc_build_override)
                 if split_rounds:
                     for ri in range(3):
                         tf = os.path.join(tmp, f"{name}_{b}_t_{ri}.json")
@@ -4323,7 +4921,7 @@ def _selftest() -> int:
                             json.dump(
                                 {
                                     "schema_version": BINARY_SCHEMA_VERSION, "binary": b, "mode": "time",
-                                    "host": host, "crate_versions": cv, "suites_filter": "2a",
+                                    "host": host, "build": binfo, "crate_versions": cv, "suites_filter": "2a",
                                     "round_seed": ri, "requested_rounds": 1, "rows": rows,
                                 },
                                 fh, allow_nan=False,
@@ -4340,7 +4938,7 @@ def _selftest() -> int:
                         json.dump(
                             {
                                 "schema_version": BINARY_SCHEMA_VERSION, "binary": b, "mode": "time",
-                                "host": host, "crate_versions": cv, "suites_filter": "2a",
+                                "host": host, "build": binfo, "crate_versions": cv, "suites_filter": "2a",
                                 "round_seed": 0, "requested_rounds": 3, "rows": rows,
                             },
                             fh, allow_nan=False,
@@ -4361,7 +4959,7 @@ def _selftest() -> int:
                     json.dump(
                         {
                             "schema_version": BINARY_SCHEMA_VERSION, "binary": b, "mode": "alloc",
-                            "host": host, "crate_versions": cv, "suites_filter": "2a", "rows": arows,
+                            "host": host, "build": alloc_binfo, "crate_versions": cv, "suites_filter": "2a", "rows": arows,
                         },
                         fh, allow_nan=False,
                     )
@@ -4370,12 +4968,15 @@ def _selftest() -> int:
                     locks.append(f"{b}={lock_map[b]}")
                 if with_trees:
                     trees.append(f"{b}={tree_map[b]}")
+                if with_manifests:
+                    mans.append(f"{b}={man_map[b]}")
             out_s = os.path.join(tmp, f"slot_{name}.json")
             combine_slot(
                 tfs, afs, locks, out_s,
                 expected_rounds=3,
-                workspace_manifest=manifest if (with_locks and with_trees) else None,
+                workspace_manifest=manifest if (with_locks and with_trees and with_manifests) else None,
                 feature_tree_specs=trees,
+                manifest_specs=mans,
             )
             return out_s, tfs, afs, locks, trees
 
@@ -4694,6 +5295,159 @@ def _selftest() -> int:
         assert ("bench-semantics", "httpdate (parse_http_date + fmt_http_date)") not in CANONICAL_GROUP_PARTICIPANTS[("suite4", "4c_http_date", "http_date")]
         print("  ok: all allocating/owned decoders cleanly separated from zero-alloc headline groups")
 
+        # 12. R14 #1: Bind binaries to exact Cargo.lock, Cargo.toml, and release profile!
+        lock_h1_old_hp = write_canonical_lock(
+            os.path.join(tmp, "h1_hp100.lock"), "bench-h1", httparse_ver="1.10.0", httparse_chk=chk("9")
+        )
+        expect_fail(
+            "stale bench-h1 binary built against httparse 1.10.1 rejected with 1.10.0 Cargo.lock",
+            lambda: write_2a_slot(
+                "stale_lock",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-sl"),
+                h1_lock=lock_h1_old_hp,
+                h1_embedded_lock=lock_h1,
+            ),
+        )
+        expect_fail(
+            "debug profile binary rejected in combine_slot",
+            lambda: write_2a_slot(
+                "dbg_prof",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-dp"),
+                h1_build_override={"profile": "debug", "opt_level": "0", "debug_assertions": True},
+            ),
+        )
+        expect_fail(
+            "mismatched build provenance between time and alloc rejected",
+            lambda: write_2a_slot(
+                "ta_build_diff",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-tb"),
+                h1_alloc_build_override={"lockfile_sha256": chk("f")},
+            ),
+        )
+        expect_fail(
+            "mismatched compile target_features across binaries in slot rejected",
+            lambda: write_2a_slot(
+                "tf_diff",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-tf"),
+                h1_build_override={"target_features": "avx2,fxsr,sse,sse2"},
+            ),
+        )
+        man_h1_thin = write_canonical_manifest(os.path.join(tmp, "h1_thin.toml"), "bench-h1", lto="thin")
+        expect_fail(
+            "non-fat LTO manifest rejected in combine_slot",
+            lambda: write_2a_slot(
+                "thin_lto",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-tl"),
+                h1_man=man_h1_thin,
+            ),
+        )
+        s_noman, _, _, _, _ = write_2a_slot(
+            "noman",
+            make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-nm"),
+            with_manifests=False,
+            manifest=None,
+        )
+        assert load_slot(s_noman, expected_rounds=3)["provenance_verified"] is False
+        expect_fail(
+            "slot without verified manifests rejected under --workspace-manifest",
+            lambda: load_slot(s_noman, expected_rounds=3, workspace_manifest=good_manifest),
+        )
+
+        # 13. R14 #2: Effective memspan/std feature and runtime tier enforcement!
+        tree_h1_no_ms_std = write_canonical_tree(
+            os.path.join(tmp, "h1_no_ms_std.tree"), "bench-h1", memspan_feats=""
+        )
+        expect_fail(
+            "bench-h1 with empty memspan features rejected on AVX-512 slot",
+            lambda: write_2a_slot(
+                "no_ms_std",
+                make_host("linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx512", "x86_64-ms"),
+                h1_tree=tree_h1_no_ms_std,
+            ),
+        )
+        expect_fail(
+            "lowered memspan_tier=sse2 on AVX-512 host rejected",
+            lambda: write_2a_slot(
+                "low_ms_tier",
+                make_host("linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx512", "x86_64-mt"),
+                h1_build_override={"memspan_tier": "sse2"},
+            ),
+        )
+
+        # 14. R14 #3: Checkout-relative local dependency path validation + cross-runner portability!
+        tree_swar_outside = write_canonical_tree(
+            os.path.join(tmp, "swar_outside.tree"),
+            "bench-h1-swar",
+            h1_proto_path_override="/another/h1-proto",
+        )
+        expect_fail(
+            "out-of-checkout /another/h1-proto rejected in feature tree",
+            lambda: write_2a_slot(
+                "swar_out",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-so"),
+                swar_tree=tree_swar_outside,
+            ),
+        )
+        tree_swar_reloc = write_canonical_tree(
+            os.path.join(tmp, "swar_reloc.tree"),
+            "bench-h1-swar",
+            h1_proto_path_override="/repo/evil-copy/h1-proto",
+        )
+        expect_fail(
+            "relocated /repo/evil-copy/h1-proto rejected against workspace:h1-proto",
+            lambda: write_2a_slot(
+                "swar_reloc",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-sr"),
+                swar_tree=tree_swar_reloc,
+            ),
+        )
+        tree_swar_other_co = write_canonical_tree(
+            os.path.join(tmp, "swar_other_co.tree"),
+            "bench-h1-swar",
+            checkout_root="/other-checkout",
+        )
+        expect_fail(
+            "mixed checkout roots across binaries in same slot rejected",
+            lambda: write_2a_slot(
+                "mixed_co",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-mc"),
+                swar_tree=tree_swar_other_co,
+            ),
+        )
+        # Cross-runner merge across Linux x86_64 AVX-512 (/home/runner/work/fulmar/fulmar)
+        # and macOS aarch64 NEON (/Users/runner/work/fulmar/fulmar) succeeds!
+        lin_root = "/home/runner/work/fulmar/fulmar"
+        mac_root = "/Users/runner/work/fulmar/fulmar"
+        s_lin, _, _, _, _ = write_2a_slot(
+            "xrun_lin",
+            make_host("linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx512", "x86_64-1"),
+            h1_tree=write_canonical_tree(os.path.join(tmp, "lin_h1.tree"), "bench-h1", checkout_root=lin_root),
+            swar_tree=write_canonical_tree(os.path.join(tmp, "lin_sw.tree"), "bench-h1-swar", checkout_root=lin_root),
+            scalar_tree=write_canonical_tree(os.path.join(tmp, "lin_sc.tree"), "bench-httparse-scalar", checkout_root=lin_root),
+        )
+        s_mac, _, _, _, _ = write_2a_slot(
+            "xrun_mac",
+            make_host("macos", "aarch64", "Apple M2 (Virtual)", "neon", "aarch64-macos-aarch64"),
+            h1_tree=write_canonical_tree(os.path.join(tmp, "mac_h1.tree"), "bench-h1", checkout_root=mac_root),
+            swar_tree=write_canonical_tree(os.path.join(tmp, "mac_sw.tree"), "bench-h1-swar", checkout_root=mac_root),
+            scalar_tree=write_canonical_tree(os.path.join(tmp, "mac_sc.tree"), "bench-httparse-scalar", checkout_root=mac_root),
+        )
+        m_xrun = merge_slots(
+            [
+                load_slot(s_lin, expected_rounds=3, workspace_manifest=good_manifest),
+                load_slot(s_mac, expected_rounds=3, workspace_manifest=good_manifest),
+            ],
+            expected_slots={
+                "x86_64-1": ("linux", "x86_64"),
+                "aarch64-macos-aarch64": ("macos", "aarch64"),
+            },
+        )
+        assert m_xrun["provenance_verified"] is True and m_xrun["distinct_cpu_models"] == 2
+        assert m_xrun["groups"][0]["memspan_tier"] == "avx512"
+        assert m_xrun["groups"][1]["memspan_tier"] == "neon"
+        assert m_xrun["binary_versions"]["bench-h1"]["active_features"]["h1-proto"]["source"] == "workspace:h1-proto"
+        print("  ok: cross-runner Linux AVX-512 + macOS NEON verified merge succeeds with checkout-relative sources")
+
     print("selftest: ok")
     return 0
 
@@ -4720,6 +5474,12 @@ def main(argv: list[str] | None = None) -> int:
         nargs="*",
         default=None,
         help="Active `cargo tree` feature dump(s) as `<binary>=<path>` for --combine-slot",
+    )
+    parser.add_argument(
+        "--manifest",
+        nargs="*",
+        default=None,
+        help="Per-binary Cargo.toml manifest(s) as `<binary>=<path>` for --combine-slot",
     )
     parser.add_argument(
         "--expected-rounds",
@@ -4760,6 +5520,8 @@ def main(argv: list[str] | None = None) -> int:
             die("--lockfile requires at least one `<binary>=<path>` entry when specified")
         if args.feature_tree is not None and len(args.feature_tree) == 0:
             die("--feature-tree requires at least one `<binary>=<path>` entry when specified")
+        if args.manifest is not None and len(args.manifest) == 0:
+            die("--manifest requires at least one `<binary>=<path>` entry when specified")
         combine_slot(
             args.time,
             args.alloc,
@@ -4769,6 +5531,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_binaries=args.expected_binaries,
             workspace_manifest=args.workspace_manifest,
             feature_tree_specs=args.feature_tree or [],
+            manifest_specs=args.manifest or [],
         )
         return 0
 

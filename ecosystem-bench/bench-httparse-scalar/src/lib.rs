@@ -9,7 +9,11 @@ use bench_common::fixtures::{
   REQUEST_FIELDS_SRC, RESPONSE_SRC, RequestOracle, ResponseOracle, fnv1a_bytes,
   hash_header_ordered, normalize_crlf_head,
 };
-use bench_common::{BenchCase, CaseMeta};
+use bench_common::{BenchCase, BuildProvenance, CaseMeta};
+
+pub fn build_provenance() -> BuildProvenance {
+  bench_common::crate_build_provenance!("none")
+}
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {
   let mut m = BTreeMap::new();
