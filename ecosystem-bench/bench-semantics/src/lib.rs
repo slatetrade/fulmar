@@ -56,7 +56,11 @@ fn hash_media_type(
     h = fnv1a_byte(h, b';');
     h = fnv1a_ascii_lower(h, k.as_bytes());
     h = fnv1a_byte(h, b'=');
-    h = fnv1a_bytes(h, v.as_bytes());
+    if k.eq_ignore_ascii_case("charset") {
+      h = fnv1a_ascii_lower(h, v.as_bytes());
+    } else {
+      h = fnv1a_bytes(h, v.as_bytes());
+    }
   }
   fnv1a_byte(h, b'\n')
 }

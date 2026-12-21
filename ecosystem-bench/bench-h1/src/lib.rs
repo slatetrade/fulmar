@@ -1722,6 +1722,7 @@ fn chunked_cases(
         let mut bufsz: libc::size_t = buf.len();
         // SAFETY: `phr_chunked_decoder` is a C POD struct documented to be zero-initialized.
         let mut dec: picohttpparser_sys::phr_chunked_decoder = unsafe { std::mem::zeroed() };
+        dec.consume_trailer = 1;
         // SAFETY: `dec` and `buf` are valid mutable buffers of length `bufsz`.
         let rc = unsafe {
           picohttpparser_sys::phr_decode_chunked(
@@ -1745,6 +1746,7 @@ fn chunked_cases(
         let mut bufsz: libc::size_t = scratch.len();
         // SAFETY: Zero-initialized POD struct per picohttpparser C contract.
         let mut dec: picohttpparser_sys::phr_chunked_decoder = unsafe { std::mem::zeroed() };
+        dec.consume_trailer = 1;
         // SAFETY: Valid mutable buffer `scratch` with exact length `bufsz`.
         let rc = unsafe {
           picohttpparser_sys::phr_decode_chunked(
