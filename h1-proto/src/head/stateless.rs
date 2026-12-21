@@ -29,8 +29,8 @@ use super::{
   swar::{self, Scan, WithScan},
   unchecked::{
     self, BoundSpans, BoundSpansIter, EmptyLineOutcome, FinishedHead, HeadSpanWriter,
-    MAX_SLOT_HEAD_BYTES, RELAXED_SHORT_LINE_CAP, RelaxedOriginH11, RelaxedSpanWriter, RelaxedStep,
-    SpanStorage, StrictStopKind,
+    MAX_SLOT_HEAD_BYTES, RelaxedOriginH11, RelaxedSpanWriter, RelaxedStep, SpanStorage,
+    StrictStopKind,
   },
   version::{Version, parse_version},
 };
@@ -1378,6 +1378,13 @@ fn finish_invalid_relaxed_obs_fold<T>(
   }
 }
 
+/// Maximum prefix length checked by the relaxed short-line fast path before
+/// exiting into [`finish_long_head_relaxed`] (2 KiB, covering real-world
+/// `Authorization` and `Cookie` headers on the depth-1 SIMD loop while capping
+/// worst-case duplicate work on field names and OWS trimming at a fixed O(1)
+/// constant regardless of `max_head_bytes`).
+const RELAXED_SHORT_LINE_CAP: usize = 2048;
+
 /// Window size for continuation scans after [`RELAXED_SHORT_LINE_CAP`].
 const RELAXED_LONG_WINDOW: usize = 256;
 
@@ -1533,8 +1540,8 @@ fn scan_relaxed_long_line_in_region<S: Scan>(scan: S, rest: &[u8]) -> Option<Lon
   None
 }
 
-/// Outlined handler for deferred relaxed field-line errors so the hot relaxed
-/// loop only branches on `Ok` / `Partial` / `LongLine` / `Bare` inline.
+/// Outlined handler for deferred relaxed field-line errors used inside
+/// [`finish_long_head_relaxed`].
 #[cold]
 #[inline(never)]
 fn finish_relaxed_step_error<T>(
@@ -1549,7 +1556,7 @@ fn finish_relaxed_step_error<T>(
       bounded,
       region_len,
       max_head_bytes,
-      usize::from(next_pos),
+      next_pos,
       H1Error::TooManyHeaders(max_headers),
     ),
     RelaxedStep::NoColon {
@@ -1559,8 +1566,8 @@ fn finish_relaxed_step_error<T>(
       bounded,
       region_len,
       max_head_bytes,
-      usize::from(next_pos),
-      malformed(usize::from(line_end_at), "field line has no colon"),
+      next_pos,
+      malformed(line_end_at, "field line has no colon"),
     ),
     RelaxedStep::EmptyName {
       line_start,
@@ -1569,21 +1576,18 @@ fn finish_relaxed_step_error<T>(
       bounded,
       region_len,
       max_head_bytes,
-      usize::from(next_pos),
-      malformed(usize::from(line_start), "empty field name"),
+      next_pos,
+      malformed(line_start, "empty field name"),
     ),
     RelaxedStep::WhitespaceBeforeColon { ws_at, next_pos } => defer_head_error(
       bounded,
       region_len,
       max_head_bytes,
-      usize::from(next_pos),
-      malformed(
-        usize::from(ws_at),
-        "whitespace between the field name and colon",
-      ),
+      next_pos,
+      malformed(ws_at, "whitespace between the field name and colon"),
     ),
-    RelaxedStep::Bare(offset) => Err(malformed(usize::from(offset), BARE_CR_OR_LF)),
-    RelaxedStep::Ok | RelaxedStep::Partial | RelaxedStep::LongLine => {
+    RelaxedStep::Bare(offset) => Err(malformed(offset, BARE_CR_OR_LF)),
+    RelaxedStep::Ok | RelaxedStep::Partial => {
       if region_len >= max_head_bytes {
         Err(H1Error::HeadTooLarge(max_head_bytes))
       } else {
@@ -1649,7 +1653,7 @@ fn finish_long_head_relaxed<'a, 's, const N: usize>(
             Ok(None)
           };
         }
-        RelaxedStep::Bare(offset) => return Err(malformed(usize::from(offset), BARE_CR_OR_LF)),
+        RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
         other => {
           return finish_relaxed_step_error(
             writer.bounded(),
@@ -1692,31 +1696,34 @@ fn finish_long_head_relaxed<'a, 's, const N: usize>(
           }
         }
 
-        match writer.step_relaxed_short_line(scan) {
-          RelaxedStep::Ok => continue,
-          RelaxedStep::Partial => break,
-          RelaxedStep::Bare(offset) => return Err(malformed(usize::from(offset), BARE_CR_OR_LF)),
-          RelaxedStep::LongLine => {
-            let Some(long) = scan_relaxed_long_line_in_region(scan, writer.remaining()) else {
-              break;
-            };
-            match writer.step_relaxed_resolved(long.cr, long.colon, long.val_start, long.val_len) {
-              RelaxedStep::Ok => {}
-              RelaxedStep::Partial => break,
-              RelaxedStep::Bare(offset) => {
-                return Err(malformed(usize::from(offset), BARE_CR_OR_LF));
-              }
-              other => {
-                return finish_relaxed_step_error(
-                  writer.bounded(),
-                  region_len,
-                  max_head_bytes,
-                  max_headers,
-                  other,
-                );
-              }
+        let probe = writer.remaining_capped(RELAXED_SHORT_LINE_CAP);
+        if let Some(cr) = scan.find_cr_or_lf(probe) {
+          match writer.step_relaxed_short_line(cr, |body| scan.find_byte(body, b':')) {
+            RelaxedStep::Ok => continue,
+            RelaxedStep::Partial => break,
+            RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
+            other => {
+              return finish_relaxed_step_error(
+                writer.bounded(),
+                region_len,
+                max_head_bytes,
+                max_headers,
+                other,
+              );
             }
           }
+        }
+        let rem = writer.remaining();
+        if probe.len() == rem.len() {
+          break;
+        }
+        let Some(long) = scan_relaxed_long_line_in_region(scan, rem) else {
+          break;
+        };
+        match writer.step_relaxed_resolved(long.cr, long.colon, long.val_start, long.val_len) {
+          RelaxedStep::Ok => {}
+          RelaxedStep::Partial => break,
+          RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
           other => {
             return finish_relaxed_step_error(
               writer.bounded(),
@@ -1836,27 +1843,64 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
           }
         }
 
-        match writer.step_relaxed_short_line(scan) {
+        let probe = writer.remaining_capped(RELAXED_SHORT_LINE_CAP);
+        let Some(cr) = scan.find_cr_or_lf(probe) else {
+          if probe.len() == writer.remaining().len() {
+            break;
+          }
+          return finish_long_head_relaxed(
+            writer,
+            region.len(),
+            max_head_bytes,
+            max_headers,
+            start_line_end,
+            fast_start_line,
+          );
+        };
+        match writer.step_relaxed_short_line(cr, |body| scan.find_byte(body, b':')) {
           RelaxedStep::Ok => {}
           RelaxedStep::Partial => break,
-          RelaxedStep::LongLine => {
-            return finish_long_head_relaxed(
-              writer,
-              region.len(),
-              max_head_bytes,
-              max_headers,
-              start_line_end,
-              fast_start_line,
-            );
-          }
-          RelaxedStep::Bare(offset) => return Err(malformed(usize::from(offset), BARE_CR_OR_LF)),
-          other => {
-            return finish_relaxed_step_error(
+          RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
+          RelaxedStep::Overflow { next_pos } => {
+            return defer_head_error(
               writer.bounded(),
               region.len(),
               max_head_bytes,
-              max_headers,
-              other,
+              next_pos,
+              H1Error::TooManyHeaders(max_headers),
+            );
+          }
+          RelaxedStep::NoColon {
+            line_end_at,
+            next_pos,
+          } => {
+            return defer_head_error(
+              writer.bounded(),
+              region.len(),
+              max_head_bytes,
+              next_pos,
+              malformed(line_end_at, "field line has no colon"),
+            );
+          }
+          RelaxedStep::EmptyName {
+            line_start,
+            next_pos,
+          } => {
+            return defer_head_error(
+              writer.bounded(),
+              region.len(),
+              max_head_bytes,
+              next_pos,
+              malformed(line_start, "empty field name"),
+            );
+          }
+          RelaxedStep::WhitespaceBeforeColon { ws_at, next_pos } => {
+            return defer_head_error(
+              writer.bounded(),
+              region.len(),
+              max_head_bytes,
+              next_pos,
+              malformed(ws_at, "whitespace between the field name and colon"),
             );
           }
         }
