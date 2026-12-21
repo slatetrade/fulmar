@@ -721,6 +721,8 @@ def validate_suites_participation(
 ) -> None:
     all_bins = set(active_specs_by_bin.keys()) | set(filtered_out_binaries)
     if expected_binaries is not None:
+        if not expected_binaries or any(not b.strip() for b in expected_binaries):
+            die(f"{ctx}: --expected-binaries must contain at least one non-empty binary name")
         exp_set = set(expected_binaries)
         if all_bins != exp_set:
             die(
@@ -826,8 +828,10 @@ def semver_caret_compatible(
 
 
 def parse_workspace_memspan_spec(manifest_path: str | None) -> dict[str, str] | None:
-    if not manifest_path:
+    if manifest_path is None:
         return None
+    if not manifest_path.strip():
+        die("--workspace-manifest must not be empty")
     if not os.path.isfile(manifest_path):
         die(f"workspace manifest does not exist: `{manifest_path}`")
     try:
@@ -2073,8 +2077,10 @@ def immutable_row_meta(r: dict[str, Any]) -> tuple[Any, ...]:
 
 
 def parse_expected_slots(specs: list[str] | None) -> dict[str, tuple[str, str]] | None:
-    if not specs:
+    if specs is None:
         return None
+    if not specs:
+        die("--expected-slots must not be empty")
     out: dict[str, tuple[str, str]] = {}
     for spec in specs:
         if "=" not in spec:
@@ -3902,6 +3908,37 @@ def _selftest() -> int:
             ),
         )
 
+        # Explicitly empty --workspace-manifest "" MUST fail rather than silently disabling checks!
+        expect_fail(
+            "explicitly empty --workspace-manifest '' rejected in combine_slot",
+            lambda: combine_slot(
+                [os.path.join(tmp, "feat_a_h1_time_0.json")],
+                [os.path.join(tmp, "feat_a_h1_alloc.json")],
+                [],
+                os.path.join(tmp, "fail_empty_manifest.json"),
+                expected_rounds=3,
+                workspace_manifest="",
+            ),
+        )
+        expect_fail(
+            "explicitly empty --workspace-manifest '' rejected in load_slot",
+            lambda: load_slot(no_res_slot, workspace_manifest=""),
+        )
+        # Runners differing only in VAES availability MUST NOT be pooled!
+        h_vaes_yes = make_host("linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx512", "x86_64-v1")
+        h_vaes_yes["cpu_family"] = "6"
+        h_vaes_yes["cpu_model_id"] = "207"
+        h_vaes_yes["isa_features"] = "avx2,avx512f,avx512bw,vaes"
+        h_vaes_no = make_host("linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx2", "x86_64-v2")
+        h_vaes_no["cpu_family"] = "6"
+        h_vaes_no["cpu_model_id"] = "207"
+        h_vaes_no["isa_features"] = "avx2,avx512f,avx512bw"
+        s_vy = write_slot("vy", h_vaes_yes, fulmar_1a_mem=120.0, verilith_1a=160.0, httparse_simd_walk=130.0, httparse_scalar_walk=125.0)
+        s_vn = write_slot("vn", h_vaes_no, fulmar_1a_mem=150.0, verilith_1a=160.0, httparse_simd_walk=130.0, httparse_scalar_walk=125.0)
+        m_vaes = merge_slots([load_slot(s_vy), load_slot(s_vn)])
+        assert m_vaes["distinct_cpu_models"] == 2, f"VAES mismatch pooled into {m_vaes['distinct_cpu_models']} group(s)"
+        print("  ok: runners differing in VAES / memspan tier stay in separate CPU groups")
+
     print("selftest: ok")
     return 0
 
@@ -3921,7 +3958,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--lockfile",
         nargs="*",
-        default=[],
+        default=None,
         help="Cargo.lock file(s) as `<binary>=<path>` for resolved crate versions",
     )
     parser.add_argument(
@@ -3957,12 +3994,14 @@ def main(argv: list[str] | None = None) -> int:
         return _selftest()
 
     if args.combine_slot:
-        if not args.out:
-            die("--combine-slot requires --out")
+        if args.out is None or not args.out.strip():
+            die("--combine-slot requires a non-empty --out path")
+        if args.lockfile is not None and len(args.lockfile) == 0:
+            die("--lockfile requires at least one `<binary>=<path>` entry when specified")
         combine_slot(
             args.time,
             args.alloc,
-            args.lockfile,
+            args.lockfile or [],
             args.out,
             expected_rounds=args.expected_rounds,
             expected_binaries=args.expected_binaries,
@@ -3972,6 +4011,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.json:
         die("specify --selftest, --combine-slot, or --json <slot.json ...>")
+
+    if args.out_merged_json is not None and not args.out_merged_json.strip():
+        die("--out-merged-json must not be empty")
+    if args.out_md is not None and not args.out_md.strip():
+        die("--out-md must not be empty")
 
     slots = [
         load_slot(
@@ -3985,7 +4029,7 @@ def main(argv: list[str] | None = None) -> int:
     merged = merge_slots(slots, expected_slots=parse_expected_slots(args.expected_slots))
     md = render_markdown(merged)
 
-    if args.out_merged_json:
+    if args.out_merged_json is not None:
         parent = os.path.dirname(args.out_merged_json)
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -3993,7 +4037,7 @@ def main(argv: list[str] | None = None) -> int:
             json.dump(merged, fh, indent=2, allow_nan=False)
             fh.write("\n")
 
-    if args.out_md:
+    if args.out_md is not None:
         parent = os.path.dirname(args.out_md)
         if parent:
             os.makedirs(parent, exist_ok=True)

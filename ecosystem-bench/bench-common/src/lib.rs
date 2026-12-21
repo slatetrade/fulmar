@@ -226,64 +226,64 @@ fn lscpu_field(text: &str, prefix: &str) -> Option<String> {
 fn detect_isa() -> (String, String) {
   #[cfg(target_arch = "x86_64")]
   {
-    let mut feats: Vec<&'static str> = Vec::new();
-    let checks: &[(&str, bool)] = &[
-      ("sse2", std::is_x86_feature_detected!("sse2")),
-      ("ssse3", std::is_x86_feature_detected!("ssse3")),
-      ("sse4.1", std::is_x86_feature_detected!("sse4.1")),
-      ("sse4.2", std::is_x86_feature_detected!("sse4.2")),
-      ("popcnt", std::is_x86_feature_detected!("popcnt")),
-      ("bmi1", std::is_x86_feature_detected!("bmi1")),
-      ("bmi2", std::is_x86_feature_detected!("bmi2")),
+    // Exact 18 x86-64-v3 features (memspan AVX2 dispatch set) plus the 16
+    // additional Ice Lake features (34 total: memspan AVX-512 dispatch set).
+    let v3_checks: &[(&str, bool)] = &[
       ("avx", std::is_x86_feature_detected!("avx")),
       ("avx2", std::is_x86_feature_detected!("avx2")),
-      ("avx512f", std::is_x86_feature_detected!("avx512f")),
-      ("avx512bw", std::is_x86_feature_detected!("avx512bw")),
-      ("avx512cd", std::is_x86_feature_detected!("avx512cd")),
-      ("avx512dq", std::is_x86_feature_detected!("avx512dq")),
-      ("avx512vl", std::is_x86_feature_detected!("avx512vl")),
-      ("avx512vbmi", std::is_x86_feature_detected!("avx512vbmi")),
-      ("avx512vbmi2", std::is_x86_feature_detected!("avx512vbmi2")),
+      ("bmi1", std::is_x86_feature_detected!("bmi1")),
+      ("bmi2", std::is_x86_feature_detected!("bmi2")),
+      ("cmpxchg16b", std::is_x86_feature_detected!("cmpxchg16b")),
+      ("f16c", std::is_x86_feature_detected!("f16c")),
+      ("fma", std::is_x86_feature_detected!("fma")),
+      ("fxsr", std::is_x86_feature_detected!("fxsr")),
+      ("lzcnt", std::is_x86_feature_detected!("lzcnt")),
+      ("movbe", std::is_x86_feature_detected!("movbe")),
+      ("popcnt", std::is_x86_feature_detected!("popcnt")),
+      ("sse", std::is_x86_feature_detected!("sse")),
+      ("sse2", std::is_x86_feature_detected!("sse2")),
+      ("sse3", std::is_x86_feature_detected!("sse3")),
+      ("sse4.1", std::is_x86_feature_detected!("sse4.1")),
+      ("sse4.2", std::is_x86_feature_detected!("sse4.2")),
+      ("ssse3", std::is_x86_feature_detected!("ssse3")),
+      ("xsave", std::is_x86_feature_detected!("xsave")),
+    ];
+    let icl_extra_checks: &[(&str, bool)] = &[
+      ("aes", std::is_x86_feature_detected!("aes")),
       (
         "avx512bitalg",
         std::is_x86_feature_detected!("avx512bitalg"),
       ),
+      ("avx512bw", std::is_x86_feature_detected!("avx512bw")),
+      ("avx512cd", std::is_x86_feature_detected!("avx512cd")),
+      ("avx512dq", std::is_x86_feature_detected!("avx512dq")),
+      ("avx512f", std::is_x86_feature_detected!("avx512f")),
+      ("avx512ifma", std::is_x86_feature_detected!("avx512ifma")),
+      ("avx512vbmi", std::is_x86_feature_detected!("avx512vbmi")),
+      ("avx512vbmi2", std::is_x86_feature_detected!("avx512vbmi2")),
+      ("avx512vl", std::is_x86_feature_detected!("avx512vl")),
+      ("avx512vnni", std::is_x86_feature_detected!("avx512vnni")),
       (
         "avx512vpopcntdq",
         std::is_x86_feature_detected!("avx512vpopcntdq"),
       ),
-      ("avx512vnni", std::is_x86_feature_detected!("avx512vnni")),
+      ("gfni", std::is_x86_feature_detected!("gfni")),
+      ("pclmulqdq", std::is_x86_feature_detected!("pclmulqdq")),
+      ("vaes", std::is_x86_feature_detected!("vaes")),
+      ("vpclmulqdq", std::is_x86_feature_detected!("vpclmulqdq")),
     ];
-    for &(name, ok) in checks {
+    let mut feats: Vec<&'static str> = Vec::with_capacity(v3_checks.len() + icl_extra_checks.len());
+    for &(name, ok) in v3_checks.iter().chain(icl_extra_checks.iter()) {
       if ok {
         feats.push(name);
       }
     }
-    let has_avx512_icl = std::is_x86_feature_detected!("avx512f")
-      && std::is_x86_feature_detected!("avx512bw")
-      && std::is_x86_feature_detected!("avx512cd")
-      && std::is_x86_feature_detected!("avx512dq")
-      && std::is_x86_feature_detected!("avx512vl")
-      && std::is_x86_feature_detected!("avx512vbmi")
-      && std::is_x86_feature_detected!("avx512vbmi2")
-      && std::is_x86_feature_detected!("avx512bitalg")
-      && std::is_x86_feature_detected!("avx512vpopcntdq");
-    let has_avx512_basic = std::is_x86_feature_detected!("avx512f")
-      && std::is_x86_feature_detected!("avx512bw")
-      && std::is_x86_feature_detected!("avx512vl");
-    let has_avx2 = std::is_x86_feature_detected!("avx2")
-      && std::is_x86_feature_detected!("bmi1")
-      && std::is_x86_feature_detected!("bmi2")
-      && std::is_x86_feature_detected!("popcnt")
-      && std::is_x86_feature_detected!("sse4.2");
+    let has_v3 = v3_checks.iter().all(|&(_, ok)| ok);
+    let has_avx512_icl = has_v3 && icl_extra_checks.iter().all(|&(_, ok)| ok);
     let best = if has_avx512_icl {
       "avx512"
-    } else if has_avx512_basic {
-      "avx512-basic"
-    } else if has_avx2 {
+    } else if has_v3 {
       "avx2"
-    } else if std::is_x86_feature_detected!("sse4.2") {
-      "sse4.2"
     } else if std::is_x86_feature_detected!("sse2") {
       "sse2"
     } else {
