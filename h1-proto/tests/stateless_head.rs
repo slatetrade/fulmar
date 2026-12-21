@@ -737,11 +737,33 @@ fn ows_strategy() -> impl Strategy<Value = Vec<u8>> {
   prop::collection::vec(prop_oneof![Just(b' '), Just(b'\t')], 0..=3)
 }
 
+// Under Miri, bound per-case header count and case count so `h1-proto` stays
+// within the per-crate Miri time budget while still exercising both `< 64 B`
+// baseline and `>= 64 B` tiered SIMD paths on multi-header heads.
+const MAX_AGREE_FIELDS: usize = if cfg!(miri) { 4 } else { 24 };
+const MAX_CUT_FIELDS: usize = if cfg!(miri) { 4 } else { 12 };
+
+fn stateless_proptest_config() -> ProptestConfig {
+  #[cfg(miri)]
+  {
+    ProptestConfig {
+      cases: 4,
+      ..ProptestConfig::default()
+    }
+  }
+  #[cfg(not(miri))]
+  {
+    ProptestConfig::default()
+  }
+}
+
 proptest! {
+  #![proptest_config(stateless_proptest_config())]
+
   #[test]
   fn valid_requests_agree_across_strict_relaxed_and_connection(
     leading_empty in 0usize..=4,
-    fields in prop::collection::vec((token_name_strategy(), ows_strategy(), field_value_strategy(), ows_strategy()), 0..=24),
+    fields in prop::collection::vec((token_name_strategy(), ows_strategy(), field_value_strategy(), ows_strategy()), 0..=MAX_AGREE_FIELDS),
     trailer_bytes in prop::collection::vec(any::<u8>(), 0..=16),
   ) {
     let mut raw = Vec::new();
@@ -780,7 +802,7 @@ proptest! {
   #[test]
   fn valid_responses_agree_across_strict_relaxed_and_connection(
     code in 200u16..=599,
-    fields in prop::collection::vec((token_name_strategy(), ows_strategy(), field_value_strategy(), ows_strategy()), 0..=24),
+    fields in prop::collection::vec((token_name_strategy(), ows_strategy(), field_value_strategy(), ows_strategy()), 0..=MAX_AGREE_FIELDS),
     trailer_bytes in prop::collection::vec(any::<u8>(), 0..=16),
   ) {
     let mut raw = format!("HTTP/1.1 {code} OK\r\n").into_bytes();
@@ -814,7 +836,7 @@ proptest! {
 
   #[test]
   fn random_cut_before_terminator_returns_none_and_clears_slots(
-    fields in prop::collection::vec((token_name_strategy(), field_value_strategy()), 0..=12),
+    fields in prop::collection::vec((token_name_strategy(), field_value_strategy()), 0..=MAX_CUT_FIELDS),
     cut_ratio in 0usize..=100,
   ) {
     let mut raw = b"GET /cut HTTP/1.1\r\nHost: h\r\n".to_vec();
