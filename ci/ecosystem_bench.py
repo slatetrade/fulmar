@@ -63,6 +63,8 @@ TIME_ROW_REQUIRED = (
     "min_round_ms",
     "target_met",
     "round_ids",
+    "round_iters",
+    "round_ms",
     "round_ns",
 )
 
@@ -270,6 +272,12 @@ def stat_tol(val: float) -> float:
     return max(5e-4, 1e-6 * abs(val))
 
 
+def round_ms_tol(iters: int, expected_ms: float) -> float:
+    # `round_ns` is printed at `:.4f` (max 5e-5 ns/op rounding -> 5e-5 * iters / 1e6 ms)
+    # and `round_ms` is printed at `:.3f` (max 5e-4 ms rounding).
+    return max(2e-3, 1e-4 * expected_ms + (6e-5 * iters) / 1e6)
+
+
 def validate_host(host: Any, path: str) -> dict[str, str]:
     if not isinstance(host, dict):
         die(f"`{path}` missing `host` object")
@@ -311,26 +319,15 @@ def validate_time_row(row: Any, path: str, idx: int) -> dict[str, Any]:
         )
 
     rounds = require_int(row["rounds"], f"{ctx}.rounds", min_val=1)
-    iters = require_int(row["iters_per_round"], f"{ctx}.iters_per_round", min_val=1)
+    supplied_iters = require_int(row["iters_per_round"], f"{ctx}.iters_per_round", min_val=1)
     supplied_med = require_finite_float(row["median_ns"], f"{ctx}.median_ns", min_val=MIN_VALID_NS)
     supplied_min = require_finite_float(row["min_ns"], f"{ctx}.min_ns", min_val=MIN_VALID_NS)
     supplied_max = require_finite_float(row["max_ns"], f"{ctx}.max_ns", min_val=MIN_VALID_NS)
     supplied_mean = require_finite_float(row["mean_ns"], f"{ctx}.mean_ns", min_val=MIN_VALID_NS)
     supplied_cv = require_finite_float(row["cv_pct"], f"{ctx}.cv_pct", min_val=0.0)
     supplied_mib = require_finite_float(row["throughput_mib_s"], f"{ctx}.throughput_mib_s", min_val=0.0)
-    min_round_ms = require_finite_float(row["min_round_ms"], f"{ctx}.min_round_ms", min_val=1e-9)
-    target_met = require_bool(row["target_met"], f"{ctx}.target_met")
-
-    if target_met and min_round_ms < MIN_VALID_ROUND_MS - MIN_ROUND_MS_TOL:
-        die(
-            f"{ctx} ({impl}) target_met=true contradicts min_round_ms={min_round_ms} "
-            f"(< {MIN_VALID_ROUND_MS} ms)"
-        )
-    if (not target_met) and min_round_ms > MIN_VALID_ROUND_MS + MIN_ROUND_MS_TOL:
-        die(
-            f"{ctx} ({impl}) target_met=false contradicts min_round_ms={min_round_ms} "
-            f"(> {MIN_VALID_ROUND_MS} ms)"
-        )
+    supplied_min_ms = require_finite_float(row["min_round_ms"], f"{ctx}.min_round_ms", min_val=1e-9)
+    supplied_target_met = require_bool(row["target_met"], f"{ctx}.target_met")
 
     raw_round_ids = row["round_ids"]
     if not isinstance(raw_round_ids, list) or len(raw_round_ids) != rounds:
@@ -342,6 +339,27 @@ def validate_time_row(row: Any, path: str, idx: int) -> dict[str, Any]:
     if len(set(round_ids)) != len(round_ids):
         die(f"{ctx} ({impl}) contains duplicate round_ids: {round_ids}")
 
+    raw_round_iters = row["round_iters"]
+    if not isinstance(raw_round_iters, list) or len(raw_round_iters) != rounds:
+        die(f"{ctx}.round_iters must be a list of length {rounds}")
+    round_iters = [
+        require_int(it, f"{ctx}.round_iters[{ri}]", min_val=1)
+        for ri, it in enumerate(raw_round_iters)
+    ]
+    calc_min_iters = min(round_iters)
+    if supplied_iters != calc_min_iters:
+        die(
+            f"{ctx} ({impl}) iters_per_round={supplied_iters} != min(round_iters)={calc_min_iters}"
+        )
+
+    raw_round_ms = row["round_ms"]
+    if not isinstance(raw_round_ms, list) or len(raw_round_ms) != rounds:
+        die(f"{ctx}.round_ms must be a list of length {rounds}")
+    round_ms = [
+        require_finite_float(ms, f"{ctx}.round_ms[{ri}]", min_val=1e-9)
+        for ri, ms in enumerate(raw_round_ms)
+    ]
+
     raw_samples = row["round_ns"]
     if not isinstance(raw_samples, list) or len(raw_samples) != rounds:
         die(f"{ctx}.round_ns must be a list of length {rounds}")
@@ -349,6 +367,40 @@ def validate_time_row(row: Any, path: str, idx: int) -> dict[str, Any]:
         require_finite_float(s, f"{ctx}.round_ns[{si}]", min_val=MIN_VALID_NS)
         for si, s in enumerate(raw_samples)
     ]
+
+    # Independently reconstruct each round's elapsed ms from round_ns * round_iters.
+    derived_round_ms: list[float] = []
+    for ri, (ns_val, it_val, ms_val) in enumerate(zip(samples, round_iters, round_ms)):
+        expected_ms = (ns_val * it_val) / 1e6
+        if not math.isfinite(expected_ms) or expected_ms <= 0.0:
+            die(f"{ctx} ({impl}) non-positive derived duration at round[{ri}]")
+        tol_ms = round_ms_tol(it_val, expected_ms)
+        if abs(ms_val - expected_ms) > tol_ms:
+            die(
+                f"{ctx} ({impl}) round_ms[{ri}]={ms_val} inconsistent with "
+                f"round_ns*round_iters={expected_ms:.6f} ms (tol={tol_ms:.6f})"
+            )
+        derived_round_ms.append(expected_ms)
+
+    calc_min_ms = min(derived_round_ms)
+    min_ms_tol = max(round_ms_tol(it, ms) for it, ms in zip(round_iters, derived_round_ms))
+    if abs(supplied_min_ms - min(round_ms)) > MIN_ROUND_MS_TOL or abs(supplied_min_ms - calc_min_ms) > min_ms_tol:
+        die(
+            f"{ctx} ({impl}) min_round_ms={supplied_min_ms} inconsistent with "
+            f"derived min={calc_min_ms:.6f} ms"
+        )
+
+    if supplied_target_met and calc_min_ms < MIN_VALID_ROUND_MS - min_ms_tol:
+        die(
+            f"{ctx} ({impl}) target_met=true contradicts derived min_round_ms={calc_min_ms:.6f} "
+            f"(< {MIN_VALID_ROUND_MS} ms)"
+        )
+    if (not supplied_target_met) and calc_min_ms > MIN_VALID_ROUND_MS + min_ms_tol:
+        die(
+            f"{ctx} ({impl}) target_met=false contradicts derived min_round_ms={calc_min_ms:.6f} "
+            f"(> {MIN_VALID_ROUND_MS} ms)"
+        )
+    derived_target_met = calc_min_ms >= MIN_VALID_ROUND_MS - MIN_ROUND_MS_TOL
 
     calc_med, calc_min, calc_max, calc_mean, calc_cv = compute_stats_from_samples(samples)
     if supplied_min > supplied_med + stat_tol(calc_med) or supplied_med > supplied_max + stat_tol(calc_max):
@@ -370,7 +422,6 @@ def validate_time_row(row: Any, path: str, idx: int) -> dict[str, Any]:
     if abs(calc_mib - supplied_mib) > mib_tol:
         die(f"{ctx} ({impl}) throughput_mib_s={supplied_mib} inconsistent with {calc_mib:.2f}")
 
-    # Always return sample-derived statistics so rounded summary fields cannot perturb ranks.
     return {
         "suite_id": suite_id,
         "workload_id": workload_id,
@@ -384,16 +435,18 @@ def validate_time_row(row: Any, path: str, idx: int) -> dict[str, Any]:
         "is_reference_floor": is_floor,
         "scope_note": scope_note,
         "rounds": rounds,
-        "iters_per_round": iters,
+        "iters_per_round": calc_min_iters,
         "median_ns": calc_med,
         "min_ns": calc_min,
         "max_ns": calc_max,
         "mean_ns": calc_mean,
         "cv_pct": calc_cv,
         "throughput_mib_s": calc_mib,
-        "min_round_ms": min_round_ms,
-        "target_met": target_met,
+        "min_round_ms": calc_min_ms,
+        "target_met": derived_target_met,
         "round_ids": round_ids,
+        "round_iters": round_iters,
+        "round_ms": derived_round_ms,
         "round_ns": samples,
     }
 
@@ -470,17 +523,38 @@ def parse_single_lockfile(path: str) -> dict[str, str]:
     return versions
 
 
-def parse_lockfile_spec(spec: str) -> tuple[str | None, str]:
-    """Parse either `<binary>=<path>` or `<path>` (inferring binary from parent dir)."""
+def parse_lockfile_spec(spec: str) -> tuple[str, str]:
+    """Parse `<binary>=<path>` or `<path>` whose parent directory is `bench-*`."""
     if "=" in spec and not os.path.isfile(spec):
         binary, path = spec.split("=", 1)
-        if not binary.strip():
+        binary = binary.strip()
+        if not binary:
             die(f"empty binary name in --lockfile `{spec}`")
-        return binary.strip(), path
+        return binary, path
     parent_name = os.path.basename(os.path.dirname(os.path.abspath(spec)))
     if parent_name.startswith("bench-"):
         return parent_name, spec
-    return None, spec
+    die(
+        f"cannot determine target binary for --lockfile `{spec}`; "
+        f"pass explicit `<binary>=<path>`"
+    )
+
+
+def validate_contiguous_rounds(
+    round_ids: list[int], expected_rounds: int | None, ctx: str
+) -> list[int]:
+    ordered = sorted(round_ids)
+    if len(set(ordered)) != len(ordered):
+        die(f"{ctx} has duplicate round_ids: {round_ids}")
+    if expected_rounds is not None:
+        expected = list(range(expected_rounds))
+        if ordered != expected:
+            die(f"{ctx} round_ids {ordered} do not match expected {expected}")
+    else:
+        expected = list(range(len(ordered)))
+        if ordered != expected:
+            die(f"{ctx} round_ids {ordered} are not contiguous 0..{len(ordered) - 1}")
+    return ordered
 
 
 def combine_slot(
@@ -499,7 +573,8 @@ def combine_slot(
         die(f"--expected-rounds must be >= 1, got {expected_rounds}")
 
     host_ref: dict[str, str] | None = None
-    binary_time_versions: dict[str, dict[str, str]] = {}
+    binary_declared_versions: dict[str, dict[str, str]] = {}
+    binary_declared_windows: dict[str, set[int]] = defaultdict(set)
     time_binaries_keys: dict[str, list[set[tuple[str, str, str, str, str]]]] = defaultdict(list)
     pooled_time: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
     pooled_order: list[tuple[str, str, str, str, str]] = []
@@ -515,15 +590,26 @@ def combine_slot(
         elif host != host_ref:
             die(f"host/build identity mismatch in time file `{tp}`: {host} != {host_ref}")
 
+        round_seed = require_int(doc.get("round_seed"), f"`{tp}`.round_seed", min_val=0)
+        req_rounds = require_int(doc.get("requested_rounds"), f"`{tp}`.requested_rounds", min_val=1)
+        declared_window = list(range(round_seed, round_seed + req_rounds))
+        overlap = binary_declared_windows[binary].intersection(declared_window)
+        if overlap:
+            die(
+                f"overlapping declared round window {declared_window} for binary `{binary}` "
+                f"in `{tp}` (overlap: {sorted(overlap)})"
+            )
+        binary_declared_windows[binary].update(declared_window)
+
         cv_map = validate_version_map(doc.get("crate_versions"), f"`{tp}`.crate_versions")
-        if binary in binary_time_versions:
-            if binary_time_versions[binary] != cv_map:
+        if binary in binary_declared_versions:
+            if binary_declared_versions[binary] != cv_map:
                 die(
                     f"crate_versions mismatch across round files for binary `{binary}` "
-                    f"(`{tp}`): {cv_map} != {binary_time_versions[binary]}"
+                    f"(`{tp}`): {cv_map} != {binary_declared_versions[binary]}"
                 )
         else:
-            binary_time_versions[binary] = cv_map
+            binary_declared_versions[binary] = cv_map
 
         raw_rows = doc.get("rows")
         if not isinstance(raw_rows, list):
@@ -531,6 +617,11 @@ def combine_slot(
         file_keys: set[tuple[str, str, str, str, str]] = set()
         for idx, r in enumerate(raw_rows):
             vr = validate_time_row(r, tp, idx)
+            if vr["round_ids"] != declared_window:
+                die(
+                    f"`{tp}` rows[{idx}] ({vr['implementation']}) round_ids {vr['round_ids']} "
+                    f"do not match declared window {declared_window}"
+                )
             rkey = (
                 binary,
                 vr["suite_id"],
@@ -544,7 +635,12 @@ def combine_slot(
             if rkey not in pooled_time:
                 entry = copy.deepcopy(vr)
                 entry["binary"] = binary
-                entry["round_map"] = dict(zip(vr["round_ids"], vr["round_ns"]))
+                entry["round_entries"] = {
+                    rid: (ns, it, ms)
+                    for rid, ns, it, ms in zip(
+                        vr["round_ids"], vr["round_ns"], vr["round_iters"], vr["round_ms"]
+                    )
+                }
                 pooled_time[rkey] = entry
                 pooled_order.append(rkey)
             else:
@@ -563,19 +659,31 @@ def combine_slot(
                             f"metadata mismatch pooling `{tp}` row {rkey} field `{meta_field}`: "
                             f"{vr[meta_field]!r} != {existing[meta_field]!r}"
                         )
-                rmap: dict[int, float] = existing["round_map"]
-                for rid, sample in zip(vr["round_ids"], vr["round_ns"]):
-                    if rid in rmap:
-                        die(
-                            f"duplicate or overlapping round_id {rid} for {rkey} in `{tp}`"
-                        )
-                    rmap[rid] = sample
-                existing["iters_per_round"] = min(
-                    existing["iters_per_round"], vr["iters_per_round"]
-                )
-                existing["min_round_ms"] = min(existing["min_round_ms"], vr["min_round_ms"])
-                existing["target_met"] = existing["target_met"] and vr["target_met"]
+                rentries: dict[int, tuple[float, int, float]] = existing["round_entries"]
+                for rid, ns, it, ms in zip(
+                    vr["round_ids"], vr["round_ns"], vr["round_iters"], vr["round_ms"]
+                ):
+                    if rid in rentries:
+                        die(f"duplicate or overlapping round_id {rid} for {rkey} in `{tp}`")
+                    rentries[rid] = (ns, it, ms)
         time_binaries_keys[binary].append(file_keys)
+
+    # Every participating binary (including filtered-out empty binaries) must cover
+    # the exact same contiguous declared round window (0..N-1).
+    ref_declared_rounds: list[int] | None = None
+    for binary in sorted(binary_declared_windows.keys()):
+        b_rids = validate_contiguous_rounds(
+            list(binary_declared_windows[binary]),
+            expected_rounds,
+            f"binary `{binary}` declared round window",
+        )
+        if ref_declared_rounds is None:
+            ref_declared_rounds = b_rids
+        elif b_rids != ref_declared_rounds:
+            die(
+                f"unequal declared round coverage across binaries: `{binary}` has "
+                f"{b_rids} != {ref_declared_rounds}"
+            )
 
     for binary, key_sets in time_binaries_keys.items():
         ref_set = key_sets[0]
@@ -591,21 +699,12 @@ def combine_slot(
     if not pooled_order:
         die("no benchmark rows present in --time files")
 
-    # Enforce identical round_id coverage across EVERY row and participating binary.
-    ref_round_ids: tuple[int, ...] | None = None
-    expected_set = set(range(expected_rounds)) if expected_rounds is not None else None
+    assert ref_declared_rounds is not None
     for rkey in pooled_order:
-        rids = tuple(sorted(pooled_time[rkey]["round_map"].keys()))
-        if expected_set is not None and set(rids) != expected_set:
+        rids = sorted(pooled_time[rkey]["round_entries"].keys())
+        if rids != ref_declared_rounds:
             die(
-                f"row {rkey} round_ids {list(rids)} do not cover expected 0..{expected_rounds - 1}"
-            )
-        if ref_round_ids is None:
-            ref_round_ids = rids
-        elif rids != ref_round_ids:
-            die(
-                f"unequal round coverage across rows/binaries: {rkey} has round_ids "
-                f"{list(rids)} != {list(ref_round_ids)}"
+                f"row {rkey} round_ids {rids} do not match expected {ref_declared_rounds}"
             )
 
     assert host_ref is not None
@@ -624,12 +723,12 @@ def combine_slot(
             die(f"host/build identity mismatch in alloc file `{ap}`: {host} != {host_ref}")
 
         alloc_cv = validate_version_map(doc.get("crate_versions"), f"`{ap}`.crate_versions")
-        if binary not in binary_time_versions:
+        if binary not in binary_declared_versions:
             die(f"alloc JSON `{ap}` binary `{binary}` has no matching --time JSON")
-        if alloc_cv != binary_time_versions[binary]:
+        if alloc_cv != binary_declared_versions[binary]:
             die(
                 f"crate_versions mismatch between time and alloc for binary `{binary}` "
-                f"(`{ap}`): {alloc_cv} != {binary_time_versions[binary]}"
+                f"(`{ap}`): {alloc_cv} != {binary_declared_versions[binary]}"
             )
 
         raw_rows = doc.get("rows")
@@ -648,9 +747,10 @@ def combine_slot(
                 die(f"`{ap}` has duplicate alloc row {rkey}")
             alloc_by_key[rkey] = vr
 
-    if set(time_binaries_keys.keys()) != alloc_binaries:
+    all_binaries = set(time_binaries_keys.keys())
+    if all_binaries != alloc_binaries:
         die(
-            f"binary mismatch between time ({sorted(time_binaries_keys.keys())}) "
+            f"binary mismatch between time ({sorted(all_binaries)}) "
             f"and alloc ({sorted(alloc_binaries)})"
         )
 
@@ -664,41 +764,64 @@ def combine_slot(
             f"missing_alloc={missing_alloc[:3]} extra_alloc={extra_alloc[:3]}"
         )
 
-    # Resolve per-binary versions and enforce cross-lockfile consistency.
-    binary_versions: dict[str, dict[str, str]] = {
-        b: dict(sorted(v.items())) for b, v in binary_time_versions.items()
-    }
-    lock_summary: dict[str, str] = {}
-    seen_lock_binaries: set[str] = set()
-    for spec in lock_specs:
-        lock_bin, lock_path = parse_lockfile_spec(spec)
-        lv = parse_single_lockfile(lock_path)
-        if lock_bin is not None:
-            if lock_bin in seen_lock_binaries:
-                die(f"duplicate --lockfile for binary `{lock_bin}`")
-            seen_lock_binaries.add(lock_bin)
-            if lock_bin in binary_versions:
-                merged_bv = dict(binary_versions[lock_bin])
-                merged_bv.update(lv)
-                binary_versions[lock_bin] = dict(sorted(merged_bv.items()))
-        for ck, cv in lv.items():
-            if ck in lock_summary and lock_summary[ck] != cv:
-                die(
-                    f"conflicting resolved version for crate `{ck}` across lockfiles "
-                    f"(`{lock_path}`): {cv!r} != {lock_summary[ck]!r}"
-                )
-            lock_summary[ck] = cv
+    active_binaries = {rkey[0] for rkey in pooled_order}
+    filtered_out_binaries = sorted(all_binaries - active_binaries)
 
-    crate_versions: dict[str, str] = {}
-    for b in sorted(binary_time_versions.keys()):
-        for ck, cv in binary_time_versions[b].items():
-            if ck in crate_versions and crate_versions[ck] != cv:
+    # Resolve per-binary lockfile versions while preserving declared build metadata separately.
+    resolved_by_binary: dict[str, dict[str, str]] = {}
+    if lock_specs:
+        for spec in lock_specs:
+            lock_bin, lock_path = parse_lockfile_spec(spec)
+            if lock_bin not in all_binaries:
                 die(
-                    f"conflicting crate_versions for `{ck}` across binaries: "
-                    f"{cv!r} != {crate_versions[ck]!r}"
+                    f"--lockfile specifies unknown binary `{lock_bin}` "
+                    f"(participating binaries: {sorted(all_binaries)})"
                 )
-            crate_versions[ck] = cv
-    crate_versions.update(lock_summary)
+            if lock_bin in resolved_by_binary:
+                die(f"duplicate --lockfile for binary `{lock_bin}`")
+            resolved_by_binary[lock_bin] = parse_single_lockfile(lock_path)
+        missing_locks = sorted(all_binaries - set(resolved_by_binary.keys()))
+        if missing_locks:
+            die(f"missing --lockfile for participating binary(ies): {missing_locks}")
+
+    # Cross-binary consistency check for resolved lockfile crate versions.
+    resolved_crate_versions: dict[str, str] = {}
+    for b in sorted(resolved_by_binary.keys()):
+        for ck, cv in resolved_by_binary[b].items():
+            if ck in resolved_crate_versions and resolved_crate_versions[ck] != cv:
+                die(
+                    f"conflicting resolved version for crate `{ck}` across lockfiles: "
+                    f"`{b}` has {cv!r} != {resolved_crate_versions[ck]!r}"
+                )
+            resolved_crate_versions[ck] = cv
+
+    declared_crate_versions: dict[str, str] = {}
+    for b in sorted(binary_declared_versions.keys()):
+        for ck, cv in binary_declared_versions[b].items():
+            if ck in declared_crate_versions and declared_crate_versions[ck] != cv:
+                die(
+                    f"conflicting declared crate_versions for `{ck}` across binaries: "
+                    f"`{b}` has {cv!r} != {declared_crate_versions[ck]!r}"
+                )
+            declared_crate_versions[ck] = cv
+
+    binary_versions: dict[str, dict[str, dict[str, str]]] = {}
+    for b in sorted(active_binaries):
+        binary_versions[b] = {
+            "declared": dict(sorted(binary_declared_versions[b].items())),
+            "resolved": dict(sorted(resolved_by_binary.get(b, {}).items())),
+        }
+
+    filtered_out_versions: dict[str, dict[str, dict[str, str]]] = {}
+    for b in filtered_out_binaries:
+        filtered_out_versions[b] = {
+            "declared": dict(sorted(binary_declared_versions[b].items())),
+            "resolved": dict(sorted(resolved_by_binary.get(b, {}).items())),
+        }
+
+    # Preserve both declared and resolved versions without overwriting declared annotations.
+    crate_versions_summary = dict(sorted(declared_crate_versions.items()))
+    crate_versions_summary.update(resolved_crate_versions)
 
     merged_rows: list[dict[str, Any]] = []
     for rkey in pooled_order:
@@ -709,11 +832,15 @@ def combine_slot(
                 f"contender_id mismatch for {rkey}: time={tr['contender_id']!r} "
                 f"alloc={ar['contender_id']!r}"
             )
-        rmap = tr["round_map"]
-        ordered_ids = sorted(rmap.keys())
-        samples = [rmap[rid] for rid in ordered_ids]
+        rentries = tr["round_entries"]
+        ordered_ids = sorted(rentries.keys())
+        samples = [rentries[rid][0] for rid in ordered_ids]
+        r_iters = [rentries[rid][1] for rid in ordered_ids]
+        r_ms = [rentries[rid][2] for rid in ordered_ids]
         med_ns, min_ns, max_ns, mean_ns, cv_pct = compute_stats_from_samples(samples)
         mib_s = compute_throughput(tr["input_bytes"], med_ns, str(rkey))
+        min_ms = min(r_ms)
+        target_met = min_ms >= MIN_VALID_ROUND_MS - MIN_ROUND_MS_TOL
         merged_rows.append(
             {
                 "binary": tr["binary"],
@@ -729,16 +856,18 @@ def combine_slot(
                 "is_reference_floor": tr["is_reference_floor"],
                 "scope_note": tr["scope_note"],
                 "rounds": len(samples),
-                "iters_per_round": tr["iters_per_round"],
+                "iters_per_round": min(r_iters),
                 "median_ns": round(med_ns, 4),
                 "min_ns": round(min_ns, 4),
                 "max_ns": round(max_ns, 4),
                 "mean_ns": round(mean_ns, 4),
                 "cv_pct": round(cv_pct, 3),
                 "throughput_mib_s": round(mib_s, 2),
-                "min_round_ms": round(tr["min_round_ms"], 3),
-                "target_met": tr["target_met"],
+                "min_round_ms": round(min_ms, 3),
+                "target_met": target_met,
                 "round_ids": ordered_ids,
+                "round_iters": r_iters,
+                "round_ms": [round(m, 3) for m in r_ms],
                 "round_ns": [round(s, 4) for s in samples],
                 "ops": ar["ops"],
                 "allocs_per_op": round(ar["allocs_per_op"], 4),
@@ -748,11 +877,16 @@ def combine_slot(
         )
 
     combined = {
-        "schema_version": 3,
+        "schema_version": 4,
         "mode": "slot",
         "host": host_ref,
-        "crate_versions": dict(sorted(crate_versions.items())),
-        "binary_versions": dict(sorted(binary_versions.items())),
+        "expected_rounds": len(ref_declared_rounds),
+        "crate_versions": dict(sorted(crate_versions_summary.items())),
+        "declared_crate_versions": dict(sorted(declared_crate_versions.items())),
+        "resolved_crate_versions": dict(sorted(resolved_crate_versions.items())),
+        "binary_versions": binary_versions,
+        "filtered_out_binaries": filtered_out_binaries,
+        "filtered_out_versions": filtered_out_versions,
         "rows": merged_rows,
     }
     parent = os.path.dirname(out_path)
@@ -764,28 +898,78 @@ def combine_slot(
     return combined
 
 
-def load_slot(path: str) -> dict[str, Any]:
+def validate_binary_version_record(raw: Any, ctx: str) -> dict[str, dict[str, str]]:
+    if not isinstance(raw, dict):
+        die(f"{ctx} must be an object with `declared` and `resolved` maps")
+    if set(raw.keys()) != {"declared", "resolved"}:
+        die(f"{ctx} must have exact keys {{'declared', 'resolved'}}, got {sorted(raw.keys())}")
+    declared = validate_version_map(raw["declared"], f"{ctx}.declared", require_nonempty=True)
+    resolved = validate_version_map(raw["resolved"], f"{ctx}.resolved", require_nonempty=False)
+    return {"declared": declared, "resolved": resolved}
+
+
+def load_slot(path: str, expected_rounds: int | None = None) -> dict[str, Any]:
     doc = read_json(path)
     if doc.get("mode") != "slot":
         die(f"`{path}` expected combined slot JSON (mode `slot`), got {doc.get('mode')!r}")
     host = validate_host(doc.get("host"), path)
+    slot_expected_rounds = require_int(doc.get("expected_rounds"), f"`{path}`.expected_rounds", min_val=1)
+    if expected_rounds is not None and slot_expected_rounds != expected_rounds:
+        die(
+            f"`{path}` expected_rounds={slot_expected_rounds} != required {expected_rounds}"
+        )
+
     crate_versions = validate_version_map(doc.get("crate_versions"), f"`{path}`.crate_versions")
+    declared_cv = validate_version_map(
+        doc.get("declared_crate_versions"), f"`{path}`.declared_crate_versions"
+    )
+    resolved_cv = validate_version_map(
+        doc.get("resolved_crate_versions"),
+        f"`{path}`.resolved_crate_versions",
+        require_nonempty=False,
+    )
+
     raw_bv = doc.get("binary_versions")
     if not isinstance(raw_bv, dict) or not raw_bv:
         die(f"`{path}` missing non-empty `binary_versions` object")
-    binary_versions: dict[str, dict[str, str]] = {}
+    binary_versions: dict[str, dict[str, dict[str, str]]] = {}
     for bk, bv in raw_bv.items():
         bname = require_str(bk, f"`{path}`.binary_versions key", nonempty=True)
-        binary_versions[bname] = validate_version_map(
+        binary_versions[bname] = validate_binary_version_record(
             bv, f"`{path}`.binary_versions[{bname}]"
         )
+
+    raw_filtered = doc.get("filtered_out_binaries", [])
+    if not isinstance(raw_filtered, list):
+        die(f"`{path}`.filtered_out_binaries must be a list")
+    filtered_out = [
+        require_str(b, f"`{path}`.filtered_out_binaries[{i}]", nonempty=True)
+        for i, b in enumerate(raw_filtered)
+    ]
+    if len(set(filtered_out)) != len(filtered_out):
+        die(f"`{path}` duplicate entries in filtered_out_binaries: {filtered_out}")
+    overlap = set(filtered_out).intersection(binary_versions.keys())
+    if overlap:
+        die(f"`{path}` filtered_out_binaries overlaps active binary_versions: {sorted(overlap)}")
+
+    raw_fv = doc.get("filtered_out_versions", {})
+    if not isinstance(raw_fv, dict):
+        die(f"`{path}`.filtered_out_versions must be an object")
+    if set(raw_fv.keys()) != set(filtered_out):
+        die(
+            f"`{path}`.filtered_out_versions keys {sorted(raw_fv.keys())} "
+            f"!= filtered_out_binaries {sorted(filtered_out)}"
+        )
+    filtered_out_versions = {
+        b: validate_binary_version_record(raw_fv[b], f"`{path}`.filtered_out_versions[{b}]")
+        for b in sorted(filtered_out)
+    }
 
     raw_rows = doc.get("rows")
     if not isinstance(raw_rows, list) or not raw_rows:
         die(f"`{path}` has no rows")
     seen: set[tuple[str, str, str, str, str]] = set()
     rows: list[dict[str, Any]] = []
-    ref_rids: tuple[int, ...] | None = None
     row_binaries: set[str] = set()
     for idx, r in enumerate(raw_rows):
         vr = validate_time_row(r, path, idx)
@@ -804,11 +988,9 @@ def load_slot(path: str) -> dict[str, Any]:
         if rkey in seen:
             die(f"`{path}` has duplicate row {rkey}")
         seen.add(rkey)
-        rids = tuple(sorted(vr["round_ids"]))
-        if ref_rids is None:
-            ref_rids = rids
-        elif rids != ref_rids:
-            die(f"`{path}` unequal round_ids on row {rkey}: {list(rids)} != {list(ref_rids)}")
+        validate_contiguous_rounds(
+            vr["round_ids"], slot_expected_rounds, f"`{path}` row {rkey}"
+        )
         merged = dict(vr)
         merged["binary"] = binary
         merged["ops"] = ar["ops"]
@@ -820,13 +1002,52 @@ def load_slot(path: str) -> dict[str, Any]:
     if set(binary_versions.keys()) != row_binaries:
         die(
             f"`{path}` binary_versions keys {sorted(binary_versions.keys())} "
-            f"!= row binaries {sorted(row_binaries)}"
+            f"!= active row binaries {sorted(row_binaries)}"
+        )
+
+    all_bin_versions = dict(binary_versions)
+    all_bin_versions.update(filtered_out_versions)
+    expected_declared: dict[str, str] = {}
+    expected_resolved: dict[str, str] = {}
+    for b in sorted(all_bin_versions.keys()):
+        for ck, cv in all_bin_versions[b]["declared"].items():
+            if ck in expected_declared and expected_declared[ck] != cv:
+                die(
+                    f"`{path}` conflicting per-binary declared crate_versions for `{ck}`: "
+                    f"`{b}` has {cv!r} != {expected_declared[ck]!r}"
+                )
+            expected_declared[ck] = cv
+        for ck, cv in all_bin_versions[b]["resolved"].items():
+            if ck in expected_resolved and expected_resolved[ck] != cv:
+                die(
+                    f"`{path}` conflicting per-binary resolved crate_versions for `{ck}`: "
+                    f"`{b}` has {cv!r} != {expected_resolved[ck]!r}"
+                )
+            expected_resolved[ck] = cv
+    expected_summary = dict(sorted(expected_declared.items()))
+    expected_summary.update(expected_resolved)
+    if declared_cv != expected_declared:
+        die(
+            f"`{path}` declared_crate_versions {declared_cv} != per-binary union {expected_declared}"
+        )
+    if resolved_cv != expected_resolved:
+        die(
+            f"`{path}` resolved_crate_versions {resolved_cv} != per-binary union {expected_resolved}"
+        )
+    if crate_versions != expected_summary:
+        die(
+            f"`{path}` crate_versions {crate_versions} != expected summary {expected_summary}"
         )
 
     return {
         "host": host,
+        "expected_rounds": slot_expected_rounds,
         "crate_versions": crate_versions,
+        "declared_crate_versions": declared_cv,
+        "resolved_crate_versions": resolved_cv,
         "binary_versions": binary_versions,
+        "filtered_out_binaries": sorted(filtered_out),
+        "filtered_out_versions": filtered_out_versions,
         "rows": rows,
     }
 
@@ -952,8 +1173,13 @@ def merge_slots(slots: list[dict[str, Any]]) -> dict[str, Any]:
     seen_slots: set[str] = set()
     ref_sha = slots[0]["host"]["git_sha"]
     ref_rustc = slots[0]["host"]["rustc_version"]
+    ref_expected_rounds = slots[0]["expected_rounds"]
     ref_crate_versions = slots[0]["crate_versions"]
+    ref_declared_cv = slots[0]["declared_crate_versions"]
+    ref_resolved_cv = slots[0]["resolved_crate_versions"]
     ref_binary_versions = slots[0]["binary_versions"]
+    ref_filtered_out = slots[0]["filtered_out_binaries"]
+    ref_filtered_ver = slots[0]["filtered_out_versions"]
     ref_row_meta: dict[tuple[str, str, str, str, str], tuple[Any, ...]] | None = None
 
     fulmar_obs_count = 0
@@ -976,15 +1202,40 @@ def merge_slots(slots: list[dict[str, Any]]) -> dict[str, Any]:
                 f"rustc_version mismatch across slots: `{slot_id}` has "
                 f"{h['rustc_version']!r} != {ref_rustc!r}"
             )
+        if s["expected_rounds"] != ref_expected_rounds:
+            die(
+                f"expected_rounds mismatch in slot `{slot_id}`: "
+                f"{s['expected_rounds']} != {ref_expected_rounds}"
+            )
         if s["crate_versions"] != ref_crate_versions:
             die(
                 f"crate_versions mismatch in slot `{slot_id}`: "
                 f"{s['crate_versions']} != {ref_crate_versions}"
             )
+        if s["declared_crate_versions"] != ref_declared_cv:
+            die(
+                f"declared_crate_versions mismatch in slot `{slot_id}`: "
+                f"{s['declared_crate_versions']} != {ref_declared_cv}"
+            )
+        if s["resolved_crate_versions"] != ref_resolved_cv:
+            die(
+                f"resolved_crate_versions mismatch in slot `{slot_id}`: "
+                f"{s['resolved_crate_versions']} != {ref_resolved_cv}"
+            )
         if s["binary_versions"] != ref_binary_versions:
             die(
                 f"binary_versions mismatch in slot `{slot_id}`: "
                 f"{s['binary_versions']} != {ref_binary_versions}"
+            )
+        if s["filtered_out_binaries"] != ref_filtered_out:
+            die(
+                f"filtered_out_binaries mismatch in slot `{slot_id}`: "
+                f"{s['filtered_out_binaries']} != {ref_filtered_out}"
+            )
+        if s["filtered_out_versions"] != ref_filtered_ver:
+            die(
+                f"filtered_out_versions mismatch in slot `{slot_id}`: "
+                f"{s['filtered_out_versions']} != {ref_filtered_ver}"
             )
 
         cur_meta: dict[tuple[str, str, str, str, str], tuple[Any, ...]] = {}
@@ -1050,40 +1301,50 @@ def merge_slots(slots: list[dict[str, Any]]) -> dict[str, Any]:
                         }
                     )
 
-    by_cpu: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
-    op_group_seen: set[tuple[str, str, str]] = set()
+    # Order-independent group dimension validation (non-floor rows establish canonical byte count).
+    rows_by_swg: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in slots[0]["rows"]:
+        rows_by_swg[(r["suite_id"], r["workload_id"], r["operation_group"])].append(r)
+
     op_group_meta: dict[tuple[str, str, str], tuple[str, int]] = {}
-    for s in slots:
-        h = s["host"]
-        gkey = (h["arch"], h["os"], h["cpu_model"], h["best_isa"])
-        by_cpu[gkey].append(s)
-        for r in s["rows"]:
-            swg = (r["suite_id"], r["workload_id"], r["operation_group"])
-            if swg not in op_group_seen:
-                op_group_seen.add(swg)
-                op_group_meta[swg] = (r["workload_label"], int(r["input_bytes"]))
-            else:
-                prev_label, prev_bytes = op_group_meta[swg]
-                if prev_label != r["workload_label"]:
+    for swg, grp_rows in rows_by_swg.items():
+        labels = {r["workload_label"] for r in grp_rows}
+        if len(labels) != 1:
+            die(f"conflicting workload_label in group {swg}: {sorted(labels)}")
+        label = next(iter(labels))
+        non_floor = [r for r in grp_rows if not r["is_reference_floor"]]
+        floors = [r for r in grp_rows if r["is_reference_floor"]]
+        if non_floor:
+            nf_bytes = {int(r["input_bytes"]) for r in non_floor}
+            if len(nf_bytes) != 1:
+                die(f"conflicting non-floor input_bytes in group {swg}: {sorted(nf_bytes)}")
+            canon_bytes = next(iter(nf_bytes))
+            for fr in floors:
+                fb = int(fr["input_bytes"])
+                if fb not in (0, canon_bytes):
                     die(
-                        f"conflicting workload_label in group {swg}: "
-                        f"{r['workload_label']!r} != {prev_label!r}"
+                        f"reference floor `{fr['implementation']}` input_bytes={fb} "
+                        f"conflicts with group {swg} input_bytes={canon_bytes}"
                     )
-                if (not r["is_reference_floor"]) and prev_bytes != int(r["input_bytes"]) and prev_bytes > 0:
-                    die(
-                        f"conflicting input_bytes in group {swg}: "
-                        f"{r['input_bytes']} != {prev_bytes}"
-                    )
-                if prev_bytes == 0 and int(r["input_bytes"]) > 0:
-                    op_group_meta[swg] = (prev_label, int(r["input_bytes"]))
+        else:
+            fl_bytes = {int(r["input_bytes"]) for r in floors}
+            if len(fl_bytes) != 1:
+                die(f"conflicting floor-only input_bytes in group {swg}: {sorted(fl_bytes)}")
+            canon_bytes = next(iter(fl_bytes))
+        op_group_meta[swg] = (label, canon_bytes)
 
     op_group_order = sorted(
         (
             (sid, wid, og, op_group_meta[(sid, wid, og)][0], op_group_meta[(sid, wid, og)][1])
-            for (sid, wid, og) in op_group_seen
+            for (sid, wid, og) in rows_by_swg.keys()
         ),
         key=lambda x: (x[0], x[1], GROUP_SORT_ORDER.get(x[2], 99), x[2]),
     )
+
+    by_cpu: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for s in slots:
+        h = s["host"]
+        by_cpu[(h["arch"], h["os"], h["cpu_model"], h["best_isa"])].append(s)
 
     groups_out: list[dict[str, Any]] = []
     for gkey in sorted(by_cpu.keys(), key=group_sort_key):
@@ -1177,13 +1438,17 @@ def merge_slots(slots: list[dict[str, Any]]) -> dict[str, Any]:
         )
 
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "total_slots": len(slots),
         "distinct_cpu_models": len(groups_out),
+        "expected_rounds": ref_expected_rounds,
         "git_sha": ref_sha,
         "rustc_version": ref_rustc,
         "crate_versions": dict(sorted(ref_crate_versions.items())),
+        "declared_crate_versions": dict(sorted(ref_declared_cv.items())),
+        "resolved_crate_versions": dict(sorted(ref_resolved_cv.items())),
         "binary_versions": dict(sorted(ref_binary_versions.items())),
+        "filtered_out_binaries": ref_filtered_out,
         "fulmar_alloc_summary": {
             "observation_count": fulmar_obs_count,
             "all_zero": (
@@ -1299,7 +1564,8 @@ def render_markdown(merged: dict[str, Any]) -> str:
     lines.append("")
     lines.append(
         f"- **Total runner slots:** {merged['total_slots']} | "
-        f"**Distinct CPU models / ISA tiers:** {merged['distinct_cpu_models']}"
+        f"**Distinct CPU models / ISA tiers:** {merged['distinct_cpu_models']} | "
+        f"**Rounds per slot:** {merged['expected_rounds']}"
     )
     lines.append(
         f"- **Git SHA:** `{merged['git_sha']}` | **Rustc:** `{merged['rustc_version']}`"
@@ -1367,7 +1633,6 @@ def render_markdown(merged: dict[str, Any]) -> str:
             continue
         gkey = w["group_key"]
         dlabel = w["display_label"]
-        # Skip standalone-only groups that have no Fulmar rows in any CPU group (shown in Section 4).
         if not any(
             evaluate_group(g["workloads"].get(gkey, []))["best_fulmar"] is not None
             for g in groups
@@ -1538,22 +1803,26 @@ def render_markdown(merged: dict[str, Any]) -> str:
                 )
             lines.append("")
 
-    # 5. Resolved Crate Versions
-    versions = merged.get("crate_versions", {})
-    if versions:
-        lines.append("## 5. Resolved Crate Versions")
+    # 5. Resolved Crate Versions & Build Configuration
+    declared_versions = merged.get("declared_crate_versions", {})
+    resolved_versions = merged.get("resolved_crate_versions", {})
+    all_crate_keys = sorted(set(declared_versions.keys()) | set(resolved_versions.keys()))
+    if all_crate_keys:
+        lines.append("## 5. Resolved Crate Versions & Build Configuration")
         lines.append("")
-        lines.append("| Crate | Version / Revision |")
-        lines.append("|---|---|")
-        for k, v in sorted(versions.items()):
-            lines.append(f"| `{k}` | `{v}` |")
+        lines.append("| Crate | Resolved (`Cargo.lock`) | Declared Build / Features |")
+        lines.append("|---|---|---|")
+        for k in all_crate_keys:
+            rv = f"`{resolved_versions[k]}`" if k in resolved_versions else "—"
+            dv = f"`{declared_versions[k]}`" if k in declared_versions else "—"
+            lines.append(f"| `{k}` | {rv} | {dv} |")
         lines.append("")
 
     return "\n".join(lines)
 
 
 def _selftest() -> int:
-    """Self-test combination, grouping, ranking, tie rules, and fail-closed refusals."""
+    """Self-test combination, filtering, grouping, ranking, and fail-closed refusals."""
 
     def make_host(
         os_name: str, arch: str, cpu: str, isa: str, slot: str, sha: str = "deadbeef1234"
@@ -1582,14 +1851,17 @@ def _selftest() -> int:
         samples: list[float],
         *,
         round_ids: list[int] | None = None,
+        iters_each: int = 500_000,
         is_fulmar: bool = False,
         variant: str = "",
         floor: bool = False,
         input_bytes: int = 658,
-        min_round_ms: float = 55.0,
-        target_met: bool = True,
     ) -> dict[str, Any]:
         rids = round_ids if round_ids is not None else list(range(len(samples)))
+        r_iters = [iters_each] * len(samples)
+        r_ms = [round((ns * iters_each) / 1e6, 3) for ns in samples]
+        min_ms = min(r_ms)
+        target_met = min_ms >= MIN_VALID_ROUND_MS - MIN_ROUND_MS_TOL
         med, mn, mx, mean_v, cv = compute_stats_from_samples(samples)
         mib_s = compute_throughput(input_bytes, med, impl)
         return {
@@ -1605,16 +1877,18 @@ def _selftest() -> int:
             "is_reference_floor": floor,
             "scope_note": "floor" if floor else "",
             "rounds": len(samples),
-            "iters_per_round": 10000,
+            "iters_per_round": min(r_iters),
             "median_ns": round(med, 4),
             "min_ns": round(mn, 4),
             "max_ns": round(mx, 4),
             "mean_ns": round(mean_v, 4),
             "cv_pct": round(cv, 3),
             "throughput_mib_s": round(mib_s, 2),
-            "min_round_ms": min_round_ms,
+            "min_round_ms": round(min_ms, 3),
             "target_met": target_met,
             "round_ids": rids,
+            "round_iters": r_iters,
+            "round_ms": r_ms,
             "round_ns": samples,
         }
 
@@ -1651,32 +1925,31 @@ def _selftest() -> int:
         raise AssertionError(f"{label}: expected SystemExit(1)")
 
     with tempfile.TemporaryDirectory() as tmp:
-        lock_path = os.path.join(tmp, "Cargo.lock")
-        with open(lock_path, "w", encoding="utf-8") as fh:
+        lock_h1 = os.path.join(tmp, "h1.lock")
+        with open(lock_h1, "w", encoding="utf-8") as fh:
             fh.write(
                 '[[package]]\nname = "memspan"\nversion = "0.1.3"\n'
                 'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
                 '[[package]]\nname = "httparse"\nversion = "1.10.1"\n'
             )
+        lock_sem = os.path.join(tmp, "sem.lock")
+        with open(lock_sem, "w", encoding="utf-8") as fh:
+            fh.write('[[package]]\nname = "mime"\nversion = "0.3.18"\n')
 
         def write_slot(
             name: str,
             host: dict[str, str],
             *,
             fulmar_1a_mem: float,
-            fulmar_1a_swar: float,
             verilith_1a: float,
             httparse_simd_walk: float,
             httparse_scalar_walk: float,
-            httparse_only: float,
-            fulmar_2a_sz: float,
-            httparse_2a_sz: float,
-            fulmar_2a_body: float,
-            simoom_2a_body: float,
-            fulmar_alloc_1a: float = 0.0,
-            fulmar_peak_1a: int = 0,
+            declared_h1: dict[str, str] | None = None,
+            include_empty_sem: bool = False,
             split_rounds: bool = False,
         ) -> str:
+            decl = declared_h1 or {"h1-proto": "workspace (std+memspan)", "httparse": "1.10.1 (std+simd)"}
+
             def build_rows(rids: list[int]) -> list[dict[str, Any]]:
                 n = len(rids)
                 return [
@@ -1684,11 +1957,6 @@ def _selftest() -> int:
                         "suite1", "1a_get_browser", "1a. get_browser (658 B, 14h)",
                         "head_parse_walk", "fulmar", "h1-proto HeaderSlots Relaxed (memspan)",
                         [fulmar_1a_mem] * n, round_ids=rids, is_fulmar=True, variant="memspan_relaxed",
-                    ),
-                    make_time_row(
-                        "suite1", "1a_get_browser", "1a. get_browser (658 B, 14h)",
-                        "head_parse_walk", "fulmar", "h1-proto HeaderSlots Relaxed (SWAR)",
-                        [fulmar_1a_swar] * n, round_ids=rids, is_fulmar=True, variant="swar_relaxed",
                     ),
                     make_time_row(
                         "suite1", "1a_get_browser", "1a. get_browser (658 B, 14h)",
@@ -1705,278 +1973,231 @@ def _selftest() -> int:
                         "head_parse_walk", "httparse", "httparse scalar/SWAR (parse + walk, no_std)",
                         [httparse_scalar_walk] * n, round_ids=rids,
                     ),
-                    make_time_row(
-                        "suite1", "1a_get_browser", "1a. get_browser (658 B, 14h)",
-                        "head_parse_only", "httparse", "httparse SIMD (parse only)",
-                        [httparse_only] * n, round_ids=rids,
-                    ),
-                    make_time_row(
-                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
-                        "chunked_size_line", "fulmar", "h1-proto parse_chunk_size (memspan)",
-                        [fulmar_2a_sz] * n, round_ids=rids, is_fulmar=True, variant="memspan_chunk_size", input_bytes=4096,
-                    ),
-                    make_time_row(
-                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
-                        "chunked_size_line", "httparse", "httparse::parse_chunk_size (default binary)",
-                        [httparse_2a_sz] * n, round_ids=rids, input_bytes=4096,
-                    ),
-                    make_time_row(
-                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
-                        "chunked_raw_body", "fulmar", "h1-proto parse_chunk + parse_chunk_trailers_into (memspan)",
-                        [fulmar_2a_body] * n, round_ids=rids, is_fulmar=True, variant="memspan_stateless_chunked", input_bytes=4096,
-                    ),
-                    make_time_row(
-                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
-                        "chunked_raw_body", "simoom-http1", "simoom-http1 BodyDecoder::chunked",
-                        [simoom_2a_body] * n, round_ids=rids, input_bytes=4096,
-                    ),
-                    make_time_row(
-                        "suite3", "3b_encode_request_fields", "3b. Head Encode request_fields (4,096 B, 40h)",
-                        "head_encode", "bytes-raw-floor", "BytesMut raw slice writer",
-                        [180.0] * n, round_ids=rids, floor=True, input_bytes=4096,
-                    ),
-                    make_time_row(
-                        "suite3", "3b_encode_request_fields", "3b. Head Encode request_fields (4,096 B, 40h)",
-                        "head_encode", "fulmar", "h1-proto open_request (memspan)",
-                        [350.0] * n, round_ids=rids, is_fulmar=True, variant="memspan", input_bytes=4096,
-                    ),
-                    make_time_row(
-                        "suite3", "3b_encode_request_fields", "3b. Head Encode request_fields (4,096 B, 40h)",
-                        "head_encode", "simoom-http1", "simoom-http1 HeadWriter (reused Vec)",
-                        [520.0] * n, round_ids=rids, input_bytes=4096,
-                    ),
                 ]
 
             time_files: list[str] = []
+            alloc_files: list[str] = []
+            locks: list[str] = [f"bench-h1={lock_h1}"]
             if split_rounds:
                 for ri in range(3):
-                    tf = os.path.join(tmp, f"{name}_time_{ri}.json")
+                    tf = os.path.join(tmp, f"{name}_h1_time_{ri}.json")
                     with open(tf, "w", encoding="utf-8") as fh:
                         json.dump(
                             {
-                                "schema_version": 1,
-                                "binary": "bench-h1",
-                                "mode": "time",
-                                "host": host,
-                                "crate_versions": {"h1-proto": "workspace"},
+                                "schema_version": 1, "binary": "bench-h1", "mode": "time",
+                                "host": host, "crate_versions": decl,
+                                "round_seed": ri, "requested_rounds": 1,
                                 "rows": build_rows([ri]),
                             },
-                            fh,
-                            allow_nan=False,
+                            fh, allow_nan=False,
                         )
                     time_files.append(tf)
             else:
-                tf = os.path.join(tmp, f"{name}_time_0.json")
+                tf = os.path.join(tmp, f"{name}_h1_time_0.json")
                 with open(tf, "w", encoding="utf-8") as fh:
                     json.dump(
                         {
-                            "schema_version": 1,
-                            "binary": "bench-h1",
-                            "mode": "time",
-                            "host": host,
-                            "crate_versions": {"h1-proto": "workspace"},
+                            "schema_version": 1, "binary": "bench-h1", "mode": "time",
+                            "host": host, "crate_versions": decl,
+                            "round_seed": 0, "requested_rounds": 3,
                             "rows": build_rows([0, 1, 2]),
                         },
-                        fh,
-                        allow_nan=False,
+                        fh, allow_nan=False,
                     )
                 time_files.append(tf)
 
-            a_rows = [
-                make_alloc_row(
-                    r["suite_id"], r["workload_id"], r["operation_group"],
-                    r["contender_id"], r["implementation"],
-                    allocs=fulmar_alloc_1a if r["implementation"] == "h1-proto HeaderSlots Relaxed (memspan)" else 0.0,
-                    peak=fulmar_peak_1a if r["implementation"] == "h1-proto HeaderSlots Relaxed (memspan)" else 0,
-                )
-                for r in build_rows([0])
-            ]
-            af = os.path.join(tmp, f"{name}_alloc.json")
+            af = os.path.join(tmp, f"{name}_h1_alloc.json")
             with open(af, "w", encoding="utf-8") as fh:
                 json.dump(
                     {
-                        "schema_version": 1,
-                        "binary": "bench-h1",
-                        "mode": "alloc",
-                        "host": host,
-                        "crate_versions": {"h1-proto": "workspace"},
-                        "rows": a_rows,
+                        "schema_version": 1, "binary": "bench-h1", "mode": "alloc",
+                        "host": host, "crate_versions": decl,
+                        "rows": [
+                            make_alloc_row(r["suite_id"], r["workload_id"], r["operation_group"], r["contender_id"], r["implementation"])
+                            for r in build_rows([0])
+                        ],
                     },
-                    fh,
-                    allow_nan=False,
+                    fh, allow_nan=False,
                 )
+            alloc_files.append(af)
+
+            if include_empty_sem:
+                locks.append(f"bench-semantics={lock_sem}")
+                if split_rounds:
+                    for ri in range(3):
+                        stf = os.path.join(tmp, f"{name}_sem_time_{ri}.json")
+                        with open(stf, "w", encoding="utf-8") as fh:
+                            json.dump(
+                                {
+                                    "schema_version": 1, "binary": "bench-semantics", "mode": "time",
+                                    "host": host, "crate_versions": {"mime": "0.3.18"},
+                                    "round_seed": ri, "requested_rounds": 1, "rows": [],
+                                },
+                                fh, allow_nan=False,
+                            )
+                        time_files.append(stf)
+                else:
+                    stf = os.path.join(tmp, f"{name}_sem_time_0.json")
+                    with open(stf, "w", encoding="utf-8") as fh:
+                        json.dump(
+                            {
+                                "schema_version": 1, "binary": "bench-semantics", "mode": "time",
+                                "host": host, "crate_versions": {"mime": "0.3.18"},
+                                "round_seed": 0, "requested_rounds": 3, "rows": [],
+                            },
+                            fh, allow_nan=False,
+                        )
+                    time_files.append(stf)
+                saf = os.path.join(tmp, f"{name}_sem_alloc.json")
+                with open(saf, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "schema_version": 1, "binary": "bench-semantics", "mode": "alloc",
+                            "host": host, "crate_versions": {"mime": "0.3.18"}, "rows": [],
+                        },
+                        fh, allow_nan=False,
+                    )
+                alloc_files.append(saf)
+
             out_slot = os.path.join(tmp, f"slot_{name}.json")
-            combine_slot(time_files, [af], [f"bench-h1={lock_path}"], out_slot, expected_rounds=3)
+            combine_slot(time_files, alloc_files, locks, out_slot, expected_rounds=3)
             return out_slot
 
-        s1 = write_slot(
-            "epyc1",
-            make_host("linux", "x86_64", "AMD EPYC 7763 64-Core Processor", "avx2", "x86_64-1"),
-            fulmar_1a_mem=150.0, fulmar_1a_swar=210.0, verilith_1a=160.0,
-            httparse_simd_walk=130.0, httparse_scalar_walk=125.0, httparse_only=90.0,
-            fulmar_2a_sz=20.0, httparse_2a_sz=25.0, fulmar_2a_body=40.0, simoom_2a_body=30.0,
-            split_rounds=True,
+        # 1. Filtered suite run (bench-semantics filtered out with 0 rows) loads and renders cleanly!
+        s_filt = write_slot(
+            "filtered",
+            make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-1"),
+            fulmar_1a_mem=150.0, verilith_1a=160.0, httparse_simd_walk=130.0, httparse_scalar_walk=125.0,
+            include_empty_sem=True, split_rounds=True,
         )
-        s2 = write_slot(
-            "epyc2",
-            make_host("linux", "x86_64", "AMD EPYC 7763 64-Core Processor", "avx2", "x86_64-2"),
-            fulmar_1a_mem=152.0, fulmar_1a_swar=212.0, verilith_1a=162.0,
-            httparse_simd_walk=132.0, httparse_scalar_walk=127.0, httparse_only=92.0,
-            fulmar_2a_sz=20.0, httparse_2a_sz=25.0, fulmar_2a_body=40.0, simoom_2a_body=30.0,
-        )
-        s3 = write_slot(
-            "m1",
-            make_host("macos", "aarch64", "Apple M1 (Virtual)", "neon", "aarch64-macos"),
-            fulmar_1a_mem=140.0, fulmar_1a_swar=180.0, verilith_1a=140.0,
-            httparse_simd_walk=160.0, httparse_scalar_walk=155.0, httparse_only=95.0,
-            fulmar_2a_sz=22.0, httparse_2a_sz=26.0, fulmar_2a_body=35.0, simoom_2a_body=45.0,
-        )
-        loaded_s1 = load_slot(s1)
-        assert loaded_s1["rows"][0]["rounds"] == 3 and loaded_s1["rows"][0]["round_ids"] == [0, 1, 2]
-        print("  ok: multi-round pooling produces rounds=3 with round_ids=[0, 1, 2]")
+        loaded_filt = load_slot(s_filt, expected_rounds=3)
+        assert loaded_filt["filtered_out_binaries"] == ["bench-semantics"]
+        assert "bench-semantics" not in loaded_filt["binary_versions"]
+        md_filt = render_markdown(merge_slots([loaded_filt]))
+        assert "0.00 allocs/op" in md_filt
+        print("  ok: filtered suite run with empty binary combines, loads, and renders")
 
-        merged = merge_slots([loaded_s1, load_slot(s2), load_slot(s3)])
-        assert merged["distinct_cpu_models"] == 2
-        assert merged["crate_versions"]["memspan"] == "0.1.3 (git 3d5ccf1ce453)"
-        assert merged["fulmar_alloc_summary"]["all_zero"] is True
-        assert merged["fulmar_alloc_summary"]["observation_count"] > 0
-        md = render_markdown(merged)
-
-        ev_1a = evaluate_group(merged["groups"][0]["workloads"]["suite1::1a_get_browser::head_parse_walk"])
-        assert ev_1a["fulmar_rank"] == 2
-        print("  ok: multiple httparse variants count as 1 contender (fulmar #2)")
-
-        ev_2a_sz = evaluate_group(merged["groups"][0]["workloads"]["suite2::2a_chunked_4k::chunked_size_line"])
-        ev_2a_body = evaluate_group(merged["groups"][0]["workloads"]["suite2::2a_chunked_4k::chunked_raw_body"])
-        assert ev_2a_sz["fulmar_rank"] == 1 and ev_2a_body["fulmar_rank"] == 2
-        print("  ok: Suite 2 size-line and raw-body ranked independently")
-
-        assert "**#1 (tie)**" in md
-        print("  ok: tie rule consistent across headline and detailed tables")
-
-        # Zero Fulmar observations must NOT claim zero allocations!
-        no_fulmar_host = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-nf")
-        nf_t = os.path.join(tmp, "nf_time.json")
-        nf_a = os.path.join(tmp, "nf_alloc.json")
-        nf_row = make_time_row(
-            "suite1", "1a_get_browser", "1a. get_browser (658 B, 14h)",
-            "head_parse_walk", "httparse", "httparse scalar/SWAR (parse + walk, no_std)",
-            [125.0, 126.0, 127.0],
-        )
-        with open(nf_t, "w", encoding="utf-8") as fh:
-            json.dump({"schema_version": 1, "binary": "bench-httparse-scalar", "mode": "time",
-                       "host": no_fulmar_host, "crate_versions": {"httparse": "1.10.1"}, "rows": [nf_row]}, fh)
-        with open(nf_a, "w", encoding="utf-8") as fh:
-            json.dump({"schema_version": 1, "binary": "bench-httparse-scalar", "mode": "alloc",
-                       "host": no_fulmar_host, "crate_versions": {"httparse": "1.10.1"},
-                       "rows": [make_alloc_row("suite1", "1a_get_browser", "head_parse_walk", "httparse", nf_row["implementation"])]}, fh)
-        nf_slot = os.path.join(tmp, "nf_slot.json")
-        combine_slot([nf_t], [nf_a], [], nf_slot, expected_rounds=3)
-        nf_merged = merge_slots([load_slot(nf_slot)])
-        assert nf_merged["fulmar_alloc_summary"]["observation_count"] == 0
-        assert nf_merged["fulmar_alloc_summary"]["all_zero"] is False
-        nf_md = render_markdown(nf_merged)
-        assert "unavailable (0 Fulmar observations in input)" in nf_md
-        assert "0.00 allocs/op" not in nf_md
-        print("  ok: 0 Fulmar observations suppresses zero-alloc claim")
-
-        # Duplicate / replayed timing round file exits 1
+        # 2. Declared window overlap (seeds 0, 0, 2 even with forged row round_ids [0], [1], [2]) exits 1
+        host_w = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-w")
+        w_files = []
+        for idx, (seed, rid) in enumerate([(0, 0), (0, 1), (2, 2)]):
+            wf = os.path.join(tmp, f"win_{idx}.json")
+            with open(wf, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "schema_version": 1, "binary": "bench-h1", "mode": "time",
+                        "host": host_w, "crate_versions": {"h1-proto": "workspace"},
+                        "round_seed": seed, "requested_rounds": 1,
+                        "rows": [
+                            make_time_row(
+                                "suite1", "1a_get_browser", "1a. get_browser",
+                                "head_parse_walk", "fulmar", "h1-proto", [100.0],
+                                round_ids=[rid], is_fulmar=True, variant="memspan_relaxed",
+                            )
+                        ],
+                    },
+                    fh,
+                )
+            w_files.append(wf)
+        wa = os.path.join(tmp, "win_alloc.json")
+        with open(wa, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "schema_version": 1, "binary": "bench-h1", "mode": "alloc",
+                    "host": host_w, "crate_versions": {"h1-proto": "workspace"},
+                    "rows": [make_alloc_row("suite1", "1a_get_browser", "head_parse_walk", "fulmar", "h1-proto")],
+                },
+                fh,
+            )
         expect_fail(
-            "duplicate timing round file",
+            "overlapping declared round_seed window",
+            lambda: combine_slot(w_files, [wa], [], os.path.join(tmp, "fail_win.json"), expected_rounds=3),
+        )
+
+        # 3. Gapped round_ids [0, 2] rejected even without --expected-rounds!
+        expect_fail(
+            "gapped round_ids [0, 2] without expected_rounds",
             lambda: combine_slot(
-                [os.path.join(tmp, "epyc1_time_0.json"), os.path.join(tmp, "epyc1_time_0.json")],
-                [os.path.join(tmp, "epyc1_alloc.json")],
+                [os.path.join(tmp, "filtered_h1_time_0.json"), os.path.join(tmp, "filtered_h1_time_2.json")],
+                [os.path.join(tmp, "filtered_h1_alloc.json")],
                 [],
-                os.path.join(tmp, "fail_dup_round.json"),
-                expected_rounds=2,
+                os.path.join(tmp, "fail_gap.json"),
             ),
         )
 
-        # Missing timing round against --expected-rounds exits 1
+        # 4. --expected-rounds enforced during load_slot!
+        expect_fail("mismatched expected_rounds in load_slot", lambda: load_slot(s_filt, expected_rounds=7))
+
+        # 5. Conflicting declared feature annotations NOT erased by identical lockfiles!
+        s_feat_a = write_slot(
+            "feat_a",
+            make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-a"),
+            fulmar_1a_mem=150.0, verilith_1a=160.0, httparse_simd_walk=130.0, httparse_scalar_walk=125.0,
+            declared_h1={"h1-proto": "workspace (std+memspan)", "httparse": "1.10.1 (std+simd)"},
+        )
+        s_feat_b = write_slot(
+            "feat_b",
+            make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-b"),
+            fulmar_1a_mem=150.0, verilith_1a=160.0, httparse_simd_walk=130.0, httparse_scalar_walk=125.0,
+            declared_h1={"h1-proto": "workspace (std+memspan)", "httparse": "1.10.1 (no_std)"},
+        )
         expect_fail(
-            "missing timing round vs expected-rounds",
-            lambda: combine_slot(
-                [os.path.join(tmp, "epyc1_time_0.json"), os.path.join(tmp, "epyc1_time_1.json")],
-                [os.path.join(tmp, "epyc1_alloc.json")],
-                [],
-                os.path.join(tmp, "fail_miss_round.json"),
-                expected_rounds=3,
-            ),
+            "conflicting declared feature annotations under identical lockfiles",
+            lambda: merge_slots([load_slot(s_feat_a), load_slot(s_feat_b)]),
         )
 
-        # Outlier median tampering ([100, 100, 20000] with median_ns=99.85) exits 1
-        outlier_slot = os.path.join(tmp, "outlier_tamper.json")
-        with open(s2, encoding="utf-8") as fh:
-            od = json.load(fh)
-        od["rows"][0]["round_ns"] = [100.0, 100.0, 20000.0]
-        od["rows"][0]["min_ns"] = 100.0
-        od["rows"][0]["median_ns"] = 99.85
-        od["rows"][0]["max_ns"] = 20000.0
-        od["rows"][0]["mean_ns"] = 6733.3333
-        with open(outlier_slot, "w", encoding="utf-8") as fh:
-            json.dump(od, fh)
-        expect_fail("outlier-masked median_ns=99.85 tampering", lambda: load_slot(outlier_slot))
-
-        # target_met=True contradicting min_round_ms=1.0 exits 1
-        short_flag_slot = os.path.join(tmp, "short_flag.json")
-        with open(s2, encoding="utf-8") as fh:
-            sfd = json.load(fh)
-        sfd["rows"][0]["min_round_ms"] = 1.0
-        sfd["rows"][0]["target_met"] = True
-        with open(short_flag_slot, "w", encoding="utf-8") as fh:
-            json.dump(sfd, fh)
-        expect_fail("target_met=True with min_round_ms=1.0", lambda: load_slot(short_flag_slot))
-
-        # Cross-slot metadata drift (different is_reference_floor) exits 1
-        drift_slot = os.path.join(tmp, "drift_slot.json")
-        with open(s2, encoding="utf-8") as fh:
-            dd = json.load(fh)
-        dd["host"]["runner_slot"] = "x86_64-drift"
-        dd["rows"][0]["is_reference_floor"] = True
-        with open(drift_slot, "w", encoding="utf-8") as fh:
-            json.dump(dd, fh)
-        expect_fail("cross-slot metadata drift on is_reference_floor", lambda: merge_slots([load_slot(s2), load_slot(drift_slot)]))
-
-        # Alloc crate_versions mismatch exits 1
-        bad_alloc_ver = os.path.join(tmp, "bad_alloc_ver.json")
-        with open(os.path.join(tmp, "epyc2_alloc.json"), encoding="utf-8") as fh:
-            av = json.load(fh)
-        av["crate_versions"] = {"h1-proto": "tampered"}
-        with open(bad_alloc_ver, "w", encoding="utf-8") as fh:
-            json.dump(av, fh)
+        # 6. Unknown binary in --lockfile exits 1
         expect_fail(
-            "alloc crate_versions mismatch",
+            "unknown binary in --lockfile",
             lambda: combine_slot(
-                [os.path.join(tmp, "epyc2_time_0.json")],
-                [bad_alloc_ver],
-                [],
-                os.path.join(tmp, "fail_alloc_ver.json"),
+                [os.path.join(tmp, "feat_a_h1_time_0.json")],
+                [os.path.join(tmp, "feat_a_h1_alloc.json")],
+                [f"bench-h1={lock_h1}", f"bench-phantom={lock_sem}"],
+                os.path.join(tmp, "fail_unknown_lock.json"),
             ),
         )
 
-        # Conflicting lockfile versions exits 1
-        lock2 = os.path.join(tmp, "Cargo2.lock")
-        with open(lock2, "w", encoding="utf-8") as fh:
-            fh.write('[[package]]\nname = "httparse"\nversion = "1.9.0"\n')
-        expect_fail(
-            "conflicting crate version across lockfiles",
-            lambda: combine_slot(
-                [os.path.join(tmp, "epyc2_time_0.json")],
-                [os.path.join(tmp, "epyc2_alloc.json")],
-                [f"bench-h1={lock_path}", f"bench-other={lock2}"],
-                os.path.join(tmp, "fail_lock_conflict.json"),
-            ),
-        )
+        # 7. Forged min_round_ms=40.0 on 20 ns * 100 iters (actual 0.002 ms) exits 1
+        bad_dur = os.path.join(tmp, "bad_dur.json")
+        with open(s_feat_a, encoding="utf-8") as fh:
+            bd = json.load(fh)
+        bd["rows"][0]["round_ns"] = [20.0, 20.0, 20.0]
+        bd["rows"][0]["round_iters"] = [100, 100, 100]
+        bd["rows"][0]["iters_per_round"] = 100
+        bd["rows"][0]["round_ms"] = [40.0, 40.0, 40.0]
+        bd["rows"][0]["min_round_ms"] = 40.0
+        bd["rows"][0]["target_met"] = True
+        bd["rows"][0]["median_ns"] = 20.0
+        bd["rows"][0]["min_ns"] = 20.0
+        bd["rows"][0]["max_ns"] = 20.0
+        bd["rows"][0]["mean_ns"] = 20.0
+        bd["rows"][0]["throughput_mib_s"] = round(compute_throughput(658, 20.0, "test"), 2)
+        with open(bad_dur, "w", encoding="utf-8") as fh:
+            json.dump(bd, fh)
+        expect_fail("forged min_round_ms inconsistent with round_ns*round_iters", lambda: load_slot(bad_dur))
 
-        # Missing crate_versions key in second slot exits 1
-        missing_ver_slot = os.path.join(tmp, "missing_ver.json")
-        with open(s2, encoding="utf-8") as fh:
-            mv = json.load(fh)
-        mv["host"]["runner_slot"] = "x86_64-mv"
-        del mv["crate_versions"]["memspan"]
-        with open(missing_ver_slot, "w", encoding="utf-8") as fh:
-            json.dump(mv, fh)
-        expect_fail("missing crate_versions key in second slot", lambda: merge_slots([load_slot(s2), load_slot(missing_ver_slot)]))
+        # 8. Order-independent non-floor input_bytes mismatch ([0, 110] and [110, 0] BOTH exit 1)
+        for label, sizes in [("non-floor input_bytes [0, 110]", (0, 110)), ("non-floor input_bytes [110, 0]", (110, 0))]:
+            bad_sz = os.path.join(tmp, f"bad_sz_{sizes[0]}_{sizes[1]}.json")
+            with open(s_feat_a, encoding="utf-8") as fh:
+                bs = json.load(fh)
+            bs["rows"] = bs["rows"][:2]
+            bs["rows"][0]["input_bytes"] = sizes[0]
+            bs["rows"][0]["throughput_mib_s"] = round(compute_throughput(sizes[0], bs["rows"][0]["median_ns"], "t"), 2)
+            bs["rows"][1]["input_bytes"] = sizes[1]
+            bs["rows"][1]["throughput_mib_s"] = round(compute_throughput(sizes[1], bs["rows"][1]["median_ns"], "t"), 2)
+            with open(bad_sz, "w", encoding="utf-8") as fh:
+                json.dump(bs, fh)
+            expect_fail(label, lambda p=bad_sz: merge_slots([load_slot(p)]))
+
+        # 20. Tampered top-level declared/resolved summary diverging from binary_versions must fail.
+        bad_cv = os.path.join(tmp, "bad_cv_summary.json")
+        with open(s_feat_a, encoding="utf-8") as fh:
+            bcv = json.load(fh)
+        bcv["declared_crate_versions"]["httparse"] = "1.10.1 (tampered)"
+        with open(bad_cv, "w", encoding="utf-8") as fh:
+            json.dump(bcv, fh)
+        expect_fail("tampered top-level declared_crate_versions", lambda: load_slot(bad_cv))
 
     print("selftest: ok")
     return 0
@@ -1998,13 +2219,13 @@ def main(argv: list[str] | None = None) -> int:
         "--lockfile",
         nargs="*",
         default=[],
-        help="Cargo.lock file(s) as `[binary=]path` for resolved crate versions",
+        help="Cargo.lock file(s) as `<binary>=<path>` for resolved crate versions",
     )
     parser.add_argument(
         "--expected-rounds",
         type=int,
         default=None,
-        help="Expected exact round count (0..N-1) per binary when combining a slot",
+        help="Expected exact round count (0..N-1) per binary when combining or loading slots",
     )
     parser.add_argument("--out", help="Output slot JSON path for --combine-slot")
     parser.add_argument("--json", nargs="+", default=[], help="Combined slot JSON file(s) to merge/render")
@@ -2030,7 +2251,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.json:
         die("specify --selftest, --combine-slot, or --json <slot.json ...>")
 
-    slots = [load_slot(p) for p in args.json]
+    slots = [load_slot(p, expected_rounds=args.expected_rounds) for p in args.json]
     merged = merge_slots(slots)
     md = render_markdown(merged)
 

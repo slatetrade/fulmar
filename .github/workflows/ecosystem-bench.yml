@@ -85,37 +85,42 @@ jobs:
             echo "::endgroup::"
           done
 
+          assert_absent() {
+            local pattern="$1"
+            local text="$2"
+            local err_msg="$3"
+            local flag="$4"
+            local rc=0
+            grep "$flag" "$pattern" <<< "$text" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::${err_msg}"
+              exit 1
+            elif [ "$rc" -ne 1 ]; then
+              echo "::error::grep failed (${rc}) while checking: ${err_msg}"
+              exit 1
+            fi
+          }
+
           swar_tree="$(cargo tree --locked --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
           test -n "$swar_tree"
-          if printf '%s\n' "$swar_tree" | grep -q 'memspan'; then
-            echo "::error::memspan leaked into bench-h1-swar dependency graph"
-            exit 1
-          fi
+          assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
           echo "bench-h1-swar: 0 memspan dependencies verified"
 
           scalar_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
           test -n "$scalar_tree"
-          if printf '%s\n' "$scalar_tree" | grep -q 'httparse feature'; then
-            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
-            exit 1
-          fi
+          assert_absent 'httparse feature' "$scalar_tree" "std/default feature leaked into bench-httparse-scalar dependency graph" "-q"
           echo "bench-httparse-scalar: no_std scalar httparse verified"
 
           h1_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
           test -n "$h1_tree"
-          if printf '%s\n' "$h1_tree" | grep -q 'picohttpparser-sys feature'; then
-            echo "::error::picohttpparser-sys sse4/default feature enabled in bench-h1"
-            exit 1
-          fi
+          assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
+
           if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
             pico_lib="$(find ecosystem-bench/bench-h1/target/debug/build -name 'libpicohttpparser.a' -print -quit)"
             test -n "$pico_lib"
             pico_disasm="$(objdump -d "$pico_lib")"
             test -n "$pico_disasm"
-            if printf '%s\n' "$pico_disasm" | grep -qi 'pcmpestri'; then
-              echo "::error::picohttpparser compiled with SSE4.2 pcmpestri instruction in ${pico_lib}"
-              exit 1
-            fi
+            assert_absent 'pcmpestri' "$pico_disasm" "picohttpparser compiled with SSE4.2 pcmpestri instruction in ${pico_lib}" "-qi"
             echo "bench-h1: scalar picohttpparser object verified (${pico_lib})"
           fi
 
@@ -148,6 +153,22 @@ jobs:
           unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS
           export CFLAGS_x86_64_unknown_linux_gnu="-mno-sse4.2"
 
+          assert_absent() {
+            local pattern="$1"
+            local text="$2"
+            local err_msg="$3"
+            local flag="$4"
+            local rc=0
+            grep "$flag" "$pattern" <<< "$text" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::${err_msg}"
+              exit 1
+            elif [ "$rc" -ne 1 ]; then
+              echo "::error::grep failed (${rc}) while checking: ${err_msg}"
+              exit 1
+            fi
+          }
+
           mkdir -p raw-json out-json
           rustc_ver="$(rustc --version)"
           suites_filter="${BENCH_SUITES:-all}"
@@ -167,30 +188,21 @@ jobs:
           # Verify feature isolation and scalar Pico backend on the exact resolved builds.
           swar_tree="$(cargo tree --locked --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
           test -n "$swar_tree"
-          if printf '%s\n' "$swar_tree" | grep -q 'memspan'; then
-            echo "::error::memspan leaked into bench-h1-swar dependency graph"
-            exit 1
-          fi
+          assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
+
           scalar_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
           test -n "$scalar_tree"
-          if printf '%s\n' "$scalar_tree" | grep -q 'httparse feature'; then
-            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
-            exit 1
-          fi
+          assert_absent 'httparse feature' "$scalar_tree" "std/default feature leaked into bench-httparse-scalar dependency graph" "-q"
+
           h1_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
           test -n "$h1_tree"
-          if printf '%s\n' "$h1_tree" | grep -q 'picohttpparser-sys feature'; then
-            echo "::error::picohttpparser-sys sse4/default feature enabled in bench-h1"
-            exit 1
-          fi
+          assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
+
           pico_lib="$(find ecosystem-bench/bench-h1/target/release/build -name 'libpicohttpparser.a' -print -quit)"
           test -n "$pico_lib"
           pico_disasm="$(objdump -d "$pico_lib")"
           test -n "$pico_disasm"
-          if printf '%s\n' "$pico_disasm" | grep -qi 'pcmpestri'; then
-            echo "::error::picohttpparser compiled with SSE4.2 pcmpestri instruction in ${pico_lib}"
-            exit 1
-          fi
+          assert_absent 'pcmpestri' "$pico_disasm" "picohttpparser compiled with SSE4.2 pcmpestri instruction in ${pico_lib}" "-qi"
 
           # Phase 2: interleave isolated binaries across rounds with rotated execution order.
           time_files=()
@@ -238,7 +250,7 @@ jobs:
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
             --out "$slot_json"
-          python3 ci/ecosystem_bench.py --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 ci/ecosystem_bench.py --expected-rounds "$BENCH_ROUNDS" --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload slot JSON
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -283,6 +295,22 @@ jobs:
           case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
           unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS
 
+          assert_absent() {
+            local pattern="$1"
+            local text="$2"
+            local err_msg="$3"
+            local flag="$4"
+            local rc=0
+            grep "$flag" "$pattern" <<< "$text" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::${err_msg}"
+              exit 1
+            elif [ "$rc" -ne 1 ]; then
+              echo "::error::grep failed (${rc}) while checking: ${err_msg}"
+              exit 1
+            fi
+          }
+
           mkdir -p raw-json out-json
           rustc_ver="$(rustc --version)"
           suites_filter="${BENCH_SUITES:-all}"
@@ -302,22 +330,15 @@ jobs:
           # Verify feature isolation on the exact resolved builds.
           swar_tree="$(cargo tree --locked --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
           test -n "$swar_tree"
-          if printf '%s\n' "$swar_tree" | grep -q 'memspan'; then
-            echo "::error::memspan leaked into bench-h1-swar dependency graph"
-            exit 1
-          fi
+          assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
+
           scalar_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
           test -n "$scalar_tree"
-          if printf '%s\n' "$scalar_tree" | grep -q 'httparse feature'; then
-            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
-            exit 1
-          fi
+          assert_absent 'httparse feature' "$scalar_tree" "std/default feature leaked into bench-httparse-scalar dependency graph" "-q"
+
           h1_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
           test -n "$h1_tree"
-          if printf '%s\n' "$h1_tree" | grep -q 'picohttpparser-sys feature'; then
-            echo "::error::picohttpparser-sys sse4/default feature enabled in bench-h1"
-            exit 1
-          fi
+          assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
 
           # Phase 2: interleave isolated binaries across rounds with rotated execution order.
           time_files=()
@@ -365,7 +386,7 @@ jobs:
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
             --out "$slot_json"
-          python3 ci/ecosystem_bench.py --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 ci/ecosystem_bench.py --expected-rounds "$BENCH_ROUNDS" --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload slot JSON
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -388,8 +409,11 @@ jobs:
           pattern: ecosystem-bench-*
           merge-multiple: true
       - name: Render cross-CPU headline matrix and full tables
+        env:
+          BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
         run: |
           set -euo pipefail
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
           shopt -s nullglob
           mkdir -p report
           files=(ecosystem-bench-results/ecosystem-bench-*.json)
@@ -398,6 +422,7 @@ jobs:
             exit 1
           fi
           python3 ci/ecosystem_bench.py \
+            --expected-rounds "$BENCH_ROUNDS" \
             --json "${files[@]}" \
             --out-md report/ecosystem-bench-summary.md \
             --out-merged-json report/ecosystem-bench-merged.json \
