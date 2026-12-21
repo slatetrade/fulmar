@@ -596,17 +596,29 @@ fn priority_update_and_unknown_frames_roundtrip() {
   );
 
   // Unknown frame type (0xef) passes through cleanly for skipping (RFC 9113 §4.1).
-  let unk = RawFrame::Unknown(UnknownFrame::new(
-    0xef,
-    Flags::from_bits(0xaa),
-    sid(5),
-    b"ext",
-  ));
+  let unk =
+    RawFrame::Unknown(UnknownFrame::new(0xef, Flags::from_bits(0xaa), sid(5), b"ext").unwrap());
   let n = encode_frame(&unk, &mut buf).unwrap();
   let (_, decoded) = decode_frame(&buf[..n], DEFAULT_MAX_FRAME_SIZE).unwrap();
   assert_eq!(decoded, unk);
   assert_eq!(decoded.frame_type(), FrameType::Unknown(0xef));
   assert_eq!(decoded.stream_id(), sid(5));
+
+  // Known frame type codes MUST NOT be smuggled through UnknownFrame or FrameType::Unknown.
+  for known in [
+    0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x10,
+  ] {
+    assert_eq!(
+      UnknownFrame::new(known, Flags::EMPTY, StreamId::ZERO, &[]),
+      Err(FrameError::ProtocolError),
+      "known code {known:#x} rejected by UnknownFrame::new"
+    );
+    assert_eq!(
+      FrameHeader::new(0, FrameType::Unknown(known), Flags::EMPTY, StreamId::ZERO),
+      Err(FrameError::ProtocolError),
+      "known code {known:#x} rejected by FrameHeader::new"
+    );
+  }
 }
 
 #[test]

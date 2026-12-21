@@ -206,7 +206,9 @@ pub struct FrameHeader {
 
 impl FrameHeader {
   /// Constructs a validated frame header, rejecting `length > MAX_MAX_FRAME_SIZE`
-  /// (`16_777_215`) with [`FrameError::PayloadTooLarge`].
+  /// (`16_777_215`) with [`FrameError::PayloadTooLarge`] and non-canonical
+  /// [`FrameType::Unknown`] wrappers around known frame type codes with
+  /// [`FrameError::ProtocolError`].
   #[inline]
   pub const fn new(
     length: u32,
@@ -216,6 +218,11 @@ impl FrameHeader {
   ) -> Result<Self, FrameError> {
     if length > MAX_MAX_FRAME_SIZE {
       return Err(FrameError::PayloadTooLarge(length));
+    }
+    if let FrameType::Unknown(code) = frame_type
+      && !FrameType::from_code(code).is_unknown()
+    {
+      return Err(FrameError::ProtocolError);
     }
     Ok(Self {
       length,
@@ -906,9 +913,37 @@ pub struct UnknownFrame<'a> {
 }
 
 impl<'a> UnknownFrame<'a> {
-  /// Constructs an unknown-frame view.
+  /// Constructs an unknown-frame view, rejecting any code classified as a known
+  /// [`FrameType`] with [`FrameError::ProtocolError`] and payloads exceeding
+  /// [`MAX_MAX_FRAME_SIZE`] with [`FrameError::PayloadTooLarge`].
   #[inline]
-  pub const fn new(frame_type: u8, flags: Flags, stream_id: StreamId, payload: &'a [u8]) -> Self {
+  pub fn new(
+    frame_type: u8,
+    flags: Flags,
+    stream_id: StreamId,
+    payload: &'a [u8],
+  ) -> Result<Self, FrameError> {
+    if !FrameType::from_code(frame_type).is_unknown() {
+      return Err(FrameError::ProtocolError);
+    }
+    let len = u32::try_from(payload.len()).map_err(|_| FrameError::PayloadTooLarge(u32::MAX))?;
+    if len > MAX_MAX_FRAME_SIZE {
+      return Err(FrameError::PayloadTooLarge(len));
+    }
+    Ok(Self {
+      frame_type,
+      flags,
+      stream_id,
+      payload,
+    })
+  }
+
+  pub(crate) const fn from_decoded(
+    frame_type: u8,
+    flags: Flags,
+    stream_id: StreamId,
+    payload: &'a [u8],
+  ) -> Self {
     Self {
       frame_type,
       flags,

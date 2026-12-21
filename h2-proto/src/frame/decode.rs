@@ -100,12 +100,17 @@ pub fn decode_payload(header: FrameHeader, payload: &[u8]) -> Result<RawFrame<'_
     FrameType::PriorityUpdate => {
       decode_priority_update(header, payload).map(RawFrame::PriorityUpdate)
     }
-    FrameType::Unknown(code) => Ok(RawFrame::Unknown(UnknownFrame::new(
-      code,
-      header.flags(),
-      header.stream_id(),
-      payload,
-    ))),
+    FrameType::Unknown(code) => {
+      if !FrameType::from_code(code).is_unknown() {
+        return Err(FrameError::ProtocolError);
+      }
+      Ok(RawFrame::Unknown(UnknownFrame::from_decoded(
+        code,
+        header.flags(),
+        header.stream_id(),
+        payload,
+      )))
+    }
   }
 }
 

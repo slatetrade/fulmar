@@ -22,6 +22,11 @@ pub fn encode_header(header: FrameHeader, out: &mut [u8]) -> Result<usize, Frame
   if len > MAX_MAX_FRAME_SIZE {
     return Err(FrameError::PayloadTooLarge(len));
   }
+  if let FrameType::Unknown(code) = header.frame_type()
+    && !FrameType::from_code(code).is_unknown()
+  {
+    return Err(FrameError::ProtocolError);
+  }
   let have = out.len();
   let Some((dst, _)) = out.split_first_chunk_mut::<FRAME_HEADER_LEN>() else {
     return Err(FrameError::Buffer(BufferTooSmallDetail::new(
@@ -429,6 +434,9 @@ pub fn encode_frame(frame: &RawFrame<'_>, out: &mut [u8]) -> Result<usize, Frame
       encode_priority_update(f.prioritized_element_id(), f.priority_field_value(), out)
     }
     RawFrame::Unknown(u) => {
+      if !FrameType::from_code(u.frame_type()).is_unknown() {
+        return Err(FrameError::ProtocolError);
+      }
       let (len_u32, total) = reserve_frame(out, u.payload().len())?;
       let hdr = FrameHeader::new(
         len_u32,
