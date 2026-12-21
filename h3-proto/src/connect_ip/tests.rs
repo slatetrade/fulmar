@@ -29,6 +29,33 @@ fn connect_ip_request_and_response_validation() {
     validate_connect_ip_response([(":status", "502")]),
     Err(ConnectIpError::InvalidResponse)
   );
+  for bad_status in ["204", "205", "206"] {
+    assert_eq!(
+      validate_connect_ip_response([(":status", bad_status), ("capsule-protocol", "?1")]),
+      Err(ConnectIpError::InvalidResponse)
+    );
+  }
+  for forbidden in [
+    ("content-length", "0"),
+    ("content-type", "application/octet-stream"),
+    ("transfer-encoding", "chunked"),
+  ] {
+    assert_eq!(
+      validate_connect_ip_request([
+        (":method", "CONNECT"),
+        (":protocol", "connect-ip"),
+        (":scheme", "https"),
+        (":authority", "vpn.example"),
+        (":path", "/ip"),
+        forbidden,
+      ]),
+      Err(ConnectIpError::InvalidRequest)
+    );
+    assert_eq!(
+      validate_connect_ip_response([(":status", "200"), forbidden]),
+      Err(ConnectIpError::InvalidResponse)
+    );
+  }
 }
 
 #[test]
@@ -178,6 +205,97 @@ fn route_advertisement_codec_validates_ordering_and_versions() {
     decode_route_advertisement(&buf[..9]).next(),
     Some(Err(ConnectIpError::Truncated(_)))
   ));
+
+  // RFC 9484 §4.7.3 sequence rules on both encode and decode:
+  // 1. Overlapping / shared-endpoint same-family same-protocol ranges rejected.
+  let a = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+    6,
+  )
+  .unwrap();
+  let touching = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)),
+    6,
+  )
+  .unwrap();
+  let disjoint = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6)),
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)),
+    6,
+  )
+  .unwrap();
+  assert_eq!(
+    encode_route_advertisement([a, touching], &mut buf),
+    Err(ConnectIpError::InvalidAddressRange)
+  );
+  assert!(encode_route_advertisement([a, disjoint], &mut buf).is_ok());
+  // Manually craft touching ranges on wire -> decode must fail with InvalidAddressRange.
+  let mut bad_wire = [0u8; 64];
+  let n_a = encode_route_advertisement([a], &mut bad_wire).unwrap();
+  let n_t = encode_route_advertisement([touching], &mut bad_wire[n_a..]).unwrap();
+  let mut it = decode_route_advertisement(&bad_wire[..n_a + n_t]);
+  assert_eq!(it.next(), Some(Ok(a)));
+  assert_eq!(it.next(), Some(Err(ConnectIpError::InvalidAddressRange)));
+
+  // 2. Decreasing IP version (IPv6 before IPv4) rejected on encode and decode.
+  assert_eq!(
+    encode_route_advertisement([r6, r4], &mut buf),
+    Err(ConnectIpError::InvalidAddressRange)
+  );
+  let n_6 = encode_route_advertisement([r6], &mut bad_wire).unwrap();
+  let n_4 = encode_route_advertisement([r4], &mut bad_wire[n_6..]).unwrap();
+  let mut it_ver = decode_route_advertisement(&bad_wire[..n_6 + n_4]);
+  assert_eq!(it_ver.next(), Some(Ok(r6)));
+  assert_eq!(
+    it_ver.next(),
+    Some(Err(ConnectIpError::InvalidAddressRange))
+  );
+
+  // 3. Decreasing protocol number within same IP family rejected on encode and decode.
+  let p17 = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    17,
+  )
+  .unwrap();
+  let p6 = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+    6,
+  )
+  .unwrap();
+  assert_eq!(
+    encode_route_advertisement([p17, p6], &mut buf),
+    Err(ConnectIpError::InvalidAddressRange)
+  );
+  let n_p17 = encode_route_advertisement([p17], &mut bad_wire).unwrap();
+  let n_p6 = encode_route_advertisement([p6], &mut bad_wire[n_p17..]).unwrap();
+  let mut it_proto = decode_route_advertisement(&bad_wire[..n_p17 + n_p6]);
+  assert_eq!(it_proto.next(), Some(Ok(p17)));
+  assert_eq!(
+    it_proto.next(),
+    Some(Err(ConnectIpError::InvalidAddressRange))
+  );
+
+  // 4. Outbound wildcard protocol (0) overlapping a specific protocol rejected.
+  let wc = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 255)),
+    0,
+  )
+  .unwrap();
+  let overlap_tcp = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)),
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20)),
+    6,
+  )
+  .unwrap();
+  assert_eq!(
+    encode_route_advertisement([wc, overlap_tcp], &mut buf),
+    Err(ConnectIpError::InvalidAddressRange)
+  );
 }
 
 mod properties {

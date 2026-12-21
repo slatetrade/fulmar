@@ -73,6 +73,35 @@ fn connect_udp_request_and_response_validation() {
     validate_connect_udp_response([(":status", "200"), ("capsule-protocol", "bogus")]),
     Err(ConnectUdpError::InvalidCapsuleProtocol)
   );
+  // RFC 9297 §3.2: 204/205/206 responses and content-length/content-type/transfer-encoding forbidden.
+  for bad_status in ["204", "205", "206"] {
+    assert_eq!(
+      validate_connect_udp_response([(":status", bad_status), ("capsule-protocol", "?1")]),
+      Err(ConnectUdpError::InvalidResponse),
+      "status {bad_status} must be rejected"
+    );
+  }
+  for forbidden in [
+    ("content-length", "0"),
+    ("content-type", "application/octet-stream"),
+    ("transfer-encoding", "chunked"),
+  ] {
+    assert_eq!(
+      validate_connect_udp_request([
+        (":method", "CONNECT"),
+        (":protocol", "connect-udp"),
+        (":scheme", "https"),
+        (":authority", "proxy.example"),
+        (":path", "/.well-known/masque/udp/192.0.2.6/443/"),
+        forbidden,
+      ]),
+      Err(ConnectUdpError::InvalidRequest)
+    );
+    assert_eq!(
+      validate_connect_udp_response([(":status", "200"), forbidden]),
+      Err(ConnectUdpError::InvalidResponse)
+    );
+  }
 }
 
 #[test]
@@ -137,4 +166,34 @@ fn udp_context_payload_codec_roundtrip() {
     encode_udp_payload(b"abc", &mut buf[..3]),
     Err(ConnectUdpError::Buffer(_))
   ));
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn udp_context_zero_payload_enforces_rfc_9298_max_len() {
+  let max_ok = std::vec![0xabu8; MAX_UDP_PAYLOAD_LEN];
+  let mut out = std::vec![0u8; MAX_UDP_PAYLOAD_LEN + 8];
+  let n = encode_udp_payload(&max_ok, &mut out).unwrap();
+  assert_eq!(n, 1 + MAX_UDP_PAYLOAD_LEN);
+  let dec = decode_udp_payload(&out[..n]).unwrap();
+  assert_eq!(dec.payload().len(), MAX_UDP_PAYLOAD_LEN);
+
+  // 65,528 bytes exceeds RFC 9298 §5 limit for Context ID 0 on both encode and decode.
+  let too_big = std::vec![0xabu8; MAX_UDP_PAYLOAD_LEN + 1];
+  assert_eq!(
+    encode_udp_payload(&too_big, &mut out),
+    Err(ConnectUdpError::PayloadTooLarge)
+  );
+  let mut wire_too_big = std::vec![0u8; MAX_UDP_PAYLOAD_LEN + 2];
+  wire_too_big[0] = 0x00;
+  assert_eq!(
+    decode_udp_payload(&wire_too_big),
+    Err(ConnectUdpError::PayloadTooLarge)
+  );
+
+  // Non-zero extension Context IDs are not capped by UDP's 65,527-byte payload limit.
+  let n_ext = encode_udp_context_payload(2, &too_big, &mut out).unwrap();
+  let dec_ext = decode_udp_payload(&out[..n_ext]).unwrap();
+  assert_eq!(dec_ext.context_id(), 2);
+  assert_eq!(dec_ext.payload().len(), MAX_UDP_PAYLOAD_LEN + 1);
 }

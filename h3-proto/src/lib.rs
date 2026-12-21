@@ -72,6 +72,8 @@ pub use datagram::{DatagramError, HttpDatagram};
 
 /// RFC 9297 §3 HTTP Capsule Protocol codec and incremental Sans-I/O decoder.
 pub mod capsule;
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub use capsule::OwnedCapsuleBuf;
 pub use capsule::{
   CAPSULE_PROTOCOL_HEADER, CAPSULE_TYPE_DATAGRAM, Capsule, CapsuleDecoder, CapsuleError,
   CapsuleFilter, CapsuleHeader, CapsuleItems, DefaultCapsuleBuf,

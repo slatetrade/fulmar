@@ -135,9 +135,13 @@ where
   let mut authority_ok = false;
   let mut path_ok = false;
   let mut seen_capsule_proto = false;
+  let mut forbidden_capsule_hdr = false;
 
   for (name, value) in headers {
     scan.observe(name, value);
+    if capsule::is_forbidden_capsule_header(name) {
+      forbidden_capsule_hdr = true;
+    }
     match name {
       ":method" => is_connect = value == "CONNECT",
       ":protocol" => protocol_ok = value == PROTOCOL,
@@ -160,7 +164,7 @@ where
   scan
     .finish(MessageKind::Request)
     .map_err(|_| ConnectIpError::InvalidRequest)?;
-  if !(is_connect && protocol_ok && scheme_ok && authority_ok && path_ok) {
+  if forbidden_capsule_hdr || !(is_connect && protocol_ok && scheme_ok && authority_ok && path_ok) {
     return Err(ConnectIpError::InvalidRequest);
   }
   Ok(())
@@ -174,14 +178,16 @@ where
   let mut scan = OutboundScan::new();
   let mut status_2xx = false;
   let mut seen_capsule_proto = false;
+  let mut forbidden_capsule_hdr = false;
 
   for (name, value) in headers {
     scan.observe(name, value);
+    if capsule::is_forbidden_capsule_header(name) {
+      forbidden_capsule_hdr = true;
+    }
     match name {
       ":status" => {
-        let bytes = value.as_bytes();
-        status_2xx =
-          bytes.len() == 3 && bytes.first() == Some(&b'2') && bytes.iter().all(u8::is_ascii_digit);
+        status_2xx = capsule::is_valid_capsule_2xx_status(value);
       }
       "capsule-protocol" => {
         if seen_capsule_proto {
@@ -199,7 +205,7 @@ where
   scan
     .finish(MessageKind::Response)
     .map_err(|_| ConnectIpError::InvalidResponse)?;
-  if !status_2xx {
+  if forbidden_capsule_hdr || !status_2xx {
     return Err(ConnectIpError::InvalidResponse);
   }
   Ok(())
@@ -720,15 +726,136 @@ impl Iterator for AddressRequestIter<'_> {
   }
 }
 
+/// Enforces RFC 9484 §4.7.3 strict ordering between consecutive ranges:
+/// ascending IP version (`4 <= 6`), then ascending `ip_protocol`, then strict
+/// address separation (`prev.end < cur.start`) within the same family and
+/// protocol.
+const fn range_follows_strictly(prev: IpAddressRange, cur: IpAddressRange) -> bool {
+  match (prev.end, cur.start) {
+    (IpAddr::V4(_), IpAddr::V6(_)) => true,
+    (IpAddr::V6(_), IpAddr::V4(_)) => false,
+    (IpAddr::V4(pe), IpAddr::V4(cs)) => {
+      if prev.ip_protocol < cur.ip_protocol {
+        true
+      } else if prev.ip_protocol > cur.ip_protocol {
+        false
+      } else {
+        u32::from_be_bytes(pe.octets()) < u32::from_be_bytes(cs.octets())
+      }
+    }
+    (IpAddr::V6(pe), IpAddr::V6(cs)) => {
+      if prev.ip_protocol < cur.ip_protocol {
+        true
+      } else if prev.ip_protocol > cur.ip_protocol {
+        false
+      } else {
+        u128::from_be_bytes(pe.octets()) < u128::from_be_bytes(cs.octets())
+      }
+    }
+  }
+}
+
+/// Checks whether IPv4 range `[s, e]` overlaps any already-encoded IPv4
+/// wildcard (`ip_protocol == 0`) range in `encoded_wc` (`10`-byte records).
+fn overlaps_v4_wildcard(encoded_wc: &[u8], s: u32, e: u32) -> bool {
+  let mut pos = 0usize;
+  while pos.saturating_add(10) <= encoded_wc.len() {
+    let ws = encoded_wc
+      .get(pos.saturating_add(1)..pos.saturating_add(5))
+      .and_then(|b| <[u8; 4]>::try_from(b).ok())
+      .map(u32::from_be_bytes);
+    let we = encoded_wc
+      .get(pos.saturating_add(5)..pos.saturating_add(9))
+      .and_then(|b| <[u8; 4]>::try_from(b).ok())
+      .map(u32::from_be_bytes);
+    if let (Some(ws), Some(we)) = (ws, we)
+      && s <= we
+      && e >= ws
+    {
+      return true;
+    }
+    pos = pos.saturating_add(10);
+  }
+  false
+}
+
+/// Checks whether IPv6 range `[s, e]` overlaps any already-encoded IPv6
+/// wildcard (`ip_protocol == 0`) range in `encoded_wc` (`34`-byte records).
+fn overlaps_v6_wildcard(encoded_wc: &[u8], s: u128, e: u128) -> bool {
+  let mut pos = 0usize;
+  while pos.saturating_add(34) <= encoded_wc.len() {
+    let ws = encoded_wc
+      .get(pos.saturating_add(1)..pos.saturating_add(17))
+      .and_then(|b| <[u8; 16]>::try_from(b).ok())
+      .map(u128::from_be_bytes);
+    let we = encoded_wc
+      .get(pos.saturating_add(17)..pos.saturating_add(33))
+      .and_then(|b| <[u8; 16]>::try_from(b).ok())
+      .map(u128::from_be_bytes);
+    if let (Some(ws), Some(we)) = (ws, we)
+      && s <= we
+      && e >= ws
+    {
+      return true;
+    }
+    pos = pos.saturating_add(34);
+  }
+  false
+}
+
 /// Encodes an RFC 9484 §4.7.3 `ROUTE_ADVERTISEMENT` capsule payload (`0x03`)
 /// into `out`, returning bytes written.
+///
+/// Enforces ascending `(ip_version, ip_protocol)` ordering, strict address
+/// separation (`prev.end < cur.start`) within each group, and rejects
+/// outbound overlaps between wildcard (`ip_protocol == 0`) and specific
+/// protocols of the same address family.
 pub fn encode_route_advertisement<I>(ranges: I, out: &mut [u8]) -> Result<usize, ConnectIpError>
 where
   I: IntoIterator<Item = IpAddressRange>,
 {
   let mut at = 0usize;
   let out_len = out.len();
+  let mut prev: Option<IpAddressRange> = None;
+  let mut v4_wc_end = 0usize;
+  let mut v6_wc_start: Option<usize> = None;
+  let mut v6_wc_end = 0usize;
   for range in ranges {
+    if let Some(p) = prev
+      && !range_follows_strictly(p, range)
+    {
+      return Err(ConnectIpError::InvalidAddressRange);
+    }
+    match (range.start, range.end) {
+      (IpAddr::V4(s), IpAddr::V4(e)) => {
+        if range.ip_protocol != 0 && v4_wc_end > 0 {
+          let wc = out.get(..v4_wc_end).unwrap_or(&[]);
+          if overlaps_v4_wildcard(
+            wc,
+            u32::from_be_bytes(s.octets()),
+            u32::from_be_bytes(e.octets()),
+          ) {
+            return Err(ConnectIpError::InvalidAddressRange);
+          }
+        }
+      }
+      (IpAddr::V6(s), IpAddr::V6(e)) => {
+        if range.ip_protocol != 0
+          && let Some(start) = v6_wc_start
+          && v6_wc_end > start
+        {
+          let wc = out.get(start..v6_wc_end).unwrap_or(&[]);
+          if overlaps_v6_wildcard(
+            wc,
+            u128::from_be_bytes(s.octets()),
+            u128::from_be_bytes(e.octets()),
+          ) {
+            return Err(ConnectIpError::InvalidAddressRange);
+          }
+        }
+      }
+      _ => return Err(ConnectIpError::InvalidAddressRange),
+    }
     let rec_len = range.encoded_len();
     let end = at
       .checked_add(rec_len)
@@ -753,6 +880,9 @@ where
         if let Some(proto) = dst.get_mut(9) {
           *proto = range.ip_protocol;
         }
+        if range.ip_protocol == 0 {
+          v4_wc_end = end;
+        }
       }
       (IpAddr::V6(s), IpAddr::V6(e)) => {
         let Some(ver) = dst.get_mut(0) else {
@@ -770,9 +900,14 @@ where
         if let Some(proto) = dst.get_mut(33) {
           *proto = range.ip_protocol;
         }
+        if range.ip_protocol == 0 {
+          v6_wc_start.get_or_insert(at);
+          v6_wc_end = end;
+        }
       }
       _ => return Err(ConnectIpError::InvalidAddressRange),
     }
+    prev = Some(range);
     at = end;
   }
   Ok(at)
@@ -784,6 +919,7 @@ where
 pub struct RouteAdvertisementIter<'a> {
   payload: &'a [u8],
   pos: usize,
+  prev: Option<IpAddressRange>,
   failed: bool,
 }
 
@@ -794,6 +930,7 @@ pub const fn decode_route_advertisement(payload: &[u8]) -> RouteAdvertisementIte
   RouteAdvertisementIter {
     payload,
     pos: 0,
+    prev: None,
     failed: false,
   }
 }
@@ -806,9 +943,7 @@ impl Iterator for RouteAdvertisementIter<'_> {
       return None;
     }
     let rest = self.payload.get(self.pos..).unwrap_or(&[]);
-    let Some(&version) = rest.first() else {
-      return None;
-    };
+    let &version = rest.first()?;
     let parsed = match version {
       4 => {
         if rest.len() < 10 {
@@ -854,6 +989,13 @@ impl Iterator for RouteAdvertisementIter<'_> {
     };
     match parsed {
       Ok((consumed, range)) => {
+        if let Some(prev) = self.prev
+          && !range_follows_strictly(prev, range)
+        {
+          self.failed = true;
+          return Some(Err(ConnectIpError::InvalidAddressRange));
+        }
+        self.prev = Some(range);
         self.pos = self.pos.saturating_add(consumed);
         Some(Ok(range))
       }

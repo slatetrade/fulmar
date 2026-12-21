@@ -118,6 +118,32 @@ fn incremental_decoder_rejects_oversize_recognized_and_truncated_fin() {
   assert!(matches!(dec3.fin(), Err(CapsuleError::Truncated(_))));
 }
 
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[test]
+fn heap_decoder_new_with_usize_max_never_panics() {
+  // Constructing with `usize::MAX` must not eagerly allocate or panic.
+  let mut dec = CapsuleDecoder::new(CapsuleFilter::DatagramOnly, usize::MAX);
+  let mut wire = [0u8; 32];
+  let n = encode_datagram_capsule(b"hello", &mut wire).unwrap();
+  // Contiguous fast path decodes without allocating.
+  {
+    let mut items = dec.feed(&wire[..n]);
+    let cap = items.next().unwrap().unwrap();
+    assert_eq!(cap.payload(), b"hello");
+    assert!(items.next().unwrap().is_none());
+  }
+  // Split delivery of a small capsule grows fallibly and succeeds.
+  let mut got = std::vec::Vec::new();
+  for chunk in wire[..n].chunks(1) {
+    let mut items = dec.feed(chunk);
+    while let Some(cap) = items.next().unwrap() {
+      got.extend_from_slice(cap.payload());
+    }
+  }
+  assert_eq!(got, b"hello");
+  assert_eq!(dec.fin(), Ok(()));
+}
+
 mod properties {
   use super::*;
   use proptest::prelude::*;

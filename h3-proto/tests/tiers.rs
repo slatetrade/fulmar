@@ -3165,6 +3165,19 @@ fn bare_tier_http_datagrams_capsule_connect_udp_and_ip() {
     .open_request(sid, &udp_req[..])
     .expect("open_request");
   server.provide_stream(StreamRole::Request, sid);
+  // Deliver the client's connect-udp request HEADERS so the server knows the
+  // request defines RFC 9297 datagram semantics (RFC 9297 §2).
+  let mut req_wire = [0u8; 256];
+  let req_len = {
+    let tx = client.poll_transmit().expect("connect-udp HEADERS");
+    let n = tx.bytes().len();
+    req_wire[..n].copy_from_slice(tx.bytes());
+    n
+  };
+  let _ = client.poll_transmit();
+  if let Ok(mut frames) = server.handle_stream(sid, &req_wire[..req_len], &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
 
   // Zero-alloc encode_datagram -> handle_datagram carrying Context ID 0 UDP payload.
   let mut udp_pkt = [0u8; 32];

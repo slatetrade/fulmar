@@ -1098,6 +1098,22 @@ impl<B> TxRing<'_, B> {
     }
   }
 
+  /// Whether the in-flight head slot is the `ControlOut` setup transmit
+  /// carrying our local `SETTINGS` AND the driver has reported writing all of
+  /// its bytes via [`consume`](Self::consume).
+  pub(crate) fn front_control_setup_completed(&self) -> bool {
+    let Some(front) = self.front else {
+      return false;
+    };
+    let Some(slot) = self.slots.get(self.head) else {
+      return false;
+    };
+    !slot.tombstone
+      && slot.setup_role == Some(StreamRole::ControlOut)
+      && front.consume_seen
+      && front.consumed >= slot_total(slot)
+  }
+
   /// Whether a transmit is currently held in `front`.
   pub(crate) const fn has_front(&self) -> bool {
     self.front.is_some()

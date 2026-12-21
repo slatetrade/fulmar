@@ -235,7 +235,7 @@ struct SfBoolParser<'a> {
   pos: usize,
 }
 
-impl<'a> SfBoolParser<'a> {
+impl SfBoolParser<'_> {
   #[inline]
   fn peek(&self) -> Option<u8> {
     self.bytes.get(self.pos).copied()
@@ -440,9 +440,141 @@ impl CapsuleFilter {
   }
 }
 
+/// Returns `true` when `name` is an HTTP field forbidden on Capsule Protocol
+/// messages by RFC 9297 §3.2 (`content-length`, `content-type`,
+/// `transfer-encoding`).
+#[inline]
+pub(crate) fn is_forbidden_capsule_header(name: &str) -> bool {
+  matches!(
+    name,
+    "content-length" | "content-type" | "transfer-encoding"
+  )
+}
+
+/// Returns `true` when `status` is a `2xx` status code eligible to establish a
+/// Capsule Protocol stream per RFC 9297 §3.2 (`200..=299` excluding `204`,
+/// `205`, and `206`).
+#[inline]
+pub(crate) fn is_valid_capsule_2xx_status(status: &str) -> bool {
+  let bytes = status.as_bytes();
+  bytes.len() == 3
+    && bytes.first() == Some(&b'2')
+    && bytes.iter().all(u8::is_ascii_digit)
+    && status != "204"
+    && status != "205"
+    && status != "206"
+}
+
+/// Lazily growing heap buffer for [`CapsuleDecoder::new`] that never panics on
+/// huge `max_payload_len` ceilings and grows fallibly via `try_reserve_exact`
+/// only when split recognized capsule bytes arrive.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub struct OwnedCapsuleBuf {
+  buf: std::vec::Vec<u8>,
+  max_len: usize,
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl OwnedCapsuleBuf {
+  /// Constructs an empty lazy buffer capped at `max_len` bytes without
+  /// allocating upfront.
+  #[inline]
+  pub const fn new(max_len: usize) -> Self {
+    Self {
+      buf: std::vec::Vec::new(),
+      max_len,
+    }
+  }
+
+  /// Configured maximum payload capacity in bytes.
+  #[inline]
+  pub const fn max_len(&self) -> usize {
+    self.max_len
+  }
+}
+
+/// Crate-private storage contract for [`CapsuleDecoder`], supporting fixed
+/// borrowed slices (`&mut [u8]`), fixed `Vec<u8>`, and lazy fallible
+/// `OwnedCapsuleBuf`.
+pub(crate) trait CapsuleBuf {
+  fn max_cap(&self) -> usize;
+  fn ensure_writable(&mut self, len: usize) -> Result<&mut [u8], CapsuleError>;
+  fn as_slice(&self) -> &[u8];
+}
+
+impl CapsuleBuf for &mut [u8] {
+  #[inline]
+  fn max_cap(&self) -> usize {
+    self.len()
+  }
+
+  #[inline]
+  fn ensure_writable(&mut self, len: usize) -> Result<&mut [u8], CapsuleError> {
+    if len > self.len() {
+      return Err(CapsuleError::PayloadTooLarge);
+    }
+    Ok(self)
+  }
+
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    self
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl CapsuleBuf for std::vec::Vec<u8> {
+  #[inline]
+  fn max_cap(&self) -> usize {
+    self.len()
+  }
+
+  #[inline]
+  fn ensure_writable(&mut self, len: usize) -> Result<&mut [u8], CapsuleError> {
+    if len > self.len() {
+      return Err(CapsuleError::PayloadTooLarge);
+    }
+    Ok(self.as_mut_slice())
+  }
+
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    self.as_slice()
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl CapsuleBuf for OwnedCapsuleBuf {
+  #[inline]
+  fn max_cap(&self) -> usize {
+    self.max_len
+  }
+
+  #[inline]
+  fn ensure_writable(&mut self, len: usize) -> Result<&mut [u8], CapsuleError> {
+    if len > self.max_len {
+      return Err(CapsuleError::PayloadTooLarge);
+    }
+    if len > self.buf.len() {
+      let grow = len.saturating_sub(self.buf.len());
+      self
+        .buf
+        .try_reserve_exact(grow)
+        .map_err(|_| CapsuleError::PayloadTooLarge)?;
+      self.buf.resize(len, 0);
+    }
+    Ok(self.buf.as_mut_slice())
+  }
+
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    self.buf.as_slice()
+  }
+}
+
 /// Default backing buffer for [`CapsuleDecoder`].
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-pub type DefaultCapsuleBuf<'a> = std::vec::Vec<u8>;
+pub type DefaultCapsuleBuf<'a> = OwnedCapsuleBuf;
 
 /// Default backing buffer for [`CapsuleDecoder`] on the bare `no_std` tier.
 #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
@@ -483,11 +615,23 @@ pub struct CapsuleDecoder<'a, B = DefaultCapsuleBuf<'a>> {
   docsrs,
   doc(cfg(any(feature = "std", feature = "alloc", feature = "no-atomic")))
 )]
-impl CapsuleDecoder<'static, std::vec::Vec<u8>> {
+impl CapsuleDecoder<'static, OwnedCapsuleBuf> {
   /// Creates a heap-backed capsule decoder accepting capsules matched by
   /// `filter` with payloads up to `max_payload_len` bytes.
-  pub fn new(filter: CapsuleFilter, max_payload_len: usize) -> Self {
-    Self::with_buffer(std::vec![0u8; max_payload_len], filter)
+  ///
+  /// Does not eagerly allocate `max_payload_len` bytes and never panics on
+  /// large ceilings: storage grows fallibly via `try_reserve_exact` only when
+  /// a split recognized capsule arrives.
+  pub const fn new(filter: CapsuleFilter, max_payload_len: usize) -> Self {
+    Self {
+      buf: OwnedCapsuleBuf::new(max_payload_len),
+      filter,
+      hdr_buf: [0u8; CAPSULE_HDR_CAP],
+      hdr_len: 0,
+      cur: CapsuleCur::Header,
+      failed: false,
+      _lifetime: PhantomData,
+    }
   }
 }
 
@@ -537,9 +681,10 @@ impl<'a, B> CapsuleDecoder<'a, B> {
 
   /// Feeds a chunk of HTTP/3 `DATA` bytes, returning a lending iterator over
   /// the complete recognized capsules produced from this chunk.
+  #[allow(private_bounds)]
   pub fn feed<'i>(&'i mut self, input: &'i [u8]) -> CapsuleItems<'i, 'a, B>
   where
-    B: AsRef<[u8]> + AsMut<[u8]>,
+    B: CapsuleBuf,
   {
     CapsuleItems {
       decoder: self,
@@ -556,13 +701,17 @@ pub struct CapsuleItems<'i, 'a, B> {
   pos: usize,
 }
 
-impl<'i, 'a, B> CapsuleItems<'i, 'a, B>
+#[allow(private_bounds)]
+impl<B> CapsuleItems<'_, '_, B>
 where
-  B: AsRef<[u8]> + AsMut<[u8]>,
+  B: CapsuleBuf,
 {
   /// Advances the decoder and yields the next complete recognized [`Capsule`],
   /// `Ok(None)` when `input` is exhausted, or `Err(CapsuleError)` if a
   /// recognized capsule exceeds the configured buffer ceiling.
+  // Lending iterator: yielded `Capsule` borrows either `input` or the internal
+  // reassembly buffer, so `core::iter::Iterator` cannot be implemented.
+  #[allow(clippy::should_implement_trait)]
   pub fn next(&mut self) -> Result<Option<Capsule<'_>>, CapsuleError> {
     if self.decoder.failed {
       return Err(CapsuleError::PayloadTooLarge);
@@ -581,7 +730,7 @@ where
             }
             continue;
           }
-          let cap = self.decoder.buf.as_ref().len();
+          let cap = self.decoder.buf.max_cap();
           let Ok(len) = usize::try_from(hdr.length) else {
             self.decoder.failed = true;
             return Err(CapsuleError::PayloadTooLarge);
@@ -603,6 +752,10 @@ where
             let payload = self.input.get(start..end).unwrap_or(&[]);
             return Ok(Some(Capsule::new(hdr.ty, payload)));
           }
+          if self.decoder.buf.ensure_writable(len).is_err() {
+            self.decoder.failed = true;
+            return Err(CapsuleError::PayloadTooLarge);
+          }
           self.decoder.cur = CapsuleCur::Payload {
             ty: hdr.ty,
             acc: 0,
@@ -618,7 +771,11 @@ where
           let src_end = self.pos.saturating_add(take);
           let acc_end = acc.saturating_add(take);
           let src = self.input.get(self.pos..src_end).unwrap_or(&[]);
-          let Some(dst) = self.decoder.buf.as_mut().get_mut(acc..acc_end) else {
+          let Ok(buf_mut) = self.decoder.buf.ensure_writable(acc_end) else {
+            self.decoder.failed = true;
+            return Err(CapsuleError::PayloadTooLarge);
+          };
+          let Some(dst) = buf_mut.get_mut(acc..acc_end) else {
             self.decoder.failed = true;
             return Err(CapsuleError::PayloadTooLarge);
           };
@@ -627,7 +784,7 @@ where
           let rem = remaining.saturating_sub(take);
           if rem == 0 {
             self.decoder.cur = CapsuleCur::Header;
-            let payload = self.decoder.buf.as_ref().get(..acc_end).unwrap_or(&[]);
+            let payload = self.decoder.buf.as_slice().get(..acc_end).unwrap_or(&[]);
             return Ok(Some(Capsule::new(ty, payload)));
           }
           self.decoder.cur = CapsuleCur::Payload {

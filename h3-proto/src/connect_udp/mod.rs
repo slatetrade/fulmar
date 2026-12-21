@@ -25,6 +25,10 @@ pub const PROTOCOL: &str = "connect-udp";
 /// RFC 9298 §5 Context ID for proxied UDP payloads (`0`).
 pub const CONTEXT_ID_UDP: u64 = 0;
 
+/// Maximum UDP payload byte length permitted for Context ID `0` per RFC 9298
+/// §5 (`65_527` bytes = max 16-bit UDP length minus the 8-byte UDP header).
+pub const MAX_UDP_PAYLOAD_LEN: usize = 65_527;
+
 /// RFC 9298 §3.1 well-known default URI template prefix.
 const WELL_KNOWN_UDP_PREFIX: &str = "/.well-known/masque/udp/";
 
@@ -46,6 +50,9 @@ pub enum ConnectUdpError {
   /// A `capsule-protocol` header was duplicated or did not carry `?1`.
   #[error("invalid or unsupported Capsule-Protocol header")]
   InvalidCapsuleProtocol,
+  /// A Context ID `0` UDP payload exceeded RFC 9298 §5's `65_527`-byte limit.
+  #[error("UDP payload exceeds RFC 9298 maximum of 65527 bytes")]
+  PayloadTooLarge,
   /// Input ended mid-Context-ID varint.
   #[error(transparent)]
   Truncated(#[from] TruncatedDetail),
@@ -127,9 +134,13 @@ where
   let mut authority_ok = false;
   let mut path_ok = false;
   let mut seen_capsule_proto = false;
+  let mut forbidden_capsule_hdr = false;
 
   for (name, value) in headers {
     scan.observe(name, value);
+    if capsule::is_forbidden_capsule_header(name) {
+      forbidden_capsule_hdr = true;
+    }
     match name {
       ":method" => is_connect = value == "CONNECT",
       ":protocol" => protocol_ok = value == PROTOCOL,
@@ -152,7 +163,7 @@ where
   scan
     .finish(MessageKind::Request)
     .map_err(|_| ConnectUdpError::InvalidRequest)?;
-  if !(is_connect && protocol_ok && scheme_ok && authority_ok && path_ok) {
+  if forbidden_capsule_hdr || !(is_connect && protocol_ok && scheme_ok && authority_ok && path_ok) {
     return Err(ConnectUdpError::InvalidRequest);
   }
   Ok(())
@@ -160,8 +171,10 @@ where
 
 /// Validates an RFC 9298 `connect-udp` 2xx response's header pairs.
 ///
-/// Enforces full RFC 9114 response structure, a `2xx` `:status`, and (if
-/// present) a single `capsule-protocol` header parsing as RFC 8941 `?1`.
+/// Enforces full RFC 9114 response structure, a capsule-eligible `2xx`
+/// `:status` (excluding `204`, `205`, and `206` per RFC 9297 §3.2), absence of
+/// `content-length` / `content-type` / `transfer-encoding`, and (if present) a
+/// single `capsule-protocol` header parsing as RFC 8941 `?1`.
 pub fn validate_connect_udp_response<'a, I>(headers: I) -> Result<(), ConnectUdpError>
 where
   I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -169,14 +182,16 @@ where
   let mut scan = OutboundScan::new();
   let mut status_2xx = false;
   let mut seen_capsule_proto = false;
+  let mut forbidden_capsule_hdr = false;
 
   for (name, value) in headers {
     scan.observe(name, value);
+    if capsule::is_forbidden_capsule_header(name) {
+      forbidden_capsule_hdr = true;
+    }
     match name {
       ":status" => {
-        let bytes = value.as_bytes();
-        status_2xx =
-          bytes.len() == 3 && bytes.first() == Some(&b'2') && bytes.iter().all(u8::is_ascii_digit);
+        status_2xx = capsule::is_valid_capsule_2xx_status(value);
       }
       "capsule-protocol" => {
         if seen_capsule_proto {
@@ -194,7 +209,7 @@ where
   scan
     .finish(MessageKind::Response)
     .map_err(|_| ConnectUdpError::InvalidResponse)?;
-  if !status_2xx {
+  if forbidden_capsule_hdr || !status_2xx {
     return Err(ConnectUdpError::InvalidResponse);
   }
   Ok(())
@@ -313,6 +328,9 @@ pub fn decode_udp_payload(input: &[u8]) -> Result<UdpPayload<'_>, ConnectUdpErro
     Err(e) => return Err(ConnectUdpError::Varint(e)),
   };
   let payload = input.get(width..).unwrap_or(&[]);
+  if context_id == CONTEXT_ID_UDP && payload.len() > MAX_UDP_PAYLOAD_LEN {
+    return Err(ConnectUdpError::PayloadTooLarge);
+  }
   Ok(UdpPayload {
     context_id,
     payload,
@@ -336,6 +354,9 @@ pub fn encode_udp_context_payload(
 ) -> Result<usize, ConnectUdpError> {
   if context_id > varint::MAX {
     return Err(ConnectUdpError::Varint(VarintError::TooLarge));
+  }
+  if context_id == CONTEXT_ID_UDP && payload.len() > MAX_UDP_PAYLOAD_LEN {
+    return Err(ConnectUdpError::PayloadTooLarge);
   }
   let id_len = varint::len_of(context_id);
   let total = id_len

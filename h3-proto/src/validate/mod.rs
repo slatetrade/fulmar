@@ -101,6 +101,9 @@ enum StatusClass {
 pub(crate) struct ValidatedSection {
   /// Whether `:method` was `CONNECT` (for request sections).
   pub(crate) is_connect: bool,
+  /// Whether `:method` was `CONNECT` and `:protocol` was present (Extended
+  /// CONNECT per RFC 8441 / RFC 9220).
+  pub(crate) is_extended_connect: bool,
   /// Whether `:status` was in the `2xx` (`200..=299`) class (for response sections).
   pub(crate) is_2xx: bool,
 }
@@ -190,6 +193,7 @@ fn validate_with(
   finish(&scan, kind)?;
   Ok(ValidatedSection {
     is_connect: scan.method == Some(true),
+    is_extended_connect: scan.method == Some(true) && scan.protocol,
     is_2xx: scan.status == Some(StatusClass::Final2xx),
   })
 }
@@ -267,6 +271,12 @@ impl OutboundScan {
   /// Whether `:method` observed in this outbound section was `CONNECT`.
   pub(crate) const fn is_connect(&self) -> bool {
     matches!(self.scan.method, Some(true))
+  }
+
+  /// Whether `:method` was `CONNECT` and `:protocol` was present (Extended
+  /// CONNECT, RFC 8441 / RFC 9220).
+  pub(crate) const fn is_extended_connect(&self) -> bool {
+    matches!(self.scan.method, Some(true)) && self.scan.protocol
   }
 
   /// Finalizes the accumulated scan for `kind`: any latched inline field-rule
