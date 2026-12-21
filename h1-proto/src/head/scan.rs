@@ -17,7 +17,7 @@
 use super::{
   LineEnd, delimit_line, delimit_line_scan, malformed,
   swar::{self, Scan, WithScan},
-  unchecked::{BoundedCursor, CursorEmptyLine, StrictStep},
+  unchecked::{BoundedCursor, CursorEmptyLine},
   validate_field_line,
   view::HeadView,
 };
@@ -504,30 +504,27 @@ pub(crate) fn scan_head_from_buffer(
           return finish_overflow_from_buffer(cursor.bounded(), input.len(), cursor.pos());
         }
 
-        match cursor.step_strict_line(
+        let Some(field) = cursor.step_strict_line(
           |rest| scan.skip_tchar(rest),
           |val_rest| scan.skip_field_content(val_rest),
-          |field| {
-            record_key_field(
-              field.name,
-              field.value,
-              FieldSpan::from_bounded(field.value_at, field.value.len()),
-              &mut key,
-            );
-            field_count = field_count.wrapping_add(1);
-          },
-        ) {
-          StrictStep::Field => {}
-          StrictStep::Partial => break,
-          StrictStep::Invalid => {
-            return finish_invalid_from_buffer(
-              cursor.bounded(),
-              input.len(),
-              cursor.pos(),
-              field_count == 0,
-            );
+        ) else {
+          if cursor.is_at_end() {
+            break;
           }
-        }
+          return finish_invalid_from_buffer(
+            cursor.bounded(),
+            input.len(),
+            cursor.pos(),
+            field_count == 0,
+          );
+        };
+        record_key_field(
+          field.name,
+          field.value,
+          FieldSpan::from_bounded(field.value_at, field.value.len()),
+          &mut key,
+        );
+        field_count = field_count.wrapping_add(1);
       }
 
       if input.len() >= MAX_HEAD_BYTES {
@@ -633,30 +630,25 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
           return finish_overflow_head_block(head, cursor.pos());
         }
 
-        match cursor.step_strict_line(
+        let Some(field) = cursor.step_strict_line(
           |rest| scan.skip_tchar(rest),
           |val_rest| scan.skip_field_content(val_rest),
-          |field| {
-            record_key_field(
-              field.name,
-              field.value,
-              FieldSpan::from_bounded(field.value_at, field.value.len()),
-              &mut key,
-            );
-            field_count = field_count.wrapping_add(1);
-          },
-        ) {
-          StrictStep::Field => {}
-          StrictStep::Partial => {
+        ) else {
+          if cursor.is_at_end() {
             return Err(malformed(
               head.len(),
               "head does not end with an empty line",
             ));
           }
-          StrictStep::Invalid => {
-            return finish_invalid_head_block(head, cursor.pos(), field_count == 0);
-          }
-        }
+          return finish_invalid_head_block(head, cursor.pos(), field_count == 0);
+        };
+        record_key_field(
+          field.name,
+          field.value,
+          FieldSpan::from_bounded(field.value_at, field.value.len()),
+          &mut key,
+        );
+        field_count = field_count.wrapping_add(1);
       }
     }
   }
