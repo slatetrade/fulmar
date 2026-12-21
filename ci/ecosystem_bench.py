@@ -4,8 +4,9 @@
 Run by `.github/workflows/ecosystem-bench.yml` after the isolated benchmark
 binaries (`bench-h1`, `bench-h1-swar`, `bench-httparse-scalar`,
 `bench-semantics`, `bench-qpack`) emit timing and allocation JSON files.
-Python 3.9+ stdlib only; `--selftest` verifies combination, grouping, ranking,
-cross-CPU matrix rendering, and fail-closed refusal checks on synthetic fixtures.
+Python 3.11+ stdlib only (`tomllib` required for verified manifest provenance);
+`--selftest` verifies combination, grouping, ranking, cross-CPU matrix
+rendering, and fail-closed refusal checks on synthetic fixtures.
 """
 
 from __future__ import annotations
@@ -34,8 +35,8 @@ MIN_VALID_ROUND_NS = 20_000_000
 MIN_VALID_ROUND_MS = 20.0
 MIN_ROUND_MS_TOL = 0.002
 
-BINARY_SCHEMA_VERSION = 3
-SLOT_SCHEMA_VERSION = 7
+BINARY_SCHEMA_VERSION = 4
+SLOT_SCHEMA_VERSION = 8
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -1232,42 +1233,25 @@ def parse_workspace_memspan_spec(manifest_path: str | None) -> dict[str, str] | 
         die(f"cannot read workspace manifest `{manifest_path}`: {exc}")
 
     ctx = f"workspace manifest `{manifest_path}`"
-    if tomllib is not None:
-        try:
-            doc = tomllib.loads(text)
-        except Exception as exc:
-            die(f"invalid TOML in {ctx}: {exc}")
-        deps = doc.get("workspace", {}).get("dependencies", {})
-        if not isinstance(deps, dict) or "memspan" not in deps:
-            die(f"{ctx} lacks `[workspace.dependencies].memspan`")
-        entry = deps["memspan"]
-        if isinstance(entry, str):
-            return _validate_memspan_spec_dict({"version"}, {"version": entry}, ctx)
-        if isinstance(entry, dict):
-            spec: dict[str, str] = {}
-            for key in ("git", "rev", "version"):
-                if key in entry:
-                    spec[key] = require_str(entry[key], f"{ctx} memspan.{key}", nonempty=True)
-            return _validate_memspan_spec_dict(set(entry.keys()), spec, ctx)
-        die(f"unsupported memspan dependency entry in {ctx}: {entry!r}")
-
-    # Fallback parser for Python 3.9/3.10 without tomllib.
-    for raw_line in text.splitlines():
-        line = _strip_toml_comment(raw_line).strip()
-        if line.startswith("memspan") and "=" in line:
-            rhs = line.split("=", 1)[1].strip()
-            if rhs.startswith('"') and rhs.endswith('"'):
-                return _validate_memspan_spec_dict({"version"}, {"version": rhs[1:-1]}, ctx)
-            if rhs.startswith("{") and rhs.endswith("}"):
-                inner = rhs[1:-1]
-                raw_keys = set(re.findall(r"\b([a-zA-Z0-9_-]+)\s*=", inner))
-                spec = {}
-                for key in ("git", "rev", "version"):
-                    m = re.search(rf'\b{key}\s*=\s*"([^"]+)"', inner)
-                    if m:
-                        spec[key] = m.group(1)
-                return _validate_memspan_spec_dict(raw_keys, spec, ctx)
-    die(f"{ctx} lacks `[workspace.dependencies].memspan`")
+    if tomllib is None:
+        die(f"{ctx}: --workspace-manifest verification requires Python 3.11+ with stdlib `tomllib`")
+    try:
+        doc = tomllib.loads(text)
+    except Exception as exc:
+        die(f"invalid TOML in {ctx}: {exc}")
+    deps = doc.get("workspace", {}).get("dependencies", {})
+    if not isinstance(deps, dict) or "memspan" not in deps:
+        die(f"{ctx} lacks `[workspace.dependencies].memspan`")
+    entry = deps["memspan"]
+    if isinstance(entry, str):
+        return _validate_memspan_spec_dict({"version"}, {"version": entry}, ctx)
+    if isinstance(entry, dict):
+        spec: dict[str, str] = {}
+        for key in ("git", "rev", "version"):
+            if key in entry:
+                spec[key] = require_str(entry[key], f"{ctx} memspan.{key}", nonempty=True)
+        return _validate_memspan_spec_dict(set(entry.keys()), spec, ctx)
+    die(f"unsupported memspan dependency entry in {ctx}: {entry!r}")
 
 
 def validate_resolved_version_label(
@@ -1402,14 +1386,89 @@ def validate_binary_declared_inventory(
         )
 
 
-def compute_feature_tree_sha256(active_features: dict[str, list[str]]) -> str:
+def compute_feature_tree_sha256(active_features: dict[str, dict[str, Any]]) -> str:
     canonical = json.dumps(active_features, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _validate_feature_source_id(source_id: str, ctx: str) -> None:
+    if source_id in ("workspace", "registry"):
+        return
+    if source_id.startswith("registry+"):
+        if len(source_id) <= len("registry+"):
+            die(f"{ctx}: empty alternate registry source {source_id!r}")
+        return
+    if source_id.startswith("git:"):
+        rest = source_id[len("git:"):]
+        if "#" not in rest:
+            die(f"{ctx}: git feature-tree source {source_id!r} lacks `#<rev>`")
+        repo_url, frag = rest.rsplit("#", 1)
+        if not repo_url or not GIT_REV_PREFIX_HEX_RE.match(frag):
+            die(f"{ctx}: invalid git feature-tree source {source_id!r}")
+        return
+    die(f"{ctx}: unsupported feature-tree source identity {source_id!r}")
+
+
+def _cross_check_tree_entry_against_lock(
+    pkg: str,
+    entry: dict[str, Any],
+    res_val: str,
+    ctx: str,
+) -> None:
+    lock_ver_tuple, lock_src, _chk = validate_resolved_version_label(pkg, res_val, ctx)
+    lock_ver_str = res_val.split()[0]
+    tree_ver = entry["version"]
+    tree_src = entry["source"]
+    if tree_ver != lock_ver_str:
+        die(
+            f"{ctx}: active feature-tree version `{tree_ver}` for `{pkg}` disagrees with "
+            f"Cargo.lock version `{lock_ver_str}`"
+        )
+    if lock_src == "workspace":
+        if tree_src != "workspace":
+            die(
+                f"{ctx}: active feature-tree source `{tree_src}` for workspace package `{pkg}` "
+                f"disagrees with Cargo.lock workspace resolution"
+            )
+    elif lock_src == CRATES_IO_REGISTRY_SOURCE:
+        if tree_src != "registry":
+            die(
+                f"{ctx}: active feature-tree source `{tree_src}` for crates.io package `{pkg}` "
+                f"disagrees with Cargo.lock crates.io resolution"
+            )
+    elif lock_src.startswith("registry+"):
+        if tree_src not in ("registry", lock_src):
+            die(
+                f"{ctx}: active feature-tree source `{tree_src}` for registry package `{pkg}` "
+                f"disagrees with Cargo.lock source `{lock_src}`"
+            )
+    elif lock_src.startswith("git+"):
+        if not tree_src.startswith("git:"):
+            die(
+                f"{ctx}: active feature-tree source `{tree_src}` for git package `{pkg}` "
+                f"disagrees with Cargo.lock git source `{lock_src}`"
+            )
+        tree_url, tree_frag = tree_src[len("git:"):].rsplit("#", 1)
+        lock_url = lock_src[len("git+"):]
+        lock_frag = urlsplit(lock_url).fragment.strip()
+        if _canonical_git_repo_identity(tree_url) != _canonical_git_repo_identity(lock_url):
+            die(
+                f"{ctx}: active feature-tree git repo `{tree_url}` for `{pkg}` disagrees with "
+                f"Cargo.lock git repo `{lock_url}`"
+            )
+        if not lock_frag.startswith(tree_frag):
+            die(
+                f"{ctx}: active feature-tree git rev `{tree_frag}` for `{pkg}` disagrees with "
+                f"Cargo.lock commit `{lock_frag}`"
+            )
+    else:
+        die(f"{ctx}: unsupported Cargo.lock source `{lock_src}` for `{pkg}`")
+    _ = lock_ver_tuple
+
+
 def validate_binary_feature_provenance(
     binary: str,
-    active_features: dict[str, list[str]],
+    active_features: dict[str, dict[str, Any]],
     feature_sha: str,
     resolved: dict[str, str],
     ctx: str,
@@ -1436,7 +1495,7 @@ def validate_binary_feature_provenance(
                 f"{ctx}: required package `{req_pkg}` is missing from `{binary}` active feature tree"
             )
     for pkg, req_feats in sorted(rules["required_features"].items()):
-        got = set(active_features.get(pkg, []))
+        got = set(active_features.get(pkg, {}).get("features", []))
         missing_f = sorted(req_feats - got)
         if missing_f:
             die(
@@ -1444,7 +1503,7 @@ def validate_binary_feature_provenance(
                 f"{missing_f} (got {sorted(got)})"
             )
     for pkg, forbid in sorted(rules["forbidden_features"].items()):
-        got = active_features.get(pkg, [])
+        got = active_features.get(pkg, {}).get("features", [])
         if forbid == "*":
             if got:
                 die(
@@ -1458,12 +1517,13 @@ def validate_binary_feature_provenance(
                     f"{ctx}: package `{pkg}` in `{binary}` enabled forbidden feature(s) {bad}"
                 )
     if resolved:
-        for pkg in sorted(active_features.keys()):
+        for pkg, entry in sorted(active_features.items()):
             if pkg not in resolved:
                 die(
                     f"{ctx}: active feature-tree package `{pkg}` in `{binary}` is absent from "
                     "resolved Cargo.lock provenance"
                 )
+            _cross_check_tree_entry_against_lock(pkg, entry, resolved[pkg], f"{ctx} ({binary})")
 
 
 def parse_feature_tree_spec(spec: str) -> tuple[str, str]:
@@ -1476,12 +1536,34 @@ def parse_feature_tree_spec(spec: str) -> tuple[str, str]:
     return binary, path
 
 
+TREE_PKG_HEADER_RE = re.compile(r"^([^\s]+)\s+v([^\s(]+)(?:\s+\((.+)\))?$")
+
+
+def _parse_tree_source_id(loc: str | None, ctx: str) -> str:
+    if loc is None:
+        return "registry"
+    s = loc.strip()
+    if not s:
+        die(f"{ctx}: empty parenthesized package source")
+    if s.startswith("registry+"):
+        return s
+    if s.startswith(("https://", "http://", "ssh://", "git://")):
+        frag = urlsplit(s).fragment.strip()
+        if not GIT_REV_PREFIX_HEX_RE.match(frag):
+            die(f"{ctx}: git package source `{s}` lacks valid commit hash fragment `#<rev>`")
+        scheme, netloc, path = _canonical_git_repo_identity(s)
+        return f"git:{scheme}://{netloc}{path}#{frag}"
+    if s.startswith("/") or s.startswith("\\") or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\")):
+        return "workspace"
+    die(f"{ctx}: unrecognized package source `{s}` in cargo tree output")
+
+
 def parse_feature_tree(
     path: str,
     expected_root_pkg: str,
     resolved: dict[str, str],
-) -> tuple[dict[str, list[str]], str]:
-    """Parse `cargo tree --locked -e normal --prefix none --format '{p} | {f}'` output."""
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """Parse `cargo tree --locked --color never -e normal --prefix none --format '{p} | {f}'`."""
     if not os.path.isfile(path):
         die(f"feature tree file does not exist: `{path}`")
     try:
@@ -1495,10 +1577,14 @@ def parse_feature_tree(
     rules = CANONICAL_BINARY_PACKAGES[expected_root_pkg]["feature_rules"]
     forbidden_active = rules["forbidden_active"]
 
-    active_features: dict[str, list[str]] = {}
-    tracked_versions: dict[str, str] = {}
+    active_features: dict[str, dict[str, Any]] = {}
     saw_root = False
     for lineno, raw in enumerate(raw_lines, 1):
+        if "\x1b" in raw:
+            die(
+                f"ANSI escape sequence in feature tree `{path}`:{lineno}; "
+                "export `cargo tree` with `--color never`"
+            )
         line = raw.strip()
         if not line:
             continue
@@ -1510,19 +1596,22 @@ def parse_feature_tree(
                 f"(expected `<pkg> v<ver> [...] | <features>`): {raw!r}"
             )
         left, right = line.split("|", 1)
-        left_parts = left.strip().split()
-        if len(left_parts) < 2 or not left_parts[1].startswith("v"):
+        left_clean = left.strip()
+        if left_clean.endswith(" (proc-macro)"):
+            left_clean = left_clean[: -len(" (proc-macro)")].rstrip()
+        hm = TREE_PKG_HEADER_RE.match(left_clean)
+        if not hm:
             die(f"malformed package header at `{path}`:{lineno}: {left!r}")
-        pkg_name = left_parts[0]
-        pkg_ver = left_parts[1][1:]
+        pkg_name, pkg_ver, loc = hm.group(1), hm.group(2), hm.group(3)
         if not FULL_SEMVER_RE.match(pkg_ver):
             die(f"invalid package version `{pkg_ver}` at `{path}`:{lineno}")
+        source_id = _parse_tree_source_id(loc, f"`{path}`:{lineno}")
         feats = sorted({tok.strip() for tok in right.split(",") if tok.strip()})
         if not saw_root:
-            if pkg_name != expected_root_pkg or pkg_ver != "0.0.0":
+            if pkg_name != expected_root_pkg or pkg_ver != "0.0.0" or source_id != "workspace":
                 die(
-                    f"feature tree `{path}` root must be `{expected_root_pkg} v0.0.0`, "
-                    f"got `{pkg_name} v{pkg_ver}`"
+                    f"feature tree `{path}` root must be local `{expected_root_pkg} v0.0.0`, "
+                    f"got `{pkg_name} v{pkg_ver}` ({source_id})"
                 )
             saw_root = True
             continue
@@ -1532,32 +1621,18 @@ def parse_feature_tree(
                 f"dependency `{pkg_name}` (v{pkg_ver})"
             )
         if pkg_name in LOCK_CRATES_OF_INTEREST:
+            entry = {"version": pkg_ver, "source": source_id, "features": feats}
             if pkg_name in active_features:
-                if tracked_versions[pkg_name] != pkg_ver or active_features[pkg_name] != feats:
+                if active_features[pkg_name] != entry:
                     die(
                         f"conflicting active entry for `{pkg_name}` in `{path}`: "
-                        f"({tracked_versions[pkg_name]}, {active_features[pkg_name]}) vs "
-                        f"({pkg_ver}, {feats})"
+                        f"{active_features[pkg_name]} vs {entry}"
                     )
             else:
-                tracked_versions[pkg_name] = pkg_ver
-                active_features[pkg_name] = feats
+                active_features[pkg_name] = entry
 
     if not saw_root:
         die(f"feature tree `{path}` is empty")
-    if resolved:
-        for pkg_name, pkg_ver in sorted(tracked_versions.items()):
-            if pkg_name not in resolved:
-                die(
-                    f"feature tree `{path}` activates `{pkg_name}` v{pkg_ver}, which is absent "
-                    f"from resolved Cargo.lock for `{expected_root_pkg}`"
-                )
-            lock_ver = resolved[pkg_name].split()[0]
-            if lock_ver != pkg_ver:
-                die(
-                    f"feature tree `{path}` version `{pkg_ver}` for `{pkg_name}` disagrees with "
-                    f"Cargo.lock version `{lock_ver}`"
-                )
     ordered_features = dict(sorted(active_features.items()))
     fsha = compute_feature_tree_sha256(ordered_features)
     validate_binary_feature_provenance(
@@ -2445,18 +2520,33 @@ def validate_binary_version_record(raw: Any, ctx: str) -> dict[str, Any]:
     raw_af = raw["active_features"]
     if not isinstance(raw_af, dict):
         die(f"{ctx}.active_features must be a JSON object")
-    active_features: dict[str, list[str]] = {}
-    for pkg, raw_flist in raw_af.items():
+    active_features: dict[str, dict[str, Any]] = {}
+    for pkg, raw_entry in raw_af.items():
         pname = require_str(pkg, f"{ctx}.active_features key", nonempty=True)
+        if not isinstance(raw_entry, dict) or set(raw_entry.keys()) != {
+            "version",
+            "source",
+            "features",
+        }:
+            die(
+                f"{ctx}.active_features[{pname}] must be an object with exact keys "
+                "{'version', 'source', 'features'}"
+            )
+        pver = require_str(raw_entry["version"], f"{ctx}.active_features[{pname}].version", nonempty=True)
+        if not FULL_SEMVER_RE.match(pver):
+            die(f"{ctx}.active_features[{pname}].version is not valid semver: {pver!r}")
+        psrc = require_str(raw_entry["source"], f"{ctx}.active_features[{pname}].source", nonempty=True)
+        _validate_feature_source_id(psrc, f"{ctx}.active_features[{pname}].source")
+        raw_flist = raw_entry["features"]
         if not isinstance(raw_flist, list):
-            die(f"{ctx}.active_features[{pname}] must be a list of strings")
+            die(f"{ctx}.active_features[{pname}].features must be a list of strings")
         flist = [
-            require_str(f, f"{ctx}.active_features[{pname}][{fi}]", nonempty=True)
+            require_str(f, f"{ctx}.active_features[{pname}].features[{fi}]", nonempty=True)
             for fi, f in enumerate(raw_flist)
         ]
         if flist != sorted(set(flist)):
-            die(f"{ctx}.active_features[{pname}] must be sorted unique feature names: {flist!r}")
-        active_features[pname] = flist
+            die(f"{ctx}.active_features[{pname}].features must be sorted unique feature names: {flist!r}")
+        active_features[pname] = {"version": pver, "source": psrc, "features": flist}
     fsha = require_str(raw["feature_tree_sha256"], f"{ctx}.feature_tree_sha256")
     if active_features:
         if not SHA256_HEX_RE.match(fsha):
@@ -2678,7 +2768,8 @@ def load_slot(
         RUSTC_VERSION_VALID_RE.match(host["rustc_version"])
     )
     provenance_verified = (
-        host_provenance_ok
+        tomllib is not None
+        and host_provenance_ok
         and memspan_spec is not None
         and bool(all_bin_versions)
         and all(
@@ -4303,18 +4394,20 @@ def _selftest() -> int:
         assert "vs `115.00`" in md_full
         print("  ok: fully verified canonical Suite 2a run combines, loads, and scores 1/2 #1")
 
-        # 2. Unknown git_sha or rustc_version disqualifies verified status even with full lock + feature provenance (R12 #4)!
+        # 2. Unknown/unverified-build git_sha or rustc_version disqualifies verified status (R12 #4 + R13 #4)!
         for unk_label, unk_host in [
             ("unknown git_sha", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ug", sha="unknown")),
+            ("unverified-build git_sha", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ubg", sha="unverified-build")),
             ("unknown rustc_version", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ur", rustc="unknown")),
+            ("unverified-build rustc_version", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ubr", rustc="unverified-build")),
         ]:
-            s_unk, _, _, _, _ = write_2a_slot(unk_label.replace(" ", "_"), unk_host)
+            s_unk, _, _, _, _ = write_2a_slot(unk_label.replace(" ", "_").replace("-", "_"), unk_host)
             ld_unk = load_slot(s_unk, expected_rounds=3, workspace_manifest=good_manifest)
             assert ld_unk["provenance_verified"] is False, f"{unk_label} must not be verified"
             md_unk = render_markdown(merge_slots([ld_unk]))
             assert "| **Ecosystem #1 Score** | **0/0 #1** |" in md_unk
             assert "unverified provenance" in md_unk
-        print("  ok: unknown git_sha or rustc_version withholds competitive scores and A/B ratios")
+        print("  ok: unknown or unverified-build git_sha / rustc_version withholds competitive scores and A/B ratios")
 
         # 3. Active memspan in bench-h1-swar, std in bench-httparse-scalar, sse4 in Pico, or altered backend declaration MUST fail (R12 #2)!
         bad_tree_swar = write_canonical_tree(os.path.join(tmp, "swar_bad.tree"), "bench-h1-swar", swar_leak_memspan=True)
@@ -4336,13 +4429,60 @@ def _selftest() -> int:
         bad_swar_slot = os.path.join(tmp, "bad_swar_slot.json")
         with open(s_full, encoding="utf-8") as fh:
             bsj = json.load(fh)
-        bsj["binary_versions"]["bench-h1-swar"]["active_features"]["memspan"] = ["std"]
+        bsj["binary_versions"]["bench-h1-swar"]["active_features"]["memspan"] = {
+            "version": "0.1.3",
+            "source": f"git:https://github.com/al8n/memspan#{valid_memspan_rev[:16]}",
+            "features": ["std"],
+        }
         bsj["binary_versions"]["bench-h1-swar"]["feature_tree_sha256"] = compute_feature_tree_sha256(
             bsj["binary_versions"]["bench-h1-swar"]["active_features"]
         )
         with open(bad_swar_slot, "w", encoding="utf-8") as fh:
             json.dump(bsj, fh)
         expect_fail("tampered bench-h1-swar active_features with memspan rejected in load_slot", lambda: load_slot(bad_swar_slot))
+
+        # ANSI escape codes, stale git rev, or local path substitution in feature tree MUST fail (R13 #1 + #3)!
+        ansi_tree = os.path.join(tmp, "ansi.tree")
+        with open(tree_h1, encoding="utf-8") as fh:
+            ansi_text = fh.read().replace("(*)", "\x1b[1m(*)\x1b[0m")
+        with open(ansi_tree, "w", encoding="utf-8") as fh:
+            fh.write(ansi_text)
+        expect_fail(
+            "ANSI colored cargo tree output rejected",
+            lambda: write_2a_slot("ansi_tree", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-an"), h1_tree=ansi_tree),
+        )
+        stale_rev_tree = os.path.join(tmp, "stale_rev.tree")
+        with open(tree_h1, encoding="utf-8") as fh:
+            stale_text = fh.read().replace("3d5ccf1ce4539c67", "9642008a00000000")
+        with open(stale_rev_tree, "w", encoding="utf-8") as fh:
+            fh.write(stale_text)
+        expect_fail(
+            "stale git rev #9642008a in feature tree against 3d5ccf1c lockfile rejected",
+            lambda: write_2a_slot("stale_tree", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-st"), h1_tree=stale_rev_tree),
+        )
+        local_ms_tree = os.path.join(tmp, "local_ms.tree")
+        with open(tree_h1, encoding="utf-8") as fh:
+            local_text = fh.read().replace(
+                "(https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c67)",
+                "(/tmp/local-memspan)",
+            )
+        with open(local_ms_tree, "w", encoding="utf-8") as fh:
+            fh.write(local_text)
+        expect_fail(
+            "local path memspan in feature tree against git lockfile rejected",
+            lambda: write_2a_slot("local_tree", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-lt"), h1_tree=local_ms_tree),
+        )
+        # Tampered slot JSON swapping memspan source rev in active_features rejected in load_slot!
+        bad_src_slot = os.path.join(tmp, "bad_src_slot.json")
+        with open(s_full, encoding="utf-8") as fh:
+            bss = json.load(fh)
+        bss["binary_versions"]["bench-h1"]["active_features"]["memspan"]["source"] = "git:https://github.com/al8n/memspan#9642008a"
+        bss["binary_versions"]["bench-h1"]["feature_tree_sha256"] = compute_feature_tree_sha256(
+            bss["binary_versions"]["bench-h1"]["active_features"]
+        )
+        with open(bad_src_slot, "w", encoding="utf-8") as fh:
+            json.dump(bss, fh)
+        expect_fail("tampered memspan rev in slot active_features rejected in load_slot", lambda: load_slot(bad_src_slot, workspace_manifest=good_manifest))
 
         bad_decl = canonical_declared("bench-h1")
         bad_decl["picohttpparser-sys"] = "1.0.0 (sse4.2)"
@@ -4498,13 +4638,26 @@ def _selftest() -> int:
         ])
         assert m_vaes["distinct_cpu_models"] == 2
 
-        legacy_v6 = os.path.join(tmp, "legacy_v6.json")
+        quoted_path_manifest = os.path.join(tmp, "Cargo_qpath.toml")
+        with open(quoted_path_manifest, "w", encoding="utf-8") as fh:
+            fh.write('[workspace.dependencies]\nmemspan = { version = "0.1.3", "path" = "../memspan" }\n')
+        expect_fail("quoted path key alongside version rejected", lambda: parse_workspace_memspan_spec(quoted_path_manifest))
+        # Without tomllib, --workspace-manifest must fail closed (no regex TOML fallback).
+        global tomllib
+        saved_tomllib = tomllib
+        try:
+            tomllib = None
+            expect_fail("parse_workspace_memspan_spec without tomllib exits 1", lambda: parse_workspace_memspan_spec(good_manifest))
+        finally:
+            tomllib = saved_tomllib
+
+        legacy_v7 = os.path.join(tmp, "legacy_v7.json")
         with open(s_a, encoding="utf-8") as fh:
-            d6 = json.load(fh)
-        d6["schema_version"] = 6
-        with open(legacy_v6, "w", encoding="utf-8") as fh:
-            json.dump(d6, fh)
-        expect_fail("legacy schema_version=6 slot rejected", lambda: load_slot(legacy_v6))
+            d7 = json.load(fh)
+        d7["schema_version"] = 7
+        with open(legacy_v7, "w", encoding="utf-8") as fh:
+            json.dump(d7, fh)
+        expect_fail("legacy schema_version=7 slot rejected", lambda: load_slot(legacy_v7))
 
         legacy_19 = (
             "sse2,ssse3,sse4.1,sse4.2,popcnt,avx,avx2,bmi1,bmi2,"

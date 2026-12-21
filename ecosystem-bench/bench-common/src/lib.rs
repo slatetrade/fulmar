@@ -11,8 +11,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// Raw per-binary JSON schema version (v3: build-time provenance + exact 34-feature ISA detection).
-const SCHEMA_VERSION: u32 = 3;
+/// Raw per-binary JSON schema version (v4: mandatory compile-time provenance + exact 34-feature ISA detection).
+const SCHEMA_VERSION: u32 = 4;
 /// Target wall-clock duration per calibrated timing batch (>= 50 ms).
 const TARGET_BATCH: Duration = Duration::from_millis(55);
 /// Minimum acceptable duration for a calibrated timing round.
@@ -416,10 +416,12 @@ pub fn gather_host_info(
       cr.to_string()
     }
     (None, Some(cr)) => cr.to_string(),
-    (Some(ov), None) => ov.trim().to_string(),
-    (None, None) => run_cmd_stdout("rustc", &["--version"])
-      .map(|s| s.trim().to_string())
-      .unwrap_or_else(|| String::from("unknown")),
+    (Some(ov), None) => {
+      return Err(format!(
+        "--rustc `{ov}` cannot override missing compile-time compiler identity"
+      ));
+    }
+    (None, None) => String::from("unverified-build"),
   };
 
   let compiled_sha = option_env!("BENCH_BUILD_GIT_SHA")
@@ -440,10 +442,12 @@ pub fn gather_host_info(
       trimmed.to_string()
     }
     (None, Some(cs)) => cs[..12].to_string(),
-    (Some(ov), None) => ov.trim().to_string(),
-    (None, None) => run_cmd_stdout("git", &["rev-parse", "--short=12", "HEAD"])
-      .map(|s| s.trim().to_string())
-      .unwrap_or_else(|| String::from("unknown")),
+    (Some(ov), None) => {
+      return Err(format!(
+        "--git-sha `{ov}` cannot override missing compile-time Git revision"
+      ));
+    }
+    (None, None) => String::from("unverified-build"),
   };
   let runner_slot =
     slot_override.unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));

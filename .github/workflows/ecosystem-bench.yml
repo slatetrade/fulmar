@@ -73,7 +73,7 @@ jobs:
       - name: Verify all contenders compile, isolate features, and pass correctness checks
         run: |
           set -euo pipefail
-          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS
+          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
           if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
             export CFLAGS_x86_64_unknown_linux_gnu="-mno-sse4.2"
           fi
@@ -113,19 +113,28 @@ jobs:
             fi
           }
 
-          swar_tree="$(cargo tree --locked --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
+          swar_tree="$(cargo tree --locked --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
           test -n "$swar_tree"
           assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
           echo "bench-h1-swar: 0 memspan dependencies verified"
 
-          scalar_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
+          scalar_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
           test -n "$scalar_tree"
           assert_absent 'httparse feature' "$scalar_tree" "std/default feature leaked into bench-httparse-scalar dependency graph" "-q"
           echo "bench-httparse-scalar: no_std scalar httparse verified"
 
-          h1_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
+          h1_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
           test -n "$h1_tree"
           assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
+
+          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/debug/build -path '*/httparse-*/output' -print -quit)"
+          test -n "$httparse_h1_out"
+          grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"
+          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/debug/build -path '*/httparse-*/output' -print -quit)"
+          test -n "$httparse_sc_out"
+          httparse_sc_text="$(cat "$httparse_sc_out")"
+          assert_absent '^cargo:rustc-cfg=httparse_simd' "$httparse_sc_text" "httparse SIMD cfg enabled in bench-httparse-scalar (${httparse_sc_out})" "-q"
+          echo "httparse build-script SIMD cfg verified (bench-h1 ON, bench-httparse-scalar OFF)"
 
           if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
             pico_lib="$(find ecosystem-bench/bench-h1/target/debug/build -name 'libpicohttpparser.a' -print -quit)"
@@ -162,7 +171,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
-          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS
+          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
           export CFLAGS_x86_64_unknown_linux_gnu="-mno-sse4.2"
 
           assert_absent() {
@@ -195,24 +204,32 @@ jobs:
             base="${pkg//-/_}"
             echo "::group::build ${pkg} (release fat LTO)"
             cargo build --release --manifest-path "$manifest" --bins
-            cargo tree --locked -e normal --prefix none --format '{p} | {f}' --manifest-path "$manifest" > "raw-json/${base}_tree.txt"
+            cargo tree --locked --color never -e normal --prefix none --format '{p} | {f}' --manifest-path "$manifest" > "raw-json/${base}_tree.txt"
             echo "::endgroup::"
             lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
             tree_files+=("${pkg}=raw-json/${base}_tree.txt")
           done
 
           # Verify feature isolation and scalar Pico backend on the exact resolved builds.
-          swar_tree="$(cargo tree --locked --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
+          swar_tree="$(cargo tree --locked --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
           test -n "$swar_tree"
           assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
 
-          scalar_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
+          scalar_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
           test -n "$scalar_tree"
           assert_absent 'httparse feature' "$scalar_tree" "std/default feature leaked into bench-httparse-scalar dependency graph" "-q"
 
-          h1_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
+          h1_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
           test -n "$h1_tree"
           assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
+
+          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/release/build -path '*/httparse-*/output' -print -quit)"
+          test -n "$httparse_h1_out"
+          grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"
+          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/release/build -path '*/httparse-*/output' -print -quit)"
+          test -n "$httparse_sc_out"
+          httparse_sc_text="$(cat "$httparse_sc_out")"
+          assert_absent '^cargo:rustc-cfg=httparse_simd' "$httparse_sc_text" "httparse SIMD cfg enabled in bench-httparse-scalar (${httparse_sc_out})" "-q"
 
           pico_lib="$(find ecosystem-bench/bench-h1/target/release/build -name 'libpicohttpparser.a' -print -quit)"
           test -n "$pico_lib"
@@ -317,7 +334,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
-          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS
+          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 
           assert_absent() {
             local pattern="$1"
@@ -349,24 +366,32 @@ jobs:
             base="${pkg//-/_}"
             echo "::group::build ${pkg} (release fat LTO)"
             cargo build --release --manifest-path "$manifest" --bins
-            cargo tree --locked -e normal --prefix none --format '{p} | {f}' --manifest-path "$manifest" > "raw-json/${base}_tree.txt"
+            cargo tree --locked --color never -e normal --prefix none --format '{p} | {f}' --manifest-path "$manifest" > "raw-json/${base}_tree.txt"
             echo "::endgroup::"
             lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
             tree_files+=("${pkg}=raw-json/${base}_tree.txt")
           done
 
           # Verify feature isolation on the exact resolved builds.
-          swar_tree="$(cargo tree --locked --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
+          swar_tree="$(cargo tree --locked --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
           test -n "$swar_tree"
           assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
 
-          scalar_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
+          scalar_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
           test -n "$scalar_tree"
           assert_absent 'httparse feature' "$scalar_tree" "std/default feature leaked into bench-httparse-scalar dependency graph" "-q"
 
-          h1_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
+          h1_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
           test -n "$h1_tree"
           assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
+
+          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/release/build -path '*/httparse-*/output' -print -quit)"
+          test -n "$httparse_h1_out"
+          grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"
+          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/release/build -path '*/httparse-*/output' -print -quit)"
+          test -n "$httparse_sc_out"
+          httparse_sc_text="$(cat "$httparse_sc_out")"
+          assert_absent '^cargo:rustc-cfg=httparse_simd' "$httparse_sc_text" "httparse SIMD cfg enabled in bench-httparse-scalar (${httparse_sc_out})" "-q"
 
           # Phase 2: interleave isolated binaries across rounds with rotated execution order.
           time_files=()

@@ -2121,7 +2121,7 @@ fn chunked_cases(
 
   // 6. chunked_transfer::Decoder
   {
-    let mut scratch = vec![0u8; 8192];
+    let mut scratch = vec![0u8; exp_len + 1];
     out.push(BenchCase {
       meta: CaseMeta {
         suite_id: "suite2",
@@ -2134,40 +2134,41 @@ fn chunked_cases(
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "raw body std::io::Read copy",
+        scope_note: "raw body contiguous Read copy",
       },
       check: Box::new(move || {
         let mut dec = chunked_transfer::Decoder::new(raw_static);
-        let mut buf = [0u8; 4096];
-        let mut decoded = 0usize;
-        let mut hash = FNV_OFFSET;
+        let mut buf = vec![0u8; exp_len + 1];
+        let mut written = 0usize;
         loop {
           let n = dec
-            .read(&mut buf)
+            .read(&mut buf[written..])
             .map_err(|e| format!("chunked_transfer err: {e}"))?;
           if n == 0 {
             break;
           }
-          decoded += n;
-          hash = fnv1a_bytes(hash, &buf[..n]);
+          written += n;
         }
-        if decoded != exp_len || hash != exp_hash {
-          return Err(format!("chunked_transfer mismatch {decoded}/{exp_len}"));
+        if written != exp_len || bench_common::fixtures::fnv1a_slice(&buf[..written]) != exp_hash {
+          return Err(format!("chunked_transfer mismatch {written}/{exp_len}"));
         }
         Ok(())
       }),
       run: Box::new(move || {
         let mut dec = chunked_transfer::Decoder::new(black_box(raw_static));
-        let mut total = 0u64;
+        let mut written = 0usize;
         loop {
-          let n = dec.read(&mut scratch).expect("chunked_transfer");
+          let n = dec
+            .read(&mut scratch[written..])
+            .expect("chunked_transfer");
           if n == 0 {
             break;
           }
-          let out_slice = black_box(&scratch[..n]);
-          total = total.wrapping_add(out_slice.len() as u64);
+          written += n;
         }
-        total
+        assert_eq!(written, exp_len, "chunked_transfer decoded length mismatch");
+        let out_slice = black_box(&scratch[..written]);
+        out_slice.len() as u64 ^ u64::from(out_slice[0])
       }),
     });
   }

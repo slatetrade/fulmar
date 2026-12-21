@@ -20,6 +20,17 @@ fn main() {
     println!("cargo:rerun-if-env-changed={var}");
   }
 
+  for var in [
+    "CARGO_CFG_HTTPARSE_DISABLE_SIMD",
+    "CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME",
+    "CARGO_CFG_MIRI",
+  ] {
+    println!("cargo:rerun-if-env-changed={var}");
+    if env::var_os(var).is_some() {
+      panic!("bench-h1 requires httparse SIMD enabled; clear `{var}` before building");
+    }
+  }
+
   let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR set by Cargo"));
   let probe_path = out_dir.join("pico_scalar_guard.c");
   let probe_src = "\
