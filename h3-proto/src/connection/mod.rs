@@ -4666,30 +4666,6 @@ where
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   fn clear_qpack_outbound(&mut self) {}
 
-  /// Notifies the QPACK decoder that inbound stream `id` was cancelled/reset
-  /// (removing any blocked entry and queueing `StreamCancellation(id)`).
-  /// Fails the connection with `H3Error::ExcessiveLoad` if the outbound QPACK
-  /// decoder buffer cannot accept the cancellation instruction.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn qpack_cancel_inbound_stream(&mut self, id: StreamId)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    let err = self
-      .qpack_mut()
-      .and_then(|q| q.decoder.on_stream_cancelled(id).err());
-    if let Some(h3) = err {
-      self.fail(h3);
-    }
-  }
-
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn qpack_cancel_inbound_stream(&mut self, _id: StreamId)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-  }
-
   /// Releases encoder-tracked unacknowledged sections for a stream whose
   /// registration was rolled back before reaching the wire.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
@@ -5040,6 +5016,30 @@ where
       &mut self.conn_error,
       error,
     );
+  }
+
+  /// Notifies the QPACK decoder that inbound stream `id` was cancelled/reset
+  /// (removing any blocked entry and queueing `StreamCancellation(id)`).
+  /// Fails the connection with `H3Error::ExcessiveLoad` if the outbound QPACK
+  /// decoder buffer cannot accept the cancellation instruction.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn qpack_cancel_inbound_stream(&mut self, id: StreamId)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    let err = self
+      .qpack_mut()
+      .and_then(|q| q.decoder.on_stream_cancelled(id).err());
+    if let Some(h3) = err {
+      self.fail(h3);
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn qpack_cancel_inbound_stream(&mut self, _id: StreamId)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
   }
 
   /// Records a driver-assigned `id` for `role`. The driver calls this for every
@@ -5902,7 +5902,6 @@ where
     TxBuf: AsMut<[u8]>,
   {
     let removed = self.remove_stream(id);
-    self.qpack_cancel_inbound_stream(id);
     if removed.is_some() && self.tunnel_id == Some(id) {
       self.tunnel_id = None;
     }
@@ -8106,24 +8105,26 @@ where
       return self.goaway_tx.poll(control);
     }
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if run_qpack_enc
-      && let Some(enc_id) = qpack_enc_id
-      && let Some(q) = self.qpack_mut()
-      && let Some(slice) = q.encoder.out.poll()
-    {
+    if run_qpack_enc && let Some(enc_id) = qpack_enc_id {
       self.reset_signal_streak = 0;
       self.last_tx = LastTransmit::QpackEnc;
-      return Some(Transmit::new(StreamKind::Existing(enc_id), slice, false));
+      return self
+        .extras
+        .as_deref_mut()
+        .and_then(HeapExtras::qpack_mut)
+        .and_then(|q| q.encoder.out.poll())
+        .map(|slice| Transmit::new(StreamKind::Existing(enc_id), slice, false));
     }
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if run_qpack_dec
-      && let Some(dec_id) = qpack_dec_id
-      && let Some(q) = self.qpack_mut()
-      && let Some(slice) = q.decoder.out.poll()
-    {
+    if run_qpack_dec && let Some(dec_id) = qpack_dec_id {
       self.reset_signal_streak = 0;
       self.last_tx = LastTransmit::QpackDec;
-      return Some(Transmit::new(StreamKind::Existing(dec_id), slice, false));
+      return self
+        .extras
+        .as_deref_mut()
+        .and_then(HeapExtras::qpack_mut)
+        .and_then(|q| q.decoder.out.poll())
+        .map(|slice| Transmit::new(StreamKind::Existing(dec_id), slice, false));
     }
     if ring_ready {
       self.reset_signal_streak = 0;

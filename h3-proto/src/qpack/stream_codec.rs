@@ -609,7 +609,7 @@ impl DecoderStreamDecoder {
     mut on_instruction: impl FnMut(DecoderInstruction) -> Result<(), E>,
   ) -> Result<(), Result<QpackError, E>> {
     for &b in bytes {
-      let (kind, mut int) = match self.active.take() {
+      let (kind, int) = match self.active.take() {
         None => {
           if b & 0x80 != 0 {
             (DecKind::SectionAck, IntAcc::start(b, 7))
