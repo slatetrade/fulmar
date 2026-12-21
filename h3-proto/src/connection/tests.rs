@@ -17256,7 +17256,7 @@ const PUSH_TRAILERS: &[(&str, &str)] = &[("x-checksum", "ok")];
 
 fn push_promise_frame(push_id: u64, headers: &[(&str, &str)]) -> Vec<u8> {
   let mut fs = [0u8; 512];
-  let (fs_len, _) = qpack::encode_field_section_from(&headers[..], &mut fs, None).unwrap();
+  let (fs_len, _) = qpack::encode_field_section_from(headers, &mut fs, None).unwrap();
   let mut pid = [0u8; 8];
   let pid_len = varint::encode(push_id, &mut pid).unwrap();
   let mut hdr = [0u8; 16];
@@ -17772,6 +17772,12 @@ fn server_push_validation_errors_goaway_and_protocol_boundaries() {
     &[
       (":method", "GET"),
       (":scheme", "https"),
+      (":authority", ":443"),
+      (":path", "/a"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
       (":authority", "example.com"),
       (":path", "/a"),
       ("host", "other.example"),
@@ -17823,7 +17829,12 @@ fn server_push_validation_errors_goaway_and_protocol_boundaries() {
     assert!(f.next().unwrap().is_none());
   }
   assert_eq!(server.poll_event(), Some(Event::GoAway(2)));
-  // Server refuses new promises and push streams >= 2 with GoingAway, allows promised push_id 1 < 2.
+  // Server refuses ANY new promise after peer GOAWAY (even < limit), while
+  // allowing open_push_stream for previously promised push_id 1 < 2.
+  assert_eq!(
+    server.send_push_promise(req_id, 0, PUSH_PROMISE_GET),
+    Err(Error::GoingAway)
+  );
   assert_eq!(
     server.send_push_promise(req_id, 2, PUSH_PROMISE_GET),
     Err(Error::GoingAway)
@@ -18088,4 +18099,129 @@ fn server_push_batch_cancellations_unpromised_rejections_and_borrowed_guard() {
     &mut sc,
   )
   .unwrap();
+}
+
+#[test]
+fn server_push_r2_orphan_withdrawal_post_goaway_dup_fin_before_promise_and_event_correlation() {
+  let mut sc = [0u8; 512];
+
+  // 1) Resetting request stream before queued PUSH_PROMISE transmits withdraws
+  //    both the un-transmitted promise and its dependent unstarted push stream.
+  let (mut client, mut server) = setup_general_pair_for_push();
+  let req_id = StreamId::new(0);
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  server.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = server.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  client.set_max_push_id(5).unwrap();
+  let max_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = server.poll_event();
+
+  server
+    .send_push_promise(req_id, 0, PUSH_PROMISE_GET)
+    .unwrap();
+  server.open_push_stream(StreamId::new(15), 0).unwrap();
+  // Before poll_transmit runs, peer resets req_id -> queued promise AND dependent push stream withdrawn!
+  server.handle_stream_reset(req_id, H3Error::RequestCancelled.code());
+  // No push stream bytes for 15 should be transmitted; push_id 0 is no longer promised.
+  while let Some(tx) = server.poll_transmit() {
+    assert_ne!(
+      tx.kind(),
+      StreamKind::Existing(StreamId::new(15)),
+      "withdrawn dependent push stream must not transmit"
+    );
+  }
+  assert_eq!(server.push_stream_of(0), None);
+  assert_eq!(
+    server.open_push_stream(StreamId::new(19), 0),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+
+  // 2) Client receives push stream response + FIN BEFORE polling Event::PushStream
+  //    AND BEFORE first PUSH_PROMISE arrives: push_id_of survives FIN through
+  //    poll_event delivery, and delayed first PUSH_PROMISE is still delivered!
+  let (mut c2, mut s2) = setup_general_pair_for_push();
+  c2.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = c2.poll_transmit().unwrap().bytes().to_vec();
+  s2.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = s2.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  c2.set_max_push_id(5).unwrap();
+  let max_wire = c2.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s2
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = s2.poll_event();
+  s2.send_push_promise(req_id, 0, PUSH_PROMISE_GET).unwrap();
+  let promise_wire = s2.poll_transmit().unwrap().bytes().to_vec();
+  let push_sid = StreamId::new(15);
+  s2.open_push_stream(push_sid, 0).unwrap();
+  s2.send_response(push_sid, PUSH_RESPONSE_200, true).unwrap();
+  s2.finish(push_sid).unwrap();
+  let mut push_wire = Vec::new();
+  while let Some(tx) = s2.poll_transmit() {
+    for seg in tx.segments() {
+      push_wire.extend_from_slice(seg);
+    }
+  }
+  // Deliver push stream + FIN to client BEFORE poll_event() AND BEFORE PUSH_PROMISE(0).
+  {
+    let mut f = c2.handle_stream(push_sid, &push_wire, &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::Response { interim: false, .. })
+    ));
+  }
+  c2.handle_stream_fin(push_sid);
+  assert_eq!(c2.poll_event(), Some(Event::PushStream(push_sid)));
+  assert_eq!(
+    c2.push_id_of(push_sid),
+    Some(0),
+    "push_id_of must stay recoverable through poll_event even after FIN"
+  );
+  // Now deliver delayed first PUSH_PROMISE(0): MUST be delivered, not silently dropped!
+  {
+    let mut f = c2.handle_stream(req_id, &promise_wire, &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::PushPromise { push_id: 0, .. })
+    ));
+  }
+
+  // 3) Two post-GOAWAY push streams carrying the SAME Push ID: first gets
+  //    STOP_SENDING, second MUST fail with H3_ID_ERROR (RFC 9114 §6.2.2).
+  assert_eq!(c2.goaway(), Ok(Some(1)));
+  while c2.poll_transmit().is_some() {}
+  {
+    let mut f = c2
+      .handle_stream(StreamId::new(19), &[0x01, 0x02], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    c2.poll_transmit().unwrap().kind(),
+    StreamKind::StopSending {
+      id: StreamId::new(19),
+      code: H3Error::RequestCancelled.code()
+    }
+  );
+  assert_eq!(
+    c2.handle_stream(StreamId::new(23), &[0x01, 0x02], &mut sc)
+      .err(),
+    Some(H3Error::IdError)
+  );
 }

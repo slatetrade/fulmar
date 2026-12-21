@@ -788,6 +788,13 @@ struct TxMeta {
   /// `OpenUni(role)` to `Existing(id)` so GOAWAY still waits for `ControlOut` SETTINGS
   /// to drain.
   setup_role: Option<StreamRole>,
+  /// Whether this slot carries an outbound server `PUSH_PROMISE` frame on a
+  /// request stream (cleared once acknowledged on wire or purged on reset).
+  is_push_promise: bool,
+  /// Whether this slot carries the leading `[0x01][push_id]` preamble of an
+  /// outbound server push stream (used to tell whether zero bytes reached QUIC
+  /// when a dependent push stream is withdrawn).
+  is_push_preamble: bool,
 }
 
 /// Metadata for one queued transmit slot (bare tier: no refcounted body — the
@@ -802,6 +809,13 @@ struct TxMeta {
   tombstone: bool,
   /// See the heap-tier [`TxMeta::setup_role`].
   setup_role: Option<StreamRole>,
+  /// Whether this slot carries an outbound server `PUSH_PROMISE` frame on a
+  /// request stream (cleared once acknowledged on wire or purged on reset).
+  is_push_promise: bool,
+  /// Whether this slot carries the leading `[0x01][push_id]` preamble of an
+  /// outbound server push stream (used to tell whether zero bytes reached QUIC
+  /// when a dependent push stream is withdrawn).
+  is_push_preamble: bool,
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -813,7 +827,37 @@ fn empty_tx_meta() -> TxMeta {
     body: None,
     tombstone: false,
     setup_role: None,
+    is_push_promise: false,
+    is_push_preamble: false,
   }
+}
+
+/// Completion summary returned by [`TxRing::reclaim`] and
+/// [`TxRing::take_front_completion`] when a live transmit finishes writing.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TxCompletion {
+  /// Stream whose FIN-carrying transmit just completed on wire.
+  pub(crate) fin_stream: Option<StreamId>,
+  /// Request stream whose outbound `PUSH_PROMISE` transmit just completed on wire.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) push_promise_stream: Option<StreamId>,
+}
+
+/// Summary returned by [`TxRing::purge_stream`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PurgeSummary {
+  /// Whether any uncompleted transmit targeting the stream was discarded.
+  pub(crate) purged_uncompleted: bool,
+  /// Number of `PUSH_PROMISE` transmits on the stream that had already finished
+  /// writing at the ring head before the purge ran.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) completed_promises: usize,
+  /// Number of uncompleted `PUSH_PROMISE` transmits discarded before reaching QUIC.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) purged_promises: usize,
+  /// Whether the stream's push-stream preamble was purged with zero bytes sent.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) purged_unstarted_preamble: bool,
 }
 
 #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
@@ -968,26 +1012,33 @@ where
   /// Acknowledges the transmit [`poll`](Self::poll) lent last — unless a partial
   /// [`consume`](Self::consume) since then leaves part of it for `poll` to re-yield —
   /// and drops the purged slots at the head, WITHOUT lending the next transmit.
-  /// Returns `Some(id)` when the just-completed head slot carried a FIN flag on
-  /// [`StreamKind::Existing`]`(id)` so callers can retire post-FIN stream tracking
-  /// (such as server push stream bindings) only once FIN actually reached the wire.
-  pub(crate) fn reclaim(&mut self) -> Option<StreamId> {
+  /// Reports any completed FIN or `PUSH_PROMISE` stream in [`TxCompletion`].
+  pub(crate) fn reclaim(&mut self) -> TxCompletion {
     let capacity = self.capacity();
     if capacity == 0 {
-      return None;
+      return TxCompletion::default();
     }
     let head = self.head;
-    let mut finished_fin = None;
+    let mut completion = TxCompletion::default();
     match self.front {
       // A partial write still to finish: the slot stays at the head for `poll`.
-      Some(f) if f.consume_seen && f.consumed < self.front_total(head) => return None,
+      Some(f) if f.consume_seen && f.consumed < self.front_total(head) => {
+        return TxCompletion::default();
+      }
       Some(_) => {
-        if let Some(slot) = self.slots.get(head)
+        if let Some(slot) = self.slots.get_mut(head)
           && !slot.tombstone
-          && slot.fin
           && let StreamKind::Existing(sid) = slot.kind
         {
-          finished_fin = Some(sid);
+          if slot.fin {
+            completion.fin_stream = Some(sid);
+            slot.fin = false;
+          }
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          if slot.is_push_promise {
+            completion.push_promise_stream = Some(sid);
+            slot.is_push_promise = false;
+          }
         }
         self.advance_head(head, capacity);
         self.front = None;
@@ -995,7 +1046,7 @@ where
       None => {}
     }
     self.drop_head_tombstones(capacity);
-    finished_fin
+    completion
   }
 
   /// Drops any leading tombstoned slots when no transmit is in flight, freeing
@@ -1150,22 +1201,34 @@ impl<B> TxRing<'_, B> {
       && front.consumed >= slot_total(slot)
   }
 
-  /// Whether the in-flight head slot is a live FIN-carrying transmit on
-  /// [`StreamKind::Existing`]`(id)` whose bytes have all been consumed via
-  /// [`consume`](Self::consume).
-  pub(crate) fn front_finished_stream(&self) -> Option<StreamId> {
-    let front = self.front?;
-    let slot = self.slots.get(self.head)?;
+  /// Consumes and returns any FIN or `PUSH_PROMISE` completion on the in-flight
+  /// head slot once [`consume`](Self::consume) has acknowledged all of its bytes,
+  /// clearing the per-slot completion flags so [`reclaim`](Self::reclaim) will
+  /// not report the same completion twice.
+  pub(crate) fn take_front_completion(&mut self) -> TxCompletion {
+    let Some(front) = self.front else {
+      return TxCompletion::default();
+    };
+    let Some(slot) = self.slots.get_mut(self.head) else {
+      return TxCompletion::default();
+    };
+    let mut completion = TxCompletion::default();
     if !slot.tombstone
-      && slot.fin
       && front.consume_seen
       && front.consumed >= slot_total(slot)
       && let StreamKind::Existing(sid) = slot.kind
     {
-      Some(sid)
-    } else {
-      None
+      if slot.fin {
+        completion.fin_stream = Some(sid);
+        slot.fin = false;
+      }
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      if slot.is_push_promise {
+        completion.push_promise_stream = Some(sid);
+        slot.is_push_promise = false;
+      }
     }
+    completion
   }
 
   /// Whether a transmit is currently held in `front`.
@@ -1318,14 +1381,14 @@ where
   /// cleared — the already-written prefix is on the wire, but the reset abandons the
   /// stream, so the queue must yield no further `id` bytes.
   ///
-  /// Returns `true` iff any **uncompleted** same-stream transmit was discarded —
-  /// excluding an already-yielded head slot that [`reclaim`](Self::reclaim) would
-  /// simply retire (either implicitly acknowledged with `!consume_seen` or explicitly
-  /// completed via `consume` with `consumed >= slot_total`, such as a zero-byte FIN).
-  pub(crate) fn purge_stream(&mut self, id: StreamId) -> bool {
+  /// Returns a [`PurgeSummary`] reporting whether any **uncompleted** same-stream
+  /// transmit was discarded — excluding an already-yielded head slot that
+  /// [`reclaim`](Self::reclaim) would simply retire — along with any purged or
+  /// already-completed `PUSH_PROMISE` and unstarted push-preamble counts.
+  pub(crate) fn purge_stream(&mut self, id: StreamId) -> PurgeSummary {
     let capacity = self.capacity_via_mut();
     debug_assert!(capacity <= TX_N);
-    let mut purged_uncompleted = false;
+    let mut summary = PurgeSummary::default();
     let mut purged_head = false;
     for offset in 0..self.len.min(capacity) {
       let index = wrap_add(self.head, offset, capacity);
@@ -1338,10 +1401,32 @@ where
             self.front,
             Some(f) if !f.consume_seen || f.consumed >= slot_total(slot)
           );
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        let head_started = offset == 0
+          && matches!(
+            self.front,
+            Some(f) if !f.consume_seen || f.consumed > 0
+          );
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        if slot.is_push_promise {
+          slot.is_push_promise = false;
+          if head_completed {
+            summary.completed_promises = summary.completed_promises.saturating_add(1);
+          } else {
+            summary.purged_promises = summary.purged_promises.saturating_add(1);
+          }
+        }
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        if slot.is_push_preamble {
+          slot.is_push_preamble = false;
+          if !head_started {
+            summary.purged_unstarted_preamble = true;
+          }
+        }
         slot.tombstone = true;
         clear_slot_body(slot);
         if !head_completed {
-          purged_uncompleted = true;
+          summary.purged_uncompleted = true;
         }
         if offset == 0 {
           purged_head = true;
@@ -1353,7 +1438,7 @@ where
     if purged_head {
       self.front = None;
     }
-    purged_uncompleted
+    summary
   }
 
   /// Reserves the next free slot's writable buffer and metadata, calling `fill`
@@ -1388,6 +1473,11 @@ where
       StreamKind::OpenUni(role) => Some(role),
       _ => None,
     };
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    {
+      slot.is_push_promise = false;
+      slot.is_push_preamble = false;
+    }
     clear_slot_body(slot);
     self.len = self.len.saturating_add(1);
     Ok(())
@@ -1399,6 +1489,40 @@ impl<B> TxRing<'_, B>
 where
   B: AsMut<[u8]>,
 {
+  /// Enqueues an outbound server `PUSH_PROMISE` frame on `request_stream`,
+  /// tagging the slot so completion acknowledges wire transmission and a
+  /// pre-transmission purge rolls back the queued promise.
+  pub(crate) fn enqueue_push_promise<E>(
+    &mut self,
+    request_stream: StreamId,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+  ) -> Result<(), TxError<E>> {
+    self.enqueue(StreamKind::Existing(request_stream), false, fill)?;
+    let capacity = self.capacity_via_mut();
+    let idx = wrap_add(self.head, self.len.saturating_sub(1), capacity);
+    if let Some(slot) = self.slots.get_mut(idx) {
+      slot.is_push_promise = true;
+    }
+    Ok(())
+  }
+
+  /// Enqueues the leading `[0x01][push_id]` preamble of an outbound server push
+  /// stream, tagging the slot so a pre-transmission withdrawal knows whether
+  /// zero bytes reached QUIC.
+  pub(crate) fn enqueue_push_preamble<E>(
+    &mut self,
+    push_stream: StreamId,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+  ) -> Result<(), TxError<E>> {
+    self.enqueue(StreamKind::Existing(push_stream), false, fill)?;
+    let capacity = self.capacity_via_mut();
+    let idx = wrap_add(self.head, self.len.saturating_sub(1), capacity);
+    if let Some(slot) = self.slots.get_mut(idx) {
+      slot.is_push_preamble = true;
+    }
+    Ok(())
+  }
+
   /// Enqueues a **vectored** DATA transmit: `fill` writes just the DATA frame
   /// header into the slot's byte-ring workspace (returning its length) and `body`
   /// is held zero-copy as segment 1 (a cheap clone of the caller's [`DataBuf`], not
@@ -1428,6 +1552,8 @@ where
     slot.fin = fin;
     slot.tombstone = false;
     slot.setup_role = None;
+    slot.is_push_promise = false;
+    slot.is_push_preamble = false;
     slot.body = Some(body);
     self.len = self.len.saturating_add(1);
     Ok(())

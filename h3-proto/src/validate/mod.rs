@@ -639,15 +639,66 @@ impl FieldFingerprint {
   }
 }
 
-/// Returns `true` if `authority` is a syntactically plausible non-empty
-/// HTTP/3 `:authority` value without userinfo (`@`), whitespace, controls,
-/// or path/query/fragment delimiters (RFC 9114 §4.3.1 / RFC 9110 §4.2.4).
+/// Returns `true` if `authority` is a syntactically valid non-empty HTTP/3
+/// `:authority` value (`host [ ":" port ]`, RFC 3986 §3.2.2–§3.2.3 / RFC 9110
+/// §4.2.2 / RFC 9114 §4.3.1): non-empty host (including bracketed IP literals
+/// `[...]`), no userinfo (`@`), no whitespace/controls or path/query/fragment
+/// delimiters, and optional numeric port `0..=65535`.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 fn is_valid_promise_authority(authority: &str) -> bool {
-  !authority.is_empty()
-    && authority
+  if authority.is_empty()
+    || !authority
       .bytes()
       .all(|b| b > 0x20 && b < 0x7f && !matches!(b, b'@' | b'/' | b'?' | b'#'))
+  {
+    return false;
+  }
+  let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+    let Some(close) = rest.find(']') else {
+      return false;
+    };
+    let literal = rest.get(..close).unwrap_or("");
+    let after = rest.get(close.saturating_add(1)..).unwrap_or("");
+    if literal.is_empty()
+      || !literal
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'-' | b'_' | b'~' | b'%'))
+    {
+      return false;
+    }
+    if after.is_empty() {
+      (literal, None)
+    } else if let Some(p) = after.strip_prefix(':') {
+      (literal, Some(p))
+    } else {
+      return false;
+    }
+  } else {
+    if authority.bytes().any(|b| matches!(b, b'[' | b']')) {
+      return false;
+    }
+    match authority.split_once(':') {
+      Some((h, p)) => {
+        if p.contains(':') {
+          return false;
+        }
+        (h, Some(p))
+      }
+      None => (authority, None),
+    }
+  };
+  if host.is_empty() {
+    return false;
+  }
+  if let Some(p) = port {
+    if !p.bytes().all(|b| b.is_ascii_digit()) {
+      return false;
+    }
+    if !p.is_empty() && p.parse::<u16>().is_err() {
+      return false;
+    }
+  }
+  true
 }
 
 /// Validates an RFC 9114 §4.6 / §7.2.5 promised request field section in one
