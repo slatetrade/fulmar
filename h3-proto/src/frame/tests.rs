@@ -240,6 +240,22 @@ fn priority_update_codec_roundtrips_and_validates() {
     .unwrap()
     .unwrap();
   assert_eq!(partial.priority(), Priority::new(3, true).unwrap());
+
+  // Direct encoder rejects non-client-bidi request stream IDs with InvalidElementId,
+  // while push IDs are independent of stream-type low bits.
+  for bad_id in [1u64, 2, 3, 5, 6, 7] {
+    assert_eq!(
+      encode_priority_update(
+        PriorityTarget::Request(StreamId::new(bad_id)),
+        Priority::DEFAULT,
+        &mut buf,
+      ),
+      Err(FrameError::InvalidElementId)
+    );
+    assert!(
+      encode_priority_update(PriorityTarget::Push(bad_id), Priority::DEFAULT, &mut buf).is_ok()
+    );
+  }
 }
 
 mod properties {

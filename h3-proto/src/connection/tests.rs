@@ -14524,23 +14524,7 @@ fn server_origin_roundtrips_and_split_control_delivery() {
   }
   assert!(client.peer_origins().is_none());
 
-  // Server sends ORIGIN with 2 origins, delivered 1 byte at a time to client.
-  server
-    .send_origin(["https://example.com", "https://[::1]:8443"])
-    .unwrap();
-  let origin_wire = server.poll_transmit().unwrap().bytes().to_vec();
-  for &byte in &origin_wire {
-    let mut f = client
-      .handle_stream(StreamId::new(3), &[byte], &mut scratch)
-      .unwrap();
-    assert!(f.next().unwrap().is_none());
-  }
-  let ev = client.poll_event();
-  assert!(matches!(ev, Some(Event::Origin(info)) if info.count() == 2));
-  let origins: Vec<&str> = client.peer_origins().expect("peer origins").collect();
-  assert_eq!(origins, ["https://example.com", "https://[::1]:8443"]);
-
-  // Empty ORIGIN frame replaces with an explicit empty set (Some(empty)).
+  // Empty ORIGIN frame received first establishes an explicit empty Origin Set.
   server.send_origin(core::iter::empty::<&str>()).unwrap();
   let empty_wire = server.poll_transmit().unwrap().bytes().to_vec();
   {
@@ -14555,6 +14539,22 @@ fn server_origin_roundtrips_and_split_control_delivery() {
   );
   let empty: Vec<&str> = client.peer_origins().expect("empty origin set").collect();
   assert!(empty.is_empty());
+
+  // Server sends ORIGIN with 2 origins, delivered 1 byte at a time to client.
+  server
+    .send_origin(["https://example.com", "https://[::1]:8443"])
+    .unwrap();
+  let origin_wire = server.poll_transmit().unwrap().bytes().to_vec();
+  for chunk in origin_wire.chunks(1) {
+    let mut f = client
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let ev = client.poll_event();
+  assert!(matches!(ev, Some(Event::Origin(info)) if info.count() == 2));
+  let origins: Vec<&str> = client.peer_origins().expect("peer origins").collect();
+  assert_eq!(origins, ["https://example.com", "https://[::1]:8443"]);
 }
 
 #[test]
@@ -14615,25 +14615,58 @@ fn origin_role_and_malformed_rejections() {
     .err();
   assert_eq!(err, Some(H3Error::MissingSettings));
 
-  // Client receiving malformed ASCII origin -> H3_FRAME_ERROR.
+  // Client receiving truncated ORIGIN entry framing -> fatal H3_FRAME_ERROR.
   let mut client2 = Connection::<Client, General>::new();
   client2.start().unwrap();
-  let bad = [
-    0x00u8, 0x04, 0x00, 0x0c, 0x06, 0x00, 0x04, b'b', b'a', b'd', b'!',
-  ];
+  let trunc = [0x00u8, 0x04, 0x00, 0x0c, 0x05, 0x00, 0x06, b'a', b'b', b'c'];
   let err = client2
-    .handle_stream(StreamId::new(3), &bad, &mut scratch)
+    .handle_stream(StreamId::new(3), &trunc, &mut scratch)
     .err();
   assert_eq!(err, Some(H3Error::FrameError));
+
+  // Client receiving validly-delimited invalid ASCII-Origin (with path) between
+  // valid origins ignores the invalid entry and stays live (RFC 9412 §2 / RFC 8336 §2.2).
+  let mut client_skip = Connection::<Client, General>::new();
+  client_skip.start().unwrap();
+  let mut payload = Vec::new();
+  for raw in [
+    b"https://a.example".as_slice(),
+    b"https://bad.example/path",
+    b"",
+    b"https://b.example:8443",
+  ] {
+    payload.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+    payload.extend_from_slice(raw);
+  }
+  let mut hdr_buf = [0u8; 8];
+  let hlen = frame::encode_header(FrameType::Origin, payload.len() as u64, &mut hdr_buf).unwrap();
+  let mut skip_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  skip_wire.extend_from_slice(&hdr_buf[..hlen]);
+  skip_wire.extend_from_slice(&payload);
+  for chunk in skip_wire.chunks(1) {
+    let mut f = client_skip
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client_skip.is_failed());
+  assert!(matches!(
+    client_skip.poll_event(),
+    Some(Event::Origin(info)) if info.count() == 2
+  ));
+  let kept: Vec<&str> = client_skip.peer_origins().unwrap().collect();
+  assert_eq!(kept, ["https://a.example", "https://b.example:8443"]);
 
   // Client receiving ORIGIN on a request stream -> H3_FRAME_UNEXPECTED.
   let mut client3 = Connection::<Client, General>::new();
   client3.start().unwrap();
   client3.provide_stream(StreamRole::Request, StreamId::new(0));
-  let mut frames = client3
-    .handle_stream(StreamId::new(0), &[0x0c, 0x00], &mut scratch)
-    .unwrap();
-  assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  {
+    let mut frames = client3
+      .handle_stream(StreamId::new(0), &[0x0c, 0x00], &mut scratch)
+      .unwrap();
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
 
   // Server send_origin rejects invalid origin without failing the connection.
   let mut server2 = Connection::<Server, General>::new();
@@ -14681,9 +14714,9 @@ fn client_priority_update_roundtrips_and_handles_edge_cases() {
   }
 
   // Feed 1 byte at a time to test split control-stream reassembly.
-  for &byte in &wire {
+  for chunk in wire.chunks(1) {
     let mut f = server
-      .handle_stream(StreamId::new(2), &[byte], &mut scratch)
+      .handle_stream(StreamId::new(2), chunk, &mut scratch)
       .unwrap();
     assert!(f.next().unwrap().is_none());
   }
@@ -14773,10 +14806,12 @@ fn priority_update_role_placement_and_id_errors() {
   let mut server = Connection::<Server, General>::new();
   server.start().unwrap();
   server.provide_stream(StreamRole::Request, StreamId::new(0));
-  let mut frames = server
-    .handle_stream(StreamId::new(0), &frame_buf[..flen], &mut scratch)
-    .unwrap();
-  assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  {
+    let mut frames = server
+      .handle_stream(StreamId::new(0), &frame_buf[..flen], &mut scratch)
+      .unwrap();
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
 
   // Server receiving request PRIORITY_UPDATE with non-request stream ID (id=2) -> H3_ID_ERROR.
   let mut server2 = Connection::<Server, General>::new();
@@ -14870,14 +14905,299 @@ fn origin_union_is_chunk_invariant_and_empty_frame_preserves_prior_origins() {
   // 1-byte-at-a-time delivery must yield the exact same accumulated Origin Set.
   let mut c_split = Connection::<Client, General>::new();
   c_split.start().unwrap();
-  for &byte in &wire {
+  for chunk in wire.chunks(1) {
     let mut f = c_split
-      .handle_stream(StreamId::new(3), &[byte], &mut scratch)
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
       .unwrap();
     assert!(f.next().unwrap().is_none());
   }
   let split_origins: Vec<&str> = c_split.peer_origins().unwrap().collect();
   assert_eq!(split_origins, whole_origins);
+}
+
+#[test]
+fn origin_deduplicates_across_65_frames_and_when_retained_buffer_is_full() {
+  let mut scratch = [0u8; 256];
+  let mut buf = [0u8; 128];
+
+  // 65 separate ORIGIN frames all advertising the same origin (with case
+  // variants) retain a single entry and never hit ExcessiveLoad.
+  let mut c = Connection::<Client, General>::new();
+  c.start().unwrap();
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  for i in 0..65usize {
+    let origin = if i % 2 == 0 {
+      "https://a.example"
+    } else {
+      "HTTPS://A.EXAMPLE"
+    };
+    let n = origin::encode_origin_frame([origin], &mut buf).unwrap();
+    wire.extend_from_slice(&buf[..n]);
+  }
+  for chunk in wire.chunks(1) {
+    let mut f = c
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!c.is_failed());
+  let retained: Vec<&str> = c.peer_origins().unwrap().collect();
+  assert_eq!(retained, ["https://a.example"]);
+
+  // Fill retained buffer to exact 1024-byte capacity (64 distinct 14-byte
+  // origins = 64 * 16 = 1024 bytes), then send another frame repeating the
+  // first origin: must be accepted cleanly even when the buffer is 100% full.
+  let mut full = Connection::<Client, General>::new();
+  full.start().unwrap();
+  let mut full_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  for i in 0..64u8 {
+    let label = std::format!("https://o{i:02}.io");
+    assert_eq!(label.len(), 14);
+    let n = origin::encode_origin_frame([label.as_str()], &mut buf).unwrap();
+    full_wire.extend_from_slice(&buf[..n]);
+  }
+  let dup_n = origin::encode_origin_frame(["https://o00.io"], &mut buf).unwrap();
+  full_wire.extend_from_slice(&buf[..dup_n]);
+  for chunk in full_wire.chunks(7) {
+    let mut f = full
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!full.is_failed());
+  assert_eq!(full.peer_origins().unwrap().count(), 64);
+
+  // A 65th distinct valid origin overflows the retained set -> ExcessiveLoad.
+  let extra_n = origin::encode_origin_frame(["https://o99.io"], &mut buf).unwrap();
+  assert_eq!(
+    full
+      .handle_stream(StreamId::new(3), &buf[..extra_n], &mut scratch)
+      .err(),
+    Some(H3Error::ExcessiveLoad)
+  );
+}
+
+#[test]
+fn goaway_does_not_split_partially_written_control_frame() {
+  // Server: partially write ORIGIN (1 byte), call goaway(), verify remaining
+  // ORIGIN bytes finish BEFORE GOAWAY starts (even after a consume(0) stall).
+  let mut server = Connection::<Server, General>::new();
+  server.start().unwrap();
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  while server.poll_transmit().is_some() {}
+
+  server.send_origin(core::iter::empty::<&str>()).unwrap();
+  let mut emitted = Vec::new();
+  {
+    let tx = server.poll_transmit().expect("origin frame");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x0c, 0x00]);
+    emitted.push(tx.bytes()[0]);
+  }
+  server.consume_transmit(1);
+  // Arm GOAWAY while ORIGIN is half-written.
+  assert_eq!(server.goaway(), Ok(Some(0)));
+  // Simulate zero-progress retry on ORIGIN: GOAWAY must STILL wait.
+  {
+    let tx = server.poll_transmit().expect("origin remainder");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x00]);
+  }
+  server.consume_transmit(0);
+  {
+    let tx = server.poll_transmit().expect("origin remainder retry");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x00]);
+    emitted.extend_from_slice(tx.bytes());
+  }
+  // Next poll implicitly acks ORIGIN and emits GOAWAY cleanly after it.
+  {
+    let tx = server.poll_transmit().expect("goaway after origin");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x07, 0x01, 0x00]);
+    emitted.extend_from_slice(tx.bytes());
+  }
+  assert_eq!(emitted, [0x0c, 0x00, 0x07, 0x01, 0x00]);
+
+  // Reverse direction: partially write GOAWAY (1 byte), stall with consume(0),
+  // enqueue ORIGIN on ControlOut: GOAWAY MUST finish before ORIGIN starts!
+  let mut server2 = Connection::<Server, General>::new();
+  server2.start().unwrap();
+  server2.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  while server2.poll_transmit().is_some() {}
+  assert_eq!(server2.goaway(), Ok(Some(0)));
+  let mut emitted2 = Vec::new();
+  {
+    let tx = server2.poll_transmit().expect("goaway");
+    assert_eq!(tx.bytes(), &[0x07, 0x01, 0x00]);
+    emitted2.push(tx.bytes()[0]);
+  }
+  server2.consume_transmit(1);
+  // Stall GOAWAY on next poll and enqueue ORIGIN behind it.
+  {
+    let tx = server2.poll_transmit().expect("goaway remainder");
+    assert_eq!(tx.bytes(), &[0x01, 0x00]);
+  }
+  server2.consume_transmit(0);
+  server2.send_origin(core::iter::empty::<&str>()).unwrap();
+  {
+    let tx = server2.poll_transmit().expect("goaway must finish first");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x01, 0x00]);
+    emitted2.extend_from_slice(tx.bytes());
+  }
+  {
+    let tx = server2.poll_transmit().expect("origin after goaway");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x0c, 0x00]);
+    emitted2.extend_from_slice(tx.bytes());
+  }
+  assert_eq!(emitted2, [0x07, 0x01, 0x00, 0x0c, 0x00]);
+
+  // Client: partially write PRIORITY_UPDATE (1 byte), call goaway(), verify
+  // PRIORITY_UPDATE finishes before GOAWAY starts.
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  while client.poll_transmit().is_some() {}
+  client
+    .send_priority_update(PriorityTarget::Request(StreamId::new(0)), Priority::DEFAULT)
+    .unwrap();
+  let mut c_emitted = Vec::new();
+  let full_prio_len;
+  {
+    let tx = client.poll_transmit().expect("priority update");
+    full_prio_len = tx.bytes().len();
+    assert!(full_prio_len > 1);
+    c_emitted.push(tx.bytes()[0]);
+  }
+  client.consume_transmit(1);
+  assert_eq!(client.goaway(), Ok(Some(0)));
+  {
+    let tx = client.poll_transmit().expect("priority update remainder");
+    assert_eq!(tx.bytes().len(), full_prio_len - 1);
+    c_emitted.extend_from_slice(tx.bytes());
+  }
+  {
+    let tx = client.poll_transmit().expect("client goaway");
+    assert_eq!(tx.bytes(), &[0x07, 0x01, 0x00]);
+    c_emitted.extend_from_slice(tx.bytes());
+  }
+  let (hlen, hdr) = frame::decode_header(&c_emitted).unwrap();
+  assert_eq!(hdr.kind(), frame::FrameKind::PriorityUpdateRequest);
+  let goaway_off = hlen + hdr.length() as usize;
+  assert_eq!(&c_emitted[goaway_off..], &[0x07, 0x01, 0x00]);
+}
+
+#[test]
+fn priority_updates_never_suppress_lifecycle_events_at_capacities_1_through_5() {
+  let mut scratch = [0u8; 256];
+  let mut prio_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut frame_buf = [0u8; 32];
+  for i in 0..8u64 {
+    let n = frame::encode_priority_update(
+      PriorityTarget::Request(StreamId::new(i * 4)),
+      Priority::new((i % 8) as u8, false).unwrap(),
+      &mut frame_buf,
+    )
+    .unwrap();
+    prio_wire.extend_from_slice(&frame_buf[..n]);
+  }
+
+  // Verify Reset delivery across capacities 1..=5 even when the queue is
+  // completely filled with advisory PriorityUpdate events first.
+  for cap in 1..=5usize {
+    let mut req_buf = std::vec![0u8; HDR_CAP];
+    let mut ctrl_buf = std::vec![0u8; CTRL_CAP];
+    let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+    let mut event_slots = [None; 5];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+    let mut server = BorrowedConnection::<Server>::with_buffers(
+      &mut req_buf[..],
+      &mut ctrl_buf[..],
+      &mut tx_buf[..],
+      &mut event_slots[..cap],
+      &mut uni_slots[..],
+    );
+    server.start().unwrap();
+    {
+      let mut f = server
+        .handle_stream(StreamId::new(2), &prio_wire, &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    server.provide_stream(StreamRole::Request, StreamId::new(0));
+    server.handle_stream_reset(StreamId::new(0), H3Error::RequestCancelled.code());
+    let mut saw_reset = false;
+    while let Some(ev) = server.poll_event() {
+      if ev == Event::Reset(H3Error::RequestCancelled.code()) {
+        saw_reset = true;
+      }
+    }
+    assert!(saw_reset, "Reset lost at event queue capacity {cap}");
+  }
+
+  // Verify Established + deferred PeerClosed both survive across capacities 2..=5
+  // even when advisory PriorityUpdate events completely filled the queue first.
+  let mut connect_client = Connection::<Client>::new();
+  connect_client.start().unwrap();
+  while connect_client.poll_transmit().is_some() {}
+  let mut srv_settings_conn = Connection::<Server>::new();
+  srv_settings_conn.start().unwrap();
+  let srv_settings_wire = srv_settings_conn.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = connect_client
+      .handle_stream(StreamId::new(3), &srv_settings_wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  connect_client.open_with(&CONNECT_REQUEST[..]).unwrap();
+  let connect_req_wire = connect_client.poll_transmit().unwrap().bytes().to_vec();
+
+  for cap in 2..=5usize {
+    let mut req_buf = std::vec![0u8; HDR_CAP];
+    let mut ctrl_buf = std::vec![0u8; CTRL_CAP];
+    let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+    let mut event_slots = [None; 5];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+    let mut server = BorrowedConnection::<Server>::with_buffers(
+      &mut req_buf[..],
+      &mut ctrl_buf[..],
+      &mut tx_buf[..],
+      &mut event_slots[..cap],
+      &mut uni_slots[..],
+    );
+    server.start().unwrap();
+    while server.poll_transmit().is_some() {}
+    {
+      let mut f = server
+        .handle_stream(StreamId::new(2), &prio_wire, &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    server.provide_stream(StreamRole::Request, StreamId::new(0));
+    {
+      let mut f = server
+        .handle_stream(StreamId::new(0), &connect_req_wire, &mut scratch)
+        .unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+      assert!(f.next().unwrap().is_none());
+    }
+    server.handle_stream_fin(StreamId::new(0));
+    server.accept_with(&RESPONSE[..]).unwrap();
+    let mut events = Vec::new();
+    while let Some(ev) = server.poll_event() {
+      events.push(ev);
+    }
+    assert!(
+      events.contains(&Event::Established),
+      "Established lost at capacity {cap}: {events:?}"
+    );
+    assert!(
+      events.contains(&Event::PeerClosed),
+      "deferred PeerClosed lost at capacity {cap}: {events:?}"
+    );
+  }
 }
 
 #[test]

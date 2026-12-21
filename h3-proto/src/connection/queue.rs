@@ -96,25 +96,6 @@ where
     }
   }
 
-  /// Pushes an advisory item (such as `Event::PriorityUpdate`) while reserving
-  /// headroom for non-advisory lifecycle events (`Established`, `PeerClosed`,
-  /// `Reset`) so a burst of advisory frames cannot starve connection lifecycle
-  /// signals.
-  pub(crate) fn push_advisory(&mut self, item: T) -> Result<(), T> {
-    let capacity = self.slots.as_mut().len();
-    let reserve = if capacity >= 6 {
-      3
-    } else if capacity >= 3 {
-      1
-    } else {
-      0
-    };
-    if self.len >= capacity.saturating_sub(reserve) {
-      return Err(item);
-    }
-    self.push(item)
-  }
-
   /// Pops the front item, or `None` if empty.
   pub(crate) fn pop(&mut self) -> Option<T> {
     if self.len == 0 {
@@ -145,6 +126,55 @@ where
     }
     self.head = 0;
     self.len = 0;
+  }
+}
+
+impl<B> BoundedQueue<'_, Event, B>
+where
+  B: AsMut<[Option<Event>]>,
+{
+  /// Pushes a non-advisory lifecycle event (`Established`, `PeerClosed`,
+  /// `Reset`), evicting the oldest queued advisory [`Event::PriorityUpdate`] if
+  /// the queue is full so advisory updates can never suppress lifecycle signals
+  /// at any queue capacity (including 1-slot caller-provided bare queues).
+  pub(crate) fn push_lifecycle(&mut self, item: Event) -> Result<(), Event> {
+    if self.push(item).is_ok() {
+      return Ok(());
+    }
+    let capacity = self.slots.as_mut().len();
+    if capacity == 0 || self.len == 0 {
+      return Err(item);
+    }
+    let mut victim: Option<usize> = None;
+    for offset in 0..self.len {
+      let idx = wrap_add(self.head, offset, capacity);
+      if matches!(
+        self.slots.as_mut().get(idx).copied().flatten(),
+        Some(Event::PriorityUpdate(_))
+      ) {
+        victim = Some(offset);
+        break;
+      }
+    }
+    let Some(victim_offset) = victim else {
+      return Err(item);
+    };
+    let last_offset = self.len.saturating_sub(1);
+    for offset in victim_offset..last_offset {
+      let dst_idx = wrap_add(self.head, offset, capacity);
+      let src_idx = wrap_add(self.head, offset.saturating_add(1), capacity);
+      let next_val = self.slots.as_mut().get(src_idx).copied().flatten();
+      if let Some(slot) = self.slots.as_mut().get_mut(dst_idx) {
+        *slot = next_val;
+      }
+    }
+    let tail_idx = wrap_add(self.head, last_offset, capacity);
+    if let Some(slot) = self.slots.as_mut().get_mut(tail_idx) {
+      *slot = Some(item);
+      Ok(())
+    } else {
+      Err(item)
+    }
   }
 }
 
@@ -511,6 +541,13 @@ impl GoAwayTx {
   /// Whether an encoded GOAWAY frame is still awaiting completion.
   pub(crate) const fn is_pending(&self) -> bool {
     self.len > 0
+  }
+
+  /// Whether at least one byte of the pending GOAWAY frame has already been
+  /// written onto the control stream (`consumed > 0`), so no other control-stream
+  /// frame may interleave ahead of the remaining GOAWAY bytes.
+  pub(crate) const fn has_progress(&self) -> bool {
+    self.len > 0 && self.consumed > 0
   }
 
   /// Whether the last poll of this GOAWAY made zero progress (`consume(0)`).
@@ -895,6 +932,28 @@ where
       return false;
     }
     !matches!(self.front, Some(f) if f.consume_seen && f.consumed == 0)
+  }
+
+  /// Whether the next live transmit at the head of the ring targets `target`.
+  pub(crate) fn front_targets_stream(&self, target: StreamId) -> bool {
+    if self.len == 0 {
+      return false;
+    }
+    self
+      .slots
+      .get(self.head)
+      .is_some_and(|slot| !slot.tombstone && slot.kind == StreamKind::Existing(target))
+  }
+
+  /// Whether the head of the ring is a partially written transmit on `target`
+  /// (`consumed > 0`), so no out-of-band frame on `target` (such as GOAWAY on
+  /// `ControlOut`) may interleave before this frame finishes — even after a
+  /// subsequent zero-progress `consume(0)`.
+  pub(crate) fn front_is_partial_on_stream(&self, target: StreamId) -> bool {
+    let Some(front) = self.front else {
+      return false;
+    };
+    front.consumed > 0 && self.front_targets_stream(target)
   }
 
   /// Advances the head past any leading tombstoned slots (freeing each held body),

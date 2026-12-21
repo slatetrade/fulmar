@@ -411,8 +411,9 @@ pub enum Event {
   Origin(OriginInfo),
   /// The client sent an RFC 9218 `PRIORITY_UPDATE` frame (`0xf0700` or
   /// `0xf0701`) on its control stream. Scheduling policy remains with the driver.
-  /// Advisory updates reserve queue headroom for lifecycle events and may be
-  /// dropped if the driver does not drain `poll_event` between bursts.
+  /// Advisory updates yield to lifecycle events (`Established`, `PeerClosed`,
+  /// `Reset`) when the bounded event queue is full and may be dropped or evicted
+  /// if the driver does not drain `poll_event` between bursts.
   #[unwrap(ignore)]
   PriorityUpdate(PriorityUpdate),
   /// A terminal connection-level HTTP/3 error; the driver closes the connection.

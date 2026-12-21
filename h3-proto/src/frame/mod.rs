@@ -15,6 +15,7 @@ use crate::{
 /// A frame type we emit.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, derive_more::Display)]
 #[display("{}", self.as_str())]
+#[non_exhaustive]
 pub enum FrameType {
   /// `DATA` (0x00) — tunnel payload.
   Data,
@@ -157,6 +158,13 @@ pub enum FrameError {
   /// The output buffer was too small / a varint overflowed.
   #[error(transparent)]
   Varint(#[from] VarintError),
+  /// A frame field carried a protocol-invalid element identifier (for example,
+  /// a request-stream `PRIORITY_UPDATE` whose element ID is not a
+  /// client-initiated bidirectional stream ID).
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  #[error("invalid frame element identifier")]
+  InvalidElementId,
 }
 
 /// Encodes a frame header (`type` + `length`) into `out`, returning bytes written.
@@ -289,13 +297,23 @@ pub fn decode_priority_update(
 
 /// Encodes a complete HTTP/3 RFC 9218 `PRIORITY_UPDATE` frame into `out`,
 /// returning the number of bytes written.
+///
+/// Validates that a [`PriorityTarget::Request`] carries a client-initiated
+/// bidirectional QUIC stream ID (`(id & 0x03) == 0`, RFC 9218 §7.2); returns
+/// [`FrameError::InvalidElementId`] otherwise.
 pub fn encode_priority_update(
   target: PriorityTarget,
   priority: Priority,
   out: &mut [u8],
 ) -> Result<usize, FrameError> {
   let (ty, id) = match target {
-    PriorityTarget::Request(sid) => (FrameType::PriorityUpdateRequest, sid.get()),
+    PriorityTarget::Request(sid) => {
+      let raw = sid.get();
+      if (raw & 0x03) != 0 {
+        return Err(FrameError::InvalidElementId);
+      }
+      (FrameType::PriorityUpdateRequest, raw)
+    }
     PriorityTarget::Push(pid) => (FrameType::PriorityUpdatePush, pid),
   };
   if id > varint::MAX {

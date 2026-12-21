@@ -57,7 +57,7 @@ use crate::{
   },
   frame::{self, FrameType},
   headers::Headers,
-  origin::{self, OriginError, PeerOrigins},
+  origin::{self, PeerOrigins},
   qpack,
   settings::Settings,
   stream::{AdvanceError, Advanced, HeadersKind, ReqBufAlloc, Stream},
@@ -1545,6 +1545,18 @@ fn default_uni_buf() -> DefaultUniBuf<'static> {
   std::vec![UniSlot::EMPTY; UNI_CAP]
 }
 
+/// Sub-state while streaming one RFC 9412 `Origin-Entry` on the client peer
+/// control stream.
+#[derive(Clone, Copy)]
+enum OriginPhase {
+  /// Reading the high byte of the 16-bit big-endian `Origin-Len`.
+  LenHi,
+  /// Reading the low byte of the 16-bit big-endian `Origin-Len`.
+  LenLo,
+  /// Streaming the `ASCII-Origin` bytes (`entry_pos < entry_len`).
+  Body,
+}
+
 /// The frame currently being consumed on the peer control stream (after its
 /// header has been parsed).
 enum CtrlCur {
@@ -1561,12 +1573,20 @@ enum CtrlCur {
     acc: u8,
     remaining: u8,
   },
-  /// Accumulating an RFC 9412 `ORIGIN` frame's payload into
-  /// `payload[start..acc]` (client peer control stream only).
+  /// Streaming an RFC 9412 `ORIGIN` frame entry-by-entry on the client's peer
+  /// control stream, deduplicating against `payload[..pending_len]` and
+  /// ignoring individual invalid `ASCII-Origin` entries per RFC 8336 §2.2.
   Origin {
-    start: u16,
-    acc: u16,
-    remaining: u64,
+    frame_remaining: u16,
+    pending_len: u16,
+    entry_len: u16,
+    entry_pos: u16,
+    dup_mask: u64,
+    pending_count: u8,
+    frame_entries: u8,
+    phase: OriginPhase,
+    len_hi: u8,
+    staged: bool,
   },
   /// Accumulating an RFC 9218 `PRIORITY_UPDATE` frame's payload into
   /// `payload[..acc]` (server peer control stream only).
@@ -1869,46 +1889,157 @@ impl<B> ControlState<'_, B> {
           }
         }
         CtrlCur::Origin {
-          start,
-          acc,
-          remaining,
+          mut frame_remaining,
+          mut pending_len,
+          mut entry_len,
+          mut entry_pos,
+          mut dup_mask,
+          mut pending_count,
+          mut frame_entries,
+          mut phase,
+          mut len_hi,
+          mut staged,
         } => {
-          let part = Self::take_into(
-            self.payload.as_mut(),
-            usize::from(acc),
-            remaining,
-            bytes,
-            &mut pos,
-          )?;
-          match part {
-            FramePart::More { remaining, acc } => {
-              let acc = u16::try_from(acc).map_err(|_| H3Error::ExcessiveLoad)?;
-              self.cur = CtrlCur::Origin {
-                start,
-                acc,
-                remaining,
-              };
-              return Ok(fed);
-            }
-            FramePart::Done { acc } => {
-              let start_usize = usize::from(start);
-              let slice = self
-                .payload
-                .as_mut()
-                .get(start_usize..acc)
-                .ok_or(H3Error::FrameError)?;
-              let added = origin::validate_origin_payload(slice).map_err(map_origin_decode_err)?;
-              let total_count = usize::from(self.origin_count).saturating_add(added);
-              if total_count > origin::MAX_ORIGINS_PER_FRAME {
-                return Err(H3Error::ExcessiveLoad);
-              }
-              let total_count = u16::try_from(total_count).map_err(|_| H3Error::ExcessiveLoad)?;
-              let total_len = u16::try_from(acc).map_err(|_| H3Error::ExcessiveLoad)?;
+          loop {
+            if frame_remaining == 0 && matches!(phase, OriginPhase::LenHi) {
               self.origin_received = true;
-              self.origin_len = total_len;
-              self.origin_count = total_count;
-              fed.origin = Some(OriginInfo::new(total_count, total_len));
+              self.origin_len = pending_len;
+              self.origin_count = u16::from(pending_count);
+              fed.origin = Some(OriginInfo::new(self.origin_count, self.origin_len));
               self.cur = CtrlCur::None;
+              break;
+            }
+            match phase {
+              OriginPhase::LenHi => {
+                if frame_remaining < 2 {
+                  return Err(H3Error::FrameError);
+                }
+                let Some(&b) = bytes.get(pos) else {
+                  self.cur = CtrlCur::Origin {
+                    frame_remaining,
+                    pending_len,
+                    entry_len,
+                    entry_pos,
+                    dup_mask,
+                    pending_count,
+                    frame_entries,
+                    phase,
+                    len_hi,
+                    staged,
+                  };
+                  return Ok(fed);
+                };
+                pos = pos.saturating_add(1);
+                frame_remaining = frame_remaining.saturating_sub(1);
+                len_hi = b;
+                phase = OriginPhase::LenLo;
+              }
+              OriginPhase::LenLo => {
+                let Some(&b) = bytes.get(pos) else {
+                  self.cur = CtrlCur::Origin {
+                    frame_remaining,
+                    pending_len,
+                    entry_len,
+                    entry_pos,
+                    dup_mask,
+                    pending_count,
+                    frame_entries,
+                    phase,
+                    len_hi,
+                    staged,
+                  };
+                  return Ok(fed);
+                };
+                pos = pos.saturating_add(1);
+                frame_remaining = frame_remaining.saturating_sub(1);
+                frame_entries = frame_entries.saturating_add(1);
+                if usize::from(frame_entries) > origin::MAX_ORIGINS_PER_FRAME {
+                  return Err(H3Error::ExcessiveLoad);
+                }
+                entry_len = u16::from_be_bytes([len_hi, b]);
+                if entry_len > frame_remaining {
+                  return Err(H3Error::FrameError);
+                }
+                if entry_len == 0 {
+                  // RFC 8336 §2.2: empty ASCII-Origin fails parsing -> ignore entry.
+                  phase = OriginPhase::LenHi;
+                  continue;
+                }
+                let p_len = usize::from(pending_len);
+                let e_len = usize::from(entry_len);
+                let payload = self.payload.as_mut();
+                let cap = payload.len().min(origin::MAX_ORIGIN_PAYLOAD_LEN);
+                let retained = payload.get(..p_len).unwrap_or(&[]);
+                dup_mask = init_origin_dup_mask(retained, e_len);
+                let end = p_len.checked_add(2).and_then(|n| n.checked_add(e_len));
+                staged = end.is_some_and(|e| e <= cap);
+                if staged && let Some(hdr_dst) = payload.get_mut(p_len..p_len.saturating_add(2)) {
+                  hdr_dst.copy_from_slice(&entry_len.to_be_bytes());
+                }
+                entry_pos = 0;
+                phase = OriginPhase::Body;
+              }
+              OriginPhase::Body => {
+                let rem_entry = usize::from(entry_len.saturating_sub(entry_pos));
+                let avail = bytes.len().saturating_sub(pos);
+                if avail == 0 {
+                  self.cur = CtrlCur::Origin {
+                    frame_remaining,
+                    pending_len,
+                    entry_len,
+                    entry_pos,
+                    dup_mask,
+                    pending_count,
+                    frame_entries,
+                    phase,
+                    len_hi,
+                    staged,
+                  };
+                  return Ok(fed);
+                }
+                let take = rem_entry.min(avail);
+                let p_len = usize::from(pending_len);
+                let payload = self.payload.as_mut();
+                let Some((retained, scratch)) = payload.split_at_mut_checked(p_len) else {
+                  return Err(H3Error::FrameError);
+                };
+                for offset in 0..take {
+                  let Some(&b) = bytes.get(pos.saturating_add(offset)) else {
+                    return Err(H3Error::FrameError);
+                  };
+                  let cur_pos = usize::from(entry_pos).saturating_add(offset);
+                  if staged && let Some(dst) = scratch.get_mut(2usize.saturating_add(cur_pos)) {
+                    *dst = b;
+                  }
+                  dup_mask = narrow_origin_dup_mask(retained, dup_mask, cur_pos, b);
+                }
+                pos = pos.saturating_add(take);
+                let take_u16 = u16::try_from(take).map_err(|_| H3Error::ExcessiveLoad)?;
+                entry_pos = entry_pos.saturating_add(take_u16);
+                frame_remaining = frame_remaining.saturating_sub(take_u16);
+                if entry_pos == entry_len {
+                  if dup_mask == 0 {
+                    if staged {
+                      let e_len = usize::from(entry_len);
+                      let entry_slice = scratch.get(2..2usize.saturating_add(e_len)).unwrap_or(&[]);
+                      if origin::is_valid_ascii_origin(entry_slice) {
+                        if usize::from(pending_count) >= origin::MAX_ORIGINS_PER_FRAME {
+                          return Err(H3Error::ExcessiveLoad);
+                        }
+                        let entry_total =
+                          2u16.checked_add(entry_len).ok_or(H3Error::ExcessiveLoad)?;
+                        pending_len = pending_len
+                          .checked_add(entry_total)
+                          .ok_or(H3Error::ExcessiveLoad)?;
+                        pending_count = pending_count.saturating_add(1);
+                      }
+                    } else {
+                      return Err(H3Error::ExcessiveLoad);
+                    }
+                  }
+                  phase = OriginPhase::LenHi;
+                }
+              }
             }
           }
         }
@@ -2090,26 +2221,17 @@ impl<B> ControlState<'_, B> {
         };
         Ok(())
       }
-      // ORIGIN (RFC 9412 §2.1 / RFC 8336 §2.3): server→client control-stream
-      // frame only. Multiple ORIGIN frames accumulate into the connection's
-      // Origin Set (union semantics); an empty ORIGIN frame initializes the
-      // set without discarding previously received origins. Appending at
-      // `self.origin_len` keeps reassembly chunk-invariant and ensures
-      // `peer_origins()` never exposes unvalidated mid-frame bytes.
+      // ORIGIN (RFC 9412 §2.1 / RFC 8336 §2.2–§2.3): server→client control-stream
+      // frame only. Multiple ORIGIN frames accumulate distinct valid origins into
+      // the connection's Origin Set (union semantics); invalid individual
+      // ASCII-Origin entries are ignored, while truncated framing is fatal.
       frame::FrameKind::Origin => {
         if !is_client {
           return Err(H3Error::FrameUnexpected);
         }
-        let start = usize::from(self.origin_len);
         let remaining = hdr.length();
         let rem_usize = usize::try_from(remaining).map_err(|_| H3Error::ExcessiveLoad)?;
-        let cap = self
-          .payload
-          .as_mut()
-          .len()
-          .min(origin::MAX_ORIGIN_PAYLOAD_LEN);
-        let total = start.checked_add(rem_usize).ok_or(H3Error::ExcessiveLoad)?;
-        if total > cap {
+        if rem_usize > origin::MAX_ORIGIN_PAYLOAD_LEN {
           return Err(H3Error::ExcessiveLoad);
         }
         if remaining == 0 {
@@ -2117,11 +2239,19 @@ impl<B> ControlState<'_, B> {
           fed.origin = Some(OriginInfo::new(self.origin_count, self.origin_len));
           return Ok(());
         }
-        let start_u16 = u16::try_from(start).map_err(|_| H3Error::ExcessiveLoad)?;
+        let frame_remaining = u16::try_from(rem_usize).map_err(|_| H3Error::ExcessiveLoad)?;
+        let pending_count = u8::try_from(self.origin_count).map_err(|_| H3Error::ExcessiveLoad)?;
         self.cur = CtrlCur::Origin {
-          start: start_u16,
-          acc: start_u16,
-          remaining,
+          frame_remaining,
+          pending_len: self.origin_len,
+          entry_len: 0,
+          entry_pos: 0,
+          dup_mask: 0,
+          pending_count,
+          frame_entries: 0,
+          phase: OriginPhase::LenHi,
+          len_hi: 0,
+          staged: false,
         };
         Ok(())
       }
@@ -2268,7 +2398,7 @@ impl Phase {
     if phase.is_handshaking() {
       *phase = Self::Open;
       *tunnel_established = true;
-      let _ = events.push(Event::Established);
+      let _ = events.push_lifecycle(Event::Established);
     }
   }
 
@@ -3130,7 +3260,7 @@ where
     if entry.peer_fin_pending && !entry.peer_closed {
       entry.peer_closed = true;
       entry.peer_fin_pending = false;
-      let _ = self.events.push(Event::PeerClosed);
+      let _ = self.events.push_lifecycle(Event::PeerClosed);
     }
   }
 
@@ -3967,7 +4097,7 @@ where
   {
     let events = &mut self.events;
     let fed = self.ctrl.feed(Ro::IS_CLIENT, bytes, &mut |update| {
-      let _ = events.push_advisory(Event::PriorityUpdate(update));
+      let _ = events.push(Event::PriorityUpdate(update));
     })?;
     if let Some(settings) = fed.settings {
       self.settings_peer = Some(settings);
@@ -5167,7 +5297,7 @@ where
       // `Closing` via the phase-only transition. No deferred FIN is armed: the peer
       // already reset the request stream, so FINing it would be spurious.
       if !self.is_terminal() {
-        let _ = self.events.push(Event::Reset(code));
+        let _ = self.events.push_lifecycle(Event::Reset(code));
         let _ = self.begin_close();
       }
       return;
@@ -5340,7 +5470,7 @@ where
             if entry.established {
               if !entry.peer_closed {
                 entry.peer_closed = true;
-                let _ = self.events.push(Event::PeerClosed);
+                let _ = self.events.push_lifecycle(Event::PeerClosed);
               }
             } else {
               entry.peer_fin_pending = true;
@@ -5529,13 +5659,18 @@ where
     let goaway_ready =
       control.is_some() && self.goaway_tx.is_pending() && !self.tx.has_control_setup();
     let ring_ready = self.tx.has_live();
-    // Schedule GOAWAY independently of blocked request streams once our control stream's
-    // leading SETTINGS have drained. Let unstalled setup transmits finish first, and if
-    // GOAWAY itself stalled with `consume_transmit(0)`, give the byte ring a turn before
-    // retrying GOAWAY.
+    // Serialize writes on `ControlOut` across `goaway_tx` and the byte ring:
+    // once a control-stream frame from either channel has made positive write
+    // progress (`consumed > 0`), it MUST finish before another control-stream
+    // frame is yielded (even after a zero-progress retry). A stalled partial
+    // GOAWAY may still yield to a DIFFERENT stream in the byte ring.
+    let ring_front_on_control = control.is_some_and(|c| self.tx.front_targets_stream(c));
+    let ring_partial_control = control.is_some_and(|c| self.tx.front_is_partial_on_stream(c));
+    let goaway_partial = self.goaway_tx.has_progress();
     let run_goaway = goaway_ready
-      && (!self.goaway_tx.is_stalled() || !ring_ready)
-      && !self.tx.front_is_unstalled_setup();
+      && !ring_partial_control
+      && !self.tx.front_is_unstalled_setup()
+      && (!self.goaway_tx.is_stalled() || !ring_ready || (goaway_partial && ring_front_on_control));
     let data_or_goaway_ready = run_goaway || ring_ready;
     // Stream-abort signals (required resets and peer cancellations first, then
     // best-effort GOAWAY rejections) take priority over GOAWAY and byte-ring traffic in
@@ -6789,17 +6924,53 @@ fn too_large() -> Error {
   Error::Protocol(H3Error::FrameError)
 }
 
-/// Maps an `OriginError` from inbound `ORIGIN` payload decoding onto `H3Error`:
-/// size/count caps become `ExcessiveLoad`, while wire framing or invalid ASCII
-/// origin syntax become `FrameError`.
-const fn map_origin_decode_err(err: OriginError) -> H3Error {
-  match err {
-    OriginError::TooManyOrigins | OriginError::PayloadTooLarge => H3Error::ExcessiveLoad,
-    OriginError::Truncated(_)
-    | OriginError::Buffer(_)
-    | OriginError::InvalidOrigin
-    | OriginError::Frame(_) => H3Error::FrameError,
+/// Builds a bitmask of retained entries in `retained` (`[u16 BE len][bytes]…`)
+/// whose byte length equals `entry_len`.
+fn init_origin_dup_mask(retained: &[u8], entry_len: usize) -> u64 {
+  let mut mask = 0u64;
+  let mut pos = 0usize;
+  let mut idx = 0u32;
+  while pos < retained.len() {
+    let rest = retained.get(pos..).unwrap_or(&[]);
+    let Ok((consumed, entry)) = origin::decode_origin_entry(rest) else {
+      break;
+    };
+    if entry.len() == entry_len
+      && let Some(bit) = 1u64.checked_shl(idx)
+    {
+      mask |= bit;
+    }
+    pos = pos.saturating_add(consumed);
+    idx = idx.saturating_add(1);
   }
+  mask
+}
+
+/// Clears bits in `mask` for retained origins whose byte at `byte_pos` does not
+/// ASCII-case-insensitively match `byte`.
+fn narrow_origin_dup_mask(retained: &[u8], mut mask: u64, byte_pos: usize, byte: u8) -> u64 {
+  if mask == 0 {
+    return 0;
+  }
+  let mut pos = 0usize;
+  let mut idx = 0u32;
+  while pos < retained.len() && mask != 0 {
+    let rest = retained.get(pos..).unwrap_or(&[]);
+    let Ok((consumed, entry)) = origin::decode_origin_entry(rest) else {
+      break;
+    };
+    if let Some(bit) = 1u64.checked_shl(idx)
+      && (mask & bit) != 0
+      && !entry
+        .get(byte_pos)
+        .is_some_and(|b| b.eq_ignore_ascii_case(&byte))
+    {
+      mask &= !bit;
+    }
+    pos = pos.saturating_add(consumed);
+    idx = idx.saturating_add(1);
+  }
+  mask
 }
 
 /// Maps a transmit-ring enqueue error to a connection [`Error`]. A full ring is

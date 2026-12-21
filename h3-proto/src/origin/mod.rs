@@ -10,6 +10,7 @@
 use crate::{
   error::{BufferTooSmallDetail, TruncatedDetail},
   frame::{self, FrameError, FrameType},
+  varint,
 };
 
 /// Maximum `ORIGIN` frame payload length accepted by the connection control
@@ -226,11 +227,11 @@ impl<'a> Iterator for OriginIter<'a> {
       return Some(Err(OriginError::TooManyOrigins));
     }
     if !is_valid_ascii_origin(entry) {
-      self.failed = true;
+      self.pos = self.pos.saturating_add(consumed);
       return Some(Err(OriginError::InvalidOrigin));
     }
     let Ok(text) = core::str::from_utf8(entry) else {
-      self.failed = true;
+      self.pos = self.pos.saturating_add(consumed);
       return Some(Err(OriginError::InvalidOrigin));
     };
     self.pos = self.pos.saturating_add(consumed);
@@ -315,38 +316,49 @@ where
 
 /// Encodes a complete HTTP/3 `ORIGIN` frame (`[header][payload]`) into `out`,
 /// returning the number of bytes written.
+///
+/// Accepts exact-size output buffers (`2` bytes for an empty frame, `2 + payload_len`
+/// for payloads up to `63` bytes, and `3 + payload_len` for payloads from `64` up to
+/// [`MAX_ORIGIN_PAYLOAD_LEN`]).
 pub fn encode_origin_frame<'a, I>(origins: I, out: &mut [u8]) -> Result<usize, OriginError>
 where
   I: IntoIterator<Item = &'a str>,
 {
-  // Worst-case frame header for an ORIGIN frame (1-byte type 0x0c + 2-byte
-  // length for up to MAX_ORIGIN_PAYLOAD_LEN = 1024) fits in 16 bytes.
-  const HDR_RESERVE: usize = 16;
+  // Type 0x0c is always 1 byte; length is 1 byte for payloads <= 63 and 2 bytes
+  // for payloads 64..=MAX_ORIGIN_PAYLOAD_LEN (1024). Reserve the minimum 2-byte
+  // header and shift right by 1 byte when the length requires a 2-byte varint.
+  const MIN_HDR: usize = 2;
   let out_len = out.len();
   let payload_len = {
     let workspace = out
-      .get_mut(HDR_RESERVE..)
-      .ok_or_else(|| OriginError::Buffer(BufferTooSmallDetail::new(HDR_RESERVE, out_len)))?;
+      .get_mut(MIN_HDR..)
+      .ok_or_else(|| OriginError::Buffer(BufferTooSmallDetail::new(MIN_HDR, out_len)))?;
     encode_origin_payload(origins, workspace)?
   };
   let plen64 = u64::try_from(payload_len).map_err(|_| OriginError::PayloadTooLarge)?;
-  let hdr_len = frame::encode_header(FrameType::Origin, plen64, out)?;
-  if hdr_len > HDR_RESERVE {
-    return Err(OriginError::PayloadTooLarge);
-  }
-  let src_end = HDR_RESERVE
-    .checked_add(payload_len)
-    .ok_or(OriginError::PayloadTooLarge)?;
+  let hdr_len = varint::len_of(FrameType::Origin.code()).saturating_add(varint::len_of(plen64));
   let frame_len = hdr_len
     .checked_add(payload_len)
     .ok_or(OriginError::PayloadTooLarge)?;
-  if out.get(..src_end).is_none() || out.get(..frame_len).is_none() {
+  if out_len < frame_len {
     return Err(OriginError::Buffer(BufferTooSmallDetail::new(
       frame_len, out_len,
     )));
   }
-  if hdr_len < HDR_RESERVE && payload_len != 0 {
-    out.copy_within(HDR_RESERVE..src_end, hdr_len);
+  if hdr_len > MIN_HDR && payload_len != 0 {
+    let src_end = MIN_HDR
+      .checked_add(payload_len)
+      .ok_or(OriginError::PayloadTooLarge)?;
+    if out.get(..src_end).is_none() || out.get(..frame_len).is_none() {
+      return Err(OriginError::Buffer(BufferTooSmallDetail::new(
+        frame_len, out_len,
+      )));
+    }
+    out.copy_within(MIN_HDR..src_end, hdr_len);
+  }
+  let written_hdr = frame::encode_header(FrameType::Origin, plen64, out)?;
+  if written_hdr != hdr_len {
+    return Err(OriginError::PayloadTooLarge);
   }
   Ok(frame_len)
 }

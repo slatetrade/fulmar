@@ -86,7 +86,7 @@ pub struct Priority {
 }
 
 impl Priority {
-  /// The RFC 9218 default priority (`urgency = 3`, `incremental = false`).
+  /// The RFC 9218 default priority (urgency 3, incremental false).
   pub const DEFAULT: Self = Self {
     urgency: DEFAULT_URGENCY,
     incremental: DEFAULT_INCREMENTAL,

@@ -88,10 +88,25 @@ fn truncated_and_malformed_origin_payloads_rejected() {
     validate_origin_payload(&[0x00, 0x00]),
     Err(OriginError::InvalidOrigin)
   );
-  // Iter fuses after first error.
-  let mut iter = decode_origin_payload(&[0x00, 0x04, b'n', b'o', b'p', b'e', 0x00, 0x00]);
+  // Iter reports InvalidOrigin without fusing so callers can skip bad entries,
+  // while Truncated fuses iteration.
+  let mut mixed = [0u8; 64];
+  let prefix = b"\x00\x04nope\x00\x00";
+  mixed[..prefix.len()].copy_from_slice(prefix);
+  let valid_len =
+    encode_origin_payload(["https://ok.example"], &mut mixed[prefix.len()..]).unwrap();
+  let mut iter = decode_origin_payload(&mixed[..prefix.len() + valid_len]);
   assert_eq!(iter.next(), Some(Err(OriginError::InvalidOrigin)));
+  assert_eq!(iter.next(), Some(Err(OriginError::InvalidOrigin)));
+  assert_eq!(iter.next(), Some(Ok("https://ok.example")));
   assert_eq!(iter.next(), None);
+
+  let mut trunc_iter = decode_origin_payload(&[0x00, 0x05, b'a', b'b']);
+  assert!(matches!(
+    trunc_iter.next(),
+    Some(Err(OriginError::Truncated(_)))
+  ));
+  assert_eq!(trunc_iter.next(), None);
 }
 
 #[test]
@@ -128,6 +143,68 @@ fn encode_origin_frame_roundtrips_with_frame_header() {
   assert_eq!(hdr.kind(), frame::FrameKind::Origin);
   assert_eq!(hdr.length(), (n - hdr_len) as u64);
   assert_eq!(validate_origin_payload(&buf[hdr_len..n]), Ok(2));
+}
+
+#[test]
+fn encode_origin_frame_accepts_exact_size_buffers_across_varint_boundary() {
+  // Empty ORIGIN frame fits in an exact 2-byte buffer (`[0x0c, 0x00]`).
+  let mut exact_empty = [0u8; 2];
+  assert_eq!(
+    encode_origin_frame(core::iter::empty::<&str>(), &mut exact_empty),
+    Ok(2)
+  );
+  assert_eq!(exact_empty, [0x0c, 0x00]);
+  let mut short_empty = [0u8; 1];
+  assert!(matches!(
+    encode_origin_frame(core::iter::empty::<&str>(), &mut short_empty),
+    Err(OriginError::Buffer(_))
+  ));
+
+  // Payload length 63 (1-byte length varint): 1 entry of 61 bytes + 2-byte len = 63;
+  // exact frame size = 2 + 63 = 65 bytes.
+  let origin_61 = "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com";
+  assert_eq!(origin_61.len(), 61);
+  let mut exact_63 = [0u8; 65];
+  assert_eq!(encode_origin_frame([origin_61], &mut exact_63), Ok(65));
+  let (hlen, hdr) = frame::decode_header(&exact_63).unwrap();
+  assert_eq!(
+    (hlen, hdr.kind(), hdr.length()),
+    (2, frame::FrameKind::Origin, 63)
+  );
+  assert_eq!(validate_origin_payload(&exact_63[hlen..]), Ok(1));
+
+  // Payload length 64 (2-byte length varint): 1 entry of 62 bytes + 2-byte len = 64;
+  // exact frame size = 3 + 64 = 67 bytes; 66 bytes must fail with BufferTooSmall.
+  let origin_62 = "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com";
+  assert_eq!(origin_62.len(), 62);
+  let mut exact_64 = [0u8; 67];
+  assert_eq!(encode_origin_frame([origin_62], &mut exact_64), Ok(67));
+  let (hlen, hdr) = frame::decode_header(&exact_64).unwrap();
+  assert_eq!(
+    (hlen, hdr.kind(), hdr.length()),
+    (3, frame::FrameKind::Origin, 64)
+  );
+  assert_eq!(validate_origin_payload(&exact_64[hlen..]), Ok(1));
+  let mut short_64 = [0u8; 66];
+  assert!(matches!(
+    encode_origin_frame([origin_62], &mut short_64),
+    Err(OriginError::Buffer(_))
+  ));
+
+  // Max payload length 1024 (64 entries of 14 bytes + 2-byte len = 1024):
+  // exact frame size = 3 + 1024 = 1027 bytes.
+  let origin_14 = "https://aa.com";
+  assert_eq!(origin_14.len(), 14);
+  let mut exact_max = [0u8; 1027];
+  let n = encode_origin_frame(core::iter::repeat_n(origin_14, 64), &mut exact_max)
+    .expect("max exact buffer");
+  assert_eq!(n, 1027);
+  let (hlen, hdr) = frame::decode_header(&exact_max[..n]).unwrap();
+  assert_eq!(
+    (hlen, hdr.kind(), hdr.length()),
+    (3, frame::FrameKind::Origin, 1024)
+  );
+  assert_eq!(validate_origin_payload(&exact_max[hlen..n]), Ok(64));
 }
 
 mod properties {
