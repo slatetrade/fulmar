@@ -889,7 +889,9 @@ impl DecoderCore<'_> {
           if is_huff {
             let exact_growth = mode == LiteralMode::Index;
             #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-            if exact_growth && let Scratch::Growable(vec) = scratch {
+            if rest.first().is_some_and(|&b| (b & 0x80) != 0)
+              && let Scratch::Growable(vec) = scratch
+            {
               match classify_unwritten_huffman(
                 raw_name,
                 0,
@@ -909,12 +911,7 @@ impl DecoderCore<'_> {
                 }
                 HuffOutcome::ScratchTooSmall { decoded_len, .. }
                 | HuffOutcome::Fit(decoded_len) => {
-                  self.presize_indexed_combined_scratch(
-                    vec,
-                    decoded_len,
-                    rest,
-                    decoded_list_size,
-                  )?;
+                  self.presize_combined_scratch(vec, decoded_len, rest, decoded_list_size)?;
                 }
               }
             }
@@ -1006,8 +1003,10 @@ impl DecoderCore<'_> {
                 ));
               }
               #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-              if let Scratch::Growable(vec) = scratch {
-                self.presize_indexed_combined_scratch(vec, len, rest, decoded_list_size)?;
+              if rest.first().is_some_and(|&b| (b & 0x80) != 0)
+                && let Scratch::Growable(vec) = scratch
+              {
+                self.presize_combined_scratch(vec, len, rest, decoded_list_size)?;
               }
               let (d_name, _) = self.table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
               let copy_res = scratch.copy_at(0, d_name);
@@ -1227,14 +1226,16 @@ impl DecoderCore<'_> {
     Ok(())
   }
 
-  /// Pre-sizes growable scratch once for an incremental-indexing field whose
-  /// name needs `name_scratch` bytes and whose value is Huffman-coded.
+  /// Pre-sizes growable scratch once for any literal field whose name needs
+  /// `name_scratch` bytes and whose value is Huffman-coded.
   ///
   /// Avoids wasting an intermediate name-only scratch allocation on bump heaps
-  /// and lets stale scratch plus table slack be reclaimed together before
-  /// allocating the combined buffer on allocate-copy-free heaps.
+  /// across all literal modes (`Index`, `WithoutIndex`, `NeverIndex`) and lets
+  /// stale scratch plus table slack be reclaimed together before allocating the
+  /// combined buffer on allocate-copy-free heaps, while preserving existing
+  /// scratch capacity when it already fits.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  fn presize_indexed_combined_scratch(
+  fn presize_combined_scratch(
     &mut self,
     vec: &mut std::vec::Vec<u8>,
     name_scratch: usize,
@@ -1341,11 +1342,14 @@ impl DecoderCore<'_> {
     Ok(HuffOutcome::Fit(n))
   }
 
-  /// Releases dispensable scratch capacity (from conservative 2x Huffman
-  /// estimation or an earlier larger field) and retries an incremental-indexing
-  /// insertion with exact scratch sizing. Returns `Ok(true)` if the retry
-  /// succeeded and invoked `on_field`, `Ok(false)` if `vec` had no excess
-  /// capacity to reclaim, or `Err(err)` if exact retry still failed.
+  /// Releases scratch capacity, reclaims table slack, reserves minimum table
+  /// storage from the decoded field lengths FIRST (while scratch is empty so
+  /// table reallocation does not compete with live scratch), then rebuilds
+  /// exact scratch, replays the field, inserts it, and invokes `on_field` once.
+  ///
+  /// Returns `Ok(true)` if the retry succeeded and invoked `on_field`,
+  /// `Ok(false)` if `vec` had no live allocation to release, or `Err(err)` if
+  /// table-first recovery still failed.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   #[cold]
   #[inline(never)]
@@ -1359,6 +1363,17 @@ impl DecoderCore<'_> {
   where
     F: FnMut(HeaderField<'_>),
   {
+    if vec.capacity() == 0 {
+      return Ok(false);
+    }
+    let name_len = match name_replay {
+      NameReplay::Static(s) | NameReplay::Raw(s) => s.len(),
+      NameReplay::Huffman(_, n) | NameReplay::Dynamic(_, n) => n,
+    };
+    let val_len = match val_replay {
+      ValReplay::Raw(s) => s.len(),
+      ValReplay::Huffman(_, n) => n,
+    };
     let name_scratch = match name_replay {
       NameReplay::Huffman(_, n) | NameReplay::Dynamic(_, n) => n,
       NameReplay::Static(_) | NameReplay::Raw(_) => 0,
@@ -1368,13 +1383,14 @@ impl DecoderCore<'_> {
       ValReplay::Raw(_) => 0,
     };
     let exact_scratch = name_scratch.saturating_add(val_scratch);
-    if vec.capacity() <= exact_scratch {
-      return Ok(false);
-    }
     *vec = std::vec::Vec::new();
     self.table.reclaim_slack();
+    self.table.reserve_min_for_lengths(name_len, val_len)?;
     if exact_scratch > 0 {
-      super::try_resize_exact(vec, exact_scratch, 0)?;
+      if super::try_resize_exact(vec, exact_scratch, 0).is_err() {
+        self.table.release_if_empty();
+        return Err(HpackError::TableCapacityExceeded);
+      }
       match name_replay {
         NameReplay::Huffman(raw_n, n) => {
           let have = vec.len();

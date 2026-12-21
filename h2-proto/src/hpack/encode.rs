@@ -164,17 +164,8 @@ cfg_heap! {
         if !fast_ok {
           self.recover_insert_and_output(name, value, start, end, out)?;
         }
-      } else if super::try_resize_amortized(out, end, 0).is_err() {
-        self.table.reclaim_slack();
-        if start == 0 && out.capacity() > 0 {
-          *out = std::vec::Vec::new();
-        }
-        if super::try_resize_exact(out, end, 0).is_err() {
-          if start > 0 && out.capacity() > start {
-            super::try_shrink_exact(out, start);
-          }
-          super::try_resize_exact(out, end, 0)?;
-        }
+      } else {
+        self.grow_output_only(start, end, out)?;
       }
       let have = out.len();
       let Some(dst) = out.get_mut(start..end) else {
@@ -215,6 +206,33 @@ cfg_heap! {
           Err(err)
         }
       }
+    }
+
+    /// Grows `out` to hold `end` bytes for an operation that does not insert
+    /// into the dynamic table, reclaiming idle buffers, output excess capacity
+    /// (preserving `out[..start]`), and table slack in sequence on allocation
+    /// pressure.
+    fn grow_output_only(
+      &mut self,
+      start: usize,
+      end: usize,
+      out: &mut std::vec::Vec<u8>,
+    ) -> Result<(), HpackError> {
+      if super::try_resize_amortized(out, end, 0).is_ok() {
+        return Ok(());
+      }
+      if start == 0 && out.capacity() > 0 {
+        *out = std::vec::Vec::new();
+      }
+      self.table.reclaim_slack();
+      if super::try_resize_exact(out, end, 0).is_ok() {
+        return Ok(());
+      }
+      // Trim excess capacity from a nonempty prefix, reclaim table slack again
+      // now that shrinking `out` may have freed space for table replacement
+      // allocations, and retry exact resize.
+      self.trim_output_and_table_slack(start, out);
+      super::try_resize_exact(out, end, 0)
     }
 
     /// Drops idle output and table buffers first, then trims excess capacity
@@ -323,18 +341,7 @@ cfg_heap! {
             usize::MAX,
             start,
           )))?;
-        if super::try_resize_amortized(out, end, 0).is_err() {
-          self.table.reclaim_slack();
-          if start == 0 && out.capacity() > 0 {
-            *out = std::vec::Vec::new();
-          }
-          if super::try_resize_exact(out, end, 0).is_err() {
-            if start > 0 && out.capacity() > start {
-              super::try_shrink_exact(out, start);
-            }
-            super::try_resize_exact(out, end, 0)?;
-          }
-        }
+        self.grow_output_only(start, end, out)?;
         let have = out.len();
         let Some(dst) = out.get_mut(start..end) else {
           out.truncate(start);

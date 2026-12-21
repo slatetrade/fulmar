@@ -604,6 +604,37 @@ impl<'a> DynamicTable<'a> {
     Err(HpackError::TableCapacityExceeded)
   }
 
+  /// Secures the minimum heap storage needed to insert an entry with
+  /// `name_len` and `value_len` bytes without evicting, mutating live entries,
+  /// or performing speculative geometric growth.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) fn reserve_min_for_lengths(
+    &mut self,
+    name_len: usize,
+    value_len: usize,
+  ) -> Result<(), HpackError> {
+    let max_usize = usize::try_from(self.max_size).unwrap_or(usize::MAX);
+    let Some(raw_len) = name_len.checked_add(value_len) else {
+      return Ok(());
+    };
+    let Some(entry_size) = raw_len.checked_add(ENTRY_OVERHEAD) else {
+      return Ok(());
+    };
+    if entry_size > max_usize {
+      return Ok(());
+    }
+    let _ = u32::try_from(name_len).map_err(|_| HpackError::TableCapacityExceeded)?;
+    let _ = u32::try_from(value_len).map_err(|_| HpackError::TableCapacityExceeded)?;
+    let target_size = max_usize.saturating_sub(entry_size);
+    let alloc_limit = usize::try_from(u32::MAX)
+      .unwrap_or(usize::MAX)
+      .min(usize::try_from(isize::MAX).unwrap_or(usize::MAX));
+    let arena_cap = max_usize.saturating_mul(2).min(alloc_limit);
+    let _ = self.ensure_owned_minimums_with_reclaim(raw_len, target_size, arena_cap)?;
+    Ok(())
+  }
+
   /// Secures the minimum heap storage needed to insert `(name, value)` without
   /// evicting, mutating live entries, or performing speculative geometric
   /// growth. Used by [`super::Encoder`] to coordinate output-buffer and table
@@ -615,25 +646,7 @@ impl<'a> DynamicTable<'a> {
     name: &[u8],
     value: &[u8],
   ) -> Result<(), HpackError> {
-    let max_usize = usize::try_from(self.max_size).unwrap_or(usize::MAX);
-    let Some(raw_len) = name.len().checked_add(value.len()) else {
-      return Ok(());
-    };
-    let Some(entry_size) = raw_len.checked_add(ENTRY_OVERHEAD) else {
-      return Ok(());
-    };
-    if entry_size > max_usize {
-      return Ok(());
-    }
-    let _ = u32::try_from(name.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
-    let _ = u32::try_from(value.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
-    let target_size = max_usize.saturating_sub(entry_size);
-    let alloc_limit = usize::try_from(u32::MAX)
-      .unwrap_or(usize::MAX)
-      .min(usize::try_from(isize::MAX).unwrap_or(usize::MAX));
-    let arena_cap = max_usize.saturating_mul(2).min(alloc_limit);
-    let _ = self.ensure_owned_minimums_with_reclaim(raw_len, target_size, arena_cap)?;
-    Ok(())
+    self.reserve_min_for_lengths(name.len(), value.len())
   }
 
   /// Inserts `(name, value)` at the front of the dynamic table (HPACK index
