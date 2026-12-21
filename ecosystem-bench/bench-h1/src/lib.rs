@@ -2489,14 +2489,14 @@ fn encode_req_cases(
         suite_id: "suite3",
         workload_id,
         workload_label,
-        operation_group: "head_encode",
+        operation_group: "head_encode_owned",
         contender_id: "http",
         input_bytes,
         implementation: "http::Request + BytesMut writer",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "allocating HeaderMap",
+        scope_note: "builds owned HeaderMap + BytesMut",
       },
       check: Box::new(move || {
         let mut builder = http::Request::builder()

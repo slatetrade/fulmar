@@ -183,14 +183,14 @@ fn suite_4a() -> Vec<BenchCase> {
         suite_id: "suite4",
         workload_id: "4a_content_type",
         workload_label: "4a. Content-Type (16 vals, 509 B)",
-        operation_group: "media_type",
+        operation_group: "media_type_owned",
         contender_id: "mime",
         input_bytes,
         implementation: "mime::Mime::from_str",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "",
+        scope_note: "owned case-normalized String",
       },
       check: Box::new(move || {
         let mut h = FNV_OFFSET;
@@ -561,14 +561,14 @@ fn suite_4c() -> Vec<BenchCase> {
       suite_id: "suite4",
       workload_id: "4c_http_date",
       workload_label: "4c. HTTP-Date (8 timestamps)",
-      operation_group: "http_date",
+      operation_group: "http_date_owned",
       contender_id: "httpdate",
       input_bytes,
       implementation: "httpdate (parse_http_date + fmt_http_date)",
       is_fulmar: false,
       fulmar_variant: "",
       is_reference_floor: false,
-      scope_note: "convenience String API",
+      scope_note: "allocating String convenience API",
     },
     check: Box::new(|| {
       for &(input, expected) in HTTP_DATES {
