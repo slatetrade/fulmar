@@ -650,11 +650,11 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
   /// (`0x01`, [`General`] mode only).
   ///
   /// - **Server (`!is_client`):** outbound-only push stream; there is no
-  ///   inbound request (`observed = true`, `peer_closed = true`), and response
+  ///   inbound request (pre-observed and peer-closed), and response
   ///   HEADERS start in `SendState::Idle`.
   /// - **Client (`is_client`):** inbound-only push stream; there is no local
-  ///   send half (`send = SendState::Closed`), while the server's sending half
-  ///   remains open (`peer_closed = false`).
+  ///   send half (`SendState::Closed`), while the server's sending half
+  ///   remains open.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn new_push(fsm: Stream<'req, ReqBuf>, is_client: bool, seeded: bool) -> Self {
     Self {
@@ -2244,6 +2244,16 @@ struct CtrlFeed {
   max_push_id: Option<u64>,
 }
 
+/// One control-stream action delivered by [`ControlState::feed`] to its caller.
+enum CtrlAction {
+  /// Validated RFC 9218 `PRIORITY_UPDATE` frame.
+  PriorityUpdate(PriorityUpdate),
+  /// Client raised `MAX_PUSH_ID` (server only).
+  MaxPushId(u64),
+  /// Validated `CANCEL_PUSH` frame with the current `peer_max_push_id`.
+  CancelPush { push_id: u64, peer_max: Option<u64> },
+}
+
 impl<B> ControlState<'_, B> {
   /// A fresh parser backed by caller-provided SETTINGS payload storage.
   fn with_buffer(payload: B) -> Self {
@@ -2519,9 +2529,10 @@ impl<B> ControlState<'_, B> {
   /// [`CtrlFeed`] carries the peer's SETTINGS exactly once — from the call that
   /// completes the first (SETTINGS) frame's payload — the GOAWAY identifier
   /// whenever a GOAWAY frame completed in this call set or lowered it, and the
-  /// latest validated `ORIGIN` summary. Valid RFC 9218 `PRIORITY_UPDATE` frames
-  /// are delivered via `on_priority`. A protocol violation takes precedence over
-  /// anything completed earlier in the same call.
+  /// latest validated `ORIGIN` summary. Valid RFC 9218 `PRIORITY_UPDATE`,
+  /// `MAX_PUSH_ID`, and `CANCEL_PUSH` frames are delivered via `on_action`. A
+  /// protocol violation takes precedence over anything completed earlier in the
+  /// same call.
   ///
   /// `is_client` selects the role-dependent policy (RFC 9114 §7.2, RFC 9412 §2.1,
   /// RFC 9218 §7.2): a client rejects `MAX_PUSH_ID` and `PRIORITY_UPDATE`, while
@@ -2531,9 +2542,7 @@ impl<B> ControlState<'_, B> {
     &mut self,
     is_client: bool,
     bytes: &[u8],
-    on_priority: &mut impl FnMut(PriorityUpdate),
-    on_max_push_id: &mut impl FnMut(u64) -> Result<(), H3Error>,
-    on_cancel_push: &mut impl FnMut(u64, Option<u64>) -> Result<(), H3Error>,
+    on_action: &mut impl FnMut(CtrlAction) -> Result<(), H3Error>,
   ) -> Result<CtrlFeed, H3Error>
   where
     B: AsMut<[u8]>,
@@ -2604,13 +2613,16 @@ impl<B> ControlState<'_, B> {
                 SingleVarintKind::MaxPushId => {
                   let id = frame::decode_max_push_id(slice)?;
                   if self.accept_max_push_id(id)? {
-                    on_max_push_id(id)?;
+                    on_action(CtrlAction::MaxPushId(id))?;
                     fed.max_push_id = Some(id);
                   }
                 }
                 SingleVarintKind::CancelPush => {
                   let id = frame::decode_cancel_push(slice)?;
-                  on_cancel_push(id, self.peer_max_push_id.get())?;
+                  on_action(CtrlAction::CancelPush {
+                    push_id: id,
+                    peer_max: self.peer_max_push_id.get(),
+                  })?;
                 }
               }
               self.cur = CtrlCur::None;
@@ -2893,7 +2905,7 @@ impl<B> ControlState<'_, B> {
                 }
               }
               if let Some(update) = frame::decode_priority_update(push, slice)? {
-                on_priority(update);
+                on_action(CtrlAction::PriorityUpdate(update))?;
               }
               self.cur = CtrlCur::None;
             }
@@ -5241,13 +5253,12 @@ where
         extras,
         ..
       } = self;
-      ctrl.feed(
-        Ro::IS_CLIENT,
-        bytes,
-        &mut |update| {
+      ctrl.feed(Ro::IS_CLIENT, bytes, &mut |action| match action {
+        CtrlAction::PriorityUpdate(update) => {
           events.push_priority_update(update);
-        },
-        &mut |max_push_id| {
+          Ok(())
+        }
+        CtrlAction::MaxPushId(max_push_id) => {
           if !Mo::IS_TUNNEL {
             let tracker = extras
               .get_or_insert_with(|| std::boxed::Box::new(HeapExtras::new()))
@@ -5255,8 +5266,8 @@ where
             let _ = tracker.accept_peer_max_push_id(max_push_id)?;
           }
           Ok(())
-        },
-        &mut |push_id, peer_max| {
+        }
+        CtrlAction::CancelPush { push_id, peer_max } => {
           if Mo::IS_TUNNEL {
             if Ro::IS_CLIENT || !peer_max.is_some_and(|max| push_id <= max) {
               return Err(H3Error::IdError);
@@ -5309,26 +5320,25 @@ where
           }
           let _ = events.push_lifecycle(Event::CancelPush(push_id));
           Ok(())
-        },
-      )?
+        }
+      })?
     };
     #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
     let fed = {
       let Self { ctrl, events, .. } = self;
-      ctrl.feed(
-        Ro::IS_CLIENT,
-        bytes,
-        &mut |update| {
+      ctrl.feed(Ro::IS_CLIENT, bytes, &mut |action| match action {
+        CtrlAction::PriorityUpdate(update) => {
           events.push_priority_update(update);
-        },
-        &mut |_max_push_id| Ok(()),
-        &mut |push_id, peer_max| {
+          Ok(())
+        }
+        CtrlAction::MaxPushId(_) => Ok(()),
+        CtrlAction::CancelPush { push_id, peer_max } => {
           if Ro::IS_CLIENT || !peer_max.is_some_and(|max| push_id <= max) {
             return Err(H3Error::IdError);
           }
           Ok(())
-        },
-      )?
+        }
+      })?
     };
     if let Some(settings) = fed.settings {
       self.settings_peer = Some(settings);
@@ -8648,7 +8658,7 @@ where
       return Err(Error::WouldBlock);
     }
     let validator = OutboundPushValidator::new(headers);
-    let push_ref = self.push_ref();
+    let push_ref = self.extras.as_deref().and_then(HeapExtras::push_ref);
     self
       .tx
       .enqueue(StreamKind::Existing(request_stream), false, |out| {

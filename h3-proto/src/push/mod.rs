@@ -201,7 +201,7 @@ impl PushTracker {
   /// - Enforces `push_id <= limit` (`local_max_push_id` on client, `peer_max_push_id`
   ///   on server), returning [`H3Error::IdError`] if out of range or push is disabled.
   /// - If `push_id` was already promised earlier, verifies `fp` matches per
-  ///   RFC 9114 §7.2.5; a mismatch returns [`H3Error::GeneralProtocolError`].
+  ///   RFC 9114 §7.2.5; a mismatch returns [`H3Error::GeneralProtocol`].
   pub(crate) fn record_promise(
     &mut self,
     is_client: bool,
@@ -225,7 +225,7 @@ impl PushTracker {
     };
     if slot.promised {
       if slot.fingerprint != fp {
-        return Err(H3Error::GeneralProtocolError);
+        return Err(H3Error::GeneralProtocol);
       }
     } else {
       slot.promised = true;
@@ -369,7 +369,7 @@ impl PushTracker {
       && let Some(slot) = self.slots.get(idx)
     {
       if slot.promised && slot.fingerprint != fp {
-        return Err(H3Error::GeneralProtocolError);
+        return Err(H3Error::GeneralProtocol);
       }
       return Ok(());
     }

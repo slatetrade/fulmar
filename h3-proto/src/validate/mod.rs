@@ -691,7 +691,7 @@ pub(crate) fn validate_push_promise_connection(
     return Err(err);
   }
   finish(&scan, MessageKind::Request)?;
-  if !safe_cacheable || !scan.authority || scan.protocol || has_body_cl {
+  if !safe_cacheable || !scan.authority || scan.protocol.is_some() || has_body_cl {
     return Err(H3Error::MessageError);
   }
   Ok(fp)
@@ -758,7 +758,11 @@ impl OutboundPushScan {
       return Err(H3Error::MessageError);
     }
     finish(&self.scan, MessageKind::Request)?;
-    if !self.safe_cacheable || !self.scan.authority || self.scan.protocol || self.has_body_cl {
+    if !self.safe_cacheable
+      || !self.scan.authority
+      || self.scan.protocol.is_some()
+      || self.has_body_cl
+    {
       return Err(H3Error::MessageError);
     }
     Ok(self.fp)

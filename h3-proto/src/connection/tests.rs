@@ -17371,7 +17371,7 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
   // Inconsistent duplicate outbound is rejected locally without failing connection.
   assert_eq!(
     server.send_push_promise(req_id, 0, &PUSH_PROMISE_GET_ALT[..]),
-    Err(Error::Protocol(H3Error::GeneralProtocolError))
+    Err(Error::Protocol(H3Error::GeneralProtocol))
   );
   let mut promise_wire = Vec::new();
   while let Some(tx) = server.poll_transmit() {
@@ -17764,12 +17764,12 @@ fn server_push_validation_errors_goaway_and_protocol_boundaries() {
   let bad_dup = push_promise_frame(0, PUSH_PROMISE_GET_ALT);
   {
     let mut f = client.handle_stream(req_id, &bad_dup, &mut sc).unwrap();
-    assert_eq!(f.next().err(), Some(H3Error::GeneralProtocolError));
+    assert_eq!(f.next().err(), Some(H3Error::GeneralProtocol));
   }
   assert!(client.is_failed());
   assert_eq!(
     client.poll_event(),
-    Some(Event::ConnError(H3Error::GeneralProtocolError))
+    Some(Event::ConnError(H3Error::GeneralProtocol))
   );
 }
 
@@ -17818,6 +17818,6 @@ fn server_push_stream_mid_push_id_fin_is_frame_error_and_inconsistent_drop_drain
   assert!(c2.is_failed());
   assert_eq!(
     c2.poll_event(),
-    Some(Event::ConnError(H3Error::GeneralProtocolError))
+    Some(Event::ConnError(H3Error::GeneralProtocol))
   );
 }

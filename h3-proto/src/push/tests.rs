@@ -48,13 +48,13 @@ fn promise_consistency_duplicate_stream_rejection_and_cancel() {
   t.set_local_max_push_id(4).unwrap();
   assert_eq!(t.record_promise(true, 5, fp1), Err(H3Error::IdError));
 
-  // First promise + identical duplicate succeed; mismatched duplicate fails with GeneralProtocolError.
+  // First promise + identical duplicate succeed; mismatched duplicate fails with GeneralProtocol.
   assert_eq!(t.record_promise(true, 0, fp1), Ok(PromiseOutcome::Accepted));
   assert_eq!(t.client_goaway_id(), Some(1));
   assert_eq!(t.record_promise(true, 0, fp1), Ok(PromiseOutcome::Accepted));
   assert_eq!(
     t.record_promise(true, 0, fp2),
-    Err(H3Error::GeneralProtocolError)
+    Err(H3Error::GeneralProtocol)
   );
 
   // Opening push stream binds stream<->push_id; second push stream for same push_id fails.
