@@ -703,14 +703,19 @@ pub fn run_time_cli(
         "[{binary}] host={} ({}/{} isa={})",
         host.cpu_model, host.os, host.arch, host.best_isa
       );
+      let mut failed = 0usize;
       for c in &mut cases {
         if let Err(err) = (c.check)() {
           eprintln!(
             "CHECK FAILED {}/{}/{}: {err}",
             c.meta.suite_id, c.meta.workload_id, c.meta.implementation
           );
-          std::process::exit(1);
+          failed += 1;
         }
+      }
+      if failed > 0 {
+        eprintln!("[{binary}] {failed}/{} check(s) failed", cases.len());
+        std::process::exit(1);
       }
       println!("[{binary}] checked {} rows ok", cases.len());
     }

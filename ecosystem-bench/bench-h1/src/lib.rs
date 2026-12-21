@@ -1928,8 +1928,14 @@ fn chunked_cases(
       scope_note: "incl. POST head + alloc Vec",
     },
     check: Box::new(move || {
-      let mut dec =
-        httpcodec::RequestDecoder::<httpcodec::BodyDecoder<RemainingBytesDecoder>>::default();
+      let opts = httpcodec::DecodeOptions {
+        max_start_line_size: 1024 * 1024,
+        max_header_size: 1024 * 1024,
+      };
+      let mut dec = httpcodec::RequestDecoder::with_options(
+        httpcodec::BodyDecoder::<RemainingBytesDecoder>::default(),
+        opts,
+      );
       let req = dec
         .decode_from_bytes(full_static)
         .map_err(|e| format!("httpcodec chunked err: {e}"))?;
@@ -1943,8 +1949,14 @@ fn chunked_cases(
       Ok(())
     }),
     run: Box::new(move || {
-      let mut dec =
-        httpcodec::RequestDecoder::<httpcodec::BodyDecoder<RemainingBytesDecoder>>::default();
+      let opts = httpcodec::DecodeOptions {
+        max_start_line_size: 1024 * 1024,
+        max_header_size: 1024 * 1024,
+      };
+      let mut dec = httpcodec::RequestDecoder::with_options(
+        httpcodec::BodyDecoder::<RemainingBytesDecoder>::default(),
+        opts,
+      );
       let req = dec
         .decode_from_bytes(black_box(full_static))
         .expect("httpcodec chunked");
