@@ -802,18 +802,28 @@ fn push_promise_ping_goaway_window_update_continuation_roundtrip() {
 
 #[test]
 fn priority_update_and_unknown_frames_roundtrip() {
-  let mut buf = [0u8; 64];
+  let mut buf = [0u8; 128];
   let n = encode_priority_update(sid(1), b"u=0, i", &mut buf).unwrap();
   let (_, frame) = decode_frame(&buf[..n], DEFAULT_MAX_FRAME_SIZE).unwrap();
   let pu = frame.try_unwrap_priority_update().unwrap();
   assert_eq!(pu.prioritized_element_id(), sid(1));
   assert_eq!(pu.priority_field_value(), b"u=0, i");
 
-  // Valid extension parameters, empty value, and both request (odd) and push (even) stream IDs.
+  // Valid extension parameters, empty dictionary, inner lists, decimals, byte sequences,
+  // booleans, parameters, and both request (odd) and push (even) stream IDs.
   for (elem_id, val) in [
     (sid(1), b"".as_slice()),
-    (sid(2), b"u=5, ext=\"val\"".as_slice()),
-    (sid(3), b"u=0,\ti".as_slice()),
+    (sid(1), b"   ".as_slice()),
+    (sid(2), b"u=5, ext=\"val\\\"\\\\\"".as_slice()),
+    (sid(3), b"u=0,\ti=?0, *tok=foo/bar:baz;p=1.25".as_slice()),
+    (
+      sid(4),
+      b"list=(1 2 \"a\");k=?1, bin=:YWJj:, empty=::".as_slice(),
+    ),
+    (
+      sid(5),
+      b"pad1=:YQ==:, pad2=:YWI=:, neg=-999999999999.999".as_slice(),
+    ),
   ] {
     let n = encode_priority_update(elem_id, val, &mut buf).unwrap();
     let (_, decoded) = decode_frame(&buf[..n], DEFAULT_MAX_FRAME_SIZE).unwrap();
@@ -822,23 +832,49 @@ fn priority_update_and_unknown_frames_roundtrip() {
     assert_eq!(pu.priority_field_value(), val);
   }
 
-  // Non-ASCII and ASCII control bytes rejected on outbound paths without writing `dst`
-  // (RFC 9218 §7.1), while inbound decode preserves raw bytes for connection-level policy.
+  // Non-ASCII, ASCII control bytes, and malformed RFC 8941 §4.2.2 Structured Fields
+  // dictionaries rejected on outbound paths without writing `dst` (RFC 9218 §7.1),
+  // while inbound decode preserves raw bytes for connection-level RFC 9218 §7 policy.
   for bad_val in [
     b"\xff".as_slice(),
     b"u=0,\x80".as_slice(),
     b"u=0\r\n".as_slice(),
     b"\0".as_slice(),
     b"\x7f".as_slice(),
+    b"u=3,".as_slice(),
+    b",u=3".as_slice(),
+    b"U=3".as_slice(),
+    b"\tu=0".as_slice(),
+    b"u=0 foo".as_slice(),
+    b"u=?2".as_slice(),
+    b"u=\"unclosed".as_slice(),
+    b"u=\"bad\\a\"".as_slice(),
+    b"u=\"a\tb\"".as_slice(),
+    b"u=1.".as_slice(),
+    b"u=1.2345".as_slice(),
+    b"u=1234567890123.1".as_slice(),
+    b"u=1234567890123456".as_slice(),
+    b"u=-".as_slice(),
+    b"u=(1\t2)".as_slice(),
+    b"u=(1 2".as_slice(),
+    b"u=((1))".as_slice(),
+    b"u=:YWJ:".as_slice(),
+    b"u=:YR==:".as_slice(),
+    b"u=:Y=Jj:".as_slice(),
+    b"u=1;".as_slice(),
+    b"u=1;\tk=1".as_slice(),
+    b"u=1;k=(1)".as_slice(),
   ] {
     assert_eq!(
       PriorityUpdateFrame::new(sid(1), bad_val),
-      Err(FrameError::ProtocolError)
+      Err(FrameError::ProtocolError),
+      "PriorityUpdateFrame::new should reject {bad_val:?}"
     );
-    let mut dst = [0xaau8; 32];
+    let mut dst = [0xaau8; 64];
     assert_eq!(
       encode_priority_update(sid(1), bad_val, &mut dst),
-      Err(FrameError::ProtocolError)
+      Err(FrameError::ProtocolError),
+      "encode_priority_update should reject {bad_val:?}"
     );
     assert!(dst.iter().all(|&b| b == 0xaa));
 
@@ -849,13 +885,14 @@ fn priority_update_and_unknown_frames_roundtrip() {
       StreamId::ZERO,
     )
     .unwrap();
-    let mut wire_payload = [0u8; 16];
+    let mut wire_payload = [0u8; 64];
     wire_payload[3] = 1;
     wire_payload[4..4 + bad_val.len()].copy_from_slice(bad_val);
     let decoded_raw = decode_payload(hdr, &wire_payload[..4 + bad_val.len()]).unwrap();
     assert_eq!(
       encode_frame(&decoded_raw, &mut dst),
-      Err(FrameError::ProtocolError)
+      Err(FrameError::ProtocolError),
+      "encode_frame should reject {bad_val:?}"
     );
     assert!(dst.iter().all(|&b| b == 0xaa));
   }

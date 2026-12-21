@@ -486,9 +486,9 @@ pub fn encode_continuation(
 
 /// Encodes an RFC 9218 §7.1 `PRIORITY_UPDATE` frame (`0x10`) into `out`.
 ///
-/// Rejects `prioritized_element_id == 0` and non-ASCII / control-byte field
-/// values with [`FrameError::ProtocolError`] before writing, leaving `out`
-/// unmodified on error.
+/// Rejects `prioritized_element_id == 0` and syntactically invalid RFC 8941
+/// §4.2.2 Structured Fields Dictionary values with [`FrameError::ProtocolError`]
+/// before writing, leaving `out` unmodified on error.
 #[inline]
 pub fn encode_priority_update(
   prioritized_element_id: StreamId,

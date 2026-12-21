@@ -5,6 +5,7 @@
 mod decode;
 mod encode;
 mod settings;
+mod sf;
 
 use derive_more::{Display, IsVariant, TryUnwrap};
 
@@ -876,15 +877,12 @@ impl<'a> ContinuationFrame<'a> {
   }
 }
 
-/// Returns `true` when every byte of an outbound RFC 9218 §7.1 Priority Field
-/// Value is printable ASCII (`0x20..=0x7e`) or `HTAB` (`0x09`).
-///
-/// Rejects non-ASCII octets (`>= 0x80`) and ASCII control characters (`NUL`,
-/// `CR`, `LF`, `DEL`, and other C0 controls) while preserving empty values and
-/// arbitrary RFC 8941 Structured Fields extension parameters.
+/// Returns `true` when `value` is a syntactically valid RFC 8941 §4.2.2
+/// Structured Fields Dictionary for an outbound RFC 9218 §7.1 `PRIORITY_UPDATE`
+/// frame (preserving empty dictionaries and valid extension members).
 #[inline]
 pub(crate) fn is_valid_priority_field_value(value: &[u8]) -> bool {
-  value.iter().all(|&b| matches!(b, 0x20..=0x7e | b'\t'))
+  sf::is_valid_dictionary(value)
 }
 
 /// Decoded or outbound `PRIORITY_UPDATE` frame payload for request streams
@@ -897,8 +895,8 @@ pub struct PriorityUpdateFrame<'a> {
 
 impl<'a> PriorityUpdateFrame<'a> {
   /// Constructs a `PRIORITY_UPDATE` frame (`0x10`), rejecting
-  /// `prioritized_element_id == 0` or non-ASCII / control-byte field values
-  /// with [`FrameError::ProtocolError`].
+  /// `prioritized_element_id == 0` or syntactically invalid RFC 8941 §4.2.2
+  /// Structured Fields Dictionary values with [`FrameError::ProtocolError`].
   #[inline]
   pub fn new(
     prioritized_element_id: StreamId,
