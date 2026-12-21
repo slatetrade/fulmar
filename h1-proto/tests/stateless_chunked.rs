@@ -727,9 +727,7 @@ proptest! {
     let mut raw = Vec::new();
     let mut expected_data = Vec::new();
     for (payload, upper, pad_zeros, ext) in &chunks {
-      for _ in 0..*pad_zeros {
-        raw.push(b'0');
-      }
+      raw.extend(core::iter::repeat_n(b'0', *pad_zeros));
       if *upper {
         raw.extend_from_slice(format!("{:X}", payload.len()).as_bytes());
       } else {
@@ -741,9 +739,7 @@ proptest! {
       raw.extend_from_slice(b"\r\n");
       expected_data.extend_from_slice(payload);
     }
-    for _ in 0..last_zeros {
-      raw.push(b'0');
-    }
+    raw.extend(core::iter::repeat_n(b'0', last_zeros));
     raw.extend_from_slice(last_ext.as_bytes());
     raw.extend_from_slice(b"\r\n");
     for (name, lead, val, trail) in &trailers {
