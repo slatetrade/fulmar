@@ -739,14 +739,14 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
-        operation_group: "head_parse_walk",
+        operation_group: "head_parse_owned",
         contender_id: "httpcodec",
         input_bytes,
         implementation: "httpcodec RequestDecoder<NoBody>",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "allocating decoder",
+        scope_note: "copies head into owned Vec",
       },
       check: Box::new(move || {
         let mut dec = httpcodec::RequestDecoder::<httpcodec::NoBodyDecoder>::default();
@@ -1450,14 +1450,14 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
-        operation_group: "head_parse_walk",
+        operation_group: "head_parse_owned",
         contender_id: "httpcodec",
         input_bytes,
         implementation: "httpcodec ResponseDecoder<NoBody>",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "allocating decoder",
+        scope_note: "copies head into owned Vec",
       },
       check: Box::new(move || {
         let mut dec = httpcodec::ResponseDecoder::<httpcodec::NoBodyDecoder>::default();

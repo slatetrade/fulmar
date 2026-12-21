@@ -11,6 +11,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// Raw per-binary JSON schema version (v2: exact 34-feature x86_64 / aarch64 ISA detection).
+const SCHEMA_VERSION: u32 = 2;
 /// Target wall-clock duration per calibrated timing batch (>= 50 ms).
 const TARGET_BATCH: Duration = Duration::from_millis(55);
 /// Minimum acceptable duration for a calibrated timing round.
@@ -324,7 +326,7 @@ pub fn gather_host_info(
   slot_override: Option<String>,
   git_sha_override: Option<String>,
   rustc_override: Option<String>,
-) -> HostInfo {
+) -> Result<HostInfo, String> {
   #[cfg(target_os = "linux")]
   let (cpu_model, cpu_family, cpu_model_id, hypervisor) = {
     let mut cpu = String::from("unknown");
@@ -388,7 +390,18 @@ pub fn gather_host_info(
   );
 
   let (detected_best, isa_features) = detect_isa();
-  let best_isa = best_override.unwrap_or(detected_best);
+  let best_isa = match best_override {
+    Some(overridden) => {
+      let trimmed = overridden.trim();
+      if trimmed != detected_best {
+        return Err(format!(
+          "--best-isa `{overridden}` disagrees with detected host ISA `{detected_best}` (features: `{isa_features}`)"
+        ));
+      }
+      detected_best
+    }
+    None => detected_best,
+  };
 
   let rustc_version = rustc_override
     .or_else(|| run_cmd_stdout("rustc", &["--version"]).map(|s| s.trim().to_string()))
@@ -401,7 +414,7 @@ pub fn gather_host_info(
   let runner_slot =
     slot_override.unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
 
-  HostInfo {
+  Ok(HostInfo {
     os: std::env::consts::OS.to_string(),
     arch: std::env::consts::ARCH.to_string(),
     cpu_model,
@@ -413,7 +426,7 @@ pub fn gather_host_info(
     rustc_version,
     git_sha,
     runner_slot,
-  }
+  })
 }
 
 fn json_escape(s: &str) -> String {
@@ -444,7 +457,7 @@ fn write_host_and_versions(
   versions: &BTreeMap<&'static str, &'static str>,
 ) {
   let _ = writeln!(out, "{{");
-  let _ = writeln!(out, "  \"schema_version\": 1,");
+  let _ = writeln!(out, "  \"schema_version\": {SCHEMA_VERSION},");
   let _ = writeln!(out, "  \"binary\": {},", json_escape(binary));
   let _ = writeln!(out, "  \"mode\": {},", json_escape(mode));
   let _ = writeln!(out, "  \"host\": {{");
@@ -656,23 +669,43 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
       }
       "--json" => {
         i += 1;
-        json = Some(args.get(i).ok_or("--json requires a value")?.clone());
+        let v = args.get(i).ok_or("--json requires a value")?;
+        if v.trim().is_empty() {
+          return Err(String::from("--json must not be empty"));
+        }
+        json = Some(v.clone());
       }
       "--best-isa" => {
         i += 1;
-        best_isa = Some(args.get(i).ok_or("--best-isa requires a value")?.clone());
+        let v = args.get(i).ok_or("--best-isa requires a value")?;
+        if v.trim().is_empty() {
+          return Err(String::from("--best-isa must not be empty"));
+        }
+        best_isa = Some(v.clone());
       }
       "--slot" => {
         i += 1;
-        slot = Some(args.get(i).ok_or("--slot requires a value")?.clone());
+        let v = args.get(i).ok_or("--slot requires a value")?;
+        if v.trim().is_empty() {
+          return Err(String::from("--slot must not be empty"));
+        }
+        slot = Some(v.clone());
       }
       "--git-sha" => {
         i += 1;
-        git_sha = Some(args.get(i).ok_or("--git-sha requires a value")?.clone());
+        let v = args.get(i).ok_or("--git-sha requires a value")?;
+        if v.trim().is_empty() {
+          return Err(String::from("--git-sha must not be empty"));
+        }
+        git_sha = Some(v.clone());
       }
       "--rustc" => {
         i += 1;
-        rustc = Some(args.get(i).ok_or("--rustc requires a value")?.clone());
+        let v = args.get(i).ok_or("--rustc requires a value")?;
+        if v.trim().is_empty() {
+          return Err(String::from("--rustc must not be empty"));
+        }
+        rustc = Some(v.clone());
       }
       other => return Err(format!("unknown argument `{other}`")),
     }
@@ -774,7 +807,13 @@ pub fn run_time_cli(
     }
   };
   cases.retain(|c| suite_matches(&norm_suites, &c.meta));
-  let host = gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc);
+  let host = match gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc) {
+    Ok(h) => h,
+    Err(e) => {
+      eprintln!("{e}");
+      std::process::exit(2);
+    }
+  };
 
   match cli.mode {
     CliMode::List => {
@@ -981,7 +1020,13 @@ pub fn run_alloc_cli(
     }
   };
   cases.retain(|c| suite_matches(&norm_suites, &c.meta));
-  let host = gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc);
+  let host = match gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc) {
+    Ok(h) => h,
+    Err(e) => {
+      eprintln!("{e}");
+      std::process::exit(2);
+    }
+  };
 
   match cli.mode {
     CliMode::List => {

@@ -34,6 +34,63 @@ MIN_VALID_ROUND_NS = 20_000_000
 MIN_VALID_ROUND_MS = 20.0
 MIN_ROUND_MS_TOL = 0.002
 
+BINARY_SCHEMA_VERSION = 2
+SLOT_SCHEMA_VERSION = 6
+
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+GIT_REV_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+RESOLVED_LABEL_RE = re.compile(r"^([^\s]+)\s+\(([^)]+)\)$")
+FULL_SEMVER_RE = re.compile(
+    r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+
+# Exact 18 x86-64-v3 features (memspan AVX2 dispatch set) and 16 additional Ice Lake
+# features (34 total: memspan AVX-512 dispatch set), matching bench-common::detect_isa.
+X86_64_V3_FEATURES = frozenset(
+    {
+        "avx",
+        "avx2",
+        "bmi1",
+        "bmi2",
+        "cmpxchg16b",
+        "f16c",
+        "fma",
+        "fxsr",
+        "lzcnt",
+        "movbe",
+        "popcnt",
+        "sse",
+        "sse2",
+        "sse3",
+        "sse4.1",
+        "sse4.2",
+        "ssse3",
+        "xsave",
+    }
+)
+X86_64_ICELAKE_EXTRA_FEATURES = frozenset(
+    {
+        "aes",
+        "avx512bitalg",
+        "avx512bw",
+        "avx512cd",
+        "avx512dq",
+        "avx512f",
+        "avx512ifma",
+        "avx512vbmi",
+        "avx512vbmi2",
+        "avx512vl",
+        "avx512vnni",
+        "avx512vpopcntdq",
+        "gfni",
+        "pclmulqdq",
+        "vaes",
+        "vpclmulqdq",
+    }
+)
+X86_64_KNOWN_FEATURES = X86_64_V3_FEATURES | X86_64_ICELAKE_EXTRA_FEATURES
+AARCH64_KNOWN_FEATURES = frozenset({"neon", "crc", "aes", "pmull", "sha2", "dotprod"})
+
 HOST_REQUIRED_FIELDS = (
     "os",
     "arch",
@@ -104,6 +161,7 @@ GROUP_DISPLAY_SUFFIX: dict[str, str] = {
     "head_parse_exchange": "stateful client exchange",
     "head_parse_exchange_head_only": "stateful client exchange, head-only",
     "head_parse_transport": "async transport + conn setup",
+    "head_parse_owned": "owned Vec head decoder",
     "keep_alive_exchange": "",
     "chunked_size_line": "size-line",
     "chunked_raw_body": "raw body",
@@ -129,6 +187,7 @@ GROUP_SORT_ORDER: dict[str, int] = {
     "head_parse_exchange": 3,
     "head_parse_exchange_head_only": 4,
     "head_parse_transport": 5,
+    "head_parse_owned": 6,
     "keep_alive_exchange": 0,
     "chunked_size_line": 0,
     "chunked_raw_body": 1,
@@ -157,6 +216,7 @@ HEADLINE_EXCLUDED_GROUPS = {
     "head_parse_exchange",
     "head_parse_exchange_head_only",
     "head_parse_transport",
+    "head_parse_owned",
     "chunked_raw_body_copy",
     "chunked_full_request_owned",
     "multipart_parsed",
@@ -185,7 +245,7 @@ def _build_known_binary_row_inventory() -> dict[str, tuple[RowSpec, ...]]:
             ("suite1", wid, "head_parse_walk", "httparse", "httparse SIMD (parse + walk)", False, "", False),
             ("suite1", wid, "head_parse_walk", "simoom-http1", "simoom-http1 parse_request + walk", False, "", False),
             ("suite1", wid, "head_parse_walk", "picohttpparser-sys", "picohttpparser-sys (C-FFI, scalar)", False, "", False),
-            ("suite1", wid, "head_parse_walk", "httpcodec", "httpcodec RequestDecoder<NoBody>", False, "", False),
+            ("suite1", wid, "head_parse_owned", "httpcodec", "httpcodec RequestDecoder<NoBody>", False, "", False),
             ("suite1", wid, "head_parse_transport", "trillium-http", "trillium-http parse_head_for_bench", False, "", False),
         ])
     h1_rows.extend([
@@ -199,7 +259,7 @@ def _build_known_binary_row_inventory() -> dict[str, tuple[RowSpec, ...]]:
         ("suite1", "1c_response", "head_parse_walk", "httparse", "httparse SIMD (parse + walk)", False, "", False),
         ("suite1", "1c_response", "head_parse_walk", "simoom-http1", "simoom-http1 parse_response + walk", False, "", False),
         ("suite1", "1c_response", "head_parse_walk", "picohttpparser-sys", "picohttpparser-sys (C-FFI, scalar)", False, "", False),
-        ("suite1", "1c_response", "head_parse_walk", "httpcodec", "httpcodec ResponseDecoder<NoBody>", False, "", False),
+        ("suite1", "1c_response", "head_parse_owned", "httpcodec", "httpcodec ResponseDecoder<NoBody>", False, "", False),
         ("suite1", "1f_keep_alive", "keep_alive_exchange", "fulmar", "Connection::new() standalone", True, "conn_new", True),
         ("suite1", "1f_keep_alive", "keep_alive_exchange", "fulmar", "Reused keep-alive Connection + handle + send_response(204) (memspan)", True, "memspan_keepalive", False),
         ("suite1", "1f_keep_alive", "keep_alive_exchange", "fulmar", "Fresh Connection + handle + send_response(204) (memspan)", True, "memspan_fresh", False),
@@ -298,6 +358,22 @@ def _build_known_binary_row_inventory() -> dict[str, tuple[RowSpec, ...]]:
 
 
 KNOWN_BINARY_ROW_INVENTORY: dict[str, tuple[RowSpec, ...]] = _build_known_binary_row_inventory()
+
+
+def _build_canonical_group_participants() -> dict[tuple[str, str, str], frozenset[tuple[str, str]]]:
+    """Map (suite_id, workload_id, operation_group) -> canonical non-floor (binary, implementation) pairs."""
+    groups: dict[tuple[str, str, str], set[tuple[str, str]]] = defaultdict(set)
+    for binary, specs in KNOWN_BINARY_ROW_INVENTORY.items():
+        for spec in specs:
+            sid, wid, op_group, _cid, impl, _is_fulmar, _variant, is_floor = spec
+            if not is_floor:
+                groups[(sid, wid, op_group)].add((binary, impl))
+    return {k: frozenset(v) for k, v in groups.items()}
+
+
+CANONICAL_GROUP_PARTICIPANTS: dict[tuple[str, str, str], frozenset[tuple[str, str]]] = (
+    _build_canonical_group_participants()
+)
 
 LOCK_CRATES_OF_INTEREST = {
     "h1-proto",
@@ -461,6 +537,22 @@ def round_ms_tol(iters: int, expected_ms: float) -> float:
     return max(2e-3, 1e-4 * expected_ms + (6e-5 * iters) / 1e6)
 
 
+def _parse_isa_feature_set(raw: str, path: str) -> set[str]:
+    if raw == "":
+        return set()
+    feats: set[str] = set()
+    for tok in raw.split(","):
+        if not tok or tok != tok.strip().lower():
+            die(
+                f"`{path}` host.isa_features contains empty, padded, or non-lowercase "
+                f"feature token in {raw!r}"
+            )
+        if tok in feats:
+            die(f"`{path}` host.isa_features contains duplicate feature `{tok}` in {raw!r}")
+        feats.add(tok)
+    return feats
+
+
 def validate_host(host: Any, path: str) -> dict[str, str]:
     if not isinstance(host, dict):
         die(f"`{path}` missing `host` object")
@@ -473,6 +565,44 @@ def validate_host(host: Any, path: str) -> dict[str, str]:
             if not val.strip():
                 die(f"`{path}` host.{field} is empty")
         out[field] = val
+
+    arch = out["arch"]
+    best_isa = out["best_isa"]
+    if best_isa != best_isa.strip().lower():
+        die(f"`{path}` host.best_isa must be trimmed lowercase, got {best_isa!r}")
+    feat_set = _parse_isa_feature_set(out["isa_features"], path)
+
+    if arch == "x86_64":
+        unknown = sorted(feat_set - X86_64_KNOWN_FEATURES)
+        if unknown:
+            die(f"`{path}` host.isa_features contains unknown x86_64 feature(s): {unknown}")
+        if X86_64_KNOWN_FEATURES.issubset(feat_set):
+            expected_best = "avx512"
+        elif X86_64_V3_FEATURES.issubset(feat_set):
+            expected_best = "avx2"
+        elif "sse2" in feat_set:
+            expected_best = "sse2"
+        else:
+            expected_best = "scalar"
+        if best_isa != expected_best:
+            die(
+                f"`{path}` host.best_isa={best_isa!r} contradicts x86_64 feature predicate "
+                f"(derived {expected_best!r} from {len(feat_set)} feature(s))"
+            )
+    elif arch == "aarch64":
+        unknown = sorted(feat_set - AARCH64_KNOWN_FEATURES)
+        if unknown:
+            die(f"`{path}` host.isa_features contains unknown aarch64 feature(s): {unknown}")
+        if "neon" not in feat_set:
+            die(f"`{path}` aarch64 host.isa_features must include `neon`, got {out['isa_features']!r}")
+        if best_isa != "neon":
+            die(f"`{path}` aarch64 host.best_isa must be `neon`, got {best_isa!r}")
+    else:
+        if feat_set or best_isa != "scalar":
+            die(
+                f"`{path}` arch={arch!r} expects best_isa=`scalar` and empty isa_features, "
+                f"got best_isa={best_isa!r} isa_features={out['isa_features']!r}"
+            )
     return out
 
 
@@ -878,13 +1008,53 @@ def parse_workspace_memspan_spec(manifest_path: str | None) -> dict[str, str] | 
     die(f"workspace manifest `{manifest_path}` lacks `[workspace.dependencies].memspan`")
 
 
-def extract_resolved_source(res_val: str) -> str:
-    """Extract the parenthesized source identity from `<ver> (<source>[; sha256:...])`."""
-    m = re.search(r"\(([^)]+)\)\s*$", res_val.strip())
+def validate_resolved_version_label(
+    pkg_name: str,
+    res_val: str,
+    ctx: str,
+) -> tuple[tuple[int, int, int, str | None], str, str]:
+    """Validate `<semver> (workspace | registry+<url>; sha256:<64hex> | git+<url>#<40hex>)`."""
+    m = RESOLVED_LABEL_RE.match(res_val.strip())
     if not m:
-        return ""
-    inner = m.group(1).strip()
-    return inner.split(";", 1)[0].strip()
+        die(
+            f"{ctx}: resolved version for `{pkg_name}` must have format "
+            f"`<semver> (<source>[; sha256:<64hex>])`, got {res_val!r}"
+        )
+    ver_str, inner = m.group(1), m.group(2).strip()
+    vm = FULL_SEMVER_RE.match(ver_str)
+    if not vm:
+        die(f"{ctx}: resolved version `{ver_str}` for `{pkg_name}` is not valid semver")
+    semver = (int(vm.group(1)), int(vm.group(2)), int(vm.group(3)), vm.group(4))
+    if inner == "workspace":
+        return semver, "workspace", ""
+    parts = [p.strip() for p in inner.split(";")]
+    src = parts[0]
+    if src.startswith("registry+"):
+        if len(parts) != 2 or not parts[1].startswith("sha256:"):
+            die(
+                f"{ctx}: registry package `{pkg_name}` must record `; sha256:<64-hex>`, "
+                f"got {res_val!r}"
+            )
+        chk = parts[1][len("sha256:"):]
+        if not SHA256_HEX_RE.match(chk):
+            die(
+                f"{ctx}: registry package `{pkg_name}` has invalid SHA-256 checksum {chk!r} "
+                f"in {res_val!r}"
+            )
+        return semver, src, chk
+    if src.startswith("git+"):
+        if len(parts) != 1:
+            die(
+                f"{ctx}: git package `{pkg_name}` has unexpected provenance suffix in {res_val!r}"
+            )
+        frag = urlsplit(src[len("git+"):]).fragment.strip()
+        if not GIT_REV_HEX_RE.match(frag):
+            die(
+                f"{ctx}: git package `{pkg_name}` must record a 40-char lowercase hex commit hash "
+                f"fragment `#<rev>`, got {res_val!r}"
+            )
+        return semver, src, ""
+    die(f"{ctx}: package `{pkg_name}` has unsupported Cargo source {src!r} in {res_val!r}")
 
 
 def _canonical_git_repo_identity(url: str) -> tuple[str, str, str]:
@@ -900,17 +1070,12 @@ def validate_memspan_resolution(
     memspan_spec: dict[str, str] | None,
     ctx: str,
 ) -> None:
-    res_ver = parse_semver(res_val)
-    if res_ver is None:
-        die(f"{ctx}: resolved `memspan` is not a valid semver: {res_val!r}")
-    src = extract_resolved_source(res_val)
-    if not src or src == "workspace":
+    res_ver, src, _chk = validate_resolved_version_label("memspan", res_val, ctx)
+    if src == "workspace":
         die(
             f"{ctx}: `memspan` must resolve from an external Cargo source (git+ or registry+), "
             f"got {res_val!r}"
         )
-    if not (src.startswith("git+") or src.startswith("registry+")):
-        die(f"{ctx}: `memspan` has unexpected source identity {src!r} in {res_val!r}")
     if memspan_spec is None:
         return
     if "git" in memspan_spec:
@@ -930,8 +1095,6 @@ def validate_memspan_resolution(
         if "rev" in memspan_spec:
             got_rev = urlsplit(got_url).fragment.strip()
             exp_rev = memspan_spec["rev"].strip()
-            if not got_rev:
-                die(f"{ctx}: resolved git `memspan` source {src!r} lacks commit hash `#<rev>`")
             if len(exp_rev) == 40:
                 ok_rev = got_rev == exp_rev
             else:
@@ -964,6 +1127,11 @@ def validate_binary_lock_provenance(
 ) -> None:
     if not resolved:
         die(f"{ctx}: empty resolved crate set for binary `{binary}`")
+    parsed_resolved: dict[str, tuple[tuple[int, int, int, str | None], str, str]] = {}
+    for pkg_name, res_val in sorted(resolved.items()):
+        parsed_resolved[pkg_name] = validate_resolved_version_label(
+            pkg_name, res_val, f"{ctx} ({binary})"
+        )
     must_verify_memspan = memspan_spec is not None and binary == "bench-h1"
     for decl_name, decl_val in sorted(declared.items()):
         lock_pkg = DECLARED_CRATE_TO_LOCK_PKG.get(decl_name, decl_name)
@@ -973,15 +1141,10 @@ def validate_binary_lock_provenance(
                 f"`{lock_pkg}` (declared as `{decl_name}`={decl_val!r})"
             )
         res_val = resolved[lock_pkg]
-        res_ver = parse_semver(res_val)
-        if res_ver is None:
-            die(
-                f"{ctx}: resolved version for `{lock_pkg}` in `{binary}` is not a valid semver: "
-                f"{res_val!r}"
-            )
+        res_ver, src, _chk = parsed_resolved[lock_pkg]
         dv_low = decl_val.strip().lower()
         if dv_low.startswith("workspace"):
-            if not res_val.endswith(" (workspace)"):
+            if src != "workspace":
                 die(
                     f"{ctx}: workspace package `{lock_pkg}` in `{binary}` did not resolve locally "
                     f"(got {res_val!r})"
@@ -994,16 +1157,10 @@ def validate_binary_lock_provenance(
             if "+memspan" in dv_low:
                 must_verify_memspan = True
         else:
-            src = extract_resolved_source(res_val)
-            if not src or src == "workspace":
+            if src == "workspace":
                 die(
                     f"{ctx}: external dependency `{lock_pkg}` in `{binary}` must carry a non-local "
                     f"Cargo source identity (got {res_val!r})"
-                )
-            if not (src.startswith("registry+") or src.startswith("git+")):
-                die(
-                    f"{ctx}: external dependency `{lock_pkg}` in `{binary}` has unexpected source "
-                    f"{src!r} ({res_val!r})"
                 )
             decl_ver = parse_semver(decl_val)
             if decl_ver is None:
@@ -1214,6 +1371,26 @@ def parse_single_lockfile(path: str, expected_root_pkg: str) -> tuple[dict[str, 
     for idx in sorted(reachable):
         p = packages[idx]
         name, ver, src, chk = p["name"], p["version"], p["source"], p.get("checksum", "")
+        if not src:
+            if chk:
+                die(f"lockfile `{path}` local package `{name}` {ver} has unexpected checksum {chk!r}")
+        elif src.startswith("registry+"):
+            if not SHA256_HEX_RE.match(chk):
+                die(
+                    f"lockfile `{path}` reachable registry package `{name}` {ver} has missing or "
+                    f"invalid SHA-256 checksum {chk!r}"
+                )
+        elif src.startswith("git+"):
+            if chk:
+                die(f"lockfile `{path}` reachable git package `{name}` {ver} has unexpected checksum {chk!r}")
+            frag = urlsplit(src[len("git+"):]).fragment.strip()
+            if not GIT_REV_HEX_RE.match(frag):
+                die(
+                    f"lockfile `{path}` reachable git package `{name}` {ver} lacks valid 40-hex "
+                    f"commit hash fragment in source {src!r}"
+                )
+        else:
+            die(f"lockfile `{path}` reachable package `{name}` {ver} has unsupported source {src!r}")
         graph_nodes.append(
             {
                 "name": name,
@@ -1226,7 +1403,7 @@ def parse_single_lockfile(path: str, expected_root_pkg: str) -> tuple[dict[str, 
         if name in LOCK_CRATES_OF_INTEREST:
             if not src:
                 label = f"{ver} (workspace)"
-            elif chk:
+            elif src.startswith("registry+"):
                 label = f"{ver} ({src}; sha256:{chk})"
             else:
                 label = f"{ver} ({src})"
@@ -1342,6 +1519,12 @@ def combine_slot(
 
     for tp in time_paths:
         doc = read_json(tp)
+        sv = require_int(doc.get("schema_version"), f"`{tp}`.schema_version", min_val=1)
+        if sv != BINARY_SCHEMA_VERSION:
+            die(
+                f"`{tp}` unsupported binary schema_version={sv} (required {BINARY_SCHEMA_VERSION}; "
+                f"regenerate with current ISA detector)"
+            )
         if doc.get("mode") != "time":
             die(f"`{tp}` expected mode `time`, got {doc.get('mode')!r}")
         binary = require_str(doc.get("binary"), f"`{tp}`.binary", nonempty=True)
@@ -1495,6 +1678,12 @@ def combine_slot(
     alloc_binaries: set[str] = set()
     for ap in alloc_paths:
         doc = read_json(ap)
+        sv = require_int(doc.get("schema_version"), f"`{ap}`.schema_version", min_val=1)
+        if sv != BINARY_SCHEMA_VERSION:
+            die(
+                f"`{ap}` unsupported binary schema_version={sv} (required {BINARY_SCHEMA_VERSION}; "
+                f"regenerate with current ISA detector)"
+            )
         if doc.get("mode") != "alloc":
             die(f"`{ap}` expected mode `alloc`, got {doc.get('mode')!r}")
         binary = require_str(doc.get("binary"), f"`{ap}`.binary", nonempty=True)
@@ -1699,7 +1888,7 @@ def combine_slot(
         )
 
     combined = {
-        "schema_version": 5,
+        "schema_version": SLOT_SCHEMA_VERSION,
         "mode": "slot",
         "host": host_ref,
         "suites_filter": suites_filter_ref,
@@ -1719,9 +1908,6 @@ def combine_slot(
         json.dump(combined, handle, indent=2, allow_nan=False)
         handle.write("\n")
     return combined
-
-
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def validate_binary_version_record(raw: Any, ctx: str) -> dict[str, Any]:
@@ -1753,6 +1939,12 @@ def load_slot(
     workspace_manifest: str | None = None,
 ) -> dict[str, Any]:
     doc = read_json(path)
+    sv = require_int(doc.get("schema_version"), f"`{path}`.schema_version", min_val=1)
+    if sv != SLOT_SCHEMA_VERSION:
+        die(
+            f"`{path}` unsupported slot schema_version={sv} (required {SLOT_SCHEMA_VERSION}; "
+            f"legacy ISA records cannot be pooled)"
+        )
     if doc.get("mode") != "slot":
         die(f"`{path}` expected combined slot JSON (mode `slot`), got {doc.get('mode')!r}")
     host = validate_host(doc.get("host"), path)
@@ -2414,7 +2606,7 @@ def merge_slots(
                     )
 
     return {
-        "schema_version": 5,
+        "schema_version": SLOT_SCHEMA_VERSION,
         "total_slots": len(slots),
         "distinct_cpu_models": len(groups_out),
         "suites_filter": ref_suites_filter,
@@ -2458,10 +2650,21 @@ def merge_slots(
 
 
 def evaluate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute contender-deduplicated competition ranks only when EVERY non-floor row met >= 20 ms."""
+    """Compute contender-deduplicated competition ranks only when EVERY canonical non-floor row is present and met >= 20 ms."""
     non_floor_rows = [r for r in rows if not r["is_reference_floor"]]
     has_fulmar = any(r["is_fulmar"] for r in non_floor_rows)
-    ranking_complete = all(bool(r.get("target_met", False)) for r in non_floor_rows)
+    timing_complete = all(bool(r.get("target_met", False)) for r in non_floor_rows)
+    missing_participants: list[tuple[str, str]] = []
+    unexpected_participants: list[tuple[str, str]] = []
+    if rows:
+        swg = (rows[0]["suite_id"], rows[0]["workload_id"], rows[0]["operation_group"])
+        required = CANONICAL_GROUP_PARTICIPANTS.get(swg)
+        if required is not None:
+            observed = {(r["binary"], r["implementation"]) for r in non_floor_rows}
+            missing_participants = sorted(required - observed)
+            unexpected_participants = sorted(observed - required)
+    participants_complete = len(missing_participants) == 0 and len(unexpected_participants) == 0
+    ranking_complete = timing_complete and participants_complete
 
     has_invalid_fulmar = any(
         r["is_fulmar"] and (not bool(r.get("target_met", False))) for r in non_floor_rows
@@ -2482,6 +2685,10 @@ def evaluate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 rank_map[rk] = "unranked"
         return {
             "ranking_complete": False,
+            "timing_complete": timing_complete,
+            "participants_complete": participants_complete,
+            "missing_participants": missing_participants,
+            "unexpected_participants": unexpected_participants,
             "has_fulmar": has_fulmar,
             "best_fulmar": None,
             "best_comp": None,
@@ -2547,6 +2754,10 @@ def evaluate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "ranking_complete": True,
+        "timing_complete": True,
+        "participants_complete": True,
+        "missing_participants": [],
+        "unexpected_participants": [],
         "has_fulmar": has_fulmar,
         "best_fulmar": best_fulmar,
         "best_comp": best_comp,
@@ -2626,6 +2837,19 @@ def render_markdown(merged: dict[str, Any]) -> str:
             f"- **WARNING — Short timing batches:** {len(low_dur)} row observation(s) "
             f"fell below the {MIN_VALID_ROUND_MS:.0f} ms round floor even at the iteration cap."
         )
+    incomplete_participant_groups = sum(
+        1
+        for g in groups
+        for w in group_order
+        if g["workloads"].get(w["group_key"])
+        and not evaluate_group(g["workloads"][w["group_key"]])["participants_complete"]
+    )
+    if incomplete_participant_groups:
+        lines.append(
+            f"- **WARNING — Incomplete operation groups:** {incomplete_participant_groups} "
+            "operation group(s) are missing canonical binary/variant participant(s); "
+            "competitive ranks and headline scores are withheld for those groups."
+        )
     lines.append("")
 
     # 1. Discovered CPU Models Table
@@ -2682,7 +2906,14 @@ def render_markdown(merged: dict[str, Any]) -> str:
                 cells.append("—")
                 continue
             if not ev["ranking_complete"]:
-                cells.append(f"incomplete (< {MIN_VALID_ROUND_MS:.0f} ms)")
+                reasons: list[str] = []
+                if ev["missing_participants"]:
+                    reasons.append(f"missing {len(ev['missing_participants'])} canonical row(s)")
+                if ev["unexpected_participants"]:
+                    reasons.append(f"{len(ev['unexpected_participants'])} unexpected row(s)")
+                if not ev["timing_complete"]:
+                    reasons.append(f"< {MIN_VALID_ROUND_MS:.0f} ms")
+                cells.append(f"incomplete ({'; '.join(reasons)})")
                 continue
             bf = ev["best_fulmar"]
             bc = ev["best_comp"]
@@ -2743,8 +2974,14 @@ def render_markdown(merged: dict[str, Any]) -> str:
         any_present = False
         for g in groups:
             rows = g["workloads"].get(gkey, [])
-            mrow = next((r for r in rows if r["fulmar_variant"] == mv), None)
-            srow = next((r for r in rows if r["fulmar_variant"] == sv), None)
+            mrow = next(
+                (r for r in rows if r["binary"] == "bench-h1" and r["fulmar_variant"] == mv),
+                None,
+            )
+            srow = next(
+                (r for r in rows if r["binary"] == "bench-h1-swar" and r["fulmar_variant"] == sv),
+                None,
+            )
             if mrow is not None and srow is not None:
                 any_present = True
                 if not (bool(mrow.get("target_met", False)) and bool(srow.get("target_met", False))):
@@ -2814,6 +3051,29 @@ def render_markdown(merged: dict[str, Any]) -> str:
             rank_map = ev["rank_map"]
             lines.append(f"**{w['display_label']}**")
             lines.append("")
+            if not ev["participants_complete"]:
+                notes_parts: list[str] = []
+                if ev["missing_participants"]:
+                    missing_str = ", ".join(
+                        f"`{b}:{impl}`" for b, impl in ev["missing_participants"][:4]
+                    )
+                    extra_cnt = len(ev["missing_participants"]) - 4
+                    if extra_cnt > 0:
+                        missing_str += f" (+{extra_cnt} more)"
+                    notes_parts.append(
+                        f"missing {len(ev['missing_participants'])} canonical participant(s): {missing_str}"
+                    )
+                if ev["unexpected_participants"]:
+                    unexp_str = ", ".join(
+                        f"`{b}:{impl}`" for b, impl in ev["unexpected_participants"][:4]
+                    )
+                    notes_parts.append(
+                        f"{len(ev['unexpected_participants'])} unexpected participant(s): {unexp_str}"
+                    )
+                lines.append(
+                    f"> *Competitive ranks withheld — {'; '.join(notes_parts)}.*"
+                )
+                lines.append("")
             lines.append(
                 "| Rank | Implementation | Median (ns/op) | Min..Max (CV%) | vs Fastest Comp | Throughput (MiB/s) | Allocs/op | Bytes/op | Peak (B) | Notes |"
             )
@@ -2866,8 +3126,28 @@ def _selftest() -> int:
     """Self-test combination, filtering, grouping, ranking, and fail-closed refusals."""
 
     def make_host(
-        os_name: str, arch: str, cpu: str, isa: str, slot: str, sha: str = "deadbeef1234"
+        os_name: str,
+        arch: str,
+        cpu: str,
+        isa: str,
+        slot: str,
+        sha: str = "deadbeef1234",
+        isa_features: str | None = None,
     ) -> dict[str, str]:
+        if isa_features is None:
+            if arch == "x86_64":
+                if isa == "avx512":
+                    isa_features = ",".join(sorted(X86_64_KNOWN_FEATURES))
+                elif isa == "avx2":
+                    isa_features = ",".join(sorted(X86_64_V3_FEATURES))
+                elif isa == "sse2":
+                    isa_features = "sse,sse2"
+                else:
+                    isa_features = ""
+            elif arch == "aarch64":
+                isa_features = "neon,crc,aes,pmull,sha2,dotprod"
+            else:
+                isa_features = ""
         return {
             "os": os_name,
             "arch": arch,
@@ -2876,7 +3156,7 @@ def _selftest() -> int:
             "cpu_model_id": "1",
             "hypervisor": "Microsoft" if os_name == "linux" else "Apple",
             "best_isa": isa,
-            "isa_features": isa,
+            "isa_features": isa_features,
             "rustc_version": "rustc 1.96.0 (test)",
             "git_sha": sha,
             "runner_slot": slot,
@@ -2969,6 +3249,12 @@ def _selftest() -> int:
         raise AssertionError(f"{label}: expected SystemExit(1)")
 
     with tempfile.TemporaryDirectory() as tmp:
+        chk_httparse = "a" * 64
+        chk_mime = "b" * 64
+        chk_simoom_a = "c" * 64
+        chk_simoom_b = "d" * 64
+        chk_alt = "e" * 64
+
         lock_h1 = os.path.join(tmp, "h1.lock")
         with open(lock_h1, "w", encoding="utf-8") as fh:
             fh.write(
@@ -2980,6 +3266,7 @@ def _selftest() -> int:
                 'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
                 '[[package]]\nname = "httparse"\nversion = "1.10.1"\n'
                 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{chk_httparse}"\n'
             )
         lock_sem = os.path.join(tmp, "sem.lock")
         with open(lock_sem, "w", encoding="utf-8") as fh:
@@ -2988,6 +3275,7 @@ def _selftest() -> int:
                 'dependencies = [\n "mime",\n]\n'
                 '[[package]]\nname = "mime"\nversion = "0.3.18"\n'
                 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{chk_mime}"\n'
             )
         lock_empty = os.path.join(tmp, "empty.lock")
         with open(lock_empty, "w", encoding="utf-8") as fh:
@@ -3003,6 +3291,7 @@ def _selftest() -> int:
                 'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
                 '[[package]]\nname = "httparse"\nversion = "2.0.0"\n'
                 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{chk_httparse}"\n'
             )
         lock_prerelease = os.path.join(tmp, "prerelease.lock")
         with open(lock_prerelease, "w", encoding="utf-8") as fh:
@@ -3015,12 +3304,14 @@ def _selftest() -> int:
                 'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
                 '[[package]]\nname = "httparse"\nversion = "1.10.1-beta.1"\n'
                 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{chk_httparse}"\n'
             )
         lock_registry_root = os.path.join(tmp, "registry_root.lock")
         with open(lock_registry_root, "w", encoding="utf-8") as fh:
             fh.write(
                 '[[package]]\nname = "bench-synth-h1"\nversion = "0.0.0"\n'
                 'source = "registry+https://github.com/rust-lang/crates.io-index" # trailing comment\n'
+                f'checksum = "{chk_httparse}"\n'
                 'dependencies = [\n "h1-proto",\n "httparse",\n]\n'
                 '[[package]]\nname = "h1-proto"\nversion = "0.0.1"\n'
                 'dependencies = [\n "memspan",\n]\n'
@@ -3045,11 +3336,13 @@ def _selftest() -> int:
                 'dependencies = [\n "h1-proto",\n "httparse",\n]\n'
                 '[[package]]\nname = "h1-proto"\nversion = "0.0.1"\n'
                 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{chk_httparse}"\n'
                 'dependencies = [\n "memspan",\n]\n'
                 '[[package]]\nname = "memspan"\nversion = "0.1.3"\n'
                 'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
                 '[[package]]\nname = "httparse"\nversion = "1.10.1"\n'
                 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{chk_httparse}"\n'
             )
         lock_unlinked_root = os.path.join(tmp, "unlinked_root.lock")
         with open(lock_unlinked_root, "w", encoding="utf-8") as fh:
@@ -3108,7 +3401,7 @@ def _selftest() -> int:
                     with open(tf, "w", encoding="utf-8") as fh:
                         json.dump(
                             {
-                                "schema_version": 1, "binary": "bench-synth-h1", "mode": "time",
+                                "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-synth-h1", "mode": "time",
                                 "host": host, "crate_versions": decl, "suites_filter": "1a",
                                 "round_seed": ri, "requested_rounds": 1,
                                 "rows": build_rows([ri]),
@@ -3121,7 +3414,7 @@ def _selftest() -> int:
                 with open(tf, "w", encoding="utf-8") as fh:
                     json.dump(
                         {
-                            "schema_version": 1, "binary": "bench-synth-h1", "mode": "time",
+                            "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-synth-h1", "mode": "time",
                             "host": host, "crate_versions": decl, "suites_filter": "1a",
                             "round_seed": 0, "requested_rounds": 3,
                             "rows": build_rows([0, 1, 2]),
@@ -3134,7 +3427,7 @@ def _selftest() -> int:
             with open(af, "w", encoding="utf-8") as fh:
                 json.dump(
                     {
-                        "schema_version": 1, "binary": "bench-synth-h1", "mode": "alloc",
+                        "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-synth-h1", "mode": "alloc",
                         "host": host, "crate_versions": decl, "suites_filter": "1a",
                         "rows": [
                             make_alloc_row(r["suite_id"], r["workload_id"], r["operation_group"], r["contender_id"], r["implementation"])
@@ -3153,7 +3446,7 @@ def _selftest() -> int:
                         with open(stf, "w", encoding="utf-8") as fh:
                             json.dump(
                                 {
-                                    "schema_version": 1, "binary": "bench-semantics", "mode": "time",
+                                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-semantics", "mode": "time",
                                     "host": host, "crate_versions": {"mime": "0.3.18"},
                                     "suites_filter": "1a",
                                     "round_seed": ri, "requested_rounds": 1, "rows": [],
@@ -3166,7 +3459,7 @@ def _selftest() -> int:
                     with open(stf, "w", encoding="utf-8") as fh:
                         json.dump(
                             {
-                                "schema_version": 1, "binary": "bench-semantics", "mode": "time",
+                                "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-semantics", "mode": "time",
                                 "host": host, "crate_versions": {"mime": "0.3.18"},
                                 "suites_filter": "1a",
                                 "round_seed": 0, "requested_rounds": 3, "rows": [],
@@ -3178,7 +3471,7 @@ def _selftest() -> int:
                 with open(saf, "w", encoding="utf-8") as fh:
                     json.dump(
                         {
-                            "schema_version": 1, "binary": "bench-semantics", "mode": "alloc",
+                            "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-semantics", "mode": "alloc",
                             "host": host, "crate_versions": {"mime": "0.3.18"},
                             "suites_filter": "1a", "rows": [],
                         },
@@ -3212,7 +3505,7 @@ def _selftest() -> int:
             with open(wf, "w", encoding="utf-8") as fh:
                 json.dump(
                     {
-                        "schema_version": 1, "binary": "bench-h1", "mode": "time",
+                        "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-h1", "mode": "time",
                         "host": host_w, "crate_versions": {"h1-proto": "workspace"},
                         "suites_filter": "1a",
                         "round_seed": seed, "requested_rounds": 1,
@@ -3231,7 +3524,7 @@ def _selftest() -> int:
         with open(wa, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-h1", "mode": "alloc",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-h1", "mode": "alloc",
                     "host": host_w, "crate_versions": {"h1-proto": "workspace"},
                     "suites_filter": "1a",
                     "rows": [make_alloc_row("suite1", "1a_get_browser", "head_parse_walk", "fulmar", "h1-proto")],
@@ -3379,14 +3672,14 @@ def _selftest() -> int:
         sb_merged = merge_slots([load_slot(short_slot_path)])
         sb_ev = evaluate_group(sb_merged["groups"][0]["workloads"]["suite1::1a_get_browser::head_parse_walk"])
         assert not sb_ev["ranking_complete"], "group with sub-floor row must withhold competitive ranking"
+        assert not sb_ev["timing_complete"]
         assert sb_ev["rank_map"][("bench-synth-h1", "h1-proto HeaderSlots Strict (memspan)")] == "invalid"
         assert sb_ev["rank_map"][("bench-synth-h1", "h1-proto HeaderSlots Strict (SWAR)")] == "unranked"
         assert not sb_ev["fulmar_wins"]
         sb_md = render_markdown(sb_merged)
         assert "| **Ecosystem #1 Score** | **0/0 #1** |" in sb_md
-        assert "incomplete (< 20 ms)" in sb_md
-        assert "invalid (< 20 ms)" in sb_md
-        print("  ok: sub-floor (< 20 ms) row withholds group ranking and A/B ratios")
+        assert "< 20 ms" in sb_md
+        print("  ok: sub-floor (< 20 ms) row withholds group ranking")
 
         # 21b. One sub-floor competitor batch across two matching slots MUST NOT reverse pooled winner!
         rev_a = os.path.join(tmp, "rev_a.json")
@@ -3432,22 +3725,21 @@ def _selftest() -> int:
 
         # 22. Different CPU family/model/ISA features or unknown CPUs MUST NOT pool together,
         # while identical CPUs with differently-ordered isa_features DO pool cleanly!
-        h_cpu_a = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c1")
+        v3_sorted = ",".join(sorted(X86_64_V3_FEATURES))
+        v3_rev = ",".join(reversed(sorted(X86_64_V3_FEATURES)))
+        v3_plus_aes = ",".join(sorted(X86_64_V3_FEATURES | {"aes"}))
+        h_cpu_a = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c1", isa_features=v3_sorted)
         h_cpu_a["cpu_family"] = "25"
         h_cpu_a["cpu_model_id"] = "1"
-        h_cpu_a["isa_features"] = "sse2,avx2"
-        h_cpu_a_dup = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c1b")
+        h_cpu_a_dup = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c1b", isa_features=v3_rev)
         h_cpu_a_dup["cpu_family"] = "25"
         h_cpu_a_dup["cpu_model_id"] = "1"
-        h_cpu_a_dup["isa_features"] = "avx2,sse2"
-        h_cpu_b = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c2")
+        h_cpu_b = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c2", isa_features=v3_sorted)
         h_cpu_b["cpu_family"] = "25"
         h_cpu_b["cpu_model_id"] = "2"
-        h_cpu_b["isa_features"] = "sse2,avx2"
-        h_cpu_c = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c3")
+        h_cpu_c = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c3", isa_features=v3_plus_aes)
         h_cpu_c["cpu_family"] = "25"
         h_cpu_c["cpu_model_id"] = "1"
-        h_cpu_c["isa_features"] = "sse2,avx2,bmi2"
         h_cpu_u1 = make_host("linux", "x86_64", "unknown", "avx2", "x86_64-u1")
         h_cpu_u2 = make_host("linux", "x86_64", "unknown", "avx2", "x86_64-u2")
         s_c1 = write_slot("c1", h_cpu_a, fulmar_1a_mem=150.0, verilith_1a=160.0, httparse_simd_walk=130.0, httparse_scalar_walk=125.0)
@@ -3471,7 +3763,9 @@ def _selftest() -> int:
         validate_binary_lock_provenance(
             "bench-httparse-scalar",
             {"httparse-scalar": "1.10.1 (no_std)"},
-            {"httparse": "1.10.1 (registry+https://github.com/rust-lang/crates.io-index; sha256:abcd)"},
+            {
+                "httparse": f"1.10.1 (registry+https://github.com/rust-lang/crates.io-index; sha256:{chk_httparse})"
+            },
             "selftest-scalar",
         )
         # Alternate registry source MUST NOT merge with crates.io source for the same crate version!
@@ -3486,6 +3780,7 @@ def _selftest() -> int:
                 'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
                 '[[package]]\nname = "httparse"\nversion = "1.10.1"\n'
                 'source = "registry+https://other.example/index"\n'
+                f'checksum = "{chk_alt}"\n'
             )
         alt_slot = os.path.join(tmp, "alt_reg_slot.json")
         alt_h1_t = os.path.join(tmp, "alt_reg_t.json")
@@ -3541,7 +3836,7 @@ def _selftest() -> int:
         # Transitive non-allowlisted scanner dep (`simoom-sys`) diff MUST fail cross-slot merge via lock_graph_sha256!
         lock_tr_a = os.path.join(tmp, "tr_a.lock")
         lock_tr_b = os.path.join(tmp, "tr_b.lock")
-        for lp, sys_ver, sys_chk in [(lock_tr_a, "0.2.0", "aaaa"), (lock_tr_b, "0.2.1", "bbbb")]:
+        for lp, sys_ver, sys_chk in [(lock_tr_a, "0.2.0", chk_simoom_a), (lock_tr_b, "0.2.1", chk_simoom_b)]:
             with open(lp, "w", encoding="utf-8") as fh:
                 fh.write(
                     '[[package]]\nname = "bench-synth-h1"\nversion = "0.0.0"\n'
@@ -3552,6 +3847,7 @@ def _selftest() -> int:
                     'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
                     '[[package]]\nname = "httparse"\nversion = "1.10.1"\n'
                     'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                    f'checksum = "{chk_httparse}"\n'
                     f'[[package]]\nname = "simoom-sys"\nversion = "{sys_ver}"\n'
                     'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
                     f'checksum = "{sys_chk}"\n'
@@ -3649,7 +3945,7 @@ def _selftest() -> int:
         with open(huge_t, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-semantics", "mode": "time",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-semantics", "mode": "time",
                     "host": host_w, "crate_versions": {"mime": "0.3.18"},
                     "suites_filter": "1a",
                     "round_seed": 0, "requested_rounds": 1 << 64, "rows": [],
@@ -3660,7 +3956,7 @@ def _selftest() -> int:
         with open(huge_a, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-semantics", "mode": "alloc",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-semantics", "mode": "alloc",
                     "host": host_w, "crate_versions": {"mime": "0.3.18"},
                     "suites_filter": "1a", "rows": [],
                 },
@@ -3691,7 +3987,7 @@ def _selftest() -> int:
         with open(edge_t, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-synth-h1", "mode": "time",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-synth-h1", "mode": "time",
                     "host": host_w, "crate_versions": {"h1-proto": "workspace (std+memspan)"},
                     "suites_filter": "1a", "round_seed": 0, "requested_rounds": 3,
                     "rows": [edge_row],
@@ -3702,7 +3998,7 @@ def _selftest() -> int:
         with open(edge_a, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-synth-h1", "mode": "alloc",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-synth-h1", "mode": "alloc",
                     "host": host_w, "crate_versions": {"h1-proto": "workspace (std+memspan)"},
                     "suites_filter": "1a",
                     "rows": [
@@ -3725,7 +4021,7 @@ def _selftest() -> int:
         with open(bad_sf_t, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-httparse-scalar", "mode": "time",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-httparse-scalar", "mode": "time",
                     "host": make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-a"),
                     "crate_versions": {"httparse-scalar": "1.10.1 (no_std)"},
                     "suites_filter": "suite4", "round_seed": 0, "requested_rounds": 3, "rows": [],
@@ -3736,7 +4032,7 @@ def _selftest() -> int:
         with open(bad_sf_a, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-httparse-scalar", "mode": "alloc",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-httparse-scalar", "mode": "alloc",
                     "host": make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-a"),
                     "crate_versions": {"httparse-scalar": "1.10.1 (no_std)"},
                     "suites_filter": "suite4", "rows": [],
@@ -3758,7 +4054,7 @@ def _selftest() -> int:
         with open(forged_sf_t, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-httparse-scalar", "mode": "time",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-httparse-scalar", "mode": "time",
                     "host": make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-a"),
                     "crate_versions": {"httparse-scalar": "1.10.1 (no_std)"},
                     "suites_filter": "1a", "round_seed": 0, "requested_rounds": 3, "rows": [],
@@ -3769,7 +4065,7 @@ def _selftest() -> int:
         with open(forged_sf_a, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-httparse-scalar", "mode": "alloc",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-httparse-scalar", "mode": "alloc",
                     "host": make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-a"),
                     "crate_versions": {"httparse-scalar": "1.10.1 (no_std)"},
                     "suites_filter": "1a", "rows": [],
@@ -3861,7 +4157,7 @@ def _selftest() -> int:
         with open(sem4c_drop_t, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-semantics", "mode": "time",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-semantics", "mode": "time",
                     "host": host_w, "crate_versions": {"http-semantics": "workspace", "httpdate": "1.0.4"},
                     "suites_filter": "4c", "round_seed": 0, "requested_rounds": 3,
                     "rows": sem4c_rows_incomplete,
@@ -3872,7 +4168,7 @@ def _selftest() -> int:
         with open(sem4c_drop_a, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "schema_version": 1, "binary": "bench-semantics", "mode": "alloc",
+                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-semantics", "mode": "alloc",
                     "host": host_w, "crate_versions": {"http-semantics": "workspace", "httpdate": "1.0.4"},
                     "suites_filter": "4c",
                     "rows": [
@@ -3925,19 +4221,271 @@ def _selftest() -> int:
             lambda: load_slot(no_res_slot, workspace_manifest=""),
         )
         # Runners differing only in VAES availability MUST NOT be pooled!
-        h_vaes_yes = make_host("linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx512", "x86_64-v1")
+        h_vaes_yes = make_host(
+            "linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx512", "x86_64-v1",
+            isa_features=",".join(sorted(X86_64_KNOWN_FEATURES)),
+        )
         h_vaes_yes["cpu_family"] = "6"
         h_vaes_yes["cpu_model_id"] = "207"
-        h_vaes_yes["isa_features"] = "avx2,avx512f,avx512bw,vaes"
-        h_vaes_no = make_host("linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx2", "x86_64-v2")
+        h_vaes_no = make_host(
+            "linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx2", "x86_64-v2",
+            isa_features=",".join(sorted(X86_64_KNOWN_FEATURES - {"vaes"})),
+        )
         h_vaes_no["cpu_family"] = "6"
         h_vaes_no["cpu_model_id"] = "207"
-        h_vaes_no["isa_features"] = "avx2,avx512f,avx512bw"
         s_vy = write_slot("vy", h_vaes_yes, fulmar_1a_mem=120.0, verilith_1a=160.0, httparse_simd_walk=130.0, httparse_scalar_walk=125.0)
         s_vn = write_slot("vn", h_vaes_no, fulmar_1a_mem=150.0, verilith_1a=160.0, httparse_simd_walk=130.0, httparse_scalar_walk=125.0)
         m_vaes = merge_slots([load_slot(s_vy), load_slot(s_vn)])
         assert m_vaes["distinct_cpu_models"] == 2, f"VAES mismatch pooled into {m_vaes['distinct_cpu_models']} group(s)"
         print("  ok: runners differing in VAES / memspan tier stay in separate CPU groups")
+
+        # 30. Legacy schema versions & contradictory/partial ISA metadata MUST fail!
+        legacy_slot = os.path.join(tmp, "legacy_v5_slot.json")
+        with open(s_vy, encoding="utf-8") as fh:
+            lv5 = json.load(fh)
+        lv5["schema_version"] = 5
+        with open(legacy_slot, "w", encoding="utf-8") as fh:
+            json.dump(lv5, fh)
+        expect_fail("legacy schema_version=5 slot rejected", lambda: load_slot(legacy_slot))
+
+        legacy_raw = os.path.join(tmp, "legacy_v1_time.json")
+        with open(os.path.join(tmp, "feat_a_h1_time_0.json"), encoding="utf-8") as fh:
+            lv1 = json.load(fh)
+        lv1["schema_version"] = 1
+        with open(legacy_raw, "w", encoding="utf-8") as fh:
+            json.dump(lv1, fh)
+        expect_fail(
+            "legacy schema_version=1 raw time JSON rejected",
+            lambda: combine_slot(
+                [legacy_raw],
+                [os.path.join(tmp, "feat_a_h1_alloc.json")],
+                [],
+                os.path.join(tmp, "fail_lv1.json"),
+                expected_rounds=3,
+            ),
+        )
+
+        # Even if schema_version is bumped to 6, legacy 19-feature avx512 record MUST fail!
+        legacy_19_feats = (
+            "sse2,ssse3,sse4.1,sse4.2,popcnt,avx,avx2,bmi1,bmi2,"
+            "avx512f,avx512cd,avx512bw,avx512dq,avx512vl,avx512vbmi,"
+            "avx512vbmi2,avx512bitalg,avx512vnni,avx512vpopcntdq"
+        )
+        for bad_label, bad_host_mut in [
+            ("19-feature x86_64 claiming avx512", lambda h: h.update({"best_isa": "avx512", "isa_features": legacy_19_feats})),
+            ("partial v3 x86_64 claiming avx2", lambda h: h.update({"best_isa": "avx2", "isa_features": "sse2,avx2"})),
+            ("full 34-feature x86_64 claiming avx2", lambda h: h.update({"best_isa": "avx2", "isa_features": ",".join(sorted(X86_64_KNOWN_FEATURES))})),
+            ("unknown x86_64 feature token", lambda h: h.update({"best_isa": "avx2", "isa_features": v3_sorted + ",avx512_bogus"})),
+            ("aarch64 claiming avx2", lambda h: h.update({"arch": "aarch64", "best_isa": "avx2", "isa_features": "neon"})),
+            ("aarch64 missing neon", lambda h: h.update({"arch": "aarch64", "best_isa": "neon", "isa_features": "crc"})),
+        ]:
+            bad_hp = os.path.join(tmp, f"bad_host_{abs(hash(bad_label))}.json")
+            with open(s_vy, encoding="utf-8") as fh:
+                bh = json.load(fh)
+            bad_host_mut(bh["host"])
+            with open(bad_hp, "w", encoding="utf-8") as fh:
+                json.dump(bh, fh)
+            expect_fail(bad_label, lambda p=bad_hp: load_slot(p))
+
+        # 31. Omitted binary MUST withhold competitive ranks & headline scores (no false victories),
+        # while a complete canonical cohort awards exact competition ranks!
+        def write_canonical_2a_slot(name: str, include_scalar: bool) -> str:
+            h2a = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", f"x86_64-{name}")
+            bins_rows: dict[str, list[dict[str, Any]]] = {
+                "bench-h1": [
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_raw_body", "fulmar", "h1-proto parse_chunk + parse_chunk_trailers_into (memspan)",
+                        [110.0] * 3, is_fulmar=True, variant="memspan_stateless_chunked", input_bytes=4096,
+                    ),
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_size_line", "fulmar", "h1-proto parse_chunk_size (memspan)",
+                        [120.0] * 3, is_fulmar=True, variant="memspan_chunk_size", input_bytes=4096,
+                    ),
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_full_request", "fulmar", "h1-proto Connection::handle head+chunked (memspan)",
+                        [250.0] * 3, is_fulmar=True, variant="memspan", input_bytes=4096,
+                    ),
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_size_line", "httparse", "httparse::parse_chunk_size (default binary)",
+                        [130.0] * 3, input_bytes=4096,
+                    ),
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_raw_body_copy", "picohttpparser-sys", "picohttpparser-sys phr_decode_chunked (incl memcpy)",
+                        [300.0] * 3, input_bytes=4096,
+                    ),
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_raw_body", "simoom-http1", "simoom-http1 BodyDecoder::chunked",
+                        [140.0] * 3, input_bytes=4096,
+                    ),
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_raw_body_copy", "verilith-http", "verilith-http ChunkedDecoder (incl memcpy)",
+                        [310.0] * 3, input_bytes=4096,
+                    ),
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_raw_body_copy", "chunked_transfer", "chunked_transfer::Decoder",
+                        [320.0] * 3, input_bytes=4096,
+                    ),
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_full_request_owned", "httpcodec", "httpcodec BodyDecoder (alloc Vec)",
+                        [500.0] * 3, input_bytes=4096,
+                    ),
+                ],
+                "bench-h1-swar": [
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_raw_body", "fulmar", "h1-proto parse_chunk + parse_chunk_trailers_into (SWAR)",
+                        [115.0] * 3, is_fulmar=True, variant="swar_stateless_chunked", input_bytes=4096,
+                    ),
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_size_line", "fulmar", "h1-proto parse_chunk_size (SWAR)",
+                        [125.0] * 3, is_fulmar=True, variant="swar_chunk_size", input_bytes=4096,
+                    ),
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_full_request", "fulmar", "h1-proto Connection::handle head+chunked (SWAR)",
+                        [260.0] * 3, is_fulmar=True, variant="swar", input_bytes=4096,
+                    ),
+                ],
+            }
+            if include_scalar:
+                bins_rows["bench-httparse-scalar"] = [
+                    make_time_row(
+                        "suite2", "2a_chunked_4k", "2a. Chunked 4 KiB (64x64 B)",
+                        "chunked_size_line", "httparse", "httparse::parse_chunk_size scalar/SWAR (no_std)",
+                        [100.0] * 3, input_bytes=4096,
+                    ),
+                ]
+            tfs, afs = [], []
+            for bname, brows in bins_rows.items():
+                cv = {"h1-proto": "workspace (std+memspan)"} if bname == "bench-h1" else (
+                    {"h1-proto-swar": "workspace (std, no memspan)"} if bname == "bench-h1-swar" else {"httparse-scalar": "1.10.1 (no_std)"}
+                )
+                tf = os.path.join(tmp, f"{name}_{bname}_t.json")
+                af = os.path.join(tmp, f"{name}_{bname}_a.json")
+                with open(tf, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "schema_version": BINARY_SCHEMA_VERSION, "binary": bname, "mode": "time",
+                            "host": h2a, "crate_versions": cv, "suites_filter": "2a",
+                            "round_seed": 0, "requested_rounds": 3, "rows": brows,
+                        },
+                        fh,
+                    )
+                with open(af, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "schema_version": BINARY_SCHEMA_VERSION, "binary": bname, "mode": "alloc",
+                            "host": h2a, "crate_versions": cv, "suites_filter": "2a",
+                            "rows": [
+                                make_alloc_row(r["suite_id"], r["workload_id"], r["operation_group"], r["contender_id"], r["implementation"])
+                                for r in brows
+                            ],
+                        },
+                        fh,
+                    )
+                tfs.append(tf)
+                afs.append(af)
+            out_s = os.path.join(tmp, f"slot_{name}.json")
+            combine_slot(tfs, afs, [], out_s, expected_rounds=3)
+            return out_s
+
+        s_2a_full = write_canonical_2a_slot("2a_full", include_scalar=True)
+        m_2a_full = merge_slots([load_slot(s_2a_full, expected_rounds=3)])
+        md_2a_full = render_markdown(m_2a_full)
+        assert "| **Ecosystem #1 Score** | **1/2 #1** |" in md_2a_full, md_2a_full
+        s_2a_omitted = write_canonical_2a_slot("2a_omitted", include_scalar=False)
+        m_2a_omitted = merge_slots([load_slot(s_2a_omitted, expected_rounds=3)])
+        ev_2a_sz = evaluate_group(m_2a_omitted["groups"][0]["workloads"]["suite2::2a_chunked_4k::chunked_size_line"])
+        assert not ev_2a_sz["participants_complete"] and not ev_2a_sz["ranking_complete"]
+        assert ev_2a_sz["missing_participants"] == [
+            ("bench-httparse-scalar", "httparse::parse_chunk_size scalar/SWAR (no_std)")
+        ]
+        md_2a_omitted = render_markdown(m_2a_omitted)
+        assert "| **Ecosystem #1 Score** | **1/1 #1** |" in md_2a_omitted, md_2a_omitted
+        assert "incomplete (missing 1 canonical row(s))" in md_2a_omitted
+        print("  ok: omitting bench-httparse-scalar withholds Suite 2a size-line rank instead of flipping 1/2 to 2/2")
+
+        # 32. httpcodec head decoders live in head_parse_owned (excluded from headline borrowed head_parse_walk).
+        assert "head_parse_owned" in HEADLINE_EXCLUDED_GROUPS
+        h1_httpcodec_specs = [
+            spec for spec in KNOWN_BINARY_ROW_INVENTORY["bench-h1"]
+            if spec[0] == "suite1" and spec[3] == "httpcodec"
+        ]
+        assert len(h1_httpcodec_specs) == 5
+        assert all(spec[2] == "head_parse_owned" for spec in h1_httpcodec_specs)
+        for wid in ("1a_get_browser", "1b_request_fields", "1c_response", "1d_classic_httparse", "1e_minimal_api_get"):
+            walk_parts = CANONICAL_GROUP_PARTICIPANTS[("suite1", wid, "head_parse_walk")]
+            assert not any("httpcodec" in impl for _, impl in walk_parts)
+        print("  ok: httpcodec NoBody head decoders separated into head_parse_owned")
+
+        # 33. Missing or malformed registry checksums and git rev fragments MUST fail!
+        lock_no_chk = os.path.join(tmp, "no_chk.lock")
+        with open(lock_no_chk, "w", encoding="utf-8") as fh:
+            fh.write(
+                '[[package]]\nname = "bench-synth-h1"\nversion = "0.0.0"\n'
+                'dependencies = [\n "h1-proto",\n "httparse",\n]\n'
+                '[[package]]\nname = "h1-proto"\nversion = "0.0.1"\n'
+                'dependencies = [\n "memspan",\n]\n'
+                '[[package]]\nname = "memspan"\nversion = "0.1.3"\n'
+                'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
+                '[[package]]\nname = "httparse"\nversion = "1.10.1"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            )
+        lock_bad_chk = os.path.join(tmp, "bad_chk.lock")
+        with open(lock_bad_chk, "w", encoding="utf-8") as fh:
+            fh.write(
+                '[[package]]\nname = "bench-synth-h1"\nversion = "0.0.0"\n'
+                'dependencies = [\n "h1-proto",\n "httparse",\n "simoom-sys",\n]\n'
+                '[[package]]\nname = "h1-proto"\nversion = "0.0.1"\n'
+                'dependencies = [\n "memspan",\n]\n'
+                '[[package]]\nname = "memspan"\nversion = "0.1.3"\n'
+                'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
+                '[[package]]\nname = "httparse"\nversion = "1.10.1"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{chk_httparse}"\n'
+                '[[package]]\nname = "simoom-sys"\nversion = "0.2.0"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                'checksum = "x"\n'
+            )
+        lock_bad_git = os.path.join(tmp, "bad_git.lock")
+        with open(lock_bad_git, "w", encoding="utf-8") as fh:
+            fh.write(
+                '[[package]]\nname = "bench-synth-h1"\nversion = "0.0.0"\n'
+                'dependencies = [\n "h1-proto",\n "httparse",\n]\n'
+                '[[package]]\nname = "h1-proto"\nversion = "0.0.1"\n'
+                'dependencies = [\n "memspan",\n]\n'
+                '[[package]]\nname = "memspan"\nversion = "0.1.3"\n'
+                'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce453"\n'
+                '[[package]]\nname = "httparse"\nversion = "1.10.1"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{chk_httparse}"\n'
+            )
+        expect_fail("lockfile missing registry checksum rejected", lambda: parse_single_lockfile(lock_no_chk, "bench-synth-h1"))
+        expect_fail("lockfile malformed checksum='x' on transitive dep rejected", lambda: parse_single_lockfile(lock_bad_chk, "bench-synth-h1"))
+        expect_fail("lockfile non-40-hex git fragment rejected", lambda: parse_single_lockfile(lock_bad_git, "bench-synth-h1"))
+        for bad_res_lbl, bad_res_val in [
+            ("slot JSON registry missing sha256", "1.10.1 (registry+https://github.com/rust-lang/crates.io-index)"),
+            ("slot JSON registry malformed sha256:x", "1.10.1 (registry+https://github.com/rust-lang/crates.io-index; sha256:x)"),
+        ]:
+            bad_rp = os.path.join(tmp, f"bad_res_{abs(hash(bad_res_lbl))}.json")
+            with open(s_feat_a, encoding="utf-8") as fh:
+                br = json.load(fh)
+            br["binary_versions"]["bench-synth-h1"]["resolved"]["httparse"] = bad_res_val
+            br["resolved_crate_versions"]["httparse"] = bad_res_val
+            br["crate_versions"]["httparse"] = bad_res_val
+            with open(bad_rp, "w", encoding="utf-8") as fh:
+                json.dump(br, fh)
+            expect_fail(bad_res_lbl, lambda p=bad_rp: load_slot(p))
 
     print("selftest: ok")
     return 0

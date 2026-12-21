@@ -84,6 +84,10 @@ jobs:
             cargo run --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bin "${bin}" -- --list
             echo "::endgroup::"
           done
+          if cargo run --manifest-path "ecosystem-bench/bench-qpack/Cargo.toml" --bin "bench_qpack_time" -- --best-isa bogus --list >/dev/null 2>&1; then
+            echo "::error::--best-isa override accepted contradictory ISA value"
+            exit 1
+          fi
 
           assert_absent() {
             local pattern="$1"
