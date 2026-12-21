@@ -696,17 +696,26 @@ pub(super) fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, &[u8], us
 #[inline(never)]
 pub(super) fn parse_size_line_slow(input: &[u8]) -> Result<Option<(u64, usize)>, H1Error> {
   let tier = Tier::current();
+  // Bound delimiter scanning to the longest legal size line plus its 2-byte
+  // CRLF terminator so an oversized unterminated line performs bounded work
+  // and a bare CR/LF past the cap does not replace the length error already
+  // established at `MAX_CHUNK_LINE_BYTES`.
+  let scan_limit = MAX_CHUNK_LINE_BYTES.saturating_add(2);
+  let bounded = input.get(..input.len().min(scan_limit)).unwrap_or(input);
   // (a) Delimit.
-  let (line, end) = match delimit_line_with(tier, input) {
+  let (line, end) = match delimit_line_with(tier, bounded) {
     LineEnd::Crlf { body, end } => (body, end),
     // Nothing is proven yet — unless what has arrived is already longer than
     // any chunk-size line this core will read, in which case no continuation
     // can rescue it and waiting would be an unbounded buffer the peer
     // controls.
-    LineEnd::Partial if unterminated_len(input) > MAX_CHUNK_LINE_BYTES => {
+    LineEnd::Partial if unterminated_len(bounded) > MAX_CHUNK_LINE_BYTES => {
       return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG));
     }
     LineEnd::Partial => return Ok(None),
+    LineEnd::Bare(at) if at > MAX_CHUNK_LINE_BYTES => {
+      return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG));
+    }
     LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
   };
   // (b) Syntax, in full, before any budget is consulted.

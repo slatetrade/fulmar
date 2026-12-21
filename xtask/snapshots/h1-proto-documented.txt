@@ -124,8 +124,9 @@ h1_proto::body::stateless::ParsedChunkTrailers::header_all
 h1_proto::body::stateless::ParsedChunkTrailers::header_count
 h1_proto::body::stateless::ParsedChunkTrailers::headers
 h1_proto::body::stateless::ParsedChunkTrailers::is_empty
-h1_proto::body::stateless::classify_invalid_trailer_line
-h1_proto::body::stateless::classify_trailer_overflow
+h1_proto::body::stateless::defer_trailer_error
+h1_proto::body::stateless::finish_invalid_trailer_line
+h1_proto::body::stateless::finish_overflow_trailer
 h1_proto::body::stateless::parse_chunk
 h1_proto::body::stateless::parse_chunk_size
 h1_proto::body::stateless::parse_chunk_trailers_into

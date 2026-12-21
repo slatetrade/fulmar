@@ -379,12 +379,44 @@ fn parse_chunk_trailers_slow<'a, 's, const N: usize>(
   }))
 }
 
-/// Cold classifier for a trailer line past `max_headers`: delimits the line
-/// first so bare CR/LF, `HeadTooLarge`, and incomplete lines keep exact
-/// precedence over `TooManyHeaders`.
+/// Finishes scanning a bounded trailer section after a field-count or
+/// field-syntax violation so bare CR/LF, `HeadTooLarge`, and incomplete-input
+/// (`Ok(None)`) take precedence over deferred field errors, symmetric with
+/// [`parse_request_head_into`](crate::parse_request_head_into).
 #[cold]
 #[inline(never)]
-fn classify_trailer_overflow<T>(
+fn defer_trailer_error<T>(
+  bounded: &[u8],
+  input_len: usize,
+  mut at: usize,
+  err: H1Error,
+) -> Result<Option<T>, H1Error> {
+  while let Some(rest) = bounded.get(at..) {
+    match delimit_line(rest) {
+      LineEnd::Crlf { body, end } => {
+        if body.is_empty() {
+          return Err(err);
+        }
+        at = at.saturating_add(end);
+      }
+      LineEnd::Partial => break,
+      LineEnd::Bare(offset) => return Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+    }
+  }
+  if input_len >= MAX_HEAD_BYTES {
+    Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
+  } else {
+    Ok(None)
+  }
+}
+
+/// Cold handler for a trailer line past `max_headers`: delimits the overflow
+/// line first so bare CR/LF, `HeadTooLarge`, and incomplete lines take
+/// precedence over `TooManyHeaders`, then defers `TooManyHeaders` until the
+/// terminating empty line.
+#[cold]
+#[inline(never)]
+fn finish_overflow_trailer<T>(
   bounded: &[u8],
   input_len: usize,
   at: usize,
@@ -392,7 +424,12 @@ fn classify_trailer_overflow<T>(
 ) -> Result<Option<T>, H1Error> {
   let rest = bounded.get(at..).unwrap_or_default();
   match delimit_line(rest) {
-    LineEnd::Crlf { .. } => Err(H1Error::TooManyHeaders(max_headers)),
+    LineEnd::Crlf { end, .. } => defer_trailer_error(
+      bounded,
+      input_len,
+      at.saturating_add(end),
+      H1Error::TooManyHeaders(max_headers),
+    ),
     LineEnd::Partial => {
       if input_len >= MAX_HEAD_BYTES {
         Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
@@ -404,27 +441,31 @@ fn classify_trailer_overflow<T>(
   }
 }
 
-/// Cold classifier for a trailer line that left the single-pass cursor fast
+/// Cold handler for a trailer line that left the single-pass cursor fast
 /// path: delimits the line first so bare CR/LF, `HeadTooLarge`, and incomplete
-/// lines take precedence, then runs the shared RFC 9112 §5 field validator for
-/// exact diagnostics and byte-offset parity.
+/// lines take precedence, runs the shared RFC 9112 §5 field validator for
+/// exact diagnostics and byte-offset parity, and defers the resulting field
+/// error until the terminating empty line.
 #[cold]
 #[inline(never)]
-fn classify_invalid_trailer_line<T>(
+fn finish_invalid_trailer_line<T>(
   bounded: &[u8],
   input_len: usize,
   at: usize,
 ) -> Result<Option<T>, H1Error> {
   let rest = bounded.get(at..).unwrap_or_default();
   match delimit_line(rest) {
-    LineEnd::Crlf { body, .. } => {
+    LineEnd::Crlf { body, end } => {
       // `first = false`: a trailer section has no start-line, so leading
       // whitespace on any line is RFC 9112 §5.2 obs-fold.
-      let field = validate_field_line(body, at, false, swar::Tier::current())?;
-      if core::str::from_utf8(field.name).is_err() {
-        return Err(malformed(at, "trailer field name is not a token"));
-      }
-      Err(malformed(at, BARE_CR_OR_LF))
+      let err = match validate_field_line(body, at, false, swar::Tier::current()) {
+        Err(err) => err,
+        Ok(field) if core::str::from_utf8(field.name).is_err() => {
+          malformed(at, "trailer field name is not a token")
+        }
+        Ok(_) => malformed(at, BARE_CR_OR_LF),
+      };
+      defer_trailer_error(bounded, input_len, at.saturating_add(end), err)
     }
     LineEnd::Partial => {
       if input_len >= MAX_HEAD_BYTES {
@@ -484,15 +525,15 @@ fn scan_chunk_trailers<'a, const N: usize>(
           return Err(malformed(at, BARE_CR_OR_LF));
         }
         if count >= max_headers {
-          return classify_trailer_overflow(bounded, input.len(), at, max_headers);
+          return finish_overflow_trailer(bounded, input.len(), at, max_headers);
         }
 
         let name_len = scan.skip_tchar(rest);
         let Some((name, [b':', after_colon @ ..])) = rest.split_at_checked(name_len) else {
-          return classify_invalid_trailer_line(bounded, input.len(), at);
+          return finish_invalid_trailer_line(bounded, input.len(), at);
         };
         if name.is_empty() {
-          return classify_invalid_trailer_line(bounded, input.len(), at);
+          return finish_invalid_trailer_line(bounded, input.len(), at);
         }
 
         let (lead_ows, val_rest) = swar::split_ows_fast(after_colon);
@@ -500,7 +541,7 @@ fn scan_chunk_trailers<'a, const N: usize>(
         let Some((mut value, [b'\r', b'\n', next_rest @ ..])) =
           val_rest.split_at_checked(val_raw_len)
         else {
-          return classify_invalid_trailer_line(bounded, input.len(), at);
+          return finish_invalid_trailer_line(bounded, input.len(), at);
         };
 
         if matches!(value.last(), Some(b' ' | b'\t')) {

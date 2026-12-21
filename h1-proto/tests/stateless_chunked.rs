@@ -271,6 +271,27 @@ fn parse_chunk_size_covers_valid_partial_overflow_ext_and_caps() {
   let over_line_terminated = format!("{over_line_unterminated}\r\n");
   assert!(parse_chunk_size(over_line_terminated.as_bytes()).is_err());
 
+  // Bare CR/LF at exact MAX_CHUNK_LINE_BYTES reports bare CR/LF, while a bare
+  // LF past MAX_CHUNK_LINE_BYTES prioritizes the length violation at offset
+  // MAX_CHUNK_LINE_BYTES without scanning past the cap.
+  let bare_lf_at_cap = format!("{}\n", "0".repeat(MAX_CHUNK_LINE_BYTES));
+  assert!(matches!(
+    parse_chunk_size(bare_lf_at_cap.as_bytes()),
+    Err(H1Error::Malformed(d)) if d.at() == MAX_CHUNK_LINE_BYTES && d.what().contains("bare CR or LF")
+  ));
+  let bare_cr_at_cap = format!("{}\rX", "0".repeat(MAX_CHUNK_LINE_BYTES));
+  assert!(matches!(
+    parse_chunk_size(bare_cr_at_cap.as_bytes()),
+    Err(H1Error::Malformed(d)) if d.at() == MAX_CHUNK_LINE_BYTES && d.what().contains("bare CR or LF")
+  ));
+  for past_len in [MAX_CHUNK_LINE_BYTES + 1, MAX_CHUNK_LINE_BYTES + 1024] {
+    let bare_lf_past_cap = format!("{}\n", "0".repeat(past_len));
+    assert!(matches!(
+      parse_chunk_size(bare_lf_past_cap.as_bytes()),
+      Err(H1Error::Malformed(d)) if d.at() == MAX_CHUNK_LINE_BYTES && d.what().contains("too long")
+    ));
+  }
+
   // Malformed chunk-size lines: bare CR/LF, missing hex, non-hex, leading/trailing
   // whitespace without `;`, overflow, malformed chunk-ext.
   for bad in [
@@ -376,12 +397,61 @@ fn parse_chunk_trailers_into_caps_boundaries_and_transactional_slots() {
     parse_chunk_trailers_into(b"X-A: 1\n", &mut zero),
     Err(H1Error::Malformed(_))
   ));
-  // Incomplete overflow line returns Ok(None).
+  // Bare LF on a subsequent line after an overflow line takes precedence over
+  // TooManyHeaders.
+  assert!(matches!(
+    parse_chunk_trailers_into(b"X:a\r\n\n", &mut zero),
+    Err(H1Error::Malformed(d)) if d.at() == 5 && d.what().contains("bare CR or LF")
+  ));
+  // Incomplete overflow section (including after a complete overflow line)
+  // returns Ok(None) until the terminating empty line arrives.
   assert!(
     parse_chunk_trailers_into(b"X-A: 1", &mut zero)
       .unwrap()
       .is_none()
   );
+  assert!(
+    parse_chunk_trailers_into(b"X:a\r\n", &mut zero)
+      .unwrap()
+      .is_none()
+  );
+  assert!(
+    parse_chunk_trailers_into(b"X:a\r\n\r", &mut zero)
+      .unwrap()
+      .is_none()
+  );
+  // Excess field ending exactly at MAX_HEAD_BYTES (missing closing CRLF)
+  // reports HeadTooLarge rather than TooManyHeaders.
+  let mut overflow_exact = b"X:".to_vec();
+  overflow_exact.resize(MAX_HEAD_BYTES - 2, b'a');
+  overflow_exact.extend_from_slice(b"\r\n");
+  assert_eq!(overflow_exact.len(), MAX_HEAD_BYTES);
+  assert_eq!(
+    parse_chunk_trailers_into(&overflow_exact, &mut zero).unwrap_err(),
+    H1Error::HeadTooLarge(MAX_HEAD_BYTES)
+  );
+  // Syntax errors are deferred until the terminating empty line so incomplete
+  // sections return Ok(None) and subsequent bare CR/LF or HeadTooLarge win.
+  let mut syntax_slots = HeaderSlots::<4>::new();
+  assert!(
+    parse_chunk_trailers_into(b"Bad Name: x\r\n", &mut syntax_slots)
+      .unwrap()
+      .is_none()
+  );
+  assert!(matches!(
+    parse_chunk_trailers_into(b"Bad Name: x\r\nFoo: bar\n\r\n", &mut syntax_slots),
+    Err(H1Error::Malformed(d)) if d.at() == 21 && d.what().contains("bare CR or LF")
+  ));
+  let mut bad_then_huge = b"Bad Name: x\r\nX-Pad: ".to_vec();
+  bad_then_huge.resize(MAX_HEAD_BYTES, b'p');
+  assert_eq!(
+    parse_chunk_trailers_into(&bad_then_huge, &mut syntax_slots).unwrap_err(),
+    H1Error::HeadTooLarge(MAX_HEAD_BYTES)
+  );
+  assert!(matches!(
+    parse_chunk_trailers_into(b"Bad Name: x\r\n\r\n", &mut syntax_slots),
+    Err(H1Error::Malformed(d)) if d.at() == 3
+  ));
 
   let mut small = HeaderSlots::<2>::new();
   let two = b"X-1: a\r\nX-2: b\r\n\r\n";
