@@ -461,6 +461,90 @@ fn finish_invalid_trailer_line<T>(
   }
 }
 
+/// Cold tail-exit continuation for [`scan_chunk_trailers`] once a trailer value
+/// exceeds 256 bytes, keeping the short-line hot loop depth-1 with zero
+/// non-exit calls.
+#[cold]
+#[inline(never)]
+fn finish_long_trailers<'a, 's, const N: usize>(
+  writer: crate::head::unchecked::HeadSpanWriter<'a, 's, N>,
+  input_len: usize,
+  max_headers: usize,
+) -> Result<Option<FinishedHead<'a, 's, N>>, H1Error> {
+  struct FinishLongTrailers<'a, 's, const N: usize> {
+    writer: crate::head::unchecked::HeadSpanWriter<'a, 's, N>,
+    input_len: usize,
+    max_headers: usize,
+  }
+
+  impl<'a, 's, const N: usize> WithScan for FinishLongTrailers<'a, 's, N> {
+    type Output = Result<Option<FinishedHead<'a, 's, N>>, H1Error>;
+
+    #[inline(always)]
+    fn call<S: Scan>(self, scan: S) -> Self::Output {
+      let mut writer = self.writer;
+      let input_len = self.input_len;
+      let max_headers = self.max_headers;
+
+      if writer.finish_strict_long_value(scan).is_none() {
+        if writer.is_partial_stop() {
+          return if input_len >= MAX_HEAD_BYTES {
+            Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
+          } else {
+            Ok(None)
+          };
+        }
+        return finish_invalid_trailer_line(
+          writer.bounded(),
+          input_len,
+          writer.pos(),
+          writer.stop_kind(),
+        );
+      }
+
+      while let Some(first) = writer.peek() {
+        if first == b'\r' {
+          match writer.finish_if_empty_line() {
+            Ok(finished) => return Ok(Some(finished)),
+            Err(EmptyLineOutcome::Partial) => break,
+            Err(EmptyLineOutcome::BareCr(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
+          }
+        }
+        if first == b'\n' {
+          return Err(malformed(writer.pos(), BARE_CR_OR_LF));
+        }
+        if writer.is_full() {
+          return finish_overflow_trailer(writer.bounded(), input_len, writer.pos(), max_headers);
+        }
+
+        if writer.step_strict_windowed_line(scan).is_none() {
+          if writer.is_partial_stop() {
+            break;
+          }
+          return finish_invalid_trailer_line(
+            writer.bounded(),
+            input_len,
+            writer.pos(),
+            writer.stop_kind(),
+          );
+        }
+      }
+
+      if input_len >= MAX_HEAD_BYTES {
+        Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
+      } else {
+        Ok(None)
+      }
+    }
+  }
+
+  swar::dispatch(FinishLongTrailers {
+    writer,
+    input_len,
+    max_headers,
+  })
+}
+
 /// Single-pass strict trailer-section scan inside one entered SIMD/SWAR region.
 ///
 /// Validates every trailer field line (`skip_tchar` + `skip_field_content`)
@@ -500,7 +584,10 @@ fn scan_chunk_trailers<'a, 's, const N: usize>(
           return finish_overflow_trailer(writer.bounded(), input.len(), writer.pos(), max_headers);
         }
 
-        if writer.step_strict_line(scan).is_none() {
+        if writer.step_strict_short_line(scan).is_none() {
+          if writer.is_long_value_stop() {
+            return finish_long_trailers(writer, input.len(), max_headers);
+          }
           if writer.is_partial_stop() {
             break;
           }

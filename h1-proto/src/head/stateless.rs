@@ -882,6 +882,136 @@ struct ScannedStrict<'a, 's, const N: usize> {
   key: KeyFields,
 }
 
+/// Cold tail-exit continuation for [`scan_head_strict`] once a field value
+/// exceeds 256 bytes: finishes the triggering long value without rescanning
+/// its name/prefix and scans all remaining lines inside one SIMD dispatch,
+/// keeping the short-line hot loop depth-1 with zero non-exit calls.
+#[cold]
+#[inline(never)]
+fn finish_long_head_strict<'a, 's, const N: usize>(
+  writer: HeadSpanWriter<'a, 's, N>,
+  key: KeyFields,
+  region_len: usize,
+  max_head_bytes: usize,
+  max_headers: usize,
+  start_line_end: usize,
+  fast_start_line: bool,
+) -> Result<Option<ScannedStrict<'a, 's, N>>, H1Error> {
+  struct FinishLongStrict<'a, 's, const N: usize> {
+    writer: HeadSpanWriter<'a, 's, N>,
+    key: KeyFields,
+    region_len: usize,
+    max_head_bytes: usize,
+    max_headers: usize,
+    start_line_end: usize,
+    fast_start_line: bool,
+  }
+
+  impl<'a, 's, const N: usize> WithScan for FinishLongStrict<'a, 's, N> {
+    type Output = Result<Option<ScannedStrict<'a, 's, N>>, H1Error>;
+
+    #[inline(always)]
+    fn call<S: Scan>(self, scan: S) -> Self::Output {
+      let mut writer = self.writer;
+      let mut key = self.key;
+      let region_len = self.region_len;
+      let max_head_bytes = self.max_head_bytes;
+      let max_headers = self.max_headers;
+      let start_line_end = self.start_line_end;
+      let fast_start_line = self.fast_start_line;
+
+      let Some(field) = writer.finish_strict_long_value(scan) else {
+        if writer.is_partial_stop() {
+          return if region_len >= max_head_bytes {
+            Err(H1Error::HeadTooLarge(max_head_bytes))
+          } else {
+            Ok(None)
+          };
+        }
+        return finish_invalid_strict_line(
+          writer.bounded(),
+          region_len,
+          max_head_bytes,
+          writer.pos(),
+          writer.stop_kind(),
+          writer.written() == 0,
+        );
+      };
+      record_key_field(
+        field.name,
+        field.value,
+        FieldSpan::from_bounded(field.value_at, field.value.len()),
+        &mut key,
+      );
+
+      while let Some(first) = writer.peek() {
+        if first == b'\r' {
+          match writer.finish_if_empty_line() {
+            Ok(finished) => {
+              return Ok(Some(ScannedStrict {
+                finished,
+                start_line_end,
+                fast_start_line,
+                key,
+              }));
+            }
+            Err(EmptyLineOutcome::Partial) => break,
+            Err(EmptyLineOutcome::BareCr(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
+          }
+        }
+        if first == b'\n' {
+          return Err(malformed(writer.pos(), BARE_CR_OR_LF));
+        }
+        if writer.is_full() {
+          return finish_overflow_head(
+            writer.bounded(),
+            region_len,
+            max_head_bytes,
+            writer.pos(),
+            max_headers,
+          );
+        }
+
+        let Some(field) = writer.step_strict_windowed_line(scan) else {
+          if writer.is_partial_stop() {
+            break;
+          }
+          return finish_invalid_strict_line(
+            writer.bounded(),
+            region_len,
+            max_head_bytes,
+            writer.pos(),
+            writer.stop_kind(),
+            writer.written() == 0,
+          );
+        };
+        record_key_field(
+          field.name,
+          field.value,
+          FieldSpan::from_bounded(field.value_at, field.value.len()),
+          &mut key,
+        );
+      }
+
+      if region_len >= max_head_bytes {
+        Err(H1Error::HeadTooLarge(max_head_bytes))
+      } else {
+        Ok(None)
+      }
+    }
+  }
+
+  swar::dispatch(FinishLongStrict {
+    writer,
+    key,
+    region_len,
+    max_head_bytes,
+    max_headers,
+    start_line_end,
+    fast_start_line,
+  })
+}
+
 /// Single-pass strict head scan: advances one cursor across the remaining head
 /// buffer inside a single entered SIMD region, reading every header byte at
 /// most once (`skip_tchar` for field names, `skip_field_content` to validate
@@ -968,7 +1098,18 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
           );
         }
 
-        let Some(field) = writer.step_strict_line(scan) else {
+        let Some(field) = writer.step_strict_short_line(scan) else {
+          if writer.is_long_value_stop() {
+            return finish_long_head_strict(
+              writer,
+              key,
+              region.len(),
+              max_head_bytes,
+              max_headers,
+              start_line_end,
+              fast_start_line,
+            );
+          }
           if writer.is_partial_stop() {
             break;
           }
@@ -1413,12 +1554,169 @@ fn finish_relaxed_step_error<T>(
   }
 }
 
+/// Cold tail-exit continuation for [`scan_head_relaxed`] once a header line
+/// exceeds [`RELAXED_SHORT_LINE_CAP`] bytes: completes the triggering long line
+/// and all remaining lines inside one SIMD dispatch so the short-line hot loop
+/// stays depth-1 with zero non-exit calls.
+#[cold]
+#[inline(never)]
+fn finish_long_head_relaxed<'a, 's, const N: usize>(
+  writer: HeadSpanWriter<'a, 's, N>,
+  region_len: usize,
+  max_head_bytes: usize,
+  max_headers: usize,
+  start_line_end: usize,
+  fast_start_line: bool,
+) -> Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error> {
+  struct FinishLongRelaxed<'a, 's, const N: usize> {
+    writer: HeadSpanWriter<'a, 's, N>,
+    region_len: usize,
+    max_head_bytes: usize,
+    max_headers: usize,
+    start_line_end: usize,
+    fast_start_line: bool,
+  }
+
+  impl<'a, 's, const N: usize> WithScan for FinishLongRelaxed<'a, 's, N> {
+    type Output = Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error>;
+
+    #[inline(always)]
+    fn call<S: Scan>(self, scan: S) -> Self::Output {
+      let mut writer = self.writer;
+      let region_len = self.region_len;
+      let max_head_bytes = self.max_head_bytes;
+      let max_headers = self.max_headers;
+      let start_line_end = self.start_line_end;
+      let fast_start_line = self.fast_start_line;
+
+      let Some(first_long) = scan_relaxed_long_line_in_region(scan, writer.remaining()) else {
+        return if region_len >= max_head_bytes {
+          Err(H1Error::HeadTooLarge(max_head_bytes))
+        } else {
+          Ok(None)
+        };
+      };
+      match writer.step_relaxed_resolved(
+        first_long.cr,
+        first_long.colon,
+        first_long.val_start,
+        first_long.val_len,
+      ) {
+        RelaxedStep::Ok => {}
+        RelaxedStep::Partial => {
+          return if region_len >= max_head_bytes {
+            Err(H1Error::HeadTooLarge(max_head_bytes))
+          } else {
+            Ok(None)
+          };
+        }
+        RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
+        other => {
+          return finish_relaxed_step_error(
+            writer.bounded(),
+            region_len,
+            max_head_bytes,
+            max_headers,
+            other,
+          );
+        }
+      }
+
+      while let Some(first) = writer.peek() {
+        if first <= b' ' {
+          if first == b'\r' {
+            match writer.finish_if_empty_line() {
+              Ok(finished) => {
+                return Ok(Some(ScannedRelaxed {
+                  finished,
+                  start_line_end,
+                  fast_start_line,
+                }));
+              }
+              Err(EmptyLineOutcome::Partial) => break,
+              Err(EmptyLineOutcome::BareCr(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
+            }
+          }
+          if first == b'\n' {
+            return Err(malformed(writer.pos(), BARE_CR_OR_LF));
+          }
+          if first == b' ' || first == b'\t' {
+            return finish_invalid_relaxed_obs_fold(
+              writer.bounded(),
+              region_len,
+              max_head_bytes,
+              writer.pos(),
+              writer.written() == 0,
+              writer.is_full(),
+              max_headers,
+            );
+          }
+        }
+
+        let probe = writer.remaining_capped(RELAXED_SHORT_LINE_CAP);
+        if let Some(cr) = scan.find_cr_or_lf(probe) {
+          match writer.step_relaxed_short_line(cr, |body| scan.find_byte(body, b':')) {
+            RelaxedStep::Ok => continue,
+            RelaxedStep::Partial => break,
+            RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
+            other => {
+              return finish_relaxed_step_error(
+                writer.bounded(),
+                region_len,
+                max_head_bytes,
+                max_headers,
+                other,
+              );
+            }
+          }
+        }
+        let rem = writer.remaining();
+        if probe.len() == rem.len() {
+          break;
+        }
+        let Some(long) = scan_relaxed_long_line_in_region(scan, rem) else {
+          break;
+        };
+        match writer.step_relaxed_resolved(long.cr, long.colon, long.val_start, long.val_len) {
+          RelaxedStep::Ok => {}
+          RelaxedStep::Partial => break,
+          RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
+          other => {
+            return finish_relaxed_step_error(
+              writer.bounded(),
+              region_len,
+              max_head_bytes,
+              max_headers,
+              other,
+            );
+          }
+        }
+      }
+
+      if region_len >= max_head_bytes {
+        Err(H1Error::HeadTooLarge(max_head_bytes))
+      } else {
+        Ok(None)
+      }
+    }
+  }
+
+  swar::dispatch(FinishLongRelaxed {
+    writer,
+    region_len,
+    max_head_bytes,
+    max_headers,
+    start_line_end,
+    fast_start_line,
+  })
+}
+
 /// Single-pass relaxed head scan: delimits short lines (`<= 256 B`) inside one
 /// entered SIMD region so the loop-carried cursor advance depends only on a
 /// single `\r\n` search while colon lookup, leaf-inline OWS trimming, and span
 /// recording overlap out of order with zero register spills; lines exceeding
-/// 256 bytes continue through [`scan_relaxed_long_line_in_region`] so long
-/// field names and long OWS values never incur input-length rescans.
+/// 256 bytes exit into [`finish_long_head_relaxed`] so long field names and
+/// long OWS values never incur input-length rescans.
 fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   region: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
@@ -1502,30 +1800,20 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
         }
 
         let probe = writer.remaining_capped(RELAXED_SHORT_LINE_CAP);
-        if let Some(cr) = scan.find_cr_or_lf(probe) {
-          match writer.step_relaxed_short_line(cr, |body| scan.find_byte(body, b':')) {
-            RelaxedStep::Ok => continue,
-            RelaxedStep::Partial => break,
-            RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
-            other => {
-              return finish_relaxed_step_error(
-                writer.bounded(),
-                region.len(),
-                max_head_bytes,
-                max_headers,
-                other,
-              );
-            }
+        let Some(cr) = scan.find_cr_or_lf(probe) else {
+          if probe.len() == writer.remaining().len() {
+            break;
           }
-        }
-        let rem = writer.remaining();
-        if probe.len() == rem.len() {
-          break;
-        }
-        let Some(long) = scan_relaxed_long_line_in_region(scan, rem) else {
-          break;
+          return finish_long_head_relaxed(
+            writer,
+            region.len(),
+            max_head_bytes,
+            max_headers,
+            start_line_end,
+            fast_start_line,
+          );
         };
-        match writer.step_relaxed_resolved(long.cr, long.colon, long.val_start, long.val_len) {
+        match writer.step_relaxed_short_line(cr, |body| scan.find_byte(body, b':')) {
           RelaxedStep::Ok => {}
           RelaxedStep::Partial => break,
           RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),

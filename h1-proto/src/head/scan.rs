@@ -430,6 +430,234 @@ fn finish_invalid_head_block<T>(
   }
 }
 
+/// Cold tail-exit continuation for [`scan_head_from_buffer`] once a field value
+/// exceeds 256 bytes, keeping the short-line hot loop depth-1 with zero
+/// non-exit calls.
+#[cold]
+#[inline(never)]
+fn finish_long_from_buffer<'a>(
+  cursor: BoundedCursor<'a>,
+  field_count: u16,
+  key: KeyFields,
+  input_len: usize,
+  start_line_end: usize,
+) -> Result<Option<(usize, HeadView<'a>)>, H1Error> {
+  struct FinishLongFromBuffer<'a> {
+    cursor: BoundedCursor<'a>,
+    field_count: u16,
+    key: KeyFields,
+    input_len: usize,
+    start_line_end: usize,
+  }
+
+  impl<'a> WithScan for FinishLongFromBuffer<'a> {
+    type Output = Result<Option<(usize, HeadView<'a>)>, H1Error>;
+
+    #[inline(always)]
+    fn call<S: Scan>(self, scan: S) -> Self::Output {
+      let mut cursor = self.cursor;
+      let mut field_count = self.field_count;
+      let mut key = self.key;
+      let input_len = self.input_len;
+      let start_line_end = self.start_line_end;
+
+      let Some(field) = cursor.finish_strict_long_value(scan) else {
+        if cursor.is_partial_stop() {
+          return if input_len >= MAX_HEAD_BYTES {
+            Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
+          } else {
+            Ok(None)
+          };
+        }
+        return finish_invalid_from_buffer(
+          cursor.bounded(),
+          input_len,
+          cursor.pos(),
+          cursor.stop_kind(),
+          field_count == 0,
+        );
+      };
+      record_key_field(
+        field.name,
+        field.value,
+        FieldSpan::from_bounded(field.value_at, field.value.len()),
+        &mut key,
+      );
+      field_count = field_count.wrapping_add(1);
+
+      while let Some(first) = cursor.peek() {
+        if first == b'\r' {
+          match cursor.check_empty_line_end() {
+            CursorEmptyLine::Done { block, end } => {
+              return Ok(Some((
+                end,
+                HeadView::new(block, start_line_end as u32, field_count, key, None),
+              )));
+            }
+            CursorEmptyLine::Partial => break,
+            CursorEmptyLine::BareCr => return Err(malformed(cursor.pos(), BARE_CR_OR_LF)),
+          }
+        }
+        if first == b'\n' {
+          return Err(malformed(cursor.pos(), BARE_CR_OR_LF));
+        }
+        if usize::from(field_count) >= MAX_HEADERS {
+          return finish_overflow_from_buffer(cursor.bounded(), input_len, cursor.pos());
+        }
+
+        let Some(field) = cursor.step_strict_windowed_line(scan) else {
+          if cursor.is_partial_stop() {
+            break;
+          }
+          return finish_invalid_from_buffer(
+            cursor.bounded(),
+            input_len,
+            cursor.pos(),
+            cursor.stop_kind(),
+            field_count == 0,
+          );
+        };
+        record_key_field(
+          field.name,
+          field.value,
+          FieldSpan::from_bounded(field.value_at, field.value.len()),
+          &mut key,
+        );
+        field_count = field_count.wrapping_add(1);
+      }
+
+      if input_len >= MAX_HEAD_BYTES {
+        return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+      }
+      Ok(None)
+    }
+  }
+
+  swar::dispatch(FinishLongFromBuffer {
+    cursor,
+    field_count,
+    key,
+    input_len,
+    start_line_end,
+  })
+}
+
+/// Cold tail-exit continuation for complete-block [`scan_head`] once a field
+/// value exceeds 256 bytes, keeping the short-line hot loop depth-1 with zero
+/// non-exit calls.
+#[cold]
+#[inline(never)]
+fn finish_long_head_block<'a>(
+  cursor: BoundedCursor<'a>,
+  field_count: u16,
+  key: KeyFields,
+  start_line_end: usize,
+) -> Result<HeadView<'a>, H1Error> {
+  struct FinishLongHeadBlock<'a> {
+    cursor: BoundedCursor<'a>,
+    field_count: u16,
+    key: KeyFields,
+    start_line_end: usize,
+  }
+
+  impl<'a> WithScan for FinishLongHeadBlock<'a> {
+    type Output = Result<HeadView<'a>, H1Error>;
+
+    #[inline(always)]
+    fn call<S: Scan>(self, scan: S) -> Self::Output {
+      let mut cursor = self.cursor;
+      let mut field_count = self.field_count;
+      let mut key = self.key;
+      let start_line_end = self.start_line_end;
+      let head = cursor.bounded();
+
+      let Some(field) = cursor.finish_strict_long_value(scan) else {
+        if cursor.is_partial_stop() {
+          return Err(malformed(
+            head.len(),
+            "head does not end with an empty line",
+          ));
+        }
+        return finish_invalid_head_block(head, cursor.pos(), cursor.stop_kind(), field_count == 0);
+      };
+      record_key_field(
+        field.name,
+        field.value,
+        FieldSpan::from_bounded(field.value_at, field.value.len()),
+        &mut key,
+      );
+      field_count = field_count.wrapping_add(1);
+
+      loop {
+        let Some(first) = cursor.peek() else {
+          return Err(malformed(
+            head.len(),
+            "head does not end with an empty line",
+          ));
+        };
+        if first == b'\r' {
+          match cursor.check_empty_line_end() {
+            CursorEmptyLine::Done { end, .. } => {
+              if end != head.len() {
+                return Err(malformed(end, "trailing bytes after the head"));
+              }
+              return Ok(HeadView::new(
+                head,
+                start_line_end as u32,
+                field_count,
+                key,
+                None,
+              ));
+            }
+            CursorEmptyLine::Partial => {
+              return Err(malformed(
+                head.len(),
+                "head does not end with an empty line",
+              ));
+            }
+            CursorEmptyLine::BareCr => return Err(malformed(cursor.pos(), BARE_CR_OR_LF)),
+          }
+        }
+        if first == b'\n' {
+          return Err(malformed(cursor.pos(), BARE_CR_OR_LF));
+        }
+        if usize::from(field_count) >= MAX_HEADERS {
+          return finish_overflow_head_block(head, cursor.pos());
+        }
+
+        let Some(field) = cursor.step_strict_windowed_line(scan) else {
+          if cursor.is_partial_stop() {
+            return Err(malformed(
+              head.len(),
+              "head does not end with an empty line",
+            ));
+          }
+          return finish_invalid_head_block(
+            head,
+            cursor.pos(),
+            cursor.stop_kind(),
+            field_count == 0,
+          );
+        };
+        record_key_field(
+          field.name,
+          field.value,
+          FieldSpan::from_bounded(field.value_at, field.value.len()),
+          &mut key,
+        );
+        field_count = field_count.wrapping_add(1);
+      }
+    }
+  }
+
+  swar::dispatch(FinishLongHeadBlock {
+    cursor,
+    field_count,
+    key,
+    start_line_end,
+  })
+}
+
 /// Fused single-pass head delimitation and validation for a fresh buffer
 /// (`watermark == 0`).
 ///
@@ -498,7 +726,10 @@ pub(crate) fn scan_head_from_buffer(
           return finish_overflow_from_buffer(cursor.bounded(), input.len(), cursor.pos());
         }
 
-        let Some(field) = cursor.step_strict_line(scan) else {
+        let Some(field) = cursor.step_strict_short_line(scan) else {
+          if cursor.is_long_value_stop() {
+            return finish_long_from_buffer(cursor, field_count, key, input.len(), start_line_end);
+          }
           if cursor.is_partial_stop() {
             break;
           }
@@ -622,7 +853,10 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
           return finish_overflow_head_block(head, cursor.pos());
         }
 
-        let Some(field) = cursor.step_strict_line(scan) else {
+        let Some(field) = cursor.step_strict_short_line(scan) else {
+          if cursor.is_long_value_stop() {
+            return finish_long_head_block(cursor, field_count, key, start_line_end);
+          }
           if cursor.is_partial_stop() {
             return Err(malformed(
               head.len(),

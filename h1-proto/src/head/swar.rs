@@ -152,7 +152,10 @@ fn is_reg_name_lut(b: u8) -> bool {
 /// `is_valid_path_and_query`).
 #[inline(always)]
 pub(crate) fn is_origin_fast_bytes(bytes: &[u8]) -> bool {
-  unchecked::strict_origin_fast_str_or_stop(bytes).is_ok()
+  matches!(
+    unchecked::scan_strict_origin_fast(bytes),
+    unchecked::StrictOriginScan::Complete(_)
+  )
 }
 
 /// Returns `true` if `bytes` is a provably valid non-empty RFC 3986 §3.2.2

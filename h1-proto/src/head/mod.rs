@@ -418,7 +418,7 @@ pub(crate) fn classify_strict_line_error(
   }
 
   match kind {
-    StrictStopKind::Partial => StrictErrorAction::Partial,
+    StrictStopKind::Partial | StrictStopKind::LongValue => StrictErrorAction::Partial,
     StrictStopKind::BareCrLf => StrictErrorAction::BareCrLf(stop_at),
     StrictStopKind::ValueControl => delimit_tail(
       bounded,

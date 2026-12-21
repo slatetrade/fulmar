@@ -265,15 +265,41 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
 
   let target_at = method.len().saturating_add(1);
   if let Some(h11_target) = after_method.strip_suffix(b" HTTP/1.1") {
-    match unchecked::strict_origin_fast_str_or_stop(h11_target) {
-      Ok(path_and_query) => {
+    match unchecked::scan_strict_origin_fast(h11_target) {
+      unchecked::StrictOriginScan::Complete(path_and_query) => {
         return Ok(RequestLine {
           method,
           target: Target::Origin { path_and_query },
           version: Version::Http11,
         });
       }
-      Err(stop) => {
+      unchecked::StrictOriginScan::NotOrigin => {
+        let Some((target_bytes, version_bytes)) = split_before_sp(after_method) else {
+          return Err(malformed(
+            body.len(),
+            "request-line has no SP after the request-target",
+          ));
+        };
+        let target = parse_target_general(target_bytes, target_at)?;
+        if target_bytes.len() == h11_target.len() {
+          return Ok(RequestLine {
+            method,
+            target,
+            version: Version::Http11,
+          });
+        }
+        let version_at = target_at
+          .saturating_add(target_bytes.len())
+          .saturating_add(1);
+        let version = parse_version(version_bytes, version_at)?;
+        return Ok(RequestLine {
+          method,
+          target,
+          version,
+        });
+      }
+      unchecked::StrictOriginScan::Prefix(prefix) => {
+        let stop = prefix.stop();
         // Every byte in `after_method[..stop]` is either leading `/` or an
         // `is_origin_fast_byte` (never SP), so the first SP cannot precede `stop`.
         let sp_tail = after_method.get(stop..).unwrap_or_default();
@@ -285,9 +311,9 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
         };
         let sp = stop.saturating_add(sp_rel);
         if sp == h11_target.len() {
-          // Exact target slice `strict_origin_fast_str_or_stop` already declined,
-          // followed directly by ` HTTP/1.1`.
-          let target = parse_target_general(h11_target, target_at)?;
+          // Only validate the suffix `stop..h11_target.len()`, reusing the
+          // already-proven ASCII origin prefix in one pass.
+          let target = finish_strict_origin_prefix(prefix, h11_target.len(), target_at)?;
           return Ok(RequestLine {
             method,
             target,
@@ -295,14 +321,16 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
           });
         }
         // An embedded SP appeared inside `h11_target`: preserve exact
-        // target-then-version error precedence and byte offsets without
-        // repeating the fast-origin scan.
-        let target_bytes = after_method.get(..sp).unwrap_or_default();
+        // target-then-version error precedence without revalidating `..stop`.
+        let target = if sp == stop {
+          Target::Origin {
+            path_and_query: prefix.as_str(),
+          }
+        } else {
+          finish_strict_origin_prefix(prefix, sp, target_at)?
+        };
         let version_bytes = after_method.get(sp.saturating_add(1)..).unwrap_or_default();
-        let target = parse_target_general(target_bytes, target_at)?;
-        let version_at = target_at
-          .saturating_add(target_bytes.len())
-          .saturating_add(1);
+        let version_at = target_at.saturating_add(sp).saturating_add(1);
         let version = parse_version(version_bytes, version_at)?;
         return Ok(RequestLine {
           method,
@@ -360,16 +388,39 @@ pub(super) fn parse_method(bytes: &[u8]) -> Result<&str, H1Error> {
 /// running this over the bytes it is about to write and requiring the same form
 /// back — the sender's classification checked against the reading every
 /// recipient will make of it, rather than against a second copy of the grammar.
-pub(super) fn parse_target(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> {
-  if let Some(path_and_query) = unchecked::strict_origin_fast_str(bytes) {
-    return Ok(Target::Origin { path_and_query });
+/// Validates only the uninspected suffix `prefix.stop()..end` of an
+/// `origin-form` target whose leading `..prefix.stop()` prefix is already
+/// proven ASCII `origin-form` (`b'/'` followed by literal `QUERY` bytes).
+#[inline]
+fn finish_strict_origin_prefix<'a>(
+  prefix: unchecked::StrictOriginPrefix<'a>,
+  end: usize,
+  at: usize,
+) -> Result<Target<'a>, H1Error> {
+  let (full, suffix) = prefix
+    .finish_utf8_up_to(end)
+    .map_err(|off| malformed(at.saturating_add(off), "request-target is not valid UTF-8"))?;
+  if is_valid_query(suffix) {
+    Ok(Target::Origin {
+      path_and_query: full,
+    })
+  } else {
+    Err(malformed(at, "invalid origin-form request-target"))
   }
-  parse_target_general(bytes, at)
+}
+
+pub(super) fn parse_target(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> {
+  match unchecked::scan_strict_origin_fast(bytes) {
+    unchecked::StrictOriginScan::Complete(path_and_query) => Ok(Target::Origin { path_and_query }),
+    unchecked::StrictOriginScan::Prefix(prefix) => {
+      finish_strict_origin_prefix(prefix, bytes.len(), at)
+    }
+    unchecked::StrictOriginScan::NotOrigin => parse_target_general(bytes, at),
+  }
 }
 
 /// General RFC 9112 §3.2 request-target classifier and validator (handling
-/// percent-encoded origin-form, asterisk-form, absolute-form, authority-form,
-/// and all syntax errors) without repeating [`unchecked::strict_origin_fast_str`].
+/// asterisk-form, absolute-form, authority-form, and non-origin syntax errors).
 fn parse_target_general(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> {
   let target = as_str(bytes, at, "request-target is not valid UTF-8")?;
   if target.is_empty() {
@@ -850,5 +901,64 @@ mod tests {
     // The SP at 6 ended the target early, so the version field starts at 7 —
     // at `b`, which is not `HTTP/`.
     assert_eq!(d.at(), 7);
+  }
+
+  #[test]
+  fn long_origin_prefix_continuation_handles_pct_utf8_and_embedded_sp() {
+    // Valid late `%20` after a long ASCII origin prefix on both HTTP/1.1 and HTTP/1.0.
+    const PAD: usize = 512;
+    let mut line = [b'a'; 5 + PAD + 3 + 11];
+    line[..5].copy_from_slice(b"GET /");
+    line[5 + PAD..5 + PAD + 3].copy_from_slice(b"%20");
+    line[5 + PAD + 3..].copy_from_slice(b" HTTP/1.1\r\n");
+    let parsed = parse_request_line(&line).unwrap();
+    assert_eq!(parsed.version, Version::Http11);
+    assert_eq!(
+      parsed.target.path_and_query().map(str::len),
+      Some(1 + PAD + 3)
+    );
+
+    line[5 + PAD + 3..].copy_from_slice(b" HTTP/1.0\r\n");
+    let parsed_10 = parse_request_line(&line).unwrap();
+    assert_eq!(parsed_10.version, Version::Http10);
+    assert_eq!(
+      parsed_10.target.path_and_query().map(str::len),
+      Some(1 + PAD + 3)
+    );
+
+    // Invalid `%ZZ` reports target start offset (4).
+    line[5 + PAD..5 + PAD + 3].copy_from_slice(b"%ZZ");
+    line[5 + PAD + 3..].copy_from_slice(b" HTTP/1.1\r\n");
+    let H1Error::Malformed(d) = parse_request_line(&line).unwrap_err() else {
+      panic!("expected malformed");
+    };
+    assert_eq!(d.at(), 4);
+
+    // Invalid UTF-8 after long ASCII prefix reports exact offending byte offset.
+    line[5 + PAD] = 0xFF;
+    line[5 + PAD + 1] = b'x';
+    line[5 + PAD + 2] = b'y';
+    let H1Error::Malformed(d) = parse_request_line(&line).unwrap_err() else {
+      panic!("expected malformed");
+    };
+    assert_eq!(d.at(), 5 + PAD);
+
+    // Embedded SP right after valid prefix reports version error at `sp + 1`.
+    line[5 + PAD] = b' ';
+    line[5 + PAD + 1] = b'b';
+    line[5 + PAD + 2] = b'c';
+    let H1Error::Malformed(d) = parse_request_line(&line).unwrap_err() else {
+      panic!("expected malformed");
+    };
+    assert_eq!(d.at(), 5 + PAD + 1);
+
+    // Invalid UTF-8 before embedded SP still takes precedence over version.
+    line[5 + PAD] = 0x80;
+    line[5 + PAD + 1] = b' ';
+    line[5 + PAD + 2] = b'x';
+    let H1Error::Malformed(d) = parse_request_line(&line).unwrap_err() else {
+      panic!("expected malformed");
+    };
+    assert_eq!(d.at(), 5 + PAD);
   }
 }
