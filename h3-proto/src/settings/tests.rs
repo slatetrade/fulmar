@@ -59,9 +59,16 @@ fn truncated_payload_is_error() {
 
 #[test]
 fn decodes_max_field_section_size() {
+  // id 0x06, value 0 (single-byte varint 0x00) — exercises the NonZeroU64 +1 encoding.
+  let zero = Settings::decode_payload(&[0x06, 0x00]).unwrap();
+  assert_eq!(zero.max_field_section_size(), Some(0));
   // id 0x06, value 63 (single-byte varint 0x3f).
   let got = Settings::decode_payload(&[0x06, 0x3f]).unwrap();
   assert_eq!(got.max_field_section_size(), Some(63));
+  // id 0x06, value varint::MAX (8-byte varint 0xff..0xff) — upper boundary.
+  let max =
+    Settings::decode_payload(&[0x06, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).unwrap();
+  assert_eq!(max.max_field_section_size(), Some(crate::varint::MAX));
 }
 
 #[test]

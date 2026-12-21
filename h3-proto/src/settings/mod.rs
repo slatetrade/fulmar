@@ -19,7 +19,9 @@ const H3_DATAGRAM: u64 = 0x33;
 pub struct Settings {
   qpack_max_table_capacity: u64,
   qpack_blocked_streams: u64,
-  max_field_section_size: Option<u64>,
+  /// Compact 8-byte `Option<u64>` storing `value + 1` in a `NonZeroU64`
+  /// (valid because every decoded QUIC varint satisfies `value <= varint::MAX < u64::MAX`).
+  max_field_section_size: Option<core::num::NonZeroU64>,
   enable_connect_protocol: bool,
   enable_h3_datagram: bool,
 }
@@ -73,7 +75,10 @@ impl Settings {
 
   /// The peer's maximum field section size, if it sent one (`None` = unlimited).
   pub const fn max_field_section_size(&self) -> Option<u64> {
-    self.max_field_section_size
+    match self.max_field_section_size {
+      Some(nz) => Some(nz.get().saturating_sub(1)),
+      None => None,
+    }
   }
 
   /// Whether Extended CONNECT (RFC 9220 / RFC 8441) is enabled.
@@ -104,7 +109,7 @@ impl Settings {
       self.qpack_max_table_capacity,
     )?;
     at = put_setting(out, at, QPACK_BLOCKED_STREAMS, self.qpack_blocked_streams)?;
-    if let Some(max) = self.max_field_section_size {
+    if let Some(max) = self.max_field_section_size() {
       at = put_setting(out, at, MAX_FIELD_SECTION_SIZE, max)?;
     }
     if self.enable_connect_protocol {
@@ -147,7 +152,9 @@ impl Settings {
             return Err(SettingsError::Duplicate(id));
           }
           seen_max = true;
-          s.max_field_section_size = Some(value);
+          // Every decoded QUIC varint satisfies `value <= varint::MAX < u64::MAX`,
+          // so `value + 1` is strictly non-zero and round-trips losslessly.
+          s.max_field_section_size = core::num::NonZeroU64::new(value.wrapping_add(1));
         }
         ENABLE_CONNECT_PROTOCOL => {
           if seen_connect {

@@ -3744,9 +3744,13 @@ where
 
   /// Maximum usable RFC 9221 QUIC `DATAGRAM` frame data length (Quarter Stream
   /// ID + HTTP Datagram payload) allowed by `max_frame_size`, accounting for
-  /// the 1-byte minimum QUIC `DATAGRAM` frame type (`0x30`, RFC 9221 §4).
+  /// the 1-byte minimum QUIC `DATAGRAM` frame type (`0x30`, RFC 9221 §4) and
+  /// capped at `isize::MAX` so framed buffers can never exceed Rust's object
+  /// size limit on narrow targets.
   const fn usable_datagram_data(max_frame_size: u32) -> usize {
-    Self::u32_to_usize_sat(max_frame_size.saturating_sub(1))
+    let data = Self::u32_to_usize_sat(max_frame_size.saturating_sub(1));
+    let max_obj = usize::MAX >> 1;
+    if data > max_obj { max_obj } else { data }
   }
 
   /// Whether this endpoint has advertised support for receiving HTTP/3
@@ -6646,7 +6650,11 @@ where
     {
       return Err(Error::WouldBlock);
     }
-    let mut buf = std::vec![0u8; wire_len];
+    let mut buf = std::vec::Vec::new();
+    buf
+      .try_reserve_exact(wire_len)
+      .map_err(|_| Error::DatagramTooLarge)?;
+    buf.resize(wire_len, 0);
     let n = crate::datagram::encode_http_datagram(id, payload, &mut buf)
       .map_err(|_| Error::DatagramTooLarge)?;
     buf.truncate(n);

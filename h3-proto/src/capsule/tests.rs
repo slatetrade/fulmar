@@ -189,7 +189,7 @@ fn dropping_capsule_items_early_preserves_framing_and_errors() {
   );
   // Feeding the remaining byte completes the second capsule cleanly.
   {
-    let mut items = dec.feed(&[b'B']);
+    let mut items = dec.feed(b"B");
     let second = items.next().unwrap().expect("completed second capsule");
     assert_eq!(second.payload(), b"AB");
     assert_eq!(items.next(), Ok(None));

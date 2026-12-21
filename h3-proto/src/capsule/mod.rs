@@ -25,7 +25,16 @@ pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
 /// (RFC 9297 §3.4).
 pub const CAPSULE_PROTOCOL_HEADER: (&str, &str) = ("capsule-protocol", "?1");
 
-/// Default maximum payload byte size buffered for a recognized capsule.
+/// Default maximum payload byte size buffered for a recognized capsule
+/// (`65_536` on 32-bit/64-bit targets, saturating at `usize::MAX` on 16-bit
+/// targets).
+#[cfg(target_pointer_width = "16")]
+pub const DEFAULT_MAX_CAPSULE_PAYLOAD: usize = usize::MAX;
+
+/// Default maximum payload byte size buffered for a recognized capsule
+/// (`65_536` on 32-bit/64-bit targets, saturating at `usize::MAX` on 16-bit
+/// targets).
+#[cfg(not(target_pointer_width = "16"))]
 pub const DEFAULT_MAX_CAPSULE_PAYLOAD: usize = 65_536;
 
 /// Maximum capsule header width: two 8-byte QUIC varints (`type` + `length`).

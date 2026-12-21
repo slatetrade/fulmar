@@ -16722,6 +16722,12 @@ fn h3_datagram_codex_r1_invariants_settings_gate_eligibility_closure_and_frame_b
     client.encode_datagram(s0, b"", &mut small_out),
     Err(Error::DatagramUnsupported)
   );
+  client.set_peer_max_datagram_size(Some(usize::MAX));
+  assert!(
+    client
+      .max_datagram_payload_size(s0)
+      .is_some_and(|n| n.saturating_add(1) <= (usize::MAX >> 1))
+  );
   client.set_peer_max_datagram_size(Some(2));
   assert_eq!(client.max_datagram_payload_size(s0), Some(0));
   assert_eq!(client.encode_datagram(s0, b"", &mut small_out), Ok(1));
