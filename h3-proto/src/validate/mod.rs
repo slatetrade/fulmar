@@ -459,14 +459,15 @@ fn check_response(scan: &Scan, interim: bool) -> Result<(), H3Error> {
   {
     return Err(H3Error::MessageError);
   }
-  let want = if interim {
-    StatusClass::Interim
-  } else {
-    StatusClass::Final
+  let ok = match scan.status {
+    Some(StatusClass::Interim) => interim,
+    Some(StatusClass::Final2xx | StatusClass::FinalOther) => !interim,
+    _ => false,
   };
-  match scan.status {
-    Some(class) if class == want => Ok(()),
-    _ => Err(H3Error::MessageError),
+  if ok {
+    Ok(())
+  } else {
+    Err(H3Error::MessageError)
   }
 }
 

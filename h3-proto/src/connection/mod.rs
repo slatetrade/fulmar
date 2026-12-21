@@ -784,8 +784,7 @@ where
       // `Closed`), or a stream-scoped reset on a general request stream (RFC 9114
       // §4.1.2 — the connection stays live; only this stream is aborted). Still returns
       // the `Err` so the driver learns the code.
-      let connect_tunnel_open = *rf.connect_open || (rf.is_tunnel && *rf.tunnel_established);
-      let advanced = match rf.items.advance_with(connect_tunnel_open) {
+      let advanced = match rf.items.advance_with(*rf.connect_open) {
         Ok(advanced) => advanced,
         Err(e) => return Err(rf.route_advance_error(e)),
       };
@@ -1397,8 +1396,7 @@ where
       return;
     }
     loop {
-      let connect_tunnel_open = *self.connect_open || (self.is_tunnel && *self.tunnel_established);
-      match self.items.advance_with(connect_tunnel_open) {
+      match self.items.advance_with(*self.connect_open) {
         // No protocol error in the remaining bytes: every supplied byte is now
         // validated. Discarding the items is intentional (the driver abandoned them).
         Ok(None) => return,
@@ -1924,8 +1922,38 @@ impl<B> ControlState<'_, B> {
             // at the exact staging offset `new_p_len` for the in-flight entry.
             region.rotate_left(rm_width);
             *staged = true;
+          } else if matches!(phase, OriginPhase::Body) && !*staged && *entry_pos == 0 {
+            if rm_end < p_len && payload.get(..p_len).is_some() {
+              payload.copy_within(rm_end..p_len, rm_start);
+            }
+            let cap = payload.len().min(origin::MAX_ORIGIN_PAYLOAD_LEN);
+            let new_p_len = p_len.saturating_sub(rm_width);
+            let needed_end = new_p_len
+              .saturating_add(2)
+              .saturating_add(usize::from(*entry_len));
+            if needed_end <= cap
+              && let Some(hdr_dst) = payload.get_mut(new_p_len..new_p_len.saturating_add(2))
+            {
+              hdr_dst.copy_from_slice(&entry_len.to_be_bytes());
+              *staged = true;
+            }
           } else if rm_end < p_len && payload.get(..p_len).is_some() {
             payload.copy_within(rm_end..p_len, rm_start);
+          }
+        } else if matches!(phase, OriginPhase::Body) && !*staged && *entry_pos == 0 {
+          if rm_end < p_len && payload.get(..p_len).is_some() {
+            payload.copy_within(rm_end..p_len, rm_start);
+          }
+          let cap = payload.len().min(origin::MAX_ORIGIN_PAYLOAD_LEN);
+          let new_p_len = p_len.saturating_sub(rm_width);
+          let needed_end = new_p_len
+            .saturating_add(2)
+            .saturating_add(usize::from(*entry_len));
+          if needed_end <= cap
+            && let Some(hdr_dst) = payload.get_mut(new_p_len..new_p_len.saturating_add(2))
+          {
+            hdr_dst.copy_from_slice(&entry_len.to_be_bytes());
+            *staged = true;
           }
         } else if rm_end < p_len && payload.get(..p_len).is_some() {
           payload.copy_within(rm_end..p_len, rm_start);

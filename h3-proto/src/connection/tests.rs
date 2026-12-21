@@ -15278,6 +15278,43 @@ fn established_connect_tunnel_rejects_origin_on_next_and_drop_drain() {
     h2.server.poll_event(),
     Some(Event::ConnError(H3Error::FrameUnexpected))
   );
+  // Case 3: General mode CONNECT 403 ignores ORIGIN (no tunnel established);
+  // CONNECT 2xx rejects ORIGIN with H3_FRAME_UNEXPECTED (connection error).
+  let mut hg = Harness::<General>::new();
+  hg.exchange_settings();
+  let s0 = StreamId::new(0);
+  hg.client.open_request(s0, &CONNECT_REQUEST[..]).unwrap();
+  hg.pump();
+  let deny: [(&str, &str); 1] = [(":status", "403")];
+  hg.server.send_response(s0, &deny[..], true).unwrap();
+  hg.pump();
+  {
+    let mut frames = hg
+      .client
+      .handle_stream(s0, &[0x0c, 0x00, 0x00, 0x02, b'n', b'o'], &mut scratch)
+      .unwrap();
+    assert!(matches!(frames.next().unwrap(), Some(Frame::Data(b"no"))));
+    assert!(frames.next().unwrap().is_none());
+  }
+  assert!(!hg.client.is_failed());
+
+  let s4 = StreamId::new(4);
+  hg.client.open_request(s4, &CONNECT_REQUEST[..]).unwrap();
+  hg.pump();
+  hg.server.send_response(s4, &RESPONSE[..], true).unwrap();
+  hg.pump();
+  {
+    let mut frames = hg
+      .client
+      .handle_stream(s4, &[0x0c, 0x00], &mut scratch)
+      .unwrap();
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(hg.client.is_failed());
+  assert_eq!(
+    hg.client.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
 }
 
 #[test]
