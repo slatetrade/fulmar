@@ -4082,12 +4082,17 @@ where
   /// contiguous retired Push IDs while retaining `stream_opened` history.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn clear_push_stream_binding(&mut self, id: StreamId) {
+    self.clear_push_stream_binding_with_preamble(id, false);
+  }
+
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn clear_push_stream_binding_with_preamble(&mut self, id: StreamId, preamble_unstarted: bool) {
     if let Some(push) = self
       .extras
       .as_deref_mut()
       .and_then(|ex| ex.push.as_deref_mut())
     {
-      let _ = push.finish_stream_binding(Ro::IS_CLIENT, id);
+      let _ = push.finish_stream_binding_with_preamble(Ro::IS_CLIENT, id, preamble_unstarted);
     }
   }
 
@@ -4110,6 +4115,33 @@ where
 
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   fn has_push_abort_for(&self, _id: StreamId) -> bool {
+    false
+  }
+
+  /// Whether any push-owned abort is waiting in `PushTracker::pending_aborts`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn has_pending_push_aborts(&self) -> bool {
+    self.push_ref().is_some_and(|p| p.has_pending_aborts())
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  const fn has_pending_push_aborts(&self) -> bool {
+    false
+  }
+
+  /// Alternates required-abort priority between push-owned aborts and inline
+  /// resets when both have signals ready.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn take_fair_push_abort_turn(&mut self) -> bool {
+    self
+      .extras
+      .as_deref_mut()
+      .and_then(|ex| ex.push.as_deref_mut())
+      .is_some_and(|p| p.take_fair_abort_turn())
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  const fn take_fair_push_abort_turn(&mut self) -> bool {
     false
   }
 
@@ -4177,7 +4209,35 @@ where
     }
   }
 
-  /// Applies FIN and `PUSH_PROMISE` transmit completions reported by `TxRing`.
+  /// Advances the client's transmitted `MAX_PUSH_ID` limit once the oldest
+  /// queued `MAX_PUSH_ID` control frame finishes writing to QUIC.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn ack_queued_max_push_id(&mut self) {
+    if let Some(push) = self
+      .extras
+      .as_deref_mut()
+      .and_then(|ex| ex.push.as_deref_mut())
+    {
+      push.ack_queued_max_push_id();
+    }
+  }
+
+  /// Reconciles implicit poll-advances completion of an already-yielded
+  /// `PUSH_PROMISE` or `MAX_PUSH_ID` transmit before validating inbound frames
+  /// (leaving explicit partial / zero-progress writes untouched).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn reconcile_implicit_tx_completion(&mut self) {
+    if self.last_tx == LastTransmit::Ring {
+      let completion = self.tx.take_front_implicit_completion();
+      self.apply_tx_completion(completion);
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn reconcile_implicit_tx_completion(&mut self) {}
+
+  /// Applies FIN, `PUSH_PROMISE`, and `MAX_PUSH_ID` transmit completions
+  /// reported by `TxRing`.
   fn apply_tx_completion(&mut self, completion: queue::TxCompletion) {
     if let Some(fin_sid) = completion.fin_stream {
       self.clear_push_stream_binding(fin_sid);
@@ -4185,6 +4245,10 @@ where
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if let Some(promise_sid) = completion.push_promise_stream {
       self.ack_queued_push_promise(promise_sid);
+    }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if completion.max_push_id {
+      self.ack_queued_max_push_id();
     }
   }
 
@@ -4830,6 +4894,21 @@ where
     RequestRegister::Inserted
   }
 
+  /// Removes `id` from `streams` without clearing its `PushTracker` binding
+  /// (used by `reset_stream` so the server can purge `self.tx` first and
+  /// inspect whether the push-stream preamble ever left `TxRing`).
+  fn remove_stream_defer_push_binding(&mut self, id: StreamId) -> Option<RemovedStream> {
+    let entry = self.streams.remove(id)?;
+    let peer_open = !entry.peer_closed && !entry.peer_fin_pending;
+    let is_push = entry.is_push;
+    if entry.seeded
+      && let Some(buf) = entry.fsm.into_buffer()
+    {
+      self.req_seed = Some(buf);
+    }
+    Some(RemovedStream { peer_open, is_push })
+  }
+
   /// Removes `id` from `streams`, recycling the seeded HEADERS accumulator buffer back
   /// into `req_seed` if this entry owned it so the next sequential request stream on a
   /// borrowed-buffer connection can reuse it.
@@ -4966,11 +5045,16 @@ where
 
   /// Pops the next required stream-abort signal (`RESET_STREAM` or `STOP_SENDING`) from
   /// `pending_resets` (required entries), the peer-cancellation list, or the
-  /// push-owned abort FIFO.
+  /// push-owned abort FIFO, alternating fairly so sustained request resets
+  /// cannot starve push-stream aborts.
   fn pop_required_reset(&mut self) -> Option<StreamKind> {
     let has_inline_req = self.pending_resets.has_required();
     let has_peer_cancel = self.has_peer_cancel();
+    let has_push_abort = self.has_pending_push_aborts();
     if !has_inline_req && !has_peer_cancel {
+      return self.pop_push_abort();
+    }
+    if has_push_abort && self.take_fair_push_abort_turn() {
       return self.pop_push_abort();
     }
     let take_peer = has_peer_cancel && (!has_inline_req || self.prefer_peer_cancel);
@@ -5128,11 +5212,12 @@ where
     if self.pending_resets.contains(id) || self.has_push_abort_for(id) {
       return;
     }
-    if let Some(removed) = self.remove_stream(id) {
+    if let Some(removed) = self.remove_stream_defer_push_binding(id) {
       if self.tunnel_id == Some(id) {
         self.tunnel_id = None;
       }
       if removed.is_push && Ro::IS_CLIENT {
+        self.clear_push_stream_binding(id);
         // Inbound server-initiated push stream: receiver has no local send half,
         // so emit `STOP_SENDING` only while the peer's sending half is still open
         // (RFC 9000 §3.5).
@@ -5142,8 +5227,15 @@ where
       } else {
         // Request stream or server outbound push stream (for server push streams
         // `removed.peer_open` is false, so only `RESET_STREAM` is emitted).
-        self.enqueue_stream_reset(id, code, removed.peer_open);
+        let purge = self.enqueue_stream_reset_with_purge(id, code, removed.peer_open);
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        if removed.is_push {
+          self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
+        }
+        #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+        let _ = purge;
       }
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       return;
     }
     // Server outbound push stream whose FIN was already queued via `finish()`
@@ -5151,8 +5243,8 @@ where
     // bytes, release its push binding, and emit `RESET_STREAM`.
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if !Ro::IS_CLIENT && self.push_ref().is_some_and(|p| p.push_id_of(id).is_some()) {
-      self.clear_push_stream_binding(id);
-      self.enqueue_stream_reset(id, code, false);
+      let purge = self.enqueue_stream_reset_with_purge(id, code, false);
+      self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
     }
   }
 
@@ -5170,11 +5262,79 @@ where
     }
   }
 
+  /// Withdraws an orphaned dependent server push stream whose sole queued
+  /// `PUSH_PROMISE` was discarded before reaching QUIC.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn withdraw_orphaned_push_stream(&mut self, orphaned: crate::push::OrphanedPush)
+  where
+    TxBuf: AsMut<[u8]>,
+  {
+    let Some(bound_sid) = orphaned.bound_stream else {
+      return;
+    };
+    if let Some(entry) = self.streams.remove(bound_sid)
+      && entry.seeded
+      && let Some(buf) = entry.fsm.into_buffer()
+    {
+      self.req_seed = Some(buf);
+    }
+    let ps = self.tx.purge_stream(bound_sid);
+    if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+      self.last_tx = LastTransmit::None;
+    }
+    if let Some(push) = self
+      .extras
+      .as_deref_mut()
+      .and_then(|ex| ex.push.as_deref_mut())
+    {
+      push.finish_orphaned_push_stream(orphaned.push_id, ps.purged_unstarted_preamble);
+      if !self.phase.is_failed() && !self.pending_resets.contains(bound_sid) {
+        push.queue_abort(bound_sid, false);
+      }
+    }
+  }
+
+  /// Server: withdraws all wholly unstarted queued `PUSH_PROMISE` transmits
+  /// (and any dependent push streams) when peer `GOAWAY` arrives (RFC 9114 §5.2).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn withdraw_unstarted_server_pushes(&mut self)
+  where
+    TxBuf: AsMut<[u8]>,
+  {
+    if Ro::IS_CLIENT {
+      return;
+    }
+    let mut withdrawn = [None; queue::TX_N];
+    let mut count = 0usize;
+    self.tx.withdraw_unstarted_push_promises(|req_sid| {
+      if let Some(slot) = withdrawn.get_mut(count) {
+        *slot = Some(req_sid);
+        count = count.saturating_add(1);
+      }
+    });
+    if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+      self.last_tx = LastTransmit::None;
+    }
+    for req_sid in withdrawn.into_iter().take(count).flatten() {
+      let orphaned = self
+        .extras
+        .as_deref_mut()
+        .and_then(|ex| ex.push.as_deref_mut())
+        .and_then(|p| p.purge_queued_promise(req_sid));
+      if let Some(orphaned) = orphaned {
+        self.withdraw_orphaned_push_stream(orphaned);
+      }
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn withdraw_unstarted_server_pushes(&mut self) {}
+
   /// Purges queued transmits for `id` from `self.tx`, reconciling any
   /// already-completed or discarded outbound `PUSH_PROMISE` frames on `id` and
   /// withdrawing any dependent outbound push streams whose sole promise was
   /// discarded before reaching QUIC.
-  fn purge_stream_tx(&mut self, id: StreamId) -> bool
+  fn purge_stream_tx_summary(&mut self, id: StreamId) -> queue::PurgeSummary
   where
     TxBuf: AsMut<[u8]>,
   {
@@ -5193,33 +5353,42 @@ where
           .as_deref_mut()
           .and_then(|ex| ex.push.as_deref_mut())
           .and_then(|p| p.purge_queued_promise(id));
-        if let Some(orphaned) = orphaned
-          && let Some(bound_sid) = orphaned.bound_stream
-        {
-          if let Some(entry) = self.streams.remove(bound_sid)
-            && entry.seeded
-            && let Some(buf) = entry.fsm.into_buffer()
-          {
-            self.req_seed = Some(buf);
-          }
-          let ps = self.tx.purge_stream(bound_sid);
-          if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
-            self.last_tx = LastTransmit::None;
-          }
-          if let Some(push) = self
-            .extras
-            .as_deref_mut()
-            .and_then(|ex| ex.push.as_deref_mut())
-          {
-            push.finish_orphaned_push_stream(orphaned.push_id, ps.purged_unstarted_preamble);
-            if !self.phase.is_failed() && !self.pending_resets.contains(bound_sid) {
-              push.queue_abort(bound_sid, false);
-            }
-          }
+        if let Some(orphaned) = orphaned {
+          self.withdraw_orphaned_push_stream(orphaned);
         }
       }
     }
-    summary.purged_uncompleted
+    summary
+  }
+
+  fn purge_stream_tx(&mut self, id: StreamId) -> bool
+  where
+    TxBuf: AsMut<[u8]>,
+  {
+    self.purge_stream_tx_summary(id).purged_uncompleted
+  }
+
+  fn enqueue_stream_reset_with_purge(
+    &mut self,
+    id: StreamId,
+    code: u64,
+    stop: bool,
+  ) -> queue::PurgeSummary
+  where
+    TxBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    if self.phase.is_failed() {
+      return queue::PurgeSummary::default();
+    }
+    // Purge the stream's queued DATA/FIN so `poll` never yields stale same-stream bytes;
+    // decoupled from the abort, which emits from the channel below.
+    let summary = self.purge_stream_tx_summary(id);
+    self.purge_datagrams(id);
+    if !self.pending_resets.record_reconciled(id, code, stop) {
+      self.fail(H3Error::ExcessiveLoad);
+    }
+    summary
   }
 
   /// Records `id`'s abort into the dedicated reset channel (`RESET_STREAM`, and
@@ -5247,16 +5416,7 @@ where
     TxBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
-    if self.phase.is_failed() {
-      return;
-    }
-    // Purge the stream's queued DATA/FIN so `poll` never yields stale same-stream bytes;
-    // decoupled from the abort, which emits from the channel below.
-    let _ = self.purge_stream_tx(id);
-    self.purge_datagrams(id);
-    if !self.pending_resets.record_reconciled(id, code, stop) {
-      self.fail(H3Error::ExcessiveLoad);
-    }
+    let _ = self.enqueue_stream_reset_with_purge(id, code, stop);
   }
 
   /// Reconciles any NOT-YET-RECONCILED entries in the dedicated reset channel against
@@ -5561,6 +5721,7 @@ where
     if fed.goaway.is_some() {
       self.goaway_event_due = true;
       self.withdraw_unstarted_open_requests();
+      self.withdraw_unstarted_server_pushes();
     }
     Ok(())
   }
@@ -6187,7 +6348,7 @@ where
     // already gone — new bytes on it then read as a store-absent id, never the
     // half-reset entry.
     self.reconcile_pending_resets();
-    // A request stream or live push stream is keyed in `streams`, so store membership —
+    self.reconcile_implicit_tx_completion();
     // not a single `tunnel_id` — selects the frame-stream path. ONE lookup decides it
     // and reads every flag the path needs. An id with no entry is routed by its QUIC
     // type alone (RFC 9000 §2.1).
@@ -6596,11 +6757,13 @@ where
     Ok(())
   }
 
-  /// The maximum Push ID advertised by this client via `set_max_push_id`, or
-  /// `None` if server push is disabled (or on a server connection).
+  /// The maximum Push ID queued or advertised by this client via
+  /// `set_max_push_id`, or `None` if server push is disabled (or on a server
+  /// connection). Inbound promises and push streams are validated against the
+  /// transmitted limit once the `MAX_PUSH_ID` frame completes transmission.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub fn local_max_push_id(&self) -> Option<u64> {
-    self.push_ref().and_then(|p| p.local_max_push_id())
+    self.push_ref().and_then(|p| p.queued_local_max_push_id())
   }
 
   /// Looks up the Push ID bound to an active unidirectional push stream
@@ -6642,7 +6805,7 @@ where
       Phase::Handshaking | Phase::Open => {}
     }
     let active_max = if Ro::IS_CLIENT {
-      self.local_max_push_id()
+      self.push_ref().and_then(|p| p.local_max_push_id())
     } else {
       self.ctrl.peer_max_push_id.get()
     };
@@ -6970,7 +7133,12 @@ where
       // upload nor a partially-processed server response strands open (RFC 9000 §3.5 /
       // RFC 9114 §4.1.1).
       let send_open = send != SendState::Closed;
-      let purged = self.purge_stream_tx(id);
+      let purge = self.purge_stream_tx_summary(id);
+      let purged = purge.purged_uncompleted;
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      if is_push && !Ro::IS_CLIENT {
+        self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
+      }
       self.purge_datagrams(id);
       if send_open || purged {
         self.schedule_peer_reset_cancel(id, idx);
@@ -8401,7 +8569,7 @@ where
     };
     self
       .tx
-      .enqueue(StreamKind::Existing(control), false, |out| {
+      .enqueue_max_push_id(control, |out| {
         frame::encode_max_push_id(max_push_id, out)
           .map_err(|_| Error::Protocol(H3Error::FrameError))
       })
@@ -8412,7 +8580,7 @@ where
     extras.push_buf_factory = Some(ReqBuf::fresh);
     extras
       .push_mut()
-      .set_local_max_push_id(max_push_id)
+      .queue_local_max_push_id(max_push_id)
       .map_err(Error::Protocol)?;
     Ok(())
   }
@@ -8952,6 +9120,9 @@ where
     }
     if !tracker.is_promised(push_id) || tracker.is_stream_opened(push_id) {
       return Err(Error::Protocol(H3Error::IdError));
+    }
+    if !tracker.can_open_server_push_stream() {
+      return Err(Error::WouldBlock);
     }
     if !self.tx.has_capacity_mut(1) {
       return Err(Error::WouldBlock);

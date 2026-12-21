@@ -219,3 +219,93 @@ fn retired_compaction_fin_before_promise_and_credit_renewal_after_cancel() {
     );
   }
 }
+
+#[test]
+fn r3_range_coalesced_cancels_queued_max_push_id_and_cancel_before_rollback() {
+  let fp = fp_for(&[(":method", "GET"), (":path", "/r3")]);
+  let req = StreamId::new(0);
+
+  // R3-6: queued MAX_PUSH_ID does not grant inbound credit until acked on wire.
+  let mut c = PushTracker::new();
+  c.queue_local_max_push_id(5).unwrap();
+  assert_eq!(c.queued_local_max_push_id(), Some(5));
+  assert_eq!(c.local_max_push_id(), None);
+  assert_eq!(c.record_client_promise(0, fp), Err(H3Error::IdError));
+  assert_eq!(
+    c.record_client_push_stream(0, StreamId::new(3), true),
+    Err(H3Error::IdError)
+  );
+  c.ack_queued_max_push_id();
+  assert_eq!(c.local_max_push_id(), Some(5));
+  assert_eq!(c.record_client_promise(0, fp), Ok(PromiseOutcome::Accepted));
+
+  // R3-5: 350 consecutive no-stream server cancellations renew credit indefinitely
+  // via coalesced ranges, accepting 1st late 0x01 and rejecting 2nd as H3_ID_ERROR.
+  let mut c2 = PushTracker::new();
+  c2.set_local_max_push_id((MAX_TRACKED_PUSHES as u64) - 1)
+    .unwrap();
+  for i in 0..350u64 {
+    let window_top = c2.retired_below() + (MAX_TRACKED_PUSHES as u64) - 1;
+    c2.set_local_max_push_id(window_top).unwrap();
+    assert_eq!(
+      c2.record_client_promise(i, fp),
+      Ok(PromiseOutcome::Accepted)
+    );
+    assert_eq!(
+      c2.mark_cancelled(true, i, false, false),
+      Ok(CancelOutcome {
+        bound_stream: None,
+        newly_cancelled: true,
+      })
+    );
+    assert_eq!(c2.retired_below(), i + 1);
+  }
+  // Split the single coalesced range (0..=349) at 175.
+  assert_eq!(
+    c2.record_client_push_stream(175, StreamId::new(3003), true),
+    Ok(PushStreamOutcome::AlreadyCancelled)
+  );
+  assert_eq!(
+    c2.record_client_push_stream(175, StreamId::new(3007), true),
+    Err(H3Error::IdError)
+  );
+  assert_eq!(
+    c2.record_client_push_stream(174, StreamId::new(3011), true),
+    Ok(PushStreamOutcome::AlreadyCancelled)
+  );
+  assert_eq!(
+    c2.record_client_push_stream(176, StreamId::new(3015), true),
+    Ok(PushStreamOutcome::AlreadyCancelled)
+  );
+
+  // R3-4a: cancelling a queued server promise before request rollback retires cleanly.
+  let mut s = PushTracker::new();
+  assert_eq!(s.accept_peer_max_push_id(10), Ok(true));
+  s.queue_server_promise(req, 0, fp).unwrap();
+  assert_eq!(
+    s.mark_cancelled(false, 0, false, true),
+    Ok(CancelOutcome {
+      bound_stream: None,
+      newly_cancelled: true,
+    })
+  );
+  assert!(s.purge_queued_promise(req).is_some());
+  assert_eq!(s.retired_below(), 1);
+
+  // R3-4b: resetting an unstarted push stream before parent request rollback frees slot.
+  s.queue_server_promise(req, 1, fp).unwrap();
+  assert_eq!(
+    s.record_server_push_stream(1, StreamId::new(15)),
+    Ok(PushStreamOutcome::Opened)
+  );
+  assert!(s.finish_stream_binding_with_preamble(false, StreamId::new(15), true));
+  assert!(s.purge_queued_promise(req).is_some());
+  assert!(!s.is_promised(1));
+  assert!(!s.is_stream_opened(1));
+  // Push ID 1 can be cleanly re-promised and opened now.
+  s.queue_server_promise(req, 1, fp).unwrap();
+  assert_eq!(
+    s.record_server_push_stream(1, StreamId::new(19)),
+    Ok(PushStreamOutcome::Opened)
+  );
+}

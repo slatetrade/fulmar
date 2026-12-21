@@ -795,6 +795,9 @@ struct TxMeta {
   /// outbound server push stream (used to tell whether zero bytes reached QUIC
   /// when a dependent push stream is withdrawn).
   is_push_preamble: bool,
+  /// Whether this slot carries an outbound client `MAX_PUSH_ID` control frame
+  /// (cleared once acknowledged on wire so inbound credit advances on transmit).
+  is_max_push_id: bool,
 }
 
 /// Metadata for one queued transmit slot (bare tier: no refcounted body — the
@@ -822,11 +825,13 @@ fn empty_tx_meta() -> TxMeta {
     setup_role: None,
     is_push_promise: false,
     is_push_preamble: false,
+    is_max_push_id: false,
   }
 }
 
-/// Completion summary returned by [`TxRing::reclaim`] and
-/// [`TxRing::take_front_completion`] when a live transmit finishes writing.
+/// Completion summary returned by [`TxRing::reclaim`],
+/// [`TxRing::take_front_completion`], and `TxRing::take_front_implicit_completion`
+/// when a live transmit finishes writing.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TxCompletion {
   /// Stream whose FIN-carrying transmit just completed on wire.
@@ -834,6 +839,9 @@ pub(crate) struct TxCompletion {
   /// Request stream whose outbound `PUSH_PROMISE` transmit just completed on wire.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) push_promise_stream: Option<StreamId>,
+  /// Whether an outbound client `MAX_PUSH_ID` control frame completed on wire.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) max_push_id: bool,
 }
 
 /// Summary returned by [`TxRing::purge_stream`].
@@ -1032,6 +1040,11 @@ where
             completion.push_promise_stream = Some(sid);
             slot.is_push_promise = false;
           }
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          if slot.is_max_push_id {
+            completion.max_push_id = true;
+            slot.is_max_push_id = false;
+          }
         }
         self.advance_head(head, capacity);
         self.front = None;
@@ -1219,6 +1232,42 @@ impl<B> TxRing<'_, B> {
       if slot.is_push_promise {
         completion.push_promise_stream = Some(sid);
         slot.is_push_promise = false;
+      }
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      if slot.is_max_push_id {
+        completion.max_push_id = true;
+        slot.is_max_push_id = false;
+      }
+    }
+    completion
+  }
+
+  /// Extracts push wire-completion flags (`PUSH_PROMISE` / `MAX_PUSH_ID`) from
+  /// an already-polled head slot that has either not recorded a partial write
+  /// (implicit poll-advances acknowledgment) or recorded full consumption.
+  /// Leaves explicit zero-progress (`consume(0)`) and partial-write fronts
+  /// untouched, and clears the per-slot flags so [`reclaim`](Self::reclaim)
+  /// will not double-apply them.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) fn take_front_implicit_completion(&mut self) -> TxCompletion {
+    let Some(front) = self.front else {
+      return TxCompletion::default();
+    };
+    let Some(slot) = self.slots.get_mut(self.head) else {
+      return TxCompletion::default();
+    };
+    let mut completion = TxCompletion::default();
+    if !slot.tombstone
+      && (!front.consume_seen || front.consumed >= slot_total(slot))
+      && let StreamKind::Existing(sid) = slot.kind
+    {
+      if slot.is_push_promise {
+        completion.push_promise_stream = Some(sid);
+        slot.is_push_promise = false;
+      }
+      if slot.is_max_push_id {
+        completion.max_push_id = true;
+        slot.is_max_push_id = false;
       }
     }
     completion
@@ -1470,6 +1519,7 @@ where
     {
       slot.is_push_promise = false;
       slot.is_push_preamble = false;
+      slot.is_max_push_id = false;
     }
     clear_slot_body(slot);
     self.len = self.len.saturating_add(1);
@@ -1516,6 +1566,59 @@ where
     Ok(())
   }
 
+  /// Enqueues an outbound client `MAX_PUSH_ID` control frame, tagging the slot
+  /// so inbound push credit advances only once the frame completes transmission.
+  pub(crate) fn enqueue_max_push_id<E>(
+    &mut self,
+    control: StreamId,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+  ) -> Result<(), TxError<E>> {
+    self.enqueue(StreamKind::Existing(control), false, fill)?;
+    let capacity = self.capacity_via_mut();
+    let idx = wrap_add(self.head, self.len.saturating_sub(1), capacity);
+    if let Some(slot) = self.slots.get_mut(idx) {
+      slot.is_max_push_id = true;
+    }
+    Ok(())
+  }
+
+  /// Withdraws every wholly unstarted outbound server `PUSH_PROMISE` slot in
+  /// the ring on receipt of peer `GOAWAY` (RFC 9114 §5.2), preserving any
+  /// head transmit that already started writing (`!consume_seen || consumed > 0`).
+  /// Invokes `on_purged` with each withdrawn promise's request stream ID in
+  /// ring order.
+  pub(crate) fn withdraw_unstarted_push_promises(&mut self, mut on_purged: impl FnMut(StreamId)) {
+    let capacity = self.capacity_via_mut();
+    let mut purged_head = false;
+    for offset in 0..self.len.min(capacity) {
+      let index = wrap_add(self.head, offset, capacity);
+      let Some(slot) = self.slots.get_mut(index) else {
+        continue;
+      };
+      if !slot.tombstone && slot.is_push_promise {
+        let started = offset == 0
+          && matches!(
+            self.front,
+            Some(f) if !f.consume_seen || f.consumed > 0
+          );
+        if !started {
+          slot.is_push_promise = false;
+          slot.tombstone = true;
+          clear_slot_body(slot);
+          if offset == 0 {
+            purged_head = true;
+          }
+          if let StreamKind::Existing(sid) = slot.kind {
+            on_purged(sid);
+          }
+        }
+      }
+    }
+    if purged_head {
+      self.front = None;
+    }
+  }
+
   /// Enqueues a **vectored** DATA transmit: `fill` writes just the DATA frame
   /// header into the slot's byte-ring workspace (returning its length) and `body`
   /// is held zero-copy as segment 1 (a cheap clone of the caller's [`DataBuf`], not
@@ -1547,6 +1650,7 @@ where
     slot.setup_role = None;
     slot.is_push_promise = false;
     slot.is_push_preamble = false;
+    slot.is_max_push_id = false;
     slot.body = Some(body);
     self.len = self.len.saturating_add(1);
     Ok(())

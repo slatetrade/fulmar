@@ -18239,3 +18239,197 @@ fn server_push_r2_orphan_withdrawal_post_goaway_dup_fin_before_promise_and_event
     Some(H3Error::IdError)
   );
 }
+
+#[test]
+fn server_push_r3_goaway_withdraw_implicit_ack_queued_credit_and_strict_authority() {
+  let mut sc = [0u8; 512];
+
+  // 1) R3-1: Server receiving GOAWAY withdraws wholly unstarted queued promises
+  //    and dependent push streams (emitting RESET_STREAM on the push stream).
+  let (mut client, mut server) = setup_general_pair_for_push();
+  let req_id = StreamId::new(0);
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  server.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = server.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  client.set_max_push_id(5).unwrap();
+  let max_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = server.poll_event();
+
+  server
+    .send_push_promise(req_id, 0, PUSH_PROMISE_GET)
+    .unwrap();
+  server.open_push_stream(StreamId::new(15), 0).unwrap();
+  // Peer sends GOAWAY(1) BEFORE server polls its queued PUSH_PROMISE(0).
+  let goaway1 = goaway_frame(1);
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &goaway1, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let mut saw_push_reset = false;
+  while let Some(tx) = server.poll_transmit() {
+    assert_ne!(tx.kind(), StreamKind::Existing(req_id));
+    assert_ne!(tx.kind(), StreamKind::Existing(StreamId::new(15)));
+    if tx.kind()
+      == (StreamKind::ResetStream {
+        id: StreamId::new(15),
+        code: H3Error::RequestCancelled.code(),
+      })
+    {
+      saw_push_reset = true;
+    }
+  }
+  assert!(saw_push_reset);
+  assert_eq!(
+    server.open_push_stream(StreamId::new(19), 0),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+
+  // 2) R3-2: Implicit poll-advances acknowledgment reconciles tx_promised before
+  //    inbound CANCEL_PUSH arrives without requiring a second poll_transmit().
+  let (mut c2, mut s2) = setup_general_pair_for_push();
+  c2.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = c2.poll_transmit().unwrap().bytes().to_vec();
+  s2.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = s2.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  c2.set_max_push_id(5).unwrap();
+  let max_wire = c2.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s2
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = s2.poll_event();
+  s2.send_push_promise(req_id, 0, PUSH_PROMISE_GET).unwrap();
+  // Single poll_transmit (implicit ack, no second poll before peer CANCEL_PUSH!).
+  let _promise_wire = s2.poll_transmit().unwrap().bytes().to_vec();
+  let mut cancel0 = [0u8; 16];
+  let cn = frame::encode_cancel_push(0, &mut cancel0).unwrap();
+  {
+    let mut f = s2
+      .handle_stream(StreamId::new(2), &cancel0[..cn], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!s2.is_failed());
+  assert_eq!(s2.poll_event(), Some(Event::CancelPush(0)));
+
+  // 3) R3-6: Queued (unpolled or consume(0)-stalled) MAX_PUSH_ID does NOT grant
+  //    inbound push credit until transmitted.
+  let (mut c3, _s3) = setup_general_pair_for_push();
+  c3.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  while c3.poll_transmit().is_some() {}
+  c3.set_max_push_id(2).unwrap();
+  // Stall the MAX_PUSH_ID transmit at 0 bytes written.
+  let _ = c3.poll_transmit().unwrap();
+  c3.consume_transmit(0);
+  assert_eq!(
+    c3.handle_stream(StreamId::new(15), &[0x01, 0x00], &mut sc)
+      .err(),
+    Some(H3Error::IdError)
+  );
+
+  // 4) R3-7: RFC 3986 host validation rejects malformed authorities and accepts
+  //    valid IPv6 and IPvFuture literals.
+  let (mut c4, mut s4) = setup_general_pair_for_push();
+  c4.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = c4.poll_transmit().unwrap().bytes().to_vec();
+  s4.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = s4.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  c4.set_max_push_id(5).unwrap();
+  let max_wire = c4.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s4
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  for bad_auth in [
+    "[abc]",
+    "[::::]",
+    "exa|mple.org",
+    "bad%zz.example",
+    "[::1]:99999",
+  ] {
+    let hdrs: [(&str, &str); 4] = [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", bad_auth),
+      (":path", "/x"),
+    ];
+    assert_eq!(
+      s4.send_push_promise(req_id, 0, &hdrs[..]),
+      Err(Error::Protocol(H3Error::MessageError)),
+      "expected authority {bad_auth:?} to fail"
+    );
+  }
+  for (pid, ok_auth) in [(0u64, "[::1]:443"), (1u64, "[v1.fe80::a+en1]")] {
+    let hdrs: [(&str, &str); 4] = [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", ok_auth),
+      (":path", "/x"),
+    ];
+    s4.send_push_promise(req_id, pid, &hdrs[..]).unwrap();
+  }
+  while s4.poll_transmit().is_some() {}
+
+  // 5) R3-3: Repeated orphan rollbacks fairly drain push aborts and bound
+  //    pending_aborts cleanly without unbounded queue growth.
+  let (mut c5, mut s5) = setup_general_pair_for_push();
+  c5.set_max_push_id(0).unwrap();
+  let max_wire = c5.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s5
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let req_wire = request_headers_frame(&GET_REQUEST[..]);
+  let mut req_resets = 0usize;
+  let mut push_resets = 0usize;
+  let iters = if cfg!(miri) { 12u64 } else { 80u64 };
+  for k in 0..iters {
+    let r = StreamId::new(k * 4);
+    let ps = StreamId::new(15 + k * 4);
+    s5.provide_stream(StreamRole::Request, r);
+    {
+      let mut f = s5.handle_stream(r, &req_wire, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    }
+    s5.send_push_promise(r, 0, PUSH_PROMISE_GET).unwrap();
+    let _ = s5.open_push_stream(ps, 0);
+    s5.handle_stream_reset(r, H3Error::RequestCancelled.code());
+    if let Some(tx) = s5.poll_transmit() {
+      match tx.kind() {
+        StreamKind::ResetStream { id, .. } if (id.get() & 3) == 0 => req_resets += 1,
+        StreamKind::ResetStream { id, .. } if (id.get() & 3) == 3 => push_resets += 1,
+        _ => {}
+      }
+    }
+  }
+  assert!(
+    req_resets > 0 && push_resets > 0,
+    "fair draining must emit both request resets ({req_resets}) and push resets ({push_resets})"
+  );
+  while s5.poll_transmit().is_some() {}
+  assert!(!s5.is_failed());
+}

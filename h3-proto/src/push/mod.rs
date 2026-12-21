@@ -21,10 +21,6 @@ use crate::{error::H3Error, event::StreamId, validate::FieldFingerprint, varint}
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub const MAX_TRACKED_PUSHES: usize = 64;
 
-/// Maximum number of tracked Push IDs on the bare `no_std` tier.
-#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-pub const MAX_TRACKED_PUSHES: usize = 2;
-
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 const NONE_U64: u64 = u64::MAX;
 
@@ -81,6 +77,10 @@ struct PushSlot {
   queued_promises: u16,
   /// Whether a `0x01` push stream has been opened for `push_id` (at most once per RFC 9114 §6.2.2).
   stream_opened: bool,
+  /// Server only: whether any byte of the opened push stream's preamble left
+  /// `TxRing` (distinguishes an unstarted withdrawn push stream from one that
+  /// already sent bytes on QUIC).
+  stream_started_on_wire: bool,
   /// Whether the opened push stream has completed (client FIN/reset, server FIN flushed, or aborted).
   stream_done: bool,
   /// Whether `push_id` was cancelled via `CANCEL_PUSH` (sent or received) or
@@ -98,6 +98,7 @@ impl PushSlot {
     tx_promised: false,
     queued_promises: 0,
     stream_opened: false,
+    stream_started_on_wire: false,
     stream_done: false,
     cancelled: false,
   };
@@ -155,24 +156,35 @@ pub(crate) struct OrphanedPush {
 /// Bounded RFC 9114 Server Push tracker owned by `Connection` (`General` mode).
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) struct PushTracker {
-  /// Client: maximum Push ID sent in our `MAX_PUSH_ID` frames (`NONE_U64` = disabled).
+  /// Client: maximum Push ID queued via `set_max_push_id` (`NONE_U64` means disabled),
+  /// used for monotonic API validation and `local_max_push_id()`.
+  queued_local_max_push_id: u64,
+  /// Client: maximum Push ID whose `MAX_PUSH_ID` frame has completed
+  /// transmission on QUIC (`NONE_U64` means not yet advertised), used for all
+  /// inbound peer validation per RFC 9114 §4.6.
   local_max_push_id: u64,
-  /// Server: maximum Push ID received from client's `MAX_PUSH_ID` frames (`NONE_U64` = none).
+  /// Server: maximum Push ID received from client's `MAX_PUSH_ID` frames (`NONE_U64` means none).
   peer_max_push_id: u64,
   /// Client: smallest Push ID strictly above every accepted promise/push stream
   /// (carried by RFC 9114 §5.2 client `GOAWAY`). `0` when push is unused.
   client_goaway_bound: u64,
   /// True if `client_goaway_bound` overflowed past `varint::MAX` (push ID `2^62 - 1` used).
   push_ids_spent: bool,
+  /// Fair-scheduling toggle alternating `pending_aborts` with inline resets.
+  prefer_push_abort: bool,
   /// Contiguous retired watermark: every Push ID `< retired_below` has completed
   /// or been cancelled and compacted out of `slots`.
   retired_below: u64,
   slots: [PushSlot; MAX_TRACKED_PUSHES],
-  /// Client only: bounded set of Push IDs `< retired_below` that were cancelled
-  /// before any `0x01` push stream arrived, allowing a single late `0x01` stream
-  /// to get `STOP_SENDING(H3_REQUEST_CANCELLED)` while rejecting a second with
-  /// `H3_ID_ERROR` without stalling `MAX_PUSH_ID` credit replenishment.
-  cancelled_awaiting_stream: std::collections::VecDeque<u64>,
+  /// Client only: FIFO of queued (not-yet-transmitted) `MAX_PUSH_ID` values
+  /// matching `TxRing` slots tagged `is_max_push_id`.
+  queued_max_push_ids: std::collections::VecDeque<u64>,
+  /// Client only: bounded sorted non-overlapping inclusive ranges `(start, end)`
+  /// of Push IDs `< retired_below` cancelled before any `0x01` push stream
+  /// arrived, allowing unlimited sequential cancellations while keeping the
+  /// first late `0x01` -> `STOP_SENDING(H3_REQUEST_CANCELLED)` and a second ->
+  /// `H3_ID_ERROR`.
+  cancelled_awaiting_stream: std::collections::VecDeque<(u64, u64)>,
   /// Server only: FIFO of queued (not-yet-transmitted) outbound `PUSH_PROMISE`
   /// transmits `(push_id, request_stream)` matching `TxRing` slots tagged
   /// `is_push_promise`.
@@ -195,12 +207,15 @@ impl PushTracker {
   /// Fresh tracker with server push disabled (no `MAX_PUSH_ID` set).
   pub(crate) fn new() -> Self {
     Self {
+      queued_local_max_push_id: NONE_U64,
       local_max_push_id: NONE_U64,
       peer_max_push_id: NONE_U64,
       client_goaway_bound: 0,
       push_ids_spent: false,
+      prefer_push_abort: false,
       retired_below: 0,
       slots: [PushSlot::EMPTY; MAX_TRACKED_PUSHES],
+      queued_max_push_ids: std::collections::VecDeque::new(),
       cancelled_awaiting_stream: std::collections::VecDeque::new(),
       queued_promises: std::collections::VecDeque::new(),
       pending_aborts: std::collections::VecDeque::new(),
@@ -209,7 +224,18 @@ impl PushTracker {
     }
   }
 
-  /// Client's advertised `MAX_PUSH_ID`, or `None` if push has not been enabled.
+  /// Client's queued/requested `MAX_PUSH_ID`, or `None` if push has not been enabled.
+  #[inline]
+  pub(crate) const fn queued_local_max_push_id(&self) -> Option<u64> {
+    if self.queued_local_max_push_id == NONE_U64 {
+      None
+    } else {
+      Some(self.queued_local_max_push_id)
+    }
+  }
+
+  /// Client's transmitted/advertised `MAX_PUSH_ID`, or `None` until the first
+  /// `MAX_PUSH_ID` frame completes transmission on QUIC.
   #[inline]
   pub(crate) const fn local_max_push_id(&self) -> Option<u64> {
     if self.local_max_push_id == NONE_U64 {
@@ -253,7 +279,7 @@ impl PushTracker {
     if new_max > varint::MAX {
       return Err(H3Error::IdError);
     }
-    if self.local_max_push_id != NONE_U64 && new_max < self.local_max_push_id {
+    if self.queued_local_max_push_id != NONE_U64 && new_max < self.queued_local_max_push_id {
       return Err(H3Error::IdError);
     }
     if self.queues_backpressured() {
@@ -266,10 +292,33 @@ impl PushTracker {
     Ok(())
   }
 
-  /// Client: updates our `MAX_PUSH_ID` after `check_local_max_push_id` succeeds.
-  pub(crate) fn set_local_max_push_id(&mut self, new_max: u64) -> Result<(), H3Error> {
+  /// Client: records a newly queued `MAX_PUSH_ID` transmit. Monotonic API checks
+  /// advance immediately, while inbound credit (`local_max_push_id`) advances
+  /// only when [`ack_queued_max_push_id`](Self::ack_queued_max_push_id) runs on
+  /// transmit completion.
+  pub(crate) fn queue_local_max_push_id(&mut self, new_max: u64) -> Result<(), H3Error> {
     self.check_local_max_push_id(new_max)?;
-    self.local_max_push_id = new_max;
+    self.queued_local_max_push_id = new_max;
+    self.queued_max_push_ids.push_back(new_max);
+    Ok(())
+  }
+
+  /// Client: advances the transmitted/advertised `local_max_push_id` once the
+  /// oldest queued `MAX_PUSH_ID` frame finishes writing to QUIC.
+  pub(crate) fn ack_queued_max_push_id(&mut self) {
+    let Some(val) = self.queued_max_push_ids.pop_front() else {
+      return;
+    };
+    if self.local_max_push_id == NONE_U64 || val > self.local_max_push_id {
+      self.local_max_push_id = val;
+    }
+  }
+
+  /// Client test helper: sets both queued and advertised `MAX_PUSH_ID` immediately.
+  #[cfg(test)]
+  pub(crate) fn set_local_max_push_id(&mut self, new_max: u64) -> Result<(), H3Error> {
+    self.queue_local_max_push_id(new_max)?;
+    self.ack_queued_max_push_id();
     Ok(())
   }
 
@@ -360,23 +409,30 @@ impl PushTracker {
         if !completed_with_promise && !cancelled_done {
           break;
         }
-        // If cancelled BEFORE any `0x01` push stream arrived, move `target` into
-        // the bounded `cancelled_awaiting_stream` set so credit can replenish
-        // while keeping 1st late `0x01` -> STOP_SENDING and 2nd -> H3_ID_ERROR.
+        // If cancelled BEFORE any `0x01` push stream arrived, coalesce `target`
+        // into the bounded sorted range set `cancelled_awaiting_stream` so
+        // unlimited sequential cancellations replenish credit while keeping 1st
+        // late `0x01` -> STOP_SENDING and 2nd -> H3_ID_ERROR.
         if cancelled_done && !slot.stream_opened {
-          if self.cancelled_awaiting_stream.len() >= MAX_CANCELLED_AWAITING_STREAM {
-            break;
+          if let Some((_, last_end)) = self.cancelled_awaiting_stream.back_mut()
+            && last_end.checked_add(1) == Some(target)
+          {
+            *last_end = target;
+          } else {
+            if self.cancelled_awaiting_stream.len() >= MAX_CANCELLED_AWAITING_STREAM {
+              break;
+            }
+            self.cancelled_awaiting_stream.push_back((target, target));
           }
-          self.cancelled_awaiting_stream.push_back(target);
         }
       } else {
-        // Server retires a push once at least one promise actually reached QUIC
-        // (`tx_promised`), no queued promises remain for it, no active/unflushed
-        // stream remains, and it either completed its stream or was cancelled.
-        let server_done = slot.tx_promised
-          && slot.queued_promises == 0
+        // Server retires a push once no queued promises remain for it, no
+        // active/unflushed stream remains, and either a wire-promised stream
+        // completed or the push was cancelled (including cancelling a queued
+        // promise whose request stream later reset before transmission).
+        let server_done = slot.queued_promises == 0
           && slot.stream_id == NONE_U64
-          && ((slot.stream_opened && slot.stream_done) || slot.cancelled);
+          && ((slot.tx_promised && slot.stream_opened && slot.stream_done) || slot.cancelled);
         if !server_done {
           break;
         }
@@ -510,8 +566,16 @@ impl PushTracker {
       } else {
         Some(StreamId::new(slot.stream_id))
       };
-      if bound_stream.is_none() && !slot.stream_opened && !slot.cancelled {
-        *slot = PushSlot::EMPTY;
+      if bound_stream.is_none() {
+        if slot.cancelled {
+          self.compact_retired(false);
+        } else if !slot.stream_started_on_wire {
+          *slot = PushSlot::EMPTY;
+        } else {
+          slot.cancelled = true;
+          slot.stream_done = true;
+          self.compact_retired(false);
+        }
       }
       return Some(OrphanedPush {
         push_id,
@@ -526,9 +590,10 @@ impl PushTracker {
   /// queued `PUSH_PROMISE` was discarded before transmission.
   ///
   /// - If `preamble_unstarted` is `true` (zero bytes of the push stream left
-  ///   `TxRing`), resets `stream_opened` and frees the slot completely.
+  ///   `TxRing`), resets `stream_opened` and either frees the slot completely
+  ///   or compacts it if already cancelled.
   /// - Otherwise some bytes already reached QUIC: marks the stream done and
-  ///   cancelled so the caller emits `RESET_STREAM(H3_REQUEST_CANCELLED)`.
+  ///   cancelled and compacts contiguous retired slots.
   pub(crate) fn finish_orphaned_push_stream(&mut self, push_id: u64, preamble_unstarted: bool) {
     let Some(idx) = self.find_slot(push_id) else {
       return;
@@ -540,12 +605,18 @@ impl PushTracker {
     if preamble_unstarted {
       slot.stream_opened = false;
       slot.stream_done = false;
-      if !slot.promised && !slot.cancelled {
-        *slot = PushSlot::EMPTY;
+      if !slot.promised && !slot.tx_promised {
+        if slot.cancelled {
+          self.compact_retired(false);
+        } else {
+          *slot = PushSlot::EMPTY;
+        }
       }
     } else {
+      slot.stream_started_on_wire = true;
       slot.stream_done = true;
       slot.cancelled = true;
+      self.compact_retired(false);
     }
   }
 
@@ -578,9 +649,32 @@ impl PushTracker {
       if let Some(pos) = self
         .cancelled_awaiting_stream
         .iter()
-        .position(|&id| id == push_id)
+        .position(|&(s, e)| push_id >= s && push_id <= e)
       {
-        let _ = self.cancelled_awaiting_stream.remove(pos);
+        let Some(&(s, e)) = self.cancelled_awaiting_stream.get(pos) else {
+          return Err(H3Error::IdError);
+        };
+        if s == e {
+          let _ = self.cancelled_awaiting_stream.remove(pos);
+        } else if push_id == s {
+          if let Some(range) = self.cancelled_awaiting_stream.get_mut(pos) {
+            range.0 = s.saturating_add(1);
+          }
+        } else if push_id == e {
+          if let Some(range) = self.cancelled_awaiting_stream.get_mut(pos) {
+            range.1 = e.saturating_sub(1);
+          }
+        } else {
+          if self.cancelled_awaiting_stream.len() >= MAX_CANCELLED_AWAITING_STREAM {
+            return Err(H3Error::ExcessiveLoad);
+          }
+          if let Some(range) = self.cancelled_awaiting_stream.get_mut(pos) {
+            range.1 = push_id.saturating_sub(1);
+          }
+          self
+            .cancelled_awaiting_stream
+            .insert(pos.saturating_add(1), (push_id.saturating_add(1), e));
+        }
         return Ok(PushStreamOutcome::AlreadyCancelled);
       }
       return Err(H3Error::IdError);
@@ -844,16 +938,67 @@ impl PushTracker {
   /// done and compacting contiguous retired Push IDs while retaining
   /// `stream_opened` history for RFC 9114 §6.2.2 duplicate rejection.
   pub(crate) fn finish_stream_binding(&mut self, is_client: bool, stream_id: StreamId) -> bool {
+    self.finish_stream_binding_with_preamble(is_client, stream_id, false)
+  }
+
+  /// Clears the active stream binding with knowledge of whether a server push
+  /// stream's preamble was purged before any bytes left `TxRing`.
+  pub(crate) fn finish_stream_binding_with_preamble(
+    &mut self,
+    is_client: bool,
+    stream_id: StreamId,
+    preamble_unstarted: bool,
+  ) -> bool {
     let raw = stream_id.get();
     for slot in &mut self.slots {
       if !slot.is_empty() && slot.stream_id == raw {
         slot.stream_id = NONE_U64;
-        slot.stream_done = true;
+        if !is_client && preamble_unstarted {
+          slot.stream_opened = false;
+          slot.stream_done = false;
+          if !slot.promised && !slot.tx_promised && !slot.cancelled {
+            *slot = PushSlot::EMPTY;
+            return true;
+          }
+        } else {
+          slot.stream_done = true;
+          if !is_client {
+            slot.stream_started_on_wire = true;
+          }
+        }
         self.compact_retired(is_client);
         return true;
       }
     }
     false
+  }
+
+  /// Server: reserves abort-queue capacity before opening a new push stream so
+  /// `active_push_streams + pending_aborts` stays strictly bounded by
+  /// [`MAX_TRACKED_PUSHES`], preventing unbounded `pending_aborts` growth across
+  /// repeated orphan-withdrawal cycles.
+  pub(crate) fn can_open_server_push_stream(&self) -> bool {
+    let active = self
+      .slots
+      .iter()
+      .filter(|s| !s.is_empty() && s.stream_id != NONE_U64)
+      .count();
+    self.pending_aborts.len().saturating_add(active) < MAX_TRACKED_PUSHES
+  }
+
+  /// Whether at least one push-stream abort is pending in `pending_aborts`.
+  #[inline]
+  pub(crate) fn has_pending_aborts(&self) -> bool {
+    !self.pending_aborts.is_empty()
+  }
+
+  /// Alternates priority between push-owned aborts and inline stream resets
+  /// when both channels have required aborts ready, preventing starvation.
+  #[inline]
+  pub(crate) fn take_fair_abort_turn(&mut self) -> bool {
+    let take = self.prefer_push_abort;
+    self.prefer_push_abort = !self.prefer_push_abort;
+    take
   }
 
   /// Records a push-stream abort signal in the push-owned FIFO (deduplicated by
@@ -932,8 +1077,11 @@ impl PushTracker {
     }
   }
 
-  /// Clears queued aborts and events when the connection enters `Failed`.
+  /// Clears queued aborts, events, and pending transmit queues when the
+  /// connection enters `Failed`.
   pub(crate) fn clear_queues(&mut self) {
+    self.queued_max_push_ids.clear();
+    self.queued_promises.clear();
     self.pending_aborts.clear();
     self.pending_events.clear();
     self.closed_polled_push_ids.clear();

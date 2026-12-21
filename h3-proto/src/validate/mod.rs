@@ -639,57 +639,116 @@ impl FieldFingerprint {
   }
 }
 
-/// Returns `true` if `authority` is a syntactically valid non-empty HTTP/3
-/// `:authority` value (`host [ ":" port ]`, RFC 3986 §3.2.2–§3.2.3 / RFC 9110
-/// §4.2.2 / RFC 9114 §4.3.1): non-empty host (including bracketed IP literals
-/// `[...]`), no userinfo (`@`), no whitespace/controls or path/query/fragment
-/// delimiters, and optional numeric port `0..=65535`.
+/// Returns `true` if `b` is an RFC 3986 §2.2–§2.3 `unreserved` or `sub-delims`
+/// character.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-fn is_valid_promise_authority(authority: &str) -> bool {
-  if authority.is_empty()
-    || !authority
-      .bytes()
-      .all(|b| b > 0x20 && b < 0x7f && !matches!(b, b'@' | b'/' | b'?' | b'#'))
-  {
+#[inline]
+const fn is_reg_name_unencoded(b: u8) -> bool {
+  b.is_ascii_alphanumeric()
+    || matches!(
+      b,
+      b'-'
+        | b'.'
+        | b'_'
+        | b'~'
+        | b'!'
+        | b'$'
+        | b'&'
+        | b'\''
+        | b'('
+        | b')'
+        | b'*'
+        | b'+'
+        | b','
+        | b';'
+        | b'='
+    )
+}
+
+/// Returns `true` if `literal` matches RFC 3986 §3.2.2 `IPvFuture`
+/// (leading `v`/`V`, one or more hex digits, a dot, and a non-empty tail of
+/// `unreserved`, `sub-delims`, or `:` characters).
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn is_valid_ipvfuture(literal: &str) -> bool {
+  let bytes = literal.as_bytes();
+  if !matches!(bytes.first(), Some(b'v' | b'V')) {
     return false;
   }
-  let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+  let rest = bytes.get(1..).unwrap_or(&[]);
+  let Some(dot) = rest.iter().position(|&b| b == b'.') else {
+    return false;
+  };
+  let ver = rest.get(..dot).unwrap_or(&[]);
+  let tail = rest.get(dot.saturating_add(1)..).unwrap_or(&[]);
+  !ver.is_empty()
+    && ver.iter().all(u8::is_ascii_hexdigit)
+    && !tail.is_empty()
+    && tail.iter().all(|&b| is_reg_name_unencoded(b) || b == b':')
+}
+
+/// Returns `true` if `host` is a non-empty RFC 3986 §3.2.2 `reg-name`
+/// (including IPv4 literals), enforcing complete `% HEXDIG HEXDIG` escapes.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn is_valid_reg_name(host: &str) -> bool {
+  if host.is_empty() {
+    return false;
+  }
+  let bytes = host.as_bytes();
+  let mut i = 0usize;
+  while let Some(&b) = bytes.get(i) {
+    if b == b'%' {
+      let hi = bytes.get(i.saturating_add(1));
+      let lo = bytes.get(i.saturating_add(2));
+      if !matches!((hi, lo), (Some(h), Some(l)) if h.is_ascii_hexdigit() && l.is_ascii_hexdigit()) {
+        return false;
+      }
+      i = i.saturating_add(3);
+    } else if is_reg_name_unencoded(b) {
+      i = i.saturating_add(1);
+    } else {
+      return false;
+    }
+  }
+  true
+}
+
+/// Returns `true` if `authority` is a syntactically valid non-empty HTTP/3
+/// `:authority` value (host with optional `:port`, RFC 3986 §3.2.2–§3.2.3 /
+/// RFC 9110 §4.2.2 / RFC 9114 §4.3.1): valid non-empty IPv6 or IPvFuture
+/// literal or RFC 3986 `reg-name`, no userinfo (`@`), and optional numeric
+/// port `0..=65535`.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn is_valid_promise_authority(authority: &str) -> bool {
+  if authority.is_empty() {
+    return false;
+  }
+  let port = if let Some(rest) = authority.strip_prefix('[') {
     let Some(close) = rest.find(']') else {
       return false;
     };
     let literal = rest.get(..close).unwrap_or("");
     let after = rest.get(close.saturating_add(1)..).unwrap_or("");
-    if literal.is_empty()
-      || !literal
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'-' | b'_' | b'~' | b'%'))
-    {
+    let ip_ok = is_valid_ipvfuture(literal) || literal.parse::<core::net::Ipv6Addr>().is_ok();
+    if !ip_ok {
       return false;
     }
     if after.is_empty() {
-      (literal, None)
+      None
     } else if let Some(p) = after.strip_prefix(':') {
-      (literal, Some(p))
+      Some(p)
     } else {
       return false;
     }
   } else {
-    if authority.bytes().any(|b| matches!(b, b'[' | b']')) {
+    let (host, port) = match authority.split_once(':') {
+      Some((h, p)) => (h, Some(p)),
+      None => (authority, None),
+    };
+    if !is_valid_reg_name(host) {
       return false;
     }
-    match authority.split_once(':') {
-      Some((h, p)) => {
-        if p.contains(':') {
-          return false;
-        }
-        (h, Some(p))
-      }
-      None => (authority, None),
-    }
+    port
   };
-  if host.is_empty() {
-    return false;
-  }
   if let Some(p) = port {
     if !p.bytes().all(|b| b.is_ascii_digit()) {
       return false;
