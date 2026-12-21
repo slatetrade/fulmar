@@ -66,7 +66,8 @@ fn drive_server(chunks: &[&[u8]]) {
         let _ = black_box(ev);
       }
       if errored {
-        let _ = conn.send_error_response(400, b"Bad Request", &[], &mut out);
+        let empty: &[(&str, &[u8])] = &[];
+        let _ = conn.send_error_response(400, b"Bad Request", empty, &mut out);
         return;
       }
       if conn.is_awaiting_send() {

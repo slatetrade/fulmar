@@ -7,7 +7,7 @@
 
 use super::{
   StartLine, malformed, split_before_sp, strip_crlf,
-  swar::is_token_fast,
+  swar::{self, is_token_fast},
   unchecked,
   version::{Version, parse_version},
 };
@@ -262,17 +262,57 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
       version,
     });
   }
-  if let Some(target_bytes) = after_method.strip_suffix(b" HTTP/1.1")
-    && let Some(path_and_query) = unchecked::strict_origin_fast_str(target_bytes)
-  {
-    return Ok(RequestLine {
-      method,
-      target: Target::Origin { path_and_query },
-      version: Version::Http11,
-    });
-  }
 
   let target_at = method.len().saturating_add(1);
+  if let Some(h11_target) = after_method.strip_suffix(b" HTTP/1.1") {
+    match unchecked::strict_origin_fast_str_or_stop(h11_target) {
+      Ok(path_and_query) => {
+        return Ok(RequestLine {
+          method,
+          target: Target::Origin { path_and_query },
+          version: Version::Http11,
+        });
+      }
+      Err(stop) => {
+        // Every byte in `after_method[..stop]` is either leading `/` or an
+        // `is_origin_fast_byte` (never SP), so the first SP cannot precede `stop`.
+        let sp_tail = after_method.get(stop..).unwrap_or_default();
+        let Some(sp_rel) = swar::find_byte(sp_tail, b' ') else {
+          return Err(malformed(
+            body.len(),
+            "request-line has no SP after the request-target",
+          ));
+        };
+        let sp = stop.saturating_add(sp_rel);
+        if sp == h11_target.len() {
+          // Exact target slice `strict_origin_fast_str_or_stop` already declined,
+          // followed directly by ` HTTP/1.1`.
+          let target = parse_target_general(h11_target, target_at)?;
+          return Ok(RequestLine {
+            method,
+            target,
+            version: Version::Http11,
+          });
+        }
+        // An embedded SP appeared inside `h11_target`: preserve exact
+        // target-then-version error precedence and byte offsets without
+        // repeating the fast-origin scan.
+        let target_bytes = after_method.get(..sp).unwrap_or_default();
+        let version_bytes = after_method.get(sp.saturating_add(1)..).unwrap_or_default();
+        let target = parse_target_general(target_bytes, target_at)?;
+        let version_at = target_at
+          .saturating_add(target_bytes.len())
+          .saturating_add(1);
+        let version = parse_version(version_bytes, version_at)?;
+        return Ok(RequestLine {
+          method,
+          target,
+          version,
+        });
+      }
+    }
+  }
+
   let Some((target_bytes, version_bytes)) = split_before_sp(after_method) else {
     return Err(malformed(
       body.len(),
@@ -324,6 +364,13 @@ pub(super) fn parse_target(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Erro
   if let Some(path_and_query) = unchecked::strict_origin_fast_str(bytes) {
     return Ok(Target::Origin { path_and_query });
   }
+  parse_target_general(bytes, at)
+}
+
+/// General RFC 9112 §3.2 request-target classifier and validator (handling
+/// percent-encoded origin-form, asterisk-form, absolute-form, authority-form,
+/// and all syntax errors) without repeating [`unchecked::strict_origin_fast_str`].
+fn parse_target_general(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> {
   let target = as_str(bytes, at, "request-target is not valid UTF-8")?;
   if target.is_empty() {
     return Err(malformed(at, "empty request-target"));

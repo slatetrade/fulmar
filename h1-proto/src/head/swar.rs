@@ -120,7 +120,7 @@ const REG_NAME_LUT: [bool; 256] = build_byte_lut!(
 );
 
 /// 256-byte lookup table for literal RFC 3986 `origin-form` tail bytes.
-const ORIGIN_FAST_LUT: [bool; 256] = build_byte_lut!(
+pub(super) const ORIGIN_FAST_LUT: [bool; 256] = build_byte_lut!(
   is_origin_fast_byte,
   0x00,
   0x10,
@@ -146,39 +146,13 @@ fn is_reg_name_lut(b: u8) -> bool {
   REG_NAME_LUT.get(usize::from(b)).copied().unwrap_or(false)
 }
 
-/// Fast lookup in [`ORIGIN_FAST_LUT`].
-#[inline(always)]
-fn is_origin_lut(b: u8) -> bool {
-  ORIGIN_FAST_LUT
-    .get(usize::from(b))
-    .copied()
-    .unwrap_or(false)
-}
-
 /// Returns `true` if `bytes` is a provably valid RFC 9112 §3.2.1 `origin-form`
 /// request-target with no `%`-escapes. Returns `false` for invalid targets AND
 /// for valid targets containing `%XX` escapes (callers fall back to
 /// `is_valid_path_and_query`).
-#[inline]
+#[inline(always)]
 pub(crate) fn is_origin_fast_bytes(bytes: &[u8]) -> bool {
-  let Some((&first, tail)) = bytes.split_first() else {
-    return false;
-  };
-  if first != b'/' {
-    return false;
-  }
-  let (quads, rem) = tail.as_chunks::<4>();
-  for &[a, b, c, d] in quads {
-    if !(is_origin_lut(a) & is_origin_lut(b) & is_origin_lut(c) & is_origin_lut(d)) {
-      return false;
-    }
-  }
-  for &b in rem {
-    if !is_origin_lut(b) {
-      return false;
-    }
-  }
-  true
+  unchecked::strict_origin_fast_str_or_stop(bytes).is_ok()
 }
 
 /// Returns `true` if `bytes` is a provably valid non-empty RFC 3986 §3.2.2

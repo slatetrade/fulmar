@@ -28,7 +28,7 @@ use super::{
   swar::{self, Scan, WithScan},
   unchecked::{
     self, BoundSpans, BoundSpansIter, EmptyLineOutcome, FinishedHead, HeadSpanWriter,
-    MAX_SLOT_HEAD_BYTES, RelaxedStep, SpanStorage,
+    MAX_SLOT_HEAD_BYTES, RelaxedStep, SpanStorage, StartLineFast, StrictLineStep,
   },
   validate_field_line,
   version::{Version, parse_version},
@@ -120,6 +120,30 @@ impl<const N: usize> HeaderSlots<N> {
       max_head_bytes,
       start_line_end,
       max_headers,
+    )
+  }
+
+  /// Begins a transactional head scan, checking the common literal start-line
+  /// once before falling back to `delimit_start`.
+  #[inline(always)]
+  fn begin_with_start_line<'a, 's, F, E>(
+    &'s mut self,
+    region: &'a [u8],
+    max_head_bytes: usize,
+    max_headers: usize,
+    fast: StartLineFast,
+    delimit_start: F,
+  ) -> Result<HeadSpanWriter<'a, 's, N>, E>
+  where
+    F: FnOnce(&'a [u8]) -> Result<usize, E>,
+  {
+    HeadSpanWriter::begin_with_start_line(
+      &mut self.storage,
+      region,
+      max_head_bytes,
+      max_headers,
+      fast,
+      delimit_start,
     )
   }
 
@@ -887,8 +911,30 @@ fn finish_invalid_strict_line<T>(
 /// Outcome of scanning a complete head block in strict mode.
 struct ScannedStrict<'a, 's, const N: usize> {
   finished: FinishedHead<'a, 's, N>,
-  fast_start_line: bool,
   key: KeyFields,
+}
+
+/// Delimits a non-fast-path start-line within `bounded`, mapping partial or
+/// empty/bare-CRLF outcomes into `Result<Option<T>, H1Error>` for early return.
+#[inline(always)]
+fn delimit_start_line_or_exit<S: Scan, T>(
+  scan: S,
+  bounded: &[u8],
+  region_len: usize,
+  max_head_bytes: usize,
+) -> Result<usize, Result<Option<T>, H1Error>> {
+  match delimit_line_scan(scan, bounded) {
+    LineEnd::Crlf { body: [], .. } => Err(Err(malformed(0, "head begins with an empty line"))),
+    LineEnd::Crlf { end, .. } => Ok(end),
+    LineEnd::Partial => {
+      if region_len >= max_head_bytes {
+        Err(Err(H1Error::RequestLineTooLong(max_head_bytes)))
+      } else {
+        Err(Ok(None))
+      }
+    }
+    LineEnd::Bare(at) => Err(Err(malformed(at, BARE_CR_OR_LF))),
+  }
 }
 
 /// Single-pass strict head scan: advances one cursor across the remaining head
@@ -921,43 +967,26 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
       let slots = self.slots;
       let max_head_bytes = self.max_head_bytes;
       let max_headers = self.max_headers.min(N);
-      let limit = region.len().min(max_head_bytes).min(MAX_SLOT_HEAD_BYTES);
-      let bounded = region.get(..limit).unwrap_or(region);
+      let fast = if IS_RESPONSE {
+        StartLineFast::Response200Ok
+      } else {
+        StartLineFast::RequestGetRootH11
+      };
 
-      let (start_line_end, fast_start_line) =
-        if IS_RESPONSE && bounded.starts_with(b"HTTP/1.1 200 OK\r\n") {
-          (17, true)
-        } else if !IS_RESPONSE && bounded.starts_with(b"GET / HTTP/1.1\r\n") {
-          (16, true)
-        } else {
-          match delimit_line_scan(scan, bounded) {
-            LineEnd::Crlf { body: [], .. } => {
-              return Err(malformed(0, "head begins with an empty line"));
-            }
-            LineEnd::Crlf { end, .. } => (end, false),
-            LineEnd::Partial => {
-              return if region.len() >= max_head_bytes {
-                Err(H1Error::RequestLineTooLong(max_head_bytes))
-              } else {
-                Ok(None)
-              };
-            }
-            LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
-          }
+      let mut writer =
+        match slots.begin_with_start_line(region, max_head_bytes, max_headers, fast, |bounded| {
+          delimit_start_line_or_exit(scan, bounded, region.len(), max_head_bytes)
+        }) {
+          Ok(writer) => writer,
+          Err(early) => return early,
         };
-
-      let mut writer = slots.begin_write(region, max_head_bytes, start_line_end, max_headers);
       let mut key = KeyFields::default();
 
       while let Some(first) = writer.peek() {
         if first == b'\r' {
           match writer.finish_if_empty_line() {
             Ok(finished) => {
-              return Ok(Some(ScannedStrict {
-                finished,
-                fast_start_line,
-                key,
-              }));
+              return Ok(Some(ScannedStrict { finished, key }));
             }
             Err(EmptyLineOutcome::Partial) => break,
             Err(EmptyLineOutcome::BareCr(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
@@ -976,24 +1005,29 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
           );
         }
 
-        let Some(field) = writer.step_strict_line(
+        match writer.step_strict_line(
           |rest| scan.skip_tchar(rest),
           |val_rest| scan.skip_field_content(val_rest),
-        ) else {
-          return finish_invalid_strict_line(
-            writer.bounded(),
-            region.len(),
-            max_head_bytes,
-            writer.pos(),
-            writer.written() == 0,
-          );
-        };
-        record_key_field(
-          field.name,
-          field.value,
-          FieldSpan::from_bounded(field.value_at, field.value.len()),
-          &mut key,
-        );
+        ) {
+          StrictLineStep::Field(field) => {
+            record_key_field(
+              field.name,
+              field.value,
+              FieldSpan::from_bounded(field.value_at, field.value.len()),
+              &mut key,
+            );
+          }
+          StrictLineStep::Partial => break,
+          StrictLineStep::Invalid => {
+            return finish_invalid_strict_line(
+              writer.bounded(),
+              region.len(),
+              max_head_bytes,
+              writer.pos(),
+              writer.written() == 0,
+            );
+          }
+        }
       }
 
       if region.len() >= max_head_bytes {
@@ -1034,9 +1068,7 @@ fn parse_request_head_strict<'a, 's, const N: usize>(
 
   let block = scanned.finished.block();
   let start_line_end = scanned.finished.start_line_end();
-  let request_line = if scanned.fast_start_line
-    && let Some((method, path_and_query)) = unchecked::match_get_root_h11(block)
-  {
+  let request_line = if let Some((method, path_and_query)) = scanned.finished.fast_get_root_h11() {
     RequestLine {
       method,
       target: Target::Origin { path_and_query },
@@ -1082,9 +1114,7 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
   };
 
   let block = scanned.finished.block();
-  let status_line = if scanned.fast_start_line
-    && let Some(reason) = unchecked::match_http11_200_ok_reason(block)
-  {
+  let status_line = if let Some(reason) = scanned.finished.fast_http11_200_ok_reason() {
     StatusLine {
       version: Version::Http11,
       code: 200,
@@ -1131,12 +1161,6 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
     status_line,
     fields,
   }))
-}
-
-/// Outcome of scanning a complete head block in relaxed mode.
-struct ScannedRelaxed<'a, 's, const N: usize> {
-  finished: FinishedHead<'a, 's, N>,
-  fast_start_line: bool,
 }
 
 /// Cold handler for a relaxed field line beginning with SP or HTAB: delimits
@@ -1197,7 +1221,7 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   slots: &'s mut HeaderSlots<N>,
   max_head_bytes: usize,
   max_headers: usize,
-) -> Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error> {
+) -> Result<Option<FinishedHead<'a, 's, N>>, H1Error> {
   struct ScanHeadRelaxed<'a, 's, const N: usize, const IS_RESPONSE: bool> {
     region: &'a [u8],
     slots: &'s mut HeaderSlots<N>,
@@ -1208,7 +1232,7 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
     for ScanHeadRelaxed<'a, 's, N, IS_RESPONSE>
   {
-    type Output = Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error>;
+    type Output = Result<Option<FinishedHead<'a, 's, N>>, H1Error>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
@@ -1216,43 +1240,25 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
       let slots = self.slots;
       let max_head_bytes = self.max_head_bytes;
       let max_headers = self.max_headers.min(N);
-      let limit = region.len().min(max_head_bytes).min(MAX_SLOT_HEAD_BYTES);
-      let bounded = region.get(..limit).unwrap_or(region);
+      let fast = if IS_RESPONSE {
+        StartLineFast::Response200Ok
+      } else {
+        StartLineFast::RequestGetRootH11
+      };
 
-      let (start_line_end, fast_start_line) =
-        if IS_RESPONSE && bounded.starts_with(b"HTTP/1.1 200 OK\r\n") {
-          (17, true)
-        } else if !IS_RESPONSE && bounded.starts_with(b"GET / HTTP/1.1\r\n") {
-          (16, true)
-        } else {
-          match delimit_line_scan(scan, bounded) {
-            LineEnd::Crlf { body: [], .. } => {
-              return Err(malformed(0, "head begins with an empty line"));
-            }
-            LineEnd::Crlf { end, .. } => (end, false),
-            LineEnd::Partial => {
-              return if region.len() >= max_head_bytes {
-                Err(H1Error::RequestLineTooLong(max_head_bytes))
-              } else {
-                Ok(None)
-              };
-            }
-            LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
-          }
+      let mut writer =
+        match slots.begin_with_start_line(region, max_head_bytes, max_headers, fast, |bounded| {
+          delimit_start_line_or_exit(scan, bounded, region.len(), max_head_bytes)
+        }) {
+          Ok(writer) => writer,
+          Err(early) => return early,
         };
-
-      let mut writer = slots.begin_write(region, max_head_bytes, start_line_end, max_headers);
 
       while let Some(first) = writer.peek() {
         if first <= b' ' {
           if first == b'\r' {
             match writer.finish_if_empty_line() {
-              Ok(finished) => {
-                return Ok(Some(ScannedRelaxed {
-                  finished,
-                  fast_start_line,
-                }));
-              }
+              Ok(finished) => return Ok(Some(finished)),
               Err(EmptyLineOutcome::Partial) => break,
               Err(EmptyLineOutcome::BareCr(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
             }
@@ -1492,27 +1498,25 @@ fn parse_request_head_relaxed<'a, 's, const N: usize>(
   let (skip, region) = skip_leading_empty_lines_capped(input, options.leading_empty_lines)?;
   let max_headers = options.max_headers.min(N);
 
-  let Some(scanned) =
+  let Some(finished) =
     scan_head_relaxed::<N, false>(region, slots, options.max_head_bytes, max_headers)?
   else {
     return Ok(None);
   };
 
-  let block = scanned.finished.block();
-  let request_line = if scanned.fast_start_line
-    && let Some((method, path_and_query)) = unchecked::match_get_root_h11(block)
-  {
+  let block = finished.block();
+  let request_line = if let Some((method, path_and_query)) = finished.fast_get_root_h11() {
     RequestLine {
       method,
       target: Target::Origin { path_and_query },
       version: Version::Http11,
     }
   } else {
-    parse_request_line_relaxed(scanned.finished.start_line_body())?
+    parse_request_line_relaxed(finished.start_line_body())?
   };
 
   let consumed = skip.saturating_add(block.len());
-  let fields = scanned.finished.commit();
+  let fields = finished.commit();
   Ok(Some(ParsedRequestHead {
     consumed,
     request_line,
@@ -1528,27 +1532,25 @@ fn parse_response_head_relaxed<'a, 's, const N: usize>(
 ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
   let max_headers = options.max_headers.min(N);
 
-  let Some(scanned) =
+  let Some(finished) =
     scan_head_relaxed::<N, true>(input, slots, options.max_head_bytes, max_headers)?
   else {
     return Ok(None);
   };
 
-  let block = scanned.finished.block();
-  let status_line = if scanned.fast_start_line
-    && let Some(reason) = unchecked::match_http11_200_ok_reason(block)
-  {
+  let block = finished.block();
+  let status_line = if let Some(reason) = finished.fast_http11_200_ok_reason() {
     StatusLine {
       version: Version::Http11,
       code: 200,
       reason,
     }
   } else {
-    parse_status_line_relaxed(scanned.finished.start_line_body())?
+    parse_status_line_relaxed(finished.start_line_body())?
   };
 
   let consumed = block.len();
-  let fields = scanned.finished.commit();
+  let fields = finished.commit();
   Ok(Some(ParsedResponseHead {
     consumed,
     status_line,
