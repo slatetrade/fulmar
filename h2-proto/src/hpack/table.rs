@@ -47,6 +47,14 @@ pub(crate) enum DynamicLookup {
   Exact(usize),
 }
 
+/// Post-eviction occupancy computed read-only during insertion preflight.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+struct InsertSim {
+  sim_count: usize,
+  sim_write_pos: usize,
+  compacted_end: usize,
+}
+
 /// Shared arena-placement decision computed once during preflight and executed
 /// verbatim after eviction so preflight and insertion can never diverge.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -62,6 +70,63 @@ enum ArenaPlan {
   /// pre-reserved length.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   CompactGrow(usize),
+}
+
+/// Secures the minimum heap capacity required for inserting one entry with
+/// `sim_count` surviving entries and `raw_len`/`compacted_end` byte bounds.
+///
+/// When `live_count == 0` (including after `clear()`), reclaims any retained
+/// idle arena/metadata allocations and retries once at exact minimum size if
+/// an initial minimum reservation fails, guaranteeing empty tables never fail
+/// due to stale speculative capacity. When `live_count > 0`, leaves all live
+/// entries and ring order completely untouched on error.
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+fn reserve_owned_minimums(
+  bytes: &mut std::vec::Vec<u8>,
+  meta: &mut std::vec::Vec<EntryMeta>,
+  live_count: usize,
+  sim: InsertSim,
+  raw_len: usize,
+  arena_cap: usize,
+) -> Result<(), HpackError> {
+  let try_once =
+    |b: &mut std::vec::Vec<u8>, m: &mut std::vec::Vec<EntryMeta>| -> Result<(), HpackError> {
+      let can_append = sim
+        .sim_write_pos
+        .checked_add(raw_len)
+        .is_some_and(|end| end <= b.len());
+      let need_bytes = !can_append && sim.compacted_end > b.len();
+      if need_bytes && sim.compacted_end > arena_cap {
+        return Err(HpackError::TableCapacityExceeded);
+      }
+      let min_slots = sim.sim_count.saturating_add(1);
+      if sim.sim_count >= m.len() && min_slots > m.capacity() {
+        m.try_reserve_exact(min_slots.saturating_sub(m.len()))
+          .map_err(|_| HpackError::TableCapacityExceeded)?;
+      }
+      if need_bytes && sim.compacted_end > b.capacity() {
+        b.try_reserve_exact(sim.compacted_end.saturating_sub(b.len()))
+          .map_err(|_| HpackError::TableCapacityExceeded)?;
+      }
+      Ok(())
+    };
+
+  if try_once(bytes, meta).is_ok() {
+    return Ok(());
+  }
+
+  if live_count == 0 {
+    // Table has zero live entries: drop any retained speculative arena/meta
+    // capacity and retry once with exact minimum storage (`1` slot + `raw_len`).
+    *bytes = std::vec::Vec::new();
+    *meta = std::vec::Vec::new();
+    if try_once(bytes, meta).is_ok() {
+      return Ok(());
+    }
+    *bytes = std::vec::Vec::new();
+    *meta = std::vec::Vec::new();
+  }
+  Err(HpackError::TableCapacityExceeded)
 }
 
 #[derive(Debug)]
@@ -370,6 +435,103 @@ impl<'a> DynamicTable<'a> {
     Ok(())
   }
 
+  /// Simulates post-eviction arena and ring occupancy without mutating `self`.
+  fn simulate_insert(&self, raw_len: usize, target_size: usize) -> Result<InsertSim, HpackError> {
+    let mut sim_size = self.size;
+    let mut sim_count = self.count;
+    let mut sim_head = self.head;
+    let mut sim_read_pos = self.read_pos;
+    let mut sim_write_pos = self.write_pos;
+    let meta = self.slices().1;
+    let cap = meta.len();
+    while sim_size > target_size && sim_count > 0 {
+      let Some(&oldest) = meta.get(sim_head) else {
+        sim_count = 0;
+        sim_read_pos = 0;
+        sim_write_pos = 0;
+        break;
+      };
+      let old_raw = usize::try_from(oldest.name_len)
+        .unwrap_or(0)
+        .saturating_add(usize::try_from(oldest.value_len).unwrap_or(0));
+      sim_size = sim_size.saturating_sub(old_raw.saturating_add(ENTRY_OVERHEAD));
+      sim_count = sim_count.saturating_sub(1);
+      if sim_count == 0 {
+        sim_read_pos = 0;
+        sim_write_pos = 0;
+      } else {
+        let next_head = sim_head.saturating_add(1);
+        sim_head = if next_head >= cap { 0 } else { next_head };
+        if let Some(next_entry) = meta.get(sim_head) {
+          sim_read_pos = usize::try_from(next_entry.name_offset).unwrap_or(0);
+        } else {
+          sim_count = 0;
+          sim_read_pos = 0;
+          sim_write_pos = 0;
+          break;
+        }
+      }
+    }
+    let sim_live_len = sim_write_pos.saturating_sub(sim_read_pos);
+    let compacted_end = sim_live_len
+      .checked_add(raw_len)
+      .ok_or(HpackError::TableCapacityExceeded)?;
+    Ok(InsertSim {
+      sim_count,
+      sim_write_pos,
+      compacted_end,
+    })
+  }
+
+  /// Releases idle owned heap buffers when the table currently holds zero live
+  /// entries.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) fn release_if_empty(&mut self) {
+    if self.count == 0
+      && let TableStorage::Owned { bytes, meta } = &mut self.storage
+    {
+      *bytes = std::vec::Vec::new();
+      *meta = std::vec::Vec::new();
+    }
+  }
+
+  /// Secures the minimum heap storage needed to insert `(name, value)` without
+  /// evicting, mutating live entries, or performing speculative geometric
+  /// growth. Used by [`super::Encoder`] to coordinate output-buffer and table
+  /// minimums before attempting amortized output growth.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) fn reserve_min_for_insert(
+    &mut self,
+    name: &[u8],
+    value: &[u8],
+  ) -> Result<(), HpackError> {
+    let max_usize = usize::try_from(self.max_size).unwrap_or(usize::MAX);
+    let Some(raw_len) = name.len().checked_add(value.len()) else {
+      return Ok(());
+    };
+    let Some(entry_size) = raw_len.checked_add(ENTRY_OVERHEAD) else {
+      return Ok(());
+    };
+    if entry_size > max_usize {
+      return Ok(());
+    }
+    let _ = u32::try_from(name.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
+    let _ = u32::try_from(value.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
+    let target_size = max_usize.saturating_sub(entry_size);
+    let sim = self.simulate_insert(raw_len, target_size)?;
+    let live_count = self.count;
+    if let TableStorage::Owned { bytes, meta } = &mut self.storage {
+      let alloc_limit = usize::try_from(u32::MAX)
+        .unwrap_or(usize::MAX)
+        .min(usize::try_from(isize::MAX).unwrap_or(usize::MAX));
+      let arena_cap = max_usize.saturating_mul(2).min(alloc_limit);
+      reserve_owned_minimums(bytes, meta, live_count, sim, raw_len, arena_cap)?;
+    }
+    Ok(())
+  }
+
   /// Inserts `(name, value)` at the front of the dynamic table (HPACK index
   /// `62`), evicting oldest entries as required by RFC 7541 §4.4.
   ///
@@ -399,51 +561,14 @@ impl<'a> DynamicTable<'a> {
     // is exact and avoids `usize::MAX` saturation on 32-bit targets with
     // `max_size == u32::MAX`.
     let target_size = max_usize.saturating_sub(entry_size);
-
-    // Simulate post-eviction arena and ring occupancy before mutating `self`
-    // so any fallible heap reservation failure leaves live entries untouched.
-    let mut sim_size = self.size;
-    let mut sim_count = self.count;
-    let mut sim_head = self.head;
-    let mut sim_read_pos = self.read_pos;
-    let mut sim_write_pos = self.write_pos;
-    {
-      let meta = self.slices().1;
-      let cap = meta.len();
-      while sim_size > target_size && sim_count > 0 {
-        let Some(&oldest) = meta.get(sim_head) else {
-          sim_count = 0;
-          sim_read_pos = 0;
-          sim_write_pos = 0;
-          break;
-        };
-        let old_raw = usize::try_from(oldest.name_len)
-          .unwrap_or(0)
-          .saturating_add(usize::try_from(oldest.value_len).unwrap_or(0));
-        sim_size = sim_size.saturating_sub(old_raw.saturating_add(ENTRY_OVERHEAD));
-        sim_count = sim_count.saturating_sub(1);
-        if sim_count == 0 {
-          sim_read_pos = 0;
-          sim_write_pos = 0;
-        } else {
-          let next_head = sim_head.saturating_add(1);
-          sim_head = if next_head >= cap { 0 } else { next_head };
-          if let Some(next_entry) = meta.get(sim_head) {
-            sim_read_pos = usize::try_from(next_entry.name_offset).unwrap_or(0);
-          } else {
-            sim_count = 0;
-            sim_read_pos = 0;
-            sim_write_pos = 0;
-            break;
-          }
-        }
-      }
-    }
-
-    let sim_live_len = sim_write_pos.saturating_sub(sim_read_pos);
-    let compacted_end = sim_live_len
-      .checked_add(raw_len)
-      .ok_or(HpackError::TableCapacityExceeded)?;
+    let sim = self.simulate_insert(raw_len, target_size)?;
+    let InsertSim {
+      sim_count,
+      sim_write_pos,
+      compacted_end,
+    } = sim;
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    let live_count = self.count;
 
     #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
     let mut meta_target: Option<usize> = None;
@@ -473,39 +598,17 @@ impl<'a> DynamicTable<'a> {
           .unwrap_or(usize::MAX)
           .min(usize::try_from(isize::MAX).unwrap_or(usize::MAX));
         let arena_cap = max_usize.saturating_mul(2).min(alloc_limit);
-        let need_write_end = sim_write_pos.checked_add(raw_len);
-        let bytes_can_append_in_place = need_write_end.is_some_and(|end| end <= bytes.len());
-        let bytes_need_min_growth = !bytes_can_append_in_place && compacted_end > bytes.len();
-        if bytes_need_min_growth && compacted_end > arena_cap {
-          return Err(HpackError::TableCapacityExceeded);
-        }
 
-        // Phase 1: secure minimum required storage for both buffers before
-        // attempting optional geometric growth, so speculative arena growth can
-        // never starve required metadata slots (or vice versa).
-        let need_meta_growth = sim_count >= meta.len();
+        // Phase 1: secure minimum required storage for both buffers (reclaiming
+        // any retained idle capacity if `live_count == 0`) before attempting
+        // optional geometric growth.
+        reserve_owned_minimums(bytes, meta, live_count, sim, raw_len, arena_cap)?;
+
+        // Phase 2: both minimum requirements are now satisfied; recompute post-
+        // reclaim growth flags and optionally grow geometrically for amortized
+        // O(1) steady-state throughput, falling back to the secured minimums.
         let min_slots = sim_count.saturating_add(1);
-        if need_meta_growth && min_slots > meta.capacity() {
-          meta
-            .try_reserve_exact(min_slots.saturating_sub(meta.len()))
-            .map_err(|_| HpackError::TableCapacityExceeded)?;
-        }
-        if bytes_need_min_growth
-          && compacted_end > bytes.capacity()
-          && bytes
-            .try_reserve_exact(compacted_end.saturating_sub(bytes.len()))
-            .is_err()
-        {
-          if meta.is_empty() {
-            *meta = std::vec::Vec::new();
-          }
-          return Err(HpackError::TableCapacityExceeded);
-        }
-
-        // Phase 2: both minimum requirements are now satisfied; optionally grow
-        // geometrically for amortized O(1) steady-state throughput, falling
-        // back to the already-reserved minimum on allocator pressure.
-        if need_meta_growth {
+        if sim_count >= meta.len() {
           let max_slots = max_entries_for_size(max_usize);
           let geom_slots = meta
             .len()
@@ -525,7 +628,8 @@ impl<'a> DynamicTable<'a> {
           meta_target = Some(chosen);
         }
 
-        if bytes_can_append_in_place {
+        let need_write_end = sim_write_pos.checked_add(raw_len);
+        if need_write_end.is_some_and(|end| end <= bytes.len()) {
           ArenaPlan::Append
         } else if let Some(end) = need_write_end
           && end <= arena_cap

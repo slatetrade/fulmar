@@ -152,7 +152,20 @@ cfg_heap! {
           usize::MAX,
           start,
         )))?;
-      super::try_resize_amortized(out, end, 0)?;
+      // When this field inserts into the dynamic table and `out` needs to grow,
+      // secure minimum table storage BEFORE attempting amortized `out` growth
+      // so speculative output doubling cannot starve the same field's table
+      // insertion on constrained heaps (and release empty table reservations if
+      // `out` still cannot fit).
+      if did_insert && end > out.capacity() {
+        self.table.reserve_min_for_insert(name, value)?;
+        if let Err(err) = super::try_resize_amortized(out, end, 0) {
+          self.table.release_if_empty();
+          return Err(err);
+        }
+      } else {
+        super::try_resize_amortized(out, end, 0)?;
+      }
       let have = out.len();
       let Some(dst) = out.get_mut(start..end) else {
         out.truncate(start);
@@ -162,6 +175,36 @@ cfg_heap! {
         Ok(written) => {
           out.truncate(start.saturating_add(written));
           Ok((written, did_insert || had_pending))
+        }
+        Err(HpackError::TableCapacityExceeded)
+          if did_insert && start == 0 && out.capacity() > end && !self.invalidated =>
+        {
+          // Caller supplied an empty `out` with dispensable excess capacity
+          // that starved this field's table insertion: reclaim excess capacity
+          // and retry once with coordinated minimums.
+          *out = std::vec::Vec::new();
+          self.table.reserve_min_for_insert(name, value)?;
+          if let Err(err) = super::try_resize_exact(out, end, 0) {
+            self.table.release_if_empty();
+            return Err(err);
+          }
+          let retry_have = out.len();
+          let Some(retry_dst) = out.get_mut(0..end) else {
+            out.clear();
+            return Err(HpackError::Buffer(BufferTooSmallDetail::new(
+              end, retry_have,
+            )));
+          };
+          match self.write_planned(name, value, plan, needed, retry_dst) {
+            Ok(written) => {
+              out.truncate(written);
+              Ok((written, true))
+            }
+            Err(err) => {
+              out.clear();
+              Err(err)
+            }
+          }
         }
         Err(err) => {
           out.truncate(start);

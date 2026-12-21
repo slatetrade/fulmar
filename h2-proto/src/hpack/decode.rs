@@ -33,6 +33,22 @@ enum ValSrc<'b> {
   Scratch(usize, usize),
 }
 
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[derive(Debug, Copy, Clone)]
+enum NameReplay<'b> {
+  Static(&'static [u8]),
+  Raw(&'b [u8]),
+  Huffman(&'b [u8], usize),
+  Dynamic(usize, usize),
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[derive(Debug, Copy, Clone)]
+enum ValReplay<'b> {
+  Raw(&'b [u8]),
+  Huffman(&'b [u8], usize),
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HuffOutcome {
   Fit(usize),
@@ -84,7 +100,14 @@ impl Scratch<'_> {
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       Self::Growable(vec) => {
-        super::try_resize_amortized(vec, needed, 0)?;
+        if let Err(err) = super::try_resize_amortized(vec, needed, 0) {
+          if offset == 0 && vec.capacity() > 0 {
+            *vec = std::vec::Vec::new();
+            super::try_resize_exact(vec, needed, 0)?;
+          } else {
+            return Err(err);
+          }
+        }
         let have = vec.len();
         let Some(rest) = vec.get_mut(offset..) else {
           return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
@@ -210,12 +233,19 @@ impl Scratch<'_> {
           )?;
           if let HuffOutcome::ScratchTooSmall { decoded_len, .. } = outcome
             && let Some(exact_end) = offset.checked_add(decoded_len)
-            && maybe_target.is_none_or(|t| exact_end < t)
-            && super::try_resize_exact(vec, exact_end, 0).is_ok()
-            && let Some(slice) = vec.get_mut(offset..exact_end)
           {
-            let n = huffman::decode(raw, slice)?;
-            return Ok(HuffOutcome::Fit(n));
+            let drop_stale = offset == 0 && vec.capacity() > 0;
+            if drop_stale || maybe_target.is_none_or(|t| exact_end < t) {
+              if drop_stale {
+                *vec = std::vec::Vec::new();
+              }
+              if super::try_resize_exact(vec, exact_end, 0).is_ok()
+                && let Some(slice) = vec.get_mut(offset..exact_end)
+              {
+                let n = huffman::decode(raw, slice)?;
+                return Ok(HuffOutcome::Fit(n));
+              }
+            }
           }
           return Ok(outcome);
         };
@@ -725,6 +755,8 @@ impl DecoderCore<'_> {
           .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
 
         let mut scratch_used: usize = 0;
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        let name_replay;
         let (name_src, name_len) = if name_idx_u64 == 0 {
           let (is_huff, raw_name, str_consumed) = split_wire_string(rest)?;
           rest = rest
@@ -740,6 +772,10 @@ impl DecoderCore<'_> {
             )? {
               HuffOutcome::Fit(n) => {
                 scratch_used = n;
+                #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+                {
+                  name_replay = NameReplay::Huffman(raw_name, n);
+                }
                 (NameSrc::Scratch(n), n)
               }
               HuffOutcome::OverBudget(n) => {
@@ -766,12 +802,20 @@ impl DecoderCore<'_> {
               }
             }
           } else {
+            #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+            {
+              name_replay = NameReplay::Raw(raw_name);
+            }
             (NameSrc::Block(raw_name), raw_name.len())
           }
         } else {
           let idx = usize::try_from(name_idx_u64).map_err(|_| HpackError::InvalidIndex)?;
           if idx <= STATIC_TABLE_LEN {
             let (s_name, _) = static_table::entry(idx).ok_or(HpackError::InvalidIndex)?;
+            #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+            {
+              name_replay = NameReplay::Static(s_name);
+            }
             (NameSrc::Static(s_name), s_name.len())
           } else {
             let (d_name, _) = self.table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
@@ -791,6 +835,10 @@ impl DecoderCore<'_> {
               match scratch.copy_at(0, d_name) {
                 Ok(copied) => {
                   scratch_used = copied;
+                  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+                  {
+                    name_replay = NameReplay::Dynamic(idx, copied);
+                  }
                   (NameSrc::Scratch(copied), copied)
                 }
                 Err(HpackError::Buffer(detail)) => {
@@ -805,6 +853,10 @@ impl DecoderCore<'_> {
                 Err(err) => return Err(err),
               }
             } else {
+              #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+              {
+                name_replay = NameReplay::Dynamic(idx, len);
+              }
               (NameSrc::DynamicIndex(idx), len)
             }
           }
@@ -814,6 +866,8 @@ impl DecoderCore<'_> {
         rest = rest
           .get(val_consumed..)
           .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        let val_replay;
         let (val_src, val_len) = if val_huff {
           match scratch.decode_huffman_at(
             scratch_used,
@@ -822,7 +876,13 @@ impl DecoderCore<'_> {
             name_len,
             self.max_header_list_size,
           )? {
-            HuffOutcome::Fit(n) => (ValSrc::Scratch(scratch_used, n), n),
+            HuffOutcome::Fit(n) => {
+              #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+              {
+                val_replay = ValReplay::Huffman(raw_val, n);
+              }
+              (ValSrc::Scratch(scratch_used, n), n)
+            }
             HuffOutcome::OverBudget(n) => {
               let total = decoded_list_size
                 .saturating_add(ENTRY_OVERHEAD)
@@ -842,6 +902,10 @@ impl DecoderCore<'_> {
             }
           }
         } else {
+          #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+          {
+            val_replay = ValReplay::Raw(raw_val);
+          }
           (ValSrc::Block(raw_val), raw_val.len())
         };
 
@@ -852,38 +916,57 @@ impl DecoderCore<'_> {
           self.max_header_list_size,
         )?;
 
-        let scratch_slice = scratch.as_slice();
-        let val_slice = match val_src {
-          ValSrc::Block(b) => b,
-          ValSrc::Scratch(off, len) => {
-            scratch_slice
-              .get(off..off.saturating_add(len))
-              .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-                off.saturating_add(len),
-                scratch_slice.len(),
-              )))?
-          }
-        };
-
         match mode {
           LiteralMode::Index => {
-            let name_slice = match name_src {
-              NameSrc::Static(s) => s,
-              NameSrc::Block(b) => b,
-              NameSrc::Scratch(len) => {
-                scratch_slice
-                  .get(..len)
+            let insert_res = {
+              let scratch_slice = scratch.as_slice();
+              let val_slice = match val_src {
+                ValSrc::Block(b) => b,
+                ValSrc::Scratch(off, len) => scratch_slice
+                  .get(off..off.saturating_add(len))
                   .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-                    len,
+                    off.saturating_add(len),
                     scratch_slice.len(),
-                  )))?
+                  )))?,
+              };
+              let name_slice =
+                match name_src {
+                  NameSrc::Static(s) => s,
+                  NameSrc::Block(b) => b,
+                  NameSrc::Scratch(len) => scratch_slice.get(..len).ok_or(HpackError::Buffer(
+                    BufferTooSmallDetail::new(len, scratch_slice.len()),
+                  ))?,
+                  NameSrc::DynamicIndex(_) => return Err(HpackError::InvalidIndex),
+                };
+              match self.table.insert(name_slice, val_slice) {
+                Ok(()) => {
+                  on_field(HeaderField::new(name_slice, val_slice));
+                  Ok(())
+                }
+                Err(err) => Err(err),
               }
-              NameSrc::DynamicIndex(_) => return Err(HpackError::InvalidIndex),
             };
-            self.table.insert(name_slice, val_slice)?;
-            on_field(HeaderField::new(name_slice, val_slice));
+            #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+            if let Err(HpackError::TableCapacityExceeded) = insert_res
+              && let Scratch::Growable(vec) = scratch
+              && self.retry_index_with_exact_scratch(vec, name_replay, val_replay, &mut on_field)?
+            {
+              continue;
+            }
+            insert_res?;
           }
           LiteralMode::WithoutIndex | LiteralMode::NeverIndex => {
+            let scratch_slice = scratch.as_slice();
+            let val_slice =
+              match val_src {
+                ValSrc::Block(b) => b,
+                ValSrc::Scratch(off, len) => scratch_slice
+                  .get(off..off.saturating_add(len))
+                  .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+                    off.saturating_add(len),
+                    scratch_slice.len(),
+                  )))?,
+              };
             let name_slice = match name_src {
               NameSrc::Static(s) => s,
               NameSrc::Block(b) => b,
@@ -917,6 +1000,99 @@ impl DecoderCore<'_> {
     }
 
     Ok(())
+  }
+
+  /// Releases dispensable scratch capacity (from conservative 2x Huffman
+  /// estimation or an earlier larger field) and retries an incremental-indexing
+  /// insertion with exact scratch sizing. Returns `Ok(true)` if the retry
+  /// succeeded and invoked `on_field`, `Ok(false)` if `vec` had no excess
+  /// capacity to reclaim, or `Err(err)` if exact retry still failed.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[cold]
+  #[inline(never)]
+  fn retry_index_with_exact_scratch<F>(
+    &mut self,
+    vec: &mut std::vec::Vec<u8>,
+    name_replay: NameReplay<'_>,
+    val_replay: ValReplay<'_>,
+    on_field: &mut F,
+  ) -> Result<bool, HpackError>
+  where
+    F: FnMut(HeaderField<'_>),
+  {
+    let name_scratch = match name_replay {
+      NameReplay::Huffman(_, n) | NameReplay::Dynamic(_, n) => n,
+      NameReplay::Static(_) | NameReplay::Raw(_) => 0,
+    };
+    let val_scratch = match val_replay {
+      ValReplay::Huffman(_, n) => n,
+      ValReplay::Raw(_) => 0,
+    };
+    let exact_scratch = name_scratch.saturating_add(val_scratch);
+    if vec.capacity() <= exact_scratch {
+      return Ok(false);
+    }
+    *vec = std::vec::Vec::new();
+    if exact_scratch > 0 {
+      super::try_resize_exact(vec, exact_scratch, 0)?;
+      match name_replay {
+        NameReplay::Huffman(raw_n, n) => {
+          let have = vec.len();
+          let dst = vec
+            .get_mut(..n)
+            .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(n, have)))?;
+          let decoded_n = huffman::decode(raw_n, dst)?;
+          if decoded_n != n {
+            return Err(HpackError::HuffmanPadding);
+          }
+        }
+        NameReplay::Dynamic(idx, n) => {
+          let (d_name, _) = self.table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
+          let have = vec.len();
+          let dst = vec
+            .get_mut(..n)
+            .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(n, have)))?;
+          if d_name.len() != dst.len() {
+            return Err(HpackError::InvalidIndex);
+          }
+          dst.copy_from_slice(d_name);
+        }
+        NameReplay::Static(_) | NameReplay::Raw(_) => {}
+      }
+      if let ValReplay::Huffman(raw_v, vlen) = val_replay {
+        let have = vec.len();
+        let dst = vec
+          .get_mut(name_scratch..exact_scratch)
+          .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+            exact_scratch,
+            have,
+          )))?;
+        let decoded_v = huffman::decode(raw_v, dst)?;
+        if decoded_v != vlen {
+          return Err(HpackError::HuffmanPadding);
+        }
+      }
+    }
+    let s = vec.as_slice();
+    let name_slice = match name_replay {
+      NameReplay::Static(st) => st,
+      NameReplay::Raw(b) => b,
+      NameReplay::Huffman(_, n) | NameReplay::Dynamic(_, n) => s
+        .get(..n)
+        .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(n, s.len())))?,
+    };
+    let val_slice = match val_replay {
+      ValReplay::Raw(b) => b,
+      ValReplay::Huffman(_, _) => s
+        .get(name_scratch..exact_scratch)
+        .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+          exact_scratch,
+          s.len(),
+        )))?,
+    };
+    self.table.insert(name_slice, val_slice)?;
+    on_field(HeaderField::new(name_slice, val_slice));
+    Ok(true)
   }
 }
 
