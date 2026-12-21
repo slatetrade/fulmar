@@ -80,11 +80,13 @@ pub(crate) fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> 
 /// CRLF).
 #[inline]
 pub(crate) fn parse_status_line_body(body: &[u8]) -> Result<StatusLine<'_>, H1Error> {
-  if body == b"HTTP/1.1 200 OK" {
+  if body == b"HTTP/1.1 200 OK"
+    && let Some(reason) = body.get(13..15)
+  {
     return Ok(StatusLine {
       version: Version::Http11,
       code: 200,
-      reason: b"OK",
+      reason,
     });
   }
 

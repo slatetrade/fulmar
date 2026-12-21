@@ -230,27 +230,42 @@ pub(crate) fn parse_request_line(line: &[u8]) -> Result<RequestLine<'_>, H1Error
   parse_request_line_body(body)
 }
 
+/// Splits an exact ASCII method literal plus trailing SP off `body`, returning
+/// an input-backed method slice (preserving pointer provenance within `body`
+/// for callers such as `Bytes::slice_ref`) and the remaining tail.
+#[inline(always)]
+fn split_ascii_method<'a, const N: usize>(
+  body: &'a [u8],
+  prefix: &[u8; N],
+) -> Option<(&'a str, &'a [u8])> {
+  let rest = body.strip_prefix(prefix)?;
+  let method_bytes = body.get(..N.wrapping_sub(1))?;
+  let method = core::str::from_utf8(method_bytes).ok()?;
+  Some((method, rest))
+}
+
 /// Fast literal split for the five most common HTTP request methods followed
 /// by a single SP (`GET `, `POST `, `HEAD `, `PUT `, `DELETE `).
 ///
 /// Every matched prefix is a validated ASCII `token` containing no SP, so its
-/// trailing SP is guaranteed to be the first SP in `body`.
+/// trailing SP is guaranteed to be the first SP in `body`, and the returned
+/// method slice borrows directly from `body`.
 #[inline(always)]
-pub(super) fn split_common_method(body: &[u8]) -> Option<(&'static str, &[u8])> {
-  if let Some(rest) = body.strip_prefix(b"GET ") {
-    return Some(("GET", rest));
+pub(super) fn split_common_method(body: &[u8]) -> Option<(&str, &[u8])> {
+  if let Some(pair) = split_ascii_method(body, b"GET ") {
+    return Some(pair);
   }
-  if let Some(rest) = body.strip_prefix(b"POST ") {
-    return Some(("POST", rest));
+  if let Some(pair) = split_ascii_method(body, b"POST ") {
+    return Some(pair);
   }
-  if let Some(rest) = body.strip_prefix(b"HEAD ") {
-    return Some(("HEAD", rest));
+  if let Some(pair) = split_ascii_method(body, b"HEAD ") {
+    return Some(pair);
   }
-  if let Some(rest) = body.strip_prefix(b"PUT ") {
-    return Some(("PUT", rest));
+  if let Some(pair) = split_ascii_method(body, b"PUT ") {
+    return Some(pair);
   }
-  if let Some(rest) = body.strip_prefix(b"DELETE ") {
-    return Some(("DELETE", rest));
+  if let Some(pair) = split_ascii_method(body, b"DELETE ") {
+    return Some(pair);
   }
   None
 }
@@ -271,12 +286,13 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
     (parse_method(method_bytes)?, after_method)
   };
 
-  if after_method == b"/ HTTP/1.1" {
+  if after_method == b"/ HTTP/1.1"
+    && let Some(slash) = after_method.get(..1)
+    && let Ok(path_and_query) = core::str::from_utf8(slash)
+  {
     return Ok(RequestLine {
       method,
-      target: Target::Origin {
-        path_and_query: "/",
-      },
+      target: Target::Origin { path_and_query },
       version: Version::Http11,
     });
   }
@@ -290,12 +306,13 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
       version: Version::Http11,
     });
   }
-  if after_method == b"/ HTTP/1.0" {
+  if after_method == b"/ HTTP/1.0"
+    && let Some(slash) = after_method.get(..1)
+    && let Ok(path_and_query) = core::str::from_utf8(slash)
+  {
     return Ok(RequestLine {
       method,
-      target: Target::Origin {
-        path_and_query: "/",
-      },
+      target: Target::Origin { path_and_query },
       version: Version::Http10,
     });
   }
@@ -328,16 +345,12 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
 /// vocabulary per element, in both directions.
 #[inline]
 pub(super) fn parse_method(bytes: &[u8]) -> Result<&str, H1Error> {
-  match bytes {
-    b"GET" => return Ok("GET"),
-    b"POST" => return Ok("POST"),
-    b"HEAD" => return Ok("HEAD"),
-    b"PUT" => return Ok("PUT"),
-    b"DELETE" => return Ok("DELETE"),
-    b"OPTIONS" => return Ok("OPTIONS"),
-    b"PATCH" => return Ok("PATCH"),
-    b"CONNECT" => return Ok("CONNECT"),
-    _ => {}
+  if matches!(
+    bytes,
+    b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" | b"CONNECT"
+  ) && let Ok(method) = core::str::from_utf8(bytes)
+  {
+    return Ok(method);
   }
   if bytes.is_empty() {
     return Err(malformed(0, "empty method"));

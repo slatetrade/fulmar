@@ -545,26 +545,97 @@ pub(crate) const fn field_line_wire_len(name_len: usize, value_len: usize) -> us
     .saturating_add(CRLF.len())
 }
 
+/// Pure-safe inline byte copy optimized for short HTTP header names, values,
+/// and start-line elements (`0..=64` bytes), using overlapping fixed-width
+/// chunk transfers to avoid per-element `memcpy` PLT calls while staying
+/// link-provably panic-free.
+#[inline(always)]
+fn copy_bytes_fast(dst: &mut [u8], src: &[u8]) -> bool {
+  let len = src.len();
+  if dst.len() != len {
+    return false;
+  }
+  if len <= 32 {
+    if len >= 16 {
+      if let (Some(&a), Some(&b)) = (src.first_chunk::<16>(), src.last_chunk::<16>()) {
+        if let Some(d0) = dst.first_chunk_mut::<16>() {
+          *d0 = a;
+        }
+        if let Some(d1) = dst.last_chunk_mut::<16>() {
+          *d1 = b;
+        }
+        return true;
+      }
+    } else if len >= 8 {
+      if let (Some(&a), Some(&b)) = (src.first_chunk::<8>(), src.last_chunk::<8>()) {
+        if let Some(d0) = dst.first_chunk_mut::<8>() {
+          *d0 = a;
+        }
+        if let Some(d1) = dst.last_chunk_mut::<8>() {
+          *d1 = b;
+        }
+        return true;
+      }
+    } else if len >= 4 {
+      if let (Some(&a), Some(&b)) = (src.first_chunk::<4>(), src.last_chunk::<4>()) {
+        if let Some(d0) = dst.first_chunk_mut::<4>() {
+          *d0 = a;
+        }
+        if let Some(d1) = dst.last_chunk_mut::<4>() {
+          *d1 = b;
+        }
+        return true;
+      }
+    } else if len >= 2 {
+      if let (Some(&a), Some(&b)) = (src.first_chunk::<2>(), src.last_chunk::<2>()) {
+        if let Some(d0) = dst.first_chunk_mut::<2>() {
+          *d0 = a;
+        }
+        if let Some(d1) = dst.last_chunk_mut::<2>() {
+          *d1 = b;
+        }
+        return true;
+      }
+    } else if len == 1 {
+      if let (Some(&b), Some(d)) = (src.first(), dst.first_mut()) {
+        *d = b;
+      }
+      return true;
+    } else {
+      return true;
+    }
+  } else if len <= 64
+    && let (Some(&a), Some(&b)) = (src.first_chunk::<32>(), src.last_chunk::<32>())
+  {
+    if let Some(d0) = dst.first_chunk_mut::<32>() {
+      *d0 = a;
+    }
+    if let Some(d1) = dst.last_chunk_mut::<32>() {
+      *d1 = b;
+    }
+    return true;
+  }
+  dst.copy_from_slice(src);
+  true
+}
+
 /// Writes one pre-validated outbound field line (`name: value\r\n`) into `rest`
-/// using a single outer line split so inner slice checks fold away cleanly.
+/// using register-resident splits and inline small-slice copies.
 #[inline(always)]
 fn write_field_line<'a>(rest: &'a mut [u8], name: &[u8], value: &[u8]) -> Option<&'a mut [u8]> {
-  let nlen = name.len();
-  let vlen = value.len();
-  let line_len = nlen.checked_add(vlen)?.checked_add(4)?;
-  let (line, tail) = rest.split_at_mut_checked(line_len)?;
-  let (n_dst, after_name) = line.split_at_mut_checked(nlen)?;
-  let (sep, after_sep) = after_name.split_first_chunk_mut::<2>()?;
-  let (v_dst, crlf) = after_sep.split_at_mut_checked(vlen)?;
-  let (end, _) = crlf.split_first_chunk_mut::<2>()?;
-  if n_dst.len() != nlen || v_dst.len() != vlen {
+  let (n_dst, rest) = rest.split_at_mut_checked(name.len())?;
+  let (sep, rest) = rest.split_first_chunk_mut::<2>()?;
+  let (v_dst, rest) = rest.split_at_mut_checked(value.len())?;
+  let (end, rest) = rest.split_first_chunk_mut::<2>()?;
+  if !copy_bytes_fast(n_dst, name) {
     return None;
   }
-  n_dst.copy_from_slice(name);
   *sep = *COLON_SP_ARRAY;
-  v_dst.copy_from_slice(value);
+  if !copy_bytes_fast(v_dst, value) {
+    return None;
+  }
   *end = *CRLF_ARRAY;
-  Some(tail)
+  Some(rest)
 }
 
 /// Writes all pre-validated field lines in `slice` into `rest`, returning the
@@ -772,12 +843,13 @@ pub(crate) fn encode_request_head_slice(
   let Some((ver_dst, _)) = after_t.split_first_chunk_mut::<11>() else {
     return Err(Error::InvalidState(DRIFTED));
   };
-  if m_dst.len() != method_bytes.len() || t_dst.len() != target_bytes.len() {
+  if !copy_bytes_fast(m_dst, method_bytes) {
     return Err(Error::InvalidState(DRIFTED));
   }
-  m_dst.copy_from_slice(method_bytes);
   *sp_dst = *b" ";
-  t_dst.copy_from_slice(target_bytes);
+  if !copy_bytes_fast(t_dst, target_bytes) {
+    return Err(Error::InvalidState(DRIFTED));
+  }
   *ver_dst = *SP_VERSION_CRLF;
 
   let Some(tail) = write_header_slice(prepared.slice, rest) else {
@@ -934,11 +1006,10 @@ pub(crate) fn encode_status_head_slice(
   let Some((line_crlf, rest)) = after_reason.split_first_chunk_mut::<2>() else {
     return Err(Error::InvalidState(DRIFTED));
   };
-  if reason_dst.len() != reason.len() {
+  *prefix_dst = status_prefix;
+  if !copy_bytes_fast(reason_dst, reason) {
     return Err(Error::InvalidState(DRIFTED));
   }
-  *prefix_dst = status_prefix;
-  reason_dst.copy_from_slice(reason);
   *line_crlf = *CRLF_ARRAY;
 
   let Some(tail) = write_header_slice(prepared.slice, rest) else {
@@ -979,10 +1050,9 @@ pub(crate) fn encode_prefixed_section_slice(
   let Some((prefix_dst, rest)) = dst.split_at_mut_checked(prefix.len()) else {
     return Err(Error::InvalidState(DRIFTED));
   };
-  if prefix_dst.len() != prefix.len() {
+  if !copy_bytes_fast(prefix_dst, prefix) {
     return Err(Error::InvalidState(DRIFTED));
   }
-  prefix_dst.copy_from_slice(prefix);
 
   let Some(tail) = write_header_slice(prepared.slice, rest) else {
     return Err(Error::InvalidState(DRIFTED));
@@ -1876,6 +1946,23 @@ mod tests {
       let slow_res = slow_conn.finish_body(Some(&DynamicHeaders(trailers)), &mut slow_out[..cap]);
       assert_eq!(fast_res, slow_res, "trailers {trailers:?}");
       assert_eq!(fast_out, slow_out, "trailers {trailers:?}");
+    }
+  }
+
+  #[test]
+  fn copy_bytes_fast_matches_copy_from_slice_across_all_lengths() {
+    let mut src = [0u8; 130];
+    for (i, b) in src.iter_mut().enumerate() {
+      *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    for len in 0..=129 {
+      let mut dst = [0xAAu8; 130];
+      assert!(copy_bytes_fast(&mut dst[..len], &src[..len]), "len={len}");
+      assert_eq!(&dst[..len], &src[..len], "payload len={len}");
+      assert!(dst[len..].iter().all(|&b| b == 0xAA), "sentinel len={len}");
+      if len > 0 {
+        assert!(!copy_bytes_fast(&mut dst[..len - 1], &src[..len]));
+      }
     }
   }
 }

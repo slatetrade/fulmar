@@ -334,7 +334,6 @@ h1_proto::connection::outbound::CLOSE_DELIMITED_IS_UNFRAMED
 h1_proto::connection::outbound::CLOSE_OPTION
 h1_proto::connection::outbound::CONNECTION
 h1_proto::connection::outbound::CONNECT_NEEDS_TUNNEL
-h1_proto::connection::outbound::CONTENT_LENGTH
 h1_proto::connection::outbound::CONTINUE_NEEDS_CONTENT
 h1_proto::connection::outbound::Declared
 h1_proto::connection::outbound::Declared.close
@@ -356,10 +355,8 @@ h1_proto::connection::outbound::Declared::indicates_a_protocol
 h1_proto::connection::outbound::Declared::note_shape
 h1_proto::connection::outbound::Declared::offers_a_protocol
 h1_proto::connection::outbound::EXCHANGE_ENDED_BY_PEER
-h1_proto::connection::outbound::EXPECT
 h1_proto::connection::outbound::FIELD_STATES_ITS_GRAMMAR
 h1_proto::connection::outbound::HEAD
-h1_proto::connection::outbound::HOST
 h1_proto::connection::outbound::HOST_NOT_AUTHORITY
 h1_proto::connection::outbound::INTERIM_NEEDS_HTTP_11
 h1_proto::connection::outbound::INTERIM_NOT_FINAL
@@ -390,13 +387,11 @@ h1_proto::connection::outbound::SENDER_LIST_EMPTY_ELEMENT
 h1_proto::connection::outbound::SWITCHING_NEEDS_TUNNEL
 h1_proto::connection::outbound::TE_NEEDS_HTTP_11
 h1_proto::connection::outbound::TE_WITHOUT_CHUNKED
-h1_proto::connection::outbound::TRANSFER_ENCODING
 h1_proto::connection::outbound::UNCHUNKED_HAS_NO_TRAILERS
 h1_proto::connection::outbound::UNDECIDED_CR
 h1_proto::connection::outbound::UNFRAMED
 h1_proto::connection::outbound::UNFRAMED_RESPONSE
 h1_proto::connection::outbound::UNREAD_TAIL
-h1_proto::connection::outbound::UPGRADE
 h1_proto::connection::outbound::UPGRADE_NEEDS_TUNNEL
 h1_proto::connection::outbound::UPGRADE_OPTION
 h1_proto::connection::outbound::WithClose
@@ -675,7 +670,6 @@ h1_proto::head::scan::BARE_CR_OR_LF
 h1_proto::head::scan::FieldSpan
 h1_proto::head::scan::FieldSpan.len
 h1_proto::head::scan::FieldSpan.start
-h1_proto::head::scan::FieldSpan::new
 h1_proto::head::scan::FieldSpan::value_at
 h1_proto::head::scan::FieldSpan::value_in
 h1_proto::head::scan::KeyFields
@@ -701,7 +695,6 @@ h1_proto::head::scan::find_head_end
 h1_proto::head::scan::fold_connection_options
 h1_proto::head::scan::record_key_field
 h1_proto::head::scan::resume_point
-h1_proto::head::scan::scan_field
 h1_proto::head::scan::scan_head
 h1_proto::head::scan::skip_leading_empty_lines
 h1_proto::head::split_before_sp

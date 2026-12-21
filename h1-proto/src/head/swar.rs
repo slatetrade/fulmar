@@ -437,9 +437,6 @@ pub(crate) trait Scan: Copy {
   /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`.
   fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize>;
 
-  /// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes`.
-  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize>;
-
   /// Returns the leading run length of RFC 9110 §5.6.2 `tchar` bytes in
   /// `bytes`.
   fn skip_tchar(self, bytes: &[u8]) -> usize;
@@ -486,11 +483,6 @@ impl Scan for SwarScan {
   #[inline(always)]
   fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize> {
     find_cr_or_lf_swar(bytes)
-  }
-
-  #[inline(always)]
-  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
-    find_colon_or_eol_swar(bytes)
   }
 
   #[inline(always)]
@@ -558,14 +550,6 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       return find_cr_or_lf_swar(bytes);
     }
     self.0.skip_until(bytes, *b"\r\n")
-  }
-
-  #[inline(always)]
-  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < MEMSPAN_SCAN_MIN {
-      return find_colon_or_eol_swar(bytes);
-    }
-    self.0.skip_until(bytes, *b":\r\n")
   }
 
   #[inline(always)]
@@ -816,7 +800,7 @@ fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
 
 /// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes` using 64-bit SWAR.
 #[inline]
-fn find_colon_or_eol_swar(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn find_colon_or_eol_swar(bytes: &[u8]) -> Option<usize> {
   let (chunks, tail) = bytes.as_chunks::<8>();
   let mut base = 0usize;
   for chunk in chunks {
@@ -1590,7 +1574,7 @@ mod tests {
       #[inline(always)]
       fn call<S: Scan>(self, scan: S) -> Self::Output {
         (
-          scan.find_colon_or_eol(self.0),
+          find_colon_or_eol_swar(self.0),
           scan.skip_tchar(self.0),
           scan.skip_field_content(self.0),
         )
@@ -1602,7 +1586,7 @@ mod tests {
       let slice = &buf[..len];
       assert_eq!(dispatch(Probe(slice)), (None, len, len));
       for pos in 0..len {
-        for &stop in &[b':', b'\r', b'\n', b'\x00', b'\x7F'] {
+        for &stop in b":\r\n\x00\x7F" {
           buf[..len].fill(b'a');
           buf[pos] = stop;
           let (colon_or_eol, tchar_run, fc_run) = dispatch(Probe(&buf[..len]));

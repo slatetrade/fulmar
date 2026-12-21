@@ -1288,10 +1288,12 @@ fn finish_invalid_relaxed_line<T>(
 }
 
 /// Single-pass relaxed head scan: advances one cursor across the remaining head
-/// buffer inside one entered SIMD region, scanning field names directly to `:`
-/// (`find_colon_or_eol`) and field values directly to `\r\n` (`find_cr_or_lf`)
-/// so every byte is read at most once, and writes compact spans directly into
-/// `slots.spans` without `KeyFields` folding or per-byte token/value checks.
+/// buffer inside one entered SIMD region, scanning short field names directly
+/// to `:` with register-light 64-bit SWAR (`find_colon_or_eol_swar`) and field
+/// values directly to `\r\n` with entered SIMD (`find_cr_or_lf`) so every byte
+/// is read at most once without vector register spills, and writes compact
+/// spans directly into `slots.spans` without `KeyFields` folding or per-byte
+/// token/value checks.
 fn scan_head_relaxed<'a, const N: usize>(
   region: &'a [u8],
   slots: &mut HeaderSlots<N>,
@@ -1373,7 +1375,7 @@ fn scan_head_relaxed<'a, const N: usize>(
           );
         }
 
-        let Some(colon) = scan.find_colon_or_eol(rest) else {
+        let Some(colon) = swar::find_colon_or_eol_swar(rest) else {
           break;
         };
         let stop = rest.get(colon).copied().unwrap_or(0);
@@ -1500,21 +1502,23 @@ fn parse_request_line_relaxed(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
     )
   };
 
-  if after_method == b"/ HTTP/1.1" {
+  if after_method == b"/ HTTP/1.1"
+    && let Some(slash) = after_method.get(..1)
+    && let Ok(path_and_query) = core::str::from_utf8(slash)
+  {
     return Ok(RequestLine {
       method,
-      target: Target::Origin {
-        path_and_query: "/",
-      },
+      target: Target::Origin { path_and_query },
       version: Version::Http11,
     });
   }
-  if after_method == b"/ HTTP/1.0" {
+  if after_method == b"/ HTTP/1.0"
+    && let Some(slash) = after_method.get(..1)
+    && let Ok(path_and_query) = core::str::from_utf8(slash)
+  {
     return Ok(RequestLine {
       method,
-      target: Target::Origin {
-        path_and_query: "/",
-      },
+      target: Target::Origin { path_and_query },
       version: Version::Http10,
     });
   }
@@ -1544,11 +1548,13 @@ fn parse_request_line_relaxed(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
 /// [`HeadValidation::Relaxed`], skipping per-byte reason-phrase CTL checks.
 #[inline]
 fn parse_status_line_relaxed(body: &[u8]) -> Result<StatusLine<'_>, H1Error> {
-  if body == b"HTTP/1.1 200 OK" {
+  if body == b"HTTP/1.1 200 OK"
+    && let Some(reason) = body.get(13..15)
+  {
     return Ok(StatusLine {
       version: Version::Http11,
       code: 200,
-      reason: b"OK",
+      reason,
     });
   }
 
@@ -2039,6 +2045,64 @@ mod tests {
       Rendered::debug(&resp_slots).as_str(),
       "HeaderSlots { len: 1, capacity: 8, .. }"
     );
+  }
+
+  #[test]
+  fn start_line_fast_paths_borrow_from_input_buffer() {
+    fn assert_subslice(outer: &[u8], inner: &[u8]) {
+      let outer_range = outer.as_ptr_range();
+      let inner_range = inner.as_ptr_range();
+      assert!(
+        inner_range.start.addr() >= outer_range.start.addr()
+          && inner_range.end.addr() <= outer_range.end.addr(),
+        "subslice [{:#x}..{:#x}] outside input [{:#x}..{:#x}]",
+        inner_range.start.addr(),
+        inner_range.end.addr(),
+        outer_range.start.addr(),
+        outer_range.end.addr(),
+      );
+    }
+
+    let mut slots = HeaderSlots::<8>::new();
+    for mode in [ParseOptions::strict(), ParseOptions::relaxed()] {
+      for req in [
+        b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(),
+        b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n",
+        b"POST /api/v1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+        b"HEAD / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"PUT /item HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+        b"DELETE /item HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"OPTIONS / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"PATCH /item HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+      ] {
+        // Copy onto the stack in a fresh array so the buffer cannot alias
+        // static string literals.
+        let mut owned = [0u8; 96];
+        owned[..req.len()].copy_from_slice(req);
+        let input = &owned[..req.len()];
+        let head = parse_request_head_into(input, &mut slots, mode)
+          .unwrap()
+          .unwrap();
+        let line = head.request_line();
+        assert_subslice(input, line.method.as_bytes());
+        match line.target {
+          Target::Origin { path_and_query } => assert_subslice(input, path_and_query.as_bytes()),
+          Target::Authority { host_port } => assert_subslice(input, host_port.as_bytes()),
+          Target::Absolute { uri } => assert_subslice(input, uri.as_bytes()),
+          Target::Asterisk => {}
+        }
+      }
+
+      let raw_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+      let mut owned_resp = [0u8; 64];
+      owned_resp[..raw_resp.len()].copy_from_slice(raw_resp);
+      let resp_input = &owned_resp[..raw_resp.len()];
+      let resp = parse_response_head_into(resp_input, &mut slots, mode)
+        .unwrap()
+        .unwrap();
+      assert_subslice(resp_input, resp.status_line().reason);
+    }
   }
 }
 
