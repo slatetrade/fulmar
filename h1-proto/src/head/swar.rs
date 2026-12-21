@@ -380,6 +380,9 @@ pub(crate) trait Scan: Copy {
   /// Finds the first occurrence of `needle` in `bytes`.
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize>;
 
+  /// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes`.
+  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize>;
+
   /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`.
   fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize>;
 
@@ -424,6 +427,11 @@ impl Scan for SwarScan {
   #[inline(always)]
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
     find_byte_swar(bytes, needle)
+  }
+
+  #[inline(always)]
+  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
+    find_colon_or_eol_swar(bytes)
   }
 
   #[inline(always)]
@@ -502,6 +510,28 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       return find_byte_swar(bytes, needle);
     }
     self.0.skip_until(bytes, needle)
+  }
+
+  #[inline(always)]
+  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
+    if self.0.kind() != memspan::TierKind::Avx2 {
+      let Some((prefix, tail)) = bytes.split_first_chunk::<FIND_BYTE_PEEL>() else {
+        return find_colon_or_eol_swar(bytes);
+      };
+      if let Some(pos) = find_colon_or_eol_swar(prefix) {
+        return Some(pos);
+      }
+      let pos = if tail.len() < MEMSPAN_SCAN_MIN {
+        find_colon_or_eol_swar(tail)?
+      } else {
+        self.0.skip_until(tail, *b":\r\n")?
+      };
+      return Some(FIND_BYTE_PEEL.wrapping_add(pos));
+    }
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return find_colon_or_eol_swar(bytes);
+    }
+    self.0.skip_until(bytes, *b":\r\n")
   }
 
   #[inline(always)]
@@ -812,6 +842,13 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
   {
     find_byte_swar(bytes, needle)
   }
+}
+
+/// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes` using 64-bit
+/// SWAR.
+#[inline(always)]
+fn find_colon_or_eol_swar(bytes: &[u8]) -> Option<usize> {
+  unchecked::find_colon_or_eol_swar_fast(bytes)
 }
 
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes` using 64-bit SWAR.
@@ -1512,6 +1549,7 @@ mod tests {
         Result<(), usize>,
         Option<usize>,
         Option<usize>,
+        Option<usize>,
       );
 
       #[inline(always)]
@@ -1521,6 +1559,7 @@ mod tests {
           scan.skip_field_content(self.0),
           scan.validate_field_value(self.0),
           scan.find_byte(self.0, b':'),
+          scan.find_colon_or_eol(self.0),
           scan.find_cr_or_lf(self.0),
         )
       }
@@ -1533,10 +1572,10 @@ mod tests {
     ] {
       let mut buf = [b'a'; 129];
       let slice = &buf[..len];
-      assert_eq!(dispatch(Probe(slice)), (len, len, Ok(()), None, None));
+      assert_eq!(dispatch(Probe(slice)), (len, len, Ok(()), None, None, None));
       assert_eq!(
         dispatch_baseline(Probe(slice)),
-        (len, len, Ok(()), None, None)
+        (len, len, Ok(()), None, None, None)
       );
       for pos in [
         0usize,
@@ -1564,8 +1603,16 @@ mod tests {
           let expected_fc = if stop == b':' { len } else { pos };
           let expected_val = if stop == b':' { Ok(()) } else { Err(pos) };
           let expected_colon = (stop == b':').then_some(pos);
+          let expected_colon_or_eol = matches!(stop, b':' | b'\r' | b'\n').then_some(pos);
           let expected_eol = matches!(stop, b'\r' | b'\n').then_some(pos);
-          let expected = (pos, expected_fc, expected_val, expected_colon, expected_eol);
+          let expected = (
+            pos,
+            expected_fc,
+            expected_val,
+            expected_colon,
+            expected_colon_or_eol,
+            expected_eol,
+          );
           assert_eq!(
             dispatch(Probe(&buf[..len])),
             expected,

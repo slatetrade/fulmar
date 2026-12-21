@@ -405,13 +405,6 @@ impl<'a> BoundedCursor<'a> {
     Self { bounded, pos }
   }
 
-  /// Creates a cursor over an already-clamped slice starting at `start_pos`.
-  #[inline(always)]
-  fn from_bounded(bounded: &'a [u8], start_pos: usize) -> Self {
-    let pos = start_pos.min(bounded.len());
-    Self { bounded, pos }
-  }
-
   /// The full clamped head buffer.
   #[inline(always)]
   pub(crate) const fn bounded(&self) -> &'a [u8] {
@@ -422,13 +415,6 @@ impl<'a> BoundedCursor<'a> {
   #[inline(always)]
   pub(crate) const fn pos(&self) -> usize {
     self.pos
-  }
-
-  /// Unscanned suffix `self.bounded[self.pos..]`.
-  #[inline(always)]
-  pub(crate) fn remaining(&self) -> &'a [u8] {
-    // SAFETY: `self.pos <= self.bounded.len()` by cursor invariant.
-    unsafe { self.bounded.get_unchecked(self.pos..) }
   }
 
   /// Next byte at `self.pos`, or `None` at the end of `self.bounded`.
@@ -532,7 +518,7 @@ impl<'a> BoundedCursor<'a> {
       // `val_raw_len - 1 < val_rest_len`.
       let last = unsafe { *val_rest.get_unchecked(val_raw_len.wrapping_sub(1)) };
       if last == b' ' || last == b'\t' {
-        trim_trailing_ows_inline(val_rest, 0, val_raw_len.wrapping_sub(1))
+        trim_trailing_ows_slow(val_rest, 0, val_raw_len.wrapping_sub(1))
       } else {
         val_raw_len
       }
@@ -553,24 +539,6 @@ impl<'a> BoundedCursor<'a> {
       value_at,
     })
   }
-}
-
-/// Which literal start-line fast path to test when opening a head scan.
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) enum StartLineFast {
-  /// Request head: test `b"GET / HTTP/1.1\r\n"`.
-  RequestGetRootH11,
-  /// Response head: test `b"HTTP/1.1 200 OK\r\n"`.
-  Response200Ok,
-}
-
-/// Proven literal start-line prefix recorded by [`HeadSpanWriter`] so
-/// [`FinishedHead`] can borrow `"GET"`/`"/"` or `b"OK"` without re-scanning.
-#[derive(Copy, Clone)]
-enum FastStart {
-  None,
-  GetRootH11,
-  Http11_200Ok,
 }
 
 /// Failure cases for [`HeadSpanWriter::finish_if_empty_line`].
@@ -603,15 +571,13 @@ pub(crate) enum RelaxedStep {
 ///
 /// Invariants:
 /// - `self.cursor.bounded.len() <= MAX_SLOT_HEAD_BYTES` (`u16::MAX`).
-/// - `self.start_line_end <= self.cursor.pos <= self.cursor.bounded.len()`.
+/// - `self.cursor.pos <= self.cursor.bounded.len()`.
 /// - `self.cap <= N` and `self.written <= self.cap`.
 /// - `self.storage.len == 0` until [`FinishedHead::commit`] runs.
 /// - `self.storage.spans[..self.written]` are initialized [`HeaderSpan`]s whose
 ///   `name` and `value` ranges lie strictly within `0..self.cursor.pos`.
 pub(crate) struct HeadSpanWriter<'a, 's, const N: usize> {
   cursor: BoundedCursor<'a>,
-  start_line_end: usize,
-  fast_start: FastStart,
   storage: &'s mut SpanStorage<N>,
   cap: usize,
   written: usize,
@@ -619,69 +585,25 @@ pub(crate) struct HeadSpanWriter<'a, 's, const N: usize> {
 
 impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
   /// Begins a transactional scan over `region` clamped to
-  /// `min(max_head_bytes, MAX_SLOT_HEAD_BYTES)`, positioned at `start_line_end`.
+  /// `min(max_head_bytes, MAX_SLOT_HEAD_BYTES)`, positioned at `start_pos`.
   #[inline(always)]
   pub(crate) fn new(
     storage: &'s mut SpanStorage<N>,
     region: &'a [u8],
     max_head_bytes: usize,
-    start_line_end: usize,
+    start_pos: usize,
     max_headers: usize,
   ) -> Self {
     storage.clear();
     let limit = max_head_bytes.min(MAX_SLOT_HEAD_BYTES);
-    let cursor = BoundedCursor::new(region, limit, start_line_end);
-    let start_line_end = cursor.pos();
+    let cursor = BoundedCursor::new(region, limit, start_pos);
     let cap = max_headers.min(N);
     Self {
       cursor,
-      start_line_end,
-      fast_start: FastStart::None,
       storage,
       cap,
       written: 0,
     }
-  }
-
-  /// Begins a transactional head scan, matching the common literal start-line
-  /// once (recording a proven [`FastStart`] tag) or falling back to
-  /// `delimit_start(bounded)` to find the end of the start-line.
-  #[inline(always)]
-  pub(crate) fn begin_with_start_line<F, E>(
-    storage: &'s mut SpanStorage<N>,
-    region: &'a [u8],
-    max_head_bytes: usize,
-    max_headers: usize,
-    fast: StartLineFast,
-    delimit_start: F,
-  ) -> Result<Self, E>
-  where
-    F: FnOnce(&'a [u8]) -> Result<usize, E>,
-  {
-    storage.clear();
-    let limit = region.len().min(max_head_bytes).min(MAX_SLOT_HEAD_BYTES);
-    // SAFETY: `limit <= region.len()`.
-    let bounded = unsafe { region.get_unchecked(..limit) };
-    let (start_line_end, fast_start) = match fast {
-      StartLineFast::RequestGetRootH11 if bounded.starts_with(b"GET / HTTP/1.1\r\n") => {
-        (16, FastStart::GetRootH11)
-      }
-      StartLineFast::Response200Ok if bounded.starts_with(b"HTTP/1.1 200 OK\r\n") => {
-        (17, FastStart::Http11_200Ok)
-      }
-      _ => (delimit_start(bounded)?, FastStart::None),
-    };
-    let cursor = BoundedCursor::from_bounded(bounded, start_line_end);
-    let start_line_end = cursor.pos();
-    let cap = max_headers.min(N);
-    Ok(Self {
-      cursor,
-      start_line_end,
-      fast_start,
-      storage,
-      cap,
-      written: 0,
-    })
   }
 
   /// The clamped head buffer (`len <= u16::MAX`).
@@ -708,12 +630,6 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     self.written >= self.cap
   }
 
-  /// Unscanned suffix starting at `self.pos()`.
-  #[inline(always)]
-  pub(crate) fn remaining(&self) -> &'a [u8] {
-    self.cursor.remaining()
-  }
-
   /// Next byte at `self.pos()`, or `None` at end of bounded buffer.
   #[inline(always)]
   pub(crate) fn peek(&self) -> Option<u8> {
@@ -727,8 +643,6 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     match self.cursor.check_empty_line_end() {
       CursorEmptyLine::Done { block, .. } => Ok(FinishedHead {
         block,
-        start_line_end: self.start_line_end,
-        fast_start: self.fast_start,
         storage: self.storage,
         written: self.written,
       }),
@@ -779,34 +693,82 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     }
   }
 
-  /// Processes one relaxed header line given the candidate CR/LF offset `cr`
-  /// within `self.remaining()`, checks CRLF termination, enforces `cap`, splits
-  /// on `:`, trims OWS, records the span, and advances the cursor.
+  /// Processes one relaxed header line in a single forward pass: finds the
+  /// first `:`, CR, or LF via `find_colon_or_eol`, then (only after `:`) finds
+  /// the line's CR/LF via `find_eol` so field-name bytes are never scanned
+  /// twice. Checks CRLF termination, enforces `cap`, checks empty-name and
+  /// whitespace-before-colon rules, trims OWS, records the span, and advances
+  /// the cursor.
   #[inline(always)]
-  pub(crate) fn step_relaxed_line<F>(&mut self, cr: usize, find_colon: F) -> RelaxedStep
+  pub(crate) fn step_relaxed_line<FColon, FEol>(
+    &mut self,
+    find_colon_or_eol: FColon,
+    find_eol: FEol,
+  ) -> RelaxedStep
   where
-    F: FnOnce(&'a [u8]) -> Option<usize>,
+    FColon: FnOnce(&'a [u8]) -> Option<usize>,
+    FEol: FnOnce(&'a [u8]) -> Option<usize>,
   {
     let bounded = self.cursor.bounded;
     let line_start = self.cursor.pos;
-    let rem = bounded.len().wrapping_sub(line_start);
-    if cr >= rem.saturating_sub(1) {
-      if cr < rem {
-        let abs_cr = line_start.wrapping_add(cr);
-        // SAFETY: `cr < rem` implies `abs_cr < bounded.len()`.
-        if unsafe { *bounded.get_unchecked(abs_cr) } == b'\r' {
+    // SAFETY: `line_start <= bounded.len()` by `BoundedCursor` invariant.
+    let rest = unsafe { bounded.get_unchecked(line_start..) };
+    let rem = rest.len();
+    let Some(delim) = find_colon_or_eol(rest) else {
+      return RelaxedStep::Partial;
+    };
+    if delim >= rem {
+      return RelaxedStep::Partial;
+    }
+    // SAFETY: `delim < rem == rest.len()`.
+    let delim_byte = unsafe { *rest.get_unchecked(delim) };
+    if delim_byte != b':' {
+      let abs_eol = line_start.wrapping_add(delim);
+      if delim >= rem.saturating_sub(1) {
+        if delim_byte == b'\r' {
+          return RelaxedStep::Partial;
+        }
+        return RelaxedStep::Bare(abs_eol);
+      }
+      // SAFETY: `delim < rem - 1`, so `delim + 1 < rest.len()`.
+      let next_byte = unsafe { *rest.get_unchecked(delim.wrapping_add(1)) };
+      if delim_byte != b'\r' || next_byte != b'\n' {
+        return RelaxedStep::Bare(abs_eol);
+      }
+      let next_pos = abs_eol.wrapping_add(2);
+      if self.written >= self.cap {
+        return RelaxedStep::Overflow { next_pos };
+      }
+      return RelaxedStep::NoColon {
+        line_end_at: abs_eol,
+        next_pos,
+      };
+    }
+
+    let raw_off = delim.wrapping_add(1);
+    // SAFETY: `delim < rem`, so `raw_off <= rest.len()`.
+    let after_colon = unsafe { rest.get_unchecked(raw_off..) };
+    let after_rem = after_colon.len();
+    let Some(cr_rel) = find_eol(after_colon) else {
+      return RelaxedStep::Partial;
+    };
+    let abs_cr = line_start.wrapping_add(raw_off).wrapping_add(cr_rel);
+    if cr_rel >= after_rem.saturating_sub(1) {
+      if cr_rel < after_rem {
+        // SAFETY: `cr_rel < after_rem == after_colon.len()`.
+        if unsafe { *after_colon.get_unchecked(cr_rel) } == b'\r' {
           return RelaxedStep::Partial;
         }
         return RelaxedStep::Bare(abs_cr);
       }
       return RelaxedStep::Partial;
     }
-    let abs_cr = line_start.wrapping_add(cr);
-    // SAFETY: `cr < rem - 1` implies `abs_cr + 1 < bounded.len()`.
+    // SAFETY: `cr_rel < after_rem - 1`, so `cr_rel` and `cr_rel + 1` lie within
+    // `after_colon`.
     let (b0, b1) = unsafe {
       (
-        *bounded.get_unchecked(abs_cr),
-        *bounded.get_unchecked(abs_cr.wrapping_add(1)),
+        *after_colon.get_unchecked(cr_rel),
+        *after_colon.get_unchecked(cr_rel.wrapping_add(1)),
       )
     };
     if b0 != b'\r' || b1 != b'\n' {
@@ -816,40 +778,25 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     if self.written >= self.cap {
       return RelaxedStep::Overflow { next_pos };
     }
-    // SAFETY: `line_start <= abs_cr < bounded.len()`.
-    let body = unsafe { bounded.get_unchecked(line_start..abs_cr) };
-    let Some(colon) = find_colon(body) else {
-      return RelaxedStep::NoColon {
-        line_end_at: abs_cr,
-        next_pos,
-      };
-    };
-    if colon >= cr {
-      return RelaxedStep::NoColon {
-        line_end_at: abs_cr,
-        next_pos,
-      };
-    }
-    if colon == 0 {
+    if delim == 0 {
       return RelaxedStep::EmptyName {
         line_start,
         next_pos,
       };
     }
-    // SAFETY: `0 < colon < cr == body.len()`, so `colon - 1 < body.len()`.
-    let last_name = unsafe { *body.get_unchecked(colon.wrapping_sub(1)) };
+    // SAFETY: `0 < delim < rem == rest.len()`, so `delim - 1 < rest.len()`.
+    let last_name = unsafe { *rest.get_unchecked(delim.wrapping_sub(1)) };
     if last_name == b' ' || last_name == b'\t' {
       return RelaxedStep::WhitespaceBeforeColon {
-        ws_at: line_start.wrapping_add(colon).wrapping_sub(1),
+        ws_at: line_start.wrapping_add(delim).wrapping_sub(1),
         next_pos,
       };
     }
-    let raw_off = colon.wrapping_add(1);
-    // SAFETY: `colon < body.len()`, so `raw_off <= body.len()`.
-    let raw = unsafe { body.get_unchecked(raw_off..) };
+    // SAFETY: `cr_rel < after_rem == after_colon.len()`.
+    let raw = unsafe { after_colon.get_unchecked(..cr_rel) };
     let (lead, val_len) = trim_ows_range(raw);
     let value_at = line_start.wrapping_add(raw_off).wrapping_add(lead);
-    let span = HeaderSpan::from_bounded(line_start, colon, value_at, val_len);
+    let span = HeaderSpan::from_bounded(line_start, delim, value_at, val_len);
     // SAFETY: `self.written < self.cap <= N`, so `self.written` is strictly in
     // bounds of `self.storage.spans`. All four coordinates lie inside
     // `line_start..abs_cr < next_pos <= bounded.len() <= u16::MAX`.
@@ -873,8 +820,6 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
 /// `storage.len == 0` (transactional rollback on semantic validation errors).
 pub(crate) struct FinishedHead<'a, 's, const N: usize> {
   block: &'a [u8],
-  start_line_end: usize,
-  fast_start: FastStart,
   storage: &'s mut SpanStorage<N>,
   written: usize,
 }
@@ -884,63 +829,6 @@ impl<'a, 's, const N: usize> FinishedHead<'a, 's, N> {
   #[inline(always)]
   pub(crate) const fn block(&self) -> &'a [u8] {
     self.block
-  }
-
-  /// Offset just past the start-line's CRLF (`0` for trailer sections).
-  #[inline(always)]
-  pub(crate) const fn start_line_end(&self) -> usize {
-    self.start_line_end
-  }
-
-  /// Borrows `("GET", "/")` directly from `self.block` when
-  /// [`HeadSpanWriter::begin_with_start_line`] already matched
-  /// `b"GET / HTTP/1.1\r\n"`, without re-checking those 16 bytes.
-  #[inline(always)]
-  pub(crate) fn fast_get_root_h11(&self) -> Option<(&'a str, &'a str)> {
-    if matches!(self.fast_start, FastStart::GetRootH11) {
-      // SAFETY: `FastStart::GetRootH11` is minted only after
-      // `bounded.starts_with(b"GET / HTTP/1.1\r\n")` with `cursor.pos = 16`,
-      // and `self.block` extends at least to `cursor.pos + 2 >= 18`, so
-      // `self.block[..3] == *b"GET"` (ASCII) and `self.block[4..5] == *b"/"` (ASCII).
-      unsafe {
-        let method = core::str::from_utf8_unchecked(self.block.get_unchecked(..3));
-        let slash = core::str::from_utf8_unchecked(self.block.get_unchecked(4..5));
-        Some((method, slash))
-      }
-    } else {
-      None
-    }
-  }
-
-  /// Borrows `b"OK"` directly from `self.block` when
-  /// [`HeadSpanWriter::begin_with_start_line`] already matched
-  /// `b"HTTP/1.1 200 OK\r\n"`, without re-checking those 17 bytes.
-  #[inline(always)]
-  pub(crate) fn fast_http11_200_ok_reason(&self) -> Option<&'a [u8]> {
-    if matches!(self.fast_start, FastStart::Http11_200Ok) {
-      // SAFETY: `FastStart::Http11_200Ok` is minted only after
-      // `bounded.starts_with(b"HTTP/1.1 200 OK\r\n")` with `cursor.pos = 17`,
-      // and `self.block` extends at least to `cursor.pos + 2 >= 19`.
-      Some(unsafe { self.block.get_unchecked(13..15) })
-    } else {
-      None
-    }
-  }
-
-  /// Start-line content without its trailing CRLF.
-  #[inline(always)]
-  pub(crate) fn start_line_body(&self) -> &'a [u8] {
-    if self.start_line_end >= 2 {
-      // SAFETY: By `HeadSpanWriter` invariant, `start_line_end <= block.len()`,
-      // so `start_line_end - 2 <= block.len()`.
-      unsafe {
-        self
-          .block
-          .get_unchecked(..self.start_line_end.wrapping_sub(2))
-      }
-    } else {
-      &[]
-    }
   }
 
   /// Temporary view over the initialized spans before committing `storage.len`
@@ -975,11 +863,11 @@ impl<'a, 's, const N: usize> FinishedHead<'a, 's, N> {
   }
 }
 
-// ── Section 3: Leaf-Inline OWS Trimming ───────────────────────────────────────
+// ── Section 3: Fast OWS Trimming ──────────────────────────────────────────────
 
 /// Splits leading RFC 9110 §5.6.3 OWS (SP/HTAB) from `bytes`, keeping the
-/// 0/1-space fast path and multi-OWS loop 100% leaf-inline with zero bounds
-/// checks so hot SIMD head loops retain full register allocation.
+/// 0/1-space hot path branch-minimal and outlining rare multi-OWS runs so
+/// strict SIMD head loops keep `KeyFields` and vector state in registers.
 #[inline(always)]
 fn split_leading_ows_fast(bytes: &[u8]) -> (usize, &[u8]) {
   let len = bytes.len();
@@ -1002,19 +890,31 @@ fn split_leading_ows_fast(bytes: &[u8]) -> (usize, &[u8]) {
       // SAFETY: `len >= 2`, so `1..` is in bounds.
       return (1, unsafe { bytes.get_unchecked(1..) });
     }
-    let lead = skip_ows_from_inline(bytes, 2);
-    // SAFETY: `skip_ows_from_inline` returns `lead <= bytes.len()`.
+    let lead = skip_ows_from_slow(bytes, 2);
+    // SAFETY: `skip_ows_from_slow` returns `lead <= bytes.len()`.
     return (lead, unsafe { bytes.get_unchecked(lead..) });
   }
-  let lead = skip_ows_from_inline(bytes, 1);
-  // SAFETY: `skip_ows_from_inline` returns `lead <= bytes.len()`.
+  let lead = skip_ows_from_slow(bytes, 1);
+  // SAFETY: `skip_ows_from_slow` returns `lead <= bytes.len()`.
   (lead, unsafe { bytes.get_unchecked(lead..) })
+}
+
+#[cold]
+#[inline(never)]
+fn skip_ows_from_slow(raw: &[u8], i: usize) -> usize {
+  skip_ows_from_inline(raw, i)
+}
+
+#[cold]
+#[inline(never)]
+fn trim_trailing_ows_slow(raw: &[u8], start: usize, end: usize) -> usize {
+  trim_trailing_ows_inline(raw, start, end)
 }
 
 /// Returns `(lead_ows, trimmed_len)` for `raw` (`lead_ows + trimmed_len <= raw.len()`).
 ///
-/// Kept 100% leaf-inline (no `#[inline(never)]` call) so hot SIMD head loops
-/// keep loop cursors and vector constants in registers without stack spills.
+/// Kept 100% leaf-inline (no `#[inline(never)]` call) for relaxed head scanning
+/// and `HeadView` field splitting so callers avoid call-clobber spills.
 #[inline(always)]
 fn trim_ows_range(raw: &[u8]) -> (usize, usize) {
   let len = raw.len();
@@ -1083,6 +983,23 @@ fn trim_trailing_ows_inline(raw: &[u8], start: usize, mut end: usize) -> usize {
 
 // ── Section 4: ASCII-Verified &str Helpers (Zero Redundant UTF-8 Scans) ───────
 
+/// Matches `block.starts_with(b"GET / HTTP/1.1\r\n")`, returning input-borrowed
+/// `("GET", "/")` without re-validating UTF-8.
+#[inline(always)]
+pub(crate) fn match_get_root_h11(block: &[u8]) -> Option<(&str, &str)> {
+  if block.starts_with(b"GET / HTTP/1.1\r\n") {
+    // SAFETY: `starts_with(b"GET / HTTP/1.1\r\n")` proves `block.len() >= 16`,
+    // `block[0..3] == *b"GET"` (ASCII), and `block[4..5] == *b"/"` (ASCII).
+    unsafe {
+      let method = core::str::from_utf8_unchecked(block.get_unchecked(..3));
+      let slash = core::str::from_utf8_unchecked(block.get_unchecked(4..5));
+      Some((method, slash))
+    }
+  } else {
+    None
+  }
+}
+
 /// Matches `body == b"GET / HTTP/1.1"`, returning input-borrowed `("GET", "/")`.
 #[inline(always)]
 pub(crate) fn match_get_root_h11_body(body: &[u8]) -> Option<(&str, &str)> {
@@ -1094,6 +1011,18 @@ pub(crate) fn match_get_root_h11_body(body: &[u8]) -> Option<(&str, &str)> {
       let slash = core::str::from_utf8_unchecked(body.get_unchecked(4..5));
       Some((method, slash))
     }
+  } else {
+    None
+  }
+}
+
+/// Matches `block.starts_with(b"HTTP/1.1 200 OK\r\n")`, returning the
+/// input-borrowed `b"OK"` reason slice.
+#[inline(always)]
+pub(crate) fn match_http11_200_ok_reason(block: &[u8]) -> Option<&[u8]> {
+  if block.starts_with(b"HTTP/1.1 200 OK\r\n") {
+    // SAFETY: `starts_with(b"HTTP/1.1 200 OK\r\n")` proves `block.len() >= 17`.
+    Some(unsafe { block.get_unchecked(13..15) })
   } else {
     None
   }
@@ -1272,22 +1201,39 @@ pub(crate) fn strict_origin_fast_str(bytes: &[u8]) -> Option<&str> {
   strict_origin_fast_str_or_stop(bytes).ok()
 }
 
-/// Single-pass 64-bit SWAR fast path for relaxed origin-form targets: verifies
-/// `bytes` begins with `b'/'`, contains no `b' '`, and is pure ASCII (`< 0x80`),
-/// returning `&str` without a second UTF-8 pass.
+/// Outcome of scanning a relaxed `target_bytes` slice immediately preceding
+/// `b" HTTP/1.1"` in a request-line.
+pub(crate) enum RelaxedOriginH11<'a> {
+  /// Proven valid UTF-8 origin-form target (`/` followed by non-SP UTF-8 bytes)
+  /// immediately followed by `b" HTTP/1.1"`.
+  Origin(&'a str),
+  /// Target prefix before any embedded SP failed UTF-8 validation at this exact
+  /// byte offset (matching `core::str::from_utf8`'s `valid_up_to()`).
+  InvalidUtf8(usize),
+  /// Embedded SP inside `target_bytes` at `sp < target_bytes.len()`, with
+  /// `target` validated as UTF-8 origin-form (`target_bytes[..sp]`).
+  EmbeddedSp { target: &'a str, sp: usize },
+  /// `target_bytes` is empty or does not start with `b'/'`.
+  NotOrigin,
+}
+
+/// Single-pass 64-bit SWAR scanner for relaxed origin-form targets: verifies
+/// `bytes` begins with `b'/'`, contains no `b' '`, and is pure ASCII (`< 0x80`).
 ///
-/// Non-ASCII UTF-8 targets return `None` so the caller falls through to the
-/// general UTF-8 target path.
+/// Returns `Ok(str)` on pure-ASCII match without a second UTF-8 scan, or
+/// `Err(stop)` with the exact first byte offset that is either `>= 0x80` or
+/// `b' '` (`0` when `bytes` is empty or does not begin with `b'/'`). Every byte
+/// in `bytes[..stop]` is guaranteed pure ASCII (`< 0x80`) and `!= b' '`.
 #[inline(always)]
-pub(crate) fn relaxed_origin_ascii_str(bytes: &[u8]) -> Option<&str> {
+fn relaxed_origin_ascii_str_or_stop(bytes: &[u8]) -> Result<&str, usize> {
   let len = bytes.len();
   if len == 0 {
-    return None;
+    return Err(0);
   }
   let start = bytes.as_ptr();
   // SAFETY: `len > 0`, so `start` is readable.
   if unsafe { *start } != b'/' {
-    return None;
+    return Err(0);
   }
   let mut ptr = start;
   // SAFETY: `len == bytes.len()`, so `end` is one-past-the-end of `bytes`.
@@ -1298,17 +1244,27 @@ pub(crate) fn relaxed_origin_ascii_str(bytes: &[u8]) -> Option<&str> {
     while ptr <= end_8 {
       // SAFETY: `ptr <= end_8`, so 8 bytes from `ptr` lie within `bytes`.
       let word = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
-      if ((word & HI) | has_zero_byte(word ^ SP_SPLAT)) != 0 {
-        return None;
+      let bad = (word & HI) | has_zero_byte(word ^ SP_SPLAT);
+      if bad != 0 {
+        // SAFETY: `ptr >= start` and both derive from `bytes`.
+        let off = unsafe { ptr.offset_from_unsigned(start) };
+        return Err(off.wrapping_add((bad.trailing_zeros() >> 3) as usize));
       }
       // SAFETY: `ptr <= end - 8`, so `ptr + 8 <= end`.
       ptr = unsafe { ptr.add(8) };
     }
     if ptr < end {
       // SAFETY: `end_8 = end - 8`, so 8 bytes from `end_8` lie within `bytes`.
+      // Every byte in `end_8..ptr` was already inspected and was neither
+      // non-ASCII nor `b' '`, so the lowest flagged lane here is exact.
       let word = u64::from_le(unsafe { end_8.cast::<u64>().read_unaligned() });
-      if ((word & HI) | has_zero_byte(word ^ SP_SPLAT)) != 0 {
-        return None;
+      let bad = (word & HI) | has_zero_byte(word ^ SP_SPLAT);
+      if bad != 0 {
+        return Err(
+          len
+            .wrapping_sub(8)
+            .wrapping_add((bad.trailing_zeros() >> 3) as usize),
+        );
       }
     }
   } else {
@@ -1316,7 +1272,8 @@ pub(crate) fn relaxed_origin_ascii_str(bytes: &[u8]) -> Option<&str> {
       // SAFETY: `ptr < end`, so `*ptr` lies within `bytes`.
       let b = unsafe { *ptr };
       if (b & 0x80) != 0 || b == b' ' {
-        return None;
+        // SAFETY: `ptr >= start` and both derive from `bytes`.
+        return Err(unsafe { ptr.offset_from_unsigned(start) });
       }
       // SAFETY: `ptr < end`, so `ptr + 1 <= end`.
       ptr = unsafe { ptr.add(1) };
@@ -1324,7 +1281,52 @@ pub(crate) fn relaxed_origin_ascii_str(bytes: &[u8]) -> Option<&str> {
   }
   // SAFETY: Every byte in `bytes[0..len]` was checked to have bit 7 clear
   // (`< 0x80`, pure ASCII), so `bytes` is valid UTF-8.
-  Some(unsafe { core::str::from_utf8_unchecked(bytes) })
+  Ok(unsafe { core::str::from_utf8_unchecked(bytes) })
+}
+
+/// Single-pass relaxed origin-form target validator for slices immediately
+/// preceding `b" HTTP/1.1"`: resumes SP search and UTF-8 validation from the
+/// exact stop offset of the ASCII SWAR prefix so neither search nor UTF-8
+/// validation ever rescans the proven ASCII prefix.
+#[inline(always)]
+pub(crate) fn scan_relaxed_origin_h11(target_bytes: &[u8]) -> RelaxedOriginH11<'_> {
+  match relaxed_origin_ascii_str_or_stop(target_bytes) {
+    Ok(path_and_query) => RelaxedOriginH11::Origin(path_and_query),
+    Err(0) => RelaxedOriginH11::NotOrigin,
+    Err(stop) => {
+      // `stop >= 1` and `stop < target_bytes.len()`, `target_bytes[0] == b'/'`,
+      // and every byte in `target_bytes[..stop]` is `< 0x80` and `!= b' '`.
+      // SAFETY: `stop < target_bytes.len()`.
+      let tail = unsafe { target_bytes.get_unchecked(stop..) };
+      match swar::find_byte(tail, b' ') {
+        None => match core::str::from_utf8(tail) {
+          Ok(_) => {
+            // SAFETY: `target_bytes[..stop]` is proven pure ASCII (`< 0x80`,
+            // complete 1-byte UTF-8 scalars) and `tail == target_bytes[stop..]`
+            // passed `core::str::from_utf8`, so `target_bytes` is valid UTF-8.
+            RelaxedOriginH11::Origin(unsafe { core::str::from_utf8_unchecked(target_bytes) })
+          }
+          Err(err) => RelaxedOriginH11::InvalidUtf8(stop.wrapping_add(err.valid_up_to())),
+        },
+        Some(sp_rel) => {
+          // SAFETY: `find_byte` returns `sp_rel < tail.len()`.
+          let tail_before_sp = unsafe { tail.get_unchecked(..sp_rel) };
+          match core::str::from_utf8(tail_before_sp) {
+            Ok(_) => {
+              let sp = stop.wrapping_add(sp_rel);
+              // SAFETY: `sp < target_bytes.len()`, `target_bytes[..stop]` is
+              // proven pure ASCII, and `target_bytes[stop..sp]` passed
+              // `core::str::from_utf8`, so `target_bytes[..sp]` is valid UTF-8.
+              let target =
+                unsafe { core::str::from_utf8_unchecked(target_bytes.get_unchecked(..sp)) };
+              RelaxedOriginH11::EmbeddedSp { target, sp }
+            }
+            Err(err) => RelaxedOriginH11::InvalidUtf8(stop.wrapping_add(err.valid_up_to())),
+          }
+        }
+      }
+    }
+  }
 }
 
 // ── Section 5: Overlapping-Tail Pointer-Walk SWAR Scanners ────────────────────
@@ -1372,6 +1374,62 @@ pub(crate) fn find_byte_swar_fast(bytes: &[u8], needle: u8) -> Option<usize> {
   while ptr < end {
     // SAFETY: `ptr < end`, so `*ptr` lies within `bytes`.
     if unsafe { *ptr } == needle {
+      // SAFETY: `ptr >= start` and both derive from `bytes`.
+      return Some(unsafe { ptr.offset_from_unsigned(start) });
+    }
+    // SAFETY: `ptr < end`, so `ptr + 1 <= end`.
+    ptr = unsafe { ptr.add(1) };
+  }
+  None
+}
+
+/// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes` using 64-bit
+/// SWAR with an overlapping 8-byte tail load for `len >= 8`.
+#[inline(always)]
+pub(crate) fn find_colon_or_eol_swar_fast(bytes: &[u8]) -> Option<usize> {
+  let len = bytes.len();
+  let start = bytes.as_ptr();
+  let mut ptr = start;
+  // SAFETY: `len == bytes.len()`, so `end` is one-past-the-end of `bytes`.
+  let end = unsafe { start.add(len) };
+  if len >= 8 {
+    // SAFETY: `len >= 8`, so `end_8 = start + len - 8` is in bounds of `bytes`.
+    let end_8 = unsafe { start.add(len.wrapping_sub(8)) };
+    while ptr <= end_8 {
+      // SAFETY: `ptr <= end_8`, so 8 bytes from `ptr` lie within `bytes`.
+      let word = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+      let mask = has_zero_byte(word ^ COLON_SPLAT)
+        | has_zero_byte(word ^ CR_SPLAT)
+        | has_zero_byte(word ^ LF_SPLAT);
+      if mask != 0 {
+        // SAFETY: `ptr >= start` and both derive from `bytes`.
+        let off = unsafe { ptr.offset_from_unsigned(start) };
+        return Some(off.wrapping_add((mask.trailing_zeros() >> 3) as usize));
+      }
+      // SAFETY: `ptr <= end - 8`, so `ptr + 8 <= end`.
+      ptr = unsafe { ptr.add(8) };
+    }
+    if ptr < end {
+      // SAFETY: `end_8 = end - 8`, so 8 bytes from `end_8` lie within `bytes`.
+      // Every byte in `end_8..ptr` was already inspected and was none of `:`, CR, LF.
+      let word = u64::from_le(unsafe { end_8.cast::<u64>().read_unaligned() });
+      let mask = has_zero_byte(word ^ COLON_SPLAT)
+        | has_zero_byte(word ^ CR_SPLAT)
+        | has_zero_byte(word ^ LF_SPLAT);
+      if mask != 0 {
+        return Some(
+          len
+            .wrapping_sub(8)
+            .wrapping_add((mask.trailing_zeros() >> 3) as usize),
+        );
+      }
+    }
+    return None;
+  }
+  while ptr < end {
+    // SAFETY: `ptr < end`, so `*ptr` lies within `bytes`.
+    let b = unsafe { *ptr };
+    if b == b':' || b == b'\r' || b == b'\n' {
       // SAFETY: `ptr >= start` and both derive from `bytes`.
       return Some(unsafe { ptr.offset_from_unsigned(start) });
     }
@@ -1850,18 +1908,18 @@ mod tests {
     assert!(!writer.is_full());
     assert_eq!(writer.peek(), Some(b'H'));
     assert!(matches!(
-      writer.step_relaxed_line(15, |b| find_byte_swar_fast(b, b':')),
+      writer.step_relaxed_line(find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast),
       RelaxedStep::Ok
     ));
     assert!(matches!(
-      writer.step_relaxed_line(13, |b| find_byte_swar_fast(b, b':')),
+      writer.step_relaxed_line(find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast),
       RelaxedStep::Ok
     ));
     assert_eq!(writer.written(), 2);
     let Ok(finished) = writer.finish_if_empty_line() else {
       panic!("expected empty line");
     };
-    assert_eq!(finished.start_line_body(), b"GET / HTTP/1.1");
+    assert_eq!(finished.block(), head);
     let bound = finished.commit();
     assert_eq!(bound.len(), 2);
     assert_eq!(bound.get(0).unwrap().name_bytes(), b"Host");
@@ -1878,13 +1936,14 @@ mod tests {
     let mut zero = SpanStorage::<0>::new();
     let zero_clone = zero.clone();
     assert_eq!(zero_clone.len(), 0);
-    let mut zw = HeadSpanWriter::new(&mut zero, head, head.len(), 16, 8);
-    assert!(zw.is_full());
-    assert!(matches!(
-      zw.step_relaxed_line(15, |b| find_byte_swar_fast(b, b':')),
-      RelaxedStep::Overflow { next_pos: 33 }
-    ));
-    drop(zw);
+    {
+      let mut zw = HeadSpanWriter::new(&mut zero, head, head.len(), 16, 8);
+      assert!(zw.is_full());
+      assert!(matches!(
+        zw.step_relaxed_line(find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast),
+        RelaxedStep::Overflow { next_pos: 33 }
+      ));
+    }
     assert_eq!(zero.len(), 0);
   }
 
@@ -1892,17 +1951,18 @@ mod tests {
   fn unfinished_head_rolls_back_storage_transactionally() {
     let mut storage = SpanStorage::<4>::new();
     let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-    let mut writer = HeadSpanWriter::new(&mut storage, head, head.len(), 16, 4);
-    assert!(matches!(
-      writer.step_relaxed_line(7, |b| find_byte_swar_fast(b, b':')),
-      RelaxedStep::Ok
-    ));
-    let Ok(finished) = writer.finish_if_empty_line() else {
-      panic!("expected empty line");
-    };
-    assert_eq!(finished.as_bound_spans().len(), 1);
-    // Dropping without `commit` leaves `storage.len() == 0`.
-    drop(finished);
+    {
+      let mut writer = HeadSpanWriter::new(&mut storage, head, head.len(), 16, 4);
+      assert!(matches!(
+        writer.step_relaxed_line(find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast),
+        RelaxedStep::Ok
+      ));
+      let Ok(finished) = writer.finish_if_empty_line() else {
+        panic!("expected empty line");
+      };
+      assert_eq!(finished.as_bound_spans().len(), 1);
+      // Leaving scope without `commit` leaves `storage.len() == 0`.
+    }
     assert_eq!(storage.len(), 0);
   }
 
@@ -1957,45 +2017,76 @@ mod tests {
   }
 
   #[test]
-  fn fast_start_borrows_literals_without_rescanning() {
+  fn step_relaxed_line_preserves_precedence_in_single_pass() {
     let mut storage = SpanStorage::<4>::new();
-    let req = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-    let mut writer = HeadSpanWriter::begin_with_start_line(
-      &mut storage,
-      req,
-      req.len(),
-      4,
-      StartLineFast::RequestGetRootH11,
-      |_| Err(()),
-    )
-    .expect("fast GET / HTTP/1.1");
-    assert_eq!(writer.pos(), 16);
-    assert!(matches!(
-      writer.step_relaxed_line(7, |b| find_byte_swar_fast(b, b':')),
-      RelaxedStep::Ok
-    ));
-    let Ok(finished) = writer.finish_if_empty_line() else {
-      panic!("expected empty line");
+    let step = |buf: &[u8], cap: usize| {
+      let mut w = HeadSpanWriter::new(&mut storage, buf, buf.len(), 0, cap);
+      w.step_relaxed_line(find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast)
     };
-    assert_eq!(finished.fast_get_root_h11(), Some(("GET", "/")));
-    assert_eq!(finished.fast_http11_200_ok_reason(), None);
 
-    let resp = b"HTTP/1.1 200 OK\r\n\r\n";
-    let writer = HeadSpanWriter::begin_with_start_line(
-      &mut storage,
-      resp,
-      resp.len(),
-      4,
-      StartLineFast::Response200Ok,
-      |_| Err(()),
-    )
-    .expect("fast HTTP/1.1 200 OK");
-    assert_eq!(writer.pos(), 17);
-    let Ok(finished) = writer.finish_if_empty_line() else {
-      panic!("expected empty line");
-    };
-    assert_eq!(finished.fast_http11_200_ok_reason(), Some(b"OK".as_slice()));
-    assert_eq!(finished.fast_get_root_h11(), None);
+    // Partial cases before and after `:`.
+    for partial in [
+      b"Host".as_slice(),
+      b"Host\r",
+      b"Host:",
+      b"Host: value",
+      b"Host: value\r",
+    ] {
+      assert!(
+        matches!(step(partial, 4), RelaxedStep::Partial),
+        "{partial:?}"
+      );
+    }
+
+    // Bare CR/LF outranks NoColon, EmptyName, WhitespaceBeforeColon, and Overflow.
+    assert!(matches!(step(b"NoColon\n", 0), RelaxedStep::Bare(7)));
+    assert!(matches!(step(b"NoColon\rX", 0), RelaxedStep::Bare(7)));
+    assert!(matches!(step(b": val\n", 0), RelaxedStep::Bare(5)));
+    assert!(matches!(step(b"Host : val\rX", 0), RelaxedStep::Bare(10)));
+
+    // Overflow outranks NoColon, EmptyName, and WhitespaceBeforeColon.
+    assert!(matches!(
+      step(b"NoColon\r\n", 0),
+      RelaxedStep::Overflow { next_pos: 9 }
+    ));
+    assert!(matches!(
+      step(b": val\r\n", 0),
+      RelaxedStep::Overflow { next_pos: 7 }
+    ));
+    assert!(matches!(
+      step(b"Host : val\r\n", 0),
+      RelaxedStep::Overflow { next_pos: 12 }
+    ));
+
+    // Exact syntax error offsets when capacity remains.
+    assert!(matches!(
+      step(b"NoColon\r\n", 4),
+      RelaxedStep::NoColon {
+        line_end_at: 7,
+        next_pos: 9
+      }
+    ));
+    assert!(matches!(
+      step(b": val\r\n", 4),
+      RelaxedStep::EmptyName {
+        line_start: 0,
+        next_pos: 7
+      }
+    ));
+    assert!(matches!(
+      step(b"Host : val\r\n", 4),
+      RelaxedStep::WhitespaceBeforeColon {
+        ws_at: 4,
+        next_pos: 12
+      }
+    ));
+    assert!(matches!(
+      step(b"Host\t: val\r\n", 4),
+      RelaxedStep::WhitespaceBeforeColon {
+        ws_at: 4,
+        next_pos: 12
+      }
+    ));
   }
 
   #[test]
@@ -2004,20 +2095,32 @@ mod tests {
       let mut buf = [b'a'; 40];
       assert_eq!(find_byte_swar_fast(&buf[..len], b':'), None);
       assert_eq!(find_cr_or_lf_swar_fast(&buf[..len]), None);
+      assert_eq!(find_colon_or_eol_swar_fast(&buf[..len]), None);
       assert_eq!(validate_field_value_swar_fast(&buf[..len]), Ok(()));
 
       for pos in 0..len {
         buf[..len].fill(b'a');
         buf[pos] = b':';
         assert_eq!(find_byte_swar_fast(&buf[..len], b':'), Some(pos));
+        assert_eq!(find_colon_or_eol_swar_fast(&buf[..len]), Some(pos));
+        if pos + 1 < len {
+          buf[pos + 1] = b'\r';
+          assert_eq!(find_colon_or_eol_swar_fast(&buf[..len]), Some(pos));
+        }
 
         buf[..len].fill(b'a');
         buf[pos] = b'\r';
         assert_eq!(find_cr_or_lf_swar_fast(&buf[..len]), Some(pos));
+        assert_eq!(find_colon_or_eol_swar_fast(&buf[..len]), Some(pos));
+        if pos + 1 < len {
+          buf[pos + 1] = b':';
+          assert_eq!(find_colon_or_eol_swar_fast(&buf[..len]), Some(pos));
+        }
 
         buf[..len].fill(b'a');
         buf[pos] = b'\n';
         assert_eq!(find_cr_or_lf_swar_fast(&buf[..len]), Some(pos));
+        assert_eq!(find_colon_or_eol_swar_fast(&buf[..len]), Some(pos));
 
         // HTAB passes while CTL/DEL fails at exact offset, including when HTAB
         // sits in the overlapping tail prefix ahead of a later CTL.
@@ -2040,8 +2143,17 @@ mod tests {
   #[test]
   fn ascii_str_and_relaxed_origin_helpers_cover_edges() {
     assert_eq!(
+      match_get_root_h11(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"),
+      Some(("GET", "/"))
+    );
+    assert_eq!(match_get_root_h11(b"GET / HTTP/1.1\r"), None);
+    assert_eq!(
       match_get_root_h11_body(b"GET / HTTP/1.1"),
       Some(("GET", "/"))
+    );
+    assert_eq!(
+      match_http11_200_ok_reason(b"HTTP/1.1 200 OK\r\n\r\n"),
+      Some(b"OK".as_slice())
     );
     assert_eq!(
       match_http11_200_ok_body(b"HTTP/1.1 200 OK"),
@@ -2081,31 +2193,69 @@ mod tests {
       assert_eq!(strip_common_method(raw), expected);
     }
 
-    // Relaxed origin ASCII fast path across lengths 0..=24 (tail + overlapping tail).
-    assert_eq!(relaxed_origin_ascii_str(b""), None);
-    assert_eq!(relaxed_origin_ascii_str(b"no-slash"), None);
+    // Relaxed origin scanner across ASCII, UTF-8, invalid UTF-8, and embedded SP.
+    assert!(matches!(
+      scan_relaxed_origin_h11(b""),
+      RelaxedOriginH11::NotOrigin
+    ));
+    assert!(matches!(
+      scan_relaxed_origin_h11(b"no-slash"),
+      RelaxedOriginH11::NotOrigin
+    ));
+    assert!(matches!(
+      scan_relaxed_origin_h11(b" /lead-sp"),
+      RelaxedOriginH11::NotOrigin
+    ));
     for len in 1..=24 {
       let mut buf = [b'x'; 24];
       buf[0] = b'/';
-      assert_eq!(
-        relaxed_origin_ascii_str(&buf[..len]),
-        Some(core::str::from_utf8(&buf[..len]).unwrap())
-      );
+      assert!(matches!(
+        scan_relaxed_origin_h11(&buf[..len]),
+        RelaxedOriginH11::Origin(s) if s.as_bytes() == &buf[..len]
+      ));
       for pos in 1..len {
         buf[..len].fill(b'x');
         buf[0] = b'/';
         buf[pos] = b' ';
-        assert_eq!(relaxed_origin_ascii_str(&buf[..len]), None);
+        assert!(matches!(
+          scan_relaxed_origin_h11(&buf[..len]),
+          RelaxedOriginH11::EmbeddedSp { target, sp }
+            if sp == pos && target.as_bytes() == &buf[..pos]
+        ));
         buf[pos] = 0x80;
-        assert_eq!(relaxed_origin_ascii_str(&buf[..len]), None);
+        assert!(matches!(
+          scan_relaxed_origin_h11(&buf[..len]),
+          RelaxedOriginH11::InvalidUtf8(off) if off == pos
+        ));
       }
     }
+    // Multi-byte UTF-8 after ASCII prefix, embedded SP after UTF-8, and
+    // invalid UTF-8 before embedded SP.
+    assert!(matches!(
+      scan_relaxed_origin_h11(b"/caf\xC3\xA9/menu"),
+      RelaxedOriginH11::Origin("/caf\u{00E9}/menu")
+    ));
+    assert!(matches!(
+      scan_relaxed_origin_h11(b"/0123456789abcdef\xC3\xA9"),
+      RelaxedOriginH11::Origin("/0123456789abcdef\u{00E9}")
+    ));
+    assert!(matches!(
+      scan_relaxed_origin_h11(b"/0123456789\xC3\xA9 /tail"),
+      RelaxedOriginH11::EmbeddedSp {
+        target: "/0123456789\u{00E9}",
+        sp: 13
+      }
+    ));
+    assert!(matches!(
+      scan_relaxed_origin_h11(b"/0123456789\xC3 /tail"),
+      RelaxedOriginH11::InvalidUtf8(11)
+    ));
   }
 
   #[test]
   fn find_colon_ascii_rejects_non_ascii_before_colon_and_accepts_after() {
     for len in 1..=20 {
-      let mut buf = [b'a'; 24];
+      let mut buf = [b'a'; 25];
       buf[len] = b':';
       buf[len + 1] = b' ';
       buf[len + 2] = 0xFF; // non-ASCII in value after colon is fine
