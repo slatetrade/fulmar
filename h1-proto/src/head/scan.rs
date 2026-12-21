@@ -15,15 +15,12 @@
 //! pass.
 
 use super::{
-  LineEnd, delimit_line_scan, malformed,
+  LineEnd, delimit_line, delimit_line_scan, malformed,
   swar::{self, Scan, WithScan},
-  validate_field_line_scan,
+  validate_field_line,
   view::HeadView,
 };
-use crate::{
-  error::H1Error,
-  grammar::{Expectations, eq_ignore_ascii},
-};
+use crate::{error::H1Error, grammar::Expectations};
 
 /// Bytes a whole head may occupy, its terminating empty line included.
 ///
@@ -41,6 +38,7 @@ const RECOMMENDED_REQUEST_LINE_FLOOR: usize = 8000;
 // every target the crate is checked against. The request-line is the first thing
 // in the block, so the head cap IS what bounds it.
 const _: () = assert!(MAX_HEAD_BYTES >= RECOMMENDED_REQUEST_LINE_FLOOR);
+const _: () = assert!(MAX_HEAD_BYTES <= u32::MAX as usize);
 
 /// Field lines a single head may carry (RFC 9110 §5.4).
 ///
@@ -74,16 +72,15 @@ pub(crate) struct FieldSpan {
 }
 
 impl FieldSpan {
-  /// Records a span, narrowing head offsets to the `u32` the view stores.
-  ///
-  /// `None` when they do not fit, which `MAX_HEAD_BYTES` makes impossible for
-  /// any block `scan_head` accepted — the conversion is checked rather than
-  /// truncating a span onto the wrong bytes if that guard ever moves.
-  pub(super) fn new(start: usize, len: usize) -> Option<Self> {
-    Some(Self {
-      start: u32::try_from(start).ok()?,
-      len: u32::try_from(len).ok()?,
-    })
+  /// Records a span from offsets already bounded by `MAX_HEAD_BYTES` (or
+  /// `u16::MAX` in stateless slot parsing), both of which fit losslessly in
+  /// `u32`.
+  #[inline(always)]
+  pub(super) const fn from_bounded(start: usize, len: usize) -> Self {
+    Self {
+      start: start as u32,
+      len: len as u32,
+    }
   }
 
   /// The bytes this span covers, within the head block it was recorded in.
@@ -308,6 +305,136 @@ pub(crate) fn skip_leading_empty_lines(input: &[u8]) -> Result<usize, H1Error> {
   Ok(at)
 }
 
+/// Finishes scanning a fresh buffer after a field-syntax or header-count
+/// violation so bare CR/LF and byte-cap errors still outrank deferred field
+/// errors and partial buffers still report `Ok(None)`.
+#[cold]
+#[inline(never)]
+fn defer_scan_error<T>(
+  bounded: &[u8],
+  input_len: usize,
+  mut at: usize,
+  err: H1Error,
+) -> Result<Option<T>, H1Error> {
+  while let Some(rest) = bounded.get(at..) {
+    match delimit_line(rest) {
+      LineEnd::Crlf { body, end } => {
+        if body.is_empty() {
+          return Err(err);
+        }
+        at = at.saturating_add(end);
+      }
+      LineEnd::Partial => break,
+      LineEnd::Bare(offset) => return Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+    }
+  }
+  if input_len >= MAX_HEAD_BYTES {
+    Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
+  } else {
+    Ok(None)
+  }
+}
+
+/// Cold handler for a field line past `MAX_HEADERS` in `scan_head_from_buffer`:
+/// delimits the line first so bare CR/LF and partial still take precedence over
+/// `TooManyHeaders`, then defers `TooManyHeaders` until the terminating empty
+/// line.
+#[cold]
+#[inline(never)]
+fn finish_overflow_from_buffer<T>(
+  bounded: &[u8],
+  input_len: usize,
+  at: usize,
+) -> Result<Option<T>, H1Error> {
+  let rest = bounded.get(at..).unwrap_or_default();
+  match delimit_line(rest) {
+    LineEnd::Crlf { end, .. } => defer_scan_error(
+      bounded,
+      input_len,
+      at.saturating_add(end),
+      H1Error::TooManyHeaders(MAX_HEADERS),
+    ),
+    LineEnd::Partial => {
+      if input_len >= MAX_HEAD_BYTES {
+        Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
+      } else {
+        Ok(None)
+      }
+    }
+    LineEnd::Bare(offset) => Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+  }
+}
+
+/// Cold error classifier for a field line in `scan_head_from_buffer` that left
+/// the fast cursor path: delimits the line first (preserving bare CR/LF and
+/// partial precedence), runs the shared RFC 9112 §5 validator for exact
+/// diagnostic and offset parity, and defers the resulting field error until the
+/// empty line arrives.
+#[cold]
+#[inline(never)]
+fn finish_invalid_from_buffer<T>(
+  bounded: &[u8],
+  input_len: usize,
+  at: usize,
+  first: bool,
+) -> Result<Option<T>, H1Error> {
+  let rest = bounded.get(at..).unwrap_or_default();
+  match delimit_line(rest) {
+    LineEnd::Crlf { body, end } => {
+      let err = match validate_field_line(body, at, first, swar::Tier::current()) {
+        Err(err) => err,
+        Ok(_) => malformed(at, BARE_CR_OR_LF),
+      };
+      defer_scan_error(bounded, input_len, at.saturating_add(end), err)
+    }
+    LineEnd::Partial => {
+      if input_len >= MAX_HEAD_BYTES {
+        Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
+      } else {
+        Ok(None)
+      }
+    }
+    LineEnd::Bare(offset) => Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+  }
+}
+
+/// Cold handler for a field line past `MAX_HEADERS` in complete-block
+/// `scan_head`, preserving bare CR/LF and unterminated-head precedence.
+#[cold]
+#[inline(never)]
+fn finish_overflow_head_block<T>(head: &[u8], at: usize) -> Result<T, H1Error> {
+  let rest = head.get(at..).unwrap_or_default();
+  match delimit_line(rest) {
+    LineEnd::Crlf { .. } => Err(H1Error::TooManyHeaders(MAX_HEADERS)),
+    LineEnd::Partial => Err(malformed(
+      head.len(),
+      "head does not end with an empty line",
+    )),
+    LineEnd::Bare(offset) => Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+  }
+}
+
+/// Cold error classifier for a field line in complete-block `scan_head` that
+/// left the fast cursor path.
+#[cold]
+#[inline(never)]
+fn finish_invalid_head_block<T>(head: &[u8], at: usize, first: bool) -> Result<T, H1Error> {
+  let rest = head.get(at..).unwrap_or_default();
+  match delimit_line(rest) {
+    LineEnd::Crlf { body, .. } => {
+      match validate_field_line(body, at, first, swar::Tier::current()) {
+        Err(err) => Err(err),
+        Ok(_) => Err(malformed(at, BARE_CR_OR_LF)),
+      }
+    }
+    LineEnd::Partial => Err(malformed(
+      head.len(),
+      "head does not end with an empty line",
+    )),
+    LineEnd::Bare(offset) => Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+  }
+}
+
 /// Fused single-pass head delimitation and validation for a fresh buffer
 /// (`watermark == 0`).
 ///
@@ -349,40 +476,67 @@ pub(crate) fn scan_head_from_buffer(
       let mut at = start_line_end;
       let mut field_count: u16 = 0;
       let mut key = KeyFields::default();
-      let mut deferred_err: Option<H1Error> = None;
 
       while let Some(rest) = bounded.get(at..) {
-        match delimit_line_scan(scan, rest) {
-          LineEnd::Crlf { body, end } => {
-            if body.is_empty() {
-              if let Some(err) = deferred_err {
-                return Err(err);
-              }
-              let end_of_head = at.saturating_add(end);
-              let Some(block) = input.get(..end_of_head) else {
-                return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
-              };
-              let Ok(start_line_end) = u32::try_from(start_line_end) else {
-                return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
-              };
-              return Ok(Some((
-                end_of_head,
-                HeadView::new(block, start_line_end, field_count, key, None),
-              )));
-            }
-            if deferred_err.is_none() {
-              field_count = field_count.saturating_add(1);
-              if usize::from(field_count) > MAX_HEADERS {
-                deferred_err = Some(H1Error::TooManyHeaders(MAX_HEADERS));
-              } else if let Err(err) = scan_field(scan, body, at, field_count == 1, &mut key) {
-                deferred_err = Some(err);
-              }
-            }
-            at = at.saturating_add(end);
+        let Some(&first) = rest.first() else {
+          break;
+        };
+        if first == b'\r' {
+          if rest.get(1) == Some(&b'\n') {
+            let end_of_head = at.wrapping_add(2);
+            let Some(block) = input.get(..end_of_head) else {
+              return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
+            };
+            return Ok(Some((
+              end_of_head,
+              HeadView::new(block, start_line_end as u32, field_count, key, None),
+            )));
           }
-          LineEnd::Partial => break,
-          LineEnd::Bare(offset) => return Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
+          if rest.len() == 1 {
+            break;
+          }
+          return Err(malformed(at, BARE_CR_OR_LF));
         }
+        if first == b'\n' {
+          return Err(malformed(at, BARE_CR_OR_LF));
+        }
+        if usize::from(field_count) >= MAX_HEADERS {
+          return finish_overflow_from_buffer(bounded, input.len(), at);
+        }
+
+        let name_len = scan.skip_tchar(rest);
+        if name_len == 0 || rest.get(name_len) != Some(&b':') {
+          return finish_invalid_from_buffer(bounded, input.len(), at, field_count == 0);
+        }
+
+        let after_colon = rest.get(name_len.wrapping_add(1)..).unwrap_or_default();
+        let lead_ows = swar::skip_ows_fast(after_colon);
+        let val_offset = name_len.wrapping_add(1).wrapping_add(lead_ows);
+        let val_rest = rest.get(val_offset..).unwrap_or_default();
+        let val_raw_len = scan.skip_field_content(val_rest);
+        let after_val = val_rest.get(val_raw_len..).unwrap_or_default();
+        if !matches!(after_val, [b'\r', b'\n', ..]) {
+          return finish_invalid_from_buffer(bounded, input.len(), at, field_count == 0);
+        }
+
+        let mut val_len = val_raw_len;
+        if val_len > 0 && matches!(val_rest.get(val_len.wrapping_sub(1)), Some(b' ' | b'\t')) {
+          while val_len > 0 && matches!(val_rest.get(val_len.wrapping_sub(1)), Some(b' ' | b'\t')) {
+            val_len = val_len.wrapping_sub(1);
+          }
+        }
+
+        let name = rest.get(..name_len).unwrap_or_default();
+        let value = val_rest.get(..val_len).unwrap_or_default();
+        let value_at = at.wrapping_add(val_offset);
+        record_key_field(
+          name,
+          value,
+          FieldSpan::from_bounded(value_at, val_len),
+          &mut key,
+        );
+        field_count = field_count.wrapping_add(1);
+        at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
       }
 
       if input.len() >= MAX_HEAD_BYTES {
@@ -458,64 +612,91 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
             "head does not end with an empty line",
           ));
         };
-        let (body, end) = match delimit_line_scan(scan, rest) {
-          LineEnd::Crlf { body, end } => (body, end),
-          LineEnd::Partial => {
+        let Some(&first) = rest.first() else {
+          return Err(malformed(
+            head.len(),
+            "head does not end with an empty line",
+          ));
+        };
+        if first == b'\r' {
+          if rest.get(1) == Some(&b'\n') {
+            let end_of_head = at.wrapping_add(2);
+            if end_of_head != head.len() {
+              return Err(malformed(end_of_head, "trailing bytes after the head"));
+            }
+            return Ok(HeadView::new(
+              head,
+              start_line_end as u32,
+              field_count,
+              key,
+              None,
+            ));
+          }
+          if rest.len() == 1 {
             return Err(malformed(
               head.len(),
               "head does not end with an empty line",
             ));
           }
-          LineEnd::Bare(offset) => return Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
-        };
+          return Err(malformed(at, BARE_CR_OR_LF));
+        }
+        if first == b'\n' {
+          return Err(malformed(at, BARE_CR_OR_LF));
+        }
+        if usize::from(field_count) >= MAX_HEADERS {
+          return finish_overflow_head_block(head, at);
+        }
 
-        if body.is_empty() {
-          let end_of_head = at.saturating_add(end);
-          if end_of_head != head.len() {
-            return Err(malformed(end_of_head, "trailing bytes after the head"));
+        let name_len = scan.skip_tchar(rest);
+        if name_len == 0 || rest.get(name_len) != Some(&b':') {
+          return finish_invalid_head_block(head, at, field_count == 0);
+        }
+
+        let after_colon = rest.get(name_len.wrapping_add(1)..).unwrap_or_default();
+        let lead_ows = swar::skip_ows_fast(after_colon);
+        let val_offset = name_len.wrapping_add(1).wrapping_add(lead_ows);
+        let val_rest = rest.get(val_offset..).unwrap_or_default();
+        let val_raw_len = scan.skip_field_content(val_rest);
+        let after_val = val_rest.get(val_raw_len..).unwrap_or_default();
+        if !matches!(after_val, [b'\r', b'\n', ..]) {
+          return finish_invalid_head_block(head, at, field_count == 0);
+        }
+
+        let mut val_len = val_raw_len;
+        if val_len > 0 && matches!(val_rest.get(val_len.wrapping_sub(1)), Some(b' ' | b'\t')) {
+          while val_len > 0 && matches!(val_rest.get(val_len.wrapping_sub(1)), Some(b' ' | b'\t')) {
+            val_len = val_len.wrapping_sub(1);
           }
-          let Ok(start_line_end) = u32::try_from(start_line_end) else {
-            return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
-          };
-          return Ok(HeadView::new(head, start_line_end, field_count, key, None));
         }
 
-        field_count = field_count.saturating_add(1);
-        if usize::from(field_count) > MAX_HEADERS {
-          return Err(H1Error::TooManyHeaders(MAX_HEADERS));
-        }
-        scan_field(scan, body, at, field_count == 1, &mut key)?;
-        at = at.saturating_add(end);
+        let name = rest.get(..name_len).unwrap_or_default();
+        let value = val_rest.get(..val_len).unwrap_or_default();
+        let value_at = at.wrapping_add(val_offset);
+        record_key_field(
+          name,
+          value,
+          FieldSpan::from_bounded(value_at, val_len),
+          &mut key,
+        );
+        field_count = field_count.wrapping_add(1);
+        at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
       }
     }
   }
 
-  swar::dispatch(ScanHead { head })
+  if head.len() < 64 {
+    swar::dispatch_baseline(ScanHead { head })
+  } else {
+    swar::dispatch(ScanHead { head })
+  }
 }
 
-/// Validates one field line and folds it into `key`. `at` is the offset of the
-/// line within the head block, so every offset this reports is absolute there.
-///
-/// The grammar itself is `super::validate_field_line_scan`, which shares its
-/// rules with the body's trailer section (RFC 9112 §7.1.2); what is left here
-/// is the span recording that only a head needs.
-#[inline(always)]
-fn scan_field<S: Scan>(
-  scan: S,
-  body: &[u8],
-  at: usize,
-  first: bool,
-  key: &mut KeyFields,
-) -> Result<(), H1Error> {
-  let field = validate_field_line_scan(scan, body, at, first)?;
-
-  let value_at = at.saturating_add(field.value_at);
-  let Some(span) = FieldSpan::new(value_at, field.value.len()) else {
-    return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
-  };
-
-  record_key_field(field.name, field.value, span, key);
-  Ok(())
+/// Outlined accumulator for RFC 9110 §10.1.1 `Expect` so rare `Expect` parsing
+/// stays out of the hot SIMD head-scanning loop.
+#[cold]
+#[inline(never)]
+fn push_expect_cold(key: &mut KeyFields, value: &[u8]) {
+  key.expect.push(value);
 }
 
 /// Outlined multi-token parser for RFC 9110 §7.6.1 `Connection = #connection-option`
@@ -554,9 +735,9 @@ fn fold_connection_options_slow(key: &mut KeyFields, value: &[u8]) {
           }
           let option = value.get(start..end).unwrap_or_default();
           match option.len() {
-            5 if eq_ignore_ascii(option, "close") => key.connection_close = true,
-            7 if eq_ignore_ascii(option, "upgrade") => key.connection_upgrade = true,
-            10 if eq_ignore_ascii(option, "keep-alive") => key.connection_keep_alive = true,
+            5 if swar::eq_ascii_close(option) => key.connection_close = true,
+            7 if swar::eq_ascii_upgrade(option) => key.connection_upgrade = true,
+            10 if swar::eq_ascii_keep_alive(option) => key.connection_keep_alive = true,
             _ => {}
           }
         }
@@ -587,11 +768,11 @@ fn fold_connection_options_slow(key: &mut KeyFields, value: &[u8]) {
 fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
   // Fast path for the two single-token values that dominate real traffic.
   match value.len() {
-    5 if eq_ignore_ascii(value, "close") => {
+    5 if swar::eq_ascii_close(value) => {
       key.connection_close = true;
       return;
     }
-    10 if eq_ignore_ascii(value, "keep-alive") => {
+    10 if swar::eq_ascii_keep_alive(value) => {
       key.connection_keep_alive = true;
       return;
     }
@@ -606,29 +787,29 @@ fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
 /// Names are compared ASCII case-insensitively (RFC 9110 §5.1). Spans keep the
 /// FIRST line's value: a repeat is what the counts are for, and the value that
 /// decides framing is the one that arrived first.
-#[inline]
+#[inline(always)]
 pub(super) fn record_key_field(name: &[u8], value: &[u8], span: FieldSpan, key: &mut KeyFields) {
   // All six key field names have distinct byte lengths, so matching the length
   // first skips all case-insensitive comparisons on non-key headers.
   match name.len() {
-    4 if eq_ignore_ascii(name, "host") => {
+    4 if swar::eq_ascii_host(name) => {
       key.host.get_or_insert(span);
       key.host_count = key.host_count.saturating_add(1);
     }
-    6 if eq_ignore_ascii(name, "expect") => {
-      key.expect.push(value);
+    6 if swar::eq_ascii_expect(name) => {
+      push_expect_cold(key, value);
     }
-    7 if eq_ignore_ascii(name, "upgrade") => {
+    7 if swar::eq_ascii_upgrade(name) => {
       key.has_upgrade_field = true;
     }
-    10 if eq_ignore_ascii(name, "connection") => {
+    10 if swar::eq_ascii_connection(name) => {
       fold_connection_options(key, value);
     }
-    14 if eq_ignore_ascii(name, "content-length") => {
+    14 if swar::eq_ascii_content_length(name) => {
       key.content_length.get_or_insert(span);
       key.content_length_count = key.content_length_count.saturating_add(1);
     }
-    17 if eq_ignore_ascii(name, "transfer-encoding") => {
+    17 if swar::eq_ascii_transfer_encoding(name) => {
       key.transfer_encoding.get_or_insert(span);
       key.transfer_encoding_count = key.transfer_encoding_count.saturating_add(1);
     }

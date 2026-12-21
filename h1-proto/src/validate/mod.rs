@@ -439,6 +439,7 @@ where
 ///
 /// [`H1Error::Framing`] when the value is not `1*DIGIT`, or when it exceeds
 /// `u64::MAX` — an overflow is a framing error rather than a wrapped length.
+#[inline]
 pub fn parse_content_length(v: &[u8]) -> Result<u64, H1Error> {
   if v.is_empty() {
     return Err(H1Error::Framing("Content-Length is not 1*DIGIT"));
@@ -560,8 +561,11 @@ pub(crate) fn target_method_fault(method: &str, target: &Target<'_>) -> Option<&
 /// whitespace no part of the value) — the scan trims what it records, and the
 /// send side trims what a caller supplied, because that is what the recipient
 /// will read.
+#[inline]
 pub(crate) fn host_value_is_valid(value: &[u8]) -> bool {
-  value.is_empty() || core::str::from_utf8(value).is_ok_and(is_valid_authority)
+  value.is_empty()
+    || crate::head::swar::is_simple_host_authority(value)
+    || core::str::from_utf8(value).is_ok_and(is_valid_authority)
 }
 
 /// RFC 9112 §3.2: at most one `Host` field line, whose value is a valid

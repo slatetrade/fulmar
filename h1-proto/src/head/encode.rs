@@ -83,9 +83,6 @@ const COLON_SP: &[u8] = b": ";
 /// already applied those by the time a head is encoded.
 const OUTBOUND_VERSION: &[u8] = b"HTTP/1.1";
 
-/// Fixed-width `SP` array for direct array writes on the slice fast path.
-const SP_ARRAY: &[u8; 1] = b" ";
-
 /// Fixed-width `COLON_SP` array for direct array writes on the slice fast path.
 const COLON_SP_ARRAY: &[u8; 2] = b": ";
 
@@ -94,6 +91,10 @@ const CRLF_ARRAY: &[u8; 2] = b"\r\n";
 
 /// Fixed-width tail of every outbound request-line (`SP HTTP/1.1 CRLF`).
 const SP_VERSION_CRLF: &[u8; 11] = b" HTTP/1.1\r\n";
+
+/// Fixed-width literal for the overwhelmingly common `HTTP/1.1 200 OK\r\n`
+/// status-line.
+const STATUS_200_OK_LINE: &[u8; 17] = b"HTTP/1.1 200 OK\r\n";
 
 /// Sealed view of an immutable slice-backed `Headers` supplier.
 ///
@@ -544,62 +545,45 @@ pub(crate) const fn field_line_wire_len(name_len: usize, value_len: usize) -> us
     .saturating_add(CRLF.len())
 }
 
-/// Writes a fixed-size byte array at the front of `*rest`, advancing `*rest`.
+/// Writes one pre-validated outbound field line (`name: value\r\n`) into `rest`
+/// using a single outer line split so inner slice checks fold away cleanly.
 #[inline(always)]
-fn put_array<const N: usize>(rest: &mut &mut [u8], bytes: &[u8; N]) -> bool {
-  let current = core::mem::take(rest);
-  let Some((dst, tail)) = current.split_first_chunk_mut::<N>() else {
-    return false;
-  };
-  *dst = *bytes;
-  *rest = tail;
-  true
-}
-
-/// Copies a byte slice at the front of `*rest`, advancing `*rest`.
-#[inline(always)]
-fn put_slice(rest: &mut &mut [u8], bytes: &[u8]) -> bool {
-  let current = core::mem::take(rest);
-  let Some((dst, tail)) = current.split_at_mut_checked(bytes.len()) else {
-    return false;
-  };
-  if dst.len() != bytes.len() {
-    return false;
+fn write_field_line<'a>(rest: &'a mut [u8], name: &[u8], value: &[u8]) -> Option<&'a mut [u8]> {
+  let nlen = name.len();
+  let vlen = value.len();
+  let line_len = nlen.checked_add(vlen)?.checked_add(4)?;
+  let (line, tail) = rest.split_at_mut_checked(line_len)?;
+  let (n_dst, after_name) = line.split_at_mut_checked(nlen)?;
+  let (sep, after_sep) = after_name.split_first_chunk_mut::<2>()?;
+  let (v_dst, crlf) = after_sep.split_at_mut_checked(vlen)?;
+  let (end, _) = crlf.split_first_chunk_mut::<2>()?;
+  if n_dst.len() != nlen || v_dst.len() != vlen {
+    return None;
   }
-  dst.copy_from_slice(bytes);
-  *rest = tail;
-  true
+  n_dst.copy_from_slice(name);
+  *sep = *COLON_SP_ARRAY;
+  v_dst.copy_from_slice(value);
+  *end = *CRLF_ARRAY;
+  Some(tail)
 }
 
-/// Writes one pre-validated outbound field line (`name: value\r\n`).
-#[inline(always)]
-fn put_field_line(rest: &mut &mut [u8], name: &[u8], value: &[u8]) -> bool {
-  put_slice(rest, name)
-    && put_array(rest, COLON_SP_ARRAY)
-    && put_slice(rest, value)
-    && put_array(rest, CRLF_ARRAY)
-}
-
-/// Writes all pre-validated field lines in `slice` into `*rest`.
+/// Writes all pre-validated field lines in `slice` into `rest`, returning the
+/// remaining unwritten tail.
 #[inline]
-fn write_header_slice(slice: HeaderSlice<'_>, rest: &mut &mut [u8]) -> bool {
+fn write_header_slice<'a>(slice: HeaderSlice<'_>, mut rest: &'a mut [u8]) -> Option<&'a mut [u8]> {
   match slice.0 {
     HeaderSliceInner::Bytes(pairs) => {
       for &(name, value) in pairs {
-        if !put_field_line(rest, name.as_bytes(), value) {
-          return false;
-        }
+        rest = write_field_line(rest, name.as_bytes(), value)?;
       }
     }
     HeaderSliceInner::Str(pairs) => {
       for &(name, value) in pairs {
-        if !put_field_line(rest, name.as_bytes(), value.as_bytes()) {
-          return false;
-        }
+        rest = write_field_line(rest, name.as_bytes(), value.as_bytes())?;
       }
     }
   }
-  true
+  Some(rest)
 }
 
 /// Writes one field section: a `field-line` per pair, in the order supplied,
@@ -757,11 +741,12 @@ pub(crate) fn encode_request_head_slice(
 
   let method_bytes = method.as_bytes();
   let target_bytes = target_text.as_bytes();
-  let need = method_bytes
+  let start_len = method_bytes
     .len()
-    .saturating_add(SP_ARRAY.len())
+    .saturating_add(1)
     .saturating_add(target_bytes.len())
-    .saturating_add(SP_VERSION_CRLF.len())
+    .saturating_add(SP_VERSION_CRLF.len());
+  let need = start_len
     .saturating_add(prepared.fields_len)
     .saturating_add(CRLF_ARRAY.len());
   let have = out.len();
@@ -769,18 +754,43 @@ pub(crate) fn encode_request_head_slice(
     return Err(Error::BufferTooSmall { need, have });
   }
 
-  let mut rest = out;
-  let ok = put_slice(&mut rest, method_bytes)
-    && put_array(&mut rest, SP_ARRAY)
-    && put_slice(&mut rest, target_bytes)
-    && put_array(&mut rest, SP_VERSION_CRLF)
-    && write_header_slice(prepared.slice, &mut rest)
-    && put_array(&mut rest, CRLF_ARRAY);
-  let written = have.saturating_sub(rest.len());
-  if !ok || written != need {
+  let Some(dst) = out.get_mut(..need) else {
+    return Err(Error::BufferTooSmall { need, have });
+  };
+  let Some((start_dst, rest)) = dst.split_at_mut_checked(start_len) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((m_dst, after_m)) = start_dst.split_at_mut_checked(method_bytes.len()) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((sp_dst, after_sp)) = after_m.split_first_chunk_mut::<1>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((t_dst, after_t)) = after_sp.split_at_mut_checked(target_bytes.len()) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((ver_dst, _)) = after_t.split_first_chunk_mut::<11>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  if m_dst.len() != method_bytes.len() || t_dst.len() != target_bytes.len() {
     return Err(Error::InvalidState(DRIFTED));
   }
-  Ok(written)
+  m_dst.copy_from_slice(method_bytes);
+  *sp_dst = *b" ";
+  t_dst.copy_from_slice(target_bytes);
+  *ver_dst = *SP_VERSION_CRLF;
+
+  let Some(tail) = write_header_slice(prepared.slice, rest) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((end_crlf, left)) = tail.split_first_chunk_mut::<2>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  *end_crlf = *CRLF_ARRAY;
+  if !left.is_empty() {
+    return Err(Error::InvalidState(DRIFTED));
+  }
+  Ok(need)
 }
 
 /// Monomorphized response-head emission routine for [`two_pass`].
@@ -855,10 +865,44 @@ pub(crate) fn encode_status_head_slice(
   prepared: PreparedSlice<'_>,
   out: &mut [u8],
 ) -> Result<usize, Error> {
+  if code == 200 && reason == b"OK" {
+    if let Some(detail) = prepared.fault {
+      return Err(H1Error::Malformed(detail).into());
+    }
+    let need = STATUS_200_OK_LINE
+      .len()
+      .saturating_add(prepared.fields_len)
+      .saturating_add(CRLF_ARRAY.len());
+    let have = out.len();
+    if need > have {
+      return Err(Error::BufferTooSmall { need, have });
+    }
+    let Some(dst) = out.get_mut(..need) else {
+      return Err(Error::BufferTooSmall { need, have });
+    };
+    let Some((line_dst, rest)) = dst.split_first_chunk_mut::<17>() else {
+      return Err(Error::InvalidState(DRIFTED));
+    };
+    *line_dst = *STATUS_200_OK_LINE;
+    let Some(tail) = write_header_slice(prepared.slice, rest) else {
+      return Err(Error::InvalidState(DRIFTED));
+    };
+    let Some((end_crlf, left)) = tail.split_first_chunk_mut::<2>() else {
+      return Err(Error::InvalidState(DRIFTED));
+    };
+    *end_crlf = *CRLF_ARRAY;
+    if !left.is_empty() {
+      return Err(Error::InvalidState(DRIFTED));
+    }
+    return Ok(need);
+  }
+
   let Some([d0, d1, d2]) = status_digits(code) else {
     return Err(Error::InvalidState("status code out of range"));
   };
-  check_reason(reason)?;
+  if !reason.is_empty() {
+    check_reason(reason)?;
+  }
   if let Some(detail) = prepared.fault {
     return Err(H1Error::Malformed(detail).into());
   }
@@ -866,10 +910,11 @@ pub(crate) fn encode_status_head_slice(
   let status_prefix = [
     b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'1', b' ', d0, d1, d2, b' ',
   ];
-  let need = status_prefix
+  let start_len = status_prefix
     .len()
     .saturating_add(reason.len())
-    .saturating_add(CRLF_ARRAY.len())
+    .saturating_add(CRLF_ARRAY.len());
+  let need = start_len
     .saturating_add(prepared.fields_len)
     .saturating_add(CRLF_ARRAY.len());
   let have = out.len();
@@ -877,17 +922,36 @@ pub(crate) fn encode_status_head_slice(
     return Err(Error::BufferTooSmall { need, have });
   }
 
-  let mut rest = out;
-  let ok = put_array(&mut rest, &status_prefix)
-    && put_slice(&mut rest, reason)
-    && put_array(&mut rest, CRLF_ARRAY)
-    && write_header_slice(prepared.slice, &mut rest)
-    && put_array(&mut rest, CRLF_ARRAY);
-  let written = have.saturating_sub(rest.len());
-  if !ok || written != need {
+  let Some(dst) = out.get_mut(..need) else {
+    return Err(Error::BufferTooSmall { need, have });
+  };
+  let Some((prefix_dst, after_prefix)) = dst.split_first_chunk_mut::<13>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((reason_dst, after_reason)) = after_prefix.split_at_mut_checked(reason.len()) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((line_crlf, rest)) = after_reason.split_first_chunk_mut::<2>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  if reason_dst.len() != reason.len() {
     return Err(Error::InvalidState(DRIFTED));
   }
-  Ok(written)
+  *prefix_dst = status_prefix;
+  reason_dst.copy_from_slice(reason);
+  *line_crlf = *CRLF_ARRAY;
+
+  let Some(tail) = write_header_slice(prepared.slice, rest) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((end_crlf, left)) = tail.split_first_chunk_mut::<2>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  *end_crlf = *CRLF_ARRAY;
+  if !left.is_empty() {
+    return Err(Error::InvalidState(DRIFTED));
+  }
+  Ok(need)
 }
 
 /// Encodes a fixed prefix followed by a pre-validated immutable slice field
@@ -909,15 +973,28 @@ pub(crate) fn encode_prefixed_section_slice(
     return Err(Error::BufferTooSmall { need, have });
   }
 
-  let mut rest = out;
-  let ok = put_slice(&mut rest, prefix)
-    && write_header_slice(prepared.slice, &mut rest)
-    && put_array(&mut rest, CRLF_ARRAY);
-  let written = have.saturating_sub(rest.len());
-  if !ok || written != need {
+  let Some(dst) = out.get_mut(..need) else {
+    return Err(Error::BufferTooSmall { need, have });
+  };
+  let Some((prefix_dst, rest)) = dst.split_at_mut_checked(prefix.len()) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  if prefix_dst.len() != prefix.len() {
     return Err(Error::InvalidState(DRIFTED));
   }
-  Ok(written)
+  prefix_dst.copy_from_slice(prefix);
+
+  let Some(tail) = write_header_slice(prepared.slice, rest) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((end_crlf, left)) = tail.split_first_chunk_mut::<2>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  *end_crlf = *CRLF_ARRAY;
+  if !left.is_empty() {
+    return Err(Error::InvalidState(DRIFTED));
+  }
+  Ok(need)
 }
 
 /// The text of a request-target, checked against the form the caller declared.
@@ -934,7 +1011,8 @@ fn check_target<'a>(target: &Target<'a>) -> Result<&'a str, H1Error> {
   // `parse_target` on every mismatch so every diagnostic stays identical.
   match *target {
     Target::Origin { path_and_query }
-      if path_and_query.starts_with('/') && is_valid_path_and_query(path_and_query) =>
+      if swar::is_origin_fast_bytes(path_and_query.as_bytes())
+        || (path_and_query.starts_with('/') && is_valid_path_and_query(path_and_query)) =>
     {
       return Ok(path_and_query);
     }
@@ -984,7 +1062,19 @@ fn check_reason(reason: &[u8]) -> Result<(), H1Error> {
 /// refusing to parse one would be inventing a framing fault out of a semantic
 /// one. A SENDER has no such excuse: it chooses the number, and this core will
 /// not put a code on the wire that no recipient can classify.
+#[inline]
 fn status_digits(code: u16) -> Option<[u8; 3]> {
+  match code {
+    100 => return Some(*b"100"),
+    101 => return Some(*b"101"),
+    200 => return Some(*b"200"),
+    204 => return Some(*b"204"),
+    304 => return Some(*b"304"),
+    400 => return Some(*b"400"),
+    404 => return Some(*b"404"),
+    500 => return Some(*b"500"),
+    _ => {}
+  }
   if !(100..=599).contains(&code) {
     return None;
   }

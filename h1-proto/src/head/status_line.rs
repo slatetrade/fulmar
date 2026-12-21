@@ -78,28 +78,49 @@ pub(crate) fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> 
 
 /// Parses an already CRLF-delimited status-line body (without its trailing
 /// CRLF).
+#[inline]
 pub(crate) fn parse_status_line_body(body: &[u8]) -> Result<StatusLine<'_>, H1Error> {
-  // The version opens the line, so its own offsets are already line offsets.
-  let Some((version_bytes, after_version)) = split_before_sp(body) else {
-    return Err(malformed(
-      body.len(),
-      "status-line has no SP after the HTTP-version",
-    ));
-  };
-  let version = parse_version(version_bytes, 0)?;
+  if body == b"HTTP/1.1 200 OK" {
+    return Ok(StatusLine {
+      version: Version::Http11,
+      code: 200,
+      reason: b"OK",
+    });
+  }
 
-  let code_at = version_bytes.len().saturating_add(1);
+  // The version opens the line, so its own offsets are already line offsets.
+  let (version, after_version, code_at) = if let Some(rest) = body.strip_prefix(b"HTTP/1.1 ") {
+    (Version::Http11, rest, 9usize)
+  } else if let Some(rest) = body.strip_prefix(b"HTTP/1.0 ") {
+    (Version::Http10, rest, 9usize)
+  } else {
+    let Some((version_bytes, after_version)) = split_before_sp(body) else {
+      return Err(malformed(
+        body.len(),
+        "status-line has no SP after the HTTP-version",
+      ));
+    };
+    let version = parse_version(version_bytes, 0)?;
+    (
+      version,
+      after_version,
+      version_bytes.len().saturating_add(1),
+    )
+  };
+
   let (code, reason) = parse_code(after_version, code_at)?;
 
   // §4 `reason-phrase = 1*( HTAB / SP / VCHAR / obs-text )`, which the
   // status-line makes optional — an empty phrase after the mandatory SP is a
   // complete status-line, not a truncated one.
-  let reason_at = code_at.saturating_add(CODE_LEN).saturating_add(1);
-  if let Err(offset) = validate_field_value(reason) {
-    return Err(malformed(
-      reason_at.saturating_add(offset),
-      "control byte in the reason-phrase",
-    ));
+  if !reason.is_empty() {
+    let reason_at = code_at.saturating_add(CODE_LEN).saturating_add(1);
+    if let Err(offset) = validate_field_value(reason) {
+      return Err(malformed(
+        reason_at.saturating_add(offset),
+        "control byte in the reason-phrase",
+      ));
+    }
   }
 
   Ok(StatusLine {

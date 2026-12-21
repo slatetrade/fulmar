@@ -211,23 +211,6 @@ const HEAD: &str = "HEAD";
 /// RFC 9110 §7.6.1 `Connection`, and RFC 9112 §9.6's `close` option.
 const CONNECTION: &str = "Connection";
 
-/// RFC 9110 §7.2 `Host`, which RFC 9112 §3.2 makes a client MUST on every
-/// HTTP/1.1 request.
-const HOST: &str = "Host";
-
-/// RFC 9110 §7.8 `Upgrade`, and the `upgrade` connection option §7.8 requires
-/// beside it. Reduced here rather than in `connection::tunnel` so that the
-/// handshake decisions come out of the SAME walk as the framing ones — see
-/// [`Declared`].
-const UPGRADE: &str = "Upgrade";
-/// RFC 9110 §10.1.1.
-const EXPECT: &str = "Expect";
-
-/// RFC 9110 §10.1.4 `TE`. The constants for it say `TE_FIELD` in full, because
-/// [`TE_WITHOUT_CHUNKED`] and [`TE_NEEDS_HTTP_11`] are about
-/// `Transfer-Encoding`.
-const TE_FIELD: &str = "TE";
-
 /// The `upgrade` connection option, as a token to look for in a caller's
 /// `Connection` list.
 const UPGRADE_OPTION: &str = "upgrade";
@@ -241,12 +224,6 @@ const CLOSE: &[u8] = b"close";
 
 /// The same option as a token to look for in a caller's list (RFC 9112 §9.6).
 const CLOSE_OPTION: &str = "close";
-
-/// RFC 9110 §8.6.
-const CONTENT_LENGTH: &str = "content-length";
-
-/// RFC 9112 §6.1.
-const TRANSFER_ENCODING: &str = "transfer-encoding";
 
 /// A client holds ONE exchange of its own in flight (RFC 9112 §9.3.2 — this end
 /// does not pipeline its requests), so a second open before the first is
@@ -1956,23 +1933,24 @@ fn reduce_key_field_cold(declared: &mut Declared, name_len: usize, value: &[u8])
 /// distinct lengths (2, 4, 6, 7, 10, 14, 17).
 #[inline]
 fn reduce_field(declared: &mut Declared, name: &[u8], value: &[u8]) {
+  use crate::head::swar;
   match name.len() {
-    2 if eq_ignore_ascii(name, TE_FIELD) => reduce_key_field_cold(declared, 2, value),
-    4 if eq_ignore_ascii(name, HOST) => reduce_key_field_cold(declared, 4, value),
-    6 if eq_ignore_ascii(name, EXPECT) => reduce_key_field_cold(declared, 6, value),
-    7 if eq_ignore_ascii(name, UPGRADE) => reduce_key_field_cold(declared, 7, value),
-    10 if eq_ignore_ascii(name, CONNECTION) => {
+    2 if swar::eq_ascii_te(name) => reduce_key_field_cold(declared, 2, value),
+    4 if swar::eq_ascii_host(name) => reduce_key_field_cold(declared, 4, value),
+    6 if swar::eq_ascii_expect(name) => reduce_key_field_cold(declared, 6, value),
+    7 if swar::eq_ascii_upgrade(name) => reduce_key_field_cold(declared, 7, value),
+    10 if swar::eq_ascii_connection(name) => {
       // PARSE, then derive — never the reverse. §7.6.1's `connection-option` is
       // a bare token, so exact `close` and `keep-alive` single-token values
       // resolve inline while all other values go through `reduce_connection`.
       match value.len() {
-        5 if eq_ignore_ascii(value, CLOSE_OPTION) => declared.close = true,
-        10 if eq_ignore_ascii(value, "keep-alive") => {}
+        5 if swar::eq_ascii_close(value) => declared.close = true,
+        10 if swar::eq_ascii_keep_alive(value) => {}
         _ => reduce_connection(declared, value),
       }
     }
-    14 if eq_ignore_ascii(name, CONTENT_LENGTH) => reduce_key_field_cold(declared, 14, value),
-    17 if eq_ignore_ascii(name, TRANSFER_ENCODING) => reduce_key_field_cold(declared, 17, value),
+    14 if swar::eq_ascii_content_length(name) => reduce_key_field_cold(declared, 14, value),
+    17 if swar::eq_ascii_transfer_encoding(name) => reduce_key_field_cold(declared, 17, value),
     _ => {}
   }
 }
@@ -2053,13 +2031,22 @@ pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, 
       declared: &'d mut Declared,
     }
 
+    struct PrepareOut<'a> {
+      prepared: PreparedSlice<'a>,
+      host_first: Option<&'a [u8]>,
+      cl_first: Option<&'a [u8]>,
+    }
+
     impl<'a> crate::head::swar::WithScan for PrepareSlice<'a, '_> {
-      type Output = PreparedSlice<'a>;
+      type Output = PrepareOut<'a>;
 
       #[inline(always)]
-      fn call<S: crate::head::swar::Scan>(self, scan: S) -> PreparedSlice<'a> {
+      fn call<S: crate::head::swar::Scan>(self, scan: S) -> PrepareOut<'a> {
+        use crate::head::swar;
         let mut fault = None;
         let mut fields_len = 0usize;
+        let mut host_first: Option<&'a [u8]> = None;
+        let mut cl_first: Option<&'a [u8]> = None;
         let declared = self.declared;
         self.slice.for_each_pair(|name, value| {
           let name_bytes = name.as_bytes();
@@ -2070,17 +2057,52 @@ pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, 
           }
           fields_len =
             fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
-          reduce_field(declared, name_bytes, value);
+          // Record `Host` and `Content-Length` inline and defer their value
+          // validation until after the SIMD region exits, keeping the common
+          // request/response loops completely free of out-of-line cold calls
+          // and vector register spills.
+          match name_bytes.len() {
+            2 if swar::eq_ascii_te(name_bytes) => reduce_key_field_cold(declared, 2, value),
+            4 if swar::eq_ascii_host(name_bytes) => {
+              declared.host_lines = declared.host_lines.saturating_add(1);
+              if declared.host_lines == 1 {
+                host_first = Some(value);
+              }
+            }
+            6 if swar::eq_ascii_expect(name_bytes) => reduce_key_field_cold(declared, 6, value),
+            7 if swar::eq_ascii_upgrade(name_bytes) => reduce_key_field_cold(declared, 7, value),
+            10 if swar::eq_ascii_connection(name_bytes) => match value.len() {
+              5 if swar::eq_ascii_close(value) => declared.close = true,
+              10 if swar::eq_ascii_keep_alive(value) => {}
+              _ => reduce_connection(declared, value),
+            },
+            14 if swar::eq_ascii_content_length(name_bytes) => {
+              declared.content_length_lines = declared.content_length_lines.saturating_add(1);
+              if declared.content_length_lines == 1 {
+                cl_first = Some(value);
+              } else {
+                declared.length_not_single = true;
+              }
+            }
+            17 if swar::eq_ascii_transfer_encoding(name_bytes) => {
+              reduce_key_field_cold(declared, 17, value);
+            }
+            _ => {}
+          }
         });
-        PreparedSlice {
-          slice: self.slice,
-          fault,
-          fields_len,
+        PrepareOut {
+          prepared: PreparedSlice {
+            slice: self.slice,
+            fault,
+            fields_len,
+          },
+          host_first,
+          cl_first,
         }
       }
     }
 
-    let prepared = if slice.count() <= 2 {
+    let out = if slice.count() <= 2 {
       crate::head::swar::dispatch_baseline(PrepareSlice {
         slice,
         declared: &mut declared,
@@ -2091,7 +2113,20 @@ pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, 
         declared: &mut declared,
       })
     };
-    Some(prepared)
+    if declared.host_lines == 1
+      && let Some(host_val) = out.host_first
+    {
+      declared.host_invalid = !host_value_is_valid(crate::head::swar::trim_ows_fast(host_val));
+    }
+    if declared.content_length_lines == 1
+      && let Some(cl_val) = out.cl_first
+    {
+      match parse_content_length(crate::head::swar::trim_ows_fast(cl_val)) {
+        Ok(length) => declared.length = Some(length),
+        Err(_) => declared.length_not_single = true,
+      }
+    }
+    Some(out.prepared)
   } else {
     headers.for_each(&mut |name, value| {
       let name = name.as_bytes();

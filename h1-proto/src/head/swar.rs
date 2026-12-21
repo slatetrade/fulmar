@@ -27,6 +27,9 @@ const CR_SPLAT: u64 = 0x0D0D_0D0D_0D0D_0D0D;
 /// Splat of LF (`0x0A`) across all eight byte lanes of a `u64`.
 const LF_SPLAT: u64 = 0x0A0A_0A0A_0A0A_0A0A;
 
+/// Splat of `:` (`0x3A`) across all eight byte lanes of a `u64`.
+const COLON_SPLAT: u64 = 0x3A3A_3A3A_3A3A_3A3A;
+
 /// Builds a 256-entry `[bool; 256]` lookup table from
 /// `crate::grammar::is_token_byte` without slice indexing so the table stays
 /// derived from the single source of truth under `clippy::indexing_slicing`.
@@ -57,6 +60,335 @@ macro_rules! build_tchar_lut {
 const TCHAR_LUT: [bool; 256] = build_tchar_lut!(
   0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
 );
+
+/// Returns `true` iff `b` is a literal RFC 3986 `reg-name` byte
+/// (`unreserved / sub-delims`, excluding `%` so percent-encoded hosts fall
+/// back to the full validator).
+const fn is_reg_name_fast_byte(b: u8) -> bool {
+  b.is_ascii_alphanumeric()
+    || matches!(
+      b,
+      b'-'
+        | b'.'
+        | b'_'
+        | b'~'
+        | b'!'
+        | b'$'
+        | b'&'
+        | b'\''
+        | b'('
+        | b')'
+        | b'*'
+        | b'+'
+        | b','
+        | b';'
+        | b'='
+    )
+}
+
+/// Returns `true` iff `b` is a literal RFC 3986 `query` byte
+/// (`pchar / "/" / "?"`, excluding `%` so percent-encoded targets fall back to
+/// the full validator).
+///
+/// Every byte after the leading `/` of an origin-form request-target without
+/// `%` is valid iff every byte belongs to this set: bytes before the first `?`
+/// are `PATH` (a subset of `QUERY`), and the first `?` transitions to `QUERY`.
+const fn is_origin_fast_byte(b: u8) -> bool {
+  is_reg_name_fast_byte(b) || matches!(b, b':' | b'@' | b'/' | b'?')
+}
+
+/// Builds a 256-entry `[bool; 256]` lookup table from a `const fn(u8) -> bool`.
+macro_rules! build_byte_lut {
+  ($pred:ident, $($hi:expr),* $(,)?) => {[
+    $(
+      $pred($hi | 0x0),
+      $pred($hi | 0x1),
+      $pred($hi | 0x2),
+      $pred($hi | 0x3),
+      $pred($hi | 0x4),
+      $pred($hi | 0x5),
+      $pred($hi | 0x6),
+      $pred($hi | 0x7),
+      $pred($hi | 0x8),
+      $pred($hi | 0x9),
+      $pred($hi | 0xA),
+      $pred($hi | 0xB),
+      $pred($hi | 0xC),
+      $pred($hi | 0xD),
+      $pred($hi | 0xE),
+      $pred($hi | 0xF),
+    )*
+  ]};
+}
+
+/// 256-byte lookup table for literal RFC 3986 `reg-name` bytes.
+const REG_NAME_LUT: [bool; 256] = build_byte_lut!(
+  is_reg_name_fast_byte,
+  0x00,
+  0x10,
+  0x20,
+  0x30,
+  0x40,
+  0x50,
+  0x60,
+  0x70,
+  0x80,
+  0x90,
+  0xA0,
+  0xB0,
+  0xC0,
+  0xD0,
+  0xE0,
+  0xF0,
+);
+
+/// 256-byte lookup table for literal RFC 3986 `origin-form` tail bytes.
+const ORIGIN_FAST_LUT: [bool; 256] = build_byte_lut!(
+  is_origin_fast_byte,
+  0x00,
+  0x10,
+  0x20,
+  0x30,
+  0x40,
+  0x50,
+  0x60,
+  0x70,
+  0x80,
+  0x90,
+  0xA0,
+  0xB0,
+  0xC0,
+  0xD0,
+  0xE0,
+  0xF0,
+);
+
+/// Fast lookup in [`REG_NAME_LUT`].
+#[inline(always)]
+fn is_reg_name_lut(b: u8) -> bool {
+  REG_NAME_LUT.get(usize::from(b)).copied().unwrap_or(false)
+}
+
+/// Fast lookup in [`ORIGIN_FAST_LUT`].
+#[inline(always)]
+fn is_origin_lut(b: u8) -> bool {
+  ORIGIN_FAST_LUT
+    .get(usize::from(b))
+    .copied()
+    .unwrap_or(false)
+}
+
+/// Returns `true` if `bytes` is a provably valid RFC 9112 §3.2.1 `origin-form`
+/// request-target with no `%`-escapes. Returns `false` for invalid targets AND
+/// for valid targets containing `%XX` escapes (callers fall back to
+/// `is_valid_path_and_query`).
+#[inline]
+pub(crate) fn is_origin_fast_bytes(bytes: &[u8]) -> bool {
+  let Some((&first, tail)) = bytes.split_first() else {
+    return false;
+  };
+  if first != b'/' {
+    return false;
+  }
+  let (quads, rem) = tail.as_chunks::<4>();
+  for &[a, b, c, d] in quads {
+    if !(is_origin_lut(a) & is_origin_lut(b) & is_origin_lut(c) & is_origin_lut(d)) {
+      return false;
+    }
+  }
+  for &b in rem {
+    if !is_origin_lut(b) {
+      return false;
+    }
+  }
+  true
+}
+
+/// Returns `true` if `bytes` is a provably valid non-empty RFC 3986 §3.2.2
+/// `reg-name [":" *DIGIT]` authority with no `%`-escapes or IP-literals.
+/// Returns `false` for empty/invalid inputs AND for IPv6 or `%XX` authorities
+/// (callers fall back to `is_valid_authority`).
+#[inline]
+pub(crate) fn is_simple_host_authority(bytes: &[u8]) -> bool {
+  if bytes.is_empty() {
+    return false;
+  }
+  let (quads, rem) = bytes.as_chunks::<4>();
+  let mut pos = 0usize;
+  for &[a, b, c, d] in quads {
+    if !(is_reg_name_lut(a) & is_reg_name_lut(b) & is_reg_name_lut(c) & is_reg_name_lut(d)) {
+      let stop = if !is_reg_name_lut(a) {
+        pos
+      } else if !is_reg_name_lut(b) {
+        pos.wrapping_add(1)
+      } else if !is_reg_name_lut(c) {
+        pos.wrapping_add(2)
+      } else {
+        pos.wrapping_add(3)
+      };
+      return stop > 0
+        && bytes.get(stop) == Some(&b':')
+        && bytes
+          .get(stop.wrapping_add(1)..)
+          .is_some_and(|port| port.iter().all(u8::is_ascii_digit));
+    }
+    pos = pos.wrapping_add(4);
+  }
+  for &b in rem {
+    if !is_reg_name_lut(b) {
+      return pos > 0
+        && b == b':'
+        && bytes
+          .get(pos.wrapping_add(1)..)
+          .is_some_and(|port| port.iter().all(u8::is_ascii_digit));
+    }
+    pos = pos.wrapping_add(1);
+  }
+  true
+}
+
+/// Skips leading RFC 9110 §5.6.3 OWS (SP/HTAB) with an inline fast path for
+/// the overwhelmingly common 0- or 1-space prefix.
+#[inline(always)]
+pub(crate) fn skip_ows_fast(bytes: &[u8]) -> usize {
+  match bytes {
+    [b' ', b, ..] if *b != b' ' && *b != b'\t' => 1,
+    [b, ..] if *b != b' ' && *b != b'\t' => 0,
+    [] => 0,
+    _ => skip_ows_slow(bytes),
+  }
+}
+
+/// Outlined fallback for multi-byte or HTAB-leading OWS runs.
+#[cold]
+#[inline(never)]
+fn skip_ows_slow(bytes: &[u8]) -> usize {
+  bytes
+    .iter()
+    .position(|&b| b != b' ' && b != b'\t')
+    .unwrap_or(bytes.len())
+}
+
+/// Trims leading and trailing RFC 9110 §5.6.3 OWS (SP/HTAB) inline with a fast
+/// path for the common 0/1 leading space and 0 trailing spaces.
+#[inline(always)]
+pub(crate) fn trim_ows_fast(bytes: &[u8]) -> &[u8] {
+  let lead = skip_ows_fast(bytes);
+  let mut trimmed = bytes.get(lead..).unwrap_or_default();
+  if matches!(trimmed.last(), Some(b' ' | b'\t')) {
+    while let Some((&b, init)) = trimmed.split_last() {
+      if b != b' ' && b != b'\t' {
+        break;
+      }
+      trimmed = init;
+    }
+  }
+  trimmed
+}
+
+/// Fast ASCII case-insensitive equality against `"te"` (exact 2 bytes).
+#[inline(always)]
+pub(crate) fn eq_ascii_te(bytes: &[u8]) -> bool {
+  bytes.len() == 2
+    && bytes
+      .first_chunk::<2>()
+      .is_some_and(|c| (u16::from_le_bytes(*c) | 0x2020) == u16::from_le_bytes(*b"te"))
+}
+
+/// Fast ASCII case-insensitive equality against `"host"` (exact 4 bytes).
+#[inline(always)]
+pub(crate) fn eq_ascii_host(bytes: &[u8]) -> bool {
+  bytes.len() == 4
+    && bytes
+      .first_chunk::<4>()
+      .is_some_and(|c| (u32::from_le_bytes(*c) | 0x2020_2020) == u32::from_le_bytes(*b"host"))
+}
+
+/// Fast ASCII case-insensitive equality against `"close"` (exact 5 bytes).
+#[inline(always)]
+pub(crate) fn eq_ascii_close(bytes: &[u8]) -> bool {
+  bytes.len() == 5
+    && bytes
+      .first_chunk::<4>()
+      .is_some_and(|c| (u32::from_le_bytes(*c) | 0x2020_2020) == u32::from_le_bytes(*b"clos"))
+    && bytes.get(4).is_some_and(|&b| (b | 0x20) == b'e')
+}
+
+/// Fast ASCII case-insensitive equality against `"expect"` (exact 6 bytes).
+#[inline(always)]
+pub(crate) fn eq_ascii_expect(bytes: &[u8]) -> bool {
+  bytes.len() == 6
+    && bytes
+      .first_chunk::<4>()
+      .is_some_and(|c| (u32::from_le_bytes(*c) | 0x2020_2020) == u32::from_le_bytes(*b"expe"))
+    && bytes
+      .last_chunk::<4>()
+      .is_some_and(|c| (u32::from_le_bytes(*c) | 0x2020_2020) == u32::from_le_bytes(*b"pect"))
+}
+
+/// Fast ASCII case-insensitive equality against `"upgrade"` (exact 7 bytes).
+#[inline(always)]
+pub(crate) fn eq_ascii_upgrade(bytes: &[u8]) -> bool {
+  bytes.len() == 7
+    && bytes
+      .first_chunk::<4>()
+      .is_some_and(|c| (u32::from_le_bytes(*c) | 0x2020_2020) == u32::from_le_bytes(*b"upgr"))
+    && bytes
+      .last_chunk::<4>()
+      .is_some_and(|c| (u32::from_le_bytes(*c) | 0x2020_2020) == u32::from_le_bytes(*b"rade"))
+}
+
+/// Fast ASCII case-insensitive equality against `"connection"` (exact 10 bytes).
+#[inline(always)]
+pub(crate) fn eq_ascii_connection(bytes: &[u8]) -> bool {
+  bytes.len() == 10
+    && bytes.first_chunk::<8>().is_some_and(|c| {
+      (u64::from_le_bytes(*c) | 0x2020_2020_2020_2020) == u64::from_le_bytes(*b"connecti")
+    })
+    && bytes
+      .last_chunk::<4>()
+      .is_some_and(|c| (u32::from_le_bytes(*c) | 0x2020_2020) == u32::from_le_bytes(*b"tion"))
+}
+
+/// Fast ASCII case-insensitive equality against `"keep-alive"` (exact 10 bytes).
+#[inline(always)]
+pub(crate) fn eq_ascii_keep_alive(bytes: &[u8]) -> bool {
+  const HEAD_MASK: u64 = u64::from_le_bytes([0x20, 0x20, 0x20, 0x20, 0x00, 0x20, 0x20, 0x20]);
+  bytes.len() == 10
+    && bytes
+      .first_chunk::<8>()
+      .is_some_and(|c| (u64::from_le_bytes(*c) | HEAD_MASK) == u64::from_le_bytes(*b"keep-ali"))
+    && bytes
+      .last_chunk::<4>()
+      .is_some_and(|c| (u32::from_le_bytes(*c) | 0x2020_2020) == u32::from_le_bytes(*b"live"))
+}
+
+/// Fast ASCII case-insensitive equality against `"content-length"` (exact 14 bytes).
+#[inline(always)]
+pub(crate) fn eq_ascii_content_length(bytes: &[u8]) -> bool {
+  const HEAD_MASK: u64 = u64::from_le_bytes([0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00]);
+  const TAIL_MASK: u64 = u64::from_le_bytes([0x20, 0x00, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20]);
+  bytes.len() == 14
+    && bytes
+      .first_chunk::<8>()
+      .is_some_and(|c| (u64::from_le_bytes(*c) | HEAD_MASK) == u64::from_le_bytes(*b"content-"))
+    && bytes
+      .last_chunk::<8>()
+      .is_some_and(|c| (u64::from_le_bytes(*c) | TAIL_MASK) == u64::from_le_bytes(*b"t-length"))
+}
+
+/// Fast ASCII case-insensitive equality against `"transfer-encoding"` (exact 17 bytes).
+#[inline(always)]
+pub(crate) fn eq_ascii_transfer_encoding(bytes: &[u8]) -> bool {
+  bytes.len() == 17
+    && bytes.first_chunk::<8>().is_some_and(|c| {
+      (u64::from_le_bytes(*c) | 0x2020_2020_2020_2020) == u64::from_le_bytes(*b"transfer")
+    })
+    && bytes.get(8) == Some(&b'-')
+    && bytes.last_chunk::<8>().is_some_and(|c| {
+      (u64::from_le_bytes(*c) | 0x2020_2020_2020_2020) == u64::from_le_bytes(*b"encoding")
+    })
+}
 
 /// Sets bit 7 of the lowest byte lane in `word` that equals zero and clears
 /// bit 7 of every lane strictly below it.
@@ -105,6 +437,17 @@ pub(crate) trait Scan: Copy {
   /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`.
   fn find_cr_or_lf(self, bytes: &[u8]) -> Option<usize>;
 
+  /// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes`.
+  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize>;
+
+  /// Returns the leading run length of RFC 9110 §5.6.2 `tchar` bytes in
+  /// `bytes`.
+  fn skip_tchar(self, bytes: &[u8]) -> usize;
+
+  /// Returns the leading run length of RFC 9110 §5.5 field-value content bytes
+  /// (`HTAB / SP / VCHAR / obs-text`, stopping at `\r`, `\n`, CTL, or DEL).
+  fn skip_field_content(self, bytes: &[u8]) -> usize;
+
   /// Validates every byte in `bytes` as RFC 9110 §5.5 field-value content.
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize>;
 
@@ -146,13 +489,28 @@ impl Scan for SwarScan {
   }
 
   #[inline(always)]
+  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
+    find_colon_or_eol_swar(bytes)
+  }
+
+  #[inline(always)]
+  fn skip_tchar(self, bytes: &[u8]) -> usize {
+    first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len())
+  }
+
+  #[inline(always)]
+  fn skip_field_content(self, bytes: &[u8]) -> usize {
+    skip_field_content_swar(bytes)
+  }
+
+  #[inline(always)]
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
     validate_field_value_swar(bytes)
   }
 
   #[inline(always)]
   fn first_non_token_byte(self, bytes: &[u8]) -> Option<usize> {
-    first_non_token_byte(bytes)
+    first_non_token_byte_unrolled(bytes)
   }
 
   #[inline(always)]
@@ -200,6 +558,30 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       return find_cr_or_lf_swar(bytes);
     }
     self.0.skip_until(bytes, *b"\r\n")
+  }
+
+  #[inline(always)]
+  fn find_colon_or_eol(self, bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return find_colon_or_eol_swar(bytes);
+    }
+    self.0.skip_until(bytes, *b":\r\n")
+  }
+
+  #[inline(always)]
+  fn skip_tchar(self, bytes: &[u8]) -> usize {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
+    }
+    self.0.skip_tchar(bytes)
+  }
+
+  #[inline(always)]
+  fn skip_field_content(self, bytes: &[u8]) -> usize {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return skip_field_content_swar(bytes);
+    }
+    self.0.skip_field_content(bytes)
   }
 
   #[inline(always)]
@@ -432,6 +814,40 @@ fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
   None
 }
 
+/// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes` using 64-bit SWAR.
+#[inline]
+fn find_colon_or_eol_swar(bytes: &[u8]) -> Option<usize> {
+  let (chunks, tail) = bytes.as_chunks::<8>();
+  let mut base = 0usize;
+  for chunk in chunks {
+    let word = u64::from_le_bytes(*chunk);
+    let mask = has_zero_byte(word ^ COLON_SPLAT)
+      | has_zero_byte(word ^ CR_SPLAT)
+      | has_zero_byte(word ^ LF_SPLAT);
+    if mask != 0 {
+      return Some(base.wrapping_add(first_lane(mask)));
+    }
+    base = base.wrapping_add(8);
+  }
+  for &b in tail {
+    if b == b':' || b == b'\r' || b == b'\n' {
+      return Some(base);
+    }
+    base = base.wrapping_add(1);
+  }
+  None
+}
+
+/// Returns the leading run length of RFC 9110 §5.5 field-value content bytes
+/// using 64-bit SWAR.
+#[inline]
+fn skip_field_content_swar(bytes: &[u8]) -> usize {
+  match validate_field_value_swar(bytes) {
+    Ok(()) => bytes.len(),
+    Err(pos) => pos,
+  }
+}
+
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`, using a hoisted [`Tier`].
 #[inline]
 pub(crate) fn find_cr_or_lf_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
@@ -557,8 +973,8 @@ pub(crate) fn first_non_token_byte(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Four-byte unrolled `TCHAR_LUT` scan for field names shorter than
-/// [`MEMSPAN_SCAN_MIN`], combining four table lookups per branch.
-#[cfg(feature = "memspan")]
+/// `MEMSPAN_SCAN_MIN` or SWAR-only builds, combining four table lookups per
+/// branch.
 #[inline]
 fn first_non_token_byte_unrolled(bytes: &[u8]) -> Option<usize> {
   let (quads, tail) = bytes.as_chunks::<4>();
@@ -1028,5 +1444,185 @@ mod tests {
       }
     }
     assert_eq!(skip_ows_with(tier, b"  ", 5), 5);
+  }
+
+  #[test]
+  fn fast_ascii_key_matchers_match_eq_ignore_ascii_for_all_256_bytes() {
+    use crate::grammar::eq_ignore_ascii;
+
+    type Matcher = (&'static str, fn(&[u8]) -> bool);
+    let matchers: [Matcher; 9] = [
+      ("te", eq_ascii_te),
+      ("host", eq_ascii_host),
+      ("close", eq_ascii_close),
+      ("expect", eq_ascii_expect),
+      ("upgrade", eq_ascii_upgrade),
+      ("connection", eq_ascii_connection),
+      ("keep-alive", eq_ascii_keep_alive),
+      ("content-length", eq_ascii_content_length),
+      ("transfer-encoding", eq_ascii_transfer_encoding),
+    ];
+
+    for (name, matcher) in matchers {
+      let lower = name.as_bytes();
+      assert!(matcher(lower), "{name} lowercase");
+      assert!(!matcher(b""), "{name} empty");
+      assert!(!matcher(&lower[..lower.len() - 1]), "{name} short");
+
+      let mut upper = [0u8; 24];
+      for (i, &b) in lower.iter().enumerate() {
+        upper[i] = b.to_ascii_uppercase();
+      }
+      assert!(matcher(&upper[..lower.len()]), "{name} uppercase");
+
+      let mut extra = [b'x'; 24];
+      extra[..lower.len()].copy_from_slice(lower);
+      assert!(!matcher(&extra[..lower.len() + 1]), "{name} long");
+
+      // Exhaustive single-byte mutation at every byte position across all 256
+      // values, catching punctuation/hyphen bit-0x20 traps such as `\r` vs `-`.
+      let mut buf = [0u8; 24];
+      for pos in 0..lower.len() {
+        buf[..lower.len()].copy_from_slice(lower);
+        for b in 0u8..=255 {
+          buf[pos] = b;
+          let slice = &buf[..lower.len()];
+          assert_eq!(
+            matcher(slice),
+            eq_ignore_ascii(slice, name),
+            "{name} pos={pos} byte={b:#04x}"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn origin_and_host_fast_luts_match_grammar_for_all_256_bytes() {
+    use crate::grammar::{is_valid_authority, is_valid_path_and_query};
+
+    assert!(!is_origin_fast_bytes(b""));
+    assert!(!is_origin_fast_bytes(b"no-slash"));
+    assert!(is_origin_fast_bytes(b"/"));
+    assert!(is_origin_fast_bytes(
+      b"/v2/projects/4821/members?include=roles,teams&page=3&per_page=50"
+    ));
+    // Percent-encoded targets defer to the full validator.
+    assert!(!is_origin_fast_bytes(b"/a%20b"));
+    assert!(is_valid_path_and_query("/a%20b"));
+
+    for b in 0u8..=255 {
+      let path_pair = [b'/', b];
+      let query_quad = [b'/', b'a', b'?', b];
+      let fast_path = is_origin_fast_bytes(&path_pair);
+      let fast_query = is_origin_fast_bytes(&query_quad);
+      assert_eq!(fast_path, fast_query, "byte {b:#04x}");
+      if let Ok(s) = core::str::from_utf8(&path_pair) {
+        if fast_path {
+          assert!(is_valid_path_and_query(s), "path byte {b:#04x}");
+        } else if b != b'%' {
+          assert!(!is_valid_path_and_query(s), "missed path byte {b:#04x}");
+        }
+      } else {
+        assert!(!fast_path, "non-utf8 path byte {b:#04x}");
+      }
+      if let Ok(s) = core::str::from_utf8(&query_quad)
+        && fast_query
+      {
+        assert!(is_valid_path_and_query(s), "query byte {b:#04x}");
+      }
+
+      let host_triple = [b'a', b, b'z'];
+      let fast_host = is_simple_host_authority(&host_triple);
+      if let Ok(s) = core::str::from_utf8(&host_triple) {
+        if fast_host {
+          assert!(is_valid_authority(s), "host byte {b:#04x}");
+        }
+      } else {
+        assert!(!fast_host, "non-utf8 host byte {b:#04x}");
+      }
+    }
+
+    // Host + optional port fast cases vs fallback cases.
+    for valid_fast in [
+      b"www.example.com".as_slice(),
+      b"api.example.com:443",
+      b"localhost:8080",
+      b"example.com:",
+      b"127.0.0.1:80",
+    ] {
+      assert!(is_simple_host_authority(valid_fast), "{valid_fast:?}");
+      assert!(is_valid_authority(
+        core::str::from_utf8(valid_fast).unwrap()
+      ));
+    }
+    for non_fast in [
+      b"".as_slice(),
+      b":80",
+      b"[::1]:443",
+      b"ex%41mple.com",
+      b"example.com:80a",
+      b"bad host",
+      b"a:1:2",
+    ] {
+      assert!(!is_simple_host_authority(non_fast), "{non_fast:?}");
+    }
+  }
+
+  #[test]
+  fn cursor_scanners_and_fast_ows_match_scalar_reference() {
+    assert_eq!(skip_ows_fast(b""), 0);
+    assert_eq!(skip_ows_fast(b"a"), 0);
+    assert_eq!(skip_ows_fast(b" a"), 1);
+    assert_eq!(skip_ows_fast(b" "), 1);
+    assert_eq!(skip_ows_fast(b"  a"), 2);
+    assert_eq!(skip_ows_fast(b"\ta"), 1);
+    assert_eq!(skip_ows_fast(b" \t a"), 3);
+    assert_eq!(trim_ows_fast(b""), b"");
+    assert_eq!(trim_ows_fast(b"   "), b"");
+    assert_eq!(trim_ows_fast(b" val"), b"val");
+    assert_eq!(trim_ows_fast(b" \tval \t"), b"val");
+
+    struct Probe<'a>(&'a [u8]);
+    impl WithScan for Probe<'_> {
+      type Output = (Option<usize>, usize, usize);
+
+      #[inline(always)]
+      fn call<S: Scan>(self, scan: S) -> Self::Output {
+        (
+          scan.find_colon_or_eol(self.0),
+          scan.skip_tchar(self.0),
+          scan.skip_field_content(self.0),
+        )
+      }
+    }
+
+    for len in 0..=33 {
+      let mut buf = [b'a'; 33];
+      let slice = &buf[..len];
+      assert_eq!(dispatch(Probe(slice)), (None, len, len));
+      for pos in 0..len {
+        for &stop in &[b':', b'\r', b'\n', b'\x00', b'\x7F'] {
+          buf[..len].fill(b'a');
+          buf[pos] = stop;
+          let (colon_or_eol, tchar_run, fc_run) = dispatch(Probe(&buf[..len]));
+          let expected_colon_or_eol = if matches!(stop, b':' | b'\r' | b'\n') {
+            Some(pos)
+          } else {
+            None
+          };
+          let expected_fc = if stop == b':' { len } else { pos };
+          assert_eq!(
+            colon_or_eol, expected_colon_or_eol,
+            "colon_or_eol len={len} pos={pos} stop={stop:#04x}"
+          );
+          assert_eq!(tchar_run, pos, "tchar len={len} pos={pos} stop={stop:#04x}");
+          assert_eq!(
+            fc_run, expected_fc,
+            "field_content len={len} pos={pos} stop={stop:#04x}"
+          );
+        }
+      }
+    }
   }
 }

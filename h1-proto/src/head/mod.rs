@@ -240,16 +240,6 @@ pub(crate) struct Field<'a> {
   pub(crate) value_at: usize,
 }
 
-/// Splits a field line at its first colon without trimming OWS around the
-/// value.
-#[inline]
-pub(super) fn split_field_raw(body: &[u8]) -> Option<(&[u8], &[u8])> {
-  let colon = swar::find_byte(body, b':')?;
-  let (name, rest) = body.split_at_checked(colon)?;
-  let (_colon, raw) = rest.split_first()?;
-  Some((name, raw))
-}
-
 /// Splits a field line at its first colon inside an entered [`swar::Scan`]
 /// SIMD region. `None` when the line has no colon at all, which is a field
 /// line with no name-value boundary in it.
