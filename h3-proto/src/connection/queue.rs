@@ -1080,23 +1080,29 @@ where
     false
   }
 
+  /// Whether the setup transmit for `role` (`ControlOut`, `QpackEncOut`, or
+  /// `QpackDecOut`) is still live in the ring.
+  pub(crate) fn has_setup_role(&self, role: StreamRole) -> bool {
+    let capacity = self.capacity();
+    for offset in 0..self.len.min(capacity) {
+      let index = wrap_add(self.head, offset, capacity);
+      if let Some(slot) = self.slots.get(index)
+        && !slot.tombstone
+        && slot.setup_role == Some(role)
+      {
+        return true;
+      }
+    }
+    false
+  }
+
   /// Whether our control-stream setup transmit (carrying the stream type byte and
   /// leading `SETTINGS` frame) is still live in the ring (queued or partially written,
   /// whether still `OpenUni(ControlOut)` or already bound to `Existing(control)`).
   /// GOAWAY waits until it has drained so `SETTINGS` is always first on the control
   /// stream (RFC 9114 §6.2.1).
   pub(crate) fn has_control_setup(&self) -> bool {
-    let capacity = self.capacity();
-    for offset in 0..self.len.min(capacity) {
-      let index = wrap_add(self.head, offset, capacity);
-      if let Some(slot) = self.slots.get(index)
-        && !slot.tombstone
-        && slot.setup_role == Some(StreamRole::ControlOut)
-      {
-        return true;
-      }
-    }
-    false
+    self.has_setup_role(StreamRole::ControlOut)
   }
 
   /// Whether the next live transmit at the head of the ring is a connection-setup

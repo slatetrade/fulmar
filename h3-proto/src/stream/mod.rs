@@ -278,6 +278,10 @@ pub(crate) enum Advanced {
   /// (already validated by [`Items::advance`]), tagged by placement; decode it with
   /// [`Items::decode_buffered_headers`].
   Headers { acc_end: usize, kind: HeadersKind },
+  /// A completed dynamically decoded HEADERS field section whose UTF-8 pairs
+  /// have already been written into the caller's dynamic decoded buffer.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  DynamicHeaders { kind: HeadersKind },
   /// A completed `PUSH_PROMISE` frame (`0x05`) now lives in
   /// `hdr_acc[section_start..acc_end]` (with its QPACK encoding already validated).
   PushPromise {
@@ -285,6 +289,10 @@ pub(crate) enum Advanced {
     section_start: usize,
     acc_end: usize,
   },
+  /// A completed dynamically decoded `PUSH_PROMISE` frame (`0x05`) whose UTF-8
+  /// pairs have already been written into the caller's dynamic decoded buffer.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  DynamicPushPromise { push_id: u64 },
   /// A DATA-frame payload chunk occupies `input[start..end]` (an empty `start == end`
   /// for a zero-length DATA frame). Re-slice it with [`Items::input`].
   Data { start: usize, end: usize },
@@ -307,6 +315,10 @@ pub(crate) enum AdvanceError {
   /// A valid HEADERS section exceeded a local QPACK decoder limit (caller Huffman
   /// scratch capacity or local UTF-8 string representation; not a wire QPACK error).
   LocalQpackLimit,
+  /// A dynamic QPACK field section requires `insert_count >= ric` before it can
+  /// be decoded (RFC 9204 §2.1.2). The accumulated frame stays in `hdr_acc`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  Blocked(u64),
 }
 
 impl AdvanceError {
@@ -317,8 +329,31 @@ impl AdvanceError {
       Self::PushPromise => H3Error::IdError,
       Self::HeaderBufferFull => H3Error::FrameError,
       Self::LocalQpackLimit => H3Error::QpackDecompressionFailed,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      Self::Blocked(_) => H3Error::QpackDecompressionFailed,
     }
   }
+}
+
+/// Dynamic QPACK decoding context passed by `Connection` on heap tiers when
+/// `Connection::configure_qpack` enabled dynamic-table support.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) struct DynamicDecodeCtx<'q> {
+  pub(crate) stream_id: crate::event::StreamId,
+  pub(crate) decoder: &'q mut qpack::QpackDecoder,
+  pub(crate) decoded: &'q mut std::vec::Vec<(std::string::String, std::string::String)>,
+  pub(crate) second_initial_illegal: bool,
+}
+
+/// Whether `section` begins with the canonical static-only QPACK prefix
+/// (`[0x00, 0x00]`, i.e., `EncodedInsertCount == 0` and `DeltaBase == 0`,
+/// RFC 9204 §4.5.1), so it can take the zero-allocation static-table
+/// decode/cache fast path. Sections with non-zero `DeltaBase` or `RIC > 0`
+/// route through the full dynamic decoder.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[inline]
+fn is_static_qpack_prefix(section: &[u8]) -> bool {
+  matches!(section.get(..2), Some([0, 0]))
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
@@ -481,6 +516,26 @@ impl<'a, B> Items<'a, '_, B> {
     self.input
   }
 
+  /// Unconsumed tail bytes remaining in `input` after the current cursor.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) fn remaining_input(&self) -> &'a [u8] {
+    self.input.get(self.pos..).unwrap_or(&[])
+  }
+
+  /// Marks all remaining bytes in `input` consumed (used after parking the
+  /// tail of a QPACK-blocked stream).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) fn consume_all_input(&mut self) {
+    self.pos = self.input.len();
+  }
+
+  /// Evaluates [`Stream::fin`] on the underlying FSM (used when a deferred FIN
+  /// finishes after a QPACK-blocked stream unblocks and drains).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) fn fin(&self) -> Result<(), H3Error> {
+    self.fsm.fin()
+  }
+
   /// Signal the driven FSM that the leading message is complete (see
   /// [`Stream::complete_leading`]). The connection calls this through the [`Items`] it
   /// already holds (the FSM is borrowed by it), after classifying a completed leading
@@ -522,6 +577,10 @@ where
         headers: self.decode_buffered_headers(acc_end)?,
       })),
       Some(Advanced::PushPromise { .. }) => Err(H3Error::IdError),
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      Some(Advanced::DynamicHeaders { .. } | Advanced::DynamicPushPromise { .. }) => {
+        Err(H3Error::QpackDecompressionFailed)
+      }
       Some(Advanced::Data { start, end }) => {
         let chunk = self.input.get(start..end).ok_or(H3Error::FrameError)?;
         Ok(Some(StreamItem::Data(chunk)))
@@ -621,6 +680,36 @@ where
     &mut self,
     connect_tunnel_open: bool,
     allow_push_promise: bool,
+  ) -> Result<Option<Advanced>, AdvanceError> {
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    {
+      self.advance_with_qpack(connect_tunnel_open, allow_push_promise, None)
+    }
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+    {
+      self.advance_inner(connect_tunnel_open, allow_push_promise)
+    }
+  }
+
+  /// Advances the FSM with optional RFC 9204 dynamic-table QPACK decoding on
+  /// heap tiers.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) fn advance_with_qpack(
+    &mut self,
+    connect_tunnel_open: bool,
+    allow_push_promise: bool,
+    mut dyn_ctx: Option<DynamicDecodeCtx<'_>>,
+  ) -> Result<Option<Advanced>, AdvanceError> {
+    self.advance_inner(connect_tunnel_open, allow_push_promise, dyn_ctx.as_mut())
+  }
+
+  fn advance_inner(
+    &mut self,
+    connect_tunnel_open: bool,
+    allow_push_promise: bool,
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] mut dyn_ctx: Option<
+      &mut DynamicDecodeCtx<'_>,
+    >,
   ) -> Result<Option<Advanced>, AdvanceError> {
     // Destructure into disjoint field borrows so the borrow checker can see that
     // the input and scratch are separate from the FSM's own state, mirroring the
@@ -817,6 +906,42 @@ where
           let taken = u64::try_from(take).unwrap_or(u64::MAX);
           let remaining = remaining.saturating_sub(taken);
           if remaining == 0 {
+            let fs = hdr_acc
+              .get(..acc_end)
+              .ok_or(AdvanceError::HeaderBufferFull)?;
+            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+            if let Some(ctx) = dyn_ctx.as_deref_mut()
+              && (trailers || !ctx.second_initial_illegal)
+              && !is_static_qpack_prefix(fs)
+            {
+              match ctx.decoder.decode_section(ctx.stream_id, fs, ctx.decoded) {
+                Ok(()) => {
+                  *cur = Cur::None;
+                  *headers_seen = true;
+                  let kind = if trailers {
+                    *phase = Phase::Trailers;
+                    HeadersKind::Trailers
+                  } else {
+                    HeadersKind::Initial
+                  };
+                  return Ok(Some(Advanced::DynamicHeaders { kind }));
+                }
+                Err(qpack::DynamicDecodeError::Blocked(ric)) => {
+                  *cur = Cur::Headers {
+                    remaining: 0,
+                    acc: acc_end,
+                    trailers,
+                  };
+                  return Err(AdvanceError::Blocked(ric));
+                }
+                Err(qpack::DynamicDecodeError::LocalLimit) => {
+                  return Err(AdvanceError::LocalQpackLimit);
+                }
+                Err(qpack::DynamicDecodeError::Protocol(e)) => {
+                  return Err(AdvanceError::Protocol(e.to_h3()));
+                }
+              }
+            }
             // Eager-validate and cache the FIRST field section in one pass: the yielded
             // `HeaderSet` is a lazy lending iterator, so a QPACK error in a LATER field
             // line (e.g. a dynamic/post-base reference after a valid `:status`) would
@@ -837,9 +962,6 @@ where
             // itself (via `decode_buffered_headers` / the validator) only if it accepts
             // the placement.
             if !*headers_seen {
-              let fs = hdr_acc
-                .get(..acc_end)
-                .ok_or(AdvanceError::HeaderBufferFull)?;
               match qpack::decode_and_cache(fs, scratch, hdr_cache) {
                 Ok(()) => {}
                 Err(qpack::DecodeSectionError::LocalLimit) => {
@@ -902,6 +1024,33 @@ where
               .ok_or(AdvanceError::HeaderBufferFull)?;
             let (push_id, section) =
               frame::split_push_promise(full).map_err(AdvanceError::Protocol)?;
+            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+            if let Some(ctx) = dyn_ctx.as_deref_mut()
+              && !is_static_qpack_prefix(section)
+            {
+              match ctx
+                .decoder
+                .decode_section(ctx.stream_id, section, ctx.decoded)
+              {
+                Ok(()) => {
+                  *cur = Cur::None;
+                  return Ok(Some(Advanced::DynamicPushPromise { push_id }));
+                }
+                Err(qpack::DynamicDecodeError::Blocked(ric)) => {
+                  *cur = Cur::PushPromise {
+                    remaining: 0,
+                    acc: acc_end,
+                  };
+                  return Err(AdvanceError::Blocked(ric));
+                }
+                Err(qpack::DynamicDecodeError::LocalLimit) => {
+                  return Err(AdvanceError::LocalQpackLimit);
+                }
+                Err(qpack::DynamicDecodeError::Protocol(e)) => {
+                  return Err(AdvanceError::Protocol(e.to_h3()));
+                }
+              }
+            }
             let section_start = acc_end.saturating_sub(section.len());
             match qpack::decode_and_cache(section, scratch, hdr_cache) {
               Ok(()) => {}

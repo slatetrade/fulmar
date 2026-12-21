@@ -18433,3 +18433,409 @@ fn server_push_r3_goaway_withdraw_implicit_ack_queued_credit_and_strict_authorit
   while s5.poll_transmit().is_some() {}
   assert!(!s5.is_failed());
 }
+
+#[test]
+fn qpack_dynamic_connection_end_to_end_insert_reuse_and_acks() {
+  // Default static-only profile allocates no QPACK dynamic state.
+  let c_default = Connection::<Client, General>::new();
+  assert_eq!(c_default.local_qpack_max_table_capacity(), 0);
+  assert_eq!(c_default.local_qpack_blocked_streams(), 0);
+  assert!(c_default.qpack_encoder_table().is_none());
+  assert!(c_default.qpack_decoder_table().is_none());
+  assert_eq!(c_default.qpack_blocked_streams(), 0);
+
+  let mut client = Connection::<Client, General>::new();
+  let mut server = Connection::<Server, General>::new();
+  client.configure_qpack(4096, 8).unwrap();
+  server.configure_qpack(4096, 8).unwrap();
+  assert_eq!(client.local_qpack_max_table_capacity(), 4096);
+  assert_eq!(client.local_qpack_blocked_streams(), 8);
+
+  client.start().unwrap();
+  server.start().unwrap();
+  // Configuring after start() is rejected.
+  assert_eq!(
+    client.configure_qpack(1024, 4),
+    Err(Error::Protocol(H3Error::SettingsError))
+  );
+
+  let c_ctrl = StreamId::new(2);
+  let c_enc = StreamId::new(6);
+  let c_dec = StreamId::new(10);
+  let s_ctrl = StreamId::new(3);
+  let s_enc = StreamId::new(7);
+  let s_dec = StreamId::new(11);
+  client.provide_stream(StreamRole::ControlOut, c_ctrl);
+  client.provide_stream(StreamRole::QpackEncOut, c_enc);
+  client.provide_stream(StreamRole::QpackDecOut, c_dec);
+  server.provide_stream(StreamRole::ControlOut, s_ctrl);
+  server.provide_stream(StreamRole::QpackEncOut, s_enc);
+  server.provide_stream(StreamRole::QpackDecOut, s_dec);
+
+  let mut sc = [0u8; 4096];
+  // Helper: pump all pending transmits from client -> server and server -> client.
+  let pump_both = |client: &mut Connection<Client, General>,
+                   server: &mut Connection<Server, General>,
+                   sc: &mut [u8]| {
+    let mut c_frames_count = 0usize;
+    let mut s_frames_count = 0usize;
+    for _ in 0..8 {
+      let mut moved = false;
+      while let Some(tx) = client.poll_transmit() {
+        moved = true;
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let mut buf = Vec::new();
+          for seg in tx.segments() {
+            buf.extend_from_slice(seg);
+          }
+          if !buf.is_empty() {
+            let mut frames = server.handle_stream(sid, &buf, sc).unwrap();
+            while let Some(frame) = frames.next().unwrap() {
+              if let Frame::Request(mut hs) = frame {
+                while hs.next().unwrap().is_some() {}
+                s_frames_count += 1;
+              }
+            }
+          }
+        }
+      }
+      while let Some(tx) = server.poll_transmit() {
+        moved = true;
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let mut buf = Vec::new();
+          for seg in tx.segments() {
+            buf.extend_from_slice(seg);
+          }
+          if !buf.is_empty() {
+            let mut frames = client.handle_stream(sid, &buf, sc).unwrap();
+            while let Some(frame) = frames.next().unwrap() {
+              if let Frame::Response { mut headers, .. } = frame {
+                while headers.next().unwrap().is_some() {}
+                c_frames_count += 1;
+              }
+            }
+          }
+        }
+      }
+      if !moved {
+        break;
+      }
+    }
+    (s_frames_count, c_frames_count)
+  };
+
+  // Exchange SETTINGS + QPACK uni preambles.
+  let _ = pump_both(&mut client, &mut server, &mut sc);
+  assert_eq!(
+    client.peer_settings().unwrap().qpack_max_table_capacity(),
+    4096
+  );
+  assert_eq!(client.qpack_encoder_table().unwrap().capacity(), 4096);
+  assert_eq!(server.qpack_encoder_table().unwrap().capacity(), 4096);
+
+  let req_headers: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "qpack-dynamic.example"),
+    (":path", "/items/42/details"),
+    ("x-app-tenant", "acme-corp-prod"),
+  ];
+  let resp_headers: &[(&str, &str)] = &[
+    (":status", "200"),
+    ("x-served-by", "edge-node-07"),
+    ("x-cache-region", "ap-southeast-1"),
+  ];
+
+  // Request 0 populates dynamic table and sends QpackEncOut inserts BEFORE HEADERS!
+  let s0 = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, s0);
+  client.open_request(s0, req_headers).unwrap();
+  // First polled transmit must be QpackEncOut (SetCapacity + inserts) BEFORE stream 0 HEADERS!
+  let mut saw_enc_first = false;
+  let mut req0_len = 0usize;
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let mut buf = Vec::new();
+      for seg in tx.segments() {
+        buf.extend_from_slice(seg);
+      }
+      if sid == c_enc && req0_len == 0 {
+        saw_enc_first = true;
+      }
+      if sid == s0 {
+        req0_len = buf.len();
+      }
+      let mut frames = server.handle_stream(sid, &buf, &mut sc).unwrap();
+      while let Some(frame) = frames.next().unwrap() {
+        if let Frame::Request(mut hs) = frame {
+          let mut got = Vec::new();
+          while let Some(p) = hs.next().unwrap() {
+            got.push((p.name().to_owned(), p.value().to_owned()));
+          }
+          assert_eq!(got.len(), req_headers.len());
+          assert_eq!(got[4], ("x-app-tenant".into(), "acme-corp-prod".into()));
+        }
+      }
+    }
+  }
+  assert!(
+    saw_enc_first,
+    "QpackEncOut instructions must flush before HEADERS referencing them"
+  );
+  assert!(server.qpack_decoder_table().unwrap().insert_count() >= 3);
+
+  // Server responds dynamically and flushes SectionAck(s0) back to client.
+  server.send_response(s0, resp_headers, true).unwrap();
+  let (_, c_count) = pump_both(&mut client, &mut server, &mut sc);
+  assert_eq!(c_count, 1);
+  assert_eq!(
+    client.qpack_encoder_table().unwrap().known_received_count(),
+    client.qpack_encoder_table().unwrap().insert_count()
+  );
+
+  // Request 4 reuses already-inserted dynamic entries -> strictly smaller HEADERS frame!
+  let s4 = StreamId::new(4);
+  server.provide_stream(StreamRole::Request, s4);
+  client.open_request(s4, req_headers).unwrap();
+  let mut req4_len = 0usize;
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let mut buf = Vec::new();
+      for seg in tx.segments() {
+        buf.extend_from_slice(seg);
+      }
+      if sid == s4 {
+        req4_len = buf.len();
+      }
+      let mut frames = server.handle_stream(sid, &buf, &mut sc).unwrap();
+      while let Some(frame) = frames.next().unwrap() {
+        if let Frame::Request(mut hs) = frame {
+          let mut got = Vec::new();
+          while let Some(p) = hs.next().unwrap() {
+            got.push((p.name().to_owned(), p.value().to_owned()));
+          }
+          assert_eq!(got[4], ("x-app-tenant".into(), "acme-corp-prod".into()));
+        }
+      }
+    }
+  }
+  assert!(
+    req4_len > 0 && req4_len <= req0_len,
+    "second dynamic request ({req4_len}B) should reuse dynamic entries (first {req0_len}B)"
+  );
+  assert!(!client.is_failed());
+  assert!(!server.is_failed());
+}
+
+#[test]
+fn qpack_dynamic_blocked_stream_unblocks_replays_data_fin_and_enforces_limit() {
+  let mut client = Connection::<Client, General>::new();
+  let mut server = Connection::<Server, General>::new();
+  client.configure_qpack(4096, 4).unwrap();
+  // Server allows at most 1 blocked stream!
+  server.configure_qpack(4096, 1).unwrap();
+  client.start().unwrap();
+  server.start().unwrap();
+
+  let c_ctrl = StreamId::new(2);
+  let c_enc = StreamId::new(6);
+  let c_dec = StreamId::new(10);
+  let s_ctrl = StreamId::new(3);
+  let s_enc = StreamId::new(7);
+  let s_dec = StreamId::new(11);
+  client.provide_stream(StreamRole::ControlOut, c_ctrl);
+  client.provide_stream(StreamRole::QpackEncOut, c_enc);
+  client.provide_stream(StreamRole::QpackDecOut, c_dec);
+  server.provide_stream(StreamRole::ControlOut, s_ctrl);
+  server.provide_stream(StreamRole::QpackEncOut, s_enc);
+  server.provide_stream(StreamRole::QpackDecOut, s_dec);
+
+  let mut sc = [0u8; 4096];
+  // Exchange setup streams.
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let bytes = tx.bytes().to_vec();
+      let mut f = server.handle_stream(sid, &bytes, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  while let Some(tx) = server.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let bytes = tx.bytes().to_vec();
+      let mut f = client.handle_stream(sid, &bytes, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+
+  // Client opens s0 with custom headers + body + FIN; HOLD back QpackEncOut bytes!
+  let s0 = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, s0);
+  let req: &[(&str, &str)] = &[
+    (":method", "POST"),
+    (":scheme", "https"),
+    (":authority", "reorder.example"),
+    (":path", "/upload"),
+    ("x-reorder-header", "value-reordered"),
+  ];
+  client.open_request(s0, req).unwrap();
+  client
+    .send_data_on(s0, crate::backend::copy_from_slice(b"body-bytes"))
+    .unwrap();
+  client.finish(s0).unwrap();
+
+  let mut held_enc = Vec::new();
+  let mut s0_wire = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      for seg in tx.segments() {
+        if sid == c_enc {
+          held_enc.extend_from_slice(seg);
+        } else if sid == s0 {
+          s0_wire.extend_from_slice(seg);
+        }
+      }
+    }
+  }
+  assert!(!held_enc.is_empty());
+  assert!(!s0_wire.is_empty());
+
+  // Deliver s0 HEADERS + DATA + FIN to server BEFORE held_enc arrives -> s0 blocks!
+  {
+    let mut f = server.handle_stream(s0, &s0_wire, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  server.handle_stream_fin(s0);
+  assert_eq!(server.qpack_blocked_streams(), 1);
+  assert!(!server.is_failed());
+
+  // Deliver held_enc -> server emits Event::StreamUnblocked(s0)!
+  {
+    let mut f = server.handle_stream(c_enc, &held_enc, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.poll_event(), Some(Event::StreamUnblocked(s0)));
+
+  // Replay s0 with empty input `&[]`: must yield Request HEADERS + coalesced DATA + deferred FIN!
+  let mut got_req = false;
+  let mut got_data = Vec::new();
+  {
+    let mut f = server.handle_stream(s0, &[], &mut sc).unwrap();
+    while let Some(frame) = f.next().unwrap() {
+      match frame {
+        Frame::Request(mut hs) => {
+          let mut found_custom = false;
+          while let Some(p) = hs.next().unwrap() {
+            if p.name() == "x-reorder-header" && p.value() == "value-reordered" {
+              found_custom = true;
+            }
+          }
+          assert!(found_custom);
+          got_req = true;
+        }
+        Frame::Data(chunk) => got_data.extend_from_slice(chunk),
+        _ => {}
+      }
+    }
+  }
+  assert!(got_req);
+  assert_eq!(got_data, b"body-bytes");
+  assert_eq!(server.qpack_blocked_streams(), 0);
+
+  // Server can now respond cleanly on s0, and finish(s0) retires it since deferred peer FIN ran!
+  server
+    .send_response(s0, &[(":status", "200")][..], true)
+    .unwrap();
+  server.finish(s0).unwrap();
+  assert!(server.stream_is_gone(s0));
+
+  // Resetting a blocked stream cleans up blocked_count and emits StreamCancellation.
+  let s4 = StreamId::new(4);
+  let s8 = StreamId::new(8);
+  server.provide_stream(StreamRole::Request, s4);
+  server.provide_stream(StreamRole::Request, s8);
+  // Hand-craft two HEADERS frames referencing future RIC (ic + 1, MaxEntries = 128 -> EncRIC = (ic+1)%256 + 1).
+  let future_ric = server.qpack_decoder_table().unwrap().insert_count() + 1;
+  let enc_ric = crate::qpack::encode_required_insert_count(future_ric, 4096).unwrap() as u8;
+  let blocked_hdr: [u8; 5] = [0x01, 0x03, enc_ric, 0x00, 0x80];
+  {
+    let mut f = server.handle_stream(s4, &blocked_hdr, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.qpack_blocked_streams(), 1);
+  // Reset s4 while blocked -> unblocks count back to 0!
+  server.handle_stream_reset(s4, H3Error::RequestCancelled.code());
+  assert_eq!(server.qpack_blocked_streams(), 0);
+  assert!(!server.is_failed());
+
+  // Now block s8 (1 == max_blocked_streams=1), then block s12 (exceeds max_blocked_streams=1) -> fatal!
+  let s12 = StreamId::new(12);
+  server.provide_stream(StreamRole::Request, s12);
+  {
+    let mut f = server.handle_stream(s8, &blocked_hdr, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.qpack_blocked_streams(), 1);
+  {
+    let mut f = server.handle_stream(s12, &blocked_hdr, &mut sc).unwrap();
+    assert_eq!(f.next().err(), Some(H3Error::QpackDecompressionFailed));
+  }
+  assert!(server.is_failed());
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+  );
+}
+
+#[test]
+fn qpack_dynamic_unblocking_burst_exceeding_event_cap_delivers_all_events() {
+  let mut server = Connection::<Server, General>::new();
+  server.configure_qpack(4096, 12).unwrap();
+  server.start().unwrap();
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  server.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+  server.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+  while server.poll_transmit().is_some() {}
+
+  let mut sc = [0u8; 4096];
+  // Peer control stream with SETTINGS + QPACK encoder stream preamble (0x02).
+  let _ = server
+    .handle_stream(StreamId::new(2), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let _ = server
+    .handle_stream(StreamId::new(6), &[0x02], &mut sc)
+    .unwrap();
+
+  // Build one HEADERS frame referencing dynamic entry 0 (RIC=1, Base=1) + static GET/https/example/path.
+  let fs = [0x02u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a', 0x80];
+  let mut hdr_frame = Vec::new();
+  let mut fh = [0u8; 16];
+  let fn_ = frame::encode_header(FrameType::Headers, fs.len() as u64, &mut fh).unwrap();
+  hdr_frame.extend_from_slice(&fh[..fn_]);
+  hdr_frame.extend_from_slice(&fs);
+
+  // Park 10 distinct request streams (> EVENT_CAP == 8) waiting on dynamic entry 0.
+  for i in 0..10u64 {
+    let sid = StreamId::new(i * 4);
+    server.provide_stream(StreamRole::Request, sid);
+    let mut f = server.handle_stream(sid, &hdr_frame, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.qpack_blocked_streams(), 10);
+
+  // Feed SetCapacity(4096) + InsertLiteral(x-burst, ok) on QPACK encoder stream 6.
+  let mut enc_wire = Vec::new();
+  qpack::push_set_capacity(&mut enc_wire, 4096).unwrap();
+  qpack::push_insert_literal(&mut enc_wire, b"x-burst", b"ok").unwrap();
+  let _ = server
+    .handle_stream(StreamId::new(6), &enc_wire, &mut sc)
+    .unwrap();
+
+  // ALL 10 StreamUnblocked events must arrive via poll_event() with ZERO drops!
+  let mut unblocked = Vec::new();
+  while let Some(ev) = server.poll_event() {
+    if let Event::StreamUnblocked(sid) = ev {
+      unblocked.push(sid.get());
+    }
+  }
+  assert_eq!(unblocked, std::vec![0, 4, 8, 12, 16, 20, 24, 28, 32, 36]);
+}

@@ -92,6 +92,24 @@ impl Settings {
     self.enable_h3_datagram
   }
 
+  /// Returns a copy with `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (`0x01`) set to
+  /// `capacity`.
+  #[inline]
+  #[must_use = "returns the updated Settings without mutating self"]
+  pub const fn with_qpack_max_table_capacity(mut self, capacity: u64) -> Self {
+    self.qpack_max_table_capacity = capacity;
+    self
+  }
+
+  /// Returns a copy with `SETTINGS_QPACK_BLOCKED_STREAMS` (`0x07`) set to
+  /// `max_blocked_streams`.
+  #[inline]
+  #[must_use = "returns the updated Settings without mutating self"]
+  pub const fn with_qpack_blocked_streams(mut self, max_blocked_streams: u64) -> Self {
+    self.qpack_blocked_streams = max_blocked_streams;
+    self
+  }
+
   /// Returns a copy with `SETTINGS_H3_DATAGRAM` (`0x33`) set to `enabled`.
   #[inline]
   #[must_use = "returns the updated Settings without mutating self"]

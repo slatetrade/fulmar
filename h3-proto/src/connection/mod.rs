@@ -211,10 +211,11 @@ impl DatagramTxQueue {
 }
 
 /// Lazily allocated heap-tier extension state for optional HTTP/3 extensions
-/// (outbound HTTP/3 Datagram FIFO queue, RFC 9114 Server Push tracker, and
-/// client push header-buffer factory), grouped behind one
-/// `Option<Box<HeapExtras<ReqBuf>>>` so `Connection` pays only 8 inline bytes
-/// (zero on bare `no_std`) and zero heap allocation unless an extension is used.
+/// (outbound HTTP/3 Datagram FIFO queue, RFC 9114 Server Push tracker, client
+/// push header-buffer factory, and RFC 9204 QPACK dynamic table pair), grouped
+/// behind one `Option<Box<HeapExtras<ReqBuf>>>` so `Connection` pays only 8
+/// inline bytes (zero on bare `no_std`) and zero heap allocation unless an
+/// extension is used.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 struct HeapExtras<ReqBuf> {
   dgram_tx: DatagramTxQueue,
@@ -223,6 +224,8 @@ struct HeapExtras<ReqBuf> {
   /// fresh `HDR_CAP` header buffers without adding crate-private `ReqBufAlloc`
   /// to the public `handle_stream` signature.
   push_buf_factory: Option<fn() -> ReqBuf>,
+  /// Optional RFC 9204 QPACK dynamic table encoder/decoder bundle.
+  qpack: Option<std::boxed::Box<qpack::DynamicQpack>>,
 }
 
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
@@ -232,6 +235,7 @@ impl<ReqBuf> HeapExtras<ReqBuf> {
       dgram_tx: DatagramTxQueue::new(),
       push: None,
       push_buf_factory: None,
+      qpack: None,
     }
   }
 
@@ -243,6 +247,14 @@ impl<ReqBuf> HeapExtras<ReqBuf> {
     self
       .push
       .get_or_insert_with(|| std::boxed::Box::new(crate::push::PushTracker::new()))
+  }
+
+  fn qpack_ref(&self) -> Option<&qpack::DynamicQpack> {
+    self.qpack.as_deref()
+  }
+
+  fn qpack_mut(&mut self) -> Option<&mut qpack::DynamicQpack> {
+    self.qpack.as_deref_mut()
   }
 }
 
@@ -919,6 +931,27 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   /// duplicate consistency inline.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   push: Option<&'a mut crate::push::PushTracker>,
+  /// Disjoint borrow of the connection's optional RFC 9204 QPACK dynamic
+  /// decoder (heap tiers only).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  qpack_dec: Option<&'a mut qpack::QpackDecoder>,
+  /// Disjoint borrow of the transient decoded-lines buffer for dynamic QPACK
+  /// field sections (heap tiers only).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  qpack_decoded: Option<&'a mut std::vec::Vec<(std::string::String, std::string::String)>>,
+  /// Disjoint borrows of `peer_closed` and `peer_fin_pending` on this stream's
+  /// `StreamEntry` so a FIN deferred while QPACK-blocked can be applied cleanly
+  /// once the unblocked stream drains (heap tiers only).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  peer_closed: &'a mut bool,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  peer_fin_pending: &'a mut bool,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  send_closed: bool,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  deferred_fin: bool,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  blocked_now: bool,
   /// Whether a HEADERS section already completed on this stream (initialized from
   /// the recv FSM's [`headers_seen`](crate::stream::Stream::headers_seen) at build
   /// time, then set `true` the moment this carrier first observes / abandons a
@@ -980,6 +1013,10 @@ where
     if rf.stream_reset_recorded() {
       return Ok(None);
     }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if rf.blocked_now {
+      return Ok(None);
+    }
     // Drive the request FSM via the borrow-free `advance` (it reports each item as
     // owned offsets / a section length, not a borrow), looping ONLY to skip an
     // established-but-empty DATA frame; for a yieldable item the borrow is re-derived
@@ -996,15 +1033,21 @@ where
       // `Closed`), or a stream-scoped reset on a general request stream (RFC 9114
       // §4.1.2 — the connection stays live; only this stream is aborted). Still returns
       // the `Err` so the driver learns the code.
-      let advanced = match rf
-        .items
-        .advance_with(*rf.connect_open, rf.allow_push_promise())
-      {
+      let advanced = match rf.advance_next_item() {
         Ok(advanced) => advanced,
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        Err(AdvanceError::Blocked(ric)) => {
+          rf.handle_blocked(ric)?;
+          return Ok(None);
+        }
         Err(e) => return Err(rf.route_advance_error(e)),
       };
       match advanced {
-        None => return Ok(None),
+        None => {
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          rf.apply_deferred_fin();
+          return Ok(None);
+        }
         // A HEADERS section. The FSM classified it by placement ([`HeadersKind`]: an
         // `Initial` leading section — request / interim / final response — or a `Trailers`
         // section, after the body OR a bodyless leading message). The role-based placement
@@ -1013,19 +1056,34 @@ where
         // break out so it (and the readiness side effect + the borrowing yield) run once,
         // outside the skip loop.
         Some(Advanced::Headers { acc_end, kind }) => {
-          break NextBuffered::Headers { acc_end, kind };
+          break NextBuffered::Headers {
+            src: SectionSource::Buffered(acc_end),
+            kind,
+          };
+        }
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        Some(Advanced::DynamicHeaders { kind }) => {
+          break NextBuffered::Headers {
+            src: SectionSource::Dynamic,
+            kind,
+          };
         }
         Some(Advanced::PushPromise {
           push_id,
           section_start,
           acc_end,
         }) => {
-          if rf.accept_push_promise(push_id, section_start, acc_end)? {
-            break NextBuffered::PushPromise {
-              push_id,
-              section_start,
-              acc_end,
-            };
+          let src = SectionSource::BufferedSlice(section_start, acc_end);
+          if rf.accept_push_promise(push_id, src)? {
+            break NextBuffered::PushPromise { push_id, src };
+          }
+          continue;
+        }
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        Some(Advanced::DynamicPushPromise { push_id }) => {
+          let src = SectionSource::Dynamic;
+          if rf.accept_push_promise(push_id, src)? {
+            break NextBuffered::PushPromise { push_id, src };
           }
           continue;
         }
@@ -1064,14 +1122,10 @@ where
         }
       }
     };
-    let (acc_end, kind) = match next_buffered {
-      NextBuffered::Headers { acc_end, kind } => (acc_end, kind),
-      NextBuffered::PushPromise {
-        push_id,
-        section_start,
-        acc_end,
-      } => {
-        let headers = rf.items.decode_buffered_slice(section_start, acc_end)?;
+    let (src, kind) = match next_buffered {
+      NextBuffered::Headers { src, kind } => (src, kind),
+      NextBuffered::PushPromise { push_id, src } => {
+        let headers = rf.decode_source(src)?;
         return Ok(Some(Frame::PushPromise { push_id, headers }));
       }
     };
@@ -1081,12 +1135,12 @@ where
     // by scope through `fail_or_reset` BEFORE it is returned. Only after it returns Ok
     // do the observation side effects + the borrowing yield run — so a section that
     // fails validation never marks the request observed nor establishes.
-    let outcome = rf.accept_headers_section(kind, acc_end)?;
+    let outcome = rf.accept_headers_section(kind, src)?;
     // A trailing section is just `Frame::Trailers` (either role): it carries no handshake
     // readiness (the leading section already granted it). Re-decode the now-validated
     // buffered section and yield it.
     if let HeadersAccept::Trailers = outcome {
-      let hs = rf.items.decode_buffered_headers(acc_end)?;
+      let hs = rf.decode_source(src)?;
       return Ok(Some(Frame::Trailers(hs)));
     }
     // A leading (`Initial`) section that PASSED validation is current. We are about to
@@ -1127,31 +1181,42 @@ where
           *rf.tunnel_established = true;
         }
       }
-      let hs = rf.items.decode_buffered_headers(acc_end)?;
+      let hs = rf.decode_source(src)?;
       Ok(Some(Frame::Response {
         interim,
         headers: hs,
       }))
     } else {
       // A server request leading section (the only remaining `HeadersAccept`).
-      let hs = rf.items.decode_buffered_headers(acc_end)?;
+      let hs = rf.decode_source(src)?;
       Ok(Some(Frame::Request(hs)))
     }
   }
 }
 
+/// Where a completed HEADERS / `PUSH_PROMISE` section's decoded lines come from.
+#[derive(Clone, Copy)]
+enum SectionSource {
+  /// Static-only section stored in `fsm.hdr_acc[..acc_end]`.
+  Buffered(usize),
+  /// Static-only `PUSH_PROMISE` section stored in `fsm.hdr_acc[start..end]`.
+  BufferedSlice(usize, usize),
+  /// Dynamically decoded UTF-8 lines stored in `qpack_decoded`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  Dynamic,
+}
+
 /// Borrow-free item descriptor yielded out of [`Frames::next`]'s skip loop so
-/// the final borrowing decode (`decode_buffered_headers` /
-/// `decode_buffered_slice`) happens outside the loop on stable NLL.
+/// the final borrowing decode (`decode_source`) happens outside the loop on
+/// stable NLL.
 enum NextBuffered {
   Headers {
-    acc_end: usize,
+    src: SectionSource,
     kind: HeadersKind,
   },
   PushPromise {
     push_id: u64,
-    section_start: usize,
-    acc_end: usize,
+    src: SectionSource,
   },
 }
 
@@ -1272,6 +1337,13 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       };
       if !recorded {
         self.fail_connection(H3Error::ExcessiveLoad);
+      } else {
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        if let Some(decoder) = self.qpack_dec.as_deref_mut()
+          && let Err(h3) = decoder.on_stream_cancelled(self.id)
+        {
+          self.fail_connection(h3);
+        }
       }
     }
   }
@@ -1295,6 +1367,136 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     false
   }
 
+  /// Advances the underlying stream FSM, passing optional dynamic QPACK context
+  /// on heap tiers when dynamic QPACK is enabled.
+  fn advance_next_item(&mut self) -> Result<Option<Advanced>, AdvanceError>
+  where
+    ReqBuf: AsMut<[u8]>,
+  {
+    let allow_push = self.allow_push_promise();
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    {
+      let second_initial_illegal = if self.is_client {
+        *self.final_response_seen
+      } else {
+        self.first_headers_seen
+      };
+      let ctx = match (
+        self.qpack_dec.as_deref_mut(),
+        self.qpack_decoded.as_deref_mut(),
+      ) {
+        (Some(decoder), Some(decoded)) => Some(crate::stream::DynamicDecodeCtx {
+          stream_id: self.id,
+          decoder,
+          decoded,
+          second_initial_illegal,
+        }),
+        _ => None,
+      };
+      self
+        .items
+        .advance_with_qpack(*self.connect_open, allow_push, ctx)
+    }
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+    {
+      self.items.advance_with(*self.connect_open, allow_push)
+    }
+  }
+
+  /// Parks this stream when a dynamic QPACK field section requires entries not
+  /// yet received on the peer's encoder stream (`ric > insert_count`), storing
+  /// any unconsumed tail bytes and deferred FIN state.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn handle_blocked(&mut self, ric: u64) -> Result<(), H3Error>
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    let Some(decoder) = self.qpack_dec.as_deref_mut() else {
+      self.fail_or_reset(H3Error::QpackDecompressionFailed);
+      return Err(H3Error::QpackDecompressionFailed);
+    };
+    let tail = self.items.remaining_input();
+    if let Err(h3) = decoder.park_blocked(self.id, ric, tail, self.deferred_fin) {
+      self.fail_or_reset(h3);
+      return Err(h3);
+    }
+    self.blocked_now = true;
+    self.deferred_fin = false;
+    self.items.consume_all_input();
+    Ok(())
+  }
+
+  /// Applies a peer FIN that arrived while this stream was blocked on QPACK
+  /// encoder-stream inserts, once the unblocked stream finishes draining its
+  /// buffered frames.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn apply_deferred_fin(&mut self)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    if !self.deferred_fin
+      || self.blocked_now
+      || self.phase.is_failed()
+      || self.stream_reset_recorded()
+    {
+      return;
+    }
+    self.deferred_fin = false;
+    if *self.peer_closed {
+      return;
+    }
+    match self.items.fin() {
+      Ok(()) => {
+        if self.is_tunnel {
+          if *self.request_abandoned {
+            *self.peer_closed = true;
+          } else if *self.tunnel_established {
+            *self.peer_closed = true;
+            let _ = self.events.push_lifecycle(Event::PeerClosed);
+          } else {
+            *self.peer_fin_pending = true;
+          }
+        } else {
+          *self.peer_closed = true;
+          if self.send_closed || (self.is_push && self.is_client) {
+            if let Some(decoder) = self.qpack_dec.as_deref_mut() {
+              decoder.deferred_retire.push((self.id, self.is_push));
+            }
+          }
+        }
+      }
+      Err(e) => {
+        *self.peer_closed = true;
+        let mapped = if self.is_client && matches!(e, H3Error::RequestIncomplete) {
+          H3Error::MessageError
+        } else {
+          e
+        };
+        self.fail_or_reset(mapped);
+      }
+    }
+  }
+
+  /// Yields a [`HeaderSet`] from either the buffered static accumulator or the
+  /// dynamically decoded QPACK lines buffer.
+  fn decode_source(&mut self, src: SectionSource) -> Result<HeaderSet<'_>, H3Error>
+  where
+    ReqBuf: AsRef<[u8]>,
+  {
+    match src {
+      SectionSource::Buffered(acc_end) => self.items.decode_buffered_headers(acc_end),
+      SectionSource::BufferedSlice(start, end) => self.items.decode_buffered_slice(start, end),
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      SectionSource::Dynamic => {
+        let lines = self
+          .qpack_decoded
+          .as_deref()
+          .map_or(&[][..], std::vec::Vec::as_slice);
+        Ok(qpack::field_lines_from_dynamic(lines))
+      }
+    }
+  }
+
   /// Validates and records one inbound `PUSH_PROMISE` frame (`0x05`, RFC 9114
   /// §7.2.5), shared by [`Frames::next`] and
   /// [`drain_for_errors`](Self::drain_for_errors) for parity.
@@ -1302,12 +1504,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// [`Frame::PushPromise`], or `Ok(false)` if it was already cancelled or
   /// falls at or above the client's `GOAWAY` push ID (validated and skipped).
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn accept_push_promise(
-    &mut self,
-    push_id: u64,
-    section_start: usize,
-    acc_end: usize,
-  ) -> Result<bool, H3Error>
+  fn accept_push_promise(&mut self, push_id: u64, src: SectionSource) -> Result<bool, H3Error>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
@@ -1320,7 +1517,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       self.fail_connection(H3Error::IdError);
       return Err(H3Error::IdError);
     }
-    let mut hs = match self.items.decode_buffered_slice(section_start, acc_end) {
+    let mut hs = match self.decode_source(src) {
       Ok(hs) => hs,
       Err(e) => {
         self.fail_or_reset(e);
@@ -1359,12 +1556,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   }
 
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn accept_push_promise(
-    &mut self,
-    _push_id: u64,
-    _section_start: usize,
-    _acc_end: usize,
-  ) -> Result<bool, H3Error>
+  fn accept_push_promise(&mut self, _push_id: u64, _src: SectionSource) -> Result<bool, H3Error>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
@@ -1394,6 +1586,8 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
         }
       }
       AdvanceError::HeaderBufferFull | AdvanceError::LocalQpackLimit => H3Error::ExcessiveLoad,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      AdvanceError::Blocked(_) => H3Error::QpackDecompressionFailed,
     };
     self.fail_or_reset(h3);
     h3
@@ -1426,13 +1620,13 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   fn validate_section(
     &mut self,
     kind: MessageKind,
-    acc_end: usize,
+    src: SectionSource,
   ) -> Result<validate::ValidatedSection, H3Error>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
-    let mut hs = match self.items.decode_buffered_headers(acc_end) {
+    let mut hs = match self.decode_source(src) {
       Ok(hs) => hs,
       Err(e) => {
         self.fail_or_reset(e);
@@ -1488,7 +1682,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   fn accept_headers_section(
     &mut self,
     kind: HeadersKind,
-    acc_end: usize,
+    src: SectionSource,
   ) -> Result<HeadersAccept, H3Error>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
@@ -1497,7 +1691,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     // A trailing section is never a placement violation (the FSM enforces
     // at-most-one / nothing-after) and never re-arms `first_headers_seen`.
     if kind.is_trailers() {
-      self.validate_section(MessageKind::Trailers, acc_end)?;
+      self.validate_section(MessageKind::Trailers, src)?;
       return Ok(HeadersAccept::Trailers);
     }
     // A leading (`Initial`) section. The role-based placement reject both paths apply,
@@ -1529,7 +1723,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       // A response: decide interim vs final by `:status` (a dedicated decode pass),
       // routing the decode AND the missing-`:status` malformed-message error through
       // the scope splitter, then validate under the kind the `:status` class selects.
-      let interim = match self.classify_response(acc_end)? {
+      let interim = match self.classify_response(src)? {
         Some(interim) => interim,
         None => {
           self.fail_or_reset(H3Error::MessageError);
@@ -1547,7 +1741,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
         *self.final_response_seen = true;
         MessageKind::Response
       };
-      let summary = self.validate_section(kind, acc_end)?;
+      let summary = self.validate_section(kind, src)?;
       if !interim {
         if (self.is_tunnel || *self.is_connect) && summary.is_2xx {
           *self.connect_open = true;
@@ -1579,7 +1773,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     } else {
       // A request: validate under `Request` (pseudo-header presence/ordering, CONNECT
       // / Extended-CONNECT shape, field rules).
-      let summary = self.validate_section(MessageKind::Request, acc_end)?;
+      let summary = self.validate_section(MessageKind::Request, src)?;
       if summary.is_connect {
         *self.is_connect = true;
       }
@@ -1599,12 +1793,12 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// message). A dedicated decode pass whose decode error is routed through
   /// [`fail_or_reset`](Self::fail_or_reset) before being returned, so a malformed
   /// QPACK interim section (the FSM defers its validation) is not a silent `Err`.
-  fn classify_response(&mut self, acc_end: usize) -> Result<Option<bool>, H3Error>
+  fn classify_response(&mut self, src: SectionSource) -> Result<Option<bool>, H3Error>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
-    let mut hs = match self.items.decode_buffered_headers(acc_end) {
+    let mut hs = match self.decode_source(src) {
       Ok(hs) => hs,
       Err(e) => {
         self.fail_or_reset(e);
@@ -1772,21 +1966,38 @@ where
     if self.stream_reset_recorded() {
       return;
     }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if self.blocked_now {
+      return;
+    }
     loop {
-      match self
-        .items
-        .advance_with(*self.connect_open, self.allow_push_promise())
-      {
+      match self.advance_next_item() {
         // No protocol error in the remaining bytes: every supplied byte is now
         // validated. Discarding the items is intentional (the driver abandoned them).
-        Ok(None) => return,
+        Ok(None) => {
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          self.apply_deferred_fin();
+          return;
+        }
         Ok(Some(Advanced::PushPromise {
           push_id,
           section_start,
           acc_end,
         })) => {
           if self
-            .accept_push_promise(push_id, section_start, acc_end)
+            .accept_push_promise(
+              push_id,
+              SectionSource::BufferedSlice(section_start, acc_end),
+            )
+            .is_err()
+          {
+            return;
+          }
+        }
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        Ok(Some(Advanced::DynamicPushPromise { push_id })) => {
+          if self
+            .accept_push_promise(push_id, SectionSource::Dynamic)
             .is_err()
           {
             return;
@@ -1800,25 +2011,17 @@ where
         // stream) before it returns. The routine also sets `first_headers_seen`; the drop
         // path adds only the UNOBSERVED-first-HEADERS abandonment bookkeeping below.
         Ok(Some(Advanced::Headers { acc_end, kind })) => {
-          // On an accepted (valid) section we keep scanning; on an error the routine
-          // already `fail_or_reset`-ed, so stop. Readiness is NOT granted on the drop path
-          // (`on_headers_decoded` runs only from the live yield), so an unobserved LEADING
-          // message COMPLETION marks the stream `request_abandoned` — every later observable
-          // path then treats it as inert (no `Frame::Data` from a tunnel the driver never
-          // established, no `PeerClosed` on a clean FIN) WITHOUT failing the connection (a
-          // lazy drop is not a protocol violation).
-          //
-          // Only a COMPLETED leading message abandons: an unobserved SERVER `Request` or an
-          // unobserved CLIENT FINAL (non-interim) response. An unobserved INTERIM 1xx is
-          // validated-and-IGNORED — interims are optional and do NOT complete the leading
-          // message, so abandoning on one would make the stream validation-only forever and
-          // SWALLOW a later final response (the stream could never establish). A `Trailers`
-          // section never abandons either. KEEP scanning the rest of THIS input regardless —
-          // a trailing forbidden frame routes through `fail_into`, and a coalesced DATA frame
-          // hits the establishment gate in the DATA arm (an unobserved request never
-          // established the tunnel, so that DATA is premature, RFC 9114 §4.4); both SUPERSEDE
-          // mere abandonment.
-          match self.accept_headers_section(kind, acc_end) {
+          match self.accept_headers_section(kind, SectionSource::Buffered(acc_end)) {
+            Ok(HeadersAccept::Request | HeadersAccept::Response { interim: false }) => {
+              *self.request_abandoned = true;
+            }
+            Ok(HeadersAccept::Response { interim: true } | HeadersAccept::Trailers) => {}
+            Err(_) => return,
+          }
+        }
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        Ok(Some(Advanced::DynamicHeaders { kind })) => {
+          match self.accept_headers_section(kind, SectionSource::Dynamic) {
             Ok(HeadersAccept::Request | HeadersAccept::Response { interim: false }) => {
               *self.request_abandoned = true;
             }
@@ -1843,6 +2046,11 @@ where
           if self.fail_if_premature_data() {
             return;
           }
+        }
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        Err(AdvanceError::Blocked(ric)) => {
+          let _ = self.handle_blocked(ric);
+          return;
         }
         Err(e) => {
           // The same scope split the live path uses (`route_advance_error` →
@@ -3390,6 +3598,12 @@ enum LastTransmit {
   Signal,
   /// The dedicated control-stream GOAWAY frame ([`GoAwayTx`]).
   GoAway,
+  /// Outbound RFC 9204 QPACK encoder-stream (`0x02`) instructions.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  QpackEnc,
+  /// Outbound RFC 9204 QPACK decoder-stream (`0x03`) instructions.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  QpackDec,
   /// A byte transmit from the [`TxRing`].
   Ring,
 }
@@ -4414,6 +4628,184 @@ where
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   fn clear_datagrams(&mut self) {}
 
+  /// Returns a shared reference to the optional QPACK dynamic pair (heap tiers).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn qpack_ref(&self) -> Option<&qpack::DynamicQpack> {
+    self.extras.as_deref().and_then(HeapExtras::qpack_ref)
+  }
+
+  /// Returns a mutable reference to the optional QPACK dynamic pair (heap tiers).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn qpack_mut(&mut self) -> Option<&mut qpack::DynamicQpack> {
+    self.extras.as_deref_mut().and_then(HeapExtras::qpack_mut)
+  }
+
+  /// Pops the next guaranteed-delivery `Event::StreamUnblocked` (heap tiers).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn pop_qpack_unblocked_event(&mut self) -> Option<Event> {
+    self
+      .qpack_mut()?
+      .decoder
+      .pop_unblocked()
+      .map(Event::StreamUnblocked)
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn pop_qpack_unblocked_event(&mut self) -> Option<Event> {
+    None
+  }
+
+  /// Drops queued outbound QPACK encoder/decoder stream bytes (heap tiers).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn clear_qpack_outbound(&mut self) {
+    if let Some(q) = self.qpack_mut() {
+      q.clear_outbound();
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn clear_qpack_outbound(&mut self) {}
+
+  /// Notifies the QPACK decoder that inbound stream `id` was cancelled/reset
+  /// (removing any blocked entry and queueing `StreamCancellation(id)`).
+  /// Fails the connection with `H3Error::ExcessiveLoad` if the outbound QPACK
+  /// decoder buffer cannot accept the cancellation instruction.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn qpack_cancel_inbound_stream(&mut self, id: StreamId)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    let err = self
+      .qpack_mut()
+      .and_then(|q| q.decoder.on_stream_cancelled(id).err());
+    if let Some(h3) = err {
+      self.fail(h3);
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn qpack_cancel_inbound_stream(&mut self, _id: StreamId)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+  }
+
+  /// Releases encoder-tracked unacknowledged sections for a stream whose
+  /// registration was rolled back before reaching the wire.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn qpack_cancel_encoder_stream(&mut self, id: StreamId) {
+    if let Some(q) = self.qpack_mut() {
+      q.encoder.cancel_stream(id);
+    }
+  }
+
+  /// Configures RFC 9204 QPACK dynamic-table support before [`start`](Self::start)
+  /// (heap tiers only).
+  ///
+  /// Passing `(0, 0)` disables the dynamic table and leaves `Connection` in its
+  /// default zero-allocation static-only profile. Non-zero values advertise
+  /// `SETTINGS_QPACK_MAX_TABLE_CAPACITY` and `SETTINGS_QPACK_BLOCKED_STREAMS`,
+  /// enable decoding dynamic field sections and encoder-stream instructions, and
+  /// allow dynamic encoding up to `min(max_table_capacity, peer_max_table_capacity)`.
+  ///
+  /// Must be called while the connection is still `Created` (before `start()`).
+  /// Rejects `max_table_capacity > MAX_DYNAMIC_TABLE_CAPACITY` or
+  /// `max_blocked_streams > varint::MAX` with
+  /// [`Error::Protocol`]`(`[`H3Error::SettingsError`]`)`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub fn configure_qpack(
+    &mut self,
+    max_table_capacity: usize,
+    max_blocked_streams: u64,
+  ) -> Result<(), Error> {
+    if self.is_terminal() {
+      return Err(Error::Closed);
+    }
+    if !self.phase.is_created() {
+      return Err(Error::Protocol(H3Error::SettingsError));
+    }
+    if max_table_capacity > qpack::MAX_DYNAMIC_TABLE_CAPACITY || max_blocked_streams > varint::MAX {
+      return Err(Error::Protocol(H3Error::SettingsError));
+    }
+    let cap_u64 =
+      u64::try_from(max_table_capacity).map_err(|_| Error::Protocol(H3Error::SettingsError))?;
+    self.settings_local = self
+      .settings_local
+      .with_qpack_max_table_capacity(cap_u64)
+      .with_qpack_blocked_streams(max_blocked_streams);
+    if max_table_capacity == 0 && max_blocked_streams == 0 {
+      if let Some(ex) = self.extras.as_deref_mut() {
+        ex.qpack = None;
+      }
+    } else {
+      let ex = self
+        .extras
+        .get_or_insert_with(|| std::boxed::Box::new(HeapExtras::new()));
+      ex.qpack = Some(std::boxed::Box::new(qpack::DynamicQpack::new(
+        max_table_capacity,
+        max_blocked_streams,
+      )));
+    }
+    Ok(())
+  }
+
+  /// Local advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (`0` by default).
+  pub const fn local_qpack_max_table_capacity(&self) -> u64 {
+    self.settings_local.qpack_max_table_capacity()
+  }
+
+  /// Local advertised `SETTINGS_QPACK_BLOCKED_STREAMS` (`0` by default).
+  pub const fn local_qpack_blocked_streams(&self) -> u64 {
+    self.settings_local.qpack_blocked_streams()
+  }
+
+  /// Read-only view of the QPACK encoder's dynamic table, if dynamic QPACK was
+  /// configured via [`configure_qpack`](Self::configure_qpack).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub fn qpack_encoder_table(&self) -> Option<&qpack::DynamicTable> {
+    self
+      .qpack_ref()
+      .map(qpack::DynamicQpack::encoder)
+      .map(qpack::QpackEncoder::table)
+  }
+
+  /// Read-only view of the QPACK decoder's dynamic table, if dynamic QPACK was
+  /// configured via [`configure_qpack`](Self::configure_qpack).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub fn qpack_decoder_table(&self) -> Option<&qpack::DynamicTable> {
+    self
+      .qpack_ref()
+      .map(qpack::DynamicQpack::decoder)
+      .map(qpack::QpackDecoder::table)
+  }
+
+  /// Number of inbound streams currently blocked waiting for peer QPACK
+  /// encoder-stream inserts (`0` when dynamic QPACK is disabled).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub fn qpack_blocked_streams(&self) -> usize {
+    self.qpack_ref().map_or(0, |q| q.decoder.blocked_count())
+  }
+
+  /// Our outbound QPACK encoder stream's id once provided.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn qpack_enc_out_id(&self) -> Option<StreamId> {
+    self
+      .roles
+      .get(StreamRole::QpackEncOut.index())
+      .copied()
+      .flatten()
+  }
+
+  /// Our outbound QPACK decoder stream's id once provided.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn qpack_dec_out_id(&self) -> Option<StreamId> {
+    self
+      .roles
+      .get(StreamRole::QpackDecOut.index())
+      .copied()
+      .flatten()
+  }
+
   /// Drops any queued outbound HTTP Datagrams associated with `id` (heap tiers).
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn purge_datagrams(&mut self, id: StreamId) {
@@ -4640,6 +5032,7 @@ where
   {
     self.clear_datagrams();
     self.clear_push_queues();
+    self.clear_qpack_outbound();
     Phase::fail_into(
       &mut self.phase,
       &mut self.close_pending,
@@ -5213,6 +5606,7 @@ where
       return;
     }
     if let Some(removed) = self.remove_stream_defer_push_binding(id) {
+      self.qpack_cancel_inbound_stream(id);
       if self.tunnel_id == Some(id) {
         self.tunnel_id = None;
       }
@@ -5455,7 +5849,51 @@ where
     {
       self.finish_reconcile_reset(id);
     }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    self.reconcile_deferred_qpack_retires();
   }
+
+  /// Retires `General` streams whose QPACK-deferred peer FIN completed full
+  /// stream closure inside a `Frames` iterator.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn reconcile_deferred_qpack_retires(&mut self) {
+    let mut retired = std::vec::Vec::new();
+    if let Some(q) = self.qpack_mut()
+      && !q.decoder.deferred_retire.is_empty()
+    {
+      core::mem::swap(&mut retired, &mut q.decoder.deferred_retire);
+    }
+    for (id, is_push) in retired {
+      let _ = self.remove_stream(id);
+      if is_push
+        && Ro::IS_CLIENT
+        && let Some(q) = self.qpack_mut()
+      {
+        q.decoder.deferred_uni_free.push(id);
+      }
+    }
+  }
+
+  /// Releases `uni` tracking slots for client push streams retired via
+  /// deferred QPACK FIN.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn reconcile_deferred_qpack_uni(&mut self)
+  where
+    UniBuf: AsMut<[UniSlot]>,
+  {
+    let mut to_free = std::vec::Vec::new();
+    if let Some(q) = self.qpack_mut()
+      && !q.decoder.deferred_uni_free.is_empty()
+    {
+      core::mem::swap(&mut to_free, &mut q.decoder.deferred_uni_free);
+    }
+    for id in to_free {
+      let _ = self.take_uni_state(id);
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn reconcile_deferred_qpack_uni(&mut self) {}
 
   /// Completes slot removal, DATA purge, and `STOP_SENDING` bookkeeping for an already
   /// marked-reconciled deferred reset `id`.
@@ -5464,6 +5902,7 @@ where
     TxBuf: AsMut<[u8]>,
   {
     let removed = self.remove_stream(id);
+    self.qpack_cancel_inbound_stream(id);
     if removed.is_some() && self.tunnel_id == Some(id) {
       self.tunnel_id = None;
     }
@@ -5652,9 +6091,10 @@ where
           if !active_max.is_some_and(|max| push_id <= max) {
             return Err(H3Error::IdError);
           }
-          let tracker = extras
-            .get_or_insert_with(|| std::boxed::Box::new(HeapExtras::new()))
-            .push_mut();
+          let ex = extras.get_or_insert_with(|| std::boxed::Box::new(HeapExtras::new()));
+          let HeapExtras { push, qpack, .. } = ex.as_mut();
+          let tracker =
+            push.get_or_insert_with(|| std::boxed::Box::new(crate::push::PushTracker::new()));
           // RFC 9114 §7.2.3: a server MUST reject CANCEL_PUSH for a push ID not
           // yet transmitted in a PUSH_PROMISE with H3_ID_ERROR; a client
           // tolerates reordered CANCEL_PUSH arriving ahead of PUSH_PROMISE.
@@ -5670,7 +6110,11 @@ where
                 *tunnel_id = None;
               }
             }
-            if !Ro::IS_CLIENT {
+            if Ro::IS_CLIENT {
+              if let Some(q) = qpack.as_deref_mut() {
+                q.decoder.on_stream_cancelled(bound_id)?;
+              }
+            } else {
               let _ = tx.purge_stream(bound_id);
               if *last_tx == LastTransmit::Ring && !tx.has_front() {
                 *last_tx = LastTransmit::None;
@@ -5711,6 +6155,13 @@ where
     };
     if let Some(settings) = fed.settings {
       self.settings_peer = Some(settings);
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      if let Some(q) = self.qpack_mut() {
+        q.configure_peer(
+          settings.qpack_max_table_capacity(),
+          settings.qpack_blocked_streams(),
+        );
+      }
     }
     if let Some(info) = fed.origin {
       self.origin_event_due = Some(info);
@@ -5741,33 +6192,28 @@ where
     bytes: &'a [u8],
     scratch: &'a mut [u8],
     observed: bool,
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] use_replay: bool,
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] deferred_fin: bool,
   ) -> Result<Frames<'a, 'req, 'event, ReqBuf, EventBuf>, H3Error>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
     let is_client = Ro::IS_CLIENT;
-    // Decide the role-specific first-HEADERS readiness side effects before the request FSM
-    // is borrowed: the client arms the establish on its first FINAL response; the server
-    // flips the tunnel entry's `observed` (the `Frame::Request` yield is itself the gate
-    // `accept_with` waits on). Each role arms exactly one. Both fire ONLY when
-    // `Frames::next` yields the first HEADERS (the observation point), never from the
-    // drop-drain.
-    //
-    // The client arms it for EVERY request stream, INDEPENDENT of the connection phase —
-    // per-stream establishment is decoupled from connection-level establishment. The split
-    // in `Frames::next` keeps them apart: the CONNECT TUNNEL'S final response runs the
-    // connection-scoped `Phase::establish_into` (gated INTERNALLY on `Handshaking`, so a
-    // response after a close / failure does not re-establish) AND sets the per-stream flag;
-    // a GENERAL stream's final response sets ONLY its per-stream `established` flag, in ANY
-    // phase. So a general client stream opened via `open_request` AFTER a CONNECT tunnel
-    // moved the connection to `Open` still establishes per-stream (gating `Frame::Data`),
-    // even though the connection is no longer `Handshaking`. (Evaluated here because the
-    // transition fires from inside the lending iterator over a disjoint borrow.)
     let establish_on_response = is_client;
     let needs_request = !is_client && !observed;
     Ok(Frames {
-      inner: self.build_request_frames(id, bytes, scratch, establish_on_response, needs_request),
+      inner: self.build_request_frames(
+        id,
+        bytes,
+        scratch,
+        establish_on_response,
+        needs_request,
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        use_replay,
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        deferred_fin,
+      ),
     })
   }
 
@@ -5776,23 +6222,6 @@ where
   /// validation-only drain ([`drain_request_abandoned`](Self::drain_request_abandoned)).
   /// Returns `None` if `id` has no [`StreamEntry`] (the caller then hands the driver
   /// an empty [`Frames`]).
-  ///
-  /// The per-stream subset of the carrier's disjoint borrows now lives in ONE
-  /// `StreamEntry`: the recv FSM the iterator drives plus its `abandoned` /
-  /// `established` / `observed` markers. We destructure `self` into disjoint field
-  /// borrows, look the entry up in `streams` (one field), and split the entry — so the
-  /// FSM borrow and the entry-marker borrows are distinct from the connection-shared
-  /// `phase` / `events` / `close_pending` / `conn_error` borrows. The server's
-  /// `on_first_request` is the conditional `&mut entry.observed` borrow, which an
-  /// `Option<&mut bool>` PARAMETER could not express (the caller would have to borrow
-  /// that field while also passing `&mut self`); passing `needs_request` /
-  /// `establish_on_response` as plain `bool`s keeps every field borrow inside this split.
-  ///
-  /// `establish_on_response` arms the client's `Handshaking → Open` establish on the
-  /// first OBSERVED response (`false` on the server / abandoned path); `needs_request`
-  /// arms the server's `observed` flip on the first OBSERVED request (the abandoned path
-  /// passes `false` so neither carrier is armed). Both fire only from a real
-  /// [`Frames::next`] yield — never from the drop-drain.
   #[inline]
   fn build_request_frames<'a>(
     &'a mut self,
@@ -5801,6 +6230,8 @@ where
     scratch: &'a mut [u8],
     establish_on_response: bool,
     needs_request: bool,
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] use_replay: bool,
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] deferred_fin: bool,
   ) -> Option<RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf>>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
@@ -5824,21 +6255,18 @@ where
       ..
     } = self;
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let (dgram_tx, push) = match extras.as_deref_mut() {
-      Some(ex) => (Some(&mut ex.dgram_tx), ex.push.as_deref_mut()),
-      None => (None, None),
+    let (dgram_tx, push, qpack) = match extras.as_deref_mut() {
+      Some(ex) => (
+        Some(&mut ex.dgram_tx),
+        ex.push.as_deref_mut(),
+        ex.qpack.as_deref_mut(),
+      ),
+      None => (None, None, None),
     };
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let local_goaway = *local_goaway;
     let entry = streams.get_mut(id)?;
-    // Read whether a HEADERS section already completed BEFORE the FSM is moved into the
-    // carrier (an immutable read that ends before the `&mut entry.fsm` split below), so
-    // the second-HEADERS guard works across `handle_stream` calls too.
     let first_headers_seen = entry.fsm.as_ref()?.headers_seen();
-    // The tunnel-vs-general identity is the connection marker's const (`Mo::IS_TUNNEL`),
-    // not a per-entry field: the client's establish split in `Frames::next` reads it to
-    // pick connection-scoped (tunnel) vs per-stream (general) establishment, and
-    // `fail_or_reset` reads it to pick the error scope.
     let is_tunnel = Mo::IS_TUNNEL;
     let is_push = entry.is_push;
     let request_abandoned = &mut entry.abandoned;
@@ -5849,10 +6277,36 @@ where
     let datagrams = &mut entry.datagrams;
     let observed = &mut entry.observed;
     let on_first_request = needs_request.then_some(observed);
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let peer_closed = &mut entry.peer_closed;
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let peer_fin_pending = &mut entry.peer_fin_pending;
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let send_closed = entry.send == SendState::Closed;
     let fsm = entry.fsm.as_mut()?;
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let (qpack_dec, qpack_decoded, input) = match qpack {
+      Some(q) => {
+        let qpack::DynamicQpack {
+          decoder,
+          decoded,
+          replay_buf,
+          ..
+        } = q;
+        let input: &'a [u8] = if use_replay {
+          replay_buf.as_slice()
+        } else {
+          bytes
+        };
+        (Some(decoder), Some(decoded), input)
+      }
+      None => (None, None, bytes),
+    };
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+    let input = bytes;
     Some(RequestFrames {
       drain_on_drop: RequestFrames::<ReqBuf, EventBuf>::drain_for_errors,
-      items: fsm.handle(bytes, scratch),
+      items: fsm.handle(input, scratch),
       id,
       phase,
       events,
@@ -5876,65 +6330,82 @@ where
       local_goaway,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       push,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      qpack_dec,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      qpack_decoded,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      peer_closed,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      peer_fin_pending,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      send_closed,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      deferred_fin,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      blocked_now: false,
       first_headers_seen,
     })
   }
 
   /// Drives later request-stream `bytes` through the VALIDATION-ONLY path on an
-  /// already-abandoned (dropped-unobserved) request stream, surfacing nothing. An
-  /// abandoned stream is inert to the driver but not terminal, so it may not bypass the
-  /// FSM/gate (see the observation-gating section on [`Connection`]).
-  ///
-  /// The peer can still commit protocol violations on it, and every one must still fail
-  /// the connection: this builds the same [`RequestFrames`] over
-  /// `fsm.handle(bytes, scratch)` as the normal path (the same disjoint borrows) and
-  /// runs [`drain_for_errors`](RequestFrames::drain_for_errors), which applies the
-  /// premature-DATA establishment gate (the tunnel was never established, so any DATA is
-  /// `H3Error::MessageError`, RFC 9114 §4.4), fails on an FSM `Err` (a forbidden /
-  /// second-HEADERS frame, malformed framing), and grants NO readiness and yields NO
-  /// items. The built iterator is then dropped, so the caller hands the driver an
-  /// empty [`Frames`]. The gate logic is reused, never duplicated.
-  fn drain_request_abandoned(&mut self, id: StreamId, bytes: &[u8], scratch: &mut [u8])
-  where
+  /// already-abandoned (dropped-unobserved) request stream, surfacing nothing.
+  fn drain_request_abandoned(
+    &mut self,
+    id: StreamId,
+    bytes: &[u8],
+    scratch: &mut [u8],
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] use_replay: bool,
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] deferred_fin: bool,
+  ) where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
-    // An abandoned stream grants no readiness on validation, so neither carrier is
-    // armed: `establish_on_response = false` and `needs_request = false` (so
-    // `on_first_request` is `None`). The drain ignores them regardless (it never runs
-    // `on_headers_decoded`), but keeping them inert documents that this path advances
-    // nothing the driver observes. The carrier is then driven for errors and dropped.
-    if let Some(mut rf) = self.build_request_frames(id, bytes, scratch, false, false) {
+    if let Some(mut rf) = self.build_request_frames(
+      id,
+      bytes,
+      scratch,
+      false,
+      false,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      use_replay,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      deferred_fin,
+    ) {
       rf.drain_for_errors();
     }
   }
 
-  /// Handles bytes on a QPACK encoder/decoder stream: the type byte is consumed at
-  /// registration, so any further bytes are encoder/decoder instructions. We
-  /// advertise `QPACK_MAX_TABLE_CAPACITY=0` (the dynamic table is disabled, RFC
-  /// 9204 §4.2), so almost every instruction is a protocol error with a
-  /// stream-specific code (RFC 9204 §6): encoder-stream instructions are
-  /// [`H3Error::QpackEncoderStreamError`] (`0x0201`), decoder-stream instructions
-  /// [`H3Error::QpackDecoderStreamError`] (`0x0202`) — both distinct from the
-  /// field-section-decode `QPACK_DECOMPRESSION_FAILED`.
-  ///
-  /// The sole exception, on the peer's ENCODER stream, is "Set Dynamic Table
-  /// Capacity" with value 0: it sets the capacity to 0, which is legal even when
-  /// our advertised maximum is 0 (a no-op within the maximum). That instruction is
-  /// the single byte `0x20` (pattern `001` + a 5-bit prefixed integer whose value
-  /// 0 fits the prefix, so there is no continuation), so it needs no further
-  /// parsing: a `0x20` byte is skipped, and any other encoder-stream byte — Set
-  /// Capacity with value > 0, Insert With Name Reference (`1xxxxxxx`), Insert With
-  /// Literal Name (`01xxxxxx`), or Duplicate (`000xxxxx`) — requires the dynamic
-  /// table and is rejected.
-  ///
-  /// On the peer's DECODER stream (`QpackDecIn`), a peer that resets or abandons a
-  /// request stream (for instance after receiving our GOAWAY rejection) may still emit
-  /// `Stream Cancellation` (`01xxxxxx` + 6-bit prefixed stream ID, RFC 9204 §2.2.2.2 /
-  /// §4.4.2) even when dynamic-table capacity is 0. Valid `Stream Cancellation`
-  /// instructions are consumed incrementally; `Section Acknowledgment` (`1xxxxxxx`) and
-  /// `Insert Count Increment` (`00xxxxxx`) remain `QPACK_DECODER_STREAM_ERROR`.
   fn handle_qpack(&mut self, role: StreamRole, bytes: &[u8]) -> Result<(), H3Error> {
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if let Some(q) = self.qpack_mut() {
+      return match role {
+        StreamRole::QpackEncIn => {
+          let mut unblocked = std::vec::Vec::new();
+          q.decoder
+            .feed_encoder_stream(bytes, |id| unblocked.push(id))?;
+          for id in unblocked {
+            q.decoder.push_unblocked(id);
+          }
+          Ok(())
+        }
+        StreamRole::QpackDecIn => q.encoder.feed_decoder_stream(bytes),
+        StreamRole::QpackEncOut => {
+          if bytes.is_empty() {
+            Ok(())
+          } else {
+            Err(H3Error::QpackEncoderStreamError)
+          }
+        }
+        _ => {
+          if bytes.is_empty() {
+            Ok(())
+          } else {
+            Err(H3Error::QpackDecoderStreamError)
+          }
+        }
+      };
+    }
     match role {
       StreamRole::QpackEncIn | StreamRole::QpackEncOut => {
         // Set Dynamic Table Capacity(0) == the single byte 0x20 is the only legal
@@ -6349,6 +6820,8 @@ where
     // half-reset entry.
     self.reconcile_pending_resets();
     self.reconcile_implicit_tx_completion();
+    self.reconcile_deferred_qpack_uni();
+    // A request stream or live push stream is keyed in `streams`, so store membership —
     // not a single `tunnel_id` — selects the frame-stream path. ONE lookup decides it
     // and reads every flag the path needs. An id with no entry is routed by its QUIC
     // type alone (RFC 9000 §2.1).
@@ -6366,57 +6839,84 @@ where
           Ok(None) => Ok(Frames::empty()),
           Ok(Some(body_offset)) => {
             let rest = bytes.get(body_offset..).unwrap_or(&[]);
-            self.handle_request(id, rest, scratch, false)
+            self.handle_request(
+              id,
+              rest,
+              scratch,
+              false,
+              #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+              false,
+              #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+              false,
+            )
           }
           Err(e) => {
             self.fail(e);
             Err(e)
           }
         },
-        // A spent request id: reset, retired, rejected at capacity or after our GOAWAY,
-        // or never provided. QUIC streams are unordered, so the driver may still deliver
-        // bytes the peer sent before it learned of the reset. Absorb them: parsed as a
-        // new uni stream, a DATA frame's `0x00` type byte would read as the control
-        // stream type and corrupt control/QPACK state or fail the connection.
         AbsentStream::Spent => Ok(Frames::empty()),
-        // RFC 9114 §6.1: "Clients MUST treat receipt of a server-initiated
-        // bidirectional stream as a connection error of type H3_STREAM_CREATION_ERROR
-        // unless such an extension has been negotiated." No such extension is.
         AbsentStream::ServerBidi => {
           self.fail(H3Error::StreamCreation);
           Err(H3Error::StreamCreation)
         }
       };
     };
-    // A parked peer-reset cancellation (`CancelPending`): the peer reset the stream and
-    // only our local `RESET_STREAM` is left to send, so absorb the late bytes.
     if cancel_pending {
       return Ok(Frames::empty());
     }
-    // The request stream was abandoned: a prior `handle_stream` decoded its first
-    // HEADERS on the drop-drain WITHOUT the driver ever observing it, which advanced
-    // the inbound FSM into its tunnel phase as a side effect. The HEADERS bytes are
-    // gone, so the stream can never be OBSERVED again and is permanently inert — the
-    // driver will never establish this tunnel (it never saw the CONNECT request /
-    // response). But abandonment is NOT terminal: only a `Failed` connection (handled
-    // above) may bypass the FSM/gate entirely. A non-terminal abandoned stream must
-    // STILL drive the new bytes through validation to catch the peer's protocol
-    // violations — premature DATA (the tunnel was never established) is `MessageError`,
-    // a forbidden / second-HEADERS frame is its FSM error, malformed framing fails too.
-    // So run the VALIDATION-ONLY path (`drain_for_errors`, the same DATA gate as
-    // `Frames::next` but granting no readiness and surfacing no items), then return an
-    // empty/inert iterator: the abandoned stream never surfaces tunnel data, yet the
-    // peer can no longer smuggle a §4.4 violation past the gate. A clean (violation-
-    // free) read leaves the connection non-terminal (abandonment itself is not a fault).
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let (use_replay, deferred_fin) = {
+      let mut replay = false;
+      let mut fin = false;
+      let mut tail_overflow = false;
+      let mut still_blocked = false;
+      if let Some(q) = self.qpack_mut()
+        && q.decoder.is_blocked(id)
+      {
+        if let Some(mut parked) = q.decoder.take_ready(id) {
+          parked.tail.extend_from_slice(bytes);
+          q.replay_buf = parked.tail;
+          replay = true;
+          fin = parked.deferred_fin;
+        } else {
+          still_blocked = true;
+          if !q.decoder.append_blocked_tail(id, bytes) {
+            tail_overflow = true;
+          }
+        }
+      }
+      if tail_overflow {
+        self.fail_or_reset_stream(id, H3Error::ExcessiveLoad);
+        return Err(H3Error::ExcessiveLoad);
+      }
+      if still_blocked {
+        return Ok(Frames::empty());
+      }
+      (replay, fin)
+    };
     if abandoned {
-      self.drain_request_abandoned(id, bytes, scratch);
+      self.drain_request_abandoned(
+        id,
+        bytes,
+        scratch,
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        use_replay,
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        deferred_fin,
+      );
       return Ok(Frames::empty());
     }
-    // The request stream. Lazy FSM errors route through `fail` from `Frames::next`. The
-    // carrier takes the entry once more, mutably, in `build_request_frames`: that borrow
-    // escapes into the returned `Frames`, so it cannot come from the lookup above, whose
-    // miss branch needs `&mut self`.
-    self.handle_request(id, bytes, scratch, observed)
+    self.handle_request(
+      id,
+      bytes,
+      scratch,
+      observed,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      use_replay,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      deferred_fin,
+    )
   }
 
   /// Processes inbound `bytes` on a stream `id` not currently in `streams`,
@@ -6683,12 +7183,40 @@ where
       .settings_peer
       .ok_or(Error::WouldBlock)?
       .max_field_section_size();
-    // Validate the trailing section in the SAME single encode pass the request/response
-    // paths use (`MessageKind::Trailers`: no pseudo-headers, no connection-specific
-    // fields), so a malformed trailers section is rejected BEFORE commit — symmetric with
-    // the inbound trailers validation. A failure errors the fill closure, discarding the
-    // slot, so the `TrailersSent` transition below is NOT reached.
     let trailers = OutboundValidator::new(headers);
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if self
+      .qpack_ref()
+      .is_some_and(|q| q.encoder.active_capacity() > 0)
+    {
+      if !self.tx.has_capacity_mut(1) {
+        return Err(Error::WouldBlock);
+      }
+      let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+      let (pairs, _) = qpack::collect_headers_with_limit(&trailers, max_decoded)
+        .map_err(map_dynamic_encode_err)?;
+      trailers.validate(MessageKind::Trailers)?;
+      let Self { tx, extras, .. } = self;
+      let enc = &mut extras
+        .as_deref_mut()
+        .and_then(HeapExtras::qpack_mut)
+        .ok_or(Error::Closed)?
+        .encoder;
+      tx.enqueue(StreamKind::Existing(id), false, |out| {
+        write_dynamic_headers_frame(out, enc, id, &pairs)
+      })
+      .map_err(map_tx)?;
+    } else {
+      self
+        .tx
+        .enqueue(StreamKind::Existing(id), false, |out| {
+          let frame_len = write_headers_frame(out, &trailers, limit)?;
+          trailers.validate(MessageKind::Trailers)?;
+          Ok(frame_len)
+        })
+        .map_err(map_tx)?;
+    }
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
     self
       .tx
       .enqueue(StreamKind::Existing(id), false, |out| {
@@ -6844,7 +7372,9 @@ where
       .map_err(Error::Protocol)?;
     if let Some(sid) = outcome.bound_stream {
       let _ = self.remove_stream(sid);
-      if !Ro::IS_CLIENT {
+      if Ro::IS_CLIENT {
+        self.qpack_cancel_inbound_stream(sid);
+      } else {
         let _ = self.tx.purge_stream(sid);
         if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
           self.last_tx = LastTransmit::None;
@@ -6878,6 +7408,18 @@ where
     match self.last_tx {
       LastTransmit::None | LastTransmit::Signal => {}
       LastTransmit::GoAway => self.goaway_tx.consume(n),
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      LastTransmit::QpackEnc => {
+        if let Some(q) = self.qpack_mut() {
+          q.encoder.out.consume(n);
+        }
+      }
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      LastTransmit::QpackDec => {
+        if let Some(q) = self.qpack_mut() {
+          q.decoder.out.consume(n);
+        }
+      }
       LastTransmit::Ring => {
         self.tx.consume(n);
         if self.setup_queued && !self.local_settings_sent && self.tx.front_control_setup_completed()
@@ -7088,6 +7630,7 @@ where
     // Materialize deferred stream-scoped resets first, so a stream a `Frames` carrier
     // condemned is already gone and routes as a spent id below.
     self.reconcile_pending_resets();
+    self.reconcile_deferred_qpack_uni();
     // ONE store lookup per mode: a hit takes the request-stream path; a miss routes by
     // the id's type in `resolve_absent_close`, with no second lookup.
     if !Mo::IS_TUNNEL
@@ -7103,6 +7646,7 @@ where
       // no local send half, so retire the stream and free its `uni` tracking slot.
       if is_push && Ro::IS_CLIENT {
         self.remove_stream_at(idx);
+        self.qpack_cancel_inbound_stream(id);
         let _ = self.take_uni_state(id);
         return;
       }
@@ -7120,9 +7664,11 @@ where
       {
         if send != SendState::Closed {
           entry.peer_closed = true;
+          self.qpack_cancel_inbound_stream(id);
           return;
         }
         self.remove_stream_at(idx);
+        self.qpack_cancel_inbound_stream(id);
         return;
       }
       // Otherwise the peer aborted the stream: purge any queued same-stream transmits
@@ -7140,6 +7686,7 @@ where
         self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
       }
       self.purge_datagrams(id);
+      self.qpack_cancel_inbound_stream(id);
       if send_open || purged {
         self.schedule_peer_reset_cancel(id, idx);
       } else {
@@ -7155,6 +7702,7 @@ where
       // emits only the local `RESET_STREAM` with no obsolete `STOP_SENDING`.
       entry.peer_closed = true;
       let abandoned = entry.abandoned;
+      self.qpack_cancel_inbound_stream(id);
       // An abandoned tunnel request stream is inert and a `RESET_STREAM` carries no
       // frame bytes, so — unlike a FIN (which `handle_stream_fin` still validates for
       // mid-frame truncation) — there is nothing to validate here: no `Reset` event
@@ -7248,6 +7796,14 @@ where
     // Materialize deferred stream-scoped resets first, so a stream a `Frames` carrier
     // condemned is already gone and routes as a spent id below.
     self.reconcile_pending_resets();
+    self.reconcile_deferred_qpack_uni();
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if self
+      .qpack_mut()
+      .is_some_and(|q| q.decoder.set_deferred_fin(id))
+    {
+      return;
+    }
     // ONE store lookup: a hit takes the request-stream path, where the same mutable
     // borrow reads the guards and records the peer's half-close; a miss routes by the
     // id's type in `resolve_absent_close`, with no second lookup. A path that then frees
@@ -7450,6 +8006,18 @@ where
     match self.last_tx {
       LastTransmit::None | LastTransmit::Signal => {}
       LastTransmit::GoAway => self.goaway_tx.reclaim(),
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      LastTransmit::QpackEnc => {
+        if let Some(q) = self.qpack_mut() {
+          q.encoder.out.reclaim();
+        }
+      }
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      LastTransmit::QpackDec => {
+        if let Some(q) = self.qpack_mut() {
+          q.decoder.out.reclaim();
+        }
+      }
       LastTransmit::Ring => {
         let completion = self.tx.reclaim();
         self.apply_tx_completion(completion);
@@ -7478,6 +8046,25 @@ where
     let goaway_ready =
       control.is_some() && self.goaway_tx.is_pending() && !self.tx.has_control_setup();
     let ring_ready = self.tx.has_live();
+    let setup_unstalled = self.tx.front_is_unstalled_setup();
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let qpack_enc_id = self.qpack_enc_out_id();
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let qpack_dec_id = self.qpack_dec_out_id();
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let run_qpack_enc = qpack_enc_id.is_some()
+      && !setup_unstalled
+      && !self.tx.has_setup_role(StreamRole::QpackEncOut)
+      && self.qpack_ref().is_some_and(|q| {
+        q.encoder.out.has_pending() && (!q.encoder.out.is_stalled() || !ring_ready)
+      });
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let run_qpack_dec = qpack_dec_id.is_some()
+      && !setup_unstalled
+      && !self.tx.has_setup_role(StreamRole::QpackDecOut)
+      && self.qpack_ref().is_some_and(|q| {
+        q.decoder.out.has_pending() && (!q.decoder.out.is_stalled() || !ring_ready)
+      });
     // Serialize writes on `ControlOut` across `goaway_tx` and the byte ring:
     // once a control-stream frame from either channel has made positive write
     // progress (`consumed > 0`), it MUST finish before another control-stream
@@ -7488,8 +8075,11 @@ where
     let goaway_partial = self.goaway_tx.has_progress();
     let run_goaway = goaway_ready
       && !ring_partial_control
-      && !self.tx.front_is_unstalled_setup()
+      && !setup_unstalled
       && (!self.goaway_tx.is_stalled() || !ring_ready || (goaway_partial && ring_front_on_control));
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let data_or_goaway_ready = run_goaway || run_qpack_enc || run_qpack_dec || ring_ready;
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
     let data_or_goaway_ready = run_goaway || ring_ready;
     // Stream-abort signals (required resets and peer cancellations first, then
     // best-effort GOAWAY rejections) take priority over GOAWAY and byte-ring traffic in
@@ -7515,9 +8105,34 @@ where
       self.last_tx = LastTransmit::GoAway;
       return self.goaway_tx.poll(control);
     }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if run_qpack_enc
+      && let Some(enc_id) = qpack_enc_id
+      && let Some(q) = self.qpack_mut()
+      && let Some(slice) = q.encoder.out.poll()
+    {
+      self.reset_signal_streak = 0;
+      self.last_tx = LastTransmit::QpackEnc;
+      return Some(Transmit::new(StreamKind::Existing(enc_id), slice, false));
+    }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if run_qpack_dec
+      && let Some(dec_id) = qpack_dec_id
+      && let Some(q) = self.qpack_mut()
+      && let Some(slice) = q.decoder.out.poll()
+    {
+      self.reset_signal_streak = 0;
+      self.last_tx = LastTransmit::QpackDec;
+      return Some(Transmit::new(StreamKind::Existing(dec_id), slice, false));
+    }
     if ring_ready {
       self.reset_signal_streak = 0;
       self.goaway_tx.clear_stall();
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      if let Some(q) = self.qpack_mut() {
+        q.encoder.out.clear_stall();
+        q.decoder.out.clear_stall();
+      }
       self.last_tx = LastTransmit::Ring;
       return self.tx.poll();
     }
@@ -7994,6 +8609,7 @@ where
       self.origin_event_due = None;
       self.max_push_id_event_due = false;
       self.clear_push_queues();
+      self.clear_qpack_outbound();
       return None;
     }
     if self.goaway_event_due {
@@ -8001,6 +8617,7 @@ where
         .events
         .pop_lifecycle()
         .or_else(|| self.pop_push_event())
+        .or_else(|| self.pop_qpack_unblocked_event())
       {
         return Some(lifecycle);
       }
@@ -8011,6 +8628,9 @@ where
       return Some(event);
     }
     if let Some(event) = self.pop_push_event() {
+      return Some(event);
+    }
+    if let Some(event) = self.pop_qpack_unblocked_event() {
       return Some(event);
     }
     if let Some(info) = self.origin_event_due.take() {
@@ -8460,6 +9080,42 @@ where
     // exists yet, so there is nothing to roll back and no `RESET_STREAM` to send (the
     // HEADERS never reached the wire). The single encode pass mirrors `open_with`.
     let request = OutboundValidator::new(headers);
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if self
+      .qpack_ref()
+      .is_some_and(|q| q.encoder.active_capacity() > 0)
+    {
+      if !self.tx.has_capacity_mut(1) {
+        return Err(Error::WouldBlock);
+      }
+      let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+      let (pairs, _) =
+        qpack::collect_headers_with_limit(&request, max_decoded).map_err(map_dynamic_encode_err)?;
+      request.validate(MessageKind::Request)?;
+      if request.is_extended_connect() && !peer_enable_connect {
+        return Err(Error::ExtendedConnectUnsupported);
+      }
+      let Self { tx, extras, .. } = self;
+      let enc = &mut extras
+        .as_deref_mut()
+        .and_then(HeapExtras::qpack_mut)
+        .ok_or(Error::Closed)?
+        .encoder;
+      tx.enqueue(StreamKind::Existing(id), false, |out| {
+        write_dynamic_headers_frame(out, enc, id, &pairs)
+      })
+      .map_err(map_tx)?;
+    } else if let Err(e) = self.tx.enqueue(StreamKind::Existing(id), false, |out| {
+      let frame_len = write_headers_frame(out, &request, limit)?;
+      request.validate(MessageKind::Request)?;
+      if request.is_extended_connect() && !peer_enable_connect {
+        return Err(Error::ExtendedConnectUnsupported);
+      }
+      Ok(frame_len)
+    }) {
+      return Err(map_tx(e));
+    }
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
     if let Err(e) = self.tx.enqueue(StreamKind::Existing(id), false, |out| {
       let frame_len = write_headers_frame(out, &request, limit)?;
       request.validate(MessageKind::Request)?;
@@ -8470,16 +9126,6 @@ where
     }) {
       return Err(map_tx(e));
     }
-    // The HEADERS are committed; NOW register the per-stream slot (recv FSM +
-    // lifecycle markers) keyed by the driver-minted `id`, mirroring an inbound
-    // `provide_stream(Request, id)`. This is a `General` connection (the marker is the
-    // single source of truth), so a request establishes per-stream (final response →
-    // the entry's `established`), never connection-wide (no `Event::Established`, no
-    // `Phase::Open`), and records no `tunnel_id` pointer — every id is an independent
-    // concurrent stream. An at-capacity STORE rejects the overflow stream (already
-    // reset with `H3_REQUEST_CANCELLED` inside, which also PURGES the HEADERS just
-    // enqueued on `id` so nothing for the rejected stream reaches the wire): the id is
-    // NOT tracked, so return the cancellation rather than leaving stray HEADERS.
     let is_connect = request.is_connect();
     let is_datagram_protocol = request.is_datagram_protocol();
     match self.provide_request_stream(id) {
@@ -8494,8 +9140,16 @@ where
         }
         Ok(())
       }
-      RequestRegister::Rejected => Err(Error::Protocol(H3Error::RequestCancelled)),
-      RequestRegister::Failed => Err(Error::Closed),
+      RequestRegister::Rejected => {
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        self.qpack_cancel_encoder_stream(id);
+        Err(Error::Protocol(H3Error::RequestCancelled))
+      }
+      RequestRegister::Failed => {
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        self.qpack_cancel_encoder_stream(id);
+        Err(Error::Closed)
+      }
     }
   }
 
@@ -8683,18 +9337,46 @@ where
     // `FinalSent` / `establish()` transitions below are NOT reached (no
     // `Event::Established`).
     let observer = OutboundValidator::new(response);
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if self
+      .qpack_ref()
+      .is_some_and(|q| q.encoder.active_capacity() > 0)
+    {
+      if !self.tx.has_capacity_mut(1) {
+        return Err(Error::WouldBlock);
+      }
+      let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+      let (pairs, _) = qpack::collect_headers_with_limit(&observer, max_decoded)
+        .map_err(map_dynamic_encode_err)?;
+      observer.validate(MessageKind::Response)?;
+      observer.require_2xx()?;
+      let Self { tx, extras, .. } = self;
+      let enc = &mut extras
+        .as_deref_mut()
+        .and_then(HeapExtras::qpack_mut)
+        .ok_or(Error::Closed)?
+        .encoder;
+      tx.enqueue(StreamKind::Existing(id), false, |out| {
+        write_dynamic_headers_frame(out, enc, id, &pairs)
+      })
+      .map_err(map_tx)?;
+    } else {
+      self
+        .tx
+        .enqueue(StreamKind::Existing(id), false, |out| {
+          let frame_len = write_headers_frame(out, &observer, limit)?;
+          observer.validate(MessageKind::Response)?;
+          observer.require_2xx()?;
+          Ok(frame_len)
+        })
+        .map_err(map_tx)?;
+    }
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
     self
       .tx
       .enqueue(StreamKind::Existing(id), false, |out| {
-        // Encode + size-check in ONE traversal (see `open_with`): a too-large section
-        // errors here and discards the slot.
         let frame_len = write_headers_frame(out, &observer, limit)?;
-        // The same pass accumulated the full structural scan: reject a malformed
-        // RESPONSE section (duplicate/misplaced pseudo, forbidden field, …) BEFORE
-        // commit, discarding this slot.
         observer.validate(MessageKind::Response)?;
-        // The recorded class now reflects the EXACT encoded section. Reject anything but
-        // a valid `2xx` — discarding this slot.
         observer.require_2xx()?;
         Ok(frame_len)
       })
@@ -8858,27 +9540,66 @@ where
     // return `Err` so the transmit slot is discarded BEFORE commit — nothing reaches
     // the wire and the `established` / `SendState` transition below is NOT reached.
     let observer = OutboundValidator::new(headers);
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if self
+      .qpack_ref()
+      .is_some_and(|q| q.encoder.active_capacity() > 0)
+    {
+      if !self.tx.has_capacity_mut(1) {
+        return Err(Error::WouldBlock);
+      }
+      let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+      let (pairs, _) = qpack::collect_headers_with_limit(&observer, max_decoded)
+        .map_err(map_dynamic_encode_err)?;
+      let interim = observer.finality()?;
+      observer.validate(if interim {
+        MessageKind::Interim
+      } else {
+        MessageKind::Response
+      })?;
+      if last == interim {
+        return Err(Error::Protocol(H3Error::MessageError));
+      }
+      let Self { tx, extras, .. } = self;
+      let enc = &mut extras
+        .as_deref_mut()
+        .and_then(HeapExtras::qpack_mut)
+        .ok_or(Error::Closed)?
+        .encoder;
+      tx.enqueue(StreamKind::Existing(id), false, |out| {
+        write_dynamic_headers_frame(out, enc, id, &pairs)
+      })
+      .map_err(map_tx)?;
+    } else {
+      self
+        .tx
+        .enqueue(StreamKind::Existing(id), false, |out| {
+          let frame_len = write_headers_frame(out, &observer, limit)?;
+          let interim = observer.finality()?;
+          observer.validate(if interim {
+            MessageKind::Interim
+          } else {
+            MessageKind::Response
+          })?;
+          if last == interim {
+            return Err(Error::Protocol(H3Error::MessageError));
+          }
+          Ok(frame_len)
+        })
+        .map_err(map_tx)?;
+    }
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
     self
       .tx
       .enqueue(StreamKind::Existing(id), false, |out| {
-        // Encode + size-check in ONE traversal (see `accept_with` / `open_with`);
-        // a too-large section errors here and discards the slot.
         let frame_len = write_headers_frame(out, &observer, limit)?;
-        // The class now reflects the EXACT encoded section. Reject an unclassifiable
-        // `:status` or a `last` that contradicts it — both discard this slot.
         let interim = observer.finality()?;
-        // The same pass accumulated the full structural scan: validate the RESPONSE
-        // section under the kind the recorded finality selects (interim 1xx vs final),
-        // rejecting a duplicate/misplaced pseudo, forbidden field, … before commit.
         observer.validate(if interim {
           MessageKind::Interim
         } else {
           MessageKind::Response
         })?;
         if last == interim {
-          // `last` contradicts the `:status` class: a final status with `last = false`,
-          // or an interim status with `last = true`. A caller bug — refuse without
-          // sending (returning `Err` from `fill` discards the reserved slot).
           return Err(Error::Protocol(H3Error::MessageError));
         }
         Ok(frame_len)
@@ -9047,20 +9768,45 @@ where
       return Err(Error::WouldBlock);
     }
     let validator = OutboundPushValidator::new(headers);
-    let push_ref = self.extras.as_deref().and_then(HeapExtras::push_ref);
-    self
-      .tx
-      .enqueue_push_promise(request_stream, |out| {
-        let frame_len = write_push_promise_frame(out, push_id, &validator, limit)?;
-        let fp = validator.finish()?;
-        if let Some(tracker) = push_ref {
-          tracker
-            .check_server_promise_fit(push_id, fp)
-            .map_err(Error::Protocol)?;
-        }
-        Ok(frame_len)
+    if self
+      .qpack_ref()
+      .is_some_and(|q| q.encoder.active_capacity() > 0)
+    {
+      let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+      let (pairs, _) = qpack::collect_headers_with_limit(&validator, max_decoded)
+        .map_err(map_dynamic_encode_err)?;
+      let fp = validator.finish()?;
+      if let Some(tracker) = self.push_ref() {
+        tracker
+          .check_server_promise_fit(push_id, fp)
+          .map_err(Error::Protocol)?;
+      }
+      let Self { tx, extras, .. } = self;
+      let enc = &mut extras
+        .as_deref_mut()
+        .and_then(HeapExtras::qpack_mut)
+        .ok_or(Error::Closed)?
+        .encoder;
+      tx.enqueue_push_promise(request_stream, |out| {
+        write_dynamic_push_promise_frame(out, enc, request_stream, push_id, &pairs)
       })
       .map_err(map_tx)?;
+    } else {
+      let push_ref = self.extras.as_deref().and_then(HeapExtras::push_ref);
+      self
+        .tx
+        .enqueue_push_promise(request_stream, |out| {
+          let frame_len = write_push_promise_frame(out, push_id, &validator, limit)?;
+          let fp = validator.finish()?;
+          if let Some(tracker) = push_ref {
+            tracker
+              .check_server_promise_fit(push_id, fp)
+              .map_err(Error::Protocol)?;
+          }
+          Ok(frame_len)
+        })
+        .map_err(map_tx)?;
+    }
     let fp = validator.finish()?;
     self
       .push_mut()
@@ -9170,7 +9916,7 @@ fn write_type_byte(out: &mut [u8], ty: u64) -> Result<usize, Error> {
 /// Writes the control stream's preamble: the type byte then a SETTINGS frame.
 fn write_control_settings(out: &mut [u8], settings: &Settings) -> Result<usize, Error> {
   // Encode the SETTINGS payload into a small scratch to learn its length.
-  let mut payload = [0u8; 32];
+  let mut payload = [0u8; 48];
   let plen = settings
     .encode_payload(&mut payload)
     .map_err(|_| Error::Protocol(H3Error::SettingsError))?;
@@ -9386,6 +10132,91 @@ fn write_push_promise_frame<H: Headers + ?Sized>(
       Err(qpack::EncodeError::Qpack(e)) => return Err(Error::Protocol(e.to_h3())),
       Err(qpack::EncodeError::Supplier(e)) => return Err(e),
     }
+  };
+  let pid_len = varint::len_of(push_id);
+  let payload_len = pid_len.checked_add(fs_len).ok_or_else(too_large)?;
+  let payload_len64 = u64::try_from(payload_len).map_err(|_| too_large())?;
+  let hdr_len = frame::encode_header_raw(frame::PUSH_PROMISE_FRAME_TYPE, payload_len64, out)
+    .map_err(|_| too_large())?;
+  let pid_dst = out.get_mut(hdr_len..).ok_or_else(too_large)?;
+  let n_pid = varint::encode(push_id, pid_dst).map_err(|_| too_large())?;
+  let prefix_len = hdr_len.checked_add(n_pid).ok_or_else(too_large)?;
+  if prefix_len > PUSH_PROMISE_HDR_RESERVE {
+    return Err(too_large());
+  }
+  let src_end = PUSH_PROMISE_HDR_RESERVE
+    .checked_add(fs_len)
+    .ok_or_else(too_large)?;
+  let frame_len = prefix_len.checked_add(fs_len).ok_or_else(too_large)?;
+  out.get(..src_end).ok_or_else(too_large)?;
+  out.get(..frame_len).ok_or_else(too_large)?;
+  if prefix_len < PUSH_PROMISE_HDR_RESERVE && fs_len != 0 {
+    out.copy_within(PUSH_PROMISE_HDR_RESERVE..src_end, prefix_len);
+  }
+  Ok(frame_len)
+}
+
+/// Maps a [`qpack::EncodeError`] from dynamic encoding onto [`Error`].
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn map_dynamic_encode_err(e: qpack::EncodeError) -> Error {
+  match e {
+    qpack::EncodeError::TooLarge | qpack::EncodeError::BufferExhausted => {
+      Error::FieldSectionTooLarge
+    }
+    qpack::EncodeError::Qpack(q) => Error::Protocol(q.to_h3()),
+    qpack::EncodeError::Supplier(s) => s,
+  }
+}
+
+/// Writes a dynamically encoded HEADERS frame (`[header][QPACK field section]`)
+/// into `out` using `encoder` for stream `id`.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn write_dynamic_headers_frame(
+  out: &mut [u8],
+  encoder: &mut qpack::QpackEncoder,
+  id: StreamId,
+  pairs: &[(std::string::String, std::string::String)],
+) -> Result<usize, Error> {
+  let fs_len = {
+    let workspace = out.get_mut(HEADERS_HDR_RESERVE..).ok_or_else(too_large)?;
+    encoder
+      .encode_pairs(Some(id), pairs, workspace)
+      .map_err(map_dynamic_encode_err)?
+  };
+  let at = write_frame_header(out, 0, FrameType::Headers, fs_len)?;
+  if at > HEADERS_HDR_RESERVE {
+    return Err(too_large());
+  }
+  let src_end = HEADERS_HDR_RESERVE
+    .checked_add(fs_len)
+    .ok_or_else(too_large)?;
+  let frame_len = at.checked_add(fs_len).ok_or_else(too_large)?;
+  out.get(..src_end).ok_or_else(too_large)?;
+  out.get(..frame_len).ok_or_else(too_large)?;
+  if at < HEADERS_HDR_RESERVE && fs_len != 0 {
+    out.copy_within(HEADERS_HDR_RESERVE..src_end, at);
+  }
+  Ok(frame_len)
+}
+
+/// Writes a dynamically encoded `PUSH_PROMISE` frame
+/// (`[0x05][len][push_id][QPACK field section]`) into `out` using `encoder` for
+/// `request_stream`.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn write_dynamic_push_promise_frame(
+  out: &mut [u8],
+  encoder: &mut qpack::QpackEncoder,
+  request_stream: StreamId,
+  push_id: u64,
+  pairs: &[(std::string::String, std::string::String)],
+) -> Result<usize, Error> {
+  let fs_len = {
+    let workspace = out
+      .get_mut(PUSH_PROMISE_HDR_RESERVE..)
+      .ok_or_else(too_large)?;
+    encoder
+      .encode_pairs(Some(request_stream), pairs, workspace)
+      .map_err(map_dynamic_encode_err)?
   };
   let pid_len = varint::len_of(push_id);
   let payload_len = pid_len.checked_add(fs_len).ok_or_else(too_large)?;

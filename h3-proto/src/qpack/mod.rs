@@ -1,7 +1,12 @@
-//! Static-table-only QPACK (RFC 9204): field-section encode/decode with the
-//! dynamic table disabled.
+//! QPACK header compression (RFC 9204): static-table zero-alloc codec on all
+//! tiers, plus optional dynamic table, encoder/decoder streams, and bounded
+//! blocked-stream support on heap tiers.
 
 mod decode;
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+mod dynamic;
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+mod dynamic_table;
 mod encode;
 mod huffman;
 mod int;
@@ -9,16 +14,38 @@ mod int;
 /// can measure them. Not part of the stable public API.
 #[doc(hidden)]
 pub mod static_table;
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+mod stream_codec;
 
 #[cfg(test)]
 pub(crate) use decode::SECTION_CACHE_CAP;
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use decode::decode_field_section;
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) use decode::field_lines_from_dynamic;
 pub(crate) use decode::{
   DecodeSectionError, SectionCache, decode_and_cache, field_lines_from_cache,
 };
 pub use decode::{FieldLines, Pair, decode_field_section_into};
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) use dynamic::collect_headers_with_limit;
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub use dynamic::{
+  DynamicDecodeError, DynamicPrefix, DynamicQpack, MAX_BLOCKED_TAIL_BYTES, MAX_QPACK_OUT_BYTES,
+  QpackDecoder, QpackEncoder, decode_field_section_dynamic, parse_dynamic_prefix,
+};
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub use dynamic_table::{
+  DynamicTable, ENTRY_OVERHEAD, MAX_DYNAMIC_TABLE_CAPACITY, MAX_QPACK_STRING_LEN,
+  decode_required_insert_count, encode_required_insert_count, entry_size,
+};
 pub use encode::{EncodeError, encode_field_section, encode_field_section_from};
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub use stream_codec::{
+  DecoderInstruction, DecoderStreamDecoder, EncoderInstruction, EncoderStreamDecoder,
+  InsertLiteral, InsertNameRef, push_duplicate, push_insert_count_increment, push_insert_literal,
+  push_insert_name_ref, push_section_ack, push_set_capacity, push_stream_cancellation,
+};
 
 use crate::error::{BufferTooSmallDetail, TruncatedDetail};
 
@@ -51,6 +78,18 @@ pub enum QpackError {
   /// A static index was out of range (>= 99).
   #[error("qpack static index out of range")]
   BadStaticIndex,
+  /// A dynamic-table capacity update exceeded the advertised ceiling.
+  #[error("qpack dynamic table capacity exceeds maximum")]
+  InvalidCapacity,
+  /// A dynamic-table entry exceeded the active capacity or string size limit.
+  #[error("qpack dynamic table entry too large")]
+  EntryTooLarge,
+  /// Evicting an entry was blocked by an active unacknowledged reference.
+  #[error("qpack dynamic table eviction blocked by referenced entry")]
+  EvictionBlocked,
+  /// A dynamic-table index was evicted, out of bounds, or `>= ric`.
+  #[error("qpack dynamic table index out of range")]
+  BadDynamicIndex,
   /// A decoded string was not valid UTF-8.
   #[error("qpack string is not valid utf-8")]
   InvalidString,
@@ -78,5 +117,7 @@ impl QpackError {
   }
 }
 
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
+mod dynamic_tests;
 #[cfg(test)]
 mod tests;

@@ -3333,4 +3333,7 @@ fn bare_tier_server_push_codecs_and_monotonic_max_push_id() {
       .err(),
     Some(H3Error::IdError)
   );
+  // Bare no_std static-only QPACK defaults stay 0 with zero heap overhead.
+  assert_eq!(server.local_qpack_max_table_capacity(), 0);
+  assert_eq!(server.local_qpack_blocked_streams(), 0);
 }

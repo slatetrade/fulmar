@@ -284,6 +284,11 @@ enum FieldLinesInner<'a> {
     lines: &'a [CachedLine],
     index: usize,
   },
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  Dynamic {
+    lines: &'a [(std::string::String, std::string::String)],
+    index: usize,
+  },
 }
 
 /// A lending iterator over the field lines of a QPACK field section.
@@ -322,8 +327,25 @@ impl FieldLines<'_> {
         lines,
         index,
       } => next_cached(input, scratch, lines, index),
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      FieldLinesInner::Dynamic { lines, index } => next_dynamic(lines, index),
     }
   }
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn next_dynamic<'a>(
+  lines: &'a [(std::string::String, std::string::String)],
+  index: &mut usize,
+) -> Result<Option<Pair<'a>>, QpackError> {
+  let Some((name, value)) = lines.get(*index) else {
+    return Ok(None);
+  };
+  *index = index.saturating_add(1);
+  Ok(Some(Pair {
+    name: name.as_str(),
+    value: value.as_str(),
+  }))
 }
 
 fn next_stream<'a>(
@@ -866,6 +888,17 @@ pub(crate) fn field_lines_from_cache<'a>(
       lines,
       index: 0,
     },
+  }
+}
+
+/// Constructs a [`FieldLines`] lending iterator over a slice of dynamically
+/// decoded `(name, value)` pairs.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) fn field_lines_from_dynamic<'a>(
+  lines: &'a [(std::string::String, std::string::String)],
+) -> FieldLines<'a> {
+  FieldLines {
+    inner: FieldLinesInner::Dynamic { lines, index: 0 },
   }
 }
 
