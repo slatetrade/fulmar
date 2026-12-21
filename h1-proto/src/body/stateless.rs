@@ -545,6 +545,13 @@ fn finish_long_trailers<'a, 's, const N: usize>(
   })
 }
 
+/// Exit outcome of the short-line trailer fast pass before any non-nested cold
+/// long-value continuation runs.
+enum TrailersExit<'a, 's, const N: usize> {
+  Done(Result<Option<FinishedHead<'a, 's, N>>, H1Error>),
+  Long(crate::head::unchecked::HeadSpanWriter<'a, 's, N>),
+}
+
 /// Single-pass strict trailer-section scan inside one entered SIMD/SWAR region.
 ///
 /// Validates every trailer field line (`skip_tchar` + `skip_field_content`)
@@ -560,7 +567,7 @@ fn scan_chunk_trailers<'a, 's, const N: usize>(
   }
 
   impl<'a, 's, const N: usize> WithScan for ScanTrailers<'a, 's, N> {
-    type Output = Result<Option<FinishedHead<'a, 's, N>>, H1Error>;
+    type Output = TrailersExit<'a, 's, N>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
@@ -572,47 +579,58 @@ fn scan_chunk_trailers<'a, 's, const N: usize>(
       while let Some(first) = writer.peek() {
         if first == b'\r' {
           match writer.finish_if_empty_line() {
-            Ok(finished) => return Ok(Some(finished)),
+            Ok(finished) => return TrailersExit::Done(Ok(Some(finished))),
             Err(EmptyLineOutcome::Partial) => break,
-            Err(EmptyLineOutcome::BareCr(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
+            Err(EmptyLineOutcome::BareCr(at)) => {
+              return TrailersExit::Done(Err(malformed(at, BARE_CR_OR_LF)));
+            }
           }
         }
         if first == b'\n' {
-          return Err(malformed(writer.pos(), BARE_CR_OR_LF));
+          return TrailersExit::Done(Err(malformed(writer.pos(), BARE_CR_OR_LF)));
         }
         if writer.is_full() {
-          return finish_overflow_trailer(writer.bounded(), input.len(), writer.pos(), max_headers);
+          return TrailersExit::Done(finish_overflow_trailer(
+            writer.bounded(),
+            input.len(),
+            writer.pos(),
+            max_headers,
+          ));
         }
 
         if writer.step_strict_short_line(scan).is_none() {
           if writer.is_long_value_stop() {
-            return finish_long_trailers(writer, input.len(), max_headers);
+            return TrailersExit::Long(writer);
           }
           if writer.is_partial_stop() {
             break;
           }
-          return finish_invalid_trailer_line(
+          return TrailersExit::Done(finish_invalid_trailer_line(
             writer.bounded(),
             input.len(),
             writer.pos(),
             writer.stop_kind(),
-          );
+          ));
         }
       }
 
-      if input.len() >= MAX_HEAD_BYTES {
+      TrailersExit::Done(if input.len() >= MAX_HEAD_BYTES {
         Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
       } else {
         Ok(None)
-      }
+      })
     }
   }
 
   let task = ScanTrailers { input, slots };
-  if input.len().min(MAX_HEAD_BYTES) < 128 {
+  let exit = if input.len().min(MAX_HEAD_BYTES) < 128 {
     swar::dispatch_baseline(task)
   } else {
     swar::dispatch(task)
+  };
+  match exit {
+    TrailersExit::Done(res) => res,
+    TrailersExit::Long(writer) => finish_long_trailers(writer, input.len(), MAX_HEADERS.min(N)),
   }
 }
 

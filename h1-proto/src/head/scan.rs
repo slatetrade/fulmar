@@ -658,6 +658,30 @@ fn finish_long_head_block<'a>(
   })
 }
 
+/// Exit outcome of the short-line `scan_head_from_buffer` fast pass before any
+/// non-nested cold long-value continuation runs.
+enum FromBufferExit<'a> {
+  Done(Result<Option<(usize, HeadView<'a>)>, H1Error>),
+  Long {
+    cursor: BoundedCursor<'a>,
+    field_count: u16,
+    key: KeyFields,
+    start_line_end: usize,
+  },
+}
+
+/// Exit outcome of the short-line `scan_head` fast pass before any non-nested
+/// cold long-value continuation runs.
+enum HeadBlockExit<'a> {
+  Done(Result<HeadView<'a>, H1Error>),
+  Long {
+    cursor: BoundedCursor<'a>,
+    field_count: u16,
+    key: KeyFields,
+    start_line_end: usize,
+  },
+}
+
 /// Fused single-pass head delimitation and validation for a fresh buffer
 /// (`watermark == 0`).
 ///
@@ -673,7 +697,7 @@ pub(crate) fn scan_head_from_buffer(
   }
 
   impl<'a> WithScan for ScanHeadFromBuffer<'a> {
-    type Output = Result<Option<(usize, HeadView<'a>)>, H1Error>;
+    type Output = FromBufferExit<'a>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
@@ -688,17 +712,17 @@ pub(crate) fn scan_head_from_buffer(
       } else {
         match delimit_line_scan(scan, bounded) {
           LineEnd::Crlf { body: [], .. } => {
-            return Err(malformed(0, "head begins with an empty line"));
+            return FromBufferExit::Done(Err(malformed(0, "head begins with an empty line")));
           }
           LineEnd::Crlf { end, .. } => end,
           LineEnd::Partial => {
-            return if input.len() >= MAX_HEAD_BYTES {
+            return FromBufferExit::Done(if input.len() >= MAX_HEAD_BYTES {
               Err(H1Error::RequestLineTooLong(MAX_HEAD_BYTES))
             } else {
               Ok(None)
-            };
+            });
           }
-          LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
+          LineEnd::Bare(at) => return FromBufferExit::Done(Err(malformed(at, BARE_CR_OR_LF))),
         }
       };
 
@@ -710,36 +734,47 @@ pub(crate) fn scan_head_from_buffer(
         if first == b'\r' {
           match cursor.check_empty_line_end() {
             CursorEmptyLine::Done { block, end } => {
-              return Ok(Some((
+              return FromBufferExit::Done(Ok(Some((
                 end,
                 HeadView::new(block, start_line_end as u32, field_count, key, None),
-              )));
+              ))));
             }
             CursorEmptyLine::Partial => break,
-            CursorEmptyLine::BareCr => return Err(malformed(cursor.pos(), BARE_CR_OR_LF)),
+            CursorEmptyLine::BareCr => {
+              return FromBufferExit::Done(Err(malformed(cursor.pos(), BARE_CR_OR_LF)));
+            }
           }
         }
         if first == b'\n' {
-          return Err(malformed(cursor.pos(), BARE_CR_OR_LF));
+          return FromBufferExit::Done(Err(malformed(cursor.pos(), BARE_CR_OR_LF)));
         }
         if usize::from(field_count) >= MAX_HEADERS {
-          return finish_overflow_from_buffer(cursor.bounded(), input.len(), cursor.pos());
+          return FromBufferExit::Done(finish_overflow_from_buffer(
+            cursor.bounded(),
+            input.len(),
+            cursor.pos(),
+          ));
         }
 
         let Some(field) = cursor.step_strict_short_line(scan) else {
           if cursor.is_long_value_stop() {
-            return finish_long_from_buffer(cursor, field_count, key, input.len(), start_line_end);
+            return FromBufferExit::Long {
+              cursor,
+              field_count,
+              key,
+              start_line_end,
+            };
           }
           if cursor.is_partial_stop() {
             break;
           }
-          return finish_invalid_from_buffer(
+          return FromBufferExit::Done(finish_invalid_from_buffer(
             cursor.bounded(),
             input.len(),
             cursor.pos(),
             cursor.stop_kind(),
             field_count == 0,
-          );
+          ));
         };
         record_key_field(
           field.name,
@@ -750,17 +785,27 @@ pub(crate) fn scan_head_from_buffer(
         field_count = field_count.wrapping_add(1);
       }
 
-      if input.len() >= MAX_HEAD_BYTES {
-        return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
-      }
-      Ok(None)
+      FromBufferExit::Done(if input.len() >= MAX_HEAD_BYTES {
+        Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
+      } else {
+        Ok(None)
+      })
     }
   }
 
-  if input.len() < 128 {
+  let exit = if input.len() < 128 {
     swar::dispatch_baseline(ScanHeadFromBuffer { input })
   } else {
     swar::dispatch(ScanHeadFromBuffer { input })
+  };
+  match exit {
+    FromBufferExit::Done(res) => res,
+    FromBufferExit::Long {
+      cursor,
+      field_count,
+      key,
+      start_line_end,
+    } => finish_long_from_buffer(cursor, field_count, key, input.len(), start_line_end),
   }
 }
 
@@ -795,7 +840,7 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
   }
 
   impl<'a> WithScan for ScanHead<'a> {
-    type Output = Result<HeadView<'a>, H1Error>;
+    type Output = HeadBlockExit<'a>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
@@ -805,11 +850,13 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
         // RFC 9112 §2.1 puts a start-line before the field lines, so the first
         // empty line of a head can never be its first line.
         LineEnd::Crlf { body: [], .. } => {
-          return Err(malformed(0, "head begins with an empty line"));
+          return HeadBlockExit::Done(Err(malformed(0, "head begins with an empty line")));
         }
         LineEnd::Crlf { end, .. } => end,
-        LineEnd::Partial => return Err(malformed(head.len(), "head has no start-line")),
-        LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
+        LineEnd::Partial => {
+          return HeadBlockExit::Done(Err(malformed(head.len(), "head has no start-line")));
+        }
+        LineEnd::Bare(at) => return HeadBlockExit::Done(Err(malformed(at, BARE_CR_OR_LF))),
       };
 
       let mut cursor = BoundedCursor::new(head, MAX_HEAD_BYTES, start_line_end);
@@ -818,57 +865,64 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
 
       loop {
         let Some(first) = cursor.peek() else {
-          return Err(malformed(
+          return HeadBlockExit::Done(Err(malformed(
             head.len(),
             "head does not end with an empty line",
-          ));
+          )));
         };
         if first == b'\r' {
           match cursor.check_empty_line_end() {
             CursorEmptyLine::Done { end, .. } => {
               if end != head.len() {
-                return Err(malformed(end, "trailing bytes after the head"));
+                return HeadBlockExit::Done(Err(malformed(end, "trailing bytes after the head")));
               }
-              return Ok(HeadView::new(
+              return HeadBlockExit::Done(Ok(HeadView::new(
                 head,
                 start_line_end as u32,
                 field_count,
                 key,
                 None,
-              ));
+              )));
             }
             CursorEmptyLine::Partial => {
-              return Err(malformed(
+              return HeadBlockExit::Done(Err(malformed(
                 head.len(),
                 "head does not end with an empty line",
-              ));
+              )));
             }
-            CursorEmptyLine::BareCr => return Err(malformed(cursor.pos(), BARE_CR_OR_LF)),
+            CursorEmptyLine::BareCr => {
+              return HeadBlockExit::Done(Err(malformed(cursor.pos(), BARE_CR_OR_LF)));
+            }
           }
         }
         if first == b'\n' {
-          return Err(malformed(cursor.pos(), BARE_CR_OR_LF));
+          return HeadBlockExit::Done(Err(malformed(cursor.pos(), BARE_CR_OR_LF)));
         }
         if usize::from(field_count) >= MAX_HEADERS {
-          return finish_overflow_head_block(head, cursor.pos());
+          return HeadBlockExit::Done(finish_overflow_head_block(head, cursor.pos()));
         }
 
         let Some(field) = cursor.step_strict_short_line(scan) else {
           if cursor.is_long_value_stop() {
-            return finish_long_head_block(cursor, field_count, key, start_line_end);
+            return HeadBlockExit::Long {
+              cursor,
+              field_count,
+              key,
+              start_line_end,
+            };
           }
           if cursor.is_partial_stop() {
-            return Err(malformed(
+            return HeadBlockExit::Done(Err(malformed(
               head.len(),
               "head does not end with an empty line",
-            ));
+            )));
           }
-          return finish_invalid_head_block(
+          return HeadBlockExit::Done(finish_invalid_head_block(
             head,
             cursor.pos(),
             cursor.stop_kind(),
             field_count == 0,
-          );
+          ));
         };
         record_key_field(
           field.name,
@@ -881,10 +935,19 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
     }
   }
 
-  if head.len() < 128 {
+  let exit = if head.len() < 128 {
     swar::dispatch_baseline(ScanHead { head })
   } else {
     swar::dispatch(ScanHead { head })
+  };
+  match exit {
+    HeadBlockExit::Done(res) => res,
+    HeadBlockExit::Long {
+      cursor,
+      field_count,
+      key,
+      start_line_end,
+    } => finish_long_head_block(cursor, field_count, key, start_line_end),
   }
 }
 

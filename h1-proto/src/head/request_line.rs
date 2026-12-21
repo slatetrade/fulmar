@@ -388,6 +388,16 @@ pub(super) fn parse_method(bytes: &[u8]) -> Result<&str, H1Error> {
 /// running this over the bytes it is about to write and requiring the same form
 /// back — the sender's classification checked against the reading every
 /// recipient will make of it, rather than against a second copy of the grammar.
+pub(super) fn parse_target(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> {
+  match unchecked::scan_strict_origin_fast(bytes) {
+    unchecked::StrictOriginScan::Complete(path_and_query) => Ok(Target::Origin { path_and_query }),
+    unchecked::StrictOriginScan::Prefix(prefix) => {
+      finish_strict_origin_prefix(prefix, bytes.len(), at)
+    }
+    unchecked::StrictOriginScan::NotOrigin => parse_target_general(bytes, at),
+  }
+}
+
 /// Validates only the uninspected suffix `prefix.stop()..end` of an
 /// `origin-form` target whose leading `..prefix.stop()` prefix is already
 /// proven ASCII `origin-form` (`b'/'` followed by literal `QUERY` bytes).
@@ -406,16 +416,6 @@ fn finish_strict_origin_prefix<'a>(
     })
   } else {
     Err(malformed(at, "invalid origin-form request-target"))
-  }
-}
-
-pub(super) fn parse_target(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> {
-  match unchecked::scan_strict_origin_fast(bytes) {
-    unchecked::StrictOriginScan::Complete(path_and_query) => Ok(Target::Origin { path_and_query }),
-    unchecked::StrictOriginScan::Prefix(prefix) => {
-      finish_strict_origin_prefix(prefix, bytes.len(), at)
-    }
-    unchecked::StrictOriginScan::NotOrigin => parse_target_general(bytes, at),
   }
 }
 

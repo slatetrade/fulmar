@@ -52,10 +52,15 @@ const _: () = {
   assert!(is_reason_byte(b'\t'));
 };
 
-/// Maximum strict field-value prefix scanned before continuing in 256-byte
-/// windows, bounding worst-case trailing-OWS duplicate inspection to a constant
-/// 256 bytes regardless of `MAX_HEAD_BYTES`.
-const STRICT_SHORT_VALUE_CAP: usize = 256;
+/// Maximum strict field-value prefix scanned in the depth-1 short-line hot loop
+/// before exiting to a cold windowed continuation (2 KiB, covering real-world
+/// `Authorization` and `Cookie` headers on the fast path while bounding
+/// worst-case trailing-OWS duplicate inspection to a fixed O(1) constant
+/// regardless of `MAX_HEAD_BYTES`).
+const STRICT_SHORT_VALUE_CAP: usize = 2048;
+
+/// Window size for continuation scans after [`STRICT_SHORT_VALUE_CAP`].
+const STRICT_LONG_WINDOW: usize = 256;
 
 /// Classification of why [`BoundedCursor::step_strict_short_line`] or
 /// [`BoundedCursor::step_strict_windowed_line`] stopped without producing a
@@ -69,8 +74,15 @@ pub(crate) enum StrictStopKind {
   /// Field value exceeded [`STRICT_SHORT_VALUE_CAP`] valid bytes; caller exits
   /// the short-line hot loop into a cold tail handler and calls
   /// [`BoundedCursor::finish_strict_long_value`] without rescanning the name,
-  /// leading OWS, or first 256 value bytes.
-  LongValue,
+  /// leading OWS, or initial value prefix.
+  LongValue {
+    /// Line start offset (`== cursor.pos()`).
+    line_start: u16,
+    /// Validated `1*tchar` field name length.
+    name_len: u16,
+    /// Absolute offset of the first non-OWS value byte.
+    value_at: u16,
+  },
   /// Confirmed bare `b'\r'` (followed by non-LF) or bare `b'\n'` at `pos()`.
   BareCrLf,
   /// Disallowed control byte (CTL or DEL, never CR or LF) inside a field value
@@ -81,6 +93,8 @@ pub(crate) enum StrictStopKind {
   /// (`at_line_start == false`).
   NameInvalid { at_line_start: bool },
 }
+
+const _: () = assert!(core::mem::size_of::<StrictStopKind>() == 8);
 
 /// Sets bit 7 of the lowest byte lane in `word` that equals zero and clears
 /// bit 7 of every lane strictly below it.
@@ -406,22 +420,19 @@ pub(crate) struct StrictField<'a> {
 }
 
 /// Forward byte cursor over a bounded head slice maintaining
-/// `0 <= self.pos <= self.bounded.len()`.
+/// `0 <= self.pos <= self.bounded.len() <= u16::MAX`.
 #[derive(Copy, Clone)]
 pub(crate) struct BoundedCursor<'a> {
   bounded: &'a [u8],
   pos: usize,
   stop_kind: StrictStopKind,
-  long_line_start: usize,
-  long_name_len: usize,
-  long_value_at: usize,
 }
 
 impl<'a> BoundedCursor<'a> {
-  /// Creates a cursor clamped to `limit` starting at `start_pos`.
+  /// Creates a cursor clamped to `min(limit, u16::MAX)` starting at `start_pos`.
   #[inline(always)]
   pub(crate) fn new(input: &'a [u8], limit: usize, start_pos: usize) -> Self {
-    let end = input.len().min(limit);
+    let end = input.len().min(limit).min(MAX_SLOT_HEAD_BYTES);
     // SAFETY: `end <= input.len()`.
     let bounded = unsafe { input.get_unchecked(..end) };
     let pos = start_pos.min(end);
@@ -429,9 +440,6 @@ impl<'a> BoundedCursor<'a> {
       bounded,
       pos,
       stop_kind: StrictStopKind::Partial,
-      long_line_start: 0,
-      long_name_len: 0,
-      long_value_at: 0,
     }
   }
 
@@ -466,7 +474,7 @@ impl<'a> BoundedCursor<'a> {
   /// [`finish_strict_long_value`](Self::finish_strict_long_value).
   #[inline(always)]
   pub(crate) const fn is_long_value_stop(&self) -> bool {
-    matches!(self.stop_kind, StrictStopKind::LongValue)
+    matches!(self.stop_kind, StrictStopKind::LongValue { .. })
   }
 
   /// Unscanned suffix `self.bounded[self.pos..]`.
@@ -624,10 +632,13 @@ impl<'a> BoundedCursor<'a> {
         self.pos = self.bounded.len();
         self.stop_kind = StrictStopKind::Partial;
       } else {
-        self.long_line_start = line_start;
-        self.long_name_len = name_len;
-        self.long_value_at = value_at;
-        self.stop_kind = StrictStopKind::LongValue;
+        // `self.bounded.len() <= u16::MAX` guarantees all three coordinates fit
+        // losslessly in `u16`.
+        self.stop_kind = StrictStopKind::LongValue {
+          line_start: line_start as u16,
+          name_len: name_len as u16,
+          value_at: value_at as u16,
+        };
       }
       return None;
     }
@@ -683,24 +694,36 @@ impl<'a> BoundedCursor<'a> {
 
   /// Finishes a strict field line whose value exceeded
   /// [`STRICT_SHORT_VALUE_CAP`] valid bytes (`self.is_long_value_stop()`),
-  /// resuming at `long_value_at + 256` inside a cold tail handler so no name,
-  /// leading OWS, or first-window value bytes are rescanned and trailing-OWS
-  /// trimming stays bounded to `<= 256` bytes.
-  #[inline(always)]
+  /// consuming the continuation state, verifying `self.pos == line_start`, and
+  /// resuming at `value_at + STRICT_SHORT_VALUE_CAP` inside a cold tail handler
+  /// so no name, leading OWS, or initial value prefix is rescanned.
+  #[inline]
   pub(crate) fn finish_strict_long_value<S: swar::Scan>(
     &mut self,
     scan: S,
   ) -> Option<StrictField<'a>> {
-    if !matches!(self.stop_kind, StrictStopKind::LongValue) {
+    let StrictStopKind::LongValue {
+      line_start,
+      name_len,
+      value_at,
+    } = self.stop_kind
+    else {
+      return None;
+    };
+    self.stop_kind = StrictStopKind::Partial;
+    let line_start = usize::from(line_start);
+    let name_len = usize::from(name_len);
+    let value_at = usize::from(value_at);
+    let name_end = line_start.wrapping_add(name_len);
+    if self.pos != line_start
+      || name_len == 0
+      || name_end >= value_at
+      || value_at.saturating_add(STRICT_SHORT_VALUE_CAP) >= self.bounded.len()
+    {
       return None;
     }
-    let line_start = self.long_line_start;
-    let name_len = self.long_name_len;
-    let value_at = self.long_value_at;
-    let name_end = line_start.wrapping_add(name_len);
-    // SAFETY: `StrictStopKind::LongValue` is only set by
-    // `step_strict_short_line` after proving `line_start < name_end < value_at`
-    // and `value_at + STRICT_SHORT_VALUE_CAP < self.bounded.len()`.
+    // SAFETY: The guard above proves `line_start < name_end < value_at` and
+    // `value_at + STRICT_SHORT_VALUE_CAP < self.bounded.len()`.
     let name = unsafe { self.bounded.get_unchecked(line_start..name_end) };
     // SAFETY: `value_at < self.bounded.len()`.
     let val_rest = unsafe { self.bounded.get_unchecked(value_at..) };
@@ -710,11 +733,12 @@ impl<'a> BoundedCursor<'a> {
     let mut trim_floor = 0usize;
     let (val_raw_len, val_len) = loop {
       // Invariant at loop entry:
-      // - `trim_floor < off < val_rest_len` and `off - trim_floor <= 256`,
+      // - `trim_floor < off < val_rest_len`,
       // - `val_rest[..off]` is validated field-content, and
-      // - either `trim_floor == 0` (where `val_rest[0]` is non-OWS) or
-      //   `val_rest[trim_floor - 1]` is non-OWS, so trailing-OWS trimming
-      //   never crosses `trim_floor`.
+      // - either `trim_floor == 0` (where `val_rest[0]` is non-OWS and
+      //   `off == STRICT_SHORT_VALUE_CAP`) or `val_rest[trim_floor - 1]` is
+      //   non-OWS and `off - trim_floor <= STRICT_LONG_WINDOW`, bounding
+      //   backward trailing-OWS trimming to O(1) independent of `MAX_HEAD_BYTES`.
       // SAFETY: `0 < off < val_rest_len`, so `off - 1 < val_rest_len`.
       let prev = unsafe { *val_rest.get_unchecked(off.wrapping_sub(1)) };
       if prev == b' ' || prev == b'\t' {
@@ -759,7 +783,7 @@ impl<'a> BoundedCursor<'a> {
         }
       }
       trim_floor = off;
-      let chunk_end = val_rest_len.min(off.wrapping_add(STRICT_SHORT_VALUE_CAP));
+      let chunk_end = val_rest_len.min(off.wrapping_add(STRICT_LONG_WINDOW));
       // SAFETY: `off < chunk_end <= val_rest_len`.
       let chunk = unsafe { val_rest.get_unchecked(off..chunk_end) };
       let run = scan.skip_field_content_long(chunk);
@@ -827,7 +851,7 @@ impl<'a> BoundedCursor<'a> {
   /// Advances past one strict field line of any length (short or windowed
   /// long). Used inside cold long-head tail handlers after exiting the
   /// short-line hot loop.
-  #[inline(always)]
+  #[inline]
   pub(crate) fn step_strict_windowed_line<S: swar::Scan>(
     &mut self,
     scan: S,
@@ -1023,7 +1047,7 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
   /// Finishes a strict field line whose value exceeded
   /// [`STRICT_SHORT_VALUE_CAP`] bytes (`self.is_long_value_stop()`) and
   /// appends its span into `self.storage`.
-  #[inline(always)]
+  #[inline]
   pub(crate) fn finish_strict_long_value<S: swar::Scan>(
     &mut self,
     scan: S,
@@ -1034,7 +1058,7 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
       };
       return None;
     }
-    let line_start = self.cursor.long_line_start;
+    let line_start = self.cursor.pos();
     let field = self.cursor.finish_strict_long_value(scan)?;
     let span = HeaderSpan::from_bounded(
       line_start,
@@ -1044,7 +1068,8 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     );
     // SAFETY: `self.written < self.cap <= N`, so `self.written` is strictly
     // in bounds of `self.storage.spans: [MaybeUninit<HeaderSpan>; N]`.
-    // `finish_strict_long_value` guarantees both `name` and `value` lie within
+    // `finish_strict_long_value` verifies `self.cursor.pos() == line_start`
+    // before advancing and guarantees both `name` and `value` lie within
     // `line_start..self.cursor.pos() <= u16::MAX`.
     unsafe {
       self
@@ -1059,7 +1084,7 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
 
   /// Scans one strict field line of any length inside a cold long-head tail
   /// handler and appends its span into `self.storage`.
-  #[inline(always)]
+  #[inline]
   pub(crate) fn step_strict_windowed_line<S: swar::Scan>(
     &mut self,
     scan: S,
@@ -1154,6 +1179,7 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     }
     self.written = self.written.wrapping_add(1);
     self.cursor.pos = next_pos;
+    self.cursor.stop_kind = StrictStopKind::Partial;
     RelaxedStep::Ok
   }
 
@@ -1162,7 +1188,7 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
   /// were already resolved in a single pass by the caller's long-line scanner.
   /// Independently validates and clamps all offsets inside this module so no
   /// span can exceed `line_start..abs_cr <= bounded.len()`.
-  #[inline(always)]
+  #[inline]
   pub(crate) fn step_relaxed_resolved(
     &mut self,
     cr: usize,
@@ -1244,6 +1270,7 @@ impl<'a, 's, const N: usize> HeadSpanWriter<'a, 's, N> {
     }
     self.written = self.written.wrapping_add(1);
     self.cursor.pos = next_pos;
+    self.cursor.stop_kind = StrictStopKind::Partial;
     RelaxedStep::Ok
   }
 }
@@ -2553,10 +2580,10 @@ mod tests {
       (false, BAD_AT, StrictStopKind::BareCrLf)
     );
 
-    // Long valid value across 256/257 boundary trims trailing OWS accurately.
-    let mut pad_buf = [b' '; 4 + 1024 + 2];
+    // Long valid value across 2048/2049/4096 boundary trims trailing OWS accurately.
+    let mut pad_buf = [b' '; 4 + 4096 + 2];
     pad_buf[..4].copy_from_slice(b"X: a");
-    for pad in [254usize, 255, 256, 257, 1024] {
+    for pad in [255usize, 2046, 2047, 2048, 2049, 4096] {
       let total = 4 + pad + 2;
       pad_buf[4..4 + pad].fill(b' ');
       pad_buf[4 + pad] = b'\r';
@@ -2577,6 +2604,33 @@ mod tests {
         "pad={pad}"
       );
     }
+
+    // Advancing the cursor via a relaxed step after a strict `LongValue` stop
+    // invalidates the pending continuation so it cannot rewind or double-count.
+    let mut mixed = [b'a'; 4 + 2100 + 8];
+    mixed[..4].copy_from_slice(b"X: a");
+    mixed[4 + 2100..].copy_from_slice(b"\r\nY: b\r\n");
+    struct MixedCheck<'a>(&'a [u8]);
+    impl swar::WithScan for MixedCheck<'_> {
+      type Output = (bool, usize, usize);
+
+      fn call<S: swar::Scan>(self, scan: S) -> Self::Output {
+        let mut storage = SpanStorage::<4>::new();
+        let mut w = HeadSpanWriter::new(&mut storage, self.0, self.0.len(), 0, 4);
+        assert!(w.step_strict_short_line(scan).is_none());
+        assert!(w.is_long_value_stop());
+        assert!(matches!(
+          w.step_relaxed_resolved(4 + 2100, Some(1), 3, 2101),
+          RelaxedStep::Ok
+        ));
+        let resumed = w.finish_strict_long_value(scan).is_some();
+        (resumed, w.pos(), w.written())
+      }
+    }
+    let (resumed, pos_after, written) = swar::dispatch(MixedCheck(&mixed));
+    assert!(!resumed);
+    assert_eq!(pos_after, 4 + 2100 + 2);
+    assert_eq!(written, 1);
   }
 
   #[test]
