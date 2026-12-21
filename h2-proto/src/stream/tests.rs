@@ -158,11 +158,12 @@ fn full_request_response_interim_body_and_trailers_lifecycle() {
   );
   assert_eq!(server.state(), StreamState::Open);
 
-  // Server sends 100 Continue (END_STREAM on 1xx MUST be rejected!).
-  assert_eq!(
-    server.on_send_headers(false, interim_meta, true),
-    Err(StreamError::MalformedMessage)
-  );
+  // Server sends 100 Continue (END_STREAM on 1xx MUST be rejected as local error!).
+  let local_err = server
+    .on_send_headers(false, interim_meta, true)
+    .unwrap_err();
+  assert!(local_err.is_invalid_local_action());
+  assert_eq!(local_err.wire_error(sid(1)), None);
   assert_eq!(
     server.on_send_headers(false, interim_meta, false),
     Ok(StreamState::Open)
@@ -177,16 +178,20 @@ fn full_request_response_interim_body_and_trailers_lifecycle() {
   );
 
   // Client sends 5 bytes of DATA + trailers(END_STREAM).
-  assert_eq!(client.on_send_data(true, 5, false), Ok(StreamState::Open));
+  assert_eq!(
+    client.on_send_data(true, 5, 5, false),
+    Ok(StreamState::Open)
+  );
   assert_eq!(
     server.on_recv_data(false, 5, 5, false),
     Ok(RecvDisposition::Process)
   );
-  // Trailers without END_STREAM rejected.
-  assert_eq!(
-    client.on_send_headers(true, trailers_meta, false),
-    Err(StreamError::MalformedMessage)
-  );
+  // Outbound trailers without END_STREAM rejected as local-only error.
+  let err = client
+    .on_send_headers(true, trailers_meta, false)
+    .unwrap_err();
+  assert!(err.is_invalid_local_action());
+  assert_eq!(err.wire_error(sid(1)), None);
   assert_eq!(
     client.on_send_headers(true, trailers_meta, true),
     Ok(StreamState::HalfClosedLocal)
@@ -215,7 +220,7 @@ fn full_request_response_interim_body_and_trailers_lifecycle() {
     Ok(RecvDisposition::Process)
   );
   assert_eq!(
-    server.on_send_data(false, 2, true),
+    server.on_send_data(false, 2, 2, true),
     Ok(StreamState::Closed(ClosedReason::EndStream))
   );
   assert_eq!(
@@ -310,9 +315,10 @@ fn content_length_mismatch_bodiless_head_204_and_connect_tunnel_rules() {
   tc.on_send_headers(true, ext_req, false).expect("connect");
   assert!(tc.req_extended_connect());
   assert_eq!(tc.req_phase(), RequestPhase::Tunnel);
-  assert_eq!(
-    tc.on_send_headers(true, trailers, true),
-    Err(StreamError::MalformedMessage)
+  assert!(
+    tc.on_send_headers(true, trailers, true)
+      .unwrap_err()
+      .is_invalid_local_action()
   );
   tc.on_recv_headers(true, ok_200, false).expect("200 tunnel");
   assert_eq!(tc.resp_phase(), ResponsePhase::Tunnel);
@@ -320,7 +326,7 @@ fn content_length_mismatch_bodiless_head_204_and_connect_tunnel_rules() {
     tc.on_recv_headers(true, trailers, true),
     Err(StreamError::MalformedMessage)
   );
-  tc.on_send_data(true, 16, false).expect("tunnel send");
+  tc.on_send_data(true, 16, 16, false).expect("tunnel send");
   tc.on_recv_data(true, 16, 16, true).expect("tunnel recv");
 }
 
@@ -399,4 +405,153 @@ fn reserved_states_rst_races_and_settings_window_deltas() {
     remote_rst.apply_peer_initial_window_delta(0, MAX_WINDOW_SIZE),
     Ok(())
   );
+}
+
+#[test]
+fn half_closed_local_wu_idle_refresh_padded_send_and_rejected_opening() {
+  let post_cl1 = meta_for(
+    MessageKind::Request,
+    &[
+      (":method", "POST"),
+      (":scheme", "https"),
+      (":path", "/"),
+      ("content-length", "1"),
+    ],
+  );
+
+  // 1. HalfClosedLocal ignores positive WINDOW_UPDATE after concurrent SETTINGS reduction.
+  let mut c = StreamEntry::new_idle(false, 65_535, 65_535).expect("c");
+  c.on_send_headers(true, post_cl1, false).expect("open");
+  c.on_send_data(true, 1, 1, true).expect("finish");
+  assert_eq!(c.state(), StreamState::HalfClosedLocal);
+  c.apply_peer_initial_window_delta(65_535, 0)
+    .expect("settings skip half-closed local");
+  assert_eq!(
+    c.on_recv_window_update(MAX_WINDOW_SIZE),
+    Ok(RecvDisposition::Ignore)
+  );
+  assert_eq!(
+    c.on_recv_window_update(0),
+    Err(StreamError::Flow(FlowError::ZeroIncrement))
+  );
+
+  // 2. Queued Idle stream refreshes both windows on SETTINGS_INITIAL_WINDOW_SIZE change.
+  let mut queued = StreamEntry::new_idle(false, 65_535, 65_535).expect("q");
+  queued
+    .apply_peer_initial_window_delta(65_535, 0)
+    .expect("refresh send");
+  queued
+    .apply_local_initial_window_delta(65_535, 1024)
+    .expect("refresh recv");
+  assert_eq!(queued.send_window().size(), 0);
+  assert_eq!(queued.recv_window().available(), 1024);
+
+  // 3. Malformed peer opening HEADERS -> explicit on_reject_peer_opening transition.
+  let mut s = StreamEntry::new_idle(true, 65_535, 65_535).expect("s");
+  assert_eq!(
+    s.on_recv_headers(false, post_cl1, true),
+    Err(StreamError::MalformedMessage)
+  );
+  assert_eq!(
+    s.on_reject_peer_opening(true),
+    Ok(StreamState::Closed(ClosedReason::ResetLocalAfterRemoteEnd))
+  );
+  assert_eq!(s.on_recv_window_update(10), Ok(RecvDisposition::Ignore));
+  assert_eq!(
+    s.on_recv_data(false, 1, 1, false),
+    Err(StreamError::StreamClosedConnection)
+  );
+  // Genuinely idle local stream still rejects both on_send_rst and on_reject_peer_opening.
+  let mut local_idle = StreamEntry::new_idle(false, 65_535, 65_535).expect("li");
+  assert!(
+    local_idle
+      .on_send_rst()
+      .unwrap_err()
+      .is_invalid_local_action()
+  );
+  assert!(
+    local_idle
+      .on_reject_peer_opening(false)
+      .unwrap_err()
+      .is_invalid_local_action()
+  );
+
+  // 4. Peer SETTINGS overflow maps to connection-scoped FLOW_CONTROL_ERROR.
+  let mut ov = StreamEntry::new_idle(false, 65_535, 65_535).expect("ov");
+  ov.on_send_headers(true, post_cl1, false).expect("open");
+  ov.on_recv_window_update(MAX_WINDOW_SIZE - 65_535)
+    .expect("max out");
+  let err = ov
+    .apply_peer_initial_window_delta(65_535, 65_536)
+    .unwrap_err();
+  assert_eq!(err, StreamError::ConnectionFlowControlError);
+  assert_eq!(
+    err.wire_error(sid(1)),
+    Some((ErrorScope::Connection, H2Error::FlowControlError))
+  );
+
+  // 5. Outbound padded DATA accounts separately for payload vs wire flow-controlled length.
+  let mut pad = StreamEntry::new_idle(false, 1, 65_535).expect("pad");
+  pad.on_send_headers(true, post_cl1, false).expect("open");
+  // 1 payload byte + 1 Pad Length byte = 2 wire bytes > 1 credit -> fails atomically.
+  assert_eq!(
+    pad.on_send_data(true, 1, 2, true),
+    Err(StreamError::Flow(FlowError::InsufficientSendWindow))
+  );
+  assert_eq!(pad.state(), StreamState::Open);
+  pad.on_recv_window_update(1).expect("credit=2");
+  assert_eq!(
+    pad.on_send_data(true, 1, 2, true),
+    Ok(StreamState::HalfClosedLocal)
+  );
+  assert_eq!(pad.send_window().size(), 0);
+
+  // 6. Negative send window rejects nonterminal empty DATA but permits empty DATA(END_STREAM).
+  let post_none = meta_for(
+    MessageKind::Request,
+    &[(":method", "POST"), (":scheme", "https"), (":path", "/")],
+  );
+  let mut neg = StreamEntry::new_idle(false, 65_535, 65_535).expect("neg");
+  neg.on_send_headers(true, post_none, false).expect("open");
+  neg.on_send_data(true, 1, 1, false).expect("1 byte");
+  neg
+    .apply_peer_initial_window_delta(65_535, 0)
+    .expect("neg=-1");
+  assert_eq!(neg.send_window().size(), -1);
+  assert_eq!(
+    neg.on_send_data(true, 0, 0, false),
+    Err(StreamError::Flow(FlowError::InsufficientSendWindow))
+  );
+  assert_eq!(
+    neg.on_send_data(true, 0, 0, true),
+    Ok(StreamState::HalfClosedLocal)
+  );
+
+  // Negative receive window mirrors send window: rejects nonterminal empty DATA,
+  // permits empty DATA(END_STREAM).
+  let mut neg_recv = StreamEntry::new_idle(true, 65_535, 65_535).expect("neg_recv");
+  neg_recv
+    .on_recv_headers(false, post_none, false)
+    .expect("open");
+  neg_recv.on_recv_data(false, 1, 1, false).expect("1 byte");
+  neg_recv
+    .apply_local_initial_window_delta(65_535, 0)
+    .expect("neg recv=-1");
+  assert_eq!(neg_recv.recv_window().available(), -1);
+  assert_eq!(
+    neg_recv.on_recv_data(false, 0, 0, false),
+    Err(StreamError::Flow(FlowError::Underflow))
+  );
+  assert_eq!(
+    neg_recv.on_recv_data(false, 0, 0, true),
+    Ok(RecvDisposition::Process)
+  );
+  assert_eq!(neg_recv.state(), StreamState::HalfClosedRemote);
+
+  // 7. Outbound malformed opening HEADERS returns local-only error (`wire_error == None`).
+  let mut loc = StreamEntry::new_idle(false, 65_535, 65_535).expect("loc");
+  let err = loc.on_send_headers(true, post_cl1, true).unwrap_err();
+  assert!(err.is_invalid_local_action());
+  assert_eq!(err.wire_error(sid(1)), None);
+  assert_eq!(loc.state(), StreamState::Idle);
 }

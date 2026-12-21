@@ -128,7 +128,7 @@ impl<S: Copy, const N: usize> Default for ArrayStore<'_, S, N> {
   }
 }
 
-impl<'a, S, const N: usize> ArrayStore<'a, S, N> {
+impl<'a, S> ArrayStore<'a, S, 0> {
   /// Creates a store backed by caller-provided `slots`, clearing any existing
   /// contents so [`ArrayStore::len`] starts accurately at `0`.
   #[inline]

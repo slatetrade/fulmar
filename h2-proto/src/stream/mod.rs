@@ -9,7 +9,7 @@ use derive_more::{IsVariant, TryUnwrap};
 
 use crate::{
   error::{ErrorScope, H2Error},
-  flow::{FlowError, RecvWindow, SendWindow},
+  flow::{FlowError, MAX_WINDOW_SIZE, RecvWindow, SendWindow},
   stream_id::StreamId,
   validate::ValidatedMeta,
 };
@@ -166,7 +166,12 @@ pub enum StreamError {
   /// Caller attempted a local send action invalid in the current stream state.
   #[error("invalid local stream action: {0}")]
   InvalidLocalAction(&'static str),
-  /// Underlying flow-control error.
+  /// Connection-scoped `FLOW_CONTROL_ERROR` caused by a peer
+  /// `SETTINGS_INITIAL_WINDOW_SIZE` adjustment overflowing `2^31 - 1` or
+  /// carrying an out-of-range initial window (RFC 9113 §6.5.2 / §6.9.2).
+  #[error("peer SETTINGS_INITIAL_WINDOW_SIZE flow-control error (connection-scoped)")]
+  ConnectionFlowControlError,
+  /// Underlying stream-scoped flow-control error.
   #[error(transparent)]
   Flow(#[from] FlowError),
 }
@@ -179,6 +184,9 @@ impl StreamError {
     match self {
       Self::ProtocolError => Some((ErrorScope::Connection, H2Error::ProtocolError)),
       Self::StreamClosedConnection => Some((ErrorScope::Connection, H2Error::StreamClosed)),
+      Self::ConnectionFlowControlError | Self::Flow(FlowError::InvalidInitialWindowSize) => {
+        Some((ErrorScope::Connection, H2Error::FlowControlError))
+      }
       Self::StreamClosed => Some((ErrorScope::Stream(stream_id), H2Error::StreamClosed)),
       Self::MalformedMessage => Some((ErrorScope::Stream(stream_id), H2Error::ProtocolError)),
       Self::RefusedStream => Some((ErrorScope::Stream(stream_id), H2Error::RefusedStream)),
@@ -681,7 +689,11 @@ impl StreamEntry {
         }
         let next_phase = match start_request_phase(meta, end_stream) {
           Ok(p) => p,
-          Err(e) => return Err(e),
+          Err(_) => {
+            return Err(StreamError::InvalidLocalAction(
+              "invalid outbound request headers or Content-Length",
+            ));
+          }
         };
         let next_state = if end_stream {
           StreamState::HalfClosedLocal
@@ -698,7 +710,11 @@ impl StreamEntry {
       StreamState::Open | StreamState::HalfClosedRemote => {
         let next_phase = match advance_request_trailers(self.req_phase, end_stream) {
           Ok(p) => p,
-          Err(e) => return Err(e),
+          Err(_) => {
+            return Err(StreamError::InvalidLocalAction(
+              "invalid outbound request trailers",
+            ));
+          }
         };
         let next_state = close_local_half(self.state);
         self.req_phase = next_phase;
@@ -729,7 +745,11 @@ impl StreamEntry {
           self.req_any_connect(),
         ) {
           Ok(p) => p,
-          Err(e) => return Err(e),
+          Err(_) => {
+            return Err(StreamError::InvalidLocalAction(
+              "invalid outbound response headers",
+            ));
+          }
         };
         let next_state = if end_stream {
           StreamState::Closed(ClosedReason::EndStream)
@@ -749,7 +769,11 @@ impl StreamEntry {
           self.req_any_connect(),
         ) {
           Ok(p) => p,
-          Err(e) => return Err(e),
+          Err(_) => {
+            return Err(StreamError::InvalidLocalAction(
+              "invalid outbound response headers or trailers",
+            ));
+          }
         };
         let next_state = if end_stream {
           close_local_half(self.state)
@@ -870,15 +894,24 @@ impl StreamEntry {
     }
   }
 
-  /// Transitions the stream on sending a `DATA` frame of `payload_len` bytes,
-  /// consuming `payload_len` from the stream's send flow-control window and
-  /// validating message-phase / `Content-Length` invariants.
+  /// Transitions the stream on sending a `DATA` frame carrying `payload_len`
+  /// unpadded application octets and `flow_controlled_len` wire octets
+  /// (including `Pad Length` and `Padding` per RFC 9113 §6.1 / §6.9.1),
+  /// validating message-phase / `Content-Length` invariants against
+  /// `payload_len` and consuming `flow_controlled_len` from the send window
+  /// atomically before mutating state.
   pub const fn on_send_data(
     &mut self,
     is_client: bool,
     payload_len: u32,
+    flow_controlled_len: u32,
     end_stream: bool,
   ) -> Result<StreamState, StreamError> {
+    if flow_controlled_len < payload_len {
+      return Err(StreamError::InvalidLocalAction(
+        "flow-controlled DATA length cannot be smaller than payload length",
+      ));
+    }
     if !self.state.can_send_data() {
       return Err(StreamError::InvalidLocalAction(
         "cannot send DATA in current stream state",
@@ -887,7 +920,11 @@ impl StreamEntry {
     let next_req = if is_client {
       match advance_request_data(self.req_phase, payload_len, end_stream) {
         Ok(p) => p,
-        Err(e) => return Err(e),
+        Err(_) => {
+          return Err(StreamError::InvalidLocalAction(
+            "outbound request DATA violates message framing or Content-Length",
+          ));
+        }
       }
     } else {
       self.req_phase
@@ -895,12 +932,19 @@ impl StreamEntry {
     let next_resp = if !is_client {
       match advance_response_data(self.resp_phase, payload_len, end_stream) {
         Ok(p) => p,
-        Err(e) => return Err(e),
+        Err(_) => {
+          return Err(StreamError::InvalidLocalAction(
+            "outbound response DATA violates message framing or Content-Length",
+          ));
+        }
       }
     } else {
       self.resp_phase
     };
-    if let Err(fe) = self.send_window.consume(payload_len) {
+    if let Err(fe) = self
+      .send_window
+      .consume_data(flow_controlled_len, end_stream)
+    {
       return Err(StreamError::Flow(fe));
     }
     self.req_phase = next_req;
@@ -926,7 +970,9 @@ impl StreamEntry {
     }
     match self.state {
       StreamState::Open | StreamState::HalfClosedLocal => {
-        if (flow_controlled_len as i64) > self.recv_window.available() {
+        if !(flow_controlled_len == 0 && end_stream)
+          && (flow_controlled_len as i64) > self.recv_window.available()
+        {
           return Err(StreamError::Flow(FlowError::Underflow));
         }
         let next_resp = if is_client {
@@ -945,7 +991,10 @@ impl StreamEntry {
         } else {
           self.req_phase
         };
-        if let Err(fe) = self.recv_window.receive(flow_controlled_len) {
+        if let Err(fe) = self
+          .recv_window
+          .receive_data(flow_controlled_len, end_stream)
+        {
           return Err(StreamError::Flow(fe));
         }
         self.resp_phase = next_resp;
@@ -983,6 +1032,32 @@ impl StreamEntry {
     Ok(self.state)
   }
 
+  /// Records a local `RST_STREAM` sent to reject an invalid or refused peer
+  /// opening `HEADERS` frame on an `Idle` peer-initiated stream
+  /// (RFC 9113 §5.1 / §8.1.1).
+  ///
+  /// Transitions atomically from `Idle` to `Closed` while keeping
+  /// [`StreamEntry::on_send_rst`] forbidden on genuinely idle streams:
+  /// - `peer_end_stream == true`: [`ClosedReason::ResetLocalAfterRemoteEnd`]
+  /// - `peer_end_stream == false`: [`ClosedReason::ResetLocalWhileOpen`]
+  pub const fn on_reject_peer_opening(
+    &mut self,
+    peer_end_stream: bool,
+  ) -> Result<StreamState, StreamError> {
+    if !matches!(self.state, StreamState::Idle) || !self.initiated_by_peer {
+      return Err(StreamError::InvalidLocalAction(
+        "can only reject a peer opening on an idle peer-initiated stream",
+      ));
+    }
+    let reason = if peer_end_stream {
+      ClosedReason::ResetLocalAfterRemoteEnd
+    } else {
+      ClosedReason::ResetLocalWhileOpen
+    };
+    self.state = StreamState::Closed(reason);
+    Ok(self.state)
+  }
+
   /// Transitions the stream on receiving `RST_STREAM` (RFC 9113 §5.1 / §6.4).
   pub const fn on_recv_rst(&mut self) -> Result<RecvDisposition, StreamError> {
     match self.state {
@@ -1013,22 +1088,23 @@ impl StreamEntry {
   ) -> Result<RecvDisposition, StreamError> {
     match self.state {
       StreamState::Idle | StreamState::ReservedRemote => Err(StreamError::ProtocolError),
-      StreamState::ReservedLocal
-      | StreamState::Open
-      | StreamState::HalfClosedRemote
-      | StreamState::HalfClosedLocal => {
+      StreamState::ReservedLocal | StreamState::Open | StreamState::HalfClosedRemote => {
         if let Err(fe) = self.send_window.apply_window_update(increment) {
           return Err(StreamError::Flow(fe));
         }
         Ok(RecvDisposition::Process)
       }
-      StreamState::Closed(
+      StreamState::HalfClosedLocal
+      | StreamState::Closed(
         ClosedReason::EndStream
         | ClosedReason::ResetLocalWhileOpen
         | ClosedReason::ResetLocalAfterRemoteEnd,
       ) => {
         if increment == 0 {
           return Err(StreamError::Flow(FlowError::ZeroIncrement));
+        }
+        if increment > MAX_WINDOW_SIZE {
+          return Err(StreamError::Flow(FlowError::Overflow));
         }
         Ok(RecvDisposition::Ignore)
       }
@@ -1039,29 +1115,62 @@ impl StreamEntry {
   }
 
   /// Applies a peer `SETTINGS_INITIAL_WINDOW_SIZE` delta when this stream has
-  /// an active send window (RFC 9113 §6.9.2).
+  /// an active send window, and refreshes queued `Idle` entries to
+  /// `new_initial` (RFC 9113 §6.9.2).
+  ///
+  /// Any out-of-range initial window or `2^31 - 1` overflow returns
+  /// [`StreamError::ConnectionFlowControlError`] (connection-scoped
+  /// `FLOW_CONTROL_ERROR`).
   #[inline]
   pub const fn apply_peer_initial_window_delta(
     &mut self,
     old_initial: u32,
     new_initial: u32,
-  ) -> Result<(), FlowError> {
+  ) -> Result<(), StreamError> {
+    if old_initial > MAX_WINDOW_SIZE || new_initial > MAX_WINDOW_SIZE {
+      return Err(StreamError::ConnectionFlowControlError);
+    }
+    if matches!(self.state, StreamState::Idle) {
+      match SendWindow::new(new_initial) {
+        Ok(w) => {
+          self.send_window = w;
+          return Ok(());
+        }
+        Err(_) => return Err(StreamError::ConnectionFlowControlError),
+      }
+    }
     if !self.state.has_active_send_window() {
       return Ok(());
     }
-    self
+    match self
       .send_window
       .apply_settings_delta(old_initial, new_initial)
+    {
+      Ok(()) => Ok(()),
+      Err(_) => Err(StreamError::ConnectionFlowControlError),
+    }
   }
 
   /// Applies an acknowledged local `SETTINGS_INITIAL_WINDOW_SIZE` delta when
-  /// this stream has an active receive window (RFC 9113 §6.9.2 / §6.9.3).
+  /// this stream has an active receive window, and refreshes queued `Idle`
+  /// entries to `new_initial` (RFC 9113 §6.9.2 / §6.9.3).
   #[inline]
   pub const fn apply_local_initial_window_delta(
     &mut self,
     old_initial: u32,
     new_initial: u32,
   ) -> Result<(), FlowError> {
+    if old_initial > MAX_WINDOW_SIZE || new_initial > MAX_WINDOW_SIZE {
+      return Err(FlowError::InvalidInitialWindowSize);
+    }
+    if matches!(self.state, StreamState::Idle) {
+      let w = match RecvWindow::new(new_initial) {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+      };
+      self.recv_window = w;
+      return Ok(());
+    }
     if !self.state.has_active_recv_window() {
       return Ok(());
     }

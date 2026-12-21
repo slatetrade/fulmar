@@ -15,8 +15,14 @@ fn send_window_negative_via_settings_delta_and_recovery() {
   assert!(w.is_negative());
   assert_eq!(w.available(), 0);
 
-  // Zero-byte DATA allowed even while negative; non-zero blocked.
-  w.consume(0).expect("empty DATA permitted");
+  // Zero-byte DATA allowed while negative ONLY with END_STREAM (RFC 9113 §6.9.1 / §6.9.2).
+  assert_eq!(w.consume(0).unwrap_err(), FlowError::InsufficientSendWindow);
+  assert_eq!(
+    w.consume_data(0, false).unwrap_err(),
+    FlowError::InsufficientSendWindow
+  );
+  w.consume_data(0, true)
+    .expect("empty DATA with END_STREAM permitted while negative");
   assert_eq!(w.consume(1).unwrap_err(), FlowError::InsufficientSendWindow);
 
   // Partial WINDOW_UPDATE keeps window negative; second restores positive.
@@ -112,6 +118,10 @@ fn recv_window_negative_local_settings_caps_single_update_to_max_window() {
   r.apply_local_settings_delta(MAX_WINDOW_SIZE, 0)
     .expect("reduce to 0");
   assert_eq!(r.available(), -i64::from(MAX_WINDOW_SIZE));
+  assert_eq!(r.receive(0).unwrap_err(), FlowError::Underflow);
+  assert_eq!(r.receive_data(0, false).unwrap_err(), FlowError::Underflow);
+  r.receive_data(0, true)
+    .expect("empty DATA(END_STREAM) permitted while recv window negative");
 
   // Single WINDOW_UPDATE never exceeds 2^31 - 1.
   let inc = r.take_window_update(1).expect("clamped inc");

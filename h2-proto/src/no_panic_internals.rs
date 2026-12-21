@@ -231,18 +231,12 @@ pub fn validate_fields_roundtrip(
 /// arithmetic.
 #[inline]
 pub fn flow_window_ops(initial: u32, consume: u32, update: u32, new_initial: u32) -> i64 {
-  let mut sw = match SendWindow::new(initial) {
-    Ok(w) => w,
-    Err(_) => SendWindow::default_initial(),
-  };
+  let mut sw = SendWindow::new(initial).unwrap_or_default();
   let _ = sw.consume(consume);
   let _ = sw.apply_settings_delta(initial, new_initial);
   let _ = sw.apply_window_update(update);
 
-  let mut rw = match RecvWindow::new(initial) {
-    Ok(w) => w,
-    Err(_) => RecvWindow::default_initial(),
-  };
+  let mut rw = RecvWindow::new(initial).unwrap_or_default();
   let _ = rw.receive(consume);
   let _ = rw.release(consume);
   let inc = rw.take_window_update(1).unwrap_or(0);
@@ -280,7 +274,7 @@ pub fn stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: 
       let _ = entry.on_send_headers(true, meta, false);
     }
     let _ = entry.on_recv_window_update(wu_inc);
-    let _ = entry.on_send_data(true, data_len, true);
+    let _ = entry.on_send_data(true, data_len, data_len, true);
     conc.record_transition(entry.initiated_by_peer(), before, entry.state());
   }
   local_id

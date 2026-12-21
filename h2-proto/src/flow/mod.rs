@@ -133,11 +133,20 @@ impl SendWindow {
 
   /// Consumes `bytes` of send credit for an outbound `DATA` frame.
   ///
-  /// Per RFC 9113 §6.9.1, zero-length `DATA` frames are permitted even when
-  /// the window is zero or negative.
+  /// Equivalent to [`SendWindow::consume_data`] with `end_stream = false`:
+  /// rejects non-terminal frames (including zero-length `DATA` without
+  /// `END_STREAM`) while the signed window is negative (RFC 9113 §6.9.2).
   #[inline]
   pub const fn consume(&mut self, bytes: u32) -> Result<(), FlowError> {
-    if bytes == 0 {
+    self.consume_data(bytes, false)
+  }
+
+  /// Consumes `bytes` of send credit for an outbound `DATA` frame, applying
+  /// the RFC 9113 §6.9.1 exception that permits a zero-length `DATA` frame
+  /// carrying `END_STREAM` even when the signed window is zero or negative.
+  #[inline]
+  pub const fn consume_data(&mut self, bytes: u32, end_stream: bool) -> Result<(), FlowError> {
+    if bytes == 0 && end_stream {
       return Ok(());
     }
     let delta = bytes as i64;
@@ -261,11 +270,27 @@ impl RecvWindow {
   /// Accounts for an inbound `DATA` frame's full wire payload length (including
   /// `Pad Length` and `Padding`, RFC 9113 §6.9.1).
   ///
+  /// Equivalent to [`RecvWindow::receive_data`] with `end_stream = false`:
+  /// rejects non-terminal frames (including zero-length `DATA` without
+  /// `END_STREAM`) while `available` is negative (RFC 9113 §6.9.2).
+  #[inline]
+  pub const fn receive(&mut self, flow_controlled_len: u32) -> Result<(), FlowError> {
+    self.receive_data(flow_controlled_len, false)
+  }
+
+  /// Accounts for an inbound `DATA` frame's full wire payload length, applying
+  /// the RFC 9113 §6.9.1 exception that permits a zero-length `DATA` frame
+  /// carrying `END_STREAM` even when `available` is zero or negative.
+  ///
   /// Returns [`FlowError::Underflow`] (`FLOW_CONTROL_ERROR`) without mutating
   /// the window if `flow_controlled_len` exceeds `available`.
   #[inline]
-  pub const fn receive(&mut self, flow_controlled_len: u32) -> Result<(), FlowError> {
-    if flow_controlled_len == 0 {
+  pub const fn receive_data(
+    &mut self,
+    flow_controlled_len: u32,
+    end_stream: bool,
+  ) -> Result<(), FlowError> {
+    if flow_controlled_len == 0 && end_stream {
       return Ok(());
     }
     let len = flow_controlled_len as i64;
