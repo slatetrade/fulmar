@@ -19150,13 +19150,8 @@ fn qpack_dynamic_r1_stale_unblock_rejected_cancel_and_deferred_fin_parity() {
     let mut f = client.handle_stream(ps1, &ps1_wire, &mut sc).unwrap();
     assert!(f.next().unwrap().is_none());
   }
-  assert_eq!(
-    client.poll_event(),
-    Some(Event::PushStream {
-      stream_id: ps1,
-      push_id: 0
-    })
-  );
+  assert_eq!(client.poll_event(), Some(Event::PushStream(ps1)));
+  assert_eq!(client.push_id_of(ps1), Some(0));
 
   // Unblock ps1 via encoder stream -> queues Event::StreamUnblocked(ps1).
   let mut enc1 = Vec::new();
