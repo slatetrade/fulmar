@@ -27,8 +27,16 @@ enum EncodedFieldPlan {
 /// dynamic table state, so an undersized destination buffer leaves both the
 /// caller's slice and the HPACK context completely unchanged.
 ///
-/// [`encode_field`]: Self::encode_field
-/// [`flush_table_size_updates`]: Self::flush_table_size_updates
+/// If a multi-field `encode_block` call fails mid-block after earlier fields
+/// mutated the dynamic table or pending size updates, the destination vector
+/// is rolled back to its original length and the encoder is marked invalidated
+/// ([`is_invalidated`]), rejecting all subsequent encoding calls with
+/// [`HpackError::EncoderInvalidated`] so unsent dynamic table mutations can
+/// never desynchronize the peer.
+///
+/// [`encode_field`]: Encoder::encode_field
+/// [`flush_table_size_updates`]: Encoder::flush_table_size_updates
+/// [`is_invalidated`]: Encoder::is_invalidated
 #[derive(Debug)]
 pub struct Encoder<'a> {
   table: DynamicTable<'a>,
@@ -38,6 +46,7 @@ pub struct Encoder<'a> {
   target_table_size: u32,
   pending_min_update: Option<u32>,
   pending_final_update: Option<u32>,
+  invalidated: bool,
 }
 
 impl Encoder<'static> {
@@ -59,6 +68,7 @@ impl Encoder<'static> {
       target_table_size: 0,
       pending_min_update: Some(0),
       pending_final_update: None,
+      invalidated: false,
     }
   }
 }
@@ -75,7 +85,7 @@ cfg_heap! {
     /// - If `max_table_size > 4_096`, clamps the active table size to `4_096`
     ///   until [`set_peer_max_table_size`] raises the peer limit.
     ///
-    /// [`set_peer_max_table_size`]: Self::set_peer_max_table_size
+    /// [`set_peer_max_table_size`]: Encoder::set_peer_max_table_size
     #[inline]
     pub const fn new(max_table_size: u32) -> Self {
       let active = if max_table_size < DEFAULT_HEADER_TABLE_SIZE {
@@ -96,6 +106,7 @@ cfg_heap! {
         target_table_size: active,
         pending_min_update: pending,
         pending_final_update: None,
+        invalidated: false,
       }
     }
   }
@@ -111,6 +122,9 @@ cfg_heap! {
       policy: IndexingPolicy,
       out: &mut std::vec::Vec<u8>,
     ) -> Result<usize, HpackError> {
+      if self.invalidated {
+        return Err(HpackError::EncoderInvalidated);
+      }
       let plan = self.plan_field(name, value, policy);
       let needed = self.planned_wire_len(name, value, plan)?;
       let start = out.len();
@@ -140,6 +154,12 @@ cfg_heap! {
 
     /// Appends a complete sequence of `(name, value, policy)` fields to `out`,
     /// emitting any pending dynamic table size updates first.
+    ///
+    /// On error, rolls `out` back to its initial length. If at least one field
+    /// had already committed dynamic-table or size-update state before the
+    /// failure, marks the encoder invalidated ([`Encoder::is_invalidated`]) so
+    /// subsequent calls return [`HpackError::EncoderInvalidated`] instead of
+    /// emitting references desynchronized from the peer.
     #[inline]
     pub fn encode_block<'b, I>(
       &mut self,
@@ -149,11 +169,24 @@ cfg_heap! {
     where
       I: IntoIterator<Item = (&'b [u8], &'b [u8], IndexingPolicy)>,
     {
+      if self.invalidated {
+        return Err(HpackError::EncoderInvalidated);
+      }
       let start = out.len();
       let mut total = 0usize;
       for (name, value, policy) in fields {
-        let written = self.encode_field_vec(name, value, policy, out)?;
-        total = total.saturating_add(written);
+        match self.encode_field_vec(name, value, policy, out) {
+          Ok(written) => {
+            total = total.saturating_add(written);
+          }
+          Err(err) => {
+            out.truncate(start);
+            if total > 0 {
+              self.invalidated = true;
+            }
+            return Err(err);
+          }
+        }
       }
       if total == 0 && self.pending_min_update.is_some() {
         let upd_len = self.pending_updates_len()?;
@@ -169,9 +202,16 @@ cfg_heap! {
           out.truncate(start);
           return Err(HpackError::Buffer(BufferTooSmallDetail::new(end, have)));
         };
-        let written = self.flush_table_size_updates(dst)?;
-        out.truncate(start.saturating_add(written));
-        total = written;
+        match self.flush_table_size_updates(dst) {
+          Ok(written) => {
+            out.truncate(start.saturating_add(written));
+            total = written;
+          }
+          Err(err) => {
+            out.truncate(start);
+            return Err(err);
+          }
+        }
       }
       Ok(total)
     }
@@ -188,7 +228,7 @@ impl<'a> Encoder<'a> {
   /// clamps active encoding to `4_096` until [`set_peer_max_table_size`] raises
   /// the peer limit.
   ///
-  /// [`set_peer_max_table_size`]: Self::set_peer_max_table_size
+  /// [`set_peer_max_table_size`]: Encoder::set_peer_max_table_size
   #[inline]
   pub fn from_buffers(
     max_table_size: u32,
@@ -219,6 +259,7 @@ impl<'a> Encoder<'a> {
       target_table_size: active,
       pending_min_update: pending,
       pending_final_update: None,
+      invalidated: false,
     })
   }
 
@@ -261,6 +302,18 @@ impl<'a> Encoder<'a> {
     &self.table
   }
 
+  /// Returns `true` when this encoder was invalidated by a partial
+  /// block-encoding failure and can no longer emit HPACK blocks safely.
+  #[inline]
+  pub const fn is_invalidated(&self) -> bool {
+    self.invalidated
+  }
+
+  #[cfg(test)]
+  pub(crate) fn mark_invalidated_for_test(&mut self) {
+    self.invalidated = true;
+  }
+
   /// Records a new peer `SETTINGS_HEADER_TABLE_SIZE` limit (RFC 7541 §4.2 /
   /// RFC 9113 §4.3.1).
   ///
@@ -268,11 +321,13 @@ impl<'a> Encoder<'a> {
   /// up to the constructor's desired limit if the peer raised its cap, or
   /// shrinking immediately if the peer lowered it) and ensures a compliant
   /// size update is scheduled whenever `peer_max` decreases below the previous
-  /// `peer_max_table_size()`.
+  /// `peer_max_table_size()`. Leaves all encoder state unchanged on error.
   #[inline]
   pub fn set_peer_max_table_size(&mut self, peer_max: u32) -> Result<(), HpackError> {
+    if self.invalidated {
+      return Err(HpackError::EncoderInvalidated);
+    }
     let prev_peer_max = self.peer_max_table_size;
-    self.peer_max_table_size = peer_max;
     let next_target = self.desired_table_size.min(peer_max);
     if next_target != self.target_table_size {
       self.apply_target_size(next_target)?;
@@ -280,19 +335,25 @@ impl<'a> Encoder<'a> {
       self.pending_min_update = Some(self.target_table_size);
       self.pending_final_update = None;
     }
+    self.peer_max_table_size = peer_max;
     Ok(())
   }
 
   /// Changes the encoder's active dynamic table maximum size to `new_size`
   /// (`<= peer_max_table_size()`) and records the RFC 7541 §4.2 dynamic table
-  /// size update(s) to emit at the start of the next header block.
+  /// size update(s) to emit at the start of the next header block. Leaves all
+  /// encoder state unchanged on error.
   #[inline]
   pub fn set_max_table_size(&mut self, new_size: u32) -> Result<(), HpackError> {
+    if self.invalidated {
+      return Err(HpackError::EncoderInvalidated);
+    }
     if new_size > self.peer_max_table_size {
       return Err(HpackError::InvalidTableSizeUpdate);
     }
+    self.apply_target_size(new_size)?;
     self.desired_table_size = new_size;
-    self.apply_target_size(new_size)
+    Ok(())
   }
 
   fn apply_target_size(&mut self, new_size: u32) -> Result<(), HpackError> {
@@ -327,6 +388,9 @@ impl<'a> Encoder<'a> {
   /// [`HpackError::Buffer`].
   #[inline]
   pub fn flush_table_size_updates(&mut self, out: &mut [u8]) -> Result<usize, HpackError> {
+    if self.invalidated {
+      return Err(HpackError::EncoderInvalidated);
+    }
     let needed = self.pending_updates_len()?;
     if needed == 0 {
       return Ok(0);
@@ -359,6 +423,9 @@ impl<'a> Encoder<'a> {
     policy: IndexingPolicy,
     out: &mut [u8],
   ) -> Result<usize, HpackError> {
+    if self.invalidated {
+      return Err(HpackError::EncoderInvalidated);
+    }
     let plan = self.plan_field(name, value, policy);
     let needed = self.planned_wire_len(name, value, plan)?;
     if out.len() < needed {
@@ -559,6 +626,38 @@ impl<'a> Encoder<'a> {
     needed: usize,
     out: &mut [u8],
   ) -> Result<usize, HpackError> {
+    // Perform dynamic table insertion before mutating `out` so a fallible
+    // table allocation failure leaves both `out` and `self` completely intact.
+    // `plan` already captured all static/dynamic indices prior to insertion.
+    let did_insert = matches!(plan, EncodedFieldPlan::Literal { insert: true, .. });
+    if did_insert {
+      self.table.insert(name, value)?;
+    }
+
+    let write_res = self.write_planned_wire(name, value, plan, needed, out);
+    match write_res {
+      Ok(at) => {
+        self.pending_min_update = None;
+        self.pending_final_update = None;
+        Ok(at)
+      }
+      Err(err) => {
+        if did_insert {
+          self.invalidated = true;
+        }
+        Err(err)
+      }
+    }
+  }
+
+  fn write_planned_wire(
+    &self,
+    name: &[u8],
+    value: &[u8],
+    plan: EncodedFieldPlan,
+    needed: usize,
+    out: &mut [u8],
+  ) -> Result<usize, HpackError> {
     let have = out.len();
     let mut at = self.write_pending_updates(out)?;
     match plan {
@@ -574,7 +673,7 @@ impl<'a> Encoder<'a> {
         prefix_bits,
         prefix_flags,
         name_index,
-        insert,
+        ..
       } => {
         let idx_u64 = u64::try_from(name_index).map_err(|_| HpackError::InvalidIndex)?;
         let Some(rest) = out.get_mut(at..) else {
@@ -596,14 +695,8 @@ impl<'a> Encoder<'a> {
         };
         let n = self.write_string(value, rest)?;
         at = at.saturating_add(n);
-
-        if insert {
-          self.table.insert(name, value)?;
-        }
       }
     }
-    self.pending_min_update = None;
-    self.pending_final_update = None;
     Ok(at)
   }
 }

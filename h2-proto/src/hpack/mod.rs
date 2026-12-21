@@ -83,6 +83,30 @@ cfg_heap! {
     }
     Ok(())
   }
+
+  /// Attempts to shrink `vec` to exact capacity `target_cap` without aborting
+  /// on allocation failure.
+  ///
+  /// When `target_cap == 0` and `vec.is_empty()`, replaces `vec` with an empty
+  /// vector (deallocating without reallocating). Otherwise allocates a fresh
+  /// buffer via `try_reserve_exact`, keeping the existing buffer intact if
+  /// allocation fails.
+  #[inline]
+  pub(crate) fn try_shrink_exact<T: Copy>(vec: &mut std::vec::Vec<T>, target_cap: usize) {
+    let cap = target_cap.max(vec.len());
+    if vec.capacity() <= cap {
+      return;
+    }
+    if cap == 0 {
+      *vec = std::vec::Vec::new();
+      return;
+    }
+    let mut fresh = std::vec::Vec::new();
+    if fresh.try_reserve_exact(cap).is_ok() {
+      fresh.extend_from_slice(vec.as_slice());
+      *vec = fresh;
+    }
+  }
 }
 
 /// An HPACK encoding or decoding error (RFC 7541).
@@ -124,6 +148,10 @@ pub enum HpackError {
   /// requested maximum table size.
   #[error("HPACK dynamic table backing storage too small for requested size")]
   TableCapacityExceeded,
+  /// The encoder was invalidated after a partial block-encoding failure and
+  /// must not be reused to emit further header blocks.
+  #[error("HPACK encoder invalidated after partial block failure")]
+  EncoderInvalidated,
 }
 
 impl HpackError {
@@ -139,7 +167,9 @@ impl HpackError {
       | Self::InvalidIndex
       | Self::InvalidTableSizeUpdate => H2Error::CompressionError,
       Self::HeaderListTooLarge(_) => H2Error::EnhanceYourCalm,
-      Self::Buffer(_) | Self::TableCapacityExceeded => H2Error::InternalError,
+      Self::Buffer(_) | Self::TableCapacityExceeded | Self::EncoderInvalidated => {
+        H2Error::InternalError
+      }
     }
   }
 }

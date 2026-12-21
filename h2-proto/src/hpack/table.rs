@@ -295,11 +295,12 @@ impl<'a> DynamicTable<'a> {
     #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
     if matches!(self.storage, TableStorage::Owned { .. }) {
       if new_max_usize == 0 {
+        self.clear();
         if let TableStorage::Owned { bytes, meta } = &mut self.storage {
-          bytes.clear();
-          bytes.shrink_to_fit();
-          meta.clear();
-          meta.shrink_to_fit();
+          // Replacing with fresh empty vectors only deallocates and cannot
+          // fail or abort on allocation failure.
+          *bytes = std::vec::Vec::new();
+          *meta = std::vec::Vec::new();
         }
       } else {
         let max_slots = max_entries_for_size(new_max_usize);
@@ -316,17 +317,18 @@ impl<'a> DynamicTable<'a> {
             bytes.truncate(max_arena);
           }
           if bytes.capacity() > max_arena.saturating_mul(2) {
-            bytes.shrink_to(max_arena);
+            super::try_shrink_exact(bytes, max_arena);
           }
         }
         // Shrink metadata ring geometrically once capacity exceeds 2x the new
-        // slot bound so gradual draining performs O(N) total rotations.
+        // slot bound so gradual draining performs O(N) total rotations, using
+        // fallible replacement allocation so OOM keeps live entries intact.
         if let TableStorage::Owned { meta, .. } = &mut self.storage
           && meta.capacity() > max_slots.saturating_mul(2)
         {
           if self.count == 0 {
             meta.clear();
-            meta.shrink_to(max_slots);
+            super::try_shrink_exact(meta, max_slots);
           } else {
             if self.head > 0 && self.head < meta.len() {
               meta.rotate_left(self.head);
@@ -334,7 +336,7 @@ impl<'a> DynamicTable<'a> {
             self.head = 0;
             let keep = max_slots.max(self.count);
             meta.truncate(keep);
-            meta.shrink_to(keep);
+            super::try_shrink_exact(meta, keep);
           }
         }
       }
@@ -348,6 +350,8 @@ impl<'a> DynamicTable<'a> {
   ///
   /// Per RFC 7541 §4.4, attempting to insert an entry larger than `max_size()`
   /// is not an error: it empties the dynamic table and returns `Ok(())`.
+  ///
+  /// On allocation or capacity failure, leaves all existing entries unchanged.
   #[inline]
   pub fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<(), HpackError> {
     let max_usize = usize::try_from(self.max_size).unwrap_or(usize::MAX);
@@ -366,6 +370,105 @@ impl<'a> DynamicTable<'a> {
 
     let name_len_u32 = u32::try_from(name.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
     let val_len_u32 = u32::try_from(value.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
+
+    // Simulate post-eviction arena and ring occupancy before mutating `self`
+    // so any fallible heap reservation failure leaves live entries untouched.
+    let mut sim_size = self.size;
+    let mut sim_count = self.count;
+    let mut sim_head = self.head;
+    let mut sim_read_pos = self.read_pos;
+    let mut sim_write_pos = self.write_pos;
+    {
+      let meta = self.slices().1;
+      let cap = meta.len();
+      while sim_size.saturating_add(entry_size) > max_usize && sim_count > 0 {
+        let Some(&oldest) = meta.get(sim_head) else {
+          sim_count = 0;
+          sim_read_pos = 0;
+          sim_write_pos = 0;
+          break;
+        };
+        let old_raw = usize::try_from(oldest.name_len)
+          .unwrap_or(0)
+          .saturating_add(usize::try_from(oldest.value_len).unwrap_or(0));
+        sim_size = sim_size.saturating_sub(old_raw.saturating_add(ENTRY_OVERHEAD));
+        sim_count = sim_count.saturating_sub(1);
+        if sim_count == 0 {
+          sim_read_pos = 0;
+          sim_write_pos = 0;
+        } else {
+          let next_head = sim_head.saturating_add(1);
+          sim_head = if next_head >= cap { 0 } else { next_head };
+          if let Some(next_entry) = meta.get(sim_head) {
+            sim_read_pos = usize::try_from(next_entry.name_offset).unwrap_or(0);
+          } else {
+            sim_count = 0;
+            sim_read_pos = 0;
+            sim_write_pos = 0;
+            break;
+          }
+        }
+      }
+    }
+
+    let sim_live_len = sim_write_pos.saturating_sub(sim_read_pos);
+    let compacted_end = sim_live_len
+      .checked_add(raw_len)
+      .ok_or(HpackError::TableCapacityExceeded)?;
+
+    match &mut self.storage {
+      TableStorage::Disabled => return Err(HpackError::TableCapacityExceeded),
+      TableStorage::Borrowed { bytes, meta } => {
+        if compacted_end > bytes.len() || sim_count >= meta.len() {
+          return Err(HpackError::TableCapacityExceeded);
+        }
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      TableStorage::Owned { bytes, meta } => {
+        let need_write_end = sim_write_pos.checked_add(raw_len);
+        let arena_cap = max_usize
+          .saturating_mul(2)
+          .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+        let target_bytes_len = if need_write_end.is_some_and(|end| end <= bytes.len()) {
+          bytes.len()
+        } else if let Some(end) = need_write_end
+          && end <= arena_cap
+        {
+          bytes
+            .len()
+            .max(256)
+            .saturating_mul(2)
+            .max(end)
+            .min(arena_cap)
+        } else {
+          if compacted_end > arena_cap {
+            return Err(HpackError::TableCapacityExceeded);
+          }
+          compacted_end.max(bytes.len()).min(arena_cap)
+        };
+        if target_bytes_len > bytes.capacity() {
+          let add = target_bytes_len.saturating_sub(bytes.len());
+          bytes
+            .try_reserve_exact(add)
+            .map_err(|_| HpackError::TableCapacityExceeded)?;
+        }
+        if sim_count >= meta.len() {
+          let max_slots = max_entries_for_size(max_usize);
+          let target_meta_len = meta
+            .len()
+            .max(4)
+            .saturating_mul(2)
+            .min(max_slots)
+            .max(sim_count.saturating_add(1));
+          if target_meta_len > meta.capacity() {
+            let add = target_meta_len.saturating_sub(meta.len());
+            meta
+              .try_reserve_exact(add)
+              .map_err(|_| HpackError::TableCapacityExceeded)?;
+          }
+        }
+      }
+    }
 
     while self.size.saturating_add(entry_size) > max_usize {
       if !self.evict_one() {

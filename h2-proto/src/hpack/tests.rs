@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-  DEFAULT_HEADER_TABLE_SIZE,
-  error::{BufferTooSmallDetail, H2Error, TruncatedDetail},
-};
+use crate::error::{BufferTooSmallDetail, TruncatedDetail};
 
 #[test]
 fn prefixed_integer_rfc7541_appendix_c1_and_edge_cases() {
@@ -390,11 +387,11 @@ mod heap_tests {
   use std::vec::Vec;
 
   use super::*;
+  use crate::{DEFAULT_HEADER_TABLE_SIZE, error::H2Error};
 
-  fn decode_all(
-    dec: &mut Decoder<'_>,
-    block: &[u8],
-  ) -> Result<Vec<(Vec<u8>, Vec<u8>, bool)>, HpackError> {
+  type DecodedField = (Vec<u8>, Vec<u8>, bool);
+
+  fn decode_all(dec: &mut Decoder<'_>, block: &[u8]) -> Result<Vec<DecodedField>, HpackError> {
     let mut out = Vec::new();
     dec.decode(block, |f| {
       out.push((f.name().to_vec(), f.value().to_vec(), f.never_index()));
@@ -932,7 +929,7 @@ mod heap_tests {
     assert_eq!(&wire[..n], &[0x20, 0x82]);
 
     let mut empty_b = [0u8; 0];
-    let mut empty_m = [EntryMeta::default(); 0];
+    let mut empty_m: [EntryMeta; 0] = [];
     let mut e_bare = Encoder::from_buffers(0, &mut empty_b, &mut empty_m).unwrap();
     e_bare.set_peer_max_table_size(0).unwrap();
     let n = e_bare
@@ -1236,7 +1233,153 @@ mod heap_tests {
     }
     assert!(drain.is_empty());
     assert_eq!(drain.owned_capacities().unwrap(), (0, 0));
+
+    // Nonzero reduction from 4096 -> 64 -> 16 -> 0 shrinks fallibly and keeps
+    // surviving entries intact.
+    let mut small_reduce = DynamicTable::new(DEFAULT_HEADER_TABLE_SIZE);
+    small_reduce.insert(b"x-key", b"x-val").unwrap();
+    small_reduce.set_max_size(64).unwrap();
+    assert_eq!(small_reduce.len(), 1);
+    assert_eq!(
+      small_reduce.get(0),
+      Some((b"x-key".as_slice(), b"x-val".as_slice()))
+    );
+    let (bcap_64, mcap_64) = small_reduce.owned_capacities().unwrap();
+    assert!(bcap_64 <= 128);
+    assert!(mcap_64 <= 2);
+    small_reduce.set_max_size(16).unwrap();
+    assert!(small_reduce.is_empty());
+    small_reduce.set_max_size(0).unwrap();
+    assert_eq!(small_reduce.owned_capacities().unwrap(), (0, 0));
   }
+
+  #[test]
+  fn rejected_settings_and_invalidated_encoder_behavior() {
+    // Rejected growth on disabled encoder MUST NOT poison subsequent valid peer settings.
+    let mut dis = Encoder::disabled();
+    assert_eq!(
+      dis.set_max_table_size(1),
+      Err(HpackError::TableCapacityExceeded)
+    );
+    assert_eq!(dis.target_table_size(), 0);
+    dis.set_peer_max_table_size(1024).unwrap();
+    assert_eq!(dis.peer_max_table_size(), 1024);
+    let mut wire = [0u8; 16];
+    let n = dis
+      .encode_field(b":method", b"GET", IndexingPolicy::Index, &mut wire)
+      .unwrap();
+    assert_eq!(&wire[..n], &[0x20, 0x82]);
+
+    // Same for fixed-buffer bare encoder: rejected growth above backing buffer leaves
+    // desired_table_size intact so subsequent peer settings transitions succeed.
+    let mut b = [0u8; 64];
+    let mut m = [EntryMeta::default(); max_entries_for_size(64)];
+    let mut bare = Encoder::from_buffers(64, &mut b, &mut m).unwrap();
+    assert_eq!(
+      bare.set_max_table_size(128),
+      Err(HpackError::TableCapacityExceeded)
+    );
+    bare.set_peer_max_table_size(1024).unwrap();
+    assert_eq!(bare.target_table_size(), 64);
+    bare.set_peer_max_table_size(32).unwrap();
+    assert_eq!(bare.target_table_size(), 32);
+    bare.set_peer_max_table_size(1024).unwrap();
+    assert_eq!(bare.target_table_size(), 64);
+
+    // Once invalidated, every mutating or wire-emitting Encoder method fails with
+    // EncoderInvalidated (mapped to INTERNAL_ERROR) rather than emitting desynced state.
+    let mut inv = Encoder::new(DEFAULT_HEADER_TABLE_SIZE);
+    assert!(!inv.is_invalidated());
+    inv.mark_invalidated_for_test();
+    assert!(inv.is_invalidated());
+    assert_eq!(
+      HpackError::EncoderInvalidated.to_h2(),
+      H2Error::InternalError
+    );
+    let mut out_vec = Vec::new();
+    assert_eq!(
+      inv.encode_field(b":method", b"GET", IndexingPolicy::Index, &mut wire),
+      Err(HpackError::EncoderInvalidated)
+    );
+    assert_eq!(
+      inv.encode_field_vec(b":method", b"GET", IndexingPolicy::Index, &mut out_vec),
+      Err(HpackError::EncoderInvalidated)
+    );
+    assert_eq!(
+      inv.encode_block(
+        [(
+          b":method".as_slice(),
+          b"GET".as_slice(),
+          IndexingPolicy::Index
+        )],
+        &mut out_vec,
+      ),
+      Err(HpackError::EncoderInvalidated)
+    );
+    assert_eq!(
+      inv.flush_table_size_updates(&mut wire),
+      Err(HpackError::EncoderInvalidated)
+    );
+    assert_eq!(
+      inv.set_peer_max_table_size(512),
+      Err(HpackError::EncoderInvalidated)
+    );
+    assert_eq!(
+      inv.set_max_table_size(512),
+      Err(HpackError::EncoderInvalidated)
+    );
+  }
+}
+
+#[test]
+fn bare_rejected_settings_and_invalidated_encoder_guards() {
+  let mut dis = Encoder::disabled();
+  assert_eq!(
+    dis.set_max_table_size(1),
+    Err(HpackError::TableCapacityExceeded)
+  );
+  assert_eq!(dis.target_table_size(), 0);
+  dis.set_peer_max_table_size(1024).unwrap();
+  assert_eq!(dis.peer_max_table_size(), 1024);
+
+  let mut wire = [0u8; 16];
+  dis.mark_invalidated_for_test();
+  assert!(dis.is_invalidated());
+  assert_eq!(
+    dis.encode_field(b":method", b"GET", IndexingPolicy::Index, &mut wire),
+    Err(HpackError::EncoderInvalidated)
+  );
+  assert_eq!(
+    dis.flush_table_size_updates(&mut wire),
+    Err(HpackError::EncoderInvalidated)
+  );
+  assert_eq!(
+    dis.set_peer_max_table_size(512),
+    Err(HpackError::EncoderInvalidated)
+  );
+  assert_eq!(
+    dis.set_max_table_size(0),
+    Err(HpackError::EncoderInvalidated)
+  );
+}
+
+#[test]
+fn huffman_budget_overflow_at_usize_max_matches_across_scratch_sizes() {
+  // Exact checked-overflow precedence when `max_header_list_size == Some(usize::MAX)`
+  // and adding the next field overflows `usize`: both 0-byte and 1-byte scratch
+  // must classify the Huffman value as OverBudget (not ScratchTooSmall / Buffer).
+  assert!(decode::check_huffman_overflow_precedence_for_test(
+    &[0x1f],
+    usize::MAX,
+    7,
+    Some(usize::MAX)
+  ));
+  assert!(decode::check_huffman_overflow_precedence_for_test(
+    &[0x1f],
+    usize::MAX,
+    7,
+    None
+  ));
 }
 
 #[cfg(feature = "std")]
@@ -1245,6 +1388,7 @@ mod prop_tests {
   use std::vec::Vec;
 
   use super::*;
+  use crate::DEFAULT_HEADER_TABLE_SIZE;
 
   proptest! {
     #![proptest_config(ProptestConfig {

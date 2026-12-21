@@ -101,10 +101,10 @@ impl Scratch<'_> {
   /// Decodes a Huffman string `raw` into scratch at `offset`.
   ///
   /// Returns [`HuffOutcome::OverBudget`] when a valid Huffman string exceeds
-  /// `max_header_list_size`, and [`HuffOutcome::ScratchTooSmall`] when fixed
-  /// scratch is too small for a valid Huffman string within budget, so callers
-  /// can finish validating any trailing value wire framing before returning an
-  /// error.
+  /// `max_header_list_size` (or overflows `usize` accounting), and
+  /// [`HuffOutcome::ScratchTooSmall`] when fixed or growable scratch cannot
+  /// hold a valid Huffman string within budget, so callers can finish
+  /// validating any trailing value wire framing before returning an error.
   fn decode_huffman_at(
     &mut self,
     offset: usize,
@@ -119,27 +119,29 @@ impl Scratch<'_> {
         let tail = buf.get_mut(offset..).unwrap_or(&mut []);
         match huffman::decode(raw, tail) {
           Ok(n) => {
-            if let Some(cap) = max_header_list_size {
-              let total = decoded_list_size
-                .saturating_add(ENTRY_OVERHEAD)
-                .saturating_add(already_field_bytes)
-                .saturating_add(n);
-              if total > cap {
-                return Ok(HuffOutcome::OverBudget(n));
-              }
+            if account_field_size(
+              decoded_list_size,
+              already_field_bytes,
+              n,
+              max_header_list_size,
+            )
+            .is_err()
+            {
+              return Ok(HuffOutcome::OverBudget(n));
             }
             Ok(HuffOutcome::Fit(n))
           }
           Err(HpackError::Buffer(detail)) => {
             let decoded_len = detail.needed();
-            if let Some(cap) = max_header_list_size {
-              let overflow_total = decoded_list_size
-                .saturating_add(ENTRY_OVERHEAD)
-                .saturating_add(already_field_bytes)
-                .saturating_add(decoded_len);
-              if overflow_total > cap {
-                return Ok(HuffOutcome::OverBudget(decoded_len));
-              }
+            if account_field_size(
+              decoded_list_size,
+              already_field_bytes,
+              decoded_len,
+              max_header_list_size,
+            )
+            .is_err()
+            {
+              return Ok(HuffOutcome::OverBudget(decoded_len));
             }
             Ok(HuffOutcome::ScratchTooSmall {
               decoded_len,
@@ -152,6 +154,26 @@ impl Scratch<'_> {
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       Self::Growable(vec) => {
+        // If the field already overflows the header-list limit even at zero
+        // decoded octets, validate Huffman framing without allocating.
+        if account_field_size(
+          decoded_list_size,
+          already_field_bytes,
+          0,
+          max_header_list_size,
+        )
+        .is_err()
+        {
+          return classify_unwritten_huffman(
+            raw,
+            offset,
+            vec.capacity(),
+            decoded_list_size,
+            already_field_bytes,
+            max_header_list_size,
+          );
+        }
+
         // Shortest RFC 7541 Huffman code is 5 bits, so decoded length <= 8/5 * raw.len() <= 2 * raw.len().
         let max_decoded = raw.len().checked_mul(2);
         let capped_budget = max_header_list_size.map(|limit| {
@@ -160,47 +182,127 @@ impl Scratch<'_> {
             .saturating_sub(ENTRY_OVERHEAD)
             .saturating_sub(already_field_bytes)
         });
-        let alloc_for_str = match (max_decoded, capped_budget) {
-          (Some(md), Some(budget)) => md.min(budget),
-          (Some(md), None) => md,
-          (None, Some(budget)) => budget,
-          (None, None) => {
-            let cap = vec.capacity();
-            return Err(HpackError::Buffer(BufferTooSmallDetail::new(
-              usize::MAX,
-              cap,
-            )));
-          }
+        let maybe_target = match (max_decoded, capped_budget) {
+          (Some(md), Some(budget)) => offset.checked_add(md.min(budget)),
+          (Some(md), None) => offset.checked_add(md),
+          (None, Some(budget)) => offset.checked_add(budget),
+          (None, None) => None,
         };
-        let target_end = offset.checked_add(alloc_for_str).ok_or_else(|| {
-          HpackError::Buffer(BufferTooSmallDetail::new(usize::MAX, vec.capacity()))
-        })?;
-        super::try_resize_amortized(vec, target_end, 0)?;
+
+        let reserved_target = match maybe_target {
+          Some(target_end) if super::try_resize_amortized(vec, target_end, 0).is_ok() => {
+            Some(target_end)
+          }
+          _ => None,
+        };
+
+        let Some(target_end) = reserved_target else {
+          // Conservative reservation failed or overflowed: validate wire
+          // Huffman and check exact decoded length without allocating first so
+          // wire errors and header-list limits always win over `Buffer`.
+          let outcome = classify_unwritten_huffman(
+            raw,
+            offset,
+            vec.capacity(),
+            decoded_list_size,
+            already_field_bytes,
+            max_header_list_size,
+          )?;
+          if let HuffOutcome::ScratchTooSmall { decoded_len, .. } = outcome
+            && let Some(exact_end) = offset.checked_add(decoded_len)
+            && maybe_target.is_none_or(|t| exact_end < t)
+            && super::try_resize_exact(vec, exact_end, 0).is_ok()
+            && let Some(slice) = vec.get_mut(offset..exact_end)
+          {
+            let n = huffman::decode(raw, slice)?;
+            return Ok(HuffOutcome::Fit(n));
+          }
+          return Ok(outcome);
+        };
+
         let have = vec.len();
         let Some(slice) = vec.get_mut(offset..target_end) else {
-          return Err(HpackError::Buffer(BufferTooSmallDetail::new(
-            target_end, have,
-          )));
+          return classify_unwritten_huffman(
+            raw,
+            offset,
+            have,
+            decoded_list_size,
+            already_field_bytes,
+            max_header_list_size,
+          );
         };
         match huffman::decode(raw, slice) {
           Ok(n) => {
-            if let Some(cap) = max_header_list_size {
-              let total = decoded_list_size
-                .saturating_add(ENTRY_OVERHEAD)
-                .saturating_add(already_field_bytes)
-                .saturating_add(n);
-              if total > cap {
-                return Ok(HuffOutcome::OverBudget(n));
-              }
+            if account_field_size(
+              decoded_list_size,
+              already_field_bytes,
+              n,
+              max_header_list_size,
+            )
+            .is_err()
+            {
+              return Ok(HuffOutcome::OverBudget(n));
             }
             Ok(HuffOutcome::Fit(n))
           }
-          Err(HpackError::Buffer(detail)) => Ok(HuffOutcome::OverBudget(detail.needed())),
+          Err(HpackError::Buffer(detail)) => {
+            let decoded_len = detail.needed();
+            if account_field_size(
+              decoded_list_size,
+              already_field_bytes,
+              decoded_len,
+              max_header_list_size,
+            )
+            .is_err()
+            {
+              return Ok(HuffOutcome::OverBudget(decoded_len));
+            }
+            Ok(HuffOutcome::ScratchTooSmall {
+              decoded_len,
+              needed_scratch: offset.saturating_add(decoded_len),
+              have_scratch: have,
+            })
+          }
           Err(err) => Err(err),
         }
       }
     }
   }
+}
+
+/// Validates Huffman input without allocating and classifies whether the valid
+/// decoded length exceeds the header-list limit or merely scratch capacity.
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cold]
+#[inline(never)]
+fn classify_unwritten_huffman(
+  raw: &[u8],
+  offset: usize,
+  have_scratch: usize,
+  decoded_list_size: usize,
+  already_field_bytes: usize,
+  max_header_list_size: Option<usize>,
+) -> Result<HuffOutcome, HpackError> {
+  let decoded_len = match huffman::decode(raw, &mut []) {
+    Ok(n) => n,
+    Err(HpackError::Buffer(detail)) => detail.needed(),
+    Err(err) => return Err(err),
+  };
+  if account_field_size(
+    decoded_list_size,
+    already_field_bytes,
+    decoded_len,
+    max_header_list_size,
+  )
+  .is_err()
+  {
+    return Ok(HuffOutcome::OverBudget(decoded_len));
+  }
+  Ok(HuffOutcome::ScratchTooSmall {
+    decoded_len,
+    needed_scratch: offset.saturating_add(decoded_len),
+    have_scratch,
+  })
 }
 
 #[derive(Debug)]
@@ -233,7 +335,7 @@ struct DecoderCore<'a> {
 /// tiers) stops before the end of the header block; per RFC 9113 §4.3 the
 /// connection MUST be closed rather than reusing the decoder.
 ///
-/// [`decode_into`]: Self::decode_into
+/// [`decode_into`]: Decoder::decode_into
 #[derive(Debug)]
 pub struct Decoder<'a> {
   core: DecoderCore<'a>,
@@ -403,6 +505,7 @@ impl<'a> Decoder<'a> {
   /// settings changes).
   #[inline]
   pub fn set_protocol_max_size(&mut self, new_max: u32) -> Result<(), HpackError> {
+    let _ = usize::try_from(new_max).map_err(|_| HpackError::TableCapacityExceeded)?;
     if let Some(limit) = self.core.table.max_capacity_limit()
       && new_max > limit
     {
@@ -676,12 +779,7 @@ impl DecoderCore<'_> {
             if mode == LiteralMode::Index {
               // RFC 7541 §4.4: copy referenced dynamic name before inserting so
               // evicting the source entry cannot invalidate the name bytes.
-              if let Some(cap) = self.max_header_list_size
-                && decoded_list_size
-                  .saturating_add(ENTRY_OVERHEAD)
-                  .saturating_add(len)
-                  > cap
-              {
+              if account_field_size(decoded_list_size, len, 0, self.max_header_list_size).is_err() {
                 return Err(validate_value_then_error(
                   rest,
                   decoded_list_size,
@@ -820,4 +918,46 @@ impl DecoderCore<'_> {
 
     Ok(())
   }
+}
+
+#[cfg(test)]
+pub(crate) fn check_huffman_overflow_precedence_for_test(
+  raw: &[u8],
+  decoded_list_size: usize,
+  already_field_bytes: usize,
+  max_header_list_size: Option<usize>,
+) -> bool {
+  let mut empty = [0u8; 0];
+  let mut one = [0u8; 1];
+  let r0 = Scratch::Fixed(&mut empty).decode_huffman_at(
+    0,
+    raw,
+    decoded_list_size,
+    already_field_bytes,
+    max_header_list_size,
+  );
+  let r1 = Scratch::Fixed(&mut one).decode_huffman_at(
+    0,
+    raw,
+    decoded_list_size,
+    already_field_bytes,
+    max_header_list_size,
+  );
+  let fixed_ok =
+    matches!(r0, Ok(HuffOutcome::OverBudget(1))) && matches!(r1, Ok(HuffOutcome::OverBudget(1)));
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  let heap_ok = {
+    let mut v = std::vec::Vec::new();
+    let rh = Scratch::Growable(&mut v).decode_huffman_at(
+      0,
+      raw,
+      decoded_list_size,
+      already_field_bytes,
+      max_header_list_size,
+    );
+    matches!(rh, Ok(HuffOutcome::OverBudget(1))) && v.capacity() == 0
+  };
+  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  let heap_ok = true;
+  fixed_ok && heap_ok
 }
