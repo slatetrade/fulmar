@@ -72,6 +72,7 @@ pub(crate) trait ReqBufAlloc {
   /// Whether [`fresh`](Self::fresh) yields a real [`HDR_CAP`]-sized buffer
   /// capable of decoding inbound HEADERS on concurrently opened streams (such
   /// as server push streams). `false` for borrowed slices that cannot allocate.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   const CAN_ALLOC: bool;
 
   /// A fresh accumulator for one new request stream (heap: sized [`HDR_CAP`]; borrowed:
@@ -89,6 +90,7 @@ impl ReqBufAlloc for std::vec::Vec<u8> {
 }
 
 impl ReqBufAlloc for &mut [u8] {
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   const CAN_ALLOC: bool = false;
 
   fn fresh() -> Self {

@@ -912,6 +912,7 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   /// Snapshot of the connection's `local_goaway` identifier (used on clients to
   /// ignore in-flight `PUSH_PROMISE` frames at or above the client's GOAWAY
   /// push ID per RFC 9114 §5.2).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   local_goaway: OptGoAwayId,
   /// Disjoint borrow of the connection's optional Server Push tracker (`General`
   /// heap tiers only) so inbound `PUSH_PROMISE` frames validate Push IDs and
@@ -1881,6 +1882,7 @@ enum UniRole {
   /// An inbound server-initiated push stream (type 0x01, client `General` mode).
   /// Retained in `uni` until peer FIN/RESET so late bytes after local abort or
   /// cancellation are absorbed without being reparsed as a new uni stream type.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   PushStream,
   /// A GREASE / unknown stream type: its bytes are discarded (RFC 9114 §9).
   Ignored,
@@ -1888,14 +1890,16 @@ enum UniRole {
 
 impl UniRole {
   /// The peer-side [`StreamRole`] for a *critical* uni role, or `None` for
-  /// [`Ignored`](Self::Ignored) / [`PushStream`](Self::PushStream). Used to
-  /// register critical inbound streams and to route their bytes.
+  /// [`Ignored`](Self::Ignored) or a heap-tier `PushStream`. Used to register
+  /// critical inbound streams and to route their bytes.
   const fn stream_role(self) -> Option<StreamRole> {
     Some(match self {
       Self::ControlIn => StreamRole::ControlIn,
       Self::QpackEncIn => StreamRole::QpackEncIn,
       Self::QpackDecIn => StreamRole::QpackDecIn,
-      Self::PushStream | Self::Ignored => return None,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      Self::PushStream => return None,
+      Self::Ignored => return None,
     })
   }
 }
@@ -2201,7 +2205,8 @@ impl OptGoAwayId {
 /// - GREASE / unknown frames → skipped.
 ///
 /// Bounded and no-alloc: a frame header buffers in `hdr_buf`, the SETTINGS
-/// payload in `payload`, and a GOAWAY payload in its [`CtrlCur::GoAway`] state. An
+/// payload in `payload`, and single-varint control payloads in
+/// [`CtrlCur::SingleVarint`]. An
 /// oversize frame header is a graceful [`H3Error::FrameError`]; a SETTINGS payload
 /// over the configured buffer capacity is [`H3Error::ExcessiveLoad`] (an
 /// excessive-load policy). Neither panics. The default payload storage follows
@@ -5455,13 +5460,22 @@ where
     let fed = {
       let Self { ctrl, events, .. } = self;
       ctrl.feed(Ro::IS_CLIENT, bytes, &mut |action| match action {
-        CtrlAction::CheckPushPriority(_) => Err(H3Error::IdError),
+        CtrlAction::CheckPushPriority(push_id) => {
+          let _ = push_id;
+          Err(H3Error::IdError)
+        }
         CtrlAction::PriorityUpdate(update) => {
           events.push_priority_update(update);
           Ok(())
         }
-        CtrlAction::MaxPushId(_) => Ok(()),
-        CtrlAction::CancelPush { .. } => Err(H3Error::IdError),
+        CtrlAction::MaxPushId(max_push_id) => {
+          let _ = max_push_id;
+          Ok(())
+        }
+        CtrlAction::CancelPush { push_id, peer_max } => {
+          let _ = (push_id, peer_max);
+          Err(H3Error::IdError)
+        }
       })?
     };
     if let Some(settings) = fed.settings {
@@ -5571,6 +5585,7 @@ where
       close_pending,
       conn_error,
       pending_resets,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       local_goaway,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       extras,
@@ -5581,6 +5596,7 @@ where
       Some(ex) => (Some(&mut ex.dgram_tx), ex.push.as_deref_mut()),
       None => (None, None),
     };
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let local_goaway = *local_goaway;
     let entry = streams.get_mut(id)?;
     // Read whether a HEADERS section already completed BEFORE the FSM is moved into the
@@ -5624,6 +5640,7 @@ where
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       dgram_tx,
       is_push,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       local_goaway,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       push,
@@ -5767,6 +5784,7 @@ where
   }
 
   /// Sets `id`'s `uni` slot to `Classified(role)`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn set_uni_role(&mut self, id: StreamId, role: UniRole)
   where
     UniBuf: AsMut<[UniSlot]>,
@@ -6204,7 +6222,12 @@ where
     match self.advance_uni_header(id, bytes)? {
       UniAdvance::More => Ok(None),
       UniAdvance::Classified {
-        role: UniRole::Ignored | UniRole::PushStream,
+        role: UniRole::Ignored,
+        ..
+      } => Ok(None),
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      UniAdvance::Classified {
+        role: UniRole::PushStream,
         ..
       } => Ok(None),
       UniAdvance::Classified { role, offset } => {
@@ -7119,7 +7142,9 @@ where
         }
         UniState::Pending { .. }
         | UniState::PushIdPending { .. }
-        | UniState::Classified(UniRole::Ignored | UniRole::PushStream) => {}
+        | UniState::Classified(UniRole::Ignored) => {}
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        UniState::Classified(UniRole::PushStream) => {}
       }
     }
     // Otherwise `id` is unknown / untracked: ignore it (no panic).

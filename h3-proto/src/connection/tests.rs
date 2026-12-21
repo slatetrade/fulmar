@@ -17327,7 +17327,7 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
 
   // Push is disabled until client sends MAX_PUSH_ID.
   assert_eq!(
-    server.send_push_promise(req_id, 0, &PUSH_PROMISE_GET[..]),
+    server.send_push_promise(req_id, 0, PUSH_PROMISE_GET),
     Err(Error::Protocol(H3Error::IdError))
   );
   assert_eq!(
@@ -17364,14 +17364,14 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
 
   // Server sends PUSH_PROMISE(0) on req_id, followed by a consistent duplicate.
   server
-    .send_push_promise(req_id, 0, &PUSH_PROMISE_GET[..])
+    .send_push_promise(req_id, 0, PUSH_PROMISE_GET)
     .unwrap();
   server
-    .send_push_promise(req_id, 0, &PUSH_PROMISE_GET[..])
+    .send_push_promise(req_id, 0, PUSH_PROMISE_GET)
     .unwrap();
   // Inconsistent duplicate outbound is rejected locally without failing connection.
   assert_eq!(
-    server.send_push_promise(req_id, 0, &PUSH_PROMISE_GET_ALT[..]),
+    server.send_push_promise(req_id, 0, PUSH_PROMISE_GET_ALT),
     Err(Error::Protocol(H3Error::GeneralProtocol))
   );
   let mut promise_wire = Vec::new();
@@ -17448,12 +17448,12 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
     Err(Error::Protocol(H3Error::IdError))
   );
   server
-    .send_response(push_sid, &PUSH_RESPONSE_200[..], true)
+    .send_response(push_sid, PUSH_RESPONSE_200, true)
     .unwrap();
   server
     .send_data_on(push_sid, crate::backend::copy_from_slice(b"console.log(1)"))
     .unwrap();
-  server.send_trailers(push_sid, &PUSH_TRAILERS[..]).unwrap();
+  server.send_trailers(push_sid, PUSH_TRAILERS).unwrap();
   server.finish(push_sid).unwrap();
   // Push binding stays alive until queued FIN is actually consumed/flushed to QUIC.
   assert_eq!(server.push_id_of(push_sid), Some(0));
@@ -17558,13 +17558,13 @@ fn server_push_cancel_both_directions_emits_correct_quic_abort_frames() {
   // Server promises push_id = 1, then opens push stream 15; harness delivers
   // stream 15 to client BEFORE PUSH_PROMISE (RFC 9114 §4.6 reordering).
   server
-    .send_push_promise(req_id, 1, &PUSH_PROMISE_GET[..])
+    .send_push_promise(req_id, 1, PUSH_PROMISE_GET)
     .unwrap();
   while server.poll_transmit().is_some() {}
   let push_sid = StreamId::new(15);
   server.open_push_stream(push_sid, 1).unwrap();
   server
-    .send_response(push_sid, &PUSH_RESPONSE_200[..], true)
+    .send_response(push_sid, PUSH_RESPONSE_200, true)
     .unwrap();
   let mut open_wire = Vec::new();
   while let Some(tx) = server.poll_transmit() {
@@ -17681,7 +17681,7 @@ fn server_push_cancel_both_directions_emits_correct_quic_abort_frames() {
   // client accepts it, emits Event::CancelPush(2), and immediately aborts a late
   // push stream 19 for push_id 2 with STOP_SENDING.
   server
-    .send_push_promise(req_id, 2, &PUSH_PROMISE_GET_ALT[..])
+    .send_push_promise(req_id, 2, PUSH_PROMISE_GET_ALT)
     .unwrap();
   while server.poll_transmit().is_some() {}
   server.cancel_push(2).unwrap();
@@ -17825,7 +17825,7 @@ fn server_push_validation_errors_goaway_and_protocol_boundaries() {
   assert_eq!(server.poll_event(), Some(Event::GoAway(2)));
   // Server refuses new promises and push streams >= 2 with GoingAway, allows promised push_id 1 < 2.
   assert_eq!(
-    server.send_push_promise(req_id, 2, &PUSH_PROMISE_GET[..]),
+    server.send_push_promise(req_id, 2, PUSH_PROMISE_GET),
     Err(Error::GoingAway)
   );
   assert_eq!(
@@ -17988,7 +17988,7 @@ fn server_push_batch_cancellations_unpromised_rejections_and_borrowed_guard() {
   let mut batch_cancels = Vec::new();
   for i in 0..10u64 {
     server
-      .send_push_promise(req_id, i, &PUSH_PROMISE_GET[..])
+      .send_push_promise(req_id, i, PUSH_PROMISE_GET)
       .unwrap();
     while server.poll_transmit().is_some() {}
     let sid = StreamId::new(15 + i * 4);
@@ -18024,21 +18024,22 @@ fn server_push_batch_cancellations_unpromised_rejections_and_borrowed_guard() {
 
   // 3) Borrowed-buffer client rejects set_max_push_id before advertising credit,
   // and generic handle_stream compiles without crate-private ReqBufAlloc!
+  type BorrowedClientGen<'a, ReqBuf> = Connection<
+    'a,
+    'a,
+    'a,
+    'a,
+    'a,
+    Client,
+    General,
+    ReqBuf,
+    &'a mut [u8],
+    &'a mut [u8],
+    &'a mut [Option<Event>],
+    &'a mut [UniSlot],
+  >;
   fn generic_handle<ReqBuf>(
-    conn: &mut Connection<
-      '_,
-      '_,
-      '_,
-      '_,
-      '_,
-      Client,
-      General,
-      ReqBuf,
-      &mut [u8],
-      &mut [u8],
-      &mut [Option<Event>],
-      &mut [UniSlot],
-    >,
+    conn: &mut BorrowedClientGen<'_, ReqBuf>,
     id: StreamId,
     bytes: &[u8],
     scratch: &mut [u8],
