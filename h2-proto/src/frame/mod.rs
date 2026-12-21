@@ -876,6 +876,17 @@ impl<'a> ContinuationFrame<'a> {
   }
 }
 
+/// Returns `true` when every byte of an outbound RFC 9218 §7.1 Priority Field
+/// Value is printable ASCII (`0x20..=0x7e`) or `HTAB` (`0x09`).
+///
+/// Rejects non-ASCII octets (`>= 0x80`) and ASCII control characters (`NUL`,
+/// `CR`, `LF`, `DEL`, and other C0 controls) while preserving empty values and
+/// arbitrary RFC 8941 Structured Fields extension parameters.
+#[inline]
+pub(crate) fn is_valid_priority_field_value(value: &[u8]) -> bool {
+  value.iter().all(|&b| matches!(b, 0x20..=0x7e | b'\t'))
+}
+
 /// Decoded or outbound `PRIORITY_UPDATE` frame payload for request streams
 /// (`0x10`, RFC 9218 §7.1).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -886,13 +897,14 @@ pub struct PriorityUpdateFrame<'a> {
 
 impl<'a> PriorityUpdateFrame<'a> {
   /// Constructs a `PRIORITY_UPDATE` frame (`0x10`), rejecting
-  /// `prioritized_element_id == 0` with [`FrameError::ProtocolError`].
+  /// `prioritized_element_id == 0` or non-ASCII / control-byte field values
+  /// with [`FrameError::ProtocolError`].
   #[inline]
   pub fn new(
     prioritized_element_id: StreamId,
     priority_field_value: &'a [u8],
   ) -> Result<Self, FrameError> {
-    if prioritized_element_id.is_zero() {
+    if prioritized_element_id.is_zero() || !is_valid_priority_field_value(priority_field_value) {
       return Err(FrameError::ProtocolError);
     }
     let total = priority_field_value
@@ -907,6 +919,16 @@ impl<'a> PriorityUpdateFrame<'a> {
       prioritized_element_id,
       priority_field_value,
     })
+  }
+
+  pub(crate) const fn from_decoded(
+    prioritized_element_id: StreamId,
+    priority_field_value: &'a [u8],
+  ) -> Self {
+    Self {
+      prioritized_element_id,
+      priority_field_value,
+    }
   }
 
   /// Returns the non-zero prioritized request stream identifier.

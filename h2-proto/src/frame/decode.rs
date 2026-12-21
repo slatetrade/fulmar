@@ -337,5 +337,8 @@ fn decode_priority_update(
     return Err(FrameError::FrameSizeError);
   };
   let element_id = StreamId::from_wire(u32::from_be_bytes(*id_bytes));
-  PriorityUpdateFrame::new(element_id, value)
+  if element_id.is_zero() {
+    return Err(FrameError::ProtocolError);
+  }
+  Ok(PriorityUpdateFrame::from_decoded(element_id, value))
 }

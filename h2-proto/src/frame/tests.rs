@@ -612,6 +612,59 @@ fn settings_roundtrip_duplicates_unknowns_and_errors() {
     assert!(dst.iter().all(|&b| b == 0xdd));
   }
 
+  // RFC 8441 §3: SETTINGS_ENABLE_CONNECT_PROTOCOL MUST NOT downgrade from 1 to 0
+  // within a single frame or across Settings::apply_setting calls.
+  let downgrade_params = [
+    Setting::new(SETTING_ENABLE_CONNECT_PROTOCOL, 1),
+    Setting::new(SETTING_ENABLE_CONNECT_PROTOCOL, 0),
+  ];
+  let mut dst = [0xeeu8; 32];
+  assert_eq!(
+    encode_settings_params(&downgrade_params, &mut dst),
+    Err(FrameError::ProtocolError)
+  );
+  assert!(dst.iter().all(|&b| b == 0xee));
+
+  let downgrade_raw = [
+    0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00,
+  ];
+  let downgrade_frame = RawFrame::Settings(SettingsFrame::new(&downgrade_raw).unwrap());
+  assert_eq!(
+    encode_frame(&downgrade_frame, &mut dst),
+    Err(FrameError::ProtocolError)
+  );
+  assert!(dst.iter().all(|&b| b == 0xee));
+  assert_eq!(
+    Settings::decode_payload(&downgrade_raw),
+    Err(FrameError::ProtocolError)
+  );
+
+  // Legal transitions: 0->1, 1->1, 0->0, with unknown IDs preserved in wire order.
+  let legal_sequences: &[&[Setting]] = &[
+    &[
+      Setting::new(SETTING_ENABLE_CONNECT_PROTOCOL, 0),
+      Setting::new(0x9999, 7),
+      Setting::new(SETTING_ENABLE_CONNECT_PROTOCOL, 1),
+    ],
+    &[
+      Setting::new(SETTING_ENABLE_CONNECT_PROTOCOL, 1),
+      Setting::new(SETTING_ENABLE_CONNECT_PROTOCOL, 1),
+    ],
+    &[
+      Setting::new(SETTING_ENABLE_CONNECT_PROTOCOL, 0),
+      Setting::new(SETTING_ENABLE_CONNECT_PROTOCOL, 0),
+    ],
+  ];
+  for seq in legal_sequences {
+    let n = encode_settings_params(seq, &mut buf).unwrap();
+    let (_, decoded_frame) = decode_frame(&buf[..n], DEFAULT_MAX_FRAME_SIZE).unwrap();
+    let sf = decoded_frame.try_unwrap_settings().unwrap();
+    assert_eq!(sf.param_count(), seq.len());
+    let mut reencoded = [0u8; 64];
+    let m = encode_frame(&decoded_frame, &mut reencoded).unwrap();
+    assert_eq!(&reencoded[..m], &buf[..n]);
+  }
+
   let mut exact_frame = [0u8; 27];
   assert_eq!(
     encode_settings(&client_settings, &mut exact_frame),
@@ -755,6 +808,57 @@ fn priority_update_and_unknown_frames_roundtrip() {
   let pu = frame.try_unwrap_priority_update().unwrap();
   assert_eq!(pu.prioritized_element_id(), sid(1));
   assert_eq!(pu.priority_field_value(), b"u=0, i");
+
+  // Valid extension parameters, empty value, and both request (odd) and push (even) stream IDs.
+  for (elem_id, val) in [
+    (sid(1), b"".as_slice()),
+    (sid(2), b"u=5, ext=\"val\"".as_slice()),
+    (sid(3), b"u=0,\ti".as_slice()),
+  ] {
+    let n = encode_priority_update(elem_id, val, &mut buf).unwrap();
+    let (_, decoded) = decode_frame(&buf[..n], DEFAULT_MAX_FRAME_SIZE).unwrap();
+    let pu = decoded.try_unwrap_priority_update().unwrap();
+    assert_eq!(pu.prioritized_element_id(), elem_id);
+    assert_eq!(pu.priority_field_value(), val);
+  }
+
+  // Non-ASCII and ASCII control bytes rejected on outbound paths without writing `dst`
+  // (RFC 9218 §7.1), while inbound decode preserves raw bytes for connection-level policy.
+  for bad_val in [
+    b"\xff".as_slice(),
+    b"u=0,\x80".as_slice(),
+    b"u=0\r\n".as_slice(),
+    b"\0".as_slice(),
+    b"\x7f".as_slice(),
+  ] {
+    assert_eq!(
+      PriorityUpdateFrame::new(sid(1), bad_val),
+      Err(FrameError::ProtocolError)
+    );
+    let mut dst = [0xaau8; 32];
+    assert_eq!(
+      encode_priority_update(sid(1), bad_val, &mut dst),
+      Err(FrameError::ProtocolError)
+    );
+    assert!(dst.iter().all(|&b| b == 0xaa));
+
+    let hdr = FrameHeader::new(
+      4 + bad_val.len() as u32,
+      FrameType::PriorityUpdate,
+      Flags::EMPTY,
+      StreamId::ZERO,
+    )
+    .unwrap();
+    let mut wire_payload = [0u8; 16];
+    wire_payload[3] = 1;
+    wire_payload[4..4 + bad_val.len()].copy_from_slice(bad_val);
+    let decoded_raw = decode_payload(hdr, &wire_payload[..4 + bad_val.len()]).unwrap();
+    assert_eq!(
+      encode_frame(&decoded_raw, &mut dst),
+      Err(FrameError::ProtocolError)
+    );
+    assert!(dst.iter().all(|&b| b == 0xaa));
+  }
 
   // PRIORITY_UPDATE on non-zero stream -> PROTOCOL_ERROR; element id 0 -> PROTOCOL_ERROR; <4 bytes -> FRAME_SIZE_ERROR.
   let pu_bad_sid = FrameHeader::new(4, FrameType::PriorityUpdate, Flags::EMPTY, sid(1)).unwrap();

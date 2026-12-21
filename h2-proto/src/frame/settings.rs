@@ -61,24 +61,21 @@ impl Setting {
   #[inline]
   pub const fn validate(&self) -> Result<(), FrameError> {
     match self.id {
-      SETTING_ENABLE_PUSH | SETTING_ENABLE_CONNECT_PROTOCOL | SETTING_NO_RFC7540_PRIORITIES => {
-        if self.value > 1 {
-          return Err(FrameError::ProtocolError);
-        }
+      SETTING_ENABLE_PUSH | SETTING_ENABLE_CONNECT_PROTOCOL | SETTING_NO_RFC7540_PRIORITIES
+        if self.value > 1 =>
+      {
+        Err(FrameError::ProtocolError)
       }
-      SETTING_INITIAL_WINDOW_SIZE => {
-        if self.value > MAX_STREAM_ID {
-          return Err(FrameError::FlowControlError);
-        }
+      SETTING_INITIAL_WINDOW_SIZE if self.value > MAX_STREAM_ID => {
+        Err(FrameError::FlowControlError)
       }
-      SETTING_MAX_FRAME_SIZE => {
-        if self.value < DEFAULT_MAX_FRAME_SIZE || self.value > MAX_MAX_FRAME_SIZE {
-          return Err(FrameError::ProtocolError);
-        }
+      SETTING_MAX_FRAME_SIZE
+        if self.value < DEFAULT_MAX_FRAME_SIZE || self.value > MAX_MAX_FRAME_SIZE =>
+      {
+        Err(FrameError::ProtocolError)
       }
-      _ => {}
+      _ => Ok(()),
     }
-    Ok(())
   }
 }
 
@@ -345,6 +342,9 @@ impl Settings {
         self.max_header_list_size = Some(setting.value);
       }
       SETTING_ENABLE_CONNECT_PROTOCOL => {
+        if self.enable_connect_protocol && setting.value == 0 {
+          return Err(FrameError::ProtocolError);
+        }
         self.enable_connect_protocol = setting.value == 1;
       }
       SETTING_NO_RFC7540_PRIORITIES => {
@@ -454,6 +454,30 @@ impl Settings {
     }
     Ok(at)
   }
+}
+
+/// Validates an ordered sequence of `SETTINGS` parameters against per-entry
+/// bounds ([`Setting::validate`]) and RFC 8441 §3 ordering rules (forbidding a
+/// `1` to `0` downgrade on [`SETTING_ENABLE_CONNECT_PROTOCOL`]).
+///
+/// Unknown identifiers, equal duplicates, and `0` to `1` transitions are
+/// preserved in wire order.
+#[inline]
+pub(crate) fn validate_settings_sequence(
+  params: impl IntoIterator<Item = Setting>,
+) -> Result<(), FrameError> {
+  let mut connect_enabled = false;
+  for setting in params {
+    setting.validate()?;
+    if setting.id == SETTING_ENABLE_CONNECT_PROTOCOL {
+      if setting.value == 1 {
+        connect_enabled = true;
+      } else if connect_enabled {
+        return Err(FrameError::ProtocolError);
+      }
+    }
+  }
+  Ok(())
 }
 
 /// Writes one 6-octet setting entry into `out` at `at`, returning `at + 6`.

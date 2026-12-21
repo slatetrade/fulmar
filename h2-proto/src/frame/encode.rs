@@ -7,7 +7,8 @@ use crate::{
   frame::{
     Flags, FrameHeader, FrameType, GOAWAY_MIN_PAYLOAD_LEN, PING_PAYLOAD_LEN, PRIORITY_PAYLOAD_LEN,
     PRIORITY_UPDATE_MIN_PAYLOAD_LEN, PrioritySpec, RST_STREAM_PAYLOAD_LEN, RawFrame, SETTING_LEN,
-    Setting, Settings, WINDOW_UPDATE_PAYLOAD_LEN, settings::write_setting,
+    Setting, Settings, WINDOW_UPDATE_PAYLOAD_LEN, is_valid_priority_field_value,
+    settings::{validate_settings_sequence, write_setting},
   },
   stream_id::{MAX_STREAM_ID, StreamId},
 };
@@ -352,14 +353,14 @@ pub fn encode_settings(settings: &Settings, out: &mut [u8]) -> Result<usize, Fra
 /// Encodes a `SETTINGS` frame from an explicit slice of raw [`Setting`]
 /// parameters into `out`.
 ///
-/// Validates every known parameter via [`Setting::validate`] before writing,
-/// preserving unknown identifiers and legal duplicates in wire order. Leaves
-/// `out` unmodified on error.
+/// Validates every known parameter via [`Setting::validate`] and enforces
+/// RFC 8441 §3 ordering (no `1` to `0` downgrade on
+/// `SETTINGS_ENABLE_CONNECT_PROTOCOL`) before writing, preserving unknown
+/// identifiers and legal duplicates in wire order. Leaves `out` unmodified on
+/// error.
 #[inline]
 pub fn encode_settings_params(params: &[Setting], out: &mut [u8]) -> Result<usize, FrameError> {
-  for setting in params {
-    setting.validate()?;
-  }
+  validate_settings_sequence(params.iter().copied())?;
   let payload_len = params
     .len()
     .checked_mul(SETTING_LEN)
@@ -483,15 +484,18 @@ pub fn encode_continuation(
   Ok(total)
 }
 
-/// Encodes an RFC 9218 §7.1 `PRIORITY_UPDATE` frame (`0x10`, request streams)
-/// into `out`.
+/// Encodes an RFC 9218 §7.1 `PRIORITY_UPDATE` frame (`0x10`) into `out`.
+///
+/// Rejects `prioritized_element_id == 0` and non-ASCII / control-byte field
+/// values with [`FrameError::ProtocolError`] before writing, leaving `out`
+/// unmodified on error.
 #[inline]
 pub fn encode_priority_update(
   prioritized_element_id: StreamId,
   priority_field_value: &[u8],
   out: &mut [u8],
 ) -> Result<usize, FrameError> {
-  if prioritized_element_id.is_zero() {
+  if prioritized_element_id.is_zero() || !is_valid_priority_field_value(priority_field_value) {
     return Err(FrameError::ProtocolError);
   }
   let payload_len = priority_field_value
@@ -537,9 +541,7 @@ pub fn encode_frame(frame: &RawFrame<'_>, out: &mut [u8]) -> Result<usize, Frame
         if !raw_params.as_chunks::<SETTING_LEN>().1.is_empty() {
           return Err(FrameError::FrameSizeError);
         }
-        for setting in f.params() {
-          setting.validate()?;
-        }
+        validate_settings_sequence(f.params())?;
         let (len_u32, total) = reserve_frame(out, raw_params.len())?;
         let hdr = FrameHeader::new(len_u32, FrameType::Settings, Flags::EMPTY, StreamId::ZERO)?;
         let at = encode_header(hdr, out)?;
