@@ -2955,3 +2955,99 @@ fn spent_request_ids_never_take_a_uni_slot() {
     "the next uni stream overflows the table"
   );
 }
+
+/// RFC 9412 `ORIGIN` and RFC 9218 `PRIORITY_UPDATE` on the bare (`no_std`,
+/// zero-allocation) tier: server sends `ORIGIN`, client receives and iterates
+/// `peer_origins()`; client sends `PRIORITY_UPDATE`, server receives
+/// `Event::PriorityUpdate`.
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+#[test]
+fn bare_tier_origin_and_priority_update() {
+  use h3_proto::{OriginInfo, Priority, PriorityTarget, PriorityUpdate};
+
+  general_connection!(server, h3_proto::Server);
+  general_connection!(client, h3_proto::Client);
+
+  server.start().expect("server start");
+  client.start().expect("client start");
+
+  // Bind outbound control streams and wire setup transmits between peers.
+  let mut scratch = [0u8; 256];
+  let mut wire = [0u8; 256];
+
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+
+  // Pump server setup (control SETTINGS + QPACK uni) -> client.
+  let mut idx = 0usize;
+  while let Some(tx) = server.poll_transmit() {
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    if idx == 0 {
+      if let Ok(mut f) = client.handle_stream(StreamId::new(3), &wire[..n], &mut scratch) {
+        while let Ok(Some(_)) = f.next() {}
+      }
+    }
+    idx += 1;
+  }
+
+  // Pump client setup (control SETTINGS + QPACK uni) -> server.
+  idx = 0;
+  while let Some(tx) = client.poll_transmit() {
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    if idx == 0 {
+      if let Ok(mut f) = server.handle_stream(StreamId::new(2), &wire[..n], &mut scratch) {
+        while let Ok(Some(_)) = f.next() {}
+      }
+    }
+    idx += 1;
+  }
+
+  // Server sends ORIGIN with 2 origins; client receives Event::Origin and iterates peer_origins.
+  server
+    .send_origin(["https://example.com", "https://cdn.example.com:8443"])
+    .expect("send_origin");
+  let origin_len = {
+    let tx = server.poll_transmit().expect("origin frame");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    n
+  };
+  assert!(client.peer_origins().is_none());
+  if let Ok(mut f) = client.handle_stream(StreamId::new(3), &wire[..origin_len], &mut scratch) {
+    while let Ok(Some(_)) = f.next() {}
+  }
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(2, 51)))
+  );
+  let mut origins = client.peer_origins().expect("peer origins present");
+  assert_eq!(origins.next(), Some("https://example.com"));
+  assert_eq!(origins.next(), Some("https://cdn.example.com:8443"));
+  assert_eq!(origins.next(), None);
+
+  // Client sends PRIORITY_UPDATE for stream 4; server receives Event::PriorityUpdate.
+  let prio = Priority::new(1, true).expect("valid priority");
+  client
+    .send_priority_update(PriorityTarget::Request(StreamId::new(4)), prio)
+    .expect("send_priority_update");
+  let prio_len = {
+    let tx = client.poll_transmit().expect("priority update frame");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(2)));
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    n
+  };
+  if let Ok(mut f) = server.handle_stream(StreamId::new(2), &wire[..prio_len], &mut scratch) {
+    while let Ok(Some(_)) = f.next() {}
+  }
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_request(
+      StreamId::new(4),
+      prio
+    )))
+  );
+}

@@ -4,16 +4,14 @@
 //! except the GOAWAY payload, a single varint, whose codec lives here too.
 
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
+use http_semantics::priority::Priority;
 
 use crate::{
   error::{H3Error, TruncatedDetail},
+  event::{PriorityTarget, PriorityUpdate, StreamId},
   varint::{self, VarintError},
 };
 
-// `as_str`/`IsVariant` (rust-type-conventions) are intentionally omitted on
-// `FrameType`: its canonical projection is `code()` and no diagnostic consumer
-// needs a string slug yet. `FrameKind` carries both (it drives frame-placement
-// policy and benefits from a human-readable name).
 /// A frame type we emit.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, derive_more::Display)]
 #[display("{}", self.as_str())]
@@ -26,6 +24,12 @@ pub enum FrameType {
   Settings,
   /// `GOAWAY` (0x07) — the start of a graceful shutdown (control stream only).
   GoAway,
+  /// `ORIGIN` (0x0c) — server origin advertisement (RFC 9412, server control stream only).
+  Origin,
+  /// `PRIORITY_UPDATE` for request streams (0xf0700, RFC 9218, client control stream only).
+  PriorityUpdateRequest,
+  /// `PRIORITY_UPDATE` for push streams (0xf0701, RFC 9218, client control stream only).
+  PriorityUpdatePush,
 }
 
 impl FrameType {
@@ -37,6 +41,9 @@ impl FrameType {
       Self::Headers => 0x01,
       Self::Settings => 0x04,
       Self::GoAway => 0x07,
+      Self::Origin => 0x0c,
+      Self::PriorityUpdateRequest => 0xf0700,
+      Self::PriorityUpdatePush => 0xf0701,
     }
   }
 
@@ -48,6 +55,9 @@ impl FrameType {
       Self::Headers => "HEADERS",
       Self::Settings => "SETTINGS",
       Self::GoAway => "GOAWAY",
+      Self::Origin => "ORIGIN",
+      Self::PriorityUpdateRequest => "PRIORITY_UPDATE_REQUEST",
+      Self::PriorityUpdatePush => "PRIORITY_UPDATE_PUSH",
     }
   }
 }
@@ -77,6 +87,12 @@ pub enum FrameKind {
   GoAway,
   /// `MAX_PUSH_ID` (0x0d).
   MaxPushId,
+  /// `ORIGIN` (0x0c, RFC 9412).
+  Origin,
+  /// `PRIORITY_UPDATE` for a request stream (0xf0700, RFC 9218).
+  PriorityUpdateRequest,
+  /// `PRIORITY_UPDATE` for a push stream (0xf0701, RFC 9218).
+  PriorityUpdatePush,
   /// An HTTP/2-reserved frame type (0x02, 0x06, 0x08, 0x09) — forbidden on an
   /// HTTP/3 connection (RFC 9114 §7.2.8): always
   /// [`H3Error::FrameUnexpected`].
@@ -99,6 +115,9 @@ impl FrameKind {
       Self::PushPromise => "PUSH_PROMISE",
       Self::GoAway => "GOAWAY",
       Self::MaxPushId => "MAX_PUSH_ID",
+      Self::Origin => "ORIGIN",
+      Self::PriorityUpdateRequest => "PRIORITY_UPDATE_REQUEST",
+      Self::PriorityUpdatePush => "PRIORITY_UPDATE_PUSH",
       Self::Reserved => "RESERVED",
       Self::Unknown => "UNKNOWN",
     }
@@ -173,7 +192,10 @@ pub fn decode_header(input: &[u8]) -> Result<(usize, FrameHeader), FrameError> {
     0x04 => FrameKind::Settings,
     0x05 => FrameKind::PushPromise,
     0x07 => FrameKind::GoAway,
+    0x0c => FrameKind::Origin,
     0x0d => FrameKind::MaxPushId,
+    0xf0700 => FrameKind::PriorityUpdateRequest,
+    0xf0701 => FrameKind::PriorityUpdatePush,
     // HTTP/2 frame types that must never appear on HTTP/3 (RFC 9114 §7.2.8).
     0x02 | 0x06 | 0x08 | 0x09 => FrameKind::Reserved,
     _ => FrameKind::Unknown,
@@ -221,6 +243,91 @@ pub(crate) fn encode_goaway(id: u64, out: &mut [u8]) -> Result<usize, FrameError
   let n = varint::encode(id, rest)?;
   // `at` and `n` are each at most 16 and 8; their sum cannot overflow usize.
   Ok(at.saturating_add(n))
+}
+
+/// Splits an RFC 9218 `PRIORITY_UPDATE` payload into its leading Prioritized
+/// Element ID varint and the trailing Priority Field Value byte slice.
+///
+/// An empty payload or a truncated element-ID varint returns
+/// [`H3Error::FrameError`]. Panic-free leaf primitive link-checked in
+/// `tests/no_panic.rs`.
+#[inline]
+pub(crate) fn split_priority_update(payload: &[u8]) -> Result<(u64, &[u8]), H3Error> {
+  let (width, id) = varint::decode(payload).map_err(|_| H3Error::FrameError)?;
+  let rest = payload.get(width..).unwrap_or(&[]);
+  Ok((id, rest))
+}
+
+/// Decodes an RFC 9218 `PRIORITY_UPDATE` frame payload (`0xf0700` when
+/// `push == false`, `0xf0701` when `push == true`).
+///
+/// - Empty or truncated Prioritized Element ID varint returns
+///   [`H3Error::FrameError`].
+/// - A request-stream update (`push == false`) whose element ID is not a
+///   client-initiated bidirectional stream ID returns [`H3Error::IdError`]
+///   (RFC 9218 §7.2).
+/// - A syntactically invalid Priority Field Value returns `Ok(None)` so the
+///   receiver ignores the update without closing the connection (RFC 9218 §7.1).
+pub fn decode_priority_update(
+  push: bool,
+  payload: &[u8],
+) -> Result<Option<PriorityUpdate>, H3Error> {
+  let (id, field_value) = split_priority_update(payload)?;
+  if !push && (id & 0x03) != 0 {
+    return Err(H3Error::IdError);
+  }
+  let Ok(priority) = Priority::parse(field_value) else {
+    return Ok(None);
+  };
+  let update = if push {
+    PriorityUpdate::for_push(id, priority)
+  } else {
+    PriorityUpdate::for_request(StreamId::new(id), priority)
+  };
+  Ok(Some(update))
+}
+
+/// Encodes a complete HTTP/3 RFC 9218 `PRIORITY_UPDATE` frame into `out`,
+/// returning the number of bytes written.
+pub fn encode_priority_update(
+  target: PriorityTarget,
+  priority: Priority,
+  out: &mut [u8],
+) -> Result<usize, FrameError> {
+  let (ty, id) = match target {
+    PriorityTarget::Request(sid) => (FrameType::PriorityUpdateRequest, sid.get()),
+    PriorityTarget::Push(pid) => (FrameType::PriorityUpdatePush, pid),
+  };
+  if id > varint::MAX {
+    return Err(FrameError::Varint(VarintError::TooLarge));
+  }
+  let id_len = varint::len_of(id);
+  let prio_len = priority.encoded_len();
+  let payload_len = id_len.saturating_add(prio_len);
+  let payload_len64 = u64::try_from(payload_len).map_err(|_| VarintError::TooLarge)?;
+  let out_len = out.len();
+  let at = encode_header(ty, payload_len64, out)?;
+  let id_dst = out.get_mut(at..).ok_or_else(|| {
+    VarintError::Buffer(crate::error::BufferTooSmallDetail::new(
+      at.saturating_add(payload_len),
+      out_len,
+    ))
+  })?;
+  let n_id = varint::encode(id, id_dst)?;
+  let prio_at = at.saturating_add(n_id);
+  let prio_dst = out.get_mut(prio_at..).ok_or_else(|| {
+    VarintError::Buffer(crate::error::BufferTooSmallDetail::new(
+      prio_at.saturating_add(prio_len),
+      out_len,
+    ))
+  })?;
+  let n_prio = priority.format_into(prio_dst).map_err(|_| {
+    VarintError::Buffer(crate::error::BufferTooSmallDetail::new(
+      prio_at.saturating_add(prio_len),
+      out_len,
+    ))
+  })?;
+  Ok(prio_at.saturating_add(n_prio))
 }
 
 // Map a varint Truncated through as a frame Truncated (so the FSM sees "need more").

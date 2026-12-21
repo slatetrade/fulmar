@@ -51,9 +51,13 @@ use queue::{BoundedQueue, GoAwayTx, PendingResets, TX_CAP, TxError, TxRing};
 use crate::{
   Error, HeaderSet,
   error::H3Error,
-  event::{Event, ROLE_COUNT, StreamId, StreamKind, StreamRole, Transmit},
+  event::{
+    Event, OriginInfo, PriorityTarget, PriorityUpdate, ROLE_COUNT, StreamId, StreamKind,
+    StreamRole, Transmit,
+  },
   frame::{self, FrameType},
   headers::Headers,
+  origin::{self, OriginError, PeerOrigins},
   qpack,
   settings::Settings,
   stream::{AdvanceError, Advanced, HeadersKind, ReqBufAlloc, Stream},
@@ -61,6 +65,7 @@ use crate::{
   validate::{self, MessageKind},
   varint,
 };
+use http_semantics::priority::Priority;
 
 #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
 use crate::stream_store::{ArraySlot, ArrayStore};
@@ -1556,6 +1561,20 @@ enum CtrlCur {
     acc: u8,
     remaining: u8,
   },
+  /// Accumulating an RFC 9412 `ORIGIN` frame's payload into
+  /// `payload[start..acc]` (client peer control stream only).
+  Origin {
+    start: u16,
+    acc: u16,
+    remaining: u64,
+  },
+  /// Accumulating an RFC 9218 `PRIORITY_UPDATE` frame's payload into
+  /// `payload[..acc]` (server peer control stream only).
+  PriorityUpdate {
+    push: bool,
+    acc: u16,
+    remaining: u64,
+  },
   /// Discarding a skipped payload: a server-side MAX_PUSH_ID, or a GREASE /
   /// unknown frame. (CANCEL_PUSH and a client-side MAX_PUSH_ID are rejected, not
   /// skipped — see [`ControlState::begin_frame`].)
@@ -1705,6 +1724,14 @@ impl OptGoAwayId {
 /// [`DefaultCtrlBuf`].
 struct ControlState<'a, B = DefaultCtrlBuf<'a>> {
   settings_seen: bool,
+  /// Whether at least one validated RFC 9412 `ORIGIN` frame has completed on
+  /// this client's peer control stream (distinguishing an empty `ORIGIN` frame
+  /// from never having received one).
+  origin_received: bool,
+  /// Validated `ORIGIN` byte prefix length in `payload[..origin_len]`.
+  origin_len: u16,
+  /// Number of validated origins stored in `payload[..origin_len]`.
+  origin_count: u16,
   /// The identifier of the peer's most recent GOAWAY — the lowest it has sent,
   /// since a larger one is rejected — or `None` before any. Read by
   /// [`Connection::peer_goaway`] and the new-request gates.
@@ -1725,6 +1752,8 @@ struct CtrlFeed {
   /// The peer's GOAWAY identifier, when a GOAWAY frame in this call set or lowered
   /// it; the lowest, if several did.
   goaway: Option<u64>,
+  /// Summary of the validated RFC 9412 `ORIGIN` frame(s) completed in this call.
+  origin: Option<OriginInfo>,
 }
 
 impl<B> ControlState<'_, B> {
@@ -1732,6 +1761,9 @@ impl<B> ControlState<'_, B> {
   fn with_buffer(payload: B) -> Self {
     Self {
       settings_seen: false,
+      origin_received: false,
+      origin_len: 0,
+      origin_count: 0,
       goaway: OptGoAwayId::NONE,
       cur: CtrlCur::None,
       hdr_buf: [0u8; CTRL_HDR_CAP],
@@ -1741,16 +1773,37 @@ impl<B> ControlState<'_, B> {
     }
   }
 
+  /// Returns an iterator over the validated RFC 9412 `ORIGIN` entries when at
+  /// least one `ORIGIN` frame has completed, or `None` before any has arrived.
+  fn peer_origins(&self) -> Option<PeerOrigins<'_>>
+  where
+    B: AsRef<[u8]>,
+  {
+    if !self.origin_received {
+      return None;
+    }
+    let slice = self.payload.as_ref().get(..usize::from(self.origin_len))?;
+    Some(PeerOrigins::new(slice))
+  }
+
   /// Feeds inbound control-stream `bytes`, advancing the frame loop. The returned
   /// [`CtrlFeed`] carries the peer's SETTINGS exactly once — from the call that
-  /// completes the first (SETTINGS) frame's payload — and the GOAWAY identifier
-  /// whenever a GOAWAY frame completed in this call set or lowered it. A protocol
-  /// violation takes precedence over anything completed earlier in the same call.
+  /// completes the first (SETTINGS) frame's payload — the GOAWAY identifier
+  /// whenever a GOAWAY frame completed in this call set or lowered it, and the
+  /// latest validated `ORIGIN` summary. Valid RFC 9218 `PRIORITY_UPDATE` frames
+  /// are delivered via `on_priority`. A protocol violation takes precedence over
+  /// anything completed earlier in the same call.
   ///
-  /// `is_client` selects the role-dependent policy (RFC 9114 §7.2): a client rejects
-  /// `MAX_PUSH_ID` (it is client→server only), a server accepts-and-skips it; and a
-  /// client requires a GOAWAY to carry a client-initiated bidirectional stream ID.
-  fn feed(&mut self, is_client: bool, bytes: &[u8]) -> Result<CtrlFeed, H3Error>
+  /// `is_client` selects the role-dependent policy (RFC 9114 §7.2, RFC 9412 §2.1,
+  /// RFC 9218 §7.2): a client rejects `MAX_PUSH_ID` and `PRIORITY_UPDATE`, while
+  /// a server rejects `ORIGIN`; and a client requires a GOAWAY to carry a
+  /// client-initiated bidirectional stream ID.
+  fn feed(
+    &mut self,
+    is_client: bool,
+    bytes: &[u8],
+    on_priority: &mut impl FnMut(PriorityUpdate),
+  ) -> Result<CtrlFeed, H3Error>
   where
     B: AsMut<[u8]>,
   {
@@ -1760,7 +1813,9 @@ impl<B> ControlState<'_, B> {
       match self.cur {
         CtrlCur::None => match self.read_header(bytes, &mut pos)? {
           None => return Ok(fed), // header not yet complete
-          Some(hdr) => self.begin_frame(is_client, hdr)?,
+          Some(hdr) => {
+            self.begin_frame(is_client, hdr, &mut fed)?;
+          }
         },
         CtrlCur::Settings { remaining, acc } => {
           match Self::take_into(self.payload.as_mut(), acc, remaining, bytes, &mut pos)? {
@@ -1808,6 +1863,91 @@ impl<B> ControlState<'_, B> {
               let id = frame::decode_goaway(buf.get(..acc).unwrap_or(&[]))?;
               if self.accept_goaway(is_client, id)? {
                 fed.goaway = Some(id);
+              }
+              self.cur = CtrlCur::None;
+            }
+          }
+        }
+        CtrlCur::Origin {
+          start,
+          acc,
+          remaining,
+        } => {
+          let part = Self::take_into(
+            self.payload.as_mut(),
+            usize::from(acc),
+            remaining,
+            bytes,
+            &mut pos,
+          )?;
+          match part {
+            FramePart::More { remaining, acc } => {
+              let acc = u16::try_from(acc).map_err(|_| H3Error::ExcessiveLoad)?;
+              self.cur = CtrlCur::Origin {
+                start,
+                acc,
+                remaining,
+              };
+              return Ok(fed);
+            }
+            FramePart::Done { acc } => {
+              let start_usize = usize::from(start);
+              let slice = self
+                .payload
+                .as_mut()
+                .get(start_usize..acc)
+                .ok_or(H3Error::FrameError)?;
+              let added = origin::validate_origin_payload(slice).map_err(map_origin_decode_err)?;
+              let total_count = usize::from(self.origin_count).saturating_add(added);
+              if total_count > origin::MAX_ORIGINS_PER_FRAME {
+                return Err(H3Error::ExcessiveLoad);
+              }
+              let total_count = u16::try_from(total_count).map_err(|_| H3Error::ExcessiveLoad)?;
+              let total_len = u16::try_from(acc).map_err(|_| H3Error::ExcessiveLoad)?;
+              self.origin_received = true;
+              self.origin_len = total_len;
+              self.origin_count = total_count;
+              fed.origin = Some(OriginInfo::new(total_count, total_len));
+              self.cur = CtrlCur::None;
+            }
+          }
+        }
+        CtrlCur::PriorityUpdate {
+          push,
+          acc,
+          remaining,
+        } => {
+          let part = Self::take_into(
+            self.payload.as_mut(),
+            usize::from(acc),
+            remaining,
+            bytes,
+            &mut pos,
+          )?;
+          match part {
+            FramePart::More { remaining, acc } => {
+              let acc = u16::try_from(acc).map_err(|_| H3Error::ExcessiveLoad)?;
+              self.cur = CtrlCur::PriorityUpdate {
+                push,
+                acc,
+                remaining,
+              };
+              return Ok(fed);
+            }
+            FramePart::Done { acc } => {
+              let slice = self
+                .payload
+                .as_mut()
+                .get(..acc)
+                .ok_or(H3Error::FrameError)?;
+              if push {
+                // Validate the element-ID varint first (empty/truncated is FrameError).
+                // Server push is disabled so no push ID has been promised (RFC 9218 §7.2).
+                let _ = frame::split_priority_update(slice)?;
+                return Err(H3Error::IdError);
+              }
+              if let Some(update) = frame::decode_priority_update(false, slice)? {
+                on_priority(update);
               }
               self.cur = CtrlCur::None;
             }
@@ -1886,8 +2026,14 @@ impl<B> ControlState<'_, B> {
 
   /// Applies the control-stream frame-placement policy to a freshly decoded
   /// header and arms `cur` to consume its payload. `is_client` selects the
-  /// role-dependent rules for the push-related frames (RFC 9114 §7.2).
-  fn begin_frame(&mut self, is_client: bool, hdr: frame::FrameHeader) -> Result<(), H3Error>
+  /// role-dependent rules for push, `ORIGIN` (RFC 9412 §2.1), and
+  /// `PRIORITY_UPDATE` (RFC 9218 §7.2) frames.
+  fn begin_frame(
+    &mut self,
+    is_client: bool,
+    hdr: frame::FrameHeader,
+    fed: &mut CtrlFeed,
+  ) -> Result<(), H3Error>
   where
     B: AsMut<[u8]>,
   {
@@ -1939,6 +2085,63 @@ impl<B> ControlState<'_, B> {
           .ok_or(H3Error::FrameError)?;
         self.cur = CtrlCur::GoAway {
           buf: [0u8; frame::GOAWAY_PAYLOAD_CAP],
+          acc: 0,
+          remaining,
+        };
+        Ok(())
+      }
+      // ORIGIN (RFC 9412 §2.1 / RFC 8336 §2.3): server→client control-stream
+      // frame only. Multiple ORIGIN frames accumulate into the connection's
+      // Origin Set (union semantics); an empty ORIGIN frame initializes the
+      // set without discarding previously received origins. Appending at
+      // `self.origin_len` keeps reassembly chunk-invariant and ensures
+      // `peer_origins()` never exposes unvalidated mid-frame bytes.
+      frame::FrameKind::Origin => {
+        if !is_client {
+          return Err(H3Error::FrameUnexpected);
+        }
+        let start = usize::from(self.origin_len);
+        let remaining = hdr.length();
+        let rem_usize = usize::try_from(remaining).map_err(|_| H3Error::ExcessiveLoad)?;
+        let cap = self
+          .payload
+          .as_mut()
+          .len()
+          .min(origin::MAX_ORIGIN_PAYLOAD_LEN);
+        let total = start.checked_add(rem_usize).ok_or(H3Error::ExcessiveLoad)?;
+        if total > cap {
+          return Err(H3Error::ExcessiveLoad);
+        }
+        if remaining == 0 {
+          self.origin_received = true;
+          fed.origin = Some(OriginInfo::new(self.origin_count, self.origin_len));
+          return Ok(());
+        }
+        let start_u16 = u16::try_from(start).map_err(|_| H3Error::ExcessiveLoad)?;
+        self.cur = CtrlCur::Origin {
+          start: start_u16,
+          acc: start_u16,
+          remaining,
+        };
+        Ok(())
+      }
+      // PRIORITY_UPDATE (RFC 9218 §7.2): client→server control-stream frame only.
+      frame::FrameKind::PriorityUpdateRequest | frame::FrameKind::PriorityUpdatePush => {
+        if is_client {
+          return Err(H3Error::FrameUnexpected);
+        }
+        let remaining = hdr.length();
+        if remaining == 0 {
+          // Must at least carry the Prioritized Element ID varint.
+          return Err(H3Error::FrameError);
+        }
+        let rem_usize = usize::try_from(remaining).map_err(|_| H3Error::ExcessiveLoad)?;
+        let cap = self.payload.as_mut().len().min(CTRL_CAP);
+        if rem_usize > cap {
+          return Err(H3Error::ExcessiveLoad);
+        }
+        self.cur = CtrlCur::PriorityUpdate {
+          push: matches!(hdr.kind(), frame::FrameKind::PriorityUpdatePush),
           acc: 0,
           remaining,
         };
@@ -2477,6 +2680,9 @@ pub struct Connection<
   /// several lowering GOAWAYs before a poll make one event carrying the lowest.
   /// `poll_event` drops it once the connection has `Failed`.
   goaway_event_due: bool,
+  /// A pending [`Event::Origin`] summary kept outside the caller-sized event
+  /// queue so an RFC 9412 `ORIGIN` frame never displaces lifecycle events.
+  origin_event_due: Option<OriginInfo>,
   /// Server only: the smallest client-initiated bidirectional stream ID above every
   /// request stream accepted so far, `0` before the first — the identifier the
   /// server's GOAWAY carries, so no accepted request is at or above it. Meaningless
@@ -2711,6 +2917,7 @@ where
       last_tx: LastTransmit::None,
       reset_signal_streak: 0,
       goaway_event_due: false,
+      origin_event_due: None,
       accept_bound: 0,
       request_ids_spent: false,
       cancel_head: None,
@@ -2776,6 +2983,23 @@ where
   /// real QUIC stream IDs. [`Event::GoAway`] announces each change.
   pub const fn peer_goaway(&self) -> Option<u64> {
     self.ctrl.goaway.get()
+  }
+
+  /// The validated ASCII origins accumulated from the server's RFC 9412
+  /// `ORIGIN` frames (RFC 8336 §2.3 union semantics), or `None` before any
+  /// `ORIGIN` frame has been received.
+  ///
+  /// Returns `Some(empty)` after receiving a valid zero-length `ORIGIN` frame
+  /// with no prior origins; an empty `ORIGIN` frame arriving after earlier
+  /// origins preserves the accumulated set. Only meaningful on a [`Client`]
+  /// connection; a server rejects inbound `ORIGIN` frames with
+  /// [`H3Error::FrameUnexpected`]. Authority verification and connection
+  /// coalescing policy stay with the driver.
+  pub fn peer_origins(&self) -> Option<PeerOrigins<'_>>
+  where
+    CtrlBuf: AsRef<[u8]>,
+  {
+    self.ctrl.peer_origins()
   }
 
   /// Whether this connection takes no new requests because it is shutting down
@@ -3738,11 +3962,18 @@ where
   fn handle_control(&mut self, bytes: &[u8]) -> Result<(), H3Error>
   where
     CtrlBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
     TxBuf: AsMut<[u8]>,
   {
-    let fed = self.ctrl.feed(Ro::IS_CLIENT, bytes)?;
+    let events = &mut self.events;
+    let fed = self.ctrl.feed(Ro::IS_CLIENT, bytes, &mut |update| {
+      let _ = events.push_advisory(Event::PriorityUpdate(update));
+    })?;
     if let Some(settings) = fed.settings {
       self.settings_peer = Some(settings);
+    }
+    if let Some(info) = fed.origin {
+      self.origin_event_due = Some(info);
     }
     if fed.goaway.is_some() {
       self.goaway_event_due = true;
@@ -4324,6 +4555,7 @@ where
   fn handle_non_request(&mut self, id: StreamId, bytes: &[u8]) -> Result<(), H3Error>
   where
     CtrlBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
     TxBuf: AsMut<[u8]>,
     UniBuf: AsRef<[UniSlot]> + AsMut<[UniSlot]>,
   {
@@ -4363,6 +4595,7 @@ where
   fn dispatch_registered(&mut self, role: StreamRole, bytes: &[u8]) -> Result<(), H3Error>
   where
     CtrlBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
     TxBuf: AsMut<[u8]>,
   {
     match role {
@@ -5487,6 +5720,7 @@ where
     }
     if self.phase.is_failed() {
       self.goaway_event_due = false;
+      self.origin_event_due = None;
       return None;
     }
     if let Some(event) = self.events.pop() {
@@ -5495,7 +5729,107 @@ where
     if core::mem::take(&mut self.goaway_event_due) {
       return self.ctrl.goaway.get().map(Event::GoAway);
     }
+    if let Some(info) = self.origin_event_due.take() {
+      return Some(Event::Origin(info));
+    }
     None
+  }
+}
+
+impl<'req, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
+  Connection<'req, '_, '_, '_, '_, Server, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
+where
+  Mo: Mode,
+  St: StreamStore<StreamEntry<'req, ReqBuf>>,
+{
+  /// Sends an RFC 9412 `ORIGIN` frame (`0x0c`) advertising `origins` on the
+  /// server's control stream.
+  ///
+  /// Passing an empty iterator encodes a valid zero-length `ORIGIN` frame.
+  /// Every entry is validated strictly with [`origin::is_valid_ascii_origin`],
+  /// and total entries / bytes are bounded by [`origin::MAX_ORIGINS_PER_FRAME`]
+  /// and [`origin::MAX_ORIGIN_PAYLOAD_LEN`].
+  ///
+  /// Returns:
+  /// - [`Error::Closed`] when the connection is `Created`, `Closing`, or `Failed`;
+  /// - [`Error::WouldBlock`] until the driver provides `StreamRole::ControlOut`
+  ///   or while the transmit ring is full;
+  /// - [`Error::Protocol`]`(`[`H3Error::FrameError`]`)` if an origin is invalid
+  ///   or the encoded frame exceeds the configured bounds (local refusal; the
+  ///   connection stays live).
+  pub fn send_origin<'a, I>(&mut self, origins: I) -> Result<(), Error>
+  where
+    I: IntoIterator<Item = &'a str>,
+    TxBuf: AsMut<[u8]>,
+  {
+    match self.phase {
+      Phase::Created | Phase::Closing | Phase::Failed => return Err(Error::Closed),
+      Phase::Handshaking | Phase::Open => {}
+    }
+    let Some(control) = self.control_out_id() else {
+      return Err(Error::WouldBlock);
+    };
+    let mut origins = Some(origins);
+    self
+      .tx
+      .enqueue(StreamKind::Existing(control), false, |out| {
+        let iter = origins.take().ok_or(Error::Protocol(H3Error::FrameError))?;
+        origin::encode_origin_frame(iter, out).map_err(|_| Error::Protocol(H3Error::FrameError))
+      })
+      .map_err(map_tx)
+  }
+}
+
+impl<'req, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
+  Connection<'req, '_, '_, '_, '_, Client, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
+where
+  Mo: Mode,
+  St: StreamStore<StreamEntry<'req, ReqBuf>>,
+{
+  /// Sends an RFC 9218 `PRIORITY_UPDATE` frame (`0xf0700` for request streams,
+  /// `0xf0701` for push streams) on the client's control stream.
+  ///
+  /// Returns:
+  /// - [`Error::Closed`] when the connection is `Created`, `Closing`, or `Failed`;
+  /// - [`Error::Protocol`]`(`[`H3Error::IdError`]`)` if a request target is not a
+  ///   valid client-initiated bidirectional QUIC stream ID, or if a push target is
+  ///   requested while server push is disabled;
+  /// - [`Error::WouldBlock`] until the driver provides `StreamRole::ControlOut`
+  ///   or while the transmit ring is full.
+  pub fn send_priority_update(
+    &mut self,
+    target: PriorityTarget,
+    priority: Priority,
+  ) -> Result<(), Error>
+  where
+    TxBuf: AsMut<[u8]>,
+  {
+    match self.phase {
+      Phase::Created | Phase::Closing | Phase::Failed => return Err(Error::Closed),
+      Phase::Handshaking | Phase::Open => {}
+    }
+    match target {
+      PriorityTarget::Request(id) => {
+        if !is_client_bidi(id.get()) || id.get() > varint::MAX {
+          return Err(Error::Protocol(H3Error::IdError));
+        }
+      }
+      PriorityTarget::Push(_) => {
+        // RFC 9218 §7.2: client must not send push PRIORITY_UPDATE when no
+        // MAX_PUSH_ID has been sent (server push disabled).
+        return Err(Error::Protocol(H3Error::IdError));
+      }
+    }
+    let Some(control) = self.control_out_id() else {
+      return Err(Error::WouldBlock);
+    };
+    self
+      .tx
+      .enqueue(StreamKind::Existing(control), false, |out| {
+        frame::encode_priority_update(target, priority, out)
+          .map_err(|_| Error::Protocol(H3Error::FrameError))
+      })
+      .map_err(map_tx)
   }
 }
 
@@ -6453,6 +6787,19 @@ fn copy_into(out: &mut [u8], at: usize, src: &[u8]) -> Result<usize, Error> {
 /// The error for a transmit whose framed bytes exceed [`TX_CAP`].
 fn too_large() -> Error {
   Error::Protocol(H3Error::FrameError)
+}
+
+/// Maps an `OriginError` from inbound `ORIGIN` payload decoding onto `H3Error`:
+/// size/count caps become `ExcessiveLoad`, while wire framing or invalid ASCII
+/// origin syntax become `FrameError`.
+const fn map_origin_decode_err(err: OriginError) -> H3Error {
+  match err {
+    OriginError::TooManyOrigins | OriginError::PayloadTooLarge => H3Error::ExcessiveLoad,
+    OriginError::Truncated(_)
+    | OriginError::Buffer(_)
+    | OriginError::InvalidOrigin
+    | OriginError::Frame(_) => H3Error::FrameError,
+  }
 }
 
 /// Maps a transmit-ring enqueue error to a connection [`Error`]. A full ring is

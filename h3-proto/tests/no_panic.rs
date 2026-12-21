@@ -133,7 +133,8 @@ macro_rules! no_panic_shim {
 use core::hint::black_box;
 
 use h3_proto::__no_panic_internals::{
-  frame_decode_header, goaway_decode, qpack_decode_field_section_into, varint_decode,
+  frame_decode_header, goaway_decode, origin_decode_entry, priority_update_split,
+  qpack_decode_field_section_into, varint_decode,
 };
 
 // ── varint decode ─────────────────────────────────────────────────────────────
@@ -250,6 +251,93 @@ fn goaway_decode_is_panic_free() {
   assert!(!shim_goaway_decode(black_box(
     [0x80, 0x00, 0x00, 0x00, 0x00].as_slice()
   )));
+}
+
+// ── ORIGIN entry wire framing decode ─────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `origin::decode_origin_entry` — the wire framing parser for one
+  /// length-prefixed RFC 9412 `ORIGIN` entry.
+  fn shim_origin_decode_entry(input: &[u8]) -> usize {
+    match origin_decode_entry(input) {
+      Ok((consumed, entry)) => consumed.wrapping_add(entry.len()),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn origin_decode_entry_is_panic_free() {
+  assert_eq!(
+    shim_origin_decode_entry(black_box(b"\x00\x05hello".as_slice())),
+    12
+  );
+  assert_eq!(
+    shim_origin_decode_entry(black_box(b"\x00\x00".as_slice())),
+    2
+  );
+  assert_eq!(shim_origin_decode_entry(black_box(b"".as_slice())), 0);
+  assert_eq!(shim_origin_decode_entry(black_box(b"\x00".as_slice())), 0);
+  assert_eq!(
+    shim_origin_decode_entry(black_box(b"\xff\xffabc".as_slice())),
+    0
+  );
+}
+
+// ── PRIORITY_UPDATE payload split ────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `frame::split_priority_update` — splits an RFC 9218
+  /// `PRIORITY_UPDATE` payload into its element-ID varint and field value.
+  fn shim_priority_update_split(payload: &[u8]) -> usize {
+    match priority_update_split(payload) {
+      Ok((id, rest)) => usize::try_from(id).unwrap_or(0).wrapping_add(rest.len()),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn priority_update_split_is_panic_free() {
+  assert_eq!(
+    shim_priority_update_split(black_box(b"\x04u=1, i".as_slice())),
+    10
+  );
+  assert_eq!(
+    shim_priority_update_split(black_box(b"\x40\x40".as_slice())),
+    64
+  );
+  assert_eq!(shim_priority_update_split(black_box(b"".as_slice())), 0);
+  assert_eq!(
+    shim_priority_update_split(black_box(b"\x80\x00".as_slice())),
+    0
+  );
+}
+
+#[test]
+fn origin_and_priority_update_smoke_runs_clean() {
+  use h3_proto::{
+    frame::decode_priority_update,
+    origin::{decode_origin_payload, validate_origin_payload},
+  };
+  let payload = b"\x00\x13https://example.com";
+  assert_eq!(
+    validate_origin_payload(black_box(payload.as_slice())),
+    Ok(1)
+  );
+  for item in decode_origin_payload(black_box(payload.as_slice())) {
+    assert!(black_box(item).is_ok());
+  }
+  assert!(
+    decode_priority_update(black_box(false), black_box(b"\x04u=0, i".as_slice()))
+      .expect("valid")
+      .is_some()
+  );
+  assert!(
+    decode_priority_update(black_box(false), black_box(b"\x04u=1,".as_slice()))
+      .expect("ignored")
+      .is_none()
+  );
 }
 
 // ── QPACK decode ─────────────────────────────────────────────────────────────

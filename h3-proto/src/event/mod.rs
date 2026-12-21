@@ -1,6 +1,7 @@
 //! The driver-facing vocabulary: stream identity, transmit intents, and events.
 
 use derive_more::{Display, IsVariant, TryUnwrap, Unwrap};
+use http_semantics::priority::Priority;
 
 /// The QUIC stream ID of a stream (RFC 9000 §2.1), as the driver's QUIC stack assigned
 /// it; the core never mints these.
@@ -256,6 +257,114 @@ impl<'a> Transmit<'a> {
   }
 }
 
+/// Summary of a received RFC 9412 `ORIGIN` frame.
+///
+/// The validated ASCII origin entries are read through
+/// `Connection::peer_origins`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct OriginInfo {
+  count: u16,
+  encoded_len: u16,
+}
+
+impl OriginInfo {
+  /// Constructs a summary from the entry count and encoded byte length.
+  #[inline(always)]
+  pub const fn new(count: u16, encoded_len: u16) -> Self {
+    Self { count, encoded_len }
+  }
+
+  /// Number of validated ASCII origins in the received frame(s).
+  #[inline(always)]
+  pub const fn count(self) -> usize {
+    self.count as usize
+  }
+
+  /// Byte length of the encoded origin entries.
+  #[inline(always)]
+  pub const fn encoded_len(self) -> usize {
+    self.encoded_len as usize
+  }
+
+  /// Returns `true` when the received `ORIGIN` frame advertised zero origins.
+  #[inline(always)]
+  pub const fn is_empty(self) -> bool {
+    self.count == 0
+  }
+}
+
+/// The stream or push identified by an RFC 9218 `PRIORITY_UPDATE` frame.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, IsVariant, TryUnwrap)]
+#[try_unwrap(ref, ref_mut)]
+#[non_exhaustive]
+pub enum PriorityTarget {
+  /// A client-initiated bidirectional request stream (`0xf0700`).
+  Request(StreamId),
+  /// A server push identifier (`0xf0701`).
+  Push(u64),
+}
+
+/// A decoded RFC 9218 `PRIORITY_UPDATE` control-stream signal.
+///
+/// Scheduling stays with the driver; the core validates and surfaces the
+/// parsed [`PriorityTarget`] and [`Priority`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct PriorityUpdate {
+  id: u64,
+  is_push: bool,
+  priority: Priority,
+}
+
+impl PriorityUpdate {
+  /// Constructs a request-stream priority update (`0xf0700`).
+  #[inline(always)]
+  pub const fn for_request(id: StreamId, priority: Priority) -> Self {
+    Self {
+      id: id.get(),
+      is_push: false,
+      priority,
+    }
+  }
+
+  /// Constructs a push-stream priority update (`0xf0701`).
+  #[inline(always)]
+  pub const fn for_push(push_id: u64, priority: Priority) -> Self {
+    Self {
+      id: push_id,
+      is_push: true,
+      priority,
+    }
+  }
+
+  /// The targeted request stream or push ID.
+  #[inline(always)]
+  pub const fn target(self) -> PriorityTarget {
+    if self.is_push {
+      PriorityTarget::Push(self.id)
+    } else {
+      PriorityTarget::Request(StreamId::new(self.id))
+    }
+  }
+
+  /// The parsed RFC 9218 priority parameters.
+  #[inline(always)]
+  pub const fn priority(self) -> Priority {
+    self.priority
+  }
+
+  /// Returns `true` when this update targets a request stream.
+  #[inline(always)]
+  pub const fn is_request(self) -> bool {
+    !self.is_push
+  }
+
+  /// Returns `true` when this update targets a push stream.
+  #[inline(always)]
+  pub const fn is_push(self) -> bool {
+    self.is_push
+  }
+}
+
 /// An owned connection-level signal, drained via `Connection::poll_event`.
 ///
 /// Stream opening is *not* signalled here: the core asks the driver to open a
@@ -293,9 +402,27 @@ pub enum Event {
   // `try_unwrap_go_away*` forms exist for it.
   #[unwrap(ignore)]
   GoAway(u64),
+  /// The server advertised origins in an RFC 9412 `ORIGIN` frame (`0x0c`).
+  ///
+  /// Read the validated ASCII origin entries with `Connection::peer_origins`.
+  /// Kept apart from the caller-sized event queue so an `ORIGIN` notice never
+  /// displaces lifecycle events.
+  #[unwrap(ignore)]
+  Origin(OriginInfo),
+  /// The client sent an RFC 9218 `PRIORITY_UPDATE` frame (`0xf0700` or
+  /// `0xf0701`) on its control stream. Scheduling policy remains with the driver.
+  /// Advisory updates reserve queue headroom for lifecycle events and may be
+  /// dropped if the driver does not drain `poll_event` between bursts.
+  #[unwrap(ignore)]
+  PriorityUpdate(PriorityUpdate),
   /// A terminal connection-level HTTP/3 error; the driver closes the connection.
   ConnError(crate::error::H3Error),
 }
+
+const _: () = assert!(
+  core::mem::size_of::<Event>() == 16,
+  "Event must stay compact (16 bytes) across all tiers"
+);
 
 #[cfg(test)]
 mod tests;

@@ -62,9 +62,16 @@ pub mod qpack;
 /// HTTP/3 SETTINGS frame payload codec (RFC 9114 §7.2.4, RFC 9204 §5, RFC 9220 §3).
 pub mod settings;
 
+/// RFC 9412 HTTP/3 `ORIGIN` frame (`0x0c`) payload codec and ASCII origin validation.
+pub mod origin;
+pub use origin::{OriginError, OriginIter, PeerOrigins};
+
 /// Driver-facing vocabulary: stream identity, transmit intents, and connection events.
 pub mod event;
-pub use event::{Event, StreamId, StreamKind, StreamRole, Transmit};
+pub use event::{
+  Event, OriginInfo, PriorityTarget, PriorityUpdate, StreamId, StreamKind, StreamRole, Transmit,
+};
+pub use http_semantics::priority::{Priority, PriorityError};
 
 /// Outbound-header supplier trait and blanket slice impl.
 pub mod headers;
@@ -102,7 +109,8 @@ pub use connection::{
 /// (`tests/no_panic.rs`). Gated behind `test-no-panic`, doc-hidden, and exempt
 /// from semver: these `pub` forwarders expose the crate's panic-free leaf entry
 /// points so the test can wrap them in `#[no_panic]` shims (`varint_decode`,
-/// `frame_decode_header`, `goaway_decode`) or run as plain smoke tests
+/// `frame_decode_header`, `goaway_decode`, `origin_decode_entry`,
+/// `priority_update_split`) or run as plain smoke tests
 /// (`qpack_decode_field_section_into` — its call tree is too deep to inline into a
 /// single shim). A `pub use` of a `pub(crate)` item is illegal (E0364/E0365), so
 /// thin forwarders are used.
@@ -128,6 +136,20 @@ pub mod __no_panic_internals {
   #[inline]
   pub fn goaway_decode(payload: &[u8]) -> Result<u64, crate::error::H3Error> {
     crate::frame::decode_goaway(payload)
+  }
+
+  /// Forwards to [`crate::origin::decode_origin_entry`], the wire framing
+  /// decoder for one RFC 9412 `ORIGIN` entry.
+  #[inline]
+  pub fn origin_decode_entry(input: &[u8]) -> Result<(usize, &[u8]), crate::origin::OriginError> {
+    crate::origin::decode_origin_entry(input)
+  }
+
+  /// Forwards to the crate-private `frame::split_priority_update`, the RFC 9218
+  /// `PRIORITY_UPDATE` element-ID varint splitter.
+  #[inline]
+  pub fn priority_update_split(payload: &[u8]) -> Result<(u64, &[u8]), crate::error::H3Error> {
+    crate::frame::split_priority_update(payload)
   }
 
   /// Forwards to [`crate::qpack::decode_field_section_into`].

@@ -14499,3 +14499,424 @@ fn over_cap_trailers_and_post_interim_responses_succeed_on_live_and_drop() {
     }
   }
 }
+
+// ── RFC 9412 ORIGIN & RFC 9218 PRIORITY_UPDATE connection tests ──────────────
+
+#[test]
+fn server_origin_roundtrips_and_split_control_delivery() {
+  let mut server = Connection::<Server, General>::new();
+  let mut client = Connection::<Client, General>::new();
+  server.start().unwrap();
+  client.start().unwrap();
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+
+  let mut scratch = [0u8; 512];
+  // Deliver server's control SETTINGS to client.
+  let server_ctrl = server.poll_transmit().unwrap().bytes().to_vec();
+  while server.poll_transmit().is_some() {}
+  while client.poll_transmit().is_some() {}
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &server_ctrl, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(client.peer_origins().is_none());
+
+  // Server sends ORIGIN with 2 origins, delivered 1 byte at a time to client.
+  server
+    .send_origin(["https://example.com", "https://[::1]:8443"])
+    .unwrap();
+  let origin_wire = server.poll_transmit().unwrap().bytes().to_vec();
+  for &byte in &origin_wire {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &[byte], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let ev = client.poll_event();
+  assert!(matches!(ev, Some(Event::Origin(info)) if info.count() == 2));
+  let origins: Vec<&str> = client.peer_origins().expect("peer origins").collect();
+  assert_eq!(origins, ["https://example.com", "https://[::1]:8443"]);
+
+  // Empty ORIGIN frame replaces with an explicit empty set (Some(empty)).
+  server.send_origin(core::iter::empty::<&str>()).unwrap();
+  let empty_wire = server.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &empty_wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(0, 0)))
+  );
+  let empty: Vec<&str> = client.peer_origins().expect("empty origin set").collect();
+  assert!(empty.is_empty());
+}
+
+#[test]
+fn multiple_origin_frames_coalesced_in_one_read_and_interleaved_with_grease() {
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  let mut scratch = [0u8; 256];
+
+  // Control stream type 0x00 + empty SETTINGS + ORIGIN("https://a.example") +
+  // GREASE frame (0x21, len 2) + ORIGIN("https://b.example").
+  let mut wire = Vec::new();
+  wire.extend_from_slice(&[0x00, 0x04, 0x00]);
+  let mut buf = [0u8; 64];
+  let n1 = origin::encode_origin_frame(["https://a.example"], &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n1]);
+  wire.extend_from_slice(&[0x21, 0x02, 0xde, 0xad]);
+  let n2 = origin::encode_origin_frame(["https://b.example"], &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n2]);
+
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(matches!(
+    client.poll_event(),
+    Some(Event::Origin(info)) if info.count() == 2
+  ));
+  let origins: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(origins, ["https://a.example", "https://b.example"]);
+}
+
+#[test]
+fn origin_role_and_malformed_rejections() {
+  // Server receiving ORIGIN from client -> H3_FRAME_UNEXPECTED (RFC 9412 §2.1).
+  let mut server = Connection::<Server, General>::new();
+  server.start().unwrap();
+  let mut scratch = [0u8; 256];
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut buf = [0u8; 64];
+  let n = origin::encode_origin_frame(["https://client.example"], &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n]);
+  let err = server
+    .handle_stream(StreamId::new(2), &wire, &mut scratch)
+    .err();
+  assert_eq!(err, Some(H3Error::FrameUnexpected));
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+
+  // Client receiving ORIGIN before SETTINGS -> H3_MISSING_SETTINGS.
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  let err = client
+    .handle_stream(StreamId::new(3), &[0x00, 0x0c, 0x00], &mut scratch)
+    .err();
+  assert_eq!(err, Some(H3Error::MissingSettings));
+
+  // Client receiving malformed ASCII origin -> H3_FRAME_ERROR.
+  let mut client2 = Connection::<Client, General>::new();
+  client2.start().unwrap();
+  let bad = [
+    0x00u8, 0x04, 0x00, 0x0c, 0x06, 0x00, 0x04, b'b', b'a', b'd', b'!',
+  ];
+  let err = client2
+    .handle_stream(StreamId::new(3), &bad, &mut scratch)
+    .err();
+  assert_eq!(err, Some(H3Error::FrameError));
+
+  // Client receiving ORIGIN on a request stream -> H3_FRAME_UNEXPECTED.
+  let mut client3 = Connection::<Client, General>::new();
+  client3.start().unwrap();
+  client3.provide_stream(StreamRole::Request, StreamId::new(0));
+  let mut frames = client3
+    .handle_stream(StreamId::new(0), &[0x0c, 0x00], &mut scratch)
+    .unwrap();
+  assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+
+  // Server send_origin rejects invalid origin without failing the connection.
+  let mut server2 = Connection::<Server, General>::new();
+  server2.start().unwrap();
+  server2.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  while server2.poll_transmit().is_some() {}
+  assert_eq!(
+    server2.send_origin(["not-an-origin"]),
+    Err(Error::Protocol(H3Error::FrameError))
+  );
+  assert!(!server2.is_failed());
+}
+
+#[test]
+fn client_priority_update_roundtrips_and_handles_edge_cases() {
+  let mut server = Connection::<Server, General>::new();
+  let mut client = Connection::<Client, General>::new();
+  server.start().unwrap();
+  client.start().unwrap();
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+
+  let mut scratch = [0u8; 256];
+  let client_ctrl = client.poll_transmit().unwrap().bytes().to_vec();
+  while client.poll_transmit().is_some() {}
+  while server.poll_transmit().is_some() {}
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &client_ctrl, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+
+  // Client sends valid request-stream PRIORITY_UPDATE (u=0, i) and default (empty field value).
+  let p0 = Priority::new(0, true).unwrap();
+  client
+    .send_priority_update(PriorityTarget::Request(StreamId::new(0)), p0)
+    .unwrap();
+  client
+    .send_priority_update(PriorityTarget::Request(StreamId::new(4)), Priority::DEFAULT)
+    .unwrap();
+  let mut wire = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    wire.extend_from_slice(tx.bytes());
+  }
+
+  // Feed 1 byte at a time to test split control-stream reassembly.
+  for &byte in &wire {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &[byte], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_request(
+      StreamId::new(0),
+      p0
+    )))
+  );
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_request(
+      StreamId::new(4),
+      Priority::DEFAULT
+    )))
+  );
+  assert_eq!(server.poll_event(), None);
+
+  // Malformed Priority Field Value (trailing comma) is ignored per RFC 9218 §7.1.
+  let mut malformed_frame = [0u8; 32];
+  let hlen =
+    frame::encode_header(FrameType::PriorityUpdateRequest, 5, &mut malformed_frame).unwrap();
+  malformed_frame[hlen..hlen + 5].copy_from_slice(b"\x08u=1,");
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &malformed_frame[..hlen + 5], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!server.is_failed());
+  assert_eq!(server.poll_event(), None);
+
+  // Unknown extension parameters and invalid urgency ignored; valid incremental kept.
+  let payload = b"\x0cu=9, x-ext=(1 2), i";
+  let mut ext_frame = [0u8; 64];
+  let hlen = frame::encode_header(
+    FrameType::PriorityUpdateRequest,
+    payload.len() as u64,
+    &mut ext_frame,
+  )
+  .unwrap();
+  ext_frame[hlen..hlen + payload.len()].copy_from_slice(payload);
+  {
+    let mut f = server
+      .handle_stream(
+        StreamId::new(2),
+        &ext_frame[..hlen + payload.len()],
+        &mut scratch,
+      )
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_request(
+      StreamId::new(12),
+      Priority::new(3, true).unwrap()
+    )))
+  );
+}
+
+#[test]
+fn priority_update_role_placement_and_id_errors() {
+  let mut scratch = [0u8; 256];
+  let mut frame_buf = [0u8; 32];
+  let flen = frame::encode_priority_update(
+    PriorityTarget::Request(StreamId::new(0)),
+    Priority::new(2, false).unwrap(),
+    &mut frame_buf,
+  )
+  .unwrap();
+
+  // Client receiving PRIORITY_UPDATE from server -> H3_FRAME_UNEXPECTED.
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  wire.extend_from_slice(&frame_buf[..flen]);
+  assert_eq!(
+    client
+      .handle_stream(StreamId::new(3), &wire, &mut scratch)
+      .err(),
+    Some(H3Error::FrameUnexpected)
+  );
+
+  // Server receiving PRIORITY_UPDATE on request stream -> H3_FRAME_UNEXPECTED.
+  let mut server = Connection::<Server, General>::new();
+  server.start().unwrap();
+  server.provide_stream(StreamRole::Request, StreamId::new(0));
+  let mut frames = server
+    .handle_stream(StreamId::new(0), &frame_buf[..flen], &mut scratch)
+    .unwrap();
+  assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+
+  // Server receiving request PRIORITY_UPDATE with non-request stream ID (id=2) -> H3_ID_ERROR.
+  let mut server2 = Connection::<Server, General>::new();
+  server2.start().unwrap();
+  let mut bad_id_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut bad_hdr = [0u8; 16];
+  let hlen = frame::encode_header(FrameType::PriorityUpdateRequest, 4, &mut bad_hdr).unwrap();
+  bad_id_wire.extend_from_slice(&bad_hdr[..hlen]);
+  bad_id_wire.extend_from_slice(b"\x02u=1");
+  assert_eq!(
+    server2
+      .handle_stream(StreamId::new(2), &bad_id_wire, &mut scratch)
+      .err(),
+    Some(H3Error::IdError)
+  );
+
+  // Server receiving push PRIORITY_UPDATE (0xf0701) while push is disabled -> H3_ID_ERROR.
+  let mut server3 = Connection::<Server, General>::new();
+  server3.start().unwrap();
+  let plen = frame::encode_priority_update(
+    PriorityTarget::Push(0),
+    Priority::new(1, false).unwrap(),
+    &mut frame_buf,
+  )
+  .unwrap();
+  let mut push_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  push_wire.extend_from_slice(&frame_buf[..plen]);
+  assert_eq!(
+    server3
+      .handle_stream(StreamId::new(2), &push_wire, &mut scratch)
+      .err(),
+    Some(H3Error::IdError)
+  );
+
+  // Server receiving empty PRIORITY_UPDATE payload -> H3_FRAME_ERROR.
+  let mut server4 = Connection::<Server, General>::new();
+  server4.start().unwrap();
+  let mut empty_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let hlen = frame::encode_header(FrameType::PriorityUpdateRequest, 0, &mut bad_hdr).unwrap();
+  empty_wire.extend_from_slice(&bad_hdr[..hlen]);
+  assert_eq!(
+    server4
+      .handle_stream(StreamId::new(2), &empty_wire, &mut scratch)
+      .err(),
+    Some(H3Error::FrameError)
+  );
+
+  // Client send_priority_update rejects non-client-bidi ID and push target (push disabled).
+  let mut client2 = Connection::<Client, General>::new();
+  client2.start().unwrap();
+  client2.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  assert_eq!(
+    client2.send_priority_update(PriorityTarget::Request(StreamId::new(1)), Priority::DEFAULT),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+  assert_eq!(
+    client2.send_priority_update(PriorityTarget::Push(0), Priority::DEFAULT),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+}
+
+#[test]
+fn origin_union_is_chunk_invariant_and_empty_frame_preserves_prior_origins() {
+  let mut scratch = [0u8; 256];
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut buf = [0u8; 128];
+  let n1 = origin::encode_origin_frame(["https://a.example"], &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n1]);
+  let n2 = origin::encode_origin_frame(["https://b.example:8443"], &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n2]);
+  // Empty ORIGIN frame after non-empty ones preserves previously received origins
+  // per RFC 9412 §2.1 / RFC 8336 §2.3.
+  let n3 = origin::encode_origin_frame(core::iter::empty::<&str>(), &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n3]);
+
+  // One-shot delivery.
+  let mut c_whole = Connection::<Client, General>::new();
+  c_whole.start().unwrap();
+  {
+    let mut f = c_whole
+      .handle_stream(StreamId::new(3), &wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let whole_origins: Vec<&str> = c_whole.peer_origins().unwrap().collect();
+  assert_eq!(
+    whole_origins,
+    ["https://a.example", "https://b.example:8443"]
+  );
+
+  // 1-byte-at-a-time delivery must yield the exact same accumulated Origin Set.
+  let mut c_split = Connection::<Client, General>::new();
+  c_split.start().unwrap();
+  for &byte in &wire {
+    let mut f = c_split
+      .handle_stream(StreamId::new(3), &[byte], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let split_origins: Vec<&str> = c_split.peer_origins().unwrap().collect();
+  assert_eq!(split_origins, whole_origins);
+}
+
+#[test]
+fn priority_update_burst_does_not_starve_lifecycle_events() {
+  let mut server = Connection::<Server, Tunnel>::new();
+  server.start().unwrap();
+  let mut scratch = [0u8; 256];
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut frame_buf = [0u8; 32];
+  for i in 0..16u64 {
+    let n = frame::encode_priority_update(
+      PriorityTarget::Request(StreamId::new(i * 4)),
+      Priority::new((i % 8) as u8, (i & 1) == 1).unwrap(),
+      &mut frame_buf,
+    )
+    .unwrap();
+    wire.extend_from_slice(&frame_buf[..n]);
+  }
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Tunnel request stream reset must still fit into the reserved lifecycle headroom.
+  server.provide_stream(StreamRole::Request, StreamId::new(0));
+  server.handle_stream_reset(StreamId::new(0), H3Error::RequestCancelled.code());
+  let mut saw_reset = false;
+  let mut prio_count = 0usize;
+  while let Some(ev) = server.poll_event() {
+    match ev {
+      Event::PriorityUpdate(_) => prio_count += 1,
+      Event::Reset(code) if code == H3Error::RequestCancelled.code() => saw_reset = true,
+      _ => {}
+    }
+  }
+  assert!(prio_count > 0);
+  assert!(
+    saw_reset,
+    "advisory PRIORITY_UPDATE burst must not drop Reset"
+  );
+}

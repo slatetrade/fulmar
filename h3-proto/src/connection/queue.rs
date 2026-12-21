@@ -96,6 +96,25 @@ where
     }
   }
 
+  /// Pushes an advisory item (such as `Event::PriorityUpdate`) while reserving
+  /// headroom for non-advisory lifecycle events (`Established`, `PeerClosed`,
+  /// `Reset`) so a burst of advisory frames cannot starve connection lifecycle
+  /// signals.
+  pub(crate) fn push_advisory(&mut self, item: T) -> Result<(), T> {
+    let capacity = self.slots.as_mut().len();
+    let reserve = if capacity >= 6 {
+      3
+    } else if capacity >= 3 {
+      1
+    } else {
+      0
+    };
+    if self.len >= capacity.saturating_sub(reserve) {
+      return Err(item);
+    }
+    self.push(item)
+  }
+
   /// Pops the front item, or `None` if empty.
   pub(crate) fn pop(&mut self) -> Option<T> {
     if self.len == 0 {

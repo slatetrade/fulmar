@@ -162,3 +162,117 @@ fn goaway_encode_rejects_an_id_past_the_varint_range_and_a_short_buffer() {
     Err(FrameError::Varint(VarintError::Buffer(_)))
   ));
 }
+
+#[test]
+fn origin_and_priority_update_frame_types_decode() {
+  let mut buf = [0u8; 32];
+  for (ty, expected_kind, expected_code, expected_name) in [
+    (FrameType::Origin, FrameKind::Origin, 0x0c, "ORIGIN"),
+    (
+      FrameType::PriorityUpdateRequest,
+      FrameKind::PriorityUpdateRequest,
+      0xf0700,
+      "PRIORITY_UPDATE_REQUEST",
+    ),
+    (
+      FrameType::PriorityUpdatePush,
+      FrameKind::PriorityUpdatePush,
+      0xf0701,
+      "PRIORITY_UPDATE_PUSH",
+    ),
+  ] {
+    assert_eq!(ty.code(), expected_code);
+    assert_eq!(ty.as_str(), expected_name);
+    assert_eq!(expected_kind.as_str(), expected_name);
+    let n = encode_header(ty, 5, &mut buf).unwrap();
+    let (consumed, hdr) = decode_header(&buf[..n]).unwrap();
+    assert_eq!(consumed, n);
+    assert_eq!(hdr.kind(), expected_kind);
+    assert_eq!(hdr.length(), 5);
+  }
+}
+
+#[test]
+fn priority_update_codec_roundtrips_and_validates() {
+  let prio = Priority::new(0, true).unwrap();
+  let mut buf = [0u8; 32];
+
+  // Request stream update (0xf0700).
+  let n = encode_priority_update(PriorityTarget::Request(StreamId::new(8)), prio, &mut buf)
+    .expect("encode request priority update");
+  let (hdr_len, hdr) = decode_header(&buf[..n]).unwrap();
+  assert_eq!(hdr.kind(), FrameKind::PriorityUpdateRequest);
+  assert_eq!(hdr.length(), (n - hdr_len) as u64);
+  let decoded = decode_priority_update(false, &buf[hdr_len..n])
+    .expect("valid")
+    .expect("parsed");
+  assert_eq!(decoded.target(), PriorityTarget::Request(StreamId::new(8)));
+  assert_eq!(decoded.priority(), prio);
+
+  // Push stream update (0xf0701) with default priority (empty field value).
+  let n = encode_priority_update(PriorityTarget::Push(3), Priority::DEFAULT, &mut buf)
+    .expect("encode push priority update");
+  let (hdr_len, hdr) = decode_header(&buf[..n]).unwrap();
+  assert_eq!(hdr.kind(), FrameKind::PriorityUpdatePush);
+  let decoded = decode_priority_update(true, &buf[hdr_len..n])
+    .expect("valid")
+    .expect("parsed");
+  assert_eq!(decoded.target(), PriorityTarget::Push(3));
+  assert_eq!(decoded.priority(), Priority::DEFAULT);
+
+  // Empty payload or truncated element ID -> FrameError.
+  assert_eq!(decode_priority_update(false, &[]), Err(H3Error::FrameError));
+  assert_eq!(
+    decode_priority_update(false, &[0x40]),
+    Err(H3Error::FrameError)
+  );
+  // Non-client-bidi request stream ID -> IdError.
+  for bad_id in [1u8, 2, 3, 5] {
+    assert_eq!(
+      decode_priority_update(false, &[bad_id, b'u', b'=', b'1']),
+      Err(H3Error::IdError)
+    );
+  }
+  // Malformed Priority Field Value -> Ok(None) (ignored per RFC 9218 §7.1).
+  assert_eq!(decode_priority_update(false, b"\x04u=1,"), Ok(None));
+  // Out-of-range urgency ignored, valid incremental kept.
+  let partial = decode_priority_update(false, b"\x04u=9, i")
+    .unwrap()
+    .unwrap();
+  assert_eq!(partial.priority(), Priority::new(3, true).unwrap());
+}
+
+mod properties {
+  use super::*;
+  use proptest::prelude::*;
+
+  proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 8 } else { 64 }))]
+
+    #[test]
+    fn priority_update_roundtrip(
+      stream_index in 0u64..=(crate::varint::MAX >> 2),
+      urgency in 0u8..=7,
+      incremental in any::<bool>(),
+    ) {
+      let id = StreamId::new(stream_index << 2);
+      let prio = Priority::new(urgency, incremental).unwrap();
+      let mut buf = [0u8; 32];
+      let n = encode_priority_update(PriorityTarget::Request(id), prio, &mut buf).unwrap();
+      let (hdr_len, hdr) = decode_header(&buf[..n]).unwrap();
+      prop_assert_eq!(hdr.kind(), FrameKind::PriorityUpdateRequest);
+      prop_assert_eq!(hdr.length(), (n - hdr_len) as u64);
+      let decoded = decode_priority_update(false, &buf[hdr_len..n]).unwrap().unwrap();
+      prop_assert_eq!(decoded.target(), PriorityTarget::Request(id));
+      prop_assert_eq!(decoded.priority(), prio);
+    }
+
+    #[test]
+    fn decode_priority_update_arbitrary_bytes_never_panics(
+      push in any::<bool>(),
+      bytes in proptest::collection::vec(any::<u8>(), 0..=128),
+    ) {
+      let _ = decode_priority_update(push, &bytes);
+    }
+  }
+}

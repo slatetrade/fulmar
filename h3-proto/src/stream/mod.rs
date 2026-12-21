@@ -712,6 +712,9 @@ where
                     | FrameKind::CancelPush
                     | FrameKind::GoAway
                     | FrameKind::MaxPushId
+                    | FrameKind::Origin
+                    | FrameKind::PriorityUpdateRequest
+                    | FrameKind::PriorityUpdatePush
                     | FrameKind::Reserved,
                   ) => {
                     return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));

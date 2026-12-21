@@ -271,3 +271,37 @@ fn transmit_debug_prints_lengths_and_no_frame_bytes() {
     "Transmit { kind: ResetStream { id: StreamId(4), code: 270 }, len: 0, seg_count: 1, fin: false, .. }"
   );
 }
+
+#[test]
+fn origin_and_priority_update_events_are_compact_and_fallible() {
+  use http_semantics::priority::Priority;
+
+  assert_eq!(core::mem::size_of::<Event>(), 16);
+
+  let info = OriginInfo::new(2, 40);
+  assert_eq!(info.count(), 2);
+  assert_eq!(info.encoded_len(), 40);
+  assert!(!info.is_empty());
+  assert!(OriginInfo::new(0, 0).is_empty());
+
+  let ev = Event::Origin(info);
+  assert!(ev.is_origin());
+  assert_eq!(ev.try_unwrap_origin().ok(), Some(info));
+
+  let prio = Priority::new(1, true).expect("valid priority");
+  let req_upd = PriorityUpdate::for_request(StreamId::new(4), prio);
+  assert!(req_upd.is_request());
+  assert!(!req_upd.is_push());
+  assert_eq!(req_upd.target(), PriorityTarget::Request(StreamId::new(4)));
+  assert_eq!(req_upd.priority(), prio);
+
+  let push_upd = PriorityUpdate::for_push(9, prio);
+  assert!(push_upd.is_push());
+  assert!(!push_upd.is_request());
+  assert_eq!(push_upd.target(), PriorityTarget::Push(9));
+  assert_eq!(push_upd.priority(), prio);
+
+  let pev = Event::PriorityUpdate(req_upd);
+  assert!(pev.is_priority_update());
+  assert_eq!(pev.try_unwrap_priority_update().ok(), Some(req_upd));
+}
