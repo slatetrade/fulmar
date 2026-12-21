@@ -624,9 +624,9 @@ impl PrioritizedIdleSet {
 
 /// Bounded closed-stream classification history preserving `ResetLocalWhileOpen`
 /// entries preferentially and recording per-initiator eviction watermarks so
-/// > 64 closes never trigger false fatal `STREAM_CLOSED` errors on racing
-/// frames permitted by RFC 9113 §5.1 / §6.9 without masking idle streams of the
-/// opposite initiator parity.
+/// more than 64 closes never trigger false fatal `STREAM_CLOSED` errors on
+/// racing frames permitted by RFC 9113 §5.1 / §6.9 without masking idle streams
+/// of the opposite initiator parity.
 #[derive(Debug, Copy, Clone)]
 struct ClosedHistory {
   entries: [Option<(StreamId, ClosedReason)>; CLOSED_HISTORY_CAP],
@@ -738,7 +738,8 @@ impl ClosedHistory {
 
   /// Returns `true` when `id` may correspond to an earlier locally reset
   /// (`ResetLocalWhileOpen`) stream of the same initiator parity evicted after
-  /// > 64 resets, requiring conservative RFC 9113 §5.1 minimal processing.
+  /// more than 64 resets, requiring conservative RFC 9113 §5.1 minimal
+  /// processing.
   #[inline]
   const fn may_be_evicted_local_reset(&self, id: StreamId) -> bool {
     if id.is_client_initiated() {
