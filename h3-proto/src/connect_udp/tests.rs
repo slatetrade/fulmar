@@ -17,12 +17,13 @@ fn connect_udp_request_and_response_validation() {
     validate_connect_udp_request(valid_req[..5].iter().copied()),
     Ok(())
   );
-  // RFC 9110 §4.2.3: HTTP/HTTPS schemes are case-insensitive; other schemes rejected.
-  for scheme in ["HTTPS", "HtTp"] {
+  // RFC 9110 §4.2.3 & §16.7: HTTP/HTTPS schemes and Upgrade Tokens (:protocol)
+  // are case-insensitive; other schemes rejected.
+  for (scheme, proto) in [("HTTPS", "Connect-UDP"), ("HtTp", "CONNECT-UDP")] {
     assert_eq!(
       validate_connect_udp_request([
         (":method", "CONNECT"),
-        (":protocol", "connect-udp"),
+        (":protocol", proto),
         (":scheme", scheme),
         (":authority", "proxy.example"),
         (":path", "/.well-known/masque/udp/192.0.2.6/443/"),

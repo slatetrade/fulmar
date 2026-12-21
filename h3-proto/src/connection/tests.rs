@@ -17033,7 +17033,7 @@ fn h3_tunnel_allows_optimistic_capsules_for_connect_udp_and_ip_only() {
 
   let udp_req: &[(&str, &str)] = &[
     (":method", "CONNECT"),
-    (":protocol", "connect-udp"),
+    (":protocol", "Connect-UDP"),
     (":scheme", "https"),
     (":authority", "proxy.example"),
     (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
@@ -17041,7 +17041,7 @@ fn h3_tunnel_allows_optimistic_capsules_for_connect_udp_and_ip_only() {
   ];
   let ip_req: &[(&str, &str)] = &[
     (":method", "CONNECT"),
-    (":protocol", "connect-ip"),
+    (":protocol", "Connect-IP"),
     (":scheme", "https"),
     (":authority", "vpn.example"),
     (":path", "/ip"),

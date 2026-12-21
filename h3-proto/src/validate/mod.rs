@@ -328,7 +328,9 @@ fn record_pseudo(scan: &mut Scan, name: &str, value: &str) {
     ),
     "protocol" => set_once_value(
       &mut scan.protocol,
-      if value == crate::connect_udp::PROTOCOL || value == crate::connect_ip::PROTOCOL {
+      if value.eq_ignore_ascii_case(crate::connect_udp::PROTOCOL)
+        || value.eq_ignore_ascii_case(crate::connect_ip::PROTOCOL)
+      {
         ProtocolKind::Datagram
       } else {
         ProtocolKind::Other

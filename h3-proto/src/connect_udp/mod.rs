@@ -148,7 +148,7 @@ where
     }
     match name {
       ":method" => is_connect = value == "CONNECT",
-      ":protocol" => protocol_ok = value == PROTOCOL,
+      ":protocol" => protocol_ok = value.eq_ignore_ascii_case(PROTOCOL),
       ":scheme" => {
         scheme_ok = value.eq_ignore_ascii_case("https") || value.eq_ignore_ascii_case("http");
       }
