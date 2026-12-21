@@ -88,9 +88,8 @@ fn target_bytes(t: Target<'_>) -> &[u8] {
   match t {
     Target::Origin { path_and_query } => path_and_query.as_bytes(),
     Target::Absolute { uri } => uri.as_bytes(),
-    Target::Authority { authority } => authority.as_bytes(),
+    Target::Authority { host_port } => host_port.as_bytes(),
     Target::Asterisk => b"*",
-    _ => b"",
   }
 }
 
@@ -98,7 +97,6 @@ fn version_minor(v: Version) -> u8 {
   match v {
     Version::Http11 => 1,
     Version::Http10 => 0,
-    _ => 255,
   }
 }
 
