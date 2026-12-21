@@ -26,7 +26,8 @@
 //! `grammar::comment_end`, `range::AcceptRanges`,
 //! `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide`,
 //! `forwarding::via`, `te::SenderTe`, `grammar::is_valid_authority`,
-//! `grammar::is_valid_path_and_query` and `grammar::is_valid_query` are each
+//! `grammar::is_valid_path_and_query`, `grammar::is_valid_query`,
+//! `priority::Priority::parse`, and `priority::Priority::format_into` are each
 //! link-checked via `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list
 //! walk, whose cursors run over
 //! borrowed field lines the caller supplies, whose member boundaries cross the
@@ -250,6 +251,7 @@ use http_semantics::{
     Acceptability, Direction, VaryMember, accept_charset, accept_encoding, accept_language,
     encoding_acceptability, vary,
   },
+  priority::{MAX_ENCODED_LEN, Priority},
   range::{AcceptRanges, ContentRange, RangesSpecifier, Resolved, multipart::ByteRangesReader},
   retry_after::{RetryAfter, RetryAfterError, parse_retry_after_from},
   te::{SenderTe, TeError},
@@ -3292,6 +3294,66 @@ fn target_validators_are_panic_free() {
   for s in ["a#", "a b", "a%4", "a%ZZ", "[::1]:80"] {
     assert!(!shim_is_valid_query(black_box(s)), "{s}");
   }
+}
+
+// ── RFC 9218 priority parser and formatter ───────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `priority::Priority::parse` and `priority::Priority::parse_lenient`
+  /// — the RFC 8941 Structured Field Dictionary reader for RFC 9218 priority.
+  fn shim_priority_parse(input: &[u8]) -> u8 {
+    let lenient = Priority::parse_lenient(input);
+    match Priority::parse(input) {
+      Ok(p) => p.urgency().wrapping_shl(1) | u8::from(p.incremental()),
+      Err(_) => lenient.urgency(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `priority::Priority::new` and `priority::Priority::format_into`
+  /// — canonical zero-allocation RFC 9218 priority encoding.
+  fn shim_priority_format(urgency: u8, incremental: bool, out: &mut [u8]) -> usize {
+    match Priority::new(urgency, incremental) {
+      Ok(p) => p.format_into(out).unwrap_or(0),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn priority_is_panic_free() {
+  for input in [
+    b"".as_slice(),
+    b"u=0, i",
+    b"u=7, i=?0",
+    b"u=1;p=\"a\\\\b\", x=(1 :YWJj: tok -12.345), i",
+    b"u=9, u=2, i=1, i=?1",
+    b"u=1,",
+    b"u=\"unterminated",
+    b"\xff",
+  ] {
+    assert!(shim_priority_parse(black_box(input)) <= 15);
+  }
+
+  let mut buf = [0u8; MAX_ENCODED_LEN];
+  assert_eq!(
+    shim_priority_format(black_box(0), black_box(true), black_box(&mut buf[..])),
+    6
+  );
+  assert_eq!(
+    shim_priority_format(black_box(3), black_box(false), black_box(&mut buf[..])),
+    0
+  );
+  assert_eq!(
+    shim_priority_format(black_box(8), black_box(true), black_box(&mut buf[..])),
+    0
+  );
+  let mut tiny = [0u8; 2];
+  assert_eq!(
+    shim_priority_format(black_box(1), black_box(true), black_box(&mut tiny[..])),
+    0
+  );
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

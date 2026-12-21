@@ -49,6 +49,7 @@ pub mod media;
 pub mod method;
 pub mod multipart;
 pub mod negotiation;
+pub mod priority;
 pub mod range;
 pub mod retry_after;
 pub mod status;
