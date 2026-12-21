@@ -2011,7 +2011,29 @@ impl<B> ControlState<'_, B> {
                 region.rotate_left(rm_width);
                 let body_src = new_p_len.saturating_add(2);
                 let body_end = body_src.saturating_add(pref);
-                if body_end <= p_len {
+                let alt_owner = if pref > 0
+                  && let Some(surviving) = payload.get(..new_p_len)
+                  && let Some(pref_slice) = payload.get(body_src..body_end)
+                {
+                  find_origin_prefix_owner(surviving, pref_slice)
+                } else {
+                  None
+                };
+                if let Some(alt_idx) = alt_owner {
+                  let suf_src_end = p_len.saturating_add(suf_scratch);
+                  if suf_scratch > 0 && suf_src_end <= cap {
+                    payload.copy_within(p_len..suf_src_end, new_p_len);
+                  }
+                  let free = new_slack.saturating_sub(suf_scratch);
+                  pull_origin_hdr_spill(
+                    payload,
+                    new_p_len.saturating_add(suf_scratch),
+                    free,
+                    hdr_buf,
+                    suf_hdr,
+                  );
+                  *src_idx = alt_idx;
+                } else if body_end <= p_len {
                   if pref > 0 {
                     payload.copy_within(body_src..body_end, new_p_len);
                   }
@@ -2293,26 +2315,10 @@ impl<B> ControlState<'_, B> {
                   let cur_pos = usize::from(entry_pos).saturating_add(offset);
                   let next_dup_mask = narrow_origin_prefix_mask(retained, dup_mask, cur_pos, b);
                   if src_idx == ORIGIN_STAGE_DIRECT {
-                    if let Some(dst) = scratch.get_mut(cur_pos) {
-                      *dst = b;
-                    } else if cur_pos == scratch.len() && next_dup_mask != 0 {
-                      if let Ok(idx) = u8::try_from(next_dup_mask.trailing_zeros())
-                        && let Ok(next_len) = u16::try_from(cur_pos.saturating_add(1))
-                      {
+                    if cur_pos == 0 && next_dup_mask != 0 {
+                      if let Ok(idx) = u8::try_from(next_dup_mask.trailing_zeros()) {
                         src_idx = idx;
-                        prefix_len = next_len;
-                      } else {
-                        src_idx = ORIGIN_STAGE_LOST;
-                      }
-                    } else if cur_pos == scratch.len() && dup_mask != 0 {
-                      if let Ok(idx) = u8::try_from(dup_mask.trailing_zeros())
-                        && let Ok(pref_len) = u16::try_from(cur_pos)
-                      {
-                        src_idx = idx;
-                        prefix_len = pref_len;
-                        if !write_origin_spill_byte(scratch, hdr_buf, 0, b) {
-                          src_idx = ORIGIN_STAGE_LOST;
-                        }
+                        prefix_len = 1;
                       } else {
                         src_idx = ORIGIN_STAGE_LOST;
                       }
@@ -7406,6 +7412,28 @@ fn pull_origin_hdr_spill(
   if pull < in_hdr && in_hdr <= hdr_buf.len() {
     hdr_buf.copy_within(pull..in_hdr, 0);
   }
+}
+
+/// Returns the index (`0..64`) of the first retained entry in `retained` whose
+/// body begins with `prefix`, or `None` if no surviving entry shares it.
+fn find_origin_prefix_owner(retained: &[u8], prefix: &[u8]) -> Option<u8> {
+  if prefix.is_empty() {
+    return None;
+  }
+  let mut walk = 0usize;
+  let mut cur_idx = 0u32;
+  while walk < retained.len() {
+    let rest = retained.get(walk..).unwrap_or(&[]);
+    let Ok((consumed, entry)) = origin::decode_origin_entry(rest) else {
+      break;
+    };
+    if entry.get(..prefix.len()) == Some(prefix) {
+      return u8::try_from(cur_idx).ok();
+    }
+    walk = walk.saturating_add(consumed);
+    cur_idx = cur_idx.saturating_add(1);
+  }
+  None
 }
 
 /// Returns the byte offset of the `target_idx`-th `[u16 BE len][bytes]` record

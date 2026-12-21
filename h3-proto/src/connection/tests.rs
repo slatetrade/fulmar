@@ -15791,6 +15791,176 @@ fn origin_divergent_suffix_recovers_before_and_after_421_on_16b_and_1024b_buffer
 }
 
 #[test]
+fn origin_early_divergence_before_scratch_fills_recovers_on_40b_52b_and_1024b_buffers() {
+  let mut scratch = [0u8; 256];
+  let mut fbuf = [0u8; 1040];
+
+  let retained_old = "https://abcdefgh1234567890.com"; // 30B body (32B encoded)
+  let incoming_new = "https://abcdefghabcdefghijklmnopqr.xyz"; // 38B body (40B encoded)
+  let n_old = origin::encode_origin_frame([retained_old], &mut fbuf).unwrap();
+  let old_frame = fbuf[..n_old].to_vec();
+  let n_new = origin::encode_origin_frame([incoming_new], &mut fbuf).unwrap();
+  let new_frame = fbuf[..n_new].to_vec();
+  // 2B frame hdr + 2B entry len + 37B body (leaving final `'z'` after 421).
+  let split = 41usize;
+
+  // 1) Both 40B (tight) and 52B (20B slack > 16B divergence offset) buffers must succeed.
+  for buf_cap in [40usize, 52usize] {
+    let mut req_buf = std::vec![0u8; HDR_CAP];
+    let mut ctrl_buf = std::vec![0u8; buf_cap];
+    let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+    let mut event_slots = [None; 8];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+    let mut client = BorrowedConnection::<Client, General>::with_buffers(
+      &mut req_buf[..],
+      &mut ctrl_buf[..],
+      &mut tx_buf[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+    );
+    client.start().unwrap();
+    let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+    init.extend_from_slice(&old_frame);
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &init, &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    let _ = client.poll_event();
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &new_frame[..split], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(client.remove_peer_origin(retained_old));
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &new_frame[split..], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(
+      !client.is_failed(),
+      "early divergence recovery failed on {buf_cap}B control buffer"
+    );
+    assert_eq!(
+      client.poll_event(),
+      Some(Event::Origin(OriginInfo::new(1, 40)))
+    );
+    let origins: Vec<&str> = client.peer_origins().unwrap().collect();
+    assert_eq!(origins, [incoming_new]);
+  }
+
+  // 2) Default 1024B buffer with 972B of extra origins (60 x 16B = 960B + 1 x 12B = 12B)
+  //    + retained_old (32B) = 1004B (20B slack): exact 1024B equivalent of the 52B case.
+  let mut names = Vec::new();
+  for i in 0..60u8 {
+    names.push(std::format!("https://s{i:02}.uk")); // 14B body + 2B len = 16B (60 * 16 = 960B)
+  }
+  names.push(std::string::String::from("https://bb")); // 10B body + 2B len = 12B (total 972B)
+  names.push(std::string::String::from(retained_old)); // 32B (total 1004B, slack 20B)
+  let n_init = origin::encode_origin_frame(names.iter().map(String::as_str), &mut fbuf).unwrap();
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+  init.extend_from_slice(&fbuf[..n_init]);
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &init, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(62, 1004)))
+  );
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &new_frame[..split], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(client.remove_peer_origin(retained_old));
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &new_frame[split..], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(62, 1012)))
+  );
+  let origins: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(origins.len(), 62);
+  assert_eq!(origins.last().copied(), Some(incoming_new));
+
+  // 3) Surviving prefix-owner handoff across two consecutive 421 removals:
+  //    64B buffer holds two 32B origins sharing `"https://abcdefgh"` (16B);
+  //    incoming entry has 16B shared prefix + 35B suffix (51B body, 53B encoded).
+  let twin_a = "https://abcdefgh1111111111.com"; // 30B (32B)
+  let twin_b = "https://abcdefgh2222222222.com"; // 30B (32B) -> 64B full (0B slack)
+  let long_suffix = "https://abcdefgh0123456789012345678901234567890.uk"; // 50B body (52B encoded)
+  let n_twins = origin::encode_origin_frame([twin_a, twin_b], &mut fbuf).unwrap();
+  let twins_frame = fbuf[..n_twins].to_vec();
+  let n_ls = origin::encode_origin_frame([long_suffix], &mut fbuf).unwrap();
+  let ls_frame = fbuf[..n_ls].to_vec();
+  let mut req_buf = std::vec![0u8; HDR_CAP];
+  let mut ctrl_buf = [0u8; 64];
+  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+  let mut event_slots = [None; 8];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+  let mut c3 = BorrowedConnection::<Client, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  c3.start().unwrap();
+  let mut w3 = Vec::from([0x00u8, 0x04, 0x00]);
+  w3.extend_from_slice(&twins_frame);
+  {
+    let mut f = c3
+      .handle_stream(StreamId::new(3), &w3, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = c3.poll_event();
+  // Feed prefix (16B) + first 16 suffix bytes (fills hdr_buf[0..16]): 2B hdr + 2B len + 32B = 36.
+  {
+    let mut f = c3
+      .handle_stream(StreamId::new(3), &ls_frame[..36], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Remove twin_a -> must hand off prefix ownership to twin_b, freeing full 32B scratch for suffix!
+  assert!(c3.remove_peer_origin(twin_a));
+  // Feed 17 more suffix bytes (bytes 36..53): total 33 suffix bytes -> 32B in scratch + 1B in hdr_buf!
+  {
+    let mut f = c3
+      .handle_stream(StreamId::new(3), &ls_frame[36..53], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Remove twin_b -> materializes 16B prefix + 33B suffix into 64B scratch, then feed final byte!
+  assert!(c3.remove_peer_origin(twin_b));
+  {
+    let mut f = c3
+      .handle_stream(StreamId::new(3), &ls_frame[53..], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!c3.is_failed());
+  assert_eq!(c3.poll_event(), Some(Event::Origin(OriginInfo::new(1, 52))));
+  let r3: Vec<&str> = c3.peer_origins().unwrap().collect();
+  assert_eq!(r3, [long_suffix]);
+}
+
+#[test]
 fn proxy_client_set_ignore_origin_skips_oversized_and_mid_fragment_origin_frames() {
   let mut scratch = [0u8; 256];
   let mut client = Connection::<Client, General>::new();
