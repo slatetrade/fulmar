@@ -18474,8 +18474,8 @@ fn qpack_dynamic_connection_end_to_end_insert_reuse_and_acks() {
 
   let mut sc = [0u8; 4096];
   // Helper: pump all pending transmits from client -> server and server -> client.
-  let pump_both = |client: &mut Connection<Client, General>,
-                   server: &mut Connection<Server, General>,
+  let pump_both = |client: &mut Connection<'_, '_, '_, '_, '_, Client, General>,
+                   server: &mut Connection<'_, '_, '_, '_, '_, Server, General>,
                    sc: &mut [u8]| {
     let mut c_frames_count = 0usize;
     let mut s_frames_count = 0usize;

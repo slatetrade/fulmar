@@ -800,6 +800,17 @@ pub struct Frames<
 /// the full validation-vs-observation invariant.
 ///
 /// [`on_headers_decoded`]: RequestFrames::on_headers_decoded
+/// Per-call mode flags passed into `Connection::build_request_frames`.
+#[derive(Clone, Copy)]
+struct RequestFrameFlags {
+  establish_on_response: bool,
+  needs_request: bool,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  use_replay: bool,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  deferred_fin: bool,
+}
+
 struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   drain_on_drop: fn(&mut RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf>),
   items: crate::stream::Items<'a, 'req, ReqBuf>,
@@ -1458,10 +1469,10 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
           }
         } else {
           *self.peer_closed = true;
-          if self.send_closed || (self.is_push && self.is_client) {
-            if let Some(decoder) = self.qpack_dec.as_deref_mut() {
-              decoder.deferred_retire.push((self.id, self.is_push));
-            }
+          if (self.send_closed || (self.is_push && self.is_client))
+            && let Some(decoder) = self.qpack_dec.as_deref_mut()
+          {
+            decoder.deferred_retire.push((self.id, self.is_push));
           }
         }
       }
@@ -6199,20 +6210,16 @@ where
     EventBuf: AsMut<[Option<Event>]>,
   {
     let is_client = Ro::IS_CLIENT;
-    let establish_on_response = is_client;
-    let needs_request = !is_client && !observed;
+    let flags = RequestFrameFlags {
+      establish_on_response: is_client,
+      needs_request: !is_client && !observed,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      use_replay,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      deferred_fin,
+    };
     Ok(Frames {
-      inner: self.build_request_frames(
-        id,
-        bytes,
-        scratch,
-        establish_on_response,
-        needs_request,
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        use_replay,
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        deferred_fin,
-      ),
+      inner: self.build_request_frames(id, bytes, scratch, flags),
     })
   }
 
@@ -6227,16 +6234,21 @@ where
     id: StreamId,
     bytes: &'a [u8],
     scratch: &'a mut [u8],
-    establish_on_response: bool,
-    needs_request: bool,
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] use_replay: bool,
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] deferred_fin: bool,
+    flags: RequestFrameFlags,
   ) -> Option<RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf>>
   where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
     let is_client = Ro::IS_CLIENT;
+    let RequestFrameFlags {
+      establish_on_response,
+      needs_request,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      use_replay,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      deferred_fin,
+    } = flags;
     // Destructure `self` into disjoint field borrows: the per-stream FSM + markers come
     // from the looked-up entry in `streams` (one field), the rest are distinct
     // connection-shared fields, so all the carrier's borrows are disjoint.
@@ -6360,17 +6372,15 @@ where
     ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
-    if let Some(mut rf) = self.build_request_frames(
-      id,
-      bytes,
-      scratch,
-      false,
-      false,
+    let flags = RequestFrameFlags {
+      establish_on_response: false,
+      needs_request: false,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       use_replay,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       deferred_fin,
-    ) {
+    };
+    if let Some(mut rf) = self.build_request_frames(id, bytes, scratch, flags) {
       rf.drain_for_errors();
     }
   }
