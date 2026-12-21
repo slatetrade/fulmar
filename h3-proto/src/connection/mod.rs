@@ -8164,16 +8164,16 @@ where
         #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         UniState::Classified(UniRole::PushStream) => {}
       }
-      return;
-    }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if !is_fin && Ro::IS_CLIENT && self.client_push_enabled() && is_server_uni(id.get()) {
-      // QUIC can deliver RESET_STREAM for a server-initiated uni stream before
-      // any bytes reach the client (no `uni` slot yet). When push is enabled,
-      // the stream may have carried dynamic push headers, so emit Stream
-      // Cancellation (RFC 9204 §2.2.2.2). Local and known critical streams were
-      // already filtered out by `role_of` and `take_uni_state` above.
-      self.qpack_cancel_inbound_stream(id);
+    } else {
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      if !is_fin && Ro::IS_CLIENT && self.client_push_enabled() && is_server_uni(id.get()) {
+        // QUIC can deliver RESET_STREAM for a server-initiated uni stream before
+        // any bytes reach the client (no `uni` slot yet). When push is enabled,
+        // the stream may have carried dynamic push headers, so emit Stream
+        // Cancellation (RFC 9204 §2.2.2.2). Local and known critical streams were
+        // already filtered out by `role_of` and `take_uni_state` above.
+        self.qpack_cancel_inbound_stream(id);
+      }
     }
     // Otherwise `id` is unknown / untracked: ignore it (no panic).
   }
