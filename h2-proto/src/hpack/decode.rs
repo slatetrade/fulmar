@@ -61,12 +61,38 @@ enum HuffOutcome {
 }
 
 enum Scratch<'s> {
-  Fixed(&'s mut [u8]),
+  Fixed {
+    buf: &'s mut [u8],
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    idle_heap: Option<&'s mut std::vec::Vec<u8>>,
+  },
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   Growable(&'s mut std::vec::Vec<u8>),
 }
 
-impl Scratch<'_> {
+impl<'s> Scratch<'s> {
+  #[cfg(any(
+    test,
+    not(any(feature = "alloc", feature = "std", feature = "no-atomic"))
+  ))]
+  #[inline]
+  const fn fixed(buf: &'s mut [u8]) -> Self {
+    Self::Fixed {
+      buf,
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      idle_heap: None,
+    }
+  }
+
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  const fn fixed_with_idle(buf: &'s mut [u8], idle_heap: &'s mut std::vec::Vec<u8>) -> Self {
+    Self::Fixed {
+      buf,
+      idle_heap: Some(idle_heap),
+    }
+  }
+
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   #[inline]
   const fn is_growable(&self) -> bool {
@@ -76,7 +102,7 @@ impl Scratch<'_> {
   #[inline]
   fn as_slice(&self) -> &[u8] {
     match self {
-      Self::Fixed(buf) => buf,
+      Self::Fixed { buf, .. } => buf,
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       Self::Growable(vec) => vec.as_slice(),
     }
@@ -93,7 +119,7 @@ impl Scratch<'_> {
           cur_len,
         )))?;
     match self {
-      Self::Fixed(buf) => {
+      Self::Fixed { buf, .. } => {
         let have = buf.len();
         let Some(rest) = buf.get_mut(offset..) else {
           return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
@@ -149,7 +175,7 @@ impl Scratch<'_> {
     exact_growth: bool,
   ) -> Result<HuffOutcome, HpackError> {
     match self {
-      Self::Fixed(buf) => {
+      Self::Fixed { buf, .. } => {
         let _ = exact_growth;
         let have = buf.len();
         let tail = buf.get_mut(offset..).unwrap_or(&mut []);
@@ -693,7 +719,10 @@ impl<'a> Decoder<'a> {
   where
     F: FnMut(HeaderField<'_>),
   {
-    let mut fixed = Scratch::Fixed(scratch);
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    let mut fixed = Scratch::fixed_with_idle(scratch, &mut self.scratch);
+    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+    let mut fixed = Scratch::fixed(scratch);
     self.core.decode(block, &mut fixed, on_field)
   }
 }
@@ -1171,11 +1200,48 @@ impl DecoderCore<'_> {
               }
             };
             #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-            if let Err(HpackError::TableCapacityExceeded) = insert_res
-              && let Scratch::Growable(vec) = scratch
-              && self.retry_index_with_exact_scratch(vec, name_replay, val_replay, &mut on_field)?
-            {
-              continue;
+            if let Err(HpackError::TableCapacityExceeded) = insert_res {
+              match scratch {
+                Scratch::Growable(vec) => {
+                  if self.retry_index_with_exact_scratch(
+                    vec,
+                    name_replay,
+                    val_replay,
+                    &mut on_field,
+                  )? {
+                    continue;
+                  }
+                }
+                Scratch::Fixed {
+                  buf,
+                  idle_heap: Some(idle),
+                } if idle.capacity() > 0 => {
+                  **idle = std::vec::Vec::new();
+                  self.table.reclaim_slack();
+                  let scratch_slice: &[u8] = buf;
+                  let val_slice = match val_src {
+                    ValSrc::Block(b) => b,
+                    ValSrc::Scratch(off, len) => scratch_slice
+                      .get(off..off.saturating_add(len))
+                      .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+                        off.saturating_add(len),
+                        scratch_slice.len(),
+                      )))?,
+                  };
+                  let name_slice = match name_src {
+                    NameSrc::Static(s) => s,
+                    NameSrc::Block(b) => b,
+                    NameSrc::Scratch(len) => scratch_slice.get(..len).ok_or(HpackError::Buffer(
+                      BufferTooSmallDetail::new(len, scratch_slice.len()),
+                    ))?,
+                    NameSrc::DynamicIndex(_) => return Err(HpackError::InvalidIndex),
+                  };
+                  self.table.insert(name_slice, val_slice)?;
+                  on_field(HeaderField::new(name_slice, val_slice));
+                  continue;
+                }
+                Scratch::Fixed { .. } => {}
+              }
             }
             insert_res?;
           }
@@ -1461,7 +1527,7 @@ pub(crate) fn check_huffman_overflow_precedence_for_test(
 ) -> bool {
   let mut empty = [0u8; 0];
   let mut one = [0u8; 1];
-  let r0 = Scratch::Fixed(&mut empty).decode_huffman_at(
+  let r0 = Scratch::fixed(&mut empty).decode_huffman_at(
     0,
     raw,
     decoded_list_size,
@@ -1469,7 +1535,7 @@ pub(crate) fn check_huffman_overflow_precedence_for_test(
     max_header_list_size,
     false,
   );
-  let r1 = Scratch::Fixed(&mut one).decode_huffman_at(
+  let r1 = Scratch::fixed(&mut one).decode_huffman_at(
     0,
     raw,
     decoded_list_size,
