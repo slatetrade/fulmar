@@ -496,6 +496,90 @@ impl<'a> DynamicTable<'a> {
     }
   }
 
+  /// Fallibly compacts live entries and trims speculative slack capacity from
+  /// owned heap storage, releasing both buffers completely when `self.count == 0`.
+  ///
+  /// Shrinks whichever buffer has the smaller live replacement footprint first
+  /// so the smaller replacement fits under tight heap budgets and frees slack
+  /// before trimming the larger buffer. Preserves every live entry and its
+  /// HPACK index even if replacement allocation fails.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[cold]
+  #[inline(never)]
+  pub(crate) fn reclaim_slack(&mut self) {
+    if !matches!(self.storage, TableStorage::Owned { .. }) {
+      return;
+    }
+    if self.count == 0 {
+      self.clear();
+      if let TableStorage::Owned { bytes, meta } = &mut self.storage {
+        *bytes = std::vec::Vec::new();
+        *meta = std::vec::Vec::new();
+      }
+      return;
+    }
+    self.compact();
+    let live_bytes = self.write_pos;
+    let live_count = self.count;
+    if let TableStorage::Owned { bytes, meta } = &mut self.storage {
+      if bytes.len() > live_bytes {
+        bytes.truncate(live_bytes);
+      }
+      if self.head > 0 && self.head < meta.len() {
+        meta.rotate_left(self.head);
+      }
+      self.head = 0;
+      if meta.len() > live_count {
+        meta.truncate(live_count);
+      }
+      let bytes_replacement = live_bytes;
+      let meta_replacement = live_count.saturating_mul(core::mem::size_of::<EntryMeta>());
+      if bytes_replacement <= meta_replacement {
+        super::try_shrink_exact(bytes, live_bytes);
+        super::try_shrink_exact(meta, live_count);
+      } else {
+        super::try_shrink_exact(meta, live_count);
+        super::try_shrink_exact(bytes, live_bytes);
+      }
+    }
+  }
+
+  /// Secures minimum owned heap capacity for an insertion, reclaiming idle or
+  /// speculative slack capacity and re-simulating once if initial minimum
+  /// reservation fails. Preserves all live entries and ring order on error.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  fn ensure_owned_minimums_with_reclaim(
+    &mut self,
+    raw_len: usize,
+    target_size: usize,
+    arena_cap: usize,
+  ) -> Result<InsertSim, HpackError> {
+    let sim = self.simulate_insert(raw_len, target_size)?;
+    let live_count = self.count;
+    let first_ok = if let TableStorage::Owned { bytes, meta } = &mut self.storage {
+      reserve_owned_minimums(bytes, meta, live_count, sim, raw_len, arena_cap).is_ok()
+    } else {
+      return Ok(sim);
+    };
+    if first_ok {
+      return Ok(sim);
+    }
+    // Initial minimum reservation failed on a live table (empty tables already
+    // reclaimed and retried inside `reserve_owned_minimums`): trim slack from
+    // both buffers around live entries, re-simulate against the compacted
+    // offsets, and retry exact minimums once.
+    if live_count > 0 {
+      self.reclaim_slack();
+      let sim2 = self.simulate_insert(raw_len, target_size)?;
+      let live_count2 = self.count;
+      if let TableStorage::Owned { bytes, meta } = &mut self.storage {
+        reserve_owned_minimums(bytes, meta, live_count2, sim2, raw_len, arena_cap)?;
+      }
+      return Ok(sim2);
+    }
+    Err(HpackError::TableCapacityExceeded)
+  }
+
   /// Secures the minimum heap storage needed to insert `(name, value)` without
   /// evicting, mutating live entries, or performing speculative geometric
   /// growth. Used by [`super::Encoder`] to coordinate output-buffer and table
@@ -520,15 +604,11 @@ impl<'a> DynamicTable<'a> {
     let _ = u32::try_from(name.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
     let _ = u32::try_from(value.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
     let target_size = max_usize.saturating_sub(entry_size);
-    let sim = self.simulate_insert(raw_len, target_size)?;
-    let live_count = self.count;
-    if let TableStorage::Owned { bytes, meta } = &mut self.storage {
-      let alloc_limit = usize::try_from(u32::MAX)
-        .unwrap_or(usize::MAX)
-        .min(usize::try_from(isize::MAX).unwrap_or(usize::MAX));
-      let arena_cap = max_usize.saturating_mul(2).min(alloc_limit);
-      reserve_owned_minimums(bytes, meta, live_count, sim, raw_len, arena_cap)?;
-    }
+    let alloc_limit = usize::try_from(u32::MAX)
+      .unwrap_or(usize::MAX)
+      .min(usize::try_from(isize::MAX).unwrap_or(usize::MAX));
+    let arena_cap = max_usize.saturating_mul(2).min(alloc_limit);
+    let _ = self.ensure_owned_minimums_with_reclaim(raw_len, target_size, arena_cap)?;
     Ok(())
   }
 
@@ -561,14 +641,31 @@ impl<'a> DynamicTable<'a> {
     // is exact and avoids `usize::MAX` saturation on 32-bit targets with
     // `max_size == u32::MAX`.
     let target_size = max_usize.saturating_sub(entry_size);
+
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    let alloc_limit = usize::try_from(u32::MAX)
+      .unwrap_or(usize::MAX)
+      .min(usize::try_from(isize::MAX).unwrap_or(usize::MAX));
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    let arena_cap = max_usize.saturating_mul(2).min(alloc_limit);
+
+    // Phase 1 (owned heap): secure minimum required storage for both buffers
+    // (reclaiming idle or speculative slack capacity if needed) before
+    // attempting optional geometric growth.
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    let sim = if matches!(self.storage, TableStorage::Owned { .. }) {
+      self.ensure_owned_minimums_with_reclaim(raw_len, target_size, arena_cap)?
+    } else {
+      self.simulate_insert(raw_len, target_size)?
+    };
+    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
     let sim = self.simulate_insert(raw_len, target_size)?;
+
     let InsertSim {
       sim_count,
       sim_write_pos,
       compacted_end,
     } = sim;
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    let live_count = self.count;
 
     #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
     let mut meta_target: Option<usize> = None;
@@ -592,21 +689,9 @@ impl<'a> DynamicTable<'a> {
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       TableStorage::Owned { bytes, meta } => {
-        // Bound the owned arena to both `u32::MAX` (for `EntryMeta::name_offset`)
-        // and `isize::MAX` (for `Vec` allocation representability on 32-bit).
-        let alloc_limit = usize::try_from(u32::MAX)
-          .unwrap_or(usize::MAX)
-          .min(usize::try_from(isize::MAX).unwrap_or(usize::MAX));
-        let arena_cap = max_usize.saturating_mul(2).min(alloc_limit);
-
-        // Phase 1: secure minimum required storage for both buffers (reclaiming
-        // any retained idle capacity if `live_count == 0`) before attempting
-        // optional geometric growth.
-        reserve_owned_minimums(bytes, meta, live_count, sim, raw_len, arena_cap)?;
-
-        // Phase 2: both minimum requirements are now satisfied; recompute post-
-        // reclaim growth flags and optionally grow geometrically for amortized
-        // O(1) steady-state throughput, falling back to the secured minimums.
+        // Phase 2: both minimum requirements are now satisfied; optionally grow
+        // geometrically for amortized O(1) steady-state throughput, falling
+        // back to the already-secured minimums.
         let min_slots = sim_count.saturating_add(1);
         if sim_count >= meta.len() {
           let max_slots = max_entries_for_size(max_usize);

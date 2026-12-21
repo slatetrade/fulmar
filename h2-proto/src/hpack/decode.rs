@@ -67,6 +67,12 @@ enum Scratch<'s> {
 }
 
 impl Scratch<'_> {
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  const fn is_growable(&self) -> bool {
+    matches!(self, Self::Growable(_))
+  }
+
   #[inline]
   fn as_slice(&self) -> &[u8] {
     match self {
@@ -101,8 +107,8 @@ impl Scratch<'_> {
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       Self::Growable(vec) => {
         if let Err(err) = super::try_resize_amortized(vec, needed, 0) {
-          if offset == 0 && vec.capacity() > 0 {
-            *vec = std::vec::Vec::new();
+          if offset == 0 && vec.capacity() > 0 && needed > vec.capacity() {
+            **vec = std::vec::Vec::new();
             super::try_resize_exact(vec, needed, 0)?;
           } else {
             return Err(err);
@@ -234,10 +240,11 @@ impl Scratch<'_> {
           if let HuffOutcome::ScratchTooSmall { decoded_len, .. } = outcome
             && let Some(exact_end) = offset.checked_add(decoded_len)
           {
-            let drop_stale = offset == 0 && vec.capacity() > 0;
-            if drop_stale || maybe_target.is_none_or(|t| exact_end < t) {
+            let fits_existing = exact_end <= vec.capacity();
+            let drop_stale = offset == 0 && vec.capacity() > 0 && !fits_existing;
+            if fits_existing || drop_stale || maybe_target.is_none_or(|t| exact_end < t) {
               if drop_stale {
-                *vec = std::vec::Vec::new();
+                **vec = std::vec::Vec::new();
               }
               if super::try_resize_exact(vec, exact_end, 0).is_ok()
                 && let Some(slice) = vec.get_mut(offset..exact_end)
@@ -763,13 +770,29 @@ impl DecoderCore<'_> {
             .get(str_consumed..)
             .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
           if is_huff {
-            match scratch.decode_huffman_at(
+            let huff_outcome = scratch.decode_huffman_at(
               0,
               raw_name,
               decoded_list_size,
               0,
               self.max_header_list_size,
-            )? {
+            )?;
+            #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+            let huff_outcome = if matches!(huff_outcome, HuffOutcome::ScratchTooSmall { .. })
+              && scratch.is_growable()
+            {
+              self.table.reclaim_slack();
+              scratch.decode_huffman_at(
+                0,
+                raw_name,
+                decoded_list_size,
+                0,
+                self.max_header_list_size,
+              )?
+            } else {
+              huff_outcome
+            };
+            match huff_outcome {
               HuffOutcome::Fit(n) => {
                 scratch_used = n;
                 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -832,7 +855,18 @@ impl DecoderCore<'_> {
                   None,
                 ));
               }
-              match scratch.copy_at(0, d_name) {
+              let copy_res = scratch.copy_at(0, d_name);
+              #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+              let copy_res =
+                if matches!(copy_res, Err(HpackError::Buffer(_))) && scratch.is_growable() {
+                  self.table.reclaim_slack();
+                  let (d_name_retry, _) =
+                    self.table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
+                  scratch.copy_at(0, d_name_retry)
+                } else {
+                  copy_res
+                };
+              match copy_res {
                 Ok(copied) => {
                   scratch_used = copied;
                   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -869,13 +903,29 @@ impl DecoderCore<'_> {
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         let val_replay;
         let (val_src, val_len) = if val_huff {
-          match scratch.decode_huffman_at(
+          let val_outcome = scratch.decode_huffman_at(
             scratch_used,
             raw_val,
             decoded_list_size,
             name_len,
             self.max_header_list_size,
-          )? {
+          )?;
+          #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+          let val_outcome = if matches!(val_outcome, HuffOutcome::ScratchTooSmall { .. })
+            && scratch.is_growable()
+          {
+            self.table.reclaim_slack();
+            scratch.decode_huffman_at(
+              scratch_used,
+              raw_val,
+              decoded_list_size,
+              name_len,
+              self.max_header_list_size,
+            )?
+          } else {
+            val_outcome
+          };
+          match val_outcome {
             HuffOutcome::Fit(n) => {
               #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
               {

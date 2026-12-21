@@ -155,16 +155,28 @@ cfg_heap! {
       // When this field inserts into the dynamic table and `out` needs to grow,
       // secure minimum table storage BEFORE attempting amortized `out` growth
       // so speculative output doubling cannot starve the same field's table
-      // insertion on constrained heaps (and release empty table reservations if
-      // `out` still cannot fit).
+      // insertion on constrained heaps. If `out` growth still fails, reclaim
+      // dispensable slack from the table (preserving live entries and pending
+      // updates) and retry coordinated exact minimums once before failing.
       if did_insert && end > out.capacity() {
         self.table.reserve_min_for_insert(name, value)?;
-        if let Err(err) = super::try_resize_amortized(out, end, 0) {
-          self.table.release_if_empty();
-          return Err(err);
+        if super::try_resize_amortized(out, end, 0).is_err() {
+          self.table.reclaim_slack();
+          if start == 0 && out.capacity() > 0 {
+            *out = std::vec::Vec::new();
+          }
+          self.table.reserve_min_for_insert(name, value)?;
+          if let Err(err) = super::try_resize_exact(out, end, 0) {
+            self.table.release_if_empty();
+            return Err(err);
+          }
         }
-      } else {
-        super::try_resize_amortized(out, end, 0)?;
+      } else if super::try_resize_amortized(out, end, 0).is_err() {
+        self.table.reclaim_slack();
+        if start == 0 && out.capacity() > 0 {
+          *out = std::vec::Vec::new();
+        }
+        super::try_resize_exact(out, end, 0)?;
       }
       let have = out.len();
       let Some(dst) = out.get_mut(start..end) else {
@@ -261,7 +273,13 @@ cfg_heap! {
             usize::MAX,
             start,
           )))?;
-        super::try_resize_amortized(out, end, 0)?;
+        if super::try_resize_amortized(out, end, 0).is_err() {
+          self.table.reclaim_slack();
+          if start == 0 && out.capacity() > 0 {
+            *out = std::vec::Vec::new();
+          }
+          super::try_resize_exact(out, end, 0)?;
+        }
         let have = out.len();
         let Some(dst) = out.get_mut(start..end) else {
           out.truncate(start);
