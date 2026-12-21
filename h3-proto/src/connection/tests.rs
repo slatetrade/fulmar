@@ -15961,6 +15961,142 @@ fn origin_early_divergence_before_scratch_fills_recovers_on_40b_52b_and_1024b_bu
 }
 
 #[test]
+fn origin_partial_prefix_handoff_recovers_across_successive_421s_on_40b_to_1024b_buffers() {
+  let mut scratch = [0u8; 256];
+  let mut fbuf = [0u8; 1040];
+
+  let first = "https://a.com"; // 13B body (15B encoded)
+  let second = "https://b.example.com"; // 21B body (23B encoded) -> 38B total
+  let incoming = "https://abcdefghabcdefghijklmnopqr.xyz"; // 38B body (40B encoded)
+  let n_new = origin::encode_origin_frame([incoming], &mut fbuf).unwrap();
+  let new_frame = fbuf[..n_new].to_vec();
+
+  // Test across 40B, 52B, and 64B control buffers (with first removal at body offset 8 and 9,
+  // second removal at body offset 34 -> 4B left).
+  let n_pair = origin::encode_origin_frame([first, second], &mut fbuf).unwrap();
+  let pair_frame = fbuf[..n_pair].to_vec();
+  for buf_cap in [40usize, 52usize, 64usize] {
+    for first_body_off in [8usize, 9usize] {
+      let split1 = 4 + first_body_off; // 2B frame hdr + 2B entry len + body prefix
+      let split2 = 4 + 34; // 34B body fed before removing `second`
+      let mut req_buf = std::vec![0u8; HDR_CAP];
+      let mut ctrl_buf = std::vec![0u8; buf_cap];
+      let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+      let mut event_slots = [None; 8];
+      let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+      let mut client = BorrowedConnection::<Client, General>::with_buffers(
+        &mut req_buf[..],
+        &mut ctrl_buf[..],
+        &mut tx_buf[..],
+        &mut event_slots[..],
+        &mut uni_slots[..],
+      );
+      client.start().unwrap();
+      let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+      init.extend_from_slice(&pair_frame);
+      {
+        let mut f = client
+          .handle_stream(StreamId::new(3), &init, &mut scratch)
+          .unwrap();
+        assert!(f.next().unwrap().is_none());
+      }
+      let _ = client.poll_event();
+      {
+        let mut f = client
+          .handle_stream(StreamId::new(3), &new_frame[..split1], &mut scratch)
+          .unwrap();
+        assert!(f.next().unwrap().is_none());
+      }
+      assert!(client.remove_peer_origin(first));
+      {
+        let mut f = client
+          .handle_stream(StreamId::new(3), &new_frame[split1..split2], &mut scratch)
+          .unwrap();
+        assert!(f.next().unwrap().is_none());
+      }
+      assert!(client.remove_peer_origin(second));
+      {
+        let mut f = client
+          .handle_stream(StreamId::new(3), &new_frame[split2..], &mut scratch)
+          .unwrap();
+        assert!(f.next().unwrap().is_none());
+      }
+      assert!(
+        !client.is_failed(),
+        "partial prefix handoff failed on buf_cap={buf_cap}, off={first_body_off}"
+      );
+      assert_eq!(
+        client.poll_event(),
+        Some(Event::Origin(OriginInfo::new(1, 40)))
+      );
+      let origins: Vec<&str> = client.peer_origins().unwrap().collect();
+      assert_eq!(origins, [incoming]);
+    }
+  }
+
+  // Default 1024B buffer with 41 distinct 24B records (984B) + first (15B) + second (23B) = 1022B
+  // (exact 2B slack matching the 40B case), tested at both offset 8 and offset 9.
+  let mut names = Vec::new();
+  names.push(std::string::String::from(first));
+  names.push(std::string::String::from(second));
+  for i in 0..41u8 {
+    // 22B body (`ws://p00.example00.net`, 0 shared prefix with `https://`) + 2B len = 24B.
+    names.push(std::format!("ws://p{i:02}.example00.net"));
+  }
+  let n_big = origin::encode_origin_frame(names.iter().map(String::as_str), &mut fbuf).unwrap();
+  let big_frame = fbuf[..n_big].to_vec();
+  for first_body_off in [8usize, 9usize] {
+    let split1 = 4 + first_body_off;
+    let split2 = 4 + 34;
+    let mut client = Connection::<Client, General>::new();
+    client.start().unwrap();
+    let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+    init.extend_from_slice(&big_frame);
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &init, &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert_eq!(
+      client.poll_event(),
+      Some(Event::Origin(OriginInfo::new(43, 1022)))
+    );
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &new_frame[..split1], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(client.remove_peer_origin(first));
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &new_frame[split1..split2], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(client.remove_peer_origin(second));
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &new_frame[split2..], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(
+      !client.is_failed(),
+      "1024B partial prefix handoff failed at off={first_body_off}"
+    );
+    assert_eq!(
+      client.poll_event(),
+      Some(Event::Origin(OriginInfo::new(42, 1024)))
+    );
+    let origins: Vec<&str> = client.peer_origins().unwrap().collect();
+    assert_eq!(origins.len(), 42);
+    assert_eq!(origins.last().copied(), Some(incoming));
+  }
+}
+
+#[test]
 fn proxy_client_set_ignore_origin_skips_oversized_and_mid_fragment_origin_frames() {
   let mut scratch = [0u8; 256];
   let mut client = Connection::<Client, General>::new();

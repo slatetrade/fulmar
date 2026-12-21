@@ -2011,37 +2011,26 @@ impl<B> ControlState<'_, B> {
                 region.rotate_left(rm_width);
                 let body_src = new_p_len.saturating_add(2);
                 let body_end = body_src.saturating_add(pref);
-                let alt_owner = if pref > 0
-                  && let Some(surviving) = payload.get(..new_p_len)
-                  && let Some(pref_slice) = payload.get(body_src..body_end)
-                {
-                  find_origin_prefix_owner(surviving, pref_slice)
-                } else {
-                  None
-                };
-                if let Some(alt_idx) = alt_owner {
-                  let suf_src_end = p_len.saturating_add(suf_scratch);
-                  if suf_scratch > 0 && suf_src_end <= cap {
-                    payload.copy_within(p_len..suf_src_end, new_p_len);
-                  }
-                  let free = new_slack.saturating_sub(suf_scratch);
-                  pull_origin_hdr_spill(
-                    payload,
-                    new_p_len.saturating_add(suf_scratch),
-                    free,
-                    hdr_buf,
-                    suf_hdr,
-                  );
-                  *src_idx = alt_idx;
-                } else if body_end <= p_len {
-                  if pref > 0 {
-                    payload.copy_within(body_src..body_end, new_p_len);
+                if body_end <= p_len {
+                  let best_owner = if pref > 0
+                    && let Some(surviving) = payload.get(..new_p_len)
+                    && let Some(pref_slice) = payload.get(body_src..body_end)
+                  {
+                    find_longest_origin_prefix_owner(surviving, pref_slice)
+                  } else {
+                    None
+                  };
+                  let kept_pref = best_owner.map_or(0, |(_, len)| len);
+                  let rem_pref = pref.saturating_sub(kept_pref);
+                  if rem_pref > 0 {
+                    let rem_src = body_src.saturating_add(kept_pref);
+                    payload.copy_within(rem_src..body_end, new_p_len);
                   }
                   let suf_src_end = p_len.saturating_add(suf_scratch);
                   if suf_scratch > 0 && suf_src_end <= cap {
-                    payload.copy_within(p_len..suf_src_end, new_p_len.saturating_add(pref));
+                    payload.copy_within(p_len..suf_src_end, new_p_len.saturating_add(rem_pref));
                   }
-                  let in_scratch = pref.saturating_add(suf_scratch);
+                  let in_scratch = rem_pref.saturating_add(suf_scratch);
                   let free = new_slack.saturating_sub(in_scratch);
                   pull_origin_hdr_spill(
                     payload,
@@ -2050,8 +2039,15 @@ impl<B> ControlState<'_, B> {
                     hdr_buf,
                     suf_hdr,
                   );
-                  *src_idx = ORIGIN_STAGE_DIRECT;
-                  *prefix_len = 0;
+                  if let Some((alt_idx, alt_len)) = best_owner
+                    && let Ok(alt_len_u16) = u16::try_from(alt_len)
+                  {
+                    *src_idx = alt_idx;
+                    *prefix_len = alt_len_u16;
+                  } else {
+                    *src_idx = ORIGIN_STAGE_DIRECT;
+                    *prefix_len = 0;
+                  }
                 } else {
                   *src_idx = ORIGIN_STAGE_LOST;
                 }
@@ -7414,26 +7410,38 @@ fn pull_origin_hdr_spill(
   }
 }
 
-/// Returns the index (`0..64`) of the first retained entry in `retained` whose
-/// body begins with `prefix`, or `None` if no surviving entry shares it.
-fn find_origin_prefix_owner(retained: &[u8], prefix: &[u8]) -> Option<u8> {
+/// Returns `(index, lcp_len)` for the retained entry in `retained` sharing the
+/// longest non-empty common prefix with `prefix`, or `None` if no entry shares
+/// even the first byte.
+fn find_longest_origin_prefix_owner(retained: &[u8], prefix: &[u8]) -> Option<(u8, usize)> {
   if prefix.is_empty() {
     return None;
   }
   let mut walk = 0usize;
   let mut cur_idx = 0u32;
+  let mut best: Option<(u8, usize)> = None;
   while walk < retained.len() {
     let rest = retained.get(walk..).unwrap_or(&[]);
     let Ok((consumed, entry)) = origin::decode_origin_entry(rest) else {
       break;
     };
-    if entry.get(..prefix.len()) == Some(prefix) {
-      return u8::try_from(cur_idx).ok();
+    let mut matched = 0usize;
+    let limit = entry.len().min(prefix.len());
+    while matched < limit && entry.get(matched) == prefix.get(matched) {
+      matched = matched.saturating_add(1);
+    }
+    if matched > best.map_or(0, |(_, len)| len)
+      && let Ok(idx) = u8::try_from(cur_idx)
+    {
+      best = Some((idx, matched));
+      if matched == prefix.len() {
+        return best;
+      }
     }
     walk = walk.saturating_add(consumed);
     cur_idx = cur_idx.saturating_add(1);
   }
-  None
+  best
 }
 
 /// Returns the byte offset of the `target_idx`-th `[u16 BE len][bytes]` record
