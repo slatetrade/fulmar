@@ -11,6 +11,29 @@ fn connect_ip_request_and_response_validation() {
     ("capsule-protocol", "?1"),
   ];
   assert_eq!(validate_connect_ip_request(valid_req), Ok(()));
+  // RFC 9110 §4.2.3: HTTP/HTTPS schemes are case-insensitive; other schemes rejected.
+  for scheme in ["HTTPS", "HtTp"] {
+    assert_eq!(
+      validate_connect_ip_request([
+        (":method", "CONNECT"),
+        (":protocol", "connect-ip"),
+        (":scheme", scheme),
+        (":authority", "vpn.example"),
+        (":path", "/ip"),
+      ]),
+      Ok(())
+    );
+  }
+  assert_eq!(
+    validate_connect_ip_request([
+      (":method", "CONNECT"),
+      (":protocol", "connect-ip"),
+      (":scheme", "ftp"),
+      (":authority", "vpn.example"),
+      (":path", "/ip"),
+    ]),
+    Err(ConnectIpError::InvalidRequest)
+  );
   assert_eq!(
     validate_connect_ip_request([
       (":method", "CONNECT"),

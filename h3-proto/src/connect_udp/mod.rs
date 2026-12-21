@@ -149,7 +149,9 @@ where
     match name {
       ":method" => is_connect = value == "CONNECT",
       ":protocol" => protocol_ok = value == PROTOCOL,
-      ":scheme" => scheme_ok = value == "https" || value == "http",
+      ":scheme" => {
+        scheme_ok = value.eq_ignore_ascii_case("https") || value.eq_ignore_ascii_case("http");
+      }
       ":authority" => {
         authority = Some(value);
         authority_ok = http_semantics::grammar::is_valid_authority(value);
