@@ -16,7 +16,7 @@ pub const QPACK_RESPONSE_SRC: &str = include_str!("../../../perf/fixtures/qpack/
 /// Minimal request read/written before a stateful `h1-proto` response exchange.
 pub const MINIMAL_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n";
 
-/// Classic 703-byte, 9-header `httparse` benchmark request.
+/// Classic 720-byte, 9-header `httparse` benchmark request.
 pub const CLASSIC_HTTPARSE: &[u8] = b"\
 GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\n\
 Host: www.kittyhell.com\r\n\
@@ -194,6 +194,10 @@ impl RequestOracle {
       if line.is_empty() {
         break;
       }
+      assert!(
+        !matches!(line.first(), Some(b' ' | b'\t')),
+        "obs-fold continuation line not permitted in request fixture oracle"
+      );
       let colon = line
         .iter()
         .position(|&b| b == b':')
@@ -274,6 +278,10 @@ impl ResponseOracle {
       if line.is_empty() {
         break;
       }
+      assert!(
+        !matches!(line.first(), Some(b' ' | b'\t')),
+        "obs-fold continuation line not permitted in response fixture oracle"
+      );
       let colon = line
         .iter()
         .position(|&b| b == b':')

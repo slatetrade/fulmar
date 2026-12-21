@@ -35,6 +35,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_only",
+        contender_id: "httparse",
         input_bytes,
         implementation: "httparse scalar/SWAR (parse only, no_std)",
         is_fulmar: false,
@@ -62,6 +64,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "httparse",
         input_bytes,
         implementation: "httparse scalar/SWAR (parse + walk, no_std)",
         is_fulmar: false,
@@ -149,6 +153,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_only",
+        contender_id: "httparse",
         input_bytes,
         implementation: "httparse scalar/SWAR (parse only, no_std)",
         is_fulmar: false,
@@ -175,6 +181,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "httparse",
         input_bytes,
         implementation: "httparse scalar/SWAR (parse + walk, no_std)",
         is_fulmar: false,
@@ -266,6 +274,8 @@ fn chunked_case(
       suite_id: "suite2",
       workload_id,
       workload_label,
+      operation_group: "chunked_size_line",
+      contender_id: "httparse",
       input_bytes,
       implementation: "httparse::parse_chunk_size scalar/SWAR (no_std)",
       is_fulmar: false,
@@ -355,7 +365,7 @@ pub fn build_cases() -> Vec<BenchCase> {
   ))));
   cases.extend(req_cases(
     "1d_classic_httparse",
-    "1d. Classic httparse (703 B, 9h)",
+    "1d. Classic httparse (720 B, 9h)",
     RequestOracle::from_wire(CLASSIC_HTTPARSE.to_vec()),
   ));
   cases.extend(req_cases(

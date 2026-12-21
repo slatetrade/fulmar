@@ -212,6 +212,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto HeaderSlots Relaxed (SWAR)",
         is_fulmar: true,
@@ -244,6 +246,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto HeaderSlots Strict (SWAR)",
         is_fulmar: true,
@@ -275,6 +279,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_only",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto Connection::handle head-only (SWAR)",
         is_fulmar: true,
@@ -306,6 +312,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto Connection::handle + walk (SWAR)",
         is_fulmar: true,
@@ -351,6 +359,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto HeaderSlots Relaxed (SWAR)",
         is_fulmar: true,
@@ -382,6 +392,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto HeaderSlots Strict (SWAR)",
         is_fulmar: true,
@@ -413,6 +425,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_only",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto Connection::handle head-only (SWAR)",
         is_fulmar: true,
@@ -445,6 +459,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto Connection::handle + walk (SWAR)",
         is_fulmar: true,
@@ -494,6 +510,8 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1f_keep_alive",
         workload_label: "1f. Keep-Alive Reuse (get_browser + 204)",
+        operation_group: "keep_alive_exchange",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "Reused keep-alive Connection + handle + send_response(204) (SWAR)",
         is_fulmar: true,
@@ -533,7 +551,7 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
           let mut items = conn.handle(black_box(&wire_run));
           while items.next().expect("keepalive").is_some() {}
         }
-        conn
+        let n = conn
           .send_response(
             204,
             b"No Content",
@@ -541,7 +559,8 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
             BodyPlan::None,
             &mut resp_buf,
           )
-          .expect("send 204") as u64
+          .expect("send 204");
+        black_box(&resp_buf[..n]).len() as u64
       }),
     });
   }
@@ -556,6 +575,8 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1f_keep_alive",
         workload_label: "1f. Keep-Alive Reuse (get_browser + 204)",
+        operation_group: "keep_alive_exchange",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "Fresh Connection + handle + send_response(204) (SWAR)",
         is_fulmar: true,
@@ -594,7 +615,7 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
           let mut items = conn.handle(black_box(&wire_run));
           while items.next().expect("fresh").is_some() {}
         }
-        conn
+        let n = conn
           .send_response(
             204,
             b"No Content",
@@ -602,7 +623,8 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
             BodyPlan::None,
             &mut resp_buf,
           )
-          .expect("send 204") as u64
+          .expect("send 204");
+        black_box(&resp_buf[..n]).len() as u64
       }),
     });
   }
@@ -633,6 +655,8 @@ fn chunked_cases(
         suite_id: "suite2",
         workload_id,
         workload_label,
+        operation_group: "chunked_raw_body",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto parse_chunk + parse_chunk_trailers_into (SWAR)",
         is_fulmar: true,
@@ -712,6 +736,8 @@ fn chunked_cases(
       suite_id: "suite2",
       workload_id,
       workload_label,
+      operation_group: "chunked_size_line",
+      contender_id: "fulmar",
       input_bytes,
       implementation: "h1-proto parse_chunk_size (SWAR)",
       is_fulmar: true,
@@ -785,6 +811,8 @@ fn chunked_cases(
       suite_id: "suite2",
       workload_id,
       workload_label,
+      operation_group: "chunked_full_request",
+      contender_id: "fulmar",
       input_bytes,
       implementation: "h1-proto Connection::handle head+chunked (SWAR)",
       is_fulmar: true,
@@ -860,6 +888,8 @@ fn encode_req_case(
       suite_id: "suite3",
       workload_id,
       workload_label,
+      operation_group: "head_encode",
+      contender_id: "fulmar",
       input_bytes,
       implementation: "h1-proto open_request (SWAR)",
       is_fulmar: true,
@@ -891,7 +921,7 @@ fn encode_req_case(
     }),
     run: Box::new(move || {
       let mut conn = Connection::<Client, General>::new();
-      conn
+      let n = conn
         .open_request(
           black_box(method),
           &Target::Origin {
@@ -901,7 +931,8 @@ fn encode_req_case(
           BodyPlan::None,
           &mut out_buf,
         )
-        .expect("open_request") as u64
+        .expect("open_request");
+      black_box(&out_buf[..n]).len() as u64
     }),
   }
 }
@@ -927,6 +958,8 @@ fn encode_resp_case(oracle: ResponseOracle) -> BenchCase {
       suite_id: "suite3",
       workload_id: "3c_encode_response",
       workload_label: "3c. Head Encode response (471 B, 12h)",
+      operation_group: "head_encode",
+      contender_id: "fulmar",
       input_bytes,
       implementation: "h1-proto send_response (SWAR)",
       is_fulmar: true,
@@ -968,7 +1001,7 @@ fn encode_resp_case(oracle: ResponseOracle) -> BenchCase {
         let mut items = conn.handle(MINIMAL_REQUEST);
         while items.next().expect("minimal req").is_some() {}
       }
-      conn
+      let n = conn
         .send_response(
           black_box(code),
           reason,
@@ -976,7 +1009,8 @@ fn encode_resp_case(oracle: ResponseOracle) -> BenchCase {
           BodyPlan::ContentLength(length),
           &mut out_buf,
         )
-        .expect("send_response") as u64
+        .expect("send_response");
+      black_box(&out_buf[..n]).len() as u64
     }),
   }
 }
@@ -1002,7 +1036,7 @@ pub fn build_cases() -> Vec<BenchCase> {
   cases.extend(resp_cases(response.clone()));
   cases.extend(req_cases(
     "1d_classic_httparse",
-    "1d. Classic httparse (703 B, 9h)",
+    "1d. Classic httparse (720 B, 9h)",
     classic,
   ));
   cases.extend(req_cases(

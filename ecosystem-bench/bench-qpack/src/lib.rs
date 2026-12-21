@@ -36,6 +36,8 @@ fn qpack_cases(
         suite_id: "suite5",
         workload_id,
         workload_label,
+        operation_group: "qpack_decode",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h3-proto::qpack::decode_field_section_into",
         is_fulmar: true,
@@ -74,7 +76,9 @@ fn qpack_cases(
           .expect("h3-proto qpack decode");
         let mut acc = 0u64;
         while let Some(pair) = lines.next().expect("h3-proto qpack next") {
-          acc = acc.wrapping_add(pair.name().len() as u64 + pair.value().len() as u64);
+          let name = black_box(pair.name().as_bytes());
+          let val = black_box(pair.value().as_bytes());
+          acc = acc.wrapping_add(name.len() as u64 + val.len() as u64);
         }
         acc
       }),
@@ -91,6 +95,8 @@ fn qpack_cases(
         suite_id: "suite5",
         workload_id,
         workload_label,
+        operation_group: "qpack_decode",
+        contender_id: "h3",
         input_bytes,
         implementation: "h3::qpack::decode_stateless",
         is_fulmar: false,
@@ -122,7 +128,9 @@ fn qpack_cases(
           h3::qpack::decode_stateless(&mut cur, u64::MAX).expect("h3 qpack decode_stateless");
         let mut acc = 0u64;
         for f in &decoded.fields {
-          acc = acc.wrapping_add(f.name.len() as u64 + f.value.len() as u64);
+          let name = black_box(f.name.as_ref());
+          let val = black_box(f.value.as_ref());
+          acc = acc.wrapping_add(name.len() as u64 + val.len() as u64);
         }
         acc
       }),
@@ -139,6 +147,8 @@ fn qpack_cases(
         suite_id: "suite5",
         workload_id,
         workload_label,
+        operation_group: "qpack_decode",
+        contender_id: "qpack",
         input_bytes,
         implementation: "qpack::decode_stateless",
         is_fulmar: false,
@@ -169,7 +179,9 @@ fn qpack_cases(
         let decoded = qpack::decode_stateless(&mut cur, u64::MAX).expect("qpack decode_stateless");
         let mut acc = 0u64;
         for f in &decoded.fields {
-          acc = acc.wrapping_add(f.name.len() as u64 + f.value.len() as u64);
+          let name = black_box(f.name.as_ref());
+          let val = black_box(f.value.as_ref());
+          acc = acc.wrapping_add(name.len() as u64 + val.len() as u64);
         }
         acc
       }),

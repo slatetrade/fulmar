@@ -34,7 +34,7 @@ pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {
   m.insert("thhp", "0.2.0");
   m.insert("httparse", "1.10.1 (std+simd)");
   m.insert("simoom-http1", "0.2.0");
-  m.insert("picohttpparser-sys", "1.0.0");
+  m.insert("picohttpparser-sys", "1.0.0 (scalar)");
   m.insert("httpcodec", "0.2.3");
   m.insert("trillium-http", "1.8.4");
   m.insert("chunked_transfer", "1.5.0");
@@ -154,6 +154,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto HeaderSlots Relaxed (memspan)",
         is_fulmar: true,
@@ -202,6 +204,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto HeaderSlots Strict (memspan)",
         is_fulmar: true,
@@ -249,6 +253,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_only",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto Connection::handle head-only (memspan)",
         is_fulmar: true,
@@ -301,6 +307,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto Connection::handle + walk (memspan)",
         is_fulmar: true,
@@ -359,6 +367,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "verilith-http",
         input_bytes,
         implementation: "verilith-http parse_request + walk",
         is_fulmar: false,
@@ -404,6 +414,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "thhp",
         input_bytes,
         implementation: "thhp Request::parse + walk",
         is_fulmar: false,
@@ -457,6 +469,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_only",
+        contender_id: "httparse",
         input_bytes,
         implementation: "httparse SIMD (parse only)",
         is_fulmar: false,
@@ -503,6 +517,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "httparse",
         input_bytes,
         implementation: "httparse SIMD (parse + walk)",
         is_fulmar: false,
@@ -554,6 +570,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "simoom-http1",
         input_bytes,
         implementation: "simoom-http1 parse_request + walk",
         is_fulmar: false,
@@ -602,12 +620,14 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "picohttpparser-sys",
         input_bytes,
-        implementation: "picohttpparser-sys (C-FFI)",
+        implementation: "picohttpparser-sys (C-FFI, scalar)",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "C FFI reference",
+        scope_note: "C FFI scalar reference",
       },
       check: Box::new(move || {
         let mut h = [picohttpparser_sys::phr_header::default(); 64];
@@ -636,8 +656,16 @@ fn req_cases(
         if rc as usize != o_check.wire.len() {
           return Err(format!("pico req rc={rc} != {}", o_check.wire.len()));
         }
-        // SAFETY: On positive return, picohttpparser guarantees `method`, `path`, and
-        // `h[..num_headers]` point within `o_check.wire` with valid lengths.
+        if method.is_null() || path.is_null() {
+          return Err(String::from("pico returned null request-line pointer"));
+        }
+        for hdr in &h[..num_headers] {
+          if hdr.name.is_null() || hdr.value.is_null() {
+            return Err(String::from("pico returned null header slice"));
+          }
+        }
+        // SAFETY: On positive return and non-null verification above, picohttpparser
+        // guarantees `method`, `path`, and `h[..num_headers]` point within `o_check.wire`.
         let (m_slice, p_slice) = unsafe {
           (
             std::slice::from_raw_parts(method.cast::<u8>(), method_len),
@@ -654,7 +682,7 @@ fn req_cases(
           o_check.headers.len(),
           o_check.ordered_hash,
           h[..num_headers].iter().map(|hdr| {
-            // SAFETY: Valid slices into `o_check.wire` per picohttpparser postcondition.
+            // SAFETY: Non-null pointers verified above within `o_check.wire`.
             unsafe {
               (
                 std::slice::from_raw_parts(hdr.name.cast::<u8>(), hdr.name_len),
@@ -705,6 +733,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "httpcodec",
         input_bytes,
         implementation: "httpcodec RequestDecoder<NoBody>",
         is_fulmar: false,
@@ -758,6 +788,8 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "trillium-http",
         input_bytes,
         implementation: "trillium-http parse_head_for_bench",
         is_fulmar: false,
@@ -836,6 +868,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto HeaderSlots Relaxed (memspan)",
         is_fulmar: true,
@@ -883,6 +917,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto HeaderSlots Strict (memspan)",
         is_fulmar: true,
@@ -927,6 +963,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_only",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto Connection::handle head-only (memspan)",
         is_fulmar: true,
@@ -981,6 +1019,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto Connection::handle + walk (memspan)",
         is_fulmar: true,
@@ -1042,6 +1082,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "verilith-http",
         input_bytes,
         implementation: "verilith-http parse_response + walk",
         is_fulmar: false,
@@ -1091,6 +1133,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "thhp",
         input_bytes,
         implementation: "thhp Response::parse + walk",
         is_fulmar: false,
@@ -1143,6 +1187,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_only",
+        contender_id: "httparse",
         input_bytes,
         implementation: "httparse SIMD (parse only)",
         is_fulmar: false,
@@ -1188,6 +1234,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "httparse",
         input_bytes,
         implementation: "httparse SIMD (parse + walk)",
         is_fulmar: false,
@@ -1238,6 +1286,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "simoom-http1",
         input_bytes,
         implementation: "simoom-http1 parse_response + walk",
         is_fulmar: false,
@@ -1287,12 +1337,14 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "picohttpparser-sys",
         input_bytes,
-        implementation: "picohttpparser-sys (C-FFI)",
+        implementation: "picohttpparser-sys (C-FFI, scalar)",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "C FFI reference",
+        scope_note: "C FFI scalar reference",
       },
       check: Box::new(move || {
         let mut h = [picohttpparser_sys::phr_header::default(); 64];
@@ -1318,8 +1370,20 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         if rc as usize != o_check.wire.len() || status != libc::c_int::from(o_check.status) {
           return Err(format!("pico resp rc={rc} status={status}"));
         }
-        // SAFETY: Valid slice inside `o_check.wire` per picohttpparser postcondition.
-        let reason_slice = unsafe { std::slice::from_raw_parts(msg.cast::<u8>(), msg_len) };
+        if msg_len > 0 && msg.is_null() {
+          return Err(String::from("pico returned null reason pointer"));
+        }
+        for hdr in &h[..num_headers] {
+          if hdr.name.is_null() || hdr.value.is_null() {
+            return Err(String::from("pico returned null header slice"));
+          }
+        }
+        let reason_slice = if msg_len == 0 {
+          &[][..]
+        } else {
+          // SAFETY: Non-null `msg` verified above within `o_check.wire`.
+          unsafe { std::slice::from_raw_parts(msg.cast::<u8>(), msg_len) }
+        };
         if reason_slice != o_check.reason.as_bytes() {
           return Err(String::from("pico reason mismatch"));
         }
@@ -1327,7 +1391,7 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
           o_check.headers.len(),
           o_check.ordered_hash,
           h[..num_headers].iter().map(|hdr| {
-            // SAFETY: Valid slices inside `o_check.wire` per picohttpparser postcondition.
+            // SAFETY: Non-null pointers verified above within `o_check.wire`.
             unsafe {
               (
                 std::slice::from_raw_parts(hdr.name.cast::<u8>(), hdr.name_len),
@@ -1376,6 +1440,8 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "httpcodec",
         input_bytes,
         implementation: "httpcodec ResponseDecoder<NoBody>",
         is_fulmar: false,
@@ -1431,6 +1497,8 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
       suite_id: "suite1",
       workload_id: "1f_keep_alive",
       workload_label: "1f. Keep-Alive Reuse (get_browser + 204)",
+      operation_group: "keep_alive_exchange",
+      contender_id: "fulmar",
       input_bytes: 0,
       implementation: "Connection::new() standalone",
       is_fulmar: true,
@@ -1457,6 +1525,8 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1f_keep_alive",
         workload_label: "1f. Keep-Alive Reuse (get_browser + 204)",
+        operation_group: "keep_alive_exchange",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "Reused keep-alive Connection + handle + send_response(204) (memspan)",
         is_fulmar: true,
@@ -1496,7 +1566,7 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
           let mut items = conn.handle(black_box(wire_static));
           while items.next().expect("keepalive").is_some() {}
         }
-        conn
+        let n = conn
           .send_response(
             204,
             b"No Content",
@@ -1504,7 +1574,8 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
             BodyPlan::None,
             &mut resp_buf,
           )
-          .expect("send 204") as u64
+          .expect("send 204");
+        black_box(&resp_buf[..n]).len() as u64
       }),
     });
   }
@@ -1516,6 +1587,8 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1f_keep_alive",
         workload_label: "1f. Keep-Alive Reuse (get_browser + 204)",
+        operation_group: "keep_alive_exchange",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "Fresh Connection + handle + send_response(204) (memspan)",
         is_fulmar: true,
@@ -1554,7 +1627,7 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
           let mut items = conn.handle(black_box(wire_static));
           while items.next().expect("fresh").is_some() {}
         }
-        conn
+        let n = conn
           .send_response(
             204,
             b"No Content",
@@ -1562,7 +1635,8 @@ fn keep_alive_cases(get_browser: Vec<u8>) -> Vec<BenchCase> {
             BodyPlan::None,
             &mut resp_buf,
           )
-          .expect("send 204") as u64
+          .expect("send 204");
+        black_box(&resp_buf[..n]).len() as u64
       }),
     });
   }
@@ -1592,6 +1666,8 @@ fn chunked_cases(
         suite_id: "suite2",
         workload_id,
         workload_label,
+        operation_group: "chunked_raw_body",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto parse_chunk + parse_chunk_trailers_into (memspan)",
         is_fulmar: true,
@@ -1671,6 +1747,8 @@ fn chunked_cases(
       suite_id: "suite2",
       workload_id,
       workload_label,
+      operation_group: "chunked_size_line",
+      contender_id: "fulmar",
       input_bytes,
       implementation: "h1-proto parse_chunk_size (memspan)",
       is_fulmar: true,
@@ -1744,6 +1822,8 @@ fn chunked_cases(
       suite_id: "suite2",
       workload_id,
       workload_label,
+      operation_group: "chunked_full_request",
+      contender_id: "fulmar",
       input_bytes,
       implementation: "h1-proto Connection::handle head+chunked (memspan)",
       is_fulmar: true,
@@ -1798,6 +1878,8 @@ fn chunked_cases(
       suite_id: "suite2",
       workload_id,
       workload_label,
+      operation_group: "chunked_size_line",
+      contender_id: "httparse",
       input_bytes,
       implementation: "httparse::parse_chunk_size (default binary)",
       is_fulmar: false,
@@ -1865,6 +1947,8 @@ fn chunked_cases(
         suite_id: "suite2",
         workload_id,
         workload_label,
+        operation_group: "chunked_raw_body",
+        contender_id: "picohttpparser-sys",
         input_bytes,
         implementation: "picohttpparser-sys phr_decode_chunked (incl memcpy)",
         is_fulmar: false,
@@ -1911,7 +1995,8 @@ fn chunked_cases(
           )
         };
         assert_eq!(rc, 0, "pico chunked failed: {rc}");
-        bufsz as u64 ^ u64::from(scratch[0])
+        let out_slice = black_box(&scratch[..bufsz]);
+        out_slice.len() as u64 ^ u64::from(out_slice[0])
       }),
     });
   }
@@ -1924,6 +2009,8 @@ fn chunked_cases(
         suite_id: "suite2",
         workload_id,
         workload_label,
+        operation_group: "chunked_raw_body",
+        contender_id: "simoom-http1",
         input_bytes,
         implementation: "simoom-http1 BodyDecoder::chunked",
         is_fulmar: false,
@@ -1986,6 +2073,8 @@ fn chunked_cases(
         suite_id: "suite2",
         workload_id,
         workload_label,
+        operation_group: "chunked_raw_body",
+        contender_id: "verilith-http",
         input_bytes,
         implementation: "verilith-http ChunkedDecoder (incl memcpy)",
         is_fulmar: false,
@@ -2010,7 +2099,10 @@ fn chunked_cases(
         scratch.copy_from_slice(black_box(raw_static));
         let mut dec = verilith_http::ChunkedDecoder::new();
         match dec.decode(&mut scratch) {
-          Ok(verilith_http::Chunked::Done { out: n, rest: 0 }) => n as u64 ^ u64::from(scratch[0]),
+          Ok(verilith_http::Chunked::Done { out: n, rest: 0 }) => {
+            let out_slice = black_box(&scratch[..n]);
+            out_slice.len() as u64 ^ u64::from(out_slice[0])
+          }
           other => panic!("verilith chunked failed: {other:?}"),
         }
       }),
@@ -2025,6 +2117,8 @@ fn chunked_cases(
         suite_id: "suite2",
         workload_id,
         workload_label,
+        operation_group: "chunked_raw_body",
+        contender_id: "chunked_transfer",
         input_bytes,
         implementation: "chunked_transfer::Decoder",
         is_fulmar: false,
@@ -2075,6 +2169,8 @@ fn chunked_cases(
       suite_id: "suite2",
       workload_id,
       workload_label,
+      operation_group: "chunked_full_request",
+      contender_id: "httpcodec",
       input_bytes,
       implementation: "httpcodec BodyDecoder (alloc Vec)",
       is_fulmar: false,
@@ -2165,6 +2261,8 @@ fn encode_req_cases(
         suite_id: "suite3",
         workload_id,
         workload_label,
+        operation_group: "head_encode",
+        contender_id: "bytes-raw-floor",
         input_bytes,
         implementation: "BytesMut raw slice writer",
         is_fulmar: false,
@@ -2203,7 +2301,7 @@ fn encode_req_cases(
           buf.put_slice(b"\r\n");
         }
         buf.put_slice(b"\r\n");
-        buf.len() as u64
+        black_box(buf.as_ref()).len() as u64
       }),
     });
   }
@@ -2216,6 +2314,8 @@ fn encode_req_cases(
         suite_id: "suite3",
         workload_id,
         workload_label,
+        operation_group: "head_encode",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto open_request (memspan)",
         is_fulmar: true,
@@ -2244,7 +2344,7 @@ fn encode_req_cases(
       }),
       run: Box::new(move || {
         let mut conn = Connection::<Client, General>::new();
-        conn
+        let n = conn
           .open_request(
             black_box(method),
             &Target::Origin {
@@ -2254,7 +2354,8 @@ fn encode_req_cases(
             BodyPlan::None,
             &mut out_buf,
           )
-          .expect("open_request") as u64
+          .expect("open_request");
+        black_box(&out_buf[..n]).len() as u64
       }),
     });
   }
@@ -2267,6 +2368,8 @@ fn encode_req_cases(
         suite_id: "suite3",
         workload_id,
         workload_label,
+        operation_group: "head_encode",
+        contender_id: "simoom-http1",
         input_bytes,
         implementation: "simoom-http1 HeadWriter (reused Vec)",
         is_fulmar: false,
@@ -2301,7 +2404,7 @@ fn encode_req_cases(
           w.header(k, v).expect("simoom hdr");
         }
         w.finish();
-        vec_buf.len() as u64
+        black_box(vec_buf.as_slice()).len() as u64
       }),
     });
   }
@@ -2312,6 +2415,8 @@ fn encode_req_cases(
       suite_id: "suite3",
       workload_id,
       workload_label,
+      operation_group: "head_encode",
+      contender_id: "httpcodec",
       input_bytes,
       implementation: "httpcodec RequestEncoder",
       is_fulmar: false,
@@ -2362,7 +2467,7 @@ fn encode_req_cases(
       }
       let mut enc = httpcodec::RequestEncoder::new(httpcodec::NoBodyEncoder);
       let encoded = enc.encode_into_bytes(req).expect("httpcodec encode");
-      encoded.len() as u64
+      black_box(encoded.as_slice()).len() as u64
     }),
   });
 
@@ -2375,6 +2480,8 @@ fn encode_req_cases(
         suite_id: "suite3",
         workload_id,
         workload_label,
+        operation_group: "head_encode",
+        contender_id: "http",
         input_bytes,
         implementation: "http::Request + BytesMut writer",
         is_fulmar: false,
@@ -2438,7 +2545,7 @@ fn encode_req_cases(
           buf.put_slice(b"\r\n");
         }
         buf.put_slice(b"\r\n");
-        buf.len() as u64
+        black_box(buf.as_ref()).len() as u64
       }),
     });
   }
@@ -2485,6 +2592,8 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite3",
         workload_id: "3c_encode_response",
         workload_label: "3c. Head Encode response (471 B, 12h)",
+        operation_group: "head_encode",
+        contender_id: "bytes-raw-floor",
         input_bytes,
         implementation: "BytesMut raw slice writer",
         is_fulmar: false,
@@ -2521,7 +2630,7 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
           buf.put_slice(b"\r\n");
         }
         buf.put_slice(b"\r\n");
-        buf.len() as u64
+        black_box(buf.as_ref()).len() as u64
       }),
     });
   }
@@ -2534,6 +2643,8 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite3",
         workload_id: "3c_encode_response",
         workload_label: "3c. Head Encode response (471 B, 12h)",
+        operation_group: "head_encode",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto send_response (memspan)",
         is_fulmar: true,
@@ -2574,7 +2685,7 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
           let mut items = conn.handle(MINIMAL_REQUEST);
           while items.next().expect("minimal req").is_some() {}
         }
-        conn
+        let n = conn
           .send_response(
             black_box(code),
             reason_bytes,
@@ -2582,7 +2693,8 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
             BodyPlan::ContentLength(length),
             &mut out_buf,
           )
-          .expect("send_response") as u64
+          .expect("send_response");
+        black_box(&out_buf[..n]).len() as u64
       }),
     });
   }
@@ -2595,6 +2707,8 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite3",
         workload_id: "3c_encode_response",
         workload_label: "3c. Head Encode response (471 B, 12h)",
+        operation_group: "head_encode",
+        contender_id: "simoom-http1",
         input_bytes,
         implementation: "simoom-http1 HeadWriter::response",
         is_fulmar: false,
@@ -2630,7 +2744,7 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
           }
         }
         w.finish();
-        vec_buf.len() as u64
+        black_box(vec_buf.as_slice()).len() as u64
       }),
     });
   }
@@ -2641,6 +2755,8 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
       suite_id: "suite3",
       workload_id: "3c_encode_response",
       workload_label: "3c. Head Encode response (471 B, 12h)",
+      operation_group: "head_encode",
+      contender_id: "httpcodec",
       input_bytes,
       implementation: "httpcodec ResponseEncoder",
       is_fulmar: false,
@@ -2690,7 +2806,7 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
       }
       let mut enc = httpcodec::ResponseEncoder::new(httpcodec::NoBodyEncoder);
       let encoded = enc.encode_into_bytes(resp).expect("httpcodec resp encode");
-      encoded.len() as u64
+      black_box(encoded.as_slice()).len() as u64
     }),
   });
 
@@ -2718,7 +2834,7 @@ pub fn build_cases() -> Vec<BenchCase> {
   cases.extend(resp_cases(response.clone()));
   cases.extend(req_cases(
     "1d_classic_httparse",
-    "1d. Classic httparse (703 B, 9h)",
+    "1d. Classic httparse (720 B, 9h)",
     classic,
   ));
   cases.extend(req_cases(

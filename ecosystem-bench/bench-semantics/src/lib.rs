@@ -38,6 +38,41 @@ fn strip_outer_quotes(s: &str) -> &str {
     .unwrap_or(s)
 }
 
+fn parse_q_thousandths(raw: &str) -> Result<u16, String> {
+  let bytes = raw.as_bytes();
+  let (&first, rest) = bytes
+    .split_first()
+    .ok_or_else(|| format!("empty q `{raw}`"))?;
+  let one = match first {
+    b'0' => false,
+    b'1' => true,
+    _ => return Err(format!("bad q `{raw}`")),
+  };
+  let digits = match rest.split_first() {
+    None => return Ok(if one { 1000 } else { 0 }),
+    Some((&b'.', d)) => d,
+    Some(_) => return Err(format!("bad q `{raw}`")),
+  };
+  if digits.len() > 3 {
+    return Err(format!("bad q `{raw}`"));
+  }
+  if one {
+    if digits.iter().all(|&b| b == b'0') {
+      return Ok(1000);
+    }
+    return Err(format!("bad q `{raw}`"));
+  }
+  let mut thousandths: u16 = 0;
+  let scales = [100u16, 10, 1];
+  for (&d, &scale) in digits.iter().zip(scales.iter()) {
+    if !d.is_ascii_digit() {
+      return Err(format!("bad q `{raw}`"));
+    }
+    thousandths += u16::from(d - b'0') * scale;
+  }
+  Ok(thousandths)
+}
+
 fn hash_media_type(
   mut h: u64,
   ty: &str,
@@ -103,6 +138,8 @@ fn suite_4a() -> Vec<BenchCase> {
         suite_id: "suite4",
         workload_id: "4a_content_type",
         workload_label: "4a. Content-Type (16 vals, 509 B)",
+        operation_group: "media_type",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "http-semantics::media::media_type",
         is_fulmar: true,
@@ -145,6 +182,8 @@ fn suite_4a() -> Vec<BenchCase> {
         suite_id: "suite4",
         workload_id: "4a_content_type",
         workload_label: "4a. Content-Type (16 vals, 509 B)",
+        operation_group: "media_type",
+        contender_id: "mime",
         input_bytes,
         implementation: "mime::Mime::from_str",
         is_fulmar: false,
@@ -200,6 +239,8 @@ fn suite_4a() -> Vec<BenchCase> {
         suite_id: "suite4",
         workload_id: "4a_content_type",
         workload_label: "4a. Content-Type (16 vals, 509 B)",
+        operation_group: "media_type",
+        contender_id: "mediatype",
         input_bytes,
         implementation: "mediatype::MediaType::parse",
         is_fulmar: false,
@@ -241,7 +282,8 @@ fn suite_4a() -> Vec<BenchCase> {
               + m.suffix.map_or(0, |s| s.as_str().len()) as u64,
           );
           for (k, v) in m.params.iter() {
-            acc = acc.wrapping_add(k.as_str().len() as u64 + v.as_str().len() as u64);
+            let val = strip_outer_quotes(v.as_str());
+            acc = acc.wrapping_add(k.as_str().len() as u64 + val.len() as u64);
           }
         }
         acc
@@ -295,6 +337,8 @@ fn suite_4b() -> Vec<BenchCase> {
         suite_id: "suite4",
         workload_id: "4b_accept",
         workload_label: "4b. Accept (16 ranges, 420 B)",
+        operation_group: "accept_list",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "http-semantics::media::accept",
         is_fulmar: true,
@@ -343,6 +387,8 @@ fn suite_4b() -> Vec<BenchCase> {
         suite_id: "suite4",
         workload_id: "4b_accept",
         workload_label: "4b. Accept (16 ranges, 420 B)",
+        operation_group: "accept_list",
+        contender_id: "mediatype",
         input_bytes,
         implementation: "mediatype::MediaTypeList",
         is_fulmar: false,
@@ -362,8 +408,7 @@ fn suite_4b() -> Vec<BenchCase> {
             let ks = k.as_str();
             let vs = strip_outer_quotes(v.as_str());
             if ks.eq_ignore_ascii_case("q") {
-              let qf: f64 = vs.parse().map_err(|e| format!("bad q `{vs}`: {e}"))?;
-              q_thousandths = (qf * 1000.0).round() as u16;
+              q_thousandths = parse_q_thousandths(vs)?;
             } else {
               params.push((ks.to_string(), vs.to_string()));
             }
@@ -388,14 +433,24 @@ fn suite_4b() -> Vec<BenchCase> {
         let mut acc = 0u64;
         for item in mediatype::MediaTypeList::new(black_box(j_run.as_str())) {
           let m = item.expect("mediatype list");
+          let mut q_thousandths: u16 = 1000;
+          let mut param_acc = 0u64;
+          for (k, v) in m.params.iter() {
+            let ks = k.as_str();
+            let vs = strip_outer_quotes(v.as_str());
+            if ks.eq_ignore_ascii_case("q") {
+              q_thousandths = parse_q_thousandths(vs).expect("q value");
+            } else {
+              param_acc = param_acc.wrapping_add(ks.len() as u64 + vs.len() as u64);
+            }
+          }
           acc = acc.wrapping_add(
             m.ty.as_str().len() as u64
               + m.subty.as_str().len() as u64
-              + m.suffix.map_or(0, |s| s.as_str().len()) as u64,
+              + m.suffix.map_or(0, |s| s.as_str().len()) as u64
+              + u64::from(q_thousandths)
+              + param_acc,
           );
-          for (k, v) in m.params.iter() {
-            acc = acc.wrapping_add(k.as_str().len() as u64 + v.as_str().len() as u64);
-          }
         }
         acc
       }),
@@ -415,6 +470,8 @@ fn suite_4c() -> Vec<BenchCase> {
       suite_id: "suite4",
       workload_id: "4c_http_date",
       workload_label: "4c. HTTP-Date (8 timestamps)",
+      operation_group: "http_date",
+      contender_id: "fulmar",
       input_bytes,
       implementation: "http-semantics::date",
       is_fulmar: true,
@@ -444,7 +501,8 @@ fn suite_4c() -> Vec<BenchCase> {
       for &(input, _) in black_box(HTTP_DATES) {
         let parsed = date::parse_http_date(input.as_bytes()).expect("parse_http_date");
         let n = date::format_imf_fixdate(&parsed, &mut buf).expect("format_imf_fixdate");
-        acc = acc.wrapping_add(n as u64 + u64::from(buf[0]));
+        let formatted = black_box(&buf[..n]);
+        acc = acc.wrapping_add(formatted.len() as u64);
       }
       acc
     }),
@@ -456,6 +514,8 @@ fn suite_4c() -> Vec<BenchCase> {
       suite_id: "suite4",
       workload_id: "4c_http_date",
       workload_label: "4c. HTTP-Date (8 timestamps)",
+      operation_group: "http_date",
+      contender_id: "httpdate",
       input_bytes,
       implementation: "httpdate (parse + fmt)",
       is_fulmar: false,
@@ -481,7 +541,8 @@ fn suite_4c() -> Vec<BenchCase> {
       for &(input, _) in black_box(HTTP_DATES) {
         let ts = httpdate::parse_http_date(input).expect("httpdate parse");
         let formatted = httpdate::fmt_http_date(ts);
-        acc = acc.wrapping_add(formatted.len() as u64 + u64::from(formatted.as_bytes()[0]));
+        let bytes = black_box(formatted.as_bytes());
+        acc = acc.wrapping_add(bytes.len() as u64);
       }
       acc
     }),
@@ -516,6 +577,8 @@ fn suite_4d() -> Vec<BenchCase> {
         suite_id: "suite4",
         workload_id: "4d_multipart",
         workload_label: "4d. multipart/form-data (64 KiB bin)",
+        operation_group: "multipart",
+        contender_id: "fulmar",
         input_bytes,
         implementation: "http-semantics::multipart::Framer",
         is_fulmar: true,
@@ -554,7 +617,8 @@ fn suite_4d() -> Vec<BenchCase> {
         while let Some(ev) = events.next() {
           match ev.expect("multipart event") {
             multipart::Event::Data(d) => {
-              total = total.wrapping_add(d.len() as u64);
+              let chunk = black_box(d);
+              total = total.wrapping_add(chunk.len() as u64);
             }
             multipart::Event::End => break,
             _ => {}
@@ -575,6 +639,8 @@ fn suite_4d() -> Vec<BenchCase> {
         suite_id: "suite4",
         workload_id: "4d_multipart",
         workload_label: "4d. multipart/form-data (64 KiB bin)",
+        operation_group: "multipart",
+        contender_id: "multer",
         input_bytes,
         implementation: "multer::Multipart (noop-waker poll)",
         is_fulmar: false,
@@ -634,7 +700,8 @@ fn suite_4d() -> Vec<BenchCase> {
             let mut cfut = std::pin::pin!(field.chunk());
             match cfut.as_mut().poll(&mut cx) {
               Poll::Ready(Ok(Some(chunk))) => {
-                total = total.wrapping_add(chunk.len() as u64);
+                let slice = black_box(chunk.as_ref());
+                total = total.wrapping_add(slice.len() as u64);
               }
               Poll::Ready(Ok(None)) => break,
               other => panic!("multer chunk: {other:?}"),
@@ -657,6 +724,8 @@ fn suite_4e() -> Vec<BenchCase> {
       suite_id: "suite4",
       workload_id: "4e_validate_field_value",
       workload_label: "4e. validate_field_value (4 KiB Cookie)",
+      operation_group: "field_value_validate",
+      contender_id: "fulmar",
       input_bytes,
       implementation: "http-semantics::grammar::validate_field_value",
       is_fulmar: true,

@@ -13,8 +13,12 @@ use std::time::{Duration, Instant};
 
 /// Target wall-clock duration per calibrated timing batch (>= 50 ms).
 const TARGET_BATCH: Duration = Duration::from_millis(55);
+/// Minimum acceptable duration for a calibrated timing round.
+const MIN_VALID_BATCH: Duration = Duration::from_millis(20);
+/// Minimum elapsed time during initial doubling probe before confirmation.
+const CALIBRATE_PROBE_MIN: Duration = Duration::from_millis(2);
 /// Maximum iterations per batch to avoid overflow on trivial operations.
-const MAX_ITERS: u64 = 50_000_000;
+const MAX_ITERS: u64 = 100_000_000;
 /// Default number of interleaved measurement rounds.
 const DEFAULT_ROUNDS: usize = 7;
 /// Default number of measured operations for allocation counting.
@@ -162,6 +166,8 @@ pub struct CaseMeta {
   pub suite_id: &'static str,
   pub workload_id: &'static str,
   pub workload_label: &'static str,
+  pub operation_group: &'static str,
+  pub contender_id: &'static str,
   pub input_bytes: usize,
   pub implementation: &'static str,
   pub is_fulmar: bool,
@@ -484,33 +490,61 @@ fn write_host_and_versions(
   let _ = writeln!(out, "  }},");
 }
 
-fn calibrate_iters(f: &mut dyn FnMut() -> u64) -> u64 {
-  black_box(f());
-  let mut batch: u64 = 1;
-  loop {
-    let start = Instant::now();
-    for _ in 0..batch {
-      black_box(f());
-    }
-    let elapsed = start.elapsed();
-    if elapsed >= Duration::from_millis(2) || batch >= MAX_ITERS {
-      let ns = elapsed.as_nanos().max(1) as f64;
-      let target = TARGET_BATCH.as_nanos() as f64;
-      let est = ((batch as f64) * (target / ns)).ceil() as u64;
-      return est.clamp(1, MAX_ITERS);
-    }
-    batch = batch.saturating_mul(4).min(MAX_ITERS);
-  }
-}
-
-fn time_batch(f: &mut dyn FnMut() -> u64, iters: u64) -> f64 {
+fn run_timed_iters(f: &mut dyn FnMut() -> u64, iters: u64) -> Duration {
   let start = Instant::now();
   for _ in 0..iters {
     black_box(f());
   }
   let elapsed = start.elapsed();
   black_box(&elapsed);
-  elapsed.as_nanos() as f64 / iters as f64
+  elapsed
+}
+
+fn calibrate_iters(f: &mut dyn FnMut() -> u64) -> u64 {
+  black_box(f());
+  let mut batch: u64 = 1;
+  loop {
+    let elapsed = run_timed_iters(f, batch);
+    if elapsed >= CALIBRATE_PROBE_MIN || batch >= MAX_ITERS {
+      break;
+    }
+    batch = batch.saturating_mul(4).min(MAX_ITERS);
+  }
+
+  // Confirm with 3 batches and take the minimum elapsed time so a single
+  // upward scheduling pause cannot collapse the estimated iteration count.
+  let mut min_elapsed = run_timed_iters(f, batch);
+  for _ in 0..2 {
+    let sample = run_timed_iters(f, batch);
+    if sample < min_elapsed {
+      min_elapsed = sample;
+    }
+  }
+
+  let target_ns = TARGET_BATCH.as_nanos() as f64;
+  let est_ns = min_elapsed.as_nanos().max(1) as f64;
+  let mut iters = ((batch as f64) * (target_ns / est_ns)).ceil() as u64;
+  iters = iters.clamp(1, MAX_ITERS);
+
+  // Verify the scaled batch reaches at least half of TARGET_BATCH; rescale
+  // upward if a warmup or frequency ramp made the initial probe too slow.
+  let half_target = TARGET_BATCH / 2;
+  for _ in 0..2 {
+    let observed = run_timed_iters(f, iters);
+    if observed >= half_target || iters >= MAX_ITERS {
+      break;
+    }
+    let obs_ns = observed.as_nanos().max(1) as f64;
+    let grown = ((iters as f64) * (target_ns / obs_ns)).ceil() as u64;
+    iters = grown.max(iters.saturating_add(1)).min(MAX_ITERS);
+  }
+  iters
+}
+
+fn time_batch(f: &mut dyn FnMut() -> u64, iters: u64) -> (f64, Duration) {
+  let elapsed = run_timed_iters(f, iters);
+  let per_iter_ns = elapsed.as_nanos().max(1) as f64 / iters as f64;
+  (per_iter_ns, elapsed)
 }
 
 fn compute_stats(samples: &[f64]) -> (f64, f64, f64, f64, f64) {
@@ -550,6 +584,7 @@ enum CliMode {
 struct CliArgs {
   mode: CliMode,
   rounds: usize,
+  round_seed: usize,
   ops: usize,
   suites: Option<Vec<String>>,
   best_isa: Option<String>,
@@ -564,6 +599,7 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
   let mut check = false;
   let mut json: Option<String> = None;
   let mut rounds = DEFAULT_ROUNDS;
+  let mut round_seed = 0usize;
   let mut ops = DEFAULT_ALLOC_OPS;
   let mut suites: Option<Vec<String>> = None;
   let mut best_isa: Option<String> = None;
@@ -585,6 +621,13 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
         if rounds == 0 {
           return Err(String::from("--rounds must be >= 1"));
         }
+      }
+      "--round-seed" => {
+        i += 1;
+        let v = args.get(i).ok_or("--round-seed requires a value")?;
+        round_seed = v
+          .parse()
+          .map_err(|e| format!("invalid --round-seed `{v}`: {e}"))?;
       }
       "--ops" => {
         i += 1;
@@ -651,6 +694,7 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
   Ok(CliArgs {
     mode,
     rounds,
+    round_seed,
     ops,
     suites,
     best_isa,
@@ -757,15 +801,20 @@ pub fn run_time_cli(
         let n = idxs.len();
         let mut iters = vec![0u64; n];
         let mut samples = vec![Vec::with_capacity(cli.rounds); n];
+        let mut min_round_dur = vec![Duration::MAX; n];
         for (pos, &cidx) in idxs.iter().enumerate() {
           iters[pos] = calibrate_iters(cases[cidx].run.as_mut());
         }
         for round in 0..cli.rounds {
+          let offset = round.wrapping_add(cli.round_seed);
           for step in 0..n {
-            let pos = (step + round) % n;
+            let pos = (step + offset) % n;
             let cidx = idxs[pos];
-            let ns = time_batch(cases[cidx].run.as_mut(), iters[pos]);
+            let (ns, dur) = time_batch(cases[cidx].run.as_mut(), iters[pos]);
             samples[pos].push(ns);
+            if dur < min_round_dur[pos] {
+              min_round_dur[pos] = dur;
+            }
           }
         }
         for (pos, &cidx) in idxs.iter().enumerate() {
@@ -776,6 +825,8 @@ pub fn run_time_cli(
           } else {
             0.0
           };
+          let min_round_ms = min_round_dur[pos].as_secs_f64() * 1000.0;
+          let target_met = min_round_dur[pos] >= MIN_VALID_BATCH;
           emitted += 1;
           let comma = if emitted < total_rows { "," } else { "" };
           let round_list: String = samples[pos]
@@ -785,10 +836,12 @@ pub fn run_time_cli(
             .join(", ");
           let _ = writeln!(
             json,
-            "    {{\"suite_id\":{},\"workload_id\":{},\"workload_label\":{},\"input_bytes\":{},\"implementation\":{},\"is_fulmar\":{},\"fulmar_variant\":{},\"is_reference_floor\":{},\"scope_note\":{},\"rounds\":{},\"iters_per_round\":{},\"median_ns\":{:.4},\"min_ns\":{:.4},\"max_ns\":{:.4},\"mean_ns\":{:.4},\"cv_pct\":{:.3},\"throughput_mib_s\":{:.2},\"round_ns\":[{}]}}{}",
+            "    {{\"suite_id\":{},\"workload_id\":{},\"workload_label\":{},\"operation_group\":{},\"contender_id\":{},\"input_bytes\":{},\"implementation\":{},\"is_fulmar\":{},\"fulmar_variant\":{},\"is_reference_floor\":{},\"scope_note\":{},\"rounds\":{},\"iters_per_round\":{},\"median_ns\":{:.4},\"min_ns\":{:.4},\"max_ns\":{:.4},\"mean_ns\":{:.4},\"cv_pct\":{:.3},\"throughput_mib_s\":{:.2},\"min_round_ms\":{:.3},\"target_met\":{},\"round_ns\":[{}]}}{}",
             json_escape(meta.suite_id),
             json_escape(meta.workload_id),
             json_escape(meta.workload_label),
+            json_escape(meta.operation_group),
+            json_escape(meta.contender_id),
             meta.input_bytes,
             json_escape(meta.implementation),
             meta.is_fulmar,
@@ -803,6 +856,8 @@ pub fn run_time_cli(
             mean_ns,
             cv_pct,
             throughput_mib_s,
+            min_round_ms,
+            target_met,
             round_list,
             comma,
           );
@@ -851,14 +906,19 @@ pub fn run_alloc_cli(
       }
     }
     CliMode::Check => {
+      let mut failed = 0usize;
       for c in &mut cases {
         if let Err(err) = (c.check)() {
           eprintln!(
             "CHECK FAILED {}/{}/{}: {err}",
             c.meta.suite_id, c.meta.workload_id, c.meta.implementation
           );
-          std::process::exit(1);
+          failed += 1;
         }
+      }
+      if failed > 0 {
+        eprintln!("[{binary}] {failed}/{} alloc check(s) failed", cases.len());
+        std::process::exit(1);
       }
       println!("[{binary}] checked {} alloc rows ok", cases.len());
     }
@@ -882,9 +942,11 @@ pub fn run_alloc_cli(
         let comma = if idx + 1 < total { "," } else { "" };
         let _ = writeln!(
           json,
-          "    {{\"suite_id\":{},\"workload_id\":{},\"implementation\":{},\"ops\":{},\"allocs_per_op\":{:.4},\"bytes_per_op\":{:.4},\"peak_bytes\":{}}}{}",
+          "    {{\"suite_id\":{},\"workload_id\":{},\"operation_group\":{},\"contender_id\":{},\"implementation\":{},\"ops\":{},\"allocs_per_op\":{:.4},\"bytes_per_op\":{:.4},\"peak_bytes\":{}}}{}",
           json_escape(c.meta.suite_id),
           json_escape(c.meta.workload_id),
+          json_escape(c.meta.operation_group),
+          json_escape(c.meta.contender_id),
           json_escape(c.meta.implementation),
           stats.ops,
           stats.allocs_per_op,

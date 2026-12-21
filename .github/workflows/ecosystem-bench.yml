@@ -70,14 +70,32 @@ jobs:
           done
       - name: Selftest ecosystem-bench report generator
         run: python3 ci/ecosystem_bench.py --selftest
-      - name: Verify feature isolation (zero memspan in bench-h1-swar)
+      - name: Verify feature isolation across isolated benchmark crates
         run: |
           set -euo pipefail
-          if cargo tree --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml | grep -q 'memspan'; then
+          swar_tree="$(cargo tree --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
+          test -n "$swar_tree"
+          if printf '%s\n' "$swar_tree" | grep -q 'memspan'; then
             echo "::error::memspan leaked into bench-h1-swar dependency graph"
             exit 1
           fi
           echo "bench-h1-swar: 0 memspan dependencies verified"
+
+          scalar_tree="$(cargo tree -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
+          test -n "$scalar_tree"
+          if printf '%s\n' "$scalar_tree" | grep -q 'httparse feature'; then
+            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
+            exit 1
+          fi
+          echo "bench-httparse-scalar: no_std scalar httparse verified"
+
+          h1_tree="$(cargo tree -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
+          test -n "$h1_tree"
+          if printf '%s\n' "$h1_tree" | grep -q 'picohttpparser-sys feature'; then
+            echo "::error::picohttpparser-sys sse4/default feature enabled in bench-h1"
+            exit 1
+          fi
+          echo "bench-h1: scalar picohttpparser-sys verified"
       - name: Verify all contenders compile and pass correctness checks
         run: |
           set -euo pipefail
@@ -106,7 +124,7 @@ jobs:
           rustc --version
           lscpu || true
           grep -m1 '^flags' /proc/cpuinfo || true
-      - name: Build and run fat-LTO ecosystem benchmarks (time + alloc)
+      - name: Build all fat-LTO binaries, run rotated cross-binary rounds, then measure allocs
         env:
           BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
           BENCH_SUITES: ${{ inputs.suites }}
@@ -114,29 +132,49 @@ jobs:
           BENCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
           mkdir -p raw-json out-json
           rustc_ver="$(rustc --version)"
           suites_filter="${BENCH_SUITES:-all}"
-          time_files=()
-          alloc_files=()
+          pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack)
+          pkg_count="${#pkgs[@]}"
           lock_files=()
-          for pkg in bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack; do
-            base="${pkg//-/_}"
+
+          # Phase 1: build every isolated binary before any timing sample is collected.
+          for pkg in "${pkgs[@]}"; do
             manifest="ecosystem-bench/${pkg}/Cargo.toml"
             echo "::group::build ${pkg} (release fat LTO)"
             cargo build --release --manifest-path "$manifest" --bins
             echo "::endgroup::"
-            echo "::group::time ${pkg}"
-            t_out="raw-json/${base}_time.json"
-            "ecosystem-bench/${pkg}/target/release/${base}_time" \
-              --rounds "$BENCH_ROUNDS" \
-              --slot "$BENCH_SLOT" \
-              --git-sha "${BENCH_SHA:0:12}" \
-              --rustc "$rustc_ver" \
-              --suites "$suites_filter" \
-              --json "$t_out"
-            time_files+=("$t_out")
+            lock_files+=("ecosystem-bench/${pkg}/Cargo.lock")
+          done
+
+          # Phase 2: interleave isolated binaries across rounds with rotated execution order.
+          time_files=()
+          for ((r = 0; r < BENCH_ROUNDS; r++)); do
+            echo "::group::timed round $((r + 1))/${BENCH_ROUNDS}"
+            for ((step = 0; step < pkg_count; step++)); do
+              idx=$(( (step + r) % pkg_count ))
+              pkg="${pkgs[$idx]}"
+              base="${pkg//-/_}"
+              t_out="raw-json/${base}_time_r${r}.json"
+              "ecosystem-bench/${pkg}/target/release/${base}_time" \
+                --rounds 1 \
+                --round-seed "$r" \
+                --slot "$BENCH_SLOT" \
+                --git-sha "${BENCH_SHA:0:12}" \
+                --rustc "$rustc_ver" \
+                --suites "$suites_filter" \
+                --json "$t_out"
+              time_files+=("$t_out")
+            done
             echo "::endgroup::"
+          done
+
+          # Phase 3: run allocation counters separately after all wall-clock rounds complete.
+          alloc_files=()
+          for pkg in "${pkgs[@]}"; do
+            base="${pkg//-/_}"
             echo "::group::alloc ${pkg}"
             a_out="raw-json/${base}_alloc.json"
             "ecosystem-bench/${pkg}/target/release/${base}_alloc" \
@@ -147,9 +185,9 @@ jobs:
               --suites "$suites_filter" \
               --json "$a_out"
             alloc_files+=("$a_out")
-            lock_files+=("ecosystem-bench/${pkg}/Cargo.lock")
             echo "::endgroup::"
           done
+
           slot_json="out-json/ecosystem-bench-${BENCH_SLOT}.json"
           python3 ci/ecosystem_bench.py --combine-slot \
             --time "${time_files[@]}" \
@@ -190,7 +228,7 @@ jobs:
             sysctl machdep.cpu || true
             sysctl hw.model || true
           fi
-      - name: Build and run fat-LTO ecosystem benchmarks (time + alloc)
+      - name: Build all fat-LTO binaries, run rotated cross-binary rounds, then measure allocs
         env:
           BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
           BENCH_SUITES: ${{ inputs.suites }}
@@ -198,29 +236,49 @@ jobs:
           BENCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
           mkdir -p raw-json out-json
           rustc_ver="$(rustc --version)"
           suites_filter="${BENCH_SUITES:-all}"
-          time_files=()
-          alloc_files=()
+          pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack)
+          pkg_count="${#pkgs[@]}"
           lock_files=()
-          for pkg in bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack; do
-            base="${pkg//-/_}"
+
+          # Phase 1: build every isolated binary before any timing sample is collected.
+          for pkg in "${pkgs[@]}"; do
             manifest="ecosystem-bench/${pkg}/Cargo.toml"
             echo "::group::build ${pkg} (release fat LTO)"
             cargo build --release --manifest-path "$manifest" --bins
             echo "::endgroup::"
-            echo "::group::time ${pkg}"
-            t_out="raw-json/${base}_time.json"
-            "ecosystem-bench/${pkg}/target/release/${base}_time" \
-              --rounds "$BENCH_ROUNDS" \
-              --slot "$BENCH_SLOT" \
-              --git-sha "${BENCH_SHA:0:12}" \
-              --rustc "$rustc_ver" \
-              --suites "$suites_filter" \
-              --json "$t_out"
-            time_files+=("$t_out")
+            lock_files+=("ecosystem-bench/${pkg}/Cargo.lock")
+          done
+
+          # Phase 2: interleave isolated binaries across rounds with rotated execution order.
+          time_files=()
+          for ((r = 0; r < BENCH_ROUNDS; r++)); do
+            echo "::group::timed round $((r + 1))/${BENCH_ROUNDS}"
+            for ((step = 0; step < pkg_count; step++)); do
+              idx=$(( (step + r) % pkg_count ))
+              pkg="${pkgs[$idx]}"
+              base="${pkg//-/_}"
+              t_out="raw-json/${base}_time_r${r}.json"
+              "ecosystem-bench/${pkg}/target/release/${base}_time" \
+                --rounds 1 \
+                --round-seed "$r" \
+                --slot "$BENCH_SLOT" \
+                --git-sha "${BENCH_SHA:0:12}" \
+                --rustc "$rustc_ver" \
+                --suites "$suites_filter" \
+                --json "$t_out"
+              time_files+=("$t_out")
+            done
             echo "::endgroup::"
+          done
+
+          # Phase 3: run allocation counters separately after all wall-clock rounds complete.
+          alloc_files=()
+          for pkg in "${pkgs[@]}"; do
+            base="${pkg//-/_}"
             echo "::group::alloc ${pkg}"
             a_out="raw-json/${base}_alloc.json"
             "ecosystem-bench/${pkg}/target/release/${base}_alloc" \
@@ -231,9 +289,9 @@ jobs:
               --suites "$suites_filter" \
               --json "$a_out"
             alloc_files+=("$a_out")
-            lock_files+=("ecosystem-bench/${pkg}/Cargo.lock")
             echo "::endgroup::"
           done
+
           slot_json="out-json/ecosystem-bench-${BENCH_SLOT}.json"
           python3 ci/ecosystem_bench.py --combine-slot \
             --time "${time_files[@]}" \
