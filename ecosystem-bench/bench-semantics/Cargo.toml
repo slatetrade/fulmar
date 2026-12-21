@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "bench-semantics"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Isolated Suite 4 HTTP semantics benchmark harness (http-semantics vs mime, mediatype, httpdate, multer)."
+
+[dependencies]
+bench-common = { path = "../bench-common" }
+http-semantics = { path = "../../http-semantics", default-features = false, features = ["std"] }
+mime = "0.3.18"
+mediatype = "0.23.0"
+httpdate = "1.0.4"
+multer = "3.1.0"
+bytes = "1.12.2"
+futures-core = "0.3.34"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

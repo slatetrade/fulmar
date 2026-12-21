@@ -1,0 +1,35 @@
+[workspace]
+
+[package]
+name = "bench-h1"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Isolated HTTP/1.1 ecosystem benchmark harness (h1-proto with memspan vs Rust and C parsers/encoders)."
+
+[dependencies]
+bench-common = { path = "../bench-common" }
+h1-proto = { path = "../../h1-proto", default-features = false, features = ["std", "memspan"] }
+httparse = { version = "1.10.1", features = ["std"] }
+verilith-http = "0.1.0"
+thhp = "0.2.0"
+simoom-http1 = "0.2.0"
+httpcodec = "0.2.3"
+bytecodec = "0.4.15"
+trillium-http = { version = "1.8.4", features = ["parse", "unstable"] }
+chunked_transfer = "1.5.0"
+http = "1.6.0"
+bytes = "1.12.2"
+futures-lite = "2.7.0"
+libc = "0.2"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+picohttpparser-sys = { version = "1.0.0", features = ["sse4"] }
+
+[target.'cfg(not(target_arch = "x86_64"))'.dependencies]
+picohttpparser-sys = { version = "1.0.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

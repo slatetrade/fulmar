@@ -1,0 +1,905 @@
+//! Shared timing, allocation counting, host metadata, and JSON output for
+//! `fulmar` cross-machine HTTP ecosystem benchmarks.
+
+pub mod fixtures;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::hint::black_box;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// Target wall-clock duration per calibrated timing batch (>= 50 ms).
+const TARGET_BATCH: Duration = Duration::from_millis(55);
+/// Maximum iterations per batch to avoid overflow on trivial operations.
+const MAX_ITERS: u64 = 50_000_000;
+/// Default number of interleaved measurement rounds.
+const DEFAULT_ROUNDS: usize = 7;
+/// Default number of measured operations for allocation counting.
+const DEFAULT_ALLOC_OPS: usize = 100;
+
+/// Global allocator wrapper counting allocations, total allocated bytes, and
+/// peak live bytes while armed.
+///
+/// Installed ONLY by `*_alloc` binaries so timing binaries run directly on
+/// `std::alloc::System` with zero instrumentation overhead.
+pub struct CountingAlloc;
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static BYTES: AtomicUsize = AtomicUsize::new(0);
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn record_grow(bytes: usize, count_alloc: bool) {
+  if !ARMED.load(Ordering::Relaxed) {
+    return;
+  }
+  if count_alloc {
+    ALLOCS.fetch_add(1, Ordering::Relaxed);
+  }
+  BYTES.fetch_add(bytes, Ordering::Relaxed);
+  let now = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+  let mut peak = PEAK.load(Ordering::Relaxed);
+  while now > peak {
+    match PEAK.compare_exchange_weak(peak, now, Ordering::Relaxed, Ordering::Relaxed) {
+      Ok(_) => break,
+      Err(observed) => peak = observed,
+    }
+  }
+}
+
+#[inline]
+fn record_shrink(bytes: usize) {
+  if !ARMED.load(Ordering::Relaxed) {
+    return;
+  }
+  let mut cur = LIVE.load(Ordering::Relaxed);
+  loop {
+    let next = cur.saturating_sub(bytes);
+    match LIVE.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+      Ok(_) => break,
+      Err(observed) => cur = observed,
+    }
+  }
+}
+
+// SAFETY: Every method forwards directly to `std::alloc::System` with the
+// caller's layout and pointer invariants unchanged; bookkeeping touches only
+// lock-free static atomics and never allocates or re-enters the allocator.
+unsafe impl GlobalAlloc for CountingAlloc {
+  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    // SAFETY: Caller upholds `GlobalAlloc::alloc` for `layout`.
+    let ptr = unsafe { System.alloc(layout) };
+    if !ptr.is_null() {
+      record_grow(layout.size(), true);
+    }
+    ptr
+  }
+
+  unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+    // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` for `layout`.
+    let ptr = unsafe { System.alloc_zeroed(layout) };
+    if !ptr.is_null() {
+      record_grow(layout.size(), true);
+    }
+    ptr
+  }
+
+  unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    // SAFETY: Caller upholds `GlobalAlloc::realloc` for `ptr`, `layout`, and `new_size`.
+    let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+    if !new_ptr.is_null() && ARMED.load(Ordering::Relaxed) {
+      ALLOCS.fetch_add(1, Ordering::Relaxed);
+      BYTES.fetch_add(new_size, Ordering::Relaxed);
+      if new_size >= layout.size() {
+        let delta = new_size - layout.size();
+        let now = LIVE.fetch_add(delta, Ordering::Relaxed) + delta;
+        let mut peak = PEAK.load(Ordering::Relaxed);
+        while now > peak {
+          match PEAK.compare_exchange_weak(peak, now, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => peak = observed,
+          }
+        }
+      } else {
+        record_shrink(layout.size() - new_size);
+      }
+    }
+    new_ptr
+  }
+
+  unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    record_shrink(layout.size());
+    // SAFETY: Caller upholds `GlobalAlloc::dealloc` for `ptr` and `layout`.
+    unsafe { System.dealloc(ptr, layout) }
+  }
+}
+
+/// Measured allocation totals for a single benchmark row.
+#[derive(Clone, Copy, Debug)]
+pub struct AllocStats {
+  pub ops: usize,
+  pub allocs_per_op: f64,
+  pub bytes_per_op: f64,
+  pub peak_bytes: usize,
+}
+
+/// Measures allocations across `ops` calls after 1 un-armed warm-up call.
+pub fn measure_allocs(ops: usize, f: &mut dyn FnMut() -> u64) -> AllocStats {
+  ARMED.store(false, Ordering::SeqCst);
+  black_box(f());
+
+  ALLOCS.store(0, Ordering::SeqCst);
+  BYTES.store(0, Ordering::SeqCst);
+  LIVE.store(0, Ordering::SeqCst);
+  PEAK.store(0, Ordering::SeqCst);
+  ARMED.store(true, Ordering::SeqCst);
+
+  for _ in 0..ops {
+    black_box(f());
+  }
+
+  ARMED.store(false, Ordering::SeqCst);
+  let allocs = ALLOCS.load(Ordering::SeqCst);
+  let bytes = BYTES.load(Ordering::SeqCst);
+  let peak_bytes = PEAK.load(Ordering::SeqCst);
+  let denom = ops.max(1) as f64;
+  AllocStats {
+    ops,
+    allocs_per_op: allocs as f64 / denom,
+    bytes_per_op: bytes as f64 / denom,
+    peak_bytes,
+  }
+}
+
+/// Metadata identifying one benchmark case within a suite and workload.
+#[derive(Clone, Debug)]
+pub struct CaseMeta {
+  pub suite_id: &'static str,
+  pub workload_id: &'static str,
+  pub workload_label: &'static str,
+  pub input_bytes: usize,
+  pub implementation: &'static str,
+  pub is_fulmar: bool,
+  pub fulmar_variant: &'static str,
+  pub is_reference_floor: bool,
+  pub scope_note: &'static str,
+}
+
+/// One executable benchmark case with its correctness check and hot closure.
+pub struct BenchCase {
+  pub meta: CaseMeta,
+  pub check: Box<dyn FnMut() -> Result<(), String>>,
+  pub run: Box<dyn FnMut() -> u64>,
+}
+
+/// Host platform, CPU model, and runtime ISA capability metadata.
+#[derive(Clone, Debug)]
+pub struct HostInfo {
+  pub os: String,
+  pub arch: String,
+  pub cpu_model: String,
+  pub cpu_family: String,
+  pub cpu_model_id: String,
+  pub hypervisor: String,
+  pub best_isa: String,
+  pub isa_features: String,
+  pub rustc_version: String,
+  pub git_sha: String,
+  pub runner_slot: String,
+}
+
+fn run_cmd_stdout(cmd: &str, args: &[&str]) -> Option<String> {
+  let out = Command::new(cmd).args(args).output().ok()?;
+  if !out.status.success() {
+    return None;
+  }
+  Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn lscpu_field(text: &str, prefix: &str) -> Option<String> {
+  for line in text.lines() {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix(prefix) {
+      let val = rest.trim();
+      if !val.is_empty() {
+        return Some(val.to_string());
+      }
+    }
+  }
+  None
+}
+
+fn detect_isa() -> (String, String) {
+  #[cfg(target_arch = "x86_64")]
+  {
+    let mut feats: Vec<&'static str> = Vec::new();
+    let checks: &[(&str, bool)] = &[
+      ("sse2", std::is_x86_feature_detected!("sse2")),
+      ("ssse3", std::is_x86_feature_detected!("ssse3")),
+      ("sse4.1", std::is_x86_feature_detected!("sse4.1")),
+      ("sse4.2", std::is_x86_feature_detected!("sse4.2")),
+      ("popcnt", std::is_x86_feature_detected!("popcnt")),
+      ("bmi1", std::is_x86_feature_detected!("bmi1")),
+      ("bmi2", std::is_x86_feature_detected!("bmi2")),
+      ("avx", std::is_x86_feature_detected!("avx")),
+      ("avx2", std::is_x86_feature_detected!("avx2")),
+      ("avx512f", std::is_x86_feature_detected!("avx512f")),
+      ("avx512bw", std::is_x86_feature_detected!("avx512bw")),
+      ("avx512cd", std::is_x86_feature_detected!("avx512cd")),
+      ("avx512dq", std::is_x86_feature_detected!("avx512dq")),
+      ("avx512vl", std::is_x86_feature_detected!("avx512vl")),
+      ("avx512vbmi", std::is_x86_feature_detected!("avx512vbmi")),
+      ("avx512vbmi2", std::is_x86_feature_detected!("avx512vbmi2")),
+      (
+        "avx512bitalg",
+        std::is_x86_feature_detected!("avx512bitalg"),
+      ),
+      (
+        "avx512vpopcntdq",
+        std::is_x86_feature_detected!("avx512vpopcntdq"),
+      ),
+      ("avx512vnni", std::is_x86_feature_detected!("avx512vnni")),
+    ];
+    for &(name, ok) in checks {
+      if ok {
+        feats.push(name);
+      }
+    }
+    let has_avx512_icl = std::is_x86_feature_detected!("avx512f")
+      && std::is_x86_feature_detected!("avx512bw")
+      && std::is_x86_feature_detected!("avx512cd")
+      && std::is_x86_feature_detected!("avx512dq")
+      && std::is_x86_feature_detected!("avx512vl")
+      && std::is_x86_feature_detected!("avx512vbmi")
+      && std::is_x86_feature_detected!("avx512vbmi2")
+      && std::is_x86_feature_detected!("avx512bitalg")
+      && std::is_x86_feature_detected!("avx512vpopcntdq");
+    let has_avx512_basic = std::is_x86_feature_detected!("avx512f")
+      && std::is_x86_feature_detected!("avx512bw")
+      && std::is_x86_feature_detected!("avx512vl");
+    let has_avx2 = std::is_x86_feature_detected!("avx2")
+      && std::is_x86_feature_detected!("bmi1")
+      && std::is_x86_feature_detected!("bmi2")
+      && std::is_x86_feature_detected!("popcnt")
+      && std::is_x86_feature_detected!("sse4.2");
+    let best = if has_avx512_icl {
+      "avx512"
+    } else if has_avx512_basic {
+      "avx512-basic"
+    } else if has_avx2 {
+      "avx2"
+    } else if std::is_x86_feature_detected!("sse4.2") {
+      "sse4.2"
+    } else if std::is_x86_feature_detected!("sse2") {
+      "sse2"
+    } else {
+      "scalar"
+    };
+    (best.to_string(), feats.join(","))
+  }
+
+  #[cfg(target_arch = "aarch64")]
+  {
+    let mut feats: Vec<&'static str> = vec!["neon"];
+    if std::arch::is_aarch64_feature_detected!("crc") {
+      feats.push("crc");
+    }
+    if std::arch::is_aarch64_feature_detected!("aes") {
+      feats.push("aes");
+    }
+    if std::arch::is_aarch64_feature_detected!("pmull") {
+      feats.push("pmull");
+    }
+    if std::arch::is_aarch64_feature_detected!("sha2") {
+      feats.push("sha2");
+    }
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+      feats.push("dotprod");
+    }
+    ("neon".to_string(), feats.join(","))
+  }
+
+  #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+  {
+    ("scalar".to_string(), String::new())
+  }
+}
+
+pub fn gather_host_info(
+  best_override: Option<String>,
+  slot_override: Option<String>,
+  git_sha_override: Option<String>,
+  rustc_override: Option<String>,
+) -> HostInfo {
+  #[cfg(target_os = "linux")]
+  let (cpu_model, cpu_family, cpu_model_id, hypervisor) = {
+    let mut cpu = String::from("unknown");
+    let mut family = String::from(std::env::consts::ARCH);
+    let mut model = String::from("unknown");
+    let mut hypervisor = String::from("none");
+    if let Some(out) = run_cmd_stdout("lscpu", &[]) {
+      if let Some(v) = lscpu_field(&out, "Model name:") {
+        cpu = v;
+      }
+      if let Some(v) = lscpu_field(&out, "CPU family:") {
+        family = v;
+      } else if let Some(v) = lscpu_field(&out, "Vendor ID:") {
+        family = v;
+      }
+      if let Some(v) = lscpu_field(&out, "Model:") {
+        model = v;
+      } else if let Some(v) = lscpu_field(&out, "Stepping:") {
+        model = v;
+      }
+      if let Some(v) = lscpu_field(&out, "Hypervisor vendor:") {
+        hypervisor = v;
+      }
+    }
+    (cpu, family, model, hypervisor)
+  };
+
+  #[cfg(target_os = "macos")]
+  let (cpu_model, cpu_family, cpu_model_id, hypervisor) = {
+    let mut cpu = String::from("unknown");
+    let mut model = String::from("unknown");
+    if let Some(out) = run_cmd_stdout("sysctl", &["-n", "machdep.cpu.brand_string"]) {
+      let val = out.trim();
+      if !val.is_empty() {
+        cpu = val.to_string();
+      }
+    }
+    if let Some(out) = run_cmd_stdout("sysctl", &["-n", "hw.model"]) {
+      let val = out.trim();
+      if !val.is_empty() {
+        model = val.to_string();
+        if cpu == "unknown" {
+          cpu = val.to_string();
+        }
+      }
+    }
+    (
+      cpu,
+      String::from(std::env::consts::ARCH),
+      model,
+      String::from("Apple"),
+    )
+  };
+
+  #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+  let (cpu_model, cpu_family, cpu_model_id, hypervisor) = (
+    String::from("unknown"),
+    String::from(std::env::consts::ARCH),
+    String::from("unknown"),
+    String::from("none"),
+  );
+
+  let (detected_best, isa_features) = detect_isa();
+  let best_isa = best_override.unwrap_or(detected_best);
+
+  let rustc_version = rustc_override
+    .or_else(|| run_cmd_stdout("rustc", &["--version"]).map(|s| s.trim().to_string()))
+    .unwrap_or_else(|| String::from("unknown"));
+  let git_sha = git_sha_override
+    .or_else(|| {
+      run_cmd_stdout("git", &["rev-parse", "--short=12", "HEAD"]).map(|s| s.trim().to_string())
+    })
+    .unwrap_or_else(|| String::from("unknown"));
+  let runner_slot =
+    slot_override.unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
+
+  HostInfo {
+    os: std::env::consts::OS.to_string(),
+    arch: std::env::consts::ARCH.to_string(),
+    cpu_model,
+    cpu_family,
+    cpu_model_id,
+    hypervisor,
+    best_isa,
+    isa_features,
+    rustc_version,
+    git_sha,
+    runner_slot,
+  }
+}
+
+fn json_escape(s: &str) -> String {
+  let mut out = String::with_capacity(s.len() + 2);
+  out.push('"');
+  for ch in s.chars() {
+    match ch {
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      c if c.is_control() => {
+        let _ = write!(out, "\\u{:04x}", c as u32);
+      }
+      c => out.push(c),
+    }
+  }
+  out.push('"');
+  out
+}
+
+fn write_host_and_versions(
+  out: &mut String,
+  binary: &str,
+  mode: &str,
+  host: &HostInfo,
+  versions: &BTreeMap<&'static str, &'static str>,
+) {
+  let _ = writeln!(out, "{{");
+  let _ = writeln!(out, "  \"schema_version\": 1,");
+  let _ = writeln!(out, "  \"binary\": {},", json_escape(binary));
+  let _ = writeln!(out, "  \"mode\": {},", json_escape(mode));
+  let _ = writeln!(out, "  \"host\": {{");
+  let _ = writeln!(out, "    \"os\": {},", json_escape(&host.os));
+  let _ = writeln!(out, "    \"arch\": {},", json_escape(&host.arch));
+  let _ = writeln!(out, "    \"cpu_model\": {},", json_escape(&host.cpu_model));
+  let _ = writeln!(
+    out,
+    "    \"cpu_family\": {},",
+    json_escape(&host.cpu_family)
+  );
+  let _ = writeln!(
+    out,
+    "    \"cpu_model_id\": {},",
+    json_escape(&host.cpu_model_id)
+  );
+  let _ = writeln!(
+    out,
+    "    \"hypervisor\": {},",
+    json_escape(&host.hypervisor)
+  );
+  let _ = writeln!(out, "    \"best_isa\": {},", json_escape(&host.best_isa));
+  let _ = writeln!(
+    out,
+    "    \"isa_features\": {},",
+    json_escape(&host.isa_features)
+  );
+  let _ = writeln!(
+    out,
+    "    \"rustc_version\": {},",
+    json_escape(&host.rustc_version)
+  );
+  let _ = writeln!(out, "    \"git_sha\": {},", json_escape(&host.git_sha));
+  let _ = writeln!(
+    out,
+    "    \"runner_slot\": {}",
+    json_escape(&host.runner_slot)
+  );
+  let _ = writeln!(out, "  }},");
+  let _ = writeln!(out, "  \"crate_versions\": {{");
+  for (idx, (k, v)) in versions.iter().enumerate() {
+    let comma = if idx + 1 < versions.len() { "," } else { "" };
+    let _ = writeln!(out, "    {}: {}{}", json_escape(k), json_escape(v), comma);
+  }
+  let _ = writeln!(out, "  }},");
+}
+
+fn calibrate_iters(f: &mut dyn FnMut() -> u64) -> u64 {
+  black_box(f());
+  let mut batch: u64 = 1;
+  loop {
+    let start = Instant::now();
+    for _ in 0..batch {
+      black_box(f());
+    }
+    let elapsed = start.elapsed();
+    if elapsed >= Duration::from_millis(2) || batch >= MAX_ITERS {
+      let ns = elapsed.as_nanos().max(1) as f64;
+      let target = TARGET_BATCH.as_nanos() as f64;
+      let est = ((batch as f64) * (target / ns)).ceil() as u64;
+      return est.clamp(1, MAX_ITERS);
+    }
+    batch = batch.saturating_mul(4).min(MAX_ITERS);
+  }
+}
+
+fn time_batch(f: &mut dyn FnMut() -> u64, iters: u64) -> f64 {
+  let start = Instant::now();
+  for _ in 0..iters {
+    black_box(f());
+  }
+  let elapsed = start.elapsed();
+  black_box(&elapsed);
+  elapsed.as_nanos() as f64 / iters as f64
+}
+
+fn compute_stats(samples: &[f64]) -> (f64, f64, f64, f64, f64) {
+  let mut sorted = samples.to_vec();
+  sorted.sort_by(|a, b| a.total_cmp(b));
+  let n = sorted.len();
+  let median = if n % 2 == 1 {
+    sorted[n / 2]
+  } else {
+    0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+  };
+  let min = sorted[0];
+  let max = sorted[n - 1];
+  let mean = sorted.iter().sum::<f64>() / n as f64;
+  let variance = sorted
+    .iter()
+    .map(|&x| {
+      let d = x - mean;
+      d * d
+    })
+    .sum::<f64>()
+    / n as f64;
+  let cv_pct = if mean > 0.0 {
+    (variance.sqrt() / mean) * 100.0
+  } else {
+    0.0
+  };
+  (median, min, max, mean, cv_pct)
+}
+
+enum CliMode {
+  List,
+  Check,
+  Run { json_path: String },
+}
+
+struct CliArgs {
+  mode: CliMode,
+  rounds: usize,
+  ops: usize,
+  suites: Option<Vec<String>>,
+  best_isa: Option<String>,
+  slot: Option<String>,
+  git_sha: Option<String>,
+  rustc: Option<String>,
+}
+
+fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
+  let args: Vec<String> = std::env::args().skip(1).collect();
+  let mut list = false;
+  let mut check = false;
+  let mut json: Option<String> = None;
+  let mut rounds = DEFAULT_ROUNDS;
+  let mut ops = DEFAULT_ALLOC_OPS;
+  let mut suites: Option<Vec<String>> = None;
+  let mut best_isa: Option<String> = None;
+  let mut slot: Option<String> = None;
+  let mut git_sha: Option<String> = None;
+  let mut rustc: Option<String> = None;
+
+  let mut i = 0;
+  while i < args.len() {
+    match args[i].as_str() {
+      "--list" => list = true,
+      "--check" => check = true,
+      "--rounds" => {
+        i += 1;
+        let v = args.get(i).ok_or("--rounds requires a value")?;
+        rounds = v
+          .parse()
+          .map_err(|e| format!("invalid --rounds `{v}`: {e}"))?;
+        if rounds == 0 {
+          return Err(String::from("--rounds must be >= 1"));
+        }
+      }
+      "--ops" => {
+        i += 1;
+        let v = args.get(i).ok_or("--ops requires a value")?;
+        ops = v.parse().map_err(|e| format!("invalid --ops `{v}`: {e}"))?;
+        if ops == 0 {
+          return Err(String::from("--ops must be >= 1"));
+        }
+      }
+      "--suites" => {
+        i += 1;
+        let v = args.get(i).ok_or("--suites requires a value")?;
+        let parsed: Vec<String> = v
+          .split(',')
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(String::from)
+          .collect();
+        if !parsed.is_empty() {
+          suites = Some(parsed);
+        }
+      }
+      "--json" => {
+        i += 1;
+        json = Some(args.get(i).ok_or("--json requires a value")?.clone());
+      }
+      "--best-isa" => {
+        i += 1;
+        best_isa = Some(args.get(i).ok_or("--best-isa requires a value")?.clone());
+      }
+      "--slot" => {
+        i += 1;
+        slot = Some(args.get(i).ok_or("--slot requires a value")?.clone());
+      }
+      "--git-sha" => {
+        i += 1;
+        git_sha = Some(args.get(i).ok_or("--git-sha requires a value")?.clone());
+      }
+      "--rustc" => {
+        i += 1;
+        rustc = Some(args.get(i).ok_or("--rustc requires a value")?.clone());
+      }
+      other => return Err(format!("unknown argument `{other}`")),
+    }
+    i += 1;
+  }
+
+  let mode = if list {
+    CliMode::List
+  } else if check {
+    CliMode::Check
+  } else if let Some(json_path) = json {
+    CliMode::Run { json_path }
+  } else if is_alloc {
+    return Err(String::from(
+      "usage: <bin> --list | --check | --json <path> [--ops N] [--suites s1,s2] [--slot S]",
+    ));
+  } else {
+    return Err(String::from(
+      "usage: <bin> --list | --check | --rounds <N> --json <path> [--suites s1,s2] [--slot S]",
+    ));
+  };
+
+  Ok(CliArgs {
+    mode,
+    rounds,
+    ops,
+    suites,
+    best_isa,
+    slot,
+    git_sha,
+    rustc,
+  })
+}
+
+fn suite_matches(filter: &Option<Vec<String>>, meta: &CaseMeta) -> bool {
+  let Some(items) = filter else {
+    return true;
+  };
+  items.iter().any(|f| {
+    let f = f.as_str();
+    f.eq_ignore_ascii_case("all")
+      || f.eq_ignore_ascii_case(meta.suite_id)
+      || f.eq_ignore_ascii_case(meta.workload_id)
+      || meta.workload_id.starts_with(f)
+  })
+}
+
+/// Entry point for wall-clock timing binaries (running on `std::alloc::System`).
+pub fn run_time_cli(
+  binary: &str,
+  versions: BTreeMap<&'static str, &'static str>,
+  mut cases: Vec<BenchCase>,
+) {
+  let cli = match parse_cli(false) {
+    Ok(v) => v,
+    Err(e) => {
+      eprintln!("{e}");
+      std::process::exit(2);
+    }
+  };
+  cases.retain(|c| suite_matches(&cli.suites, &c.meta));
+  let host = gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc);
+
+  match cli.mode {
+    CliMode::List => {
+      for c in &cases {
+        println!(
+          "{}/{}/{}",
+          c.meta.suite_id, c.meta.workload_id, c.meta.implementation
+        );
+      }
+    }
+    CliMode::Check => {
+      println!(
+        "[{binary}] host={} ({}/{} isa={})",
+        host.cpu_model, host.os, host.arch, host.best_isa
+      );
+      for c in &mut cases {
+        if let Err(err) = (c.check)() {
+          eprintln!(
+            "CHECK FAILED {}/{}/{}: {err}",
+            c.meta.suite_id, c.meta.workload_id, c.meta.implementation
+          );
+          std::process::exit(1);
+        }
+      }
+      println!("[{binary}] checked {} rows ok", cases.len());
+    }
+    CliMode::Run { json_path } => {
+      println!(
+        "[{binary}] host={} ({}/{} isa={} slot={})",
+        host.cpu_model, host.os, host.arch, host.best_isa, host.runner_slot
+      );
+      // Always run 100% correctness pre-checks before timing.
+      for c in &mut cases {
+        if let Err(err) = (c.check)() {
+          eprintln!(
+            "PRE-CHECK FAILED {}/{}/{}: {err}",
+            c.meta.suite_id, c.meta.workload_id, c.meta.implementation
+          );
+          std::process::exit(1);
+        }
+      }
+
+      // Group case indices by workload_id preserving insertion order so all
+      // contenders within one workload run in rotated round-robin order.
+      let mut workload_order: Vec<&'static str> = Vec::new();
+      let mut groups: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
+      for (idx, c) in cases.iter().enumerate() {
+        if !groups.contains_key(c.meta.workload_id) {
+          workload_order.push(c.meta.workload_id);
+        }
+        groups.entry(c.meta.workload_id).or_default().push(idx);
+      }
+
+      let mut json = String::new();
+      write_host_and_versions(&mut json, binary, "time", &host, &versions);
+      let _ = writeln!(json, "  \"rows\": [");
+      let total_rows = cases.len();
+      let mut emitted = 0usize;
+
+      for wid in workload_order {
+        let idxs = &groups[wid];
+        let n = idxs.len();
+        let mut iters = vec![0u64; n];
+        let mut samples = vec![Vec::with_capacity(cli.rounds); n];
+        for (pos, &cidx) in idxs.iter().enumerate() {
+          iters[pos] = calibrate_iters(cases[cidx].run.as_mut());
+        }
+        for round in 0..cli.rounds {
+          for step in 0..n {
+            let pos = (step + round) % n;
+            let cidx = idxs[pos];
+            let ns = time_batch(cases[cidx].run.as_mut(), iters[pos]);
+            samples[pos].push(ns);
+          }
+        }
+        for (pos, &cidx) in idxs.iter().enumerate() {
+          let meta = &cases[cidx].meta;
+          let (median_ns, min_ns, max_ns, mean_ns, cv_pct) = compute_stats(&samples[pos]);
+          let throughput_mib_s = if meta.input_bytes > 0 && median_ns > 0.0 {
+            (meta.input_bytes as f64 / (1024.0 * 1024.0)) / (median_ns * 1e-9)
+          } else {
+            0.0
+          };
+          emitted += 1;
+          let comma = if emitted < total_rows { "," } else { "" };
+          let round_list: String = samples[pos]
+            .iter()
+            .map(|v| format!("{v:.4}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+          let _ = writeln!(
+            json,
+            "    {{\"suite_id\":{},\"workload_id\":{},\"workload_label\":{},\"input_bytes\":{},\"implementation\":{},\"is_fulmar\":{},\"fulmar_variant\":{},\"is_reference_floor\":{},\"scope_note\":{},\"rounds\":{},\"iters_per_round\":{},\"median_ns\":{:.4},\"min_ns\":{:.4},\"max_ns\":{:.4},\"mean_ns\":{:.4},\"cv_pct\":{:.3},\"throughput_mib_s\":{:.2},\"round_ns\":[{}]}}{}",
+            json_escape(meta.suite_id),
+            json_escape(meta.workload_id),
+            json_escape(meta.workload_label),
+            meta.input_bytes,
+            json_escape(meta.implementation),
+            meta.is_fulmar,
+            json_escape(meta.fulmar_variant),
+            meta.is_reference_floor,
+            json_escape(meta.scope_note),
+            cli.rounds,
+            iters[pos],
+            median_ns,
+            min_ns,
+            max_ns,
+            mean_ns,
+            cv_pct,
+            throughput_mib_s,
+            round_list,
+            comma,
+          );
+        }
+      }
+
+      let _ = writeln!(json, "  ]");
+      let _ = writeln!(json, "}}");
+      if let Some(parent) = std::path::Path::new(&json_path).parent()
+        && !parent.as_os_str().is_empty()
+      {
+        let _ = std::fs::create_dir_all(parent);
+      }
+      if let Err(err) = std::fs::write(&json_path, json) {
+        eprintln!("cannot write {json_path}: {err}");
+        std::process::exit(1);
+      }
+      println!("[{binary}] wrote {emitted} timed rows to {json_path}");
+    }
+  }
+}
+
+/// Entry point for allocation-counting binaries (with `CountingAlloc` installed).
+pub fn run_alloc_cli(
+  binary: &str,
+  versions: BTreeMap<&'static str, &'static str>,
+  mut cases: Vec<BenchCase>,
+) {
+  let cli = match parse_cli(true) {
+    Ok(v) => v,
+    Err(e) => {
+      eprintln!("{e}");
+      std::process::exit(2);
+    }
+  };
+  cases.retain(|c| suite_matches(&cli.suites, &c.meta));
+  let host = gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc);
+
+  match cli.mode {
+    CliMode::List => {
+      for c in &cases {
+        println!(
+          "{}/{}/{}",
+          c.meta.suite_id, c.meta.workload_id, c.meta.implementation
+        );
+      }
+    }
+    CliMode::Check => {
+      for c in &mut cases {
+        if let Err(err) = (c.check)() {
+          eprintln!(
+            "CHECK FAILED {}/{}/{}: {err}",
+            c.meta.suite_id, c.meta.workload_id, c.meta.implementation
+          );
+          std::process::exit(1);
+        }
+      }
+      println!("[{binary}] checked {} alloc rows ok", cases.len());
+    }
+    CliMode::Run { json_path } => {
+      for c in &mut cases {
+        if let Err(err) = (c.check)() {
+          eprintln!(
+            "PRE-CHECK FAILED {}/{}/{}: {err}",
+            c.meta.suite_id, c.meta.workload_id, c.meta.implementation
+          );
+          std::process::exit(1);
+        }
+      }
+
+      let mut json = String::new();
+      write_host_and_versions(&mut json, binary, "alloc", &host, &versions);
+      let _ = writeln!(json, "  \"rows\": [");
+      let total = cases.len();
+      for (idx, c) in cases.iter_mut().enumerate() {
+        let stats = measure_allocs(cli.ops, c.run.as_mut());
+        let comma = if idx + 1 < total { "," } else { "" };
+        let _ = writeln!(
+          json,
+          "    {{\"suite_id\":{},\"workload_id\":{},\"implementation\":{},\"ops\":{},\"allocs_per_op\":{:.4},\"bytes_per_op\":{:.4},\"peak_bytes\":{}}}{}",
+          json_escape(c.meta.suite_id),
+          json_escape(c.meta.workload_id),
+          json_escape(c.meta.implementation),
+          stats.ops,
+          stats.allocs_per_op,
+          stats.bytes_per_op,
+          stats.peak_bytes,
+          comma,
+        );
+      }
+      let _ = writeln!(json, "  ]");
+      let _ = writeln!(json, "}}");
+      if let Some(parent) = std::path::Path::new(&json_path).parent()
+        && !parent.as_os_str().is_empty()
+      {
+        let _ = std::fs::create_dir_all(parent);
+      }
+      if let Err(err) = std::fs::write(&json_path, json) {
+        eprintln!("cannot write {json_path}: {err}");
+        std::process::exit(1);
+      }
+      println!("[{binary}] wrote {total} alloc rows to {json_path}");
+    }
+  }
+}
