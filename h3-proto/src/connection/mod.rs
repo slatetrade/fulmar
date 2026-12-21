@@ -1779,6 +1779,10 @@ struct ControlState<'a, B = DefaultCtrlBuf<'a>> {
   /// this client's peer control stream (distinguishing an empty `ORIGIN` frame
   /// from never having received one).
   origin_received: bool,
+  /// When `true`, client connections ignore RFC 9412 `ORIGIN` frames as
+  /// unknown/skipped (RFC 8336 §2.2 for proxy-configured clients) without
+  /// applying ORIGIN-specific limits or mutating `peer_origins`.
+  ignore_origin: bool,
   /// Validated `ORIGIN` byte prefix length in `payload[..origin_len]`.
   origin_len: u16,
   /// Number of validated origins stored in `payload[..origin_len]`.
@@ -1813,6 +1817,7 @@ impl<B> ControlState<'_, B> {
     Self {
       settings_seen: false,
       origin_received: false,
+      ignore_origin: false,
       origin_len: 0,
       origin_count: 0,
       goaway: OptGoAwayId::NONE,
@@ -1835,6 +1840,27 @@ impl<B> ControlState<'_, B> {
     }
     let slice = self.payload.as_ref().get(..usize::from(self.origin_len))?;
     Some(PeerOrigins::new(slice))
+  }
+
+  /// Configures whether RFC 9412 `ORIGIN` frames are skipped as ignored
+  /// (RFC 8336 §2.2 proxy client mode). Enabling while mid-`ORIGIN` frame
+  /// cleanly transitions the parser to `CtrlCur::Skip` and clears any retained
+  /// Origin Set.
+  fn set_ignore_origin(&mut self, ignore: bool) {
+    self.ignore_origin = ignore;
+    if ignore {
+      self.origin_received = false;
+      self.origin_len = 0;
+      self.origin_count = 0;
+      if let CtrlCur::Origin {
+        frame_remaining, ..
+      } = self.cur
+      {
+        self.cur = CtrlCur::Skip {
+          remaining: u64::from(frame_remaining),
+        };
+      }
+    }
   }
 
   /// Removes `target` from the committed RFC 9412 Origin Set (for example,
@@ -1907,13 +1933,14 @@ impl<B> ControlState<'_, B> {
           if rm_end < tail && payload.get(..tail).is_some() {
             payload.copy_within(rm_end..tail, rm_start);
           }
-        } else if matches!(phase, OriginPhase::Body) && !*staged && matched_removed {
+        } else if matches!(phase, OriginPhase::Body) && !*staged {
           let cap = payload.len().min(origin::MAX_ORIGIN_PAYLOAD_LEN);
           let new_p_len = p_len.saturating_sub(rm_width);
           let needed_end = new_p_len
             .saturating_add(2)
             .saturating_add(usize::from(*entry_len));
-          if needed_end <= cap
+          if matched_removed
+            && needed_end <= cap
             && let Some(region) = payload.get_mut(rm_start..p_len)
             && rm_width <= region.len()
           {
@@ -1922,38 +1949,47 @@ impl<B> ControlState<'_, B> {
             // at the exact staging offset `new_p_len` for the in-flight entry.
             region.rotate_left(rm_width);
             *staged = true;
-          } else if matches!(phase, OriginPhase::Body) && !*staged && *entry_pos == 0 {
+          } else {
             if rm_end < p_len && payload.get(..p_len).is_some() {
               payload.copy_within(rm_end..p_len, rm_start);
             }
-            let cap = payload.len().min(origin::MAX_ORIGIN_PAYLOAD_LEN);
-            let new_p_len = p_len.saturating_sub(rm_width);
-            let needed_end = new_p_len
-              .saturating_add(2)
-              .saturating_add(usize::from(*entry_len));
-            if needed_end <= cap
-              && let Some(hdr_dst) = payload.get_mut(new_p_len..new_p_len.saturating_add(2))
-            {
-              hdr_dst.copy_from_slice(&entry_len.to_be_bytes());
-              *staged = true;
+            if needed_end <= cap {
+              if *entry_pos == 0 {
+                if let Some(hdr_dst) = payload.get_mut(new_p_len..new_p_len.saturating_add(2)) {
+                  hdr_dst.copy_from_slice(&entry_len.to_be_bytes());
+                  *staged = true;
+                }
+              } else if *dup_mask != 0 {
+                // A surviving retained entry has the same length and matches the
+                // entire received prefix; reconstruct `[entry_len][prefix]` into
+                // the newly freed staging region so a diverging suffix commits.
+                let target_idx = dup_mask.trailing_zeros();
+                let mut walk = 0usize;
+                let mut cur_idx = 0u32;
+                let mut src_start: Option<usize> = None;
+                while walk < new_p_len {
+                  let rest = payload.get(walk..new_p_len).unwrap_or(&[]);
+                  let Ok((consumed, _)) = origin::decode_origin_entry(rest) else {
+                    break;
+                  };
+                  if cur_idx == target_idx {
+                    src_start = Some(walk);
+                    break;
+                  }
+                  walk = walk.saturating_add(consumed);
+                  cur_idx = cur_idx.saturating_add(1);
+                }
+                if let Some(src) = src_start {
+                  let copy_len = 2usize.saturating_add(usize::from(*entry_pos));
+                  let src_end = src.saturating_add(copy_len);
+                  let dst_end = new_p_len.saturating_add(copy_len);
+                  if src_end <= new_p_len && dst_end <= cap {
+                    payload.copy_within(src..src_end, new_p_len);
+                    *staged = true;
+                  }
+                }
+              }
             }
-          } else if rm_end < p_len && payload.get(..p_len).is_some() {
-            payload.copy_within(rm_end..p_len, rm_start);
-          }
-        } else if matches!(phase, OriginPhase::Body) && !*staged && *entry_pos == 0 {
-          if rm_end < p_len && payload.get(..p_len).is_some() {
-            payload.copy_within(rm_end..p_len, rm_start);
-          }
-          let cap = payload.len().min(origin::MAX_ORIGIN_PAYLOAD_LEN);
-          let new_p_len = p_len.saturating_sub(rm_width);
-          let needed_end = new_p_len
-            .saturating_add(2)
-            .saturating_add(usize::from(*entry_len));
-          if needed_end <= cap
-            && let Some(hdr_dst) = payload.get_mut(new_p_len..new_p_len.saturating_add(2))
-          {
-            hdr_dst.copy_from_slice(&entry_len.to_be_bytes());
-            *staged = true;
           }
         } else if rm_end < p_len && payload.get(..p_len).is_some() {
           payload.copy_within(rm_end..p_len, rm_start);
@@ -2394,7 +2430,7 @@ impl<B> ControlState<'_, B> {
       // individual ASCII-Origin entries are ignored, while truncated framing is
       // fatal.
       frame::FrameKind::Origin => {
-        if !is_client {
+        if !is_client || self.ignore_origin {
           self.cur = CtrlCur::Skip {
             remaining: hdr.length(),
           };
@@ -6101,6 +6137,26 @@ where
   Mo: Mode,
   St: StreamStore<StreamEntry<'req, ReqBuf>>,
 {
+  /// Configures whether this client ignores RFC 9412 `ORIGIN` frames as
+  /// unknown/skipped (RFC 8336 §2.2: clients configured to use a proxy MUST
+  /// ignore `ORIGIN` frames).
+  ///
+  /// When enabled, inbound `ORIGIN` frames after `SETTINGS` are skipped in O(1)
+  /// memory without enforcing ORIGIN-specific payload caps, mutating
+  /// [`peer_origins`](Self::peer_origins), or emitting [`Event::Origin`].
+  pub fn set_ignore_origin(&mut self, ignore: bool) {
+    self.ctrl.set_ignore_origin(ignore);
+    if ignore {
+      self.origin_event_due = None;
+    }
+  }
+
+  /// Whether this client is configured to ignore RFC 9412 `ORIGIN` frames
+  /// (RFC 8336 §2.2 proxy mode).
+  pub const fn ignore_origin(&self) -> bool {
+    self.ctrl.ignore_origin
+  }
+
   /// Removes `origin` from this client's accumulated RFC 9412 Origin Set
   /// (for instance, after receiving an HTTP `421 Misdirected Request` response
   /// per RFC 8336 §2.3), returning `true` if it was present.

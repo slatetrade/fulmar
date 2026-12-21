@@ -268,14 +268,14 @@ impl OriginValidator {
         }
       }
       OriginValState::RegNamePct1 => {
-        self.state = if b.is_ascii_hexdigit() {
+        self.state = if is_lower_hexdigit(b) {
           OriginValState::RegNamePct2
         } else {
           OriginValState::Invalid
         };
       }
       OriginValState::RegNamePct2 => {
-        self.state = if b.is_ascii_hexdigit() {
+        self.state = if is_lower_hexdigit(b) {
           OriginValState::RegName
         } else {
           OriginValState::Invalid

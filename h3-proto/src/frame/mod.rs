@@ -21,17 +21,14 @@ pub const PRIORITY_UPDATE_REQUEST_FRAME_TYPE: u64 = 0xf0700;
 /// Wire frame type code for RFC 9218 push-stream `PRIORITY_UPDATE` (`0xf0701`).
 pub const PRIORITY_UPDATE_PUSH_FRAME_TYPE: u64 = 0xf0701;
 
-// `as_str`/`IsVariant` (rust-type-conventions) are intentionally omitted on
-// `FrameType`: its canonical projection is `code()` and no diagnostic consumer
-// needs a string slug yet. `FrameKind` carries both (it drives frame-placement
-// policy and benefits from a human-readable name).
 /// A core RFC 9114 frame type we emit.
 ///
 /// Extension frame types (such as RFC 9412 [`ORIGIN_FRAME_TYPE`] and RFC 9218
 /// [`PRIORITY_UPDATE_REQUEST_FRAME_TYPE`] / [`PRIORITY_UPDATE_PUSH_FRAME_TYPE`])
 /// use [`encode_header_raw`] so existing exhaustive matches on `FrameType`
 /// remain compatible.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, derive_more::Display)]
+#[display("{}", self.as_str())]
 pub enum FrameType {
   /// `DATA` (0x00) — tunnel payload.
   Data,
@@ -52,6 +49,17 @@ impl FrameType {
       Self::Headers => 0x01,
       Self::Settings => 0x04,
       Self::GoAway => 0x07,
+    }
+  }
+
+  /// Returns the string name of this frame type (for diagnostics).
+  #[inline(always)]
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Data => "DATA",
+      Self::Headers => "HEADERS",
+      Self::Settings => "SETTINGS",
+      Self::GoAway => "GOAWAY",
     }
   }
 }

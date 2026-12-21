@@ -15384,6 +15384,121 @@ fn remove_peer_origin_after_421_allows_readvertisement_including_mid_fragment() 
 }
 
 #[test]
+fn remove_other_origin_recovers_fragmented_entry_from_surviving_prefix() {
+  let mut scratch = [0u8; 256];
+  // 24-byte control buffer holds exactly `https://aa` (12B) + `https://ba` (12B).
+  for (incoming, expected) in [
+    ("https://bb", &["https://ba", "https://bb"][..]),
+    ("https://ba", &["https://ba"][..]),
+  ] {
+    let mut req_buf = std::vec![0u8; HDR_CAP];
+    let mut ctrl_buf = [0u8; 24];
+    let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+    let mut event_slots = [None; 8];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+    let mut client = BorrowedConnection::<Client, General>::with_buffers(
+      &mut req_buf[..],
+      &mut ctrl_buf[..],
+      &mut tx_buf[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+    );
+    client.start().unwrap();
+
+    let mut fbuf = [0u8; 64];
+    let n_init = origin::encode_origin_frame(["https://aa", "https://ba"], &mut fbuf).unwrap();
+    let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+    init.extend_from_slice(&fbuf[..n_init]);
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &init, &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    let _ = client.poll_event();
+
+    // Feed `https://b` (9 of 10 bytes) while buffer is full; matches surviving `https://ba`.
+    let n_in = origin::encode_origin_frame([incoming], &mut fbuf).unwrap();
+    let split = 4 + 9;
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &fbuf[..split], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    // Remove the non-matching entry `https://aa` mid-fragment.
+    assert!(client.remove_peer_origin("https://aa"));
+    // Feed the final byte (`b` or `a`): must recover prefix from surviving `https://ba`.
+    {
+      let mut f = client
+        .handle_stream(StreamId::new(3), &fbuf[split..n_in], &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(!client.is_failed());
+    let after: Vec<&str> = client.peer_origins().unwrap().collect();
+    assert_eq!(after, expected);
+  }
+}
+
+#[test]
+fn proxy_client_set_ignore_origin_skips_oversized_and_mid_fragment_origin_frames() {
+  let mut scratch = [0u8; 256];
+  let mut client = Connection::<Client, General>::new();
+  assert!(!client.ignore_origin());
+  client.set_ignore_origin(true);
+  assert!(client.ignore_origin());
+  client.start().unwrap();
+
+  // Build an ORIGIN frame larger than MAX_ORIGIN_PAYLOAD_LEN (2048 bytes payload)
+  // followed by a valid GOAWAY(8): proxy client MUST skip ORIGIN cleanly without
+  // ExcessiveLoad and still process subsequent frames.
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut hdr = [0u8; 8];
+  let hlen = frame::encode_header_raw(frame::ORIGIN_FRAME_TYPE, 2048, &mut hdr).unwrap();
+  wire.extend_from_slice(&hdr[..hlen]);
+  wire.resize(wire.len() + 2048, b'X');
+  wire.extend_from_slice(&[0x07, 0x01, 0x08]);
+
+  for chunk in wire.chunks(37) {
+    let mut f = client
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  assert!(client.peer_origins().is_none());
+  assert_eq!(client.poll_event(), Some(Event::GoAway(8)));
+  assert_eq!(client.poll_event(), None);
+
+  // Enabling set_ignore_origin(true) mid-fragmented ORIGIN skips its remainder cleanly.
+  let mut c2 = Connection::<Client, General>::new();
+  c2.start().unwrap();
+  let mut fbuf = [0u8; 64];
+  let n = origin::encode_origin_frame(["https://example.com"], &mut fbuf).unwrap();
+  let mut part1 = Vec::from([0x00u8, 0x04, 0x00]);
+  part1.extend_from_slice(&fbuf[..6]);
+  {
+    let mut f = c2
+      .handle_stream(StreamId::new(3), &part1, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  c2.set_ignore_origin(true);
+  let mut part2 = fbuf[6..n].to_vec();
+  part2.extend_from_slice(&[0x07, 0x01, 0x04]);
+  {
+    let mut f = c2
+      .handle_stream(StreamId::new(3), &part2, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!c2.is_failed());
+  assert!(c2.peer_origins().is_none());
+  assert_eq!(c2.poll_event(), Some(Event::GoAway(4)));
+}
+
+#[test]
 fn goaway_does_not_split_partially_written_control_frame() {
   // Server: partially write ORIGIN (1 byte), call goaway(), verify remaining
   // ORIGIN bytes finish BEFORE GOAWAY starts (even after a consume(0) stall).

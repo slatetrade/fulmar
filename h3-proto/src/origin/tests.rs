@@ -4,6 +4,7 @@ use super::*;
 fn ascii_origin_validation() {
   for valid in [
     "https://example.com",
+    "https://a%6a.example",
     "https://example.com:8443",
     "https://example.com:80",
     "http://127.0.0.1:8080",
@@ -44,6 +45,8 @@ fn ascii_origin_validation() {
     "https://Example.COM",
     "https://[2001:DB8::1]",
     "https://[V1.fe80::1]",
+    "https://a%6A.example",
+    "https://a%6A",
     "https://[::1]:443",
     "http://example.com:80",
     "ws://example.com:80",

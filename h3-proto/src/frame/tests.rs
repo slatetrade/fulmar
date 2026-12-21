@@ -136,6 +136,13 @@ fn goaway_frame_roundtrips_at_every_varint_width() {
     assert_eq!(decode_goaway(&buf[consumed..n]), Ok(id), "id {id}");
   }
   assert_eq!(FrameType::GoAway.code(), 0x07);
+  assert_eq!(FrameType::GoAway.as_str(), "GOAWAY");
+  assert!(FrameType::Data.is_data());
+  assert!(FrameType::Headers.is_headers());
+  assert!(FrameType::Settings.is_settings());
+  assert!(FrameType::GoAway.is_go_away());
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  assert_eq!(std::format!("{}", FrameType::Settings), "SETTINGS");
 }
 
 #[test]
