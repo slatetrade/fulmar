@@ -765,7 +765,7 @@ fn r3_provisional_deferral_cancel_memo_unclamped_decoder_and_bounded_literals() 
   // Literal with static name ref 1 (:path), raw value of 70_000 bytes (> 64 KiB).
   let mut oversized_raw = std::vec![0x00u8, 0x00, 0x51];
   let mut len_buf = [0u8; 10];
-  let ln = encode_int(&mut len_buf, 0, 70_000, 7, 0x00).unwrap();
+  let ln = super::int::encode_int(&mut len_buf, 0, 70_000, 7, 0x00).unwrap();
   oversized_raw.extend_from_slice(&len_buf[..ln]);
   oversized_raw.extend(core::iter::repeat_n(b'a', 70_000));
   assert_eq!(
@@ -784,7 +784,7 @@ fn r3_provisional_deferral_cancel_memo_unclamped_decoder_and_bounded_literals() 
   // expanding to ~72_000 bytes > 64 KiB) with valid trailing padding (0x07? No, 45_000
   // bytes = 360_000 bits, 360_000 / 5 = 72_000 exact '0' symbols with 0 padding bits!).
   let mut oversized_huff = std::vec![0x00u8, 0x00, 0x51];
-  let hn = encode_int(&mut len_buf, 0, 45_000, 7, 0x80).unwrap();
+  let hn = super::int::encode_int(&mut len_buf, 0, 45_000, 7, 0x80).unwrap();
   oversized_huff.extend_from_slice(&len_buf[..hn]);
   oversized_huff.extend(core::iter::repeat_n(0x00u8, 45_000));
   assert_eq!(

@@ -950,7 +950,7 @@ impl QpackEncoder {
     }
     self.commit_tx_insert_count();
     self.flush_deferred_decoder_instrs(provisional_section, &mut on_cancel)?;
-    let mut dec = core::mem::replace(&mut self.dec_stream, DecoderStreamDecoder::new());
+    let mut dec = core::mem::take(&mut self.dec_stream);
     let res = dec
       .feed(bytes, |instr| {
         self.process_decoder_instruction(instr, provisional_section, &mut on_cancel)
