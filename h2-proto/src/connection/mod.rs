@@ -78,14 +78,9 @@ const BARE_EVENT_CAP: usize = 64;
 /// connections (matches `DEFAULT_MAX_CONCURRENT_STREAMS`).
 const BARE_PRIORITIZED_IDLE_CAP: usize = 128;
 
-/// Maximum in-flight local `PING` payloads tracked individually for graceful
-/// shutdown correlation.
+/// Maximum in-flight local `PING` payloads tracked individually on bare `no_std`
+/// for graceful shutdown correlation.
 const PENDING_PINGS_CAP: usize = 16;
-
-/// Maximum bytes required for a single mandatory peer-triggered control
-/// response (`PING ACK` or `GOAWAY` = 17 octets; `RST_STREAM` / `WINDOW_UPDATE`
-/// = 13 octets; `SETTINGS ACK` = 9 octets).
-const MANDATORY_CTRL_RESERVE: usize = FRAME_HEADER_LEN + PING_PAYLOAD_LEN;
 
 mod sealed {
   pub trait Sealed {}
@@ -520,6 +515,34 @@ impl PrioritizedIdleSet {
     count
   }
 
+  /// Finds the smallest tracked idle stream identifier `>= min_id` whose open
+  /// fits within `max_conc` (`local_active + count_above(cand) < max_conc`).
+  fn smallest_openable(
+    &self,
+    min_id: StreamId,
+    local_active: u32,
+    max_conc: u32,
+  ) -> Option<StreamId> {
+    let slice: &[StreamId] = match self {
+      Self::Bare(b) => b.ids.get(..b.len).unwrap_or(&[]),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Self::Heap(v) => v.as_slice(),
+    };
+    let mut best: Option<StreamId> = None;
+    for &cand in slice {
+      if cand.get() < min_id.get() {
+        continue;
+      }
+      if local_active.saturating_add(self.count_above(cand)) < max_conc {
+        best = Some(match best {
+          Some(prev) if prev.get() < cand.get() => prev,
+          _ => cand,
+        });
+      }
+    }
+    best
+  }
+
   fn insert(&mut self, id: StreamId) -> bool {
     if self.contains(id) {
       return true;
@@ -570,18 +593,48 @@ impl PrioritizedIdleSet {
       }
     }
   }
+
+  /// Retires every prioritized idle stream identifier strictly greater than
+  /// `max_id` (used when entering phase-2 `GOAWAY` or receiving a peer
+  /// `GOAWAY`, RFC 9113 §6.8).
+  fn retire_above(&mut self, max_id: StreamId) {
+    let limit = max_id.get();
+    match self {
+      Self::Bare(b) => {
+        let s: &mut BarePrioritizedIdle = b;
+        let mut write = 0usize;
+        for read in 0..s.len {
+          let cur = s.ids.get(read).copied().unwrap_or(StreamId::ZERO);
+          if cur.get() <= limit {
+            if let Some(dst) = s.ids.get_mut(write) {
+              *dst = cur;
+            }
+            write = write.saturating_add(1);
+          }
+        }
+        s.len = write;
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Self::Heap(v) => {
+        v.retain(|id| id.get() <= limit);
+      }
+    }
+  }
 }
 
 /// Bounded closed-stream classification history preserving `ResetLocalWhileOpen`
-/// entries preferentially and recording eviction watermarks so > 64 closes
-/// never trigger false fatal `STREAM_CLOSED` errors on racing frames permitted
-/// by RFC 9113 §5.1 / §6.9.
+/// entries preferentially and recording per-initiator eviction watermarks so
+/// > 64 closes never trigger false fatal `STREAM_CLOSED` errors on racing
+/// frames permitted by RFC 9113 §5.1 / §6.9 without masking idle streams of the
+/// opposite initiator parity.
 #[derive(Debug, Copy, Clone)]
 struct ClosedHistory {
   entries: [Option<(StreamId, ClosedReason)>; CLOSED_HISTORY_CAP],
   cursor: usize,
-  evicted_local_reset_max_id: StreamId,
-  evicted_local_close_max_id: StreamId,
+  evicted_client_reset_max_id: StreamId,
+  evicted_server_reset_max_id: StreamId,
+  evicted_client_close_max_id: StreamId,
+  evicted_server_close_max_id: StreamId,
 }
 
 impl ClosedHistory {
@@ -590,8 +643,10 @@ impl ClosedHistory {
     Self {
       entries: [None; CLOSED_HISTORY_CAP],
       cursor: 0,
-      evicted_local_reset_max_id: StreamId::ZERO,
-      evicted_local_close_max_id: StreamId::ZERO,
+      evicted_client_reset_max_id: StreamId::ZERO,
+      evicted_server_reset_max_id: StreamId::ZERO,
+      evicted_client_close_max_id: StreamId::ZERO,
+      evicted_server_close_max_id: StreamId::ZERO,
     }
   }
 
@@ -630,18 +685,34 @@ impl ClosedHistory {
       }
     }
     if let Some(Some((evicted_id, evicted_reason))) = self.entries.get(target).copied() {
+      let is_client_id = evicted_id.is_client_initiated();
       match evicted_reason {
         ClosedReason::ResetLocalWhileOpen => {
-          if evicted_id.get() > self.evicted_local_reset_max_id.get() {
-            self.evicted_local_reset_max_id = evicted_id;
+          let reset_wm = if is_client_id {
+            &mut self.evicted_client_reset_max_id
+          } else {
+            &mut self.evicted_server_reset_max_id
+          };
+          if evicted_id.get() > reset_wm.get() {
+            *reset_wm = evicted_id;
           }
-          if evicted_id.get() > self.evicted_local_close_max_id.get() {
-            self.evicted_local_close_max_id = evicted_id;
+          let close_wm = if is_client_id {
+            &mut self.evicted_client_close_max_id
+          } else {
+            &mut self.evicted_server_close_max_id
+          };
+          if evicted_id.get() > close_wm.get() {
+            *close_wm = evicted_id;
           }
         }
         ClosedReason::EndStream | ClosedReason::ResetLocalAfterRemoteEnd => {
-          if evicted_id.get() > self.evicted_local_close_max_id.get() {
-            self.evicted_local_close_max_id = evicted_id;
+          let close_wm = if is_client_id {
+            &mut self.evicted_client_close_max_id
+          } else {
+            &mut self.evicted_server_close_max_id
+          };
+          if evicted_id.get() > close_wm.get() {
+            *close_wm = evicted_id;
           }
         }
         ClosedReason::ResetRemote | ClosedReason::Implicit => {}
@@ -666,70 +737,125 @@ impl ClosedHistory {
   }
 
   /// Returns `true` when `id` may correspond to an earlier locally reset
-  /// (`ResetLocalWhileOpen`) stream evicted after > 64 resets, requiring
-  /// conservative RFC 9113 §5.1 minimal processing (decode HPACK, account &
-  /// release connection recv window, ignore racing frames).
+  /// (`ResetLocalWhileOpen`) stream of the same initiator parity evicted after
+  /// > 64 resets, requiring conservative RFC 9113 §5.1 minimal processing.
   #[inline]
   const fn may_be_evicted_local_reset(&self, id: StreamId) -> bool {
-    !id.is_zero() && id.get() <= self.evicted_local_reset_max_id.get()
+    if id.is_client_initiated() {
+      id.get() <= self.evicted_client_reset_max_id.get()
+    } else if id.is_server_initiated() {
+      id.get() <= self.evicted_server_reset_max_id.get()
+    } else {
+      false
+    }
   }
 
   /// Returns `true` when `id` may correspond to an earlier locally closed
   /// (`EndStream`, `ResetLocalAfterRemoteEnd`, or `ResetLocalWhileOpen`)
-  /// stream whose record was evicted, permitting racing `RST_STREAM` and
-  /// positive `WINDOW_UPDATE` per RFC 9113 §5.1 / §6.9.
+  /// stream of the same initiator parity whose record was evicted.
   #[inline]
   const fn may_be_evicted_local_close(&self, id: StreamId) -> bool {
-    !id.is_zero() && id.get() <= self.evicted_local_close_max_id.get()
+    if id.is_client_initiated() {
+      id.get() <= self.evicted_client_close_max_id.get()
+    } else if id.is_server_initiated() {
+      id.get() <= self.evicted_server_close_max_id.get()
+    } else {
+      false
+    }
   }
 }
 
-/// Tracks unacknowledged locally sent `PING` payloads so `begin_graceful_shutdown`
-/// never treats an ACK for an earlier `send_ping` sharing the same opaque bytes
-/// as phase-1 completion.
-#[derive(Debug, Copy, Clone)]
-struct PendingLocalPings {
-  slots: [Option<[u8; PING_PAYLOAD_LEN]>; PENDING_PINGS_CAP],
-  overflow: u32,
+/// Tracks unacknowledged locally sent `PING` payloads exactly so
+/// `begin_graceful_shutdown` never confuses an earlier `send_ping` ACK with
+/// phase-1 completion and never suffers false overflow matches.
+#[derive(Debug)]
+enum PendingLocalPings {
+  Bare([Option<[u8; PING_PAYLOAD_LEN]>; PENDING_PINGS_CAP]),
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  Heap(std::vec::Vec<[u8; PING_PAYLOAD_LEN]>),
 }
 
 impl PendingLocalPings {
   #[inline]
-  const fn new() -> Self {
-    Self {
-      slots: [None; PENDING_PINGS_CAP],
-      overflow: 0,
+  const fn bare() -> Self {
+    Self::Bare([None; PENDING_PINGS_CAP])
+  }
+
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  const fn heap() -> Self {
+    Self::Heap(std::vec::Vec::new())
+  }
+
+  fn has_capacity(&self) -> bool {
+    match self {
+      Self::Bare(slots) => slots.iter().any(Option::is_none),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Self::Heap(_) => true,
     }
   }
 
-  fn record_sent(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) {
-    for slot in &mut self.slots {
-      if slot.is_none() {
-        *slot = Some(opaque);
-        return;
+  fn record_sent(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) -> Result<(), Error> {
+    match self {
+      Self::Bare(slots) => {
+        for slot in slots {
+          if slot.is_none() {
+            *slot = Some(opaque);
+            return Ok(());
+          }
+        }
+        Err(Error::WouldBlock)
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Self::Heap(v) => {
+        if v.try_reserve(1).is_err() {
+          return Err(Error::WouldBlock);
+        }
+        v.push(opaque);
+        Ok(())
       }
     }
-    self.overflow = self.overflow.saturating_add(1);
   }
 
   fn count_matching(&self, opaque: [u8; PING_PAYLOAD_LEN]) -> u32 {
-    let mut count = self.overflow;
-    for slot in &self.slots {
-      if *slot == Some(opaque) {
-        count = count.saturating_add(1);
+    let mut count = 0u32;
+    match self {
+      Self::Bare(slots) => {
+        for slot in slots {
+          if *slot == Some(opaque) {
+            count = count.saturating_add(1);
+          }
+        }
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Self::Heap(v) => {
+        for &item in v {
+          if item == opaque {
+            count = count.saturating_add(1);
+          }
+        }
       }
     }
     count
   }
 
   fn acknowledge(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) {
-    for slot in &mut self.slots {
-      if *slot == Some(opaque) {
-        *slot = None;
-        return;
+    match self {
+      Self::Bare(slots) => {
+        for slot in slots {
+          if *slot == Some(opaque) {
+            *slot = None;
+            return;
+          }
+        }
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Self::Heap(v) => {
+        if let Some(pos) = v.iter().position(|&item| item == opaque) {
+          let _ = v.swap_remove(pos);
+        }
       }
     }
-    self.overflow = self.overflow.saturating_sub(1);
   }
 }
 
@@ -885,6 +1011,7 @@ struct Core<'a, Ro: Role, St: StreamStore<StreamEntry>> {
   conn_recv_window: RecvWindow,
   deferred_conn_wu: bool,
   deferred_stream_wu: bool,
+  forced_wu_flush: bool,
 
   hpack_decoder: HpackDecoder<'a>,
   hpack_rx_scratch: HpackRxScratch<'a>,
@@ -944,13 +1071,15 @@ impl<Ro: Role> Connection<'static, Ro, SlabStore<StreamEntry>> {
         shutdown: ShutdownState::Active,
         local_goaway_last_id: None,
         peer_goaway_last_id: None,
-        pending_local_pings: PendingLocalPings::new(),
+        pending_local_pings: PendingLocalPings::heap(),
         bare_rx_frame_cap: None,
         active_local_settings: Settings::new(),
         pending_local_settings: PendingSettingsQueue::new(),
         peer_settings: Settings::new(),
         id_tracker: StreamIdTracker::new(Ro::IS_CLIENT),
-        concurrency: ConcurrencyTracker::new(limits.max_concurrent_streams(), u32::MAX),
+        // RFC 9113 §6.5.2: initial MAX_CONCURRENT_STREAMS is unlimited until
+        // the peer acknowledges our initial SETTINGS frame.
+        concurrency: ConcurrencyTracker::new(u32::MAX, u32::MAX),
         prioritized_idle: PrioritizedIdleSet::heap(),
         streams: SlabStore::new(),
         closed_history: ClosedHistory::new(),
@@ -958,6 +1087,7 @@ impl<Ro: Role> Connection<'static, Ro, SlabStore<StreamEntry>> {
         conn_recv_window: RecvWindow::default_initial(),
         deferred_conn_wu: false,
         deferred_stream_wu: false,
+        forced_wu_flush: false,
         hpack_decoder: decoder,
         hpack_rx_scratch: HpackRxScratch::Heap,
         hpack_encoder: encoder,
@@ -1079,13 +1209,15 @@ impl<'a, Ro: Role> Connection<'a, Ro, ArrayStore<'a, StreamEntry, 0>> {
         shutdown: ShutdownState::Active,
         local_goaway_last_id: None,
         peer_goaway_last_id: None,
-        pending_local_pings: PendingLocalPings::new(),
+        pending_local_pings: PendingLocalPings::bare(),
         bare_rx_frame_cap: Some(rx_frame_cap),
         active_local_settings: Settings::new(),
         pending_local_settings: PendingSettingsQueue::new(),
         peer_settings: Settings::new(),
         id_tracker: StreamIdTracker::new(Ro::IS_CLIENT),
-        concurrency: ConcurrencyTracker::new(limits.max_concurrent_streams(), u32::MAX),
+        // RFC 9113 §6.5.2: initial MAX_CONCURRENT_STREAMS is unlimited until
+        // the peer acknowledges our initial SETTINGS frame.
+        concurrency: ConcurrencyTracker::new(u32::MAX, u32::MAX),
         prioritized_idle: PrioritizedIdleSet::bare(),
         streams: ArrayStore::with_slots(buffers.streams),
         closed_history: ClosedHistory::new(),
@@ -1093,6 +1225,7 @@ impl<'a, Ro: Role> Connection<'a, Ro, ArrayStore<'a, StreamEntry, 0>> {
         conn_recv_window: RecvWindow::default_initial(),
         deferred_conn_wu: false,
         deferred_stream_wu: false,
+        forced_wu_flush: false,
         hpack_decoder: decoder,
         hpack_rx_scratch: HpackRxScratch::Bare(buffers.rx.hpack_rx_scratch),
         hpack_encoder: encoder,
@@ -1257,8 +1390,13 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Connection<'_, Ro, St> {
 
   /// Flushes all pending connection and active-stream `WINDOW_UPDATE` credits
   /// (including sub-threshold released credit) into the transmit queue.
+  ///
+  /// If transmit capacity is temporarily exhausted on bare `no_std`, remembers
+  /// the forced-flush intent and drains the remaining updates automatically as
+  /// [`Connection::consume_transmit`] frees space.
   pub fn flush_window_updates(&mut self) -> Result<(), Error> {
     self.core.ensure_writable()?;
+    self.core.forced_wu_flush = true;
     self.core.try_flush_pending_window_updates(true);
     Ok(())
   }
@@ -1396,25 +1534,13 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Connection<'_, Ro, St> {
       }
     }
 
-    // 2. Incrementally parse and dispatch frames (also draining any complete
-    // buffered frame that previously paused on bare event/tx backpressure).
-    while offset < input.len() || self.has_complete_buffered_frame() {
+    // 2. Incrementally parse and dispatch frames, checking per-frame event and
+    // mandatory-reply capacity BEFORE consuming completing bytes so backpressure
+    // never blocks unrelated frames (e.g. WINDOW_UPDATE / RST_STREAM / DATA) on
+    // a saturated bare TX buffer and always leaves unconsumed input for retry.
+    while offset < input.len() {
       if self.core.closed {
         return Err(Error::Closed);
-      }
-
-      // Stop cleanly at frame boundary if bare event ring or mandatory control
-      // response capacity is temporarily exhausted (prevents silent loss).
-      if self.rx_active_header.is_none()
-        && self.rx_header_pos == 0
-        && (!self.core.events.has_space()
-          || !self.core.tx.can_enqueue_control(MANDATORY_CTRL_RESERVE))
-      {
-        return if offset > 0 {
-          Ok(offset)
-        } else {
-          Err(Error::WouldBlock)
-        };
       }
 
       // 2a. Collect 9-octet frame header.
@@ -1430,6 +1556,18 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Connection<'_, Ro, St> {
                 .fail_connection(fe.to_h2().unwrap_or(H2Error::ProtocolError));
             }
           };
+          let payload_len = match usize::try_from(header.length()) {
+            Ok(n) => n,
+            Err(_) => return self.core.fail_connection(H2Error::FrameSizeError),
+          };
+          let frame_total = FRAME_HEADER_LEN.saturating_add(payload_len);
+          if remaining.len() >= frame_total && !self.can_dispatch_frame(header) {
+            return if offset > 0 {
+              Ok(offset)
+            } else {
+              Err(Error::WouldBlock)
+            };
+          }
           offset = offset.saturating_add(FRAME_HEADER_LEN);
           self.validate_incoming_header(header)?;
           self.rx_active_header = Some(header);
@@ -1437,19 +1575,25 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Connection<'_, Ro, St> {
         } else {
           let need = FRAME_HEADER_LEN.saturating_sub(self.rx_header_pos);
           let take = remaining.len().min(need);
-          if let Some(dst) = self
-            .rx_header
-            .get_mut(self.rx_header_pos..self.rx_header_pos.saturating_add(take))
-            && let Some(src) = remaining.get(..take)
+          if take < need {
+            if let Some(dst) = self
+              .rx_header
+              .get_mut(self.rx_header_pos..self.rx_header_pos.saturating_add(take))
+              && let Some(src) = remaining.get(..take)
+            {
+              dst.copy_from_slice(src);
+            }
+            self.rx_header_pos = self.rx_header_pos.saturating_add(take);
+            offset = offset.saturating_add(take);
+            break;
+          }
+          let mut cand = self.rx_header;
+          if let Some(dst) = cand.get_mut(self.rx_header_pos..FRAME_HEADER_LEN)
+            && let Some(src) = remaining.get(..need)
           {
             dst.copy_from_slice(src);
           }
-          self.rx_header_pos = self.rx_header_pos.saturating_add(take);
-          offset = offset.saturating_add(take);
-          if self.rx_header_pos < FRAME_HEADER_LEN {
-            break;
-          }
-          let header = match decode_header(&self.rx_header) {
+          let header = match decode_header(&cand) {
             Ok(h) => h,
             Err(fe) => {
               return self
@@ -1457,7 +1601,16 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Connection<'_, Ro, St> {
                 .fail_connection(fe.to_h2().unwrap_or(H2Error::ProtocolError));
             }
           };
+          if header.length() == 0 && !self.can_dispatch_frame(header) {
+            return if offset > 0 {
+              Ok(offset)
+            } else {
+              Err(Error::WouldBlock)
+            };
+          }
+          self.rx_header = cand;
           self.rx_header_pos = 0;
+          offset = offset.saturating_add(need);
           self.validate_incoming_header(header)?;
           self.rx_active_header = Some(header);
           self.rx_payload_pos = 0;
@@ -1475,11 +1628,7 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Connection<'_, Ro, St> {
       };
       let remaining = input.get(offset..).unwrap_or(&[]);
       if self.rx_payload_pos == 0 && remaining.len() >= payload_len {
-        // Also ensure capacity before dispatching a completed frame if a prior
-        // split read left the header active and caller drained/enqueued since.
-        if !self.core.events.has_space()
-          || !self.core.tx.can_enqueue_control(MANDATORY_CTRL_RESERVE)
-        {
+        if !self.can_dispatch_frame(header) {
           return if offset > 0 {
             Ok(offset)
           } else {
@@ -1498,6 +1647,13 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Connection<'_, Ro, St> {
         )?;
       } else {
         let need = payload_len.saturating_sub(self.rx_payload_pos);
+        if remaining.len() >= need && !self.can_dispatch_frame(header) {
+          return if offset > 0 {
+            Ok(offset)
+          } else {
+            Err(Error::WouldBlock)
+          };
+        }
         let take = remaining.len().min(need);
         if take > 0 {
           let chunk = remaining.get(..take).unwrap_or(&[]);
@@ -1507,17 +1663,6 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Connection<'_, Ro, St> {
         }
         if self.rx_payload_pos < payload_len {
           break;
-        }
-        if !self.core.events.has_space()
-          || !self.core.tx.can_enqueue_control(MANDATORY_CTRL_RESERVE)
-        {
-          // Keep the complete buffered frame in `rx_payload` until caller
-          // drains events / transmits and retries `handle_bytes`.
-          return if offset > 0 {
-            Ok(offset)
-          } else {
-            Err(Error::WouldBlock)
-          };
         }
         self.rx_active_header = None;
         self.rx_payload_pos = 0;
@@ -1536,11 +1681,83 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Connection<'_, Ro, St> {
     Ok(offset)
   }
 
-  fn has_complete_buffered_frame(&self) -> bool {
-    match self.rx_active_header {
-      Some(hdr) => usize::try_from(hdr.length()).is_ok_and(|len| self.rx_payload_pos >= len),
-      None => false,
+  fn mandatory_tx_reserve(&self, header: FrameHeader) -> usize {
+    match header.frame_type() {
+      FrameType::WindowUpdate
+      | FrameType::RstStream
+      | FrameType::GoAway
+      | FrameType::Priority
+      | FrameType::PriorityUpdate
+      | FrameType::Unknown(_) => 0,
+      FrameType::Settings => {
+        if header.flags().contains(Flags::ACK) {
+          0
+        } else {
+          FRAME_HEADER_LEN
+        }
+      }
+      FrameType::Ping => {
+        if header.flags().contains(Flags::ACK) {
+          if matches!(self.core.shutdown, ShutdownState::DrainingPhase1 { .. }) {
+            FRAME_HEADER_LEN + 8
+          } else {
+            0
+          }
+        } else {
+          FRAME_HEADER_LEN + PING_PAYLOAD_LEN
+        }
+      }
+      FrameType::Data => {
+        let sid = header.stream_id();
+        let ok_without_rst = self
+          .core
+          .streams
+          .get(sid)
+          .is_some_and(|e| e.state().can_recv_data())
+          || matches!(
+            self.core.closed_history.get(sid),
+            Some(ClosedReason::ResetLocalWhileOpen)
+          )
+          || self.core.is_evicted_local_reset(sid)
+          || self.core.is_post_local_goaway_peer_stream(sid);
+        if ok_without_rst {
+          0
+        } else {
+          FRAME_HEADER_LEN + 4
+        }
+      }
+      FrameType::Headers | FrameType::PushPromise | FrameType::Continuation => {
+        if header.flags().contains(Flags::END_HEADERS) {
+          FRAME_HEADER_LEN + 4
+        } else {
+          0
+        }
+      }
     }
+  }
+
+  fn needs_event_slot(&self, header: FrameHeader) -> bool {
+    match header.frame_type() {
+      FrameType::Priority | FrameType::Unknown(_) => false,
+      FrameType::Headers | FrameType::PushPromise | FrameType::Continuation => {
+        header.flags().contains(Flags::END_HEADERS)
+      }
+      FrameType::Data => self.mandatory_tx_reserve(header) > 0,
+      FrameType::Settings
+      | FrameType::Ping
+      | FrameType::RstStream
+      | FrameType::WindowUpdate
+      | FrameType::GoAway
+      | FrameType::PriorityUpdate => true,
+    }
+  }
+
+  fn can_dispatch_frame(&self, header: FrameHeader) -> bool {
+    if self.needs_event_slot(header) && !self.core.events.has_space() {
+      return false;
+    }
+    let reserve = self.mandatory_tx_reserve(header);
+    reserve == 0 || self.core.tx.can_enqueue_control(reserve)
   }
 
   fn validate_incoming_header(&mut self, header: FrameHeader) -> Result<(), Error> {
@@ -1695,6 +1912,9 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
 
   fn send_ping(&mut self, opaque_data: [u8; PING_PAYLOAD_LEN]) -> Result<(), Error> {
     self.ensure_writable()?;
+    if !self.pending_local_pings.has_capacity() {
+      return Err(Error::WouldBlock);
+    }
     let mut buf = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
     let n = encode_ping(&opaque_data, false, &mut buf)
       .map_err(|_| Error::InvalidState("PING encoding failed"))?;
@@ -1702,7 +1922,7 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
       .get(..n)
       .ok_or(Error::InvalidState("PING slice out of bounds"))?;
     self.tx.queue_control_local(slice)?;
-    self.pending_local_pings.record_sent(opaque_data);
+    let _ = self.pending_local_pings.record_sent(opaque_data);
     Ok(())
   }
 
@@ -1873,6 +2093,9 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
     self.shutdown = ShutdownState::DrainingPhase2 {
       last_peer_stream_id: last_id,
     };
+    if !Ro::IS_CLIENT {
+      self.prioritized_idle.retire_above(last_id);
+    }
     Ok(())
   }
 
@@ -1909,6 +2132,9 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
     self.shutdown = ShutdownState::DrainingPhase2 {
       last_peer_stream_id: last_id,
     };
+    if !Ro::IS_CLIENT {
+      self.prioritized_idle.retire_above(last_id);
+    }
     Ok(())
   }
 
@@ -1927,7 +2153,7 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
 
   #[inline]
   const fn has_deferred_window_updates(&self) -> bool {
-    self.deferred_conn_wu || self.deferred_stream_wu
+    self.deferred_conn_wu || self.deferred_stream_wu || self.forced_wu_flush
   }
 
   fn release_data(&mut self, stream_id: StreamId, bytes: u32) -> Result<(), Error> {
@@ -1960,40 +2186,43 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
     if self.closed || !self.started {
       return;
     }
-    if force_all || self.deferred_conn_wu {
-      self.try_flush_conn_window_update(force_all);
+    let force = force_all || self.forced_wu_flush;
+    if force || self.deferred_conn_wu {
+      self.try_flush_conn_window_update(force);
     }
-    if !force_all && !self.deferred_stream_wu {
-      return;
-    }
-    let configured = self.limits.auto_window_update_threshold();
-    let mut still_deferred = false;
-    for (sid, entry) in self.streams.iter_mut() {
-      if !entry.state().can_recv_data() {
-        continue;
-      }
-      let win = entry.recv_window();
-      let threshold = effective_window_threshold(win, configured, force_all);
-      if win.pending_update() < u64::from(threshold) {
-        continue;
-      }
-      if !self.tx.can_enqueue_control(FRAME_HEADER_LEN + 4) {
-        still_deferred = true;
-        break;
-      }
-      if let Some(inc) = entry.recv_window_mut().take_window_update(threshold) {
-        let mut buf = [0u8; FRAME_HEADER_LEN + 4];
-        if let Ok(n) = encode_window_update(sid, inc, &mut buf)
-          && let Some(slice) = buf.get(..n)
-        {
-          let _ = self.tx.queue_control_local(slice);
+    if force || self.deferred_stream_wu {
+      let configured = self.limits.auto_window_update_threshold();
+      let mut still_deferred = false;
+      for (sid, entry) in self.streams.iter_mut() {
+        if !entry.state().can_recv_data() {
+          continue;
         }
-        if entry.recv_window().pending_update() > 0 {
+        let win = entry.recv_window();
+        let threshold = effective_window_threshold(win, configured, force);
+        if win.pending_update() < u64::from(threshold) {
+          continue;
+        }
+        if !self.tx.can_enqueue_control(FRAME_HEADER_LEN + 4) {
           still_deferred = true;
+          break;
+        }
+        if let Some(inc) = entry.recv_window_mut().take_window_update(threshold) {
+          let mut buf = [0u8; FRAME_HEADER_LEN + 4];
+          if let Ok(n) = encode_window_update(sid, inc, &mut buf)
+            && let Some(slice) = buf.get(..n)
+          {
+            let _ = self.tx.queue_control_local(slice);
+          }
+          if entry.recv_window().pending_update() > 0 {
+            still_deferred = true;
+          }
         }
       }
+      self.deferred_stream_wu = still_deferred;
     }
-    self.deferred_stream_wu = still_deferred;
+    if !self.deferred_conn_wu && !self.deferred_stream_wu {
+      self.forced_wu_flush = false;
+    }
   }
 
   fn try_flush_conn_window_update(&mut self, force_all: bool) {
@@ -2281,8 +2510,16 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
     let old_initial = self.active_local_settings.initial_window_size();
     let new_initial = acked.initial_window_size();
     if old_initial != new_initial {
+      let mut any_pending_after_delta = false;
       for (_, entry) in self.streams.iter_mut() {
         let _ = entry.apply_local_initial_window_delta(old_initial, new_initial);
+        if entry.state().can_recv_data() && entry.recv_window().pending_update() > 0 {
+          any_pending_after_delta = true;
+        }
+      }
+      if any_pending_after_delta {
+        self.deferred_stream_wu = true;
+        self.try_flush_pending_window_updates(false);
       }
     }
     if acked.header_table_size() != self.active_local_settings.header_table_size()
@@ -2335,6 +2572,9 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
         self.shutdown = ShutdownState::DrainingPhase2 {
           last_peer_stream_id: last_id,
         };
+        if !Ro::IS_CLIENT {
+          self.prioritized_idle.retire_above(last_id);
+        }
       } else {
         self.pending_local_pings.acknowledge(opaque);
       }
@@ -2382,6 +2622,11 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
     if Ro::IS_CLIENT || !element_id.is_client_initiated() {
       return self.fail_connection(H2Error::ProtocolError);
     }
+    // RFC 9113 §6.8: ignore PRIORITY_UPDATE for streams above the final local
+    // GOAWAY cutoff without tracking or failing surviving streams.
+    if self.is_post_local_goaway_peer_stream(element_id) {
+      return Ok(());
+    }
     // RFC 9218 §7.2: ignore PRIORITY_UPDATE for already-closed streams.
     if self.streams.get(element_id).is_none()
       && (self.closed_history.get(element_id).is_some()
@@ -2390,17 +2635,20 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
       return Ok(());
     }
     // RFC 9218 §7.1: for idle request streams, enforce
-    // `active_peer_streams + distinct_prioritized_idle <= MAX_CONCURRENT_STREAMS`.
+    // `active_peer_streams + distinct_prioritized_idle <= MAX_CONCURRENT_STREAMS`
+    // against our acknowledged peer concurrency limit (initial limit is
+    // unlimited until peer ACKs our initial SETTINGS per RFC 9113 §3.4/§6.5.2).
     if self.streams.get(element_id).is_none() && !self.prioritized_idle.contains(element_id) {
+      let peer_max = self.concurrency.peer_max_from_local();
       let combined = self
         .concurrency
         .peer_active()
         .saturating_add(self.prioritized_idle.len_u32())
         .saturating_add(1);
-      if combined > self.concurrency.peer_max_from_local() {
+      if combined > peer_max {
         return self.fail_connection(H2Error::ProtocolError);
       }
-      if !self.prioritized_idle.insert(element_id) {
+      if !self.prioritized_idle.insert(element_id) && peer_max != u32::MAX {
         return self.fail_connection(H2Error::ProtocolError);
       }
     }
@@ -2423,6 +2671,32 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
       return self.fail_connection(H2Error::ProtocolError);
     }
     self.peer_goaway_last_id = Some(last_id);
+
+    // RFC 9113 §6.8: peer will never process locally initiated streams above
+    // `last_id`; retire excluded active local streams, reject further writes,
+    // and refund any suppressible untouched DATA while preserving committed
+    // HPACK blocks and locked transmits.
+    loop {
+      let mut excluded = None;
+      for (sid, entry) in self.streams.iter() {
+        if !entry.initiated_by_peer() && sid.get() > last_id.get() {
+          excluded = Some((sid, entry.state()));
+          break;
+        }
+      }
+      let Some((sid, before)) = excluded else {
+        break;
+      };
+      let _ = self.streams.remove(sid);
+      let after = StreamState::Closed(ClosedReason::ResetRemote);
+      self.concurrency.record_transition(false, before, after);
+      self.closed_history.record(sid, ClosedReason::ResetRemote);
+      self.suppress_stream_unsent_data(sid);
+    }
+    if Ro::IS_CLIENT {
+      self.prioritized_idle.retire_above(last_id);
+    }
+
     self.events.push(Event::GoAway(GoAwayEvent::new(
       last_id,
       frame.error_code(),
@@ -2479,9 +2753,7 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
         }
       };
     }
-    if self.closed_history.may_be_evicted_local_close(sid)
-      || self.is_post_local_goaway_peer_stream(sid)
-    {
+    if self.is_evicted_local_close(sid) || self.is_post_local_goaway_peer_stream(sid) {
       self.suppress_stream_unsent_data(sid);
       return Ok(());
     }
@@ -2538,9 +2810,7 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
         }
       };
     }
-    if self.closed_history.may_be_evicted_local_close(sid)
-      || self.is_post_local_goaway_peer_stream(sid)
-    {
+    if self.is_evicted_local_close(sid) || self.is_post_local_goaway_peer_stream(sid) {
       if increment == 0 {
         return self.fail_connection(H2Error::ProtocolError);
       }
@@ -2604,12 +2874,17 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
           self
             .concurrency
             .record_transition(initiated_by_peer, before, after);
-          if matches!(after, StreamState::Closed(ClosedReason::EndStream)) {
-            self.rapid_reset_count = self.rapid_reset_count.saturating_sub(1);
-          }
+          let stream_exhausted_with_pending = !after.is_closed()
+            && entry.recv_window().available() <= 0
+            && entry.recv_window().pending_update() > 0;
           self.retire_if_closed(sid, after);
-          if pad_bytes > 0 {
+          if pad_bytes > 0
+            || (self.conn_recv_window.available() <= 0
+              && self.conn_recv_window.pending_update() > 0)
+          {
             self.try_flush_conn_window_update(false);
+          }
+          if pad_bytes > 0 || stream_exhausted_with_pending {
             self.try_flush_stream_window_update(sid, false);
           }
           on_item(InboundItem::Data(DataItem::new(
@@ -2653,9 +2928,7 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
       };
     }
 
-    if self.closed_history.may_be_evicted_local_reset(sid)
-      || self.is_post_local_goaway_peer_stream(sid)
-    {
+    if self.is_evicted_local_reset(sid) || self.is_post_local_goaway_peer_stream(sid) {
       if self
         .conn_recv_window
         .receive_data(flow_controlled_len, end_stream)
@@ -2725,7 +2998,7 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
           matches!(
             self.closed_history.get(sid),
             Some(ClosedReason::ResetLocalWhileOpen)
-          ) || self.closed_history.may_be_evicted_local_reset(sid)
+          ) || self.is_evicted_local_reset(sid)
         };
         if !assoc_ok {
           let code = if self.id_tracker.classify_absent(sid).is_closed()
@@ -2795,7 +3068,7 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
           };
         }
 
-        if self.closed_history.may_be_evicted_local_reset(sid) {
+        if self.is_evicted_local_reset(sid) {
           return Ok(HeaderPlan::Discard);
         }
 
@@ -2977,9 +3250,6 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
               self
                 .concurrency
                 .record_transition(initiated_by_peer, before, after);
-              if matches!(after, StreamState::Closed(ClosedReason::EndStream)) {
-                self.rapid_reset_count = self.rapid_reset_count.saturating_sub(1);
-              }
               self.retire_if_closed(sid, after);
               on_item(InboundItem::HeadersComplete(HeadersCompleteItem::new(
                 sid,
@@ -3096,9 +3366,6 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
     self
       .concurrency
       .record_transition(prep.initiated_by_peer, prep.before, prep.after);
-    if matches!(prep.after, StreamState::Closed(ClosedReason::EndStream)) {
-      self.rapid_reset_count = self.rapid_reset_count.saturating_sub(1);
-    }
     self.retire_if_closed(stream_id, prep.after);
   }
 
@@ -3284,7 +3551,22 @@ impl<Ro: Role, St: StreamStore<StreamEntry>> Core<'_, Ro, St> {
     if let StreamState::Closed(reason) = state {
       let _ = self.streams.remove(sid);
       self.closed_history.record(sid, reason);
+      if matches!(reason, ClosedReason::EndStream) {
+        self.rapid_reset_count = self.rapid_reset_count.saturating_sub(1);
+      }
     }
+  }
+
+  #[inline]
+  fn is_evicted_local_reset(&self, sid: StreamId) -> bool {
+    self.closed_history.may_be_evicted_local_reset(sid)
+      && self.id_tracker.classify_absent(sid).is_closed()
+  }
+
+  #[inline]
+  fn is_evicted_local_close(&self, sid: StreamId) -> bool {
+    self.closed_history.may_be_evicted_local_close(sid)
+      && self.id_tracker.classify_absent(sid).is_closed()
   }
 
   fn is_post_local_goaway_peer_stream(&self, sid: StreamId) -> bool {
@@ -3374,14 +3656,7 @@ impl<St: StreamStore<StreamEntry>> Core<'_, Client, St> {
     let Some(next_id) = self.id_tracker.peek_next_local() else {
       return Err(Error::GoingAway);
     };
-    let remaining_idle = self.prioritized_idle.count_above(next_id);
-    let combined_local = self
-      .concurrency
-      .local_active()
-      .saturating_add(remaining_idle);
-    if self.concurrency.check_local_open().is_err()
-      || combined_local >= self.concurrency.local_max_from_peer()
-    {
+    if self.concurrency.check_local_open().is_err() {
       return Err(Error::MaxConcurrentStreams);
     }
     if self
@@ -3391,6 +3666,20 @@ impl<St: StreamStore<StreamEntry>> Core<'_, Client, St> {
     {
       return Err(Error::MaxConcurrentStreams);
     }
+    let local_active = self.concurrency.local_active();
+    let peer_max = self.concurrency.local_max_from_peer();
+    let target_id =
+      if local_active.saturating_add(self.prioritized_idle.count_above(next_id)) < peer_max {
+        next_id
+      } else if let Some(cand) =
+        self
+          .prioritized_idle
+          .smallest_openable(next_id, local_active, peer_max)
+      {
+        cand
+      } else {
+        return Err(Error::MaxConcurrentStreams);
+      };
 
     let cfg = ValidationConfig::outbound().with_enable_connect_protocol(true);
     let (meta, list_size, encoded_upper) =
@@ -3416,16 +3705,19 @@ impl<St: StreamStore<StreamEntry>> Core<'_, Client, St> {
       .on_send_headers(true, meta, end_stream)
       .map_err(|_| Error::InvalidState("outbound request violates message framing"))?;
 
-    self.encode_and_queue_header_block(next_id, headers, end_stream, encoded_upper)?;
+    self.encode_and_queue_header_block(target_id, headers, end_stream, encoded_upper)?;
 
-    let sid = self.id_tracker.open_local().map_err(|_| Error::GoingAway)?;
-    self.prioritized_idle.retire_up_to(sid);
-    if !after.is_closed() && self.streams.insert(sid, entry).is_err() {
+    self
+      .id_tracker
+      .commit_local_open(target_id)
+      .map_err(|_| Error::GoingAway)?;
+    self.prioritized_idle.retire_up_to(target_id);
+    if !after.is_closed() && self.streams.insert(target_id, entry).is_err() {
       return Err(Error::MaxConcurrentStreams);
     }
     self.concurrency.record_transition(false, before, after);
-    self.retire_if_closed(sid, after);
-    Ok(sid)
+    self.retire_if_closed(target_id, after);
+    Ok(target_id)
   }
 
   fn send_priority_update(&mut self, stream_id: StreamId, priority: Priority) -> Result<(), Error> {
@@ -3508,9 +3800,6 @@ impl<St: StreamStore<StreamEntry>> Core<'_, Server, St> {
     self
       .concurrency
       .record_transition(initiated_by_peer, before, after);
-    if matches!(after, StreamState::Closed(ClosedReason::EndStream)) {
-      self.rapid_reset_count = self.rapid_reset_count.saturating_sub(1);
-    }
     self.retire_if_closed(stream_id, after);
     Ok(())
   }

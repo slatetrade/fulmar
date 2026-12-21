@@ -132,7 +132,7 @@ impl Priority {
   pub fn parse(input: &[u8]) -> Result<Self, PriorityError> {
     let mut urgency = DEFAULT_URGENCY;
     let mut incremental = DEFAULT_INCREMENTAL;
-    let valid = visit_dictionary(input, &mut |key, val| match key {
+    let valid = visit_dictionary(input, |key, val| match key {
       b"u" => {
         if let SfValue::Integer(n) = val
           && (i64::from(MIN_URGENCY)..=i64::from(MAX_URGENCY)).contains(&n)
@@ -189,13 +189,18 @@ impl Priority {
   pub fn format_into(&self, out: &mut [u8]) -> Result<usize, PriorityError> {
     let mut tmp = [0u8; MAX_ENCODED_LEN];
     let len = self.format_to_array(&mut tmp);
-    let src = tmp.get(..len).unwrap_or(&[]);
+    let Some(src) = tmp.get(..len) else {
+      return Ok(0);
+    };
     let have = out.len();
-    let Some((dst, _)) = out.split_at_mut_checked(len) else {
-      return Err(PriorityError::Buffer(BufferTooSmallDetail::new(len, have)));
+    let Some((dst, _)) = out.split_at_mut_checked(src.len()) else {
+      return Err(PriorityError::Buffer(BufferTooSmallDetail::new(
+        src.len(),
+        have,
+      )));
     };
     dst.copy_from_slice(src);
-    Ok(len)
+    Ok(src.len())
   }
 
   #[inline]
@@ -313,13 +318,18 @@ impl PriorityOverride {
   pub fn format_into(&self, out: &mut [u8]) -> Result<usize, PriorityError> {
     let mut tmp = [0u8; MAX_OVERRIDE_ENCODED_LEN];
     let len = self.format_to_array(&mut tmp);
-    let src = tmp.get(..len).unwrap_or(&[]);
+    let Some(src) = tmp.get(..len) else {
+      return Ok(0);
+    };
     let have = out.len();
-    let Some((dst, _)) = out.split_at_mut_checked(len) else {
-      return Err(PriorityError::Buffer(BufferTooSmallDetail::new(len, have)));
+    let Some((dst, _)) = out.split_at_mut_checked(src.len()) else {
+      return Err(PriorityError::Buffer(BufferTooSmallDetail::new(
+        src.len(),
+        have,
+      )));
     };
     dst.copy_from_slice(src);
-    Ok(len)
+    Ok(src.len())
   }
 
   fn format_to_array(&self, out: &mut [u8; MAX_OVERRIDE_ENCODED_LEN]) -> usize {

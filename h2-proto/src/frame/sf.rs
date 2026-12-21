@@ -23,7 +23,7 @@ pub(crate) enum SfValue {
 /// Structured Fields Dictionary (including the empty dictionary).
 #[inline]
 pub(crate) fn is_valid_dictionary(input: &[u8]) -> bool {
-  visit_dictionary(input, &mut |_, _| {})
+  visit_dictionary(input, |_, _| {})
 }
 
 /// Validates an RFC 8941 §4.2.2 Structured Fields Dictionary and invokes
@@ -32,10 +32,10 @@ pub(crate) fn is_valid_dictionary(input: &[u8]) -> bool {
 /// Returns `false` if `input` violates RFC 8941 Dictionary syntax (callers
 /// MUST discard any members visited before a syntax error).
 #[inline]
-pub(crate) fn visit_dictionary<'a>(
-  input: &'a [u8],
-  on_member: &mut dyn FnMut(&'a [u8], SfValue),
-) -> bool {
+pub(crate) fn visit_dictionary<'a, F>(input: &'a [u8], on_member: F) -> bool
+where
+  F: FnMut(&'a [u8], SfValue),
+{
   if !input.is_ascii() {
     return false;
   }
@@ -66,10 +66,10 @@ fn trim_leading_ows(mut s: &[u8]) -> &[u8] {
 }
 
 /// RFC 8941 §4.2.2 Parsing a Dictionary.
-fn parse_dictionary<'a>(
-  mut s: &'a [u8],
-  on_member: &mut dyn FnMut(&'a [u8], SfValue),
-) -> Option<()> {
+fn parse_dictionary<'a, F>(mut s: &'a [u8], mut on_member: F) -> Option<()>
+where
+  F: FnMut(&'a [u8], SfValue),
+{
   while !s.is_empty() {
     let (key, rest) = parse_key_slice(s)?;
     let (val, next) = if let Some(after_eq) = rest.strip_prefix(b"=") {

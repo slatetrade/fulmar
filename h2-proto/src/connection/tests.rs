@@ -11,9 +11,17 @@ use crate::{
   },
 };
 
+struct CapturedHeaders {
+  stream_id: StreamId,
+  fields: Vec<(Vec<u8>, Vec<u8>)>,
+  meta: ValidatedMeta,
+  end_stream: bool,
+  is_trailers: bool,
+}
+
 #[derive(Default)]
 struct Captured {
-  headers: Vec<(StreamId, Vec<(Vec<u8>, Vec<u8>)>, ValidatedMeta, bool, bool)>,
+  headers: Vec<CapturedHeaders>,
   in_progress: Vec<(Vec<u8>, Vec<u8>)>,
   rejected: Vec<StreamErrorEvent>,
   data: Vec<(StreamId, Vec<u8>, bool)>,
@@ -30,13 +38,13 @@ impl Captured {
       }
       InboundItem::HeadersComplete(hc) => {
         let fields = core::mem::take(&mut self.in_progress);
-        self.headers.push((
-          hc.stream_id(),
+        self.headers.push(CapturedHeaders {
+          stream_id: hc.stream_id(),
           fields,
-          hc.meta(),
-          hc.end_stream(),
-          hc.is_trailers(),
-        ));
+          meta: hc.meta(),
+          end_stream: hc.end_stream(),
+          is_trailers: hc.is_trailers(),
+        });
       }
       InboundItem::HeadersRejected(ev) => {
         self.in_progress.clear();
@@ -148,11 +156,11 @@ fn loopback_handshake_one_byte_chunks_get_post_1xx_trailers_and_hpack_sync() {
   let mut s_cap = Captured::default();
   pump(&mut client, &mut server, 1, 1, &mut s_cap).expect("c->s s1");
   assert_eq!(s_cap.headers.len(), 2);
-  assert_eq!(s_cap.headers[0].0, s1);
-  assert!(!s_cap.headers[0].4);
-  assert_eq!(s_cap.headers[0].2.content_length(), Some(12));
-  assert!(s_cap.headers[1].4);
-  assert!(s_cap.headers[1].3);
+  assert_eq!(s_cap.headers[0].stream_id, s1);
+  assert!(!s_cap.headers[0].is_trailers);
+  assert_eq!(s_cap.headers[0].meta.content_length(), Some(12));
+  assert!(s_cap.headers[1].is_trailers);
+  assert!(s_cap.headers[1].end_stream);
   assert_eq!(s_cap.data.len(), 1);
   assert_eq!(s_cap.data[0].1, b"hello world!");
   server.release_data(s1, 12).expect("release 12");
@@ -181,9 +189,9 @@ fn loopback_handshake_one_byte_chunks_get_post_1xx_trailers_and_hpack_sync() {
   let mut c_cap = Captured::default();
   pump(&mut server, &mut client, 3, 2, &mut c_cap).expect("s->c s1");
   assert_eq!(c_cap.headers.len(), 3);
-  assert_eq!(c_cap.headers[0].2.status_code(), Some(100));
-  assert_eq!(c_cap.headers[1].2.status_code(), Some(200));
-  assert!(c_cap.headers[2].4);
+  assert_eq!(c_cap.headers[0].meta.status_code(), Some(100));
+  assert_eq!(c_cap.headers[1].meta.status_code(), Some(200));
+  assert!(c_cap.headers[2].is_trailers);
   assert_eq!(c_cap.data[0].1, b"resp-body");
   client.release_data(s1, 9).expect("client release 9");
   assert_eq!(client.active_local_streams(), 0);
@@ -208,7 +216,7 @@ fn loopback_handshake_one_byte_chunks_get_post_1xx_trailers_and_hpack_sync() {
   assert_eq!(s_cap2.headers.len(), 1);
   assert!(
     s_cap2.headers[0]
-      .1
+      .fields
       .iter()
       .any(|(k, v)| k == b"x-custom-shared" && v == b"repeated-value")
   );
@@ -250,14 +258,14 @@ fn extended_connect_negotiation_and_tunnel_data() {
     .expect("ext connect");
   let mut s_cap = Captured::default();
   pump(&mut client, &mut server, 64, 64, &mut s_cap).expect("c->s");
-  assert!(s_cap.headers[0].2.is_extended_connect());
+  assert!(s_cap.headers[0].meta.is_extended_connect());
 
   server
     .send_response(sid, &[(":status", "200")], false)
     .expect("200 ws");
   let mut c_cap = Captured::default();
   pump(&mut server, &mut client, 64, 64, &mut c_cap).expect("s->c");
-  assert_eq!(c_cap.headers[0].2.status_code(), Some(200));
+  assert_eq!(c_cap.headers[0].meta.status_code(), Some(200));
 
   client.send_data(sid, b"ws-frame-1", true).expect("c data");
   server.send_data(sid, b"ws-frame-2", true).expect("s data");
@@ -271,7 +279,8 @@ fn extended_connect_negotiation_and_tunnel_data() {
 
 #[test]
 fn continuation_splitting_and_non_interleaving_of_control_frames() {
-  // Build a header block > 16 KiB so `send_request` must split into HEADERS + CONTINUATION.
+  // Build a header block > 16 KiB (using '~' which Huffman cannot compress
+  // below 8 bits/byte) so `send_request` must split into HEADERS + CONTINUATION.
   let (mut client, mut server) = handshake_pair(
     Limits::for_client().with_max_header_list_size(128 * 1024),
     Limits::for_server()
@@ -279,7 +288,7 @@ fn continuation_splitting_and_non_interleaving_of_control_frames() {
       .with_max_header_block_bytes(128 * 1024),
     4096,
   );
-  let big_val = std::string::String::from_utf8(vec![b'a'; 20_000]).expect("ascii");
+  let big_val = std::string::String::from_utf8(vec![b'~'; 20_000]).expect("ascii");
   let req = [
     (":method", "GET"),
     (":scheme", "https"),
@@ -308,10 +317,10 @@ fn continuation_splitting_and_non_interleaving_of_control_frames() {
     .handle_bytes(&wire, |item| s_cap.push_item(item))
     .expect("server accepts non-interleaved HEADERS+CONTINUATION then PING");
   assert_eq!(s_cap.headers.len(), 1);
-  assert_eq!(s_cap.headers[0].0, sid);
+  assert_eq!(s_cap.headers[0].stream_id, sid);
   assert!(
     s_cap.headers[0]
-      .1
+      .fields
       .iter()
       .any(|(k, v)| k == b"x-big" && v.len() == 20_000)
   );
@@ -655,16 +664,16 @@ fn stream_scoped_semantic_error_resets_stream_without_breaking_hpack_or_connecti
     .handle_bytes(&f3[..n3], |item| cap.push_item(item))
     .expect("hpack stayed synchronized");
   assert_eq!(cap.headers.len(), 1);
-  assert_eq!(cap.headers[0].0, StreamId::new(3).expect("3"));
+  assert_eq!(cap.headers[0].stream_id, StreamId::new(3).expect("3"));
   assert!(
     cap.headers[0]
-      .1
+      .fields
       .iter()
       .any(|(k, v)| k == b"x-reused" && v == b"same-value")
   );
   assert!(
     cap.headers[0]
-      .1
+      .fields
       .iter()
       .any(|(k, v)| k == b"x-good" && v == b"still-in-sync")
   );
@@ -758,7 +767,7 @@ fn fifo_prevents_settings_ack_overtaking_and_locks_polled_head_entry() {
   server
     .handle_bytes(&wire, |item| cap.push_item(item))
     .expect("server accepts ordered HEADERS + PING");
-  assert_eq!(cap.headers[0].0, sid);
+  assert_eq!(cap.headers[0].stream_id, sid);
 
   // Now verify SETTINGS ACK stays ordered AFTER previously queued DATA:
   // Server sends SETTINGS shrinking MAX_FRAME_SIZE? Better: shrink
@@ -785,7 +794,7 @@ fn fifo_prevents_settings_ack_overtaking_and_locks_polled_head_entry() {
   pump(&mut client, &mut server, 64, 64, &mut s_cap).expect("server decodes s3 before ACK");
   assert!(!server.is_closed());
   assert_eq!(s_cap.headers.len(), 1);
-  assert_eq!(s_cap.headers[0].0, s3);
+  assert_eq!(s_cap.headers[0].stream_id, s3);
 }
 
 #[test]
@@ -1236,7 +1245,8 @@ fn client_priority_update_concurrency_and_settings_no_rfc7540_immutable() {
     Limits::for_server().with_max_concurrent_streams(1),
     1024,
   );
-  // Prioritize idle stream 3 first -> opening stream 1 would exceed peer limit 1!
+  // Prioritize idle stream 3 first -> prioritizing another distinct idle stream
+  // 5 exceeds peer limit 1!
   client
     .send_priority_update(
       StreamId::new(3).expect("3"),
@@ -1244,18 +1254,36 @@ fn client_priority_update_concurrency_and_settings_no_rfc7540_immutable() {
     )
     .expect("prio 3");
   assert_eq!(
+    client.send_priority_update(StreamId::new(5).expect("5"), Priority::default()),
+    Err(Error::MaxConcurrentStreams)
+  );
+  // Opening a request skips idle 1 and opens the prioritized stream 3 cleanly
+  // (RFC 9113 §5.1.1), preventing permanent deadlock under peer max = 1!
+  let opened = client
+    .send_request(
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "prio.example"),
+        (":path", "/3"),
+      ],
+      false,
+    )
+    .expect("skips to stream 3");
+  assert_eq!(opened, StreamId::new(3).expect("3"));
+  // While stream 3 is active, neither another request nor idle priority fits.
+  assert_eq!(
     client.send_request(
       &[
         (":method", "GET"),
         (":scheme", "https"),
         (":authority", "prio.example"),
-        (":path", "/1"),
+        (":path", "/5"),
       ],
       true,
     ),
     Err(Error::MaxConcurrentStreams)
   );
-  // Prioritizing another distinct idle stream 5 also exceeds peer limit 1.
   assert_eq!(
     client.send_priority_update(StreamId::new(5).expect("5"), Priority::default()),
     Err(Error::MaxConcurrentStreams)
@@ -1489,4 +1517,378 @@ fn bare_validation_rx_frame_size_priority_cap_and_tx_clamping() {
     server.handle_bytes(&pu[..pn], |_| {}),
     Err(Error::Protocol(H2Error::ProtocolError))
   );
+}
+
+#[test]
+fn round3_regressions_pre_ack_priority_settings_wu_goaway_retire_and_trailers_budget() {
+  // 1. Pre-ACK pipelined PRIORITY_UPDATEs (1 and 3) on server configured with
+  // max_concurrent_streams = 1 succeed before peer ACKs server SETTINGS.
+  let mut c_pipe = HeapConnection::<Client>::new(Limits::for_client());
+  let mut s_pipe =
+    HeapConnection::<Server>::new(Limits::for_server().with_max_concurrent_streams(1));
+  c_pipe.start().expect("c start");
+  s_pipe.start().expect("s start");
+  c_pipe
+    .send_priority_update(StreamId::new(1).expect("1"), Priority::default())
+    .expect("pu 1");
+  c_pipe
+    .send_priority_update(StreamId::new(3).expect("3"), Priority::default())
+    .expect("pu 3");
+  let mut cap = Captured::default();
+  pump(&mut c_pipe, &mut s_pipe, 1024, 1024, &mut cap).expect("pre-ACK pipelined priorities ok");
+  assert!(!s_pipe.is_closed());
+
+  // 2. SETTINGS_INITIAL_WINDOW_SIZE reduction matching already-released pending
+  // credit immediately flushes stream WINDOW_UPDATE (never strands credit!).
+  let (mut c_wu, mut s_wu) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+  let sid_wu = c_wu
+    .send_request(
+      &[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "wu-settings.example"),
+        (":path", "/"),
+      ],
+      false,
+    )
+    .expect("post");
+  assert_eq!(
+    c_wu.send_data(sid_wu, &[b'a'; 1024], false).expect("1024"),
+    1024
+  );
+  pump(&mut c_wu, &mut s_wu, 1024, 1024, &mut cap).expect("deliver 1024");
+  // Release 1024 bytes (< 32 KiB threshold -> stays in pending_update).
+  s_wu.release_data(sid_wu, 1024).expect("release 1024");
+  assert_eq!(
+    s_wu
+      .stream(sid_wu)
+      .expect("s")
+      .recv_window()
+      .pending_update(),
+    1024
+  );
+  // Shrink local INITIAL_WINDOW_SIZE to 1024 -> ACK drops available to 0 and
+  // MUST immediately flush the pending 1024-byte WINDOW_UPDATE!
+  let smaller = s_wu
+    .local_settings()
+    .with_initial_window_size(1024)
+    .expect("1024");
+  s_wu.update_settings(smaller).expect("update_settings");
+  pump(&mut s_wu, &mut c_wu, 1024, 1024, &mut cap).expect("s->c settings");
+  pump(&mut c_wu, &mut s_wu, 1024, 1024, &mut cap).expect("c->s ack triggers wu");
+  assert_eq!(
+    s_wu
+      .stream(sid_wu)
+      .expect("s")
+      .recv_window()
+      .pending_update(),
+    0
+  );
+  assert_eq!(
+    s_wu.stream(sid_wu).expect("s").recv_window().available(),
+    1024
+  );
+
+  // 3. Received GOAWAY(1) retires excluded local stream 3, rejects further
+  // writes, and refunds untouched queued DATA credit!
+  let (mut c_ga, mut s_ga) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+  let s1 = c_ga
+    .send_request(
+      &[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "go-retire.example"),
+        (":path", "/1"),
+      ],
+      false,
+    )
+    .expect("s1");
+  pump(&mut c_ga, &mut s_ga, 1024, 1024, &mut cap).expect("open s1");
+  let s3 = c_ga
+    .send_request(
+      &[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "go-retire.example"),
+        (":path", "/3"),
+      ],
+      false,
+    )
+    .expect("s3");
+  let win_before = c_ga.conn_send_window().available();
+  assert_eq!(c_ga.send_data(s3, &[b'q'; 500], false).expect("500"), 500);
+  assert_eq!(c_ga.active_local_streams(), 2);
+  // Server sends GOAWAY(1) -> client retires stream 3 and refunds 500 bytes!
+  s_ga.go_away(H2Error::NoError, &[]).expect("goaway 1");
+  pump(&mut s_ga, &mut c_ga, 1024, 1024, &mut cap).expect("deliver goaway 1");
+  assert_eq!(c_ga.active_local_streams(), 1);
+  assert!(c_ga.stream(s1).is_some());
+  assert!(c_ga.stream(s3).is_none());
+  assert_eq!(c_ga.conn_send_window().available(), win_before);
+  assert!(matches!(
+    c_ga.send_data(s3, b"more", false),
+    Err(Error::InvalidState(_))
+  ));
+
+  // 4. Post-GOAWAY PRIORITY_UPDATEs above cutoff do NOT abort surviving stream 1!
+  let mut pu = [0u8; FRAME_HEADER_LEN + 7];
+  for id_raw in [3u32, 5, 7, 9] {
+    let pn =
+      encode_priority_update(StreamId::new(id_raw).expect("odd"), b"u=1", &mut pu).expect("pu");
+    s_ga
+      .handle_bytes(&pu[..pn], |_| {})
+      .expect("post-GOAWAY priority ignored");
+  }
+  assert!(!s_ga.is_closed());
+
+  // 5. 17 distinct in-flight PINGs + begin_graceful_shutdown(FRESH) still
+  // completes Phase 2 on FRESH's ACK!
+  let (mut c_p, mut s_p) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+  for i in 0..17u8 {
+    s_p.send_ping([i; 8]).expect("ping");
+  }
+  s_p
+    .begin_graceful_shutdown(*b"FRESHSHU")
+    .expect("shutdown after 17 pings");
+  pump(&mut s_p, &mut c_p, 4096, 4096, &mut cap).expect("deliver 17 pings + phase 1");
+  pump(&mut c_p, &mut s_p, 4096, 4096, &mut cap).expect("deliver all 18 ping acks");
+  pump(&mut s_p, &mut c_p, 4096, 4096, &mut cap).expect("deliver phase 2 goaway");
+  assert_eq!(c_p.peer_goaway_last_stream_id(), Some(StreamId::ZERO));
+
+  // 6. Successful trailer-terminated RPC replenishes rapid_reset_count!
+  let (mut c_tr, mut s_tr) = handshake_pair(
+    Limits::for_client(),
+    Limits::for_server().with_max_rapid_resets(1),
+    1024,
+  );
+  // Cancel stream 1 (rapid_reset_count: 0 -> 1).
+  let r1 = c_tr
+    .send_request(
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "grpc.example"),
+        (":path", "/1"),
+      ],
+      true,
+    )
+    .expect("r1");
+  pump(&mut c_tr, &mut s_tr, 1024, 1024, &mut cap).expect("open r1");
+  c_tr.reset_stream(r1, H2Error::Cancel).expect("cancel r1");
+  pump(&mut c_tr, &mut s_tr, 1024, 1024, &mut cap).expect("rst 1 ok");
+  // Complete stream 3 cleanly with response headers + final trailers (budget: 1 -> 0!).
+  let r3 = c_tr
+    .send_request(
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "grpc.example"),
+        (":path", "/3"),
+      ],
+      true,
+    )
+    .expect("r3");
+  pump(&mut c_tr, &mut s_tr, 1024, 1024, &mut cap).expect("open r3");
+  s_tr
+    .send_response(r3, &[(":status", "200")], false)
+    .expect("resp 3");
+  s_tr
+    .send_trailers(r3, &[("grpc-status", "0")])
+    .expect("trailers 3");
+  pump(&mut s_tr, &mut c_tr, 1024, 1024, &mut cap).expect("finish r3");
+  // Cancel stream 5 (budget: 0 -> 1 <= 1 -> stays open!).
+  let r5 = c_tr
+    .send_request(
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "grpc.example"),
+        (":path", "/5"),
+      ],
+      true,
+    )
+    .expect("r5");
+  pump(&mut c_tr, &mut s_tr, 1024, 1024, &mut cap).expect("open r5");
+  c_tr.reset_stream(r5, H2Error::Cancel).expect("cancel r5");
+  pump(&mut c_tr, &mut s_tr, 1024, 1024, &mut cap).expect("second rst ok after trailer rpc");
+  assert!(!s_tr.is_closed());
+
+  // 7. Evicted odd client resets must NOT mask idle even server stream 2!
+  let (mut c_wm, mut s_wm) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+  for _ in 0..66 {
+    let id = c_wm
+      .send_request(
+        &[
+          (":method", "GET"),
+          (":scheme", "https"),
+          (":authority", "wm.example"),
+          (":path", "/"),
+        ],
+        false,
+      )
+      .expect("req");
+    pump(&mut c_wm, &mut s_wm, 4096, 4096, &mut cap).expect("open");
+    s_wm.reset_stream(id, H2Error::Cancel).expect("srv reset");
+    let _ = drain_tx(&mut s_wm, 4096);
+  }
+  let mut even_data = [0u8; FRAME_HEADER_LEN + 2];
+  let en = encode_data(StreamId::new(2).expect("2"), b"hi", true, &mut even_data).expect("ed");
+  assert_eq!(
+    s_wm.handle_bytes(&even_data[..en], |_| {}),
+    Err(Error::Protocol(H2Error::ProtocolError))
+  );
+}
+
+#[test]
+fn bare_saturated_tx_still_processes_window_update_and_preserves_forced_flush() {
+  let mut c_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
+  let mut c_cont = [0u8; 256];
+  let mut c_hpack_rx = [0u8; 256];
+  let mut c_tx = [0u8; 128];
+  let mut c_tx_hpack = [0u8; 256];
+  let mut c_dec_b = [0u8; 4096];
+  let mut c_dec_m = [EntryMeta::default(); 128];
+  let mut c_streams = [ArraySlot::<StreamEntry>::EMPTY; 2];
+
+  let mut s_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
+  let mut s_cont = [0u8; 256];
+  let mut s_hpack_rx = [0u8; 256];
+  let mut s_tx = [0u8; 128];
+  let mut s_tx_hpack = [0u8; 256];
+  let mut s_dec_b = [0u8; 4096];
+  let mut s_dec_m = [EntryMeta::default(); 128];
+  let mut s_streams = [ArraySlot::<StreamEntry>::EMPTY; 2];
+
+  let mut client = BareConnection::<Client>::with_buffers(
+    Limits::for_client()
+      .with_header_table_size(0)
+      .with_max_concurrent_streams(2),
+    BareBuffers::new(
+      BareRxBuffers::new(&mut c_rx, &mut c_cont, &mut c_hpack_rx),
+      BareTxBuffers::new(&mut c_tx, &mut c_tx_hpack),
+      BareHpackBuffers::decoder_only(&mut c_dec_b, &mut c_dec_m),
+      &mut c_streams,
+    ),
+  )
+  .expect("client");
+  let mut server = BareConnection::<Server>::with_buffers(
+    Limits::for_server()
+      .with_header_table_size(0)
+      .with_max_concurrent_streams(2),
+    BareBuffers::new(
+      BareRxBuffers::new(&mut s_rx, &mut s_cont, &mut s_hpack_rx),
+      BareTxBuffers::new(&mut s_tx, &mut s_tx_hpack),
+      BareHpackBuffers::decoder_only(&mut s_dec_b, &mut s_dec_m),
+      &mut s_streams,
+    ),
+  )
+  .expect("server");
+
+  client.start().expect("c start");
+  server.start().expect("s start");
+  let mut w = [0u8; 256];
+  let pump_c =
+    |c: &mut BareConnection<'_, Client>, s: &mut BareConnection<'_, Server>, buf: &mut [u8]| {
+      while let Some(t) = c.poll_transmit() {
+        let n = t.bytes().len();
+        buf[..n].copy_from_slice(t.bytes());
+        c.consume_transmit(n).expect("c");
+        s.handle_bytes(&buf[..n], |_| {}).expect("s");
+      }
+    };
+  let pump_s =
+    |s: &mut BareConnection<'_, Server>, c: &mut BareConnection<'_, Client>, buf: &mut [u8]| {
+      while let Some(t) = s.poll_transmit() {
+        let n = t.bytes().len();
+        buf[..n].copy_from_slice(t.bytes());
+        s.consume_transmit(n).expect("s");
+        c.handle_bytes(&buf[..n], |_| {}).expect("c");
+      }
+    };
+  pump_c(&mut client, &mut server, &mut w);
+  pump_s(&mut server, &mut client, &mut w);
+  pump_c(&mut client, &mut server, &mut w);
+  pump_s(&mut server, &mut client, &mut w);
+
+  // Open stream 1, send 1 byte, then fill client's 128-byte TX with a 119-byte DATA!
+  let sid = client
+    .send_request(
+      &[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "deadlock.example"),
+        (":path", "/"),
+      ],
+      false,
+    )
+    .expect("post");
+  assert_eq!(client.send_data(sid, b"x", false).expect("1"), 1);
+  pump_c(&mut client, &mut server, &mut w);
+  while client.poll_event().is_some() {}
+  // Saturate client's 128-byte bare TX buffer completely (128/128 bytes used!).
+  assert_eq!(
+    client.send_data(sid, &[b'd'; 119], false).expect("119"),
+    119
+  );
+  // Inbound WINDOW_UPDATE MUST STILL succeed despite 100% full TX buffer!
+  let mut wu = [0u8; FRAME_HEADER_LEN + 4];
+  let wn = encode_window_update(StreamId::ZERO, 1024, &mut wu).expect("wu");
+  assert_eq!(client.handle_bytes(&wu[..wn], |_| {}), Ok(wn));
+
+  // Split inbound PING whose final byte arrives while TX is full MUST leave
+  // the final byte unconsumed (Err(WouldBlock)), never swallowing it!
+  let mut pbuf = [0u8; FRAME_HEADER_LEN + 8];
+  let pn = encode_ping(b"SPLITPNG", false, &mut pbuf).expect("ping");
+  assert_eq!(client.handle_bytes(&pbuf[..pn - 1], |_| {}), Ok(pn - 1));
+  assert_eq!(
+    client.handle_bytes(&pbuf[pn - 1..pn], |_| {}),
+    Err(Error::WouldBlock)
+  );
+  // Drain client TX -> retry final 1 byte -> PING dispatches cleanly!
+  pump_c(&mut client, &mut server, &mut w);
+  assert_eq!(client.handle_bytes(&pbuf[pn - 1..pn], |_| {}), Ok(1));
+
+  // Forced flush_window_updates under bare TX saturation persists across
+  // consume_transmit and flushes sub-threshold 1-byte credit!
+  server.release_data(sid, 1).expect("release 1");
+  assert_eq!(
+    server
+      .stream(sid)
+      .expect("s")
+      .recv_window()
+      .pending_update(),
+    1
+  );
+  for i in 0..7u8 {
+    server.send_ping([i; 8]).expect("fill srv tx");
+  }
+  server
+    .flush_window_updates()
+    .expect("forced flush deferred");
+  assert_eq!(
+    server
+      .stream(sid)
+      .expect("s")
+      .recv_window()
+      .pending_update(),
+    1
+  );
+  // Drain server TX directly: consume_transmit must retain forced_wu_flush and
+  // enqueue both connection and stream 1-byte WINDOW_UPDATEs as space frees!
+  let mut drained_bytes = 0usize;
+  while let Some(t) = server.poll_transmit() {
+    let n = t.bytes().len();
+    drained_bytes += n;
+    server.consume_transmit(n).expect("consume");
+  }
+  assert!(drained_bytes >= 7 * 17 + 2 * 13);
+  assert_eq!(
+    server
+      .stream(sid)
+      .expect("s")
+      .recv_window()
+      .pending_update(),
+    0
+  );
+  assert_eq!(server.conn_recv_window().pending_update(), 0);
 }
