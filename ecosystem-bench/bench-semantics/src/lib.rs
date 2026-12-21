@@ -78,7 +78,7 @@ fn content_type_oracle(lines: &[&'static str]) -> Result<u64, String> {
         ParamValue::Token(b) | ParamValue::Quoted(b) => {
           std::str::from_utf8(b).unwrap_or_default().to_string()
         }
-        ParamValue::None => String::new(),
+        _ => String::new(),
       };
       params.push((name, val));
     }
@@ -126,7 +126,7 @@ fn suite_4a() -> Vec<BenchCase> {
             let (k, v) = p.expect("param");
             let vlen = match v {
               ParamValue::Token(b) | ParamValue::Quoted(b) => b.len(),
-              ParamValue::None => 0,
+              _ => 0,
             };
             acc = acc.wrapping_add(k.len() as u64 + vlen as u64);
           }
@@ -269,7 +269,7 @@ fn accept_oracle(joined: &str) -> Result<(usize, u64), String> {
         ParamValue::Token(b) | ParamValue::Quoted(b) => {
           std::str::from_utf8(b).unwrap_or_default().to_string()
         }
-        ParamValue::None => String::new(),
+        _ => String::new(),
       };
       params.push((name, val));
     }
@@ -324,7 +324,7 @@ fn suite_4b() -> Vec<BenchCase> {
             let (k, v) = p.expect("accept param");
             let vlen = match v {
               ParamValue::Token(b) | ParamValue::Quoted(b) => b.len(),
-              ParamValue::None => 0,
+              _ => 0,
             };
             acc = acc.wrapping_add(k.len() as u64 + vlen as u64);
           }
