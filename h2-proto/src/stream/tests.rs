@@ -23,15 +23,37 @@ fn meta_for(kind: MessageKind, fields: &[(&str, &str)]) -> ValidatedMeta {
 #[test]
 fn stream_id_tracker_parity_monotonicity_implicit_close_and_exhaustion() {
   let mut client = StreamIdTracker::new(true);
+  // allocate_local reserves without prematurely marking idle IDs closed on the wire.
   assert_eq!(client.allocate_local(), Ok(sid(1)));
   assert_eq!(client.allocate_local(), Ok(sid(3)));
+  assert_eq!(client.last_local_id(), StreamId::ZERO);
+  assert_eq!(client.classify_absent(sid(1)), AbsentStreamState::LocalIdle);
+  assert_eq!(client.classify_absent(sid(3)), AbsentStreamState::LocalIdle);
+
+  // Committing 3 implicitly closes skipped queued 1 and rejects stale commit(1).
+  assert_eq!(client.commit_local_open(sid(3)), Ok(()));
   assert_eq!(client.last_local_id(), sid(3));
+  assert!(
+    client
+      .commit_local_open(sid(1))
+      .unwrap_err()
+      .is_invalid_local_action()
+  );
+  assert!(
+    client
+      .commit_local_open(sid(2))
+      .unwrap_err()
+      .is_invalid_local_action()
+  );
   assert_eq!(
     client.classify_absent(StreamId::ZERO),
     AbsentStreamState::Connection
   );
   assert_eq!(client.classify_absent(sid(1)), AbsentStreamState::Closed);
   assert_eq!(client.classify_absent(sid(5)), AbsentStreamState::LocalIdle);
+  // Immediate open_local allocates and commits in one step.
+  assert_eq!(client.open_local(), Ok(sid(5)));
+  assert_eq!(client.last_local_id(), sid(5));
 
   // Client accepts server even stream IDs strictly increasing; skipping 2 closes 2 implicitly.
   assert_eq!(
@@ -554,4 +576,150 @@ fn half_closed_local_wu_idle_refresh_padded_send_and_rejected_opening() {
   assert!(err.is_invalid_local_action());
   assert_eq!(err.wire_error(sid(1)), None);
   assert_eq!(loc.state(), StreamState::Idle);
+}
+
+#[test]
+fn idle_ownership_flow_scope_no_content_trailers_and_refused_connect() {
+  let get_req = meta_for(
+    MessageKind::Request,
+    &[(":method", "GET"), (":scheme", "https"), (":path", "/")],
+  );
+  let head_req = meta_for(
+    MessageKind::Request,
+    &[(":method", "HEAD"), (":scheme", "https"), (":path", "/")],
+  );
+  let connect_req = meta_for(
+    MessageKind::Request,
+    &[(":method", "CONNECT"), (":authority", "example.com:443")],
+  );
+  let ok_200 = meta_for(MessageKind::Response, &[(":status", "200")]);
+  let no_content_204 = meta_for(MessageKind::Response, &[(":status", "204")]);
+  let not_modified_304 = meta_for(MessageKind::Response, &[(":status", "304")]);
+  let forbidden_403 = meta_for(MessageKind::Response, &[(":status", "403")]);
+  let trailers = meta_for(MessageKind::Trailers, &[("x-t", "1")]);
+
+  // 1. Idle ownership check prevents peer HEADERS opening server-owned idle entry
+  // and prevents client send opening peer-owned idle entry.
+  let mut server_owned = StreamEntry::new_idle(false, 65_535, 65_535).expect("so");
+  assert_eq!(
+    server_owned.on_recv_headers(false, get_req, false),
+    Err(StreamError::ProtocolError)
+  );
+  assert_eq!(server_owned.state(), StreamState::Idle);
+
+  let mut peer_owned = StreamEntry::new_idle(true, 65_535, 65_535).expect("po");
+  assert!(
+    peer_owned
+      .on_send_headers(true, get_req, false)
+      .unwrap_err()
+      .is_invalid_local_action()
+  );
+  assert_eq!(peer_owned.state(), StreamState::Idle);
+
+  // 2. Explicit flow-error scoping and StreamId::ZERO guard.
+  let conn_ov = StreamError::from_connection_flow(FlowError::Overflow);
+  assert_eq!(
+    conn_ov.wire_error(StreamId::ZERO),
+    Some((ErrorScope::Connection, H2Error::FlowControlError))
+  );
+  let zero_stream_flow = StreamError::from_stream_flow(FlowError::Overflow);
+  assert_eq!(
+    zero_stream_flow.wire_error(StreamId::ZERO),
+    Some((ErrorScope::Connection, H2Error::FlowControlError))
+  );
+  assert_eq!(
+    zero_stream_flow.wire_error(sid(1)),
+    Some((ErrorScope::Stream(sid(1)), H2Error::FlowControlError))
+  );
+  let local_grant = StreamError::from_connection_flow(FlowError::InvalidLocalUpdate);
+  assert_eq!(local_grant.wire_error(StreamId::ZERO), None);
+  assert_eq!(
+    server_owned.apply_local_initial_window_delta(65_535, MAX_WINDOW_SIZE + 1),
+    Err(FlowError::InvalidLocalUpdate)
+  );
+
+  // 3. 204 and 304 forbid trailers (both inbound and outbound) while allowing DATA(0, END_STREAM),
+  // whereas HEAD + 200 still allows trailers.
+  for status_meta in [no_content_204, not_modified_304] {
+    let mut c = StreamEntry::new_idle(false, 65_535, 65_535).expect("c");
+    c.on_send_headers(true, get_req, true).expect("req");
+    c.on_recv_headers(true, status_meta, false).expect("resp");
+    assert_eq!(c.resp_phase(), ResponsePhase::NoContentNoTrailers);
+    assert_eq!(
+      c.on_recv_headers(true, trailers, true),
+      Err(StreamError::MalformedMessage)
+    );
+    assert_eq!(c.state(), StreamState::HalfClosedLocal);
+    assert_eq!(
+      c.on_recv_data(true, 1, 1, true),
+      Err(StreamError::MalformedMessage)
+    );
+    assert_eq!(
+      c.on_recv_data(true, 0, 0, true),
+      Ok(RecvDisposition::Process)
+    );
+    assert_eq!(c.state(), StreamState::Closed(ClosedReason::EndStream));
+
+    let mut s = StreamEntry::new_idle(true, 65_535, 65_535).expect("s");
+    s.on_recv_headers(false, get_req, true).expect("req");
+    s.on_send_headers(false, status_meta, false).expect("resp");
+    assert!(
+      s.on_send_headers(false, trailers, true)
+        .unwrap_err()
+        .is_invalid_local_action()
+    );
+    assert_eq!(s.state(), StreamState::HalfClosedRemote);
+    assert_eq!(
+      s.on_send_data(false, 0, 0, true),
+      Ok(StreamState::Closed(ClosedReason::EndStream))
+    );
+  }
+  let mut head_s = StreamEntry::new_idle(true, 65_535, 65_535).expect("hs");
+  head_s.on_recv_headers(false, head_req, true).expect("head");
+  head_s.on_send_headers(false, ok_200, false).expect("200");
+  assert_eq!(head_s.resp_phase(), ResponsePhase::BodilessBody);
+  assert_eq!(
+    head_s.on_send_headers(false, trailers, true),
+    Ok(StreamState::Closed(ClosedReason::EndStream))
+  );
+
+  // 4. Refused CONNECT (403) rejects further client non-empty DATA locally while
+  // allowing empty DATA(END_STREAM) or reset, and server absorbs optimistic in-flight DATA.
+  let mut cc = StreamEntry::new_idle(false, 65_535, 65_535).expect("cc");
+  cc.on_send_headers(true, connect_req, false)
+    .expect("connect");
+  cc.on_recv_headers(true, forbidden_403, true).expect("403");
+  assert_eq!(cc.req_phase(), RequestPhase::TunnelRefused);
+  assert_eq!(cc.state(), StreamState::HalfClosedRemote);
+  assert!(
+    cc.on_send_data(true, 1, 1, false)
+      .unwrap_err()
+      .is_invalid_local_action()
+  );
+  assert!(
+    cc.on_send_data(true, 0, 0, false)
+      .unwrap_err()
+      .is_invalid_local_action()
+  );
+  assert_eq!(cc.send_window().size(), 65_535);
+  assert_eq!(
+    cc.on_send_data(true, 0, 0, true),
+    Ok(StreamState::Closed(ClosedReason::EndStream))
+  );
+
+  let mut cs = StreamEntry::new_idle(true, 65_535, 65_535).expect("cs");
+  cs.on_recv_headers(false, connect_req, false)
+    .expect("connect");
+  cs.on_send_headers(false, forbidden_403, true).expect("403");
+  assert_eq!(cs.req_phase(), RequestPhase::TunnelRefused);
+  // Optimistic in-flight client DATA arriving at server is still accepted.
+  assert_eq!(
+    cs.on_recv_data(false, 4, 4, false),
+    Ok(RecvDisposition::Process)
+  );
+  assert_eq!(
+    cs.on_recv_data(false, 0, 0, true),
+    Ok(RecvDisposition::Process)
+  );
+  assert_eq!(cs.state(), StreamState::Closed(ClosedReason::EndStream));
 }

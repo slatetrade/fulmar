@@ -50,6 +50,11 @@ pub enum FlowError {
   /// Local caller attempted to release more bytes than currently unconsumed.
   #[error("released byte count exceeds unconsumed received data")]
   ExcessiveRelease,
+  /// Local caller attempted an invalid local window grant or local settings
+  /// update (zero increment, out-of-range initial window, or `2^31 - 1`
+  /// overflow).
+  #[error("invalid local flow-control update")]
+  InvalidLocalUpdate,
 }
 
 impl FlowError {
@@ -62,7 +67,7 @@ impl FlowError {
       Self::Overflow | Self::Underflow | Self::InvalidInitialWindowSize => {
         Some(H2Error::FlowControlError)
       }
-      Self::InsufficientSendWindow | Self::ExcessiveRelease => None,
+      Self::InsufficientSendWindow | Self::ExcessiveRelease | Self::InvalidLocalUpdate => None,
     }
   }
 }
@@ -355,19 +360,20 @@ impl RecvWindow {
   /// Explicitly grants an additional receive-window increment (for example,
   /// boosting the connection receive window above `65_535` right after
   /// handshake) and returns the increment to send in a `WINDOW_UPDATE` frame.
+  ///
+  /// Returns [`FlowError::InvalidLocalUpdate`] (a local-only error with
+  /// `to_h2() == None`) if `increment` is `0`, exceeds `2^31 - 1`, or would
+  /// push `available` above `2^31 - 1`.
   #[inline]
   pub const fn grant(&mut self, increment: u32) -> Result<u32, FlowError> {
-    if increment == 0 {
-      return Err(FlowError::ZeroIncrement);
-    }
-    if increment > MAX_WINDOW_SIZE {
-      return Err(FlowError::Overflow);
+    if increment == 0 || increment > MAX_WINDOW_SIZE {
+      return Err(FlowError::InvalidLocalUpdate);
     }
     let Some(next) = self.available.checked_add(increment as i64) else {
-      return Err(FlowError::Overflow);
+      return Err(FlowError::InvalidLocalUpdate);
     };
     if next > MAX_WINDOW_SIZE_I64 {
-      return Err(FlowError::Overflow);
+      return Err(FlowError::InvalidLocalUpdate);
     }
     self.available = next;
     Ok(increment)
@@ -376,6 +382,10 @@ impl RecvWindow {
   /// Adjusts a stream receive window by `new_initial - old_initial` after the
   /// peer acknowledges a local `SETTINGS_INITIAL_WINDOW_SIZE` change
   /// (RFC 9113 §6.9.2 / §6.9.3).
+  ///
+  /// Returns [`FlowError::InvalidLocalUpdate`] (a local-only error with
+  /// `to_h2() == None`) if either initial value exceeds `2^31 - 1` or the
+  /// resulting window overflows `2^31 - 1`.
   #[inline]
   pub const fn apply_local_settings_delta(
     &mut self,
@@ -383,14 +393,14 @@ impl RecvWindow {
     new_initial: u32,
   ) -> Result<(), FlowError> {
     if old_initial > MAX_WINDOW_SIZE || new_initial > MAX_WINDOW_SIZE {
-      return Err(FlowError::InvalidInitialWindowSize);
+      return Err(FlowError::InvalidLocalUpdate);
     }
     let delta = (new_initial as i64).saturating_sub(old_initial as i64);
     let Some(next) = self.available.checked_add(delta) else {
-      return Err(FlowError::Overflow);
+      return Err(FlowError::InvalidLocalUpdate);
     };
     if next > MAX_WINDOW_SIZE_I64 {
-      return Err(FlowError::Overflow);
+      return Err(FlowError::InvalidLocalUpdate);
     }
     self.available = next;
     Ok(())

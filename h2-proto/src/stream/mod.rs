@@ -173,25 +173,60 @@ pub enum StreamError {
   ConnectionFlowControlError,
   /// Underlying stream-scoped flow-control error.
   #[error(transparent)]
-  Flow(#[from] FlowError),
+  Flow(FlowError),
 }
 
 impl StreamError {
+  /// Explicitly converts a connection-level flow-control error into a
+  /// connection-scoped (or local-only) [`StreamError`], preventing connection
+  /// flow errors from ever being mis-projected onto a stream scope.
+  #[inline]
+  pub const fn from_connection_flow(err: FlowError) -> Self {
+    match err {
+      FlowError::ZeroIncrement => Self::ProtocolError,
+      FlowError::Overflow | FlowError::Underflow | FlowError::InvalidInitialWindowSize => {
+        Self::ConnectionFlowControlError
+      }
+      FlowError::InsufficientSendWindow
+      | FlowError::ExcessiveRelease
+      | FlowError::InvalidLocalUpdate => Self::InvalidLocalAction("local flow-control error"),
+    }
+  }
+
+  /// Explicitly converts a stream-level flow-control error into a [`StreamError`],
+  /// preserving connection scope for [`FlowError::InvalidInitialWindowSize`].
+  #[inline]
+  pub const fn from_stream_flow(err: FlowError) -> Self {
+    match err {
+      FlowError::InvalidInitialWindowSize => Self::ConnectionFlowControlError,
+      other => Self::Flow(other),
+    }
+  }
+
   /// Returns the RFC 9113 `(ErrorScope, H2Error)` for wire-triggered errors on
   /// `stream_id`, or `None` for purely local caller-side errors.
+  ///
+  /// Passing `StreamId::ZERO` never produces `ErrorScope::Stream(StreamId::ZERO)`
+  /// (RFC 9113 §6.4 forbids `RST_STREAM` on stream `0`); any wire error on
+  /// stream `0` escalates to [`ErrorScope::Connection`].
   #[inline]
   pub const fn wire_error(self, stream_id: StreamId) -> Option<(ErrorScope, H2Error)> {
+    let scope = if stream_id.is_zero() {
+      ErrorScope::Connection
+    } else {
+      ErrorScope::Stream(stream_id)
+    };
     match self {
       Self::ProtocolError => Some((ErrorScope::Connection, H2Error::ProtocolError)),
       Self::StreamClosedConnection => Some((ErrorScope::Connection, H2Error::StreamClosed)),
       Self::ConnectionFlowControlError | Self::Flow(FlowError::InvalidInitialWindowSize) => {
         Some((ErrorScope::Connection, H2Error::FlowControlError))
       }
-      Self::StreamClosed => Some((ErrorScope::Stream(stream_id), H2Error::StreamClosed)),
-      Self::MalformedMessage => Some((ErrorScope::Stream(stream_id), H2Error::ProtocolError)),
-      Self::RefusedStream => Some((ErrorScope::Stream(stream_id), H2Error::RefusedStream)),
+      Self::StreamClosed => Some((scope, H2Error::StreamClosed)),
+      Self::MalformedMessage => Some((scope, H2Error::ProtocolError)),
+      Self::RefusedStream => Some((scope, H2Error::RefusedStream)),
       Self::Flow(fe) => match fe.to_h2() {
-        Some(code) => Some((ErrorScope::Stream(stream_id), code)),
+        Some(code) => Some((scope, code)),
         None => None,
       },
       Self::MaxConcurrentStreams | Self::StreamIdsExhausted | Self::InvalidLocalAction(_) => None,
@@ -229,8 +264,8 @@ impl StreamIdTracker {
     self.is_client
   }
 
-  /// Returns the highest locally initiated stream identifier allocated so far
-  /// (`StreamId::ZERO` if none).
+  /// Returns the highest locally initiated stream identifier opened or
+  /// reserved on the wire so far (`StreamId::ZERO` if none).
   #[inline]
   pub const fn last_local_id(&self) -> StreamId {
     self.last_local_id
@@ -250,9 +285,47 @@ impl StreamIdTracker {
     self.next_local_id
   }
 
-  /// Allocates the next strictly increasing local stream identifier.
+  /// Reserves the next strictly increasing local stream identifier without
+  /// yet marking it opened on the wire.
+  ///
+  /// Call [`StreamIdTracker::commit_local_open`] when the opening `HEADERS` or
+  /// `PUSH_PROMISE` is actually committed for transmission so canceled queued
+  /// requests do not prematurely mark lower idle stream identifiers closed
+  /// (RFC 9113 §5.1.1). For immediate non-queued opens, use
+  /// [`StreamIdTracker::open_local`].
   #[inline]
   pub const fn allocate_local(&mut self) -> Result<StreamId, StreamError> {
+    let Some(id) = self.next_local_id else {
+      return Err(StreamError::StreamIdsExhausted);
+    };
+    self.next_local_id = id.next();
+    Ok(id)
+  }
+
+  /// Records that a locally initiated stream `id` has been opened or reserved
+  /// on the wire, enforcing local parity and strict monotonicity
+  /// (`id > last_local_id`, implicitly closing any skipped lower idle local
+  /// streams per RFC 9113 §5.1.1).
+  #[inline]
+  pub const fn commit_local_open(&mut self, id: StreamId) -> Result<(), StreamError> {
+    if !self.is_local_parity(id) || id.get() <= self.last_local_id.get() {
+      return Err(StreamError::InvalidLocalAction(
+        "local stream identifier is stale or has wrong parity",
+      ));
+    }
+    self.last_local_id = id;
+    if let Some(next) = self.next_local_id
+      && next.get() <= id.get()
+    {
+      self.next_local_id = id.next();
+    }
+    Ok(())
+  }
+
+  /// Allocates and immediately commits the next strictly increasing local
+  /// stream identifier.
+  #[inline]
+  pub const fn open_local(&mut self) -> Result<StreamId, StreamError> {
     let Some(id) = self.next_local_id else {
       return Err(StreamError::StreamIdsExhausted);
     };
@@ -290,6 +363,15 @@ impl StreamIdTracker {
       AbsentStreamState::Closed
     } else {
       AbsentStreamState::LocalIdle
+    }
+  }
+
+  #[inline]
+  const fn is_local_parity(&self, id: StreamId) -> bool {
+    if self.is_client {
+      id.is_client_initiated()
+    } else {
+      id.is_server_initiated()
     }
   }
 
@@ -425,6 +507,12 @@ pub enum RequestPhase {
   /// Active `CONNECT` / Extended `CONNECT` tunnel stream (`DATA` only; no
   /// trailing `HEADERS`, RFC 9113 §8.5).
   Tunnel,
+  /// A `CONNECT` / Extended `CONNECT` request whose final response was non-2xx
+  /// (no tunnel was formed, RFC 9110 §9.3.6): local client sends reject further
+  /// non-empty `DATA` while still permitting empty `DATA(END_STREAM)` or
+  /// `RST_STREAM`, and inbound server handling still absorbs optimistic
+  /// in-flight client `DATA`.
+  TunnelRefused,
   /// Request direction finished (`END_STREAM` sent/received).
   Done,
 }
@@ -438,10 +526,14 @@ pub enum ResponsePhase {
   /// Receiving/sending response body `DATA` (and optional trailing `HEADERS`),
   /// enforcing optional `Content-Length`.
   Body(BodyProgress),
-  /// Final response is defined as having no content (`204`, `304`, or response
-  /// to `HEAD`, RFC 9113 §8.1.1): non-empty `DATA` is malformed; 0-length
+  /// Final response to a `HEAD` request with a status other than `204`/`304`
+  /// (RFC 9113 §8.1.1): non-empty `DATA` is malformed; 0-length
   /// `DATA(END_STREAM)` or trailers `HEADERS(END_STREAM)` may close the stream.
   BodilessBody,
+  /// Final `204 No Content` or `304 Not Modified` response without `END_STREAM`
+  /// (RFC 9110 §15.3.5 / §15.4.5): both non-empty `DATA` and trailing `HEADERS`
+  /// are forbidden; only 0-length `DATA(END_STREAM)` may close the stream.
+  NoContentNoTrailers,
   /// Active `2xx` `CONNECT` / Extended `CONNECT` tunnel stream (`DATA` only; no
   /// trailing `HEADERS`, RFC 9113 §8.5).
   Tunnel,
@@ -682,6 +774,11 @@ impl StreamEntry {
   ) -> Result<StreamState, StreamError> {
     match self.state {
       StreamState::Idle => {
+        if self.initiated_by_peer {
+          return Err(StreamError::InvalidLocalAction(
+            "cannot open a peer-initiated idle stream locally",
+          ));
+        }
         if !matches!(self.req_phase, RequestPhase::AwaitingHeaders) {
           return Err(StreamError::InvalidLocalAction(
             "initial request headers already sent",
@@ -780,6 +877,14 @@ impl StreamEntry {
         } else {
           self.state
         };
+        if matches!(self.resp_phase, ResponsePhase::AwaitingHeaders)
+          && self.req_any_connect()
+          && !meta.is_interim()
+          && !meta.is_2xx()
+          && matches!(self.req_phase, RequestPhase::Tunnel)
+        {
+          self.req_phase = RequestPhase::TunnelRefused;
+        }
         self.resp_phase = next_phase;
         self.state = next_state;
         Ok(next_state)
@@ -814,6 +919,9 @@ impl StreamEntry {
   ) -> Result<RecvDisposition, StreamError> {
     match self.state {
       StreamState::Idle => {
+        if !self.initiated_by_peer {
+          return Err(StreamError::ProtocolError);
+        }
         let next_phase = match start_request_phase(meta, end_stream) {
           Ok(p) => p,
           Err(e) => return Err(e),
@@ -881,6 +989,14 @@ impl StreamEntry {
           Ok(p) => p,
           Err(e) => return Err(e),
         };
+        if matches!(self.resp_phase, ResponsePhase::AwaitingHeaders)
+          && self.req_any_connect()
+          && !meta.is_interim()
+          && !meta.is_2xx()
+          && matches!(self.req_phase, RequestPhase::Tunnel)
+        {
+          self.req_phase = RequestPhase::TunnelRefused;
+        }
         self.resp_phase = next_phase;
         if end_stream {
           self.state = close_remote_half(self.state);
@@ -918,7 +1034,7 @@ impl StreamEntry {
       ));
     }
     let next_req = if is_client {
-      match advance_request_data(self.req_phase, payload_len, end_stream) {
+      match advance_request_data(self.req_phase, payload_len, end_stream, true) {
         Ok(p) => p,
         Err(_) => {
           return Err(StreamError::InvalidLocalAction(
@@ -984,7 +1100,7 @@ impl StreamEntry {
           self.resp_phase
         };
         let next_req = if !is_client {
-          match advance_request_data(self.req_phase, payload_len, end_stream) {
+          match advance_request_data(self.req_phase, payload_len, end_stream, false) {
             Ok(p) => p,
             Err(e) => return Err(e),
           }
@@ -1161,12 +1277,12 @@ impl StreamEntry {
     new_initial: u32,
   ) -> Result<(), FlowError> {
     if old_initial > MAX_WINDOW_SIZE || new_initial > MAX_WINDOW_SIZE {
-      return Err(FlowError::InvalidInitialWindowSize);
+      return Err(FlowError::InvalidLocalUpdate);
     }
     if matches!(self.state, StreamState::Idle) {
       let w = match RecvWindow::new(new_initial) {
         Ok(w) => w,
-        Err(e) => return Err(e),
+        Err(_) => return Err(FlowError::InvalidLocalUpdate),
       };
       self.recv_window = w;
       return Ok(());
@@ -1224,6 +1340,7 @@ const fn advance_request_data(
   phase: RequestPhase,
   payload_len: u32,
   end_stream: bool,
+  is_outbound: bool,
 ) -> Result<RequestPhase, StreamError> {
   match phase {
     RequestPhase::Body(progress) => {
@@ -1242,6 +1359,21 @@ const fn advance_request_data(
     } else {
       RequestPhase::Tunnel
     }),
+    RequestPhase::TunnelRefused => {
+      if is_outbound {
+        if payload_len == 0 && end_stream {
+          Ok(RequestPhase::Done)
+        } else {
+          Err(StreamError::MalformedMessage)
+        }
+      } else {
+        Ok(if end_stream {
+          RequestPhase::Done
+        } else {
+          RequestPhase::TunnelRefused
+        })
+      }
+    }
     RequestPhase::AwaitingHeaders | RequestPhase::Done => Err(StreamError::MalformedMessage),
   }
 }
@@ -1260,9 +1392,10 @@ const fn advance_request_trailers(
       }
       Ok(RequestPhase::Done)
     }
-    RequestPhase::AwaitingHeaders | RequestPhase::Tunnel | RequestPhase::Done => {
-      Err(StreamError::MalformedMessage)
-    }
+    RequestPhase::AwaitingHeaders
+    | RequestPhase::Tunnel
+    | RequestPhase::TunnelRefused
+    | RequestPhase::Done => Err(StreamError::MalformedMessage),
   }
 }
 
@@ -1288,6 +1421,13 @@ const fn advance_response_headers(
           ResponsePhase::Done
         } else {
           ResponsePhase::Tunnel
+        });
+      }
+      if matches!(meta.status_code(), Some(204 | 304)) {
+        return Ok(if end_stream {
+          ResponsePhase::Done
+        } else {
+          ResponsePhase::NoContentNoTrailers
         });
       }
       if meta.is_bodiless_response(req_method_head) {
@@ -1322,7 +1462,9 @@ const fn advance_response_headers(
       }
       Ok(ResponsePhase::Done)
     }
-    ResponsePhase::Tunnel | ResponsePhase::Done => Err(StreamError::MalformedMessage),
+    ResponsePhase::NoContentNoTrailers | ResponsePhase::Tunnel | ResponsePhase::Done => {
+      Err(StreamError::MalformedMessage)
+    }
   }
 }
 
@@ -1343,14 +1485,14 @@ const fn advance_response_data(
         ResponsePhase::Body(next)
       })
     }
-    ResponsePhase::BodilessBody => {
+    ResponsePhase::BodilessBody | ResponsePhase::NoContentNoTrailers => {
       if payload_len > 0 {
         return Err(StreamError::MalformedMessage);
       }
       Ok(if end_stream {
         ResponsePhase::Done
       } else {
-        ResponsePhase::BodilessBody
+        phase
       })
     }
     ResponsePhase::Tunnel => Ok(if end_stream {

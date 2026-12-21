@@ -103,11 +103,15 @@ fn recv_window_accounting_release_and_replenishment() {
   assert_eq!(r.pending_update(), 0);
   assert_eq!(r.take_window_update(1), None);
 
-  // Explicit initial connection window boost.
-  assert_eq!(r.grant(0).unwrap_err(), FlowError::ZeroIncrement);
+  // Explicit initial connection window boost (local-only errors have to_h2() == None).
+  let grant_zero = r.grant(0).unwrap_err();
+  assert_eq!(grant_zero, FlowError::InvalidLocalUpdate);
+  assert_eq!(grant_zero.to_h2(), None);
   assert_eq!(r.grant(1_000_000).expect("boost"), 1_000_000);
   assert_eq!(r.available(), 1_065_535);
-  assert_eq!(r.grant(MAX_WINDOW_SIZE).unwrap_err(), FlowError::Overflow);
+  let grant_ov = r.grant(MAX_WINDOW_SIZE).unwrap_err();
+  assert_eq!(grant_ov, FlowError::InvalidLocalUpdate);
+  assert_eq!(grant_ov.to_h2(), None);
 }
 
 #[test]

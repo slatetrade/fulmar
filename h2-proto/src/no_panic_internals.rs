@@ -253,6 +253,7 @@ pub fn flow_window_ops(initial: u32, consume: u32, update: u32, new_initial: u32
 pub fn stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: u32) -> u32 {
   let mut ids = StreamIdTracker::new(is_client);
   let local_id = ids.allocate_local().unwrap_or(StreamId::ZERO);
+  let _ = ids.commit_local_open(local_id);
   let peer_id = StreamId::from_wire(peer_id_raw);
   let _ = ids.accept_peer_open(peer_id);
   let _ = ids.classify_absent(peer_id);
