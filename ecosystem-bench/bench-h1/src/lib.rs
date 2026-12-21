@@ -2408,7 +2408,7 @@ fn encode_req_cases(
     });
   }
 
-  // 4. httpcodec RequestEncoder
+  // 4. httpcodec RequestEncoder (unranked reference: HeaderField::new rejects SP 0x20)
   out.push(BenchCase {
     meta: CaseMeta {
       suite_id: "suite3",
@@ -2420,8 +2420,8 @@ fn encode_req_cases(
       implementation: "httpcodec RequestEncoder",
       is_fulmar: false,
       fulmar_variant: "",
-      is_reference_floor: false,
-      scope_note: "allocating encoder",
+      is_reference_floor: true,
+      scope_note: "unchecked HeaderField::new_unchecked (new rejects SP); unranked ref",
     },
     check: Box::new(move || {
       let mut req = httpcodec::Request::new(
@@ -2502,7 +2502,14 @@ fn encode_req_cases(
         let mut b = BytesMut::with_capacity(input_bytes + 256);
         b.put_slice(req.method().as_str().as_bytes());
         b.put_u8(b' ');
-        b.put_slice(req.uri().to_string().as_bytes());
+        b.put_slice(
+          req
+            .uri()
+            .path_and_query()
+            .expect("origin-form target")
+            .as_str()
+            .as_bytes(),
+        );
         b.put_slice(b" HTTP/1.1\r\n");
         for (k, v) in req.headers() {
           b.put_slice(k.as_str().as_bytes());
@@ -2535,7 +2542,14 @@ fn encode_req_cases(
         buf.clear();
         buf.put_slice(req.method().as_str().as_bytes());
         buf.put_u8(b' ');
-        buf.put_slice(req.uri().to_string().as_bytes());
+        buf.put_slice(
+          req
+            .uri()
+            .path_and_query()
+            .expect("origin-form target")
+            .as_str()
+            .as_bytes(),
+        );
         buf.put_slice(b" HTTP/1.1\r\n");
         for (k, v) in req.headers() {
           buf.put_slice(k.as_str().as_bytes());
@@ -2748,7 +2762,7 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
     });
   }
 
-  // 4. httpcodec ResponseEncoder
+  // 4. httpcodec ResponseEncoder (unranked reference: HeaderField::new rejects SP 0x20)
   out.push(BenchCase {
     meta: CaseMeta {
       suite_id: "suite3",
@@ -2760,8 +2774,8 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
       implementation: "httpcodec ResponseEncoder",
       is_fulmar: false,
       fulmar_variant: "",
-      is_reference_floor: false,
-      scope_note: "allocating encoder",
+      is_reference_floor: true,
+      scope_note: "unchecked HeaderField::new_unchecked (new rejects SP); unranked ref",
     },
     check: Box::new(move || {
       let mut resp = httpcodec::Response::new(
