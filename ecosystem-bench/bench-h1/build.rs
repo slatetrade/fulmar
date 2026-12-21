@@ -2,16 +2,11 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-#[path = "../bench-common/src/build_support.rs"]
-mod build_support;
-
 // Fail compilation if the effective C compiler environment enables `__SSE4_2__`.
 // `picohttpparser-sys 1.0.0` selects its range-table SIMD path via `#ifdef __SSE4_2__`
 // even when its `sse4` Cargo feature is disabled, so inherited `CFLAGS` such as
 // `-march=x86-64-v3` or `-mavx2` would silently reactivate it.
 fn main() {
-  build_support::emit_crate_build_provenance(true);
-
   for var in [
     "CC",
     "CFLAGS",

@@ -4,6 +4,7 @@ pub const GET_BROWSER_SRC: &str = include_str!("../../../perf/fixtures/h1/get_br
 pub const REQUEST_FIELDS_SRC: &str = include_str!("../../../perf/fixtures/h1/request_fields.http");
 pub const RESPONSE_SRC: &str = include_str!("../../../perf/fixtures/h1/response.http");
 pub const BINARY_BLOCK: &[u8] = include_bytes!("../../../perf/fixtures/binary.bin");
+const _: () = assert!(!BINARY_BLOCK.is_empty());
 
 pub const CONTENT_TYPE_SRC: &str =
   include_str!("../../../perf/fixtures/semantics/content_type.txt");
@@ -136,6 +137,10 @@ pub fn normalize_crlf_head(src: &str) -> Vec<u8> {
 
 /// Tiles `block` to exact length `len`.
 pub fn tile_bytes(block: &[u8], len: usize) -> Vec<u8> {
+  assert!(
+    !block.is_empty() || len == 0,
+    "tile_bytes requires a non-empty block when len > 0"
+  );
   let mut out = Vec::with_capacity(len);
   while out.len() < len {
     let take = (len - out.len()).min(block.len());

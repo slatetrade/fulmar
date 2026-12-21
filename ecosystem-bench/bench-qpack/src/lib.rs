@@ -4,13 +4,9 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 
 use bench_common::fixtures::{QPACK_REQUEST_SRC, QPACK_RESPONSE_SRC, QpackFixture};
-use bench_common::{BenchCase, BuildProvenance, CaseMeta};
+use bench_common::{BenchCase, CaseMeta};
 use bytes::Bytes;
 use h3_proto::qpack as fulmar_qpack;
-
-pub fn build_provenance() -> BuildProvenance {
-  bench_common::crate_build_provenance!("none", "none")
-}
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {
   let mut m = BTreeMap::new();

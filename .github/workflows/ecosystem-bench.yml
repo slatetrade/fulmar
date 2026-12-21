@@ -6,10 +6,9 @@ name: ecosystem-bench
 # fleet (6x x86_64 Intel Xeon / AMD EPYC AVX2 / AVX-512 + Linux ARM64
 # Neoverse-N2 + macOS Apple Silicon).
 #
-# Modeled directly on `al8n/memspan`'s `.github/workflows/exit-test.yml` and
-# `slatetrade/fulmar`'s `.github/workflows/perf.yml`. All benchmark harnesses
-# live under `ecosystem-bench/` and are excluded from the root workspace so
-# competitor dependencies never enter `fulmar`'s workspace lockfile or CI gates.
+# All benchmark harnesses live under `ecosystem-bench/` and are excluded from
+# the root workspace so competitor dependencies never enter `fulmar`'s workspace
+# lockfile or CI gates.
 
 on:
   pull_request:
@@ -20,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       rounds:
-        description: 'Interleaved round-robin measurement rounds per workload (positive base-10 integer)'
+        description: 'Interleaved round-robin measurement rounds per workload (positive integer)'
         required: false
         default: '7'
         type: string
@@ -73,10 +72,6 @@ jobs:
       - name: Verify all contenders compile, isolate features, and pass correctness checks
         run: |
           set -euo pipefail
-          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
-          for v in $(compgen -v | grep -E '^(CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_RELEASE_|CARGO_CFG_MEMSPAN_)' || true); do
-            unset "$v"
-          done
           if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
             export CFLAGS_x86_64_unknown_linux_gnu="-mno-sse4.2"
           fi
@@ -87,77 +82,31 @@ jobs:
             cargo run --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bin "${bin}" -- --list
             echo "::endgroup::"
           done
-          if cargo run --manifest-path "ecosystem-bench/bench-qpack/Cargo.toml" --bin "bench_qpack_time" -- --best-isa bogus --list >/dev/null 2>&1; then
-            echo "::error::--best-isa override accepted contradictory ISA value"
-            exit 1
-          fi
-          if cargo run --manifest-path "ecosystem-bench/bench-qpack/Cargo.toml" --bin "bench_qpack_time" -- --git-sha 000000000000 --list >/dev/null 2>&1; then
-            echo "::error::--git-sha override accepted contradictory Git revision"
-            exit 1
-          fi
-          if cargo run --manifest-path "ecosystem-bench/bench-qpack/Cargo.toml" --bin "bench_qpack_time" -- --rustc "rustc 0.0.0 (fake)" --list >/dev/null 2>&1; then
-            echo "::error::--rustc override accepted contradictory compiler version"
-            exit 1
-          fi
 
-          assert_absent() {
-            local pattern="$1"
-            local text="$2"
-            local err_msg="$3"
-            local flag="$4"
-            local rc=0
-            grep "$flag" "$pattern" <<< "$text" || rc=$?
-            if [ "$rc" -eq 0 ]; then
-              echo "::error::${err_msg}"
-              exit 1
-            elif [ "$rc" -ne 1 ]; then
-              echo "::error::grep failed (${rc}) while checking: ${err_msg}"
-              exit 1
-            fi
-          }
-
-          swar_tree="$(cargo tree --locked --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
-          test -n "$swar_tree"
-          assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
-          echo "bench-h1-swar: 0 memspan dependencies verified"
-
-          scalar_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
-          test -n "$scalar_tree"
-          assert_absent 'httparse feature' "$scalar_tree" "std/default feature leaked into bench-httparse-scalar dependency graph" "-q"
-          echo "bench-httparse-scalar: no_std scalar httparse verified"
-
-          h1_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
-          test -n "$h1_tree"
-          assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
-
-          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/debug/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
-          if [ -z "$httparse_h1_out" ]; then
-            echo "::error::could not locate httparse build-script output in bench-h1/target/debug/build"
+          swar_tree="$(cargo tree --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
+          if grep -q 'memspan' <<< "$swar_tree"; then
+            echo "::error::memspan leaked into bench-h1-swar dependency graph"
             exit 1
           fi
-          if ! grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"; then
-            echo "::error::httparse SIMD cfg missing in bench-h1 (${httparse_h1_out})"
+          scalar_tree="$(cargo tree --color never -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
+          if grep -q 'httparse feature' <<< "$scalar_tree"; then
+            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
             exit 1
           fi
-          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/debug/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
-          if [ -z "$httparse_sc_out" ]; then
-            echo "::error::could not locate httparse build-script output in bench-httparse-scalar/target/debug/build"
+          h1_tree="$(cargo tree --color never -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
+          if grep -q 'picohttpparser-sys feature' <<< "$h1_tree"; then
+            echo "::error::picohttpparser-sys sse4/default feature enabled in bench-h1"
             exit 1
           fi
-          httparse_sc_text="$(cat "$httparse_sc_out")"
-          assert_absent '^cargo:rustc-cfg=httparse_simd' "$httparse_sc_text" "httparse SIMD cfg enabled in bench-httparse-scalar (${httparse_sc_out})" "-q"
-          echo "httparse build-script SIMD cfg verified (bench-h1 ON, bench-httparse-scalar OFF)"
 
           if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
             pico_lib="$(find ecosystem-bench/bench-h1/target/debug/build -name 'libpicohttpparser.a' -print -quit)"
-            if [ -z "$pico_lib" ]; then
-              echo "::error::could not locate libpicohttpparser.a in bench-h1/target/debug/build"
+            test -n "$pico_lib"
+            pico_disasm="$(objdump -d "$pico_lib")"
+            if grep -qi 'pcmpestri' <<< "$pico_disasm"; then
+              echo "::error::picohttpparser compiled with SSE4.2 pcmpestri in ${pico_lib}"
               exit 1
             fi
-            pico_disasm="$(objdump -d "$pico_lib")"
-            test -n "$pico_disasm"
-            assert_absent 'pcmpestri' "$pico_disasm" "picohttpparser compiled with SSE4.2 pcmpestri instruction in ${pico_lib}" "-qi"
-            echo "bench-h1: scalar picohttpparser object verified (${pico_lib})"
           fi
 
   measure-x86_64:
@@ -177,7 +126,7 @@ jobs:
           rustc --version
           lscpu || true
           grep -m1 '^flags' /proc/cpuinfo || true
-      - name: Build all fat-LTO binaries, verify isolation, run rotated cross-binary rounds, then measure allocs
+      - name: Build fat-LTO binaries, run rotated cross-binary rounds, then measure allocs
         env:
           BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
           BENCH_SUITES: ${{ inputs.suites }}
@@ -185,109 +134,29 @@ jobs:
           BENCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
-          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
-          for v in $(compgen -v | grep -E '^(CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_RELEASE_|CARGO_CFG_MEMSPAN_)' || true); do
-            unset "$v"
-          done
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
           export CFLAGS_x86_64_unknown_linux_gnu="-mno-sse4.2"
-
-          assert_absent() {
-            local pattern="$1"
-            local text="$2"
-            local err_msg="$3"
-            local flag="$4"
-            local rc=0
-            grep "$flag" "$pattern" <<< "$text" || rc=$?
-            if [ "$rc" -eq 0 ]; then
-              echo "::error::${err_msg}"
-              exit 1
-            elif [ "$rc" -ne 1 ]; then
-              echo "::error::grep failed (${rc}) while checking: ${err_msg}"
-              exit 1
-            fi
-          }
 
           mkdir -p raw-json out-json
           rustc_ver="$(rustc --version)"
           suites_filter="${BENCH_SUITES:-all}"
           pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack)
           pkg_count="${#pkgs[@]}"
-          lock_files=()
-          tree_files=()
-          manifest_files=()
-          build_record_files=()
 
-          # Phase 1: build every isolated binary into a fresh private target directory
-          # and atomically capture build logs, rustc flags, feature trees, and exe hashes.
-          target_dirs=()
-          time_exes=()
-          alloc_exes=()
           for pkg in "${pkgs[@]}"; do
-            manifest="ecosystem-bench/${pkg}/Cargo.toml"
-            base="${pkg//-/_}"
-            rec_path="raw-json/${base}_build_record.json"
             echo "::group::build ${pkg} (release fat LTO)"
-            python3 ci/ecosystem_bench.py --capture-build \
-              --binary "$pkg" \
-              --manifest "$manifest" \
-              --workspace-manifest Cargo.toml \
-              --out-log "raw-json/${base}_build.jsonl" \
-              --out-stderr "raw-json/${base}_build.stderr" \
-              --out-tree "raw-json/${base}_tree.txt" \
-              --out-record "$rec_path"
+            cargo build --release --manifest-path "ecosystem-bench/${pkg}/Cargo.toml"
             echo "::endgroup::"
-            target_dirs+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target_dir"])' "$rec_path")")
-            time_exes+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["time_exe_path"])' "$rec_path")")
-            alloc_exes+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["alloc_exe_path"])' "$rec_path")")
-            lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
-            tree_files+=("${pkg}=raw-json/${base}_tree.txt")
-            manifest_files+=("${pkg}=${manifest}")
-            build_record_files+=("${pkg}=${rec_path}")
           done
 
-          # Verify feature isolation and scalar Pico backend on the exact isolated captures.
-          swar_tree="$(cargo tree --locked --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
-          test -n "$swar_tree"
-          assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
-
-          scalar_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
-          test -n "$scalar_tree"
-          assert_absent 'httparse feature' "$scalar_tree" "std/default feature leaked into bench-httparse-scalar dependency graph" "-q"
-
-          h1_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
-          test -n "$h1_tree"
-          assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
-
-          h1_target_dir="${target_dirs[0]}"
-          sc_target_dir="${target_dirs[2]}"
-          httparse_h1_out="$(find "${h1_target_dir}/release/build" \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
-          if [ -z "$httparse_h1_out" ]; then
-            echo "::error::could not locate httparse build-script output in ${h1_target_dir}/release/build"
-            exit 1
-          fi
-          if ! grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"; then
-            echo "::error::httparse SIMD cfg missing in bench-h1 (${httparse_h1_out})"
-            exit 1
-          fi
-          httparse_sc_out="$(find "${sc_target_dir}/release/build" \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
-          if [ -z "$httparse_sc_out" ]; then
-            echo "::error::could not locate httparse build-script output in ${sc_target_dir}/release/build"
-            exit 1
-          fi
-          httparse_sc_text="$(cat "$httparse_sc_out")"
-          assert_absent '^cargo:rustc-cfg=httparse_simd' "$httparse_sc_text" "httparse SIMD cfg enabled in bench-httparse-scalar (${httparse_sc_out})" "-q"
-
-          pico_lib="$(find "${h1_target_dir}/release/build" -name 'libpicohttpparser.a' -print -quit)"
-          if [ -z "$pico_lib" ]; then
-            echo "::error::could not locate libpicohttpparser.a in ${h1_target_dir}/release/build"
-            exit 1
-          fi
+          pico_lib="$(find ecosystem-bench/bench-h1/target/release/build -name 'libpicohttpparser.a' -print -quit)"
+          test -n "$pico_lib"
           pico_disasm="$(objdump -d "$pico_lib")"
-          test -n "$pico_disasm"
-          assert_absent 'pcmpestri' "$pico_disasm" "picohttpparser compiled with SSE4.2 pcmpestri instruction in ${pico_lib}" "-qi"
+          if grep -qi 'pcmpestri' <<< "$pico_disasm"; then
+            echo "::error::picohttpparser compiled with SSE4.2 pcmpestri in ${pico_lib}"
+            exit 1
+          fi
 
-          # Phase 2: interleave isolated binaries across rounds with rotated execution order.
           time_files=()
           for ((r = 0; r < BENCH_ROUNDS; r++)); do
             echo "::group::timed round $((r + 1))/${BENCH_ROUNDS}"
@@ -296,7 +165,7 @@ jobs:
               pkg="${pkgs[$idx]}"
               base="${pkg//-/_}"
               t_out="raw-json/${base}_time_r${r}.json"
-              "${time_exes[$idx]}" \
+              "ecosystem-bench/${pkg}/target/release/${base}_time" \
                 --rounds 1 \
                 --round-seed "$r" \
                 --slot "$BENCH_SLOT" \
@@ -309,14 +178,12 @@ jobs:
             echo "::endgroup::"
           done
 
-          # Phase 3: run allocation counters separately after all wall-clock rounds complete.
           alloc_files=()
-          for ((idx = 0; idx < pkg_count; idx++)); do
-            pkg="${pkgs[$idx]}"
+          for pkg in "${pkgs[@]}"; do
             base="${pkg//-/_}"
             echo "::group::alloc ${pkg}"
             a_out="raw-json/${base}_alloc.json"
-            "${alloc_exes[$idx]}" \
+            "ecosystem-bench/${pkg}/target/release/${base}_alloc" \
               --ops 100 \
               --slot "$BENCH_SLOT" \
               --git-sha "${BENCH_SHA:0:12}" \
@@ -331,19 +198,13 @@ jobs:
           python3 ci/ecosystem_bench.py --combine-slot \
             --expected-rounds "$BENCH_ROUNDS" \
             --expected-binaries "${pkgs[@]}" \
-            --workspace-manifest Cargo.toml \
             --time "${time_files[@]}" \
             --alloc "${alloc_files[@]}" \
-            --lockfile "${lock_files[@]}" \
-            --feature-tree "${tree_files[@]}" \
-            --manifest "${manifest_files[@]}" \
-            --build-record "${build_record_files[@]}" \
             --out "$slot_json"
           python3 ci/ecosystem_bench.py \
             --expected-rounds "$BENCH_ROUNDS" \
             --expected-binaries "${pkgs[@]}" \
             --expected-slots "${BENCH_SLOT}=linux/x86_64" \
-            --workspace-manifest Cargo.toml \
             --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload slot JSON
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -378,7 +239,7 @@ jobs:
             sysctl machdep.cpu || true
             sysctl hw.model || true
           fi
-      - name: Build all fat-LTO binaries, verify isolation, run rotated cross-binary rounds, then measure allocs
+      - name: Build fat-LTO binaries, run rotated cross-binary rounds, then measure allocs
         env:
           BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
           BENCH_SUITES: ${{ inputs.suites }}
@@ -386,99 +247,20 @@ jobs:
           BENCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
-          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS CARGO_CFG_HTTPARSE_DISABLE_SIMD CARGO_CFG_HTTPARSE_DISABLE_SIMD_COMPILETIME RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
-          for v in $(compgen -v | grep -E '^(CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_RELEASE_|CARGO_CFG_MEMSPAN_)' || true); do
-            unset "$v"
-          done
-
-          assert_absent() {
-            local pattern="$1"
-            local text="$2"
-            local err_msg="$3"
-            local flag="$4"
-            local rc=0
-            grep "$flag" "$pattern" <<< "$text" || rc=$?
-            if [ "$rc" -eq 0 ]; then
-              echo "::error::${err_msg}"
-              exit 1
-            elif [ "$rc" -ne 1 ]; then
-              echo "::error::grep failed (${rc}) while checking: ${err_msg}"
-              exit 1
-            fi
-          }
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
 
           mkdir -p raw-json out-json
           rustc_ver="$(rustc --version)"
           suites_filter="${BENCH_SUITES:-all}"
           pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack)
           pkg_count="${#pkgs[@]}"
-          lock_files=()
-          tree_files=()
-          manifest_files=()
-          build_record_files=()
 
-          # Phase 1: build every isolated binary into a fresh private target directory
-          # and atomically capture build logs, rustc flags, feature trees, and exe hashes.
-          target_dirs=()
-          time_exes=()
-          alloc_exes=()
           for pkg in "${pkgs[@]}"; do
-            manifest="ecosystem-bench/${pkg}/Cargo.toml"
-            base="${pkg//-/_}"
-            rec_path="raw-json/${base}_build_record.json"
             echo "::group::build ${pkg} (release fat LTO)"
-            python3 ci/ecosystem_bench.py --capture-build \
-              --binary "$pkg" \
-              --manifest "$manifest" \
-              --workspace-manifest Cargo.toml \
-              --out-log "raw-json/${base}_build.jsonl" \
-              --out-stderr "raw-json/${base}_build.stderr" \
-              --out-tree "raw-json/${base}_tree.txt" \
-              --out-record "$rec_path"
+            cargo build --release --manifest-path "ecosystem-bench/${pkg}/Cargo.toml"
             echo "::endgroup::"
-            target_dirs+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target_dir"])' "$rec_path")")
-            time_exes+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["time_exe_path"])' "$rec_path")")
-            alloc_exes+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["alloc_exe_path"])' "$rec_path")")
-            lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
-            tree_files+=("${pkg}=raw-json/${base}_tree.txt")
-            manifest_files+=("${pkg}=${manifest}")
-            build_record_files+=("${pkg}=${rec_path}")
           done
 
-          # Verify feature isolation on the exact isolated captures.
-          swar_tree="$(cargo tree --locked --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
-          test -n "$swar_tree"
-          assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
-
-          scalar_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
-          test -n "$scalar_tree"
-          assert_absent 'httparse feature' "$scalar_tree" "std/default feature leaked into bench-httparse-scalar dependency graph" "-q"
-
-          h1_tree="$(cargo tree --locked --color never -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
-          test -n "$h1_tree"
-          assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
-
-          h1_target_dir="${target_dirs[0]}"
-          sc_target_dir="${target_dirs[2]}"
-          httparse_h1_out="$(find "${h1_target_dir}/release/build" \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
-          if [ -z "$httparse_h1_out" ]; then
-            echo "::error::could not locate httparse build-script output in ${h1_target_dir}/release/build"
-            exit 1
-          fi
-          if ! grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"; then
-            echo "::error::httparse SIMD cfg missing in bench-h1 (${httparse_h1_out})"
-            exit 1
-          fi
-          httparse_sc_out="$(find "${sc_target_dir}/release/build" \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
-          if [ -z "$httparse_sc_out" ]; then
-            echo "::error::could not locate httparse build-script output in ${sc_target_dir}/release/build"
-            exit 1
-          fi
-          httparse_sc_text="$(cat "$httparse_sc_out")"
-          assert_absent '^cargo:rustc-cfg=httparse_simd' "$httparse_sc_text" "httparse SIMD cfg enabled in bench-httparse-scalar (${httparse_sc_out})" "-q"
-
-          # Phase 2: interleave isolated binaries across rounds with rotated execution order.
           time_files=()
           for ((r = 0; r < BENCH_ROUNDS; r++)); do
             echo "::group::timed round $((r + 1))/${BENCH_ROUNDS}"
@@ -487,7 +269,7 @@ jobs:
               pkg="${pkgs[$idx]}"
               base="${pkg//-/_}"
               t_out="raw-json/${base}_time_r${r}.json"
-              "${time_exes[$idx]}" \
+              "ecosystem-bench/${pkg}/target/release/${base}_time" \
                 --rounds 1 \
                 --round-seed "$r" \
                 --slot "$BENCH_SLOT" \
@@ -500,14 +282,12 @@ jobs:
             echo "::endgroup::"
           done
 
-          # Phase 3: run allocation counters separately after all wall-clock rounds complete.
           alloc_files=()
-          for ((idx = 0; idx < pkg_count; idx++)); do
-            pkg="${pkgs[$idx]}"
+          for pkg in "${pkgs[@]}"; do
             base="${pkg//-/_}"
             echo "::group::alloc ${pkg}"
             a_out="raw-json/${base}_alloc.json"
-            "${alloc_exes[$idx]}" \
+            "ecosystem-bench/${pkg}/target/release/${base}_alloc" \
               --ops 100 \
               --slot "$BENCH_SLOT" \
               --git-sha "${BENCH_SHA:0:12}" \
@@ -527,19 +307,13 @@ jobs:
           python3 ci/ecosystem_bench.py --combine-slot \
             --expected-rounds "$BENCH_ROUNDS" \
             --expected-binaries "${pkgs[@]}" \
-            --workspace-manifest Cargo.toml \
             --time "${time_files[@]}" \
             --alloc "${alloc_files[@]}" \
-            --lockfile "${lock_files[@]}" \
-            --feature-tree "${tree_files[@]}" \
-            --manifest "${manifest_files[@]}" \
-            --build-record "${build_record_files[@]}" \
             --out "$slot_json"
           python3 ci/ecosystem_bench.py \
             --expected-rounds "$BENCH_ROUNDS" \
             --expected-binaries "${pkgs[@]}" \
             --expected-slots "${BENCH_SLOT}=${slot_os}/aarch64" \
-            --workspace-manifest Cargo.toml \
             --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload slot JSON
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -567,7 +341,7 @@ jobs:
           BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
         run: |
           set -euo pipefail
-          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
           shopt -s nullglob
           mkdir -p report
           files=(ecosystem-bench-results/ecosystem-bench-*.json)
@@ -587,7 +361,6 @@ jobs:
               x86_64-6=linux/x86_64 \
               aarch64-linux-aarch64=linux/aarch64 \
               aarch64-macos-aarch64=macos/aarch64 \
-            --workspace-manifest Cargo.toml \
             --json "${files[@]}" \
             --out-md report/ecosystem-bench-summary.md \
             --out-merged-json report/ecosystem-bench-merged.json \

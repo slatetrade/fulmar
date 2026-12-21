@@ -9,16 +9,12 @@ use bench_common::fixtures::{
   REQUEST_FIELDS_SRC, RESPONSE_SRC, RequestOracle, ResponseOracle, fnv1a_bytes,
   hash_header_ordered, normalize_crlf_head,
 };
-use bench_common::{BenchCase, BuildProvenance, CaseMeta};
+use bench_common::{BenchCase, CaseMeta};
 use h1_proto::{
   BodyPlan, Client, Connection, General, HeaderSlots, Item, ParseOptions, ParsedChunk, Server,
   StartLine, Target, Version, parse_chunk, parse_chunk_size, parse_chunk_trailers_into,
   parse_request_head_into, parse_response_head_into,
 };
-
-pub fn build_provenance() -> BuildProvenance {
-  bench_common::crate_build_provenance!("none", "none")
-}
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {
   let mut m = BTreeMap::new();

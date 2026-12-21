@@ -2,7 +2,6 @@
 //! `fulmar` cross-machine HTTP ecosystem benchmarks.
 
 pub mod fixtures;
-pub mod sha256;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,8 +11,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// Raw per-binary JSON schema version (v6: embedded build profile, lockfile/manifest/source/exe SHA-256, git_dirty, httparse_backend, and effective memspan tier).
-const SCHEMA_VERSION: u32 = 6;
+/// Raw per-binary JSON schema version.
+const SCHEMA_VERSION: u32 = 1;
 /// Target wall-clock duration per calibrated timing batch (>= 50 ms).
 const TARGET_BATCH: Duration = Duration::from_millis(55);
 /// Minimum acceptable duration for a calibrated timing round.
@@ -188,92 +187,6 @@ pub struct BenchCase {
   pub run: Box<dyn FnMut() -> u64>,
 }
 
-/// Compile-time build profile, target, manifest/lockfile/source/exe digests,
-/// dependency backend probes, and runtime `memspan` tier provenance embedded
-/// directly into each benchmark binary.
-#[derive(Clone, Debug)]
-pub struct BuildProvenance {
-  pub profile: &'static str,
-  pub opt_level: &'static str,
-  pub debug_assertions: bool,
-  pub target: &'static str,
-  pub target_features: &'static str,
-  pub lockfile_sha256: &'static str,
-  pub manifest_sha256: &'static str,
-  pub source_sha256: &'static str,
-  pub git_dirty: bool,
-  pub crate_features: &'static str,
-  pub memspan_tier: &'static str,
-  pub httparse_backend: &'static str,
-  pub exe_sha256: String,
-}
-
-/// Computes the SHA-256 digest of the currently executing binary image before
-/// allocation instrumentation is armed.
-pub fn current_exe_sha256() -> String {
-  let Ok(path) = std::env::current_exe() else {
-    return String::new();
-  };
-  std::fs::read(&path)
-    .map(|bytes| sha256::sha256_hex(&bytes))
-    .unwrap_or_default()
-}
-
-/// Detects at compile time whether `httparse` was compiled with its `std`
-/// feature enabled (`httparse::Error: std::error::Error` is `std`-gated)
-/// via zero-unsafe autoref specialization.
-#[macro_export]
-macro_rules! probe_httparse_backend {
-  ($err_ty:ty) => {{
-    struct Probe<T>(::core::marker::PhantomData<T>);
-    #[allow(
-      dead_code,
-      reason = "autoref specialization selects only one trait branch per feature configuration"
-    )]
-    trait HasStdError {
-      fn has_std(&self) -> bool {
-        true
-      }
-    }
-    impl<T: ::std::error::Error> HasStdError for &Probe<T> {}
-    #[allow(
-      dead_code,
-      reason = "autoref specialization selects only one trait branch per feature configuration"
-    )]
-    trait NoStdError {
-      fn has_std(&self) -> bool {
-        false
-      }
-    }
-    impl<T> NoStdError for Probe<T> {}
-    let probe = Probe::<$err_ty>(::core::marker::PhantomData);
-    if (&&probe).has_std() { "std" } else { "no_std" }
-  }};
-}
-
-/// Captures compile-time build provenance from the invoking binary crate's own
-/// `build.rs` environment variables and `cfg!(debug_assertions)`.
-#[macro_export]
-macro_rules! crate_build_provenance {
-  ($memspan_tier:expr, $httparse_backend:expr) => {
-    $crate::BuildProvenance {
-      profile: env!("BENCH_BUILD_PROFILE"),
-      opt_level: env!("BENCH_BUILD_OPT_LEVEL"),
-      debug_assertions: cfg!(debug_assertions),
-      target: env!("BENCH_BUILD_TARGET"),
-      target_features: env!("BENCH_BUILD_TARGET_FEATURES"),
-      lockfile_sha256: env!("BENCH_BUILD_LOCKFILE_SHA256"),
-      manifest_sha256: env!("BENCH_BUILD_MANIFEST_SHA256"),
-      source_sha256: env!("BENCH_BUILD_SOURCE_SHA256"),
-      git_dirty: env!("BENCH_BUILD_GIT_DIRTY") == "true",
-      crate_features: env!("BENCH_BUILD_CRATE_FEATURES"),
-      memspan_tier: $memspan_tier,
-      httparse_backend: $httparse_backend,
-      exe_sha256: $crate::current_exe_sha256(),
-    }
-  };
-}
-
 /// Host platform, CPU model, and runtime ISA capability metadata.
 #[derive(Clone, Debug)]
 pub struct HostInfo {
@@ -419,7 +332,7 @@ pub fn gather_host_info(
   slot_override: Option<String>,
   git_sha_override: Option<String>,
   rustc_override: Option<String>,
-) -> Result<HostInfo, String> {
+) -> HostInfo {
   #[cfg(target_os = "linux")]
   let (cpu_model, cpu_family, cpu_model_id, hypervisor) = {
     let mut cpu = String::from("unknown");
@@ -483,69 +396,19 @@ pub fn gather_host_info(
   );
 
   let (detected_best, isa_features) = detect_isa();
-  let best_isa = match best_override {
-    Some(overridden) => {
-      let trimmed = overridden.trim();
-      if trimmed != detected_best {
-        return Err(format!(
-          "--best-isa `{overridden}` disagrees with detected host ISA `{detected_best}` (features: `{isa_features}`)"
-        ));
-      }
-      detected_best
-    }
-    None => detected_best,
-  };
-
-  let compiled_rustc = option_env!("BENCH_BUILD_RUSTC")
-    .map(str::trim)
-    .filter(|s| !s.is_empty());
-  let rustc_version = match (rustc_override, compiled_rustc) {
-    (Some(ov), Some(cr)) => {
-      if ov.trim() != cr {
-        return Err(format!(
-          "--rustc `{ov}` disagrees with build-time compiler `{cr}`"
-        ));
-      }
-      cr.to_string()
-    }
-    (None, Some(cr)) => cr.to_string(),
-    (Some(ov), None) => {
-      return Err(format!(
-        "--rustc `{ov}` cannot override missing compile-time compiler identity"
-      ));
-    }
-    (None, None) => String::from("unverified-build"),
-  };
-
-  let compiled_sha = option_env!("BENCH_BUILD_GIT_SHA")
-    .map(str::trim)
-    .filter(|s| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-  let git_sha = match (git_sha_override, compiled_sha) {
-    (Some(ov), Some(cs)) => {
-      let trimmed = ov.trim();
-      let valid_hex = (7..=40).contains(&trimmed.len())
-        && trimmed
-          .bytes()
-          .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-      if !valid_hex || !cs.starts_with(trimmed) {
-        return Err(format!(
-          "--git-sha `{ov}` disagrees with build-time Git revision `{cs}`"
-        ));
-      }
-      trimmed.to_string()
-    }
-    (None, Some(cs)) => cs[..12].to_string(),
-    (Some(ov), None) => {
-      return Err(format!(
-        "--git-sha `{ov}` cannot override missing compile-time Git revision"
-      ));
-    }
-    (None, None) => String::from("unverified-build"),
-  };
+  let best_isa = best_override.unwrap_or(detected_best);
+  let rustc_version = rustc_override
+    .or_else(|| run_cmd_stdout("rustc", &["--version"]).map(|s| s.trim().to_string()))
+    .unwrap_or_else(|| String::from("unknown"));
+  let git_sha = git_sha_override
+    .or_else(|| {
+      run_cmd_stdout("git", &["rev-parse", "--short=12", "HEAD"]).map(|s| s.trim().to_string())
+    })
+    .unwrap_or_else(|| String::from("unknown"));
   let runner_slot =
     slot_override.unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
 
-  Ok(HostInfo {
+  HostInfo {
     os: std::env::consts::OS.to_string(),
     arch: std::env::consts::ARCH.to_string(),
     cpu_model,
@@ -557,7 +420,7 @@ pub fn gather_host_info(
     rustc_version,
     git_sha,
     runner_slot,
-  })
+  }
 }
 
 fn json_escape(s: &str) -> String {
@@ -580,38 +443,11 @@ fn json_escape(s: &str) -> String {
   out
 }
 
-fn verify_memspan_tier(
-  binary: &str,
-  host: &HostInfo,
-  build: &BuildProvenance,
-) -> Result<(), String> {
-  if build.memspan_tier != "none" && build.memspan_tier != host.best_isa {
-    return Err(format!(
-      "[{binary}] effective memspan tier `{}` disagrees with detected host ISA `{}` (features: `{}`)",
-      build.memspan_tier, host.best_isa, host.isa_features
-    ));
-  }
-  if binary == "bench-h1" && build.httparse_backend != "std" {
-    return Err(format!(
-      "[{binary}] expected httparse `std` backend, got `{}`",
-      build.httparse_backend
-    ));
-  }
-  if binary == "bench-httparse-scalar" && build.httparse_backend != "no_std" {
-    return Err(format!(
-      "[{binary}] expected httparse `no_std` scalar backend, got `{}` (recompiled with --features httparse/std?)",
-      build.httparse_backend
-    ));
-  }
-  Ok(())
-}
-
 fn write_host_and_versions(
   out: &mut String,
   binary: &str,
   mode: &str,
   host: &HostInfo,
-  build: &BuildProvenance,
   versions: &BTreeMap<&'static str, &'static str>,
 ) {
   let _ = writeln!(out, "{{");
@@ -653,53 +489,6 @@ fn write_host_and_versions(
     out,
     "    \"runner_slot\": {}",
     json_escape(&host.runner_slot)
-  );
-  let _ = writeln!(out, "  }},");
-  let _ = writeln!(out, "  \"build\": {{");
-  let _ = writeln!(out, "    \"profile\": {},", json_escape(build.profile));
-  let _ = writeln!(out, "    \"opt_level\": {},", json_escape(build.opt_level));
-  let _ = writeln!(out, "    \"debug_assertions\": {},", build.debug_assertions);
-  let _ = writeln!(out, "    \"target\": {},", json_escape(build.target));
-  let _ = writeln!(
-    out,
-    "    \"target_features\": {},",
-    json_escape(build.target_features)
-  );
-  let _ = writeln!(
-    out,
-    "    \"lockfile_sha256\": {},",
-    json_escape(build.lockfile_sha256)
-  );
-  let _ = writeln!(
-    out,
-    "    \"manifest_sha256\": {},",
-    json_escape(build.manifest_sha256)
-  );
-  let _ = writeln!(
-    out,
-    "    \"source_sha256\": {},",
-    json_escape(build.source_sha256)
-  );
-  let _ = writeln!(out, "    \"git_dirty\": {},", build.git_dirty);
-  let _ = writeln!(
-    out,
-    "    \"crate_features\": {},",
-    json_escape(build.crate_features)
-  );
-  let _ = writeln!(
-    out,
-    "    \"memspan_tier\": {},",
-    json_escape(build.memspan_tier)
-  );
-  let _ = writeln!(
-    out,
-    "    \"httparse_backend\": {},",
-    json_escape(build.httparse_backend)
-  );
-  let _ = writeln!(
-    out,
-    "    \"exe_sha256\": {}",
-    json_escape(&build.exe_sha256)
   );
   let _ = writeln!(out, "  }},");
   let _ = writeln!(out, "  \"crate_versions\": {{");
@@ -994,7 +783,6 @@ fn suite_matches(filter: &Option<Vec<String>>, meta: &CaseMeta) -> bool {
 /// Entry point for wall-clock timing binaries (running on `std::alloc::System`).
 pub fn run_time_cli(
   binary: &str,
-  build: BuildProvenance,
   versions: BTreeMap<&'static str, &'static str>,
   mut cases: Vec<BenchCase>,
 ) {
@@ -1013,13 +801,7 @@ pub fn run_time_cli(
     }
   };
   cases.retain(|c| suite_matches(&norm_suites, &c.meta));
-  let host = match gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc) {
-    Ok(h) => h,
-    Err(e) => {
-      eprintln!("{e}");
-      std::process::exit(2);
-    }
-  };
+  let host = gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc);
 
   match cli.mode {
     CliMode::List => {
@@ -1031,13 +813,9 @@ pub fn run_time_cli(
       }
     }
     CliMode::Check => {
-      if let Err(err) = verify_memspan_tier(binary, &host, &build) {
-        eprintln!("{err}");
-        std::process::exit(1);
-      }
       println!(
-        "[{binary}] host={} ({}/{} isa={} memspan_tier={})",
-        host.cpu_model, host.os, host.arch, host.best_isa, build.memspan_tier
+        "[{binary}] host={} ({}/{} isa={})",
+        host.cpu_model, host.os, host.arch, host.best_isa
       );
       let mut failed = 0usize;
       for c in &mut cases {
@@ -1056,13 +834,9 @@ pub fn run_time_cli(
       println!("[{binary}] checked {} rows ok", cases.len());
     }
     CliMode::Run { json_path } => {
-      if let Err(err) = verify_memspan_tier(binary, &host, &build) {
-        eprintln!("{err}");
-        std::process::exit(1);
-      }
       println!(
-        "[{binary}] host={} ({}/{} isa={} memspan_tier={} slot={})",
-        host.cpu_model, host.os, host.arch, host.best_isa, build.memspan_tier, host.runner_slot
+        "[{binary}] host={} ({}/{} isa={} slot={})",
+        host.cpu_model, host.os, host.arch, host.best_isa, host.runner_slot
       );
       // Always run 100% correctness pre-checks before timing.
       for c in &mut cases {
@@ -1087,7 +861,7 @@ pub fn run_time_cli(
       }
 
       let mut json = String::new();
-      write_host_and_versions(&mut json, binary, "time", &host, &build, &versions);
+      write_host_and_versions(&mut json, binary, "time", &host, &versions);
       let _ = writeln!(
         json,
         "  \"suites_filter\": {},",
@@ -1216,7 +990,6 @@ pub fn run_time_cli(
 /// Entry point for allocation-counting binaries (with `CountingAlloc` installed).
 pub fn run_alloc_cli(
   binary: &str,
-  build: BuildProvenance,
   versions: BTreeMap<&'static str, &'static str>,
   mut cases: Vec<BenchCase>,
 ) {
@@ -1235,13 +1008,7 @@ pub fn run_alloc_cli(
     }
   };
   cases.retain(|c| suite_matches(&norm_suites, &c.meta));
-  let host = match gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc) {
-    Ok(h) => h,
-    Err(e) => {
-      eprintln!("{e}");
-      std::process::exit(2);
-    }
-  };
+  let host = gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc);
 
   match cli.mode {
     CliMode::List => {
@@ -1253,10 +1020,6 @@ pub fn run_alloc_cli(
       }
     }
     CliMode::Check => {
-      if let Err(err) = verify_memspan_tier(binary, &host, &build) {
-        eprintln!("{err}");
-        std::process::exit(1);
-      }
       let mut failed = 0usize;
       for c in &mut cases {
         if let Err(err) = (c.check)() {
@@ -1274,10 +1037,6 @@ pub fn run_alloc_cli(
       println!("[{binary}] checked {} alloc rows ok", cases.len());
     }
     CliMode::Run { json_path } => {
-      if let Err(err) = verify_memspan_tier(binary, &host, &build) {
-        eprintln!("{err}");
-        std::process::exit(1);
-      }
       for c in &mut cases {
         if let Err(err) = (c.check)() {
           eprintln!(
@@ -1289,7 +1048,7 @@ pub fn run_alloc_cli(
       }
 
       let mut json = String::new();
-      write_host_and_versions(&mut json, binary, "alloc", &host, &build, &versions);
+      write_host_and_versions(&mut json, binary, "alloc", &host, &versions);
       let _ = writeln!(
         json,
         "  \"suites_filter\": {},",

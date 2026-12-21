@@ -14,7 +14,7 @@ use bench_common::fixtures::{
   ACCEPT_SRC, CONTENT_TYPE_SRC, FNV_OFFSET, HTTP_DATES, LONG_VALUE_SRC, MULTIPART_BOUNDARY,
   MultipartFixture, fixture_lines, fnv1a_ascii_lower, fnv1a_byte, fnv1a_bytes,
 };
-use bench_common::{BenchCase, BuildProvenance, CaseMeta};
+use bench_common::{BenchCase, CaseMeta};
 use bytes::Bytes;
 use futures_core::Stream;
 use http_semantics::{
@@ -22,10 +22,6 @@ use http_semantics::{
   grammar::{self, ParamValue},
   media, multipart,
 };
-
-pub fn build_provenance() -> BuildProvenance {
-  bench_common::crate_build_provenance!("none", "none")
-}
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {
   let mut m = BTreeMap::new();
