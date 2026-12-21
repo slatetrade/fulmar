@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import os
@@ -21,6 +22,7 @@ import tempfile
 from collections import defaultdict, deque
 from statistics import median
 from typing import Any
+from urllib.parse import urlsplit
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -97,6 +99,7 @@ SUITE_TITLES: dict[str, str] = {
 
 GROUP_DISPLAY_SUFFIX: dict[str, str] = {
     "head_parse_walk": "",
+    "head_parse_walk_trusted": "trusted-input framing (Relaxed)",
     "head_parse_only": "parse-only (ref)",
     "head_parse_exchange": "stateful client exchange",
     "head_parse_exchange_head_only": "stateful client exchange, head-only",
@@ -121,10 +124,11 @@ GROUP_DISPLAY_SUFFIX: dict[str, str] = {
 
 GROUP_SORT_ORDER: dict[str, int] = {
     "head_parse_walk": 0,
-    "head_parse_only": 1,
-    "head_parse_exchange": 2,
-    "head_parse_exchange_head_only": 3,
-    "head_parse_transport": 4,
+    "head_parse_walk_trusted": 1,
+    "head_parse_only": 2,
+    "head_parse_exchange": 3,
+    "head_parse_exchange_head_only": 4,
+    "head_parse_transport": 5,
     "keep_alive_exchange": 0,
     "chunked_size_line": 0,
     "chunked_raw_body": 1,
@@ -144,10 +148,11 @@ GROUP_SORT_ORDER: dict[str, int] = {
 }
 
 # Secondary reference groups shown in Section 4 (ranked only within themselves)
-# but excluded from the Section 2 headline win matrix so parse-only scans,
-# stateful exchanges, transport-backed parsers, and copying/owned decoders
-# never mix with zero-copy standalone parsers.
+# but excluded from the Section 2 headline win matrix so trusted-input framing,
+# parse-only scans, stateful exchanges, transport-backed parsers, and
+# copying/owned decoders never mix with validating zero-copy standalone parsers.
 HEADLINE_EXCLUDED_GROUPS = {
+    "head_parse_walk_trusted",
     "head_parse_only",
     "head_parse_exchange",
     "head_parse_exchange_head_only",
@@ -170,7 +175,7 @@ def _build_known_binary_row_inventory() -> dict[str, tuple[RowSpec, ...]]:
     h1_rows: list[RowSpec] = []
     for wid in req_wids:
         h1_rows.extend([
-            ("suite1", wid, "head_parse_walk", "fulmar", "h1-proto HeaderSlots Relaxed (memspan)", True, "memspan_relaxed", False),
+            ("suite1", wid, "head_parse_walk_trusted", "fulmar", "h1-proto HeaderSlots Relaxed (memspan)", True, "memspan_relaxed", False),
             ("suite1", wid, "head_parse_walk", "fulmar", "h1-proto HeaderSlots Strict (memspan)", True, "memspan_strict", False),
             ("suite1", wid, "head_parse_only", "fulmar", "h1-proto Connection::handle head-only (memspan)", True, "memspan_conn_head", False),
             ("suite1", wid, "head_parse_walk", "fulmar", "h1-proto Connection::handle + walk (memspan)", True, "memspan_conn_walk", False),
@@ -184,7 +189,7 @@ def _build_known_binary_row_inventory() -> dict[str, tuple[RowSpec, ...]]:
             ("suite1", wid, "head_parse_transport", "trillium-http", "trillium-http parse_head_for_bench", False, "", False),
         ])
     h1_rows.extend([
-        ("suite1", "1c_response", "head_parse_walk", "fulmar", "h1-proto HeaderSlots Relaxed (memspan)", True, "memspan_relaxed", False),
+        ("suite1", "1c_response", "head_parse_walk_trusted", "fulmar", "h1-proto HeaderSlots Relaxed (memspan)", True, "memspan_relaxed", False),
         ("suite1", "1c_response", "head_parse_walk", "fulmar", "h1-proto HeaderSlots Strict (memspan)", True, "memspan_strict", False),
         ("suite1", "1c_response", "head_parse_exchange_head_only", "fulmar", "h1-proto Connection::handle head-only (memspan)", True, "memspan_conn_head", False),
         ("suite1", "1c_response", "head_parse_exchange", "fulmar", "h1-proto Connection::handle + walk (memspan)", True, "memspan_conn_walk", False),
@@ -229,13 +234,13 @@ def _build_known_binary_row_inventory() -> dict[str, tuple[RowSpec, ...]]:
     swar_rows: list[RowSpec] = []
     for wid in req_wids:
         swar_rows.extend([
-            ("suite1", wid, "head_parse_walk", "fulmar", "h1-proto HeaderSlots Relaxed (SWAR)", True, "swar_relaxed", False),
+            ("suite1", wid, "head_parse_walk_trusted", "fulmar", "h1-proto HeaderSlots Relaxed (SWAR)", True, "swar_relaxed", False),
             ("suite1", wid, "head_parse_walk", "fulmar", "h1-proto HeaderSlots Strict (SWAR)", True, "swar_strict", False),
             ("suite1", wid, "head_parse_only", "fulmar", "h1-proto Connection::handle head-only (SWAR)", True, "swar_conn_head", False),
             ("suite1", wid, "head_parse_walk", "fulmar", "h1-proto Connection::handle + walk (SWAR)", True, "swar_conn_walk", False),
         ])
     swar_rows.extend([
-        ("suite1", "1c_response", "head_parse_walk", "fulmar", "h1-proto HeaderSlots Relaxed (SWAR)", True, "swar_relaxed", False),
+        ("suite1", "1c_response", "head_parse_walk_trusted", "fulmar", "h1-proto HeaderSlots Relaxed (SWAR)", True, "swar_relaxed", False),
         ("suite1", "1c_response", "head_parse_walk", "fulmar", "h1-proto HeaderSlots Strict (SWAR)", True, "swar_strict", False),
         ("suite1", "1c_response", "head_parse_exchange_head_only", "fulmar", "h1-proto Connection::handle head-only (SWAR)", True, "swar_conn_head", False),
         ("suite1", "1c_response", "head_parse_exchange", "fulmar", "h1-proto Connection::handle + walk (SWAR)", True, "swar_conn_walk", False),
@@ -674,7 +679,11 @@ def validate_alloc_row(row: Any, path: str, idx: int) -> dict[str, Any]:
 def normalize_suites_filter(raw: Any, ctx: str) -> str:
     s = require_str(raw, ctx, nonempty=True)
     items = sorted({tok.strip().lower() for tok in s.split(",") if tok.strip()})
-    if not items or "all" in items:
+    if not items:
+        return "all"
+    if "all" in items:
+        if len(items) > 1:
+            die(f"{ctx}: suites_filter cannot mix `all` with other selectors: {s!r}")
         return "all"
     return ",".join(items)
 
@@ -874,6 +883,14 @@ def extract_resolved_source(res_val: str) -> str:
     return inner.split(";", 1)[0].strip()
 
 
+def _canonical_git_repo_identity(url: str) -> tuple[str, str, str]:
+    parsed = urlsplit(url.strip())
+    path = parsed.path.rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    return parsed.scheme.lower(), parsed.netloc.lower(), path
+
+
 def validate_memspan_resolution(
     res_val: str,
     memspan_spec: dict[str, str] | None,
@@ -893,20 +910,32 @@ def validate_memspan_resolution(
     if memspan_spec is None:
         return
     if "git" in memspan_spec:
-        exp_git = memspan_spec["git"].rstrip("/")
-        if not src.startswith(f"git+{exp_git}"):
+        if not src.startswith("git+"):
             die(
-                f"{ctx}: resolved `memspan` source {src!r} does not match workspace manifest "
-                f"git={memspan_spec['git']!r}"
+                f"{ctx}: resolved `memspan` source {src!r} is not a git source matching "
+                f"workspace manifest git={memspan_spec['git']!r}"
+            )
+        got_url = src[len("git+"):]
+        got_id = _canonical_git_repo_identity(got_url)
+        exp_id = _canonical_git_repo_identity(memspan_spec["git"])
+        if got_id != exp_id:
+            die(
+                f"{ctx}: resolved `memspan` repository {got_id} does not match workspace "
+                f"manifest repository {exp_id} ({src!r})"
             )
         if "rev" in memspan_spec:
-            if "#" not in src:
+            got_rev = urlsplit(got_url).fragment.strip()
+            exp_rev = memspan_spec["rev"].strip()
+            if not got_rev:
                 die(f"{ctx}: resolved git `memspan` source {src!r} lacks commit hash `#<rev>`")
-            got_rev = src.rsplit("#", 1)[1]
-            if not got_rev.startswith(memspan_spec["rev"]):
+            if len(exp_rev) == 40:
+                ok_rev = got_rev == exp_rev
+            else:
+                ok_rev = got_rev.startswith(exp_rev)
+            if not ok_rev:
                 die(
                     f"{ctx}: resolved `memspan` git rev {got_rev!r} does not match workspace "
-                    f"manifest rev {memspan_spec['rev']!r}"
+                    f"manifest rev {exp_rev!r}"
                 )
     elif "version" in memspan_spec:
         if not src.startswith("registry+"):
@@ -931,6 +960,7 @@ def validate_binary_lock_provenance(
 ) -> None:
     if not resolved:
         die(f"{ctx}: empty resolved crate set for binary `{binary}`")
+    must_verify_memspan = memspan_spec is not None and binary == "bench-h1"
     for decl_name, decl_val in sorted(declared.items()):
         lock_pkg = DECLARED_CRATE_TO_LOCK_PKG.get(decl_name, decl_name)
         if lock_pkg not in resolved:
@@ -958,12 +988,7 @@ def validate_binary_lock_provenance(
                     f"prerelease {res_val!r}"
                 )
             if "+memspan" in dv_low:
-                if "memspan" not in resolved:
-                    die(
-                        f"{ctx}: binary `{binary}` declares `{decl_name}`={decl_val!r} "
-                        f"but lockfile does not resolve `memspan`"
-                    )
-                validate_memspan_resolution(resolved["memspan"], memspan_spec, ctx)
+                must_verify_memspan = True
         else:
             src = extract_resolved_source(res_val)
             if not src or src == "workspace":
@@ -987,6 +1012,10 @@ def validate_binary_lock_provenance(
                     f"{ctx}: lockfile version `{res_val}` for `{lock_pkg}` in `{binary}` "
                     f"is incompatible with declared `{decl_val}`"
                 )
+    if must_verify_memspan:
+        if "memspan" not in resolved:
+            die(f"{ctx}: binary `{binary}` lockfile does not resolve required `memspan`")
+        validate_memspan_resolution(resolved["memspan"], memspan_spec, ctx)
 
 
 def _strip_toml_comment(line: str) -> str:
@@ -1116,8 +1145,8 @@ def _parse_lockfile_packages(text: str, path: str) -> list[dict[str, Any]]:
     return packages
 
 
-def parse_single_lockfile(path: str, expected_root_pkg: str) -> dict[str, str]:
-    """Extract tracked crate versions reachable from the local root package in Cargo.lock."""
+def parse_single_lockfile(path: str, expected_root_pkg: str) -> tuple[dict[str, str], str]:
+    """Extract tracked crate versions and canonical SHA-256 digest of the complete reachable graph."""
     if not os.path.isfile(path):
         die(f"lockfile does not exist: `{path}`")
     try:
@@ -1145,9 +1174,11 @@ def parse_single_lockfile(path: str, expected_root_pkg: str) -> dict[str, str]:
         by_name[p["name"]].append(idx)
 
     reachable: set[int] = {local_roots[0]}
+    resolved_edges: dict[int, list[tuple[str, str, str]]] = {}
     queue: deque[int] = deque([local_roots[0]])
     while queue:
         cur_idx = queue.popleft()
+        edges: list[tuple[str, str, str]] = []
         for dep_str in packages[cur_idx]["dependencies"]:
             dm = dep_spec_re.match(dep_str.strip())
             if not dm:
@@ -1167,14 +1198,27 @@ def parse_single_lockfile(path: str, expected_root_pkg: str) -> dict[str, str]:
                     f"matched {len(matches)} packages"
                 )
             nxt = matches[0]
+            np = packages[nxt]
+            edges.append((np["name"], np["version"], np["source"]))
             if nxt not in reachable:
                 reachable.add(nxt)
                 queue.append(nxt)
+        resolved_edges[cur_idx] = sorted(set(edges))
 
+    graph_nodes: list[dict[str, Any]] = []
     versions: dict[str, str] = {}
     for idx in sorted(reachable):
         p = packages[idx]
         name, ver, src, chk = p["name"], p["version"], p["source"], p.get("checksum", "")
+        graph_nodes.append(
+            {
+                "name": name,
+                "version": ver,
+                "source": src,
+                "checksum": chk,
+                "dependencies": resolved_edges.get(idx, []),
+            }
+        )
         if name in LOCK_CRATES_OF_INTEREST:
             if not src:
                 label = f"{ver} (workspace)"
@@ -1194,7 +1238,10 @@ def parse_single_lockfile(path: str, expected_root_pkg: str) -> dict[str, str]:
             f"lockfile `{path}` for `{expected_root_pkg}` has 0 tracked benchmark crates "
             f"reachable from local root `{expected_root_pkg}`"
         )
-    return versions
+    graph_nodes.sort(key=lambda n: (n["name"], n["version"], n["source"], n["checksum"]))
+    canonical_graph = json.dumps(graph_nodes, sort_keys=True, separators=(",", ":"))
+    graph_sha256 = hashlib.sha256(canonical_graph.encode("utf-8")).hexdigest()
+    return versions, graph_sha256
 
 
 def parse_lockfile_spec(spec: str) -> tuple[str, str]:
@@ -1517,9 +1564,12 @@ def combine_slot(
         "combine_slot",
     )
 
-    # Resolve per-binary lockfile versions while preserving full source provenance.
+    # Resolve per-binary lockfile versions while preserving full source provenance and graph digest.
     memspan_spec = parse_workspace_memspan_spec(workspace_manifest)
+    if memspan_spec is not None and not lock_specs:
+        die("--workspace-manifest requires --lockfile for every participating binary")
     resolved_by_binary: dict[str, dict[str, str]] = {}
+    graph_digest_by_binary: dict[str, str] = {}
     if lock_specs:
         for spec in lock_specs:
             lock_bin, lock_path = parse_lockfile_spec(spec)
@@ -1530,7 +1580,7 @@ def combine_slot(
                 )
             if lock_bin in resolved_by_binary:
                 die(f"duplicate --lockfile for binary `{lock_bin}`")
-            resolved_map = parse_single_lockfile(lock_path, expected_root_pkg=lock_bin)
+            resolved_map, graph_sha = parse_single_lockfile(lock_path, expected_root_pkg=lock_bin)
             validate_binary_lock_provenance(
                 lock_bin,
                 binary_declared_versions[lock_bin],
@@ -1539,6 +1589,7 @@ def combine_slot(
                 memspan_spec=memspan_spec,
             )
             resolved_by_binary[lock_bin] = resolved_map
+            graph_digest_by_binary[lock_bin] = graph_sha
         missing_locks = sorted(all_binaries - set(resolved_by_binary.keys()))
         if missing_locks:
             die(f"missing --lockfile for participating binary(ies): {missing_locks}")
@@ -1564,18 +1615,20 @@ def combine_slot(
                 )
             declared_crate_versions[ck] = cv
 
-    binary_versions: dict[str, dict[str, dict[str, str]]] = {}
+    binary_versions: dict[str, dict[str, Any]] = {}
     for b in sorted(active_binaries):
         binary_versions[b] = {
             "declared": dict(sorted(binary_declared_versions[b].items())),
             "resolved": dict(sorted(resolved_by_binary.get(b, {}).items())),
+            "lock_graph_sha256": graph_digest_by_binary.get(b, ""),
         }
 
-    filtered_out_versions: dict[str, dict[str, dict[str, str]]] = {}
+    filtered_out_versions: dict[str, dict[str, Any]] = {}
     for b in filtered_out_binaries:
         filtered_out_versions[b] = {
             "declared": dict(sorted(binary_declared_versions[b].items())),
             "resolved": dict(sorted(resolved_by_binary.get(b, {}).items())),
+            "lock_graph_sha256": graph_digest_by_binary.get(b, ""),
         }
 
     # Preserve both declared and resolved versions without overwriting declared annotations.
@@ -1664,14 +1717,29 @@ def combine_slot(
     return combined
 
 
-def validate_binary_version_record(raw: Any, ctx: str) -> dict[str, dict[str, str]]:
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def validate_binary_version_record(raw: Any, ctx: str) -> dict[str, Any]:
     if not isinstance(raw, dict):
-        die(f"{ctx} must be an object with `declared` and `resolved` maps")
-    if set(raw.keys()) != {"declared", "resolved"}:
-        die(f"{ctx} must have exact keys {{'declared', 'resolved'}}, got {sorted(raw.keys())}")
+        die(f"{ctx} must be an object with `declared`, `resolved`, and `lock_graph_sha256`")
+    if set(raw.keys()) != {"declared", "resolved", "lock_graph_sha256"}:
+        die(
+            f"{ctx} must have exact keys {{'declared', 'resolved', 'lock_graph_sha256'}}, "
+            f"got {sorted(raw.keys())}"
+        )
     declared = validate_version_map(raw["declared"], f"{ctx}.declared", require_nonempty=True)
     resolved = validate_version_map(raw["resolved"], f"{ctx}.resolved", require_nonempty=False)
-    return {"declared": declared, "resolved": resolved}
+    digest = require_str(raw["lock_graph_sha256"], f"{ctx}.lock_graph_sha256")
+    if resolved:
+        if not SHA256_HEX_RE.match(digest):
+            die(
+                f"{ctx}.lock_graph_sha256 must be a 64-char lowercase hex sha256 when resolved "
+                f"is non-empty, got {digest!r}"
+            )
+    elif digest != "":
+        die(f"{ctx}.lock_graph_sha256 must be empty when resolved is empty, got {digest!r}")
+    return {"declared": declared, "resolved": resolved, "lock_graph_sha256": digest}
 
 
 def load_slot(
@@ -1797,6 +1865,11 @@ def load_slot(
             f"some binaries have resolved versions while others are empty"
         )
     memspan_spec = parse_workspace_memspan_spec(workspace_manifest)
+    if memspan_spec is not None and not all(bool(v["resolved"]) for v in all_bin_versions.values()):
+        die(
+            f"`{path}`: --workspace-manifest requires non-empty resolved lockfile provenance "
+            f"for every binary"
+        )
     expected_declared: dict[str, str] = {}
     expected_resolved: dict[str, str] = {}
     for b in sorted(all_bin_versions.keys()):
@@ -2637,15 +2710,15 @@ def render_markdown(merged: dict[str, Any]) -> str:
 
     # 3. memspan vs SWAR Cross-CPU A/B Matrix (for h1-proto pairs)
     ab_pairs = [
-        ("suite1::1a_get_browser::head_parse_walk", "memspan_relaxed", "swar_relaxed", "1a `get_browser` Relaxed"),
+        ("suite1::1a_get_browser::head_parse_walk_trusted", "memspan_relaxed", "swar_relaxed", "1a `get_browser` Relaxed (trusted)"),
         ("suite1::1a_get_browser::head_parse_walk", "memspan_strict", "swar_strict", "1a `get_browser` Strict"),
-        ("suite1::1b_request_fields::head_parse_walk", "memspan_relaxed", "swar_relaxed", "1b `request_fields` Relaxed"),
+        ("suite1::1b_request_fields::head_parse_walk_trusted", "memspan_relaxed", "swar_relaxed", "1b `request_fields` Relaxed (trusted)"),
         ("suite1::1b_request_fields::head_parse_walk", "memspan_strict", "swar_strict", "1b `request_fields` Strict"),
-        ("suite1::1c_response::head_parse_walk", "memspan_relaxed", "swar_relaxed", "1c `response` Relaxed"),
+        ("suite1::1c_response::head_parse_walk_trusted", "memspan_relaxed", "swar_relaxed", "1c `response` Relaxed (trusted)"),
         ("suite1::1c_response::head_parse_walk", "memspan_strict", "swar_strict", "1c `response` Strict"),
-        ("suite1::1d_classic_httparse::head_parse_walk", "memspan_relaxed", "swar_relaxed", "1d Classic `httparse` Relaxed"),
+        ("suite1::1d_classic_httparse::head_parse_walk_trusted", "memspan_relaxed", "swar_relaxed", "1d Classic `httparse` Relaxed (trusted)"),
         ("suite1::1d_classic_httparse::head_parse_walk", "memspan_strict", "swar_strict", "1d Classic `httparse` Strict"),
-        ("suite1::1e_minimal_api_get::head_parse_walk", "memspan_relaxed", "swar_relaxed", "1e Minimal GET Relaxed"),
+        ("suite1::1e_minimal_api_get::head_parse_walk_trusted", "memspan_relaxed", "swar_relaxed", "1e Minimal GET Relaxed (trusted)"),
         ("suite1::1e_minimal_api_get::head_parse_walk", "memspan_strict", "swar_strict", "1e Minimal GET Strict"),
         ("suite1::1f_keep_alive::keep_alive_exchange", "memspan_keepalive", "swar_keepalive", "1f Keep-Alive Reuse"),
         ("suite2::2a_chunked_4k::chunked_raw_body", "memspan_stateless_chunked", "swar_stateless_chunked", "2a Chunked 4 KiB (`parse_chunk`+trailers)"),
@@ -3278,9 +3351,9 @@ def _selftest() -> int:
         sb["rows"][0] = dict(
             make_time_row(
                 "suite1", "1a_get_browser", "1a. get_browser (658 B, 14h)",
-                "head_parse_walk", "fulmar", "h1-proto HeaderSlots Relaxed (memspan)",
+                "head_parse_walk", "fulmar", "h1-proto HeaderSlots Strict (memspan)",
                 [10.0, 10.0, 10.0], round_ids=[0, 1, 2], iters_each=1000,
-                is_fulmar=True, variant="memspan_relaxed",
+                is_fulmar=True, variant="memspan_strict",
             ),
             binary="bench-synth-h1", ops=100, allocs_per_op=0.0, bytes_per_op=0.0, peak_bytes=0,
         )
@@ -3288,9 +3361,9 @@ def _selftest() -> int:
             dict(
                 make_time_row(
                     "suite1", "1a_get_browser", "1a. get_browser (658 B, 14h)",
-                    "head_parse_walk", "fulmar", "h1-proto HeaderSlots Relaxed (SWAR)",
+                    "head_parse_walk", "fulmar", "h1-proto HeaderSlots Strict (SWAR)",
                     [200.0, 200.0, 200.0], round_ids=[0, 1, 2], iters_each=500_000,
-                    is_fulmar=True, variant="swar_relaxed",
+                    is_fulmar=True, variant="swar_strict",
                 ),
                 binary="bench-synth-h1", ops=100, allocs_per_op=0.0, bytes_per_op=0.0, peak_bytes=0,
             )
@@ -3300,8 +3373,8 @@ def _selftest() -> int:
         sb_merged = merge_slots([load_slot(short_slot_path)])
         sb_ev = evaluate_group(sb_merged["groups"][0]["workloads"]["suite1::1a_get_browser::head_parse_walk"])
         assert not sb_ev["ranking_complete"], "group with sub-floor row must withhold competitive ranking"
-        assert sb_ev["rank_map"][("bench-synth-h1", "h1-proto HeaderSlots Relaxed (memspan)")] == "invalid"
-        assert sb_ev["rank_map"][("bench-synth-h1", "h1-proto HeaderSlots Relaxed (SWAR)")] == "unranked"
+        assert sb_ev["rank_map"][("bench-synth-h1", "h1-proto HeaderSlots Strict (memspan)")] == "invalid"
+        assert sb_ev["rank_map"][("bench-synth-h1", "h1-proto HeaderSlots Strict (SWAR)")] == "unranked"
         assert not sb_ev["fulmar_wins"]
         sb_md = render_markdown(sb_merged)
         assert "| **Ecosystem #1 Score** | **0/0 #1** |" in sb_md
@@ -3447,6 +3520,86 @@ def _selftest() -> int:
         expect_fail(
             "unknown selector `suite4b` in mixed suites_filter",
             lambda: load_slot(bad_sel_slot),
+        )
+        # Mixed `all,suite4b` selector MUST fail before collapsing to `all`!
+        bad_all_slot = os.path.join(tmp, "bad_all_selector_slot.json")
+        with open(s_feat_a, encoding="utf-8") as fh:
+            bas = json.load(fh)
+        bas["suites_filter"] = "all,suite4b"
+        with open(bad_all_slot, "w", encoding="utf-8") as fh:
+            json.dump(bas, fh)
+        expect_fail(
+            "mixed `all,suite4b` selector exits 1",
+            lambda: load_slot(bad_all_slot),
+        )
+        # Transitive non-allowlisted scanner dep (`simoom-sys`) diff MUST fail cross-slot merge via lock_graph_sha256!
+        lock_tr_a = os.path.join(tmp, "tr_a.lock")
+        lock_tr_b = os.path.join(tmp, "tr_b.lock")
+        for lp, sys_ver, sys_chk in [(lock_tr_a, "0.2.0", "aaaa"), (lock_tr_b, "0.2.1", "bbbb")]:
+            with open(lp, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '[[package]]\nname = "bench-synth-h1"\nversion = "0.0.0"\n'
+                    'dependencies = [\n "h1-proto",\n "httparse",\n "simoom-sys",\n]\n'
+                    '[[package]]\nname = "h1-proto"\nversion = "0.0.1"\n'
+                    'dependencies = [\n "memspan",\n]\n'
+                    '[[package]]\nname = "memspan"\nversion = "0.1.3"\n'
+                    'source = "git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"\n'
+                    '[[package]]\nname = "httparse"\nversion = "1.10.1"\n'
+                    'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                    f'[[package]]\nname = "simoom-sys"\nversion = "{sys_ver}"\n'
+                    'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                    f'checksum = "{sys_chk}"\n'
+                )
+        tr_slot_a = os.path.join(tmp, "tr_slot_a.json")
+        tr_slot_b = os.path.join(tmp, "tr_slot_b.json")
+        combine_slot(
+            [os.path.join(tmp, "feat_a_h1_time_0.json")],
+            [os.path.join(tmp, "feat_a_h1_alloc.json")],
+            [f"bench-synth-h1={lock_tr_a}"],
+            tr_slot_a,
+            expected_rounds=3,
+        )
+        combine_slot([alt_h1_t], [alt_h1_a], [f"bench-synth-h1={lock_tr_b}"], tr_slot_b, expected_rounds=3)
+        expect_fail(
+            "conflicting transitive simoom-sys dep across slots via lock_graph_sha256",
+            lambda: merge_slots([load_slot(tr_slot_a), load_slot(tr_slot_b)]),
+        )
+        # Forked git URL (`memspan-fork`) with pinned commit MUST fail exact repository check!
+        expect_fail(
+            "forked git URL memspan-fork rejected against al8n/memspan",
+            lambda: validate_memspan_resolution(
+                "0.1.3 (git+https://github.com/al8n/memspan-fork?rev=3d5ccf1ce453#3d5ccf1ce4539c672f8ba8dc0cf453013083f11d)",
+                {"git": "https://github.com/al8n/memspan", "rev": "3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"},
+                "selftest-fork",
+            ),
+        )
+        # Empty resolved maps cannot bypass --workspace-manifest!
+        no_res_slot = os.path.join(tmp, "no_res_slot.json")
+        with open(s_feat_a, encoding="utf-8") as fh:
+            nr = json.load(fh)
+        nr["resolved_crate_versions"] = {}
+        nr["crate_versions"] = dict(nr["declared_crate_versions"])
+        nr["binary_versions"]["bench-synth-h1"]["resolved"] = {}
+        nr["binary_versions"]["bench-synth-h1"]["lock_graph_sha256"] = ""
+        with open(no_res_slot, "w", encoding="utf-8") as fh:
+            json.dump(nr, fh)
+        expect_fail(
+            "empty resolved provenance rejected under --workspace-manifest",
+            lambda: load_slot(no_res_slot, workspace_manifest=fake_manifest),
+        )
+        # Removing +memspan from bench-h1 declaration cannot bypass --workspace-manifest!
+        expect_fail(
+            "bench-h1 missing +memspan annotation still enforces --workspace-manifest",
+            lambda: validate_binary_lock_provenance(
+                "bench-h1",
+                {"h1-proto": "workspace (std)"},
+                {
+                    "h1-proto": "0.0.1 (workspace)",
+                    "memspan": "0.1.3 (git+https://github.com/al8n/memspan?rev=0000000#0000000000000000000000000000000000000000)",
+                },
+                "selftest-no-ann",
+                memspan_spec={"git": "https://github.com/al8n/memspan", "rev": "3d5ccf1ce4539c672f8ba8dc0cf453013083f11d"},
+            ),
         )
         expect_fail(
             "SWAR alias missing h1-proto in lockfile",

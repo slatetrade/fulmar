@@ -154,14 +154,14 @@ fn req_cases(
         suite_id: "suite1",
         workload_id,
         workload_label,
-        operation_group: "head_parse_walk",
+        operation_group: "head_parse_walk_trusted",
         contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto HeaderSlots Relaxed (memspan)",
         is_fulmar: true,
         fulmar_variant: "memspan_relaxed",
         is_reference_floor: false,
-        scope_note: "",
+        scope_note: "trusted-input framing (skips field validation)",
       },
       check: Box::new(move || {
         let mut s: HeaderSlots<64> = HeaderSlots::new();
@@ -874,14 +874,14 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
-        operation_group: "head_parse_walk",
+        operation_group: "head_parse_walk_trusted",
         contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto HeaderSlots Relaxed (memspan)",
         is_fulmar: true,
         fulmar_variant: "memspan_relaxed",
         is_reference_floor: false,
-        scope_note: "",
+        scope_note: "trusted-input framing (skips field validation)",
       },
       check: Box::new(move || {
         let mut s: HeaderSlots<64> = HeaderSlots::new();

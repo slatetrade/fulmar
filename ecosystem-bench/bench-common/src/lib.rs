@@ -712,9 +712,11 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
   })
 }
 
-fn normalize_suites_filter(filter: &Option<Vec<String>>) -> (String, Option<Vec<String>>) {
+fn normalize_suites_filter(
+  filter: &Option<Vec<String>>,
+) -> Result<(String, Option<Vec<String>>), String> {
   let Some(items) = filter else {
-    return (String::from("all"), None);
+    return Ok((String::from("all"), None));
   };
   let mut set = BTreeSet::new();
   for item in items {
@@ -722,16 +724,22 @@ fn normalize_suites_filter(filter: &Option<Vec<String>>) -> (String, Option<Vec<
     if norm.is_empty() {
       continue;
     }
-    if norm == "all" {
-      return (String::from("all"), None);
-    }
     set.insert(norm);
   }
   if set.is_empty() {
-    return (String::from("all"), None);
+    return Ok((String::from("all"), None));
+  }
+  if set.contains("all") {
+    if set.len() > 1 {
+      return Err(format!(
+        "--suites cannot mix `all` with other selectors: {}",
+        set.into_iter().collect::<Vec<_>>().join(",")
+      ));
+    }
+    return Ok((String::from("all"), None));
   }
   let list: Vec<String> = set.into_iter().collect();
-  (list.join(","), Some(list))
+  Ok((list.join(","), Some(list)))
 }
 
 fn suite_matches(filter: &Option<Vec<String>>, meta: &CaseMeta) -> bool {
@@ -758,7 +766,13 @@ pub fn run_time_cli(
       std::process::exit(2);
     }
   };
-  let (suites_filter, norm_suites) = normalize_suites_filter(&cli.suites);
+  let (suites_filter, norm_suites) = match normalize_suites_filter(&cli.suites) {
+    Ok(v) => v,
+    Err(e) => {
+      eprintln!("{e}");
+      std::process::exit(2);
+    }
+  };
   cases.retain(|c| suite_matches(&norm_suites, &c.meta));
   let host = gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc);
 
@@ -959,7 +973,13 @@ pub fn run_alloc_cli(
       std::process::exit(2);
     }
   };
-  let (suites_filter, norm_suites) = normalize_suites_filter(&cli.suites);
+  let (suites_filter, norm_suites) = match normalize_suites_filter(&cli.suites) {
+    Ok(v) => v,
+    Err(e) => {
+      eprintln!("{e}");
+      std::process::exit(2);
+    }
+  };
   cases.retain(|c| suite_matches(&norm_suites, &c.meta));
   let host = gather_host_info(cli.best_isa, cli.slot, cli.git_sha, cli.rustc);
 
