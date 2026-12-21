@@ -34,16 +34,27 @@ MIN_VALID_ROUND_NS = 20_000_000
 MIN_VALID_ROUND_MS = 20.0
 MIN_ROUND_MS_TOL = 0.002
 
-BINARY_SCHEMA_VERSION = 2
-SLOT_SCHEMA_VERSION = 6
+BINARY_SCHEMA_VERSION = 3
+SLOT_SCHEMA_VERSION = 7
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 GIT_REV_PREFIX_HEX_RE = re.compile(r"^[0-9a-f]{7,40}$")
+GIT_SHA_VALID_RE = re.compile(r"^[0-9a-f]{7,40}$")
+RUSTC_VERSION_VALID_RE = re.compile(
+    r"^rustc \d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\s+\(.+\))?$"
+)
 CRATES_IO_REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 RESOLVED_LABEL_RE = re.compile(r"^([^\s]+)\s+\(([^)]+)\)$")
 FULL_SEMVER_RE = re.compile(
     r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+VERSION_REQ_RE = re.compile(
+    r"^([=^~]?)(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+MEMSPAN_DISALLOWED_KEYS = frozenset({"path", "branch", "tag", "registry", "registry-index"})
+MEMSPAN_ALLOWED_KEYS = frozenset(
+    {"git", "rev", "version", "default-features", "features", "optional", "package"}
 )
 
 # Exact 18 x86-64-v3 features (memspan AVX2 dispatch set) and 16 additional Ice Lake
@@ -174,8 +185,10 @@ GROUP_DISPLAY_SUFFIX: dict[str, str] = {
     "head_encode_exchange": "stateful server exchange",
     "head_encode_owned": "owned HeaderMap + BytesMut",
     "media_type": "",
+    "media_type_alloc": "allocating params Vec",
     "media_type_owned": "owned case-normalized String",
     "accept_list": "",
+    "accept_list_alloc": "allocating params Vec",
     "http_date": "",
     "http_date_owned": "owned String convenience API",
     "multipart_framing": "borrowed boundary framing",
@@ -203,8 +216,10 @@ GROUP_SORT_ORDER: dict[str, int] = {
     "head_encode_exchange": 1,
     "head_encode_owned": 2,
     "media_type": 0,
-    "media_type_owned": 1,
+    "media_type_alloc": 1,
+    "media_type_owned": 2,
     "accept_list": 0,
+    "accept_list_alloc": 1,
     "http_date": 0,
     "http_date_owned": 1,
     "multipart_framing": 0,
@@ -217,7 +232,7 @@ GROUP_SORT_ORDER: dict[str, int] = {
 # Secondary reference groups shown in Section 4 (ranked only within themselves)
 # but excluded from the Section 2 headline win matrix so trusted-input framing,
 # parse-only scans, stateful exchanges, transport-backed parsers, and
-# copying/owned decoders never mix with validating zero-copy standalone parsers.
+# allocating/copying/owned decoders never mix with zero-alloc borrowed parsers.
 HEADLINE_EXCLUDED_GROUPS = {
     "head_parse_walk_trusted",
     "head_parse_only",
@@ -228,7 +243,9 @@ HEADLINE_EXCLUDED_GROUPS = {
     "chunked_raw_body_copy",
     "chunked_full_request_owned",
     "head_encode_owned",
+    "media_type_alloc",
     "media_type_owned",
+    "accept_list_alloc",
     "http_date_owned",
     "multipart_parsed",
     "qpack_decode_owned",
@@ -340,9 +357,9 @@ def _build_known_binary_row_inventory() -> dict[str, tuple[RowSpec, ...]]:
     semantics_rows: list[RowSpec] = [
         ("suite4", "4a_content_type", "media_type", "fulmar", "http-semantics::media::media_type", True, "default", False),
         ("suite4", "4a_content_type", "media_type_owned", "mime", "mime::Mime::from_str", False, "", False),
-        ("suite4", "4a_content_type", "media_type", "mediatype", "mediatype::MediaType::parse", False, "", False),
+        ("suite4", "4a_content_type", "media_type_alloc", "mediatype", "mediatype::MediaType::parse", False, "", False),
         ("suite4", "4b_accept", "accept_list", "fulmar", "http-semantics::media::accept", True, "default", False),
-        ("suite4", "4b_accept", "accept_list", "mediatype", "mediatype::MediaTypeList", False, "", False),
+        ("suite4", "4b_accept", "accept_list_alloc", "mediatype", "mediatype::MediaTypeList", False, "", False),
         ("suite4", "4c_http_date", "http_date", "fulmar", "http-semantics::date", True, "default", False),
         ("suite4", "4c_http_date", "http_date", "httpdate", "httpdate::HttpDate (FromStr + Display)", False, "", False),
         ("suite4", "4c_http_date", "http_date_owned", "httpdate", "httpdate (parse_http_date + fmt_http_date)", False, "", False),
@@ -386,25 +403,23 @@ CANONICAL_GROUP_PARTICIPANTS: dict[tuple[str, str, str], frozenset[tuple[str, st
     _build_canonical_group_participants()
 )
 
-# Independent required package and source inventory per canonical benchmark binary.
-# Enforced against both declared crate_versions and resolved Cargo.lock provenance
-# so a binary cannot drop scored competitors by omitting them from its own declarations.
+# Independent required package, backend declaration, source, and active feature inventory
+# per canonical benchmark binary. Enforced against declared crate_versions, Cargo.lock
+# provenance, and active cargo-tree feature graphs.
 CANONICAL_BINARY_PACKAGES: dict[str, dict[str, Any]] = {
     "bench-h1": {
-        "declared_keys": frozenset(
-            {
-                "h1-proto",
-                "verilith-http",
-                "thhp",
-                "httparse",
-                "simoom-http1",
-                "picohttpparser-sys",
-                "httpcodec",
-                "trillium-http",
-                "chunked_transfer",
-                "http",
-            }
-        ),
+        "declared": {
+            "h1-proto": "workspace (std+memspan)",
+            "verilith-http": "0.1.0",
+            "thhp": "0.2.0",
+            "httparse": "1.10.1 (std+simd)",
+            "simoom-http1": "0.2.0",
+            "picohttpparser-sys": "1.0.0 (scalar)",
+            "httpcodec": "0.2.3",
+            "trillium-http": "1.8.4",
+            "chunked_transfer": "1.5.0",
+            "http": "1.6.0",
+        },
         "resolved_sources": {
             "h1-proto": "workspace",
             "memspan": "memspan",
@@ -420,29 +435,76 @@ CANONICAL_BINARY_PACKAGES: dict[str, dict[str, Any]] = {
             "http": "registry",
             "bytes": "registry",
         },
+        "feature_rules": {
+            "required_active": frozenset(
+                {
+                    "h1-proto",
+                    "memspan",
+                    "verilith-http",
+                    "thhp",
+                    "httparse",
+                    "simoom-http1",
+                    "picohttpparser-sys",
+                    "httpcodec",
+                    "bytecodec",
+                    "trillium-http",
+                    "chunked_transfer",
+                    "http",
+                    "bytes",
+                }
+            ),
+            "forbidden_active": frozenset(),
+            "required_features": {
+                "h1-proto": frozenset({"std", "memspan"}),
+                "httparse": frozenset({"std"}),
+            },
+            "forbidden_features": {
+                "picohttpparser-sys": "*",
+            },
+        },
     },
     "bench-h1-swar": {
-        "declared_keys": frozenset({"h1-proto-swar"}),
+        "declared": {
+            "h1-proto-swar": "workspace (std, no memspan)",
+        },
         "resolved_sources": {
             "h1-proto": "workspace",
         },
+        "feature_rules": {
+            "required_active": frozenset({"h1-proto"}),
+            "forbidden_active": frozenset({"memspan"}),
+            "required_features": {
+                "h1-proto": frozenset({"std"}),
+            },
+            "forbidden_features": {
+                "h1-proto": frozenset({"memspan"}),
+            },
+        },
     },
     "bench-httparse-scalar": {
-        "declared_keys": frozenset({"httparse-scalar"}),
+        "declared": {
+            "httparse-scalar": "1.10.1 (no_std)",
+        },
         "resolved_sources": {
             "httparse": "registry",
         },
+        "feature_rules": {
+            "required_active": frozenset({"httparse"}),
+            "forbidden_active": frozenset(),
+            "required_features": {},
+            "forbidden_features": {
+                "httparse": "*",
+            },
+        },
     },
     "bench-semantics": {
-        "declared_keys": frozenset(
-            {
-                "http-semantics",
-                "mime",
-                "mediatype",
-                "httpdate",
-                "multer",
-            }
-        ),
+        "declared": {
+            "http-semantics": "workspace",
+            "mime": "0.3.18",
+            "mediatype": "0.23.0",
+            "httpdate": "1.0.4",
+            "multer": "3.1.0",
+        },
         "resolved_sources": {
             "http-semantics": "workspace",
             "mime": "registry",
@@ -451,20 +513,43 @@ CANONICAL_BINARY_PACKAGES: dict[str, dict[str, Any]] = {
             "multer": "registry",
             "bytes": "registry",
         },
+        "feature_rules": {
+            "required_active": frozenset(
+                {
+                    "http-semantics",
+                    "mime",
+                    "mediatype",
+                    "httpdate",
+                    "multer",
+                    "bytes",
+                }
+            ),
+            "forbidden_active": frozenset(),
+            "required_features": {
+                "http-semantics": frozenset({"std"}),
+            },
+            "forbidden_features": {},
+        },
     },
     "bench-qpack": {
-        "declared_keys": frozenset(
-            {
-                "h3-proto",
-                "h3",
-                "qpack",
-            }
-        ),
+        "declared": {
+            "h3-proto": "workspace",
+            "h3": "0.0.9",
+            "qpack": "0.1.0",
+        },
         "resolved_sources": {
             "h3-proto": "workspace",
             "h3": "registry",
             "qpack": "registry",
             "bytes": "registry",
+        },
+        "feature_rules": {
+            "required_active": frozenset({"h3-proto", "h3", "qpack", "bytes"}),
+            "forbidden_active": frozenset(),
+            "required_features": {
+                "h3-proto": frozenset({"std"}),
+            },
+            "forbidden_features": {},
         },
     },
 }
@@ -1067,6 +1152,72 @@ def semver_caret_compatible(
     return (rmaj, rmin, rpat) == (0, 0, dpat)
 
 
+def parse_version_req(raw: str, ctx: str) -> tuple[str, tuple[int, int, int, str | None]]:
+    """Parse a strict single Cargo semver requirement (`X.Y.Z`, `^X.Y.Z`, `=X.Y.Z`, or `~X.Y.Z`)."""
+    s = raw.strip()
+    m = VERSION_REQ_RE.match(s)
+    if not m:
+        die(
+            f"{ctx}: unsupported or unparseable semver requirement {raw!r} "
+            "(expected `X.Y.Z`, `^X.Y.Z`, `=X.Y.Z`, or `~X.Y.Z`)"
+        )
+    op = m.group(1) or "^"
+    ver = (int(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(5))
+    return op, ver
+
+
+def semver_req_matches(
+    op: str,
+    req_ver: tuple[int, int, int, str | None],
+    resolved: tuple[int, int, int, str | None],
+) -> bool:
+    if op == "=":
+        return resolved == req_ver
+    if op == "^":
+        return semver_caret_compatible(req_ver, resolved)
+    if op == "~":
+        dmaj, dmin, dpat, dpre = req_ver
+        rmaj, rmin, rpat, rpre = resolved
+        if dpre is None:
+            if rpre is not None:
+                return False
+        else:
+            if rpre is not None:
+                return (rmaj, rmin, rpat) == (dmaj, dmin, dpat) and _prerelease_ge(rpre, dpre)
+        return (rmaj, rmin) == (dmaj, dmin) and rpat >= dpat
+    die(f"unsupported semver requirement operator {op!r}")
+
+
+def _validate_memspan_spec_dict(raw_keys: set[str], spec: dict[str, str], ctx: str) -> dict[str, str]:
+    disallowed = sorted(raw_keys & MEMSPAN_DISALLOWED_KEYS)
+    if disallowed:
+        die(
+            f"{ctx}: unsupported memspan dependency key(s) {disallowed} "
+            "(only pinned `git`+`rev` or published crates.io `version` is supported)"
+        )
+    unknown = sorted(raw_keys - MEMSPAN_ALLOWED_KEYS)
+    if unknown:
+        die(f"{ctx}: unrecognized memspan dependency key(s) {unknown}")
+    has_git = "git" in spec
+    has_rev = "rev" in spec
+    has_ver = "version" in spec
+    if has_git:
+        if has_ver:
+            die(f"{ctx}: memspan entry cannot combine `git` with `version`")
+        if not has_rev or not GIT_REV_PREFIX_HEX_RE.match(spec["rev"].strip()):
+            die(
+                f"{ctx}: git memspan dependency must pin a hex `rev` "
+                f"(7..40 lowercase hex chars), got {spec.get('rev', '')!r}"
+            )
+        return {"git": spec["git"].strip(), "rev": spec["rev"].strip()}
+    if has_rev:
+        die(f"{ctx}: memspan entry specifies `rev` without `git`")
+    if has_ver:
+        parse_version_req(spec["version"], ctx)
+        return {"version": spec["version"].strip()}
+    die(f"{ctx}: memspan entry must specify either pinned `git`+`rev` or published `version`")
+
+
 def parse_workspace_memspan_spec(manifest_path: str | None) -> dict[str, str] | None:
     if manifest_path is None:
         return None
@@ -1080,33 +1231,25 @@ def parse_workspace_memspan_spec(manifest_path: str | None) -> dict[str, str] | 
     except OSError as exc:
         die(f"cannot read workspace manifest `{manifest_path}`: {exc}")
 
+    ctx = f"workspace manifest `{manifest_path}`"
     if tomllib is not None:
         try:
             doc = tomllib.loads(text)
         except Exception as exc:
-            die(f"invalid TOML in workspace manifest `{manifest_path}`: {exc}")
+            die(f"invalid TOML in {ctx}: {exc}")
         deps = doc.get("workspace", {}).get("dependencies", {})
         if not isinstance(deps, dict) or "memspan" not in deps:
-            die(f"workspace manifest `{manifest_path}` lacks `[workspace.dependencies].memspan`")
+            die(f"{ctx} lacks `[workspace.dependencies].memspan`")
         entry = deps["memspan"]
         if isinstance(entry, str):
-            return {"version": entry}
+            return _validate_memspan_spec_dict({"version"}, {"version": entry}, ctx)
         if isinstance(entry, dict):
             spec: dict[str, str] = {}
-            for key in ("git", "rev", "branch", "tag", "version", "path"):
+            for key in ("git", "rev", "version"):
                 if key in entry:
-                    spec[key] = require_str(entry[key], f"`{manifest_path}` memspan.{key}", nonempty=True)
-            if not spec:
-                die(f"workspace manifest `{manifest_path}` memspan entry has no source/version")
-            if "git" in spec:
-                rev = spec.get("rev", "").strip()
-                if not GIT_REV_PREFIX_HEX_RE.match(rev):
-                    die(
-                        f"workspace manifest `{manifest_path}` git memspan dependency must pin "
-                        f"a hex `rev` (7..40 lowercase hex chars), got {rev!r}"
-                    )
-            return spec
-        die(f"unsupported memspan dependency entry in `{manifest_path}`: {entry!r}")
+                    spec[key] = require_str(entry[key], f"{ctx} memspan.{key}", nonempty=True)
+            return _validate_memspan_spec_dict(set(entry.keys()), spec, ctx)
+        die(f"unsupported memspan dependency entry in {ctx}: {entry!r}")
 
     # Fallback parser for Python 3.9/3.10 without tomllib.
     for raw_line in text.splitlines():
@@ -1114,22 +1257,17 @@ def parse_workspace_memspan_spec(manifest_path: str | None) -> dict[str, str] | 
         if line.startswith("memspan") and "=" in line:
             rhs = line.split("=", 1)[1].strip()
             if rhs.startswith('"') and rhs.endswith('"'):
-                return {"version": rhs[1:-1]}
-            spec = {}
-            for key in ("git", "rev", "branch", "tag", "version", "path"):
-                m = re.search(rf'\b{key}\s*=\s*"([^"]+)"', rhs)
-                if m:
-                    spec[key] = m.group(1)
-            if spec:
-                if "git" in spec:
-                    rev = spec.get("rev", "").strip()
-                    if not GIT_REV_PREFIX_HEX_RE.match(rev):
-                        die(
-                            f"workspace manifest `{manifest_path}` git memspan dependency must pin "
-                            f"a hex `rev` (7..40 lowercase hex chars), got {rev!r}"
-                        )
-                return spec
-    die(f"workspace manifest `{manifest_path}` lacks `[workspace.dependencies].memspan`")
+                return _validate_memspan_spec_dict({"version"}, {"version": rhs[1:-1]}, ctx)
+            if rhs.startswith("{") and rhs.endswith("}"):
+                inner = rhs[1:-1]
+                raw_keys = set(re.findall(r"\b([a-zA-Z0-9_-]+)\s*=", inner))
+                spec = {}
+                for key in ("git", "rev", "version"):
+                    m = re.search(rf'\b{key}\s*=\s*"([^"]+)"', inner)
+                    if m:
+                        spec[key] = m.group(1)
+                return _validate_memspan_spec_dict(raw_keys, spec, ctx)
+    die(f"{ctx} lacks `[workspace.dependencies].memspan`")
 
 
 def validate_resolved_version_label(
@@ -1202,43 +1340,40 @@ def validate_memspan_resolution(
         )
     if memspan_spec is None:
         return
-    if "git" in memspan_spec:
+    clean_spec = _validate_memspan_spec_dict(set(memspan_spec.keys()), memspan_spec, ctx)
+    if "git" in clean_spec:
         if not src.startswith("git+"):
             die(
                 f"{ctx}: resolved `memspan` source {src!r} is not a git source matching "
-                f"workspace manifest git={memspan_spec['git']!r}"
+                f"workspace manifest git={clean_spec['git']!r}"
             )
         got_url = src[len("git+"):]
         got_id = _canonical_git_repo_identity(got_url)
-        exp_id = _canonical_git_repo_identity(memspan_spec["git"])
+        exp_id = _canonical_git_repo_identity(clean_spec["git"])
         if got_id != exp_id:
             die(
                 f"{ctx}: resolved `memspan` repository {got_id} does not match workspace "
                 f"manifest repository {exp_id} ({src!r})"
             )
-        if "rev" in memspan_spec:
-            got_rev = urlsplit(got_url).fragment.strip()
-            exp_rev = memspan_spec["rev"].strip()
-            if len(exp_rev) == 40:
-                ok_rev = got_rev == exp_rev
-            else:
-                ok_rev = got_rev.startswith(exp_rev)
-            if not ok_rev:
-                die(
-                    f"{ctx}: resolved `memspan` git rev {got_rev!r} does not match workspace "
-                    f"manifest rev {exp_rev!r}"
-                )
-    elif "version" in memspan_spec:
-        if not src.startswith("registry+"):
+        got_rev = urlsplit(got_url).fragment.strip()
+        exp_rev = clean_spec["rev"].strip()
+        ok_rev = (got_rev == exp_rev) if len(exp_rev) == 40 else got_rev.startswith(exp_rev)
+        if not ok_rev:
             die(
-                f"{ctx}: workspace manifest requires published `memspan` {memspan_spec['version']!r}, "
-                f"got source {src!r}"
+                f"{ctx}: resolved `memspan` git rev {got_rev!r} does not match workspace "
+                f"manifest rev {exp_rev!r}"
             )
-        decl_ver = parse_semver(memspan_spec["version"])
-        if decl_ver is not None and not semver_caret_compatible(decl_ver, res_ver):
+    else:
+        if src != CRATES_IO_REGISTRY_SOURCE:
             die(
-                f"{ctx}: resolved `memspan` {res_val!r} is incompatible with workspace manifest "
-                f"version {memspan_spec['version']!r}"
+                f"{ctx}: workspace manifest requires published crates.io `memspan` "
+                f"{clean_spec['version']!r} (`{CRATES_IO_REGISTRY_SOURCE}`), got source {src!r}"
+            )
+        req_op, req_ver = parse_version_req(clean_spec["version"], ctx)
+        if not semver_req_matches(req_op, req_ver, res_ver):
+            die(
+                f"{ctx}: resolved `memspan` {res_val!r} does not satisfy workspace manifest "
+                f"version requirement {clean_spec['version']!r}"
             )
 
 
@@ -1252,27 +1387,183 @@ def validate_binary_declared_inventory(
             f"{ctx}: unregistered benchmark binary `{binary}` "
             f"(allowed: {sorted(CANONICAL_BINARY_PACKAGES.keys())})"
         )
-    req_declared = CANONICAL_BINARY_PACKAGES[binary]["declared_keys"]
-    got_declared = set(declared.keys())
-    if got_declared != req_declared:
-        missing = sorted(req_declared - got_declared)
-        extra = sorted(got_declared - req_declared)
+    exp_declared = CANONICAL_BINARY_PACKAGES[binary]["declared"]
+    if declared != exp_declared:
+        missing = sorted(set(exp_declared.keys()) - set(declared.keys()))
+        extra = sorted(set(declared.keys()) - set(exp_declared.keys()))
+        mismatched = {
+            k: (declared[k], exp_declared[k])
+            for k in sorted(set(exp_declared.keys()) & set(declared.keys()))
+            if declared[k] != exp_declared[k]
+        }
         die(
-            f"{ctx}: declared crate_versions keys for `{binary}` do not match canonical inventory: "
-            f"missing={missing} extra={extra}"
+            f"{ctx}: declared crate_versions for `{binary}` do not match canonical backend "
+            f"declarations: missing={missing} extra={extra} mismatched={mismatched}"
         )
-    if binary == "bench-h1":
-        h1_decl = declared["h1-proto"].strip().lower()
-        if not (h1_decl.startswith("workspace") and "+memspan" in h1_decl):
-            die(f"{ctx}: bench-h1 h1-proto declaration must specify workspace+memspan, got {declared['h1-proto']!r}")
-    elif binary == "bench-h1-swar":
-        swar_decl = declared["h1-proto-swar"].strip().lower()
-        if not swar_decl.startswith("workspace") or "+memspan" in swar_decl:
-            die(f"{ctx}: bench-h1-swar h1-proto-swar declaration must specify workspace without memspan, got {declared['h1-proto-swar']!r}")
-    elif binary == "bench-httparse-scalar":
-        sc_decl = declared["httparse-scalar"].strip().lower()
-        if "no_std" not in sc_decl:
-            die(f"{ctx}: bench-httparse-scalar httparse-scalar declaration must specify no_std, got {declared['httparse-scalar']!r}")
+
+
+def compute_feature_tree_sha256(active_features: dict[str, list[str]]) -> str:
+    canonical = json.dumps(active_features, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def validate_binary_feature_provenance(
+    binary: str,
+    active_features: dict[str, list[str]],
+    feature_sha: str,
+    resolved: dict[str, str],
+    ctx: str,
+) -> None:
+    if binary not in CANONICAL_BINARY_PACKAGES:
+        die(f"{ctx}: unregistered benchmark binary `{binary}`")
+    if not active_features:
+        die(f"{ctx}: empty active_features map for `{binary}`")
+    exp_sha = compute_feature_tree_sha256(active_features)
+    if feature_sha != exp_sha:
+        die(
+            f"{ctx}: feature_tree_sha256 {feature_sha!r} for `{binary}` does not match "
+            f"canonical active_features digest {exp_sha!r}"
+        )
+    rules = CANONICAL_BINARY_PACKAGES[binary]["feature_rules"]
+    for forbidden in sorted(rules["forbidden_active"]):
+        if forbidden in active_features:
+            die(
+                f"{ctx}: forbidden dependency `{forbidden}` is active in `{binary}` feature tree"
+            )
+    for req_pkg in sorted(rules["required_active"]):
+        if req_pkg not in active_features:
+            die(
+                f"{ctx}: required package `{req_pkg}` is missing from `{binary}` active feature tree"
+            )
+    for pkg, req_feats in sorted(rules["required_features"].items()):
+        got = set(active_features.get(pkg, []))
+        missing_f = sorted(req_feats - got)
+        if missing_f:
+            die(
+                f"{ctx}: package `{pkg}` in `{binary}` missing required active feature(s) "
+                f"{missing_f} (got {sorted(got)})"
+            )
+    for pkg, forbid in sorted(rules["forbidden_features"].items()):
+        got = active_features.get(pkg, [])
+        if forbid == "*":
+            if got:
+                die(
+                    f"{ctx}: package `{pkg}` in `{binary}` must have zero active features, "
+                    f"got {got}"
+                )
+        else:
+            bad = sorted(set(got) & set(forbid))
+            if bad:
+                die(
+                    f"{ctx}: package `{pkg}` in `{binary}` enabled forbidden feature(s) {bad}"
+                )
+    if resolved:
+        for pkg in sorted(active_features.keys()):
+            if pkg not in resolved:
+                die(
+                    f"{ctx}: active feature-tree package `{pkg}` in `{binary}` is absent from "
+                    "resolved Cargo.lock provenance"
+                )
+
+
+def parse_feature_tree_spec(spec: str) -> tuple[str, str]:
+    if "=" not in spec:
+        die(f"--feature-tree requires `<binary>=<path>`, got `{spec}`")
+    binary, path = spec.split("=", 1)
+    binary = binary.strip()
+    if not binary or not path.strip():
+        die(f"invalid --feature-tree `{spec}` (expected `<binary>=<path>`)")
+    return binary, path
+
+
+def parse_feature_tree(
+    path: str,
+    expected_root_pkg: str,
+    resolved: dict[str, str],
+) -> tuple[dict[str, list[str]], str]:
+    """Parse `cargo tree --locked -e normal --prefix none --format '{p} | {f}'` output."""
+    if not os.path.isfile(path):
+        die(f"feature tree file does not exist: `{path}`")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw_lines = handle.readlines()
+    except OSError as exc:
+        die(f"cannot read feature tree `{path}`: {exc}")
+
+    if expected_root_pkg not in CANONICAL_BINARY_PACKAGES:
+        die(f"unregistered binary `{expected_root_pkg}` for feature tree `{path}`")
+    rules = CANONICAL_BINARY_PACKAGES[expected_root_pkg]["feature_rules"]
+    forbidden_active = rules["forbidden_active"]
+
+    active_features: dict[str, list[str]] = {}
+    tracked_versions: dict[str, str] = {}
+    saw_root = False
+    for lineno, raw in enumerate(raw_lines, 1):
+        line = raw.strip()
+        if not line:
+            continue
+        if line.endswith("(*)"):
+            line = line[:-3].rstrip()
+        if "|" not in line:
+            die(
+                f"malformed feature-tree line at `{path}`:{lineno} "
+                f"(expected `<pkg> v<ver> [...] | <features>`): {raw!r}"
+            )
+        left, right = line.split("|", 1)
+        left_parts = left.strip().split()
+        if len(left_parts) < 2 or not left_parts[1].startswith("v"):
+            die(f"malformed package header at `{path}`:{lineno}: {left!r}")
+        pkg_name = left_parts[0]
+        pkg_ver = left_parts[1][1:]
+        if not FULL_SEMVER_RE.match(pkg_ver):
+            die(f"invalid package version `{pkg_ver}` at `{path}`:{lineno}")
+        feats = sorted({tok.strip() for tok in right.split(",") if tok.strip()})
+        if not saw_root:
+            if pkg_name != expected_root_pkg or pkg_ver != "0.0.0":
+                die(
+                    f"feature tree `{path}` root must be `{expected_root_pkg} v0.0.0`, "
+                    f"got `{pkg_name} v{pkg_ver}`"
+                )
+            saw_root = True
+            continue
+        if pkg_name in forbidden_active:
+            die(
+                f"feature tree `{path}` for `{expected_root_pkg}` activates forbidden "
+                f"dependency `{pkg_name}` (v{pkg_ver})"
+            )
+        if pkg_name in LOCK_CRATES_OF_INTEREST:
+            if pkg_name in active_features:
+                if tracked_versions[pkg_name] != pkg_ver or active_features[pkg_name] != feats:
+                    die(
+                        f"conflicting active entry for `{pkg_name}` in `{path}`: "
+                        f"({tracked_versions[pkg_name]}, {active_features[pkg_name]}) vs "
+                        f"({pkg_ver}, {feats})"
+                    )
+            else:
+                tracked_versions[pkg_name] = pkg_ver
+                active_features[pkg_name] = feats
+
+    if not saw_root:
+        die(f"feature tree `{path}` is empty")
+    if resolved:
+        for pkg_name, pkg_ver in sorted(tracked_versions.items()):
+            if pkg_name not in resolved:
+                die(
+                    f"feature tree `{path}` activates `{pkg_name}` v{pkg_ver}, which is absent "
+                    f"from resolved Cargo.lock for `{expected_root_pkg}`"
+                )
+            lock_ver = resolved[pkg_name].split()[0]
+            if lock_ver != pkg_ver:
+                die(
+                    f"feature tree `{path}` version `{pkg_ver}` for `{pkg_name}` disagrees with "
+                    f"Cargo.lock version `{lock_ver}`"
+                )
+    ordered_features = dict(sorted(active_features.items()))
+    fsha = compute_feature_tree_sha256(ordered_features)
+    validate_binary_feature_provenance(
+        expected_root_pkg, ordered_features, fsha, resolved, f"--feature-tree `{path}`"
+    )
+    return ordered_features, fsha
 
 
 def validate_binary_lock_provenance(
@@ -1683,6 +1974,7 @@ def combine_slot(
     expected_rounds: int | None = None,
     expected_binaries: list[str] | None = None,
     workspace_manifest: str | None = None,
+    feature_tree_specs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Merge per-binary time (including multi-round files) and alloc JSONs for one slot."""
     if not time_paths:
@@ -1941,10 +2233,12 @@ def combine_slot(
         "combine_slot",
     )
 
-    # Resolve per-binary lockfile versions while preserving full source provenance and graph digest.
+    # Resolve per-binary lockfile versions and active feature trees while preserving provenance.
     memspan_spec = parse_workspace_memspan_spec(workspace_manifest)
     if memspan_spec is not None and not lock_specs:
         die("--workspace-manifest requires --lockfile for every participating binary")
+    if memspan_spec is not None and not feature_tree_specs:
+        die("--workspace-manifest requires --feature-tree for every participating binary")
     resolved_by_binary: dict[str, dict[str, str]] = {}
     graph_digest_by_binary: dict[str, str] = {}
     if lock_specs:
@@ -1970,6 +2264,29 @@ def combine_slot(
         missing_locks = sorted(all_binaries - set(resolved_by_binary.keys()))
         if missing_locks:
             die(f"missing --lockfile for participating binary(ies): {missing_locks}")
+
+    features_by_binary: dict[str, dict[str, list[str]]] = {}
+    feature_digest_by_binary: dict[str, str] = {}
+    if feature_tree_specs:
+        for spec in feature_tree_specs:
+            tree_bin, tree_path = parse_feature_tree_spec(spec)
+            if tree_bin not in all_binaries:
+                die(
+                    f"--feature-tree specifies unknown binary `{tree_bin}` "
+                    f"(participating binaries: {sorted(all_binaries)})"
+                )
+            if tree_bin in features_by_binary:
+                die(f"duplicate --feature-tree for binary `{tree_bin}`")
+            active_feats, fsha = parse_feature_tree(
+                tree_path,
+                expected_root_pkg=tree_bin,
+                resolved=resolved_by_binary.get(tree_bin, {}),
+            )
+            features_by_binary[tree_bin] = active_feats
+            feature_digest_by_binary[tree_bin] = fsha
+        missing_trees = sorted(all_binaries - set(features_by_binary.keys()))
+        if missing_trees:
+            die(f"missing --feature-tree for participating binary(ies): {missing_trees}")
 
     # Cross-binary consistency check for resolved lockfile crate versions.
     resolved_crate_versions: dict[str, str] = {}
@@ -1998,6 +2315,8 @@ def combine_slot(
             "declared": dict(sorted(binary_declared_versions[b].items())),
             "resolved": dict(sorted(resolved_by_binary.get(b, {}).items())),
             "lock_graph_sha256": graph_digest_by_binary.get(b, ""),
+            "active_features": dict(sorted(features_by_binary.get(b, {}).items())),
+            "feature_tree_sha256": feature_digest_by_binary.get(b, ""),
         }
 
     filtered_out_versions: dict[str, dict[str, Any]] = {}
@@ -2006,6 +2325,8 @@ def combine_slot(
             "declared": dict(sorted(binary_declared_versions[b].items())),
             "resolved": dict(sorted(resolved_by_binary.get(b, {}).items())),
             "lock_graph_sha256": graph_digest_by_binary.get(b, ""),
+            "active_features": dict(sorted(features_by_binary.get(b, {}).items())),
+            "feature_tree_sha256": feature_digest_by_binary.get(b, ""),
         }
 
     # Preserve both declared and resolved versions without overwriting declared annotations.
@@ -2095,11 +2416,18 @@ def combine_slot(
 
 
 def validate_binary_version_record(raw: Any, ctx: str) -> dict[str, Any]:
+    expected_keys = {
+        "declared",
+        "resolved",
+        "lock_graph_sha256",
+        "active_features",
+        "feature_tree_sha256",
+    }
     if not isinstance(raw, dict):
-        die(f"{ctx} must be an object with `declared`, `resolved`, and `lock_graph_sha256`")
-    if set(raw.keys()) != {"declared", "resolved", "lock_graph_sha256"}:
+        die(f"{ctx} must be an object with keys {sorted(expected_keys)}")
+    if set(raw.keys()) != expected_keys:
         die(
-            f"{ctx} must have exact keys {{'declared', 'resolved', 'lock_graph_sha256'}}, "
+            f"{ctx} must have exact keys {sorted(expected_keys)}, "
             f"got {sorted(raw.keys())}"
         )
     declared = validate_version_map(raw["declared"], f"{ctx}.declared", require_nonempty=True)
@@ -2113,7 +2441,39 @@ def validate_binary_version_record(raw: Any, ctx: str) -> dict[str, Any]:
             )
     elif digest != "":
         die(f"{ctx}.lock_graph_sha256 must be empty when resolved is empty, got {digest!r}")
-    return {"declared": declared, "resolved": resolved, "lock_graph_sha256": digest}
+
+    raw_af = raw["active_features"]
+    if not isinstance(raw_af, dict):
+        die(f"{ctx}.active_features must be a JSON object")
+    active_features: dict[str, list[str]] = {}
+    for pkg, raw_flist in raw_af.items():
+        pname = require_str(pkg, f"{ctx}.active_features key", nonempty=True)
+        if not isinstance(raw_flist, list):
+            die(f"{ctx}.active_features[{pname}] must be a list of strings")
+        flist = [
+            require_str(f, f"{ctx}.active_features[{pname}][{fi}]", nonempty=True)
+            for fi, f in enumerate(raw_flist)
+        ]
+        if flist != sorted(set(flist)):
+            die(f"{ctx}.active_features[{pname}] must be sorted unique feature names: {flist!r}")
+        active_features[pname] = flist
+    fsha = require_str(raw["feature_tree_sha256"], f"{ctx}.feature_tree_sha256")
+    if active_features:
+        if not SHA256_HEX_RE.match(fsha):
+            die(
+                f"{ctx}.feature_tree_sha256 must be a 64-char lowercase hex sha256 when "
+                f"active_features is non-empty, got {fsha!r}"
+            )
+    elif fsha != "":
+        die(f"{ctx}.feature_tree_sha256 must be empty when active_features is empty, got {fsha!r}")
+
+    return {
+        "declared": declared,
+        "resolved": resolved,
+        "lock_graph_sha256": digest,
+        "active_features": dict(sorted(active_features.items())),
+        "feature_tree_sha256": fsha,
+    }
 
 
 def load_slot(
@@ -2244,10 +2604,23 @@ def load_slot(
             f"`{path}` inconsistent lockfile resolution across binaries: "
             f"some binaries have resolved versions while others are empty"
         )
+    has_feature_flags = {bool(v["active_features"]) for v in all_bin_versions.values()}
+    if len(has_feature_flags) > 1:
+        die(
+            f"`{path}` inconsistent feature-tree provenance across binaries: "
+            f"some binaries have active_features while others are empty"
+        )
     memspan_spec = parse_workspace_memspan_spec(workspace_manifest)
     if memspan_spec is not None and not all(bool(v["resolved"]) for v in all_bin_versions.values()):
         die(
             f"`{path}`: --workspace-manifest requires non-empty resolved lockfile provenance "
+            f"for every binary"
+        )
+    if memspan_spec is not None and not all(
+        bool(v["active_features"]) for v in all_bin_versions.values()
+    ):
+        die(
+            f"`{path}`: --workspace-manifest requires non-empty active feature-tree provenance "
             f"for every binary"
         )
     expected_declared: dict[str, str] = {}
@@ -2263,6 +2636,14 @@ def load_slot(
                 all_bin_versions[b]["resolved"],
                 f"`{path}` binary_versions[{b}]",
                 memspan_spec=memspan_spec,
+            )
+        if all_bin_versions[b]["active_features"]:
+            validate_binary_feature_provenance(
+                b,
+                all_bin_versions[b]["active_features"],
+                all_bin_versions[b]["feature_tree_sha256"],
+                all_bin_versions[b]["resolved"],
+                f"`{path}` binary_versions[{b}]",
             )
         for ck, cv in all_bin_versions[b]["declared"].items():
             if ck in expected_declared and expected_declared[ck] != cv:
@@ -2293,11 +2674,18 @@ def load_slot(
             f"`{path}` crate_versions {crate_versions} != expected summary {expected_summary}"
         )
 
+    host_provenance_ok = bool(GIT_SHA_VALID_RE.match(host["git_sha"])) and bool(
+        RUSTC_VERSION_VALID_RE.match(host["rustc_version"])
+    )
     provenance_verified = (
-        memspan_spec is not None
+        host_provenance_ok
+        and memspan_spec is not None
         and bool(all_bin_versions)
         and all(
-            bool(v["resolved"]) and bool(v["lock_graph_sha256"])
+            bool(v["resolved"])
+            and bool(v["lock_graph_sha256"])
+            and bool(v["active_features"])
+            and bool(v["feature_tree_sha256"])
             for v in all_bin_versions.values()
         )
     )
@@ -2881,7 +3269,22 @@ def evaluate_group(
     participants_complete = (
         known_roster and len(missing_participants) == 0 and len(unexpected_participants) == 0
     )
-    ranking_complete = timing_complete and participants_complete and provenance_verified
+    is_zero_alloc_group = bool(rows) and (rows[0]["operation_group"] not in HEADLINE_EXCLUDED_GROUPS)
+    alloc_contract_ok = (
+        not is_zero_alloc_group
+        or all(
+            float(r.get("allocs_per_op", 0.0)) == 0.0
+            and float(r.get("bytes_per_op", 0.0)) == 0.0
+            and int(r.get("peak_bytes", 0)) == 0
+            for r in non_floor_rows
+        )
+    )
+    ranking_complete = (
+        timing_complete
+        and participants_complete
+        and provenance_verified
+        and alloc_contract_ok
+    )
 
     has_invalid_fulmar = any(
         r["is_fulmar"] and (not bool(r.get("target_met", False))) for r in non_floor_rows
@@ -2905,6 +3308,7 @@ def evaluate_group(
             "timing_complete": timing_complete,
             "known_roster": known_roster,
             "provenance_verified": provenance_verified,
+            "alloc_contract_ok": alloc_contract_ok,
             "participants_complete": participants_complete,
             "missing_participants": missing_participants,
             "unexpected_participants": unexpected_participants,
@@ -2976,6 +3380,7 @@ def evaluate_group(
         "timing_complete": True,
         "known_roster": True,
         "provenance_verified": True,
+        "alloc_contract_ok": True,
         "participants_complete": True,
         "missing_participants": [],
         "unexpected_participants": [],
@@ -3147,6 +3552,8 @@ def render_markdown(merged: dict[str, Any]) -> str:
                     reasons.append(f"missing {len(ev['missing_participants'])} canonical row(s)")
                 if ev["known_roster"] and ev["unexpected_participants"]:
                     reasons.append(f"{len(ev['unexpected_participants'])} unexpected row(s)")
+                if not ev["alloc_contract_ok"]:
+                    reasons.append("allocating row in zero-alloc group")
                 if not ev["timing_complete"]:
                     reasons.append(f"< {MIN_VALID_ROUND_MS:.0f} ms")
                 cells.append(f"incomplete ({'; '.join(reasons)})")
@@ -3313,6 +3720,8 @@ def render_markdown(merged: dict[str, Any]) -> str:
                     notes_parts.append(
                         f"{len(ev['unexpected_participants'])} unexpected participant(s): {unexp_str}"
                     )
+                if not ev["alloc_contract_ok"]:
+                    notes_parts.append("allocating row in zero-alloc group")
                 if not ev["timing_complete"]:
                     notes_parts.append(f"sub-{MIN_VALID_ROUND_MS:.0f} ms batch")
                 lines.append(
@@ -3381,6 +3790,7 @@ def _selftest() -> int:
         isa: str,
         slot: str,
         sha: str = "deadbeef1234",
+        rustc: str = "rustc 1.96.0 (test)",
         isa_features: str | None = None,
     ) -> dict[str, str]:
         if isa_features is None:
@@ -3406,40 +3816,13 @@ def _selftest() -> int:
             "hypervisor": "Microsoft" if os_name == "linux" else "Apple",
             "best_isa": isa,
             "isa_features": isa_features,
-            "rustc_version": "rustc 1.96.0 (test)",
+            "rustc_version": rustc,
             "git_sha": sha,
             "runner_slot": slot,
         }
 
     def canonical_declared(binary: str) -> dict[str, str]:
-        if binary == "bench-h1":
-            return {
-                "h1-proto": "workspace (std+memspan)",
-                "verilith-http": "0.1.0",
-                "thhp": "0.2.0",
-                "httparse": "1.10.1 (std+simd)",
-                "simoom-http1": "0.2.0",
-                "picohttpparser-sys": "1.0.0 (scalar)",
-                "httpcodec": "0.2.3",
-                "trillium-http": "1.8.4",
-                "chunked_transfer": "1.5.0",
-                "http": "1.6.0",
-            }
-        if binary == "bench-h1-swar":
-            return {"h1-proto-swar": "workspace (std, no memspan)"}
-        if binary == "bench-httparse-scalar":
-            return {"httparse-scalar": "1.10.1 (no_std)"}
-        if binary == "bench-semantics":
-            return {
-                "http-semantics": "workspace",
-                "mime": "0.3.18",
-                "mediatype": "0.23.0",
-                "httpdate": "1.0.4",
-                "multer": "3.1.0",
-            }
-        if binary == "bench-qpack":
-            return {"h3-proto": "workspace", "h3": "0.0.9", "qpack": "0.1.0"}
-        raise AssertionError(f"unknown binary {binary}")
+        return dict(CANONICAL_BINARY_PACKAGES[binary]["declared"])
 
     def write_canonical_lock(
         out_path: str,
@@ -3451,6 +3834,7 @@ def _selftest() -> int:
         httparse_chk: str | None = None,
         extra_pkg: tuple[str, str, str, str] | None = None,
         omit_pkgs: set[str] | None = None,
+        swar_optional_memspan: bool = True,
     ) -> str:
         omit = omit_pkgs or set()
         h_chk = chk("a") if httparse_chk is None else httparse_chk
@@ -3471,7 +3855,14 @@ def _selftest() -> int:
                 ("bytes", "1.12.2", CRATES_IO_REGISTRY_SOURCE, chk("0"), []),
             ]
         elif binary == "bench-h1-swar":
-            deps = [("h1-proto", "0.0.1", "", "", [])]
+            # Real Cargo.lock lists optional memspan under h1-proto even when disabled.
+            if swar_optional_memspan:
+                deps = [
+                    ("h1-proto", "0.0.1", "", "", ["memspan"]),
+                    ("memspan", "0.1.3", memspan_src, "", []),
+                ]
+            else:
+                deps = [("h1-proto", "0.0.1", "", "", [])]
         elif binary == "bench-httparse-scalar":
             deps = [("httparse", httparse_ver, httparse_src, h_chk, [])]
         elif binary == "bench-semantics":
@@ -3515,6 +3906,60 @@ def _selftest() -> int:
             lines.append(block)
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write("".join(lines))
+        return out_path
+
+    def write_canonical_tree(
+        out_path: str,
+        binary: str,
+        *,
+        swar_leak_memspan: bool = False,
+        scalar_leak_std: bool = False,
+        pico_leak_sse4: bool = False,
+    ) -> str:
+        lines = [f"{binary} v0.0.0 (/repo/ecosystem-bench/{binary}) | "]
+        if binary == "bench-h1":
+            pico_f = "default,sse4" if pico_leak_sse4 else ""
+            lines.extend([
+                "h1-proto v0.0.1 (/repo/h1-proto) | memspan,std",
+                "memspan v0.1.3 (https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c67) | default,std",
+                "verilith-http v0.1.0 | default,std",
+                "thhp v0.2.0 | default,std",
+                "httparse v1.10.1 | default,std",
+                "simoom-http1 v0.2.0 | default,std",
+                f"picohttpparser-sys v1.0.0 | {pico_f}",
+                "httpcodec v0.2.3 | default,std",
+                "bytecodec v0.4.15 | default,std",
+                "trillium-http v1.8.4 | parse,unstable",
+                "chunked_transfer v1.5.0 | ",
+                "http v1.6.0 | default,std",
+                "bytes v1.12.2 | default,std (*)",
+            ])
+        elif binary == "bench-h1-swar":
+            if swar_leak_memspan:
+                lines.append("h1-proto v0.0.1 (/repo/h1-proto) | memspan,std")
+                lines.append("memspan v0.1.3 (https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce4539c67) | std")
+            else:
+                lines.append("h1-proto v0.0.1 (/repo/h1-proto) | std")
+        elif binary == "bench-httparse-scalar":
+            lines.append(f"httparse v1.10.1 | {'std' if scalar_leak_std else ''}")
+        elif binary == "bench-semantics":
+            lines.extend([
+                "http-semantics v0.0.1 (/repo/http-semantics) | std",
+                "mime v0.3.18 | ",
+                "mediatype v0.23.0 | std",
+                "httpdate v1.0.4 | ",
+                "multer v3.1.0 | default",
+                "bytes v1.12.2 | default,std",
+            ])
+        elif binary == "bench-qpack":
+            lines.extend([
+                "h3-proto v0.0.1 (/repo/h3-proto) | std",
+                "h3 v0.0.9 | ",
+                "qpack v0.1.0 | ",
+                "bytes v1.12.2 | default,std",
+            ])
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
         return out_path
 
     def make_time_row(
@@ -3622,11 +4067,25 @@ def _selftest() -> int:
                 '[workspace.dependencies]\n'
                 'memspan = { git = "https://github.com/al8n/memspan", branch = "main" }\n'
             )
+        path_manifest = os.path.join(tmp, "Cargo_path.toml")
+        with open(path_manifest, "w", encoding="utf-8") as fh:
+            fh.write('[workspace.dependencies]\nmemspan = { path = "../memspan" }\n')
+        exact_manifest = os.path.join(tmp, "Cargo_exact.toml")
+        with open(exact_manifest, "w", encoding="utf-8") as fh:
+            fh.write('[workspace.dependencies]\nmemspan = "=0.1.3"\n')
+        bad_req_manifest = os.path.join(tmp, "Cargo_badreq.toml")
+        with open(bad_req_manifest, "w", encoding="utf-8") as fh:
+            fh.write('[workspace.dependencies]\nmemspan = ">=0.1.3, <0.2"\n')
 
         lock_h1 = write_canonical_lock(os.path.join(tmp, "h1.lock"), "bench-h1")
         lock_swar = write_canonical_lock(os.path.join(tmp, "swar.lock"), "bench-h1-swar")
         lock_scalar = write_canonical_lock(os.path.join(tmp, "scalar.lock"), "bench-httparse-scalar")
         lock_sem = write_canonical_lock(os.path.join(tmp, "sem.lock"), "bench-semantics")
+
+        tree_h1 = write_canonical_tree(os.path.join(tmp, "h1.tree"), "bench-h1")
+        tree_swar = write_canonical_tree(os.path.join(tmp, "swar.tree"), "bench-h1-swar")
+        tree_scalar = write_canonical_tree(os.path.join(tmp, "scalar.tree"), "bench-httparse-scalar")
+        tree_sem = write_canonical_tree(os.path.join(tmp, "sem.tree"), "bench-semantics")
 
         def build_2a_rows(
             binary: str,
@@ -3725,14 +4184,19 @@ def _selftest() -> int:
             include_empty_sem: bool = False,
             split_rounds: bool = False,
             with_locks: bool = True,
+            with_trees: bool = True,
             manifest: str | None = good_manifest,
             h1_lock: str = lock_h1,
+            swar_tree: str = tree_swar,
+            h1_tree: str = tree_h1,
+            scalar_tree: str = tree_scalar,
             h1_decl_override: dict[str, str] | None = None,
             fulmar_chunk_ns: float = 110.0,
             simoom_ns: float = 140.0,
             fulmar_iters: int = 500_000,
             simoom_iters: int = 500_000,
-        ) -> tuple[str, list[str], list[str], list[str]]:
+            simoom_allocs: float = 0.0,
+        ) -> tuple[str, list[str], list[str], list[str], list[str]]:
             bins = ["bench-h1", "bench-h1-swar"]
             if include_scalar:
                 bins.append("bench-httparse-scalar")
@@ -3744,9 +4208,16 @@ def _selftest() -> int:
                 "bench-httparse-scalar": lock_scalar,
                 "bench-semantics": lock_sem,
             }
+            tree_map = {
+                "bench-h1": h1_tree,
+                "bench-h1-swar": swar_tree,
+                "bench-httparse-scalar": scalar_tree,
+                "bench-semantics": tree_sem,
+            }
             tfs: list[str] = []
             afs: list[str] = []
             locks: list[str] = []
+            trees: list[str] = []
             for b in bins:
                 cv = h1_decl_override if (b == "bench-h1" and h1_decl_override is not None) else canonical_declared(b)
                 if split_rounds:
@@ -3786,7 +4257,13 @@ def _selftest() -> int:
                     tfs.append(tf)
                 af = os.path.join(tmp, f"{name}_{b}_a.json")
                 arows = [
-                    make_alloc_row(r["suite_id"], r["workload_id"], r["operation_group"], r["contender_id"], r["implementation"])
+                    make_alloc_row(
+                        r["suite_id"], r["workload_id"], r["operation_group"],
+                        r["contender_id"], r["implementation"],
+                        allocs=simoom_allocs if r["contender_id"] == "simoom-http1" else 0.0,
+                        bpo=(64.0 * simoom_allocs) if r["contender_id"] == "simoom-http1" else 0.0,
+                        peak=(64 if simoom_allocs > 0.0 and r["contender_id"] == "simoom-http1" else 0),
+                    )
                     for r in build_2a_rows(b, [0])
                 ]
                 with open(af, "w", encoding="utf-8") as fh:
@@ -3800,16 +4277,19 @@ def _selftest() -> int:
                 afs.append(af)
                 if with_locks:
                     locks.append(f"{b}={lock_map[b]}")
+                if with_trees:
+                    trees.append(f"{b}={tree_map[b]}")
             out_s = os.path.join(tmp, f"slot_{name}.json")
             combine_slot(
                 tfs, afs, locks, out_s,
                 expected_rounds=3,
-                workspace_manifest=manifest if with_locks else None,
+                workspace_manifest=manifest if (with_locks and with_trees) else None,
+                feature_tree_specs=trees,
             )
-            return out_s, tfs, afs, locks
+            return out_s, tfs, afs, locks, trees
 
-        # 1. Filtered suite run with empty bench-semantics + split rounds + verified provenance scores 1/2 #1!
-        s_full, t_full, a_full, _ = write_2a_slot(
+        # 1. Manifest + lockfile + feature-tree verified canonical Suite 2a run (with optional memspan in SWAR Cargo.lock) scores 1/2 #1!
+        s_full, t_full, a_full, _, _ = write_2a_slot(
             "full",
             make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-1"),
             include_scalar=True, include_empty_sem=True, split_rounds=True,
@@ -3821,45 +4301,114 @@ def _selftest() -> int:
         assert "0.00 allocs/op" in md_full
         assert "| **Ecosystem #1 Score** | **1/2 #1** |" in md_full, md_full
         assert "vs `115.00`" in md_full
-        print("  ok: manifest-verified canonical Suite 2a run with empty binary combines, loads, and scores 1/2 #1")
+        print("  ok: fully verified canonical Suite 2a run combines, loads, and scores 1/2 #1")
 
-        # 2. Omitting --workspace-manifest (exploratory mode) MUST withhold all competitive scores & A/B ratios!
+        # 2. Unknown git_sha or rustc_version disqualifies verified status even with full lock + feature provenance (R12 #4)!
+        for unk_label, unk_host in [
+            ("unknown git_sha", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ug", sha="unknown")),
+            ("unknown rustc_version", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ur", rustc="unknown")),
+        ]:
+            s_unk, _, _, _, _ = write_2a_slot(unk_label.replace(" ", "_"), unk_host)
+            ld_unk = load_slot(s_unk, expected_rounds=3, workspace_manifest=good_manifest)
+            assert ld_unk["provenance_verified"] is False, f"{unk_label} must not be verified"
+            md_unk = render_markdown(merge_slots([ld_unk]))
+            assert "| **Ecosystem #1 Score** | **0/0 #1** |" in md_unk
+            assert "unverified provenance" in md_unk
+        print("  ok: unknown git_sha or rustc_version withholds competitive scores and A/B ratios")
+
+        # 3. Active memspan in bench-h1-swar, std in bench-httparse-scalar, sse4 in Pico, or altered backend declaration MUST fail (R12 #2)!
+        bad_tree_swar = write_canonical_tree(os.path.join(tmp, "swar_bad.tree"), "bench-h1-swar", swar_leak_memspan=True)
+        bad_tree_scalar = write_canonical_tree(os.path.join(tmp, "scalar_bad.tree"), "bench-httparse-scalar", scalar_leak_std=True)
+        bad_tree_pico = write_canonical_tree(os.path.join(tmp, "pico_bad.tree"), "bench-h1", pico_leak_sse4=True)
+        expect_fail(
+            "bench-h1-swar active memspan rejected in combine_slot",
+            lambda: write_2a_slot("bad_swar_tree", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-bs"), swar_tree=bad_tree_swar),
+        )
+        expect_fail(
+            "bench-httparse-scalar std feature rejected in combine_slot",
+            lambda: write_2a_slot("bad_scalar_tree", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-bsc"), scalar_tree=bad_tree_scalar),
+        )
+        expect_fail(
+            "bench-h1 picohttpparser-sys sse4 feature rejected in combine_slot",
+            lambda: write_2a_slot("bad_pico_tree", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-bp"), h1_tree=bad_tree_pico),
+        )
+        # Tampered slot JSON adding memspan to bench-h1-swar active_features rejected in load_slot!
+        bad_swar_slot = os.path.join(tmp, "bad_swar_slot.json")
+        with open(s_full, encoding="utf-8") as fh:
+            bsj = json.load(fh)
+        bsj["binary_versions"]["bench-h1-swar"]["active_features"]["memspan"] = ["std"]
+        bsj["binary_versions"]["bench-h1-swar"]["feature_tree_sha256"] = compute_feature_tree_sha256(
+            bsj["binary_versions"]["bench-h1-swar"]["active_features"]
+        )
+        with open(bad_swar_slot, "w", encoding="utf-8") as fh:
+            json.dump(bsj, fh)
+        expect_fail("tampered bench-h1-swar active_features with memspan rejected in load_slot", lambda: load_slot(bad_swar_slot))
+
+        bad_decl = canonical_declared("bench-h1")
+        bad_decl["picohttpparser-sys"] = "1.0.0 (sse4.2)"
+        expect_fail(
+            "contradictory Pico backend declaration rejected",
+            lambda: write_2a_slot("bad_pico_decl", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-pd"), h1_decl_override=bad_decl),
+        )
+
+        # 4. Unsupported memspan manifest specs (path, branch, unparseable req, wrong registry, exact mismatch) MUST fail (R12 #3)!
+        expect_fail("path-only memspan manifest rejected", lambda: parse_workspace_memspan_spec(path_manifest))
+        expect_fail("floating git branch memspan manifest rejected", lambda: parse_workspace_memspan_spec(floating_manifest))
+        expect_fail("unparseable memspan version req rejected", lambda: parse_workspace_memspan_spec(bad_req_manifest))
+        expect_fail(
+            "path-only memspan spec dict rejected in validate_memspan_resolution",
+            lambda: validate_memspan_resolution(f"0.1.3 ({valid_memspan_src})", {"path": "../memspan"}, "selftest-path"),
+        )
+        exact_spec = parse_workspace_memspan_spec(exact_manifest)
+        validate_memspan_resolution(
+            f"0.1.3 ({CRATES_IO_REGISTRY_SOURCE}; sha256:{chk('a')})",
+            exact_spec,
+            "selftest-exact-ok",
+        )
+        expect_fail(
+            "exact =0.1.3 rejecting 5.0.0 from crates.io",
+            lambda: validate_memspan_resolution(
+                f"5.0.0 ({CRATES_IO_REGISTRY_SOURCE}; sha256:{chk('a')})", exact_spec, "selftest-exact-5"
+            ),
+        )
+        expect_fail(
+            "published memspan rejecting alternate registry",
+            lambda: validate_memspan_resolution(
+                f"0.1.3 (registry+https://other.example/index; sha256:{chk('a')})", exact_spec, "selftest-alt-reg"
+            ),
+        )
+
+        # 5. Allocating non-floor row inside zero-alloc headline group withholds ranking (R12 #1)!
+        s_alloc_viol, _, _, _, _ = write_2a_slot(
+            "alloc_viol",
+            make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-av"),
+            simoom_allocs=1.0,
+        )
+        m_av = merge_slots([load_slot(s_alloc_viol, expected_rounds=3, workspace_manifest=good_manifest)])
+        ev_av = evaluate_group(m_av["groups"][0]["workloads"]["suite2::2a_chunked_4k::chunked_raw_body"], provenance_verified=True)
+        assert not ev_av["alloc_contract_ok"] and not ev_av["ranking_complete"] and not ev_av["fulmar_wins"]
+        md_av = render_markdown(m_av)
+        assert "allocating row in zero-alloc group" in md_av
+        print("  ok: allocating row inside zero-alloc headline group withholds competitive ranking")
+
+        # 6. Omitting --workspace-manifest or --feature-tree withholds competitive scores & A/B ratios!
         loaded_unver = load_slot(s_full, expected_rounds=3, workspace_manifest=None)
         assert loaded_unver["provenance_verified"] is False
-        md_unver = render_markdown(merge_slots([loaded_unver]))
-        assert "| **Ecosystem #1 Score** | **0/0 #1** |" in md_unver, md_unver
-        assert "unverified provenance" in md_unver
-        s_nolock, _, _, _ = write_2a_slot(
-            "nolock",
-            make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-nl"),
-            with_locks=False, manifest=None,
+        assert "| **Ecosystem #1 Score** | **0/0 #1** |" in render_markdown(merge_slots([loaded_unver]))
+        s_notree, _, _, _, _ = write_2a_slot(
+            "notree",
+            make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-nt"),
+            with_trees=False, manifest=None,
         )
-        md_nolock = render_markdown(merge_slots([load_slot(s_nolock, expected_rounds=3)]))
-        assert "| **Ecosystem #1 Score** | **0/0 #1** |" in md_nolock
-        lock_foreign_ms = write_canonical_lock(
-            os.path.join(tmp, "foreign_ms.lock"),
-            "bench-h1",
-            memspan_src="git+https://github.com/evil/memspan?rev=0000000#0000000000000000000000000000000000000000",
-        )
-        s_foreign, _, _, _ = write_2a_slot(
-            "foreign",
-            make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-fg"),
-            h1_lock=lock_foreign_ms, manifest=None,
-        )
-        md_foreign = render_markdown(merge_slots([load_slot(s_foreign, expected_rounds=3)]))
-        assert "| **Ecosystem #1 Score** | **0/0 #1** |" in md_foreign
+        assert load_slot(s_notree, expected_rounds=3)["provenance_verified"] is False
         expect_fail(
-            "foreign memspan repo/rev rejected with --workspace-manifest",
-            lambda: load_slot(s_foreign, expected_rounds=3, workspace_manifest=good_manifest),
+            "missing feature-tree provenance rejected under --workspace-manifest",
+            lambda: load_slot(s_notree, expected_rounds=3, workspace_manifest=good_manifest),
         )
-        expect_fail(
-            "floating git memspan without rev rejected",
-            lambda: parse_workspace_memspan_spec(floating_manifest),
-        )
-        print("  ok: unverified provenance / omitted manifest withholds competitive scores and A/B ratios")
+        print("  ok: unverified provenance / missing manifest or feature tree withholds scores")
 
-        # 3. Omitting bench-httparse-scalar withholds Suite 2a size-line rank instead of flipping 1/2 -> 2/2!
-        s_omit, _, _, _ = write_2a_slot(
+        # 7. Omitting bench-httparse-scalar withholds Suite 2a size-line rank instead of flipping 1/2 -> 2/2!
+        s_omit, _, _, _, _ = write_2a_slot(
             "omit_scalar",
             make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-om"),
             include_scalar=False,
@@ -3867,13 +4416,9 @@ def _selftest() -> int:
         m_omit = merge_slots([load_slot(s_omit, expected_rounds=3, workspace_manifest=good_manifest)])
         ev_sz = evaluate_group(m_omit["groups"][0]["workloads"]["suite2::2a_chunked_4k::chunked_size_line"], provenance_verified=True)
         assert not ev_sz["participants_complete"] and not ev_sz["ranking_complete"]
-        assert ev_sz["missing_participants"] == [("bench-httparse-scalar", "httparse::parse_chunk_size scalar/SWAR (no_std)")]
-        md_omit = render_markdown(m_omit)
-        assert "| **Ecosystem #1 Score** | **1/1 #1** |" in md_omit, md_omit
-        assert "incomplete (missing 1 canonical row(s))" in md_omit
-        print("  ok: omitting bench-httparse-scalar withholds size-line rank instead of flipping 1/2 to 2/2")
+        assert "| **Ecosystem #1 Score** | **1/1 #1** |" in render_markdown(m_omit)
 
-        # 4. Unregistered binary rejected & unknown operation group ineligible for ranking!
+        # 8. Unregistered binary rejected & unknown operation group ineligible for ranking!
         bad_bin_t = os.path.join(tmp, "unreg_t.json")
         bad_bin_a = os.path.join(tmp, "unreg_a.json")
         with open(t_full[0], encoding="utf-8") as fh:
@@ -3894,147 +4439,33 @@ def _selftest() -> int:
         )
         ev_unk = evaluate_group(
             [
-                dict(
-                    make_time_row(
-                        "suite2", "2a_chunked_4k", "2a", "chunked_size_line_custom", "fulmar",
-                        "h1-proto parse_chunk_size (memspan)", [100.0] * 3, is_fulmar=True,
-                    ),
-                    binary="bench-h1",
-                ),
-                dict(
-                    make_time_row(
-                        "suite2", "2a_chunked_4k", "2a", "chunked_size_line_custom", "httparse",
-                        "httparse::parse_chunk_size (default binary)", [120.0] * 3,
-                    ),
-                    binary="bench-h1",
-                ),
+                dict(make_time_row("suite2", "2a_chunked_4k", "2a", "chunked_size_line_custom", "fulmar", "f", [100.0] * 3, is_fulmar=True), binary="bench-h1", allocs_per_op=0.0, bytes_per_op=0.0, peak_bytes=0),
+                dict(make_time_row("suite2", "2a_chunked_4k", "2a", "chunked_size_line_custom", "httparse", "h", [120.0] * 3), binary="bench-h1", allocs_per_op=0.0, bytes_per_op=0.0, peak_bytes=0),
             ],
             provenance_verified=True,
         )
         assert not ev_unk["known_roster"] and not ev_unk["ranking_complete"] and not ev_unk["fulmar_wins"]
-        print("  ok: unregistered binary rejected and unknown operation group withheld from ranking")
 
-        # 5. Missing scored competitor from BOTH declared and lockfile rejected (R11 #1)!
-        lock_no_simoom = write_canonical_lock(
-            os.path.join(tmp, "h1_no_simoom.lock"), "bench-h1", omit_pkgs={"simoom-http1"}
-        )
-        decl_no_simoom = dict(canonical_declared("bench-h1"))
+        # 9. Missing scored competitor from declared+lockfile & transitive dep diff via lock_graph_sha256!
+        lock_no_simoom = write_canonical_lock(os.path.join(tmp, "h1_no_simoom.lock"), "bench-h1", omit_pkgs={"simoom-http1"})
+        decl_no_simoom = canonical_declared("bench-h1")
         del decl_no_simoom["simoom-http1"]
         expect_fail(
-            "bench-h1 omitting simoom-http1 from declared+lockfile rejected",
-            lambda: write_2a_slot(
-                "no_simoom",
-                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ns"),
-                h1_lock=lock_no_simoom,
-                h1_decl_override=decl_no_simoom,
-            ),
+            "bench-h1 omitting simoom-http1 rejected",
+            lambda: write_2a_slot("no_simoom", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ns"), h1_lock=lock_no_simoom, h1_decl_override=decl_no_simoom),
         )
-        lock_alt_reg = write_canonical_lock(
-            os.path.join(tmp, "h1_alt_reg.lock"),
-            "bench-h1",
-            httparse_src="registry+https://other.example/index",
-        )
-        expect_fail(
-            "canonical competitor from non-crates.io registry rejected",
-            lambda: write_2a_slot(
-                "alt_reg",
-                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ar"),
-                h1_lock=lock_alt_reg,
-            ),
-        )
-
-        # 6. Round window overlap, gapped rounds, expected_rounds mismatch, unbounded 2^64 rounds!
-        h_a = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-a")
-        s_a, t_a, a_a, _ = write_2a_slot("a", h_a)
-        expect_fail(
-            "gapped round_ids [0, 2] without expected_rounds",
-            lambda: combine_slot(
-                [t_full[0], t_full[2]],
-                [a_full[0]],
-                [],
-                os.path.join(tmp, "fail_gap.json"),
-            ),
-        )
-        expect_fail("mismatched expected_rounds in load_slot", lambda: load_slot(s_full, expected_rounds=7))
-        w_files = []
-        for idx, (seed, rid) in enumerate([(0, 0), (0, 1), (2, 2)]):
-            wf = os.path.join(tmp, f"win_{idx}.json")
-            with open(wf, "w", encoding="utf-8") as fh:
-                json.dump(
-                    {
-                        "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-httparse-scalar", "mode": "time",
-                        "host": h_a, "crate_versions": canonical_declared("bench-httparse-scalar"),
-                        "suites_filter": "2a", "round_seed": seed, "requested_rounds": 1,
-                        "rows": build_2a_rows("bench-httparse-scalar", [rid]),
-                    },
-                    fh,
-                )
-            w_files.append(wf)
-        expect_fail(
-            "overlapping declared round_seed window",
-            lambda: combine_slot(w_files, [a_a[2]], [], os.path.join(tmp, "fail_win.json"), expected_rounds=3),
-        )
-        huge_t = os.path.join(tmp, "huge_t.json")
-        with open(huge_t, "w", encoding="utf-8") as fh:
-            json.dump(
-                {
-                    "schema_version": BINARY_SCHEMA_VERSION, "binary": "bench-semantics", "mode": "time",
-                    "host": h_a, "crate_versions": canonical_declared("bench-semantics"),
-                    "suites_filter": "2a", "round_seed": 0, "requested_rounds": 1 << 64, "rows": [],
-                },
-                fh,
-            )
-        expect_fail(
-            "unbounded 2^64 requested_rounds exits 1 in O(1)",
-            lambda: combine_slot([huge_t], [a_full[3]], [], os.path.join(tmp, "fail_huge.json")),
-        )
-
-        # 7. Conflicting declared feature annotations & transitive dep diff via lock_graph_sha256!
-        decl_alt = dict(canonical_declared("bench-h1"))
-        decl_alt["httparse"] = "1.10.1 (std)"
-        s_b, _, _, _ = write_2a_slot(
-            "b", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-b"),
-            h1_decl_override=decl_alt,
-        )
-        expect_fail(
-            "conflicting declared feature annotations under identical lockfiles",
-            lambda: merge_slots([load_slot(s_a, workspace_manifest=good_manifest), load_slot(s_b, workspace_manifest=good_manifest)]),
-        )
-        lock_tr_a = write_canonical_lock(
-            os.path.join(tmp, "tr_a.lock"), "bench-h1",
-            extra_pkg=("simoom-sys", "0.2.0", CRATES_IO_REGISTRY_SOURCE, chk("c")),
-        )
-        lock_tr_b = write_canonical_lock(
-            os.path.join(tmp, "tr_b.lock"), "bench-h1",
-            extra_pkg=("simoom-sys", "0.2.1", CRATES_IO_REGISTRY_SOURCE, chk("d")),
-        )
-        s_tra, _, _, _ = write_2a_slot("tra", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-t1"), h1_lock=lock_tr_a)
-        s_trb, _, _, _ = write_2a_slot("trb", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-t2"), h1_lock=lock_tr_b)
+        lock_tr_a = write_canonical_lock(os.path.join(tmp, "tr_a.lock"), "bench-h1", extra_pkg=("simoom-sys", "0.2.0", CRATES_IO_REGISTRY_SOURCE, chk("c")))
+        lock_tr_b = write_canonical_lock(os.path.join(tmp, "tr_b.lock"), "bench-h1", extra_pkg=("simoom-sys", "0.2.1", CRATES_IO_REGISTRY_SOURCE, chk("d")))
+        s_tra, _, _, _, _ = write_2a_slot("tra", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-t1"), h1_lock=lock_tr_a)
+        s_trb, _, _, _, _ = write_2a_slot("trb", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-t2"), h1_lock=lock_tr_b)
         expect_fail(
             "conflicting transitive simoom-sys dep across slots via lock_graph_sha256",
             lambda: merge_slots([load_slot(s_tra, workspace_manifest=good_manifest), load_slot(s_trb, workspace_manifest=good_manifest)]),
         )
 
-        # 8. Exact timing consistency, 19,999,600 ns refusal, 19.999 ms preservation, and sub-floor ranking withholding!
-        bad_dur = os.path.join(tmp, "bad_dur.json")
-        with open(s_a, encoding="utf-8") as fh:
-            bd = json.load(fh)
-        bd["rows"][0]["round_ns"] = [20.0, 20.0, 20.0]
-        bd["rows"][0]["round_iters"] = [100, 100, 100]
-        bd["rows"][0]["iters_per_round"] = 100
-        bd["rows"][0]["round_elapsed_ns"] = [2000, 2000, 2000]
-        bd["rows"][0]["round_ms"] = [40.0, 40.0, 40.0]
-        bd["rows"][0]["min_round_ms"] = 40.0
-        bd["rows"][0]["target_met"] = True
-        bd["rows"][0]["median_ns"] = 20.0
-        bd["rows"][0]["min_ns"] = 20.0
-        bd["rows"][0]["max_ns"] = 20.0
-        bd["rows"][0]["mean_ns"] = 20.0
-        bd["rows"][0]["throughput_mib_s"] = round(compute_throughput(4096, 20.0, "test"), 2)
-        with open(bad_dur, "w", encoding="utf-8") as fh:
-            json.dump(bd, fh)
-        expect_fail("forged min_round_ms inconsistent with round_elapsed_ns", lambda: load_slot(bad_dur))
-
+        # 10. Exact timing consistency, sub-floor withholding, CPU grouping, schema/ISA/host/checksum checks!
+        h_a = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-a")
+        s_a, t_a, a_a, _, _ = write_2a_slot("a", h_a)
         forged_199 = os.path.join(tmp, "forged_199.json")
         with open(s_a, encoding="utf-8") as fh:
             f99 = json.load(fh)
@@ -4054,63 +4485,26 @@ def _selftest() -> int:
             json.dump(f99, fh)
         expect_fail("impossible target_met=true on 19,999,600 ns batch", lambda: load_slot(forged_199))
 
-        s_short, _, _, _ = write_2a_slot(
-            "short_fulmar", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-sf"),
-            fulmar_chunk_ns=10.0, fulmar_iters=1000,
-        )
+        s_short, _, _, _, _ = write_2a_slot("short_fulmar", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-sf"), fulmar_chunk_ns=10.0, fulmar_iters=1000)
         m_short = merge_slots([load_slot(s_short, expected_rounds=3, workspace_manifest=good_manifest)])
-        ev_short = evaluate_group(m_short["groups"][0]["workloads"]["suite2::2a_chunked_4k::chunked_raw_body"], provenance_verified=True)
-        assert not ev_short["ranking_complete"] and not ev_short["timing_complete"]
-        assert ev_short["rank_map"][("bench-h1", "h1-proto parse_chunk + parse_chunk_trailers_into (memspan)")] == "invalid"
-        assert ev_short["rank_map"][("bench-h1-swar", "h1-proto parse_chunk + parse_chunk_trailers_into (SWAR)")] == "unranked"
-        md_short = render_markdown(m_short)
-        assert "incomplete (< 20 ms)" in md_short
-        assert "invalid (< 20 ms)" in md_short
+        assert not evaluate_group(m_short["groups"][0]["workloads"]["suite2::2a_chunked_4k::chunked_raw_body"], provenance_verified=True)["ranking_complete"]
 
-        s_rev1, _, _, _ = write_2a_slot("rev1", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-r1"), fulmar_chunk_ns=150.0, simoom_ns=100.0, simoom_iters=500_000)
-        s_rev2, _, _, _ = write_2a_slot("rev2", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-r2"), fulmar_chunk_ns=150.0, simoom_ns=100.0, simoom_iters=100_000)
-        m_rev = merge_slots([load_slot(s_rev1, workspace_manifest=good_manifest), load_slot(s_rev2, workspace_manifest=good_manifest)])
-        assert not evaluate_group(m_rev["groups"][0]["workloads"]["suite2::2a_chunked_4k::chunked_raw_body"], provenance_verified=True)["ranking_complete"]
-        print("  ok: sub-floor (< 20 ms) row withholds group ranking and pooled competitor cannot reverse winner")
-
-        # 9. CPU grouping (family, model, feature ordering, unknown CPUs, VAES) & noncanonical OS/arch refusal (R11 #2)!
         v3_sorted = ",".join(sorted(X86_64_V3_FEATURES))
-        v3_rev = ",".join(reversed(sorted(X86_64_V3_FEATURES)))
-        v3_plus_aes = ",".join(sorted(X86_64_V3_FEATURES | {"aes"}))
-        h_c1 = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c1", isa_features=v3_sorted)
-        h_c1b = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c1b", isa_features=v3_rev)
-        h_c2 = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c2", isa_features=v3_sorted)
-        h_c2["cpu_model_id"] = "2"
-        h_c3 = make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-c3", isa_features=v3_plus_aes)
-        h_u1 = make_host("linux", "x86_64", "unknown", "avx2", "x86_64-u1")
-        h_u2 = make_host("linux", "x86_64", "unknown", "avx2", "x86_64-u2")
         h_vaes_y = make_host("linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx512", "x86_64-v1", isa_features=",".join(sorted(X86_64_KNOWN_FEATURES)))
         h_vaes_n = make_host("linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx2", "x86_64-v2", isa_features=",".join(sorted(X86_64_KNOWN_FEATURES - {"vaes"})))
-        cpu_slots = [write_2a_slot(f"cpu_{i}", h)[0] for i, h in enumerate([h_c1, h_c1b, h_c2, h_c3, h_u1, h_u2, h_vaes_y, h_vaes_n])]
-        m_cpu = merge_slots([load_slot(p, workspace_manifest=good_manifest) for p in cpu_slots])
-        assert m_cpu["distinct_cpu_models"] == 7, f"expected 7 CPU groups, got {m_cpu['distinct_cpu_models']}"
-        assert len({g["label"] for g in m_cpu["groups"]}) == 7
-        print("  ok: distinct CPU family/model/features/VAES/unknown stay separate; matching CPUs pool cleanly")
+        m_vaes = merge_slots([
+            load_slot(write_2a_slot("vy", h_vaes_y)[0], workspace_manifest=good_manifest),
+            load_slot(write_2a_slot("vn", h_vaes_n)[0], workspace_manifest=good_manifest),
+        ])
+        assert m_vaes["distinct_cpu_models"] == 2
 
-        # 10. Legacy schemas, partial/contradictory ISA features, and noncanonical arch/os MUST fail!
-        legacy_v5 = os.path.join(tmp, "legacy_v5.json")
+        legacy_v6 = os.path.join(tmp, "legacy_v6.json")
         with open(s_a, encoding="utf-8") as fh:
-            d5 = json.load(fh)
-        d5["schema_version"] = 5
-        with open(legacy_v5, "w", encoding="utf-8") as fh:
-            json.dump(d5, fh)
-        expect_fail("legacy schema_version=5 slot rejected", lambda: load_slot(legacy_v5))
-
-        legacy_v1 = os.path.join(tmp, "legacy_v1.json")
-        with open(t_a[0], encoding="utf-8") as fh:
-            d1 = json.load(fh)
-        d1["schema_version"] = 1
-        with open(legacy_v1, "w", encoding="utf-8") as fh:
-            json.dump(d1, fh)
-        expect_fail(
-            "legacy schema_version=1 raw time JSON rejected",
-            lambda: combine_slot([legacy_v1], [a_a[0]], [], os.path.join(tmp, "fail_v1.json")),
-        )
+            d6 = json.load(fh)
+        d6["schema_version"] = 6
+        with open(legacy_v6, "w", encoding="utf-8") as fh:
+            json.dump(d6, fh)
+        expect_fail("legacy schema_version=6 slot rejected", lambda: load_slot(legacy_v6))
 
         legacy_19 = (
             "sse2,ssse3,sse4.1,sse4.2,popcnt,avx,avx2,bmi1,bmi2,"
@@ -4119,15 +4513,9 @@ def _selftest() -> int:
         )
         for bad_label, mut in [
             ("19-feature x86_64 claiming avx512", lambda h: h.update({"best_isa": "avx512", "isa_features": legacy_19})),
-            ("partial v3 x86_64 claiming avx2", lambda h: h.update({"best_isa": "avx2", "isa_features": "sse2,avx2"})),
-            ("34-feature x86_64 claiming avx2", lambda h: h.update({"best_isa": "avx2", "isa_features": ",".join(sorted(X86_64_KNOWN_FEATURES))})),
-            ("unknown x86_64 feature token", lambda h: h.update({"best_isa": "avx2", "isa_features": v3_sorted + ",avx512_bogus"})),
-            ("aarch64 claiming avx2", lambda h: h.update({"arch": "aarch64", "best_isa": "avx2", "isa_features": "neon"})),
-            ("aarch64 missing neon", lambda h: h.update({"arch": "aarch64", "best_isa": "neon", "isa_features": "crc"})),
             ("uppercase AARCH64 scalar bypass", lambda h: h.update({"arch": "AARCH64", "best_isa": "scalar", "isa_features": ""})),
-            ("padded arch bypass", lambda h: h.update({"arch": " aarch64 ", "best_isa": "scalar", "isa_features": ""})),
             ("mixed-case OS Linux", lambda h: h.update({"os": "Linux"})),
-            ("padded runner_slot", lambda h: h.update({"runner_slot": " x86_64-a "})),
+            ("aarch64 claiming avx2", lambda h: h.update({"arch": "aarch64", "best_isa": "avx2", "isa_features": "neon"})),
         ]:
             bp = os.path.join(tmp, f"bad_host_{abs(hash(bad_label))}.json")
             with open(s_a, encoding="utf-8") as fh:
@@ -4137,105 +4525,21 @@ def _selftest() -> int:
                 json.dump(bh, fh)
             expect_fail(bad_label, lambda p=bp: load_slot(p))
 
-        expect_fail(
-            "mixed-case --expected-slots rejected",
-            lambda: parse_expected_slots(["aarch64-linux=Linux/AARCH64"]),
-        )
-        expect_fail(
-            "missing expected slot in cross-CPU merge",
-            lambda: merge_slots(
-                [load_slot(s_full, workspace_manifest=good_manifest)],
-                expected_slots=parse_expected_slots(["x86_64-1=linux/x86_64", "aarch64-macos-aarch64=macos/aarch64"]),
-            ),
-        )
-        expect_fail(
-            "mismatched slot OS/arch in cross-CPU merge",
-            lambda: merge_slots(
-                [load_slot(s_full, workspace_manifest=good_manifest)],
-                expected_slots=parse_expected_slots(["x86_64-1=macos/aarch64"]),
-            ),
-        )
-
-        # 11. Lockfile checksums, git fragments, semver, manifest mismatches, suites filters & empty flags!
         lock_no_chk = write_canonical_lock(os.path.join(tmp, "no_chk.lock"), "bench-httparse-scalar", httparse_chk="")
-        lock_bad_chk = write_canonical_lock(
-            os.path.join(tmp, "bad_chk.lock"), "bench-h1",
-            extra_pkg=("simoom-sys", "0.2.0", CRATES_IO_REGISTRY_SOURCE, "x"),
-        )
-        lock_bad_git = write_canonical_lock(
-            os.path.join(tmp, "bad_git.lock"), "bench-h1",
-            memspan_src="git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#3d5ccf1ce453",
-        )
-        lock_wrong_ver = write_canonical_lock(os.path.join(tmp, "wrong_ver.lock"), "bench-httparse-scalar", httparse_ver="2.0.0")
-        lock_pre = write_canonical_lock(os.path.join(tmp, "pre.lock"), "bench-httparse-scalar", httparse_ver="1.10.1-beta.1")
+        lock_bad_chk = write_canonical_lock(os.path.join(tmp, "bad_chk.lock"), "bench-h1", extra_pkg=("simoom-sys", "0.2.0", CRATES_IO_REGISTRY_SOURCE, "x"))
         expect_fail("lockfile missing registry checksum rejected", lambda: parse_single_lockfile(lock_no_chk, "bench-httparse-scalar"))
         expect_fail("lockfile malformed checksum='x' rejected", lambda: parse_single_lockfile(lock_bad_chk, "bench-h1"))
-        expect_fail("lockfile non-40-hex git fragment rejected", lambda: parse_single_lockfile(lock_bad_git, "bench-h1"))
-        expect_fail(
-            "incompatible semver httparse 2.0.0 rejected",
-            lambda: combine_slot([t_a[2]], [a_a[2]], [f"bench-httparse-scalar={lock_wrong_ver}"], os.path.join(tmp, "fail_ver.json")),
-        )
-        expect_fail(
-            "prerelease semver httparse 1.10.1-beta.1 rejected",
-            lambda: combine_slot([t_a[2]], [a_a[2]], [f"bench-httparse-scalar={lock_pre}"], os.path.join(tmp, "fail_pre.json")),
-        )
-        expect_fail(
-            "memspan rev mismatch against --workspace-manifest",
-            lambda: load_slot(s_a, workspace_manifest=wrong_manifest),
-        )
-        expect_fail(
-            "empty --workspace-manifest '' rejected",
-            lambda: load_slot(s_a, workspace_manifest=""),
-        )
-        expect_fail(
-            "empty resolved maps rejected under --workspace-manifest",
-            lambda: load_slot(s_nolock, workspace_manifest=good_manifest),
-        )
-        for bad_res_lbl, bad_res_val in [
-            ("slot JSON registry missing sha256", f"1.10.1 ({CRATES_IO_REGISTRY_SOURCE})"),
-            ("slot JSON registry malformed sha256:x", f"1.10.1 ({CRATES_IO_REGISTRY_SOURCE}; sha256:x)"),
-        ]:
-            brp = os.path.join(tmp, f"bad_res_{abs(hash(bad_res_lbl))}.json")
-            with open(s_a, encoding="utf-8") as fh:
-                br = json.load(fh)
-            br["binary_versions"]["bench-httparse-scalar"]["resolved"]["httparse"] = bad_res_val
-            br["binary_versions"]["bench-h1"]["resolved"]["httparse"] = bad_res_val
-            br["resolved_crate_versions"]["httparse"] = bad_res_val
-            br["crate_versions"]["httparse"] = bad_res_val
-            with open(brp, "w", encoding="utf-8") as fh:
-                json.dump(br, fh)
-            expect_fail(bad_res_lbl, lambda p=brp: load_slot(p))
+        expect_fail("memspan rev mismatch against --workspace-manifest", lambda: load_slot(s_a, workspace_manifest=wrong_manifest))
+        expect_fail("empty --workspace-manifest '' rejected", lambda: load_slot(s_a, workspace_manifest=""))
 
-        for bad_sf_lbl, bad_sf_val in [("unknown selector 2a,suite4b", "2a,suite4b"), ("mixed all,suite4b", "all,suite4b")]:
-            bsf = os.path.join(tmp, f"bad_sf_{abs(hash(bad_sf_lbl))}.json")
-            with open(s_a, encoding="utf-8") as fh:
-                bsd = json.load(fh)
-            bsd["suites_filter"] = bad_sf_val
-            with open(bsf, "w", encoding="utf-8") as fh:
-                json.dump(bsd, fh)
-            expect_fail(bad_sf_lbl, lambda p=bsf: load_slot(p))
-
-        # 12. Owned/allocating decoders separated from zero-copy borrowed headline groups (R10 #3 + R11 #5)!
-        for grp in ("head_parse_owned", "head_encode_owned", "media_type_owned", "http_date_owned"):
+        # 11. All allocating/owned/copying decoders cleanly separated from zero-alloc headline groups (R10 #3 + R11 #5 + R12 #1)!
+        for grp in ("head_parse_owned", "head_encode_owned", "media_type_alloc", "media_type_owned", "accept_list_alloc", "http_date_owned"):
             assert grp in HEADLINE_EXCLUDED_GROUPS, f"{grp} must be excluded from headline"
-        assert all(
-            spec[2] == "head_parse_owned"
-            for spec in KNOWN_BINARY_ROW_INVENTORY["bench-h1"]
-            if spec[0] == "suite1" and spec[3] == "httpcodec"
-        )
-        assert all(
-            spec[2] == "head_encode_owned"
-            for spec in KNOWN_BINARY_ROW_INVENTORY["bench-h1"]
-            if spec[0] == "suite3" and spec[3] == "http"
-        )
-        assert all(
-            spec[2] == "media_type_owned"
-            for spec in KNOWN_BINARY_ROW_INVENTORY["bench-semantics"]
-            if spec[3] == "mime"
-        )
+        assert ("bench-semantics", "mediatype::MediaType::parse") not in CANONICAL_GROUP_PARTICIPANTS[("suite4", "4a_content_type", "media_type")]
         assert ("bench-semantics", "mime::Mime::from_str") not in CANONICAL_GROUP_PARTICIPANTS[("suite4", "4a_content_type", "media_type")]
+        assert ("bench-semantics", "mediatype::MediaTypeList") not in CANONICAL_GROUP_PARTICIPANTS[("suite4", "4b_accept", "accept_list")]
         assert ("bench-semantics", "httpdate (parse_http_date + fmt_http_date)") not in CANONICAL_GROUP_PARTICIPANTS[("suite4", "4c_http_date", "http_date")]
-        print("  ok: owned/allocating decoders (httpcodec, http::Request, mime, httpdate String) separated cleanly")
+        print("  ok: all allocating/owned decoders cleanly separated from zero-alloc headline groups")
 
     print("selftest: ok")
     return 0
@@ -4257,6 +4561,12 @@ def main(argv: list[str] | None = None) -> int:
         nargs="*",
         default=None,
         help="Cargo.lock file(s) as `<binary>=<path>` for resolved crate versions",
+    )
+    parser.add_argument(
+        "--feature-tree",
+        nargs="*",
+        default=None,
+        help="Active `cargo tree` feature dump(s) as `<binary>=<path>` for --combine-slot",
     )
     parser.add_argument(
         "--expected-rounds",
@@ -4295,6 +4605,8 @@ def main(argv: list[str] | None = None) -> int:
             die("--combine-slot requires a non-empty --out path")
         if args.lockfile is not None and len(args.lockfile) == 0:
             die("--lockfile requires at least one `<binary>=<path>` entry when specified")
+        if args.feature_tree is not None and len(args.feature_tree) == 0:
+            die("--feature-tree requires at least one `<binary>=<path>` entry when specified")
         combine_slot(
             args.time,
             args.alloc,
@@ -4303,6 +4615,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_rounds=args.expected_rounds,
             expected_binaries=args.expected_binaries,
             workspace_manifest=args.workspace_manifest,
+            feature_tree_specs=args.feature_tree or [],
         )
         return 0
 

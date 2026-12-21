@@ -88,6 +88,14 @@ jobs:
             echo "::error::--best-isa override accepted contradictory ISA value"
             exit 1
           fi
+          if cargo run --manifest-path "ecosystem-bench/bench-qpack/Cargo.toml" --bin "bench_qpack_time" -- --git-sha 000000000000 --list >/dev/null 2>&1; then
+            echo "::error::--git-sha override accepted contradictory Git revision"
+            exit 1
+          fi
+          if cargo run --manifest-path "ecosystem-bench/bench-qpack/Cargo.toml" --bin "bench_qpack_time" -- --rustc "rustc 0.0.0 (fake)" --list >/dev/null 2>&1; then
+            echo "::error::--rustc override accepted contradictory compiler version"
+            exit 1
+          fi
 
           assert_absent() {
             local pattern="$1"
@@ -179,14 +187,18 @@ jobs:
           pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack)
           pkg_count="${#pkgs[@]}"
           lock_files=()
+          tree_files=()
 
           # Phase 1: build every isolated binary before any timing sample is collected.
           for pkg in "${pkgs[@]}"; do
             manifest="ecosystem-bench/${pkg}/Cargo.toml"
+            base="${pkg//-/_}"
             echo "::group::build ${pkg} (release fat LTO)"
             cargo build --release --manifest-path "$manifest" --bins
+            cargo tree --locked -e normal --prefix none --format '{p} | {f}' --manifest-path "$manifest" > "raw-json/${base}_tree.txt"
             echo "::endgroup::"
             lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
+            tree_files+=("${pkg}=raw-json/${base}_tree.txt")
           done
 
           # Verify feature isolation and scalar Pico backend on the exact resolved builds.
@@ -255,6 +267,7 @@ jobs:
             --time "${time_files[@]}" \
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
+            --feature-tree "${tree_files[@]}" \
             --out "$slot_json"
           python3 ci/ecosystem_bench.py \
             --expected-rounds "$BENCH_ROUNDS" \
@@ -328,14 +341,18 @@ jobs:
           pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack)
           pkg_count="${#pkgs[@]}"
           lock_files=()
+          tree_files=()
 
           # Phase 1: build every isolated binary before any timing sample is collected.
           for pkg in "${pkgs[@]}"; do
             manifest="ecosystem-bench/${pkg}/Cargo.toml"
+            base="${pkg//-/_}"
             echo "::group::build ${pkg} (release fat LTO)"
             cargo build --release --manifest-path "$manifest" --bins
+            cargo tree --locked -e normal --prefix none --format '{p} | {f}' --manifest-path "$manifest" > "raw-json/${base}_tree.txt"
             echo "::endgroup::"
             lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
+            tree_files+=("${pkg}=raw-json/${base}_tree.txt")
           done
 
           # Verify feature isolation on the exact resolved builds.
@@ -403,6 +420,7 @@ jobs:
             --time "${time_files[@]}" \
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
+            --feature-tree "${tree_files[@]}" \
             --out "$slot_json"
           python3 ci/ecosystem_bench.py \
             --expected-rounds "$BENCH_ROUNDS" \

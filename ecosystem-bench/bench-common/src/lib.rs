@@ -11,8 +11,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// Raw per-binary JSON schema version (v2: exact 34-feature x86_64 / aarch64 ISA detection).
-const SCHEMA_VERSION: u32 = 2;
+/// Raw per-binary JSON schema version (v3: build-time provenance + exact 34-feature ISA detection).
+const SCHEMA_VERSION: u32 = 3;
 /// Target wall-clock duration per calibrated timing batch (>= 50 ms).
 const TARGET_BATCH: Duration = Duration::from_millis(55);
 /// Minimum acceptable duration for a calibrated timing round.
@@ -403,14 +403,48 @@ pub fn gather_host_info(
     None => detected_best,
   };
 
-  let rustc_version = rustc_override
-    .or_else(|| run_cmd_stdout("rustc", &["--version"]).map(|s| s.trim().to_string()))
-    .unwrap_or_else(|| String::from("unknown"));
-  let git_sha = git_sha_override
-    .or_else(|| {
-      run_cmd_stdout("git", &["rev-parse", "--short=12", "HEAD"]).map(|s| s.trim().to_string())
-    })
-    .unwrap_or_else(|| String::from("unknown"));
+  let compiled_rustc = option_env!("BENCH_BUILD_RUSTC")
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+  let rustc_version = match (rustc_override, compiled_rustc) {
+    (Some(ov), Some(cr)) => {
+      if ov.trim() != cr {
+        return Err(format!(
+          "--rustc `{ov}` disagrees with build-time compiler `{cr}`"
+        ));
+      }
+      cr.to_string()
+    }
+    (None, Some(cr)) => cr.to_string(),
+    (Some(ov), None) => ov.trim().to_string(),
+    (None, None) => run_cmd_stdout("rustc", &["--version"])
+      .map(|s| s.trim().to_string())
+      .unwrap_or_else(|| String::from("unknown")),
+  };
+
+  let compiled_sha = option_env!("BENCH_BUILD_GIT_SHA")
+    .map(str::trim)
+    .filter(|s| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+  let git_sha = match (git_sha_override, compiled_sha) {
+    (Some(ov), Some(cs)) => {
+      let trimmed = ov.trim();
+      let valid_hex = (7..=40).contains(&trimmed.len())
+        && trimmed
+          .bytes()
+          .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+      if !valid_hex || !cs.starts_with(trimmed) {
+        return Err(format!(
+          "--git-sha `{ov}` disagrees with build-time Git revision `{cs}`"
+        ));
+      }
+      trimmed.to_string()
+    }
+    (None, Some(cs)) => cs[..12].to_string(),
+    (Some(ov), None) => ov.trim().to_string(),
+    (None, None) => run_cmd_stdout("git", &["rev-parse", "--short=12", "HEAD"])
+      .map(|s| s.trim().to_string())
+      .unwrap_or_else(|| String::from("unknown")),
+  };
   let runner_slot =
     slot_override.unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
 
