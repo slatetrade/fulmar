@@ -588,19 +588,17 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[inline(always)]
   fn skip_tchar(self, bytes: &[u8]) -> usize {
-    if matches!(
-      self.0.kind(),
-      memspan::TierKind::Avx2 | memspan::TierKind::Avx512
-    ) {
+    if self.0.kind() == memspan::TierKind::Avx2 {
       if bytes.len() < MEMSPAN_SCAN_MIN {
         return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
       }
       return self.0.skip_tchar(bytes);
     }
-    // Tiers without fast 32/64-byte `vpshufb + vpmovmskb` (ARM64 NEON
-    // 2-register `vqtbl2q_u8` + cross-domain `fmov`, x86 baseline SSE2
-    // 21-compare chain) peel short header names through the 4× `TCHAR_LUT`
-    // prefix and enter SIMD only when a token exceeds `TCHAR_LUT_PEEL` bytes.
+    // Tiers where short 4–16 B header names pay more for SIMD setup than a 4×
+    // `TCHAR_LUT` loop (AVX-512 64-byte ZMM unaligned load + `kmovq`, ARM64
+    // NEON 2-register `vqtbl2q_u8` + cross-domain `fmov`, baseline SSE2
+    // 21-compare chain) peel `TCHAR_LUT_PEEL` bytes first and enter SIMD only
+    // when a token exceeds that prefix.
     let Some((prefix, tail)) = bytes.split_first_chunk::<TCHAR_LUT_PEEL>() else {
       return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
     };
@@ -617,6 +615,26 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[inline(always)]
   fn skip_field_content(self, bytes: &[u8]) -> usize {
+    if self.0.kind() == memspan::TierKind::Avx512 {
+      // Undelimited strict-head value scans pass the entire remaining head
+      // buffer (`>= 64 B`) while most values end at `\r\n` within 64 bytes.
+      // Peel 64 bytes in 64-bit SWAR to skip ZMM load/mask setup on typical
+      // values, while handing long values (`Authorization`, `Cookie`) straight
+      // to 64-byte AVX-512.
+      let Some((prefix, tail)) = bytes.split_first_chunk::<AVX512_FIELD_CONTENT_PEEL>() else {
+        return skip_field_content_swar(bytes);
+      };
+      let head_run = skip_field_content_swar(prefix);
+      if head_run < AVX512_FIELD_CONTENT_PEEL {
+        return head_run;
+      }
+      let tail_run = if tail.len() < MEMSPAN_SCAN_MIN {
+        skip_field_content_swar(tail)
+      } else {
+        self.0.skip_field_content(tail)
+      };
+      return AVX512_FIELD_CONTENT_PEEL.wrapping_add(tail_run);
+    }
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return skip_field_content_swar(bytes);
     }
@@ -756,9 +774,16 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
 #[cfg(feature = "memspan")]
 const MEMSPAN_SCAN_MIN: usize = 16;
 
+/// Leading bytes peeled through 64-bit SWAR before `Avx512` strict-head value
+/// scans enter `memspan::Scanner::skip_field_content`, keeping typical `< 64 B`
+/// header values out of 64-byte ZMM load/mask setup while preserving full
+/// AVX-512 throughput on long values (`Authorization`, `Cookie`).
+#[cfg(feature = "memspan")]
+const AVX512_FIELD_CONTENT_PEEL: usize = 64;
+
 /// Leading bytes peeled through the 4× `TCHAR_LUT` scanner before entering
-/// `memspan::Scanner::skip_tchar` on tiers without fast `vpshufb + vpmovmskb`
-/// (NEON 2-register `vqtbl2q_u8` and baseline SSE2).
+/// `memspan::Scanner::skip_tchar` on non-AVX2 tiers (AVX-512, NEON, baseline
+/// SSE2, and scalar/Wasm).
 #[cfg(feature = "memspan")]
 const TCHAR_LUT_PEEL: usize = 32;
 
@@ -1630,28 +1655,38 @@ mod tests {
 
     struct Probe<'a>(&'a [u8]);
     impl WithScan for Probe<'_> {
-      type Output = (usize, usize, Option<usize>, Option<usize>);
+      type Output = (
+        usize,
+        usize,
+        Result<(), usize>,
+        Option<usize>,
+        Option<usize>,
+      );
 
       #[inline(always)]
       fn call<S: Scan>(self, scan: S) -> Self::Output {
         (
           scan.skip_tchar(self.0),
           scan.skip_field_content(self.0),
+          scan.validate_field_value(self.0),
           scan.find_byte(self.0, b':'),
           scan.find_cr_or_lf(self.0),
         )
       }
     }
 
-    // Exercise every length and stop offset across 16/32/48/64-byte peel and
-    // SIMD boundaries on both `dispatch` and `dispatch_baseline`.
+    // Exercise every length and stop offset across 16/32/48/64/128-byte peel
+    // and SIMD boundaries on both `dispatch` and `dispatch_baseline`.
     for len in [
-      0usize, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 80,
+      0usize, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 80, 127, 128, 129,
     ] {
-      let mut buf = [b'a'; 80];
+      let mut buf = [b'a'; 129];
       let slice = &buf[..len];
-      assert_eq!(dispatch(Probe(slice)), (len, len, None, None));
-      assert_eq!(dispatch_baseline(Probe(slice)), (len, len, None, None));
+      assert_eq!(dispatch(Probe(slice)), (len, len, Ok(()), None, None));
+      assert_eq!(
+        dispatch_baseline(Probe(slice)),
+        (len, len, Ok(()), None, None)
+      );
       for pos in [
         0usize,
         1,
@@ -1665,6 +1700,8 @@ mod tests {
         49,
         63,
         64,
+        65,
+        127,
         len.saturating_sub(1),
       ] {
         if pos >= len {
@@ -1674,9 +1711,10 @@ mod tests {
           buf[..len].fill(b'a');
           buf[pos] = stop;
           let expected_fc = if stop == b':' { len } else { pos };
+          let expected_val = if stop == b':' { Ok(()) } else { Err(pos) };
           let expected_colon = (stop == b':').then_some(pos);
           let expected_eol = matches!(stop, b'\r' | b'\n').then_some(pos);
-          let expected = (pos, expected_fc, expected_colon, expected_eol);
+          let expected = (pos, expected_fc, expected_val, expected_colon, expected_eol);
           assert_eq!(
             dispatch(Probe(&buf[..len])),
             expected,
