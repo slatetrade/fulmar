@@ -129,6 +129,27 @@ fn retired_compaction_fin_before_promise_and_credit_renewal_after_cancel() {
   let total = (MAX_TRACKED_PUSHES as u64) + 20;
   assert_eq!(server.accept_peer_max_push_id(total), Ok(true));
 
+  // Push 0 and Push 1 on server: promise, transmit, stream/cancel, and retire
+  // so server.retired_below advances alongside client.retired_below.
+  server.queue_server_promise(req, 0, fp).unwrap();
+  server.ack_queued_promise(req);
+  assert_eq!(
+    server.record_server_push_stream(0, StreamId::new(3)),
+    Ok(PushStreamOutcome::Opened)
+  );
+  assert!(server.finish_stream_binding(false, StreamId::new(3)));
+  assert_eq!(server.retired_below(), 1);
+  server.queue_server_promise(req, 1, fp).unwrap();
+  server.ack_queued_promise(req);
+  assert_eq!(
+    server.mark_cancelled(false, 1, true, false),
+    Ok(CancelOutcome {
+      bound_stream: None,
+      newly_cancelled: true,
+    })
+  );
+  assert_eq!(server.retired_below(), 2);
+
   // Push 0 on client: stream arrives and FINishes BEFORE its first PUSH_PROMISE!
   // Must NOT retire early and must still deliver PUSH_PROMISE(0) when it arrives.
   client

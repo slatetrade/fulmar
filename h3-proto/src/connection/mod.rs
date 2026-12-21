@@ -5170,26 +5170,6 @@ where
     }
   }
 
-  /// Records `id`'s abort into the dedicated reset channel (`RESET_STREAM`, and
-  /// `STOP_SENDING` too when `stop` is true, e.g. capacity cancellation per RFC 9114
-  /// §4.1.1) and purges the stream's already-queued ordinary transmits
-  /// ([`Existing(id)`](StreamKind::Existing) DATA/FIN, freeing held bodies) from the
-  /// byte [`TxRing`], so no stale same-stream transmit is ever yielded once the stream
-  /// is reset (RFC 9114 §4.1.2). The abort itself is emitted LATER, directly from the
-  /// channel by [`poll_transmit`](Self::poll_transmit) — never from the byte ring — so
-  /// it can never be ring-slot-gated, dropped, or stranded behind a held front
-  /// transmit. The purge is therefore DECOUPLED from the abort: it only drops stale
-  /// DATA and neither gates nor is gated by emission.
-  ///
-  /// Requires NO existing [`StreamStore`] entry — the capacity backstop's at-capacity
-  /// stream was never inserted, yet must still be aborted on the wire; its purge drops
-  /// any bound `OpenRequest` suffix (or no-ops if none was queued). Callers do their
-  /// own slot bookkeeping first, so the recorded entry is marked already-reconciled.
-  /// A no-op when already `Failed` (a reset is moot — a stale
-  /// `RESET_STREAM` must not follow the terminal `ConnError`). Recording is deduped by
-  /// id (FIRST code wins); a full channel is pathological (`RESET_CAP` distinct
-  /// undrained resets), so the connection fails closed ([`H3Error::ExcessiveLoad`])
-  /// rather than silently dropping the abort.
   /// Purges queued transmits for `id` from `self.tx`, reconciling any
   /// already-completed or discarded outbound `PUSH_PROMISE` frames on `id` and
   /// withdrawing any dependent outbound push streams whose sole promise was
@@ -5232,7 +5212,7 @@ where
             .and_then(|ex| ex.push.as_deref_mut())
           {
             push.finish_orphaned_push_stream(orphaned.push_id, ps.purged_unstarted_preamble);
-            if !ps.purged_unstarted_preamble && !self.pending_resets.contains(bound_sid) {
+            if !self.phase.is_failed() && !self.pending_resets.contains(bound_sid) {
               push.queue_abort(bound_sid, false);
             }
           }
@@ -5242,6 +5222,26 @@ where
     summary.purged_uncompleted
   }
 
+  /// Records `id`'s abort into the dedicated reset channel (`RESET_STREAM`, and
+  /// `STOP_SENDING` too when `stop` is true, e.g. capacity cancellation per RFC 9114
+  /// §4.1.1) and purges the stream's already-queued ordinary transmits
+  /// ([`Existing(id)`](StreamKind::Existing) DATA/FIN, freeing held bodies) from the
+  /// byte [`TxRing`], so no stale same-stream transmit is ever yielded once the stream
+  /// is reset (RFC 9114 §4.1.2). The abort itself is emitted LATER, directly from the
+  /// channel by [`poll_transmit`](Self::poll_transmit) — never from the byte ring — so
+  /// it can never be ring-slot-gated, dropped, or stranded behind a held front
+  /// transmit. The purge is therefore DECOUPLED from the abort: it only drops stale
+  /// DATA and neither gates nor is gated by emission.
+  ///
+  /// Requires NO existing [`StreamStore`] entry — the capacity backstop's at-capacity
+  /// stream was never inserted, yet must still be aborted on the wire; its purge drops
+  /// any bound `OpenRequest` suffix (or no-ops if none was queued). Callers do their
+  /// own slot bookkeeping first, so the recorded entry is marked already-reconciled.
+  /// A no-op when already `Failed` (a reset is moot — a stale
+  /// `RESET_STREAM` must not follow the terminal `ConnError`). Recording is deduped by
+  /// id (FIRST code wins); a full channel is pathological (`RESET_CAP` distinct
+  /// undrained resets), so the connection fails closed ([`H3Error::ExcessiveLoad`])
+  /// rather than silently dropping the abort.
   fn enqueue_stream_reset(&mut self, id: StreamId, code: u64, stop: bool)
   where
     TxBuf: AsMut<[u8]>,

@@ -809,13 +809,6 @@ struct TxMeta {
   tombstone: bool,
   /// See the heap-tier [`TxMeta::setup_role`].
   setup_role: Option<StreamRole>,
-  /// Whether this slot carries an outbound server `PUSH_PROMISE` frame on a
-  /// request stream (cleared once acknowledged on wire or purged on reset).
-  is_push_promise: bool,
-  /// Whether this slot carries the leading `[0x01][push_id]` preamble of an
-  /// outbound server push stream (used to tell whether zero bytes reached QUIC
-  /// when a dependent push stream is withdrawn).
-  is_push_preamble: bool,
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]

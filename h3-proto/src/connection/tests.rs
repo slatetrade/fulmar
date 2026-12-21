@@ -18132,14 +18132,28 @@ fn server_push_r2_orphan_withdrawal_post_goaway_dup_fin_before_promise_and_event
   server.open_push_stream(StreamId::new(15), 0).unwrap();
   // Before poll_transmit runs, peer resets req_id -> queued promise AND dependent push stream withdrawn!
   server.handle_stream_reset(req_id, H3Error::RequestCancelled.code());
-  // No push stream bytes for 15 should be transmitted; push_id 0 is no longer promised.
+  // No push stream bytes for 15 should be transmitted, stream 15 gets RESET_STREAM
+  // so the already-opened QUIC uni stream is not leaked, and push_id 0 is unpromised.
+  let mut saw_push_reset = false;
   while let Some(tx) = server.poll_transmit() {
     assert_ne!(
       tx.kind(),
       StreamKind::Existing(StreamId::new(15)),
       "withdrawn dependent push stream must not transmit"
     );
+    if tx.kind()
+      == (StreamKind::ResetStream {
+        id: StreamId::new(15),
+        code: H3Error::RequestCancelled.code(),
+      })
+    {
+      saw_push_reset = true;
+    }
   }
+  assert!(
+    saw_push_reset,
+    "withdrawn dependent push stream must emit RESET_STREAM(H3_REQUEST_CANCELLED)"
+  );
   assert_eq!(server.push_stream_of(0), None);
   assert_eq!(
     server.open_push_stream(StreamId::new(19), 0),
