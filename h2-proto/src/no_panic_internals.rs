@@ -2,10 +2,15 @@
 //! `test-no-panic`, doc-hidden, and exempt from semver.
 
 use crate::{
+  continuation::{AssemblyOutput, ContinuationAssembler},
   error::{FrameError, H2Error},
-  frame::{self, FrameHeader, PrioritySpec, RawFrame, Settings},
+  frame::{self, ContinuationFrame, FrameHeader, HeadersFrame, PrioritySpec, RawFrame, Settings},
   hpack,
   stream_id::StreamId,
+  validate::{
+    HeaderValidator, MessageKind, ValidationConfig, ignores_content_length_for_status,
+    status_is_2xx, status_is_interim,
+  },
 };
 
 /// Forwards to [`StreamId`] construction and parity/stepping helpers.
@@ -145,4 +150,76 @@ pub fn hpack_static_lookup(index: usize, name: &[u8], value: &[u8]) -> usize {
   let n1 = hpack::static_table::find_name_value(name, value).unwrap_or(0);
   let n2 = hpack::static_table::find_name(name).unwrap_or(0);
   n0.wrapping_add(n1).wrapping_add(n2)
+}
+
+/// Forwards to bare [`ContinuationAssembler`] multi-frame reassembly and
+/// contiguity enforcement.
+#[inline]
+pub fn continuation_bare_roundtrip(
+  stream_id_raw: u32,
+  frag1: &[u8],
+  frag2: &[u8],
+  buf: &mut [u8],
+) -> usize {
+  let sid = StreamId::from_wire(stream_id_raw);
+  let mut asm = ContinuationAssembler::from_buffer(buf);
+  let Ok(h) = HeadersFrame::new(sid, frag1, true, false) else {
+    return 0;
+  };
+  if asm.push_headers(&h).is_err() {
+    return 0;
+  }
+  let Ok(c) = ContinuationFrame::new(sid, frag2, true) else {
+    return 0;
+  };
+  match asm.push_continuation(&c) {
+    Ok(AssemblyOutput::Complete(blk)) => blk.block().len(),
+    _ => 0,
+  }
+}
+
+/// Forwards to [`HeaderValidator`] streaming observation, finalization, and
+/// status helper predicates.
+#[inline]
+pub fn validate_fields_roundtrip(
+  kind_code: u8,
+  enable_connect: bool,
+  fields: &[(&[u8], &[u8])],
+) -> usize {
+  let kind = match kind_code {
+    0 => MessageKind::Request,
+    1 => MessageKind::Response,
+    2 => MessageKind::Interim,
+    3 => MessageKind::ResponseAny,
+    _ => MessageKind::Trailers,
+  };
+  let cfg = ValidationConfig::new().with_enable_connect_protocol(enable_connect);
+  let mut validator = HeaderValidator::new(kind, cfg);
+  let mut aux = 0usize;
+  for &(name, value) in fields {
+    validator.observe(name, value);
+    if status_is_interim(value).is_some() {
+      aux = aux.wrapping_add(1);
+    }
+    if status_is_2xx(value) {
+      aux = aux.wrapping_add(2);
+    }
+  }
+  match validator.finish() {
+    Ok(meta) => {
+      let cl = meta.content_length().unwrap_or(0);
+      let b = usize::from(meta.is_bodiless_response(false)).wrapping_add(usize::from(
+        ignores_content_length_for_status(
+          meta.status_code().unwrap_or(200),
+          meta.method_head(),
+          meta.is_any_connect(),
+        ),
+      ));
+      aux
+        .wrapping_add(b)
+        .wrapping_add(usize::try_from(cl & 0xff).unwrap_or(0))
+        .wrapping_add(1)
+    }
+    Err(_) => aux,
+  }
 }

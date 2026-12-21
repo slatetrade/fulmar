@@ -55,6 +55,22 @@ pub use frame::{Flags, FrameHeader, FrameType, RawFrame, Setting, Settings};
 pub mod hpack;
 pub use hpack::{HeaderField, HpackError, HuffmanMode, IndexingPolicy};
 
+// Carries its own inner `//!` module doc.
+pub mod headers;
+pub use headers::Headers;
+
+// Carries its own inner `//!` module doc.
+pub mod continuation;
+pub use continuation::{
+  AssembledBlock, AssemblyOutput, ContinuationAssembler, ContinuationError, HeadersKind,
+};
+
+// Carries its own inner `//!` module doc.
+pub mod validate;
+pub use validate::{
+  HeaderValidator, MessageKind, ValidatedMeta, ValidationConfig, ValidationError,
+};
+
 /// Shared version-independent HTTP semantics re-exported from [`http_semantics`].
 pub use http_semantics as semantics;
 

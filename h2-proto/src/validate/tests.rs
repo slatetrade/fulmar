@@ -1,0 +1,811 @@
+use super::*;
+use crate::{
+  continuation::{AssemblyOutput, ContinuationAssembler},
+  error::H2Error,
+  frame::{ContinuationFrame, HeadersFrame},
+  hpack::{Decoder, Encoder, IndexingPolicy},
+  stream_id::StreamId,
+};
+
+fn check(kind: MessageKind, fields: &[(&str, &str)]) -> Result<ValidatedMeta, ValidationError> {
+  check_with(kind, ValidationConfig::new(), fields)
+}
+
+fn check_with(
+  kind: MessageKind,
+  config: ValidationConfig,
+  fields: &[(&str, &str)],
+) -> Result<ValidatedMeta, ValidationError> {
+  let mut v = HeaderValidator::new(kind, config);
+  for &(n, val) in fields {
+    v.observe(n.as_bytes(), val.as_bytes());
+  }
+  v.finish()
+}
+
+#[test]
+fn valid_standard_requests_and_meta() {
+  let meta = check(
+    MessageKind::Request,
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "/index.html?a=1&b=2"),
+      ("accept", "*/*"),
+      ("te", "trailers"),
+    ],
+  )
+  .expect("valid GET");
+  assert!(!meta.method_head());
+  assert!(!meta.is_connect());
+  assert!(!meta.is_extended_connect());
+  assert!(!meta.is_any_connect());
+  assert_eq!(meta.status_code(), None);
+  assert_eq!(meta.content_length(), None);
+
+  // HEAD request with Content-Length.
+  let head = check(
+    MessageKind::Request,
+    &[
+      (":path", "/doc"),
+      (":scheme", "http"),
+      (":method", "HEAD"),
+      ("content-length", "0"),
+    ],
+  )
+  .expect("valid HEAD in arbitrary pseudo order");
+  assert!(head.method_head());
+  assert_eq!(head.content_length(), Some(0));
+
+  // OPTIONS * without :authority.
+  check(
+    MessageKind::Request,
+    &[(":method", "OPTIONS"), (":scheme", "http"), (":path", "*")],
+  )
+  .expect("valid OPTIONS *");
+
+  // OPTIONS * with empty Host and no :authority.
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "OPTIONS"),
+      (":scheme", "http"),
+      (":path", "*"),
+      ("host", ""),
+    ],
+  )
+  .expect("valid OPTIONS * with empty host");
+
+  // Non-http scheme allows empty :path and userinfo in :authority.
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "GET"),
+      (":scheme", "ftp"),
+      (":authority", "alice:secret@ftp.example.com:21"),
+      (":path", ""),
+      ("host", "ftp.example.com:21"),
+    ],
+  )
+  .expect("valid non-http request");
+}
+
+#[test]
+fn field_name_and_value_validity_rfc9113_8_2_1() {
+  // Uppercase regular field name rejected.
+  assert_eq!(
+    check(MessageKind::Trailers, &[("X-Upper", "ok")],).unwrap_err(),
+    ValidationError::InvalidFieldName
+  );
+  // Empty field name rejected.
+  assert_eq!(
+    check(MessageKind::Trailers, &[("", "ok")]).unwrap_err(),
+    ValidationError::InvalidFieldName
+  );
+  // Colon inside regular field name rejected.
+  assert_eq!(
+    check(MessageKind::Trailers, &[("a:b", "ok")]).unwrap_err(),
+    ValidationError::InvalidFieldName
+  );
+  // Space / CTL in regular field name rejected.
+  assert_eq!(
+    check(MessageKind::Trailers, &[("bad name", "ok")]).unwrap_err(),
+    ValidationError::InvalidFieldName
+  );
+  // Leading / trailing SP or HTAB in value rejected.
+  for bad_val in [" leading", "trailing ", "\tlead", "trail\t"] {
+    assert_eq!(
+      check(MessageKind::Trailers, &[("x-a", bad_val)]).unwrap_err(),
+      ValidationError::InvalidFieldValue
+    );
+  }
+  // NUL / CR / LF / DEL in value rejected.
+  for bad_val in [
+    &b"a\x00b"[..],
+    &b"a\rb"[..],
+    &b"a\nb"[..],
+    &b"a\x7fb"[..],
+    &b"a\x01b"[..],
+  ] {
+    let err = validate_slice(
+      MessageKind::Trailers,
+      ValidationConfig::new(),
+      &[(b"x-a", bad_val)],
+    )
+    .unwrap_err();
+    assert_eq!(err, ValidationError::InvalidFieldValue);
+    assert_eq!(err.to_h2(), H2Error::ProtocolError);
+  }
+  // Interior SP/HTAB, empty value, and obs-text (0x80..=0xFF) accepted.
+  validate_slice(
+    MessageKind::Trailers,
+    ValidationConfig::new(),
+    &[
+      (b"x-empty", b""),
+      (b"x-mid", b"a \t b"),
+      (b"x-obs", &[b'v', 0x80, 0xff]),
+    ],
+  )
+  .expect("valid values");
+}
+
+#[test]
+fn connection_specific_and_te_rules_rfc9113_8_2_2() {
+  for forbidden in [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+  ] {
+    assert_eq!(
+      check(
+        MessageKind::Request,
+        &[
+          (":method", "GET"),
+          (":scheme", "https"),
+          (":path", "/"),
+          (forbidden, "close"),
+        ],
+      )
+      .unwrap_err(),
+      ValidationError::ConnectionSpecificHeader
+    );
+    assert_eq!(
+      check(MessageKind::Trailers, &[(forbidden, "1")]).unwrap_err(),
+      ValidationError::ConnectionSpecificHeader
+    );
+  }
+
+  // TE: trailers valid only in Request.
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      ("te", "trailers"),
+    ],
+  )
+  .expect("te: trailers allowed in request");
+
+  // TE with any other value (including uppercase "Trailers" or "trailers, deflate") rejected.
+  for bad_te in ["Trailers", "trailers, deflate", "gzip", ""] {
+    assert_eq!(
+      check(
+        MessageKind::Request,
+        &[
+          (":method", "GET"),
+          (":scheme", "https"),
+          (":path", "/"),
+          ("te", bad_te),
+        ],
+      )
+      .unwrap_err(),
+      ValidationError::InvalidTeHeader
+    );
+  }
+
+  // TE rejected in Response, Interim, and Trailers.
+  assert_eq!(
+    check(
+      MessageKind::Response,
+      &[(":status", "200"), ("te", "trailers")]
+    )
+    .unwrap_err(),
+    ValidationError::InvalidTeHeader
+  );
+  assert_eq!(
+    check(
+      MessageKind::Interim,
+      &[(":status", "100"), ("te", "trailers")]
+    )
+    .unwrap_err(),
+    ValidationError::InvalidTeHeader
+  );
+  assert_eq!(
+    check(MessageKind::Trailers, &[("te", "trailers")]).unwrap_err(),
+    ValidationError::InvalidTeHeader
+  );
+}
+
+#[test]
+fn pseudo_header_order_uniqueness_and_role_rules() {
+  // Pseudo after regular field.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        ("x-a", "1"),
+        (":path", "/"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::PseudoAfterRegular
+  );
+
+  // Unknown pseudo-header.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        (":unknown", "1"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::UnknownPseudoHeader
+  );
+
+  // Uppercase pseudo-header rejected as unknown.
+  assert_eq!(
+    check(MessageKind::Response, &[(":STATUS", "200")]).unwrap_err(),
+    ValidationError::UnknownPseudoHeader
+  );
+
+  // Duplicate pseudo-headers.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::DuplicatePseudoHeader
+  );
+  assert_eq!(
+    check(
+      MessageKind::Response,
+      &[(":status", "200"), (":status", "200")]
+    )
+    .unwrap_err(),
+    ValidationError::DuplicatePseudoHeader
+  );
+
+  // Misplaced pseudo-headers.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        (":status", "200"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::MisplacedPseudoHeader
+  );
+  assert_eq!(
+    check(
+      MessageKind::Response,
+      &[(":status", "200"), (":method", "GET")]
+    )
+    .unwrap_err(),
+    ValidationError::MisplacedPseudoHeader
+  );
+  assert_eq!(
+    check(MessageKind::Trailers, &[(":status", "200")]).unwrap_err(),
+    ValidationError::MisplacedPseudoHeader
+  );
+
+  // Missing mandatory request pseudo-headers.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[(":scheme", "https"), (":path", "/")]
+    )
+    .unwrap_err(),
+    ValidationError::MissingPseudoHeader
+  );
+  assert_eq!(
+    check(MessageKind::Request, &[(":method", "GET"), (":path", "/")]).unwrap_err(),
+    ValidationError::MissingPseudoHeader
+  );
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[(":method", "GET"), (":scheme", "https")]
+    )
+    .unwrap_err(),
+    ValidationError::MissingPseudoHeader
+  );
+}
+
+#[test]
+fn path_authority_and_host_consistency_rules() {
+  // Empty :path forbidden on http/https.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[(":method", "GET"), (":scheme", "http"), (":path", "")],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidPath
+  );
+  // Asterisk :path forbidden for non-OPTIONS.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[(":method", "GET"), (":scheme", "https"), (":path", "*")],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidPath
+  );
+  // Fragment in :path rejected.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[(":method", "GET"), (":scheme", "https"), (":path", "/a#b")],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidPath
+  );
+  // Relative :path rejected on http/https.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "relative")
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidPath
+  );
+
+  // Userinfo in :authority forbidden on http/https even when :authority precedes :scheme.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":authority", "user@example.com"),
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidAuthority
+  );
+
+  // Empty :authority rejected.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", ""),
+        (":path", "/"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidAuthority
+  );
+
+  // Scheme-normalized :authority vs host matches.
+  check(
+    MessageKind::Request,
+    &[
+      (":authority", "example.com:80"),
+      (":method", "GET"),
+      (":scheme", "http"),
+      (":path", "/"),
+      ("host", "EXAMPLE.COM"),
+    ],
+  )
+  .expect("http default port 80 matches omitted port");
+
+  check(
+    MessageKind::Request,
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "[2001:DB8::1]:443"),
+      (":path", "/"),
+      ("host", "[2001:db8::1]:"),
+    ],
+  )
+  .expect("https IPv6 case and empty/443 port match");
+
+  // Mismatched port or host rejected.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.com:80"),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::AuthorityHostMismatch
+  );
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "a.example.com"),
+        (":path", "/"),
+        ("host", "b.example.com"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::AuthorityHostMismatch
+  );
+  // Empty host mismatches non-empty :authority.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/"),
+        ("host", ""),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::AuthorityHostMismatch
+  );
+  // Duplicate host header rejected.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", "example.com"),
+        ("host", "example.com"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidHost
+  );
+}
+
+#[test]
+fn plain_connect_and_rfc8441_extended_connect() {
+  // Plain CONNECT requires :method=CONNECT + :authority (host:port), no :scheme/:path.
+  let meta = check(
+    MessageKind::Request,
+    &[
+      (":method", "CONNECT"),
+      (":authority", "proxy.example.com:443"),
+    ],
+  )
+  .expect("valid plain CONNECT");
+  assert!(meta.is_connect());
+  assert!(!meta.is_extended_connect());
+  assert!(meta.is_any_connect());
+
+  // Plain CONNECT without port or with empty port rejected.
+  for bad_auth in [
+    "proxy.example.com",
+    "proxy.example.com:",
+    "[::1]",
+    "[::1]:",
+    "proxy:99999",
+  ] {
+    assert_eq!(
+      check(
+        MessageKind::Request,
+        &[(":method", "CONNECT"), (":authority", bad_auth)],
+      )
+      .unwrap_err(),
+      ValidationError::InvalidAuthority
+    );
+  }
+
+  // Plain CONNECT with :scheme or :path rejected.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "CONNECT"),
+        (":scheme", "https"),
+        (":authority", "proxy.example.com:443"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::MisplacedPseudoHeader
+  );
+
+  // Extended CONNECT rejected when disabled (default).
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "server.example.com"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::ExtendedConnectDisabled
+  );
+
+  // Extended CONNECT accepted when enabled (RFC 8441 §5 example).
+  let ext_cfg = ValidationConfig::new().with_enable_connect_protocol(true);
+  let ext = check_with(
+    MessageKind::Request,
+    ext_cfg,
+    &[
+      (":method", "CONNECT"),
+      (":protocol", "websocket"),
+      (":scheme", "https"),
+      (":path", "/chat"),
+      (":authority", "server.example.com"),
+      ("sec-websocket-version", "13"),
+    ],
+  )
+  .expect("valid RFC 8441 Extended CONNECT");
+  assert!(!ext.is_connect());
+  assert!(ext.is_extended_connect());
+  assert!(ext.is_any_connect());
+
+  // Versioned protocol token (`proto/1.0`) also accepted.
+  check_with(
+    MessageKind::Request,
+    ext_cfg,
+    &[
+      (":method", "CONNECT"),
+      (":protocol", "myproto/1.0"),
+      (":scheme", "https"),
+      (":path", "/tun"),
+      (":authority", "server.example.com:8443"),
+    ],
+  )
+  .expect("valid versioned :protocol");
+
+  // Extended CONNECT missing :authority or :scheme or :path rejected.
+  assert_eq!(
+    check_with(
+      MessageKind::Request,
+      ext_cfg,
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::MissingPseudoHeader
+  );
+  // :protocol with non-CONNECT method rejected.
+  assert_eq!(
+    check_with(
+      MessageKind::Request,
+      ext_cfg,
+      &[
+        (":method", "GET"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "server.example.com"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidProtocol
+  );
+  // Plain CONNECT still works when Extended CONNECT is enabled.
+  let plain = check_with(
+    MessageKind::Request,
+    ext_cfg,
+    &[(":method", "CONNECT"), (":authority", "[::1]:443")],
+  )
+  .expect("plain CONNECT remains valid when Extended CONNECT enabled");
+  assert!(plain.is_connect());
+}
+
+#[test]
+fn response_status_101_interim_and_bodiless_rules() {
+  // 101 Switching Protocols forbidden in HTTP/2 (RFC 9113 §8.6).
+  assert_eq!(status_is_interim(b"101"), None);
+  assert_eq!(
+    check(MessageKind::Interim, &[(":status", "101")]).unwrap_err(),
+    ValidationError::InvalidStatus
+  );
+  assert_eq!(
+    check(MessageKind::ResponseAny, &[(":status", "101")]).unwrap_err(),
+    ValidationError::InvalidStatus
+  );
+
+  // Valid interim 100 & 103.
+  assert_eq!(status_is_interim(b"100"), Some(true));
+  assert_eq!(status_is_interim(b"103"), Some(true));
+  let m103 = check(
+    MessageKind::Interim,
+    &[(":status", "103"), ("link", "</a.css>; rel=preload")],
+  )
+  .expect("valid 103");
+  assert_eq!(m103.status_code(), Some(103));
+  assert!(m103.is_interim());
+  assert!(!m103.is_2xx());
+  assert!(m103.is_bodiless_response(false));
+
+  // ResponseAny classifies both interim and final cleanly in one pass.
+  let any_100 = check(MessageKind::ResponseAny, &[(":status", "100")]).expect("100");
+  assert!(any_100.is_interim());
+  let any_200 = check(MessageKind::ResponseAny, &[(":status", "200")]).expect("200");
+  assert!(!any_200.is_interim());
+  assert!(any_200.is_2xx());
+  assert!(!any_200.is_bodiless_response(false));
+  assert!(any_200.is_bodiless_response(true));
+  assert!(any_200.ignores_content_length(false, true));
+  assert!(!any_200.ignores_content_length(false, false));
+
+  // 204 and 304 are bodiless even with non-zero content-length.
+  let m204 = check(
+    MessageKind::Response,
+    &[(":status", "204"), ("content-length", "42")],
+  )
+  .expect("204 with CL");
+  assert_eq!(m204.content_length(), Some(42));
+  assert!(m204.is_bodiless_response(false));
+  assert!(m204.ignores_content_length(false, false));
+
+  // Class mismatches and malformed statuses rejected.
+  assert_eq!(
+    check(MessageKind::Response, &[(":status", "100")]).unwrap_err(),
+    ValidationError::InvalidStatus
+  );
+  assert_eq!(
+    check(MessageKind::Interim, &[(":status", "200")]).unwrap_err(),
+    ValidationError::InvalidStatus
+  );
+  for bad in ["99", "099", "0200", "600", "999", "2000", "2xx", ""] {
+    assert_eq!(status_is_interim(bad.as_bytes()), None);
+    assert!(!status_is_2xx(bad.as_bytes()));
+    assert_eq!(
+      check(MessageKind::ResponseAny, &[(":status", bad)]).unwrap_err(),
+      ValidationError::InvalidStatus
+    );
+  }
+}
+
+#[test]
+fn content_length_consistency_rules() {
+  // Identical repeated content-length accepted.
+  let m = check(
+    MessageKind::Request,
+    &[
+      (":method", "POST"),
+      (":scheme", "https"),
+      (":path", "/upload"),
+      ("content-length", "1234"),
+      ("content-length", "1234"),
+    ],
+  )
+  .expect("identical repeated CL");
+  assert_eq!(m.content_length(), Some(1234));
+
+  // Disagreeing content-length rejected.
+  assert_eq!(
+    check(
+      MessageKind::Response,
+      &[
+        (":status", "200"),
+        ("content-length", "10"),
+        ("content-length", "11"),
+      ],
+    )
+    .unwrap_err(),
+    ValidationError::InvalidContentLength
+  );
+
+  // Non-digit / signed / comma-separated / overflow rejected.
+  for bad_cl in [
+    "",
+    "+10",
+    "-1",
+    "10, 10",
+    "12a",
+    "99999999999999999999999999",
+  ] {
+    assert_eq!(
+      check(
+        MessageKind::Response,
+        &[(":status", "200"), ("content-length", bad_cl)]
+      )
+      .unwrap_err(),
+      ValidationError::InvalidContentLength
+    );
+  }
+}
+
+#[test]
+fn validate_headers_supplier_and_end_to_end_continuation_hpack_pipeline() {
+  let req: [(&str, &str); 5] = [
+    (":method", "POST"),
+    (":scheme", "https"),
+    (":authority", "api.example.com:443"),
+    (":path", "/v1/items"),
+    ("content-length", "5"),
+  ];
+  let meta = validate_headers(MessageKind::Request, ValidationConfig::new(), &req)
+    .expect("outbound headers valid");
+  assert_eq!(meta.content_length(), Some(5));
+
+  // Encode with HPACK (bare fixed buffers), split across HEADERS + CONTINUATION,
+  // reassemble via ContinuationAssembler, decode with HPACK, and validate!
+  let mut enc_wire = [0u8; 256];
+  let mut enc = Encoder::disabled();
+  let mut pos = 0usize;
+  for &(n, v) in &req {
+    let written = enc
+      .encode_field(
+        n.as_bytes(),
+        v.as_bytes(),
+        IndexingPolicy::WithoutIndexing,
+        &mut enc_wire[pos..],
+      )
+      .expect("encode");
+    pos += written;
+  }
+  let encoded = &enc_wire[..pos];
+  let mid = encoded.len() / 2;
+
+  let sid = StreamId::new(1).expect("sid");
+  let h = HeadersFrame::new(sid, &encoded[..mid], false, false).expect("h");
+  let c = ContinuationFrame::new(sid, &encoded[mid..], true).expect("c");
+
+  let mut asm_buf = [0u8; 256];
+  let mut asm = ContinuationAssembler::from_buffer(&mut asm_buf);
+  assert_eq!(asm.push_headers(&h), Ok(AssemblyOutput::InProgress));
+  let blk = asm
+    .push_continuation(&c)
+    .expect("complete")
+    .try_unwrap_complete()
+    .expect("complete");
+
+  let mut dec = Decoder::disabled();
+  let mut scratch = [0u8; 128];
+  let mut validator = HeaderValidator::for_kind(MessageKind::Request);
+  dec
+    .decode_into(blk.block(), &mut scratch, |field| {
+      validator.observe(field.name(), field.value());
+    })
+    .expect("hpack decode");
+  let decoded_meta = validator.finish().expect("semantic validation");
+  assert_eq!(decoded_meta, meta);
+}

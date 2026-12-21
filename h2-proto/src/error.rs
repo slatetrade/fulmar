@@ -3,7 +3,7 @@
 
 use derive_more::{IsVariant, TryUnwrap};
 
-use crate::stream_id::StreamId;
+use crate::{stream_id::StreamId, validate::ValidationError};
 
 /// Detail payload: an output buffer was too small for the bytes a call needed.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
@@ -295,6 +295,10 @@ pub enum Error {
   /// Opening another stream would exceed `SETTINGS_MAX_CONCURRENT_STREAMS`.
   #[error("maximum concurrent streams limit reached")]
   MaxConcurrentStreams,
+  /// Outbound or inbound HTTP/2 header fields violated RFC 9113 §8 or RFC 8441
+  /// semantic validation rules.
+  #[error(transparent)]
+  InvalidHeaders(#[from] ValidationError),
   /// A stream-scoped HTTP/2 error (the connection remains live).
   #[error(transparent)]
   Stream(#[from] StreamErrorDetail),

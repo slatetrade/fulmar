@@ -35,9 +35,9 @@ use core::hint::black_box;
 
 use h2_proto::{
   __no_panic_internals::{
-    frame_decode, frame_decode_header, frame_encode_header, frame_encode_variants,
-    hpack_huffman_roundtrip, hpack_int_roundtrip, hpack_static_lookup, settings_roundtrip,
-    stream_id_ops,
+    continuation_bare_roundtrip, frame_decode, frame_decode_header, frame_encode_header,
+    frame_encode_variants, hpack_huffman_roundtrip, hpack_int_roundtrip, hpack_static_lookup,
+    settings_roundtrip, stream_id_ops, validate_fields_roundtrip,
   },
   DEFAULT_MAX_FRAME_SIZE, Flags, FrameHeader, FrameType, StreamId,
 };
@@ -115,6 +115,29 @@ no_panic_shim! {
   /// Shim over HPACK static-table index, name-value, and name lookups.
   fn shim_hpack_static(index: usize, name: &[u8], value: &[u8]) -> usize {
     hpack_static_lookup(index, name, value)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over bare `CONTINUATION` frame reassembly.
+  fn shim_continuation_bare(
+    stream_id_raw: u32,
+    frag1: &[u8],
+    frag2: &[u8],
+    buf: &mut [u8],
+  ) -> usize {
+    continuation_bare_roundtrip(stream_id_raw, frag1, frag2, buf)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over RFC 9113 §8 and RFC 8441 HTTP/2 header semantic validation.
+  fn shim_validate_fields(
+    kind_code: u8,
+    enable_connect: bool,
+    fields: &[(&[u8], &[u8])],
+  ) -> usize {
+    validate_fields_roundtrip(kind_code, enable_connect, fields)
   }
 }
 
@@ -287,6 +310,55 @@ fn hpack_leaf_codecs_are_panic_free() {
       black_box(b"x-missing".as_slice()),
       black_box(b"".as_slice()),
     ),
+    0
+  );
+}
+
+#[test]
+fn continuation_and_validate_are_panic_free() {
+  let mut buf = [0u8; 32];
+  assert_eq!(
+    shim_continuation_bare(
+      black_box(1u32),
+      black_box(b"hello ".as_slice()),
+      black_box(b"world".as_slice()),
+      black_box(buf.as_mut_slice()),
+    ),
+    11
+  );
+  let mut small = [0u8; 2];
+  assert_eq!(
+    shim_continuation_bare(
+      black_box(1u32),
+      black_box(b"hello".as_slice()),
+      black_box(b"world".as_slice()),
+      black_box(small.as_mut_slice()),
+    ),
+    0
+  );
+
+  let req: &[(&[u8], &[u8])] = &[
+    (b":method", b"GET"),
+    (b":scheme", b"https"),
+    (b":authority", b"example.com:443"),
+    (b":path", b"/test?x=1"),
+    (b"host", b"EXAMPLE.COM"),
+    (b"te", b"trailers"),
+  ];
+  assert!(shim_validate_fields(black_box(0u8), black_box(false), black_box(req)) > 0);
+  let resp: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-length", b"42")];
+  assert!(shim_validate_fields(black_box(1u8), black_box(false), black_box(resp)) > 0);
+  let ext: &[(&[u8], &[u8])] = &[
+    (b":method", b"CONNECT"),
+    (b":protocol", b"websocket"),
+    (b":scheme", b"https"),
+    (b":path", b"/ws"),
+    (b":authority", b"example.com"),
+  ];
+  assert!(shim_validate_fields(black_box(0u8), black_box(true), black_box(ext)) > 0);
+  let bad: &[(&[u8], &[u8])] = &[(b"Connection", b"close")];
+  assert_eq!(
+    shim_validate_fields(black_box(4u8), black_box(false), black_box(bad)),
     0
   );
 }
