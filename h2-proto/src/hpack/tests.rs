@@ -621,9 +621,11 @@ mod heap_tests {
   #[test]
   fn rfc7541_appendix_c5_responses_without_huffman() {
     let mut enc = Encoder::new(256).with_huffman_mode(HuffmanMode::Never);
-    // RFC 7541 Appendix C.5 assumes both endpoints start pre-negotiated at 256 octets.
-    let _ = enc.flush_table_size_updates(&mut [0u8; 4]).unwrap();
     let mut dec = Decoder::new(256);
+    // RFC 7541 Appendix C.5 assumes both endpoints start pre-negotiated at 256 octets.
+    let mut init_upd = [0u8; 4];
+    let n = enc.flush_table_size_updates(&mut init_upd).unwrap();
+    decode_all(&mut dec, &init_upd[..n]).unwrap();
 
     // C.5.1 First Response.
     let expected_1 = from_hex(
@@ -719,9 +721,11 @@ mod heap_tests {
   #[test]
   fn rfc7541_appendix_c6_responses_with_huffman() {
     let mut enc = Encoder::new(256).with_huffman_mode(HuffmanMode::Always);
-    // RFC 7541 Appendix C.6 assumes both endpoints start pre-negotiated at 256 octets.
-    let _ = enc.flush_table_size_updates(&mut [0u8; 4]).unwrap();
     let mut dec = Decoder::new(256);
+    // RFC 7541 Appendix C.6 assumes both endpoints start pre-negotiated at 256 octets.
+    let mut init_upd = [0u8; 4];
+    let n = enc.flush_table_size_updates(&mut init_upd).unwrap();
+    decode_all(&mut dec, &init_upd[..n]).unwrap();
 
     // C.6.1 First Response.
     let expected_1 = from_hex(
@@ -942,6 +946,78 @@ mod heap_tests {
       decode_all(&mut peer_dec, &wire[..n]).unwrap(),
       std::vec![(b":method".to_vec(), b"GET".to_vec(), false)]
     );
+
+    // Zero-capacity decoders (new(0), disabled, from_buffers(0, ..)) start at HTTP/2
+    // wire size 4096 and MUST reject `82` without an initial `20` reduction even after
+    // explicit `set_protocol_max_size(0)` (RFC 9113 §4.3.1).
+    let mut d_zero = Decoder::new(0);
+    d_zero.set_protocol_max_size(0).unwrap();
+    assert_eq!(
+      decode_all(&mut d_zero, &[0x82]),
+      Err(HpackError::InvalidTableSizeUpdate)
+    );
+    assert_eq!(decode_all(&mut d_zero, &[0x20, 0x82]).unwrap().len(), 1);
+
+    let mut d_dis = Decoder::disabled();
+    d_dis.set_protocol_max_size(0).unwrap();
+    assert_eq!(
+      decode_all(&mut d_dis, &[0x82]),
+      Err(HpackError::InvalidTableSizeUpdate)
+    );
+    assert_eq!(decode_all(&mut d_dis, &[0x20, 0x82]).unwrap().len(), 1);
+
+    let mut d_bare = Decoder::from_buffers(0, &mut empty_b, &mut empty_m).unwrap();
+    d_bare.set_protocol_max_size(0).unwrap();
+    assert_eq!(
+      decode_all(&mut d_bare, &[0x82]),
+      Err(HpackError::InvalidTableSizeUpdate)
+    );
+    assert_eq!(decode_all(&mut d_bare, &[0x20, 0x82]).unwrap().len(), 1);
+
+    // Decoder::new(8192) MUST keep active wire size at 4096 until peer sends an update
+    // raising it: two 2,049-byte entries evict the older one at 4096, so index 63 fails.
+    let mut d_big = Decoder::new(8192);
+    let mut e_default =
+      Encoder::new(DEFAULT_HEADER_TABLE_SIZE).with_huffman_mode(HuffmanMode::Never);
+    let big_val = std::vec![b'a'; 2048];
+    let mut block_two = Vec::new();
+    e_default
+      .encode_field_vec(b"x", &big_val, IndexingPolicy::Index, &mut block_two)
+      .unwrap();
+    e_default
+      .encode_field_vec(b"y", &big_val, IndexingPolicy::Index, &mut block_two)
+      .unwrap();
+    decode_all(&mut d_big, &block_two).unwrap();
+    assert_eq!(d_big.dynamic_table().len(), 1);
+    assert_eq!(
+      decode_all(&mut d_big, &[0xbf]),
+      Err(HpackError::InvalidIndex)
+    );
+
+    // Encoder::new(8192) and from_buffers(8192, ..) MUST NOT emit an 8192 size update
+    // before peer advertises SETTINGS_HEADER_TABLE_SIZE >= 8192 (RFC 7541 §4.2).
+    let mut e_big = Encoder::new(8192);
+    let n = e_big
+      .encode_field(b":method", b"GET", IndexingPolicy::Index, &mut wire)
+      .unwrap();
+    assert_eq!(&wire[..n], &[0x82]);
+    // Once peer advertises 8192, Encoder emits the deferred 8192 update.
+    e_big.set_peer_max_table_size(8192).unwrap();
+    let n = e_big
+      .encode_field(b":method", b"GET", IndexingPolicy::Index, &mut wire)
+      .unwrap();
+    assert_eq!(&wire[..n], &[0x3f, 0xe1, 0x3f, 0x82]);
+    // And d_big accepts that update and now retains both 2,049-byte entries!
+    decode_all(&mut d_big, &wire[..n]).unwrap();
+    assert_eq!(d_big.dynamic_table().max_size(), 8192);
+
+    let mut big_b = std::vec![0u8; 8192];
+    let mut big_m = std::vec![EntryMeta::default(); max_entries_for_size(8192)];
+    let mut e_big_bare = Encoder::from_buffers(8192, &mut big_b, &mut big_m).unwrap();
+    let n = e_big_bare
+      .encode_field(b":method", b"GET", IndexingPolicy::Index, &mut wire)
+      .unwrap();
+    assert_eq!(&wire[..n], &[0x82]);
   }
 
   #[test]
@@ -1050,6 +1126,10 @@ mod heap_tests {
     );
     let mut fixed_scratch = [0u8; 0];
     let mut bare_32 = Decoder::disabled().with_max_header_list_size(Some(32));
+    // Transition bare_32 past initial 4096 -> 0 reduction first.
+    bare_32
+      .decode_into(&[0x20], &mut fixed_scratch, |_| {})
+      .unwrap();
     assert_eq!(
       bare_32.decode_into(&[0x00, 0x81, 0x1f, 0x81, 0xff], &mut fixed_scratch, |_| {}),
       Err(HpackError::HuffmanPadding)
@@ -1062,10 +1142,67 @@ mod heap_tests {
       bare_32.decode_into(&[0x00, 0x81, 0x1f, 0x01, b'x'], &mut fixed_scratch, |_| {}),
       Err(HpackError::HeaderListTooLarge(34))
     );
+
+    // Default 64 KiB cap with empty fixed scratch: malformed/truncated values MUST
+    // still win over BufferTooSmall, and valid pairs report exact combined scratch needed!
+    let mut bare_def = Decoder::disabled();
+    bare_def
+      .decode_into(&[0x20], &mut fixed_scratch, |_| {})
+      .unwrap();
+    assert_eq!(
+      bare_def.decode_into(&[0x00, 0x81, 0x1f, 0x81, 0xff], &mut fixed_scratch, |_| {}),
+      Err(HpackError::HuffmanPadding)
+    );
+    assert_eq!(
+      bare_def.decode_into(&[0x00, 0x81, 0x1f], &mut fixed_scratch, |_| {}),
+      Err(HpackError::Truncated(TruncatedDetail::new(1)))
+    );
+    assert_eq!(
+      bare_def.decode_into(&[0x00, 0x81, 0x1f, 0x81, 0x1f], &mut fixed_scratch, |_| {}),
+      Err(HpackError::Buffer(BufferTooSmallDetail::new(2, 0)))
+    );
+    let mut ok_scratch = [0u8; 2];
+    bare_def
+      .decode_into(&[0x00, 0x81, 0x1f, 0x81, 0x1f], &mut ok_scratch, |f| {
+        assert_eq!(f.name(), b"a");
+        assert_eq!(f.value(), b"a");
+      })
+      .unwrap();
+
+    // Dynamic-name copy on empty fixed scratch MUST also validate malformed/truncated values first.
+    let mut dyn_dec = Decoder::new(4096);
+    dyn_dec
+      .decode_into(&[0x40, 0x01, b'a', 0x01, b'b'], &mut fixed_scratch, |_| {})
+      .unwrap();
+    assert_eq!(
+      dyn_dec.decode_into(&[0x7e, 0x81, 0xff], &mut fixed_scratch, |_| {}),
+      Err(HpackError::HuffmanPadding)
+    );
+    assert_eq!(
+      dyn_dec.decode_into(&[0x7e], &mut fixed_scratch, |_| {}),
+      Err(HpackError::Truncated(TruncatedDetail::new(1)))
+    );
   }
 
   #[test]
-  fn heap_dynamic_table_steady_state_amortized_fifo_replacements() {
+  fn heap_dynamic_table_capacity_bounds_and_gradual_shrink() {
+    // Exact growth bound: at max_size = 300, six 100-byte insertions must never allocate > 600 bytes.
+    let mut small = DynamicTable::new(300);
+    let payload = [b'x'; 50];
+    for _ in 0..6 {
+      small.insert(&payload, &payload).unwrap();
+    }
+    let (bytes_cap, meta_cap) = small.owned_capacities().unwrap();
+    assert!(
+      bytes_cap <= 600,
+      "bytes_cap={bytes_cap} exceeded 2*max_size=600"
+    );
+    assert!(meta_cap <= max_entries_for_size(300));
+    // Shrinking to 0 releases both allocations completely.
+    small.set_max_size(0).unwrap();
+    assert_eq!(small.owned_capacities().unwrap(), (0, 0));
+
+    // Steady-state amortized FIFO replacement at 4096.
     let mut table = DynamicTable::new(DEFAULT_HEADER_TABLE_SIZE);
     for i in 0u32..1000 {
       let [b0, b1, b2, b3] = i.to_be_bytes();
@@ -1077,6 +1214,28 @@ mod heap_tests {
     }
     assert_eq!(table.len(), 91);
     assert_eq!(table.size(), 91 * (5 + 8 + 32));
+    let (bcap, mcap) = table.owned_capacities().unwrap();
+    assert!(bcap <= (DEFAULT_HEADER_TABLE_SIZE as usize) * 2);
+    assert!(mcap <= max_entries_for_size(DEFAULT_HEADER_TABLE_SIZE as usize));
+
+    // Gradual drain: 65536 -> 0 in steps of 64 stays fast, valid, and releases at 0.
+    let mut drain = DynamicTable::new(16_384);
+    for i in 0u32..520 {
+      let [b0, b1, b2, b3] = i.to_be_bytes();
+      let name = [b'k'; 16];
+      let val = [
+        b0, b1, b2, b3, b'v', b'v', b'v', b'v', b'v', b'v', b'v', b'v', b'v', b'v', b'v', b'v',
+      ];
+      drain.insert(&name, &val).unwrap();
+    }
+    let mut cur = 16_384u32;
+    while cur > 0 {
+      cur = cur.saturating_sub(64);
+      drain.set_max_size(cur).unwrap();
+      assert!(drain.size() <= cur as usize);
+    }
+    assert!(drain.is_empty());
+    assert_eq!(drain.owned_capacities().unwrap(), (0, 0));
   }
 }
 
@@ -1143,14 +1302,19 @@ mod prop_tests {
 
       for block in blocks {
         let mut wire = Vec::new();
-        for (name, val, pol_idx) in &block {
-          let policy = match pol_idx {
-            0 => IndexingPolicy::Index,
-            1 => IndexingPolicy::WithoutIndexing,
-            _ => IndexingPolicy::NeverIndex,
-          };
-          enc.encode_field_vec(name, val, policy, &mut wire).unwrap();
-        }
+        enc
+          .encode_block(
+            block.iter().map(|(name, val, pol_idx)| {
+              let policy = match pol_idx {
+                0 => IndexingPolicy::Index,
+                1 => IndexingPolicy::WithoutIndexing,
+                _ => IndexingPolicy::NeverIndex,
+              };
+              (name.as_slice(), val.as_slice(), policy)
+            }),
+            &mut wire,
+          )
+          .unwrap();
         let mut decoded = Vec::new();
         dec.decode(&wire, |f| {
           decoded.push((f.name().to_vec(), f.value().to_vec(), f.never_index()));
@@ -1170,7 +1334,7 @@ mod prop_tests {
     fn decoder_never_panics_on_arbitrary_bytes(
       bytes in prop::collection::vec(any::<u8>(), 0..=128),
     ) {
-      let mut dec = Decoder::new(256).with_max_header_list_size(Some(4096));
+      let mut dec = Decoder::new(DEFAULT_HEADER_TABLE_SIZE).with_max_header_list_size(Some(4096));
       let _ = dec.decode(&bytes, |_| {});
     }
   }

@@ -38,6 +38,53 @@ pub const ENTRY_OVERHEAD: usize = 32;
 /// guard against HPACK amplification (RFC 9113 §10.5.1).
 pub const DEFAULT_MAX_HEADER_LIST_SIZE: usize = 65_536;
 
+cfg_heap! {
+  /// Resizes `vec` up to `new_len` using fallible exact reservation so
+  /// allocation failure or 32-bit `isize::MAX` overflow returns
+  /// [`HpackError::Buffer`] instead of panicking and capacity never overshoots
+  /// `new_len`.
+  #[inline]
+  pub(crate) fn try_resize_exact<T: Copy>(
+    vec: &mut std::vec::Vec<T>,
+    new_len: usize,
+    fill: T,
+  ) -> Result<(), HpackError> {
+    if new_len > vec.len() {
+      if new_len > vec.capacity() {
+        let additional = new_len.saturating_sub(vec.len());
+        let cap = vec.capacity();
+        vec
+          .try_reserve_exact(additional)
+          .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(new_len, cap)))?;
+      }
+      vec.resize(new_len, fill);
+    }
+    Ok(())
+  }
+
+  /// Resizes `vec` up to `new_len` using fallible amortized reservation so
+  /// repeated appends stay O(1) amortized while allocation failure or 32-bit
+  /// `isize::MAX` overflow returns [`HpackError::Buffer`] instead of panicking.
+  #[inline]
+  pub(crate) fn try_resize_amortized<T: Copy>(
+    vec: &mut std::vec::Vec<T>,
+    new_len: usize,
+    fill: T,
+  ) -> Result<(), HpackError> {
+    if new_len > vec.len() {
+      if new_len > vec.capacity() {
+        let additional = new_len.saturating_sub(vec.len());
+        let cap = vec.capacity();
+        vec
+          .try_reserve(additional)
+          .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(new_len, cap)))?;
+      }
+      vec.resize(new_len, fill);
+    }
+    Ok(())
+  }
+}
+
 /// An HPACK encoding or decoding error (RFC 7541).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, TryUnwrap, thiserror::Error)]
 #[try_unwrap(ref, ref_mut)]

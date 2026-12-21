@@ -175,6 +175,14 @@ impl<'a> DynamicTable<'a> {
     self.max_size
   }
 
+  #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  pub(crate) fn owned_capacities(&self) -> Option<(usize, usize)> {
+    match &self.storage {
+      TableStorage::Owned { bytes, meta } => Some((bytes.capacity(), meta.capacity())),
+      _ => None,
+    }
+  }
+
   /// Returns the fixed backing capacity upper bound (`Some(limit)`) for bare
   /// or disabled tables, or `None` for heap-backed tables.
   #[inline]
@@ -286,32 +294,48 @@ impl<'a> DynamicTable<'a> {
 
     #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
     if matches!(self.storage, TableStorage::Owned { .. }) {
-      let max_slots = max_entries_for_size(new_max_usize);
-      let max_arena = new_max_usize
-        .saturating_mul(2)
-        .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
-      if self.count == 0 {
+      if new_max_usize == 0 {
         if let TableStorage::Owned { bytes, meta } = &mut self.storage {
-          bytes.truncate(max_arena);
-          meta.truncate(max_slots);
+          bytes.clear();
+          bytes.shrink_to_fit();
+          meta.clear();
+          meta.shrink_to_fit();
         }
       } else {
-        if let TableStorage::Owned { bytes, .. } = &self.storage
-          && bytes.len() > max_arena
-        {
+        let max_slots = max_entries_for_size(new_max_usize);
+        let max_arena = new_max_usize
+          .saturating_mul(2)
+          .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+        // Relocate live bytes ONLY when `write_pos` exceeds the new arena
+        // bound, avoiding O(N^2) compaction across gradual table reductions.
+        if self.write_pos > max_arena {
           self.compact();
-          if let TableStorage::Owned { bytes, .. } = &mut self.storage {
+        }
+        if let TableStorage::Owned { bytes, .. } = &mut self.storage {
+          if bytes.len() > max_arena {
             bytes.truncate(max_arena);
           }
-        }
-        if let TableStorage::Owned { meta, .. } = &mut self.storage
-          && meta.len() > max_slots
-        {
-          if self.head > 0 && self.head < meta.len() {
-            meta.rotate_left(self.head);
+          if bytes.capacity() > max_arena.saturating_mul(2) {
+            bytes.shrink_to(max_arena);
           }
-          self.head = 0;
-          meta.truncate(max_slots);
+        }
+        // Shrink metadata ring geometrically once capacity exceeds 2x the new
+        // slot bound so gradual draining performs O(N) total rotations.
+        if let TableStorage::Owned { meta, .. } = &mut self.storage
+          && meta.capacity() > max_slots.saturating_mul(2)
+        {
+          if self.count == 0 {
+            meta.clear();
+            meta.shrink_to(max_slots);
+          } else {
+            if self.head > 0 && self.head < meta.len() {
+              meta.rotate_left(self.head);
+            }
+            self.head = 0;
+            let keep = max_slots.max(self.count);
+            meta.truncate(keep);
+            meta.shrink_to(keep);
+          }
         }
       }
     }
@@ -356,9 +380,9 @@ impl<'a> DynamicTable<'a> {
       .ok_or(HpackError::TableCapacityExceeded)?;
 
     // Ensure byte arena has contiguous space at `self.write_pos..need_write_end`.
-    // For heap-backed tables, grow lazily up to `2 * max_size` before compacting
-    // so steady-state FIFO replacement amortizes compaction to O(1) per byte
-    // while keeping memory strictly bounded by `2 * max_size`.
+    // For heap-backed tables, grow lazily with exact fallible reservation up to
+    // `2 * max_size` before compacting so steady-state FIFO replacement
+    // amortizes compaction to O(1) per byte without exceeding the capacity cap.
     let bytes_len = self.slices().0.len();
     if need_write_end > bytes_len {
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -373,7 +397,8 @@ impl<'a> DynamicTable<'a> {
             .saturating_mul(2)
             .max(need_write_end)
             .min(arena_cap);
-          bytes.resize(next_len, 0);
+          super::try_resize_exact(bytes, next_len, 0)
+            .map_err(|_| HpackError::TableCapacityExceeded)?;
           true
         } else {
           false
@@ -404,7 +429,8 @@ impl<'a> DynamicTable<'a> {
                 .saturating_mul(2)
                 .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
               let next_len = compacted_end.max(bytes.len()).min(arena_cap);
-              bytes.resize(next_len, 0);
+              super::try_resize_exact(bytes, next_len, 0)
+                .map_err(|_| HpackError::TableCapacityExceeded)?;
             }
           }
         }
@@ -431,7 +457,8 @@ impl<'a> DynamicTable<'a> {
             .saturating_mul(2)
             .min(max_slots)
             .max(self.count.saturating_add(1));
-          meta.resize(next_cap, EntryMeta::default());
+          super::try_resize_exact(meta, next_cap, EntryMeta::default())
+            .map_err(|_| HpackError::TableCapacityExceeded)?;
         }
       }
     }

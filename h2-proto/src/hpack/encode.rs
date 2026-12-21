@@ -4,7 +4,7 @@
 
 use super::{
   DynamicTable, ENTRY_OVERHEAD, EntryMeta, HpackError, HuffmanMode, IndexingPolicy, huffman, int,
-  static_table, table::DynamicLookup,
+  max_entries_for_size, static_table, table::DynamicLookup,
 };
 use crate::{DEFAULT_HEADER_TABLE_SIZE, error::BufferTooSmallDetail};
 
@@ -34,6 +34,7 @@ pub struct Encoder<'a> {
   table: DynamicTable<'a>,
   huffman: HuffmanMode,
   peer_max_table_size: u32,
+  desired_table_size: u32,
   target_table_size: u32,
   pending_min_update: Option<u32>,
   pending_final_update: Option<u32>,
@@ -54,6 +55,7 @@ impl Encoder<'static> {
       table: DynamicTable::disabled(),
       huffman: HuffmanMode::Auto,
       peer_max_table_size: DEFAULT_HEADER_TABLE_SIZE,
+      desired_table_size: 0,
       target_table_size: 0,
       pending_min_update: Some(0),
       pending_final_update: None,
@@ -63,36 +65,42 @@ impl Encoder<'static> {
 
 cfg_heap! {
   impl Encoder<'static> {
-    /// Constructs a lazily heap-backed encoder targeting `max_table_size`
+    /// Constructs a lazily heap-backed encoder desiring up to `max_table_size`
     /// octets.
     ///
-    /// When `max_table_size` differs from the RFC 9113 §6.5.2 default
-    /// (`4_096`), schedules a dynamic table size update on the first emitted
-    /// header block so peers starting at `4_096` stay synchronized.
+    /// Per RFC 9113 §6.5.2 and RFC 7541 §4.2, the peer's initial
+    /// `SETTINGS_HEADER_TABLE_SIZE` limit is `4_096`:
+    /// - If `max_table_size < 4_096`, queues an initial size update on the
+    ///   first emitted header block.
+    /// - If `max_table_size > 4_096`, clamps the active table size to `4_096`
+    ///   until [`set_peer_max_table_size`] raises the peer limit.
+    ///
+    /// [`set_peer_max_table_size`]: Self::set_peer_max_table_size
     #[inline]
     pub const fn new(max_table_size: u32) -> Self {
-      let peer_max = if max_table_size > DEFAULT_HEADER_TABLE_SIZE {
+      let active = if max_table_size < DEFAULT_HEADER_TABLE_SIZE {
         max_table_size
       } else {
         DEFAULT_HEADER_TABLE_SIZE
       };
-      let pending = if max_table_size != DEFAULT_HEADER_TABLE_SIZE {
-        Some(max_table_size)
+      let pending = if active < DEFAULT_HEADER_TABLE_SIZE {
+        Some(active)
       } else {
         None
       };
       Self {
-        table: DynamicTable::new(max_table_size),
+        table: DynamicTable::new(active),
         huffman: HuffmanMode::Auto,
-        peer_max_table_size: peer_max,
-        target_table_size: max_table_size,
+        peer_max_table_size: DEFAULT_HEADER_TABLE_SIZE,
+        desired_table_size: max_table_size,
+        target_table_size: active,
         pending_min_update: pending,
         pending_final_update: None,
       }
     }
   }
 
-  impl<'a> Encoder<'a> {
+  impl Encoder<'_> {
     /// Appends any pending RFC 7541 §4.2 dynamic table size updates followed
     /// by one encoded header field to `out`.
     #[inline]
@@ -112,7 +120,7 @@ cfg_heap! {
           usize::MAX,
           start,
         )))?;
-      out.resize(end, 0);
+      super::try_resize_amortized(out, end, 0)?;
       let have = out.len();
       let Some(dst) = out.get_mut(start..end) else {
         out.truncate(start);
@@ -155,7 +163,7 @@ cfg_heap! {
             usize::MAX,
             start,
           )))?;
-        out.resize(end, 0);
+        super::try_resize_amortized(out, end, 0)?;
         let have = out.len();
         let Some(dst) = out.get_mut(start..end) else {
           out.truncate(start);
@@ -172,33 +180,43 @@ cfg_heap! {
 
 impl<'a> Encoder<'a> {
   /// Constructs a bare `no_std` encoder backed by caller-owned dynamic table
-  /// slices.
+  /// slices sized for up to `max_table_size` octets.
   ///
-  /// When `max_table_size` differs from the RFC 9113 §6.5.2 default (`4_096`),
-  /// schedules a dynamic table size update on the first emitted header block
-  /// so peers starting at `4_096` stay synchronized.
+  /// Initializes the peer limit to `4_096` (RFC 9113 §6.5.2): if
+  /// `max_table_size < 4_096`, queues an initial size update; if
+  /// `max_table_size > 4_096`, verifies the buffers hold `max_table_size` and
+  /// clamps active encoding to `4_096` until [`set_peer_max_table_size`] raises
+  /// the peer limit.
+  ///
+  /// [`set_peer_max_table_size`]: Self::set_peer_max_table_size
   #[inline]
   pub fn from_buffers(
     max_table_size: u32,
     table_bytes: &'a mut [u8],
     table_meta: &'a mut [EntryMeta],
   ) -> Result<Self, HpackError> {
-    let table = DynamicTable::from_buffers(max_table_size, table_bytes, table_meta)?;
-    let peer_max = if max_table_size > DEFAULT_HEADER_TABLE_SIZE {
+    let desired_usize =
+      usize::try_from(max_table_size).map_err(|_| HpackError::TableCapacityExceeded)?;
+    if table_bytes.len() < desired_usize || table_meta.len() < max_entries_for_size(desired_usize) {
+      return Err(HpackError::TableCapacityExceeded);
+    }
+    let active = if max_table_size < DEFAULT_HEADER_TABLE_SIZE {
       max_table_size
     } else {
       DEFAULT_HEADER_TABLE_SIZE
     };
-    let pending = if max_table_size != DEFAULT_HEADER_TABLE_SIZE {
-      Some(max_table_size)
+    let pending = if active < DEFAULT_HEADER_TABLE_SIZE {
+      Some(active)
     } else {
       None
     };
+    let table = DynamicTable::from_buffers(active, table_bytes, table_meta)?;
     Ok(Self {
       table,
       huffman: HuffmanMode::Auto,
-      peer_max_table_size: peer_max,
-      target_table_size: max_table_size,
+      peer_max_table_size: DEFAULT_HEADER_TABLE_SIZE,
+      desired_table_size: max_table_size,
+      target_table_size: active,
       pending_min_update: pending,
       pending_final_update: None,
     })
@@ -246,17 +264,18 @@ impl<'a> Encoder<'a> {
   /// Records a new peer `SETTINGS_HEADER_TABLE_SIZE` limit (RFC 7541 §4.2 /
   /// RFC 9113 §4.3.1).
   ///
-  /// If the active dynamic table size exceeds `peer_max`, shrinks it
-  /// immediately to `peer_max` and schedules the required dynamic table size
-  /// update. Even when `target_table_size() <= peer_max`, a reduction in
-  /// `peer_max` below the previous `peer_max_table_size()` ensures a compliant
-  /// size update is pending for the next header block.
+  /// Adjusts the active dynamic table size to `desired.min(peer_max)` (growing
+  /// up to the constructor's desired limit if the peer raised its cap, or
+  /// shrinking immediately if the peer lowered it) and ensures a compliant
+  /// size update is scheduled whenever `peer_max` decreases below the previous
+  /// `peer_max_table_size()`.
   #[inline]
   pub fn set_peer_max_table_size(&mut self, peer_max: u32) -> Result<(), HpackError> {
     let prev_peer_max = self.peer_max_table_size;
     self.peer_max_table_size = peer_max;
-    if self.target_table_size > peer_max {
-      self.set_max_table_size(peer_max)?;
+    let next_target = self.desired_table_size.min(peer_max);
+    if next_target != self.target_table_size {
+      self.apply_target_size(next_target)?;
     } else if peer_max < prev_peer_max && self.pending_min_update.is_none() {
       self.pending_min_update = Some(self.target_table_size);
       self.pending_final_update = None;
@@ -272,6 +291,11 @@ impl<'a> Encoder<'a> {
     if new_size > self.peer_max_table_size {
       return Err(HpackError::InvalidTableSizeUpdate);
     }
+    self.desired_table_size = new_size;
+    self.apply_target_size(new_size)
+  }
+
+  fn apply_target_size(&mut self, new_size: u32) -> Result<(), HpackError> {
     if new_size == self.target_table_size {
       return Ok(());
     }
