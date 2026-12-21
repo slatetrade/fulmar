@@ -19272,7 +19272,7 @@ fn qpack_dynamic_r2_split_push_reset_wrap_replay_and_untransmitted_section_ack()
   client.provide_stream(StreamRole::QpackEncOut, c_enc);
   client.provide_stream(StreamRole::QpackDecOut, c_dec);
   while client.poll_transmit().is_some() {}
-  client.set_max_push_id(100).unwrap();
+  client.set_max_push_id(8).unwrap();
   while client.poll_transmit().is_some() {}
   let _ = client
     .handle_stream(StreamId::new(3), &[0x00, 0x04, 0x00], &mut sc)
