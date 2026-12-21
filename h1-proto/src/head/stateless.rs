@@ -1269,11 +1269,11 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
   }))
 }
 
-/// Outcome of scanning a complete head block and parsing its start-line in
-/// relaxed mode.
-struct ScannedRelaxed<'a, L> {
+/// Outcome of scanning a complete head block in relaxed mode.
+struct ScannedRelaxed<'a> {
   block: &'a [u8],
-  start_line: L,
+  start_line_body: &'a [u8],
+  fast_start_line: bool,
   field_count: usize,
 }
 
@@ -1325,110 +1325,28 @@ fn finish_invalid_relaxed_obs_fold<T>(
   }
 }
 
-/// Start-line parser invoked at the end of [`scan_head_relaxed_with`] inside
-/// the already-entered [`Scan`] region so start-line parsing reuses `scan`
-/// without a second SIMD dispatch and preserves head-completion error
-/// precedence.
-trait RelaxedStartLine<'a> {
-  /// Whether this parser reads a response status-line (`true`) or request-line
-  /// (`false`).
-  const IS_RESPONSE: bool;
-  /// Parsed start-line value (`RequestLine<'a>` or `StatusLine<'a>`).
-  type Line;
-
-  /// Parses the start-line of `block`, given `start_line_end` (including CRLF)
-  /// and whether the literal start-line fast path already matched.
-  fn parse<S: Scan>(
-    scan: S,
-    block: &'a [u8],
-    start_line_end: usize,
-    fast_start_line: bool,
-  ) -> Result<Self::Line, H1Error>;
-}
-
-/// Request-line adapter for [`scan_head_relaxed_with`].
-struct RelaxedRequestLine;
-
-impl<'a> RelaxedStartLine<'a> for RelaxedRequestLine {
-  const IS_RESPONSE: bool = false;
-  type Line = RequestLine<'a>;
-
-  #[inline(always)]
-  fn parse<S: Scan>(
-    scan: S,
-    block: &'a [u8],
-    start_line_end: usize,
-    fast_start_line: bool,
-  ) -> Result<RequestLine<'a>, H1Error> {
-    if fast_start_line
-      && let (Some(method_bytes), Some(slash)) = (block.get(..3), block.get(4..5))
-      && let (Ok(method), Ok(path_and_query)) = (
-        core::str::from_utf8(method_bytes),
-        core::str::from_utf8(slash),
-      )
-    {
-      return Ok(RequestLine {
-        method,
-        target: Target::Origin { path_and_query },
-        version: Version::Http11,
-      });
-    }
-    let body = block
-      .get(..start_line_end.wrapping_sub(2))
-      .unwrap_or_default();
-    parse_request_line_relaxed_scan(scan, body)
-  }
-}
-
-/// Status-line adapter for [`scan_head_relaxed_with`].
-struct RelaxedStatusLine;
-
-impl<'a> RelaxedStartLine<'a> for RelaxedStatusLine {
-  const IS_RESPONSE: bool = true;
-  type Line = StatusLine<'a>;
-
-  #[inline(always)]
-  fn parse<S: Scan>(
-    _scan: S,
-    block: &'a [u8],
-    start_line_end: usize,
-    fast_start_line: bool,
-  ) -> Result<StatusLine<'a>, H1Error> {
-    if fast_start_line && let Some(reason) = block.get(13..15) {
-      return Ok(StatusLine {
-        version: Version::Http11,
-        code: 200,
-        reason,
-      });
-    }
-    let body = block
-      .get(..start_line_end.wrapping_sub(2))
-      .unwrap_or_default();
-    parse_status_line_relaxed(body)
-  }
-}
-
 /// Single-pass relaxed head scan: delimits each CRLF line inside one entered
-/// SIMD region so the loop-carried cursor advance (`rest -> next_rest`)
-/// depends only on a single `\r\n` search while field-colon lookup,
-/// leaf-inline OWS trimming, and span recording overlap out of order across
-/// headers.
-fn scan_head_relaxed_with<'a, const N: usize, P: RelaxedStartLine<'a>>(
+/// SIMD region so the loop-carried cursor advance (`at -> next_at`) depends
+/// only on a single `\r\n` search while field-colon lookup, leaf-inline OWS
+/// trimming, and span recording overlap out of order across headers without
+/// spilling live slices or slot pointers across SIMD calls.
+fn scan_head_relaxed<'a, const N: usize, const IS_RESPONSE: bool>(
   region: &'a [u8],
   slots: &mut HeaderSlots<N>,
   max_head_bytes: usize,
   max_headers: usize,
-) -> Result<Option<ScannedRelaxed<'a, P::Line>>, H1Error> {
-  struct ScanHeadRelaxed<'a, 's, const N: usize, P> {
+) -> Result<Option<ScannedRelaxed<'a>>, H1Error> {
+  struct ScanHeadRelaxed<'a, 's, const N: usize, const IS_RESPONSE: bool> {
     region: &'a [u8],
     slots: &'s mut HeaderSlots<N>,
     max_head_bytes: usize,
     max_headers: usize,
-    _parser: core::marker::PhantomData<P>,
   }
 
-  impl<'a, const N: usize, P: RelaxedStartLine<'a>> WithScan for ScanHeadRelaxed<'a, '_, N, P> {
-    type Output = Result<Option<ScannedRelaxed<'a, P::Line>>, H1Error>;
+  impl<'a, const N: usize, const IS_RESPONSE: bool> WithScan
+    for ScanHeadRelaxed<'a, '_, N, IS_RESPONSE>
+  {
+    type Output = Result<Option<ScannedRelaxed<'a>>, H1Error>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
@@ -1440,9 +1358,9 @@ fn scan_head_relaxed_with<'a, const N: usize, P: RelaxedStartLine<'a>>(
       let bounded = region.get(..limit).unwrap_or(region);
 
       let (start_line_end, fast_start_line) =
-        if P::IS_RESPONSE && bounded.starts_with(b"HTTP/1.1 200 OK\r\n") {
+        if IS_RESPONSE && bounded.starts_with(b"HTTP/1.1 200 OK\r\n") {
           (17, true)
-        } else if !P::IS_RESPONSE && bounded.starts_with(b"GET / HTTP/1.1\r\n") {
+        } else if !IS_RESPONSE && bounded.starts_with(b"GET / HTTP/1.1\r\n") {
           (16, true)
         } else {
           match delimit_line_scan(scan, bounded) {
@@ -1463,10 +1381,12 @@ fn scan_head_relaxed_with<'a, const N: usize, P: RelaxedStartLine<'a>>(
 
       let slot_buf = slots.spans.get_mut(..max_headers).unwrap_or_default();
       let mut at = start_line_end;
-      let mut rest = bounded.get(start_line_end..).unwrap_or_default();
       let mut count = 0usize;
 
-      while let Some(&first) = rest.first() {
+      while let Some(rest) = bounded.get(at..) {
+        let Some(&first) = rest.first() else {
+          break;
+        };
         if first <= b' ' {
           if first == b'\r' {
             if rest.get(1) == Some(&b'\n') {
@@ -1474,10 +1394,13 @@ fn scan_head_relaxed_with<'a, const N: usize, P: RelaxedStartLine<'a>>(
               let Some(block) = region.get(..end_of_head) else {
                 return Err(H1Error::HeadTooLarge(max_head_bytes));
               };
-              let start_line = P::parse(scan, block, start_line_end, fast_start_line)?;
+              let start_line_body = block
+                .get(..start_line_end.wrapping_sub(2))
+                .unwrap_or_default();
               return Ok(Some(ScannedRelaxed {
                 block,
-                start_line,
+                start_line_body,
+                fast_start_line,
                 field_count: count,
               }));
             }
@@ -1505,15 +1428,16 @@ fn scan_head_relaxed_with<'a, const N: usize, P: RelaxedStartLine<'a>>(
         let Some(cr) = scan.find_cr_or_lf(rest) else {
           break;
         };
-        let Some((body, [b'\r', b'\n', next_rest @ ..])) = rest.split_at_checked(cr) else {
+        if !matches!(rest.get(cr..), Some([b'\r', b'\n', ..])) {
           if rest.get(cr..) == Some(b"\r".as_slice()) {
             break;
           }
           return Err(malformed(at.saturating_add(cr), BARE_CR_OR_LF));
-        };
+        }
 
+        let body = rest.get(..cr).unwrap_or_default();
         let next_at = at.wrapping_add(cr).wrapping_add(2);
-        let Some(slot) = slot_buf.get_mut(count) else {
+        if count >= max_headers {
           return defer_head_error(
             bounded,
             region.len(),
@@ -1521,7 +1445,7 @@ fn scan_head_relaxed_with<'a, const N: usize, P: RelaxedStartLine<'a>>(
             next_at,
             H1Error::TooManyHeaders(max_headers),
           );
-        };
+        }
 
         let Some(colon) = scan.find_byte(body, b':') else {
           return defer_head_error(
@@ -1573,10 +1497,11 @@ fn scan_head_relaxed_with<'a, const N: usize, P: RelaxedStartLine<'a>>(
           }
         }
         let value_at = at.wrapping_add(colon).wrapping_add(1).wrapping_add(lead);
-        *slot = HeaderSpan::from_bounded(at, colon, value_at, trimmed.len());
+        if let Some(slot) = slot_buf.get_mut(count) {
+          *slot = HeaderSpan::from_bounded(at, colon, value_at, trimmed.len());
+        }
         count = count.wrapping_add(1);
         at = next_at;
-        rest = next_rest;
       }
 
       if region.len() >= max_head_bytes {
@@ -1587,12 +1512,11 @@ fn scan_head_relaxed_with<'a, const N: usize, P: RelaxedStartLine<'a>>(
     }
   }
 
-  let task = ScanHeadRelaxed {
+  let task = ScanHeadRelaxed::<N, IS_RESPONSE> {
     region,
     slots,
     max_head_bytes,
     max_headers,
-    _parser: core::marker::PhantomData::<P>,
   };
   if region.len().min(max_head_bytes) < 64 {
     swar::dispatch_baseline(task)
@@ -1638,12 +1562,10 @@ fn parse_target_relaxed(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> 
 }
 
 /// Parses an already CRLF-delimited request-line body under
-/// [`HeadValidation::Relaxed`] inside an entered [`Scan`] region.
+/// [`HeadValidation::Relaxed`], skipping per-byte method `tchar` and RFC 3986
+/// target checks while preserving single-SP framing and UTF-8 validity.
 #[inline]
-fn parse_request_line_relaxed_scan<S: Scan>(
-  scan: S,
-  body: &[u8],
-) -> Result<RequestLine<'_>, H1Error> {
+fn parse_request_line_relaxed(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
   let (method, after_method) = if let Some(pair) = split_common_method(body) {
     pair
   } else {
@@ -1664,7 +1586,7 @@ fn parse_request_line_relaxed_scan<S: Scan>(
 
   if let Some(target_bytes) = after_method.strip_suffix(b" HTTP/1.1")
     && target_bytes.first() == Some(&b'/')
-    && scan.find_byte(target_bytes, b' ').is_none()
+    && swar::find_byte(target_bytes, b' ').is_none()
     && let Ok(path_and_query) = core::str::from_utf8(target_bytes)
   {
     return Ok(RequestLine {
@@ -1757,21 +1679,32 @@ fn parse_request_head_relaxed<'a, 's, const N: usize>(
   let region = input.get(skip..).unwrap_or_default();
   let max_headers = options.max_headers.min(N);
 
-  let Some(scanned) = scan_head_relaxed_with::<N, RelaxedRequestLine>(
-    region,
-    slots,
-    options.max_head_bytes,
-    max_headers,
-  )?
+  let Some(scanned) =
+    scan_head_relaxed::<N, false>(region, slots, options.max_head_bytes, max_headers)?
   else {
     return Ok(None);
+  };
+
+  let request_line = if scanned.fast_start_line
+    && let (Some(method_bytes), Some(slash)) = (scanned.block.get(..3), scanned.block.get(4..5))
+    && let (Ok(method), Ok(path_and_query)) = (
+      core::str::from_utf8(method_bytes),
+      core::str::from_utf8(slash),
+    ) {
+    RequestLine {
+      method,
+      target: Target::Origin { path_and_query },
+      version: Version::Http11,
+    }
+  } else {
+    parse_request_line_relaxed(scanned.start_line_body)?
   };
 
   slots.len = scanned.field_count;
   Ok(Some(ParsedRequestHead {
     head: scanned.block,
     consumed: skip.saturating_add(scanned.block.len()),
-    request_line: scanned.start_line,
+    request_line,
     spans: slots.as_slice(),
   }))
 }
@@ -1784,21 +1717,29 @@ fn parse_response_head_relaxed<'a, 's, const N: usize>(
 ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
   let max_headers = options.max_headers.min(N);
 
-  let Some(scanned) = scan_head_relaxed_with::<N, RelaxedStatusLine>(
-    input,
-    slots,
-    options.max_head_bytes,
-    max_headers,
-  )?
+  let Some(scanned) =
+    scan_head_relaxed::<N, true>(input, slots, options.max_head_bytes, max_headers)?
   else {
     return Ok(None);
+  };
+
+  let status_line = if scanned.fast_start_line
+    && let Some(reason) = scanned.block.get(13..15)
+  {
+    StatusLine {
+      version: Version::Http11,
+      code: 200,
+      reason,
+    }
+  } else {
+    parse_status_line_relaxed(scanned.start_line_body)?
   };
 
   slots.len = scanned.field_count;
   Ok(Some(ParsedResponseHead {
     head: scanned.block,
     consumed: scanned.block.len(),
-    status_line: scanned.start_line,
+    status_line,
     spans: slots.as_slice(),
   }))
 }
