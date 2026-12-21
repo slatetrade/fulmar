@@ -38,7 +38,7 @@ MIN_VALID_ROUND_MS = 20.0
 MIN_ROUND_MS_TOL = 0.002
 
 BINARY_SCHEMA_VERSION = 6
-SLOT_SCHEMA_VERSION = 10
+SLOT_SCHEMA_VERSION = 11
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -1648,7 +1648,13 @@ def validate_binary_build(
     }
     if is_slot_record:
         expected_keys.update(
-            {"time_exe_sha256", "alloc_exe_sha256", "manifest_verified", "build_log_verified"}
+            {
+                "time_exe_sha256",
+                "alloc_exe_sha256",
+                "manifest_verified",
+                "build_log_verified",
+                "build_record_schema_version",
+            }
         )
     else:
         expected_keys.add("exe_sha256")
@@ -1758,9 +1764,27 @@ def validate_binary_build(
         out["manifest_verified"] = require_bool(
             raw["manifest_verified"], f"{ctx}.build.manifest_verified"
         )
-        out["build_log_verified"] = require_bool(
+        bl_ver = require_bool(
             raw["build_log_verified"], f"{ctx}.build.build_log_verified"
         )
+        br_sv = require_int(
+            raw["build_record_schema_version"],
+            f"{ctx}.build.build_record_schema_version",
+            min_val=0,
+        )
+        if bl_ver:
+            if br_sv != BUILD_RECORD_SCHEMA_VERSION:
+                die(
+                    f"{ctx}.build.build_record_schema_version={br_sv} is incompatible with "
+                    f"required policy version {BUILD_RECORD_SCHEMA_VERSION} when build_log_verified=true"
+                )
+        elif br_sv != 0:
+            die(
+                f"{ctx}.build.build_record_schema_version must be 0 when build_log_verified=false, "
+                f"got {br_sv}"
+            )
+        out["build_log_verified"] = bl_ver
+        out["build_record_schema_version"] = br_sv
     else:
         exe_sha = require_str(raw["exe_sha256"], f"{ctx}.build.exe_sha256", nonempty=True)
         if not SHA256_HEX_RE.match(exe_sha):
@@ -1811,6 +1835,12 @@ def validate_binary_manifest_file(
         die(f"{ctx}: canonical benchmark manifest forbids [patch] and [replace] tables")
     if "target" in doc:
         die(f"{ctx}: canonical benchmark manifest forbids [target] dependency tables")
+    ws = doc.get("workspace")
+    if not isinstance(ws, dict) or ws != {}:
+        die(
+            f"{ctx}: canonical benchmark manifest must declare an empty `[workspace]` table "
+            f"(no workspace.dependencies/members/patch inheritance), got {ws!r}"
+        )
 
     pkg = doc.get("package", {})
     if not isinstance(pkg, dict) or pkg.get("name") != expected_binary or pkg.get("version") != "0.0.0":
@@ -1859,6 +1889,8 @@ def validate_binary_manifest_file(
         {"package", "git", "rev", "branch", "tag", "version", "registry", "registry-index"}
     )
     for dname, dval in deps.items():
+        if isinstance(dval, dict) and "workspace" in dval:
+            die(f"{ctx}: dependency `{dname}` forbids `workspace = true` inheritance")
         if isinstance(dval, dict) and "path" in dval:
             exp_rel = allowed_local_paths.get(dname)
             if exp_rel is None or dval.get("path") != exp_rel:
@@ -1874,6 +1906,10 @@ def validate_binary_manifest_file(
         sub_deps = doc.get(dep_tbl_name, {})
         if isinstance(sub_deps, dict):
             for dname, dval in sub_deps.items():
+                if isinstance(dval, dict) and "workspace" in dval:
+                    die(
+                        f"{ctx}: [{dep_tbl_name}] dependency `{dname}` forbids `workspace = true` inheritance"
+                    )
                 if isinstance(dval, dict) and "path" in dval:
                     die(
                         f"{ctx}: [{dep_tbl_name}] dependency `{dname}` forbids unhashed local "
@@ -2086,6 +2122,12 @@ def _parse_rustc_invocations(stderr_path: str, ctx: str) -> dict[str, list[dict[
             elif key in RUSTC_FORBIDDEN_CODEGEN_OPTS:
                 forbidden_flags.append(f"-C {opt}")
 
+        # Pre-pass: rustc expands `@file` response files at ANY argv position
+        # before option parsing (including as an operand to `-C @file`).
+        for tok in argv:
+            if tok.startswith("@"):
+                forbidden_flags.append(tok)
+
         i = 0
         while i < len(argv):
             tok = argv[i]
@@ -2105,41 +2147,54 @@ def _parse_rustc_invocations(stderr_path: str, ctx: str) -> dict[str, list[dict[
                 crate_types.extend(tok[len("--crate-type="):].split(","))
                 i += 1
                 continue
-            if tok in ("-C", "--codegen") and i + 1 < len(argv):
-                apply_codegen_opt(argv[i + 1])
-                i += 2
+            if tok == "--test":
+                forbidden_flags.append(tok)
+                i += 1
+                continue
+            if tok in ("-C", "--codegen"):
+                if i + 1 >= len(argv):
+                    forbidden_flags.append(tok)
+                    i += 1
+                else:
+                    apply_codegen_opt(argv[i + 1])
+                    i += 2
                 continue
             if tok.startswith("--codegen="):
                 apply_codegen_opt(tok[len("--codegen="):])
                 i += 1
                 continue
-            if tok.startswith("-C") and len(tok) > 2:
-                apply_codegen_opt(tok[2:])
-                i += 1
-                continue
-            if tok == "-O":
-                opt_level = "2"
-                i += 1
-                continue
-            if tok == "-Z" and i + 1 < len(argv):
-                forbidden_flags.append(f"-Z {argv[i + 1]}")
-                i += 2
-                continue
-            if tok.startswith("-Z") and len(tok) > 2:
-                forbidden_flags.append(tok)
-                i += 1
-                continue
-            if tok.startswith("@"):
-                forbidden_flags.append(tok)
-                i += 1
-                continue
-            if tok == "--cfg" and i + 1 < len(argv):
-                cfgs.append(argv[i + 1])
-                i += 2
+            if tok == "--cfg":
+                if i + 1 >= len(argv):
+                    forbidden_flags.append(tok)
+                    i += 1
+                else:
+                    cfgs.append(argv[i + 1])
+                    i += 2
                 continue
             if tok.startswith("--cfg="):
                 cfgs.append(tok[len("--cfg="):])
                 i += 1
+                continue
+            if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                short_ch = tok[1]
+                if short_ch == "C":
+                    apply_codegen_opt(tok[2:])
+                    i += 1
+                    continue
+                if short_ch in ("L", "l", "A", "W", "D", "F", "o"):
+                    i += 2 if len(tok) == 2 else 1
+                    continue
+                if tok == "-O":
+                    opt_level = "2"
+                    forbidden_flags.append(tok)
+                    i += 1
+                    continue
+                # Reject -Z, -g, and any grouped short options (e.g. -gCpanic=abort, -gO, -vO).
+                forbidden_flags.append(tok)
+                if short_ch == "Z" and len(tok) == 2 and i + 1 < len(argv):
+                    i += 2
+                else:
+                    i += 1
                 continue
             i += 1
 
@@ -2370,11 +2425,18 @@ def capture_build(
         json.dump(record, fh, indent=2, allow_nan=False)
         fh.write("\n")
 
-    # Fail fast before measurements start: validate manifest, lockfile, runtime tree,
-    # fresh compiler artifacts, and effective rustc flags immediately.
+    # Fail fast before measurements start: validate manifest, lockfile provenance,
+    # runtime tree, fresh compiler artifacts, and effective rustc flags immediately.
     try:
         memspan_spec = parse_workspace_memspan_spec(workspace_manifest)
         resolved_map, _graph_sha = parse_single_lockfile(lock_path, expected_root_pkg=binary)
+        validate_binary_lock_provenance(
+            binary,
+            CANONICAL_BINARY_PACKAGES[binary]["declared"],
+            resolved_map,
+            f"--capture-build `{lock_path}`",
+            memspan_spec=memspan_spec,
+        )
         man_sha = validate_binary_manifest_file(manifest_path, binary, memspan_spec)
         active_feats, _fsha, croot, normal_pkgs = parse_feature_tree(
             out_tree, expected_root_pkg=binary, resolved=resolved_map
@@ -2540,9 +2602,36 @@ def validate_binary_build_record(
                 die(f"{ctx}: Cargo build did not finish successfully at `{log_path}`:{lineno}")
             saw_finished_ok = True
             continue
+        def _verify_local_path_pkg(pname_chk: str, sdetail_chk: str, loc_ctx: str) -> None:
+            if checkout_root is None:
+                return
+            dep_prefix, dep_parts = _normalize_abs_fs_path(sdetail_chk, loc_ctx)
+            root_prefix, root_parts = checkout_root
+            if (
+                dep_prefix != root_prefix
+                or len(dep_parts) <= len(root_parts)
+                or dep_parts[: len(root_parts)] != root_parts
+            ):
+                die(
+                    f"{loc_ctx}: compiled local crate `{pname_chk}` at `{sdetail_chk}` lies "
+                    "outside checkout root"
+                )
+            rel_ws = f"workspace:{'/'.join(dep_parts[len(root_parts) :])}"
+            if pname_chk == expected_binary:
+                exp_ws = f"workspace:ecosystem-bench/{expected_binary}"
+            else:
+                exp_ws = EXPECTED_WORKSPACE_REL_PATHS.get(pname_chk)
+            if exp_ws is None or rel_ws != exp_ws:
+                die(
+                    f"{loc_ctx}: compiled local crate `{pname_chk}` resolved `{rel_ws}`, "
+                    f"expected `{exp_ws}` (unhashed local path crates are forbidden)"
+                )
+
         if reason == "build-script-executed":
             pkg_id = require_str(msg.get("package_id"), f"{ctx}:{lineno}.package_id", nonempty=True)
-            pname, _pver, _skind, _sdetail = _parse_cargo_pkg_id(pkg_id, f"{ctx}:{lineno}")
+            pname, _pver, skind, sdetail = _parse_cargo_pkg_id(pkg_id, f"{ctx}:{lineno}")
+            if skind == "path":
+                _verify_local_path_pkg(pname, sdetail, f"{ctx}:{lineno}")
             raw_cfgs = msg.get("cfgs", [])
             if not isinstance(raw_cfgs, list) or not all(type(c) is str for c in raw_cfgs):
                 die(f"{ctx}:{lineno}: build-script-executed cfgs must be a list of strings")
@@ -2560,6 +2649,12 @@ def validate_binary_build_record(
         kinds = target.get("kind")
         if not isinstance(kinds, list) or not all(type(k) is str for k in kinds):
             die(f"{ctx}:{lineno}: compiler-artifact target.kind must be a list of strings")
+
+        # Validate local path provenance BEFORE skipping proc-macro / custom-build artifacts so
+        # external local proc-macros or build scripts cannot escape hashed workspace verification.
+        if skind == "path":
+            _verify_local_path_pkg(pname, sdetail, f"{ctx}:{lineno}")
+
         if any(k in ("custom-build", "proc-macro") for k in kinds):
             continue
 
@@ -2575,31 +2670,6 @@ def validate_binary_build_record(
                 f"{ctx}:{lineno}: forbidden dependency `{pname}` v{pver} was compiled into "
                 f"`{expected_binary}`"
             )
-
-        # Every local path compiler-artifact (including bench-common and uri-proto) must
-        # resolve strictly to its canonical hashed checkout-relative workspace path.
-        if skind == "path" and checkout_root is not None:
-            dep_prefix, dep_parts = _normalize_abs_fs_path(sdetail, f"{ctx}:{lineno}")
-            root_prefix, root_parts = checkout_root
-            if (
-                dep_prefix != root_prefix
-                or len(dep_parts) <= len(root_parts)
-                or dep_parts[: len(root_parts)] != root_parts
-            ):
-                die(
-                    f"{ctx}:{lineno}: compiled local crate `{pname}` at `{sdetail}` lies "
-                    "outside checkout root"
-                )
-            rel_ws = f"workspace:{'/'.join(dep_parts[len(root_parts) :])}"
-            if pname == expected_binary:
-                exp_ws = f"workspace:ecosystem-bench/{expected_binary}"
-            else:
-                exp_ws = EXPECTED_WORKSPACE_REL_PATHS.get(pname)
-            if exp_ws is None or rel_ws != exp_ws:
-                die(
-                    f"{ctx}:{lineno}: compiled local crate `{pname}` resolved `{rel_ws}`, "
-                    f"expected `{exp_ws}` (unhashed local path crates are forbidden)"
-                )
 
         prof = msg.get("profile")
         if not isinstance(prof, dict):
@@ -3288,6 +3358,11 @@ def parse_single_lockfile(path: str, expected_root_pkg: str) -> tuple[dict[str, 
         if not src:
             if chk:
                 die(f"lockfile `{path}` local package `{name}` {ver} has unexpected checksum {chk!r}")
+            if name != expected_root_pkg and name not in EXPECTED_WORKSPACE_REL_PATHS:
+                die(
+                    f"lockfile `{path}` reachable local package `{name}` {ver} is outside the "
+                    "canonical hashed workspace set"
+                )
         elif src.startswith("registry+"):
             if not SHA256_HEX_RE.match(chk):
                 die(
@@ -3881,6 +3956,9 @@ def combine_slot(
         rec["alloc_exe_sha256"] = binary_alloc_exe_sha[b]
         rec["manifest_verified"] = b in verified_manifests
         rec["build_log_verified"] = b in verified_build_logs
+        rec["build_record_schema_version"] = (
+            BUILD_RECORD_SCHEMA_VERSION if b in verified_build_logs else 0
+        )
         return rec
 
     binary_versions: dict[str, dict[str, Any]] = {}
@@ -4105,6 +4183,7 @@ def portable_binary_versions(bv: dict[str, dict[str, Any]]) -> dict[str, dict[st
                 "httparse_backend": binfo["httparse_backend"],
                 "manifest_verified": binfo["manifest_verified"],
                 "build_log_verified": binfo["build_log_verified"],
+                "build_record_schema_version": binfo["build_record_schema_version"],
             },
         }
     return out
@@ -5709,6 +5788,7 @@ def _selftest() -> int:
         cached_httparse: bool = False,
         bench_common_path_override: str | None = None,
         target_dir_override: str | None = None,
+        extra_jsonl_entry: dict[str, Any] | None = None,
         omit_bench_common: bool = False,
         scalar_leak_std_artifact: bool = False,
         scalar_leak_simd_cfg: bool = False,
@@ -5881,6 +5961,8 @@ def _selftest() -> int:
                 f"     Running `rustc --crate-name {bname} --crate-type bin "
                 f"-C opt-level=3 {lto_flag} -C codegen-units={bin_cgu}{xbf} src/bin/{bname}.rs`"
             )
+        if extra_jsonl_entry is not None:
+            entries.append(extra_jsonl_entry)
         entries.append({"reason": "build-finished", "success": True})
         with open(log_path, "w", encoding="utf-8") as fh:
             for item in entries:
@@ -7371,6 +7453,151 @@ def _selftest() -> int:
             ),
         )
         print("  ok: R17 alternate rustc spellings, isolated target dir / fresh artifacts, and canonical bench-common path lock verified")
+
+        # 20. R18: Grouped short rustc options, response-file operands, external local proc-macros,
+        #          legacy v10 slot rejection, build_record_schema_version lock, and lock provenance!
+        for flag_label, xbf in [
+            ("-gCpanic=abort grouped short option", "-gCpanic=abort"),
+            ("-gO grouped short option", "-gO"),
+            ("-vCopt-level=1 grouped short option", "-vCopt-level=1"),
+            ("-C @/dev/stdin response-file operand", "-C @/dev/stdin"),
+            ("--codegen @/dev/stdin response-file operand", "--codegen @/dev/stdin"),
+            ("--cfg @/dev/stdin response-file operand", "--cfg @/dev/stdin"),
+            ("-L @/dev/stdin response-file operand", "-L @/dev/stdin"),
+            ("--test flag in release build", "--test"),
+        ]:
+            slug = f"r18_{abs(hash(flag_label))}"
+            rec_r18_flag = write_canonical_build_record(
+                os.path.join(tmp, slug),
+                "bench-h1",
+                exe_time_map["bench-h1"],
+                exe_alloc_map["bench-h1"],
+                tree_h1,
+                lock_h1,
+                man_h1,
+                extra_bin_flags=xbf,
+            )
+            expect_fail(
+                f"rustc `{flag_label}` rejected",
+                lambda r=rec_r18_flag, s=slug: write_2a_slot(
+                    s,
+                    make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-r8"),
+                    h1_rec=r,
+                ),
+            )
+
+        man_ws_inh = write_canonical_manifest(
+            os.path.join(tmp, "h1_ws_inh.toml"),
+            "bench-h1",
+            extra_deps='evil-macro = { workspace = true }\n',
+            extra_toml='[workspace.dependencies]\nevil-macro = { path = "../../vendor/evil-macro" }\n',
+        )
+        expect_fail(
+            "manifest with [workspace.dependencies] + workspace = true rejected",
+            lambda: validate_binary_manifest_file(
+                man_ws_inh, "bench-h1", parse_workspace_memspan_spec(good_manifest)
+            ),
+        )
+        rec_local_pm = write_canonical_build_record(
+            os.path.join(tmp, "h1_local_pm"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+            extra_jsonl_entry={
+                "reason": "compiler-artifact",
+                "package_id": "path+file:///repo/vendor/evil-macro#0.1.0",
+                "target": {"kind": ["proc-macro"], "name": "evil_macro"},
+                "profile": {
+                    "opt_level": "0",
+                    "debuginfo": 2,
+                    "debug_assertions": True,
+                    "overflow_checks": True,
+                    "test": False,
+                },
+                "features": [],
+                "executable": None,
+                "fresh": False,
+            },
+        )
+        expect_fail(
+            "external local proc-macro artifact rejected in build record",
+            lambda: write_2a_slot(
+                "local_pm",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-pm"),
+                h1_rec=rec_local_pm,
+            ),
+        )
+        rec_local_bs = write_canonical_build_record(
+            os.path.join(tmp, "h1_local_bs"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+            extra_jsonl_entry={
+                "reason": "build-script-executed",
+                "package_id": "path+file:///repo/vendor/evil-build#0.1.0",
+                "cfgs": [],
+            },
+        )
+        expect_fail(
+            "external local build-script-executed rejected in build record",
+            lambda: write_2a_slot(
+                "local_bs",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-bs"),
+                h1_rec=rec_local_bs,
+            ),
+        )
+        lock_local_pm = write_canonical_lock(
+            os.path.join(tmp, "h1_local_pm.lock"),
+            "bench-h1",
+            extra_pkg=("evil-macro", "0.1.0", "", ""),
+        )
+        expect_fail(
+            "lockfile with unhashed local proc-macro package rejected",
+            lambda: parse_single_lockfile(lock_local_pm, "bench-h1"),
+        )
+
+        legacy_v10 = os.path.join(tmp, "legacy_v10.json")
+        with open(s_full, encoding="utf-8") as fh:
+            d10 = json.load(fh)
+        d10["schema_version"] = 10
+        with open(legacy_v10, "w", encoding="utf-8") as fh:
+            json.dump(d10, fh)
+        expect_fail("legacy schema_version=10 slot rejected under v11 policy", lambda: load_slot(legacy_v10))
+
+        bad_brsv = os.path.join(tmp, "bad_brsv.json")
+        with open(s_full, encoding="utf-8") as fh:
+            dbs = json.load(fh)
+        dbs["binary_versions"]["bench-h1"]["build"]["build_record_schema_version"] = 1
+        with open(bad_brsv, "w", encoding="utf-8") as fh:
+            json.dump(dbs, fh)
+        expect_fail(
+            "slot claiming build_log_verified=true with legacy build_record_schema_version=1 rejected",
+            lambda: load_slot(bad_brsv, workspace_manifest=good_manifest),
+        )
+
+        lock_old_hp_sc = write_canonical_lock(
+            os.path.join(tmp, "sc_hp100.lock"),
+            "bench-httparse-scalar",
+            httparse_ver="1.10.0",
+            httparse_chk=chk("9"),
+        )
+        res_old_hp, _ = parse_single_lockfile(lock_old_hp_sc, "bench-httparse-scalar")
+        expect_fail(
+            "canonical lock provenance rejects httparse 1.10.0 vs declared 1.10.1 at capture stage",
+            lambda: validate_binary_lock_provenance(
+                "bench-httparse-scalar",
+                CANONICAL_BINARY_PACKAGES["bench-httparse-scalar"]["declared"],
+                res_old_hp,
+                "selftest-capture-lock",
+            ),
+        )
+        print("  ok: R18 grouped options, @response-files, local proc-macros, slot v11 policy, and capture lock validation verified")
 
     print("selftest: ok")
     return 0

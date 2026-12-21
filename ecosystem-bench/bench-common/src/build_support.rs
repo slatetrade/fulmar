@@ -30,22 +30,36 @@ fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
     return;
   }
   let flags: Vec<&str> = text.split('\x1f').filter(|s| !s.is_empty()).collect();
+  if is_release {
+    for &tok in &flags {
+      if tok.starts_with('@') {
+        panic!("release benchmark forbids response file `{tok}` in RUSTFLAGS");
+      }
+    }
+  }
   let mut idx = 0usize;
   while idx < flags.len() {
     let tok = flags[idx];
-    if is_release && tok.starts_with('@') {
-      panic!("release benchmark forbids response file `{tok}` in RUSTFLAGS");
+    if is_release && tok == "--test" {
+      panic!("release benchmark forbids `--test` in RUSTFLAGS");
     }
-    if is_release && tok == "-O" {
-      panic!("release benchmark forbids `-O` (opt-level=2) in RUSTFLAGS");
-    }
-    if is_release && (tok == "-Z" || tok.starts_with("-Z")) {
-      panic!("release benchmark forbids unstable `-Z` flag `{tok}` in RUSTFLAGS");
+    if is_release && tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1 {
+      let short_ch = tok.as_bytes()[1] as char;
+      if !matches!(short_ch, 'C' | 'L' | 'l' | 'A' | 'W' | 'D' | 'F' | 'o') {
+        panic!("release benchmark forbids short/grouped rustc flag `{tok}` in RUSTFLAGS");
+      }
+      if matches!(short_ch, 'L' | 'l' | 'A' | 'W' | 'D' | 'F' | 'o') {
+        idx += if tok.len() == 2 { 2 } else { 1 };
+        continue;
+      }
     }
 
     let cfg_val = if tok == "--cfg" {
       idx += 1;
-      flags.get(idx).copied()
+      match flags.get(idx).copied() {
+        Some(v) => Some(v),
+        None => panic!("benchmark forbids dangling `--cfg` in RUSTFLAGS"),
+      }
     } else {
       tok.strip_prefix("--cfg=")
     };
@@ -63,7 +77,10 @@ fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
 
     let c_arg = if tok == "-C" || tok == "--codegen" {
       idx += 1;
-      flags.get(idx).copied()
+      match flags.get(idx).copied() {
+        Some(v) => Some(v),
+        None => panic!("benchmark forbids dangling `{tok}` in RUSTFLAGS"),
+      }
     } else if let Some(rest) = tok.strip_prefix("--codegen=") {
       Some(rest)
     } else if tok.len() > 2 {
