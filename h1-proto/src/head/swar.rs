@@ -851,26 +851,6 @@ fn find_colon_or_eol_swar(bytes: &[u8]) -> Option<usize> {
   unchecked::find_colon_or_eol_swar_fast(bytes)
 }
 
-/// Finds the first `b':'`, `b'\r'`, or `b'\n'` byte in `bytes`, using a
-/// hoisted [`Tier`].
-#[inline]
-pub(crate) fn find_colon_or_eol_with(tier: Tier, bytes: &[u8]) -> Option<usize> {
-  #[cfg(feature = "memspan")]
-  if bytes.len() < MEMSPAN_SCAN_MIN {
-    return find_colon_or_eol_swar(bytes);
-  }
-  struct FindColonOrEol<'a>(&'a [u8]);
-  impl WithScan for FindColonOrEol<'_> {
-    type Output = Option<usize>;
-
-    #[inline(always)]
-    fn call<S: Scan>(self, scan: S) -> Option<usize> {
-      scan.find_colon_or_eol(self.0)
-    }
-  }
-  dispatch_with(tier, FindColonOrEol(bytes))
-}
-
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes` using 64-bit SWAR.
 #[inline(always)]
 fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
@@ -1569,19 +1549,27 @@ mod tests {
         Result<(), usize>,
         Option<usize>,
         Option<usize>,
-        Option<usize>,
       );
 
-      #[inline(always)]
+      #[inline]
       fn call<S: Scan>(self, scan: S) -> Self::Output {
         (
           scan.skip_tchar(self.0),
           scan.skip_field_content(self.0),
           scan.validate_field_value(self.0),
           scan.find_byte(self.0, b':'),
-          scan.find_colon_or_eol(self.0),
           scan.find_cr_or_lf(self.0),
         )
+      }
+    }
+
+    struct ProbeColonOrEol<'a>(&'a [u8]);
+    impl WithScan for ProbeColonOrEol<'_> {
+      type Output = Option<usize>;
+
+      #[inline]
+      fn call<S: Scan>(self, scan: S) -> Self::Output {
+        scan.find_colon_or_eol(self.0)
       }
     }
 
@@ -1592,11 +1580,13 @@ mod tests {
     ] {
       let mut buf = [b'a'; 129];
       let slice = &buf[..len];
-      assert_eq!(dispatch(Probe(slice)), (len, len, Ok(()), None, None, None));
+      assert_eq!(dispatch(Probe(slice)), (len, len, Ok(()), None, None));
       assert_eq!(
         dispatch_baseline(Probe(slice)),
-        (len, len, Ok(()), None, None, None)
+        (len, len, Ok(()), None, None)
       );
+      assert_eq!(dispatch(ProbeColonOrEol(slice)), None);
+      assert_eq!(dispatch_baseline(ProbeColonOrEol(slice)), None);
       for pos in [
         0usize,
         1,
@@ -1625,14 +1615,7 @@ mod tests {
           let expected_colon = (stop == b':').then_some(pos);
           let expected_colon_or_eol = matches!(stop, b':' | b'\r' | b'\n').then_some(pos);
           let expected_eol = matches!(stop, b'\r' | b'\n').then_some(pos);
-          let expected = (
-            pos,
-            expected_fc,
-            expected_val,
-            expected_colon,
-            expected_colon_or_eol,
-            expected_eol,
-          );
+          let expected = (pos, expected_fc, expected_val, expected_colon, expected_eol);
           assert_eq!(
             dispatch(Probe(&buf[..len])),
             expected,
@@ -1642,6 +1625,16 @@ mod tests {
             dispatch_baseline(Probe(&buf[..len])),
             expected,
             "baseline len={len} pos={pos} stop={stop:#04x}"
+          );
+          assert_eq!(
+            dispatch(ProbeColonOrEol(&buf[..len])),
+            expected_colon_or_eol,
+            "dispatch colon_or_eol len={len} pos={pos} stop={stop:#04x}"
+          );
+          assert_eq!(
+            dispatch_baseline(ProbeColonOrEol(&buf[..len])),
+            expected_colon_or_eol,
+            "baseline colon_or_eol len={len} pos={pos} stop={stop:#04x}"
           );
         }
       }

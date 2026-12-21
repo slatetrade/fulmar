@@ -48,7 +48,159 @@ const _: () = {
   assert!(!crate::grammar::is_token_byte(b'\n'));
   assert!(!is_reason_byte(b'\r'));
   assert!(!is_reason_byte(b'\n'));
+  assert!(is_reason_byte(b' '));
+  assert!(is_reason_byte(b'\t'));
 };
+
+/// Maximum strict field-value prefix scanned inline before handing longer
+/// values to [`scan_strict_long_value`], bounding worst-case trailing-OWS
+/// duplicate inspection to a constant 256 bytes regardless of `MAX_HEAD_BYTES`.
+const STRICT_SHORT_VALUE_CAP: usize = 256;
+
+/// Outcome of validating and trimming a strict field value exceeding
+/// [`STRICT_SHORT_VALUE_CAP`] bytes in a single entered SIMD region.
+enum StrictLongVal {
+  /// Valid field-content ending at `val_raw_len` followed by `\r\n`, with
+  /// trailing OWS trimmed to `val_len <= val_raw_len`.
+  Complete { val_raw_len: usize, val_len: usize },
+  /// Exhausted `val_rest` in valid field-content or ended at a lone trailing CR.
+  Partial,
+  /// CTL, DEL, bare LF, or bare CR followed by a non-LF byte.
+  Invalid,
+}
+
+/// Outlined single-pass validator and trailing-OWS trimmer for strict field
+/// values whose first [`STRICT_SHORT_VALUE_CAP`] bytes are already validated
+/// field-content starting at a non-OWS byte (`val_rest.len() > 256`).
+///
+/// Enters `swar::dispatch` once, scans 256-byte windows via
+/// `scan.skip_field_content`, and whenever a window ends on SP/HTAB skips the
+/// entire contiguous OWS run forward once via `scan.skip_ows` (both SP and
+/// HTAB are valid strict field-content). Trailing-OWS trimming therefore never
+/// inspects more than the single final `<= 256`-byte window.
+#[cold]
+#[inline(never)]
+fn scan_strict_long_value(val_rest: &[u8]) -> StrictLongVal {
+  struct ScanStrictLong<'a>(&'a [u8]);
+
+  impl swar::WithScan for ScanStrictLong<'_> {
+    type Output = StrictLongVal;
+
+    #[inline(always)]
+    fn call<S: swar::Scan>(self, scan: S) -> Self::Output {
+      let val_rest = self.0;
+      let len = val_rest.len();
+      if len <= STRICT_SHORT_VALUE_CAP {
+        return StrictLongVal::Partial;
+      }
+
+      // `val_rest[..STRICT_SHORT_VALUE_CAP]` is already validated field-content
+      // and `val_rest[0]` is non-OWS, so any trailing OWS inside the initial
+      // 256-byte window stops at `>= 1`.
+      let mut off = STRICT_SHORT_VALUE_CAP;
+      // SAFETY: `len > STRICT_SHORT_VALUE_CAP`, so `STRICT_SHORT_VALUE_CAP - 1 < len`.
+      let init_last = unsafe { *val_rest.get_unchecked(STRICT_SHORT_VALUE_CAP.wrapping_sub(1)) };
+      if init_last == b' ' || init_last == b'\t' {
+        let skipped = scan.skip_ows(val_rest, STRICT_SHORT_VALUE_CAP);
+        if skipped >= len {
+          return StrictLongVal::Partial;
+        }
+        // SAFETY: `skipped < len == val_rest.len()`.
+        let b = unsafe { *val_rest.get_unchecked(skipped) };
+        if b == b'\r' {
+          let lf_idx = skipped.wrapping_add(1);
+          if lf_idx >= len {
+            return StrictLongVal::Partial;
+          }
+          // SAFETY: `lf_idx < len == val_rest.len()`.
+          if unsafe { *val_rest.get_unchecked(lf_idx) } == b'\n' {
+            let val_len = trim_trailing_ows_inline(val_rest, 0, STRICT_SHORT_VALUE_CAP);
+            return StrictLongVal::Complete {
+              val_raw_len: skipped,
+              val_len,
+            };
+          }
+          return StrictLongVal::Invalid;
+        }
+        if !is_reason_byte(b) {
+          return StrictLongVal::Invalid;
+        }
+        off = skipped.wrapping_add(1);
+      }
+
+      // Loop invariant: `val_rest[..off]` is validated field-content and
+      // `val_rest[off - 1]` is non-OWS, so trailing-OWS trimming at EOL can
+      // never cross `off` (at most `STRICT_SHORT_VALUE_CAP` bytes).
+      while off < len {
+        let chunk_end = len.min(off.wrapping_add(STRICT_SHORT_VALUE_CAP));
+        // SAFETY: `off < chunk_end <= len == val_rest.len()`.
+        let chunk = unsafe { val_rest.get_unchecked(off..chunk_end) };
+        let run = scan.skip_field_content(chunk);
+        if run < chunk.len() {
+          let stop = off.wrapping_add(run);
+          let lf_idx = stop.wrapping_add(1);
+          // SAFETY: `stop < chunk_end <= len`.
+          let b0 = unsafe { *val_rest.get_unchecked(stop) };
+          if lf_idx >= len {
+            return if b0 == b'\r' {
+              StrictLongVal::Partial
+            } else {
+              StrictLongVal::Invalid
+            };
+          }
+          // SAFETY: `lf_idx < len`.
+          let b1 = unsafe { *val_rest.get_unchecked(lf_idx) };
+          if b0 == b'\r' && b1 == b'\n' {
+            let val_len = trim_trailing_ows_inline(val_rest, off, stop);
+            return StrictLongVal::Complete {
+              val_raw_len: stop,
+              val_len,
+            };
+          }
+          return StrictLongVal::Invalid;
+        }
+        if chunk_end == len {
+          return StrictLongVal::Partial;
+        }
+        // SAFETY: `off < chunk_end < len`, so `chunk_end - 1 < len`.
+        let last = unsafe { *val_rest.get_unchecked(chunk_end.wrapping_sub(1)) };
+        if last != b' ' && last != b'\t' {
+          off = chunk_end;
+          continue;
+        }
+        let skipped = scan.skip_ows(val_rest, chunk_end);
+        if skipped >= len {
+          return StrictLongVal::Partial;
+        }
+        // SAFETY: `skipped < len`.
+        let b = unsafe { *val_rest.get_unchecked(skipped) };
+        if b == b'\r' {
+          let lf_idx = skipped.wrapping_add(1);
+          if lf_idx >= len {
+            return StrictLongVal::Partial;
+          }
+          // SAFETY: `lf_idx < len`.
+          if unsafe { *val_rest.get_unchecked(lf_idx) } == b'\n' {
+            let val_len = trim_trailing_ows_inline(val_rest, off, chunk_end);
+            return StrictLongVal::Complete {
+              val_raw_len: skipped,
+              val_len,
+            };
+          }
+          return StrictLongVal::Invalid;
+        }
+        if !is_reason_byte(b) {
+          return StrictLongVal::Invalid;
+        }
+        off = skipped.wrapping_add(1);
+      }
+
+      StrictLongVal::Partial
+    }
+  }
+
+  swar::dispatch(ScanStrictLong(val_rest))
+}
 
 /// Sets bit 7 of the lowest byte lane in `word` that equals zero and clears
 /// bit 7 of every lane strictly below it.
@@ -502,44 +654,62 @@ impl<'a> BoundedCursor<'a> {
     // SAFETY: `name_len < rest_len`, so `after_colon_off <= rest_len`.
     let after_colon = unsafe { rest.get_unchecked(after_colon_off..) };
     let (lead_ows, val_rest) = split_leading_ows_fast(after_colon);
-    let val_raw_len = skip_val(val_rest);
     let val_rest_len = val_rest.len();
-    if val_raw_len >= val_rest_len.saturating_sub(1) {
-      if val_raw_len >= val_rest_len {
-        // Every byte in `val_rest` is valid field-content (never CR or LF).
-        self.pos = self.bounded.len();
+    let probe_len = val_rest_len.min(STRICT_SHORT_VALUE_CAP);
+    // SAFETY: `probe_len <= val_rest_len == val_rest.len()`.
+    let val_probe = unsafe { val_rest.get_unchecked(..probe_len) };
+    let val_raw_len = skip_val(val_probe);
+    let (val_raw_len, val_len) = if val_raw_len < probe_len {
+      if val_raw_len >= val_rest_len.saturating_sub(1) {
+        // `val_raw_len + 1 == val_rest_len`: check for an undecided lone CR.
+        // SAFETY: `val_raw_len < probe_len <= val_rest_len`.
+        if unsafe { *val_rest.get_unchecked(val_raw_len) } == b'\r' {
+          self.pos = self.bounded.len();
+        }
         return None;
       }
-      // `val_raw_len + 1 == val_rest_len`: check for an undecided lone CR.
-      // SAFETY: `val_raw_len < val_rest_len`.
-      if unsafe { *val_rest.get_unchecked(val_raw_len) } == b'\r' {
-        self.pos = self.bounded.len();
+      // SAFETY: `val_raw_len < val_rest_len - 1` implies `val_raw_len + 1 < val_rest_len`.
+      let (cr, lf) = unsafe {
+        (
+          *val_rest.get_unchecked(val_raw_len),
+          *val_rest.get_unchecked(val_raw_len.wrapping_add(1)),
+        )
+      };
+      if cr != b'\r' || lf != b'\n' {
+        return None;
       }
-      return None;
-    }
-    // SAFETY: `val_raw_len < val_rest_len - 1` implies `val_raw_len + 1 < val_rest_len`.
-    let (cr, lf) = unsafe {
-      (
-        *val_rest.get_unchecked(val_raw_len),
-        *val_rest.get_unchecked(val_raw_len.wrapping_add(1)),
-      )
-    };
-    if cr != b'\r' || lf != b'\n' {
-      return None;
-    }
-    let val_len = if val_raw_len > 0 {
-      // SAFETY: `val_raw_len > 0` and `val_raw_len < val_rest_len`, so
-      // `val_raw_len - 1 < val_rest_len`.
-      let last = unsafe { *val_rest.get_unchecked(val_raw_len.wrapping_sub(1)) };
-      if last == b' ' || last == b'\t' {
-        trim_trailing_ows_slow(val_rest, 0, val_raw_len.wrapping_sub(1))
+      let trimmed = if val_raw_len > 0 {
+        // SAFETY: `val_raw_len > 0` and `val_raw_len < val_rest_len`, so
+        // `val_raw_len - 1 < val_rest_len`.
+        let last = unsafe { *val_rest.get_unchecked(val_raw_len.wrapping_sub(1)) };
+        if last == b' ' || last == b'\t' {
+          trim_trailing_ows_slow(val_rest, 0, val_raw_len.wrapping_sub(1))
+        } else {
+          val_raw_len
+        }
       } else {
-        val_raw_len
-      }
+        0
+      };
+      (val_raw_len, trimmed)
+    } else if probe_len == val_rest_len {
+      // Every byte in `val_rest` is valid field-content (never CR or LF).
+      self.pos = self.bounded.len();
+      return None;
     } else {
-      0
+      match scan_strict_long_value(val_rest) {
+        StrictLongVal::Complete {
+          val_raw_len,
+          val_len,
+        } => (val_raw_len, val_len),
+        StrictLongVal::Partial => {
+          self.pos = self.bounded.len();
+          return None;
+        }
+        StrictLongVal::Invalid => return None,
+      }
     };
-    // SAFETY: `val_len <= val_raw_len < val_rest_len`.
+    // SAFETY: `val_len <= val_raw_len < val_rest_len` (on both the short path
+    // and `StrictLongVal::Complete`).
     let value = unsafe { val_rest.get_unchecked(..val_len) };
     let value_at = line_start
       .wrapping_add(after_colon_off)
