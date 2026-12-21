@@ -10,6 +10,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn parse_bool_flag(val: Option<&str>) -> Option<bool> {
+  match val {
+    None => Some(true),
+    Some(v) => match v.to_ascii_lowercase().as_str() {
+      "y" | "yes" | "on" | "true" => Some(true),
+      "n" | "no" | "off" | "false" => Some(false),
+      _ => None,
+    },
+  }
+}
+
 fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
   let Some(raw) = env::var_os("CARGO_ENCODED_RUSTFLAGS") else {
     return;
@@ -22,6 +33,16 @@ fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
   let mut idx = 0usize;
   while idx < flags.len() {
     let tok = flags[idx];
+    if is_release && tok.starts_with('@') {
+      panic!("release benchmark forbids response file `{tok}` in RUSTFLAGS");
+    }
+    if is_release && tok == "-O" {
+      panic!("release benchmark forbids `-O` (opt-level=2) in RUSTFLAGS");
+    }
+    if is_release && (tok == "-Z" || tok.starts_with("-Z")) {
+      panic!("release benchmark forbids unstable `-Z` flag `{tok}` in RUSTFLAGS");
+    }
+
     let cfg_val = if tok == "--cfg" {
       idx += 1;
       flags.get(idx).copied()
@@ -36,38 +57,96 @@ fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
       if is_bench_h1 && (name.starts_with("memspan_") || name.starts_with("httparse_")) {
         panic!("bench-h1 forbids compiler override cfg `{cfg_expr}` in RUSTFLAGS");
       }
+      idx += 1;
+      continue;
     }
 
-    let c_arg = if tok == "-C" {
+    let c_arg = if tok == "-C" || tok == "--codegen" {
       idx += 1;
       flags.get(idx).copied()
-    } else {
+    } else if let Some(rest) = tok.strip_prefix("--codegen=") {
+      Some(rest)
+    } else if tok.len() > 2 {
       tok.strip_prefix("-C")
+    } else {
+      None
     };
     if let Some(opt) = c_arg {
+      let (raw_key, val_opt) = match opt.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (opt, None),
+      };
+      let key = raw_key.trim().replace('_', "-").to_ascii_lowercase();
       if is_release {
-        if let Some(val) = opt.strip_prefix("opt-level=")
-          && val != "3"
-        {
-          panic!("release benchmark forbids `-C opt-level={val}` (expected 3)");
-        }
-        if let Some(val) = opt.strip_prefix("lto=")
-          && val != "fat"
-        {
-          panic!("release benchmark forbids `-C lto={val}` (expected fat)");
-        }
-        if let Some(val) = opt.strip_prefix("codegen-units=")
-          && val != "1"
-        {
-          panic!("release benchmark forbids `-C codegen-units={val}` (expected 1)");
-        }
-        if let Some(val) = opt.strip_prefix("debug-assertions=")
-          && !matches!(val, "n" | "no" | "false" | "off")
-        {
-          panic!("release benchmark forbids `-C debug-assertions={val}`");
+        match key.as_str() {
+          "opt-level" => {
+            if val_opt != Some("3") {
+              panic!("release benchmark forbids codegen `{opt}` (expected opt-level=3)");
+            }
+          }
+          "lto" => {
+            let ok = match val_opt {
+              None => true,
+              Some(v) => matches!(
+                v.to_ascii_lowercase().as_str(),
+                "y" | "yes" | "on" | "true" | "fat"
+              ),
+            };
+            if !ok {
+              panic!("release benchmark forbids codegen `{opt}` (expected lto=fat)");
+            }
+          }
+          "codegen-units" => {
+            if val_opt != Some("1") {
+              panic!("release benchmark forbids codegen `{opt}` (expected codegen-units=1)");
+            }
+          }
+          "embed-bitcode" => {
+            if parse_bool_flag(val_opt) != Some(true) {
+              panic!("release benchmark forbids codegen `{opt}` (bitcode required for fat LTO)");
+            }
+          }
+          "debug-assertions" => {
+            if parse_bool_flag(val_opt) != Some(false) {
+              panic!("release benchmark forbids codegen `{opt}`");
+            }
+          }
+          "overflow-checks" => {
+            if parse_bool_flag(val_opt) != Some(false) {
+              panic!("release benchmark forbids codegen `{opt}`");
+            }
+          }
+          "panic" => {
+            if val_opt.map(str::to_ascii_lowercase).as_deref() != Some("unwind") {
+              panic!("release benchmark forbids codegen `{opt}` (expected default unwind)");
+            }
+          }
+          "force-frame-pointers" => {
+            if parse_bool_flag(val_opt) != Some(false) {
+              panic!("release benchmark forbids codegen `{opt}`");
+            }
+          }
+          "no-vectorize-loops"
+          | "no-vectorize-slp"
+          | "no-prepopulate-passes"
+          | "inline-threshold"
+          | "llvm-args"
+          | "passes"
+          | "instrument-coverage"
+          | "profile-generate"
+          | "profile-use"
+          | "prefer-dynamic"
+          | "soft-float"
+          | "control-flow-guard" => {
+            panic!("release benchmark forbids optimization override codegen `{opt}`");
+          }
+          _ => {}
         }
       }
-      if is_bench_h1 && let Some(tf) = opt.strip_prefix("target-feature=") {
+      if is_bench_h1
+        && key == "target-feature"
+        && let Some(tf) = val_opt
+      {
         for item in tf.split(',') {
           let trimmed = item.trim();
           if let Some(disabled) = trimmed.strip_prefix('-')
@@ -76,7 +155,7 @@ fn check_encoded_rustflags(is_bench_h1: bool, is_release: bool) {
               || disabled.starts_with("avx2")
               || disabled.starts_with("avx512"))
           {
-            panic!("bench-h1 forbids disabling SIMD feature `{trimmed}` via `-C target-feature`");
+            panic!("bench-h1 forbids disabling SIMD feature `{trimmed}` via target-feature");
           }
         }
       }

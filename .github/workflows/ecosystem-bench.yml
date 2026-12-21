@@ -218,27 +218,35 @@ jobs:
           manifest_files=()
           build_record_files=()
 
-          # Phase 1: build every isolated binary and atomically capture build logs,
-          # rustc flags, normal runtime feature trees, and executable digests.
+          # Phase 1: build every isolated binary into a fresh private target directory
+          # and atomically capture build logs, rustc flags, feature trees, and exe hashes.
+          target_dirs=()
+          time_exes=()
+          alloc_exes=()
           for pkg in "${pkgs[@]}"; do
             manifest="ecosystem-bench/${pkg}/Cargo.toml"
             base="${pkg//-/_}"
+            rec_path="raw-json/${base}_build_record.json"
             echo "::group::build ${pkg} (release fat LTO)"
             python3 ci/ecosystem_bench.py --capture-build \
               --binary "$pkg" \
               --manifest "$manifest" \
+              --workspace-manifest Cargo.toml \
               --out-log "raw-json/${base}_build.jsonl" \
               --out-stderr "raw-json/${base}_build.stderr" \
               --out-tree "raw-json/${base}_tree.txt" \
-              --out-record "raw-json/${base}_build_record.json"
+              --out-record "$rec_path"
             echo "::endgroup::"
+            target_dirs+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target_dir"])' "$rec_path")")
+            time_exes+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["time_exe_path"])' "$rec_path")")
+            alloc_exes+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["alloc_exe_path"])' "$rec_path")")
             lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
             tree_files+=("${pkg}=raw-json/${base}_tree.txt")
             manifest_files+=("${pkg}=${manifest}")
-            build_record_files+=("${pkg}=raw-json/${base}_build_record.json")
+            build_record_files+=("${pkg}=${rec_path}")
           done
 
-          # Verify feature isolation and scalar Pico backend on the exact resolved builds.
+          # Verify feature isolation and scalar Pico backend on the exact isolated captures.
           swar_tree="$(cargo tree --locked --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
           test -n "$swar_tree"
           assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
@@ -251,26 +259,28 @@ jobs:
           test -n "$h1_tree"
           assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
 
-          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/release/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
+          h1_target_dir="${target_dirs[0]}"
+          sc_target_dir="${target_dirs[2]}"
+          httparse_h1_out="$(find "${h1_target_dir}/release/build" \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
           if [ -z "$httparse_h1_out" ]; then
-            echo "::error::could not locate httparse build-script output in bench-h1/target/release/build"
+            echo "::error::could not locate httparse build-script output in ${h1_target_dir}/release/build"
             exit 1
           fi
           if ! grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"; then
             echo "::error::httparse SIMD cfg missing in bench-h1 (${httparse_h1_out})"
             exit 1
           fi
-          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/release/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
+          httparse_sc_out="$(find "${sc_target_dir}/release/build" \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
           if [ -z "$httparse_sc_out" ]; then
-            echo "::error::could not locate httparse build-script output in bench-httparse-scalar/target/release/build"
+            echo "::error::could not locate httparse build-script output in ${sc_target_dir}/release/build"
             exit 1
           fi
           httparse_sc_text="$(cat "$httparse_sc_out")"
           assert_absent '^cargo:rustc-cfg=httparse_simd' "$httparse_sc_text" "httparse SIMD cfg enabled in bench-httparse-scalar (${httparse_sc_out})" "-q"
 
-          pico_lib="$(find ecosystem-bench/bench-h1/target/release/build -name 'libpicohttpparser.a' -print -quit)"
+          pico_lib="$(find "${h1_target_dir}/release/build" -name 'libpicohttpparser.a' -print -quit)"
           if [ -z "$pico_lib" ]; then
-            echo "::error::could not locate libpicohttpparser.a in bench-h1/target/release/build"
+            echo "::error::could not locate libpicohttpparser.a in ${h1_target_dir}/release/build"
             exit 1
           fi
           pico_disasm="$(objdump -d "$pico_lib")"
@@ -286,7 +296,7 @@ jobs:
               pkg="${pkgs[$idx]}"
               base="${pkg//-/_}"
               t_out="raw-json/${base}_time_r${r}.json"
-              "ecosystem-bench/${pkg}/target/release/${base}_time" \
+              "${time_exes[$idx]}" \
                 --rounds 1 \
                 --round-seed "$r" \
                 --slot "$BENCH_SLOT" \
@@ -301,11 +311,12 @@ jobs:
 
           # Phase 3: run allocation counters separately after all wall-clock rounds complete.
           alloc_files=()
-          for pkg in "${pkgs[@]}"; do
+          for ((idx = 0; idx < pkg_count; idx++)); do
+            pkg="${pkgs[$idx]}"
             base="${pkg//-/_}"
             echo "::group::alloc ${pkg}"
             a_out="raw-json/${base}_alloc.json"
-            "ecosystem-bench/${pkg}/target/release/${base}_alloc" \
+            "${alloc_exes[$idx]}" \
               --ops 100 \
               --slot "$BENCH_SLOT" \
               --git-sha "${BENCH_SHA:0:12}" \
@@ -407,27 +418,35 @@ jobs:
           manifest_files=()
           build_record_files=()
 
-          # Phase 1: build every isolated binary and atomically capture build logs,
-          # rustc flags, normal runtime feature trees, and executable digests.
+          # Phase 1: build every isolated binary into a fresh private target directory
+          # and atomically capture build logs, rustc flags, feature trees, and exe hashes.
+          target_dirs=()
+          time_exes=()
+          alloc_exes=()
           for pkg in "${pkgs[@]}"; do
             manifest="ecosystem-bench/${pkg}/Cargo.toml"
             base="${pkg//-/_}"
+            rec_path="raw-json/${base}_build_record.json"
             echo "::group::build ${pkg} (release fat LTO)"
             python3 ci/ecosystem_bench.py --capture-build \
               --binary "$pkg" \
               --manifest "$manifest" \
+              --workspace-manifest Cargo.toml \
               --out-log "raw-json/${base}_build.jsonl" \
               --out-stderr "raw-json/${base}_build.stderr" \
               --out-tree "raw-json/${base}_tree.txt" \
-              --out-record "raw-json/${base}_build_record.json"
+              --out-record "$rec_path"
             echo "::endgroup::"
+            target_dirs+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target_dir"])' "$rec_path")")
+            time_exes+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["time_exe_path"])' "$rec_path")")
+            alloc_exes+=("$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["alloc_exe_path"])' "$rec_path")")
             lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
             tree_files+=("${pkg}=raw-json/${base}_tree.txt")
             manifest_files+=("${pkg}=${manifest}")
-            build_record_files+=("${pkg}=raw-json/${base}_build_record.json")
+            build_record_files+=("${pkg}=${rec_path}")
           done
 
-          # Verify feature isolation on the exact resolved builds.
+          # Verify feature isolation on the exact isolated captures.
           swar_tree="$(cargo tree --locked --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
           test -n "$swar_tree"
           assert_absent 'memspan' "$swar_tree" "memspan leaked into bench-h1-swar dependency graph" "-q"
@@ -440,18 +459,20 @@ jobs:
           test -n "$h1_tree"
           assert_absent 'picohttpparser-sys feature' "$h1_tree" "picohttpparser-sys sse4/default feature enabled in bench-h1" "-q"
 
-          httparse_h1_out="$(find ecosystem-bench/bench-h1/target/release/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
+          h1_target_dir="${target_dirs[0]}"
+          sc_target_dir="${target_dirs[2]}"
+          httparse_h1_out="$(find "${h1_target_dir}/release/build" \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
           if [ -z "$httparse_h1_out" ]; then
-            echo "::error::could not locate httparse build-script output in bench-h1/target/release/build"
+            echo "::error::could not locate httparse build-script output in ${h1_target_dir}/release/build"
             exit 1
           fi
           if ! grep -q '^cargo:rustc-cfg=httparse_simd$' "$httparse_h1_out"; then
             echo "::error::httparse SIMD cfg missing in bench-h1 (${httparse_h1_out})"
             exit 1
           fi
-          httparse_sc_out="$(find ecosystem-bench/bench-httparse-scalar/target/release/build \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
+          httparse_sc_out="$(find "${sc_target_dir}/release/build" \( -path '*/httparse/*/run/stdout' -o -path '*/httparse-*/output' \) -print -quit)"
           if [ -z "$httparse_sc_out" ]; then
-            echo "::error::could not locate httparse build-script output in bench-httparse-scalar/target/release/build"
+            echo "::error::could not locate httparse build-script output in ${sc_target_dir}/release/build"
             exit 1
           fi
           httparse_sc_text="$(cat "$httparse_sc_out")"
@@ -466,7 +487,7 @@ jobs:
               pkg="${pkgs[$idx]}"
               base="${pkg//-/_}"
               t_out="raw-json/${base}_time_r${r}.json"
-              "ecosystem-bench/${pkg}/target/release/${base}_time" \
+              "${time_exes[$idx]}" \
                 --rounds 1 \
                 --round-seed "$r" \
                 --slot "$BENCH_SLOT" \
@@ -481,11 +502,12 @@ jobs:
 
           # Phase 3: run allocation counters separately after all wall-clock rounds complete.
           alloc_files=()
-          for pkg in "${pkgs[@]}"; do
+          for ((idx = 0; idx < pkg_count; idx++)); do
+            pkg="${pkgs[$idx]}"
             base="${pkg//-/_}"
             echo "::group::alloc ${pkg}"
             a_out="raw-json/${base}_alloc.json"
-            "ecosystem-bench/${pkg}/target/release/${base}_alloc" \
+            "${alloc_exes[$idx]}" \
               --ops 100 \
               --slot "$BENCH_SLOT" \
               --git-sha "${BENCH_SHA:0:12}" \
