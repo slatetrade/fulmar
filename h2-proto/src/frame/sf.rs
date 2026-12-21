@@ -1,15 +1,41 @@
-//! RFC 8941 §4.2 Structured Fields Dictionary syntax validator for outbound
-//! RFC 9218 §7.1 `PRIORITY_UPDATE` frames.
+//! RFC 8941 §4.2 Structured Fields Dictionary syntax validator and member
+//! visitor for RFC 9218 `Priority` / `PRIORITY_UPDATE` field values.
 //!
 //! Operates in a single linear pass with zero allocation, zero recursion, and
 //! zero panics.
 
 use http_semantics::grammar::is_token_byte;
 
+/// Parsed bare value of an RFC 8941 Dictionary member relevant to RFC 9218
+/// Extensible Priorities.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum SfValue {
+  /// An RFC 8941 Integer (`-999_999_999_999_999..=999_999_999_999_999`).
+  Integer(i64),
+  /// An RFC 8941 Boolean (`?0`, `?1`, or omitted `=true` dictionary member).
+  Boolean(bool),
+  /// Any other valid RFC 8941 value (decimal, string, token, byte sequence, or
+  /// inner list).
+  Other,
+}
+
 /// Returns `true` when `input` is a syntactically valid RFC 8941 §4.2.2
 /// Structured Fields Dictionary (including the empty dictionary).
 #[inline]
 pub(crate) fn is_valid_dictionary(input: &[u8]) -> bool {
+  visit_dictionary(input, &mut |_, _| {})
+}
+
+/// Validates an RFC 8941 §4.2.2 Structured Fields Dictionary and invokes
+/// `on_member(key, value)` for each member in wire order.
+///
+/// Returns `false` if `input` violates RFC 8941 Dictionary syntax (callers
+/// MUST discard any members visited before a syntax error).
+#[inline]
+pub(crate) fn visit_dictionary<'a>(
+  input: &'a [u8],
+  on_member: &mut dyn FnMut(&'a [u8], SfValue),
+) -> bool {
   if !input.is_ascii() {
     return false;
   }
@@ -17,7 +43,7 @@ pub(crate) fn is_valid_dictionary(input: &[u8]) -> bool {
   if rest.is_empty() {
     return true;
   }
-  parse_dictionary(rest).is_some()
+  parse_dictionary(rest, on_member).is_some()
 }
 
 #[inline]
@@ -40,20 +66,24 @@ fn trim_leading_ows(mut s: &[u8]) -> &[u8] {
 }
 
 /// RFC 8941 §4.2.2 Parsing a Dictionary.
-fn parse_dictionary(mut s: &[u8]) -> Option<()> {
+fn parse_dictionary<'a>(
+  mut s: &'a [u8],
+  on_member: &mut dyn FnMut(&'a [u8], SfValue),
+) -> Option<()> {
   while !s.is_empty() {
-    let rest = parse_key(s)?;
-    s = if let Some(after_eq) = rest.strip_prefix(b"=") {
+    let (key, rest) = parse_key_slice(s)?;
+    let (val, next) = if let Some(after_eq) = rest.strip_prefix(b"=") {
       if after_eq.first() == Some(&b'(') {
-        parse_inner_list(after_eq)?
+        (SfValue::Other, parse_inner_list(after_eq)?)
       } else {
-        parse_item(after_eq)?
+        parse_item_value(after_eq)?
       }
     } else {
-      parse_parameters(rest)?
+      (SfValue::Boolean(true), parse_parameters(rest)?)
     };
+    on_member(key, val);
 
-    s = trim_leading_ows(s);
+    s = trim_leading_ows(next);
     if s.is_empty() {
       return Some(());
     }
@@ -85,19 +115,32 @@ fn parse_inner_list(s: &[u8]) -> Option<&[u8]> {
 /// RFC 8941 §4.2.3 Parsing an Item.
 #[inline]
 fn parse_item(s: &[u8]) -> Option<&[u8]> {
-  let s = parse_bare_item(s)?;
-  parse_parameters(s)
+  let (_, rest) = parse_item_value(s)?;
+  Some(rest)
+}
+
+#[inline]
+fn parse_item_value(s: &[u8]) -> Option<(SfValue, &[u8])> {
+  let (val, rest) = parse_bare_item_value(s)?;
+  let rest = parse_parameters(rest)?;
+  Some((val, rest))
 }
 
 /// RFC 8941 §4.2.3.1 Parsing a Bare Item.
+#[inline]
 fn parse_bare_item(s: &[u8]) -> Option<&[u8]> {
+  let (_, rest) = parse_bare_item_value(s)?;
+  Some(rest)
+}
+
+fn parse_bare_item_value(s: &[u8]) -> Option<(SfValue, &[u8])> {
   let &first = s.first()?;
   match first {
-    b'-' | b'0'..=b'9' => parse_number(s),
-    b'"' => parse_string(s),
-    b'a'..=b'z' | b'A'..=b'Z' | b'*' => parse_token(s),
-    b':' => parse_byte_sequence(s),
-    b'?' => parse_boolean(s),
+    b'-' | b'0'..=b'9' => parse_number_value(s),
+    b'"' => parse_string(s).map(|rest| (SfValue::Other, rest)),
+    b'a'..=b'z' | b'A'..=b'Z' | b'*' => parse_token(s).map(|rest| (SfValue::Other, rest)),
+    b':' => parse_byte_sequence(s).map(|rest| (SfValue::Other, rest)),
+    b'?' => parse_boolean_value(s),
     _ => None,
   }
 }
@@ -115,23 +158,34 @@ fn parse_parameters(mut s: &[u8]) -> Option<&[u8]> {
 }
 
 /// RFC 8941 §4.2.3.3 Parsing a Key.
+#[inline]
 fn parse_key(s: &[u8]) -> Option<&[u8]> {
+  let (_, rest) = parse_key_slice(s)?;
+  Some(rest)
+}
+
+fn parse_key_slice(s: &[u8]) -> Option<(&[u8], &[u8])> {
   let (&first, mut rest) = s.split_first()?;
   if !matches!(first, b'a'..=b'z' | b'*') {
     return None;
   }
+  let mut len = 1usize;
   while let Some((&b, next)) = rest.split_first() {
     if !matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'*') {
       break;
     }
+    len = len.saturating_add(1);
     rest = next;
   }
-  Some(rest)
+  let key = s.get(..len)?;
+  Some((key, rest))
 }
 
 /// RFC 8941 §4.2.4 Parsing an Integer or Decimal.
-fn parse_number(mut s: &[u8]) -> Option<&[u8]> {
+fn parse_number_value(mut s: &[u8]) -> Option<(SfValue, &[u8])> {
+  let mut negative = false;
   if let Some(after_sign) = s.strip_prefix(b"-") {
+    negative = true;
     s = after_sign;
   }
   if !s.first().is_some_and(u8::is_ascii_digit) {
@@ -140,6 +194,7 @@ fn parse_number(mut s: &[u8]) -> Option<&[u8]> {
   let mut is_decimal = false;
   let mut int_digits = 0usize;
   let mut frac_digits = 0usize;
+  let mut acc: i64 = 0;
   while let Some((&b, next)) = s.split_first() {
     if b.is_ascii_digit() {
       s = next;
@@ -153,6 +208,8 @@ fn parse_number(mut s: &[u8]) -> Option<&[u8]> {
         if int_digits > 15 {
           return None;
         }
+        let digit = i64::from(b.wrapping_sub(b'0'));
+        acc = acc.checked_mul(10)?.checked_add(digit)?;
       }
     } else if !is_decimal && b == b'.' {
       if int_digits > 12 {
@@ -167,7 +224,12 @@ fn parse_number(mut s: &[u8]) -> Option<&[u8]> {
   if is_decimal && frac_digits == 0 {
     return None;
   }
-  Some(s)
+  if is_decimal {
+    Some((SfValue::Other, s))
+  } else {
+    let val = if negative { acc.checked_neg()? } else { acc };
+    Some((SfValue::Integer(val), s))
+  }
 }
 
 /// RFC 8941 §4.2.5 Parsing a String.
@@ -248,12 +310,12 @@ fn parse_byte_sequence(s: &[u8]) -> Option<&[u8]> {
 }
 
 /// RFC 8941 §4.2.8 Parsing a Boolean.
-fn parse_boolean(s: &[u8]) -> Option<&[u8]> {
+fn parse_boolean_value(s: &[u8]) -> Option<(SfValue, &[u8])> {
   let s = s.strip_prefix(b"?")?;
   let (&flag, rest) = s.split_first()?;
-  if matches!(flag, b'0' | b'1') {
-    Some(rest)
-  } else {
-    None
+  match flag {
+    b'0' => Some((SfValue::Boolean(false), rest)),
+    b'1' => Some((SfValue::Boolean(true), rest)),
+    _ => None,
   }
 }

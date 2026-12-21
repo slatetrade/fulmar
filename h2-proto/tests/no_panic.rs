@@ -37,7 +37,7 @@ use h2_proto::{
   __no_panic_internals::{
     continuation_bare_roundtrip, flow_window_ops, frame_decode, frame_decode_header,
     frame_encode_header, frame_encode_variants, hpack_huffman_roundtrip, hpack_int_roundtrip,
-    hpack_static_lookup, settings_roundtrip, stream_fsm_ops, stream_id_ops,
+    hpack_static_lookup, priority_ops, settings_roundtrip, stream_fsm_ops, stream_id_ops,
     validate_fields_roundtrip,
   },
   DEFAULT_MAX_FRAME_SIZE, Flags, FrameHeader, FrameType, StreamId,
@@ -153,6 +153,13 @@ no_panic_shim! {
   /// Shim over RFC 9113 §5.1 stream FSM, ID tracker, concurrency, and bare `ArrayStore`.
   fn shim_stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: u32) -> u32 {
     stream_fsm_ops(is_client, peer_id_raw, data_len, wu_inc)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over RFC 9218 `Priority` and `PriorityOverride` parse/format helpers.
+  fn shim_priority_ops(input: &[u8], urgency: u8, incremental: bool) -> usize {
+    priority_ops(input, urgency, incremental)
   }
 }
 
@@ -405,6 +412,22 @@ fn flow_and_stream_fsm_are_panic_free() {
     black_box(0u32),
     black_box(u32::MAX),
     black_box(0u32),
+  ));
+}
+
+#[test]
+fn priority_codec_is_panic_free() {
+  assert!(
+    shim_priority_ops(
+      black_box(b"u=1, i".as_slice()),
+      black_box(2u8),
+      black_box(false),
+    ) > 0
+  );
+  black_box(shim_priority_ops(
+    black_box(b"u=99, bad=".as_slice()),
+    black_box(9u8),
+    black_box(true),
   ));
 }
 

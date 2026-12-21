@@ -7,6 +7,7 @@ use crate::{
   flow::{RecvWindow, SendWindow},
   frame::{self, ContinuationFrame, FrameHeader, HeadersFrame, PrioritySpec, RawFrame, Settings},
   hpack,
+  priority::{MAX_ENCODED_LEN, MAX_OVERRIDE_ENCODED_LEN, Priority, PriorityOverride},
   stream::{ConcurrencyTracker, StreamEntry, StreamIdTracker},
   stream_id::StreamId,
   stream_store::{ArrayStore, StreamStore},
@@ -282,4 +283,23 @@ pub fn stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: 
     .get()
     .wrapping_add(conc.local_active())
     .wrapping_add(u32::try_from(store.len()).unwrap_or(0))
+}
+
+/// Forwards to RFC 9218 [`Priority`] and [`PriorityOverride`] parsing and
+/// canonical wire formatting.
+#[inline]
+pub fn priority_ops(input: &[u8], urgency: u8, incremental: bool) -> usize {
+  let parsed = Priority::parse(input).unwrap_or_default();
+  let lenient = Priority::parse_lenient(input);
+  let mut buf = [0u8; MAX_ENCODED_LEN];
+  let n1 = parsed.format_into(&mut buf).unwrap_or(0);
+  let mut ov_buf = [0u8; MAX_OVERRIDE_ENCODED_LEN];
+  let ov = PriorityOverride::new()
+    .with_urgency(urgency)
+    .unwrap_or_default()
+    .with_incremental(incremental);
+  let merged = ov.apply_to(lenient);
+  let n2 = ov.format_into(&mut ov_buf).unwrap_or(0);
+  n1.wrapping_add(n2)
+    .wrapping_add(usize::from(merged.urgency()))
 }

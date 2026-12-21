@@ -90,6 +90,35 @@ pub use stream::{
   ResponsePhase, StreamEntry, StreamError, StreamIdTracker, StreamState,
 };
 
+// Carries its own inner `//!` module doc.
+pub mod priority;
+pub use priority::{
+  DEFAULT_INCREMENTAL, DEFAULT_URGENCY, MAX_URGENCY, MIN_URGENCY, Priority, PriorityError,
+  PriorityOverride,
+};
+
+// Carries its own inner `//!` module doc.
+pub mod limits;
+pub use limits::Limits;
+
+// Carries its own inner `//!` module doc.
+pub mod event;
+pub use event::{
+  ConnErrorEvent, DataItem, Event, GoAwayEvent, GoAwayItem, HeaderFieldItem, HeadersCompleteItem,
+  InboundItem, PingEvent, PriorityUpdateEvent, RstStreamEvent, SettingsEvent, StreamErrorEvent,
+  Transmit, WindowUpdateEvent,
+};
+
+// Carries its own inner `//!` module doc.
+pub mod connection;
+pub use connection::{
+  BareBuffers, BareConnection, BareHpackBuffers, BareRxBuffers, BareTxBuffers, Client, Connection,
+  Role, Server,
+};
+cfg_heap! {
+  pub use connection::HeapConnection;
+}
+
 /// Shared version-independent HTTP semantics re-exported from [`http_semantics`].
 pub use http_semantics as semantics;
 
