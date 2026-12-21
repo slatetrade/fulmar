@@ -937,6 +937,7 @@ impl PushTracker {
   /// reset, or server FIN fully written to QUIC / aborted), marking the stream
   /// done and compacting contiguous retired Push IDs while retaining
   /// `stream_opened` history for RFC 9114 §6.2.2 duplicate rejection.
+  #[cfg(test)]
   pub(crate) fn finish_stream_binding(&mut self, is_client: bool, stream_id: StreamId) -> bool {
     self.finish_stream_binding_with_preamble(is_client, stream_id, false)
   }
