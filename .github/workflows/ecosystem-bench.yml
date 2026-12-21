@@ -216,20 +216,26 @@ jobs:
           lock_files=()
           tree_files=()
           manifest_files=()
-          build_log_files=()
+          build_record_files=()
 
-          # Phase 1: build every isolated binary before any timing sample is collected.
+          # Phase 1: build every isolated binary and atomically capture build logs,
+          # rustc flags, normal runtime feature trees, and executable digests.
           for pkg in "${pkgs[@]}"; do
             manifest="ecosystem-bench/${pkg}/Cargo.toml"
             base="${pkg//-/_}"
             echo "::group::build ${pkg} (release fat LTO)"
-            cargo build --release --manifest-path "$manifest" --bins --message-format=json-render-diagnostics > "raw-json/${base}_build.jsonl"
-            cargo tree --locked --color never -e normal --prefix none --format '{p} | {f}' --manifest-path "$manifest" > "raw-json/${base}_tree.txt"
+            python3 ci/ecosystem_bench.py --capture-build \
+              --binary "$pkg" \
+              --manifest "$manifest" \
+              --out-log "raw-json/${base}_build.jsonl" \
+              --out-stderr "raw-json/${base}_build.stderr" \
+              --out-tree "raw-json/${base}_tree.txt" \
+              --out-record "raw-json/${base}_build_record.json"
             echo "::endgroup::"
             lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
             tree_files+=("${pkg}=raw-json/${base}_tree.txt")
             manifest_files+=("${pkg}=${manifest}")
-            build_log_files+=("${pkg}=raw-json/${base}_build.jsonl")
+            build_record_files+=("${pkg}=raw-json/${base}_build_record.json")
           done
 
           # Verify feature isolation and scalar Pico backend on the exact resolved builds.
@@ -320,7 +326,7 @@ jobs:
             --lockfile "${lock_files[@]}" \
             --feature-tree "${tree_files[@]}" \
             --manifest "${manifest_files[@]}" \
-            --build-log "${build_log_files[@]}" \
+            --build-record "${build_record_files[@]}" \
             --out "$slot_json"
           python3 ci/ecosystem_bench.py \
             --expected-rounds "$BENCH_ROUNDS" \
@@ -399,20 +405,26 @@ jobs:
           lock_files=()
           tree_files=()
           manifest_files=()
-          build_log_files=()
+          build_record_files=()
 
-          # Phase 1: build every isolated binary before any timing sample is collected.
+          # Phase 1: build every isolated binary and atomically capture build logs,
+          # rustc flags, normal runtime feature trees, and executable digests.
           for pkg in "${pkgs[@]}"; do
             manifest="ecosystem-bench/${pkg}/Cargo.toml"
             base="${pkg//-/_}"
             echo "::group::build ${pkg} (release fat LTO)"
-            cargo build --release --manifest-path "$manifest" --bins --message-format=json-render-diagnostics > "raw-json/${base}_build.jsonl"
-            cargo tree --locked --color never -e normal --prefix none --format '{p} | {f}' --manifest-path "$manifest" > "raw-json/${base}_tree.txt"
+            python3 ci/ecosystem_bench.py --capture-build \
+              --binary "$pkg" \
+              --manifest "$manifest" \
+              --out-log "raw-json/${base}_build.jsonl" \
+              --out-stderr "raw-json/${base}_build.stderr" \
+              --out-tree "raw-json/${base}_tree.txt" \
+              --out-record "raw-json/${base}_build_record.json"
             echo "::endgroup::"
             lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
             tree_files+=("${pkg}=raw-json/${base}_tree.txt")
             manifest_files+=("${pkg}=${manifest}")
-            build_log_files+=("${pkg}=raw-json/${base}_build.jsonl")
+            build_record_files+=("${pkg}=raw-json/${base}_build_record.json")
           done
 
           # Verify feature isolation on the exact resolved builds.
@@ -499,7 +511,7 @@ jobs:
             --lockfile "${lock_files[@]}" \
             --feature-tree "${tree_files[@]}" \
             --manifest "${manifest_files[@]}" \
-            --build-log "${build_log_files[@]}" \
+            --build-record "${build_record_files[@]}" \
             --out "$slot_json"
           python3 ci/ecosystem_bench.py \
             --expected-rounds "$BENCH_ROUNDS" \

@@ -108,21 +108,55 @@ fn check_cargo_config_overrides(manifest_dir: &Path, is_release: bool) {
     }
     println!("cargo:rerun-if-changed={}", cfg_path.display());
     if let Ok(text) = fs::read_to_string(&cfg_path) {
+      let mut in_profile_table = false;
       for (lineno, raw_line) in text.lines().enumerate() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
           continue;
         }
         let low = trimmed.to_ascii_lowercase();
-        if low.starts_with("[profile.release")
-          || low.starts_with("profile.release")
-          || low.starts_with("[patch")
-        {
-          panic!(
-            "release benchmark forbids Cargo config override at {}:{}: {trimmed}",
-            cfg_path.display(),
-            lineno + 1
-          );
+        if low.starts_with('[') {
+          let header = low
+            .split('#')
+            .next()
+            .unwrap_or(&low)
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != '"' && *c != '\'')
+            .collect::<String>();
+          if header.starts_with("[profile.release")
+            || header.starts_with("[[profile.release")
+            || header.starts_with("[patch")
+            || header.starts_with("[replace")
+          {
+            panic!(
+              "release benchmark forbids Cargo config override at {}:{}: {trimmed}",
+              cfg_path.display(),
+              lineno + 1
+            );
+          }
+          in_profile_table = header == "[profile]";
+          continue;
+        }
+        if let Some((raw_key, _)) = low.split_once('=') {
+          let key = raw_key
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != '"' && *c != '\'')
+            .collect::<String>();
+          let forbidden = (in_profile_table && (key == "release" || key.starts_with("release.")))
+            || key == "profile"
+            || key == "profile.release"
+            || key.starts_with("profile.release.")
+            || key == "patch"
+            || key.starts_with("patch.")
+            || key == "replace"
+            || key.starts_with("replace.");
+          if forbidden {
+            panic!(
+              "release benchmark forbids Cargo config override at {}:{}: {trimmed}",
+              cfg_path.display(),
+              lineno + 1
+            );
+          }
         }
       }
     }
@@ -132,6 +166,7 @@ fn check_cargo_config_overrides(manifest_dir: &Path, is_release: bool) {
 fn collect_source_tree(
   repo_root: &Path,
   dir: &Path,
+  all_files: bool,
   out: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<(), String> {
   println!("cargo:rerun-if-changed={}", dir.display());
@@ -150,9 +185,10 @@ fn collect_source_tree(
       continue;
     }
     if path.is_dir() {
-      collect_source_tree(repo_root, &path, out)?;
+      collect_source_tree(repo_root, &path, all_files, out)?;
     } else if path.is_file() {
-      let include = name == "Cargo.toml"
+      let include = all_files
+        || name == "Cargo.toml"
         || name.ends_with(".rs")
         || name.ends_with(".c")
         || name.ends_with(".h");
@@ -203,20 +239,21 @@ fn compute_local_source_sha256(manifest_dir: &Path) -> String {
     };
     files.insert(rel_file.to_string(), bytes);
   }
-  for rel_dir in [
-    "h1-proto/src",
-    "http-semantics/src",
-    "uri-proto/src",
-    "h3-proto/src",
-    "ecosystem-bench/bench-common",
-    "ecosystem-bench/bench-h1",
-    "ecosystem-bench/bench-h1-swar",
-    "ecosystem-bench/bench-httparse-scalar",
-    "ecosystem-bench/bench-semantics",
-    "ecosystem-bench/bench-qpack",
+  for (rel_dir, all_files) in [
+    ("perf/fixtures", true),
+    ("h1-proto/src", false),
+    ("http-semantics/src", false),
+    ("uri-proto/src", false),
+    ("h3-proto/src", false),
+    ("ecosystem-bench/bench-common", false),
+    ("ecosystem-bench/bench-h1", false),
+    ("ecosystem-bench/bench-h1-swar", false),
+    ("ecosystem-bench/bench-httparse-scalar", false),
+    ("ecosystem-bench/bench-semantics", false),
+    ("ecosystem-bench/bench-qpack", false),
   ] {
     let d = repo_root.join(rel_dir);
-    if !d.is_dir() || collect_source_tree(repo_root, &d, &mut files).is_err() {
+    if !d.is_dir() || collect_source_tree(repo_root, &d, all_files, &mut files).is_err() {
       return String::new();
     }
   }

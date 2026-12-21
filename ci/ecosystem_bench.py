@@ -18,6 +18,8 @@ import json
 import math
 import os
 import re
+import shlex
+import subprocess
 import sys
 import tempfile
 from collections import defaultdict, deque
@@ -589,7 +591,12 @@ EXPECTED_WORKSPACE_REL_PATHS: dict[str, str] = {
     "h1-proto": "workspace:h1-proto",
     "http-semantics": "workspace:http-semantics",
     "h3-proto": "workspace:h3-proto",
+    "uri-proto": "workspace:uri-proto",
+    "bench-common": "workspace:ecosystem-bench/bench-common",
 }
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+BUILD_RECORD_SCHEMA_VERSION = 1
 
 VALID_MEMSPAN_TIERS = frozenset({"avx512", "avx2", "sse2", "neon", "simd128", "scalar"})
 
@@ -1580,13 +1587,13 @@ def parse_manifest_spec(spec: str) -> tuple[str, str]:
     return binary, path
 
 
-def parse_build_log_spec(spec: str) -> tuple[str, str]:
+def parse_build_record_spec(spec: str) -> tuple[str, str]:
     if "=" not in spec:
-        die(f"--build-log requires `<binary>=<path>`, got `{spec}`")
+        die(f"--build-record requires `<binary>=<path>`, got `{spec}`")
     binary, path = spec.split("=", 1)
     binary = binary.strip()
     if not binary or not path.strip():
-        die(f"invalid --build-log `{spec}` (expected `<binary>=<path>`)")
+        die(f"invalid --build-record `{spec}` (expected `<binary>=<path>`)")
     return binary, path
 
 
@@ -1922,34 +1929,353 @@ def _parse_cargo_pkg_id(pkg_id: str, ctx: str) -> tuple[str, str, str, str]:
     die(f"{ctx}: unsupported Cargo package_id scheme `{pkg_id}`")
 
 
-def validate_binary_build_log(
-    path: str,
+def _parse_rustc_invocations(stderr_path: str, ctx: str) -> dict[str, list[dict[str, Any]]]:
+    """Parse `Running ... rustc ...` lines from `cargo build -v` stderr."""
+    if not os.path.isfile(stderr_path):
+        die(f"{ctx}: build stderr file does not exist: `{stderr_path}`")
+    try:
+        with open(stderr_path, encoding="utf-8") as handle:
+            raw_lines = handle.readlines()
+    except OSError as exc:
+        die(f"{ctx}: cannot read build stderr `{stderr_path}`: {exc}")
+
+    by_crate: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for lineno, raw in enumerate(raw_lines, 1):
+        clean = ANSI_ESCAPE_RE.sub("", raw).strip()
+        if not clean.startswith("Running "):
+            continue
+        first_bt = clean.find("`")
+        last_bt = clean.rfind("`")
+        if first_bt < 0 or last_bt <= first_bt:
+            continue
+        cmd_str = clean[first_bt + 1 : last_bt]
+        try:
+            argv = shlex.split(cmd_str)
+        except ValueError as exc:
+            die(f"{ctx}: malformed `Running` command at `{stderr_path}`:{lineno}: {exc}")
+
+        crate_name = ""
+        crate_types: list[str] = []
+        c_opts: list[str] = []
+        cfgs: list[str] = []
+        i = 0
+        while i < len(argv):
+            tok = argv[i]
+            if tok == "--crate-name" and i + 1 < len(argv):
+                crate_name = argv[i + 1]
+                i += 2
+                continue
+            if tok.startswith("--crate-name="):
+                crate_name = tok[len("--crate-name="):]
+                i += 1
+                continue
+            if tok == "--crate-type" and i + 1 < len(argv):
+                crate_types.extend(argv[i + 1].split(","))
+                i += 2
+                continue
+            if tok.startswith("--crate-type="):
+                crate_types.extend(tok[len("--crate-type="):].split(","))
+                i += 1
+                continue
+            if tok == "-C" and i + 1 < len(argv):
+                c_opts.append(argv[i + 1])
+                i += 2
+                continue
+            if tok.startswith("-C") and len(tok) > 2:
+                c_opts.append(tok[2:])
+                i += 1
+                continue
+            if tok == "--cfg" and i + 1 < len(argv):
+                cfgs.append(argv[i + 1])
+                i += 2
+                continue
+            if tok.startswith("--cfg="):
+                cfgs.append(tok[len("--cfg="):])
+                i += 1
+                continue
+            i += 1
+
+        if not crate_name or crate_name == "build_script_build":
+            continue
+        if "proc-macro" in crate_types:
+            continue
+
+        opt_level = ""
+        lto = ""
+        codegen_units = ""
+        embed_bitcode = ""
+        debug_assertions = False
+        disabled_target_features: list[str] = []
+        for opt in c_opts:
+            if opt.startswith("opt-level="):
+                opt_level = opt[len("opt-level="):]
+            elif opt == "lto":
+                lto = "fat"
+            elif opt.startswith("lto="):
+                val = opt[len("lto="):].lower()
+                lto = "fat" if val in ("y", "yes", "true", "on", "fat") else val
+            elif opt.startswith("codegen-units="):
+                codegen_units = opt[len("codegen-units="):]
+            elif opt.startswith("embed-bitcode="):
+                embed_bitcode = opt[len("embed-bitcode="):].lower()
+            elif opt == "debug-assertions":
+                debug_assertions = True
+            elif opt.startswith("debug-assertions="):
+                val = opt[len("debug-assertions="):].lower()
+                debug_assertions = val in ("y", "yes", "on", "true")
+            elif opt.startswith("target-feature="):
+                for item in opt[len("target-feature="):].split(","):
+                    t = item.strip().lower()
+                    if t.startswith("-"):
+                        disabled_target_features.append(t[1:])
+
+        by_crate[crate_name].append(
+            {
+                "crate_types": crate_types,
+                "opt_level": opt_level,
+                "lto": lto,
+                "codegen_units": codegen_units,
+                "embed_bitcode": embed_bitcode,
+                "debug_assertions": debug_assertions,
+                "cfgs": cfgs,
+                "disabled_target_features": disabled_target_features,
+            }
+        )
+    return by_crate
+
+
+def _check_rustc_forbidden_flags(
+    inv: dict[str, Any], expected_binary: str, crate_name: str, ctx: str
+) -> None:
+    for cfg_expr in inv["cfgs"]:
+        cname = cfg_expr.split("=", 1)[0].strip()
+        if cname == "miri":
+            die(f"{ctx}: rustc invocation for `{crate_name}` enabled forbidden `--cfg miri`")
+        if expected_binary == "bench-h1" and (
+            cname.startswith("memspan_")
+            or cname.startswith("httparse_disable_")
+        ):
+            die(
+                f"{ctx}: rustc invocation for `{crate_name}` enabled forbidden override "
+                f"`--cfg {cfg_expr}`"
+            )
+    if expected_binary == "bench-h1":
+        for feat in inv["disabled_target_features"]:
+            if feat in ("sse2", "neon") or feat.startswith(("avx2", "avx512")):
+                die(
+                    f"{ctx}: rustc invocation for `{crate_name}` disabled SIMD feature `-{feat}`"
+                )
+
+
+def capture_build(
+    binary: str,
+    manifest_path: str,
+    out_log: str,
+    out_stderr: str,
+    out_tree: str,
+    out_record: str,
+) -> dict[str, Any]:
+    """Run release cargo build + normal runtime cargo tree and atomically freeze exe & log hashes."""
+    if binary not in CANONICAL_BINARY_PACKAGES:
+        die(f"--capture-build: unregistered binary `{binary}`")
+    if not os.path.isfile(manifest_path):
+        die(f"--capture-build: manifest does not exist: `{manifest_path}`")
+    for p in (out_log, out_stderr, out_tree, out_record):
+        parent = os.path.dirname(p)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    build_cmd = [
+        "cargo",
+        "build",
+        "--release",
+        "-v",
+        "--color",
+        "never",
+        "--manifest-path",
+        manifest_path,
+        "--bins",
+        "--message-format=json-render-diagnostics",
+    ]
+    proc = subprocess.run(build_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if proc.stderr:
+        sys.stderr.buffer.write(proc.stderr)
+        sys.stderr.buffer.flush()
+    if proc.returncode != 0:
+        die(f"--capture-build: `cargo build` failed for `{binary}` (exit {proc.returncode})")
+
+    with open(out_log, "wb") as fh:
+        fh.write(proc.stdout)
+    with open(out_stderr, "wb") as fh:
+        fh.write(proc.stderr)
+
+    tree_cmd = [
+        "cargo",
+        "tree",
+        "--locked",
+        "--color",
+        "never",
+        "-e",
+        "normal,no-proc-macro",
+        "--prefix",
+        "none",
+        "--format",
+        "{p} | {f}",
+        "--manifest-path",
+        manifest_path,
+    ]
+    tproc = subprocess.run(tree_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if tproc.returncode != 0:
+        if tproc.stderr:
+            sys.stderr.buffer.write(tproc.stderr)
+        die(f"--capture-build: `cargo tree` failed for `{binary}` (exit {tproc.returncode})")
+    with open(out_tree, "wb") as fh:
+        fh.write(tproc.stdout)
+
+    base_name = binary.replace("-", "_")
+    exp_time_bin = f"{base_name}_time"
+    exp_alloc_bin = f"{base_name}_alloc"
+    bins_found: dict[str, str] = {}
+    for line in proc.stdout.decode("utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        pname, _pver, _sk, _sd = _parse_cargo_pkg_id(msg["package_id"], f"--capture-build ({binary})")
+        target = msg.get("target", {})
+        if pname == binary and "bin" in target.get("kind", []):
+            exe = msg.get("executable")
+            if isinstance(exe, str) and exe:
+                bins_found[target["name"]] = exe
+
+    if exp_time_bin not in bins_found or exp_alloc_bin not in bins_found:
+        die(
+            f"--capture-build: missing compiled `{exp_time_bin}` / `{exp_alloc_bin}` in "
+            f"`{out_log}` (found {sorted(bins_found.keys())})"
+        )
+
+    lock_path = os.path.join(os.path.dirname(os.path.abspath(manifest_path)), "Cargo.lock")
+    record = {
+        "schema_version": BUILD_RECORD_SCHEMA_VERSION,
+        "binary": binary,
+        "build_log_path": os.path.abspath(out_log),
+        "build_stderr_path": os.path.abspath(out_stderr),
+        "build_log_sha256": sha256_file(out_log, "captured build log"),
+        "build_stderr_sha256": sha256_file(out_stderr, "captured build stderr"),
+        "tree_sha256": sha256_file(out_tree, "captured feature tree"),
+        "lockfile_sha256": sha256_file(lock_path, "captured Cargo.lock"),
+        "manifest_sha256": sha256_file(manifest_path, "captured Cargo.toml"),
+        "time_exe_sha256": sha256_file(bins_found[exp_time_bin], f"captured `{exp_time_bin}`"),
+        "alloc_exe_sha256": sha256_file(bins_found[exp_alloc_bin], f"captured `{exp_alloc_bin}`"),
+    }
+    with open(out_record, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, indent=2, allow_nan=False)
+        fh.write("\n")
+    return record
+
+
+def validate_binary_build_record(
+    record_path: str,
     expected_binary: str,
     active_features: dict[str, dict[str, Any]],
+    normal_runtime_pkgs: dict[tuple[str, str], tuple[str, list[str]]],
     checkout_root: tuple[str, tuple[str, ...]] | None,
+    lockfile_sha: str,
+    manifest_sha: str,
+    tree_sha: str,
     time_exe_sha: str,
     alloc_exe_sha: str,
 ) -> None:
-    """Verify Cargo `--message-format=json` build log binds executables, dependency profiles, features, and cfgs."""
+    """Verify build-time-frozen executable hashes, Cargo JSON artifacts, and effective rustc flags."""
     if expected_binary not in CANONICAL_BINARY_PACKAGES:
-        die(f"unregistered binary `{expected_binary}` for --build-log `{path}`")
-    if not os.path.isfile(path):
-        die(f"build log file does not exist: `{path}`")
+        die(f"unregistered binary `{expected_binary}` for --build-record `{record_path}`")
+    doc = read_json(record_path)
+    ctx = f"--build-record `{record_path}` ({expected_binary})"
+    expected_keys = {
+        "schema_version",
+        "binary",
+        "build_log_path",
+        "build_stderr_path",
+        "build_log_sha256",
+        "build_stderr_sha256",
+        "tree_sha256",
+        "lockfile_sha256",
+        "manifest_sha256",
+        "time_exe_sha256",
+        "alloc_exe_sha256",
+    }
+    if set(doc.keys()) != expected_keys:
+        die(f"{ctx}: must have exact keys {sorted(expected_keys)}, got {sorted(doc.keys())}")
+    if require_int(doc["schema_version"], f"{ctx}.schema_version", min_val=1) != BUILD_RECORD_SCHEMA_VERSION:
+        die(f"{ctx}: unsupported build record schema_version={doc['schema_version']!r}")
+    if require_str(doc["binary"], f"{ctx}.binary", nonempty=True) != expected_binary:
+        die(f"{ctx}: binary `{doc['binary']}` != expected `{expected_binary}`")
+
+    log_path = require_str(doc["build_log_path"], f"{ctx}.build_log_path", nonempty=True)
+    stderr_path = require_str(doc["build_stderr_path"], f"{ctx}.build_stderr_path", nonempty=True)
+    rec_log_sha = require_str(doc["build_log_sha256"], f"{ctx}.build_log_sha256", nonempty=True)
+    rec_err_sha = require_str(doc["build_stderr_sha256"], f"{ctx}.build_stderr_sha256", nonempty=True)
+    rec_tree_sha = require_str(doc["tree_sha256"], f"{ctx}.tree_sha256", nonempty=True)
+    rec_lock_sha = require_str(doc["lockfile_sha256"], f"{ctx}.lockfile_sha256", nonempty=True)
+    rec_man_sha = require_str(doc["manifest_sha256"], f"{ctx}.manifest_sha256", nonempty=True)
+    rec_time_exe_sha = require_str(doc["time_exe_sha256"], f"{ctx}.time_exe_sha256", nonempty=True)
+    rec_alloc_exe_sha = require_str(doc["alloc_exe_sha256"], f"{ctx}.alloc_exe_sha256", nonempty=True)
+
+    for fld, hval in (
+        ("build_log_sha256", rec_log_sha),
+        ("build_stderr_sha256", rec_err_sha),
+        ("tree_sha256", rec_tree_sha),
+        ("lockfile_sha256", rec_lock_sha),
+        ("manifest_sha256", rec_man_sha),
+        ("time_exe_sha256", rec_time_exe_sha),
+        ("alloc_exe_sha256", rec_alloc_exe_sha),
+    ):
+        if not SHA256_HEX_RE.match(hval):
+            die(f"{ctx}.{fld} must be 64-char lowercase hex sha256, got {hval!r}")
+
+    # Compare directly against build-time-frozen hashes (never re-hash executable paths on disk).
+    if rec_time_exe_sha != time_exe_sha:
+        die(
+            f"{ctx}: build-time frozen time_exe_sha256 `{rec_time_exe_sha}` disagrees with "
+            f"measured time build.exe_sha256 `{time_exe_sha}`"
+        )
+    if rec_alloc_exe_sha != alloc_exe_sha:
+        die(
+            f"{ctx}: build-time frozen alloc_exe_sha256 `{rec_alloc_exe_sha}` disagrees with "
+            f"measured alloc build.exe_sha256 `{alloc_exe_sha}`"
+        )
+    if lockfile_sha and rec_lock_sha != lockfile_sha:
+        die(f"{ctx}: lockfile_sha256 `{rec_lock_sha}` disagrees with --lockfile `{lockfile_sha}`")
+    if manifest_sha and rec_man_sha != manifest_sha:
+        die(f"{ctx}: manifest_sha256 `{rec_man_sha}` disagrees with --manifest `{manifest_sha}`")
+    if tree_sha and rec_tree_sha != tree_sha:
+        die(f"{ctx}: tree_sha256 `{rec_tree_sha}` disagrees with --feature-tree `{tree_sha}`")
+
+    actual_log_sha = sha256_file(log_path, f"{ctx} build_log_path")
+    if actual_log_sha != rec_log_sha:
+        die(f"{ctx}: build_log_path `{log_path}` SHA-256 `{actual_log_sha}` != `{rec_log_sha}`")
+    actual_err_sha = sha256_file(stderr_path, f"{ctx} build_stderr_path")
+    if actual_err_sha != rec_err_sha:
+        die(f"{ctx}: build_stderr_path `{stderr_path}` SHA-256 `{actual_err_sha}` != `{rec_err_sha}`")
+
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(log_path, encoding="utf-8") as handle:
             raw_lines = handle.readlines()
     except OSError as exc:
-        die(f"cannot read build log `{path}`: {exc}")
+        die(f"{ctx}: cannot read build log `{log_path}`: {exc}")
 
-    ctx = f"--build-log `{path}` ({expected_binary})"
     rules = CANONICAL_BINARY_PACKAGES[expected_binary]["feature_rules"]
-    runtime_checked_pkgs = LOCK_CRATES_OF_INTEREST | {"bench-common", "uri-proto", expected_binary}
+    strict_single_profile_pkgs = LOCK_CRATES_OF_INTEREST | {"bench-common", "uri-proto", expected_binary}
     base_name = expected_binary.replace("-", "_")
     exp_time_bin = f"{base_name}_time"
     exp_alloc_bin = f"{base_name}_alloc"
 
     saw_finished_ok = False
-    seen_bins: dict[str, str] = {}
+    seen_bins: set[str] = set()
+    # (pkg_name, pkg_ver) -> list of (target_name, feats, is_release_prof, skind, sdetail)
+    lib_artifacts: dict[tuple[str, str], list[tuple[str, list[str], bool, str, str]]] = defaultdict(list)
     seen_tracked_libs: dict[str, tuple[str, list[str]]] = {}
     httparse_cfgs: list[list[str]] = []
 
@@ -1960,13 +2286,13 @@ def validate_binary_build_log(
         try:
             msg = json.loads(line)
         except json.JSONDecodeError as exc:
-            die(f"{ctx}:{lineno}: invalid JSON line in Cargo build log: {exc}")
+            die(f"{ctx}: invalid JSON line at `{log_path}`:{lineno}: {exc}")
         if not isinstance(msg, dict):
-            die(f"{ctx}:{lineno}: Cargo build log entry must be a JSON object")
+            die(f"{ctx}: build log entry must be a JSON object at `{log_path}`:{lineno}")
         reason = msg.get("reason")
         if reason == "build-finished":
             if msg.get("success") is not True:
-                die(f"{ctx}:{lineno}: Cargo build did not finish successfully")
+                die(f"{ctx}: Cargo build did not finish successfully at `{log_path}`:{lineno}")
             saw_finished_ok = True
             continue
         if reason == "build-script-executed":
@@ -1992,6 +2318,7 @@ def validate_binary_build_log(
         if any(k in ("custom-build", "proc-macro") for k in kinds):
             continue
 
+        tname = require_str(target.get("name"), f"{ctx}:{lineno}.target.name", nonempty=True)
         raw_feats = msg.get("features")
         if not isinstance(raw_feats, list) or not all(type(f) is str for f in raw_feats):
             die(f"{ctx}:{lineno}: compiler-artifact features must be a list of strings")
@@ -2003,26 +2330,31 @@ def validate_binary_build_log(
                 f"`{expected_binary}`"
             )
 
-        if pname in runtime_checked_pkgs:
-            prof = msg.get("profile")
-            if not isinstance(prof, dict):
-                die(f"{ctx}:{lineno}: compiler-artifact for `{pname}` missing `profile` object")
-            if (
-                prof.get("opt_level") != "3"
-                or prof.get("debug_assertions") is not False
-                or prof.get("overflow_checks") is not False
-                or prof.get("test") is not False
-            ):
-                die(
-                    f"{ctx}:{lineno}: runtime crate `{pname}` v{pver} compiled with non-release "
-                    f"profile {prof!r} (expected opt_level='3', debug_assertions=false, "
-                    "overflow_checks=false, test=false)"
-                )
+        prof = msg.get("profile")
+        if not isinstance(prof, dict):
+            die(f"{ctx}:{lineno}: compiler-artifact for `{pname}` missing `profile` object")
+        is_rel_prof = (
+            prof.get("opt_level") == "3"
+            and prof.get("debug_assertions") is False
+            and prof.get("overflow_checks") is False
+            and prof.get("test") is False
+        )
+        if pname in strict_single_profile_pkgs and not is_rel_prof:
+            die(
+                f"{ctx}:{lineno}: runtime crate `{pname}` v{pver} compiled with non-release "
+                f"profile {prof!r} (expected opt_level='3', debug_assertions=false, "
+                "overflow_checks=false, test=false)"
+            )
 
         if "bin" in kinds and pname == expected_binary:
-            tname = require_str(target.get("name"), f"{ctx}:{lineno}.target.name", nonempty=True)
-            exe_path = require_str(msg.get("executable"), f"{ctx}:{lineno}.executable", nonempty=True)
-            seen_bins[tname] = exe_path
+            if not is_rel_prof:
+                die(f"{ctx}:{lineno}: binary `{tname}` compiled with non-release profile {prof!r}")
+            require_str(msg.get("executable"), f"{ctx}:{lineno}.executable", nonempty=True)
+            seen_bins.add(tname)
+            continue
+
+        if any(k in ("lib", "rlib", "staticlib", "cdylib", "dylib") for k in kinds):
+            lib_artifacts[(pname, pver)].append((tname, feats, is_rel_prof, skind, sdetail))
 
         if pname in LOCK_CRATES_OF_INTEREST:
             if skind == "path" and checkout_root is not None:
@@ -2035,7 +2367,7 @@ def validate_binary_build_log(
                 ):
                     die(
                         f"{ctx}:{lineno}: compiled local crate `{pname}` at `{sdetail}` lies "
-                        f"outside checkout root"
+                        "outside checkout root"
                     )
                 rel_ws = f"workspace:{'/'.join(dep_parts[len(root_parts) :])}"
                 exp_ws = EXPECTED_WORKSPACE_REL_PATHS.get(pname)
@@ -2055,7 +2387,7 @@ def validate_binary_build_log(
                 if pname not in active_features:
                     die(
                         f"{ctx}:{lineno}: compiled tracked crate `{pname}` v{pver} is absent "
-                        f"from --feature-tree"
+                        "from --feature-tree"
                     )
                 if pver != active_features[pname]["version"]:
                     die(
@@ -2078,41 +2410,119 @@ def validate_binary_build_log(
             forb_f = rules["forbidden_features"].get(pname)
             if forb_f == "*":
                 if feats:
-                    die(
-                        f"{ctx}:{lineno}: compiled `{pname}` must have zero features, got {feats}"
-                    )
+                    die(f"{ctx}:{lineno}: compiled `{pname}` must have zero features, got {feats}")
             elif forb_f:
                 bad_f = sorted(set(feats) & set(forb_f))
                 if bad_f:
                     die(f"{ctx}:{lineno}: compiled `{pname}` enabled forbidden feature(s) {bad_f}")
 
     if not saw_finished_ok:
-        die(f"{ctx}: missing `build-finished` success record in Cargo build log")
-
+        die(f"{ctx}: missing `build-finished` success record in `{log_path}`")
+    if exp_time_bin not in seen_bins or exp_alloc_bin not in seen_bins:
+        die(
+            f"{ctx}: missing compiled `{exp_time_bin}` / `{exp_alloc_bin}` artifacts in "
+            f"`{log_path}` (found {sorted(seen_bins)})"
+        )
     for req_pkg in sorted(rules["required_active"]):
         if req_pkg not in seen_tracked_libs:
             die(
                 f"{ctx}: required runtime dependency `{req_pkg}` did not appear as a compiled "
-                f"artifact in build log"
+                f"artifact in `{log_path}`"
             )
 
-    if exp_time_bin not in seen_bins:
-        die(f"{ctx}: missing compiled `{exp_time_bin}` binary artifact in build log")
-    if exp_alloc_bin not in seen_bins:
-        die(f"{ctx}: missing compiled `{exp_alloc_bin}` binary artifact in build log")
+    # Every normal runtime crate from `cargo tree -e normal,no-proc-macro` (including
+    # bench-common, futures-lite, futures-core, libc, etc.) plus the benchmark crate's own lib
+    # must have a matching release compiler-artifact AND verified rustc invocation.
+    required_runtime_libs: dict[tuple[str, str], tuple[str, list[str]]] = dict(normal_runtime_pkgs)
+    if not any(pn == "bench-common" for (pn, _pv) in required_runtime_libs):
+        die(f"{ctx}: `bench-common` is missing from normal runtime dependency graph")
+    required_runtime_libs[(expected_binary, "0.0.0")] = (
+        f"workspace:ecosystem-bench/{expected_binary}",
+        [],
+    )
 
-    actual_time_exe_sha = sha256_file(seen_bins[exp_time_bin], f"compiled `{exp_time_bin}`")
-    if actual_time_exe_sha != time_exe_sha:
-        die(
-            f"{ctx}: time binary `{exp_time_bin}` SHA-256 `{actual_time_exe_sha}` disagrees "
-            f"with measured build.exe_sha256 `{time_exe_sha}`"
-        )
-    actual_alloc_exe_sha = sha256_file(seen_bins[exp_alloc_bin], f"compiled `{exp_alloc_bin}`")
-    if actual_alloc_exe_sha != alloc_exe_sha:
-        die(
-            f"{ctx}: alloc binary `{exp_alloc_bin}` SHA-256 `{actual_alloc_exe_sha}` disagrees "
-            f"with measured build.exe_sha256 `{alloc_exe_sha}`"
-        )
+    verified_rustc_crates: list[tuple[str, str]] = []
+    for (pname, pver), (exp_src, exp_feats) in sorted(required_runtime_libs.items()):
+        cands = lib_artifacts.get((pname, pver), [])
+        matching = [
+            c for c in cands if c[2] is True and c[1] == exp_feats
+        ]
+        if not matching:
+            die(
+                f"{ctx}: runtime dependency `{pname}` v{pver} lacks a release (opt_level='3') "
+                f"artifact matching features {exp_feats} in `{log_path}` (observed={cands!r})"
+            )
+        tname, _f, _rel, skind, sdetail = matching[0]
+        if skind == "path" and checkout_root is not None:
+            dep_prefix, dep_parts = _normalize_abs_fs_path(sdetail, f"{ctx} ({pname})")
+            root_prefix, root_parts = checkout_root
+            if (
+                dep_prefix != root_prefix
+                or len(dep_parts) <= len(root_parts)
+                or dep_parts[: len(root_parts)] != root_parts
+            ):
+                die(f"{ctx}: compiled local crate `{pname}` at `{sdetail}` lies outside checkout root")
+            rel_ws = f"workspace:{'/'.join(dep_parts[len(root_parts) :])}"
+            if exp_src.startswith("workspace:") and rel_ws != exp_src:
+                die(f"{ctx}: compiled local crate `{pname}` resolved `{rel_ws}` != `{exp_src}`")
+        verified_rustc_crates.append((pname, tname.replace("-", "_")))
+
+    # Verify effective rustc CLI arguments (opt-level=3, lto=fat on bins, codegen-units=1 on all
+    # runtime crates, no embed-bitcode=no, no debug-assertions, no override cfgs).
+    rustc_by_crate = _parse_rustc_invocations(stderr_path, ctx)
+    for bname in (exp_time_bin, exp_alloc_bin):
+        invs = [inv for inv in rustc_by_crate.get(bname, []) if "bin" in inv["crate_types"]]
+        if len(invs) != 1:
+            die(
+                f"{ctx}: expected exactly 1 fresh rustc bin invocation for `{bname}` in "
+                f"`{stderr_path}`, found {len(invs)}"
+            )
+        inv = invs[0]
+        if (
+            inv["opt_level"] != "3"
+            or inv["lto"] != "fat"
+            or inv["codegen_units"] != "1"
+            or inv["debug_assertions"] is not False
+        ):
+            die(
+                f"{ctx}: final binary `{bname}` compiled with non-canonical rustc flags "
+                f"(opt_level={inv['opt_level']!r}, lto={inv['lto']!r}, "
+                f"codegen_units={inv['codegen_units']!r}, "
+                f"debug_assertions={inv['debug_assertions']!r}; expected 3/fat/1/False)"
+            )
+        _check_rustc_forbidden_flags(inv, expected_binary, bname, ctx)
+
+    cname_counts: dict[str, int] = defaultdict(int)
+    for _pname, cname in verified_rustc_crates:
+        cname_counts[cname] += 1
+
+    for pname, cname in verified_rustc_crates:
+        lib_invs = [
+            inv
+            for inv in rustc_by_crate.get(cname, [])
+            if any(k in ("lib", "rlib", "staticlib", "cdylib", "dylib") for k in inv["crate_types"])
+        ]
+        rel_invs = [inv for inv in lib_invs if inv["opt_level"] == "3"]
+        good_invs = [
+            inv
+            for inv in rel_invs
+            if inv["codegen_units"] == "1"
+            and inv["embed_bitcode"] not in ("n", "no", "false", "off")
+            and inv["debug_assertions"] is False
+        ]
+        if len(good_invs) < cname_counts[cname] or len(good_invs) != len(rel_invs):
+            die(
+                f"{ctx}: runtime library `{pname}` (`--crate-name {cname}`) lacks verified "
+                f"release rustc invocation(s) with `-C opt-level=3 -C codegen-units=1` and "
+                f"bitcode enabled in `{stderr_path}` (need >= {cname_counts[cname]}, observed={lib_invs!r})"
+            )
+        if pname in strict_single_profile_pkgs and len(good_invs) != len(lib_invs):
+            die(
+                f"{ctx}: tracked runtime library `{pname}` (`--crate-name {cname}`) has "
+                f"non-canonical rustc invocation(s) in `{stderr_path}`: {lib_invs!r}"
+            )
+        for inv in good_invs:
+            _check_rustc_forbidden_flags(inv, expected_binary, cname, ctx)
 
     if expected_binary == "bench-h1":
         if not httparse_cfgs or not all("httparse_simd" in cfgs for cfgs in httparse_cfgs):
@@ -2193,8 +2603,13 @@ def parse_feature_tree(
     path: str,
     expected_root_pkg: str,
     resolved: dict[str, str],
-) -> tuple[dict[str, dict[str, Any]], str, tuple[str, tuple[str, ...]]]:
-    """Parse `cargo tree --locked --color never -e normal --prefix none --format '{p} | {f}'`."""
+) -> tuple[
+    dict[str, dict[str, Any]],
+    str,
+    tuple[str, tuple[str, ...]],
+    dict[tuple[str, str], tuple[str, list[str]]],
+]:
+    """Parse `cargo tree --locked --color never -e normal,no-proc-macro --prefix none --format '{p} | {f}'`."""
     if not os.path.isfile(path):
         die(f"feature tree file does not exist: `{path}`")
     try:
@@ -2209,6 +2624,7 @@ def parse_feature_tree(
     forbidden_active = rules["forbidden_active"]
 
     active_features: dict[str, dict[str, Any]] = {}
+    normal_runtime_pkgs: dict[tuple[str, str], tuple[str, list[str]]] = {}
     checkout_root: tuple[str, tuple[str, ...]] | None = None
     for lineno, raw in enumerate(raw_lines, 1):
         if "\x1b" in raw:
@@ -2228,7 +2644,8 @@ def parse_feature_tree(
             )
         left, right = line.split("|", 1)
         left_clean = left.strip()
-        if left_clean.endswith(" (proc-macro)"):
+        is_proc_macro = left_clean.endswith(" (proc-macro)")
+        if is_proc_macro:
             left_clean = left_clean[: -len(" (proc-macro)")].rstrip()
         hm = TREE_PKG_HEADER_RE.match(left_clean)
         if not hm:
@@ -2257,6 +2674,15 @@ def parse_feature_tree(
                 f"feature tree `{path}` for `{expected_root_pkg}` activates forbidden "
                 f"dependency `{pkg_name}` (v{pkg_ver})"
             )
+        if not is_proc_macro:
+            rt_key = (pkg_name, pkg_ver)
+            rt_val = (source_id, feats)
+            if rt_key in normal_runtime_pkgs and normal_runtime_pkgs[rt_key] != rt_val:
+                die(
+                    f"conflicting runtime tree entry for `{pkg_name}` v{pkg_ver} in `{path}`: "
+                    f"{normal_runtime_pkgs[rt_key]} vs {rt_val}"
+                )
+            normal_runtime_pkgs[rt_key] = rt_val
         if pkg_name in LOCK_CRATES_OF_INTEREST:
             entry = {"version": pkg_ver, "source": source_id, "features": feats}
             if pkg_name in active_features:
@@ -2275,7 +2701,7 @@ def parse_feature_tree(
     validate_binary_feature_provenance(
         expected_root_pkg, ordered_features, fsha, resolved, f"--feature-tree `{path}`"
     )
-    return ordered_features, fsha, checkout_root
+    return ordered_features, fsha, checkout_root, normal_runtime_pkgs
 
 
 def validate_binary_lock_provenance(
@@ -2688,7 +3114,7 @@ def combine_slot(
     workspace_manifest: str | None = None,
     feature_tree_specs: list[str] | None = None,
     manifest_specs: list[str] | None = None,
-    build_log_specs: list[str] | None = None,
+    build_record_specs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Merge per-binary time (including multi-round files) and alloc JSONs for one slot."""
     if not time_paths:
@@ -2994,12 +3420,13 @@ def combine_slot(
         die("--workspace-manifest requires --feature-tree for every participating binary")
     if memspan_spec is not None and not manifest_specs:
         die("--workspace-manifest requires --manifest for every participating binary")
-    if memspan_spec is not None and not build_log_specs:
-        die("--workspace-manifest requires --build-log for every participating binary")
+    if memspan_spec is not None and not build_record_specs:
+        die("--workspace-manifest requires --build-record for every participating binary")
     if memspan_spec is not None and slot_source_ref is not None and slot_source_ref[1]:
         die("--workspace-manifest requires a clean Git checkout (build.git_dirty=false)")
     resolved_by_binary: dict[str, dict[str, str]] = {}
     graph_digest_by_binary: dict[str, str] = {}
+    lock_sha_by_binary: dict[str, str] = {}
     if lock_specs:
         for spec in lock_specs:
             lock_bin, lock_path = parse_lockfile_spec(spec)
@@ -3028,11 +3455,13 @@ def combine_slot(
             )
             resolved_by_binary[lock_bin] = resolved_map
             graph_digest_by_binary[lock_bin] = graph_sha
+            lock_sha_by_binary[lock_bin] = actual_lock_sha
         missing_locks = sorted(all_binaries - set(resolved_by_binary.keys()))
         if missing_locks:
             die(f"missing --lockfile for participating binary(ies): {missing_locks}")
 
     verified_manifests: set[str] = set()
+    manifest_sha_by_binary: dict[str, str] = {}
     if manifest_specs:
         for spec in manifest_specs:
             man_bin, man_path = parse_manifest_spec(spec)
@@ -3052,12 +3481,15 @@ def combine_slot(
                     f"`{actual_man_sha}`"
                 )
             verified_manifests.add(man_bin)
+            manifest_sha_by_binary[man_bin] = actual_man_sha
         missing_mans = sorted(all_binaries - verified_manifests)
         if missing_mans:
             die(f"missing --manifest for participating binary(ies): {missing_mans}")
 
     features_by_binary: dict[str, dict[str, dict[str, Any]]] = {}
     feature_digest_by_binary: dict[str, str] = {}
+    normal_runtime_by_binary: dict[str, dict[tuple[str, str], tuple[str, list[str]]]] = {}
+    tree_sha_by_binary: dict[str, str] = {}
     slot_checkout_root: tuple[str, tuple[str, ...]] | None = None
     if feature_tree_specs:
         for spec in feature_tree_specs:
@@ -3069,7 +3501,7 @@ def combine_slot(
                 )
             if tree_bin in features_by_binary:
                 die(f"duplicate --feature-tree for binary `{tree_bin}`")
-            active_feats, fsha, croot = parse_feature_tree(
+            active_feats, fsha, croot, normal_pkgs = parse_feature_tree(
                 tree_path,
                 expected_root_pkg=tree_bin,
                 resolved=resolved_by_binary.get(tree_bin, {}),
@@ -3084,33 +3516,41 @@ def combine_slot(
                 )
             features_by_binary[tree_bin] = active_feats
             feature_digest_by_binary[tree_bin] = fsha
+            normal_runtime_by_binary[tree_bin] = normal_pkgs
+            tree_sha_by_binary[tree_bin] = sha256_file(tree_path, f"--feature-tree for `{tree_bin}`")
         missing_trees = sorted(all_binaries - set(features_by_binary.keys()))
         if missing_trees:
             die(f"missing --feature-tree for participating binary(ies): {missing_trees}")
 
     verified_build_logs: set[str] = set()
-    if build_log_specs:
-        for spec in build_log_specs:
-            log_bin, log_path = parse_build_log_spec(spec)
-            if log_bin not in all_binaries:
+    if build_record_specs:
+        if not feature_tree_specs:
+            die("--build-record requires --feature-tree for every participating binary")
+        for spec in build_record_specs:
+            rec_bin, rec_path = parse_build_record_spec(spec)
+            if rec_bin not in all_binaries:
                 die(
-                    f"--build-log specifies unknown binary `{log_bin}` "
+                    f"--build-record specifies unknown binary `{rec_bin}` "
                     f"(participating binaries: {sorted(all_binaries)})"
                 )
-            if log_bin in verified_build_logs:
-                die(f"duplicate --build-log for binary `{log_bin}`")
-            validate_binary_build_log(
-                log_path,
-                expected_binary=log_bin,
-                active_features=features_by_binary.get(log_bin, {}),
+            if rec_bin in verified_build_logs:
+                die(f"duplicate --build-record for binary `{rec_bin}`")
+            validate_binary_build_record(
+                rec_path,
+                expected_binary=rec_bin,
+                active_features=features_by_binary.get(rec_bin, {}),
+                normal_runtime_pkgs=normal_runtime_by_binary.get(rec_bin, {}),
                 checkout_root=slot_checkout_root,
-                time_exe_sha=binary_build_info[log_bin]["exe_sha256"],
-                alloc_exe_sha=binary_alloc_exe_sha[log_bin],
+                lockfile_sha=lock_sha_by_binary.get(rec_bin, ""),
+                manifest_sha=manifest_sha_by_binary.get(rec_bin, ""),
+                tree_sha=tree_sha_by_binary.get(rec_bin, ""),
+                time_exe_sha=binary_build_info[rec_bin]["exe_sha256"],
+                alloc_exe_sha=binary_alloc_exe_sha[rec_bin],
             )
-            verified_build_logs.add(log_bin)
-        missing_logs = sorted(all_binaries - verified_build_logs)
-        if missing_logs:
-            die(f"missing --build-log for participating binary(ies): {missing_logs}")
+            verified_build_logs.add(rec_bin)
+        missing_recs = sorted(all_binaries - verified_build_logs)
+        if missing_recs:
+            die(f"missing --build-record for participating binary(ies): {missing_recs}")
 
     # Cross-binary consistency check for resolved lockfile crate versions.
     resolved_crate_versions: dict[str, str] = {}
@@ -4942,18 +5382,30 @@ def _selftest() -> int:
             fh.write(f"dummy-exe:{tag}\n".encode("utf-8"))
         return out_path
 
-    def write_canonical_build_log(
-        out_path: str,
+    def write_canonical_build_record(
+        prefix: str,
         binary: str,
         time_exe_path: str,
         alloc_exe_path: str,
+        tree_path: str,
+        lock_path: str,
+        manifest_path: str,
         *,
         checkout_root: str = "/repo",
         httparse_opt_level: str = "3",
+        futures_lite_opt_level: str = "3",
+        futures_lite_cgu: str = "1",
+        futures_lite_embed_bitcode: str = "",
+        bin_lto: str = "fat",
+        bin_cgu: str = "1",
+        omit_bench_common: bool = False,
         scalar_leak_std_artifact: bool = False,
         scalar_leak_simd_cfg: bool = False,
         swar_leak_memspan_artifact: bool = False,
     ) -> str:
+        log_path = f"{prefix}.jsonl"
+        stderr_path = f"{prefix}.stderr"
+        rec_path = f"{prefix}.record.json"
         rel_prof = {
             "opt_level": "3",
             "debuginfo": None,
@@ -4978,25 +5430,47 @@ def _selftest() -> int:
                 "executable": None,
             },
         ]
+        stderr_lines: list[str] = [
+            "     Running `rustc --crate-name syn --crate-type lib -C debug-assertions=on src/lib.rs`"
+        ]
 
-        def add_lib(pkg_id: str, name: str, feats: list[str], opt_lvl: str = "3") -> None:
+        def add_lib(
+            pkg_id: str,
+            name: str,
+            feats: list[str],
+            opt_lvl: str = "3",
+            cgu: str = "1",
+            embed_bc: str = "",
+        ) -> None:
+            cname = name.replace("-", "_")
             prof = dict(rel_prof)
             prof["opt_level"] = opt_lvl
             entries.append(
                 {
                     "reason": "compiler-artifact",
                     "package_id": pkg_id,
-                    "target": {"kind": ["lib"], "name": name.replace("-", "_")},
+                    "target": {"kind": ["lib"], "name": cname},
                     "profile": prof,
                     "features": feats,
                     "executable": None,
                 }
             )
+            bc_flag = f" -C embed-bitcode={embed_bc}" if embed_bc else ""
+            stderr_lines.append(
+                f"     Running `rustc --crate-name {cname} --crate-type lib "
+                f"-C opt-level={opt_lvl} -C codegen-units={cgu}{bc_flag} src/lib.rs`"
+            )
 
         reg = CRATES_IO_REGISTRY_SOURCE
+        if not omit_bench_common:
+            add_lib(
+                f"path+file://{checkout_root}/ecosystem-bench/bench-common#0.0.0",
+                "bench-common",
+                [],
+            )
         if binary == "bench-h1":
             add_lib(f"path+file://{checkout_root}/h1-proto#0.0.1", "h1-proto", ["memspan", "std"])
-            add_lib(f"git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#0.1.3", "memspan", ["std"])
+            add_lib("git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#0.1.3", "memspan", ["std"])
             add_lib(f"{reg}#verilith-http@0.1.0", "verilith-http", ["default", "std"])
             add_lib(f"{reg}#thhp@0.2.0", "thhp", ["default", "std"])
             add_lib(f"{reg}#httparse@1.10.1", "httparse", ["default", "std"], opt_lvl=httparse_opt_level)
@@ -5008,6 +5482,14 @@ def _selftest() -> int:
             add_lib(f"{reg}#chunked_transfer@1.5.0", "chunked_transfer", [])
             add_lib(f"{reg}#http@1.6.0", "http", ["default", "std"])
             add_lib(f"{reg}#bytes@1.12.2", "bytes", ["default", "std"])
+            add_lib(
+                f"{reg}#futures-lite@2.7.0",
+                "futures-lite",
+                ["default", "std"],
+                opt_lvl=futures_lite_opt_level,
+                cgu=futures_lite_cgu,
+                embed_bc=futures_lite_embed_bitcode,
+            )
             entries.append(
                 {
                     "reason": "build-script-executed",
@@ -5018,7 +5500,7 @@ def _selftest() -> int:
         elif binary == "bench-h1-swar":
             if swar_leak_memspan_artifact:
                 add_lib(f"path+file://{checkout_root}/h1-proto#0.0.1", "h1-proto", ["memspan", "std"])
-                add_lib(f"git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#0.1.3", "memspan", ["std"])
+                add_lib("git+https://github.com/al8n/memspan?rev=3d5ccf1ce453#0.1.3", "memspan", ["std"])
             else:
                 add_lib(f"path+file://{checkout_root}/h1-proto#0.0.1", "h1-proto", ["std"])
         elif binary == "bench-httparse-scalar":
@@ -5048,29 +5530,46 @@ def _selftest() -> int:
             add_lib(f"{reg}#bytes@1.12.2", "bytes", ["default", "std"])
 
         root_pkg_id = f"path+file://{checkout_root}/ecosystem-bench/{binary}#0.0.0"
-        entries.extend([
-            {
-                "reason": "compiler-artifact",
-                "package_id": root_pkg_id,
-                "target": {"kind": ["bin"], "name": f"{base}_time"},
-                "profile": rel_prof,
-                "features": [],
-                "executable": time_exe_path,
-            },
-            {
-                "reason": "compiler-artifact",
-                "package_id": root_pkg_id,
-                "target": {"kind": ["bin"], "name": f"{base}_alloc"},
-                "profile": rel_prof,
-                "features": [],
-                "executable": alloc_exe_path,
-            },
-            {"reason": "build-finished", "success": True},
-        ])
-        with open(out_path, "w", encoding="utf-8") as fh:
+        add_lib(root_pkg_id, binary, [])
+        lto_flag = f"-C lto={bin_lto}" if bin_lto else ""
+        for bname, bpath in ((f"{base}_time", time_exe_path), (f"{base}_alloc", alloc_exe_path)):
+            entries.append(
+                {
+                    "reason": "compiler-artifact",
+                    "package_id": root_pkg_id,
+                    "target": {"kind": ["bin"], "name": bname},
+                    "profile": rel_prof,
+                    "features": [],
+                    "executable": bpath,
+                }
+            )
+            stderr_lines.append(
+                f"     Running `rustc --crate-name {bname} --crate-type bin "
+                f"-C opt-level=3 {lto_flag} -C codegen-units={bin_cgu} src/bin/{bname}.rs`"
+            )
+        entries.append({"reason": "build-finished", "success": True})
+        with open(log_path, "w", encoding="utf-8") as fh:
             for item in entries:
                 fh.write(json.dumps(item) + "\n")
-        return out_path
+        with open(stderr_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(stderr_lines) + "\n")
+        record = {
+            "schema_version": BUILD_RECORD_SCHEMA_VERSION,
+            "binary": binary,
+            "build_log_path": os.path.abspath(log_path),
+            "build_stderr_path": os.path.abspath(stderr_path),
+            "build_log_sha256": sha256_file(log_path, "selftest build log"),
+            "build_stderr_sha256": sha256_file(stderr_path, "selftest build stderr"),
+            "tree_sha256": sha256_file(tree_path, "selftest tree"),
+            "lockfile_sha256": sha256_file(lock_path, "selftest lock"),
+            "manifest_sha256": sha256_file(manifest_path, "selftest manifest"),
+            "time_exe_sha256": sha256_file(time_exe_path, "selftest time exe"),
+            "alloc_exe_sha256": sha256_file(alloc_exe_path, "selftest alloc exe"),
+        }
+        with open(rec_path, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, indent=2, allow_nan=False)
+            fh.write("\n")
+        return rec_path
 
     def make_build(
         binary: str,
@@ -5133,9 +5632,12 @@ def _selftest() -> int:
         pico_leak_sse4: bool = False,
         memspan_feats: str = "std",
         h1_proto_path_override: str | None = None,
+        include_bench_common: bool = True,
     ) -> str:
         h1_path = h1_proto_path_override or f"{checkout_root}/h1-proto"
         lines = [f"{binary} v0.0.0 ({checkout_root}/ecosystem-bench/{binary}) | "]
+        if include_bench_common:
+            lines.append(f"bench-common v0.0.0 ({checkout_root}/ecosystem-bench/bench-common) | ")
         if binary == "bench-h1":
             pico_f = "default,sse4" if pico_leak_sse4 else ""
             lines.extend([
@@ -5152,6 +5654,7 @@ def _selftest() -> int:
                 "chunked_transfer v1.5.0 | ",
                 "http v1.6.0 | default,std",
                 "bytes v1.12.2 | default,std (*)",
+                "futures-lite v2.7.0 | default,std",
             ])
         elif binary == "bench-h1-swar":
             if swar_leak_memspan:
@@ -5319,17 +5822,17 @@ def _selftest() -> int:
             b: write_dummy_exe(os.path.join(tmp, f"{b}_alloc.bin"), f"{b}:alloc")
             for b in ("bench-h1", "bench-h1-swar", "bench-httparse-scalar", "bench-semantics")
         }
-        blog_h1 = write_canonical_build_log(
-            os.path.join(tmp, "h1.jsonl"), "bench-h1", exe_time_map["bench-h1"], exe_alloc_map["bench-h1"]
+        rec_h1 = write_canonical_build_record(
+            os.path.join(tmp, "h1"), "bench-h1", exe_time_map["bench-h1"], exe_alloc_map["bench-h1"], tree_h1, lock_h1, man_h1
         )
-        blog_swar = write_canonical_build_log(
-            os.path.join(tmp, "swar.jsonl"), "bench-h1-swar", exe_time_map["bench-h1-swar"], exe_alloc_map["bench-h1-swar"]
+        rec_swar = write_canonical_build_record(
+            os.path.join(tmp, "swar"), "bench-h1-swar", exe_time_map["bench-h1-swar"], exe_alloc_map["bench-h1-swar"], tree_swar, lock_swar, man_swar
         )
-        blog_scalar = write_canonical_build_log(
-            os.path.join(tmp, "scalar.jsonl"), "bench-httparse-scalar", exe_time_map["bench-httparse-scalar"], exe_alloc_map["bench-httparse-scalar"]
+        rec_scalar = write_canonical_build_record(
+            os.path.join(tmp, "scalar"), "bench-httparse-scalar", exe_time_map["bench-httparse-scalar"], exe_alloc_map["bench-httparse-scalar"], tree_scalar, lock_scalar, man_scalar
         )
-        blog_sem = write_canonical_build_log(
-            os.path.join(tmp, "sem.jsonl"), "bench-semantics", exe_time_map["bench-semantics"], exe_alloc_map["bench-semantics"]
+        rec_sem = write_canonical_build_record(
+            os.path.join(tmp, "sem"), "bench-semantics", exe_time_map["bench-semantics"], exe_alloc_map["bench-semantics"], tree_sem, lock_sem, man_sem
         )
 
         def build_2a_rows(
@@ -5431,7 +5934,7 @@ def _selftest() -> int:
             with_locks: bool = True,
             with_trees: bool = True,
             with_manifests: bool = True,
-            with_build_logs: bool = True,
+            with_build_records: bool = True,
             manifest: str | None = good_manifest,
             h1_lock: str = lock_h1,
             h1_embedded_lock: str | None = None,
@@ -5440,10 +5943,10 @@ def _selftest() -> int:
             h1_tree: str = tree_h1,
             scalar_tree: str = tree_scalar,
             sem_tree: str = tree_sem,
-            h1_blog: str = blog_h1,
-            swar_blog: str = blog_swar,
-            scalar_blog: str = blog_scalar,
-            sem_blog: str = blog_sem,
+            h1_rec: str = rec_h1,
+            swar_rec: str = rec_swar,
+            scalar_rec: str = rec_scalar,
+            sem_rec: str = rec_sem,
             h1_decl_override: dict[str, str] | None = None,
             h1_build_override: dict[str, Any] | None = None,
             h1_alloc_build_override: dict[str, Any] | None = None,
@@ -5478,18 +5981,18 @@ def _selftest() -> int:
                 "bench-httparse-scalar": scalar_tree,
                 "bench-semantics": sem_tree,
             }
-            blog_map = {
-                "bench-h1": h1_blog,
-                "bench-h1-swar": swar_blog,
-                "bench-httparse-scalar": scalar_blog,
-                "bench-semantics": sem_blog,
+            rec_map = {
+                "bench-h1": h1_rec,
+                "bench-h1-swar": swar_rec,
+                "bench-httparse-scalar": scalar_rec,
+                "bench-semantics": sem_rec,
             }
             tfs: list[str] = []
             afs: list[str] = []
             locks: list[str] = []
             trees: list[str] = []
             mans: list[str] = []
-            blogs: list[str] = []
+            recs: list[str] = []
             for b in bins:
                 cv = h1_decl_override if (b == "bench-h1" and h1_decl_override is not None) else canonical_declared(b)
                 emb_lock = h1_embedded_lock if (b == "bench-h1" and h1_embedded_lock is not None) else lock_map[b]
@@ -5570,16 +6073,16 @@ def _selftest() -> int:
                     trees.append(f"{b}={tree_map[b]}")
                 if with_manifests:
                     mans.append(f"{b}={man_map[b]}")
-                if with_build_logs:
-                    blogs.append(f"{b}={blog_map[b]}")
+                if with_build_records:
+                    recs.append(f"{b}={rec_map[b]}")
             out_s = os.path.join(tmp, f"slot_{name}.json")
             combine_slot(
                 tfs, afs, locks, out_s,
                 expected_rounds=3,
-                workspace_manifest=manifest if (with_locks and with_trees and with_manifests and with_build_logs) else None,
+                workspace_manifest=manifest if (with_locks and with_trees and with_manifests and with_build_records) else None,
                 feature_tree_specs=trees,
                 manifest_specs=mans,
-                build_log_specs=blogs,
+                build_record_specs=recs,
             )
             return out_s, tfs, afs, locks, trees
 
@@ -5742,7 +6245,7 @@ def _selftest() -> int:
         s_notree, _, _, _, _ = write_2a_slot(
             "notree",
             make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-nt"),
-            with_trees=False, manifest=None,
+            with_trees=False, with_build_records=False, manifest=None,
         )
         assert load_slot(s_notree, expected_rounds=3)["provenance_verified"] is False
         expect_fail(
@@ -5800,8 +6303,10 @@ def _selftest() -> int:
         )
         lock_tr_a = write_canonical_lock(os.path.join(tmp, "tr_a.lock"), "bench-h1", extra_pkg=("simoom-sys", "0.2.0", CRATES_IO_REGISTRY_SOURCE, chk("c")))
         lock_tr_b = write_canonical_lock(os.path.join(tmp, "tr_b.lock"), "bench-h1", extra_pkg=("simoom-sys", "0.2.1", CRATES_IO_REGISTRY_SOURCE, chk("d")))
-        s_tra, _, _, _, _ = write_2a_slot("tra", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-t1"), h1_lock=lock_tr_a)
-        s_trb, _, _, _, _ = write_2a_slot("trb", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-t2"), h1_lock=lock_tr_b)
+        rec_tr_a = write_canonical_build_record(os.path.join(tmp, "tr_a"), "bench-h1", exe_time_map["bench-h1"], exe_alloc_map["bench-h1"], tree_h1, lock_tr_a, man_h1)
+        rec_tr_b = write_canonical_build_record(os.path.join(tmp, "tr_b"), "bench-h1", exe_time_map["bench-h1"], exe_alloc_map["bench-h1"], tree_h1, lock_tr_b, man_h1)
+        s_tra, _, _, _, _ = write_2a_slot("tra", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-t1"), h1_lock=lock_tr_a, h1_rec=rec_tr_a)
+        s_trb, _, _, _, _ = write_2a_slot("trb", make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-t2"), h1_lock=lock_tr_b, h1_rec=rec_tr_b)
         expect_fail(
             "conflicting transitive simoom-sys dep across slots via lock_graph_sha256",
             lambda: merge_slots([load_slot(s_tra, workspace_manifest=good_manifest), load_slot(s_trb, workspace_manifest=good_manifest)]),
@@ -6021,25 +6526,31 @@ def _selftest() -> int:
         # and macOS aarch64 NEON (/Users/runner/work/fulmar/fulmar) succeeds!
         lin_root = "/home/runner/work/fulmar/fulmar"
         mac_root = "/Users/runner/work/fulmar/fulmar"
+        lin_h1_t = write_canonical_tree(os.path.join(tmp, "lin_h1.tree"), "bench-h1", checkout_root=lin_root)
+        lin_sw_t = write_canonical_tree(os.path.join(tmp, "lin_sw.tree"), "bench-h1-swar", checkout_root=lin_root)
+        lin_sc_t = write_canonical_tree(os.path.join(tmp, "lin_sc.tree"), "bench-httparse-scalar", checkout_root=lin_root)
+        mac_h1_t = write_canonical_tree(os.path.join(tmp, "mac_h1.tree"), "bench-h1", checkout_root=mac_root)
+        mac_sw_t = write_canonical_tree(os.path.join(tmp, "mac_sw.tree"), "bench-h1-swar", checkout_root=mac_root)
+        mac_sc_t = write_canonical_tree(os.path.join(tmp, "mac_sc.tree"), "bench-httparse-scalar", checkout_root=mac_root)
         s_lin, _, _, _, _ = write_2a_slot(
             "xrun_lin",
             make_host("linux", "x86_64", "INTEL(R) XEON(R) PLATINUM 8573C", "avx512", "x86_64-1"),
-            h1_tree=write_canonical_tree(os.path.join(tmp, "lin_h1.tree"), "bench-h1", checkout_root=lin_root),
-            swar_tree=write_canonical_tree(os.path.join(tmp, "lin_sw.tree"), "bench-h1-swar", checkout_root=lin_root),
-            scalar_tree=write_canonical_tree(os.path.join(tmp, "lin_sc.tree"), "bench-httparse-scalar", checkout_root=lin_root),
-            h1_blog=write_canonical_build_log(os.path.join(tmp, "lin_h1.jsonl"), "bench-h1", exe_time_map["bench-h1"], exe_alloc_map["bench-h1"], checkout_root=lin_root),
-            swar_blog=write_canonical_build_log(os.path.join(tmp, "lin_sw.jsonl"), "bench-h1-swar", exe_time_map["bench-h1-swar"], exe_alloc_map["bench-h1-swar"], checkout_root=lin_root),
-            scalar_blog=write_canonical_build_log(os.path.join(tmp, "lin_sc.jsonl"), "bench-httparse-scalar", exe_time_map["bench-httparse-scalar"], exe_alloc_map["bench-httparse-scalar"], checkout_root=lin_root),
+            h1_tree=lin_h1_t,
+            swar_tree=lin_sw_t,
+            scalar_tree=lin_sc_t,
+            h1_rec=write_canonical_build_record(os.path.join(tmp, "lin_h1"), "bench-h1", exe_time_map["bench-h1"], exe_alloc_map["bench-h1"], lin_h1_t, lock_h1, man_h1, checkout_root=lin_root),
+            swar_rec=write_canonical_build_record(os.path.join(tmp, "lin_sw"), "bench-h1-swar", exe_time_map["bench-h1-swar"], exe_alloc_map["bench-h1-swar"], lin_sw_t, lock_swar, man_swar, checkout_root=lin_root),
+            scalar_rec=write_canonical_build_record(os.path.join(tmp, "lin_sc"), "bench-httparse-scalar", exe_time_map["bench-httparse-scalar"], exe_alloc_map["bench-httparse-scalar"], lin_sc_t, lock_scalar, man_scalar, checkout_root=lin_root),
         )
         s_mac, _, _, _, _ = write_2a_slot(
             "xrun_mac",
             make_host("macos", "aarch64", "Apple M2 (Virtual)", "neon", "aarch64-macos-aarch64"),
-            h1_tree=write_canonical_tree(os.path.join(tmp, "mac_h1.tree"), "bench-h1", checkout_root=mac_root),
-            swar_tree=write_canonical_tree(os.path.join(tmp, "mac_sw.tree"), "bench-h1-swar", checkout_root=mac_root),
-            scalar_tree=write_canonical_tree(os.path.join(tmp, "mac_sc.tree"), "bench-httparse-scalar", checkout_root=mac_root),
-            h1_blog=write_canonical_build_log(os.path.join(tmp, "mac_h1.jsonl"), "bench-h1", exe_time_map["bench-h1"], exe_alloc_map["bench-h1"], checkout_root=mac_root),
-            swar_blog=write_canonical_build_log(os.path.join(tmp, "mac_sw.jsonl"), "bench-h1-swar", exe_time_map["bench-h1-swar"], exe_alloc_map["bench-h1-swar"], checkout_root=mac_root),
-            scalar_blog=write_canonical_build_log(os.path.join(tmp, "mac_sc.jsonl"), "bench-httparse-scalar", exe_time_map["bench-httparse-scalar"], exe_alloc_map["bench-httparse-scalar"], checkout_root=mac_root),
+            h1_tree=mac_h1_t,
+            swar_tree=mac_sw_t,
+            scalar_tree=mac_sc_t,
+            h1_rec=write_canonical_build_record(os.path.join(tmp, "mac_h1"), "bench-h1", exe_time_map["bench-h1"], exe_alloc_map["bench-h1"], mac_h1_t, lock_h1, man_h1, checkout_root=mac_root),
+            swar_rec=write_canonical_build_record(os.path.join(tmp, "mac_sw"), "bench-h1-swar", exe_time_map["bench-h1-swar"], exe_alloc_map["bench-h1-swar"], mac_sw_t, lock_swar, man_swar, checkout_root=mac_root),
+            scalar_rec=write_canonical_build_record(os.path.join(tmp, "mac_sc"), "bench-httparse-scalar", exe_time_map["bench-httparse-scalar"], exe_alloc_map["bench-httparse-scalar"], mac_sc_t, lock_scalar, man_scalar, checkout_root=mac_root),
         )
         m_xrun = merge_slots(
             [
@@ -6084,11 +6595,14 @@ def _selftest() -> int:
                 h1_man=man_patch,
             ),
         )
-        blog_hp_opt0 = write_canonical_build_log(
-            os.path.join(tmp, "h1_opt0.jsonl"),
+        rec_hp_opt0 = write_canonical_build_record(
+            os.path.join(tmp, "h1_opt0"),
             "bench-h1",
             exe_time_map["bench-h1"],
             exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
             httparse_opt_level="0",
         )
         expect_fail(
@@ -6096,7 +6610,7 @@ def _selftest() -> int:
             lambda: write_2a_slot(
                 "blog_opt0",
                 make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-o0"),
-                h1_blog=blog_hp_opt0,
+                h1_rec=rec_hp_opt0,
             ),
         )
 
@@ -6109,26 +6623,32 @@ def _selftest() -> int:
                 scalar_build_override={"httparse_backend": "std"},
             ),
         )
-        blog_sc_std = write_canonical_build_log(
-            os.path.join(tmp, "sc_std.jsonl"),
+        rec_sc_std = write_canonical_build_record(
+            os.path.join(tmp, "sc_std"),
             "bench-httparse-scalar",
             exe_time_map["bench-httparse-scalar"],
             exe_alloc_map["bench-httparse-scalar"],
+            tree_scalar,
+            lock_scalar,
+            man_scalar,
             scalar_leak_std_artifact=True,
         )
         expect_fail(
-            "bench-httparse-scalar built with --features httparse/std rejected via build log",
+            "bench-httparse-scalar built with --features httparse/std rejected via build record",
             lambda: write_2a_slot(
                 "sc_std_blog",
                 make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ss"),
-                scalar_blog=blog_sc_std,
+                scalar_rec=rec_sc_std,
             ),
         )
-        blog_sc_cfg = write_canonical_build_log(
-            os.path.join(tmp, "sc_cfg.jsonl"),
+        rec_sc_cfg = write_canonical_build_record(
+            os.path.join(tmp, "sc_cfg"),
             "bench-httparse-scalar",
             exe_time_map["bench-httparse-scalar"],
             exe_alloc_map["bench-httparse-scalar"],
+            tree_scalar,
+            lock_scalar,
+            man_scalar,
             scalar_leak_simd_cfg=True,
         )
         expect_fail(
@@ -6136,22 +6656,25 @@ def _selftest() -> int:
             lambda: write_2a_slot(
                 "sc_cfg_blog",
                 make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-sc"),
-                scalar_blog=blog_sc_cfg,
+                scalar_rec=rec_sc_cfg,
             ),
         )
-        blog_swar_ms = write_canonical_build_log(
-            os.path.join(tmp, "swar_ms.jsonl"),
+        rec_swar_ms = write_canonical_build_record(
+            os.path.join(tmp, "swar_ms"),
             "bench-h1-swar",
             exe_time_map["bench-h1-swar"],
             exe_alloc_map["bench-h1-swar"],
+            tree_swar,
+            lock_swar,
+            man_swar,
             swar_leak_memspan_artifact=True,
         )
         expect_fail(
-            "bench-h1-swar compiled with memspan artifact rejected via build log",
+            "bench-h1-swar compiled with memspan artifact rejected via build record",
             lambda: write_2a_slot(
                 "swar_ms_blog",
                 make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-sm"),
-                swar_blog=blog_swar_ms,
+                swar_rec=rec_swar_ms,
             ),
         )
 
@@ -6165,7 +6688,7 @@ def _selftest() -> int:
             ),
         )
         expect_fail(
-            "stale alloc executable SHA-256 disagreeing with build log rejected",
+            "stale alloc executable SHA-256 disagreeing with build record rejected",
             lambda: write_2a_slot(
                 "stale_alloc_exe",
                 make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-se"),
@@ -6184,7 +6707,7 @@ def _selftest() -> int:
             "dirty_exp",
             make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-de"),
             all_git_dirty=True,
-            with_build_logs=False,
+            with_build_records=False,
             manifest=None,
         )
         assert load_slot(s_dirty_exp, expected_rounds=3)["provenance_verified"] is False
@@ -6192,7 +6715,168 @@ def _selftest() -> int:
             "dirty exploratory slot rejected under --workspace-manifest in load_slot",
             lambda: load_slot(s_dirty_exp, expected_rounds=3, workspace_manifest=good_manifest),
         )
-        print("  ok: R15 profile overrides, dependency feature build-log binding, and stale alloc/dirty source checks verified")
+        print("  ok: R15 profile overrides, dependency feature build-record binding, and stale alloc/dirty source checks verified")
+
+        # 18. R16: Same-path executable overwrite, rustc effective LTO/CGU flags, and full runtime dep coverage!
+        # (a) Same-path overwrite after build_record.json was frozen: time_exe changes on disk,
+        #     measured JSON reports the rebuilt exe_sha256, old build_record.json STILL catches it!
+        ovw_time_exe = write_dummy_exe(os.path.join(tmp, "ovw_h1_time.bin"), "ovw:initial")
+        rec_ovw = write_canonical_build_record(
+            os.path.join(tmp, "h1_ovw"),
+            "bench-h1",
+            ovw_time_exe,
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+        )
+        write_dummy_exe(ovw_time_exe, "ovw:rebuilt-with-different-flags")
+        rebuilt_sha = sha256_file(ovw_time_exe, "rebuilt ovw exe")
+        expect_fail(
+            "same-path exe overwrite after --capture-build rejected against frozen time_exe_sha256",
+            lambda: write_2a_slot(
+                "same_path_ovw",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-ov"),
+                h1_rec=rec_ovw,
+                h1_build_override={"exe_sha256": rebuilt_sha},
+            ),
+        )
+        # (b) Effective rustc flags: non-fat LTO or codegen-units != 1 on final bin rejected!
+        rec_thin_lto = write_canonical_build_record(
+            os.path.join(tmp, "h1_thin_rustc"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+            bin_lto="thin",
+        )
+        expect_fail(
+            "rustc `-C lto=thin` on final bin rejected in build record",
+            lambda: write_2a_slot(
+                "rustc_thin",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-rt"),
+                h1_rec=rec_thin_lto,
+            ),
+        )
+        rec_cgu8 = write_canonical_build_record(
+            os.path.join(tmp, "h1_cgu8"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+            bin_cgu="8",
+        )
+        expect_fail(
+            "rustc `-C codegen-units=8` on final bin rejected in build record",
+            lambda: write_2a_slot(
+                "rustc_cgu8",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-rc"),
+                h1_rec=rec_cgu8,
+            ),
+        )
+        # (c) Untracked normal runtime dep (futures-lite) degraded opt_level / codegen-units / embed-bitcode rejected!
+        rec_fl_opt0 = write_canonical_build_record(
+            os.path.join(tmp, "h1_fl_opt0"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+            futures_lite_opt_level="0",
+        )
+        expect_fail(
+            "runtime dep futures-lite compiled with opt_level=0 rejected",
+            lambda: write_2a_slot(
+                "fl_opt0",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-f0"),
+                h1_rec=rec_fl_opt0,
+            ),
+        )
+        rec_fl_cgu = write_canonical_build_record(
+            os.path.join(tmp, "h1_fl_cgu"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+            futures_lite_cgu="256",
+        )
+        expect_fail(
+            "runtime dep futures-lite compiled with codegen-units=256 rejected",
+            lambda: write_2a_slot(
+                "fl_cgu",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-fc"),
+                h1_rec=rec_fl_cgu,
+            ),
+        )
+        rec_fl_nobc = write_canonical_build_record(
+            os.path.join(tmp, "h1_fl_nobc"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+            futures_lite_embed_bitcode="no",
+        )
+        expect_fail(
+            "runtime dep futures-lite compiled with embed-bitcode=no rejected",
+            lambda: write_2a_slot(
+                "fl_nobc",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-fb"),
+                h1_rec=rec_fl_nobc,
+            ),
+        )
+        # (d) Missing bench-common from normal runtime tree or build log rejected!
+        tree_no_bc = write_canonical_tree(
+            os.path.join(tmp, "h1_nobc.tree"), "bench-h1", include_bench_common=False
+        )
+        rec_no_bc = write_canonical_build_record(
+            os.path.join(tmp, "h1_nobc"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_no_bc,
+            lock_h1,
+            man_h1,
+            omit_bench_common=True,
+        )
+        expect_fail(
+            "missing bench-common from runtime dep graph rejected",
+            lambda: write_2a_slot(
+                "no_bc",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-nb"),
+                h1_tree=tree_no_bc,
+                h1_rec=rec_no_bc,
+            ),
+        )
+        # (e) Tampered build.stderr after build_record.json freeze rejected!
+        rec_tamper = write_canonical_build_record(
+            os.path.join(tmp, "h1_tamp"),
+            "bench-h1",
+            exe_time_map["bench-h1"],
+            exe_alloc_map["bench-h1"],
+            tree_h1,
+            lock_h1,
+            man_h1,
+        )
+        with open(os.path.join(tmp, "h1_tamp.stderr"), "a", encoding="utf-8") as fh:
+            fh.write("\n# tampered\n")
+        expect_fail(
+            "tampered build.stderr post-freeze rejected by build_stderr_sha256",
+            lambda: write_2a_slot(
+                "tamp_err",
+                make_host("linux", "x86_64", "AMD EPYC 7763", "avx2", "x86_64-te"),
+                h1_rec=rec_tamper,
+            ),
+        )
+        print("  ok: R16 frozen exe-hash binding, effective rustc LTO/CGU flags, and full runtime dep checks verified")
 
     print("selftest: ok")
     return 0
@@ -6202,6 +6886,16 @@ def main(argv: list[str] | None = None) -> int:
         description="Combine, validate, and render cross-CPU HTTP ecosystem benchmarks."
     )
     parser.add_argument("--selftest", action="store_true", help="Run built-in self-tests")
+    parser.add_argument(
+        "--capture-build",
+        action="store_true",
+        help="Build one isolated benchmark crate and atomically capture build logs, rustc flags, tree, and exe hashes",
+    )
+    parser.add_argument("--binary", help="Target benchmark binary name for --capture-build")
+    parser.add_argument("--out-log", help="Output Cargo JSONL build log path for --capture-build")
+    parser.add_argument("--out-stderr", help="Output Cargo `-v` stderr log path for --capture-build")
+    parser.add_argument("--out-tree", help="Output `cargo tree` path for --capture-build")
+    parser.add_argument("--out-record", help="Output build record JSON path for --capture-build")
     parser.add_argument(
         "--combine-slot",
         action="store_true",
@@ -6225,13 +6919,13 @@ def main(argv: list[str] | None = None) -> int:
         "--manifest",
         nargs="*",
         default=None,
-        help="Per-binary Cargo.toml manifest(s) as `<binary>=<path>` for --combine-slot",
+        help="Per-binary Cargo.toml manifest(s) as `<binary>=<path>` for --combine-slot (or single path for --capture-build)",
     )
     parser.add_argument(
-        "--build-log",
+        "--build-record",
         nargs="*",
         default=None,
-        help="Per-binary Cargo `--message-format=json` build log(s) as `<binary>=<path>` for --combine-slot",
+        help="Per-binary build record JSON(s) from `--capture-build` as `<binary>=<path>` for --combine-slot",
     )
     parser.add_argument(
         "--expected-rounds",
@@ -6265,6 +6959,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.selftest:
         return _selftest()
 
+    if args.capture_build:
+        if not args.binary or not args.manifest or len(args.manifest) != 1:
+            die("--capture-build requires --binary <name> and a single --manifest <path>")
+        if not args.out_log or not args.out_stderr or not args.out_tree or not args.out_record:
+            die("--capture-build requires --out-log, --out-stderr, --out-tree, and --out-record")
+        capture_build(
+            args.binary,
+            args.manifest[0],
+            args.out_log,
+            args.out_stderr,
+            args.out_tree,
+            args.out_record,
+        )
+        return 0
+
     if args.combine_slot:
         if args.out is None or not args.out.strip():
             die("--combine-slot requires a non-empty --out path")
@@ -6274,8 +6983,8 @@ def main(argv: list[str] | None = None) -> int:
             die("--feature-tree requires at least one `<binary>=<path>` entry when specified")
         if args.manifest is not None and len(args.manifest) == 0:
             die("--manifest requires at least one `<binary>=<path>` entry when specified")
-        if args.build_log is not None and len(args.build_log) == 0:
-            die("--build-log requires at least one `<binary>=<path>` entry when specified")
+        if args.build_record is not None and len(args.build_record) == 0:
+            die("--build-record requires at least one `<binary>=<path>` entry when specified")
         combine_slot(
             args.time,
             args.alloc,
@@ -6286,7 +6995,7 @@ def main(argv: list[str] | None = None) -> int:
             workspace_manifest=args.workspace_manifest,
             feature_tree_specs=args.feature_tree or [],
             manifest_specs=args.manifest or [],
-            build_log_specs=args.build_log or [],
+            build_record_specs=args.build_record or [],
         )
         return 0
 
