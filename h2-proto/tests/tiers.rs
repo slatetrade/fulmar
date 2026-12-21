@@ -9,7 +9,8 @@
 
 use h2_proto::{
   ArraySlot, BareBuffers, BareConnection, BareHpackBuffers, BareRxBuffers, BareTxBuffers, Client,
-  Event, H2Error, InboundItem, Limits, Priority, Server, StreamEntry, StreamId, hpack::EntryMeta,
+  DEFAULT_MAX_FRAME_SIZE, Event, H2Error, InboundItem, Limits, Priority, Server, StreamEntry,
+  StreamId, hpack::EntryMeta,
 };
 
 fn drain_to_peer<RoA, RoB>(
@@ -57,7 +58,7 @@ fn bare_tier_client_server_end_to_end_zero_alloc_loopback() {
     .with_max_concurrent_streams(4)
     .with_auto_window_update_threshold(1);
 
-  let mut c_rx_frame = [0u8; 512];
+  let mut c_rx_frame = [0u8; DEFAULT_MAX_FRAME_SIZE as usize];
   let mut c_cont = [0u8; 512];
   let mut c_hpack_rx = [0u8; 512];
   let mut c_tx_buf = [0u8; 1536];
@@ -66,7 +67,7 @@ fn bare_tier_client_server_end_to_end_zero_alloc_loopback() {
   let mut c_dec_meta = [EntryMeta::default(); 128];
   let mut c_streams = [ArraySlot::<StreamEntry>::EMPTY; 4];
 
-  let mut s_rx_frame = [0u8; 512];
+  let mut s_rx_frame = [0u8; DEFAULT_MAX_FRAME_SIZE as usize];
   let mut s_cont = [0u8; 512];
   let mut s_hpack_rx = [0u8; 512];
   let mut s_tx_buf = [0u8; 1536];

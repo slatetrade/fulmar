@@ -8,12 +8,16 @@
 //!   (RFC 9113 §6.5.3 / RFC 7541 §4.2);
 //! - `RST_STREAM` never overtakes an unsent opening `HEADERS` frame
 //!   (RFC 9113 §6.4), while unsent queued `DATA` frames for a reset stream are
-//!   suppressed and their connection flow-control credit is refunded;
+//!   suppressed (unless followed by already-committed trailing `HEADERS`) and
+//!   their connection flow-control credit is refunded;
 //! - `poll_transmit(&mut self)` locks the head entry so subsequent enqueues
 //!   never redirect `consume_transmit` onto a different frame;
 //! - peer-triggered control responses (`SETTINGS ACK`, `PING ACK`, `RST_STREAM`)
 //!   track per-frame completion and decrement the pending counter as soon as
-//!   each individual response finishes draining.
+//!   each individual response finishes draining;
+//! - phase-1 graceful shutdown tracks exact wire transmission of the shutdown
+//!   `PING` entry so earlier or unsolicited `PING ACK`s cannot finish shutdown
+//!   prematurely.
 
 use crate::{
   FRAME_HEADER_LEN,
@@ -38,8 +42,10 @@ struct BareEntry {
   len: usize,
   stream_id: StreamId,
   is_data: bool,
+  is_headers: bool,
   payload_len: u32,
   peer_response: bool,
+  is_shutdown_ping: bool,
   suppressed: bool,
   locked: bool,
 }
@@ -49,11 +55,23 @@ impl BareEntry {
     len: 0,
     stream_id: StreamId::ZERO,
     is_data: false,
+    is_headers: false,
     payload_len: 0,
     peer_response: false,
+    is_shutdown_ping: false,
     suppressed: false,
     locked: false,
   };
+}
+
+#[derive(Debug)]
+struct BareTxState<'a> {
+  buf: &'a mut [u8],
+  read: usize,
+  write: usize,
+  entries: [BareEntry; BARE_RING_CAP],
+  head: usize,
+  count: usize,
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -79,8 +97,10 @@ struct HeapEntry {
   stream_id: StreamId,
   is_stream_item: bool,
   is_data: bool,
+  is_headers: bool,
   payload_len: u32,
   peer_response: bool,
+  is_shutdown_ping: bool,
   locked: bool,
 }
 
@@ -166,14 +186,10 @@ impl HeapEntry {
 
 #[derive(Debug)]
 enum Inner<'a> {
-  Bare {
-    buf: &'a mut [u8],
-    read: usize,
-    write: usize,
-    entries: [BareEntry; BARE_RING_CAP],
-    head: usize,
-    count: usize,
-  },
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  Bare(std::boxed::Box<BareTxState<'a>>),
+  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  Bare(BareTxState<'a>),
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   Heap {
     items: std::collections::VecDeque<HeapEntry>,
@@ -187,8 +203,10 @@ struct PushMeta {
   stream_id: StreamId,
   is_stream_item: bool,
   is_data: bool,
+  is_headers: bool,
   payload_len: u32,
   peer_response: bool,
+  is_shutdown_ping: bool,
 }
 
 impl PushMeta {
@@ -196,16 +214,30 @@ impl PushMeta {
     stream_id: StreamId::ZERO,
     is_stream_item: false,
     is_data: false,
+    is_headers: false,
     payload_len: 0,
     peer_response: false,
+    is_shutdown_ping: false,
+  };
+
+  const CTRL_SHUTDOWN_PHASE1: Self = Self {
+    stream_id: StreamId::ZERO,
+    is_stream_item: false,
+    is_data: false,
+    is_headers: false,
+    payload_len: 0,
+    peer_response: false,
+    is_shutdown_ping: true,
   };
 
   const CTRL_PEER: Self = Self {
     stream_id: StreamId::ZERO,
     is_stream_item: false,
     is_data: false,
+    is_headers: false,
     payload_len: 0,
     peer_response: true,
+    is_shutdown_ping: false,
   };
 }
 
@@ -216,22 +248,29 @@ pub(crate) struct TxEngine<'a> {
   inner: Inner<'a>,
   peer_triggered_pending: u32,
   max_pending_ctrl: u32,
+  shutdown_ping_transmitted: bool,
 }
 
 impl<'a> TxEngine<'a> {
   #[inline]
-  pub(crate) const fn bare(tx_buf: &'a mut [u8], max_pending_ctrl: u32) -> Self {
+  pub(crate) fn bare(tx_buf: &'a mut [u8], max_pending_ctrl: u32) -> Self {
+    let state = BareTxState {
+      buf: tx_buf,
+      read: 0,
+      write: 0,
+      entries: [BareEntry::EMPTY; BARE_RING_CAP],
+      head: 0,
+      count: 0,
+    };
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    let inner = Inner::Bare(std::boxed::Box::new(state));
+    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+    let inner = Inner::Bare(state);
     Self {
-      inner: Inner::Bare {
-        buf: tx_buf,
-        read: 0,
-        write: 0,
-        entries: [BareEntry::EMPTY; BARE_RING_CAP],
-        head: 0,
-        count: 0,
-      },
+      inner,
       peer_triggered_pending: 0,
       max_pending_ctrl,
+      shutdown_ping_transmitted: false,
     }
   }
 
@@ -246,25 +285,39 @@ impl<'a> TxEngine<'a> {
       },
       peer_triggered_pending: 0,
       max_pending_ctrl,
+      shutdown_ping_transmitted: false,
     }
+  }
+
+  /// Returns the total byte capacity of the bare TX buffer (`Some(len)`), or
+  /// `None` for heap transmit engines.
+  #[inline]
+  pub(crate) fn bare_max_frame_bytes(&self) -> Option<usize> {
+    match &self.inner {
+      Inner::Bare(state) => Some(state.buf.len()),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      Inner::Heap { .. } => None,
+    }
+  }
+
+  /// Returns `true` once the phase-1 graceful shutdown `GOAWAY + PING` entry
+  /// has finished draining via [`TxEngine::consume_transmit`].
+  #[inline]
+  pub(crate) const fn shutdown_ping_transmitted(&self) -> bool {
+    self.shutdown_ping_transmitted
   }
 
   /// Returns `true` if a control frame of `bytes` octets can be enqueued now.
   #[inline]
   pub(crate) fn can_enqueue_control(&self, bytes: usize) -> bool {
     match &self.inner {
-      Inner::Bare {
-        buf,
-        read,
-        write,
-        count,
-        ..
-      } => {
-        if *count >= BARE_RING_CAP {
+      Inner::Bare(state) => {
+        let s: &BareTxState<'_> = state;
+        if s.count >= BARE_RING_CAP {
           return false;
         }
-        let used = write.saturating_sub(*read);
-        buf.len().saturating_sub(used) >= bytes
+        let used = s.write.saturating_sub(s.read);
+        s.buf.len().saturating_sub(used) >= bytes
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       Inner::Heap { .. } => {
@@ -279,18 +332,13 @@ impl<'a> TxEngine<'a> {
   #[inline]
   pub(crate) fn can_enqueue_stream(&self, max_bytes: usize) -> bool {
     match &self.inner {
-      Inner::Bare {
-        buf,
-        read,
-        write,
-        count,
-        ..
-      } => {
-        if *count >= BARE_RING_CAP {
+      Inner::Bare(state) => {
+        let s: &BareTxState<'_> = state;
+        if s.count >= BARE_RING_CAP {
           return false;
         }
-        let used = write.saturating_sub(*read);
-        buf.len().saturating_sub(used) >= max_bytes
+        let used = s.write.saturating_sub(s.read);
+        s.buf.len().saturating_sub(used) >= max_bytes
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       Inner::Heap {
@@ -316,7 +364,7 @@ impl<'a> TxEngine<'a> {
     Ok(self.can_enqueue_control(bytes))
   }
 
-  /// Appends a locally initiated control frame (or pair of slices).
+  /// Appends a locally initiated control frame.
   pub(crate) fn queue_control_local(&mut self, bytes: &[u8]) -> Result<(), Error> {
     self.push_bytes_entry(bytes, &[], PushMeta::CTRL_LOCAL)
   }
@@ -325,6 +373,14 @@ impl<'a> TxEngine<'a> {
   /// contiguous slices (e.g. `GOAWAY` fixed header + debug data).
   pub(crate) fn queue_control_local_pair(&mut self, a: &[u8], b: &[u8]) -> Result<(), Error> {
     self.push_bytes_entry(a, b, PushMeta::CTRL_LOCAL)
+  }
+
+  /// Atomically appends the phase-1 graceful shutdown `GOAWAY + PING` pair and
+  /// resets [`TxEngine::shutdown_ping_transmitted`] until the entry drains.
+  pub(crate) fn queue_shutdown_phase1(&mut self, goaway: &[u8], ping: &[u8]) -> Result<(), Error> {
+    self.push_bytes_entry(goaway, ping, PushMeta::CTRL_SHUTDOWN_PHASE1)?;
+    self.shutdown_ping_transmitted = false;
+    Ok(())
   }
 
   /// Appends a peer-triggered control response (`SETTINGS ACK`, `PING ACK`,
@@ -339,7 +395,7 @@ impl<'a> TxEngine<'a> {
   }
 
   /// Enqueues an indivisible `HEADERS` + `CONTINUATION*` frame sequence into
-  /// bare storage (caller must have pre-checked `can_enqueue_stream`).
+  /// bare storage.
   pub(crate) fn queue_header_block_bare(
     &mut self,
     stream_id: StreamId,
@@ -352,41 +408,44 @@ impl<'a> TxEngine<'a> {
       .max(1);
     let total_len = framed_header_block_len(encoded_block.len(), max_frag)?;
     match &mut self.inner {
-      Inner::Bare {
-        buf,
-        read,
-        write,
-        entries,
-        head,
-        count,
-      } => {
-        if *count >= BARE_RING_CAP {
+      Inner::Bare(state) => {
+        let s: &mut BareTxState<'_> = state;
+        if total_len > s.buf.len() {
+          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
+            total_len,
+            s.buf.len(),
+          )));
+        }
+        if s.count >= BARE_RING_CAP {
           return Err(Error::WouldBlock);
         }
-        compact_bare(buf, read, write, total_len);
-        let avail = buf.len().saturating_sub(*write);
+        compact_bare(s.buf, &mut s.read, &mut s.write, total_len);
+        let avail = s.buf.len().saturating_sub(s.write);
         if avail < total_len {
           return Err(Error::WouldBlock);
         }
-        let dst = buf
-          .get_mut(*write..write.saturating_add(total_len))
+        let dst = s
+          .buf
+          .get_mut(s.write..s.write.saturating_add(total_len))
           .ok_or(Error::WouldBlock)?;
         let written =
           write_header_block_frames(stream_id, encoded_block, end_stream, max_frag, dst)?;
-        let tail = ring_index(*head, *count, BARE_RING_CAP);
-        if let Some(slot) = entries.get_mut(tail) {
+        let tail = ring_index(s.head, s.count, BARE_RING_CAP);
+        if let Some(slot) = s.entries.get_mut(tail) {
           *slot = BareEntry {
             len: written,
             stream_id,
             is_data: false,
+            is_headers: true,
             payload_len: 0,
             peer_response: false,
+            is_shutdown_ping: false,
             suppressed: false,
             locked: false,
           };
         }
-        *write = write.saturating_add(written);
-        *count = count.saturating_add(1);
+        s.write = s.write.saturating_add(written);
+        s.count = s.count.saturating_add(1);
         Ok(())
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -444,14 +503,16 @@ impl<'a> TxEngine<'a> {
           stream_id,
           is_stream_item: true,
           is_data: false,
+          is_headers: true,
           payload_len: 0,
           peer_response: false,
+          is_shutdown_ping: false,
           locked: false,
         });
         *queued_stream_items = queued_stream_items.saturating_add(1);
         Ok(())
       }
-      Inner::Bare { .. } => {
+      Inner::Bare(_) => {
         self.queue_header_block_bare(stream_id, encoded_block, end_stream, peer_max_frame_size)
       }
     }
@@ -468,15 +529,17 @@ impl<'a> TxEngine<'a> {
     let header = build_data_header(stream_id, payload.len(), end_stream)?;
     let payload_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
     match &mut self.inner {
-      Inner::Bare { .. } => self.push_bytes_entry(
+      Inner::Bare(_) => self.push_bytes_entry(
         &header,
         payload,
         PushMeta {
           stream_id,
           is_stream_item: true,
           is_data: true,
+          is_headers: false,
           payload_len: payload_u32,
           peer_response: false,
+          is_shutdown_ping: false,
         },
       ),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -499,8 +562,10 @@ impl<'a> TxEngine<'a> {
             stream_id,
             is_stream_item: true,
             is_data: true,
+            is_headers: false,
             payload_len: 0,
             peer_response: false,
+            is_shutdown_ping: false,
             locked: false,
           });
         } else {
@@ -517,8 +582,10 @@ impl<'a> TxEngine<'a> {
             stream_id,
             is_stream_item: true,
             is_data: true,
+            is_headers: false,
             payload_len: payload_u32,
             peer_response: false,
+            is_shutdown_ping: false,
             locked: false,
           });
         }
@@ -539,7 +606,7 @@ impl<'a> TxEngine<'a> {
   ) -> Result<(), Error> {
     let clamped = len.min(body.as_ref().len());
     match &mut self.inner {
-      Inner::Bare { .. } => {
+      Inner::Bare(_) => {
         let slice = body.as_ref().get(..clamped).unwrap_or(&[]);
         self.queue_data_slice(stream_id, slice, end_stream)
       }
@@ -564,8 +631,10 @@ impl<'a> TxEngine<'a> {
             stream_id,
             is_stream_item: true,
             is_data: true,
+            is_headers: false,
             payload_len: 0,
             peer_response: false,
+            is_shutdown_ping: false,
             locked: false,
           });
         } else {
@@ -580,8 +649,10 @@ impl<'a> TxEngine<'a> {
             stream_id,
             is_stream_item: true,
             is_data: true,
+            is_headers: false,
             payload_len: payload_u32,
             peer_response: false,
+            is_shutdown_ping: false,
             locked: false,
           });
         }
@@ -591,37 +662,43 @@ impl<'a> TxEngine<'a> {
     }
   }
 
-  /// Suppresses all untouched (not-yet-offered / not-yet-written) queued `DATA`
-  /// frames for `stream_id` and returns the sum of their payload octets so the
-  /// connection send window can reclaim unused flow-control credit.
+  /// Suppresses untouched (not-yet-offered / not-yet-written) queued `DATA`
+  /// frames for `stream_id` that are NOT followed by an already-committed
+  /// trailing `HEADERS` block on the same stream, and returns the sum of their
+  /// payload octets so the connection send window can reclaim unused credit.
   ///
-  /// Preserves any queued `HEADERS` frames (so HPACK remains synchronized and
-  /// `RST_STREAM` never precedes opening `HEADERS`) and any already-locked
-  /// front frame currently being transmitted.
+  /// Preserves:
+  /// - any queued `HEADERS` frames (keeping HPACK synchronized and keeping
+  ///   opening `HEADERS` ahead of `RST_STREAM`);
+  /// - any `DATA` preceding already-queued trailing `HEADERS` (preventing
+  ///   delivery of a completed `END_STREAM` message with missing body octets);
+  /// - any locked or partially transmitted front frame.
   pub(crate) fn suppress_unsent_data(&mut self, stream_id: StreamId) -> u32 {
     let mut refunded = 0u32;
     match &mut self.inner {
-      Inner::Bare {
-        read,
-        write,
-        entries,
-        head,
-        count,
-        ..
-      } => {
-        for offset in 0..*count {
-          let idx = ring_index(*head, offset, BARE_RING_CAP);
-          if let Some(entry) = entries.get_mut(idx)
-            && entry.is_data
+      Inner::Bare(state) => {
+        let s: &mut BareTxState<'_> = state;
+        let mut seen_later_headers = false;
+        for offset in (0..s.count).rev() {
+          let idx = ring_index(s.head, offset, BARE_RING_CAP);
+          if let Some(entry) = s.entries.get_mut(idx)
             && entry.stream_id == stream_id
-            && !entry.locked
-            && !entry.suppressed
           {
-            entry.suppressed = true;
-            refunded = refunded.saturating_add(entry.payload_len);
+            if entry.is_headers {
+              seen_later_headers = true;
+            } else if entry.is_data && !seen_later_headers && !entry.locked && !entry.suppressed {
+              entry.suppressed = true;
+              refunded = refunded.saturating_add(entry.payload_len);
+            }
           }
         }
-        skip_suppressed_bare_front(read, write, entries, head, count);
+        skip_suppressed_bare_front(
+          &mut s.read,
+          &mut s.write,
+          &mut s.entries,
+          &mut s.head,
+          &mut s.count,
+        );
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       Inner::Heap {
@@ -629,20 +706,22 @@ impl<'a> TxEngine<'a> {
         queued_stream_items,
         ..
       } => {
-        let mut idx = 0usize;
-        while idx < items.len() {
-          let drop_it = items
-            .get(idx)
-            .is_some_and(|e| e.is_data && e.stream_id == stream_id && e.is_untouched());
-          if drop_it {
-            if let Some(removed) = items.remove(idx) {
-              refunded = refunded.saturating_add(removed.payload_len);
-              if removed.is_stream_item {
-                *queued_stream_items = queued_stream_items.saturating_sub(1);
-              }
+        let mut seen_later_headers = false;
+        for idx in (0..items.len()).rev() {
+          let (is_hdr, drop_it) = match items.get(idx) {
+            Some(e) if e.stream_id == stream_id => (
+              e.is_headers,
+              e.is_data && !seen_later_headers && e.is_untouched(),
+            ),
+            _ => (false, false),
+          };
+          if is_hdr {
+            seen_later_headers = true;
+          } else if drop_it && let Some(removed) = items.remove(idx) {
+            refunded = refunded.saturating_add(removed.payload_len);
+            if removed.is_stream_item {
+              *queued_stream_items = queued_stream_items.saturating_sub(1);
             }
-          } else {
-            idx = idx.saturating_add(1);
           }
         }
       }
@@ -654,22 +733,22 @@ impl<'a> TxEngine<'a> {
   /// enqueues cannot displace it before [`TxEngine::consume_transmit`].
   pub(crate) fn poll_transmit(&mut self) -> Option<Transmit<'_>> {
     match &mut self.inner {
-      Inner::Bare {
-        buf,
-        read,
-        write,
-        entries,
-        head,
-        count,
-      } => {
-        skip_suppressed_bare_front(read, write, entries, head, count);
-        if *count == 0 {
+      Inner::Bare(state) => {
+        let s: &mut BareTxState<'_> = state;
+        skip_suppressed_bare_front(
+          &mut s.read,
+          &mut s.write,
+          &mut s.entries,
+          &mut s.head,
+          &mut s.count,
+        );
+        if s.count == 0 {
           return None;
         }
-        let entry = entries.get_mut(*head)?;
+        let entry = s.entries.get_mut(s.head)?;
         entry.locked = true;
-        let end = read.saturating_add(entry.len).min(*write);
-        let slice = buf.get(*read..end)?;
+        let end = s.read.saturating_add(entry.len).min(s.write);
+        let slice = s.buf.get(s.read..end)?;
         if slice.is_empty() {
           None
         } else {
@@ -691,19 +770,19 @@ impl<'a> TxEngine<'a> {
       return Ok(());
     }
     match &mut self.inner {
-      Inner::Bare {
-        read,
-        write,
-        entries,
-        head,
-        count,
-        ..
-      } => {
-        skip_suppressed_bare_front(read, write, entries, head, count);
-        if *count == 0 {
+      Inner::Bare(state) => {
+        let s: &mut BareTxState<'_> = state;
+        skip_suppressed_bare_front(
+          &mut s.read,
+          &mut s.write,
+          &mut s.entries,
+          &mut s.head,
+          &mut s.count,
+        );
+        if s.count == 0 {
           return Err(Error::InvalidState("no pending transmit to consume"));
         }
-        let Some(entry) = entries.get_mut(*head) else {
+        let Some(entry) = s.entries.get_mut(s.head) else {
           return Err(Error::InvalidState("no pending transmit to consume"));
         };
         if written > entry.len {
@@ -712,17 +791,27 @@ impl<'a> TxEngine<'a> {
           ));
         }
         entry.locked = true;
-        *read = read.saturating_add(written).min(*write);
+        s.read = s.read.saturating_add(written).min(s.write);
         entry.len = entry.len.saturating_sub(written);
         if entry.len == 0 {
           let was_peer = entry.peer_response;
+          let was_shutdown_ping = entry.is_shutdown_ping;
           *entry = BareEntry::EMPTY;
-          *head = ring_index(*head, 1, BARE_RING_CAP);
-          *count = count.saturating_sub(1);
+          s.head = ring_index(s.head, 1, BARE_RING_CAP);
+          s.count = s.count.saturating_sub(1);
           if was_peer {
             self.peer_triggered_pending = self.peer_triggered_pending.saturating_sub(1);
           }
-          skip_suppressed_bare_front(read, write, entries, head, count);
+          if was_shutdown_ping {
+            self.shutdown_ping_transmitted = true;
+          }
+          skip_suppressed_bare_front(
+            &mut s.read,
+            &mut s.write,
+            &mut s.entries,
+            &mut s.head,
+            &mut s.count,
+          );
         }
         Ok(())
       }
@@ -746,6 +835,9 @@ impl<'a> TxEngine<'a> {
           if popped.peer_response {
             self.peer_triggered_pending = self.peer_triggered_pending.saturating_sub(1);
           }
+          if popped.is_shutdown_ping {
+            self.shutdown_ping_transmitted = true;
+          }
           if popped.is_stream_item {
             *queued_stream_items = queued_stream_items.saturating_sub(1);
           }
@@ -766,24 +858,30 @@ impl<'a> TxEngine<'a> {
       return Ok(());
     }
     match &mut self.inner {
-      Inner::Bare {
-        buf,
-        read,
-        write,
-        entries,
-        head,
-        count,
-      } => {
-        skip_suppressed_bare_front(read, write, entries, head, count);
-        if *count >= BARE_RING_CAP {
+      Inner::Bare(state) => {
+        let s: &mut BareTxState<'_> = state;
+        skip_suppressed_bare_front(
+          &mut s.read,
+          &mut s.write,
+          &mut s.entries,
+          &mut s.head,
+          &mut s.count,
+        );
+        if total > s.buf.len() {
+          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
+            total,
+            s.buf.len(),
+          )));
+        }
+        if s.count >= BARE_RING_CAP {
           return Err(if meta.is_stream_item {
             Error::WouldBlock
           } else {
             Error::BufferTooSmall(BufferTooSmallDetail::new(total, 0))
           });
         }
-        compact_bare(buf, read, write, total);
-        let have = buf.len().saturating_sub(*write);
+        compact_bare(s.buf, &mut s.read, &mut s.write, total);
+        let have = s.buf.len().saturating_sub(s.write);
         if have < total {
           return Err(if meta.is_stream_item {
             Error::WouldBlock
@@ -791,7 +889,7 @@ impl<'a> TxEngine<'a> {
             Error::BufferTooSmall(BufferTooSmallDetail::new(total, have))
           });
         }
-        let Some(rest) = buf.get_mut(*write..) else {
+        let Some(rest) = s.buf.get_mut(s.write..) else {
           return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(total, 0)));
         };
         let Some((dst_a, rest)) = rest.split_at_mut_checked(a.len()) else {
@@ -806,20 +904,22 @@ impl<'a> TxEngine<'a> {
         };
         dst_a.copy_from_slice(a);
         dst_b.copy_from_slice(b);
-        let tail = ring_index(*head, *count, BARE_RING_CAP);
-        if let Some(slot) = entries.get_mut(tail) {
+        let tail = ring_index(s.head, s.count, BARE_RING_CAP);
+        if let Some(slot) = s.entries.get_mut(tail) {
           *slot = BareEntry {
             len: total,
             stream_id: meta.stream_id,
             is_data: meta.is_data,
+            is_headers: meta.is_headers,
             payload_len: meta.payload_len,
             peer_response: meta.peer_response,
+            is_shutdown_ping: meta.is_shutdown_ping,
             suppressed: false,
             locked: false,
           };
         }
-        *write = write.saturating_add(total);
-        *count = count.saturating_add(1);
+        s.write = s.write.saturating_add(total);
+        s.count = s.count.saturating_add(1);
         Ok(())
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -842,8 +942,10 @@ impl<'a> TxEngine<'a> {
           stream_id: meta.stream_id,
           is_stream_item: meta.is_stream_item,
           is_data: meta.is_data,
+          is_headers: meta.is_headers,
           payload_len: meta.payload_len,
           peer_response: meta.peer_response,
+          is_shutdown_ping: meta.is_shutdown_ping,
           locked: false,
         });
         if meta.is_stream_item {

@@ -150,7 +150,7 @@ fn hpack_decode_corpus(fields: &[(&[u8], &[u8])], region: &mut Region<'_>) {
 }
 
 pub(super) fn loopback_streams(n: usize, region: &mut Region<'_>) {
-  let mut c_rx_frame = [0u8; 512];
+  let mut c_rx_frame = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
   let mut c_cont = [0u8; 512];
   let mut c_hpack_rx = [0u8; 512];
   let mut c_tx_buf = [0u8; 1536];
@@ -159,7 +159,7 @@ pub(super) fn loopback_streams(n: usize, region: &mut Region<'_>) {
   let mut c_dec_meta = [EntryMeta::default(); 128];
   let mut c_streams = [ArraySlot::<StreamEntry>::EMPTY; 4];
 
-  let mut s_rx_frame = [0u8; 512];
+  let mut s_rx_frame = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
   let mut s_cont = [0u8; 512];
   let mut s_hpack_rx = [0u8; 512];
   let mut s_tx_buf = [0u8; 1536];
