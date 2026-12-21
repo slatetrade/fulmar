@@ -92,7 +92,7 @@ const MAX_CHUNK_LINE_BYTES: usize = MAX_CHUNK_SIZE_DIGITS.saturating_add(MAX_CHU
 
 /// RFC 9112 §2.2, and §11.2 for why it is a MUST rather than a preference: a
 /// chunked body's own framing lines are delimited by CRLF exactly like a head's.
-const BARE_CR_OR_LF: &str = "bare CR or LF in the chunked body";
+pub(super) const BARE_CR_OR_LF: &str = "bare CR or LF in the chunked body";
 
 /// A chunk-size line past the budget. Bounded work, not a grammar rule: the
 /// line is refused whether it broke `1*HEXDIG` or merely padded it.
@@ -104,7 +104,21 @@ const CHUNK_EXT_TOO_LONG: &str = "chunk extensions are too long";
 
 /// RFC 9112 §7.1: the CRLF after `chunk-data` is what separates a chunk's last
 /// octet from the next chunk's size.
-const CHUNK_DATA_CRLF: &str = "chunk-data is not followed by CRLF";
+pub(super) const CHUNK_DATA_CRLF: &str = "chunk-data is not followed by CRLF";
+
+/// Outcome of advancing [`Decoder::feed_item`] to the next driver-visible body
+/// item (`Data`, `TrailerField`, or `Finished`) or need-more-input (`None`).
+pub(super) struct ChunkedStep<'a> {
+  /// Payload octets claimed by `item` (non-zero only for [`BodyItem::Data`]),
+  /// left for [`BodyDecoder::feed_item`](super::BodyDecoder::feed_item) to add
+  /// to `*consumed` once `BodyDecoder::admit` charges them.
+  pub(super) data_claimed: usize,
+  /// Next item ready for the caller, or `None` when more input is needed.
+  pub(super) item: Option<BodyItem<'a>>,
+  /// Snapshot of the decoder immediately before `Stage::Data` advanced, used
+  /// by `BodyDecoder::admit` if the payload charge ever refuses.
+  pub(super) before_data: Decoder,
+}
 
 /// Incremental decoder for ONE chunked body (RFC 9112 §7.1).
 ///
@@ -203,6 +217,134 @@ impl Decoder {
     }
   }
 
+  /// Advances in place past zero-item chunked framing (`DataCrlf`, `Size`,
+  /// `TrailersStart`, empty trailer `Complete`) until the next driver-visible
+  /// item is ready or more input is needed.
+  ///
+  /// Commits `*consumed` past every completed framing step so `*consumed` stays
+  /// synchronized with `self.stage` on need-more-input, refusals, and wire
+  /// violations alike. Payload octets of [`BodyItem::Data`] are returned in
+  /// [`ChunkedStep::data_claimed`] for the shell's single admission charge
+  /// point to commit atomically.
+  #[inline]
+  pub(super) fn feed_item<'a>(
+    &mut self,
+    headroom: u64,
+    framing_limit: u64,
+    input: &'a [u8],
+    consumed: &mut usize,
+  ) -> Result<ChunkedStep<'a>, BodyFault> {
+    let mut at = *consumed;
+    let mut rest = input.get(at..).unwrap_or_default();
+    loop {
+      match self.stage {
+        Stage::DataCrlf => match rest {
+          [b'\r', b'\n', next @ ..] => {
+            at = at.saturating_add(2);
+            rest = next;
+            self.stage = Stage::Size;
+          }
+          [] | [b'\r'] => {
+            *consumed = at;
+            return Ok(ChunkedStep {
+              data_claimed: 0,
+              item: None,
+              before_data: *self,
+            });
+          }
+          [b'\r', ..] => {
+            *consumed = at;
+            return Err(BodyFault::Violation(malformed(1, CHUNK_DATA_CRLF)));
+          }
+          _ => {
+            *consumed = at;
+            return Err(BodyFault::Violation(malformed(0, CHUNK_DATA_CRLF)));
+          }
+        },
+        Stage::Size => {
+          if let Some((size, next, end)) = parse_plain_size_line_fast(rest) {
+            let Some(spent) = charge(self.framing_spent, widen(end), framing_limit) else {
+              *consumed = at;
+              return Err(BodyFault::TooLarge(Budget::ChunkFraming));
+            };
+            if overruns(size, headroom) {
+              *consumed = at;
+              return Err(BodyFault::TooLarge(Budget::Payload));
+            }
+            self.framing_spent = spent;
+            at = at.saturating_add(end);
+            rest = next;
+            self.stage = match size {
+              0 => Stage::Trailers { bytes: 0, lines: 0 },
+              remaining => Stage::Data(remaining),
+            };
+          } else {
+            *consumed = at;
+            let (end, _) = self.read_size_line_slow(headroom, framing_limit, rest)?;
+            if end == 0 {
+              return Ok(ChunkedStep {
+                data_claimed: 0,
+                item: None,
+                before_data: *self,
+              });
+            }
+            at = at.saturating_add(end);
+            rest = rest.get(end..).unwrap_or_default();
+          }
+        }
+        Stage::Data(remaining) => {
+          *consumed = at;
+          let before_data = *self;
+          let (data_claimed, item) = self.read_data(remaining, rest);
+          return Ok(ChunkedStep {
+            data_claimed,
+            item,
+            before_data,
+          });
+        }
+        Stage::Trailers { bytes, lines } => {
+          if matches!(rest, [b'\r', b'\n', ..]) {
+            let next_bytes = bytes.saturating_add(2);
+            if next_bytes > MAX_HEAD_BYTES {
+              *consumed = at;
+              return Err(BodyFault::Violation(H1Error::HeadTooLarge(MAX_HEAD_BYTES)));
+            }
+            *consumed = at.saturating_add(2);
+            self.stage = Stage::Complete;
+            return Ok(ChunkedStep {
+              data_claimed: 0,
+              item: Some(BodyItem::Finished),
+              before_data: *self,
+            });
+          }
+          *consumed = at;
+          let (end, item) = self
+            .read_trailer_line_slow(bytes, lines, rest)
+            .map_err(BodyFault::Violation)?;
+          *consumed = at.saturating_add(end);
+          let item = if self.is_complete() {
+            Some(BodyItem::Finished)
+          } else {
+            item
+          };
+          return Ok(ChunkedStep {
+            data_claimed: 0,
+            item,
+            before_data: *self,
+          });
+        }
+        Stage::Complete => {
+          *consumed = at;
+          return Ok(ChunkedStep {
+            data_claimed: 0,
+            item: Some(BodyItem::Finished),
+            before_data: *self,
+          });
+        }
+      }
+    }
+  }
+
   /// Reads `chunk-size [ chunk-ext ] CRLF` (RFC 9112 §7.1), and the only place
   /// either of a body's two budgets can refuse a chunked message.
   ///
@@ -257,7 +399,7 @@ impl Decoder {
     // Fast path for plain `1..=16 HEXDIG CRLF` chunk-size lines (no chunk
     // extensions, no >16-digit zero padding): parses hex digits and verifies
     // `\r\n` inline without entering SIMD line delimitation on 3–18 byte lines.
-    if let Some((size, end)) = parse_plain_size_line_fast(input) {
+    if let Some((size, _, end)) = parse_plain_size_line_fast(input) {
       return self.commit_size_line(size, end, headroom, framing_limit);
     }
     self.read_size_line_slow(headroom, framing_limit, input)
@@ -273,49 +415,15 @@ impl Decoder {
     framing_limit: u64,
     input: &'a [u8],
   ) -> Result<(usize, Option<BodyItem<'a>>), BodyFault> {
-    let tier = Tier::current();
-    // (a) Delimit.
-    let (line, end) = match delimit_line_with(tier, input) {
-      LineEnd::Crlf { body, end } => (body, end),
-      // Nothing is proven yet — unless what has arrived is already longer than
-      // any chunk-size line this core will read, in which case no continuation
-      // can rescue it and waiting would be an unbounded buffer the peer
-      // controls.
-      LineEnd::Partial if unterminated_len(input) > MAX_CHUNK_LINE_BYTES => {
-        return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG).into());
-      }
-      LineEnd::Partial => return Ok((0, None)),
-      LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF).into()),
+    let Some((size, end)) = parse_size_line_slow(input)? else {
+      return Ok((0, None));
     };
-    // (b) Syntax, in full, before either budget is consulted.
-    if line.len() > MAX_CHUNK_LINE_BYTES {
-      return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG).into());
-    }
-
-    let (size, digits) = parse_chunk_size(line)?;
-    // Everything past the digits is `chunk-ext`: bounded, parsed, and then
-    // dropped. Skip extension cap and grammar validation on the common fast
-    // path where the chunk-size digits reach the CRLF directly.
-    if digits < line.len() {
-      let ext = line.get(digits..).unwrap_or_default();
-      if ext.len() > MAX_CHUNK_EXT_BYTES {
-        return Err(
-          malformed(
-            digits.saturating_add(MAX_CHUNK_EXT_BYTES),
-            CHUNK_EXT_TOO_LONG,
-          )
-          .into(),
-        );
-      }
-      validate_chunk_ext(tier, ext, digits)?;
-    }
-
     self.commit_size_line(size, end, headroom, framing_limit)
   }
 
   /// Steps (c1), (c2), and (d) of `read_size_line`: enforces the chunk-framing
   /// and payload budgets before committing the tally and next stage.
-  #[inline(always)]
+  #[inline]
   fn commit_size_line<'a>(
     &mut self,
     size: u64,
@@ -409,6 +517,19 @@ impl Decoder {
       return Ok((2, None));
     }
 
+    self.read_trailer_line_slow(bytes, lines, input)
+  }
+
+  /// Outlined RFC 9112 §7.1.2 trailer-line parser for non-empty trailer lines,
+  /// partial reads, and bare-CR/LF or cap diagnostics.
+  #[cold]
+  #[inline(never)]
+  fn read_trailer_line_slow<'a>(
+    &mut self,
+    bytes: usize,
+    lines: usize,
+    input: &'a [u8],
+  ) -> Result<(usize, Option<BodyItem<'a>>), H1Error> {
     let tier = Tier::current();
     let (body, end) = match delimit_line_with(tier, input) {
       LineEnd::Crlf { body, end } => (body, end),
@@ -533,31 +654,91 @@ const HEX_LUT: [u8; 256] = build_hex_lut!(
 /// Inline fast path for plain `1..=16 HEXDIG CRLF` chunk-size lines without
 /// chunk extensions or leading-zero padding beyond 16 digits.
 ///
-/// Returns `Some((size, consumed_including_crlf))` only when `input` begins
-/// with `1..=16` ASCII hex digits immediately followed by `b"\r\n"`. Every
-/// other input returns `None` so the full RFC 9112 §7.1 path produces exact
-/// diagnostics, offsets, and extension/partial handling.
-#[inline(always)]
-fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, usize)> {
-  let first = hex_value(*input.first()?)?;
-  let mut size = first;
-  let mut i = 1usize;
-  let max_digits = input.len().min(MAX_CHUNK_SIZE_DIGITS);
-  while i < max_digits {
-    let Some(&byte) = input.get(i) else {
-      break;
-    };
-    let Some(value) = hex_value(byte) else {
-      break;
-    };
-    size = (size << 4) | value;
-    i = i.wrapping_add(1);
+/// Returns `Some((size, after_crlf, consumed_including_crlf))` only when
+/// `input` begins with `1..=16` ASCII hex digits immediately followed by
+/// `b"\r\n"`. Every other input returns `None` so the full RFC 9112 §7.1 path
+/// produces exact diagnostics, offsets, and extension/partial handling.
+#[inline]
+pub(super) fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, &[u8], usize)> {
+  let (&first_byte, mut tail) = input.split_first()?;
+  let mut size = hex_value(first_byte)?;
+  let mut digits = 1usize;
+  loop {
+    let (&byte, next) = tail.split_first()?;
+    if let Some(value) = hex_value(byte) {
+      if digits == MAX_CHUNK_SIZE_DIGITS {
+        return None;
+      }
+      size = (size << 4) | value;
+      digits = digits.wrapping_add(1);
+      tail = next;
+    } else if byte == b'\r' {
+      let (&lf, after_crlf) = next.split_first()?;
+      if lf == b'\n' {
+        return Some((size, after_crlf, digits.wrapping_add(2)));
+      }
+      return None;
+    } else {
+      return None;
+    }
   }
-  if matches!(input.get(i..), Some([b'\r', b'\n', ..])) {
-    Some((size, i.wrapping_add(2)))
-  } else {
-    None
+}
+
+/// Outlined full RFC 9112 §7.1 chunk-size line parser for partial lines,
+/// chunk extensions, >16-digit zero-padded lines, length caps, and
+/// malformed/bare-CR/LF diagnostics.
+///
+/// Shared by both the stateful chunked [`Decoder`] and the stateless chunked
+/// entry points so both enforce identical line-length caps, extension caps,
+/// `chunk-ext` grammar, `u64` overflow checks, bare CR/LF rejection, and
+/// split-CRLF partial handling.
+#[cold]
+#[inline(never)]
+pub(super) fn parse_size_line_slow(input: &[u8]) -> Result<Option<(u64, usize)>, H1Error> {
+  let tier = Tier::current();
+  // Bound delimiter scanning to the longest legal size line plus its 2-byte
+  // CRLF terminator so an oversized unterminated line performs bounded work
+  // and a bare CR/LF past the cap does not replace the length error already
+  // established at `MAX_CHUNK_LINE_BYTES`.
+  let scan_limit = MAX_CHUNK_LINE_BYTES.saturating_add(2);
+  let bounded = input.get(..input.len().min(scan_limit)).unwrap_or(input);
+  // (a) Delimit.
+  let (line, end) = match delimit_line_with(tier, bounded) {
+    LineEnd::Crlf { body, end } => (body, end),
+    // Nothing is proven yet — unless what has arrived is already longer than
+    // any chunk-size line this core will read, in which case no continuation
+    // can rescue it and waiting would be an unbounded buffer the peer
+    // controls.
+    LineEnd::Partial if unterminated_len(bounded) > MAX_CHUNK_LINE_BYTES => {
+      return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG));
+    }
+    LineEnd::Partial => return Ok(None),
+    LineEnd::Bare(at) if at > MAX_CHUNK_LINE_BYTES => {
+      return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG));
+    }
+    LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
+  };
+  // (b) Syntax, in full, before any budget is consulted.
+  if line.len() > MAX_CHUNK_LINE_BYTES {
+    return Err(malformed(MAX_CHUNK_LINE_BYTES, CHUNK_LINE_TOO_LONG));
   }
+
+  let (size, digits) = parse_chunk_size(line)?;
+  // Everything past the digits is `chunk-ext`: bounded, parsed, and then
+  // dropped. Skip extension cap and grammar validation on the common fast
+  // path where the chunk-size digits reach the CRLF directly.
+  if digits < line.len() {
+    let ext = line.get(digits..).unwrap_or_default();
+    if ext.len() > MAX_CHUNK_EXT_BYTES {
+      return Err(malformed(
+        digits.saturating_add(MAX_CHUNK_EXT_BYTES),
+        CHUNK_EXT_TOO_LONG,
+      ));
+    }
+    validate_chunk_ext(tier, ext, digits)?;
+  }
+
+  Ok(Some((size, end)))
 }
 
 /// Reads `chunk-size = 1*HEXDIG` (RFC 9112 §7.1) off the front of a chunk-size
@@ -874,12 +1055,21 @@ mod tests {
 
   #[test]
   fn plain_size_line_fast_path_handles_boundaries_and_defers_non_plain_lines() {
-    assert_eq!(parse_plain_size_line_fast(b"0\r\n"), Some((0, 3)));
-    assert_eq!(parse_plain_size_line_fast(b"40\r\nrest"), Some((0x40, 4)));
-    assert_eq!(parse_plain_size_line_fast(b"aBcD\r\n"), Some((0xABCD, 6)));
+    assert_eq!(
+      parse_plain_size_line_fast(b"0\r\n"),
+      Some((0, b"".as_slice(), 3))
+    );
+    assert_eq!(
+      parse_plain_size_line_fast(b"40\r\nrest"),
+      Some((0x40, b"rest".as_slice(), 4))
+    );
+    assert_eq!(
+      parse_plain_size_line_fast(b"aBcD\r\n"),
+      Some((0xABCD, b"".as_slice(), 6))
+    );
     assert_eq!(
       parse_plain_size_line_fast(b"ffffffffffffffff\r\n"),
-      Some((u64::MAX, 18))
+      Some((u64::MAX, b"".as_slice(), 18))
     );
     // All non-plain shapes fall back to `read_size_line_slow`.
     for slow in [

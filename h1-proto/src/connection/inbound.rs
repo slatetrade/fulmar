@@ -996,8 +996,7 @@ fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
   let Some(exchange) = *it.exchange else {
     return Ok(Step::Stop);
   };
-  let start = *it.consumed;
-  let rest = it.input().get(start..).unwrap_or_default();
+  let input = it.input();
 
   // The decoder is borrowed for the call alone: what it hands back borrows the
   // INPUT, so the borrow of the receive state ends here and the state can move
@@ -1026,25 +1025,20 @@ fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
         exchange: exchange.id,
       }));
     }
-    RecvState::Body { decoder, .. } => decoder.feed(rest),
+    RecvState::Body { decoder, .. } => decoder.feed_item(input, it.consumed),
     RecvState::Idle | RecvState::AwaitingRearm => return Ok(Step::Stop),
   };
-  let (claimed, produced) = match fed {
-    Ok(fed) => fed,
+  let produced = match fed {
+    Ok(produced) => produced,
     Err(BodyFault::Violation(error)) => return Err(fail(it, error)),
-    // `*it.consumed` is deliberately untouched: a refusal consumes zero, and
-    // the decoder — restored by the charge that refused — stays in step with
-    // the driver's cursor.
+    // `feed_item` already synchronized `*it.consumed` with every committed
+    // framing step and left the refusing step unconsumed so the decoder stays
+    // in step with the driver's cursor.
     Err(BodyFault::TooLarge(budget)) => {
       return Err(Error::Refused(refused(it, exchange.id, budget)));
     }
   };
 
-  // The decoder claims a byte only when the framing says the body owns it, and
-  // it moved past every byte it claimed, so the count moves with it. For the
-  // items below that is the same call that yields them; for the chunked coding's
-  // own framing lines there is no item and never will be.
-  *it.consumed = start.saturating_add(claimed);
   Ok(match produced {
     Some(BodyItem::Data(data)) => Step::Yield(Item::BodyChunk {
       exchange: exchange.id,
@@ -1073,13 +1067,9 @@ fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
         exchange: exchange.id,
       })
     }
-    // RFC 9112 §7.1.2: the start of the trailer section is a stage the decoder
-    // enters, not something a driver acts on — the trailer FIELDS that follow
-    // are, and they come next.
+    // RFC 9112 §7.1.2: `feed_item` skips `TrailersStart` directly; kept for
+    // exhaustive handling of `BodyItem`.
     Some(BodyItem::TrailersStart) => Step::Again,
-    // Framing consumed with nothing to show for it (a chunk-size line, a chunk's
-    // trailing CRLF) is progress; nothing consumed is need-more-input.
-    None if claimed > 0 => Step::Again,
     None => Step::Stop,
   })
 }

@@ -26,7 +26,7 @@ use crate::error::{H1Error, MalformedDetail};
 pub(crate) mod encode;
 pub(crate) mod request_line;
 pub(crate) mod scan;
-mod stateless;
+pub(crate) mod stateless;
 pub(crate) mod status_line;
 pub(crate) mod swar;
 mod target;

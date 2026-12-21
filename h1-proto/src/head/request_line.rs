@@ -274,6 +274,20 @@ pub(super) fn split_common_method(body: &[u8]) -> Option<(&str, &[u8])> {
 /// CRLF).
 #[inline]
 pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
+  if body == b"GET / HTTP/1.1"
+    && let (Some(method_bytes), Some(slash)) = (body.get(..3), body.get(4..5))
+    && let (Ok(method), Ok(path_and_query)) = (
+      core::str::from_utf8(method_bytes),
+      core::str::from_utf8(slash),
+    )
+  {
+    return Ok(RequestLine {
+      method,
+      target: Target::Origin { path_and_query },
+      version: Version::Http11,
+    });
+  }
+
   let (method, after_method) = if let Some(pair) = split_common_method(body) {
     pair
   } else {

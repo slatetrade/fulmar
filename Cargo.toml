@@ -56,7 +56,7 @@ smol_str = { version = "0.3", default-features = false }
 bytes = { version = "1", default-features = false }
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
-memspan = { git = "https://github.com/al8n/memspan", rev = "9642008af3e5c983df5a1c1fad7dd8db02ce118d", default-features = false }
+memspan = { git = "https://github.com/al8n/memspan", rev = "3d5ccf1ce4539c672f8ba8dc0cf453013083f11d", default-features = false }
 
 [workspace.lints.rust]
 rust_2018_idioms = "warn"

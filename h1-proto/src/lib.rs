@@ -82,6 +82,10 @@ pub use http_semantics::negotiation;
 /// target rules, the §6.3 body-framing decision, and the connection directives
 /// a head carries.
 pub mod validate;
+pub use body::{
+  ChunkSlice, LastChunk, ParsedChunk, ParsedChunkSize, ParsedChunkTrailers, parse_chunk,
+  parse_chunk_size, parse_chunk_trailers_into,
+};
 pub use connection::{
   BodyPlan, BodyProgress, Client, ClientTunnelOutcome, Connection, General, HeadBinding, Limits,
   Mode, NO_TRAILERS, PayloadFraming, Role, Server, ServerTunnelRequest, TransitionRefused,

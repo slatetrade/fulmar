@@ -699,3 +699,133 @@ fn a_body_whose_octets_have_all_arrived_is_still_measured() {
   assert!(!bodiless.is_refused());
   assert_eq!(bodiless.received(), 0);
 }
+
+#[test]
+fn feed_item_fuses_chunked_framing_and_keeps_consumed_synchronized() {
+  // Multi-chunk body with empty trailers and pipelined trailing bytes.
+  let wire = b"4\r\nwiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\nNEXT";
+  let mut d = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
+  let mut consumed = 0usize;
+  assert_eq!(
+    d.feed_item(wire, &mut consumed).unwrap(),
+    Some(BodyItem::Data(b"wiki"))
+  );
+  assert_eq!(consumed, 7);
+  assert_eq!(
+    d.feed_item(wire, &mut consumed).unwrap(),
+    Some(BodyItem::Data(b"pedia"))
+  );
+  assert_eq!(consumed, 23);
+  assert_eq!(
+    d.feed_item(wire, &mut consumed).unwrap(),
+    Some(BodyItem::Finished)
+  );
+  assert_eq!(consumed, wire.len() - 4);
+  assert!(d.is_finished());
+  assert_eq!(d.feed_item(wire, &mut consumed).unwrap(), None);
+  assert_eq!(consumed, wire.len() - 4);
+
+  // Trailers followed by empty line.
+  let with_trailers = b"1\r\na\r\n0\r\nX-Sum: ok\r\n\r\nTAIL";
+  let mut dt = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
+  let mut c = 0usize;
+  assert_eq!(
+    dt.feed_item(with_trailers, &mut c).unwrap(),
+    Some(BodyItem::Data(b"a"))
+  );
+  assert_eq!(
+    dt.feed_item(with_trailers, &mut c).unwrap(),
+    Some(BodyItem::TrailerField {
+      name: "X-Sum",
+      value: b"ok",
+    })
+  );
+  assert_eq!(
+    dt.feed_item(with_trailers, &mut c).unwrap(),
+    Some(BodyItem::Finished)
+  );
+  assert_eq!(c, with_trailers.len() - 4);
+
+  // Refusal after DataCrlf: `\r\n` (2 B) commits while refusing `5\r\n` stays
+  // unconsumed and leaves the decoder at Stage::Size (re-feed answers the same
+  // TooLarge without advancing `consumed`).
+  let over = b"2\r\nab\r\n5\r\n12345\r\n";
+  let mut dr = BodyDecoder::new(BodyFraming::Chunked, 4, u64::MAX);
+  let mut cr = 0usize;
+  assert_eq!(
+    dr.feed_item(over, &mut cr).unwrap(),
+    Some(BodyItem::Data(b"ab"))
+  );
+  assert_eq!(cr, 5);
+  assert_eq!(
+    dr.feed_item(over, &mut cr),
+    Err(BodyFault::TooLarge(Budget::Payload))
+  );
+  assert_eq!(cr, 7);
+  assert_eq!(dr.received(), 2);
+  assert_eq!(
+    dr.feed_item(over, &mut cr),
+    Err(BodyFault::TooLarge(Budget::Payload))
+  );
+  assert_eq!(cr, 7);
+
+  // Violation after DataCrlf: `\r\n` commits, malformed `zz\r\n` reports offset 0
+  // relative to `over_bad[7..]`.
+  let over_bad = b"2\r\nab\r\nzz\r\n";
+  let mut db = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
+  let mut cb = 0usize;
+  assert_eq!(
+    db.feed_item(over_bad, &mut cb).unwrap(),
+    Some(BodyItem::Data(b"ab"))
+  );
+  assert_eq!(cb, 5);
+  match db.feed_item(over_bad, &mut cb) {
+    Err(BodyFault::Violation(H1Error::Malformed(detail))) => {
+      assert_eq!(detail.at(), 0);
+    }
+    other => panic!("expected Malformed at offset 0, got {other:?}"),
+  }
+  assert_eq!(cb, 7);
+
+  // Split-at-every-cut equivalence over a 2-chunk + trailer stream.
+  let split_wire = b"4\r\nwiki\r\n5\r\npedia\r\n0\r\nX-A: 1\r\n\r\n";
+  for cut in 0..=split_wire.len() {
+    let (a, b) = split_wire.split_at(cut);
+    let mut ds = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
+    let mut out = [0u8; 9];
+    let mut out_len = 0usize;
+    let mut saw_trailer = false;
+    let mut finished = false;
+    let mut acc = [0u8; 40];
+    let mut acc_len = 0usize;
+    for part in [a, b] {
+      acc[acc_len..acc_len + part.len()].copy_from_slice(part);
+      acc_len += part.len();
+      let mut pos = 0usize;
+      while let Some(item) = ds.feed_item(&acc[..acc_len], &mut pos).unwrap() {
+        match item {
+          BodyItem::Data(chunk) => {
+            out[out_len..out_len + chunk.len()].copy_from_slice(chunk);
+            out_len += chunk.len();
+          }
+          BodyItem::TrailerField { name, value } => {
+            assert_eq!(name, "X-A");
+            assert_eq!(value, b"1");
+            saw_trailer = true;
+          }
+          BodyItem::Finished => {
+            finished = true;
+          }
+          BodyItem::TrailersStart => panic!("feed_item must skip TrailersStart"),
+        }
+      }
+      let rem = acc_len - pos;
+      acc.copy_within(pos..acc_len, 0);
+      acc_len = rem;
+    }
+    assert_eq!(&out[..out_len], b"wikipedia", "cut {cut}");
+    assert!(saw_trailer, "cut {cut}");
+    assert!(finished, "cut {cut}");
+    assert_eq!(acc_len, 0, "cut {cut}");
+  }
+}
