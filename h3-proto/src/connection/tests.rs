@@ -15546,6 +15546,76 @@ fn readvertised_committed_origin_preserved_when_removed_before_frame_completes()
 }
 
 #[test]
+fn unequal_length_retained_origins_recover_fragmented_prefix_across_421() {
+  let mut scratch = [0u8; 256];
+
+  // Case 1: Default 1024-byte control buffer full with 64 origins `https://s00.uk`..`https://s63.uk`
+  // (16B each = 1024B). Receive `https://` prefix of shorter `https://a.uk` (14B record),
+  // remove `https://s00.uk` via 421, then finish `a.uk` -> 64 entries / 1022B committed cleanly.
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut fbuf = [0u8; 1040];
+  let mut names = Vec::new();
+  for i in 0..64u8 {
+    names.push(std::format!("https://s{i:02}.uk"));
+  }
+  let n_init = origin::encode_origin_frame(names.iter().map(String::as_str), &mut fbuf).unwrap();
+  init.extend_from_slice(&fbuf[..n_init]);
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &init, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(64, 1024)))
+  );
+
+  let n_short = origin::encode_origin_frame(["https://a.uk"], &mut fbuf).unwrap();
+  let split = 2 + 2 + 8; // 2B frame hdr + 2B entry len + 8B "https://"
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[..split], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(client.remove_peer_origin("https://s00.uk"));
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[split..n_short], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(64, 1022)))
+  );
+  let retained: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(retained.len(), 64);
+  assert_eq!(retained.last().copied(), Some("https://a.uk"));
+
+  // Case 2: Shorter origin that is a strict prefix of a longer retained origin
+  // (`https://a.uk` vs `https://a.uk:8443`) is NOT misclassified as a duplicate.
+  let mut c2 = Connection::<Client, General>::new();
+  c2.start().unwrap();
+  let n_both =
+    origin::encode_origin_frame(["https://a.uk:8443", "https://a.uk"], &mut fbuf).unwrap();
+  let mut w2 = Vec::from([0x00u8, 0x04, 0x00]);
+  w2.extend_from_slice(&fbuf[..n_both]);
+  {
+    let mut f = c2
+      .handle_stream(StreamId::new(3), &w2, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let r2: Vec<&str> = c2.peer_origins().unwrap().collect();
+  assert_eq!(r2, ["https://a.uk:8443", "https://a.uk"]);
+}
+
+#[test]
 fn proxy_client_set_ignore_origin_skips_oversized_and_mid_fragment_origin_frames() {
   let mut scratch = [0u8; 256];
   let mut client = Connection::<Client, General>::new();

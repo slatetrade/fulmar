@@ -2190,10 +2190,9 @@ impl<B> ControlState<'_, B> {
                   continue;
                 }
                 let p_len = usize::from(pending_len);
-                let e_len = usize::from(entry_len);
                 let payload = self.payload.as_mut();
                 let retained = payload.get(..p_len).unwrap_or(&[]);
-                dup_mask = init_origin_dup_mask(retained, e_len);
+                dup_mask = init_origin_prefix_mask(retained);
                 validator = OriginValidator::new();
                 // Retain body prefix bytes greedily in unused control storage
                 // starting at `payload[p_len..]`; the 2-byte length header is
@@ -2243,20 +2242,21 @@ impl<B> ControlState<'_, B> {
                     }
                   }
                   validator.push(b);
-                  dup_mask = narrow_origin_dup_mask(retained, dup_mask, cur_pos, b);
+                  dup_mask = narrow_origin_prefix_mask(retained, dup_mask, cur_pos, b);
                 }
                 pos = pos.saturating_add(take);
                 let take_u16 = u16::try_from(take).map_err(|_| H3Error::ExcessiveLoad)?;
                 entry_pos = entry_pos.saturating_add(take_u16);
                 frame_remaining = frame_remaining.saturating_sub(take_u16);
                 if entry_pos == entry_len {
-                  if dup_mask != 0 {
-                    let matched_idx = dup_mask.trailing_zeros();
+                  let e_len = usize::from(entry_len);
+                  let exact_dup =
+                    find_exact_origin_dup(usable.get(..p_len).unwrap_or(&[]), dup_mask, e_len);
+                  if let Some(matched_idx) = exact_dup {
                     if matched_idx < u32::from(self.origin_count) {
                       readvertised_mask |= 1u64.checked_shl(matched_idx).unwrap_or(0);
                     }
                   } else if validator.finish() {
-                    let e_len = usize::from(entry_len);
                     let entry_total = 2u16.checked_add(entry_len).ok_or(H3Error::ExcessiveLoad)?;
                     let new_end = p_len
                       .checked_add(usize::from(entry_total))
@@ -7238,20 +7238,20 @@ fn too_large() -> Error {
   Error::Protocol(H3Error::FrameError)
 }
 
-/// Builds a bitmask of retained entries in `retained` (`[u16 BE len][bytes]…`)
-/// whose byte length equals `entry_len`.
-fn init_origin_dup_mask(retained: &[u8], entry_len: usize) -> u64 {
+/// Builds a bitmask covering every retained origin in `retained`
+/// (`[u16 BE len][bytes]…`), regardless of length, so unequal-length retained
+/// entries with identical prefixes can reconstruct in-flight prefixes across
+/// HTTP 421 removals while exact length is checked on completion.
+fn init_origin_prefix_mask(retained: &[u8]) -> u64 {
   let mut mask = 0u64;
   let mut pos = 0usize;
   let mut idx = 0u32;
   while pos < retained.len() {
     let rest = retained.get(pos..).unwrap_or(&[]);
-    let Ok((consumed, entry)) = origin::decode_origin_entry(rest) else {
+    let Ok((consumed, _)) = origin::decode_origin_entry(rest) else {
       break;
     };
-    if entry.len() == entry_len
-      && let Some(bit) = 1u64.checked_shl(idx)
-    {
+    if let Some(bit) = 1u64.checked_shl(idx) {
       mask |= bit;
     }
     pos = pos.saturating_add(consumed);
@@ -7261,8 +7261,9 @@ fn init_origin_dup_mask(retained: &[u8], entry_len: usize) -> u64 {
 }
 
 /// Clears bits in `mask` for retained canonical origins whose byte at
-/// `byte_pos` does not match `byte`.
-fn narrow_origin_dup_mask(retained: &[u8], mut mask: u64, byte_pos: usize, byte: u8) -> u64 {
+/// `byte_pos` does not match `byte` (including shorter entries where `byte_pos`
+/// is out of bounds).
+fn narrow_origin_prefix_mask(retained: &[u8], mut mask: u64, byte_pos: usize, byte: u8) -> u64 {
   if mask == 0 {
     return 0;
   }
@@ -7283,6 +7284,32 @@ fn narrow_origin_dup_mask(retained: &[u8], mut mask: u64, byte_pos: usize, byte:
     idx = idx.saturating_add(1);
   }
   mask
+}
+
+/// Returns the index of the retained entry whose bit remains set in
+/// `prefix_mask` AND whose exact byte length equals `entry_len`, or `None`
+/// when all prefix-matching entries are strictly longer than `entry_len`.
+fn find_exact_origin_dup(retained: &[u8], prefix_mask: u64, entry_len: usize) -> Option<u32> {
+  if prefix_mask == 0 {
+    return None;
+  }
+  let mut pos = 0usize;
+  let mut idx = 0u32;
+  while pos < retained.len() {
+    let rest = retained.get(pos..).unwrap_or(&[]);
+    let Ok((consumed, entry)) = origin::decode_origin_entry(rest) else {
+      break;
+    };
+    if let Some(bit) = 1u64.checked_shl(idx)
+      && (prefix_mask & bit) != 0
+      && entry.len() == entry_len
+    {
+      return Some(idx);
+    }
+    pos = pos.saturating_add(consumed);
+    idx = idx.saturating_add(1);
+  }
+  None
 }
 
 /// Maps a transmit-ring enqueue error to a connection [`Error`]. A full ring is
