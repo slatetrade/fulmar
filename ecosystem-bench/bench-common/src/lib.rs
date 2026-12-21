@@ -792,9 +792,15 @@ pub fn run_time_cli(
 
       let mut json = String::new();
       write_host_and_versions(&mut json, binary, "time", &host, &versions);
+      let _ = writeln!(json, "  \"round_seed\": {},", cli.round_seed);
+      let _ = writeln!(json, "  \"requested_rounds\": {},", cli.rounds);
       let _ = writeln!(json, "  \"rows\": [");
       let total_rows = cases.len();
       let mut emitted = 0usize;
+      let round_ids_list: String = (0..cli.rounds)
+        .map(|r| (cli.round_seed + r).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
 
       for wid in workload_order {
         let idxs = &groups[wid];
@@ -836,7 +842,7 @@ pub fn run_time_cli(
             .join(", ");
           let _ = writeln!(
             json,
-            "    {{\"suite_id\":{},\"workload_id\":{},\"workload_label\":{},\"operation_group\":{},\"contender_id\":{},\"input_bytes\":{},\"implementation\":{},\"is_fulmar\":{},\"fulmar_variant\":{},\"is_reference_floor\":{},\"scope_note\":{},\"rounds\":{},\"iters_per_round\":{},\"median_ns\":{:.4},\"min_ns\":{:.4},\"max_ns\":{:.4},\"mean_ns\":{:.4},\"cv_pct\":{:.3},\"throughput_mib_s\":{:.2},\"min_round_ms\":{:.3},\"target_met\":{},\"round_ns\":[{}]}}{}",
+            "    {{\"suite_id\":{},\"workload_id\":{},\"workload_label\":{},\"operation_group\":{},\"contender_id\":{},\"input_bytes\":{},\"implementation\":{},\"is_fulmar\":{},\"fulmar_variant\":{},\"is_reference_floor\":{},\"scope_note\":{},\"rounds\":{},\"iters_per_round\":{},\"median_ns\":{:.4},\"min_ns\":{:.4},\"max_ns\":{:.4},\"mean_ns\":{:.4},\"cv_pct\":{:.3},\"throughput_mib_s\":{:.2},\"min_round_ms\":{:.3},\"target_met\":{},\"round_ids\":[{}],\"round_ns\":[{}]}}{}",
             json_escape(meta.suite_id),
             json_escape(meta.workload_id),
             json_escape(meta.workload_label),
@@ -858,6 +864,7 @@ pub fn run_time_cli(
             throughput_mib_s,
             min_round_ms,
             target_met,
+            round_ids_list,
             round_list,
             comma,
           );

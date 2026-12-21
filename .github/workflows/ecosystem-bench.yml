@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       rounds:
-        description: 'Interleaved round-robin measurement rounds per workload'
+        description: 'Interleaved round-robin measurement rounds per workload (positive base-10 integer)'
         required: false
         default: '7'
         type: string
@@ -70,35 +70,13 @@ jobs:
           done
       - name: Selftest ecosystem-bench report generator
         run: python3 ci/ecosystem_bench.py --selftest
-      - name: Verify feature isolation across isolated benchmark crates
+      - name: Verify all contenders compile, isolate features, and pass correctness checks
         run: |
           set -euo pipefail
-          swar_tree="$(cargo tree --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
-          test -n "$swar_tree"
-          if printf '%s\n' "$swar_tree" | grep -q 'memspan'; then
-            echo "::error::memspan leaked into bench-h1-swar dependency graph"
-            exit 1
+          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS
+          if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
+            export CFLAGS_x86_64_unknown_linux_gnu="-mno-sse4.2"
           fi
-          echo "bench-h1-swar: 0 memspan dependencies verified"
-
-          scalar_tree="$(cargo tree -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
-          test -n "$scalar_tree"
-          if printf '%s\n' "$scalar_tree" | grep -q 'httparse feature'; then
-            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
-            exit 1
-          fi
-          echo "bench-httparse-scalar: no_std scalar httparse verified"
-
-          h1_tree="$(cargo tree -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
-          test -n "$h1_tree"
-          if printf '%s\n' "$h1_tree" | grep -q 'picohttpparser-sys feature'; then
-            echo "::error::picohttpparser-sys sse4/default feature enabled in bench-h1"
-            exit 1
-          fi
-          echo "bench-h1: scalar picohttpparser-sys verified"
-      - name: Verify all contenders compile and pass correctness checks
-        run: |
-          set -euo pipefail
           for pkg in bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack; do
             bin="${pkg//-/_}_time"
             echo "::group::check ${pkg}"
@@ -106,6 +84,40 @@ jobs:
             cargo run --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bin "${bin}" -- --list
             echo "::endgroup::"
           done
+
+          swar_tree="$(cargo tree --locked --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
+          test -n "$swar_tree"
+          if printf '%s\n' "$swar_tree" | grep -q 'memspan'; then
+            echo "::error::memspan leaked into bench-h1-swar dependency graph"
+            exit 1
+          fi
+          echo "bench-h1-swar: 0 memspan dependencies verified"
+
+          scalar_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
+          test -n "$scalar_tree"
+          if printf '%s\n' "$scalar_tree" | grep -q 'httparse feature'; then
+            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
+            exit 1
+          fi
+          echo "bench-httparse-scalar: no_std scalar httparse verified"
+
+          h1_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
+          test -n "$h1_tree"
+          if printf '%s\n' "$h1_tree" | grep -q 'picohttpparser-sys feature'; then
+            echo "::error::picohttpparser-sys sse4/default feature enabled in bench-h1"
+            exit 1
+          fi
+          if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
+            pico_lib="$(find ecosystem-bench/bench-h1/target/debug/build -name 'libpicohttpparser.a' -print -quit)"
+            test -n "$pico_lib"
+            pico_disasm="$(objdump -d "$pico_lib")"
+            test -n "$pico_disasm"
+            if printf '%s\n' "$pico_disasm" | grep -qi 'pcmpestri'; then
+              echo "::error::picohttpparser compiled with SSE4.2 pcmpestri instruction in ${pico_lib}"
+              exit 1
+            fi
+            echo "bench-h1: scalar picohttpparser object verified (${pico_lib})"
+          fi
 
   measure-x86_64:
     name: measure-x86_64 (${{ matrix.slot }})
@@ -124,7 +136,7 @@ jobs:
           rustc --version
           lscpu || true
           grep -m1 '^flags' /proc/cpuinfo || true
-      - name: Build all fat-LTO binaries, run rotated cross-binary rounds, then measure allocs
+      - name: Build all fat-LTO binaries, verify isolation, run rotated cross-binary rounds, then measure allocs
         env:
           BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
           BENCH_SUITES: ${{ inputs.suites }}
@@ -132,7 +144,10 @@ jobs:
           BENCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
+          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS
+          export CFLAGS_x86_64_unknown_linux_gnu="-mno-sse4.2"
+
           mkdir -p raw-json out-json
           rustc_ver="$(rustc --version)"
           suites_filter="${BENCH_SUITES:-all}"
@@ -146,8 +161,36 @@ jobs:
             echo "::group::build ${pkg} (release fat LTO)"
             cargo build --release --manifest-path "$manifest" --bins
             echo "::endgroup::"
-            lock_files+=("ecosystem-bench/${pkg}/Cargo.lock")
+            lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
           done
+
+          # Verify feature isolation and scalar Pico backend on the exact resolved builds.
+          swar_tree="$(cargo tree --locked --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
+          test -n "$swar_tree"
+          if printf '%s\n' "$swar_tree" | grep -q 'memspan'; then
+            echo "::error::memspan leaked into bench-h1-swar dependency graph"
+            exit 1
+          fi
+          scalar_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
+          test -n "$scalar_tree"
+          if printf '%s\n' "$scalar_tree" | grep -q 'httparse feature'; then
+            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
+            exit 1
+          fi
+          h1_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
+          test -n "$h1_tree"
+          if printf '%s\n' "$h1_tree" | grep -q 'picohttpparser-sys feature'; then
+            echo "::error::picohttpparser-sys sse4/default feature enabled in bench-h1"
+            exit 1
+          fi
+          pico_lib="$(find ecosystem-bench/bench-h1/target/release/build -name 'libpicohttpparser.a' -print -quit)"
+          test -n "$pico_lib"
+          pico_disasm="$(objdump -d "$pico_lib")"
+          test -n "$pico_disasm"
+          if printf '%s\n' "$pico_disasm" | grep -qi 'pcmpestri'; then
+            echo "::error::picohttpparser compiled with SSE4.2 pcmpestri instruction in ${pico_lib}"
+            exit 1
+          fi
 
           # Phase 2: interleave isolated binaries across rounds with rotated execution order.
           time_files=()
@@ -190,6 +233,7 @@ jobs:
 
           slot_json="out-json/ecosystem-bench-${BENCH_SLOT}.json"
           python3 ci/ecosystem_bench.py --combine-slot \
+            --expected-rounds "$BENCH_ROUNDS" \
             --time "${time_files[@]}" \
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
@@ -228,7 +272,7 @@ jobs:
             sysctl machdep.cpu || true
             sysctl hw.model || true
           fi
-      - name: Build all fat-LTO binaries, run rotated cross-binary rounds, then measure allocs
+      - name: Build all fat-LTO binaries, verify isolation, run rotated cross-binary rounds, then measure allocs
         env:
           BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
           BENCH_SUITES: ${{ inputs.suites }}
@@ -236,7 +280,9 @@ jobs:
           BENCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive base-10 integer without leading zeros"; exit 1 ;; esac
+          unset CFLAGS CPPFLAGS HOST_CFLAGS TARGET_CFLAGS
+
           mkdir -p raw-json out-json
           rustc_ver="$(rustc --version)"
           suites_filter="${BENCH_SUITES:-all}"
@@ -250,8 +296,28 @@ jobs:
             echo "::group::build ${pkg} (release fat LTO)"
             cargo build --release --manifest-path "$manifest" --bins
             echo "::endgroup::"
-            lock_files+=("ecosystem-bench/${pkg}/Cargo.lock")
+            lock_files+=("${pkg}=ecosystem-bench/${pkg}/Cargo.lock")
           done
+
+          # Verify feature isolation on the exact resolved builds.
+          swar_tree="$(cargo tree --locked --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
+          test -n "$swar_tree"
+          if printf '%s\n' "$swar_tree" | grep -q 'memspan'; then
+            echo "::error::memspan leaked into bench-h1-swar dependency graph"
+            exit 1
+          fi
+          scalar_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
+          test -n "$scalar_tree"
+          if printf '%s\n' "$scalar_tree" | grep -q 'httparse feature'; then
+            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
+            exit 1
+          fi
+          h1_tree="$(cargo tree --locked -e features --manifest-path ecosystem-bench/bench-h1/Cargo.toml)"
+          test -n "$h1_tree"
+          if printf '%s\n' "$h1_tree" | grep -q 'picohttpparser-sys feature'; then
+            echo "::error::picohttpparser-sys sse4/default feature enabled in bench-h1"
+            exit 1
+          fi
 
           # Phase 2: interleave isolated binaries across rounds with rotated execution order.
           time_files=()
@@ -294,6 +360,7 @@ jobs:
 
           slot_json="out-json/ecosystem-bench-${BENCH_SLOT}.json"
           python3 ci/ecosystem_bench.py --combine-slot \
+            --expected-rounds "$BENCH_ROUNDS" \
             --time "${time_files[@]}" \
             --alloc "${alloc_files[@]}" \
             --lockfile "${lock_files[@]}" \
@@ -309,7 +376,7 @@ jobs:
 
   merge:
     name: ecosystem-bench merge
-    needs: [measure-x86_64, measure-aarch64]
+    needs: [ecosystem-bench-check, measure-x86_64, measure-aarch64]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

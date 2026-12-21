@@ -963,7 +963,7 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
-        operation_group: "head_parse_only",
+        operation_group: "head_parse_exchange_head_only",
         contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto Connection::handle head-only (memspan)",
@@ -1019,7 +1019,7 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite1",
         workload_id: "1c_response",
         workload_label: "1c. response (471 B, 12h)",
-        operation_group: "head_parse_walk",
+        operation_group: "head_parse_exchange",
         contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto Connection::handle + walk (memspan)",
@@ -2154,9 +2154,8 @@ fn chunked_cases(
           if n == 0 {
             break;
           }
-          total = total
-            .wrapping_add(n as u64)
-            .wrapping_add(u64::from(scratch[0]));
+          let out_slice = black_box(&scratch[..n]);
+          total = total.wrapping_add(out_slice.len() as u64);
         }
         total
       }),
@@ -2211,8 +2210,8 @@ fn chunked_cases(
       let req = dec
         .decode_from_bytes(black_box(full_static))
         .expect("httpcodec chunked");
-      let body = req.body();
-      body.len() as u64 ^ u64::from(body[0])
+      let body = black_box(req.body().as_slice());
+      body.len() as u64
     }),
   });
 
@@ -2643,7 +2642,7 @@ fn encode_resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         suite_id: "suite3",
         workload_id: "3c_encode_response",
         workload_label: "3c. Head Encode response (471 B, 12h)",
-        operation_group: "head_encode",
+        operation_group: "head_encode_exchange",
         contender_id: "fulmar",
         input_bytes,
         implementation: "h1-proto send_response (memspan)",
