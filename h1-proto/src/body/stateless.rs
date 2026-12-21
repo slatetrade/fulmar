@@ -456,8 +456,8 @@ fn finish_invalid_trailer_line<T>(
   let rest = bounded.get(at..).unwrap_or_default();
   match delimit_line(rest) {
     LineEnd::Crlf { body, end } => {
-      // `first = false`: a trailer section has no start-line, so leading
-      // whitespace on any line is RFC 9112 §5.2 obs-fold.
+      // A trailer section has no start-line, so leading whitespace on any line
+      // is RFC 9112 §5.2 obs-fold (passing `false` for `first`).
       let err = match validate_field_line(body, at, false, swar::Tier::current()) {
         Err(err) => err,
         Ok(field) if core::str::from_utf8(field.name).is_err() => {

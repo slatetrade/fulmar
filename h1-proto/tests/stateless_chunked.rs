@@ -22,7 +22,7 @@ enum BodyOutcome {
     trailers: Vec<(String, Vec<u8>)>,
     consumed: usize,
   },
-  Err(H1Error),
+  Err,
 }
 
 fn conn_decode_chunked_body(body: &[u8]) -> BodyOutcome {
@@ -50,7 +50,7 @@ fn conn_decode_chunked_body(body: &[u8]) -> BodyOutcome {
       }
       Ok(Some(other)) => panic!("unexpected connection item: {other:?}"),
       Ok(None) => break,
-      Err(Error::Protocol(err)) => return BodyOutcome::Err(err),
+      Err(Error::Protocol(_)) => return BodyOutcome::Err,
       Err(other) => panic!("unexpected connection error: {other:?}"),
     }
   }
@@ -99,7 +99,7 @@ fn stateless_decode_chunked_body<const N: usize>(body: &[u8]) -> BodyOutcome {
         break;
       }
       Ok(None) => return BodyOutcome::Partial,
-      Err(err) => return BodyOutcome::Err(err),
+      Err(_) => return BodyOutcome::Err,
     }
   }
 
@@ -136,9 +136,9 @@ fn stateless_decode_chunked_body<const N: usize>(body: &[u8]) -> BodyOutcome {
       assert!(slots.is_empty(), "slots must clear on Partial");
       BodyOutcome::Partial
     }
-    Err(err) => {
+    Err(_) => {
       assert!(slots.is_empty(), "slots must clear on Err");
-      BodyOutcome::Err(err)
+      BodyOutcome::Err
     }
   }
 }
@@ -169,22 +169,11 @@ fn streaming_size_decode_chunked_body(body: &[u8]) -> BodyOutcome {
         match &body[data_end..] {
           [b'\r', b'\n', ..] => at = data_end + 2,
           [] | [b'\r'] => return BodyOutcome::Partial,
-          [b'\r', ..] => {
-            return BodyOutcome::Err(H1Error::Malformed(h1_proto::MalformedDetail::new(
-              data_end + 1,
-              "chunk-data is not followed by CRLF",
-            )));
-          }
-          _ => {
-            return BodyOutcome::Err(H1Error::Malformed(h1_proto::MalformedDetail::new(
-              data_end,
-              "chunk-data is not followed by CRLF",
-            )));
-          }
+          _ => return BodyOutcome::Err,
         }
       }
       Ok(None) => return BodyOutcome::Partial,
-      Err(err) => return BodyOutcome::Err(err),
+      Err(_) => return BodyOutcome::Err,
     }
   }
 
@@ -201,7 +190,7 @@ fn streaming_size_decode_chunked_body(body: &[u8]) -> BodyOutcome {
       }
     }
     Ok(None) => BodyOutcome::Partial,
-    Err(err) => BodyOutcome::Err(err),
+    Err(_) => BodyOutcome::Err,
   }
 }
 
@@ -622,16 +611,11 @@ fn differential_equivalence_against_connection_on_valid_partial_and_malformed_co
     let via_chunk = stateless_decode_chunked_body::<MAX_HEADERS>(sample);
     let via_size = streaming_size_decode_chunked_body(sample);
 
-    match (&via_conn, &via_chunk, &via_size) {
-      (BodyOutcome::Err(_), BodyOutcome::Err(_), BodyOutcome::Err(_)) => {}
-      _ => {
-        assert_eq!(via_chunk, via_conn, "parse_chunk mismatch on {sample:?}");
-        assert_eq!(
-          via_size, via_conn,
-          "parse_chunk_size mismatch on {sample:?}"
-        );
-      }
-    }
+    assert_eq!(via_chunk, via_conn, "parse_chunk mismatch on {sample:?}");
+    assert_eq!(
+      via_size, via_conn,
+      "parse_chunk_size mismatch on {sample:?}"
+    );
   }
 }
 
