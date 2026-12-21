@@ -23,7 +23,8 @@
 use super::{
   request_line::{RequestLine, parse_request_line_body},
   scan::{FieldSpan, KeyFields},
-  swar::{find_byte, trim_ows_fast},
+  swar::trim_ows_fast,
+  unchecked,
 };
 use crate::event::ExchangeId;
 
@@ -299,26 +300,6 @@ impl core::fmt::Debug for FieldsIter<'_> {
   }
 }
 
-/// Splits the next validated field line in `rest` directly in one forward pass
-/// (name up to `:`, raw value up to `\r\n`), returning `(name, raw_value,
-/// line_len_including_crlf)` or `None` at the terminating empty line.
-#[inline]
-fn split_validated_field_line(rest: &[u8]) -> Option<(&[u8], &[u8], usize)> {
-  if rest.first().is_none_or(|&b| b == b'\r') {
-    return None;
-  }
-  let colon = find_byte(rest, b':')?;
-  let (name_bytes, after_name) = rest.split_at_checked(colon)?;
-  let (_colon, after_colon) = after_name.split_first()?;
-  let cr = find_byte(after_colon, b'\r')?;
-  let (raw_value, terminator) = after_colon.split_at_checked(cr)?;
-  if !matches!(terminator, [b'\r', b'\n', ..]) {
-    return None;
-  }
-  let end = colon.saturating_add(1).saturating_add(cr).saturating_add(2);
-  Some((name_bytes, raw_value, end))
-}
-
 /// Iterator over matching header values for [`HeadView::header_all`], skipping
 /// UTF-8 checks and OWS trimming on non-matching field lines.
 #[derive(Clone)]
@@ -337,9 +318,9 @@ impl<'a> Iterator for MatchingHeaders<'a, '_> {
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     loop {
-      let rest = self.head.get(self.at..)?;
-      let (name_bytes, raw_value, end) = split_validated_field_line(rest)?;
-      self.at = self.at.saturating_add(end);
+      let (name_bytes, raw_value, next_at) =
+        unchecked::split_validated_field_line_bytes(self.head, self.at)?;
+      self.at = next_at;
       if name_bytes.len() == self.needle.len() && name_bytes.eq_ignore_ascii_case(self.needle) {
         return Some(trim_ows_fast(raw_value));
       }
@@ -352,12 +333,9 @@ impl<'a> Iterator for FieldsIter<'a> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    let rest = self.head.get(self.at..)?;
-    let (name_bytes, raw_value, end) = split_validated_field_line(rest)?;
-    // A validated field name is a token, so it is ASCII and this cannot fail.
-    let name = core::str::from_utf8(name_bytes).ok()?;
-    self.at = self.at.saturating_add(end);
-    Some((name, trim_ows_fast(raw_value)))
+    let (name, value, next_at) = unchecked::split_validated_field_line_ascii(self.head, self.at)?;
+    self.at = next_at;
+    Some((name, value))
   }
 }
 

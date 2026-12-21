@@ -896,19 +896,9 @@ jobs:
           done
           echo "canary-uninit: memcheck reported it, for the expected reason"
 
-  # h1-proto is deliberately absent from this job: it ships no `fuzz/`
-  # directory, so there is no `cargo fuzz list` to iterate and adding an empty
-  # workspace would only cost a cargo-fuzz build.
-  #
-  # What stands in its place is a set of BOUNDED, hand-written suites rather than
-  # a coverage-guided search, and the difference is worth stating plainly: the
-  # `httparse` differential oracle (`tests/differential.rs`) compares two parsers
-  # over a fixed corpus, `tests/smuggling.rs` and `tests/smuggling_outbound.rs`
-  # pin named vectors in each direction, and `tests/split_robustness.rs` is a
-  # proptest property over a fixed corpus with generated CUT POINTS — the inputs
-  # are the corpus's, not the fuzzer's. None of them explores unknown input the
-  # way a fuzz target does. Add the cache path and a run block here when the
-  # crate gains fuzz targets.
+  # Runs cargo-fuzz targets under AddressSanitizer for every allowlisted crate
+  # (required by `xtask unsafe-check`) plus the pure-safe crates carrying fuzz
+  # suites. `unsafe-canary` runs last and MUST crash under AddressSanitizer.
   fuzz-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -921,6 +911,7 @@ jobs:
           workspaces: |
             .
             websocket-proto/fuzz
+            h1-proto/fuzz
             h3-proto/fuzz
             jsonrpc-proto/fuzz
             tests/unsafe-canary/fuzz
@@ -942,6 +933,12 @@ jobs:
             else
               cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
             fi
+          done
+      - name: Fuzz all targets — h1-proto (bounded smoke)
+        working-directory: h1-proto
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
       - name: Fuzz all targets — h3-proto (bounded smoke)
         working-directory: h3-proto

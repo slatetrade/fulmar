@@ -7,7 +7,8 @@
 
 use super::{
   StartLine, malformed, split_before_sp, strip_crlf,
-  swar::{first_non_token_byte, is_origin_fast_bytes, is_token_fast},
+  swar::is_token_fast,
+  unchecked,
   version::{Version, parse_version},
 };
 use crate::{
@@ -230,57 +231,11 @@ pub(crate) fn parse_request_line(line: &[u8]) -> Result<RequestLine<'_>, H1Error
   parse_request_line_body(body)
 }
 
-/// Splits an exact ASCII method literal plus trailing SP off `body`, returning
-/// an input-backed method slice (preserving pointer provenance within `body`
-/// for callers such as `Bytes::slice_ref`) and the remaining tail.
-#[inline(always)]
-fn split_ascii_method<'a, const N: usize>(
-  body: &'a [u8],
-  prefix: &[u8; N],
-) -> Option<(&'a str, &'a [u8])> {
-  let rest = body.strip_prefix(prefix)?;
-  let method_bytes = body.get(..N.wrapping_sub(1))?;
-  let method = core::str::from_utf8(method_bytes).ok()?;
-  Some((method, rest))
-}
-
-/// Fast literal split for the five most common HTTP request methods followed
-/// by a single SP (`GET `, `POST `, `HEAD `, `PUT `, `DELETE `).
-///
-/// Every matched prefix is a validated ASCII `token` containing no SP, so its
-/// trailing SP is guaranteed to be the first SP in `body`, and the returned
-/// method slice borrows directly from `body`.
-#[inline(always)]
-pub(super) fn split_common_method(body: &[u8]) -> Option<(&str, &[u8])> {
-  if let Some(pair) = split_ascii_method(body, b"GET ") {
-    return Some(pair);
-  }
-  if let Some(pair) = split_ascii_method(body, b"POST ") {
-    return Some(pair);
-  }
-  if let Some(pair) = split_ascii_method(body, b"HEAD ") {
-    return Some(pair);
-  }
-  if let Some(pair) = split_ascii_method(body, b"PUT ") {
-    return Some(pair);
-  }
-  if let Some(pair) = split_ascii_method(body, b"DELETE ") {
-    return Some(pair);
-  }
-  None
-}
-
 /// Parses an already CRLF-delimited request-line body (without its trailing
 /// CRLF).
 #[inline]
 pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
-  if body == b"GET / HTTP/1.1"
-    && let (Some(method_bytes), Some(slash)) = (body.get(..3), body.get(4..5))
-    && let (Ok(method), Ok(path_and_query)) = (
-      core::str::from_utf8(method_bytes),
-      core::str::from_utf8(slash),
-    )
-  {
+  if let Some((method, path_and_query)) = unchecked::match_get_root_h11_body(body) {
     return Ok(RequestLine {
       method,
       target: Target::Origin { path_and_query },
@@ -288,7 +243,7 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
     });
   }
 
-  let (method, after_method) = if let Some(pair) = split_common_method(body) {
+  let (method, after_method) = if let Some(pair) = unchecked::strip_common_method(body) {
     pair
   } else {
     let Some((method_bytes, after_method)) = split_before_sp(body) else {
@@ -300,34 +255,20 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
     (parse_method(method_bytes)?, after_method)
   };
 
-  if after_method == b"/ HTTP/1.1"
-    && let Some(slash) = after_method.get(..1)
-    && let Ok(path_and_query) = core::str::from_utf8(slash)
-  {
+  if let Some((path_and_query, version)) = unchecked::match_root_h11_or_h10(after_method) {
     return Ok(RequestLine {
       method,
       target: Target::Origin { path_and_query },
-      version: Version::Http11,
+      version,
     });
   }
   if let Some(target_bytes) = after_method.strip_suffix(b" HTTP/1.1")
-    && is_origin_fast_bytes(target_bytes)
-    && let Ok(path_and_query) = core::str::from_utf8(target_bytes)
+    && let Some(path_and_query) = unchecked::strict_origin_fast_str(target_bytes)
   {
     return Ok(RequestLine {
       method,
       target: Target::Origin { path_and_query },
       version: Version::Http11,
-    });
-  }
-  if after_method == b"/ HTTP/1.0"
-    && let Some(slash) = after_method.get(..1)
-    && let Ok(path_and_query) = core::str::from_utf8(slash)
-  {
-    return Ok(RequestLine {
-      method,
-      target: Target::Origin { path_and_query },
-      version: Version::Http10,
     });
   }
 
@@ -359,23 +300,13 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
 /// vocabulary per element, in both directions.
 #[inline]
 pub(super) fn parse_method(bytes: &[u8]) -> Result<&str, H1Error> {
-  if matches!(
-    bytes,
-    b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" | b"CONNECT"
-  ) && let Ok(method) = core::str::from_utf8(bytes)
-  {
+  if let Some(method) = unchecked::match_known_method(bytes) {
     return Ok(method);
   }
   if bytes.is_empty() {
     return Err(malformed(0, "empty method"));
   }
-  // `is_token` over the same `is_token_byte` predicate, unrolled because the
-  // error has to carry WHICH byte broke the token.
-  if let Some(at) = first_non_token_byte(bytes) {
-    return Err(malformed(at, "method is not a token"));
-  }
-  // Unreachable: every tchar is ASCII. Answered rather than unwrapped.
-  as_str(bytes, 0, "method is not a token")
+  unchecked::parse_token_str(bytes).map_err(|at| malformed(at, "method is not a token"))
 }
 
 /// Classifies and validates the request-target (RFC 9112 §3.2). `at` is the
@@ -390,12 +321,15 @@ pub(super) fn parse_method(bytes: &[u8]) -> Result<&str, H1Error> {
 /// back — the sender's classification checked against the reading every
 /// recipient will make of it, rather than against a second copy of the grammar.
 pub(super) fn parse_target(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> {
+  if let Some(path_and_query) = unchecked::strict_origin_fast_str(bytes) {
+    return Ok(Target::Origin { path_and_query });
+  }
   let target = as_str(bytes, at, "request-target is not valid UTF-8")?;
   if target.is_empty() {
     return Err(malformed(at, "empty request-target"));
   }
   if target.starts_with('/') {
-    return if is_origin_fast_bytes(bytes) || is_valid_path_and_query(target) {
+    return if is_valid_path_and_query(target) {
       Ok(Target::Origin {
         path_and_query: target,
       })

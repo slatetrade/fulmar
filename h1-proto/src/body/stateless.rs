@@ -23,8 +23,8 @@ use crate::{
   head::{
     HeaderField, HeaderSlots, LineEnd, MAX_HEAD_BYTES, MAX_HEADERS, ParsedHeaders, delimit_line,
     malformed,
-    stateless::{HeaderSpan, matching_span_values},
     swar::{self, Scan, WithScan},
+    unchecked::{self, BoundSpans, ChunkDataSplit, EmptyLineOutcome, FinishedHead},
     validate_field_line,
   },
 };
@@ -149,9 +149,8 @@ impl ParsedChunk<'_> {
 /// field without re-scanning the input buffer.
 #[derive(Copy, Clone)]
 pub struct ParsedChunkTrailers<'a, 's> {
-  block: &'a [u8],
   consumed: usize,
-  spans: &'s [HeaderSpan],
+  fields: BoundSpans<'a, 's>,
 }
 
 impl<'a, 's> ParsedChunkTrailers<'a, 's> {
@@ -167,7 +166,7 @@ impl<'a, 's> ParsedChunkTrailers<'a, 's> {
   #[inline]
   #[must_use]
   pub const fn header_count(&self) -> usize {
-    self.spans.len()
+    self.fields.len()
   }
 
   /// Returns `true` when the trailer section contained no field lines
@@ -175,7 +174,7 @@ impl<'a, 's> ParsedChunkTrailers<'a, 's> {
   #[inline]
   #[must_use]
   pub const fn is_empty(&self) -> bool {
-    self.spans.is_empty()
+    self.fields.is_empty()
   }
 
   /// Returns the `index`-th trailer field in arrival order in O(1), or `None`
@@ -183,10 +182,7 @@ impl<'a, 's> ParsedChunkTrailers<'a, 's> {
   #[inline]
   #[must_use]
   pub fn get(&self, index: usize) -> Option<HeaderField<'a>> {
-    self
-      .spans
-      .get(index)
-      .and_then(|span| span.field(self.block))
+    self.fields.get(index)
   }
 
   /// O(1) slice-indexed iterator over all parsed trailer fields in arrival
@@ -194,7 +190,7 @@ impl<'a, 's> ParsedChunkTrailers<'a, 's> {
   #[inline]
   #[must_use]
   pub fn headers(&self) -> ParsedHeaders<'a, 's> {
-    ParsedHeaders::new(self.block, self.spans)
+    ParsedHeaders::from_bound(self.fields)
   }
 
   /// Returns the first trailer value whose field name matches `name` ASCII
@@ -212,7 +208,7 @@ impl<'a, 's> ParsedChunkTrailers<'a, 's> {
     &self,
     name: &'n str,
   ) -> impl Iterator<Item = &'a [u8]> + Clone + use<'a, 's, 'n> {
-    matching_span_values(self.block, self.spans, name)
+    self.fields.matching(name.as_bytes())
   }
 }
 
@@ -222,7 +218,7 @@ impl core::fmt::Debug for ParsedChunkTrailers<'_, '_> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("ParsedChunkTrailers")
       .field("consumed", &self.consumed)
-      .field("header_count", &self.spans.len())
+      .field("header_count", &self.fields.len())
       .finish_non_exhaustive()
   }
 }
@@ -297,22 +293,22 @@ pub fn parse_chunk(input: &[u8]) -> Result<Option<ParsedChunk<'_>>, H1Error> {
   let Ok(size_usize) = usize::try_from(size) else {
     return Ok(None);
   };
-  let Some((data, after_data)) = after_size.split_at_checked(size_usize) else {
-    return Ok(None);
-  };
-  let Some(data_end) = size_end.checked_add(size_usize) else {
-    return Ok(None);
-  };
-  match after_data {
-    [b'\r', b'\n', ..] => {
-      let Some(consumed) = data_end.checked_add(2) else {
-        return Ok(None);
-      };
+  match unchecked::split_chunk_data_crlf(after_size, size_usize) {
+    ChunkDataSplit::Complete(data) => {
+      // `size_end + after_size.len() == input.len()` and `size_usize + 2 <= after_size.len()`,
+      // so the sum fits within `input.len()` without overflow.
+      let consumed = size_end.wrapping_add(size_usize).wrapping_add(2);
       Ok(Some(ParsedChunk::Data(ChunkSlice { data, consumed })))
     }
-    [] | [b'\r'] => Ok(None),
-    [b'\r', ..] => Err(malformed(data_end.saturating_add(1), CHUNK_DATA_CRLF)),
-    _ => Err(malformed(data_end, CHUNK_DATA_CRLF)),
+    ChunkDataSplit::Partial => Ok(None),
+    ChunkDataSplit::BadCr => Err(malformed(
+      size_end.saturating_add(size_usize),
+      CHUNK_DATA_CRLF,
+    )),
+    ChunkDataSplit::BadLf => Err(malformed(
+      size_end.saturating_add(size_usize).saturating_add(1),
+      CHUNK_DATA_CRLF,
+    )),
   }
 }
 
@@ -352,9 +348,8 @@ pub fn parse_chunk_trailers_into<'a, 's, const N: usize>(
   match input {
     // 2-byte fast path for the common empty trailer section (`0\r\n\r\n`).
     [b'\r', b'\n', ..] => Ok(Some(ParsedChunkTrailers {
-      block: input.get(..2).unwrap_or_default(),
       consumed: 2,
-      spans: slots.as_slice(),
+      fields: slots.empty_bound(input.get(..2).unwrap_or_default()),
     })),
     [] | [b'\r'] => Ok(None),
     [b'\r', ..] | [b'\n', ..] => Err(malformed(0, BARE_CR_OR_LF)),
@@ -368,15 +363,12 @@ fn parse_chunk_trailers_slow<'a, 's, const N: usize>(
   input: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
 ) -> Result<Option<ParsedChunkTrailers<'a, 's>>, H1Error> {
-  let Some((block, count)) = scan_chunk_trailers(input, slots)? else {
+  let Some(finished) = scan_chunk_trailers(input, slots)? else {
     return Ok(None);
   };
-  let spans = slots.commit(count);
-  Ok(Some(ParsedChunkTrailers {
-    block,
-    consumed: block.len(),
-    spans,
-  }))
+  let consumed = finished.block().len();
+  let fields = finished.commit();
+  Ok(Some(ParsedChunkTrailers { consumed, fields }))
 }
 
 /// Finishes scanning a bounded trailer section after a field-count or
@@ -483,86 +475,49 @@ fn finish_invalid_trailer_line<T>(
 /// Validates every trailer field line (`skip_tchar` + `skip_field_content`)
 /// and records compact 8-byte spans into `slots` without committing `slots`'s
 /// active length.
-fn scan_chunk_trailers<'a, const N: usize>(
+fn scan_chunk_trailers<'a, 's, const N: usize>(
   input: &'a [u8],
-  slots: &mut HeaderSlots<N>,
-) -> Result<Option<(&'a [u8], usize)>, H1Error> {
+  slots: &'s mut HeaderSlots<N>,
+) -> Result<Option<FinishedHead<'a, 's, N>>, H1Error> {
   struct ScanTrailers<'a, 's, const N: usize> {
     input: &'a [u8],
     slots: &'s mut HeaderSlots<N>,
   }
 
-  impl<'a, const N: usize> WithScan for ScanTrailers<'a, '_, N> {
-    type Output = Result<Option<(&'a [u8], usize)>, H1Error>;
+  impl<'a, 's, const N: usize> WithScan for ScanTrailers<'a, 's, N> {
+    type Output = Result<Option<FinishedHead<'a, 's, N>>, H1Error>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let input = self.input;
       let slots = self.slots;
       let max_headers = MAX_HEADERS.min(N);
-      let limit = input.len().min(MAX_HEAD_BYTES);
-      let bounded = input.get(..limit).unwrap_or(input);
-      let slot_buf = slots.spans_mut().get_mut(..max_headers).unwrap_or_default();
-      let mut at = 0usize;
-      let mut rest = bounded;
-      let mut count = 0usize;
+      let mut writer = slots.begin_write(input, MAX_HEAD_BYTES, 0, max_headers);
 
-      while let Some(&first) = rest.first() {
+      while let Some(first) = writer.peek() {
         if first == b'\r' {
-          if rest.get(1) == Some(&b'\n') {
-            let end_of_trailers = at.wrapping_add(2);
-            let Some(block) = input.get(..end_of_trailers) else {
-              return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
-            };
-            return Ok(Some((block, count)));
+          match writer.finish_if_empty_line() {
+            Ok(finished) => return Ok(Some(finished)),
+            Err(EmptyLineOutcome::Partial) => break,
+            Err(EmptyLineOutcome::BareCr(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
           }
-          if rest.len() == 1 {
-            break;
-          }
-          return Err(malformed(at, BARE_CR_OR_LF));
         }
         if first == b'\n' {
-          return Err(malformed(at, BARE_CR_OR_LF));
+          return Err(malformed(writer.pos(), BARE_CR_OR_LF));
         }
-        if count >= max_headers {
-          return finish_overflow_trailer(bounded, input.len(), at, max_headers);
-        }
-
-        let name_len = scan.skip_tchar(rest);
-        let Some((name, [b':', after_colon @ ..])) = rest.split_at_checked(name_len) else {
-          return finish_invalid_trailer_line(bounded, input.len(), at);
-        };
-        if name.is_empty() {
-          return finish_invalid_trailer_line(bounded, input.len(), at);
+        if writer.is_full() {
+          return finish_overflow_trailer(writer.bounded(), input.len(), writer.pos(), max_headers);
         }
 
-        let (lead_ows, val_rest) = swar::split_ows_fast(after_colon);
-        let val_raw_len = scan.skip_field_content(val_rest);
-        let Some((mut value, [b'\r', b'\n', next_rest @ ..])) =
-          val_rest.split_at_checked(val_raw_len)
-        else {
-          return finish_invalid_trailer_line(bounded, input.len(), at);
-        };
-
-        if matches!(value.last(), Some(b' ' | b'\t')) {
-          while let Some((&b, init)) = value.split_last() {
-            if b != b' ' && b != b'\t' {
-              break;
-            }
-            value = init;
-          }
+        if writer
+          .step_strict_line(
+            |rest| scan.skip_tchar(rest),
+            |val_rest| scan.skip_field_content(val_rest),
+          )
+          .is_none()
+        {
+          return finish_invalid_trailer_line(writer.bounded(), input.len(), writer.pos());
         }
-
-        let value_at = at
-          .wrapping_add(name_len)
-          .wrapping_add(1)
-          .wrapping_add(lead_ows);
-        if let Some(slot) = slot_buf.get_mut(count) {
-          *slot = HeaderSpan::from_bounded(at, name_len, value_at, value.len());
-        }
-        count = count.wrapping_add(1);
-        at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
-        rest = next_rest;
       }
 
       if input.len() >= MAX_HEAD_BYTES {
@@ -574,7 +529,7 @@ fn scan_chunk_trailers<'a, const N: usize>(
   }
 
   let task = ScanTrailers { input, slots };
-  if input.len().min(MAX_HEAD_BYTES) < 64 {
+  if input.len().min(MAX_HEAD_BYTES) < 128 {
     swar::dispatch_baseline(task)
   } else {
     swar::dispatch(task)

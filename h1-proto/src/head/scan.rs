@@ -17,6 +17,7 @@
 use super::{
   LineEnd, delimit_line, delimit_line_scan, malformed,
   swar::{self, Scan, WithScan},
+  unchecked::{BoundedCursor, CursorEmptyLine},
   validate_field_line,
   view::HeadView,
 };
@@ -479,73 +480,48 @@ pub(crate) fn scan_head_from_buffer(
         }
       };
 
-      let mut at = start_line_end;
-      let mut rest = bounded.get(start_line_end..).unwrap_or_default();
+      let mut cursor = BoundedCursor::new(input, MAX_HEAD_BYTES, start_line_end);
       let mut field_count: u16 = 0;
       let mut key = KeyFields::default();
 
-      while let Some(&first) = rest.first() {
+      while let Some(first) = cursor.peek() {
         if first == b'\r' {
-          if rest.get(1) == Some(&b'\n') {
-            let end_of_head = at.wrapping_add(2);
-            let Some(block) = input.get(..end_of_head) else {
-              return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
-            };
-            return Ok(Some((
-              end_of_head,
-              HeadView::new(block, start_line_end as u32, field_count, key, None),
-            )));
+          match cursor.check_empty_line_end() {
+            CursorEmptyLine::Done { block, end } => {
+              return Ok(Some((
+                end,
+                HeadView::new(block, start_line_end as u32, field_count, key, None),
+              )));
+            }
+            CursorEmptyLine::Partial => break,
+            CursorEmptyLine::BareCr => return Err(malformed(cursor.pos(), BARE_CR_OR_LF)),
           }
-          if rest.len() == 1 {
-            break;
-          }
-          return Err(malformed(at, BARE_CR_OR_LF));
         }
         if first == b'\n' {
-          return Err(malformed(at, BARE_CR_OR_LF));
+          return Err(malformed(cursor.pos(), BARE_CR_OR_LF));
         }
         if usize::from(field_count) >= MAX_HEADERS {
-          return finish_overflow_from_buffer(bounded, input.len(), at);
+          return finish_overflow_from_buffer(cursor.bounded(), input.len(), cursor.pos());
         }
 
-        let name_len = scan.skip_tchar(rest);
-        let Some((name, [b':', after_colon @ ..])) = rest.split_at_checked(name_len) else {
-          return finish_invalid_from_buffer(bounded, input.len(), at, field_count == 0);
+        let Some(field) = cursor.step_strict_line(
+          |rest| scan.skip_tchar(rest),
+          |val_rest| scan.skip_field_content(val_rest),
+        ) else {
+          return finish_invalid_from_buffer(
+            cursor.bounded(),
+            input.len(),
+            cursor.pos(),
+            field_count == 0,
+          );
         };
-        if name.is_empty() {
-          return finish_invalid_from_buffer(bounded, input.len(), at, field_count == 0);
-        }
-
-        let (lead_ows, val_rest) = swar::split_ows_fast(after_colon);
-        let val_raw_len = scan.skip_field_content(val_rest);
-        let Some((mut value, [b'\r', b'\n', next_rest @ ..])) =
-          val_rest.split_at_checked(val_raw_len)
-        else {
-          return finish_invalid_from_buffer(bounded, input.len(), at, field_count == 0);
-        };
-
-        if matches!(value.last(), Some(b' ' | b'\t')) {
-          while let Some((&b, init)) = value.split_last() {
-            if b != b' ' && b != b'\t' {
-              break;
-            }
-            value = init;
-          }
-        }
-
-        let value_at = at
-          .wrapping_add(name_len)
-          .wrapping_add(1)
-          .wrapping_add(lead_ows);
         record_key_field(
-          name,
-          value,
-          FieldSpan::from_bounded(value_at, value.len()),
+          field.name,
+          field.value,
+          FieldSpan::from_bounded(field.value_at, field.value.len()),
           &mut key,
         );
         field_count = field_count.wrapping_add(1);
-        at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
-        rest = next_rest;
       }
 
       if input.len() >= MAX_HEAD_BYTES {
@@ -555,7 +531,7 @@ pub(crate) fn scan_head_from_buffer(
     }
   }
 
-  if input.len() < 64 {
+  if input.len() < 128 {
     swar::dispatch_baseline(ScanHeadFromBuffer { input })
   } else {
     swar::dispatch(ScanHeadFromBuffer { input })
@@ -610,90 +586,65 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
         LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
       };
 
-      let mut at = start_line_end;
-      let mut rest = head.get(start_line_end..).unwrap_or_default();
+      let mut cursor = BoundedCursor::new(head, MAX_HEAD_BYTES, start_line_end);
       let mut field_count: u16 = 0;
       let mut key = KeyFields::default();
 
       loop {
-        let Some(&first) = rest.first() else {
+        let Some(first) = cursor.peek() else {
           return Err(malformed(
             head.len(),
             "head does not end with an empty line",
           ));
         };
         if first == b'\r' {
-          if rest.get(1) == Some(&b'\n') {
-            let end_of_head = at.wrapping_add(2);
-            if end_of_head != head.len() {
-              return Err(malformed(end_of_head, "trailing bytes after the head"));
+          match cursor.check_empty_line_end() {
+            CursorEmptyLine::Done { end, .. } => {
+              if end != head.len() {
+                return Err(malformed(end, "trailing bytes after the head"));
+              }
+              return Ok(HeadView::new(
+                head,
+                start_line_end as u32,
+                field_count,
+                key,
+                None,
+              ));
             }
-            return Ok(HeadView::new(
-              head,
-              start_line_end as u32,
-              field_count,
-              key,
-              None,
-            ));
+            CursorEmptyLine::Partial => {
+              return Err(malformed(
+                head.len(),
+                "head does not end with an empty line",
+              ));
+            }
+            CursorEmptyLine::BareCr => return Err(malformed(cursor.pos(), BARE_CR_OR_LF)),
           }
-          if rest.len() == 1 {
-            return Err(malformed(
-              head.len(),
-              "head does not end with an empty line",
-            ));
-          }
-          return Err(malformed(at, BARE_CR_OR_LF));
         }
         if first == b'\n' {
-          return Err(malformed(at, BARE_CR_OR_LF));
+          return Err(malformed(cursor.pos(), BARE_CR_OR_LF));
         }
         if usize::from(field_count) >= MAX_HEADERS {
-          return finish_overflow_head_block(head, at);
+          return finish_overflow_head_block(head, cursor.pos());
         }
 
-        let name_len = scan.skip_tchar(rest);
-        let Some((name, [b':', after_colon @ ..])) = rest.split_at_checked(name_len) else {
-          return finish_invalid_head_block(head, at, field_count == 0);
+        let Some(field) = cursor.step_strict_line(
+          |rest| scan.skip_tchar(rest),
+          |val_rest| scan.skip_field_content(val_rest),
+        ) else {
+          return finish_invalid_head_block(head, cursor.pos(), field_count == 0);
         };
-        if name.is_empty() {
-          return finish_invalid_head_block(head, at, field_count == 0);
-        }
-
-        let (lead_ows, val_rest) = swar::split_ows_fast(after_colon);
-        let val_raw_len = scan.skip_field_content(val_rest);
-        let Some((mut value, [b'\r', b'\n', next_rest @ ..])) =
-          val_rest.split_at_checked(val_raw_len)
-        else {
-          return finish_invalid_head_block(head, at, field_count == 0);
-        };
-
-        if matches!(value.last(), Some(b' ' | b'\t')) {
-          while let Some((&b, init)) = value.split_last() {
-            if b != b' ' && b != b'\t' {
-              break;
-            }
-            value = init;
-          }
-        }
-
-        let value_at = at
-          .wrapping_add(name_len)
-          .wrapping_add(1)
-          .wrapping_add(lead_ows);
         record_key_field(
-          name,
-          value,
-          FieldSpan::from_bounded(value_at, value.len()),
+          field.name,
+          field.value,
+          FieldSpan::from_bounded(field.value_at, field.value.len()),
           &mut key,
         );
         field_count = field_count.wrapping_add(1);
-        at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
-        rest = next_rest;
       }
     }
   }
 
-  if head.len() < 64 {
+  if head.len() < 128 {
     swar::dispatch_baseline(ScanHead { head })
   } else {
     swar::dispatch(ScanHead { head })

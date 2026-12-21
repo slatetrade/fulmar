@@ -686,8 +686,10 @@ two recipients that resolve it differently.
   internal `test-no-panic-lie` feature adds one shim with a deliberately
   reachable panic, and CI asserts that building it **fails**. The rest of the
   crate is held by the crate-wide clippy panic-freedom lint wall
-  (`unwrap_used` / `indexing_slicing` / `arithmetic_side_effects` / …) and by
-  `forbid(unsafe_code)`.
+  (`unwrap_used` / `indexing_slicing` / `arithmetic_side_effects` / …), by
+  `deny(unsafe_code)` outside the single allowlisted `head::unchecked` leaf
+  module, and by `miri-gates`, ASan/MSan, Valgrind, and `cargo-fuzz` smoke
+  targets.
 - The parser is checked against `httparse` as a **differential oracle**
   (`tests/differential.rs`): we are never more permissive, and every stricter
   refusal is justified in the file with its RFC citation. The same corpus is

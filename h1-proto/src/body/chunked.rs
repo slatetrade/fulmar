@@ -660,28 +660,7 @@ const HEX_LUT: [u8; 256] = build_hex_lut!(
 /// produces exact diagnostics, offsets, and extension/partial handling.
 #[inline]
 pub(super) fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, &[u8], usize)> {
-  let (&first_byte, mut tail) = input.split_first()?;
-  let mut size = hex_value(first_byte)?;
-  let mut digits = 1usize;
-  loop {
-    let (&byte, next) = tail.split_first()?;
-    if let Some(value) = hex_value(byte) {
-      if digits == MAX_CHUNK_SIZE_DIGITS {
-        return None;
-      }
-      size = (size << 4) | value;
-      digits = digits.wrapping_add(1);
-      tail = next;
-    } else if byte == b'\r' {
-      let (&lf, after_crlf) = next.split_first()?;
-      if lf == b'\n' {
-        return Some((size, after_crlf, digits.wrapping_add(2)));
-      }
-      return None;
-    } else {
-      return None;
-    }
-  }
+  crate::head::unchecked::parse_plain_chunk_size_fast(input, &HEX_LUT)
 }
 
 /// Outlined full RFC 9112 §7.1 chunk-size line parser for partial lines,

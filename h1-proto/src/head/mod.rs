@@ -30,6 +30,7 @@ pub(crate) mod stateless;
 pub(crate) mod status_line;
 pub(crate) mod swar;
 mod target;
+pub(crate) mod unchecked;
 mod version;
 mod view;
 

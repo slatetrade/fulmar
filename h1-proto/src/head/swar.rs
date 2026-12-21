@@ -1,31 +1,11 @@
-//! Pure-safe 64-bit SWAR scanners and lookup tables for HTTP/1.1 head and
+//! 64-bit SWAR / SIMD scanners and lookup tables for HTTP/1.1 head and
 //! chunked-body parsing.
 //!
-//! Every primitive works over borrowed slices using `slice::as_chunks::<8>()`
-//! and `u64::from_le_bytes`, with zero unsafe code, zero indexing, and zero
-//! panicking arithmetic. Little-endian decoding keeps the lowest matching byte
-//! lane in the least-significant bits on every target endianness so
-//! `trailing_zeros() >> 3` always names the exact first matching byte offset.
+//! Low-level pointer-walk SWAR primitives live in `head::unchecked`; this
+//! module owns the lookup tables, SIMD tier dispatch (`memspan`), and
+//! case-insensitive key-field comparisons.
 
-use super::status_line::is_reason_byte;
-
-/// Low bit set in every byte lane of a `u64`.
-const LO: u64 = 0x0101_0101_0101_0101;
-
-/// High bit set in every byte lane of a `u64`.
-const HI: u64 = 0x8080_8080_8080_8080;
-
-/// Lower seven bits set in every byte lane of a `u64`.
-const LOW_7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-
-/// Splat of SP (`0x20`) across all eight byte lanes of a `u64`.
-const SP_SPLAT: u64 = 0x2020_2020_2020_2020;
-
-/// Splat of CR (`0x0D`) across all eight byte lanes of a `u64`.
-const CR_SPLAT: u64 = 0x0D0D_0D0D_0D0D_0D0D;
-
-/// Splat of LF (`0x0A`) across all eight byte lanes of a `u64`.
-const LF_SPLAT: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+use super::unchecked;
 
 /// Builds a 256-entry `[bool; 256]` lookup table from
 /// `crate::grammar::is_token_byte` without slice indexing so the table stays
@@ -90,7 +70,7 @@ const fn is_reg_name_fast_byte(b: u8) -> bool {
 /// Every byte after the leading `/` of an origin-form request-target without
 /// `%` is valid iff every byte belongs to this set: bytes before the first `?`
 /// are `PATH` (a subset of `QUERY`), and the first `?` transitions to `QUERY`.
-const fn is_origin_fast_byte(b: u8) -> bool {
+pub(super) const fn is_origin_fast_byte(b: u8) -> bool {
   is_reg_name_fast_byte(b) || matches!(b, b':' | b'@' | b'/' | b'?')
 }
 
@@ -396,20 +376,6 @@ pub(crate) fn eq_ascii_transfer_encoding(bytes: &[u8]) -> bool {
     })
 }
 
-/// Sets bit 7 of the lowest byte lane in `word` that equals zero and clears
-/// bit 7 of every lane strictly below it.
-#[inline]
-const fn has_zero_byte(word: u64) -> u64 {
-  word.wrapping_sub(LO) & !word & HI
-}
-
-/// Converts a non-zero SWAR bit-7 lane mask into the 0..=7 byte offset of its
-/// lowest matching lane.
-#[inline]
-fn first_lane(mask: u64) -> usize {
-  usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0)
-}
-
 /// Hoisted SIMD dispatch tier (`memspan::Tier` when `feature = "memspan"` is
 /// enabled; zero-sized token otherwise).
 #[derive(Copy, Clone)]
@@ -544,8 +510,8 @@ struct MemspanScan<S>(S);
 impl<S: memspan::Scanner> Scan for MemspanScan<S> {
   #[inline(always)]
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
-    if self.0.kind() == memspan::TierKind::Neon {
-      let Some((prefix, tail)) = bytes.split_first_chunk::<NEON_FIND_BYTE_PEEL>() else {
+    if self.0.kind() != memspan::TierKind::Avx2 {
+      let Some((prefix, tail)) = bytes.split_first_chunk::<FIND_BYTE_PEEL>() else {
         return find_byte_swar(bytes, needle);
       };
       if let Some(pos) = find_byte_swar(prefix, needle) {
@@ -556,7 +522,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       } else {
         self.0.skip_until(tail, needle)?
       };
-      return Some(NEON_FIND_BYTE_PEEL.wrapping_add(pos));
+      return Some(FIND_BYTE_PEEL.wrapping_add(pos));
     }
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return find_byte_swar(bytes, needle);
@@ -579,6 +545,9 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
         self.0.skip_until(tail, *b"\r\n")?
       };
       return Some(NEON_FIND_EOL_PEEL.wrapping_add(pos));
+    }
+    if self.0.kind() == memspan::TierKind::Avx512 && bytes.len() < 64 {
+      return find_cr_or_lf_swar(bytes);
     }
     if bytes.len() < MEMSPAN_SCAN_MIN {
       return find_cr_or_lf_swar(bytes);
@@ -748,25 +717,9 @@ pub(crate) fn dispatch_baseline<F: WithScan>(f: F) -> F::Output {
 }
 
 /// Finds the first occurrence of `needle` in `bytes` using 64-bit SWAR.
-#[inline]
+#[inline(always)]
 pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
-  let splat = u64::from(needle).wrapping_mul(LO);
-  let (chunks, tail) = bytes.as_chunks::<8>();
-  let mut base = 0usize;
-  for chunk in chunks {
-    let mask = has_zero_byte(u64::from_le_bytes(*chunk) ^ splat);
-    if mask != 0 {
-      return Some(base.wrapping_add(first_lane(mask)));
-    }
-    base = base.wrapping_add(8);
-  }
-  for &b in tail {
-    if b == needle {
-      return Some(base);
-    }
-    base = base.wrapping_add(1);
-  }
-  None
+  unchecked::find_byte_swar_fast(bytes, needle)
 }
 
 /// Minimum slice length before byte, CR/LF, token, and field-value scans enter
@@ -787,10 +740,11 @@ const AVX512_FIELD_CONTENT_PEEL: usize = 64;
 #[cfg(feature = "memspan")]
 const TCHAR_LUT_PEEL: usize = 32;
 
-/// Leading bytes peeled through 64-bit SWAR before entering NEON `skip_until`
-/// for single-byte searches (`:` in header lines and `SP` in start lines).
+/// Leading bytes peeled through 64-bit SWAR before entering `skip_until` for
+/// single-byte searches (`:` in header lines and `SP` in start lines) on
+/// non-AVX2 tiers (NEON, AVX-512, SSE2, scalar).
 #[cfg(feature = "memspan")]
-const NEON_FIND_BYTE_PEEL: usize = 32;
+const FIND_BYTE_PEEL: usize = 32;
 
 /// Leading bytes peeled through 64-bit SWAR before entering NEON `skip_until`
 /// for `\r`/`\n` line delimitation, keeping typical 20–48 B HTTP header lines
@@ -847,21 +801,21 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     }
     let baseline = memspan::Tier::baseline();
     if baseline.kind() == memspan::TierKind::Neon {
-      let Some((prefix, tail)) = bytes.split_first_chunk::<NEON_FIND_BYTE_PEEL>() else {
+      let Some((prefix, tail)) = bytes.split_first_chunk::<FIND_BYTE_PEEL>() else {
         return find_byte_swar(bytes, needle);
       };
       if let Some(pos) = find_byte_swar(prefix, needle) {
         return Some(pos);
       }
       if tail.len() < MEMSPAN_SCAN_MIN {
-        return find_byte_swar(tail, needle).map(|pos| NEON_FIND_BYTE_PEEL.wrapping_add(pos));
+        return find_byte_swar(tail, needle).map(|pos| FIND_BYTE_PEEL.wrapping_add(pos));
       }
       return baseline
         .dispatch(FindByteBaseline {
           bytes: tail,
           needle,
         })
-        .map(|pos| NEON_FIND_BYTE_PEEL.wrapping_add(pos));
+        .map(|pos| FIND_BYTE_PEEL.wrapping_add(pos));
     }
     if bytes.len() > MEMSPAN_BASELINE_WINDOW {
       let (head, tail) = bytes
@@ -887,25 +841,9 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
 }
 
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes` using 64-bit SWAR.
-#[inline]
+#[inline(always)]
 fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
-  let (chunks, tail) = bytes.as_chunks::<8>();
-  let mut base = 0usize;
-  for chunk in chunks {
-    let word = u64::from_le_bytes(*chunk);
-    let mask = has_zero_byte(word ^ CR_SPLAT) | has_zero_byte(word ^ LF_SPLAT);
-    if mask != 0 {
-      return Some(base.wrapping_add(first_lane(mask)));
-    }
-    base = base.wrapping_add(8);
-  }
-  for &b in tail {
-    if b == b'\r' || b == b'\n' {
-      return Some(base);
-    }
-    base = base.wrapping_add(1);
-  }
-  None
+  unchecked::find_cr_or_lf_swar_fast(bytes)
 }
 
 /// Returns the leading run length of RFC 9110 §5.5 field-value content bytes
@@ -954,43 +892,9 @@ pub(crate) fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
 /// Validates that every byte in `bytes` is a legal RFC 9110 §5.5 field value
 /// byte (or RFC 9112 §4 reason-phrase byte): `0x09 | 0x20..=0x7E | 0x80..=0xFF`,
 /// using 64-bit SWAR.
-///
-/// Returns the exact offset of the first disallowed byte (`0x00..=0x08`,
-/// `0x0A..=0x1F`, or `0x7F`) on failure. Each 8-byte word check is carry- and
-/// borrow-free across lanes:
-/// - `((low | HI) - 0x20)` clears bit 7 iff `(b & 0x7F) < 0x20` without ever
-///   borrowing from a neighbouring lane;
-/// - `(low + 0x01)` sets bit 7 iff `(b & 0x7F) == 0x7F` without ever carrying
-///   into a neighbouring lane;
-/// - masking with `!word & HI` excludes `obs-text` (`0x80..=0xFF`).
-///
-/// When any lane triggers (either a disallowed byte or the rare HTAB `0x09`),
-/// the 8-byte chunk is inspected byte-by-byte so HTAB passes and the exact
-/// first disallowed offset is returned.
-#[inline]
+#[inline(always)]
 pub(crate) fn validate_field_value_swar(bytes: &[u8]) -> Result<(), usize> {
-  let (chunks, tail) = bytes.as_chunks::<8>();
-  let mut base = 0usize;
-  for chunk in chunks {
-    let word = u64::from_le_bytes(*chunk);
-    let low = word & LOW_7;
-    let flagged = (!((low | HI).wrapping_sub(SP_SPLAT)) | low.wrapping_add(LO)) & !word & HI;
-    if flagged != 0 {
-      for (i, &b) in chunk.iter().enumerate() {
-        if !is_reason_byte(b) {
-          return Err(base.wrapping_add(i));
-        }
-      }
-    }
-    base = base.wrapping_add(8);
-  }
-  for &b in tail {
-    if !is_reason_byte(b) {
-      return Err(base);
-    }
-    base = base.wrapping_add(1);
-  }
-  Ok(())
+  unchecked::validate_field_value_swar_fast(bytes)
 }
 
 /// Validates RFC 9110 §5.5 field-value bytes using a hoisted [`Tier`].
@@ -1045,36 +949,9 @@ pub(crate) fn first_non_token_byte(bytes: &[u8]) -> Option<usize> {
 /// Four-byte unrolled `TCHAR_LUT` scan for field names shorter than
 /// `MEMSPAN_SCAN_MIN` or SWAR-only builds, combining four table lookups per
 /// branch.
-#[inline]
+#[inline(always)]
 fn first_non_token_byte_unrolled(bytes: &[u8]) -> Option<usize> {
-  let (quads, tail) = bytes.as_chunks::<4>();
-  let mut base = 0usize;
-  for &[a, b, c, d] in quads {
-    if !(is_token_byte_fast(a)
-      & is_token_byte_fast(b)
-      & is_token_byte_fast(c)
-      & is_token_byte_fast(d))
-    {
-      if !is_token_byte_fast(a) {
-        return Some(base);
-      }
-      if !is_token_byte_fast(b) {
-        return Some(base.wrapping_add(1));
-      }
-      if !is_token_byte_fast(c) {
-        return Some(base.wrapping_add(2));
-      }
-      return Some(base.wrapping_add(3));
-    }
-    base = base.wrapping_add(4);
-  }
-  for &b in tail {
-    if !is_token_byte_fast(b) {
-      return Some(base);
-    }
-    base = base.wrapping_add(1);
-  }
-  None
+  unchecked::first_non_token_byte_fast(bytes, &TCHAR_LUT)
 }
 
 /// Returns the offset of the first non-`tchar` byte in `bytes`, or `None` if

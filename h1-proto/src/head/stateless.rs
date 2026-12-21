@@ -18,7 +18,7 @@ use core::iter::FusedIterator;
 
 use super::{
   LineEnd, delimit_line, delimit_line_scan, malformed,
-  request_line::{RequestLine, as_str, parse_request_line_body, split_common_method},
+  request_line::{RequestLine, as_str, parse_request_line_body},
   scan::{
     BARE_CR_OR_LF, FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS, MAX_LEADING_EMPTY_LINES,
     record_key_field,
@@ -26,6 +26,10 @@ use super::{
   split_before_sp,
   status_line::{StatusLine, parse_code, parse_status_line_body},
   swar::{self, Scan, WithScan},
+  unchecked::{
+    self, BoundSpans, BoundSpansIter, EmptyLineOutcome, FinishedHead, HeadSpanWriter,
+    MAX_SLOT_HEAD_BYTES, RelaxedStep, SpanStorage,
+  },
   validate_field_line,
   version::{Version, parse_version},
 };
@@ -43,82 +47,6 @@ use crate::{
   validate::{check_response_head_with, has_close_option_key, validate_request_with},
 };
 
-/// Largest head block representable in compact 16-bit [`HeaderSpan`] offsets.
-const MAX_SLOT_HEAD_BYTES: usize = u16::MAX as usize;
-
-/// Compact 8-byte span of one parsed header field within the head block.
-///
-/// Offsets are relative to the start of the head block (after any skipped
-/// leading empty lines). Because every head accepted by this module is bounded
-/// by [`MAX_SLOT_HEAD_BYTES`] (`u16::MAX`), all four coordinates fit in `u16`
-/// without truncation; [`HeaderSpan::from_bounded`] narrows offsets once the
-/// head slice is clamped to [`MAX_SLOT_HEAD_BYTES`].
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) struct HeaderSpan {
-  /// Start offset of the field name within the head block.
-  name_start: u16,
-  /// Byte length of the field name.
-  name_len: u16,
-  /// Start offset of the OWS-trimmed field value within the head block.
-  value_start: u16,
-  /// Byte length of the OWS-trimmed field value.
-  value_len: u16,
-}
-
-impl HeaderSpan {
-  /// Zeroed placeholder used to initialize fixed-capacity [`HeaderSlots`]
-  /// arrays safely without `MaybeUninit`.
-  const EMPTY: Self = Self {
-    name_start: 0,
-    name_len: 0,
-    value_start: 0,
-    value_len: 0,
-  };
-
-  /// Builds a 16-bit span from offsets already bounded by
-  /// [`MAX_SLOT_HEAD_BYTES`] (`u16::MAX`).
-  #[inline(always)]
-  pub(crate) const fn from_bounded(
-    name_start: usize,
-    name_len: usize,
-    value_start: usize,
-    value_len: usize,
-  ) -> Self {
-    Self {
-      name_start: name_start as u16,
-      name_len: name_len as u16,
-      value_start: value_start as u16,
-      value_len: value_len as u16,
-    }
-  }
-
-  /// Resolves the field name slice against `head`.
-  #[inline]
-  fn name_in(self, head: &[u8]) -> Option<&[u8]> {
-    let start = usize::from(self.name_start);
-    let end = start.checked_add(usize::from(self.name_len))?;
-    head.get(start..end)
-  }
-
-  /// Resolves the trimmed field value slice against `head`.
-  #[inline]
-  fn value_in(self, head: &[u8]) -> Option<&[u8]> {
-    let start = usize::from(self.value_start);
-    let end = start.checked_add(usize::from(self.value_len))?;
-    head.get(start..end)
-  }
-
-  /// Resolves both name and value slices against `head`.
-  #[inline]
-  pub(crate) fn field(self, head: &[u8]) -> Option<HeaderField<'_>> {
-    Some(HeaderField {
-      name: self.name_in(head)?,
-      value: self.value_in(head)?,
-    })
-  }
-}
-
-const _: () = assert!(core::mem::size_of::<HeaderSpan>() == 8);
 const _: () = assert!(MAX_HEAD_BYTES <= MAX_SLOT_HEAD_BYTES);
 const _: () = assert!(core::mem::size_of::<HeaderSlots<MAX_HEADERS>>() <= 520);
 
@@ -126,8 +54,9 @@ const _: () = assert!(core::mem::size_of::<HeaderSlots<MAX_HEADERS>>() <= 520);
 ///
 /// Stores up to `N` compact 8-byte spans (512 bytes of span storage at the
 /// default `N = MAX_HEADERS`, versus 2,048 bytes for `[(&str, &[u8]); 64]`),
-/// initialized safely in `const fn` with zero heap allocation and no lifetime
-/// tied to any input buffer.
+/// backed by uninitialized storage inside `head::unchecked` so
+/// [`HeaderSlots::new`] performs zero stack zero-fill in `const fn` with zero
+/// heap allocation and no lifetime tied to any input buffer.
 ///
 /// Allocate once and reuse across requests: [`clear`](Self::clear) is a single
 /// length store, and [`parse_request_head_into`] / [`parse_response_head_into`]
@@ -135,8 +64,7 @@ const _: () = assert!(core::mem::size_of::<HeaderSlots<MAX_HEADERS>>() <= 520);
 /// `Err(_)` outcome.
 #[derive(Clone)]
 pub struct HeaderSlots<const N: usize = MAX_HEADERS> {
-  spans: [HeaderSpan; N],
-  len: usize,
+  storage: SpanStorage<N>,
 }
 
 impl<const N: usize> HeaderSlots<N> {
@@ -145,8 +73,7 @@ impl<const N: usize> HeaderSlots<N> {
   #[must_use]
   pub const fn new() -> Self {
     Self {
-      spans: [HeaderSpan::EMPTY; N],
-      len: 0,
+      storage: SpanStorage::new(),
     }
   }
 
@@ -162,40 +89,44 @@ impl<const N: usize> HeaderSlots<N> {
   #[inline]
   #[must_use]
   pub const fn len(&self) -> usize {
-    self.len
+    self.storage.len()
   }
 
   /// Returns `true` when no header fields are currently stored.
   #[inline]
   #[must_use]
   pub const fn is_empty(&self) -> bool {
-    self.len == 0
+    self.storage.len() == 0
   }
 
   /// Resets the stored header count to zero in O(1) (a single store).
   #[inline]
   pub const fn clear(&mut self) {
-    self.len = 0;
+    self.storage.clear();
   }
 
-  /// The populated prefix of header spans.
-  #[inline]
-  pub(crate) fn as_slice(&self) -> &[HeaderSpan] {
-    self.spans.get(..self.len).unwrap_or_default()
+  /// Begins a transactional bounded scan into this slot buffer.
+  #[inline(always)]
+  pub(crate) fn begin_write<'a, 's>(
+    &'s mut self,
+    region: &'a [u8],
+    max_head_bytes: usize,
+    start_line_end: usize,
+    max_headers: usize,
+  ) -> HeadSpanWriter<'a, 's, N> {
+    HeadSpanWriter::new(
+      &mut self.storage,
+      region,
+      max_head_bytes,
+      start_line_end,
+      max_headers,
+    )
   }
 
-  /// Mutable view over the underlying span array for crate-internal parsers.
-  #[inline]
-  pub(crate) fn spans_mut(&mut self) -> &mut [HeaderSpan] {
-    &mut self.spans
-  }
-
-  /// Commits `len` populated spans (clamped to `N`) and returns them as a
-  /// shared slice.
-  #[inline]
-  pub(crate) fn commit(&mut self, len: usize) -> &[HeaderSpan] {
-    self.len = len.min(N);
-    self.as_slice()
+  /// Returns an empty [`BoundSpans`] borrowing this cleared slot buffer.
+  #[inline(always)]
+  pub(crate) fn empty_bound<'a, 's>(&'s self, head: &'a [u8]) -> BoundSpans<'a, 's> {
+    self.storage.empty_bound(head)
   }
 }
 
@@ -209,7 +140,7 @@ impl<const N: usize> Default for HeaderSlots<N> {
 impl<const N: usize> core::fmt::Debug for HeaderSlots<N> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("HeaderSlots")
-      .field("len", &self.len)
+      .field("len", &self.storage.len())
       .field("capacity", &N)
       .finish_non_exhaustive()
   }
@@ -452,6 +383,12 @@ pub struct HeaderField<'a> {
 }
 
 impl<'a> HeaderField<'a> {
+  /// Constructs a borrowed field from pre-resolved slices.
+  #[inline(always)]
+  pub(super) const fn from_parts(name: &'a [u8], value: &'a [u8]) -> Self {
+    Self { name, value }
+  }
+
   /// Raw field-name bytes, returned directly in O(1) without UTF-8 scanning.
   #[inline]
   #[must_use]
@@ -496,16 +433,14 @@ impl core::fmt::Debug for HeaderField<'_> {
 /// re-scanning the wire buffer.
 #[derive(Clone)]
 pub struct ParsedHeaders<'a, 's> {
-  head: &'a [u8],
-  spans: core::slice::Iter<'s, HeaderSpan>,
+  inner: BoundSpansIter<'a, 's>,
 }
 
 impl<'a, 's> ParsedHeaders<'a, 's> {
   #[inline]
-  pub(crate) fn new(head: &'a [u8], spans: &'s [HeaderSpan]) -> Self {
+  pub(crate) fn from_bound(fields: BoundSpans<'a, 's>) -> Self {
     Self {
-      head,
-      spans: spans.iter(),
+      inner: fields.iter(),
     }
   }
 }
@@ -515,22 +450,19 @@ impl<'a> Iterator for ParsedHeaders<'a, '_> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    let span = *self.spans.next()?;
-    span.field(self.head)
+    self.inner.next()
   }
 
   #[inline]
   fn size_hint(&self) -> (usize, Option<usize>) {
-    let len = self.spans.len();
-    (len, Some(len))
+    self.inner.size_hint()
   }
 }
 
 impl DoubleEndedIterator for ParsedHeaders<'_, '_> {
   #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
-    let span = *self.spans.next_back()?;
-    span.field(self.head)
+    self.inner.next_back()
   }
 }
 
@@ -541,58 +473,9 @@ impl core::fmt::Debug for ParsedHeaders<'_, '_> {
   /// Prints the block length and remaining header count; never raw head bytes.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("ParsedHeaders")
-      .field("head_len", &self.head.len())
-      .field("remaining", &self.spans.len())
+      .field("head_len", &self.inner.head_len())
+      .field("remaining", &self.inner.remaining())
       .finish_non_exhaustive()
-  }
-}
-
-/// Iterator over matching header values for [`ParsedRequestHead::header_all`]
-/// and [`ParsedResponseHead::header_all`].
-///
-/// Compares the stored `name_len` against the target name before slicing the
-/// input buffer so non-matching fields skip memory reads into `head`.
-#[derive(Clone)]
-pub(crate) struct MatchingSlotHeaders<'a, 's, 'n> {
-  head: &'a [u8],
-  spans: core::slice::Iter<'s, HeaderSpan>,
-  needle: &'n [u8],
-}
-
-impl<'a> Iterator for MatchingSlotHeaders<'a, '_, '_> {
-  type Item = &'a [u8];
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    let needle_len = self.needle.len();
-    for span in self.spans.by_ref() {
-      if usize::from(span.name_len) != needle_len {
-        continue;
-      }
-      if let Some(name) = span.name_in(self.head)
-        && name.eq_ignore_ascii_case(self.needle)
-      {
-        return span.value_in(self.head);
-      }
-    }
-    None
-  }
-}
-
-impl FusedIterator for MatchingSlotHeaders<'_, '_, '_> {}
-
-/// Yields every value in `spans` whose field name matches `needle` ASCII
-/// case-insensitively, without re-scanning the wire block.
-#[inline]
-pub(crate) fn matching_span_values<'a, 's, 'n>(
-  head: &'a [u8],
-  spans: &'s [HeaderSpan],
-  needle: &'n str,
-) -> MatchingSlotHeaders<'a, 's, 'n> {
-  MatchingSlotHeaders {
-    head,
-    spans: spans.iter(),
-    needle: needle.as_bytes(),
   }
 }
 
@@ -603,10 +486,9 @@ pub(crate) fn matching_span_values<'a, 's, 'n>(
 /// field without re-scanning the input buffer.
 #[derive(Copy, Clone)]
 pub struct ParsedRequestHead<'a, 's> {
-  head: &'a [u8],
   consumed: usize,
   request_line: RequestLine<'a>,
-  spans: &'s [HeaderSpan],
+  fields: BoundSpans<'a, 's>,
 }
 
 impl<'a, 's> ParsedRequestHead<'a, 's> {
@@ -629,7 +511,7 @@ impl<'a, 's> ParsedRequestHead<'a, 's> {
   #[inline]
   #[must_use]
   pub const fn header_count(&self) -> usize {
-    self.spans.len()
+    self.fields.len()
   }
 
   /// Returns the `index`-th header field in arrival order in O(1), or `None`
@@ -637,7 +519,7 @@ impl<'a, 's> ParsedRequestHead<'a, 's> {
   #[inline]
   #[must_use]
   pub fn get(&self, index: usize) -> Option<HeaderField<'a>> {
-    self.spans.get(index).and_then(|span| span.field(self.head))
+    self.fields.get(index)
   }
 
   /// O(1) slice-indexed iterator over all parsed header fields in arrival
@@ -645,7 +527,7 @@ impl<'a, 's> ParsedRequestHead<'a, 's> {
   #[inline]
   #[must_use]
   pub fn headers(&self) -> ParsedHeaders<'a, 's> {
-    ParsedHeaders::new(self.head, self.spans)
+    ParsedHeaders::from_bound(self.fields)
   }
 
   /// Returns the first value whose field name matches `name` ASCII
@@ -663,11 +545,7 @@ impl<'a, 's> ParsedRequestHead<'a, 's> {
     &self,
     name: &'n str,
   ) -> impl Iterator<Item = &'a [u8]> + Clone + use<'a, 's, 'n> {
-    MatchingSlotHeaders {
-      head: self.head,
-      spans: self.spans.iter(),
-      needle: name.as_bytes(),
-    }
+    self.fields.matching(name.as_bytes())
   }
 }
 
@@ -678,7 +556,7 @@ impl core::fmt::Debug for ParsedRequestHead<'_, '_> {
     f.debug_struct("ParsedRequestHead")
       .field("consumed", &self.consumed)
       .field("request_line", &self.request_line)
-      .field("header_count", &self.spans.len())
+      .field("header_count", &self.fields.len())
       .finish_non_exhaustive()
   }
 }
@@ -691,10 +569,9 @@ impl core::fmt::Debug for ParsedRequestHead<'_, '_> {
 /// field without re-scanning the input buffer.
 #[derive(Copy, Clone)]
 pub struct ParsedResponseHead<'a, 's> {
-  head: &'a [u8],
   consumed: usize,
   status_line: StatusLine<'a>,
-  spans: &'s [HeaderSpan],
+  fields: BoundSpans<'a, 's>,
 }
 
 impl<'a, 's> ParsedResponseHead<'a, 's> {
@@ -717,7 +594,7 @@ impl<'a, 's> ParsedResponseHead<'a, 's> {
   #[inline]
   #[must_use]
   pub const fn header_count(&self) -> usize {
-    self.spans.len()
+    self.fields.len()
   }
 
   /// Returns the `index`-th header field in arrival order in O(1), or `None`
@@ -725,7 +602,7 @@ impl<'a, 's> ParsedResponseHead<'a, 's> {
   #[inline]
   #[must_use]
   pub fn get(&self, index: usize) -> Option<HeaderField<'a>> {
-    self.spans.get(index).and_then(|span| span.field(self.head))
+    self.fields.get(index)
   }
 
   /// O(1) slice-indexed iterator over all parsed header fields in arrival
@@ -733,7 +610,7 @@ impl<'a, 's> ParsedResponseHead<'a, 's> {
   #[inline]
   #[must_use]
   pub fn headers(&self) -> ParsedHeaders<'a, 's> {
-    ParsedHeaders::new(self.head, self.spans)
+    ParsedHeaders::from_bound(self.fields)
   }
 
   /// Returns the first value whose field name matches `name` ASCII
@@ -751,11 +628,7 @@ impl<'a, 's> ParsedResponseHead<'a, 's> {
     &self,
     name: &'n str,
   ) -> impl Iterator<Item = &'a [u8]> + Clone + use<'a, 's, 'n> {
-    MatchingSlotHeaders {
-      head: self.head,
-      spans: self.spans.iter(),
-      needle: name.as_bytes(),
-    }
+    self.fields.matching(name.as_bytes())
   }
 }
 
@@ -766,7 +639,7 @@ impl core::fmt::Debug for ParsedResponseHead<'_, '_> {
     f.debug_struct("ParsedResponseHead")
       .field("consumed", &self.consumed)
       .field("status_line", &self.status_line)
-      .field("header_count", &self.spans.len())
+      .field("header_count", &self.fields.len())
       .finish_non_exhaustive()
   }
 }
@@ -870,15 +743,29 @@ pub fn parse_response_head_into<'a, 's, const N: usize>(
   }
 }
 
-/// Skips up to `max_lines` leading CRLF pairs before a request-line.
+/// Skips up to `max_lines` leading CRLF pairs before a request-line, returning
+/// `(skipped_bytes, remaining_region)` without re-slicing on the common 0-skip
+/// fast path.
 ///
 /// When `max_lines == 0`, skips nothing so any leading CRLF is rejected as an
 /// empty start-line.
-#[inline]
-fn skip_leading_empty_lines_capped(input: &[u8], max_lines: usize) -> Result<usize, H1Error> {
+#[inline(always)]
+fn skip_leading_empty_lines_capped(
+  input: &[u8],
+  max_lines: usize,
+) -> Result<(usize, &[u8]), H1Error> {
   if input.first() != Some(&b'\r') || max_lines == 0 {
-    return Ok(0);
+    return Ok((0, input));
   }
+  skip_leading_empty_lines_slow(input, max_lines)
+}
+
+#[cold]
+#[inline(never)]
+fn skip_leading_empty_lines_slow(
+  input: &[u8],
+  max_lines: usize,
+) -> Result<(usize, &[u8]), H1Error> {
   let mut at = 0usize;
   let mut lines = 0usize;
   while input
@@ -891,7 +778,7 @@ fn skip_leading_empty_lines_capped(input: &[u8], max_lines: usize) -> Result<usi
     }
     at = at.saturating_add(2);
   }
-  Ok(at)
+  Ok((at, input.get(at..).unwrap_or_default()))
 }
 
 /// Finishes scanning a head after a field-syntax or header-count violation so
@@ -998,26 +885,24 @@ fn finish_invalid_strict_line<T>(
 }
 
 /// Outcome of scanning a complete head block in strict mode.
-struct ScannedStrict<'a> {
-  block: &'a [u8],
-  start_line_body: &'a [u8],
-  start_line_end: usize,
+struct ScannedStrict<'a, 's, const N: usize> {
+  finished: FinishedHead<'a, 's, N>,
   fast_start_line: bool,
-  field_count: usize,
   key: KeyFields,
 }
 
 /// Single-pass strict head scan: advances one cursor across the remaining head
 /// buffer inside a single entered SIMD region, reading every header byte at
 /// most once (`skip_tchar` for field names, `skip_field_content` to validate
-/// field values and locate `\r\n` simultaneously), records compact spans into
-/// `slots.spans`, and folds `KeyFields`. Does not update `slots.len`.
-fn scan_head_strict<'a, const N: usize, const IS_RESPONSE: bool>(
+/// field values and locate `\r\n` simultaneously), records compact spans via
+/// `HeadSpanWriter`, and folds `KeyFields`. Leaves `slots.len == 0` until the
+/// caller commits after semantic validation.
+fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   region: &'a [u8],
-  slots: &mut HeaderSlots<N>,
+  slots: &'s mut HeaderSlots<N>,
   max_head_bytes: usize,
   max_headers: usize,
-) -> Result<Option<ScannedStrict<'a>>, H1Error> {
+) -> Result<Option<ScannedStrict<'a, 's, N>>, H1Error> {
   struct ScanHeadStrict<'a, 's, const N: usize, const IS_RESPONSE: bool> {
     region: &'a [u8],
     slots: &'s mut HeaderSlots<N>,
@@ -1025,10 +910,10 @@ fn scan_head_strict<'a, const N: usize, const IS_RESPONSE: bool>(
     max_headers: usize,
   }
 
-  impl<'a, const N: usize, const IS_RESPONSE: bool> WithScan
-    for ScanHeadStrict<'a, '_, N, IS_RESPONSE>
+  impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
+    for ScanHeadStrict<'a, 's, N, IS_RESPONSE>
   {
-    type Output = Result<Option<ScannedStrict<'a>>, H1Error>;
+    type Output = Result<Option<ScannedStrict<'a, 's, N>>, H1Error>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
@@ -1061,85 +946,54 @@ fn scan_head_strict<'a, const N: usize, const IS_RESPONSE: bool>(
           }
         };
 
-      let slot_buf = slots.spans.get_mut(..max_headers).unwrap_or_default();
-      let mut at = start_line_end;
-      let mut rest = bounded.get(start_line_end..).unwrap_or_default();
-      let mut count = 0usize;
+      let mut writer = slots.begin_write(region, max_head_bytes, start_line_end, max_headers);
       let mut key = KeyFields::default();
 
-      while let Some(&first) = rest.first() {
+      while let Some(first) = writer.peek() {
         if first == b'\r' {
-          if rest.get(1) == Some(&b'\n') {
-            let end_of_head = at.wrapping_add(2);
-            let Some(block) = region.get(..end_of_head) else {
-              return Err(H1Error::HeadTooLarge(max_head_bytes));
-            };
-            let start_line_body = block
-              .get(..start_line_end.wrapping_sub(2))
-              .unwrap_or_default();
-            return Ok(Some(ScannedStrict {
-              block,
-              start_line_body,
-              start_line_end,
-              fast_start_line,
-              field_count: count,
-              key,
-            }));
+          match writer.finish_if_empty_line() {
+            Ok(finished) => {
+              return Ok(Some(ScannedStrict {
+                finished,
+                fast_start_line,
+                key,
+              }));
+            }
+            Err(EmptyLineOutcome::Partial) => break,
+            Err(EmptyLineOutcome::BareCr(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
           }
-          if rest.len() == 1 {
-            break;
-          }
-          return Err(malformed(at, BARE_CR_OR_LF));
         }
         if first == b'\n' {
-          return Err(malformed(at, BARE_CR_OR_LF));
+          return Err(malformed(writer.pos(), BARE_CR_OR_LF));
         }
-        if count >= max_headers {
-          return finish_overflow_head(bounded, region.len(), max_head_bytes, at, max_headers);
+        if writer.is_full() {
+          return finish_overflow_head(
+            writer.bounded(),
+            region.len(),
+            max_head_bytes,
+            writer.pos(),
+            max_headers,
+          );
         }
 
-        let name_len = scan.skip_tchar(rest);
-        let Some((name, [b':', after_colon @ ..])) = rest.split_at_checked(name_len) else {
-          return finish_invalid_strict_line(bounded, region.len(), max_head_bytes, at, count == 0);
+        let Some(field) = writer.step_strict_line(
+          |rest| scan.skip_tchar(rest),
+          |val_rest| scan.skip_field_content(val_rest),
+        ) else {
+          return finish_invalid_strict_line(
+            writer.bounded(),
+            region.len(),
+            max_head_bytes,
+            writer.pos(),
+            writer.written() == 0,
+          );
         };
-        if name.is_empty() {
-          return finish_invalid_strict_line(bounded, region.len(), max_head_bytes, at, count == 0);
-        }
-
-        let (lead_ows, val_rest) = swar::split_ows_fast(after_colon);
-        let val_raw_len = scan.skip_field_content(val_rest);
-        let Some((mut value, [b'\r', b'\n', next_rest @ ..])) =
-          val_rest.split_at_checked(val_raw_len)
-        else {
-          return finish_invalid_strict_line(bounded, region.len(), max_head_bytes, at, count == 0);
-        };
-
-        if matches!(value.last(), Some(b' ' | b'\t')) {
-          while let Some((&b, init)) = value.split_last() {
-            if b != b' ' && b != b'\t' {
-              break;
-            }
-            value = init;
-          }
-        }
-
-        let value_at = at
-          .wrapping_add(name_len)
-          .wrapping_add(1)
-          .wrapping_add(lead_ows);
-        let val_len = value.len();
-        if let Some(slot) = slot_buf.get_mut(count) {
-          *slot = HeaderSpan::from_bounded(at, name_len, value_at, val_len);
-        }
         record_key_field(
-          name,
-          value,
-          FieldSpan::from_bounded(value_at, val_len),
+          field.name,
+          field.value,
+          FieldSpan::from_bounded(field.value_at, field.value.len()),
           &mut key,
         );
-        count = count.wrapping_add(1);
-        at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
-        rest = next_rest;
       }
 
       if region.len() >= max_head_bytes {
@@ -1156,7 +1010,7 @@ fn scan_head_strict<'a, const N: usize, const IS_RESPONSE: bool>(
     max_head_bytes,
     max_headers,
   };
-  if region.len().min(max_head_bytes) < 64 {
+  if region.len().min(max_head_bytes) < 128 {
     swar::dispatch_baseline(task)
   } else {
     swar::dispatch(task)
@@ -1169,8 +1023,7 @@ fn parse_request_head_strict<'a, 's, const N: usize>(
   slots: &'s mut HeaderSlots<N>,
   options: ParseOptions,
 ) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
-  let skip = skip_leading_empty_lines_capped(input, options.leading_empty_lines)?;
-  let region = input.get(skip..).unwrap_or_default();
+  let (skip, region) = skip_leading_empty_lines_capped(input, options.leading_empty_lines)?;
   let max_headers = options.max_headers.min(N);
 
   let Some(scanned) =
@@ -1179,39 +1032,38 @@ fn parse_request_head_strict<'a, 's, const N: usize>(
     return Ok(None);
   };
 
+  let block = scanned.finished.block();
+  let start_line_end = scanned.finished.start_line_end();
   let request_line = if scanned.fast_start_line
-    && let (Some(method_bytes), Some(slash)) = (scanned.block.get(..3), scanned.block.get(4..5))
-    && let (Ok(method), Ok(path_and_query)) = (
-      core::str::from_utf8(method_bytes),
-      core::str::from_utf8(slash),
-    ) {
+    && let Some((method, path_and_query)) = unchecked::match_get_root_h11(block)
+  {
     RequestLine {
       method,
       target: Target::Origin { path_and_query },
       version: Version::Http11,
     }
   } else {
-    parse_request_line_body(scanned.start_line_body)?
+    parse_request_line_body(scanned.finished.start_line_body())?
   };
-  let populated = slots.spans.get(..scanned.field_count).unwrap_or_default();
+  let populated = scanned.finished.as_bound_spans();
   let (framing, _directives) = validate_request_with(
     &request_line,
-    scanned.start_line_end,
+    start_line_end,
     &scanned.key,
-    |span| span.value_in(scanned.block),
-    || matching_span_values(scanned.block, populated, "transfer-encoding"),
-    || matching_span_values(scanned.block, populated, "content-length"),
+    |span| span.value_in(block),
+    || populated.matching(b"transfer-encoding"),
+    || populated.matching(b"content-length"),
   )?;
   if request_line.method == CONNECT {
     check_connect_request_head(&request_line, framing, &scanned.key)?;
   }
 
-  slots.len = scanned.field_count;
+  let consumed = skip.saturating_add(block.len());
+  let fields = scanned.finished.commit();
   Ok(Some(ParsedRequestHead {
-    head: scanned.block,
-    consumed: skip.saturating_add(scanned.block.len()),
+    consumed,
     request_line,
-    spans: slots.as_slice(),
+    fields,
   }))
 }
 
@@ -1229,8 +1081,9 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
     return Ok(None);
   };
 
+  let block = scanned.finished.block();
   let status_line = if scanned.fast_start_line
-    && let Some(reason) = scanned.block.get(13..15)
+    && let Some(reason) = unchecked::match_http11_200_ok_reason(block)
   {
     StatusLine {
       version: Version::Http11,
@@ -1238,21 +1091,21 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
       reason,
     }
   } else {
-    parse_status_line_body(scanned.start_line_body)?
+    parse_status_line_body(scanned.finished.start_line_body())?
   };
   let (req_method_head, req_connect) = match options.response_context {
     ResponseContext::Ordinary => (false, false),
     ResponseContext::Head => (true, false),
     ResponseContext::Connect => (false, true),
   };
-  let populated = slots.spans.get(..scanned.field_count).unwrap_or_default();
+  let populated = scanned.finished.as_bound_spans();
   let _ = check_response_head_with(
     &status_line,
     &scanned.key,
     req_method_head,
     req_connect,
-    |span| span.value_in(scanned.block),
-    || matching_span_values(scanned.block, populated, "content-length"),
+    |span| span.value_in(block),
+    || populated.matching(b"content-length"),
   )?;
   if status_line.code == SWITCHING_PROTOCOLS {
     if req_connect {
@@ -1261,10 +1114,7 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
     if has_close_option_key(&scanned.key) {
       return Err(H1Error::Framing(SWITCH_AFTER_CLOSE));
     }
-    if !names_a_protocol_with(
-      &scanned.key,
-      matching_span_values(scanned.block, populated, "upgrade"),
-    ) {
+    if !names_a_protocol_with(&scanned.key, populated.matching(b"upgrade")) {
       return Err(H1Error::Framing(SWITCH_NEEDS_BOTH_HALVES));
     }
   } else if req_connect
@@ -1274,21 +1124,19 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
     return Err(H1Error::Framing(SWITCH_AFTER_CLOSE));
   }
 
-  slots.len = scanned.field_count;
+  let consumed = block.len();
+  let fields = scanned.finished.commit();
   Ok(Some(ParsedResponseHead {
-    head: scanned.block,
-    consumed: scanned.block.len(),
+    consumed,
     status_line,
-    spans: slots.as_slice(),
+    fields,
   }))
 }
 
 /// Outcome of scanning a complete head block in relaxed mode.
-struct ScannedRelaxed<'a> {
-  block: &'a [u8],
-  start_line_body: &'a [u8],
+struct ScannedRelaxed<'a, 's, const N: usize> {
+  finished: FinishedHead<'a, 's, N>,
   fast_start_line: bool,
-  field_count: usize,
 }
 
 /// Cold handler for a relaxed field line beginning with SP or HTAB: delimits
@@ -1340,16 +1188,16 @@ fn finish_invalid_relaxed_obs_fold<T>(
 }
 
 /// Single-pass relaxed head scan: delimits each CRLF line inside one entered
-/// SIMD region so the loop-carried cursor advance (`at -> next_at`) depends
+/// SIMD region so the loop-carried cursor advance (`pos -> next_pos`) depends
 /// only on a single `\r\n` search while field-colon lookup, leaf-inline OWS
 /// trimming, and span recording overlap out of order across headers without
-/// spilling live slices or slot pointers across SIMD calls.
-fn scan_head_relaxed<'a, const N: usize, const IS_RESPONSE: bool>(
+/// redundant bounds checks or register spills.
+fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   region: &'a [u8],
-  slots: &mut HeaderSlots<N>,
+  slots: &'s mut HeaderSlots<N>,
   max_head_bytes: usize,
   max_headers: usize,
-) -> Result<Option<ScannedRelaxed<'a>>, H1Error> {
+) -> Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error> {
   struct ScanHeadRelaxed<'a, 's, const N: usize, const IS_RESPONSE: bool> {
     region: &'a [u8],
     slots: &'s mut HeaderSlots<N>,
@@ -1357,10 +1205,10 @@ fn scan_head_relaxed<'a, const N: usize, const IS_RESPONSE: bool>(
     max_headers: usize,
   }
 
-  impl<'a, const N: usize, const IS_RESPONSE: bool> WithScan
-    for ScanHeadRelaxed<'a, '_, N, IS_RESPONSE>
+  impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
+    for ScanHeadRelaxed<'a, 's, N, IS_RESPONSE>
   {
-    type Output = Result<Option<ScannedRelaxed<'a>>, H1Error>;
+    type Output = Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
@@ -1393,129 +1241,88 @@ fn scan_head_relaxed<'a, const N: usize, const IS_RESPONSE: bool>(
           }
         };
 
-      let slot_buf = slots.spans.get_mut(..max_headers).unwrap_or_default();
-      let mut at = start_line_end;
-      let mut count = 0usize;
+      let mut writer = slots.begin_write(region, max_head_bytes, start_line_end, max_headers);
 
-      while let Some(rest) = bounded.get(at..) {
-        let Some(&first) = rest.first() else {
-          break;
-        };
+      while let Some(first) = writer.peek() {
         if first <= b' ' {
           if first == b'\r' {
-            if rest.get(1) == Some(&b'\n') {
-              let end_of_head = at.wrapping_add(2);
-              let Some(block) = region.get(..end_of_head) else {
-                return Err(H1Error::HeadTooLarge(max_head_bytes));
-              };
-              let start_line_body = block
-                .get(..start_line_end.wrapping_sub(2))
-                .unwrap_or_default();
-              return Ok(Some(ScannedRelaxed {
-                block,
-                start_line_body,
-                fast_start_line,
-                field_count: count,
-              }));
+            match writer.finish_if_empty_line() {
+              Ok(finished) => {
+                return Ok(Some(ScannedRelaxed {
+                  finished,
+                  fast_start_line,
+                }));
+              }
+              Err(EmptyLineOutcome::Partial) => break,
+              Err(EmptyLineOutcome::BareCr(at)) => return Err(malformed(at, BARE_CR_OR_LF)),
             }
-            if rest.len() == 1 {
-              break;
-            }
-            return Err(malformed(at, BARE_CR_OR_LF));
           }
           if first == b'\n' {
-            return Err(malformed(at, BARE_CR_OR_LF));
+            return Err(malformed(writer.pos(), BARE_CR_OR_LF));
           }
           if first == b' ' || first == b'\t' {
             return finish_invalid_relaxed_obs_fold(
-              bounded,
+              writer.bounded(),
               region.len(),
               max_head_bytes,
-              at,
-              count == 0,
-              count >= max_headers,
+              writer.pos(),
+              writer.written() == 0,
+              writer.is_full(),
               max_headers,
             );
           }
         }
 
-        let Some(cr) = scan.find_cr_or_lf(rest) else {
+        let Some(cr) = scan.find_cr_or_lf(writer.remaining()) else {
           break;
         };
-        if !matches!(rest.get(cr..), Some([b'\r', b'\n', ..])) {
-          if rest.get(cr..) == Some(b"\r".as_slice()) {
-            break;
+        match writer.step_relaxed_line(cr, |body| scan.find_byte(body, b':')) {
+          RelaxedStep::Ok => {}
+          RelaxedStep::Partial => break,
+          RelaxedStep::Bare(offset) => return Err(malformed(offset, BARE_CR_OR_LF)),
+          RelaxedStep::Overflow { next_pos } => {
+            return defer_head_error(
+              writer.bounded(),
+              region.len(),
+              max_head_bytes,
+              next_pos,
+              H1Error::TooManyHeaders(max_headers),
+            );
           }
-          return Err(malformed(at.saturating_add(cr), BARE_CR_OR_LF));
-        }
-
-        let body = rest.get(..cr).unwrap_or_default();
-        let next_at = at.wrapping_add(cr).wrapping_add(2);
-        if count >= max_headers {
-          return defer_head_error(
-            bounded,
-            region.len(),
-            max_head_bytes,
-            next_at,
-            H1Error::TooManyHeaders(max_headers),
-          );
-        }
-
-        let Some(colon) = scan.find_byte(body, b':') else {
-          return defer_head_error(
-            bounded,
-            region.len(),
-            max_head_bytes,
-            next_at,
-            malformed(at.saturating_add(body.len()), "field line has no colon"),
-          );
-        };
-        let Some((name, [b':', raw @ ..])) = body.split_at_checked(colon) else {
-          return defer_head_error(
-            bounded,
-            region.len(),
-            max_head_bytes,
-            next_at,
-            malformed(at.saturating_add(body.len()), "field line has no colon"),
-          );
-        };
-        let Some((&last_name, _)) = name.split_last() else {
-          return defer_head_error(
-            bounded,
-            region.len(),
-            max_head_bytes,
-            next_at,
-            malformed(at, "empty field name"),
-          );
-        };
-        if last_name == b' ' || last_name == b'\t' {
-          return defer_head_error(
-            bounded,
-            region.len(),
-            max_head_bytes,
-            next_at,
-            malformed(
-              at.saturating_add(colon).saturating_sub(1),
-              "whitespace between the field name and colon",
-            ),
-          );
-        }
-
-        let (lead, mut trimmed) = swar::split_ows_fast(raw);
-        if matches!(trimmed.last(), Some(b' ' | b'\t')) {
-          while let Some((&b, init)) = trimmed.split_last() {
-            if b != b' ' && b != b'\t' {
-              break;
-            }
-            trimmed = init;
+          RelaxedStep::NoColon {
+            line_end_at,
+            next_pos,
+          } => {
+            return defer_head_error(
+              writer.bounded(),
+              region.len(),
+              max_head_bytes,
+              next_pos,
+              malformed(line_end_at, "field line has no colon"),
+            );
+          }
+          RelaxedStep::EmptyName {
+            line_start,
+            next_pos,
+          } => {
+            return defer_head_error(
+              writer.bounded(),
+              region.len(),
+              max_head_bytes,
+              next_pos,
+              malformed(line_start, "empty field name"),
+            );
+          }
+          RelaxedStep::WhitespaceBeforeColon { ws_at, next_pos } => {
+            return defer_head_error(
+              writer.bounded(),
+              region.len(),
+              max_head_bytes,
+              next_pos,
+              malformed(ws_at, "whitespace between the field name and colon"),
+            );
           }
         }
-        let value_at = at.wrapping_add(colon).wrapping_add(1).wrapping_add(lead);
-        if let Some(slot) = slot_buf.get_mut(count) {
-          *slot = HeaderSpan::from_bounded(at, colon, value_at, trimmed.len());
-        }
-        count = count.wrapping_add(1);
-        at = next_at;
       }
 
       if region.len() >= max_head_bytes {
@@ -1532,7 +1339,7 @@ fn scan_head_relaxed<'a, const N: usize, const IS_RESPONSE: bool>(
     max_head_bytes,
     max_headers,
   };
-  if region.len().min(max_head_bytes) < 64 {
+  if region.len().min(max_head_bytes) < 128 {
     swar::dispatch_baseline(task)
   } else {
     swar::dispatch(task)
@@ -1580,7 +1387,7 @@ fn parse_target_relaxed(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> 
 /// target checks while preserving single-SP framing and UTF-8 validity.
 #[inline]
 fn parse_request_line_relaxed(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
-  let (method, after_method) = if let Some(pair) = split_common_method(body) {
+  let (method, after_method) = if let Some(pair) = unchecked::strip_common_method(body) {
     pair
   } else {
     let Some((method_bytes, after_method)) = split_before_sp(body) else {
@@ -1599,9 +1406,7 @@ fn parse_request_line_relaxed(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
   };
 
   if let Some(target_bytes) = after_method.strip_suffix(b" HTTP/1.1")
-    && target_bytes.first() == Some(&b'/')
-    && swar::find_byte(target_bytes, b' ').is_none()
-    && let Ok(path_and_query) = core::str::from_utf8(target_bytes)
+    && let Some(path_and_query) = unchecked::relaxed_origin_ascii_str(target_bytes)
   {
     return Ok(RequestLine {
       method,
@@ -1609,14 +1414,11 @@ fn parse_request_line_relaxed(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
       version: Version::Http11,
     });
   }
-  if after_method == b"/ HTTP/1.0"
-    && let Some(slash) = after_method.get(..1)
-    && let Ok(path_and_query) = core::str::from_utf8(slash)
-  {
+  if let Some((path_and_query, version)) = unchecked::match_root_h11_or_h10(after_method) {
     return Ok(RequestLine {
       method,
       target: Target::Origin { path_and_query },
-      version: Version::Http10,
+      version,
     });
   }
 
@@ -1645,9 +1447,7 @@ fn parse_request_line_relaxed(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
 /// [`HeadValidation::Relaxed`], skipping per-byte reason-phrase CTL checks.
 #[inline]
 fn parse_status_line_relaxed(body: &[u8]) -> Result<StatusLine<'_>, H1Error> {
-  if body == b"HTTP/1.1 200 OK"
-    && let Some(reason) = body.get(13..15)
-  {
+  if let Some(reason) = unchecked::match_http11_200_ok_body(body) {
     return Ok(StatusLine {
       version: Version::Http11,
       code: 200,
@@ -1689,8 +1489,7 @@ fn parse_request_head_relaxed<'a, 's, const N: usize>(
   slots: &'s mut HeaderSlots<N>,
   options: ParseOptions,
 ) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
-  let skip = skip_leading_empty_lines_capped(input, options.leading_empty_lines)?;
-  let region = input.get(skip..).unwrap_or_default();
+  let (skip, region) = skip_leading_empty_lines_capped(input, options.leading_empty_lines)?;
   let max_headers = options.max_headers.min(N);
 
   let Some(scanned) =
@@ -1699,27 +1498,25 @@ fn parse_request_head_relaxed<'a, 's, const N: usize>(
     return Ok(None);
   };
 
+  let block = scanned.finished.block();
   let request_line = if scanned.fast_start_line
-    && let (Some(method_bytes), Some(slash)) = (scanned.block.get(..3), scanned.block.get(4..5))
-    && let (Ok(method), Ok(path_and_query)) = (
-      core::str::from_utf8(method_bytes),
-      core::str::from_utf8(slash),
-    ) {
+    && let Some((method, path_and_query)) = unchecked::match_get_root_h11(block)
+  {
     RequestLine {
       method,
       target: Target::Origin { path_and_query },
       version: Version::Http11,
     }
   } else {
-    parse_request_line_relaxed(scanned.start_line_body)?
+    parse_request_line_relaxed(scanned.finished.start_line_body())?
   };
 
-  slots.len = scanned.field_count;
+  let consumed = skip.saturating_add(block.len());
+  let fields = scanned.finished.commit();
   Ok(Some(ParsedRequestHead {
-    head: scanned.block,
-    consumed: skip.saturating_add(scanned.block.len()),
+    consumed,
     request_line,
-    spans: slots.as_slice(),
+    fields,
   }))
 }
 
@@ -1737,8 +1534,9 @@ fn parse_response_head_relaxed<'a, 's, const N: usize>(
     return Ok(None);
   };
 
+  let block = scanned.finished.block();
   let status_line = if scanned.fast_start_line
-    && let Some(reason) = scanned.block.get(13..15)
+    && let Some(reason) = unchecked::match_http11_200_ok_reason(block)
   {
     StatusLine {
       version: Version::Http11,
@@ -1746,15 +1544,15 @@ fn parse_response_head_relaxed<'a, 's, const N: usize>(
       reason,
     }
   } else {
-    parse_status_line_relaxed(scanned.start_line_body)?
+    parse_status_line_relaxed(scanned.finished.start_line_body())?
   };
 
-  slots.len = scanned.field_count;
+  let consumed = block.len();
+  let fields = scanned.finished.commit();
   Ok(Some(ParsedResponseHead {
-    head: scanned.block,
-    consumed: scanned.block.len(),
+    consumed,
     status_line,
-    spans: slots.as_slice(),
+    fields,
   }))
 }
 
