@@ -152,43 +152,29 @@ cfg_heap! {
           usize::MAX,
           start,
         )))?;
-      // When this field inserts into the dynamic table and `out` needs to grow,
-      // secure minimum table storage BEFORE attempting amortized `out` growth
-      // so speculative output doubling cannot starve the same field's table
-      // insertion on constrained heaps. If `out` growth still fails, reclaim
-      // dispensable slack from the table (preserving live entries and pending
-      // updates) and retry coordinated exact minimums once before failing.
+      // Fast path: when this field inserts into the dynamic table and `out`
+      // needs to grow, secure minimum table storage BEFORE attempting amortized
+      // `out` growth so speculative output doubling cannot starve the table.
+      // If EITHER initial table reservation or output growth fails, route
+      // through unified exact recovery (trimming `out` to `start`, reclaiming
+      // table slack, and trying both table-first and out-first exact orders).
       if did_insert && end > out.capacity() {
-        self.table.reserve_min_for_insert(name, value)?;
-        if super::try_resize_amortized(out, end, 0).is_err() {
-          self.table.reclaim_slack();
-          if start == 0 && out.capacity() > 0 {
-            *out = std::vec::Vec::new();
-          }
-          let table_first_ok = self.table.reserve_min_for_insert(name, value).is_ok()
-            && super::try_resize_exact(out, end, 0).is_ok();
-          if !table_first_ok {
-            // Reclaim any partial table growth and try growing `out` first in
-            // case `out`'s allocate-copy-free peak is smaller before `table`
-            // grows.
-            self.table.reclaim_slack();
-            if let Err(err) = super::try_resize_exact(out, end, 0) {
-              self.table.release_if_empty();
-              return Err(err);
-            }
-            if let Err(err) = self.table.reserve_min_for_insert(name, value) {
-              out.truncate(start);
-              self.table.release_if_empty();
-              return Err(err);
-            }
-          }
+        let fast_ok = self.table.reserve_min_for_insert(name, value).is_ok()
+          && super::try_resize_amortized(out, end, 0).is_ok();
+        if !fast_ok {
+          self.recover_insert_and_output(name, value, start, end, out)?;
         }
       } else if super::try_resize_amortized(out, end, 0).is_err() {
         self.table.reclaim_slack();
         if start == 0 && out.capacity() > 0 {
           *out = std::vec::Vec::new();
         }
-        super::try_resize_exact(out, end, 0)?;
+        if super::try_resize_exact(out, end, 0).is_err() {
+          if start > 0 && out.capacity() > start {
+            super::try_shrink_exact(out, start);
+          }
+          super::try_resize_exact(out, end, 0)?;
+        }
       }
       let have = out.len();
       let Some(dst) = out.get_mut(start..end) else {
@@ -200,23 +186,12 @@ cfg_heap! {
           out.truncate(start.saturating_add(written));
           Ok((written, did_insert || had_pending))
         }
-        Err(HpackError::TableCapacityExceeded)
-          if did_insert && out.capacity() > end && !self.invalidated =>
-        {
-          // `out` holds dispensable excess capacity (`cap > end`) that starved
-          // this field's table insertion (even when `start > 0`): trim `out`
-          // to exact `end` (copying the prefix if nonempty) and retry once.
-          out.truncate(start);
-          if start == 0 {
-            *out = std::vec::Vec::new();
-          } else {
-            super::try_shrink_exact(out, end);
-          }
-          self.table.reserve_min_for_insert(name, value)?;
-          if let Err(err) = super::try_resize_exact(out, end, 0) {
-            self.table.release_if_empty();
-            return Err(err);
-          }
+        Err(HpackError::TableCapacityExceeded) if did_insert && !self.invalidated => {
+          // `out` may hold dispensable excess capacity (`cap > start`, even
+          // when `cap >= end`) that starved table insertion: trim `out` to its
+          // live prefix `start`, reclaim table slack, coordinate exact
+          // minimums in peak-minimizing order, and retry once.
+          self.recover_insert_and_output(name, value, start, end, out)?;
           let retry_have = out.len();
           let Some(retry_dst) = out.get_mut(start..end) else {
             out.truncate(start);
@@ -240,6 +215,64 @@ cfg_heap! {
           Err(err)
         }
       }
+    }
+
+    /// Drops idle output and table buffers first, then trims excess capacity
+    /// from `out` (preserving `out[..start]`) and `self.table` (preserving live
+    /// entries).
+    #[cold]
+    #[inline(never)]
+    fn trim_output_and_table_slack(&mut self, start: usize, out: &mut std::vec::Vec<u8>) {
+      out.truncate(start);
+      if start == 0 {
+        *out = std::vec::Vec::new();
+      }
+      self.table.release_if_empty();
+      if start > 0 && out.capacity() > start {
+        super::try_shrink_exact(out, start);
+      }
+      self.table.reclaim_slack();
+      if start > 0 && out.capacity() > start {
+        super::try_shrink_exact(out, start);
+      }
+    }
+
+    /// Reclaims excess capacity from both `out` (preserving only `out[..start]`)
+    /// and `self.table` (preserving live entries and pending updates), then
+    /// secures exact minimum storage for both table insertion and `out[..end]`
+    /// trying both table-first and output-first orders to minimize peak live
+    /// allocation under allocate-copy-free allocators.
+    #[cold]
+    #[inline(never)]
+    fn recover_insert_and_output(
+      &mut self,
+      name: &[u8],
+      value: &[u8],
+      start: usize,
+      end: usize,
+      out: &mut std::vec::Vec<u8>,
+    ) -> Result<(), HpackError> {
+      self.trim_output_and_table_slack(start, out);
+
+      let table_first_ok = self.table.reserve_min_for_insert(name, value).is_ok()
+        && super::try_resize_exact(out, end, 0).is_ok();
+      if table_first_ok {
+        return Ok(());
+      }
+
+      // Reclaim any partial reservation and retry output-first exact order.
+      self.trim_output_and_table_slack(start, out);
+
+      if let Err(err) = super::try_resize_exact(out, end, 0) {
+        self.table.release_if_empty();
+        return Err(err);
+      }
+      if let Err(err) = self.table.reserve_min_for_insert(name, value) {
+        out.truncate(start);
+        self.table.release_if_empty();
+        return Err(err);
+      }
+      Ok(())
     }
 
     /// Appends a complete sequence of `(name, value, policy)` fields to `out`,
@@ -295,7 +328,12 @@ cfg_heap! {
           if start == 0 && out.capacity() > 0 {
             *out = std::vec::Vec::new();
           }
-          super::try_resize_exact(out, end, 0)?;
+          if super::try_resize_exact(out, end, 0).is_err() {
+            if start > 0 && out.capacity() > start {
+              super::try_shrink_exact(out, start);
+            }
+            super::try_resize_exact(out, end, 0)?;
+          }
         }
         let have = out.len();
         let Some(dst) = out.get_mut(start..end) else {

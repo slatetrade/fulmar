@@ -106,7 +106,7 @@ impl Scratch<'_> {
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       Self::Growable(vec) => {
-        if let Err(err) = super::try_resize_amortized(vec, needed, 0) {
+        if let Err(err) = super::try_resize_exact(vec, needed, 0) {
           if offset == 0 && vec.capacity() > 0 && needed > vec.capacity() {
             **vec = std::vec::Vec::new();
             super::try_resize_exact(vec, needed, 0)?;
@@ -129,6 +129,11 @@ impl Scratch<'_> {
 
   /// Decodes a Huffman string `raw` into scratch at `offset`.
   ///
+  /// When `exact_growth` is `true` (used for incremental-indexing fields whose
+  /// scratch competes with dynamic-table insertion), fresh or growing scratch
+  /// is sized to the exact validated decoded length instead of reserving a
+  /// speculative 2x wire-length estimate.
+  ///
   /// Returns [`HuffOutcome::OverBudget`] when a valid Huffman string exceeds
   /// `max_header_list_size` (or overflows `usize` accounting), and
   /// [`HuffOutcome::ScratchTooSmall`] when fixed or growable scratch cannot
@@ -141,9 +146,11 @@ impl Scratch<'_> {
     decoded_list_size: usize,
     already_field_bytes: usize,
     max_header_list_size: Option<usize>,
+    exact_growth: bool,
   ) -> Result<HuffOutcome, HpackError> {
     match self {
       Self::Fixed(buf) => {
+        let _ = exact_growth;
         let have = buf.len();
         let tail = buf.get_mut(offset..).unwrap_or(&mut []);
         match huffman::decode(raw, tail) {
@@ -261,7 +268,12 @@ impl Scratch<'_> {
                     have_scratch: existing_cap,
                   });
                 };
-                if super::try_resize_amortized(vec, exact_end, 0).is_err() {
+                let grow_res = if exact_growth {
+                  super::try_resize_exact(vec, exact_end, 0)
+                } else {
+                  super::try_resize_amortized(vec, exact_end, 0)
+                };
+                if grow_res.is_err() {
                   if offset == 0 {
                     **vec = std::vec::Vec::new();
                     if super::try_resize_exact(vec, exact_end, 0).is_err() {
@@ -292,6 +304,35 @@ impl Scratch<'_> {
               Err(err) => return Err(err),
             }
           }
+        }
+
+        // For incremental-indexing fields requiring fresh or larger scratch,
+        // compute the exact validated decoded length before allocating so
+        // speculative 2x scratch never starves dynamic-table insertion on a
+        // non-reclaiming bump heap.
+        if exact_growth && maybe_target.is_none_or(|t| t > vec.capacity()) {
+          let outcome = classify_unwritten_huffman(
+            raw,
+            offset,
+            vec.capacity(),
+            decoded_list_size,
+            already_field_bytes,
+            max_header_list_size,
+          )?;
+          if let HuffOutcome::ScratchTooSmall { decoded_len, .. } = outcome
+            && let Some(exact_end) = offset.checked_add(decoded_len)
+          {
+            let mut resized = super::try_resize_exact(vec, exact_end, 0).is_ok();
+            if !resized && offset == 0 && vec.capacity() > 0 && exact_end > vec.capacity() {
+              **vec = std::vec::Vec::new();
+              resized = super::try_resize_exact(vec, exact_end, 0).is_ok();
+            }
+            if resized && let Some(slice) = vec.get_mut(offset..exact_end) {
+              let n = huffman::decode(raw, slice)?;
+              return Ok(HuffOutcome::Fit(n));
+            }
+          }
+          return Ok(outcome);
         }
 
         let reserved_target = match maybe_target {
@@ -846,12 +887,44 @@ impl DecoderCore<'_> {
             .get(str_consumed..)
             .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
           if is_huff {
+            let exact_growth = mode == LiteralMode::Index;
+            #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+            if exact_growth && let Scratch::Growable(vec) = scratch {
+              match classify_unwritten_huffman(
+                raw_name,
+                0,
+                vec.capacity(),
+                decoded_list_size,
+                0,
+                self.max_header_list_size,
+              )? {
+                HuffOutcome::OverBudget(n) => {
+                  return Err(validate_value_then_error(
+                    rest,
+                    decoded_list_size,
+                    n,
+                    self.max_header_list_size,
+                    None,
+                  ));
+                }
+                HuffOutcome::ScratchTooSmall { decoded_len, .. }
+                | HuffOutcome::Fit(decoded_len) => {
+                  self.presize_indexed_combined_scratch(
+                    vec,
+                    decoded_len,
+                    rest,
+                    decoded_list_size,
+                  )?;
+                }
+              }
+            }
             let huff_outcome = scratch.decode_huffman_at(
               0,
               raw_name,
               decoded_list_size,
               0,
               self.max_header_list_size,
+              exact_growth,
             )?;
             #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
             let huff_outcome = if matches!(huff_outcome, HuffOutcome::ScratchTooSmall { .. })
@@ -864,6 +937,7 @@ impl DecoderCore<'_> {
                 decoded_list_size,
                 0,
                 self.max_header_list_size,
+                exact_growth,
               )?
             } else {
               huff_outcome
@@ -931,6 +1005,11 @@ impl DecoderCore<'_> {
                   None,
                 ));
               }
+              #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+              if let Scratch::Growable(vec) = scratch {
+                self.presize_indexed_combined_scratch(vec, len, rest, decoded_list_size)?;
+              }
+              let (d_name, _) = self.table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
               let copy_res = scratch.copy_at(0, d_name);
               #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
               let copy_res =
@@ -979,12 +1058,14 @@ impl DecoderCore<'_> {
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         let val_replay;
         let (val_src, val_len) = if val_huff {
+          let exact_growth = mode == LiteralMode::Index;
           let val_outcome = scratch.decode_huffman_at(
             scratch_used,
             raw_val,
             decoded_list_size,
             name_len,
             self.max_header_list_size,
+            exact_growth,
           )?;
           #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
           let val_outcome = if matches!(val_outcome, HuffOutcome::ScratchTooSmall { .. })
@@ -997,6 +1078,7 @@ impl DecoderCore<'_> {
               decoded_list_size,
               name_len,
               self.max_header_list_size,
+              exact_growth,
             )?;
             if let HuffOutcome::ScratchTooSmall { decoded_len, .. } = retry
               && scratch_used > 0
@@ -1145,14 +1227,61 @@ impl DecoderCore<'_> {
     Ok(())
   }
 
+  /// Pre-sizes growable scratch once for an incremental-indexing field whose
+  /// name needs `name_scratch` bytes and whose value is Huffman-coded.
+  ///
+  /// Avoids wasting an intermediate name-only scratch allocation on bump heaps
+  /// and lets stale scratch plus table slack be reclaimed together before
+  /// allocating the combined buffer on allocate-copy-free heaps.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  fn presize_indexed_combined_scratch(
+    &mut self,
+    vec: &mut std::vec::Vec<u8>,
+    name_scratch: usize,
+    rest: &[u8],
+    decoded_list_size: usize,
+  ) -> Result<(), HpackError> {
+    let (val_huff, raw_val, _) = split_wire_string(rest)?;
+    if !val_huff {
+      return Ok(());
+    }
+    let val_len = match huffman::decode(raw_val, &mut []) {
+      Ok(n) => n,
+      Err(HpackError::Buffer(detail)) => detail.needed(),
+      Err(err) => return Err(err),
+    };
+    let _ = account_field_size(
+      decoded_list_size,
+      name_scratch,
+      val_len,
+      self.max_header_list_size,
+    )?;
+    let Some(exact_total) = name_scratch.checked_add(val_len) else {
+      return Err(HpackError::Buffer(BufferTooSmallDetail::new(
+        usize::MAX,
+        vec.capacity(),
+      )));
+    };
+    if exact_total <= vec.capacity() {
+      return Ok(());
+    }
+    if super::try_resize_exact(vec, exact_total, 0).is_err() {
+      *vec = std::vec::Vec::new();
+      self.table.reclaim_slack();
+      super::try_resize_exact(vec, exact_total, 0)?;
+    }
+    Ok(())
+  }
+
   /// Releases the current scratch buffer holding a replayable name prefix,
-  /// allocates one exact buffer sized for `name_scratch + decoded_val_len`,
-  /// replays the name, and decodes the already-validated Huffman value into it.
+  /// reclaims dynamic-table slack now that scratch is empty, allocates one
+  /// exact buffer sized for `name_scratch + decoded_val_len`, replays the name,
+  /// and decodes the already-validated Huffman value into it.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   #[cold]
   #[inline(never)]
   fn replay_name_and_huffman_value(
-    &self,
+    &mut self,
     vec: &mut std::vec::Vec<u8>,
     name_replay: NameReplay<'_>,
     name_scratch: usize,
@@ -1168,6 +1297,7 @@ impl DecoderCore<'_> {
     };
     if vec.capacity() < exact_total {
       *vec = std::vec::Vec::new();
+      self.table.reclaim_slack();
     }
     if super::try_resize_exact(vec, exact_total, 0).is_err() {
       return Ok(HuffOutcome::ScratchTooSmall {
@@ -1242,6 +1372,7 @@ impl DecoderCore<'_> {
       return Ok(false);
     }
     *vec = std::vec::Vec::new();
+    self.table.reclaim_slack();
     if exact_scratch > 0 {
       super::try_resize_exact(vec, exact_scratch, 0)?;
       match name_replay {
@@ -1320,6 +1451,7 @@ pub(crate) fn check_huffman_overflow_precedence_for_test(
     decoded_list_size,
     already_field_bytes,
     max_header_list_size,
+    false,
   );
   let r1 = Scratch::Fixed(&mut one).decode_huffman_at(
     0,
@@ -1327,6 +1459,7 @@ pub(crate) fn check_huffman_overflow_precedence_for_test(
     decoded_list_size,
     already_field_bytes,
     max_header_list_size,
+    false,
   );
   let fixed_ok =
     matches!(r0, Ok(HuffOutcome::OverBudget(1))) && matches!(r1, Ok(HuffOutcome::OverBudget(1)));
@@ -1339,8 +1472,19 @@ pub(crate) fn check_huffman_overflow_precedence_for_test(
       decoded_list_size,
       already_field_bytes,
       max_header_list_size,
+      false,
     );
-    matches!(rh, Ok(HuffOutcome::OverBudget(1))) && v.capacity() == 0
+    let rh_exact = Scratch::Growable(&mut v).decode_huffman_at(
+      0,
+      raw,
+      decoded_list_size,
+      already_field_bytes,
+      max_header_list_size,
+      true,
+    );
+    matches!(rh, Ok(HuffOutcome::OverBudget(1)))
+      && matches!(rh_exact, Ok(HuffOutcome::OverBudget(1)))
+      && v.capacity() == 0
   };
   #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
   let heap_ok = true;
