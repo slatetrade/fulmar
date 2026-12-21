@@ -255,12 +255,12 @@ fn encoder_decoder_full_roundtrip_with_acks_and_zero_blocked_streams() {
   );
 
   // Deliver encoder stream instructions to decoder; decoder emits InsertCountIncrement.
-  let enc_bytes = enc.out.poll().unwrap().to_vec();
-  enc.out.reclaim();
+  let enc_bytes = enc.poll_encoder_stream().unwrap().to_vec();
+  enc.ack_encoder_stream();
   dec.feed_encoder_stream(&enc_bytes, |_| {}).unwrap();
   assert!(dec.table().insert_count() >= 2);
-  let dec_bytes = dec.out.poll().unwrap().to_vec();
-  dec.out.reclaim();
+  let dec_bytes = dec.poll_decoder_stream().unwrap().to_vec();
+  dec.ack_decoder_stream();
   enc.feed_decoder_stream(&dec_bytes).unwrap();
   assert_eq!(
     enc.table().known_received_count(),
@@ -285,8 +285,8 @@ fn encoder_decoder_full_roundtrip_with_acks_and_zero_blocked_streams() {
   assert_eq!(decoded, pairs);
 
   // Feed SectionAck back to encoder so refs drop to 0 and eviction is unblocked.
-  let ack_bytes = dec.out.poll().unwrap().to_vec();
-  dec.out.reclaim();
+  let ack_bytes = dec.poll_decoder_stream().unwrap().to_vec();
+  dec.ack_decoder_stream();
   enc.feed_decoder_stream(&ack_bytes).unwrap();
   // Spurious extra SectionAck for stream 4 is QPACK_DECODER_STREAM_ERROR (RFC 9204 §4.4.1).
   assert_eq!(
@@ -335,7 +335,203 @@ fn insert_count_increment_not_suppressed_while_still_blocked_and_nonzero_delta_b
     out,
     std::vec![(String::from(":method"), String::from("GET"))]
   );
-  assert!(dec.out.poll().is_none());
+  assert!(dec.poll_decoder_stream().is_none());
+}
+
+#[test]
+fn r1_unclamped_peer_ric_modulus_and_known_received_eviction() {
+  // R1-1: peer advertising > 1 MiB (1_048_608 -> MaxEntries = 32_769, FullRange = 65_538)
+  // must encode RIC 65_536 as 65_537 (NOT 1 as under 1 MiB clamp) and decode back to 65_536.
+  let peer_cap: u64 = 1_048_608;
+  let enc_ric = encode_required_insert_count(65_536, peer_cap).unwrap();
+  assert_eq!(enc_ric, 65_537);
+  let dec_ric = decode_required_insert_count(enc_ric, peer_cap, 65_538).unwrap();
+  assert_eq!(dec_ric, 65_536);
+
+  // Verify QpackEncoder uses peer_wire_max_cap for prefix encoding even above 1 MiB.
+  let mut enc = QpackEncoder::new(4096);
+  enc.configure_peer(peer_cap, 4);
+  let pairs = std::vec![(String::from("x-large-peer"), String::from("val"))];
+  let mut wire = [0u8; 128];
+  let n = enc
+    .encode_pairs(Some(StreamId::new(0)), &pairs, &mut wire)
+    .unwrap();
+  let pref = parse_dynamic_prefix(&wire[..n], peer_cap, 1).unwrap();
+  assert_eq!(pref.ric(), 1);
+
+  // R1-2: RFC 9204 §2.1.1 encoder must NOT evict unacknowledged entries (abs >= known_received_count).
+  let mut enc2 = QpackEncoder::new(128);
+  enc2.configure_peer(128, 0);
+  // Each entry is 4 + 7 + 32 = 43 bytes (<= 128 / 2 = 64). Two fit (86 B); a third would evict entry 0!
+  let p1 = std::vec![(String::from("x-k1"), String::from("1234567"))];
+  let p2 = std::vec![(String::from("x-k2"), String::from("1234567"))];
+  let p3 = std::vec![(String::from("x-k3"), String::from("1234567"))];
+  let mut buf = [0u8; 128];
+  let _ = enc2
+    .encode_pairs(Some(StreamId::new(0)), &p1, &mut buf)
+    .unwrap();
+  let _ = enc2
+    .encode_pairs(Some(StreamId::new(4)), &p2, &mut buf)
+    .unwrap();
+  assert_eq!(enc2.table().insert_count(), 2);
+  assert_eq!(enc2.table().dropped_count(), 0);
+  // Before any feedback (krc == 0), p3 MUST NOT evict entry 0!
+  let _ = enc2
+    .encode_pairs(Some(StreamId::new(8)), &p3, &mut buf)
+    .unwrap();
+  assert_eq!(enc2.table().insert_count(), 2);
+  assert_eq!(enc2.table().dropped_count(), 0);
+  // Transmit encoder stream and receive InsertCountIncrement(2) -> krc == 2.
+  let enc_bytes = enc2.poll_encoder_stream().unwrap().to_vec();
+  enc2.consume_encoder_stream(enc_bytes.len());
+  let mut inc = Vec::new();
+  push_insert_count_increment(&mut inc, 2).unwrap();
+  enc2.feed_decoder_stream(&inc).unwrap();
+  assert_eq!(enc2.table().known_received_count(), 2);
+  // Now entry 0 is known-received and unreferenced, so p3 evicts entry 0 cleanly!
+  let _ = enc2
+    .encode_pairs(Some(StreamId::new(12)), &p3, &mut buf)
+    .unwrap();
+  assert_eq!(enc2.table().insert_count(), 3);
+  assert_eq!(enc2.table().dropped_count(), 1);
+}
+
+#[test]
+fn r1_decoded_budget_encoder_global_caps_and_tx_insert_count() {
+  // R1-5: Indexed amplification capped at MAX_DECODED_FIELD_SECTION_BYTES & MAX_DECODED_FIELD_LINES
+  // while preserving wire-over-local error precedence.
+  let mut table = DynamicTable::with_capacity(8192, 8192).unwrap();
+  let big_val = std::vec![b'a'; 4096];
+  table.insert(b"x-big", &big_val).unwrap();
+  // Prefix: RIC=1, Base=1 (MaxEntries = 256, FullRange = 512 -> EncRIC = 2, DeltaBase = 0).
+  // 20 repeats of 1-byte dynamic index 0 (0x80) -> 20 * (5 + 4096 + 32) = 82,660 > 65,536.
+  let mut amp = std::vec![0x02u8, 0x00];
+  amp.extend(core::iter::repeat_n(0x80u8, 20));
+  let mut out = Vec::new();
+  assert_eq!(
+    decode_field_section_dynamic(&amp, &table, &mut out),
+    Err(DynamicDecodeError::LocalLimit)
+  );
+  assert!(out.is_empty());
+  // Append a trailing bad dynamic index (rel = 1, out of range): wire error must win!
+  amp.push(0x81);
+  assert_eq!(
+    decode_field_section_dynamic(&amp, &table, &mut out),
+    Err(DynamicDecodeError::Protocol(QpackError::BadDynamicIndex))
+  );
+  // Line-count cap: 513 static indexed lines (:method GET = 0xd1) -> LocalLimit.
+  let mut many = std::vec![0x00u8, 0x00];
+  many.extend(core::iter::repeat_n(0xd1u8, MAX_DECODED_FIELD_LINES + 1));
+  assert_eq!(
+    decode_field_section_dynamic(&many, &table, &mut out),
+    Err(DynamicDecodeError::LocalLimit)
+  );
+
+  // R1-8: InsertCountIncrement rejected before insert bytes are actually transmitted!
+  let mut enc = QpackEncoder::new(4096);
+  enc.configure_peer(4096, 0);
+  let seed = std::vec![(String::from("x-seed"), String::from("stable-val"))];
+  let mut wire = [0u8; 256];
+  let _ = enc
+    .encode_pairs(Some(StreamId::new(0)), &seed, &mut wire)
+    .unwrap();
+  assert_eq!(enc.table().insert_count(), 1);
+  let mut inc1 = Vec::new();
+  push_insert_count_increment(&mut inc1, 1).unwrap();
+  // Never polled yet -> MUST reject!
+  assert_eq!(
+    enc.feed_decoder_stream(&inc1),
+    Err(crate::error::H3Error::QpackDecoderStreamError)
+  );
+  // Polled + consume(0) -> MUST reject!
+  let enc_len = enc.poll_encoder_stream().unwrap().len();
+  assert!(enc_len > 2);
+  enc.consume_encoder_stream(0);
+  assert_eq!(
+    enc.feed_decoder_stream(&inc1),
+    Err(crate::error::H3Error::QpackDecoderStreamError)
+  );
+  // Partial consume (< full insert end) -> MUST reject!
+  let rem_len = enc.poll_encoder_stream().unwrap().len();
+  enc.consume_encoder_stream(rem_len - 1);
+  assert_eq!(
+    enc.feed_decoder_stream(&inc1),
+    Err(crate::error::H3Error::QpackDecoderStreamError)
+  );
+  // Finish last byte -> InsertCountIncrement(1) succeeds!
+  let last_len = enc.poll_encoder_stream().unwrap().len();
+  assert_eq!(last_len, 1);
+  enc.consume_encoder_stream(last_len);
+  enc.feed_decoder_stream(&inc1).unwrap();
+  assert_eq!(enc.table().known_received_count(), 1);
+
+  // R1-6: Connection-wide MAX_UNACKED_STREAMS (64) falls back cleanly to static-only
+  // and recovers once a stream is acknowledged/cancelled.
+  for i in 1..=64u64 {
+    let n = enc
+      .encode_pairs(Some(StreamId::new(i * 4)), &seed, &mut wire)
+      .unwrap();
+    assert!(n > 0);
+    assert_ne!(
+      wire[0], 0x00,
+      "stream {i} within cap should encode dynamically"
+    );
+  }
+  let n_over = enc
+    .encode_pairs(Some(StreamId::new(65 * 4)), &seed, &mut wire)
+    .unwrap();
+  assert!(n_over > 0);
+  assert_eq!(
+    wire[0], 0x00,
+    "stream 65 above MAX_UNACKED_STREAMS must fall back to static-only"
+  );
+  // Ack stream 4 (first dynamic stream) -> frees a slot -> stream 66 encodes dynamically!
+  let mut ack4 = Vec::new();
+  push_section_ack(&mut ack4, StreamId::new(4)).unwrap();
+  enc.feed_decoder_stream(&ack4).unwrap();
+  let n_after = enc
+    .encode_pairs(Some(StreamId::new(66 * 4)), &seed, &mut wire)
+    .unwrap();
+  assert!(n_after > 0);
+  assert_ne!(
+    wire[0], 0x00,
+    "stream 66 must resume dynamic encoding after SectionAck frees capacity"
+  );
+}
+
+#[test]
+fn r1_ready_streams_free_blocked_budget_and_ceiling_precedes_tail_cap() {
+  // R1-7: Ready-to-replay stream A must NOT consume the blocked-stream budget!
+  let mut dec = QpackDecoder::new(4096, 1);
+  dec.park_blocked(StreamId::new(0), 1, &[], false).unwrap();
+  assert_eq!(dec.blocked_count(), 1);
+  // Feed SetCapacity + 2 inserts so A (ric=1) is unblocked (ic=2) BEFORE A is replayed.
+  let mut enc_wire = Vec::new();
+  push_set_capacity(&mut enc_wire, 4096).unwrap();
+  push_insert_literal(&mut enc_wire, b"x-a", b"1").unwrap();
+  push_insert_literal(&mut enc_wire, b"x-b", b"2").unwrap();
+  let mut unblocked = Vec::new();
+  dec
+    .feed_encoder_stream(&enc_wire, |id| unblocked.push(id))
+    .unwrap();
+  assert_eq!(unblocked, std::vec![StreamId::new(0)]);
+  assert_eq!(dec.blocked_count(), 0);
+  assert!(dec.is_ready_to_unblock(StreamId::new(0)));
+  // Stream B requiring RIC 3 must succeed while A is still parked-ready!
+  dec.park_blocked(StreamId::new(4), 3, &[], false).unwrap();
+  assert_eq!(dec.blocked_count(), 1);
+  // Taking A clears its pending notification and leaves B blocked.
+  assert!(dec.take_ready(StreamId::new(0)).is_some());
+  assert_eq!(dec.blocked_count(), 1);
+
+  // R1-12: max_blocked_streams == 0 must return QpackDecompressionFailed even when
+  // the coalesced tail exceeds MAX_BLOCKED_TAIL_BYTES!
+  let mut dec0 = QpackDecoder::new(4096, 0);
+  let big_tail = std::vec![0u8; MAX_BLOCKED_TAIL_BYTES + 16];
+  assert_eq!(
+    dec0.park_blocked(StreamId::new(0), 1, &big_tail, false),
+    Err(crate::error::H3Error::QpackDecompressionFailed)
+  );
 }
 
 mod properties {
@@ -347,11 +543,11 @@ mod properties {
 
     #[test]
     fn ric_roundtrip_across_wrap_around(
-      max_cap in 32usize..=4096usize,
+      max_cap in 32u64..=4096u64,
       total_ic in 0u64..=10_000u64,
       ahead_frac in 0u64..=100u64,
     ) {
-      let max_entries = (max_cap as u64) >> 5;
+      let max_entries = max_cap >> 5;
       // Pick any valid RIC in `1..=(total_ic + max_entries)` and within the
       // encoder's legal `FullRange` window `[total_ic.saturating_sub(max_entries - 1)..=total_ic + max_entries]`.
       let lo = total_ic.saturating_sub(max_entries.saturating_sub(1)).max(1);

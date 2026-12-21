@@ -25,8 +25,22 @@ fuzz_target!(|data: &[u8]| {
   let _ = decoder.feed_encoder_stream(enc_bytes, |_| {});
   let mut out = Vec::new();
   let _ = decoder.decode_section(StreamId::new(0), sec_bytes, &mut out);
+  if let Some(dec_out) = decoder.poll_decoder_stream() {
+    let take = dec_out.len() / 2;
+    decoder.consume_decoder_stream(take);
+  }
+  while decoder.poll_decoder_stream().is_some() {}
 
   let mut encoder = QpackEncoder::new(max_cap);
   encoder.configure_peer(max_cap as u64, max_blocked);
+  if !out.is_empty() {
+    let mut enc_buf = [0u8; 512];
+    let _ = encoder.encode_pairs(Some(StreamId::new(0)), &out, &mut enc_buf);
+  }
+  if let Some(enc_out) = encoder.poll_encoder_stream() {
+    let take = enc_out.len() / 2;
+    encoder.consume_encoder_stream(take);
+  }
+  while encoder.poll_encoder_stream().is_some() {}
   let _ = encoder.feed_decoder_stream(dec_bytes);
 });

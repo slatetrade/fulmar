@@ -960,6 +960,8 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   send_closed: bool,
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  send_idle: bool,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   deferred_fin: bool,
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   blocked_now: bool,
@@ -1469,7 +1471,15 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
           }
         } else {
           *self.peer_closed = true;
-          if (self.send_closed || (self.is_push && self.is_client))
+          if *self.request_abandoned {
+            if self.send_closed {
+              if let Some(decoder) = self.qpack_dec.as_deref_mut() {
+                decoder.deferred_retire.push((self.id, self.is_push));
+              }
+            } else if !self.is_client && self.send_idle {
+              self.fail_or_reset(H3Error::RequestRejected);
+            }
+          } else if (self.send_closed || (self.is_push && self.is_client))
             && let Some(decoder) = self.qpack_dec.as_deref_mut()
           {
             decoder.deferred_retire.push((self.id, self.is_push));
@@ -1483,7 +1493,24 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
         } else {
           e
         };
-        self.fail_or_reset(mapped);
+        if !self.is_tunnel && !is_connection_error(mapped) && self.is_push && self.is_client {
+          // Peer already sent FIN on this inbound push stream and client has no
+          // send half (RFC 9000 §3.5): cancel QPACK decoding and retire the
+          // stream + its `uni` slot without emitting a redundant STOP_SENDING.
+          let mut cancel_err = None;
+          if let Some(decoder) = self.qpack_dec.as_deref_mut() {
+            if let Err(h3) = decoder.on_stream_cancelled(self.id) {
+              cancel_err = Some(h3);
+            } else {
+              decoder.deferred_retire.push((self.id, true));
+            }
+          }
+          if let Some(h3) = cancel_err {
+            self.fail_connection(h3);
+          }
+        } else {
+          self.fail_or_reset(mapped);
+        }
       }
     }
   }
@@ -2085,6 +2112,13 @@ impl<ReqBuf, EventBuf> Drop for RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// full drain leaves nothing here, so this is a no-op on the common path.
   fn drop(&mut self) {
     (self.drain_on_drop)(self);
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if let Some(decoded) = self.qpack_decoded.as_deref_mut() {
+      decoded.clear();
+      if decoded.capacity() > 64 {
+        decoded.shrink_to(64);
+      }
+    }
   }
 }
 
@@ -4651,21 +4685,6 @@ where
     self.extras.as_deref_mut().and_then(HeapExtras::qpack_mut)
   }
 
-  /// Pops the next guaranteed-delivery `Event::StreamUnblocked` (heap tiers).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn pop_qpack_unblocked_event(&mut self) -> Option<Event> {
-    self
-      .qpack_mut()?
-      .decoder
-      .pop_unblocked()
-      .map(Event::StreamUnblocked)
-  }
-
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn pop_qpack_unblocked_event(&mut self) -> Option<Event> {
-    None
-  }
-
   /// Drops queued outbound QPACK encoder/decoder stream bytes (heap tiers).
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn clear_qpack_outbound(&mut self) {
@@ -4677,12 +4696,18 @@ where
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   fn clear_qpack_outbound(&mut self) {}
 
-  /// Releases encoder-tracked unacknowledged sections for a stream whose
-  /// registration was rolled back before reaching the wire.
+  /// Rolls back any wholly unstarted dynamic QPACK field sections reported in
+  /// `summary` after purging queued transmits for `id`.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn qpack_cancel_encoder_stream(&mut self, id: StreamId) {
+  fn rollback_qpack_tokens(&mut self, id: StreamId, summary: &queue::PurgeSummary) {
+    let count = usize::from(summary.purged_qpack_count);
+    if count == 0 {
+      return;
+    }
     if let Some(q) = self.qpack_mut() {
-      q.encoder.cancel_stream(id);
+      for &tok in summary.purged_qpack_tokens.get(..count).unwrap_or(&[]) {
+        q.encoder.rollback_section(id, tok);
+      }
     }
   }
 
@@ -5029,6 +5054,29 @@ where
     );
   }
 
+  /// Pops the next guaranteed-delivery `Event::StreamUnblocked` (heap tiers),
+  /// discarding stale notifications for streams that have already been replayed,
+  /// cancelled, or retired.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn pop_qpack_unblocked_event(&mut self) -> Option<Event> {
+    let Self {
+      streams, extras, ..
+    } = self;
+    let decoder = &mut extras.as_deref_mut()?.qpack.as_deref_mut()?.decoder;
+    while let Some(id) = decoder.pop_unblocked() {
+      let live = streams.get(id).is_some_and(|e| !e.is_cancel_pending());
+      if live && decoder.is_ready_to_unblock(id) {
+        return Some(Event::StreamUnblocked(id));
+      }
+    }
+    None
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn pop_qpack_unblocked_event(&mut self) -> Option<Event> {
+    None
+  }
+
   /// Notifies the QPACK decoder that inbound stream `id` was cancelled/reset
   /// (removing any blocked entry and queueing `StreamCancellation(id)`).
   /// Fails the connection with `H3Error::ExcessiveLoad` if the outbound QPACK
@@ -5217,6 +5265,9 @@ where
     // and before the seed buffer is taken, so a rejection consumes nothing.
     if self.rejected_by_goaway(id) {
       self.reject_after_goaway(id);
+      if self.phase.is_failed() {
+        return RequestRegister::Failed;
+      }
       return RequestRegister::Rejected;
     }
     // The CONNECT tunnel preallocates exactly one recv FSM, seeded at construction; the
@@ -5270,6 +5321,9 @@ where
       // reset id: the inbound entrances absorb the peer's already-in-flight bytes on it
       // by its type (a store-absent request id), never as a fresh uni stream.
       self.enqueue_stream_reset(id, Self::capacity_overflow_error().code(), true);
+      if !Ro::IS_CLIENT {
+        self.qpack_cancel_inbound_stream(id);
+      }
       if self.phase.is_failed() {
         return RequestRegister::Failed;
       }
@@ -5532,11 +5586,15 @@ where
   /// stream will not be processed. So a reset channel full of other aborts skips it
   /// rather than failing a graceful shutdown with `H3_EXCESSIVE_LOAD` when a burst of
   /// requests was in flight, and a required reset may later take its place.
-  fn reject_after_goaway(&mut self, id: StreamId) {
+  fn reject_after_goaway(&mut self, id: StreamId)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
     if !self.phase.is_failed() {
       let _ = self
         .pending_resets
         .record_rejection(id, H3Error::RequestRejected.code());
+      self.qpack_cancel_inbound_stream(id);
     }
   }
 
@@ -5617,7 +5675,9 @@ where
       return;
     }
     if let Some(removed) = self.remove_stream_defer_push_binding(id) {
-      self.qpack_cancel_inbound_stream(id);
+      if !(removed.is_push && !Ro::IS_CLIENT) {
+        self.qpack_cancel_inbound_stream(id);
+      }
       if self.tunnel_id == Some(id) {
         self.tunnel_id = None;
       }
@@ -5687,6 +5747,7 @@ where
     if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
       self.last_tx = LastTransmit::None;
     }
+    self.rollback_qpack_tokens(bound_sid, &ps);
     if let Some(push) = self
       .extras
       .as_deref_mut()
@@ -5711,16 +5772,21 @@ where
     }
     let mut withdrawn = [None; queue::TX_N];
     let mut count = 0usize;
-    self.tx.withdraw_unstarted_push_promises(|req_sid| {
+    self.tx.withdraw_unstarted_push_promises(|req_sid, token| {
       if let Some(slot) = withdrawn.get_mut(count) {
-        *slot = Some(req_sid);
+        *slot = Some((req_sid, token));
         count = count.saturating_add(1);
       }
     });
     if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
       self.last_tx = LastTransmit::None;
     }
-    for req_sid in withdrawn.into_iter().take(count).flatten() {
+    for (req_sid, token) in withdrawn.into_iter().take(count).flatten() {
+      if token != 0
+        && let Some(q) = self.qpack_mut()
+      {
+        q.encoder.rollback_section(req_sid, token);
+      }
       let orphaned = self
         .extras
         .as_deref_mut()
@@ -5747,6 +5813,8 @@ where
     if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
       self.last_tx = LastTransmit::None;
     }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    self.rollback_qpack_tokens(id, &summary);
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if !Ro::IS_CLIENT {
       for _ in 0..summary.completed_promises {
@@ -6125,9 +6193,17 @@ where
                 q.decoder.on_stream_cancelled(bound_id)?;
               }
             } else {
-              let _ = tx.purge_stream(bound_id);
+              let ps = tx.purge_stream(bound_id);
               if *last_tx == LastTransmit::Ring && !tx.has_front() {
                 *last_tx = LastTransmit::None;
+              }
+              let q_count = usize::from(ps.purged_qpack_count);
+              if q_count > 0
+                && let Some(q) = qpack.as_deref_mut()
+              {
+                for &tok in ps.purged_qpack_tokens.get(..q_count).unwrap_or(&[]) {
+                  q.encoder.rollback_section(bound_id, tok);
+                }
               }
             }
             if !pending_resets.contains(bound_id) {
@@ -6294,6 +6370,8 @@ where
     let peer_fin_pending = &mut entry.peer_fin_pending;
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let send_closed = entry.send == SendState::Closed;
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let send_idle = entry.send == SendState::Idle;
     let fsm = entry.fsm.as_mut()?;
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let (qpack_dec, qpack_decoded, input) = match qpack {
@@ -6352,6 +6430,8 @@ where
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       send_closed,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      send_idle,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       deferred_fin,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       blocked_now: false,
@@ -6382,6 +6462,13 @@ where
     };
     if let Some(mut rf) = self.build_request_frames(id, bytes, scratch, flags) {
       rf.drain_for_errors();
+    }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if use_replay && let Some(q) = self.qpack_mut() {
+      q.replay_buf.clear();
+      if q.replay_buf.capacity() > 4096 {
+        q.replay_buf.shrink_to(4096);
+      }
     }
   }
 
@@ -6551,6 +6638,9 @@ where
     if outcome == crate::push::PushStreamOutcome::AlreadyCancelled {
       self.set_uni_role(id, UniRole::Ignored);
       self.queue_push_abort(id, true);
+      if let Some(q) = self.qpack_mut() {
+        q.decoder.on_stream_cancelled(id)?;
+      }
       return Ok(false);
     }
     let buf = alloc_buf();
@@ -6559,6 +6649,9 @@ where
       self.clear_push_stream_binding(id);
       self.set_uni_role(id, UniRole::Ignored);
       self.queue_push_abort(id, true);
+      if let Some(q) = self.qpack_mut() {
+        q.decoder.on_stream_cancelled(id)?;
+      }
       return Ok(false);
     }
     self.set_uni_role(id, UniRole::PushStream);
@@ -7211,10 +7304,12 @@ where
         .and_then(HeapExtras::qpack_mut)
         .ok_or(Error::Closed)?
         .encoder;
+      let mut qpack_token = 0u16;
       tx.enqueue(StreamKind::Existing(id), false, |out| {
-        write_dynamic_headers_frame(out, enc, id, &pairs)
+        write_dynamic_headers_frame(out, enc, id, &pairs, &mut qpack_token)
       })
       .map_err(map_tx)?;
+      tx.tag_last_qpack_token(qpack_token);
     } else {
       self
         .tx
@@ -7384,10 +7479,7 @@ where
       if Ro::IS_CLIENT {
         self.qpack_cancel_inbound_stream(sid);
       } else {
-        let _ = self.tx.purge_stream(sid);
-        if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
-          self.last_tx = LastTransmit::None;
-        }
+        let _ = self.purge_stream_tx_summary(sid);
       }
       self.queue_push_abort(sid, Ro::IS_CLIENT);
     }
@@ -7409,27 +7501,46 @@ where
   /// is written. A `poll_transmit` with no intervening `consume_transmit`
   /// acknowledges the previous transmit as fully written (the "driver re-polls"
   /// model). Calling this with no transmit in flight is a no-op.
+  /// Clears zero-progress stall markers across all transmit channels after any
+  /// channel makes positive forward progress.
+  fn clear_tx_stalls(&mut self) {
+    self.goaway_tx.clear_stall();
+    self.tx.clear_stall();
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if let Some(q) = self.qpack_mut() {
+      q.encoder.out.clear_stall();
+      q.decoder.out.clear_stall();
+    }
+  }
+
   pub fn consume_transmit(&mut self, n: usize) {
     if self.phase.is_failed() {
       self.last_tx = LastTransmit::None;
       return;
     }
+    let mut data_channel = false;
     match self.last_tx {
       LastTransmit::None | LastTransmit::Signal => {}
-      LastTransmit::GoAway => self.goaway_tx.consume(n),
+      LastTransmit::GoAway => {
+        data_channel = true;
+        self.goaway_tx.consume(n);
+      }
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::QpackEnc => {
+        data_channel = true;
         if let Some(q) = self.qpack_mut() {
-          q.encoder.out.consume(n);
+          q.encoder.consume_encoder_stream(n);
         }
       }
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::QpackDec => {
+        data_channel = true;
         if let Some(q) = self.qpack_mut() {
           q.decoder.out.consume(n);
         }
       }
       LastTransmit::Ring => {
+        data_channel = true;
         self.tx.consume(n);
         if self.setup_queued && !self.local_settings_sent && self.tx.front_control_setup_completed()
         {
@@ -7438,6 +7549,9 @@ where
         let completion = self.tx.take_front_completion();
         self.apply_tx_completion(completion);
       }
+    }
+    if data_channel && n > 0 {
+      self.clear_tx_stalls();
     }
   }
 
@@ -7695,7 +7809,9 @@ where
         self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
       }
       self.purge_datagrams(id);
-      self.qpack_cancel_inbound_stream(id);
+      if !(is_push && !Ro::IS_CLIENT) {
+        self.qpack_cancel_inbound_stream(id);
+      }
       if send_open || purged {
         self.schedule_peer_reset_cancel(id, idx);
       } else {
@@ -8012,27 +8128,45 @@ where
     // emitting any signal or frame, so an implicitly acknowledged byte-ring or GOAWAY
     // transmit is retired before a reset/stop signal returns (and a `consume_transmit(0)`
     // on that empty signal can never rewind the retired frame).
-    match self.last_tx {
+    let prev_tx = self.last_tx;
+    let mut made_progress = false;
+    match prev_tx {
       LastTransmit::None | LastTransmit::Signal => {}
-      LastTransmit::GoAway => self.goaway_tx.reclaim(),
+      LastTransmit::GoAway => {
+        made_progress = self.goaway_tx.reclaim();
+      }
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::QpackEnc => {
         if let Some(q) = self.qpack_mut() {
-          q.encoder.out.reclaim();
+          made_progress = q.encoder.out.reclaim();
+          q.encoder.advance_tx_insert_count();
         }
       }
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::QpackDec => {
         if let Some(q) = self.qpack_mut() {
-          q.decoder.out.reclaim();
+          made_progress = q.decoder.out.reclaim();
         }
       }
       LastTransmit::Ring => {
         let completion = self.tx.reclaim();
+        made_progress = completion.implicit_ack;
         self.apply_tx_completion(completion);
       }
     }
     self.last_tx = LastTransmit::None;
+    if made_progress {
+      self.clear_tx_stalls();
+    }
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if let Some(q) = self.qpack_mut()
+      && !q.replay_buf.is_empty()
+    {
+      q.replay_buf.clear();
+      if q.replay_buf.capacity() > 4096 {
+        q.replay_buf.shrink_to(4096);
+      }
+    }
     // Defer withdrawal of an already-polled zero-progress `OpenRequest` until here so a
     // driver that allocated the stream before GOAWAY / `consume_transmit(0)` can still
     // call `provide_stream` beforehand and bind the HEADERS to `Existing(id)`.
@@ -8056,40 +8190,59 @@ where
       control.is_some() && self.goaway_tx.is_pending() && !self.tx.has_control_setup();
     let ring_ready = self.tx.has_live();
     let setup_unstalled = self.tx.front_is_unstalled_setup();
+    // Check dynamic QPACK state and pending buffers BEFORE scanning the ring
+    // for setup roles so static-only connections perform zero extra ring walks.
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let qpack_enc_id = self.qpack_enc_out_id();
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let qpack_dec_id = self.qpack_dec_out_id();
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let run_qpack_enc = qpack_enc_id.is_some()
-      && !setup_unstalled
-      && !self.tx.has_setup_role(StreamRole::QpackEncOut)
-      && self.qpack_ref().is_some_and(|q| {
-        q.encoder.out.has_pending() && (!q.encoder.out.is_stalled() || !ring_ready)
-      });
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let run_qpack_dec = qpack_dec_id.is_some()
-      && !setup_unstalled
-      && !self.tx.has_setup_role(StreamRole::QpackDecOut)
-      && self.qpack_ref().is_some_and(|q| {
-        q.decoder.out.has_pending() && (!q.decoder.out.is_stalled() || !ring_ready)
-      });
+    let (
+      qpack_enc_id,
+      qpack_enc_elig,
+      qpack_enc_stalled,
+      qpack_dec_id,
+      qpack_dec_elig,
+      qpack_dec_stalled,
+    ) = if let Some(q) = self.qpack_ref() {
+      let enc_has = q.encoder.out.has_pending();
+      let dec_has = q.decoder.out.has_pending();
+      let enc_id = if enc_has {
+        self.qpack_enc_out_id()
+      } else {
+        None
+      };
+      let dec_id = if dec_has {
+        self.qpack_dec_out_id()
+      } else {
+        None
+      };
+      let enc_elig =
+        enc_id.is_some() && !setup_unstalled && !self.tx.has_setup_role(StreamRole::QpackEncOut);
+      let dec_elig =
+        dec_id.is_some() && !setup_unstalled && !self.tx.has_setup_role(StreamRole::QpackDecOut);
+      (
+        enc_id,
+        enc_elig,
+        q.encoder.out.is_stalled(),
+        dec_id,
+        dec_elig,
+        q.decoder.out.is_stalled(),
+      )
+    } else {
+      (None, false, false, None, false, false)
+    };
     // Serialize writes on `ControlOut` across `goaway_tx` and the byte ring:
     // once a control-stream frame from either channel has made positive write
     // progress (`consumed > 0`), it MUST finish before another control-stream
     // frame is yielded (even after a zero-progress retry). A stalled partial
-    // GOAWAY may still yield to a DIFFERENT stream in the byte ring.
+    // GOAWAY may still yield to a DIFFERENT stream (QPACK streams or another
+    // stream in the byte ring).
     let ring_front_on_control = control.is_some_and(|c| self.tx.front_targets_stream(c));
     let ring_partial_control = control.is_some_and(|c| self.tx.front_is_partial_on_stream(c));
     let goaway_partial = self.goaway_tx.has_progress();
-    let run_goaway = goaway_ready
-      && !ring_partial_control
-      && !setup_unstalled
-      && (!self.goaway_tx.is_stalled() || !ring_ready || (goaway_partial && ring_front_on_control));
+    let goaway_elig = goaway_ready && !ring_partial_control && !setup_unstalled;
+    let ring_elig = ring_ready && !(goaway_partial && ring_front_on_control);
     #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let data_or_goaway_ready = run_goaway || run_qpack_enc || run_qpack_dec || ring_ready;
+    let data_or_goaway_ready = goaway_elig || qpack_enc_elig || qpack_dec_elig || ring_elig;
     #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    let data_or_goaway_ready = run_goaway || ring_ready;
+    let data_or_goaway_ready = goaway_elig || ring_elig;
     // Stream-abort signals (required resets and peer cancellations first, then
     // best-effort GOAWAY rejections) take priority over GOAWAY and byte-ring traffic in
     // bounded bursts (`RESET_SIGNAL_BURST`) while either has work ready so sustained
@@ -8109,48 +8262,134 @@ where
         return Some(Transmit::new(kind, &[], false));
       }
     }
-    if run_goaway && let Some(control) = control {
-      self.reset_signal_streak = 0;
-      self.last_tx = LastTransmit::GoAway;
-      return self.goaway_tx.poll(control);
-    }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if run_qpack_enc && let Some(enc_id) = qpack_enc_id {
-      self.reset_signal_streak = 0;
-      self.last_tx = LastTransmit::QpackEnc;
-      return self
-        .extras
-        .as_deref_mut()
-        .and_then(HeapExtras::qpack_mut)
-        .and_then(|q| q.encoder.out.poll())
-        .map(|slice| Transmit::new(StreamKind::Existing(enc_id), slice, false));
-    }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if run_qpack_dec && let Some(dec_id) = qpack_dec_id {
-      self.reset_signal_streak = 0;
-      self.last_tx = LastTransmit::QpackDec;
-      return self
-        .extras
-        .as_deref_mut()
-        .and_then(HeapExtras::qpack_mut)
-        .and_then(|q| q.decoder.out.poll())
-        .map(|slice| Transmit::new(StreamKind::Existing(dec_id), slice, false));
-    }
-    if ring_ready {
-      self.reset_signal_streak = 0;
-      self.goaway_tx.clear_stall();
+    // Two-pass fair channel selection across independent transmit streams:
+    // Pass 1 picks the highest-priority UNSTALLED eligible channel so a
+    // flow-controlled stream (`consume_transmit(0)`) never starves independent
+    // writable streams (e.g. QPACK decoder feedback). Pass 2 rotates
+    // round-robin when every eligible channel is stalled.
+    #[derive(Clone, Copy)]
+    enum TxPick {
+      GoAway,
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      if let Some(q) = self.qpack_mut() {
-        q.encoder.out.clear_stall();
-        q.decoder.out.clear_stall();
-      }
-      self.last_tx = LastTransmit::Ring;
-      return self.tx.poll();
+      QpackEnc,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      QpackDec,
+      Ring,
     }
-    // Nothing is pending: the signal block above is skipped only when GOAWAY or the byte
-    // ring is ready, and then one of the two branches above returns. So it ran, found no
-    // signal, and nothing since has queued one; `poll_transmit` never reports idle while
-    // a signal is pending.
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let pick = if goaway_elig && !self.goaway_tx.is_stalled() {
+      Some(TxPick::GoAway)
+    } else if qpack_enc_elig && !qpack_enc_stalled {
+      Some(TxPick::QpackEnc)
+    } else if qpack_dec_elig && !qpack_dec_stalled {
+      Some(TxPick::QpackDec)
+    } else if ring_elig && !self.tx.is_stalled() {
+      Some(TxPick::Ring)
+    } else {
+      let start = self.qpack_ref().map_or_else(
+        || match prev_tx {
+          LastTransmit::GoAway => 1u8,
+          LastTransmit::QpackEnc => 2u8,
+          LastTransmit::QpackDec => 3u8,
+          _ => 0u8,
+        },
+        |q| q.stall_rr,
+      );
+      let mut chosen = None;
+      for step in 0..4u8 {
+        let idx = start.wrapping_add(step) & 3;
+        let cand = match idx {
+          0 if goaway_elig => Some(TxPick::GoAway),
+          1 if qpack_enc_elig => Some(TxPick::QpackEnc),
+          2 if qpack_dec_elig => Some(TxPick::QpackDec),
+          3 if ring_elig => Some(TxPick::Ring),
+          _ => None,
+        };
+        if cand.is_some() {
+          chosen = cand;
+          break;
+        }
+      }
+      chosen
+    };
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+    let pick = if goaway_elig && !self.goaway_tx.is_stalled() {
+      Some(TxPick::GoAway)
+    } else if ring_elig && !self.tx.is_stalled() {
+      Some(TxPick::Ring)
+    } else if prev_tx == LastTransmit::GoAway {
+      if ring_elig {
+        Some(TxPick::Ring)
+      } else if goaway_elig {
+        Some(TxPick::GoAway)
+      } else {
+        None
+      }
+    } else if goaway_elig {
+      Some(TxPick::GoAway)
+    } else if ring_elig {
+      Some(TxPick::Ring)
+    } else {
+      None
+    };
+    match pick {
+      Some(TxPick::GoAway) => {
+        if let Some(control) = control {
+          self.reset_signal_streak = 0;
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          if let Some(q) = self.qpack_mut() {
+            q.stall_rr = 1;
+          }
+          self.last_tx = LastTransmit::GoAway;
+          return self.goaway_tx.poll(control);
+        }
+      }
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      Some(TxPick::QpackEnc) => {
+        if let Some(enc_id) = qpack_enc_id {
+          self.reset_signal_streak = 0;
+          self.last_tx = LastTransmit::QpackEnc;
+          return self
+            .extras
+            .as_deref_mut()
+            .and_then(HeapExtras::qpack_mut)
+            .and_then(|q| {
+              q.stall_rr = 2;
+              q.encoder.out.poll()
+            })
+            .map(|slice| Transmit::new(StreamKind::Existing(enc_id), slice, false));
+        }
+      }
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      Some(TxPick::QpackDec) => {
+        if let Some(dec_id) = qpack_dec_id {
+          self.reset_signal_streak = 0;
+          self.last_tx = LastTransmit::QpackDec;
+          return self
+            .extras
+            .as_deref_mut()
+            .and_then(HeapExtras::qpack_mut)
+            .and_then(|q| {
+              q.stall_rr = 3;
+              q.decoder.out.poll()
+            })
+            .map(|slice| Transmit::new(StreamKind::Existing(dec_id), slice, false));
+        }
+      }
+      Some(TxPick::Ring) => {
+        self.reset_signal_streak = 0;
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        if let Some(q) = self.qpack_mut() {
+          q.stall_rr = 0;
+        }
+        self.last_tx = LastTransmit::Ring;
+        return self.tx.poll();
+      }
+      None => {}
+    }
+    // Nothing is pending: the signal block above is skipped only when a channel
+    // is eligible, and then one of the arms above returns. So `poll_transmit`
+    // never reports idle while a signal or frame is pending.
     self.reset_signal_streak = 0;
     None
   }
@@ -9112,10 +9351,12 @@ where
         .and_then(HeapExtras::qpack_mut)
         .ok_or(Error::Closed)?
         .encoder;
+      let mut qpack_token = 0u16;
       tx.enqueue(StreamKind::Existing(id), false, |out| {
-        write_dynamic_headers_frame(out, enc, id, &pairs)
+        write_dynamic_headers_frame(out, enc, id, &pairs, &mut qpack_token)
       })
       .map_err(map_tx)?;
+      tx.tag_last_qpack_token(qpack_token);
     } else if let Err(e) = self.tx.enqueue(StreamKind::Existing(id), false, |out| {
       let frame_len = write_headers_frame(out, &request, limit)?;
       request.validate(MessageKind::Request)?;
@@ -9151,16 +9392,8 @@ where
         }
         Ok(())
       }
-      RequestRegister::Rejected => {
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        self.qpack_cancel_encoder_stream(id);
-        Err(Error::Protocol(H3Error::RequestCancelled))
-      }
-      RequestRegister::Failed => {
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        self.qpack_cancel_encoder_stream(id);
-        Err(Error::Closed)
-      }
+      RequestRegister::Rejected => Err(Error::Protocol(H3Error::RequestCancelled)),
+      RequestRegister::Failed => Err(Error::Closed),
     }
   }
 
@@ -9367,10 +9600,12 @@ where
         .and_then(HeapExtras::qpack_mut)
         .ok_or(Error::Closed)?
         .encoder;
+      let mut qpack_token = 0u16;
       tx.enqueue(StreamKind::Existing(id), false, |out| {
-        write_dynamic_headers_frame(out, enc, id, &pairs)
+        write_dynamic_headers_frame(out, enc, id, &pairs, &mut qpack_token)
       })
       .map_err(map_tx)?;
+      tx.tag_last_qpack_token(qpack_token);
     } else {
       self
         .tx
@@ -9577,10 +9812,12 @@ where
         .and_then(HeapExtras::qpack_mut)
         .ok_or(Error::Closed)?
         .encoder;
+      let mut qpack_token = 0u16;
       tx.enqueue(StreamKind::Existing(id), false, |out| {
-        write_dynamic_headers_frame(out, enc, id, &pairs)
+        write_dynamic_headers_frame(out, enc, id, &pairs, &mut qpack_token)
       })
       .map_err(map_tx)?;
+      tx.tag_last_qpack_token(qpack_token);
     } else {
       self
         .tx
@@ -9798,10 +10035,19 @@ where
         .and_then(HeapExtras::qpack_mut)
         .ok_or(Error::Closed)?
         .encoder;
+      let mut qpack_token = 0u16;
       tx.enqueue_push_promise(request_stream, |out| {
-        write_dynamic_push_promise_frame(out, enc, request_stream, push_id, &pairs)
+        write_dynamic_push_promise_frame(
+          out,
+          enc,
+          request_stream,
+          push_id,
+          &pairs,
+          &mut qpack_token,
+        )
       })
       .map_err(map_tx)?;
+      tx.tag_last_qpack_token(qpack_token);
     } else {
       let push_ref = self.extras.as_deref().and_then(HeapExtras::push_ref);
       self
@@ -10179,21 +10425,10 @@ fn map_dynamic_encode_err(e: qpack::EncodeError) -> Error {
   }
 }
 
-/// Writes a dynamically encoded HEADERS frame (`[header][QPACK field section]`)
-/// into `out` using `encoder` for stream `id`.
+/// Finishes framing a dynamically encoded HEADERS payload already placed at
+/// `out[HEADERS_HDR_RESERVE..HEADERS_HDR_RESERVE + fs_len]`.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-fn write_dynamic_headers_frame(
-  out: &mut [u8],
-  encoder: &mut qpack::QpackEncoder,
-  id: StreamId,
-  pairs: &[(std::string::String, std::string::String)],
-) -> Result<usize, Error> {
-  let fs_len = {
-    let workspace = out.get_mut(HEADERS_HDR_RESERVE..).ok_or_else(too_large)?;
-    encoder
-      .encode_pairs(Some(id), pairs, workspace)
-      .map_err(map_dynamic_encode_err)?
-  };
+fn finish_dynamic_headers_frame(out: &mut [u8], fs_len: usize) -> Result<usize, Error> {
   let at = write_frame_header(out, 0, FrameType::Headers, fs_len)?;
   if at > HEADERS_HDR_RESERVE {
     return Err(too_large());
@@ -10210,25 +10445,43 @@ fn write_dynamic_headers_frame(
   Ok(frame_len)
 }
 
-/// Writes a dynamically encoded `PUSH_PROMISE` frame
-/// (`[0x05][len][push_id][QPACK field section]`) into `out` using `encoder` for
-/// `request_stream`.
+/// Writes a dynamically encoded HEADERS frame (`[header][QPACK field section]`)
+/// into `out` using `encoder` for stream `id`, recording the rollback token in
+/// `token_out` and rolling back immediately if framing fails post-encode.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-fn write_dynamic_push_promise_frame(
+fn write_dynamic_headers_frame(
   out: &mut [u8],
   encoder: &mut qpack::QpackEncoder,
-  request_stream: StreamId,
-  push_id: u64,
+  id: StreamId,
   pairs: &[(std::string::String, std::string::String)],
+  token_out: &mut u16,
 ) -> Result<usize, Error> {
-  let fs_len = {
-    let workspace = out
-      .get_mut(PUSH_PROMISE_HDR_RESERVE..)
-      .ok_or_else(too_large)?;
+  let (fs_len, token) = {
+    let workspace = out.get_mut(HEADERS_HDR_RESERVE..).ok_or_else(too_large)?;
     encoder
-      .encode_pairs(Some(request_stream), pairs, workspace)
+      .encode_pairs_tracked(Some(id), pairs, workspace)
       .map_err(map_dynamic_encode_err)?
   };
+  match finish_dynamic_headers_frame(out, fs_len) {
+    Ok(frame_len) => {
+      *token_out = token;
+      Ok(frame_len)
+    }
+    Err(e) => {
+      encoder.rollback_section(id, token);
+      Err(e)
+    }
+  }
+}
+
+/// Finishes framing a dynamically encoded `PUSH_PROMISE` payload already placed
+/// at `out[PUSH_PROMISE_HDR_RESERVE..PUSH_PROMISE_HDR_RESERVE + fs_len]`.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn finish_dynamic_push_promise_frame(
+  out: &mut [u8],
+  push_id: u64,
+  fs_len: usize,
+) -> Result<usize, Error> {
   let pid_len = varint::len_of(push_id);
   let payload_len = pid_len.checked_add(fs_len).ok_or_else(too_large)?;
   let payload_len64 = u64::try_from(payload_len).map_err(|_| too_large())?;
@@ -10250,6 +10503,39 @@ fn write_dynamic_push_promise_frame(
     out.copy_within(PUSH_PROMISE_HDR_RESERVE..src_end, prefix_len);
   }
   Ok(frame_len)
+}
+
+/// Writes a dynamically encoded `PUSH_PROMISE` frame
+/// (`[0x05][len][push_id][QPACK field section]`) into `out` using `encoder` for
+/// `request_stream`, recording the rollback token in `token_out` and rolling
+/// back immediately if framing fails post-encode.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn write_dynamic_push_promise_frame(
+  out: &mut [u8],
+  encoder: &mut qpack::QpackEncoder,
+  request_stream: StreamId,
+  push_id: u64,
+  pairs: &[(std::string::String, std::string::String)],
+  token_out: &mut u16,
+) -> Result<usize, Error> {
+  let (fs_len, token) = {
+    let workspace = out
+      .get_mut(PUSH_PROMISE_HDR_RESERVE..)
+      .ok_or_else(too_large)?;
+    encoder
+      .encode_pairs_tracked(Some(request_stream), pairs, workspace)
+      .map_err(map_dynamic_encode_err)?
+  };
+  match finish_dynamic_push_promise_frame(out, push_id, fs_len) {
+    Ok(frame_len) => {
+      *token_out = token;
+      Ok(frame_len)
+    }
+    Err(e) => {
+      encoder.rollback_section(request_stream, token);
+      Err(e)
+    }
+  }
 }
 
 /// Writes a HEADERS frame (`[header][QPACK field section]`) for `headers` into

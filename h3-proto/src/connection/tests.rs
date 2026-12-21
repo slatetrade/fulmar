@@ -18839,3 +18839,419 @@ fn qpack_dynamic_unblocking_burst_exceeding_event_cap_delivers_all_events() {
   }
   assert_eq!(unblocked, std::vec![0, 4, 8, 12, 16, 20, 24, 28, 32, 36]);
 }
+
+#[test]
+fn qpack_dynamic_r1_goaway_promise_rollback_and_fair_stall_scheduling() {
+  // R1-3: Withdrawing an unstarted dynamic PUSH_PROMISE on peer GOAWAY must roll
+  // back ONLY that promise's encoder record while keeping the later queued
+  // dynamic response on the same request stream aligned with SectionAck.
+  let mut client = Connection::<Client, General>::new();
+  let mut server = Connection::<Server, General>::new();
+  client.configure_qpack(4096, 4).unwrap();
+  server.configure_qpack(4096, 4).unwrap();
+  client.start().unwrap();
+  server.start().unwrap();
+
+  let c_ctrl = StreamId::new(2);
+  let c_enc = StreamId::new(6);
+  let c_dec = StreamId::new(10);
+  let s_ctrl = StreamId::new(3);
+  let s_enc = StreamId::new(7);
+  let s_dec = StreamId::new(11);
+  client.provide_stream(StreamRole::ControlOut, c_ctrl);
+  client.provide_stream(StreamRole::QpackEncOut, c_enc);
+  client.provide_stream(StreamRole::QpackDecOut, c_dec);
+  server.provide_stream(StreamRole::ControlOut, s_ctrl);
+  server.provide_stream(StreamRole::QpackEncOut, s_enc);
+  server.provide_stream(StreamRole::QpackDecOut, s_dec);
+
+  let mut sc = [0u8; 4096];
+  // Exchange setup streams.
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  while let Some(tx) = server.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = client.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+
+  // Client enables push and opens request s0.
+  client.set_max_push_id(4).unwrap();
+  let s0 = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, s0);
+  client.open_request(s0, &GET_REQUEST[..]).unwrap();
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let mut b = Vec::new();
+      for seg in tx.segments() {
+        b.extend_from_slice(seg);
+      }
+      let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+      while let Some(frame) = f.next().unwrap() {
+        if let Frame::Request(mut hs) = frame {
+          while hs.next().unwrap().is_some() {}
+        }
+      }
+    }
+  }
+
+  // Server queues a dynamic PUSH_PROMISE AND a dynamic response on s0 (both unstarted
+  // in TxRing while QpackEncOut inserts sit in encoder.out).
+  let promised: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "push-rollback.example"),
+    (":path", "/asset-a.js"),
+    ("x-promise-only", "never-sent"),
+  ];
+  let response: &[(&str, &str)] = &[
+    (":status", "200"),
+    ("x-real-response", "delivered-to-client"),
+  ];
+  server.send_push_promise(s0, 0, promised).unwrap();
+  server.send_response(s0, response, true).unwrap();
+
+  // Client sends GOAWAY(0) BEFORE server polls PUSH_PROMISE -> server withdraws ONLY
+  // the unstarted PUSH_PROMISE, rolling back its QPACK record while keeping `response`!
+  let mut goaway_wire = [0u8; 16];
+  let gn = frame::encode_goaway(0, &mut goaway_wire).unwrap();
+  {
+    let mut f = server
+      .handle_stream(c_ctrl, &goaway_wire[..gn], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+
+  // Flush server transmits (QpackEncOut + response HEADERS, NO PUSH_PROMISE!) to client.
+  let mut saw_response = false;
+  let mut saw_promise = false;
+  while let Some(tx) = server.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let mut b = Vec::new();
+      for seg in tx.segments() {
+        b.extend_from_slice(seg);
+      }
+      let mut f = client.handle_stream(sid, &b, &mut sc).unwrap();
+      while let Some(frame) = f.next().unwrap() {
+        match frame {
+          Frame::PushPromise { .. } => saw_promise = true,
+          Frame::Response { mut headers, .. } => {
+            while headers.next().unwrap().is_some() {}
+            saw_response = true;
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+  assert!(!saw_promise, "withdrawn PUSH_PROMISE must not reach wire");
+  assert!(
+    saw_response,
+    "queued response on s0 must still be delivered"
+  );
+
+  // Flush client's QpackDecOut (SectionAck(s0)) back to server: must succeed cleanly
+  // and advance known_received_count to the response's RIC (all inserts acknowledged)!
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  assert!(!server.is_failed());
+  assert_eq!(
+    server.qpack_encoder_table().unwrap().known_received_count(),
+    server.qpack_encoder_table().unwrap().insert_count()
+  );
+
+  // R1-4: A stalled QpackEncOut (consume_transmit(0)) must NOT starve writable
+  // QpackDecOut feedback even when TxRing is empty!
+  let s4 = StreamId::new(4);
+  server.provide_stream(StreamRole::Request, s4);
+  // Queue a new dynamic request from client -> server receives dynamic section -> queues QpackDecOut!
+  let dyn_req: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "stall-fair.example"),
+    (":path", "/check"),
+    ("x-stall-in", "triggers-dec-out"),
+  ];
+  client.open_request(s4, dyn_req).unwrap();
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let mut b = Vec::new();
+      for seg in tx.segments() {
+        b.extend_from_slice(seg);
+      }
+      let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+      while let Some(frame) = f.next().unwrap() {
+        if let Frame::Request(mut hs) = frame {
+          while hs.next().unwrap().is_some() {}
+        }
+      }
+    }
+  }
+  // Also make server queue fresh QpackEncOut bytes via send_response(s4), then drain
+  // s4's TxRing HEADERS (or hold QpackEncOut stalled with consume(0) so QpackDecOut runs!).
+  let dyn_resp: &[(&str, &str)] = &[(":status", "200"), ("x-stall-out", "triggers-enc-out")];
+  server.send_response(s4, dyn_resp, true).unwrap();
+  let _ = server.goaway().unwrap();
+  // Poll 1: GOAWAY on ControlOut -> stall it with consume_transmit(0)!
+  let first_kind = server.poll_transmit().unwrap().kind();
+  assert_eq!(first_kind, StreamKind::Existing(s_ctrl));
+  server.consume_transmit(0);
+  // Poll 2: QpackEncOut -> stall it with consume_transmit(0)!
+  let second_kind = server.poll_transmit().unwrap().kind();
+  assert_eq!(second_kind, StreamKind::Existing(s_enc));
+  server.consume_transmit(0);
+  // Poll 3: BOTH GOAWAY and QpackEncOut are stalled -> MUST yield unstalled QpackDecOut next!
+  let third_kind = server.poll_transmit().unwrap().kind();
+  assert_eq!(
+    third_kind,
+    StreamKind::Existing(s_dec),
+    "stalled GOAWAY and QpackEncOut must yield to writable QpackDecOut"
+  );
+  assert!(!server.is_failed());
+}
+
+#[test]
+fn qpack_dynamic_r1_stale_unblock_rejected_cancel_and_deferred_fin_parity() {
+  // R1-10 (server GOAWAY rejection -> StreamCancellation) + R1-11a (deferred FIN on
+  // abandoned Idle server request -> RESET_STREAM(RequestRejected)).
+  let mut server = Connection::<Server, General>::new();
+  server.configure_qpack(4096, 4).unwrap();
+  server.start().unwrap();
+  let s_ctrl = StreamId::new(3);
+  let s_enc = StreamId::new(7);
+  let s_dec = StreamId::new(11);
+  server.provide_stream(StreamRole::ControlOut, s_ctrl);
+  server.provide_stream(StreamRole::QpackEncOut, s_enc);
+  server.provide_stream(StreamRole::QpackDecOut, s_dec);
+  while server.poll_transmit().is_some() {}
+
+  let mut sc = [0u8; 4096];
+  // Client control SETTINGS + QPACK encoder stream preamble (0x02).
+  let _ = server
+    .handle_stream(StreamId::new(2), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let _ = server
+    .handle_stream(StreamId::new(6), &[0x02], &mut sc)
+    .unwrap();
+
+  // R1-11a: Block request s0 on dynamic entry 0, deliver peer FIN while blocked,
+  // unblock via encoder stream, then DROP Frames unobserved -> deferred FIN must
+  // emit RESET_STREAM(H3_REQUEST_REJECTED) and retire s0 cleanly!
+  let s0 = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, s0);
+  let fs = [0x02u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a', 0x80];
+  let mut hdr_frame = Vec::new();
+  let mut fh = [0u8; 16];
+  let fn_ = frame::encode_header(FrameType::Headers, fs.len() as u64, &mut fh).unwrap();
+  hdr_frame.extend_from_slice(&fh[..fn_]);
+  hdr_frame.extend_from_slice(&fs);
+  {
+    let mut f = server.handle_stream(s0, &hdr_frame, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  server.handle_stream_fin(s0);
+  assert_eq!(server.qpack_blocked_streams(), 1);
+
+  let mut enc_wire = Vec::new();
+  qpack::push_set_capacity(&mut enc_wire, 4096).unwrap();
+  qpack::push_insert_literal(&mut enc_wire, b"x-abandoned", b"v").unwrap();
+  let _ = server
+    .handle_stream(StreamId::new(6), &enc_wire, &mut sc)
+    .unwrap();
+  assert_eq!(server.poll_event(), Some(Event::StreamUnblocked(s0)));
+  // Replay and drop Frames WITHOUT calling next() -> marks abandoned and runs apply_deferred_fin!
+  {
+    let _dropped = server.handle_stream(s0, &[], &mut sc).unwrap();
+  }
+  let mut saw_rejected_reset = false;
+  while let Some(tx) = server.poll_transmit() {
+    if tx.kind()
+      == (StreamKind::ResetStream {
+        id: s0,
+        code: H3Error::RequestRejected.code(),
+      })
+    {
+      saw_rejected_reset = true;
+    }
+  }
+  assert!(
+    saw_rejected_reset,
+    "deferred FIN on abandoned Idle server request must emit RESET_STREAM(H3_REQUEST_REJECTED)"
+  );
+  assert!(server.stream_is_gone(s0));
+
+  // R1-10 (server GOAWAY rejection): accept_bound is 4, so GOAWAY(4) rejects s4 and
+  // MUST emit StreamCancellation(4) on QpackDecOut!
+  assert_eq!(server.goaway().unwrap(), Some(4));
+  while server.poll_transmit().is_some() {}
+  let s4 = StreamId::new(4);
+  server.provide_stream(StreamRole::Request, s4);
+  let mut dec_bytes = Vec::new();
+  while let Some(tx) = server.poll_transmit() {
+    if tx.kind() == StreamKind::Existing(s_dec) {
+      dec_bytes.extend_from_slice(tx.bytes());
+    }
+  }
+  let mut instrs = Vec::new();
+  qpack::DecoderStreamDecoder::new()
+    .feed(&dec_bytes, |i| {
+      instrs.push(i);
+      Ok::<(), ()>(())
+    })
+    .unwrap();
+  assert!(
+    instrs.contains(&qpack::DecoderInstruction::StreamCancellation(s4)),
+    "GOAWAY-rejected request must emit QPACK StreamCancellation(4), got {instrs:?}"
+  );
+
+  // R1-9 (stale StreamUnblocked suppressed after direct replay + push FIN) +
+  // R1-10 (ignored push emits StreamCancellation) + R1-11b (errored deferred FIN on
+  // client push stream retires push & frees uni slot without STOP_SENDING).
+  let mut client = Connection::<Client, General>::new();
+  client.configure_qpack(4096, 4).unwrap();
+  client.start().unwrap();
+  let c_ctrl = StreamId::new(2);
+  let c_enc = StreamId::new(6);
+  let c_dec = StreamId::new(10);
+  client.provide_stream(StreamRole::ControlOut, c_ctrl);
+  client.provide_stream(StreamRole::QpackEncOut, c_enc);
+  client.provide_stream(StreamRole::QpackDecOut, c_dec);
+  while client.poll_transmit().is_some() {}
+  client.set_max_push_id(8).unwrap();
+  while client.poll_transmit().is_some() {}
+  let _ = client
+    .handle_stream(StreamId::new(3), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let _ = client
+    .handle_stream(StreamId::new(7), &[0x02], &mut sc)
+    .unwrap();
+
+  // Open client push stream ps1 (push_id=0) with dynamic 200 response blocked on entry 0.
+  let ps1 = StreamId::new(15);
+  let resp_200_fs = [0x02u8, 0x00, 0xd9, 0x80]; // RIC=1, :status 200 (static 25), dyn 0
+  let mut ps1_wire = std::vec![0x01u8, 0x00]; // push stream type + push_id 0
+  let mut pfh = [0u8; 16];
+  let pn = frame::encode_header(FrameType::Headers, resp_200_fs.len() as u64, &mut pfh).unwrap();
+  ps1_wire.extend_from_slice(&pfh[..pn]);
+  ps1_wire.extend_from_slice(&resp_200_fs);
+  {
+    let mut f = client.handle_stream(ps1, &ps1_wire, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::PushStream {
+      stream_id: ps1,
+      push_id: 0
+    })
+  );
+
+  // Unblock ps1 via encoder stream -> queues Event::StreamUnblocked(ps1).
+  let mut enc1 = Vec::new();
+  qpack::push_set_capacity(&mut enc1, 4096).unwrap();
+  qpack::push_insert_literal(&mut enc1, b"x-push-dyn", b"ok").unwrap();
+  let _ = client
+    .handle_stream(StreamId::new(7), &enc1, &mut sc)
+    .unwrap();
+  // Replay ps1 directly BEFORE calling poll_event(), then FIN it so ps1 retires!
+  {
+    let mut f = client.handle_stream(ps1, &[], &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::Response { interim: false, .. })
+    ));
+    assert!(f.next().unwrap().is_none());
+  }
+  client.handle_stream_fin(ps1);
+  assert!(client.stream_is_gone(ps1));
+  // R1-9: poll_event() MUST NOT deliver a stale Event::StreamUnblocked(ps1)!
+  assert_eq!(client.poll_event(), None);
+
+  // R1-11b: Push stream ps2 (push_id=1) carries only dynamic 103 Early Hints (RIC=2)
+  // + deferred FIN -> unblock + replay -> retires ps2 and frees its uni slot with NO STOP_SENDING!
+  let ps2 = StreamId::new(19);
+  // EncRIC for RIC=2 (MaxEntries=128, FullRange=256) is 3; :status 103 is static 24 (0xd8).
+  let resp_103_fs = [0x03u8, 0x00, 0xd8, 0x80];
+  let mut ps2_wire = std::vec![0x01u8, 0x01]; // push stream type + push_id 1
+  let pn2 = frame::encode_header(FrameType::Headers, resp_103_fs.len() as u64, &mut pfh).unwrap();
+  ps2_wire.extend_from_slice(&pfh[..pn2]);
+  ps2_wire.extend_from_slice(&resp_103_fs);
+  {
+    let mut f = client.handle_stream(ps2, &ps2_wire, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  client.handle_stream_fin(ps2);
+  let _ = client.poll_event(); // PushStream(ps2, 1)
+
+  let mut enc2 = Vec::new();
+  qpack::push_insert_literal(&mut enc2, b"x-early-hint", b"1").unwrap();
+  let _ = client
+    .handle_stream(StreamId::new(7), &enc2, &mut sc)
+    .unwrap();
+  assert_eq!(client.poll_event(), Some(Event::StreamUnblocked(ps2)));
+  {
+    let mut f = client.handle_stream(ps2, &[], &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::Response { interim: true, .. })
+    ));
+    assert!(f.next().unwrap().is_none());
+  }
+  let mut saw_stop_ps2 = false;
+  while let Some(tx) = client.poll_transmit() {
+    if matches!(tx.kind(), StreamKind::StopSending { id, .. } if id == ps2) {
+      saw_stop_ps2 = true;
+    }
+  }
+  assert!(
+    !saw_stop_ps2,
+    "errored deferred FIN on client push must not send STOP_SENDING"
+  );
+  assert!(client.stream_is_gone(ps2));
+  // Verify both ps1 and ps2 freed their `uni` slots: 2 critical streams (3, 7) occupy
+  // 2 of 8 slots, so 6 simultaneous GREASE uni streams must all fit without ExcessiveLoad.
+  for k in 0..6u64 {
+    let gid = StreamId::new(103 + k * 4);
+    let mut f = client.handle_stream(gid, &[0x21], &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  for k in 0..6u64 {
+    client.handle_stream_fin(StreamId::new(103 + k * 4));
+  }
+
+  // R1-10 (ignored post-GOAWAY push stream emits StreamCancellation):
+  let _ = client.goaway().unwrap(); // client GOAWAY push_id = 2
+  while client.poll_transmit().is_some() {}
+  let ps3 = StreamId::new(23);
+  let _ = client.handle_stream(ps3, &[0x01, 0x02], &mut sc).unwrap();
+  let mut c_dec_bytes = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    if tx.kind() == StreamKind::Existing(c_dec) {
+      c_dec_bytes.extend_from_slice(tx.bytes());
+    }
+  }
+  let mut c_instrs = Vec::new();
+  qpack::DecoderStreamDecoder::new()
+    .feed(&c_dec_bytes, |i| {
+      c_instrs.push(i);
+      Ok::<(), ()>(())
+    })
+    .unwrap();
+  assert!(
+    c_instrs.contains(&qpack::DecoderInstruction::StreamCancellation(ps3)),
+    "post-GOAWAY ignored push stream must emit QPACK StreamCancellation(23), got {c_instrs:?}"
+  );
+  assert!(!client.is_failed());
+}

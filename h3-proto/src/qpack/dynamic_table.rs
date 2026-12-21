@@ -81,12 +81,17 @@ pub struct DynamicTable {
   insert_count: u64,
   dropped_count: u64,
   known_received_count: u64,
+  enforce_known_received: bool,
 }
 
 impl DynamicTable {
   /// Constructs a fresh dynamic table with ceiling `max_capacity` and initial
   /// active capacity `0` (per RFC 9204 §3.2.3, active capacity starts at 0
   /// until a `Set Dynamic Table Capacity` instruction is applied).
+  ///
+  /// Decoder-oriented default: eviction checks active reference counts only.
+  /// For an encoder table that must also forbid evicting entries not yet known
+  /// to be received (RFC 9204 §2.1.1), use [`new_encoder`](Self::new_encoder).
   pub fn new(max_capacity: usize) -> Self {
     Self {
       entries: VecDeque::new(),
@@ -96,6 +101,18 @@ impl DynamicTable {
       insert_count: 0,
       dropped_count: 0,
       known_received_count: 0,
+      enforce_known_received: false,
+    }
+  }
+
+  /// Constructs a fresh encoder-side dynamic table with ceiling `max_capacity`
+  /// and initial active capacity `0` that additionally forbids evicting any
+  /// entry whose absolute index is at or above `known_received_count`
+  /// (RFC 9204 §2.1.1).
+  pub fn new_encoder(max_capacity: usize) -> Self {
+    Self {
+      enforce_known_received: true,
+      ..Self::new(max_capacity)
     }
   }
 
@@ -162,6 +179,18 @@ impl DynamicTable {
   /// Advances `known_received_count` by `inc`, rejecting `0` or overflow past
   /// `insert_count` per RFC 9204 §4.4.3.
   pub fn increment_known_received(&mut self, inc: u64) -> Result<(), QpackError> {
+    self.increment_known_received_up_to(inc, self.insert_count)
+  }
+
+  /// Advances `known_received_count` by `inc`, rejecting `0` or overflow past
+  /// `max_allowed.min(self.insert_count)` (used by the encoder to reject
+  /// increments acknowledging inserts that have not yet been transmitted,
+  /// RFC 9204 §4.4.3).
+  pub(crate) fn increment_known_received_up_to(
+    &mut self,
+    inc: u64,
+    max_allowed: u64,
+  ) -> Result<(), QpackError> {
     if inc == 0 {
       return Err(QpackError::BadInteger);
     }
@@ -169,7 +198,8 @@ impl DynamicTable {
       .known_received_count
       .checked_add(inc)
       .ok_or(QpackError::BadInteger)?;
-    if next > self.insert_count {
+    let ceiling = max_allowed.min(self.insert_count);
+    if next > ceiling {
       return Err(QpackError::BadInteger);
     }
     self.known_received_count = next;
@@ -193,17 +223,20 @@ impl DynamicTable {
   }
 
   /// Checks whether evicting down to `target_size` would disturb any referenced
-  /// entry (`refs > 0`).
+  /// entry (`refs > 0`) or, on an encoder table, any entry not yet known to be
+  /// received (`abs >= known_received_count`, RFC 9204 §2.1.1).
   fn can_evict_to(&self, target_size: usize) -> bool {
     let mut rem = self.size;
+    let mut abs = self.dropped_count;
     for entry in &self.entries {
       if rem <= target_size {
         return true;
       }
-      if entry.refs > 0 {
+      if entry.refs > 0 || (self.enforce_known_received && abs >= self.known_received_count) {
         return false;
       }
       rem = rem.saturating_sub(entry.entry_size());
+      abs = abs.saturating_add(1);
     }
     rem <= target_size
   }
@@ -399,17 +432,13 @@ impl DynamicTable {
 
 /// Encodes `Required Insert Count` per RFC 9204 §4.5.1.1 without integer
 /// division: `0` encodes as `0`; non-zero encodes as
-/// `(ric mod (2 * MaxEntries)) + 1`.
-pub fn encode_required_insert_count(
-  ric: u64,
-  max_table_capacity: usize,
-) -> Result<u64, QpackError> {
+/// `(ric mod (2 * MaxEntries)) + 1`, using the full advertised `u64`
+/// `max_table_capacity`.
+pub fn encode_required_insert_count(ric: u64, max_table_capacity: u64) -> Result<u64, QpackError> {
   if ric == 0 {
     return Ok(0);
   }
-  let max_entries = u64::try_from(max_table_capacity)
-    .unwrap_or(u64::MAX)
-    .wrapping_shr(5);
+  let max_entries = max_table_capacity.wrapping_shr(5);
   if max_entries == 0 {
     return Err(QpackError::DynamicReference);
   }
@@ -419,18 +448,17 @@ pub fn encode_required_insert_count(
 }
 
 /// Decodes `EncodedInsertCount` into `Required Insert Count` per RFC 9204
-/// §4.5.1.1 using checked arithmetic (`checked_div`, no `/` operator).
+/// §4.5.1.1 using checked arithmetic (`checked_div`, no `/` operator) and the
+/// full advertised `u64` `max_table_capacity`.
 pub fn decode_required_insert_count(
   encoded_ric: u64,
-  max_table_capacity: usize,
+  max_table_capacity: u64,
   total_insert_count: u64,
 ) -> Result<u64, QpackError> {
   if encoded_ric == 0 {
     return Ok(0);
   }
-  let max_entries = u64::try_from(max_table_capacity)
-    .unwrap_or(u64::MAX)
-    .wrapping_shr(5);
+  let max_entries = max_table_capacity.wrapping_shr(5);
   if max_entries == 0 {
     return Err(QpackError::DynamicReference);
   }

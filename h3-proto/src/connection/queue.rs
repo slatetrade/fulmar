@@ -681,18 +681,23 @@ impl GoAwayTx {
   }
 
   /// Acknowledges a previously yielded GOAWAY unless a partial
-  /// [`consume`](Self::consume) left unwritten bytes.
-  pub(crate) fn reclaim(&mut self) {
+  /// [`consume`](Self::consume) left unwritten bytes. Returns `true` when an
+  /// implicit full write (no intervening `consume`) made forward progress.
+  pub(crate) fn reclaim(&mut self) -> bool {
     if self.len == 0 {
-      return;
+      return false;
     }
     match self.state {
-      GoAwayTxState::Ready => {}
-      GoAwayTxState::InFlight => self.clear(),
+      GoAwayTxState::Ready => false,
+      GoAwayTxState::InFlight => {
+        self.clear();
+        true
+      }
       GoAwayTxState::Partial | GoAwayTxState::Stalled => {
         if self.consumed >= self.len {
           self.clear();
         }
+        false
       }
     }
   }
@@ -798,6 +803,11 @@ struct TxMeta {
   /// Whether this slot carries an outbound client `MAX_PUSH_ID` control frame
   /// (cleared once acknowledged on wire so inbound credit advances on transmit).
   is_max_push_id: bool,
+  /// Non-zero rollback token identifying an unacknowledged dynamic QPACK field
+  /// section queued in this slot (cleared on wire completion; rolled back if
+  /// this slot is withdrawn or purged with zero bytes written). Fits inside
+  /// the 2-byte trailing padding of the 1-byte flags above (0 extra bytes).
+  qpack_token: u16,
 }
 
 /// Metadata for one queued transmit slot (bare tier: no refcounted body — the
@@ -826,6 +836,7 @@ fn empty_tx_meta() -> TxMeta {
     is_push_promise: false,
     is_push_preamble: false,
     is_max_push_id: false,
+    qpack_token: 0,
   }
 }
 
@@ -836,6 +847,9 @@ fn empty_tx_meta() -> TxMeta {
 pub(crate) struct TxCompletion {
   /// Stream whose FIN-carrying transmit just completed on wire.
   pub(crate) fin_stream: Option<StreamId>,
+  /// Whether `reclaim` implicitly acknowledged an in-flight transmit (making
+  /// forward progress without an intervening `consume`).
+  pub(crate) implicit_ack: bool,
   /// Request stream whose outbound `PUSH_PROMISE` transmit just completed on wire.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) push_promise_stream: Option<StreamId>,
@@ -859,6 +873,13 @@ pub(crate) struct PurgeSummary {
   /// Whether the stream's push-stream preamble was purged with zero bytes sent.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) purged_unstarted_preamble: bool,
+  /// Non-zero QPACK dynamic section rollback tokens belonging to wholly
+  /// unstarted slots purged from the ring.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) purged_qpack_tokens: [u16; TX_N],
+  /// Number of valid entries in `purged_qpack_tokens`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) purged_qpack_count: u8,
 }
 
 #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
@@ -889,6 +910,7 @@ const fn empty_tx_meta() -> TxMeta {
 struct TxFront {
   consumed: usize,
   consume_seen: bool,
+  stalled: bool,
 }
 
 /// A fixed-capacity ring of transmit slots.
@@ -979,6 +1001,7 @@ where
       Some(f) if f.consume_seen && f.consumed < self.front_total(head) => {
         if let Some(front) = self.front.as_mut() {
           front.consume_seen = false;
+          front.stalled = false;
         }
         f.consumed
       }
@@ -1005,6 +1028,7 @@ where
       self.front = Some(TxFront {
         consumed: 0,
         consume_seen: false,
+        stalled: false,
       });
     }
     self.build_transmit(self.head, consumed)
@@ -1026,7 +1050,8 @@ where
       Some(f) if f.consume_seen && f.consumed < self.front_total(head) => {
         return TxCompletion::default();
       }
-      Some(_) => {
+      Some(f) => {
+        completion.implicit_ack = !f.consume_seen;
         if let Some(slot) = self.slots.get_mut(head)
           && !slot.tombstone
           && let StreamKind::Existing(sid) = slot.kind
@@ -1044,6 +1069,10 @@ where
           if slot.is_max_push_id {
             completion.max_push_id = true;
             slot.is_max_push_id = false;
+          }
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          {
+            slot.qpack_token = 0;
           }
         }
         self.advance_head(head, capacity);
@@ -1194,6 +1223,21 @@ impl<B> TxRing<'_, B> {
       let total = self.slots.get(self.head).map_or(0, slot_total);
       front.consumed = front.consumed.saturating_add(n).min(total);
       front.consume_seen = true;
+      front.stalled = n == 0 && front.consumed < total;
+    }
+  }
+
+  /// Whether the last poll of the ring head recorded zero write progress
+  /// (`consume(0)` with remaining bytes).
+  pub(crate) const fn is_stalled(&self) -> bool {
+    matches!(self.front, Some(f) if f.stalled)
+  }
+
+  /// Clears a zero-progress stall on the ring head after another channel made
+  /// forward progress.
+  pub(crate) fn clear_stall(&mut self) {
+    if let Some(front) = self.front.as_mut() {
+      front.stalled = false;
     }
   }
 
@@ -1244,6 +1288,10 @@ impl<B> TxRing<'_, B> {
         completion.max_push_id = true;
         slot.is_max_push_id = false;
       }
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      {
+        slot.qpack_token = 0;
+      }
     }
     completion
   }
@@ -1275,6 +1323,7 @@ impl<B> TxRing<'_, B> {
         completion.max_push_id = true;
         slot.is_max_push_id = false;
       }
+      slot.qpack_token = 0;
     }
     completion
   }
@@ -1471,6 +1520,18 @@ where
             summary.purged_unstarted_preamble = true;
           }
         }
+        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        if slot.qpack_token != 0 {
+          let tok = slot.qpack_token;
+          slot.qpack_token = 0;
+          if !head_started {
+            let idx = usize::from(summary.purged_qpack_count);
+            if let Some(dst) = summary.purged_qpack_tokens.get_mut(idx) {
+              *dst = tok;
+              summary.purged_qpack_count = summary.purged_qpack_count.saturating_add(1);
+            }
+          }
+        }
         slot.tombstone = true;
         clear_slot_body(slot);
         if !head_completed {
@@ -1526,6 +1587,7 @@ where
       slot.is_push_promise = false;
       slot.is_push_preamble = false;
       slot.is_max_push_id = false;
+      slot.qpack_token = 0;
     }
     clear_slot_body(slot);
     self.len = self.len.saturating_add(1);
@@ -1588,12 +1650,32 @@ where
     Ok(())
   }
 
+  /// Tags the most recently enqueued transmit slot with a non-zero QPACK
+  /// dynamic section rollback token so pre-transmission withdrawal or purging
+  /// releases only that section's encoder references.
+  pub(crate) fn tag_last_qpack_token(&mut self, token: u16) {
+    if token == 0 || self.len == 0 {
+      return;
+    }
+    let capacity = self.capacity_via_mut();
+    if capacity == 0 {
+      return;
+    }
+    let idx = wrap_add(self.head, self.len.saturating_sub(1), capacity);
+    if let Some(slot) = self.slots.get_mut(idx) {
+      slot.qpack_token = token;
+    }
+  }
+
   /// Withdraws every wholly unstarted outbound server `PUSH_PROMISE` slot in
   /// the ring on receipt of peer `GOAWAY` (RFC 9114 §5.2), preserving any
   /// head transmit that already started writing (`!consume_seen || consumed > 0`).
-  /// Invokes `on_purged` with each withdrawn promise's request stream ID in
-  /// ring order.
-  pub(crate) fn withdraw_unstarted_push_promises(&mut self, mut on_purged: impl FnMut(StreamId)) {
+  /// Invokes `on_purged` with each withdrawn promise's request stream ID and
+  /// QPACK section rollback token (`0` when statically encoded) in ring order.
+  pub(crate) fn withdraw_unstarted_push_promises(
+    &mut self,
+    mut on_purged: impl FnMut(StreamId, u16),
+  ) {
     let capacity = self.capacity_via_mut();
     let mut purged_head = false;
     for offset in 0..self.len.min(capacity) {
@@ -1609,13 +1691,15 @@ where
           );
         if !started {
           slot.is_push_promise = false;
+          let token = slot.qpack_token;
+          slot.qpack_token = 0;
           slot.tombstone = true;
           clear_slot_body(slot);
           if offset == 0 {
             purged_head = true;
           }
           if let StreamKind::Existing(sid) = slot.kind {
-            on_purged(sid);
+            on_purged(sid, token);
           }
         }
       }
@@ -1657,6 +1741,7 @@ where
     slot.is_push_promise = false;
     slot.is_push_preamble = false;
     slot.is_max_push_id = false;
+    slot.qpack_token = 0;
     slot.body = Some(body);
     self.len = self.len.saturating_add(1);
     Ok(())

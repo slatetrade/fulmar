@@ -37,9 +37,36 @@ pub const MAX_BLOCKED_TAIL_BYTES: usize = 65_536;
 /// stream (`0x02`) or decoder stream (`0x03`) (128 KiB).
 pub const MAX_QPACK_OUT_BYTES: usize = 131_072;
 
+/// Upper bound on aggregate decoded field-section bytes (sum of
+/// `name.len() + value.len() + 32` per line, RFC 9114 §4.2.2) accepted by
+/// [`decode_field_section_dynamic`] (64 KiB) to prevent indexed-line memory
+/// amplification.
+pub const MAX_DECODED_FIELD_SECTION_BYTES: usize = 65_536;
+
+/// Upper bound on the number of field lines accepted in one dynamically
+/// decoded QPACK field section.
+pub const MAX_DECODED_FIELD_LINES: usize = 512;
+
 /// Upper bound on distinct unacknowledged sections tracked per stream on the
 /// QPACK encoder.
 const MAX_UNACKED_SECTIONS_PER_STREAM: usize = 64;
+
+/// Connection-wide ceiling on distinct streams with unacknowledged dynamic
+/// sections on the QPACK encoder.
+const MAX_UNACKED_STREAMS: usize = 64;
+
+/// Connection-wide ceiling on total unacknowledged dynamic sections tracked on
+/// the QPACK encoder.
+const MAX_TOTAL_UNACKED_SECTIONS: usize = 256;
+
+/// Connection-wide ceiling on total dynamic table references held across all
+/// unacknowledged sections on the QPACK encoder.
+const MAX_TOTAL_UNACKED_REFS: usize = 2048;
+
+/// Local ceiling on ready-to-replay parked streams awaiting driver replay
+/// calls, kept separate from the protocol `SETTINGS_QPACK_BLOCKED_STREAMS`
+/// budget.
+const MAX_READY_PARKED_STREAMS: usize = 64;
 
 /// Decoded RFC 9204 §4.5.1 QPACK field-section prefix.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -83,11 +110,11 @@ pub enum DynamicDecodeError {
   LocalLimit,
 }
 
-/// Parses an RFC 9204 §4.5.1 QPACK field-section prefix against
-/// `max_table_capacity` and the decoder's `total_insert_count`.
+/// Parses an RFC 9204 §4.5.1 QPACK field-section prefix against the full
+/// advertised `max_table_capacity` and the decoder's `total_insert_count`.
 pub fn parse_dynamic_prefix(
   input: &[u8],
-  max_table_capacity: usize,
+  max_table_capacity: u64,
   total_insert_count: u64,
 ) -> Result<DynamicPrefix, QpackError> {
   let (ric_n, encoded_ric) = decode_int(input, 8)?;
@@ -173,13 +200,16 @@ pub fn decode_field_section_dynamic(
   out: &mut Vec<(String, String)>,
 ) -> Result<u64, DynamicDecodeError> {
   out.clear();
-  let prefix = parse_dynamic_prefix(input, table.max_capacity(), table.insert_count())
+  let max_cap_u64 = u64::try_from(table.max_capacity()).unwrap_or(u64::MAX);
+  let prefix = parse_dynamic_prefix(input, max_cap_u64, table.insert_count())
     .map_err(DynamicDecodeError::Protocol)?;
   if prefix.ric > table.insert_count() {
     return Err(DynamicDecodeError::Blocked(prefix.ric));
   }
   let mut pos = prefix.body_offset;
   let mut local_err = false;
+  let mut decoded_bytes = 0usize;
+  let mut line_count = 0usize;
   while pos < input.len() {
     let &b = input
       .get(pos)
@@ -201,14 +231,26 @@ pub fn decode_field_section_dynamic(
           .map_err(|_| DynamicDecodeError::Protocol(QpackError::BadStaticIndex))?;
         let (name, value) = static_table::entry(sidx)
           .ok_or(DynamicDecodeError::Protocol(QpackError::BadStaticIndex))?;
-        if !local_err {
-          out.push((String::from(name), String::from(value)));
-        }
+        push_bytes_pair(
+          name.as_bytes(),
+          value.as_bytes(),
+          out,
+          &mut decoded_bytes,
+          &mut line_count,
+          &mut local_err,
+        );
       } else {
         let (name_b, value_b) = table
           .get_pre_base(prefix.base, prefix.ric, idx)
           .map_err(DynamicDecodeError::Protocol)?;
-        push_bytes_pair(name_b, value_b, out, &mut local_err);
+        push_bytes_pair(
+          name_b,
+          value_b,
+          out,
+          &mut decoded_bytes,
+          &mut line_count,
+          &mut local_err,
+        );
       }
     } else if b & 0x40 != 0 {
       // RFC 9204 §4.5.4: Literal Field Line With Name Reference (0 1 N T Index(4+)).
@@ -230,14 +272,28 @@ pub fn decode_field_section_dynamic(
       };
       let val_bytes =
         decode_string_bytes(input, &mut pos, 7, 0x80).map_err(DynamicDecodeError::Protocol)?;
-      push_bytes_pair(name_bytes, &val_bytes, out, &mut local_err);
+      push_bytes_pair(
+        name_bytes,
+        &val_bytes,
+        out,
+        &mut decoded_bytes,
+        &mut line_count,
+        &mut local_err,
+      );
     } else if b & 0x20 != 0 {
       // RFC 9204 §4.5.6: Literal Field Line With Literal Name (0 0 1 N H NameLen(3+)).
       let name_bytes =
         decode_string_bytes(input, &mut pos, 3, 0x08).map_err(DynamicDecodeError::Protocol)?;
       let val_bytes =
         decode_string_bytes(input, &mut pos, 7, 0x80).map_err(DynamicDecodeError::Protocol)?;
-      push_bytes_pair(&name_bytes, &val_bytes, out, &mut local_err);
+      push_bytes_pair(
+        &name_bytes,
+        &val_bytes,
+        out,
+        &mut decoded_bytes,
+        &mut line_count,
+        &mut local_err,
+      );
     } else if b & 0x10 != 0 {
       // RFC 9204 §4.5.3: Indexed Field Line With Post-Base Index (0 0 0 1 Index(4+)).
       let (n, idx) = decode_int(rest, 4).map_err(DynamicDecodeError::Protocol)?;
@@ -245,7 +301,14 @@ pub fn decode_field_section_dynamic(
       let (name_b, value_b) = table
         .get_post_base(prefix.base, prefix.ric, idx)
         .map_err(DynamicDecodeError::Protocol)?;
-      push_bytes_pair(name_b, value_b, out, &mut local_err);
+      push_bytes_pair(
+        name_b,
+        value_b,
+        out,
+        &mut decoded_bytes,
+        &mut line_count,
+        &mut local_err,
+      );
     } else {
       // RFC 9204 §4.5.5: Literal Field Line With Post-Base Name Reference (0 0 0 0 N Index(3+)).
       let (n, idx) = decode_int(rest, 3).map_err(DynamicDecodeError::Protocol)?;
@@ -255,7 +318,14 @@ pub fn decode_field_section_dynamic(
         .map_err(DynamicDecodeError::Protocol)?;
       let val_bytes =
         decode_string_bytes(input, &mut pos, 7, 0x80).map_err(DynamicDecodeError::Protocol)?;
-      push_bytes_pair(name_b, &val_bytes, out, &mut local_err);
+      push_bytes_pair(
+        name_b,
+        &val_bytes,
+        out,
+        &mut decoded_bytes,
+        &mut line_count,
+        &mut local_err,
+      );
     }
   }
   if local_err {
@@ -269,14 +339,43 @@ fn push_bytes_pair(
   name_b: &[u8],
   value_b: &[u8],
   out: &mut Vec<(String, String)>,
+  decoded_bytes: &mut usize,
+  line_count: &mut usize,
   local_err: &mut bool,
 ) {
   if *local_err {
     return;
   }
+  let Some(next_lines) = line_count.checked_add(1) else {
+    *local_err = true;
+    out.clear();
+    return;
+  };
+  let Some(cost) = entry_size(name_b.len(), value_b.len()) else {
+    *local_err = true;
+    out.clear();
+    return;
+  };
+  let Some(next_bytes) = decoded_bytes.checked_add(cost) else {
+    *local_err = true;
+    out.clear();
+    return;
+  };
+  if next_lines > MAX_DECODED_FIELD_LINES || next_bytes > MAX_DECODED_FIELD_SECTION_BYTES {
+    *local_err = true;
+    out.clear();
+    return;
+  }
   match (core::str::from_utf8(name_b), core::str::from_utf8(value_b)) {
-    (Ok(n), Ok(v)) => out.push((String::from(n), String::from(v))),
-    _ => *local_err = true,
+    (Ok(n), Ok(v)) => {
+      *line_count = next_lines;
+      *decoded_bytes = next_bytes;
+      out.push((String::from(n), String::from(v)));
+    }
+    _ => {
+      *local_err = true;
+      out.clear();
+    }
   }
 }
 
@@ -286,7 +385,7 @@ fn write_dynamic_prefix(
   out: &mut [u8],
   ric: u64,
   base: u64,
-  max_table_capacity: usize,
+  max_table_capacity: u64,
 ) -> Result<usize, QpackError> {
   let enc_ric = encode_required_insert_count(ric, max_table_capacity)?;
   let at = encode_int(out, 0, enc_ric, 8, 0x00)?;
@@ -341,6 +440,8 @@ pub(crate) struct QpackOutBuf {
   in_flight: usize,
   consume_seen: bool,
   stalled: bool,
+  total_enqueued: u64,
+  total_written: u64,
 }
 
 impl QpackOutBuf {
@@ -351,6 +452,8 @@ impl QpackOutBuf {
       in_flight: 0,
       consume_seen: false,
       stalled: false,
+      total_enqueued: 0,
+      total_written: 0,
     }
   }
 
@@ -374,6 +477,24 @@ impl QpackOutBuf {
     self.stalled = false;
   }
 
+  #[inline]
+  pub(crate) const fn total_enqueued(&self) -> u64 {
+    self.total_enqueued
+  }
+
+  /// Cumulative bytes written to the transport, including an unconsumed
+  /// in-flight poll under the poll-advances contract.
+  #[inline]
+  pub(crate) fn effective_written(&self) -> u64 {
+    if self.in_flight > 0 && !self.consume_seen {
+      self
+        .total_written
+        .saturating_add(u64::try_from(self.in_flight).unwrap_or(u64::MAX))
+    } else {
+      self.total_written
+    }
+  }
+
   pub(crate) fn clear(&mut self) {
     self.buf.clear();
     self.head = 0;
@@ -391,19 +512,30 @@ impl QpackOutBuf {
       return false;
     }
     self.buf.extend_from_slice(bytes);
+    self.total_enqueued = self
+      .total_enqueued
+      .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     true
   }
 
-  pub(crate) fn reclaim(&mut self) {
+  /// Reclaims the previously yielded slice, returning `true` if an implicit
+  /// full write (no intervening `consume`) made forward progress.
+  pub(crate) fn reclaim(&mut self) -> bool {
     if self.in_flight == 0 {
-      return;
+      return false;
     }
-    if !self.consume_seen {
-      self.head = self.head.saturating_add(self.in_flight).min(self.buf.len());
+    let implicit_ack = !self.consume_seen;
+    if implicit_ack {
+      let advance = self.in_flight;
+      self.head = self.head.saturating_add(advance).min(self.buf.len());
+      self.total_written = self
+        .total_written
+        .saturating_add(u64::try_from(advance).unwrap_or(u64::MAX));
     }
     self.in_flight = 0;
     self.consume_seen = false;
     self.compact();
+    implicit_ack
   }
 
   pub(crate) fn consume(&mut self, n: usize) {
@@ -413,6 +545,9 @@ impl QpackOutBuf {
     let taken = n.min(self.in_flight);
     self.head = self.head.saturating_add(taken).min(self.buf.len());
     self.in_flight = self.in_flight.saturating_sub(taken);
+    self.total_written = self
+      .total_written
+      .saturating_add(u64::try_from(taken).unwrap_or(u64::MAX));
     self.consume_seen = true;
     self.stalled = taken == 0 && self.has_pending();
     self.compact();
@@ -442,6 +577,7 @@ impl QpackOutBuf {
 /// One unacknowledged encoded field section tracked on the QPACK encoder.
 struct UnackedSection {
   ric: u64,
+  token: u16,
   refs: Vec<u64>,
 }
 
@@ -452,10 +588,20 @@ struct UnackedSection {
 pub struct QpackEncoder {
   table: DynamicTable,
   local_max_cap: usize,
+  peer_wire_max_cap: u64,
   peer_max_blocked_streams: u64,
   peer_configured: bool,
   dec_stream: DecoderStreamDecoder,
   unacked: Vec<(StreamId, VecDeque<UnackedSection>)>,
+  total_unacked_sections: usize,
+  total_unacked_refs: usize,
+  next_section_token: u16,
+  /// Cumulative `QpackOutBuf::total_enqueued` end offset for each inserted
+  /// dynamic entry not yet confirmed transmitted to the transport.
+  pending_insert_ends: VecDeque<u64>,
+  /// Number of encoder-stream insert instructions confirmed transmitted (via
+  /// explicit consumption or implicit full-write completion).
+  tx_insert_count: u64,
   pub(crate) out: QpackOutBuf,
 }
 
@@ -466,12 +612,18 @@ impl QpackEncoder {
   pub fn new(local_max_cap: usize) -> Self {
     let cap = local_max_cap.min(MAX_DYNAMIC_TABLE_CAPACITY);
     Self {
-      table: DynamicTable::new(0),
+      table: DynamicTable::new_encoder(0),
       local_max_cap: cap,
+      peer_wire_max_cap: 0,
       peer_max_blocked_streams: 0,
       peer_configured: false,
       dec_stream: DecoderStreamDecoder::new(),
       unacked: Vec::new(),
+      total_unacked_sections: 0,
+      total_unacked_refs: 0,
+      next_section_token: 1,
+      pending_insert_ends: VecDeque::new(),
+      tx_insert_count: 0,
       out: QpackOutBuf::new(),
     }
   }
@@ -488,6 +640,55 @@ impl QpackEncoder {
     &self.table
   }
 
+  /// Number of pending outbound QPACK encoder-stream (`0x02`) bytes awaiting
+  /// transmission.
+  #[inline]
+  pub fn pending_encoder_bytes(&self) -> usize {
+    self.out.pending_len()
+  }
+
+  /// Lends the next slice of pending QPACK encoder-stream (`0x02`) instruction
+  /// bytes, or `None` if empty.
+  ///
+  /// Follows the poll-advances contract: calling `poll_encoder_stream` again
+  /// without an intervening [`consume_encoder_stream`](Self::consume_encoder_stream)
+  /// acknowledges the previously yielded slice as fully written.
+  pub fn poll_encoder_stream(&mut self) -> Option<&[u8]> {
+    let _ = self.out.reclaim();
+    self.advance_tx_insert_count();
+    self.out.poll()
+  }
+
+  /// Records that `n` bytes of the slice last lent by
+  /// [`poll_encoder_stream`](Self::poll_encoder_stream) were written to the
+  /// transport.
+  pub fn consume_encoder_stream(&mut self, n: usize) {
+    self.out.consume(n);
+    self.advance_tx_insert_count();
+  }
+
+  /// Explicitly acknowledges the slice last lent by
+  /// [`poll_encoder_stream`](Self::poll_encoder_stream) as fully written
+  /// without lending a new slice.
+  pub fn ack_encoder_stream(&mut self) {
+    let _ = self.out.reclaim();
+    self.advance_tx_insert_count();
+  }
+
+  /// Advances `tx_insert_count` across every queued insert instruction whose
+  /// final wire byte has been written to the transport.
+  pub(crate) fn advance_tx_insert_count(&mut self) {
+    let written = self.out.effective_written();
+    while let Some(&end) = self.pending_insert_ends.front() {
+      if end <= written {
+        let _ = self.pending_insert_ends.pop_front();
+        self.tx_insert_count = self.tx_insert_count.saturating_add(1);
+      } else {
+        break;
+      }
+    }
+  }
+
   /// Applies the peer's advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` and
   /// `SETTINGS_QPACK_BLOCKED_STREAMS`, emitting `Set Dynamic Table Capacity` on
   /// the encoder stream when a non-zero capacity is negotiated.
@@ -496,12 +697,13 @@ impl QpackEncoder {
       return;
     }
     self.peer_configured = true;
+    self.peer_wire_max_cap = peer_max_cap;
     self.peer_max_blocked_streams = peer_max_blocked_streams;
-    let peer_cap = usize::try_from(peer_max_cap)
+    let peer_storage_cap = usize::try_from(peer_max_cap)
       .unwrap_or(usize::MAX)
       .min(MAX_DYNAMIC_TABLE_CAPACITY);
-    self.table = DynamicTable::new(peer_cap);
-    let active_cap = self.local_max_cap.min(peer_cap);
+    self.table = DynamicTable::new_encoder(peer_storage_cap);
+    let active_cap = self.local_max_cap.min(peer_storage_cap);
     if active_cap > 0
       && self.table.set_capacity(active_cap).is_ok()
       && let Ok(cap_u64) = u64::try_from(active_cap)
@@ -516,8 +718,12 @@ impl QpackEncoder {
   /// Feeds inbound peer decoder-stream (`0x03`) bytes, processing `SectionAck`,
   /// `StreamCancellation`, and `InsertCountIncrement`.
   pub fn feed_decoder_stream(&mut self, bytes: &[u8]) -> Result<(), H3Error> {
+    self.advance_tx_insert_count();
+    let tx_ic = self.tx_insert_count;
     let table = &mut self.table;
     let unacked = &mut self.unacked;
+    let total_sections = &mut self.total_unacked_sections;
+    let total_refs = &mut self.total_unacked_refs;
     self
       .dec_stream
       .feed(bytes, |instr| match instr {
@@ -528,9 +734,17 @@ impl QpackEncoder {
           let Some((_, queue)) = unacked.get_mut(pos) else {
             return Err(H3Error::QpackDecoderStreamError);
           };
+          let Some(front) = queue.front() else {
+            return Err(H3Error::QpackDecoderStreamError);
+          };
+          if front.ric > tx_ic {
+            return Err(H3Error::QpackDecoderStreamError);
+          }
           let Some(sec) = queue.pop_front() else {
             return Err(H3Error::QpackDecoderStreamError);
           };
+          *total_sections = total_sections.saturating_sub(1);
+          *total_refs = total_refs.saturating_sub(sec.refs.len());
           for abs in sec.refs {
             table.release_ref(abs);
           }
@@ -543,7 +757,9 @@ impl QpackEncoder {
         DecoderInstruction::StreamCancellation(id) => {
           if let Some(pos) = unacked.iter().position(|(sid, _)| *sid == id) {
             let (_, queue) = unacked.swap_remove(pos);
+            *total_sections = total_sections.saturating_sub(queue.len());
             for sec in queue {
+              *total_refs = total_refs.saturating_sub(sec.refs.len());
               for abs in sec.refs {
                 table.release_ref(abs);
               }
@@ -552,7 +768,7 @@ impl QpackEncoder {
           Ok(())
         }
         DecoderInstruction::InsertCountIncrement(inc) => table
-          .increment_known_received(inc)
+          .increment_known_received_up_to(inc, tx_ic)
           .map_err(|_| H3Error::QpackDecoderStreamError),
       })
       .map_err(|e| match e {
@@ -561,17 +777,70 @@ impl QpackEncoder {
       })
   }
 
-  /// Releases any tracked unacknowledged sections for a cancelled local stream
-  /// (e.g. if stream registration failed after encoding).
+  /// Releases any tracked unacknowledged sections for a cancelled local stream.
   pub fn cancel_stream(&mut self, id: StreamId) {
     if let Some(pos) = self.unacked.iter().position(|(sid, _)| *sid == id) {
       let (_, queue) = self.unacked.swap_remove(pos);
+      self.total_unacked_sections = self.total_unacked_sections.saturating_sub(queue.len());
       for sec in queue {
+        self.total_unacked_refs = self.total_unacked_refs.saturating_sub(sec.refs.len());
         for abs in sec.refs {
           self.table.release_ref(abs);
         }
       }
     }
+  }
+
+  /// Rolls back a specific unstarted queued dynamic field section identified by
+  /// `token` on `id`, releasing its references while preserving every other
+  /// transmitted or still-queued section on `id` in FIFO order.
+  pub(crate) fn rollback_section(&mut self, id: StreamId, token: u16) {
+    if token == 0 {
+      return;
+    }
+    let Some(pos) = self.unacked.iter().position(|(sid, _)| *sid == id) else {
+      return;
+    };
+    let Some((_, queue)) = self.unacked.get_mut(pos) else {
+      return;
+    };
+    let Some(sec_idx) = queue.iter().position(|s| s.token == token) else {
+      return;
+    };
+    if let Some(sec) = queue.remove(sec_idx) {
+      self.total_unacked_sections = self.total_unacked_sections.saturating_sub(1);
+      self.total_unacked_refs = self.total_unacked_refs.saturating_sub(sec.refs.len());
+      for abs in sec.refs {
+        self.table.release_ref(abs);
+      }
+    }
+    if queue.is_empty() {
+      let _ = self.unacked.swap_remove(pos);
+    }
+  }
+
+  /// Allocates a non-zero `u16` rollback token not currently used by any live
+  /// unacknowledged section.
+  fn alloc_section_token(&mut self) -> u16 {
+    for _ in 0..u16::MAX {
+      let candidate = if self.next_section_token == 0 {
+        1
+      } else {
+        self.next_section_token
+      };
+      self.next_section_token = candidate.wrapping_add(1);
+      if self.next_section_token == 0 {
+        self.next_section_token = 1;
+      }
+      let used = self
+        .unacked
+        .iter()
+        .any(|(_, q)| q.iter().any(|s| s.token == candidate));
+      if !used {
+        return candidate;
+      }
+    }
+    1
   }
 
   /// Counts distinct streams currently holding an unacknowledged section whose
@@ -607,7 +876,8 @@ impl QpackEncoder {
   /// Whether inserting one more entry into the dynamic table respects the RFC
   /// 9204 §4.5.1.1 `MaxEntries` wrap-around window (`insert_count - krc < MaxEntries`).
   fn can_insert_within_window(&self) -> bool {
-    let max_entries = self.table.max_entries();
+    let wire_max_entries = self.peer_wire_max_cap.wrapping_shr(5);
+    let max_entries = self.table.max_entries().min(wire_max_entries);
     if max_entries == 0 {
       return false;
     }
@@ -621,44 +891,63 @@ impl QpackEncoder {
   /// Encodes a pre-validated slice of `(name, value)` pairs into `out` using
   /// the dynamic table when active and stream-safe, returning bytes written.
   ///
-  /// Any dynamic insertions are emitted onto `self.out` (`QpackEncOut`). Entry
-  /// reference counts and `UnackedSection` tracking are committed ONLY if the
-  /// full field section fits in `out` (so a `BufferExhausted` refusal leaves no
-  /// leaked references).
+  /// Any dynamic insertions are emitted onto the encoder stream (draining via
+  /// [`poll_encoder_stream`](Self::poll_encoder_stream)). Entry reference
+  /// counts and unacknowledged-section tracking are committed ONLY if the full
+  /// field section fits in `out`.
   pub fn encode_pairs(
     &mut self,
     stream_id: Option<StreamId>,
     pairs: &[(String, String)],
     out: &mut [u8],
   ) -> Result<usize, EncodeError> {
-    let Some(id) = stream_id.filter(|_| self.table.capacity() > 0) else {
-      return super::encode::encode_field_section(
-        pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
-        out,
-      )
-      .map_err(|e| match e {
-        QpackError::Buffer(_) => EncodeError::BufferExhausted,
-        other => EncodeError::Qpack(other),
-      });
+    let (written, _) = self.encode_pairs_tracked(stream_id, pairs, out)?;
+    Ok(written)
+  }
+
+  /// Internal tracked twin of [`encode_pairs`](Self::encode_pairs) returning
+  /// `(bytes_written, rollback_token)` (`0` when no dynamic section was
+  /// committed, non-zero when an `UnackedSection` was appended for `stream_id`).
+  pub(crate) fn encode_pairs_tracked(
+    &mut self,
+    stream_id: Option<StreamId>,
+    pairs: &[(String, String)],
+    out: &mut [u8],
+  ) -> Result<(usize, u16), EncodeError> {
+    let encode_static = |out: &mut [u8]| {
+      super::encode::encode_field_section(pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())), out)
+        .map(|n| (n, 0u16))
+        .map_err(|e| match e {
+          QpackError::Buffer(_) => EncodeError::BufferExhausted,
+          other => EncodeError::Qpack(other),
+        })
     };
 
-    // Guard per-stream unacked depth; fall back to static-only if saturated.
-    let stream_unacked_len = self
+    let Some(id) = stream_id.filter(|_| self.table.capacity() > 0) else {
+      return encode_static(out);
+    };
+
+    // Enforce both per-stream and connection-wide unacked bounds; fall back
+    // cleanly to static-only encoding at saturation.
+    if self.total_unacked_sections >= MAX_TOTAL_UNACKED_SECTIONS
+      || self.total_unacked_refs >= MAX_TOTAL_UNACKED_REFS
+    {
+      return encode_static(out);
+    }
+    let existing_len = self
       .unacked
       .iter()
       .find(|(sid, _)| *sid == id)
-      .map_or(0, |(_, q)| q.len());
-    if stream_unacked_len >= MAX_UNACKED_SECTIONS_PER_STREAM {
-      return super::encode::encode_field_section(
-        pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
-        out,
-      )
-      .map_err(|e| match e {
-        QpackError::Buffer(_) => EncodeError::BufferExhausted,
-        other => EncodeError::Qpack(other),
-      });
+      .map(|(_, q)| q.len());
+    let stream_saturated = match existing_len {
+      Some(n) => n >= MAX_UNACKED_SECTIONS_PER_STREAM,
+      None => self.unacked.len() >= MAX_UNACKED_STREAMS,
+    };
+    if stream_saturated {
+      return encode_static(out);
     }
 
+    let ref_budget = MAX_TOTAL_UNACKED_REFS.saturating_sub(self.total_unacked_refs);
     let allow_risky = self.can_risk_block(id);
     let max_ref_exclusive = if allow_risky {
       u64::MAX
@@ -667,8 +956,9 @@ impl QpackEncoder {
     };
 
     // Pass 1: choose representation per line and optionally insert worthwhile
-    // non-static pairs into the dynamic table (only when unreferenced eviction
-    // succeeds, within the MaxEntries window, and within MAX_QPACK_OUT_BYTES).
+    // non-static pairs into the dynamic table (only when unreferenced and
+    // known-received eviction succeeds, within the MaxEntries window, and
+    // within MAX_QPACK_OUT_BYTES).
     let mut plan: Vec<PlannedLine> = Vec::with_capacity(pairs.len());
     let mut referenced_abs: Vec<u64> = Vec::new();
     let mut max_abs: Option<u64> = None;
@@ -680,7 +970,9 @@ impl QpackEncoder {
         plan.push(PlannedLine::StaticIndexed(sidx));
         continue;
       }
-      if let Some(abs) = self.table.find_name_value(nb, vb, max_ref_exclusive) {
+      if referenced_abs.len() < ref_budget
+        && let Some(abs) = self.table.find_name_value(nb, vb, max_ref_exclusive)
+      {
         plan.push(PlannedLine::DynamicIndexed(abs));
         referenced_abs.push(abs);
         max_abs = Some(max_abs.map_or(abs, |m| m.max(abs)));
@@ -713,13 +1005,18 @@ impl QpackEncoder {
           && self.out.has_room(enc_tmp.len())
           && let Ok(abs) = self.table.insert(nb, vb)
         {
-          let _ = self.out.extend(&enc_tmp);
+          if self.out.extend(&enc_tmp) {
+            self
+              .pending_insert_ends
+              .push_back(self.out.total_enqueued());
+          }
           inserted_abs = Some(abs);
         }
       }
 
       if let Some(abs) = inserted_abs
         && allow_risky
+        && referenced_abs.len() < ref_budget
       {
         plan.push(PlannedLine::DynamicIndexed(abs));
         referenced_abs.push(abs);
@@ -728,7 +1025,9 @@ impl QpackEncoder {
       }
       if let Some(sidx) = static_name {
         plan.push(PlannedLine::StaticNameRef(sidx));
-      } else if let Some(abs) = self.table.find_name(nb, max_ref_exclusive) {
+      } else if referenced_abs.len() < ref_budget
+        && let Some(abs) = self.table.find_name(nb, max_ref_exclusive)
+      {
         plan.push(PlannedLine::DynamicNameRef(abs));
         referenced_abs.push(abs);
         max_abs = Some(max_abs.map_or(abs, |m| m.max(abs)));
@@ -781,8 +1080,7 @@ impl QpackEncoder {
       other => EncodeError::Qpack(other),
     };
 
-    let mut at =
-      write_dynamic_prefix(out, ric, base, self.table.max_capacity()).map_err(map_err)?;
+    let mut at = write_dynamic_prefix(out, ric, base, self.peer_wire_max_cap).map_err(map_err)?;
     for (item, (name, value)) in plan.iter().zip(pairs.iter()) {
       at = match *item {
         PlannedLine::StaticIndexed(sidx) => {
@@ -818,12 +1116,16 @@ impl QpackEncoder {
 
     // Commit reference counts and unacked-section tracking ONLY after the full
     // field section fit into `out`.
-    if ric > 0 {
+    let token = if ric > 0 {
+      let tok = self.alloc_section_token();
       for &abs in &final_refs {
         let _ = self.table.add_ref(abs);
       }
+      self.total_unacked_sections = self.total_unacked_sections.saturating_add(1);
+      self.total_unacked_refs = self.total_unacked_refs.saturating_add(final_refs.len());
       let sec = UnackedSection {
         ric,
+        token: tok,
         refs: final_refs,
       };
       if let Some((_, queue)) = self.unacked.iter_mut().find(|(sid, _)| *sid == id) {
@@ -833,8 +1135,11 @@ impl QpackEncoder {
         queue.push_back(sec);
         self.unacked.push((id, queue));
       }
-    }
-    Ok(at)
+      tok
+    } else {
+      0
+    };
+    Ok((at, token))
   }
 }
 
@@ -917,10 +1222,44 @@ impl QpackDecoder {
     self.max_blocked_streams
   }
 
-  /// Number of streams currently parked waiting on encoder-stream inserts.
+  /// Number of pending outbound QPACK decoder-stream (`0x03`) bytes awaiting
+  /// transmission.
+  #[inline]
+  pub fn pending_decoder_bytes(&self) -> usize {
+    self.out.pending_len()
+  }
+
+  /// Lends the next slice of pending QPACK decoder-stream (`0x03`) feedback
+  /// bytes, or `None` if empty.
+  ///
+  /// Follows the poll-advances contract: calling `poll_decoder_stream` again
+  /// without an intervening [`consume_decoder_stream`](Self::consume_decoder_stream)
+  /// acknowledges the previously yielded slice as fully written.
+  pub fn poll_decoder_stream(&mut self) -> Option<&[u8]> {
+    let _ = self.out.reclaim();
+    self.out.poll()
+  }
+
+  /// Records that `n` bytes of the slice last lent by
+  /// [`poll_decoder_stream`](Self::poll_decoder_stream) were written to the
+  /// transport.
+  pub fn consume_decoder_stream(&mut self, n: usize) {
+    self.out.consume(n);
+  }
+
+  /// Explicitly acknowledges the slice last lent by
+  /// [`poll_decoder_stream`](Self::poll_decoder_stream) as fully written
+  /// without lending a new slice.
+  pub fn ack_decoder_stream(&mut self) {
+    let _ = self.out.reclaim();
+  }
+
+  /// Number of streams currently blocked waiting for encoder-stream inserts
+  /// (`ric > table.insert_count()`, RFC 9204 §2.2.1).
   #[inline]
   pub fn blocked_count(&self) -> usize {
-    self.blocked.len()
+    let ic = self.table.insert_count();
+    self.blocked.iter().filter(|b| b.ric > ic).count()
   }
 
   /// Whether `id` currently has a parked blocked entry (either still waiting
@@ -958,19 +1297,22 @@ impl QpackDecoder {
     true
   }
 
-  /// Takes `id`'s parked entry once it is ready to replay (`ric <= insert_count`).
+  /// Takes `id`'s parked entry once it is ready to replay (`ric <= insert_count`),
+  /// removing any stale queued unblock notification for `id`.
   pub(crate) fn take_ready(&mut self, id: StreamId) -> Option<BlockedEntry> {
     let ic = self.table.insert_count();
     let pos = self
       .blocked
       .iter()
       .position(|b| b.id == id && b.ric <= ic)?;
+    self.pending_unblocked.retain(|&sid| sid != id);
     Some(self.blocked.swap_remove(pos))
   }
 
   /// Parks stream `id` waiting for `ric`, enforcing `max_blocked_streams`
-  /// (`QPACK_DECOMPRESSION_FAILED`, RFC 9204 §2.1.2) and `MAX_BLOCKED_TAIL_BYTES`
-  /// (`H3_EXCESSIVE_LOAD`).
+  /// (`QPACK_DECOMPRESSION_FAILED`, RFC 9204 §2.1.2 / §2.2.1) BEFORE local
+  /// `MAX_BLOCKED_TAIL_BYTES` and ready-queue storage caps (`H3_EXCESSIVE_LOAD`)
+  /// so protocol errors are invariant to chunking.
   pub(crate) fn park_blocked(
     &mut self,
     id: StreamId,
@@ -978,20 +1320,41 @@ impl QpackDecoder {
     tail: &[u8],
     deferred_fin: bool,
   ) -> Result<(), H3Error> {
+    let ic = self.table.insert_count();
+    if let Some(pos) = self.blocked.iter().position(|b| b.id == id) {
+      let was_blocked = self.blocked.get(pos).is_some_and(|b| b.ric > ic);
+      if !was_blocked && ric > ic {
+        let currently_blocked = u64::try_from(self.blocked_count()).unwrap_or(u64::MAX);
+        if currently_blocked >= self.max_blocked_streams {
+          return Err(H3Error::QpackDecompressionFailed);
+        }
+      }
+      if tail.len() > MAX_BLOCKED_TAIL_BYTES {
+        return Err(H3Error::ExcessiveLoad);
+      }
+      if let Some(existing) = self.blocked.get_mut(pos) {
+        existing.ric = ric;
+        existing.tail.clear();
+        existing.tail.extend_from_slice(tail);
+        existing.deferred_fin |= deferred_fin;
+        existing.signalled = false;
+      }
+      return Ok(());
+    }
+    if ric > ic {
+      let currently_blocked = u64::try_from(self.blocked_count()).unwrap_or(u64::MAX);
+      if currently_blocked >= self.max_blocked_streams {
+        return Err(H3Error::QpackDecompressionFailed);
+      }
+    }
     if tail.len() > MAX_BLOCKED_TAIL_BYTES {
       return Err(H3Error::ExcessiveLoad);
     }
-    if let Some(existing) = self.blocked.iter_mut().find(|b| b.id == id) {
-      existing.ric = ric;
-      existing.tail.clear();
-      existing.tail.extend_from_slice(tail);
-      existing.deferred_fin |= deferred_fin;
-      existing.signalled = false;
-      return Ok(());
-    }
-    let current = u64::try_from(self.blocked.len()).unwrap_or(u64::MAX);
-    if current >= self.max_blocked_streams {
-      return Err(H3Error::QpackDecompressionFailed);
+    let max_total = usize::try_from(self.max_blocked_streams.min(256))
+      .unwrap_or(256)
+      .saturating_add(MAX_READY_PARKED_STREAMS);
+    if self.blocked.len() >= max_total {
+      return Err(H3Error::ExcessiveLoad);
     }
     self.blocked.push(BlockedEntry {
       id,
@@ -1161,6 +1524,10 @@ pub struct DynamicQpack {
   /// Transient buffer holding the decoded UTF-8 field lines of the most recent
   /// dynamically decoded HEADERS / PUSH_PROMISE section.
   pub(crate) decoded: Vec<(String, String)>,
+  /// Round-robin cursor (`0..4`) across stalled transmit channels
+  /// (`GoAway`, `QpackEnc`, `QpackDec`, `Ring`) so no stalled stream starves
+  /// independent writable streams.
+  pub(crate) stall_rr: u8,
 }
 
 impl DynamicQpack {
@@ -1173,6 +1540,7 @@ impl DynamicQpack {
       decoder: QpackDecoder::new(max_table_capacity, max_blocked_streams),
       replay_buf: Vec::new(),
       decoded: Vec::new(),
+      stall_rr: 0,
     }
   }
 
@@ -1182,10 +1550,24 @@ impl DynamicQpack {
     &self.encoder
   }
 
+  /// Mutable reference to the QPACK encoder for standalone encoding and
+  /// encoder-stream draining.
+  #[inline]
+  pub fn encoder_mut(&mut self) -> &mut QpackEncoder {
+    &mut self.encoder
+  }
+
   /// Read-only view of the QPACK decoder.
   #[inline]
   pub const fn decoder(&self) -> &QpackDecoder {
     &self.decoder
+  }
+
+  /// Mutable reference to the QPACK decoder for standalone decoding and
+  /// decoder-stream draining.
+  #[inline]
+  pub fn decoder_mut(&mut self) -> &mut QpackDecoder {
+    &mut self.decoder
   }
 
   /// Configures the encoder once peer `SETTINGS` arrive.
@@ -1195,12 +1577,15 @@ impl DynamicQpack {
       .configure_peer(peer_max_cap, peer_max_blocked_streams);
   }
 
-  /// Drops queued outbound encoder/decoder stream bytes and pending unblocked
-  /// notifications when the connection fails.
+  /// Drops queued outbound encoder/decoder stream bytes, pending unblocked
+  /// notifications, and transient replay/decode buffers when the connection
+  /// fails.
   pub(crate) fn clear_outbound(&mut self) {
     self.encoder.out.clear();
     self.decoder.out.clear();
     self.decoder.pending_unblocked.clear();
+    self.replay_buf.clear();
+    self.decoded.clear();
   }
 }
 

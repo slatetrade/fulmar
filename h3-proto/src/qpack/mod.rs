@@ -31,8 +31,9 @@ pub use decode::{FieldLines, Pair, decode_field_section_into};
 pub(crate) use dynamic::collect_headers_with_limit;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub use dynamic::{
-  DynamicDecodeError, DynamicPrefix, DynamicQpack, MAX_BLOCKED_TAIL_BYTES, MAX_QPACK_OUT_BYTES,
-  QpackDecoder, QpackEncoder, decode_field_section_dynamic, parse_dynamic_prefix,
+  DynamicDecodeError, DynamicPrefix, DynamicQpack, MAX_BLOCKED_TAIL_BYTES, MAX_DECODED_FIELD_LINES,
+  MAX_DECODED_FIELD_SECTION_BYTES, MAX_QPACK_OUT_BYTES, QpackDecoder, QpackEncoder,
+  decode_field_section_dynamic, parse_dynamic_prefix,
 };
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub use dynamic_table::{
