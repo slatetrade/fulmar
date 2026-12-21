@@ -1,0 +1,522 @@
+//! RFC 7541 §4 HPACK FIFO dynamic table across bare `no_std` and heap tiers.
+//!
+//! Stores header bytes in a contiguous byte arena (compacted on wrap) and entry
+//! descriptors in a circular ring buffer, guaranteeing zero per-entry heap
+//! allocations and zero `unsafe`.
+
+use super::{ENTRY_OVERHEAD, HpackError, static_table::STATIC_TABLE_LEN};
+
+/// Metadata descriptor for one entry stored in a [`DynamicTable`].
+///
+/// Exposed so bare `no_std` callers can allocate a fixed-size `[EntryMeta; N]`
+/// backing array without heap allocation (see [`max_entries_for_size`]).
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct EntryMeta {
+  name_offset: u32,
+  name_len: u32,
+  value_len: u32,
+}
+
+/// Returns the maximum number of entries a [`DynamicTable`] of `max_size`
+/// octets can hold concurrently (`floor(max_size / 32)` per RFC 7541 §4.1).
+#[inline]
+pub const fn max_entries_for_size(max_size: usize) -> usize {
+  max_size.wrapping_shr(5)
+}
+
+/// Overflow-safe circular-ring slot lookup (`(head + offset) % cap` where
+/// `head < cap` and `offset < cap`).
+#[inline]
+const fn ring_slot(head: usize, offset: usize, cap: usize) -> usize {
+  let rem = cap.saturating_sub(head);
+  if offset >= rem {
+    offset.saturating_sub(rem)
+  } else {
+    head.saturating_add(offset)
+  }
+}
+
+/// Result of scanning the dynamic table for an outbound `(name, value)` pair.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum DynamicLookup {
+  /// Neither the name nor the value is in the dynamic table.
+  None,
+  /// First (newest) dynamic entry matching `name` only (1-based HPACK index `>= 62`).
+  NameOnly(usize),
+  /// First (newest) dynamic entry matching both `name` and `value` (1-based HPACK index `>= 62`).
+  Exact(usize),
+}
+
+#[derive(Debug)]
+enum TableStorage<'a> {
+  Disabled,
+  Borrowed {
+    bytes: &'a mut [u8],
+    meta: &'a mut [EntryMeta],
+  },
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  Owned {
+    bytes: std::vec::Vec<u8>,
+    meta: std::vec::Vec<EntryMeta>,
+  },
+}
+
+/// RFC 7541 §4 FIFO dynamic header table with exact 32-octet per-entry
+/// overhead accounting.
+///
+/// Supports three backing modes:
+/// - [`DynamicTable::disabled`]: zero-size table (`max_size == 0`, zero memory).
+/// - [`DynamicTable::from_buffers`]: bare `no_std` table backed by caller
+///   slices with zero heap allocation.
+/// - `DynamicTable::new` (on `std`, `alloc`, and `no-atomic` tiers): lazy heap
+///   storage that allocates nothing until entries are inserted and never
+///   exceeds `max_size`.
+#[derive(Debug)]
+pub struct DynamicTable<'a> {
+  storage: TableStorage<'a>,
+  max_size: u32,
+  size: usize,
+  head: usize,
+  count: usize,
+  read_pos: usize,
+  write_pos: usize,
+}
+
+impl DynamicTable<'static> {
+  /// Constructs a zero-capacity dynamic table (`max_size == 0`) using no
+  /// backing buffer or heap allocation.
+  #[inline]
+  pub const fn disabled() -> Self {
+    Self {
+      storage: TableStorage::Disabled,
+      max_size: 0,
+      size: 0,
+      head: 0,
+      count: 0,
+      read_pos: 0,
+      write_pos: 0,
+    }
+  }
+}
+
+cfg_heap! {
+  impl DynamicTable<'static> {
+    /// Constructs a lazily allocated heap-backed dynamic table with initial
+    /// maximum size `max_size` (typically `4_096`, RFC 9113 §6.5.2).
+    ///
+    /// Allocates no memory until entries are inserted.
+    #[inline]
+    pub const fn new(max_size: u32) -> Self {
+      Self {
+        storage: TableStorage::Owned {
+          bytes: std::vec::Vec::new(),
+          meta: std::vec::Vec::new(),
+        },
+        max_size,
+        size: 0,
+        head: 0,
+        count: 0,
+        read_pos: 0,
+        write_pos: 0,
+      }
+    }
+  }
+}
+
+impl<'a> DynamicTable<'a> {
+  /// Constructs a bare `no_std` dynamic table backed by caller-owned slices.
+  ///
+  /// Requires `bytes.len() >= max_size` and
+  /// `meta.len() >= max_entries_for_size(max_size)` so subsequent insertions
+  /// within `max_size` can never fail due to insufficient backing storage.
+  #[inline]
+  pub fn from_buffers(
+    max_size: u32,
+    bytes: &'a mut [u8],
+    meta: &'a mut [EntryMeta],
+  ) -> Result<Self, HpackError> {
+    let max_usize = usize::try_from(max_size).map_err(|_| HpackError::TableCapacityExceeded)?;
+    if bytes.len() < max_usize || meta.len() < max_entries_for_size(max_usize) {
+      return Err(HpackError::TableCapacityExceeded);
+    }
+    Ok(Self {
+      storage: TableStorage::Borrowed { bytes, meta },
+      max_size,
+      size: 0,
+      head: 0,
+      count: 0,
+      read_pos: 0,
+      write_pos: 0,
+    })
+  }
+
+  /// Returns the number of live entries in the dynamic table.
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.count
+  }
+
+  /// Returns `true` when the dynamic table holds no entries.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.count == 0
+  }
+
+  /// Returns the current RFC 7541 §4.1 dynamic table size in octets
+  /// (`Σ (name.len() + value.len() + 32)`).
+  #[inline]
+  pub const fn size(&self) -> usize {
+    self.size
+  }
+
+  /// Returns the current maximum dynamic table size in octets.
+  #[inline]
+  pub const fn max_size(&self) -> u32 {
+    self.max_size
+  }
+
+  /// Returns the fixed backing capacity upper bound (`Some(limit)`) for bare
+  /// or disabled tables, or `None` for heap-backed tables.
+  #[inline]
+  pub(crate) fn max_capacity_limit(&self) -> Option<u32> {
+    match &self.storage {
+      TableStorage::Disabled => Some(0),
+      TableStorage::Borrowed { bytes, meta } => {
+        let meta_cap = meta
+          .len()
+          .saturating_mul(ENTRY_OVERHEAD)
+          .saturating_add(ENTRY_OVERHEAD.saturating_sub(1));
+        let cap = bytes.len().min(meta_cap);
+        Some(u32::try_from(cap).unwrap_or(u32::MAX))
+      }
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      TableStorage::Owned { .. } => None,
+    }
+  }
+
+  /// Empties all entries from the dynamic table without changing `max_size`.
+  #[inline]
+  pub fn clear(&mut self) {
+    self.size = 0;
+    self.head = 0;
+    self.count = 0;
+    self.read_pos = 0;
+    self.write_pos = 0;
+  }
+
+  /// Returns the `(name, value)` slices for 0-based dynamic index `rel_index`,
+  /// where `0` is the most recently inserted entry (HPACK wire index `62`).
+  #[inline]
+  pub fn get(&self, rel_index: usize) -> Option<(&[u8], &[u8])> {
+    if rel_index >= self.count {
+      return None;
+    }
+    let (bytes, meta) = self.slices();
+    if meta.is_empty() {
+      return None;
+    }
+    let offset_from_head = self.count.saturating_sub(1).saturating_sub(rel_index);
+    let slot = ring_slot(self.head, offset_from_head, meta.len());
+    let entry = *meta.get(slot)?;
+    let start = usize::try_from(entry.name_offset).ok()?;
+    let name_len = usize::try_from(entry.name_len).ok()?;
+    let val_len = usize::try_from(entry.value_len).ok()?;
+    let mid = start.checked_add(name_len)?;
+    let end = mid.checked_add(val_len)?;
+    let name = bytes.get(start..mid)?;
+    let value = bytes.get(mid..end)?;
+    Some((name, value))
+  }
+
+  /// Looks up a 1-based HPACK dynamic index (`>= 62`), returning `None` if
+  /// `hpack_index <= 61` or past the end of the table.
+  #[inline]
+  pub fn get_hpack(&self, hpack_index: usize) -> Option<(&[u8], &[u8])> {
+    let rel = hpack_index.checked_sub(STATIC_TABLE_LEN.saturating_add(1))?;
+    self.get(rel)
+  }
+
+  /// Scans live entries from newest to oldest, returning the first exact
+  /// `(name, value)` match or else the first `name`-only match as a 1-based
+  /// HPACK index (`>= 62`).
+  #[inline]
+  pub(crate) fn find(&self, name: &[u8], value: &[u8]) -> DynamicLookup {
+    let mut name_only: Option<usize> = None;
+    let base = STATIC_TABLE_LEN.saturating_add(1);
+    for rel in 0..self.count {
+      let Some((entry_name, entry_val)) = self.get(rel) else {
+        break;
+      };
+      if entry_name == name {
+        let hpack_idx = base.saturating_add(rel);
+        if entry_val == value {
+          return DynamicLookup::Exact(hpack_idx);
+        }
+        if name_only.is_none() {
+          name_only = Some(hpack_idx);
+        }
+      }
+    }
+    match name_only {
+      Some(idx) => DynamicLookup::NameOnly(idx),
+      None => DynamicLookup::None,
+    }
+  }
+
+  /// Updates the dynamic table maximum size per RFC 7541 §4.3, evicting oldest
+  /// entries until `self.size() <= new_max`.
+  ///
+  /// Returns [`HpackError::TableCapacityExceeded`] without modifying `self` if
+  /// a bare or disabled table's backing slices cannot hold `new_max`.
+  #[inline]
+  pub fn set_max_size(&mut self, new_max: u32) -> Result<(), HpackError> {
+    let new_max_usize = usize::try_from(new_max).map_err(|_| HpackError::TableCapacityExceeded)?;
+    if let Some(limit) = self.max_capacity_limit()
+      && new_max > limit
+    {
+      return Err(HpackError::TableCapacityExceeded);
+    }
+    self.max_size = new_max;
+    while self.size > new_max_usize {
+      if !self.evict_one() {
+        self.clear();
+        break;
+      }
+    }
+
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    if matches!(self.storage, TableStorage::Owned { .. }) {
+      let max_slots = max_entries_for_size(new_max_usize);
+      if self.count == 0 {
+        if let TableStorage::Owned { bytes, meta } = &mut self.storage {
+          bytes.truncate(new_max_usize);
+          meta.truncate(max_slots);
+        }
+      } else {
+        if let TableStorage::Owned { bytes, .. } = &self.storage
+          && bytes.len() > new_max_usize
+        {
+          self.compact();
+          if let TableStorage::Owned { bytes, .. } = &mut self.storage {
+            bytes.truncate(new_max_usize);
+          }
+        }
+        if let TableStorage::Owned { meta, .. } = &mut self.storage
+          && meta.len() > max_slots
+        {
+          if self.head > 0 && self.head < meta.len() {
+            meta.rotate_left(self.head);
+          }
+          self.head = 0;
+          meta.truncate(max_slots);
+        }
+      }
+    }
+
+    Ok(())
+  }
+
+  /// Inserts `(name, value)` at the front of the dynamic table (HPACK index
+  /// `62`), evicting oldest entries as required by RFC 7541 §4.4.
+  ///
+  /// Per RFC 7541 §4.4, attempting to insert an entry larger than `max_size()`
+  /// is not an error: it empties the dynamic table and returns `Ok(())`.
+  #[inline]
+  pub fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<(), HpackError> {
+    let max_usize = usize::try_from(self.max_size).unwrap_or(usize::MAX);
+    let Some(raw_len) = name.len().checked_add(value.len()) else {
+      self.clear();
+      return Ok(());
+    };
+    let Some(entry_size) = raw_len.checked_add(ENTRY_OVERHEAD) else {
+      self.clear();
+      return Ok(());
+    };
+    if entry_size > max_usize {
+      self.clear();
+      return Ok(());
+    }
+
+    let name_len_u32 = u32::try_from(name.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
+    let val_len_u32 = u32::try_from(value.len()).map_err(|_| HpackError::TableCapacityExceeded)?;
+
+    while self.size.saturating_add(entry_size) > max_usize {
+      if !self.evict_one() {
+        self.clear();
+        break;
+      }
+    }
+
+    let need_write_end = self
+      .write_pos
+      .checked_add(raw_len)
+      .ok_or(HpackError::TableCapacityExceeded)?;
+
+    // Ensure byte arena has contiguous space at `self.write_pos..need_write_end`.
+    let bytes_len = self.slices().0.len();
+    if need_write_end > bytes_len {
+      self.compact();
+      let compacted_end = self
+        .write_pos
+        .checked_add(raw_len)
+        .ok_or(HpackError::TableCapacityExceeded)?;
+      match &mut self.storage {
+        TableStorage::Disabled => return Err(HpackError::TableCapacityExceeded),
+        TableStorage::Borrowed { bytes, .. } => {
+          if compacted_end > bytes.len() {
+            return Err(HpackError::TableCapacityExceeded);
+          }
+        }
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        TableStorage::Owned { bytes, .. } => {
+          if compacted_end > bytes.len() {
+            bytes.resize(compacted_end, 0);
+          }
+        }
+      }
+    }
+
+    // Ensure metadata ring has at least one free slot.
+    let meta_len = self.slices().1.len();
+    if self.count >= meta_len {
+      match &mut self.storage {
+        TableStorage::Disabled | TableStorage::Borrowed { .. } => {
+          return Err(HpackError::TableCapacityExceeded);
+        }
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        TableStorage::Owned { meta, .. } => {
+          if self.head > 0 && self.head < meta.len() {
+            meta.rotate_left(self.head);
+          }
+          self.head = 0;
+          let max_slots = max_entries_for_size(max_usize);
+          let next_cap = meta
+            .len()
+            .max(4)
+            .saturating_mul(2)
+            .min(max_slots)
+            .max(self.count.saturating_add(1));
+          meta.resize(next_cap, EntryMeta::default());
+        }
+      }
+    }
+
+    let start = self.write_pos;
+    let start_u32 = u32::try_from(start).map_err(|_| HpackError::TableCapacityExceeded)?;
+    let (bytes, meta) = self.slices_mut();
+    let dst = bytes
+      .get_mut(start..)
+      .ok_or(HpackError::TableCapacityExceeded)?;
+    let (name_dst, after_name) = dst
+      .split_at_mut_checked(name.len())
+      .ok_or(HpackError::TableCapacityExceeded)?;
+    name_dst.copy_from_slice(name);
+    let (val_dst, _) = after_name
+      .split_at_mut_checked(value.len())
+      .ok_or(HpackError::TableCapacityExceeded)?;
+    val_dst.copy_from_slice(value);
+
+    let slot = ring_slot(self.head, self.count, meta.len());
+    let meta_slot = meta
+      .get_mut(slot)
+      .ok_or(HpackError::TableCapacityExceeded)?;
+    *meta_slot = EntryMeta {
+      name_offset: start_u32,
+      name_len: name_len_u32,
+      value_len: val_len_u32,
+    };
+
+    self.write_pos = start.saturating_add(raw_len);
+    self.count = self.count.saturating_add(1);
+    self.size = self.size.saturating_add(entry_size);
+    Ok(())
+  }
+
+  /// Evicts the oldest entry (FIFO head). Returns `false` if already empty.
+  fn evict_one(&mut self) -> bool {
+    if self.count == 0 {
+      return false;
+    }
+    let meta = self.slices().1;
+    let cap = meta.len();
+    let Some(&oldest) = meta.get(self.head) else {
+      self.clear();
+      return false;
+    };
+    let raw_len = usize::try_from(oldest.name_len)
+      .unwrap_or(0)
+      .saturating_add(usize::try_from(oldest.value_len).unwrap_or(0));
+    let entry_size = raw_len.saturating_add(ENTRY_OVERHEAD);
+    self.size = self.size.saturating_sub(entry_size);
+    self.count = self.count.saturating_sub(1);
+    if self.count == 0 {
+      self.head = 0;
+      self.read_pos = 0;
+      self.write_pos = 0;
+      return true;
+    }
+    let next_head = self.head.saturating_add(1);
+    self.head = if next_head >= cap { 0 } else { next_head };
+    if let Some(&new_oldest) = meta.get(self.head) {
+      self.read_pos = usize::try_from(new_oldest.name_offset).unwrap_or(0);
+    } else {
+      self.clear();
+    }
+    true
+  }
+
+  /// Compacts live bytes `[read_pos..write_pos]` down to offset `0` and
+  /// rebases every live `EntryMeta::name_offset`.
+  fn compact(&mut self) {
+    if self.count == 0 {
+      self.read_pos = 0;
+      self.write_pos = 0;
+      self.head = 0;
+      return;
+    }
+    if self.read_pos == 0 {
+      return;
+    }
+    let shift = self.read_pos;
+    let shift_u32 = u32::try_from(shift).unwrap_or(0);
+    let live_len = self.write_pos.saturating_sub(shift);
+    let count = self.count;
+    let head = self.head;
+    let write_pos = self.write_pos;
+    let (bytes, meta) = self.slices_mut();
+    if shift <= write_pos && write_pos <= bytes.len() {
+      bytes.copy_within(shift..write_pos, 0);
+    }
+    let cap = meta.len();
+    if cap > 0 {
+      for i in 0..count {
+        let slot = ring_slot(head, i, cap);
+        if let Some(entry) = meta.get_mut(slot) {
+          entry.name_offset = entry.name_offset.saturating_sub(shift_u32);
+        }
+      }
+    }
+    self.read_pos = 0;
+    self.write_pos = live_len;
+  }
+
+  #[inline]
+  fn slices(&self) -> (&[u8], &[EntryMeta]) {
+    match &self.storage {
+      TableStorage::Disabled => (&[], &[]),
+      TableStorage::Borrowed { bytes, meta } => (bytes, meta),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      TableStorage::Owned { bytes, meta } => (bytes, meta),
+    }
+  }
+
+  #[inline]
+  fn slices_mut(&mut self) -> (&mut [u8], &mut [EntryMeta]) {
+    match &mut self.storage {
+      TableStorage::Disabled => (&mut [], &mut []),
+      TableStorage::Borrowed { bytes, meta } => (bytes, meta),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      TableStorage::Owned { bytes, meta } => (bytes, meta),
+    }
+  }
+}

@@ -103,8 +103,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Fail if the committed QPACK tables drift from xtask/src/qpack_data.rs.
+      # Fail if the committed QPACK or HPACK tables drift from xtask/src/*_data.rs.
       - run: cargo run -p xtask -- qpack-codegen --check
+      - run: cargo run -p xtask -- hpack-codegen --check
       # Where `unsafe` may be written: every library crate root at `forbid` or
       # `deny` of `unsafe_code`, any `allow` of it only on a module
       # `xtask/unsafe-allowlist.txt` names, and every crate that list names

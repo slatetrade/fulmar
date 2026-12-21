@@ -1,0 +1,27 @@
+//! RFC 7541 Appendix A HPACK static table (61 entries, 1-indexed `1..=61`).
+
+mod generated;
+
+/// Number of entries in the RFC 7541 Appendix A static table (`61`).
+pub const STATIC_TABLE_LEN: usize = generated::STATIC_TABLE_LEN;
+
+/// Returns the `(name, value)` pair at 1-based static index `index` (`1..=61`),
+/// or `None` for `0` or any index above `61`.
+#[inline]
+pub fn entry(index: usize) -> Option<(&'static [u8], &'static [u8])> {
+  generated::entry(index)
+}
+
+/// Returns the 1-based static table index (`1..=61`) whose `(name, value)`
+/// both match, if any.
+#[inline]
+pub fn find_name_value(name: &[u8], value: &[u8]) -> Option<usize> {
+  generated::find_name_value(name, value)
+}
+
+/// Returns the lowest 1-based static table index (`1..=61`) whose name
+/// matches, if any.
+#[inline]
+pub fn find_name(name: &[u8]) -> Option<usize> {
+  generated::find_name(name)
+}

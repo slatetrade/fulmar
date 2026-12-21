@@ -4,6 +4,7 @@
 use crate::{
   error::{FrameError, H2Error},
   frame::{self, FrameHeader, PrioritySpec, RawFrame, Settings},
+  hpack,
   stream_id::StreamId,
 };
 
@@ -105,4 +106,43 @@ pub fn frame_encode_variants(
   sum = sum.wrapping_add(frame::encode_continuation(stream_id, payload, true, out).unwrap_or(0));
   sum = sum.wrapping_add(frame::encode_priority_update(stream_id, payload, out).unwrap_or(0));
   sum
+}
+
+/// Forwards to [`hpack::int::encoded_len`], [`hpack::int::encode`], and
+/// [`hpack::int::decode`].
+#[inline]
+pub fn hpack_int_roundtrip(
+  input: &[u8],
+  prefix_bits: u32,
+  value: u64,
+  flags: u8,
+  out: &mut [u8],
+) -> usize {
+  let n0 = hpack::int::encoded_len(value, prefix_bits).unwrap_or(0);
+  let n1 = hpack::int::encode(value, prefix_bits, flags, out).unwrap_or(0);
+  let n2 = hpack::int::decode(input, prefix_bits).map_or(0, |(c, v)| {
+    c.wrapping_add(usize::try_from(v & 0xff).unwrap_or(0))
+  });
+  n0.wrapping_add(n1).wrapping_add(n2)
+}
+
+/// Forwards to [`hpack::huffman::encoded_len`], [`hpack::huffman::encode`],
+/// and [`hpack::huffman::decode`].
+#[inline]
+pub fn hpack_huffman_roundtrip(input: &[u8], encoded: &[u8], out: &mut [u8]) -> usize {
+  let n0 = hpack::huffman::encoded_len(input);
+  let n1 = hpack::huffman::encode(input, out).unwrap_or(0);
+  let n2 = hpack::huffman::decode(encoded, out).unwrap_or(0);
+  n0.wrapping_add(n1).wrapping_add(n2)
+}
+
+/// Forwards to [`hpack::static_table::entry`],
+/// [`hpack::static_table::find_name_value`], and
+/// [`hpack::static_table::find_name`].
+#[inline]
+pub fn hpack_static_lookup(index: usize, name: &[u8], value: &[u8]) -> usize {
+  let n0 = hpack::static_table::entry(index).map_or(0, |(n, v)| n.len().wrapping_add(v.len()));
+  let n1 = hpack::static_table::find_name_value(name, value).unwrap_or(0);
+  let n2 = hpack::static_table::find_name(name).unwrap_or(0);
+  n0.wrapping_add(n1).wrapping_add(n2)
 }

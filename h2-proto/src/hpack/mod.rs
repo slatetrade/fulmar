@@ -1,0 +1,194 @@
+//! RFC 7541 HPACK header compression for HTTP/2.
+//!
+//! Provides complete RFC 7541 compression and decompression across all four
+//! capability tiers (`std`, `alloc`, `no-atomic`, and bare zero-alloc
+//! `no_std`):
+//! - [`int`]: RFC 7541 §5.1 prefixed integer codec (`1..=8`-bit prefix).
+//! - [`huffman`]: RFC 7541 Appendix B 4-bit nibble DFA Huffman decoder and
+//!   canonical MSB-first encoder.
+//! - [`static_table`]: 1-indexed 61-entry RFC 7541 Appendix A static table.
+//! - [`DynamicTable`]: FIFO ring dynamic table with 32-octet entry overhead
+//!   supporting bare caller-supplied buffers, disabled zero-size mode, and
+//!   lazy heap storage.
+//! - [`Decoder`]: stateful push-callback HPACK decoder with RFC 7541 §4.2/§6.3
+//!   table-size update verification and strict decoded header-list size cap.
+//! - [`Encoder`]: stateful HPACK encoder with atomic per-field buffer checks,
+//!   indexing policies, Huffman auto-selection, and dynamic size update
+//!   emission.
+
+mod decode;
+mod encode;
+pub mod huffman;
+pub mod int;
+pub mod static_table;
+mod table;
+
+use derive_more::{IsVariant, TryUnwrap};
+
+use crate::error::{BufferTooSmallDetail, H2Error, TruncatedDetail};
+
+pub use decode::Decoder;
+pub use encode::Encoder;
+pub use table::{DynamicTable, EntryMeta, max_entries_for_size};
+
+/// Per-entry overhead in octets defined by RFC 7541 §4.1 and RFC 9113 §6.5.2.
+pub const ENTRY_OVERHEAD: usize = 32;
+
+/// Default decoded header-list size cap (`64 KiB`) applied by [`Decoder`] to
+/// guard against HPACK amplification (RFC 9113 §10.5.1).
+pub const DEFAULT_MAX_HEADER_LIST_SIZE: usize = 65_536;
+
+/// An HPACK encoding or decoding error (RFC 7541).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, TryUnwrap, thiserror::Error)]
+#[try_unwrap(ref, ref_mut)]
+#[non_exhaustive]
+pub enum HpackError {
+  /// The caller's destination or scratch buffer was too small.
+  #[error(transparent)]
+  Buffer(#[from] BufferTooSmallDetail),
+  /// The input ended before an integer, string literal, or field representation
+  /// finished.
+  #[error(transparent)]
+  Truncated(#[from] TruncatedDetail),
+  /// A prefixed integer was malformed, used an invalid prefix width, or
+  /// overflowed `u64` (RFC 7541 §5.1).
+  #[error("invalid HPACK integer")]
+  BadInteger,
+  /// Huffman trailing padding exceeded 7 bits or was not all ones
+  /// (RFC 7541 §5.2).
+  #[error("invalid HPACK Huffman padding")]
+  HuffmanPadding,
+  /// The Huffman EOS symbol appeared in the encoded input (RFC 7541 §5.2).
+  #[error("HPACK Huffman EOS symbol in input")]
+  HuffmanEos,
+  /// A static or dynamic table index was `0` or out of range (RFC 7541 §2.3.3).
+  #[error("HPACK table index out of range")]
+  InvalidIndex,
+  /// A dynamic table size update appeared after a header field, exceeded the
+  /// negotiated protocol limit, or failed to acknowledge a pending reduction
+  /// (RFC 7541 §4.2 / §6.3).
+  #[error("invalid HPACK dynamic table size update")]
+  InvalidTableSizeUpdate,
+  /// The decoded header list exceeded the configured `max_header_list_size`
+  /// budget (RFC 9113 §6.5.2 / §10.5.1). Carries the overflowing byte total.
+  #[error("decoded HPACK header list exceeds limit ({0} octets)")]
+  HeaderListTooLarge(usize),
+  /// Backing storage for a bare or disabled dynamic table cannot hold the
+  /// requested maximum table size.
+  #[error("HPACK dynamic table backing storage too small for requested size")]
+  TableCapacityExceeded,
+}
+
+impl HpackError {
+  /// Maps an HPACK error to the corresponding HTTP/2 connection error code
+  /// (RFC 9113 §4.3 / §10.5.1).
+  #[inline]
+  pub const fn to_h2(self) -> H2Error {
+    match self {
+      Self::Truncated(_)
+      | Self::BadInteger
+      | Self::HuffmanPadding
+      | Self::HuffmanEos
+      | Self::InvalidIndex
+      | Self::InvalidTableSizeUpdate => H2Error::CompressionError,
+      Self::HeaderListTooLarge(_) => H2Error::EnhanceYourCalm,
+      Self::Buffer(_) | Self::TableCapacityExceeded => H2Error::InternalError,
+    }
+  }
+}
+
+/// A decoded or outbound HPACK header field borrowing raw name and value octets.
+///
+/// Field names and values are raw byte slices so HPACK decompression remains
+/// decoupled from HTTP/2 semantic validation (RFC 9113 §8).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct HeaderField<'a> {
+  name: &'a [u8],
+  value: &'a [u8],
+  never_index: bool,
+}
+
+impl<'a> HeaderField<'a> {
+  /// Constructs a regular header field (`never_index == false`).
+  #[inline]
+  pub const fn new(name: &'a [u8], value: &'a [u8]) -> Self {
+    Self {
+      name,
+      value,
+      never_index: false,
+    }
+  }
+
+  /// Constructs a sensitive header field marked never-indexed
+  /// (RFC 7541 §6.2.3 / §7.1.3).
+  #[inline]
+  pub const fn never_indexed(name: &'a [u8], value: &'a [u8]) -> Self {
+    Self {
+      name,
+      value,
+      never_index: true,
+    }
+  }
+
+  /// Returns the raw header field name bytes.
+  #[inline]
+  pub const fn name(&self) -> &'a [u8] {
+    self.name
+  }
+
+  /// Returns the raw header field value bytes.
+  #[inline]
+  pub const fn value(&self) -> &'a [u8] {
+    self.value
+  }
+
+  /// Returns `true` when this field was encoded with the never-indexed
+  /// representation (RFC 7541 §6.2.3).
+  #[inline]
+  pub const fn never_index(&self) -> bool {
+    self.never_index
+  }
+
+  /// Returns the RFC 7541 §4.1 / RFC 9113 §6.5.2 entry size
+  /// (`name.len() + value.len() + 32`), or `None` on `usize` overflow.
+  #[inline]
+  pub const fn encoded_size(&self) -> Option<usize> {
+    let Some(raw) = self.name.len().checked_add(self.value.len()) else {
+      return None;
+    };
+    raw.checked_add(ENTRY_OVERHEAD)
+  }
+}
+
+/// Outbound indexing policy for a single header field (RFC 7541 §6.2).
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash, IsVariant)]
+#[non_exhaustive]
+pub enum IndexingPolicy {
+  /// Use incremental indexing (`0x40`) when the field is not already indexed
+  /// and fits within the dynamic table.
+  #[default]
+  Index,
+  /// Do not insert this field into the dynamic table (`0x00`), while still
+  /// allowing exact indexed matches already present in the static or dynamic
+  /// table.
+  WithoutIndexing,
+  /// Always emit a literal never-indexed representation (`0x10`, RFC 7541
+  /// §6.2.3 / §7.1.3) so intermediaries never compress this sensitive value.
+  NeverIndex,
+}
+
+/// Outbound Huffman string-literal encoding strategy (RFC 7541 §5.2).
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash, IsVariant)]
+#[non_exhaustive]
+pub enum HuffmanMode {
+  /// Use Huffman encoding only when strictly shorter than the raw bytes.
+  #[default]
+  Auto,
+  /// Always emit raw unencoded string literals.
+  Never,
+  /// Always emit Huffman-encoded string literals.
+  Always,
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,541 @@
+//! Stateful RFC 7541 HPACK encoder with atomic per-field buffer checks,
+//! indexing policies, Huffman mode selection, and RFC 7541 §4.2 dynamic table
+//! size update emission.
+
+use super::{
+  DynamicTable, ENTRY_OVERHEAD, EntryMeta, HpackError, HuffmanMode, IndexingPolicy, huffman, int,
+  static_table, table::DynamicLookup,
+};
+use crate::error::BufferTooSmallDetail;
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum EncodedFieldPlan {
+  Indexed(usize),
+  Literal {
+    prefix_bits: u32,
+    prefix_flags: u8,
+    name_index: usize,
+    insert: bool,
+  },
+}
+
+/// Stateful RFC 7541 HPACK header-block encoder.
+///
+/// Every slice-writing method ([`encode_field`] and
+/// [`flush_table_size_updates`]) pre-computes the exact encoded wire length
+/// before mutating either the destination slice or the encoder's internal
+/// dynamic table state, so an undersized destination buffer leaves both the
+/// caller's slice and the HPACK context completely unchanged.
+///
+/// [`encode_field`]: Self::encode_field
+/// [`flush_table_size_updates`]: Self::flush_table_size_updates
+#[derive(Debug)]
+pub struct Encoder<'a> {
+  table: DynamicTable<'a>,
+  huffman: HuffmanMode,
+  peer_max_table_size: u32,
+  target_table_size: u32,
+  pending_min_update: Option<u32>,
+  pending_final_update: Option<u32>,
+}
+
+impl Encoder<'static> {
+  /// Constructs an encoder with dynamic indexing disabled (`max_size == 0`)
+  /// using zero backing memory.
+  #[inline]
+  pub const fn disabled() -> Self {
+    Self {
+      table: DynamicTable::disabled(),
+      huffman: HuffmanMode::Auto,
+      peer_max_table_size: 0,
+      target_table_size: 0,
+      pending_min_update: None,
+      pending_final_update: None,
+    }
+  }
+}
+
+cfg_heap! {
+  impl Encoder<'static> {
+    /// Constructs a lazily heap-backed encoder initialized to peer table limit
+    /// `max_table_size` (typically `4_096`, RFC 9113 §6.5.2).
+    #[inline]
+    pub const fn new(max_table_size: u32) -> Self {
+      Self {
+        table: DynamicTable::new(max_table_size),
+        huffman: HuffmanMode::Auto,
+        peer_max_table_size: max_table_size,
+        target_table_size: max_table_size,
+        pending_min_update: None,
+        pending_final_update: None,
+      }
+    }
+
+    /// Appends any pending RFC 7541 §4.2 dynamic table size updates followed
+    /// by one encoded header field to `out`.
+    #[inline]
+    pub fn encode_field_vec(
+      &mut self,
+      name: &[u8],
+      value: &[u8],
+      policy: IndexingPolicy,
+      out: &mut std::vec::Vec<u8>,
+    ) -> Result<usize, HpackError> {
+      let plan = self.plan_field(name, value, policy);
+      let needed = self.planned_wire_len(name, value, plan)?;
+      let start = out.len();
+      let end = start
+        .checked_add(needed)
+        .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(usize::MAX, out.len())))?;
+      out.resize(end, 0);
+      let dst = out
+        .get_mut(start..end)
+        .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(end, out.len())))?;
+      match self.write_planned(name, value, plan, needed, dst) {
+        Ok(written) => {
+          out.truncate(start.saturating_add(written));
+          Ok(written)
+        }
+        Err(err) => {
+          out.truncate(start);
+          Err(err)
+        }
+      }
+    }
+
+    /// Appends a complete sequence of `(name, value, policy)` fields to `out`,
+    /// emitting any pending dynamic table size updates first.
+    #[inline]
+    pub fn encode_block<'b, I>(
+      &mut self,
+      fields: I,
+      out: &mut std::vec::Vec<u8>,
+    ) -> Result<usize, HpackError>
+    where
+      I: IntoIterator<Item = (&'b [u8], &'b [u8], IndexingPolicy)>,
+    {
+      let start = out.len();
+      let mut total = 0usize;
+      for (name, value, policy) in fields {
+        let written = self.encode_field_vec(name, value, policy, out)?;
+        total = total.saturating_add(written);
+      }
+      if total == 0 && self.pending_min_update.is_some() {
+        let upd_len = self.pending_updates_len()?;
+        let end = start
+          .checked_add(upd_len)
+          .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(usize::MAX, out.len())))?;
+        out.resize(end, 0);
+        let dst = out
+          .get_mut(start..end)
+          .ok_or_else(|| HpackError::Buffer(BufferTooSmallDetail::new(end, out.len())))?;
+        let written = self.flush_table_size_updates(dst)?;
+        out.truncate(start.saturating_add(written));
+        total = written;
+      }
+      Ok(total)
+    }
+  }
+}
+
+impl<'a> Encoder<'a> {
+  /// Constructs a bare `no_std` encoder backed by caller-owned dynamic table
+  /// slices.
+  #[inline]
+  pub fn from_buffers(
+    max_table_size: u32,
+    table_bytes: &'a mut [u8],
+    table_meta: &'a mut [EntryMeta],
+  ) -> Result<Self, HpackError> {
+    let table = DynamicTable::from_buffers(max_table_size, table_bytes, table_meta)?;
+    Ok(Self {
+      table,
+      huffman: HuffmanMode::Auto,
+      peer_max_table_size: max_table_size,
+      target_table_size: max_table_size,
+      pending_min_update: None,
+      pending_final_update: None,
+    })
+  }
+
+  /// Configures the outbound Huffman encoding mode ([`HuffmanMode::Auto`] by
+  /// default).
+  #[must_use]
+  #[inline]
+  pub const fn with_huffman_mode(mut self, mode: HuffmanMode) -> Self {
+    self.huffman = mode;
+    self
+  }
+
+  /// Updates the outbound Huffman encoding mode in place.
+  #[inline]
+  pub fn set_huffman_mode(&mut self, mode: HuffmanMode) {
+    self.huffman = mode;
+  }
+
+  /// Returns the current outbound Huffman encoding mode.
+  #[inline]
+  pub const fn huffman_mode(&self) -> HuffmanMode {
+    self.huffman
+  }
+
+  /// Returns the peer's advertised `SETTINGS_HEADER_TABLE_SIZE` upper bound.
+  #[inline]
+  pub const fn peer_max_table_size(&self) -> u32 {
+    self.peer_max_table_size
+  }
+
+  /// Returns the active target dynamic table size (`<= peer_max_table_size()`).
+  #[inline]
+  pub const fn target_table_size(&self) -> u32 {
+    self.target_table_size
+  }
+
+  /// Returns a shared reference to the underlying [`DynamicTable`].
+  #[inline]
+  pub const fn dynamic_table(&self) -> &DynamicTable<'a> {
+    &self.table
+  }
+
+  /// Records a new peer `SETTINGS_HEADER_TABLE_SIZE` limit (RFC 7541 §4.2).
+  ///
+  /// If the active dynamic table size exceeds `peer_max`, shrinks it
+  /// immediately to `peer_max` and schedules the required dynamic table size
+  /// update for the next header block.
+  #[inline]
+  pub fn set_peer_max_table_size(&mut self, peer_max: u32) -> Result<(), HpackError> {
+    self.peer_max_table_size = peer_max;
+    if self.target_table_size > peer_max {
+      self.set_max_table_size(peer_max)?;
+    }
+    Ok(())
+  }
+
+  /// Changes the encoder's active dynamic table maximum size to `new_size`
+  /// (`<= peer_max_table_size()`) and records the RFC 7541 §4.2 dynamic table
+  /// size update(s) to emit at the start of the next header block.
+  #[inline]
+  pub fn set_max_table_size(&mut self, new_size: u32) -> Result<(), HpackError> {
+    if new_size > self.peer_max_table_size {
+      return Err(HpackError::InvalidTableSizeUpdate);
+    }
+    if new_size == self.target_table_size {
+      return Ok(());
+    }
+    self.table.set_max_size(new_size)?;
+    match self.pending_min_update {
+      None => {
+        self.pending_min_update = Some(new_size);
+        self.pending_final_update = None;
+      }
+      Some(prev_min) => {
+        if new_size < prev_min {
+          self.pending_min_update = Some(new_size);
+          self.pending_final_update = None;
+        } else if new_size == prev_min {
+          self.pending_final_update = None;
+        } else {
+          self.pending_final_update = Some(new_size);
+        }
+      }
+    }
+    self.target_table_size = new_size;
+    Ok(())
+  }
+
+  /// Emits any pending RFC 7541 §4.2 dynamic table size updates into `out`,
+  /// returning the octets written (`0` if none are pending).
+  ///
+  /// Leaves both `out` and pending update state untouched on
+  /// [`HpackError::Buffer`].
+  #[inline]
+  pub fn flush_table_size_updates(&mut self, out: &mut [u8]) -> Result<usize, HpackError> {
+    let needed = self.pending_updates_len()?;
+    if needed == 0 {
+      return Ok(0);
+    }
+    if out.len() < needed {
+      return Err(HpackError::Buffer(BufferTooSmallDetail::new(
+        needed,
+        out.len(),
+      )));
+    }
+    let written = self.write_pending_updates(out)?;
+    self.pending_min_update = None;
+    self.pending_final_update = None;
+    Ok(written)
+  }
+
+  /// Encodes any pending dynamic table size updates followed by one header
+  /// field `(name, value)` under `policy` into `out`, returning the octets
+  /// written.
+  ///
+  /// Pre-validates destination capacity before mutating `out`, pending size
+  /// updates, or the dynamic table, so an [`HpackError::Buffer`] return leaves
+  /// the encoder and `out` completely unchanged and reports the exact required
+  /// length in [`BufferTooSmallDetail::needed`].
+  #[inline]
+  pub fn encode_field(
+    &mut self,
+    name: &[u8],
+    value: &[u8],
+    policy: IndexingPolicy,
+    out: &mut [u8],
+  ) -> Result<usize, HpackError> {
+    let plan = self.plan_field(name, value, policy);
+    let needed = self.planned_wire_len(name, value, plan)?;
+    if out.len() < needed {
+      return Err(HpackError::Buffer(BufferTooSmallDetail::new(
+        needed,
+        out.len(),
+      )));
+    }
+    self.write_planned(name, value, plan, needed, out)
+  }
+
+  fn pending_updates_len(&self) -> Result<usize, HpackError> {
+    let mut len = 0usize;
+    if let Some(min) = self.pending_min_update {
+      len = len.saturating_add(int::encoded_len(u64::from(min), 5)?);
+    }
+    if let Some(final_size) = self.pending_final_update {
+      len = len.saturating_add(int::encoded_len(u64::from(final_size), 5)?);
+    }
+    Ok(len)
+  }
+
+  fn write_pending_updates(&self, out: &mut [u8]) -> Result<usize, HpackError> {
+    let mut at = 0usize;
+    if let Some(min) = self.pending_min_update {
+      let rest = out
+        .get_mut(at..)
+        .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+          at.saturating_add(1),
+          out.len(),
+        )))?;
+      let n = int::encode(u64::from(min), 5, 0x20, rest)?;
+      at = at.saturating_add(n);
+    }
+    if let Some(final_size) = self.pending_final_update {
+      let rest = out
+        .get_mut(at..)
+        .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+          at.saturating_add(1),
+          out.len(),
+        )))?;
+      let n = int::encode(u64::from(final_size), 5, 0x20, rest)?;
+      at = at.saturating_add(n);
+    }
+    Ok(at)
+  }
+
+  fn choose_huffman(&self, bytes: &[u8]) -> Result<(bool, usize), HpackError> {
+    match self.huffman {
+      HuffmanMode::Never => Ok((false, bytes.len())),
+      HuffmanMode::Always => {
+        let huff_len = huffman::checked_encoded_len(bytes).ok_or(HpackError::BadInteger)?;
+        Ok((true, huff_len))
+      }
+      HuffmanMode::Auto => match huffman::checked_encoded_len(bytes) {
+        Some(huff_len) if huff_len < bytes.len() => Ok((true, huff_len)),
+        _ => Ok((false, bytes.len())),
+      },
+    }
+  }
+
+  fn string_wire_len(&self, bytes: &[u8]) -> Result<usize, HpackError> {
+    let (_, payload_len) = self.choose_huffman(bytes)?;
+    let len_u64 = u64::try_from(payload_len).map_err(|_| HpackError::BadInteger)?;
+    let prefix_len = int::encoded_len(len_u64, 7)?;
+    prefix_len
+      .checked_add(payload_len)
+      .ok_or(HpackError::BadInteger)
+  }
+
+  fn write_string(&self, bytes: &[u8], out: &mut [u8]) -> Result<usize, HpackError> {
+    let (use_huff, payload_len) = self.choose_huffman(bytes)?;
+    let len_u64 = u64::try_from(payload_len).map_err(|_| HpackError::BadInteger)?;
+    let h_flag = if use_huff { 0x80 } else { 0x00 };
+    let int_len = int::encode(len_u64, 7, h_flag, out)?;
+    let tail = out
+      .get_mut(int_len..)
+      .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+        int_len.saturating_add(payload_len),
+        out.len(),
+      )))?;
+    if use_huff {
+      let written = huffman::encode(bytes, tail)?;
+      Ok(int_len.saturating_add(written))
+    } else {
+      let Some((dst, _)) = tail.split_at_mut_checked(bytes.len()) else {
+        return Err(HpackError::Buffer(BufferTooSmallDetail::new(
+          int_len.saturating_add(bytes.len()),
+          out.len(),
+        )));
+      };
+      dst.copy_from_slice(bytes);
+      Ok(int_len.saturating_add(bytes.len()))
+    }
+  }
+
+  fn plan_field(&self, name: &[u8], value: &[u8], policy: IndexingPolicy) -> EncodedFieldPlan {
+    if policy != IndexingPolicy::NeverIndex
+      && let Some(idx) = static_table::find_name_value(name, value)
+    {
+      return EncodedFieldPlan::Indexed(idx);
+    }
+
+    let dyn_lookup = self.table.find(name, value);
+    if policy != IndexingPolicy::NeverIndex
+      && let DynamicLookup::Exact(idx) = dyn_lookup
+    {
+      return EncodedFieldPlan::Indexed(idx);
+    }
+
+    let name_index = if let Some(idx) = static_table::find_name(name) {
+      idx
+    } else {
+      match dyn_lookup {
+        DynamicLookup::Exact(idx) | DynamicLookup::NameOnly(idx) => idx,
+        DynamicLookup::None => 0,
+      }
+    };
+
+    match policy {
+      IndexingPolicy::Index => {
+        let max_usize = usize::try_from(self.table.max_size()).unwrap_or(usize::MAX);
+        let fits_table = name
+          .len()
+          .checked_add(value.len())
+          .and_then(|n| n.checked_add(ENTRY_OVERHEAD))
+          .is_some_and(|entry_size| entry_size <= max_usize);
+        if fits_table {
+          EncodedFieldPlan::Literal {
+            prefix_bits: 6,
+            prefix_flags: 0x40,
+            name_index,
+            insert: true,
+          }
+        } else {
+          // Entry exceeds table max_size; emit without indexing rather than
+          // flushing every existing entry in the dynamic table.
+          EncodedFieldPlan::Literal {
+            prefix_bits: 4,
+            prefix_flags: 0x00,
+            name_index,
+            insert: false,
+          }
+        }
+      }
+      IndexingPolicy::WithoutIndexing => EncodedFieldPlan::Literal {
+        prefix_bits: 4,
+        prefix_flags: 0x00,
+        name_index,
+        insert: false,
+      },
+      IndexingPolicy::NeverIndex => EncodedFieldPlan::Literal {
+        prefix_bits: 4,
+        prefix_flags: 0x10,
+        name_index,
+        insert: false,
+      },
+    }
+  }
+
+  fn planned_wire_len(
+    &self,
+    name: &[u8],
+    value: &[u8],
+    plan: EncodedFieldPlan,
+  ) -> Result<usize, HpackError> {
+    let upd_len = self.pending_updates_len()?;
+    let field_len = match plan {
+      EncodedFieldPlan::Indexed(idx) => {
+        let idx_u64 = u64::try_from(idx).map_err(|_| HpackError::InvalidIndex)?;
+        int::encoded_len(idx_u64, 7)?
+      }
+      EncodedFieldPlan::Literal {
+        prefix_bits,
+        name_index,
+        ..
+      } => {
+        let idx_u64 = u64::try_from(name_index).map_err(|_| HpackError::InvalidIndex)?;
+        let mut len = int::encoded_len(idx_u64, prefix_bits)?;
+        if name_index == 0 {
+          let name_wire = self.string_wire_len(name)?;
+          len = len.checked_add(name_wire).ok_or(HpackError::BadInteger)?;
+        }
+        let val_wire = self.string_wire_len(value)?;
+        len.checked_add(val_wire).ok_or(HpackError::BadInteger)?
+      }
+    };
+    upd_len.checked_add(field_len).ok_or(HpackError::BadInteger)
+  }
+
+  fn write_planned(
+    &mut self,
+    name: &[u8],
+    value: &[u8],
+    plan: EncodedFieldPlan,
+    needed: usize,
+    out: &mut [u8],
+  ) -> Result<usize, HpackError> {
+    let mut at = self.write_pending_updates(out)?;
+    match plan {
+      EncodedFieldPlan::Indexed(idx) => {
+        let idx_u64 = u64::try_from(idx).map_err(|_| HpackError::InvalidIndex)?;
+        let rest = out
+          .get_mut(at..)
+          .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+            needed,
+            out.len(),
+          )))?;
+        let n = int::encode(idx_u64, 7, 0x80, rest)?;
+        at = at.saturating_add(n);
+      }
+      EncodedFieldPlan::Literal {
+        prefix_bits,
+        prefix_flags,
+        name_index,
+        insert,
+      } => {
+        let idx_u64 = u64::try_from(name_index).map_err(|_| HpackError::InvalidIndex)?;
+        let rest = out
+          .get_mut(at..)
+          .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+            needed,
+            out.len(),
+          )))?;
+        let n = int::encode(idx_u64, prefix_bits, prefix_flags, rest)?;
+        at = at.saturating_add(n);
+
+        if name_index == 0 {
+          let rest = out
+            .get_mut(at..)
+            .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+              needed,
+              out.len(),
+            )))?;
+          let n = self.write_string(name, rest)?;
+          at = at.saturating_add(n);
+        }
+
+        let rest = out
+          .get_mut(at..)
+          .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
+            needed,
+            out.len(),
+          )))?;
+        let n = self.write_string(value, rest)?;
+        at = at.saturating_add(n);
+
+        if insert {
+          self.table.insert(name, value)?;
+        }
+      }
+    }
+    self.pending_min_update = None;
+    self.pending_final_update = None;
+    Ok(at)
+  }
+}

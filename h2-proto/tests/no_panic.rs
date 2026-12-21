@@ -36,7 +36,8 @@ use core::hint::black_box;
 use h2_proto::{
   __no_panic_internals::{
     frame_decode, frame_decode_header, frame_encode_header, frame_encode_variants,
-    settings_roundtrip, stream_id_ops,
+    hpack_huffman_roundtrip, hpack_int_roundtrip, hpack_static_lookup, settings_roundtrip,
+    stream_id_ops,
   },
   DEFAULT_MAX_FRAME_SIZE, Flags, FrameHeader, FrameType, StreamId,
 };
@@ -87,6 +88,33 @@ no_panic_shim! {
     out: &mut [u8],
   ) -> usize {
     frame_encode_variants(stream_id, payload, opaque, increment, code, out)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over HPACK prefixed-integer encode, decode, and length sizing.
+  fn shim_hpack_int(
+    input: &[u8],
+    prefix_bits: u32,
+    value: u64,
+    flags: u8,
+    out: &mut [u8],
+  ) -> usize {
+    hpack_int_roundtrip(input, prefix_bits, value, flags, out)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over HPACK Huffman nibble-DFA decode and canonical encode.
+  fn shim_hpack_huffman(input: &[u8], encoded: &[u8], out: &mut [u8]) -> usize {
+    hpack_huffman_roundtrip(input, encoded, out)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over HPACK static-table index, name-value, and name lookups.
+  fn shim_hpack_static(index: usize, name: &[u8], value: &[u8]) -> usize {
+    hpack_static_lookup(index, name, value)
   }
 }
 
@@ -198,6 +226,66 @@ fn settings_and_encoders_are_panic_free() {
       black_box(1024u32),
       black_box(0x01u32),
       black_box(tiny.as_mut_slice()),
+    ),
+    0
+  );
+}
+
+#[test]
+fn hpack_leaf_codecs_are_panic_free() {
+  let mut out = [0u8; 64];
+  let int_wire = [0x1fu8, 0x9a, 0x0a];
+  assert!(
+    shim_hpack_int(
+      black_box(int_wire.as_slice()),
+      black_box(5u32),
+      black_box(1337u64),
+      black_box(0x20u8),
+      black_box(out.as_mut_slice()),
+    ) > 0
+  );
+  assert_eq!(
+    shim_hpack_int(
+      black_box([0xffu8; 12].as_slice()),
+      black_box(0u32),
+      black_box(u64::MAX),
+      black_box(0u8),
+      black_box(out.as_mut_slice()),
+    ),
+    0
+  );
+
+  let huff_wire = [
+    0xf1u8, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+  ];
+  assert!(
+    shim_hpack_huffman(
+      black_box(b"www.example.com".as_slice()),
+      black_box(huff_wire.as_slice()),
+      black_box(out.as_mut_slice()),
+    ) > 0
+  );
+  let mut short = [0u8; 4];
+  assert!(
+    shim_hpack_huffman(
+      black_box(b"www.example.com".as_slice()),
+      black_box([0xffu8, 0xff, 0xff, 0xfc].as_slice()),
+      black_box(short.as_mut_slice()),
+    ) > 0
+  );
+
+  assert!(
+    shim_hpack_static(
+      black_box(2usize),
+      black_box(b":method".as_slice()),
+      black_box(b"GET".as_slice()),
+    ) > 0
+  );
+  assert_eq!(
+    shim_hpack_static(
+      black_box(0usize),
+      black_box(b"x-missing".as_slice()),
+      black_box(b"".as_slice()),
     ),
     0
   );

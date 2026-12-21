@@ -22,9 +22,7 @@
 )]
 
 // Aliased so heap-gated modules can name heap items via `std::` on `std`,
-// `no_std + alloc`, and `no-atomic` tiers. Unused on heap tiers until later
-// PRs add heap-backed HPACK/stream storage; allow kept until then.
-#[allow(unused_extern_crates)]
+// `no_std + alloc`, and `no-atomic` tiers.
 #[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
 extern crate alloc as std;
 
@@ -51,6 +49,11 @@ pub use stream_id::{MAX_STREAM_ID, StreamId};
 /// HTTP/2 9-octet frame headers and RFC 9113 §6 / RFC 9218 §7.1 wire codecs.
 pub mod frame;
 pub use frame::{Flags, FrameHeader, FrameType, RawFrame, Setting, Settings};
+
+/// Complete RFC 7541 HPACK header compression (static table, 4-bit nibble DFA
+/// Huffman codec, FIFO dynamic table, stateful decoder and encoder).
+pub mod hpack;
+pub use hpack::{HeaderField, HpackError, HuffmanMode, IndexingPolicy};
 
 /// Shared version-independent HTTP semantics re-exported from [`http_semantics`].
 pub use http_semantics as semantics;
