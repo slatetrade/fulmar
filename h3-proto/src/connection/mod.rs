@@ -211,22 +211,27 @@ impl DatagramTxQueue {
 }
 
 /// Lazily allocated heap-tier extension state for optional HTTP/3 extensions
-/// (outbound HTTP/3 Datagram FIFO queue and RFC 9114 Server Push tracker),
-/// grouped behind one `Option<Box<HeapExtras>>` so `Connection` pays only 8
-/// inline bytes (zero on bare `no_std`) and zero heap allocation unless an
-/// extension is used.
+/// (outbound HTTP/3 Datagram FIFO queue, RFC 9114 Server Push tracker, and
+/// client push header-buffer factory), grouped behind one
+/// `Option<Box<HeapExtras<ReqBuf>>>` so `Connection` pays only 8 inline bytes
+/// (zero on bare `no_std`) and zero heap allocation unless an extension is used.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-struct HeapExtras {
+struct HeapExtras<ReqBuf> {
   dgram_tx: DatagramTxQueue,
   push: Option<std::boxed::Box<crate::push::PushTracker>>,
+  /// Installed by `set_max_push_id` so `open_inbound_push_stream` can allocate
+  /// fresh `HDR_CAP` header buffers without adding crate-private `ReqBufAlloc`
+  /// to the public `handle_stream` signature.
+  push_buf_factory: Option<fn() -> ReqBuf>,
 }
 
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-impl HeapExtras {
+impl<ReqBuf> HeapExtras<ReqBuf> {
   fn new() -> Self {
     Self {
       dgram_tx: DatagramTxQueue::new(),
       push: None,
+      push_buf_factory: None,
     }
   }
 
@@ -1290,7 +1295,8 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   }
 
   /// Validates and records one inbound `PUSH_PROMISE` frame (`0x05`, RFC 9114
-  /// §7.2.5), shared by [`Frames::next`] and [`drain_for_errors`] for parity.
+  /// §7.2.5), shared by [`Frames::next`] and
+  /// [`drain_for_errors`](Self::drain_for_errors) for parity.
   /// Returns `Ok(true)` if the promise should be surfaced as
   /// [`Frame::PushPromise`], or `Ok(false)` if it was already cancelled or
   /// falls at or above the client's `GOAWAY` push ID (validated and skipped).
@@ -2246,6 +2252,10 @@ struct CtrlFeed {
 
 /// One control-stream action delivered by [`ControlState::feed`] to its caller.
 enum CtrlAction {
+  /// Validates that `push_id` referenced by an inbound RFC 9218 push
+  /// `PRIORITY_UPDATE` (`0xf0701`) has actually been promised on this server
+  /// connection before any Priority Field Value decoding/ignoring runs.
+  CheckPushPriority(u64),
   /// Validated RFC 9218 `PRIORITY_UPDATE` frame.
   PriorityUpdate(PriorityUpdate),
   /// Client raised `MAX_PUSH_ID` (server only).
@@ -2903,6 +2913,7 @@ impl<B> ControlState<'_, B> {
                 {
                   return Err(H3Error::IdError);
                 }
+                on_action(CtrlAction::CheckPushPriority(push_id))?;
               }
               if let Some(update) = frame::decode_priority_update(push, slice)? {
                 on_action(CtrlAction::PriorityUpdate(update))?;
@@ -3776,7 +3787,7 @@ pub struct Connection<
   /// `Option` so idle and [`Tunnel`] connections carry only an 8-byte null
   /// pointer inline (0 bytes on bare `no_std`) and zero heap allocation.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  extras: Option<std::boxed::Box<HeapExtras>>,
+  extras: Option<std::boxed::Box<HeapExtras<ReqBuf>>>,
   pending_resets: PendingResets,
   _ro: PhantomData<fn() -> Ro>,
   _mo: PhantomData<fn() -> Mo>,
@@ -4061,9 +4072,9 @@ where
       .push_mut()
   }
 
-  /// Clears any active push-stream binding for `id` in the push tracker when
-  /// the stream closes or resets (while retaining `stream_opened` so duplicate
-  /// push streams for the same Push ID remain `H3_ID_ERROR`).
+  /// Clears any active/unflushed push-stream binding for `id` in the push
+  /// tracker when the stream closes, flushes FIN, or resets, compacting
+  /// contiguous retired Push IDs while retaining `stream_opened` history.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn clear_push_stream_binding(&mut self, id: StreamId) {
     if let Some(push) = self
@@ -4071,12 +4082,97 @@ where
       .as_deref_mut()
       .and_then(|ex| ex.push.as_deref_mut())
     {
-      push.clear_stream_binding(id);
+      let _ = push.finish_stream_binding(Ro::IS_CLIENT, id);
     }
   }
 
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   fn clear_push_stream_binding(&mut self, _id: StreamId) {}
+
+  /// Records a push-stream abort signal in the push-owned FIFO (heap tiers).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn queue_push_abort(&mut self, id: StreamId, is_stop: bool) {
+    if !self.pending_resets.contains(id) {
+      self.push_mut().queue_abort(id, is_stop);
+    }
+  }
+
+  /// Whether a push-owned abort is already queued for `id`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn has_push_abort_for(&self, id: StreamId) -> bool {
+    self.push_ref().is_some_and(|p| p.has_abort_for(id))
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn has_push_abort_for(&self, _id: StreamId) -> bool {
+    false
+  }
+
+  /// Pops the next queued push-stream abort signal (heap tiers).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn pop_push_abort(&mut self) -> Option<StreamKind> {
+    let abort = self
+      .extras
+      .as_deref_mut()
+      .and_then(|ex| ex.push.as_deref_mut())?
+      .pop_abort()?;
+    let code = H3Error::RequestCancelled.code();
+    Some(if abort.is_stop {
+      StreamKind::StopSending { id: abort.id, code }
+    } else {
+      StreamKind::ResetStream { id: abort.id, code }
+    })
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn pop_push_abort(&mut self) -> Option<StreamKind> {
+    None
+  }
+
+  /// Clears a pending client push `STOP_SENDING` once the peer ends the stream.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn clear_push_stop_abort(&mut self, id: StreamId) {
+    if let Some(push) = self
+      .extras
+      .as_deref_mut()
+      .and_then(|ex| ex.push.as_deref_mut())
+    {
+      push.clear_stop_abort(id);
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn clear_push_stop_abort(&mut self, _id: StreamId) {}
+
+  /// Pops the next guaranteed-delivery push lifecycle event (heap tiers).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn pop_push_event(&mut self) -> Option<Event> {
+    self
+      .extras
+      .as_deref_mut()
+      .and_then(|ex| ex.push.as_deref_mut())?
+      .pop_event()
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn pop_push_event(&mut self) -> Option<Event> {
+    None
+  }
+
+  /// Clears push-owned abort and event queues on terminal failure.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn clear_push_queues(&mut self) {
+    if let Some(push) = self
+      .extras
+      .as_deref_mut()
+      .and_then(|ex| ex.push.as_deref_mut())
+    {
+      push.clear_queues();
+    }
+  }
+
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  fn clear_push_queues(&mut self) {}
 
   /// The validated ASCII origins accumulated from the server's RFC 9412
   /// `ORIGIN` frames (RFC 8336 §2.3 union semantics), or `None` before any
@@ -4450,6 +4546,7 @@ where
     EventBuf: AsMut<[Option<Event>]>,
   {
     self.clear_datagrams();
+    self.clear_push_queues();
     Phase::fail_into(
       &mut self.phase,
       &mut self.close_pending,
@@ -4722,6 +4819,21 @@ where
     Some(RemovedStream { peer_open, is_push })
   }
 
+  /// Removes a server outbound push stream from `streams` on `finish()` without
+  /// clearing its `PushTracker` stream binding yet, so a `CANCEL_PUSH` arriving
+  /// before the queued FIN reaches QUIC can still purge `self.tx` and emit
+  /// `RESET_STREAM(H3_REQUEST_CANCELLED)`.
+  fn remove_stream_keep_push_binding(&mut self, id: StreamId) {
+    let Some(entry) = self.streams.remove(id) else {
+      return;
+    };
+    if entry.seeded
+      && let Some(buf) = entry.fsm.into_buffer()
+    {
+      self.req_seed = Some(buf);
+    }
+  }
+
   /// Removes the stream at stable slot `idx` in O(1), recycling its seeded HEADERS
   /// accumulator buffer back into `req_seed` if owned and clearing `tunnel_id` if it
   /// matched the removed stream.
@@ -4824,13 +4936,13 @@ where
   }
 
   /// Pops the next required stream-abort signal (`RESET_STREAM` or `STOP_SENDING`) from
-  /// `pending_resets` (required entries) or the peer-cancellation list, strictly FIFO
-  /// within each channel and alternating 1:1 when both have work ready.
+  /// `pending_resets` (required entries), the peer-cancellation list, or the
+  /// push-owned abort FIFO.
   fn pop_required_reset(&mut self) -> Option<StreamKind> {
     let has_inline_req = self.pending_resets.has_required();
     let has_peer_cancel = self.has_peer_cancel();
     if !has_inline_req && !has_peer_cancel {
-      return None;
+      return self.pop_push_abort();
     }
     let take_peer = has_peer_cancel && (!has_inline_req || self.prefer_peer_cancel);
     if has_inline_req && has_peer_cancel {
@@ -4984,7 +5096,7 @@ where
   {
     // A reset for `id` already recorded already owns this stream's single abort — do not
     // record a duplicate with a different code (first code wins).
-    if self.pending_resets.contains(id) {
+    if self.pending_resets.contains(id) || self.has_push_abort_for(id) {
       return;
     }
     if let Some(removed) = self.remove_stream(id) {
@@ -5003,6 +5115,15 @@ where
         // `removed.peer_open` is false, so only `RESET_STREAM` is emitted).
         self.enqueue_stream_reset(id, code, removed.peer_open);
       }
+      return;
+    }
+    // Server outbound push stream whose FIN was already queued via `finish()`
+    // (removed from `streams`) but not yet flushed to QUIC: purge its queued
+    // bytes, release its push binding, and emit `RESET_STREAM`.
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    if !Ro::IS_CLIENT && self.push_ref().is_some_and(|p| p.push_id_of(id).is_some()) {
+      self.clear_push_stream_binding(id);
+      self.enqueue_stream_reset(id, code, false);
     }
   }
 
@@ -5254,6 +5375,19 @@ where
         ..
       } = self;
       ctrl.feed(Ro::IS_CLIENT, bytes, &mut |action| match action {
+        CtrlAction::CheckPushPriority(push_id) => {
+          // RFC 9218 §7.2: push PRIORITY_UPDATE MUST reference a Push ID that
+          // the server has actually promised (and never succeeds in Tunnel mode).
+          if Mo::IS_TUNNEL
+            || !extras
+              .as_deref()
+              .and_then(HeapExtras::push_ref)
+              .is_some_and(|p| p.was_promised(push_id))
+          {
+            return Err(H3Error::IdError);
+          }
+          Ok(())
+        }
         CtrlAction::PriorityUpdate(update) => {
           events.push_priority_update(update);
           Ok(())
@@ -5269,10 +5403,7 @@ where
         }
         CtrlAction::CancelPush { push_id, peer_max } => {
           if Mo::IS_TUNNEL {
-            if Ro::IS_CLIENT || !peer_max.is_some_and(|max| push_id <= max) {
-              return Err(H3Error::IdError);
-            }
-            return Ok(());
+            return Err(H3Error::IdError);
           }
           let active_max = if Ro::IS_CLIENT {
             extras
@@ -5288,7 +5419,11 @@ where
           let tracker = extras
             .get_or_insert_with(|| std::boxed::Box::new(HeapExtras::new()))
             .push_mut();
-          if let Some(bound_id) = tracker.mark_cancelled(Ro::IS_CLIENT, push_id)? {
+          // RFC 9114 §7.2.3: a server MUST reject CANCEL_PUSH for a push ID not
+          // yet mentioned by PUSH_PROMISE with H3_ID_ERROR; a client tolerates
+          // reordered CANCEL_PUSH arriving ahead of PUSH_PROMISE.
+          let outcome = tracker.mark_cancelled(Ro::IS_CLIENT, push_id, !Ro::IS_CLIENT)?;
+          if let Some(bound_id) = outcome.bound_stream {
             if let Some(entry) = streams.remove(bound_id) {
               if entry.seeded
                 && let Some(buf) = entry.fsm.into_buffer()
@@ -5299,26 +5434,19 @@ where
                 *tunnel_id = None;
               }
             }
-            if Ro::IS_CLIENT {
-              if !pending_resets.record_stop_reconciled(bound_id, H3Error::RequestCancelled.code())
-              {
-                return Err(H3Error::ExcessiveLoad);
-              }
-            } else {
+            if !Ro::IS_CLIENT {
               tx.purge_stream(bound_id);
               if *last_tx == LastTransmit::Ring && !tx.has_front() {
                 *last_tx = LastTransmit::None;
               }
-              if !pending_resets.record_reconciled(
-                bound_id,
-                H3Error::RequestCancelled.code(),
-                false,
-              ) {
-                return Err(H3Error::ExcessiveLoad);
-              }
+            }
+            if !pending_resets.contains(bound_id) {
+              tracker.queue_abort(bound_id, Ro::IS_CLIENT);
             }
           }
-          let _ = events.push_lifecycle(Event::CancelPush(push_id));
+          if outcome.newly_cancelled {
+            tracker.push_event(Event::CancelPush(push_id));
+          }
           Ok(())
         }
       })?
@@ -5327,17 +5455,13 @@ where
     let fed = {
       let Self { ctrl, events, .. } = self;
       ctrl.feed(Ro::IS_CLIENT, bytes, &mut |action| match action {
+        CtrlAction::CheckPushPriority(_) => Err(H3Error::IdError),
         CtrlAction::PriorityUpdate(update) => {
           events.push_priority_update(update);
           Ok(())
         }
         CtrlAction::MaxPushId(_) => Ok(()),
-        CtrlAction::CancelPush { push_id, peer_max } => {
-          if Ro::IS_CLIENT || !peer_max.is_some_and(|max| push_id <= max) {
-            return Err(H3Error::IdError);
-          }
-          Ok(())
-        }
+        CtrlAction::CancelPush { .. } => Err(H3Error::IdError),
       })?
     };
     if let Some(settings) = fed.settings {
@@ -5672,7 +5796,6 @@ where
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn open_inbound_push_stream(&mut self, id: StreamId, push_id: u64) -> Result<bool, H3Error>
   where
-    ReqBuf: ReqBufAlloc,
     EventBuf: AsMut<[Option<Event>]>,
     UniBuf: AsMut<[UniSlot]>,
   {
@@ -5682,6 +5805,9 @@ where
     if push_id > max_push_id {
       return Err(H3Error::IdError);
     }
+    let Some(alloc_buf) = self.extras.as_deref().and_then(|ex| ex.push_buf_factory) else {
+      return Err(H3Error::IdError);
+    };
     // RFC 9114 §5.2: pushes at or above the client's GOAWAY push ID are
     // rejected without allocating per-push tracking or advancing the bound.
     if self
@@ -5690,55 +5816,31 @@ where
       .is_some_and(|limit| push_id >= limit)
     {
       self.set_uni_role(id, UniRole::Ignored);
-      if !self
-        .pending_resets
-        .record_stop_reconciled(id, H3Error::RequestCancelled.code())
-      {
-        return Err(H3Error::ExcessiveLoad);
-      }
+      self.queue_push_abort(id, true);
       return Ok(false);
     }
     let outcome = self.push_mut().record_push_stream(true, push_id, id)?;
     if outcome == crate::push::PushStreamOutcome::AlreadyCancelled {
       self.set_uni_role(id, UniRole::Ignored);
-      if !self
-        .pending_resets
-        .record_stop_reconciled(id, H3Error::RequestCancelled.code())
-      {
-        return Err(H3Error::ExcessiveLoad);
-      }
+      self.queue_push_abort(id, true);
       return Ok(false);
     }
-    let (buf, seeded) = match self.req_seed.take() {
-      Some(buf) => (buf, true),
-      None => (ReqBuf::fresh(), false),
-    };
-    let entry = StreamEntry::new_push(Stream::with_buffer(buf), true, seeded);
-    if let Err(returned) = self.streams.insert(id, entry) {
-      if returned.seeded
-        && let Some(buf) = returned.fsm.into_buffer()
-      {
-        self.req_seed = Some(buf);
-      }
+    let buf = alloc_buf();
+    let entry = StreamEntry::new_push(Stream::with_buffer(buf), true, false);
+    if self.streams.insert(id, entry).is_err() {
       self.clear_push_stream_binding(id);
       self.set_uni_role(id, UniRole::Ignored);
-      if !self
-        .pending_resets
-        .record_stop_reconciled(id, H3Error::RequestCancelled.code())
-      {
-        return Err(H3Error::ExcessiveLoad);
-      }
+      self.queue_push_abort(id, true);
       return Ok(false);
     }
     self.set_uni_role(id, UniRole::PushStream);
-    let _ = self.events.push_lifecycle(Event::PushStream(id));
+    self.push_mut().push_event(Event::PushStream(id));
     Ok(true)
   }
 
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   fn open_inbound_push_stream(&mut self, _id: StreamId, _push_id: u64) -> Result<bool, H3Error>
   where
-    ReqBuf: ReqBufAlloc,
     EventBuf: AsMut<[Option<Event>]>,
     UniBuf: AsMut<[UniSlot]>,
   {
@@ -5968,7 +6070,6 @@ where
   /// no readiness, so the driver must pull the request / response via [`Frames::next`]
   /// before accepting or using the tunnel. See the observation-gating section on
   /// [`Connection`].
-  #[allow(private_bounds)]
   pub fn handle_stream<'a>(
     &'a mut self,
     id: StreamId,
@@ -5976,7 +6077,7 @@ where
     scratch: &'a mut [u8],
   ) -> Result<Frames<'a, 'req, 'event, ReqBuf, EventBuf>, H3Error>
   where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]> + ReqBufAlloc,
+    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
     CtrlBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
     TxBuf: AsMut<[u8]>,
@@ -6076,7 +6177,6 @@ where
   /// frames in the same call.
   fn handle_non_request(&mut self, id: StreamId, bytes: &[u8]) -> Result<Option<usize>, H3Error>
   where
-    ReqBuf: ReqBufAlloc,
     CtrlBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
     TxBuf: AsMut<[u8]>,
@@ -6388,23 +6488,18 @@ where
     // Only reached on success, so a backpressure retry does not double-close.
     self.purge_datagrams(id);
     let mut retire = false;
+    let mut is_push = false;
     if let Some(entry) = self.streams.get_mut(id) {
       entry.send = SendState::Closed;
-      // Both halves are now done, so retire the entry — the mirror of the General
-      // full-close branch in `handle_stream_fin`. This `finish` is statically General
-      // (the tunnel half-closes via `close`, not here), so retiring on a full close is
-      // General-only by construction and pushes NO connection event (a General request
-      // stream's lifecycle is per-stream, never connection-scoped — RFC 9114 §2). The two
-      // close orders converge here and there: if the peer FINs LATER, `handle_stream_fin`
-      // sees `send == Closed` and removes the entry; if the peer already FINed (this
-      // branch), `peer_closed` is set and we remove it now — so a fully-closed general
-      // stream is retired exactly once whichever half closes last. A clean full close is
-      // normal completion, NOT a reset: no abort is recorded, and the retired id is
-      // spent like any other (a peer that FINed sends nothing more).
       retire = entry.peer_closed;
+      is_push = entry.is_push;
     }
     if retire {
-      self.remove_stream(id);
+      if is_push {
+        self.remove_stream_keep_push_binding(id);
+      } else {
+        self.remove_stream(id);
+      }
     }
     Ok(())
   }
@@ -6462,21 +6557,25 @@ where
     if !active_max.is_some_and(|max| push_id <= max) {
       return Err(Error::Protocol(H3Error::IdError));
     }
+    let Some(push) = self.push_ref() else {
+      return Err(Error::Protocol(H3Error::IdError));
+    };
+    if push_id < push.retired_below() {
+      return Err(Error::Closed);
+    }
+    let known = if Ro::IS_CLIENT {
+      push.was_known_to_client(push_id)
+    } else {
+      push.was_promised(push_id)
+    };
+    if !known {
+      return Err(Error::Protocol(H3Error::IdError));
+    }
     let Some(control) = self.control_out_id() else {
       return Err(Error::WouldBlock);
     };
     if !self.tx.has_capacity_mut(1) {
       return Err(Error::WouldBlock);
-    }
-    // Preflight push-tracker capacity before committing `CANCEL_PUSH` on wire.
-    if let Some(push) = self.push_ref()
-      && push.check_promise_fit(Ro::IS_CLIENT, push_id, validate::FieldFingerprint::new())
-        == Err(H3Error::ExcessiveLoad)
-      && !push.is_cancelled(push_id)
-      && !push.is_promised(push_id)
-      && !push.is_stream_opened(push_id)
-    {
-      return Err(Error::Protocol(H3Error::ExcessiveLoad));
     }
     self
       .tx
@@ -6484,17 +6583,19 @@ where
         frame::encode_cancel_push(push_id, out).map_err(|_| Error::Protocol(H3Error::FrameError))
       })
       .map_err(map_tx)?;
-    let bound = self
+    let outcome = self
       .push_mut()
-      .mark_cancelled(Ro::IS_CLIENT, push_id)
+      .mark_cancelled(Ro::IS_CLIENT, push_id, true)
       .map_err(Error::Protocol)?;
-    if let Some(sid) = bound {
+    if let Some(sid) = outcome.bound_stream {
       let _ = self.remove_stream(sid);
-      if Ro::IS_CLIENT {
-        self.enqueue_stream_stop(sid, H3Error::RequestCancelled.code());
-      } else {
-        self.enqueue_stream_reset(sid, H3Error::RequestCancelled.code(), false);
+      if !Ro::IS_CLIENT {
+        self.tx.purge_stream(sid);
+        if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+          self.last_tx = LastTransmit::None;
+        }
       }
+      self.queue_push_abort(sid, Ro::IS_CLIENT);
     }
     Ok(())
   }
@@ -6527,6 +6628,9 @@ where
         if self.setup_queued && !self.local_settings_sent && self.tx.front_control_setup_completed()
         {
           self.local_settings_sent = true;
+        }
+        if let Some(fin_sid) = self.tx.front_finished_stream() {
+          self.clear_push_stream_binding(fin_sid);
         }
       }
     }
@@ -6993,6 +7097,7 @@ where
     // Clear any pending `STOP_SENDING` for this peer-initiated uni stream now
     // that the peer's sending half has ended (RFC 9000 §3.5).
     self.pending_resets.clear_stop(id);
+    self.clear_push_stop_abort(id);
     // An outbound critical stream we opened (tracked in `roles`, not `uni`):
     // closing it is a closed-critical-stream connection error (terminal).
     if self.role_of(id).is_some_and(is_critical_role) {
@@ -7087,7 +7192,11 @@ where
     match self.last_tx {
       LastTransmit::None | LastTransmit::Signal => {}
       LastTransmit::GoAway => self.goaway_tx.reclaim(),
-      LastTransmit::Ring => self.tx.reclaim(),
+      LastTransmit::Ring => {
+        if let Some(fin_sid) = self.tx.reclaim() {
+          self.clear_push_stream_binding(fin_sid);
+        }
+      }
     }
     self.last_tx = LastTransmit::None;
     // Defer withdrawal of an already-polled zero-progress `OpenRequest` until here so a
@@ -7627,16 +7736,24 @@ where
       self.goaway_event_due = false;
       self.origin_event_due = None;
       self.max_push_id_event_due = false;
+      self.clear_push_queues();
       return None;
     }
     if self.goaway_event_due {
-      if let Some(lifecycle) = self.events.pop_lifecycle() {
+      if let Some(lifecycle) = self
+        .events
+        .pop_lifecycle()
+        .or_else(|| self.pop_push_event())
+      {
         return Some(lifecycle);
       }
       self.goaway_event_due = false;
       return self.ctrl.goaway.get().map(Event::GoAway);
     }
     if let Some(event) = self.events.pop() {
+      return Some(event);
+    }
+    if let Some(event) = self.pop_push_event() {
       return Some(event);
     }
     if let Some(info) = self.origin_event_due.take() {
@@ -7774,10 +7891,9 @@ where
         // within the MAX_PUSH_ID it has advertised (General mode on heap tiers).
         #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         let allowed = !Mo::IS_TUNNEL
-          && self
-            .push_ref()
-            .and_then(|p| p.local_max_push_id())
-            .is_some_and(|max| pid <= max);
+          && self.push_ref().is_some_and(|p| {
+            p.local_max_push_id().is_some_and(|max| pid <= max) && p.was_known_to_client(pid)
+          });
         #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
         let allowed = {
           let _ = pid;
@@ -8162,22 +8278,34 @@ where
   /// [`Error::WouldBlock`] until `ControlOut` is provided or while the transmit
   /// ring is full (transactional: `local_max_push_id` updates only once queued).
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  #[allow(private_bounds)]
   pub fn set_max_push_id(&mut self, max_push_id: u64) -> Result<(), Error>
   where
     TxBuf: AsMut<[u8]>,
+    ReqBuf: ReqBufAlloc,
   {
     match self.phase {
       Phase::Created | Phase::Closing | Phase::Failed => return Err(Error::Closed),
       Phase::Handshaking | Phase::Open => {}
     }
-    if max_push_id > varint::MAX {
-      return Err(Error::Protocol(H3Error::IdError));
+    // Borrowed-buffer connections cannot allocate concurrent `HDR_CAP` header
+    // accumulators for inbound server push streams; refuse before advertising
+    // any `MAX_PUSH_ID` credit on the wire.
+    if !ReqBuf::CAN_ALLOC {
+      return Err(Error::Protocol(H3Error::ExcessiveLoad));
     }
-    if self
-      .local_max_push_id()
-      .is_some_and(|prev| max_push_id < prev)
-    {
-      return Err(Error::Protocol(H3Error::IdError));
+    if let Some(push) = self.push_ref() {
+      push
+        .check_local_max_push_id(max_push_id)
+        .map_err(Error::Protocol)?;
+    } else {
+      let window = u64::try_from(crate::push::MAX_TRACKED_PUSHES).unwrap_or(u64::MAX);
+      if max_push_id > varint::MAX {
+        return Err(Error::Protocol(H3Error::IdError));
+      }
+      if max_push_id >= window {
+        return Err(Error::Protocol(H3Error::ExcessiveLoad));
+      }
     }
     let Some(control) = self.control_out_id() else {
       return Err(Error::WouldBlock);
@@ -8189,7 +8317,11 @@ where
           .map_err(|_| Error::Protocol(H3Error::FrameError))
       })
       .map_err(map_tx)?;
-    self
+    let extras = self
+      .extras
+      .get_or_insert_with(|| std::boxed::Box::new(HeapExtras::new()));
+    extras.push_buf_factory = Some(ReqBuf::fresh);
+    extras
       .push_mut()
       .set_local_max_push_id(max_push_id)
       .map_err(Error::Protocol)?;
@@ -8604,11 +8736,11 @@ where
   /// the observed client-initiated bidirectional request stream `request_stream`.
   ///
   /// Transactional and single-pass: validates that the promised request is safe
-  /// and cacheable (`GET` or `HEAD`, RFC 9114 §4.6), carries `:scheme`,
-  /// `:path`, and `:authority`, carries no non-zero `content-length`, respects
-  /// the peer's `MAX_FIELD_SECTION_SIZE`, satisfies `push_id <= peer_max_push_id`,
-  /// and matches any earlier `PUSH_PROMISE` for `push_id` before committing the
-  /// transmit slot.
+  /// and cacheable (`GET` or `HEAD`, RFC 9114 §4.6), carries non-empty
+  /// `:scheme`, `:path`, and `:authority` (consistent with any `Host` header),
+  /// carries no `content-length`, respects the peer's `MAX_FIELD_SECTION_SIZE`,
+  /// satisfies `push_id <= peer_max_push_id`, and matches any earlier
+  /// `PUSH_PROMISE` for `push_id` before committing the transmit slot.
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub fn send_push_promise<H: Headers + ?Sized>(
     &mut self,
@@ -8625,8 +8757,8 @@ where
       Phase::Created | Phase::Closing | Phase::Failed => return Err(Error::Closed),
       Phase::Handshaking | Phase::Open => {}
     }
-    // RFC 9114 §5.2: server MUST NOT promise new pushes after peer GOAWAY.
-    if self.ctrl.goaway.is_some() {
+    // RFC 9114 §5.2: server MUST NOT promise pushes at or above peer GOAWAY push ID.
+    if self.ctrl.goaway.get().is_some_and(|limit| push_id >= limit) {
       return Err(Error::GoingAway);
     }
     let Some(entry) = self.streams.get(request_stream) else {
@@ -8707,6 +8839,10 @@ where
       || self.streams.get(stream_id).is_some()
       || self.role_of(stream_id).is_some()
       || self.pending_resets.contains(stream_id)
+      || self.has_push_abort_for(stream_id)
+      || self
+        .push_ref()
+        .is_some_and(|p| p.push_id_of(stream_id).is_some())
     {
       return Err(Error::Protocol(H3Error::StreamCreation));
     }
@@ -8719,19 +8855,14 @@ where
     if self.ctrl.goaway.get().is_some_and(|limit| push_id >= limit) {
       return Err(Error::GoingAway);
     }
-    if let Some(tracker) = self.push_ref() {
-      if tracker.is_cancelled(push_id) {
-        return Err(Error::Closed);
-      }
-      if tracker.is_stream_opened(push_id) {
-        return Err(Error::Protocol(H3Error::IdError));
-      }
-      if !tracker.is_promised(push_id)
-        && tracker.check_promise_fit(false, push_id, validate::FieldFingerprint::new())
-          == Err(H3Error::ExcessiveLoad)
-      {
-        return Err(Error::Protocol(H3Error::ExcessiveLoad));
-      }
+    let Some(tracker) = self.push_ref() else {
+      return Err(Error::Protocol(H3Error::IdError));
+    };
+    if tracker.is_cancelled(push_id) {
+      return Err(Error::Closed);
+    }
+    if !tracker.is_promised(push_id) || tracker.is_stream_opened(push_id) {
+      return Err(Error::Protocol(H3Error::IdError));
     }
     if !self.tx.has_capacity_mut(1) {
       return Err(Error::WouldBlock);

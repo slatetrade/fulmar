@@ -594,6 +594,17 @@ impl FieldFingerprint {
     }
   }
 
+  /// Digests a single byte slice (used for zero-allocation `:authority` vs
+  /// `Host` consistency verification in `PUSH_PROMISE` validation).
+  pub(crate) fn of_bytes(bytes: &[u8]) -> Self {
+    let mut fp = Self::new();
+    fp.mix_len(bytes.len());
+    for &b in bytes {
+      fp.mix_byte(b);
+    }
+    fp
+  }
+
   /// Mixes one `(name, value)` header pair into the digest, length-delimiting
   /// both strings so boundaries and field order remain unambiguous.
   pub(crate) fn update(&mut self, name: &str, value: &str) {
@@ -628,6 +639,17 @@ impl FieldFingerprint {
   }
 }
 
+/// Returns `true` if `authority` is a syntactically plausible non-empty
+/// HTTP/3 `:authority` value without userinfo (`@`), whitespace, controls,
+/// or path/query/fragment delimiters (RFC 9114 §4.3.1 / RFC 9110 §4.2.4).
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn is_valid_promise_authority(authority: &str) -> bool {
+  !authority.is_empty()
+    && authority
+      .bytes()
+      .all(|b| b > 0x20 && b < 0x7f && !matches!(b, b'@' | b'/' | b'?' | b'#'))
+}
+
 /// Validates an RFC 9114 §4.6 / §7.2.5 promised request field section in one
 /// pass, returning its order-sensitive [`FieldFingerprint`] for duplicate
 /// `PUSH_PROMISE` consistency verification.
@@ -635,8 +657,11 @@ impl FieldFingerprint {
 /// Enforces:
 /// - full RFC 9114 §4.2 / §4.3 request validity;
 /// - safe and cacheable method (`GET` or `HEAD`, RFC 9114 §4.6);
-/// - `:scheme`, `:path`, and `:authority` all present (no `:protocol`);
-/// - no non-zero `content-length` header (pushed requests carry no body).
+/// - non-empty `:scheme`, valid non-empty `:authority`, and non-empty `:path`
+///   (starting with `'/'` for `http`/`https`, RFC 9114 §4.3.1; no `:protocol`);
+/// - if `host` is present, it is single-valued and matches `:authority`
+///   (RFC 9114 §4.3.1);
+/// - no `content-length` header (pushed requests carry no message body).
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) fn validate_push_promise_connection(
   headers: &mut HeaderSet<'_>,
@@ -644,7 +669,15 @@ pub(crate) fn validate_push_promise_connection(
   let mut scan = Scan::new();
   let mut fp = FieldFingerprint::new();
   let mut safe_cacheable = false;
-  let mut has_body_cl = false;
+  let mut scheme_ok = false;
+  let mut is_http_scheme = false;
+  let mut authority_ok = false;
+  let mut authority_fp = FieldFingerprint::new();
+  let mut path_non_empty = false;
+  let mut path_starts_slash = false;
+  let mut saw_host = false;
+  let mut target_err = false;
+  let mut has_cl = false;
   let mut stream_err: Option<H3Error> = None;
 
   loop {
@@ -663,8 +696,22 @@ pub(crate) fn validate_push_promise_connection(
             continue;
           }
           scan.any_pseudo = true;
-          if pseudo == "method" {
-            safe_cacheable = matches!(value, "GET" | "HEAD");
+          match pseudo {
+            "method" => safe_cacheable = matches!(value, "GET" | "HEAD"),
+            "scheme" => {
+              scheme_ok = !value.is_empty();
+              is_http_scheme =
+                value.eq_ignore_ascii_case("http") || value.eq_ignore_ascii_case("https");
+            }
+            "authority" => {
+              authority_ok = is_valid_promise_authority(value);
+              authority_fp = FieldFingerprint::of_bytes(value.as_bytes());
+            }
+            "path" => {
+              path_non_empty = !value.is_empty();
+              path_starts_slash = value.starts_with('/');
+            }
+            _ => {}
           }
           record_pseudo(&mut scan, pseudo, value);
         } else {
@@ -672,8 +719,16 @@ pub(crate) fn validate_push_promise_connection(
             stream_err = Some(e);
             continue;
           }
-          if name == "content-length" && value != "0" {
-            has_body_cl = true;
+          if name == "content-length" {
+            has_cl = true;
+          } else if name == "host" {
+            if saw_host
+              || !authority_ok
+              || FieldFingerprint::of_bytes(value.as_bytes()) != authority_fp
+            {
+              target_err = true;
+            }
+            saw_host = true;
           }
           scan.saw_regular = true;
         }
@@ -691,7 +746,19 @@ pub(crate) fn validate_push_promise_connection(
     return Err(err);
   }
   finish(&scan, MessageKind::Request)?;
-  if !safe_cacheable || !scan.authority || scan.protocol.is_some() || has_body_cl {
+  let path_ok = if is_http_scheme {
+    path_starts_slash
+  } else {
+    path_non_empty
+  };
+  if !safe_cacheable
+    || !scheme_ok
+    || !authority_ok
+    || !path_ok
+    || target_err
+    || scan.protocol.is_some()
+    || has_cl
+  {
     return Err(H3Error::MessageError);
   }
   Ok(fp)
@@ -705,7 +772,15 @@ pub(crate) struct OutboundPushScan {
   scan: Scan,
   fp: FieldFingerprint,
   safe_cacheable: bool,
-  has_body_cl: bool,
+  scheme_ok: bool,
+  is_http_scheme: bool,
+  authority_ok: bool,
+  authority_fp: FieldFingerprint,
+  path_non_empty: bool,
+  path_starts_slash: bool,
+  saw_host: bool,
+  target_err: bool,
+  has_cl: bool,
   field_err: bool,
 }
 
@@ -724,7 +799,15 @@ impl OutboundPushScan {
       scan: Scan::new(),
       fp: FieldFingerprint::new(),
       safe_cacheable: false,
-      has_body_cl: false,
+      scheme_ok: false,
+      is_http_scheme: false,
+      authority_ok: false,
+      authority_fp: FieldFingerprint::new(),
+      path_non_empty: false,
+      path_starts_slash: false,
+      saw_host: false,
+      target_err: false,
+      has_cl: false,
       field_err: false,
     }
   }
@@ -737,16 +820,38 @@ impl OutboundPushScan {
         self.field_err = true;
       }
       self.scan.any_pseudo = true;
-      if pseudo == "method" {
-        self.safe_cacheable = matches!(value, "GET" | "HEAD");
+      match pseudo {
+        "method" => self.safe_cacheable = matches!(value, "GET" | "HEAD"),
+        "scheme" => {
+          self.scheme_ok = !value.is_empty();
+          self.is_http_scheme =
+            value.eq_ignore_ascii_case("http") || value.eq_ignore_ascii_case("https");
+        }
+        "authority" => {
+          self.authority_ok = is_valid_promise_authority(value);
+          self.authority_fp = FieldFingerprint::of_bytes(value.as_bytes());
+        }
+        "path" => {
+          self.path_non_empty = !value.is_empty();
+          self.path_starts_slash = value.starts_with('/');
+        }
+        _ => {}
       }
       record_pseudo(&mut self.scan, pseudo, value);
     } else {
       if check_field(name, value).is_err() {
         self.field_err = true;
       }
-      if name == "content-length" && value != "0" {
-        self.has_body_cl = true;
+      if name == "content-length" {
+        self.has_cl = true;
+      } else if name == "host" {
+        if self.saw_host
+          || !self.authority_ok
+          || FieldFingerprint::of_bytes(value.as_bytes()) != self.authority_fp
+        {
+          self.target_err = true;
+        }
+        self.saw_host = true;
       }
       self.scan.saw_regular = true;
     }
@@ -758,10 +863,18 @@ impl OutboundPushScan {
       return Err(H3Error::MessageError);
     }
     finish(&self.scan, MessageKind::Request)?;
+    let path_ok = if self.is_http_scheme {
+      self.path_starts_slash
+    } else {
+      self.path_non_empty
+    };
     if !self.safe_cacheable
-      || !self.scan.authority
+      || !self.scheme_ok
+      || !self.authority_ok
+      || !path_ok
+      || self.target_err
       || self.scan.protocol.is_some()
-      || self.has_body_cl
+      || self.has_cl
     {
       return Err(H3Error::MessageError);
     }

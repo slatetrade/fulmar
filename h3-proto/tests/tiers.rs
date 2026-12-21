@@ -3288,8 +3288,8 @@ fn bare_tier_server_push_codecs_and_monotonic_max_push_id() {
   );
   server.start().unwrap();
   let mut sc = [0u8; 64];
-  // Control stream (id=2): type 0x00 + empty SETTINGS + MAX_PUSH_ID(5) + CANCEL_PUSH(2).
-  let ok_wire: &[u8] = &[0x00, 0x04, 0x00, 0x0d, 0x01, 0x05, 0x03, 0x01, 0x02];
+  // Control stream (id=2): type 0x00 + empty SETTINGS + MAX_PUSH_ID(5).
+  let ok_wire: &[u8] = &[0x00, 0x04, 0x00, 0x0d, 0x01, 0x05];
   {
     let mut f = server
       .handle_stream(StreamId::new(2), ok_wire, &mut sc)
@@ -3297,9 +3297,38 @@ fn bare_tier_server_push_codecs_and_monotonic_max_push_id() {
     assert!(f.next().unwrap().is_none());
   }
   assert_eq!(server.peer_max_push_id(), Some(5));
-  // Decreasing MAX_PUSH_ID(4) -> H3_ID_ERROR.
+  // Bare server never promises pushes: CANCEL_PUSH(2) -> H3_ID_ERROR (RFC 9114 §7.2.3).
   assert_eq!(
     server
+      .handle_stream(StreamId::new(2), &[0x03, 0x01, 0x02], &mut sc)
+      .err(),
+    Some(H3Error::IdError)
+  );
+
+  // Separate bare server: decreasing MAX_PUSH_ID(4) after MAX_PUSH_ID(5) -> H3_ID_ERROR.
+  let mut req_buf2 = [0u8; HDR_CAP];
+  let mut ctrl_buf2 = [0u8; CTRL_CAP];
+  let mut tx_buf2 = [0u8; TX_BYTES_CAP];
+  let mut ev2 = [None; EVENT_QUEUE_CAP];
+  let mut uni2 = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut slots2: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+  let mut server2 = BorrowedConnection::<Server, General>::with_buffers(
+    &mut req_buf2[..],
+    &mut ctrl_buf2[..],
+    &mut tx_buf2[..],
+    &mut ev2[..],
+    &mut uni2[..],
+    &mut slots2[..],
+  );
+  server2.start().unwrap();
+  {
+    let mut f = server2
+      .handle_stream(StreamId::new(2), ok_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    server2
       .handle_stream(StreamId::new(2), &[0x0d, 0x01, 0x04], &mut sc)
       .err(),
     Some(H3Error::IdError)

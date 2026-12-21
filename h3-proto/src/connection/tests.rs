@@ -416,7 +416,9 @@ impl<Mo: Mode> Harness<Mo> {
               self.server_saw_trailers = true;
               while hs.next().expect("req trailer").is_some() {}
             }
-            Frame::Response { .. } => panic!("server received a Response"),
+            Frame::Response { .. } | Frame::PushPromise { .. } => {
+              panic!("server received a Response or PushPromise")
+            }
             Frame::Data(chunk) => {
               self.server_rx.extend_from_slice(chunk);
               self
@@ -454,6 +456,9 @@ impl<Mo: Mode> Harness<Mo> {
             }
             Frame::Trailers(mut hs) => while hs.next().expect("resp trailer").is_some() {},
             Frame::Request(_) => panic!("client received a Request"),
+            Frame::PushPromise { mut headers, .. } => {
+              while headers.next().expect("push promise header").is_some() {}
+            }
             Frame::Data(chunk) => {
               self.client_rx.extend_from_slice(chunk);
               self
@@ -1890,7 +1895,9 @@ fn client_interim_then_final_then_bodyless_trailers_classify_correctly() {
           seq.push("trailers");
           while hs.next().expect("trailer field").is_some() {}
         }
-        Frame::Data(_) | Frame::Request(_) => panic!("no DATA / Request expected"),
+        Frame::Data(_) | Frame::Request(_) | Frame::PushPromise { .. } => {
+          panic!("no DATA / Request / PushPromise expected")
+        }
       }
     }
   }
@@ -4049,7 +4056,7 @@ fn deliver_connect_request(s: &mut StaticConnection<Server>, req_id: StreamId) {
         saw_request = true;
         while hs.next().expect("req header").is_some() {}
       }
-      Frame::Response { .. } | Frame::Trailers(_) | Frame::Data(_) => {
+      Frame::Response { .. } | Frame::Trailers(_) | Frame::Data(_) | Frame::PushPromise { .. } => {
         panic!("expected only the request HEADERS")
       }
     }
@@ -6961,7 +6968,10 @@ fn fully_drained_request_frames_drop_is_not_a_spurious_failure() {
           saw = true;
           while hs.next().expect("req header").is_some() {}
         }
-        Frame::Response { .. } | Frame::Trailers(_) | Frame::Data(_) => {
+        Frame::Response { .. }
+        | Frame::Trailers(_)
+        | Frame::Data(_)
+        | Frame::PushPromise { .. } => {
           panic!("expected only the request HEADERS")
         }
       }
@@ -13547,7 +13557,9 @@ fn uni_snapshot(s: &StaticConnection<Server, General>) -> Vec<UniSlotSnapshot> {
     .iter()
     .map(|slot| {
       slot.entry.map(|e| match e.state {
-        UniState::Pending { buf, len } => (e.id.get(), None, buf[..len].to_vec()),
+        UniState::Pending { buf, len } | UniState::PushIdPending { buf, len } => {
+          (e.id.get(), None, buf[..len].to_vec())
+        }
         UniState::Classified(role) => (e.id.get(), Some(role), Vec::new()),
       })
     })
@@ -17304,7 +17316,7 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
   let mut sc = [0u8; 512];
   // Open request stream 0.
   let req_id = StreamId::new(0);
-  client.open_request(req_id, &GENERAL_GET[..]).unwrap();
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
   let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
   server.provide_stream(StreamRole::Request, req_id);
   {
@@ -17340,25 +17352,14 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
   assert_eq!(server.peer_max_push_id(), Some(3));
   assert_eq!(server.poll_event(), Some(Event::MaxPushId(3)));
 
-  // Client unlocks push PRIORITY_UPDATE (0xf0701) for push_id <= 3, rejects > 3.
+  // Before push_id 0 is promised, both push PRIORITY_UPDATE and open_push_stream reject it.
   assert_eq!(
-    client.send_priority_update(PriorityTarget::Push(4), Priority::DEFAULT),
+    client.send_priority_update(PriorityTarget::Push(0), Priority::DEFAULT),
     Err(Error::Protocol(H3Error::IdError))
   );
-  let prio = Priority::new(1, true).unwrap();
-  client
-    .send_priority_update(PriorityTarget::Push(0), prio)
-    .unwrap();
-  let prio_wire = client.poll_transmit().unwrap().bytes().to_vec();
-  {
-    let mut f = server
-      .handle_stream(StreamId::new(2), &prio_wire, &mut sc)
-      .unwrap();
-    assert!(f.next().unwrap().is_none());
-  }
   assert_eq!(
-    server.poll_event(),
-    Some(Event::PriorityUpdate(PriorityUpdate::for_push(0, prio)))
+    server.open_push_stream(StreamId::new(15), 0),
+    Err(Error::Protocol(H3Error::IdError))
   );
 
   // Server sends PUSH_PROMISE(0) on req_id, followed by a consistent duplicate.
@@ -17405,6 +17406,31 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
   assert_eq!(seen_promises[0].0, 0);
   assert_eq!(seen_promises[0].1, seen_promises[1].1);
 
+  // Once promised, client unlocks push PRIORITY_UPDATE (0xf0701) for push_id 0, rejects > 3 or unpromised 1.
+  assert_eq!(
+    client.send_priority_update(PriorityTarget::Push(4), Priority::DEFAULT),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+  assert_eq!(
+    client.send_priority_update(PriorityTarget::Push(1), Priority::DEFAULT),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+  let prio = Priority::new(1, true).unwrap();
+  client
+    .send_priority_update(PriorityTarget::Push(0), prio)
+    .unwrap();
+  let prio_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &prio_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_push(0, prio)))
+  );
+
   // Server opens push stream 15 (server-uni: 15 & 3 == 3) for push_id = 0,
   // sends 200 response + body + trailers + FIN.
   let push_sid = StreamId::new(15);
@@ -17429,8 +17455,8 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
     .unwrap();
   server.send_trailers(push_sid, &PUSH_TRAILERS[..]).unwrap();
   server.finish(push_sid).unwrap();
-  // Server push stream retired cleanly on finish (peer_closed was already true).
-  assert_eq!(server.push_id_of(push_sid), None);
+  // Push binding stays alive until queued FIN is actually consumed/flushed to QUIC.
+  assert_eq!(server.push_id_of(push_sid), Some(0));
 
   let mut push_wire = Vec::new();
   let mut saw_fin = false;
@@ -17444,6 +17470,8 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
     }
   }
   assert!(saw_fin);
+  // Once FIN has flushed out of the transmit ring, server clears the push binding.
+  assert_eq!(server.push_id_of(push_sid), None);
 
   // Deliver the ENTIRE coalesced push stream `[0x01][0x00][HEADERS][DATA][TRAILERS]`
   // in ONE handle_stream call: client must emit Event::PushStream AND yield all frames!
@@ -17508,6 +17536,15 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
 fn server_push_cancel_both_directions_emits_correct_quic_abort_frames() {
   let (mut client, mut server) = setup_general_pair_for_push();
   let mut sc = [0u8; 512];
+  let req_id = StreamId::new(0);
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  server.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = server.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    assert!(f.next().unwrap().is_none());
+  }
   client.set_max_push_id(5).unwrap();
   let max_wire = client.poll_transmit().unwrap().bytes().to_vec();
   {
@@ -17518,7 +17555,12 @@ fn server_push_cancel_both_directions_emits_correct_quic_abort_frames() {
   }
   let _ = server.poll_event();
 
-  // Push stream arrives BEFORE PUSH_PROMISE (RFC 9114 §4.6 reordering).
+  // Server promises push_id = 1, then opens push stream 15; harness delivers
+  // stream 15 to client BEFORE PUSH_PROMISE (RFC 9114 §4.6 reordering).
+  server
+    .send_push_promise(req_id, 1, &PUSH_PROMISE_GET[..])
+    .unwrap();
+  while server.poll_transmit().is_some() {}
   let push_sid = StreamId::new(15);
   server.open_push_stream(push_sid, 1).unwrap();
   server
@@ -17530,12 +17572,14 @@ fn server_push_cancel_both_directions_emits_correct_quic_abort_frames() {
       open_wire.extend_from_slice(seg);
     }
   }
-  // Queue another DATA chunk on server that must be purged upon CANCEL_PUSH.
+  // Queue another DATA chunk + FIN on server that must be purged upon CANCEL_PUSH
+  // even after finish() was called (Finding 8: unsent FIN stays cancellable).
   server
     .send_data_on(push_sid, crate::backend::copy_from_slice(b"discard-me"))
     .unwrap();
+  server.finish(push_sid).unwrap();
 
-  // Client receives push stream preamble + 200 HEADERS.
+  // Client receives push stream preamble + 200 HEADERS before PUSH_PROMISE.
   {
     let mut f = client.handle_stream(push_sid, &open_wire, &mut sc).unwrap();
     assert!(matches!(
@@ -17546,7 +17590,13 @@ fn server_push_cancel_both_directions_emits_correct_quic_abort_frames() {
   }
   assert_eq!(client.poll_event(), Some(Event::PushStream(push_sid)));
 
-  // Client cancels push_id = 1: MUST emit STOP_SENDING only (NEVER RESET_STREAM) + CANCEL_PUSH(1).
+  // Client cannot cancel unpromised push_id 2 locally.
+  assert_eq!(
+    client.cancel_push(2),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+
+  // Client cancels known push_id = 1: MUST emit STOP_SENDING only (NEVER RESET_STREAM) + CANCEL_PUSH(1).
   client.cancel_push(1).unwrap();
   let mut saw_stop = false;
   let mut saw_reset = false;
@@ -17591,7 +17641,7 @@ fn server_push_cancel_both_directions_emits_correct_quic_abort_frames() {
   client.handle_stream_reset(push_sid, H3Error::RequestCancelled.code());
   assert!(!client.is_failed());
 
-  // Server receives CANCEL_PUSH(1): MUST purge queued DATA and emit RESET_STREAM only (NEVER STOP_SENDING).
+  // Server receives CANCEL_PUSH(1): MUST purge queued DATA + queued FIN and emit RESET_STREAM only.
   {
     let mut f = server
       .handle_stream(StreamId::new(2), &cancel_wire, &mut sc)
@@ -17624,12 +17674,25 @@ fn server_push_cancel_both_directions_emits_correct_quic_abort_frames() {
   );
   assert!(
     !s_saw_data,
-    "queued DATA on cancelled push stream must be purged"
+    "queued DATA/FIN on cancelled push stream must be purged"
   );
 
-  // Pre-cancelled push_id = 2: server later opening push stream gets STOP_SENDING immediately.
-  client.cancel_push(2).unwrap();
-  while client.poll_transmit().is_some() {}
+  // Reordered server CANCEL_PUSH(2) arriving on client BEFORE PUSH_PROMISE(2):
+  // client accepts it, emits Event::CancelPush(2), and immediately aborts a late
+  // push stream 19 for push_id 2 with STOP_SENDING.
+  server
+    .send_push_promise(req_id, 2, &PUSH_PROMISE_GET_ALT[..])
+    .unwrap();
+  while server.poll_transmit().is_some() {}
+  server.cancel_push(2).unwrap();
+  let s_cancel_wire = server.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &s_cancel_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(client.poll_event(), Some(Event::CancelPush(2)));
   {
     let mut f = client
       .handle_stream(StreamId::new(19), &[0x01, 0x02, 0x01, 0x00], &mut sc)
@@ -17654,7 +17717,7 @@ fn server_push_validation_errors_goaway_and_protocol_boundaries() {
   let (mut client, mut server) = setup_general_pair_for_push();
   let mut sc = [0u8; 512];
   let req_id = StreamId::new(0);
-  client.open_request(req_id, &GENERAL_GET[..]).unwrap();
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
   let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
   server.provide_stream(StreamRole::Request, req_id);
   {
@@ -17672,29 +17735,64 @@ fn server_push_validation_errors_goaway_and_protocol_boundaries() {
   }
   let _ = server.poll_event();
 
-  // Outbound unsafe method (POST) rejected cleanly by server without failing connection.
-  let bad_post: &[(&str, &str)] = &[
-    (":method", "POST"),
-    (":scheme", "https"),
-    (":authority", "example.com"),
-    (":path", "/submit"),
+  // Outbound unsafe method (POST), content-length (even 0), empty :authority,
+  // empty :path, non-slash HTTP(S) :path, and mismatched Host are all rejected locally.
+  let bad_cases: &[&[(&str, &str)]] = &[
+    &[
+      (":method", "POST"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "/submit"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "/a"),
+      ("content-length", "0"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", ""),
+      (":path", "/a"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", ""),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "*"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "/a"),
+      ("host", "other.example"),
+    ],
   ];
-  assert_eq!(
-    server.send_push_promise(req_id, 0, &bad_post[..]),
-    Err(Error::Protocol(H3Error::MessageError))
-  );
-  // Outbound non-zero content-length rejected.
-  let bad_cl: &[(&str, &str)] = &[
+  for &bad in bad_cases {
+    assert_eq!(
+      server.send_push_promise(req_id, 0, bad),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+  }
+  // Matching Host header succeeds on outbound promise.
+  let with_host: &[(&str, &str)] = &[
     (":method", "GET"),
     (":scheme", "https"),
     (":authority", "example.com"),
-    (":path", "/a"),
-    ("content-length", "10"),
+    (":path", "/a.css"),
+    ("host", "example.com"),
   ];
-  assert_eq!(
-    server.send_push_promise(req_id, 0, &bad_cl[..]),
-    Err(Error::Protocol(H3Error::MessageError))
-  );
+  server.send_push_promise(req_id, 1, with_host).unwrap();
+  while server.poll_transmit().is_some() {}
   assert!(!server.is_failed());
 
   // Accept push_id = 0 & 1 on client, then client sends GOAWAY -> MUST carry push_id = 2!
@@ -17725,7 +17823,7 @@ fn server_push_validation_errors_goaway_and_protocol_boundaries() {
     assert!(f.next().unwrap().is_none());
   }
   assert_eq!(server.poll_event(), Some(Event::GoAway(2)));
-  // Server refuses new promises and push streams >= 2 with GoingAway, allows push_id 1 < 2.
+  // Server refuses new promises and push streams >= 2 with GoingAway, allows promised push_id 1 < 2.
   assert_eq!(
     server.send_push_promise(req_id, 2, &PUSH_PROMISE_GET[..]),
     Err(Error::GoingAway)
@@ -17806,7 +17904,7 @@ fn server_push_stream_mid_push_id_fin_is_frame_error_and_inconsistent_drop_drain
   // 2) Drop-drain parity: inconsistent duplicate PUSH_PROMISE dropped without next() still fails!
   let (mut c2, _s2) = setup_general_pair_for_push();
   let req_id = StreamId::new(0);
-  c2.open_request(req_id, &GENERAL_GET[..]).unwrap();
+  c2.open_request(req_id, &GET_REQUEST[..]).unwrap();
   c2.set_max_push_id(5).unwrap();
   while c2.poll_transmit().is_some() {}
   let mut wire = push_promise_frame(0, PUSH_PROMISE_GET);
@@ -17820,4 +17918,173 @@ fn server_push_stream_mid_push_id_fin_is_frame_error_and_inconsistent_drop_drain
     c2.poll_event(),
     Some(Event::ConnError(H3Error::GeneralProtocol))
   );
+}
+
+#[test]
+fn server_push_batch_cancellations_unpromised_rejections_and_borrowed_guard() {
+  // 1) Server rejects unpromised CANCEL_PUSH and unpromised push PRIORITY_UPDATE (RFC 9114 §7.2.3 / RFC 9218 §7.2).
+  let (mut c_bad, mut s_bad) = setup_general_pair_for_push();
+  let mut sc = [0u8; 256];
+  c_bad.set_max_push_id(4).unwrap();
+  let max_wire = c_bad.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s_bad
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Unpromised CANCEL_PUSH(2) on server -> H3_ID_ERROR.
+  let mut cancel2 = [0u8; 16];
+  let cn = frame::encode_cancel_push(2, &mut cancel2).unwrap();
+  assert_eq!(
+    s_bad
+      .handle_stream(StreamId::new(2), &cancel2[..cn], &mut sc)
+      .err(),
+    Some(H3Error::IdError)
+  );
+
+  // Unpromised push PRIORITY_UPDATE(Push(2)) on server -> H3_ID_ERROR (even with invalid field value).
+  let (mut c_p, mut s_p) = setup_general_pair_for_push();
+  c_p.set_max_push_id(4).unwrap();
+  let max_wire = c_p.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s_p
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let mut bad_prio = Vec::new();
+  let mut hdr = [0u8; 16];
+  let hn = frame::encode_header_raw(frame::PRIORITY_UPDATE_PUSH_FRAME_TYPE, 4, &mut hdr).unwrap();
+  bad_prio.extend_from_slice(&hdr[..hn]);
+  bad_prio.extend_from_slice(&[0x02, b'u', b'=', b'!']); // push_id=2 + invalid SF
+  assert_eq!(
+    s_p
+      .handle_stream(StreamId::new(2), &bad_prio, &mut sc)
+      .err(),
+    Some(H3Error::IdError)
+  );
+
+  // 2) Ten concurrent cancellations in ONE control read: ZERO ExcessiveLoad, ZERO dropped events!
+  let (mut client, mut server) = setup_general_pair_for_push();
+  let req_id = StreamId::new(0);
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  server.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = server.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  client.set_max_push_id(15).unwrap();
+  let max_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = server.poll_event();
+
+  let mut batch_cancels = Vec::new();
+  for i in 0..10u64 {
+    server
+      .send_push_promise(req_id, i, &PUSH_PROMISE_GET[..])
+      .unwrap();
+    while server.poll_transmit().is_some() {}
+    let sid = StreamId::new(15 + i * 4);
+    server.open_push_stream(sid, i).unwrap();
+    while server.poll_transmit().is_some() {}
+    let mut tmp = [0u8; 16];
+    let n = frame::encode_cancel_push(i, &mut tmp).unwrap();
+    batch_cancels.extend_from_slice(&tmp[..n]);
+  }
+  // Feed all 10 CANCEL_PUSH frames in ONE control read!
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &batch_cancels, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!server.is_failed());
+  let mut got_resets = Vec::new();
+  while let Some(tx) = server.poll_transmit() {
+    if let StreamKind::ResetStream { id, code } = tx.kind() {
+      assert_eq!(code, H3Error::RequestCancelled.code());
+      got_resets.push(id.get());
+    }
+  }
+  assert_eq!(got_resets.len(), 10);
+  let mut got_events = Vec::new();
+  while let Some(ev) = server.poll_event() {
+    if let Event::CancelPush(pid) = ev {
+      got_events.push(pid);
+    }
+  }
+  assert_eq!(got_events, std::vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+  // 3) Borrowed-buffer client rejects set_max_push_id before advertising credit,
+  // and generic handle_stream compiles without crate-private ReqBufAlloc!
+  fn generic_handle<ReqBuf>(
+    conn: &mut Connection<
+      '_,
+      '_,
+      '_,
+      '_,
+      '_,
+      Client,
+      General,
+      ReqBuf,
+      &mut [u8],
+      &mut [u8],
+      &mut [Option<Event>],
+      &mut [UniSlot],
+    >,
+    id: StreamId,
+    bytes: &[u8],
+    scratch: &mut [u8],
+  ) -> Result<(), H3Error>
+  where
+    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
+  {
+    let mut frames = conn.handle_stream(id, bytes, scratch)?;
+    while frames.next()?.is_some() {}
+    Ok(())
+  }
+
+  let mut req_buf = [0u8; crate::stream::HDR_CAP];
+  let mut ctrl_buf = [0u8; CTRL_CAP];
+  let mut tx_buf = [0u8; TX_BYTES_CAP];
+  let mut ev_buf = [None; EVENT_QUEUE_CAP];
+  let mut uni_buf = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut borrowed = BorrowedConnection::<Client, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut ev_buf[..],
+    &mut uni_buf[..],
+  );
+  borrowed.start().unwrap();
+  while let Some(tx) = borrowed.poll_transmit() {
+    if let StreamKind::OpenUni(role) = tx.kind() {
+      let id = match role {
+        StreamRole::ControlOut => StreamId::new(2),
+        StreamRole::QpackEncOut => StreamId::new(6),
+        StreamRole::QpackDecOut => StreamId::new(10),
+        _ => StreamId::new(14),
+      };
+      borrowed.provide_stream(role, id);
+    }
+  }
+  assert_eq!(
+    borrowed.set_max_push_id(1),
+    Err(Error::Protocol(H3Error::ExcessiveLoad))
+  );
+  assert_eq!(borrowed.local_max_push_id(), None);
+  generic_handle(
+    &mut borrowed,
+    StreamId::new(3),
+    &[0x00, 0x04, 0x00],
+    &mut sc,
+  )
+  .unwrap();
 }

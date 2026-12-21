@@ -47,8 +47,8 @@ pub type DefaultReqBuf<'a> = std::vec::Vec<u8>;
 #[cfg(not(any(feature = "std", feature = "alloc")))]
 pub type DefaultReqBuf<'a> = &'a mut [u8];
 
-#[cfg(any(feature = "std", feature = "alloc"))]
-pub(crate) fn default_req_buf() -> DefaultReqBuf<'static> {
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) fn default_req_buf() -> std::vec::Vec<u8> {
   std::vec![0u8; HDR_CAP]
 }
 
@@ -69,19 +69,28 @@ pub(crate) fn default_req_buf() -> DefaultReqBuf<'static> {
 /// Crate-internal (a `pub(crate)` bound on the otherwise-public registration methods, via
 /// `#[allow(private_bounds)]`), so it adds no public API surface.
 pub(crate) trait ReqBufAlloc {
+  /// Whether [`fresh`](Self::fresh) yields a real [`HDR_CAP`]-sized buffer
+  /// capable of decoding inbound HEADERS on concurrently opened streams (such
+  /// as server push streams). `false` for borrowed slices that cannot allocate.
+  const CAN_ALLOC: bool;
+
   /// A fresh accumulator for one new request stream (heap: sized [`HDR_CAP`]; borrowed:
   /// an empty slice).
   fn fresh() -> Self;
 }
 
-#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 impl ReqBufAlloc for std::vec::Vec<u8> {
+  const CAN_ALLOC: bool = true;
+
   fn fresh() -> Self {
     default_req_buf()
   }
 }
 
 impl ReqBufAlloc for &mut [u8] {
+  const CAN_ALLOC: bool = false;
+
   fn fresh() -> Self {
     // Borrowed storage cannot allocate; an empty slice is the only honest value. Only
     // ever reached for an ADDITIONAL stream — the single tunnel stream takes the

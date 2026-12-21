@@ -967,27 +967,35 @@ where
 
   /// Acknowledges the transmit [`poll`](Self::poll) lent last — unless a partial
   /// [`consume`](Self::consume) since then leaves part of it for `poll` to re-yield —
-  /// and drops the purged slots at the head, WITHOUT lending the next transmit. The
-  /// connection calls it before retrying a deferred FIN or GOAWAY, so the slots this
-  /// frees are free for that enqueue. Otherwise the retry would see written and purged
-  /// slots still counted as occupied, find no room, and the `poll` after it would
-  /// empty the ring and report nothing to send while the deferred frame was ready.
-  pub(crate) fn reclaim(&mut self) {
+  /// and drops the purged slots at the head, WITHOUT lending the next transmit.
+  /// Returns `Some(id)` when the just-completed head slot carried a FIN flag on
+  /// [`StreamKind::Existing`]`(id)` so callers can retire post-FIN stream tracking
+  /// (such as server push stream bindings) only once FIN actually reached the wire.
+  pub(crate) fn reclaim(&mut self) -> Option<StreamId> {
     let capacity = self.capacity();
     if capacity == 0 {
-      return;
+      return None;
     }
     let head = self.head;
+    let mut finished_fin = None;
     match self.front {
       // A partial write still to finish: the slot stays at the head for `poll`.
-      Some(f) if f.consume_seen && f.consumed < self.front_total(head) => return,
+      Some(f) if f.consume_seen && f.consumed < self.front_total(head) => return None,
       Some(_) => {
+        if let Some(slot) = self.slots.get(head)
+          && !slot.tombstone
+          && slot.fin
+          && let StreamKind::Existing(sid) = slot.kind
+        {
+          finished_fin = Some(sid);
+        }
         self.advance_head(head, capacity);
         self.front = None;
       }
       None => {}
     }
     self.drop_head_tombstones(capacity);
+    finished_fin
   }
 
   /// Drops any leading tombstoned slots when no transmit is in flight, freeing
@@ -1140,6 +1148,24 @@ impl<B> TxRing<'_, B> {
       && slot.setup_role == Some(StreamRole::ControlOut)
       && front.consume_seen
       && front.consumed >= slot_total(slot)
+  }
+
+  /// Whether the in-flight head slot is a live FIN-carrying transmit on
+  /// [`StreamKind::Existing`]`(id)` whose bytes have all been consumed via
+  /// [`consume`](Self::consume).
+  pub(crate) fn front_finished_stream(&self) -> Option<StreamId> {
+    let front = self.front?;
+    let slot = self.slots.get(self.head)?;
+    if !slot.tombstone
+      && slot.fin
+      && front.consume_seen
+      && front.consumed >= slot_total(slot)
+      && let StreamKind::Existing(sid) = slot.kind
+    {
+      Some(sid)
+    } else {
+      None
+    }
   }
 
   /// Whether a transmit is currently held in `front`.
