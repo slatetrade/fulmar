@@ -45,14 +45,29 @@ pub fn frame_decode(
 }
 
 /// Forwards to [`Settings::decode_payload`], [`Settings::encoded_len`],
-/// [`Settings::encode_payload`], and [`frame::encode_settings`].
+/// [`Settings::encode_payload`], [`frame::encode_settings`],
+/// [`frame::encode_settings_params`], and [`frame::encode_frame`] on
+/// [`RawFrame::Settings`].
 #[inline]
 pub fn settings_roundtrip(payload: &[u8], out: &mut [u8]) -> Result<usize, FrameError> {
   let settings = Settings::decode_payload(payload)?;
   let n1 = settings.encoded_len();
   let n2 = settings.encode_payload(out)?;
   let n3 = frame::encode_settings(&settings, out).unwrap_or(0);
-  Ok(n1.wrapping_add(n2).wrapping_add(n3))
+  let sample = [crate::frame::Setting::new(
+    crate::frame::SETTING_MAX_FRAME_SIZE,
+    settings.max_frame_size(),
+  )];
+  let n4 = frame::encode_settings_params(&sample, out).unwrap_or(0);
+  let n5 = frame::SettingsFrame::new(payload)
+    .and_then(|raw| frame::encode_frame(&RawFrame::Settings(raw), out))
+    .unwrap_or(0);
+  Ok(
+    n1.wrapping_add(n2)
+      .wrapping_add(n3)
+      .wrapping_add(n4)
+      .wrapping_add(n5),
+  )
 }
 
 /// Forwards to outbound frame encoders for DATA, HEADERS, RST_STREAM, SETTINGS,

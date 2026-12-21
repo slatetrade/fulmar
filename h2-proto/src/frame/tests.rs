@@ -67,24 +67,26 @@ fn header_encode_decode_and_reserved_bit_ignored() {
 
 #[test]
 fn encode_header_clears_undefined_flags_for_known_types_and_preserves_unknown() {
-  let known_types = [
-    FrameType::Data,
-    FrameType::Headers,
-    FrameType::Priority,
-    FrameType::RstStream,
-    FrameType::Settings,
-    FrameType::PushPromise,
-    FrameType::Ping,
-    FrameType::GoAway,
-    FrameType::WindowUpdate,
-    FrameType::Continuation,
-    FrameType::PriorityUpdate,
+  let known_cases = [
+    (FrameType::Data, 8u32, sid(1)),
+    (FrameType::Headers, 8, sid(1)),
+    (FrameType::Priority, 5, sid(1)),
+    (FrameType::RstStream, 4, sid(1)),
+    (FrameType::Settings, 0, StreamId::ZERO),
+    (FrameType::PushPromise, 8, sid(1)),
+    (FrameType::Ping, 8, StreamId::ZERO),
+    (FrameType::GoAway, 8, StreamId::ZERO),
+    (FrameType::WindowUpdate, 4, StreamId::ZERO),
+    (FrameType::Continuation, 8, sid(1)),
+    (FrameType::PriorityUpdate, 8, StreamId::ZERO),
   ];
   let mut out = [0u8; 9];
-  for ft in known_types {
+  for (ft, len, stream_id) in known_cases {
     let mask = ft.defined_flags_mask();
+    let [_, l0, l1, l2] = len.to_be_bytes();
+    let [s0, s1, s2, s3] = stream_id.get().to_be_bytes();
     for raw_flags in 0u8..=u8::MAX {
-      let wire = [0, 0, 8, ft.code(), raw_flags, 0, 0, 0, 0];
+      let wire = [l0, l1, l2, ft.code(), raw_flags, s0, s1, s2, s3];
       let decoded = decode_header(&wire).unwrap();
       // Decoder retains raw flags per RFC 9113 §4.1.
       assert_eq!(decoded.flags().bits(), raw_flags);
@@ -109,6 +111,99 @@ fn encode_header_clears_undefined_flags_for_known_types_and_preserves_unknown() 
 }
 
 #[test]
+fn encode_header_rejects_impossible_known_frame_headers_without_writing() {
+  let bad_cases = [
+    (
+      FrameHeader::new(0, FrameType::Ping, Flags::EMPTY, StreamId::ZERO).unwrap(),
+      FrameError::FrameSizeError,
+    ),
+    (
+      FrameHeader::new(8, FrameType::Ping, Flags::EMPTY, sid(1)).unwrap(),
+      FrameError::ProtocolError,
+    ),
+    (
+      FrameHeader::new(
+        6,
+        FrameType::Settings,
+        Flags::EMPTY.with(Flags::ACK),
+        StreamId::ZERO,
+      )
+      .unwrap(),
+      FrameError::FrameSizeError,
+    ),
+    (
+      FrameHeader::new(5, FrameType::Settings, Flags::EMPTY, StreamId::ZERO).unwrap(),
+      FrameError::FrameSizeError,
+    ),
+    (
+      FrameHeader::new(0, FrameType::Settings, Flags::EMPTY, sid(1)).unwrap(),
+      FrameError::ProtocolError,
+    ),
+    (
+      FrameHeader::new(0, FrameType::Data, Flags::EMPTY, StreamId::ZERO).unwrap(),
+      FrameError::ProtocolError,
+    ),
+    (
+      FrameHeader::new(0, FrameType::Data, Flags::EMPTY.with(Flags::PADDED), sid(1)).unwrap(),
+      FrameError::FrameSizeError,
+    ),
+    (
+      FrameHeader::new(
+        5,
+        FrameType::Headers,
+        Flags::EMPTY.with(Flags::PADDED).with(Flags::PRIORITY),
+        sid(1),
+      )
+      .unwrap(),
+      FrameError::FrameSizeError,
+    ),
+    (
+      FrameHeader::new(4, FrameType::Priority, Flags::EMPTY, sid(1)).unwrap(),
+      FrameError::FrameSizeError,
+    ),
+    (
+      FrameHeader::new(3, FrameType::RstStream, Flags::EMPTY, sid(1)).unwrap(),
+      FrameError::FrameSizeError,
+    ),
+    (
+      FrameHeader::new(4, FrameType::PushPromise, Flags::EMPTY, sid(2)).unwrap(),
+      FrameError::ProtocolError,
+    ),
+    (
+      FrameHeader::new(
+        4,
+        FrameType::PushPromise,
+        Flags::EMPTY.with(Flags::PADDED),
+        sid(1),
+      )
+      .unwrap(),
+      FrameError::FrameSizeError,
+    ),
+    (
+      FrameHeader::new(7, FrameType::GoAway, Flags::EMPTY, StreamId::ZERO).unwrap(),
+      FrameError::FrameSizeError,
+    ),
+    (
+      FrameHeader::new(5, FrameType::WindowUpdate, Flags::EMPTY, sid(1)).unwrap(),
+      FrameError::FrameSizeError,
+    ),
+    (
+      FrameHeader::new(0, FrameType::Continuation, Flags::EMPTY, StreamId::ZERO).unwrap(),
+      FrameError::ProtocolError,
+    ),
+    (
+      FrameHeader::new(3, FrameType::PriorityUpdate, Flags::EMPTY, StreamId::ZERO).unwrap(),
+      FrameError::FrameSizeError,
+    ),
+  ];
+  for (hdr, expected) in bad_cases {
+    let mut dst = [0xccu8; 9];
+    assert_eq!(encode_header(hdr, &mut dst), Err(expected), "{hdr:?}");
+    assert!(dst.iter().all(|&b| b == 0xcc), "dst untouched for {hdr:?}");
+  }
+}
+
+#[test]
 fn header_truncated_and_oversize_errors() {
   for n in 0..FRAME_HEADER_LEN {
     let buf = [0u8; 9];
@@ -128,7 +223,7 @@ fn header_truncated_and_oversize_errors() {
     ),
     Err(FrameError::PayloadTooLarge(MAX_MAX_FRAME_SIZE + 1))
   );
-  let hdr = FrameHeader::new(0, FrameType::Ping, Flags::EMPTY, StreamId::ZERO).expect("valid");
+  let hdr = FrameHeader::new(8, FrameType::Ping, Flags::EMPTY, StreamId::ZERO).expect("valid");
   let mut short = [0u8; 8];
   assert_eq!(
     encode_header(hdr, &mut short),
@@ -475,6 +570,48 @@ fn settings_roundtrip_duplicates_unknowns_and_errors() {
     );
     assert!(dst.iter().all(|&b| b == 0xbb));
   }
+  // Invalid setting values rejected by encode_settings_params AND encode_frame(RawFrame::Settings)
+  // before modifying the destination buffer (RFC 9113 §6.5.2).
+  let bad_setting_cases = [
+    (
+      Setting::new(SETTING_ENABLE_PUSH, 2),
+      FrameError::ProtocolError,
+    ),
+    (
+      Setting::new(SETTING_INITIAL_WINDOW_SIZE, 0x8000_0000),
+      FrameError::FlowControlError,
+    ),
+    (
+      Setting::new(SETTING_MAX_FRAME_SIZE, 16_383),
+      FrameError::ProtocolError,
+    ),
+    (
+      Setting::new(SETTING_MAX_FRAME_SIZE, 16_777_216),
+      FrameError::ProtocolError,
+    ),
+    (
+      Setting::new(SETTING_ENABLE_CONNECT_PROTOCOL, 2),
+      FrameError::ProtocolError,
+    ),
+    (
+      Setting::new(SETTING_NO_RFC7540_PRIORITIES, 2),
+      FrameError::ProtocolError,
+    ),
+  ];
+  for (bad, expected) in bad_setting_cases {
+    let mut dst = [0xddu8; 32];
+    let params = [Setting::new(SETTING_HEADER_TABLE_SIZE, 1024), bad];
+    assert_eq!(encode_settings_params(&params, &mut dst), Err(expected));
+    assert!(dst.iter().all(|&b| b == 0xdd));
+
+    let [i0, i1] = bad.id().to_be_bytes();
+    let [v0, v1, v2, v3] = bad.value().to_be_bytes();
+    let raw = [0x00, 0x01, 0x00, 0x00, 0x04, 0x00, i0, i1, v0, v1, v2, v3];
+    let frame = RawFrame::Settings(SettingsFrame::new(&raw).unwrap());
+    assert_eq!(encode_frame(&frame, &mut dst), Err(expected));
+    assert!(dst.iter().all(|&b| b == 0xdd));
+  }
+
   let mut exact_frame = [0u8; 27];
   assert_eq!(
     encode_settings(&client_settings, &mut exact_frame),
@@ -711,14 +848,15 @@ mod prop_tests {
       let ft = FrameType::from_code(ty);
       let hdr = FrameHeader::new(length, ft, Flags::from_bits(flags), sid).unwrap();
       let mut buf = [0u8; 9];
-      let n = encode_header(hdr, &mut buf).unwrap();
-      prop_assert_eq!(n, 9);
-      prop_assert_eq!(buf[5] & 0x80, 0);
-      let decoded = decode_header(&buf).unwrap();
-      prop_assert_eq!(decoded.length(), length);
-      prop_assert_eq!(decoded.frame_type(), ft);
-      prop_assert_eq!(decoded.flags().bits(), flags & ft.defined_flags_mask());
-      prop_assert_eq!(decoded.stream_id(), sid);
+      if let Ok(n) = encode_header(hdr, &mut buf) {
+        prop_assert_eq!(n, 9);
+        prop_assert_eq!(buf[5] & 0x80, 0);
+        let decoded = decode_header(&buf).unwrap();
+        prop_assert_eq!(decoded.length(), length);
+        prop_assert_eq!(decoded.frame_type(), ft);
+        prop_assert_eq!(decoded.flags().bits(), flags & ft.defined_flags_mask());
+        prop_assert_eq!(decoded.stream_id(), sid);
+      }
     }
 
     #[test]

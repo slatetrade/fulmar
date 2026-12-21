@@ -12,23 +12,141 @@ use crate::{
   stream_id::{MAX_STREAM_ID, StreamId},
 };
 
-/// Encodes a 9-octet HTTP/2 frame header into `out`, returning
-/// [`FRAME_HEADER_LEN`] (`9`).
-///
-/// Clears the reserved high bit of the stream identifier and masks off any
-/// flag bits undefined for known frame types (RFC 9113 §4.1), while preserving
-/// all flag bits for unknown extension types.
+/// Validates outbound known-frame header invariants before serializing a
+/// 9-octet frame header (RFC 9113 §4.1 / §4.2 / §6 and RFC 9218 §7.1).
 #[inline]
-pub fn encode_header(header: FrameHeader, out: &mut [u8]) -> Result<usize, FrameError> {
+const fn validate_outbound_header(header: FrameHeader) -> Result<u8, FrameError> {
   let len = header.length();
   if len > MAX_MAX_FRAME_SIZE {
     return Err(FrameError::PayloadTooLarge(len));
   }
-  if let FrameType::Unknown(code) = header.frame_type()
-    && !FrameType::from_code(code).is_unknown()
-  {
-    return Err(FrameError::ProtocolError);
+  let sid = header.stream_id();
+  let ft = header.frame_type();
+  let flags = header.flags().bits() & ft.defined_flags_mask();
+  let masked = Flags::from_bits(flags);
+
+  match ft {
+    FrameType::Data => {
+      if sid.is_zero() {
+        return Err(FrameError::ProtocolError);
+      }
+      if masked.contains(Flags::PADDED) && len < 1 {
+        return Err(FrameError::FrameSizeError);
+      }
+    }
+    FrameType::Headers => {
+      if sid.is_zero() {
+        return Err(FrameError::ProtocolError);
+      }
+      let pad_field = if masked.contains(Flags::PADDED) {
+        1u32
+      } else {
+        0u32
+      };
+      let prio_field = if masked.contains(Flags::PRIORITY) {
+        5u32
+      } else {
+        0u32
+      };
+      if len < pad_field.saturating_add(prio_field) {
+        return Err(FrameError::FrameSizeError);
+      }
+    }
+    FrameType::Priority => {
+      if sid.is_zero() {
+        return Err(FrameError::ProtocolError);
+      }
+      if len != 5 {
+        return Err(FrameError::FrameSizeError);
+      }
+    }
+    FrameType::RstStream => {
+      if sid.is_zero() {
+        return Err(FrameError::ProtocolError);
+      }
+      if len != 4 {
+        return Err(FrameError::FrameSizeError);
+      }
+    }
+    FrameType::Settings => {
+      if !sid.is_zero() {
+        return Err(FrameError::ProtocolError);
+      }
+      if masked.contains(Flags::ACK) {
+        if len != 0 {
+          return Err(FrameError::FrameSizeError);
+        }
+      } else if !matches!(len.checked_rem(6), Some(0)) {
+        return Err(FrameError::FrameSizeError);
+      }
+    }
+    FrameType::PushPromise => {
+      if !sid.is_client_initiated() {
+        return Err(FrameError::ProtocolError);
+      }
+      let mandatory = if masked.contains(Flags::PADDED) {
+        5u32
+      } else {
+        4u32
+      };
+      if len < mandatory {
+        return Err(FrameError::FrameSizeError);
+      }
+    }
+    FrameType::Ping => {
+      if !sid.is_zero() {
+        return Err(FrameError::ProtocolError);
+      }
+      if len != 8 {
+        return Err(FrameError::FrameSizeError);
+      }
+    }
+    FrameType::GoAway => {
+      if !sid.is_zero() {
+        return Err(FrameError::ProtocolError);
+      }
+      if len < 8 {
+        return Err(FrameError::FrameSizeError);
+      }
+    }
+    FrameType::WindowUpdate => {
+      if len != 4 {
+        return Err(FrameError::FrameSizeError);
+      }
+    }
+    FrameType::Continuation => {
+      if sid.is_zero() {
+        return Err(FrameError::ProtocolError);
+      }
+    }
+    FrameType::PriorityUpdate => {
+      if !sid.is_zero() {
+        return Err(FrameError::ProtocolError);
+      }
+      if len < 4 {
+        return Err(FrameError::FrameSizeError);
+      }
+    }
+    FrameType::Unknown(code) => {
+      if !FrameType::from_code(code).is_unknown() {
+        return Err(FrameError::ProtocolError);
+      }
+    }
   }
+  Ok(flags)
+}
+
+/// Encodes a 9-octet HTTP/2 frame header into `out`, returning
+/// [`FRAME_HEADER_LEN`] (`9`).
+///
+/// Validates known-frame stream associations, fixed/minimum payload lengths,
+/// and `SETTINGS` `ACK` constraints before writing, clears the reserved high
+/// bit of the stream identifier, and masks off any flag bits undefined for
+/// known frame types (RFC 9113 §4.1), while preserving unknown extension
+/// frames verbatim. Leaves `out` unmodified on error.
+#[inline]
+pub fn encode_header(header: FrameHeader, out: &mut [u8]) -> Result<usize, FrameError> {
+  let flags = validate_outbound_header(header)?;
   let have = out.len();
   let Some((dst, _)) = out.split_first_chunk_mut::<FRAME_HEADER_LEN>() else {
     return Err(FrameError::Buffer(BufferTooSmallDetail::new(
@@ -36,9 +154,8 @@ pub fn encode_header(header: FrameHeader, out: &mut [u8]) -> Result<usize, Frame
       have,
     )));
   };
-  let [_, l0, l1, l2] = len.to_be_bytes();
+  let [_, l0, l1, l2] = header.length().to_be_bytes();
   let [s0, s1, s2, s3] = header.stream_id().get().to_be_bytes();
-  let flags = header.flags().bits() & header.frame_type().defined_flags_mask();
   *dst = [
     l0,
     l1,
@@ -234,8 +351,15 @@ pub fn encode_settings(settings: &Settings, out: &mut [u8]) -> Result<usize, Fra
 
 /// Encodes a `SETTINGS` frame from an explicit slice of raw [`Setting`]
 /// parameters into `out`.
+///
+/// Validates every known parameter via [`Setting::validate`] before writing,
+/// preserving unknown identifiers and legal duplicates in wire order. Leaves
+/// `out` unmodified on error.
 #[inline]
 pub fn encode_settings_params(params: &[Setting], out: &mut [u8]) -> Result<usize, FrameError> {
+  for setting in params {
+    setting.validate()?;
+  }
   let payload_len = params
     .len()
     .checked_mul(SETTING_LEN)
@@ -412,6 +536,9 @@ pub fn encode_frame(frame: &RawFrame<'_>, out: &mut [u8]) -> Result<usize, Frame
         let raw_params = f.raw_params();
         if !raw_params.as_chunks::<SETTING_LEN>().1.is_empty() {
           return Err(FrameError::FrameSizeError);
+        }
+        for setting in f.params() {
+          setting.validate()?;
         }
         let (len_u32, total) = reserve_frame(out, raw_params.len())?;
         let hdr = FrameHeader::new(len_u32, FrameType::Settings, Flags::EMPTY, StreamId::ZERO)?;

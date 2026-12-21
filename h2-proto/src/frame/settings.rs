@@ -53,6 +53,33 @@ impl Setting {
   pub const fn value(&self) -> u32 {
     self.value
   }
+
+  /// Validates this parameter against role-independent RFC 9113 §6.5.2,
+  /// RFC 8441 §3, and RFC 9218 §5.1 value constraints.
+  ///
+  /// Unknown setting identifiers are always accepted.
+  #[inline]
+  pub const fn validate(&self) -> Result<(), FrameError> {
+    match self.id {
+      SETTING_ENABLE_PUSH | SETTING_ENABLE_CONNECT_PROTOCOL | SETTING_NO_RFC7540_PRIORITIES => {
+        if self.value > 1 {
+          return Err(FrameError::ProtocolError);
+        }
+      }
+      SETTING_INITIAL_WINDOW_SIZE => {
+        if self.value > MAX_STREAM_ID {
+          return Err(FrameError::FlowControlError);
+        }
+      }
+      SETTING_MAX_FRAME_SIZE => {
+        if self.value < DEFAULT_MAX_FRAME_SIZE || self.value > MAX_MAX_FRAME_SIZE {
+          return Err(FrameError::ProtocolError);
+        }
+      }
+      _ => {}
+    }
+    Ok(())
+  }
 }
 
 /// Zero-allocation iterator over the 6-octet `(identifier, value)` entries of a
@@ -297,43 +324,32 @@ impl Settings {
   /// permitted by HTTP/2 and applied in wire order (last value wins).
   #[inline]
   pub fn apply_setting(&mut self, setting: Setting) -> Result<(), FrameError> {
+    setting.validate()?;
     match setting.id {
       SETTING_HEADER_TABLE_SIZE => {
         self.header_table_size = setting.value;
       }
-      SETTING_ENABLE_PUSH => match setting.value {
-        0 => self.enable_push = false,
-        1 => self.enable_push = true,
-        _ => return Err(FrameError::ProtocolError),
-      },
+      SETTING_ENABLE_PUSH => {
+        self.enable_push = setting.value == 1;
+      }
       SETTING_MAX_CONCURRENT_STREAMS => {
         self.max_concurrent_streams = Some(setting.value);
       }
       SETTING_INITIAL_WINDOW_SIZE => {
-        if setting.value > MAX_STREAM_ID {
-          return Err(FrameError::FlowControlError);
-        }
         self.initial_window_size = setting.value;
       }
       SETTING_MAX_FRAME_SIZE => {
-        if setting.value < DEFAULT_MAX_FRAME_SIZE || setting.value > MAX_MAX_FRAME_SIZE {
-          return Err(FrameError::ProtocolError);
-        }
         self.max_frame_size = setting.value;
       }
       SETTING_MAX_HEADER_LIST_SIZE => {
         self.max_header_list_size = Some(setting.value);
       }
-      SETTING_ENABLE_CONNECT_PROTOCOL => match setting.value {
-        0 => self.enable_connect_protocol = false,
-        1 => self.enable_connect_protocol = true,
-        _ => return Err(FrameError::ProtocolError),
-      },
-      SETTING_NO_RFC7540_PRIORITIES => match setting.value {
-        0 => self.no_rfc7540_priorities = false,
-        1 => self.no_rfc7540_priorities = true,
-        _ => return Err(FrameError::ProtocolError),
-      },
+      SETTING_ENABLE_CONNECT_PROTOCOL => {
+        self.enable_connect_protocol = setting.value == 1;
+      }
+      SETTING_NO_RFC7540_PRIORITIES => {
+        self.no_rfc7540_priorities = setting.value == 1;
+      }
       // RFC 9113 §6.5.2: unknown setting identifiers MUST be ignored.
       _ => {}
     }

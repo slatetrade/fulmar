@@ -115,6 +115,11 @@ fn frame_header_codec_is_panic_free() {
     black_box(hdr),
     black_box(short.as_mut_slice())
   ));
+  let invalid_ping = FrameHeader::new(0, FrameType::Ping, Flags::EMPTY, StreamId::ZERO).unwrap();
+  assert!(!shim_encode_header(
+    black_box(invalid_ping),
+    black_box(out.as_mut_slice())
+  ));
 }
 
 #[test]
@@ -163,7 +168,7 @@ fn settings_and_encoders_are_panic_free() {
       black_box(raw_settings.as_slice()),
       black_box(out.as_mut_slice())
     ),
-    27
+    57
   );
   assert_eq!(
     shim_settings_roundtrip(
