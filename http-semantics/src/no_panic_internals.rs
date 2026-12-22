@@ -116,3 +116,114 @@ impl From<crate::auth::ValueTail> for ValueTail {
 pub fn token68_end(value: &[u8], at: usize) -> Option<usize> {
   crate::auth::token68_end(value, at)
 }
+
+/// Forwards to `crate::coding::crc32::Crc32::update` — the slicing-by-4 pure
+/// IEEE CRC-32 accumulator used by the RFC 1952 gzip header and trailer paths.
+#[inline]
+pub fn crc32_digest(chunks: &[&[u8]]) -> u32 {
+  let mut crc = crate::coding::crc32::Crc32::new();
+  for chunk in chunks {
+    crc.update(chunk);
+  }
+  crc.finalize()
+}
+
+/// Forwards to `crate::coding::gzip::GzipHeaderParser::feed` — incremental
+/// RFC 1952 member header parser across arbitrary input chunks.
+#[inline]
+pub fn gzip_header_parse(chunks: &[&[u8]], max_header_bytes: usize) -> usize {
+  let mut parser = crate::coding::gzip::GzipHeaderParser::new();
+  let mut consumed = 0usize;
+  for chunk in chunks {
+    match parser.feed(chunk, max_header_bytes) {
+      Ok(crate::coding::gzip::HeaderStep::NeedsInput(c)) => {
+        consumed = consumed.saturating_add(c);
+      }
+      Ok(crate::coding::gzip::HeaderStep::Complete(c)) => {
+        return consumed.saturating_add(c);
+      }
+      Err(_) => return 0,
+    }
+  }
+  consumed
+}
+
+/// Forwards to `crate::coding::gzip::GzipTrailerParser::feed` — incremental
+/// 8-byte RFC 1952 trailer parser and `CRC32` / `ISIZE` verifier.
+#[inline]
+pub fn gzip_trailer_parse(chunks: &[&[u8]], expected_crc32: u32, expected_isize: u32) -> usize {
+  let mut parser = crate::coding::gzip::GzipTrailerParser::new();
+  let mut consumed = 0usize;
+  for chunk in chunks {
+    match parser.feed(chunk, expected_crc32, expected_isize) {
+      Ok(crate::coding::gzip::TrailerStep::NeedsInput(c)) => {
+        consumed = consumed.saturating_add(c);
+      }
+      Ok(crate::coding::gzip::TrailerStep::Complete(c)) => {
+        return consumed.saturating_add(c);
+      }
+      Err(_) => return 0,
+    }
+  }
+  consumed
+}
+
+/// Forwards to `crate::coding::zlib::is_valid_zlib_header` — RFC 1950 §2.2/§2.3
+/// 2-byte `CMF`/`FLG` validation.
+#[inline]
+pub fn is_valid_zlib_header(cmf: u8, flg: u8) -> bool {
+  crate::coding::zlib::is_valid_zlib_header(cmf, flg)
+}
+
+/// Forwards to `crate::coding::zlib::Adler32::update` — pure RFC 1950 §2.2
+/// Adler-32 checksum accumulator.
+#[inline]
+pub fn adler32_digest(chunks: &[&[u8]]) -> u32 {
+  let mut adler = crate::coding::zlib::Adler32::new();
+  for chunk in chunks {
+    adler.update(chunk);
+  }
+  adler.finalize()
+}
+
+/// Forwards to `crate::coding::zlib::ZlibTrailerParser::feed` — incremental
+/// 4-byte RFC 1950 `ADLER32` trailer parser and verifier.
+#[inline]
+pub fn zlib_trailer_parse(chunks: &[&[u8]], expected_adler32: u32) -> usize {
+  let mut parser = crate::coding::zlib::ZlibTrailerParser::new();
+  let mut consumed = 0usize;
+  for chunk in chunks {
+    match parser.feed(chunk, expected_adler32) {
+      Ok(crate::coding::zlib::ZlibTrailerStep::NeedsInput(c)) => {
+        consumed = consumed.saturating_add(c);
+      }
+      Ok(crate::coding::zlib::ZlibTrailerStep::Complete(c)) => {
+        return consumed.saturating_add(c);
+      }
+      Err(_) => return 0,
+    }
+  }
+  consumed
+}
+
+/// Forwards to `crate::coding::DecompressLimits::earned_output_allowance`,
+/// `crate::coding::DecompressLimits::remaining_input_allowance`,
+/// `crate::coding::check_output_limits`, and `crate::coding::check_input_limit`
+/// — decompression-bomb output, ratio, and input-to-output limit arithmetic.
+#[inline]
+pub fn check_decompress_limits(
+  limits: &crate::coding::DecompressLimits,
+  total_input: u64,
+  payload_input: u64,
+  total_output: u64,
+) -> usize {
+  let out_allowance = limits.earned_output_allowance(payload_input, total_output);
+  let in_allowance = limits.remaining_input_allowance(total_input, total_output);
+  if crate::coding::check_output_limits(limits, payload_input, total_output).is_err() {
+    return 0;
+  }
+  if crate::coding::check_input_limit(limits, total_input, total_output).is_err() {
+    return 0;
+  }
+  out_allowance.min(in_allowance)
+}
