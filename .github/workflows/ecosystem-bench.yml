@@ -50,10 +50,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS has no leg here: its measure job runs the oracle and every row's check itself, and a
+        # macOS runner is worth waiting for only once.
         os:
           - ubuntu-latest
           - ubuntu-24.04-arm
-          - macos-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:

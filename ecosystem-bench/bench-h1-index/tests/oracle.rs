@@ -13,9 +13,12 @@
 
 use std::{collections::BTreeMap, fmt::Write as _};
 
-use bench_common::fixtures::{
-  CLASSIC_HTTPARSE, GET_BROWSER_SRC, MINIMAL_API_GET, REQUEST_FIELDS_SRC, RESPONSE_SRC,
-  normalize_crlf_head,
+use bench_common::{
+  fixtures::{
+    CLASSIC_HTTPARSE, GET_BROWSER_SRC, MINIMAL_API_GET, REQUEST_FIELDS_SRC, RESPONSE_SRC,
+    normalize_crlf_head,
+  },
+  varied::{self, FALLBACK_1A},
 };
 use bench_h1_index::{Span, Storage, parse_request_at, parse_response_at};
 use h1_main::{
@@ -442,6 +445,28 @@ fn the_fixtures_are_accepted() {
   check.request(CLASSIC_HTTPARSE);
   check.request(MINIMAL_API_GET);
   check.finish_with_all_accepted();
+}
+
+#[test]
+fn the_varied_heads_are_accepted() {
+  let mut check = Check::new("the varied heads");
+  for shape in varied::requests() {
+    for head in shape.heads {
+      check.request(head);
+    }
+  }
+  for head in varied::responses().heads {
+    check.response(head);
+  }
+  check.finish_with_all_accepted();
+}
+
+#[test]
+fn the_forced_fallback_is_one() {
+  let mut check = Check::new("the head of the fallback row");
+  check.request(FALLBACK_1A);
+  let check = check.finish();
+  assert_eq!((check.valid, check.accepted), (1, 0));
 }
 
 // ---- Random heads ----
