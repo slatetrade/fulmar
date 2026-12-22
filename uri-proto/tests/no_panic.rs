@@ -15,25 +15,28 @@
 //! # Coverage
 //!
 //! Shims in this file cover:
-//! - [`Uri::parse`], [`Uri::resolved_max_len`], [`Uri::resolve_into`], and
-//!   every accessor on `Uri`, `Authority`, and `Host`, including
-//!   `Authority::port`;
+//! - [`Uri::parse`], [`Uri::without_fragment`], [`Uri::resolved_max_len`],
+//!   [`Uri::resolve_into`], [`Uri::normalized_max_len`],
+//!   [`Uri::normalize_into`], [`Uri::eq_normalized`], and every accessor on
+//!   `Uri`, `Authority`, and `Host`, including `Authority::port`;
 //! - [`UriRef::parse`] and every accessor on `UriRef` (`is_relative`,
 //!   `as_uri`, `scheme`, `scheme_is`, `authority`, `path`, `query`, `fragment`);
 //! - [`Authority::parse`] and every accessor on `Authority` and `Host`;
 //! - [`validate::origin_form`], [`validate::query`], and [`validate::host_port`];
 //! - [`pct::encoded_len`], [`pct::encode_into`], [`pct::decoded_len`],
 //!   [`pct::decode_into`], and [`pct::decode`];
-//! - [`Endpoint::parse`], [`Endpoint::from_uri`], `RequestTarget::write_into`,
-//!   [`BaseEndpoint::parse`], [`BaseEndpoint::from_endpoint`],
-//!   [`BaseEndpoint::join`], `Joined::write_into`, and their accessors.
+//! - [`Endpoint::parse`], [`Endpoint::from_uri`],
+//!   [`Endpoint::normalized_max_len`], [`Endpoint::normalize_into`],
+//!   `RequestTarget::write_into`, [`BaseEndpoint::parse`],
+//!   [`BaseEndpoint::from_endpoint`], [`BaseEndpoint::join`], `Joined::write_into`,
+//!   and their accessors.
 //!
 //! **What is NOT shimmed:**
 //! - every `Display` implementation (`core::fmt::Formatter` internals);
 //! - every `Debug` implementation;
-//! - heap helpers (`Uri::resolve_to_string`, `RequestTarget::to_cow`,
-//!   `pct::encode_to_cow`, `pct::decode_to_vec`, `pct::decode_utf8`:
-//!   allocations can panic on capacity overflow).
+//! - heap helpers (`Uri::resolve_to_string`, `Uri::normalize_to_string`,
+//!   `RequestTarget::to_cow`, `pct::encode_to_cow`, `pct::decode_to_vec`,
+//!   `pct::decode_utf8`: allocations can panic on capacity overflow).
 //!
 //! # Every argument goes through `black_box`
 //!
@@ -77,8 +80,8 @@ macro_rules! no_panic_shim {
 
 use core::hint::black_box;
 use uri_proto::{
-  Authority, BaseEndpoint, DefaultPort, Endpoint, EndpointErrorKind, JoinErrorKind, ResolveError,
-  Uri, UriRef, pct, validate,
+  Authority, BaseEndpoint, DefaultPort, Endpoint, EndpointErrorKind, JoinErrorKind, NormalizeError,
+  NormalizeMode, ResolveError, Uri, UriRef, pct, validate,
 };
 
 fn authority_sum(auth: Authority<'_>) -> usize {
@@ -478,6 +481,30 @@ fn endpoint_and_base_join_are_panic_free() {
 }
 
 no_panic_shim! {
+  /// Shim over `Uri::without_fragment` and all returned `Uri`, `Authority`, and `Host` accessors.
+  fn shim_uri_without_fragment(s: &str, scheme_cmp: &str) -> usize {
+    match Uri::parse(s) {
+      Ok(u) => uri_sum(u.without_fragment(), scheme_cmp),
+      Err(err) => err.at(),
+    }
+  }
+}
+
+#[test]
+fn without_fragment_is_panic_free() {
+  for s in [
+    "https://example.org/People.html#tim",
+    "https://example.org/People.html?q=1#tim",
+    "https://example.org/People.html#",
+    "https://example.org/People.html?#",
+    "https://example.org/People.html",
+    "urn:example:animal#top",
+  ] {
+    assert!(shim_uri_without_fragment(black_box(s), black_box("https")) > 0);
+  }
+}
+
+no_panic_shim! {
   /// Shim over `Uri::resolved_max_len`.
   fn shim_resolved_max_len(base: &str, reference: &str) -> usize {
     let Ok(b) = Uri::parse(base) else {
@@ -553,6 +580,154 @@ fn resolve_is_panic_free() {
       black_box(empty.as_mut_slice()),
     ),
     1
+  );
+}
+
+no_panic_shim! {
+  /// Shim over `Uri::normalized_max_len`.
+  fn shim_normalized_max_len(s: &str, mode: NormalizeMode) -> usize {
+    let Ok(u) = Uri::parse(s) else {
+      return 0;
+    };
+    u.normalized_max_len(mode)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Uri::normalize_into` and all returned `Uri`, `Authority`, and `Host` accessors.
+  fn shim_normalize_into(s: &str, mode: NormalizeMode, scheme_cmp: &str, out: &mut [u8]) -> usize {
+    let Ok(u) = Uri::parse(s) else {
+      return 0;
+    };
+    match u.normalize_into(mode, out) {
+      Ok(norm) => uri_sum(norm, scheme_cmp),
+      Err(NormalizeError::BufferTooSmall(err)) => err.need.wrapping_add(err.have),
+      Err(NormalizeError::AuthoritylessDoubleSlash) => 1,
+      Err(_) => 2,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Uri::eq_normalized`.
+  fn shim_eq_normalized(a: &str, b: &str, mode: NormalizeMode) -> bool {
+    let (Ok(ua), Ok(ub)) = (Uri::parse(a), Uri::parse(b)) else {
+      return false;
+    };
+    ua.eq_normalized(&ub, mode)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Endpoint::normalized_max_len`, `Endpoint::normalize_into`, and endpoint accessors.
+  fn shim_endpoint_normalize_into(s: &str, out: &mut [u8]) -> usize {
+    let Ok(ep) = Endpoint::parse(s) else {
+      return 0;
+    };
+    let max_len = ep.normalized_max_len();
+    match ep.normalize_into(out) {
+      Ok(norm) => max_len
+        .wrapping_add(norm.as_str().len())
+        .wrapping_add(usize::from(norm.port()))
+        .wrapping_add(norm.host_for_dial().len())
+        .wrapping_add(norm.host_header(DefaultPort::Keep).len())
+        .wrapping_add(norm.host_header(DefaultPort::Omit).len())
+        .wrapping_add(norm.path_and_query().len())
+        .wrapping_add(norm.request_target().rendered_len()),
+      Err(err) => max_len.wrapping_add(err.need).wrapping_add(err.have),
+    }
+  }
+}
+
+#[test]
+fn normalize_and_eq_normalized_are_panic_free() {
+  let mut out = [0u8; 96];
+  let mut tiny = [0u8; 2];
+  let mut empty = [0u8; 0];
+
+  for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+    for s in [
+      "HTTP://U%73er:%7e@Example.COM:0080/a/%2e%2E/b%7e?q=%7e#f=%41",
+      "http://%31.2.3.4/",
+      "http://[::FFFF:1.2.3.4]:80/",
+      "http://[V1.AbC]/",
+      "ws://H:",
+      "wss://H:443?q",
+      "s:a/../b",
+      "s:/.//a",
+      "s:/%2e//a",
+    ] {
+      assert!(shim_normalized_max_len(black_box(s), black_box(mode)) > 0);
+      assert!(
+        shim_normalize_into(
+          black_box(s),
+          black_box(mode),
+          black_box("http"),
+          black_box(out.as_mut_slice()),
+        ) > 0
+      );
+    }
+    assert!(
+      shim_normalize_into(
+        black_box("http://h/a"),
+        black_box(mode),
+        black_box("http"),
+        black_box(tiny.as_mut_slice()),
+      ) > 0
+    );
+    assert_eq!(
+      shim_normalize_into(
+        black_box("s:/.//a"),
+        black_box(mode),
+        black_box("s"),
+        black_box(empty.as_mut_slice()),
+      ),
+      1
+    );
+  }
+
+  for (mode, a, b, want) in [
+    (
+      NormalizeMode::Syntax,
+      "eXAMPLE://a/./b/../b/%63/%7bfoo%7d",
+      "example://a/b/c/%7Bfoo%7D",
+      true,
+    ),
+    (NormalizeMode::Syntax, "s:/.//a", "s:/b/..//a", true),
+    (NormalizeMode::Syntax, "s:/.//a", "s://a", false),
+    (NormalizeMode::Scheme, "http://h:0080", "HTTP://H:/", true),
+    (
+      NormalizeMode::Scheme,
+      "http://h:8080/",
+      "http://h:08080/",
+      false,
+    ),
+  ] {
+    assert_eq!(
+      shim_eq_normalized(black_box(a), black_box(b), black_box(mode)),
+      want
+    );
+  }
+}
+
+#[test]
+fn endpoint_normalize_is_panic_free() {
+  let mut out = [0u8; 96];
+  let mut tiny = [0u8; 2];
+
+  for s in [
+    "HTTPS://Example.COM:0443/a/../b%7e?k=%7e",
+    "http://127.0.0.1:0080",
+    "ws://[::FFFF:1.2.3.4]:80/chat",
+    "wss://h:/?q",
+  ] {
+    assert!(shim_endpoint_normalize_into(black_box(s), black_box(out.as_mut_slice())) > 0);
+  }
+  assert!(
+    shim_endpoint_normalize_into(
+      black_box("https://example.com/"),
+      black_box(tiny.as_mut_slice()),
+    ) > 0
   );
 }
 

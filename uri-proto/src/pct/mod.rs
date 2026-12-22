@@ -32,7 +32,7 @@ macro_rules! cfg_heap {
   };
 }
 
-const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+pub(crate) const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 /// The bytes that encode as themselves. Every other byte is written `%XX`.
 ///
@@ -332,7 +332,7 @@ cfg_heap! {
 }
 
 #[inline]
-const fn hex_digit(byte: u8) -> Option<u8> {
+pub(crate) const fn hex_digit(byte: u8) -> Option<u8> {
   match byte {
     b'0'..=b'9' => Some(byte.wrapping_sub(b'0')),
     b'a'..=b'f' => Some(byte.wrapping_sub(b'a').wrapping_add(10)),

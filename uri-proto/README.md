@@ -29,9 +29,13 @@ port).
 
 **Status:** Pre-release. RFC 3986 URI/URI-reference parsing and validators (R1),
 HTTP(S)/WS(S) endpoints and prefix-preserving path joining (R2), strict
-percent-encoding/decoding (R3), and strict RFC 3986 §5.2 reference resolution
-(`Uri::resolve_into`, `resolved_max_len`, `resolve_to_string`) are implemented
-and verified by CI; public API may still change before 1.0.
+percent-encoding/decoding (R3), strict RFC 3986 §5.2 reference resolution
+(`Uri::resolve_into`, `resolved_max_len`, `resolve_to_string`,
+`Uri::without_fragment`), and RFC 3986
+§6.2 / RFC 9110 §4.2.3 normalisation and streaming equivalence
+(`NormalizeMode`, `Uri::normalize_into`, `normalized_max_len`,
+`normalize_to_string`, `Uri::eq_normalized`, `Endpoint::normalize_into`) are
+implemented and verified by CI; public API may still change before 1.0.
 
 ## Examples
 
@@ -143,12 +147,37 @@ assert_eq!(resolved.as_str(), "https://api.example.com/orders?active=true");
 # fn main() { assert!(run().is_some()); }
 ```
 
+### RFC 3986 & RFC 9110 normalisation & equivalence
+
+Normalise a `Uri` under `NormalizeMode::Syntax` (RFC 3986 §6.2.2) or
+`NormalizeMode::Scheme` (adding RFC 3986 §6.2.3 / RFC 9110 §4.2.3 / RFC 6455 §3
+empty/default port elision and empty path `/` rules), normalise an `Endpoint`,
+or compare two `Uri`s without allocating via `Uri::eq_normalized`:
+
+```rust
+use uri_proto::{NormalizeMode, Uri};
+
+# fn run() -> Option<()> {
+let a = Uri::parse("HTTP://EXAMPLE.com:0080/a/../~smith/%7e").ok()?;
+let b = Uri::parse("http://example.com/~smith/~").ok()?;
+
+assert!(a.eq_normalized(&b, NormalizeMode::Scheme));
+
+let mut buf = [0u8; 64];
+let bound = a.normalized_max_len(NormalizeMode::Scheme);
+let norm = a.normalize_into(NormalizeMode::Scheme, &mut buf[..bound]).ok()?;
+assert_eq!(norm.as_str(), "http://example.com/~smith/~");
+# Some(())
+# }
+# fn main() { assert!(run().is_some()); }
+```
+
 ## Portability tiers & feature flags
 
 | Tier / feature | Default | `#![no_std]` | Allocator | What it enables |
 |----------------|:-------:|:------------:|:---------:|-----------------|
-| Bare (`--no-default-features`) | | yes | none | Zero dependencies; all parsers, validators, `write_into` / `resolve_into` / `Display`, streaming `pct`, and `core::error::Error` |
-| `alloc` | | yes | `alloc` | Adds `Uri::resolve_to_string`, `RequestTarget::to_cow`, `pct::encode_to_cow`, `pct::decode_to_vec`, and `pct::decode_utf8` |
+| Bare (`--no-default-features`) | | yes | none | Zero dependencies; all parsers, validators, `write_into` / `resolve_into` / `normalize_into` / `eq_normalized` / `Display`, streaming `pct`, and `core::error::Error` |
+| `alloc` | | yes | `alloc` | Adds `Uri::resolve_to_string`, `Uri::normalize_to_string`, `RequestTarget::to_cow`, `pct::encode_to_cow`, `pct::decode_to_vec`, and `pct::decode_utf8` |
 | `no-atomic` | | yes | `alloc` | Enables the same heap convenience helpers without `std` on targets lacking native atomic CAS |
 | `std` | ✅ | no | `std` | Enables `std` and the heap convenience helpers above |
 
@@ -165,7 +194,8 @@ Standard:
 - No IDNA/punycode host translation, decimal/octal IPv4 shorthand expansion, or `file:` special cases.
 - `Endpoint` rejects userinfo (`user:pass@`) and fragments (`#...`) instead of carrying credentials or silently dropping fragments.
 - No lossy error recovery: malformed syntax fails at the first invalid byte offset with a typed error.
-- Authorityless targets whose reduced path would start with `//` fail with `ResolveError::AuthoritylessDoubleSlash` rather than prepending `/.` or `./`.
+- Authorityless targets whose reduced path would start with `//` fail with `ResolveError::AuthoritylessDoubleSlash` or `NormalizeError::AuthoritylessDoubleSlash` rather than prepending `/.` or `./`.
+- IPv6 normalisation lowercases ASCII hex digits only per RFC 3986 §6.2.2.1 (no RFC 5952 re-compression).
 
 ### `BaseEndpoint::join` vs `Uri::resolve_into`
 
@@ -175,8 +205,12 @@ Standard:
 | `Uri::resolve_into` | RFC 3986 §5.2 resolution (HTTP `Location`, links) | **Dropped** on merge (`/v1` -> `/orders`) | **Removed** per §5.2.4; `..` clamped at root | **Accepted** (replaces authority) | **Accepted** (`T.fragment = R.fragment`) |
 
 `Endpoint` exposes no `resolve` method; callers resolving a peer-chosen
-reference call `endpoint.uri().resolve_into(loc_ref, &mut buf)?` and pass the
-result through `Endpoint::from_uri(resolved)?` before dialling.
+`Location` reference resolve against the URI of the request that was sent
+(after a `BaseEndpoint::join`, the joined URI) via
+`request_uri.resolve_into(loc_ref, &mut buf)?`, drop any fragment with
+`resolved.without_fragment()` (RFC 9110 §10.2.2 permits fragments in
+`Location`, such as `Location: /People.html#tim`), and pass the result through
+`Endpoint::from_uri(resolved.without_fragment())?` before dialling.
 
 ## License
 

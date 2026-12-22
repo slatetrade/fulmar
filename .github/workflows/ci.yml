@@ -1222,12 +1222,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run ignored differential corpora and require 5 passed
+      - name: Run ignored differential corpora and require 8 passed
         run: |
           set -euo pipefail
           log="$(mktemp)"
           cargo test -p uri-proto --release --test differential -- --ignored 2>&1 | tee "$log"
-          grep -Eq '^test result: ok\. 5 passed; 0 failed;' "$log" || {
-            echo "::error::uri-corpus did not report 5 passed tests"
+          grep -Eq '^test result: ok\. 8 passed; 0 failed;' "$log" || {
+            echo "::error::uri-corpus did not report 8 passed tests"
             exit 1
           }

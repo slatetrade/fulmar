@@ -1,5 +1,15 @@
 # UNRELEASED
 
+## `uri-proto` — RFC 3986 §6.2 & RFC 9110 §4.2.3 normalisation and streaming `eq_normalized`
+
+`uri-proto` now provides RFC 3986 §6.2 syntax/scheme normalisation, RFC 9110 §4.2.3 / RFC 6455 §3 HTTP(S)/WS(S) normalisation, and zero-allocation streaming equivalence across `no_std`, `no-atomic`, `alloc`, and `std` feature tiers.
+
+### Added
+
+- **Normalisation (`#[non_exhaustive] NormalizeMode`, `NormalizeError`, `Uri::without_fragment`, `Uri::normalized_max_len`, `Uri::normalize_into`, `Uri::normalize_to_string`, `Endpoint::normalized_max_len`, `Endpoint::normalize_into`):** lowercases scheme and host (re-checking `Host::Ipv4` when unreserved decoding shrinks a `reg-name`), uppercases retained `%XX` hex digits, decodes RFC 3986 §2.3 `unreserved` escapes, removes dot-segments with `%2e`/`%2E` spellings, elides empty ports and normalises empty paths to `/` for authority-bearing schemes (plus default port `80`/`443` elision for `http`, `https`, `ws`, and `wss` under `NormalizeMode::Scheme`), runs the `%2e`-aware `AuthoritylessDoubleSlash` guard before `BufferTooSmall`, leaves `out` untouched on error, adds zero-allocation `Uri::without_fragment` (with redirect-recipe documentation and `no-panic` shim), and reuses a crate-private authority-present core for `Endpoint::normalize_into`.
+- **Streaming equivalence (`Uri::eq_normalized`):** compares normalised component tuples in O(1) space using `NormalizedBytes`, `NormalizedHostBytes`, and a right-to-left surviving-segment path iterator, total across both normalisable and `AuthoritylessDoubleSlash`-refused URIs.
+- **Verification and corpora:** adds `no-panic` shims for `Uri::{normalized_max_len, normalize_into, eq_normalized}` and `Endpoint::normalize_into`, all 45 Appendix C `N` rows, all 25 Appendix C `E` rows, §4.2 vectors, RFC-model property suites, and the exhaustive normalisation and `eq_normalized` differential corpora in `uri-corpus`.
+
 ## `uri-proto` — RFC 3986 §5.2 reference resolution
 
 `uri-proto` now provides strict RFC 3986 §5.2 URI-reference resolution across `no_std`, `no-atomic`, `alloc`, and `std` feature tiers with zero runtime allocations in the core API.

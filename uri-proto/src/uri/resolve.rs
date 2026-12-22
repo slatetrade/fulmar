@@ -169,10 +169,11 @@ impl<'a> TwoSlices<'a> {
 ///
 /// Requires `prefix` to be empty or end with `b'/'`, so no segment straddles
 /// `prefix` and `tail`.
-pub(crate) fn walk_path<S: PathSink>(
+#[inline]
+pub(crate) fn walk_path<S: PathSink, F: Fn(&[u8]) -> SegmentClass>(
   prefix: &[u8],
   tail: &[u8],
-  classify: fn(&[u8]) -> SegmentClass,
+  classify: F,
   sink: &mut S,
 ) {
   let slices = TwoSlices { prefix, tail };
@@ -231,20 +232,20 @@ fn literal_dot_class(seg: &[u8]) -> SegmentClass {
   }
 }
 
-struct Writer<'out> {
-  out: &'out mut [u8],
-  w: usize,
+pub(crate) struct Writer<'out> {
+  pub(crate) out: &'out mut [u8],
+  pub(crate) w: usize,
 }
 
 impl<'out> Writer<'out> {
-  fn push_byte(&mut self, b: u8) {
+  pub(crate) fn push_byte(&mut self, b: u8) {
     if let Some(slot) = self.out.get_mut(self.w) {
       *slot = b;
       self.w = self.w.saturating_add(1);
     }
   }
 
-  fn push_bytes(&mut self, bytes: &[u8]) {
+  pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
     if !bytes.is_empty()
       && let Some(tail) = self.out.get_mut(self.w..)
       && let Some((dst, _)) = tail.split_at_mut_checked(bytes.len())
@@ -254,7 +255,7 @@ impl<'out> Writer<'out> {
     }
   }
 
-  fn finish(self) -> &'out str {
+  pub(crate) fn finish(self) -> &'out str {
     let w = self.w;
     let buf: &'out [u8] = self.out;
     ascii(buf.get(..w).unwrap_or_default())
@@ -365,18 +366,24 @@ impl Uri<'_> {
   /// merge, removes dot segments (clamping `..` at root), and lets `reference`
   /// replace the authority or scheme. Use `resolve_into` for peer-chosen
   /// references (such as HTTP `Location` redirects), never for constructing API
-  /// paths, and validate the result with
+  /// paths. Resolve against the URI of the request that was sent (after a
+  /// [`BaseEndpoint::join`](crate::BaseEndpoint::join), the joined URI), strip
+  /// any fragment with [`Uri::without_fragment`] (RFC 9110 §10.2.2 permits
+  /// fragments in `Location`, such as `Location: /People.html#tim`), and
+  /// validate the result with
   /// [`Endpoint::from_uri`](crate::Endpoint::from_uri) before dialling.
   ///
   /// Only literal `.` and `..` path segments are removed per RFC 3986 §5.2.4;
   /// percent-encoded spellings such as `%2e` stay verbatim (`http://a/b/c`
-  /// with `%2e%2e/g` resolves to `http://a/b/%2e%2e/g`), so apply path policy
-  /// only after decoding or normalising encoded dot segments. Base paths ending
-  /// in `..` or containing `%2e` also follow RFC 3986 §5.2.3 literally
-  /// (`http://a/b/..` with `g` resolves to `http://a/b/g`; RFC 3986 erratum
-  /// 4789 is Held for Document Update), and excess `..` segments clamp at root
-  /// (`../../../g` becomes `http://a/g`; RFC 3986 erratum 4547 is also Held for
-  /// Document Update).
+  /// with `%2e%2e/g` resolves to `http://a/b/%2e%2e/g`).
+  /// [`Uri::normalize_into`] with
+  /// [`NormalizeMode::Syntax`](crate::NormalizeMode::Syntax) folds them; apply
+  /// path policy after that. Base paths ending in `..` or containing `%2e` also
+  /// follow RFC 3986 §5.2.3 literally (`http://a/b/..` with `g` resolves to
+  /// `http://a/b/g`; RFC 3986 erratum 4789 is Held for Document Update), and
+  /// excess `..` segments clamp at root (`../../../g` becomes `http://a/g`;
+  /// RFC 3986 erratum 4547 is also Held for Document Update). Normalise the
+  /// base first when it may end in `..` or contain `%2e` segments.
   ///
   /// On `Ok`, bytes in `out` past the returned `Uri::as_str().len()` are
   /// unspecified (they may hold popped path segments). On any `Err`, nothing is
