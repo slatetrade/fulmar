@@ -27,9 +27,13 @@ pub(crate) const SLOTS: usize = if mask_space::SLOTS > MAX_POSITIONS + MOST_AT_O
 } else {
   MAX_POSITIONS + MOST_AT_ONCE
 };
-pub(crate) type Index = [u16; SLOTS];
 
-/// What the candidate needs of them: it writes at most 32 at once.
+/// The positions. They begin with a cache line, so that few of the vector stores cross into another.
+#[derive(Clone, Debug)]
+#[repr(align(64))]
+pub(crate) struct Index(pub(crate) [u16; SLOTS]);
+
+/// How many slots the candidate needs: it writes at most 32 at once.
 pub(crate) const ENOUGH_SLOTS: usize = MAX_POSITIONS + 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,13 +62,14 @@ enum Step {
 }
 
 /// `data[..len]` is what the parser may look at. `data` has at least 64 bytes, and all behind `len`
-/// are zero. Without `STORE` the positions are counted and not written, to time the masks alone.
+/// are zero. Without `STORE` the positions are counted and not written, to time the masks alone. With
+/// `SHORT` no compression stores them.
 #[inline(always)]
-pub(crate) fn index<S: Scanner, V: Variant, const STORE: bool>(
+pub(crate) fn index<S: Scanner, V: Variant, const STORE: bool, const SHORT: bool>(
   scan: S,
   data: &[u8],
   len: usize,
-  out: &mut Index,
+  out: &mut [u16; SLOTS],
 ) -> Option<Found> {
   // A control byte, or an empty line in front of the start line.
   if !masks::is_inside(*data.first()?, V::OBS_TEXT, V::TAB) {
@@ -80,7 +85,7 @@ pub(crate) fn index<S: Scanner, V: Variant, const STORE: bool>(
   let mut base = 0;
   let (blocks, rest) = data.get(..len)?.as_chunks::<64>();
   for block in blocks {
-    match step::<_, V, STORE>(scan, block, 0, base, data, &mut state, out) {
+    match step::<_, V, STORE, SHORT>(scan, block, 0, base, data, &mut state, out) {
       Step::Next => base += 64,
       Step::Refuse => return None,
       Step::End(found) => return Some(found),
@@ -90,7 +95,7 @@ pub(crate) fn index<S: Scanner, V: Variant, const STORE: bool>(
     return None;
   }
   let (block, shift) = masks::window(data, base as usize)?;
-  match step::<_, V, STORE>(scan, block, shift, base, data, &mut state, out) {
+  match step::<_, V, STORE, SHORT>(scan, block, shift, base, data, &mut state, out) {
     Step::End(found) => Some(found),
     Step::Next | Step::Refuse => None,
   }
@@ -98,14 +103,14 @@ pub(crate) fn index<S: Scanner, V: Variant, const STORE: bool>(
 
 /// One block. Bit 0 of the masks, once shifted by `shift`, stands for `data[base]`.
 #[inline(always)]
-fn step<S: Scanner, V: Variant, const STORE: bool>(
+fn step<S: Scanner, V: Variant, const STORE: bool, const SHORT: bool>(
   scan: S,
   block: &[u8; 64],
   shift: u32,
   base: u32,
   data: &[u8],
   state: &mut State,
-  out: &mut Index,
+  out: &mut [u16; SLOTS],
 ) -> Step {
   let p = masks::inside::<S, V>(scan, block) >> shift;
   let np = !p;
@@ -139,7 +144,7 @@ fn step<S: Scanner, V: Variant, const STORE: bool>(
     if delimiters & ends != 0 {
       return Step::Refuse;
     }
-    return match flatten::<_, V, STORE>(scan, delimiters | ends, base, state.count, out) {
+    return match flatten::<_, V, STORE, SHORT>(scan, delimiters | ends, base, state.count, out) {
       Some(count) => {
         state.count = count;
         Step::Next
@@ -160,7 +165,7 @@ fn step<S: Scanner, V: Variant, const STORE: bool>(
   if delimiters & ends & keep != 0 {
     return Step::Refuse;
   }
-  match flatten::<_, V, STORE>(scan, (delimiters | ends) & keep, base, state.count, out) {
+  match flatten::<_, V, STORE, SHORT>(scan, (delimiters | ends) & keep, base, state.count, out) {
     Some(count) => Step::End(Found {
       end,
       count: count as usize,
@@ -171,12 +176,12 @@ fn step<S: Scanner, V: Variant, const STORE: bool>(
 
 /// Appends the position of every bit of `mask`. `None` when that would be more than a valid head has.
 #[inline(always)]
-fn flatten<S: Scanner, V: Variant, const STORE: bool>(
+fn flatten<S: Scanner, V: Variant, const STORE: bool, const SHORT: bool>(
   scan: S,
   mask: u64,
   base: u32,
   count: u32,
-  out: &mut Index,
+  out: &mut [u16; SLOTS],
 ) -> Option<u32> {
   let first = count as usize;
   let here = mask.count_ones() as usize;
@@ -189,9 +194,11 @@ fn flatten<S: Scanner, V: Variant, const STORE: bool>(
   }
   let out = out.get_mut(first..)?;
   let kind = scan.kind();
-  if V::COMPRESSED != 0 && kind == TierKind::Avx512 {
+  if V::COMPRESSED != 0 && !SHORT && kind == TierKind::Avx512 {
     if V::COMPRESSED == 64 {
       masks::store_64_positions(scan, mask, base as u16, out.first_chunk_mut()?);
+    } else if V::COMPRESSED == 16 && here <= 16 {
+      masks::store_16_positions(scan, mask, base as u16, out.first_chunk_mut()?);
     } else if here <= 32 {
       // No valid head has more: the shortest line takes four bytes and gives two positions.
       masks::store_32_positions(scan, mask, base as u16, out.first_chunk_mut()?);

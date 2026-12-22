@@ -19,8 +19,11 @@ pub trait Variant: Copy + 'static {
   /// How many it writes for each half of a block instead: 3 or 4, or 0 for the whole block at once.
   /// NEON always takes the whole block.
   const HALVES: usize = 0;
-  /// On AVX-512, how many positions one compression stores instead: 32 or 64, or 0 for the writes.
+  /// On AVX-512, how many positions one compression stores instead: 16, 32 or 64, or 0 for the writes.
   const COMPRESSED: usize = 0;
+  /// Up to how many bytes of input keep the writes there all the same. The first position of a
+  /// compression comes later than that of a write, and a short head has to wait for it.
+  const SHORT: usize = 0;
   /// On AVX-512, whether every check of a line is made on masks, as in `mask_space`.
   const MASK_SPACE: bool = false;
   /// Whether a carry into a block joins the starts of its lines, so that one addition does for two.
@@ -62,6 +65,11 @@ variants! {
   "3 writes for each half" => Halves3 { HALVES: usize = 3 }
   "one compression, 64 positions" => Compressed64 { COMPRESSED: usize = 64 }
   "one compression, 32 positions" => Compressed32 { COMPRESSED: usize = 32 }
+  "one compression, 16 positions" => Compressed16 { COMPRESSED: usize = 16 }
+  "one compression, 32 positions, from 193 bytes on" => CompressedLong {
+    COMPRESSED: usize = 32,
+    SHORT: usize = 192,
+  }
   "checks on masks" => MaskSpace { MASK_SPACE: bool = true }
   "one addition" => OneAddition { ONE_ADDITION: bool = true }
   "look-ups of 32 bytes" => Steps32 { STEP: usize = 32 }
@@ -74,7 +82,8 @@ variants! {
     OBS_TEXT: bool = true,
     WRITES: usize = 6,
     HALVES: usize = 4,
-    COMPRESSED: usize = 32,
+    COMPRESSED: usize = 16,
+    SHORT: usize = 192,
     ONE_ADDITION: bool = true,
     STEP: usize = 32,
     TWO_LOADS: bool = true,
@@ -96,6 +105,7 @@ macro_rules! like_the_candidate {
       const WRITES: usize = Candidate::WRITES;
       const HALVES: usize = Candidate::HALVES;
       const COMPRESSED: usize = Candidate::COMPRESSED;
+      const SHORT: usize = Candidate::SHORT;
       const MASK_SPACE: bool = Candidate::MASK_SPACE;
       const ONE_ADDITION: bool = Candidate::ONE_ADDITION;
       const STEP: usize = Candidate::STEP;
@@ -127,6 +137,8 @@ pub fn visit_all(kind: TierKind, visitor: &mut impl Visit) {
   if kind == TierKind::Avx512 {
     visitor.visit::<Compressed64>();
     visitor.visit::<Compressed32>();
+    visitor.visit::<Compressed16>();
+    visitor.visit::<CompressedLong>();
     visitor.visit::<MaskSpace>();
   } else {
     visitor.visit::<Steps32>();
@@ -138,8 +150,6 @@ pub fn visit_all(kind: TierKind, visitor: &mut impl Visit) {
   visitor.visit::<ObsText>();
   visitor.visit::<ObsTextAndTab>();
   visitor.visit::<Candidate>();
-  if kind != TierKind::Avx512 {
-    visitor.visit::<CandidateVolatile>();
-  }
+  visitor.visit::<CandidateVolatile>();
   visitor.visit::<CandidateFresh>();
 }

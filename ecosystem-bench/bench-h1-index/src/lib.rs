@@ -53,7 +53,7 @@ impl Storage {
       value_len: 0,
     };
     Self {
-      index: [0; SLOTS],
+      index: Index([0; SLOTS]),
       spans: [EMPTY; MAX_FIELDS],
     }
   }
@@ -227,6 +227,7 @@ fn first_stage<S: Scanner, V: Variant, const STORE: bool>(
   len: usize,
   out: &mut Index,
 ) -> Option<Lines> {
+  let Index(out) = out;
   if V::FRESH_INDEX
     && let Some(used) = out.first_chunk_mut::<ENOUGH_SLOTS>()
   {
@@ -240,7 +241,11 @@ fn first_stage<S: Scanner, V: Variant, const STORE: bool>(
       first: found.first,
     });
   }
-  let found = index::<S, V, STORE>(scan, data, len, out)?;
+  let found = if V::SHORT != 0 && scan.kind() == TierKind::Avx512 && len <= V::SHORT {
+    index::<S, V, STORE, true>(scan, data, len, out)?
+  } else {
+    index::<S, V, STORE, false>(scan, data, len, out)?
+  };
   // Two loads, as stage 1 made two stores.
   let &[delimiter, line_end] = out.first_chunk()?;
   Some(Lines {
@@ -258,9 +263,9 @@ fn second_stage<S: Scanner, V: Variant, const REQUEST: bool>(
   out: &mut Storage,
 ) -> Option<Keys> {
   if V::MASK_SPACE && scan.kind() == TierKind::Avx512 {
-    return mask_space::fields::<V, REQUEST>(data, &out.index, lines.count, &mut out.spans);
+    return mask_space::fields::<V, REQUEST>(data, &out.index.0, lines.count, &mut out.spans);
   }
-  let positions = out.index.get(..2 * lines.count)?;
+  let positions = out.index.0.get(..2 * lines.count)?;
   fields::<V, REQUEST>(data, positions, &mut out.spans)
 }
 
