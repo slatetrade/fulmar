@@ -1226,43 +1226,43 @@ impl Events<'_> {
     {
       let mut pos = self.pos;
       while let Some(rest) = self.input.get(pos..) {
-        // Probe the leading prefix inline with 64-bit SWAR pair detection so
-        // short part bodies inside a large buffered multipart stream hit their
-        // closing `\r\n-` without an out-of-line `memspan` call or lone-CR
-        // stops.
+        // Probe the leading prefix inline with 64-bit SWAR so short part
+        // bodies inside a large buffered multipart stream hit their closing
+        // `\r\n-` without an out-of-line `memspan` call.
         let search = if rest.len() >= MEMSPAN_DISPATCH_MIN {
           rest.get(..MEMSPAN_PREFIX_PROBE).unwrap_or(rest)
         } else {
           rest
         };
-        if let Some(at) = find_crlf_swar(search) {
+        if let Some(at) = find_byte_swar(b'\r', search) {
           let after_cr = pos.saturating_add(at).saturating_add(1);
-          match self.input.get(after_cr.saturating_add(1)) {
-            None | Some(b'-') => {
+          match self.input.get(after_cr) {
+            None => {
               self.pos = after_cr;
               return true;
             }
-            Some(b'\r') => pos = after_cr.saturating_add(1),
-            Some(_) => pos = after_cr.saturating_add(2),
+            Some(b'\n') => match self.input.get(after_cr.saturating_add(1)) {
+              None | Some(b'-') => {
+                self.pos = after_cr;
+                return true;
+              }
+              Some(b'\r') => pos = after_cr.saturating_add(1),
+              Some(_) => pos = after_cr.saturating_add(2),
+            },
+            Some(b'\r') => pos = after_cr,
+            Some(_) => pos = after_cr.saturating_add(1),
           }
-          // After a false-positive CRLF inside a long stream (e.g. a binary
+          // After a false-positive CR inside a long stream (e.g. a binary
           // upload), hand the remainder to one `memspan` scan rather than
           // re-probing in SWAR.
           if self.input.len().saturating_sub(pos) < MEMSPAN_THRESHOLD {
             continue;
           }
         } else if search.len() < rest.len() {
-          // Preserve a trailing lone CR at the probe boundary so a `\r\n`
-          // straddling the boundary is still seen by the `memspan` scan.
-          let step = if search.last() == Some(&b'\r') {
-            search.len().saturating_sub(1)
-          } else {
-            search.len()
-          };
-          pos = pos.saturating_add(step);
+          pos = pos.saturating_add(search.len());
         } else {
           self.pos = self.input.len();
-          return rest.last() == Some(&b'\r');
+          return false;
         }
         let (next_pos, found) = skip_to_cr_memspan_cold(self.input, pos, self.tier);
         self.pos = next_pos;
@@ -2174,6 +2174,7 @@ fn find_byte_swar(needle: u8, haystack: &[u8]) -> Option<usize> {
 
 /// Exact per-lane byte equality mask: bit `8*k + 7` is set iff byte `k` of
 /// `word` equals `splat`'s byte `k`, with zero cross-lane carry or borrow.
+#[cfg(any(test, not(feature = "memspan")))]
 #[inline(always)]
 const fn eq_mask_exact(word: u64, splat: u64) -> u64 {
   const LO_7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
@@ -2185,6 +2186,7 @@ const fn eq_mask_exact(word: u64, splat: u64) -> u64 {
 /// Returns the byte offset of the first `b"\r\n"` in `haystack`, scanning 8
 /// bytes at a time via borrow-free 64-bit SWAR pair detection so lone `\r`
 /// bytes in binary payloads do not break out of the chunk loop.
+#[cfg(any(test, not(feature = "memspan")))]
 #[inline]
 fn find_crlf_swar(haystack: &[u8]) -> Option<usize> {
   const CR: u64 = u64::from_le_bytes([b'\r'; 8]);

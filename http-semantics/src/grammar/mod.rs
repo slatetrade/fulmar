@@ -553,7 +553,6 @@ fn skip_qdtext(value: &[u8], at: usize) -> usize {
 /// reached only through its own arm: `"a\"b"` is ONE string containing a quote,
 /// and a reader that stopped at the second DQUOTE would resume parsing inside
 /// quoted data.
-#[inline]
 pub fn scan_quoted(value: &[u8], at: usize, escape: bool) -> QuotedScan {
   let mut at = at;
   let mut escape = escape;
@@ -2474,13 +2473,91 @@ impl<'a> ParamIter<'a> {
     if let Some(item) = self.next_inline_span() {
       return Some(item);
     }
+    self.next_scanned_skip_q()
+  }
+
+  /// Out-of-line tail scanner for [`Self::next_skip_q`], keeping the hot
+  /// inline-span path small enough to inline and scalar-replace in callers.
+  #[inline(never)]
+  fn next_scanned_skip_q(&mut self) -> Option<ParamItem<'a>> {
     loop {
-      let item = self.next()?;
+      let item = self.next_scanned()?;
       match item {
         Ok((name, _)) if name.eq_ignore_ascii_case(b"q") => {}
         other => return Some(other),
       }
     }
+  }
+
+  /// Out-of-line scanner for unindexed parameter slices (3+ parameters, slices
+  /// above [`FAST_MAX_LEN`], `TransferParameter`, joins, and faults), keeping
+  /// [`ParamIter::next`] small enough to inline and scalar-replace on the
+  /// common 0/1/2-parameter fast path.
+  #[inline(never)]
+  fn next_scanned(&mut self) -> Option<ParamItem<'a>> {
+    if matches!(self.syntax, ParamSyntax::Parameter)
+      && matches!(self.tail, QuotedTail::Ends)
+      && self.joined.is_none()
+    {
+      loop {
+        let start = skip_ows(self.params, self.at);
+        match self.params.get(start) {
+          None => {
+            self.at = start;
+            self.done = true;
+            return None;
+          }
+          Some(&b';') => {
+            self.at = start.saturating_add(1);
+            continue;
+          }
+          Some(_) => {}
+        }
+        if let Some(name_end) = token_end(self.params, start)
+          && self.params.get(name_end) == Some(&b'=')
+          && let Some(name) = self.params.get(start..name_end)
+        {
+          let val_start = name_end.saturating_add(1);
+          if self.params.get(val_start) == Some(&b'"') {
+            if let QuotedScan::Closed(qend) =
+              scan_quoted(self.params, val_start.saturating_add(1), false)
+            {
+              let after_val = skip_ows(self.params, qend);
+              let sep = self.params.get(after_val);
+              if matches!(sep, None | Some(&b';'))
+                && let Some(inner) = self
+                  .params
+                  .get(val_start.saturating_add(1)..qend.saturating_sub(1))
+              {
+                if sep.is_some() {
+                  self.at = after_val.saturating_add(1);
+                } else {
+                  self.at = after_val;
+                  self.done = true;
+                }
+                return Some(Ok((name, ParamValue::Quoted(inner))));
+              }
+            }
+          } else if let Some(val_end) = token_end(self.params, val_start) {
+            let after_val = skip_ows(self.params, val_end);
+            let sep = self.params.get(after_val);
+            if matches!(sep, None | Some(&b';'))
+              && let Some(val) = self.params.get(val_start..val_end)
+            {
+              if sep.is_some() {
+                self.at = after_val.saturating_add(1);
+              } else {
+                self.at = after_val;
+                self.done = true;
+              }
+              return Some(Ok((name, ParamValue::Token(val))));
+            }
+          }
+        }
+        break;
+      }
+    }
+    self.next_slow()
   }
 
   /// Cold fallback for [`ParamIter::next`] handling `TransferParameter` BWS,
@@ -2546,69 +2623,7 @@ impl<'a> Iterator for ParamIter<'a> {
     if let Some(item) = self.next_inline_span() {
       return Some(item);
     }
-    if matches!(self.syntax, ParamSyntax::Parameter)
-      && matches!(self.tail, QuotedTail::Ends)
-      && self.joined.is_none()
-    {
-      loop {
-        let start = skip_ows(self.params, self.at);
-        match self.params.get(start) {
-          None => {
-            self.at = start;
-            self.done = true;
-            return None;
-          }
-          Some(&b';') => {
-            self.at = start.saturating_add(1);
-            continue;
-          }
-          Some(_) => {}
-        }
-        if let Some(name_end) = token_end(self.params, start)
-          && self.params.get(name_end) == Some(&b'=')
-          && let Some(name) = self.params.get(start..name_end)
-        {
-          let val_start = name_end.saturating_add(1);
-          if self.params.get(val_start) == Some(&b'"') {
-            if let QuotedScan::Closed(qend) =
-              scan_quoted(self.params, val_start.saturating_add(1), false)
-            {
-              let after_val = skip_ows(self.params, qend);
-              let sep = self.params.get(after_val);
-              if matches!(sep, None | Some(&b';'))
-                && let Some(inner) = self
-                  .params
-                  .get(val_start.saturating_add(1)..qend.saturating_sub(1))
-              {
-                if sep.is_some() {
-                  self.at = after_val.saturating_add(1);
-                } else {
-                  self.at = after_val;
-                  self.done = true;
-                }
-                return Some(Ok((name, ParamValue::Quoted(inner))));
-              }
-            }
-          } else if let Some(val_end) = token_end(self.params, val_start) {
-            let after_val = skip_ows(self.params, val_end);
-            let sep = self.params.get(after_val);
-            if matches!(sep, None | Some(&b';'))
-              && let Some(val) = self.params.get(val_start..val_end)
-            {
-              if sep.is_some() {
-                self.at = after_val.saturating_add(1);
-              } else {
-                self.at = after_val;
-                self.done = true;
-              }
-              return Some(Ok((name, ParamValue::Token(val))));
-            }
-          }
-        }
-        break;
-      }
-    }
-    self.next_slow()
+    self.next_scanned()
   }
 }
 

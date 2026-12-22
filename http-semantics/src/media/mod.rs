@@ -306,42 +306,84 @@ pub(crate) const fn ascii(bytes: &[u8]) -> &str {
 /// whatever rule its own field defines. That is a question a caller can state.
 #[derive(Copy, Clone)]
 pub struct MediaType<'a> {
-  ty: &'a str,
-  subtype: &'a str,
   params: MediaParams<'a>,
+}
+
+/// Formats the MIME parameter slice as `Mime([...])` inside [`MediaType`]'s
+/// `Debug` representation.
+struct DebugMime<'a>(&'a [u8]);
+
+impl core::fmt::Debug for DebugMime<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_tuple("Mime").field(&self.0).finish()
+  }
 }
 
 impl core::fmt::Debug for MediaType<'_> {
   /// Formats the media type's byte tokens and parameter section.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    f.debug_struct("MediaType")
-      .field("ty", &self.ty.as_bytes())
-      .field("subtype", &self.subtype.as_bytes())
-      .field("params", &self.params)
-      .finish()
+    match self.params {
+      MediaParams::Http {
+        ty,
+        subtype,
+        params,
+      } => f
+        .debug_struct("MediaType")
+        .field("ty", &ty.as_bytes())
+        .field("subtype", &subtype.as_bytes())
+        .field("params", &params)
+        .finish(),
+      MediaParams::Mime {
+        ty,
+        subtype,
+        params,
+      } => f
+        .debug_struct("MediaType")
+        .field("ty", &ty)
+        .field("subtype", &subtype)
+        .field("params", &DebugMime(params))
+        .finish(),
+    }
   }
 }
 
-/// A media type's parameter section, kept with the grammar it is spelled in.
+/// A media type's tokens and parameter section, kept with the grammar it is
+/// spelled in.
 ///
-/// Not a `&[u8]` and a flag: the HTTP arm carries validated single-line
-/// §5.6.6 parameter spans (or an unindexed validated slice), while the MIME
-/// arm keeps everything the value had left after its `subtype`, since RFC 2045
-/// §5.1's `content` is one field's value and this crate refuses a body part's
-/// folded field before a media type is read out of it.
+/// The HTTP arm stores pre-validated `&str` tokens alongside validated
+/// single-line §5.6.6 parameter spans so HTTP callers pay one UTF-8 check per
+/// `Content-Type` and zero rescanning. The MIME arm keeps raw byte slices so
+/// `mime_content_type` skips UTF-8 checks when callers do not inspect the
+/// string accessors, since RFC 2045 §5.1's `content` is one field's value and
+/// this crate refuses a body part's folded field before a media type is read
+/// out of it.
 ///
 /// No `PartialEq`: this discriminant records which grammar spelled the
 /// parameters, so a derive here makes a §8.3.1-parsed `text/plain` compare
 /// unequal to a §5.1-parsed one.
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 enum MediaParams<'a> {
   /// RFC 9110 §5.6.6's `*( OWS ";" OWS [ parameter ] )`, as [`media_type`] read
   /// it.
-  Http(ValidatedParams<'a>),
+  Http {
+    /// Pre-validated `type` token.
+    ty: &'a str,
+    /// Pre-validated `subtype` token.
+    subtype: &'a str,
+    /// Pre-validated single-line parameters.
+    params: ValidatedParams<'a>,
+  },
   /// RFC 2045 §5.1's `*(";" parameter)` under RFC 822's structured-field
   /// lexing, as `mime_content_type` read it: everything the value had left
   /// after its `subtype`.
-  Mime(&'a [u8]),
+  Mime {
+    /// Raw `type` token bytes.
+    ty: &'a [u8],
+    /// Raw `subtype` token bytes.
+    subtype: &'a [u8],
+    /// Raw parameter bytes behind `subtype`.
+    params: &'a [u8],
+  },
 }
 
 /// The iterator [`MediaType::params`] hands back: one media type's parameters,
@@ -402,13 +444,37 @@ impl<'a> MediaType<'a> {
   /// TeXt are all equivalent top-level media types."
   #[inline]
   pub const fn ty(&self) -> &'a str {
-    self.ty
+    match self.params {
+      MediaParams::Http { ty, .. } => ty,
+      MediaParams::Mime { ty, .. } => ascii(ty),
+    }
   }
 
   /// The `subtype` token, compared case-insensitively for the same reason.
   #[inline]
   pub const fn subtype(&self) -> &'a str {
-    self.subtype
+    match self.params {
+      MediaParams::Http { subtype, .. } => subtype,
+      MediaParams::Mime { subtype, .. } => ascii(subtype),
+    }
+  }
+
+  /// Raw `type` bytes without invoking UTF-8 validation on MIME values.
+  #[inline]
+  const fn ty_bytes(&self) -> &'a [u8] {
+    match self.params {
+      MediaParams::Http { ty, .. } => ty.as_bytes(),
+      MediaParams::Mime { ty, .. } => ty,
+    }
+  }
+
+  /// Raw `subtype` bytes without invoking UTF-8 validation on MIME values.
+  #[inline]
+  const fn subtype_bytes(&self) -> &'a [u8] {
+    match self.params {
+      MediaParams::Http { subtype, .. } => subtype.as_bytes(),
+      MediaParams::Mime { subtype, .. } => subtype,
+    }
   }
 
   /// Every parameter, in wire order — including one named `q`, which carries no
@@ -420,8 +486,8 @@ impl<'a> MediaType<'a> {
   #[inline]
   pub const fn params(&self) -> MediaTypeParams<'a> {
     MediaTypeParams(match self.params {
-      MediaParams::Http(params) => MediaTypeParamsInner::Http(params.iter()),
-      MediaParams::Mime(params) => MediaTypeParamsInner::Mime(MimeParams::new(params)),
+      MediaParams::Http { params, .. } => MediaTypeParamsInner::Http(params.iter()),
+      MediaParams::Mime { params, .. } => MediaTypeParamsInner::Mime(MimeParams::new(params)),
     })
   }
 
@@ -442,63 +508,23 @@ impl<'a> MediaType<'a> {
   #[inline]
   pub(crate) const fn from_mime_parts(ty: &'a [u8], subtype: &'a [u8], params: &'a [u8]) -> Self {
     Self {
-      ty: ascii(ty),
-      subtype: ascii(subtype),
-      params: MediaParams::Mime(params),
+      params: MediaParams::Mime {
+        ty,
+        subtype,
+        params,
+      },
     }
   }
 }
 
-/// Single-pass fast path for valid RFC 9110 §8.3.1 `Content-Type` values.
+/// Validates and indexes the `;`-delimited RFC 9110 §5.6.6 parameter tail of a
+/// single-line `Content-Type`, recording up to two inline spans.
 ///
-/// Validates `type/subtype` and any `;`-separated `token=token` or
-/// `token=quoted-string` parameters in one forward scan, recording up to two
-/// pre-parsed parameter spans inline so [`MediaType::params`] yields common
-/// 0/1/2-parameter values without rescanning. Returns `None` on any comma or
-/// malformed grammar construct so [`media_type`] falls back to
-/// `singleton_member` with identical error precedence.
-#[inline]
-fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
-  let cur = if matches!(value.first(), Some(b' ' | b'\t')) {
-    skip_ows_slice(value)
-  } else {
-    value
-  };
-  let ty_len = scan_token_slice(cur);
-  if ty_len == 0 {
-    return None;
-  }
-  let (_, after_ty) = cur.split_at_checked(ty_len)?;
-  let after_slash = after_ty.strip_prefix(b"/")?;
-  let sub_len = scan_token_slice(after_slash);
-  if sub_len == 0 {
-    return None;
-  }
-  let name_len = ty_len.saturating_add(1).saturating_add(sub_len);
-  let (name_bytes, mut rest) = cur.split_at_checked(name_len)?;
-  let name_str = core::str::from_utf8(name_bytes).ok()?;
-  let (ty, slash_sub) = name_str.split_at_checked(ty_len)?;
-  let subtype = slash_sub.get(1..)?;
-
-  if rest.is_empty() {
-    return Some(MediaType {
-      ty,
-      subtype,
-      params: MediaParams::Http(ValidatedParams::EMPTY),
-    });
-  }
-  if matches!(rest.first(), Some(b' ' | b'\t')) {
-    rest = skip_ows_slice(rest);
-    if rest.is_empty() {
-      return Some(MediaType {
-        ty,
-        subtype,
-        params: MediaParams::Http(ValidatedParams::EMPTY),
-      });
-    }
-  }
-  let params = rest.strip_prefix(b";")?;
-
+/// Outlined so [`try_media_type_fast`] and [`media_type`] stay small enough to
+/// inline into callers, letting LLVM eliminate `MediaParams::Mime` branches and
+/// scalar-replace [`ParamIter`] on the parameterless and inline-span paths.
+#[inline(never)]
+fn try_media_params_fast(params: &[u8]) -> Option<ValidatedParams<'_>> {
   let can_index = params.len() <= FAST_MAX_LEN;
   let mut s0 = FastParamSpan::EMPTY;
   let mut s1 = FastParamSpan::EMPTY;
@@ -584,7 +610,7 @@ fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
     }
   }
 
-  let validated = if !has_any {
+  Some(if !has_any {
     ValidatedParams::EMPTY
   } else if can_index {
     ValidatedParams {
@@ -596,19 +622,87 @@ fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
     }
   } else {
     ValidatedParams::unindexed(Some(params))
-  };
-  Some(MediaType {
-    ty,
-    subtype,
-    params: MediaParams::Http(validated),
   })
+}
+
+/// Single-pass fast path for valid RFC 9110 §8.3.1 `Content-Type` values.
+///
+/// Validates `type/subtype` and any `;`-separated `token=token` or
+/// `token=quoted-string` parameters in one forward scan, recording up to two
+/// pre-parsed parameter spans inline so [`MediaType::params`] yields common
+/// 0/1/2-parameter values without rescanning. Returns `None` on any comma or
+/// malformed grammar construct so [`media_type`] falls back to
+/// `singleton_member` with identical error precedence.
+#[inline]
+fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
+  let cur = if matches!(value.first(), Some(b' ' | b'\t')) {
+    skip_ows_slice(value)
+  } else {
+    value
+  };
+  let ty_len = scan_token_slice(cur);
+  if ty_len == 0 {
+    return None;
+  }
+  let (_, after_ty) = cur.split_at_checked(ty_len)?;
+  let after_slash = after_ty.strip_prefix(b"/")?;
+  let sub_len = scan_token_slice(after_slash);
+  if sub_len == 0 {
+    return None;
+  }
+  let name_len = ty_len.saturating_add(1).saturating_add(sub_len);
+  let (name_bytes, mut rest) = cur.split_at_checked(name_len)?;
+  let name_str = core::str::from_utf8(name_bytes).ok()?;
+  let (ty, slash_sub) = name_str.split_at_checked(ty_len)?;
+  let subtype = slash_sub.get(1..)?;
+
+  if rest.is_empty() {
+    return Some(MediaType {
+      params: MediaParams::Http {
+        ty,
+        subtype,
+        params: ValidatedParams::EMPTY,
+      },
+    });
+  }
+  if matches!(rest.first(), Some(b' ' | b'\t')) {
+    rest = skip_ows_slice(rest);
+    if rest.is_empty() {
+      return Some(MediaType {
+        params: MediaParams::Http {
+          ty,
+          subtype,
+          params: ValidatedParams::EMPTY,
+        },
+      });
+    }
+  }
+  let params = rest.strip_prefix(b";")?;
+  let validated = try_media_params_fast(params)?;
+  Some(MediaType {
+    params: MediaParams::Http {
+      ty,
+      subtype,
+      params: validated,
+    },
+  })
+}
+
+/// Parsed HTTP media-type components returned by [`media_type_slow`].
+struct HttpMediaParts<'a> {
+  ty: &'a str,
+  subtype: &'a str,
+  params: ValidatedParams<'a>,
 }
 
 /// Cold fallback for [`media_type`] when the single-pass fast path rejects the
 /// input, preserving `singleton_member`'s exact error precedence.
+///
+/// Returns the raw pieces so [`media_type`] constructs `MediaParams::Http`
+/// inline on both paths, letting callers prove the `Mime` variant unreachable.
 #[cold]
 #[inline(never)]
-fn media_type_slow(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
+fn media_type_slow(value: &[u8]) -> Result<HttpMediaParts<'_>, MediaError> {
   let ((ty, subtype), member) = singleton_member(
     value,
     |name| {
@@ -623,10 +717,10 @@ fn media_type_slow(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
     SingletonError::BadName => MediaError::NotAMediaType,
     SingletonError::Param(other) => MediaError::from(other),
   })?;
-  Ok(MediaType {
+  Ok(HttpMediaParts {
     ty: ascii(ty),
     subtype: ascii(subtype),
-    params: MediaParams::Http(ValidatedParams::unindexed(member.raw_params())),
+    params: ValidatedParams::unindexed(member.raw_params()),
   })
 }
 
@@ -656,7 +750,18 @@ pub fn media_type(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
   if let Some(mt) = try_media_type_fast(value) {
     return Ok(mt);
   }
-  media_type_slow(value)
+  let HttpMediaParts {
+    ty,
+    subtype,
+    params,
+  } = media_type_slow(value)?;
+  Ok(MediaType {
+    params: MediaParams::Http {
+      ty,
+      subtype,
+      params,
+    },
+  })
 }
 
 /// RFC 2045 §5.1's `Content-Type` value, read where THAT grammar is the one in
@@ -2105,15 +2210,18 @@ where
   F: Fn(&[u8], &[u8], &[u8]) -> bool,
 {
   // Shape decides the type/subtype test, per §12.5.1's two named wildcards.
+  let cand_ty = candidate.ty_bytes();
+  let cand_sub = candidate.subtype_bytes();
   match (range.ty, range.subtype) {
     (None, _) => {}
     (Some(ty), None) => {
-      if !ty.eq_ignore_ascii_case(candidate.ty) {
+      if !ty.as_bytes().eq_ignore_ascii_case(cand_ty) {
         return Ok(None);
       }
     }
     (Some(ty), Some(subtype)) => {
-      if !ty.eq_ignore_ascii_case(candidate.ty) || !subtype.eq_ignore_ascii_case(candidate.subtype)
+      if !ty.as_bytes().eq_ignore_ascii_case(cand_ty)
+        || !subtype.as_bytes().eq_ignore_ascii_case(cand_sub)
       {
         return Ok(None);
       }
@@ -2147,8 +2255,7 @@ where
     //
     // `fold` receives the CANDIDATE's type/subtype, not the range's — see
     // `weight_for_with`'s doc for why.
-    let fold_case =
-      rfc_folds_case(name) || fold(candidate.ty.as_bytes(), candidate.subtype.as_bytes(), name);
+    let fold_case = rfc_folds_case(name) || fold(cand_ty, cand_sub, name);
     for (at, candidate_param) in candidate.params().enumerate() {
       let (candidate_name, candidate_value) = candidate_param.map_err(MediaError::from)?;
       let Some(slot) = taken.get_mut(at) else {
