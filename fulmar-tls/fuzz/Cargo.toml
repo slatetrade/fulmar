@@ -1,0 +1,29 @@
+[package]
+name = "fulmar-tls-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+fulmar-tls = { path = "..", features = ["test-harness", "tls-ring"] }
+
+[[bin]]
+name = "peer"
+path = "fuzz_targets/peer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "driver"
+path = "fuzz_targets/driver.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: not a member of the fulmar workspace.
+[workspace]

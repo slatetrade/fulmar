@@ -280,8 +280,12 @@ jobs:
       # without exploding the full powerset; `--all-features` runs in `test`.
       - run: cargo hack test -p fulmar --each-feature
       # fulmar-tls: every combination of its tiers, rustls, the two providers
-      # and tracing. `tls` and `default` are aliases.
-      - run: cargo hack test -p fulmar-tls --feature-powerset --exclude-features tls,default
+      # and tracing. `tls` and `default` are aliases, and the other three only
+      # serve tests. The tests that play a TLS peer want the harness and a
+      # provider: they run with each provider alone here, and with both in `test`.
+      - run: cargo hack test -p fulmar-tls --feature-powerset --exclude-features tls,default,test-harness,test-no-panic,test-no-panic-lie
+      - run: cargo test -p fulmar-tls --features test-harness,tls-ring
+      - run: cargo test -p fulmar-tls --features test-harness,tls-aws-lc-rs
       # fulmar-tls is the one entrance to rustls 0.24: the workspace reaches it
       # and its two providers through that crate alone, and the drivers stay on
       # 0.23. A move of the pins moves the versions written here.
@@ -965,6 +969,7 @@ jobs:
             websocket-proto/fuzz
             h3-proto/fuzz
             jsonrpc-proto/fuzz
+            fulmar-tls/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
@@ -999,6 +1004,14 @@ jobs:
           mkdir -p fuzz/corpus/classify
           cargo fuzz run classify fuzz/corpus/classify ../tests/jsonrpc-oracle/vectors/classify --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           cargo fuzz run correlate --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+      # The crate has no `unsafe`. What these look for is a panic: in the client,
+      # and in rustls, whose debug assertions cargo-fuzz leaves on.
+      - name: Fuzz both targets — fulmar-tls (bounded smoke)
+        working-directory: fulmar-tls
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+          done
       # MUST FAIL. `xtask unsafe-check` requires every allowlisted crate to have
       # cargo-fuzz targets that this job runs, because cargo-fuzz builds them
       # under AddressSanitizer; the canary is the allowlist's first entry, and
@@ -1156,6 +1169,12 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
         run: cargo test -p uri-proto --release --features test-no-panic --test no_panic
+      # fulmar-tls needs fat LTO for the same reason: its shims drive the cursor
+      # and the walks over records across the crate boundary.
+      - name: no-panic link-time verification — fulmar-tls (release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p fulmar-tls --release --features test-no-panic --test no_panic
       # MUST-FAIL, and it is what makes every step above mean anything.
       # `no-panic` proves a shim panic-free by failing the LINK, so a shim that
       # was never instantiated over opaque input passes with an EMPTY proof and
@@ -1207,7 +1226,7 @@ jobs:
       # the negation needs its own `||` guard or a lie-check that BUILT would sail
       # past. And stderr is redirected into the log rather than to /dev/null,
       # because the marker is on it.
-      - name: no-panic lie-checks — the six link proofs must not be vacuous (MUST FAIL)
+      - name: no-panic lie-checks — the seven link proofs must not be vacuous (MUST FAIL)
         run: |
           # $1 is the crate; anything after it is an env assignment for that
           # crate's build, which is how the fat-LTO crates keep the profile their
@@ -1236,6 +1255,7 @@ jobs:
           lie_check http-semantics CARGO_PROFILE_RELEASE_LTO=fat
           lie_check formdata-proto CARGO_PROFILE_RELEASE_LTO=fat
           lie_check uri-proto CARGO_PROFILE_RELEASE_LTO=fat
+          lie_check fulmar-tls CARGO_PROFILE_RELEASE_LTO=fat
       # MUST-FAIL, and the same argument one flag over. `assert-contracts` turns
       # CALLER-CONTRACT violations into panics — a `now` that went backwards is
       # the one error routed there so far — so with it on, the link proof has to
