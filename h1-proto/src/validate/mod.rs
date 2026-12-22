@@ -212,6 +212,30 @@ where
   Ok((framing, directives))
 }
 
+/// Validates a stateless request head whose start line was already proven to
+/// be a standard non-`CONNECT` method (`GET`, `POST`, `HEAD`, `PUT`, `DELETE`)
+/// with an `origin-form` target, skipping redundant target-method pairing and
+/// unused connection-directive construction.
+#[inline]
+pub(crate) fn validate_stateless_origin_request_with<'a, TeIter, ClIter>(
+  version: Version,
+  start_line_len: usize,
+  key: &KeyFields,
+  key_value: impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_te: impl FnOnce() -> TeIter,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<(), H1Error>
+where
+  TeIter: Iterator<Item = &'a [u8]>,
+  ClIter: Iterator<Item = &'a [u8]>,
+{
+  check_host(version, start_line_len, key, key.host.and_then(&key_value))?;
+  if key.transfer_encoding_count > 0 || key.content_length_count > 0 {
+    let _ = request_framing(version, key, &key_value, repeated_te, repeated_cl)?;
+  }
+  Ok(())
+}
+
 /// Validates a RESPONSE head against the request context it answers, returning
 /// its body framing and the connection directives it carries.
 ///
