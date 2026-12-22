@@ -34,14 +34,14 @@ macro_rules! build_tchar_lut {
 }
 
 /// 256-byte lookup table for RFC 9110 §5.6.2 `tchar`.
-const TCHAR_LUT: [bool; 256] = build_tchar_lut!(
+pub(super) const TCHAR_LUT: [bool; 256] = build_tchar_lut!(
   0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
 );
 
 /// Returns `true` iff `b` is a literal RFC 3986 `reg-name` byte
 /// (`unreserved / sub-delims`, excluding `%` so percent-encoded hosts fall
 /// back to the full validator).
-const fn is_reg_name_fast_byte(b: u8) -> bool {
+pub(super) const fn is_reg_name_fast_byte(b: u8) -> bool {
   b.is_ascii_alphanumeric()
     || matches!(
       b,
@@ -99,7 +99,7 @@ macro_rules! build_byte_lut {
 }
 
 /// 256-byte lookup table for literal RFC 3986 `reg-name` bytes.
-const REG_NAME_LUT: [bool; 256] = build_byte_lut!(
+pub(super) const REG_NAME_LUT: [bool; 256] = build_byte_lut!(
   is_reg_name_fast_byte,
   0x00,
   0x10,
@@ -140,12 +140,6 @@ pub(super) const ORIGIN_FAST_LUT: [bool; 256] = build_byte_lut!(
   0xF0,
 );
 
-/// Fast lookup in [`REG_NAME_LUT`].
-#[inline(always)]
-fn is_reg_name_lut(b: u8) -> bool {
-  REG_NAME_LUT.get(usize::from(b)).copied().unwrap_or(false)
-}
-
 /// Returns `true` if `bytes` is a provably valid RFC 9112 §3.2.1 `origin-form`
 /// request-target with no `%`-escapes. Returns `false` for invalid targets AND
 /// for valid targets containing `%XX` escapes (callers fall back to
@@ -162,43 +156,9 @@ pub(crate) fn is_origin_fast_bytes(bytes: &[u8]) -> bool {
 /// `reg-name [":" *DIGIT]` authority with no `%`-escapes or IP-literals.
 /// Returns `false` for empty/invalid inputs AND for IPv6 or `%XX` authorities
 /// (callers fall back to `is_valid_authority`).
-#[inline]
+#[inline(always)]
 pub(crate) fn is_simple_host_authority(bytes: &[u8]) -> bool {
-  if bytes.is_empty() {
-    return false;
-  }
-  let (quads, rem) = bytes.as_chunks::<4>();
-  let mut pos = 0usize;
-  for &[a, b, c, d] in quads {
-    if !(is_reg_name_lut(a) & is_reg_name_lut(b) & is_reg_name_lut(c) & is_reg_name_lut(d)) {
-      let stop = if !is_reg_name_lut(a) {
-        pos
-      } else if !is_reg_name_lut(b) {
-        pos.wrapping_add(1)
-      } else if !is_reg_name_lut(c) {
-        pos.wrapping_add(2)
-      } else {
-        pos.wrapping_add(3)
-      };
-      return stop > 0
-        && bytes.get(stop) == Some(&b':')
-        && bytes
-          .get(stop.wrapping_add(1)..)
-          .is_some_and(|port| port.iter().all(u8::is_ascii_digit));
-    }
-    pos = pos.wrapping_add(4);
-  }
-  for &b in rem {
-    if !is_reg_name_lut(b) {
-      return pos > 0
-        && b == b':'
-        && bytes
-          .get(pos.wrapping_add(1)..)
-          .is_some_and(|port| port.iter().all(u8::is_ascii_digit));
-    }
-    pos = pos.wrapping_add(1);
-  }
-  true
+  unchecked::is_simple_host_authority_fast(bytes)
 }
 
 /// Skips leading RFC 9110 §5.6.3 OWS (SP/HTAB) and returns `(skipped, rest)`
@@ -424,11 +384,12 @@ pub(crate) trait WithScan {
   fn call<S: Scan>(self, scan: S) -> Self::Output;
 }
 
-/// Pure-safe 64-bit SWAR scanner used when `feature = "memspan"` is off, and
-/// directly for short heads (`< 192 B`) via [`dispatch_swar`].
+/// Pure-safe 64-bit SWAR scanner used when `feature = "memspan"` is off.
+#[cfg(not(feature = "memspan"))]
 #[derive(Copy, Clone)]
 struct SwarScan;
 
+#[cfg(not(feature = "memspan"))]
 impl Scan for SwarScan {
   #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
@@ -572,22 +533,28 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_tchar(self, bytes: &[u8]) -> usize {
-    // Typical HTTP header names are 4–16 bytes, where peeling `TCHAR_LUT_PEEL`
-    // bytes through the 4× `TCHAR_LUT` loop avoids vector load/mask setup on
-    // every tier (AVX-512, AVX2, NEON, SSE2, scalar) while handing long tokens
-    // straight to `memspan::Scanner::skip_tchar`.
-    let Some((prefix, tail)) = bytes.split_first_chunk::<TCHAR_LUT_PEEL>() else {
-      return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
-    };
-    if let Some(stop) = first_non_token_byte_unrolled(prefix) {
-      return stop;
+    if self.0.kind() != memspan::TierKind::Avx2 {
+      // Typical HTTP header names are 4–16 bytes, where peeling
+      // `TCHAR_LUT_PEEL` bytes through the 4× `TCHAR_LUT` loop avoids wide
+      // vector load/mask setup on NEON, AVX-512, SSE2, and scalar tiers while
+      // handing long tokens straight to `memspan::Scanner::skip_tchar`.
+      let Some((prefix, tail)) = bytes.split_first_chunk::<TCHAR_LUT_PEEL>() else {
+        return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
+      };
+      if let Some(stop) = first_non_token_byte_unrolled(prefix) {
+        return stop;
+      }
+      let tail_run = if tail.len() < MEMSPAN_SCAN_MIN {
+        first_non_token_byte_unrolled(tail).unwrap_or(tail.len())
+      } else {
+        self.0.skip_tchar(tail)
+      };
+      return TCHAR_LUT_PEEL.wrapping_add(tail_run);
     }
-    let tail_run = if tail.len() < MEMSPAN_SCAN_MIN {
-      first_non_token_byte_unrolled(tail).unwrap_or(tail.len())
-    } else {
-      self.0.skip_tchar(tail)
-    };
-    TCHAR_LUT_PEEL.wrapping_add(tail_run)
+    if bytes.len() < MEMSPAN_SCAN_MIN {
+      return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
+    }
+    self.0.skip_tchar(bytes)
   }
 
   #[cfg_attr(not(debug_assertions), inline(always))]
@@ -612,22 +579,10 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       };
       return AVX512_FIELD_CONTENT_PEEL.wrapping_add(tail_run);
     }
-    // Peel 32 bytes in 64-bit SWAR on AVX2, NEON, and baseline tiers so short
-    // `< 32 B` header values (`Host`, `Connection`, `Content-Length`, `Date`)
-    // finish inline while long values enter SIMD cleanly.
-    let Some((prefix, tail)) = bytes.split_first_chunk::<FIELD_CONTENT_PEEL>() else {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
       return skip_field_content_swar(bytes);
-    };
-    let head_run = skip_field_content_swar(prefix);
-    if head_run < FIELD_CONTENT_PEEL {
-      return head_run;
     }
-    let tail_run = if tail.len() < MEMSPAN_SCAN_MIN {
-      skip_field_content_swar(tail)
-    } else {
-      self.0.skip_field_content(tail)
-    };
-    FIELD_CONTENT_PEEL.wrapping_add(tail_run)
+    self.0.skip_field_content(bytes)
   }
 
   #[cfg_attr(not(debug_assertions), inline(always))]
@@ -729,14 +684,6 @@ pub(crate) fn dispatch_with<F: WithScan>(tier: Tier, f: F) -> F::Output {
   }
 }
 
-/// Runs `f` directly on the zero-sized pure 64-bit SWAR scanner with no
-/// `memspan` tier wrapper, for very short heads (`< 192 B`) where every line
-/// finishes inside a few SWAR words.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn dispatch_swar<F: WithScan>(f: F) -> F::Output {
-  f.call(SwarScan)
-}
-
 /// Runs `f` inside the compile-time baseline SIMD region with zero runtime
 /// tier detection or cross-feature transitions, for tiny heads and 1–2 header
 /// slices.
@@ -769,13 +716,6 @@ const MEMSPAN_SCAN_MIN: usize = 16;
 /// AVX-512 throughput on long values (`Authorization`, `Cookie`).
 #[cfg(feature = "memspan")]
 const AVX512_FIELD_CONTENT_PEEL: usize = 64;
-
-/// Leading bytes peeled through 64-bit SWAR before non-AVX-512 strict-head
-/// value scans enter `memspan::Scanner::skip_field_content`, keeping short
-/// `< 32 B` header values out of SIMD setup while retaining full vector
-/// throughput on long values.
-#[cfg(feature = "memspan")]
-const FIELD_CONTENT_PEEL: usize = 32;
 
 /// Leading bytes peeled through the 4× `TCHAR_LUT` scanner before entering
 /// `memspan::Scanner::skip_tchar`.
