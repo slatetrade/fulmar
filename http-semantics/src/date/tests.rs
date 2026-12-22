@@ -639,6 +639,7 @@ fn the_rule_answers_its_own_sentence_from_every_reference_year() {
 // before the calendar refuses it — and five times of day around the
 // anniversary's own, including the leap second `time-of-day` admits.
 #[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
 fn the_rule_answers_its_own_sentence_for_every_candidate_date() {
   let now = Civil::new(2026, 6, 15, 12, 30, 45);
   let now_unix = now.unix();

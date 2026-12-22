@@ -219,7 +219,8 @@ type Error = Box<dyn std::error::Error>;
 /// `http-semantics` is where the shape is clearest: TWO of its 438 tests are
 /// 1553.8 s of its 1597.6 s — 97% — and the third slowest is 4.3 s, so the gap
 /// between the top two and everything else is two hundredfold. Neither of the
-/// two carries an exemption.
+/// two carried an exemption in this census. Both do now: with them the crate
+/// reached [`CRATE_BUDGET`].
 ///
 /// **The slowest non-exempt test in the job is 1028.1 s**, and it landed two
 /// commits before this gate did (#78). That is the issue's own prediction
