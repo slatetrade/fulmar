@@ -165,10 +165,10 @@ const fn matches_forbidden_trailer_len(len: usize) -> bool {
 }
 
 const _: () = {
-  let mut i = 0;
-  while i < FORBIDDEN_TRAILERS.len() {
-    assert!(matches_forbidden_trailer_len(FORBIDDEN_TRAILERS[i].len()));
-    i += 1;
+  let mut rest = FORBIDDEN_TRAILERS;
+  while let [name, tail @ ..] = rest {
+    assert!(matches_forbidden_trailer_len(name.len()));
+    rest = tail;
   }
 };
 

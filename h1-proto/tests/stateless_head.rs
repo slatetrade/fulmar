@@ -399,7 +399,7 @@ fn assert_response_framing_matches_connection(
       let mut exact = open_client(client_limits.with_max_body_bytes(len));
       let mut exact_items = exact.handle(head_only);
       assert!(matches!(exact_items.next(), Ok(Some(Item::Head { .. }))));
-      assert_eq!(exact_items.next(), Ok(None));
+      assert!(matches!(exact_items.next(), Ok(None)));
       drop(exact_items);
       assert!(exact.handle_eof().is_ok());
       let mut eof_items = exact.handle(&[]);
@@ -430,7 +430,7 @@ fn assert_response_framing_matches_connection(
         items.next(),
         Ok(Some(Item::BodyChunk { data: b"xyz", .. }))
       ));
-      assert_eq!(items.next(), Ok(None));
+      assert!(matches!(items.next(), Ok(None)));
       drop(items);
       assert!(conn.handle_eof().is_ok());
       let mut eof_items = conn.handle(&[]);

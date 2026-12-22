@@ -808,16 +808,16 @@ const fn matches_inbound_key_field_len(len: usize) -> bool {
 }
 
 const _: () = {
-  let mut i = 0;
-  while i < INBOUND_KEY_FIELDS.len() {
-    let len_i = INBOUND_KEY_FIELDS[i].len();
+  let mut rest = INBOUND_KEY_FIELDS;
+  while let [name, tail @ ..] = rest {
+    let len_i = name.len();
     assert!(matches_inbound_key_field_len(len_i));
-    let mut j = i + 1;
-    while j < INBOUND_KEY_FIELDS.len() {
-      assert!(len_i != INBOUND_KEY_FIELDS[j].len());
-      j += 1;
+    let mut inner = tail;
+    while let [other, other_tail @ ..] = inner {
+      assert!(len_i != other.len());
+      inner = other_tail;
     }
-    i += 1;
+    rest = tail;
   }
 };
 

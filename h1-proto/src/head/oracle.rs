@@ -4,9 +4,7 @@
 
 use super::{
   Field, LineEnd, malformed,
-  scan::{
-    BARE_CR_OR_LF, FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS, MAX_LEADING_EMPTY_LINES,
-  },
+  scan::{BARE_CR_OR_LF, FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS},
   stateless::{HeaderSlots, ParseOptions, parse_request_head_into, parse_response_head_into},
   view::HeadView,
 };
@@ -545,7 +543,7 @@ pub(crate) fn assert_scanner_matches_oracle(
 
 #[cfg(test)]
 mod tests {
-  use super::*;
+  use super::{super::scan::MAX_LEADING_EMPTY_LINES, *};
 
   #[test]
   fn oracle_parity_on_window_crossings_and_error_precedence() {

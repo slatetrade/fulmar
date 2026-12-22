@@ -568,7 +568,7 @@ impl BodyDecoder {
 
   /// One decoding step, below the bound: the framing's own rule, with no charge.
   ///
-  /// Private, and it must stay so — [`feed`](Self::feed) is what wraps it in
+  /// Private, and it must stay so — [`feed_item`](Self::feed_item) is what wraps it in
   /// the admission that charges, and a caller reaching this directly would be
   /// the bypass the single charge point exists to make impossible.
   fn step<'a>(&mut self, input: &'a [u8]) -> Result<(usize, Option<BodyItem<'a>>), BodyFault> {
@@ -619,7 +619,7 @@ impl BodyDecoder {
   /// happened after a complete message, which is how a connection normally
   /// ends. Idempotent, so a caller may report the same EOF twice.
   ///
-  /// Routed through the same admission [`feed`](Self::feed) uses, so a framing
+  /// Routed through the same admission [`feed_item`](Self::feed_item) uses, so a framing
   /// added later whose EOF arm hands over a final payload is bounded by the
   /// same line rather than by a second one. Nothing charges here today: the
   /// only item this path produces is `Finished`.

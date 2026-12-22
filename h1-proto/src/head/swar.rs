@@ -772,7 +772,7 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
 /// Minimum bounded head length before multi-line head scans enter runtime
 /// tiered SIMD dispatch (`dispatch`) instead of compile-time `dispatch_baseline`.
 /// Shrunk under `cfg(test)` so short inputs reach the tiered dispatch path.
-pub(super) const HEAD_WIDE_DISPATCH_MIN: usize = if cfg!(test) { 16 } else { 64 };
+pub(crate) const HEAD_WIDE_DISPATCH_MIN: usize = if cfg!(test) { 16 } else { 64 };
 
 /// Minimum slice length before byte, CR/LF, token, and field-value scans enter
 /// `memspan` SIMD instead of 64-bit SWAR / unrolled LUT.
