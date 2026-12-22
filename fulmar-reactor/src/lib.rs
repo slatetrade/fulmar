@@ -422,6 +422,12 @@ pub mod smol {
 /// ([`head`](Self::head)) so callers of [`accept_pending`] can inspect
 /// `Authorization`, `Cookie`, or custom headers before accepting or rejecting.
 ///
+/// Keeping the summary keeps that head, credentials included: every
+/// `Authorization` and `Cookie` line the client sent stays in memory, up to
+/// [`MAX_HEAD_BYTES`](websocket_proto::h1_proto::MAX_HEAD_BYTES) (16 KiB), for
+/// as long as the summary or a clone of it lives. A server that holds a summary
+/// per connection for routing can copy out what it needs and drop the summary.
+///
 /// `Debug` prints the lengths of the path and the host, whether a query and
 /// an origin are present, and [`OwnedHead`]'s redacted summary (block length
 /// and field count). It prints none of the values: the path, query, and
@@ -482,6 +488,9 @@ impl RequestSummary {
   /// non-list headers, prefer [`HeadView::header_all`] over
   /// [`HeadView::header`] so a request carrying duplicate field lines is
   /// observed in full rather than authorized against the first line alone.
+  ///
+  /// The head holds the request's credentials, so it lives as long as the
+  /// summary does; see [`RequestSummary`].
   pub fn head(&self) -> &OwnedHead {
     &self.head
   }
