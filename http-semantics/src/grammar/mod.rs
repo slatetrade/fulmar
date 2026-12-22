@@ -381,22 +381,25 @@ pub fn skip_ows(value: &[u8], at: usize) -> usize {
   }
 }
 
-/// Strips leading RFC 9110 §5.6.3 `OWS` (`SP` / `HTAB`) from `rest`.
-#[inline]
-pub(crate) fn skip_ows_slice(rest: &[u8]) -> &[u8] {
-  let mut tail = rest;
-  while let Some((&b, next)) = tail.split_first() {
-    if b != b' ' && b != b'\t' {
+/// Compact scalar length of the leading RFC 9110 §5.6.2 `tchar` run at the
+/// front of `rest`, keeping multi-token inline parsers small enough for
+/// callers to inline and scalar-replace without 4-byte chunk over-reads.
+#[inline(always)]
+pub(crate) fn scan_tchar_short(rest: &[u8]) -> usize {
+  let mut off = 0usize;
+  for &b in rest {
+    if !is_tchar_fast(b) {
       break;
     }
-    tail = next;
+    off = off.wrapping_add(1);
   }
-  tail
+  off
 }
 
-/// Length of the leading RFC 9110 §5.6.2 `tchar` run at the front of `rest`.
+/// Length of the leading RFC 9110 §5.6.2 `tchar` run at the front of `rest`,
+/// unrolled 4 bytes at a time for longer tokens.
 #[inline]
-pub(crate) fn scan_token_slice(rest: &[u8]) -> usize {
+fn scan_token_slice(rest: &[u8]) -> usize {
   let mut off = 0usize;
   let (quads, rem) = rest.as_chunks::<4>();
   for &[a, b, c, d] in quads {
@@ -1943,7 +1946,7 @@ impl<'a> ValidatedParams<'a> {
   }
 
   /// Opens a [`ParamIter`] over these validated parameters.
-  #[inline]
+  #[inline(always)]
   pub(crate) const fn iter(self) -> ParamIter<'a> {
     let done = matches!(self.count, FastCount::Zero) && self.tail_at == FAST_DONE;
     ParamIter {
@@ -2414,7 +2417,7 @@ const fn empty_slot(syntax: ParamSyntax) -> Option<ListError> {
 impl<'a> ParamIter<'a> {
   /// Pops the next pre-parsed inline span if any remain, advancing `at` and
   /// `done` so `Debug` reflects progress across every step.
-  #[inline]
+  #[inline(always)]
   fn next_inline_span(&mut self) -> Option<ParamItem<'a>> {
     let idx = self.fast_idx;
     let count = self.fast_count as u8;
@@ -2465,7 +2468,7 @@ impl<'a> ParamIter<'a> {
   /// Advances one parameter while skipping RFC 9110 §12.5.1 `q` weights in any
   /// unindexed tail. Pre-parsed inline spans built for a media range already
   /// omit `q`, so they are yielded directly without comparing names.
-  #[inline]
+  #[inline(always)]
   pub(crate) fn next_skip_q(&mut self) -> Option<ParamItem<'a>> {
     if self.done {
       return None;
@@ -2615,7 +2618,7 @@ impl<'a> ParamIter<'a> {
 impl<'a> Iterator for ParamIter<'a> {
   type Item = ParamItem<'a>;
 
-  #[inline]
+  #[inline(always)]
   fn next(&mut self) -> Option<Self::Item> {
     if self.done {
       return None;

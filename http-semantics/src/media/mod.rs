@@ -75,8 +75,7 @@
 use crate::grammar::{
   FAST_DONE, FAST_MAX_LEN, FastCount, FastParamSpan, ListError, ListMember, ParamIter, ParamSyntax,
   ParamValue, ParameterisedList, QuotedScan, SingletonError, ValidatedParams, ValuelessParameter,
-  is_token, parameterised_list_raw, scan_quoted, scan_token_slice, singleton_member, skip_ows,
-  skip_ows_slice,
+  is_token, parameterised_list_raw, scan_quoted, scan_tchar_short, singleton_member, skip_ows,
 };
 
 /// The `parameter` production RFC 9110 §8.3.1's `media-type` carries.
@@ -425,7 +424,7 @@ enum MediaTypeParamsInner<'a> {
 impl<'a> Iterator for MediaTypeParams<'a> {
   type Item = Result<(&'a [u8], ParamValue<'a>), ListError>;
 
-  #[inline]
+  #[inline(always)]
   fn next(&mut self) -> Option<Self::Item> {
     match &mut self.0 {
       MediaTypeParamsInner::Http(params) => params.next(),
@@ -442,7 +441,7 @@ impl<'a> MediaType<'a> {
   /// §5.1 says the same of the MIME grammar's two tokens: "The type, subtype,
   /// and parameter names are not case sensitive.  For example, TEXT, Text, and
   /// TeXt are all equivalent top-level media types."
-  #[inline]
+  #[inline(always)]
   pub const fn ty(&self) -> &'a str {
     match self.params {
       MediaParams::Http { ty, .. } => ty,
@@ -451,7 +450,7 @@ impl<'a> MediaType<'a> {
   }
 
   /// The `subtype` token, compared case-insensitively for the same reason.
-  #[inline]
+  #[inline(always)]
   pub const fn subtype(&self) -> &'a str {
     match self.params {
       MediaParams::Http { subtype, .. } => subtype,
@@ -483,7 +482,7 @@ impl<'a> MediaType<'a> {
   /// Walked in the grammar the value was read in, which is the whole of what
   /// this type stores alongside its two tokens; the pairs are the same pairs
   /// either way. See [`MediaTypeParams`] for the two walks.
-  #[inline]
+  #[inline(always)]
   pub const fn params(&self) -> MediaTypeParams<'a> {
     MediaTypeParams(match self.params {
       MediaParams::Http { params, .. } => MediaTypeParamsInner::Http(params.iter()),
@@ -544,7 +543,7 @@ fn try_media_params_fast(params: &[u8]) -> Option<ValidatedParams<'_>> {
       }
       Some(_) => {}
     }
-    let name_len = scan_token_slice(params.get(p_start..)?);
+    let name_len = scan_tchar_short(params.get(p_start..)?);
     if name_len == 0 {
       return None;
     }
@@ -559,7 +558,7 @@ fn try_media_params_fast(params: &[u8]) -> Option<ValidatedParams<'_>> {
         QuotedScan::Open { .. } | QuotedScan::Invalid => return None,
       }
     } else {
-      let val_len = scan_token_slice(params.get(val_start..)?);
+      let val_len = scan_tchar_short(params.get(val_start..)?);
       if val_len == 0 {
         return None;
       }
@@ -635,39 +634,26 @@ fn try_media_params_fast(params: &[u8]) -> Option<ValidatedParams<'_>> {
 /// `singleton_member` with identical error precedence.
 #[inline]
 fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
-  let cur = if matches!(value.first(), Some(b' ' | b'\t')) {
-    skip_ows_slice(value)
-  } else {
-    value
-  };
-  let ty_len = scan_token_slice(cur);
+  let start = skip_ows(value, 0);
+  let cur = value.get(start..)?;
+  let ty_len = scan_tchar_short(cur);
   if ty_len == 0 {
     return None;
   }
   let (_, after_ty) = cur.split_at_checked(ty_len)?;
   let after_slash = after_ty.strip_prefix(b"/")?;
-  let sub_len = scan_token_slice(after_slash);
+  let sub_len = scan_tchar_short(after_slash);
   if sub_len == 0 {
     return None;
   }
   let name_len = ty_len.saturating_add(1).saturating_add(sub_len);
-  let (name_bytes, mut rest) = cur.split_at_checked(name_len)?;
+  let (name_bytes, rest) = cur.split_at_checked(name_len)?;
   let name_str = core::str::from_utf8(name_bytes).ok()?;
   let (ty, slash_sub) = name_str.split_at_checked(ty_len)?;
   let subtype = slash_sub.get(1..)?;
 
-  if rest.is_empty() {
-    return Some(MediaType {
-      params: MediaParams::Http {
-        ty,
-        subtype,
-        params: ValidatedParams::EMPTY,
-      },
-    });
-  }
-  if matches!(rest.first(), Some(b' ' | b'\t')) {
-    rest = skip_ows_slice(rest);
-    if rest.is_empty() {
+  let params = match rest.split_first() {
+    None => {
       return Some(MediaType {
         params: MediaParams::Http {
           ty,
@@ -676,8 +662,25 @@ fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
         },
       });
     }
-  }
-  let params = rest.strip_prefix(b";")?;
+    Some((&b';', tail)) => tail,
+    Some((&b' ' | &b'\t', _)) => {
+      let after_ows = rest.get(skip_ows(rest, 0)..)?;
+      match after_ows.split_first() {
+        None => {
+          return Some(MediaType {
+            params: MediaParams::Http {
+              ty,
+              subtype,
+              params: ValidatedParams::EMPTY,
+            },
+          });
+        }
+        Some((&b';', tail)) => tail,
+        Some(_) => return None,
+      }
+    }
+    Some(_) => return None,
+  };
   let validated = try_media_params_fast(params)?;
   Some(MediaType {
     params: MediaParams::Http {
@@ -1643,7 +1646,7 @@ struct MediaRangeParams<'a>(ParamIter<'a>);
 impl<'a> Iterator for MediaRangeParams<'a> {
   type Item = Result<(&'a [u8], ParamValue<'a>), ListError>;
 
-  #[inline]
+  #[inline(always)]
   fn next(&mut self) -> Option<Self::Item> {
     self.0.next_skip_q()
   }
@@ -1657,13 +1660,13 @@ impl<'a> MediaRange<'a> {
   /// all subtypes of that type." Those two SHAPES are the wildcards; a literal
   /// `*` reached through the `type "/" subtype` alternative — `*/json` — is an
   /// ordinary token and reports `Some("*")`.
-  #[inline]
+  #[inline(always)]
   pub const fn ty(&self) -> Option<&'a str> {
     self.ty
   }
 
   /// The `subtype` token, or `None` for `*/*` and for `type/*`.
-  #[inline]
+  #[inline(always)]
   pub const fn subtype(&self) -> Option<&'a str> {
     self.subtype
   }
@@ -1672,7 +1675,7 @@ impl<'a> MediaRange<'a> {
   ///
   /// RFC 9110 §12.4.2: "If no "q" parameter is present, the default weight is
   /// 1."
-  #[inline]
+  #[inline(always)]
   pub const fn weight(&self) -> Weight {
     self.weight
   }
@@ -1682,7 +1685,7 @@ impl<'a> MediaRange<'a> {
   /// RFC 9110 §12.5.1: "Recipients SHOULD process any parameter named "q" as
   /// weight, regardless of parameter ordering." *Any* means none of them is a
   /// range parameter, so none reaches this iterator.
-  #[inline]
+  #[inline(always)]
   pub fn params(&self) -> impl Iterator<Item = Result<(&'a [u8], ParamValue<'a>), ListError>> {
     MediaRangeParams(self.params.iter())
   }
@@ -1789,13 +1792,13 @@ fn try_accept_range_fast<'a>(
 ) -> Option<MediaRange<'a>> {
   let ty_start = *at;
   let cur = line.get(ty_start..)?;
-  let ty_len = scan_token_slice(cur);
+  let ty_len = scan_tchar_short(cur);
   if ty_len == 0 {
     return None;
   }
   let (_, after_ty) = cur.split_at_checked(ty_len)?;
   let after_slash = after_ty.strip_prefix(b"/")?;
-  let sub_len = scan_token_slice(after_slash);
+  let sub_len = scan_tchar_short(after_slash);
   if sub_len == 0 {
     return None;
   }
@@ -1817,8 +1820,7 @@ fn try_accept_range_fast<'a>(
     _ => (Some(raw_ty), Some(raw_sub)),
   };
 
-  let mut pos = skip_ows(line, sub_end);
-  match line.get(pos) {
+  let mut pos = match line.get(sub_end) {
     None => {
       *at = line.len();
       return Some(MediaRange {
@@ -1829,7 +1831,12 @@ fn try_accept_range_fast<'a>(
       });
     }
     Some(&b',') => {
-      *at = pos.saturating_add(1);
+      let next = sub_end.saturating_add(1);
+      *at = if line.get(next) == Some(&b' ') {
+        next.saturating_add(1)
+      } else {
+        next
+      };
       return Some(MediaRange {
         ty,
         subtype,
@@ -1837,9 +1844,39 @@ fn try_accept_range_fast<'a>(
         weight: Weight::ONE,
       });
     }
-    Some(&b';') => {}
+    Some(&b';') => sub_end,
+    Some(&b' ' | &b'\t') => {
+      let p = skip_ows(line, sub_end);
+      match line.get(p) {
+        None => {
+          *at = line.len();
+          return Some(MediaRange {
+            ty,
+            subtype,
+            params: ValidatedParams::EMPTY,
+            weight: Weight::ONE,
+          });
+        }
+        Some(&b',') => {
+          let next = p.saturating_add(1);
+          *at = if line.get(next) == Some(&b' ') {
+            next.saturating_add(1)
+          } else {
+            next
+          };
+          return Some(MediaRange {
+            ty,
+            subtype,
+            params: ValidatedParams::EMPTY,
+            weight: Weight::ONE,
+          });
+        }
+        Some(&b';') => p,
+        Some(_) => return None,
+      }
+    }
     Some(_) => return None,
-  }
+  };
 
   let params_start = pos.saturating_add(1);
   pos = params_start;
@@ -1879,7 +1916,7 @@ fn try_accept_range_fast<'a>(
       }
     }
 
-    let name_len = scan_token_slice(p_rest);
+    let name_len = scan_tchar_short(p_rest);
     if name_len == 0 {
       return None;
     }
@@ -1894,7 +1931,7 @@ fn try_accept_range_fast<'a>(
         QuotedScan::Open { .. } | QuotedScan::Invalid => return None,
       }
     } else {
-      let val_len = scan_token_slice(line.get(val_start..)?);
+      let val_len = scan_tchar_short(line.get(val_start..)?);
       if val_len == 0 {
         return None;
       }
@@ -1967,7 +2004,12 @@ fn try_accept_range_fast<'a>(
     ValidatedParams::unindexed(line.get(params_start..member_end))
   };
   *at = if line.get(member_end) == Some(&b',') {
-    member_end.saturating_add(1)
+    let next = member_end.saturating_add(1);
+    if line.get(next) == Some(&b' ') {
+      next.saturating_add(1)
+    } else {
+      next
+    }
   } else {
     member_end
   };
@@ -1977,6 +2019,14 @@ fn try_accept_range_fast<'a>(
     params,
     weight,
   })
+}
+
+/// Validates a full `Accept` field line as UTF-8 once per line, outlined so
+/// [`Accept::next`] stays free of `from_utf8` call-clobber spills on subsequent
+/// ranges of the same line.
+#[inline(never)]
+fn utf8_line(line: &[u8]) -> Option<&str> {
+  core::str::from_utf8(line).ok()
 }
 
 /// Walks an `Accept` field's ranges (RFC 9110 §12.5.1).
@@ -2084,7 +2134,7 @@ where
     }
     if let Some((line, at, fresh)) = self.members.try_fast_cursor() {
       if fresh {
-        self.line_str = core::str::from_utf8(line).ok();
+        self.line_str = utf8_line(line);
       }
       if let Some(range) = try_accept_range_fast(line, self.line_str, at) {
         return Some(Ok(range));
