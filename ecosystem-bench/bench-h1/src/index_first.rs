@@ -9,7 +9,8 @@ use bench_common::{
   varied::FALLBACK_1A,
 };
 use bench_h1_index::{
-  Storage, Tier, TierKind, parse_request, parse_request_at, parse_response,
+  RequestHead, ResponseHead, Storage, Tier, TierKind, parse_request, parse_request_at,
+  parse_response, parse_response_at,
   stages::{fields_only, index_only, index_only_at, line_only, masks_only, masks_only_at},
   variant::{Candidate, Variant},
 };
@@ -24,6 +25,18 @@ pub(crate) const VARIANT: &str = "index_first";
 #[inline(always)]
 pub(crate) fn walk_request<V: Variant>(input: &[u8], storage: &mut Storage) -> u64 {
   let head = parse_request::<V>(input, storage).expect("a head for the fast path");
+  sum_request(input, &head, storage)
+}
+
+/// The same on a tier of the caller's choice.
+#[inline(always)]
+pub(crate) fn walk_request_at<V: Variant>(tier: Tier, input: &[u8], storage: &mut Storage) -> u64 {
+  let head = parse_request_at::<V>(tier, input, storage).expect("a head for the fast path");
+  sum_request(input, &head, storage)
+}
+
+#[inline(always)]
+fn sum_request(input: &[u8], head: &RequestHead, storage: &Storage) -> u64 {
   let mut acc = head.end as u64 + head.method(input).len() as u64 + head.target(input).len() as u64;
   for span in storage.spans(head.fields) {
     let name = span.name_in(input).expect("a name inside the input");
@@ -36,6 +49,18 @@ pub(crate) fn walk_request<V: Variant>(input: &[u8], storage: &mut Storage) -> u
 #[inline(always)]
 pub(crate) fn walk_response<V: Variant>(input: &[u8], storage: &mut Storage) -> u64 {
   let head = parse_response::<V>(input, storage).expect("a head for the fast path");
+  sum_response(input, &head, storage)
+}
+
+/// The same on a tier of the caller's choice.
+#[inline(always)]
+pub(crate) fn walk_response_at<V: Variant>(tier: Tier, input: &[u8], storage: &mut Storage) -> u64 {
+  let head = parse_response_at::<V>(tier, input, storage).expect("a head for the fast path");
+  sum_response(input, &head, storage)
+}
+
+#[inline(always)]
+fn sum_response(input: &[u8], head: &ResponseHead, storage: &Storage) -> u64 {
   let mut acc = head.end as u64 + u64::from(head.code) + head.reason(input).len() as u64;
   for span in storage.spans(head.fields) {
     let name = span.name_in(input).expect("a name inside the input");
@@ -46,9 +71,14 @@ pub(crate) fn walk_response<V: Variant>(input: &[u8], storage: &mut Storage) -> 
 }
 
 pub(crate) fn check_request<V: Variant>(input: &[u8]) -> Result<(), String> {
+  check_request_at::<V>(Tier::current(), input)
+}
+
+pub(crate) fn check_request_at<V: Variant>(tier: Tier, input: &[u8]) -> Result<(), String> {
   let oracle = RequestOracle::from_wire(input.to_vec());
   let mut storage = Storage::new();
-  let head = parse_request::<V>(input, &mut storage).ok_or("the fast path refused the head")?;
+  let head =
+    parse_request_at::<V>(tier, input, &mut storage).ok_or("the fast path refused the head")?;
   if head.end != input.len()
     || head.method(input) != oracle.method.as_bytes()
     || head.target(input) != oracle.target.as_bytes()
@@ -66,9 +96,14 @@ pub(crate) fn check_request<V: Variant>(input: &[u8]) -> Result<(), String> {
 }
 
 pub(crate) fn check_response<V: Variant>(input: &[u8]) -> Result<(), String> {
+  check_response_at::<V>(Tier::current(), input)
+}
+
+pub(crate) fn check_response_at<V: Variant>(tier: Tier, input: &[u8]) -> Result<(), String> {
   let oracle = ResponseOracle::from_wire(input.to_vec());
   let mut storage = Storage::new();
-  let head = parse_response::<V>(input, &mut storage).ok_or("the fast path refused the head")?;
+  let head =
+    parse_response_at::<V>(tier, input, &mut storage).ok_or("the fast path refused the head")?;
   if head.end != input.len()
     || head.code != oracle.status
     || head.reason(input) != oracle.reason.as_bytes()

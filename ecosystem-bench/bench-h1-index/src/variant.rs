@@ -15,6 +15,9 @@ pub trait Variant: Copy + 'static {
   /// How many positions stage 1 writes for each block without a branch: 4, 6 or 8. A loop writes the
   /// others.
   const WRITES: usize = 8;
+  /// How many it writes for each half of a block instead: 3 or 4, or 0 for the whole block at once.
+  /// NEON always takes the whole block.
+  const HALVES: usize = 0;
   /// On AVX-512, how many positions one compression stores instead: 32 or 64, or 0 for the writes.
   const COMPRESSED: usize = 0;
   /// On AVX-512, whether every check of a line is made on masks, as in `mask_space`.
@@ -49,6 +52,8 @@ variants! {
   "base" => Base {}
   "6 writes" => SixWrites { WRITES: usize = 6 }
   "4 writes" => FourWrites { WRITES: usize = 4 }
+  "4 writes for each half" => Halves4 { HALVES: usize = 4 }
+  "3 writes for each half" => Halves3 { HALVES: usize = 3 }
   "one compression, 64 positions" => Compressed64 { COMPRESSED: usize = 64 }
   "one compression, 32 positions" => Compressed32 { COMPRESSED: usize = 32 }
   "checks on masks" => MaskSpace { MASK_SPACE: bool = true }
@@ -62,6 +67,7 @@ variants! {
   "candidate" => Candidate {
     OBS_TEXT: bool = true,
     WRITES: usize = 6,
+    HALVES: usize = 4,
     COMPRESSED: usize = 32,
     ONE_ADDITION: bool = true,
     STEP: usize = 32,
@@ -80,6 +86,10 @@ pub fn visit_all(kind: TierKind, visitor: &mut impl Visit) {
   visitor.visit::<Base>();
   visitor.visit::<SixWrites>();
   visitor.visit::<FourWrites>();
+  if kind != TierKind::Neon {
+    visitor.visit::<Halves4>();
+    visitor.visit::<Halves3>();
+  }
   if kind == TierKind::Avx512 {
     visitor.visit::<Compressed64>();
     visitor.visit::<Compressed32>();

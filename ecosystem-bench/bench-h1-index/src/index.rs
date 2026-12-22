@@ -197,12 +197,31 @@ fn flatten<S: Scanner, V: Variant, const STORE: bool>(
     }
     return Some(total as u32);
   }
-  match V::WRITES {
-    4 => write::<4>(kind, mask, base, out)?,
-    6 => write::<6>(kind, mask, base, out)?,
+  // aarch64 counts bits in a vector register. The second count costs it more than it gains.
+  let halves = if kind == TierKind::Neon { 0 } else { V::HALVES };
+  match (halves, V::WRITES) {
+    (4, _) => write_halves::<4>(kind, mask, base, out)?,
+    (3, _) => write_halves::<3>(kind, mask, base, out)?,
+    (_, 4) => write::<4>(kind, mask, base, out)?,
+    (_, 6) => write::<6>(kind, mask, base, out)?,
     _ => write::<8>(kind, mask, base, out)?,
   }
   Some(total as u32)
+}
+
+/// [`write`] for each half of the mask, the lower one first. Each position waits for the one before
+/// it, on Zen 3 for two cycles, and two short chains run side by side.
+#[inline(always)]
+fn write_halves<const N: usize>(
+  kind: TierKind,
+  mask: u64,
+  base: u32,
+  out: &mut [u16],
+) -> Option<()> {
+  let lower = mask & u64::from(u32::MAX);
+  write::<N>(kind, lower, base, out)?;
+  let out = out.get_mut(lower.count_ones() as usize..)?;
+  write::<N>(kind, mask >> 32, base + 32, out)
 }
 
 /// Writes `N` positions without a branch, and the others in a loop.

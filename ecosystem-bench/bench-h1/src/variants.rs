@@ -1,6 +1,8 @@
 //! Every variant of the index-first prototype on the fixed heads and on the varied ones. The rows
 //! differ from the base's in one thing each, and no other contender stands in their two groups.
 
+use std::hint::black_box;
+
 use bench_common::{
   BenchCase,
   fixtures::{
@@ -10,12 +12,13 @@ use bench_common::{
   varied::{self, Shape},
 };
 use bench_h1_index::{
-  Storage, Tier,
-  variant::{Variant, Visit, visit_all},
+  Storage, Tier, TierKind,
+  variant::{Candidate, Variant, Visit, visit_all},
 };
 
 use super::index_first::{
-  VARIANT, check_request, check_response, request_case, response_case, walk_request, walk_response,
+  VARIANT, check_request, check_request_at, check_response, check_response_at, request_case,
+  response_case, walk_request, walk_request_at, walk_response, walk_response_at,
 };
 
 struct Head {
@@ -32,11 +35,62 @@ struct Rows {
   cases: Vec<BenchCase>,
 }
 
+const FIXED: &str = "index_variants";
+const VARIED: &str = "index_variants_varied";
+
 impl Rows {
   fn add(&mut self, mut case: BenchCase, group: &'static str, name: &'static str) {
     case.meta.operation_group = group;
     case.meta.implementation = name;
     self.cases.push(case);
+  }
+
+  /// The candidate on the AVX2 tier of a CPU that has AVX-512: what the wider vectors are worth.
+  fn add_narrow(&mut self) {
+    let tier = Tier::current().at_most(TierKind::Avx2);
+    if Tier::current().kind() != TierKind::Avx512 || tier.kind() != TierKind::Avx2 {
+      return;
+    }
+    let name = "candidate on the AVX2 tier";
+    let mut cases = Vec::new();
+    for head in &self.requests {
+      let input = head.input;
+      let mut storage = Storage::new();
+      let mut case = request_case::<Candidate>(head.workload_id, head.workload_label, input);
+      case.check = Box::new(move || check_request_at::<Candidate>(tier, input));
+      case.run =
+        Box::new(move || walk_request_at::<Candidate>(tier, black_box(input), &mut storage));
+      cases.push((case, FIXED));
+    }
+    let head = &self.response;
+    let input = head.input;
+    let mut storage = Storage::new();
+    let mut case = response_case::<Candidate>(head.workload_id, head.workload_label, input);
+    case.check = Box::new(move || check_response_at::<Candidate>(tier, input));
+    case.run =
+      Box::new(move || walk_response_at::<Candidate>(tier, black_box(input), &mut storage));
+    cases.push((case, FIXED));
+    for shape in &self.varied_requests {
+      let mut storage = Storage::new();
+      let case = varied::case(
+        shape,
+        super::varied::fulmar(name, VARIANT),
+        move |head| check_request_at::<Candidate>(tier, head),
+        move |head| walk_request_at::<Candidate>(tier, head, &mut storage),
+      );
+      cases.push((case, VARIED));
+    }
+    let mut storage = Storage::new();
+    let case = varied::case(
+      &self.varied_responses,
+      super::varied::fulmar(name, VARIANT),
+      move |head| check_response_at::<Candidate>(tier, head),
+      move |head| walk_response_at::<Candidate>(tier, head, &mut storage),
+    );
+    cases.push((case, VARIED));
+    for (case, group) in cases {
+      self.add(case, group, name);
+    }
   }
 }
 
@@ -74,10 +128,10 @@ impl Visit for Rows {
       move |head| walk_response::<V>(head, &mut storage),
     ));
     for case in fixed {
-      self.add(case, "index_variants", V::NAME);
+      self.add(case, FIXED, V::NAME);
     }
     for case in on_varied {
-      self.add(case, "index_variants_varied", V::NAME);
+      self.add(case, VARIED, V::NAME);
     }
   }
 }
@@ -121,5 +175,6 @@ pub(crate) fn cases() -> Vec<BenchCase> {
     cases: Vec::new(),
   };
   visit_all(Tier::current().kind(), &mut rows);
+  rows.add_narrow();
   rows.cases
 }
