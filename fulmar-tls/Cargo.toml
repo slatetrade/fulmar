@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "The Sans-I/O TLS record layer of fulmar, on rustls 0.24. Empty so far."
+description = "The Sans-I/O TLS record layer of fulmar, on rustls 0.24."
 repository.workspace = true
 readme = "README.md"
 keywords = ["tls", "rustls", "sans-io", "no-std"]
@@ -31,6 +31,13 @@ tls-aws-lc-rs = [
 # The aws-lc-rs alias, as in fulmar-reactor and fulmar-compio.
 tls = ["tls-aws-lc-rs"]
 tracing = ["fulmar-trace/tracing", "rustls?/tracing"]
+# The harness for receive windows, for the tests of a crate that writes one.
+test-harness = ["std", "rustls"]
+# Internal: compiles `tests/no_panic.rs`.
+test-no-panic = ["std", "rustls"]
+# Internal, and must fail by design: one shim with a reachable panic, so that the
+# release build of `tests/no_panic.rs` cannot link. CI asserts the failure.
+test-no-panic-lie = ["test-no-panic"]
 
 [dependencies]
 fulmar-trace.workspace = true
@@ -42,6 +49,11 @@ rustls = { version = "=0.24.0-dev.4", default-features = false, optional = true 
 rustls-ring = { version = "=0.24.0-dev.3", default-features = false, optional = true }
 rustls-aws-lc-rs = { version = "=0.24.0-dev.4", default-features = false, optional = true }
 webpki-roots = { version = "1.0.12", optional = true }
+
+[dev-dependencies]
+no-panic = "0.1"
+proptest = "1"
+rcgen.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
