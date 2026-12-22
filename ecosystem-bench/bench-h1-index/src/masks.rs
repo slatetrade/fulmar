@@ -368,6 +368,13 @@ pub(crate) fn opaque(mut x: u64) -> u64 {
   x
 }
 
+/// Stores `x` by an instruction of its own: the compiler must not merge it with its neighbours.
+#[inline(always)]
+pub(crate) fn store_alone(slot: &mut u16, x: u16) {
+  // SAFETY: a `&mut u16` is aligned and valid for a write of two bytes.
+  unsafe { core::ptr::write_volatile(slot, x) }
+}
+
 /// The `N` bytes that begin at `at`, or the last `N` when fewer than that are left. The second value
 /// says how far to shift their masks right, so that bit 0 stands for the byte at `at`.
 ///

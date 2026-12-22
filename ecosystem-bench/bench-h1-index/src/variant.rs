@@ -1,5 +1,6 @@
 //! The variants of the parser that one build holds, so that one machine times them side by side. Each
-//! of them differs from [`Base`] in one thing, and [`Candidate`] in all that are to stay.
+//! of them differs from [`Base`] in one thing, and [`Candidate`] in all that are to stay. The last two
+//! are the candidate with one thing more.
 
 use memspan::TierKind;
 
@@ -24,6 +25,11 @@ pub trait Variant: Copy + 'static {
   const MASK_SPACE: bool = false;
   /// Whether a carry into a block joins the starts of its lines, so that one addition does for two.
   const ONE_ADDITION: bool = false;
+
+  /// Whether volatile stores keep the writes apart, and not an empty `asm!`. Miri can run them.
+  const VOLATILE: bool = false;
+  /// Whether each head starts with zeros in the index, as an array on the stack would have to.
+  const FRESH_INDEX: bool = false;
 
   /// How many bytes of the target and of `Host` one look-up takes: 16, 32 or 64. AVX-512 takes 64.
   const STEP: usize = 64;
@@ -76,12 +82,40 @@ variants! {
   }
 }
 
+/// The candidate's constants, each of which another variant may change.
+macro_rules! like_the_candidate {
+  ($name:literal => $variant:ident { $constant:ident: $type:ty = $value:expr }) => {
+    #[doc = $name]
+    #[derive(Clone, Copy, Debug)]
+    pub struct $variant;
+
+    impl Variant for $variant {
+      const NAME: &'static str = $name;
+      const OBS_TEXT: bool = Candidate::OBS_TEXT;
+      const TAB: bool = Candidate::TAB;
+      const WRITES: usize = Candidate::WRITES;
+      const HALVES: usize = Candidate::HALVES;
+      const COMPRESSED: usize = Candidate::COMPRESSED;
+      const MASK_SPACE: bool = Candidate::MASK_SPACE;
+      const ONE_ADDITION: bool = Candidate::ONE_ADDITION;
+      const STEP: usize = Candidate::STEP;
+      const TWO_LOADS: bool = Candidate::TWO_LOADS;
+      const FIRST_LETTER: bool = Candidate::FIRST_LETTER;
+      const $constant: $type = $value;
+    }
+  };
+}
+
+like_the_candidate! { "candidate with volatile stores" => CandidateVolatile { VOLATILE: bool = true } }
+like_the_candidate! { "candidate with a fresh index" => CandidateFresh { FRESH_INDEX: bool = true } }
+
 /// What to do with a variant.
 pub trait Visit {
   fn visit<V: Variant>(&mut self);
 }
 
-/// Visits every variant whose code on this tier is not the base's: the base first, the candidate last.
+/// Visits every variant whose code on this tier is not the base's: the base first, the candidate and
+/// what is made from it last.
 pub fn visit_all(kind: TierKind, visitor: &mut impl Visit) {
   visitor.visit::<Base>();
   visitor.visit::<SixWrites>();
@@ -104,4 +138,8 @@ pub fn visit_all(kind: TierKind, visitor: &mut impl Visit) {
   visitor.visit::<ObsText>();
   visitor.visit::<ObsTextAndTab>();
   visitor.visit::<Candidate>();
+  if kind != TierKind::Avx512 {
+    visitor.visit::<CandidateVolatile>();
+  }
+  visitor.visit::<CandidateFresh>();
 }

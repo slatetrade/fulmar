@@ -29,6 +29,9 @@ pub(crate) const SLOTS: usize = if mask_space::SLOTS > MAX_POSITIONS + MOST_AT_O
 };
 pub(crate) type Index = [u16; SLOTS];
 
+/// What the candidate needs of them: it writes at most 32 at once.
+pub(crate) const ENOUGH_SLOTS: usize = MAX_POSITIONS + 32;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Found {
   /// Where the head ends, its empty line included.
@@ -200,11 +203,11 @@ fn flatten<S: Scanner, V: Variant, const STORE: bool>(
   // aarch64 counts bits in a vector register. The second count costs it more than it gains.
   let halves = if kind == TierKind::Neon { 0 } else { V::HALVES };
   match (halves, V::WRITES) {
-    (4, _) => write_halves::<4>(kind, mask, base, out)?,
-    (3, _) => write_halves::<3>(kind, mask, base, out)?,
-    (_, 4) => write::<4>(kind, mask, base, out)?,
-    (_, 6) => write::<6>(kind, mask, base, out)?,
-    _ => write::<8>(kind, mask, base, out)?,
+    (4, _) => write_halves::<V, 4>(kind, mask, base, out)?,
+    (3, _) => write_halves::<V, 3>(kind, mask, base, out)?,
+    (_, 4) => write::<V, 4>(kind, mask, base, out)?,
+    (_, 6) => write::<V, 6>(kind, mask, base, out)?,
+    _ => write::<V, 8>(kind, mask, base, out)?,
   }
   Some(total as u32)
 }
@@ -212,29 +215,38 @@ fn flatten<S: Scanner, V: Variant, const STORE: bool>(
 /// [`write`] for each half of the mask, the lower one first. Each position waits for the one before
 /// it, on Zen 3 for two cycles, and two short chains run side by side.
 #[inline(always)]
-fn write_halves<const N: usize>(
+fn write_halves<V: Variant, const N: usize>(
   kind: TierKind,
   mask: u64,
   base: u32,
   out: &mut [u16],
 ) -> Option<()> {
   let lower = mask & u64::from(u32::MAX);
-  write::<N>(kind, lower, base, out)?;
+  write::<V, N>(kind, lower, base, out)?;
   let out = out.get_mut(lower.count_ones() as usize..)?;
-  write::<N>(kind, mask >> 32, base + 32, out)
+  write::<V, N>(kind, mask >> 32, base + 32, out)
 }
 
 /// Writes `N` positions without a branch, and the others in a loop.
 #[inline(always)]
-fn write<const N: usize>(kind: TierKind, mask: u64, base: u32, out: &mut [u16]) -> Option<()> {
+fn write<V: Variant, const N: usize>(
+  kind: TierKind,
+  mask: u64,
+  base: u32,
+  out: &mut [u16],
+) -> Option<()> {
   let mut mask = turned(kind, mask);
   for slot in out.first_chunk_mut::<N>()? {
-    let position = base + take_lowest(kind, &mut mask);
-    *slot = masks::opaque(u64::from(position)) as u16;
+    let position = base + take_lowest::<V>(kind, &mut mask);
+    if V::VOLATILE {
+      masks::store_alone(slot, position as u16);
+    } else {
+      *slot = masks::opaque(u64::from(position)) as u16;
+    }
   }
   let mut slots = out.iter_mut().skip(N);
   while mask != 0 {
-    *slots.next()? = (base + take_lowest(kind, &mut mask)) as u16;
+    *slots.next()? = (base + take_lowest::<V>(kind, &mut mask)) as u16;
   }
   Some(())
 }
@@ -252,14 +264,25 @@ fn turned(kind: TierKind, mask: u64) -> u64 {
 /// Takes the lowest bit out of a mask that `turned` has made. The answer is its number, and 64 once
 /// no bit is left.
 #[inline(always)]
-fn take_lowest(kind: TierKind, mask: &mut u64) -> u32 {
+fn take_lowest<V: Variant>(kind: TierKind, mask: &mut u64) -> u32 {
   if kind == TierKind::Neon {
     let number = mask.leading_zeros();
-    *mask = masks::opaque(*mask & !(1u64 << 63).wrapping_shr(number));
+    *mask = hidden::<V>(*mask & !(1u64 << 63).wrapping_shr(number));
     number
   } else {
     let number = mask.trailing_zeros();
-    *mask = masks::opaque(*mask & mask.wrapping_sub(1));
+    *mask = hidden::<V>(*mask & mask.wrapping_sub(1));
     number
+  }
+}
+
+/// What is left of a mask. The compiler may know which of its bits are gone only where volatile
+/// stores already keep it from storing the positions together.
+#[inline(always)]
+fn hidden<V: Variant>(mask: u64) -> u64 {
+  if V::VOLATILE {
+    mask
+  } else {
+    masks::opaque(mask)
   }
 }

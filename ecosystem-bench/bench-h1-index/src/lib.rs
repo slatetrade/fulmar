@@ -32,7 +32,7 @@ pub use memspan::{Tier, TierKind};
 pub use crate::fields::Span;
 use crate::{
   fields::{Keys, fields},
-  index::{Index, MAX_FIELDS, MAX_HEAD_BYTES, SLOTS, index},
+  index::{ENOUGH_SLOTS, Index, MAX_FIELDS, MAX_HEAD_BYTES, SLOTS, index},
   variant::Variant,
 };
 
@@ -227,6 +227,11 @@ fn first_stage<S: Scanner, V: Variant, const STORE: bool>(
   len: usize,
   out: &mut Index,
 ) -> Option<Lines> {
+  if V::FRESH_INDEX
+    && let Some(used) = out.first_chunk_mut::<ENOUGH_SLOTS>()
+  {
+    *used = [0; ENOUGH_SLOTS];
+  }
   if V::MASK_SPACE && scan.kind() == TierKind::Avx512 {
     let found = mask_space::index::<S, STORE>(scan, data, len, out)?;
     return Some(Lines {
