@@ -3929,7 +3929,7 @@ unsafe fn finish_strict_req_validation(
   cl_info: u64,
   te_info: u64,
   host_ok: bool,
-  cold_keys_out: *mut MaybeUninit<SlimKeys>,
+  cold_keys_out: *mut SlimKeys,
 ) -> RawStrictOut {
   let cl_cnt = (cl_info >> 32) as u8;
   let te_cnt = (te_info >> 32) as u8;
@@ -3952,11 +3952,11 @@ unsafe fn finish_strict_req_validation(
   }
   // SAFETY: Caller guarantees `cold_keys_out` is valid for one write.
   unsafe {
-    cold_keys_out.write(MaybeUninit::new(SlimKeys {
+    cold_keys_out.write(SlimKeys {
       host_info,
       cl_info,
       te_info,
-    }));
+    });
   }
   RawStrictOut::needs_validate(head_end, written, method_len, target_len, is_http10)
 }
@@ -3976,7 +3976,7 @@ unsafe fn finish_strict_resp_validation(
   req_method_head: bool,
   cl_info: u64,
   te_info: u64,
-  cold_keys_out: *mut MaybeUninit<SlimKeys>,
+  cold_keys_out: *mut SlimKeys,
 ) -> RawStrictOut {
   if req_method_head {
     return RawStrictOut::done(head_end, written, 0, 0, false);
@@ -3998,11 +3998,11 @@ unsafe fn finish_strict_resp_validation(
   }
   // SAFETY: Caller guarantees `cold_keys_out` is valid for one write.
   unsafe {
-    cold_keys_out.write(MaybeUninit::new(SlimKeys {
+    cold_keys_out.write(SlimKeys {
       host_info: 0,
       cl_info,
       te_info,
-    }));
+    });
   }
   RawStrictOut::needs_validate(head_end, written, 0, 0, false)
 }
@@ -4096,7 +4096,8 @@ mod simd_x86 {
 
   // ── Shared 16-byte SSE2 helpers (always compiled on x86_64) ─────────────────
 
-  #[inline(always)]
+  #[target_feature(enable = "sse2")]
+  #[inline]
   fn fc_cand_16_sse2(v: __m128i, sub1f: __m128i, del: __m128i, zero: __m128i) -> u32 {
     let lt20 = _mm_cmpeq_epi8(_mm_subs_epu8(v, sub1f), zero);
     let is7f = _mm_cmpeq_epi8(v, del);
@@ -4108,7 +4109,8 @@ mod simd_x86 {
   /// # Safety
   ///
   /// `cur <= end` and `cur..end` must be a valid readable byte range.
-  #[inline(always)]
+  #[target_feature(enable = "sse2")]
+  #[inline]
   unsafe fn scan_fc_sse2_ptr(
     mut cur: *const u8,
     end: *const u8,
@@ -4147,7 +4149,8 @@ mod simd_x86 {
   /// # Safety
   ///
   /// `cur <= end` and `cur..end` must be a valid readable byte range.
-  #[inline(always)]
+  #[target_feature(enable = "sse2")]
+  #[inline]
   unsafe fn scan_eol_sse2_ptr(
     mut cur: *const u8,
     end: *const u8,
@@ -4180,7 +4183,8 @@ mod simd_x86 {
   /// # Safety
   ///
   /// `cur <= end` and `cur..end` must be a valid readable byte range.
-  #[inline(always)]
+  #[target_feature(enable = "sse2")]
+  #[inline]
   unsafe fn scan_relaxed_origin_sse2_ptr(mut cur: *const u8, end: *const u8) -> *const u8 {
     let sp = _mm_set1_epi8(0x20);
     // SAFETY: `cur <= end`.
@@ -4218,13 +4222,14 @@ mod simd_x86 {
   /// `start` must be valid for `len <= MAX_SLOT_HEAD_BYTES` byte reads,
   /// `spans_ptr` must be valid for `cap` writes, and `cold_keys_out` must be
   /// valid for one write.
+  #[target_feature(enable = "sse2")]
   pub(super) unsafe fn parse_strict_sse2<const IS_RESPONSE: bool>(
     start: *const u8,
     len: usize,
     spans_ptr: *mut MaybeUninit<HeaderSpan>,
     cap: usize,
     req_method_head: bool,
-    cold_keys_out: *mut MaybeUninit<SlimKeys>,
+    cold_keys_out: *mut SlimKeys,
   ) -> RawStrictOut {
     // SAFETY: `start` is valid for `len` bytes.
     let end = unsafe { start.add(len) };
@@ -4418,6 +4423,7 @@ mod simd_x86 {
   ///
   /// `start` must be valid for `len <= MAX_SLOT_HEAD_BYTES` byte reads and
   /// `spans_ptr` must be valid for `cap` writes.
+  #[target_feature(enable = "sse2")]
   pub(super) unsafe fn parse_relaxed_sse2<const IS_RESPONSE: bool>(
     start: *const u8,
     len: usize,
@@ -4500,11 +4506,7 @@ mod simd_x86 {
 
       // Single-pass SIMD scan for `:` and `\r`/`\n` simultaneously.
       let mut cur = p;
-      let mut delim_ptr: *const u8 = end;
-      let mut eol_ptr: *const u8 = end;
-      let mut has_colon = false;
-
-      loop {
+      let (has_colon, delim_ptr, eol_ptr) = loop {
         // SAFETY: `cur <= end`.
         if unsafe { end.offset_from_unsigned(cur) } >= 16 {
           // SAFETY: `end - cur >= 16`.
@@ -4516,21 +4518,19 @@ mod simd_x86 {
           )) as u32;
           if (cm | em) != 0 {
             if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              has_colon = true;
               // SAFETY: `cm.trailing_zeros() < 16` and `cur + 16 <= end`.
-              delim_ptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              if em != 0 {
+              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
+              let eptr = if em != 0 {
                 // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
-                eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                unsafe { cur.add(em.trailing_zeros() as usize) }
               } else {
                 // SAFETY: `cur + 16 <= end`.
-                eol_ptr = unsafe { scan_eol_sse2_ptr(cur.add(16), end, cr_v, lf_v) };
-              }
-            } else {
-              // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
-              eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                unsafe { scan_eol_sse2_ptr(cur.add(16), end, cr_v, lf_v) }
+              };
+              break (true, dptr, eptr);
             }
-            break;
+            // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
+            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
           }
           // SAFETY: `cur + 16 <= end`.
           cur = unsafe { cur.add(16) };
@@ -4542,16 +4542,12 @@ mod simd_x86 {
           }
           // SAFETY: `hit < end`.
           if unsafe { *hit } == b':' {
-            has_colon = true;
-            delim_ptr = hit;
             // SAFETY: `hit + 1 <= end`.
-            eol_ptr = unsafe { scan_eol_scalar_ptr(hit.add(1), end) };
-          } else {
-            eol_ptr = hit;
+            break (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) });
           }
-          break;
+          break (false, end, hit);
         }
-      }
+      };
 
       if eol_ptr >= end {
         return RawRelaxedOut::partial();
@@ -4609,7 +4605,12 @@ mod simd_x86 {
   }
 
   /// Validates an outbound header slice using SSE2 (`x86_64` baseline / `no_std`).
-  pub(super) fn validate_outbound_sse2<P: OutboundPair>(
+  ///
+  /// # Safety
+  ///
+  /// Caller must ensure `sse2` is supported on this CPU.
+  #[target_feature(enable = "sse2")]
+  pub(super) unsafe fn validate_outbound_sse2<P: OutboundPair>(
     pairs: &[P],
   ) -> (Option<MalformedDetail>, usize) {
     let sub1f = _mm_set1_epi8(0x1F);
@@ -5033,7 +5034,7 @@ mod simd_x86 {
     spans_ptr: *mut MaybeUninit<HeaderSpan>,
     cap: usize,
     req_method_head: bool,
-    cold_keys_out: *mut MaybeUninit<SlimKeys>,
+    cold_keys_out: *mut SlimKeys,
   ) -> RawStrictOut {
     // SAFETY: `start` is valid for `len` bytes.
     let end = unsafe { start.add(len) };
@@ -5190,11 +5191,7 @@ mod simd_x86 {
 
       // Single-load fused `tchar+` + `field-content` step.
       let mut name_cur = p;
-      let mut delim_ptr: *const u8 = end;
-      let mut vec32_opt: Option<(*const u8, __m256i)> = None;
-      let mut vec16_opt: Option<(*const u8, __m128i)> = None;
-
-      loop {
+      let (delim_ptr, vec32_opt, vec16_opt) = loop {
         // SAFETY: `name_cur <= end`.
         let rem = unsafe { end.offset_from_unsigned(name_cur) };
         if rem >= 32 {
@@ -5203,9 +5200,11 @@ mod simd_x86 {
           let bad = nibble_bad_32_avx2(v, tchar256, hi256, mask0f256, zero256);
           if bad != 0 {
             // SAFETY: `bad.trailing_zeros() < 32` and `name_cur + 32 <= end`.
-            delim_ptr = unsafe { name_cur.add(bad.trailing_zeros() as usize) };
-            vec32_opt = Some((name_cur, v));
-            break;
+            break (
+              unsafe { name_cur.add(bad.trailing_zeros() as usize) },
+              Some((name_cur, v)),
+              None,
+            );
           }
           // SAFETY: `name_cur + 32 <= end`.
           name_cur = unsafe { name_cur.add(32) };
@@ -5215,18 +5214,23 @@ mod simd_x86 {
           let bad = nibble_bad_16_avx2(v, tchar128, hi128, mask0f128, zero128);
           if bad != 0 {
             // SAFETY: `bad.trailing_zeros() < 16` and `name_cur + 16 <= end`.
-            delim_ptr = unsafe { name_cur.add(bad.trailing_zeros() as usize) };
-            vec16_opt = Some((name_cur, v));
-            break;
+            break (
+              unsafe { name_cur.add(bad.trailing_zeros() as usize) },
+              None,
+              Some((name_cur, v)),
+            );
           }
           // SAFETY: `name_cur + 16 <= end`.
           name_cur = unsafe { name_cur.add(16) };
         } else {
           // SAFETY: `name_cur <= end`.
-          delim_ptr = unsafe { scan_lut_scalar_ptr(name_cur, end, &swar::TCHAR_LUT) };
-          break;
+          break (
+            unsafe { scan_lut_scalar_ptr(name_cur, end, &swar::TCHAR_LUT) },
+            None,
+            None,
+          );
         }
-      }
+      };
 
       if delim_ptr >= end {
         return RawStrictOut::partial();
@@ -5467,11 +5471,7 @@ mod simd_x86 {
       }
 
       let mut cur = p;
-      let mut delim_ptr: *const u8 = end;
-      let mut eol_ptr: *const u8 = end;
-      let mut has_colon = false;
-
-      loop {
+      let (has_colon, delim_ptr, eol_ptr) = loop {
         // SAFETY: `cur <= end`.
         let rem = unsafe { end.offset_from_unsigned(cur) };
         if rem >= 32 {
@@ -5484,22 +5484,19 @@ mod simd_x86 {
           )) as u32;
           if (cm | em) != 0 {
             if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              has_colon = true;
               // SAFETY: `cm.trailing_zeros() < 32` and `cur + 32 <= end`.
-              delim_ptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              if em != 0 {
+              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
+              let eptr = if em != 0 {
                 // SAFETY: `em.trailing_zeros() < 32` and `cur + 32 <= end`.
-                eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                unsafe { cur.add(em.trailing_zeros() as usize) }
               } else {
                 // SAFETY: `cur + 32 <= end`.
-                eol_ptr =
-                  unsafe { scan_eol_avx2_ptr(cur.add(32), end, cr256, cr128, lf256, lf128) };
-              }
-            } else {
-              // SAFETY: `em.trailing_zeros() < 32` and `cur + 32 <= end`.
-              eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                unsafe { scan_eol_avx2_ptr(cur.add(32), end, cr256, cr128, lf256, lf128) }
+              };
+              break (true, dptr, eptr);
             }
-            break;
+            // SAFETY: `em.trailing_zeros() < 32` and `cur + 32 <= end`.
+            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
           }
           // SAFETY: `cur + 32 <= end`.
           cur = unsafe { cur.add(32) };
@@ -5513,21 +5510,19 @@ mod simd_x86 {
           )) as u32;
           if (cm | em) != 0 {
             if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              has_colon = true;
               // SAFETY: `cm.trailing_zeros() < 16` and `cur + 16 <= end`.
-              delim_ptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              if em != 0 {
+              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
+              let eptr = if em != 0 {
                 // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
-                eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                unsafe { cur.add(em.trailing_zeros() as usize) }
               } else {
                 // SAFETY: `cur + 16 <= end`.
-                eol_ptr = unsafe { scan_eol_scalar_ptr(cur.add(16), end) };
-              }
-            } else {
-              // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
-              eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                unsafe { scan_eol_scalar_ptr(cur.add(16), end) }
+              };
+              break (true, dptr, eptr);
             }
-            break;
+            // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
+            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
           }
           // SAFETY: `cur + 16 <= end`.
           cur = unsafe { cur.add(16) };
@@ -5539,16 +5534,12 @@ mod simd_x86 {
           }
           // SAFETY: `hit < end`.
           if unsafe { *hit } == b':' {
-            has_colon = true;
-            delim_ptr = hit;
             // SAFETY: `hit + 1 <= end`.
-            eol_ptr = unsafe { scan_eol_scalar_ptr(hit.add(1), end) };
-          } else {
-            eol_ptr = hit;
+            break (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) });
           }
-          break;
+          break (false, end, hit);
         }
-      }
+      };
 
       if eol_ptr >= end {
         return RawRelaxedOut::partial();
@@ -6117,7 +6108,7 @@ mod simd_x86 {
     spans_ptr: *mut MaybeUninit<HeaderSpan>,
     cap: usize,
     req_method_head: bool,
-    cold_keys_out: *mut MaybeUninit<SlimKeys>,
+    cold_keys_out: *mut SlimKeys,
   ) -> RawStrictOut {
     // SAFETY: `start` is valid for `len` bytes.
     let end = unsafe { start.add(len) };
@@ -6279,12 +6270,7 @@ mod simd_x86 {
 
       // Single-load fused `tchar+` + `field-content` step (64B / 32B / 16B).
       let mut name_cur = p;
-      let mut delim_ptr: *const u8 = end;
-      let mut vec64_opt: Option<(*const u8, __m512i)> = None;
-      let mut vec32_opt: Option<(*const u8, __m256i)> = None;
-      let mut vec16_opt: Option<(*const u8, __m128i)> = None;
-
-      loop {
+      let (delim_ptr, vec64_opt, vec32_opt, vec16_opt) = loop {
         // SAFETY: `name_cur <= end`.
         let rem = unsafe { end.offset_from_unsigned(name_cur) };
         if rem >= 64 {
@@ -6293,9 +6279,12 @@ mod simd_x86 {
           let bad = nibble_bad_64_avx512(v, tchar512, hi512, mask0f512);
           if bad != 0 {
             // SAFETY: `bad.trailing_zeros() < 64` and `name_cur + 64 <= end`.
-            delim_ptr = unsafe { name_cur.add(bad.trailing_zeros() as usize) };
-            vec64_opt = Some((name_cur, v));
-            break;
+            break (
+              unsafe { name_cur.add(bad.trailing_zeros() as usize) },
+              Some((name_cur, v)),
+              None,
+              None,
+            );
           }
           // SAFETY: `name_cur + 64 <= end`.
           name_cur = unsafe { name_cur.add(64) };
@@ -6305,9 +6294,12 @@ mod simd_x86 {
           let bad = nibble_bad_32_avx512(v, tchar256, hi256, mask0f256);
           if bad != 0 {
             // SAFETY: `bad.trailing_zeros() < 32` and `name_cur + 32 <= end`.
-            delim_ptr = unsafe { name_cur.add(bad.trailing_zeros() as usize) };
-            vec32_opt = Some((name_cur, v));
-            break;
+            break (
+              unsafe { name_cur.add(bad.trailing_zeros() as usize) },
+              None,
+              Some((name_cur, v)),
+              None,
+            );
           }
           // SAFETY: `name_cur + 32 <= end`.
           name_cur = unsafe { name_cur.add(32) };
@@ -6317,18 +6309,25 @@ mod simd_x86 {
           let bad = nibble_bad_16_avx512(v, tchar128, hi128, mask0f128);
           if bad != 0 {
             // SAFETY: `bad.trailing_zeros() < 16` and `name_cur + 16 <= end`.
-            delim_ptr = unsafe { name_cur.add(bad.trailing_zeros() as usize) };
-            vec16_opt = Some((name_cur, v));
-            break;
+            break (
+              unsafe { name_cur.add(bad.trailing_zeros() as usize) },
+              None,
+              None,
+              Some((name_cur, v)),
+            );
           }
           // SAFETY: `name_cur + 16 <= end`.
           name_cur = unsafe { name_cur.add(16) };
         } else {
           // SAFETY: `name_cur <= end`.
-          delim_ptr = unsafe { scan_lut_scalar_ptr(name_cur, end, &swar::TCHAR_LUT) };
-          break;
+          break (
+            unsafe { scan_lut_scalar_ptr(name_cur, end, &swar::TCHAR_LUT) },
+            None,
+            None,
+            None,
+          );
         }
-      }
+      };
 
       if delim_ptr >= end {
         return RawStrictOut::partial();
@@ -6626,11 +6625,7 @@ mod simd_x86 {
       }
 
       let mut cur = p;
-      let mut delim_ptr: *const u8 = end;
-      let mut eol_ptr: *const u8 = end;
-      let mut has_colon = false;
-
-      loop {
+      let (has_colon, delim_ptr, eol_ptr) = loop {
         // SAFETY: `cur <= end`.
         let rem = unsafe { end.offset_from_unsigned(cur) };
         if rem >= 64 {
@@ -6640,23 +6635,21 @@ mod simd_x86 {
           let em = _mm512_cmpeq_epi8_mask(v, cr512) | _mm512_cmpeq_epi8_mask(v, lf512);
           if (cm | em) != 0 {
             if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              has_colon = true;
               // SAFETY: `cm.trailing_zeros() < 64` and `cur + 64 <= end`.
-              delim_ptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              if em != 0 {
+              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
+              let eptr = if em != 0 {
                 // SAFETY: `em.trailing_zeros() < 64` and `cur + 64 <= end`.
-                eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                unsafe { cur.add(em.trailing_zeros() as usize) }
               } else {
                 // SAFETY: `cur + 64 <= end`.
-                eol_ptr = unsafe {
+                unsafe {
                   scan_eol_avx512_ptr(cur.add(64), end, cr512, cr256, cr128, lf512, lf256, lf128)
-                };
-              }
-            } else {
-              // SAFETY: `em.trailing_zeros() < 64` and `cur + 64 <= end`.
-              eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                }
+              };
+              break (true, dptr, eptr);
             }
-            break;
+            // SAFETY: `em.trailing_zeros() < 64` and `cur + 64 <= end`.
+            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
           }
           // SAFETY: `cur + 64 <= end`.
           cur = unsafe { cur.add(64) };
@@ -6667,23 +6660,21 @@ mod simd_x86 {
           let em = _mm256_cmpeq_epi8_mask(v, cr256) | _mm256_cmpeq_epi8_mask(v, lf256);
           if (cm | em) != 0 {
             if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              has_colon = true;
               // SAFETY: `cm.trailing_zeros() < 32` and `cur + 32 <= end`.
-              delim_ptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              if em != 0 {
+              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
+              let eptr = if em != 0 {
                 // SAFETY: `em.trailing_zeros() < 32` and `cur + 32 <= end`.
-                eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                unsafe { cur.add(em.trailing_zeros() as usize) }
               } else {
                 // SAFETY: `cur + 32 <= end`.
-                eol_ptr = unsafe {
+                unsafe {
                   scan_eol_avx512_ptr(cur.add(32), end, cr512, cr256, cr128, lf512, lf256, lf128)
-                };
-              }
-            } else {
-              // SAFETY: `em.trailing_zeros() < 32` and `cur + 32 <= end`.
-              eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                }
+              };
+              break (true, dptr, eptr);
             }
-            break;
+            // SAFETY: `em.trailing_zeros() < 32` and `cur + 32 <= end`.
+            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
           }
           // SAFETY: `cur + 32 <= end`.
           cur = unsafe { cur.add(32) };
@@ -6694,21 +6685,19 @@ mod simd_x86 {
           let em = _mm_cmpeq_epi8_mask(v, cr128) | _mm_cmpeq_epi8_mask(v, lf128);
           if (cm | em) != 0 {
             if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              has_colon = true;
               // SAFETY: `cm.trailing_zeros() < 16` and `cur + 16 <= end`.
-              delim_ptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              if em != 0 {
+              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
+              let eptr = if em != 0 {
                 // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
-                eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                unsafe { cur.add(em.trailing_zeros() as usize) }
               } else {
                 // SAFETY: `cur + 16 <= end`.
-                eol_ptr = unsafe { scan_eol_scalar_ptr(cur.add(16), end) };
-              }
-            } else {
-              // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
-              eol_ptr = unsafe { cur.add(em.trailing_zeros() as usize) };
+                unsafe { scan_eol_scalar_ptr(cur.add(16), end) }
+              };
+              break (true, dptr, eptr);
             }
-            break;
+            // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
+            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
           }
           // SAFETY: `cur + 16 <= end`.
           cur = unsafe { cur.add(16) };
@@ -6720,16 +6709,12 @@ mod simd_x86 {
           }
           // SAFETY: `hit < end`.
           if unsafe { *hit } == b':' {
-            has_colon = true;
-            delim_ptr = hit;
             // SAFETY: `hit + 1 <= end`.
-            eol_ptr = unsafe { scan_eol_scalar_ptr(hit.add(1), end) };
-          } else {
-            eol_ptr = hit;
+            break (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) });
           }
-          break;
+          break (false, end, hit);
         }
-      }
+      };
 
       if eol_ptr >= end {
         return RawRelaxedOut::partial();
@@ -6914,7 +6899,8 @@ mod simd_neon {
 
   /// Packs a 16-lane `0x00`/`0xFF` NEON mask into 4 bits per byte (`u64`) on
   /// little-endian AArch64: lane `i` occupies nibble `4*i..4*i+4`.
-  #[inline(always)]
+  #[target_feature(enable = "neon")]
+  #[inline]
   fn neon_movemask_4bit(v: uint8x16_t) -> u64 {
     let narrowed = vshrn_n_u16::<4>(vreinterpretq_u16_u8(v));
     vget_lane_u64::<0>(vreinterpret_u64_u8(narrowed))
@@ -6922,7 +6908,8 @@ mod simd_neon {
 
   /// Returns a 4-bit-per-lane mask with nibble `i == 0xF` iff byte `i` of `v`
   /// is NOT in the character class described by `(lo_lut, hi_lut)`.
-  #[inline(always)]
+  #[target_feature(enable = "neon")]
+  #[inline]
   fn nibble_bad_16_neon(
     v: uint8x16_t,
     lo_lut: uint8x16_t,
@@ -6937,7 +6924,8 @@ mod simd_neon {
 
   /// Returns a `0x00`/`0xFF` vector marking candidate stop bytes
   /// (`b < 0x20 || b == 0x7F`; only `b'\t'` is a legal false positive).
-  #[inline(always)]
+  #[target_feature(enable = "neon")]
+  #[inline]
   fn fc_cand_vec_16_neon(v: uint8x16_t, sp: uint8x16_t, del: uint8x16_t) -> uint8x16_t {
     vorrq_u8(vcltq_u8(v, sp), vceqq_u8(v, del))
   }
@@ -6948,7 +6936,8 @@ mod simd_neon {
   /// # Safety
   ///
   /// `base` must be valid for 16 byte reads.
-  #[inline(always)]
+  #[target_feature(enable = "neon")]
+  #[inline]
   unsafe fn first_non_tab_neon(base: *const u8, mut cand_bits: u64) -> Option<*const u8> {
     while cand_bits != 0 {
       let lane = (cand_bits.trailing_zeros() >> 2) as usize;
@@ -6969,7 +6958,8 @@ mod simd_neon {
   /// # Safety
   ///
   /// `cur <= end` and `cur..end` must be a valid readable byte range.
-  #[inline(always)]
+  #[target_feature(enable = "neon")]
+  #[inline]
   unsafe fn scan_nibble_neon_ptr(
     mut cur: *const u8,
     end: *const u8,
@@ -7006,7 +6996,8 @@ mod simd_neon {
   /// # Safety
   ///
   /// `cur <= end` and `cur..end` must be a valid readable byte range.
-  #[inline(always)]
+  #[target_feature(enable = "neon")]
+  #[inline]
   unsafe fn scan_fc_neon_ptr(
     mut cur: *const u8,
     end: *const u8,
@@ -7117,7 +7108,8 @@ mod simd_neon {
   /// # Safety
   ///
   /// `cur <= end` and `cur..end` must be a valid readable byte range.
-  #[inline(always)]
+  #[target_feature(enable = "neon")]
+  #[inline]
   unsafe fn scan_eol_neon_ptr(
     mut cur: *const u8,
     end: *const u8,
@@ -7211,7 +7203,8 @@ mod simd_neon {
   /// # Safety
   ///
   /// `host_ptr..host_ptr+host_len` must lie within `host_ptr..buf_end`.
-  #[inline(always)]
+  #[target_feature(enable = "neon")]
+  #[inline]
   unsafe fn validate_host_in_buf_neon(
     host_ptr: *const u8,
     host_len: usize,
@@ -7317,6 +7310,7 @@ mod simd_neon {
     true
   }
 
+  #[target_feature(enable = "neon")]
   pub(super) unsafe fn scan_origin_neon(cur: *const u8, end: *const u8) -> *const u8 {
     // SAFETY: Both LUTs are 16-byte static arrays.
     let (hi_lut, orig_lo) = unsafe {
@@ -7330,6 +7324,7 @@ mod simd_neon {
     unsafe { scan_nibble_neon_ptr(cur, end, orig_lo, hi_lut, mask_0f, &swar::ORIGIN_FAST_LUT) }
   }
 
+  #[target_feature(enable = "neon")]
   pub(super) unsafe fn validate_host_neon(
     host_ptr: *const u8,
     host_len: usize,
@@ -7351,13 +7346,14 @@ mod simd_neon {
   /// `start` must be valid for `len <= MAX_SLOT_HEAD_BYTES` byte reads,
   /// `spans_ptr` must be valid for `cap` writes, and `cold_keys_out` must be
   /// valid for one write.
+  #[target_feature(enable = "neon")]
   pub(super) unsafe fn parse_strict_neon<const IS_RESPONSE: bool>(
     start: *const u8,
     len: usize,
     spans_ptr: *mut MaybeUninit<HeaderSpan>,
     cap: usize,
     req_method_head: bool,
-    cold_keys_out: *mut MaybeUninit<SlimKeys>,
+    cold_keys_out: *mut SlimKeys,
   ) -> RawStrictOut {
     // SAFETY: `start` is valid for `len` bytes.
     let end = unsafe { start.add(len) };
@@ -7499,10 +7495,7 @@ mod simd_neon {
 
       // Single-load 16B NEON `tchar+` scan preserving the vector containing `:`.
       let mut name_cur = p;
-      let mut delim_ptr: *const u8 = end;
-      let mut vec16_opt: Option<(*const u8, uint8x16_t)> = None;
-
-      loop {
+      let (delim_ptr, vec16_opt) = loop {
         // SAFETY: `name_cur <= end`.
         if unsafe { end.offset_from_unsigned(name_cur) } >= 16 {
           // SAFETY: `end - name_cur >= 16`.
@@ -7510,18 +7503,21 @@ mod simd_neon {
           let bad = nibble_bad_16_neon(v, tchar_lo, hi_lut, mask_0f);
           if bad != 0 {
             // SAFETY: `(bad.trailing_zeros() >> 2) < 16` and `name_cur + 16 <= end`.
-            delim_ptr = unsafe { name_cur.add((bad.trailing_zeros() >> 2) as usize) };
-            vec16_opt = Some((name_cur, v));
-            break;
+            break (
+              unsafe { name_cur.add((bad.trailing_zeros() >> 2) as usize) },
+              Some((name_cur, v)),
+            );
           }
           // SAFETY: `name_cur + 16 <= end`.
           name_cur = unsafe { name_cur.add(16) };
         } else {
           // SAFETY: `name_cur <= end`.
-          delim_ptr = unsafe { scan_lut_scalar_ptr(name_cur, end, &swar::TCHAR_LUT) };
-          break;
+          break (
+            unsafe { scan_lut_scalar_ptr(name_cur, end, &swar::TCHAR_LUT) },
+            None,
+          );
         }
-      }
+      };
 
       if delim_ptr >= end {
         return RawStrictOut::partial();
@@ -7621,6 +7617,7 @@ mod simd_neon {
   ///
   /// `start` must be valid for `len <= MAX_SLOT_HEAD_BYTES` byte reads and
   /// `spans_ptr` must be valid for `cap` writes.
+  #[target_feature(enable = "neon")]
   pub(super) unsafe fn parse_relaxed_neon<const IS_RESPONSE: bool>(
     start: *const u8,
     len: usize,
@@ -7732,11 +7729,7 @@ mod simd_neon {
       }
 
       let mut cur = p;
-      let mut delim_ptr: *const u8 = end;
-      let mut eol_ptr: *const u8 = end;
-      let mut has_colon = false;
-
-      loop {
+      let (has_colon, delim_ptr, eol_ptr) = loop {
         // SAFETY: `cur <= end`.
         if unsafe { end.offset_from_unsigned(cur) } >= 16 {
           // SAFETY: `end - cur >= 16`.
@@ -7748,21 +7741,21 @@ mod simd_neon {
             let cm = neon_movemask_4bit(eq_colon);
             let em = neon_movemask_4bit(eq_eol);
             if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              has_colon = true;
               // SAFETY: `(cm.trailing_zeros() >> 2) < 16` and `cur + 16 <= end`.
-              delim_ptr = unsafe { cur.add((cm.trailing_zeros() >> 2) as usize) };
-              if em != 0 {
+              let dptr = unsafe { cur.add((cm.trailing_zeros() >> 2) as usize) };
+              let eptr = if em != 0 {
                 // SAFETY: `(em.trailing_zeros() >> 2) < 16` and `cur + 16 <= end`.
-                eol_ptr = unsafe { cur.add((em.trailing_zeros() >> 2) as usize) };
+                unsafe { cur.add((em.trailing_zeros() >> 2) as usize) }
               } else {
                 // SAFETY: `cur + 16 <= end`.
-                eol_ptr = unsafe { scan_eol_neon_ptr(cur.add(16), end, cr_v, lf_v) };
-              }
-            } else {
-              // SAFETY: `(em.trailing_zeros() >> 2) < 16` and `cur + 16 <= end`.
-              eol_ptr = unsafe { cur.add((em.trailing_zeros() >> 2) as usize) };
+                unsafe { scan_eol_neon_ptr(cur.add(16), end, cr_v, lf_v) }
+              };
+              break (true, dptr, eptr);
             }
-            break;
+            // SAFETY: `(em.trailing_zeros() >> 2) < 16` and `cur + 16 <= end`.
+            break (false, end, unsafe {
+              cur.add((em.trailing_zeros() >> 2) as usize)
+            });
           }
           // SAFETY: `cur + 16 <= end`.
           cur = unsafe { cur.add(16) };
@@ -7774,16 +7767,12 @@ mod simd_neon {
           }
           // SAFETY: `hit < end`.
           if unsafe { *hit } == b':' {
-            has_colon = true;
-            delim_ptr = hit;
             // SAFETY: `hit + 1 <= end`.
-            eol_ptr = unsafe { scan_eol_scalar_ptr(hit.add(1), end) };
-          } else {
-            eol_ptr = hit;
+            break (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) });
           }
-          break;
+          break (false, end, hit);
         }
-      }
+      };
 
       if eol_ptr >= end {
         return RawRelaxedOut::partial();
@@ -7842,7 +7831,12 @@ mod simd_neon {
 
   /// Validates an outbound header slice in one NEON pass with zero `memspan`
   /// dispatch overhead and adaptive 16B -> 64B value scanning.
-  pub(super) fn validate_outbound_neon<P: OutboundPair>(
+  ///
+  /// # Safety
+  ///
+  /// Caller must ensure `neon` is supported on this CPU.
+  #[target_feature(enable = "neon")]
+  pub(super) unsafe fn validate_outbound_neon<P: OutboundPair>(
     pairs: &[P],
   ) -> (Option<MalformedDetail>, usize) {
     // SAFETY: Both LUTs are 16-byte static arrays.
@@ -7946,7 +7940,7 @@ mod simd_swar {
     spans_ptr: *mut MaybeUninit<HeaderSpan>,
     cap: usize,
     req_method_head: bool,
-    cold_keys_out: *mut MaybeUninit<SlimKeys>,
+    cold_keys_out: *mut SlimKeys,
   ) -> RawStrictOut {
     // SAFETY: `start` is valid for `len` bytes.
     let end = unsafe { start.add(len) };
@@ -8468,7 +8462,8 @@ fn validate_outbound_slice_dispatch<P: OutboundPair>(
         _ => {}
       }
     }
-    simd_x86::validate_outbound_sse2(pairs)
+    // SAFETY: `target_feature = "sse2"` is guaranteed by the enclosing `cfg`.
+    unsafe { simd_x86::validate_outbound_sse2(pairs) }
   }
   #[cfg(all(
     target_arch = "aarch64",
@@ -8477,7 +8472,8 @@ fn validate_outbound_slice_dispatch<P: OutboundPair>(
     not(miri)
   ))]
   {
-    simd_neon::validate_outbound_neon(pairs)
+    // SAFETY: `target_feature = "neon"` is guaranteed by the enclosing `cfg`.
+    unsafe { simd_neon::validate_outbound_neon(pairs) }
   }
   #[cfg(any(
     miri,
@@ -8509,7 +8505,7 @@ unsafe fn dispatch_strict_kernel<const IS_RESPONSE: bool>(
   spans_ptr: *mut MaybeUninit<HeaderSpan>,
   cap: usize,
   req_method_head: bool,
-  cold_keys_out: *mut MaybeUninit<SlimKeys>,
+  cold_keys_out: *mut SlimKeys,
 ) -> RawStrictOut {
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
   {
