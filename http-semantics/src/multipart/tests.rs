@@ -4117,3 +4117,58 @@ mod heap {
     run(bytewise(body));
   }
 }
+
+#[test]
+fn swar_find_crlf_has_no_cross_lane_borrow_false_positives() {
+  // `\r` (0x0D) followed by 0x0C (whose XOR with 0x0D is 0x01) followed by `\n`
+  // triggers a false positive in borrow-propagating SWAR `(x - 1) & !x & 0x80`
+  // masks; `eq_mask_exact` must reject it at every alignment and still find
+  // true `\r\n` pairs straddling 8-byte chunk boundaries.
+  for align in 0usize..16 {
+    let mut buf = [b'x'; 40];
+    buf[align] = b'\r';
+    buf[align + 1] = 0x0C;
+    buf[align + 2] = b'\n';
+    assert_eq!(
+      find_crlf_swar(&buf[..align + 12]),
+      None,
+      "false positive at align={align}"
+    );
+    // Place a true CRLF after the decoy across chunk and tail boundaries.
+    for true_at in [align + 3, align + 7, align + 8, align + 15, align + 16] {
+      buf[true_at] = b'\r';
+      buf[true_at + 1] = b'\n';
+      assert_eq!(
+        find_crlf_swar(&buf[..true_at + 4]),
+        Some(true_at),
+        "align={align} true_at={true_at}"
+      );
+      buf[true_at] = b'x';
+      buf[true_at + 1] = b'x';
+    }
+  }
+
+  // Trailing lone CR and `\r\n` straddling the 64-byte prefix probe boundary
+  // must frame identically when split at any chunk boundary.
+  let mut body = [b'a'; 200];
+  let prefix = b"--B\r\n\r\n";
+  body[..prefix.len()].copy_from_slice(prefix);
+  // Put a lone CR right at byte 63 of content (offset `prefix.len() + 63`)
+  // followed by `\n--B--\r\n`.
+  let cr_at = prefix.len() + 63;
+  let close = b"\r\n--B--\r\n";
+  body[cr_at..cr_at + close.len()].copy_from_slice(close);
+  let slice = &body[..cr_at + close.len()];
+  let whole = fold_whole(b"B", 64, slice);
+  assert_eq!(whole.content(0).len(), 63);
+  let mut held = Buf::new();
+  let mut fold = Fold::new();
+  for cut in [cr_at, cr_at + 1, cr_at + 2, cr_at + 3] {
+    let mut framer = Framer::new(b"B", 64).unwrap();
+    fold_contiguous(&mut framer, slice, &[cut], &mut held, &mut fold);
+    fold.assert_same(&whole, format_args!("contiguous cut at {cut}"));
+    let mut discontig = Framer::with_scratch(b"B", [0u8; 64], 64).unwrap();
+    fold_discontiguous(&mut discontig, slice, &[cut], &mut fold);
+    fold.assert_same(&whole, format_args!("discontiguous cut at {cut}"));
+  }
+}
