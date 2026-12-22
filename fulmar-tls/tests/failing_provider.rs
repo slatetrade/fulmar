@@ -300,7 +300,7 @@ fn a_failure_inside_a_handshake_leaves_nothing() {
   }
 }
 
-/// The one case that nobody can see from outside: the record looks sealed, and
+/// A case that nobody can see from outside: the record looks sealed, and
 /// the alert behind it is. The documentation of `RecordIo::client` puts it on the
 /// provider. When this test fails, that paragraph can go.
 #[test]
