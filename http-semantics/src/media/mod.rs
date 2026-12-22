@@ -73,9 +73,10 @@
 //! been.
 
 use crate::grammar::{
-  ListError, ListMember, ParamIter, ParamSyntax, ParamValue, ParameterisedList, QuotedScan,
-  SingletonError, ValuelessParameter, is_token, parameterised_list_raw, scan_quoted,
-  singleton_member, skip_ows, token_end,
+  FAST_DONE, FAST_MAX_LEN, FastCount, FastParamSpan, ListError, ListMember, ParamIter, ParamSyntax,
+  ParamValue, ParameterisedList, QuotedScan, SingletonError, ValidatedParams, ValuelessParameter,
+  is_token, parameterised_list_raw, scan_quoted, scan_token_slice, singleton_member, skip_ows,
+  skip_ows_slice,
 };
 
 /// The `parameter` production RFC 9110 §8.3.1's `media-type` carries.
@@ -303,21 +304,31 @@ pub(crate) const fn ascii(bytes: &[u8]) -> &str {
 /// [`eq_ignore_ascii`](crate::grammar::eq_ignore_ascii) or
 /// `str::eq_ignore_ascii_case`, and walks [`params`](Self::params) itself under
 /// whatever rule its own field defines. That is a question a caller can state.
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 pub struct MediaType<'a> {
-  ty: &'a [u8],
-  subtype: &'a [u8],
+  ty: &'a str,
+  subtype: &'a str,
   params: MediaParams<'a>,
+}
+
+impl core::fmt::Debug for MediaType<'_> {
+  /// Formats the media type's byte tokens and parameter section.
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("MediaType")
+      .field("ty", &self.ty.as_bytes())
+      .field("subtype", &self.subtype.as_bytes())
+      .field("params", &self.params)
+      .finish()
+  }
 }
 
 /// A media type's parameter section, kept with the grammar it is spelled in.
 ///
-/// Not a `&[u8]` and a flag: the HTTP arm carries a whole [`ListMember`],
-/// because that is what §5.6.6's walk needs to resume — the parameters' bytes
-/// and what became of a quoted-string still open when the member's first field
-/// line ended. The MIME arm needs neither, since RFC 2045 §5.1's `content` is
-/// one field's value and this crate refuses a body part's folded field before a
-/// media type is read out of it.
+/// Not a `&[u8]` and a flag: the HTTP arm carries validated single-line
+/// §5.6.6 parameter spans (or an unindexed validated slice), while the MIME
+/// arm keeps everything the value had left after its `subtype`, since RFC 2045
+/// §5.1's `content` is one field's value and this crate refuses a body part's
+/// folded field before a media type is read out of it.
 ///
 /// No `PartialEq`: this discriminant records which grammar spelled the
 /// parameters, so a derive here makes a §8.3.1-parsed `text/plain` compare
@@ -326,7 +337,7 @@ pub struct MediaType<'a> {
 enum MediaParams<'a> {
   /// RFC 9110 §5.6.6's `*( OWS ";" OWS [ parameter ] )`, as [`media_type`] read
   /// it.
-  Http(ListMember<'a>),
+  Http(ValidatedParams<'a>),
   /// RFC 2045 §5.1's `*(";" parameter)` under RFC 822's structured-field
   /// lexing, as `mime_content_type` read it: everything the value had left
   /// after its `subtype`.
@@ -391,13 +402,13 @@ impl<'a> MediaType<'a> {
   /// TeXt are all equivalent top-level media types."
   #[inline]
   pub const fn ty(&self) -> &'a str {
-    ascii(self.ty)
+    self.ty
   }
 
   /// The `subtype` token, compared case-insensitively for the same reason.
   #[inline]
   pub const fn subtype(&self) -> &'a str {
-    ascii(self.subtype)
+    self.subtype
   }
 
   /// Every parameter, in wire order — including one named `q`, which carries no
@@ -409,7 +420,7 @@ impl<'a> MediaType<'a> {
   #[inline]
   pub const fn params(&self) -> MediaTypeParams<'a> {
     MediaTypeParams(match self.params {
-      MediaParams::Http(member) => MediaTypeParamsInner::Http(member.params()),
+      MediaParams::Http(params) => MediaTypeParamsInner::Http(params.iter()),
       MediaParams::Mime(params) => MediaTypeParamsInner::Mime(MimeParams::new(params)),
     })
   }
@@ -431,8 +442,8 @@ impl<'a> MediaType<'a> {
   #[inline]
   pub(crate) const fn from_mime_parts(ty: &'a [u8], subtype: &'a [u8], params: &'a [u8]) -> Self {
     Self {
-      ty,
-      subtype,
+      ty: ascii(ty),
+      subtype: ascii(subtype),
       params: MediaParams::Mime(params),
     }
   }
@@ -441,88 +452,181 @@ impl<'a> MediaType<'a> {
 /// Single-pass fast path for valid RFC 9110 §8.3.1 `Content-Type` values.
 ///
 /// Validates `type/subtype` and any `;`-separated `token=token` or
-/// `token=quoted-string` parameters in one forward scan without intermediate
-/// comma prescans or solidus rescans. Returns `None` on any comma or malformed
-/// grammar construct so `media_type` falls back to `singleton_member` with
-/// identical error precedence.
+/// `token=quoted-string` parameters in one forward scan, recording up to two
+/// pre-parsed parameter spans inline so [`MediaType::params`] yields common
+/// 0/1/2-parameter values without rescanning. Returns `None` on any comma or
+/// malformed grammar construct so [`media_type`] falls back to
+/// `singleton_member` with identical error precedence.
 #[inline]
 fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
-  let ty_start = skip_ows(value, 0);
-  let ty_end = token_end(value, ty_start)?;
-  if value.get(ty_end) != Some(&b'/') {
+  let cur = if matches!(value.first(), Some(b' ' | b'\t')) {
+    skip_ows_slice(value)
+  } else {
+    value
+  };
+  let ty_len = scan_token_slice(cur);
+  if ty_len == 0 {
     return None;
   }
-  let sub_start = ty_end.saturating_add(1);
-  let sub_end = token_end(value, sub_start)?;
-  let ty = value.get(ty_start..ty_end)?;
-  let subtype = value.get(sub_start..sub_end)?;
-  let name = value.get(ty_start..sub_end)?;
+  let (_, after_ty) = cur.split_at_checked(ty_len)?;
+  let after_slash = after_ty.strip_prefix(b"/")?;
+  let sub_len = scan_token_slice(after_slash);
+  if sub_len == 0 {
+    return None;
+  }
+  let name_len = ty_len.saturating_add(1).saturating_add(sub_len);
+  let (name_bytes, mut rest) = cur.split_at_checked(name_len)?;
+  let name_str = core::str::from_utf8(name_bytes).ok()?;
+  let (ty, slash_sub) = name_str.split_at_checked(ty_len)?;
+  let subtype = slash_sub.get(1..)?;
 
-  let mut pos = skip_ows(value, sub_end);
-  if pos == value.len() {
+  if rest.is_empty() {
     return Some(MediaType {
       ty,
       subtype,
-      params: MediaParams::Http(ListMember::from_validated(
-        name,
-        None,
-        MEDIA_PARAMETERS,
-        MEDIA_VALUELESS,
-      )),
+      params: MediaParams::Http(ValidatedParams::EMPTY),
     });
   }
-  if value.get(pos) != Some(&b';') {
-    return None;
+  if matches!(rest.first(), Some(b' ' | b'\t')) {
+    rest = skip_ows_slice(rest);
+    if rest.is_empty() {
+      return Some(MediaType {
+        ty,
+        subtype,
+        params: MediaParams::Http(ValidatedParams::EMPTY),
+      });
+    }
   }
+  let params = rest.strip_prefix(b";")?;
 
-  let params_start = pos.saturating_add(1);
-  let mut has_param = false;
+  let can_index = params.len() <= FAST_MAX_LEN;
+  let mut s0 = FastParamSpan::EMPTY;
+  let mut s1 = FastParamSpan::EMPTY;
+  let mut count = FastCount::Zero;
+  let mut quoted_mask = 0u8;
+  let mut tail_at = FAST_DONE;
+  let mut has_any = false;
+  let mut pos = 0usize;
+
   loop {
-    let p_start = skip_ows(value, pos.saturating_add(1));
-    match value.get(p_start) {
+    let p_start = skip_ows(params, pos);
+    match params.get(p_start) {
       None => break,
       Some(&b';') => {
-        pos = p_start;
+        pos = p_start.saturating_add(1);
         continue;
       }
       Some(_) => {}
     }
-    let name_end = token_end(value, p_start)?;
-    if value.get(name_end) != Some(&b'=') {
+    let name_len = scan_token_slice(params.get(p_start..)?);
+    if name_len == 0 {
+      return None;
+    }
+    let name_end = p_start.saturating_add(name_len);
+    if params.get(name_end) != Some(&b'=') {
       return None;
     }
     let val_start = name_end.saturating_add(1);
-    let val_end = if value.get(val_start) == Some(&b'"') {
-      match scan_quoted(value, val_start.saturating_add(1), false) {
-        QuotedScan::Closed(qend) => qend,
+    let (val_end_stored, after_val, is_quoted) = if params.get(val_start) == Some(&b'"') {
+      match scan_quoted(params, val_start.saturating_add(1), false) {
+        QuotedScan::Closed(qend) => (qend.saturating_sub(1), qend, true),
         QuotedScan::Open { .. } | QuotedScan::Invalid => return None,
       }
     } else {
-      token_end(value, val_start)?
+      let val_len = scan_token_slice(params.get(val_start..)?);
+      if val_len == 0 {
+        return None;
+      }
+      let end = val_start.saturating_add(val_len);
+      (end, end, false)
     };
-    has_param = true;
-    pos = skip_ows(value, val_end);
-    match value.get(pos) {
+
+    has_any = true;
+    if can_index {
+      match count {
+        FastCount::Zero => {
+          s0 = FastParamSpan {
+            name_start: u16::try_from(p_start).unwrap_or(0),
+            name_end: u16::try_from(name_end).unwrap_or(0),
+            val_end: u16::try_from(val_end_stored).unwrap_or(0),
+          };
+          if is_quoted {
+            quoted_mask |= 1;
+          }
+          count = FastCount::One;
+        }
+        FastCount::One => {
+          s1 = FastParamSpan {
+            name_start: u16::try_from(p_start).unwrap_or(0),
+            name_end: u16::try_from(name_end).unwrap_or(0),
+            val_end: u16::try_from(val_end_stored).unwrap_or(0),
+          };
+          if is_quoted {
+            quoted_mask |= 2;
+          }
+          count = FastCount::Two;
+        }
+        FastCount::Two => {
+          if tail_at == FAST_DONE {
+            tail_at = u16::try_from(p_start).unwrap_or(0);
+          }
+        }
+      }
+    }
+
+    pos = skip_ows(params, after_val);
+    match params.get(pos) {
       None => break,
-      Some(&b';') => {}
+      Some(&b';') => {
+        pos = pos.saturating_add(1);
+      }
       Some(_) => return None,
     }
   }
 
-  let params = if has_param {
-    value.get(params_start..)
+  let validated = if !has_any {
+    ValidatedParams::EMPTY
+  } else if can_index {
+    ValidatedParams {
+      params,
+      spans: [s0, s1],
+      tail_at,
+      count,
+      quoted_mask,
+    }
   } else {
-    None
+    ValidatedParams::unindexed(Some(params))
   };
   Some(MediaType {
     ty,
     subtype,
-    params: MediaParams::Http(ListMember::from_validated(
-      name,
-      params,
-      MEDIA_PARAMETERS,
-      MEDIA_VALUELESS,
-    )),
+    params: MediaParams::Http(validated),
+  })
+}
+
+/// Cold fallback for [`media_type`] when the single-pass fast path rejects the
+/// input, preserving `singleton_member`'s exact error precedence.
+#[cold]
+#[inline(never)]
+fn media_type_slow(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
+  let ((ty, subtype), member) = singleton_member(
+    value,
+    |name| {
+      let (ty, subtype) = split_solidus(name)?;
+      (is_token(ty) && is_token(subtype)).then_some((ty, subtype))
+    },
+    MEDIA_PARAMETERS,
+    MEDIA_VALUELESS,
+  )
+  .map_err(|e| match e {
+    SingletonError::BareComma => MediaError::NotASingleton,
+    SingletonError::BadName => MediaError::NotAMediaType,
+    SingletonError::Param(other) => MediaError::from(other),
+  })?;
+  Ok(MediaType {
+    ty: ascii(ty),
+    subtype: ascii(subtype),
+    params: MediaParams::Http(ValidatedParams::unindexed(member.raw_params())),
   })
 }
 
@@ -547,29 +651,12 @@ fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
 /// RFC 9110 §5.2 join between field LINES to span, and a value walked as a
 /// single line has no second line to join with — [`accept`], which walks a
 /// field's several lines, is where it is reachable.
+#[inline]
 pub fn media_type(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
   if let Some(mt) = try_media_type_fast(value) {
     return Ok(mt);
   }
-  let ((ty, subtype), member) = singleton_member(
-    value,
-    |name| {
-      let (ty, subtype) = split_solidus(name)?;
-      (is_token(ty) && is_token(subtype)).then_some((ty, subtype))
-    },
-    MEDIA_PARAMETERS,
-    MEDIA_VALUELESS,
-  )
-  .map_err(|e| match e {
-    SingletonError::BareComma => MediaError::NotASingleton,
-    SingletonError::BadName => MediaError::NotAMediaType,
-    SingletonError::Param(other) => MediaError::from(other),
-  })?;
-  Ok(MediaType {
-    ty,
-    subtype,
-    params: MediaParams::Http(member),
-  })
+  media_type_slow(value)
 }
 
 /// RFC 2045 §5.1's `Content-Type` value, read where THAT grammar is the one in
@@ -1317,42 +1404,93 @@ impl Weight {
 /// belongs beside the field it reads, so a `TE` reader wanting §10.1.4's
 /// `[ weight ]` is in the same position as these three and gets the same
 /// answer.
+#[inline]
 pub(crate) fn parse_qvalue(v: &[u8]) -> Option<Weight> {
-  let (first, rest) = v.split_first()?;
-  let one = match *first {
-    b'0' => false,
-    b'1' => true,
+  match v {
+    [b'0'] | [b'0', b'.'] => Some(Weight::ZERO),
+    [b'1']
+    | [b'1', b'.']
+    | [b'1', b'.', b'0']
+    | [b'1', b'.', b'0', b'0']
+    | [b'1', b'.', b'0', b'0', b'0'] => Some(Weight::ONE),
+    [b'0', b'.', a] if a.is_ascii_digit() => {
+      Some(Weight(u16::from(a.wrapping_sub(b'0')).wrapping_mul(100)))
+    }
+    [b'0', b'.', a, b] if a.is_ascii_digit() && b.is_ascii_digit() => Some(Weight(
+      u16::from(a.wrapping_sub(b'0'))
+        .wrapping_mul(100)
+        .wrapping_add(u16::from(b.wrapping_sub(b'0')).wrapping_mul(10)),
+    )),
+    [b'0', b'.', a, b, c] if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() => {
+      Some(Weight(
+        u16::from(a.wrapping_sub(b'0'))
+          .wrapping_mul(100)
+          .wrapping_add(u16::from(b.wrapping_sub(b'0')).wrapping_mul(10))
+          .wrapping_add(u16::from(c.wrapping_sub(b'0'))),
+      ))
+    }
+    _ => None,
+  }
+}
+
+/// Parses an unquoted RFC 9110 §12.4.2 `qvalue` at the front of `rest` when
+/// followed by OWS, `;`, `,`, or end-of-slice. Returns `None` on quoted or
+/// malformed weights so the caller falls back to the full parser.
+#[inline]
+fn parse_qvalue_prefix(rest: &[u8]) -> Option<(Weight, usize)> {
+  let (&first, after_first) = rest.split_first()?;
+  let (weight, len) = match first {
+    b'0' => match after_first.split_first() {
+      Some((&b'.', digits)) => {
+        if let Some(&a) = digits.first()
+          && a.is_ascii_digit()
+        {
+          let mut w = u16::from(a.wrapping_sub(b'0')).wrapping_mul(100);
+          if let Some(&b) = digits.get(1)
+            && b.is_ascii_digit()
+          {
+            w = w.wrapping_add(u16::from(b.wrapping_sub(b'0')).wrapping_mul(10));
+            if let Some(&c) = digits.get(2)
+              && c.is_ascii_digit()
+            {
+              w = w.wrapping_add(u16::from(c.wrapping_sub(b'0')));
+              (Weight(w), 5)
+            } else {
+              (Weight(w), 4)
+            }
+          } else {
+            (Weight(w), 3)
+          }
+        } else {
+          (Weight::ZERO, 2)
+        }
+      }
+      _ => (Weight::ZERO, 1),
+    },
+    b'1' => match after_first.split_first() {
+      Some((&b'.', digits)) => {
+        if digits.first() == Some(&b'0') {
+          if digits.get(1) == Some(&b'0') {
+            if digits.get(2) == Some(&b'0') {
+              (Weight::ONE, 5)
+            } else {
+              (Weight::ONE, 4)
+            }
+          } else {
+            (Weight::ONE, 3)
+          }
+        } else {
+          (Weight::ONE, 2)
+        }
+      }
+      _ => (Weight::ONE, 1),
+    },
     _ => return None,
   };
-  let digits = match rest.split_first() {
-    None => return Some(if one { Weight::ONE } else { Weight::ZERO }),
-    Some((&b'.', digits)) => digits,
-    Some(_) => return None,
-  };
-  if digits.len() > 3 {
-    return None;
+  match rest.get(len) {
+    None | Some(b',' | b';' | b' ' | b'\t') => Some((weight, len)),
+    Some(_) => None,
   }
-  if one {
-    // `( "1" [ "." 0*3("0") ] )` — after the 1, only zeros.
-    return digits.iter().all(|d| *d == b'0').then_some(Weight::ONE);
-  }
-  let mut thousandths: u16 = 0;
-  for (place, digit) in digits.iter().enumerate() {
-    let value = u16::from(digit.checked_sub(b'0')?);
-    if value > 9 {
-      return None;
-    }
-    // Position-indexed rather than divided down: `clippy::integer_division` is
-    // denied crate-wide, and three places need no loop-carried scale.
-    let scale: u16 = match place {
-      0 => 100,
-      1 => 10,
-      2 => 1,
-      _ => return None,
-    };
-    thousandths = thousandths.checked_add(value.checked_mul(scale)?)?;
-  }
-  Some(Weight(thousandths))
 }
 
 /// One member of an `Accept` list: RFC 9110 §12.5.1's
@@ -1387,10 +1525,23 @@ pub(crate) fn parse_qvalue(v: &[u8]) -> Option<Weight> {
 /// [`params`](Self::params) itself under whatever rule its own field defines.
 #[derive(Debug, Copy, Clone)]
 pub struct MediaRange<'a> {
-  ty: Option<&'a [u8]>,
-  subtype: Option<&'a [u8]>,
-  member: ListMember<'a>,
+  ty: Option<&'a str>,
+  subtype: Option<&'a str>,
+  params: ValidatedParams<'a>,
   weight: Weight,
+}
+
+/// Iterator returned by [`MediaRange::params`], yielding non-`q` parameters in
+/// wire order without rescanning pre-parsed inline spans.
+struct MediaRangeParams<'a>(ParamIter<'a>);
+
+impl<'a> Iterator for MediaRangeParams<'a> {
+  type Item = Result<(&'a [u8], ParamValue<'a>), ListError>;
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    self.0.next_skip_q()
+  }
 }
 
 impl<'a> MediaRange<'a> {
@@ -1403,19 +1554,13 @@ impl<'a> MediaRange<'a> {
   /// ordinary token and reports `Some("*")`.
   #[inline]
   pub const fn ty(&self) -> Option<&'a str> {
-    match self.ty {
-      Some(bytes) => Some(ascii(bytes)),
-      None => None,
-    }
+    self.ty
   }
 
   /// The `subtype` token, or `None` for `*/*` and for `type/*`.
   #[inline]
   pub const fn subtype(&self) -> Option<&'a str> {
-    match self.subtype {
-      Some(bytes) => Some(ascii(bytes)),
-      None => None,
-    }
+    self.subtype
   }
 
   /// The weight, defaulting to [`Weight::ONE`].
@@ -1434,10 +1579,7 @@ impl<'a> MediaRange<'a> {
   /// range parameter, so none reaches this iterator.
   #[inline]
   pub fn params(&self) -> impl Iterator<Item = Result<(&'a [u8], ParamValue<'a>), ListError>> {
-    self.member.params().filter(|p| match p {
-      Ok((name, _)) => !name.eq_ignore_ascii_case(b"q"),
-      Err(_) => true,
-    })
+    MediaRangeParams(self.params.iter())
   }
 }
 
@@ -1449,7 +1591,7 @@ fn range_from(member: ListMember<'_>) -> Result<MediaRange<'_>, MediaError> {
   let star = b"*".as_slice();
   let (ty, subtype) = match (ty == star, subtype == star) {
     (true, true) => (None, None),
-    (false, true) => (Some(ty), None),
+    (false, true) => (Some(ascii(ty)), None),
     // `(true, false)` is `*/json`: the literal `type "/" subtype`
     // alternative, whose type happens to be the one-character token `*`.
     // `(false, false)` is the ordinary case. Either way, `subtype` can never
@@ -1457,7 +1599,7 @@ fn range_from(member: ListMember<'_>) -> Result<MediaRange<'_>, MediaError> {
     // catch every case where the raw subtype bytes equal the one-character
     // token `*`, regardless of `ty`, so a literal single-asterisk subtype
     // always reads back as the `type/*` wildcard's `None`, never as a token.
-    _ => (Some(ty), Some(subtype)),
+    _ => (Some(ascii(ty)), Some(ascii(subtype))),
   };
   // A valueless parameter is refused exactly as `media_type` refuses one
   // (`MediaError::ValuelessParameter`), and by the same declaration —
@@ -1490,6 +1632,7 @@ fn range_from(member: ListMember<'_>) -> Result<MediaRange<'_>, MediaError> {
   // the first fault, so no range is handed over and nothing malformed is
   // accepted.
   let mut weight = Weight::ONE;
+  let mut has_non_q = false;
   for param in member.params() {
     let (name, value) = param.map_err(MediaError::from)?;
     if name.eq_ignore_ascii_case(b"q") {
@@ -1506,12 +1649,18 @@ fn range_from(member: ListMember<'_>) -> Result<MediaRange<'_>, MediaError> {
           parse_qvalue(digits).ok_or(MediaError::BadWeight)?
         }
       };
+    } else {
+      has_non_q = true;
     }
   }
   Ok(MediaRange {
     ty,
     subtype,
-    member,
+    params: if has_non_q {
+      ValidatedParams::unindexed(member.raw_params())
+    } else {
+      ValidatedParams::EMPTY
+    },
     weight,
   })
 }
@@ -1521,25 +1670,43 @@ fn range_from(member: ListMember<'_>) -> Result<MediaRange<'_>, MediaError> {
 /// elements).
 ///
 /// Parses `type/subtype`, validates every parameter up to `,` or end of line,
-/// and extracts `q` weight in one forward scan. Leaves `*at` untouched and
-/// returns `None` on any fault, quoted `q`, or open quoted-string (possible
-/// §5.2 field-line join) so `Accept::next` falls back to `ParameterisedList`
-/// + `range_from` with identical semantics and error precedence.
+/// extracts `q` weights directly without token-table rescans, and records up to
+/// two non-`q` parameter spans inline so [`MediaRange::params`] avoids
+/// rescanning and `q` filtering. Leaves `*at` untouched and returns `None` on
+/// any fault, quoted `q`, or open quoted-string (possible §5.2 field-line join)
+/// so `Accept::next` falls back to `ParameterisedList` + `range_from` with
+/// identical semantics and error precedence.
 #[inline]
-fn try_accept_range_fast<'a>(line: &'a [u8], at: &mut usize) -> Option<MediaRange<'a>> {
+fn try_accept_range_fast<'a>(
+  line: &'a [u8],
+  line_str: Option<&'a str>,
+  at: &mut usize,
+) -> Option<MediaRange<'a>> {
   let ty_start = *at;
-  let ty_end = token_end(line, ty_start)?;
-  if line.get(ty_end) != Some(&b'/') {
+  let cur = line.get(ty_start..)?;
+  let ty_len = scan_token_slice(cur);
+  if ty_len == 0 {
     return None;
   }
+  let (_, after_ty) = cur.split_at_checked(ty_len)?;
+  let after_slash = after_ty.strip_prefix(b"/")?;
+  let sub_len = scan_token_slice(after_slash);
+  if sub_len == 0 {
+    return None;
+  }
+  let ty_end = ty_start.saturating_add(ty_len);
   let sub_start = ty_end.saturating_add(1);
-  let sub_end = token_end(line, sub_start)?;
-  let raw_ty = line.get(ty_start..ty_end)?;
-  let raw_sub = line.get(sub_start..sub_end)?;
-  let name = line.get(ty_start..sub_end)?;
+  let sub_end = sub_start.saturating_add(sub_len);
+  let (raw_ty, raw_sub) = if let Some(s) = line_str {
+    (s.get(ty_start..ty_end)?, s.get(sub_start..sub_end)?)
+  } else {
+    let name_len = ty_len.saturating_add(1).saturating_add(sub_len);
+    let name_str = core::str::from_utf8(cur.get(..name_len)?).ok()?;
+    let (t, slash_sub) = name_str.split_at_checked(ty_len)?;
+    (t, slash_sub.get(1..)?)
+  };
 
-  let star = b"*".as_slice();
-  let (ty, subtype) = match (raw_ty == star, raw_sub == star) {
+  let (ty, subtype) = match (raw_ty == "*", raw_sub == "*") {
     (true, true) => (None, None),
     (false, true) => (Some(raw_ty), None),
     _ => (Some(raw_ty), Some(raw_sub)),
@@ -1552,7 +1719,7 @@ fn try_accept_range_fast<'a>(line: &'a [u8], at: &mut usize) -> Option<MediaRang
       return Some(MediaRange {
         ty,
         subtype,
-        member: ListMember::from_validated(name, None, MEDIA_PARAMETERS, MEDIA_VALUELESS),
+        params: ValidatedParams::EMPTY,
         weight: Weight::ONE,
       });
     }
@@ -1561,7 +1728,7 @@ fn try_accept_range_fast<'a>(line: &'a [u8], at: &mut usize) -> Option<MediaRang
       return Some(MediaRange {
         ty,
         subtype,
-        member: ListMember::from_validated(name, None, MEDIA_PARAMETERS, MEDIA_VALUELESS),
+        params: ValidatedParams::EMPTY,
         weight: Weight::ONE,
       });
     }
@@ -1570,71 +1737,129 @@ fn try_accept_range_fast<'a>(line: &'a [u8], at: &mut usize) -> Option<MediaRang
   }
 
   let params_start = pos.saturating_add(1);
+  pos = params_start;
   let mut weight = Weight::ONE;
+  let mut s0 = FastParamSpan::EMPTY;
+  let mut s1 = FastParamSpan::EMPTY;
+  let mut count = FastCount::Zero;
+  let mut quoted_mask = 0u8;
+  let mut tail_at = FAST_DONE;
+  let mut can_index = true;
   let mut has_non_q = false;
-  let mut saw_q = false;
-  let mut saw_q_before_non_q = false;
-  let mut last_non_q_end = params_start;
 
   let member_end = loop {
-    let p_start = skip_ows(line, pos.saturating_add(1));
+    let p_start = skip_ows(line, pos);
     match line.get(p_start) {
       None => break line.len(),
       Some(&b',') => break p_start,
       Some(&b';') => {
-        pos = p_start;
+        pos = p_start.saturating_add(1);
         continue;
       }
       Some(_) => {}
     }
-    let name_end = token_end(line, p_start)?;
+    let p_rest = line.get(p_start..)?;
+    if let [b'q' | b'Q', b'=', after_eq @ ..] = p_rest {
+      let (w, qlen) = parse_qvalue_prefix(after_eq)?;
+      weight = w;
+      pos = skip_ows(line, p_start.saturating_add(2).saturating_add(qlen));
+      match line.get(pos) {
+        None => break line.len(),
+        Some(&b',') => break pos,
+        Some(&b';') => {
+          pos = pos.saturating_add(1);
+          continue;
+        }
+        Some(_) => return None,
+      }
+    }
+
+    let name_len = scan_token_slice(p_rest);
+    if name_len == 0 {
+      return None;
+    }
+    let name_end = p_start.saturating_add(name_len);
     if line.get(name_end) != Some(&b'=') {
       return None;
     }
-    let pname = line.get(p_start..name_end)?;
-    let is_q = pname.len() == 1 && matches!(pname.first(), Some(&b'q' | &b'Q'));
     let val_start = name_end.saturating_add(1);
-    let val_end = if line.get(val_start) == Some(&b'"') {
-      if is_q {
-        return None;
-      }
+    let (val_end_stored, after_val, is_quoted) = if line.get(val_start) == Some(&b'"') {
       match scan_quoted(line, val_start.saturating_add(1), false) {
-        QuotedScan::Closed(qend) => qend,
+        QuotedScan::Closed(qend) => (qend.saturating_sub(1), qend, true),
         QuotedScan::Open { .. } | QuotedScan::Invalid => return None,
       }
     } else {
-      let end = token_end(line, val_start)?;
-      if is_q {
-        let digits = line.get(val_start..end)?;
-        weight = parse_qvalue(digits)?;
+      let val_len = scan_token_slice(line.get(val_start..)?);
+      if val_len == 0 {
+        return None;
       }
-      end
+      let end = val_start.saturating_add(val_len);
+      (end, end, false)
     };
 
-    pos = skip_ows(line, val_end);
-    if is_q {
-      saw_q = true;
-    } else {
-      has_non_q = true;
-      if saw_q {
-        saw_q_before_non_q = true;
+    has_non_q = true;
+    if can_index {
+      let rel_start = p_start.saturating_sub(params_start);
+      let rel_name_end = name_end.saturating_sub(params_start);
+      let rel_val_end = val_end_stored.saturating_sub(params_start);
+      if rel_val_end <= FAST_MAX_LEN {
+        match count {
+          FastCount::Zero => {
+            s0 = FastParamSpan {
+              name_start: u16::try_from(rel_start).unwrap_or(0),
+              name_end: u16::try_from(rel_name_end).unwrap_or(0),
+              val_end: u16::try_from(rel_val_end).unwrap_or(0),
+            };
+            if is_quoted {
+              quoted_mask |= 1;
+            }
+            count = FastCount::One;
+          }
+          FastCount::One => {
+            s1 = FastParamSpan {
+              name_start: u16::try_from(rel_start).unwrap_or(0),
+              name_end: u16::try_from(rel_name_end).unwrap_or(0),
+              val_end: u16::try_from(rel_val_end).unwrap_or(0),
+            };
+            if is_quoted {
+              quoted_mask |= 2;
+            }
+            count = FastCount::Two;
+          }
+          FastCount::Two => {
+            if tail_at == FAST_DONE {
+              tail_at = u16::try_from(rel_start).unwrap_or(0);
+            }
+          }
+        }
+      } else {
+        can_index = false;
       }
-      last_non_q_end = pos;
     }
+
+    pos = skip_ows(line, after_val);
     match line.get(pos) {
       None => break line.len(),
       Some(&b',') => break pos,
-      Some(&b';') => {}
+      Some(&b';') => {
+        pos = pos.saturating_add(1);
+      }
       Some(_) => return None,
     }
   };
 
   let params = if !has_non_q {
-    None
-  } else if !saw_q_before_non_q {
-    line.get(params_start..last_non_q_end)
+    ValidatedParams::EMPTY
+  } else if can_index {
+    ValidatedParams {
+      params: line.get(params_start..member_end)?,
+      spans: [s0, s1],
+      tail_at,
+      count,
+      quoted_mask,
+    }
   } else {
-    line.get(params_start..member_end)
+    ValidatedParams::unindexed(line.get(params_start..member_end))
   };
   *at = if line.get(member_end) == Some(&b',') {
     member_end.saturating_add(1)
@@ -1644,7 +1869,7 @@ fn try_accept_range_fast<'a>(line: &'a [u8], at: &mut usize) -> Option<MediaRang
   Some(MediaRange {
     ty,
     subtype,
-    member: ListMember::from_validated(name, params, MEDIA_PARAMETERS, MEDIA_VALUELESS),
+    params,
     weight,
   })
 }
@@ -1693,6 +1918,7 @@ where
 {
   Accept {
     members: parameterised_list_raw(lines, is_media_name, MEDIA_PARAMETERS, MEDIA_VALUELESS),
+    line_str: None,
     done: false,
   }
 }
@@ -1707,10 +1933,36 @@ where
 /// makes the two kinds stop alike, which is the contract [`accept`] documents.
 struct Accept<'a, I, F> {
   members: ParameterisedList<'a, I, F>,
+  /// UTF-8 view of the active field line, refreshed once per line so all
+  /// single-line ranges on one `Accept` line share a single UTF-8 check.
+  line_str: Option<&'a str>,
   /// An `Err` has been yielded, from either source. Latched, never cleared: an
   /// `Iterator` that has answered `None` may answer `Some` again, and this one
   /// must not.
   done: bool,
+}
+
+impl<'a, I, F> Accept<'a, I, F>
+where
+  I: Iterator<Item = &'a [u8]>,
+  F: Fn(&[u8]) -> bool,
+{
+  /// Cold fallback for [`Accept::next`] handling quoted `q` weights, multi-line
+  /// joins, and malformed ranges with full `ParameterisedList` + `range_from`
+  /// semantics.
+  #[cold]
+  #[inline(never)]
+  fn next_slow(&mut self) -> Option<Result<MediaRange<'a>, MediaError>> {
+    let range = match self.members.next()? {
+      Ok(member) => range_from(member),
+      Err(ListError::NotAToken) => Err(MediaError::NotAMediaType),
+      Err(other) => Err(MediaError::from(other)),
+    };
+    if range.is_err() {
+      self.done = true;
+    }
+    Some(range)
+  }
 }
 
 impl<'a, I, F> Iterator for Accept<'a, I, F>
@@ -1725,20 +1977,18 @@ where
     if self.done {
       return None;
     }
-    if let Some((line, at)) = self.members.try_fast_cursor()
-      && let Some(range) = try_accept_range_fast(line, at)
-    {
-      return Some(Ok(range));
-    }
-    let range = match self.members.next()? {
-      Ok(member) => range_from(member),
-      Err(ListError::NotAToken) => Err(MediaError::NotAMediaType),
-      Err(other) => Err(MediaError::from(other)),
-    };
-    if range.is_err() {
+    if let Some((line, at, fresh)) = self.members.try_fast_cursor() {
+      if fresh {
+        self.line_str = core::str::from_utf8(line).ok();
+      }
+      if let Some(range) = try_accept_range_fast(line, self.line_str, at) {
+        return Some(Ok(range));
+      }
+    } else if self.members.is_done() {
       self.done = true;
+      return None;
     }
-    Some(range)
+    self.next_slow()
   }
 }
 
@@ -1855,8 +2105,6 @@ where
   F: Fn(&[u8], &[u8], &[u8]) -> bool,
 {
   // Shape decides the type/subtype test, per §12.5.1's two named wildcards.
-  // `MediaType` stores the two tokens as bytes; `ty()`/`subtype()` are the
-  // `&str` VIEW of them, so compare the fields, not the accessors.
   match (range.ty, range.subtype) {
     (None, _) => {}
     (Some(ty), None) => {
@@ -1899,7 +2147,8 @@ where
     //
     // `fold` receives the CANDIDATE's type/subtype, not the range's — see
     // `weight_for_with`'s doc for why.
-    let fold_case = rfc_folds_case(name) || fold(candidate.ty, candidate.subtype, name);
+    let fold_case =
+      rfc_folds_case(name) || fold(candidate.ty.as_bytes(), candidate.subtype.as_bytes(), name);
     for (at, candidate_param) in candidate.params().enumerate() {
       let (candidate_name, candidate_value) = candidate_param.map_err(MediaError::from)?;
       let Some(slot) = taken.get_mut(at) else {

@@ -4014,3 +4014,35 @@ fn simd_width_field_value_token_end_and_skip_ows() {
   }
   assert_eq!(skip_ows(b"  ", 5), 5);
 }
+
+#[test]
+fn scan_quoted_swar_handles_htab_obs_text_escapes_and_ctls_at_every_alignment() {
+  for prefix in 0usize..=16 {
+    // HTAB (`\t`) and `obs-text` (`0x80`, `0xFF`) are valid `qdtext` inside
+    // 8-byte SWAR chunks and tails alike.
+    let mut buf = [b'a'; 32];
+    buf[prefix] = b'\t';
+    buf[prefix + 1] = 0x80;
+    buf[prefix + 2] = 0xFF;
+    buf[prefix + 3] = b'\\';
+    buf[prefix + 4] = b'"';
+    buf[prefix + 5] = b'"';
+    assert_eq!(
+      scan_quoted(&buf[..prefix + 6], 0, false),
+      QuotedScan::Closed(prefix + 6),
+      "htab+obs+escape prefix={prefix}"
+    );
+
+    // Control octets and DEL must still be rejected at every lane offset.
+    for bad in [0x00u8, 0x0A, 0x0D, 0x1F, 0x7F] {
+      let mut bad_buf = [b'a'; 32];
+      bad_buf[prefix] = bad;
+      bad_buf[prefix + 1] = b'"';
+      assert_eq!(
+        scan_quoted(&bad_buf[..prefix + 2], 0, false),
+        QuotedScan::Invalid,
+        "bad={bad:#04x} prefix={prefix}"
+      );
+    }
+  }
+}
