@@ -59,12 +59,7 @@ pub(crate) fn pair<R, Ro, S>(inner: Inner<R, Ro, S>) -> (ReadHalf<R, Ro, S>, Wri
   )
 }
 
-impl<R: RuntimeLite, Ro: role::Role, S: Duplex> ReadHalf<R, Ro, S> {
-  /// The next data message, or `None` once the connection has closed.
-  pub async fn next(&mut self) -> Option<Result<Message, Error>> {
-    futures_util::future::poll_fn(|cx| self.inner.lock().unwrap().poll_next(cx)).await
-  }
-
+impl<R, Ro, S> ReadHalf<R, Ro, S> {
   /// How the connection ended, once [`next`](Self::next) returned `None`.
   pub fn closed(&self) -> Option<Closed> {
     self.inner.lock().unwrap().closed
@@ -107,7 +102,14 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> ReadHalf<R, Ro, S> {
   }
 }
 
-impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
+impl<R: RuntimeLite, Ro: role::Role, S: Duplex> ReadHalf<R, Ro, S> {
+  /// The next data message, or `None` once the connection has closed.
+  pub async fn next(&mut self) -> Option<Result<Message, Error>> {
+    futures_util::future::poll_fn(|cx| self.inner.lock().unwrap().poll_next(cx)).await
+  }
+}
+
+impl<R, Ro, S> WriteHalf<R, Ro, S> {
   /// When inbound bytes from the peer were last fed to the protocol, whether
   /// or not a frame completed (initialized to the connection's construction
   /// [`Instant`](std::time::Instant)).
@@ -145,12 +147,21 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
   pub fn last_pong(&self) -> Option<std::time::Instant> {
     self.liveness.last_pong()
   }
+}
 
+impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
   /// Backpressure gate: ready once the staged buffer is below the soft cap. Awaited
   /// before each send (so the buffer stays bounded), and it parks in the shared
   /// write-waker so a reader draining the buffer releases it.
   async fn ready(&mut self) -> Result<(), Error> {
     futures_util::future::poll_fn(|cx| self.inner.lock().unwrap().poll_ready_writer(cx)).await
+  }
+
+  /// Flushes any buffered outbound bytes.
+  // Keeps `Ro: role::Role` matching the `Sink<Message>` impl so this inherent
+  // method does not shadow `futures_util::SinkExt::flush` for generic callers.
+  pub async fn flush(&mut self) -> Result<(), Error> {
+    futures_util::future::poll_fn(|cx| self.inner.lock().unwrap().poll_flush_writer(cx)).await
   }
 
   /// Sends a whole data message.
@@ -224,11 +235,6 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
         c.encode_binary_compressed(data, o)
       })?;
     self.flush().await
-  }
-
-  /// Flushes any buffered outbound bytes.
-  pub async fn flush(&mut self) -> Result<(), Error> {
-    futures_util::future::poll_fn(|cx| self.inner.lock().unwrap().poll_flush_writer(cx)).await
   }
 
   /// Queues the close handshake (FIFO after queued data) and flushes the Close.

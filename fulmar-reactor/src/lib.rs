@@ -188,8 +188,15 @@ pub async fn accept<R: RuntimeLite, S: Duplex>(
 }
 
 /// Reads one upgrade request and stops BEFORE answering, so the caller can
-/// authorize it — reject by Origin, Host, path, or auth — without
+/// authorize it — inspect [`PendingAccept::request`] for Origin, Host, path,
+/// query, or auth headers (`Authorization`, `Cookie`, or custom headers via
+/// [`RequestSummary::head`] and [`OwnedHead::view`]) — and decide between
+/// [`PendingAccept::accept`] and [`PendingAccept::reject`] without
 /// establishing the connection first.
+///
+/// For security-sensitive headers (such as `Authorization` or `Cookie`),
+/// prefer [`HeadView::header_all`] over [`HeadView::header`] so duplicate
+/// field lines are observed in full rather than reduced to the first line.
 pub async fn accept_pending<R: RuntimeLite, S: Duplex>(
   mut stream: S,
   options: AcceptOptions,
@@ -411,29 +418,35 @@ pub mod smol {
 /// Owned snapshot of an accepted upgrade request.
 ///
 /// The borrowed request view dies with the handshake buffer; this carries
-/// the routing-relevant fields. Applications that need arbitrary request
-/// headers should drive the [`proto`] handshake machines directly.
+/// the routing-relevant fields plus the owned upgrade request head
+/// ([`head`](Self::head)) so callers of [`accept_pending`] can inspect
+/// `Authorization`, `Cookie`, or custom headers before accepting or rejecting.
 ///
-/// `Debug` prints the lengths of the path and the host and whether a query and
-/// an origin are present. It prints none of the four: the path and the query can
-/// carry a token, and the caller reads them through the accessors.
+/// `Debug` prints the lengths of the path and the host, whether a query and
+/// an origin are present, and [`OwnedHead`]'s redacted summary (block length
+/// and field count). It prints none of the values: the path, query, and
+/// headers can carry credentials or tokens, and the caller reads them through
+/// the accessors.
 #[derive(Clone)]
 pub struct RequestSummary {
   pub(crate) path: smol_str::SmolStr,
   pub(crate) query: Option<smol_str::SmolStr>,
   pub(crate) host: smol_str::SmolStr,
   pub(crate) origin: Option<smol_str::SmolStr>,
+  pub(crate) head: OwnedHead,
 }
 
 impl core::fmt::Debug for RequestSummary {
-  /// The path's and the host's lengths and whether a query and an origin are
-  /// present; never any of the four.
+  /// The path's and the host's lengths, whether a query and an origin are
+  /// present, and the owned head's redacted summary; never any value or raw
+  /// header bytes.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("RequestSummary")
       .field("path_len", &self.path.len())
       .field("has_query", &self.query.is_some())
       .field("host_len", &self.host.len())
       .field("has_origin", &self.origin.is_some())
+      .field("head", &self.head)
       .finish_non_exhaustive()
   }
 }
@@ -457,6 +470,20 @@ impl RequestSummary {
   /// The Origin header, when present.
   pub fn origin(&self) -> Option<&str> {
     self.origin.as_deref()
+  }
+
+  /// The owned upgrade request head, bounded by
+  /// [`MAX_HEAD_BYTES`](websocket_proto::h1_proto::MAX_HEAD_BYTES) (16 KiB)
+  /// and [`MAX_HEADERS`](websocket_proto::h1_proto::MAX_HEADERS).
+  ///
+  /// Call [`OwnedHead::view`] to inspect request headers such as
+  /// `Authorization`, `Cookie`, or custom application headers before
+  /// accepting or rejecting a [`PendingAccept`]. For authorization checks on
+  /// non-list headers, prefer [`HeadView::header_all`] over
+  /// [`HeadView::header`] so a request carrying duplicate field lines is
+  /// observed in full rather than authorized against the first line alone.
+  pub fn head(&self) -> &OwnedHead {
+    &self.head
   }
 }
 

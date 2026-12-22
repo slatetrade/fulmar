@@ -2274,4 +2274,29 @@ mod tests {
     }; // the offers are gone; `chosen` is still valid
     assert_eq!(chosen, Some("superchat"));
   }
+
+  /// Exclusion (#14): `quoted_end` intentionally skips enforcing `qdtext` and
+  /// `quoted-pair` interior characters directly because `unescaped_is_token`
+  /// rejects every surviving non-`tchar` byte. Feed bare non-TEXT controls,
+  /// DEL, non-ASCII, and escaped non-CHAR/non-`tchar` bytes inside quotes to
+  /// pin that the combined rule still rejects every one of them.
+  #[test]
+  fn quoted_end_exclusion_still_rejects_non_text_and_non_char_escapes() {
+    for bad in [
+      b"permessage-deflate; x=\"a\x01b\"".as_slice(),
+      b"permessage-deflate; x=\"a\x7Fb\"".as_slice(),
+      b"permessage-deflate; x=\"a\x80b\"".as_slice(),
+      b"permessage-deflate; x=\"a\\\x00b\"".as_slice(),
+      b"permessage-deflate; x=\"a\\\x7Fb\"".as_slice(),
+      b"permessage-deflate; x=\"a\\\x80b\"".as_slice(),
+    ] {
+      assert!(
+        !extension_list_conforms([bad]),
+        "non-tchar quoted interior must be rejected: {bad:02x?}"
+      );
+    }
+    assert!(extension_list_conforms([
+      b"permessage-deflate; x=\"1\\2\"".as_slice()
+    ]));
+  }
 }
