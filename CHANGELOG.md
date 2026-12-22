@@ -262,6 +262,22 @@ output history produced so far could decode zero bytes from miniz's ring instead
   `permessage-deflate` (selecting role, context-takeover mode, small `max_message_size`, and
   cursor/observation splits from the leading input bytes), seeded from the RFC 7692 and
   window-boundary regression vectors and wired into CI's `fuzz-smoke` job.
+
+## `fulmar-compio`, `fulmar-reactor` — the two drivers' `RequestSummary` agree again
+
+### Added
+
+- **`fulmar-compio`: `RequestSummary::head()`,** the owned upgrade request head, as in
+  `fulmar-reactor`. A server can read `Authorization`, `Cookie` or its own headers before
+  `PendingAccept::accept` or `reject`. `Debug` prints the head's length and field count only.
+
+### Changed
+
+- **Both drivers' docs** say that keeping a `RequestSummary` keeps the whole request head,
+  credentials included, for as long as the summary lives.
+- **Both drivers' server-handshake trace line** logs `path_len` instead of the request path,
+  which can carry a token.
+
 ## `fulmar-reactor` and `fulmar-compio` — handshake heads, liveness timestamps, and compio parity
 
 Both drivers now expose the opening handshake's HTTP head on acceptance and refusal, lock-free

@@ -698,9 +698,9 @@ async fn sixty_subprotocol_offers_survive_the_driver() {
 }
 
 // What no `Debug` of a pending accept or its summary may print: the stream, a
-// frame the client pipelined behind its request, the four fields of the
-// request, and what the options carry.
-const MARKERS: [&str; 8] = [
+// frame the client pipelined behind its request, the fields and headers of the
+// request (including Authorization and Cookie), and what the options carry.
+const MARKERS: [&str; 9] = [
   "STREAM-MARKER",
   "FRAME-MARKER",
   "PATH-MARKER",
@@ -709,6 +709,7 @@ const MARKERS: [&str; 8] = [
   "ORIGIN-MARKER",
   "OFFER-MARKER",
   "COOKIE-MARKER",
+  "AUTH-MARKER",
 ];
 
 /// A caller's stream that prints, as a transport can, what it holds.
@@ -723,12 +724,38 @@ impl core::fmt::Debug for Leaky {
 /// A caller's stream with no `Debug` impl at all.
 struct Opaque;
 
+fn scanned_request_head(raw: &[u8]) -> OwnedHead {
+  let mut hs = ServerHandshake::new();
+  match hs.handle(raw).expect("valid fixture request") {
+    ServerProgress::Upgrade(pending) => OwnedHead::from(*pending.request().head()),
+    other => panic!("expected upgrade request, got {other:?}"),
+  }
+}
+
+const MARKED_REQUEST_HEAD: &[u8] = b"GET /PATH-MARKER?token=QUERY-MARKER HTTP/1.1\r\n\
+Host: HOST-MARKER.example\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\
+Origin: https://ORIGIN-MARKER.example\r\n\
+Authorization: Bearer AUTH-MARKER\r\n\
+Cookie: s=COOKIE-MARKER\r\n\r\n";
+
+const BARE_REQUEST_HEAD: &[u8] = b"GET / HTTP/1.1\r\n\
+Host: h\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\r\n";
+
 fn marked_summary() -> crate::RequestSummary {
   crate::RequestSummary {
     path: SmolStr::new("/PATH-MARKER"),
     query: Some(SmolStr::new("token=QUERY-MARKER")),
     host: SmolStr::new("HOST-MARKER.example"),
     origin: Some(SmolStr::new("https://ORIGIN-MARKER.example")),
+    head: scanned_request_head(MARKED_REQUEST_HEAD),
   }
 }
 
@@ -751,11 +778,23 @@ fn request_summary_debug_prints_lengths_and_flags_and_no_value() {
     "the control: the summary holds it"
   );
   assert_eq!(
+    summary.head().view().header("authorization"),
+    Some(b"Bearer AUTH-MARKER".as_slice()),
+    "the control: the summary head holds Authorization"
+  );
+  assert_eq!(
+    summary.head().view().header("cookie"),
+    Some(b"s=COOKIE-MARKER".as_slice()),
+    "the control: the summary head holds Cookie"
+  );
+  assert_eq!(
     format!("{summary:?}"),
     format!(
-      "RequestSummary {{ path_len: {}, has_query: true, host_len: {}, has_origin: true, .. }}",
+      "RequestSummary {{ path_len: {}, has_query: true, host_len: {}, has_origin: true, \
+       head: OwnedHead {{ block_len: {}, field_count: 8, .. }}, .. }}",
       summary.path().len(),
-      summary.host().len()
+      summary.host().len(),
+      MARKED_REQUEST_HEAD.len()
     )
   );
 
@@ -764,10 +803,15 @@ fn request_summary_debug_prints_lengths_and_flags_and_no_value() {
     query: None,
     host: SmolStr::new("h"),
     origin: None,
+    head: scanned_request_head(BARE_REQUEST_HEAD),
   };
   assert_eq!(
     format!("{bare:?}"),
-    "RequestSummary { path_len: 1, has_query: false, host_len: 1, has_origin: false, .. }"
+    format!(
+      "RequestSummary {{ path_len: 1, has_query: false, host_len: 1, has_origin: false, \
+       head: OwnedHead {{ block_len: {}, field_count: 5, .. }}, .. }}",
+      BARE_REQUEST_HEAD.len()
+    )
   );
 }
 
@@ -812,9 +856,10 @@ fn pending_accept_debug_prints_counts_and_no_stream_option_or_peer_byte() {
   assert!(
     debug.ends_with(&format!(
       ", summary: RequestSummary {{ path_len: {}, has_query: true, host_len: {}, \
-       has_origin: true, .. }}, .. }}",
+       has_origin: true, head: OwnedHead {{ block_len: {}, field_count: 8, .. }}, .. }}, .. }}",
       pending.summary.path().len(),
-      pending.summary.host().len()
+      pending.summary.host().len(),
+      MARKED_REQUEST_HEAD.len()
     )),
     "{debug}"
   );
@@ -827,4 +872,108 @@ fn pending_accept_debug_prints_counts_and_no_stream_option_or_peer_byte() {
     options: marked_options(),
   };
   assert_eq!(format!("{opaque:?}"), debug);
+}
+
+#[compio::test]
+async fn accept_pending_exposes_authorization_and_cookie_for_accept_and_reject() {
+  // Case 1: valid Authorization and multiple Cookie headers -> accepted.
+  {
+    let (client_stream, server_stream) = duplex();
+    let opts = ClientOptions::default()
+      .with_extra_header("Authorization", "Bearer valid-secret")
+      .with_extra_header("Cookie", "sid=abc")
+      .with_extra_header("Cookie", "pref=dark");
+    let client = compio_runtime::spawn(async move {
+      crate::client(client_stream, "api.example", "/ws", opts)
+        .await
+        .map(|_| ())
+    });
+
+    let pending = crate::accept_pending(server_stream, AcceptOptions::default())
+      .await
+      .unwrap();
+    let view = pending.request().head().view();
+    let auths: Vec<&[u8]> = view.header_all("authorization").collect();
+    assert_eq!(auths, [b"Bearer valid-secret".as_slice()]);
+    let cookies: Vec<&[u8]> = view.header_all("cookie").collect();
+    assert_eq!(cookies, [b"sid=abc".as_slice(), b"pref=dark".as_slice()]);
+
+    let debug = format!("{:?} {:#?}", pending.request(), pending.request());
+    assert!(!debug.contains("valid-secret"), "{debug}");
+    assert!(!debug.contains("sid=abc"), "{debug}");
+
+    let (_ws, summary) = pending.accept().await.unwrap();
+    assert_eq!(
+      summary.head().view().header("authorization"),
+      Some(b"Bearer valid-secret".as_slice())
+    );
+    client.await.unwrap().unwrap();
+  }
+
+  // Case 2: unauthorized token -> rejected with 401 before establishing WS.
+  {
+    let (client_stream, server_stream) = duplex();
+    let opts = ClientOptions::default().with_extra_header("Authorization", "Bearer wrong-token");
+    let client = compio_runtime::spawn(async move {
+      crate::client(client_stream, "api.example", "/ws", opts)
+        .await
+        .map(|_| ())
+    });
+
+    let pending = crate::accept_pending(server_stream, AcceptOptions::default())
+      .await
+      .unwrap();
+    let auths: Vec<&[u8]> = pending
+      .request()
+      .head()
+      .view()
+      .header_all("authorization")
+      .collect();
+    assert_eq!(auths, [b"Bearer wrong-token".as_slice()]);
+    pending.reject(401, "Unauthorized").await.unwrap();
+
+    let err = client.await.unwrap().unwrap_err();
+    assert!(
+      matches!(err, ConnectError::Rejected { status: 401, .. }),
+      "{err:?}"
+    );
+  }
+
+  // Case 3: duplicate Authorization headers -> visible via `header_all` so
+  // policy can reject header confusion with 400.
+  {
+    let (client_stream, server_stream) = duplex();
+    let opts = ClientOptions::default()
+      .with_extra_header("Authorization", "Bearer valid-secret")
+      .with_extra_header("Authorization", "Bearer spoofed");
+    let client = compio_runtime::spawn(async move {
+      crate::client(client_stream, "api.example", "/ws", opts)
+        .await
+        .map(|_| ())
+    });
+
+    let pending = crate::accept_pending(server_stream, AcceptOptions::default())
+      .await
+      .unwrap();
+    let auths: Vec<&[u8]> = pending
+      .request()
+      .head()
+      .view()
+      .header_all("authorization")
+      .collect();
+    assert_eq!(
+      auths,
+      [
+        b"Bearer valid-secret".as_slice(),
+        b"Bearer spoofed".as_slice()
+      ]
+    );
+    pending.reject(400, "Bad Request").await.unwrap();
+
+    let err = client.await.unwrap().unwrap_err();
+    assert!(
+      matches!(err, ConnectError::Rejected { status: 400, .. }),
+      "{err:?}"
+    );
+  }
 }

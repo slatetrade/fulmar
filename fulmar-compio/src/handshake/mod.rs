@@ -291,6 +291,7 @@ pub(crate) async fn drive_server_request<S: Duplex>(
           origin: view
             .origin()
             .map(|value| SmolStr::new(String::from_utf8_lossy(value))),
+          head: OwnedHead::from(*view.head()),
         };
 
         // The selection is an entry of `supported`; the offers it was chosen
@@ -414,7 +415,11 @@ pub(crate) async fn finish_accept<S: Duplex>(
 
   stream.write_all(response.get(..n).unwrap_or(&[])).await?;
   stream.flush().await?;
-  debug!(path = %summary.path, leftover = buffered.len(), "server handshake complete");
+  debug!(
+    path_len = summary.path.len(),
+    leftover = buffered.len(),
+    "server handshake complete"
+  );
   Ok((
     stream,
     ServerOutcome {
