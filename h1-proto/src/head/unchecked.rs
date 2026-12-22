@@ -194,7 +194,7 @@ const _: () = {
     if !ascii_fc {
       assert!((byte < 0x80 && byte != b'\t') == !is_reason_byte(byte));
     }
-    let splat = u64::from(byte).wrapping_mul(LO);
+    let splat = (byte as u64).wrapping_mul(LO);
     assert!((fc_swar_flagged(splat) != 0) == (byte < 0x20 || byte == 0x7F));
     assert!((relaxed_target_swar_bad(splat) != 0) == ((byte as i8) <= 0x20));
     b = b.wrapping_add(1);
