@@ -8065,7 +8065,7 @@ mod simd_neon {
   ///
   /// `cur <= end` and `cur..end` must be a valid readable byte range.
   #[target_feature(enable = "neon")]
-  #[inline(always)]
+  #[inline]
   unsafe fn scan_fc_aarch64_ptr(mut cur: *const u8, end: *const u8) -> *const u8 {
     // SAFETY: `cur <= end`.
     let rem = unsafe { end.offset_from_unsigned(cur) };
