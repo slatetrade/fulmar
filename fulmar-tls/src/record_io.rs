@@ -79,10 +79,12 @@ impl RecordIo {
   /// So **an `encrypt` that fails must leave nothing readable in the buffer.**
   ///
   /// `RecordIo` removes and wipes what it can recognise: a record that is not
-  /// complete, and the last record of a failed [`seal`](Self::seal). It cannot
-  /// recognise one case. If `encrypt` fails during a handshake, after it has
-  /// appended a record of full length, and with an error that rustls answers
-  /// with an alert, then that record looks like a sealed one, and stays.
+  /// complete, and the last record of a failed [`seal`](Self::seal). Two kinds of
+  /// leftover look like sealed records, and stay:
+  ///
+  /// - in a handshake, a record of full length, when `encrypt` fails with any
+  ///   error but `EncryptError`;
+  /// - in a `seal`, a record of full length with further bytes behind it.
   ///
   /// The two providers that this crate re-exports are not known to fail at all.
   ///
@@ -193,8 +195,9 @@ impl RecordIo {
   /// `send_close_notify`, is refused and changes nothing. So is one after rustls
   /// ended the receive side, and one whose records no `Vec` could hold. Every
   /// other failure ends the sending side, and repeats in later calls. What the
-  /// failed record left in `out` is removed and wiped, so `out` holds only records
-  /// that are sealed.
+  /// failed record left in `out` is removed and wiped. So `out` holds only
+  /// records that are sealed, if the crypto provider keeps the rule that
+  /// `RecordIo::client` sets for one of your own.
   pub fn seal(&mut self, plaintext: &[&[u8]], out: &mut Vec<u8>) -> Result<Sealed, RecordIoError> {
     match self {
       Self::Passthrough(_) => {
@@ -229,6 +232,9 @@ impl RecordIo {
   ///
   /// rustls renews keys by itself before their limit, so this is only for a
   /// connection that will be idle for long. A passthrough appends nothing.
+  ///
+  /// Call it before [`send_close_notify`](Self::send_close_notify): the peer
+  /// ignores whatever follows a close_notify.
   ///
   /// # Errors
   ///
