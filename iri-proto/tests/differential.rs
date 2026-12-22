@@ -3,7 +3,10 @@
 //! Heavy exhaustive sweeps are marked `#[ignore]` and run in the dedicated
 //! `iri-corpus` CI job (`cargo test -p iri-proto --release --test differential -- --ignored`).
 
-use iri_proto::{Iri, IriError, IriErrorKind, IriHost, IriRef, ResolveError, uri, validate};
+use iri_proto::{
+  Iri, IriError, IriErrorKind, IriHost, IriRef, NormalizeError, NormalizeMode, ResolveError, uri,
+  validate,
+};
 
 /// Literal RFC 3987 §2.2 `ucschar` ranges (17 disjoint ranges).
 const RFC3987_UCSCHAR_RANGES: [(u32, u32); 17] = [
@@ -872,4 +875,192 @@ fn exhaustive_iri_resolution_grid() {
   }
   assert_eq!(checked, bases.len() * refs.len());
   assert!(err_count > 0, "grid must exercise AuthoritylessDoubleSlash");
+}
+
+/// Exhaustive cross-product RFC 3987 §5.3 normalisation and `eq_normalized` grid
+/// verifying idempotence, zero-reparse parity, agreement with `normalize_into`,
+/// and full equivalence relation properties (reflexivity, symmetry, transitivity)
+/// across both `Syntax` and `Scheme` modes including `AuthoritylessDoubleSlash` IRIs.
+#[test]
+#[ignore = "exhaustive IRI normalize and eq_normalized grid; run via CI iri-corpus"]
+fn exhaustive_iri_normalize_and_eq_grid() {
+  let corpus = [
+    // Syntax & case equivalence classes (ASCII vs non-ASCII hosts)
+    "HTTP://www.EXAMPLE.com/",
+    "http://www.example.com/",
+    "http://www.example.com:80/",
+    "http://www.example.com:0080",
+    "http://www.example.com:",
+    "http://www.example.com",
+    "http://www.example.com/.",
+    "http://www.example.com/a/..",
+    "http://www.example.com/%2e",
+    "http://www.example.com/a/%2e%2e",
+    "http://www.example.com:08080/",
+    "http://www.example.com:8080/",
+    "http://résumé.EXAMPLE.org/",
+    "http://r%c3%a9sum%C3%A9.EXAMPLE.org/",
+    "http://résumé.example.org/",
+    "HTTP://r%C3%A9sum%c3%a9.example.org:0080",
+    "http://résumé.example.org:/",
+    "http://résumé.example.org:80/a/../",
+    "http://résumé.example.org/a/./b/../b/%63/%7bfoo%7d/ros%C3%A9",
+    "http://résumé.example.org/a/b/c/%7Bfoo%7D/rosé",
+    // Percent-encoded IPv4 host reclassification
+    "http://%31%32%37%2e%30%2e%30%2e%31/",
+    "http://127.0.0.1/",
+    "http://127.0.0.1:0080",
+    // IPv6 & IPvFuture lowercasing + https/ws/wss default ports
+    "HTTPS://[2001:DB8::ABCD]:0443",
+    "https://[2001:db8::abcd]/",
+    "WS://東京.jp:80",
+    "ws://東京.jp/",
+    "WSS://東京.jp:00443",
+    "wss://東京.jp/",
+    "foo://東京.jp:",
+    "foo://東京.jp/",
+    "foo://東京.jp",
+    // iprivate and bidi non-decoding in §5.3
+    "http://example.org/?\u{E000}",
+    "http://example.org/?%EE%80%80",
+    "http://example.org/?%ee%80%80",
+    "http://example.org/\u{202E}",
+    "http://example.org/%e2%80%ae",
+    "http://example.org/%E2%80%AE",
+    // %2f must never act as segment separator
+    "http://example.org/a%2fb/../c",
+    "http://example.org/c",
+    "http://example.org/a/b/%2e%2e/c",
+    "http://example.org/a/c",
+    // Authorityless paths including AuthoritylessDoubleSlash equivalence classes
+    "s:/.//é",
+    "s:/%2e//é",
+    "s:/b/..//%c3%a9",
+    "s:/b/%2e%2e//%C3%A9",
+    "s://é",
+    "s://%c3%a9",
+    "s:a/..",
+    "s:/",
+    "s:.",
+    "s:",
+    "s:é/ü/../ö",
+    "s:%C3%A9/ö",
+    // Userinfo + query + fragment
+    "http://ü:p@EXAMPLE.com/a?q=é#f",
+    "http://%c3%bc:p@example.com/a?q=%C3%A9#f",
+  ];
+
+  let iris: Vec<Iri<'_>> = corpus
+    .iter()
+    .map(|s| Iri::parse(s).unwrap_or_else(|e| panic!("grid IRI failed {s:?}: {e}")))
+    .collect();
+
+  for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+    let mut normalized: Vec<Result<String, NormalizeError>> = Vec::with_capacity(iris.len());
+    let mut double_slash_count = 0usize;
+
+    for &iri in &iris {
+      let max_len = iri.normalized_max_len(mode);
+      let mut buf = vec![0u8; max_len];
+      match iri.normalize_into(mode, &mut buf) {
+        Ok(norm) => {
+          // Zero-reparse parity
+          let reparsed = Iri::parse(norm.as_str()).expect("normalized IRI must parse");
+          assert_eq!(norm.scheme(), reparsed.scheme());
+          assert_eq!(norm.authority(), reparsed.authority());
+          assert_eq!(
+            norm.authority().map(|a| a.host()),
+            reparsed.authority().map(|a| a.host())
+          );
+          assert_eq!(norm.path(), reparsed.path());
+          assert_eq!(norm.query(), reparsed.query());
+          assert_eq!(norm.fragment(), reparsed.fragment());
+          assert_eq!(norm.is_ascii(), reparsed.is_ascii());
+
+          // Idempotence: normalize(normalize(x)) == normalize(x)
+          let mut buf2 = vec![0u8; norm.normalized_max_len(mode)];
+          let norm2 = norm
+            .normalize_into(mode, &mut buf2)
+            .expect("second normalize must succeed");
+          assert_eq!(
+            norm2.as_str(),
+            norm.as_str(),
+            "not idempotent: {}",
+            iri.as_str()
+          );
+
+          #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+          assert_eq!(iri.normalize_to_string(mode).as_deref(), Ok(norm.as_str()));
+
+          normalized.push(Ok(norm.as_str().to_string()));
+        }
+        Err(NormalizeError::AuthoritylessDoubleSlash) => {
+          double_slash_count += 1;
+          let mut empty = [];
+          assert_eq!(
+            iri.normalize_into(mode, &mut empty).unwrap_err(),
+            NormalizeError::AuthoritylessDoubleSlash
+          );
+          #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+          assert_eq!(
+            iri.normalize_to_string(mode),
+            Err(NormalizeError::AuthoritylessDoubleSlash)
+          );
+          normalized.push(Err(NormalizeError::AuthoritylessDoubleSlash));
+        }
+        Err(other) => panic!("unexpected normalize error {other:?} for {}", iri.as_str()),
+      }
+    }
+    assert!(double_slash_count >= 4);
+
+    // Pairwise parity with normalize_into + reflexivity + symmetry.
+    let n = iris.len();
+    let mut eq_matrix = vec![vec![false; n]; n];
+    for i in 0..n {
+      assert!(
+        iris[i].eq_normalized(&iris[i], mode),
+        "not reflexive: {}",
+        iris[i].as_str()
+      );
+      for j in 0..n {
+        let eq_ij = iris[i].eq_normalized(&iris[j], mode);
+        eq_matrix[i][j] = eq_ij;
+        if let (Ok(na), Ok(nb)) = (&normalized[i], &normalized[j]) {
+          assert_eq!(
+            eq_ij,
+            na == nb,
+            "eq_normalized disagreed with normalize_into ({mode:?}) on {} vs {} ({na} vs {nb})",
+            iris[i].as_str(),
+            iris[j].as_str()
+          );
+        }
+      }
+    }
+
+    // Symmetry and transitivity across ALL pairs including AuthoritylessDoubleSlash!
+    for i in 0..n {
+      for j in 0..n {
+        assert_eq!(
+          eq_matrix[i][j],
+          eq_matrix[j][i],
+          "not symmetric ({mode:?}): {} vs {}",
+          iris[i].as_str(),
+          iris[j].as_str()
+        );
+        if eq_matrix[i][j] {
+          for k in 0..n {
+            if eq_matrix[j][k] {
+              assert!(
+                eq_matrix[i][k],
+                "not transitive ({mode:?}): {} == {} == {} failed",
+                iris[i].as_str(),
+                iris[j].as_str(),
+                iris[k].as_str()
+              );
+            }
+          }
+        }
+      }
+    }
+  }
 }

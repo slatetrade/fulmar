@@ -36,10 +36,11 @@ pub use uri_proto::{BufferTooSmall, PortTooLarge};
 mod class;
 mod error;
 mod iri;
+pub mod pct;
 pub mod validate;
 
 pub use error::{IriError, IriErrorKind, NormalizeError, ResolveError};
-pub use iri::{Iri, IriAuthority, IriHost, IriRef, MappedToUri};
+pub use iri::{Iri, IriAuthority, IriHost, IriRef, MappedToUri, NormalizeMode};
 
 // Test-only: the fixed-buffer formatter the `Debug` redaction tests share. It
 // allocates nothing, so those tests run on the bare `no_std` tier as well.

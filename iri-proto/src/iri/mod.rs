@@ -2,12 +2,14 @@
 
 mod convert;
 mod ip;
+pub(crate) mod normalize;
 pub(crate) mod parse;
 pub(crate) mod resolve;
 #[cfg(test)]
 mod tests;
 
 pub use convert::MappedToUri;
+pub use normalize::NormalizeMode;
 
 use core::hash::{Hash, Hasher};
 

@@ -19,12 +19,13 @@
 
 ## Status
 
-RFC 3987 §2.2 parsing (`Iri`, `IriRef`, `IriAuthority`, `IriHost`),
-zero-reparse `From<uri_proto::*>` conversions, `validate::*` component
-validators, bidi control detection, §3.1/§3.2 IRI/URI conversions
-(`MappedToUri`, `to_uri_*`, `from_uri_*`), and §6.5 / RFC 3986 §5.2 reference
-resolution (`resolved_max_len`, `resolve_into`, `resolve_to_string`) are
-implemented; §5.3 normalisation and IRI percent-encoding land in subsequent PRs.
+Complete RFC 3987 core: §2.2 parsing (`Iri`, `IriRef`, `IriAuthority`,
+`IriHost`), zero-reparse `From<uri_proto::*>` conversions, `validate::*`
+component validators, bidi control detection, §3.1/§3.2 IRI/URI conversions
+(`MappedToUri`, `to_uri_*`, `from_uri_*`), §6.5 / RFC 3986 §5.2 reference
+resolution (`resolve_into`, `resolve_to_string`), §5.3 normalisation and
+bufferless total `eq_normalized`, and bidi-safe IRI percent-encoding
+(`iri_proto::pct`).
 
 ## Feature flags
 

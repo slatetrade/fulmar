@@ -22,10 +22,10 @@ pub(crate) const USERINFO: u16 = REG_NAME | COLON;
 /// RFC 3987 §2.2 `isegment-nz-nc` ASCII literal bytes (non-zero-length without `:`).
 pub(crate) const SEG_NC: u16 = REG_NAME | AT;
 /// RFC 3987 §2.2 `ipchar` ASCII literal bytes (beside `ucschar` and `pct-encoded`).
-#[allow(dead_code, reason = "consumed by PR 5 IRI percent-encoding")]
+#[cfg(test)]
 pub(crate) const PCHAR: u16 = REG_NAME | COLON | AT;
 /// RFC 3987 §2.2 `ipath` ASCII literal bytes (beside `ucschar` and `pct-encoded`).
-pub(crate) const PATH: u16 = PCHAR | SLASH;
+pub(crate) const PATH: u16 = REG_NAME | COLON | AT | SLASH;
 /// RFC 3987 §2.2 `iquery` and `ifragment` ASCII literal bytes.
 pub(crate) const QUERY: u16 = PATH | QMARK;
 
@@ -125,7 +125,7 @@ pub(crate) fn scan(bytes: &[u8], mut i: usize, mask: u16) -> usize {
 /// Advances across ASCII bytes matching `mask` and valid `%XX` triplets.
 ///
 /// Returns `Err(offset)` if a `%` is not followed by two `HEXDIG` bytes.
-#[allow(dead_code, reason = "consumed by ASCII-only fast paths and PR 3+")]
+#[cfg(test)]
 #[inline]
 pub(crate) fn run(bytes: &[u8], mut i: usize, mask: u16) -> Result<usize, usize> {
   while let Some(&b) = bytes.get(i) {
@@ -176,7 +176,7 @@ pub(crate) const fn is_iprivate(ch: char) -> bool {
 }
 
 /// Returns `true` if `ch` matches RFC 3987 §2.2 `iunreserved`.
-#[allow(dead_code, reason = "consumed by PR 3/PR 5 conversion and pct")]
+#[cfg(test)]
 #[inline]
 pub(crate) const fn is_iunreserved(ch: char) -> bool {
   if ch.is_ascii() {
