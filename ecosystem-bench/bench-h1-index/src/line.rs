@@ -2,7 +2,10 @@
 
 use memspan::Scanner;
 
-use crate::masks::{self, ORIGIN, REG_NAME};
+use crate::{
+  masks::{self, ORIGIN, REG_NAME},
+  variant::Variant,
+};
 
 const SP_HTTP_1: u64 = u64::from_le_bytes(*b" HTTP/1.");
 const HTTP_1_0: u64 = u64::from_le_bytes(*b"HTTP/1.0");
@@ -17,7 +20,7 @@ pub(crate) struct RequestLine {
 /// Pair 0 of a request. `delimiter` is the first byte that is not a `tchar`, and `end` is the CR.
 /// Only a path is accepted as the target, and only HTTP/1.1 and HTTP/1.0 as the version.
 #[inline(always)]
-pub(crate) fn request_line<S: Scanner>(
+pub(crate) fn request_line<S: Scanner, V: Variant>(
   scan: S,
   data: &[u8],
   delimiter: usize,
@@ -42,7 +45,7 @@ pub(crate) fn request_line<S: Scanner>(
   }
   let tail_at = target_at + 1;
   let tail_len = version_at - tail_at;
-  if masks::run(scan, &ORIGIN, data, tail_at, tail_len) != tail_len
+  if masks::run::<S, V>(scan, &ORIGIN, data, tail_at, tail_len) != tail_len
     && !is_origin_form(data.get(target_at..version_at)?)
   {
     return None;
@@ -101,8 +104,8 @@ const fn digit(b: u8) -> u8 {
 
 /// The value of `Host`: empty, or a host with an optional port.
 #[inline(always)]
-pub(crate) fn is_host<S: Scanner>(scan: S, data: &[u8], at: usize, len: usize) -> bool {
-  let name = masks::run(scan, &REG_NAME, data, at, len);
+pub(crate) fn is_host<S: Scanner, V: Variant>(scan: S, data: &[u8], at: usize, len: usize) -> bool {
+  let name = masks::run::<S, V>(scan, &REG_NAME, data, at, len);
   name == len || is_host_with_more(data, at, len, name)
 }
 

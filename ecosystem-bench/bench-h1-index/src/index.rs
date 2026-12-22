@@ -6,8 +6,9 @@
 use memspan::{Scanner, TierKind};
 
 use crate::{
+  mask_space,
   masks::{self, TCHAR},
-  variant::VECTOR_FLATTEN,
+  variant::Variant,
 };
 
 /// Main's limits. Positions fit into 16 bits because nothing behind the first limit is looked at.
@@ -17,19 +18,15 @@ pub(crate) const MAX_FIELDS: usize = 64;
 /// Two for each field line, and two for the start line.
 const MAX_POSITIONS: usize = 2 * (MAX_FIELDS + 1);
 
-/// How many positions a block writes without a branch. What it writes beyond its own count is
-/// rubbish: the next block overwrites it, and nothing reads behind the count.
-const UNCONDITIONAL: usize = 8;
+/// A block writes positions beyond its own count, without a branch: at most 64 of them. They are
+/// rubbish: the next block overwrites them, and nothing reads behind the count.
+const MOST_AT_ONCE: usize = 64;
 
-/// The compression writes all 64 positions that a block can have.
-const COMPRESSED: usize = 64;
-
-pub(crate) const SLOTS: usize = MAX_POSITIONS
-  + if VECTOR_FLATTEN {
-    COMPRESSED
-  } else {
-    UNCONDITIONAL
-  };
+pub(crate) const SLOTS: usize = if mask_space::SLOTS > MAX_POSITIONS + MOST_AT_ONCE {
+  mask_space::SLOTS
+} else {
+  MAX_POSITIONS + MOST_AT_ONCE
+};
 pub(crate) type Index = [u16; SLOTS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,14 +57,14 @@ enum Step {
 /// `data[..len]` is what the parser may look at. `data` has at least 64 bytes, and all behind `len`
 /// are zero. Without `STORE` the positions are counted and not written, to time the masks alone.
 #[inline(always)]
-pub(crate) fn index<S: Scanner, const STORE: bool>(
+pub(crate) fn index<S: Scanner, V: Variant, const STORE: bool>(
   scan: S,
   data: &[u8],
   len: usize,
   out: &mut Index,
 ) -> Option<Found> {
   // A control byte, or an empty line in front of the start line.
-  if !masks::is_inside(*data.first()?) {
+  if !masks::is_inside(*data.first()?, V::OBS_TEXT, V::TAB) {
     return None;
   }
   // As if a byte outside P stood in front of the head, and one inside P in front of that.
@@ -80,7 +77,7 @@ pub(crate) fn index<S: Scanner, const STORE: bool>(
   let mut base = 0;
   let (blocks, rest) = data.get(..len)?.as_chunks::<64>();
   for block in blocks {
-    match step::<_, STORE>(scan, block, 0, base, data, &mut state, out) {
+    match step::<_, V, STORE>(scan, block, 0, base, data, &mut state, out) {
       Step::Next => base += 64,
       Step::Refuse => return None,
       Step::End(found) => return Some(found),
@@ -90,7 +87,7 @@ pub(crate) fn index<S: Scanner, const STORE: bool>(
     return None;
   }
   let (block, shift) = masks::window(data, base as usize)?;
-  match step::<_, STORE>(scan, block, shift, base, data, &mut state, out) {
+  match step::<_, V, STORE>(scan, block, shift, base, data, &mut state, out) {
     Step::End(found) => Some(found),
     Step::Next | Step::Refuse => None,
   }
@@ -98,7 +95,7 @@ pub(crate) fn index<S: Scanner, const STORE: bool>(
 
 /// One block. Bit 0 of the masks, once shifted by `shift`, stands for `data[base]`.
 #[inline(always)]
-fn step<S: Scanner, const STORE: bool>(
+fn step<S: Scanner, V: Variant, const STORE: bool>(
   scan: S,
   block: &[u8; 64],
   shift: u32,
@@ -107,7 +104,7 @@ fn step<S: Scanner, const STORE: bool>(
   state: &mut State,
   out: &mut Index,
 ) -> Step {
-  let p = masks::inside(scan, block) >> shift;
+  let p = masks::inside::<S, V>(scan, block) >> shift;
   let np = !p;
   // Inside one long value: nothing starts here and nothing ends. Without the test of the last byte,
   // a line that starts at this block's first byte would be lost.
@@ -122,7 +119,13 @@ fn step<S: Scanner, const STORE: bool>(
   let starts = p & behind_one;
   let ends = np & !behind_one;
   // The sum carries through the run of `tchar`s at the start of each line and stops behind it.
-  let (sum, in_name) = t.carrying_add(starts, state.in_name);
+  let (sum, in_name) = if V::ONE_ADDITION {
+    // A name that goes on from the last block leaves bit 0 of `starts` free: the byte in front of
+    // this block was a `tchar`, and those are all in `P`.
+    t.overflowing_add(starts | u64::from(state.in_name))
+  } else {
+    t.carrying_add(starts, state.in_name)
+  };
   let delimiters = sum & !t;
   let third = np & behind_one & behind_two;
   state.outside = np >> 63;
@@ -133,7 +136,7 @@ fn step<S: Scanner, const STORE: bool>(
     if delimiters & ends != 0 {
       return Step::Refuse;
     }
-    return match flatten::<_, STORE>(scan, delimiters | ends, base, state.count, out) {
+    return match flatten::<_, V, STORE>(scan, delimiters | ends, base, state.count, out) {
       Some(count) => {
         state.count = count;
         Step::Next
@@ -154,7 +157,7 @@ fn step<S: Scanner, const STORE: bool>(
   if delimiters & ends & keep != 0 {
     return Step::Refuse;
   }
-  match flatten::<_, STORE>(scan, (delimiters | ends) & keep, base, state.count, out) {
+  match flatten::<_, V, STORE>(scan, (delimiters | ends) & keep, base, state.count, out) {
     Some(count) => Step::End(Found {
       end,
       count: count as usize,
@@ -165,7 +168,7 @@ fn step<S: Scanner, const STORE: bool>(
 
 /// Appends the position of every bit of `mask`. `None` when that would be more than a valid head has.
 #[inline(always)]
-fn flatten<S: Scanner, const STORE: bool>(
+fn flatten<S: Scanner, V: Variant, const STORE: bool>(
   scan: S,
   mask: u64,
   base: u32,
@@ -173,7 +176,8 @@ fn flatten<S: Scanner, const STORE: bool>(
   out: &mut Index,
 ) -> Option<u32> {
   let first = count as usize;
-  let total = first + mask.count_ones() as usize;
+  let here = mask.count_ones() as usize;
+  let total = first + here;
   if total > MAX_POSITIONS {
     return None;
   }
@@ -182,21 +186,38 @@ fn flatten<S: Scanner, const STORE: bool>(
   }
   let out = out.get_mut(first..)?;
   let kind = scan.kind();
-  if VECTOR_FLATTEN && kind == TierKind::Avx512 {
-    let out = out.first_chunk_mut::<COMPRESSED>()?;
-    masks::store_positions(scan, mask, base as u16, out);
+  if V::COMPRESSED != 0 && kind == TierKind::Avx512 {
+    if V::COMPRESSED == 64 {
+      masks::store_64_positions(scan, mask, base as u16, out.first_chunk_mut()?);
+    } else if here <= 32 {
+      // No valid head has more: the shortest line takes four bytes and gives two positions.
+      masks::store_32_positions(scan, mask, base as u16, out.first_chunk_mut()?);
+    } else {
+      return None;
+    }
     return Some(total as u32);
   }
+  match V::WRITES {
+    4 => write::<4>(kind, mask, base, out)?,
+    6 => write::<6>(kind, mask, base, out)?,
+    _ => write::<8>(kind, mask, base, out)?,
+  }
+  Some(total as u32)
+}
+
+/// Writes `N` positions without a branch, and the others in a loop.
+#[inline(always)]
+fn write<const N: usize>(kind: TierKind, mask: u64, base: u32, out: &mut [u16]) -> Option<()> {
   let mut mask = turned(kind, mask);
-  for slot in out.first_chunk_mut::<UNCONDITIONAL>()? {
+  for slot in out.first_chunk_mut::<N>()? {
     let position = base + take_lowest(kind, &mut mask);
     *slot = masks::opaque(u64::from(position)) as u16;
   }
-  let mut slots = out.iter_mut().skip(UNCONDITIONAL);
+  let mut slots = out.iter_mut().skip(N);
   while mask != 0 {
     *slots.next()? = (base + take_lowest(kind, &mut mask)) as u16;
   }
-  Some(total as u32)
+  Some(())
 }
 
 /// aarch64 counts leading zeros only, so there a mask is turned around once, for all its bits.

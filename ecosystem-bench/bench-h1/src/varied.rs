@@ -8,7 +8,7 @@ use bench_common::{
   fixtures::{RequestOracle, ResponseOracle},
   varied::{self, Contender, Shape},
 };
-use bench_h1_index::Storage;
+use bench_h1_index::{Storage, variant::Candidate};
 use h1_proto::{
   Connection, General, HeaderSlots, Item, ParseOptions, Server, StartLine, parse_request_head_into,
   parse_response_head_into,
@@ -20,7 +20,7 @@ use super::{index_first, target_bytes, verify_ordered_headers};
 /// As many slots as every fixed row has.
 const SLOTS: usize = 64;
 
-fn fulmar(implementation: &'static str, fulmar_variant: &'static str) -> Contender {
+pub(crate) fn fulmar(implementation: &'static str, fulmar_variant: &'static str) -> Contender {
   Contender {
     id: "fulmar",
     implementation,
@@ -115,8 +115,8 @@ fn request_cases(shape: &Shape, out: &mut Vec<BenchCase>) {
   out.push(varied::case(
     shape,
     fulmar(index_first::IMPLEMENTATION, index_first::VARIANT),
-    |head| index_first::check_request(head),
-    move |head| index_first::walk_request(head, &mut storage),
+    |head| index_first::check_request::<Candidate>(head),
+    move |head| index_first::walk_request::<Candidate>(head, &mut storage),
   ));
 
   out.push(varied::case(
@@ -361,8 +361,8 @@ fn response_cases(shape: &Shape, out: &mut Vec<BenchCase>) {
   out.push(varied::case(
     shape,
     fulmar(index_first::IMPLEMENTATION, index_first::VARIANT),
-    |head| index_first::check_response(head),
-    move |head| index_first::walk_response(head, &mut storage),
+    |head| index_first::check_response::<Candidate>(head),
+    move |head| index_first::walk_response::<Candidate>(head, &mut storage),
   ));
 
   let mut fields: Vec<verilith_http::Header> = Vec::with_capacity(SLOTS);

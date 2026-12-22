@@ -2,6 +2,7 @@
 //! head encoding comparing `h1-proto` (`memspan`) against Rust and C competitors.
 
 mod index_first;
+mod variants;
 mod varied;
 
 use std::collections::BTreeMap;
@@ -18,6 +19,7 @@ use bench_common::fixtures::{
   hash_header_ordered, hash_header_pair, normalize_crlf_head,
 };
 use bench_common::{BenchCase, CaseMeta};
+use bench_h1_index::variant::{Base, Candidate};
 use bytecodec::bytes::RemainingBytesDecoder;
 use bytecodec::{DecodeExt, EncodeExt};
 use bytes::{BufMut, BytesMut};
@@ -862,7 +864,7 @@ fn req_cases(
   }
 
   // 13. The index-first prototype
-  out.push(index_first::request_case(
+  out.push(index_first::request_case::<Candidate>(
     workload_id,
     workload_label,
     wire_static,
@@ -1505,7 +1507,7 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
   }
 
   // 12. The index-first prototype
-  out.push(index_first::response_case(
+  out.push(index_first::response_case::<Candidate>(
     "1c_response",
     "1c. response (471 B, 12h)",
     wire_static,
@@ -2909,15 +2911,31 @@ pub fn build_cases() -> Vec<BenchCase> {
 
   cases.extend(varied::cases());
   cases.extend(index_first::fallback_cases());
-  cases.extend(index_first::stage_cases(
-    "1a_get_browser",
-    "1a. get_browser (658 B, 14h)",
-    normalize_crlf_head(GET_BROWSER_SRC).leak(),
-  ));
-  cases.extend(index_first::stage_cases(
-    "1e_minimal_api_get",
-    "1e. Minimal API GET (110 B, 4h)",
-    MINIMAL_API_GET,
-  ));
+  let browser: &'static [u8] = normalize_crlf_head(GET_BROWSER_SRC).leak();
+  for (workload_id, workload_label, input) in [
+    ("1a_get_browser", "1a. get_browser (658 B, 14h)", browser),
+    (
+      "1e_minimal_api_get",
+      "1e. Minimal API GET (110 B, 4h)",
+      MINIMAL_API_GET,
+    ),
+  ] {
+    cases.extend(index_first::stage_cases::<Candidate>(
+      workload_id,
+      workload_label,
+      input,
+    ));
+    cases.extend(index_first::stage_cases::<Base>(
+      workload_id,
+      workload_label,
+      input,
+    ));
+    cases.extend(index_first::narrow_cases::<Candidate>(
+      workload_id,
+      workload_label,
+      input,
+    ));
+  }
+  cases.extend(variants::cases());
   cases
 }

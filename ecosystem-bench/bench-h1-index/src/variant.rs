@@ -1,5 +1,97 @@
-//! What this build measures. Each run of the experiment changes one thing.
+//! The variants of the parser that one build holds, so that one machine times them side by side. Each
+//! of them differs from [`Base`] in one thing, and [`Candidate`] in all that are to stay.
 
-/// On AVX-512, stage 1 stores all positions of a block with one compression, instead of eight scalar
-/// writes and a loop.
-pub const VECTOR_FLATTEN: bool = true;
+use memspan::TierKind;
+
+/// What a variant does. The defaults are [`Base`].
+pub trait Variant: Copy + 'static {
+  const NAME: &'static str;
+
+  /// Whether `P` has the bytes above 0x7F, which RFC 9110 section 5.5 allows in a field value.
+  const OBS_TEXT: bool = false;
+  /// Whether `P` has the tab as well. Only together with `OBS_TEXT`.
+  const TAB: bool = false;
+
+  /// How many positions stage 1 writes for each block without a branch: 4, 6 or 8. A loop writes the
+  /// others.
+  const WRITES: usize = 8;
+  /// On AVX-512, how many positions one compression stores instead: 32 or 64, or 0 for the writes.
+  const COMPRESSED: usize = 0;
+  /// On AVX-512, whether every check of a line is made on masks, as in `mask_space`.
+  const MASK_SPACE: bool = false;
+  /// Whether a carry into a block joins the starts of its lines, so that one addition does for two.
+  const ONE_ADDITION: bool = false;
+
+  /// How many bytes of the target and of `Host` one look-up takes: 16, 32 or 64. AVX-512 takes 64.
+  const STEP: usize = 64;
+  /// Whether stage 2 reads what stands around a line's two positions with two loads instead of four.
+  const TWO_LOADS: bool = false;
+  /// Whether stage 2 looks at a name's first letter before it compares the name.
+  const FIRST_LETTER: bool = false;
+}
+
+macro_rules! variants {
+  ($($name:literal => $variant:ident { $($constant:ident: $type:ty = $value:expr),* $(,)? })*) => {
+    $(
+      #[doc = $name]
+      #[derive(Clone, Copy, Debug)]
+      pub struct $variant;
+
+      impl Variant for $variant {
+        const NAME: &'static str = $name;
+        $(const $constant: $type = $value;)*
+      }
+    )*
+  };
+}
+
+variants! {
+  "base" => Base {}
+  "6 writes" => SixWrites { WRITES: usize = 6 }
+  "4 writes" => FourWrites { WRITES: usize = 4 }
+  "one compression, 64 positions" => Compressed64 { COMPRESSED: usize = 64 }
+  "one compression, 32 positions" => Compressed32 { COMPRESSED: usize = 32 }
+  "checks on masks" => MaskSpace { MASK_SPACE: bool = true }
+  "one addition" => OneAddition { ONE_ADDITION: bool = true }
+  "look-ups of 32 bytes" => Steps32 { STEP: usize = 32 }
+  "look-ups of 16 bytes" => Steps16 { STEP: usize = 16 }
+  "two loads" => TwoLoads { TWO_LOADS: bool = true }
+  "first letter" => FirstLetter { FIRST_LETTER: bool = true }
+  "P with bytes above 0x7F" => ObsText { OBS_TEXT: bool = true }
+  "P with bytes above 0x7F and the tab" => ObsTextAndTab { OBS_TEXT: bool = true, TAB: bool = true }
+  "candidate" => Candidate {
+    OBS_TEXT: bool = true,
+    WRITES: usize = 6,
+    COMPRESSED: usize = 32,
+    ONE_ADDITION: bool = true,
+    STEP: usize = 32,
+    TWO_LOADS: bool = true,
+    FIRST_LETTER: bool = true,
+  }
+}
+
+/// What to do with a variant.
+pub trait Visit {
+  fn visit<V: Variant>(&mut self);
+}
+
+/// Visits every variant whose code on this tier is not the base's: the base first, the candidate last.
+pub fn visit_all(kind: TierKind, visitor: &mut impl Visit) {
+  visitor.visit::<Base>();
+  visitor.visit::<SixWrites>();
+  visitor.visit::<FourWrites>();
+  if kind == TierKind::Avx512 {
+    visitor.visit::<Compressed64>();
+    visitor.visit::<Compressed32>();
+    visitor.visit::<MaskSpace>();
+  } else {
+    visitor.visit::<Steps32>();
+    visitor.visit::<Steps16>();
+  }
+  visitor.visit::<OneAddition>();
+  visitor.visit::<TwoLoads>();
+  visitor.visit::<FirstLetter>();
+  visitor.visit::<ObsText>();
+  visitor.visit::<ObsTextAndTab>();
+  visitor.visit::<Candidate>();
+}

@@ -4,7 +4,8 @@
     objdump -d --demangle --no-show-raw-insn BINARY | python3 ci/h1_index_code.py > code.txt
 
 On x86-64 the prototype's code is in `memspan`'s `enter_avx512` and `enter_avx2`, with the prototype's
-type in the name. On aarch64 that region is inlined, and the prototype's public functions hold it.
+type in the name. On aarch64 that region is inlined, and the prototype's public functions hold it. The
+variant is in the name as well.
 Stops with status 1 when an entry is missing, or when a bit count in it is done in software.
 """
 
@@ -48,7 +49,7 @@ def main():
             continue
         if "enter_avx" in name:
             entries.append(("x86", name, body))
-        elif re.search(r"parse_re(quest|sponse)$|_only$|parse_re(quest|sponse)[^_a-z].*$", name) and "enter_" not in name:
+        elif re.search(r"::(parse_request|parse_response|[a-z]+_only)(::<.*>)?$", name) and "enter_" not in name:
             entries.append(("arm", name, body))
     kinds = {kind for kind, _, _ in entries}
     if "x86" in kinds:

@@ -17,10 +17,13 @@
 mod fields;
 mod index;
 mod line;
+mod mask_space;
 #[allow(unsafe_code)]
 mod masks;
 pub mod stages;
 pub mod variant;
+
+use core::marker::PhantomData;
 
 use memspan::{Scanner, WithTier};
 
@@ -30,6 +33,7 @@ pub use crate::fields::Span;
 use crate::{
   fields::{Keys, fields},
   index::{Index, MAX_FIELDS, MAX_HEAD_BYTES, SLOTS, index},
+  variant::Variant,
 };
 
 /// What the parser writes. The caller keeps one and hands it over again and again: nothing in it is
@@ -123,33 +127,58 @@ impl ResponseHead {
 /// On aarch64 the region that `memspan` enters is inlined, so this function carries the emitted code.
 #[cfg_attr(not(target_arch = "aarch64"), inline)]
 #[cfg_attr(target_arch = "aarch64", inline(never))]
-pub fn parse_request(input: &[u8], out: &mut Storage) -> Option<RequestHead> {
-  memspan::dispatch(ParseRequest { input, out })
+pub fn parse_request<V: Variant>(input: &[u8], out: &mut Storage) -> Option<RequestHead> {
+  memspan::dispatch(ParseRequest::<V> {
+    input,
+    out,
+    variant: PhantomData,
+  })
 }
 
 /// Parses the response head at the start of `input`, or answers `None`: use the exact path.
 #[cfg_attr(not(target_arch = "aarch64"), inline)]
 #[cfg_attr(target_arch = "aarch64", inline(never))]
-pub fn parse_response(input: &[u8], out: &mut Storage) -> Option<ResponseHead> {
-  memspan::dispatch(ParseResponse { input, out })
+pub fn parse_response<V: Variant>(input: &[u8], out: &mut Storage) -> Option<ResponseHead> {
+  memspan::dispatch(ParseResponse::<V> {
+    input,
+    out,
+    variant: PhantomData,
+  })
 }
 
 /// [`parse_request`] on a tier of the caller's choice.
-pub fn parse_request_at(tier: Tier, input: &[u8], out: &mut Storage) -> Option<RequestHead> {
-  tier.dispatch(ParseRequest { input, out })
+pub fn parse_request_at<V: Variant>(
+  tier: Tier,
+  input: &[u8],
+  out: &mut Storage,
+) -> Option<RequestHead> {
+  tier.dispatch(ParseRequest::<V> {
+    input,
+    out,
+    variant: PhantomData,
+  })
 }
 
 /// [`parse_response`] on a tier of the caller's choice.
-pub fn parse_response_at(tier: Tier, input: &[u8], out: &mut Storage) -> Option<ResponseHead> {
-  tier.dispatch(ParseResponse { input, out })
+pub fn parse_response_at<V: Variant>(
+  tier: Tier,
+  input: &[u8],
+  out: &mut Storage,
+) -> Option<ResponseHead> {
+  tier.dispatch(ParseResponse::<V> {
+    input,
+    out,
+    variant: PhantomData,
+  })
 }
 
-struct ParseRequest<'i, 'o> {
+struct ParseRequest<'i, 'o, V> {
   input: &'i [u8],
   out: &'o mut Storage,
+  variant: PhantomData<V>,
 }
 
-impl WithTier for ParseRequest<'_, '_> {
+impl<V: Variant> WithTier for ParseRequest<'_, '_, V> {
   type Output = Option<RequestHead>;
 
   #[inline(always)]
@@ -162,47 +191,108 @@ impl WithTier for ParseRequest<'_, '_> {
     } else {
       input
     };
-    let found = index::<_, true>(scan, data, input.len(), &mut self.out.index)?;
-    let positions = self.out.index.get(..found.count)?;
-    let keys = fields::<true>(data, positions, &mut self.out.spans)?;
-    request(scan, data, positions, found.end, &keys)
+    let lines = first_stage::<S, V, true>(scan, data, input.len(), &mut self.out.index)?;
+    let keys = second_stage::<S, V, true>(scan, data, &lines, self.out)?;
+    request::<S, V>(scan, data, &lines, &keys)
   }
+}
+
+/// What stage 1 knows about a head, beside the positions that it stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lines {
+  /// Where the head ends, its empty line included.
+  end: usize,
+  /// How many lines it has, the start line included.
+  count: usize,
+  /// The start line's first delimiter, and its CR.
+  first: [u16; 2],
+}
+
+impl Lines {
+  /// Where the head ends, its empty line included.
+  pub fn end(&self) -> usize {
+    self.end
+  }
+
+  /// How many lines it has, the start line included.
+  pub fn count(&self) -> usize {
+    self.count
+  }
+}
+
+#[inline(always)]
+fn first_stage<S: Scanner, V: Variant, const STORE: bool>(
+  scan: S,
+  data: &[u8],
+  len: usize,
+  out: &mut Index,
+) -> Option<Lines> {
+  if V::MASK_SPACE && scan.kind() == TierKind::Avx512 {
+    let found = mask_space::index::<S, STORE>(scan, data, len, out)?;
+    return Some(Lines {
+      end: found.end,
+      count: found.lines,
+      first: found.first,
+    });
+  }
+  let found = index::<S, V, STORE>(scan, data, len, out)?;
+  // Two loads, as stage 1 made two stores.
+  let &[delimiter, line_end] = out.first_chunk()?;
+  Some(Lines {
+    end: found.end,
+    count: found.count / 2,
+    first: [delimiter, line_end],
+  })
+}
+
+#[inline(always)]
+fn second_stage<S: Scanner, V: Variant, const REQUEST: bool>(
+  scan: S,
+  data: &[u8],
+  lines: &Lines,
+  out: &mut Storage,
+) -> Option<Keys> {
+  if V::MASK_SPACE && scan.kind() == TierKind::Avx512 {
+    return mask_space::fields::<V, REQUEST>(data, &out.index, lines.count, &mut out.spans);
+  }
+  let positions = out.index.get(..2 * lines.count)?;
+  fields::<V, REQUEST>(data, positions, &mut out.spans)
 }
 
 /// The start line, `Host` and the framing fields of a request whose lines are all well formed.
 #[inline(always)]
-fn request<S: Scanner>(
+fn request<S: Scanner, V: Variant>(
   scan: S,
   data: &[u8],
-  positions: &[u16],
-  end: usize,
+  lines: &Lines,
   keys: &Keys,
 ) -> Option<RequestHead> {
-  let &[delimiter, line_end] = positions.first_chunk()?;
-  let line = line::request_line(scan, data, usize::from(delimiter), usize::from(line_end))?;
+  let [delimiter, line_end] = lines.first;
+  let line = line::request_line::<S, V>(scan, data, usize::from(delimiter), usize::from(line_end))?;
   // HTTP/1.1 needs exactly one `Host`, and HTTP/1.0 may have one.
   let hosts_are_right = keys.hosts == 1 || keys.hosts == 0 && line.minor == 0;
   if !hosts_are_right
-    || !line::is_host(scan, data, keys.host, keys.host_len)
+    || !line::is_host::<S, V>(scan, data, keys.host, keys.host_len)
     || !is_framed(data, keys)
   {
     return None;
   }
   Some(RequestHead {
-    end,
-    fields: positions.len() / 2 - 1,
+    end: lines.end,
+    fields: lines.count - 1,
     method_len: line.method_len,
     target_len: line.target_len,
     minor: line.minor,
   })
 }
 
-struct ParseResponse<'i, 'o> {
+struct ParseResponse<'i, 'o, V> {
   input: &'i [u8],
   out: &'o mut Storage,
+  variant: PhantomData<V>,
 }
 
-impl WithTier for ParseResponse<'_, '_> {
+impl<V: Variant> WithTier for ParseResponse<'_, '_, V> {
   type Output = Option<ResponseHead>;
 
   #[inline(always)]
@@ -215,17 +305,16 @@ impl WithTier for ParseResponse<'_, '_> {
     } else {
       input
     };
-    let found = index::<_, true>(scan, data, input.len(), &mut self.out.index)?;
-    let positions = self.out.index.get(..found.count)?;
-    let keys = fields::<false>(data, positions, &mut self.out.spans)?;
-    let &[_, line_end] = positions.first_chunk()?;
+    let lines = first_stage::<S, V, true>(scan, data, input.len(), &mut self.out.index)?;
+    let keys = second_stage::<S, V, false>(scan, data, &lines, self.out)?;
+    let [_, line_end] = lines.first;
     let line = line::status_line(data, usize::from(line_end))?;
     if !is_framed(data, &keys) {
       return None;
     }
     Some(ResponseHead {
-      end: found.end,
-      fields: positions.len() / 2 - 1,
+      end: lines.end,
+      fields: lines.count - 1,
       reason_len: line.reason_len,
       code: line.code,
       minor: line.minor,

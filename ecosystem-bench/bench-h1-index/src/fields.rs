@@ -1,6 +1,6 @@
 //! Stage 2: from the positions to the fields. Every check goes into one flag, which is tested once.
 
-use crate::index::MAX_FIELDS;
+use crate::{index::MAX_FIELDS, variant::Variant};
 
 const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
 
@@ -46,7 +46,7 @@ pub struct Keys {
 /// The loop runs on after a failed check. From then on a delimiter can stand in front of its line's
 /// start, so the lengths wrap, and nothing is read through them without a bounds check.
 #[inline(always)]
-pub(crate) fn fields<const REQUEST: bool>(
+pub(crate) fn fields<V: Variant, const REQUEST: bool>(
   data: &[u8],
   positions: &[u16],
   spans: &mut [Span; MAX_FIELDS],
@@ -61,18 +61,15 @@ pub(crate) fn fields<const REQUEST: bool>(
   for (&[delimiter, end], span) in lines.iter().zip(spans.iter_mut()) {
     let delimiter = usize::from(delimiter);
     let end = usize::from(end);
-    let [colon, space] = pair(data, delimiter)?;
-    let value = delimiter + 1 + usize::from(space == b' ');
+    let edges = if V::TWO_LOADS {
+      edges_by_two_loads(data, delimiter, end)?
+    } else {
+      edges_by_four_loads(data, delimiter, end)?
+    };
+    let value = edges.value;
     let name_len = delimiter.wrapping_sub(start);
     let value_len = end.wrapping_sub(value);
-
-    wrong |= u32::from(colon ^ b':');
-    wrong |= u32::from(name_len == 0);
-    wrong |= u32::from(u16::from_le_bytes(pair(data, end)?) ^ CRLF);
-    // Below 0x21 only a space or a tab can stand inside P. An empty value has no edges.
-    let first = *data.get(value)?;
-    let last = *data.get(end.wrapping_sub(1))?;
-    wrong |= u32::from((value != end) & ((first < 0x21) | (last < 0x21)));
+    wrong |= edges.wrong | u32::from(name_len == 0);
 
     *span = Span {
       name: start as u16,
@@ -80,7 +77,7 @@ pub(crate) fn fields<const REQUEST: bool>(
       value: value as u16,
       value_len: value_len as u16,
     };
-    if has_key_length::<REQUEST>(name_len) {
+    if may_be_key::<V, REQUEST>(data, start, name_len) {
       keys.note::<REQUEST>(data, start, name_len, value, value_len);
     }
     start = end + 2;
@@ -88,18 +85,89 @@ pub(crate) fn fields<const REQUEST: bool>(
   (wrong == 0).then_some(keys)
 }
 
+/// What stands around the two positions of a field line.
+struct Edges {
+  /// Where the value begins.
+  value: usize,
+  /// Not zero unless a colon, at most one space, a value without blanks at its ends and a CRLF stand
+  /// there. Below 0x21 only a space or a tab can be inside `P`, and an empty value has no ends.
+  wrong: u32,
+}
+
+#[inline(always)]
+fn edges_by_four_loads(data: &[u8], delimiter: usize, end: usize) -> Option<Edges> {
+  let [colon, space] = pair(data, delimiter)?;
+  let value = delimiter + 1 + usize::from(space == b' ');
+  let mut wrong = u32::from(colon ^ b':');
+  wrong |= u32::from(u16::from_le_bytes(pair(data, end)?) ^ CRLF);
+  let first = *data.get(value)?;
+  let last = *data.get(end.wrapping_sub(1))?;
+  wrong |= u32::from((value != end) & ((first < 0x21) | (last < 0x21)));
+  Some(Edges { value, wrong })
+}
+
+/// The first load has the colon and the value's first byte, behind a space or not. The second has the
+/// value's last byte and the CRLF. A valid head has room for both: an empty line ends it.
+#[inline(always)]
+fn edges_by_two_loads(data: &[u8], delimiter: usize, end: usize) -> Option<Edges> {
+  let front = u32::from_le_bytes(four(data, delimiter)?);
+  let back = u32::from_le_bytes(four(data, end.wrapping_sub(1))?);
+  let has_space = front >> 8 & 0xFF == u32::from(b' ');
+  let value = delimiter + 1 + usize::from(has_space);
+  let first = front >> (8 + 8 * u32::from(has_space)) & 0xFF;
+  let last = back & 0xFF;
+  let mut wrong = front & 0xFF ^ u32::from(b':');
+  wrong |= back >> 8 & 0xFFFF ^ u32::from(CRLF);
+  wrong |= u32::from((value != end) & ((first < 0x21) | (last < 0x21)));
+  Some(Edges { value, wrong })
+}
+
 #[inline(always)]
 fn pair(data: &[u8], at: usize) -> Option<[u8; 2]> {
   data.get(at..at + 2)?.first_chunk().copied()
 }
 
-/// Whether a name of this length may be `Host`, `Content-Length` or `Transfer-Encoding`.
 #[inline(always)]
-fn has_key_length<const REQUEST: bool>(name_len: usize) -> bool {
-  const HOST: u32 = 1 << 4;
-  const FRAMING: u32 = 1 << 14 | 1 << 17;
-  let lengths = if REQUEST { HOST | FRAMING } else { FRAMING };
-  name_len < 32 && lengths >> name_len & 1 != 0
+fn four(data: &[u8], at: usize) -> Option<[u8; 4]> {
+  data.get(at..)?.first_chunk().copied()
+}
+
+/// Whether a name may be `Host`, `Content-Length` or `Transfer-Encoding`. Every name that is one
+/// passes, and few others do.
+#[inline(always)]
+pub(crate) fn may_be_key<V: Variant, const REQUEST: bool>(
+  data: &[u8],
+  name: usize,
+  name_len: usize,
+) -> bool {
+  if V::FIRST_LETTER {
+    let letters = if REQUEST {
+      &REQUEST_LETTERS
+    } else {
+      &RESPONSE_LETTERS
+    };
+    let first = data.get(name).copied().unwrap_or_default();
+    first | 0x20 == letters[name_len & 31]
+  } else {
+    const HOST: u32 = 1 << 4;
+    const FRAMING: u32 = 1 << 14 | 1 << 17;
+    let lengths = if REQUEST { HOST | FRAMING } else { FRAMING };
+    name_len < 32 && lengths >> name_len & 1 != 0
+  }
+}
+
+static REQUEST_LETTERS: [u8; 32] = letters(true);
+static RESPONSE_LETTERS: [u8; 32] = letters(false);
+
+/// The first letter that a name of each length needs, in lower case. No byte passes for a zero.
+const fn letters(request: bool) -> [u8; 32] {
+  let mut letters = [0; 32];
+  if request {
+    letters[4] = b'h';
+  }
+  letters[14] = b'c';
+  letters[17] = b't';
+  letters
 }
 
 /// Eight bytes of a name in lower case, and the case bit of each letter among them. A `-` has no
@@ -137,7 +205,7 @@ fn is(name: &[u8; 8], word: Word) -> bool {
 
 impl Keys {
   #[inline(always)]
-  fn note<const REQUEST: bool>(
+  pub(crate) fn note<const REQUEST: bool>(
     &mut self,
     data: &[u8],
     name: usize,

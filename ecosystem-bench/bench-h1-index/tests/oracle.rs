@@ -1,5 +1,6 @@
 //! Whatever the prototype accepts, main's strict parser accepts too, with the same end, the same
-//! start line and the same spans. That holds on every tier of this CPU, and all tiers agree.
+//! start line and the same spans. That holds for every variant on every tier of this CPU, and all
+//! that have the same `P` agree.
 //!
 //! The other half: a plain head must be accepted. Without it, a parser that refuses everything
 //! would pass. `reason_to_refuse` says what is not plain.
@@ -20,7 +21,10 @@ use bench_common::{
   },
   varied::{self, FALLBACK_1A},
 };
-use bench_h1_index::{Span, Storage, parse_request_at, parse_response_at, variant::VECTOR_FLATTEN};
+use bench_h1_index::{
+  RequestHead, ResponseHead, Span, Storage, parse_request_at, parse_response_at,
+  variant::{Variant, Visit, visit_all},
+};
 use h1_main::{
   BodyPlan, Client, Connection, General, HeadView, Item, RequestLine, Server, StartLine,
   StatusLine, Target, Version,
@@ -45,32 +49,94 @@ fn tiers() -> Vec<Tier> {
   .collect()
 }
 
+/// One variant of the prototype on one tier.
+struct Parser {
+  variant: &'static str,
+  tier: Tier,
+  request: fn(Tier, &[u8], &mut Storage) -> Option<RequestHead>,
+  response: fn(Tier, &[u8], &mut Storage) -> Option<ResponseHead>,
+  inside: Inside,
+}
+
+/// Which bytes the variant's `P` has beside 0x20 to 0x7E.
+#[derive(Clone, Copy)]
+struct Inside {
+  obs_text: bool,
+  tab: bool,
+}
+
+impl Inside {
+  fn has(self, b: u8) -> bool {
+    (0x20..=0x7E).contains(&b) || self.obs_text && b > 0x7F || self.tab && b == b'\t'
+  }
+
+  /// 0, 1 or 2.
+  fn number(self) -> usize {
+    usize::from(self.obs_text) + usize::from(self.tab)
+  }
+}
+
+struct Collect {
+  tier: Tier,
+  parsers: Vec<Parser>,
+}
+
+impl Visit for Collect {
+  fn visit<V: Variant>(&mut self) {
+    self.parsers.push(Parser {
+      variant: V::NAME,
+      tier: self.tier,
+      request: parse_request_at::<V>,
+      response: parse_response_at::<V>,
+      inside: Inside {
+        obs_text: V::OBS_TEXT,
+        tab: V::TAB,
+      },
+    });
+  }
+}
+
+/// Every variant on every tier. The base on the best tier is the first.
+fn parsers() -> Vec<Parser> {
+  let mut collect = Collect {
+    tier: Tier::current(),
+    parsers: Vec::new(),
+  };
+  for tier in tiers() {
+    collect.tier = tier;
+    visit_all(tier.kind(), &mut collect);
+  }
+  collect.parsers
+}
+
 #[test]
 fn the_best_tier_of_this_cpu_is_tested() {
   let kinds: Vec<_> = tiers().iter().map(|tier| tier.kind()).collect();
   let best = Tier::current().kind();
   println!("tiers that ran: {kinds:?}; the best of this CPU: {best:?}");
-  println!("the variant: VECTOR_FLATTEN {VECTOR_FLATTEN}");
+  for parser in parsers() {
+    println!("  {:?}: {}", parser.tier.kind(), parser.variant);
+  }
   assert!(kinds.contains(&best), "no code for {best:?} was tested");
 }
 
-/// Runs both parsers on every input and keeps count.
+/// Runs main and every variant on every input and keeps count.
 struct Check {
   name: &'static str,
-  tiers: Vec<Tier>,
+  parsers: Vec<Parser>,
   storage: Storage,
   inputs: u64,
   /// How many of them main accepts.
   valid: u64,
-  /// How many of them the prototype accepts.
+  /// How many of them the base accepts.
   accepted: u64,
-  /// It accepts, and main refuses or reads the head in another way. Counted for each tier.
+  /// A variant accepts, and main refuses or reads the head in another way. Counted for each parser.
   different: u64,
-  /// It refuses a plain head. Counted for each tier.
+  /// A variant refuses a plain head. Counted for each parser.
   needless: u64,
-  /// Two tiers do not give the same answer.
+  /// Two parsers with the same `P` do not give the same answer.
   apart: u64,
-  /// Why it refused heads that main accepts.
+  /// Why the base refused heads that main accepts.
   reasons: BTreeMap<&'static str, u64>,
 }
 
@@ -78,7 +144,7 @@ impl Check {
   fn new(name: &'static str) -> Self {
     Self {
       name,
-      tiers: tiers(),
+      parsers: parsers(),
       storage: Storage::new(),
       inputs: 0,
       valid: 0,
@@ -103,11 +169,16 @@ impl Check {
     };
     let end = items.consumed();
 
-    let mut first = None;
-    for i in 0..self.tiers.len() {
-      let tier = self.tiers[i];
-      let fast = parse_request_at(tier, input, &mut self.storage);
-      let agree = *first.get_or_insert(fast) == fast;
+    let mut first = [None; 3];
+    for i in 0..self.parsers.len() {
+      let Parser {
+        tier,
+        request,
+        inside,
+        ..
+      } = self.parsers[i];
+      let fast = request(tier, input, &mut self.storage);
+      let agree = *first[inside.number()].get_or_insert(fast) == fast;
       let same = match (&fast, &exact) {
         (Some(head), Some((view, line))) => {
           head.end == end
@@ -120,13 +191,13 @@ impl Check {
       let reason = match (&fast, &exact) {
         (None, Some((view, line))) => {
           let usual = has_usual_version(&input[..end]) && is_path(&line.target);
-          reason_to_refuse(input, end, usual, view)
+          reason_to_refuse(input, end, usual, inside, view)
         }
         _ => Some(""),
       };
-      self.judge(input, tier, agree, same, reason, fast.is_some());
+      self.judge(input, i, agree, same, reason, fast.is_some());
     }
-    self.count(exact.is_some(), first.flatten().is_some());
+    self.count(exact.is_some(), first[0].flatten().is_some());
   }
 
   fn response(&mut self, input: &[u8]) {
@@ -144,11 +215,16 @@ impl Check {
     };
     let end = items.consumed();
 
-    let mut first = None;
-    for i in 0..self.tiers.len() {
-      let tier = self.tiers[i];
-      let fast = parse_response_at(tier, input, &mut self.storage);
-      let agree = *first.get_or_insert(fast) == fast;
+    let mut first = [None; 3];
+    for i in 0..self.parsers.len() {
+      let Parser {
+        tier,
+        response,
+        inside,
+        ..
+      } = self.parsers[i];
+      let fast = response(tier, input, &mut self.storage);
+      let agree = *first[inside.number()].get_or_insert(fast) == fast;
       let same = match (&fast, &exact) {
         (Some(head), Some((view, line))) => {
           head.end == end
@@ -161,13 +237,13 @@ impl Check {
       let reason = match (&fast, &exact) {
         (None, Some((view, _))) => {
           let usual = input.starts_with(b"HTTP/1.1") || input.starts_with(b"HTTP/1.0");
-          reason_to_refuse(input, end, usual, view)
+          reason_to_refuse(input, end, usual, inside, view)
         }
         _ => Some(""),
       };
-      self.judge(input, tier, agree, same, reason, fast.is_some());
+      self.judge(input, i, agree, same, reason, fast.is_some());
     }
-    self.count(exact.is_some(), first.flatten().is_some());
+    self.count(exact.is_some(), first[0].flatten().is_some());
   }
 
   fn count(&mut self, valid: bool, accepted: bool) {
@@ -179,7 +255,7 @@ impl Check {
   fn judge(
     &mut self,
     input: &[u8],
-    tier: Tier,
+    parser: usize,
     agree: bool,
     same: bool,
     reason: Option<&'static str>,
@@ -192,7 +268,7 @@ impl Check {
       }
       _ if !agree => {
         self.apart += 1;
-        "THE TIERS DO NOT AGREE"
+        "TWO PARSERS DO NOT AGREE"
       }
       None => {
         self.needless += 1;
@@ -200,15 +276,19 @@ impl Check {
       }
       Some("") => return,
       Some(reason) => {
-        *self.reasons.entry(reason).or_default() += 1;
+        if parser == 0 {
+          *self.reasons.entry(reason).or_default() += 1;
+        }
         return;
       }
     };
     if self.different + self.apart + self.needless <= 5 {
+      let parser = &self.parsers[parser];
       println!(
-        "{what} in {}, tier {:?}, {} bytes:\n  {}",
+        "{what} in {}, {:?}, {}, {} bytes:\n  {}",
         self.name,
-        tier.kind(),
+        parser.tier.kind(),
+        parser.variant,
         input.len(),
         input[..input.len().min(600)].escape_ascii()
       );
@@ -224,8 +304,7 @@ impl Check {
     for (reason, times) in &self.reasons {
       let _ = write!(
         line,
-        "\n    {} valid heads refused: {reason}",
-        times / self.tiers.len() as u64
+        "\n    {times} valid heads refused by the base: {reason}"
       );
     }
     println!("{line}");
@@ -281,11 +360,7 @@ fn has_usual_version(block: &[u8]) -> bool {
   line.ends_with(b"HTTP/1.1") || line.ends_with(b"HTTP/1.0")
 }
 
-fn is_same_request_line(
-  input: &[u8],
-  line: &RequestLine<'_>,
-  head: &bench_h1_index::RequestHead,
-) -> bool {
+fn is_same_request_line(input: &[u8], line: &RequestLine<'_>, head: &RequestHead) -> bool {
   let Target::Origin { path_and_query } = line.target else {
     return false;
   };
@@ -296,11 +371,7 @@ fn is_same_request_line(
     && minor(line.version) == head.minor
 }
 
-fn is_same_status_line(
-  input: &[u8],
-  line: &StatusLine<'_>,
-  head: &bench_h1_index::ResponseHead,
-) -> bool {
+fn is_same_status_line(input: &[u8], line: &StatusLine<'_>, head: &ResponseHead) -> bool {
   line.code == head.code
     && minor(line.version) == head.minor
     && place(input, line.reason) == (13, head.reason_len)
@@ -325,11 +396,6 @@ fn are_same_fields(input: &[u8], view: &HeadView<'_>, spans: &[Span]) -> bool {
   spans.next().is_none()
 }
 
-/// The prototype's `P`.
-fn is_inside(b: u8) -> bool {
-  (0x20..=0x7E).contains(&b)
-}
-
 /// Why the prototype may refuse a head that main accepts. `None` makes the refusal a needless one.
 ///
 /// `usual` is false for a start line that the prototype leaves to main's codecs: a target other than
@@ -338,6 +404,7 @@ fn reason_to_refuse(
   input: &[u8],
   end: usize,
   usual: bool,
+  inside: Inside,
   view: &HeadView<'_>,
 ) -> Option<&'static str> {
   if input.first() == Some(&b'\r') {
@@ -346,7 +413,7 @@ fn reason_to_refuse(
   // CR and LF stand only at the ends of the lines, because main accepted the head.
   if input[..end]
     .iter()
-    .any(|&b| !is_inside(b) && b != b'\r' && b != b'\n')
+    .any(|&b| !inside.has(b) && b != b'\r' && b != b'\n')
   {
     return Some("a byte outside P");
   }
