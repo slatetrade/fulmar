@@ -415,7 +415,11 @@ pub(crate) async fn finish_accept<S: Duplex>(
 
   stream.write_all(response.get(..n).unwrap_or(&[])).await?;
   stream.flush().await?;
-  debug!(path = %summary.path, leftover = buffered.len(), "server handshake complete");
+  debug!(
+    path_len = summary.path.len(),
+    leftover = buffered.len(),
+    "server handshake complete"
+  );
   Ok((
     stream,
     ServerOutcome {
