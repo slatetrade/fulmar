@@ -119,40 +119,6 @@ pub(super) const REG_NAME_LUT: [bool; 256] = build_byte_lut!(
   0xF0,
 );
 
-/// Returns `true` iff `b` is a legal RFC 9110 §5.5 `field-content` byte
-/// (`HTAB / SP / VCHAR / obs-text`).
-pub(super) const fn is_field_content_byte(b: u8) -> bool {
-  b == b'\t' || (b >= 0x20 && b != 0x7F)
-}
-
-/// 256-byte lookup table for RFC 9110 §5.5 `field-content` bytes, used by the
-/// AArch64 NEON short-value GPR peel to avoid NEON-to-GPR stalls on short lines.
-#[cfg(all(
-  target_arch = "aarch64",
-  target_feature = "neon",
-  target_endian = "little",
-  not(miri)
-))]
-pub(super) const FIELD_CONTENT_LUT: [bool; 256] = build_byte_lut!(
-  is_field_content_byte,
-  0x00,
-  0x10,
-  0x20,
-  0x30,
-  0x40,
-  0x50,
-  0x60,
-  0x70,
-  0x80,
-  0x90,
-  0xA0,
-  0xB0,
-  0xC0,
-  0xD0,
-  0xE0,
-  0xF0,
-);
-
 /// 256-byte lookup table for literal RFC 3986 `origin-form` tail bytes.
 pub(super) const ORIGIN_FAST_LUT: [bool; 256] = build_byte_lut!(
   is_origin_fast_byte,
