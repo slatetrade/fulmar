@@ -8,8 +8,8 @@ use bench_common::{
   varied::FALLBACK_1A,
 };
 use bench_h1_index::{
-  Storage, parse_request, parse_response,
-  stages::{fields_only, index_only, line_only},
+  Storage, Tier, TierKind, parse_request, parse_request_at, parse_response,
+  stages::{fields_only, index_only, index_only_at, line_only, masks_only, masks_only_at},
 };
 use h1_proto::{HeaderSlots, ParseOptions, parse_request_head_into};
 
@@ -234,7 +234,7 @@ pub(crate) fn fallback_cases() -> Vec<BenchCase> {
 
 /// Stage 1, stage 2 and the rest, each alone on what the one before it left behind long ago, and the
 /// whole without the walk. If the whole takes clearly longer than its parts, stage 2 waits for the
-/// stores of stage 1.
+/// stores of stage 1. Stage 1 without its writes shows the price of the masks.
 pub(crate) fn stage_cases(
   workload_id: &'static str,
   workload_label: &'static str,
@@ -260,16 +260,29 @@ pub(crate) fn stage_cases(
     let (end, count) = index_only(input, &mut storage).ok_or("stage 1 refused the head")?;
     let keys = fields_only(input, count, &mut storage).ok_or("stage 2 refused the head")?;
     let head = line_only(input, end, count, &keys, &storage).ok_or("the start line was refused")?;
-    if whole != Some(head) {
+    if whole != Some(head) || masks_only(input, &mut storage) != Some((end, count)) {
       return Err(String::from("the parts do not give the whole"));
     }
     check_request(input)
   };
 
+  let mut for_masks = Storage::new();
   let mut for_index = Storage::new();
   let mut for_fields = finished.clone();
   let mut for_whole = Storage::new();
-  vec![
+  let mut cases = vec![
+    BenchCase {
+      meta: row(
+        "stage 1: the masks alone",
+        "index_first_masks",
+        "positions counted, not stored",
+      ),
+      check: Box::new(check_parts),
+      run: Box::new(move || {
+        let (end, count) = masks_only(black_box(input), &mut for_masks).expect("the masks");
+        (end + count) as u64
+      }),
+    },
     BenchCase {
       meta: row("stage 1: the index", "index_first_stage_1", ""),
       check: Box::new(check_parts),
@@ -307,6 +320,72 @@ pub(crate) fn stage_cases(
       check: Box::new(check_parts),
       run: Box::new(move || {
         let head = parse_request(black_box(input), &mut for_whole).expect("the whole");
+        (head.end + head.fields) as u64
+      }),
+    },
+  ];
+  if Tier::current().kind() == TierKind::Avx512 {
+    cases.extend(narrow_cases(input, &row));
+  }
+  cases
+}
+
+/// The AVX2 tier on a CPU that has AVX-512: what the narrower vectors cost on the same core.
+fn narrow_cases(
+  input: &'static [u8],
+  row: &dyn Fn(&'static str, &'static str, &'static str) -> CaseMeta,
+) -> Vec<BenchCase> {
+  let tier = Tier::current().at_most(TierKind::Avx2);
+  let check = move || -> Result<(), String> {
+    let (mut best, mut narrow) = (Storage::new(), Storage::new());
+    if tier.kind() != TierKind::Avx2
+      || parse_request_at(tier, input, &mut narrow) != parse_request(input, &mut best)
+      || index_only_at(tier, input, &mut narrow) != index_only(input, &mut best)
+      || masks_only_at(tier, input, &mut narrow) != masks_only(input, &mut best)
+    {
+      return Err(String::from("the two tiers do not agree"));
+    }
+    Ok(())
+  };
+  let mut for_masks = Storage::new();
+  let mut for_index = Storage::new();
+  let mut for_whole = Storage::new();
+  vec![
+    BenchCase {
+      meta: row(
+        "AVX2 tier, stage 1: the masks alone",
+        "index_first_masks_avx2",
+        "positions counted, not stored",
+      ),
+      check: Box::new(check),
+      run: Box::new(move || {
+        let found = masks_only_at(tier, black_box(input), &mut for_masks);
+        let (end, count) = found.expect("the masks");
+        (end + count) as u64
+      }),
+    },
+    BenchCase {
+      meta: row(
+        "AVX2 tier, stage 1: the index",
+        "index_first_stage_1_avx2",
+        "",
+      ),
+      check: Box::new(check),
+      run: Box::new(move || {
+        let found = index_only_at(tier, black_box(input), &mut for_index);
+        let (end, count) = found.expect("stage 1");
+        (end + count) as u64
+      }),
+    },
+    BenchCase {
+      meta: row(
+        "AVX2 tier, the whole",
+        "index_first_whole_avx2",
+        "without the walk",
+      ),
+      check: Box::new(check),
+      run: Box::new(move || {
+        let head = parse_request_at(tier, black_box(input), &mut for_whole).expect("the whole");
         (head.end + head.fields) as u64
       }),
     },

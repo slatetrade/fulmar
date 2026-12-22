@@ -264,6 +264,10 @@ jobs:
           path: h1-index-code.txt
           if-no-files-found: error
           retention-days: 30
+      - name: Print the clock of this CPU, and whether the runner has hardware counters
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cc -O2 -o cpu-probe ci/cpu_probe.c && sudo ./cpu-probe
 
   measure-aarch64:
     name: measure-aarch64 (${{ matrix.label }})
@@ -394,6 +398,10 @@ jobs:
           path: h1-index-code.txt
           if-no-files-found: error
           retention-days: 30
+      - name: Print the clock of this CPU, and whether the runner has hardware counters
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cc -O2 -o cpu-probe ci/cpu_probe.c && sudo ./cpu-probe
 
   merge:
     name: ecosystem-bench merge

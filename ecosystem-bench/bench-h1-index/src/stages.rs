@@ -3,7 +3,7 @@
 //!
 //! The input must have at least 64 bytes and at most 16,384. Every other input gets `None`.
 
-use memspan::{Scanner, WithTier};
+use memspan::{Scanner, Tier, WithTier};
 
 pub use crate::fields::Keys;
 use crate::{
@@ -21,15 +21,31 @@ fn is_measurable(input: &[u8]) -> bool {
 /// Stage 1 alone. Answers where the head ends, and how many positions the index now holds.
 #[cfg_attr(target_arch = "aarch64", inline(never))]
 pub fn index_only(input: &[u8], out: &mut Storage) -> Option<(usize, usize)> {
-  memspan::dispatch(IndexOnly { input, out })
+  memspan::dispatch(IndexOnly::<true> { input, out })
 }
 
-struct IndexOnly<'i, 'o> {
+/// Stage 1 without its writes: the masks of every block, and how many positions they hold.
+#[cfg_attr(target_arch = "aarch64", inline(never))]
+pub fn masks_only(input: &[u8], out: &mut Storage) -> Option<(usize, usize)> {
+  memspan::dispatch(IndexOnly::<false> { input, out })
+}
+
+/// [`index_only`] on a tier of the caller's choice.
+pub fn index_only_at(tier: Tier, input: &[u8], out: &mut Storage) -> Option<(usize, usize)> {
+  tier.dispatch(IndexOnly::<true> { input, out })
+}
+
+/// [`masks_only`] on a tier of the caller's choice.
+pub fn masks_only_at(tier: Tier, input: &[u8], out: &mut Storage) -> Option<(usize, usize)> {
+  tier.dispatch(IndexOnly::<false> { input, out })
+}
+
+struct IndexOnly<'i, 'o, const STORE: bool> {
   input: &'i [u8],
   out: &'o mut Storage,
 }
 
-impl WithTier for IndexOnly<'_, '_> {
+impl<const STORE: bool> WithTier for IndexOnly<'_, '_, STORE> {
   type Output = Option<(usize, usize)>;
 
   #[inline(always)]
@@ -37,7 +53,7 @@ impl WithTier for IndexOnly<'_, '_> {
     if !is_measurable(self.input) {
       return None;
     }
-    let found = index(scan, self.input, self.input.len(), &mut self.out.index)?;
+    let found = index::<_, STORE>(scan, self.input, self.input.len(), &mut self.out.index)?;
     Some((found.end, found.count))
   }
 }

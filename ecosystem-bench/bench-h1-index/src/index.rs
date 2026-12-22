@@ -47,9 +47,9 @@ enum Step {
 }
 
 /// `data[..len]` is what the parser may look at. `data` has at least 64 bytes, and all behind `len`
-/// are zero.
+/// are zero. Without `STORE` the positions are counted and not written, to time the masks alone.
 #[inline(always)]
-pub(crate) fn index<S: Scanner>(
+pub(crate) fn index<S: Scanner, const STORE: bool>(
   scan: S,
   data: &[u8],
   len: usize,
@@ -69,7 +69,7 @@ pub(crate) fn index<S: Scanner>(
   let mut base = 0;
   let (blocks, rest) = data.get(..len)?.as_chunks::<64>();
   for block in blocks {
-    match step(scan, block, 0, base, data, &mut state, out) {
+    match step::<_, STORE>(scan, block, 0, base, data, &mut state, out) {
       Step::Next => base += 64,
       Step::Refuse => return None,
       Step::End(found) => return Some(found),
@@ -79,7 +79,7 @@ pub(crate) fn index<S: Scanner>(
     return None;
   }
   let (block, shift) = masks::window(data, base as usize)?;
-  match step(scan, block, shift, base, data, &mut state, out) {
+  match step::<_, STORE>(scan, block, shift, base, data, &mut state, out) {
     Step::End(found) => Some(found),
     Step::Next | Step::Refuse => None,
   }
@@ -87,7 +87,7 @@ pub(crate) fn index<S: Scanner>(
 
 /// One block. Bit 0 of the masks, once shifted by `shift`, stands for `data[base]`.
 #[inline(always)]
-fn step<S: Scanner>(
+fn step<S: Scanner, const STORE: bool>(
   scan: S,
   block: &[u8; 64],
   shift: u32,
@@ -122,7 +122,7 @@ fn step<S: Scanner>(
     if delimiters & ends != 0 {
       return Step::Refuse;
     }
-    return match flatten(scan, delimiters | ends, base, state.count, out) {
+    return match flatten::<_, STORE>(scan, delimiters | ends, base, state.count, out) {
       Some(count) => {
         state.count = count;
         Step::Next
@@ -143,7 +143,7 @@ fn step<S: Scanner>(
   if delimiters & ends & keep != 0 {
     return Step::Refuse;
   }
-  match flatten(scan, (delimiters | ends) & keep, base, state.count, out) {
+  match flatten::<_, STORE>(scan, (delimiters | ends) & keep, base, state.count, out) {
     Some(count) => Step::End(Found {
       end,
       count: count as usize,
@@ -154,11 +154,20 @@ fn step<S: Scanner>(
 
 /// Appends the position of every bit of `mask`. `None` when that would be more than a valid head has.
 #[inline(always)]
-fn flatten<S: Scanner>(scan: S, mask: u64, base: u32, count: u32, out: &mut Index) -> Option<u32> {
+fn flatten<S: Scanner, const STORE: bool>(
+  scan: S,
+  mask: u64,
+  base: u32,
+  count: u32,
+  out: &mut Index,
+) -> Option<u32> {
   let first = count as usize;
   let total = first + mask.count_ones() as usize;
   if total > MAX_POSITIONS {
     return None;
+  }
+  if !STORE {
+    return Some(total as u32);
   }
   let out = out.get_mut(first..)?;
   let kind = scan.kind();

@@ -21,7 +21,9 @@ mod line;
 mod masks;
 pub mod stages;
 
-use memspan::{Scanner, Tier, WithTier};
+use memspan::{Scanner, WithTier};
+
+pub use memspan::{Tier, TierKind};
 
 pub use crate::fields::Span;
 use crate::{
@@ -159,7 +161,7 @@ impl WithTier for ParseRequest<'_, '_> {
     } else {
       input
     };
-    let found = index(scan, data, input.len(), &mut self.out.index)?;
+    let found = index::<_, true>(scan, data, input.len(), &mut self.out.index)?;
     let positions = self.out.index.get(..found.count)?;
     let keys = fields::<true>(data, positions, &mut self.out.spans)?;
     request(scan, data, positions, found.end, &keys)
@@ -212,7 +214,7 @@ impl WithTier for ParseResponse<'_, '_> {
     } else {
       input
     };
-    let found = index(scan, data, input.len(), &mut self.out.index)?;
+    let found = index::<_, true>(scan, data, input.len(), &mut self.out.index)?;
     let positions = self.out.index.get(..found.count)?;
     let keys = fields::<false>(data, positions, &mut self.out.spans)?;
     let &[_, line_end] = positions.first_chunk()?;
