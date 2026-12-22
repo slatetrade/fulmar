@@ -1,13 +1,14 @@
 //! The limits a reader holds a form to.
 
-/// The ceilings one form is held to: how many parts, how long each part head,
-/// and how many bytes in all.
+/// The ceilings and forwarding rules one form is held to: how many parts, how
+/// long each part head, how many bytes in all, and whether a `filename*` or a
+/// filename continuation is refused.
 ///
-/// A form that passes one ends in a typed, terminal
+/// A form that passes a limit or breaks a rule ends in a typed, terminal
 /// [`FormDataError`](crate::FormDataError), and no event is yielded for a byte
 /// past the limit.
 ///
-/// # What each counts
+/// # What each sets
 ///
 /// - **`max_parts`** counts every part. The part one over the limit is
 ///   [`TooManyParts`](crate::FormDataError::TooManyParts), whatever its fields
@@ -20,6 +21,21 @@
 /// - **`max_total_bytes`** counts every byte the reader consumes: the preamble,
 ///   every part, the padding runs and the epilogue. It is a `u64`, because a
 ///   body can be longer than a 32-bit `usize`.
+/// - **`refuse_extended_filename`** refuses every `filename*`, and every
+///   RFC 2231 continuation of the `filename` group such as `filename*0` or
+///   `filename*0*`, alone or beside another member, with
+///   [`ExtendedFilename`](crate::FormDataError::ExtendedFilename), as soon as
+///   its name is read. Off by default, which admits .NET's exact `filename` /
+///   `filename*` pair and skips a lone `filename*` or continuation as no
+///   filename. A gateway that forwards the body to another parser sets it:
+///   another parser can read a filename from a starred member where this
+///   crate reports none (Go reads a lone `filename*` and a lone continuation,
+///   undici a lone `filename*`), or decode it differently (Netty reads `+` as
+///   a space). With it on, a lone `filename` is the only member of the group
+///   left. The other differences between readers, which
+///   [`DispositionValue`](crate::DispositionValue) lists, remain. Two plain
+///   `filename` parameters stay
+///   [`RepeatedFilename`](crate::FormDataError::RepeatedFilename) either way.
 ///
 /// # Zero is a limit
 ///
@@ -53,11 +69,15 @@
 ///   about 1.7 KiB, so 2 KiB admits the worst head such a name and filename
 ///   make. It is also the least scratch a reader of a discontiguous input owns,
 ///   so 2 KiB is the per-stream memory the default costs.
+/// - **`refuse_extended_filename` is `false`.** .NET's `filename` beside
+///   `filename*` pair is admitted when spelled in HttpClient's template; set to
+///   `true` on a gateway that forwards the raw body to another parser.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct Limits {
   max_parts: usize,
   max_part_head_bytes: usize,
   max_total_bytes: u64,
+  refuse_extended_filename: bool,
 }
 
 impl Limits {
@@ -77,6 +97,7 @@ impl Limits {
       max_parts: Self::DEFAULT_MAX_PARTS,
       max_part_head_bytes: Self::DEFAULT_MAX_PART_HEAD_BYTES,
       max_total_bytes: Self::DEFAULT_MAX_TOTAL_BYTES,
+      refuse_extended_filename: false,
     }
   }
 
@@ -110,6 +131,26 @@ impl Limits {
     self
   }
 
+  /// Sets whether a part head carrying a `filename*`, or an RFC 2231
+  /// continuation of the `filename` group such as `filename*0` or
+  /// `filename*0*`, is refused with
+  /// [`ExtendedFilename`](crate::FormDataError::ExtendedFilename), alone or
+  /// beside another member, as soon as its name is read.
+  ///
+  /// Defaults to `false`, which admits .NET's exact template pair and skips a
+  /// lone starred member as no filename. Set to `true` on a gateway that
+  /// forwards the raw body to another parser, which can read a filename from a
+  /// starred member where this crate reports none. The other differences
+  /// between readers, which [`DispositionValue`](crate::DispositionValue)
+  /// lists, remain. A lone `filename` is unaffected, and two plain `filename`
+  /// parameters stay
+  /// [`RepeatedFilename`](crate::FormDataError::RepeatedFilename).
+  #[must_use]
+  pub const fn with_refuse_extended_filename(mut self, refuse_extended_filename: bool) -> Self {
+    self.refuse_extended_filename = refuse_extended_filename;
+    self
+  }
+
   /// How many parts a form may hold.
   #[must_use]
   pub const fn max_parts(&self) -> usize {
@@ -126,6 +167,13 @@ impl Limits {
   #[must_use]
   pub const fn max_total_bytes(&self) -> u64 {
     self.max_total_bytes
+  }
+
+  /// Whether every `filename*` and every continuation of the `filename` group
+  /// is refused with [`ExtendedFilename`](crate::FormDataError::ExtendedFilename).
+  #[must_use]
+  pub const fn refuse_extended_filename(&self) -> bool {
+    self.refuse_extended_filename
   }
 }
 

@@ -156,10 +156,17 @@ fn member<'a>(attribute: &'a [u8], base: &[u8]) -> Option<&'a [u8]> {
 /// The `name` group admits one member. The `filename` group admits one member,
 /// or one `filename` and one `filename*` together.
 ///
+/// With `refuse_extended_filename` set, a `filename*` and an RFC 2231
+/// continuation such as `filename*0` or `filename*0*` are refused at their
+/// attribute with [`FormDataError::ExtendedFilename`], alone or beside any
+/// other member, before their value is read. The `filename` group then admits
+/// only a lone `filename`.
+///
 /// The caller holds a [`Flavour::Form`] part to having a name.
 pub(crate) fn read<'e>(
   value: &'e [u8],
   flavour: Flavour,
+  refuse_extended_filename: bool,
 ) -> Result<Disposition<'e>, FormDataError> {
   let value = skip_ows(value);
   let end = value
@@ -215,7 +222,12 @@ pub(crate) fn read<'e>(
         name_seen = true;
       }
       // A `filename` and a `filename*` may stand together, each once. A
-      // continuation stands only alone.
+      // continuation stands only alone. With `refuse_extended_filename`, every
+      // starred member is refused by its name alone, so the group can hold
+      // only a lone `filename`.
+      Parameter::FilenameExtended | Parameter::FilenameStarred if refuse_extended_filename => {
+        return Err(FormDataError::ExtendedFilename);
+      }
       Parameter::Filename => {
         if disposition.filename.is_some() || filename_starred {
           return Err(FormDataError::RepeatedFilename);
