@@ -595,12 +595,7 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[cfg_attr(not(debug_assertions), inline(always))]
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
-    let min = if self.0.kind() == memspan::TierKind::Neon {
-      NEON_FIELD_VALUE_MIN
-    } else {
-      MEMSPAN_SCAN_MIN
-    };
-    if bytes.len() < min {
+    if bytes.len() < MEMSPAN_SCAN_MIN {
       return validate_field_value_swar(bytes);
     }
     let valid = self.0.skip_field_content(bytes);
@@ -714,12 +709,6 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
 /// `memspan` SIMD instead of 64-bit SWAR / unrolled LUT.
 #[cfg(feature = "memspan")]
 const MEMSPAN_SCAN_MIN: usize = 16;
-
-/// Minimum field-value length on AArch64 NEON before outbound validation enters
-/// `memspan::Scanner::skip_field_content`, keeping `< 48 B` values purely in
-/// 64-bit GPR SWAR without NEON-to-GPR stalls.
-#[cfg(feature = "memspan")]
-const NEON_FIELD_VALUE_MIN: usize = 48;
 
 /// Leading bytes peeled through 64-bit SWAR before `Avx512` strict-head value
 /// scans enter `memspan::Scanner::skip_field_content`, keeping typical `< 64 B`
