@@ -100,7 +100,7 @@ fn step<S: Scanner>(
   let np = !p;
   // Inside one long value: nothing starts here and nothing ends. Without the test of the last byte,
   // a line that starts at this block's first byte would be lost.
-  if np | u64::from(state.in_name) == 0 {
+  if np | state.outside | u64::from(state.in_name) == 0 {
     state.outside_two = 0;
     return Step::Next;
   }
@@ -164,7 +164,8 @@ fn flatten<S: Scanner>(scan: S, mask: u64, base: u32, count: u32, out: &mut Inde
   let kind = scan.kind();
   let mut mask = turned(kind, mask);
   for slot in out.first_chunk_mut::<UNCONDITIONAL>()? {
-    *slot = (base + take_lowest(kind, &mut mask)) as u16;
+    let position = base + take_lowest(kind, &mut mask);
+    *slot = masks::opaque(u64::from(position)) as u16;
   }
   let mut slots = out.iter_mut().skip(UNCONDITIONAL);
   while mask != 0 {
@@ -189,11 +190,11 @@ fn turned(kind: TierKind, mask: u64) -> u64 {
 fn take_lowest(kind: TierKind, mask: &mut u64) -> u32 {
   if kind == TierKind::Neon {
     let number = mask.leading_zeros();
-    *mask &= !(1u64 << 63).wrapping_shr(number);
+    *mask = masks::opaque(*mask & !(1u64 << 63).wrapping_shr(number));
     number
   } else {
     let number = mask.trailing_zeros();
-    *mask &= mask.wrapping_sub(1);
+    *mask = masks::opaque(*mask & mask.wrapping_sub(1));
     number
   }
 }

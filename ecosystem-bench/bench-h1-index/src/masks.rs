@@ -115,9 +115,8 @@ pub(crate) fn inside<S: Scanner>(scan: S, block: &[u8; 64]) -> u64 {
     // SAFETY: the same, for the x86-64-v3 set.
     #[cfg(target_arch = "x86_64")]
     TierKind::Avx2 => unsafe { x86::inside_avx2(block) },
-    // SAFETY: the same, for NEON.
-    #[cfg(target_arch = "aarch64")]
-    TierKind::Neon => unsafe { neon::inside(block) },
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    TierKind::Neon => neon::inside(block),
     _ => look_up(&INSIDE, block),
   }
 }
@@ -132,9 +131,8 @@ pub(crate) fn members<S: Scanner>(scan: S, class: &'static Class, block: &[u8; 6
     // SAFETY: as in `inside`.
     #[cfg(target_arch = "x86_64")]
     TierKind::Avx2 => unsafe { x86::members_avx2(&class.low, block) },
-    // SAFETY: as in `inside`.
-    #[cfg(target_arch = "aarch64")]
-    TierKind::Neon => unsafe { neon::members(&class.low, block) },
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    TierKind::Neon => neon::members(&class.low, block),
     _ => look_up(&class.table, block),
   }
 }
@@ -146,6 +144,25 @@ fn look_up(table: &[bool; 256], block: &[u8; 64]) -> u64 {
     mask |= u64::from(table[usize::from(b)]) << i;
   }
   mask
+}
+
+/// Gives `x` back, and hides from the compiler all that it knows about it.
+///
+/// The flatten needs this. LLVM would gather its eight positions in a vector register, to store them
+/// at once, and that costs more than it saves. It also knows which low bits a mask has lost already,
+/// and then makes two instructions of one `blsr`.
+#[inline(always)]
+pub(crate) fn opaque(mut x: u64) -> u64 {
+  // SAFETY: the assembly is a comment. It changes no register, no flag and no memory.
+  #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+  unsafe {
+    core::arch::asm!(
+      "/* {0} */",
+      inout(reg) x,
+      options(pure, nomem, nostack, preserves_flags)
+    );
+  }
+  x
 }
 
 /// The 64 bytes that begin at `at`, or the last 64 when fewer than that are left. The second value
@@ -303,7 +320,9 @@ mod x86 {
   }
 }
 
-#[cfg(target_arch = "aarch64")]
+// Plain functions, inlined always. NEON belongs to the target, so no caller lacks it; and behind
+// `#[target_feature]` inlining is only a wish, which LLVM did not grant everywhere.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
   use core::arch::aarch64::{
     uint8x16_t, vaddq_u8, vandq_u8, vcgtq_s8, vdupq_n_s8, vdupq_n_u8, vgetq_lane_u64, vld1q_u8,
@@ -315,18 +334,17 @@ mod neon {
   /// One bit for each lane of a half vector.
   const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
-  #[inline]
-  #[target_feature(enable = "neon")]
+  #[inline(always)]
   fn table(table: &[u8; 16]) -> uint8x16_t {
-    // SAFETY: `table` is 16 readable bytes.
+    // SAFETY: `table` is 16 readable bytes, and the whole build has NEON.
     unsafe { vld1q_u8(table.as_ptr()) }
   }
 
-  #[inline]
-  #[target_feature(enable = "neon")]
+  #[inline(always)]
   fn load(block: &[u8; 64]) -> [uint8x16_t; 4] {
     let at = block.as_ptr();
-    // SAFETY: the four loads lie inside the 64 readable bytes of `block`.
+    // SAFETY: the four loads lie inside the 64 readable bytes of `block`, and the whole build has
+    // NEON.
     unsafe {
       [
         vld1q_u8(at),
@@ -339,27 +357,30 @@ mod neon {
 
   /// One bit for each lane of four vectors whose lanes are 0x00 or 0xFF: three rounds of pairwise
   /// additions gather the weights.
-  #[inline]
-  #[target_feature(enable = "neon")]
+  #[inline(always)]
   fn movemask(lanes: [uint8x16_t; 4]) -> u64 {
     let weights = table(&WEIGHTS);
     let [a, b, c, d] = lanes;
-    let ab = vpaddq_u8(vandq_u8(a, weights), vandq_u8(b, weights));
-    let cd = vpaddq_u8(vandq_u8(c, weights), vandq_u8(d, weights));
-    let all = vpaddq_u8(ab, cd);
-    vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(all, all)))
+    // SAFETY: the whole build has NEON.
+    unsafe {
+      let ab = vpaddq_u8(vandq_u8(a, weights), vandq_u8(b, weights));
+      let cd = vpaddq_u8(vandq_u8(c, weights), vandq_u8(d, weights));
+      let all = vpaddq_u8(ab, cd);
+      vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(all, all)))
+    }
   }
 
-  #[inline]
-  #[target_feature(enable = "neon")]
+  #[inline(always)]
   fn inside_lanes(v: uint8x16_t) -> uint8x16_t {
-    let next = vaddq_u8(v, vdupq_n_u8(1));
-    vcgtq_s8(vreinterpretq_s8_u8(next), vdupq_n_s8(0x20))
+    // SAFETY: the whole build has NEON.
+    unsafe {
+      let next = vaddq_u8(v, vdupq_n_u8(1));
+      vcgtq_s8(vreinterpretq_s8_u8(next), vdupq_n_s8(0x20))
+    }
   }
 
   /// 0x20 to 0x7E: the next byte is above 0x20 as a signed number.
-  #[inline]
-  #[target_feature(enable = "neon")]
+  #[inline(always)]
   pub(super) fn inside(block: &[u8; 64]) -> u64 {
     let [a, b, c, d] = load(block);
     movemask([
@@ -370,17 +391,34 @@ mod neon {
     ])
   }
 
-  #[inline]
-  #[target_feature(enable = "neon")]
+  #[inline(always)]
   fn member_lanes(low: uint8x16_t, high: uint8x16_t, v: uint8x16_t) -> uint8x16_t {
-    vtstq_u8(
-      vqtbl1q_u8(low, vandq_u8(v, vdupq_n_u8(0x0F))),
-      vqtbl1q_u8(high, vshrq_n_u8::<4>(v)),
-    )
+    // SAFETY: the whole build has NEON.
+    let lanes = unsafe {
+      vtstq_u8(
+        vqtbl1q_u8(low, vandq_u8(v, vdupq_n_u8(0x0F))),
+        vqtbl1q_u8(high, vshrq_n_u8::<4>(v)),
+      )
+    };
+    opaque(lanes)
   }
 
-  #[inline]
-  #[target_feature(enable = "neon")]
+  /// Gives the lanes back. LLVM would otherwise merge the test above with the weights of `movemask`,
+  /// and make three instructions of two.
+  #[inline(always)]
+  fn opaque(mut lanes: uint8x16_t) -> uint8x16_t {
+    // SAFETY: the assembly is a comment. It changes no register, no flag and no memory.
+    unsafe {
+      core::arch::asm!(
+        "/* {0:v} */",
+        inout(vreg) lanes,
+        options(pure, nomem, nostack, preserves_flags)
+      );
+    }
+    lanes
+  }
+
+  #[inline(always)]
   pub(super) fn members(low: &[u8; 16], block: &[u8; 64]) -> u64 {
     let (low, high) = (table(low), table(&HIGH));
     let [a, b, c, d] = load(block);
