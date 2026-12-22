@@ -1,5 +1,7 @@
 //! Base endpoints and relative-path joining without dropping the base path prefix.
 
+#[cfg(feature = "cower")]
+use super::fmt_parts;
 use super::{
   Endpoint, EndpointError, EndpointErrorKind, RequestTarget, Scheme, checked_rendered_len,
   write_parts,
@@ -283,6 +285,17 @@ pub struct Joined<'t> {
 }
 
 impl<'t> Joined<'t> {
+  /// `Some` when the joined absolute URI is identical to the base slice
+  /// (no inserted `/` and empty tail).
+  #[must_use]
+  pub const fn as_str(&self) -> Option<&'t str> {
+    if !self.slash && self.tail.is_empty() {
+      Some(self.base)
+    } else {
+      None
+    }
+  }
+
   /// The origin-form request target (or WebSocket resource name) for this
   /// joined URI.
   #[must_use]
@@ -332,6 +345,71 @@ impl<'t> Joined<'t> {
     }
     write_parts(out, self.base.as_bytes(), self.slash, self.tail.as_bytes());
     Ok(need)
+  }
+
+  /// Returns the joined absolute URI as a policy-backed [`cower::Cow<'t, str, P>`](cower::Cow),
+  /// borrowing when [`Joined::as_str`] is `Some` and writing directly into `P::Owned`
+  /// otherwise (bare `no_std` compatible).
+  ///
+  /// Note: [`cower::Cow`]'s `Debug` prints the URI bytes. Do not `{:?}`-log
+  /// the returned value if the URI carries secrets.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`core::fmt::Error`] if `P::Owned` cannot accept the rendered URI.
+  #[cfg(feature = "cower")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "cower")))]
+  pub fn try_to_cower<P>(&self) -> Result<cower::Cow<'t, str, P>, core::fmt::Error>
+  where
+    P: ?Sized,
+    str: cower::ToOwned<P>,
+    <str as cower::ToOwned<P>>::Owned: Default + core::fmt::Write,
+  {
+    if let Some(s) = self.as_str() {
+      return Ok(cower::Cow::borrowed(s));
+    }
+    let mut out = <str as cower::ToOwned<P>>::Owned::default();
+    fmt_parts(&mut out, self.base, self.slash, self.tail)?;
+    Ok(cower::Cow::owned(out))
+  }
+
+  /// Returns the joined absolute URI as a heap-backed [`cower::Cow<'t, str, P>`](cower::Cow),
+  /// borrowing when [`Joined::as_str`] is `Some`.
+  ///
+  /// Note: [`cower::Cow`]'s `Debug` prints the URI bytes. Do not `{:?}`-log
+  /// the returned value if the URI carries secrets.
+  ///
+  /// # Panics
+  ///
+  /// Panics on allocation failure or capacity overflow.
+  #[cfg(all(
+    feature = "cower",
+    any(feature = "alloc", feature = "std", feature = "no-atomic")
+  ))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(
+      feature = "cower",
+      any(feature = "alloc", feature = "std", feature = "no-atomic")
+    )))
+  )]
+  #[must_use]
+  pub fn to_cower<P>(&self) -> cower::Cow<'t, str, P>
+  where
+    P: ?Sized,
+    str: cower::ToOwned<P>,
+    <str as cower::ToOwned<P>>::Owned: From<std::string::String>,
+  {
+    if let Some(s) = self.as_str() {
+      return cower::Cow::borrowed(s);
+    }
+    let mut out = std::string::String::with_capacity(self.rendered_len());
+    out.push_str(self.base);
+    if self.slash {
+      out.push('/');
+    }
+    out.push_str(self.tail);
+    cower::Cow::owned(out.into())
   }
 }
 

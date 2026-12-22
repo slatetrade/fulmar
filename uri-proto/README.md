@@ -131,6 +131,10 @@ assert_eq!(&dec[..dec_len], b"hello world!");
 
 `uri-proto` has zero runtime dependencies on all four tiers.
 
+The optional `cower` feature adds policy-backed [`cower`](https://crates.io/crates/cower) (`0.1`) conversions without enabling `std` or `alloc`:
+bare `no_std` `try_*_to_cower` writers (`Default + core::fmt::Write`) and, when a heap tier is enabled, infallible
+`encode_to_cower`, `decode_to_cower`, `decode_utf8_cower`, `RequestTarget::to_cower`, and `Joined::to_cower`.
+
 ## Not WHATWG
 
 `uri-proto` implements strict RFC 3986 together with the HTTP/WebSocket

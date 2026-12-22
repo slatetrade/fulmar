@@ -105,6 +105,10 @@ tracing = [
   "fulmar-compio?/tracing",
 ]
 assert-contracts = ["websocket-proto?/assert-contracts"]
+cower = ["uri-proto?/cower"]
+
+[dev-dependencies]
+cower = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true

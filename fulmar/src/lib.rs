@@ -168,6 +168,70 @@ mod tests {
     assert_eq!(parsed.scheme(), "https");
   }
 
+  #[cfg(all(feature = "uri", feature = "cower"))]
+  #[test]
+  fn reexports_uri_cower() {
+    struct InlinePolicy<const N: usize>;
+
+    struct InlineString<const N: usize> {
+      buf: [u8; N],
+      len: usize,
+    }
+
+    impl<const N: usize> Default for InlineString<N> {
+      fn default() -> Self {
+        Self {
+          buf: [0u8; N],
+          len: 0,
+        }
+      }
+    }
+
+    impl<const N: usize> core::borrow::Borrow<str> for InlineString<N> {
+      fn borrow(&self) -> &str {
+        self
+          .buf
+          .get(..self.len)
+          .and_then(|bytes| core::str::from_utf8(bytes).ok())
+          .unwrap_or("")
+      }
+    }
+
+    impl<const N: usize> core::fmt::Write for InlineString<N> {
+      fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let tail = self.buf.get_mut(self.len..).ok_or(core::fmt::Error)?;
+        let (dst, _) = tail
+          .split_at_mut_checked(bytes.len())
+          .ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(bytes);
+        self.len = self.len.saturating_add(bytes.len());
+        Ok(())
+      }
+    }
+
+    impl<const N: usize> cower::ToOwned<InlinePolicy<N>> for str {
+      type Owned = InlineString<N>;
+      type Storage<'a> = cower::CowRepr<'a, Self, InlinePolicy<N>>;
+    }
+
+    let borrowed = crate::proto::uri::pct::try_encode_to_cower::<InlinePolicy<4>>(
+      b"hello-world",
+      crate::proto::uri::pct::EncodeSet::UNRESERVED,
+    )
+    .expect("borrowed path does not use buffer");
+    assert!(borrowed.is_borrowed());
+    assert_eq!(borrowed.as_ref(), "hello-world");
+
+    let owned = crate::proto::uri::pct::try_encode_to_cower::<InlinePolicy<16>>(
+      b"a b",
+      crate::proto::uri::pct::EncodeSet::UNRESERVED,
+    )
+    .expect("fits inline buffer");
+    assert!(owned.is_owned());
+    assert_eq!(owned.as_ref(), "a%20b");
+  }
+
   #[cfg(feature = "websocket")]
   #[test]
   fn reexports_websocket() {

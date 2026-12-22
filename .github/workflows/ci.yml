@@ -158,6 +158,10 @@ jobs:
       - run: cargo clippy -p uri-proto --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p uri-proto --no-default-features --features no-atomic -- -D warnings
       - run: cargo clippy -p uri-proto -- -D warnings
+      - run: cargo clippy -p uri-proto --no-default-features --features cower -- -D warnings
+      - run: cargo clippy -p uri-proto --no-default-features --features cower,alloc -- -D warnings
+      - run: cargo clippy -p uri-proto --no-default-features --features cower,no-atomic -- -D warnings
+      - run: cargo clippy -p uri-proto --features cower -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features alloc -- -D warnings
       # h1-proto carries websocket-proto's `no-atomic` tier (h3-proto has
@@ -238,6 +242,7 @@ jobs:
       - run: cargo hack test -p jsonrpc-proto --each-feature
       - run: cargo hack build -p uri-proto --each-feature
       - run: cargo hack test -p uri-proto --each-feature
+      - run: cargo hack check -p uri-proto --feature-powerset --exclude-features test-no-panic,test-no-panic-lie
       - run: cargo hack build -p h1-proto --each-feature
       - run: cargo hack test -p h1-proto --each-feature
       - run: cargo hack build -p h2-proto --each-feature
@@ -507,6 +512,12 @@ jobs:
       - run: cargo check -p uri-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       - run: cargo check -p uri-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
       - run: cargo test -p uri-proto --no-default-features
+      - run: cargo check -p uri-proto --no-default-features --features cower --target thumbv7em-none-eabihf
+      - run: cargo check -p uri-proto --no-default-features --features cower --target thumbv6m-none-eabi
+      - run: cargo check -p uri-proto --no-default-features --features cower --target wasm32-unknown-unknown
+      - run: cargo check -p uri-proto --no-default-features --features cower,alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p uri-proto --no-default-features --features cower,no-atomic --target thumbv6m-none-eabi
+      - run: cargo test -p uri-proto --no-default-features --features cower
       # h1-proto bare tier: no std, no alloc — the start-line codecs, the head
       # scanner, the body/chunked decoders and the Connection state machine must
       # compile without an allocator. The `const _: () = assert!(…)` size bounds
@@ -1092,6 +1103,10 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
         run: cargo test -p uri-proto --release --features test-no-panic --test no_panic
+      - name: no-panic link-time verification — uri-proto cower (release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p uri-proto --release --no-default-features --features test-no-panic,cower --test no_panic_cower
       # MUST-FAIL, and it is what makes every step above mean anything.
       # `no-panic` proves a shim panic-free by failing the LINK, so a shim that
       # was never instantiated over opaque input passes with an EMPTY proof and
