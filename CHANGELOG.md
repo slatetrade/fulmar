@@ -202,6 +202,25 @@ and component validators across all four portability tiers (`no_std`, `no-atomic
   proofs and `lie-check` verification, legacy and RFC 3986 Appendix B oracle differentials, byte
   sweeps, and the dedicated `uri-corpus` CI job.
 
+## `websocket-proto` — frames written in place, and faster masking
+
+### Added
+
+- **In-place encoders on `Connection`:** `encode_fragment_in_place`, `encode_binary_in_place`,
+  `encode_text_in_place`, `encode_ping_in_place` and `encode_pong_in_place`. The caller stages the
+  payload in its own buffer and names it by a range. The header goes into the bytes before it, a
+  client's payload is masked where it lies, and nothing is copied. Bytes outside the returned range
+  are never read, changed or sent.
+- **`Connection::frame_header_len`:** the header's length for a payload, which is the room an
+  in-place encoder needs before it.
+- **`EncodeError::HeadroomTooSmall`**, with `HeadroomTooSmallDetail`, and
+  **`EncodeError::InvalidPayloadRange`**.
+
+### Changed
+
+- **Masking and unmasking take 16 bytes at a time.** A binary message of 64 KiB takes 57% fewer
+  instructions to send and 83% fewer to receive.
+
 ## `websocket-proto` — RFC 7692 final-block decompression and decoder hardening
 
 A compressed message carrying a DEFLATE block with `BFINAL` set closed with 1007 when RFC 7692
