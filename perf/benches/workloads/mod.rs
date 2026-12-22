@@ -20,7 +20,7 @@
 //! | W6 | `ws_recv_*`, `ws_send_*` | WebSocket frames read (unmasked) or written (masked) |
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
 //! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup` | QPACK field sections |
-//! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
+//! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
 //! submodule's header says what its rows hold fixed and what their `n` counts.
@@ -394,6 +394,13 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 16,
     hi: 32,
     run: uri::pct_encode_unreserved,
+  },
+  Workload {
+    name: "pct_encode_to_cow",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: uri::pct_encode_to_cow,
   },
   Workload {
     name: "endpoint_join",

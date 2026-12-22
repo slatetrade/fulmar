@@ -10,6 +10,10 @@
 //! - `pct_encode_unreserved` percent-encodes `n` query parameter values into a caller-owned
 //!   scratch buffer through [`pct::encode_into`] under [`EncodeSet::UNRESERVED`]; `hi` (`n = 32`)
 //!   cycles the 16 values twice so both sizes measure the same value mix and escape density.
+//! - `pct_encode_to_cow` percent-encodes the same `n` query parameter values through
+//!   [`pct::encode_to_cow`] under [`EncodeSet::UNRESERVED`], exercising both the zero-allocation
+//!   `Cow::Borrowed` fast path and the heap-allocated `Cow::Owned` path; `hi` (`n = 32`) cycles the
+//!   16 values twice.
 //! - `endpoint_join` joins `n` accepted relative references (8 to 60 bytes) from
 //!   `perf/fixtures/uri/references.txt` onto a [`BaseEndpoint`] via [`BaseEndpoint::join`];
 //!   `hi` (`n = 32`) cycles the 16 fixtures twice.
@@ -30,7 +34,7 @@
 //!   `perf/fixtures/uri/phase2.txt` under [`NormalizeMode::Scheme`] via [`Uri::eq_normalized`]
 //!   without allocation; `hi` (`n = 32`) cycles the 16 pairs twice.
 
-use std::hint::black_box;
+use std::{borrow::Cow, hint::black_box};
 
 use uri_proto::{
   BaseEndpoint, Endpoint, NormalizeMode, RequestTarget, Uri, UriRef,
@@ -100,6 +104,30 @@ pub(super) fn pct_encode_unreserved(n: usize, region: &mut Region<'_>) {
   assert_eq!(encode_values(&values, &mut out), expected_total);
   region(&mut || {
     black_box(encode_values(black_box(&values), &mut out));
+  });
+}
+
+pub(super) fn pct_encode_to_cow(n: usize, region: &mut Region<'_>) {
+  let values: Vec<&[u8]> = QUERY_VALUES.iter().copied().cycle().take(n).collect();
+  assert_eq!(values.len(), n);
+  let mut borrowed = 0usize;
+  let mut owned = 0usize;
+  let mut expected_total = 0usize;
+  for &value in &values {
+    let encoded = pct::encode_to_cow(value, EncodeSet::UNRESERVED);
+    match encoded {
+      Cow::Borrowed(_) => borrowed += 1,
+      Cow::Owned(_) => owned += 1,
+    }
+    let need = pct::encoded_len(value, EncodeSet::UNRESERVED)
+      .expect("query value encoded length fits usize");
+    assert_eq!(encoded.len(), need);
+    expected_total += need;
+  }
+  assert!(borrowed > 0 && owned > 0);
+  assert_eq!(encode_values_to_cow(&values), expected_total);
+  region(&mut || {
+    black_box(encode_values_to_cow(black_box(&values)));
   });
 }
 
@@ -318,6 +346,15 @@ fn encode_values(values: &[&[u8]], out: &mut [u8]) -> usize {
   for &value in values {
     written += pct::encode_into(black_box(value), EncodeSet::UNRESERVED, out)
       .expect("the perf scratch buffer fits every encoded query value");
+  }
+  written
+}
+
+fn encode_values_to_cow(values: &[&[u8]]) -> usize {
+  let mut written = 0;
+  for &value in values {
+    let encoded = pct::encode_to_cow(black_box(value), EncodeSet::UNRESERVED);
+    written += black_box(encoded.as_ref()).len();
   }
   written
 }
