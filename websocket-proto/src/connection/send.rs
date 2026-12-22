@@ -427,42 +427,6 @@ where
     self.encode_control(Opcode::Pong, payload, out)
   }
 
-  /// Starts the close handshake from this side: validates and queues the
-  /// close frame for [`poll_transmit`](Connection::poll_transmit) and stops
-  /// further data sends. The reason is capped at 123 bytes (truncate at a
-  /// char boundary before calling, or it is rejected).
-  ///
-  /// **The close is not the last frame this side sends.** A Ping that arrives
-  /// between this call and the peer's Close is still answered: §5.5.2 (line
-  /// 2042 of `.rfc-cache/rfc6455.txt`) makes the Pong a MUST "unless it already
-  /// received a Close frame", and a Close this endpoint SENT is not one it
-  /// received. That echo drains from
-  /// [`poll_transmit`](Connection::poll_transmit) **behind** this close, because
-  /// it was queued behind it — a Ping arriving after `close()` cannot overtake
-  /// the Close, which is what stops a peer starving it. A pong already owed when
-  /// this is called goes first, for the same queue-time reason. The caller may
-  /// also answer by hand with [`encode_pong`](Connection::encode_pong), which
-  /// works in this state.
-  ///
-  /// Data sends do stop here, and that half IS §5.5.1's (line 2002): "The
-  /// application MUST NOT send any more data frames after sending a Close
-  /// frame."
-  pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), EncodeError> {
-    if !matches!(self.lifecycle, Lifecycle::Open) {
-      return Err(EncodeError::Closing);
-    }
-    if !code.is_valid_on_wire() {
-      return Err(EncodeError::InvalidCloseCode);
-    }
-    if reason.len() > MAX_CONTROL_PAYLOAD.saturating_sub(2) {
-      return Err(EncodeError::ReasonTooLong);
-    }
-    let queued_behind = self.recv.queued_pongs();
-    self.send.queue_close(code, reason, queued_behind);
-    self.lifecycle = Lifecycle::CloseSent;
-    Ok(())
-  }
-
   /// Drains one queued protocol frame (owed pong → close → keepalive ping) into
   /// `out`. Returns the byte count, or `None` when nothing is pending. Arms
   /// `close_deadline` at the moment the close frame actually drains.
@@ -619,6 +583,126 @@ where
     Ok(None)
   }
 
+  fn encode_data(
+    &mut self,
+    opcode: Opcode,
+    starting: bool,
+    fin: bool,
+    payload: &[u8],
+    out: &mut [u8],
+  ) -> Result<usize, EncodeError> {
+    let next = self.plan_data_send(opcode, starting, fin, payload)?;
+    let n = self.write_frame(opcode, fin, false, payload, out)?;
+    self.send.message = next;
+    Ok(n)
+  }
+
+  fn encode_control(
+    &mut self,
+    opcode: Opcode,
+    payload: &[u8],
+    out: &mut [u8],
+  ) -> Result<usize, EncodeError> {
+    // TERMINAL, not "not Open". A control frame after our own Close is
+    // permitted — §5.5.1 (line 2002) bans further *data* frames only — and
+    // refusing one in `CloseSent` made this crate's own documented workaround
+    // impossible: the caller was told to answer a post-close Ping with
+    // `encode_pong` and then handed `EncodeError::Closing` when it tried.
+    // §5.5.2 (line 2043) keeps the Pong owed until a Close is RECEIVED, and
+    // §5.5.2 (line 2047) lets an endpoint send a Ping "any time after the
+    // connection is established and before the connection is closed" — which
+    // §7.1.4 makes the TCP close, not our Close frame.
+    if matches!(self.lifecycle, Lifecycle::Terminal) {
+      return Err(EncodeError::Closing);
+    }
+    if payload.len() > MAX_CONTROL_PAYLOAD {
+      return Err(EncodeError::ControlTooLong);
+    }
+    self.write_frame(opcode, true, false, payload, out)
+  }
+
+  /// Serializes one frame: header + (masked) payload copy.
+  fn write_frame(
+    &mut self,
+    opcode: Opcode,
+    fin: bool,
+    rsv1: bool,
+    payload: &[u8],
+    out: &mut [u8],
+  ) -> Result<usize, EncodeError> {
+    let key = self.role.next_mask();
+    let header = FrameHeader::new(opcode, u64::try_from(payload.len()).unwrap_or(u64::MAX))
+      .with_fin(fin)
+      .with_rsv1(rsv1)
+      .with_mask(key);
+    let header_len = header.header_len();
+    let total = header_len.saturating_add(payload.len());
+    let Some(dst) = out.get_mut(..total) else {
+      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        total,
+        out.len(),
+      )));
+    };
+    let (head, body) = dst.split_at_mut(header_len);
+    match header.encode(head) {
+      Ok(_) => {}
+      Err(_) => {
+        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+          total,
+          out.len(),
+        )));
+      }
+    }
+    for (d, s) in body.iter_mut().zip(payload) {
+      *d = *s;
+    }
+    if let Some(k) = key {
+      mask(body, k, 0);
+    }
+    Ok(total)
+  }
+}
+
+impl<I, Ro> Connection<I, Ro>
+where
+  I: Instant,
+{
+  /// Starts the close handshake from this side: validates and queues the
+  /// close frame for [`poll_transmit`](Connection::poll_transmit) and stops
+  /// further data sends. The reason is capped at 123 bytes (truncate at a
+  /// char boundary before calling, or it is rejected).
+  ///
+  /// **The close is not the last frame this side sends.** A Ping that arrives
+  /// between this call and the peer's Close is still answered: §5.5.2 (line
+  /// 2042 of `.rfc-cache/rfc6455.txt`) makes the Pong a MUST "unless it already
+  /// received a Close frame", and a Close this endpoint SENT is not one it
+  /// received. That echo drains from
+  /// [`poll_transmit`](Connection::poll_transmit) **behind** this close, because
+  /// it was queued behind it — a Ping arriving after `close()` cannot overtake
+  /// the Close, which is what stops a peer starving it. A pong already owed when
+  /// this is called goes first, for the same queue-time reason. The caller may
+  /// also answer by hand with [`encode_pong`](Connection::encode_pong), which
+  /// works in this state.
+  ///
+  /// Data sends do stop here, and that half IS §5.5.1's (line 2002): "The
+  /// application MUST NOT send any more data frames after sending a Close
+  /// frame."
+  pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), EncodeError> {
+    if !matches!(self.lifecycle, Lifecycle::Open) {
+      return Err(EncodeError::Closing);
+    }
+    if !code.is_valid_on_wire() {
+      return Err(EncodeError::InvalidCloseCode);
+    }
+    if reason.len() > MAX_CONTROL_PAYLOAD.saturating_sub(2) {
+      return Err(EncodeError::ReasonTooLong);
+    }
+    let queued_behind = self.recv.queued_pongs();
+    self.send.queue_close(code, reason, queued_behind);
+    self.lifecycle = Lifecycle::CloseSent;
+    Ok(())
+  }
+
   /// Lifecycle + fragmentation-sequencing check WITHOUT payload validation.
   /// Used by the compressed-send path, whose payload bytes are a DEFLATE stream
   /// (validated post-inflation on the receive side), never raw UTF-8 — hence
@@ -708,85 +792,6 @@ where
       return Err(EncodeError::InvalidUtf8);
     }
     Ok(())
-  }
-
-  fn encode_data(
-    &mut self,
-    opcode: Opcode,
-    starting: bool,
-    fin: bool,
-    payload: &[u8],
-    out: &mut [u8],
-  ) -> Result<usize, EncodeError> {
-    let next = self.plan_data_send(opcode, starting, fin, payload)?;
-    let n = self.write_frame(opcode, fin, false, payload, out)?;
-    self.send.message = next;
-    Ok(n)
-  }
-
-  fn encode_control(
-    &mut self,
-    opcode: Opcode,
-    payload: &[u8],
-    out: &mut [u8],
-  ) -> Result<usize, EncodeError> {
-    // TERMINAL, not "not Open". A control frame after our own Close is
-    // permitted — §5.5.1 (line 2002) bans further *data* frames only — and
-    // refusing one in `CloseSent` made this crate's own documented workaround
-    // impossible: the caller was told to answer a post-close Ping with
-    // `encode_pong` and then handed `EncodeError::Closing` when it tried.
-    // §5.5.2 (line 2043) keeps the Pong owed until a Close is RECEIVED, and
-    // §5.5.2 (line 2047) lets an endpoint send a Ping "any time after the
-    // connection is established and before the connection is closed" — which
-    // §7.1.4 makes the TCP close, not our Close frame.
-    if matches!(self.lifecycle, Lifecycle::Terminal) {
-      return Err(EncodeError::Closing);
-    }
-    if payload.len() > MAX_CONTROL_PAYLOAD {
-      return Err(EncodeError::ControlTooLong);
-    }
-    self.write_frame(opcode, true, false, payload, out)
-  }
-
-  /// Serializes one frame: header + (masked) payload copy.
-  fn write_frame(
-    &mut self,
-    opcode: Opcode,
-    fin: bool,
-    rsv1: bool,
-    payload: &[u8],
-    out: &mut [u8],
-  ) -> Result<usize, EncodeError> {
-    let key = self.role.next_mask();
-    let header = FrameHeader::new(opcode, u64::try_from(payload.len()).unwrap_or(u64::MAX))
-      .with_fin(fin)
-      .with_rsv1(rsv1)
-      .with_mask(key);
-    let header_len = header.header_len();
-    let total = header_len.saturating_add(payload.len());
-    let Some(dst) = out.get_mut(..total) else {
-      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-        total,
-        out.len(),
-      )));
-    };
-    let (head, body) = dst.split_at_mut(header_len);
-    match header.encode(head) {
-      Ok(_) => {}
-      Err(_) => {
-        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          total,
-          out.len(),
-        )));
-      }
-    }
-    for (d, s) in body.iter_mut().zip(payload) {
-      *d = *s;
-    }
-    if let Some(k) = key {
-      mask(body, k, 0);
-    }
-    Ok(total)
   }
 }
 
@@ -2690,5 +2695,116 @@ mod tests {
       Some(b"p099".as_slice()),
       "the newest ping's echo must survive the shed"
     );
+  }
+
+  /// Exclusion (#14): `poll_transmit` drains an armed keepalive `pending_ping`
+  /// only while `Lifecycle::Open`; once `close()` or a peer Close moves the
+  /// connection out of `Open`, a previously armed keepalive ping is suppressed.
+  #[test]
+  fn armed_keepalive_ping_is_suppressed_after_close_and_terminal() {
+    use crate::frame::{Opcode, encode_close_payload, mask as apply_mask};
+    use core::time::Duration;
+
+    let config = ConnectionConfig::new().with_keepalive(Some(Duration::from_secs(5)));
+
+    // Case A: keepalive armed, then local `close()` before `poll_transmit`.
+    let mut conn: Connection<TestInstant, Server> =
+      Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    assert!(
+      conn
+        .handle_timeout(TestInstant(5_000_000))
+        .unwrap()
+        .is_none()
+    );
+    conn.close(CloseCode::Normal, "").unwrap();
+    let mut out = [0u8; 32];
+    let n = conn
+      .poll_transmit(TestInstant(5_000_000), &mut out)
+      .unwrap()
+      .expect("our close drains");
+    assert_eq!(out[0], 0x88);
+    let _ = n;
+    assert!(
+      conn
+        .poll_transmit(TestInstant(5_000_000), &mut out)
+        .unwrap()
+        .is_none(),
+      "armed keepalive ping must not drain after local close"
+    );
+
+    // Case B: keepalive armed, then peer Close arrives before `poll_transmit`.
+    let mut conn: Connection<TestInstant, Server> =
+      Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    assert!(
+      conn
+        .handle_timeout(TestInstant(5_000_000))
+        .unwrap()
+        .is_none()
+    );
+    let key = [1, 2, 3, 4];
+    let mut payload = [0u8; 4];
+    let pn = encode_close_payload(CloseCode::Normal, "", &mut payload).unwrap();
+    let h = FrameHeader::new(Opcode::Close, pn as u64).with_mask(Some(key));
+    let mut peer_close = vec![0u8; h.header_len() + pn];
+    let hn = h.encode(&mut peer_close).unwrap();
+    peer_close[hn..].copy_from_slice(&payload[..pn]);
+    apply_mask(&mut peer_close[hn..], key, 0);
+    {
+      let mut ev = conn
+        .handle(TestInstant(5_000_000), &mut peer_close)
+        .unwrap();
+      while ev.next().is_some() {}
+    }
+    assert!(conn.is_terminal());
+    let n = conn
+      .poll_transmit(TestInstant(5_000_000), &mut out)
+      .unwrap()
+      .expect("close echo drains");
+    assert_eq!(out[0], 0x88);
+    let _ = n;
+    assert!(
+      conn
+        .poll_transmit(TestInstant(5_000_000), &mut out)
+        .unwrap()
+        .is_none(),
+      "armed keepalive ping must not drain after peer close"
+    );
+  }
+
+  /// Exclusion (#14): mid-fragmentation (`InText` and `InBinary`), control
+  /// frames (`encode_ping`, `encode_pong`) and `close()` are excluded from the
+  /// fragmentation-sequence ban (RFC 6455 §5.4, §5.5, §5.5.1).
+  #[test]
+  fn control_frames_and_close_are_allowed_mid_fragmentation() {
+    let mut out = [0u8; 64];
+
+    for kind in [FragmentKind::TextStart, FragmentKind::BinaryStart] {
+      // Interleaving both Ping and Pong mid-fragmentation keeps the message alive.
+      let mut conn = server();
+      conn
+        .encode_fragment(kind, false, b"head", &mut out)
+        .unwrap();
+      let pn = conn.encode_ping(b"pi", &mut out).unwrap();
+      assert_eq!(&out[..pn], &[0x89, 0x02, b'p', b'i']);
+      let pn = conn.encode_pong(b"po", &mut out).unwrap();
+      assert_eq!(&out[..pn], &[0x8A, 0x02, b'p', b'o']);
+      conn
+        .encode_fragment(FragmentKind::Continue, true, b"tail", &mut out)
+        .expect("control frames must not disrupt fragmentation state");
+
+      // Starting a Close handshake mid-fragmentation is permitted, and blocks
+      // subsequent continuation data frames with `Closing`.
+      let mut conn = server();
+      conn
+        .encode_fragment(kind, false, b"head", &mut out)
+        .unwrap();
+      conn
+        .close(CloseCode::Normal, "bye")
+        .expect("close is allowed mid-fragmentation");
+      assert!(matches!(
+        conn.encode_fragment(FragmentKind::Continue, true, b"tail", &mut out),
+        Err(EncodeError::Closing)
+      ));
+    }
   }
 }

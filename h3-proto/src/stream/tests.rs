@@ -668,3 +668,319 @@ fn data_after_trailers_is_frame_unexpected() {
   // scratch), so match the error rather than `unwrap_err()` (which needs `Ok: Debug`).
   assert!(matches!(items.next(), Err(H3Error::FrameUnexpected)));
 }
+
+#[test]
+fn unknown_frame_is_skipped_in_leading_done_body_and_after_trailers() {
+  // Exclusion: GREASE / unknown extension frames (e.g. type 0x21) are skipped in every
+  // phase — including LeadingDone (after complete_leading, before DATA), Body, and
+  // Trailers (where DATA and HEADERS are forbidden).
+  let mut s = Stream::new();
+  let mut scratch = [0u8; 256];
+
+  // Leading HEADERS -> complete_leading() puts FSM in Phase::LeadingDone.
+  let initial = [0x01, 0x03, 0x00, 0x00, 0xd1];
+  {
+    let mut items = s.handle(&initial, &mut scratch);
+    assert!(matches!(
+      items.next().expect("ok").expect("some"),
+      StreamItem::Headers {
+        kind: HeadersKind::Initial,
+        ..
+      }
+    ));
+    assert!(items.next().expect("ok").is_none());
+  }
+  s.complete_leading();
+
+  // Unknown frame in LeadingDone, then DATA, then unknown in Body, then Trailers,
+  // then unknown in Trailers.
+  let wire = [
+    0x21, 0x02, 0xaa, 0xbb, // GREASE in LeadingDone
+    0x00, 0x02, b'o', b'k', // DATA (moves to Body)
+    0x21, 0x01, 0xcc, // GREASE in Body
+    0x01, 0x03, 0x00, 0x00, 0xd1, // Trailers (moves to Trailers)
+    0x21, 0x03, 0x01, 0x02,
+    0x03, // GREASE after Trailers (excluded from nothing-after-trailers)
+  ];
+  {
+    let mut items = s.handle(&wire, &mut scratch);
+    assert!(matches!(
+      items.next().expect("ok").expect("some"),
+      StreamItem::Data(b) if b == b"ok"
+    ));
+    assert!(matches!(
+      items.next().expect("ok").expect("some"),
+      StreamItem::Headers {
+        kind: HeadersKind::Trailers,
+        ..
+      }
+    ));
+    assert!(items.next().expect("ok").is_none());
+  }
+  assert_eq!(s.fin(), Ok(()));
+}
+
+#[test]
+fn non_first_headers_excluded_from_eager_qpack_validation_in_advance() {
+  // Exclusion: `Items::advance` eager-validates the first HEADERS section, but skips
+  // eager QPACK decode on subsequent sections (`headers_seen == true`) so higher layers
+  // can enforce placement rules before decoding the payload.
+  let mut scratch = [0u8; 256];
+  // Malformed QPACK section: RIC=1 (dynamic table reference).
+  let bad_headers = [0x01, 0x02, 0x01, 0x00];
+
+  // Control: as the FIRST HEADERS section, `advance` rejects it eagerly.
+  {
+    let mut s = Stream::new();
+    let mut items = s.handle(&bad_headers, &mut scratch);
+    assert!(matches!(
+      items.advance(),
+      Err(AdvanceError::Protocol(H3Error::QpackDecompressionFailed))
+    ));
+  }
+
+  // Excluded case 1: repeated leading HEADERS (second Initial) defers QPACK decode.
+  {
+    let mut s = Stream::new();
+    let mut wire = std::vec::Vec::new();
+    wire.extend_from_slice(&[0x01, 0x03, 0x00, 0x00, 0xd1]); // valid first Initial
+    wire.extend_from_slice(&bad_headers); // malformed second Initial
+    let mut items = s.handle(&wire, &mut scratch);
+    assert!(matches!(
+      items.advance(),
+      Ok(Some(Advanced::Headers {
+        kind: HeadersKind::Initial,
+        ..
+      }))
+    ));
+    let acc_end = match items.advance() {
+      Ok(Some(Advanced::Headers {
+        acc_end,
+        kind: HeadersKind::Initial,
+      })) => acc_end,
+      _ => panic!("second Initial HEADERS must defer QPACK validation past advance"),
+    };
+    assert!(matches!(
+      items.decode_buffered_headers(acc_end),
+      Err(H3Error::QpackDecompressionFailed)
+    ));
+  }
+
+  // Excluded case 2: trailing HEADERS after DATA also defers QPACK decode past advance.
+  {
+    let mut s = Stream::new();
+    let mut wire = std::vec::Vec::new();
+    wire.extend_from_slice(&[0x01, 0x03, 0x00, 0x00, 0xd1]); // valid Initial
+    wire.extend_from_slice(&[0x00, 0x01, b'a']); // DATA
+    wire.extend_from_slice(&bad_headers); // malformed Trailers
+    let mut items = s.handle(&wire, &mut scratch);
+    assert!(matches!(
+      items.advance(),
+      Ok(Some(Advanced::Headers { .. }))
+    ));
+    assert!(matches!(items.advance(), Ok(Some(Advanced::Data { .. }))));
+    let acc_end = match items.advance() {
+      Ok(Some(Advanced::Headers {
+        acc_end,
+        kind: HeadersKind::Trailers,
+      })) => acc_end,
+      _ => panic!("Trailers HEADERS must defer QPACK validation past advance"),
+    };
+    assert!(matches!(
+      items.decode_buffered_headers(acc_end),
+      Err(H3Error::QpackDecompressionFailed)
+    ));
+  }
+}
+
+#[test]
+fn buffered_headers_cached_on_first_section_and_invalidated_on_next_headers() {
+  let first_qpack: &[u8] = &[
+    0x00, 0x00, // prefix
+    0xcf, // :method: CONNECT
+    0x50, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff, 0x25, b'x',
+    b'-', b'r', b'a', b'w', 0x02, b'o', b'k',
+  ];
+  let trailers_qpack: &[u8] = &[
+    0x00, 0x00, // prefix
+    0x26, b'x', b'-', b't', b'r', b'l', b'r', 0x84, 0x18, 0xc6, 0x31, 0x8f,
+  ];
+  let mut wire = std::vec::Vec::new();
+  let mut hdr = [0u8; 16];
+  let hn = encode_header(FrameType::Headers, first_qpack.len() as u64, &mut hdr).unwrap();
+  wire.extend_from_slice(&hdr[..hn]);
+  wire.extend_from_slice(first_qpack);
+  wire.extend_from_slice(&data_frame(b"body"));
+  let tn = encode_header(FrameType::Headers, trailers_qpack.len() as u64, &mut hdr).unwrap();
+  wire.extend_from_slice(&hdr[..tn]);
+  wire.extend_from_slice(trailers_qpack);
+
+  let mut scratch = [0u8; 256];
+  let mut s = Stream::new();
+  let mut items = s.handle(&wire, &mut scratch);
+
+  let first_acc = match items.advance() {
+    Ok(Some(Advanced::Headers {
+      acc_end,
+      kind: HeadersKind::Initial,
+    })) => acc_end,
+    _ => panic!("expected Initial HEADERS"),
+  };
+  assert!(items.headers_cached_for(first_acc));
+  for _ in 0..2 {
+    let mut hs = items.decode_buffered_headers(first_acc).expect("cached");
+    let p0 = hs.next().unwrap().unwrap();
+    assert_eq!((p0.name(), p0.value()), (":method", "CONNECT"));
+    let p1 = hs.next().unwrap().unwrap();
+    assert_eq!((p1.name(), p1.value()), (":authority", "www.example.com"));
+    let p2 = hs.next().unwrap().unwrap();
+    assert_eq!((p2.name(), p2.value()), ("x-raw", "ok"));
+    assert!(hs.next().unwrap().is_none());
+  }
+
+  assert!(matches!(items.advance(), Ok(Some(Advanced::Data { .. }))));
+
+  let trl_acc = match items.advance() {
+    Ok(Some(Advanced::Headers {
+      acc_end,
+      kind: HeadersKind::Trailers,
+    })) => acc_end,
+    _ => panic!("expected Trailers HEADERS"),
+  };
+  assert!(!items.headers_cached_for(trl_acc));
+  {
+    let mut hs = items
+      .decode_buffered_headers(trl_acc)
+      .expect("streaming trailers");
+    let p = hs.next().unwrap().unwrap();
+    assert_eq!((p.name(), p.value()), ("x-trlr", "aaaaaa"));
+    assert!(hs.next().unwrap().is_none());
+  }
+  assert!(matches!(items.advance(), Ok(None)));
+}
+
+#[test]
+fn stream_handles_cumulative_scratch_fallback_and_over_cap_headers() {
+  // Case 1: 3 Huffman values (6 bytes each = 18 B cumulative) with an 8-byte scratch.
+  let huff_qpack: &[u8] = &[
+    0x00, 0x00, // prefix
+    0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, 0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, 0x50, 0x84, 0x18, 0xc6,
+    0x31, 0x8f,
+  ];
+  let mut wire = std::vec::Vec::new();
+  let mut hdr = [0u8; 16];
+  let hn = encode_header(FrameType::Headers, huff_qpack.len() as u64, &mut hdr).unwrap();
+  wire.extend_from_slice(&hdr[..hn]);
+  wire.extend_from_slice(huff_qpack);
+
+  let mut small_scratch = [0u8; 8];
+  let mut s = Stream::new();
+  {
+    let mut items = s.handle(&wire, &mut small_scratch);
+    match items.next().expect("fallback ok").expect("headers") {
+      StreamItem::Headers {
+        kind: HeadersKind::Initial,
+        headers: mut hs,
+      } => {
+        for _ in 0..3 {
+          let p = hs.next().unwrap().unwrap();
+          assert_eq!((p.name(), p.value()), (":authority", "aaaaaa"));
+        }
+        assert!(hs.next().unwrap().is_none());
+      }
+      _ => panic!("expected Initial Headers"),
+    }
+    assert!(items.next().unwrap().is_none());
+  }
+
+  // Case 2: SECTION_CACHE_CAP + 5 indexed headers exceed inline cache capacity.
+  let count = crate::qpack::SECTION_CACHE_CAP + 5;
+  let mut many_qpack = std::vec::Vec::with_capacity(count + 2);
+  many_qpack.extend_from_slice(&[0x00, 0x00]);
+  many_qpack.resize(count + 2, 0xcf);
+  let mut many_wire = std::vec::Vec::new();
+  let mn = encode_header(FrameType::Headers, many_qpack.len() as u64, &mut hdr).unwrap();
+  many_wire.extend_from_slice(&hdr[..mn]);
+  many_wire.extend_from_slice(&many_qpack);
+
+  let mut scratch = [0u8; 64];
+  let mut s2 = Stream::new();
+  let mut items = s2.handle(&many_wire, &mut scratch);
+  match items
+    .next()
+    .expect("over-cap fallback ok")
+    .expect("headers")
+  {
+    StreamItem::Headers {
+      kind: HeadersKind::Initial,
+      headers: mut hs,
+    } => {
+      let mut seen = 0usize;
+      while let Some(p) = hs.next().unwrap() {
+        assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+        seen += 1;
+      }
+      assert_eq!(seen, count);
+    }
+    _ => panic!("expected Initial Headers"),
+  }
+  assert!(items.next().unwrap().is_none());
+}
+
+#[test]
+fn stream_cache_stays_empty_on_fragmented_headers_and_data_only_reads() {
+  let req_qpack: &[u8] = &[0x00, 0x00, 0xcf]; // :method: CONNECT
+  let mut req_frame = std::vec::Vec::new();
+  let mut hdr = [0u8; 16];
+  let rn = encode_header(FrameType::Headers, req_qpack.len() as u64, &mut hdr).unwrap();
+  req_frame.extend_from_slice(&hdr[..rn]);
+  req_frame.extend_from_slice(req_qpack);
+
+  let data_wire = data_frame(b"hello");
+
+  let mut s = Stream::new();
+  let mut scratch = [0u8; 64];
+
+  // Fragmented first HEADERS: cache stays empty (`None`) while incomplete.
+  {
+    let mut items = s.handle(&req_frame[..req_frame.len() - 1], &mut scratch);
+    assert!(items.cache_is_empty());
+    assert!(matches!(items.advance(), Ok(None)));
+    assert!(items.cache_is_empty());
+  }
+
+  // Final byte completes the first HEADERS section and populates the cache.
+  {
+    let mut items = s.handle(&req_frame[req_frame.len() - 1..], &mut scratch);
+    assert!(items.cache_is_empty());
+    let acc_end = match items.advance() {
+      Ok(Some(Advanced::Headers {
+        acc_end,
+        kind: HeadersKind::Initial,
+      })) => acc_end,
+      _ => panic!("expected Initial HEADERS"),
+    };
+    assert!(!items.cache_is_empty());
+    assert!(items.headers_cached_for(acc_end));
+    let mut hs = items.decode_buffered_headers(acc_end).unwrap();
+    let p = hs.next().unwrap().unwrap();
+    assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+    assert!(hs.next().unwrap().is_none());
+  }
+
+  // Subsequent DATA-only reads never populate the cache.
+  let mut got = std::vec::Vec::new();
+  for chunk in data_wire.chunks(1) {
+    let mut items = s.handle(chunk, &mut scratch);
+    assert!(items.cache_is_empty());
+    match items.advance() {
+      Ok(Some(Advanced::Data { start, end })) => {
+        got.extend_from_slice(&items.input()[start..end]);
+      }
+      Ok(None) => {}
+      _ => panic!("expected DATA or Ok(None)"),
+    }
+    assert!(items.cache_is_empty());
+  }
+  assert_eq!(got, b"hello");
+}

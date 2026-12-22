@@ -1,12 +1,15 @@
 //! HPACK/QPACK Huffman coding (RFC 7541 Appendix B). Decode is mandatory
 //! (peers may Huffman-code string literals); `encoded_len` sizes the encoder's
-//! output. The decoder is a panic-free MSB-first canonical bit walk.
+//! output. The decoder is a panic-free 4-bit nibble-indexed DFA over the
+//! canonical RFC 7541 Appendix B code tree.
+
+use core::cmp::Ordering;
 
 use super::QpackError;
 use crate::error::BufferTooSmallDetail;
 mod generated;
 
-use generated::{CODE_LENGTHS, HUFFMAN_ROOT, HuffmanStep};
+use generated::{CODE_LENGTHS, HUFFMAN_ROOT};
 
 /// The number of bytes `input` occupies Huffman-encoded: the sum of the per-byte
 /// code lengths, rounded up to whole bytes.
@@ -26,53 +29,39 @@ pub fn encoded_len(input: &[u8]) -> usize {
 
 /// Decodes a Huffman-coded byte string from `input` into `out`, returning the
 /// number of bytes written. Rejects the EOS symbol, padding longer than 7 bits,
-/// and non-all-ones padding (RFC 7541 §5.2), and an over-long unmatched code.
+/// and non-all-ones padding (RFC 7541 §5.2).
 ///
-/// If `out` runs out of space, continues validating every remaining bit and
-/// padding on a cold path without allocating so a wire Huffman violation is never
-/// masked by a local scratch-buffer limit (`QpackError::Buffer`).
+/// Processes each input byte as two 4-bit nibbles through a 256-state DFA table.
+/// Because the shortest RFC 7541 Appendix B code is 5 bits, each nibble emits at
+/// most one byte. If `out` runs out of space, continues validating every
+/// remaining nibble and trailing padding on a cold path without allocating so a
+/// wire Huffman violation is never masked by a local scratch-buffer limit
+/// (`QpackError::Buffer`).
 pub fn decode(input: &[u8], out: &mut [u8]) -> Result<usize, QpackError> {
-  let mut acc: u32 = 0;
-  let mut nbits: u32 = 0;
+  let mut state = HUFFMAN_ROOT;
   let mut written: usize = 0;
-  let mut node = HUFFMAN_ROOT;
   for &byte in input {
-    for shift in (0..8u32).rev() {
-      let bit = u32::from(byte.wrapping_shr(shift) & 1);
-      acc = acc.wrapping_shl(1) | bit;
-      nbits = nbits.saturating_add(1);
-      if nbits > 30 {
-        // No code is longer than 30 bits (EOS); an unmatched 31-bit run is invalid.
-        return Err(QpackError::HuffmanInvalid);
-      }
-      match generated::step(node, bit) {
-        HuffmanStep::Node(next) => node = next,
-        HuffmanStep::Symbol(sym) => {
-          if sym == 256 {
-            return Err(QpackError::HuffmanEos);
-          }
+    for nibble in [byte.wrapping_shr(4), byte & 0x0f] {
+      let [lo, hi] = generated::step(state, nibble).to_le_bytes();
+      match i8::from_ne_bytes([hi]).cmp(&0) {
+        Ordering::Greater => {
           let Some(slot) = out.get_mut(written) else {
             return Err(validate_overflow(input, out.len()));
           };
-          // sym is 0..=255 here (256 handled above), so this conversion never fails.
-          *slot = u8::try_from(sym).map_err(|_| QpackError::HuffmanInvalid)?;
+          *slot = lo;
           written = written.saturating_add(1);
-          node = HUFFMAN_ROOT;
-          acc = 0;
-          nbits = 0;
+          state = hi;
         }
-        HuffmanStep::Invalid => return Err(QpackError::HuffmanInvalid),
+        Ordering::Equal => state = lo,
+        Ordering::Less => return Err(QpackError::HuffmanEos),
       }
     }
   }
-  // Trailing bits must be valid EOS-prefix padding: at most 7 bits, all ones.
-  if nbits > 7 {
-    return Err(QpackError::HuffmanPadding);
+  if generated::is_accepting(state) {
+    Ok(written)
+  } else {
+    Err(QpackError::HuffmanPadding)
   }
-  if nbits > 0 && acc.count_ones() != nbits {
-    return Err(QpackError::HuffmanPadding);
-  }
-  Ok(written)
 }
 
 /// Validates the full Huffman-coded `input` without writing output once `out` ran out
@@ -81,38 +70,24 @@ pub fn decode(input: &[u8], out: &mut [u8]) -> Result<usize, QpackError> {
 #[cold]
 #[inline(never)]
 fn validate_overflow(input: &[u8], out_len: usize) -> QpackError {
-  let mut acc: u32 = 0;
-  let mut nbits: u32 = 0;
+  let mut state = HUFFMAN_ROOT;
   let mut total: usize = 0;
-  let mut node = HUFFMAN_ROOT;
   for &byte in input {
-    for shift in (0..8u32).rev() {
-      let bit = u32::from(byte.wrapping_shr(shift) & 1);
-      acc = acc.wrapping_shl(1) | bit;
-      nbits = nbits.saturating_add(1);
-      if nbits > 30 {
-        return QpackError::HuffmanInvalid;
-      }
-      match generated::step(node, bit) {
-        HuffmanStep::Node(next) => node = next,
-        HuffmanStep::Symbol(sym) => {
-          if sym == 256 {
-            return QpackError::HuffmanEos;
-          }
-          if u8::try_from(sym).is_err() {
-            return QpackError::HuffmanInvalid;
-          }
+    for nibble in [byte.wrapping_shr(4), byte & 0x0f] {
+      let [lo, hi] = generated::step(state, nibble).to_le_bytes();
+      match i8::from_ne_bytes([hi]).cmp(&0) {
+        Ordering::Greater => {
           total = total.saturating_add(1);
-          node = HUFFMAN_ROOT;
-          acc = 0;
-          nbits = 0;
+          state = hi;
         }
-        HuffmanStep::Invalid => return QpackError::HuffmanInvalid,
+        Ordering::Equal => state = lo,
+        Ordering::Less => return QpackError::HuffmanEos,
       }
     }
   }
-  if nbits > 7 || (nbits > 0 && acc.count_ones() != nbits) {
-    return QpackError::HuffmanPadding;
+  if generated::is_accepting(state) {
+    QpackError::Buffer(BufferTooSmallDetail::new(total, out_len))
+  } else {
+    QpackError::HuffmanPadding
   }
-  QpackError::Buffer(BufferTooSmallDetail::new(total, out_len))
 }

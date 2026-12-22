@@ -702,6 +702,7 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
 
 impl<ReqBuf, EventBuf> Frames<'_, '_, '_, ReqBuf, EventBuf> {
   /// An empty frame iterator (non-request streams produce no frames).
+  #[inline]
   const fn empty() -> Self {
     Self { inner: None }
   }
@@ -3758,6 +3759,7 @@ where
   /// fatal error surfaced while draining the iterator routes through
   /// [`Phase::fail_into`] (see [`Frames::next`]). `observed` is the entry's `observed`
   /// marker, read by the caller's routing lookup so this path does not search again.
+  #[inline]
   fn handle_request<'a>(
     &'a mut self,
     id: StreamId,
@@ -3816,6 +3818,7 @@ where
   /// arms the server's `observed` flip on the first OBSERVED request (the abandoned path
   /// passes `false` so neither carrier is armed). Both fire only from a real
   /// [`Frames::next`] yield — never from the drop-drain.
+  #[inline]
   fn build_request_frames<'a>(
     &'a mut self,
     id: StreamId,
@@ -3856,10 +3859,10 @@ where
     let final_response_seen = &mut entry.final_response_seen;
     let observed = &mut entry.observed;
     let on_first_request = needs_request.then_some(observed);
-    let items = entry.fsm.as_mut()?.handle(bytes, scratch);
+    let fsm = entry.fsm.as_mut()?;
     Some(RequestFrames {
       drain_on_drop: RequestFrames::<ReqBuf, EventBuf>::drain_for_errors,
-      items,
+      items: fsm.handle(bytes, scratch),
       id,
       phase,
       events,

@@ -491,7 +491,6 @@ h1_proto::connection::tunnel::UPGRADE
 h1_proto::connection::tunnel::classify
 h1_proto::connection::tunnel::names_a_protocol
 h1_proto::connection::tunnel::no_content
-h1_proto::connection::tunnel::port_number
 h1_proto::connection::tunnel::states_a_port
 h1_proto::connection::tunnel::take_over
 h1_proto::connection::tunnel::target_at

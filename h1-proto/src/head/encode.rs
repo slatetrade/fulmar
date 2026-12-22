@@ -53,10 +53,8 @@ use super::{
   request_line::{parse_method, parse_target},
   swar,
 };
-use crate::{
-  error::{Error, H1Error, MalformedDetail},
-  grammar::is_valid_path_and_query,
-};
+use crate::error::{Error, H1Error, MalformedDetail};
+use http_semantics::uri::validate;
 
 /// RFC 9112 §2.2's line terminator, and the only one this core writes.
 ///
@@ -1079,14 +1077,15 @@ pub(crate) fn encode_prefixed_section_slice(
 /// target obeys its form's grammar, and the form it obeys is the one the sender
 /// meant — using the reading every recipient of the message will make of those
 /// same bytes rather than a second copy of the grammar to keep in step.
-fn check_target<'a>(target: &Target<'a>) -> Result<&'a str, H1Error> {
+pub(crate) fn check_target<'a>(target: &Target<'a>) -> Result<&'a str, H1Error> {
   // Fast path for valid origin-form and asterisk-form targets: avoids redundant
   // UTF-8 validation on `&str` and self-comparison while falling through to
   // `parse_target` on every mismatch so every diagnostic stays identical.
   match *target {
     Target::Origin { path_and_query }
       if swar::is_origin_fast_bytes(path_and_query.as_bytes())
-        || (path_and_query.starts_with('/') && is_valid_path_and_query(path_and_query)) =>
+        || (path_and_query.as_bytes().first() == Some(&b'/')
+          && validate::origin_form(path_and_query).is_ok()) =>
     {
       return Ok(path_and_query);
     }

@@ -1,4 +1,7 @@
 #![doc = include_str!("../README.md")]
+#![doc(
+  html_logo_url = "https://raw.githubusercontent.com/slatetrade/fulmar/main/art/logo-slate.png"
+)]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -41,6 +44,7 @@ extern crate std;
 // same three links resolved only because that root re-exports all three, so the
 // summary read as self-contained while depending on a list one file away.
 pub mod auth;
+pub mod coding;
 pub mod conditional;
 pub mod date;
 pub mod forwarding;

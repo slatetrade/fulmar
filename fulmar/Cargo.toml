@@ -96,6 +96,7 @@ deflate = [
   "fulmar-reactor?/deflate",
   "fulmar-compio?/deflate",
 ]
+decompress = ["http-semantics?/decompress"]
 tracing = [
   "fulmar-trace?/tracing",
   "fulmar-h1?/tracing",

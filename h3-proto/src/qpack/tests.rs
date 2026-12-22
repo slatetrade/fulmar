@@ -66,10 +66,111 @@ fn lookups() {
 }
 
 mod huffman_tests {
-  use crate::qpack::{
-    QpackError,
-    huffman::{decode as huff_decode, encoded_len},
+  use crate::{
+    error::BufferTooSmallDetail,
+    qpack::{
+      QpackError,
+      huffman::{decode as huff_decode, encoded_len},
+    },
   };
+
+  /// RFC 7541 Appendix B code lengths for symbols 0..=255 (EOS = 256 has length 30).
+  #[rustfmt::skip]
+  const RFC7541_LENGTHS: [u8; 256] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
+    6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+  ];
+
+  /// Reconstructs all 257 canonical RFC 7541 Appendix B `(code, bit_len)` pairs.
+  fn canonical_codes() -> [(u32, u8); 257] {
+    let mut table = [(0u32, 0u8); 257];
+    let mut cur: u32 = 0;
+    let mut prev_len: u8 = 0;
+    for len in 5u8..=30 {
+      for (sym, slot) in table.iter_mut().enumerate() {
+        let sym_len = if sym == 256 { 30 } else { RFC7541_LENGTHS[sym] };
+        if sym_len == len {
+          cur <<= len - prev_len;
+          *slot = (cur, len);
+          cur = cur.wrapping_add(1);
+          prev_len = len;
+        }
+      }
+    }
+    table
+  }
+
+  /// Huffman-encodes `raw` into `out` using canonical RFC 7541 Appendix B codes.
+  fn huff_encode_into(codes: &[(u32, u8); 257], raw: &[u8], out: &mut [u8]) -> usize {
+    let mut acc: u64 = 0;
+    let mut nbits: u32 = 0;
+    let mut pos = 0usize;
+    for &b in raw {
+      let (code, len) = codes[usize::from(b)];
+      acc = (acc << u32::from(len)) | u64::from(code);
+      nbits += u32::from(len);
+      while nbits >= 8 {
+        nbits -= 8;
+        out[pos] = ((acc >> nbits) & 0xff) as u8;
+        pos += 1;
+        acc &= (1u64 << nbits) - 1;
+      }
+    }
+    if nbits > 0 {
+      let pad = 8 - nbits;
+      out[pos] = (((acc << pad) | ((1u64 << pad) - 1)) & 0xff) as u8;
+      pos += 1;
+    }
+    pos
+  }
+
+  /// Packs `k` copies of `'0'` (code `00000`, 5 bits each) followed by `tail_len` bits
+  /// from `tail_bits` into `out`. Requires `(5 * k + tail_len) % 8 == 0`.
+  fn pack_zeros_and_tail(k: usize, tail_bits: u64, tail_len: u32, out: &mut [u8]) -> usize {
+    let total_bits = (k as u32) * 5 + tail_len;
+    assert_eq!(total_bits % 8, 0);
+    let total_bytes = (total_bits / 8) as usize;
+    let mut acc: u64 = 0;
+    let mut nbits: u32 = 0;
+    let mut pos = 0usize;
+    for _ in 0..k {
+      acc <<= 5;
+      nbits += 5;
+      while nbits >= 8 {
+        nbits -= 8;
+        out[pos] = ((acc >> nbits) & 0xff) as u8;
+        pos += 1;
+        acc &= (1u64 << nbits) - 1;
+      }
+    }
+    for shift in (0..tail_len).rev() {
+      acc = (acc << 1) | ((tail_bits >> shift) & 1);
+      nbits += 1;
+      if nbits == 8 {
+        out[pos] = (acc & 0xff) as u8;
+        pos += 1;
+        acc = 0;
+        nbits = 0;
+      }
+    }
+    assert_eq!(nbits, 0);
+    assert_eq!(pos, total_bytes);
+    pos
+  }
 
   #[test]
   fn decode_rfc7541_example() {
@@ -93,7 +194,10 @@ mod huffman_tests {
   #[test]
   fn decode_rejects_bad_padding() {
     // Trailing 000 padding is not all-ones (RFC 7541 §5.2).
-    assert!(huff_decode(&[0x00], &mut [0u8; 8]).is_err());
+    assert_eq!(
+      huff_decode(&[0x00], &mut [0u8; 8]),
+      Err(QpackError::HuffmanPadding)
+    );
   }
 
   #[test]
@@ -101,10 +205,10 @@ mod huffman_tests {
     let encoded = [
       0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
     ];
-    assert!(matches!(
+    assert_eq!(
       huff_decode(&encoded, &mut [0u8; 4]),
-      Err(QpackError::Buffer(_))
-    ));
+      Err(QpackError::Buffer(BufferTooSmallDetail::new(15, 4)))
+    );
   }
 
   #[test]
@@ -135,6 +239,176 @@ mod huffman_tests {
       huff_decode(&[0x07, 0xff], &mut [0u8; 8]),
       Err(QpackError::HuffmanPadding)
     ));
+  }
+
+  #[test]
+  fn decode_all_256_symbols_individually_and_concatenated() {
+    let codes = canonical_codes();
+    // Anchor RFC 7541 Appendix B entries so the test encoder cannot drift silently.
+    assert_eq!(codes[0x00], (0x1ff8, 13));
+    assert_eq!(codes[0x0a], (0x3fff_fffc, 30));
+    assert_eq!(codes[0x30], (0x0, 5));
+    assert_eq!(codes[0xff], (0x03ff_ffee, 26));
+    assert_eq!(codes[256], (0x3fff_ffff, 30));
+
+    let mut enc_ref = [0u8; 32];
+    let n_ref = huff_encode_into(&codes, b"www.example.com", &mut enc_ref);
+    assert_eq!(
+      &enc_ref[..n_ref],
+      &[
+        0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+      ]
+    );
+
+    // Every single symbol 0..=255 round-trips individually and matches `encoded_len`.
+    for sym in 0u8..=255 {
+      let mut enc = [0u8; 8];
+      let enc_n = huff_encode_into(&codes, &[sym], &mut enc);
+      assert_eq!(encoded_len(&[sym]), enc_n, "encoded_len for {sym:#04x}");
+      let mut out = [0u8; 4];
+      let dec_n = huff_decode(&enc[..enc_n], &mut out).expect("single symbol decodes");
+      assert_eq!(&out[..dec_n], &[sym], "decoded symbol {sym:#04x}");
+    }
+
+    // All 256 symbols concatenated in one stream (583 encoded bytes -> 256 decoded bytes).
+    let mut all_raw = [0u8; 256];
+    for (i, slot) in all_raw.iter_mut().enumerate() {
+      *slot = i as u8;
+    }
+    let mut enc_all = [0u8; 640];
+    let enc_n = huff_encode_into(&codes, &all_raw, &mut enc_all);
+    assert_eq!(encoded_len(&all_raw), enc_n);
+    let mut dec_all = [0u8; 256];
+    let dec_n = huff_decode(&enc_all[..enc_n], &mut dec_all).expect("all 256 symbols decode");
+    assert_eq!(dec_n, 256);
+    assert_eq!(dec_all, all_raw);
+  }
+
+  #[test]
+  fn decode_rejects_eos_at_every_bit_offset() {
+    // '0' has 5-bit code 00000; since gcd(5, 8) = 1, k = (offset * 5) % 8 places
+    // the 30-bit EOS code at every bit offset 0..=7 within a byte.
+    for offset in 0u32..8 {
+      let k = ((offset * 5) % 8) as usize;
+      let rem = (8 - ((offset + 30) % 8)) % 8;
+      for trailing_ones in [false, true] {
+        let trail = if trailing_ones { (1u64 << rem) - 1 } else { 0 };
+        let tail_bits = (((1u64 << 30) - 1) << rem) | trail;
+        let mut wire = [0u8; 16];
+        let n = pack_zeros_and_tail(k, tail_bits, 30 + rem, &mut wire);
+        assert_eq!(
+          huff_decode(&wire[..n], &mut [0u8; 16]),
+          Err(QpackError::HuffmanEos),
+          "EOS at bit offset {offset} (trailing_ones={trailing_ones})"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn decode_validates_all_ones_padding_lengths_0_through_30() {
+    // Trailing all-ones padding of 0..=7 bits is valid; 8..=29 bits is HuffmanPadding;
+    // 30 bits is the EOS symbol (HuffmanEos).
+    for pad_len in 0u32..=30 {
+      let offset = (8 - (pad_len % 8)) % 8;
+      let k = ((offset * 5) % 8) as usize;
+      let tail_bits = if pad_len == 0 {
+        0
+      } else {
+        (1u64 << pad_len) - 1
+      };
+      let mut wire = [0u8; 16];
+      let n = pack_zeros_and_tail(k, tail_bits, pad_len, &mut wire);
+      let mut out = [0u8; 16];
+      let res = huff_decode(&wire[..n], &mut out);
+      match pad_len {
+        0..=7 => {
+          let written = res.expect("0..=7 one-bits padding must succeed");
+          assert_eq!(written, k, "pad_len={pad_len}");
+          assert!(out[..written].iter().all(|&b| b == b'0'));
+        }
+        8..=29 => {
+          assert_eq!(
+            res,
+            Err(QpackError::HuffmanPadding),
+            "pad_len={pad_len} (>7 ones) must be HuffmanPadding"
+          );
+        }
+        _ => {
+          assert_eq!(
+            res,
+            Err(QpackError::HuffmanEos),
+            "30 ones must be HuffmanEos"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn decode_rejects_non_ones_padding_and_incomplete_codes() {
+    // For pad_len 1..=4, no symbol can complete (min code len = 5), so every
+    // non-all-ones pattern is invalid padding.
+    for pad_len in 1u32..=4 {
+      let offset = (8 - pad_len) % 8;
+      let k = ((offset * 5) % 8) as usize;
+      for pat in 0u64..((1u64 << pad_len) - 1) {
+        let mut wire = [0u8; 16];
+        let n = pack_zeros_and_tail(k, pat, pad_len, &mut wire);
+        assert_eq!(
+          huff_decode(&wire[..n], &mut [0u8; 16]),
+          Err(QpackError::HuffmanPadding),
+          "pad_len={pad_len} pat={pat:#b}"
+        );
+      }
+    }
+    // For pad_len 1..=7, `(pad_len - 1)` ones followed by a 0 never completes any code
+    // (every 5..=7-bit code begins with 0 or at most three 1s) and is not all-ones.
+    for pad_len in 1u32..=7 {
+      let offset = (8 - pad_len) % 8;
+      let k = ((offset * 5) % 8) as usize;
+      let pat = (1u64 << pad_len) - 2;
+      let mut wire = [0u8; 16];
+      let n = pack_zeros_and_tail(k, pat, pad_len, &mut wire);
+      assert_eq!(
+        huff_decode(&wire[..n], &mut [0u8; 16]),
+        Err(QpackError::HuffmanPadding),
+        "pad_len={pad_len} trailing-zero pattern"
+      );
+    }
+    // Incomplete 30-bit symbol 0x0a (0x3ffffffc): 4 bytes with valid 2-bit pad decodes,
+    // while 1-, 2-, and 3-byte prefixes are rejected as incomplete/overlong padding.
+    let mut out = [0u8; 4];
+    assert_eq!(huff_decode(&[0xff, 0xff, 0xff, 0xf3], &mut out), Ok(1));
+    assert_eq!(out[0], b'\n');
+    for prefix_len in 1usize..=3 {
+      assert_eq!(
+        huff_decode(&[0xff; 3][..prefix_len], &mut out),
+        Err(QpackError::HuffmanPadding),
+        "truncated 30-bit code prefix_len={prefix_len}"
+      );
+    }
+  }
+
+  #[test]
+  fn decode_overflow_never_masks_eos_or_bad_padding() {
+    // Output buffer of length 0 overflows on the first emitted byte `'0'`,
+    // yet trailing wire errors MUST still take precedence over QpackError::Buffer.
+    assert_eq!(
+      huff_decode(&[0x00], &mut []),
+      Err(QpackError::HuffmanPadding),
+      "bad non-ones padding on same byte must win over Buffer"
+    );
+    assert_eq!(
+      huff_decode(&[0x07, 0xff], &mut []),
+      Err(QpackError::HuffmanPadding),
+      ">7-bit all-ones padding after overflow must win over Buffer"
+    );
+    assert_eq!(
+      huff_decode(&[0x07, 0xff, 0xff, 0xff, 0xff], &mut []),
+      Err(QpackError::HuffmanEos),
+      "EOS after overflow must win over Buffer"
+    );
   }
 }
 
@@ -593,5 +867,257 @@ mod decode_tests {
       decode_field_section_into(&[0x00, 0x80], &mut [0u8; 8]),
       Err(QpackError::DynamicReference)
     ));
+  }
+
+  #[test]
+  fn decodes_static_section_with_multibyte_positive_base() {
+    // Exclusion: nonnegative Base is accepted even with a multi-byte 7-bit prefixed
+    // Delta Base (RIC=0, Sign=0, Delta Base=128 -> [0x00, 0x7f, 0x01]), whereas a
+    // negative multi-byte Base (Sign=1 -> [0x00, 0xff, 0x01]) is rejected.
+    let mut sc = [0u8; 64];
+    let mut d = decode_field_section_into(&[0x00, 0x7f, 0x01, 0xcf], &mut sc).unwrap();
+    let p = d.next().unwrap().unwrap();
+    assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+    assert!(d.next().unwrap().is_none());
+
+    assert!(matches!(
+      decode_field_section_into(&[0x00, 0xff, 0x01, 0xcf], &mut [0u8; 8]),
+      Err(QpackError::DynamicReference)
+    ));
+  }
+
+  #[test]
+  fn to_connection_h3_excludes_buffer_and_invalid_string_from_decompression_failed() {
+    use crate::error::{BufferTooSmallDetail, H3Error, TruncatedDetail};
+    // Exclusion: local decoder limits (Buffer, InvalidString) map to H3_EXCESSIVE_LOAD,
+    // while every wire decompression violation maps to QPACK_DECOMPRESSION_FAILED.
+    assert_eq!(
+      QpackError::Buffer(BufferTooSmallDetail::new(16, 4)).to_connection_h3(),
+      H3Error::ExcessiveLoad
+    );
+    assert_eq!(
+      QpackError::InvalidString.to_connection_h3(),
+      H3Error::ExcessiveLoad
+    );
+    for wire in [
+      QpackError::HuffmanPadding,
+      QpackError::HuffmanEos,
+      QpackError::HuffmanInvalid,
+      QpackError::BadInteger,
+      QpackError::Truncated(TruncatedDetail::new(1)),
+      QpackError::DynamicReference,
+      QpackError::BadStaticIndex,
+    ] {
+      assert_eq!(
+        wire.to_connection_h3(),
+        H3Error::QpackDecompressionFailed,
+        "{wire:?} must remain QPACK_DECOMPRESSION_FAILED"
+      );
+    }
+  }
+
+  #[test]
+  fn section_cache_matches_streaming_for_static_raw_and_huffman() {
+    use crate::qpack::{
+      DecodeSectionError, SectionCache, decode_and_cache, field_lines_from_cache,
+    };
+
+    // Mixed field section exercising every CachedStr source:
+    // 1. Indexed static (`:method: CONNECT`)
+    // 2. Static name ref (`:authority`) + Huffman value (`www.example.com`)
+    // 3. Huffman literal name (`aaaaaa`) + Huffman value (`aaaaaa`)
+    // 4. Raw literal name (`x-raw`) + raw value (`val`)
+    // 5. Empty Huffman literal name + empty raw value
+    let section: &[u8] = &[
+      0x00, 0x00, // prefix: RIC=0, Base=0
+      0xcf, // :method: CONNECT
+      0x50, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff, 0x2c,
+      0x18, 0xc6, 0x31, 0x8f, 0x84, 0x18, 0xc6, 0x31, 0x8f, 0x25, b'x', b'-', b'r', b'a', b'w',
+      0x03, b'v', b'a', b'l', 0x28, 0x00,
+    ];
+    let expected: [(&str, &str); 5] = [
+      (":method", "CONNECT"),
+      (":authority", "www.example.com"),
+      ("aaaaaa", "aaaaaa"),
+      ("x-raw", "val"),
+      ("", ""),
+    ];
+
+    let mut cache = SectionCache::empty();
+    assert!(cache.is_empty());
+    let mut scratch = [0u8; 64];
+    assert!(decode_and_cache(section, &mut scratch, &mut cache).is_ok());
+    assert!(!cache.is_empty());
+    assert!(cache.has_lines_for(section.len()));
+
+    // Two independent cached passes over the same `scratch` yield identical pairs.
+    for _ in 0..2 {
+      let lines = cache.lines_for(section.len()).expect("cached lines");
+      let mut cached_iter = field_lines_from_cache(section, &scratch, lines);
+      for &(want_name, want_val) in &expected {
+        let pair = cached_iter.next().unwrap().unwrap();
+        assert_eq!((pair.name(), pair.value()), (want_name, want_val));
+      }
+      assert!(cached_iter.next().unwrap().is_none());
+    }
+
+    // Streaming pass yields identical pairs.
+    let mut stream_scratch = [0u8; 64];
+    let mut stream_iter = decode_field_section_into(section, &mut stream_scratch).unwrap();
+    for &(want_name, want_val) in &expected {
+      let pair = stream_iter.next().unwrap().unwrap();
+      assert_eq!((pair.name(), pair.value()), (want_name, want_val));
+    }
+    assert!(stream_iter.next().unwrap().is_none());
+
+    // Empty field section caches 0 lines cleanly.
+    let empty = [0x00, 0x00];
+    assert!(decode_and_cache(&empty, &mut [], &mut cache).is_ok());
+    assert!(cache.has_lines_for(empty.len()));
+    let lines = cache.lines_for(empty.len()).unwrap();
+    assert!(lines.is_empty());
+    let mut empty_iter = field_lines_from_cache(&empty, &[], lines);
+    assert!(empty_iter.next().unwrap().is_none());
+    // Malformed prefix clears any prior cache entry and leaves the cache empty.
+    assert!(matches!(
+      decode_and_cache(&[0x01, 0x00], &mut [], &mut cache),
+      Err(DecodeSectionError::Protocol(QpackError::DynamicReference))
+    ));
+    assert!(cache.is_empty());
+    assert!(!cache.has_lines_for(2));
+  }
+
+  #[test]
+  fn section_cache_falls_back_when_cumulative_scratch_exhausted() {
+    use crate::qpack::{DecodeSectionError, SectionCache, decode_and_cache};
+
+    // Three lines each with a 6-byte Huffman value (`aaaaaa`): single-line max = 6 B,
+    // cumulative = 18 B.
+    let section: &[u8] = &[
+      0x00, 0x00, // prefix
+      0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, // :authority: aaaaaa
+      0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, // :authority: aaaaaa
+      0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, // :authority: aaaaaa
+    ];
+
+    // 8-byte scratch fits each individual line, not 3 cumulatively -> valid streaming fallback.
+    let mut cache = SectionCache::empty();
+    let mut scratch_8 = [0u8; 8];
+    assert!(decode_and_cache(section, &mut scratch_8, &mut cache).is_ok());
+    assert!(cache.is_empty());
+    assert!(!cache.has_lines_for(section.len()));
+
+    let mut iter = decode_field_section_into(section, &mut scratch_8).unwrap();
+    for _ in 0..3 {
+      let pair = iter.next().unwrap().unwrap();
+      assert_eq!((pair.name(), pair.value()), (":authority", "aaaaaa"));
+    }
+    assert!(iter.next().unwrap().is_none());
+
+    // 5-byte scratch cannot fit even a single 6-byte line -> LocalLimit, cache cleared.
+    let mut scratch_5 = [0u8; 5];
+    assert!(matches!(
+      decode_and_cache(section, &mut scratch_5, &mut cache),
+      Err(DecodeSectionError::LocalLimit)
+    ));
+    assert!(cache.is_empty());
+    assert!(!cache.has_lines_for(section.len()));
+  }
+
+  #[test]
+  fn section_cache_falls_back_above_section_cache_cap() {
+    use crate::qpack::{SECTION_CACHE_CAP, SectionCache, decode_and_cache, field_lines_from_cache};
+
+    let mut at_cap = [0xcfu8; SECTION_CACHE_CAP + 2];
+    at_cap[0] = 0x00;
+    at_cap[1] = 0x00;
+
+    let mut cache = SectionCache::empty();
+    let mut scratch = [0u8; 16];
+    assert!(decode_and_cache(&at_cap, &mut scratch, &mut cache).is_ok());
+    assert!(cache.has_lines_for(at_cap.len()));
+    let lines = cache.lines_for(at_cap.len()).unwrap();
+    assert_eq!(lines.len(), SECTION_CACHE_CAP);
+    let mut iter = field_lines_from_cache(&at_cap, &scratch, lines);
+    for _ in 0..SECTION_CACHE_CAP {
+      let pair = iter.next().unwrap().unwrap();
+      assert_eq!((pair.name(), pair.value()), (":method", "CONNECT"));
+    }
+    assert!(iter.next().unwrap().is_none());
+
+    let mut over_cap = [0xcfu8; SECTION_CACHE_CAP + 3];
+    over_cap[0] = 0x00;
+    over_cap[1] = 0x00;
+    assert!(decode_and_cache(&over_cap, &mut scratch, &mut cache).is_ok());
+    assert!(!cache.has_lines_for(over_cap.len()));
+  }
+
+  #[test]
+  fn section_cache_wire_error_overrides_local_limit_and_cumulative_overflow() {
+    use crate::qpack::{DecodeSectionError, SectionCache, decode_and_cache};
+
+    // Line 1 uses 6 bytes of 8-byte scratch; line 2 overflows remaining 2 bytes with a
+    // valid Huffman name and a bad-padding Huffman value -> wire error must win.
+    let bad_huff_after_fill: &[u8] = &[
+      0x00, 0x00, // prefix
+      0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, // :authority: aaaaaa (fills 6/8 bytes)
+      0x2c, 0x18, 0xc6, 0x31, 0x8f, // Huffman name `aaaaaa`
+      0x84, 0x18, 0xc6, 0x31, 0x8e, // Huffman value with bad trailing padding
+    ];
+    let mut cache = SectionCache::empty();
+    let mut scratch = [0u8; 8];
+    assert!(matches!(
+      decode_and_cache(bad_huff_after_fill, &mut scratch, &mut cache),
+      Err(DecodeSectionError::Protocol(QpackError::HuffmanPadding))
+    ));
+    assert!(!cache.has_lines_for(bad_huff_after_fill.len()));
+
+    // Line 1 uses 6/8 scratch; line 2 is non-UTF-8 (local error); line 3 is static index 99.
+    let local_then_bad_idx: &[u8] = &[
+      0x00, 0x00, // prefix
+      0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, // :authority: aaaaaa
+      0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // non-UTF-8 raw value
+      0xff, 0x24, // static index 99 (out of range)
+    ];
+    assert!(matches!(
+      decode_and_cache(local_then_bad_idx, &mut scratch, &mut cache),
+      Err(DecodeSectionError::Protocol(QpackError::BadStaticIndex))
+    ));
+    assert!(!cache.has_lines_for(local_then_bad_idx.len()));
+  }
+
+  #[test]
+  fn decode_and_cache_handles_tight_1025_scratch_without_speculative_overflow() {
+    use crate::qpack::{DecodeSectionError, SectionCache, decode_and_cache};
+
+    // Two valid fields fitting individually in 1,025 B scratch, but not cumulatively:
+    // line 1 consumes 2 B (`00`), leaving 1,023 B for a 640-byte Huffman value (1,024 B).
+    let mut section = [0u8; 12 + 640];
+    section[..12].copy_from_slice(&[
+      0x00, 0x00, // prefix
+      0x21, b'x', 0x82, 0x00, 0x3f, // x: "00" (2 decoded bytes)
+      0x21, b'y', 0xff, 0x81, 0x04, // y: 640-byte Huffman value (1,024 '0's)
+    ]);
+
+    let mut cache = SectionCache::empty();
+    let mut scratch = [0xAAu8; 1025];
+    assert!(decode_and_cache(&section, &mut scratch, &mut cache).is_ok());
+    assert!(!cache.has_lines_for(section.len()));
+    // Line 2 streamed directly into scratch[0..1024], leaving scratch[1024] untouched.
+    assert!(scratch[..1024].iter().all(|&b| b == b'0'));
+    assert_eq!(scratch[1024], 0xAA);
+
+    // Malformed final padding (641 zero bytes) still returns HuffmanPadding at 1,024 B scratch.
+    let mut bad = [0u8; 12 + 641];
+    bad[..12].copy_from_slice(&[
+      0x00, 0x00, // prefix
+      0x21, b'x', 0x82, 0x00, 0x3f, // x: "00"
+      0x21, b'y', 0xff, 0x82, 0x04, // y: 641-byte Huffman value (bad trailing padding)
+    ]);
+    assert!(matches!(
+      decode_and_cache(&bad, &mut scratch[..1024], &mut cache),
+      Err(DecodeSectionError::Protocol(QpackError::HuffmanPadding))
+    ));
+    assert!(!cache.has_lines_for(bad.len()));
   }
 }

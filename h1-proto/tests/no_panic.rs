@@ -11,15 +11,17 @@
 //! their code. If a shim contains a reachable panic, the link fails with a
 //! `no-panic` error naming the symbol.
 //!
-//! Coverage: `find_head_end`, `parse_status_line`, `parse_chunk_size`,
-//! `head_digest` and the inbound body budget's four leaves — `overruns`,
-//! `charge`, `widen` and `headroom` — are each link-checked via `#[no_panic]`
-//! shims: the head-terminator scan, the §4 status-line codec, the `1*HEXDIG`
-//! reader whose checked accumulation is the framing path's one arithmetic
-//! overflow risk, the FNV-1a head fold, whose XOR and wrapping multiply run
-//! once per byte of a block up to `MAX_HEAD_BYTES` long, and the four pure
-//! functions that carry the whole of the body bound's arithmetic — `charge` in
-//! particular runs once per payload item the crate hands over. So is
+//! Coverage: `find_head_end`, `parse_request_line`, `parse_status_line`,
+//! `Target::scheme`, `Target::authority`, `Target::path_and_query`, `target_uri`,
+//! `parse_chunk_size`, `head_digest` and the inbound body budget's four leaves —
+//! `overruns`, `charge`, `widen` and `headroom` — are each link-checked via
+//! `#[no_panic]` shims: the head-terminator scan, the §3 request-line codec,
+//! the §4 status-line codec, the request-target parts and §3.3 target URI, the
+//! `1*HEXDIG` reader whose checked accumulation is the framing path's one
+//! arithmetic overflow risk, the FNV-1a head fold, whose XOR and wrapping
+//! multiply run once per byte of a block up to `MAX_HEAD_BYTES` long, and the
+//! four pure functions that carry the whole of the body bound's arithmetic —
+//! `charge` in particular runs once per payload item the crate hands over. So is
 //! `OwnedHead::view`, together with the field walk a `header` lookup runs over
 //! the view it rebuilds. And so is `Connection<Server, General>::into_tunnel_with`,
 //! with a trivial step: the server mode edge's gates, run from a borrow, the
@@ -56,12 +58,11 @@
 //! whether one exists. The `fn`-pointer hazard those three carried travelled
 //! with them, and is documented where they now live, with what closed it.
 //!
-//! Five paths are exercised as **smoke tests only** (NOT link-checked), each
-//! for a reason recorded at its own section: `parse_request_line` and
-//! `encode_request_head` both reach `parse_target`, the request-target's three
-//! accessors and `target_uri` reach the absolute-form split `parse_target`
-//! shares with them, and `scan_head` and the `Connection::handle` step both fan
-//! out too far to inline into one shim.
+//! Three paths are exercised as **smoke tests only** (NOT link-checked), each
+//! for a reason recorded at its own section: `encode_request_head` formats
+//! through `&mut dyn FnMut` and `&mut dyn Sink` indirections, and `scan_head`
+//! and the `Connection::handle` step both fan out too far to inline into one
+//! shim.
 //! Their panic-freedom is held by the crate-wide clippy lint wall
 //! (`unwrap_used` / `indexing_slicing` / `arithmetic_side_effects` / …) plus
 //! the split, smuggling and differential suites; the smokes still *run* them in
@@ -876,72 +877,82 @@ fn the_body_budget_leaves_are_panic_free() {
 }
 
 // ── request-line codec ────────────────────────────────────────────────────────
-//
-// NOTE — the request-line codec is NOT wrapped in `#[no_panic]`, and the reason
-// is a `no-panic` limitation rather than anything in this crate. `parse_target`
-// still classifies a §3.2 absolute-form target with `core::str` pattern
-// searches (`split_scheme`'s `str::split_once` and `split_authority`'s
-// `str::find`). The delegated authority and request-target validators
-// (`grammar::is_valid_authority`, `is_valid_path_and_query`, `is_valid_query`)
-// no longer search with `core::str` patterns and are proved panic-free in
-// `uri-proto` and `http-semantics`. Every `core::str` PATTERN search — `char`
-// and `&str` patterns alike — keeps a panic branch that LLVM cannot prune even
-// under fat LTO: a bare
-// `#[no_panic] fn(s: &str) -> bool { s.split_once("::").is_some() }` fails to
-// link on its own. The searcher invariants make those branches unreachable in
-// fact, so the path is smoke-tested here and held by the lint wall, exactly as
-// the deep paths below are.
 
-fn parse_request_line_run(line: &[u8]) -> bool {
-  parse_request_line(line).is_ok()
+no_panic_shim! {
+  /// Shim over `head::parse_request_line` — the RFC 9112 §3 request-line codec,
+  /// whose absolute-form and target validators are `uri-proto`'s.
+  fn shim_parse_request_line(line: &[u8]) -> bool {
+    parse_request_line(line).is_ok()
+  }
 }
 
 #[test]
-fn parse_request_line_runs_clean() {
+fn parse_request_line_is_panic_free() {
   // All four §3.2 target forms.
-  assert!(parse_request_line_run(black_box(
+  assert!(shim_parse_request_line(black_box(
     b"GET /a?b=c HTTP/1.1\r\n"
   )));
-  assert!(parse_request_line_run(black_box(
+  assert!(shim_parse_request_line(black_box(
     b"GET http://example.com/ HTTP/1.1\r\n"
   )));
-  assert!(parse_request_line_run(black_box(
+  assert!(shim_parse_request_line(black_box(
     b"CONNECT example.com:443 HTTP/1.1\r\n"
   )));
-  assert!(parse_request_line_run(black_box(b"OPTIONS * HTTP/1.1\r\n")));
+  assert!(shim_parse_request_line(black_box(
+    b"OPTIONS * HTTP/1.1\r\n"
+  )));
   // The IP-literal authority shapes, which reach the IPv6 and IPvFuture
-  // validators the note above names.
-  assert!(parse_request_line_run(black_box(
+  // validators in `uri-proto`.
+  assert!(shim_parse_request_line(black_box(
     b"CONNECT [::1]:443 HTTP/1.1\r\n"
   )));
-  assert!(parse_request_line_run(black_box(
+  assert!(shim_parse_request_line(black_box(
     b"GET http://[2001:db8::1]/x HTTP/1.1\r\n"
   )));
   // Truncated, unterminated, and empty — Err, never a panic.
-  assert!(!parse_request_line_run(black_box(b"GET /\r\n")));
-  assert!(!parse_request_line_run(black_box(b"GET / HTTP/1.1")));
-  assert!(!parse_request_line_run(black_box(b"")));
+  assert!(!shim_parse_request_line(black_box(b"GET /\r\n")));
+  assert!(!shim_parse_request_line(black_box(b"GET / HTTP/1.1")));
+  assert!(!shim_parse_request_line(black_box(b"")));
   // A version outside 1.x, and a non-token method: both Err.
-  assert!(!parse_request_line_run(black_box(b"GET / HTTP/2.0\r\n")));
-  assert!(!parse_request_line_run(black_box(b"G\x00T / HTTP/1.1\r\n")));
+  assert!(!shim_parse_request_line(black_box(b"GET / HTTP/2.0\r\n")));
+  assert!(!shim_parse_request_line(black_box(
+    b"G\x00T / HTTP/1.1\r\n"
+  )));
   // Bare LF inside the line, a malformed IP-literal, and a non-UTF-8 target.
-  assert!(!parse_request_line_run(black_box(b"GET / HTTP/1.1\n")));
-  assert!(!parse_request_line_run(black_box(
+  assert!(!shim_parse_request_line(black_box(b"GET / HTTP/1.1\n")));
+  assert!(!shim_parse_request_line(black_box(
     b"CONNECT [::::]:443 HTTP/1.1\r\n"
   )));
-  assert!(!parse_request_line_run(black_box(
+  assert!(!shim_parse_request_line(black_box(
     b"GET /\xff HTTP/1.1\r\n"
   )));
 }
 
 // ── the request-target's parts and the RFC 9112 §3.3 target URI ───────────────
-//
-// NOTE — not wrapped in `#[no_panic]` either, for the request-line codec's
-// reason: the three `Target` accessors split an absolute-form target with the
-// same `str::split_once` and `str::find` the parser classifies it with, so they
-// keep the `core::str` pattern branches described above, and `target_uri`
-// reaches them through the accessors. The smoke runs every form through both in
-// release, and the recombining `Display` with them.
+
+no_panic_shim! {
+  /// Shim over `Target::{scheme, authority, path_and_query}` and `target_uri`.
+  fn shim_target_uri_parts(
+    target: &Target<'_>,
+    host: Option<&str>,
+    scheme: &str,
+  ) -> ([Option<usize>; 3], (usize, usize, usize)) {
+    let parts = [
+      target.scheme().map(str::len),
+      target.authority().map(str::len),
+      target.path_and_query().map(str::len),
+    ];
+    let uri = target_uri(target, host, scheme);
+    (
+      parts,
+      (
+        uri.scheme().len(),
+        uri.authority().len(),
+        uri.path_and_query().len(),
+      ),
+    )
+  }
+}
 
 /// The three accessors and `target_uri` over one target: the parts, and the
 /// target URI recombined.
@@ -955,7 +966,7 @@ fn target_uri_run<'a>(
 }
 
 #[test]
-fn target_uri_runs_clean() {
+fn target_uri_is_panic_free() {
   for (target, host, parts, recombined) in [
     // Every form, the absolute-form in each shape its split takes: a path and
     // a query, a bare query, and an upper-case scheme with an IP-literal
@@ -1020,6 +1031,19 @@ fn target_uri_runs_clean() {
       "http://",
     ),
   ] {
+    let built = target_uri(&target, host, "http");
+    assert_eq!(
+      shim_target_uri_parts(black_box(&target), black_box(host), black_box("http")),
+      (
+        parts.map(|p| p.map(str::len)),
+        (
+          built.scheme().len(),
+          built.authority().len(),
+          built.path_and_query().len(),
+        ),
+      ),
+      "{target:?}"
+    );
     assert_eq!(
       target_uri_run(black_box(&target), black_box(host), black_box("http")),
       (parts, String::from(recombined)),
@@ -1137,12 +1161,9 @@ fn encode_status_head_slice_is_panic_free() {
 
 // ── request-head encoder ──────────────────────────────────────────────────────
 //
-// NOTE — the encoder is NOT wrapped in `#[no_panic]` either, for the same
-// reason: it validates the outbound target by running `parse_target` over the
-// bytes it is about to write, so it inherits the `core::str` pattern branches
-// described above. (Its own field walk is a `&mut dyn FnMut` visitor written
-// into a `&mut dyn Sink`, two indirections that a shim cannot see through
-// either.) The smoke runs both passes in release.
+// NOTE — the encoder is NOT wrapped in `#[no_panic]`: its own field walk is a
+// `&mut dyn FnMut` visitor written into a `&mut dyn Sink`, two indirections
+// that a shim cannot see through. The smoke runs both passes in release.
 
 fn encode_request_head_run(
   method: &str,

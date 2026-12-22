@@ -2,13 +2,13 @@
 //!
 //! Gated behind `test-no-panic`, doc-hidden, and exempt from semver: these
 //! `pub` forwarders expose the crate's leaf entry points so the test can wrap
-//! them in `#[no_panic]` shims — `find_head_end`, `parse_status_line`,
-//! `parse_chunk_size`, `head_digest` and the body budget's four leaves
-//! (`overruns`, `charge`, `widen`, `headroom`) — or run them as plain smoke
-//! tests, which is what `parse_request_line`, `encode_request_head` and
-//! `scan_head` get. The test file records why each of those three cannot be
-//! link-checked; the reasons are properties of `no-panic` and of the call
-//! trees, not of the code's panic-freedom.
+//! them in `#[no_panic]` shims — `find_head_end`, `parse_request_line`,
+//! `parse_status_line`, `parse_chunk_size`, `head_digest` and the body budget's
+//! four leaves (`overruns`, `charge`, `widen`, `headroom`) — or run them as
+//! plain smoke tests, which is what `encode_request_head` and `scan_head` get.
+//! The test file records why those two cannot be link-checked; the reasons are
+//! properties of `no-panic` and of the call trees, not of the code's
+//! panic-freedom.
 //!
 //! No `parse_qvalue` forwarder: the §12.4.2 `qvalue` reader lives in
 //! `http-semantics` and is link-checked by that crate's own

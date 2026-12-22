@@ -1570,6 +1570,7 @@ mod tests {
   #[test]
   fn origin_and_host_fast_luts_match_grammar_for_all_256_bytes() {
     use crate::grammar::{is_valid_authority, is_valid_path_and_query};
+    use http_semantics::uri::validate;
 
     assert!(!is_origin_fast_bytes(b""));
     assert!(!is_origin_fast_bytes(b"no-slash"));
@@ -1580,6 +1581,7 @@ mod tests {
     // Percent-encoded targets defer to the full validator.
     assert!(!is_origin_fast_bytes(b"/a%20b"));
     assert!(is_valid_path_and_query("/a%20b"));
+    assert!(validate::origin_form("/a%20b").is_ok());
 
     for b in 0u8..=255 {
       let path_pair = [b'/', b];
@@ -1588,25 +1590,45 @@ mod tests {
       let fast_query = is_origin_fast_bytes(&query_quad);
       assert_eq!(fast_path, fast_query, "byte {b:#04x}");
       if let Ok(s) = core::str::from_utf8(&path_pair) {
+        assert_eq!(
+          is_valid_path_and_query(s),
+          validate::origin_form(s).is_ok(),
+          "uri-proto origin parity byte {b:#04x}"
+        );
         if fast_path {
-          assert!(is_valid_path_and_query(s), "path byte {b:#04x}");
+          assert!(validate::origin_form(s).is_ok(), "path byte {b:#04x}");
         } else if b != b'%' {
-          assert!(!is_valid_path_and_query(s), "missed path byte {b:#04x}");
+          assert!(
+            validate::origin_form(s).is_err(),
+            "missed path byte {b:#04x}"
+          );
         }
       } else {
         assert!(!fast_path, "non-utf8 path byte {b:#04x}");
       }
-      if let Ok(s) = core::str::from_utf8(&query_quad)
-        && fast_query
-      {
-        assert!(is_valid_path_and_query(s), "query byte {b:#04x}");
+      if let Ok(s) = core::str::from_utf8(&query_quad) {
+        assert_eq!(
+          is_valid_path_and_query(s),
+          validate::origin_form(s).is_ok(),
+          "uri-proto query parity byte {b:#04x}"
+        );
+        if fast_query {
+          assert!(validate::origin_form(s).is_ok(), "query byte {b:#04x}");
+        }
       }
 
       let host_triple = [b'a', b, b'z'];
       let fast_host = is_simple_host_authority(&host_triple);
       if let Ok(s) = core::str::from_utf8(&host_triple) {
+        assert_eq!(
+          is_valid_authority(s),
+          validate::host_port(s).is_ok(),
+          "uri-proto host parity byte {b:#04x}"
+        );
         if fast_host {
-          assert!(is_valid_authority(s), "host byte {b:#04x}");
+          assert!(validate::host_port(s).is_ok(), "host byte {b:#04x}");
+        } else if b != b'%' && b != b':' {
+          assert!(validate::host_port(s).is_err(), "missed host byte {b:#04x}");
         }
       } else {
         assert!(!fast_host, "non-utf8 host byte {b:#04x}");

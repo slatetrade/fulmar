@@ -2,7 +2,8 @@
 
 use uri_proto::{
   Authority, BaseEndpoint, BufferTooSmall, DefaultPort, Endpoint, EndpointErrorKind, Host,
-  JoinErrorKind, PortTooLarge, Scheme, Uri, UriErrorKind, UriRef, pct, validate,
+  JoinErrorKind, NormalizeError, NormalizeMode, PortTooLarge, ResolveError, Scheme, Uri,
+  UriErrorKind, UriRef, pct, validate,
 };
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -1618,4 +1619,801 @@ fn endpoint_and_join_request_target_to_cow() {
   let root_joined = root_base.join("/orders").unwrap();
   let root_cow = root_joined.target().to_cow();
   assert!(matches!(root_cow, Cow::Borrowed("/orders")));
+}
+
+fn check_resolved_uri_invariants(resolved: Uri<'_>) {
+  let reparsed = Uri::parse(resolved.as_str())
+    .unwrap_or_else(|e| panic!("resolved URI {:?} failed re-parse: {e}", resolved.as_str()));
+  assert_eq!(resolved.scheme(), reparsed.scheme());
+  match (resolved.authority(), reparsed.authority()) {
+    (Some(got), Some(want)) => {
+      assert_eq!(got.as_str(), want.as_str());
+      assert_eq!(got.userinfo(), want.userinfo());
+      assert_eq!(got.host_str(), want.host_str());
+      match (got.host(), want.host()) {
+        (Host::RegName(a), Host::RegName(b))
+        | (Host::Ipv4(a), Host::Ipv4(b))
+        | (Host::Ipv6(a), Host::Ipv6(b))
+        | (Host::IpvFuture(a), Host::IpvFuture(b)) => assert_eq!(a, b),
+        (a, b) => panic!(
+          "host variant mismatch on {:?}: {a:?} vs {b:?}",
+          resolved.as_str()
+        ),
+      }
+      assert_eq!(got.port_str(), want.port_str());
+      assert_eq!(got.port(), want.port());
+    }
+    (None, None) => {}
+    (a, b) => panic!(
+      "authority presence mismatch on {:?}: {a:?} vs {b:?}",
+      resolved.as_str()
+    ),
+  }
+  assert_eq!(resolved.path(), reparsed.path());
+  assert_eq!(resolved.query(), reparsed.query());
+  assert_eq!(resolved.fragment(), reparsed.fragment());
+}
+
+fn check_resolve_case(base_str: &str, ref_str: &str, want: Result<&str, ResolveError>) {
+  let base = Uri::parse(base_str).unwrap_or_else(|e| panic!("base {base_str:?}: {e}"));
+  let ref_ = UriRef::parse(ref_str).unwrap_or_else(|e| panic!("ref {ref_str:?}: {e}"));
+  let max_len = base.resolved_max_len(ref_);
+
+  for fill in [0x00u8, b'/'] {
+    let mut out = vec![fill; max_len];
+    let got = base.resolve_into(ref_, &mut out);
+    match (got, want) {
+      (Ok(u), Ok(want_str)) => {
+        assert_eq!(
+          u.as_str(),
+          want_str,
+          "{base_str:?} + {ref_str:?} (fill={fill:#04x})"
+        );
+        assert!(u.as_str().len() <= max_len);
+        check_resolved_uri_invariants(u);
+      }
+      (Err(e), Err(want_err)) => {
+        assert_eq!(e, want_err, "{base_str:?} + {ref_str:?} (fill={fill:#04x})");
+        assert!(
+          out.iter().all(|&b| b == fill),
+          "{base_str:?} + {ref_str:?}: buffer touched on error"
+        );
+      }
+      (left, right) => panic!("{base_str:?} + {ref_str:?}: got {left:?}, want {right:?}"),
+    }
+  }
+
+  match want {
+    Ok(_) if max_len > 0 => {
+      let mut short = vec![0x5Au8; max_len - 1];
+      let err = base.resolve_into(ref_, &mut short).unwrap_err();
+      assert_eq!(
+        err,
+        ResolveError::BufferTooSmall(BufferTooSmall {
+          need: max_len,
+          have: max_len - 1,
+        }),
+        "{base_str:?} + {ref_str:?}"
+      );
+      assert!(
+        short.iter().all(|&b| b == 0x5A),
+        "{base_str:?} + {ref_str:?}: short buffer touched on BufferTooSmall"
+      );
+    }
+    Err(want_err) => {
+      let empty_err = base.resolve_into(ref_, &mut []).unwrap_err();
+      assert_eq!(
+        empty_err, want_err,
+        "{base_str:?} + {ref_str:?} with empty out"
+      );
+    }
+    Ok(_) => {}
+  }
+}
+
+const RFC3986_SECTION_5_4_VECTORS: [(&str, &str); 42] = [
+  // 5.4.1 Normal Examples (23)
+  ("g:h", "g:h"),
+  ("g", "http://a/b/c/g"),
+  ("./g", "http://a/b/c/g"),
+  ("g/", "http://a/b/c/g/"),
+  ("/g", "http://a/g"),
+  ("//g", "http://g"),
+  ("?y", "http://a/b/c/d;p?y"),
+  ("g?y", "http://a/b/c/g?y"),
+  ("#s", "http://a/b/c/d;p?q#s"),
+  ("g#s", "http://a/b/c/g#s"),
+  ("g?y#s", "http://a/b/c/g?y#s"),
+  (";x", "http://a/b/c/;x"),
+  ("g;x", "http://a/b/c/g;x"),
+  ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+  ("", "http://a/b/c/d;p?q"),
+  (".", "http://a/b/c/"),
+  ("./", "http://a/b/c/"),
+  ("..", "http://a/b/"),
+  ("../", "http://a/b/"),
+  ("../g", "http://a/b/g"),
+  ("../..", "http://a/"),
+  ("../../", "http://a/"),
+  ("../../g", "http://a/g"),
+  // 5.4.2 Abnormal Examples (19)
+  ("../../../g", "http://a/g"),
+  ("../../../../g", "http://a/g"),
+  ("/./g", "http://a/g"),
+  ("/../g", "http://a/g"),
+  ("g.", "http://a/b/c/g."),
+  (".g", "http://a/b/c/.g"),
+  ("g..", "http://a/b/c/g.."),
+  ("..g", "http://a/b/c/..g"),
+  ("./../g", "http://a/b/g"),
+  ("./g/.", "http://a/b/c/g/"),
+  ("g/./h", "http://a/b/c/g/h"),
+  ("g/../h", "http://a/b/c/h"),
+  ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+  ("g;x=1/../y", "http://a/b/c/y"),
+  ("g?y/./x", "http://a/b/c/g?y/./x"),
+  ("g?y/../x", "http://a/b/c/g?y/../x"),
+  ("g#s/./x", "http://a/b/c/g#s/./x"),
+  ("g#s/../x", "http://a/b/c/g#s/../x"),
+  ("http:g", "http:g"),
+];
+
+const APPENDIX_C_RESOLUTION_ROWS: [(&str, &str, Result<&str, ResolveError>); 48] = [
+  // R1..R48 verbatim from Revision 2 Appendix C
+  (
+    "http://a/b",
+    "x:/.//y",
+    Err(ResolveError::AuthoritylessDoubleSlash),
+  ),
+  ("s:a", "//h/.//x", Ok("s://h//x")),
+  ("s:a", "/.//b", Err(ResolveError::AuthoritylessDoubleSlash)),
+  ("file:///a/b", "/.//c", Ok("file:////c")),
+  ("http://a/b", "x:a/./b/../c", Ok("x:a/c")),
+  ("http://a/b", "x:../a", Ok("x:a")),
+  ("http://a/b", "x:.", Ok("x:")),
+  ("http://a/b", "//g/a/../b", Ok("http://g/b")),
+  ("http://a/b", "//", Ok("http://")),
+  ("http://a/b/../c", "", Ok("http://a/b/../c")),
+  ("http://a/b/../c?q", "#f", Ok("http://a/b/../c?q#f")),
+  ("http://a/b?q", "?", Ok("http://a/b?")),
+  ("http://a/b?q", "#", Ok("http://a/b?q#")),
+  ("http://a/b?q#f", "", Ok("http://a/b?q")),
+  ("http://a/b?q#f", "?y", Ok("http://a/b?y")),
+  ("http://a/b?x/y", "g", Ok("http://a/g")),
+  ("http://a/b/c?x/y/z", "../g", Ok("http://a/g")),
+  ("s:", "a", Ok("s:a")),
+  ("s:", "./a", Ok("s:a")),
+  ("s:", "..", Ok("s:")),
+  ("s:a", "..", Ok("s:")),
+  ("s:a/b", "../c", Ok("s:/c")),
+  ("s:a/b", "..", Ok("s:/")),
+  ("s:/a/b", "c", Ok("s:/a/c")),
+  ("file:///a/b", "../../../c", Ok("file:///c")),
+  ("http://a", "..", Ok("http://a/")),
+  ("http://a", ".", Ok("http://a/")),
+  ("http://a", "./g/..", Ok("http://a/")),
+  ("http://a/b/c/d", "/a/b/../../../g", Ok("http://a/g")),
+  (
+    "http://a/b/c/d",
+    "..a/.b/c../d./...",
+    Ok("http://a/b/c/..a/.b/c../d./..."),
+  ),
+  ("http://a/b//c", "..", Ok("http://a/b/")),
+  ("http://a/b/c//", "../../g", Ok("http://a/b/g")),
+  ("http://a//b", "../../../g", Ok("http://a/g")),
+  ("http://a/b/./c/../d", "g", Ok("http://a/b/g")),
+  ("http://a/b", "g/..", Ok("http://a/")),
+  ("http://a/b", "g/.", Ok("http://a/g/")),
+  ("http://a/b", "/..", Ok("http://a/")),
+  ("http://a/b", "/.", Ok("http://a/")),
+  ("http://a/b", ".", Ok("http://a/")),
+  ("HTTP://a/b", "http:g", Ok("http:g")),
+  ("HTTP://A/b", "g", Ok("HTTP://A/g")),
+  ("http://a/b/..", "g", Ok("http://a/b/g")),
+  ("http://a/b/%2e%2e", "g", Ok("http://a/b/g")),
+  ("http://a/b/.", "g", Ok("http://a/b/g")),
+  ("http://a/b/c", "%2e/g", Ok("http://a/b/%2e/g")),
+  ("http://a/b/%2e%2e/c", "../g", Ok("http://a/b/g")),
+  ("http://u:p@h:80/a", "//g", Ok("http://g")),
+  (
+    "http://u:p@h:80/a/b",
+    "../c?d#e",
+    Ok("http://u:p@h:80/c?d#e"),
+  ),
+];
+
+#[test]
+fn resolve_rfc3986_section_5_4_and_appendix_c_rows() {
+  for (reference, want) in RFC3986_SECTION_5_4_VECTORS {
+    check_resolve_case("http://a/b/c/d;p?q", reference, Ok(want));
+  }
+  for (base, reference, want) in APPENDIX_C_RESOLUTION_ROWS {
+    check_resolve_case(base, reference, want);
+  }
+
+  // F12 error precedence pin: guard wins over BufferTooSmall on empty buffer.
+  let b = Uri::parse("s:").unwrap();
+  let r = UriRef::parse(".///bar").unwrap();
+  assert_eq!(
+    b.resolve_into(r, &mut []).err(),
+    Some(ResolveError::AuthoritylessDoubleSlash)
+  );
+}
+
+#[test]
+fn resolve_authority_offset_rebasing_and_accessors() {
+  // R47: base userinfo and port do not survive a new authority.
+  let b47 = Uri::parse("http://u:p@h:80/a").unwrap();
+  let r47 = UriRef::parse("//g").unwrap();
+  let mut buf47 = [0u8; 32];
+  let u47 = b47.resolve_into(r47, &mut buf47).unwrap();
+  assert_eq!(u47.as_str(), "http://g");
+  let a47 = u47.authority().unwrap();
+  assert_eq!(a47.as_str(), "g");
+  assert_eq!(a47.userinfo(), None);
+  assert!(matches!(a47.host(), Host::RegName("g")));
+  assert_eq!(a47.host_str(), "g");
+  assert_eq!(a47.port_str(), None);
+  assert_eq!(a47.port(), Ok(None));
+
+  // R48: base authority copied verbatim with userinfo and port.
+  let b48 = Uri::parse("http://u:p@h:80/a/b").unwrap();
+  let r48 = UriRef::parse("../c?d#e").unwrap();
+  let mut buf48 = [0u8; 64];
+  let u48 = b48.resolve_into(r48, &mut buf48).unwrap();
+  assert_eq!(u48.as_str(), "http://u:p@h:80/c?d#e");
+  let a48 = u48.authority().unwrap();
+  assert_eq!(a48.userinfo(), Some("u:p"));
+  assert!(matches!(a48.host(), Host::RegName("h")));
+  assert_eq!(a48.host_str(), "h");
+  assert_eq!(a48.port_str(), Some("80"));
+  assert_eq!(a48.port(), Ok(Some(80)));
+  assert_eq!(u48.path(), "/c");
+  assert_eq!(u48.query(), Some("d"));
+  assert_eq!(u48.fragment(), Some("e"));
+
+  // F10: relative //authority with userinfo and port rebased onto a different scheme length.
+  let b_rel = Uri::parse("https://u1:p1@h1:443/a/b").unwrap();
+  let r_rel = UriRef::parse("//u2:p2@[::1]:8443/x/../y?q#f").unwrap();
+  let mut buf_rel = [0u8; 64];
+  let u_rel = b_rel.resolve_into(r_rel, &mut buf_rel).unwrap();
+  assert_eq!(u_rel.as_str(), "https://u2:p2@[::1]:8443/y?q#f");
+  check_resolved_uri_invariants(u_rel);
+  let a_rel = u_rel.authority().unwrap();
+  assert_eq!(a_rel.userinfo(), Some("u2:p2"));
+  assert!(matches!(a_rel.host(), Host::Ipv6("::1")));
+  assert_eq!(a_rel.host_str(), "[::1]");
+  assert_eq!(a_rel.port_str(), Some("8443"));
+  assert_eq!(a_rel.port(), Ok(Some(8443)));
+
+  // F10: R.scheme with userinfo and IPv4 port against authorityless base.
+  let b_sch = Uri::parse("s:a").unwrap();
+  let r_sch = UriRef::parse("https://u3:p3@127.0.0.1:9000/./p").unwrap();
+  let mut buf_sch = [0u8; 64];
+  let u_sch = b_sch.resolve_into(r_sch, &mut buf_sch).unwrap();
+  assert_eq!(u_sch.as_str(), "https://u3:p3@127.0.0.1:9000/p");
+  check_resolved_uri_invariants(u_sch);
+}
+
+#[test]
+fn resolve_error_display_source_and_redaction() {
+  use core::error::Error as _;
+
+  let base = Uri::parse("http://USERMARK@HOSTMARK:8080/PATHMARK").unwrap();
+  let r_ok = UriRef::parse("SUBMARK?QUERYMARK#FRAGMARK").unwrap();
+  let mut short = [0u8; 2];
+  let err_small = base.resolve_into(r_ok, &mut short).unwrap_err();
+  assert!(err_small.source().is_some());
+  let dbg_small = format!("{err_small:?}");
+  let disp_small = format!("{err_small}");
+  assert!(!dbg_small.contains("MARK"));
+  assert!(!disp_small.contains("MARK"));
+
+  let authless = Uri::parse("s:").unwrap();
+  let r_dbl = UriRef::parse(".///SECRETMARK").unwrap();
+  let err_dbl = authless.resolve_into(r_dbl, &mut []).unwrap_err();
+  assert!(err_dbl.source().is_none());
+  assert!(!format!("{err_dbl:?}").contains("SECRETMARK"));
+  assert!(!format!("{err_dbl}").contains("SECRETMARK"));
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn resolve_to_string_matches_rfc_and_appendix_c() {
+  for (reference, want) in RFC3986_SECTION_5_4_VECTORS {
+    let base = Uri::parse("http://a/b/c/d;p?q").unwrap();
+    let ref_ = UriRef::parse(reference).unwrap();
+    assert_eq!(base.resolve_to_string(ref_).as_deref(), Ok(want));
+  }
+  for (base_str, ref_str, want) in APPENDIX_C_RESOLUTION_ROWS {
+    let base = Uri::parse(base_str).unwrap();
+    let ref_ = UriRef::parse(ref_str).unwrap();
+    assert_eq!(
+      base.resolve_to_string(ref_).as_deref(),
+      want.as_deref(),
+      "{base_str:?} + {ref_str:?}"
+    );
+  }
+}
+
+fn check_normalize_case(
+  mode: NormalizeMode,
+  input: &str,
+  want: Result<&str, NormalizeError>,
+  want_host: Option<ExpectedHost<'_>>,
+) {
+  let uri = Uri::parse(input).unwrap_or_else(|e| panic!("input {input:?}: {e}"));
+  let max_len = uri.normalized_max_len(mode);
+
+  for fill in [0x00u8, b'/'] {
+    let mut out = vec![fill; max_len];
+    let got = uri.normalize_into(mode, &mut out);
+    match (got, want) {
+      (Ok(u), Ok(want_str)) => {
+        assert_eq!(
+          u.as_str(),
+          want_str,
+          "{mode:?} {input:?} (fill={fill:#04x})"
+        );
+        assert!(u.as_str().len() <= max_len);
+        check_resolved_uri_invariants(u);
+        if let Some(expected_host) = want_host {
+          check_host(u.authority().unwrap().host(), expected_host, input);
+        }
+      }
+      (Err(e), Err(want_err)) => {
+        assert_eq!(e, want_err, "{mode:?} {input:?} (fill={fill:#04x})");
+        assert!(
+          out.iter().all(|&b| b == fill),
+          "{mode:?} {input:?}: buffer touched on error"
+        );
+      }
+      (left, right) => panic!("{mode:?} {input:?}: got {left:?}, want {right:?}"),
+    }
+  }
+
+  match want {
+    Ok(_) if max_len > 0 => {
+      let mut short = vec![0x5Au8; max_len - 1];
+      let err = uri.normalize_into(mode, &mut short).unwrap_err();
+      assert_eq!(
+        err,
+        NormalizeError::BufferTooSmall(BufferTooSmall {
+          need: max_len,
+          have: max_len - 1,
+        }),
+        "{mode:?} {input:?}"
+      );
+      assert!(
+        short.iter().all(|&b| b == 0x5A),
+        "{mode:?} {input:?}: short buffer touched on BufferTooSmall"
+      );
+    }
+    Err(want_err) => {
+      let empty_err = uri.normalize_into(mode, &mut []).unwrap_err();
+      assert_eq!(empty_err, want_err, "{mode:?} {input:?} with empty out");
+    }
+    Ok(_) => {}
+  }
+}
+
+const APPENDIX_C_NORMALIZATION_ROWS: [(NormalizeMode, &str, Result<&str, NormalizeError>); 45] = [
+  // N1..N45 verbatim from Revision 2 Appendix C
+  (NormalizeMode::Scheme, "foo://h", Ok("foo://h/")),
+  (NormalizeMode::Scheme, "foo://h:", Ok("foo://h/")),
+  (NormalizeMode::Scheme, "foo://h:80", Ok("foo://h:80/")),
+  (NormalizeMode::Scheme, "foo://H:443/", Ok("foo://h:443/")),
+  (NormalizeMode::Syntax, "http://h:", Ok("http://h:")),
+  (NormalizeMode::Syntax, "http://h", Ok("http://h")),
+  (NormalizeMode::Syntax, "http://h:80/", Ok("http://h:80/")),
+  (NormalizeMode::Scheme, "http://h?q", Ok("http://h/?q")),
+  (NormalizeMode::Scheme, "HTTP://h:80", Ok("http://h/")),
+  (NormalizeMode::Scheme, "http://h:0080/", Ok("http://h/")),
+  (
+    NormalizeMode::Scheme,
+    "http://h:08080/",
+    Ok("http://h:08080/"),
+  ),
+  (NormalizeMode::Scheme, "https://h:80/", Ok("https://h:80/")),
+  (NormalizeMode::Scheme, "http://h:443/", Ok("http://h:443/")),
+  (NormalizeMode::Scheme, "http://:80/", Ok("http:///")),
+  (NormalizeMode::Scheme, "http://@h/", Ok("http://@h/")),
+  (NormalizeMode::Scheme, "http:", Ok("http:")),
+  (NormalizeMode::Scheme, "http:/", Ok("http:/")),
+  (NormalizeMode::Scheme, "mailto:a", Ok("mailto:a")),
+  (
+    NormalizeMode::Scheme,
+    "http://h:99999999999999999999/",
+    Ok("http://h:99999999999999999999/"),
+  ),
+  (NormalizeMode::Syntax, "s:a/../b", Ok("s:/b")),
+  (NormalizeMode::Syntax, "s:a/..", Ok("s:/")),
+  (NormalizeMode::Syntax, "s:.", Ok("s:")),
+  (NormalizeMode::Syntax, "s:./a:b", Ok("s:a:b")),
+  (
+    NormalizeMode::Syntax,
+    "s:/.//a",
+    Err(NormalizeError::AuthoritylessDoubleSlash),
+  ),
+  (
+    NormalizeMode::Syntax,
+    "s:/%2e//a",
+    Err(NormalizeError::AuthoritylessDoubleSlash),
+  ),
+  (
+    NormalizeMode::Syntax,
+    "s:a/..//b",
+    Err(NormalizeError::AuthoritylessDoubleSlash),
+  ),
+  (NormalizeMode::Syntax, "s:.//a", Ok("s:/a")),
+  (
+    NormalizeMode::Syntax,
+    "s:.///a",
+    Err(NormalizeError::AuthoritylessDoubleSlash),
+  ),
+  (NormalizeMode::Syntax, "s://h/.//a", Ok("s://h//a")),
+  (
+    NormalizeMode::Syntax,
+    "http://[::FFFF:1.2.3.4]/",
+    Ok("http://[::ffff:1.2.3.4]/"),
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://[V1.AbC]/",
+    Ok("http://[v1.abc]/"),
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://U%73er:%7e%3a@H/",
+    Ok("http://User:~%3A@h/"),
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://h/%7B%7b%3A%3a%21",
+    Ok("http://h/%7B%7B%3A%3A%21"),
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://ex%41mple.COM/",
+    Ok("http://example.com/"),
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://%c3%a9.EXAMPLE/",
+    Ok("http://%C3%A9.example/"),
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://h/A?B%7e/../c%2f#D%7e/./e%3f",
+    Ok("http://h/A?B~/../c%2F#D~/./e%3F"),
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://h/%2e%2e%2e",
+    Ok("http://h/..."),
+  ),
+  (NormalizeMode::Syntax, "http://h/..%2e", Ok("http://h/...")),
+  (NormalizeMode::Syntax, "http://h/.%2E/a", Ok("http://h/a")),
+  (NormalizeMode::Syntax, "http://h/a/%2E", Ok("http://h/a/")),
+  (
+    NormalizeMode::Syntax,
+    "http://h/a%2f%2e%2e%2fb",
+    Ok("http://h/a%2F..%2Fb"),
+  ),
+  (NormalizeMode::Syntax, "http://h/a?", Ok("http://h/a?")),
+  (NormalizeMode::Syntax, "http://h/a#", Ok("http://h/a#")),
+  (
+    NormalizeMode::Syntax,
+    "http://%31.2.3.4/",
+    Ok("http://1.2.3.4/"),
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://1.2.3.%34%2e/",
+    Ok("http://1.2.3.4./"),
+  ),
+];
+
+const APPENDIX_C_EQ_NORMALIZED_ROWS: [(NormalizeMode, &str, &str, bool); 25] = [
+  // E1..E25 verbatim from Revision 2 Appendix C
+  (NormalizeMode::Syntax, "s:/.//a", "s:/.//a", true),
+  (NormalizeMode::Syntax, "s:/.//a", "s:/b/..//a", true),
+  (NormalizeMode::Syntax, "s:/.//a", "s://a", false),
+  (NormalizeMode::Syntax, "s:a", "s:/a", false),
+  (NormalizeMode::Syntax, "s:a/..", "s:/", true),
+  (NormalizeMode::Syntax, "http://h", "http://h/", false),
+  (NormalizeMode::Scheme, "http://h", "http://h/", true),
+  (NormalizeMode::Scheme, "foo://h", "foo://h/", true),
+  (
+    NormalizeMode::Scheme,
+    "http://h:8080/",
+    "http://h:08080/",
+    false,
+  ),
+  (
+    NormalizeMode::Scheme,
+    "http://h:80/",
+    "http://h:0080/",
+    true,
+  ),
+  (
+    NormalizeMode::Scheme,
+    "http://h:80/",
+    "https://h:80/",
+    false,
+  ),
+  (NormalizeMode::Syntax, "http://h:/", "http://h/", false),
+  (NormalizeMode::Scheme, "http://h:/", "http://h/", true),
+  (NormalizeMode::Scheme, "http://@h/", "http://h/", false),
+  (
+    NormalizeMode::Syntax,
+    "http://[::1]/",
+    "http://[0:0:0:0:0:0:0:1]/",
+    false,
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://H/%7e?%7E#%7e",
+    "http://h/~?~#~",
+    true,
+  ),
+  (NormalizeMode::Syntax, "http://h/a?", "http://h/a", false),
+  (NormalizeMode::Syntax, "http://h/a#", "http://h/a", false),
+  (NormalizeMode::Syntax, "http://h/A", "http://h/a", false),
+  (NormalizeMode::Syntax, "http://U@h/", "http://u@h/", false),
+  (
+    NormalizeMode::Syntax,
+    "http://h/a/b/../c/./d",
+    "http://h/a/c/d",
+    true,
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://h/a/%2e%2E/b",
+    "http://h/b",
+    true,
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://h/a%2fb",
+    "http://h/a/b",
+    false,
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://h/a/b/..",
+    "http://h/a/",
+    true,
+  ),
+  (
+    NormalizeMode::Syntax,
+    "http://h/a/b/..",
+    "http://h/a",
+    false,
+  ),
+];
+
+#[test]
+fn normalize_appendix_c_and_section_4_2_vectors() {
+  for (idx, (mode, input, want)) in APPENDIX_C_NORMALIZATION_ROWS.iter().enumerate() {
+    let want_host = match idx + 1 {
+      30 => Some(ExpectedHost::Ipv6("::ffff:1.2.3.4")),
+      31 => Some(ExpectedHost::IpvFuture("v1.abc")),
+      44 => Some(ExpectedHost::Ipv4("1.2.3.4")),
+      45 => Some(ExpectedHost::RegName("1.2.3.4.")),
+      _ => None,
+    };
+    check_normalize_case(*mode, input, *want, want_host);
+  }
+
+  for &(mode, a_str, b_str, want) in &APPENDIX_C_EQ_NORMALIZED_ROWS {
+    let a = Uri::parse(a_str).unwrap_or_else(|e| panic!("{a_str:?}: {e}"));
+    let b = Uri::parse(b_str).unwrap_or_else(|e| panic!("{b_str:?}: {e}"));
+    assert_eq!(
+      a.eq_normalized(&b, mode),
+      want,
+      "{mode:?} {a_str:?} vs {b_str:?}"
+    );
+    assert_eq!(
+      b.eq_normalized(&a, mode),
+      want,
+      "{mode:?} {b_str:?} vs {a_str:?}"
+    );
+  }
+
+  // §4.2 verbatim examples
+  let ex_a = Uri::parse("example://a/b/c/%7Bfoo%7D").unwrap();
+  let ex_b = Uri::parse("eXAMPLE://a/./b/../b/%63/%7bfoo%7d").unwrap();
+  check_normalize_case(
+    NormalizeMode::Syntax,
+    ex_a.as_str(),
+    Ok("example://a/b/c/%7Bfoo%7D"),
+    None,
+  );
+  check_normalize_case(
+    NormalizeMode::Syntax,
+    ex_b.as_str(),
+    Ok("example://a/b/c/%7Bfoo%7D"),
+    None,
+  );
+  assert!(ex_a.eq_normalized(&ex_b, NormalizeMode::Syntax));
+  assert!(ex_b.eq_normalized(&ex_a, NormalizeMode::Syntax));
+
+  check_normalize_case(
+    NormalizeMode::Syntax,
+    "HTTP://www.EXAMPLE.com/",
+    Ok("http://www.example.com/"),
+    None,
+  );
+
+  let example_forms = [
+    "http://example.com",
+    "http://example.com/",
+    "http://example.com:/",
+    "http://example.com:80/",
+  ];
+  for form in example_forms {
+    check_normalize_case(NormalizeMode::Scheme, form, Ok("http://example.com/"), None);
+  }
+  for a_str in example_forms {
+    let a = Uri::parse(a_str).unwrap();
+    for b_str in example_forms {
+      let b = Uri::parse(b_str).unwrap();
+      assert!(a.eq_normalized(&b, NormalizeMode::Scheme));
+    }
+  }
+
+  let root = Uri::parse("http://example.com/").unwrap();
+  let q_empty = Uri::parse("http://example.com/?").unwrap();
+  let f_empty = Uri::parse("http://example.com/#").unwrap();
+  check_normalize_case(
+    NormalizeMode::Scheme,
+    q_empty.as_str(),
+    Ok("http://example.com/?"),
+    None,
+  );
+  check_normalize_case(
+    NormalizeMode::Scheme,
+    f_empty.as_str(),
+    Ok("http://example.com/#"),
+    None,
+  );
+  assert!(!q_empty.eq_normalized(&root, NormalizeMode::Scheme));
+  assert!(!f_empty.eq_normalized(&root, NormalizeMode::Scheme));
+
+  let smith_forms = [
+    "http://example.com:80/~smith/home.html",
+    "http://EXAMPLE.com/%7Esmith/home.html",
+    "http://EXAMPLE.com:/%7esmith/home.html",
+  ];
+  for form in smith_forms {
+    check_normalize_case(
+      NormalizeMode::Scheme,
+      form,
+      Ok("http://example.com/~smith/home.html"),
+      None,
+    );
+  }
+  for a_str in smith_forms {
+    let a = Uri::parse(a_str).unwrap();
+    for b_str in smith_forms {
+      let b = Uri::parse(b_str).unwrap();
+      assert!(a.eq_normalized(&b, NormalizeMode::Scheme));
+    }
+  }
+
+  check_normalize_case(NormalizeMode::Scheme, "ws://H:080", Ok("ws://h/"), None);
+  check_normalize_case(
+    NormalizeMode::Scheme,
+    "wss://H:443/p",
+    Ok("wss://h/p"),
+    None,
+  );
+  check_normalize_case(
+    NormalizeMode::Syntax,
+    "http://%31%32%37%2e%30%2e%30%2e%31/",
+    Ok("http://127.0.0.1/"),
+    Some(ExpectedHost::Ipv4("127.0.0.1")),
+  );
+
+  // resolve vs normalize on %2e%2e/g
+  let base = Uri::parse("http://a/b/c").unwrap();
+  let r = UriRef::parse("%2e%2e/g").unwrap();
+  let mut res_buf = [0u8; 32];
+  let resolved = base.resolve_into(r, &mut res_buf).unwrap();
+  assert_eq!(resolved.as_str(), "http://a/b/%2e%2e/g");
+  let mut norm_buf = [0u8; 32];
+  let normalized = resolved
+    .normalize_into(NormalizeMode::Syntax, &mut norm_buf)
+    .unwrap();
+  assert_eq!(normalized.as_str(), "http://a/g");
+
+  check_normalize_case(
+    NormalizeMode::Syntax,
+    "http://a/b/%2f../g",
+    Ok("http://a/b/%2F../g"),
+    None,
+  );
+
+  // F12 error precedence pin
+  let u24 = Uri::parse("s:/.//a").unwrap();
+  assert_eq!(
+    u24.normalize_into(NormalizeMode::Syntax, &mut []).err(),
+    Some(NormalizeError::AuthoritylessDoubleSlash)
+  );
+}
+
+#[test]
+fn endpoint_normalize_into_vectors() {
+  let cases = [
+    (
+      "HTTP://Example.COM:080",
+      "http://example.com/",
+      Scheme::Http,
+      80u16,
+      "example.com",
+      "/",
+    ),
+    (
+      "https://EXAMPLE.com:443/a/%2e%2E/b%7e?k=%7e",
+      "https://example.com/b~?k=~",
+      Scheme::Https,
+      443,
+      "example.com",
+      "/b~?k=~",
+    ),
+    (
+      "ws://[::FFFF:1.2.3.4]:80/chat",
+      "ws://[::ffff:1.2.3.4]/chat",
+      Scheme::Ws,
+      80,
+      "::ffff:1.2.3.4",
+      "/chat",
+    ),
+    ("WSS://H:8443", "wss://h:8443/", Scheme::Wss, 8443, "h", "/"),
+    (
+      "http://h:/?a=1",
+      "http://h/?a=1",
+      Scheme::Http,
+      80,
+      "h",
+      "/?a=1",
+    ),
+  ];
+  for (input, want, want_scheme, want_port, want_dial, want_target) in cases {
+    let ep = Endpoint::parse(input).unwrap();
+    let max_len = ep.normalized_max_len();
+    for fill in [0x00u8, b'/'] {
+      let mut out = vec![fill; max_len];
+      let norm = ep.normalize_into(&mut out).unwrap();
+      assert_eq!(norm.as_str(), want, "{input:?}");
+      assert_eq!(norm.scheme(), want_scheme);
+      assert_eq!(norm.port(), want_port);
+      assert_eq!(norm.host_for_dial(), want_dial);
+      assert_eq!(norm.request_target().to_string(), want_target);
+      check_resolved_uri_invariants(norm.uri());
+    }
+    let mut short = vec![0x5Au8; max_len - 1];
+    assert_eq!(
+      ep.normalize_into(&mut short).unwrap_err(),
+      BufferTooSmall {
+        need: max_len,
+        have: max_len - 1,
+      }
+    );
+    assert!(short.iter().all(|&b| b == 0x5A));
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn normalize_to_string_matches_appendix_c() {
+  for &(mode, input, want) in &APPENDIX_C_NORMALIZATION_ROWS {
+    let uri = Uri::parse(input).unwrap();
+    assert_eq!(
+      uri.normalize_to_string(mode).as_deref(),
+      want.as_deref(),
+      "{mode:?} {input:?}"
+    );
+  }
 }
