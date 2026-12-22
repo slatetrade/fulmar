@@ -32,9 +32,11 @@ on:
 permissions:
   contents: read
 
+# On this branch every commit has a run of its own, and a push cancels none: a slot that waits for a
+# macOS runner, or a CPU that has just been measured, must not be lost to the next variant.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
-  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
 
 defaults:
   run:
