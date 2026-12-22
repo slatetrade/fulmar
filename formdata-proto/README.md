@@ -70,8 +70,13 @@ skipped, as RFC 7578 §4.8 asks:
   filename is then the `filename`. Any other pair is refused, so a .NET
   filename that holds a `%`, a backslash or a character outside US-ASCII is
   refused. A reader that decodes `filename*` against RFC 8187, such as Netty,
-  which reads `+` as a space, can still see another name, so a deployment that
-  forwards the body should pass on the filename this crate reports.
+  which reads `+` as a space, can still see another name, and a lone
+  `filename*` or continuation, which gives no filename here, is a filename to
+  Go. So a deployment that forwards the body should pass on the filename this
+  crate reports. `Limits::with_refuse_extended_filename(true)` narrows what it
+  forwards: every `filename*` and every continuation is then refused, alone or
+  in a pair, and a lone `filename` is the only member of the group left. The
+  other differences between readers, which `DispositionValue` lists, remain.
 - `Content-Type`, read in RFC 2045 §5.1's grammar, because a part head is a
   MIME header block. It is absent, parsed into a media type, or unreadable and
   kept as sent. An unreadable value never refuses the part.
@@ -170,6 +175,13 @@ terminal error, with no event yielded for a byte past the limit.
 - `max_total_bytes` bounds every byte the reader consumes: the preamble, every
   part, the padding runs and the epilogue. It is a `u64`, because a body can be
   longer than a 32-bit `usize`. The default is 1 GiB.
+- `refuse_extended_filename` refuses every `filename*`, and every RFC 2231
+  continuation such as `filename*0`, alone or beside another member, with
+  `ExtendedFilename`, as soon as its name is read. The default is `false`,
+  which admits .NET's exact template pair and skips a lone starred member as
+  no filename; set it to `true` on a gateway that forwards raw multipart
+  bodies to another parser. Two plain `filename` parameters are
+  `RepeatedFilename` either way.
 
 The defaults are sized for a form of 64 files and their text fields within a
 1 GiB body. Zero is a limit, and never the spelling of no limit: a

@@ -98,6 +98,11 @@ const TRANSFER_ENCODING: &[u8] = b"Content-Transfer-Encoding";
 ///   other two members of it are [`FormDataError::RepeatedFilename`], whatever
 ///   their values: a second `filename`, a second `filename*`, or a
 ///   continuation beside any other member.
+/// - With [`Limits::with_refuse_extended_filename`](crate::Limits::with_refuse_extended_filename)
+///   set, a `filename*` and every continuation are
+///   [`FormDataError::ExtendedFilename`], alone or beside another member, so
+///   the group admits only a lone `filename`. Two plain `filename` parameters
+///   are still [`FormDataError::RepeatedFilename`].
 /// - A member its group does not admit is refused at its attribute, before
 ///   anything behind it is read.
 /// - `name` and `name*` are each read as the name, [`Part::name`].
@@ -227,7 +232,10 @@ impl<'e> Part<'e> {
   /// - undici reads a lone `filename*`, and throws on a continuation.
   ///
   /// A lone `filename*` is nonetheless read as a `name*` is, so a value that a
-  /// `name*` could not hold refuses the head.
+  /// `name*` could not hold refuses the head. With
+  /// [`Limits::with_refuse_extended_filename`](crate::Limits::with_refuse_extended_filename)
+  /// set, a lone `filename*` or continuation is refused as
+  /// [`FormDataError::ExtendedFilename`] instead of giving no filename.
   ///
   /// # .NET's `filename` beside `filename*`
   ///
@@ -252,10 +260,17 @@ impl<'e> Part<'e> {
   ///
   /// An admitted pair names the same file to every reader that follows
   /// RFC 8187. A reader that decodes `filename*` otherwise can see another
-  /// name: Netty, which reads a `+` in it as a space, is the known case. So a
-  /// deployment that forwards the body to another reader should pass on the
-  /// filename this part reports, rather than let that reader parse the head
-  /// again.
+  /// name: Netty, which reads a `+` in it as a space, is the known case. And a
+  /// lone `filename*` or continuation, which gives no filename here, is a
+  /// filename to Go, and a lone `filename*` is one to undici.
+  ///
+  /// So a deployment that forwards the body to another reader should pass on the
+  /// filename this part reports.
+  /// [`Limits::with_refuse_extended_filename`](crate::Limits::with_refuse_extended_filename)
+  /// narrows what it forwards: every `filename*` and every continuation is
+  /// refused, alone or in a pair, and a lone `filename` is the only member of
+  /// the group left. The other differences between readers, which
+  /// [`DispositionValue`] lists, remain.
   #[must_use]
   pub const fn filename(&self) -> Option<DispositionValue<'e>> {
     self.filename
@@ -314,6 +329,7 @@ pub enum PartContentType<'e> {
 pub(crate) fn interpret<'e>(
   head: PartHead<'e>,
   flavour: Flavour,
+  refuse_extended_filename: bool,
 ) -> Result<Part<'e>, FormDataError> {
   let mut disposition = None;
   let mut content_type = None;
@@ -364,7 +380,7 @@ pub(crate) fn interpret<'e>(
   }
   let (name, filename) = match disposition {
     Some(value) => {
-      let read = crate::disposition::read(value, flavour)?;
+      let read = crate::disposition::read(value, flavour, refuse_extended_filename)?;
       (read.name, read.filename)
     }
     None if flavour == Flavour::Form => return Err(FormDataError::MissingDisposition),

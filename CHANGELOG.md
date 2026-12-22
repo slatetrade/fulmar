@@ -500,6 +500,21 @@ other than `100-continue` reached a server only as raw head bytes, so answering
   option in `Connection`, and the handshake writes `Connection` itself, so no
   extra could send the option. The refusal is `InvalidOptions`, at construction.
 
+## `formdata-proto` — an option that refuses `filename*`
+
+### Added
+
+- **`Limits::with_refuse_extended_filename`** and its getter, off by default. With it on, a
+  `filename*` or an RFC 2231 continuation such as `filename*0` is refused as soon as its name is
+  read, alone or beside another member of the group. A gateway that forwards the body to another
+  parser sets it.
+- **`FormDataError::ExtendedFilename`**, that refusal.
+
+### Changed
+
+- **`DispositionValue`'s docs** name one more difference between readers: Python's `email` takes the
+  `name` of `Content-Type` when the disposition has no `filename`.
+
 ## `formdata-proto` — `Part` and `Event` print no names or data
 
 `Debug` of a part and of an event printed the sender's field name, filename and
