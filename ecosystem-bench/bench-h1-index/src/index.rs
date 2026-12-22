@@ -3,7 +3,7 @@
 //! No line waits for the one before it. The start line gives two positions, and so does every field
 //! line: the first byte that is not a `tchar`, and the first byte outside `P` behind it.
 
-use memspan::Scanner;
+use memspan::{Scanner, TierKind};
 
 use crate::masks::{self, TCHAR};
 
@@ -122,7 +122,7 @@ fn step<S: Scanner>(
     if delimiters & ends != 0 {
       return Step::Refuse;
     }
-    return match flatten(delimiters | ends, base, state.count, out) {
+    return match flatten(scan, delimiters | ends, base, state.count, out) {
       Some(count) => {
         state.count = count;
         Step::Next
@@ -143,7 +143,7 @@ fn step<S: Scanner>(
   if delimiters & ends & keep != 0 {
     return Step::Refuse;
   }
-  match flatten((delimiters | ends) & keep, base, state.count, out) {
+  match flatten(scan, (delimiters | ends) & keep, base, state.count, out) {
     Some(count) => Step::End(Found {
       end,
       count: count as usize,
@@ -154,22 +154,46 @@ fn step<S: Scanner>(
 
 /// Appends the position of every bit of `mask`. `None` when that would be more than a valid head has.
 #[inline(always)]
-fn flatten(mut mask: u64, base: u32, count: u32, out: &mut Index) -> Option<u32> {
+fn flatten<S: Scanner>(scan: S, mask: u64, base: u32, count: u32, out: &mut Index) -> Option<u32> {
   let first = count as usize;
   let total = first + mask.count_ones() as usize;
   if total > MAX_POSITIONS {
     return None;
   }
   let out = out.get_mut(first..)?;
-  // The count of trailing zeros is 64 once no bit is left.
+  let kind = scan.kind();
+  let mut mask = turned(kind, mask);
   for slot in out.first_chunk_mut::<UNCONDITIONAL>()? {
-    *slot = (base + mask.trailing_zeros()) as u16;
-    mask &= mask.wrapping_sub(1);
+    *slot = (base + take_lowest(kind, &mut mask)) as u16;
   }
   let mut slots = out.iter_mut().skip(UNCONDITIONAL);
   while mask != 0 {
-    *slots.next()? = (base + mask.trailing_zeros()) as u16;
-    mask &= mask - 1;
+    *slots.next()? = (base + take_lowest(kind, &mut mask)) as u16;
   }
   Some(total as u32)
+}
+
+/// aarch64 counts leading zeros only, so there a mask is turned around once, for all its bits.
+#[inline(always)]
+fn turned(kind: TierKind, mask: u64) -> u64 {
+  if kind == TierKind::Neon {
+    mask.reverse_bits()
+  } else {
+    mask
+  }
+}
+
+/// Takes the lowest bit out of a mask that `turned` has made. The answer is its number, and 64 once
+/// no bit is left.
+#[inline(always)]
+fn take_lowest(kind: TierKind, mask: &mut u64) -> u32 {
+  if kind == TierKind::Neon {
+    let number = mask.leading_zeros();
+    *mask &= !(1u64 << 63).wrapping_shr(number);
+    number
+  } else {
+    let number = mask.trailing_zeros();
+    *mask &= mask.wrapping_sub(1);
+    number
+  }
 }
