@@ -2,9 +2,34 @@
 
 The Sans-I/O TLS record layer of [fulmar](https://github.com/slatetrade/fulmar), on rustls 0.24.
 
-**The crate is empty so far.** It will hold `RecordIo`, which turns received ciphertext into
-plaintext inside the caller's buffer, and plaintext into records, without touching a socket.
-Today it only re-exports `rustls` (feature `rustls`) and its `ring` and `aws-lc-rs` providers
-(`tls-ring`, and `tls-aws-lc-rs` or its alias `tls`).
+`RecordIo` stands between a socket and a protocol core, and touches neither. It opens received
+records inside the caller's own buffer, and seals plaintext into records at the end of the caller's
+`Vec`. In the steady state it does not allocate, and a record that the protocol core consumes whole
+is never copied. A plaintext connection has the same interface.
 
-It is not published: a release waits for rustls 0.24 to be stable.
+**Not published:** a release waits for rustls 0.24 to be stable. The client is here. A default
+configuration and the server side follow.
+
+## Receiving
+
+The driver implements `RxBuf`, or uses `VecRx`, and keeps to three rules: it only appends to the
+window, only `RecordIo` advances its front, and a move copies the whole window.
+
+1. Append what the socket returned.
+2. Call `process` until it answers `NeedInput`. Each call opens at most one record of application
+   data.
+3. On `Plaintext`, offer `plaintext_mut` to the protocol core and `consume` what it took. The rest
+   stays, and the next record joins it.
+
+After every call, also after one that failed, send what `out` gained. It always ends with a whole
+record.
+
+## Features
+
+| Feature | What it adds |
+|---|---|
+| `std` (default), `alloc` | `RecordIo` and `VecRx`. Without either, there are only the types of the receive side, the errors and the constants |
+| `rustls` | TLS, with a configuration that the caller builds, and the re-export of `rustls` |
+| `tls-ring`, `tls-aws-lc-rs`, or its alias `tls` | that crypto provider, re-exported |
+| `tracing` | the diagnostics of rustls |
+| `test-harness` | tests for crates that write their own receive window. No part of what the API promises |

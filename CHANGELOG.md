@@ -1,11 +1,16 @@
 # UNRELEASED
 
-## `fulmar-tls` — an empty crate for the rustls 0.24 record layer
+## `fulmar-tls` — the TLS record layer on rustls 0.24, client side
 
-A new workspace crate, not published until rustls 0.24.0 is stable. It holds no logic yet: its features, its tiers and its re-exports are what the record layer is built into.
+A new workspace crate, not published until rustls 0.24.0 is stable. It has no I/O, no `unsafe` and no panic path of its own.
 
 ### Added
 
+- **`RecordIo`:** the record layer of one connection, for TLS (`RecordIo::client`) and for plaintext (`RecordIo::passthrough`).
+  - `process` opens records inside the caller's receive window (`RxBuf`), and keeps the plaintext as one contiguous prefix of it. A record that is consumed whole never moves.
+  - `seal` gathers plaintext slices into records at the end of the caller's `Vec`, without an allocation when that has `sealed_capacity` bytes to spare. When a record cannot be sealed, what it left there is removed and wiped.
+  - `plaintext_in` says how much of a sealed stream the peer can have read.
+- **`VecRx`,** the reference receive window, and `harness` (feature `test-harness`), which tests any other.
 - **Re-exports:** `rustls` (feature `rustls`, `=0.24.0-dev.4`), `rustls_ring` (`tls-ring`, `=0.24.0-dev.3`) and `rustls_aws_lc_rs` (`tls-aws-lc-rs` or its alias `tls`, `=0.24.0-dev.4`). `fulmar-reactor` and `fulmar-compio` stay on rustls 0.23.
 
 ## `h1-proto` — delegate absolute-form split and CONNECT port check to `uri-proto`
