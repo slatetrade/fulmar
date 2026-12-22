@@ -291,6 +291,7 @@ pub(crate) async fn drive_server_request<S: Duplex>(
           origin: view
             .origin()
             .map(|value| SmolStr::new(String::from_utf8_lossy(value))),
+          head: OwnedHead::from(*view.head()),
         };
 
         // The selection is an entry of `supported`; the offers it was chosen

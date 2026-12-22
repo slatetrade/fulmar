@@ -80,7 +80,8 @@ impl UriErrorKind {
 /// The caller's output slice was shorter than the call needed. Nothing was written.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct BufferTooSmall {
-  /// Bytes the call needed to write.
+  /// Bytes the call needed (an exact length or an upfront worst-case bound
+  /// guaranteed to suffice).
   pub need: usize,
   /// Bytes the output slice had available.
   pub have: usize,

@@ -10779,6 +10779,33 @@ mod tunnel {
         "{bad}: a refused open spent the handshake"
       );
     }
+    // An authority that `validate::host_port` refuses fails with the
+    // protocol `Malformed` target diagnostic upfront (before walking headers
+    // or touching `out`), leaving the connection idle and usable.
+    for malformed_target in [
+      "bad host:443",
+      "user@host:443",
+      ":443",
+      "[::1]x:443",
+      "ex%4z.com:443",
+      "[v1.%41]:80",
+      "http://www.example.org:8001",
+      "example.com:8a",
+      "bad host",
+      "",
+    ] {
+      let mut c = Connection::<Client, Tunnel>::new();
+      let res = c.open_connect(malformed_target, NO_FIELDS, &mut []);
+      assert!(
+        matches!(res, Err(Error::Protocol(H1Error::Malformed(_)))),
+        "{malformed_target:?}: expected Malformed upfront, got {res:?}"
+      );
+      assert!(
+        c.open_connect("example.com:443", CONNECT_HOST, &mut out)
+          .is_ok(),
+        "{malformed_target:?}: a refused open spent or latched the handshake"
+      );
+    }
     // The whole 16-bit range is a port, leading zeros included (`1*DIGIT` takes
     // them, so `00080` is 80 and no number of them overflows).
     for good in ["example.com:1", "example.com:65535", "example.com:00080"] {
