@@ -1,0 +1,51 @@
+[package]
+name = "fulmar-tls"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The Sans-I/O TLS record layer of fulmar, on rustls 0.24. Empty so far."
+repository.workspace = true
+readme = "README.md"
+keywords = ["tls", "rustls", "sans-io", "no-std"]
+categories = ["network-programming", "cryptography", "no-std"]
+# rustls 0.24 is a pre-release: this crate is released only after rustls 0.24.0
+# is stable.
+publish = false
+
+[features]
+default = ["std"]
+alloc = []
+std = ["rustls?/std", "rustls-ring?/std", "rustls-aws-lc-rs?/std"]
+# rustls 0.24 alone, for a caller-built config: no provider, no roots.
+rustls = ["dep:rustls"]
+# A crypto provider, re-exported, and the webpki (Mozilla) roots.
+tls-ring = ["rustls", "dep:rustls-ring", "dep:webpki-roots", "rustls/webpki"]
+tls-aws-lc-rs = [
+  "rustls",
+  "dep:rustls-aws-lc-rs",
+  "rustls-aws-lc-rs/aws-lc-sys",
+  "dep:webpki-roots",
+  "rustls/webpki",
+]
+# The aws-lc-rs alias, as in fulmar-reactor and fulmar-compio.
+tls = ["tls-aws-lc-rs"]
+tracing = ["fulmar-trace/tracing", "rustls?/tracing"]
+
+[dependencies]
+fulmar-trace.workspace = true
+zeroize = { version = "1.8", default-features = false }
+# The three pins are exact because these are pre-releases, which break freely
+# from one to the next: a caret requirement would accept a later one. rustls-ring
+# has no dev.4 release; it asks for rustls 0.24.0-dev.3 or later.
+rustls = { version = "=0.24.0-dev.4", default-features = false, optional = true }
+rustls-ring = { version = "=0.24.0-dev.3", default-features = false, optional = true }
+rustls-aws-lc-rs = { version = "=0.24.0-dev.4", default-features = false, optional = true }
+webpki-roots = { version = "1.0.12", optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
