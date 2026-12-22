@@ -422,6 +422,20 @@ fn form_data_contiguous_is_panic_free() {
   ] {
     assert!(run_contiguous(content_type, Limits::new(), &[body], &mut out) > 0);
   }
+  // With `refuse_extended_filename` enabled: a .NET pair, a reversed pair, a
+  // lone `filename`, a lone `filename*`, and lone and paired continuations.
+  let strict = Limits::new().with_refuse_extended_filename(true);
+  for body in [
+    b"--B\r\nContent-Disposition: form-data; name=a; filename=\"c d\"; filename*=utf-8''c%20d\r\n\r\nx\r\n--B--\r\n".as_slice(),
+    b"--B\r\nContent-Disposition: form-data; name=a; filename*=utf-8''c; filename=c\r\n\r\nx\r\n--B--\r\n",
+    b"--B\r\nContent-Disposition: form-data; name=a; filename=c.txt\r\n\r\nx\r\n--B--\r\n",
+    b"--B\r\nContent-Disposition: form-data; name=a; filename*=utf-8''c.txt\r\n\r\nx\r\n--B--\r\n",
+    b"--B\r\nContent-Disposition: form-data; name=a; filename*0=c.txt\r\n\r\nx\r\n--B--\r\n",
+    b"--B\r\nContent-Disposition: form-data; name=a; filename*0*=utf-8''c\r\n\r\nx\r\n--B--\r\n",
+    b"--B\r\nContent-Disposition: form-data; name=a; filename=c; filename*0=c\r\n\r\nx\r\n--B--\r\n",
+  ] {
+    assert!(run_contiguous(content_type, strict, &[body], &mut out) > 0);
+  }
   // The 70-byte boundary, quoted, over a body that holds none of it; and a
   // `Content-Type` that spells the type and the group's name in another case,
   // with another parameter on either side of the boundary.
@@ -530,6 +544,15 @@ fn form_data_scratch_is_panic_free() {
       b"--B\r\nContent-Disposition: form-data; name=a\r\n\r\nxyz",
     ] {
       assert!(run_scratch(b"B", flavour, &mut scratch, limits, &[body], &mut out) > 0);
+    }
+    let strict = limits.with_refuse_extended_filename(true);
+    for body in [
+      b"--B\r\nContent-Disposition: form-data; filename=c; filename*=utf-8''c\r\n\r\nx\r\n--B--\r\n".as_slice(),
+      b"--B\r\nContent-Disposition: form-data; filename*=utf-8''c; filename=c\r\n\r\nx\r\n--B--\r\n",
+      b"--B\r\nContent-Disposition: form-data; filename*=utf-8''c\r\n\r\nx\r\n--B--\r\n",
+      b"--B\r\nContent-Disposition: form-data; filename*0=c\r\n\r\nx\r\n--B--\r\n",
+    ] {
+      assert!(run_scratch(b"B", flavour, &mut scratch, strict, &[body], &mut out) > 0);
     }
   }
   // A head of exactly the bound, 38 bytes, in a scratch of exactly the bound,
