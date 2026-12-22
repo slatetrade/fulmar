@@ -2301,7 +2301,7 @@ mod codec_tests {
 
     // 1. Exact fit: 10 + 13,106 * 5 + 10 = 65,550 <= 65,552 passes.
     let mut block_batch = [0u8; 500]; // 100 empty stored blocks
-    for slot in block_batch.chunks_exact_mut(5) {
+    for slot in block_batch.as_chunks_mut::<5>().0 {
       slot.copy_from_slice(EMPTY_STORED);
     }
     feed_drain(&mut d, GZIP_HDR, &mut out).expect("hdr");
@@ -2327,7 +2327,7 @@ mod codec_tests {
       }
       // Now total_input == 10 + 65,500 = 65,510 (42 bytes left in budget).
       let mut tail_50 = [0u8; 50];
-      for slot in tail_50.chunks_exact_mut(5) {
+      for slot in tail_50.as_chunks_mut::<5>().0 {
         slot.copy_from_slice(EMPTY_STORED);
       }
 
@@ -2452,7 +2452,7 @@ mod codec_tests {
     //    blocks) under shipped defaults (budget 131,072) both fail with
     //    `InputLimitExceeded`.
     let mut chunk_1000_blocks = [0u8; 1250];
-    for slot in chunk_1000_blocks.chunks_exact_mut(5) {
+    for slot in chunk_1000_blocks.as_chunks_mut::<5>().0 {
       slot.copy_from_slice(FOUR_EMPTY_FIXED);
     }
     for (limits, n_chunks) in [
@@ -2479,7 +2479,7 @@ mod codec_tests {
     //    blocks): fails with `InputLimitExceeded` both at 60,000 blocks
     //    (`max_header_bytes = 1024`) and at 120,000 blocks (shipped defaults).
     let mut unit_1000 = [0u8; 1251];
-    for slot in unit_1000[..1245].chunks_exact_mut(5) {
+    for slot in unit_1000[..1245].as_chunks_mut::<5>().0 {
       slot.copy_from_slice(FOUR_EMPTY_FIXED);
     }
     unit_1000[1245..1251].copy_from_slice(THREE_EMPTY_PLUS_A);
@@ -2552,7 +2552,7 @@ mod codec_tests {
     ];
 
     let mut batch_100 = [0u8; 700];
-    for slot in batch_100.chunks_exact_mut(7) {
+    for slot in batch_100.as_chunks_mut::<7>().0 {
       slot.copy_from_slice(EVENT_X_SYNC_FLUSH);
     }
     d.reset(Coding::Gzip, DeflateMode::Zlib, DecompressLimits::new());
