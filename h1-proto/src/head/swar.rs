@@ -595,7 +595,12 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[cfg_attr(not(debug_assertions), inline(always))]
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
-    if bytes.len() < MEMSPAN_SCAN_MIN {
+    let min = if self.0.kind() == memspan::TierKind::Neon {
+      NEON_FIELD_VALUE_MIN
+    } else {
+      MEMSPAN_SCAN_MIN
+    };
+    if bytes.len() < min {
       return validate_field_value_swar(bytes);
     }
     let valid = self.0.skip_field_content(bytes);
@@ -710,6 +715,12 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
 #[cfg(feature = "memspan")]
 const MEMSPAN_SCAN_MIN: usize = 16;
 
+/// Minimum field-value length on AArch64 NEON before outbound validation enters
+/// `memspan::Scanner::skip_field_content`, keeping `< 48 B` values purely in
+/// 64-bit GPR SWAR without NEON-to-GPR stalls.
+#[cfg(feature = "memspan")]
+const NEON_FIELD_VALUE_MIN: usize = 48;
+
 /// Leading bytes peeled through 64-bit SWAR before `Avx512` strict-head value
 /// scans enter `memspan::Scanner::skip_field_content`, keeping typical `< 64 B`
 /// header values out of 64-byte ZMM load/mask setup while preserving full
@@ -772,7 +783,7 @@ fn find_byte_wide_current(bytes: &[u8], needle: u8) -> Option<usize> {
 /// scan inline at the compile-time baseline tier up to
 /// `MEMSPAN_BASELINE_WINDOW` bytes and resolve the runtime dispatch tier
 /// lazily only if a longer slice misses in its prefix. On NEON baselines, the
-/// first `NEON_FIND_BYTE_PEEL` bytes are peeled in 64-bit SWAR to avoid
+/// first `FIND_BYTE_PEEL` bytes are peeled in 64-bit SWAR to avoid
 /// NEON-to-GPR latency on short field-name `:` and start-line `SP` searches.
 #[inline]
 pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
