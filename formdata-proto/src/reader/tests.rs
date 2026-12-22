@@ -2006,7 +2006,10 @@ hunter2-s3cret\r\n\
       assert!(debug.contains(want.text()), "{debug}");
       assert!(debug.contains("), total: "), "{debug}");
       assert!(debug.contains(", cut: false, "), "{debug}");
-      assert!(debug.ends_with(", flavour: Form, .. }"), "{debug}");
+      assert!(
+        debug.ends_with(", flavour: Form, refuse_extended_filename: false, .. }"),
+        "{debug}"
+      );
     }
     assert!(
       before
@@ -2106,6 +2109,185 @@ CONTENT-MARKER\r\n\
     }
     assert_eq!(seen, [true; 4]);
   }
+}
+
+// `Limits::with_refuse_extended_filename(true)` through the reader: each
+// starred member of the `filename` group, alone and in either order beside a
+// `filename`, ends the form in a terminal `ExtendedFilename`, on both feeds and
+// in both flavours, and no `Part` is yielded for it. The discontiguous feed
+// gets the body cut inside the head, so the refusal comes from the scratch.
+#[test]
+fn refuse_extended_filename_refuses_starred_filenames_on_both_feeds() {
+  const END: &[u8] = b"\r\n\r\nx\r\n--B--\r\n";
+  let strict = Limits::new()
+    .with_max_part_head_bytes(256)
+    .with_refuse_extended_filename(true);
+  let starred: &[&[u8]] = &[
+    b"filename*=utf-8''a.txt",
+    b"filename*0=a.txt",
+    b"filename*0*=utf-8''a.txt",
+  ];
+  for &member in starred {
+    let mut alone = [0u8; 256];
+    let mut behind = [0u8; 256];
+    let mut before = [0u8; 256];
+    let bodies = [
+      join(
+        &mut alone,
+        &[
+          b"--B\r\nContent-Disposition: form-data; name=f; ",
+          member,
+          END,
+        ],
+      ),
+      join(
+        &mut behind,
+        &[
+          b"--B\r\nContent-Disposition: form-data; name=f; filename=a.txt; ",
+          member,
+          END,
+        ],
+      ),
+      join(
+        &mut before,
+        &[
+          b"--B\r\nContent-Disposition: form-data; name=f; ",
+          member,
+          b"; filename=a.txt",
+          END,
+        ],
+      ),
+    ];
+    for body in bodies {
+      for flavour in [Flavour::Form, Flavour::Nested] {
+        let mut contiguous = FormData::from_boundary(b"B", flavour, strict).unwrap();
+        {
+          let mut events = contiguous.feed(body);
+          assert_eq!(
+            events.next().map(|r| r.err()),
+            Some(Some(FormDataError::ExtendedFilename)),
+            "{} under {flavour:?}",
+            body.escape_ascii()
+          );
+          assert!(events.next().is_none());
+        }
+        assert!(contiguous.finish().next().is_none());
+
+        let mut discontiguous =
+          FormData::from_boundary_with_scratch(b"B", flavour, [0u8; 256], strict).unwrap();
+        let (front, back) = body.split_at(body.len() / 2);
+        let mut refusals = 0;
+        let mut parts = 0;
+        for input in [front, back] {
+          let mut events = discontiguous.feed(input);
+          while let Some(event) = events.next() {
+            match event {
+              Err(FormDataError::ExtendedFilename) => refusals += 1,
+              Ok(Event::Part(_)) => parts += 1,
+              other => panic!("{} under {flavour:?}: {other:?}", body.escape_ascii()),
+            }
+          }
+        }
+        assert_eq!((refusals, parts), (1, 0), "{}", body.escape_ascii());
+        assert!(discontiguous.finish().next().is_none());
+      }
+    }
+  }
+}
+
+// The default reads .NET's pair and a lone `filename*` as before, both
+// `Content-Type` constructors carry the option, and with it on a lone
+// `filename` part still reads before a starred part ends the form.
+#[test]
+fn refuse_extended_filename_leaves_the_default_and_a_lone_filename_alone() {
+  let pair_body: &[u8] = b"--B\r\nContent-Disposition: form-data; name=\"file\"; \
+    filename=\"a+b.txt\"; filename*=utf-8''a+b.txt\r\n\r\npayload\r\n--B--\r\n";
+  let mixed_singles_body: &[u8] = b"--B\r\nContent-Disposition: form-data; name=\"a\"; \
+    filename=\"only.txt\"\r\n\r\n1\r\n\
+    --B\r\nContent-Disposition: form-data; name=\"b\"; \
+    filename*=utf-8''star.txt\r\n\r\n2\r\n\
+    --B\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n3\r\n--B--\r\n";
+
+  // Default limits admit the .NET pair and skip the lone `filename*`.
+  let default_limits = Limits::new().with_max_part_head_bytes(256);
+  let mut form = FormData::from_content_type(b"multipart/form-data; boundary=B", default_limits)
+    .expect("default reader builds");
+  let mut events = form.feed(pair_body);
+  match events.next() {
+    Some(Ok(Event::Part(part))) => {
+      assert_eq!(part.name().map(|v| v.raw()), Some(b"file".as_slice()));
+      assert_eq!(
+        part.filename().map(|v| v.raw()),
+        Some(b"a+b.txt".as_slice())
+      );
+    }
+    other => panic!("default reader must admit .NET pair, got {other:?}"),
+  }
+  assert!(matches!(events.next(), Some(Ok(Event::Data(b"payload")))));
+  assert!(matches!(events.next(), Some(Ok(Event::PartEnd))));
+  assert!(matches!(events.next(), Some(Ok(Event::End))));
+  assert!(events.next().is_none());
+  drop(events);
+  assert!(form.finish().next().is_none());
+
+  let mut form = FormData::from_content_type(b"multipart/form-data; boundary=B", default_limits)
+    .expect("default reader builds");
+  let mut events = form.feed(mixed_singles_body);
+  let mut filenames = [None, None, None];
+  let mut index = 0;
+  while let Some(event) = events.next() {
+    match event {
+      Ok(Event::Part(part)) => {
+        filenames[index] = Some(part.filename().map(|v| v.raw() == b"only.txt"));
+        index += 1;
+      }
+      Ok(_) => {}
+      Err(error) => panic!("{error:?}"),
+    }
+  }
+  assert_eq!(filenames, [Some(Some(true)), Some(None), Some(None)]);
+
+  // Both `Content-Type` constructors carry the option.
+  let strict = default_limits.with_refuse_extended_filename(true);
+  let mut from_ct =
+    FormData::from_content_type(b"multipart/form-data; boundary=B", strict).unwrap();
+  assert_eq!(
+    from_ct.feed(pair_body).next().map(|r| r.err()),
+    Some(Some(FormDataError::ExtendedFilename))
+  );
+  let mut from_ct_scratch = FormData::from_content_type_with_scratch(
+    b"multipart/form-data; boundary=B",
+    [0u8; 256],
+    strict,
+  )
+  .unwrap();
+  assert_eq!(
+    from_ct_scratch.feed(pair_body).next().map(|r| r.err()),
+    Some(Some(FormDataError::ExtendedFilename))
+  );
+
+  // With the option on, the lone `filename` part reads, and the lone
+  // `filename*` part behind it ends the form.
+  let mut ok_form =
+    FormData::from_content_type(b"multipart/form-data; boundary=B", strict).unwrap();
+  let mut events = ok_form.feed(mixed_singles_body);
+  match events.next() {
+    Some(Ok(Event::Part(part))) => {
+      assert_eq!(part.name().map(|v| v.raw()), Some(b"a".as_slice()));
+      assert_eq!(
+        part.filename().map(|v| v.raw()),
+        Some(b"only.txt".as_slice())
+      );
+    }
+    other => panic!("part 1 failed: {other:?}"),
+  }
+  assert!(matches!(events.next(), Some(Ok(Event::Data(b"1")))));
+  assert!(matches!(events.next(), Some(Ok(Event::PartEnd))));
+  assert_eq!(
+    events.next().map(|r| r.err()),
+    Some(Some(FormDataError::ExtendedFilename))
+  );
+  assert!(events.next().is_none());
 }
 
 /// The row that keeps its scratch on the heap: gated to the tiers that have

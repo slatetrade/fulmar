@@ -10,6 +10,7 @@ fn the_defaults_admit_smears_configuration() {
   assert_eq!(limits.max_total_bytes(), 1 << 30);
   assert_eq!(limits.max_parts(), 256);
   assert_eq!(limits.max_part_head_bytes(), 2048);
+  assert!(!limits.refuse_extended_filename());
 
   // 64 file parts, one text field for each file, and GraphQL's `operations`
   // and `map`.
@@ -68,4 +69,21 @@ fn zero_is_a_limit_not_unlimited() {
   assert_eq!(none.max_part_head_bytes(), usize::MAX);
   assert_eq!(none.max_total_bytes(), u64::MAX);
   assert_ne!(zero, none);
+}
+
+#[test]
+fn refuse_extended_filename_defaults_false_and_sets_independently() {
+  let defaults = Limits::new();
+  assert!(!defaults.refuse_extended_filename());
+
+  let strict = defaults.with_refuse_extended_filename(true);
+  assert!(strict.refuse_extended_filename());
+  assert_eq!(strict.max_parts(), defaults.max_parts());
+  assert_eq!(strict.max_part_head_bytes(), defaults.max_part_head_bytes());
+  assert_eq!(strict.max_total_bytes(), defaults.max_total_bytes());
+  assert_ne!(strict, defaults);
+
+  let restored = strict.with_refuse_extended_filename(false);
+  assert!(!restored.refuse_extended_filename());
+  assert_eq!(restored, defaults);
 }
