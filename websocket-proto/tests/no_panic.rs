@@ -144,6 +144,7 @@ use websocket_proto::{
     Connection, ConnectionConfig,
     role::{Client, Server},
   },
+  constants::MAX_FRAME_HEADER,
   frame::{FrameHeader, Opcode, mask},
   h1_proto,
   handshake::{
@@ -270,6 +271,27 @@ fn mask_is_panic_free() {
     black_box(&mut payload[..]),
     black_box([0xAA, 0xBB, 0xCC, 0xDD]),
     black_box(u64::MAX),
+  );
+  // 23 bytes exercises all three tiers together (16-byte chunk + 4-byte chunk +
+  // 3-byte tail), 16 bytes exercises the exact-multiple early return, and 7 bytes
+  // exercises the 4-byte + tail arms with no 16-byte chunk.
+  let mut twenty_three = [0x5Au8; 23];
+  shim_mask(
+    black_box(&mut twenty_three[..]),
+    black_box([0x11, 0x22, 0x33, 0x44]),
+    black_box(1),
+  );
+  let mut sixteen = [0x3Cu8; 16];
+  shim_mask(
+    black_box(&mut sixteen[..]),
+    black_box([0x11, 0x22, 0x33, 0x44]),
+    black_box(0),
+  );
+  let mut seven = [0xA5u8; 7];
+  shim_mask(
+    black_box(&mut seven[..]),
+    black_box([0x11, 0x22, 0x33, 0x44]),
+    black_box(2),
   );
   // Empty-slice arm.
   let mut empty: [u8; 0] = [];
@@ -489,6 +511,281 @@ fn prepare_text_is_panic_free() {
     black_box(&mut conn),
     black_box(&mut long[..])
   ));
+}
+
+// ── the single-buffer in-place sends ─────────────────────────────────────────
+//
+// `encode_{binary,text,ping}_in_place` are the single-buffer zero-copy path
+// (contiguous `buf[start..payload.end]` for `io_uring` fixed buffers). Each shim
+// uses a distinct return type (`usize`, `bool`, `Option<usize>`) and distinct
+// validation/opcode path so identical code folding cannot merge them.
+
+no_panic_shim! {
+  /// Shim over [`Connection::encode_binary_in_place`] — single-buffer zero-copy
+  /// binary send, answering the framed range length.
+  fn shim_encode_binary_in_place(
+    conn: &mut Connection<Clock, Client<ShimRng>>,
+    buf: &mut [u8],
+    payload: core::ops::Range<usize>,
+  ) -> usize {
+    match conn.encode_binary_in_place(buf, payload) {
+      Ok(range) => range.len(),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn encode_binary_in_place_is_panic_free() {
+  let mut conn = client_conn();
+
+  let mut short = [0u8; MAX_FRAME_HEADER + 19];
+  short[MAX_FRAME_HEADER..].copy_from_slice(b"the quick brown fox");
+  assert_eq!(
+    shim_encode_binary_in_place(
+      black_box(&mut conn),
+      black_box(&mut short[..]),
+      black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 19),
+    ),
+    6 + 19
+  );
+
+  let mut empty = [0u8; MAX_FRAME_HEADER];
+  assert_eq!(
+    shim_encode_binary_in_place(
+      black_box(&mut conn),
+      black_box(&mut empty[..]),
+      black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER),
+    ),
+    6
+  );
+
+  let mut long = [0xA5u8; MAX_FRAME_HEADER + 300];
+  assert_eq!(
+    shim_encode_binary_in_place(
+      black_box(&mut conn),
+      black_box(&mut long[..]),
+      black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 300),
+    ),
+    8 + 300
+  );
+
+  // A range that ends before the buffer does: only the range is framed.
+  assert_eq!(
+    shim_encode_binary_in_place(
+      black_box(&mut conn),
+      black_box(&mut long[..]),
+      black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 3),
+    ),
+    6 + 3
+  );
+
+  // Insufficient headroom, a range past the buffer, and an inverted range.
+  assert_eq!(
+    shim_encode_binary_in_place(
+      black_box(&mut conn),
+      black_box(&mut short[..]),
+      black_box(5..MAX_FRAME_HEADER + 19),
+    ),
+    0
+  );
+  assert_eq!(
+    shim_encode_binary_in_place(
+      black_box(&mut conn),
+      black_box(&mut empty[..]),
+      black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 1),
+    ),
+    0
+  );
+  assert_eq!(
+    shim_encode_binary_in_place(
+      black_box(&mut conn),
+      black_box(&mut short[..]),
+      black_box(core::ops::Range {
+        start: MAX_FRAME_HEADER + 1,
+        end: MAX_FRAME_HEADER,
+      }),
+    ),
+    0
+  );
+
+  // Refusal after close.
+  conn
+    .close(websocket_proto::frame::CloseCode::Normal, "")
+    .expect("close an open connection");
+  assert_eq!(
+    shim_encode_binary_in_place(
+      black_box(&mut conn),
+      black_box(&mut short[..]),
+      black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 19),
+    ),
+    0
+  );
+}
+
+no_panic_shim! {
+  /// Shim over [`Connection::encode_text_in_place`] — single-buffer zero-copy
+  /// text send with RFC 6455 §8.1 UTF-8 validation, answering a verdict.
+  fn shim_encode_text_in_place(
+    conn: &mut Connection<Clock, Client<ShimRng>>,
+    buf: &mut [u8],
+    payload: core::ops::Range<usize>,
+  ) -> bool {
+    conn.encode_text_in_place(buf, payload).is_ok()
+  }
+}
+
+#[test]
+fn encode_text_in_place_is_panic_free() {
+  let mut conn = client_conn();
+
+  let text = "héllo wörld".as_bytes();
+  let mut multibyte = vec![0u8; MAX_FRAME_HEADER + text.len()];
+  multibyte[MAX_FRAME_HEADER..].copy_from_slice(text);
+  assert!(shim_encode_text_in_place(
+    black_box(&mut conn),
+    black_box(&mut multibyte[..]),
+    black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + text.len()),
+  ));
+
+  let mut empty = [0u8; MAX_FRAME_HEADER];
+  assert!(shim_encode_text_in_place(
+    black_box(&mut conn),
+    black_box(&mut empty[..]),
+    black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER),
+  ));
+
+  // Invalid UTF-8 and truncated multibyte arms leave the buffer untouched.
+  let mut invalid = [0xAAu8; MAX_FRAME_HEADER + 2];
+  invalid[MAX_FRAME_HEADER..].copy_from_slice(&[0xFF, 0xFE]);
+  let snap = invalid;
+  assert!(!shim_encode_text_in_place(
+    black_box(&mut conn),
+    black_box(&mut invalid[..]),
+    black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 2),
+  ));
+  assert_eq!(invalid, snap);
+
+  let mut truncated = [0xBBu8; MAX_FRAME_HEADER + 2];
+  truncated[MAX_FRAME_HEADER..].copy_from_slice(&[0xE2, 0x82]);
+  assert!(!shim_encode_text_in_place(
+    black_box(&mut conn),
+    black_box(&mut truncated[..]),
+    black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 2),
+  ));
+
+  // Bytes behind the range are not validated: an empty range over the same
+  // invalid bytes is a valid empty message.
+  assert!(shim_encode_text_in_place(
+    black_box(&mut conn),
+    black_box(&mut invalid[..]),
+    black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER),
+  ));
+
+  // Extended-length, short-headroom and inverted-range arms.
+  let mut long = [b'x'; MAX_FRAME_HEADER + 300];
+  assert!(shim_encode_text_in_place(
+    black_box(&mut conn),
+    black_box(&mut long[..]),
+    black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 300),
+  ));
+  assert!(!shim_encode_text_in_place(
+    black_box(&mut conn),
+    black_box(&mut long[..]),
+    black_box(2..MAX_FRAME_HEADER + 300),
+  ));
+  assert!(!shim_encode_text_in_place(
+    black_box(&mut conn),
+    black_box(&mut long[..]),
+    black_box(core::ops::Range { start: 20, end: 19 }),
+  ));
+}
+
+no_panic_shim! {
+  /// Shim over [`Connection::encode_ping_in_place`] — single-buffer zero-copy
+  /// control send, answering the frame start offset.
+  fn shim_encode_ping_in_place(
+    conn: &mut Connection<Clock, Client<ShimRng>>,
+    buf: &mut [u8],
+    payload: core::ops::Range<usize>,
+  ) -> Option<usize> {
+    conn
+      .encode_ping_in_place(buf, payload)
+      .ok()
+      .map(|range| range.start)
+  }
+}
+
+#[test]
+fn encode_ping_in_place_is_panic_free() {
+  let mut conn = client_conn();
+
+  let mut ping = [0u8; MAX_FRAME_HEADER + 4];
+  ping[MAX_FRAME_HEADER..].copy_from_slice(b"ping");
+  assert_eq!(
+    shim_encode_ping_in_place(
+      black_box(&mut conn),
+      black_box(&mut ping[..]),
+      black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 4),
+    ),
+    Some(MAX_FRAME_HEADER - 6)
+  );
+
+  let mut empty = [0u8; 6];
+  assert_eq!(
+    shim_encode_ping_in_place(
+      black_box(&mut conn),
+      black_box(&mut empty[..]),
+      black_box(6..6),
+    ),
+    Some(0)
+  );
+
+  // A 126-byte buffer with a 4-byte range: only the range counts toward the
+  // 125-byte cap.
+  let mut too_big = [0u8; MAX_FRAME_HEADER + 126];
+  assert_eq!(
+    shim_encode_ping_in_place(
+      black_box(&mut conn),
+      black_box(&mut too_big[..]),
+      black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 4),
+    ),
+    Some(MAX_FRAME_HEADER - 6)
+  );
+
+  // Oversized (> 125 B), short headroom, past-the-buffer and inverted arms.
+  assert_eq!(
+    shim_encode_ping_in_place(
+      black_box(&mut conn),
+      black_box(&mut too_big[..]),
+      black_box(MAX_FRAME_HEADER..MAX_FRAME_HEADER + 126),
+    ),
+    None
+  );
+  assert_eq!(
+    shim_encode_ping_in_place(
+      black_box(&mut conn),
+      black_box(&mut ping[..]),
+      black_box(5..MAX_FRAME_HEADER + 4),
+    ),
+    None
+  );
+  assert_eq!(
+    shim_encode_ping_in_place(
+      black_box(&mut conn),
+      black_box(&mut empty[..]),
+      black_box(32..32),
+    ),
+    None
+  );
+  assert_eq!(
+    shim_encode_ping_in_place(
+      black_box(&mut conn),
+      black_box(&mut ping[..]),
+      black_box(core::ops::Range { start: 9, end: 8 }),
+    ),
+    None
+  );
 }
 
 // ── the timer tick, and the monotonicity check inside it ─────────────────────
