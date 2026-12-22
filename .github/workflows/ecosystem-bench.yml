@@ -64,11 +64,15 @@ jobs:
       - name: Check rustfmt on ecosystem-bench crates
         run: |
           set -euo pipefail
-          for pkg in bench-common bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack; do
+          for pkg in bench-common bench-h1 bench-h1-index bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack; do
             cargo fmt --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" -- --check
           done
       - name: Selftest ecosystem-bench report generator
         run: python3 ci/ecosystem_bench.py --selftest
+      - name: Hold the index-first prototype against main's parser on every tier of this CPU
+        run: |
+          cargo test --release --manifest-path ecosystem-bench/bench-h1-index/Cargo.toml \
+            --test oracle -- --nocapture
       - name: Verify all contenders compile, isolate features, and pass correctness checks
         run: |
           set -euo pipefail
@@ -111,6 +115,7 @@ jobs:
 
   measure-x86_64:
     name: measure-x86_64 (${{ matrix.slot }})
+    needs: ecosystem-bench-check
     strategy:
       fail-fast: false
       matrix:
@@ -126,6 +131,10 @@ jobs:
           rustc --version
           lscpu || true
           grep -m1 '^flags' /proc/cpuinfo || true
+      - name: Hold the index-first prototype against main's parser on every tier of this CPU
+        run: |
+          cargo test --release --manifest-path ecosystem-bench/bench-h1-index/Cargo.toml \
+            --test oracle -- --nocapture
       - name: Build fat-LTO binaries, run rotated cross-binary rounds, then measure allocs
         env:
           BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
@@ -216,6 +225,7 @@ jobs:
 
   measure-aarch64:
     name: measure-aarch64 (${{ matrix.label }})
+    needs: ecosystem-bench-check
     strategy:
       fail-fast: false
       matrix:
@@ -239,6 +249,10 @@ jobs:
             sysctl machdep.cpu || true
             sysctl hw.model || true
           fi
+      - name: Hold the index-first prototype against main's parser on every tier of this CPU
+        run: |
+          cargo test --release --manifest-path ecosystem-bench/bench-h1-index/Cargo.toml \
+            --test oracle -- --nocapture
       - name: Build fat-LTO binaries, run rotated cross-binary rounds, then measure allocs
         env:
           BENCH_ROUNDS: ${{ inputs.rounds || '7' }}

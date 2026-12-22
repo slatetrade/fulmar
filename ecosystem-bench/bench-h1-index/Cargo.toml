@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "bench-h1-index"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Prototype of an index-first HTTP/1.1 head parser, for measurement only."
+
+[dependencies]
+memspan = { git = "https://github.com/al8n/memspan", rev = "6e637a7dbbb8d9109b44f17ac82de1094f1153be", default-features = false, features = ["std"] }
+uri-proto = { path = "../../uri-proto", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+bench-common = { path = "../bench-common" }
+h1-main = { package = "h1-proto", git = "https://github.com/slatetrade/fulmar", rev = "ea08a855d349f5f6cebc6d35a72403c95cb9b5e9" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

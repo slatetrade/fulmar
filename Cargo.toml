@@ -3,6 +3,7 @@ members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar
 exclude = [
   "ecosystem-bench/bench-common",
   "ecosystem-bench/bench-h1",
+  "ecosystem-bench/bench-h1-index",
   "ecosystem-bench/bench-h1-swar",
   "ecosystem-bench/bench-httparse-scalar",
   "ecosystem-bench/bench-semantics",
