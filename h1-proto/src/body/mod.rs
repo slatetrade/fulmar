@@ -163,9 +163,6 @@ pub(crate) enum BodyItem<'a> {
   /// transfer coding beneath the chunked one may also survive into these bytes
   /// (see [`BodyFraming::Chunked`]).
   Data(&'a [u8]),
-  /// The chunked body's last chunk has been read and the trailer section
-  /// begins (RFC 9112 §7.1.2). Chunked bodies only.
-  TrailersStart,
   /// One validated trailer field line.
   ///
   /// The name is a `token` (RFC 9110 §5.6.2), which is ASCII by construction
@@ -463,11 +460,9 @@ impl BodyDecoder {
     &mut self,
     input: &'a [u8],
   ) -> Result<(usize, Option<BodyItem<'a>>), BodyFault> {
-    // `State` is `Copy`, so this is the whole of the rollback: a refusal writes
-    // it back and the decoder is where the caller's cursor still is.
-    let before = self.state;
-    let (claimed, produced) = self.step(input)?;
-    self.admit(before, claimed, produced)
+    let mut consumed = 0usize;
+    let item = self.feed_item(input, &mut consumed)?;
+    Ok((consumed, item))
   }
 
   /// Advances the decoder directly to the next driver-visible [`BodyItem`] (or
@@ -501,7 +496,9 @@ impl BodyDecoder {
     }
 
     let rest = input.get(*consumed..).unwrap_or_default();
-    let (claimed, item) = self.feed(rest)?;
+    let before = self.state;
+    let (claimed, produced) = self.step(rest)?;
+    let (claimed, item) = self.admit(before, claimed, produced)?;
     *consumed = consumed.saturating_add(claimed);
     Ok(item)
   }
@@ -561,10 +558,9 @@ impl BodyDecoder {
       }
       // Framing rather than content, in every case: RFC 9112 §7.1.2's trailer
       // section is a field section (RFC 9110 §6.5) and carries the head's own
-      // caps, the two markers carry no octets at all, and `None` is progress
+      // caps, `Finished` carries no octets at all, and `None` is progress
       // through framing or need-more-input.
-      None | Some(BodyItem::TrailersStart | BodyItem::TrailerField { .. } | BodyItem::Finished) => {
-      }
+      None | Some(BodyItem::TrailerField { .. } | BodyItem::Finished) => {}
     }
     Ok((claimed, produced))
   }
@@ -594,33 +590,8 @@ impl BodyDecoder {
       // next message (RFC 9112 §11.2). `Payload` names it because both writers
       // of this state are payload gates — the variant's own doc is the list.
       State::Refused => Err(BodyFault::TooLarge(Budget::Payload)),
-      // RFC 9112 §7.1: the chunked coding delimits itself, so the sub-machine
-      // owns the boundary and this arm only carries its answer out.
-      //
-      // BOTH budgets reach it by value: what is left of the payload allowance,
-      // which a size line's announcement is measured against, and the whole
-      // chunk-framing budget, against which the sub-machine's own tally is. The
-      // ceiling goes down and the tally stays down, so no step of the coding
-      // can write either of this decoder's numbers.
-      State::Chunked(ref mut decoder) => {
-        let headroom = headroom(self.received, self.limit);
-        let decoded = decoder.feed(headroom, self.framing_limit, input);
-        // A chunked body that reached the end of its trailer section rejoins
-        // the shell's two-phase finish, so its `Finished` comes from
-        // `State::Complete` like every other framing's. The sub-machine is
-        // mutated in place even when it reports a violation, so a decoder that
-        // rejected a chunk does not quietly rewind to before it.
-        //
-        // And a REFUSAL needs no rollback, which is a property of where the
-        // gates sit rather than of this write: both of them answer before the
-        // sub-machine has written a stage or a tally, so the sub-machine stays
-        // where the call found it. `feed`'s own restore never sees it — an
-        // `Err` leaves `step` before the admission runs.
-        if decoder.is_complete() {
-          self.state = State::Complete;
-        }
-        decoded
-      }
+      // Chunked bodies are handled directly by `feed_item` above.
+      State::Chunked(_) => Ok((0, None)),
     }
   }
 

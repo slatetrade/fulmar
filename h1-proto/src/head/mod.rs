@@ -24,6 +24,10 @@ use crate::error::{H1Error, MalformedDetail};
 // Their items stay `pub(crate)`, so this widens where a crate-internal name can
 // be reached, not what the crate publishes.
 pub(crate) mod encode;
+// Test/fuzz differential oracle intentionally panics on scanner divergence.
+#[cfg(any(test, fuzzing))]
+#[cfg_attr(fuzzing, allow(clippy::expect_used, clippy::panic))]
+pub(crate) mod oracle;
 pub(crate) mod request_line;
 pub(crate) mod scan;
 mod stateless;
@@ -33,9 +37,8 @@ mod target;
 mod version;
 mod view;
 
-#[doc(hidden)]
-pub use encode::HeaderSlice;
 pub use encode::Headers;
+pub(crate) use encode::{HeaderSlice, SliceSeal};
 pub use request_line::{RequestLine, Target};
 pub use scan::{MAX_HEAD_BYTES, MAX_HEADERS};
 pub use stateless::{

@@ -1,5 +1,48 @@
 # UNRELEASED
 
+## `h1-proto` — stateless `HeaderSlots` head parsing, single-pass cursor, and bounded chunked scans
+
+`h1-proto` adds zero-allocation stateless request and response head parsers backed by reusable
+compact `HeaderSlots`, replaces the two-pass head scan with a single-pass SWAR / optional `memspan`
+cursor checked against main's frozen scalar scanner as a property-test and `cargo-fuzz` oracle, and
+bounds chunked size-line and trailer scans to their declared per-line and per-section caps.
+
+### Added
+
+- **Stateless `HeaderSlots` head parsers (`HeaderSlots`, `HeaderField`, `ParsedHeaders`,
+  `ParsedRequestHead`, `ParsedResponseHead`, `ParseOptions`, `HeadValidation`, `ResponseContext`,
+  `BodyFraming`, `parse_request_head_into`, `parse_response_head_into`):** parse a buffered request
+  or response head in one forward pass into caller-owned `HeaderSlots<N>` (8 bytes per header span,
+  `const fn` initializable, cleared on `Ok(None)` and `Err(_)`), exposing `consumed()`,
+  `validation()`, `framing()` (`Some(BodyFraming)` under `HeadValidation::Strict` and `None` under
+  `HeadValidation::Relaxed`), O(1) indexed access, and case-insensitive header iteration, with
+  `#[no_panic]` link-proof shims for both `Strict` and `Relaxed` parsers.
+- **Optional `memspan` feature (`no_std`-compatible):** enables tiered runtime-dispatched SIMD byte
+  and token kernels (`AVX-512BW` / `AVX2` / `SSE2` on x86-64, `NEON` on AArch64) behind
+  `features = ["memspan"]` while keeping the default 64-bit SWAR baseline dependency-free.
+- **Differential scanner oracle and `h1-proto/fuzz` targets:** retains main's `ea08a85` scalar head
+  scanner under `cfg(any(test, fuzzing))` and compares verdict, error kind, byte offset, parsed
+  fields, key-field folding, and head end across property tests (with shrunk window constants under
+  `cfg(test)`) and three `cargo-fuzz` targets wired into CI `fuzz-smoke`.
+
+### Changed
+
+- **Bounded chunk-size and trailer line scans at the caps:**
+  - *Chunk-size line (`MAX_CHUNK_LINE_BYTES = 272`):* the slow path previously scanned the entire
+    offered buffer for a terminator before enforcing the 272-byte cap, so an input exceeding 272
+    bytes without CRLF that carried a bare CR or bare LF past byte 272 reported `H1Error::Malformed`
+    (`"bare CR or LF"` at that later offset). The scan is now bounded to `MAX_CHUNK_LINE_BYTES + 2`
+    bytes so any unterminated prefix exceeding 272 bytes fails at offset `272` with
+    `H1Error::Malformed` (`"chunk-size line is too long"`), regardless of bytes past the cap.
+  - *Chunked trailer section (`MAX_HEAD_BYTES = 16_384`):* the trailer reader previously scanned for
+    a line end across the remaining buffer before charging `MAX_HEAD_BYTES`, so an unterminated
+    line pushing the trailer section past 16,384 bytes waited for `Ok(None)` (or reported a bare CR
+    or bare LF past the cap) until CRLF arrived. The scan is now bounded to the remaining
+    `MAX_HEAD_BYTES` budget (`16_384 - bytes_so_far`), failing immediately with
+    `H1Error::HeadTooLarge(16384)` (suggested status `431`) once 16,384 trailer bytes arrive without
+    closing the trailer section, while a trailer section of at most 16,384 bytes (terminating CRLF
+    included) continues to succeed.
+
 ## `h1-proto` — delegate absolute-form split and CONNECT port check to `uri-proto`
 
 The request-line absolute-form parser (`parse_target`) and the Tunnel-mode CONNECT port check

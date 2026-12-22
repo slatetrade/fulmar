@@ -53,4 +53,4 @@ memspan = { git = "https://github.com/al8n/memspan", rev = "3d5ccf1ce4539c672f8b
 [workspace.lints.rust]
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(fuzzing)'] }

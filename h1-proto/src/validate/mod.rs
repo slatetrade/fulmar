@@ -282,12 +282,45 @@ pub(crate) fn validate_response(
   req_method_head: bool,
   req_connect: bool,
 ) -> Result<(BodyFraming, HeadDirectives), H1Error> {
+  validate_response_with(
+    sl,
+    v.key_fields(),
+    req_method_head,
+    req_connect,
+    |span| v.key_value(span),
+    || v.header_all("transfer-encoding"),
+    || v.header_all("content-length"),
+  )
+}
+
+/// Shared implementation of [`validate_response`] accepting caller-supplied
+/// key-field lookup and repeated-field iterators so span-indexed parsers avoid
+/// re-scanning the wire block and compute framing once.
+pub(crate) fn validate_response_with<'a, TeIter, ClIter>(
+  sl: &StatusLine<'_>,
+  key: &KeyFields,
+  req_method_head: bool,
+  req_connect: bool,
+  key_value: impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_te: impl FnOnce() -> TeIter,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<(BodyFraming, HeadDirectives), H1Error>
+where
+  TeIter: Iterator<Item = &'a [u8]>,
+  ClIter: Iterator<Item = &'a [u8]>,
+{
   // Every condemnation of the head, first and in one place — see
   // `check_response_head`. Returning the parsed `Content-Length` avoids
   // parsing the same field a second time when choosing framing below.
-  let parsed_cl = check_response_head_cl(sl, v, req_method_head, req_connect)?;
+  let parsed_cl = check_response_head_with(
+    sl,
+    key,
+    req_method_head,
+    req_connect,
+    &key_value,
+    repeated_cl,
+  )?;
 
-  let key = v.key_fields();
   let framing = if bodiless_response(sl.code, req_method_head, req_connect) {
     // Items 1-2, before any framing field is consulted.
     BodyFraming::None
@@ -295,13 +328,13 @@ pub(crate) fn validate_response(
     // Item 4, which asks only whether the list DELIMITS the body — not whether
     // this core can decode what the delimited octets carry. The pair item 3
     // condemns was refused above, so a `Content-Length` cannot be here too.
-    if codings(v).delimits() {
+    if codings_with(key, &key_value, repeated_te).delimits() {
       BodyFraming::Chunked
     } else {
       BodyFraming::ReadToClose
     }
   } else if let Some(len) = parsed_cl {
-    // Items 5-6: already parsed and verified in `check_response_head_cl`.
+    // Items 5-6: already parsed and verified in `check_response_head_with`.
     BodyFraming::ContentLength(len)
   } else {
     BodyFraming::ReadToClose
@@ -309,7 +342,7 @@ pub(crate) fn validate_response(
 
   // `Expect` is a request field (RFC 9110 §10.1.1), so its two directives stay
   // false here however a response spelled it.
-  Ok((framing, connection_directives(sl.version, v)))
+  Ok((framing, connection_directives_key(sl.version, key)))
 }
 
 /// RFC 9112 §6.3 items 1-2: the responses framed by the head alone. Item 1 is
@@ -358,17 +391,6 @@ pub(crate) fn check_response_head(
   req_method_head: bool,
   req_connect: bool,
 ) -> Result<(), H1Error> {
-  check_response_head_cl(sl, v, req_method_head, req_connect).map(|_| ())
-}
-
-/// Shared implementation of [`check_response_head`] that also returns the
-/// validated `Content-Length` value when one governs framing.
-fn check_response_head_cl(
-  sl: &StatusLine<'_>,
-  v: &HeadView<'_>,
-  req_method_head: bool,
-  req_connect: bool,
-) -> Result<Option<u64>, H1Error> {
   check_response_head_with(
     sl,
     v.key_fields(),
@@ -377,6 +399,7 @@ fn check_response_head_cl(
     |span| v.key_value(span),
     || v.header_all("content-length"),
   )
+  .map(|_| ())
 }
 
 /// Shared implementation of [`check_response_head`] accepting caller-supplied
@@ -757,12 +780,8 @@ fn ends_persistence_key(version: Version, key: &KeyFields) -> bool {
     || (is_http_10(version) && !key.connection_keep_alive)
 }
 
-/// The version-aware connection facts both roles share.
-fn connection_directives(version: Version, v: &HeadView<'_>) -> HeadDirectives {
-  connection_directives_key(version, v.key_fields())
-}
-
-/// Key-field helper backing [`connection_directives`].
+/// Key-field helper computing the version-aware connection facts both roles
+/// share.
 fn connection_directives_key(version: Version, key: &KeyFields) -> HeadDirectives {
   let ten = is_http_10(version);
   HeadDirectives {
@@ -827,14 +846,6 @@ impl Codings {
 
 /// Classifies a message's `Transfer-Encoding`, reading the repeated field lines
 /// only when the peer actually sent more than one.
-fn codings(v: &HeadView<'_>) -> Codings {
-  codings_with(v.key_fields(), &|span| v.key_value(span), || {
-    v.header_all("transfer-encoding")
-  })
-}
-
-/// Shared implementation of [`codings`] accepting caller-supplied lookup and
-/// repeated-line iteration.
 fn codings_with<'a, TeIter>(
   key: &KeyFields,
   key_value: &impl Fn(FieldSpan) -> Option<&'a [u8]>,

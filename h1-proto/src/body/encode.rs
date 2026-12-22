@@ -157,10 +157,25 @@ const FORBIDDEN_TRAILERS: &[&str] = &[
 pub(crate) const FORBIDDEN_TRAILER: &str =
   "this field name cannot be sent in a trailer section (RFC 9110 §6.5.1)";
 
+/// Whether `len` is the byte length of at least one entry in
+/// [`FORBIDDEN_TRAILERS`].
+#[inline]
+const fn matches_forbidden_trailer_len(len: usize) -> bool {
+  matches!(len, 2 | 4 | 6 | 7 | 10 | 14 | 17)
+}
+
+const _: () = {
+  let mut i = 0;
+  while i < FORBIDDEN_TRAILERS.len() {
+    assert!(matches_forbidden_trailer_len(FORBIDDEN_TRAILERS[i].len()));
+    i += 1;
+  }
+};
+
 /// Whether `name` is one of [`FORBIDDEN_TRAILERS`], filtered by length first.
 #[inline]
 fn is_forbidden_trailer(name: &[u8]) -> bool {
-  matches!(name.len(), 2 | 4 | 6 | 7 | 10 | 14 | 17)
+  matches_forbidden_trailer_len(name.len())
     && FORBIDDEN_TRAILERS
       .iter()
       .any(|&banned| eq_ignore_ascii(name, banned))
@@ -200,7 +215,7 @@ pub(crate) fn encode_last_chunk_and_trailers<H: Headers + ?Sized>(
   trailers: &H,
   out: &mut [u8],
 ) -> Result<usize, Error> {
-  if let Some(slice) = trailers.__as_slice() {
+  if let Some(slice) = trailers.__as_slice(crate::head::SliceSeal(())) {
     struct PrepareTrailers<'a> {
       slice: crate::head::HeaderSlice<'a>,
     }
@@ -507,7 +522,7 @@ mod tests {
           finished = true;
           break;
         }
-        Some(BodyItem::TrailersStart) | None => {
+        None => {
           if used == 0 {
             break;
           }

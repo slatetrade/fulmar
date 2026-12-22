@@ -155,7 +155,7 @@ pub(crate) struct KeyFields {
   /// answers are only sound once the whole combined value has been pushed:
   /// `Expect: 100-continue, @` fails the field's grammar, and a fact committed
   /// when its first member parsed delivered the ask anyway. `validate` derives
-  /// both facts from a finished value — see `connection_directives`.
+  /// both facts from a finished value — see `validate_request_with`.
   pub expect: Expectations,
   /// RFC 9110 §7.6.1 `Connection` did not parse, so NO option may be derived
   /// from it — see `fold_connection_options`.
@@ -555,7 +555,7 @@ pub(crate) fn scan_head_from_buffer(
     }
   }
 
-  if input.len() < 64 {
+  if input.len() < swar::HEAD_WIDE_DISPATCH_MIN {
     swar::dispatch_baseline(ScanHeadFromBuffer { input })
   } else {
     swar::dispatch(ScanHeadFromBuffer { input })
@@ -693,7 +693,7 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
     }
   }
 
-  if head.len() < 64 {
+  if head.len() < swar::HEAD_WIDE_DISPATCH_MIN {
     swar::dispatch_baseline(ScanHead { head })
   } else {
     swar::dispatch(ScanHead { head })
@@ -790,6 +790,36 @@ fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
 
   fold_connection_options_slow(key, value);
 }
+
+/// The six inbound key field names dispatched by byte length in
+/// [`record_key_field`].
+const INBOUND_KEY_FIELDS: &[&str] = &[
+  "host",
+  "expect",
+  "upgrade",
+  "connection",
+  "content-length",
+  "transfer-encoding",
+];
+
+#[inline]
+const fn matches_inbound_key_field_len(len: usize) -> bool {
+  matches!(len, 4 | 6 | 7 | 10 | 14 | 17)
+}
+
+const _: () = {
+  let mut i = 0;
+  while i < INBOUND_KEY_FIELDS.len() {
+    let len_i = INBOUND_KEY_FIELDS[i].len();
+    assert!(matches_inbound_key_field_len(len_i));
+    let mut j = i + 1;
+    while j < INBOUND_KEY_FIELDS.len() {
+      assert!(len_i != INBOUND_KEY_FIELDS[j].len());
+      j += 1;
+    }
+    i += 1;
+  }
+};
 
 /// Folds one validated field line into the key-field record.
 ///

@@ -3,10 +3,10 @@
 //! slot overflow, and slot reuse.
 
 use h1_proto::{
-  BodyPlan, Client, ClientTunnelOutcome, Connection, Error, General, H1Error, HeadValidation,
-  HeaderSlots, Item, MAX_HEAD_BYTES, MAX_HEADERS, ParseOptions, ResponseContext, Server,
-  ServerTunnelRequest, StartLine, Target, Tunnel, Version, parse_request_head_into,
-  parse_response_head_into,
+  BodyFraming, BodyPlan, Client, ClientTunnelOutcome, Connection, Error, General, H1Error,
+  HeadValidation, HeaderSlots, Item, Limits, MAX_HEAD_BYTES, MAX_HEADERS, ParseOptions,
+  ResponseContext, Server, ServerTunnelRequest, StartLine, Target, Tunnel, Version,
+  parse_request_head_into, parse_response_head_into,
 };
 use proptest::prelude::*;
 
@@ -94,6 +94,20 @@ fn stateless_parse_request(input: &[u8], options: ParseOptions) -> RequestOutcom
 
   match parse_request_head_into(input, &mut slots, options) {
     Ok(Some(head)) => {
+      assert_eq!(head.validation(), options.validation());
+      if options.validation() == HeadValidation::Strict {
+        let framing = head.framing().expect("Strict request carries BodyFraming");
+        if head.request_line().method == "CONNECT" {
+          assert!(matches!(
+            framing,
+            BodyFraming::None | BodyFraming::ContentLength(0)
+          ));
+        } else {
+          assert_request_framing_matches_connection(&input[..head.consumed()], framing);
+        }
+      } else {
+        assert_eq!(head.framing(), None);
+      }
       let headers: Vec<(String, Vec<u8>)> = head
         .headers()
         .map(|f| {
@@ -185,6 +199,18 @@ fn stateless_parse_response(input: &[u8], options: ParseOptions) -> ResponseOutc
 
   match parse_response_head_into(input, &mut slots, options) {
     Ok(Some(head)) => {
+      assert_eq!(head.validation(), options.validation());
+      if options.validation() == HeadValidation::Strict {
+        let framing = head.framing().expect("Strict response carries BodyFraming");
+        assert_response_framing_matches_connection(
+          &input[..head.consumed()],
+          options.response_context(),
+          head.status_line().code,
+          framing,
+        );
+      } else {
+        assert_eq!(head.framing(), None);
+      }
       let headers: Vec<(String, Vec<u8>)> = head
         .headers()
         .map(|f| {
@@ -216,6 +242,491 @@ fn stateless_parse_response(input: &[u8], options: ParseOptions) -> ResponseOutc
     Err(err) => {
       assert!(slots.is_empty(), "slots must clear on Err");
       ResponseOutcome::Err(err)
+    }
+  }
+}
+
+fn assert_request_framing_matches_connection(head_only: &[u8], framing: BodyFraming) {
+  match framing {
+    BodyFraming::None | BodyFraming::ContentLength(0) => {
+      let mut conn =
+        Connection::<Server, General>::with_limits(Limits::default().max_body_bytes(0));
+      let mut items = conn.handle(head_only);
+      assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
+      let mut saw_complete = false;
+      while let Some(item) = items
+        .next()
+        .expect("zero/none request body finishes cleanly")
+      {
+        if matches!(item, Item::ExchangeComplete { .. }) {
+          saw_complete = true;
+        }
+      }
+      assert!(
+        saw_complete,
+        "expected immediate ExchangeComplete for {framing:?}"
+      );
+    }
+    BodyFraming::ContentLength(len) => {
+      let max = usize::try_from(len).expect("test Content-Length fits usize");
+      // Exact ceiling `len` accepts the head and requires `len` body octets
+      // (EOF right after the head reports mid-body truncation), while ceiling
+      // `len - 1` immediately refuses the head (`Error::Refused`), proving
+      // `Connection` acted on `BodyFraming::ContentLength(len)` to the byte.
+      let mut tight =
+        Connection::<Server, General>::with_limits(Limits::default().max_body_bytes(max - 1));
+      let mut tight_items = tight.handle(head_only);
+      assert!(matches!(tight_items.next(), Ok(Some(Item::Head { .. }))));
+      assert!(matches!(tight_items.next(), Err(Error::Refused(_))));
+
+      let mut exact =
+        Connection::<Server, General>::with_limits(Limits::default().max_body_bytes(max));
+      let mut exact_items = exact.handle(head_only);
+      assert!(matches!(exact_items.next(), Ok(Some(Item::Head { .. }))));
+      while let Some(item) = exact_items.next().expect("head accepted at exact ceiling") {
+        assert!(!matches!(item, Item::ExchangeComplete { .. }));
+      }
+      drop(exact_items);
+      assert!(exact.handle_eof().is_ok());
+      let mut eof_items = exact.handle(&[]);
+      assert!(matches!(
+        eof_items.next(),
+        Err(Error::Protocol(H1Error::Framing(_)))
+      ));
+    }
+    BodyFraming::Chunked => {
+      let mut framed = head_only.to_vec();
+      framed.extend_from_slice(b"0\r\n\r\n");
+      let mut conn = Connection::<Server, General>::new();
+      let mut items = conn.handle(&framed);
+      assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
+      let mut saw_complete = false;
+      while let Some(item) = items.next().expect("0-chunk finishes chunked request") {
+        if matches!(item, Item::ExchangeComplete { .. }) {
+          saw_complete = true;
+        }
+      }
+      assert!(saw_complete);
+      assert_eq!(items.consumed(), framed.len());
+    }
+    BodyFraming::ReadToClose => panic!("requests are never ReadToClose"),
+  }
+}
+
+fn assert_response_framing_matches_connection(
+  head_only: &[u8],
+  ctx: ResponseContext,
+  code: u16,
+  framing: BodyFraming,
+) {
+  if code == 101 {
+    assert_eq!(framing, BodyFraming::None);
+    assert_eq!(
+      tunnel_upgrade_parse_response(head_only),
+      Ok(head_only.len())
+    );
+    return;
+  }
+  if ctx == ResponseContext::Connect {
+    if matches!(code, 200..=299) {
+      assert_eq!(framing, BodyFraming::None);
+    }
+    assert_eq!(
+      tunnel_connect_parse_response(head_only),
+      Ok(head_only.len())
+    );
+    return;
+  }
+
+  let method = if ctx == ResponseContext::Head {
+    "HEAD"
+  } else {
+    "GET"
+  };
+  let open_client = |limits: Limits| {
+    let mut conn = Connection::<Client, General>::with_limits(limits);
+    let mut scratch = [0u8; 64];
+    conn
+      .open_request(
+        method,
+        &ORIGIN_ROOT,
+        HOST_ONLY,
+        BodyPlan::None,
+        &mut scratch,
+      )
+      .expect("opening client request succeeds");
+    conn
+  };
+
+  if matches!(code, 100..=199) {
+    assert_eq!(framing, BodyFraming::None);
+    let mut conn = open_client(Limits::default());
+    let mut buf = head_only.to_vec();
+    buf.extend_from_slice(b"HTTP/1.1 204 No Content\r\n\r\n");
+    let mut items = conn.handle(&buf);
+    assert!(matches!(
+      items.next(),
+      Ok(Some(Item::Head { interim: true, .. }))
+    ));
+    assert!(matches!(
+      items.next(),
+      Ok(Some(Item::Head { interim: false, .. }))
+    ));
+    assert!(matches!(
+      items.next(),
+      Ok(Some(Item::ExchangeComplete { .. }))
+    ));
+    return;
+  }
+
+  match framing {
+    BodyFraming::None | BodyFraming::ContentLength(0) => {
+      let mut conn = open_client(Limits::default().max_body_bytes(0));
+      let mut items = conn.handle(head_only);
+      assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
+      assert!(matches!(
+        items.next(),
+        Ok(Some(Item::ExchangeComplete { .. }))
+      ));
+    }
+    BodyFraming::ContentLength(len) => {
+      let max = usize::try_from(len).expect("test Content-Length fits usize");
+      let mut tight = open_client(Limits::default().max_body_bytes(max - 1));
+      let mut tight_items = tight.handle(head_only);
+      assert!(matches!(tight_items.next(), Ok(Some(Item::Head { .. }))));
+      assert!(matches!(tight_items.next(), Err(Error::Refused(_))));
+
+      let mut exact = open_client(Limits::default().max_body_bytes(max));
+      let mut exact_items = exact.handle(head_only);
+      assert!(matches!(exact_items.next(), Ok(Some(Item::Head { .. }))));
+      assert_eq!(exact_items.next(), Ok(None));
+      drop(exact_items);
+      assert!(exact.handle_eof().is_ok());
+      let mut eof_items = exact.handle(&[]);
+      assert!(matches!(
+        eof_items.next(),
+        Err(Error::Protocol(H1Error::Framing(_)))
+      ));
+    }
+    BodyFraming::Chunked => {
+      let mut framed = head_only.to_vec();
+      framed.extend_from_slice(b"0\r\n\r\n");
+      let mut conn = open_client(Limits::default());
+      let mut items = conn.handle(&framed);
+      assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
+      assert!(matches!(
+        items.next(),
+        Ok(Some(Item::ExchangeComplete { .. }))
+      ));
+      assert_eq!(items.consumed(), framed.len());
+    }
+    BodyFraming::ReadToClose => {
+      let mut framed = head_only.to_vec();
+      framed.extend_from_slice(b"xyz");
+      let mut conn = open_client(Limits::default());
+      let mut items = conn.handle(&framed);
+      assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
+      assert!(matches!(
+        items.next(),
+        Ok(Some(Item::BodyChunk { data: b"xyz", .. }))
+      ));
+      assert_eq!(items.next(), Ok(None));
+      drop(items);
+      assert!(conn.handle_eof().is_ok());
+      let mut eof_items = conn.handle(&[]);
+      assert!(matches!(
+        eof_items.next(),
+        Ok(Some(Item::ExchangeComplete { .. }))
+      ));
+    }
+  }
+}
+
+#[test]
+fn strict_framing_and_validation_accessors_cover_te_lists_cl_and_bodiless_rules() {
+  let mut slots = HeaderSlots::<16>::new();
+
+  // Request framing cases (RFC 9112 §6.3 + Relaxed -> None).
+  let req_cases: &[(&[u8], BodyFraming)] = &[
+    (b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", BodyFraming::None),
+    (
+      b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n",
+      BodyFraming::ContentLength(0),
+    ),
+    (
+      b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5, 5\r\n\r\n",
+      BodyFraming::ContentLength(5),
+    ),
+    (
+      b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n",
+      BodyFraming::Chunked,
+    ),
+  ];
+  for &(raw, expected) in req_cases {
+    let head = parse_request_head_into(raw, &mut slots, ParseOptions::strict())
+      .unwrap()
+      .unwrap();
+    assert_eq!(head.validation(), HeadValidation::Strict);
+    assert_eq!(head.framing(), Some(expected), "request {raw:?}");
+    assert_request_framing_matches_connection(&raw[..head.consumed()], expected);
+
+    let relaxed = parse_request_head_into(raw, &mut slots, ParseOptions::relaxed())
+      .unwrap()
+      .unwrap();
+    assert_eq!(relaxed.validation(), HeadValidation::Relaxed);
+    assert_eq!(relaxed.framing(), None);
+  }
+
+  // Request `chunked, gzip` (400 Framing) and `gzip, chunked` (501 UnsupportedCoding)
+  // are rejected in Strict, matching Connection.
+  for bad_req in [
+    b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked, gzip\r\n\r\n".as_slice(),
+    b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".as_slice(),
+  ] {
+    assert_eq!(
+      stateless_parse_request(bad_req, ParseOptions::strict()),
+      conn_parse_request(bad_req)
+    );
+  }
+
+  // Response framing cases: `chunked, gzip`, `gzip, chunked`, two-line
+  // `Transfer-Encoding` lists with quoted commas across lines, malformed
+  // `Transfer-Encoding`, `Content-Length: 5, 5`, `HEAD`, `1xx` (`100`, `101`,
+  // `103`), `204`, `304`, and `2xx` to `CONNECT`.
+  let resp_cases: &[(&[u8], ResponseContext, BodyFraming)] = &[
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::ReadToClose,
+    ),
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::Chunked,
+    ),
+    // Two-line list whose quoted parameter spans the comma join: `"a, b"` is
+    // inside `foo`'s quoted-string, followed by `, chunked` as final coding.
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: foo;p=\"a, b\"\r\nTransfer-Encoding: chunked\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::Chunked,
+    ),
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: foo;p=\"a\r\nTransfer-Encoding: b\", chunked\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::Chunked,
+    ),
+    // Two-line list where `, chunked` sits INSIDE a quoted-string parameter
+    // closed on the second line: `foo` is the sole coding, so NOT chunked!
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: foo;p=\"a, chunked\r\nTransfer-Encoding: b\"\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::ReadToClose,
+    ),
+    // Malformed `Transfer-Encoding` on a response falls back to ReadToClose
+    // per RFC 9112 §6.3 item 4 ¶2, matching Connection.
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: @, chunked\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::ReadToClose,
+    ),
+    (
+      b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::ContentLength(5),
+    ),
+    (
+      b"HTTP/1.1 200 OK\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::ReadToClose,
+    ),
+    // HEAD, 1xx (100, 101, 103), 204, 304, and 2xx to CONNECT -> BodyFraming::None.
+    (
+      b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n",
+      ResponseContext::Head,
+      BodyFraming::None,
+    ),
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+      ResponseContext::Head,
+      BodyFraming::None,
+    ),
+    (
+      b"HTTP/1.1 100 Continue\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::None,
+    ),
+    (
+      b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::None,
+    ),
+    (
+      b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::None,
+    ),
+    (
+      b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::None,
+    ),
+    (
+      b"HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\n\r\n",
+      ResponseContext::Ordinary,
+      BodyFraming::None,
+    ),
+    (
+      b"HTTP/1.1 200 Connection Established\r\nContent-Length: 10\r\nTransfer-Encoding: chunked\r\n\r\n",
+      ResponseContext::Connect,
+      BodyFraming::None,
+    ),
+    // Non-2xx refusal to CONNECT still frames normally.
+    (
+      b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 5, 5\r\n\r\n",
+      ResponseContext::Connect,
+      BodyFraming::ContentLength(5),
+    ),
+  ];
+
+  for &(raw, ctx, expected) in resp_cases {
+    let opts = ParseOptions::strict().with_response_context(ctx);
+    let head = parse_response_head_into(raw, &mut slots, opts)
+      .unwrap_or_else(|e| panic!("unexpected error on {raw:?} ({ctx:?}): {e:?}"))
+      .expect("complete response head");
+    assert_eq!(head.validation(), HeadValidation::Strict);
+    assert_eq!(head.framing(), Some(expected), "response {raw:?} ({ctx:?})");
+    assert_response_framing_matches_connection(
+      &raw[..head.consumed()],
+      ctx,
+      head.status_line().code,
+      expected,
+    );
+
+    let relaxed = parse_response_head_into(
+      raw,
+      &mut slots,
+      ParseOptions::relaxed().with_response_context(ctx),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(relaxed.validation(), HeadValidation::Relaxed);
+    assert_eq!(relaxed.framing(), None);
+  }
+}
+
+#[test]
+fn request_error_offsets_count_skipped_leading_empty_lines() {
+  // Exact ruling vector: 4 bytes of `\r\n\r\n`, 17 bytes of `GET /a HTTP/1.1\r\n`,
+  // 4 bytes of `Host` -> space before colon sits at byte 25.
+  let space_before_colon = b"\r\n\r\nGET /a HTTP/1.1\r\nHost : h\r\n\r\n";
+  for opts in [ParseOptions::strict(), ParseOptions::relaxed()] {
+    let mut slots = HeaderSlots::<8>::new();
+    match parse_request_head_into(space_before_colon, &mut slots, opts) {
+      Err(H1Error::Malformed(detail)) => assert_eq!(detail.at(), 25, "opts={opts:?}"),
+      other => panic!("expected Malformed at 25 for {opts:?}, got {other:?}"),
+    }
+  }
+  // Without the 4 skipped bytes, offset is 21 and matches Connection directly.
+  assert_eq!(
+    stateless_parse_request(&space_before_colon[4..], ParseOptions::strict()),
+    conn_parse_request(&space_before_colon[4..]),
+  );
+
+  // Additional rebased error sites after `\r\n\r\n` (skip = 4): bare LF on
+  // start-line, start-line syntax error, missing/bad Host, and bad CONNECT.
+  let strict_cases: &[(&[u8], usize)] = &[
+    (b"\r\n\r\nGET /a HTTP/1.1\nHost: h\r\n\r\n", 19),
+    (b"\r\n\r\nGET  /a HTTP/1.1\r\nHost: h\r\n\r\n", 7),
+    (b"\r\n\r\nGET /a HTTP/1.1\r\n\r\n", 21),
+    (b"\r\n\r\nGET /a HTTP/1.1\r\nHost: bad host\r\n\r\n", 27),
+  ];
+  for &(raw, expected_at) in strict_cases {
+    let got = stateless_parse_request(raw, ParseOptions::strict());
+    match got {
+      RequestOutcome::Err(H1Error::Malformed(detail)) => {
+        assert_eq!(detail.at(), expected_at, "raw={raw:?}");
+      }
+      other => panic!("expected Malformed({expected_at}) on {raw:?}, got {other:?}"),
+    }
+    let unskipped = stateless_parse_request(&raw[4..], ParseOptions::strict());
+    assert_eq!(
+      unskipped,
+      conn_parse_request(&raw[4..]),
+      "unskipped conn parity on {raw:?}"
+    );
+    match unskipped {
+      RequestOutcome::Err(H1Error::Malformed(detail)) => {
+        assert_eq!(detail.at(), expected_at - 4, "unskipped raw={raw:?}");
+      }
+      other => panic!("expected unskipped Malformed on {raw:?}, got {other:?}"),
+    }
+  }
+
+  let connect_no_port = b"\r\n\r\nCONNECT example.com HTTP/1.1\r\nHost: example.com\r\n\r\n";
+  match stateless_parse_request(connect_no_port, ParseOptions::strict()) {
+    RequestOutcome::Err(H1Error::Malformed(detail)) => assert_eq!(detail.at(), 12),
+    other => panic!("expected Malformed(12) on CONNECT without port, got {other:?}"),
+  }
+}
+
+#[test]
+fn relaxed_target_classification_uses_split_scheme_and_refuses_empty_authority() {
+  let mut slots = HeaderSlots::<8>::new();
+
+  // Invalid scheme before `://` (`a:b` has `:`, which is not an RFC 3986 scheme
+  // byte) is classified by `split_scheme`, NOT raw `://` search — so `a:b://h/p`
+  // is rejected rather than producing `Target::Absolute` whose `scheme()` returns `None`.
+  for rejected in [
+    "a:b://h/p",
+    "1http://h/p",
+    "://h/p",
+    "http://",
+    "http:///p",
+    "http://?q",
+  ] {
+    let raw = format!("GET {rejected} HTTP/1.1\r\nHost: h\r\n\r\n");
+    let res = parse_request_head_into(raw.as_bytes(), &mut slots, ParseOptions::relaxed());
+    assert!(
+      matches!(res, Err(H1Error::Malformed(_))),
+      "Relaxed must refuse malformed target {rejected:?}, got {res:?}"
+    );
+  }
+
+  // Valid absolute-form targets accepted by Relaxed (even with relaxed path
+  // bytes such as spaces blocked only in Strict? No — single-SP splits start
+  // line, so unescaped `#` or `[` in path) always answer `Some` on all three
+  // `Target` accessors with non-empty authority.
+  for accepted in [
+    "http://example.com",
+    "http://example.com/",
+    "http://example.com/p?q",
+    "http://example.com?q",
+    "http+custom://[::1]:8080/a#frag-allowed-in-relaxed",
+  ] {
+    let raw = format!("GET {accepted} HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    let head = parse_request_head_into(raw.as_bytes(), &mut slots, ParseOptions::relaxed())
+      .unwrap_or_else(|e| panic!("Relaxed should accept {accepted:?}: {e:?}"))
+      .expect("complete head");
+    let target = head.request_line().target;
+    assert!(
+      matches!(target, Target::Absolute { .. }),
+      "expected Target::Absolute for {accepted:?}, got {target:?}"
+    );
+    let scheme = target.scheme().expect("scheme is Some");
+    let authority = target.authority().expect("authority is Some");
+    let pq = target.path_and_query().expect("path_and_query is Some");
+    assert!(!scheme.is_empty());
+    assert!(!authority.is_empty());
+    let expected_full = if accepted.ends_with("example.com") {
+      format!("{scheme}://{authority}")
+    } else {
+      format!("{scheme}://{authority}{pq}")
+    };
+    if accepted.ends_with("example.com") {
+      assert_eq!(pq, "/");
+    } else {
+      assert_eq!(expected_full, accepted);
     }
   }
 }
@@ -860,6 +1371,40 @@ proptest! {
         .expect("partial prefix must not error");
       prop_assert!(partial.is_none());
       prop_assert!(slots.is_empty());
+    }
+  }
+
+  #[test]
+  fn relaxed_accepted_absolute_targets_always_yield_some_from_all_three_accessors(
+    target_bytes in prop::collection::vec(
+      prop_oneof![
+        Just(b'a'),
+        Just(b'1'),
+        Just(b'+'),
+        Just(b'-'),
+        Just(b'.'),
+        Just(b':'),
+        Just(b'/'),
+        Just(b'?'),
+        Just(b'#'),
+        Just(b'@'),
+      ],
+      1..=32,
+    ),
+  ) {
+    let target_str = core::str::from_utf8(&target_bytes).expect("ASCII strategy");
+    let raw = format!("GET {target_str} HTTP/1.1\r\nHost: h\r\n\r\n");
+    let mut slots = HeaderSlots::<8>::new();
+    if let Ok(Some(head)) = parse_request_head_into(raw.as_bytes(), &mut slots, ParseOptions::relaxed())
+      && let Target::Absolute { uri } = head.request_line().target
+    {
+      prop_assert_eq!(uri, target_str);
+      let scheme = head.request_line().target.scheme();
+      let authority = head.request_line().target.authority();
+      let pq = head.request_line().target.path_and_query();
+      prop_assert!(scheme.is_some());
+      prop_assert!(authority.is_some_and(|a| !a.is_empty()));
+      prop_assert!(pq.is_some());
     }
   }
 }

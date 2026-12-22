@@ -1871,6 +1871,37 @@ fn reduce_connection(declared: &mut Declared, value: &[u8]) {
   }
 }
 
+/// The seven outbound key field names dispatched by byte length in `prepare`
+/// and `reduce_key_field_cold`.
+const OUTBOUND_KEY_FIELDS: &[&str] = &[
+  "te",
+  "host",
+  "expect",
+  "upgrade",
+  "connection",
+  "content-length",
+  "transfer-encoding",
+];
+
+#[inline]
+const fn matches_outbound_key_field_len(len: usize) -> bool {
+  matches!(len, 2 | 4 | 6 | 7 | 10 | 14 | 17)
+}
+
+const _: () = {
+  let mut i = 0;
+  while i < OUTBOUND_KEY_FIELDS.len() {
+    let len_i = OUTBOUND_KEY_FIELDS[i].len();
+    assert!(matches_outbound_key_field_len(len_i));
+    let mut j = i + 1;
+    while j < OUTBOUND_KEY_FIELDS.len() {
+      assert!(len_i != OUTBOUND_KEY_FIELDS[j].len());
+      j += 1;
+    }
+    i += 1;
+  }
+};
+
 /// Outlined handler for a matched key field other than the single-token
 /// `Connection: close` / `Connection: keep-alive` fast path, keeping the
 /// enclosing SIMD validation loop shrink-wrapped and free of vector spills.
@@ -2024,7 +2055,7 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
 #[inline]
 pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, Error> {
   let mut declared = Declared::new();
-  let slice = if let Some(slice) = headers.__as_slice() {
+  let slice = if let Some(slice) = headers.__as_slice(crate::head::SliceSeal(())) {
     struct PrepareSlice<'a, 'd> {
       slice: HeaderSlice<'a>,
       declared: &'d mut Declared,

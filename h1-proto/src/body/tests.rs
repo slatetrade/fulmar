@@ -129,20 +129,16 @@ fn a_huge_content_length_counts_down_by_the_read() {
 fn chunked_is_decoded_by_the_sub_machine() {
   let mut d = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
   assert!(!d.is_finished());
-  assert_eq!(d.feed(b"3\r\nabc\r\n0\r\n\r\n").unwrap(), (3, None));
   assert_eq!(
-    d.feed(b"abc\r\n0\r\n\r\n").unwrap(),
-    (3, Some(BodyItem::Data(b"abc")))
-  );
-  assert_eq!(d.feed(b"\r\n0\r\n\r\n").unwrap(), (2, None));
-  assert_eq!(
-    d.feed(b"0\r\n\r\n").unwrap(),
-    (3, Some(BodyItem::TrailersStart))
+    d.feed(b"3\r\nabc\r\n0\r\n\r\n").unwrap(),
+    (6, Some(BodyItem::Data(b"abc")))
   );
   assert!(!d.is_finished());
-  assert_eq!(d.feed(b"\r\n").unwrap(), (2, None));
+  assert_eq!(
+    d.feed(b"\r\n0\r\n\r\nNEXT").unwrap(),
+    (7, Some(BodyItem::Finished))
+  );
   assert!(d.is_finished());
-  assert_eq!(d.feed(b"NEXT").unwrap(), (0, Some(BodyItem::Finished)));
   assert_eq!(d.feed(b"NEXT").unwrap(), (0, None));
   assert_eq!(d.eof().unwrap(), None);
 }
@@ -157,7 +153,10 @@ fn eof_mid_chunked_is_error() {
   assert!(d.eof().is_err());
 
   let mut started = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
-  assert_eq!(started.feed(b"3\r\nabc\r\n").unwrap(), (3, None));
+  assert_eq!(
+    started.feed(b"3\r\nabc\r\n").unwrap(),
+    (6, Some(BodyItem::Data(b"abc")))
+  );
   assert!(started.eof().is_err());
 }
 
@@ -176,7 +175,7 @@ fn trailer_items_carry_a_name_and_a_value() {
   // without borrowing the decoder that produced it.
   let handed_on = field;
   assert_eq!(handed_on, field);
-  assert_ne!(BodyItem::TrailersStart, field);
+  assert_ne!(BodyItem::Finished, field);
   assert_ne!(
     field,
     BodyItem::TrailerField {
@@ -313,10 +312,9 @@ fn an_announced_chunk_past_the_headroom_refuses_before_its_data() {
   // one-octet chunks are four announcements of one, and every one of them fits.
   let mut fits = BodyDecoder::new(BodyFraming::Chunked, 4, u64::MAX);
   for _ in 0..4 {
-    assert_eq!(fits.feed(b"1\r\na\r\n").unwrap(), (3, None));
     assert!(matches!(
-      fits.feed(b"a\r\n").unwrap(),
-      (1, Some(BodyItem::Data(b"a")))
+      fits.feed(b"1\r\na\r\n").unwrap(),
+      (4, Some(BodyItem::Data(b"a")))
     ));
     assert_eq!(fits.feed(b"\r\n").unwrap(), (2, None));
   }
@@ -440,13 +438,9 @@ fn chunk_extension_octets_are_charged_against_the_framing_budget() {
   }
   assert!(matches!(
     bare.feed(b"0\r\n\r\n").unwrap(),
-    (3, Some(BodyItem::TrailersStart))
+    (5, Some(BodyItem::Finished))
   ));
-  assert_eq!(bare.feed(b"\r\n").unwrap(), (2, None));
-  assert!(matches!(
-    bare.feed(b"").unwrap(),
-    (0, Some(BodyItem::Finished))
-  ));
+  assert_eq!(bare.feed(b"").unwrap(), (0, None));
   assert_eq!(bare.received(), 2);
 }
 
@@ -461,10 +455,9 @@ fn one_octet_chunks_are_refused_at_the_framing_budget_not_the_payload_one() {
   const FRAMING: u64 = 1 << 16;
   let mut d = BodyDecoder::new(BodyFraming::Chunked, PAYLOAD, FRAMING);
   for _ in 0..21_845 {
-    assert_eq!(d.feed(b"1\r\nX\r\n").unwrap(), (3, None));
     assert!(matches!(
-      d.feed(b"X\r\n").unwrap(),
-      (1, Some(BodyItem::Data(b"X")))
+      d.feed(b"1\r\nX\r\n").unwrap(),
+      (4, Some(BodyItem::Data(b"X")))
     ));
     assert_eq!(d.feed(b"\r\n").unwrap(), (2, None));
   }
@@ -535,9 +528,8 @@ fn sixty_four_octet_chunks_spend_the_whole_budget_and_are_refused_at_the_last_ch
     b"40\r\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n";
   let mut d = BodyDecoder::new(BodyFraming::Chunked, 1 << 20, 1 << 16);
   for _ in 0..16_384 {
-    assert_eq!(d.feed(CHUNK).unwrap(), (4, None));
-    let (claimed, item) = d.feed(CHUNK.get(4..).unwrap()).unwrap();
-    assert_eq!(claimed, 64);
+    let (claimed, item) = d.feed(CHUNK).unwrap();
+    assert_eq!(claimed, 68);
     assert!(matches!(item, Some(BodyItem::Data(data)) if data.len() == 64));
     assert_eq!(d.feed(CHUNK.get(68..).unwrap()).unwrap(), (2, None));
   }
@@ -816,7 +808,6 @@ fn feed_item_fuses_chunked_framing_and_keeps_consumed_synchronized() {
           BodyItem::Finished => {
             finished = true;
           }
-          BodyItem::TrailersStart => panic!("feed_item must skip TrailersStart"),
         }
       }
       let rem = acc_len - pos;

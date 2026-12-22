@@ -1067,9 +1067,6 @@ fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
         exchange: exchange.id,
       })
     }
-    // RFC 9112 §7.1.2: `feed_item` skips `TrailersStart` directly; kept for
-    // exhaustive handling of `BodyItem`.
-    Some(BodyItem::TrailersStart) => Step::Again,
     None => Step::Stop,
   })
 }

@@ -148,6 +148,7 @@ your limits forbid; deciding *what to do* with a well-framed message is yours.
 | `std` | ✅ | `thiserror/std`, `http-semantics/std` |
 | `alloc` | | heap tier without `std`; gates `OwnedHead`, the owned copy of a validated head |
 | `no-atomic` | | heap tier without `std` and without native atomic CAS |
+| `memspan` | | `no_std`-compatible runtime-dispatched SIMD head and field scanning (`memspan/simd-kernels`: AVX-512BW / AVX2 / SSE2 on x86-64, NEON on AArch64); default builds use pure-safe 64-bit SWAR |
 
 Every current path encodes into a caller-supplied slice, so `alloc` and
 `no-atomic` pull no dependency of their own: what they gate is `OwnedHead`,
@@ -640,6 +641,47 @@ offerable; matching the response's `Upgrade` token against what the caller
 *offered* is delegated upward (RFC 9110 §7.8) — the offer is the caller's
 knowledge, and `websocket-proto` performs that match.
 
+## Stateless head parsing
+
+When a caller owns its own transport state and only needs to parse buffered
+HTTP/1.x request or response heads without driving a `Connection`, use
+`HeaderSlots` with `parse_request_head_into` and `parse_response_head_into`:
+
+```rust
+use h1_proto::{BodyFraming, HeadValidation, HeaderSlots, ParseOptions, parse_request_head_into};
+
+let wire = b"POST /items HTTP/1.1\r\nHost: api.example\r\nContent-Length: 5\r\n\r\nhello";
+let mut slots = HeaderSlots::<32>::new();
+
+if let Some(head) = parse_request_head_into(wire, &mut slots, ParseOptions::strict())? {
+  assert_eq!(head.validation(), HeadValidation::Strict);
+  assert_eq!(head.framing(), Some(BodyFraming::ContentLength(5)));
+  assert_eq!(head.header("host"), Some(b"api.example".as_slice()));
+  assert_eq!(&wire[head.consumed()..], b"hello");
+}
+# Ok::<(), h1_proto::H1Error>(())
+```
+
+- **Call again only once the end of the head has arrived.** Stateless calls keep
+  no watermark across reads: each call starts scanning at byte 0 of `input`, so
+  re-calling on every partial socket read rescans the prefix (`O(n^2)` over
+  dribble reads). Wait until `\r\n\r\n` has arrived before calling again, or
+  use `Connection` when you want watermarked `O(n)` incremental streaming.
+- **`HeadValidation::Strict` (the default)** enforces the full syntax,
+  target/method, `Host`, `CONNECT`, `101`, `Content-Length`, and
+  `Transfer-Encoding` coding-list rules that `Connection` applies, and returns
+  the computed `Some(BodyFraming)` from `head.framing()` without re-parsing.
+- **`HeadValidation::Relaxed` and its risks:** `ParseOptions::relaxed()` skips
+  key-field folding and semantic anti-smuggling checks (`Host` cardinality and
+  syntax, `Content-Length` / `Transfer-Encoding` conflict and list validation,
+  `CONNECT` and `101` checks) as well as per-byte `tchar`, `field-value` CTL,
+  and RFC 3986 target-character checks, returning `None` from `head.framing()`.
+  An unvalidated head can carry conflicting framing fields or control bytes that
+  two downstream peers interpret differently (request smuggling / response
+  splitting). Reserve `Relaxed` strictly for pre-validated internal hops where
+  the caller assumes downstream validation responsibility; never use it on
+  untrusted internet-facing traffic.
+
 ## Tiers
 
 | Cargo features | Heap | Target example |
@@ -667,13 +709,16 @@ two recipients that resolve it differently.
   values, `chunked` that is not the final coding in a request.
 - Every protocol-violation error carries a byte offset (`MalformedDetail`) and,
   where a server would answer, a `SuggestedStatus` (400 / 414 / 431 / 501 / 505).
-- A [`no-panic`] link-time test (`tests/no_panic.rs`) proves twelve primitives,
-  through thirteen shims, compile to panic-free code in release: the head-end
-  scanner, the status-line and chunk-size parsers, the FNV-1a head digest, the
-  inbound body budget's four leaves, `OwnedHead::view` together with the
-  `header` walk over the view it rebuilds, the server mode edge
-  `into_tunnel_with`, run with a trivial step, `head_is_current`, and
-  `send_body_framing`, which has one shim for each role that compiles it. The
+- A [`no-panic`] link-time test (`tests/no_panic.rs`) proves the hot leaf and
+  stateless head primitives, through `#[no_panic]` shims, compile to panic-free
+  code in release: the head-end scanner, the SWAR field-value validator,
+  `parse_request_head_into` and `parse_response_head_into` (in both `Strict`
+  and `Relaxed` modes), the request-line, status-line, `Target` parts /
+  `target_uri`, and chunk-size parsers, the FNV-1a head digest, the inbound
+  body budget's four leaves, `OwnedHead::view` together with the `header` walk
+  over the view it rebuilds, the server mode edge `into_tunnel_with`, run with
+  a trivial step, `head_is_current`, and `send_body_framing`, which has one
+  shim for each role that compiles it. The
   §5.6.6 parameterised-list walk, the §12.4.2 `qvalue` reader and the
   §12.5.1 weight selection are proved in `http-semantics/tests/no_panic.rs`,
   beside the code they cover. `OwnedHead::from` and `OwnedHead::clone` are

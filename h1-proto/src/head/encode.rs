@@ -94,14 +94,19 @@ const SP_VERSION_CRLF: &[u8; 11] = b" HTTP/1.1\r\n";
 /// status-line.
 const STATUS_200_OK_LINE: &[u8; 17] = b"HTTP/1.1 200 OK\r\n";
 
+/// Private capability token sealing [`Headers::__as_slice`] on the open
+/// [`Headers`] trait so external implementations inherit `None` and can
+/// neither invoke nor override it.
+#[derive(Copy, Clone)]
+pub(crate) struct SliceSeal(pub(crate) ());
+
 /// Sealed view of an immutable slice-backed `Headers` supplier.
 ///
 /// Only this crate's own slice implementations construct this type, so the
 /// outbound encoders know by Rust's aliasing rules that the sequence cannot
 /// change between validation and writing and can skip cross-pass digesting.
-#[doc(hidden)]
 #[derive(Copy, Clone)]
-pub struct HeaderSlice<'a>(HeaderSliceInner<'a>);
+pub(crate) struct HeaderSlice<'a>(HeaderSliceInner<'a>);
 
 /// The two immutable slice shapes this crate implements `Headers` for.
 #[derive(Copy, Clone)]
@@ -224,9 +229,12 @@ pub trait Headers {
 
   /// Returns the underlying immutable slice when this supplier is one of this
   /// crate's built-in slice implementations.
+  // Intentionally sealed with a `pub(crate)` argument on an open trait so
+  // external `Headers` implementations cannot override or forward `__as_slice`.
   #[doc(hidden)]
+  #[allow(private_interfaces)]
   #[inline]
-  fn __as_slice(&self) -> Option<HeaderSlice<'_>> {
+  fn __as_slice(&self, _seal: SliceSeal) -> Option<HeaderSlice<'_>> {
     None
   }
 }
@@ -241,7 +249,7 @@ impl<'a> Headers for [(&'a str, &'a [u8])] {
   }
 
   #[inline]
-  fn __as_slice(&self) -> Option<HeaderSlice<'_>> {
+  fn __as_slice(&self, _seal: SliceSeal) -> Option<HeaderSlice<'_>> {
     Some(HeaderSlice(HeaderSliceInner::Bytes(self)))
   }
 }
@@ -259,7 +267,7 @@ impl<'a> Headers for [(&'a str, &'a str)] {
   }
 
   #[inline]
-  fn __as_slice(&self) -> Option<HeaderSlice<'_>> {
+  fn __as_slice(&self, _seal: SliceSeal) -> Option<HeaderSlice<'_>> {
     Some(HeaderSlice(HeaderSliceInner::Str(self)))
   }
 }
@@ -1950,6 +1958,44 @@ mod tests {
       assert_eq!(fast_res, slow_res, "trailers {trailers:?}");
       assert_eq!(fast_out, slow_out, "trailers {trailers:?}");
     }
+  }
+
+  #[test]
+  fn custom_headers_impl_cannot_take_sealed_slice_fast_path_and_runs_digest_check() {
+    struct MutatingHeaders(core::cell::Cell<bool>);
+
+    impl Headers for MutatingHeaders {
+      fn for_each(
+        &self,
+        f: &mut dyn FnMut(&str, &[u8]),
+      ) -> Result<(), crate::error::TooManyHeaders> {
+        let first = !self.0.replace(true);
+        f(
+          "Host",
+          if first {
+            b"first.example"
+          } else {
+            b"second.example"
+          },
+        );
+        Ok(())
+      }
+    }
+
+    let mut conn = Connection::<Client, General>::new();
+    let mut out = [0xAAu8; 128];
+    let target = Target::Origin {
+      path_and_query: "/",
+    };
+    let res = conn.open_request(
+      "GET",
+      &target,
+      &MutatingHeaders(core::cell::Cell::new(false)),
+      BodyPlan::None,
+      &mut out,
+    );
+    assert!(matches!(res, Err(Error::InconsistentHeaders)));
+    assert!(out.iter().all(|&b| b == 0xAA));
   }
 
   #[test]

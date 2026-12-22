@@ -769,40 +769,47 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
   None
 }
 
+/// Minimum bounded head length before multi-line head scans enter runtime
+/// tiered SIMD dispatch (`dispatch`) instead of compile-time `dispatch_baseline`.
+/// Shrunk under `cfg(test)` so short inputs reach the tiered dispatch path.
+pub(super) const HEAD_WIDE_DISPATCH_MIN: usize = if cfg!(test) { 16 } else { 64 };
+
 /// Minimum slice length before byte, CR/LF, token, and field-value scans enter
 /// `memspan` SIMD instead of 64-bit SWAR / unrolled LUT.
+/// Shrunk under `cfg(test)` so short inputs exercise the SIMD handoff.
 #[cfg(feature = "memspan")]
-const MEMSPAN_SCAN_MIN: usize = 16;
+const MEMSPAN_SCAN_MIN: usize = if cfg!(test) { 4 } else { 16 };
 
 /// Leading bytes peeled through 64-bit SWAR before `Avx512` strict-head value
 /// scans enter `memspan::Scanner::skip_field_content`, keeping typical `< 64 B`
 /// header values out of 64-byte ZMM load/mask setup while preserving full
 /// AVX-512 throughput on long values (`Authorization`, `Cookie`).
 #[cfg(feature = "memspan")]
-const AVX512_FIELD_CONTENT_PEEL: usize = 64;
+const AVX512_FIELD_CONTENT_PEEL: usize = if cfg!(test) { 8 } else { 64 };
 
 /// Leading bytes peeled through the 4× `TCHAR_LUT` scanner before entering
 /// `memspan::Scanner::skip_tchar` on non-AVX2 tiers (AVX-512, NEON, baseline
 /// SSE2, and scalar/Wasm).
 #[cfg(feature = "memspan")]
-const TCHAR_LUT_PEEL: usize = 32;
+const TCHAR_LUT_PEEL: usize = if cfg!(test) { 8 } else { 32 };
 
 /// Leading bytes peeled through 64-bit SWAR before entering NEON `skip_until`
 /// for single-byte searches (`:` in header lines and `SP` in start lines).
 #[cfg(feature = "memspan")]
-const NEON_FIND_BYTE_PEEL: usize = 32;
+const NEON_FIND_BYTE_PEEL: usize = if cfg!(test) { 8 } else { 32 };
 
 /// Leading bytes peeled through 64-bit SWAR before entering NEON `skip_until`
 /// for `\r`/`\n` line delimitation, keeping typical 20–48 B HTTP header lines
 /// out of NEON's speculative 64-byte 4×-quad loop while retaining full NEON
 /// throughput on long header values.
 #[cfg(feature = "memspan")]
-const NEON_FIND_EOL_PEEL: usize = 48;
+const NEON_FIND_EOL_PEEL: usize = if cfg!(test) { 8 } else { 48 };
 
 /// Prefix bytes scanned inline at the compile-time baseline tier in standalone
 /// [`find_byte`] before handing a longer miss to the wider runtime tier.
+/// Shrunk under `cfg(test)` so short inputs reach the wide-tier continuation.
 #[cfg(feature = "memspan")]
-const MEMSPAN_BASELINE_WINDOW: usize = 256;
+const MEMSPAN_BASELINE_WINDOW: usize = if cfg!(test) { 24 } else { 256 };
 
 /// Inline compile-time baseline single-byte search for standalone [`find_byte`].
 #[cfg(feature = "memspan")]

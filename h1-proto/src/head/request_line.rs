@@ -106,7 +106,8 @@ impl core::fmt::Debug for Target<'_> {
 ///
 /// An absolute-form target is split at its first `://`, then at the first `/` or
 /// `?` after that. On a target this crate's parser accepted, the split cannot
-/// fail, and every part is one the parser held to its grammar. The accessors
+/// fail, and under [`HeadValidation::Strict`](crate::HeadValidation::Strict)
+/// every part is one the parser held to its grammar. The accessors
 /// split and do not validate: an `Absolute` built by hand is split as it stands,
 /// and one whose `uri` has no `://` the parser would split at answers `None`
 /// from all three.
@@ -487,7 +488,7 @@ fn split_absolute(uri: &str) -> Option<(&str, &str, &str)> {
 /// `None` when there is no `://`, or when a `/` comes before it: the `://` is
 /// then data inside a path rather than a scheme delimiter, and the target is
 /// not a URI.
-fn split_scheme(target: &str) -> Option<(&str, &str)> {
+pub(super) fn split_scheme(target: &str) -> Option<(&str, &str)> {
   let bytes = target.as_bytes();
   let mut i = 0;
   while let Some(&b) = bytes.get(i) {
@@ -508,7 +509,7 @@ fn split_scheme(target: &str) -> Option<(&str, &str)> {
 }
 
 /// Splits what follows an absolute-form `://` into the authority and the rest.
-fn split_authority(after_scheme: &str) -> Option<(&str, &str)> {
+pub(super) fn split_authority(after_scheme: &str) -> Option<(&str, &str)> {
   let bytes = after_scheme.as_bytes();
   let mut end = 0;
   while let Some(&b) = bytes.get(end) {

@@ -62,8 +62,8 @@ pub fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> {
 /// `chunk-size = 1*HEXDIG` reader, the leaf of the chunk-size line path.
 ///
 /// The line is already delimited here: delimiting is `delimit_line`'s job and
-/// the stage that combines the two (`read_size_line`) is a decoder method with
-/// state to advance, so the leaf is what a shim can be wrapped around.
+/// the stage that combines the two (`read_size_line_slow`) is a decoder method
+/// with state to advance, so the leaf is what a shim can be wrapped around.
 #[inline]
 pub fn parse_chunk_size(line: &[u8]) -> Result<(u64, usize), H1Error> {
   crate::body::chunked::parse_chunk_size(line)
@@ -99,7 +99,7 @@ pub fn encode_status_head_slice(
   headers: &[(&str, &[u8])],
   out: &mut [u8],
 ) -> Result<usize, Error> {
-  let Some(slice) = crate::head::Headers::__as_slice(headers) else {
+  let Some(slice) = crate::head::Headers::__as_slice(headers, crate::head::SliceSeal(())) else {
     return Err(Error::InvalidState("not a slice"));
   };
   struct PrepareSlice<'a> {

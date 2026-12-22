@@ -11,7 +11,9 @@
 //! their code. If a shim contains a reachable panic, the link fails with a
 //! `no-panic` error naming the symbol.
 //!
-//! Coverage: `find_head_end`, `parse_request_line`, `parse_status_line`,
+//! Coverage: `find_head_end`, `validate_field_value`,
+//! `parse_request_head_into` and `parse_response_head_into` (in both `Strict`
+//! and `Relaxed` validation modes), `parse_request_line`, `parse_status_line`,
 //! `Target::scheme`, `Target::authority`, `Target::path_and_query`, `target_uri`,
 //! `parse_chunk_size`, `head_digest` and the inbound body budget's four leaves —
 //! `overruns`, `charge`, `widen` and `headroom` — are each link-checked via
@@ -152,8 +154,9 @@ use h1_proto::{
     overruns, parse_chunk_size, parse_request_line, parse_status_line, scan_head,
     validate_field_value, widen,
   },
-  BodyPlan, Error, HeaderSlots, MAX_HEAD_BYTES, OwnedHead, ParseOptions, PayloadFraming, Target,
-  parse_request_head_into, parse_response_head_into, target_uri,
+  BodyFraming, BodyPlan, Error, HeadValidation, HeaderSlots, MAX_HEAD_BYTES, OwnedHead,
+  ParseOptions, PayloadFraming, ResponseContext, Target, parse_request_head_into,
+  parse_response_head_into, target_uri,
 };
 
 // ── head-terminator scan ──────────────────────────────────────────────────────
@@ -247,10 +250,13 @@ no_panic_shim! {
     let mut slots = HeaderSlots::<16>::new();
     match parse_request_head_into(input, &mut slots, ParseOptions::relaxed()) {
       Ok(Some(head)) => {
+        let mode_tag =
+          usize::from(head.validation() == HeadValidation::Relaxed && head.framing().is_none());
         let mut acc = head
           .consumed()
           .wrapping_add(head.header_count())
-          .wrapping_add(head.request_line().method.len());
+          .wrapping_add(head.request_line().method.len())
+          .wrapping_add(mode_tag);
         if let Some(first) = head.get(0) {
           acc = acc
             .wrapping_add(first.name_bytes().len())
@@ -285,10 +291,13 @@ no_panic_shim! {
     let mut slots = HeaderSlots::<16>::new();
     match parse_response_head_into(input, &mut slots, ParseOptions::relaxed()) {
       Ok(Some(head)) => {
+        let mode_tag =
+          usize::from(head.validation() == HeadValidation::Relaxed && head.framing().is_none());
         let mut acc = head
           .consumed()
           .wrapping_add(head.header_count())
-          .wrapping_add(usize::from(head.status_line().code));
+          .wrapping_add(usize::from(head.status_line().code))
+          .wrapping_add(mode_tag);
         if let Some(first) = head.get(0) {
           acc = acc
             .wrapping_add(first.name_bytes().len())
@@ -346,43 +355,171 @@ fn stateless_relaxed_head_parsers_are_panic_free() {
   );
 }
 
-// Strict stateless head parsing reaches `parse_target` and `validate_request`
-// / `check_response_head` (the same deep call trees as `parse_request_line`
-// and `scan_head`), so it is exercised as a release smoke here and held by the
-// crate-wide lint wall.
-fn parse_stateless_strict_run(request: &[u8], response: &[u8]) -> bool {
-  let mut slots = HeaderSlots::<64>::new();
-  if let Ok(Some(req)) = parse_request_head_into(request, &mut slots, ParseOptions::strict()) {
-    let _ = req.consumed();
-    let _ = req.header("host");
-    for field in req.headers() {
-      let _ = (field.name(), field.value());
+no_panic_shim! {
+  /// Shim over `parse_request_head_into` in `Strict` mode, including full RFC
+  /// 9112 / RFC 9110 start-line, target, `Host`, `CONNECT`, and `BodyFraming`
+  /// validation plus `HeaderSlots` lookup and iteration.
+  fn shim_parse_request_head_into_strict(input: &[u8], options: ParseOptions) -> usize {
+    let mut slots = HeaderSlots::<16>::new();
+    match parse_request_head_into(
+      input,
+      &mut slots,
+      options.with_validation(HeadValidation::Strict),
+    ) {
+      Ok(Some(head)) => {
+        let framing_tag = match head.framing() {
+          Some(BodyFraming::None) => 1usize,
+          Some(BodyFraming::ContentLength(len)) => {
+            2usize.wrapping_add(usize::try_from(len).unwrap_or(usize::MAX))
+          }
+          Some(BodyFraming::Chunked) => 3usize,
+          Some(BodyFraming::ReadToClose) => 4usize,
+          None => 0usize,
+        };
+        let mode_tag = usize::from(head.validation() == HeadValidation::Strict);
+        let mut acc = head
+          .consumed()
+          .wrapping_add(head.header_count())
+          .wrapping_add(head.request_line().method.len())
+          .wrapping_add(framing_tag)
+          .wrapping_add(mode_tag);
+        if let Some(first) = head.get(0) {
+          acc = acc
+            .wrapping_add(first.name_bytes().len())
+            .wrapping_add(first.value().len());
+        }
+        for field in head.headers() {
+          acc = acc
+            .wrapping_add(field.name_bytes().len())
+            .wrapping_add(field.value().len());
+          if let Some(name) = field.name() {
+            acc = acc.wrapping_add(name.len());
+          }
+        }
+        if let Some(host) = head.header("host") {
+          acc = acc.wrapping_add(host.len());
+        }
+        for value in head.header_all("x-a") {
+          acc = acc.wrapping_add(value.len());
+        }
+        acc
+      }
+      Ok(None) => slots.len(),
+      Err(_) => slots.capacity(),
     }
   }
-  if let Ok(Some(resp)) = parse_response_head_into(response, &mut slots, ParseOptions::strict()) {
-    let _ = resp.consumed();
-    let _ = resp.header("content-length");
-    for field in resp.headers() {
-      let _ = (field.name(), field.value());
+}
+
+no_panic_shim! {
+  /// Shim over `parse_response_head_into` in `Strict` mode, including RFC 9112
+  /// §6.3 `BodyFraming` and `Transfer-Encoding` coding-list classification,
+  /// `101` upgrade checks, and `HeaderSlots` lookup and iteration.
+  fn shim_parse_response_head_into_strict(input: &[u8], options: ParseOptions) -> usize {
+    let mut slots = HeaderSlots::<16>::new();
+    match parse_response_head_into(
+      input,
+      &mut slots,
+      options.with_validation(HeadValidation::Strict),
+    ) {
+      Ok(Some(head)) => {
+        let framing_tag = match head.framing() {
+          Some(BodyFraming::None) => 1usize,
+          Some(BodyFraming::ContentLength(len)) => {
+            2usize.wrapping_add(usize::try_from(len).unwrap_or(usize::MAX))
+          }
+          Some(BodyFraming::Chunked) => 3usize,
+          Some(BodyFraming::ReadToClose) => 4usize,
+          None => 0usize,
+        };
+        let mode_tag = usize::from(head.validation() == HeadValidation::Strict);
+        let mut acc = head
+          .consumed()
+          .wrapping_add(head.header_count())
+          .wrapping_add(usize::from(head.status_line().code))
+          .wrapping_add(framing_tag)
+          .wrapping_add(mode_tag);
+        if let Some(first) = head.get(0) {
+          acc = acc
+            .wrapping_add(first.name_bytes().len())
+            .wrapping_add(first.value().len());
+        }
+        for field in head.headers() {
+          acc = acc
+            .wrapping_add(field.name_bytes().len())
+            .wrapping_add(field.value().len());
+        }
+        if let Some(cl) = head.header("content-length") {
+          acc = acc.wrapping_add(cl.len());
+        }
+        for value in head.header_all("transfer-encoding") {
+          acc = acc.wrapping_add(value.len());
+        }
+        acc
+      }
+      Ok(None) => slots.len(),
+      Err(_) => slots.capacity(),
     }
   }
-  true
 }
 
 #[test]
-fn stateless_strict_head_parsers_run_clean() {
-  assert!(parse_stateless_strict_run(
-    black_box(b"GET /a?b=c HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n"),
-    black_box(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n"),
-  ));
-  assert!(parse_stateless_strict_run(
-    black_box(b"GET /a HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"),
-    black_box(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"),
-  ));
-  assert!(parse_stateless_strict_run(
-    black_box(b"GET /a HTTP/1.1\r\nHost: partial"),
-    black_box(b""),
-  ));
+fn stateless_strict_head_parsers_are_panic_free() {
+  assert!(
+    shim_parse_request_head_into_strict(
+      black_box(b"GET /a?b=c HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5, 5\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ) > 16
+  );
+  assert!(
+    shim_parse_request_head_into_strict(
+      black_box(b"\r\nCONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ) > 16
+  );
+  assert_eq!(
+    shim_parse_request_head_into_strict(
+      black_box(b"GET /a HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ),
+    16
+  );
+  assert_eq!(
+    shim_parse_request_head_into_strict(
+      black_box(b"GET /a HTTP/1.1\r\nHost: partial"),
+      black_box(ParseOptions::strict()),
+    ),
+    0
+  );
+
+  assert!(
+    shim_parse_response_head_into_strict(
+      black_box(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ) > 16
+  );
+  assert!(
+    shim_parse_response_head_into_strict(
+      black_box(b"HTTP/1.1 200 OK\r\nContent-Length: bogus\r\n\r\n"),
+      black_box(ParseOptions::strict().with_response_context(ResponseContext::Head)),
+    ) > 16
+  );
+  assert!(
+    shim_parse_response_head_into_strict(
+      black_box(b"HTTP/1.1 200 Established\r\nTransfer-Encoding: chunked\r\n\r\n"),
+      black_box(ParseOptions::strict().with_response_context(ResponseContext::Connect)),
+    ) > 16
+  );
+  assert_eq!(
+    shim_parse_response_head_into_strict(
+      black_box(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ),
+    16
+  );
+  assert_eq!(
+    shim_parse_response_head_into_strict(black_box(b""), black_box(ParseOptions::strict())),
+    0
+  );
 }
 
 // ── status-line codec ─────────────────────────────────────────────────────────

@@ -31,7 +31,6 @@ h1_proto::body::BodyItem::Finished
 h1_proto::body::BodyItem::TrailerField
 h1_proto::body::BodyItem::TrailerField.name
 h1_proto::body::BodyItem::TrailerField.value
-h1_proto::body::BodyItem::TrailersStart
 h1_proto::body::Budget
 h1_proto::body::Budget::ChunkFraming
 h1_proto::body::Budget::Payload
@@ -54,13 +53,9 @@ h1_proto::body::chunked::CHUNK_LINE_TOO_LONG
 h1_proto::body::chunked::Decoder
 h1_proto::body::chunked::Decoder.framing_spent
 h1_proto::body::chunked::Decoder::announced
-h1_proto::body::chunked::Decoder::feed
 h1_proto::body::chunked::Decoder::is_complete
 h1_proto::body::chunked::Decoder::new
 h1_proto::body::chunked::Decoder::read_data
-h1_proto::body::chunked::Decoder::read_data_crlf
-h1_proto::body::chunked::Decoder::read_size_line
-h1_proto::body::chunked::Decoder::read_trailer_line
 h1_proto::body::chunked::MAX_CHUNK_LINE_BYTES
 h1_proto::body::chunked::MAX_CHUNK_SIZE_DIGITS
 h1_proto::body::chunked::Stage
@@ -817,8 +812,6 @@ h1_proto::validate::check_host
 h1_proto::validate::check_response_head
 h1_proto::validate::check_target_method
 h1_proto::validate::classify_codings
-h1_proto::validate::codings
-h1_proto::validate::connection_directives
 h1_proto::validate::content_length
 h1_proto::validate::ends_persistence
 h1_proto::validate::fold_content_length
