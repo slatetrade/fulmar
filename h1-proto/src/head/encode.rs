@@ -248,6 +248,8 @@ impl<'a> Headers for [(&'a str, &'a [u8])] {
     Ok(())
   }
 
+  // Sealed open-trait method uses crate-private SliceSeal and HeaderSlice.
+  #[allow(private_interfaces)]
   #[inline]
   fn __as_slice(&self, _seal: SliceSeal) -> Option<HeaderSlice<'_>> {
     Some(HeaderSlice(HeaderSliceInner::Bytes(self)))
@@ -266,6 +268,8 @@ impl<'a> Headers for [(&'a str, &'a str)] {
     Ok(())
   }
 
+  // Sealed open-trait method uses crate-private SliceSeal and HeaderSlice.
+  #[allow(private_interfaces)]
   #[inline]
   fn __as_slice(&self, _seal: SliceSeal) -> Option<HeaderSlice<'_>> {
     Some(HeaderSlice(HeaderSliceInner::Str(self)))
@@ -1962,13 +1966,12 @@ mod tests {
 
   #[test]
   fn custom_headers_impl_cannot_take_sealed_slice_fast_path_and_runs_digest_check() {
+    use crate::{BodyPlan, Client, Connection, General};
+
     struct MutatingHeaders(core::cell::Cell<bool>);
 
     impl Headers for MutatingHeaders {
-      fn for_each(
-        &self,
-        f: &mut dyn FnMut(&str, &[u8]),
-      ) -> Result<(), crate::error::TooManyHeaders> {
+      fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), Error> {
         let first = !self.0.replace(true);
         f(
           "Host",
@@ -1984,17 +1987,14 @@ mod tests {
 
     let mut conn = Connection::<Client, General>::new();
     let mut out = [0xAAu8; 128];
-    let target = Target::Origin {
-      path_and_query: "/",
-    };
     let res = conn.open_request(
       "GET",
-      &target,
+      &ORIGIN,
       &MutatingHeaders(core::cell::Cell::new(false)),
       BodyPlan::None,
       &mut out,
     );
-    assert!(matches!(res, Err(Error::InconsistentHeaders)));
+    assert_eq!(res, Err(Error::InvalidState(DRIFTED)));
     assert!(out.iter().all(|&b| b == 0xAA));
   }
 

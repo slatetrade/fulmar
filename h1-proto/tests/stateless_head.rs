@@ -247,10 +247,11 @@ fn stateless_parse_response(input: &[u8], options: ParseOptions) -> ResponseOutc
 }
 
 fn assert_request_framing_matches_connection(head_only: &[u8], framing: BodyFraming) {
+  let server_limits = Connection::<Server, General>::default_limits();
   match framing {
     BodyFraming::None | BodyFraming::ContentLength(0) => {
       let mut conn =
-        Connection::<Server, General>::with_limits(Limits::default().max_body_bytes(0));
+        Connection::<Server, General>::with_limits(server_limits.with_max_body_bytes(0));
       let mut items = conn.handle(head_only);
       assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
       let mut saw_complete = false;
@@ -268,19 +269,18 @@ fn assert_request_framing_matches_connection(head_only: &[u8], framing: BodyFram
       );
     }
     BodyFraming::ContentLength(len) => {
-      let max = usize::try_from(len).expect("test Content-Length fits usize");
       // Exact ceiling `len` accepts the head and requires `len` body octets
       // (EOF right after the head reports mid-body truncation), while ceiling
       // `len - 1` immediately refuses the head (`Error::Refused`), proving
       // `Connection` acted on `BodyFraming::ContentLength(len)` to the byte.
       let mut tight =
-        Connection::<Server, General>::with_limits(Limits::default().max_body_bytes(max - 1));
+        Connection::<Server, General>::with_limits(server_limits.with_max_body_bytes(len - 1));
       let mut tight_items = tight.handle(head_only);
       assert!(matches!(tight_items.next(), Ok(Some(Item::Head { .. }))));
       assert!(matches!(tight_items.next(), Err(Error::Refused(_))));
 
       let mut exact =
-        Connection::<Server, General>::with_limits(Limits::default().max_body_bytes(max));
+        Connection::<Server, General>::with_limits(server_limits.with_max_body_bytes(len));
       let mut exact_items = exact.handle(head_only);
       assert!(matches!(exact_items.next(), Ok(Some(Item::Head { .. }))));
       while let Some(item) = exact_items.next().expect("head accepted at exact ceiling") {
@@ -343,6 +343,7 @@ fn assert_response_framing_matches_connection(
   } else {
     "GET"
   };
+  let client_limits = Connection::<Client, General>::default_limits();
   let open_client = |limits: Limits| {
     let mut conn = Connection::<Client, General>::with_limits(limits);
     let mut scratch = [0u8; 64];
@@ -360,7 +361,7 @@ fn assert_response_framing_matches_connection(
 
   if matches!(code, 100..=199) {
     assert_eq!(framing, BodyFraming::None);
-    let mut conn = open_client(Limits::default());
+    let mut conn = open_client(client_limits);
     let mut buf = head_only.to_vec();
     buf.extend_from_slice(b"HTTP/1.1 204 No Content\r\n\r\n");
     let mut items = conn.handle(&buf);
@@ -381,7 +382,7 @@ fn assert_response_framing_matches_connection(
 
   match framing {
     BodyFraming::None | BodyFraming::ContentLength(0) => {
-      let mut conn = open_client(Limits::default().max_body_bytes(0));
+      let mut conn = open_client(client_limits.with_max_body_bytes(0));
       let mut items = conn.handle(head_only);
       assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
       assert!(matches!(
@@ -390,13 +391,12 @@ fn assert_response_framing_matches_connection(
       ));
     }
     BodyFraming::ContentLength(len) => {
-      let max = usize::try_from(len).expect("test Content-Length fits usize");
-      let mut tight = open_client(Limits::default().max_body_bytes(max - 1));
+      let mut tight = open_client(client_limits.with_max_body_bytes(len - 1));
       let mut tight_items = tight.handle(head_only);
       assert!(matches!(tight_items.next(), Ok(Some(Item::Head { .. }))));
       assert!(matches!(tight_items.next(), Err(Error::Refused(_))));
 
-      let mut exact = open_client(Limits::default().max_body_bytes(max));
+      let mut exact = open_client(client_limits.with_max_body_bytes(len));
       let mut exact_items = exact.handle(head_only);
       assert!(matches!(exact_items.next(), Ok(Some(Item::Head { .. }))));
       assert_eq!(exact_items.next(), Ok(None));
@@ -411,7 +411,7 @@ fn assert_response_framing_matches_connection(
     BodyFraming::Chunked => {
       let mut framed = head_only.to_vec();
       framed.extend_from_slice(b"0\r\n\r\n");
-      let mut conn = open_client(Limits::default());
+      let mut conn = open_client(client_limits);
       let mut items = conn.handle(&framed);
       assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
       assert!(matches!(
@@ -423,7 +423,7 @@ fn assert_response_framing_matches_connection(
     BodyFraming::ReadToClose => {
       let mut framed = head_only.to_vec();
       framed.extend_from_slice(b"xyz");
-      let mut conn = open_client(Limits::default());
+      let mut conn = open_client(client_limits);
       let mut items = conn.handle(&framed);
       assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
       assert!(matches!(

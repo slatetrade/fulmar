@@ -12,7 +12,6 @@ h1_proto::body::BodyDecoder::announced
 h1_proto::body::BodyDecoder::count_down
 h1_proto::body::BodyDecoder::eof
 h1_proto::body::BodyDecoder::eof_step
-h1_proto::body::BodyDecoder::feed
 h1_proto::body::BodyDecoder::framing_limit
 h1_proto::body::BodyDecoder::is_finished
 h1_proto::body::BodyDecoder::is_refused

@@ -377,7 +377,7 @@ impl BodyDecoder {
   ///   (§7.1), each read through [`announced`](Self::announced).
   ///
   /// Both counts are spelled with the leaves the cumulative charge itself uses,
-  /// so a narrowing can only ever reach a conclusion [`feed`](Self::feed) would
+  /// so a narrowing can only ever reach a conclusion [`feed_item`](Self::feed_item) would
   /// reach later: it is a strictly earlier evaluation of the same comparison and
   /// never a second rule.
   ///
@@ -456,6 +456,7 @@ impl BodyDecoder {
   /// THE BOUND. Every [`BodyItem::Data`] this decoder will ever produce leaves
   /// through here, whatever framing produced it, so a framing added later is
   /// bounded by construction rather than by its author remembering to charge.
+  #[cfg(test)]
   pub(crate) fn feed<'a>(
     &mut self,
     input: &'a [u8],

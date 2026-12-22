@@ -95,7 +95,7 @@ fuzz_target!(|data: &[u8]| {
       let mut items = conn.handle(data);
       match items.next() {
         Err(Error::Protocol(conn_err)) => {
-          if conn_err == H1Error::Framing("CONNECT requires Tunnel mode") {
+          if conn_err == H1Error::Framing("CONNECT requires a Tunnel-mode connection") {
             let mut tunnel = Connection::<Server, Tunnel>::new();
             match tunnel.handle_request(data) {
               Err(Error::Protocol(tunnel_err)) => {
