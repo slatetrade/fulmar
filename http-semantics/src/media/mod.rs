@@ -438,33 +438,12 @@ impl<'a> MediaType<'a> {
   }
 }
 
-/// Reads ONE `Content-Type` value (RFC 9110 §8.3).
-///
-/// Takes a single value rather than a field's lines. §8.3: "Although
-/// Content-Type is defined as a singleton field, it is sometimes incorrectly
-/// generated multiple times, resulting in a combined field value that appears
-/// to be a list. Recipients often attempt to handle this error by using the
-/// last syntactically valid member of the list, leading to potential
-/// interoperability and security issues if different implementations have
-/// different error handling behaviors." Refusal is the one behaviour that
-/// cannot diverge, so a comma outside a quoted-string is refused here.
-///
-/// # Errors
-///
-/// [`MediaError::NotASingleton`] for that comma, [`MediaError::NotAMediaType`]
-/// when the name is not `type "/" subtype`, [`MediaError::ValuelessParameter`]
-/// for a parameter with no `=`, and [`MediaError::Parameters`] for any other
-/// §5.6.6 parameter fault. Never [`MediaError::BadWeight`]. Never
-/// [`MediaError::ValueSpansFieldLines`] either: that variant needs an
-/// RFC 9110 §5.2 join between field LINES to span, and a value walked as a
-/// single line has no second line to join with — [`accept`], which walks a
-/// field's several lines, is where it is reachable.
 /// Single-pass fast path for valid RFC 9110 §8.3.1 `Content-Type` values.
 ///
 /// Validates `type/subtype` and any `;`-separated `token=token` or
 /// `token=quoted-string` parameters in one forward scan without intermediate
 /// comma prescans or solidus rescans. Returns `None` on any comma or malformed
-/// grammar construct so [`media_type`] falls back to [`singleton_member`] with
+/// grammar construct so `media_type` falls back to `singleton_member` with
 /// identical error precedence.
 #[inline]
 fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
@@ -547,6 +526,27 @@ fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
   })
 }
 
+/// Reads ONE `Content-Type` value (RFC 9110 §8.3).
+///
+/// Takes a single value rather than a field's lines. §8.3: "Although
+/// Content-Type is defined as a singleton field, it is sometimes incorrectly
+/// generated multiple times, resulting in a combined field value that appears
+/// to be a list. Recipients often attempt to handle this error by using the
+/// last syntactically valid member of the list, leading to potential
+/// interoperability and security issues if different implementations have
+/// different error handling behaviors." Refusal is the one behaviour that
+/// cannot diverge, so a comma outside a quoted-string is refused here.
+///
+/// # Errors
+///
+/// [`MediaError::NotASingleton`] for that comma, [`MediaError::NotAMediaType`]
+/// when the name is not `type "/" subtype`, [`MediaError::ValuelessParameter`]
+/// for a parameter with no `=`, and [`MediaError::Parameters`] for any other
+/// §5.6.6 parameter fault. Never [`MediaError::BadWeight`]. Never
+/// [`MediaError::ValueSpansFieldLines`] either: that variant needs an
+/// RFC 9110 §5.2 join between field LINES to span, and a value walked as a
+/// single line has no second line to join with — [`accept`], which walks a
+/// field's several lines, is where it is reachable.
 pub fn media_type(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
   if let Some(mt) = try_media_type_fast(value) {
     return Ok(mt);
@@ -1516,44 +1516,6 @@ fn range_from(member: ListMember<'_>) -> Result<MediaRange<'_>, MediaError> {
   })
 }
 
-/// Walks an `Accept` field's ranges (RFC 9110 §12.5.1).
-///
-/// Takes the field's LINES rather than one value, for the reason
-/// [`grammar::parameterised_list`](crate::grammar::parameterised_list) does:
-/// §5.2 makes a repeated field one comma-joined value and a quoted-string may
-/// span the join.
-///
-/// The walk STOPS at the first faulting member — later well-formed ranges are
-/// unreachable, and every `next` after the `Err` is `None`. A walker that
-/// cannot tell a separator from data cannot say which ranges the field named,
-/// and a member that is not a media range cannot be yielded by this entry point
-/// at all. A caller that processed the suffix of a malformed `Accept` would be
-/// the second of two recipients disagreeing about a hostile field.
-///
-/// EVERY fault stops it, wherever it was found. Some are the list walk's own —
-/// a member whose boundaries it cannot resolve, or a name that is not
-/// `type "/" subtype` — and it cannot go on past either, so it latches itself.
-/// The rest are this entry point's, found while reading an already-delimited
-/// member as a range: a `q` that is not a `qvalue`, a parameter with no value, a
-/// quoted value that spans the §5.2 join. Those leave the list walk perfectly
-/// able to continue, and stopping there is a decision made here rather than one
-/// inherited.
-///
-/// A weight standing BEHIND that join is reported as the crossing parameter's
-/// `ValueSpansFieldLines` rather than as [`MediaError::BadWeight`], and that is
-/// settled rather than open: RFC 9110 §12.4.2's `qvalue` holds no
-/// quoted-string, so a weight cannot itself span the comma §5.2 inserts, and a
-/// conforming one behind a parameter that does is unread for the
-/// contiguous-borrow reason instead. `range_from`'s own comment carries the
-/// argument and what reading it would cost.
-///
-/// # Errors
-///
-/// Each item is [`MediaError`]: [`NotAMediaType`](MediaError::NotAMediaType),
-/// [`ValuelessParameter`](MediaError::ValuelessParameter),
-/// [`BadWeight`](MediaError::BadWeight),
-/// [`Parameters`](MediaError::Parameters) or
-/// [`ValueSpansFieldLines`](MediaError::ValueSpansFieldLines).
 /// Single-pass fast path for one valid single-line RFC 9110 §12.5.1
 /// `media-range` starting at `*at` (already past leading OWS and empty `,`
 /// elements).
@@ -1561,8 +1523,8 @@ fn range_from(member: ListMember<'_>) -> Result<MediaRange<'_>, MediaError> {
 /// Parses `type/subtype`, validates every parameter up to `,` or end of line,
 /// and extracts `q` weight in one forward scan. Leaves `*at` untouched and
 /// returns `None` on any fault, quoted `q`, or open quoted-string (possible
-/// §5.2 field-line join) so [`Accept::next`] falls back to `ParameterisedList`
-/// + [`range_from`] with identical semantics and error precedence.
+/// §5.2 field-line join) so `Accept::next` falls back to `ParameterisedList`
+/// + `range_from` with identical semantics and error precedence.
 #[inline]
 fn try_accept_range_fast<'a>(line: &'a [u8], at: &mut usize) -> Option<MediaRange<'a>> {
   let ty_start = *at;
@@ -1687,6 +1649,44 @@ fn try_accept_range_fast<'a>(line: &'a [u8], at: &mut usize) -> Option<MediaRang
   })
 }
 
+/// Walks an `Accept` field's ranges (RFC 9110 §12.5.1).
+///
+/// Takes the field's LINES rather than one value, for the reason
+/// [`grammar::parameterised_list`](crate::grammar::parameterised_list) does:
+/// §5.2 makes a repeated field one comma-joined value and a quoted-string may
+/// span the join.
+///
+/// The walk STOPS at the first faulting member — later well-formed ranges are
+/// unreachable, and every `next` after the `Err` is `None`. A walker that
+/// cannot tell a separator from data cannot say which ranges the field named,
+/// and a member that is not a media range cannot be yielded by this entry point
+/// at all. A caller that processed the suffix of a malformed `Accept` would be
+/// the second of two recipients disagreeing about a hostile field.
+///
+/// EVERY fault stops it, wherever it was found. Some are the list walk's own —
+/// a member whose boundaries it cannot resolve, or a name that is not
+/// `type "/" subtype` — and it cannot go on past either, so it latches itself.
+/// The rest are this entry point's, found while reading an already-delimited
+/// member as a range: a `q` that is not a `qvalue`, a parameter with no value, a
+/// quoted value that spans the §5.2 join. Those leave the list walk perfectly
+/// able to continue, and stopping there is a decision made here rather than one
+/// inherited.
+///
+/// A weight standing BEHIND that join is reported as the crossing parameter's
+/// `ValueSpansFieldLines` rather than as [`MediaError::BadWeight`], and that is
+/// settled rather than open: RFC 9110 §12.4.2's `qvalue` holds no
+/// quoted-string, so a weight cannot itself span the comma §5.2 inserts, and a
+/// conforming one behind a parameter that does is unread for the
+/// contiguous-borrow reason instead. `range_from`'s own comment carries the
+/// argument and what reading it would cost.
+///
+/// # Errors
+///
+/// Each item is [`MediaError`]: [`NotAMediaType`](MediaError::NotAMediaType),
+/// [`ValuelessParameter`](MediaError::ValuelessParameter),
+/// [`BadWeight`](MediaError::BadWeight),
+/// [`Parameters`](MediaError::Parameters) or
+/// [`ValueSpansFieldLines`](MediaError::ValueSpansFieldLines).
 pub fn accept<'a, I>(lines: I) -> impl Iterator<Item = Result<MediaRange<'a>, MediaError>>
 where
   I: IntoIterator<Item = &'a [u8]>,

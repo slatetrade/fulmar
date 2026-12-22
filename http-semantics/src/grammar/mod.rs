@@ -472,19 +472,6 @@ pub fn scan_quoted_after_join(value: &[u8], escape: bool) -> QuotedScan {
   }
 }
 
-/// Scans the INTERIOR of a §5.6.4 quoted-string from `at`, given whether the
-/// previous byte was an unconsumed backslash.
-///
-/// ```text
-/// quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
-/// qdtext        = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text
-/// quoted-pair   = "\" ( HTAB / SP / VCHAR / obs-text )
-/// ```
-///
-/// `qdtext` deliberately excludes DQUOTE and the backslash, which is why each is
-/// reached only through its own arm: `"a\"b"` is ONE string containing a quote,
-/// and a reader that stopped at the second DQUOTE would resume parsing inside
-/// quoted data.
 /// Skips `qdtext` bytes starting at `at` in 4-byte unrolled chunks, returning
 /// the first offset that is not `qdtext` (or `value.len()`).
 #[inline]
@@ -518,6 +505,19 @@ fn skip_qdtext(value: &[u8], at: usize) -> usize {
   at.saturating_add(off)
 }
 
+/// Scans the INTERIOR of a §5.6.4 quoted-string from `at`, given whether the
+/// previous byte was an unconsumed backslash.
+///
+/// ```text
+/// quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+/// qdtext        = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text
+/// quoted-pair   = "\" ( HTAB / SP / VCHAR / obs-text )
+/// ```
+///
+/// `qdtext` deliberately excludes DQUOTE and the backslash, which is why each is
+/// reached only through its own arm: `"a\"b"` is ONE string containing a quote,
+/// and a reader that stopped at the second DQUOTE would resume parsing inside
+/// quoted data.
 pub fn scan_quoted(value: &[u8], at: usize, escape: bool) -> QuotedScan {
   let mut at = at;
   let mut escape = escape;
