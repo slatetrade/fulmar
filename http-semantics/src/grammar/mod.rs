@@ -45,33 +45,13 @@ const TCHAR_TABLE: [bool; 256] = [
   tchar_bit(0xf0), tchar_bit(0xf1), tchar_bit(0xf2), tchar_bit(0xf3), tchar_bit(0xf4), tchar_bit(0xf5), tchar_bit(0xf6), tchar_bit(0xf7), tchar_bit(0xf8), tchar_bit(0xf9), tchar_bit(0xfa), tchar_bit(0xfb), tchar_bit(0xfc), tchar_bit(0xfd), tchar_bit(0xfe), tchar_bit(0xff),
 ];
 
-/// Evaluates RFC 9110 §5.6.4 `qdtext` at compile time (`HTAB / SP / %x21 /
-/// %x23-5B / %x5D-7E / obs-text` — every valid quoted-string byte except
-/// DQUOTE and backslash).
+/// Evaluates RFC 9110 §5.6.4 `qdtext` (`HTAB / SP / %x21 / %x23-5B /
+/// %x5D-7E / obs-text` — every valid quoted-string byte except DQUOTE and
+/// backslash).
+#[inline(always)]
 const fn qdtext_bit(b: u8) -> bool {
-  b == b'\t' || b == b' ' || (is_field_vchar(b) && b != b'"' && b != b'\\')
+  b == b'\t' || (b >= b' ' && b != 0x7F && b != b'"' && b != b'\\')
 }
-
-/// Builds a 256-entry lookup table from a `const fn(u8) -> bool` without
-/// array indexing so `clippy::indexing_slicing` remains clean.
-#[cfg(not(miri))]
-macro_rules! build_u8_table {
-  ($pred:ident, $($hi:expr),* $(,)?) => {[
-    $(
-      $pred($hi | 0x0), $pred($hi | 0x1), $pred($hi | 0x2), $pred($hi | 0x3),
-      $pred($hi | 0x4), $pred($hi | 0x5), $pred($hi | 0x6), $pred($hi | 0x7),
-      $pred($hi | 0x8), $pred($hi | 0x9), $pred($hi | 0xa), $pred($hi | 0xb),
-      $pred($hi | 0xc), $pred($hi | 0xd), $pred($hi | 0xe), $pred($hi | 0xf),
-    )*
-  ]};
-}
-
-/// 256-entry lookup table for RFC 9110 §5.6.4 `qdtext`.
-#[cfg(not(miri))]
-const QDTEXT_TABLE: [bool; 256] = build_u8_table!(
-  qdtext_bit, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0,
-  0xe0, 0xf0,
-);
 
 /// Fast non-const `tchar` table lookup for unrolled token scanners.
 #[inline(always)]
@@ -83,19 +63,6 @@ fn is_tchar_fast(b: u8) -> bool {
   #[cfg(not(miri))]
   {
     TCHAR_TABLE.get(usize::from(b)).copied().unwrap_or(false)
-  }
-}
-
-/// Fast non-const `qdtext` table lookup for unrolled quoted-string scanners.
-#[inline(always)]
-fn is_qdtext_fast(b: u8) -> bool {
-  #[cfg(miri)]
-  {
-    qdtext_bit(b)
-  }
-  #[cfg(not(miri))]
-  {
-    QDTEXT_TABLE.get(usize::from(b)).copied().unwrap_or(false)
   }
 }
 
@@ -381,25 +348,25 @@ pub fn skip_ows(value: &[u8], at: usize) -> usize {
   }
 }
 
-/// The end of the RFC 9110 §5.6.2 `token` starting at `at`, or `None` when there
-/// is not one — `token = 1*tchar`, so an empty run is not a token.
+/// Length of the leading RFC 9110 §5.6.2 `tchar` run at the front of `rest`,
+/// unrolled 4 bytes at a time with a branchless stopping offset inside the
+/// terminating quad.
 #[inline]
-pub fn token_end(value: &[u8], at: usize) -> Option<usize> {
-  let rest = value.get(at..)?;
+pub(crate) fn scan_token_slice(rest: &[u8]) -> usize {
   let mut off = 0usize;
   let (quads, rem) = rest.as_chunks::<4>();
   for &[a, b, c, d] in quads {
-    if !(is_tchar_fast(a) & is_tchar_fast(b) & is_tchar_fast(c) & is_tchar_fast(d)) {
-      let stop = if !is_tchar_fast(a) {
-        off
-      } else if !is_tchar_fast(b) {
-        off.wrapping_add(1)
-      } else if !is_tchar_fast(c) {
-        off.wrapping_add(2)
-      } else {
-        off.wrapping_add(3)
-      };
-      return (stop > 0).then_some(at.saturating_add(stop));
+    let ta = is_tchar_fast(a);
+    let tb = is_tchar_fast(b);
+    let tc = is_tchar_fast(c);
+    let td = is_tchar_fast(d);
+    let ab = ta & tb;
+    let abc = ab & tc;
+    if !(abc & td) {
+      return off
+        .wrapping_add(usize::from(ta))
+        .wrapping_add(usize::from(ab))
+        .wrapping_add(usize::from(abc));
     }
     off = off.wrapping_add(4);
   }
@@ -409,7 +376,16 @@ pub fn token_end(value: &[u8], at: usize) -> Option<usize> {
     }
     off = off.wrapping_add(1);
   }
-  (off > 0).then_some(at.saturating_add(off))
+  off
+}
+
+/// The end of the RFC 9110 §5.6.2 `token` starting at `at`, or `None` when there
+/// is not one — `token = 1*tchar`, so an empty run is not a token.
+#[inline]
+pub fn token_end(value: &[u8], at: usize) -> Option<usize> {
+  let rest = value.get(at..)?;
+  let len = scan_token_slice(rest);
+  (len > 0).then_some(at.saturating_add(len))
 }
 
 /// Where a RFC 9110 §5.6.4 `quoted-string` scan got to.
@@ -472,32 +448,43 @@ pub fn scan_quoted_after_join(value: &[u8], escape: bool) -> QuotedScan {
   }
 }
 
-/// Skips `qdtext` bytes starting at `at` in 4-byte unrolled chunks, returning
-/// the first offset that is not `qdtext` (or `value.len()`).
+/// Skips `qdtext` bytes (stopping at `b'"'`, `b'\\'`, `b'\t'`, or any control /
+/// DEL byte) starting at `at` via 64-bit SWAR with a scalar tail, returning
+/// the first stopping offset or `value.len()`.
 #[inline]
 fn skip_qdtext(value: &[u8], at: usize) -> usize {
+  const LO_MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+  const HI_MASK: u64 = 0x8080_8080_8080_8080;
+  const ADD_60: u64 = 0x6060_6060_6060_6060;
+  const ADD_01: u64 = 0x0101_0101_0101_0101;
+  const LO_01: u64 = 0x0101_0101_0101_0101;
+  const QUOTE: u64 = u64::from_le_bytes([b'"'; 8]);
+  const BSLASH: u64 = u64::from_le_bytes([b'\\'; 8]);
+
   let Some(rest) = value.get(at..) else {
     return value.len();
   };
   let mut off = 0usize;
-  let (quads, rem) = rest.as_chunks::<4>();
-  for &[a, b, c, d] in quads {
-    if !(is_qdtext_fast(a) & is_qdtext_fast(b) & is_qdtext_fast(c) & is_qdtext_fast(d)) {
-      let stop = if !is_qdtext_fast(a) {
-        off
-      } else if !is_qdtext_fast(b) {
-        off.wrapping_add(1)
-      } else if !is_qdtext_fast(c) {
-        off.wrapping_add(2)
-      } else {
-        off.wrapping_add(3)
-      };
-      return at.saturating_add(stop);
+  let (chunks, rem) = rest.as_chunks::<8>();
+  for chunk in chunks {
+    let word = u64::from_le_bytes(*chunk);
+    let lo = word & LO_MASK;
+    // Bit 7 is set iff `byte < 0x20` or `byte == 0x7F`; `obs-text` (`>= 0x80`)
+    // is cleared by `!word`.
+    let ctl_or_del = (!lo.wrapping_add(ADD_60) | lo.wrapping_add(ADD_01)) & !word & HI_MASK;
+    let xq = word ^ QUOTE;
+    let has_q = xq.wrapping_sub(LO_01) & !xq & HI_MASK;
+    let xb = word ^ BSLASH;
+    let has_b = xb.wrapping_sub(LO_01) & !xb & HI_MASK;
+    let hit = ctl_or_del | has_q | has_b;
+    if hit != 0 {
+      let lane = usize::try_from(hit.trailing_zeros() >> 3).unwrap_or(0);
+      return at.saturating_add(off.wrapping_add(lane));
     }
-    off = off.wrapping_add(4);
+    off = off.wrapping_add(8);
   }
   for &b in rem {
-    if !is_qdtext_fast(b) {
+    if !qdtext_bit(b) {
       break;
     }
     off = off.wrapping_add(1);
@@ -542,6 +529,7 @@ pub fn scan_quoted(value: &[u8], at: usize, escape: bool) -> QuotedScan {
     match byte {
       b'"' => return QuotedScan::Closed(at),
       b'\\' => escape = true,
+      b'\t' => {}
       _ => return QuotedScan::Invalid,
     }
   }
@@ -1788,25 +1776,6 @@ impl<'a> ListMember<'a> {
   /// two productions — one a field applies to a parameter both of them derive —
   /// is the field's to DECLARE with the list rather than to apply itself, which
   /// is what [`parameterised_list`] takes a parameter with no value to mean.
-  /// Builds a [`ListMember`] from already-validated single-line slices.
-  #[inline]
-  pub(crate) const fn from_validated(
-    name: &'a [u8],
-    params: Option<&'a [u8]>,
-    syntax: ParamSyntax,
-    valueless: ValuelessParameter,
-  ) -> Self {
-    Self {
-      name,
-      params,
-      tail: QuotedTail::Ends,
-      syntax,
-      valueless,
-      joined: None,
-    }
-  }
-
-  /// Every parameter, in wire order.
   #[inline]
   pub const fn params(&self) -> ParamIter<'a> {
     ParamIter {
@@ -1823,6 +1792,125 @@ impl<'a> ListMember<'a> {
       // that happens to be empty, which is what an empty slice would be read
       // as and which §10.1.4 refuses.
       done: self.params.is_none(),
+      fast_spans: [FastParamSpan::EMPTY; 2],
+      fast_tail_at: 0,
+      fast_idx: 0,
+      fast_count: FastCount::Zero,
+      fast_quoted: 0,
+    }
+  }
+
+  /// Returns the raw parameter slice behind this member's first `;`, if any.
+  #[inline]
+  pub(crate) const fn raw_params(&self) -> Option<&'a [u8]> {
+    self.params
+  }
+}
+
+/// Maximum parameter-slice length for which inline `u16` spans are recorded;
+/// `u16::MAX` is reserved as [`FAST_DONE`].
+pub(crate) const FAST_MAX_LEN: usize = 65_534;
+
+/// Sentinel `tail_at` value indicating no parameters follow the inline spans.
+pub(crate) const FAST_DONE: u16 = u16::MAX;
+
+/// Number of pre-parsed inline parameter spans carried in [`ValidatedParams`].
+///
+/// A three-state enum leaves niche values so wrapper enums need no extra tag
+/// word.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum FastCount {
+  /// Zero inline spans.
+  Zero = 0,
+  /// One inline span in slot 0.
+  One = 1,
+  /// Two inline spans in slots 0 and 1.
+  Two = 2,
+}
+
+/// Compact byte offsets for one pre-parsed RFC 9110 §5.6.6 parameter inside a
+/// validated single-line parameter slice.
+///
+/// Because §5.6.6 forbids whitespace around `=`, the `=` stands at `name_end`:
+/// a token value runs `(name_end + 1)..val_end` and a quoted-string interior
+/// runs `(name_end + 2)..val_end` (with its closing DQUOTE at `val_end`).
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct FastParamSpan {
+  pub(crate) name_start: u16,
+  pub(crate) name_end: u16,
+  pub(crate) val_end: u16,
+}
+
+impl FastParamSpan {
+  /// Placeholder span for unused inline slots.
+  pub(crate) const EMPTY: Self = Self {
+    name_start: 0,
+    name_end: 0,
+    val_end: 0,
+  };
+}
+
+/// Already-validated single-line RFC 9110 §5.6.6 parameter section holding up
+/// to two pre-parsed inline spans so common 0/1/2-parameter values iterate
+/// without rescanning.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct ValidatedParams<'a> {
+  /// Raw parameter slice behind the first `;` (empty when there are none).
+  pub(crate) params: &'a [u8],
+  /// Pre-parsed offsets for the first `count` parameters.
+  pub(crate) spans: [FastParamSpan; 2],
+  /// Offset in `params` where scanning resumes after `spans`, `0` for an
+  /// unindexed slice, or [`FAST_DONE`] when all parameters fit in `spans`.
+  pub(crate) tail_at: u16,
+  /// How many entries of `spans` are populated.
+  pub(crate) count: FastCount,
+  /// Bit 0 set iff slot 0 is quoted; bit 1 set iff slot 1 is quoted.
+  pub(crate) quoted_mask: u8,
+}
+
+impl<'a> ValidatedParams<'a> {
+  /// An empty parameter section with zero parameters.
+  pub(crate) const EMPTY: Self = Self {
+    params: &[],
+    spans: [FastParamSpan::EMPTY; 2],
+    tail_at: FAST_DONE,
+    count: FastCount::Zero,
+    quoted_mask: 0,
+  };
+
+  /// Wraps an already-validated single-line slice without inline spans (for
+  /// fallback paths or slices longer than [`FAST_MAX_LEN`]).
+  #[inline]
+  pub(crate) const fn unindexed(params: Option<&'a [u8]>) -> Self {
+    match params {
+      Some(params) => Self {
+        params,
+        spans: [FastParamSpan::EMPTY; 2],
+        tail_at: 0,
+        count: FastCount::Zero,
+        quoted_mask: 0,
+      },
+      None => Self::EMPTY,
+    }
+  }
+
+  /// Opens a [`ParamIter`] over these validated parameters.
+  #[inline(always)]
+  pub(crate) const fn iter(self) -> ParamIter<'a> {
+    let done = matches!(self.count, FastCount::Zero) && self.tail_at == FAST_DONE;
+    ParamIter {
+      params: self.params,
+      at: 0,
+      tail: QuotedTail::Ends,
+      syntax: ParamSyntax::Parameter,
+      valueless: ValuelessParameter::Refused,
+      joined: None,
+      done,
+      fast_spans: self.spans,
+      fast_tail_at: self.tail_at,
+      fast_idx: 0,
+      fast_count: self.count,
+      fast_quoted: self.quoted_mask,
     }
   }
 }
@@ -1988,6 +2076,20 @@ where
 /// leave the indirect call's unwind edge in place, so the fat-LTO link proof of
 /// both fails, naming a shim the change never touched (slatetrade/fulmar#13). A `fn`
 /// pointer passed here brings that sharing back.
+#[inline]
+pub(crate) fn parameterised_list_with<'a, I, F>(
+  lines: I,
+  name_ok: F,
+  syntax: ParamSyntax,
+  valueless: ValuelessParameter,
+) -> impl Iterator<Item = Result<ListMember<'a>, ListError>>
+where
+  I: IntoIterator<Item = &'a [u8]>,
+  F: Fn(&[u8]) -> bool,
+{
+  parameterised_list_raw(lines, name_ok, syntax, valueless)
+}
+
 /// Like [`parameterised_list_with`] but returns the concrete crate-internal
 /// iterator so sibling modules can advance a single-line fast path without
 /// losing the monomorphized `F` type parameter required by `#[no_panic]`.
@@ -2006,6 +2108,7 @@ where
     lines: lines.into_iter(),
     line: &[],
     at: 0,
+    line_fresh: true,
     exhausted: false,
     done: false,
     recovering: false,
@@ -2014,20 +2117,6 @@ where
     syntax,
     valueless,
   }
-}
-
-#[inline]
-pub(crate) fn parameterised_list_with<'a, I, F>(
-  lines: I,
-  name_ok: F,
-  syntax: ParamSyntax,
-  valueless: ValuelessParameter,
-) -> impl Iterator<Item = Result<ListMember<'a>, ListError>>
-where
-  I: IntoIterator<Item = &'a [u8]>,
-  F: Fn(&[u8]) -> bool,
-{
-  parameterised_list_raw(lines, name_ok, syntax, valueless)
 }
 
 /// Whether a comma appears OUTSIDE the RFC 9110 §5.6.4 quoted-strings §5.6.6
@@ -2182,6 +2271,17 @@ pub struct ParamIter<'a> {
   /// place of [`ListError::ValueSpansFieldLines`].
   joined: Option<ListError>,
   done: bool,
+  /// Pre-parsed inline spans for validated single-line §5.6.6 parameter slices.
+  fast_spans: [FastParamSpan; 2],
+  /// Offset where scanning resumes once inline spans are spent, or
+  /// [`FAST_DONE`] when nothing follows them.
+  fast_tail_at: u16,
+  /// Next inline span index to yield.
+  fast_idx: u8,
+  /// Number of populated inline spans in `fast_spans`.
+  fast_count: FastCount,
+  /// Bitmask of whether each inline span holds a quoted-string value.
+  fast_quoted: u8,
 }
 
 impl core::fmt::Debug for ParamIter<'_> {
@@ -2263,117 +2363,270 @@ const fn empty_slot(syntax: ParamSyntax) -> Option<ListError> {
   }
 }
 
+impl<'a> ParamIter<'a> {
+  /// Pops the next pre-parsed inline span if any remain, advancing `at` and
+  /// `done` so `Debug` reflects progress across every step.
+  #[inline(always)]
+  fn next_inline_span(&mut self) -> Option<ParamItem<'a>> {
+    let idx = self.fast_idx;
+    let count = self.fast_count as u8;
+    if idx >= count {
+      return None;
+    }
+    let [s0, s1] = self.fast_spans;
+    let (span, quoted) = if idx == 0 {
+      (s0, (self.fast_quoted & 1) != 0)
+    } else {
+      (s1, (self.fast_quoted & 2) != 0)
+    };
+    let next_idx = idx.wrapping_add(1);
+    self.fast_idx = next_idx;
+    let name_start = usize::from(span.name_start);
+    let name_end = usize::from(span.name_end);
+    let val_end = usize::from(span.val_end);
+    let (val_start, cursor_after) = if quoted {
+      (name_end.saturating_add(2), val_end.saturating_add(1))
+    } else {
+      (name_end.saturating_add(1), val_end)
+    };
+    if next_idx < count {
+      self.at = cursor_after;
+    } else if self.fast_tail_at == FAST_DONE {
+      self.at = self.params.len();
+      self.done = true;
+    } else {
+      self.at = usize::from(self.fast_tail_at);
+    }
+    if let (Some(name), Some(val)) = (
+      self.params.get(name_start..name_end),
+      self.params.get(val_start..val_end),
+    ) {
+      return Some(Ok((
+        name,
+        if quoted {
+          ParamValue::Quoted(val)
+        } else {
+          ParamValue::Token(val)
+        },
+      )));
+    }
+    self.done = true;
+    None
+  }
+}
+
+/// Out-of-line scanner step for unindexed parameter slices (3+ parameters,
+/// slices above [`FAST_MAX_LEN`], `TransferParameter`, joins, and faults).
+///
+/// Takes scalar cursor fields by value rather than `&mut ParamIter` so callers
+/// on the common 0/1/2-parameter inline-span paths keep every `ParamIter`
+/// field in registers without spilling the iterator to the stack.
+#[inline(never)]
+fn scan_param_step<'a>(
+  params: &'a [u8],
+  mut at: usize,
+  tail: QuotedTail,
+  syntax: ParamSyntax,
+  valueless: ValuelessParameter,
+  joined: Option<ListError>,
+) -> (Option<ParamItem<'a>>, usize, bool) {
+  if matches!(syntax, ParamSyntax::Parameter)
+    && matches!(tail, QuotedTail::Ends)
+    && joined.is_none()
+  {
+    loop {
+      let start = skip_ows(params, at);
+      match params.get(start) {
+        None => return (None, start, true),
+        Some(&b';') => {
+          at = start.saturating_add(1);
+          continue;
+        }
+        Some(_) => {}
+      }
+      if let Some(name_end) = token_end(params, start)
+        && params.get(name_end) == Some(&b'=')
+        && let Some(name) = params.get(start..name_end)
+      {
+        let val_start = name_end.saturating_add(1);
+        if params.get(val_start) == Some(&b'"') {
+          if let QuotedScan::Closed(qend) = scan_quoted(params, val_start.saturating_add(1), false)
+          {
+            let after_val = skip_ows(params, qend);
+            let sep = params.get(after_val);
+            if matches!(sep, None | Some(&b';'))
+              && let Some(inner) = params.get(val_start.saturating_add(1)..qend.saturating_sub(1))
+            {
+              let (next_at, done) = if sep.is_some() {
+                (after_val.saturating_add(1), false)
+              } else {
+                (after_val, true)
+              };
+              return (Some(Ok((name, ParamValue::Quoted(inner)))), next_at, done);
+            }
+          }
+        } else if let Some(val_end) = token_end(params, val_start) {
+          let after_val = skip_ows(params, val_end);
+          let sep = params.get(after_val);
+          if matches!(sep, None | Some(&b';'))
+            && let Some(val) = params.get(val_start..val_end)
+          {
+            let (next_at, done) = if sep.is_some() {
+              (after_val.saturating_add(1), false)
+            } else {
+              (after_val, true)
+            };
+            return (Some(Ok((name, ParamValue::Token(val)))), next_at, done);
+          }
+        }
+      }
+      break;
+    }
+  }
+  scan_param_slow(params, at, tail, syntax, valueless, joined)
+}
+
+/// Cold fallback for [`scan_param_step`] handling `TransferParameter` BWS,
+/// field-line joins, and malformed parameters.
+#[cold]
+#[inline(never)]
+fn scan_param_slow<'a>(
+  params: &'a [u8],
+  mut at: usize,
+  tail: QuotedTail,
+  syntax: ParamSyntax,
+  valueless: ValuelessParameter,
+  joined: Option<ListError>,
+) -> (Option<ParamItem<'a>>, usize, bool) {
+  let mut done = false;
+  loop {
+    if done {
+      return (None, at, true);
+    }
+    // What a repetition derives and where it ends are both answered in one
+    // pass by `repetition`, which is where RFC 9110 §5.6.6's brackets,
+    // §10.1.4's absent ones and the field's answer for a parameter with no
+    // value are read — once, for this walk and for the boundary scan alike.
+    let (delim, parsed) = repetition(params, at, tail, syntax, valueless);
+    match delim {
+      Delim::At(end) => match params.get(end) {
+        Some(_) => at = end.saturating_add(1),
+        None => done = true,
+      },
+      // A quoted-string open at the end of the member takes the rest of it
+      // with it: there is no further `;` to be outside of.
+      Delim::Open(_) => done = true,
+      Delim::Invalid => {
+        return (Some(Err(ListError::InvalidQuotedByte)), at, true);
+      }
+    }
+    let Some(parsed) = parsed else {
+      continue;
+    };
+    let parsed = match parsed {
+      // A value spanning RFC 9110 §5.2's join is well formed and merely not
+      // contiguous, so it is the one verdict here a caller may act on and
+      // keep the member — which makes it the one that may not stand in front
+      // of a parameter BEHIND the join that derives nothing at all. Every
+      // other verdict already refuses the member, and is left where the
+      // sender's own order put it.
+      Err(ListError::ValueSpansFieldLines) => Err(match joined {
+        Some(joined) => joined,
+        None => ListError::ValueSpansFieldLines,
+      }),
+      parsed => parsed,
+    };
+    if parsed.is_err() {
+      done = true;
+    }
+    return (Some(parsed), at, done);
+  }
+}
+
+/// Cold tail scanner for already-validated single-line RFC 9110 §5.6.6 `Accept`
+/// parameters beyond inline spans, skipping any `q` parameter.
+///
+/// Takes `(params, at)` by value so callers keep their iterator state in
+/// registers on the common 0/1/2-parameter fast paths.
+#[cold]
+#[inline(never)]
+pub(crate) fn scan_validated_param_skip_q(
+  params: &[u8],
+  mut at: usize,
+) -> (Option<(&[u8], ParamValue<'_>)>, usize) {
+  loop {
+    let start = skip_ows(params, at);
+    match params.get(start) {
+      None => return (None, params.len()),
+      Some(&b';') => {
+        at = start.saturating_add(1);
+        continue;
+      }
+      Some(_) => {}
+    }
+    let Some(name_end) = token_end(params, start) else {
+      return (None, params.len());
+    };
+    if params.get(name_end) != Some(&b'=') {
+      return (None, params.len());
+    }
+    let Some(name) = params.get(start..name_end) else {
+      return (None, params.len());
+    };
+    let val_start = name_end.saturating_add(1);
+    let (value, after_val) = if params.get(val_start) == Some(&b'"') {
+      let QuotedScan::Closed(qend) = scan_quoted(params, val_start.saturating_add(1), false) else {
+        return (None, params.len());
+      };
+      let Some(inner) = params.get(val_start.saturating_add(1)..qend.saturating_sub(1)) else {
+        return (None, params.len());
+      };
+      (ParamValue::Quoted(inner), qend)
+    } else {
+      let Some(val_end) = token_end(params, val_start) else {
+        return (None, params.len());
+      };
+      let Some(val) = params.get(val_start..val_end) else {
+        return (None, params.len());
+      };
+      (ParamValue::Token(val), val_end)
+    };
+    let sep_at = skip_ows(params, after_val);
+    let next_at = if params.get(sep_at) == Some(&b';') {
+      sep_at.saturating_add(1)
+    } else {
+      params.len()
+    };
+    if name.eq_ignore_ascii_case(b"q") {
+      at = next_at;
+      continue;
+    }
+    return (Some((name, value)), next_at);
+  }
+}
+
 impl<'a> Iterator for ParamIter<'a> {
   type Item = ParamItem<'a>;
 
-  #[inline]
+  #[inline(always)]
   fn next(&mut self) -> Option<Self::Item> {
     if self.done {
       return None;
     }
-    if matches!(self.syntax, ParamSyntax::Parameter)
-      && matches!(self.tail, QuotedTail::Ends)
-      && self.joined.is_none()
-    {
-      loop {
-        let start = skip_ows(self.params, self.at);
-        match self.params.get(start) {
-          None => {
-            self.done = true;
-            return None;
-          }
-          Some(&b';') => {
-            self.at = start.saturating_add(1);
-            continue;
-          }
-          Some(_) => {}
-        }
-        if let Some(name_end) = token_end(self.params, start)
-          && self.params.get(name_end) == Some(&b'=')
-          && let Some(name) = self.params.get(start..name_end)
-        {
-          let val_start = name_end.saturating_add(1);
-          if self.params.get(val_start) == Some(&b'"') {
-            if let QuotedScan::Closed(qend) =
-              scan_quoted(self.params, val_start.saturating_add(1), false)
-            {
-              let after_val = skip_ows(self.params, qend);
-              let sep = self.params.get(after_val);
-              if matches!(sep, None | Some(&b';'))
-                && let Some(inner) = self
-                  .params
-                  .get(val_start.saturating_add(1)..qend.saturating_sub(1))
-              {
-                if sep.is_some() {
-                  self.at = after_val.saturating_add(1);
-                } else {
-                  self.done = true;
-                }
-                return Some(Ok((name, ParamValue::Quoted(inner))));
-              }
-            }
-          } else if let Some(val_end) = token_end(self.params, val_start) {
-            let after_val = skip_ows(self.params, val_end);
-            let sep = self.params.get(after_val);
-            if matches!(sep, None | Some(&b';'))
-              && let Some(val) = self.params.get(val_start..val_end)
-            {
-              if sep.is_some() {
-                self.at = after_val.saturating_add(1);
-              } else {
-                self.done = true;
-              }
-              return Some(Ok((name, ParamValue::Token(val))));
-            }
-          }
-        }
-        break;
-      }
+    if let Some(item) = self.next_inline_span() {
+      return Some(item);
     }
-    loop {
-      if self.done {
-        return None;
-      }
-      // What a repetition derives and where it ends are both answered in one
-      // pass by `repetition`, which is where RFC 9110 §5.6.6's brackets,
-      // §10.1.4's absent ones and the field's answer for a parameter with no
-      // value are read — once, for this walk and for the boundary scan alike.
-      let (delim, parsed) =
-        repetition(self.params, self.at, self.tail, self.syntax, self.valueless);
-      match delim {
-        Delim::At(end) => match self.params.get(end) {
-          Some(_) => self.at = end.saturating_add(1),
-          None => self.done = true,
-        },
-        // A quoted-string open at the end of the member takes the rest of it
-        // with it: there is no further `;` to be outside of.
-        Delim::Open(_) => self.done = true,
-        Delim::Invalid => {
-          self.done = true;
-          return Some(Err(ListError::InvalidQuotedByte));
-        }
-      }
-      let Some(parsed) = parsed else {
-        continue;
-      };
-      let parsed = match parsed {
-        // A value spanning RFC 9110 §5.2's join is well formed and merely not
-        // contiguous, so it is the one verdict here a caller may act on and
-        // keep the member — which makes it the one that may not stand in front
-        // of a parameter BEHIND the join that derives nothing at all. Every
-        // other verdict already refuses the member, and is left where the
-        // sender's own order put it.
-        Err(ListError::ValueSpansFieldLines) => Err(match self.joined {
-          Some(joined) => joined,
-          None => ListError::ValueSpansFieldLines,
-        }),
-        parsed => parsed,
-      };
-      if parsed.is_err() {
-        self.done = true;
-      }
-      return Some(parsed);
-    }
+    let (item, at, done) = scan_param_step(
+      self.params,
+      self.at,
+      self.tail,
+      self.syntax,
+      self.valueless,
+      self.joined,
+    );
+    self.at = at;
+    self.done = done;
+    item
   }
 }
 
@@ -3278,6 +3531,9 @@ pub(crate) struct ParameterisedList<'a, I, F> {
   lines: I,
   line: &'a [u8],
   at: usize,
+  /// Set whenever `line` switches to a new field line so single-line fast
+  /// paths can refresh per-line caches once per line.
+  line_fresh: bool,
   /// `lines` answered `None` once. An `Iterator` is not required to keep doing
   /// so, and RFC 9110 §5.2's value ends at the last line either way.
   exhausted: bool,
@@ -3341,7 +3597,7 @@ where
         // comma is a separator and the next line opens a new member.
         None => match self.next_line() {
           Some(next) => {
-            self.line = next;
+            self.set_line(next);
             self.at = 0;
           }
           None => {
@@ -3375,20 +3631,49 @@ where
   I: Iterator<Item = &'a [u8]>,
   F: Fn(&[u8]) -> bool,
 {
-  /// Advances past leading OWS, empty `,` elements, and spent lines, returning
-  /// the active line slice and mutable cursor offset when the walker is in its
-  /// clean single-line fast-path state.
+  /// Switches the active field line and marks it fresh for per-line caches.
   #[inline]
-  pub(crate) fn try_fast_cursor(&mut self) -> Option<(&'a [u8], &mut usize)> {
+  fn set_line(&mut self, next: &'a [u8]) {
+    self.line = next;
+    self.line_fresh = true;
+  }
+
+  /// Whether the list walk has finished and will yield no further items.
+  #[inline]
+  pub(crate) const fn is_done(&self) -> bool {
+    self.done
+  }
+
+  /// Advances past leading OWS, empty `,` elements, and spent lines, returning
+  /// `(line, at, line_fresh)` when the walker is in its clean single-line
+  /// fast-path state. `line_fresh` is `true` on the first call after switching
+  /// to a new field line.
+  #[inline(always)]
+  pub(crate) fn try_fast_cursor(&mut self) -> Option<(&'a [u8], &mut usize, bool)> {
     if self.done || self.recovering || self.unresolved {
       return None;
     }
+    if let Some(&b) = self.line.get(self.at)
+      && b != b' '
+      && b != b'\t'
+      && b != b','
+    {
+      let fresh = core::mem::replace(&mut self.line_fresh, false);
+      return Some((self.line, &mut self.at, fresh));
+    }
+    self.try_fast_cursor_advance()
+  }
+
+  /// Continuation of [`Self::try_fast_cursor`] when the cursor stands on OWS,
+  /// an empty `,` element, or the end of the current line.
+  #[inline]
+  fn try_fast_cursor_advance(&mut self) -> Option<(&'a [u8], &mut usize, bool)> {
     loop {
       self.at = skip_ows(self.line, self.at);
       match self.line.get(self.at) {
         None => match self.next_line() {
           Some(next) => {
-            self.line = next;
+            self.set_line(next);
             self.at = 0;
           }
           None => {
@@ -3397,7 +3682,10 @@ where
           }
         },
         Some(&b',') => self.at = self.at.saturating_add(1),
-        Some(_) => return Some((self.line, &mut self.at)),
+        Some(_) => {
+          let fresh = core::mem::replace(&mut self.line_fresh, false);
+          return Some((self.line, &mut self.at, fresh));
+        }
       }
     }
   }
@@ -3577,7 +3865,7 @@ where
         }
         break;
       };
-      self.line = next;
+      self.set_line(next);
       self.at = next.len();
       match scan_quoted_after_join(next, escape) {
         QuotedScan::Closed(end) => {

@@ -840,7 +840,6 @@ impl Events<'_> {
         };
         return Flow::Continue;
       }
-      #[cfg(feature = "memspan")]
       if pos == self.pos
         && let Some(need) = self.core.remaining_delimiter(current)
         && let Some(rest) = self.input.get(pos..)
@@ -966,7 +965,6 @@ impl Events<'_> {
         self.settle(pos);
         return Flow::Exhausted;
       };
-      #[cfg(feature = "memspan")]
       if scan.line == HeadLine::Text
         && let Some(rest) = self.input.get(pos..)
       {
@@ -975,7 +973,11 @@ impl Events<'_> {
         if window_len > 0
           && let Some(window) = rest.get(..window_len)
         {
-          match find_byte_inline(b'\r', window) {
+          #[cfg(feature = "memspan")]
+          let cr = find_byte_inline(b'\r', window);
+          #[cfg(not(feature = "memspan"))]
+          let cr = find_byte_swar(b'\r', window);
+          match cr {
             Some(at) => {
               let step = at.saturating_add(1);
               self.core.visit_n(step);
@@ -1090,7 +1092,6 @@ impl Events<'_> {
         };
         return Flow::Continue;
       }
-      #[cfg(feature = "memspan")]
       if pos == self.pos
         && let Some(need) = self.core.remaining_delimiter(current)
         && let Some(rest) = self.input.get(pos..)
@@ -1274,26 +1275,18 @@ impl Events<'_> {
     {
       let mut pos = self.pos;
       while let Some(rest) = self.input.get(pos..) {
-        let Some(at) = find_byte_swar(b'\r', rest) else {
+        let Some(at) = find_crlf_swar(rest) else {
           self.pos = self.input.len();
-          return false;
+          return rest.last() == Some(&b'\r');
         };
         let after_cr = pos.saturating_add(at).saturating_add(1);
-        match self.input.get(after_cr) {
-          None => {
+        match self.input.get(after_cr.saturating_add(1)) {
+          None | Some(b'-') => {
             self.pos = after_cr;
             return true;
           }
-          Some(b'\n') => match self.input.get(after_cr.saturating_add(1)) {
-            None | Some(b'-') => {
-              self.pos = after_cr;
-              return true;
-            }
-            Some(b'\r') => pos = after_cr.saturating_add(1),
-            Some(_) => pos = after_cr.saturating_add(2),
-          },
-          Some(b'\r') => pos = after_cr,
-          Some(_) => pos = after_cr.saturating_add(1),
+          Some(b'\r') => pos = after_cr.saturating_add(1),
+          Some(_) => pos = after_cr.saturating_add(2),
         }
       }
       self.pos = self.input.len();
@@ -1612,7 +1605,6 @@ impl Core {
 
   /// The bytes of the stored delimiter still needed to complete `current`,
   /// non-empty whenever `current.len < self.full(current.form)`.
-  #[cfg(feature = "memspan")]
   #[inline]
   fn remaining_delimiter(&self, current: Match) -> Option<&[u8]> {
     let full = self.full(current.form);
@@ -1719,7 +1711,7 @@ impl Core {
   }
 
   /// Counts `n` reads of part-head bytes skipped in one scan.
-  #[cfg(all(test, feature = "memspan"))]
+  #[cfg(test)]
   fn visit_n(&mut self, n: usize) {
     self.visits = self.visits.saturating_add(n);
   }
@@ -1729,7 +1721,7 @@ impl Core {
   fn visit(&mut self) {}
 
   /// Counts `n` reads of part-head bytes, which only test builds keep.
-  #[cfg(all(not(test), feature = "memspan"))]
+  #[cfg(not(test))]
   fn visit_n(&mut self, _n: usize) {}
 }
 
@@ -1975,9 +1967,27 @@ fn find_byte_inline(needle: u8, haystack: &[u8]) -> Option<usize> {
   find_byte_swar(needle, haystack)
 }
 
-/// Enter-once SIMD loop stepping over false-positive CRs inside a single
-/// dispatched `memspan` region without per-CR tier dispatch or cross-feature
-/// calls.
+/// Two-byte pair search kernel for compile-time baseline SIMD dispatch.
+#[cfg(feature = "memspan")]
+struct FindPairBaseline<'a> {
+  first: u8,
+  second: u8,
+  haystack: &'a [u8],
+}
+
+#[cfg(feature = "memspan")]
+impl memspan::WithTier for FindPairBaseline<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: memspan::Scanner>(self, scan: S) -> Option<usize> {
+    scan.skip_until_pair(self.haystack, self.first, self.second)
+  }
+}
+
+/// Enter-once SIMD loop locating the next `b"\r\n"` that may still begin
+/// `CRLF --boundary` inside a single dispatched `memspan` region without
+/// stopping on lone CRs in binary payloads.
 #[cfg(feature = "memspan")]
 struct SkipToCr<'a> {
   input: &'a [u8],
@@ -1993,32 +2003,22 @@ impl memspan::WithTier for SkipToCr<'_> {
     let input = self.input;
     let mut pos = self.pos;
     while let Some(rest) = input.get(pos..) {
-      let at = if rest.len() < 16 {
-        find_byte_swar(b'\r', rest)
+      let at = if rest.len() < 17 {
+        find_crlf_swar(rest)
       } else {
-        scan.skip_until(rest, b'\r')
+        scan.skip_until_pair(rest, b'\r', b'\n')
       };
       let Some(at) = at else {
-        return (input.len(), false);
+        // Preserve a lone trailing CR at the end of a chunk so a delimiter
+        // split across `\r|\n--boundary` is carried across feeds.
+        return (input.len(), rest.last() == Some(&b'\r'));
       };
-      let mut after_cr = pos.saturating_add(at).saturating_add(1);
-      loop {
-        match input.get(after_cr) {
-          None => return (after_cr, true),
-          Some(b'\n') => match input.get(after_cr.saturating_add(1)) {
-            None | Some(b'-') => return (after_cr, true),
-            Some(b'\r') => after_cr = after_cr.saturating_add(2),
-            Some(_) => {
-              pos = after_cr.saturating_add(2);
-              break;
-            }
-          },
-          Some(b'\r') => after_cr = after_cr.saturating_add(1),
-          Some(_) => {
-            pos = after_cr.saturating_add(1);
-            break;
-          }
-        }
+      // `input[pos + at] == b'\r'` and `input[pos + at + 1] == b'\n'`.
+      let after_cr = pos.saturating_add(at).saturating_add(1);
+      match input.get(after_cr.saturating_add(1)) {
+        None | Some(b'-') => return (after_cr, true),
+        Some(b'\r') => pos = after_cr.saturating_add(1),
+        Some(_) => pos = after_cr.saturating_add(2),
       }
     }
     (input.len(), false)
@@ -2037,41 +2037,31 @@ fn skip_to_cr_memspan_cold(input: &[u8], pos: usize, tier: memspan::Tier) -> (us
 /// Moves from `pos` just past the next CR in `input` that may still begin
 /// `CRLF --boundary`, entering `tier`'s SIMD region once for the whole scan.
 ///
-/// False-positive CRs are stepped over inside the dispatched region, so a long
-/// binary part pays one dispatch and zero per-CR cross-feature calls however
-/// many CRs its content holds.
+/// Adjacent `b"\r\n"` pair scanning skips lone CR bytes inside the dispatched
+/// region, so a long binary part pays one dispatch and stops only on CRLFs.
 #[cfg(feature = "memspan")]
 #[inline(never)]
 fn skip_to_cr_memspan(input: &[u8], pos: usize, tier: memspan::Tier) -> (usize, bool) {
   tier.dispatch(SkipToCr { input, pos })
 }
 
-/// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
-/// the CR search with [`find_byte_inline`].
+/// Returns the byte offset of the first `b"\r\n"` in `haystack`, using
+/// compile-time baseline SIMD pair scanning via `memspan` for slices of at
+/// least 17 bytes and borrow-free 64-bit SWAR below.
 #[cfg(feature = "memspan")]
 #[inline]
 fn find_crlf_inline(haystack: &[u8]) -> Option<usize> {
-  let mut pos = 0usize;
-  while let Some(rest) = haystack.get(pos..) {
-    let at = find_byte_inline(b'\r', rest)?;
-    let mut cr = pos.saturating_add(at);
-    loop {
-      let after = cr.saturating_add(1);
-      match haystack.get(after) {
-        Some(b'\n') => return Some(cr),
-        Some(b'\r') => cr = after,
-        Some(_) => {
-          pos = after.saturating_add(1);
-          break;
-        }
-        None => return None,
-      }
-    }
+  if haystack.len() >= 17 {
+    return memspan::Tier::baseline().dispatch(FindPairBaseline {
+      first: b'\r',
+      second: b'\n',
+      haystack,
+    });
   }
-  None
+  find_crlf_swar(haystack)
 }
 
-/// Enter-once SIMD loop locating the first `b"\r\n"` inside a single
+/// Enter-once SIMD pair search locating the first `b"\r\n"` inside a single
 /// dispatched `memspan` region.
 #[cfg(feature = "memspan")]
 struct FindCrlf<'a> {
@@ -2084,29 +2074,7 @@ impl memspan::WithTier for FindCrlf<'_> {
 
   #[inline(always)]
   fn call<S: memspan::Scanner>(self, scan: S) -> Option<usize> {
-    let haystack = self.haystack;
-    let mut pos = 0usize;
-    while let Some(rest) = haystack.get(pos..) {
-      let at = if rest.len() < 16 {
-        find_byte_swar(b'\r', rest)?
-      } else {
-        scan.skip_until(rest, b'\r')?
-      };
-      let mut cr = pos.saturating_add(at);
-      loop {
-        let after = cr.saturating_add(1);
-        match haystack.get(after) {
-          Some(b'\n') => return Some(cr),
-          Some(b'\r') => cr = after,
-          Some(_) => {
-            pos = after.saturating_add(1);
-            break;
-          }
-          None => return None,
-        }
-      }
-    }
-    None
+    scan.skip_until_pair(self.haystack, b'\r', b'\n')
   }
 }
 
@@ -2180,22 +2148,45 @@ fn find_byte_swar(needle: u8, haystack: &[u8]) -> Option<usize> {
   None
 }
 
-/// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
-/// the CR search with [`find_byte_swar`].
-#[cfg(not(feature = "memspan"))]
+/// Exact per-lane byte equality mask: bit `8*k + 7` is set iff byte `k` of
+/// `word` equals `splat`'s byte `k`, with zero cross-lane carry or borrow.
+#[inline(always)]
+const fn eq_mask_exact(word: u64, splat: u64) -> u64 {
+  const LO_7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+  const HI: u64 = 0x8080_8080_8080_8080;
+  let x = word ^ splat;
+  !(((x & LO_7).wrapping_add(LO_7)) | x) & HI
+}
+
+/// Returns the byte offset of the first `b"\r\n"` in `haystack`, scanning 8
+/// bytes at a time via borrow-free 64-bit SWAR pair detection so lone `\r`
+/// bytes in binary payloads do not break out of the chunk loop.
 #[inline]
 fn find_crlf_swar(haystack: &[u8]) -> Option<usize> {
-  let mut pos = 0usize;
-  while let Some(rest) = haystack.get(pos..) {
-    let at = find_byte_swar(b'\r', rest)?;
-    let cr = pos.saturating_add(at);
-    let after = cr.saturating_add(1);
-    match haystack.get(after) {
-      Some(b'\n') => return Some(cr),
-      Some(b'\r') => pos = after,
-      Some(_) => pos = after.saturating_add(1),
-      None => return None,
+  const CR: u64 = u64::from_le_bytes([b'\r'; 8]);
+  const LF: u64 = u64::from_le_bytes([b'\n'; 8]);
+
+  let (chunks, tail) = haystack.as_chunks::<8>();
+  let mut offset = 0usize;
+  let mut prev_cr = 0u64;
+  for chunk in chunks {
+    let word = u64::from_le_bytes(*chunk);
+    let cr = eq_mask_exact(word, CR);
+    let lf = eq_mask_exact(word, LF);
+    let pair_at_lf = ((cr << 8) | prev_cr) & lf;
+    if pair_at_lf != 0 {
+      let lf_lane = usize::try_from(pair_at_lf.trailing_zeros() >> 3).unwrap_or(0);
+      return Some(offset.saturating_add(lf_lane).saturating_sub(1));
     }
+    prev_cr = cr >> 56;
+    offset = offset.saturating_add(8);
+  }
+  let mut carry_cr = prev_cr != 0;
+  for (i, &b) in tail.iter().enumerate() {
+    if carry_cr && b == b'\n' {
+      return Some(offset.saturating_add(i).saturating_sub(1));
+    }
+    carry_cr = b == b'\r';
   }
   None
 }

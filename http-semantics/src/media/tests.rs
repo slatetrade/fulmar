@@ -1917,6 +1917,7 @@ fn media_type_fused_singleton_bare_commas_and_precedence() {
 /// the bare `no_std` tier has neither an allocator nor the `alloc as std` alias.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 mod heap {
+  use crate::grammar::ParamValue;
   use crate::media::*;
   use std::vec::Vec;
 
@@ -1954,5 +1955,133 @@ mod heap {
       let names = r.params().map(|p| p.expect("ok").0).collect::<Vec<_>>();
       assert_eq!(names, [b"level".as_slice()], "{:?}", line);
     }
+  }
+
+  #[test]
+  fn fast_inline_and_tail_params_preserve_order_and_edge_cases() {
+    // 0, 1, 2, 3, and 4 parameters on `media_type` including empty quotes,
+    // escapes, empty `;` slots, and `obs-text` inside a quoted value.
+    let mt = media_type(b"text/plain;; a=\"\"; b=\"x\\\"y\x80\"; c=three; d=four; ;")
+      .expect("valid media type");
+    assert_eq!((mt.ty(), mt.subtype()), ("text", "plain"));
+    let got: Vec<(&[u8], bool, &[u8])> = mt
+      .params()
+      .map(|p| match p.expect("ok") {
+        (n, ParamValue::Token(v)) => (n, false, v),
+        (n, ParamValue::Quoted(v)) => (n, true, v),
+        _ => panic!("unexpected ParamValue"),
+      })
+      .collect();
+    assert_eq!(
+      got,
+      [
+        (b"a".as_slice(), true, b"".as_slice()),
+        (b"b".as_slice(), true, b"x\\\"y\x80".as_slice()),
+        (b"c".as_slice(), false, b"three".as_slice()),
+        (b"d".as_slice(), false, b"four".as_slice()),
+      ]
+    );
+
+    // Mixed `q` before, between, and after 3+ non-`q` params in `accept`,
+    // plus `obs-text` on the same Accept line (falls back from line-wide UTF-8).
+    let line = b"text/html; a=1; q=0.2; b=\"x,y\x80\"; c=3; Q=0.75; d=4, \
+      application/json; q=0.; v=1, \
+      */*; q=1.000";
+    let ranges: Vec<_> = accept([line.as_slice()])
+      .map(|r| r.expect("valid range"))
+      .collect();
+    assert_eq!(ranges.len(), 3);
+    assert_eq!(
+      (ranges[0].ty(), ranges[0].subtype()),
+      (Some("text"), Some("html"))
+    );
+    assert_eq!(ranges[0].weight(), Weight(750));
+    let p0: Vec<&[u8]> = ranges[0].params().map(|p| p.expect("ok").0).collect();
+    assert_eq!(
+      p0,
+      [
+        b"a".as_slice(),
+        b"b".as_slice(),
+        b"c".as_slice(),
+        b"d".as_slice()
+      ]
+    );
+    assert_eq!(ranges[1].weight(), Weight::ZERO);
+    let p1: Vec<&[u8]> = ranges[1].params().map(|p| p.expect("ok").0).collect();
+    assert_eq!(p1, [b"v".as_slice()]);
+    assert_eq!((ranges[2].ty(), ranges[2].subtype()), (None, None));
+    assert_eq!(ranges[2].weight(), Weight::ONE);
+    assert_eq!(ranges[2].params().count(), 0);
+
+    // Inline first-parameter fast path into `try_media_params_rest` (2+ params
+    // and trailing `;`) as well as empty `;` with trailing OWS.
+    let multi = media_type(b"text/plain; a=1; b=\"two\"; c=3; d=4;").expect("valid multi");
+    let multi_names: Vec<&[u8]> = multi.params().map(|p| p.expect("ok").0).collect();
+    assert_eq!(
+      multi_names,
+      [
+        b"a".as_slice(),
+        b"b".as_slice(),
+        b"c".as_slice(),
+        b"d".as_slice()
+      ]
+    );
+    assert_eq!(
+      media_type(b"text/plain; a=1;")
+        .expect("trailing semi")
+        .params()
+        .count(),
+      1
+    );
+    assert_eq!(
+      media_type(b"text/plain;  ")
+        .expect("empty semi ows")
+        .params()
+        .count(),
+      0
+    );
+
+    // Slow-path `range_from` (triggered by quoted `q="0.6"`) uses unindexed
+    // `MediaRangeParams` + `scan_validated_param_skip_q` and must still skip
+    // quoted `q` while preserving order of surrounding parameters.
+    let quoted_q = accept([b"text/html; a=1; q=\"0.6\"; b=\"two\"".as_slice()])
+      .next()
+      .expect("one range")
+      .expect("valid range");
+    assert_eq!(quoted_q.weight(), Weight(600));
+    let qp: Vec<(&[u8], bool, &[u8])> = quoted_q
+      .params()
+      .map(|p| match p.expect("ok") {
+        (n, ParamValue::Token(v)) => (n, false, v),
+        (n, ParamValue::Quoted(v)) => (n, true, v),
+        _ => panic!("unexpected ParamValue"),
+      })
+      .collect();
+    assert_eq!(
+      qp,
+      [
+        (b"a".as_slice(), false, b"1".as_slice()),
+        (b"b".as_slice(), true, b"two".as_slice()),
+      ]
+    );
+
+    // Parameter slice longer than `FAST_MAX_LEN` (> 65534 bytes) falls back
+    // cleanly from inline `u16` spans without truncating or panicking.
+    let mut huge = Vec::with_capacity(70_000);
+    huge.extend_from_slice(b"text/plain; a=\"");
+    huge.resize(huge.len() + 66_000, b'x');
+    huge.extend_from_slice(b"\"; b=end");
+    let big_mt = media_type(&huge).expect("valid huge media type");
+    let big_params: Vec<(&[u8], usize)> = big_mt
+      .params()
+      .map(|p| match p.expect("ok") {
+        (n, ParamValue::Quoted(v)) | (n, ParamValue::Token(v)) => (n, v.len()),
+        _ => panic!("unexpected ParamValue"),
+      })
+      .collect();
+    assert_eq!(
+      big_params,
+      [(b"a".as_slice(), 66_000), (b"b".as_slice(), 3)]
+    );
   }
 }
