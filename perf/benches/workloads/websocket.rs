@@ -14,6 +14,11 @@
 //!   size), and `ws_recv_binary_*` the binary block, tiled.
 //! - `ws_send_*` is a client writing frames: it copies each payload behind the header and masks
 //!   it with a fresh key.
+//! - `ws_send_in_place_binary_*` is a client framing binary payloads in place with leading
+//!   headroom (zero payload copy, fresh mask key per frame).
+//! - `ws_send_in_place_text_*` is a server framing ASCII text payloads in place with leading
+//!   headroom (zero payload copy, UTF-8 validated, unmasked so the staged text stays valid across
+//!   iterations).
 //!
 //! The client draws its keys from a fixed xorshift stream: every frame gets its own key, as a
 //! client must give it, and both sides of a comparison draw the same ones.
@@ -80,6 +85,14 @@ pub(super) fn send_text<const SIZE: usize>(n: usize, region: &mut Region<'_>) {
 
 pub(super) fn send_binary<const SIZE: usize>(n: usize, region: &mut Region<'_>) {
   send(Payload::Binary, SIZE, n, region);
+}
+
+pub(super) fn send_in_place_text<const SIZE: usize>(n: usize, region: &mut Region<'_>) {
+  send_in_place_server_text(SIZE, n, region);
+}
+
+pub(super) fn send_in_place_binary<const SIZE: usize>(n: usize, region: &mut Region<'_>) {
+  send_in_place_client_binary(SIZE, n, region);
 }
 
 pub(super) fn inflate(n: usize, region: &mut Region<'_>) {
@@ -156,6 +169,107 @@ fn send(kind: Payload, size: usize, n: usize, region: &mut Region<'_>) {
     let mut written = 0;
     for _ in 0..n {
       written += write_message(&mut sender, black_box(message), &mut out);
+    }
+    black_box(written);
+  });
+}
+
+/// Fallback for `ci/perf` A/B builds against a merge-base that predates
+/// `Connection::encode_{binary,text}_in_place`. On HEAD, Rust inherent method
+/// resolution selects `Connection`'s real in-place encoders; on the merge-base,
+/// this trait emulates them via `prepare_{binary,text}` + header copy so both
+/// sides compile and every W6 row is measured.
+trait InPlaceCompat {
+  fn encode_binary_in_place(
+    &mut self,
+    buf: &mut [u8],
+    payload: std::ops::Range<usize>,
+  ) -> Result<std::ops::Range<usize>, websocket_proto::connection::EncodeError>;
+
+  fn encode_text_in_place(
+    &mut self,
+    buf: &mut [u8],
+    payload: std::ops::Range<usize>,
+  ) -> Result<std::ops::Range<usize>, websocket_proto::connection::EncodeError>;
+}
+
+impl<Ro: Role> InPlaceCompat for Connection<Tick, Ro> {
+  fn encode_binary_in_place(
+    &mut self,
+    buf: &mut [u8],
+    payload: std::ops::Range<usize>,
+  ) -> Result<std::ops::Range<usize>, websocket_proto::connection::EncodeError> {
+    let payload_offset = payload.start;
+    let payload_end = payload.end;
+    let header = self.prepare_binary(&mut buf[payload])?;
+    let h = header.as_slice();
+    let start = payload_offset - h.len();
+    buf[start..payload_offset].copy_from_slice(h);
+    Ok(start..payload_end)
+  }
+
+  fn encode_text_in_place(
+    &mut self,
+    buf: &mut [u8],
+    payload: std::ops::Range<usize>,
+  ) -> Result<std::ops::Range<usize>, websocket_proto::connection::EncodeError> {
+    let payload_offset = payload.start;
+    let payload_end = payload.end;
+    let header = self.prepare_text(&mut buf[payload])?;
+    let h = header.as_slice();
+    let start = payload_offset - h.len();
+    buf[start..payload_offset].copy_from_slice(h);
+    Ok(start..payload_end)
+  }
+}
+
+fn send_in_place_client_binary(size: usize, n: usize, region: &mut Region<'_>) {
+  let payload = payload(Payload::Binary, size);
+  let end = HEADER + payload.len();
+  let mut buf = vec![0u8; end];
+  buf[HEADER..end].copy_from_slice(&payload);
+  let mut sender = client(&Negotiated::none());
+  let warm = sender
+    .encode_binary_in_place(&mut buf, HEADER..end)
+    .expect("a perf frame fits its headroom");
+  assert_eq!(warm.end, end);
+  assert!(
+    warm.len() > payload.len(),
+    "a frame is its header and its payload"
+  );
+  region(&mut || {
+    let mut written = 0;
+    for _ in 0..n {
+      let range = sender
+        .encode_binary_in_place(black_box(&mut buf), HEADER..end)
+        .expect("a perf frame fits its headroom");
+      written += range.len();
+    }
+    black_box(written);
+  });
+}
+
+fn send_in_place_server_text(size: usize, n: usize, region: &mut Region<'_>) {
+  let payload = payload(Payload::Ascii, size);
+  let end = HEADER + payload.len();
+  let mut buf = vec![0u8; end];
+  buf[HEADER..end].copy_from_slice(&payload);
+  let mut sender = server(&Negotiated::none());
+  let warm = sender
+    .encode_text_in_place(&mut buf, HEADER..end)
+    .expect("a perf frame fits its headroom");
+  assert_eq!(warm.end, end);
+  assert!(
+    warm.len() > payload.len(),
+    "a frame is its header and its payload"
+  );
+  region(&mut || {
+    let mut written = 0;
+    for _ in 0..n {
+      let range = sender
+        .encode_text_in_place(black_box(&mut buf), HEADER..end)
+        .expect("a perf frame fits its headroom");
+      written += range.len();
     }
     black_box(written);
   });
