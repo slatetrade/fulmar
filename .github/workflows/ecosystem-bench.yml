@@ -278,6 +278,10 @@ jobs:
         include:
           - os: ubuntu-24.04-arm
             label: linux-aarch64
+          - os: ubuntu-24.04-arm
+            label: linux-aarch64-2
+          - os: ubuntu-24.04-arm
+            label: linux-aarch64-3
           - os: macos-latest
             label: macos-aarch64
     runs-on: ${{ matrix.os }}
@@ -440,6 +444,8 @@ jobs:
               x86_64-5=linux/x86_64 \
               x86_64-6=linux/x86_64 \
               aarch64-linux-aarch64=linux/aarch64 \
+              aarch64-linux-aarch64-2=linux/aarch64 \
+              aarch64-linux-aarch64-3=linux/aarch64 \
               aarch64-macos-aarch64=macos/aarch64 \
             --json "${files[@]}" \
             --out-md report/ecosystem-bench-summary.md \
