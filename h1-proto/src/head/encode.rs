@@ -622,7 +622,7 @@ fn copy_bytes_fast(dst: &mut [u8], src: &[u8]) -> bool {
 
 /// Writes all pre-validated field lines in `slice` into `rest` with one
 /// dominating length check per line, returning the remaining unwritten tail.
-#[inline]
+#[inline(always)]
 fn write_header_slice<'a>(slice: HeaderSlice<'_>, rest: &'a mut [u8]) -> Option<&'a mut [u8]> {
   let written = match slice.0 {
     HeaderSliceInner::Bytes(pairs) => unchecked::write_header_slice_bytes(pairs, rest)?,

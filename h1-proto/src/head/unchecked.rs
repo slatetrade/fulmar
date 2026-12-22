@@ -42,7 +42,7 @@ const LF_SPLAT: u64 = 0x0A0A_0A0A_0A0A_0A0A;
 /// (`0x20..=0x7F`) can belong to any of the three classes.
 const NIBBLE_HI_LUT: [u8; 16] = [0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0];
 
-/// Builds one low-nibble entry for [`build_nibble_lo_lut!`] without slice
+/// Builds one low-nibble entry for `build_nibble_lo_lut!` without slice
 /// indexing.
 macro_rules! nibble_lo_byte {
   ($pred:path, $lo:expr) => {{
@@ -2619,6 +2619,22 @@ const COLON_SP_U16_LE: u16 = u16::from_le_bytes(*b": ");
 /// Little-endian 2-byte constant for `"\r\n"`.
 const CRLF_U16_LE: u16 = u16::from_le_bytes(*b"\r\n");
 
+/// Outlined bulk copy for rare header names or values exceeding 64 bytes so
+/// the inline `<= 64`-byte header loop stays free of call spills.
+///
+/// # Safety
+///
+/// `src` must be valid for `len` byte reads, `dst` must be valid for `len`
+/// byte writes, and `src..src+len` must not overlap `dst..dst+len`.
+#[cold]
+#[inline(never)]
+unsafe fn copy_large_cold(dst: *mut u8, src: *const u8, len: usize) {
+  // SAFETY: Caller guarantees disjoint `src` and `dst` valid for `len` bytes.
+  unsafe {
+    core::ptr::copy_nonoverlapping(src, dst, len);
+  }
+}
+
 /// Inline non-overlapping byte copy optimized for short HTTP field names and
 /// values (`0..=64` bytes), using overlapping fixed-width transfers to avoid
 /// per-field `memcpy` PLT calls while staying link-provably panic-free.
@@ -2676,7 +2692,7 @@ unsafe fn copy_small_unchecked(dst: *mut u8, src: *const u8, len: usize) {
   } else {
     // SAFETY: Caller guarantees disjoint `src` and `dst` valid for `len` bytes.
     unsafe {
-      core::ptr::copy_nonoverlapping(src, dst, len);
+      copy_large_cold(dst, src, len);
     }
   }
 }
@@ -2717,23 +2733,27 @@ impl OutboundPair for (&str, &str) {
 /// `None` if `dst` is too short.
 #[inline(always)]
 fn write_header_slice_impl<P: OutboundPair>(pairs: &[P], dst: &mut [u8]) -> Option<usize> {
-  let base = dst.as_mut_ptr();
-  let mut p = base;
-  // SAFETY: `dst.len()` is the exact byte length of `dst`.
-  let end = unsafe { base.add(dst.len()) };
+  let orig_len = dst.len();
+  let mut p = dst.as_mut_ptr();
+  let mut rem = orig_len;
   for pair in pairs {
     let name = pair.name_bytes();
     let value = pair.value_bytes();
     let nl = name.len();
     let vl = value.len();
-    let line_len = nl.checked_add(vl)?.checked_add(4)?;
-    // SAFETY: `base <= p <= end`, all derived from `dst`.
-    let rem = unsafe { end.offset_from_unsigned(p) };
-    if line_len > rem {
+    if rem < 4 {
       return None;
     }
-    // SAFETY: `line_len = nl + 2 + vl + 2 <= rem`, so `p..p+line_len` lies
-    // within `dst` (unique `&mut [u8]`, hence disjoint from `name` and `value`).
+    let rem4 = rem.wrapping_sub(4);
+    // Every Rust slice has `len <= isize::MAX`, so `nl + vl <= usize::MAX - 1`
+    // cannot wrap `usize`.
+    let nv = nl.wrapping_add(vl);
+    if nv > rem4 {
+      return None;
+    }
+    rem = rem4.wrapping_sub(nv);
+    // SAFETY: `nv + 4 <= old rem`, so `p..p + nl + 2 + vl + 2` lies within
+    // `dst` (unique `&mut [u8]`, hence disjoint from `name` and `value`).
     unsafe {
       copy_small_unchecked(p, name.as_ptr(), nl);
       p.add(nl)
@@ -2745,16 +2765,15 @@ fn write_header_slice_impl<P: OutboundPair>(pairs: &[P], dst: &mut [u8]) -> Opti
         .add(vl)
         .cast::<u16>()
         .write_unaligned(CRLF_U16_LE.to_le());
-      p = p.add(line_len);
+      p = val_dst.add(vl.wrapping_add(2));
     }
   }
-  // SAFETY: `base <= p <= end`, both derived from `dst`.
-  Some(unsafe { p.offset_from_unsigned(base) })
+  Some(orig_len.wrapping_sub(rem))
 }
 
 /// Writes pre-validated byte-valued outbound header pairs into `dst`, returning
 /// the total bytes written or `None` if `dst` cannot hold all field lines.
-#[inline]
+#[inline(always)]
 pub(crate) fn write_header_slice_bytes(pairs: &[(&str, &[u8])], dst: &mut [u8]) -> Option<usize> {
   write_header_slice_impl(pairs, dst)
 }
@@ -2762,7 +2781,7 @@ pub(crate) fn write_header_slice_bytes(pairs: &[(&str, &[u8])], dst: &mut [u8]) 
 /// Writes pre-validated string-valued outbound header pairs into `dst`,
 /// returning the total bytes written or `None` if `dst` cannot hold all field
 /// lines.
-#[inline]
+#[inline(always)]
 pub(crate) fn write_header_slice_str(pairs: &[(&str, &str)], dst: &mut [u8]) -> Option<usize> {
   write_header_slice_impl(pairs, dst)
 }
@@ -9805,7 +9824,7 @@ mod simd_swar {
 /// # Safety
 ///
 /// `cur <= end` and `cur..end` must be a valid readable byte range.
-#[inline(always)]
+#[inline(never)]
 unsafe fn scan_origin_fast_simd(cur: *const u8, end: *const u8) -> *const u8 {
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
   {
@@ -9860,7 +9879,7 @@ unsafe fn scan_origin_fast_simd(cur: *const u8, end: *const u8) -> *const u8 {
 /// # Safety
 ///
 /// `ptr..ptr+len` must lie within readable range `ptr..end`.
-#[inline(always)]
+#[inline(never)]
 unsafe fn validate_simple_host_simd(ptr: *const u8, len: usize, end: *const u8) -> bool {
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
   {
