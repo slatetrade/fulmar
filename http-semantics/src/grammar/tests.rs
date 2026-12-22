@@ -3593,6 +3593,7 @@ fn check_one(value: &[u8]) -> (u64, u64, u64) {
 // A's alphabet spells to seven bytes and at every offset a close could stand
 // at.
 #[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
 fn a_joined_refusal_leaves_the_cursor_where_no_member_opens() {
   const ALPHA: &[u8] = b"t;=\",";
   const LONGEST: usize = 7;
