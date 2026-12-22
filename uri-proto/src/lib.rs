@@ -1,4 +1,7 @@
 #![doc = include_str!("../README.md")]
+#![doc(
+  html_logo_url = "https://raw.githubusercontent.com/slatetrade/fulmar/main/art/logo-slate.png"
+)]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -42,7 +45,9 @@ pub use endpoint::{
   Joined, RequestTarget, Scheme,
 };
 pub use error::{BufferTooSmall, UriError, UriErrorKind};
-pub use uri::{Authority, Host, PortTooLarge, Uri, UriRef};
+pub use uri::{
+  Authority, Host, NormalizeError, NormalizeMode, PortTooLarge, ResolveError, Uri, UriRef,
+};
 
 // Test-only: the fixed-buffer formatter the `Debug` redaction tests share. It
 // allocates nothing, so those tests run on the bare `no_std` tier as well.

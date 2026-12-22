@@ -2,8 +2,8 @@
 
 use proptest::prelude::*;
 use uri_proto::{
-  Authority, BaseEndpoint, BufferTooSmall, DefaultPort, Endpoint, Host, PortTooLarge, Uri, UriRef,
-  pct, validate,
+  Authority, BaseEndpoint, BufferTooSmall, DefaultPort, Endpoint, Host, NormalizeError,
+  NormalizeMode, PortTooLarge, ResolveError, Uri, UriRef, pct, validate,
 };
 
 fn is_borrowed_from(whole: &str, part: &str) -> bool {
@@ -779,6 +779,724 @@ proptest! {
       let jcow = jrt.to_cow();
       assert_eq!(jcow.as_ref(), jrt.to_string().as_str());
       assert_eq!(matches!(jcow, Cow::Borrowed(_)), jrt.as_str().is_some());
+    }
+  }
+}
+
+fn rfc_remove_dot_segments(path: &str) -> String {
+  let mut inp = String::from(path);
+  let mut out = String::new();
+  while !inp.is_empty() {
+    if let Some(rest) = inp.strip_prefix("../") {
+      inp = String::from(rest);
+    } else if let Some(rest) = inp.strip_prefix("./") {
+      inp = String::from(rest);
+    } else if let Some(rest) = inp.strip_prefix("/./") {
+      inp = format!("/{rest}");
+    } else if inp == "/." {
+      inp = String::from("/");
+    } else if let Some(rest) = inp.strip_prefix("/../") {
+      inp = format!("/{rest}");
+      match out.rfind('/') {
+        Some(k) => out.truncate(k),
+        None => out.clear(),
+      }
+    } else if inp == "/.." {
+      inp = String::from("/");
+      match out.rfind('/') {
+        Some(k) => out.truncate(k),
+        None => out.clear(),
+      }
+    } else if inp == "." || inp == ".." {
+      inp.clear();
+    } else {
+      let start = usize::from(inp.starts_with('/'));
+      let k = inp[start..].find('/').map_or(inp.len(), |off| start + off);
+      out.push_str(&inp[..k]);
+      inp.drain(..k);
+    }
+  }
+  out
+}
+
+fn rfc_merge(base_has_auth: bool, base_path: &str, r_path: &str) -> String {
+  if base_has_auth && base_path.is_empty() {
+    format!("/{r_path}")
+  } else if let Some(k) = base_path.rfind('/') {
+    format!("{}{r_path}", &base_path[..=k])
+  } else {
+    String::from(r_path)
+  }
+}
+
+fn model_resolve(base: Uri<'_>, r: UriRef<'_>) -> Result<String, ResolveError> {
+  let b_auth = base.authority().map(|a| a.as_str());
+  let (t_scheme, t_auth, t_path, t_query) = if let Some(rs) = r.scheme() {
+    (
+      rs,
+      r.authority().map(|a| a.as_str()),
+      rfc_remove_dot_segments(r.path()),
+      r.query(),
+    )
+  } else if let Some(ra) = r.authority() {
+    (
+      base.scheme(),
+      Some(ra.as_str()),
+      rfc_remove_dot_segments(r.path()),
+      r.query(),
+    )
+  } else {
+    let rp = r.path();
+    let (tp, tq) = if rp.is_empty() {
+      (
+        String::from(base.path()),
+        r.query().or_else(|| base.query()),
+      )
+    } else if rp.starts_with('/') {
+      (rfc_remove_dot_segments(rp), r.query())
+    } else {
+      let merged = rfc_merge(b_auth.is_some(), base.path(), rp);
+      (rfc_remove_dot_segments(&merged), r.query())
+    };
+    (base.scheme(), b_auth, tp, tq)
+  };
+  let t_frag = r.fragment();
+
+  if t_auth.is_none() && t_path.starts_with("//") {
+    return Err(ResolveError::AuthoritylessDoubleSlash);
+  }
+
+  let mut out = String::new();
+  out.push_str(t_scheme);
+  out.push(':');
+  if let Some(a) = t_auth {
+    out.push_str("//");
+    out.push_str(a);
+  }
+  out.push_str(&t_path);
+  if let Some(q) = t_query {
+    out.push('?');
+    out.push_str(q);
+  }
+  if let Some(f) = t_frag {
+    out.push('#');
+    out.push_str(f);
+  }
+  Ok(out)
+}
+
+fn dot_path_strategy(leading_slash: bool) -> impl Strategy<Value = String> {
+  (
+    Just(leading_slash),
+    prop::collection::vec(
+      prop_oneof![
+        2 => Just(".".to_string()),
+        2 => Just("..".to_string()),
+        1 => Just("".to_string()),
+        2 => Just("a".to_string()),
+        1 => Just("%2e".to_string()),
+        1 => Just("g;x".to_string()),
+      ],
+      0..=5,
+    ),
+  )
+    .prop_map(|(lead, segs)| {
+      let mut out = String::new();
+      if lead {
+        out.push('/');
+      }
+      out.push_str(&segs.join("/"));
+      out
+    })
+}
+
+fn resolve_base_strategy() -> impl Strategy<Value = String> {
+  prop_oneof![
+    (
+      prop::sample::select(["http", "https", "s", "HTTP"].as_slice()),
+      prop::option::of(authority_strategy()),
+      prop_oneof![dot_path_strategy(true), dot_path_strategy(false)],
+      prop::option::of(pct_str_strategy(b"abc019/?=", 6)),
+      prop::option::of(pct_str_strategy(b"abc019/?", 4)),
+    )
+      .prop_map(|(scheme, auth, path, query, frag)| {
+        let mut out = format!("{scheme}:");
+        if let Some(a) = auth {
+          out.push_str("//");
+          out.push_str(&a);
+          if !path.is_empty() && !path.starts_with('/') {
+            out.push('/');
+          }
+        }
+        out.push_str(&path);
+        if let Some(q) = query {
+          out.push('?');
+          out.push_str(&q);
+        }
+        if let Some(f) = frag {
+          out.push('#');
+          out.push_str(&f);
+        }
+        out
+      }),
+    uri_like_strategy(),
+  ]
+}
+
+fn resolve_ref_strategy() -> impl Strategy<Value = String> {
+  prop_oneof![
+    (
+      prop::option::of(prop::sample::select(["http", "x", "s"].as_slice())),
+      prop::option::of(authority_strategy()),
+      prop_oneof![dot_path_strategy(true), dot_path_strategy(false)],
+      prop::option::of(pct_str_strategy(b"abc019/?=", 6)),
+      prop::option::of(pct_str_strategy(b"abc019/?", 4)),
+    )
+      .prop_map(|(scheme, auth, path, query, frag)| {
+        let mut out = String::new();
+        if let Some(s) = scheme {
+          out.push_str(s);
+          out.push(':');
+        }
+        if let Some(a) = auth {
+          out.push_str("//");
+          out.push_str(&a);
+          if !path.is_empty() && !path.starts_with('/') {
+            out.push('/');
+          }
+        }
+        out.push_str(&path);
+        if let Some(q) = query {
+          out.push('?');
+          out.push_str(&q);
+        }
+        if let Some(f) = frag {
+          out.push('#');
+          out.push_str(&f);
+        }
+        out
+      }),
+    uri_like_strategy(),
+  ]
+}
+
+proptest! {
+  #![proptest_config(ProptestConfig {
+    failure_persistence: None,
+    ..ProptestConfig::default()
+  })]
+
+  #[test]
+  fn r5_resolve_into_matches_rfc_model_and_preserves_uri_invariants(
+    base_str in resolve_base_strategy(),
+    ref_str in resolve_ref_strategy(),
+  ) {
+    let Ok(base) = Uri::parse(&base_str) else {
+      return Ok(());
+    };
+    let Ok(ref_) = UriRef::parse(&ref_str) else {
+      return Ok(());
+    };
+
+    let want = model_resolve(base, ref_);
+    let max_len = base.resolved_max_len(ref_);
+
+    for fill in [0x00u8, b'/'] {
+      let mut out = vec![fill; max_len];
+      match (base.resolve_into(ref_, &mut out), &want) {
+        (Ok(u), Ok(want_str)) => {
+          prop_assert_eq!(u.as_str(), want_str.as_str());
+          prop_assert!(u.as_str().len() <= max_len);
+          check_uri_invariants(u.as_str(), u);
+
+          let reparsed = Uri::parse(u.as_str()).expect("resolved URI re-parses");
+          prop_assert_eq!(u.scheme(), reparsed.scheme());
+          prop_assert_eq!(u.path(), reparsed.path());
+          prop_assert_eq!(u.query(), reparsed.query());
+          prop_assert_eq!(u.fragment(), reparsed.fragment());
+          match (u.authority(), reparsed.authority()) {
+            (Some(a), Some(b)) => {
+              prop_assert_eq!(a.userinfo(), b.userinfo());
+              prop_assert_eq!(a.host_str(), b.host_str());
+              prop_assert_eq!(a.port_str(), b.port_str());
+              prop_assert_eq!(a.port(), b.port());
+              let same_variant = matches!(
+                (a.host(), b.host()),
+                (Host::RegName(x), Host::RegName(y))
+                  | (Host::Ipv4(x), Host::Ipv4(y))
+                  | (Host::Ipv6(x), Host::Ipv6(y))
+                  | (Host::IpvFuture(x), Host::IpvFuture(y)) if x == y
+              );
+              prop_assert!(same_variant);
+            }
+            (None, None) => {}
+            _ => panic!("authority presence mismatch on {:?}", u.as_str()),
+          }
+        }
+        (Err(e), Err(want_err)) => {
+          prop_assert_eq!(e, *want_err);
+          prop_assert!(out.iter().all(|&b| b == fill));
+        }
+        (left, right) => panic!("mismatch on {base_str:?} + {ref_str:?}: {left:?} vs {right:?}"),
+      }
+    }
+
+    if want.is_ok() && max_len > 0 {
+      let mut short = vec![0x5Au8; max_len - 1];
+      let err = base.resolve_into(ref_, &mut short).unwrap_err();
+      prop_assert_eq!(
+        err,
+        ResolveError::BufferTooSmall(BufferTooSmall {
+          need: max_len,
+          have: max_len - 1,
+        })
+      );
+      prop_assert!(short.iter().all(|&b| b == 0x5A));
+    }
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+proptest! {
+  #![proptest_config(ProptestConfig {
+    failure_persistence: None,
+    ..ProptestConfig::default()
+  })]
+
+  #[test]
+  fn r5_resolve_to_string_agrees_with_resolve_into(
+    base_str in resolve_base_strategy(),
+    ref_str in resolve_ref_strategy(),
+  ) {
+    let Ok(base) = Uri::parse(&base_str) else {
+      return Ok(());
+    };
+    let Ok(ref_) = UriRef::parse(&ref_str) else {
+      return Ok(());
+    };
+    let max_len = base.resolved_max_len(ref_);
+    let mut out = vec![0u8; max_len];
+    let into_res = base.resolve_into(ref_, &mut out).map(|u| u.as_str().to_string());
+    let str_res = base.resolve_to_string(ref_);
+    prop_assert_eq!(str_res, into_res);
+  }
+}
+
+fn model_pct_norm(s: &str, lower_literals: bool) -> String {
+  let bytes = s.as_bytes();
+  let mut out = String::with_capacity(s.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' && i + 2 < bytes.len() {
+      let hex = &s[i + 1..i + 3];
+      if let Ok(b) = u8::from_str_radix(hex, 16) {
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+          let ch = char::from(b);
+          out.push(if lower_literals {
+            ch.to_ascii_lowercase()
+          } else {
+            ch
+          });
+        } else {
+          out.push('%');
+          out.push_str(&hex.to_ascii_uppercase());
+        }
+        i += 3;
+        continue;
+      }
+    }
+    let ch = char::from(bytes[i]);
+    out.push(if lower_literals {
+      ch.to_ascii_lowercase()
+    } else {
+      ch
+    });
+    i += 1;
+  }
+  out
+}
+
+fn model_scheme_default_port(scheme_lower: &str) -> Option<u16> {
+  match scheme_lower {
+    "http" | "ws" => Some(80),
+    "https" | "wss" => Some(443),
+    _ => None,
+  }
+}
+
+type NormAuthTuple = (Option<String>, String, Option<String>);
+type NormTuple = (
+  String,
+  Option<NormAuthTuple>,
+  String,
+  Option<String>,
+  Option<String>,
+);
+
+fn model_normalize_components(u: Uri<'_>, mode: NormalizeMode) -> NormTuple {
+  let sc = u.scheme().to_ascii_lowercase();
+  let au = u.authority().map(|a| {
+    let ui = a.userinfo().map(|x| model_pct_norm(x, false));
+    let h = model_pct_norm(a.host_str(), true);
+    let p = match (mode, a.port_str()) {
+      (NormalizeMode::Scheme, Some("")) => None,
+      (NormalizeMode::Scheme, Some(digits))
+        if model_scheme_default_port(&sc)
+          .is_some_and(|def| digits.parse::<u16>().ok() == Some(def)) =>
+      {
+        None
+      }
+      (_, p) => p.map(String::from),
+    };
+    (ui, h, p)
+  });
+  let mut pa = rfc_remove_dot_segments(&model_pct_norm(u.path(), false));
+  if mode == NormalizeMode::Scheme && au.is_some() && pa.is_empty() {
+    pa = String::from("/");
+  }
+  let qu = u.query().map(|q| model_pct_norm(q, false));
+  let fr = u.fragment().map(|f| model_pct_norm(f, false));
+  (sc, au, pa, qu, fr)
+}
+
+fn model_normalize(u: Uri<'_>, mode: NormalizeMode) -> Result<String, NormalizeError> {
+  let (sc, au, pa, qu, fr) = model_normalize_components(u, mode);
+  if au.is_none() && pa.starts_with("//") {
+    return Err(NormalizeError::AuthoritylessDoubleSlash);
+  }
+  let mut out = String::new();
+  out.push_str(&sc);
+  out.push(':');
+  if let Some((ui, h, p)) = au {
+    out.push_str("//");
+    if let Some(u) = ui {
+      out.push_str(&u);
+      out.push('@');
+    }
+    out.push_str(&h);
+    if let Some(port) = p {
+      out.push(':');
+      out.push_str(&port);
+    }
+  }
+  out.push_str(&pa);
+  if let Some(q) = qu {
+    out.push('?');
+    out.push_str(&q);
+  }
+  if let Some(f) = fr {
+    out.push('#');
+    out.push_str(&f);
+  }
+  Ok(out)
+}
+
+fn model_eq_normalized(a: Uri<'_>, b: Uri<'_>, mode: NormalizeMode) -> bool {
+  model_normalize_components(a, mode) == model_normalize_components(b, mode)
+}
+
+fn normalize_host_strategy() -> impl Strategy<Value = String> {
+  prop_oneof![
+    pct_str_strategy(b"abcABC019-._~!$&'()*+,;=", 10),
+    Just("%31.2.3.4".to_string()),
+    Just("%31%32%37%2e%30%2e%30%2e%31".to_string()),
+    Just("1.2.3.%34%2e".to_string()),
+    Just("[::FFFF:1.2.3.4]".to_string()),
+    Just("[::1]".to_string()),
+    Just("[V1.AbC]".to_string()),
+    Just("".to_string()),
+  ]
+}
+
+fn normalize_auth_strategy() -> impl Strategy<Value = String> {
+  (
+    prop::option::of(pct_str_strategy(b"abcABC019-._~:", 6)),
+    normalize_host_strategy(),
+    prop::option::of(prop_oneof![
+      Just("".to_string()),
+      Just("80".to_string()),
+      Just("0080".to_string()),
+      Just("443".to_string()),
+      Just("0443".to_string()),
+      Just("08080".to_string()),
+      Just("99999999999999999999".to_string()),
+      (0u32..=65535).prop_map(|p| p.to_string()),
+    ]),
+  )
+    .prop_map(|(user, host, port)| {
+      let mut out = String::new();
+      if let Some(u) = user {
+        out.push_str(&u);
+        out.push('@');
+      }
+      out.push_str(&host);
+      if let Some(p) = port {
+        out.push(':');
+        out.push_str(&p);
+      }
+      out
+    })
+}
+
+fn normalize_uri_strategy() -> impl Strategy<Value = String> {
+  prop_oneof![
+    (
+      prop::sample::select(["http", "HTTP", "https", "ws", "Ws", "wss", "foo", "s"].as_slice()),
+      prop::option::of(normalize_auth_strategy()),
+      prop_oneof![dot_path_strategy(true), dot_path_strategy(false)],
+      prop::option::of(pct_str_strategy(b"abcABC019-._~/?=", 8)),
+      prop::option::of(pct_str_strategy(b"abcABC019-._~/?", 6)),
+    )
+      .prop_map(|(scheme, auth, path, query, frag)| {
+        let mut out = format!("{scheme}:");
+        if let Some(a) = auth {
+          out.push_str("//");
+          out.push_str(&a);
+          if !path.is_empty() && !path.starts_with('/') {
+            out.push('/');
+          }
+        }
+        out.push_str(&path);
+        if let Some(q) = query {
+          out.push('?');
+          out.push_str(&q);
+        }
+        if let Some(f) = frag {
+          out.push('#');
+          out.push_str(&f);
+        }
+        out
+      }),
+    uri_like_strategy(),
+  ]
+}
+
+fn assert_reparsed_uri_matches(u: Uri<'_>) {
+  let reparsed = Uri::parse(u.as_str()).expect("normalised URI re-parses");
+  assert_eq!(u.scheme(), reparsed.scheme());
+  assert_eq!(u.path(), reparsed.path());
+  assert_eq!(u.query(), reparsed.query());
+  assert_eq!(u.fragment(), reparsed.fragment());
+  match (u.authority(), reparsed.authority()) {
+    (Some(a), Some(b)) => {
+      assert_eq!(a.as_str(), b.as_str());
+      assert_eq!(a.userinfo(), b.userinfo());
+      assert_eq!(a.host_str(), b.host_str());
+      assert_eq!(a.port_str(), b.port_str());
+      assert_eq!(a.port(), b.port());
+      let same_variant = matches!(
+        (a.host(), b.host()),
+        (Host::RegName(x), Host::RegName(y))
+          | (Host::Ipv4(x), Host::Ipv4(y))
+          | (Host::Ipv6(x), Host::Ipv6(y))
+          | (Host::IpvFuture(x), Host::IpvFuture(y)) if x == y
+      );
+      assert!(same_variant, "host variant mismatch on {:?}", u.as_str());
+    }
+    (None, None) => {}
+    _ => panic!("authority presence mismatch on {:?}", u.as_str()),
+  }
+}
+
+fn normalize_variant_pair_strategy() -> impl Strategy<Value = (String, String)> {
+  (
+    prop::sample::select(["http", "HTTP", "https", "ws", "wss", "foo", "s"].as_slice()),
+    prop::option::of(prop::sample::select(
+      [
+        "",
+        "h",
+        "H",
+        "h:",
+        "h:80",
+        "h:0080",
+        "h:443",
+        "h:08080",
+        "U%7e@H%41:80",
+      ]
+      .as_slice(),
+    )),
+    prop::sample::select(
+      [
+        ("", ""),
+        ("/", "/"),
+        ("/a/b/../c", "/a/c"),
+        ("/a/%2e%2E/b", "/a/b"),
+        ("/%7e", "/~"),
+        ("a/../b", "/b"),
+        ("a/%2e%2e//b", "/.//b"),
+      ]
+      .as_slice(),
+    ),
+    prop::option::of(prop::sample::select(["", "q%7e", "q~"].as_slice())),
+    prop::option::of(prop::sample::select(["", "f%41", "fA"].as_slice())),
+    prop::bool::ANY,
+  )
+    .prop_map(|(sch, auth, (pa, pb), q, f, swap)| {
+      let build = |s: &str, a: Option<&str>, p: &str, q: Option<&str>, f: Option<&str>| {
+        let mut out = format!("{s}:");
+        if let Some(au) = a {
+          out.push_str("//");
+          out.push_str(au);
+          if !p.is_empty() && !p.starts_with('/') {
+            out.push('/');
+          }
+        }
+        out.push_str(p);
+        if let Some(qv) = q {
+          out.push('?');
+          out.push_str(qv);
+        }
+        if let Some(fv) = f {
+          out.push('#');
+          out.push_str(fv);
+        }
+        out
+      };
+      let u1 = build(sch, auth, pa, q, f);
+      let alt_sch = sch.to_ascii_lowercase();
+      let alt_auth = auth.map(|au| match au {
+        "h:0080" | "h:" => "H:80",
+        "H" => "h",
+        "U%7e@H%41:80" => "U~@ha:080",
+        other => other,
+      });
+      let alt_q = q.map(|qv| if qv == "q%7e" { "q~" } else { qv });
+      let alt_f = f.map(|fv| if fv == "f%41" { "fA" } else { fv });
+      let u2 = build(&alt_sch, alt_auth, pb, alt_q, alt_f);
+      if swap { (u2, u1) } else { (u1, u2) }
+    })
+}
+
+proptest! {
+  #![proptest_config(ProptestConfig {
+    failure_persistence: None,
+    ..ProptestConfig::default()
+  })]
+
+  #[test]
+  fn r5_normalize_into_matches_rfc_model_and_is_idempotent(
+    s in normalize_uri_strategy(),
+  ) {
+    let Ok(u) = Uri::parse(&s) else {
+      return Ok(());
+    };
+
+    for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+      let want = model_normalize(u, mode);
+      let max_len = u.normalized_max_len(mode);
+
+      for fill in [0x00u8, b'/'] {
+        let mut out = vec![fill; max_len];
+        match (u.normalize_into(mode, &mut out), &want) {
+          (Ok(norm), Ok(want_str)) => {
+            prop_assert_eq!(norm.as_str(), want_str.as_str());
+            prop_assert!(norm.as_str().len() <= max_len);
+            check_uri_invariants(norm.as_str(), norm);
+            assert_reparsed_uri_matches(norm);
+
+            // Idempotence and self-equivalence under eq_normalized.
+            let norm_max = norm.normalized_max_len(mode);
+            let mut out2 = vec![0xAAu8; norm_max];
+            let norm2 = norm.normalize_into(mode, &mut out2).unwrap();
+            prop_assert_eq!(norm2.as_str(), norm.as_str());
+            prop_assert!(u.eq_normalized(&norm, mode));
+            prop_assert!(norm.eq_normalized(&u, mode));
+          }
+          (Err(e), Err(want_err)) => {
+            prop_assert_eq!(e, *want_err);
+            prop_assert!(out.iter().all(|&b| b == fill));
+          }
+          (left, right) => panic!("mismatch on {mode:?} {s:?}: {left:?} vs {right:?}"),
+        }
+      }
+
+      if want.is_ok() && max_len > 0 {
+        let mut short = vec![0x5Au8; max_len - 1];
+        let err = u.normalize_into(mode, &mut short).unwrap_err();
+        prop_assert_eq!(
+          err,
+          NormalizeError::BufferTooSmall(BufferTooSmall {
+            need: max_len,
+            have: max_len - 1,
+          })
+        );
+        prop_assert!(short.iter().all(|&b| b == 0x5A));
+      }
+    }
+  }
+
+  #[test]
+  fn r5_eq_normalized_matches_rfc_tuple_model(
+    (sa, sb) in prop_oneof![
+      normalize_variant_pair_strategy(),
+      (normalize_uri_strategy(), normalize_uri_strategy()),
+    ],
+  ) {
+    let Ok(ua) = Uri::parse(&sa) else {
+      return Ok(());
+    };
+    let Ok(ub) = Uri::parse(&sb) else {
+      return Ok(());
+    };
+    for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+      let want = model_eq_normalized(ua, ub, mode);
+      prop_assert_eq!(ua.eq_normalized(&ub, mode), want, "{:?} {:?} vs {:?}", mode, sa, sb);
+      prop_assert_eq!(ub.eq_normalized(&ua, mode), want, "{:?} {:?} vs {:?}", mode, sb, sa);
+    }
+  }
+
+  #[test]
+  fn r5_endpoint_normalize_into_matches_uri_scheme_mode(s in endpoint_strategy()) {
+    let ep = Endpoint::parse(&s).expect("generated endpoint is valid");
+    let max_len = ep.normalized_max_len();
+    prop_assert_eq!(max_len, ep.uri().normalized_max_len(NormalizeMode::Scheme));
+
+    let mut uri_buf = vec![0u8; max_len];
+    let want_uri = ep.uri().normalize_into(NormalizeMode::Scheme, &mut uri_buf).unwrap();
+
+    for fill in [0x00u8, b'/'] {
+      let mut out = vec![fill; max_len];
+      let norm = ep.normalize_into(&mut out).unwrap();
+      prop_assert_eq!(norm.as_str(), want_uri.as_str());
+      prop_assert_eq!(norm.scheme(), ep.scheme());
+      prop_assert_eq!(norm.port(), ep.port());
+      check_endpoint_properties(norm.as_str(), norm);
+    }
+
+    if max_len > 0 {
+      let mut short = vec![0x5Au8; max_len - 1];
+      let err = ep.normalize_into(&mut short).unwrap_err();
+      prop_assert_eq!(
+        err,
+        BufferTooSmall {
+          need: max_len,
+          have: max_len - 1,
+        }
+      );
+      prop_assert!(short.iter().all(|&b| b == 0x5A));
+    }
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+proptest! {
+  #![proptest_config(ProptestConfig {
+    failure_persistence: None,
+    ..ProptestConfig::default()
+  })]
+
+  #[test]
+  fn r5_normalize_to_string_agrees_with_normalize_into(s in normalize_uri_strategy()) {
+    let Ok(u) = Uri::parse(&s) else {
+      return Ok(());
+    };
+    for mode in [NormalizeMode::Syntax, NormalizeMode::Scheme] {
+      let max_len = u.normalized_max_len(mode);
+      let mut out = vec![0u8; max_len];
+      let into_res = u.normalize_into(mode, &mut out).map(|nu| nu.as_str().to_string());
+      let str_res = u.normalize_to_string(mode);
+      prop_assert_eq!(str_res, into_res);
     }
   }
 }

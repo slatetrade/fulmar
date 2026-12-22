@@ -380,7 +380,7 @@ impl<S: Duplex> WebSocket<ServerRole, S> {
   }
 }
 
-impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
+impl<Ro, S> WebSocket<Ro, S> {
   fn with_conn(
     stream: S,
     conn: Connection<Instant, Ro>,
@@ -428,22 +428,6 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
       })),
       doorbell: Rc::new(Doorbell::new()),
     }
-  }
-
-  /// The next data message, or `None` once the connection has closed
-  /// (inspect [`closed`](Self::closed) for the outcome).
-  ///
-  /// On a peer protocol violation, once the protocol's failure Close reaches
-  /// the wire, any messages completed before the failure are handed out first,
-  /// then `next()` returns `None` and [`closed`](Self::closed) reports the
-  /// failure code with [`Closed::clean`] set to `false`. If that Close cannot
-  /// be flushed (a transport write error, or the close budget expiring before
-  /// it drains), any buffered messages are dropped, `next()` returns the
-  /// transport error, and [`closed`](Self::closed) stays `None`. A
-  /// close-handshake deadline also yields `!clean()`, and is told apart by
-  /// [`Closed::code`], which on a deadline reports the code this side sent.
-  pub async fn next(&mut self) -> Option<Result<Message, Error>> {
-    next_message(&self.inner, &self.doorbell).await
   }
 
   /// How the connection ended, once [`next`](Self::next) has returned `None`.
@@ -494,6 +478,44 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
   ///   dropped).
   pub fn last_pong(&self) -> Option<Instant> {
     self.inner.borrow().last_pong
+  }
+
+  /// Splits into independently-owned read and write halves.
+  ///
+  /// The write half's sends and `close` are pumped by the read half: they make
+  /// progress only while [`ReadHalf::next`] is being polled (the same "keep
+  /// polling" contract the timers have).
+  pub fn split(self) -> (ReadHalf<Ro, S>, WriteHalf<Ro, S>) {
+    self.inner.borrow_mut().is_split = true;
+    split::pair(self.inner, self.doorbell)
+  }
+
+  #[cfg(test)]
+  pub(crate) fn pings_seen(&self) -> usize {
+    self.inner.borrow().pings_seen
+  }
+
+  #[cfg(test)]
+  pub(crate) fn pongs_seen(&self) -> usize {
+    self.inner.borrow().pongs_seen
+  }
+}
+
+impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
+  /// The next data message, or `None` once the connection has closed
+  /// (inspect [`closed`](Self::closed) for the outcome).
+  ///
+  /// On a peer protocol violation, once the protocol's failure Close reaches
+  /// the wire, any messages completed before the failure are handed out first,
+  /// then `next()` returns `None` and [`closed`](Self::closed) reports the
+  /// failure code with [`Closed::clean`] set to `false`. If that Close cannot
+  /// be flushed (a transport write error, or the close budget expiring before
+  /// it drains), any buffered messages are dropped, `next()` returns the
+  /// transport error, and [`closed`](Self::closed) stays `None`. A
+  /// close-handshake deadline also yields `!clean()`, and is told apart by
+  /// [`Closed::code`], which on a deadline reports the code this side sent.
+  pub async fn next(&mut self) -> Option<Result<Message, Error>> {
+    next_message(&self.inner, &self.doorbell).await
   }
 
   /// Sends a whole data message.
@@ -646,30 +668,10 @@ impl<Ro: role::Role, S: Duplex> WebSocket<Ro, S> {
     };
     Ok(closed)
   }
-
-  /// Splits into independently-owned read and write halves.
-  ///
-  /// The write half's sends and `close` are pumped by the read half: they make
-  /// progress only while [`ReadHalf::next`] is being polled (the same "keep
-  /// polling" contract the timers have).
-  pub fn split(self) -> (ReadHalf<Ro, S>, WriteHalf<Ro, S>) {
-    self.inner.borrow_mut().is_split = true;
-    split::pair(self.inner, self.doorbell)
-  }
-
-  #[cfg(test)]
-  pub(crate) fn pings_seen(&self) -> usize {
-    self.inner.borrow().pings_seen
-  }
-
-  #[cfg(test)]
-  pub(crate) fn pongs_seen(&self) -> usize {
-    self.inner.borrow().pongs_seen
-  }
 }
 
 /// Encodes one frame under a short borrow into an owned buffer.
-pub(super) fn encode_with<Ro: role::Role, S>(
+pub(super) fn encode_with<Ro, S>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
   payload_hint: usize,
   encode: impl Fn(
@@ -1099,7 +1101,7 @@ async fn drive_pending_write<Ro, S: Duplex>(
 /// before `encode` runs, and the encoded frame is installed straight into
 /// `io.write` in the same synchronous step before the next `.await`, so
 /// `PumpIo`'s `Drop` returns it to `Inner` if this call is cancelled.
-async fn send_frame<Ro: role::Role, S: Duplex>(
+async fn send_frame<Ro, S: Duplex>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
   doorbell: &Rc<Doorbell>,
   encode: impl FnOnce() -> Result<Vec<u8>, Error>,
@@ -1226,7 +1228,7 @@ async fn teardown<Ro, S: Duplex>(inner: &Rc<RefCell<Inner<Ro, S>>>) {
 /// `None` with the unclean close recorded, or the timeout as an error
 /// when the Close never even drained into a batch (the protocol's
 /// deadline only arms at drain).
-fn close_flush_timed_out<Ro: role::Role, S: Duplex>(
+fn close_flush_timed_out<Ro, S: Duplex>(
   inner: &Rc<RefCell<Inner<Ro, S>>>,
   mut io: PumpIo<'_, Ro, S>,
   doorbell: &Doorbell,
@@ -1308,7 +1310,7 @@ fn close_flush_timed_out<Ro: role::Role, S: Duplex>(
 /// deadline, and an echo deadline that cannot be represented is infinitely far
 /// away. A `None` here means the pump parks on the peer, which is exactly what
 /// a budget that large asks for.
-fn effective_deadline<Ro: role::Role, S>(guard: &Inner<Ro, S>) -> Option<Instant> {
+fn effective_deadline<Ro, S>(guard: &Inner<Ro, S>) -> Option<Instant> {
   let at = guard.conn.poll_timeout()?;
   if guard.close_owed.is_some() {
     return None;

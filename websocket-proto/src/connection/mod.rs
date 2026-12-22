@@ -412,6 +412,12 @@ where
 {
   /// Builds a connection from a completed handshake. `now` seeds keepalive
   /// timer if configured.
+  ///
+  /// Bounded on [`Role`] deliberately (like `HashMap::with_hasher`): the
+  /// constructor establishes what a valid connection role is, and because all
+  /// fields of `Connection` are crate-private, keeping the bound here lets
+  /// role-independent methods below drop `Ro: Role` without exposing a way for
+  /// external crates to construct a connection with a foreign marker.
   pub fn new(negotiated: &Negotiated, config: ConnectionConfig, role: Ro, now: I) -> Self {
     let next_keepalive = config.keepalive.and_then(|d| now.checked_add_duration(d));
     #[cfg(not(feature = "deflate"))]
@@ -430,7 +436,12 @@ where
       _clock: core::marker::PhantomData,
     }
   }
+}
 
+impl<I, Ro> Connection<I, Ro>
+where
+  I: Instant,
+{
   /// True once the connection is terminal (cleanly closed or failed):
   /// `handle` refuses further input and the transport can be dropped after
   /// a final [`poll_transmit`](Connection::poll_transmit) drain.
@@ -845,6 +856,111 @@ pub(crate) mod tests {
       while ev.next().is_some() {}
     }
     assert_eq!(conn.poll_timeout(), Some(TestInstant(12_000_000)));
+  }
+
+  /// Exclusion (#14): `handle` and `observe` re-arm the keepalive timer only
+  /// on NON-EMPTY input; feeding an empty slice must leave `next_keepalive`
+  /// unchanged so idle polls cannot postpone keepalive indefinitely.
+  #[test]
+  fn empty_input_does_not_rearm_keepalive() {
+    use core::time::Duration;
+    let config = ConnectionConfig::new().with_keepalive(Some(Duration::from_secs(5)));
+    let mut conn: Connection<TestInstant, Server> =
+      Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    assert_eq!(conn.poll_timeout(), Some(TestInstant(5_000_000)));
+
+    let mut empty = [];
+    {
+      let mut ev = conn.handle(TestInstant(3_000_000), &mut empty).unwrap();
+      assert!(ev.next().is_none());
+    }
+    assert_eq!(
+      conn.poll_timeout(),
+      Some(TestInstant(5_000_000)),
+      "empty handle must not re-arm keepalive"
+    );
+
+    {
+      let mut ev = conn.observe(TestInstant(4_000_000), &mut empty).unwrap();
+      assert!(ev.next().is_none());
+    }
+    assert_eq!(
+      conn.poll_timeout(),
+      Some(TestInstant(5_000_000)),
+      "empty observe must not re-arm keepalive"
+    );
+
+    // At the original 5 s deadline, keepalive still fires on time.
+    assert!(
+      conn
+        .handle_timeout(TestInstant(5_000_000))
+        .unwrap()
+        .is_none()
+    );
+    let mut out = [0u8; 16];
+    let n = conn
+      .poll_transmit(TestInstant(5_000_000), &mut out)
+      .unwrap()
+      .expect("keepalive ping fires at the original deadline");
+    assert_eq!(&out[..n], &[0x89, 0x00]);
+  }
+
+  /// Exclusion (#14): `handle_timeout` arms keepalive pings only in
+  /// `Lifecycle::Open` — firing past the keepalive deadline in `CloseSent`
+  /// or `Terminal` must neither queue a ping nor return `Closed` early.
+  #[test]
+  fn handle_timeout_does_not_queue_keepalive_in_close_sent_or_terminal() {
+    use core::time::Duration;
+    let config = ConnectionConfig::new()
+      .with_keepalive(Some(Duration::from_secs(1)))
+      .with_close_timeout(Duration::from_secs(5));
+    let mut conn: Connection<TestInstant, Server> =
+      Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    conn.close(crate::frame::CloseCode::Normal, "").unwrap();
+    let mut out = [0u8; 16];
+    let _ = conn
+      .poll_transmit(TestInstant(0), &mut out)
+      .unwrap()
+      .expect("close drains");
+    assert_eq!(conn.poll_timeout(), Some(TestInstant(5_000_000)));
+
+    // Past the 1 s keepalive, before the 5 s close deadline: no ping queued.
+    assert!(
+      conn
+        .handle_timeout(TestInstant(2_000_000))
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+      conn
+        .poll_transmit(TestInstant(2_000_000), &mut out)
+        .unwrap()
+        .is_none()
+    );
+
+    // Peer echoes close -> Terminal; later timeout ticks do nothing.
+    let mut payload = [0u8; 4];
+    let pn = crate::frame::encode_close_payload(crate::frame::CloseCode::Normal, "", &mut payload)
+      .unwrap();
+    let mut echo = masked_frame_payload(crate::frame::Opcode::Close, true, &payload[..pn]);
+    {
+      let mut ev = conn.handle(TestInstant(2_500_000), &mut echo).unwrap();
+      while ev.next().is_some() {}
+    }
+    assert!(conn.is_terminal());
+    assert_eq!(conn.poll_timeout(), None);
+    assert!(
+      conn
+        .handle_timeout(TestInstant(10_000_000))
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+      conn
+        .poll_transmit(TestInstant(10_000_000), &mut out)
+        .unwrap()
+        .is_none()
+    );
   }
 
   /// Every field of `conn`, rendered as the derived `Debug` of its parts renders
@@ -1597,5 +1713,34 @@ mod role_access_tests {
     let _: &Server = conn.role();
     let _: &mut Server = conn.role_mut();
     let _: Server = conn.into_role();
+  }
+
+  /// Compile-time proof (#12): methods that never inspect `Role` must not
+  /// carry a `Ro: Role` bound, so generic wrappers and callers stay free of
+  /// it. `NotARole` does not implement `Role`, so this compiles only while
+  /// none of these methods requires it.
+  #[test]
+  fn role_free_methods_compile_without_role_bound() {
+    struct NotARole;
+
+    fn exercise(
+      conn: Option<&mut Connection<Nanos, NotARole>>,
+      owned: Option<Connection<Nanos, NotARole>>,
+    ) {
+      if let Some(c) = conn {
+        let _: &NotARole = c.role();
+        let _: &mut NotARole = c.role_mut();
+        let _: bool = c.is_terminal();
+        let _: bool = c.close_sent();
+        let _: Option<Nanos> = c.poll_timeout();
+        let _ = c.handle_timeout(Nanos(0));
+        let _ = c.close(crate::frame::CloseCode::Normal, "");
+      }
+      if let Some(c) = owned {
+        let _: NotARole = c.into_role();
+      }
+    }
+
+    exercise(None, None);
   }
 }

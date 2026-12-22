@@ -231,11 +231,19 @@ macro_rules! no_panic_shim {
   };
 }
 
-use core::hint::black_box;
+use core::{hint::black_box, num::NonZeroU32};
 
 use http_semantics::{
-  __no_panic_internals::{ValueTail, auth_param, parse_qvalue, token68_end},
+  __no_panic_internals::{
+    ValueTail, adler32_digest, auth_param, check_decompress_limits, crc32_digest,
+    gzip_header_parse, gzip_trailer_parse, is_valid_zlib_header, parse_qvalue, token68_end,
+    zlib_trailer_parse,
+  },
   auth::{auth_info, challenges, credentials},
+  coding::{
+    DecompressLimits, PartialContentPolicy, ResponseAction, ResponseCodingPlan,
+    parse_content_encoding,
+  },
   date::{
     DateError, HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from,
   },
@@ -3387,6 +3395,497 @@ fn priority_is_panic_free() {
       black_box(&mut tiny[..])
     ),
     0
+  );
+}
+
+// ── Content-Encoding planning and pure-Rust decompression leaves ──────────────
+//
+// `Decompressor::{feed, finish}` is deliberately excluded from the link-time
+// `no-panic` contract because it delegates DEFLATE inflation to `miniz_oxide`,
+// which is not panic-free (matching `websocket-proto/tests/no_panic.rs`). Every
+// pure-Rust leaf written in `http-semantics::coding` — `Content-Encoding`
+// parsing, `ResponseCodingPlan::plan`, slicing-by-4 IEEE CRC-32, incremental
+// RFC 1952 gzip header and trailer parsing, RFC 1950 zlib header validation,
+// and decompression-bomb limit arithmetic — is link-proved below.
+
+no_panic_shim! {
+  /// Shim over `coding::parse_content_encoding` — RFC 9110 §8.4 field parsing,
+  /// case-insensitive normalization, stack cap enforcement, and decode-order
+  /// reversal.
+  fn shim_parse_content_encoding(lines: &[&[u8]], max_stack: usize) -> usize {
+    match parse_content_encoding(lines.iter().copied(), max_stack) {
+      Ok(stack) => {
+        let mut acc = stack.len();
+        for &coding in stack.decode_order() {
+          acc = acc.wrapping_add(coding.as_str().len());
+        }
+        acc
+      }
+      Err(_) => 0,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `coding::ResponseCodingPlan::plan` — RFC 9110 bodyless
+  /// response (`HEAD`, `2xx` to `CONNECT`, `1xx`, `204`, `304`), `206` range
+  /// policy, and `Content-Encoding` planning against `DecompressLimits`.
+  fn shim_response_coding_plan(
+    method: &str,
+    status: u16,
+    lines: &[&[u8]],
+    policy: PartialContentPolicy,
+    max_stack: usize,
+  ) -> u8 {
+    let limits = DecompressLimits::new().with_max_coding_stack(max_stack);
+    match ResponseCodingPlan::plan(method, status, lines.iter().copied(), policy, &limits) {
+      Ok(plan) => {
+        let base = match plan.action() {
+          ResponseAction::NoBody => 1u8,
+          ResponseAction::PassThrough => 2,
+          ResponseAction::PreservePartialEncoded => 3,
+          ResponseAction::Decode(stack) => 4u8.saturating_add(u8::try_from(stack.len()).unwrap_or(0)),
+          _ => 0,
+        };
+        base
+          | (u8::from(plan.should_strip_content_length()) << 5)
+          | (u8::from(plan.should_strip_content_encoding()) << 6)
+          | (u8::from(plan.wire_length_is_coded()) << 7)
+      }
+      Err(_) => 0,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `coding::crc32::Crc32::update` — slicing-by-4 IEEE CRC-32 across
+  /// arbitrary chunk alignments.
+  fn shim_crc32_digest(chunks: &[&[u8]]) -> u32 {
+    crc32_digest(chunks)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `coding::gzip::GzipHeaderParser::feed` — RFC 1952 fixed and
+  /// optional header parsing (`FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`) with
+  /// header size cap enforcement.
+  fn shim_gzip_header_parse(chunks: &[&[u8]], max_header_bytes: usize) -> usize {
+    gzip_header_parse(chunks, max_header_bytes)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `coding::gzip::GzipTrailerParser::feed` — RFC 1952 8-byte
+  /// `CRC32` + `ISIZE` trailer parser and verifier.
+  fn shim_gzip_trailer_parse(
+    chunks: &[&[u8]],
+    expected_crc32: u32,
+    expected_isize: u32,
+  ) -> usize {
+    gzip_trailer_parse(chunks, expected_crc32, expected_isize)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `coding::zlib::is_valid_zlib_header` — RFC 1950 `CMF`/`FLG`
+  /// validation.
+  fn shim_is_valid_zlib_header(cmf: u8, flg: u8) -> bool {
+    is_valid_zlib_header(cmf, flg)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `coding::zlib::Adler32::update` — RFC 1950 §2.2 Adler-32
+  /// checksum across arbitrary chunk boundaries.
+  fn shim_adler32_digest(chunks: &[&[u8]]) -> u32 {
+    adler32_digest(chunks)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `coding::zlib::ZlibTrailerParser::feed` — RFC 1950 4-byte
+  /// big-endian `ADLER32` trailer parser and verifier.
+  fn shim_zlib_trailer_parse(chunks: &[&[u8]], expected_adler32: u32) -> usize {
+    zlib_trailer_parse(chunks, expected_adler32)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `DecompressLimits::{earned_output_allowance,
+  /// remaining_input_allowance}` and `check_output_limits` /
+  /// `check_input_limit` — output-cap, expansion-ratio, and input-to-output
+  /// bound arithmetic.
+  fn shim_check_decompress_limits(
+    max_output: u64,
+    max_ratio: Option<NonZeroU32>,
+    ratio_floor: u64,
+    max_header: usize,
+    total_input: u64,
+    payload_input: u64,
+    total_output: u64,
+  ) -> usize {
+    let limits = DecompressLimits::new()
+      .with_max_output_bytes(max_output)
+      .with_max_expansion_ratio(max_ratio)
+      .with_ratio_floor_bytes(ratio_floor)
+      .with_max_header_bytes(max_header);
+    check_decompress_limits(&limits, total_input, payload_input, total_output)
+  }
+}
+
+#[test]
+fn coding_leaves_are_panic_free() {
+  // Content-Encoding parsing: single, stacked, x-gzip, identity, repeated lines,
+  // unknown coding, invalid token, and stack cap overflow.
+  assert!(
+    shim_parse_content_encoding(
+      black_box(&[b"gzip, deflate".as_slice()][..]),
+      black_box(5usize),
+    ) > 0
+  );
+  assert!(
+    shim_parse_content_encoding(
+      black_box(&[b"X-GZIP".as_slice(), b"identity"][..]),
+      black_box(5usize),
+    ) > 0
+  );
+  assert_eq!(
+    shim_parse_content_encoding(black_box(&[b"br".as_slice()][..]), black_box(5usize)),
+    0
+  );
+  assert_eq!(
+    shim_parse_content_encoding(black_box(&[b"bad@tok".as_slice()][..]), black_box(5usize)),
+    0
+  );
+  assert_eq!(
+    shim_parse_content_encoding(
+      black_box(&[b"gzip, deflate, gzip".as_slice()][..]),
+      black_box(2usize),
+    ),
+    0
+  );
+
+  // ResponseCodingPlan: HEAD, CONNECT 2xx/407, 100, 204, 205 (not bodyless),
+  // 304, 206 both policies (including unknown codings and deep stacks under
+  // PreserveEncoded), 200 pass-through and decode, and error paths.
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("HEAD"),
+      black_box(200u16),
+      black_box(&[b"gzip".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    1 | 128
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("HEAD"),
+      black_box(200u16),
+      black_box(&[b"identity".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    1
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("HEAD"),
+      black_box(200u16),
+      black_box(&[b"bad@tok".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    1
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("CONNECT"),
+      black_box(200u16),
+      black_box(&[b"br".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    1 | 128
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("CONNECT"),
+      black_box(407u16),
+      black_box(&[b"gzip".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    5 | 32 | 64 | 128
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("GET"),
+      black_box(204u16),
+      black_box(&[b"gzip".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    1 | 128
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("GET"),
+      black_box(205u16),
+      black_box(&[b"gzip".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    5 | 32 | 64 | 128
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("GET"),
+      black_box(304u16),
+      black_box(&[b"gzip".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    1 | 128
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("GET"),
+      black_box(206u16),
+      black_box(&[b"br".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    3 | 128
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("GET"),
+      black_box(206u16),
+      black_box(&[b"gzip, br, zstd, deflate, compress, gzip".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    3 | 128
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("GET"),
+      black_box(206u16),
+      black_box(&[b"bad@tok".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    0
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("GET"),
+      black_box(206u16),
+      black_box(&[b"gzip".as_slice()][..]),
+      black_box(PartialContentPolicy::Decode),
+      black_box(1usize),
+    ),
+    5 | 32 | 64 | 128
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("GET"),
+      black_box(200u16),
+      black_box(&[b"identity".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    2
+  );
+  assert_eq!(
+    shim_response_coding_plan(
+      black_box("GET"),
+      black_box(200u16),
+      black_box(&[b"br".as_slice()][..]),
+      black_box(PartialContentPolicy::PreserveEncoded),
+      black_box(1usize),
+    ),
+    0
+  );
+
+  // Slicing-by-4 IEEE CRC-32 across standard vector and unaligned chunks.
+  assert_eq!(
+    shim_crc32_digest(black_box(&[b"123456789".as_slice()][..])),
+    0xCBF4_3926
+  );
+  assert_eq!(
+    shim_crc32_digest(black_box(&[b"12".as_slice(), b"345", b"6789"][..])),
+    0xCBF4_3926
+  );
+  let empty_chunks: &[&[u8]] = &[];
+  assert_eq!(shim_crc32_digest(black_box(empty_chunks)), 0);
+
+  // Gzip header parser: minimal, optional fields + FHCRC, invalid magic, cap hit.
+  let minimal_hdr: &[u8] = &[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF];
+  assert_eq!(
+    shim_gzip_header_parse(black_box(&[minimal_hdr][..]), black_box(64usize)),
+    10
+  );
+  let opt_hdr: &[u8] = &[
+    0x1F, 0x8B, 0x08, 0x1C, 0, 0, 0, 0, 0, 0xFF, 2, 0, b'a', b'b', b'f', 0, b'c', 0,
+  ];
+  assert_eq!(
+    shim_gzip_header_parse(
+      black_box(&[&opt_hdr[..5], &opt_hdr[5..12], &opt_hdr[12..]][..]),
+      black_box(64usize),
+    ),
+    opt_hdr.len()
+  );
+  assert_eq!(
+    shim_gzip_header_parse(black_box(&[opt_hdr][..]), black_box(12usize)),
+    0
+  );
+  assert_eq!(
+    shim_gzip_header_parse(black_box(&[b"not-gzip".as_slice()][..]), black_box(64usize)),
+    0
+  );
+
+  // Gzip trailer parser: valid split across chunks, bad CRC32, bad ISIZE.
+  let trailer: &[u8] = &[0x26, 0x39, 0xF4, 0xCB, 0x09, 0x00, 0x00, 0x00];
+  assert_eq!(
+    shim_gzip_trailer_parse(
+      black_box(&[&trailer[..3], &trailer[3..]][..]),
+      black_box(0xCBF4_3926u32),
+      black_box(9u32),
+    ),
+    8
+  );
+  assert_eq!(
+    shim_gzip_trailer_parse(
+      black_box(&[trailer][..]),
+      black_box(0xDEAD_BEEFu32),
+      black_box(9u32),
+    ),
+    0
+  );
+  assert_eq!(
+    shim_gzip_trailer_parse(
+      black_box(&[trailer][..]),
+      black_box(0xCBF4_3926u32),
+      black_box(10u32),
+    ),
+    0
+  );
+
+  // RFC 1950 zlib header validation, Adler-32 digest, and 4-byte trailer parser.
+  assert!(shim_is_valid_zlib_header(
+    black_box(0x78u8),
+    black_box(0x9Cu8)
+  ));
+  assert!(!shim_is_valid_zlib_header(
+    black_box(0x78u8),
+    black_box(0xBBu8)
+  ));
+  assert!(!shim_is_valid_zlib_header(
+    black_box(0x03u8),
+    black_box(0x00u8)
+  ));
+  assert!(!shim_is_valid_zlib_header(
+    black_box(0x88u8),
+    black_box(0x09u8)
+  ));
+
+  assert_eq!(
+    shim_adler32_digest(black_box(&[b"Wikipedia".as_slice()][..])),
+    0x11E6_0398
+  );
+  assert_eq!(
+    shim_adler32_digest(black_box(&[b"123".as_slice(), b"456789"][..])),
+    0x091E_01DE
+  );
+  assert_eq!(shim_adler32_digest(black_box(empty_chunks)), 1);
+
+  let ztrailer: &[u8] = &[0x11, 0xE6, 0x03, 0x98];
+  assert_eq!(
+    shim_zlib_trailer_parse(
+      black_box(&[&ztrailer[..2], &ztrailer[2..]][..]),
+      black_box(0x11E6_0398u32),
+    ),
+    4
+  );
+  assert_eq!(
+    shim_zlib_trailer_parse(black_box(&[ztrailer][..]), black_box(0xDEAD_BEEFu32)),
+    0
+  );
+
+  // Bomb limit arithmetic across normal, exact boundary, overflow, input-limit,
+  // and disabled ratio.
+  assert!(
+    shim_check_decompress_limits(
+      black_box(1024u64),
+      black_box(NonZeroU32::new(100)),
+      black_box(64u64),
+      black_box(65_536usize),
+      black_box(10u64),
+      black_box(10u64),
+      black_box(500u64),
+    ) > 0
+  );
+  assert_eq!(
+    shim_check_decompress_limits(
+      black_box(1024u64),
+      black_box(NonZeroU32::new(100)),
+      black_box(64u64),
+      black_box(65_536usize),
+      black_box(10u64),
+      black_box(10u64),
+      black_box(1025u64),
+    ),
+    0
+  );
+  assert_eq!(
+    shim_check_decompress_limits(
+      black_box(10_000u64),
+      black_box(NonZeroU32::new(10)),
+      black_box(64u64),
+      black_box(65_536usize),
+      black_box(10u64),
+      black_box(10u64),
+      black_box(200u64),
+    ),
+    0
+  );
+  assert_eq!(
+    shim_check_decompress_limits(
+      black_box(10_000u64),
+      black_box(None),
+      black_box(64u64),
+      black_box(1024usize),
+      black_box(66_561u64),
+      black_box(66_561u64),
+      black_box(0u64),
+    ),
+    0
+  );
+  assert_eq!(
+    shim_check_decompress_limits(
+      black_box(u64::MAX),
+      black_box(None),
+      black_box(0u64),
+      black_box(usize::MAX),
+      black_box(u64::MAX),
+      black_box(0u64),
+      black_box(u64::MAX),
+    ),
+    0
+  );
+  assert_eq!(
+    shim_check_decompress_limits(
+      black_box(u64::MAX),
+      black_box(None),
+      black_box(0u64),
+      black_box(0usize),
+      black_box(0u64),
+      black_box(0u64),
+      black_box(u64::MAX - 1),
+    ),
+    1
   );
 }
 
