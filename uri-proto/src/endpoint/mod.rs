@@ -9,7 +9,7 @@ pub use join::{BaseEndpoint, JoinError, JoinErrorKind, Joined};
 
 use crate::{
   error::{BufferTooSmall, UriError, UriErrorKind},
-  uri::{Host, Uri},
+  uri::{Host, NormalizeMode, Uri},
 };
 
 /// The four endpoint schemes of RFC 9110 §4.2 and RFC 6455 §3.
@@ -26,6 +26,7 @@ pub enum Scheme {
 }
 
 impl Scheme {
+  #[inline]
   pub(crate) fn parse(s: &str) -> Option<Self> {
     if s.eq_ignore_ascii_case("http") {
       Some(Self::Http)
@@ -139,6 +140,7 @@ impl<'a> Endpoint<'a> {
     Self::from_uri_inner(uri, false)
   }
 
+  #[inline]
   pub(crate) fn from_uri_inner(uri: Uri<'a>, reject_query: bool) -> Result<Self, EndpointError> {
     let Some(scheme) = Scheme::parse(uri.scheme()) else {
       return Err(EndpointError::new(EndpointErrorKind::UnsupportedScheme, 0));
@@ -217,11 +219,13 @@ impl<'a> Endpoint<'a> {
   }
 
   /// The port as written, else the scheme's default. Always in `1..=65535`.
+  #[inline]
   pub const fn port(&self) -> u16 {
     self.port
   }
 
   /// `RegName` (non-empty, no `%`), `Ipv4`, or `Ipv6`; never `IpvFuture`.
+  #[inline]
   pub fn host(&self) -> Host<'a> {
     if let Some(auth) = self.uri.authority() {
       auth.host()
@@ -238,6 +242,7 @@ impl<'a> Endpoint<'a> {
   /// filtering is performed, literals should be converted to numeric form and
   /// filtered based on the numeric value, and not on a prefix or suffix of the
   /// string form."
+  #[inline]
   pub fn host_for_dial(&self) -> &'a str {
     self.host().as_str()
   }
@@ -271,6 +276,7 @@ impl<'a> Endpoint<'a> {
     self.uri.query()
   }
 
+  #[inline]
   pub(crate) fn path_offset(&self) -> usize {
     let auth_len = self.uri.authority().map_or(0, |auth| auth.as_str().len());
     self
@@ -283,6 +289,7 @@ impl<'a> Endpoint<'a> {
 
   /// Verbatim: the path, then `?` and the query when present. It may be empty
   /// (`https://h`) or start with `?` (`https://h?q`).
+  #[inline]
   pub fn path_and_query(&self) -> &'a str {
     let start = self.path_offset();
     self.uri.as_str().get(start..).unwrap_or_default()
@@ -304,6 +311,49 @@ impl<'a> Endpoint<'a> {
       slash,
       tail,
     }
+  }
+
+  /// Worst-case byte length needed by [`Endpoint::normalize_into`].
+  ///
+  /// Equal to [`Uri::normalized_max_len`] under [`NormalizeMode::Scheme`]: runs
+  /// in O(1) without scanning bytes and saturates at `usize::MAX`.
+  #[must_use]
+  pub fn normalized_max_len(&self) -> usize {
+    self.uri.normalized_max_len(NormalizeMode::Scheme)
+  }
+
+  /// Normalises this endpoint under [`NormalizeMode::Scheme`] into `out`.
+  ///
+  /// Because every [`Endpoint`] already carries a non-empty authority, has no
+  /// userinfo or fragment, has no `IPvFuture` host, and has no `%` escapes in
+  /// a registered host name, normalisation only lowercases scheme and host
+  /// ASCII letters, elides an empty `:` or default port (keeping `self.port()`
+  /// identical), normalises path and query percent-encodings, removes dot
+  /// segments, and turns an empty path into `/`. The endpoint profile
+  /// invariants therefore hold without re-running [`Endpoint::from_uri`], and
+  /// `AuthoritylessDoubleSlash` cannot occur.
+  ///
+  /// On `Ok`, bytes in `out` past the returned `Endpoint::as_str().len()` are
+  /// unspecified (they may hold popped path segments). On `Err`, nothing is
+  /// written to `out`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`BufferTooSmall`] when `out.len()` is less than
+  /// [`Endpoint::normalized_max_len`] (with `need` equal to that worst-case
+  /// bound, or `usize::MAX` on length overflow).
+  pub fn normalize_into<'out>(
+    &self,
+    out: &'out mut [u8],
+  ) -> Result<Endpoint<'out>, BufferTooSmall> {
+    let uri = self
+      .uri
+      .normalize_with_authority_into(NormalizeMode::Scheme, out)?;
+    Ok(Endpoint {
+      uri,
+      scheme: self.scheme,
+      port: self.port,
+    })
   }
 }
 

@@ -143,8 +143,11 @@ impl<'a> BaseEndpoint<'a> {
   /// Concatenates a relative `path` (with optional `?query`) onto `self` without
   /// writing a `//` at the seam or dropping the base path prefix.
   ///
-  /// Unlike RFC 3986 §5.2 relative resolution, the base path's last segment is
-  /// always preserved. Errors carry byte offsets into `path`. The dot-segment
+  /// Unlike RFC 3986 §5.2 relative resolution ([`Uri::resolve_into`]), which
+  /// drops the base path's last segment, resolves dot segments, and lets the
+  /// reference replace the authority or scheme, `join` always preserves the
+  /// base path prefix and refuses dot segments, `//` network-path references,
+  /// and `#` fragments. Errors carry byte offsets into `path`. The dot-segment
   /// check covers RFC 3986 dot-segments, plus the pieces that a server decoding
   /// once or stripping `;`-parameters would see. It does not cover double
   /// encoding or overlong UTF-8.
