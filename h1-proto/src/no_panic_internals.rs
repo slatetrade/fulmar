@@ -102,7 +102,39 @@ pub fn encode_status_head_slice(
   let Some(slice) = crate::head::Headers::__as_slice(headers) else {
     return Err(Error::InvalidState("not a slice"));
   };
-  let prepared = slice.validate_and_measure();
+  struct PrepareSlice<'a> {
+    slice: crate::head::HeaderSlice<'a>,
+  }
+
+  impl<'a> crate::head::swar::WithScan for PrepareSlice<'a> {
+    type Output = crate::head::encode::PreparedSlice<'a>;
+
+    #[inline(always)]
+    fn call<S: crate::head::swar::Scan>(self, scan: S) -> Self::Output {
+      let mut fault = None;
+      let mut fields_len = 0usize;
+      self.slice.for_each_pair(|name, value| {
+        let name_bytes = name.as_bytes();
+        if fault.is_none()
+          && let Err(detail) =
+            crate::head::encode::validate_outbound_field_scan(scan, name_bytes, value)
+        {
+          fault = Some(detail);
+        }
+        fields_len = fields_len.saturating_add(crate::head::encode::field_line_wire_len(
+          name_bytes.len(),
+          value.len(),
+        ));
+      });
+      crate::head::encode::PreparedSlice {
+        slice: self.slice,
+        fault,
+        fields_len,
+      }
+    }
+  }
+
+  let prepared = crate::head::swar::dispatch(PrepareSlice { slice });
   crate::head::encode::encode_status_head_slice(code, reason, prepared, out)
 }
 

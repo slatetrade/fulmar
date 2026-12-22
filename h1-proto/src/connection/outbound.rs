@@ -86,8 +86,8 @@ use crate::{
   head::{
     Headers, Target, Version,
     encode::{
-      FieldDigest, PreparedSlice, encode_request_head, encode_request_head_slice,
-      encode_status_head, encode_status_head_slice,
+      FieldDigest, HeaderSlice, PreparedSlice, encode_request_head, encode_request_head_slice,
+      encode_status_head, encode_status_head_slice, validate_outbound_field_scan,
     },
   },
   validate::{CodingList, Codings, host_value_is_valid, parse_content_length, target_method_fault},
@@ -2025,54 +2025,110 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
 pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, Error> {
   let mut declared = Declared::new();
   let slice = if let Some(slice) = headers.__as_slice() {
-    use crate::head::swar;
-    let mut host_first: Option<&[u8]> = None;
-    let mut cl_first: Option<&[u8]> = None;
-    let prepared = slice.validate_and_measure_with(|name, value| {
-      let name_bytes = name.as_bytes();
-      match name_bytes.len() {
-        2 if swar::eq_ascii_te(name_bytes) => reduce_key_field_cold(&mut declared, 2, value),
-        4 if swar::eq_ascii_host(name_bytes) => {
-          declared.host_lines = declared.host_lines.saturating_add(1);
-          if declared.host_lines == 1 {
-            host_first = Some(value);
+    struct PrepareSlice<'a, 'd> {
+      slice: HeaderSlice<'a>,
+      declared: &'d mut Declared,
+    }
+
+    struct PrepareOut<'a> {
+      prepared: PreparedSlice<'a>,
+      host_first: Option<&'a [u8]>,
+      cl_first: Option<&'a [u8]>,
+    }
+
+    impl<'a> crate::head::swar::WithScan for PrepareSlice<'a, '_> {
+      type Output = PrepareOut<'a>;
+
+      #[inline(always)]
+      fn call<S: crate::head::swar::Scan>(self, scan: S) -> PrepareOut<'a> {
+        use crate::head::swar;
+        let mut fault = None;
+        let mut fields_len = 0usize;
+        let mut host_first: Option<&'a [u8]> = None;
+        let mut cl_first: Option<&'a [u8]> = None;
+        let declared = self.declared;
+        self.slice.for_each_pair(|name, value| {
+          let name_bytes = name.as_bytes();
+          if fault.is_none()
+            && let Err(detail) = validate_outbound_field_scan(scan, name_bytes, value)
+          {
+            fault = Some(detail);
           }
-        }
-        6 if swar::eq_ascii_expect(name_bytes) => reduce_key_field_cold(&mut declared, 6, value),
-        7 if swar::eq_ascii_upgrade(name_bytes) => reduce_key_field_cold(&mut declared, 7, value),
-        10 if swar::eq_ascii_connection(name_bytes) => match value.len() {
-          5 if swar::eq_ascii_close(value) => declared.close = true,
-          10 if swar::eq_ascii_keep_alive(value) => {}
-          _ => reduce_connection(&mut declared, value),
-        },
-        14 if swar::eq_ascii_content_length(name_bytes) => {
-          declared.content_length_lines = declared.content_length_lines.saturating_add(1);
-          if declared.content_length_lines == 1 {
-            cl_first = Some(value);
-          } else {
-            declared.length_not_single = true;
+          fields_len = fields_len
+            .saturating_add(name_bytes.len())
+            .saturating_add(value.len());
+          // Record `Host` and `Content-Length` inline and defer their value
+          // validation until after the SIMD region exits, keeping the common
+          // request/response loops completely free of out-of-line cold calls
+          // and vector register spills.
+          match name_bytes.len() {
+            2 if swar::eq_ascii_te(name_bytes) => reduce_key_field_cold(declared, 2, value),
+            4 if swar::eq_ascii_host(name_bytes) => {
+              declared.host_lines = declared.host_lines.saturating_add(1);
+              if declared.host_lines == 1 {
+                host_first = Some(value);
+              }
+            }
+            6 if swar::eq_ascii_expect(name_bytes) => reduce_key_field_cold(declared, 6, value),
+            7 if swar::eq_ascii_upgrade(name_bytes) => reduce_key_field_cold(declared, 7, value),
+            10 if swar::eq_ascii_connection(name_bytes) => match value.len() {
+              5 if swar::eq_ascii_close(value) => declared.close = true,
+              10 if swar::eq_ascii_keep_alive(value) => {}
+              _ => reduce_connection(declared, value),
+            },
+            14 if swar::eq_ascii_content_length(name_bytes) => {
+              declared.content_length_lines = declared.content_length_lines.saturating_add(1);
+              if declared.content_length_lines == 1 {
+                cl_first = Some(value);
+              } else {
+                declared.length_not_single = true;
+              }
+            }
+            17 if swar::eq_ascii_transfer_encoding(name_bytes) => {
+              reduce_key_field_cold(declared, 17, value);
+            }
+            _ => {}
           }
+        });
+        // Each field line adds `: ` (2 B) and `\r\n` (2 B) = 4 B of framing.
+        fields_len = fields_len.saturating_add(self.slice.count().saturating_mul(4));
+        PrepareOut {
+          prepared: PreparedSlice {
+            slice: self.slice,
+            fault,
+            fields_len,
+          },
+          host_first,
+          cl_first,
         }
-        17 if swar::eq_ascii_transfer_encoding(name_bytes) => {
-          reduce_key_field_cold(&mut declared, 17, value);
-        }
-        _ => {}
       }
-    });
+    }
+
+    let out = if slice.count() <= 2 {
+      crate::head::swar::dispatch_baseline(PrepareSlice {
+        slice,
+        declared: &mut declared,
+      })
+    } else {
+      crate::head::swar::dispatch(PrepareSlice {
+        slice,
+        declared: &mut declared,
+      })
+    };
     if declared.host_lines == 1
-      && let Some(host_val) = host_first
+      && let Some(host_val) = out.host_first
     {
-      declared.host_invalid = !host_value_is_valid(swar::trim_ows_fast(host_val));
+      declared.host_invalid = !host_value_is_valid(crate::head::swar::trim_ows_fast(host_val));
     }
     if declared.content_length_lines == 1
-      && let Some(cl_val) = cl_first
+      && let Some(cl_val) = out.cl_first
     {
-      match parse_content_length(swar::trim_ows_fast(cl_val)) {
+      match parse_content_length(crate::head::swar::trim_ows_fast(cl_val)) {
         Ok(length) => declared.length = Some(length),
         Err(_) => declared.length_not_single = true,
       }
     }
-    Some(prepared)
+    Some(out.prepared)
   } else {
     headers.for_each(&mut |name, value| {
       let name = name.as_bytes();
