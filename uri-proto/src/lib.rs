@@ -45,7 +45,7 @@ pub use endpoint::{
   Joined, RequestTarget, Scheme,
 };
 pub use error::{BufferTooSmall, UriError, UriErrorKind};
-pub use uri::{Authority, Host, PortTooLarge, Uri, UriRef};
+pub use uri::{Authority, Host, PortTooLarge, ResolveError, Uri, UriRef};
 
 // Test-only: the fixed-buffer formatter the `Debug` redaction tests share. It
 // allocates nothing, so those tests run on the bare `no_std` tier as well.

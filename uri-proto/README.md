@@ -28,9 +28,10 @@ path, query, and fragment bytes (an `Endpoint` prints its `Scheme` and dial
 port).
 
 **Status:** Pre-release. RFC 3986 URI/URI-reference parsing and validators (R1),
-HTTP(S)/WS(S) endpoints and prefix-preserving path joining (R2), and strict
-percent-encoding/decoding (R3) are implemented and verified by CI; public API
-may still change before 1.0.
+HTTP(S)/WS(S) endpoints and prefix-preserving path joining (R2), strict
+percent-encoding/decoding (R3), and strict RFC 3986 §5.2 reference resolution
+(`Uri::resolve_into`, `resolved_max_len`, `resolve_to_string`) are implemented
+and verified by CI; public API may still change before 1.0.
 
 ## Examples
 
@@ -120,12 +121,34 @@ assert_eq!(&dec[..dec_len], b"hello world!");
 # fn main() { assert!(run().is_some()); }
 ```
 
+### RFC 3986 reference resolution
+
+Resolve a `UriRef` against a base `Uri` per strict RFC 3986 §5.2 into a
+caller-owned buffer (`Uri::resolve_into`), bounded in O(1) by
+`Uri::resolved_max_len`:
+
+```rust
+use uri_proto::{Uri, UriRef};
+
+# fn run() -> Option<()> {
+let base = Uri::parse("https://api.example.com/v1/items?page=1#top").ok()?;
+let reference = UriRef::parse("../orders?active=true").ok()?;
+
+let mut buf = [0u8; 64];
+let bound = base.resolved_max_len(reference);
+let resolved = base.resolve_into(reference, &mut buf[..bound]).ok()?;
+assert_eq!(resolved.as_str(), "https://api.example.com/orders?active=true");
+# Some(())
+# }
+# fn main() { assert!(run().is_some()); }
+```
+
 ## Portability tiers & feature flags
 
 | Tier / feature | Default | `#![no_std]` | Allocator | What it enables |
 |----------------|:-------:|:------------:|:---------:|-----------------|
-| Bare (`--no-default-features`) | | yes | none | Zero dependencies; all parsers, validators, `write_into` / `Display`, streaming `pct`, and `core::error::Error` |
-| `alloc` | | yes | `alloc` | Adds `RequestTarget::to_cow`, `pct::encode_to_cow`, `pct::decode_to_vec`, and `pct::decode_utf8` |
+| Bare (`--no-default-features`) | | yes | none | Zero dependencies; all parsers, validators, `write_into` / `resolve_into` / `Display`, streaming `pct`, and `core::error::Error` |
+| `alloc` | | yes | `alloc` | Adds `Uri::resolve_to_string`, `RequestTarget::to_cow`, `pct::encode_to_cow`, `pct::decode_to_vec`, and `pct::decode_utf8` |
 | `no-atomic` | | yes | `alloc` | Enables the same heap convenience helpers without `std` on targets lacking native atomic CAS |
 | `std` | ✅ | no | `std` | Enables `std` and the heap convenience helpers above |
 
@@ -142,6 +165,18 @@ Standard:
 - No IDNA/punycode host translation, decimal/octal IPv4 shorthand expansion, or `file:` special cases.
 - `Endpoint` rejects userinfo (`user:pass@`) and fragments (`#...`) instead of carrying credentials or silently dropping fragments.
 - No lossy error recovery: malformed syntax fails at the first invalid byte offset with a typed error.
+- Authorityless targets whose reduced path would start with `//` fail with `ResolveError::AuthoritylessDoubleSlash` rather than prepending `/.` or `./`.
+
+### `BaseEndpoint::join` vs `Uri::resolve_into`
+
+| Entry point | Use case | Base last segment | `.` / `..` segments | `//` network-path | `#` fragment |
+|---|---|---|---|---|---|
+| `BaseEndpoint::join` | API path construction (`https://api.venue.com/v1` + `orders`) | **Kept** (`/v1/orders`) | **Refused** (`DotSegment`, incl. `%2e`, `%2f`/`%5c` splits, `;` params) | **Refused** (`NetworkPath`) | **Refused** (`Fragment`) |
+| `Uri::resolve_into` | RFC 3986 §5.2 resolution (HTTP `Location`, links) | **Dropped** on merge (`/v1` -> `/orders`) | **Removed** per §5.2.4; `..` clamped at root | **Accepted** (replaces authority) | **Accepted** (`T.fragment = R.fragment`) |
+
+`Endpoint` exposes no `resolve` method; callers resolving a peer-chosen
+reference call `endpoint.uri().resolve_into(loc_ref, &mut buf)?` and pass the
+result through `Endpoint::from_uri(resolved)?` before dialling.
 
 ## License
 

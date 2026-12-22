@@ -1,5 +1,14 @@
 # UNRELEASED
 
+## `uri-proto` — RFC 3986 §5.2 reference resolution
+
+`uri-proto` now provides strict RFC 3986 §5.2 URI-reference resolution across `no_std`, `no-atomic`, `alloc`, and `std` feature tiers with zero runtime allocations in the core API.
+
+### Added
+
+- **Reference resolution (`Uri::resolved_max_len`, `Uri::resolve_into`, `Uri::resolve_to_string`, `ResolveError`):** resolves a `UriRef` against a base `Uri` per RFC 3986 §5.2 (strict scheme handling, base fragment ignored, literal `.` and `..` removal clamping at root, zero re-parse passes with rebased authority offsets), with an upfront target-keyed `AuthoritylessDoubleSlash` dry-run guard taking precedence over `BufferTooSmall`, nothing written to `out` on any error, redacted `Debug` and `Display`, and `no-panic` link proofs.
+- **Documentation and corpora:** documents the `BaseEndpoint::join` vs `Uri::resolve_into` contract boundary in rustdoc and `uri-proto/README.md`, adds all 42 RFC 3986 §5.4 examples and 48 Appendix C resolution vectors, and wires the exhaustive 2,557,088-pair resolution differential corpora into `uri-corpus`.
+
 ## `fulmar-reactor` and `fulmar-compio` — replace `WsUrl` with `uri_proto::Endpoint`
 
 Both WebSocket drivers now validate URLs through `uri_proto::Endpoint` instead of the duplicated
