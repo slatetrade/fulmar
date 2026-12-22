@@ -347,6 +347,11 @@ const PROOFS: &[Proof] = &[
     env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
     controls: &[LIE],
   },
+  Proof {
+    krate: "fulmar-tls",
+    env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
+    controls: &[LIE],
+  },
 ];
 
 /// The file, under a crate root, this check reads.
@@ -3527,6 +3532,7 @@ mod tests {
         "h3-proto",
         "formdata-proto",
         "uri-proto",
+        "fulmar-tls",
       ],
       &mut report,
     )
