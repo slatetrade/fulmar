@@ -15,6 +15,7 @@ use crate::{
 
 /// Normalisation depth for [`Uri::normalize_into`] and [`Uri::eq_normalized`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 pub enum NormalizeMode {
   /// RFC 3986 §6.2.2 syntax-based normalisation: lowercase scheme and host,
   /// uppercase `%XX` hex digits, decode unreserved percent-encodings, and

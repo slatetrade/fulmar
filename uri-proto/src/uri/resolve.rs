@@ -366,18 +366,24 @@ impl Uri<'_> {
   /// merge, removes dot segments (clamping `..` at root), and lets `reference`
   /// replace the authority or scheme. Use `resolve_into` for peer-chosen
   /// references (such as HTTP `Location` redirects), never for constructing API
-  /// paths, and validate the result with
+  /// paths. Resolve against the URI of the request that was sent (after a
+  /// [`BaseEndpoint::join`](crate::BaseEndpoint::join), the joined URI), strip
+  /// any fragment with [`Uri::without_fragment`] (RFC 9110 §10.2.2 permits
+  /// fragments in `Location`, such as `Location: /People.html#tim`), and
+  /// validate the result with
   /// [`Endpoint::from_uri`](crate::Endpoint::from_uri) before dialling.
   ///
   /// Only literal `.` and `..` path segments are removed per RFC 3986 §5.2.4;
   /// percent-encoded spellings such as `%2e` stay verbatim (`http://a/b/c`
-  /// with `%2e%2e/g` resolves to `http://a/b/%2e%2e/g`), so apply path policy
-  /// only after decoding or normalising encoded dot segments. Base paths ending
-  /// in `..` or containing `%2e` also follow RFC 3986 §5.2.3 literally
-  /// (`http://a/b/..` with `g` resolves to `http://a/b/g`; RFC 3986 erratum
-  /// 4789 is Held for Document Update), and excess `..` segments clamp at root
-  /// (`../../../g` becomes `http://a/g`; RFC 3986 erratum 4547 is also Held for
-  /// Document Update).
+  /// with `%2e%2e/g` resolves to `http://a/b/%2e%2e/g`).
+  /// [`Uri::normalize_into`] with
+  /// [`NormalizeMode::Syntax`](crate::NormalizeMode::Syntax) folds them; apply
+  /// path policy after that. Base paths ending in `..` or containing `%2e` also
+  /// follow RFC 3986 §5.2.3 literally (`http://a/b/..` with `g` resolves to
+  /// `http://a/b/g`; RFC 3986 erratum 4789 is Held for Document Update), and
+  /// excess `..` segments clamp at root (`../../../g` becomes `http://a/g`;
+  /// RFC 3986 erratum 4547 is also Held for Document Update). Normalise the
+  /// base first when it may end in `..` or contain `%2e` segments.
   ///
   /// On `Ok`, bytes in `out` past the returned `Uri::as_str().len()` are
   /// unspecified (they may hold popped path segments). On any `Err`, nothing is
