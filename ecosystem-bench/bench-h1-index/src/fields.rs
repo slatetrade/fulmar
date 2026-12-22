@@ -61,7 +61,9 @@ pub(crate) fn fields<V: Variant, const REQUEST: bool>(
   for (&[delimiter, end], span) in lines.iter().zip(spans.iter_mut()) {
     let delimiter = usize::from(delimiter);
     let end = usize::from(end);
-    let edges = if V::TWO_LOADS {
+    let edges = if V::LEAN {
+      edges_of_a_slice(data, delimiter, end)?
+    } else if V::TWO_LOADS {
       edges_by_two_loads(data, delimiter, end)?
     } else {
       edges_by_four_loads(data, delimiter, end)?
@@ -69,7 +71,10 @@ pub(crate) fn fields<V: Variant, const REQUEST: bool>(
     let value = edges.value;
     let name_len = delimiter.wrapping_sub(start);
     let value_len = end.wrapping_sub(value);
-    wrong |= edges.wrong | u32::from(name_len == 0);
+    wrong |= edges.wrong;
+    if !V::LEAN {
+      wrong |= u32::from(name_len == 0);
+    }
 
     *span = Span {
       name: start as u16,
@@ -102,6 +107,21 @@ fn edges_by_four_loads(data: &[u8], delimiter: usize, end: usize) -> Option<Edge
   wrong |= u32::from(u16::from_le_bytes(pair(data, end)?) ^ CRLF);
   let first = *data.get(value)?;
   let last = *data.get(end.wrapping_sub(1))?;
+  wrong |= u32::from((value != end) & ((first < 0x21) | (last < 0x21)));
+  Some(Edges { value, wrong })
+}
+
+/// One slice from the colon to the LF, so that one check of its length does for all six bytes. Even
+/// the line of an empty value has three of them.
+#[inline(always)]
+fn edges_of_a_slice(data: &[u8], delimiter: usize, end: usize) -> Option<Edges> {
+  let line = data.get(delimiter..end + 2)?;
+  let (&[colon, second, third], &[last, cr, lf]) = (line.first_chunk()?, line.last_chunk()?);
+  let has_space = second == b' ';
+  let value = delimiter + 1 + usize::from(has_space);
+  let first = if has_space { third } else { second };
+  let mut wrong = u32::from(colon ^ b':');
+  wrong |= u32::from(u16::from_le_bytes([cr, lf]) ^ CRLF);
   wrong |= u32::from((value != end) & ((first < 0x21) | (last < 0x21)));
   Some(Edges { value, wrong })
 }

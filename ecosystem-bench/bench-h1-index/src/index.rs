@@ -135,13 +135,16 @@ fn step<S: Scanner, V: Variant, const STORE: bool, const SHORT: bool>(
     t.carrying_add(starts, state.in_name)
   };
   let delimiters = sum & !t;
+  // A delimiter never falls on a line's end. On a line's first byte it leaves an empty name, which
+  // stage 2 looks for if this does not.
+  let clashes = delimiters & if V::LEAN { ends | starts } else { ends };
   let third = np & behind_one & behind_two;
   state.outside = np >> 63;
   state.outside_two = np >> 62;
   state.in_name = in_name;
 
   if third == 0 {
-    if delimiters & ends != 0 {
+    if clashes != 0 {
       return Step::Refuse;
     }
     return match flatten::<_, V, STORE, SHORT>(scan, delimiters | ends, base, state.count, out) {
@@ -162,7 +165,7 @@ fn step<S: Scanner, V: Variant, const STORE: bool, const SHORT: bool>(
     return Step::Refuse;
   }
   let keep = ((1u64 << i) - 1) >> 1;
-  if delimiters & ends & keep != 0 {
+  if clashes & keep != 0 {
     return Step::Refuse;
   }
   match flatten::<_, V, STORE, SHORT>(scan, (delimiters | ends) & keep, base, state.count, out) {

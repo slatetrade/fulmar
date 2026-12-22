@@ -1,5 +1,5 @@
-//! Every variant of the index-first prototype on the fixed heads and on the varied ones. The rows
-//! differ from the base's in one thing each, and no other contender stands in their two groups.
+//! The candidate and what is made from it, next to the base, on the fixed heads and on the varied
+//! ones. No other contender stands in these two groups.
 
 use std::hint::black_box;
 
@@ -13,7 +13,7 @@ use bench_common::{
 };
 use bench_h1_index::{
   Storage, Tier, TierKind,
-  variant::{Candidate, Variant, Visit, visit_all},
+  variant::{Base, Candidate, Variant, Visit, visit_candidates},
 };
 
 use super::index_first::{
@@ -21,10 +21,41 @@ use super::index_first::{
   response_case, walk_request, walk_request_at, walk_response, walk_response_at,
 };
 
-struct Head {
-  workload_id: &'static str,
-  workload_label: &'static str,
-  input: &'static [u8],
+pub(crate) struct Head {
+  pub(crate) workload_id: &'static str,
+  pub(crate) workload_label: &'static str,
+  pub(crate) input: &'static [u8],
+}
+
+/// The four fixed requests.
+pub(crate) fn requests() -> [Head; 4] {
+  let head = |workload_id: &'static str, workload_label: &'static str, input: &'static [u8]| Head {
+    workload_id,
+    workload_label,
+    input,
+  };
+  [
+    head(
+      "1a_get_browser",
+      "1a. get_browser (658 B, 14h)",
+      normalize_crlf_head(GET_BROWSER_SRC).leak(),
+    ),
+    head(
+      "1b_request_fields",
+      "1b. request_fields (4,096 B, 40h)",
+      normalize_crlf_head(REQUEST_FIELDS_SRC).leak(),
+    ),
+    head(
+      "1d_classic_httparse",
+      "1d. Classic httparse (720 B, 9h)",
+      CLASSIC_HTTPARSE,
+    ),
+    head(
+      "1e_minimal_api_get",
+      "1e. Minimal API GET (110 B, 4h)",
+      MINIMAL_API_GET,
+    ),
+  ]
 }
 
 struct Rows {
@@ -137,44 +168,19 @@ impl Visit for Rows {
 }
 
 pub(crate) fn cases() -> Vec<BenchCase> {
-  let head = |workload_id: &'static str, workload_label: &'static str, input: &'static [u8]| Head {
-    workload_id,
-    workload_label,
-    input,
-  };
   let mut rows = Rows {
-    requests: [
-      head(
-        "1a_get_browser",
-        "1a. get_browser (658 B, 14h)",
-        normalize_crlf_head(GET_BROWSER_SRC).leak(),
-      ),
-      head(
-        "1b_request_fields",
-        "1b. request_fields (4,096 B, 40h)",
-        normalize_crlf_head(REQUEST_FIELDS_SRC).leak(),
-      ),
-      head(
-        "1d_classic_httparse",
-        "1d. Classic httparse (720 B, 9h)",
-        CLASSIC_HTTPARSE,
-      ),
-      head(
-        "1e_minimal_api_get",
-        "1e. Minimal API GET (110 B, 4h)",
-        MINIMAL_API_GET,
-      ),
-    ],
-    response: head(
-      "1c_response",
-      "1c. response (471 B, 12h)",
-      normalize_crlf_head(RESPONSE_SRC).leak(),
-    ),
+    requests: requests(),
+    response: Head {
+      workload_id: "1c_response",
+      workload_label: "1c. response (471 B, 12h)",
+      input: normalize_crlf_head(RESPONSE_SRC).leak(),
+    },
     varied_requests: varied::requests(),
     varied_responses: varied::responses(),
     cases: Vec::new(),
   };
-  visit_all(Tier::current().kind(), &mut rows);
+  rows.visit::<Base>();
+  visit_candidates(Tier::current().kind(), &mut rows);
   rows.add_narrow();
   rows.cases
 }

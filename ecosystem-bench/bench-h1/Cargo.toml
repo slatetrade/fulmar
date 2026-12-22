@@ -11,6 +11,7 @@ description = "Isolated HTTP/1.1 ecosystem benchmark harness (h1-proto with mems
 bench-common = { path = "../bench-common" }
 bench-h1-index = { path = "../bench-h1-index" }
 h1-proto = { path = "../../h1-proto", default-features = false, features = ["std", "memspan"] }
+h1-main = { package = "h1-proto", git = "https://github.com/slatetrade/fulmar", rev = "7d693dbd2e431da31e7c807c8bec63f70fc01c49" }
 httparse = { version = "1.10.1", features = ["std"] }
 verilith-http = "0.1.0"
 thhp = "0.2.0"

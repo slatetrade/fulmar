@@ -2,6 +2,7 @@
 //! head encoding comparing `h1-proto` (`memspan`) against Rust and C competitors.
 
 mod index_first;
+mod main_parser;
 mod variants;
 mod varied;
 
@@ -19,7 +20,7 @@ use bench_common::fixtures::{
   hash_header_ordered, hash_header_pair, normalize_crlf_head,
 };
 use bench_common::{BenchCase, CaseMeta};
-use bench_h1_index::variant::{Base, Candidate};
+use bench_h1_index::variant::{Candidate, CandidateLean};
 use bytecodec::bytes::RemainingBytesDecoder;
 use bytecodec::{DecodeExt, EncodeExt};
 use bytes::{BufMut, BytesMut};
@@ -2925,7 +2926,7 @@ pub fn build_cases() -> Vec<BenchCase> {
       workload_label,
       input,
     ));
-    cases.extend(index_first::stage_cases::<Base>(
+    cases.extend(index_first::stage_cases::<CandidateLean>(
       workload_id,
       workload_label,
       input,
@@ -2937,5 +2938,6 @@ pub fn build_cases() -> Vec<BenchCase> {
     ));
   }
   cases.extend(variants::cases());
+  cases.extend(main_parser::cases());
   cases
 }

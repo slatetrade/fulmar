@@ -1,6 +1,6 @@
-//! The variants of the parser that one build holds, so that one machine times them side by side. Each
-//! of them differs from [`Base`] in one thing, and [`Candidate`] in all that are to stay. The last two
-//! are the candidate with one thing more.
+//! The variants of the parser that one build holds, so that one machine times them side by side. The
+//! first ones differ from [`Base`] in one thing each. [`Candidate`] has what won among them, and the
+//! last ones are the candidate with one thing more.
 
 use memspan::TierKind;
 
@@ -40,6 +40,9 @@ pub trait Variant: Copy + 'static {
   const TWO_LOADS: bool = false;
   /// Whether stage 2 looks at a name's first letter before it compares the name.
   const FIRST_LETTER: bool = false;
+  /// Whether each check of a field line is made once: stage 1 refuses an empty name, for a whole block
+  /// at a time, and stage 2 cuts the line out of the input with one check of its bounds.
+  const LEAN: bool = false;
 }
 
 macro_rules! variants {
@@ -78,54 +81,45 @@ variants! {
   "first letter" => FirstLetter { FIRST_LETTER: bool = true }
   "P with bytes above 0x7F" => ObsText { OBS_TEXT: bool = true }
   "P with bytes above 0x7F and the tab" => ObsTextAndTab { OBS_TEXT: bool = true, TAB: bool = true }
-  "candidate" => Candidate {
-    OBS_TEXT: bool = true,
+  "candidate" => Candidate { WRITES: usize = 6, COMPRESSED: usize = 16 }
+  "candidate, each check once" => CandidateLean {
     WRITES: usize = 6,
-    HALVES: usize = 4,
     COMPRESSED: usize = 16,
-    SHORT: usize = 192,
-    ONE_ADDITION: bool = true,
+    LEAN: bool = true,
+  }
+  "candidate, P with bytes above 0x7F" => CandidateObsText {
+    WRITES: usize = 6,
+    COMPRESSED: usize = 16,
+    OBS_TEXT: bool = true,
+  }
+  "candidate, look-ups of 32 bytes" => CandidateSteps32 {
+    WRITES: usize = 6,
+    COMPRESSED: usize = 16,
     STEP: usize = 32,
-    TWO_LOADS: bool = true,
-    FIRST_LETTER: bool = true,
+  }
+  "candidate, 4 writes for each half" => CandidateHalves {
+    WRITES: usize = 6,
+    COMPRESSED: usize = 16,
+    HALVES: usize = 4,
+  }
+  "candidate, volatile stores" => CandidateVolatile {
+    WRITES: usize = 6,
+    COMPRESSED: usize = 16,
+    VOLATILE: bool = true,
+  }
+  "candidate, a fresh index" => CandidateFresh {
+    WRITES: usize = 6,
+    COMPRESSED: usize = 16,
+    FRESH_INDEX: bool = true,
   }
 }
-
-/// The candidate's constants, each of which another variant may change.
-macro_rules! like_the_candidate {
-  ($name:literal => $variant:ident { $constant:ident: $type:ty = $value:expr }) => {
-    #[doc = $name]
-    #[derive(Clone, Copy, Debug)]
-    pub struct $variant;
-
-    impl Variant for $variant {
-      const NAME: &'static str = $name;
-      const OBS_TEXT: bool = Candidate::OBS_TEXT;
-      const TAB: bool = Candidate::TAB;
-      const WRITES: usize = Candidate::WRITES;
-      const HALVES: usize = Candidate::HALVES;
-      const COMPRESSED: usize = Candidate::COMPRESSED;
-      const SHORT: usize = Candidate::SHORT;
-      const MASK_SPACE: bool = Candidate::MASK_SPACE;
-      const ONE_ADDITION: bool = Candidate::ONE_ADDITION;
-      const STEP: usize = Candidate::STEP;
-      const TWO_LOADS: bool = Candidate::TWO_LOADS;
-      const FIRST_LETTER: bool = Candidate::FIRST_LETTER;
-      const $constant: $type = $value;
-    }
-  };
-}
-
-like_the_candidate! { "candidate with volatile stores" => CandidateVolatile { VOLATILE: bool = true } }
-like_the_candidate! { "candidate with a fresh index" => CandidateFresh { FRESH_INDEX: bool = true } }
 
 /// What to do with a variant.
 pub trait Visit {
   fn visit<V: Variant>(&mut self);
 }
 
-/// Visits every variant whose code on this tier is not the base's: the base first, the candidate and
-/// what is made from it last.
+/// Visits every variant whose code on this tier is not the base's, the base first.
 pub fn visit_all(kind: TierKind, visitor: &mut impl Visit) {
   visitor.visit::<Base>();
   visitor.visit::<SixWrites>();
@@ -149,7 +143,20 @@ pub fn visit_all(kind: TierKind, visitor: &mut impl Visit) {
   visitor.visit::<FirstLetter>();
   visitor.visit::<ObsText>();
   visitor.visit::<ObsTextAndTab>();
+  visit_candidates(kind, visitor);
+}
+
+/// Visits the candidate, and what is made from it where that changes the tier's code.
+pub fn visit_candidates(kind: TierKind, visitor: &mut impl Visit) {
   visitor.visit::<Candidate>();
-  visitor.visit::<CandidateVolatile>();
+  visitor.visit::<CandidateLean>();
+  visitor.visit::<CandidateObsText>();
   visitor.visit::<CandidateFresh>();
+  if kind != TierKind::Avx512 {
+    visitor.visit::<CandidateSteps32>();
+    visitor.visit::<CandidateVolatile>();
+    if kind != TierKind::Neon {
+      visitor.visit::<CandidateHalves>();
+    }
+  }
 }
