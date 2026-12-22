@@ -63,26 +63,7 @@ impl<Ro, S> std::fmt::Debug for WriteHalf<Ro, S> {
   }
 }
 
-impl<Ro: role::Role, S: crate::into_duplex::Duplex> ReadHalf<Ro, S> {
-  /// The next data message, or `None` once the connection has closed.
-  ///
-  /// This is the connection's pump: queued writes from the
-  /// [`WriteHalf`], pong echoes, keepalive pings, and the close handshake
-  /// all progress inside it.
-  ///
-  /// On a peer protocol violation, once the protocol's failure Close reaches
-  /// the wire, any messages completed before the failure are handed out first,
-  /// then `next()` returns `None` and [`closed`](Self::closed) reports the
-  /// failure code with [`Closed::clean`] set to `false`. If that Close cannot
-  /// be flushed (a transport write error, or the close budget expiring before
-  /// it drains), any buffered messages are dropped, `next()` returns the
-  /// transport error, and [`closed`](Self::closed) stays `None`. A
-  /// close-handshake deadline also yields `!clean()`, and is told apart by
-  /// [`Closed::code`], which on a deadline reports the code this side sent.
-  pub async fn next(&mut self) -> Option<Result<Message, Error>> {
-    next_message(&self.inner, &self.doorbell).await
-  }
-
+impl<Ro, S> ReadHalf<Ro, S> {
   /// How the connection ended, once [`next`](Self::next) has returned `None`.
   ///
   /// On a peer protocol violation, once any earlier completed messages have
@@ -133,6 +114,27 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> ReadHalf<Ro, S> {
   }
 }
 
+impl<Ro: role::Role, S: crate::into_duplex::Duplex> ReadHalf<Ro, S> {
+  /// The next data message, or `None` once the connection has closed.
+  ///
+  /// This is the connection's pump: queued writes from the
+  /// [`WriteHalf`], pong echoes, keepalive pings, and the close handshake
+  /// all progress inside it.
+  ///
+  /// On a peer protocol violation, once the protocol's failure Close reaches
+  /// the wire, any messages completed before the failure are handed out first,
+  /// then `next()` returns `None` and [`closed`](Self::closed) reports the
+  /// failure code with [`Closed::clean`] set to `false`. If that Close cannot
+  /// be flushed (a transport write error, or the close budget expiring before
+  /// it drains), any buffered messages are dropped, `next()` returns the
+  /// transport error, and [`closed`](Self::closed) stays `None`. A
+  /// close-handshake deadline also yields `!clean()`, and is told apart by
+  /// [`Closed::code`], which on a deadline reports the code this side sent.
+  pub async fn next(&mut self) -> Option<Result<Message, Error>> {
+    next_message(&self.inner, &self.doorbell).await
+  }
+}
+
 impl<Ro, S> Drop for ReadHalf<Ro, S> {
   fn drop(&mut self) {
     let mut inner = self.inner.borrow_mut();
@@ -171,44 +173,6 @@ impl<Ro, S> Drop for ReadHalf<Ro, S> {
 }
 
 impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
-  /// When inbound bytes from the peer were last fed to the protocol, whether
-  /// or not a frame completed (initialized to the connection's construction
-  /// [`Instant`](std::time::Instant)).
-  ///
-  /// Exposed on [`WriteHalf`] so a task holding it can check peer liveness
-  /// while the reader task is parked in [`ReadHalf::next`].
-  ///
-  /// - Stamped when bytes are **fed** to the protocol, not when they arrive on
-  ///   the socket: the two differ for leftover bytes read during the opening
-  ///   handshake and for bytes buffered across a cancelled [`ReadHalf::next`].
-  /// - Advances **only while [`ReadHalf::next`] is polled**; a reader that
-  ///   stops polling looks like a silent peer.
-  /// - **Freezes** once the connection closes (or once [`ReadHalf`] is
-  ///   dropped).
-  pub fn last_received(&self) -> std::time::Instant {
-    self.inner.borrow().last_received
-  }
-
-  /// When a Pong frame was last decoded, or `None` before the first Pong.
-  ///
-  /// Exposed on [`WriteHalf`] so a ping loop holding it can observe replies
-  /// while the reader task is parked in [`ReadHalf::next`]. Any Pong counts,
-  /// solicited or not — RFC 6455 §5.5.3:
-  /// "A Pong frame MAY be sent unsolicited. This serves as a unidirectional
-  /// heartbeat."
-  ///
-  /// - Stamped with the feed pass's [`Instant`](std::time::Instant) when the
-  ///   bytes carrying the Pong are **fed** to the protocol, not when they
-  ///   arrive on the socket (they differ for handshake leftover bytes and for
-  ///   bytes kept across a cancelled [`ReadHalf::next`]).
-  /// - Advances **only while [`ReadHalf::next`] is polled**; a reader that
-  ///   stops polling looks like a silent peer.
-  /// - **Freezes** once the connection closes (or once [`ReadHalf`] is
-  ///   dropped).
-  pub fn last_pong(&self) -> Option<std::time::Instant> {
-    self.inner.borrow().last_pong
-  }
-
   /// Sends a whole data message (pumped by the read half).
   pub async fn send(&mut self, message: Message) -> Result<(), Error> {
     match &message {
@@ -295,6 +259,46 @@ impl<Ro: role::Role, S: crate::into_duplex::Duplex> WriteHalf<Ro, S> {
         })
       })
       .await
+  }
+}
+
+impl<Ro, S> WriteHalf<Ro, S> {
+  /// When inbound bytes from the peer were last fed to the protocol, whether
+  /// or not a frame completed (initialized to the connection's construction
+  /// [`Instant`](std::time::Instant)).
+  ///
+  /// Exposed on [`WriteHalf`] so a task holding it can check peer liveness
+  /// while the reader task is parked in [`ReadHalf::next`].
+  ///
+  /// - Stamped when bytes are **fed** to the protocol, not when they arrive on
+  ///   the socket: the two differ for leftover bytes read during the opening
+  ///   handshake and for bytes buffered across a cancelled [`ReadHalf::next`].
+  /// - Advances **only while [`ReadHalf::next`] is polled**; a reader that
+  ///   stops polling looks like a silent peer.
+  /// - **Freezes** once the connection closes (or once [`ReadHalf`] is
+  ///   dropped).
+  pub fn last_received(&self) -> std::time::Instant {
+    self.inner.borrow().last_received
+  }
+
+  /// When a Pong frame was last decoded, or `None` before the first Pong.
+  ///
+  /// Exposed on [`WriteHalf`] so a ping loop holding it can observe replies
+  /// while the reader task is parked in [`ReadHalf::next`]. Any Pong counts,
+  /// solicited or not — RFC 6455 §5.5.3:
+  /// "A Pong frame MAY be sent unsolicited. This serves as a unidirectional
+  /// heartbeat."
+  ///
+  /// - Stamped with the feed pass's [`Instant`](std::time::Instant) when the
+  ///   bytes carrying the Pong are **fed** to the protocol, not when they
+  ///   arrive on the socket (they differ for handshake leftover bytes and for
+  ///   bytes kept across a cancelled [`ReadHalf::next`]).
+  /// - Advances **only while [`ReadHalf::next`] is polled**; a reader that
+  ///   stops polling looks like a silent peer.
+  /// - **Freezes** once the connection closes (or once [`ReadHalf`] is
+  ///   dropped).
+  pub fn last_pong(&self) -> Option<std::time::Instant> {
+    self.inner.borrow().last_pong
   }
 
   /// Starts the close handshake and resolves once the Close frame is on the
