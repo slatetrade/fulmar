@@ -4172,3 +4172,73 @@ fn swar_find_crlf_has_no_cross_lane_borrow_false_positives() {
     fold.assert_same(&whole, format_args!("discontiguous cut at {cut}"));
   }
 }
+
+#[test]
+fn pair_scan_long_body_trailing_cr_and_consecutive_crlf() {
+  // Long part head (>= 256 bytes, exercising `FindCrlf` memspan dispatch)
+  // containing bare CRs inside field values, followed by a > 256-byte binary
+  // body (exercising `SkipToCr` `skip_until_pair`) containing lone CRs,
+  // false-positive `\r\nX`, and `\r\n\r\n--B--` right at the delimiter seam.
+  let mut body = [b'x'; 700];
+  let mut at = 0usize;
+  let push = |dst: &mut [u8], pos: &mut usize, src: &[u8]| {
+    dst[*pos..*pos + src.len()].copy_from_slice(src);
+    *pos += src.len();
+  };
+  push(&mut body, &mut at, b"--B\r\nX-Long: ");
+  let head_val_start = at;
+  at += 270;
+  body[head_val_start + 15] = b'\r';
+  body[head_val_start + 120] = b'\r';
+  body[head_val_start + 260] = b'\r';
+  push(&mut body, &mut at, b"\r\nX-Second: ok\r\n\r\n");
+
+  let content_start = at;
+  let content_len = 280usize;
+  at += content_len;
+  // Scatter lone CRs and false-positive CRLFs well past the 64-byte prefix
+  // probe, plus `\r\n` right before the closing `\r\n--B--\r\n`.
+  for off in [5usize, 63, 64, 127, 128, 191, 192, 240, 275] {
+    body[content_start + off] = b'\r';
+  }
+  body[content_start + 150] = b'\r';
+  body[content_start + 151] = b'\n';
+  body[content_start + 152] = b'Z';
+  body[content_start + 278] = b'\r';
+  body[content_start + 279] = b'\n';
+
+  let close_at = at;
+  push(&mut body, &mut at, b"\r\n--B--\r\n");
+  let slice = &body[..at];
+
+  let whole = fold_whole(b"B", 512, slice);
+  assert_eq!(whole.content(0).len(), content_len);
+  let head = PartHead {
+    bytes: whole.head(0),
+  };
+  let mut fields = head.fields();
+  let first_line = fields.next().expect("first header line");
+  assert_eq!(first_line.len(), 278);
+  assert_eq!(fields.next(), Some(b"X-Second: ok".as_slice()));
+  assert_eq!(fields.next(), None);
+  let mut held = Buf::new();
+  let mut fold = Fold::new();
+  // Cut right after lone `\r` at `close_at + 1` (so chunk 1 ends in `\r\n\r`
+  // past the 128-byte dispatch threshold -> hits `rest.last() == Some(&b'\r')`
+  // inside `SkipToCr`), as well as right after `\r\n` and `\r\n-`.
+  for cut in [
+    content_start + 151,
+    content_start + 279,
+    close_at,
+    close_at + 1,
+    close_at + 2,
+    close_at + 3,
+  ] {
+    let mut framer = Framer::new(b"B", 512).unwrap();
+    fold_contiguous(&mut framer, slice, &[cut], &mut held, &mut fold);
+    fold.assert_same(&whole, format_args!("contiguous cut at {cut}"));
+    let mut discontig = Framer::with_scratch(b"B", [0u8; 512], 512).unwrap();
+    fold_discontiguous(&mut discontig, slice, &[cut], &mut fold);
+    fold.assert_same(&whole, format_args!("discontiguous cut at {cut}"));
+  }
+}
