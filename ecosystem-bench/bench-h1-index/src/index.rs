@@ -100,7 +100,7 @@ fn step<S: Scanner>(
   let np = !p;
   // Inside one long value: nothing starts here and nothing ends. Without the test of the last byte,
   // a line that starts at this block's first byte would be lost.
-  if np | state.outside | u64::from(state.in_name) == 0 {
+  if np | u64::from(state.in_name) == 0 {
     state.outside_two = 0;
     return Step::Next;
   }
