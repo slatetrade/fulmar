@@ -15,10 +15,10 @@
 //! # Coverage
 //!
 //! Shims in this file cover:
-//! - [`Uri::parse`], [`Uri::resolved_max_len`], [`Uri::resolve_into`],
-//!   [`Uri::normalized_max_len`], [`Uri::normalize_into`],
-//!   [`Uri::eq_normalized`], and every accessor on `Uri`, `Authority`, and
-//!   `Host`, including `Authority::port`;
+//! - [`Uri::parse`], [`Uri::without_fragment`], [`Uri::resolved_max_len`],
+//!   [`Uri::resolve_into`], [`Uri::normalized_max_len`],
+//!   [`Uri::normalize_into`], [`Uri::eq_normalized`], and every accessor on
+//!   `Uri`, `Authority`, and `Host`, including `Authority::port`;
 //! - [`UriRef::parse`] and every accessor on `UriRef` (`is_relative`,
 //!   `as_uri`, `scheme`, `scheme_is`, `authority`, `path`, `query`, `fragment`);
 //! - [`Authority::parse`] and every accessor on `Authority` and `Host`;
@@ -478,6 +478,30 @@ fn endpoint_and_base_join_are_panic_free() {
       black_box(tiny.as_mut_slice())
     ) > 0
   );
+}
+
+no_panic_shim! {
+  /// Shim over `Uri::without_fragment` and all returned `Uri`, `Authority`, and `Host` accessors.
+  fn shim_uri_without_fragment(s: &str, scheme_cmp: &str) -> usize {
+    match Uri::parse(s) {
+      Ok(u) => uri_sum(u.without_fragment(), scheme_cmp),
+      Err(err) => err.at(),
+    }
+  }
+}
+
+#[test]
+fn without_fragment_is_panic_free() {
+  for s in [
+    "https://example.org/People.html#tim",
+    "https://example.org/People.html?q=1#tim",
+    "https://example.org/People.html#",
+    "https://example.org/People.html?#",
+    "https://example.org/People.html",
+    "urn:example:animal#top",
+  ] {
+    assert!(shim_uri_without_fragment(black_box(s), black_box("https")) > 0);
+  }
 }
 
 no_panic_shim! {

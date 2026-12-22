@@ -251,6 +251,27 @@ impl<'a> Uri<'a> {
   pub fn fragment(&self) -> Option<&'a str> {
     self.inner.fragment()
   }
+
+  /// Returns a [`Uri`] over the same slice with any `#fragment` removed.
+  ///
+  /// Runs in O(1) without allocating across every feature tier. When `self`
+  /// carries no fragment, returns `*self` unchanged; otherwise slices off `#`
+  /// and everything after it so [`Uri::fragment`] is `None` while all earlier
+  /// components stay verbatim.
+  #[inline]
+  #[must_use]
+  pub fn without_fragment(&self) -> Uri<'a> {
+    if (self.inner.flags & FLAG_FRAGMENT) == 0 {
+      return *self;
+    }
+    Uri {
+      inner: UriRef {
+        input: slice_str(self.inner.input, 0, self.inner.query_end),
+        flags: self.inner.flags & !FLAG_FRAGMENT,
+        ..self.inner
+      },
+    }
+  }
 }
 
 impl<'a> From<Uri<'a>> for UriRef<'a> {

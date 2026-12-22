@@ -403,3 +403,115 @@ fn normalize_to_string_works_on_heap_tiers() {
   assert_eq!(compact, "https://h/0");
   assert!(compact.capacity() <= compact.len() * 2);
 }
+
+#[test]
+fn without_fragment_strips_fragment_across_shapes_and_preserves_components() {
+  for (input, want, want_query) in [
+    (
+      "https://user:pass@[2001:db8::1]:8443/v1/items?page=2#section",
+      "https://user:pass@[2001:db8::1]:8443/v1/items?page=2",
+      Some("page=2"),
+    ),
+    (
+      "https://example.org/People.html#tim",
+      "https://example.org/People.html",
+      None,
+    ),
+    (
+      "https://example.org/People.html#",
+      "https://example.org/People.html",
+      None,
+    ),
+    (
+      "https://example.org/People.html?#",
+      "https://example.org/People.html?",
+      Some(""),
+    ),
+    (
+      "https://example.org/People.html",
+      "https://example.org/People.html",
+      None,
+    ),
+    ("urn:example:animal#top", "urn:example:animal", None),
+  ] {
+    let u = Uri::parse(input).unwrap();
+    let stripped = u.without_fragment();
+    assert_eq!(stripped.as_str(), want);
+    assert_eq!(stripped.scheme(), u.scheme());
+    assert_eq!(
+      stripped.authority().map(|a| (
+        a.as_str(),
+        a.userinfo(),
+        a.host_str(),
+        a.port_str(),
+        a.port()
+      )),
+      u.authority().map(|a| (
+        a.as_str(),
+        a.userinfo(),
+        a.host_str(),
+        a.port_str(),
+        a.port()
+      ))
+    );
+    assert_eq!(stripped.path(), u.path());
+    assert_eq!(stripped.query(), want_query);
+    assert_eq!(stripped.fragment(), None);
+    assert_eq!(stripped.without_fragment().as_str(), want);
+  }
+}
+
+#[test]
+fn redirect_recipe_handles_rfc9110_location_with_fragment() {
+  use crate::{BaseEndpoint, Endpoint, EndpointErrorKind};
+
+  // Direct Endpoint request URI + RFC 9110 §10.2.2 example `Location: /People.html#tim`.
+  let sent = Endpoint::parse("https://example.org/docs/index.html").unwrap();
+  let loc = UriRef::parse("/People.html#tim").unwrap();
+  let mut buf = [0u8; 64];
+  let bound = sent.uri().resolved_max_len(loc);
+  let resolved = sent.uri().resolve_into(loc, &mut buf[..bound]).unwrap();
+  assert_eq!(resolved.as_str(), "https://example.org/People.html#tim");
+  assert_eq!(resolved.fragment(), Some("tim"));
+  assert_eq!(
+    Endpoint::from_uri(resolved).unwrap_err().kind(),
+    EndpointErrorKind::Fragment
+  );
+  let target = Endpoint::from_uri(resolved.without_fragment()).unwrap();
+  assert_eq!(target.as_str(), "https://example.org/People.html");
+  assert_eq!(target.port(), 443);
+  assert_eq!(target.path_and_query(), "/People.html");
+
+  // After a `BaseEndpoint::join`, resolve against the joined request URI (not the base).
+  let base = BaseEndpoint::parse("https://example.org/api/v1").unwrap();
+  let joined = base.join("orders/42").unwrap();
+  let mut req_buf = [0u8; 64];
+  let req_len = joined.write_into(&mut req_buf).unwrap();
+  let req_str = core::str::from_utf8(&req_buf[..req_len]).unwrap();
+  let req_uri = Uri::parse(req_str).unwrap();
+
+  let rel_loc = UriRef::parse("status#top").unwrap();
+  let mut rel_buf = [0u8; 64];
+  let rel_bound = req_uri.resolved_max_len(rel_loc);
+  let rel_resolved = req_uri
+    .resolve_into(rel_loc, &mut rel_buf[..rel_bound])
+    .unwrap();
+  assert_eq!(
+    rel_resolved.as_str(),
+    "https://example.org/api/v1/orders/status#top"
+  );
+  let rel_target = Endpoint::from_uri(rel_resolved.without_fragment()).unwrap();
+  assert_eq!(
+    rel_target.as_str(),
+    "https://example.org/api/v1/orders/status"
+  );
+
+  let abs_loc = UriRef::parse("/People.html#tim").unwrap();
+  let mut abs_buf = [0u8; 64];
+  let abs_bound = req_uri.resolved_max_len(abs_loc);
+  let abs_resolved = req_uri
+    .resolve_into(abs_loc, &mut abs_buf[..abs_bound])
+    .unwrap();
+  let abs_target = Endpoint::from_uri(abs_resolved.without_fragment()).unwrap();
+  assert_eq!(abs_target.as_str(), "https://example.org/People.html");
+}

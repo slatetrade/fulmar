@@ -30,7 +30,8 @@ port).
 **Status:** Pre-release. RFC 3986 URI/URI-reference parsing and validators (R1),
 HTTP(S)/WS(S) endpoints and prefix-preserving path joining (R2), strict
 percent-encoding/decoding (R3), strict RFC 3986 §5.2 reference resolution
-(`Uri::resolve_into`, `resolved_max_len`, `resolve_to_string`), and RFC 3986
+(`Uri::resolve_into`, `resolved_max_len`, `resolve_to_string`,
+`Uri::without_fragment`), and RFC 3986
 §6.2 / RFC 9110 §4.2.3 normalisation and streaming equivalence
 (`NormalizeMode`, `Uri::normalize_into`, `normalized_max_len`,
 `normalize_to_string`, `Uri::eq_normalized`, `Endpoint::normalize_into`) are
@@ -204,8 +205,12 @@ Standard:
 | `Uri::resolve_into` | RFC 3986 §5.2 resolution (HTTP `Location`, links) | **Dropped** on merge (`/v1` -> `/orders`) | **Removed** per §5.2.4; `..` clamped at root | **Accepted** (replaces authority) | **Accepted** (`T.fragment = R.fragment`) |
 
 `Endpoint` exposes no `resolve` method; callers resolving a peer-chosen
-reference call `endpoint.uri().resolve_into(loc_ref, &mut buf)?` and pass the
-result through `Endpoint::from_uri(resolved)?` before dialling.
+`Location` reference resolve against the URI of the request that was sent
+(after a `BaseEndpoint::join`, the joined URI) via
+`request_uri.resolve_into(loc_ref, &mut buf)?`, drop any fragment with
+`resolved.without_fragment()` (RFC 9110 §10.2.2 permits fragments in
+`Location`, such as `Location: /People.html#tim`), and pass the result through
+`Endpoint::from_uri(resolved.without_fragment())?` before dialling.
 
 ## License
 
