@@ -138,6 +138,23 @@ impl<'a> HeaderSlice<'a> {
       fields_len,
     }
   }
+
+  /// Visits every `(name, value)` pair in order using a monomorphized closure.
+  #[inline]
+  pub(crate) fn for_each_pair(self, mut f: impl FnMut(&'a str, &'a [u8])) {
+    match self.0 {
+      HeaderSliceInner::Bytes(pairs) => {
+        for &(name, value) in pairs {
+          f(name, value);
+        }
+      }
+      HeaderSliceInner::Str(pairs) => {
+        for &(name, value) in pairs {
+          f(name, value.as_bytes());
+        }
+      }
+    }
+  }
 }
 
 /// Pre-validated, pre-measured immutable slice headers ready for single-pass
