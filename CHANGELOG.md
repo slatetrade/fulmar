@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `fulmar-tls` — an empty crate for the rustls 0.24 record layer
+
+A new workspace crate, not published until rustls 0.24.0 is stable. It holds no logic yet: its features, its tiers and its re-exports are what the record layer is built into.
+
+### Added
+
+- **Re-exports:** `rustls` (feature `rustls`, `=0.24.0-dev.4`), `rustls_ring` (`tls-ring`, `=0.24.0-dev.3`) and `rustls_aws_lc_rs` (`tls-aws-lc-rs` or its alias `tls`, `=0.24.0-dev.4`). `fulmar-reactor` and `fulmar-compio` stay on rustls 0.23.
+
 ## `h1-proto` — delegate absolute-form split and CONNECT port check to `uri-proto`
 
 The request-line absolute-form parser (`parse_target`) and the Tunnel-mode CONNECT port check
