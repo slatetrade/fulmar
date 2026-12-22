@@ -74,6 +74,7 @@ jobs:
           cargo test --release --manifest-path ecosystem-bench/bench-h1-index/Cargo.toml \
             --test oracle -- --nocapture
       - name: Verify all contenders compile, isolate features, and pass correctness checks
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
@@ -112,6 +113,28 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Cut the emitted code of the index-first prototype out of the benchmark
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.arch }}" = X64 ] && [ "${{ runner.os }}" = Linux ]; then
+            export CFLAGS_x86_64_unknown_linux_gnu="-mno-sse4.2"
+          fi
+          cargo build --release --manifest-path ecosystem-bench/bench-h1/Cargo.toml --bin bench_h1_time
+          syntax=""
+          if [ "${{ runner.arch }}" = X64 ]; then syntax="-M intel"; fi
+          objdump -d --demangle --no-show-raw-insn $syntax \
+            ecosystem-bench/bench-h1/target/release/bench_h1_time \
+            | python3 ci/h1_index_code.py > h1-index-code.txt
+          sed '/^====/,$d' h1-index-code.txt
+      - name: Upload the emitted code of the index-first prototype
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: h1-index-code-check-${{ matrix.os }}
+          path: h1-index-code.txt
+          if-no-files-found: error
+          retention-days: 30
 
   measure-x86_64:
     name: measure-x86_64 (${{ matrix.slot }})
@@ -220,6 +243,22 @@ jobs:
         with:
           name: ecosystem-bench-x86_64-${{ matrix.slot }}
           path: out-json/ecosystem-bench-x86_64-${{ matrix.slot }}.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Cut the emitted code of the index-first prototype out of the benchmark
+        run: |
+          set -euo pipefail
+          syntax=""
+          if [ "${{ runner.arch }}" = X64 ]; then syntax="-M intel"; fi
+          objdump -d --demangle --no-show-raw-insn $syntax \
+            ecosystem-bench/bench-h1/target/release/bench_h1_time \
+            | python3 ci/h1_index_code.py > h1-index-code.txt
+          sed '/^====/,$d' h1-index-code.txt
+      - name: Upload the emitted code of the index-first prototype
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: h1-index-code-x86_64-${{ matrix.slot }}
+          path: h1-index-code.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -334,6 +373,22 @@ jobs:
         with:
           name: ecosystem-bench-aarch64-${{ matrix.label }}
           path: out-json/ecosystem-bench-aarch64-${{ matrix.label }}.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Cut the emitted code of the index-first prototype out of the benchmark
+        run: |
+          set -euo pipefail
+          syntax=""
+          if [ "${{ runner.arch }}" = X64 ]; then syntax="-M intel"; fi
+          objdump -d --demangle --no-show-raw-insn $syntax \
+            ecosystem-bench/bench-h1/target/release/bench_h1_time \
+            | python3 ci/h1_index_code.py > h1-index-code.txt
+          sed '/^====/,$d' h1-index-code.txt
+      - name: Upload the emitted code of the index-first prototype
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: h1-index-code-aarch64-${{ matrix.label }}
+          path: h1-index-code.txt
           if-no-files-found: error
           retention-days: 30
 

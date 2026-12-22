@@ -1,6 +1,9 @@
 //! Suites 1, 2, and 3: HTTP/1.1 head parsing, chunked decoding, and outbound
 //! head encoding comparing `h1-proto` (`memspan`) against Rust and C competitors.
 
+mod index_first;
+mod varied;
+
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::io::{self, Read};
@@ -30,6 +33,7 @@ use trillium_http::{HttpConfig, HttpContext, parse_head_for_bench};
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {
   let mut m = BTreeMap::new();
   m.insert("h1-proto", "workspace (std+memspan)");
+  m.insert("bench-h1-index", "prototype");
   m.insert("verilith-http", "0.1.0");
   m.insert("thhp", "0.2.0");
   m.insert("httparse", "1.10.1 (std+simd)");
@@ -857,6 +861,13 @@ fn req_cases(
     });
   }
 
+  // 13. The index-first prototype
+  out.push(index_first::request_case(
+    workload_id,
+    workload_label,
+    wire_static,
+  ));
+
   out
 }
 
@@ -1492,6 +1503,13 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
       }),
     });
   }
+
+  // 12. The index-first prototype
+  out.push(index_first::response_case(
+    "1c_response",
+    "1c. response (471 B, 12h)",
+    wire_static,
+  ));
 
   out
 }
@@ -2888,5 +2906,18 @@ pub fn build_cases() -> Vec<BenchCase> {
     req_fields,
   ));
   cases.extend(encode_resp_cases(response));
+
+  cases.extend(varied::cases());
+  cases.extend(index_first::fallback_cases());
+  cases.extend(index_first::stage_cases(
+    "1a_get_browser",
+    "1a. get_browser (658 B, 14h)",
+    normalize_crlf_head(GET_BROWSER_SRC).leak(),
+  ));
+  cases.extend(index_first::stage_cases(
+    "1e_minimal_api_get",
+    "1e. Minimal API GET (110 B, 4h)",
+    MINIMAL_API_GET,
+  ));
   cases
 }

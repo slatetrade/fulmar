@@ -1,6 +1,8 @@
 //! Isolated pure-SWAR `h1-proto` benchmark suite (`default-features = false`,
 //! `std` feature only — zero `memspan` dependency in the Cargo graph).
 
+mod varied;
+
 use std::collections::BTreeMap;
 use std::hint::black_box;
 
@@ -1076,5 +1078,6 @@ pub fn build_cases() -> Vec<BenchCase> {
     req_fields,
   ));
   cases.push(encode_resp_case(response));
+  cases.extend(varied::cases());
   cases
 }

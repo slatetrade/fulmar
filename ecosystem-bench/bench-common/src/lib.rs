@@ -2,6 +2,7 @@
 //! `fulmar` cross-machine HTTP ecosystem benchmarks.
 
 pub mod fixtures;
+pub mod varied;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet};

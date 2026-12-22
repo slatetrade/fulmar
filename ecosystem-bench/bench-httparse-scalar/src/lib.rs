@@ -1,6 +1,8 @@
 //! Isolated `httparse` (`default-features = false`, true scalar/SWAR without SIMD)
 //! benchmark suite covering Suites 1a..1e and 2a..2b.
 
+mod varied;
+
 use std::collections::BTreeMap;
 use std::hint::black_box;
 
@@ -385,5 +387,6 @@ pub fn build_cases() -> Vec<BenchCase> {
     4096,
     16,
   ));
+  cases.extend(varied::cases());
   cases
 }
