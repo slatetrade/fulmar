@@ -169,6 +169,11 @@ const _: () = {
     if is_reason_byte(byte) {
       assert!((byte <= b' ') == (byte == b' ' || byte == b'\t'));
     }
+    let ascii_fc = (byte.wrapping_add(1) as i8) > 0x20i8;
+    assert!(ascii_fc == (byte >= 0x20 && byte <= 0x7E));
+    if !ascii_fc {
+      assert!((byte < 0x80 && byte != b'\t') == !is_reason_byte(byte));
+    }
     b = b.wrapping_add(1);
   }
   assert!(!swar::is_origin_fast_byte(b' '));
@@ -1670,23 +1675,6 @@ fn trim_trailing_ows_inline(raw: &[u8], start: usize, mut end: usize) -> usize {
 
 // ── Section 4: ASCII-Verified &str Helpers (Zero Redundant UTF-8 Scans) ───────
 
-/// Matches `block.starts_with(b"GET / HTTP/1.1\r\n")`, returning input-borrowed
-/// `("GET", "/")` without re-validating UTF-8.
-#[inline(always)]
-pub(crate) fn match_get_root_h11(block: &[u8]) -> Option<(&str, &str)> {
-  if block.starts_with(b"GET / HTTP/1.1\r\n") {
-    // SAFETY: `starts_with(b"GET / HTTP/1.1\r\n")` proves `block.len() >= 16`,
-    // `block[0..3] == *b"GET"` (ASCII), and `block[4..5] == *b"/"` (ASCII).
-    unsafe {
-      let method = core::str::from_utf8_unchecked(block.get_unchecked(..3));
-      let slash = core::str::from_utf8_unchecked(block.get_unchecked(4..5));
-      Some((method, slash))
-    }
-  } else {
-    None
-  }
-}
-
 /// Matches `body == b"GET / HTTP/1.1"`, returning input-borrowed `("GET", "/")`.
 #[inline(always)]
 pub(crate) fn match_get_root_h11_body(body: &[u8]) -> Option<(&str, &str)> {
@@ -2541,9 +2529,9 @@ pub(crate) fn parse_plain_chunk_size_fast(input: &[u8]) -> Option<(u64, &[u8], u
   while i < scan_end {
     // SAFETY: `i < scan_end <= len == input.len()`.
     let byte = unsafe { *ptr.add(i) };
-    let d = byte.wrapping_sub(b'0');
-    if d <= 9 {
-      size = (size << 4) | u64::from(d);
+    let n = decode_hex_nibble_alu(byte);
+    if n <= 15 {
+      size = (size << 4) | u64::from(n);
       i = i.wrapping_add(1);
       continue;
     }
@@ -2559,12 +2547,6 @@ pub(crate) fn parse_plain_chunk_size_fast(input: &[u8]) -> Option<(u64, &[u8], u
         return Some((size, after, consumed));
       }
       return None;
-    }
-    let a = (byte | 0x20).wrapping_sub(b'a');
-    if a <= 5 {
-      size = (size << 4) | u64::from(a.wrapping_add(10));
-      i = i.wrapping_add(1);
-      continue;
     }
     return None;
   }
@@ -2703,31 +2685,42 @@ unsafe fn copy_small_unchecked(dst: *mut u8, src: *const u8, len: usize) {
 /// Trait implemented by the two immutable outbound header slice pair shapes
 /// (`(&str, &[u8])` and `(&str, &str)`) for monomorphized writing and SIMD
 /// validation.
-trait OutboundPair {
-  fn name_bytes(&self) -> &[u8];
-  fn value_bytes(&self) -> &[u8];
+trait OutboundPair<'a> {
+  fn name_str(&self) -> &'a str;
+  fn name_bytes(&self) -> &'a [u8];
+  fn value_bytes(&self) -> &'a [u8];
 }
 
-impl OutboundPair for (&str, &[u8]) {
+impl<'a> OutboundPair<'a> for (&'a str, &'a [u8]) {
   #[inline(always)]
-  fn name_bytes(&self) -> &[u8] {
+  fn name_str(&self) -> &'a str {
+    self.0
+  }
+
+  #[inline(always)]
+  fn name_bytes(&self) -> &'a [u8] {
     self.0.as_bytes()
   }
 
   #[inline(always)]
-  fn value_bytes(&self) -> &[u8] {
+  fn value_bytes(&self) -> &'a [u8] {
     self.1
   }
 }
 
-impl OutboundPair for (&str, &str) {
+impl<'a> OutboundPair<'a> for (&'a str, &'a str) {
   #[inline(always)]
-  fn name_bytes(&self) -> &[u8] {
+  fn name_str(&self) -> &'a str {
+    self.0
+  }
+
+  #[inline(always)]
+  fn name_bytes(&self) -> &'a [u8] {
     self.0.as_bytes()
   }
 
   #[inline(always)]
-  fn value_bytes(&self) -> &[u8] {
+  fn value_bytes(&self) -> &'a [u8] {
     self.1.as_bytes()
   }
 }
@@ -2736,7 +2729,7 @@ impl OutboundPair for (&str, &str) {
 /// with one dominating length check per line, returning the bytes written or
 /// `None` if `dst` is too short.
 #[inline(always)]
-fn write_header_slice_impl<P: OutboundPair>(pairs: &[P], dst: &mut [u8]) -> Option<usize> {
+fn write_header_slice_impl<'a, P: OutboundPair<'a>>(pairs: &[P], dst: &mut [u8]) -> Option<usize> {
   let base = dst.as_mut_ptr();
   let mut p = base;
   // SAFETY: `dst.len()` is the exact byte length of `dst`.
@@ -2788,21 +2781,25 @@ pub(crate) fn write_header_slice_str(pairs: &[(&str, &str)], dst: &mut [u8]) -> 
 }
 
 /// Validates every `(name, value)` pair in a byte-valued header slice inside
-/// one entered SIMD region, returning `(first_fault, total_wire_fields_len)`.
+/// one entered SIMD region while invoking `visit` on every pair in order,
+/// returning `(first_fault, total_wire_fields_len)`.
 #[inline]
-pub(crate) fn validate_outbound_slice_bytes(
-  pairs: &[(&str, &[u8])],
+pub(crate) fn validate_outbound_slice_bytes<'a>(
+  pairs: &[(&'a str, &'a [u8])],
+  visit: impl FnMut(&'a str, &'a [u8]),
 ) -> (Option<MalformedDetail>, usize) {
-  validate_outbound_slice_dispatch(pairs)
+  validate_outbound_slice_dispatch(pairs, visit)
 }
 
 /// Validates every `(name, value)` pair in a string-valued header slice inside
-/// one entered SIMD region, returning `(first_fault, total_wire_fields_len)`.
+/// one entered SIMD region while invoking `visit` on every pair in order,
+/// returning `(first_fault, total_wire_fields_len)`.
 #[inline]
-pub(crate) fn validate_outbound_slice_str(
-  pairs: &[(&str, &str)],
+pub(crate) fn validate_outbound_slice_str<'a>(
+  pairs: &[(&'a str, &'a str)],
+  visit: impl FnMut(&'a str, &'a [u8]),
 ) -> (Option<MalformedDetail>, usize) {
-  validate_outbound_slice_dispatch(pairs)
+  validate_outbound_slice_dispatch(pairs, visit)
 }
 
 // ── Section 9: Fused SIMD Stateless Head Parsers ──────────────────────────────
@@ -3319,8 +3316,29 @@ unsafe fn match_http11_200_ok_start_ptr(start: *const u8, len: usize) -> bool {
   }
 }
 
+/// Cold continuation loop for [`skip_ows_ptr`] when more than one leading OWS
+/// byte (`b' '` / `b'\t'`) is present.
+///
+/// # Safety
+///
+/// `ptr <= end` and `ptr..end` must be a valid readable byte range.
+#[cold]
+#[inline(never)]
+unsafe fn skip_ows_cold_ptr(mut ptr: *const u8, end: *const u8) -> *const u8 {
+  while ptr < end {
+    // SAFETY: `ptr < end`.
+    let bn = unsafe { *ptr };
+    if bn != b' ' && bn != b'\t' {
+      break;
+    }
+    // SAFETY: `ptr < end`, so `ptr + 1 <= end`.
+    ptr = unsafe { ptr.add(1) };
+  }
+  ptr
+}
+
 /// Skips leading RFC 9110 §5.6.3 OWS (`b' '` / `b'\t'`) from `ptr..end` with a
-/// fast 0/1-space inline path.
+/// minimal 0/1-space inline fast path and a `#[cold]` multi-OWS continuation.
 ///
 /// # Safety
 ///
@@ -3338,33 +3356,38 @@ unsafe fn skip_ows_ptr(mut ptr: *const u8, end: *const u8) -> *const u8 {
         let b2 = unsafe { *ptr };
         if b2 == b' ' || b2 == b'\t' {
           // SAFETY: `ptr < end`, so `ptr + 1 <= end`.
-          ptr = unsafe { ptr.add(1) };
-          while ptr < end {
-            // SAFETY: `ptr < end`.
-            let bn = unsafe { *ptr };
-            if bn != b' ' && bn != b'\t' {
-              break;
-            }
-            // SAFETY: `ptr < end`, so `ptr + 1 <= end`.
-            ptr = unsafe { ptr.add(1) };
-          }
+          return unsafe { skip_ows_cold_ptr(ptr.add(1), end) };
         }
       }
     } else if b == b'\t' {
       // SAFETY: `ptr < end`, so `ptr + 1 <= end`.
-      ptr = unsafe { ptr.add(1) };
-      while ptr < end {
-        // SAFETY: `ptr < end`.
-        let bn = unsafe { *ptr };
-        if bn != b' ' && bn != b'\t' {
-          break;
-        }
-        // SAFETY: `ptr < end`, so `ptr + 1 <= end`.
-        ptr = unsafe { ptr.add(1) };
-      }
+      return unsafe { skip_ows_cold_ptr(ptr.add(1), end) };
     }
   }
   ptr
+}
+
+/// Cold continuation loop for [`trim_trailing_ows_strict_ptr`].
+///
+/// # Safety
+///
+/// `val_ptr <= val_end`, `val_ptr..val_end` must be readable, and every byte
+/// in `val_ptr..val_end` must satisfy `is_reason_byte`.
+#[cold]
+#[inline(never)]
+unsafe fn trim_trailing_ows_strict_cold_ptr(
+  val_ptr: *const u8,
+  mut val_end: *const u8,
+) -> *const u8 {
+  while val_end > val_ptr {
+    // SAFETY: `val_end > val_ptr`.
+    if unsafe { *val_end.sub(1) } > b' ' {
+      break;
+    }
+    // SAFETY: `val_end > val_ptr`.
+    val_end = unsafe { val_end.sub(1) };
+  }
+  val_end
 }
 
 /// Trims trailing OWS from a strict validated `field-content` slice
@@ -3375,21 +3398,36 @@ unsafe fn skip_ows_ptr(mut ptr: *const u8, end: *const u8) -> *const u8 {
 /// `val_ptr <= val_end`, `val_ptr..val_end` must be readable, and every byte
 /// in `val_ptr..val_end` must satisfy `is_reason_byte`.
 #[inline(always)]
-unsafe fn trim_trailing_ows_strict_ptr(val_ptr: *const u8, mut val_end: *const u8) -> *const u8 {
+unsafe fn trim_trailing_ows_strict_ptr(val_ptr: *const u8, val_end: *const u8) -> *const u8 {
   if val_end > val_ptr {
     // SAFETY: `val_end > val_ptr`, so `val_end - 1` lies in `val_ptr..val_end`.
     if unsafe { *val_end.sub(1) } <= b' ' {
       // SAFETY: `val_end > val_ptr`.
-      val_end = unsafe { val_end.sub(1) };
-      while val_end > val_ptr {
-        // SAFETY: `val_end > val_ptr`.
-        if unsafe { *val_end.sub(1) } > b' ' {
-          break;
-        }
-        // SAFETY: `val_end > val_ptr`.
-        val_end = unsafe { val_end.sub(1) };
-      }
+      return unsafe { trim_trailing_ows_strict_cold_ptr(val_ptr, val_end.sub(1)) };
     }
+  }
+  val_end
+}
+
+/// Cold continuation loop for [`trim_trailing_ows_relaxed_ptr`].
+///
+/// # Safety
+///
+/// `val_ptr <= val_end` and `val_ptr..val_end` must be readable.
+#[cold]
+#[inline(never)]
+unsafe fn trim_trailing_ows_relaxed_cold_ptr(
+  val_ptr: *const u8,
+  mut val_end: *const u8,
+) -> *const u8 {
+  while val_end > val_ptr {
+    // SAFETY: `val_end > val_ptr`.
+    let b = unsafe { *val_end.sub(1) };
+    if b != b' ' && b != b'\t' {
+      break;
+    }
+    // SAFETY: `val_end > val_ptr`.
+    val_end = unsafe { val_end.sub(1) };
   }
   val_end
 }
@@ -3401,22 +3439,13 @@ unsafe fn trim_trailing_ows_strict_ptr(val_ptr: *const u8, mut val_end: *const u
 ///
 /// `val_ptr <= val_end` and `val_ptr..val_end` must be readable.
 #[inline(always)]
-unsafe fn trim_trailing_ows_relaxed_ptr(val_ptr: *const u8, mut val_end: *const u8) -> *const u8 {
+unsafe fn trim_trailing_ows_relaxed_ptr(val_ptr: *const u8, val_end: *const u8) -> *const u8 {
   if val_end > val_ptr {
     // SAFETY: `val_end > val_ptr`.
     let last = unsafe { *val_end.sub(1) };
     if last == b' ' || last == b'\t' {
       // SAFETY: `val_end > val_ptr`.
-      val_end = unsafe { val_end.sub(1) };
-      while val_end > val_ptr {
-        // SAFETY: `val_end > val_ptr`.
-        let b = unsafe { *val_end.sub(1) };
-        if b != b' ' && b != b'\t' {
-          break;
-        }
-        // SAFETY: `val_end > val_ptr`.
-        val_end = unsafe { val_end.sub(1) };
-      }
+      return unsafe { trim_trailing_ows_relaxed_cold_ptr(val_ptr, val_end.sub(1)) };
     }
   }
   val_end
@@ -3705,7 +3734,7 @@ unsafe fn check_strict_line_end_ptr(
 }
 
 /// Verifies `eol_ptr` closes a relaxed field line with `b"\r\n"`, returning
-/// `next_pos = (eol_ptr - start) + 2` or `Partial` / `BareCrLf`.
+/// `next_p = eol_ptr + 2` directly or `Partial` / `BareCrLf`.
 ///
 /// # Safety
 ///
@@ -3715,23 +3744,28 @@ unsafe fn check_relaxed_line_end_ptr(
   start: *const u8,
   eol_ptr: *const u8,
   end: *const u8,
-) -> Result<usize, RawRelaxedOut> {
-  // SAFETY: `start <= eol_ptr < end`.
-  let at = unsafe { eol_ptr.offset_from_unsigned(start) };
+) -> Result<*const u8, RawRelaxedOut> {
   // SAFETY: `eol_ptr < end`.
   if unsafe { end.offset_from_unsigned(eol_ptr) } >= 2 {
     // SAFETY: `end - eol_ptr >= 2`, so 2 bytes at `eol_ptr` are readable.
     if u16::from_le(unsafe { eol_ptr.cast::<u16>().read_unaligned() }) == CRLF_U16_LE {
-      return Ok(at.wrapping_add(2));
+      // SAFETY: `end - eol_ptr >= 2`, so `eol_ptr + 2 <= end`.
+      return Ok(unsafe { eol_ptr.add(2) });
     }
-    return Err(RawRelaxedOut::bare_crlf(at));
+    // SAFETY: `start <= eol_ptr`.
+    return Err(RawRelaxedOut::bare_crlf(unsafe {
+      eol_ptr.offset_from_unsigned(start)
+    }));
   }
   // `eol_ptr + 1 == end`.
   // SAFETY: `eol_ptr < end`.
   if unsafe { *eol_ptr } == b'\r' {
     Err(RawRelaxedOut::partial())
   } else {
-    Err(RawRelaxedOut::bare_crlf(at))
+    // SAFETY: `start <= eol_ptr`.
+    Err(RawRelaxedOut::bare_crlf(unsafe {
+      eol_ptr.offset_from_unsigned(start)
+    }))
   }
 }
 
@@ -3909,9 +3943,17 @@ unsafe fn validate_simple_host_scalar(ptr: *const u8, len: usize) -> bool {
     && unsafe { all_ascii_digits_ptr(stop_ptr.add(1), len.wrapping_sub(stop).wrapping_sub(1)) }
 }
 
+/// Compact request-line metadata passed into [`finish_strict_req_validation`].
+#[derive(Copy, Clone)]
+struct ReqLineMeta {
+  method_len: usize,
+  target_len: usize,
+  is_http10: bool,
+}
+
 /// Finishes inline semantic validation for a strict request head whose `Host`
-/// value has already been evaluated (`host_valid` when `host_count == 1`),
-/// writing `SlimKeys` only on the cold `NeedsValidate` exit.
+/// value has already been evaluated (`host_ok`), writing `SlimKeys` only on the
+/// cold `NeedsValidate` exit.
 ///
 /// # Safety
 ///
@@ -3922,23 +3964,19 @@ unsafe fn finish_strict_req_validation(
   start: *const u8,
   head_end: usize,
   written: usize,
-  method_len: usize,
-  target_len: usize,
-  is_http10: bool,
-  host_info: u64,
-  cl_info: u64,
-  te_info: u64,
+  meta: ReqLineMeta,
+  keys: SlimKeys,
   host_ok: bool,
   cold_keys_out: *mut SlimKeys,
 ) -> RawStrictOut {
-  let cl_cnt = (cl_info >> 32) as u8;
-  let te_cnt = (te_info >> 32) as u8;
+  let cl_cnt = (keys.cl_info >> 32) as u8;
+  let te_cnt = (keys.te_info >> 32) as u8;
   let framing_ok = if te_cnt == 0 {
     if cl_cnt == 0 {
       true
     } else if cl_cnt == 1 {
-      let cl_start = (cl_info & 0xFFFF) as usize;
-      let cl_len = ((cl_info >> 16) & 0xFFFF) as usize;
+      let cl_start = (keys.cl_info & 0xFFFF) as usize;
+      let cl_len = ((keys.cl_info >> 16) & 0xFFFF) as usize;
       // SAFETY: Recorded `cl` span lies within `start..start+head_end`.
       unsafe { is_plain_u64_digits_ptr(start.add(cl_start), cl_len) }
     } else {
@@ -3948,17 +3986,25 @@ unsafe fn finish_strict_req_validation(
     false
   };
   if host_ok && framing_ok {
-    return RawStrictOut::done(head_end, written, method_len, target_len, is_http10);
+    return RawStrictOut::done(
+      head_end,
+      written,
+      meta.method_len,
+      meta.target_len,
+      meta.is_http10,
+    );
   }
   // SAFETY: Caller guarantees `cold_keys_out` is valid for one write.
   unsafe {
-    cold_keys_out.write(SlimKeys {
-      host_info,
-      cl_info,
-      te_info,
-    });
+    cold_keys_out.write(keys);
   }
-  RawStrictOut::needs_validate(head_end, written, method_len, target_len, is_http10)
+  RawStrictOut::needs_validate(
+    head_end,
+    written,
+    meta.method_len,
+    meta.target_len,
+    meta.is_http10,
+  )
 }
 
 /// Finishes inline semantic validation for a strict `HTTP/1.1 200 OK` response
@@ -4013,30 +4059,29 @@ unsafe fn finish_strict_resp_validation(
 mod simd_x86 {
   use core::{
     arch::x86_64::{
-      __m128i, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
-      _mm_set1_epi8, _mm_setzero_si128, _mm_subs_epu8,
+      __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_loadu_si128,
+      _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
     },
     mem::MaybeUninit,
   };
   #[cfg(feature = "std")]
   use core::{
     arch::x86_64::{
-      __m256i, __m512i, _mm_and_si128, _mm_cmpeq_epi8_mask, _mm_cmple_epi8_mask,
-      _mm_cmplt_epu8_mask, _mm_shuffle_epi8, _mm_srli_epi16, _mm_testn_epi8_mask, _mm256_and_si256,
-      _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
+      __m256i, __m512i, _mm_cmpeq_epi8_mask, _mm_cmple_epi8_mask, _mm_cmplt_epu8_mask,
+      _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_testn_epi8_mask, _mm256_add_epi8,
+      _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
       _mm256_cmpeq_epi8_mask, _mm256_cmpgt_epi8, _mm256_cmple_epi8_mask, _mm256_cmplt_epu8_mask,
       _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
-      _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_subs_epu8,
-      _mm256_testn_epi8_mask, _mm512_and_si512, _mm512_broadcast_i32x4, _mm512_castsi512_si128,
-      _mm512_castsi512_si256, _mm512_cmpeq_epi8_mask, _mm512_cmple_epi8_mask,
-      _mm512_cmplt_epu8_mask, _mm512_loadu_si512, _mm512_set1_epi8, _mm512_shuffle_epi8,
-      _mm512_srli_epi16, _mm512_testn_epi8_mask,
+      _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_testn_epi8_mask,
+      _mm512_and_si512, _mm512_broadcast_i32x4, _mm512_castsi512_si128, _mm512_castsi512_si256,
+      _mm512_cmpeq_epi8_mask, _mm512_cmple_epi8_mask, _mm512_cmplt_epu8_mask, _mm512_loadu_si512,
+      _mm512_set1_epi8, _mm512_shuffle_epi8, _mm512_srli_epi16, _mm512_testn_epi8_mask,
     },
     sync::atomic::{AtomicU8, Ordering},
   };
 
   use super::{
-    HeaderSpan, MalformedDetail, OutboundPair, RawRelaxedOut, RawStrictOut, SlimKeys,
+    HeaderSpan, MalformedDetail, OutboundPair, RawRelaxedOut, RawStrictOut, ReqLineMeta, SlimKeys,
     TAG_RELAXED_EMPTY_NAME, TAG_RELAXED_NO_COLON, TAG_RELAXED_WS_BEFORE_COLON,
     TAG_STRICT_NAME_INVALID_START, check_relaxed_line_end_ptr, check_strict_line_end_ptr,
     check_strict_name_delim_ptr, finish_strict_req_validation, finish_strict_resp_validation,
@@ -4096,15 +4141,63 @@ mod simd_x86 {
 
   // ── Shared 16-byte SSE2 helpers (always compiled on x86_64) ─────────────────
 
+  /// Returns a 16-bit mask with bit `i == 1` iff byte `i` of `v` is NOT in
+  /// printable ASCII `0x20..=0x7E` (i.e. CTL, DEL, or `obs-text >= 0x80`).
   #[target_feature(enable = "sse2")]
   #[inline]
-  fn fc_cand_16_sse2(v: __m128i, sub1f: __m128i, del: __m128i, zero: __m128i) -> u32 {
-    let lt20 = _mm_cmpeq_epi8(_mm_subs_epu8(v, sub1f), zero);
-    let is7f = _mm_cmpeq_epi8(v, del);
-    _mm_movemask_epi8(_mm_or_si128(lt20, is7f)) as u32
+  fn fc_cand_16_sse2(v: __m128i, one128: __m128i, sp128: __m128i) -> u32 {
+    let ok = _mm_cmpgt_epi8(_mm_add_epi8(v, one128), sp128);
+    (!(_mm_movemask_epi8(ok) as u32)) & 0xFFFF
   }
 
-  /// Scans `cur..end` for the first non-`field-content` byte using 16B SSE2.
+  /// Resolves a non-zero `fc_cand_16_sse2` mask starting at `base` (16 readable
+  /// bytes loaded into `v`), skipping legal `b'\t'` and `obs-text` (`>= 0x80`)
+  /// bytes in O(1) SIMD ops.
+  ///
+  /// # Safety
+  ///
+  /// `base` must be valid for 16 byte reads and `v` must hold those 16 bytes.
+  #[target_feature(enable = "sse2")]
+  #[inline]
+  unsafe fn resolve_fc_cand_16_sse2(
+    base: *const u8,
+    v: __m128i,
+    mut cand: u32,
+  ) -> Option<*const u8> {
+    let lane = cand.trailing_zeros() as usize;
+    // SAFETY: `cand != 0` with upper 16 bits zero implies `lane < 16`, and
+    // `base` is readable for 16 bytes.
+    let hit = unsafe { base.add(lane) };
+    // SAFETY: `hit` lies within `base..base+16`.
+    let b = unsafe { *hit };
+    if b < 0x80 && b != b'\t' {
+      return Some(hit);
+    }
+    if b >= 0x80 {
+      cand &= !(_mm_movemask_epi8(v) as u32);
+    } else {
+      cand &= cand.wrapping_sub(1);
+    }
+    while cand != 0 {
+      let l = cand.trailing_zeros() as usize;
+      // SAFETY: `l < 16` and `base` is readable for 16 bytes.
+      let h = unsafe { base.add(l) };
+      // SAFETY: `h` lies within `base..base+16`.
+      let hb = unsafe { *h };
+      if hb < 0x80 && hb != b'\t' {
+        return Some(h);
+      }
+      if hb >= 0x80 {
+        cand &= !(_mm_movemask_epi8(v) as u32);
+      } else {
+        cand &= cand.wrapping_sub(1);
+      }
+    }
+    None
+  }
+
+  /// Scans `cur..end` for the first non-`field-content` byte using adaptive
+  /// 16B peel -> 4×16B (64B) unrolled SSE2 -> 16B -> scalar tail.
   ///
   /// # Safety
   ///
@@ -4114,10 +4207,81 @@ mod simd_x86 {
   unsafe fn scan_fc_sse2_ptr(
     mut cur: *const u8,
     end: *const u8,
-    sub1f: __m128i,
-    del: __m128i,
-    zero: __m128i,
+    one128: __m128i,
+    sp128: __m128i,
   ) -> *const u8 {
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 16 {
+      // SAFETY: `end - cur >= 16`.
+      let v = unsafe { _mm_loadu_si128(cur.cast()) };
+      let cand = fc_cand_16_sse2(v, one128, sp128);
+      if cand != 0 {
+        // SAFETY: `cur` is readable for 16 bytes loaded in `v`.
+        if let Some(hit) = unsafe { resolve_fc_cand_16_sse2(cur, v, cand) } {
+          return hit;
+        }
+      }
+      // SAFETY: `cur + 16 <= end`.
+      cur = unsafe { cur.add(16) };
+    } else {
+      // SAFETY: `cur <= end`.
+      return unsafe { scan_fc_scalar_ptr(cur, end) };
+    }
+
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 64 {
+      // SAFETY: `end - cur >= 64`.
+      let end_64 = unsafe { end.sub(64) };
+      while cur <= end_64 {
+        // SAFETY: `cur <= end - 64`, so 64 bytes at `cur` are readable.
+        let (v0, v1, v2, v3) = unsafe {
+          (
+            _mm_loadu_si128(cur.cast()),
+            _mm_loadu_si128(cur.add(16).cast()),
+            _mm_loadu_si128(cur.add(32).cast()),
+            _mm_loadu_si128(cur.add(48).cast()),
+          )
+        };
+        let ok0 = _mm_cmpgt_epi8(_mm_add_epi8(v0, one128), sp128);
+        let ok1 = _mm_cmpgt_epi8(_mm_add_epi8(v1, one128), sp128);
+        let ok2 = _mm_cmpgt_epi8(_mm_add_epi8(v2, one128), sp128);
+        let ok3 = _mm_cmpgt_epi8(_mm_add_epi8(v3, one128), sp128);
+        let all_ok = _mm_and_si128(_mm_and_si128(ok0, ok1), _mm_and_si128(ok2, ok3));
+        if _mm_movemask_epi8(all_ok) != 0xFFFF {
+          let c0 = (!(_mm_movemask_epi8(ok0) as u32)) & 0xFFFF;
+          if c0 != 0 {
+            // SAFETY: `cur` is readable for 16 bytes loaded in `v0`.
+            if let Some(hit) = unsafe { resolve_fc_cand_16_sse2(cur, v0, c0) } {
+              return hit;
+            }
+          }
+          let c1 = (!(_mm_movemask_epi8(ok1) as u32)) & 0xFFFF;
+          if c1 != 0 {
+            // SAFETY: `cur + 16` is readable for 16 bytes loaded in `v1`.
+            if let Some(hit) = unsafe { resolve_fc_cand_16_sse2(cur.add(16), v1, c1) } {
+              return hit;
+            }
+          }
+          let c2 = (!(_mm_movemask_epi8(ok2) as u32)) & 0xFFFF;
+          if c2 != 0 {
+            // SAFETY: `cur + 32` is readable for 16 bytes loaded in `v2`.
+            if let Some(hit) = unsafe { resolve_fc_cand_16_sse2(cur.add(32), v2, c2) } {
+              return hit;
+            }
+          }
+          let c3 = (!(_mm_movemask_epi8(ok3) as u32)) & 0xFFFF;
+          if c3 != 0 {
+            // SAFETY: `cur + 48` is readable for 16 bytes loaded in `v3`.
+            if let Some(hit) = unsafe { resolve_fc_cand_16_sse2(cur.add(48), v3, c3) } {
+              return hit;
+            }
+          }
+        }
+        // SAFETY: `cur + 64 <= end`.
+        cur = unsafe { cur.add(64) };
+      }
+    }
+
     // SAFETY: `cur <= end`.
     if unsafe { end.offset_from_unsigned(cur) } >= 16 {
       // SAFETY: `end - cur >= 16`, so `end - 16 >= cur`.
@@ -4125,16 +4289,12 @@ mod simd_x86 {
       while cur <= end_16 {
         // SAFETY: `cur <= end - 16`, so 16 bytes at `cur` are readable.
         let v = unsafe { _mm_loadu_si128(cur.cast()) };
-        let mut cand = fc_cand_16_sse2(v, sub1f, del, zero);
-        while cand != 0 {
-          let lane = cand.trailing_zeros() as usize;
-          // SAFETY: `lane < 16` and `cur + 16 <= end`, so `cur.add(lane)` is readable.
-          let hit = unsafe { cur.add(lane) };
-          // SAFETY: `hit` lies within `cur..cur+16 <= end`.
-          if unsafe { *hit } != b'\t' {
+        let cand = fc_cand_16_sse2(v, one128, sp128);
+        if cand != 0 {
+          // SAFETY: `cur` is readable for 16 bytes loaded in `v`.
+          if let Some(hit) = unsafe { resolve_fc_cand_16_sse2(cur, v, cand) } {
             return hit;
           }
-          cand &= cand.wrapping_sub(1);
         }
         // SAFETY: `cur <= end - 16`, so `cur + 16 <= end`.
         cur = unsafe { cur.add(16) };
@@ -4144,7 +4304,8 @@ mod simd_x86 {
     unsafe { scan_fc_scalar_ptr(cur, end) }
   }
 
-  /// Scans `cur..end` for the first `b'\r'` or `b'\n'` using 16B SSE2.
+  /// Scans `cur..end` for the first `b'\r'` or `b'\n'` using adaptive 16B
+  /// peel -> 4×16B (64B) unrolled SSE2 -> 16B -> scalar tail.
   ///
   /// # Safety
   ///
@@ -4157,6 +4318,67 @@ mod simd_x86 {
     cr: __m128i,
     lf: __m128i,
   ) -> *const u8 {
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 16 {
+      // SAFETY: `end - cur >= 16`.
+      let v = unsafe { _mm_loadu_si128(cur.cast()) };
+      let m = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(v, cr), _mm_cmpeq_epi8(v, lf))) as u32;
+      if m != 0 {
+        // SAFETY: `m.trailing_zeros() < 16` and `cur + 16 <= end`.
+        return unsafe { cur.add(m.trailing_zeros() as usize) };
+      }
+      // SAFETY: `cur + 16 <= end`.
+      cur = unsafe { cur.add(16) };
+    } else {
+      // SAFETY: `cur <= end`.
+      return unsafe { scan_eol_scalar_ptr(cur, end) };
+    }
+
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 64 {
+      // SAFETY: `end - cur >= 64`.
+      let end_64 = unsafe { end.sub(64) };
+      while cur <= end_64 {
+        // SAFETY: `cur <= end - 64`, so 64 bytes at `cur` are readable.
+        let (v0, v1, v2, v3) = unsafe {
+          (
+            _mm_loadu_si128(cur.cast()),
+            _mm_loadu_si128(cur.add(16).cast()),
+            _mm_loadu_si128(cur.add(32).cast()),
+            _mm_loadu_si128(cur.add(48).cast()),
+          )
+        };
+        let e0 = _mm_or_si128(_mm_cmpeq_epi8(v0, cr), _mm_cmpeq_epi8(v0, lf));
+        let e1 = _mm_or_si128(_mm_cmpeq_epi8(v1, cr), _mm_cmpeq_epi8(v1, lf));
+        let e2 = _mm_or_si128(_mm_cmpeq_epi8(v2, cr), _mm_cmpeq_epi8(v2, lf));
+        let e3 = _mm_or_si128(_mm_cmpeq_epi8(v3, cr), _mm_cmpeq_epi8(v3, lf));
+        let any = _mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3));
+        if _mm_movemask_epi8(any) != 0 {
+          let m0 = _mm_movemask_epi8(e0) as u32;
+          if m0 != 0 {
+            // SAFETY: `m0.trailing_zeros() < 16`.
+            return unsafe { cur.add(m0.trailing_zeros() as usize) };
+          }
+          let m1 = _mm_movemask_epi8(e1) as u32;
+          if m1 != 0 {
+            // SAFETY: `16 + m1.trailing_zeros() < 32 <= end - cur`.
+            return unsafe { cur.add(16usize.wrapping_add(m1.trailing_zeros() as usize)) };
+          }
+          let m2 = _mm_movemask_epi8(e2) as u32;
+          if m2 != 0 {
+            // SAFETY: `32 + m2.trailing_zeros() < 48 <= end - cur`.
+            return unsafe { cur.add(32usize.wrapping_add(m2.trailing_zeros() as usize)) };
+          }
+          let m3 = _mm_movemask_epi8(e3) as u32;
+          // SAFETY: `any != 0` and `m0 == m1 == m2 == 0` guarantees `m3 != 0`,
+          // so `48 + m3.trailing_zeros() < 64 <= end - cur`.
+          return unsafe { cur.add(48usize.wrapping_add(m3.trailing_zeros() as usize)) };
+        }
+        // SAFETY: `cur + 64 <= end`.
+        cur = unsafe { cur.add(64) };
+      }
+    }
+
     // SAFETY: `cur <= end`.
     if unsafe { end.offset_from_unsigned(cur) } >= 16 {
       // SAFETY: `end - cur >= 16`.
@@ -4272,9 +4494,8 @@ mod simd_x86 {
       }
     };
 
-    let sub1f = _mm_set1_epi8(0x1F);
-    let del = _mm_set1_epi8(0x7F);
-    let zero = _mm_setzero_si128();
+    let one128 = _mm_set1_epi8(1);
+    let sp128 = _mm_set1_epi8(0x20);
     let mut written = 0usize;
     let mut host_info = 0u64;
     let mut cl_info = 0u64;
@@ -4320,12 +4541,16 @@ mod simd_x86 {
                   start,
                   head_end,
                   written,
-                  method_len,
-                  target_len,
-                  is_http10,
-                  host_info,
-                  cl_info,
-                  te_info,
+                  ReqLineMeta {
+                    method_len,
+                    target_len,
+                    is_http10,
+                  },
+                  SlimKeys {
+                    host_info,
+                    cl_info,
+                    te_info,
+                  },
                   host_ok,
                   cold_keys_out,
                 )
@@ -4367,7 +4592,7 @@ mod simd_x86 {
         return RawStrictOut::partial();
       }
       // SAFETY: `val_ptr < end`.
-      let hit = unsafe { scan_fc_sse2_ptr(val_ptr, end, sub1f, del, zero) };
+      let hit = unsafe { scan_fc_sse2_ptr(val_ptr, end, one128, sp128) };
       if hit >= end {
         return RawStrictOut::partial();
       }
@@ -4553,30 +4778,34 @@ mod simd_x86 {
         return RawRelaxedOut::partial();
       }
       // SAFETY: `start <= eol_ptr < end`.
-      let next_pos = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+      let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
         Ok(np) => np,
         Err(out) => return out,
       };
       if written >= cap {
-        return RawRelaxedOut::overflow(next_pos);
+        // SAFETY: `start <= next_p`.
+        return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
       }
       if !has_colon {
-        // SAFETY: `start <= eol_ptr`.
+        // SAFETY: `start <= eol_ptr < next_p`.
         let eol_at = unsafe { eol_ptr.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_NO_COLON, eol_at, next_pos);
       }
       // SAFETY: `p <= delim_ptr < eol_ptr`.
       let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
       if name_len == 0 {
-        // SAFETY: `start <= p`.
+        // SAFETY: `start <= p < next_p`.
         let ls = unsafe { p.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_EMPTY_NAME, ls, next_pos);
       }
       // SAFETY: `name_len > 0` implies `delim_ptr > p`, so `delim_ptr - 1 >= p`.
       let prev = unsafe { *delim_ptr.sub(1) };
       if prev == b' ' || prev == b'\t' {
-        // SAFETY: `start <= delim_ptr - 1`.
+        // SAFETY: `start <= delim_ptr - 1 < next_p`.
         let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
       }
       // SAFETY: `delim_ptr + 1 <= eol_ptr`.
@@ -4598,29 +4827,32 @@ mod simd_x86 {
           )));
       }
       written = written.wrapping_add(1);
-      // SAFETY: `next_pos <= len`.
-      p = unsafe { start.add(next_pos) };
+      p = next_p;
     }
     RawRelaxedOut::partial()
   }
 
-  /// Validates an outbound header slice using SSE2 (`x86_64` baseline / `no_std`).
+  /// Validates an outbound header slice using SSE2 (`x86_64` baseline / `no_std`)
+  /// while invoking `visit` on every pair in the same loop.
   ///
   /// # Safety
   ///
   /// Caller must ensure `sse2` is supported on this CPU.
   #[target_feature(enable = "sse2")]
-  pub(super) unsafe fn validate_outbound_sse2<P: OutboundPair>(
+  #[inline]
+  pub(super) unsafe fn validate_outbound_sse2<'a, P: OutboundPair<'a>>(
     pairs: &[P],
+    mut visit: impl FnMut(&'a str, &'a [u8]),
   ) -> (Option<MalformedDetail>, usize) {
-    let sub1f = _mm_set1_epi8(0x1F);
-    let del = _mm_set1_epi8(0x7F);
-    let zero = _mm_setzero_si128();
+    let one128 = _mm_set1_epi8(1);
+    let sp128 = _mm_set1_epi8(0x20);
     let mut fault: Option<MalformedDetail> = None;
     let mut fields_len = 0usize;
     for pair in pairs {
+      let name_str = pair.name_str();
       let name = pair.name_bytes();
       let value = pair.value_bytes();
+      visit(name_str, value);
       fields_len = fields_len
         .saturating_add(name.len())
         .saturating_add(value.len());
@@ -4642,7 +4874,7 @@ mod simd_x86 {
             // SAFETY: `vs..vs+value.len()` is readable.
             let ve = unsafe { vs.add(value.len()) };
             // SAFETY: `vs..ve` is readable.
-            let bad_val = unsafe { scan_fc_sse2_ptr(vs, ve, sub1f, del, zero) };
+            let bad_val = unsafe { scan_fc_sse2_ptr(vs, ve, one128, sp128) };
             if bad_val < ve {
               // SAFETY: `vs <= bad_val < ve`.
               let at = unsafe { bad_val.offset_from_unsigned(vs) };
@@ -4694,21 +4926,65 @@ mod simd_x86 {
     _mm_movemask_epi8(zero) as u32
   }
 
+  /// Returns a 32-bit mask with bit `i == 1` iff byte `i` of `v` is NOT in
+  /// printable ASCII `0x20..=0x7E` (i.e. CTL, DEL, or `obs-text >= 0x80`).
   #[cfg(feature = "std")]
   #[target_feature(enable = "avx2,bmi1,bmi2")]
   #[inline]
-  fn fc_cand_32_avx2(v: __m256i, sub1f256: __m256i, del256: __m256i, zero256: __m256i) -> u32 {
-    let lt20 = _mm256_cmpeq_epi8(_mm256_subs_epu8(v, sub1f256), zero256);
-    let is7f = _mm256_cmpeq_epi8(v, del256);
-    _mm256_movemask_epi8(_mm256_or_si256(lt20, is7f)) as u32
+  fn fc_cand_32_avx2(v: __m256i, one256: __m256i, sp256: __m256i) -> u32 {
+    let ok = _mm256_cmpgt_epi8(_mm256_add_epi8(v, one256), sp256);
+    !(_mm256_movemask_epi8(ok) as u32)
+  }
+
+  /// Resolves a non-zero `fc_cand_32_avx2` mask starting at `base` (32 readable
+  /// bytes loaded into `v`), skipping legal `b'\t'` and `obs-text` (`>= 0x80`)
+  /// bytes in O(1) SIMD ops.
+  ///
+  /// # Safety
+  ///
+  /// `base` must be valid for 32 byte reads and `v` must hold those 32 bytes.
+  #[cfg(feature = "std")]
+  #[target_feature(enable = "avx2,bmi1,bmi2")]
+  #[inline]
+  unsafe fn resolve_fc_cand_32_avx2(
+    base: *const u8,
+    v: __m256i,
+    mut cand: u32,
+  ) -> Option<*const u8> {
+    let lane = cand.trailing_zeros() as usize;
+    // SAFETY: `cand != 0` implies `lane < 32`, and `base` is readable for 32 bytes.
+    let hit = unsafe { base.add(lane) };
+    // SAFETY: `hit` lies within `base..base+32`.
+    let b = unsafe { *hit };
+    if b < 0x80 && b != b'\t' {
+      return Some(hit);
+    }
+    if b >= 0x80 {
+      cand &= !(_mm256_movemask_epi8(v) as u32);
+    } else {
+      cand &= cand.wrapping_sub(1);
+    }
+    while cand != 0 {
+      let l = cand.trailing_zeros() as usize;
+      // SAFETY: `l < 32` and `base` is readable for 32 bytes.
+      let h = unsafe { base.add(l) };
+      // SAFETY: `h` lies within `base..base+32`.
+      let hb = unsafe { *h };
+      if hb < 0x80 && hb != b'\t' {
+        return Some(h);
+      }
+      if hb >= 0x80 {
+        cand &= !(_mm256_movemask_epi8(v) as u32);
+      } else {
+        cand &= cand.wrapping_sub(1);
+      }
+    }
+    None
   }
 
   #[cfg(feature = "std")]
-  #[target_feature(enable = "avx2,bmi1,bmi2")]
-  #[inline]
-  unsafe fn scan_nibble_avx2_ptr(
-    mut cur: *const u8,
-    end: *const u8,
+  #[derive(Copy, Clone)]
+  struct Avx2NibbleRegs {
     lo256: __m256i,
     lo128: __m128i,
     hi256: __m256i,
@@ -4717,6 +4993,24 @@ mod simd_x86 {
     mask0f128: __m128i,
     zero256: __m256i,
     zero128: __m128i,
+  }
+
+  #[cfg(feature = "std")]
+  #[derive(Copy, Clone)]
+  struct Avx2FcRegs {
+    one256: __m256i,
+    one128: __m128i,
+    sp256: __m256i,
+    sp128: __m128i,
+  }
+
+  #[cfg(feature = "std")]
+  #[target_feature(enable = "avx2,bmi1,bmi2")]
+  #[inline]
+  unsafe fn scan_nibble_avx2_ptr(
+    mut cur: *const u8,
+    end: *const u8,
+    regs: Avx2NibbleRegs,
     scalar_lut: &[bool; 256],
   ) -> *const u8 {
     // SAFETY: `cur <= end`.
@@ -4726,7 +5020,7 @@ mod simd_x86 {
       while cur <= end_32 {
         // SAFETY: `cur <= end - 32`, so 32 bytes at `cur` are readable.
         let v = unsafe { _mm256_loadu_si256(cur.cast()) };
-        let bad = nibble_bad_32_avx2(v, lo256, hi256, mask0f256, zero256);
+        let bad = nibble_bad_32_avx2(v, regs.lo256, regs.hi256, regs.mask0f256, regs.zero256);
         if bad != 0 {
           // SAFETY: `bad.trailing_zeros() < 32` and `cur + 32 <= end`.
           return unsafe { cur.add(bad.trailing_zeros() as usize) };
@@ -4739,7 +5033,7 @@ mod simd_x86 {
     if unsafe { end.offset_from_unsigned(cur) } >= 16 {
       // SAFETY: `end - cur >= 16`, so 16 bytes at `cur` are readable.
       let v = unsafe { _mm_loadu_si128(cur.cast()) };
-      let bad = nibble_bad_16_avx2(v, lo128, hi128, mask0f128, zero128);
+      let bad = nibble_bad_16_avx2(v, regs.lo128, regs.hi128, regs.mask0f128, regs.zero128);
       if bad != 0 {
         // SAFETY: `bad.trailing_zeros() < 16` and `cur + 16 <= end`.
         return unsafe { cur.add(bad.trailing_zeros() as usize) };
@@ -4751,19 +5045,106 @@ mod simd_x86 {
     unsafe { scan_lut_scalar_ptr(cur, end, scalar_lut) }
   }
 
+  /// Adaptive AVX2 `field-content` scanner: single 32B peel (instant exit for
+  /// 33..64B headers), then 4×32B (128B) unrolled bulk loop, then 32B / 16B /
+  /// scalar tails.
+  ///
+  /// # Safety
+  ///
+  /// `cur <= end` and `cur..end` must be a valid readable byte range.
   #[cfg(feature = "std")]
   #[target_feature(enable = "avx2,bmi1,bmi2")]
   #[inline]
-  unsafe fn scan_fc_avx2_ptr(
-    mut cur: *const u8,
-    end: *const u8,
-    sub1f256: __m256i,
-    sub1f128: __m128i,
-    del256: __m256i,
-    del128: __m128i,
-    zero256: __m256i,
-    zero128: __m128i,
-  ) -> *const u8 {
+  unsafe fn scan_fc_avx2_ptr(mut cur: *const u8, end: *const u8, regs: Avx2FcRegs) -> *const u8 {
+    // Step 1: Single 32B probe avoids speculative 128B loads on short values.
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 32 {
+      // SAFETY: `end - cur >= 32`.
+      let v = unsafe { _mm256_loadu_si256(cur.cast()) };
+      let cand = fc_cand_32_avx2(v, regs.one256, regs.sp256);
+      if cand != 0 {
+        // SAFETY: `cur` is readable for 32 bytes loaded in `v`.
+        if let Some(hit) = unsafe { resolve_fc_cand_32_avx2(cur, v, cand) } {
+          return hit;
+        }
+      }
+      // SAFETY: `cur + 32 <= end`.
+      cur = unsafe { cur.add(32) };
+    } else {
+      // SAFETY: `cur <= end`.
+      if unsafe { end.offset_from_unsigned(cur) } >= 16 {
+        // SAFETY: `end - cur >= 16`.
+        let v = unsafe { _mm_loadu_si128(cur.cast()) };
+        let cand = fc_cand_16_sse2(v, regs.one128, regs.sp128);
+        if cand != 0 {
+          // SAFETY: `cur` is readable for 16 bytes loaded in `v`.
+          if let Some(hit) = unsafe { resolve_fc_cand_16_sse2(cur, v, cand) } {
+            return hit;
+          }
+        }
+        // SAFETY: `cur + 16 <= end`.
+        cur = unsafe { cur.add(16) };
+      }
+      // SAFETY: `cur <= end`.
+      return unsafe { scan_fc_scalar_ptr(cur, end) };
+    }
+
+    // Step 2: 4×32B (128-byte) unrolled bulk loop with one movemask per 128B.
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 128 {
+      // SAFETY: `end - cur >= 128`.
+      let end_128 = unsafe { end.sub(128) };
+      while cur <= end_128 {
+        // SAFETY: `cur <= end - 128`, so 128 bytes at `cur` are readable.
+        let (v0, v1, v2, v3) = unsafe {
+          (
+            _mm256_loadu_si256(cur.cast()),
+            _mm256_loadu_si256(cur.add(32).cast()),
+            _mm256_loadu_si256(cur.add(64).cast()),
+            _mm256_loadu_si256(cur.add(96).cast()),
+          )
+        };
+        let ok0 = _mm256_cmpgt_epi8(_mm256_add_epi8(v0, regs.one256), regs.sp256);
+        let ok1 = _mm256_cmpgt_epi8(_mm256_add_epi8(v1, regs.one256), regs.sp256);
+        let ok2 = _mm256_cmpgt_epi8(_mm256_add_epi8(v2, regs.one256), regs.sp256);
+        let ok3 = _mm256_cmpgt_epi8(_mm256_add_epi8(v3, regs.one256), regs.sp256);
+        let all_ok = _mm256_and_si256(_mm256_and_si256(ok0, ok1), _mm256_and_si256(ok2, ok3));
+        if _mm256_movemask_epi8(all_ok) as u32 != !0u32 {
+          let c0 = !(_mm256_movemask_epi8(ok0) as u32);
+          if c0 != 0 {
+            // SAFETY: `cur` is readable for 32 bytes loaded in `v0`.
+            if let Some(hit) = unsafe { resolve_fc_cand_32_avx2(cur, v0, c0) } {
+              return hit;
+            }
+          }
+          let c1 = !(_mm256_movemask_epi8(ok1) as u32);
+          if c1 != 0 {
+            // SAFETY: `cur + 32` is readable for 32 bytes loaded in `v1`.
+            if let Some(hit) = unsafe { resolve_fc_cand_32_avx2(cur.add(32), v1, c1) } {
+              return hit;
+            }
+          }
+          let c2 = !(_mm256_movemask_epi8(ok2) as u32);
+          if c2 != 0 {
+            // SAFETY: `cur + 64` is readable for 32 bytes loaded in `v2`.
+            if let Some(hit) = unsafe { resolve_fc_cand_32_avx2(cur.add(64), v2, c2) } {
+              return hit;
+            }
+          }
+          let c3 = !(_mm256_movemask_epi8(ok3) as u32);
+          if c3 != 0 {
+            // SAFETY: `cur + 96` is readable for 32 bytes loaded in `v3`.
+            if let Some(hit) = unsafe { resolve_fc_cand_32_avx2(cur.add(96), v3, c3) } {
+              return hit;
+            }
+          }
+        }
+        // SAFETY: `cur + 128 <= end`.
+        cur = unsafe { cur.add(128) };
+      }
+    }
+
+    // Step 3: Remaining 32B / 16B / scalar tails.
     // SAFETY: `cur <= end`.
     if unsafe { end.offset_from_unsigned(cur) } >= 32 {
       // SAFETY: `end - cur >= 32`.
@@ -4771,16 +5152,12 @@ mod simd_x86 {
       while cur <= end_32 {
         // SAFETY: `cur <= end - 32`, so 32 bytes at `cur` are readable.
         let v = unsafe { _mm256_loadu_si256(cur.cast()) };
-        let mut cand = fc_cand_32_avx2(v, sub1f256, del256, zero256);
-        while cand != 0 {
-          let lane = cand.trailing_zeros() as usize;
-          // SAFETY: `lane < 32` and `cur + 32 <= end`.
-          let hit = unsafe { cur.add(lane) };
-          // SAFETY: `hit` lies within `cur..cur+32 <= end`.
-          if unsafe { *hit } != b'\t' {
+        let cand = fc_cand_32_avx2(v, regs.one256, regs.sp256);
+        if cand != 0 {
+          // SAFETY: `cur` is readable for 32 bytes loaded in `v`.
+          if let Some(hit) = unsafe { resolve_fc_cand_32_avx2(cur, v, cand) } {
             return hit;
           }
-          cand &= cand.wrapping_sub(1);
         }
         // SAFETY: `cur + 32 <= end`.
         cur = unsafe { cur.add(32) };
@@ -4790,16 +5167,12 @@ mod simd_x86 {
     if unsafe { end.offset_from_unsigned(cur) } >= 16 {
       // SAFETY: `end - cur >= 16`, so 16 bytes at `cur` are readable.
       let v = unsafe { _mm_loadu_si128(cur.cast()) };
-      let mut cand = fc_cand_16_sse2(v, sub1f128, del128, zero128);
-      while cand != 0 {
-        let lane = cand.trailing_zeros() as usize;
-        // SAFETY: `lane < 16` and `cur + 16 <= end`.
-        let hit = unsafe { cur.add(lane) };
-        // SAFETY: `hit` lies within `cur..cur+16 <= end`.
-        if unsafe { *hit } != b'\t' {
+      let cand = fc_cand_16_sse2(v, regs.one128, regs.sp128);
+      if cand != 0 {
+        // SAFETY: `cur` is readable for 16 bytes loaded in `v`.
+        if let Some(hit) = unsafe { resolve_fc_cand_16_sse2(cur, v, cand) } {
           return hit;
         }
-        cand &= cand.wrapping_sub(1);
       }
       // SAFETY: `cur + 16 <= end`.
       cur = unsafe { cur.add(16) };
@@ -4808,6 +5181,12 @@ mod simd_x86 {
     unsafe { scan_fc_scalar_ptr(cur, end) }
   }
 
+  /// Adaptive AVX2 EOL (`\r` / `\n`) scanner: single 32B peel, then 4×32B
+  /// (128B) unrolled bulk loop, then 32B / 16B / scalar tails.
+  ///
+  /// # Safety
+  ///
+  /// `cur <= end` and `cur..end` must be a valid readable byte range.
   #[cfg(feature = "std")]
   #[target_feature(enable = "avx2,bmi1,bmi2")]
   #[inline]
@@ -4819,6 +5198,86 @@ mod simd_x86 {
     lf256: __m256i,
     lf128: __m128i,
   ) -> *const u8 {
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 32 {
+      // SAFETY: `end - cur >= 32`.
+      let v = unsafe { _mm256_loadu_si256(cur.cast()) };
+      let m = _mm256_movemask_epi8(_mm256_or_si256(
+        _mm256_cmpeq_epi8(v, cr256),
+        _mm256_cmpeq_epi8(v, lf256),
+      )) as u32;
+      if m != 0 {
+        // SAFETY: `m.trailing_zeros() < 32` and `cur + 32 <= end`.
+        return unsafe { cur.add(m.trailing_zeros() as usize) };
+      }
+      // SAFETY: `cur + 32 <= end`.
+      cur = unsafe { cur.add(32) };
+    } else {
+      // SAFETY: `cur <= end`.
+      if unsafe { end.offset_from_unsigned(cur) } >= 16 {
+        // SAFETY: `end - cur >= 16`.
+        let v = unsafe { _mm_loadu_si128(cur.cast()) };
+        let m = _mm_movemask_epi8(_mm_or_si128(
+          _mm_cmpeq_epi8(v, cr128),
+          _mm_cmpeq_epi8(v, lf128),
+        )) as u32;
+        if m != 0 {
+          // SAFETY: `m.trailing_zeros() < 16` and `cur + 16 <= end`.
+          return unsafe { cur.add(m.trailing_zeros() as usize) };
+        }
+        // SAFETY: `cur + 16 <= end`.
+        cur = unsafe { cur.add(16) };
+      }
+      // SAFETY: `cur <= end`.
+      return unsafe { scan_eol_scalar_ptr(cur, end) };
+    }
+
+    // 4×32B (128-byte) unrolled bulk loop.
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 128 {
+      // SAFETY: `end - cur >= 128`.
+      let end_128 = unsafe { end.sub(128) };
+      while cur <= end_128 {
+        // SAFETY: `cur <= end - 128`, so 128 bytes at `cur` are readable.
+        let (v0, v1, v2, v3) = unsafe {
+          (
+            _mm256_loadu_si256(cur.cast()),
+            _mm256_loadu_si256(cur.add(32).cast()),
+            _mm256_loadu_si256(cur.add(64).cast()),
+            _mm256_loadu_si256(cur.add(96).cast()),
+          )
+        };
+        let e0 = _mm256_or_si256(_mm256_cmpeq_epi8(v0, cr256), _mm256_cmpeq_epi8(v0, lf256));
+        let e1 = _mm256_or_si256(_mm256_cmpeq_epi8(v1, cr256), _mm256_cmpeq_epi8(v1, lf256));
+        let e2 = _mm256_or_si256(_mm256_cmpeq_epi8(v2, cr256), _mm256_cmpeq_epi8(v2, lf256));
+        let e3 = _mm256_or_si256(_mm256_cmpeq_epi8(v3, cr256), _mm256_cmpeq_epi8(v3, lf256));
+        let any = _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3));
+        if _mm256_movemask_epi8(any) != 0 {
+          let m0 = _mm256_movemask_epi8(e0) as u32;
+          if m0 != 0 {
+            // SAFETY: `m0.trailing_zeros() < 32`.
+            return unsafe { cur.add(m0.trailing_zeros() as usize) };
+          }
+          let m1 = _mm256_movemask_epi8(e1) as u32;
+          if m1 != 0 {
+            // SAFETY: `32 + m1.trailing_zeros() < 64 <= end - cur`.
+            return unsafe { cur.add(32usize.wrapping_add(m1.trailing_zeros() as usize)) };
+          }
+          let m2 = _mm256_movemask_epi8(e2) as u32;
+          if m2 != 0 {
+            // SAFETY: `64 + m2.trailing_zeros() < 96 <= end - cur`.
+            return unsafe { cur.add(64usize.wrapping_add(m2.trailing_zeros() as usize)) };
+          }
+          let m3 = _mm256_movemask_epi8(e3) as u32;
+          // SAFETY: `any != 0` and `m0 == m1 == m2 == 0` guarantees `m3 != 0`,
+          // so `96 + m3.trailing_zeros() < 128 <= end - cur`.
+          return unsafe { cur.add(96usize.wrapping_add(m3.trailing_zeros() as usize)) };
+        }
+        // SAFETY: `cur + 128 <= end`.
+        cur = unsafe { cur.add(128) };
+      }
+    }
+
     // SAFETY: `cur <= end`.
     if unsafe { end.offset_from_unsigned(cur) } >= 32 {
       // SAFETY: `end - cur >= 32`.
@@ -4990,14 +5449,16 @@ mod simd_x86 {
       scan_nibble_avx2_ptr(
         cur,
         end,
-        orig256,
-        orig128,
-        hi256,
-        hi128,
-        mask0f256,
-        mask0f128,
-        zero256,
-        zero128,
+        Avx2NibbleRegs {
+          lo256: orig256,
+          lo128: orig128,
+          hi256,
+          hi128,
+          mask0f256,
+          mask0f128,
+          zero256,
+          zero128,
+        },
         &swar::ORIGIN_FAST_LUT,
       )
     }
@@ -5080,14 +5541,16 @@ mod simd_x86 {
           scan_nibble_avx2_ptr(
             tptr.add(1),
             end,
-            orig256,
-            orig128,
-            hi256,
-            hi128,
-            mask0f256,
-            mask0f128,
-            zero256,
-            zero128,
+            Avx2NibbleRegs {
+              lo256: orig256,
+              lo128: orig128,
+              hi256,
+              hi128,
+              mask0f256,
+              mask0f128,
+              zero256,
+              zero128,
+            },
             &swar::ORIGIN_FAST_LUT,
           )
         };
@@ -5105,257 +5568,406 @@ mod simd_x86 {
     // SAFETY: `TCHAR_LO_LUT` is a 16-byte static array.
     let tchar128 = unsafe { _mm_loadu_si128(TCHAR_LO_LUT.as_ptr().cast()) };
     let tchar256 = _mm256_broadcastsi128_si256(tchar128);
-    let sub1f256 = _mm256_set1_epi8(0x1F);
-    let sub1f128 = _mm256_castsi256_si128(sub1f256);
-    let del256 = _mm256_set1_epi8(0x7F);
-    let del128 = _mm256_castsi256_si128(del256);
+    let one256 = _mm256_set1_epi8(1);
+    let one128 = _mm256_castsi256_si128(one256);
+    let sp256 = _mm256_set1_epi8(0x20);
+    let sp128 = _mm256_castsi256_si128(sp256);
+    let fc_regs = Avx2FcRegs {
+      one256,
+      one128,
+      sp256,
+      sp128,
+    };
 
     let mut written = 0usize;
     let mut host_info = 0u64;
     let mut cl_info = 0u64;
     let mut te_info = 0u64;
 
-    while p < end {
-      // SAFETY: `p < end`.
-      let first = unsafe { *p };
-      if first <= b'\r' {
-        if first == b'\r' {
-          // SAFETY: `p < end`.
-          if unsafe { end.offset_from_unsigned(p) } >= 2 {
-            // SAFETY: `p + 1 < end`.
+    let head_end = 'done: {
+      // Main 32-byte single-load fused `tchar+` + `field-content` loop.
+      // SAFETY: `p <= end`.
+      while unsafe { end.offset_from_unsigned(p) } >= 32 {
+        // SAFETY: `end - p >= 32`.
+        let first = unsafe { *p };
+        if first <= b'\r' {
+          if first == b'\r' {
+            // SAFETY: `end - p >= 32 >= 2`.
             if unsafe { *p.add(1) } == b'\n' {
               // SAFETY: `start <= p` and `p + 2 <= end`.
-              let head_end = unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
-              if IS_RESPONSE {
-                // SAFETY: Recorded spans lie within `start..start+head_end`.
-                return unsafe {
-                  finish_strict_resp_validation(
-                    start,
-                    head_end,
-                    written,
-                    req_method_head,
-                    cl_info,
-                    te_info,
-                    cold_keys_out,
-                  )
-                };
-              }
-              let host_cnt = (host_info >> 32) as u8;
-              let host_ok = if host_cnt == 1 {
-                let hs = (host_info & 0xFFFF) as usize;
-                let hl = ((host_info >> 16) & 0xFFFF) as usize;
-                // SAFETY: Recorded host span lies within `start..start+head_end <= end`.
-                hl == 0
-                  || unsafe {
-                    validate_host_in_buf_avx2(start.add(hs), hl, end, hi128, mask0f128, zero128)
-                  }
-              } else {
-                host_cnt == 0 && is_http10
-              };
-              // SAFETY: Recorded spans lie within `start..start+head_end`.
-              return unsafe {
-                finish_strict_req_validation(
-                  start,
-                  head_end,
-                  written,
-                  method_len,
-                  target_len,
-                  is_http10,
-                  host_info,
-                  cl_info,
-                  te_info,
-                  host_ok,
-                  cold_keys_out,
-                )
-              };
+              break 'done unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
             }
             // SAFETY: `start <= p`.
             return RawStrictOut::bare_crlf(unsafe { p.offset_from_unsigned(start) });
           }
-          return RawStrictOut::partial();
-        }
-        // SAFETY: `start <= p`.
-        let at = unsafe { p.offset_from_unsigned(start) };
-        if first == b'\n' {
-          return RawStrictOut::bare_crlf(at);
+          // SAFETY: `start <= p`.
+          let at = unsafe { p.offset_from_unsigned(start) };
+          if first == b'\n' {
+            return RawStrictOut::bare_crlf(at);
+          }
+          if written >= cap {
+            return RawStrictOut::overflow(at);
+          }
+          return RawStrictOut::strict_err(TAG_STRICT_NAME_INVALID_START, at, written == 0);
         }
         if written >= cap {
-          return RawStrictOut::overflow(at);
+          // SAFETY: `start <= p`.
+          return RawStrictOut::overflow(unsafe { p.offset_from_unsigned(start) });
         }
-        return RawStrictOut::strict_err(TAG_STRICT_NAME_INVALID_START, at, written == 0);
-      }
-      if written >= cap {
-        // SAFETY: `start <= p`.
-        return RawStrictOut::overflow(unsafe { p.offset_from_unsigned(start) });
-      }
 
-      // Single-load fused `tchar+` + `field-content` step.
-      let mut name_cur = p;
-      let (delim_ptr, vec32_opt, vec16_opt) = loop {
-        // SAFETY: `name_cur <= end`.
-        let rem = unsafe { end.offset_from_unsigned(name_cur) };
-        if rem >= 32 {
-          // SAFETY: `rem >= 32`, so 32 bytes at `name_cur` are readable.
-          let v = unsafe { _mm256_loadu_si256(name_cur.cast()) };
-          let bad = nibble_bad_32_avx2(v, tchar256, hi256, mask0f256, zero256);
-          if bad != 0 {
-            // SAFETY: `bad.trailing_zeros() < 32` and `name_cur + 32 <= end`.
-            break (
-              unsafe { name_cur.add(bad.trailing_zeros() as usize) },
-              Some((name_cur, v)),
-              None,
-            );
+        // SAFETY: `end - p >= 32`, so 32 bytes at `p` are readable.
+        let v = unsafe { _mm256_loadu_si256(p.cast()) };
+        let bad = nibble_bad_32_avx2(v, tchar256, hi256, mask0f256, zero256);
+        let (name_len, val_ptr, hit) = if bad != 0 {
+          let nl = bad.trailing_zeros() as usize;
+          // SAFETY: `nl < 32 <= end - p`.
+          let delim_ptr = unsafe { p.add(nl) };
+          // SAFETY: `delim_ptr < end`.
+          if nl == 0 || unsafe { *delim_ptr } != b':' {
+            // SAFETY: `start <= p <= delim_ptr < end`.
+            if let Err(out) =
+              unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+            {
+              return out;
+            }
           }
-          // SAFETY: `name_cur + 32 <= end`.
-          name_cur = unsafe { name_cur.add(32) };
-        } else if rem >= 16 {
-          // SAFETY: `rem >= 16`, so 16 bytes at `name_cur` are readable.
-          let v = unsafe { _mm_loadu_si128(name_cur.cast()) };
-          let bad = nibble_bad_16_avx2(v, tchar128, hi128, mask0f128, zero128);
-          if bad != 0 {
-            // SAFETY: `bad.trailing_zeros() < 16` and `name_cur + 16 <= end`.
-            break (
-              unsafe { name_cur.add(bad.trailing_zeros() as usize) },
-              None,
-              Some((name_cur, v)),
-            );
-          }
-          // SAFETY: `name_cur + 16 <= end`.
-          name_cur = unsafe { name_cur.add(16) };
+          // SAFETY: `delim_ptr + 1 <= end`.
+          let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+          // SAFETY: `p <= delim_ptr < vp`.
+          let val_rel = unsafe { vp.offset_from_unsigned(p) };
+          let h = if val_rel < 32 {
+            let cand = fc_cand_32_avx2(v, one256, sp256) & (!0u32).wrapping_shl(val_rel as u32);
+            if cand != 0 {
+              // SAFETY: `p` is readable for 32 bytes loaded in `v`.
+              if let Some(found) = unsafe { resolve_fc_cand_32_avx2(p, v, cand) } {
+                found
+              } else {
+                // SAFETY: `p + 32 <= end`.
+                unsafe { scan_fc_avx2_ptr(p.add(32), end, fc_regs) }
+              }
+            } else {
+              // SAFETY: `p + 32 <= end`.
+              unsafe { scan_fc_avx2_ptr(p.add(32), end, fc_regs) }
+            }
+          } else {
+            if vp >= end {
+              return RawStrictOut::partial();
+            }
+            // SAFETY: `vp < end`.
+            unsafe { scan_fc_avx2_ptr(vp, end, fc_regs) }
+          };
+          (nl, vp, h)
         } else {
-          // SAFETY: `name_cur <= end`.
-          break (
-            unsafe { scan_lut_scalar_ptr(name_cur, end, &swar::TCHAR_LUT) },
-            None,
-            None,
-          );
-        }
-      };
-
-      if delim_ptr >= end {
-        return RawStrictOut::partial();
-      }
-      // SAFETY: `start <= p <= delim_ptr < end`.
-      if let Err(out) = unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) } {
-        return out;
-      }
-      // SAFETY: `p < delim_ptr < end`.
-      let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
-      // SAFETY: `delim_ptr + 1 <= end`.
-      let val_ptr = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
-      if val_ptr >= end {
-        return RawStrictOut::partial();
-      }
-
-      // Reuse loaded `v` when `val_ptr` lies within the vector already in a register.
-      let mut hit: *const u8 = end;
-      let mut scan_from = val_ptr;
-      if let Some((v_base, v)) = vec32_opt {
-        // SAFETY: `v_base <= delim_ptr < val_ptr`.
-        let val_rel = unsafe { val_ptr.offset_from_unsigned(v_base) };
-        if val_rel < 32 {
-          let mut cand =
-            fc_cand_32_avx2(v, sub1f256, del256, zero256) & (!0u32).wrapping_shl(val_rel as u32);
-          while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            // SAFETY: `lane < 32` and `v_base + 32 <= end`.
-            let h = unsafe { v_base.add(lane) };
-            // SAFETY: `h` lies within `v_base..v_base+32 <= end`.
-            if unsafe { *h } != b'\t' {
-              hit = h;
-              break;
-            }
-            cand &= cand.wrapping_sub(1);
+          // Cold path: header name >= 32 bytes.
+          // SAFETY: `p + 32 <= end`.
+          let delim_ptr = unsafe {
+            scan_nibble_avx2_ptr(
+              p.add(32),
+              end,
+              Avx2NibbleRegs {
+                lo256: tchar256,
+                lo128: tchar128,
+                hi256,
+                hi128,
+                mask0f256,
+                mask0f128,
+                zero256,
+                zero128,
+              },
+              &swar::TCHAR_LUT,
+            )
+          };
+          if delim_ptr >= end {
+            return RawStrictOut::partial();
           }
-          if hit >= end {
-            // SAFETY: `v_base + 32 <= end`.
-            scan_from = unsafe { v_base.add(32) };
+          // SAFETY: `start <= p <= delim_ptr < end`.
+          if let Err(out) =
+            unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+          {
+            return out;
           }
-        }
-      } else if let Some((v_base, v)) = vec16_opt {
-        // SAFETY: `v_base <= delim_ptr < val_ptr`.
-        let val_rel = unsafe { val_ptr.offset_from_unsigned(v_base) };
-        if val_rel < 16 {
-          let mut cand = fc_cand_16_sse2(v, sub1f128, del128, zero128)
-            & ((!0u32).wrapping_shl(val_rel as u32) & 0xFFFF);
-          while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            // SAFETY: `lane < 16` and `v_base + 16 <= end`.
-            let h = unsafe { v_base.add(lane) };
-            // SAFETY: `h` lies within `v_base..v_base+16 <= end`.
-            if unsafe { *h } != b'\t' {
-              hit = h;
-              break;
-            }
-            cand &= cand.wrapping_sub(1);
+          // SAFETY: `p < delim_ptr < end`.
+          let nl = unsafe { delim_ptr.offset_from_unsigned(p) };
+          // SAFETY: `delim_ptr + 1 <= end`.
+          let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+          if vp >= end {
+            return RawStrictOut::partial();
           }
-          if hit >= end {
-            // SAFETY: `v_base + 16 <= end`.
-            scan_from = unsafe { v_base.add(16) };
-          }
-        }
-      }
-
-      if hit >= end {
-        // SAFETY: `scan_from <= end`.
-        hit = unsafe {
-          scan_fc_avx2_ptr(
-            scan_from, end, sub1f256, sub1f128, del256, del128, zero256, zero128,
-          )
+          // SAFETY: `vp < end`.
+          let h = unsafe { scan_fc_avx2_ptr(vp, end, fc_regs) };
+          (nl, vp, h)
         };
+
         if hit >= end {
           return RawStrictOut::partial();
         }
+        // SAFETY: `start <= hit < end`.
+        let next_p = match unsafe { check_strict_line_end_ptr(start, hit, end, written) } {
+          Ok(np) => np,
+          Err(out) => return out,
+        };
+        // SAFETY: `val_ptr <= hit`, every byte in `val_ptr..hit` passed `field-content`.
+        let val_end = unsafe { trim_trailing_ows_strict_ptr(val_ptr, hit) };
+        // SAFETY: `start <= p`.
+        let name_start = unsafe { p.offset_from_unsigned(start) };
+        // SAFETY: `start <= val_ptr`.
+        let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+        // SAFETY: `val_ptr <= val_end`.
+        let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+        // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+        unsafe {
+          spans_ptr
+            .add(written)
+            .write(MaybeUninit::new(HeaderSpan::from_bounded(
+              name_start, name_len, val_start, val_len,
+            )));
+        }
+        written = written.wrapping_add(1);
+        if IS_RESPONSE {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_resp_key_ptr(p, name_len, val_start, val_len, &mut cl_info, &mut te_info)
+          };
+        } else {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_req_key_ptr(
+              p,
+              name_len,
+              val_start,
+              val_len,
+              &mut host_info,
+              &mut cl_info,
+              &mut te_info,
+            );
+          }
+        }
+        p = next_p;
       }
 
-      // SAFETY: `start <= hit < end`.
-      let next_p = match unsafe { check_strict_line_end_ptr(start, hit, end, written) } {
-        Ok(np) => np,
-        Err(out) => return out,
-      };
-      // SAFETY: `val_ptr <= hit`, every byte in `val_ptr..hit` passed `field-content`.
-      let val_end = unsafe { trim_trailing_ows_strict_ptr(val_ptr, hit) };
-      // SAFETY: `start <= p`.
-      let name_start = unsafe { p.offset_from_unsigned(start) };
-      // SAFETY: `start <= val_ptr`.
-      let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
-      // SAFETY: `val_ptr <= val_end`.
-      let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
-      // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
-      unsafe {
-        spans_ptr
-          .add(written)
-          .write(MaybeUninit::new(HeaderSpan::from_bounded(
-            name_start, name_len, val_start, val_len,
-          )));
-      }
-      written = written.wrapping_add(1);
-      if IS_RESPONSE {
-        // SAFETY: `p..p+name_len` is readable.
-        unsafe {
-          record_slim_resp_key_ptr(p, name_len, val_start, val_len, &mut cl_info, &mut te_info)
-        };
-      } else {
-        // SAFETY: `p..p+name_len` is readable.
-        unsafe {
-          record_slim_req_key_ptr(
-            p,
-            name_len,
-            val_start,
-            val_len,
-            &mut host_info,
-            &mut cl_info,
-            &mut te_info,
-          );
+      // Tail loop (`end - p < 32`): 16B single-load + scalar tail.
+      while p < end {
+        // SAFETY: `p < end`.
+        let first = unsafe { *p };
+        if first <= b'\r' {
+          if first == b'\r' {
+            // SAFETY: `p < end`.
+            if unsafe { end.offset_from_unsigned(p) } >= 2 {
+              // SAFETY: `p + 1 < end`.
+              if unsafe { *p.add(1) } == b'\n' {
+                // SAFETY: `start <= p` and `p + 2 <= end`.
+                break 'done unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
+              }
+              // SAFETY: `start <= p`.
+              return RawStrictOut::bare_crlf(unsafe { p.offset_from_unsigned(start) });
+            }
+            return RawStrictOut::partial();
+          }
+          // SAFETY: `start <= p`.
+          let at = unsafe { p.offset_from_unsigned(start) };
+          if first == b'\n' {
+            return RawStrictOut::bare_crlf(at);
+          }
+          if written >= cap {
+            return RawStrictOut::overflow(at);
+          }
+          return RawStrictOut::strict_err(TAG_STRICT_NAME_INVALID_START, at, written == 0);
         }
+        if written >= cap {
+          // SAFETY: `start <= p`.
+          return RawStrictOut::overflow(unsafe { p.offset_from_unsigned(start) });
+        }
+
+        // SAFETY: `p <= end`.
+        let (name_len, val_ptr, hit) = if unsafe { end.offset_from_unsigned(p) } >= 16 {
+          // SAFETY: `end - p >= 16`.
+          let v = unsafe { _mm_loadu_si128(p.cast()) };
+          let bad = nibble_bad_16_avx2(v, tchar128, hi128, mask0f128, zero128);
+          if bad != 0 {
+            let nl = bad.trailing_zeros() as usize;
+            // SAFETY: `nl < 16 <= end - p`.
+            let delim_ptr = unsafe { p.add(nl) };
+            // SAFETY: `delim_ptr < end`.
+            if nl == 0 || unsafe { *delim_ptr } != b':' {
+              // SAFETY: `start <= p <= delim_ptr < end`.
+              if let Err(out) =
+                unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+              {
+                return out;
+              }
+            }
+            // SAFETY: `delim_ptr + 1 <= end`.
+            let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+            // SAFETY: `p <= delim_ptr < vp`.
+            let val_rel = unsafe { vp.offset_from_unsigned(p) };
+            let h = if val_rel < 16 {
+              let cand =
+                fc_cand_16_sse2(v, one128, sp128) & ((!0u32).wrapping_shl(val_rel as u32) & 0xFFFF);
+              if cand != 0 {
+                // SAFETY: `p` is readable for 16 bytes loaded in `v`.
+                if let Some(found) = unsafe { resolve_fc_cand_16_sse2(p, v, cand) } {
+                  found
+                } else {
+                  // SAFETY: `p + 16 <= end`.
+                  unsafe { scan_fc_scalar_ptr(p.add(16), end) }
+                }
+              } else {
+                // SAFETY: `p + 16 <= end`.
+                unsafe { scan_fc_scalar_ptr(p.add(16), end) }
+              }
+            } else {
+              if vp >= end {
+                return RawStrictOut::partial();
+              }
+              // SAFETY: `vp < end`.
+              unsafe { scan_fc_scalar_ptr(vp, end) }
+            };
+            (nl, vp, h)
+          } else {
+            // SAFETY: `p + 16 <= end`.
+            let delim_ptr = unsafe { scan_lut_scalar_ptr(p.add(16), end, &swar::TCHAR_LUT) };
+            if delim_ptr >= end {
+              return RawStrictOut::partial();
+            }
+            // SAFETY: `start <= p <= delim_ptr < end`.
+            if let Err(out) =
+              unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+            {
+              return out;
+            }
+            // SAFETY: `p < delim_ptr < end`.
+            let nl = unsafe { delim_ptr.offset_from_unsigned(p) };
+            // SAFETY: `delim_ptr + 1 <= end`.
+            let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+            if vp >= end {
+              return RawStrictOut::partial();
+            }
+            // SAFETY: `vp < end`.
+            let h = unsafe { scan_fc_scalar_ptr(vp, end) };
+            (nl, vp, h)
+          }
+        } else {
+          // SAFETY: `p < end`.
+          let delim_ptr = unsafe { scan_lut_scalar_ptr(p, end, &swar::TCHAR_LUT) };
+          if delim_ptr >= end {
+            return RawStrictOut::partial();
+          }
+          // SAFETY: `start <= p <= delim_ptr < end`.
+          if let Err(out) =
+            unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+          {
+            return out;
+          }
+          // SAFETY: `p < delim_ptr < end`.
+          let nl = unsafe { delim_ptr.offset_from_unsigned(p) };
+          // SAFETY: `delim_ptr + 1 <= end`.
+          let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+          if vp >= end {
+            return RawStrictOut::partial();
+          }
+          // SAFETY: `vp < end`.
+          let h = unsafe { scan_fc_scalar_ptr(vp, end) };
+          (nl, vp, h)
+        };
+
+        if hit >= end {
+          return RawStrictOut::partial();
+        }
+        // SAFETY: `start <= hit < end`.
+        let next_p = match unsafe { check_strict_line_end_ptr(start, hit, end, written) } {
+          Ok(np) => np,
+          Err(out) => return out,
+        };
+        // SAFETY: `val_ptr <= hit`, every byte in `val_ptr..hit` passed `field-content`.
+        let val_end = unsafe { trim_trailing_ows_strict_ptr(val_ptr, hit) };
+        // SAFETY: `start <= p`.
+        let name_start = unsafe { p.offset_from_unsigned(start) };
+        // SAFETY: `start <= val_ptr`.
+        let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+        // SAFETY: `val_ptr <= val_end`.
+        let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+        // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+        unsafe {
+          spans_ptr
+            .add(written)
+            .write(MaybeUninit::new(HeaderSpan::from_bounded(
+              name_start, name_len, val_start, val_len,
+            )));
+        }
+        written = written.wrapping_add(1);
+        if IS_RESPONSE {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_resp_key_ptr(p, name_len, val_start, val_len, &mut cl_info, &mut te_info)
+          };
+        } else {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_req_key_ptr(
+              p,
+              name_len,
+              val_start,
+              val_len,
+              &mut host_info,
+              &mut cl_info,
+              &mut te_info,
+            );
+          }
+        }
+        p = next_p;
       }
-      p = next_p;
+      return RawStrictOut::partial();
+    };
+
+    if IS_RESPONSE {
+      // SAFETY: Recorded spans lie within `start..start+head_end`.
+      return unsafe {
+        finish_strict_resp_validation(
+          start,
+          head_end,
+          written,
+          req_method_head,
+          cl_info,
+          te_info,
+          cold_keys_out,
+        )
+      };
     }
-    RawStrictOut::partial()
+    let host_cnt = (host_info >> 32) as u8;
+    let host_ok = if host_cnt == 1 {
+      let hs = (host_info & 0xFFFF) as usize;
+      let hl = ((host_info >> 16) & 0xFFFF) as usize;
+      // SAFETY: Recorded host span lies within `start..start+head_end <= end`.
+      hl == 0
+        || unsafe { validate_host_in_buf_avx2(start.add(hs), hl, end, hi128, mask0f128, zero128) }
+    } else {
+      host_cnt == 0 && is_http10
+    };
+    // SAFETY: Recorded spans lie within `start..start+head_end`.
+    unsafe {
+      finish_strict_req_validation(
+        start,
+        head_end,
+        written,
+        ReqLineMeta {
+          method_len,
+          target_len,
+          is_http10,
+        },
+        SlimKeys {
+          host_info,
+          cl_info,
+          te_info,
+        },
+        host_ok,
+        cold_keys_out,
+      )
+    }
   }
 
   /// Fused AVX2+BMI1+BMI2 relaxed head parser: single-load 32B/16B `:` + `\r\n`
-  /// delimitation and 2-op signed `cmpgt_epi8(v, 0x20)` origin-target scan.
+  /// delimitation, 128B unrolled EOL continuation, and 2-op signed
+  /// `cmpgt_epi8(v, 0x20)` origin-target scan.
   ///
   /// # Safety
   ///
@@ -5442,6 +6054,207 @@ mod simd_x86 {
     let lf128 = _mm256_castsi256_si128(lf256);
     let mut written = 0usize;
 
+    // Main 32-byte single-load relaxed loop.
+    // SAFETY: `p <= end`.
+    while unsafe { end.offset_from_unsigned(p) } >= 32 {
+      // SAFETY: `end - p >= 32`.
+      let first = unsafe { *p };
+      if first <= b' ' {
+        if first == b'\r' {
+          // SAFETY: `end - p >= 32 >= 2`.
+          if unsafe { *p.add(1) } == b'\n' {
+            // SAFETY: `start <= p` and `p + 2 <= end`.
+            let head_end = unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
+            return RawRelaxedOut::done(head_end, written, method_len, target_len, is_http10);
+          }
+          // SAFETY: `start <= p`.
+          return RawRelaxedOut::bare_crlf(unsafe { p.offset_from_unsigned(start) });
+        }
+        // SAFETY: `start <= p`.
+        let at = unsafe { p.offset_from_unsigned(start) };
+        if first == b'\n' {
+          return RawRelaxedOut::bare_crlf(at);
+        }
+        if first == b' ' || first == b'\t' {
+          return RawRelaxedOut::obs_fold(at, written == 0, written >= cap);
+        }
+      }
+
+      // SAFETY: `end - p >= 32`.
+      let v = unsafe { _mm256_loadu_si256(p.cast()) };
+      let cm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, colon256)) as u32;
+      let em = _mm256_movemask_epi8(_mm256_or_si256(
+        _mm256_cmpeq_epi8(v, cr256),
+        _mm256_cmpeq_epi8(v, lf256),
+      )) as u32;
+
+      // Fast path: `:` lies in the first 32B before any `\r`/`\n` (BMI1 `blsmsk`).
+      if cm != 0 && (em & (cm ^ cm.wrapping_sub(1))) == 0 {
+        let name_len = cm.trailing_zeros() as usize;
+        // SAFETY: `name_len < 32 <= end - p`.
+        let delim_ptr = unsafe { p.add(name_len) };
+        let eol_ptr = if em != 0 {
+          // SAFETY: `em.trailing_zeros() < 32 <= end - p`.
+          unsafe { p.add(em.trailing_zeros() as usize) }
+        } else {
+          // SAFETY: `p + 32 <= end`.
+          let e = unsafe { scan_eol_avx2_ptr(p.add(32), end, cr256, cr128, lf256, lf128) };
+          if e >= end {
+            return RawRelaxedOut::partial();
+          }
+          e
+        };
+        // SAFETY: `start <= eol_ptr < end`.
+        let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+          Ok(np) => np,
+          Err(out) => return out,
+        };
+        if written >= cap {
+          // SAFETY: `start <= next_p`.
+          return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
+        }
+        if name_len == 0 {
+          // SAFETY: `start <= p < next_p`.
+          let ls = unsafe { p.offset_from_unsigned(start) };
+          let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+          return RawRelaxedOut::line_err(TAG_RELAXED_EMPTY_NAME, ls, next_pos);
+        }
+        // SAFETY: `name_len > 0` implies `delim_ptr > p`.
+        let prev = unsafe { *delim_ptr.sub(1) };
+        if prev == b' ' || prev == b'\t' {
+          // SAFETY: `start <= delim_ptr - 1 < next_p`.
+          let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+          let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+          return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
+        }
+        // SAFETY: `delim_ptr + 1 <= eol_ptr`.
+        let val_ptr = unsafe { skip_ows_ptr(delim_ptr.add(1), eol_ptr) };
+        // SAFETY: `val_ptr <= eol_ptr`.
+        let val_end = unsafe { trim_trailing_ows_relaxed_ptr(val_ptr, eol_ptr) };
+        // SAFETY: `start <= p`.
+        let name_start = unsafe { p.offset_from_unsigned(start) };
+        // SAFETY: `start <= val_ptr`.
+        let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+        // SAFETY: `val_ptr <= val_end`.
+        let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+        // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+        unsafe {
+          spans_ptr
+            .add(written)
+            .write(MaybeUninit::new(HeaderSpan::from_bounded(
+              name_start, name_len, val_start, val_len,
+            )));
+        }
+        written = written.wrapping_add(1);
+        p = next_p;
+        continue;
+      }
+
+      // Cold path: either EOL before `:` (no-colon line error) or header name >= 32 bytes.
+      let (has_colon, delim_ptr, eol_ptr) = if em != 0 {
+        // SAFETY: `em.trailing_zeros() < 32 <= end - p`.
+        (false, end, unsafe { p.add(em.trailing_zeros() as usize) })
+      } else {
+        // SAFETY: `p + 32 <= end`.
+        let mut cur = unsafe { p.add(32) };
+        loop {
+          // SAFETY: `cur <= end`.
+          let rem = unsafe { end.offset_from_unsigned(cur) };
+          if rem >= 32 {
+            // SAFETY: `rem >= 32`.
+            let vc = unsafe { _mm256_loadu_si256(cur.cast()) };
+            let cm2 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(vc, colon256)) as u32;
+            let em2 = _mm256_movemask_epi8(_mm256_or_si256(
+              _mm256_cmpeq_epi8(vc, cr256),
+              _mm256_cmpeq_epi8(vc, lf256),
+            )) as u32;
+            if (cm2 | em2) != 0 {
+              if cm2 != 0 && (em2 & (cm2 ^ cm2.wrapping_sub(1))) == 0 {
+                // SAFETY: `cm2.trailing_zeros() < 32 <= rem`.
+                let dptr = unsafe { cur.add(cm2.trailing_zeros() as usize) };
+                let eptr = if em2 != 0 {
+                  // SAFETY: `em2.trailing_zeros() < 32 <= rem`.
+                  unsafe { cur.add(em2.trailing_zeros() as usize) }
+                } else {
+                  // SAFETY: `cur + 32 <= end`.
+                  unsafe { scan_eol_avx2_ptr(cur.add(32), end, cr256, cr128, lf256, lf128) }
+                };
+                break (true, dptr, eptr);
+              }
+              // SAFETY: `em2.trailing_zeros() < 32 <= rem`.
+              break (false, end, unsafe {
+                cur.add(em2.trailing_zeros() as usize)
+              });
+            }
+            // SAFETY: `cur + 32 <= end`.
+            cur = unsafe { cur.add(32) };
+          } else {
+            // SAFETY: `cur <= end`.
+            let hit = unsafe { scan_colon_or_eol_scalar_ptr(cur, end) };
+            if hit >= end {
+              return RawRelaxedOut::partial();
+            }
+            // SAFETY: `hit < end`.
+            if unsafe { *hit } == b':' {
+              // SAFETY: `hit + 1 <= end`.
+              break (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) });
+            }
+            break (false, end, hit);
+          }
+        }
+      };
+
+      if eol_ptr >= end {
+        return RawRelaxedOut::partial();
+      }
+      // SAFETY: `start <= eol_ptr < end`.
+      let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+        Ok(np) => np,
+        Err(out) => return out,
+      };
+      if written >= cap {
+        // SAFETY: `start <= next_p`.
+        return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
+      }
+      if !has_colon {
+        // SAFETY: `start <= eol_ptr < next_p`.
+        let eol_at = unsafe { eol_ptr.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+        return RawRelaxedOut::line_err(TAG_RELAXED_NO_COLON, eol_at, next_pos);
+      }
+      // SAFETY: `p < delim_ptr < eol_ptr` (cold path ran after `>= 32` non-colon bytes).
+      let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
+      // SAFETY: `name_len >= 32 > 0` implies `delim_ptr > p`.
+      let prev = unsafe { *delim_ptr.sub(1) };
+      if prev == b' ' || prev == b'\t' {
+        // SAFETY: `start <= delim_ptr - 1 < next_p`.
+        let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+        return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
+      }
+      // SAFETY: `delim_ptr + 1 <= eol_ptr`.
+      let val_ptr = unsafe { skip_ows_ptr(delim_ptr.add(1), eol_ptr) };
+      // SAFETY: `val_ptr <= eol_ptr`.
+      let val_end = unsafe { trim_trailing_ows_relaxed_ptr(val_ptr, eol_ptr) };
+      // SAFETY: `start <= p`.
+      let name_start = unsafe { p.offset_from_unsigned(start) };
+      // SAFETY: `start <= val_ptr`.
+      let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+      // SAFETY: `val_ptr <= val_end`.
+      let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+      // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+      unsafe {
+        spans_ptr
+          .add(written)
+          .write(MaybeUninit::new(HeaderSpan::from_bounded(
+            name_start, name_len, val_start, val_len,
+          )));
+      }
+      written = written.wrapping_add(1);
+      p = next_p;
+    }
+
+    // Tail loop (`end - p < 32`): 16B single-load + scalar tail.
     while p < end {
       // SAFETY: `p < end`.
       let first = unsafe { *p };
@@ -5470,74 +6283,55 @@ mod simd_x86 {
         }
       }
 
-      let mut cur = p;
-      let (has_colon, delim_ptr, eol_ptr) = loop {
-        // SAFETY: `cur <= end`.
-        let rem = unsafe { end.offset_from_unsigned(cur) };
-        if rem >= 32 {
-          // SAFETY: `rem >= 32`.
-          let v = unsafe { _mm256_loadu_si256(cur.cast()) };
-          let cm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, colon256)) as u32;
-          let em = _mm256_movemask_epi8(_mm256_or_si256(
-            _mm256_cmpeq_epi8(v, cr256),
-            _mm256_cmpeq_epi8(v, lf256),
-          )) as u32;
-          if (cm | em) != 0 {
-            if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              // SAFETY: `cm.trailing_zeros() < 32` and `cur + 32 <= end`.
-              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              let eptr = if em != 0 {
-                // SAFETY: `em.trailing_zeros() < 32` and `cur + 32 <= end`.
-                unsafe { cur.add(em.trailing_zeros() as usize) }
-              } else {
-                // SAFETY: `cur + 32 <= end`.
-                unsafe { scan_eol_avx2_ptr(cur.add(32), end, cr256, cr128, lf256, lf128) }
-              };
-              break (true, dptr, eptr);
-            }
-            // SAFETY: `em.trailing_zeros() < 32` and `cur + 32 <= end`.
-            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
-          }
-          // SAFETY: `cur + 32 <= end`.
-          cur = unsafe { cur.add(32) };
-        } else if rem >= 16 {
-          // SAFETY: `rem >= 16`.
-          let v = unsafe { _mm_loadu_si128(cur.cast()) };
-          let cm = _mm_movemask_epi8(_mm_cmpeq_epi8(v, colon128)) as u32;
-          let em = _mm_movemask_epi8(_mm_or_si128(
-            _mm_cmpeq_epi8(v, cr128),
-            _mm_cmpeq_epi8(v, lf128),
-          )) as u32;
-          if (cm | em) != 0 {
-            if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              // SAFETY: `cm.trailing_zeros() < 16` and `cur + 16 <= end`.
-              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              let eptr = if em != 0 {
-                // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
-                unsafe { cur.add(em.trailing_zeros() as usize) }
-              } else {
-                // SAFETY: `cur + 16 <= end`.
-                unsafe { scan_eol_scalar_ptr(cur.add(16), end) }
-              };
-              break (true, dptr, eptr);
-            }
-            // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
-            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
-          }
-          // SAFETY: `cur + 16 <= end`.
-          cur = unsafe { cur.add(16) };
+      // SAFETY: `p <= end`.
+      let (has_colon, delim_ptr, eol_ptr) = if unsafe { end.offset_from_unsigned(p) } >= 16 {
+        // SAFETY: `end - p >= 16`.
+        let v = unsafe { _mm_loadu_si128(p.cast()) };
+        let cm = _mm_movemask_epi8(_mm_cmpeq_epi8(v, colon128)) as u32;
+        let em = _mm_movemask_epi8(_mm_or_si128(
+          _mm_cmpeq_epi8(v, cr128),
+          _mm_cmpeq_epi8(v, lf128),
+        )) as u32;
+        if cm != 0 && (em & (cm ^ cm.wrapping_sub(1))) == 0 {
+          // SAFETY: `cm.trailing_zeros() < 16 <= end - p`.
+          let dptr = unsafe { p.add(cm.trailing_zeros() as usize) };
+          let eptr = if em != 0 {
+            // SAFETY: `em.trailing_zeros() < 16 <= end - p`.
+            unsafe { p.add(em.trailing_zeros() as usize) }
+          } else {
+            // SAFETY: `p + 16 <= end`.
+            unsafe { scan_eol_scalar_ptr(p.add(16), end) }
+          };
+          (true, dptr, eptr)
+        } else if em != 0 {
+          // SAFETY: `em.trailing_zeros() < 16 <= end - p`.
+          (false, end, unsafe { p.add(em.trailing_zeros() as usize) })
         } else {
-          // SAFETY: `cur <= end`.
-          let hit = unsafe { scan_colon_or_eol_scalar_ptr(cur, end) };
+          // SAFETY: `p + 16 <= end`.
+          let hit = unsafe { scan_colon_or_eol_scalar_ptr(p.add(16), end) };
           if hit >= end {
             return RawRelaxedOut::partial();
           }
           // SAFETY: `hit < end`.
           if unsafe { *hit } == b':' {
             // SAFETY: `hit + 1 <= end`.
-            break (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) });
+            (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) })
+          } else {
+            (false, end, hit)
           }
-          break (false, end, hit);
+        }
+      } else {
+        // SAFETY: `p < end`.
+        let hit = unsafe { scan_colon_or_eol_scalar_ptr(p, end) };
+        if hit >= end {
+          return RawRelaxedOut::partial();
+        }
+        // SAFETY: `hit < end`.
+        if unsafe { *hit } == b':' {
+          // SAFETY: `hit + 1 <= end`.
+          (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) })
+        } else {
+          (false, end, hit)
         }
       };
 
@@ -5545,30 +6339,34 @@ mod simd_x86 {
         return RawRelaxedOut::partial();
       }
       // SAFETY: `start <= eol_ptr < end`.
-      let next_pos = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+      let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
         Ok(np) => np,
         Err(out) => return out,
       };
       if written >= cap {
-        return RawRelaxedOut::overflow(next_pos);
+        // SAFETY: `start <= next_p`.
+        return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
       }
       if !has_colon {
-        // SAFETY: `start <= eol_ptr`.
+        // SAFETY: `start <= eol_ptr < next_p`.
         let eol_at = unsafe { eol_ptr.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_NO_COLON, eol_at, next_pos);
       }
       // SAFETY: `p <= delim_ptr < eol_ptr`.
       let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
       if name_len == 0 {
-        // SAFETY: `start <= p`.
+        // SAFETY: `start <= p < next_p`.
         let ls = unsafe { p.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_EMPTY_NAME, ls, next_pos);
       }
       // SAFETY: `name_len > 0` implies `delim_ptr > p`.
       let prev = unsafe { *delim_ptr.sub(1) };
       if prev == b' ' || prev == b'\t' {
-        // SAFETY: `start <= delim_ptr - 1`.
+        // SAFETY: `start <= delim_ptr - 1 < next_p`.
         let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
       }
       // SAFETY: `delim_ptr + 1 <= eol_ptr`.
@@ -5590,21 +6388,22 @@ mod simd_x86 {
           )));
       }
       written = written.wrapping_add(1);
-      // SAFETY: `next_pos <= len`.
-      p = unsafe { start.add(next_pos) };
+      p = next_p;
     }
     RawRelaxedOut::partial()
   }
 
-  /// Validates an outbound header slice in one entered AVX2+BMI1+BMI2 region.
+  /// Validates an outbound header slice in one entered AVX2+BMI1+BMI2 region
+  /// while invoking `visit` on every pair in the same loop.
   ///
   /// # Safety
   ///
   /// Caller must ensure `avx2,bmi1,bmi2` are supported on this CPU.
   #[cfg(feature = "std")]
   #[target_feature(enable = "avx2,bmi1,bmi2")]
-  pub(super) unsafe fn validate_outbound_avx2<P: OutboundPair>(
+  pub(super) unsafe fn validate_outbound_avx2<'a, P: OutboundPair<'a>>(
     pairs: &[P],
+    mut visit: impl FnMut(&'a str, &'a [u8]),
   ) -> (Option<MalformedDetail>, usize) {
     // SAFETY: Both LUTs are 16-byte static arrays.
     let (hi128, tchar128) = unsafe {
@@ -5617,18 +6416,26 @@ mod simd_x86 {
     let tchar256 = _mm256_broadcastsi128_si256(tchar128);
     let mask0f256 = _mm256_set1_epi8(0x0F);
     let mask0f128 = _mm256_castsi256_si128(mask0f256);
-    let sub1f256 = _mm256_set1_epi8(0x1F);
-    let sub1f128 = _mm256_castsi256_si128(sub1f256);
-    let del256 = _mm256_set1_epi8(0x7F);
-    let del128 = _mm256_castsi256_si128(del256);
+    let one256 = _mm256_set1_epi8(1);
+    let one128 = _mm256_castsi256_si128(one256);
+    let sp256 = _mm256_set1_epi8(0x20);
+    let sp128 = _mm256_castsi256_si128(sp256);
     let zero256 = _mm256_setzero_si256();
     let zero128 = _mm256_castsi256_si128(zero256);
+    let fc_regs = Avx2FcRegs {
+      one256,
+      one128,
+      sp256,
+      sp128,
+    };
 
     let mut fault: Option<MalformedDetail> = None;
     let mut fields_len = 0usize;
     for pair in pairs {
+      let name_str = pair.name_str();
       let name = pair.name_bytes();
       let value = pair.value_bytes();
+      visit(name_str, value);
       fields_len = fields_len
         .saturating_add(name.len())
         .saturating_add(value.len());
@@ -5645,14 +6452,16 @@ mod simd_x86 {
               scan_nibble_avx2_ptr(
                 ns,
                 ne,
-                tchar256,
-                tchar128,
-                hi256,
-                hi128,
-                mask0f256,
-                mask0f128,
-                zero256,
-                zero128,
+                Avx2NibbleRegs {
+                  lo256: tchar256,
+                  lo128: tchar128,
+                  hi256,
+                  hi128,
+                  mask0f256,
+                  mask0f128,
+                  zero256,
+                  zero128,
+                },
                 &swar::TCHAR_LUT,
               )
             }
@@ -5669,9 +6478,7 @@ mod simd_x86 {
             // SAFETY: `vs..vs+value.len()` is readable.
             let ve = unsafe { vs.add(value.len()) };
             // SAFETY: `vs..ve` is readable.
-            let bad_val = unsafe {
-              scan_fc_avx2_ptr(vs, ve, sub1f256, sub1f128, del256, del128, zero256, zero128)
-            };
+            let bad_val = unsafe { scan_fc_avx2_ptr(vs, ve, fc_regs) };
             if bad_val < ve {
               // SAFETY: `vs <= bad_val < ve`.
               let at = unsafe { bad_val.offset_from_unsigned(vs) };
@@ -5741,11 +6548,8 @@ mod simd_x86 {
   }
 
   #[cfg(feature = "std")]
-  #[target_feature(enable = "avx512bw,avx512vl,bmi1,bmi2")]
-  #[inline]
-  unsafe fn scan_nibble_avx512_ptr(
-    mut cur: *const u8,
-    end: *const u8,
+  #[derive(Copy, Clone)]
+  struct Avx512NibbleRegs {
     lo512: __m512i,
     lo256: __m256i,
     lo128: __m128i,
@@ -5755,6 +6559,37 @@ mod simd_x86 {
     mask0f512: __m512i,
     mask0f256: __m256i,
     mask0f128: __m128i,
+  }
+
+  #[cfg(feature = "std")]
+  #[derive(Copy, Clone)]
+  struct Avx512FcRegs {
+    sp512: __m512i,
+    sp256: __m256i,
+    sp128: __m128i,
+    del512: __m512i,
+    del256: __m256i,
+    del128: __m128i,
+  }
+
+  #[cfg(feature = "std")]
+  #[derive(Copy, Clone)]
+  struct Avx512EolRegs {
+    cr512: __m512i,
+    cr256: __m256i,
+    cr128: __m128i,
+    lf512: __m512i,
+    lf256: __m256i,
+    lf128: __m128i,
+  }
+
+  #[cfg(feature = "std")]
+  #[target_feature(enable = "avx512bw,avx512vl,bmi1,bmi2")]
+  #[inline]
+  unsafe fn scan_nibble_avx512_ptr(
+    mut cur: *const u8,
+    end: *const u8,
+    regs: Avx512NibbleRegs,
     scalar_lut: &[bool; 256],
   ) -> *const u8 {
     // SAFETY: `cur <= end`.
@@ -5764,7 +6599,7 @@ mod simd_x86 {
       while cur <= end_64 {
         // SAFETY: `cur <= end - 64`, so 64 bytes at `cur` are readable.
         let v = unsafe { _mm512_loadu_si512(cur.cast()) };
-        let bad = nibble_bad_64_avx512(v, lo512, hi512, mask0f512);
+        let bad = nibble_bad_64_avx512(v, regs.lo512, regs.hi512, regs.mask0f512);
         if bad != 0 {
           // SAFETY: `bad.trailing_zeros() < 64` and `cur + 64 <= end`.
           return unsafe { cur.add(bad.trailing_zeros() as usize) };
@@ -5777,7 +6612,7 @@ mod simd_x86 {
     if unsafe { end.offset_from_unsigned(cur) } >= 32 {
       // SAFETY: `end - cur >= 32`.
       let v = unsafe { _mm256_loadu_si256(cur.cast()) };
-      let bad = nibble_bad_32_avx512(v, lo256, hi256, mask0f256);
+      let bad = nibble_bad_32_avx512(v, regs.lo256, regs.hi256, regs.mask0f256);
       if bad != 0 {
         // SAFETY: `bad.trailing_zeros() < 32` and `cur + 32 <= end`.
         return unsafe { cur.add(bad.trailing_zeros() as usize) };
@@ -5789,7 +6624,7 @@ mod simd_x86 {
     if unsafe { end.offset_from_unsigned(cur) } >= 16 {
       // SAFETY: `end - cur >= 16`.
       let v = unsafe { _mm_loadu_si128(cur.cast()) };
-      let bad = nibble_bad_16_avx512(v, lo128, hi128, mask0f128);
+      let bad = nibble_bad_16_avx512(v, regs.lo128, regs.hi128, regs.mask0f128);
       if bad != 0 {
         // SAFETY: `bad.trailing_zeros() < 16` and `cur + 16 <= end`.
         return unsafe { cur.add(bad.trailing_zeros() as usize) };
@@ -5801,46 +6636,145 @@ mod simd_x86 {
     unsafe { scan_lut_scalar_ptr(cur, end, scalar_lut) }
   }
 
+  /// Adaptive AVX-512BW+VL `field-content` scanner: single 64B peel, then
+  /// 2×64B (128B) unrolled bulk loop, then 64B / 32B / 16B / scalar tails.
+  ///
+  /// # Safety
+  ///
+  /// `cur <= end` and `cur..end` must be a valid readable byte range.
   #[cfg(feature = "std")]
   #[target_feature(enable = "avx512bw,avx512vl,bmi1,bmi2")]
   #[inline]
   unsafe fn scan_fc_avx512_ptr(
     mut cur: *const u8,
     end: *const u8,
-    sp512: __m512i,
-    sp256: __m256i,
-    sp128: __m128i,
-    del512: __m512i,
-    del256: __m256i,
-    del128: __m128i,
+    regs: Avx512FcRegs,
   ) -> *const u8 {
+    // Step 1: Single 64B probe avoids speculative 128B loads on short values.
     // SAFETY: `cur <= end`.
     if unsafe { end.offset_from_unsigned(cur) } >= 64 {
       // SAFETY: `end - cur >= 64`.
-      let end_64 = unsafe { end.sub(64) };
-      while cur <= end_64 {
-        // SAFETY: `cur <= end - 64`, so 64 bytes at `cur` are readable.
-        let v = unsafe { _mm512_loadu_si512(cur.cast()) };
-        let mut cand = fc_cand_64_avx512(v, sp512, del512);
+      let v = unsafe { _mm512_loadu_si512(cur.cast()) };
+      let mut cand = fc_cand_64_avx512(v, regs.sp512, regs.del512);
+      while cand != 0 {
+        let lane = cand.trailing_zeros() as usize;
+        // SAFETY: `lane < 64` and `cur + 64 <= end`.
+        let hit = unsafe { cur.add(lane) };
+        // SAFETY: `hit` lies within `cur..cur+64 <= end`.
+        if unsafe { *hit } != b'\t' {
+          return hit;
+        }
+        cand &= cand.wrapping_sub(1);
+      }
+      // SAFETY: `cur + 64 <= end`.
+      cur = unsafe { cur.add(64) };
+    } else {
+      // SAFETY: `cur <= end`.
+      if unsafe { end.offset_from_unsigned(cur) } >= 32 {
+        // SAFETY: `end - cur >= 32`.
+        let v = unsafe { _mm256_loadu_si256(cur.cast()) };
+        let mut cand = fc_cand_32_avx512(v, regs.sp256, regs.del256);
         while cand != 0 {
           let lane = cand.trailing_zeros() as usize;
-          // SAFETY: `lane < 64` and `cur + 64 <= end`.
+          // SAFETY: `lane < 32` and `cur + 32 <= end`.
           let hit = unsafe { cur.add(lane) };
-          // SAFETY: `hit` lies within `cur..cur+64 <= end`.
+          // SAFETY: `hit` lies within `cur..cur+32 <= end`.
           if unsafe { *hit } != b'\t' {
             return hit;
           }
           cand &= cand.wrapping_sub(1);
         }
-        // SAFETY: `cur + 64 <= end`.
-        cur = unsafe { cur.add(64) };
+        // SAFETY: `cur + 32 <= end`.
+        cur = unsafe { cur.add(32) };
       }
+      // SAFETY: `cur <= end`.
+      if unsafe { end.offset_from_unsigned(cur) } >= 16 {
+        // SAFETY: `end - cur >= 16`.
+        let v = unsafe { _mm_loadu_si128(cur.cast()) };
+        let mut cand = fc_cand_16_avx512(v, regs.sp128, regs.del128);
+        while cand != 0 {
+          let lane = cand.trailing_zeros() as usize;
+          // SAFETY: `lane < 16` and `cur + 16 <= end`.
+          let hit = unsafe { cur.add(lane) };
+          // SAFETY: `hit` lies within `cur..cur+16 <= end`.
+          if unsafe { *hit } != b'\t' {
+            return hit;
+          }
+          cand &= cand.wrapping_sub(1);
+        }
+        // SAFETY: `cur + 16 <= end`.
+        cur = unsafe { cur.add(16) };
+      }
+      // SAFETY: `cur <= end`.
+      return unsafe { scan_fc_scalar_ptr(cur, end) };
+    }
+
+    // Step 2: 2×64B (128-byte) unrolled bulk loop.
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 128 {
+      // SAFETY: `end - cur >= 128`.
+      let end_128 = unsafe { end.sub(128) };
+      while cur <= end_128 {
+        // SAFETY: `cur <= end - 128`, so 128 bytes at `cur` are readable.
+        let (v0, v1) = unsafe {
+          (
+            _mm512_loadu_si512(cur.cast()),
+            _mm512_loadu_si512(cur.add(64).cast()),
+          )
+        };
+        let mut c0 = fc_cand_64_avx512(v0, regs.sp512, regs.del512);
+        let mut c1 = fc_cand_64_avx512(v1, regs.sp512, regs.del512);
+        if (c0 | c1) != 0 {
+          while c0 != 0 {
+            let lane = c0.trailing_zeros() as usize;
+            // SAFETY: `lane < 64` and `cur + 64 <= end`.
+            let hit = unsafe { cur.add(lane) };
+            // SAFETY: `hit` lies within `cur..cur+64 <= end`.
+            if unsafe { *hit } != b'\t' {
+              return hit;
+            }
+            c0 &= c0.wrapping_sub(1);
+          }
+          while c1 != 0 {
+            let lane = c1.trailing_zeros() as usize;
+            // SAFETY: `64 + lane < 128 <= end - cur`.
+            let hit = unsafe { cur.add(64usize.wrapping_add(lane)) };
+            // SAFETY: `hit` lies within `cur+64..cur+128 <= end`.
+            if unsafe { *hit } != b'\t' {
+              return hit;
+            }
+            c1 &= c1.wrapping_sub(1);
+          }
+        }
+        // SAFETY: `cur + 128 <= end`.
+        cur = unsafe { cur.add(128) };
+      }
+    }
+
+    // Step 3: Remaining 64B / 32B / 16B / scalar tails.
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 64 {
+      // SAFETY: `end - cur >= 64`.
+      let v = unsafe { _mm512_loadu_si512(cur.cast()) };
+      let mut cand = fc_cand_64_avx512(v, regs.sp512, regs.del512);
+      while cand != 0 {
+        let lane = cand.trailing_zeros() as usize;
+        // SAFETY: `lane < 64` and `cur + 64 <= end`.
+        let hit = unsafe { cur.add(lane) };
+        // SAFETY: `hit` lies within `cur..cur+64 <= end`.
+        if unsafe { *hit } != b'\t' {
+          return hit;
+        }
+        cand &= cand.wrapping_sub(1);
+      }
+      // SAFETY: `cur + 64 <= end`.
+      cur = unsafe { cur.add(64) };
     }
     // SAFETY: `cur <= end`.
     if unsafe { end.offset_from_unsigned(cur) } >= 32 {
       // SAFETY: `end - cur >= 32`.
       let v = unsafe { _mm256_loadu_si256(cur.cast()) };
-      let mut cand = fc_cand_32_avx512(v, sp256, del256);
+      let mut cand = fc_cand_32_avx512(v, regs.sp256, regs.del256);
       while cand != 0 {
         let lane = cand.trailing_zeros() as usize;
         // SAFETY: `lane < 32` and `cur + 32 <= end`.
@@ -5858,7 +6792,7 @@ mod simd_x86 {
     if unsafe { end.offset_from_unsigned(cur) } >= 16 {
       // SAFETY: `end - cur >= 16`.
       let v = unsafe { _mm_loadu_si128(cur.cast()) };
-      let mut cand = fc_cand_16_avx512(v, sp128, del128);
+      let mut cand = fc_cand_16_avx512(v, regs.sp128, regs.del128);
       while cand != 0 {
         let lane = cand.trailing_zeros() as usize;
         // SAFETY: `lane < 16` and `cur + 16 <= end`.
@@ -5876,40 +6810,105 @@ mod simd_x86 {
     unsafe { scan_fc_scalar_ptr(cur, end) }
   }
 
+  /// Adaptive AVX-512BW+VL EOL (`\r` / `\n`) scanner: single 64B peel, then
+  /// 2×64B (128B) unrolled bulk loop, then 64B / 32B / 16B / scalar tails.
+  ///
+  /// # Safety
+  ///
+  /// `cur <= end` and `cur..end` must be a valid readable byte range.
   #[cfg(feature = "std")]
   #[target_feature(enable = "avx512bw,avx512vl,bmi1,bmi2")]
   #[inline]
   unsafe fn scan_eol_avx512_ptr(
     mut cur: *const u8,
     end: *const u8,
-    cr512: __m512i,
-    cr256: __m256i,
-    cr128: __m128i,
-    lf512: __m512i,
-    lf256: __m256i,
-    lf128: __m128i,
+    regs: Avx512EolRegs,
   ) -> *const u8 {
     // SAFETY: `cur <= end`.
     if unsafe { end.offset_from_unsigned(cur) } >= 64 {
       // SAFETY: `end - cur >= 64`.
-      let end_64 = unsafe { end.sub(64) };
-      while cur <= end_64 {
-        // SAFETY: `cur <= end - 64`.
-        let v = unsafe { _mm512_loadu_si512(cur.cast()) };
-        let m = _mm512_cmpeq_epi8_mask(v, cr512) | _mm512_cmpeq_epi8_mask(v, lf512);
+      let v = unsafe { _mm512_loadu_si512(cur.cast()) };
+      let m = _mm512_cmpeq_epi8_mask(v, regs.cr512) | _mm512_cmpeq_epi8_mask(v, regs.lf512);
+      if m != 0 {
+        // SAFETY: `m.trailing_zeros() < 64` and `cur + 64 <= end`.
+        return unsafe { cur.add(m.trailing_zeros() as usize) };
+      }
+      // SAFETY: `cur + 64 <= end`.
+      cur = unsafe { cur.add(64) };
+    } else {
+      // SAFETY: `cur <= end`.
+      if unsafe { end.offset_from_unsigned(cur) } >= 32 {
+        // SAFETY: `end - cur >= 32`.
+        let v = unsafe { _mm256_loadu_si256(cur.cast()) };
+        let m = _mm256_cmpeq_epi8_mask(v, regs.cr256) | _mm256_cmpeq_epi8_mask(v, regs.lf256);
         if m != 0 {
-          // SAFETY: `m.trailing_zeros() < 64` and `cur + 64 <= end`.
+          // SAFETY: `m.trailing_zeros() < 32` and `cur + 32 <= end`.
           return unsafe { cur.add(m.trailing_zeros() as usize) };
         }
-        // SAFETY: `cur + 64 <= end`.
-        cur = unsafe { cur.add(64) };
+        // SAFETY: `cur + 32 <= end`.
+        cur = unsafe { cur.add(32) };
       }
+      // SAFETY: `cur <= end`.
+      if unsafe { end.offset_from_unsigned(cur) } >= 16 {
+        // SAFETY: `end - cur >= 16`.
+        let v = unsafe { _mm_loadu_si128(cur.cast()) };
+        let m = _mm_cmpeq_epi8_mask(v, regs.cr128) | _mm_cmpeq_epi8_mask(v, regs.lf128);
+        if m != 0 {
+          // SAFETY: `m.trailing_zeros() < 16` and `cur + 16 <= end`.
+          return unsafe { cur.add(m.trailing_zeros() as usize) };
+        }
+        // SAFETY: `cur + 16 <= end`.
+        cur = unsafe { cur.add(16) };
+      }
+      // SAFETY: `cur <= end`.
+      return unsafe { scan_eol_scalar_ptr(cur, end) };
+    }
+
+    // 2×64B (128-byte) unrolled bulk loop.
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 128 {
+      // SAFETY: `end - cur >= 128`.
+      let end_128 = unsafe { end.sub(128) };
+      while cur <= end_128 {
+        // SAFETY: `cur <= end - 128`, so 128 bytes at `cur` are readable.
+        let (v0, v1) = unsafe {
+          (
+            _mm512_loadu_si512(cur.cast()),
+            _mm512_loadu_si512(cur.add(64).cast()),
+          )
+        };
+        let m0 = _mm512_cmpeq_epi8_mask(v0, regs.cr512) | _mm512_cmpeq_epi8_mask(v0, regs.lf512);
+        let m1 = _mm512_cmpeq_epi8_mask(v1, regs.cr512) | _mm512_cmpeq_epi8_mask(v1, regs.lf512);
+        if (m0 | m1) != 0 {
+          if m0 != 0 {
+            // SAFETY: `m0.trailing_zeros() < 64 <= end - cur`.
+            return unsafe { cur.add(m0.trailing_zeros() as usize) };
+          }
+          // SAFETY: `m1 != 0`, so `64 + m1.trailing_zeros() < 128 <= end - cur`.
+          return unsafe { cur.add(64usize.wrapping_add(m1.trailing_zeros() as usize)) };
+        }
+        // SAFETY: `cur + 128 <= end`.
+        cur = unsafe { cur.add(128) };
+      }
+    }
+
+    // SAFETY: `cur <= end`.
+    if unsafe { end.offset_from_unsigned(cur) } >= 64 {
+      // SAFETY: `end - cur >= 64`.
+      let v = unsafe { _mm512_loadu_si512(cur.cast()) };
+      let m = _mm512_cmpeq_epi8_mask(v, regs.cr512) | _mm512_cmpeq_epi8_mask(v, regs.lf512);
+      if m != 0 {
+        // SAFETY: `m.trailing_zeros() < 64` and `cur + 64 <= end`.
+        return unsafe { cur.add(m.trailing_zeros() as usize) };
+      }
+      // SAFETY: `cur + 64 <= end`.
+      cur = unsafe { cur.add(64) };
     }
     // SAFETY: `cur <= end`.
     if unsafe { end.offset_from_unsigned(cur) } >= 32 {
       // SAFETY: `end - cur >= 32`.
       let v = unsafe { _mm256_loadu_si256(cur.cast()) };
-      let m = _mm256_cmpeq_epi8_mask(v, cr256) | _mm256_cmpeq_epi8_mask(v, lf256);
+      let m = _mm256_cmpeq_epi8_mask(v, regs.cr256) | _mm256_cmpeq_epi8_mask(v, regs.lf256);
       if m != 0 {
         // SAFETY: `m.trailing_zeros() < 32` and `cur + 32 <= end`.
         return unsafe { cur.add(m.trailing_zeros() as usize) };
@@ -5921,7 +6920,7 @@ mod simd_x86 {
     if unsafe { end.offset_from_unsigned(cur) } >= 16 {
       // SAFETY: `end - cur >= 16`.
       let v = unsafe { _mm_loadu_si128(cur.cast()) };
-      let m = _mm_cmpeq_epi8_mask(v, cr128) | _mm_cmpeq_epi8_mask(v, lf128);
+      let m = _mm_cmpeq_epi8_mask(v, regs.cr128) | _mm_cmpeq_epi8_mask(v, regs.lf128);
       if m != 0 {
         // SAFETY: `m.trailing_zeros() < 16` and `cur + 16 <= end`.
         return unsafe { cur.add(m.trailing_zeros() as usize) };
@@ -6063,15 +7062,17 @@ mod simd_x86 {
       scan_nibble_avx512_ptr(
         cur,
         end,
-        orig512,
-        orig256,
-        orig128,
-        hi512,
-        hi256,
-        hi128,
-        mask0f512,
-        mask0f256,
-        mask0f128,
+        Avx512NibbleRegs {
+          lo512: orig512,
+          lo256: orig256,
+          lo128: orig128,
+          hi512,
+          hi256,
+          hi128,
+          mask0f512,
+          mask0f256,
+          mask0f128,
+        },
         &swar::ORIGIN_FAST_LUT,
       )
     }
@@ -6155,15 +7156,17 @@ mod simd_x86 {
           scan_nibble_avx512_ptr(
             tptr.add(1),
             end,
-            orig512,
-            orig256,
-            orig128,
-            hi512,
-            hi256,
-            hi128,
-            mask0f512,
-            mask0f256,
-            mask0f128,
+            Avx512NibbleRegs {
+              lo512: orig512,
+              lo256: orig256,
+              lo128: orig128,
+              hi512,
+              hi256,
+              hi128,
+              mask0f512,
+              mask0f256,
+              mask0f128,
+            },
             &swar::ORIGIN_FAST_LUT,
           )
         };
@@ -6188,283 +7191,503 @@ mod simd_x86 {
     let del512 = _mm512_set1_epi8(0x7F);
     let del256 = _mm512_castsi512_si256(del512);
     let del128 = _mm512_castsi512_si128(del512);
+    let fc_regs = Avx512FcRegs {
+      sp512,
+      sp256,
+      sp128,
+      del512,
+      del256,
+      del128,
+    };
 
     let mut written = 0usize;
     let mut host_info = 0u64;
     let mut cl_info = 0u64;
     let mut te_info = 0u64;
 
-    while p < end {
-      // SAFETY: `p < end`.
-      let first = unsafe { *p };
-      if first <= b'\r' {
-        if first == b'\r' {
-          // SAFETY: `p < end`.
-          if unsafe { end.offset_from_unsigned(p) } >= 2 {
-            // SAFETY: `p + 1 < end`.
+    let head_end = 'done: {
+      // Main 64-byte single-load fused `tchar+` + `field-content` loop.
+      // SAFETY: `p <= end`.
+      while unsafe { end.offset_from_unsigned(p) } >= 64 {
+        // SAFETY: `end - p >= 64`.
+        let first = unsafe { *p };
+        if first <= b'\r' {
+          if first == b'\r' {
+            // SAFETY: `end - p >= 64 >= 2`.
             if unsafe { *p.add(1) } == b'\n' {
               // SAFETY: `start <= p` and `p + 2 <= end`.
-              let head_end = unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
-              if IS_RESPONSE {
-                // SAFETY: Recorded spans lie within `start..start+head_end`.
-                return unsafe {
-                  finish_strict_resp_validation(
-                    start,
-                    head_end,
-                    written,
-                    req_method_head,
-                    cl_info,
-                    te_info,
-                    cold_keys_out,
-                  )
-                };
-              }
-              let host_cnt = (host_info >> 32) as u8;
-              let host_ok = if host_cnt == 1 {
-                let hs = (host_info & 0xFFFF) as usize;
-                let hl = ((host_info >> 16) & 0xFFFF) as usize;
-                // SAFETY: Recorded host span lies within `start..start+head_end <= end`.
-                hl == 0
-                  || unsafe {
-                    validate_host_in_buf_avx512(start.add(hs), hl, end, hi128, mask0f128)
-                  }
-              } else {
-                host_cnt == 0 && is_http10
-              };
-              // SAFETY: Recorded spans lie within `start..start+head_end`.
-              return unsafe {
-                finish_strict_req_validation(
-                  start,
-                  head_end,
-                  written,
-                  method_len,
-                  target_len,
-                  is_http10,
-                  host_info,
-                  cl_info,
-                  te_info,
-                  host_ok,
-                  cold_keys_out,
-                )
-              };
+              break 'done unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
             }
             // SAFETY: `start <= p`.
             return RawStrictOut::bare_crlf(unsafe { p.offset_from_unsigned(start) });
           }
-          return RawStrictOut::partial();
-        }
-        // SAFETY: `start <= p`.
-        let at = unsafe { p.offset_from_unsigned(start) };
-        if first == b'\n' {
-          return RawStrictOut::bare_crlf(at);
+          // SAFETY: `start <= p`.
+          let at = unsafe { p.offset_from_unsigned(start) };
+          if first == b'\n' {
+            return RawStrictOut::bare_crlf(at);
+          }
+          if written >= cap {
+            return RawStrictOut::overflow(at);
+          }
+          return RawStrictOut::strict_err(TAG_STRICT_NAME_INVALID_START, at, written == 0);
         }
         if written >= cap {
-          return RawStrictOut::overflow(at);
+          // SAFETY: `start <= p`.
+          return RawStrictOut::overflow(unsafe { p.offset_from_unsigned(start) });
         }
-        return RawStrictOut::strict_err(TAG_STRICT_NAME_INVALID_START, at, written == 0);
-      }
-      if written >= cap {
-        // SAFETY: `start <= p`.
-        return RawStrictOut::overflow(unsafe { p.offset_from_unsigned(start) });
-      }
 
-      // Single-load fused `tchar+` + `field-content` step (64B / 32B / 16B).
-      let mut name_cur = p;
-      let (delim_ptr, vec64_opt, vec32_opt, vec16_opt) = loop {
-        // SAFETY: `name_cur <= end`.
-        let rem = unsafe { end.offset_from_unsigned(name_cur) };
-        if rem >= 64 {
-          // SAFETY: `rem >= 64`.
-          let v = unsafe { _mm512_loadu_si512(name_cur.cast()) };
-          let bad = nibble_bad_64_avx512(v, tchar512, hi512, mask0f512);
-          if bad != 0 {
-            // SAFETY: `bad.trailing_zeros() < 64` and `name_cur + 64 <= end`.
-            break (
-              unsafe { name_cur.add(bad.trailing_zeros() as usize) },
-              Some((name_cur, v)),
-              None,
-              None,
-            );
+        // SAFETY: `end - p >= 64`, so 64 bytes at `p` are readable.
+        let v = unsafe { _mm512_loadu_si512(p.cast()) };
+        let bad = nibble_bad_64_avx512(v, tchar512, hi512, mask0f512);
+        let (name_len, val_ptr, hit) = if bad != 0 {
+          let nl = bad.trailing_zeros() as usize;
+          // SAFETY: `nl < 64 <= end - p`.
+          let delim_ptr = unsafe { p.add(nl) };
+          // SAFETY: `delim_ptr < end`.
+          if nl == 0 || unsafe { *delim_ptr } != b':' {
+            // SAFETY: `start <= p <= delim_ptr < end`.
+            if let Err(out) =
+              unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+            {
+              return out;
+            }
           }
-          // SAFETY: `name_cur + 64 <= end`.
-          name_cur = unsafe { name_cur.add(64) };
-        } else if rem >= 32 {
-          // SAFETY: `rem >= 32`.
-          let v = unsafe { _mm256_loadu_si256(name_cur.cast()) };
-          let bad = nibble_bad_32_avx512(v, tchar256, hi256, mask0f256);
-          if bad != 0 {
-            // SAFETY: `bad.trailing_zeros() < 32` and `name_cur + 32 <= end`.
-            break (
-              unsafe { name_cur.add(bad.trailing_zeros() as usize) },
-              None,
-              Some((name_cur, v)),
-              None,
-            );
-          }
-          // SAFETY: `name_cur + 32 <= end`.
-          name_cur = unsafe { name_cur.add(32) };
-        } else if rem >= 16 {
-          // SAFETY: `rem >= 16`.
-          let v = unsafe { _mm_loadu_si128(name_cur.cast()) };
-          let bad = nibble_bad_16_avx512(v, tchar128, hi128, mask0f128);
-          if bad != 0 {
-            // SAFETY: `bad.trailing_zeros() < 16` and `name_cur + 16 <= end`.
-            break (
-              unsafe { name_cur.add(bad.trailing_zeros() as usize) },
-              None,
-              None,
-              Some((name_cur, v)),
-            );
-          }
-          // SAFETY: `name_cur + 16 <= end`.
-          name_cur = unsafe { name_cur.add(16) };
+          // SAFETY: `delim_ptr + 1 <= end`.
+          let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+          // SAFETY: `p <= delim_ptr < vp`.
+          let val_rel = unsafe { vp.offset_from_unsigned(p) };
+          let h = if val_rel < 64 {
+            let mut cand =
+              fc_cand_64_avx512(v, sp512, del512) & (!0u64).wrapping_shl(val_rel as u32);
+            let mut found = end;
+            while cand != 0 {
+              let lane = cand.trailing_zeros() as usize;
+              // SAFETY: `lane < 64 <= end - p`.
+              let cand_ptr = unsafe { p.add(lane) };
+              // SAFETY: `cand_ptr < end`.
+              if unsafe { *cand_ptr } != b'\t' {
+                found = cand_ptr;
+                break;
+              }
+              cand &= cand.wrapping_sub(1);
+            }
+            if found < end {
+              found
+            } else {
+              // SAFETY: `p + 64 <= end`.
+              unsafe { scan_fc_avx512_ptr(p.add(64), end, fc_regs) }
+            }
+          } else {
+            if vp >= end {
+              return RawStrictOut::partial();
+            }
+            // SAFETY: `vp < end`.
+            unsafe { scan_fc_avx512_ptr(vp, end, fc_regs) }
+          };
+          (nl, vp, h)
         } else {
-          // SAFETY: `name_cur <= end`.
-          break (
-            unsafe { scan_lut_scalar_ptr(name_cur, end, &swar::TCHAR_LUT) },
-            None,
-            None,
-            None,
-          );
-        }
-      };
-
-      if delim_ptr >= end {
-        return RawStrictOut::partial();
-      }
-      // SAFETY: `start <= p <= delim_ptr < end`.
-      if let Err(out) = unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) } {
-        return out;
-      }
-      // SAFETY: `p < delim_ptr < end`.
-      let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
-      // SAFETY: `delim_ptr + 1 <= end`.
-      let val_ptr = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
-      if val_ptr >= end {
-        return RawStrictOut::partial();
-      }
-
-      let mut hit: *const u8 = end;
-      let mut scan_from = val_ptr;
-      if let Some((v_base, v)) = vec64_opt {
-        // SAFETY: `v_base <= delim_ptr < val_ptr`.
-        let val_rel = unsafe { val_ptr.offset_from_unsigned(v_base) };
-        if val_rel < 64 {
-          let mut cand = fc_cand_64_avx512(v, sp512, del512) & (!0u64).wrapping_shl(val_rel as u32);
-          while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            // SAFETY: `lane < 64` and `v_base + 64 <= end`.
-            let h = unsafe { v_base.add(lane) };
-            // SAFETY: `h` lies within `v_base..v_base+64 <= end`.
-            if unsafe { *h } != b'\t' {
-              hit = h;
-              break;
-            }
-            cand &= cand.wrapping_sub(1);
+          // Cold path: header name >= 64 bytes.
+          // SAFETY: `p + 64 <= end`.
+          let delim_ptr = unsafe {
+            scan_nibble_avx512_ptr(
+              p.add(64),
+              end,
+              Avx512NibbleRegs {
+                lo512: tchar512,
+                lo256: tchar256,
+                lo128: tchar128,
+                hi512,
+                hi256,
+                hi128,
+                mask0f512,
+                mask0f256,
+                mask0f128,
+              },
+              &swar::TCHAR_LUT,
+            )
+          };
+          if delim_ptr >= end {
+            return RawStrictOut::partial();
           }
-          if hit >= end {
-            // SAFETY: `v_base + 64 <= end`.
-            scan_from = unsafe { v_base.add(64) };
+          // SAFETY: `start <= p <= delim_ptr < end`.
+          if let Err(out) =
+            unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+          {
+            return out;
           }
-        }
-      } else if let Some((v_base, v)) = vec32_opt {
-        // SAFETY: `v_base <= delim_ptr < val_ptr`.
-        let val_rel = unsafe { val_ptr.offset_from_unsigned(v_base) };
-        if val_rel < 32 {
-          let mut cand = fc_cand_32_avx512(v, sp256, del256) & (!0u32).wrapping_shl(val_rel as u32);
-          while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            // SAFETY: `lane < 32` and `v_base + 32 <= end`.
-            let h = unsafe { v_base.add(lane) };
-            // SAFETY: `h` lies within `v_base..v_base+32 <= end`.
-            if unsafe { *h } != b'\t' {
-              hit = h;
-              break;
-            }
-            cand &= cand.wrapping_sub(1);
+          // SAFETY: `p < delim_ptr < end`.
+          let nl = unsafe { delim_ptr.offset_from_unsigned(p) };
+          // SAFETY: `delim_ptr + 1 <= end`.
+          let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+          if vp >= end {
+            return RawStrictOut::partial();
           }
-          if hit >= end {
-            // SAFETY: `v_base + 32 <= end`.
-            scan_from = unsafe { v_base.add(32) };
-          }
-        }
-      } else if let Some((v_base, v)) = vec16_opt {
-        // SAFETY: `v_base <= delim_ptr < val_ptr`.
-        let val_rel = unsafe { val_ptr.offset_from_unsigned(v_base) };
-        if val_rel < 16 {
-          let mut cand = fc_cand_16_avx512(v, sp128, del128) & (!0u16).wrapping_shl(val_rel as u32);
-          while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            // SAFETY: `lane < 16` and `v_base + 16 <= end`.
-            let h = unsafe { v_base.add(lane) };
-            // SAFETY: `h` lies within `v_base..v_base+16 <= end`.
-            if unsafe { *h } != b'\t' {
-              hit = h;
-              break;
-            }
-            cand &= cand.wrapping_sub(1);
-          }
-          if hit >= end {
-            // SAFETY: `v_base + 16 <= end`.
-            scan_from = unsafe { v_base.add(16) };
-          }
-        }
-      }
-
-      if hit >= end {
-        // SAFETY: `scan_from <= end`.
-        hit = unsafe {
-          scan_fc_avx512_ptr(scan_from, end, sp512, sp256, sp128, del512, del256, del128)
+          // SAFETY: `vp < end`.
+          let h = unsafe { scan_fc_avx512_ptr(vp, end, fc_regs) };
+          (nl, vp, h)
         };
+
         if hit >= end {
           return RawStrictOut::partial();
         }
+        // SAFETY: `start <= hit < end`.
+        let next_p = match unsafe { check_strict_line_end_ptr(start, hit, end, written) } {
+          Ok(np) => np,
+          Err(out) => return out,
+        };
+        // SAFETY: `val_ptr <= hit`, every byte in `val_ptr..hit` passed `field-content`.
+        let val_end = unsafe { trim_trailing_ows_strict_ptr(val_ptr, hit) };
+        // SAFETY: `start <= p`.
+        let name_start = unsafe { p.offset_from_unsigned(start) };
+        // SAFETY: `start <= val_ptr`.
+        let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+        // SAFETY: `val_ptr <= val_end`.
+        let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+        // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+        unsafe {
+          spans_ptr
+            .add(written)
+            .write(MaybeUninit::new(HeaderSpan::from_bounded(
+              name_start, name_len, val_start, val_len,
+            )));
+        }
+        written = written.wrapping_add(1);
+        if IS_RESPONSE {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_resp_key_ptr(p, name_len, val_start, val_len, &mut cl_info, &mut te_info)
+          };
+        } else {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_req_key_ptr(
+              p,
+              name_len,
+              val_start,
+              val_len,
+              &mut host_info,
+              &mut cl_info,
+              &mut te_info,
+            );
+          }
+        }
+        p = next_p;
       }
 
-      // SAFETY: `start <= hit < end`.
-      let next_p = match unsafe { check_strict_line_end_ptr(start, hit, end, written) } {
-        Ok(np) => np,
-        Err(out) => return out,
-      };
-      // SAFETY: `val_ptr <= hit`, every byte in `val_ptr..hit` passed `field-content`.
-      let val_end = unsafe { trim_trailing_ows_strict_ptr(val_ptr, hit) };
-      // SAFETY: `start <= p`.
-      let name_start = unsafe { p.offset_from_unsigned(start) };
-      // SAFETY: `start <= val_ptr`.
-      let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
-      // SAFETY: `val_ptr <= val_end`.
-      let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
-      // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
-      unsafe {
-        spans_ptr
-          .add(written)
-          .write(MaybeUninit::new(HeaderSpan::from_bounded(
-            name_start, name_len, val_start, val_len,
-          )));
-      }
-      written = written.wrapping_add(1);
-      if IS_RESPONSE {
-        // SAFETY: `p..p+name_len` is readable.
-        unsafe {
-          record_slim_resp_key_ptr(p, name_len, val_start, val_len, &mut cl_info, &mut te_info)
-        };
-      } else {
-        // SAFETY: `p..p+name_len` is readable.
-        unsafe {
-          record_slim_req_key_ptr(
-            p,
-            name_len,
-            val_start,
-            val_len,
-            &mut host_info,
-            &mut cl_info,
-            &mut te_info,
-          );
+      // Tail loop (`end - p < 64`): 32B / 16B AVX-512VL single-load + scalar.
+      while p < end {
+        // SAFETY: `p < end`.
+        let first = unsafe { *p };
+        if first <= b'\r' {
+          if first == b'\r' {
+            // SAFETY: `p < end`.
+            if unsafe { end.offset_from_unsigned(p) } >= 2 {
+              // SAFETY: `p + 1 < end`.
+              if unsafe { *p.add(1) } == b'\n' {
+                // SAFETY: `start <= p` and `p + 2 <= end`.
+                break 'done unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
+              }
+              // SAFETY: `start <= p`.
+              return RawStrictOut::bare_crlf(unsafe { p.offset_from_unsigned(start) });
+            }
+            return RawStrictOut::partial();
+          }
+          // SAFETY: `start <= p`.
+          let at = unsafe { p.offset_from_unsigned(start) };
+          if first == b'\n' {
+            return RawStrictOut::bare_crlf(at);
+          }
+          if written >= cap {
+            return RawStrictOut::overflow(at);
+          }
+          return RawStrictOut::strict_err(TAG_STRICT_NAME_INVALID_START, at, written == 0);
         }
+        if written >= cap {
+          // SAFETY: `start <= p`.
+          return RawStrictOut::overflow(unsafe { p.offset_from_unsigned(start) });
+        }
+
+        // SAFETY: `p <= end`.
+        let rem = unsafe { end.offset_from_unsigned(p) };
+        let (name_len, val_ptr, hit) = if rem >= 32 {
+          // SAFETY: `rem >= 32`.
+          let v = unsafe { _mm256_loadu_si256(p.cast()) };
+          let bad = nibble_bad_32_avx512(v, tchar256, hi256, mask0f256);
+          if bad != 0 {
+            let nl = bad.trailing_zeros() as usize;
+            // SAFETY: `nl < 32 <= rem`.
+            let delim_ptr = unsafe { p.add(nl) };
+            // SAFETY: `delim_ptr < end`.
+            if nl == 0 || unsafe { *delim_ptr } != b':' {
+              // SAFETY: `start <= p <= delim_ptr < end`.
+              if let Err(out) =
+                unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+              {
+                return out;
+              }
+            }
+            // SAFETY: `delim_ptr + 1 <= end`.
+            let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+            // SAFETY: `p <= delim_ptr < vp`.
+            let val_rel = unsafe { vp.offset_from_unsigned(p) };
+            let h = if val_rel < 32 {
+              let mut cand =
+                fc_cand_32_avx512(v, sp256, del256) & (!0u32).wrapping_shl(val_rel as u32);
+              let mut found = end;
+              while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                // SAFETY: `lane < 32 <= rem`.
+                let cand_ptr = unsafe { p.add(lane) };
+                // SAFETY: `cand_ptr < end`.
+                if unsafe { *cand_ptr } != b'\t' {
+                  found = cand_ptr;
+                  break;
+                }
+                cand &= cand.wrapping_sub(1);
+              }
+              if found < end {
+                found
+              } else {
+                // SAFETY: `p + 32 <= end`.
+                unsafe { scan_fc_avx512_ptr(p.add(32), end, fc_regs) }
+              }
+            } else {
+              if vp >= end {
+                return RawStrictOut::partial();
+              }
+              // SAFETY: `vp < end`.
+              unsafe { scan_fc_avx512_ptr(vp, end, fc_regs) }
+            };
+            (nl, vp, h)
+          } else {
+            // SAFETY: `p + 32 <= end`.
+            let delim_ptr = unsafe {
+              scan_nibble_avx512_ptr(
+                p.add(32),
+                end,
+                Avx512NibbleRegs {
+                  lo512: tchar512,
+                  lo256: tchar256,
+                  lo128: tchar128,
+                  hi512,
+                  hi256,
+                  hi128,
+                  mask0f512,
+                  mask0f256,
+                  mask0f128,
+                },
+                &swar::TCHAR_LUT,
+              )
+            };
+            if delim_ptr >= end {
+              return RawStrictOut::partial();
+            }
+            // SAFETY: `start <= p <= delim_ptr < end`.
+            if let Err(out) =
+              unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+            {
+              return out;
+            }
+            // SAFETY: `p < delim_ptr < end`.
+            let nl = unsafe { delim_ptr.offset_from_unsigned(p) };
+            // SAFETY: `delim_ptr + 1 <= end`.
+            let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+            if vp >= end {
+              return RawStrictOut::partial();
+            }
+            // SAFETY: `vp < end`.
+            let h = unsafe { scan_fc_avx512_ptr(vp, end, fc_regs) };
+            (nl, vp, h)
+          }
+        } else if rem >= 16 {
+          // SAFETY: `rem >= 16`.
+          let v = unsafe { _mm_loadu_si128(p.cast()) };
+          let bad = nibble_bad_16_avx512(v, tchar128, hi128, mask0f128);
+          if bad != 0 {
+            let nl = bad.trailing_zeros() as usize;
+            // SAFETY: `nl < 16 <= rem`.
+            let delim_ptr = unsafe { p.add(nl) };
+            // SAFETY: `delim_ptr < end`.
+            if nl == 0 || unsafe { *delim_ptr } != b':' {
+              // SAFETY: `start <= p <= delim_ptr < end`.
+              if let Err(out) =
+                unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+              {
+                return out;
+              }
+            }
+            // SAFETY: `delim_ptr + 1 <= end`.
+            let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+            // SAFETY: `p <= delim_ptr < vp`.
+            let val_rel = unsafe { vp.offset_from_unsigned(p) };
+            let h = if val_rel < 16 {
+              let mut cand =
+                fc_cand_16_avx512(v, sp128, del128) & (!0u16).wrapping_shl(val_rel as u32);
+              let mut found = end;
+              while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                // SAFETY: `lane < 16 <= rem`.
+                let cand_ptr = unsafe { p.add(lane) };
+                // SAFETY: `cand_ptr < end`.
+                if unsafe { *cand_ptr } != b'\t' {
+                  found = cand_ptr;
+                  break;
+                }
+                cand &= cand.wrapping_sub(1);
+              }
+              if found < end {
+                found
+              } else {
+                // SAFETY: `p + 16 <= end`.
+                unsafe { scan_fc_scalar_ptr(p.add(16), end) }
+              }
+            } else {
+              if vp >= end {
+                return RawStrictOut::partial();
+              }
+              // SAFETY: `vp < end`.
+              unsafe { scan_fc_scalar_ptr(vp, end) }
+            };
+            (nl, vp, h)
+          } else {
+            // SAFETY: `p + 16 <= end`.
+            let delim_ptr = unsafe { scan_lut_scalar_ptr(p.add(16), end, &swar::TCHAR_LUT) };
+            if delim_ptr >= end {
+              return RawStrictOut::partial();
+            }
+            // SAFETY: `start <= p <= delim_ptr < end`.
+            if let Err(out) =
+              unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+            {
+              return out;
+            }
+            // SAFETY: `p < delim_ptr < end`.
+            let nl = unsafe { delim_ptr.offset_from_unsigned(p) };
+            // SAFETY: `delim_ptr + 1 <= end`.
+            let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+            if vp >= end {
+              return RawStrictOut::partial();
+            }
+            // SAFETY: `vp < end`.
+            let h = unsafe { scan_fc_scalar_ptr(vp, end) };
+            (nl, vp, h)
+          }
+        } else {
+          // SAFETY: `p < end`.
+          let delim_ptr = unsafe { scan_lut_scalar_ptr(p, end, &swar::TCHAR_LUT) };
+          if delim_ptr >= end {
+            return RawStrictOut::partial();
+          }
+          // SAFETY: `start <= p <= delim_ptr < end`.
+          if let Err(out) =
+            unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+          {
+            return out;
+          }
+          // SAFETY: `p < delim_ptr < end`.
+          let nl = unsafe { delim_ptr.offset_from_unsigned(p) };
+          // SAFETY: `delim_ptr + 1 <= end`.
+          let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+          if vp >= end {
+            return RawStrictOut::partial();
+          }
+          // SAFETY: `vp < end`.
+          let h = unsafe { scan_fc_scalar_ptr(vp, end) };
+          (nl, vp, h)
+        };
+
+        if hit >= end {
+          return RawStrictOut::partial();
+        }
+        // SAFETY: `start <= hit < end`.
+        let next_p = match unsafe { check_strict_line_end_ptr(start, hit, end, written) } {
+          Ok(np) => np,
+          Err(out) => return out,
+        };
+        // SAFETY: `val_ptr <= hit`, every byte in `val_ptr..hit` passed `field-content`.
+        let val_end = unsafe { trim_trailing_ows_strict_ptr(val_ptr, hit) };
+        // SAFETY: `start <= p`.
+        let name_start = unsafe { p.offset_from_unsigned(start) };
+        // SAFETY: `start <= val_ptr`.
+        let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+        // SAFETY: `val_ptr <= val_end`.
+        let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+        // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+        unsafe {
+          spans_ptr
+            .add(written)
+            .write(MaybeUninit::new(HeaderSpan::from_bounded(
+              name_start, name_len, val_start, val_len,
+            )));
+        }
+        written = written.wrapping_add(1);
+        if IS_RESPONSE {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_resp_key_ptr(p, name_len, val_start, val_len, &mut cl_info, &mut te_info)
+          };
+        } else {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_req_key_ptr(
+              p,
+              name_len,
+              val_start,
+              val_len,
+              &mut host_info,
+              &mut cl_info,
+              &mut te_info,
+            );
+          }
+        }
+        p = next_p;
       }
-      p = next_p;
+      return RawStrictOut::partial();
+    };
+
+    if IS_RESPONSE {
+      // SAFETY: Recorded spans lie within `start..start+head_end`.
+      return unsafe {
+        finish_strict_resp_validation(
+          start,
+          head_end,
+          written,
+          req_method_head,
+          cl_info,
+          te_info,
+          cold_keys_out,
+        )
+      };
     }
-    RawStrictOut::partial()
+    let host_cnt = (host_info >> 32) as u8;
+    let host_ok = if host_cnt == 1 {
+      let hs = (host_info & 0xFFFF) as usize;
+      let hl = ((host_info >> 16) & 0xFFFF) as usize;
+      // SAFETY: Recorded host span lies within `start..start+head_end <= end`.
+      hl == 0 || unsafe { validate_host_in_buf_avx512(start.add(hs), hl, end, hi128, mask0f128) }
+    } else {
+      host_cnt == 0 && is_http10
+    };
+    // SAFETY: Recorded spans lie within `start..start+head_end`.
+    unsafe {
+      finish_strict_req_validation(
+        start,
+        head_end,
+        written,
+        ReqLineMeta {
+          method_len,
+          target_len,
+          is_http10,
+        },
+        SlimKeys {
+          host_info,
+          cl_info,
+          te_info,
+        },
+        host_ok,
+        cold_keys_out,
+      )
+    }
   }
 
   /// Fused AVX-512BW+VL+BMI1+BMI2 relaxed head parser: single-load 64B/32B/16B
@@ -6594,8 +7817,211 @@ mod simd_x86 {
     let lf512 = _mm512_set1_epi8(b'\n' as i8);
     let lf256 = _mm512_castsi512_si256(lf512);
     let lf128 = _mm512_castsi512_si128(lf512);
+    let eol_regs = Avx512EolRegs {
+      cr512,
+      cr256,
+      cr128,
+      lf512,
+      lf256,
+      lf128,
+    };
     let mut written = 0usize;
 
+    // Main 64-byte single-load relaxed loop.
+    // SAFETY: `p <= end`.
+    while unsafe { end.offset_from_unsigned(p) } >= 64 {
+      // SAFETY: `end - p >= 64`.
+      let first = unsafe { *p };
+      if first <= b' ' {
+        if first == b'\r' {
+          // SAFETY: `end - p >= 64 >= 2`.
+          if unsafe { *p.add(1) } == b'\n' {
+            // SAFETY: `start <= p` and `p + 2 <= end`.
+            let head_end = unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
+            return RawRelaxedOut::done(head_end, written, method_len, target_len, is_http10);
+          }
+          // SAFETY: `start <= p`.
+          return RawRelaxedOut::bare_crlf(unsafe { p.offset_from_unsigned(start) });
+        }
+        // SAFETY: `start <= p`.
+        let at = unsafe { p.offset_from_unsigned(start) };
+        if first == b'\n' {
+          return RawRelaxedOut::bare_crlf(at);
+        }
+        if first == b' ' || first == b'\t' {
+          return RawRelaxedOut::obs_fold(at, written == 0, written >= cap);
+        }
+      }
+
+      // SAFETY: `end - p >= 64`.
+      let v = unsafe { _mm512_loadu_si512(p.cast()) };
+      let cm = _mm512_cmpeq_epi8_mask(v, colon512);
+      let em = _mm512_cmpeq_epi8_mask(v, cr512) | _mm512_cmpeq_epi8_mask(v, lf512);
+
+      // Fast path: `:` lies in the first 64B before any `\r`/`\n` (BMI1 `blsmsk`).
+      if cm != 0 && (em & (cm ^ cm.wrapping_sub(1))) == 0 {
+        let name_len = cm.trailing_zeros() as usize;
+        // SAFETY: `name_len < 64 <= end - p`.
+        let delim_ptr = unsafe { p.add(name_len) };
+        let eol_ptr = if em != 0 {
+          // SAFETY: `em.trailing_zeros() < 64 <= end - p`.
+          unsafe { p.add(em.trailing_zeros() as usize) }
+        } else {
+          // SAFETY: `p + 64 <= end`.
+          let e = unsafe { scan_eol_avx512_ptr(p.add(64), end, eol_regs) };
+          if e >= end {
+            return RawRelaxedOut::partial();
+          }
+          e
+        };
+        // SAFETY: `start <= eol_ptr < end`.
+        let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+          Ok(np) => np,
+          Err(out) => return out,
+        };
+        if written >= cap {
+          // SAFETY: `start <= next_p`.
+          return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
+        }
+        if name_len == 0 {
+          // SAFETY: `start <= p < next_p`.
+          let ls = unsafe { p.offset_from_unsigned(start) };
+          let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+          return RawRelaxedOut::line_err(TAG_RELAXED_EMPTY_NAME, ls, next_pos);
+        }
+        // SAFETY: `name_len > 0` implies `delim_ptr > p`.
+        let prev = unsafe { *delim_ptr.sub(1) };
+        if prev == b' ' || prev == b'\t' {
+          // SAFETY: `start <= delim_ptr - 1 < next_p`.
+          let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+          let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+          return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
+        }
+        // SAFETY: `delim_ptr + 1 <= eol_ptr`.
+        let val_ptr = unsafe { skip_ows_ptr(delim_ptr.add(1), eol_ptr) };
+        // SAFETY: `val_ptr <= eol_ptr`.
+        let val_end = unsafe { trim_trailing_ows_relaxed_ptr(val_ptr, eol_ptr) };
+        // SAFETY: `start <= p`.
+        let name_start = unsafe { p.offset_from_unsigned(start) };
+        // SAFETY: `start <= val_ptr`.
+        let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+        // SAFETY: `val_ptr <= val_end`.
+        let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+        // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+        unsafe {
+          spans_ptr
+            .add(written)
+            .write(MaybeUninit::new(HeaderSpan::from_bounded(
+              name_start, name_len, val_start, val_len,
+            )));
+        }
+        written = written.wrapping_add(1);
+        p = next_p;
+        continue;
+      }
+
+      // Cold path: EOL before `:` or header name >= 64 bytes.
+      let (has_colon, delim_ptr, eol_ptr) = if em != 0 {
+        // SAFETY: `em.trailing_zeros() < 64 <= end - p`.
+        (false, end, unsafe { p.add(em.trailing_zeros() as usize) })
+      } else {
+        // SAFETY: `p + 64 <= end`.
+        let mut cur = unsafe { p.add(64) };
+        loop {
+          // SAFETY: `cur <= end`.
+          let rem = unsafe { end.offset_from_unsigned(cur) };
+          if rem >= 64 {
+            // SAFETY: `rem >= 64`.
+            let vc = unsafe { _mm512_loadu_si512(cur.cast()) };
+            let cm2 = _mm512_cmpeq_epi8_mask(vc, colon512);
+            let em2 = _mm512_cmpeq_epi8_mask(vc, cr512) | _mm512_cmpeq_epi8_mask(vc, lf512);
+            if (cm2 | em2) != 0 {
+              if cm2 != 0 && (em2 & (cm2 ^ cm2.wrapping_sub(1))) == 0 {
+                // SAFETY: `cm2.trailing_zeros() < 64 <= rem`.
+                let dptr = unsafe { cur.add(cm2.trailing_zeros() as usize) };
+                let eptr = if em2 != 0 {
+                  // SAFETY: `em2.trailing_zeros() < 64 <= rem`.
+                  unsafe { cur.add(em2.trailing_zeros() as usize) }
+                } else {
+                  // SAFETY: `cur + 64 <= end`.
+                  unsafe { scan_eol_avx512_ptr(cur.add(64), end, eol_regs) }
+                };
+                break (true, dptr, eptr);
+              }
+              // SAFETY: `em2.trailing_zeros() < 64 <= rem`.
+              break (false, end, unsafe {
+                cur.add(em2.trailing_zeros() as usize)
+              });
+            }
+            // SAFETY: `cur + 64 <= end`.
+            cur = unsafe { cur.add(64) };
+          } else {
+            // SAFETY: `cur <= end`.
+            let hit = unsafe { scan_colon_or_eol_scalar_ptr(cur, end) };
+            if hit >= end {
+              return RawRelaxedOut::partial();
+            }
+            // SAFETY: `hit < end`.
+            if unsafe { *hit } == b':' {
+              // SAFETY: `hit + 1 <= end`.
+              break (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) });
+            }
+            break (false, end, hit);
+          }
+        }
+      };
+
+      if eol_ptr >= end {
+        return RawRelaxedOut::partial();
+      }
+      // SAFETY: `start <= eol_ptr < end`.
+      let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+        Ok(np) => np,
+        Err(out) => return out,
+      };
+      if written >= cap {
+        // SAFETY: `start <= next_p`.
+        return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
+      }
+      if !has_colon {
+        // SAFETY: `start <= eol_ptr < next_p`.
+        let eol_at = unsafe { eol_ptr.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+        return RawRelaxedOut::line_err(TAG_RELAXED_NO_COLON, eol_at, next_pos);
+      }
+      // SAFETY: `p < delim_ptr < eol_ptr`.
+      let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
+      // SAFETY: `name_len >= 64 > 0` implies `delim_ptr > p`.
+      let prev = unsafe { *delim_ptr.sub(1) };
+      if prev == b' ' || prev == b'\t' {
+        // SAFETY: `start <= delim_ptr - 1 < next_p`.
+        let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+        return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
+      }
+      // SAFETY: `delim_ptr + 1 <= eol_ptr`.
+      let val_ptr = unsafe { skip_ows_ptr(delim_ptr.add(1), eol_ptr) };
+      // SAFETY: `val_ptr <= eol_ptr`.
+      let val_end = unsafe { trim_trailing_ows_relaxed_ptr(val_ptr, eol_ptr) };
+      // SAFETY: `start <= p`.
+      let name_start = unsafe { p.offset_from_unsigned(start) };
+      // SAFETY: `start <= val_ptr`.
+      let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+      // SAFETY: `val_ptr <= val_end`.
+      let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+      // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+      unsafe {
+        spans_ptr
+          .add(written)
+          .write(MaybeUninit::new(HeaderSpan::from_bounded(
+            name_start, name_len, val_start, val_len,
+          )));
+      }
+      written = written.wrapping_add(1);
+      p = next_p;
+    }
+
+    // Tail loop (`end - p < 64`): 32B / 16B AVX-512VL single-load + scalar.
     while p < end {
       // SAFETY: `p < end`.
       let first = unsafe { *p };
@@ -6624,95 +8050,86 @@ mod simd_x86 {
         }
       }
 
-      let mut cur = p;
-      let (has_colon, delim_ptr, eol_ptr) = loop {
-        // SAFETY: `cur <= end`.
-        let rem = unsafe { end.offset_from_unsigned(cur) };
-        if rem >= 64 {
-          // SAFETY: `rem >= 64`.
-          let v = unsafe { _mm512_loadu_si512(cur.cast()) };
-          let cm = _mm512_cmpeq_epi8_mask(v, colon512);
-          let em = _mm512_cmpeq_epi8_mask(v, cr512) | _mm512_cmpeq_epi8_mask(v, lf512);
-          if (cm | em) != 0 {
-            if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              // SAFETY: `cm.trailing_zeros() < 64` and `cur + 64 <= end`.
-              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              let eptr = if em != 0 {
-                // SAFETY: `em.trailing_zeros() < 64` and `cur + 64 <= end`.
-                unsafe { cur.add(em.trailing_zeros() as usize) }
-              } else {
-                // SAFETY: `cur + 64 <= end`.
-                unsafe {
-                  scan_eol_avx512_ptr(cur.add(64), end, cr512, cr256, cr128, lf512, lf256, lf128)
-                }
-              };
-              break (true, dptr, eptr);
-            }
-            // SAFETY: `em.trailing_zeros() < 64` and `cur + 64 <= end`.
-            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
-          }
-          // SAFETY: `cur + 64 <= end`.
-          cur = unsafe { cur.add(64) };
-        } else if rem >= 32 {
-          // SAFETY: `rem >= 32`.
-          let v = unsafe { _mm256_loadu_si256(cur.cast()) };
-          let cm = _mm256_cmpeq_epi8_mask(v, colon256);
-          let em = _mm256_cmpeq_epi8_mask(v, cr256) | _mm256_cmpeq_epi8_mask(v, lf256);
-          if (cm | em) != 0 {
-            if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              // SAFETY: `cm.trailing_zeros() < 32` and `cur + 32 <= end`.
-              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              let eptr = if em != 0 {
-                // SAFETY: `em.trailing_zeros() < 32` and `cur + 32 <= end`.
-                unsafe { cur.add(em.trailing_zeros() as usize) }
-              } else {
-                // SAFETY: `cur + 32 <= end`.
-                unsafe {
-                  scan_eol_avx512_ptr(cur.add(32), end, cr512, cr256, cr128, lf512, lf256, lf128)
-                }
-              };
-              break (true, dptr, eptr);
-            }
-            // SAFETY: `em.trailing_zeros() < 32` and `cur + 32 <= end`.
-            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
-          }
-          // SAFETY: `cur + 32 <= end`.
-          cur = unsafe { cur.add(32) };
-        } else if rem >= 16 {
-          // SAFETY: `rem >= 16`.
-          let v = unsafe { _mm_loadu_si128(cur.cast()) };
-          let cm = _mm_cmpeq_epi8_mask(v, colon128);
-          let em = _mm_cmpeq_epi8_mask(v, cr128) | _mm_cmpeq_epi8_mask(v, lf128);
-          if (cm | em) != 0 {
-            if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              // SAFETY: `cm.trailing_zeros() < 16` and `cur + 16 <= end`.
-              let dptr = unsafe { cur.add(cm.trailing_zeros() as usize) };
-              let eptr = if em != 0 {
-                // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
-                unsafe { cur.add(em.trailing_zeros() as usize) }
-              } else {
-                // SAFETY: `cur + 16 <= end`.
-                unsafe { scan_eol_scalar_ptr(cur.add(16), end) }
-              };
-              break (true, dptr, eptr);
-            }
-            // SAFETY: `em.trailing_zeros() < 16` and `cur + 16 <= end`.
-            break (false, end, unsafe { cur.add(em.trailing_zeros() as usize) });
-          }
-          // SAFETY: `cur + 16 <= end`.
-          cur = unsafe { cur.add(16) };
+      // SAFETY: `p <= end`.
+      let rem = unsafe { end.offset_from_unsigned(p) };
+      let (has_colon, delim_ptr, eol_ptr) = if rem >= 32 {
+        // SAFETY: `rem >= 32`.
+        let v = unsafe { _mm256_loadu_si256(p.cast()) };
+        let cm = _mm256_cmpeq_epi8_mask(v, colon256);
+        let em = _mm256_cmpeq_epi8_mask(v, cr256) | _mm256_cmpeq_epi8_mask(v, lf256);
+        if cm != 0 && (em & (cm ^ cm.wrapping_sub(1))) == 0 {
+          // SAFETY: `cm.trailing_zeros() < 32 <= rem`.
+          let dptr = unsafe { p.add(cm.trailing_zeros() as usize) };
+          let eptr = if em != 0 {
+            // SAFETY: `em.trailing_zeros() < 32 <= rem`.
+            unsafe { p.add(em.trailing_zeros() as usize) }
+          } else {
+            // SAFETY: `p + 32 <= end`.
+            unsafe { scan_eol_avx512_ptr(p.add(32), end, eol_regs) }
+          };
+          (true, dptr, eptr)
+        } else if em != 0 {
+          // SAFETY: `em.trailing_zeros() < 32 <= rem`.
+          (false, end, unsafe { p.add(em.trailing_zeros() as usize) })
         } else {
-          // SAFETY: `cur <= end`.
-          let hit = unsafe { scan_colon_or_eol_scalar_ptr(cur, end) };
+          // SAFETY: `p + 32 <= end`.
+          let hit = unsafe { scan_colon_or_eol_scalar_ptr(p.add(32), end) };
           if hit >= end {
             return RawRelaxedOut::partial();
           }
           // SAFETY: `hit < end`.
           if unsafe { *hit } == b':' {
             // SAFETY: `hit + 1 <= end`.
-            break (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) });
+            (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) })
+          } else {
+            (false, end, hit)
           }
-          break (false, end, hit);
+        }
+      } else if rem >= 16 {
+        // SAFETY: `rem >= 16`.
+        let v = unsafe { _mm_loadu_si128(p.cast()) };
+        let cm = _mm_cmpeq_epi8_mask(v, colon128);
+        let em = _mm_cmpeq_epi8_mask(v, cr128) | _mm_cmpeq_epi8_mask(v, lf128);
+        if cm != 0 && (em & (cm ^ cm.wrapping_sub(1))) == 0 {
+          // SAFETY: `cm.trailing_zeros() < 16 <= rem`.
+          let dptr = unsafe { p.add(cm.trailing_zeros() as usize) };
+          let eptr = if em != 0 {
+            // SAFETY: `em.trailing_zeros() < 16 <= rem`.
+            unsafe { p.add(em.trailing_zeros() as usize) }
+          } else {
+            // SAFETY: `p + 16 <= end`.
+            unsafe { scan_eol_scalar_ptr(p.add(16), end) }
+          };
+          (true, dptr, eptr)
+        } else if em != 0 {
+          // SAFETY: `em.trailing_zeros() < 16 <= rem`.
+          (false, end, unsafe { p.add(em.trailing_zeros() as usize) })
+        } else {
+          // SAFETY: `p + 16 <= end`.
+          let hit = unsafe { scan_colon_or_eol_scalar_ptr(p.add(16), end) };
+          if hit >= end {
+            return RawRelaxedOut::partial();
+          }
+          // SAFETY: `hit < end`.
+          if unsafe { *hit } == b':' {
+            // SAFETY: `hit + 1 <= end`.
+            (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) })
+          } else {
+            (false, end, hit)
+          }
+        }
+      } else {
+        // SAFETY: `p < end`.
+        let hit = unsafe { scan_colon_or_eol_scalar_ptr(p, end) };
+        if hit >= end {
+          return RawRelaxedOut::partial();
+        }
+        // SAFETY: `hit < end`.
+        if unsafe { *hit } == b':' {
+          // SAFETY: `hit + 1 <= end`.
+          (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) })
+        } else {
+          (false, end, hit)
         }
       };
 
@@ -6720,30 +8137,34 @@ mod simd_x86 {
         return RawRelaxedOut::partial();
       }
       // SAFETY: `start <= eol_ptr < end`.
-      let next_pos = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+      let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
         Ok(np) => np,
         Err(out) => return out,
       };
       if written >= cap {
-        return RawRelaxedOut::overflow(next_pos);
+        // SAFETY: `start <= next_p`.
+        return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
       }
       if !has_colon {
-        // SAFETY: `start <= eol_ptr`.
+        // SAFETY: `start <= eol_ptr < next_p`.
         let eol_at = unsafe { eol_ptr.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_NO_COLON, eol_at, next_pos);
       }
       // SAFETY: `p <= delim_ptr < eol_ptr`.
       let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
       if name_len == 0 {
-        // SAFETY: `start <= p`.
+        // SAFETY: `start <= p < next_p`.
         let ls = unsafe { p.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_EMPTY_NAME, ls, next_pos);
       }
       // SAFETY: `name_len > 0` implies `delim_ptr > p`.
       let prev = unsafe { *delim_ptr.sub(1) };
       if prev == b' ' || prev == b'\t' {
-        // SAFETY: `start <= delim_ptr - 1`.
+        // SAFETY: `start <= delim_ptr - 1 < next_p`.
         let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
       }
       // SAFETY: `delim_ptr + 1 <= eol_ptr`.
@@ -6765,21 +8186,22 @@ mod simd_x86 {
           )));
       }
       written = written.wrapping_add(1);
-      // SAFETY: `next_pos <= len`.
-      p = unsafe { start.add(next_pos) };
+      p = next_p;
     }
     RawRelaxedOut::partial()
   }
 
-  /// Validates an outbound header slice in one entered AVX-512BW+VL region.
+  /// Validates an outbound header slice in one entered AVX-512BW+VL region
+  /// while invoking `visit` on every pair in the same loop.
   ///
   /// # Safety
   ///
   /// Caller must ensure `avx512bw,avx512vl,bmi1,bmi2` are supported on this CPU.
   #[cfg(feature = "std")]
   #[target_feature(enable = "avx512bw,avx512vl,bmi1,bmi2")]
-  pub(super) unsafe fn validate_outbound_avx512<P: OutboundPair>(
+  pub(super) unsafe fn validate_outbound_avx512<'a, P: OutboundPair<'a>>(
     pairs: &[P],
+    mut visit: impl FnMut(&'a str, &'a [u8]),
   ) -> (Option<MalformedDetail>, usize) {
     // SAFETY: Both LUTs are 16-byte static arrays.
     let (hi128, tchar128) = unsafe {
@@ -6801,12 +8223,22 @@ mod simd_x86 {
     let del512 = _mm512_set1_epi8(0x7F);
     let del256 = _mm512_castsi512_si256(del512);
     let del128 = _mm512_castsi512_si128(del512);
+    let fc_regs = Avx512FcRegs {
+      sp512,
+      sp256,
+      sp128,
+      del512,
+      del256,
+      del128,
+    };
 
     let mut fault: Option<MalformedDetail> = None;
     let mut fields_len = 0usize;
     for pair in pairs {
+      let name_str = pair.name_str();
       let name = pair.name_bytes();
       let value = pair.value_bytes();
+      visit(name_str, value);
       fields_len = fields_len
         .saturating_add(name.len())
         .saturating_add(value.len());
@@ -6823,15 +8255,17 @@ mod simd_x86 {
               scan_nibble_avx512_ptr(
                 ns,
                 ne,
-                tchar512,
-                tchar256,
-                tchar128,
-                hi512,
-                hi256,
-                hi128,
-                mask0f512,
-                mask0f256,
-                mask0f128,
+                Avx512NibbleRegs {
+                  lo512: tchar512,
+                  lo256: tchar256,
+                  lo128: tchar128,
+                  hi512,
+                  hi256,
+                  hi128,
+                  mask0f512,
+                  mask0f256,
+                  mask0f128,
+                },
                 &swar::TCHAR_LUT,
               )
             }
@@ -6848,8 +8282,7 @@ mod simd_x86 {
             // SAFETY: `vs..vs+value.len()` is readable.
             let ve = unsafe { vs.add(value.len()) };
             // SAFETY: `vs..ve` is readable.
-            let bad_val =
-              unsafe { scan_fc_avx512_ptr(vs, ve, sp512, sp256, sp128, del512, del256, del128) };
+            let bad_val = unsafe { scan_fc_avx512_ptr(vs, ve, fc_regs) };
             if bad_val < ve {
               // SAFETY: `vs <= bad_val < ve`.
               let at = unsafe { bad_val.offset_from_unsigned(vs) };
@@ -6877,24 +8310,25 @@ mod simd_x86 {
 mod simd_neon {
   use core::{
     arch::aarch64::{
-      int8x16_t, uint8x16_t, vandq_u8, vceqq_u8, vcleq_s8, vcltq_u8, vdupq_n_s8, vdupq_n_u8,
-      vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8, vqtbl1q_u8, vreinterpret_u64_u8,
-      vreinterpretq_s8_u8, vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
+      int8x16_t, uint8x16_t, vaddq_u8, vandq_u8, vceqq_u8, vcgtq_s8, vcleq_s8, vcltzq_s8,
+      vdupq_n_s8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vminvq_u8, vorrq_u8, vqtbl1q_u8,
+      vreinterpret_u64_u8, vreinterpretq_s8_u8, vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8,
+      vtstq_u8,
     },
     mem::MaybeUninit,
   };
 
   use super::{
     HeaderSpan, MalformedDetail, NIBBLE_HI_LUT, ORIGIN_LO_LUT, OutboundPair, REG_NAME_LO_LUT,
-    RawRelaxedOut, RawStrictOut, SlimKeys, TAG_RELAXED_EMPTY_NAME, TAG_RELAXED_NO_COLON,
-    TAG_RELAXED_WS_BEFORE_COLON, TAG_STRICT_NAME_INVALID_START, TCHAR_LO_LUT, all_ascii_digits_ptr,
-    check_relaxed_line_end_ptr, check_strict_line_end_ptr, check_strict_name_delim_ptr,
-    finish_strict_req_validation, finish_strict_resp_validation, match_common_method_ptr,
-    match_get_root_h11_ptr, match_http1x_crlf_ptr, match_http11_200_ok_start_ptr,
-    record_slim_req_key_ptr, record_slim_resp_key_ptr, scan_colon_or_eol_scalar_ptr,
-    scan_eol_scalar_ptr, scan_fc_scalar_ptr, scan_lut_scalar_ptr, skip_ows_ptr, swar,
-    trim_trailing_ows_relaxed_ptr, trim_trailing_ows_strict_ptr, validate_field_value_swar_fast,
-    validate_simple_host_scalar,
+    RawRelaxedOut, RawStrictOut, ReqLineMeta, SlimKeys, TAG_RELAXED_EMPTY_NAME,
+    TAG_RELAXED_NO_COLON, TAG_RELAXED_WS_BEFORE_COLON, TAG_STRICT_NAME_INVALID_START, TCHAR_LO_LUT,
+    all_ascii_digits_ptr, check_relaxed_line_end_ptr, check_strict_line_end_ptr,
+    check_strict_name_delim_ptr, finish_strict_req_validation, finish_strict_resp_validation,
+    match_common_method_ptr, match_get_root_h11_ptr, match_http1x_crlf_ptr,
+    match_http11_200_ok_start_ptr, record_slim_req_key_ptr, record_slim_resp_key_ptr,
+    scan_colon_or_eol_scalar_ptr, scan_eol_scalar_ptr, scan_fc_scalar_ptr, scan_lut_scalar_ptr,
+    skip_ows_ptr, swar, trim_trailing_ows_relaxed_ptr, trim_trailing_ows_strict_ptr,
+    validate_field_value_swar_fast, validate_simple_host_scalar,
   };
 
   /// Packs a 16-lane `0x00`/`0xFF` NEON mask into 4 bits per byte (`u64`) on
@@ -6922,32 +8356,57 @@ mod simd_neon {
     !neon_movemask_4bit(ok)
   }
 
-  /// Returns a `0x00`/`0xFF` vector marking candidate stop bytes
-  /// (`b < 0x20 || b == 0x7F`; only `b'\t'` is a legal false positive).
+  /// Returns a `0xFF`/`0x00` vector marking printable ASCII bytes `0x20..=0x7E`
+  /// (`((b + 1) as i8) > 0x20`) in two NEON ops.
   #[target_feature(enable = "neon")]
   #[inline]
-  fn fc_cand_vec_16_neon(v: uint8x16_t, sp: uint8x16_t, del: uint8x16_t) -> uint8x16_t {
-    vorrq_u8(vcltq_u8(v, sp), vceqq_u8(v, del))
+  fn fc_ok_vec_16_neon(v: uint8x16_t, one_u8: uint8x16_t, sp_s8: int8x16_t) -> uint8x16_t {
+    vcgtq_s8(vreinterpretq_s8_u8(vaddq_u8(v, one_u8)), sp_s8)
   }
 
-  /// Finds the first non-HTAB byte among lanes flagged in `cand_bits` (4 bits
-  /// per lane) starting at `base`.
+  /// Resolves a non-zero 4-bit-per-lane `field-content` candidate mask starting
+  /// at `base` (16 readable bytes loaded into `v`), skipping legal `b'\t'` and
+  /// `obs-text` (`>= 0x80`) bytes in O(1) NEON ops.
   ///
   /// # Safety
   ///
-  /// `base` must be valid for 16 byte reads.
+  /// `base` must be valid for 16 byte reads and `v` must hold those 16 bytes.
   #[target_feature(enable = "neon")]
   #[inline]
-  unsafe fn first_non_tab_neon(base: *const u8, mut cand_bits: u64) -> Option<*const u8> {
-    while cand_bits != 0 {
-      let lane = (cand_bits.trailing_zeros() >> 2) as usize;
-      // SAFETY: `lane < 16` and caller guarantees `base` is readable for 16 bytes.
-      let hit = unsafe { base.add(lane) };
-      // SAFETY: `hit` lies within `base..base+16`.
-      if unsafe { *hit } != b'\t' {
-        return Some(hit);
+  unsafe fn resolve_fc_cand_16_neon(
+    base: *const u8,
+    v: uint8x16_t,
+    mut cand: u64,
+  ) -> Option<*const u8> {
+    let lane = (cand.trailing_zeros() >> 2) as usize;
+    // SAFETY: `cand != 0` implies `lane < 16`, and `base` is readable for 16 bytes.
+    let hit = unsafe { base.add(lane) };
+    // SAFETY: `hit` lies within `base..base+16`.
+    let b = unsafe { *hit };
+    if b < 0x80 && b != b'\t' {
+      return Some(hit);
+    }
+    if b >= 0x80 {
+      let hi_mask = neon_movemask_4bit(vcltzq_s8(vreinterpretq_s8_u8(v)));
+      cand &= !hi_mask;
+    } else {
+      cand &= !0xFu64.wrapping_shl((lane << 2) as u32);
+    }
+    while cand != 0 {
+      let l = (cand.trailing_zeros() >> 2) as usize;
+      // SAFETY: `l < 16` and `base` is readable for 16 bytes.
+      let h = unsafe { base.add(l) };
+      // SAFETY: `h` lies within `base..base+16`.
+      let hb = unsafe { *h };
+      if hb < 0x80 && hb != b'\t' {
+        return Some(h);
       }
-      cand_bits &= !0xFu64.wrapping_shl((lane << 2) as u32);
+      if hb >= 0x80 {
+        let hi_mask = neon_movemask_4bit(vcltzq_s8(vreinterpretq_s8_u8(v)));
+        cand &= !hi_mask;
+      } else {
+        cand &= !0xFu64.wrapping_shl((l << 2) as u32);
+      }
     }
     None
   }
@@ -6990,8 +8449,8 @@ mod simd_neon {
 
   /// Adaptive NEON `field-content` scanner: probes ONE 16B vector first (zero
   /// speculative 64B load waste on short values), then switches to a 4×16B
-  /// (64-byte) `vmaxvq_u8` unrolled loop for long values, finishing with 16B
-  /// and scalar tails.
+  /// (64-byte) 2-op `vaddq_u8 + vcgtq_s8` + `vminvq_u8` bulk loop for long
+  /// values, finishing with 16B and scalar tails.
   ///
   /// # Safety
   ///
@@ -7001,8 +8460,8 @@ mod simd_neon {
   unsafe fn scan_fc_neon_ptr(
     mut cur: *const u8,
     end: *const u8,
-    sp: uint8x16_t,
-    del: uint8x16_t,
+    one_u8: uint8x16_t,
+    sp_s8: int8x16_t,
   ) -> *const u8 {
     // Step 1: Single 16B probe covers typical short header values without
     // paying for 4×16B loads.
@@ -7010,10 +8469,10 @@ mod simd_neon {
     if unsafe { end.offset_from_unsigned(cur) } >= 16 {
       // SAFETY: `end - cur >= 16`.
       let v = unsafe { vld1q_u8(cur) };
-      let cand = neon_movemask_4bit(fc_cand_vec_16_neon(v, sp, del));
+      let cand = !neon_movemask_4bit(fc_ok_vec_16_neon(v, one_u8, sp_s8));
       if cand != 0 {
-        // SAFETY: `cur` is readable for 16 bytes.
-        if let Some(hit) = unsafe { first_non_tab_neon(cur, cand) } {
+        // SAFETY: `cur` is readable for 16 bytes loaded in `v`.
+        if let Some(hit) = unsafe { resolve_fc_cand_16_neon(cur, v, cand) } {
           return hit;
         }
       }
@@ -7024,7 +8483,7 @@ mod simd_neon {
       return unsafe { scan_fc_scalar_ptr(cur, end) };
     }
 
-    // Step 2: 64-byte (4×16B) bulk loop with one `vmaxvq_u8` cross-domain check.
+    // Step 2: 64-byte (4×16B) bulk loop with 2 ops/vector and one `vminvq_u8`.
     // SAFETY: `cur <= end`.
     if unsafe { end.offset_from_unsigned(cur) } >= 64 {
       // SAFETY: `end - cur >= 64`.
@@ -7039,37 +8498,37 @@ mod simd_neon {
             vld1q_u8(cur.add(48)),
           )
         };
-        let c0 = fc_cand_vec_16_neon(v0, sp, del);
-        let c1 = fc_cand_vec_16_neon(v1, sp, del);
-        let c2 = fc_cand_vec_16_neon(v2, sp, del);
-        let c3 = fc_cand_vec_16_neon(v3, sp, del);
-        let any = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
-        if vmaxvq_u8(any) != 0 {
-          let m0 = neon_movemask_4bit(c0);
+        let ok0 = fc_ok_vec_16_neon(v0, one_u8, sp_s8);
+        let ok1 = fc_ok_vec_16_neon(v1, one_u8, sp_s8);
+        let ok2 = fc_ok_vec_16_neon(v2, one_u8, sp_s8);
+        let ok3 = fc_ok_vec_16_neon(v3, one_u8, sp_s8);
+        let all_ok = vandq_u8(vandq_u8(ok0, ok1), vandq_u8(ok2, ok3));
+        if vminvq_u8(all_ok) != 0xFF {
+          let m0 = !neon_movemask_4bit(ok0);
           if m0 != 0 {
-            // SAFETY: `cur` is readable for 16 bytes.
-            if let Some(hit) = unsafe { first_non_tab_neon(cur, m0) } {
+            // SAFETY: `cur` is readable for 16 bytes loaded in `v0`.
+            if let Some(hit) = unsafe { resolve_fc_cand_16_neon(cur, v0, m0) } {
               return hit;
             }
           }
-          let m1 = neon_movemask_4bit(c1);
+          let m1 = !neon_movemask_4bit(ok1);
           if m1 != 0 {
-            // SAFETY: `cur + 16` is readable for 16 bytes.
-            if let Some(hit) = unsafe { first_non_tab_neon(cur.add(16), m1) } {
+            // SAFETY: `cur + 16` is readable for 16 bytes loaded in `v1`.
+            if let Some(hit) = unsafe { resolve_fc_cand_16_neon(cur.add(16), v1, m1) } {
               return hit;
             }
           }
-          let m2 = neon_movemask_4bit(c2);
+          let m2 = !neon_movemask_4bit(ok2);
           if m2 != 0 {
-            // SAFETY: `cur + 32` is readable for 16 bytes.
-            if let Some(hit) = unsafe { first_non_tab_neon(cur.add(32), m2) } {
+            // SAFETY: `cur + 32` is readable for 16 bytes loaded in `v2`.
+            if let Some(hit) = unsafe { resolve_fc_cand_16_neon(cur.add(32), v2, m2) } {
               return hit;
             }
           }
-          let m3 = neon_movemask_4bit(c3);
+          let m3 = !neon_movemask_4bit(ok3);
           if m3 != 0 {
-            // SAFETY: `cur + 48` is readable for 16 bytes.
-            if let Some(hit) = unsafe { first_non_tab_neon(cur.add(48), m3) } {
+            // SAFETY: `cur + 48` is readable for 16 bytes loaded in `v3`.
+            if let Some(hit) = unsafe { resolve_fc_cand_16_neon(cur.add(48), v3, m3) } {
               return hit;
             }
           }
@@ -7087,10 +8546,10 @@ mod simd_neon {
       while cur <= end_16 {
         // SAFETY: `cur <= end - 16`.
         let v = unsafe { vld1q_u8(cur) };
-        let cand = neon_movemask_4bit(fc_cand_vec_16_neon(v, sp, del));
+        let cand = !neon_movemask_4bit(fc_ok_vec_16_neon(v, one_u8, sp_s8));
         if cand != 0 {
-          // SAFETY: `cur` is readable for 16 bytes.
-          if let Some(hit) = unsafe { first_non_tab_neon(cur, cand) } {
+          // SAFETY: `cur` is readable for 16 bytes loaded in `v`.
+          if let Some(hit) = unsafe { resolve_fc_cand_16_neon(cur, v, cand) } {
             return hit;
           }
         }
@@ -7413,201 +8872,305 @@ mod simd_neon {
 
     // SAFETY: `TCHAR_LO_LUT` is a 16-byte static array.
     let tchar_lo = unsafe { vld1q_u8(TCHAR_LO_LUT.as_ptr()) };
-    let sp = vdupq_n_u8(0x20);
-    let del = vdupq_n_u8(0x7F);
+    let one_u8 = vdupq_n_u8(1);
+    let sp_s8 = vdupq_n_s8(0x20);
 
     let mut written = 0usize;
     let mut host_info = 0u64;
     let mut cl_info = 0u64;
     let mut te_info = 0u64;
 
-    while p < end {
-      // SAFETY: `p < end`.
-      let first = unsafe { *p };
-      if first <= b'\r' {
-        if first == b'\r' {
-          // SAFETY: `p < end`.
-          if unsafe { end.offset_from_unsigned(p) } >= 2 {
-            // SAFETY: `p + 1 < end`.
+    let head_end = 'done: {
+      // Main 16-byte single-load fused `tchar+` + `field-content` loop.
+      // SAFETY: `p <= end`.
+      while unsafe { end.offset_from_unsigned(p) } >= 16 {
+        // SAFETY: `end - p >= 16`.
+        let first = unsafe { *p };
+        if first <= b'\r' {
+          if first == b'\r' {
+            // SAFETY: `end - p >= 16 >= 2`.
             if unsafe { *p.add(1) } == b'\n' {
               // SAFETY: `start <= p` and `p + 2 <= end`.
-              let head_end = unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
-              if IS_RESPONSE {
-                // SAFETY: Recorded spans lie within `start..start+head_end`.
-                return unsafe {
-                  finish_strict_resp_validation(
-                    start,
-                    head_end,
-                    written,
-                    req_method_head,
-                    cl_info,
-                    te_info,
-                    cold_keys_out,
-                  )
-                };
-              }
-              let host_cnt = (host_info >> 32) as u8;
-              let host_ok = if host_cnt == 1 {
-                let hs = (host_info & 0xFFFF) as usize;
-                let hl = ((host_info >> 16) & 0xFFFF) as usize;
-                // SAFETY: Recorded host span lies within `start..start+head_end <= end`.
-                hl == 0
-                  || unsafe { validate_host_in_buf_neon(start.add(hs), hl, end, hi_lut, mask_0f) }
-              } else {
-                host_cnt == 0 && is_http10
-              };
-              // SAFETY: Recorded spans lie within `start..start+head_end`.
-              return unsafe {
-                finish_strict_req_validation(
-                  start,
-                  head_end,
-                  written,
-                  method_len,
-                  target_len,
-                  is_http10,
-                  host_info,
-                  cl_info,
-                  te_info,
-                  host_ok,
-                  cold_keys_out,
-                )
-              };
+              break 'done unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
             }
             // SAFETY: `start <= p`.
             return RawStrictOut::bare_crlf(unsafe { p.offset_from_unsigned(start) });
           }
-          return RawStrictOut::partial();
-        }
-        // SAFETY: `start <= p`.
-        let at = unsafe { p.offset_from_unsigned(start) };
-        if first == b'\n' {
-          return RawStrictOut::bare_crlf(at);
+          // SAFETY: `start <= p`.
+          let at = unsafe { p.offset_from_unsigned(start) };
+          if first == b'\n' {
+            return RawStrictOut::bare_crlf(at);
+          }
+          if written >= cap {
+            return RawStrictOut::overflow(at);
+          }
+          return RawStrictOut::strict_err(TAG_STRICT_NAME_INVALID_START, at, written == 0);
         }
         if written >= cap {
-          return RawStrictOut::overflow(at);
+          // SAFETY: `start <= p`.
+          return RawStrictOut::overflow(unsafe { p.offset_from_unsigned(start) });
         }
-        return RawStrictOut::strict_err(TAG_STRICT_NAME_INVALID_START, at, written == 0);
-      }
-      if written >= cap {
-        // SAFETY: `start <= p`.
-        return RawStrictOut::overflow(unsafe { p.offset_from_unsigned(start) });
-      }
 
-      // Single-load 16B NEON `tchar+` scan preserving the vector containing `:`.
-      let mut name_cur = p;
-      let (delim_ptr, vec16_opt) = loop {
-        // SAFETY: `name_cur <= end`.
-        if unsafe { end.offset_from_unsigned(name_cur) } >= 16 {
-          // SAFETY: `end - name_cur >= 16`.
-          let v = unsafe { vld1q_u8(name_cur) };
-          let bad = nibble_bad_16_neon(v, tchar_lo, hi_lut, mask_0f);
-          if bad != 0 {
-            // SAFETY: `(bad.trailing_zeros() >> 2) < 16` and `name_cur + 16 <= end`.
-            break (
-              unsafe { name_cur.add((bad.trailing_zeros() >> 2) as usize) },
-              Some((name_cur, v)),
-            );
-          }
-          // SAFETY: `name_cur + 16 <= end`.
-          name_cur = unsafe { name_cur.add(16) };
-        } else {
-          // SAFETY: `name_cur <= end`.
-          break (
-            unsafe { scan_lut_scalar_ptr(name_cur, end, &swar::TCHAR_LUT) },
-            None,
-          );
-        }
-      };
-
-      if delim_ptr >= end {
-        return RawStrictOut::partial();
-      }
-      // SAFETY: `start <= p <= delim_ptr < end`.
-      if let Err(out) = unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) } {
-        return out;
-      }
-      // SAFETY: `p < delim_ptr < end`.
-      let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
-      // SAFETY: `delim_ptr + 1 <= end`.
-      let val_ptr = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
-      if val_ptr >= end {
-        return RawStrictOut::partial();
-      }
-
-      // Reuse the 16B vector already in a NEON register when `val_ptr < v_base + 16`.
-      let mut hit: *const u8 = end;
-      let mut scan_from = val_ptr;
-      if let Some((v_base, v)) = vec16_opt {
-        // SAFETY: `v_base <= delim_ptr < val_ptr`.
-        let val_rel = unsafe { val_ptr.offset_from_unsigned(v_base) };
-        if val_rel < 16 {
-          let cand = neon_movemask_4bit(fc_cand_vec_16_neon(v, sp, del))
-            & (!0u64).wrapping_shl((val_rel << 2) as u32);
-          if cand != 0 {
-            // SAFETY: `v_base` is readable for 16 bytes.
-            if let Some(h) = unsafe { first_non_tab_neon(v_base, cand) } {
-              hit = h;
+        // SAFETY: `end - p >= 16`, so 16 bytes at `p` are readable.
+        let v = unsafe { vld1q_u8(p) };
+        let bad = nibble_bad_16_neon(v, tchar_lo, hi_lut, mask_0f);
+        let (name_len, val_ptr, hit) = if bad != 0 {
+          let nl = (bad.trailing_zeros() >> 2) as usize;
+          // SAFETY: `nl < 16 <= end - p`.
+          let delim_ptr = unsafe { p.add(nl) };
+          // SAFETY: `delim_ptr < end`.
+          if nl == 0 || unsafe { *delim_ptr } != b':' {
+            // SAFETY: `start <= p <= delim_ptr < end`.
+            if let Err(out) =
+              unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+            {
+              return out;
             }
           }
-          if hit >= end {
-            // SAFETY: `v_base + 16 <= end`.
-            scan_from = unsafe { v_base.add(16) };
+          // SAFETY: `delim_ptr + 1 <= end`.
+          let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+          // SAFETY: `p <= delim_ptr < vp`.
+          let val_rel = unsafe { vp.offset_from_unsigned(p) };
+          let h = if val_rel < 16 {
+            let cand = !neon_movemask_4bit(fc_ok_vec_16_neon(v, one_u8, sp_s8))
+              & (!0u64).wrapping_shl((val_rel << 2) as u32);
+            if cand != 0 {
+              // SAFETY: `p` is readable for 16 bytes loaded in `v`.
+              if let Some(found) = unsafe { resolve_fc_cand_16_neon(p, v, cand) } {
+                found
+              } else {
+                // SAFETY: `p + 16 <= end`.
+                unsafe { scan_fc_neon_ptr(p.add(16), end, one_u8, sp_s8) }
+              }
+            } else {
+              // SAFETY: `p + 16 <= end`.
+              unsafe { scan_fc_neon_ptr(p.add(16), end, one_u8, sp_s8) }
+            }
+          } else {
+            if vp >= end {
+              return RawStrictOut::partial();
+            }
+            // SAFETY: `vp < end`.
+            unsafe { scan_fc_neon_ptr(vp, end, one_u8, sp_s8) }
+          };
+          (nl, vp, h)
+        } else {
+          // Cold path: header name >= 16 bytes.
+          // SAFETY: `p + 16 <= end`.
+          let delim_ptr = unsafe {
+            scan_nibble_neon_ptr(p.add(16), end, tchar_lo, hi_lut, mask_0f, &swar::TCHAR_LUT)
+          };
+          if delim_ptr >= end {
+            return RawStrictOut::partial();
           }
-        }
-      }
+          // SAFETY: `start <= p <= delim_ptr < end`.
+          if let Err(out) =
+            unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+          {
+            return out;
+          }
+          // SAFETY: `p < delim_ptr < end`.
+          let nl = unsafe { delim_ptr.offset_from_unsigned(p) };
+          // SAFETY: `delim_ptr + 1 <= end`.
+          let vp = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+          if vp >= end {
+            return RawStrictOut::partial();
+          }
+          // SAFETY: `vp < end`.
+          let h = unsafe { scan_fc_neon_ptr(vp, end, one_u8, sp_s8) };
+          (nl, vp, h)
+        };
 
-      if hit >= end {
-        // SAFETY: `scan_from <= end`.
-        hit = unsafe { scan_fc_neon_ptr(scan_from, end, sp, del) };
         if hit >= end {
           return RawStrictOut::partial();
         }
+        // SAFETY: `start <= hit < end`.
+        let next_p = match unsafe { check_strict_line_end_ptr(start, hit, end, written) } {
+          Ok(np) => np,
+          Err(out) => return out,
+        };
+        // SAFETY: `val_ptr <= hit`, every byte in `val_ptr..hit` passed `field-content`.
+        let val_end = unsafe { trim_trailing_ows_strict_ptr(val_ptr, hit) };
+        // SAFETY: All offsets lie within `start..end` (`<= u16::MAX`).
+        let name_start = unsafe { p.offset_from_unsigned(start) };
+        // SAFETY: `start <= val_ptr`.
+        let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+        // SAFETY: `val_ptr <= val_end`.
+        let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+        // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+        unsafe {
+          spans_ptr
+            .add(written)
+            .write(MaybeUninit::new(HeaderSpan::from_bounded(
+              name_start, name_len, val_start, val_len,
+            )));
+        }
+        written = written.wrapping_add(1);
+        if IS_RESPONSE {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_resp_key_ptr(p, name_len, val_start, val_len, &mut cl_info, &mut te_info);
+          }
+        } else {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_req_key_ptr(
+              p,
+              name_len,
+              val_start,
+              val_len,
+              &mut host_info,
+              &mut cl_info,
+              &mut te_info,
+            );
+          }
+        }
+        p = next_p;
       }
 
-      // SAFETY: `start <= hit < end`.
-      let next_p = match unsafe { check_strict_line_end_ptr(start, hit, end, written) } {
-        Ok(np) => np,
-        Err(out) => return out,
+      // Scalar tail (`end - p < 16`).
+      while p < end {
+        // SAFETY: `p < end`.
+        let first = unsafe { *p };
+        if first <= b'\r' {
+          if first == b'\r' {
+            // SAFETY: `p < end`.
+            if unsafe { end.offset_from_unsigned(p) } >= 2 {
+              // SAFETY: `p + 1 < end`.
+              if unsafe { *p.add(1) } == b'\n' {
+                // SAFETY: `start <= p` and `p + 2 <= end`.
+                break 'done unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
+              }
+              // SAFETY: `start <= p`.
+              return RawStrictOut::bare_crlf(unsafe { p.offset_from_unsigned(start) });
+            }
+            return RawStrictOut::partial();
+          }
+          // SAFETY: `start <= p`.
+          let at = unsafe { p.offset_from_unsigned(start) };
+          if first == b'\n' {
+            return RawStrictOut::bare_crlf(at);
+          }
+          if written >= cap {
+            return RawStrictOut::overflow(at);
+          }
+          return RawStrictOut::strict_err(TAG_STRICT_NAME_INVALID_START, at, written == 0);
+        }
+        if written >= cap {
+          // SAFETY: `start <= p`.
+          return RawStrictOut::overflow(unsafe { p.offset_from_unsigned(start) });
+        }
+        // SAFETY: `p < end`.
+        let delim_ptr = unsafe { scan_lut_scalar_ptr(p, end, &swar::TCHAR_LUT) };
+        if delim_ptr >= end {
+          return RawStrictOut::partial();
+        }
+        // SAFETY: `start <= p <= delim_ptr < end`.
+        if let Err(out) = unsafe { check_strict_name_delim_ptr(start, p, delim_ptr, end, written) }
+        {
+          return out;
+        }
+        // SAFETY: `p < delim_ptr < end`.
+        let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
+        // SAFETY: `delim_ptr + 1 <= end`.
+        let val_ptr = unsafe { skip_ows_ptr(delim_ptr.add(1), end) };
+        if val_ptr >= end {
+          return RawStrictOut::partial();
+        }
+        // SAFETY: `val_ptr < end`.
+        let hit = unsafe { scan_fc_scalar_ptr(val_ptr, end) };
+        if hit >= end {
+          return RawStrictOut::partial();
+        }
+        // SAFETY: `start <= hit < end`.
+        let next_p = match unsafe { check_strict_line_end_ptr(start, hit, end, written) } {
+          Ok(np) => np,
+          Err(out) => return out,
+        };
+        // SAFETY: `val_ptr <= hit`, every byte in `val_ptr..hit` passed `field-content`.
+        let val_end = unsafe { trim_trailing_ows_strict_ptr(val_ptr, hit) };
+        // SAFETY: `start <= p`.
+        let name_start = unsafe { p.offset_from_unsigned(start) };
+        // SAFETY: `start <= val_ptr`.
+        let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+        // SAFETY: `val_ptr <= val_end`.
+        let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+        // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+        unsafe {
+          spans_ptr
+            .add(written)
+            .write(MaybeUninit::new(HeaderSpan::from_bounded(
+              name_start, name_len, val_start, val_len,
+            )));
+        }
+        written = written.wrapping_add(1);
+        if IS_RESPONSE {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_resp_key_ptr(p, name_len, val_start, val_len, &mut cl_info, &mut te_info);
+          }
+        } else {
+          // SAFETY: `p..p+name_len` is readable.
+          unsafe {
+            record_slim_req_key_ptr(
+              p,
+              name_len,
+              val_start,
+              val_len,
+              &mut host_info,
+              &mut cl_info,
+              &mut te_info,
+            );
+          }
+        }
+        p = next_p;
+      }
+      return RawStrictOut::partial();
+    };
+
+    if IS_RESPONSE {
+      // SAFETY: Recorded spans lie within `start..start+head_end`.
+      return unsafe {
+        finish_strict_resp_validation(
+          start,
+          head_end,
+          written,
+          req_method_head,
+          cl_info,
+          te_info,
+          cold_keys_out,
+        )
       };
-      // SAFETY: `val_ptr <= hit`, every byte in `val_ptr..hit` passed `field-content`.
-      let val_end = unsafe { trim_trailing_ows_strict_ptr(val_ptr, hit) };
-      // SAFETY: All offsets lie within `start..end` (`<= u16::MAX`).
-      let name_start = unsafe { p.offset_from_unsigned(start) };
-      // SAFETY: `start <= val_ptr`.
-      let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
-      // SAFETY: `val_ptr <= val_end`.
-      let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
-      // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
-      unsafe {
-        spans_ptr
-          .add(written)
-          .write(MaybeUninit::new(HeaderSpan::from_bounded(
-            name_start, name_len, val_start, val_len,
-          )));
-      }
-      written = written.wrapping_add(1);
-      if IS_RESPONSE {
-        // SAFETY: `p..p+name_len` is readable.
-        unsafe {
-          record_slim_resp_key_ptr(p, name_len, val_start, val_len, &mut cl_info, &mut te_info);
-        }
-      } else {
-        // SAFETY: `p..p+name_len` is readable.
-        unsafe {
-          record_slim_req_key_ptr(
-            p,
-            name_len,
-            val_start,
-            val_len,
-            &mut host_info,
-            &mut cl_info,
-            &mut te_info,
-          );
-        }
-      }
-      p = next_p;
     }
-    RawStrictOut::partial()
+    let host_cnt = (host_info >> 32) as u8;
+    let host_ok = if host_cnt == 1 {
+      let hs = (host_info & 0xFFFF) as usize;
+      let hl = ((host_info >> 16) & 0xFFFF) as usize;
+      // SAFETY: Recorded host span lies within `start..start+head_end <= end`.
+      hl == 0 || unsafe { validate_host_in_buf_neon(start.add(hs), hl, end, hi_lut, mask_0f) }
+    } else {
+      host_cnt == 0 && is_http10
+    };
+    // SAFETY: Recorded spans lie within `start..start+head_end`.
+    unsafe {
+      finish_strict_req_validation(
+        start,
+        head_end,
+        written,
+        ReqLineMeta {
+          method_len,
+          target_len,
+          is_http10,
+        },
+        SlimKeys {
+          host_info,
+          cl_info,
+          te_info,
+        },
+        host_ok,
+        cold_keys_out,
+      )
+    }
   }
 
   /// Fused AArch64 NEON relaxed head parser: single-load 16B `:` + `\r\n`,
@@ -7700,6 +9263,201 @@ mod simd_neon {
     let lf_v = vdupq_n_u8(b'\n');
     let mut written = 0usize;
 
+    // Main 16-byte single-load relaxed loop (no extra `vmaxvq_u8` domain crossing).
+    // SAFETY: `p <= end`.
+    while unsafe { end.offset_from_unsigned(p) } >= 16 {
+      // SAFETY: `end - p >= 16`.
+      let first = unsafe { *p };
+      if first <= b' ' {
+        if first == b'\r' {
+          // SAFETY: `end - p >= 16 >= 2`.
+          if unsafe { *p.add(1) } == b'\n' {
+            // SAFETY: `start <= p` and `p + 2 <= end`.
+            let head_end = unsafe { p.offset_from_unsigned(start) }.wrapping_add(2);
+            return RawRelaxedOut::done(head_end, written, method_len, target_len, is_http10);
+          }
+          // SAFETY: `start <= p`.
+          return RawRelaxedOut::bare_crlf(unsafe { p.offset_from_unsigned(start) });
+        }
+        // SAFETY: `start <= p`.
+        let at = unsafe { p.offset_from_unsigned(start) };
+        if first == b'\n' {
+          return RawRelaxedOut::bare_crlf(at);
+        }
+        if first == b' ' || first == b'\t' {
+          return RawRelaxedOut::obs_fold(at, written == 0, written >= cap);
+        }
+      }
+
+      // SAFETY: `end - p >= 16`.
+      let v = unsafe { vld1q_u8(p) };
+      let cm = neon_movemask_4bit(vceqq_u8(v, colon_v));
+      let em = neon_movemask_4bit(vorrq_u8(vceqq_u8(v, cr_v), vceqq_u8(v, lf_v)));
+
+      if cm != 0 && (em & (cm ^ cm.wrapping_sub(1))) == 0 {
+        let name_len = (cm.trailing_zeros() >> 2) as usize;
+        // SAFETY: `name_len < 16 <= end - p`.
+        let delim_ptr = unsafe { p.add(name_len) };
+        let eol_ptr = if em != 0 {
+          // SAFETY: `(em.trailing_zeros() >> 2) < 16 <= end - p`.
+          unsafe { p.add((em.trailing_zeros() >> 2) as usize) }
+        } else {
+          // SAFETY: `p + 16 <= end`.
+          let e = unsafe { scan_eol_neon_ptr(p.add(16), end, cr_v, lf_v) };
+          if e >= end {
+            return RawRelaxedOut::partial();
+          }
+          e
+        };
+        // SAFETY: `start <= eol_ptr < end`.
+        let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+          Ok(np) => np,
+          Err(out) => return out,
+        };
+        if written >= cap {
+          // SAFETY: `start <= next_p`.
+          return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
+        }
+        if name_len == 0 {
+          // SAFETY: `start <= p < next_p`.
+          let ls = unsafe { p.offset_from_unsigned(start) };
+          let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+          return RawRelaxedOut::line_err(TAG_RELAXED_EMPTY_NAME, ls, next_pos);
+        }
+        // SAFETY: `name_len > 0` implies `delim_ptr > p`.
+        let prev = unsafe { *delim_ptr.sub(1) };
+        if prev == b' ' || prev == b'\t' {
+          // SAFETY: `start <= delim_ptr - 1 < next_p`.
+          let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+          let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+          return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
+        }
+        // SAFETY: `delim_ptr + 1 <= eol_ptr`.
+        let val_ptr = unsafe { skip_ows_ptr(delim_ptr.add(1), eol_ptr) };
+        // SAFETY: `val_ptr <= eol_ptr`.
+        let val_end = unsafe { trim_trailing_ows_relaxed_ptr(val_ptr, eol_ptr) };
+        // SAFETY: `start <= p`.
+        let name_start = unsafe { p.offset_from_unsigned(start) };
+        // SAFETY: `start <= val_ptr`.
+        let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+        // SAFETY: `val_ptr <= val_end`.
+        let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+        // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+        unsafe {
+          spans_ptr
+            .add(written)
+            .write(MaybeUninit::new(HeaderSpan::from_bounded(
+              name_start, name_len, val_start, val_len,
+            )));
+        }
+        written = written.wrapping_add(1);
+        p = next_p;
+        continue;
+      }
+
+      // Cold path: EOL before `:` or header name >= 16 bytes.
+      let (has_colon, delim_ptr, eol_ptr) = if em != 0 {
+        // SAFETY: `(em.trailing_zeros() >> 2) < 16 <= end - p`.
+        (false, end, unsafe {
+          p.add((em.trailing_zeros() >> 2) as usize)
+        })
+      } else {
+        // SAFETY: `p + 16 <= end`.
+        let mut cur = unsafe { p.add(16) };
+        loop {
+          // SAFETY: `cur <= end`.
+          if unsafe { end.offset_from_unsigned(cur) } >= 16 {
+            // SAFETY: `end - cur >= 16`.
+            let vc = unsafe { vld1q_u8(cur) };
+            let cm2 = neon_movemask_4bit(vceqq_u8(vc, colon_v));
+            let em2 = neon_movemask_4bit(vorrq_u8(vceqq_u8(vc, cr_v), vceqq_u8(vc, lf_v)));
+            if (cm2 | em2) != 0 {
+              if cm2 != 0 && (em2 & (cm2 ^ cm2.wrapping_sub(1))) == 0 {
+                // SAFETY: `(cm2.trailing_zeros() >> 2) < 16 <= end - cur`.
+                let dptr = unsafe { cur.add((cm2.trailing_zeros() >> 2) as usize) };
+                let eptr = if em2 != 0 {
+                  // SAFETY: `(em2.trailing_zeros() >> 2) < 16 <= end - cur`.
+                  unsafe { cur.add((em2.trailing_zeros() >> 2) as usize) }
+                } else {
+                  // SAFETY: `cur + 16 <= end`.
+                  unsafe { scan_eol_neon_ptr(cur.add(16), end, cr_v, lf_v) }
+                };
+                break (true, dptr, eptr);
+              }
+              // SAFETY: `(em2.trailing_zeros() >> 2) < 16 <= end - cur`.
+              break (false, end, unsafe {
+                cur.add((em2.trailing_zeros() >> 2) as usize)
+              });
+            }
+            // SAFETY: `cur + 16 <= end`.
+            cur = unsafe { cur.add(16) };
+          } else {
+            // SAFETY: `cur <= end`.
+            let hit = unsafe { scan_colon_or_eol_scalar_ptr(cur, end) };
+            if hit >= end {
+              return RawRelaxedOut::partial();
+            }
+            // SAFETY: `hit < end`.
+            if unsafe { *hit } == b':' {
+              // SAFETY: `hit + 1 <= end`.
+              break (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) });
+            }
+            break (false, end, hit);
+          }
+        }
+      };
+
+      if eol_ptr >= end {
+        return RawRelaxedOut::partial();
+      }
+      // SAFETY: `start <= eol_ptr < end`.
+      let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+        Ok(np) => np,
+        Err(out) => return out,
+      };
+      if written >= cap {
+        // SAFETY: `start <= next_p`.
+        return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
+      }
+      if !has_colon {
+        // SAFETY: `start <= eol_ptr < next_p`.
+        let eol_at = unsafe { eol_ptr.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+        return RawRelaxedOut::line_err(TAG_RELAXED_NO_COLON, eol_at, next_pos);
+      }
+      // SAFETY: `p < delim_ptr < eol_ptr`.
+      let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
+      // SAFETY: `name_len >= 16 > 0` implies `delim_ptr > p`.
+      let prev = unsafe { *delim_ptr.sub(1) };
+      if prev == b' ' || prev == b'\t' {
+        // SAFETY: `start <= delim_ptr - 1 < next_p`.
+        let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
+        return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
+      }
+      // SAFETY: `delim_ptr + 1 <= eol_ptr`.
+      let val_ptr = unsafe { skip_ows_ptr(delim_ptr.add(1), eol_ptr) };
+      // SAFETY: `val_ptr <= eol_ptr`.
+      let val_end = unsafe { trim_trailing_ows_relaxed_ptr(val_ptr, eol_ptr) };
+      // SAFETY: `start <= p`.
+      let name_start = unsafe { p.offset_from_unsigned(start) };
+      // SAFETY: `start <= val_ptr`.
+      let val_start = unsafe { val_ptr.offset_from_unsigned(start) };
+      // SAFETY: `val_ptr <= val_end`.
+      let val_len = unsafe { val_end.offset_from_unsigned(val_ptr) };
+      // SAFETY: `written < cap`, so `spans_ptr.add(written)` is writable.
+      unsafe {
+        spans_ptr
+          .add(written)
+          .write(MaybeUninit::new(HeaderSpan::from_bounded(
+            name_start, name_len, val_start, val_len,
+          )));
+      }
+      written = written.wrapping_add(1);
+      p = next_p;
+    }
+
+    // Scalar tail (`end - p < 16`).
     while p < end {
       // SAFETY: `p < end`.
       let first = unsafe { *p };
@@ -7728,80 +9486,51 @@ mod simd_neon {
         }
       }
 
-      let mut cur = p;
-      let (has_colon, delim_ptr, eol_ptr) = loop {
-        // SAFETY: `cur <= end`.
-        if unsafe { end.offset_from_unsigned(cur) } >= 16 {
-          // SAFETY: `end - cur >= 16`.
-          let v = unsafe { vld1q_u8(cur) };
-          let eq_colon = vceqq_u8(v, colon_v);
-          let eq_eol = vorrq_u8(vceqq_u8(v, cr_v), vceqq_u8(v, lf_v));
-          let either = vorrq_u8(eq_colon, eq_eol);
-          if vmaxvq_u8(either) != 0 {
-            let cm = neon_movemask_4bit(eq_colon);
-            let em = neon_movemask_4bit(eq_eol);
-            if cm != 0 && (em == 0 || cm.trailing_zeros() < em.trailing_zeros()) {
-              // SAFETY: `(cm.trailing_zeros() >> 2) < 16` and `cur + 16 <= end`.
-              let dptr = unsafe { cur.add((cm.trailing_zeros() >> 2) as usize) };
-              let eptr = if em != 0 {
-                // SAFETY: `(em.trailing_zeros() >> 2) < 16` and `cur + 16 <= end`.
-                unsafe { cur.add((em.trailing_zeros() >> 2) as usize) }
-              } else {
-                // SAFETY: `cur + 16 <= end`.
-                unsafe { scan_eol_neon_ptr(cur.add(16), end, cr_v, lf_v) }
-              };
-              break (true, dptr, eptr);
-            }
-            // SAFETY: `(em.trailing_zeros() >> 2) < 16` and `cur + 16 <= end`.
-            break (false, end, unsafe {
-              cur.add((em.trailing_zeros() >> 2) as usize)
-            });
-          }
-          // SAFETY: `cur + 16 <= end`.
-          cur = unsafe { cur.add(16) };
-        } else {
-          // SAFETY: `cur <= end`.
-          let hit = unsafe { scan_colon_or_eol_scalar_ptr(cur, end) };
-          if hit >= end {
-            return RawRelaxedOut::partial();
-          }
-          // SAFETY: `hit < end`.
-          if unsafe { *hit } == b':' {
-            // SAFETY: `hit + 1 <= end`.
-            break (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) });
-          }
-          break (false, end, hit);
-        }
+      // SAFETY: `p < end`.
+      let hit = unsafe { scan_colon_or_eol_scalar_ptr(p, end) };
+      if hit >= end {
+        return RawRelaxedOut::partial();
+      }
+      // SAFETY: `hit < end`.
+      let (has_colon, delim_ptr, eol_ptr) = if unsafe { *hit } == b':' {
+        // SAFETY: `hit + 1 <= end`.
+        (true, hit, unsafe { scan_eol_scalar_ptr(hit.add(1), end) })
+      } else {
+        (false, end, hit)
       };
 
       if eol_ptr >= end {
         return RawRelaxedOut::partial();
       }
       // SAFETY: `start <= eol_ptr < end`.
-      let next_pos = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+      let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
         Ok(np) => np,
         Err(out) => return out,
       };
       if written >= cap {
-        return RawRelaxedOut::overflow(next_pos);
+        // SAFETY: `start <= next_p`.
+        return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
       }
       if !has_colon {
-        // SAFETY: `start <= eol_ptr`.
+        // SAFETY: `start <= eol_ptr < next_p`.
         let eol_at = unsafe { eol_ptr.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_NO_COLON, eol_at, next_pos);
       }
       // SAFETY: `p <= delim_ptr < eol_ptr`.
       let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
       if name_len == 0 {
-        // SAFETY: `start <= p`.
+        // SAFETY: `start <= p < next_p`.
         let ls = unsafe { p.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_EMPTY_NAME, ls, next_pos);
       }
       // SAFETY: `name_len > 0` implies `delim_ptr > p`.
       let prev = unsafe { *delim_ptr.sub(1) };
       if prev == b' ' || prev == b'\t' {
-        // SAFETY: `start <= delim_ptr - 1`.
+        // SAFETY: `start <= delim_ptr - 1 < next_p`.
         let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
       }
       // SAFETY: `delim_ptr + 1 <= eol_ptr`.
@@ -7823,21 +9552,22 @@ mod simd_neon {
           )));
       }
       written = written.wrapping_add(1);
-      // SAFETY: `next_pos <= len`.
-      p = unsafe { start.add(next_pos) };
+      p = next_p;
     }
     RawRelaxedOut::partial()
   }
 
-  /// Validates an outbound header slice in one NEON pass with zero `memspan`
-  /// dispatch overhead and adaptive 16B -> 64B value scanning.
+  /// Validates an outbound header slice in one NEON pass while invoking `visit`
+  /// on every pair in the same loop.
   ///
   /// # Safety
   ///
   /// Caller must ensure `neon` is supported on this CPU.
   #[target_feature(enable = "neon")]
-  pub(super) unsafe fn validate_outbound_neon<P: OutboundPair>(
+  #[inline]
+  pub(super) unsafe fn validate_outbound_neon<'a, P: OutboundPair<'a>>(
     pairs: &[P],
+    mut visit: impl FnMut(&'a str, &'a [u8]),
   ) -> (Option<MalformedDetail>, usize) {
     // SAFETY: Both LUTs are 16-byte static arrays.
     let (hi_lut, tchar_lo) = unsafe {
@@ -7847,14 +9577,16 @@ mod simd_neon {
       )
     };
     let mask_0f = vdupq_n_u8(0x0F);
-    let sp = vdupq_n_u8(0x20);
-    let del = vdupq_n_u8(0x7F);
+    let one_u8 = vdupq_n_u8(1);
+    let sp_s8 = vdupq_n_s8(0x20);
 
     let mut fault: Option<MalformedDetail> = None;
     let mut fields_len = 0usize;
     for pair in pairs {
+      let name_str = pair.name_str();
       let name = pair.name_bytes();
       let value = pair.value_bytes();
+      visit(name_str, value);
       fields_len = fields_len
         .saturating_add(name.len())
         .saturating_add(value.len());
@@ -7881,7 +9613,7 @@ mod simd_neon {
             // SAFETY: `vs..vs+value.len()` is readable.
             let ve = unsafe { vs.add(value.len()) };
             // SAFETY: `vs..ve` is readable.
-            let bad_val = unsafe { scan_fc_neon_ptr(vs, ve, sp, del) };
+            let bad_val = unsafe { scan_fc_neon_ptr(vs, ve, one_u8, sp_s8) };
             if bad_val < ve {
               // SAFETY: `vs <= bad_val < ve`.
               let at = unsafe { bad_val.offset_from_unsigned(vs) };
@@ -7916,7 +9648,7 @@ mod simd_swar {
   use core::mem::MaybeUninit;
 
   use super::{
-    HeaderSpan, MalformedDetail, OutboundPair, RawRelaxedOut, RawStrictOut, SlimKeys,
+    HeaderSpan, MalformedDetail, OutboundPair, RawRelaxedOut, RawStrictOut, ReqLineMeta, SlimKeys,
     TAG_RELAXED_EMPTY_NAME, TAG_RELAXED_NO_COLON, TAG_RELAXED_WS_BEFORE_COLON,
     TAG_STRICT_NAME_INVALID_START, check_relaxed_line_end_ptr, check_strict_line_end_ptr,
     check_strict_name_delim_ptr, find_colon_or_eol_swar_fast, find_cr_or_lf_swar_fast,
@@ -8028,12 +9760,16 @@ mod simd_swar {
                   start,
                   head_end,
                   written,
-                  method_len,
-                  target_len,
-                  is_http10,
-                  host_info,
-                  cl_info,
-                  te_info,
+                  ReqLineMeta {
+                    method_len,
+                    target_len,
+                    is_http10,
+                  },
+                  SlimKeys {
+                    host_info,
+                    cl_info,
+                    te_info,
+                  },
                   host_ok,
                   cold_keys_out,
                 )
@@ -8240,30 +9976,34 @@ mod simd_swar {
       };
 
       // SAFETY: `start <= eol_ptr < end`.
-      let next_pos = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
+      let next_p = match unsafe { check_relaxed_line_end_ptr(start, eol_ptr, end) } {
         Ok(np) => np,
         Err(out) => return out,
       };
       if written >= cap {
-        return RawRelaxedOut::overflow(next_pos);
+        // SAFETY: `start <= next_p`.
+        return RawRelaxedOut::overflow(unsafe { next_p.offset_from_unsigned(start) });
       }
       if !has_colon {
-        // SAFETY: `start <= eol_ptr`.
+        // SAFETY: `start <= eol_ptr < next_p`.
         let eol_at = unsafe { eol_ptr.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_NO_COLON, eol_at, next_pos);
       }
       // SAFETY: `p <= delim_ptr < eol_ptr`.
       let name_len = unsafe { delim_ptr.offset_from_unsigned(p) };
       if name_len == 0 {
-        // SAFETY: `start <= p`.
+        // SAFETY: `start <= p < next_p`.
         let ls = unsafe { p.offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_EMPTY_NAME, ls, next_pos);
       }
       // SAFETY: `name_len > 0` implies `delim_ptr > p`.
       let prev = unsafe { *delim_ptr.sub(1) };
       if prev == b' ' || prev == b'\t' {
-        // SAFETY: `start <= delim_ptr - 1`.
+        // SAFETY: `start <= delim_ptr - 1 < next_p`.
         let ws_at = unsafe { delim_ptr.sub(1).offset_from_unsigned(start) };
+        let next_pos = unsafe { next_p.offset_from_unsigned(start) };
         return RawRelaxedOut::line_err(TAG_RELAXED_WS_BEFORE_COLON, ws_at, next_pos);
       }
       // SAFETY: `delim_ptr + 1 <= eol_ptr`.
@@ -8285,21 +10025,24 @@ mod simd_swar {
           )));
       }
       written = written.wrapping_add(1);
-      // SAFETY: `next_pos <= len`.
-      p = unsafe { start.add(next_pos) };
+      p = next_p;
     }
     RawRelaxedOut::partial()
   }
 
-  /// Portable SWAR outbound header slice validator (Miri / embedded / wasm32).
-  pub(super) fn validate_outbound_swar<P: OutboundPair>(
+  /// Portable SWAR outbound header slice validator (Miri / embedded / wasm32)
+  /// while invoking `visit` on every pair in the same loop.
+  pub(super) fn validate_outbound_swar<'a, P: OutboundPair<'a>>(
     pairs: &[P],
+    mut visit: impl FnMut(&'a str, &'a [u8]),
   ) -> (Option<MalformedDetail>, usize) {
     let mut fault: Option<MalformedDetail> = None;
     let mut fields_len = 0usize;
     for pair in pairs {
+      let name_str = pair.name_str();
       let name = pair.name_bytes();
       let value = pair.value_bytes();
+      visit(name_str, value);
       fields_len = fields_len
         .saturating_add(name.len())
         .saturating_add(value.len());
@@ -8441,10 +10184,12 @@ unsafe fn validate_simple_host_simd(ptr: *const u8, len: usize, end: *const u8) 
   }
 }
 
-/// Dispatches outbound header slice validation to the active SIMD tier.
+/// Dispatches outbound header slice validation to the active SIMD tier while
+/// invoking `visit` on every pair in the same loop.
 #[inline(always)]
-fn validate_outbound_slice_dispatch<P: OutboundPair>(
+fn validate_outbound_slice_dispatch<'a, P: OutboundPair<'a>>(
   pairs: &[P],
+  visit: impl FnMut(&'a str, &'a [u8]),
 ) -> (Option<MalformedDetail>, usize) {
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
   {
@@ -8453,17 +10198,17 @@ fn validate_outbound_slice_dispatch<P: OutboundPair>(
       match simd_x86::x86_tier() {
         simd_x86::TIER_AVX512 => {
           // SAFETY: `x86_tier()` proved `avx512bw,avx512vl,bmi1,bmi2`.
-          return unsafe { simd_x86::validate_outbound_avx512(pairs) };
+          return unsafe { simd_x86::validate_outbound_avx512(pairs, visit) };
         }
         simd_x86::TIER_AVX2 => {
           // SAFETY: `x86_tier()` proved `avx2,bmi1,bmi2`.
-          return unsafe { simd_x86::validate_outbound_avx2(pairs) };
+          return unsafe { simd_x86::validate_outbound_avx2(pairs, visit) };
         }
         _ => {}
       }
     }
     // SAFETY: `target_feature = "sse2"` is guaranteed by the enclosing `cfg`.
-    unsafe { simd_x86::validate_outbound_sse2(pairs) }
+    unsafe { simd_x86::validate_outbound_sse2(pairs, visit) }
   }
   #[cfg(all(
     target_arch = "aarch64",
@@ -8473,7 +10218,7 @@ fn validate_outbound_slice_dispatch<P: OutboundPair>(
   ))]
   {
     // SAFETY: `target_feature = "neon"` is guaranteed by the enclosing `cfg`.
-    unsafe { simd_neon::validate_outbound_neon(pairs) }
+    unsafe { simd_neon::validate_outbound_neon(pairs, visit) }
   }
   #[cfg(any(
     miri,
@@ -8487,7 +10232,7 @@ fn validate_outbound_slice_dispatch<P: OutboundPair>(
     ))
   ))]
   {
-    simd_swar::validate_outbound_swar(pairs)
+    simd_swar::validate_outbound_swar(pairs, visit)
   }
 }
 
@@ -9487,11 +11232,6 @@ mod tests {
   #[test]
   fn ascii_str_and_relaxed_origin_helpers_cover_edges() {
     assert_eq!(
-      match_get_root_h11(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"),
-      Some(("GET", "/"))
-    );
-    assert_eq!(match_get_root_h11(b"GET / HTTP/1.1\r"), None);
-    assert_eq!(
       match_get_root_h11_body(b"GET / HTTP/1.1"),
       Some(("GET", "/"))
     );
@@ -9730,19 +11470,28 @@ mod tests {
     let mut name_buf = [b'x'; 80];
     let mut val_buf = [b'v'; 140];
     for nl in [1usize, 4, 15, 16, 17, 31, 32, 33, 64, 72] {
-      for vl in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130] {
+      for vl in [
+        0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130, 170,
+      ] {
+        let long_val = [b'v'; 180];
         let name = core::str::from_utf8(&name_buf[..nl]).unwrap();
-        let val = &val_buf[..vl];
+        let val = &long_val[..vl];
         let pairs = [(name, val)];
-        let (fault, wire_len) = validate_outbound_slice_bytes(&pairs);
+        let mut visited = 0usize;
+        let (fault, wire_len) = validate_outbound_slice_bytes(&pairs, |n, v| {
+          assert_eq!(n, name);
+          assert_eq!(v, val);
+          visited += 1;
+        });
+        assert_eq!(visited, 1);
         assert!(fault.is_none(), "nl={nl} vl={vl}");
         assert_eq!(wire_len, nl + vl + 4);
         assert_eq!(
-          simd_swar::validate_outbound_swar(&pairs),
+          simd_swar::validate_outbound_swar(&pairs, |_, _| {}),
           (None, nl + vl + 4)
         );
 
-        let mut out = [0u8; 256];
+        let mut out = [0u8; 320];
         let written = write_header_slice_bytes(&pairs, &mut out[..wire_len]).unwrap();
         assert_eq!(written, wire_len);
         assert_eq!(&out[..nl], name.as_bytes());
@@ -9753,17 +11502,23 @@ mod tests {
       }
     }
 
-    // HTAB in value passes; DEL / NUL fails at exact offset; bad name fails at exact offset.
+    // HTAB and obs-text (`>= 0x80`) pass; DEL / NUL fails at exact offset; bad name fails at exact offset.
     val_buf[17] = b'\t';
+    val_buf[35] = 0x80;
     val_buf[70] = b'\t';
+    val_buf[110] = 0xFF;
     let ok_pairs = [("X-Long-Header-Name-Over-16", val_buf.as_slice())];
-    assert!(validate_outbound_slice_bytes(&ok_pairs).0.is_none());
+    assert!(
+      validate_outbound_slice_bytes(&ok_pairs, |_, _| {})
+        .0
+        .is_none()
+    );
 
     for bad_pos in [0usize, 7, 15, 16, 31, 32, 63, 64, 80, 139] {
       let mut bad_val = val_buf;
       bad_val[bad_pos] = 0x7F;
       let pairs = [("X-Test", bad_val.as_slice())];
-      let (fault, _) = validate_outbound_slice_bytes(&pairs);
+      let (fault, _) = validate_outbound_slice_bytes(&pairs, |_, _| {});
       assert_eq!(fault.unwrap().offset(), bad_pos, "bad_val pos={bad_pos}");
     }
     for bad_pos in [0usize, 1, 15, 16, 31, 32, 63, 64, 79] {
@@ -9771,18 +11526,18 @@ mod tests {
       name_buf[bad_pos] = b' ';
       let bad_name = core::str::from_utf8(&name_buf).unwrap();
       let pairs = [(bad_name, "ok")];
-      let (fault, _) = validate_outbound_slice_str(&pairs);
+      let (fault, _) = validate_outbound_slice_str(&pairs, |_, _| {});
       assert_eq!(fault.unwrap().offset(), bad_pos, "bad_name pos={bad_pos}");
     }
   }
 
   #[test]
   fn fused_simd_strict_and_relaxed_match_swar_across_width_boundaries() {
-    // Exercise name lengths and value lengths straddling 16 / 32 / 64 bytes,
-    // embedded HTABs, trailing OWS, and Host / Content-Length inline validation.
+    // Exercise name lengths and value lengths straddling 16 / 32 / 64 / 128 bytes,
+    // embedded HTABs, obs-text (`>= 0x80`), trailing OWS, and Host / Content-Length.
     let mut head = [0u8; 512];
     for name_len in [1usize, 4, 14, 15, 16, 17, 31, 32, 33, 64] {
-      for val_len in [0usize, 1, 15, 16, 31, 32, 63, 64, 90] {
+      for val_len in [0usize, 1, 15, 16, 31, 32, 63, 64, 90, 170] {
         let mut pos = 0usize;
         let start_line = b"GET /v2/projects/4821/members?page=3 HTTP/1.1\r\n";
         head[pos..pos + start_line.len()].copy_from_slice(start_line);
@@ -9797,6 +11552,10 @@ mod tests {
         head[pos..pos + val_len].fill(b'v');
         if val_len > 10 {
           head[pos + 5] = b'\t';
+          head[pos + 8] = 0xE9;
+        }
+        if val_len > 140 {
+          head[pos + 135] = 0xFF;
         }
         pos += val_len;
         head[pos..pos + 4].copy_from_slice(b" \t\r\n");

@@ -2026,10 +2026,9 @@ pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, 
   let mut declared = Declared::new();
   let slice = if let Some(slice) = headers.__as_slice() {
     use crate::head::swar;
-    let prepared = slice.validate_and_measure();
     let mut host_first: Option<&[u8]> = None;
     let mut cl_first: Option<&[u8]> = None;
-    slice.for_each_pair(|name, value| {
+    let prepared = slice.validate_and_measure_with(|name, value| {
       let name_bytes = name.as_bytes();
       match name_bytes.len() {
         2 if swar::eq_ascii_te(name_bytes) => reduce_key_field_cold(&mut declared, 2, value),

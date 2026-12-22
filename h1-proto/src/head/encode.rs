@@ -117,31 +117,25 @@ impl<'a> HeaderSlice<'a> {
   /// total wire byte length of all field lines.
   #[inline]
   pub(crate) fn validate_and_measure(self) -> PreparedSlice<'a> {
+    self.validate_and_measure_with(|_, _| {})
+  }
+
+  /// Validates every `(name, value)` pair in one entered SIMD pass while
+  /// invoking `visit` on every pair in order inside the same loop, returning a
+  /// [`PreparedSlice`] with the first grammar fault and total wire length.
+  #[inline]
+  pub(crate) fn validate_and_measure_with(
+    self,
+    visit: impl FnMut(&'a str, &'a [u8]),
+  ) -> PreparedSlice<'a> {
     let (fault, fields_len) = match self.0 {
-      HeaderSliceInner::Bytes(pairs) => unchecked::validate_outbound_slice_bytes(pairs),
-      HeaderSliceInner::Str(pairs) => unchecked::validate_outbound_slice_str(pairs),
+      HeaderSliceInner::Bytes(pairs) => unchecked::validate_outbound_slice_bytes(pairs, visit),
+      HeaderSliceInner::Str(pairs) => unchecked::validate_outbound_slice_str(pairs, visit),
     };
     PreparedSlice {
       slice: self,
       fault,
       fields_len,
-    }
-  }
-
-  /// Visits every `(name, value)` pair in order using a monomorphized closure.
-  #[inline]
-  pub(crate) fn for_each_pair(self, mut f: impl FnMut(&'a str, &'a [u8])) {
-    match self.0 {
-      HeaderSliceInner::Bytes(pairs) => {
-        for &(name, value) in pairs {
-          f(name, value);
-        }
-      }
-      HeaderSliceInner::Str(pairs) => {
-        for &(name, value) in pairs {
-          f(name, value.as_bytes());
-        }
-      }
     }
   }
 }
