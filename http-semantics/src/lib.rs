@@ -44,6 +44,7 @@ extern crate std;
 // same three links resolved only because that root re-exports all three, so the
 // summary read as self-contained while depending on a list one file away.
 pub mod auth;
+pub mod coding;
 pub mod conditional;
 pub mod date;
 pub mod forwarding;
