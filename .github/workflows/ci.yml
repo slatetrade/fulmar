@@ -140,10 +140,15 @@ jobs:
       - run: cargo clippy -p websocket-proto --no-default-features --features deflate -- -D warnings
       - run: cargo clippy -p websocket-proto --no-default-features --features no-atomic -- -D warnings
       # http-semantics carries the same three tier features h1-proto and
-      # websocket-proto forward to it, so it meets the same lint wall on each.
+      # websocket-proto forward to it, so it meets the same lint wall on each,
+      # both without and with the opt-in `decompress` codec feature.
       - run: cargo clippy -p http-semantics --no-default-features -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features no-atomic -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features decompress -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features alloc,decompress -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features no-atomic,decompress -- -D warnings
+      - run: cargo clippy -p http-semantics --features decompress -- -D warnings
       # formdata-proto forwards the same three tiers to http-semantics, and
       # carries the same lint wall.
       - run: cargo clippy -p formdata-proto --no-default-features -- -D warnings
@@ -480,9 +485,20 @@ jobs:
       # The `no-atomic` tier on the core that motivates it, mirroring the two
       # crates that forward this feature down to it.
       - run: cargo check -p http-semantics --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      # `decompress` stays pure `no_std + no_alloc + no-atomic` on every target,
+      # and layers cleanly onto `alloc` and `no-atomic` heap tiers.
+      - run: cargo check -p http-semantics --no-default-features --features decompress --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features decompress --target thumbv6m-none-eabi
+      - run: cargo check -p http-semantics --no-default-features --features decompress --target wasm32-unknown-unknown
+      - run: cargo check -p http-semantics --no-default-features --features alloc,decompress --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features alloc,decompress --target wasm32-unknown-unknown
+      - run: cargo check -p http-semantics --no-default-features --features no-atomic,decompress --target thumbv6m-none-eabi
       # Bare tier on the host (x86_64), the same reason as h1-proto below: a
       # cross-compiled target cannot execute tests in CI without QEMU.
       - run: cargo test -p http-semantics --no-default-features
+      - run: cargo test -p http-semantics --no-default-features --features decompress
+      - run: cargo test -p http-semantics --no-default-features --features alloc,decompress
+      - run: cargo test -p http-semantics --no-default-features --features no-atomic,decompress
       # formdata-proto bare tier: no std, no alloc, on the same targets and for
       # the same reasons as http-semantics, the crate its framer comes from.
       - run: cargo check -p formdata-proto --no-default-features --target thumbv7em-none-eabihf
@@ -546,6 +562,7 @@ jobs:
       - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace --target thumbv7em-none-eabihf
       - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,alloc --target wasm32-unknown-unknown
       - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,decompress --target thumbv6m-none-eabi
 
   # Pure crates only: the driver crates do real socket IO, which miri cannot
   # interpret (and their unsafe surface is empty regardless).

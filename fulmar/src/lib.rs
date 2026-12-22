@@ -125,6 +125,34 @@ mod tests {
   #[test]
   fn reexports_http_semantics() {
     assert_eq!(crate::proto::http_semantics::status::Status::Ok.code(), 200);
+    let stack = crate::proto::http_semantics::coding::parse_content_encoding(
+      [b"gzip".as_slice()],
+      crate::proto::http_semantics::coding::DEFAULT_MAX_CODING_STACK,
+    )
+    .expect("valid Content-Encoding");
+    assert_eq!(
+      stack.decode_order(),
+      &[crate::proto::http_semantics::coding::Coding::Gzip]
+    );
+  }
+
+  #[cfg(all(feature = "http-semantics", feature = "decompress"))]
+  #[test]
+  fn reexports_http_semantics_decompress() {
+    use crate::proto::http_semantics::coding::{
+      Coding, DecompressLimits, Decompressor, StepStatus, WINDOW_SIZE,
+    };
+
+    let mut window = [0u8; WINDOW_SIZE];
+    let mut decomp =
+      Decompressor::with_window(Coding::Identity, &mut window, DecompressLimits::new());
+    let mut out = [0u8; 16];
+    let step = decomp.feed(b"fulmar", &mut out).expect("feed");
+    assert_eq!(&out[..step.written()], b"fulmar");
+    assert_eq!(
+      decomp.finish(&mut out).expect("finish").status(),
+      StepStatus::Done
+    );
   }
 
   #[cfg(feature = "h1-proto")]

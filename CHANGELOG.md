@@ -1,5 +1,21 @@
 # UNRELEASED
 
+## `http-semantics` — bounded response decompression
+
+`http_semantics::coding` reads `Content-Encoding`, plans what to do with a response body, and
+decodes `gzip` and `deflate` within fixed limits. It has no I/O and needs no heap.
+
+### Added
+
+- **Planning, always available:** `parse_content_encoding`, `ResponseCodingPlan` and
+  `ResponseAction`. A 206 stays encoded by default, and a response that ends with its header
+  section is never decoded.
+- **Decoding, behind the new feature `decompress`:** `Decompressor`, over a window of 32 KiB that
+  the caller supplies or the heap provides. It checks every gzip and zlib checksum and length.
+- **Limits, always on:** 16 MiB of output, 64 KiB of gzip header, one coding for each response, and
+  compressed input of at most 16 times the output plus 128 KiB. A limit on the expansion ratio is
+  optional. The verdict does not depend on how the input or the output is split.
+
 ## `uri-proto` — RFC 3986 §6.2 & RFC 9110 §4.2.3 normalisation and streaming `eq_normalized`
 
 `uri-proto` now provides RFC 3986 §6.2 syntax/scheme normalisation, RFC 9110 §4.2.3 / RFC 6455 §3 HTTP(S)/WS(S) normalisation, and zero-allocation streaming equivalence across `no_std`, `no-atomic`, `alloc`, and `std` feature tiers.
