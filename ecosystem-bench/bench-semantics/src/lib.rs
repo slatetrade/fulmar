@@ -25,7 +25,7 @@ use http_semantics::{
 
 pub fn crate_versions() -> BTreeMap<&'static str, &'static str> {
   let mut m = BTreeMap::new();
-  m.insert("http-semantics", "workspace");
+  m.insert("http-semantics", "workspace (std+memspan)");
   m.insert("mime", "0.3.18");
   m.insert("mediatype", "0.23.0");
   m.insert("httpdate", "1.0.4");

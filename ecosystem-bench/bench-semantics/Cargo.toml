@@ -9,7 +9,7 @@ description = "Isolated Suite 4 HTTP semantics benchmark harness (http-semantics
 
 [dependencies]
 bench-common = { path = "../bench-common" }
-http-semantics = { path = "../../http-semantics", default-features = false, features = ["std"] }
+http-semantics = { path = "../../http-semantics", default-features = false, features = ["std", "memspan"] }
 mime = "0.3.18"
 mediatype = "0.23.0"
 httpdate = "1.0.4"
