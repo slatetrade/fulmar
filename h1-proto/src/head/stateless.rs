@@ -1635,6 +1635,9 @@ fn parse_target_relaxed(bytes: &[u8], at: usize) -> Result<Target<'_>, H1Error> 
     return Ok(Target::Asterisk);
   }
   if let Some((scheme, after_scheme)) = split_scheme(target) {
+    if scheme.is_empty() {
+      return Err(malformed(at, "invalid absolute-form request-target"));
+    }
     let authority_at = at.saturating_add(scheme.len()).saturating_add(3);
     let Some((authority, _rest)) = split_authority(after_scheme) else {
       return Err(malformed(

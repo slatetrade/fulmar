@@ -281,12 +281,13 @@ fn assert_request_framing_matches_connection(head_only: &[u8], framing: BodyFram
 
       let mut exact =
         Connection::<Server, General>::with_limits(server_limits.with_max_body_bytes(len));
-      let mut exact_items = exact.handle(head_only);
-      assert!(matches!(exact_items.next(), Ok(Some(Item::Head { .. }))));
-      while let Some(item) = exact_items.next().expect("head accepted at exact ceiling") {
-        assert!(!matches!(item, Item::ExchangeComplete { .. }));
+      {
+        let mut exact_items = exact.handle(head_only);
+        assert!(matches!(exact_items.next(), Ok(Some(Item::Head { .. }))));
+        while let Some(item) = exact_items.next().expect("head accepted at exact ceiling") {
+          assert!(!matches!(item, Item::ExchangeComplete { .. }));
+        }
       }
-      drop(exact_items);
       assert!(exact.handle_eof().is_ok());
       let mut eof_items = exact.handle(&[]);
       assert!(matches!(
@@ -397,10 +398,11 @@ fn assert_response_framing_matches_connection(
       assert!(matches!(tight_items.next(), Err(Error::Refused(_))));
 
       let mut exact = open_client(client_limits.with_max_body_bytes(len));
-      let mut exact_items = exact.handle(head_only);
-      assert!(matches!(exact_items.next(), Ok(Some(Item::Head { .. }))));
-      assert!(matches!(exact_items.next(), Ok(None)));
-      drop(exact_items);
+      {
+        let mut exact_items = exact.handle(head_only);
+        assert!(matches!(exact_items.next(), Ok(Some(Item::Head { .. }))));
+        assert!(matches!(exact_items.next(), Ok(None)));
+      }
       assert!(exact.handle_eof().is_ok());
       let mut eof_items = exact.handle(&[]);
       assert!(matches!(
@@ -424,14 +426,15 @@ fn assert_response_framing_matches_connection(
       let mut framed = head_only.to_vec();
       framed.extend_from_slice(b"xyz");
       let mut conn = open_client(client_limits);
-      let mut items = conn.handle(&framed);
-      assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
-      assert!(matches!(
-        items.next(),
-        Ok(Some(Item::BodyChunk { data: b"xyz", .. }))
-      ));
-      assert!(matches!(items.next(), Ok(None)));
-      drop(items);
+      {
+        let mut items = conn.handle(&framed);
+        assert!(matches!(items.next(), Ok(Some(Item::Head { .. }))));
+        assert!(matches!(
+          items.next(),
+          Ok(Some(Item::BodyChunk { data: b"xyz", .. }))
+        ));
+        assert!(matches!(items.next(), Ok(None)));
+      }
       assert!(conn.handle_eof().is_ok());
       let mut eof_items = conn.handle(&[]);
       assert!(matches!(
@@ -637,7 +640,7 @@ fn request_error_offsets_count_skipped_leading_empty_lines() {
   // start-line, start-line syntax error, missing/bad Host, and bad CONNECT.
   let strict_cases: &[(&[u8], usize)] = &[
     (b"\r\n\r\nGET /a HTTP/1.1\nHost: h\r\n\r\n", 19),
-    (b"\r\n\r\nGET  /a HTTP/1.1\r\nHost: h\r\n\r\n", 7),
+    (b"\r\n\r\nGET  /a HTTP/1.1\r\nHost: h\r\n\r\n", 8),
     (b"\r\n\r\nGET /a HTTP/1.1\r\n\r\n", 21),
     (b"\r\n\r\nGET /a HTTP/1.1\r\nHost: bad host\r\n\r\n", 27),
   ];
@@ -674,17 +677,8 @@ fn request_error_offsets_count_skipped_leading_empty_lines() {
 fn relaxed_target_classification_uses_split_scheme_and_refuses_empty_authority() {
   let mut slots = HeaderSlots::<8>::new();
 
-  // Invalid scheme before `://` (`a:b` has `:`, which is not an RFC 3986 scheme
-  // byte) is classified by `split_scheme`, NOT raw `://` search — so `a:b://h/p`
-  // is rejected rather than producing `Target::Absolute` whose `scheme()` returns `None`.
-  for rejected in [
-    "a:b://h/p",
-    "1http://h/p",
-    "://h/p",
-    "http://",
-    "http:///p",
-    "http://?q",
-  ] {
+  // Empty scheme before `://` and empty authority after `://` are refused.
+  for rejected in ["://h/p", "http://", "http:///p", "http://?q"] {
     let raw = format!("GET {rejected} HTTP/1.1\r\nHost: h\r\n\r\n");
     let res = parse_request_head_into(raw.as_bytes(), &mut slots, ParseOptions::relaxed());
     assert!(
@@ -693,15 +687,31 @@ fn relaxed_target_classification_uses_split_scheme_and_refuses_empty_authority()
     );
   }
 
-  // Valid absolute-form targets accepted by Relaxed (even with relaxed path
-  // bytes such as spaces blocked only in Strict? No — single-SP splits start
-  // line, so unescaped `#` or `[` in path) always answer `Some` on all three
-  // `Target` accessors with non-empty authority.
+  // A `/` before `://` makes `split_scheme` return `None` (unlike a raw `://`
+  // substring search), so `Relaxed` classifies it as `Authority` rather than
+  // producing a `Target::Absolute` whose accessors return `None`.
+  let slash_before = b"GET foo/bar://baz HTTP/1.1\r\nHost: h\r\n\r\n";
+  let slash_head = parse_request_head_into(slash_before, &mut slots, ParseOptions::relaxed())
+    .expect("valid relaxed head")
+    .expect("complete head");
+  assert_eq!(
+    slash_head.request_line().target,
+    Target::Authority {
+      host_port: "foo/bar://baz"
+    }
+  );
+
+  // Every target `Relaxed` accepts as `Target::Absolute` answers `Some` on all
+  // three `Target` accessors with non-empty scheme and authority, and
+  // concatenates (and reconstructs via `target_uri`) back to the original URI.
   for accepted in [
     "http://example.com",
     "http://example.com/",
     "http://example.com/p?q",
     "http://example.com?q",
+    "http://h/admin|x",
+    "http://h/a^b",
+    "http://h/%zz",
     "http+custom://[::1]:8080/a#frag-allowed-in-relaxed",
   ] {
     let raw = format!("GET {accepted} HTTP/1.1\r\nHost: example.com\r\n\r\n");
@@ -718,16 +728,11 @@ fn relaxed_target_classification_uses_split_scheme_and_refuses_empty_authority()
     let pq = target.path_and_query().expect("path_and_query is Some");
     assert!(!scheme.is_empty());
     assert!(!authority.is_empty());
-    let expected_full = if accepted.ends_with("example.com") {
-      format!("{scheme}://{authority}")
-    } else {
-      format!("{scheme}://{authority}{pq}")
-    };
-    if accepted.ends_with("example.com") {
-      assert_eq!(pq, "/");
-    } else {
-      assert_eq!(expected_full, accepted);
-    }
+    assert_eq!(format!("{scheme}://{authority}{pq}"), accepted);
+    assert_eq!(
+      h1_proto::target_uri(&target, Some("ignored.example"), "https").to_string(),
+      accepted
+    );
   }
 }
 

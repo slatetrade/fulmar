@@ -19,12 +19,7 @@ fn check_target_invariants(target: Target<'_>) {
       .expect("Target::Absolute has path_and_query");
     assert!(!scheme.is_empty());
     assert!(!authority.is_empty());
-    let expected = if uri.ends_with(authority) && pq == "/" {
-      format!("{scheme}://{authority}")
-    } else {
-      format!("{scheme}://{authority}{pq}")
-    };
-    assert_eq!(expected, uri);
+    assert_eq!(format!("{scheme}://{authority}{pq}"), uri);
   }
 }
 
@@ -80,7 +75,9 @@ fuzz_target!(|data: &[u8]| {
             ..
           })) => {
             assert_eq!(items.consumed(), head.consumed());
-            assert_eq!(req, head.request_line());
+            assert_eq!(req.method, head.request_line().method);
+            assert_eq!(req.target, head.request_line().target);
+            assert_eq!(req.version, head.request_line().version);
           }
           other => panic!("Connection disagreed with Strict request head: {other:?}"),
         }
