@@ -28,7 +28,8 @@ use super::{
   status_line::{StatusLine, parse_code, parse_status_line_body},
   swar::{self, Scan, WithScan},
   unchecked::{
-    self, BoundSpans, BoundSpansIter, EmptyLineOutcome, FinishedHead, HeadSpanWriter,
+    self, BoundSpans, BoundSpansIter, EmptyLineOutcome, FinishedHead, FusedRelaxedRequest,
+    FusedRelaxedResponse, FusedStrictRequest, FusedStrictResponse, HeadSpanWriter,
     MAX_SLOT_HEAD_BYTES, RelaxedOriginH11, RelaxedSpanWriter, RelaxedStep, SpanStorage,
     StrictStopKind,
   },
@@ -127,22 +128,10 @@ impl<const N: usize> HeaderSlots<N> {
     )
   }
 
-  /// Begins a transactional bounded relaxed scan into this slot buffer.
+  /// Borrows the underlying span storage for fused SIMD head parsing.
   #[inline(always)]
-  pub(crate) fn begin_write_relaxed<'a, 's>(
-    &'s mut self,
-    region: &'a [u8],
-    max_head_bytes: usize,
-    start_pos: usize,
-    max_headers: usize,
-  ) -> RelaxedSpanWriter<'a, 's, N> {
-    RelaxedSpanWriter::new(
-      &mut self.storage,
-      region,
-      max_head_bytes,
-      start_pos,
-      max_headers,
-    )
+  fn storage_mut(&mut self) -> &mut SpanStorage<N> {
+    &mut self.storage
   }
 
   /// Returns an empty [`BoundSpans`] borrowing this cleared slot buffer.
@@ -896,102 +885,19 @@ fn finish_invalid_strict_line<T>(
   }
 }
 
-/// Single-pass fast parser for standard HTTP/1.x origin-form request lines
-/// (`GET`/`POST`/`HEAD`/`PUT`/`DELETE` + ASCII `origin-form` + `HTTP/1.1` or
-/// `HTTP/1.0` + `CRLF`).
-///
-/// Returns `(start_line_end, RequestLine)` in one pass without a separate CRLF
-/// delimitation scan; falls back to `None` on non-origin targets, percent-
-/// escapes, other methods, partial inputs, or malformed lines so callers keep
-/// exact error precedence.
+/// Clamps `region` to `min(max_head_bytes, MAX_SLOT_HEAD_BYTES)` for cold
+/// error-deferral handlers.
 #[inline(always)]
-fn try_parse_fast_request_line(bounded: &[u8]) -> Option<(usize, RequestLine<'_>)> {
-  if let Some((method, path_and_query)) = unchecked::match_get_root_h11(bounded) {
-    return Some((
-      16,
-      RequestLine {
-        method,
-        target: Target::Origin { path_and_query },
-        version: Version::Http11,
-      },
-    ));
-  }
-  let (method, after_method) = unchecked::strip_common_method(bounded)?;
-  let unchecked::StrictOriginScan::Prefix(prefix) =
-    unchecked::scan_strict_origin_fast(after_method)
-  else {
-    return None;
-  };
-  let stop = prefix.stop();
-  let tail = after_method.get(stop..)?;
-  let version = if tail.starts_with(b" HTTP/1.1\r\n") {
-    Version::Http11
-  } else if tail.starts_with(b" HTTP/1.0\r\n") {
-    Version::Http10
-  } else {
-    return None;
-  };
-  let start_line_end = method
-    .len()
-    .wrapping_add(1)
-    .wrapping_add(stop)
-    .wrapping_add(11);
-  Some((
-    start_line_end,
-    RequestLine {
-      method,
-      target: Target::Origin {
-        path_and_query: prefix.as_str(),
-      },
-      version,
-    },
-  ))
+fn bounded_slice(region: &[u8], max_head_bytes: usize) -> &[u8] {
+  let limit = region.len().min(max_head_bytes).min(MAX_SLOT_HEAD_BYTES);
+  region.get(..limit).unwrap_or(region)
 }
 
-/// Folds only the framing/host key fields needed by stateless strict request
-/// parsing when the start line is already known not to be `CONNECT`.
-#[inline(always)]
-fn record_stateless_req_key_field(name: &[u8], span: FieldSpan, key: &mut KeyFields) {
-  match name.len() {
-    4 if swar::eq_ascii_host(name) => {
-      key.host.get_or_insert(span);
-      key.host_count = key.host_count.saturating_add(1);
-    }
-    14 if swar::eq_ascii_content_length(name) => {
-      key.content_length.get_or_insert(span);
-      key.content_length_count = key.content_length_count.saturating_add(1);
-    }
-    17 if swar::eq_ascii_transfer_encoding(name) => {
-      key.transfer_encoding.get_or_insert(span);
-      key.transfer_encoding_count = key.transfer_encoding_count.saturating_add(1);
-    }
-    _ => {}
-  }
-}
-
-/// Folds only `Content-Length` and `Transfer-Encoding` for stateless strict
-/// `200 OK` responses outside a `CONNECT` exchange.
-#[inline(always)]
-fn record_stateless_resp_key_field(name: &[u8], span: FieldSpan, key: &mut KeyFields) {
-  match name.len() {
-    14 if swar::eq_ascii_content_length(name) => {
-      key.content_length.get_or_insert(span);
-      key.content_length_count = key.content_length_count.saturating_add(1);
-    }
-    17 if swar::eq_ascii_transfer_encoding(name) => {
-      key.transfer_encoding.get_or_insert(span);
-      key.transfer_encoding_count = key.transfer_encoding_count.saturating_add(1);
-    }
-    _ => {}
-  }
-}
-
-/// Outcome of scanning a complete head block in strict mode.
+/// Outcome of scanning a complete head block in strict mode (slow fallback).
 struct ScannedStrict<'a, 's, const N: usize> {
   finished: FinishedHead<'a, 's, N>,
   start_line_end: usize,
   fast_start_line: bool,
-  parsed_request_line: Option<RequestLine<'a>>,
   key: KeyFields,
 }
 
@@ -1000,7 +906,7 @@ struct ScannedStrict<'a, 's, const N: usize> {
 /// its name/prefix and scans all remaining lines inside its own non-nested
 /// SIMD dispatch, keeping the short-line hot loop depth-1 with zero non-exit
 /// calls and avoiding nested SIMD stack frames.
-struct FinishLongStrict<'a, 's, const N: usize, const IS_RESPONSE: bool> {
+struct FinishLongStrict<'a, 's, const N: usize> {
   writer: HeadSpanWriter<'a, 's, N>,
   key: KeyFields,
   region_len: usize,
@@ -1008,13 +914,9 @@ struct FinishLongStrict<'a, 's, const N: usize, const IS_RESPONSE: bool> {
   max_headers: usize,
   start_line_end: usize,
   fast_start_line: bool,
-  parsed_request_line: Option<RequestLine<'a>>,
-  track_connection: bool,
 }
 
-impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
-  for FinishLongStrict<'a, 's, N, IS_RESPONSE>
-{
+impl<'a, 's, const N: usize> WithScan for FinishLongStrict<'a, 's, N> {
   type Output = Result<Option<ScannedStrict<'a, 's, N>>, H1Error>;
 
   #[cfg_attr(not(debug_assertions), inline(always))]
@@ -1026,8 +928,6 @@ impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
     let max_headers = self.max_headers;
     let start_line_end = self.start_line_end;
     let fast_start_line = self.fast_start_line;
-    let parsed_request_line = self.parsed_request_line;
-    let track_connection = self.track_connection;
 
     let Some(field) = writer.finish_strict_long_value(scan) else {
       if writer.is_partial_stop() {
@@ -1047,13 +947,7 @@ impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
       );
     };
     let span = FieldSpan::from_bounded(field.value_at, field.value.len());
-    if !IS_RESPONSE && parsed_request_line.is_some() {
-      record_stateless_req_key_field(field.name, span, &mut key);
-    } else if IS_RESPONSE && fast_start_line && !track_connection {
-      record_stateless_resp_key_field(field.name, span, &mut key);
-    } else {
-      record_key_field(field.name, field.value, span, &mut key);
-    }
+    record_key_field(field.name, field.value, span, &mut key);
 
     while let Some(first) = writer.peek() {
       if first == b'\r' {
@@ -1063,7 +957,6 @@ impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
               finished,
               start_line_end,
               fast_start_line,
-              parsed_request_line,
               key,
             }));
           }
@@ -1098,13 +991,7 @@ impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
         );
       };
       let span = FieldSpan::from_bounded(field.value_at, field.value.len());
-      if !IS_RESPONSE && parsed_request_line.is_some() {
-        record_stateless_req_key_field(field.name, span, &mut key);
-      } else if IS_RESPONSE && fast_start_line && !track_connection {
-        record_stateless_resp_key_field(field.name, span, &mut key);
-      } else {
-        record_key_field(field.name, field.value, span, &mut key);
-      }
+      record_key_field(field.name, field.value, span, &mut key);
     }
 
     if region_len >= max_head_bytes {
@@ -1117,14 +1004,14 @@ impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
 
 #[cold]
 #[inline(never)]
-fn finish_long_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
-  state: FinishLongStrict<'a, 's, N, IS_RESPONSE>,
+fn finish_long_head_strict<'a, 's, const N: usize>(
+  state: FinishLongStrict<'a, 's, N>,
 ) -> Result<Option<ScannedStrict<'a, 's, N>>, H1Error> {
   swar::dispatch(state)
 }
 
-/// Exit outcome of the short-line strict fast pass before any non-nested cold
-/// long-value continuation runs.
+/// Exit outcome of the short-line strict fallback pass before any non-nested
+/// cold long-value continuation runs.
 enum StrictFastExit<'a, 's, const N: usize> {
   Done(Result<Option<ScannedStrict<'a, 's, N>>, H1Error>),
   Long {
@@ -1132,29 +1019,23 @@ enum StrictFastExit<'a, 's, const N: usize> {
     key: KeyFields,
     start_line_end: usize,
     fast_start_line: bool,
-    parsed_request_line: Option<RequestLine<'a>>,
   },
 }
 
-/// Single-pass strict head scan: advances one cursor across the remaining head
-/// buffer inside a single entered SIMD region, reading every header byte at
-/// most once (`skip_tchar` for field names, `skip_field_content` to validate
-/// field values and locate `\r\n` simultaneously), records compact spans via
-/// `HeadSpanWriter`, and folds `KeyFields`. Leaves `slots.len == 0` until the
-/// caller commits after semantic validation.
+/// General strict head scan fallback for non-fast start lines (`CONNECT`,
+/// `OPTIONS`, `PATCH`, `%XX` targets, non-`200 OK` responses, `ResponseContext::Connect`,
+/// and malformed/partial start lines).
 fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
   region: &'a [u8],
-  slots: &'s mut HeaderSlots<N>,
+  storage: &'s mut SpanStorage<N>,
   max_head_bytes: usize,
   max_headers: usize,
-  track_connection: bool,
 ) -> Result<Option<ScannedStrict<'a, 's, N>>, H1Error> {
   struct ScanHeadStrict<'a, 's, const N: usize, const IS_RESPONSE: bool> {
     region: &'a [u8],
-    slots: &'s mut HeaderSlots<N>,
+    storage: &'s mut SpanStorage<N>,
     max_head_bytes: usize,
     max_headers: usize,
-    track_connection: bool,
   }
 
   impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
@@ -1165,24 +1046,20 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let region = self.region;
-      let slots = self.slots;
+      let storage = self.storage;
       let max_head_bytes = self.max_head_bytes;
       let max_headers = self.max_headers.min(N);
-      let track_connection = self.track_connection;
-      let limit = region.len().min(max_head_bytes).min(MAX_SLOT_HEAD_BYTES);
-      let bounded = region.get(..limit).unwrap_or(region);
+      let bounded = bounded_slice(region, max_head_bytes);
 
-      let (start_line_end, fast_start_line, parsed_request_line) =
+      let (start_line_end, fast_start_line) =
         if IS_RESPONSE && bounded.starts_with(b"HTTP/1.1 200 OK\r\n") {
-          (17, true, None)
-        } else if !IS_RESPONSE && let Some((end, rl)) = try_parse_fast_request_line(bounded) {
-          (end, true, Some(rl))
+          (17, true)
         } else {
           match delimit_line_scan(scan, bounded) {
             LineEnd::Crlf { body: [], .. } => {
               return StrictFastExit::Done(Err(malformed(0, "head begins with an empty line")));
             }
-            LineEnd::Crlf { end, .. } => (end, false, None),
+            LineEnd::Crlf { end, .. } => (end, false),
             LineEnd::Partial => {
               return StrictFastExit::Done(if region.len() >= max_head_bytes {
                 Err(H1Error::RequestLineTooLong(max_head_bytes))
@@ -1194,10 +1071,9 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
           }
         };
 
-      let mut writer = slots.begin_write(region, max_head_bytes, start_line_end, max_headers);
+      let mut writer =
+        HeadSpanWriter::new(storage, region, max_head_bytes, start_line_end, max_headers);
       let mut key = KeyFields::default();
-      let slim_req_keys = !IS_RESPONSE && parsed_request_line.is_some();
-      let slim_resp_keys = IS_RESPONSE && fast_start_line && !track_connection;
 
       while let Some(first) = writer.peek() {
         if first == b'\r' {
@@ -1207,7 +1083,6 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
                 finished,
                 start_line_end,
                 fast_start_line,
-                parsed_request_line,
                 key,
               })));
             }
@@ -1237,7 +1112,6 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
               key,
               start_line_end,
               fast_start_line,
-              parsed_request_line,
             };
           }
           if writer.is_partial_stop() {
@@ -1253,13 +1127,7 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
           ));
         };
         let span = FieldSpan::from_bounded(field.value_at, field.value.len());
-        if slim_req_keys {
-          record_stateless_req_key_field(field.name, span, &mut key);
-        } else if slim_resp_keys {
-          record_stateless_resp_key_field(field.name, span, &mut key);
-        } else {
-          record_key_field(field.name, field.value, span, &mut key);
-        }
+        record_key_field(field.name, field.value, span, &mut key);
       }
 
       StrictFastExit::Done(if region.len() >= max_head_bytes {
@@ -1270,18 +1138,12 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
     }
   }
 
-  let task = ScanHeadStrict::<N, IS_RESPONSE> {
+  let exit = swar::dispatch(ScanHeadStrict::<N, IS_RESPONSE> {
     region,
-    slots,
+    storage,
     max_head_bytes,
     max_headers,
-    track_connection,
-  };
-  let exit = if region.len().min(max_head_bytes) < 192 {
-    swar::dispatch_swar(task)
-  } else {
-    swar::dispatch(task)
-  };
+  });
   match exit {
     StrictFastExit::Done(res) => res,
     StrictFastExit::Long {
@@ -1289,8 +1151,7 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
       key,
       start_line_end,
       fast_start_line,
-      parsed_request_line,
-    } => finish_long_head_strict::<N, IS_RESPONSE>(FinishLongStrict {
+    } => finish_long_head_strict::<N>(FinishLongStrict {
       writer,
       key,
       region_len: region.len(),
@@ -1298,10 +1159,85 @@ fn scan_head_strict<'a, 's, const N: usize, const IS_RESPONSE: bool>(
       max_headers: max_headers.min(N),
       start_line_end,
       fast_start_line,
-      parsed_request_line,
-      track_connection,
     }),
   }
+}
+
+/// Cold semantic validation continuation for a fused strict request head that
+/// carried `Transfer-Encoding`, repeated/non-plain `Content-Length`, or
+/// missing/repeated/IPv6/`%XX`/invalid `Host`.
+#[cold]
+#[inline(never)]
+fn finish_strict_request_validate<'a, 's, const N: usize>(
+  skip: usize,
+  finished: FinishedHead<'a, 's, N>,
+  start_line_end: usize,
+  request_line: RequestLine<'a>,
+  key: KeyFields,
+) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
+  let block = finished.block();
+  let populated = finished.as_bound_spans();
+  validate_stateless_origin_request_with(
+    request_line.version,
+    start_line_end,
+    &key,
+    |span| span.value_in(block),
+    || populated.matching(b"transfer-encoding"),
+    || populated.matching(b"content-length"),
+  )?;
+  let consumed = skip.saturating_add(block.len());
+  let fields = finished.commit();
+  Ok(Some(ParsedRequestHead {
+    consumed,
+    request_line,
+    fields,
+  }))
+}
+
+/// Cold fallback for strict request heads whose start line did not match the
+/// fused SIMD origin-form fast path.
+#[cold]
+#[inline(never)]
+fn parse_request_head_strict_slow<'a, 's, const N: usize>(
+  skip: usize,
+  region: &'a [u8],
+  storage: &'s mut SpanStorage<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
+  let max_headers = options.max_headers.min(N);
+  let Some(scanned) =
+    scan_head_strict::<N, false>(region, storage, options.max_head_bytes, max_headers)?
+  else {
+    return Ok(None);
+  };
+
+  let block = scanned.finished.block();
+  let start_line_end = scanned.start_line_end;
+  let populated = scanned.finished.as_bound_spans();
+  let request_line = parse_request_line_body(
+    block
+      .get(..start_line_end.saturating_sub(2))
+      .unwrap_or_default(),
+  )?;
+  let (framing, _directives) = validate_request_with(
+    &request_line,
+    start_line_end,
+    &scanned.key,
+    |span| span.value_in(block),
+    || populated.matching(b"transfer-encoding"),
+    || populated.matching(b"content-length"),
+  )?;
+  if request_line.method == CONNECT {
+    check_connect_request_head(&request_line, framing, &scanned.key)?;
+  }
+
+  let consumed = skip.saturating_add(block.len());
+  let fields = scanned.finished.commit();
+  Ok(Some(ParsedRequestHead {
+    consumed,
+    request_line,
+    fields,
+  }))
 }
 
 /// Strict request-head implementation backing [`parse_request_head_into`].
@@ -1313,74 +1249,103 @@ fn parse_request_head_strict<'a, 's, const N: usize>(
   let (skip, region) = skip_leading_empty_lines_capped(input, options.leading_empty_lines)?;
   let max_headers = options.max_headers.min(N);
 
-  let Some(scanned) =
-    scan_head_strict::<N, false>(region, slots, options.max_head_bytes, max_headers, true)?
-  else {
-    return Ok(None);
-  };
-
-  let block = scanned.finished.block();
-  let start_line_end = scanned.start_line_end;
-  let populated = scanned.finished.as_bound_spans();
-  let request_line = if let Some(request_line) = scanned.parsed_request_line {
-    validate_stateless_origin_request_with(
-      request_line.version,
+  match unchecked::parse_stateless_strict_request_fused(
+    region,
+    slots.storage_mut(),
+    options.max_head_bytes,
+    max_headers,
+  ) {
+    FusedStrictRequest::Done {
+      consumed,
+      request_line,
+      fields,
+    } => Ok(Some(ParsedRequestHead {
+      consumed: skip.saturating_add(consumed),
+      request_line,
+      fields,
+    })),
+    FusedStrictRequest::NeedsValidate {
+      finished,
       start_line_end,
-      &scanned.key,
-      |span| span.value_in(block),
-      || populated.matching(b"transfer-encoding"),
-      || populated.matching(b"content-length"),
-    )?;
-    request_line
-  } else {
-    let request_line = parse_request_line_body(
-      block
-        .get(..start_line_end.saturating_sub(2))
-        .unwrap_or_default(),
-    )?;
-    let (framing, _directives) = validate_request_with(
-      &request_line,
-      start_line_end,
-      &scanned.key,
-      |span| span.value_in(block),
-      || populated.matching(b"transfer-encoding"),
-      || populated.matching(b"content-length"),
-    )?;
-    if request_line.method == CONNECT {
-      check_connect_request_head(&request_line, framing, &scanned.key)?;
+      request_line,
+      key,
+    } => finish_strict_request_validate(skip, finished, start_line_end, request_line, key),
+    FusedStrictRequest::Partial => {
+      if region.len() >= options.max_head_bytes {
+        Err(H1Error::HeadTooLarge(options.max_head_bytes))
+      } else {
+        Ok(None)
+      }
     }
-    request_line
-  };
+    FusedStrictRequest::BareCrLf(at) => Err(malformed(at, BARE_CR_OR_LF)),
+    FusedStrictRequest::Overflow { at } => finish_overflow_head(
+      bounded_slice(region, options.max_head_bytes),
+      region.len(),
+      options.max_head_bytes,
+      at,
+      max_headers,
+    ),
+    FusedStrictRequest::StrictErr {
+      stop_at,
+      stop_kind,
+      first,
+    } => finish_invalid_strict_line(
+      bounded_slice(region, options.max_head_bytes),
+      region.len(),
+      options.max_head_bytes,
+      stop_at,
+      stop_kind,
+      first,
+    ),
+    FusedStrictRequest::Fallback(storage) => {
+      parse_request_head_strict_slow(skip, region, storage, options)
+    }
+  }
+}
 
-  let consumed = skip.saturating_add(block.len());
-  let fields = scanned.finished.commit();
-  Ok(Some(ParsedRequestHead {
+/// Cold semantic validation continuation for a fused strict `HTTP/1.1 200 OK`
+/// response head needing full `Content-Length` / `Transfer-Encoding` checks.
+#[cold]
+#[inline(never)]
+fn finish_strict_response_validate<'a, 's, const N: usize>(
+  finished: FinishedHead<'a, 's, N>,
+  status_line: StatusLine<'a>,
+  key: KeyFields,
+  req_method_head: bool,
+) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
+  let block = finished.block();
+  let populated = finished.as_bound_spans();
+  let _ = check_response_head_with(
+    &status_line,
+    &key,
+    req_method_head,
+    false,
+    |span| span.value_in(block),
+    || populated.matching(b"content-length"),
+  )?;
+  let consumed = block.len();
+  let fields = finished.commit();
+  Ok(Some(ParsedResponseHead {
     consumed,
-    request_line,
+    status_line,
     fields,
   }))
 }
 
-/// Strict response-head implementation backing [`parse_response_head_into`].
-fn parse_response_head_strict<'a, 's, const N: usize>(
+/// Cold fallback for strict response heads that are not `HTTP/1.1 200 OK` or
+/// use `ResponseContext::Connect`.
+#[cold]
+#[inline(never)]
+fn parse_response_head_strict_slow<'a, 's, const N: usize>(
   input: &'a [u8],
-  slots: &'s mut HeaderSlots<N>,
+  storage: &'s mut SpanStorage<N>,
   options: ParseOptions,
+  req_method_head: bool,
+  req_connect: bool,
 ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
   let max_headers = options.max_headers.min(N);
-  let (req_method_head, req_connect) = match options.response_context {
-    ResponseContext::Ordinary => (false, false),
-    ResponseContext::Head => (true, false),
-    ResponseContext::Connect => (false, true),
-  };
-
-  let Some(scanned) = scan_head_strict::<N, true>(
-    input,
-    slots,
-    options.max_head_bytes,
-    max_headers,
-    req_connect,
-  )?
+  let Some(scanned) =
+    scan_head_strict::<N, true>(input, storage, options.max_head_bytes, max_headers)?
   else {
     return Ok(None);
   };
@@ -1436,12 +1401,87 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
   }))
 }
 
-/// Outcome of scanning a complete head block in relaxed mode.
+/// Strict response-head implementation backing [`parse_response_head_into`].
+fn parse_response_head_strict<'a, 's, const N: usize>(
+  input: &'a [u8],
+  slots: &'s mut HeaderSlots<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
+  let max_headers = options.max_headers.min(N);
+  let (req_method_head, req_connect) = match options.response_context {
+    ResponseContext::Ordinary => (false, false),
+    ResponseContext::Head => (true, false),
+    ResponseContext::Connect => (false, true),
+  };
+
+  if req_connect {
+    return parse_response_head_strict_slow(
+      input,
+      slots.storage_mut(),
+      options,
+      req_method_head,
+      true,
+    );
+  }
+
+  match unchecked::parse_stateless_strict_response_fused(
+    input,
+    slots.storage_mut(),
+    options.max_head_bytes,
+    max_headers,
+    req_method_head,
+  ) {
+    FusedStrictResponse::Done {
+      consumed,
+      status_line,
+      fields,
+    } => Ok(Some(ParsedResponseHead {
+      consumed,
+      status_line,
+      fields,
+    })),
+    FusedStrictResponse::NeedsValidate {
+      finished,
+      status_line,
+      key,
+    } => finish_strict_response_validate(finished, status_line, key, req_method_head),
+    FusedStrictResponse::Partial => {
+      if input.len() >= options.max_head_bytes {
+        Err(H1Error::HeadTooLarge(options.max_head_bytes))
+      } else {
+        Ok(None)
+      }
+    }
+    FusedStrictResponse::BareCrLf(at) => Err(malformed(at, BARE_CR_OR_LF)),
+    FusedStrictResponse::Overflow { at } => finish_overflow_head(
+      bounded_slice(input, options.max_head_bytes),
+      input.len(),
+      options.max_head_bytes,
+      at,
+      max_headers,
+    ),
+    FusedStrictResponse::StrictErr {
+      stop_at,
+      stop_kind,
+      first,
+    } => finish_invalid_strict_line(
+      bounded_slice(input, options.max_head_bytes),
+      input.len(),
+      options.max_head_bytes,
+      stop_at,
+      stop_kind,
+      first,
+    ),
+    FusedStrictResponse::Fallback(storage) => {
+      parse_response_head_strict_slow(input, storage, options, req_method_head, false)
+    }
+  }
+}
+
+/// Outcome of scanning a complete head block in relaxed mode (slow fallback).
 struct ScannedRelaxed<'a, 's, const N: usize> {
   finished: FinishedHead<'a, 's, N>,
   start_line_end: usize,
-  fast_start_line: bool,
-  parsed_request_line: Option<RequestLine<'a>>,
 }
 
 /// Cold handler for a relaxed field line beginning with SP or HTAB: delimits
@@ -1721,8 +1761,6 @@ struct FinishLongRelaxed<'a, 's, const N: usize> {
   max_head_bytes: usize,
   max_headers: usize,
   start_line_end: usize,
-  fast_start_line: bool,
-  parsed_request_line: Option<RequestLine<'a>>,
 }
 
 impl<'a, 's, const N: usize> WithScan for FinishLongRelaxed<'a, 's, N> {
@@ -1735,8 +1773,6 @@ impl<'a, 's, const N: usize> WithScan for FinishLongRelaxed<'a, 's, N> {
     let max_head_bytes = self.max_head_bytes;
     let max_headers = self.max_headers;
     let start_line_end = self.start_line_end;
-    let fast_start_line = self.fast_start_line;
-    let parsed_request_line = self.parsed_request_line;
 
     let Some(first_long) = scan_relaxed_long_line_in_region(scan, writer.remaining()) else {
       return if region_len >= max_head_bytes {
@@ -1779,8 +1815,6 @@ impl<'a, 's, const N: usize> WithScan for FinishLongRelaxed<'a, 's, N> {
               return Ok(Some(ScannedRelaxed {
                 finished,
                 start_line_end,
-                fast_start_line,
-                parsed_request_line,
               }));
             }
             Err(EmptyLineOutcome::Partial) => break,
@@ -1859,63 +1893,50 @@ fn finish_long_head_relaxed<'a, 's, const N: usize>(
   swar::dispatch(state)
 }
 
-/// Single-pass relaxed head scan: delimits short lines (`<= 2048 B`) inside one
-/// entered SIMD region so the loop-carried cursor advance depends only on a
-/// single `\r\n` search while colon lookup, leaf-inline OWS trimming, and span
-/// recording overlap out of order with zero register spills; lines exceeding
-/// 2048 bytes exit into [`finish_long_head_relaxed`] so long field names and
-/// long OWS values never incur input-length rescans.
-fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
+/// General relaxed head scan fallback for non-fast start lines (other methods,
+/// non-ASCII UTF-8 targets, non-`200 OK` status lines, malformed/partial start
+/// lines).
+fn scan_head_relaxed<'a, 's, const N: usize>(
   region: &'a [u8],
-  slots: &'s mut HeaderSlots<N>,
+  storage: &'s mut SpanStorage<N>,
   max_head_bytes: usize,
   max_headers: usize,
 ) -> Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error> {
-  struct ScanHeadRelaxed<'a, 's, const N: usize, const IS_RESPONSE: bool> {
+  struct ScanHeadRelaxed<'a, 's, const N: usize> {
     region: &'a [u8],
-    slots: &'s mut HeaderSlots<N>,
+    storage: &'s mut SpanStorage<N>,
     max_head_bytes: usize,
     max_headers: usize,
   }
 
-  impl<'a, 's, const N: usize, const IS_RESPONSE: bool> WithScan
-    for ScanHeadRelaxed<'a, 's, N, IS_RESPONSE>
-  {
+  impl<'a, 's, const N: usize> WithScan for ScanHeadRelaxed<'a, 's, N> {
     type Output = Result<Option<ScannedRelaxed<'a, 's, N>>, H1Error>;
 
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
       let region = self.region;
-      let slots = self.slots;
+      let storage = self.storage;
       let max_head_bytes = self.max_head_bytes;
       let max_headers = self.max_headers.min(N);
-      let limit = region.len().min(max_head_bytes).min(MAX_SLOT_HEAD_BYTES);
-      let bounded = region.get(..limit).unwrap_or(region);
+      let bounded = bounded_slice(region, max_head_bytes);
 
-      let (start_line_end, fast_start_line, parsed_request_line) =
-        if IS_RESPONSE && bounded.starts_with(b"HTTP/1.1 200 OK\r\n") {
-          (17, true, None)
-        } else if !IS_RESPONSE && let Some((end, rl)) = try_parse_fast_request_line(bounded) {
-          (end, true, Some(rl))
-        } else {
-          match delimit_line_scan(scan, bounded) {
-            LineEnd::Crlf { body: [], .. } => {
-              return Err(malformed(0, "head begins with an empty line"));
-            }
-            LineEnd::Crlf { end, .. } => (end, false, None),
-            LineEnd::Partial => {
-              return if region.len() >= max_head_bytes {
-                Err(H1Error::RequestLineTooLong(max_head_bytes))
-              } else {
-                Ok(None)
-              };
-            }
-            LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
-          }
-        };
+      let start_line_end = match delimit_line_scan(scan, bounded) {
+        LineEnd::Crlf { body: [], .. } => {
+          return Err(malformed(0, "head begins with an empty line"));
+        }
+        LineEnd::Crlf { end, .. } => end,
+        LineEnd::Partial => {
+          return if region.len() >= max_head_bytes {
+            Err(H1Error::RequestLineTooLong(max_head_bytes))
+          } else {
+            Ok(None)
+          };
+        }
+        LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
+      };
 
       let mut writer =
-        slots.begin_write_relaxed(region, max_head_bytes, start_line_end, max_headers);
+        RelaxedSpanWriter::new(storage, region, max_head_bytes, start_line_end, max_headers);
 
       while let Some(first) = writer.peek() {
         if first <= b' ' {
@@ -1925,8 +1946,6 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
                 return Ok(Some(ScannedRelaxed {
                   finished,
                   start_line_end,
-                  fast_start_line,
-                  parsed_request_line,
                 }));
               }
               Err(EmptyLineOutcome::Partial) => break,
@@ -1960,8 +1979,6 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
             max_head_bytes,
             max_headers,
             start_line_end,
-            fast_start_line,
-            parsed_request_line,
           });
         };
         match writer.step_relaxed_short_line(cr, |body| scan.find_byte(body, b':')) {
@@ -2021,17 +2038,12 @@ fn scan_head_relaxed<'a, 's, const N: usize, const IS_RESPONSE: bool>(
     }
   }
 
-  let task = ScanHeadRelaxed::<N, IS_RESPONSE> {
+  swar::dispatch(ScanHeadRelaxed::<N> {
     region,
-    slots,
+    storage,
     max_head_bytes,
     max_headers,
-  };
-  if region.len().min(max_head_bytes) < 192 {
-    swar::dispatch_swar(task)
-  } else {
-    swar::dispatch(task)
-  }
+  })
 }
 
 /// Byte-level check for `://` with no preceding `/`, matching the scheme split
@@ -2193,6 +2205,38 @@ fn parse_status_line_relaxed(body: &[u8]) -> Result<StatusLine<'_>, H1Error> {
   })
 }
 
+/// Cold fallback for relaxed request heads whose start line did not match the
+/// fused SIMD origin-form fast path.
+#[cold]
+#[inline(never)]
+fn parse_request_head_relaxed_slow<'a, 's, const N: usize>(
+  skip: usize,
+  region: &'a [u8],
+  storage: &'s mut SpanStorage<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
+  let max_headers = options.max_headers.min(N);
+  let Some(scanned) = scan_head_relaxed::<N>(region, storage, options.max_head_bytes, max_headers)?
+  else {
+    return Ok(None);
+  };
+
+  let block = scanned.finished.block();
+  let request_line = parse_request_line_relaxed(
+    block
+      .get(..scanned.start_line_end.saturating_sub(2))
+      .unwrap_or_default(),
+  )?;
+
+  let consumed = skip.saturating_add(block.len());
+  let fields = scanned.finished.commit();
+  Ok(Some(ParsedRequestHead {
+    consumed,
+    request_line,
+    fields,
+  }))
+}
+
 /// Relaxed request-head implementation backing [`parse_request_head_into`].
 fn parse_request_head_relaxed<'a, 's, const N: usize>(
   input: &'a [u8],
@@ -2202,28 +2246,109 @@ fn parse_request_head_relaxed<'a, 's, const N: usize>(
   let (skip, region) = skip_leading_empty_lines_capped(input, options.leading_empty_lines)?;
   let max_headers = options.max_headers.min(N);
 
-  let Some(scanned) =
-    scan_head_relaxed::<N, false>(region, slots, options.max_head_bytes, max_headers)?
+  match unchecked::parse_stateless_relaxed_request_fused(
+    region,
+    slots.storage_mut(),
+    options.max_head_bytes,
+    max_headers,
+  ) {
+    FusedRelaxedRequest::Done {
+      consumed,
+      request_line,
+      fields,
+    } => Ok(Some(ParsedRequestHead {
+      consumed: skip.saturating_add(consumed),
+      request_line,
+      fields,
+    })),
+    FusedRelaxedRequest::Partial => {
+      if region.len() >= options.max_head_bytes {
+        Err(H1Error::HeadTooLarge(options.max_head_bytes))
+      } else {
+        Ok(None)
+      }
+    }
+    FusedRelaxedRequest::BareCrLf(at) => Err(malformed(at, BARE_CR_OR_LF)),
+    FusedRelaxedRequest::ObsFold {
+      at,
+      first,
+      overflow,
+    } => finish_invalid_relaxed_obs_fold(
+      bounded_slice(region, options.max_head_bytes),
+      region.len(),
+      options.max_head_bytes,
+      at,
+      first,
+      overflow,
+      max_headers,
+    ),
+    FusedRelaxedRequest::Overflow { next_pos } => defer_head_error(
+      bounded_slice(region, options.max_head_bytes),
+      region.len(),
+      options.max_head_bytes,
+      next_pos,
+      H1Error::TooManyHeaders(max_headers),
+    ),
+    FusedRelaxedRequest::NoColon {
+      line_end_at,
+      next_pos,
+    } => defer_head_error(
+      bounded_slice(region, options.max_head_bytes),
+      region.len(),
+      options.max_head_bytes,
+      next_pos,
+      malformed(line_end_at, "field line has no colon"),
+    ),
+    FusedRelaxedRequest::EmptyName {
+      line_start,
+      next_pos,
+    } => defer_head_error(
+      bounded_slice(region, options.max_head_bytes),
+      region.len(),
+      options.max_head_bytes,
+      next_pos,
+      malformed(line_start, "empty field name"),
+    ),
+    FusedRelaxedRequest::WhitespaceBeforeColon { ws_at, next_pos } => defer_head_error(
+      bounded_slice(region, options.max_head_bytes),
+      region.len(),
+      options.max_head_bytes,
+      next_pos,
+      malformed(ws_at, "whitespace between the field name and colon"),
+    ),
+    FusedRelaxedRequest::Fallback(storage) => {
+      parse_request_head_relaxed_slow(skip, region, storage, options)
+    }
+  }
+}
+
+/// Cold fallback for relaxed response heads whose status line is not
+/// `HTTP/1.1 200 OK`.
+#[cold]
+#[inline(never)]
+fn parse_response_head_relaxed_slow<'a, 's, const N: usize>(
+  input: &'a [u8],
+  storage: &'s mut SpanStorage<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
+  let max_headers = options.max_headers.min(N);
+  let Some(scanned) = scan_head_relaxed::<N>(input, storage, options.max_head_bytes, max_headers)?
   else {
     return Ok(None);
   };
 
   let block = scanned.finished.block();
-  let request_line = if let Some(request_line) = scanned.parsed_request_line {
-    request_line
-  } else {
-    parse_request_line_relaxed(
-      block
-        .get(..scanned.start_line_end.saturating_sub(2))
-        .unwrap_or_default(),
-    )?
-  };
+  let status_line = parse_status_line_relaxed(
+    block
+      .get(..scanned.start_line_end.saturating_sub(2))
+      .unwrap_or_default(),
+  )?;
 
-  let consumed = skip.saturating_add(block.len());
+  let consumed = block.len();
   let fields = scanned.finished.commit();
-  Ok(Some(ParsedRequestHead {
+  Ok(Some(ParsedResponseHead {
     consumed,
-    request_line,
+    status_line,
     fields,
   }))
 }
@@ -2236,36 +2361,80 @@ fn parse_response_head_relaxed<'a, 's, const N: usize>(
 ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
   let max_headers = options.max_headers.min(N);
 
-  let Some(scanned) =
-    scan_head_relaxed::<N, true>(input, slots, options.max_head_bytes, max_headers)?
-  else {
-    return Ok(None);
-  };
-
-  let block = scanned.finished.block();
-  let status_line = if scanned.fast_start_line
-    && let Some(reason) = block.get(13..15)
-  {
-    StatusLine {
-      version: Version::Http11,
-      code: 200,
-      reason,
+  match unchecked::parse_stateless_relaxed_response_fused(
+    input,
+    slots.storage_mut(),
+    options.max_head_bytes,
+    max_headers,
+  ) {
+    FusedRelaxedResponse::Done {
+      consumed,
+      status_line,
+      fields,
+    } => Ok(Some(ParsedResponseHead {
+      consumed,
+      status_line,
+      fields,
+    })),
+    FusedRelaxedResponse::Partial => {
+      if input.len() >= options.max_head_bytes {
+        Err(H1Error::HeadTooLarge(options.max_head_bytes))
+      } else {
+        Ok(None)
+      }
     }
-  } else {
-    parse_status_line_relaxed(
-      block
-        .get(..scanned.start_line_end.saturating_sub(2))
-        .unwrap_or_default(),
-    )?
-  };
-
-  let consumed = block.len();
-  let fields = scanned.finished.commit();
-  Ok(Some(ParsedResponseHead {
-    consumed,
-    status_line,
-    fields,
-  }))
+    FusedRelaxedResponse::BareCrLf(at) => Err(malformed(at, BARE_CR_OR_LF)),
+    FusedRelaxedResponse::ObsFold {
+      at,
+      first,
+      overflow,
+    } => finish_invalid_relaxed_obs_fold(
+      bounded_slice(input, options.max_head_bytes),
+      input.len(),
+      options.max_head_bytes,
+      at,
+      first,
+      overflow,
+      max_headers,
+    ),
+    FusedRelaxedResponse::Overflow { next_pos } => defer_head_error(
+      bounded_slice(input, options.max_head_bytes),
+      input.len(),
+      options.max_head_bytes,
+      next_pos,
+      H1Error::TooManyHeaders(max_headers),
+    ),
+    FusedRelaxedResponse::NoColon {
+      line_end_at,
+      next_pos,
+    } => defer_head_error(
+      bounded_slice(input, options.max_head_bytes),
+      input.len(),
+      options.max_head_bytes,
+      next_pos,
+      malformed(line_end_at, "field line has no colon"),
+    ),
+    FusedRelaxedResponse::EmptyName {
+      line_start,
+      next_pos,
+    } => defer_head_error(
+      bounded_slice(input, options.max_head_bytes),
+      input.len(),
+      options.max_head_bytes,
+      next_pos,
+      malformed(line_start, "empty field name"),
+    ),
+    FusedRelaxedResponse::WhitespaceBeforeColon { ws_at, next_pos } => defer_head_error(
+      bounded_slice(input, options.max_head_bytes),
+      input.len(),
+      options.max_head_bytes,
+      next_pos,
+      malformed(ws_at, "whitespace between the field name and colon"),
+    ),
+    FusedRelaxedResponse::Fallback(storage) => {
+      parse_response_head_relaxed_slow(input, storage, options)
+    }
+  }
 }
 
 #[cfg(test)]

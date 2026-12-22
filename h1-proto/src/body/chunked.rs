@@ -669,7 +669,7 @@ const HEX_LUT: [u8; 256] = build_hex_lut!(
 /// produces exact diagnostics, offsets, and extension/partial handling.
 #[inline]
 pub(super) fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, &[u8], usize)> {
-  crate::head::unchecked::parse_plain_chunk_size_fast(input, &HEX_LUT)
+  crate::head::unchecked::parse_plain_chunk_size_fast(input)
 }
 
 /// Outlined full RFC 9112 §7.1 chunk-size line parser for partial lines,

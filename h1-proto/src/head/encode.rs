@@ -51,7 +51,7 @@
 use super::{
   Target, malformed,
   request_line::{parse_method, parse_target},
-  swar,
+  swar, unchecked,
 };
 use crate::{
   error::{Error, H1Error, MalformedDetail},
@@ -82,9 +82,6 @@ const COLON_SP: &[u8] = b": ";
 /// changes is the FRAMING and connection rules, and `crate::validate` has
 /// already applied those by the time a head is encoded.
 const OUTBOUND_VERSION: &[u8] = b"HTTP/1.1";
-
-/// Fixed-width `COLON_SP` array for direct array writes on the slice fast path.
-const COLON_SP_ARRAY: &[u8; 2] = b": ";
 
 /// Fixed-width `CRLF` array for direct array writes on the slice fast path.
 const CRLF_ARRAY: &[u8; 2] = b"\r\n";
@@ -623,42 +620,15 @@ fn copy_bytes_fast(dst: &mut [u8], src: &[u8]) -> bool {
   true
 }
 
-/// Writes one pre-validated outbound field line (`name: value\r\n`) into `rest`
-/// using register-resident splits and inline small-slice copies.
+/// Writes all pre-validated field lines in `slice` into `rest` with one
+/// dominating length check per line, returning the remaining unwritten tail.
 #[inline(always)]
-fn write_field_line<'a>(rest: &'a mut [u8], name: &[u8], value: &[u8]) -> Option<&'a mut [u8]> {
-  let (n_dst, rest) = rest.split_at_mut_checked(name.len())?;
-  let (sep, rest) = rest.split_first_chunk_mut::<2>()?;
-  let (v_dst, rest) = rest.split_at_mut_checked(value.len())?;
-  let (end, rest) = rest.split_first_chunk_mut::<2>()?;
-  if !copy_bytes_fast(n_dst, name) {
-    return None;
-  }
-  *sep = *COLON_SP_ARRAY;
-  if !copy_bytes_fast(v_dst, value) {
-    return None;
-  }
-  *end = *CRLF_ARRAY;
-  Some(rest)
-}
-
-/// Writes all pre-validated field lines in `slice` into `rest`, returning the
-/// remaining unwritten tail.
-#[inline]
-fn write_header_slice<'a>(slice: HeaderSlice<'_>, mut rest: &'a mut [u8]) -> Option<&'a mut [u8]> {
-  match slice.0 {
-    HeaderSliceInner::Bytes(pairs) => {
-      for &(name, value) in pairs {
-        rest = write_field_line(rest, name.as_bytes(), value)?;
-      }
-    }
-    HeaderSliceInner::Str(pairs) => {
-      for &(name, value) in pairs {
-        rest = write_field_line(rest, name.as_bytes(), value.as_bytes())?;
-      }
-    }
-  }
-  Some(rest)
+fn write_header_slice<'a>(slice: HeaderSlice<'_>, rest: &'a mut [u8]) -> Option<&'a mut [u8]> {
+  let written = match slice.0 {
+    HeaderSliceInner::Bytes(pairs) => unchecked::write_header_slice_bytes(pairs, rest)?,
+    HeaderSliceInner::Str(pairs) => unchecked::write_header_slice_str(pairs, rest)?,
+  };
+  rest.get_mut(written..)
 }
 
 /// Writes one field section: a `field-line` per pair, in the order supplied,
