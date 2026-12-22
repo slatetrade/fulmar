@@ -573,17 +573,10 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[cfg_attr(not(debug_assertions), inline(always))]
   fn skip_tchar(self, bytes: &[u8]) -> usize {
-    if self.0.kind() == memspan::TierKind::Avx2 {
-      if bytes.len() < MEMSPAN_SCAN_MIN {
-        return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
-      }
-      return self.0.skip_tchar(bytes);
-    }
-    // Tiers where short 4–16 B header names pay more for SIMD setup than a 4×
-    // `TCHAR_LUT` loop (AVX-512 64-byte ZMM unaligned load + `kmovq`, ARM64
-    // NEON 2-register `vqtbl2q_u8` + cross-domain `fmov`, baseline SSE2
-    // 21-compare chain) peel `TCHAR_LUT_PEEL` bytes first and enter SIMD only
-    // when a token exceeds that prefix.
+    // Typical HTTP header names are 4–16 bytes, where peeling `TCHAR_LUT_PEEL`
+    // bytes through the 4× `TCHAR_LUT` loop avoids vector load/mask setup on
+    // every tier (AVX-512, AVX2, NEON, SSE2, scalar) while handing long tokens
+    // straight to `memspan::Scanner::skip_tchar`.
     let Some((prefix, tail)) = bytes.split_first_chunk::<TCHAR_LUT_PEEL>() else {
       return first_non_token_byte_unrolled(bytes).unwrap_or(bytes.len());
     };
@@ -620,10 +613,22 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
       };
       return AVX512_FIELD_CONTENT_PEEL.wrapping_add(tail_run);
     }
-    if bytes.len() < MEMSPAN_SCAN_MIN {
+    // Peel 32 bytes in 64-bit SWAR on AVX2, NEON, and baseline tiers so short
+    // `< 32 B` header values (`Host`, `Connection`, `Content-Length`, `Date`)
+    // finish inline while long values enter SIMD cleanly.
+    let Some((prefix, tail)) = bytes.split_first_chunk::<FIELD_CONTENT_PEEL>() else {
       return skip_field_content_swar(bytes);
+    };
+    let head_run = skip_field_content_swar(prefix);
+    if head_run < FIELD_CONTENT_PEEL {
+      return head_run;
     }
-    self.0.skip_field_content(bytes)
+    let tail_run = if tail.len() < MEMSPAN_SCAN_MIN {
+      skip_field_content_swar(tail)
+    } else {
+      self.0.skip_field_content(tail)
+    };
+    FIELD_CONTENT_PEEL.wrapping_add(tail_run)
   }
 
   #[cfg_attr(not(debug_assertions), inline(always))]
@@ -725,6 +730,14 @@ pub(crate) fn dispatch_with<F: WithScan>(tier: Tier, f: F) -> F::Output {
   }
 }
 
+/// Runs `f` directly on the zero-sized pure 64-bit SWAR scanner with no
+/// `memspan` tier wrapper, for very short heads (`< 192 B`) where every line
+/// finishes inside a few SWAR words.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) fn dispatch_swar<F: WithScan>(f: F) -> F::Output {
+  f.call(SwarScan)
+}
+
 /// Runs `f` inside the compile-time baseline SIMD region with zero runtime
 /// tier detection or cross-feature transitions, for tiny heads and 1–2 header
 /// slices.
@@ -758,9 +771,15 @@ const MEMSPAN_SCAN_MIN: usize = 16;
 #[cfg(feature = "memspan")]
 const AVX512_FIELD_CONTENT_PEEL: usize = 64;
 
+/// Leading bytes peeled through 64-bit SWAR before non-AVX-512 strict-head
+/// value scans enter `memspan::Scanner::skip_field_content`, keeping short
+/// `< 32 B` header values out of SIMD setup while retaining full vector
+/// throughput on long values.
+#[cfg(feature = "memspan")]
+const FIELD_CONTENT_PEEL: usize = 32;
+
 /// Leading bytes peeled through the 4× `TCHAR_LUT` scanner before entering
-/// `memspan::Scanner::skip_tchar` on non-AVX2 tiers (AVX-512, NEON, baseline
-/// SSE2, and scalar/Wasm).
+/// `memspan::Scanner::skip_tchar`.
 #[cfg(feature = "memspan")]
 const TCHAR_LUT_PEEL: usize = 32;
 
