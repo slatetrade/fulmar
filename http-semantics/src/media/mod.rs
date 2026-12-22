@@ -73,8 +73,9 @@
 //! been.
 
 use crate::grammar::{
-  ListError, ListMember, ParamIter, ParamSyntax, ParamValue, ValuelessParameter, has_bare_comma,
-  is_token, parameterised_list_with,
+  ListError, ListMember, ParamIter, ParamSyntax, ParamValue, ParameterisedList, QuotedScan,
+  SingletonError, ValuelessParameter, is_token, parameterised_list_raw, scan_quoted,
+  singleton_member, skip_ows, token_end,
 };
 
 /// The `parameter` production RFC 9110 §8.3.1's `media-type` carries.
@@ -458,25 +459,112 @@ impl<'a> MediaType<'a> {
 /// RFC 9110 §5.2 join between field LINES to span, and a value walked as a
 /// single line has no second line to join with — [`accept`], which walks a
 /// field's several lines, is where it is reachable.
+/// Single-pass fast path for valid RFC 9110 §8.3.1 `Content-Type` values.
+///
+/// Validates `type/subtype` and any `;`-separated `token=token` or
+/// `token=quoted-string` parameters in one forward scan without intermediate
+/// comma prescans or solidus rescans. Returns `None` on any comma or malformed
+/// grammar construct so [`media_type`] falls back to [`singleton_member`] with
+/// identical error precedence.
+#[inline]
+fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
+  let ty_start = skip_ows(value, 0);
+  let ty_end = token_end(value, ty_start)?;
+  if value.get(ty_end) != Some(&b'/') {
+    return None;
+  }
+  let sub_start = ty_end.saturating_add(1);
+  let sub_end = token_end(value, sub_start)?;
+  let ty = value.get(ty_start..ty_end)?;
+  let subtype = value.get(sub_start..sub_end)?;
+  let name = value.get(ty_start..sub_end)?;
+
+  let mut pos = skip_ows(value, sub_end);
+  if pos == value.len() {
+    return Some(MediaType {
+      ty,
+      subtype,
+      params: MediaParams::Http(ListMember::from_validated(
+        name,
+        None,
+        MEDIA_PARAMETERS,
+        MEDIA_VALUELESS,
+      )),
+    });
+  }
+  if value.get(pos) != Some(&b';') {
+    return None;
+  }
+
+  let params_start = pos.saturating_add(1);
+  let mut has_param = false;
+  loop {
+    let p_start = skip_ows(value, pos.saturating_add(1));
+    match value.get(p_start) {
+      None => break,
+      Some(&b';') => {
+        pos = p_start;
+        continue;
+      }
+      Some(_) => {}
+    }
+    let name_end = token_end(value, p_start)?;
+    if value.get(name_end) != Some(&b'=') {
+      return None;
+    }
+    let val_start = name_end.saturating_add(1);
+    let val_end = if value.get(val_start) == Some(&b'"') {
+      match scan_quoted(value, val_start.saturating_add(1), false) {
+        QuotedScan::Closed(qend) => qend,
+        QuotedScan::Open { .. } | QuotedScan::Invalid => return None,
+      }
+    } else {
+      token_end(value, val_start)?
+    };
+    has_param = true;
+    pos = skip_ows(value, val_end);
+    match value.get(pos) {
+      None => break,
+      Some(&b';') => {}
+      Some(_) => return None,
+    }
+  }
+
+  let params = if has_param {
+    value.get(params_start..)
+  } else {
+    None
+  };
+  Some(MediaType {
+    ty,
+    subtype,
+    params: MediaParams::Http(ListMember::from_validated(
+      name,
+      params,
+      MEDIA_PARAMETERS,
+      MEDIA_VALUELESS,
+    )),
+  })
+}
+
 pub fn media_type(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
-  if has_bare_comma(value, MEDIA_PARAMETERS, MEDIA_VALUELESS) {
-    return Err(MediaError::NotASingleton);
+  if let Some(mt) = try_media_type_fast(value) {
+    return Ok(mt);
   }
-  let member = parameterised_list_with([value], is_media_name, MEDIA_PARAMETERS, MEDIA_VALUELESS)
-    .next()
-    .ok_or(MediaError::NotAMediaType)?
-    .map_err(|e| match e {
-      ListError::NotAToken => MediaError::NotAMediaType,
-      other => MediaError::from(other),
-    })?;
-  let (ty, subtype) = split_solidus(member.name()).ok_or(MediaError::NotAMediaType)?;
-  // Every parameter is read here rather than left to `MediaType::params`,
-  // because this entry point promises a value that parsed. The bare-name
-  // refusal among them is `MEDIA_VALUELESS`, declared once and applied by the
-  // walk at every entrance it has.
-  for param in member.params() {
-    param.map_err(MediaError::from)?;
-  }
+  let ((ty, subtype), member) = singleton_member(
+    value,
+    |name| {
+      let (ty, subtype) = split_solidus(name)?;
+      (is_token(ty) && is_token(subtype)).then_some((ty, subtype))
+    },
+    MEDIA_PARAMETERS,
+    MEDIA_VALUELESS,
+  )
+  .map_err(|e| match e {
+    SingletonError::BareComma => MediaError::NotASingleton,
+    SingletonError::BadName => MediaError::NotAMediaType,
+    SingletonError::Param(other) => MediaError::from(other),
+  })?;
   Ok(MediaType {
     ty,
     subtype,
@@ -1405,14 +1493,19 @@ fn range_from(member: ListMember<'_>) -> Result<MediaRange<'_>, MediaError> {
   for param in member.params() {
     let (name, value) = param.map_err(MediaError::from)?;
     if name.eq_ignore_ascii_case(b"q") {
-      // A quoted qvalue is the same value as a bare one (§5.6.6: "The quoted
-      // and unquoted values are equivalent."), so unquote before parsing.
-      let mut buf = [0u8; 8];
-      let written = value
-        .unescape_into(&mut buf)
-        .map_err(|_| MediaError::BadWeight)?;
-      let digits = buf.get(..written).ok_or(MediaError::BadWeight)?;
-      weight = parse_qvalue(digits).ok_or(MediaError::BadWeight)?;
+      weight = match value {
+        ParamValue::Token(digits) => parse_qvalue(digits).ok_or(MediaError::BadWeight)?,
+        _ => {
+          // A quoted qvalue is the same value as a bare one (§5.6.6: "The quoted
+          // and unquoted values are equivalent."), so unquote before parsing.
+          let mut buf = [0u8; 8];
+          let written = value
+            .unescape_into(&mut buf)
+            .map_err(|_| MediaError::BadWeight)?;
+          let digits = buf.get(..written).ok_or(MediaError::BadWeight)?;
+          parse_qvalue(digits).ok_or(MediaError::BadWeight)?
+        }
+      };
     }
   }
   Ok(MediaRange {
@@ -1461,12 +1554,145 @@ fn range_from(member: ListMember<'_>) -> Result<MediaRange<'_>, MediaError> {
 /// [`BadWeight`](MediaError::BadWeight),
 /// [`Parameters`](MediaError::Parameters) or
 /// [`ValueSpansFieldLines`](MediaError::ValueSpansFieldLines).
+/// Single-pass fast path for one valid single-line RFC 9110 §12.5.1
+/// `media-range` starting at `*at` (already past leading OWS and empty `,`
+/// elements).
+///
+/// Parses `type/subtype`, validates every parameter up to `,` or end of line,
+/// and extracts `q` weight in one forward scan. Leaves `*at` untouched and
+/// returns `None` on any fault, quoted `q`, or open quoted-string (possible
+/// §5.2 field-line join) so [`Accept::next`] falls back to `ParameterisedList`
+/// + [`range_from`] with identical semantics and error precedence.
+#[inline]
+fn try_accept_range_fast<'a>(line: &'a [u8], at: &mut usize) -> Option<MediaRange<'a>> {
+  let ty_start = *at;
+  let ty_end = token_end(line, ty_start)?;
+  if line.get(ty_end) != Some(&b'/') {
+    return None;
+  }
+  let sub_start = ty_end.saturating_add(1);
+  let sub_end = token_end(line, sub_start)?;
+  let raw_ty = line.get(ty_start..ty_end)?;
+  let raw_sub = line.get(sub_start..sub_end)?;
+  let name = line.get(ty_start..sub_end)?;
+
+  let star = b"*".as_slice();
+  let (ty, subtype) = match (raw_ty == star, raw_sub == star) {
+    (true, true) => (None, None),
+    (false, true) => (Some(raw_ty), None),
+    _ => (Some(raw_ty), Some(raw_sub)),
+  };
+
+  let mut pos = skip_ows(line, sub_end);
+  match line.get(pos) {
+    None => {
+      *at = line.len();
+      return Some(MediaRange {
+        ty,
+        subtype,
+        member: ListMember::from_validated(name, None, MEDIA_PARAMETERS, MEDIA_VALUELESS),
+        weight: Weight::ONE,
+      });
+    }
+    Some(&b',') => {
+      *at = pos.saturating_add(1);
+      return Some(MediaRange {
+        ty,
+        subtype,
+        member: ListMember::from_validated(name, None, MEDIA_PARAMETERS, MEDIA_VALUELESS),
+        weight: Weight::ONE,
+      });
+    }
+    Some(&b';') => {}
+    Some(_) => return None,
+  }
+
+  let params_start = pos.saturating_add(1);
+  let mut weight = Weight::ONE;
+  let mut has_non_q = false;
+  let mut saw_q = false;
+  let mut saw_q_before_non_q = false;
+  let mut last_non_q_end = params_start;
+
+  let member_end = loop {
+    let p_start = skip_ows(line, pos.saturating_add(1));
+    match line.get(p_start) {
+      None => break line.len(),
+      Some(&b',') => break p_start,
+      Some(&b';') => {
+        pos = p_start;
+        continue;
+      }
+      Some(_) => {}
+    }
+    let name_end = token_end(line, p_start)?;
+    if line.get(name_end) != Some(&b'=') {
+      return None;
+    }
+    let pname = line.get(p_start..name_end)?;
+    let is_q = pname.len() == 1 && matches!(pname.first(), Some(&b'q' | &b'Q'));
+    let val_start = name_end.saturating_add(1);
+    let val_end = if line.get(val_start) == Some(&b'"') {
+      if is_q {
+        return None;
+      }
+      match scan_quoted(line, val_start.saturating_add(1), false) {
+        QuotedScan::Closed(qend) => qend,
+        QuotedScan::Open { .. } | QuotedScan::Invalid => return None,
+      }
+    } else {
+      let end = token_end(line, val_start)?;
+      if is_q {
+        let digits = line.get(val_start..end)?;
+        weight = parse_qvalue(digits)?;
+      }
+      end
+    };
+
+    pos = skip_ows(line, val_end);
+    if is_q {
+      saw_q = true;
+    } else {
+      has_non_q = true;
+      if saw_q {
+        saw_q_before_non_q = true;
+      }
+      last_non_q_end = pos;
+    }
+    match line.get(pos) {
+      None => break line.len(),
+      Some(&b',') => break pos,
+      Some(&b';') => {}
+      Some(_) => return None,
+    }
+  };
+
+  let params = if !has_non_q {
+    None
+  } else if !saw_q_before_non_q {
+    line.get(params_start..last_non_q_end)
+  } else {
+    line.get(params_start..member_end)
+  };
+  *at = if line.get(member_end) == Some(&b',') {
+    member_end.saturating_add(1)
+  } else {
+    member_end
+  };
+  Some(MediaRange {
+    ty,
+    subtype,
+    member: ListMember::from_validated(name, params, MEDIA_PARAMETERS, MEDIA_VALUELESS),
+    weight,
+  })
+}
+
 pub fn accept<'a, I>(lines: I) -> impl Iterator<Item = Result<MediaRange<'a>, MediaError>>
 where
   I: IntoIterator<Item = &'a [u8]>,
 {
   Accept {
-    members: parameterised_list_with(lines, is_media_name, MEDIA_PARAMETERS, MEDIA_VALUELESS),
+    members: parameterised_list_raw(lines, is_media_name, MEDIA_PARAMETERS, MEDIA_VALUELESS),
     done: false,
   }
 }
@@ -1479,23 +1705,30 @@ where
 /// but a fault [`range_from`] finds is invisible to it — it handed over an
 /// `Ok(member)` and is ready with the next one. The `done` flag below is what
 /// makes the two kinds stop alike, which is the contract [`accept`] documents.
-struct Accept<I> {
-  members: I,
+struct Accept<'a, I, F> {
+  members: ParameterisedList<'a, I, F>,
   /// An `Err` has been yielded, from either source. Latched, never cleared: an
   /// `Iterator` that has answered `None` may answer `Some` again, and this one
   /// must not.
   done: bool,
 }
 
-impl<'a, I> Iterator for Accept<I>
+impl<'a, I, F> Iterator for Accept<'a, I, F>
 where
-  I: Iterator<Item = Result<ListMember<'a>, ListError>>,
+  I: Iterator<Item = &'a [u8]>,
+  F: Fn(&[u8]) -> bool,
 {
   type Item = Result<MediaRange<'a>, MediaError>;
 
+  #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     if self.done {
       return None;
+    }
+    if let Some((line, at)) = self.members.try_fast_cursor()
+      && let Some(range) = try_accept_range_fast(line, at)
+    {
+      return Some(Ok(range));
     }
     let range = match self.members.next()? {
       Ok(member) => range_from(member),

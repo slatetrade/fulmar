@@ -11,9 +11,11 @@ categories = ["network-programming", "no-std", "embedded", "web-programming"]
 
 [features]
 default = ["std"]
-std = ["thiserror/default", "uri-proto/std"]
-alloc = ["uri-proto/alloc"]
+std = ["thiserror/default", "uri-proto/std", "memspan?/std"]
+alloc = ["uri-proto/alloc", "memspan?/alloc"]
 no-atomic = ["uri-proto/no-atomic"]
+# Opt-in SIMD-accelerated byte scanning via `memspan` (pure safe here; implies no tier).
+memspan = ["dep:memspan"]
 # Internal: exposes leaf hot paths for `tests/no_panic.rs`. Implies `std`.
 test-no-panic = ["std"]
 # Internal, and MUST-FAIL by design: adds one `#[no_panic]` shim to
@@ -30,6 +32,7 @@ test-no-panic-lie = ["test-no-panic"]
 [dependencies]
 thiserror.workspace = true
 uri-proto.workspace = true
+memspan = { workspace = true, optional = true }
 
 [dev-dependencies]
 no-panic = "0.1"

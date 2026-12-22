@@ -105,7 +105,7 @@ tracing = [
   "fulmar-compio?/tracing",
 ]
 assert-contracts = ["websocket-proto?/assert-contracts"]
-memspan = ["h1-proto?/memspan"]
+memspan = ["http-semantics?/memspan", "h1-proto?/memspan"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -144,6 +144,9 @@ jobs:
       - run: cargo clippy -p http-semantics --no-default-features -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features no-atomic -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features memspan -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features alloc,memspan -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features no-atomic,memspan -- -D warnings
       # formdata-proto forwards the same three tiers to http-semantics, and
       # carries the same lint wall.
       - run: cargo clippy -p formdata-proto --no-default-features -- -D warnings
@@ -235,6 +238,7 @@ jobs:
       - run: cargo hack test -p websocket-proto --each-feature
       - run: cargo hack build -p http-semantics --each-feature
       - run: cargo hack test -p http-semantics --each-feature
+      - run: cargo hack test -p http-semantics --feature-powerset --exclude-features default,test-no-panic,test-no-panic-lie
       - run: cargo hack build -p formdata-proto --each-feature
       - run: cargo hack test -p formdata-proto --each-feature
       - run: cargo hack build -p jsonrpc-proto --each-feature
@@ -487,6 +491,13 @@ jobs:
       # Bare tier on the host (x86_64), the same reason as h1-proto below: a
       # cross-compiled target cannot execute tests in CI without QEMU.
       - run: cargo test -p http-semantics --no-default-features
+      # Opt-in `memspan` tier matrix on embedded/wasm/bare targets.
+      - run: cargo check -p http-semantics --no-default-features --features memspan --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features memspan --target thumbv6m-none-eabi
+      - run: cargo check -p http-semantics --no-default-features --features alloc,memspan --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features alloc,memspan --target wasm32-unknown-unknown
+      - run: cargo check -p http-semantics --no-default-features --features no-atomic,memspan --target thumbv6m-none-eabi
+      - run: cargo test -p http-semantics --no-default-features --features memspan
       # formdata-proto bare tier: no std, no alloc, on the same targets and for
       # the same reasons as http-semantics, the crate its framer comes from.
       - run: cargo check -p formdata-proto --no-default-features --target thumbv7em-none-eabihf
@@ -1099,6 +1110,10 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
         run: cargo test -p http-semantics --release --features test-no-panic --test no_panic
+      - name: no-panic link-time verification — http-semantics + memspan (release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p http-semantics --release --features test-no-panic,memspan --test no_panic
       # formdata-proto is built with fat LTO as h1-proto and http-semantics
       # are: its shims drive `http-semantics`'s framer, media type reader and
       # `unescape_into` across the crate boundary, which is the shape that needs

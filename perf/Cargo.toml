@@ -41,7 +41,6 @@ autobenches = false
 # keeps the counting allocator's process to itself.
 
 [dependencies]
-http-semantics = { workspace = true, features = ["std"] }
 formdata-proto = { workspace = true, features = ["std"] }
 websocket-proto = { workspace = true, features = ["std", "deflate"] }
 h3-proto = { workspace = true, features = ["std"] }
@@ -53,6 +52,7 @@ rand_core.workspace = true
 # Kept in `[dev-dependencies]` so enabling `memspan` for the `[[bench]]` targets
 # does not unify `memspan` into ordinary `--workspace` builds.
 [dev-dependencies]
+http-semantics = { workspace = true, features = ["std", "memspan"] }
 h1-proto = { workspace = true, features = ["std", "memspan"] }
 
 [[bench]]
