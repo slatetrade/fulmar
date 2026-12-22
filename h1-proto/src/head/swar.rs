@@ -424,12 +424,11 @@ pub(crate) trait WithScan {
   fn call<S: Scan>(self, scan: S) -> Self::Output;
 }
 
-/// Pure-safe 64-bit SWAR scanner used when `feature = "memspan"` is off.
-#[cfg(not(feature = "memspan"))]
+/// Pure-safe 64-bit SWAR scanner used when `feature = "memspan"` is off, and
+/// directly for short heads (`< 192 B`) via [`dispatch_swar`].
 #[derive(Copy, Clone)]
 struct SwarScan;
 
-#[cfg(not(feature = "memspan"))]
 impl Scan for SwarScan {
   #[cfg_attr(not(debug_assertions), inline(always))]
   fn find_byte(self, bytes: &[u8], needle: u8) -> Option<usize> {
