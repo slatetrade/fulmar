@@ -13922,3 +13922,154 @@ fn send_response_on_a_peer_reset_or_spent_stream_is_closed() {
   assert_eq!(s.poll_event(), None);
   assert!(!s.is_failed());
 }
+
+// ── invariant exclusions (Issue #14) ─────────────────────────────────────────
+
+#[test]
+fn dropped_valid_trailers_do_not_abandon_tunnel_stream() {
+  // Exclusion: dropping `Frames` unobserved over a completed leading HEADERS marks
+  // `request_abandoned`, but dropping over valid `Trailers` (like an interim 1xx) does
+  // NOT abandon the stream, so a subsequent clean FIN still surfaces `Event::PeerClosed`.
+  let mut h = Harness::new();
+  h.run_until_established();
+  let id = h.request_id.expect("request id");
+  let trailers = valid_trailers_frame();
+  let mut scratch = [0u8; 512];
+  {
+    let _frames = h
+      .server
+      .handle_stream(id, &trailers, &mut scratch)
+      .expect("frames");
+  }
+  assert!(!h.server.is_failed());
+  h.server.handle_stream_fin(id);
+  assert_eq!(
+    h.server.poll_event(),
+    Some(Event::PeerClosed),
+    "dropping valid trailers must not set request_abandoned or suppress PeerClosed"
+  );
+}
+
+#[test]
+fn general_server_unobserved_idle_h3_no_error_and_client_h3_no_error_both_cancel() {
+  let s0 = StreamId::new(0);
+
+  // Boundary 1: server early-response preservation for H3_NO_ERROR excludes an
+  // unobserved Idle stream — it must fall through and emit RESET_STREAM(H3_REQUEST_CANCELLED).
+  let mut s = general_server_handshaking_with_peer_settings();
+  // Stream 0 was registered by the helper, never observed, and still in SendState::Idle.
+  s.handle_stream_reset(s0, 0x0100);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestCancelled.code()
+    }),
+    "unobserved Idle server stream is excluded from H3_NO_ERROR preservation"
+  );
+  assert!(s.poll_transmit().is_none());
+  assert!(s.stream_is_gone(s0));
+  assert!(!s.is_failed());
+
+  // Boundary 2: a General CLIENT is excluded from server-only H3_NO_ERROR preservation —
+  // receiving H3_NO_ERROR purges queued upload DATA and cancels the unfinished send half.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.send_data_on(s0, bytes::Bytes::from_static(b"upload"))
+    .expect("queue upload");
+  c.handle_stream_reset(s0, 0x0100);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestCancelled.code()
+    }),
+    "client receiving H3_NO_ERROR must purge upload and emit RESET_STREAM(H3_REQUEST_CANCELLED)"
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(c.stream_is_gone(s0));
+  assert!(!c.is_failed());
+}
+
+#[test]
+fn control_stream_max_push_id_and_grease_before_settings_still_missing_settings() {
+  let mut sc = [0u8; 64];
+
+  // A server skips MAX_PUSH_ID after SETTINGS, but MAX_PUSH_ID as the first control
+  // frame is NOT excluded from the SETTINGS-first rule.
+  let mut s = Connection::<Server>::new();
+  assert_eq!(
+    s.handle_stream(StreamId::new(2), &[0x00, 0x0d, 0x01, 0x00], &mut sc)
+      .err(),
+    Some(H3Error::MissingSettings)
+  );
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::MissingSettings))
+  );
+
+  // Unknown / GREASE frames are skipped after SETTINGS, but as the first control frame
+  // they are NOT excluded from the SETTINGS-first rule on either role.
+  let mut s2 = Connection::<Server>::new();
+  assert_eq!(
+    s2.handle_stream(StreamId::new(2), &[0x00, 0x21, 0x01, 0xaa], &mut sc)
+      .err(),
+    Some(H3Error::MissingSettings)
+  );
+  assert_eq!(
+    s2.poll_event(),
+    Some(Event::ConnError(H3Error::MissingSettings))
+  );
+
+  let mut c = Connection::<Client>::new();
+  assert_eq!(
+    c.handle_stream(StreamId::new(3), &[0x00, 0x21, 0x01, 0xaa], &mut sc)
+      .err(),
+    Some(H3Error::MissingSettings)
+  );
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::MissingSettings))
+  );
+}
+
+#[test]
+fn qpack_encoder_multiple_set_capacity_zero_and_decoder_out_rejects_stream_cancel() {
+  let mut sc = [0u8; 64];
+
+  // Encoder stream exclusion: repeated Set Dynamic Table Capacity(0) (0x20) bytes are
+  // accepted, while any non-0x20 byte trailing after 0x20 still fails the connection.
+  let mut c = Connection::<Client>::new();
+  assert!(
+    c.handle_stream(StreamId::new(7), &[0x02, 0x20, 0x20], &mut sc)
+      .is_ok()
+  );
+  assert!(!c.is_failed());
+  assert_eq!(
+    c.handle_stream(StreamId::new(7), &[0x20, 0x21], &mut sc)
+      .err(),
+    Some(H3Error::QpackEncoderStreamError)
+  );
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::QpackEncoderStreamError))
+  );
+
+  // Decoder stream exclusion: Stream Cancellation (0x44) is accepted only on QpackDecIn;
+  // on our own write-only QpackDecOut, empty bytes are a no-op while any non-empty byte
+  // (even a valid Stream Cancellation encoding) is QpackDecoderStreamError.
+  let mut s = Connection::<Server>::new();
+  let dec_out = StreamId::new(11);
+  s.provide_stream(StreamRole::QpackDecOut, dec_out);
+  assert!(s.handle_stream(dec_out, &[], &mut sc).is_ok());
+  assert!(!s.is_failed());
+  assert_eq!(
+    s.handle_stream(dec_out, &[0x44], &mut sc).err(),
+    Some(H3Error::QpackDecoderStreamError)
+  );
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecoderStreamError))
+  );
+}

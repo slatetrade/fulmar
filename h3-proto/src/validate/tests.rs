@@ -572,3 +572,240 @@ fn no_status_is_none() {
   let mut hs = decode_field_section_into(&bytes, scratch.as_mut_slice()).unwrap();
   assert_eq!(response_is_interim(&mut hs).unwrap(), None);
 }
+
+// ── invariant exclusions (RFC 9114 §4.2 / §4.3 / RFC 8441 / RFC 9220) ────────
+
+#[test]
+fn te_trailers_exclusion_and_all_forbidden_connection_fields_across_kinds() {
+  // Exclusion: `te: trailers` is the sole permitted `te` value across every message kind.
+  assert!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("te", "trailers"),
+      ]
+    )
+    .is_ok()
+  );
+  assert!(
+    check(
+      MessageKind::Response,
+      &[(":status", "200"), ("te", "trailers")]
+    )
+    .is_ok()
+  );
+  assert!(
+    check(
+      MessageKind::Interim,
+      &[(":status", "103"), ("te", "trailers")]
+    )
+    .is_ok()
+  );
+  assert!(check(MessageKind::Trailers, &[("te", "trailers")]).is_ok());
+
+  // Boundaries of the `te: trailers` exclusion: wrong case or extra tokens are rejected.
+  for &(name, value) in &[
+    ("te", "Trailers"),
+    ("TE", "trailers"),
+    ("te", "trailers, gzip"),
+    ("te", ""),
+  ] {
+    assert_eq!(
+      check(
+        MessageKind::Request,
+        &[
+          (":method", "GET"),
+          (":scheme", "https"),
+          (":path", "/"),
+          (name, value),
+        ]
+      ),
+      Err(H3Error::MessageError),
+      "({name:?}, {value:?}) must not pass the te=trailers exclusion"
+    );
+  }
+
+  // All five forbidden connection-specific fields are rejected across Request, Response, Trailers.
+  for forbidden in [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+  ] {
+    assert_eq!(
+      check(
+        MessageKind::Request,
+        &[
+          (":method", "GET"),
+          (":scheme", "https"),
+          (":path", "/"),
+          (forbidden, "x"),
+        ]
+      ),
+      Err(H3Error::MessageError),
+      "request must reject {forbidden}"
+    );
+    assert_eq!(
+      check(
+        MessageKind::Response,
+        &[(":status", "200"), (forbidden, "x")]
+      ),
+      Err(H3Error::MessageError),
+      "response must reject {forbidden}"
+    );
+    assert_eq!(
+      check(MessageKind::Trailers, &[(forbidden, "x")]),
+      Err(H3Error::MessageError),
+      "trailers must reject {forbidden}"
+    );
+  }
+}
+
+#[test]
+fn extended_connect_missing_path_and_authority_are_errors() {
+  // Extended CONNECT (`:method=CONNECT` + `:protocol`) is excluded from plain CONNECT's
+  // no-scheme/no-path rule and requires `:scheme`, `:path`, and `:authority`.
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+      ]
+    ),
+    Err(H3Error::MessageError),
+    "extended CONNECT missing :path must fail"
+  );
+  assert_eq!(
+    check(
+      MessageKind::Request,
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+      ]
+    ),
+    Err(H3Error::MessageError),
+    "extended CONNECT missing :authority must fail"
+  );
+}
+
+#[test]
+fn outbound_scan_matches_inbound_exclusions() {
+  let run_outbound = |kind: MessageKind, pairs: &[(&str, &str)]| {
+    let mut scan = OutboundScan::new();
+    for &(k, v) in pairs {
+      scan.observe(k, v);
+    }
+    scan.finish(kind)
+  };
+
+  // Accepted exclusions: te=trailers, normal method without :authority, plain CONNECT,
+  // Extended CONNECT, empty trailers.
+  assert!(
+    run_outbound(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("te", "trailers"),
+      ]
+    )
+    .is_ok()
+  );
+  assert!(
+    run_outbound(
+      MessageKind::Request,
+      &[(":method", "CONNECT"), (":authority", "example.com:443")]
+    )
+    .is_ok()
+  );
+  assert!(
+    run_outbound(
+      MessageKind::Request,
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "example.com"),
+      ]
+    )
+    .is_ok()
+  );
+  assert!(run_outbound(MessageKind::Trailers, &[]).is_ok());
+
+  // Rejected cases on the same OutboundScan path.
+  for forbidden in ["keep-alive", "proxy-connection", "upgrade"] {
+    assert_eq!(
+      run_outbound(
+        MessageKind::Response,
+        &[(":status", "200"), (forbidden, "x")]
+      ),
+      Err(H3Error::MessageError),
+      "outbound response must reject {forbidden}"
+    );
+  }
+  assert_eq!(
+    run_outbound(
+      MessageKind::Request,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("te", "gzip"),
+      ]
+    ),
+    Err(H3Error::MessageError)
+  );
+  assert_eq!(
+    run_outbound(
+      MessageKind::Request,
+      &[
+        ("x-first", "1"),
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+      ]
+    ),
+    Err(H3Error::MessageError)
+  );
+}
+
+#[test]
+fn response_is_interim_connection_early_return_and_local_err_drain_exclusions() {
+  let mut scratch = [0u8; 64];
+
+  // Exclusion 1: when no local error preceded `:status`, `response_is_interim_connection`
+  // returns early on `:status` without draining later lines (leaving full decode to validate).
+  // Wire: prefix [0x00, 0x00], `:status: 103` (static #24 -> 0xd8), trailing dynamic ref 0x80.
+  let early = [0x00, 0x00, 0xd8, 0x80];
+  let mut hs = decode_field_section_into(&early, &mut scratch).unwrap();
+  assert_eq!(response_is_interim_connection(&mut hs), Ok(Some(true)));
+
+  // Exclusion 2: once a local error (non-UTF-8 value -> InvalidString -> ExcessiveLoad)
+  // occurred BEFORE `:status`, the scan does NOT early-return at `:status`; with clean
+  // trailing lines it returns `ExcessiveLoad`, and with a trailing wire QPACK error it
+  // continues draining so `QpackDecompressionFailed` wins.
+  let local_then_status = [0x00, 0x00, 0x21, b'x', 0x01, 0xff, 0xd9];
+  let mut hs = decode_field_section_into(&local_then_status, &mut scratch).unwrap();
+  assert_eq!(
+    response_is_interim_connection(&mut hs),
+    Err(H3Error::ExcessiveLoad)
+  );
+
+  let local_then_status_then_wire = [0x00, 0x00, 0x21, b'x', 0x01, 0xff, 0xd9, 0x80];
+  let mut hs = decode_field_section_into(&local_then_status_then_wire, &mut scratch).unwrap();
+  assert_eq!(
+    response_is_interim_connection(&mut hs),
+    Err(H3Error::QpackDecompressionFailed)
+  );
+}
