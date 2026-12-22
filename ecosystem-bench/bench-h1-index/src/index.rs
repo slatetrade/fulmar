@@ -5,7 +5,10 @@
 
 use memspan::{Scanner, TierKind};
 
-use crate::masks::{self, TCHAR};
+use crate::{
+  masks::{self, TCHAR},
+  variant::VECTOR_FLATTEN,
+};
 
 /// Main's limits. Positions fit into 16 bits because nothing behind the first limit is looked at.
 pub(crate) const MAX_HEAD_BYTES: usize = 16_384;
@@ -18,7 +21,15 @@ const MAX_POSITIONS: usize = 2 * (MAX_FIELDS + 1);
 /// rubbish: the next block overwrites it, and nothing reads behind the count.
 const UNCONDITIONAL: usize = 8;
 
-pub(crate) const SLOTS: usize = MAX_POSITIONS + UNCONDITIONAL;
+/// The compression writes all 64 positions that a block can have.
+const COMPRESSED: usize = 64;
+
+pub(crate) const SLOTS: usize = MAX_POSITIONS
+  + if VECTOR_FLATTEN {
+    COMPRESSED
+  } else {
+    UNCONDITIONAL
+  };
 pub(crate) type Index = [u16; SLOTS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +182,11 @@ fn flatten<S: Scanner, const STORE: bool>(
   }
   let out = out.get_mut(first..)?;
   let kind = scan.kind();
+  if VECTOR_FLATTEN && kind == TierKind::Avx512 {
+    let out = out.first_chunk_mut::<COMPRESSED>()?;
+    masks::store_positions(scan, mask, base as u16, out);
+    return Some(total as u32);
+  }
   let mut mask = turned(kind, mask);
   for slot in out.first_chunk_mut::<UNCONDITIONAL>()? {
     let position = base + take_lowest(kind, &mut mask);

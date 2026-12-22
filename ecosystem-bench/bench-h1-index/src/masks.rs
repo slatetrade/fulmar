@@ -146,6 +146,29 @@ fn look_up(table: &[bool; 256], block: &[u8; 64]) -> u64 {
   mask
 }
 
+/// Stores `base` plus the number of each bit of `mask`, in order, and rubbish behind them. Only the
+/// AVX-512 tier has an instruction for it, and every other one answers `false`.
+#[inline(always)]
+pub(crate) fn store_positions<S: Scanner>(
+  scan: S,
+  mask: u64,
+  base: u16,
+  out: &mut [u16; 64],
+) -> bool {
+  match scan.kind() {
+    #[cfg(target_arch = "x86_64")]
+    TierKind::Avx512 => {
+      // SAFETY: as in `inside`.
+      unsafe { x86::store_positions(mask, base, out) };
+      true
+    }
+    _ => {
+      let _ = (mask, base, out);
+      false
+    }
+  }
+}
+
 /// Gives `x` back, and hides from the compiler all that it knows about it.
 ///
 /// The flatten needs this. LLVM would gather its eight positions in a vector register, to store them
@@ -212,9 +235,11 @@ mod x86 {
     __m256i, __m512i, _mm_loadu_si128, _mm256_add_epi8, _mm256_and_si256,
     _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_loadu_si256,
     _mm256_movemask_epi8, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
-    _mm256_srli_epi16, _mm512_add_epi8, _mm512_and_si512, _mm512_broadcast_i32x4,
-    _mm512_cmpgt_epi8_mask, _mm512_loadu_si512, _mm512_set1_epi8, _mm512_shuffle_epi8,
-    _mm512_srli_epi16, _mm512_test_epi8_mask,
+    _mm256_srli_epi16, _mm512_add_epi8, _mm512_add_epi16, _mm512_and_si512, _mm512_broadcast_i32x4,
+    _mm512_castsi512_si256, _mm512_cmpgt_epi8_mask, _mm512_cvtepu8_epi16,
+    _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_maskz_compress_epi8, _mm512_set1_epi8,
+    _mm512_set1_epi16, _mm512_shuffle_epi8, _mm512_srli_epi16, _mm512_storeu_si512,
+    _mm512_test_epi8_mask,
   };
 
   use super::HIGH;
@@ -251,6 +276,39 @@ mod x86 {
       _mm512_shuffle_epi8(table_avx512(low), v),
       _mm512_shuffle_epi8(table_avx512(&HIGH), high_nibble),
     )
+  }
+
+  /// 0, 1, 2, and so on to 63.
+  const NUMBERS: [u8; 64] = {
+    let mut numbers = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+      numbers[i] = i as u8;
+      i += 1;
+    }
+    numbers
+  };
+
+  /// The compression goes into a register. The form that writes to memory is slow on AMD.
+  #[inline]
+  #[target_feature(enable = "avx512bw,avx512vbmi2")]
+  fn numbers_of_bits(mask: u64) -> __m512i {
+    _mm512_maskz_compress_epi8(mask, load_avx512(&NUMBERS))
+  }
+
+  #[inline]
+  #[target_feature(enable = "avx512bw,avx512vbmi2")]
+  pub(super) fn store_positions(mask: u64, base: u16, out: &mut [u16; 64]) {
+    let numbers = numbers_of_bits(mask);
+    let base = _mm512_set1_epi16(base as i16);
+    let first = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(numbers));
+    let second = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(numbers));
+    let at = out.as_mut_ptr();
+    // SAFETY: the two stores fill the 128 bytes of `out` and need no alignment.
+    unsafe {
+      _mm512_storeu_si512(at.cast(), _mm512_add_epi16(first, base));
+      _mm512_storeu_si512(at.add(32).cast(), _mm512_add_epi16(second, base));
+    }
   }
 
   #[inline]

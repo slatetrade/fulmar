@@ -13,7 +13,7 @@ import re
 import sys
 
 HEADER = re.compile(r"^[0-9a-f]+ <(.*)>:$")
-BIT_COUNTS = {"x86": ("tzcnt", "blsr", "popcnt"), "arm": ("clz", "cnt", "rbit")}
+BIT_COUNTS = {"x86": ("tzcnt", "blsr", "popcnt", "vpcompressb"), "arm": ("clz", "cnt", "rbit")}
 SOFTWARE = ("bsf", "bsr")
 
 
@@ -67,8 +67,9 @@ def main():
             print(f"  calls {target}" + (f", {times} times" if times > 1 else ""))
         if kind == "x86" and any(counts[op] for op in SOFTWARE):
             wrong.append(f"a bit count in software in {name}")
-        if kind == "x86" and "ParseRequest" in name and not all(counts[op] for op in BIT_COUNTS[kind]):
-            wrong.append(f"no tzcnt, blsr or popcnt in {name}")
+        if kind == "x86" and "ParseRequest" in name:
+            if not (counts["tzcnt"] and counts["popcnt"] and (counts["blsr"] or counts["vpcompressb"])):
+                wrong.append(f"no tzcnt, no popcnt, or neither blsr nor vpcompressb in {name}")
     for kind, name, body in entries:
         print(f"\n\n==== {name}")
         print("\n".join(body))

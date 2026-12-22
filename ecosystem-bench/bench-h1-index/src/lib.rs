@@ -20,6 +20,7 @@ mod line;
 #[allow(unsafe_code)]
 mod masks;
 pub mod stages;
+pub mod variant;
 
 use memspan::{Scanner, WithTier};
 

@@ -20,7 +20,7 @@ use bench_common::{
   },
   varied::{self, FALLBACK_1A},
 };
-use bench_h1_index::{Span, Storage, parse_request_at, parse_response_at};
+use bench_h1_index::{Span, Storage, parse_request_at, parse_response_at, variant::VECTOR_FLATTEN};
 use h1_main::{
   BodyPlan, Client, Connection, General, HeadView, Item, RequestLine, Server, StartLine,
   StatusLine, Target, Version,
@@ -50,6 +50,7 @@ fn the_best_tier_of_this_cpu_is_tested() {
   let kinds: Vec<_> = tiers().iter().map(|tier| tier.kind()).collect();
   let best = Tier::current().kind();
   println!("tiers that ran: {kinds:?}; the best of this CPU: {best:?}");
+  println!("the variant: VECTOR_FLATTEN {VECTOR_FLATTEN}");
   assert!(kinds.contains(&best), "no code for {best:?} was tested");
 }
 
