@@ -75,7 +75,8 @@
 use crate::grammar::{
   FAST_DONE, FAST_MAX_LEN, FastCount, FastParamSpan, ListError, ListMember, ParamIter, ParamSyntax,
   ParamValue, ParameterisedList, QuotedScan, SingletonError, ValidatedParams, ValuelessParameter,
-  is_token, parameterised_list_raw, scan_quoted, scan_tchar_short, singleton_member, skip_ows,
+  is_token, parameterised_list_raw, scan_quoted, scan_token_slice, scan_validated_param_skip_q,
+  singleton_member, skip_ows,
 };
 
 /// The `parameter` production RFC 9110 §8.3.1's `media-type` carries.
@@ -516,12 +517,106 @@ impl<'a> MediaType<'a> {
   }
 }
 
+/// Validates and indexes the remaining `;`-delimited RFC 9110 §5.6.6
+/// parameters of a single-line `Content-Type` after the first parameter has
+/// already been parsed inline.
+#[inline(never)]
+fn try_media_params_rest(
+  params: &[u8],
+  mut pos: usize,
+  s0: FastParamSpan,
+  mut quoted_mask: u8,
+) -> Option<ValidatedParams<'_>> {
+  let mut s1 = FastParamSpan::EMPTY;
+  let mut count = FastCount::One;
+  let mut tail_at = FAST_DONE;
+
+  loop {
+    let p_start = skip_ows(params, pos);
+    match params.get(p_start) {
+      None => break,
+      Some(&b';') => {
+        pos = p_start.saturating_add(1);
+        continue;
+      }
+      Some(_) => {}
+    }
+    let name_len = scan_token_slice(params.get(p_start..)?);
+    if name_len == 0 {
+      return None;
+    }
+    let name_end = p_start.saturating_add(name_len);
+    if params.get(name_end) != Some(&b'=') {
+      return None;
+    }
+    let val_start = name_end.saturating_add(1);
+    let (val_end_stored, after_val, is_quoted) = if params.get(val_start) == Some(&b'"') {
+      match scan_quoted(params, val_start.saturating_add(1), false) {
+        QuotedScan::Closed(qend) => (qend.saturating_sub(1), qend, true),
+        QuotedScan::Open { .. } | QuotedScan::Invalid => return None,
+      }
+    } else {
+      let val_len = scan_token_slice(params.get(val_start..)?);
+      if val_len == 0 {
+        return None;
+      }
+      let end = val_start.saturating_add(val_len);
+      (end, end, false)
+    };
+
+    match count {
+      FastCount::One => {
+        s1 = FastParamSpan {
+          name_start: u16::try_from(p_start).unwrap_or(0),
+          name_end: u16::try_from(name_end).unwrap_or(0),
+          val_end: u16::try_from(val_end_stored).unwrap_or(0),
+        };
+        if is_quoted {
+          quoted_mask |= 2;
+        }
+        count = FastCount::Two;
+      }
+      FastCount::Two => {
+        if tail_at == FAST_DONE {
+          tail_at = u16::try_from(p_start).unwrap_or(0);
+        }
+      }
+      FastCount::Zero => {}
+    }
+
+    match params.get(after_val) {
+      None => break,
+      Some(&b';') => {
+        pos = after_val.saturating_add(1);
+      }
+      Some(&b' ' | &b'\t') => {
+        pos = skip_ows(params, after_val);
+        match params.get(pos) {
+          None => break,
+          Some(&b';') => {
+            pos = pos.saturating_add(1);
+          }
+          Some(_) => return None,
+        }
+      }
+      Some(_) => return None,
+    }
+  }
+
+  Some(ValidatedParams {
+    params,
+    spans: [s0, s1],
+    tail_at,
+    count,
+    quoted_mask,
+  })
+}
+
 /// Validates and indexes the `;`-delimited RFC 9110 §5.6.6 parameter tail of a
-/// single-line `Content-Type`, recording up to two inline spans.
-///
-/// Outlined so [`try_media_type_fast`] and [`media_type`] stay small enough to
-/// inline into callers, letting LLVM eliminate `MediaParams::Mime` branches and
-/// scalar-replace [`ParamIter`] on the parameterless and inline-span paths.
+/// single-line `Content-Type` when the inline first-parameter path does not
+/// apply (leading empty `;` slot or parameter slice longer than
+/// [`FAST_MAX_LEN`]).
+#[cold]
 #[inline(never)]
 fn try_media_params_fast(params: &[u8]) -> Option<ValidatedParams<'_>> {
   let can_index = params.len() <= FAST_MAX_LEN;
@@ -543,7 +638,7 @@ fn try_media_params_fast(params: &[u8]) -> Option<ValidatedParams<'_>> {
       }
       Some(_) => {}
     }
-    let name_len = scan_tchar_short(params.get(p_start..)?);
+    let name_len = scan_token_slice(params.get(p_start..)?);
     if name_len == 0 {
       return None;
     }
@@ -558,7 +653,7 @@ fn try_media_params_fast(params: &[u8]) -> Option<ValidatedParams<'_>> {
         QuotedScan::Open { .. } | QuotedScan::Invalid => return None,
       }
     } else {
-      let val_len = scan_tchar_short(params.get(val_start..)?);
+      let val_len = scan_token_slice(params.get(val_start..)?);
       if val_len == 0 {
         return None;
       }
@@ -627,22 +722,23 @@ fn try_media_params_fast(params: &[u8]) -> Option<ValidatedParams<'_>> {
 /// Single-pass fast path for valid RFC 9110 §8.3.1 `Content-Type` values.
 ///
 /// Validates `type/subtype` and any `;`-separated `token=token` or
-/// `token=quoted-string` parameters in one forward scan, recording up to two
-/// pre-parsed parameter spans inline so [`MediaType::params`] yields common
-/// 0/1/2-parameter values without rescanning. Returns `None` on any comma or
+/// `token=quoted-string` parameters in one forward scan, handling 0- and
+/// 1-parameter values completely inline and recording up to two pre-parsed
+/// parameter spans so [`MediaType::params`] yields common values without
+/// rescanning or out-of-line parameter calls. Returns `None` on any comma or
 /// malformed grammar construct so [`media_type`] falls back to
 /// `singleton_member` with identical error precedence.
 #[inline]
 fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
   let start = skip_ows(value, 0);
   let cur = value.get(start..)?;
-  let ty_len = scan_tchar_short(cur);
+  let ty_len = scan_token_slice(cur);
   if ty_len == 0 {
     return None;
   }
   let (_, after_ty) = cur.split_at_checked(ty_len)?;
   let after_slash = after_ty.strip_prefix(b"/")?;
-  let sub_len = scan_tchar_short(after_slash);
+  let sub_len = scan_token_slice(after_slash);
   if sub_len == 0 {
     return None;
   }
@@ -681,7 +777,67 @@ fn try_media_type_fast(value: &[u8]) -> Option<MediaType<'_>> {
     }
     Some(_) => return None,
   };
-  let validated = try_media_params_fast(params)?;
+
+  let p_start = skip_ows(params, 0);
+  let validated = match params.get(p_start) {
+    None => ValidatedParams::EMPTY,
+    Some(&b';') => try_media_params_fast(params)?,
+    Some(_) if params.len() <= FAST_MAX_LEN => {
+      let name_len = scan_token_slice(params.get(p_start..)?);
+      if name_len == 0 {
+        return None;
+      }
+      let name_end = p_start.saturating_add(name_len);
+      if params.get(name_end) != Some(&b'=') {
+        return None;
+      }
+      let val_start = name_end.saturating_add(1);
+      let (val_end_stored, after_val, quoted_mask) = if params.get(val_start) == Some(&b'"') {
+        match scan_quoted(params, val_start.saturating_add(1), false) {
+          QuotedScan::Closed(qend) => (qend.saturating_sub(1), qend, 1u8),
+          QuotedScan::Open { .. } | QuotedScan::Invalid => return None,
+        }
+      } else {
+        let val_len = scan_token_slice(params.get(val_start..)?);
+        if val_len == 0 {
+          return None;
+        }
+        let end = val_start.saturating_add(val_len);
+        (end, end, 0u8)
+      };
+      let s0 = FastParamSpan {
+        name_start: u16::try_from(p_start).unwrap_or(0),
+        name_end: u16::try_from(name_end).unwrap_or(0),
+        val_end: u16::try_from(val_end_stored).unwrap_or(0),
+      };
+      match params.get(after_val) {
+        None => ValidatedParams {
+          params,
+          spans: [s0, FastParamSpan::EMPTY],
+          tail_at: FAST_DONE,
+          count: FastCount::One,
+          quoted_mask,
+        },
+        Some(&b';') => try_media_params_rest(params, after_val.saturating_add(1), s0, quoted_mask)?,
+        Some(&b' ' | &b'\t') => {
+          let next = skip_ows(params, after_val);
+          match params.get(next) {
+            None => ValidatedParams {
+              params,
+              spans: [s0, FastParamSpan::EMPTY],
+              tail_at: FAST_DONE,
+              count: FastCount::One,
+              quoted_mask,
+            },
+            Some(&b';') => try_media_params_rest(params, next.saturating_add(1), s0, quoted_mask)?,
+            Some(_) => return None,
+          }
+        }
+        Some(_) => return None,
+      }
+    }
+    Some(_) => try_media_params_fast(params)?,
+  };
   Some(MediaType {
     params: MediaParams::Http {
       ty,
@@ -1541,13 +1697,13 @@ pub(crate) fn parse_qvalue(v: &[u8]) -> Option<Weight> {
   }
 }
 
-/// Parses an unquoted RFC 9110 §12.4.2 `qvalue` at the front of `rest` when
-/// followed by OWS, `;`, `,`, or end-of-slice. Returns `None` on quoted or
-/// malformed weights so the caller falls back to the full parser.
+/// Parses an unquoted RFC 9110 §12.4.2 `qvalue` at the front of `rest`,
+/// returning `(weight, consumed_len)`. The caller verifies that the next byte
+/// is OWS, `;`, `,`, or end-of-line so trailing junk falls back cleanly.
 #[inline]
 fn parse_qvalue_prefix(rest: &[u8]) -> Option<(Weight, usize)> {
   let (&first, after_first) = rest.split_first()?;
-  let (weight, len) = match first {
+  match first {
     b'0' => match after_first.split_first() {
       Some((&b'.', digits)) => {
         if let Some(&a) = digits.first()
@@ -1562,42 +1718,38 @@ fn parse_qvalue_prefix(rest: &[u8]) -> Option<(Weight, usize)> {
               && c.is_ascii_digit()
             {
               w = w.wrapping_add(u16::from(c.wrapping_sub(b'0')));
-              (Weight(w), 5)
+              Some((Weight(w), 5))
             } else {
-              (Weight(w), 4)
+              Some((Weight(w), 4))
             }
           } else {
-            (Weight(w), 3)
+            Some((Weight(w), 3))
           }
         } else {
-          (Weight::ZERO, 2)
+          Some((Weight::ZERO, 2))
         }
       }
-      _ => (Weight::ZERO, 1),
+      _ => Some((Weight::ZERO, 1)),
     },
     b'1' => match after_first.split_first() {
       Some((&b'.', digits)) => {
         if digits.first() == Some(&b'0') {
           if digits.get(1) == Some(&b'0') {
             if digits.get(2) == Some(&b'0') {
-              (Weight::ONE, 5)
+              Some((Weight::ONE, 5))
             } else {
-              (Weight::ONE, 4)
+              Some((Weight::ONE, 4))
             }
           } else {
-            (Weight::ONE, 3)
+            Some((Weight::ONE, 3))
           }
         } else {
-          (Weight::ONE, 2)
+          Some((Weight::ONE, 2))
         }
       }
-      _ => (Weight::ONE, 1),
+      _ => Some((Weight::ONE, 1)),
     },
-    _ => return None,
-  };
-  match rest.get(len) {
-    None | Some(b',' | b';' | b' ' | b'\t') => Some((weight, len)),
-    Some(_) => None,
+    _ => None,
   }
 }
 
@@ -1640,15 +1792,80 @@ pub struct MediaRange<'a> {
 }
 
 /// Iterator returned by [`MediaRange::params`], yielding non-`q` parameters in
-/// wire order without rescanning pre-parsed inline spans.
-struct MediaRangeParams<'a>(ParamIter<'a>);
+/// wire order without rescanning pre-parsed inline spans or spilling iterator
+/// state on the common 0/1/2-parameter paths.
+struct MediaRangeParams<'a> {
+  params: &'a [u8],
+  spans: [FastParamSpan; 2],
+  tail_pos: usize,
+  idx: u8,
+  count: FastCount,
+  quoted: u8,
+}
+
+impl<'a> MediaRangeParams<'a> {
+  #[inline(always)]
+  fn new(validated: ValidatedParams<'a>) -> Self {
+    let tail_pos = if validated.tail_at == FAST_DONE {
+      validated.params.len()
+    } else {
+      usize::from(validated.tail_at)
+    };
+    Self {
+      params: validated.params,
+      spans: validated.spans,
+      tail_pos,
+      idx: 0,
+      count: validated.count,
+      quoted: validated.quoted_mask,
+    }
+  }
+}
 
 impl<'a> Iterator for MediaRangeParams<'a> {
   type Item = Result<(&'a [u8], ParamValue<'a>), ListError>;
 
   #[inline(always)]
   fn next(&mut self) -> Option<Self::Item> {
-    self.0.next_skip_q()
+    let idx = self.idx;
+    if idx < self.count as u8 {
+      let [s0, s1] = self.spans;
+      let (span, quoted) = if idx == 0 {
+        (s0, (self.quoted & 1) != 0)
+      } else {
+        (s1, (self.quoted & 2) != 0)
+      };
+      self.idx = idx.wrapping_add(1);
+      let name_start = usize::from(span.name_start);
+      let name_end = usize::from(span.name_end);
+      let val_end = usize::from(span.val_end);
+      let val_start = if quoted {
+        name_end.saturating_add(2)
+      } else {
+        name_end.saturating_add(1)
+      };
+      if let (Some(name), Some(val)) = (
+        self.params.get(name_start..name_end),
+        self.params.get(val_start..val_end),
+      ) {
+        return Some(Ok((
+          name,
+          if quoted {
+            ParamValue::Quoted(val)
+          } else {
+            ParamValue::Token(val)
+          },
+        )));
+      }
+      self.tail_pos = self.params.len();
+      return None;
+    }
+    if self.tail_pos >= self.params.len() {
+      return None;
+    }
+    let (item, next_pos) = scan_validated_param_skip_q(self.params, self.tail_pos);
+    self.tail_pos = next_pos;
+    item.map(Ok)
   }
 }
 
@@ -1687,7 +1904,7 @@ impl<'a> MediaRange<'a> {
   /// range parameter, so none reaches this iterator.
   #[inline(always)]
   pub fn params(&self) -> impl Iterator<Item = Result<(&'a [u8], ParamValue<'a>), ListError>> {
-    MediaRangeParams(self.params.iter())
+    MediaRangeParams::new(self.params)
   }
 }
 
@@ -1792,13 +2009,13 @@ fn try_accept_range_fast<'a>(
 ) -> Option<MediaRange<'a>> {
   let ty_start = *at;
   let cur = line.get(ty_start..)?;
-  let ty_len = scan_tchar_short(cur);
+  let ty_len = scan_token_slice(cur);
   if ty_len == 0 {
     return None;
   }
   let (_, after_ty) = cur.split_at_checked(ty_len)?;
   let after_slash = after_ty.strip_prefix(b"/")?;
-  let sub_len = scan_tchar_short(after_slash);
+  let sub_len = scan_token_slice(after_slash);
   if sub_len == 0 {
     return None;
   }
@@ -1903,20 +2120,32 @@ fn try_accept_range_fast<'a>(
     let p_rest = line.get(p_start..)?;
     if let [b'q' | b'Q', b'=', after_eq @ ..] = p_rest {
       let (w, qlen) = parse_qvalue_prefix(after_eq)?;
+      let after_q = p_start.saturating_add(2).saturating_add(qlen);
       weight = w;
-      pos = skip_ows(line, p_start.saturating_add(2).saturating_add(qlen));
-      match line.get(pos) {
+      match line.get(after_q) {
         None => break line.len(),
-        Some(&b',') => break pos,
+        Some(&b',') => break after_q,
         Some(&b';') => {
-          pos = pos.saturating_add(1);
+          pos = after_q.saturating_add(1);
           continue;
+        }
+        Some(&b' ' | &b'\t') => {
+          pos = skip_ows(line, after_q);
+          match line.get(pos) {
+            None => break line.len(),
+            Some(&b',') => break pos,
+            Some(&b';') => {
+              pos = pos.saturating_add(1);
+              continue;
+            }
+            Some(_) => return None,
+          }
         }
         Some(_) => return None,
       }
     }
 
-    let name_len = scan_tchar_short(p_rest);
+    let name_len = scan_token_slice(p_rest);
     if name_len == 0 {
       return None;
     }
@@ -1931,7 +2160,7 @@ fn try_accept_range_fast<'a>(
         QuotedScan::Open { .. } | QuotedScan::Invalid => return None,
       }
     } else {
-      let val_len = scan_tchar_short(line.get(val_start..)?);
+      let val_len = scan_token_slice(line.get(val_start..)?);
       if val_len == 0 {
         return None;
       }
@@ -1979,12 +2208,22 @@ fn try_accept_range_fast<'a>(
       }
     }
 
-    pos = skip_ows(line, after_val);
-    match line.get(pos) {
+    match line.get(after_val) {
       None => break line.len(),
-      Some(&b',') => break pos,
+      Some(&b',') => break after_val,
       Some(&b';') => {
-        pos = pos.saturating_add(1);
+        pos = after_val.saturating_add(1);
+      }
+      Some(&b' ' | &b'\t') => {
+        pos = skip_ows(line, after_val);
+        match line.get(pos) {
+          None => break line.len(),
+          Some(&b',') => break pos,
+          Some(&b';') => {
+            pos = pos.saturating_add(1);
+          }
+          Some(_) => return None,
+        }
       }
       Some(_) => return None,
     }

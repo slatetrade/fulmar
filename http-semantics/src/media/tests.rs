@@ -2013,6 +2013,58 @@ mod heap {
     assert_eq!(ranges[2].weight(), Weight::ONE);
     assert_eq!(ranges[2].params().count(), 0);
 
+    // Inline first-parameter fast path into `try_media_params_rest` (2+ params
+    // and trailing `;`) as well as empty `;` with trailing OWS.
+    let multi = media_type(b"text/plain; a=1; b=\"two\"; c=3; d=4;").expect("valid multi");
+    let multi_names: Vec<&[u8]> = multi.params().map(|p| p.expect("ok").0).collect();
+    assert_eq!(
+      multi_names,
+      [
+        b"a".as_slice(),
+        b"b".as_slice(),
+        b"c".as_slice(),
+        b"d".as_slice()
+      ]
+    );
+    assert_eq!(
+      media_type(b"text/plain; a=1;")
+        .expect("trailing semi")
+        .params()
+        .count(),
+      1
+    );
+    assert_eq!(
+      media_type(b"text/plain;  ")
+        .expect("empty semi ows")
+        .params()
+        .count(),
+      0
+    );
+
+    // Slow-path `range_from` (triggered by quoted `q="0.6"`) uses unindexed
+    // `MediaRangeParams` + `scan_validated_param_skip_q` and must still skip
+    // quoted `q` while preserving order of surrounding parameters.
+    let quoted_q = accept([b"text/html; a=1; q=\"0.6\"; b=\"two\"".as_slice()])
+      .next()
+      .expect("one range")
+      .expect("valid range");
+    assert_eq!(quoted_q.weight(), Weight(600));
+    let qp: Vec<(&[u8], bool, &[u8])> = quoted_q
+      .params()
+      .map(|p| match p.expect("ok") {
+        (n, ParamValue::Token(v)) => (n, false, v),
+        (n, ParamValue::Quoted(v)) => (n, true, v),
+        _ => panic!("unexpected ParamValue"),
+      })
+      .collect();
+    assert_eq!(
+      qp,
+      [
+        (b"a".as_slice(), false, b"1".as_slice()),
+        (b"b".as_slice(), true, b"two".as_slice()),
+      ]
+    );
+
     // Parameter slice longer than `FAST_MAX_LEN` (> 65534 bytes) falls back
     // cleanly from inline `u16` spans without truncating or panicking.
     let mut huge = Vec::with_capacity(70_000);
