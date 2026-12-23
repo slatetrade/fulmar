@@ -416,7 +416,9 @@ impl<Mo: Mode> Harness<Mo> {
               self.server_saw_trailers = true;
               while hs.next().expect("req trailer").is_some() {}
             }
-            Frame::Response { .. } => panic!("server received a Response"),
+            Frame::Response { .. } | Frame::PushPromise(_) => {
+              panic!("server received a Response or PushPromise")
+            }
             Frame::Data(chunk) => {
               self.server_rx.extend_from_slice(chunk);
               self
@@ -445,7 +447,10 @@ impl<Mo: Mode> Harness<Mo> {
               if self.collect_client_responses {
                 let mut pairs = Vec::new();
                 while let Some(p) = headers.next().expect("resp header") {
-                  pairs.push((p.name().to_string(), p.value().to_string()));
+                  pairs.push((
+                    p.name().to_string(),
+                    std::string::String::from_utf8_lossy(p.value()).into_owned(),
+                  ));
                 }
                 self.client_responses.push((interim, pairs));
               } else {
@@ -454,6 +459,14 @@ impl<Mo: Mode> Harness<Mo> {
             }
             Frame::Trailers(mut hs) => while hs.next().expect("resp trailer").is_some() {},
             Frame::Request(_) => panic!("client received a Request"),
+            Frame::PushPromise(mut pp) => {
+              while pp
+                .headers_mut()
+                .next()
+                .expect("push promise header")
+                .is_some()
+              {}
+            }
             Frame::Data(chunk) => {
               self.client_rx.extend_from_slice(chunk);
               self
@@ -939,7 +952,7 @@ fn incomplete_message_fin_before_headers_is_error() {
   s.start().unwrap();
   let id = StreamId::new(0);
   s.provide_stream(StreamRole::Request, id);
-  s.handle_stream_fin(id); // FIN before any HEADERS
+  let _ = s.handle_stream_fin(id); // FIN before any HEADERS
   assert!(matches!(
     s.poll_event(),
     Some(Event::ConnError(H3Error::RequestIncomplete))
@@ -989,7 +1002,7 @@ fn general_mode_malformed_request_before_response_resets_alone() {
   // Stream A is now malformed BEFORE the server responds: a FIN before ANY HEADERS
   // (`RequestIncomplete`) — exactly the scenario the tunnel-default test treats as
   // connection-fatal. In general mode this is stream-scoped, not connection-fatal.
-  h.server.handle_stream_fin(id_a);
+  let _ = h.server.handle_stream_fin(id_a);
   // The connection is NOT failed and surfaces NO terminal `ConnError`.
   assert!(
     !h.server.is_failed(),
@@ -1368,8 +1381,9 @@ fn tunnel_client_with_trailing(h: &mut Harness, trailing: &[u8]) -> (StreamId, V
 
 #[test]
 fn live_qpack_malformed_trailers_on_tunnel_is_conn_error_not_silent() {
-  // A QPACK-malformed TRAILERS section on the CONNECT tunnel materializes a terminal
-  // ConnError (one tunnel = one connection), NOT a silent `Err`.
+  // RFC 9114 §4.4 / §7.2.2: once a CONNECT tunnel is open (2xx final
+  // response received), any further HEADERS frame is forbidden on the tunnel
+  // stream and fails the connection immediately with H3_FRAME_UNEXPECTED.
   let mut h = Harness::new();
   let (id, bytes) =
     tunnel_client_with_trailing(&mut h, &headers_frame_from_qpack(&MALFORMED_QPACK_PREFIX));
@@ -1382,27 +1396,27 @@ fn live_qpack_malformed_trailers_on_tunnel_is_conn_error_not_silent() {
     let err = loop {
       match frames.next() {
         Ok(Some(Frame::Data(_))) => {}
-        Ok(Some(_)) => panic!("only DATA then the trailers error"),
-        Ok(None) => panic!("the malformed trailers must surface an error, not Ok(None)"),
+        Ok(Some(_)) => panic!("only DATA then the forbidden HEADERS error"),
+        Ok(None) => panic!("the forbidden HEADERS must surface an error, not Ok(None)"),
         Err(e) => break e,
       }
     };
-    assert_eq!(err, H3Error::QpackDecompressionFailed);
+    assert_eq!(err, H3Error::FrameUnexpected);
   }
   assert!(
     h.client.is_terminal(),
-    "a tunnel trailers violation is connection-fatal"
+    "a HEADERS frame on an open tunnel is connection-fatal"
   );
   assert_eq!(
     h.client.poll_event(),
-    Some(Event::ConnError(H3Error::QpackDecompressionFailed)),
-    "the malformed tunnel trailers surfaces as the terminal ConnError"
+    Some(Event::ConnError(H3Error::FrameUnexpected)),
+    "the forbidden tunnel HEADERS surfaces as the terminal ConnError"
   );
 }
 
 #[test]
 fn drop_qpack_malformed_trailers_on_tunnel_is_conn_error_like_next() {
-  // The SAME malformed tunnel trailers DROPPED before consumption is connection-fatal
+  // The SAME forbidden tunnel HEADERS DROPPED before consumption is connection-fatal
   // identically to the live path.
   let mut h = Harness::new();
   let (id, bytes) =
@@ -1416,20 +1430,19 @@ fn drop_qpack_malformed_trailers_on_tunnel_is_conn_error_like_next() {
   }
   assert!(
     h.client.is_terminal(),
-    "drop path: a tunnel trailers violation is still fatal"
+    "drop path: a HEADERS frame on an open tunnel is still fatal"
   );
   assert_eq!(
     h.client.poll_event(),
-    Some(Event::ConnError(H3Error::QpackDecompressionFailed)),
+    Some(Event::ConnError(H3Error::FrameUnexpected)),
     "drop path surfaces the same terminal ConnError as next"
   );
 }
 
 #[test]
 fn drop_semantic_malformed_trailers_on_tunnel_is_conn_error_like_next() {
-  // SEMANTIC: a decodable trailers section with a forbidden `:status` pseudo-header is
-  // rejected by the shared validator on the DROP path too, and on the tunnel that is
-  // connection-fatal (MessageError).
+  // RFC 9114 §4.4: a HEADERS frame on an open CONNECT tunnel is rejected
+  // at frame framing as H3_FRAME_UNEXPECTED on the DROP path identically to next.
   let mut h = Harness::new();
   let (id, bytes) = tunnel_client_with_trailing(&mut h, &trailers_frame_with_pseudo_header());
   let mut scratch = std::vec![0u8; 2048];
@@ -1441,12 +1454,12 @@ fn drop_semantic_malformed_trailers_on_tunnel_is_conn_error_like_next() {
   }
   assert!(
     h.client.is_terminal(),
-    "drop path: a semantic tunnel trailers violation is fatal"
+    "drop path: a tunnel HEADERS violation is fatal"
   );
   assert_eq!(
     h.client.poll_event(),
-    Some(Event::ConnError(H3Error::MessageError)),
-    "drop path surfaces the terminal MessageError"
+    Some(Event::ConnError(H3Error::FrameUnexpected)),
+    "drop path surfaces the terminal FrameUnexpected"
   );
 }
 
@@ -1702,9 +1715,9 @@ fn drop_second_leading_after_final_on_general_resets_like_next() {
 
 #[test]
 fn live_second_leading_after_final_on_tunnel_is_conn_error() {
-  // Baseline (tunnel, live): on the CONNECT tunnel the malformed bodyless trailers after
-  // the final response is connection-fatal (one tunnel = one connection) — a terminal
-  // ConnError(MessageError) from the trailers validator.
+  // Baseline (tunnel, live): once the 2xx final response opens the CONNECT
+  // tunnel, any following HEADERS frame is forbidden and connection-fatal
+  // (`H3_FRAME_UNEXPECTED`).
   let mut c = Connection::<Client>::new();
   let id = StreamId::new(0);
   // A client `provide_stream(Request, ..)` is the tunnel stream (Mode::Tunnel default).
@@ -1716,26 +1729,25 @@ fn live_second_leading_after_final_on_tunnel_is_conn_error() {
     let err = loop {
       match frames.next() {
         Ok(Some(Frame::Response { interim: false, .. })) => {}
-        Ok(Some(_)) => panic!("only the final response then the trailers error"),
-        Ok(None) => panic!("the malformed bodyless trailers must surface an error"),
+        Ok(Some(_)) => panic!("only the final response then the forbidden HEADERS error"),
+        Ok(None) => panic!("the forbidden HEADERS must surface an error"),
         Err(e) => break e,
       }
     };
-    assert_eq!(err, H3Error::MessageError);
+    assert_eq!(err, H3Error::FrameUnexpected);
   }
-  assert!(c.is_terminal(), "a tunnel trailers violation is fatal");
+  assert!(c.is_terminal(), "a tunnel HEADERS violation is fatal");
   assert_eq!(
     c.poll_event(),
-    Some(Event::ConnError(H3Error::MessageError)),
-    "the tunnel malformed bodyless trailers surfaces as the terminal ConnError"
+    Some(Event::ConnError(H3Error::FrameUnexpected)),
+    "the forbidden tunnel HEADERS surfaces as the terminal ConnError"
   );
 }
 
 #[test]
 fn drop_second_leading_after_final_on_tunnel_is_conn_error_like_next() {
-  // DROP parity (tunnel): the SAME sequence DROPPED is connection-fatal identically to the
-  // live path — the leading-complete signal in the shared `accept_headers_section` runs on
-  // the drop path too, so the second section is validated as trailers (`MessageError`).
+  // DROP parity (tunnel): the SAME sequence DROPPED is connection-fatal
+  // identically to the live path (`H3_FRAME_UNEXPECTED`).
   let mut c = Connection::<Client>::new();
   let id = StreamId::new(0);
   c.provide_stream(StreamRole::Request, id);
@@ -1746,11 +1758,11 @@ fn drop_second_leading_after_final_on_tunnel_is_conn_error_like_next() {
   }
   assert!(
     c.is_terminal(),
-    "drop path: a tunnel trailers violation is still fatal"
+    "drop path: a tunnel HEADERS violation is still fatal"
   );
   assert_eq!(
     c.poll_event(),
-    Some(Event::ConnError(H3Error::MessageError)),
+    Some(Event::ConnError(H3Error::FrameUnexpected)),
     "drop path surfaces the same terminal ConnError as next"
   );
 }
@@ -1813,10 +1825,14 @@ fn server_bodyless_request_then_trailers_yields_trailers() {
   // SERVER: a bodyless request (HEADERS, NO DATA) immediately followed by trailers must
   // surface `Frame::Request` then `Frame::Trailers`. The single request completes the
   // leading message (the connection signals `complete_leading`), so the following HEADERS
-  // is trailers even with no DATA.
-  let mut s = server_request_registered_no_peer_settings();
+  // is trailers even with no DATA. (Non-CONNECT request: CONNECT tunnels forbid trailers
+  // per RFC 9114 §4.4.)
+  let mut s = Connection::<Server, General>::new();
+  s.start().expect("start");
+  while s.poll_transmit().is_some() {}
   let id = StreamId::new(0);
-  let mut bytes = request_headers_frame(&CONNECT_REQUEST[..]);
+  s.provide_stream(StreamRole::Request, id);
+  let mut bytes = request_headers_frame(&GET_REQUEST[..]);
   bytes.extend_from_slice(&valid_trailers_frame());
   let mut scratch = std::vec![0u8; 2048];
   let mut saw_request = false;
@@ -1890,7 +1906,9 @@ fn client_interim_then_final_then_bodyless_trailers_classify_correctly() {
           seq.push("trailers");
           while hs.next().expect("trailer field").is_some() {}
         }
-        Frame::Data(_) | Frame::Request(_) => panic!("no DATA / Request expected"),
+        Frame::Data(_) | Frame::Request(_) | Frame::PushPromise(_) => {
+          panic!("no DATA / Request / PushPromise expected")
+        }
       }
     }
   }
@@ -2174,7 +2192,7 @@ fn general_fin_error_reset_not_lost_under_full_tx_ring() {
   assert!(filled, "the ring is full after the response + DATA on B");
   // A FIN before ANY HEADERS on A (`RequestIncomplete`): a stream-scoped reset whose wire
   // enqueue loses to the full ring. The connection survives.
-  h.server.handle_stream_fin(id_a);
+  let _ = h.server.handle_stream_fin(id_a);
   assert!(!h.server.is_failed(), "a general FIN error is not fatal");
   assert!(
     !matches!(h.server.poll_event(), Some(Event::ConnError(_))),
@@ -2323,7 +2341,7 @@ fn general_reset_id_late_fin_is_absorbed_cleanly() {
   // Drain the queued RESET_STREAM so the only later signal is the FIN's (non-)effect.
   while h.server.poll_transmit().is_some() {}
   // The driver reports A's QUIC stream closed (FIN) after the reset.
-  h.server.handle_stream_fin(id_a);
+  let _ = h.server.handle_stream_fin(id_a);
   // Absorbed cleanly: no failure, no `ConnError`, and crucially NO `PeerClosed` (the stream
   // was reset, not half-closed).
   assert!(!h.server.is_failed(), "a FIN on a reset id is not fatal");
@@ -2963,7 +2981,7 @@ fn handle_stream_fin_after_carrier_reset_is_exactly_once_original_code() {
   // control / QPACK stream in this shared id space.
   let id = StreamId::new(40);
   let mut h = general_server_with_condemned_request(id);
-  h.server.handle_stream_fin(id);
+  let _ = h.server.handle_stream_fin(id);
   assert!(h.server.stream_is_gone(id), "the condemned stream is freed");
   assert!(
     !matches!(h.server.poll_event(), Some(Event::PeerClosed)),
@@ -3368,24 +3386,22 @@ fn server_receives_connect_protocol_setting() {
 
 #[test]
 fn peer_settings_exposes_max_field_section_size() {
-  // The decoded peer settings are surfaced (the core also enforces the peer's
-  // MAX_FIELD_SECTION_SIZE on outbound HEADERS at send time; see the open_with /
-  // accept_with size tests). Our own peers never advertise the setting, so it
-  // reads back as None — confirming both that the accessor works and that our
-  // side omits it.
+  // Both roles announce SETTINGS_MAX_FIELD_SECTION_SIZE = 65_536 so peers
+  // know the decoded limit enforced on both static and dynamic header paths.
   let mut h = Harness::new();
   h.run_until_established();
+  let expected = Some(crate::qpack::MAX_DECODED_FIELD_SECTION_BYTES as u64);
   let client_view = h.client.peer_settings().expect("client has peer settings");
   assert_eq!(
     client_view.max_field_section_size(),
-    None,
-    "the server peer advertises no MAX_FIELD_SECTION_SIZE"
+    expected,
+    "the server peer advertises MAX_FIELD_SECTION_SIZE = 65_536"
   );
   let server_view = h.server.peer_settings().expect("server has peer settings");
   assert_eq!(
     server_view.max_field_section_size(),
-    None,
-    "the client peer advertises no MAX_FIELD_SECTION_SIZE"
+    expected,
+    "the client peer advertises MAX_FIELD_SECTION_SIZE = 65_536"
   );
 }
 
@@ -3588,7 +3604,7 @@ fn tunnel_client_fin_before_final_response_fails_with_message_error() {
   let mut c = client_after_peer_settings(&[0x08, 0x01]);
   c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
   c.provide_stream(StreamRole::Request, id);
-  c.handle_stream_fin(id);
+  let _ = c.handle_stream_fin(id);
   let error = match c.poll_event() {
     Some(Event::ConnError(error)) => error,
     other => panic!("expected a connection error, got {other:?}"),
@@ -3622,7 +3638,7 @@ fn handle_stream_fin_mid_frame_enqueues_conn_error() {
     assert!(frames.next().expect("no frames yet").is_none());
   }
   // A FIN now ends the stream mid-frame: a connection-level frame error.
-  c.handle_stream_fin(id);
+  let _ = c.handle_stream_fin(id);
   assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
   assert_eq!(c.poll_event(), None);
 }
@@ -3694,7 +3710,7 @@ fn duplicate_control_stream_is_stream_creation_error() {
   // Second, different id 11, also control → H3_STREAM_CREATION_ERROR.
   assert!(matches!(
     c.handle_stream(StreamId::new(11), &[0x00], &mut sc).err(),
-    Some(H3Error::StreamCreation)
+    Some(Error::Protocol(H3Error::StreamCreation))
   ));
 }
 
@@ -3714,7 +3730,7 @@ fn control_stream_fin_is_closed_critical() {
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
   let _ = c.handle_stream(StreamId::new(11), &[0x00], &mut sc); // register control stream
-  c.handle_stream_fin(StreamId::new(11));
+  let _ = c.handle_stream_fin(StreamId::new(11));
   assert!(matches!(
     c.poll_event(),
     Some(Event::ConnError(H3Error::ClosedCriticalStream))
@@ -4049,7 +4065,7 @@ fn deliver_connect_request(s: &mut StaticConnection<Server>, req_id: StreamId) {
         saw_request = true;
         while hs.next().expect("req header").is_some() {}
       }
-      Frame::Response { .. } | Frame::Trailers(_) | Frame::Data(_) => {
+      Frame::Response { .. } | Frame::Trailers(_) | Frame::Data(_) | Frame::PushPromise(_) => {
         panic!("expected only the request HEADERS")
       }
     }
@@ -4366,11 +4382,19 @@ fn feed_after_settings(frame_bytes: &[u8]) -> Result<(), H3Error> {
   let mut c = Connection::<Server>::new();
   let mut sc = [0u8; 128];
   let id = StreamId::new(2);
+  let map_err = |e: Error| match e {
+    Error::Protocol(h3) => h3,
+    other => panic!("unexpected non-protocol handle_stream error: {other:?}"),
+  };
   // First, the control stream + a valid (empty) SETTINGS frame.
   let setup = peer_control_settings(&[]);
-  c.handle_stream(id, &setup, &mut sc).map(|_| ())?;
+  c.handle_stream(id, &setup, &mut sc)
+    .map(|_| ())
+    .map_err(map_err)?;
   // Then the frame under test, on the (now registered) control stream.
-  c.handle_stream(id, frame_bytes, &mut sc).map(|_| ())
+  c.handle_stream(id, frame_bytes, &mut sc)
+    .map(|_| ())
+    .map_err(map_err)
 }
 
 #[test]
@@ -4445,7 +4469,7 @@ fn non_settings_first_control_frame_is_missing_settings() {
   let bytes = [0x00u8, 0x00, 0x00]; // ctrl type, DATA frame type, length 0
   assert_eq!(
     c.handle_stream(StreamId::new(2), &bytes, &mut sc).err(),
-    Some(H3Error::MissingSettings)
+    Some(Error::Protocol(H3Error::MissingSettings))
   );
 }
 
@@ -4460,7 +4484,7 @@ fn oversized_control_settings_is_excessive_load_not_panic() {
   let bytes = [0x00u8, 0x04, 0x44, 0x01];
   assert_eq!(
     c.handle_stream(StreamId::new(2), &bytes, &mut sc).err(),
-    Some(H3Error::ExcessiveLoad)
+    Some(Error::Protocol(H3Error::ExcessiveLoad))
   );
 }
 
@@ -4590,7 +4614,7 @@ fn flooding_inbound_uni_streams_past_cap_is_excessive_load() {
   let overflow = StreamId::new(9999);
   assert_eq!(
     c.handle_stream(overflow, &[0x21, 0xaa], &mut sc).err(),
-    Some(H3Error::ExcessiveLoad)
+    Some(Error::Protocol(H3Error::ExcessiveLoad))
   );
 }
 
@@ -4646,7 +4670,7 @@ fn duplicate_control_stream_survives_when_table_has_room() {
   // A second control stream on a different id is still a creation error.
   assert_eq!(
     c.handle_stream(StreamId::new(11), &[0x00], &mut sc).err(),
-    Some(H3Error::StreamCreation)
+    Some(Error::Protocol(H3Error::StreamCreation))
   );
 }
 
@@ -4662,7 +4686,7 @@ fn push_uni_stream_is_id_error() {
   assert_eq!(
     c.handle_stream(StreamId::new(7), &[0x01, 0xaa, 0xbb], &mut sc)
       .err(),
-    Some(H3Error::IdError),
+    Some(Error::Protocol(H3Error::IdError)),
     "a push unidirectional stream must fail the connection with H3_ID_ERROR"
   );
 }
@@ -4683,7 +4707,7 @@ fn push_uni_stream_with_split_type_varint_is_id_error() {
   }
   assert_eq!(
     c.handle_stream(id, &[0x01], &mut sc).err(),
-    Some(H3Error::IdError),
+    Some(Error::Protocol(H3Error::IdError)),
     "a push type completing across feeds is still H3_ID_ERROR"
   );
 }
@@ -4719,7 +4743,7 @@ fn fin_on_classified_ignored_uni_stream_frees_its_slot() {
   // Cleanly FIN every GREASE stream: each closed extension stream must free its
   // slot, and FINing an Ignored stream is NOT a closed-critical-stream error.
   for i in 0..(super::UNI_CAP as u64) {
-    c.handle_stream_fin(StreamId::new(3003 + 4 * i));
+    let _ = c.handle_stream_fin(StreamId::new(3003 + 4 * i));
   }
   assert_eq!(
     c.poll_event(),
@@ -4817,7 +4841,7 @@ fn fin_on_partial_type_varint_stream_frees_its_slot() {
   }
   // FIN the first partial stream: closing before declaring a type frees its slot
   // and must NOT be treated as a closed critical stream (no ConnError event).
-  c.handle_stream_fin(StreamId::new(703));
+  let _ = c.handle_stream_fin(StreamId::new(703));
   assert_eq!(c.poll_event(), None, "pending-stream FIN is not critical");
   assert!(!c.is_terminal(), "a pending-stream FIN keeps it healthy");
   // With a slot freed, a fresh inbound uni stream is accepted again.
@@ -4844,7 +4868,7 @@ fn flooding_partial_type_varint_streams_past_cap_is_excessive_load() {
   // One more distinct (still-partial) inbound uni stream overflows the table.
   assert_eq!(
     c.handle_stream(StreamId::new(8891), &[0x40], &mut sc).err(),
-    Some(H3Error::ExcessiveLoad)
+    Some(Error::Protocol(H3Error::ExcessiveLoad))
   );
   // The overflow is connection-fatal — it routes through `fail`, making the
   // connection terminal and enqueuing exactly one ConnError(ExcessiveLoad).
@@ -4913,22 +4937,25 @@ impl ShrinkingHeaders {
 }
 
 impl Headers for ShrinkingHeaders {
-  fn for_each(&self, f: &mut dyn FnMut(&str, &str)) -> Result<(), Error> {
+  fn for_each(&self, f: &mut dyn FnMut(crate::headers::HeaderField<'_>)) -> Result<(), Error> {
     let n = self.calls.get();
     self.calls.set(n.saturating_add(1));
     if n == 0 {
       // First traversal: a small, VALID plain CONNECT (well within any sane limit) —
       // the outbound validator now runs on this same pass, so the section must be a
       // well-formed request, not just small.
-      f(":method", "CONNECT");
-      f(":authority", "example.com");
+      f(crate::headers::HeaderField::new(":method", b"CONNECT"));
+      f(crate::headers::HeaderField::new(
+        ":authority",
+        b"example.com",
+      ));
     } else {
       // Any later traversal: a much larger section (would blow a tiny limit).
       for _ in 0..16 {
-        f(
+        f(crate::headers::HeaderField::new(
           "x-large-header-name",
-          "a-fairly-long-header-value-component",
-        );
+          b"a-fairly-long-header-value-component",
+        ));
       }
     }
     Ok(())
@@ -4962,11 +4989,14 @@ fn open_with_single_pass_sends_exactly_the_validated_field_section() {
   let mut lines =
     crate::qpack::decode_field_section_into(fs, &mut scratch).expect("field section decodes");
   let first = lines.next().expect("ok").expect("one field");
-  assert_eq!((first.name(), first.value()), (":method", "CONNECT"));
+  assert_eq!(
+    (first.name(), first.value()),
+    (":method", b"CONNECT".as_slice())
+  );
   let second = lines.next().expect("ok").expect("two fields");
   assert_eq!(
     (second.name(), second.value()),
-    (":authority", "example.com")
+    (":authority", b"example.com".as_slice())
   );
   assert!(
     lines.next().expect("ok").is_none(),
@@ -5040,15 +5070,15 @@ impl FlipStatusHeaders {
 }
 
 impl Headers for FlipStatusHeaders {
-  fn for_each(&self, f: &mut dyn FnMut(&str, &str)) -> Result<(), Error> {
+  fn for_each(&self, f: &mut dyn FnMut(crate::headers::HeaderField<'_>)) -> Result<(), Error> {
     let n = self.calls.get();
     self.calls.set(n.saturating_add(1));
     if n == 0 {
       // First traversal: a FINAL status.
-      f(":status", "200");
+      f(crate::headers::HeaderField::new(":status", b"200"));
     } else {
       // Any later traversal: an INTERIM status.
-      f(":status", "103");
+      f(crate::headers::HeaderField::new(":status", b"103"));
     }
     Ok(())
   }
@@ -5071,7 +5101,9 @@ fn transmitted_status(h: &mut Harness<General>, id: StreamId) -> String {
     crate::qpack::decode_field_section_into(fs, &mut scratch).expect("field section decodes");
   let first = lines.next().expect("ok").expect("one field");
   assert_eq!(first.name(), ":status", "the sole field is :status");
-  first.value().to_string()
+  core::str::from_utf8(first.value())
+    .expect("status utf8")
+    .to_string()
 }
 
 #[test]
@@ -5576,13 +5608,19 @@ struct RepeatedHeaders {
 }
 
 impl Headers for RepeatedHeaders {
-  fn for_each(&self, f: &mut dyn FnMut(&str, &str)) -> Result<(), Error> {
+  fn for_each(&self, f: &mut dyn FnMut(crate::headers::HeaderField<'_>)) -> Result<(), Error> {
     // A valid plain CONNECT (`:method` + `:authority`) so the section passes the
     // outbound request validator that now runs in the same encode pass.
-    f(":method", "CONNECT");
-    f(":authority", "example.com");
+    f(crate::headers::HeaderField::new(":method", b"CONNECT"));
+    f(crate::headers::HeaderField::new(
+      ":authority",
+      b"example.com",
+    ));
     for _ in 0..self.count {
-      f(self.name, self.value);
+      f(crate::headers::HeaderField::new(
+        self.name,
+        self.value.as_bytes(),
+      ));
     }
     Ok(())
   }
@@ -5728,7 +5766,7 @@ fn qpack_encoder_stream_instruction_is_encoder_stream_error() {
   // instruction byte (Set Dynamic Table Capacity), forbidden here.
   assert_eq!(
     c.handle_stream(id, &[0x02, 0x3f], &mut sc).err(),
-    Some(H3Error::QpackEncoderStreamError)
+    Some(Error::Protocol(H3Error::QpackEncoderStreamError))
   );
 }
 
@@ -5741,7 +5779,7 @@ fn qpack_decoder_stream_instruction_is_decoder_stream_error() {
   let id = StreamId::new(3);
   assert_eq!(
     c.handle_stream(id, &[0x03, 0x01], &mut sc).err(),
-    Some(H3Error::QpackDecoderStreamError)
+    Some(Error::Protocol(H3Error::QpackDecoderStreamError))
   );
 }
 
@@ -5761,7 +5799,7 @@ fn qpack_encoder_stream_instruction_split_after_type_is_encoder_stream_error() {
   }
   assert_eq!(
     c.handle_stream(id, &[0x3f], &mut sc).err(),
-    Some(H3Error::QpackEncoderStreamError),
+    Some(Error::Protocol(H3Error::QpackEncoderStreamError)),
     "a later instruction on the registered encoder stream is the encoder code"
   );
 }
@@ -5794,7 +5832,7 @@ fn qpack_encoder_stream_set_capacity_one_is_encoder_stream_error() {
   let id = StreamId::new(7);
   assert_eq!(
     c.handle_stream(id, &[0x02, 0x21], &mut sc).err(),
-    Some(H3Error::QpackEncoderStreamError),
+    Some(Error::Protocol(H3Error::QpackEncoderStreamError)),
     "Set Capacity(1) on the encoder stream must be the encoder-stream error"
   );
 }
@@ -5808,7 +5846,7 @@ fn qpack_encoder_stream_insert_with_name_ref_is_encoder_stream_error() {
   let id = StreamId::new(7);
   assert_eq!(
     c.handle_stream(id, &[0x02, 0x80], &mut sc).err(),
-    Some(H3Error::QpackEncoderStreamError),
+    Some(Error::Protocol(H3Error::QpackEncoderStreamError)),
     "Insert With Name Reference on the encoder stream must be the encoder-stream error"
   );
 }
@@ -5845,9 +5883,17 @@ fn client_feed_after_settings(frame_bytes: &[u8]) -> Result<(), H3Error> {
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 128];
   let id = StreamId::new(3);
+  let map_err = |e: Error| match e {
+    Error::Protocol(h3) => h3,
+    other => panic!("unexpected non-protocol handle_stream error: {other:?}"),
+  };
   let setup = peer_control_settings(&[]);
-  c.handle_stream(id, &setup, &mut sc).map(|_| ())?;
-  c.handle_stream(id, frame_bytes, &mut sc).map(|_| ())
+  c.handle_stream(id, &setup, &mut sc)
+    .map(|_| ())
+    .map_err(map_err)?;
+  c.handle_stream(id, frame_bytes, &mut sc)
+    .map(|_| ())
+    .map_err(map_err)
 }
 
 #[test]
@@ -6033,7 +6079,7 @@ fn out_of_order_calls_do_not_panic() {
   assert!(c.send_data(b"x").is_err(), "send before established");
   c.close(); // close before start
   c.close(); // close twice
-  c.handle_stream_fin(StreamId::new(123)); // FIN on an unknown id
+  let _ = c.handle_stream_fin(StreamId::new(123)); // FIN on an unknown id
   c.handle_stream_reset(StreamId::new(123), 0); // reset on an unknown id
   let mut s = Connection::<Server>::new();
   // accept_with on a fresh server that has not `start`ed is terminal `Closed` (the
@@ -6041,7 +6087,7 @@ fn out_of_order_calls_do_not_panic() {
   // the request/SETTINGS it would be the retriable WouldBlock; see
   // `server_accept_before_request_errors`.)
   assert_eq!(s.accept_with(&RESPONSE[..]), Err(Error::Closed));
-  s.handle_stream_fin(StreamId::new(0)); // FIN before any stream registered
+  let _ = s.handle_stream_fin(StreamId::new(0)); // FIN before any stream registered
 }
 
 // ── provide_stream must not silently rebind a role to a new id ────────
@@ -6162,7 +6208,7 @@ fn request_mid_frame_fin_is_terminal_and_signals_once() {
       .expect("partial header must not error");
     assert!(frames.next().expect("no frames yet").is_none());
   }
-  c.handle_stream_fin(id);
+  let _ = c.handle_stream_fin(id);
   assert_eq!(
     c.poll_event(),
     Some(Event::ConnError(H3Error::FrameError)),
@@ -6184,7 +6230,7 @@ fn request_mid_frame_fin_is_terminal_and_signals_once() {
     "send_data after a fatal request FIN must be Closed"
   );
   // A second fatal FIN must NOT enqueue a duplicate ConnError.
-  c.handle_stream_fin(id);
+  let _ = c.handle_stream_fin(id);
   assert_eq!(
     c.poll_event(),
     None,
@@ -6219,7 +6265,7 @@ fn critical_stream_fin_is_terminal_and_signals_once() {
   drain_transmits(&mut s);
   assert!(!s.is_terminal(), "healthy before the critical-stream FIN");
   // FIN the inbound control stream: a closed critical stream.
-  s.handle_stream_fin(StreamId::new(2));
+  let _ = s.handle_stream_fin(StreamId::new(2));
   assert_eq!(
     s.poll_event(),
     Some(Event::ConnError(H3Error::ClosedCriticalStream)),
@@ -6235,7 +6281,7 @@ fn critical_stream_fin_is_terminal_and_signals_once() {
     "send_data after a critical-stream FIN must be Closed"
   );
   // A second critical-stream FIN must NOT enqueue a duplicate event.
-  s.handle_stream_fin(StreamId::new(2));
+  let _ = s.handle_stream_fin(StreamId::new(2));
   assert_eq!(
     s.poll_event(),
     None,
@@ -6264,7 +6310,7 @@ fn clean_request_fin_after_headers_is_peer_closed_and_not_a_teardown() {
   let mut c = client_open_at_tunnel_boundary(id);
   // A clean FIN now lands at a frame boundary in Tunnel of an established tunnel: a
   // graceful half-close.
-  c.handle_stream_fin(id);
+  let _ = c.handle_stream_fin(id);
   // Drain any non-PeerClosed events (e.g. Established) first, then assert the
   // PeerClosed and that the connection stays non-terminal.
   let mut saw_peer_closed = false;
@@ -6318,7 +6364,7 @@ fn client_interim_then_fin_on_tunnel_is_message_error_conn_error() {
     "an interim 1xx does NOT establish the tunnel"
   );
   // The peer FINs after only the interim: the leading message never completed.
-  c.handle_stream_fin(id);
+  let _ = c.handle_stream_fin(id);
   assert_eq!(
     c.poll_event(),
     Some(Event::ConnError(H3Error::MessageError)),
@@ -6358,7 +6404,7 @@ fn client_interim_then_fin_on_general_resets_stream() {
     }
     assert!(frames.next().expect("drain").is_none());
   }
-  h.client.handle_stream_fin(id);
+  let _ = h.client.handle_stream_fin(id);
   assert!(
     !h.client.is_failed(),
     "a FIN after only an interim on a general stream is NOT connection-fatal"
@@ -6410,7 +6456,7 @@ fn client_final_then_fin_on_general_emits_no_connection_peer_closed() {
     }
     assert!(frames.next().expect("drain").is_none());
   }
-  h.client.handle_stream_fin(id);
+  let _ = h.client.handle_stream_fin(id);
   assert!(
     !h.client.is_failed(),
     "a clean FIN after the final response is not connection-fatal"
@@ -6450,7 +6496,7 @@ fn general_full_close_retires_stream_in_both_orders() {
   h.establish_general_get(id);
   // The PEER (client) cleanly FINs its send half FIRST. Records `peer_closed`; the entry
   // stays resident because the server's local send half is still open.
-  h.server.handle_stream_fin(id);
+  let _ = h.server.handle_stream_fin(id);
   assert!(
     !h.server.stream_is_gone(id),
     "a peer FIN alone does not retire a still-locally-open general stream"
@@ -6494,7 +6540,7 @@ fn general_full_close_retires_stream_in_both_orders() {
     !h2.server.stream_is_gone(id2),
     "a local finish alone does not retire a stream the peer has not FIN'd"
   );
-  h2.server.handle_stream_fin(id2);
+  let _ = h2.server.handle_stream_fin(id2);
   assert!(
     h2.server.stream_is_gone(id2),
     "local-finish-then-peer-FIN still retires the fully-closed general stream"
@@ -6516,7 +6562,7 @@ fn server_request_then_fin_no_body_is_clean_no_regression() {
   // `server_ready_to_accept` decodes the peer SETTINGS and the CONNECT request (so the FSM
   // already left `Phase::Headers` via `complete_leading`) and leaves `accept_with` ready.
   let mut s = server_ready_to_accept();
-  s.handle_stream_fin(StreamId::new(0));
+  let _ = s.handle_stream_fin(StreamId::new(0));
   // No error event and not terminal: the request was complete, so the FIN is clean.
   assert!(
     !s.is_terminal(),
@@ -6576,21 +6622,15 @@ fn client_open_at_tunnel_boundary(req_id: StreamId) -> StaticConnection<Client> 
 
 #[test]
 fn lazy_second_headers_routes_through_fail_and_makes_terminal() {
-  // A SECOND HEADERS frame on the established tunnel — a `:status`-bearing section after
-  // the final response — is MALFORMED BODYLESS TRAILERS (a pseudo-header is forbidden in
-  // trailers) surfaced LAZILY by `Frames::next` (not by `handle_stream` itself). This lazy
-  // error must fail the connection rather than merely propagate to the caller: otherwise
-  // the connection would stay Open and a later `send_data` would be accepted on a dead
-  // tunnel. Routing through the centralized `fail` makes the connection terminal, enqueues
-  // exactly one ConnError(MessageError), and makes `send_data` return Closed.
+  // A SECOND HEADERS frame on the established CONNECT tunnel is forbidden per
+  // RFC 9114 §4.4 → H3_FRAME_UNEXPECTED surfaced LAZILY by `Frames::next`.
+  // Routing through centralized `fail` makes the connection terminal, enqueues
+  // exactly one ConnError(FrameUnexpected), and makes `send_data` return Closed.
   let req_id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(req_id);
   // The tunnel is Open: a send works right up until the fatal frame.
   c.send_data(b"pre").expect("send_data works while Open");
   drain_transmits(&mut c);
-  // Feed a SECOND HEADERS frame on the request stream. The leading message completed on
-  // the final response, so this is a trailing section; its `:status` pseudo-header is
-  // forbidden in trailers → H3_MESSAGE_ERROR. The error surfaces on the first pull.
   let second = request_headers_frame(&RESPONSE[..]);
   let mut sc = std::vec![0u8; 512];
   {
@@ -6599,8 +6639,8 @@ fn lazy_second_headers_routes_through_fail_and_makes_terminal() {
       .expect("handle_stream only builds the iterator");
     assert_eq!(
       frames.next().err(),
-      Some(H3Error::MessageError),
-      "a :status-bearing trailing section is the lazy malformed-trailers error"
+      Some(H3Error::FrameUnexpected),
+      "a HEADERS frame on an open CONNECT tunnel is H3_FRAME_UNEXPECTED"
     );
   }
   // The lazy error routed through `fail` → terminal + one ConnError.
@@ -6615,7 +6655,7 @@ fn lazy_second_headers_routes_through_fail_and_makes_terminal() {
   );
   assert_eq!(
     c.poll_event(),
-    Some(Event::ConnError(H3Error::MessageError)),
+    Some(Event::ConnError(H3Error::FrameUnexpected)),
     "the lazy error is surfaced as exactly one terminal ConnError"
   );
   assert_eq!(c.poll_event(), None, "exactly one ConnError is enqueued");
@@ -6710,11 +6750,11 @@ fn lazy_fatal_then_second_next_yields_no_trailing_data_frames_next_is_fused() {
     let mut frames = c
       .handle_stream(req_id, &input, &mut sc)
       .expect("handle_stream only builds the iterator on an Open connection");
-    // First pull: the malformed bodyless trailers is the lazy error.
+    // First pull: the forbidden HEADERS on the open CONNECT tunnel is the lazy error.
     assert_eq!(
       frames.next().err(),
-      Some(H3Error::MessageError),
-      "a :status-bearing trailing section is the lazy malformed-trailers error"
+      Some(H3Error::FrameUnexpected),
+      "a HEADERS frame on an open CONNECT tunnel is H3_FRAME_UNEXPECTED"
     );
     // Second pull: the iterator is now fused (the connection is Failed). It MUST NOT
     // resume parsing into the trailing DATA frame and surface it as `Frame::Data`.
@@ -6744,8 +6784,8 @@ fn lazy_fatal_then_second_next_yields_no_trailing_data_frames_next_is_fused() {
   );
   assert_eq!(
     c.poll_event(),
-    Some(Event::ConnError(H3Error::MessageError)),
-    "exactly the terminal ConnError(MessageError) — no Frame::Data ahead of it"
+    Some(Event::ConnError(H3Error::FrameUnexpected)),
+    "exactly the terminal ConnError(FrameUnexpected) — no Frame::Data ahead of it"
   );
   assert_eq!(
     c.poll_event(),
@@ -6757,7 +6797,7 @@ fn lazy_fatal_then_second_next_yields_no_trailing_data_frames_next_is_fused() {
 #[test]
 fn lazy_fatal_then_drop_drain_emits_nothing_new_next_drain_parity() {
   // Drop variant — next/drain parity end-to-end: the SAME
-  // `[malformed trailing HEADERS][DATA]` read, but the driver pulls `next()` ONCE
+  // `[forbidden HEADERS][DATA]` read, but the driver pulls `next()` ONCE
   // (getting the `Err`) and then DROPS the `Frames`. The drop-drain
   // (`drain_for_errors`) must be a no-op — its own `is_failed()` top guard already
   // short-circuits a connection the yield path just failed — so it yields/emits
@@ -6774,8 +6814,8 @@ fn lazy_fatal_then_drop_drain_emits_nothing_new_next_drain_parity() {
       .expect("handle_stream only builds the iterator");
     assert_eq!(
       frames.next().err(),
-      Some(H3Error::MessageError),
-      "the malformed trailers fails the connection on the first pull"
+      Some(H3Error::FrameUnexpected),
+      "the forbidden tunnel HEADERS fails the connection on the first pull"
     );
     // Drop `frames` here WITHOUT pulling again: the drop-drain runs over the
     // remaining (post-error) input but is guarded by `is_failed()`, so it is a no-op.
@@ -6786,7 +6826,7 @@ fn lazy_fatal_then_drop_drain_emits_nothing_new_next_drain_parity() {
   );
   assert_eq!(
     c.poll_event(),
-    Some(Event::ConnError(H3Error::MessageError)),
+    Some(Event::ConnError(H3Error::FrameUnexpected)),
     "the drop-drain added nothing: exactly the single terminal ConnError"
   );
   assert_eq!(
@@ -6918,12 +6958,12 @@ fn undrained_request_frames_drop_validates_trailing_forbidden_frame_client() {
   );
   // The fail transition clears the pending queue, so the `Established` queued by the
   // pulled response is DISCARDED — the connection is terminal-priority and
-  // `poll_event` yields EXACTLY the terminal ConnError(MessageError), then None
+  // `poll_event` yields EXACTLY the terminal ConnError(FrameUnexpected), then None
   // (no stale `Established` ahead of it).
   assert_eq!(
     c.poll_event(),
-    Some(Event::ConnError(H3Error::MessageError)),
-    "the trailing malformed trailers surfaces as exactly one terminal ConnError"
+    Some(Event::ConnError(H3Error::FrameUnexpected)),
+    "the trailing forbidden HEADERS on the open tunnel surfaces as one terminal ConnError"
   );
   assert_eq!(
     c.poll_event(),
@@ -6961,7 +7001,7 @@ fn fully_drained_request_frames_drop_is_not_a_spurious_failure() {
           saw = true;
           while hs.next().expect("req header").is_some() {}
         }
-        Frame::Response { .. } | Frame::Trailers(_) | Frame::Data(_) => {
+        Frame::Response { .. } | Frame::Trailers(_) | Frame::Data(_) | Frame::PushPromise(_) => {
           panic!("expected only the request HEADERS")
         }
       }
@@ -7008,7 +7048,7 @@ fn fail_cancels_a_deferred_close_fin() {
       .expect("partial header ok");
     assert!(frames.next().expect("no frames yet").is_none());
   }
-  c.handle_stream_fin(req_id);
+  let _ = c.handle_stream_fin(req_id);
   // The connection is now Failed; draining the ring must yield NO graceful FIN
   // (close_pending was cleared by `fail`, and `try_send_fin` requires Closing).
   let mut saw_fin = false;
@@ -7054,15 +7094,14 @@ fn fail_via_lazy_error_cancels_a_deferred_close_fin() {
     c.is_close_pending(),
     "the deferred FIN must be pending after close() under a full ring"
   );
-  // A lazy fatal error: a `:status`-bearing trailing section after the final response is
-  // malformed trailers (the leading message completed → it is the trailing section).
+  // A lazy fatal error: a HEADERS frame on an open CONNECT tunnel is forbidden.
   let second = request_headers_frame(&RESPONSE[..]);
   let mut sc = std::vec![0u8; 512];
   {
     let mut frames = c
       .handle_stream(req_id, &second, &mut sc)
       .expect("handle_stream only builds the iterator");
-    assert_eq!(frames.next().err(), Some(H3Error::MessageError));
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
   }
   // The lazy fail path clears close_pending directly (via fail_into's &mut bool
   // parameter), so the primary invariant holds — not just the secondary
@@ -7089,7 +7128,7 @@ fn fail_via_lazy_error_cancels_a_deferred_close_fin() {
   );
   assert_eq!(
     c.poll_event(),
-    Some(Event::ConnError(H3Error::MessageError))
+    Some(Event::ConnError(H3Error::FrameUnexpected))
   );
   assert_eq!(c.poll_event(), None, "exactly one ConnError");
 }
@@ -7325,14 +7364,14 @@ fn fail_supersedes_closing_and_still_signals_once() {
   assert_eq!(c.poll_event(), None, "a graceful close enqueues no event");
   // A mid-frame request FIN is now fatal: it must move Closing → Failed and
   // enqueue ConnError exactly once.
-  c.handle_stream_fin(id);
+  let _ = c.handle_stream_fin(id);
   assert_eq!(
     c.poll_event(),
     Some(Event::ConnError(H3Error::FrameError)),
     "a fatal FIN after a graceful close still surfaces the error (Failed > Closing)"
   );
   // A second fatal FIN does not enqueue a duplicate (Failed is idempotent).
-  c.handle_stream_fin(id);
+  let _ = c.handle_stream_fin(id);
   assert_eq!(c.poll_event(), None, "Failed is idempotent");
 }
 
@@ -7445,11 +7484,11 @@ fn drain_on_drop_in_closing_with_forbidden_frame_fails_supersedes_close() {
     !saw_fin,
     "a Failed connection must not flush a deferred graceful FIN"
   );
-  // Exactly one ConnError(MessageError) — the malformed trailers — is observable.
+  // Exactly one ConnError(FrameUnexpected) — the forbidden tunnel HEADERS — is observable.
   assert_eq!(
     c.poll_event(),
-    Some(Event::ConnError(H3Error::MessageError)),
-    "the trailing malformed frame surfaces as exactly one terminal ConnError"
+    Some(Event::ConnError(H3Error::FrameUnexpected)),
+    "the trailing forbidden frame surfaces as exactly one terminal ConnError"
   );
   assert_eq!(c.poll_event(), None, "exactly one ConnError is enqueued");
 }
@@ -8054,7 +8093,7 @@ fn drop_request_frames_unobserved_then_clean_fin_no_peer_closed_server() {
   }
   // A clean FIN at a frame boundary: the FSM (in Tunnel) would otherwise make this a
   // PeerClosed half-close, but the `request_abandoned` guard makes it a no-op.
-  s.handle_stream_fin(StreamId::new(0));
+  let _ = s.handle_stream_fin(StreamId::new(0));
   assert!(
     !s.is_terminal(),
     "a clean FIN on an inert stream is not a teardown"
@@ -8094,7 +8133,7 @@ fn drop_response_frames_unobserved_then_clean_fin_no_peer_closed_client() {
       .expect("handle_stream only builds the iterator");
     // Drop without pulling: marks `request_abandoned`.
   }
-  c.handle_stream_fin(req_id);
+  let _ = c.handle_stream_fin(req_id);
   assert!(
     !c.is_established(),
     "a clean FIN on an inert stream must not establish the tunnel"
@@ -8551,7 +8590,7 @@ fn abandoned_request_then_midframe_fin_is_frame_error_server() {
   );
   // Now FIN mid-frame: the abandoned-stream FIN path validates `RequestStream::fin()`,
   // which reports the mid-frame truncation as a frame error and fails the connection.
-  s.handle_stream_fin(req_id);
+  let _ = s.handle_stream_fin(req_id);
   assert!(
     s.is_terminal(),
     "a mid-frame FIN on an abandoned stream is a framing violation: terminal"
@@ -8709,7 +8748,7 @@ fn terminal_conn_error_survives_saturated_queue_on_critical_stream_fin() {
   // Saturate the event queue.
   saturate_event_queue(&mut c);
   // FIN the critical (control) stream: a no-return fatal path.
-  c.handle_stream_fin(StreamId::new(11));
+  let _ = c.handle_stream_fin(StreamId::new(11));
   assert!(
     c.is_terminal(),
     "closing a critical stream is terminal even with a full queue"
@@ -8721,7 +8760,7 @@ fn terminal_conn_error_survives_saturated_queue_on_critical_stream_fin() {
   );
   assert_eq!(c.poll_event(), None, "the terminal error is delivered once");
   // A second critical-stream FIN must not re-deliver the terminal error.
-  c.handle_stream_fin(StreamId::new(11));
+  let _ = c.handle_stream_fin(StreamId::new(11));
   assert_eq!(
     c.poll_event(),
     None,
@@ -8805,7 +8844,7 @@ fn handle_stream_after_fail_yields_no_data_and_stays_failed() {
   }
   // Fail via a no-return fatal path: FIN the peer's inbound control stream (id 3,
   // registered when `client_after_peer_settings` fed the SETTINGS).
-  c.handle_stream_fin(StreamId::new(3));
+  let _ = c.handle_stream_fin(StreamId::new(3));
   assert!(c.phase.is_failed(), "a critical-stream FIN makes it Failed");
   // Now a request-stream DATA frame must NOT be processed or yielded.
   {
@@ -8879,7 +8918,7 @@ fn handle_stream_after_fail_ignores_control_stream_bytes() {
       .handle_stream(StreamId::new(11), &[0x00], &mut sc)
       .expect("control type byte ok");
   }
-  c.handle_stream_fin(StreamId::new(11));
+  let _ = c.handle_stream_fin(StreamId::new(11));
   assert!(c.phase.is_failed(), "the critical-stream FIN failed it");
   // A forbidden control-stream frame (a DATA frame) would normally be
   // FrameUnexpected, but on a Failed connection `handle_stream` is a no-op: it must
@@ -8911,10 +8950,10 @@ fn handle_stream_fin_after_fail_emits_no_peer_closed_before_conn_error() {
   // Fail via a no-return fatal path: FIN the inbound control stream (id 3). The
   // request FSM stays in Tunnel, so `RequestStream::fin()` would otherwise be a
   // clean Ok(()) → PeerClosed.
-  c.handle_stream_fin(StreamId::new(3));
+  let _ = c.handle_stream_fin(StreamId::new(3));
   assert!(c.phase.is_failed(), "the critical-stream FIN failed it");
   // A request-stream FIN now: must be a no-op (no PeerClosed, no second ConnError).
-  c.handle_stream_fin(req_id);
+  let _ = c.handle_stream_fin(req_id);
   // The NEXT event is the original terminal ConnError — nothing ahead of it.
   assert_eq!(
     c.poll_event(),
@@ -8936,7 +8975,7 @@ fn clean_request_fin_twice_emits_at_most_one_peer_closed() {
   let id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(id);
   // First clean FIN: PeerClosed, connection stays non-terminal (half-close).
-  c.handle_stream_fin(id);
+  let _ = c.handle_stream_fin(id);
   assert_eq!(
     c.poll_event(),
     Some(Event::PeerClosed),
@@ -8944,7 +8983,7 @@ fn clean_request_fin_twice_emits_at_most_one_peer_closed() {
   );
   assert!(!c.is_terminal(), "a clean half-close is not a teardown");
   // Second clean FIN on the (still Tunnel) request stream: NO duplicate PeerClosed.
-  c.handle_stream_fin(id);
+  let _ = c.handle_stream_fin(id);
   assert_eq!(
     c.poll_event(),
     None,
@@ -8995,7 +9034,7 @@ fn pre_establishment_clean_request_fin_defers_peer_closed_until_after_establishe
   let req_id = StreamId::new(0);
   let mut s = server_request_observed_not_yet_accepted(req_id);
   // A clean FIN at the Tunnel frame boundary, BEFORE accept_with: defer, emit nothing.
-  s.handle_stream_fin(req_id);
+  let _ = s.handle_stream_fin(req_id);
   assert!(
     !s.is_terminal(),
     "a clean pre-establishment half-close is not a teardown"
@@ -9046,13 +9085,13 @@ fn second_fin_after_deferred_peer_closed_emits_no_duplicate() {
   let req_id = StreamId::new(0);
   let mut s = server_request_observed_not_yet_accepted(req_id);
   // Pre-establishment FIN (deferred), then accept_with flushes Established + PeerClosed.
-  s.handle_stream_fin(req_id);
+  let _ = s.handle_stream_fin(req_id);
   s.accept_with(&RESPONSE[..]).expect("accept_with succeeds");
   assert_eq!(s.poll_event(), Some(Event::Established));
   assert_eq!(s.poll_event(), Some(Event::PeerClosed));
   assert_eq!(s.poll_event(), None);
   // A second clean FIN on the still-Tunnel request stream: no duplicate PeerClosed.
-  s.handle_stream_fin(req_id);
+  let _ = s.handle_stream_fin(req_id);
   assert_eq!(
     s.poll_event(),
     None,
@@ -9077,7 +9116,7 @@ fn provide_stream_after_fail_is_a_noop() {
       .handle_stream(StreamId::new(11), &[0x00], &mut sc)
       .expect("control type byte ok");
   }
-  c.handle_stream_fin(StreamId::new(11));
+  let _ = c.handle_stream_fin(StreamId::new(11));
   assert!(c.phase.is_failed(), "the critical-stream FIN failed it");
   // Now the driver provides the request stream LATE. On a Failed connection this is
   // a no-op: no id bound, no FSM created.
@@ -9101,7 +9140,7 @@ fn handle_stream_reset_after_fail_emits_no_reset_event() {
   let req_id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(req_id);
   // Fail via a no-return fatal path.
-  c.handle_stream_fin(StreamId::new(3));
+  let _ = c.handle_stream_fin(StreamId::new(3));
   assert!(c.phase.is_failed());
   // A reset on the request stream now: a no-op (no Reset event).
   c.handle_stream_reset(req_id, 0x010c);
@@ -9130,7 +9169,7 @@ fn terminal_conn_error_supersedes_a_previously_queued_reset() {
   assert!(c.phase.is_closing(), "a peer reset enters Closing");
   // Trigger a no-return fatal path BEFORE polling: FIN the peer's inbound control
   // stream (id 3, registered by the SETTINGS feed). Failed supersedes Closing.
-  c.handle_stream_fin(StreamId::new(3));
+  let _ = c.handle_stream_fin(StreamId::new(3));
   assert!(
     c.phase.is_failed(),
     "the critical-stream FIN supersedes Closing"
@@ -9159,7 +9198,7 @@ fn terminal_conn_error_supersedes_a_previously_queued_peer_closed() {
   let req_id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(req_id);
   // A clean request FIN at the Tunnel boundary queues PeerClosed (stays Open).
-  c.handle_stream_fin(req_id);
+  let _ = c.handle_stream_fin(req_id);
   assert!(!c.is_terminal(), "a clean half-close is not a teardown");
   // No-return fatal path BEFORE polling: a second inbound control stream (the peer's
   // control stream id 3 was already classified) is a duplicate critical stream.
@@ -9196,7 +9235,7 @@ fn poll_transmit_is_inert_once_failed_and_drops_queued_data() {
   // Queue a DATA transmit while Open, but do NOT poll it yet.
   c.send_data(b"stale").expect("send_data works while Open");
   // Fail via a no-return fatal path: FIN the inbound control stream (id 3).
-  c.handle_stream_fin(StreamId::new(3));
+  let _ = c.handle_stream_fin(StreamId::new(3));
   assert!(
     c.phase.is_failed(),
     "the critical-stream FIN makes it Failed"
@@ -9501,6 +9540,10 @@ fn feed_control<Ro: Role, Mo: Mode>(
   let mut sc = [0u8; 64];
   c.handle_stream(StreamId::new(id), bytes, &mut sc)
     .map(|_| ())
+    .map_err(|e| match e {
+      Error::Protocol(h3) => h3,
+      other => panic!("unexpected non-protocol handle_stream error: {other:?}"),
+    })
 }
 
 /// A fresh GENERAL client whose peer control stream (id 3) has delivered its
@@ -10379,7 +10422,7 @@ fn rejected_streams_closed_before_their_abort_is_polled_never_fail() {
   for n in 1..=6u64 {
     let id = StreamId::new(4 * n);
     s.provide_stream(StreamRole::Request, id);
-    s.handle_stream_fin(id);
+    let _ = s.handle_stream_fin(id);
     drain_transmits(&mut s);
   }
   assert!(!s.is_failed());
@@ -10484,7 +10527,7 @@ fn goaway_notice_and_lifecycle_events_never_displace_each_other() {
     let mut frames = c.handle_stream(control, &lower, &mut sc).expect("GOAWAY");
     assert!(frames.next().expect("no frames").is_none());
   }
-  c.handle_stream_fin(tunnel);
+  let _ = c.handle_stream_fin(tunnel);
   assert_eq!(
     c.poll_event(),
     Some(Event::PeerClosed),
@@ -11037,7 +11080,7 @@ fn peer_reset_or_fin_clears_pending_stop_sending_on_rejected_request() {
       code: rejected
     })
   );
-  s.handle_stream_fin(r3);
+  let _ = s.handle_stream_fin(r3);
   assert!(
     s.poll_transmit().is_none(),
     "no StopSending after peer already FINed its sending half"
@@ -11047,7 +11090,7 @@ fn peer_reset_or_fin_clears_pending_stop_sending_on_rejected_request() {
   // drop `StopSending`.
   let r4 = StreamId::new(20);
   s.provide_stream(StreamRole::Request, r4);
-  s.handle_stream_fin(r4);
+  let _ = s.handle_stream_fin(r4);
   assert_eq!(
     s.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
@@ -11310,7 +11353,7 @@ fn mid_frame_fin_on_general_stream_fails_connection() {
       .expect("partial frame ok");
     assert!(frames.next().expect("no full frame yet").is_none());
   }
-  c.handle_stream_fin(req);
+  let _ = c.handle_stream_fin(req);
   assert!(c.is_failed(), "mid-frame FIN fails General client");
   assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
   assert_eq!(c.poll_event(), None, "exactly one terminal ConnError");
@@ -11324,7 +11367,7 @@ fn mid_frame_fin_on_general_stream_fails_connection() {
       .expect("partial DATA ok");
     let _ = frames.next().expect("partial DATA chunk");
   }
-  s.handle_stream_fin(accepted);
+  let _ = s.handle_stream_fin(accepted);
   assert!(s.is_failed(), "mid-frame FIN fails General server");
   assert_eq!(s.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
   assert_eq!(s.poll_event(), None);
@@ -11344,7 +11387,7 @@ fn mid_frame_fin_on_general_stream_fails_connection() {
       .expect("iterator built");
   }
   assert!(!c.is_failed(), "abandoned stream has not failed yet");
-  c.handle_stream_fin(req);
+  let _ = c.handle_stream_fin(req);
   assert!(c.is_failed(), "abandoned mid-frame FIN fails connection");
   assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
   assert_eq!(c.poll_event(), None);
@@ -11527,7 +11570,7 @@ fn duplicate_peer_control_stream_fails_across_explicit_and_auto_registration() {
   let err = c
     .handle_stream(StreamId::new(7), &[0x00, 0x07, 0x01, 0x00], &mut scratch)
     .err();
-  assert_eq!(err, Some(H3Error::StreamCreation));
+  assert_eq!(err, Some(Error::Protocol(H3Error::StreamCreation)));
   assert!(c.is_failed());
   assert_eq!(
     c.poll_event(),
@@ -11561,7 +11604,7 @@ fn duplicate_peer_control_stream_fails_across_explicit_and_auto_registration() {
   assert_eq!(
     c.handle_stream(StreamId::new(11), &[0x02], &mut scratch)
       .err(),
-    Some(H3Error::StreamCreation)
+    Some(Error::Protocol(H3Error::StreamCreation))
   );
   assert_eq!(
     c.poll_event(),
@@ -11596,7 +11639,7 @@ fn deferred_reset_closed_by_peer_before_poll_emits_once_without_stop_sending() {
       assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
     }
     if i.is_multiple_of(2) {
-      c.handle_stream_fin(id);
+      let _ = c.handle_stream_fin(id);
     } else {
       c.handle_stream_reset(id, 0x010c);
     }
@@ -11803,7 +11846,7 @@ fn fin_triggered_and_post_fin_resets_emit_one_reset_without_stop_sending() {
   for i in 0..6u64 {
     let id = StreamId::new(i * 4);
     s.provide_stream(StreamRole::Request, id);
-    s.handle_stream_fin(id);
+    let _ = s.handle_stream_fin(id);
     assert_eq!(
       s.poll_transmit().map(|t| t.kind()),
       Some(StreamKind::ResetStream {
@@ -11823,7 +11866,7 @@ fn fin_triggered_and_post_fin_resets_emit_one_reset_without_stop_sending() {
       let mut frames = s.handle_stream(id, &get, &mut scratch).expect("iterator");
       while frames.next().expect("frame").is_some() {}
     }
-    s.handle_stream_fin(id);
+    let _ = s.handle_stream_fin(id);
     s.reset_stream(id, H3Error::RequestCancelled.code());
     assert_eq!(
       s.poll_transmit().map(|t| t.kind()),
@@ -11843,7 +11886,7 @@ fn fin_triggered_and_post_fin_resets_emit_one_reset_without_stop_sending() {
   {
     let _frames = s.handle_stream(id, &get, &mut scratch).expect("iterator");
   }
-  s.handle_stream_fin(id);
+  let _ = s.handle_stream_fin(id);
   s.reset_stream(id, H3Error::RequestCancelled.code());
   assert_eq!(
     s.poll_transmit().map(|t| t.kind()),
@@ -11856,23 +11899,55 @@ fn fin_triggered_and_post_fin_resets_emit_one_reset_without_stop_sending() {
 }
 
 #[test]
-fn non_utf8_field_value_resets_only_stream_while_later_qpack_error_fails_connection() {
-  // RFC 9204 §4.1.2 / RFC 9110 §8.8.3 allow non-UTF-8 octets in field values (e.g. ETag).
-  // Under h3-proto's UTF-8 `&str` `Pair` representation, `QpackError::InvalidString` stays
-  // stream-scoped (`H3_EXCESSIVE_LOAD`) in `General` mode so sibling streams survive,
-  // while any later peer QPACK wire error in the same section still takes precedence and
-  // fails the connection (`QPACK_DECOMPRESSION_FAILED`).
-  let non_utf8_qpack: &[u8] = &[
+fn non_utf8_field_name_resets_only_stream_while_obs_text_value_succeeds_and_later_qpack_error_fails_connection()
+ {
+  // RFC 9110 §5.5: field values may carry obs-text octets (0x80..=0xFF) as
+  // opaque data without resetting the stream. Field names, however, MUST be
+  // lowercase ASCII tokens (RFC 9114 §4.2): a non-UTF-8 field name resets ONLY
+  // that stream (`H3_MESSAGE_ERROR`) in `General` mode while any later peer
+  // QPACK wire error in the same section still takes precedence and fails the
+  // connection (`QPACK_DECOMPRESSION_FAILED`).
+  let obs_val_qpack: &[u8] = &[
     0x00, 0x00, // prefix: RIC=0, Base=0
     0xd9, // :status: 200
-    0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // etag: <non-UTF-8>
+    0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // etag: <obs-text>
   ];
-  let non_utf8_frame = headers_frame_from_qpack(non_utf8_qpack);
+  let obs_val_frame = headers_frame_from_qpack(obs_val_qpack);
+  let non_utf8_name_qpack: &[u8] = &[
+    0x00, 0x00, // prefix: RIC=0, Base=0
+    0xd9, // :status: 200
+    0x22, 0x80, 0xff, 0x01, b'1', // <non-UTF-8 name>: 1
+  ];
+  let non_utf8_frame = headers_frame_from_qpack(non_utf8_name_qpack);
   let mut scratch = std::vec![0u8; 512];
   let s0 = StreamId::new(0);
   let s4 = StreamId::new(4);
 
-  // Live `next()` path: stream-scoped reset on `s4`, sibling `s0` unaffected.
+  // Obs-text field value succeeds cleanly and delivers raw bytes [0x80, 0xff].
+  let mut c_obs = general_client_after_peer_settings();
+  c_obs.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c_obs), 1);
+  {
+    let mut frames = c_obs
+      .handle_stream(s0, &obs_val_frame, &mut scratch)
+      .expect("iterator");
+    let Some(Frame::Response {
+      interim: false,
+      mut headers,
+    }) = frames.next().expect("obs-text response ok")
+    else {
+      panic!("expected Response");
+    };
+    let p0 = headers.next().unwrap().unwrap();
+    assert_eq!((p0.name(), p0.value()), (":status", b"200".as_slice()));
+    let p1 = headers.next().unwrap().unwrap();
+    assert_eq!((p1.name(), p1.value()), ("etag", [0x80u8, 0xff].as_slice()));
+    assert!(headers.next().unwrap().is_none());
+  }
+  assert!(!c_obs.is_failed());
+  assert!(c_obs.poll_transmit().is_none());
+
+  // Live `next()` path: non-UTF-8 field name resets only `s4`, sibling `s0` unaffected.
   let mut c = general_client_after_peer_settings();
   c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
   c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
@@ -11881,25 +11956,25 @@ fn non_utf8_field_value_resets_only_stream_while_later_qpack_error_fails_connect
     let mut frames = c
       .handle_stream(s4, &non_utf8_frame, &mut scratch)
       .expect("iterator");
-    assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+    assert_eq!(frames.next().err(), Some(H3Error::MessageError));
   }
   assert!(
     !c.is_failed(),
-    "non-UTF-8 field value must stay stream-scoped"
+    "non-UTF-8 field name must stay stream-scoped"
   );
   assert_eq!(c.poll_event(), None);
   assert_eq!(
     c.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
       id: s4,
-      code: H3Error::ExcessiveLoad.code()
+      code: H3Error::MessageError.code()
     })
   );
   assert_eq!(
     c.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::StopSending {
       id: s4,
-      code: H3Error::ExcessiveLoad.code()
+      code: H3Error::MessageError.code()
     })
   );
   assert!(c.poll_transmit().is_none());
@@ -11921,22 +11996,22 @@ fn non_utf8_field_value_resets_only_stream_while_later_qpack_error_fails_connect
     c.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
       id: s4,
-      code: H3Error::ExcessiveLoad.code()
+      code: H3Error::MessageError.code()
     })
   );
   assert_eq!(
     c.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::StopSending {
       id: s4,
-      code: H3Error::ExcessiveLoad.code()
+      code: H3Error::MessageError.code()
     })
   );
   assert!(c.poll_transmit().is_none());
   assert!(!c.stream_is_gone(s0));
 
-  // Same non-UTF-8 line followed by out-of-range static index 99 (`0xff, 0x24`):
+  // Same non-UTF-8 name line followed by out-of-range static index 99 (`0xff, 0x24`):
   // peer QPACK wire error takes precedence on both `next()` and drop.
-  let mut non_utf8_then_bad_idx = non_utf8_qpack.to_vec();
+  let mut non_utf8_then_bad_idx = non_utf8_name_qpack.to_vec();
   non_utf8_then_bad_idx.extend_from_slice(&[0xff, 0x24]);
   let bad_frame = headers_frame_from_qpack(&non_utf8_then_bad_idx);
 
@@ -12026,11 +12101,11 @@ fn http_semantic_error_in_later_section_does_not_mask_trailing_qpack_error() {
     assert!(h.client.poll_transmit().is_none());
   }
 
-  // Case 3: second leading section after 100 interim with non-UTF-8 `etag` BEFORE
+  // Case 3: second leading section after 100 interim with non-UTF-8 field name BEFORE
   // `:status: 200` and static index 99 (exercises `response_is_interim_connection`).
   let non_utf8_then_bad_after_interim = interim_then_malformed_interim(&[
     0x00, 0x00, // prefix
-    0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // InvalidString (local limit)
+    0x22, 0x80, 0xff, 0x01, b'1', // InvalidString (non-UTF-8 field name)
     0xd9, // :status: 200
     0xff, 0x24, // QPACK BadStaticIndex
   ]);
@@ -12193,7 +12268,7 @@ fn abandoned_general_stream_retires_on_clean_fin_when_send_closed() {
   {
     let _frames = c.handle_stream(s0, &resp, &mut scratch).expect("iterator");
   }
-  c.handle_stream_fin(s0);
+  let _ = c.handle_stream_fin(s0);
   assert!(!c.is_failed());
   assert_eq!(c.poll_event(), None);
   assert!(c.poll_transmit().is_none());
@@ -12214,7 +12289,7 @@ fn repeated_open_request_rejected_while_pending_reset_is_queued() {
   let s0 = StreamId::new(0);
   c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
   assert_eq!(drain_transmits(&mut c), 1);
-  c.handle_stream_fin(s0);
+  let _ = c.handle_stream_fin(s0);
   assert_eq!(
     c.open_request(s0, &GET_REQUEST[..]),
     Err(Error::Protocol(H3Error::StreamCreation))
@@ -12238,10 +12313,13 @@ fn client_decoder_limit_after_finish_emits_reset_and_stop_sending() {
   // decoder limit during drop-drain, aborting both directions (`RESET_STREAM` then
   // `STOP_SENDING`) stops the server's open response stream (RFC 9114 §4.1.1); a peer
   // FIN before polling suppresses `STOP_SENDING`.
-  let non_utf8_resp = headers_frame_from_qpack(&[
-    0x00, 0x00, 0xd9, 0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff,
+  // Huffman-coded `etag: "000000"` (6 decoded bytes: 6 * 5-bit `00000` + `11`
+  // padding) exceeds the 4-byte decode scratch (`QpackError::Buffer` ->
+  // `H3Error::ExcessiveLoad`), exercising a local decoder limit after client FIN.
+  let oversized_huff_resp = headers_frame_from_qpack(&[
+    0x00, 0x00, 0xd9, 0x24, b'e', b't', b'a', b'g', 0x84, 0x00, 0x00, 0x00, 0x03,
   ]);
-  let mut scratch = std::vec![0u8; 512];
+  let mut scratch = std::vec![0u8; 4];
   let s0 = StreamId::new(0);
 
   let mut c = general_client_after_peer_settings();
@@ -12250,7 +12328,7 @@ fn client_decoder_limit_after_finish_emits_reset_and_stop_sending() {
   assert_eq!(drain_transmits(&mut c), 2);
   {
     let _frames = c
-      .handle_stream(s0, &non_utf8_resp, &mut scratch)
+      .handle_stream(s0, &oversized_huff_resp, &mut scratch)
       .expect("iterator");
   }
   assert_eq!(
@@ -12276,10 +12354,10 @@ fn client_decoder_limit_after_finish_emits_reset_and_stop_sending() {
   assert_eq!(drain_transmits(&mut c), 2);
   {
     let _frames = c
-      .handle_stream(s0, &non_utf8_resp, &mut scratch)
+      .handle_stream(s0, &oversized_huff_resp, &mut scratch)
       .expect("iterator");
   }
-  c.handle_stream_fin(s0);
+  let _ = c.handle_stream_fin(s0);
   assert_eq!(
     c.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
@@ -12355,7 +12433,7 @@ fn qpack_stream_cancellation_survives_goaway_and_rejects_invalid_decoder_instruc
     let mut c = Connection::<Client>::new();
     assert_eq!(
       c.handle_stream(StreamId::new(11), wire, &mut sc).err(),
-      Some(H3Error::QpackDecoderStreamError)
+      Some(Error::Protocol(H3Error::QpackDecoderStreamError))
     );
     assert!(c.is_failed());
     assert_eq!(
@@ -12464,7 +12542,7 @@ fn explicit_general_reset_emits_stop_sending_when_peer_open_and_suppresses_on_cl
       code: H3Error::RequestCancelled.code()
     })
   );
-  c.handle_stream_fin(s0);
+  let _ = c.handle_stream_fin(s0);
   assert!(c.poll_transmit().is_none());
 }
 
@@ -12482,7 +12560,7 @@ fn abandoned_unobserved_general_server_request_retires_on_clean_fin() {
   {
     let _frames = s.handle_stream(s0, &get, &mut scratch).expect("iterator");
   }
-  s.handle_stream_fin(s0);
+  let _ = s.handle_stream_fin(s0);
   assert!(!s.is_failed());
   assert_eq!(s.poll_event(), None);
   assert!(
@@ -12685,7 +12763,7 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
     "GOAWAY refuses any new open_request"
   );
   c.reset_stream(overflow, H3Error::ExcessiveLoad.code());
-  c.handle_stream_fin(overflow);
+  let _ = c.handle_stream_fin(overflow);
   let mut reset_out = Vec::new();
   let mut sibling_seen = false;
   while let Some(t) = c.poll_transmit() {
@@ -12930,7 +13008,7 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
     !s.stream_is_gone(s0),
     "entry retained while response half is open"
   );
-  s.handle_stream_fin(s0);
+  let _ = s.handle_stream_fin(s0);
   s.send_data_on(s0, bytes::Bytes::from_static(b"tail"))
     .expect("response body still allowed");
   s.finish(s0).expect("finish allowed and retires stream");
@@ -13357,7 +13435,7 @@ fn general_client_incomplete_response_fin_emits_message_error() {
   let mut c = general_client_after_peer_settings();
   c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
   assert_eq!(drain_transmits(&mut c), 1);
-  c.handle_stream_fin(s0);
+  let _ = c.handle_stream_fin(s0);
   assert!(!c.is_failed());
   assert_eq!(c.poll_event(), None);
   assert_eq!(
@@ -13380,7 +13458,7 @@ fn general_client_incomplete_response_fin_emits_message_error() {
       .handle_stream(s0, &interim, &mut scratch)
       .expect("interim iterator");
   }
-  c.handle_stream_fin(s0);
+  let _ = c.handle_stream_fin(s0);
   assert!(!c.is_failed());
   assert_eq!(c.poll_event(), None);
   assert_eq!(
@@ -13396,7 +13474,7 @@ fn general_client_incomplete_response_fin_emits_message_error() {
   // Case 3: General server still resets incomplete requests with `H3_REQUEST_INCOMPLETE`.
   let mut s = general_server_handshaking_with_peer_settings();
   s.provide_stream(StreamRole::Request, s0);
-  s.handle_stream_fin(s0);
+  let _ = s.handle_stream_fin(s0);
   assert!(!s.is_failed());
   assert_eq!(s.poll_event(), None);
   assert_eq!(
@@ -13547,7 +13625,9 @@ fn uni_snapshot(s: &StaticConnection<Server, General>) -> Vec<UniSlotSnapshot> {
     .iter()
     .map(|slot| {
       slot.entry.map(|e| match e.state {
-        UniState::Pending { buf, len } => (e.id.get(), None, buf[..len].to_vec()),
+        UniState::Pending { buf, len } | UniState::PushIdPending { buf, len } => {
+          (e.id.get(), None, buf[..len].to_vec())
+        }
         UniState::Classified(role) => (e.id.get(), Some(role), Vec::new()),
       })
     })
@@ -13641,10 +13721,14 @@ fn server_initiated_bidi_on_each_entrance<Mo: Mode>() {
     match entrance {
       "bytes" => assert_eq!(
         c.handle_stream(id, &get, &mut sc).err(),
-        Some(H3Error::StreamCreation),
+        Some(Error::Protocol(H3Error::StreamCreation)),
         "client handle_stream"
       ),
-      "FIN" => c.handle_stream_fin(id),
+      "FIN" => assert_eq!(
+        c.handle_stream_fin(id),
+        Err(Error::Protocol(H3Error::StreamCreation)),
+        "client handle_stream_fin"
+      ),
       _ => c.handle_stream_reset(id, H3Error::RequestCancelled.code()),
     }
     assert_eq!(
@@ -13665,7 +13749,11 @@ fn server_initiated_bidi_on_each_entrance<Mo: Mode>() {
           .expect("a server absorbs a server-initiated bidirectional id");
         assert!(matches!(frames.next(), Ok(None)));
       }
-      "FIN" => s.handle_stream_fin(id),
+      "FIN" => assert_eq!(
+        s.handle_stream_fin(id),
+        Err(Error::Closed),
+        "a server absorbs a FIN on a server-initiated bidirectional id"
+      ),
       _ => s.handle_stream_reset(id, H3Error::RequestCancelled.code()),
     }
     assert_eq!(
@@ -13709,7 +13797,7 @@ fn locally_reset_tunnel_absorbs_late_bytes_fin_and_reset_without_an_event() {
     assert!(matches!(frames.next(), Ok(None)));
   }
   assert_eq!(c.poll_event(), None, "client: late bytes");
-  c.handle_stream_fin(tunnel);
+  let _ = c.handle_stream_fin(tunnel);
   assert_eq!(c.poll_event(), None, "client: FIN");
   c.handle_stream_reset(tunnel, H3Error::RequestCancelled.code());
   assert_eq!(c.poll_event(), None, "client: RESET_STREAM");
@@ -13728,7 +13816,7 @@ fn locally_reset_tunnel_absorbs_late_bytes_fin_and_reset_without_an_event() {
     assert!(matches!(frames.next(), Ok(None)));
   }
   assert_eq!(s.poll_event(), None, "server: late bytes");
-  s.handle_stream_fin(tunnel);
+  let _ = s.handle_stream_fin(tunnel);
   assert_eq!(s.poll_event(), None, "server: FIN");
   s.handle_stream_reset(tunnel, H3Error::RequestCancelled.code());
   assert_eq!(s.poll_event(), None, "server: RESET_STREAM");
@@ -13750,7 +13838,7 @@ fn never_provided_request_id_on<Mo: Mode>() {
       .expect("a request's bytes before its provide_stream are absorbed");
     assert!(matches!(frames.next(), Ok(None)));
   }
-  s.handle_stream_fin(id);
+  let _ = s.handle_stream_fin(id);
   s.handle_stream_reset(id, H3Error::RequestCancelled.code());
   assert_eq!(s.poll_event(), None, "tunnel={}", Mo::IS_TUNNEL);
   assert!(s.poll_transmit().is_none(), "tunnel={}", Mo::IS_TUNNEL);
@@ -13926,27 +14014,43 @@ fn send_response_on_a_peer_reset_or_spent_stream_is_closed() {
 // ── invariant exclusions (Issue #14) ─────────────────────────────────────────
 
 #[test]
-fn dropped_valid_trailers_do_not_abandon_tunnel_stream() {
-  // Exclusion: dropping `Frames` unobserved over a completed leading HEADERS marks
-  // `request_abandoned`, but dropping over valid `Trailers` (like an interim 1xx) does
-  // NOT abandon the stream, so a subsequent clean FIN still surfaces `Event::PeerClosed`.
+fn dropped_valid_trailers_do_not_abandon_general_stream_and_tunnel_rejects_headers() {
+  // On a General GET stream, dropping `Frames` unobserved over valid `Trailers`
+  // does NOT abandon the stream, so a subsequent clean FIN still surfaces `PeerClosed`.
+  let mut hg = Harness::<General>::new();
+  let gid = hg.establish_general_get(StreamId::new(0));
+  let trailers = valid_trailers_frame();
+  let mut scratch = [0u8; 512];
+  {
+    let _frames = hg
+      .server
+      .handle_stream(gid, &trailers, &mut scratch)
+      .expect("frames");
+  }
+  assert!(!hg.server.is_failed());
+  let _ = hg.server.handle_stream_fin(gid);
+  assert!(!hg.server.is_failed());
+  assert_eq!(hg.server.poll_event(), None);
+  assert!(hg.server.poll_transmit().is_none());
+  assert!(
+    hg.server.streams.get(gid).is_none_or(|e| e.peer_closed),
+    "dropping valid trailers on a GET stream must allow clean peer FIN"
+  );
+
+  // On an open CONNECT Tunnel, dropping HEADERS fails with H3_FRAME_UNEXPECTED.
   let mut h = Harness::new();
   h.run_until_established();
   let id = h.request_id.expect("request id");
-  let trailers = valid_trailers_frame();
-  let mut scratch = [0u8; 512];
   {
     let _frames = h
       .server
       .handle_stream(id, &trailers, &mut scratch)
       .expect("frames");
   }
-  assert!(!h.server.is_failed());
-  h.server.handle_stream_fin(id);
+  assert!(h.server.is_failed());
   assert_eq!(
     h.server.poll_event(),
-    Some(Event::PeerClosed),
-    "dropping valid trailers must not set request_abandoned or suppress PeerClosed"
+    Some(Event::ConnError(H3Error::FrameUnexpected))
   );
 }
 
@@ -14002,7 +14106,7 @@ fn control_stream_max_push_id_and_grease_before_settings_still_missing_settings(
   assert_eq!(
     s.handle_stream(StreamId::new(2), &[0x00, 0x0d, 0x01, 0x00], &mut sc)
       .err(),
-    Some(H3Error::MissingSettings)
+    Some(Error::Protocol(H3Error::MissingSettings))
   );
   assert_eq!(
     s.poll_event(),
@@ -14015,7 +14119,7 @@ fn control_stream_max_push_id_and_grease_before_settings_still_missing_settings(
   assert_eq!(
     s2.handle_stream(StreamId::new(2), &[0x00, 0x21, 0x01, 0xaa], &mut sc)
       .err(),
-    Some(H3Error::MissingSettings)
+    Some(Error::Protocol(H3Error::MissingSettings))
   );
   assert_eq!(
     s2.poll_event(),
@@ -14026,7 +14130,7 @@ fn control_stream_max_push_id_and_grease_before_settings_still_missing_settings(
   assert_eq!(
     c.handle_stream(StreamId::new(3), &[0x00, 0x21, 0x01, 0xaa], &mut sc)
       .err(),
-    Some(H3Error::MissingSettings)
+    Some(Error::Protocol(H3Error::MissingSettings))
   );
   assert_eq!(
     c.poll_event(),
@@ -14049,7 +14153,7 @@ fn qpack_encoder_multiple_set_capacity_zero_and_decoder_out_rejects_stream_cance
   assert_eq!(
     c.handle_stream(StreamId::new(7), &[0x20, 0x21], &mut sc)
       .err(),
-    Some(H3Error::QpackEncoderStreamError)
+    Some(Error::Protocol(H3Error::QpackEncoderStreamError))
   );
   assert_eq!(
     c.poll_event(),
@@ -14066,7 +14170,7 @@ fn qpack_encoder_multiple_set_capacity_zero_and_decoder_out_rejects_stream_cance
   assert!(!s.is_failed());
   assert_eq!(
     s.handle_stream(dec_out, &[0x44], &mut sc).err(),
-    Some(H3Error::QpackDecoderStreamError)
+    Some(Error::Protocol(H3Error::QpackDecoderStreamError))
   );
   assert_eq!(
     s.poll_event(),
@@ -14106,30 +14210,30 @@ fn cached_headers_decode_serves_connect_and_large_huffman_sections_across_roles(
           assert_eq!(
             hs.next()
               .unwrap()
-              .map(|p| (p.name().to_string(), p.value().to_string())),
-            Some((":method".to_string(), "GET".to_string()))
+              .map(|p| (p.name().to_string(), p.value().to_vec())),
+            Some((":method".to_string(), b"GET".to_vec()))
           );
           assert_eq!(
             hs.next()
               .unwrap()
-              .map(|p| (p.name().to_string(), p.value().to_string())),
-            Some((":scheme".to_string(), "https".to_string()))
+              .map(|p| (p.name().to_string(), p.value().to_vec())),
+            Some((":scheme".to_string(), b"https".to_vec()))
           );
           assert_eq!(
             hs.next()
               .unwrap()
-              .map(|p| (p.name().to_string(), p.value().to_string())),
-            Some((":path".to_string(), "/".to_string()))
+              .map(|p| (p.name().to_string(), p.value().to_vec())),
+            Some((":path".to_string(), b"/".to_vec()))
           );
           assert_eq!(
             hs.next()
               .unwrap()
-              .map(|p| (p.name().to_string(), p.value().to_string())),
-            Some((":authority".to_string(), "www.example.com".to_string()))
+              .map(|p| (p.name().to_string(), p.value().to_vec())),
+            Some((":authority".to_string(), b"www.example.com".to_vec()))
           );
           let mut custom = 0usize;
           while let Some(p) = hs.next().unwrap() {
-            assert_eq!((p.name(), p.value()), ("x-huff", "aaaaaa"));
+            assert_eq!((p.name(), p.value()), ("x-huff", b"aaaaaa".as_slice()));
             custom += 1;
           }
           assert_eq!(custom, 20);
@@ -14180,9 +14284,9 @@ fn cached_headers_decode_serves_connect_and_large_huffman_sections_across_roles(
           headers: mut hs,
         } => {
           let p0 = hs.next().unwrap().unwrap();
-          assert_eq!((p0.name(), p0.value()), (":status", "100"));
+          assert_eq!((p0.name(), p0.value()), (":status", b"100".as_slice()));
           let p1 = hs.next().unwrap().unwrap();
-          assert_eq!((p1.name(), p1.value()), ("link", "aaaaaa"));
+          assert_eq!((p1.name(), p1.value()), ("link", b"aaaaaa".as_slice()));
           assert!(hs.next().unwrap().is_none());
         }
         _ => panic!("expected interim response"),
@@ -14193,10 +14297,10 @@ fn cached_headers_decode_serves_connect_and_large_huffman_sections_across_roles(
           headers: mut hs,
         } => {
           let p0 = hs.next().unwrap().unwrap();
-          assert_eq!((p0.name(), p0.value()), (":status", "200"));
+          assert_eq!((p0.name(), p0.value()), (":status", b"200".as_slice()));
           let mut seen = 0usize;
           while let Some(p) = hs.next().unwrap() {
-            assert_eq!((p.name(), p.value()), ("x-res", "aaaaaa"));
+            assert_eq!((p.name(), p.value()), ("x-res", b"aaaaaa".as_slice()));
             seen += 1;
           }
           assert_eq!(seen, 8);
@@ -14207,9 +14311,9 @@ fn cached_headers_decode_serves_connect_and_large_huffman_sections_across_roles(
       match frames.next().expect("ok").expect("trailers") {
         Frame::Trailers(mut hs) => {
           let p0 = hs.next().unwrap().unwrap();
-          assert_eq!((p0.name(), p0.value()), ("x-trl", "aaaaaa"));
+          assert_eq!((p0.name(), p0.value()), ("x-trl", b"aaaaaa".as_slice()));
           let p1 = hs.next().unwrap().unwrap();
-          assert_eq!((p1.name(), p1.value()), ("x-tr2", "aaaaaa"));
+          assert_eq!((p1.name(), p1.value()), ("x-tr2", b"aaaaaa".as_slice()));
           assert!(hs.next().unwrap().is_none());
         }
         _ => panic!("expected trailers"),
@@ -14223,16 +14327,16 @@ fn cached_headers_decode_serves_connect_and_large_huffman_sections_across_roles(
 #[test]
 fn non_first_section_preserves_message_error_before_local_limit_on_next_and_drop() {
   // In a non-first section (trailers or post-interim response), an earlier HTTP semantic
-  // violation (`X-Bad: 1` -> MessageError) followed by a non-UTF-8 value (`InvalidString`
+  // violation (`X-Bad: 1` -> MessageError) followed by a scratch-overflow line (`Buffer`
   // -> ExcessiveLoad) with NO wire QPACK error must still report MessageError on both
   // `next()` and drop-drain, while a trailing wire error still supersedes both.
   let id = StreamId::new(0);
-  let mut scratch = [0u8; 256];
+  let mut scratch = [0u8; 4];
 
   let msg_then_local = headers_frame_from_qpack(&[
     0x00, 0x00, // prefix
     0x25, b'X', b'-', b'B', b'a', b'd', 0x01, b'1', // uppercase name -> MessageError
-    0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // non-UTF-8 -> InvalidString
+    0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, // 6B Huffman > 4B scratch -> Buffer (ExcessiveLoad)
   ]);
   for drop_only in [false, true] {
     let (mut h, bytes) = general_client_with_trailing(id, &msg_then_local);
@@ -14256,12 +14360,12 @@ fn non_first_section_preserves_message_error_before_local_limit_on_next_and_drop
     );
   }
 
-  // Same two lines in a post-interim final response (`:status: 200` first, then X-Bad, then non-UTF-8).
+  // Same two lines in a post-interim final response (`:status: 200` first, then X-Bad, then Buffer).
   let post_interim_msg_then_local = interim_then_malformed_interim(&[
     0x00, 0x00, // prefix
     0xd9, // :status: 200
     0x25, b'X', b'-', b'B', b'a', b'd', 0x01, b'1', // MessageError
-    0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // InvalidString
+    0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, // Buffer (ExcessiveLoad)
   ]);
   for drop_only in [false, true] {
     let mut h = general_client_after_open(id);
@@ -14355,11 +14459,11 @@ fn tight_scratch_trailer_fallback_valid_and_malformed_padding_parity() {
         match frames.next().expect("ok").expect("trailers") {
           Frame::Trailers(mut hs) => {
             let p0 = hs.next().unwrap().unwrap();
-            assert_eq!((p0.name(), p0.value()), ("x", "00"));
+            assert_eq!((p0.name(), p0.value()), ("x", b"00".as_slice()));
             let p1 = hs.next().unwrap().unwrap();
             assert_eq!(p1.name(), "y");
             assert_eq!(p1.value().len(), 1024);
-            assert!(p1.value().bytes().all(|b| b == b'0'));
+            assert!(p1.value().iter().all(|&b| b == b'0'));
             assert!(hs.next().unwrap().is_none());
           }
           _ => panic!("expected Frame::Trailers"),
@@ -14447,7 +14551,7 @@ fn over_cap_trailers_and_post_interim_responses_succeed_on_live_and_drop() {
             Frame::Trailers(mut hs) => {
               let mut seen = 0usize;
               while let Some(p) = hs.next().unwrap() {
-                assert_eq!(p.value(), "0000000000000000");
+                assert_eq!(p.value(), b"0000000000000000");
                 seen += 1;
               }
               assert_eq!(seen, count);
@@ -14479,10 +14583,10 @@ fn over_cap_trailers_and_post_interim_responses_succeed_on_live_and_drop() {
               headers: mut hs,
             } => {
               let p0 = hs.next().unwrap().unwrap();
-              assert_eq!((p0.name(), p0.value()), (":status", "200"));
+              assert_eq!((p0.name(), p0.value()), (":status", b"200".as_slice()));
               let mut seen = 1usize;
               while let Some(p) = hs.next().unwrap() {
-                assert_eq!(p.value(), "0000000000000000");
+                assert_eq!(p.value(), b"0000000000000000");
                 seen += 1;
               }
               assert_eq!(seen, count);
@@ -14498,4 +14602,8719 @@ fn over_cap_trailers_and_post_interim_responses_succeed_on_live_and_drop() {
       );
     }
   }
+}
+
+// ── RFC 9412 ORIGIN & RFC 9218 PRIORITY_UPDATE connection tests ──────────────
+
+#[test]
+fn server_origin_roundtrips_and_split_control_delivery() {
+  let mut server = Connection::<Server, General>::new();
+  let mut client = Connection::<Client, General>::new();
+  server.start().unwrap();
+  client.start().unwrap();
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+
+  let mut scratch = [0u8; 512];
+  // Deliver server's control SETTINGS to client.
+  let server_ctrl = server.poll_transmit().unwrap().bytes().to_vec();
+  while server.poll_transmit().is_some() {}
+  while client.poll_transmit().is_some() {}
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &server_ctrl, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(client.peer_origins().is_none());
+
+  // Empty ORIGIN frame received first establishes an explicit empty Origin Set.
+  server.send_origin(core::iter::empty::<&str>()).unwrap();
+  let empty_wire = server.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &empty_wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(0, 0)))
+  );
+  let empty: Vec<&str> = client.peer_origins().expect("empty origin set").collect();
+  assert!(empty.is_empty());
+
+  // Server sends ORIGIN with 2 origins, delivered 1 byte at a time to client.
+  server
+    .send_origin(["https://example.com", "https://[::1]:8443"])
+    .unwrap();
+  let origin_wire = server.poll_transmit().unwrap().bytes().to_vec();
+  for chunk in origin_wire.chunks(1) {
+    let mut f = client
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let ev = client.poll_event();
+  assert!(matches!(ev, Some(Event::Origin(info)) if info.count() == 2));
+  let origins: Vec<&str> = client.peer_origins().expect("peer origins").collect();
+  assert_eq!(origins, ["https://example.com", "https://[::1]:8443"]);
+}
+
+#[test]
+fn multiple_origin_frames_coalesced_in_one_read_and_interleaved_with_grease() {
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  let mut scratch = [0u8; 256];
+
+  // Control stream type 0x00 + empty SETTINGS + ORIGIN("https://a.example") +
+  // GREASE frame (0x21, len 2) + ORIGIN("https://b.example").
+  let mut wire = Vec::new();
+  wire.extend_from_slice(&[0x00, 0x04, 0x00]);
+  let mut buf = [0u8; 64];
+  let n1 = origin::encode_origin_frame(["https://a.example"], &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n1]);
+  wire.extend_from_slice(&[0x21, 0x02, 0xde, 0xad]);
+  let n2 = origin::encode_origin_frame(["https://b.example"], &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n2]);
+
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // OriginInfo describes the most recently received frame (1 origin in
+  // the second ORIGIN frame), while peer_origins() accumulates both frames.
+  assert!(matches!(
+    client.poll_event(),
+    Some(Event::Origin(info)) if info.count() == 1 && info.is_complete()
+  ));
+  let origins: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(origins, ["https://a.example", "https://b.example"]);
+}
+
+#[test]
+fn origin_role_and_malformed_rejections() {
+  // Server receiving ORIGIN from client after SETTINGS MUST ignore it
+  // (RFC 9412 §2.1 / RFC 8336 §2.2), keeping the connection live.
+  let mut server = Connection::<Server, General>::new();
+  server.start().unwrap();
+  let mut scratch = [0u8; 256];
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut buf = [0u8; 64];
+  let n = origin::encode_origin_frame(["https://client.example"], &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n]);
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!server.is_failed());
+  assert!(server.peer_origins().is_none());
+  assert_eq!(server.poll_event(), None);
+
+  // Client receiving ORIGIN before SETTINGS -> H3_MISSING_SETTINGS (RFC 9114 §6.2.1).
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  let err = client
+    .handle_stream(StreamId::new(3), &[0x00, 0x0c, 0x00], &mut scratch)
+    .err();
+  assert_eq!(err, Some(Error::Protocol(H3Error::MissingSettings)));
+
+  // Client receiving truncated ORIGIN entry framing -> fatal H3_FRAME_ERROR.
+  let mut client2 = Connection::<Client, General>::new();
+  client2.start().unwrap();
+  let trunc = [0x00u8, 0x04, 0x00, 0x0c, 0x05, 0x00, 0x06, b'a', b'b', b'c'];
+  let err = client2
+    .handle_stream(StreamId::new(3), &trunc, &mut scratch)
+    .err();
+  assert_eq!(err, Some(Error::Protocol(H3Error::FrameError)));
+
+  // Client receiving invalid or non-canonical default-port ASCII-Origin entries
+  // between valid origins ignores the invalid entries and stays live
+  // (RFC 9412 §2 / RFC 8336 §2.2 / RFC 6454 §6.2).
+  let mut client_skip = Connection::<Client, General>::new();
+  client_skip.start().unwrap();
+  let mut payload = Vec::new();
+  for raw in [
+    b"https://a.example".as_slice(),
+    b"https://a.example:443",
+    b"http://a.example:80",
+    b"https://bad.example/path",
+    b"",
+    b"https://b.example:8443",
+  ] {
+    payload.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+    payload.extend_from_slice(raw);
+  }
+  let mut hdr_buf = [0u8; 8];
+  let hlen =
+    frame::encode_header_raw(frame::ORIGIN_FRAME_TYPE, payload.len() as u64, &mut hdr_buf).unwrap();
+  let mut skip_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  skip_wire.extend_from_slice(&hdr_buf[..hlen]);
+  skip_wire.extend_from_slice(&payload);
+  for chunk in skip_wire.chunks(1) {
+    let mut f = client_skip
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client_skip.is_failed());
+  assert!(matches!(
+    client_skip.poll_event(),
+    Some(Event::Origin(info)) if info.count() == 2
+  ));
+  let kept: Vec<&str> = client_skip.peer_origins().unwrap().collect();
+  assert_eq!(kept, ["https://a.example", "https://b.example:8443"]);
+
+  // Misplaced ORIGIN frame on an ordinary HTTP/3 GET response stream between
+  // HEADERS and DATA MUST be ignored without failing the connection
+  // (RFC 9412 §2.1 / RFC 8336 §2.2).
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+  let req_id = StreamId::new(0);
+  h.client
+    .open_request(
+      req_id,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        (":authority", "example.com"),
+      ][..],
+    )
+    .unwrap();
+  h.pump();
+  // Synthesize a response: 200 HEADERS + empty ORIGIN(0x0c, 0x00) + DATA("ok").
+  let mut resp_wire = Vec::new();
+  let mut qbuf = [0u8; 64];
+  let qlen = qpack::encode_field_section([(":status", "200")].into_iter(), &mut qbuf).unwrap();
+  let mut fh = [0u8; 8];
+  let fhlen = frame::encode_header(FrameType::Headers, qlen as u64, &mut fh).unwrap();
+  resp_wire.extend_from_slice(&fh[..fhlen]);
+  resp_wire.extend_from_slice(&qbuf[..qlen]);
+  resp_wire.extend_from_slice(&[0x0c, 0x00]); // misplaced ORIGIN frame
+  resp_wire.extend_from_slice(&[0x00, 0x02, b'o', b'k']); // DATA("ok")
+  let mut saw_resp = false;
+  let mut body = Vec::new();
+  {
+    let mut frames = h
+      .client
+      .handle_stream(req_id, &resp_wire, &mut scratch)
+      .unwrap();
+    while let Some(frame) = frames.next().unwrap() {
+      match frame {
+        Frame::Response { .. } => saw_resp = true,
+        Frame::Data(chunk) => body.extend_from_slice(chunk),
+        _ => {}
+      }
+    }
+  }
+  assert!(saw_resp);
+  assert_eq!(body, b"ok");
+  assert!(!h.client.is_failed());
+
+  // Server send_origin rejects invalid and non-canonical default-port origins
+  // locally without failing the connection.
+  let mut server2 = Connection::<Server, General>::new();
+  server2.start().unwrap();
+  server2.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  while server2.poll_transmit().is_some() {}
+  assert_eq!(
+    server2.send_origin(["not-an-origin"]),
+    Err(Error::Protocol(H3Error::FrameError))
+  );
+  assert_eq!(
+    server2.send_origin(["https://a.co:443"]),
+    Err(Error::Protocol(H3Error::FrameError))
+  );
+  assert!(!server2.is_failed());
+}
+
+#[test]
+fn client_priority_update_roundtrips_and_handles_edge_cases() {
+  let mut server = Connection::<Server, General>::new();
+  let mut client = Connection::<Client, General>::new();
+  server.start().unwrap();
+  client.start().unwrap();
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+
+  let mut scratch = [0u8; 256];
+  let client_ctrl = client.poll_transmit().unwrap().bytes().to_vec();
+  while client.poll_transmit().is_some() {}
+  while server.poll_transmit().is_some() {}
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &client_ctrl, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+
+  // Client sends valid request-stream PRIORITY_UPDATE (u=0, i) and default (empty field value).
+  let p0 = Priority::new(0, true).unwrap();
+  client
+    .send_priority_update(PriorityTarget::Request(StreamId::new(0)), p0)
+    .unwrap();
+  client
+    .send_priority_update(PriorityTarget::Request(StreamId::new(4)), Priority::DEFAULT)
+    .unwrap();
+  let mut wire = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    wire.extend_from_slice(tx.bytes());
+  }
+
+  // Feed 1 byte at a time to test split control-stream reassembly.
+  for chunk in wire.chunks(1) {
+    let mut f = server
+      .handle_stream(StreamId::new(2), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_request(
+      StreamId::new(0),
+      p0
+    )))
+  );
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_request(
+      StreamId::new(4),
+      Priority::DEFAULT
+    )))
+  );
+  assert_eq!(server.poll_event(), None);
+
+  // Malformed Priority Field Value (trailing comma) is ignored per RFC 9218 §7.1.
+  let mut malformed_frame = [0u8; 32];
+  let hlen = frame::encode_header_raw(
+    frame::PRIORITY_UPDATE_REQUEST_FRAME_TYPE,
+    5,
+    &mut malformed_frame,
+  )
+  .unwrap();
+  malformed_frame[hlen..hlen + 5].copy_from_slice(b"\x08u=1,");
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &malformed_frame[..hlen + 5], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!server.is_failed());
+  assert_eq!(server.poll_event(), None);
+
+  // Unknown extension parameters and invalid urgency ignored; valid incremental kept.
+  let payload = b"\x0cu=9, x-ext=(1 2), i";
+  let mut ext_frame = [0u8; 64];
+  let hlen = frame::encode_header_raw(
+    frame::PRIORITY_UPDATE_REQUEST_FRAME_TYPE,
+    payload.len() as u64,
+    &mut ext_frame,
+  )
+  .unwrap();
+  ext_frame[hlen..hlen + payload.len()].copy_from_slice(payload);
+  {
+    let mut f = server
+      .handle_stream(
+        StreamId::new(2),
+        &ext_frame[..hlen + payload.len()],
+        &mut scratch,
+      )
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_request(
+      StreamId::new(12),
+      Priority::new(3, true).unwrap()
+    )))
+  );
+}
+
+#[test]
+fn priority_update_role_placement_and_id_errors() {
+  let mut scratch = [0u8; 256];
+  let mut frame_buf = [0u8; 32];
+  let flen = frame::encode_priority_update(
+    PriorityTarget::Request(StreamId::new(0)),
+    Priority::new(2, false).unwrap(),
+    &mut frame_buf,
+  )
+  .unwrap();
+
+  // Client receiving PRIORITY_UPDATE from server -> H3_FRAME_UNEXPECTED.
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  wire.extend_from_slice(&frame_buf[..flen]);
+  assert_eq!(
+    client
+      .handle_stream(StreamId::new(3), &wire, &mut scratch)
+      .err(),
+    Some(Error::Protocol(H3Error::FrameUnexpected))
+  );
+
+  // Server receiving PRIORITY_UPDATE on request stream -> H3_FRAME_UNEXPECTED.
+  let mut server = Connection::<Server, General>::new();
+  server.start().unwrap();
+  server.provide_stream(StreamRole::Request, StreamId::new(0));
+  {
+    let mut frames = server
+      .handle_stream(StreamId::new(0), &frame_buf[..flen], &mut scratch)
+      .unwrap();
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+
+  // Server receiving request PRIORITY_UPDATE with non-request stream ID (id=2) -> H3_ID_ERROR.
+  let mut server2 = Connection::<Server, General>::new();
+  server2.start().unwrap();
+  let mut bad_id_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut bad_hdr = [0u8; 16];
+  let hlen =
+    frame::encode_header_raw(frame::PRIORITY_UPDATE_REQUEST_FRAME_TYPE, 4, &mut bad_hdr).unwrap();
+  bad_id_wire.extend_from_slice(&bad_hdr[..hlen]);
+  bad_id_wire.extend_from_slice(b"\x02u=1");
+  assert_eq!(
+    server2
+      .handle_stream(StreamId::new(2), &bad_id_wire, &mut scratch)
+      .err(),
+    Some(Error::Protocol(H3Error::IdError))
+  );
+
+  // Server receiving push PRIORITY_UPDATE (0xf0701) while push is disabled -> H3_ID_ERROR.
+  let mut server3 = Connection::<Server, General>::new();
+  server3.start().unwrap();
+  let plen = frame::encode_priority_update(
+    PriorityTarget::Push(0),
+    Priority::new(1, false).unwrap(),
+    &mut frame_buf,
+  )
+  .unwrap();
+  let mut push_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  push_wire.extend_from_slice(&frame_buf[..plen]);
+  assert_eq!(
+    server3
+      .handle_stream(StreamId::new(2), &push_wire, &mut scratch)
+      .err(),
+    Some(Error::Protocol(H3Error::IdError))
+  );
+
+  // Server receiving empty PRIORITY_UPDATE payload -> H3_FRAME_ERROR.
+  let mut server4 = Connection::<Server, General>::new();
+  server4.start().unwrap();
+  let mut empty_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let hlen =
+    frame::encode_header_raw(frame::PRIORITY_UPDATE_REQUEST_FRAME_TYPE, 0, &mut bad_hdr).unwrap();
+  empty_wire.extend_from_slice(&bad_hdr[..hlen]);
+  assert_eq!(
+    server4
+      .handle_stream(StreamId::new(2), &empty_wire, &mut scratch)
+      .err(),
+    Some(Error::Protocol(H3Error::FrameError))
+  );
+
+  // Client send_priority_update rejects non-client-bidi ID and push target (push disabled).
+  let mut client2 = Connection::<Client, General>::new();
+  client2.start().unwrap();
+  client2.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  assert_eq!(
+    client2.send_priority_update(PriorityTarget::Request(StreamId::new(1)), Priority::DEFAULT),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+  assert_eq!(
+    client2.send_priority_update(PriorityTarget::Push(0), Priority::DEFAULT),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+}
+
+#[test]
+fn origin_union_is_chunk_invariant_and_empty_frame_preserves_prior_origins() {
+  let mut scratch = [0u8; 256];
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut buf = [0u8; 128];
+  let n1 = origin::encode_origin_frame(["https://a.example"], &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n1]);
+  let n2 = origin::encode_origin_frame(["https://b.example:8443"], &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n2]);
+  // Empty ORIGIN frame after non-empty ones preserves previously received origins
+  // per RFC 9412 §2.1 / RFC 8336 §2.3.
+  let n3 = origin::encode_origin_frame(core::iter::empty::<&str>(), &mut buf).unwrap();
+  wire.extend_from_slice(&buf[..n3]);
+
+  // One-shot delivery.
+  let mut c_whole = Connection::<Client, General>::new();
+  c_whole.start().unwrap();
+  {
+    let mut f = c_whole
+      .handle_stream(StreamId::new(3), &wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let whole_origins: Vec<&str> = c_whole.peer_origins().unwrap().collect();
+  assert_eq!(
+    whole_origins,
+    ["https://a.example", "https://b.example:8443"]
+  );
+
+  // 1-byte-at-a-time delivery must yield the exact same accumulated Origin Set.
+  let mut c_split = Connection::<Client, General>::new();
+  c_split.start().unwrap();
+  for chunk in wire.chunks(1) {
+    let mut f = c_split
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let split_origins: Vec<&str> = c_split.peer_origins().unwrap().collect();
+  assert_eq!(split_origins, whole_origins);
+}
+
+#[test]
+fn origin_deduplicates_across_65_frames_and_when_retained_buffer_is_full() {
+  let mut scratch = [0u8; 256];
+  let mut buf = [0u8; 128];
+
+  // 65 separate ORIGIN frames all advertising the same canonical origin
+  // (interleaved with raw non-canonical uppercase frames) retain a single entry
+  // and never hit ExcessiveLoad.
+  let mut c = Connection::<Client, General>::new();
+  c.start().unwrap();
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  for i in 0..65usize {
+    if i % 2 == 0 {
+      let n = origin::encode_origin_frame(["https://a.example"], &mut buf).unwrap();
+      wire.extend_from_slice(&buf[..n]);
+    } else {
+      let raw = b"HTTPS://B.EXAMPLE";
+      wire.extend_from_slice(&[0x0c, (2 + raw.len()) as u8, 0x00, raw.len() as u8]);
+      wire.extend_from_slice(raw);
+    }
+  }
+  for chunk in wire.chunks(1) {
+    let mut f = c
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!c.is_failed());
+  let retained: Vec<&str> = c.peer_origins().unwrap().collect();
+  assert_eq!(retained, ["https://a.example"]);
+
+  // Fill retained buffer to exact 1024-byte capacity (64 distinct 14-byte
+  // origins = 64 * 16 = 1024 bytes), then send another frame repeating the
+  // first origin: must be accepted cleanly even when the buffer is 100% full.
+  let mut full = Connection::<Client, General>::new();
+  full.start().unwrap();
+  let mut full_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  for i in 0..64u8 {
+    let label = std::format!("https://o{i:02}.io");
+    assert_eq!(label.len(), 14);
+    let n = origin::encode_origin_frame([label.as_str()], &mut buf).unwrap();
+    full_wire.extend_from_slice(&buf[..n]);
+  }
+  let dup_n = origin::encode_origin_frame(["https://o00.io"], &mut buf).unwrap();
+  full_wire.extend_from_slice(&buf[..dup_n]);
+  for chunk in full_wire.chunks(7) {
+    let mut f = full
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!full.is_failed());
+  assert_eq!(full.peer_origins().unwrap().count(), 64);
+
+  // A 65th distinct valid origin does not fit -> skipped without closing,
+  // marking OriginInfo::is_complete() == false.
+  let _ = full.poll_event();
+  let extra_n = origin::encode_origin_frame(["https://o99.io"], &mut buf).unwrap();
+  {
+    let mut f = full
+      .handle_stream(StreamId::new(3), &buf[..extra_n], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!full.is_failed());
+  assert_eq!(full.peer_origins().unwrap().count(), 64);
+  assert_eq!(
+    full.poll_event(),
+    Some(Event::Origin(OriginInfo::with_complete(1, 16, false)))
+  );
+}
+
+#[test]
+fn origin_ignores_invalid_entries_even_when_retained_storage_is_full() {
+  let mut scratch = [0u8; 256];
+  // 11-byte control buffer: holds exactly `https://a` (2 + 9 = 11 bytes).
+  let mut req_buf = std::vec![0u8; HDR_CAP];
+  let mut ctrl_buf = [0u8; 11];
+  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+  let mut event_slots = [None; 8];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+  let mut client = BorrowedConnection::<Client, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  client.start().unwrap();
+
+  let mut frame_buf = [0u8; 64];
+  let n_a = origin::encode_origin_frame(["https://a"], &mut frame_buf).unwrap();
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  wire.extend_from_slice(&frame_buf[..n_a]);
+  // Saturated buffer now receives an invalid 1-byte origin `!` (`0c 03 00 01 21`),
+  // a non-canonical default-port origin `https://a:443`, and a duplicate `https://a`.
+  wire.extend_from_slice(&[0x0c, 0x03, 0x00, 0x01, b'!']);
+  let noncanon = b"https://a:443";
+  wire.extend_from_slice(&[0x0c, (2 + noncanon.len()) as u8, 0x00, noncanon.len() as u8]);
+  wire.extend_from_slice(noncanon);
+  wire.extend_from_slice(&frame_buf[..n_a]);
+
+  // Feed 1 byte at a time: invalid, non-canonical, and duplicate entries MUST
+  // all be ignored cleanly without closing the connection.
+  for chunk in wire.chunks(1) {
+    let mut f = client
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  let retained: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(retained, ["https://a"]);
+  let _ = client.poll_event();
+
+  // A genuinely valid distinct origin (`https://b`) that does not fit is skipped
+  // cleanly without closing, reporting OriginInfo::is_complete() == false.
+  let n_b = origin::encode_origin_frame(["https://b"], &mut frame_buf).unwrap();
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &frame_buf[..n_b], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  let retained: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(retained, ["https://a"]);
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::with_complete(1, 11, false)))
+  );
+}
+
+#[test]
+fn goaway_not_starved_by_continuous_priority_updates() {
+  let mut server = Connection::<Server, General>::new();
+  server.start().unwrap();
+  let mut scratch = [0u8; 256];
+
+  let mut prio_frame = [0u8; 32];
+  let plen = frame::encode_priority_update(
+    PriorityTarget::Request(StreamId::new(0)),
+    Priority::new(1, true).unwrap(),
+    &mut prio_frame,
+  )
+  .unwrap();
+
+  // Initial control stream: SETTINGS + PRIORITY_UPDATE + GOAWAY(0).
+  let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+  init.extend_from_slice(&prio_frame[..plen]);
+  init.extend_from_slice(&[0x07, 0x01, 0x00]);
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &init, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+
+  // Feed another PRIORITY_UPDATE on every read while polling only one event per
+  // read: Event::GoAway(0) must be delivered immediately rather than starved.
+  let mut saw_goaway = false;
+  for _ in 0..4 {
+    if server.poll_event() == Some(Event::GoAway(0)) {
+      saw_goaway = true;
+      break;
+    }
+    let mut f = server
+      .handle_stream(StreamId::new(2), &prio_frame[..plen], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(
+    saw_goaway,
+    "Event::GoAway must not be starved by continuous PRIORITY_UPDATE frames"
+  );
+}
+
+#[test]
+fn same_target_priority_update_coalesces_to_newest_in_1_slot_and_default_queues() {
+  let mut scratch = [0u8; 256];
+  let mut f1 = [0u8; 32];
+  let mut f2 = [0u8; 32];
+  let n1 = frame::encode_priority_update(
+    PriorityTarget::Request(StreamId::new(0)),
+    Priority::new(7, false).unwrap(),
+    &mut f1,
+  )
+  .unwrap();
+  let n2 = frame::encode_priority_update(
+    PriorityTarget::Request(StreamId::new(0)),
+    Priority::new(0, true).unwrap(),
+    &mut f2,
+  )
+  .unwrap();
+
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  wire.extend_from_slice(&f1[..n1]);
+  wire.extend_from_slice(&f2[..n2]);
+
+  // 1-slot caller-provided queue: second update for stream 0 replaces u=7 with u=0, i.
+  let mut req_buf = std::vec![0u8; HDR_CAP];
+  let mut ctrl_buf = std::vec![0u8; CTRL_CAP];
+  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+  let mut event_slots = [None; 1];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+  let mut server = BorrowedConnection::<Server, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  server.start().unwrap();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_request(
+      StreamId::new(0),
+      Priority::new(0, true).unwrap()
+    )))
+  );
+  assert_eq!(server.poll_event(), None);
+}
+
+#[test]
+fn goaway_never_delays_queued_lifecycle_events_behind_advisory() {
+  let mut scratch = [0u8; 256];
+  let mut h = Harness::<Tunnel>::new();
+  h.exchange_settings();
+
+  // Client sends PRIORITY_UPDATE first, then CONNECT request, then server
+  // accepts (queue has [PriorityUpdate, Established]), then client sends
+  // decreasing GOAWAY(8) and GOAWAY(4).
+  let mut pbuf = [0u8; 32];
+  let plen = frame::encode_priority_update(
+    PriorityTarget::Request(StreamId::new(0)),
+    Priority::new(2, false).unwrap(),
+    &mut pbuf,
+  )
+  .unwrap();
+  {
+    let mut f = h
+      .server
+      .handle_stream(StreamId::new(2), &pbuf[..plen], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  h.client.open_with(&CONNECT_REQUEST[..]).unwrap();
+  let req_wire = h.client.poll_transmit().unwrap().bytes().to_vec();
+  h.server
+    .provide_stream(StreamRole::Request, StreamId::new(0));
+  {
+    let mut f = h
+      .server
+      .handle_stream(StreamId::new(0), &req_wire, &mut scratch)
+      .unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    assert!(f.next().unwrap().is_none());
+  }
+  h.server.accept_with(&RESPONSE[..]).unwrap();
+  // Client sends GOAWAY(8) on control stream.
+  {
+    let mut f = h
+      .server
+      .handle_stream(StreamId::new(2), &[0x07, 0x01, 0x08], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Poll 1 MUST deliver Established ahead of GOAWAY despite PriorityUpdate at head!
+  assert_eq!(h.server.poll_event(), Some(Event::Established));
+  // Decreasing GOAWAY(4) arrives: next poll delivers GoAway(4), then PriorityUpdate.
+  {
+    let mut f = h
+      .server
+      .handle_stream(StreamId::new(2), &[0x07, 0x01, 0x04], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(h.server.poll_event(), Some(Event::GoAway(4)));
+  assert!(matches!(
+    h.server.poll_event(),
+    Some(Event::PriorityUpdate(_))
+  ));
+}
+
+#[test]
+fn established_connect_tunnel_rejects_origin_on_next_and_drop_drain() {
+  let mut scratch = [0u8; 256];
+  // Case 1: Live `Frames::next` on established CONNECT tunnel rejects ORIGIN.
+  let mut h = Harness::<Tunnel>::new();
+  h.run_until_established();
+  {
+    let mut frames = h
+      .server
+      .handle_stream(
+        StreamId::new(0),
+        &[0x0c, 0x00, 0x00, 0x02, b'h', b'i'],
+        &mut scratch,
+      )
+      .unwrap();
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(h.server.is_failed());
+  assert_eq!(
+    h.server.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+
+  // Case 2: Drop-draining `Frames` on established CONNECT tunnel also rejects ORIGIN.
+  let mut h2 = Harness::<Tunnel>::new();
+  h2.run_until_established();
+  {
+    let _frames = h2
+      .server
+      .handle_stream(StreamId::new(0), &[0x0c, 0x00], &mut scratch)
+      .unwrap();
+  }
+  assert!(h2.server.is_failed());
+  assert_eq!(
+    h2.server.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  // Case 3: General mode CONNECT 403 ignores ORIGIN (no tunnel established);
+  // CONNECT 2xx rejects ORIGIN with H3_FRAME_UNEXPECTED (connection error).
+  let mut hg = Harness::<General>::new();
+  hg.exchange_settings();
+  let s0 = StreamId::new(0);
+  hg.client.open_request(s0, &CONNECT_REQUEST[..]).unwrap();
+  hg.pump();
+  let deny: [(&str, &str); 1] = [(":status", "403")];
+  hg.server.send_response(s0, &deny[..], true).unwrap();
+  hg.pump();
+  {
+    let mut frames = hg
+      .client
+      .handle_stream(s0, &[0x0c, 0x00, 0x00, 0x02, b'n', b'o'], &mut scratch)
+      .unwrap();
+    assert!(matches!(frames.next().unwrap(), Some(Frame::Data(b"no"))));
+    assert!(frames.next().unwrap().is_none());
+  }
+  assert!(!hg.client.is_failed());
+
+  let s4 = StreamId::new(4);
+  hg.client.open_request(s4, &CONNECT_REQUEST[..]).unwrap();
+  hg.pump();
+  hg.server.send_response(s4, &RESPONSE[..], true).unwrap();
+  hg.pump();
+  {
+    let mut frames = hg
+      .client
+      .handle_stream(s4, &[0x0c, 0x00], &mut scratch)
+      .unwrap();
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(hg.client.is_failed());
+  assert_eq!(
+    hg.client.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+}
+
+#[test]
+fn remove_peer_origin_after_421_mid_staged_entry_and_strict_prefix() {
+  let mut scratch = [0u8; 256];
+  let mut fbuf = [0u8; 256];
+
+  // 1) Removing a committed origin after HTTP 421 while another entry is being
+  //    staged shifts the staged entry down intact and allows re-advertisement.
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  let n_ab = origin::encode_origin_frame(["https://a", "https://b"], &mut fbuf).unwrap();
+  let mut init = Vec::from([0x00u8, 0x04, 0x00]);
+  init.extend_from_slice(&fbuf[..n_ab]);
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &init, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(2, 22)))
+  );
+
+  // Split a new entry `https://c` mid-body, remove `https://a` mid-fragment, then finish `https://c`.
+  let n_c = origin::encode_origin_frame(["https://c"], &mut fbuf).unwrap();
+  let split = 4 + 5;
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[..split], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(client.remove_peer_origin("https://a"));
+  assert!(!client.remove_peer_origin("https://a"));
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[split..n_c], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  // The second frame carried 1 origin (`https://c`, 9+2 = 11 bytes).
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(1, 11)))
+  );
+  let after: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(after, ["https://b", "https://c"]);
+
+  // Re-advertising `https://a` after 421 succeeds cleanly.
+  let n_a = origin::encode_origin_frame(["https://a"], &mut fbuf).unwrap();
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[..n_a], &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let final_origins: Vec<&str> = client.peer_origins().unwrap().collect();
+  assert_eq!(final_origins, ["https://b", "https://c", "https://a"]);
+
+  // 2) Shorter origin that is a strict prefix of a longer retained origin
+  //    (`https://a.uk` vs `https://a.uk:8443`) is NOT misclassified as a duplicate.
+  let mut c2 = Connection::<Client, General>::new();
+  c2.start().unwrap();
+  let n_both =
+    origin::encode_origin_frame(["https://a.uk:8443", "https://a.uk"], &mut fbuf).unwrap();
+  let mut w2 = Vec::from([0x00u8, 0x04, 0x00]);
+  w2.extend_from_slice(&fbuf[..n_both]);
+  {
+    let mut f = c2
+      .handle_stream(StreamId::new(3), &w2, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let r2: Vec<&str> = c2.peer_origins().unwrap().collect();
+  assert_eq!(r2, ["https://a.uk:8443", "https://a.uk"]);
+}
+
+#[test]
+fn origin_oversized_frame_65_entries_and_small_ctrl_buf_skip_without_closing() {
+  let mut scratch = [0u8; 256];
+
+  // 1) A 1,025-byte ORIGIN frame (1 byte above 1,024) skips the tail cleanly
+  //    without closing, sets OriginInfo::is_complete() == false, and processes
+  //    the subsequent GOAWAY(8).
+  let mut c1 = Connection::<Client, General>::new();
+  c1.start().unwrap();
+  let mut w1 = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut payload1 = Vec::new();
+  for i in 0..64u8 {
+    let s = std::format!("https://o{i:02}.io");
+    assert_eq!(s.len(), 14);
+    payload1.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    payload1.extend_from_slice(s.as_bytes());
+  }
+  payload1.push(0x00); // 1025th byte
+  assert_eq!(payload1.len(), 1025);
+  let mut hdr = [0u8; 8];
+  let hn =
+    frame::encode_header_raw(frame::ORIGIN_FRAME_TYPE, payload1.len() as u64, &mut hdr).unwrap();
+  w1.extend_from_slice(&hdr[..hn]);
+  w1.extend_from_slice(&payload1);
+  w1.extend_from_slice(&[0x07, 0x01, 0x08]); // GOAWAY(8)
+  for chunk in w1.chunks(19) {
+    let mut f = c1
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!c1.is_failed());
+  assert_eq!(c1.peer_origins().unwrap().count(), 64);
+  let mut saw_origin = false;
+  let mut saw_goaway = false;
+  while let Some(ev) = c1.poll_event() {
+    match ev {
+      Event::Origin(info) => {
+        assert_eq!(info.count(), 64);
+        assert!(!info.is_complete());
+        saw_origin = true;
+      }
+      Event::GoAway(8) => saw_goaway = true,
+      other => panic!("unexpected event: {other:?}"),
+    }
+  }
+  assert!(saw_origin && saw_goaway);
+
+  // 2) Single ORIGIN frame carrying 65 short valid entries (< 1,024 bytes total)
+  //    retains 64, skips the 65th, reports is_complete() == false, and keeps going.
+  let mut c2 = Connection::<Client, General>::new();
+  c2.start().unwrap();
+  let mut payload2 = Vec::new();
+  for i in 0..65u8 {
+    let s = std::format!("https://a{i:02}");
+    payload2.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    payload2.extend_from_slice(s.as_bytes());
+  }
+  assert!(payload2.len() < 1024);
+  let mut w2 = Vec::from([0x00u8, 0x04, 0x00]);
+  let hn =
+    frame::encode_header_raw(frame::ORIGIN_FRAME_TYPE, payload2.len() as u64, &mut hdr).unwrap();
+  w2.extend_from_slice(&hdr[..hn]);
+  w2.extend_from_slice(&payload2);
+  w2.extend_from_slice(&[0x07, 0x01, 0x04]); // GOAWAY(4)
+  {
+    let mut f = c2
+      .handle_stream(StreamId::new(3), &w2, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!c2.is_failed());
+  assert_eq!(c2.peer_origins().unwrap().count(), 64);
+  let mut saw_origin = false;
+  let mut saw_goaway = false;
+  while let Some(ev) = c2.poll_event() {
+    match ev {
+      Event::Origin(info) => {
+        assert_eq!(info.count(), 65);
+        assert!(!info.is_complete());
+        saw_origin = true;
+      }
+      Event::GoAway(4) => saw_goaway = true,
+      other => panic!("unexpected event: {other:?}"),
+    }
+  }
+  assert!(saw_origin && saw_goaway);
+
+  // 3) A 72-byte entry on a 64-byte control buffer is skipped while a following
+  //    smaller entry fits and is retained, reporting is_complete() == false.
+  let mut req_buf = std::vec![0u8; HDR_CAP];
+  let mut ctrl_buf = [0u8; 64];
+  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+  let mut event_slots = [None; 8];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+  let mut c3 = BorrowedConnection::<Client, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  c3.start().unwrap();
+  let long_origin = std::format!("https://{}.example", "a".repeat(54)); // 70B body (72B record)
+  assert_eq!(long_origin.len(), 70);
+  let mut fbuf = [0u8; 128];
+  let fn_ = origin::encode_origin_frame([long_origin.as_str(), "https://ok"], &mut fbuf).unwrap();
+  let mut w3 = Vec::from([0x00u8, 0x04, 0x00]);
+  w3.extend_from_slice(&fbuf[..fn_]);
+  w3.extend_from_slice(&[0x07, 0x01, 0x00]); // GOAWAY(0)
+  for chunk in w3.chunks(7) {
+    let mut f = c3
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!c3.is_failed());
+  let retained: Vec<&str> = c3.peer_origins().unwrap().collect();
+  assert_eq!(retained, ["https://ok"]);
+  let mut saw_origin = false;
+  let mut saw_goaway = false;
+  while let Some(ev) = c3.poll_event() {
+    match ev {
+      Event::Origin(info) => {
+        assert_eq!(info.count(), 2);
+        assert!(!info.is_complete());
+        saw_origin = true;
+      }
+      Event::GoAway(0) => saw_goaway = true,
+      other => panic!("unexpected event: {other:?}"),
+    }
+  }
+  assert!(saw_origin && saw_goaway);
+}
+
+#[test]
+fn proxy_client_set_ignore_origin_skips_oversized_and_mid_fragment_origin_frames() {
+  let mut scratch = [0u8; 256];
+  let mut client = Connection::<Client, General>::new();
+  assert!(!client.ignore_origin());
+  client.set_ignore_origin(true);
+  assert!(client.ignore_origin());
+  client.start().unwrap();
+
+  // Build an ORIGIN frame larger than MAX_ORIGIN_PAYLOAD_LEN (2048 bytes payload)
+  // followed by a valid GOAWAY(8): proxy client MUST skip ORIGIN cleanly without
+  // ExcessiveLoad and still process subsequent frames.
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut hdr = [0u8; 8];
+  let hlen = frame::encode_header_raw(frame::ORIGIN_FRAME_TYPE, 2048, &mut hdr).unwrap();
+  wire.extend_from_slice(&hdr[..hlen]);
+  wire.resize(wire.len() + 2048, b'X');
+  wire.extend_from_slice(&[0x07, 0x01, 0x08]);
+
+  for chunk in wire.chunks(37) {
+    let mut f = client
+      .handle_stream(StreamId::new(3), chunk, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  assert!(client.peer_origins().is_none());
+  assert_eq!(client.poll_event(), Some(Event::GoAway(8)));
+  assert_eq!(client.poll_event(), None);
+
+  // Enabling set_ignore_origin(true) mid-fragmented ORIGIN skips its remainder cleanly.
+  let mut c2 = Connection::<Client, General>::new();
+  c2.start().unwrap();
+  let mut fbuf = [0u8; 64];
+  let n = origin::encode_origin_frame(["https://example.com"], &mut fbuf).unwrap();
+  let mut part1 = Vec::from([0x00u8, 0x04, 0x00]);
+  part1.extend_from_slice(&fbuf[..6]);
+  {
+    let mut f = c2
+      .handle_stream(StreamId::new(3), &part1, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  c2.set_ignore_origin(true);
+  let mut part2 = fbuf[6..n].to_vec();
+  part2.extend_from_slice(&[0x07, 0x01, 0x04]);
+  {
+    let mut f = c2
+      .handle_stream(StreamId::new(3), &part2, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!c2.is_failed());
+  assert!(c2.peer_origins().is_none());
+  assert_eq!(c2.poll_event(), Some(Event::GoAway(4)));
+}
+
+#[test]
+fn goaway_does_not_split_partially_written_control_frame() {
+  // Server: partially write ORIGIN (1 byte), call goaway(), verify remaining
+  // ORIGIN bytes finish BEFORE GOAWAY starts (even after a consume(0) stall).
+  let mut server = Connection::<Server, General>::new();
+  server.start().unwrap();
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  while server.poll_transmit().is_some() {}
+
+  server.send_origin(core::iter::empty::<&str>()).unwrap();
+  let mut emitted = Vec::new();
+  {
+    let tx = server.poll_transmit().expect("origin frame");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x0c, 0x00]);
+    emitted.push(tx.bytes()[0]);
+  }
+  server.consume_transmit(1);
+  // Arm GOAWAY while ORIGIN is half-written.
+  assert_eq!(server.goaway(), Ok(Some(0)));
+  // Simulate zero-progress retry on ORIGIN: GOAWAY must STILL wait.
+  {
+    let tx = server.poll_transmit().expect("origin remainder");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x00]);
+  }
+  server.consume_transmit(0);
+  {
+    let tx = server.poll_transmit().expect("origin remainder retry");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x00]);
+    emitted.extend_from_slice(tx.bytes());
+  }
+  // Next poll implicitly acks ORIGIN and emits GOAWAY cleanly after it.
+  {
+    let tx = server.poll_transmit().expect("goaway after origin");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x07, 0x01, 0x00]);
+    emitted.extend_from_slice(tx.bytes());
+  }
+  assert_eq!(emitted, [0x0c, 0x00, 0x07, 0x01, 0x00]);
+
+  // Reverse direction: partially write GOAWAY (1 byte), stall with consume(0),
+  // enqueue ORIGIN on ControlOut: GOAWAY MUST finish before ORIGIN starts!
+  let mut server2 = Connection::<Server, General>::new();
+  server2.start().unwrap();
+  server2.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  while server2.poll_transmit().is_some() {}
+  assert_eq!(server2.goaway(), Ok(Some(0)));
+  let mut emitted2 = Vec::new();
+  {
+    let tx = server2.poll_transmit().expect("goaway");
+    assert_eq!(tx.bytes(), &[0x07, 0x01, 0x00]);
+    emitted2.push(tx.bytes()[0]);
+  }
+  server2.consume_transmit(1);
+  // Stall GOAWAY on next poll and enqueue ORIGIN behind it.
+  {
+    let tx = server2.poll_transmit().expect("goaway remainder");
+    assert_eq!(tx.bytes(), &[0x01, 0x00]);
+  }
+  server2.consume_transmit(0);
+  server2.send_origin(core::iter::empty::<&str>()).unwrap();
+  {
+    let tx = server2.poll_transmit().expect("goaway must finish first");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x01, 0x00]);
+    emitted2.extend_from_slice(tx.bytes());
+  }
+  {
+    let tx = server2.poll_transmit().expect("origin after goaway");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    assert_eq!(tx.bytes(), &[0x0c, 0x00]);
+    emitted2.extend_from_slice(tx.bytes());
+  }
+  assert_eq!(emitted2, [0x07, 0x01, 0x00, 0x0c, 0x00]);
+
+  // Client: partially write PRIORITY_UPDATE (1 byte), call goaway(), verify
+  // PRIORITY_UPDATE finishes before GOAWAY starts.
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  while client.poll_transmit().is_some() {}
+  client
+    .send_priority_update(PriorityTarget::Request(StreamId::new(0)), Priority::DEFAULT)
+    .unwrap();
+  let mut c_emitted = Vec::new();
+  let full_prio_len;
+  {
+    let tx = client.poll_transmit().expect("priority update");
+    full_prio_len = tx.bytes().len();
+    assert!(full_prio_len > 1);
+    c_emitted.push(tx.bytes()[0]);
+  }
+  client.consume_transmit(1);
+  assert_eq!(client.goaway(), Ok(Some(0)));
+  {
+    let tx = client.poll_transmit().expect("priority update remainder");
+    assert_eq!(tx.bytes().len(), full_prio_len - 1);
+    c_emitted.extend_from_slice(tx.bytes());
+  }
+  {
+    let tx = client.poll_transmit().expect("client goaway");
+    assert_eq!(tx.bytes(), &[0x07, 0x01, 0x00]);
+    c_emitted.extend_from_slice(tx.bytes());
+  }
+  let (hlen, hdr) = frame::decode_header(&c_emitted).unwrap();
+  assert_eq!(hdr.kind(), frame::FrameKind::PriorityUpdateRequest);
+  let goaway_off = hlen + hdr.length() as usize;
+  assert_eq!(&c_emitted[goaway_off..], &[0x07, 0x01, 0x00]);
+}
+
+#[test]
+fn priority_updates_never_suppress_lifecycle_events_at_capacities_1_through_5() {
+  let mut scratch = [0u8; 256];
+  let mut prio_wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut frame_buf = [0u8; 32];
+  for i in 0..8u64 {
+    let n = frame::encode_priority_update(
+      PriorityTarget::Request(StreamId::new(i * 4)),
+      Priority::new((i % 8) as u8, false).unwrap(),
+      &mut frame_buf,
+    )
+    .unwrap();
+    prio_wire.extend_from_slice(&frame_buf[..n]);
+  }
+
+  // Verify Reset delivery across capacities 1..=5 even when the queue is
+  // completely filled with advisory PriorityUpdate events first.
+  for cap in 1..=5usize {
+    let mut req_buf = std::vec![0u8; HDR_CAP];
+    let mut ctrl_buf = std::vec![0u8; CTRL_CAP];
+    let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+    let mut event_slots = [None; 5];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+    let mut server = BorrowedConnection::<Server>::with_buffers(
+      &mut req_buf[..],
+      &mut ctrl_buf[..],
+      &mut tx_buf[..],
+      &mut event_slots[..cap],
+      &mut uni_slots[..],
+    );
+    server.start().unwrap();
+    {
+      let mut f = server
+        .handle_stream(StreamId::new(2), &prio_wire, &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    server.provide_stream(StreamRole::Request, StreamId::new(0));
+    server.handle_stream_reset(StreamId::new(0), H3Error::RequestCancelled.code());
+    let mut saw_reset = false;
+    while let Some(ev) = server.poll_event() {
+      if ev == Event::Reset(H3Error::RequestCancelled.code()) {
+        saw_reset = true;
+      }
+    }
+    assert!(saw_reset, "Reset lost at event queue capacity {cap}");
+  }
+
+  // Verify Established + deferred PeerClosed both survive across capacities 2..=5
+  // even when advisory PriorityUpdate events completely filled the queue first.
+  let mut connect_client = Connection::<Client>::new();
+  connect_client.start().unwrap();
+  while connect_client.poll_transmit().is_some() {}
+  let mut srv_settings_conn = Connection::<Server>::new();
+  srv_settings_conn.start().unwrap();
+  let srv_settings_wire = srv_settings_conn.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = connect_client
+      .handle_stream(StreamId::new(3), &srv_settings_wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  connect_client.open_with(&CONNECT_REQUEST[..]).unwrap();
+  let connect_req_wire = connect_client.poll_transmit().unwrap().bytes().to_vec();
+
+  for cap in 2..=5usize {
+    let mut req_buf = std::vec![0u8; HDR_CAP];
+    let mut ctrl_buf = std::vec![0u8; CTRL_CAP];
+    let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
+    let mut event_slots = [None; 5];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
+    let mut server = BorrowedConnection::<Server>::with_buffers(
+      &mut req_buf[..],
+      &mut ctrl_buf[..],
+      &mut tx_buf[..],
+      &mut event_slots[..cap],
+      &mut uni_slots[..],
+    );
+    server.start().unwrap();
+    while server.poll_transmit().is_some() {}
+    {
+      let mut f = server
+        .handle_stream(StreamId::new(2), &prio_wire, &mut scratch)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    server.provide_stream(StreamRole::Request, StreamId::new(0));
+    {
+      let mut f = server
+        .handle_stream(StreamId::new(0), &connect_req_wire, &mut scratch)
+        .unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+      assert!(f.next().unwrap().is_none());
+    }
+    let _ = server.handle_stream_fin(StreamId::new(0));
+    server.accept_with(&RESPONSE[..]).unwrap();
+    let mut events = Vec::new();
+    while let Some(ev) = server.poll_event() {
+      events.push(ev);
+    }
+    assert!(
+      events.contains(&Event::Established),
+      "Established lost at capacity {cap}: {events:?}"
+    );
+    assert!(
+      events.contains(&Event::PeerClosed),
+      "deferred PeerClosed lost at capacity {cap}: {events:?}"
+    );
+  }
+}
+
+#[test]
+fn priority_update_burst_does_not_starve_lifecycle_events() {
+  let mut server = Connection::<Server, Tunnel>::new();
+  server.start().unwrap();
+  let mut scratch = [0u8; 256];
+  let mut wire = Vec::from([0x00u8, 0x04, 0x00]);
+  let mut frame_buf = [0u8; 32];
+  for i in 0..16u64 {
+    let n = frame::encode_priority_update(
+      PriorityTarget::Request(StreamId::new(i * 4)),
+      Priority::new((i % 8) as u8, (i & 1) == 1).unwrap(),
+      &mut frame_buf,
+    )
+    .unwrap();
+    wire.extend_from_slice(&frame_buf[..n]);
+  }
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &wire, &mut scratch)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Tunnel request stream reset must still fit into the reserved lifecycle headroom.
+  server.provide_stream(StreamRole::Request, StreamId::new(0));
+  server.handle_stream_reset(StreamId::new(0), H3Error::RequestCancelled.code());
+  let mut saw_reset = false;
+  let mut prio_count = 0usize;
+  while let Some(ev) = server.poll_event() {
+    match ev {
+      Event::PriorityUpdate(_) => prio_count += 1,
+      Event::Reset(code) if code == H3Error::RequestCancelled.code() => saw_reset = true,
+      _ => {}
+    }
+  }
+  assert!(prio_count > 0);
+  assert!(
+    saw_reset,
+    "advisory PRIORITY_UPDATE burst must not drop Reset"
+  );
+}
+
+#[test]
+fn h3_datagram_negotiation_and_roundtrip_client_and_server() {
+  use core::ops::Deref;
+
+  let mut h = Harness::<General>::new();
+  assert!(!h.client.can_receive_datagrams());
+  assert!(!h.client.can_send_datagrams());
+  assert!(!h.client.datagrams_negotiated());
+
+  // Toggle on/off before start() is allowed.
+  h.client.enable_h3_datagram(1200).unwrap();
+  assert!(h.client.can_receive_datagrams());
+  h.client.enable_h3_datagram(0).unwrap();
+  assert!(!h.client.can_receive_datagrams());
+  h.client.enable_h3_datagram(1200).unwrap();
+  h.server.enable_h3_datagram(1200).unwrap();
+
+  h.client.set_peer_max_datagram_size(Some(1200));
+  h.server.set_peer_max_datagram_size(Some(1200));
+  assert_eq!(h.client.peer_max_datagram_size(), Some(1200));
+  assert_eq!(h.client.local_max_datagram_size(), 1200);
+  h.exchange_settings();
+
+  // Calling enable_h3_datagram after start() is rejected.
+  assert_eq!(
+    h.client.enable_h3_datagram(1500),
+    Err(Error::Protocol(H3Error::SettingsError))
+  );
+  assert!(h.client.datagrams_negotiated());
+  assert!(h.server.datagrams_negotiated());
+  // Untracked streams report None from max_datagram_payload_size (ineligible).
+  assert_eq!(h.client.max_datagram_payload_size(StreamId::new(0)), None);
+  assert_eq!(h.client.max_datagram_payload_size(StreamId::new(256)), None);
+  assert_eq!(h.client.max_datagram_payload_size(StreamId::new(1)), None);
+
+  let s0 = StreamId::new(0);
+  let s256 = StreamId::new(256);
+  let udp_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+    crate::capsule::CAPSULE_PROTOCOL_HEADER,
+  ];
+  crate::connect_udp::validate_connect_udp_request(udp_req.iter().copied()).unwrap();
+  h.client.open_request(s0, udp_req).unwrap();
+  h.client.open_request(s256, udp_req).unwrap();
+  // RFC 9221 §3: max_datagram_frame_size includes the 1-byte minimum QUIC DATAGRAM
+  // frame type (0x30), plus the 1-byte Quarter Stream ID for stream 0 (1200 - 1 - 1).
+  assert_eq!(h.client.max_datagram_payload_size(s0), Some(1198));
+  // Quarter Stream ID 64 (stream 256) uses a 2-byte varint (1200 - 1 - 2).
+  assert_eq!(h.client.max_datagram_payload_size(s256), Some(1197));
+  h.pump();
+
+  // Server cannot send datagrams before sending its final response (SendState::Idle).
+  assert_eq!(h.server.max_datagram_payload_size(s0), None);
+  assert_eq!(
+    h.server.send_datagram(s0, b"\x00early"),
+    Err(Error::Protocol(H3Error::FrameUnexpected))
+  );
+
+  // Client CAN send optimistic datagrams immediately after open_request.
+  let mut udp_buf = [0u8; 32];
+  let ulen = crate::connect_udp::encode_udp_payload(b"client-hello", &mut udp_buf).unwrap();
+  h.client.send_datagram(s0, &udp_buf[..ulen]).unwrap();
+  let wire = h.client.poll_datagram().expect("queued client datagram");
+  assert!(h.client.poll_datagram().is_none());
+  let rx = h
+    .server
+    .handle_datagram(wire.deref())
+    .unwrap()
+    .expect("live stream datagram");
+  assert_eq!(rx.stream_id(), s0);
+  let inner = crate::connect_udp::decode_udp_payload(rx.payload()).unwrap();
+  assert!(inner.is_udp_packet());
+  assert_eq!(inner.payload(), b"client-hello");
+
+  // Server accepts CONNECT-UDP and sends a server->client datagram.
+  let resp: &[(&str, &str)] = &[(":status", "200"), crate::capsule::CAPSULE_PROTOCOL_HEADER];
+  crate::connect_udp::validate_connect_udp_response(resp.iter().copied()).unwrap();
+  h.server.send_response(s0, resp, true).unwrap();
+  h.pump();
+
+  let slen = crate::connect_udp::encode_udp_payload(b"server-pong", &mut udp_buf).unwrap();
+  h.server.send_datagram(s0, &udp_buf[..slen]).unwrap();
+  let swire = h.server.poll_datagram().expect("queued server datagram");
+  let crx = h
+    .client
+    .handle_datagram(swire.deref())
+    .unwrap()
+    .expect("client rx datagram");
+  assert_eq!(crx.stream_id(), s0);
+  let cinner = crate::connect_udp::decode_udp_payload(crx.payload()).unwrap();
+  assert_eq!(cinner.payload(), b"server-pong");
+
+  // Zero-alloc encode_datagram works on the exact same stream.
+  let mut exact = [0u8; 6];
+  let n = h
+    .client
+    .encode_datagram(s0, b"\x00abcd", &mut exact)
+    .unwrap();
+  assert_eq!(n, 6);
+  assert_eq!(&exact[..n], b"\x00\x00abcd");
+  let mut too_small = [0u8; 5];
+  assert_eq!(
+    h.client.encode_datagram(s0, b"\x00abcd", &mut too_small),
+    Err(Error::DatagramTooLarge)
+  );
+}
+
+#[test]
+fn h3_datagram_error_paths_limits_and_stream_reset_purge() {
+  use core::ops::Deref;
+
+  // Unsolicited datagram when disabled fails connection with H3_DATAGRAM_ERROR.
+  let mut c_disabled = Connection::<Client, General>::new();
+  c_disabled.start().unwrap();
+  assert_eq!(
+    c_disabled.handle_datagram(b"\x00hi"),
+    Err(H3Error::DatagramError)
+  );
+  assert!(c_disabled.is_failed());
+  assert_eq!(
+    c_disabled.poll_event(),
+    Some(Event::ConnError(H3Error::DatagramError))
+  );
+  // Once failed, further handle_datagram calls are no-ops.
+  assert_eq!(c_disabled.handle_datagram(b"\x00hi"), Ok(None));
+
+  // Unsolicited datagram before start() fails connection with H3_DATAGRAM_ERROR.
+  let mut c_unstarted = Connection::<Client, General>::new();
+  c_unstarted.enable_h3_datagram(1200).unwrap();
+  assert_eq!(
+    c_unstarted.handle_datagram(b"\x00hi"),
+    Err(H3Error::DatagramError)
+  );
+  assert!(c_unstarted.is_failed());
+
+  // Oversize, empty, truncated, and overflow Quarter Stream ID all fail with H3_DATAGRAM_ERROR.
+  for bad in [
+    &b""[..],
+    &b"\x40"[..],
+    &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff][..],
+    &[0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..], // len 11 > local_max 10
+  ] {
+    let mut s = Connection::<Server, General>::new();
+    s.enable_h3_datagram(10).unwrap();
+    s.start().unwrap();
+    assert_eq!(s.handle_datagram(bad), Err(H3Error::DatagramError));
+    assert!(s.is_failed());
+  }
+
+  // Send errors: WouldBlock before peer SETTINGS, DatagramUnsupported if peer lacks opt-in or QUIC size.
+  let mut h_no_dgram = Harness::<General>::new();
+  h_no_dgram.client.enable_h3_datagram(1200).unwrap();
+  h_no_dgram.client.set_peer_max_datagram_size(Some(1200));
+  h_no_dgram.client.start().unwrap();
+  assert_eq!(
+    h_no_dgram.client.send_datagram(StreamId::new(0), b"x"),
+    Err(Error::WouldBlock)
+  );
+  h_no_dgram.exchange_settings(); // server did NOT enable H3_DATAGRAM
+  let get: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":path", "/"),
+    (":authority", "x"),
+  ];
+  h_no_dgram
+    .client
+    .open_request(StreamId::new(0), get)
+    .unwrap();
+  assert_eq!(
+    h_no_dgram.client.send_datagram(StreamId::new(0), b"x"),
+    Err(Error::DatagramUnsupported)
+  );
+  // RFC 9297 §2.1.1: server that did NOT send SETTINGS_H3_DATAGRAM=1 locally
+  // MUST NOT send datagrams even if the client enabled it.
+  h_no_dgram.server.set_peer_max_datagram_size(Some(1200));
+  assert!(!h_no_dgram.server.can_send_datagrams());
+  assert_eq!(
+    h_no_dgram.server.send_datagram(StreamId::new(0), b"x"),
+    Err(Error::DatagramUnsupported)
+  );
+
+  // Full negotiation: queue cap, size limit, unknown stream drop, reset purge, fail clear.
+  let mut h = Harness::<General>::new();
+  h.client.enable_h3_datagram(16).unwrap();
+  h.server.enable_h3_datagram(16).unwrap();
+  h.client.set_peer_max_datagram_size(Some(16));
+  h.server.set_peer_max_datagram_size(Some(16));
+  h.exchange_settings();
+
+  let udp_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+    crate::capsule::CAPSULE_PROTOCOL_HEADER,
+  ];
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+  h.client.open_request(s0, udp_req).unwrap();
+  h.client.open_request(s4, udp_req).unwrap();
+  h.pump();
+
+  // Unknown / untracked stream 8 is dropped cleanly without failing connection.
+  assert_eq!(h.server.handle_datagram(b"\x02orphan"), Ok(None));
+  assert!(!h.server.is_failed());
+
+  // Size limit: 1-byte QUIC frame type + 1-byte qsid + 14-byte payload = 16 fits;
+  // 15-byte payload = 17 fails.
+  assert_eq!(
+    h.client.send_datagram(s0, &[0u8; 15]),
+    Err(Error::DatagramTooLarge)
+  );
+
+  // Queue cap at MAX_QUEUED_DATAGRAMS (64), split across s0 and s4.
+  for i in 0..MAX_QUEUED_DATAGRAMS {
+    let target = if i % 2 == 0 { s0 } else { s4 };
+    h.client.send_datagram(target, &[i as u8]).unwrap();
+  }
+  assert_eq!(h.client.send_datagram(s0, b"full"), Err(Error::WouldBlock));
+
+  // Resetting s0 purges all 32 datagrams for s0 while preserving all 32 for s4.
+  h.client.reset_stream(s0, H3Error::RequestCancelled.code());
+  let mut kept = 0usize;
+  while let Some(d) = h.client.poll_datagram() {
+    let dec = crate::datagram::decode_http_datagram(d.deref()).unwrap();
+    assert_eq!(dec.stream_id(), s4);
+    kept += 1;
+  }
+  assert_eq!(kept, MAX_QUEUED_DATAGRAMS / 2);
+
+  // Receiving a datagram on reset stream s0 is dropped cleanly.
+  assert_eq!(h.client.handle_datagram(b"\x00late"), Ok(None));
+  assert!(!h.client.is_failed());
+
+  // Failing the connection clears queued datagrams and returns None from poll_datagram.
+  h.client.send_datagram(s4, b"queued").unwrap();
+  assert_eq!(h.client.handle_datagram(b""), Err(H3Error::DatagramError));
+  assert!(h.client.poll_datagram().is_none());
+}
+
+#[test]
+fn h3_datagram_settings_gate_eligibility_closure_and_frame_budget() {
+  use core::ops::Deref;
+
+  // 1. Local SETTINGS must finish transmitting before datagrams can be sent (RFC 9297 §2.1.1).
+  let mut client = Connection::<Client, General>::new();
+  client.enable_h3_datagram(1200).unwrap();
+  client.set_peer_max_datagram_size(Some(1200));
+  client.start().unwrap();
+  // Stall local ControlOut SETTINGS with consume_transmit(0).
+  let ctrl_tx = client.poll_transmit().expect("ControlOut setup");
+  assert_eq!(ctrl_tx.kind(), StreamKind::OpenUni(StreamRole::ControlOut));
+  let ctrl_len = ctrl_tx.len();
+  client.consume_transmit(0);
+  // Feed peer SETTINGS enabling H3_DATAGRAM=1 and CONNECT_PROTOCOL=1.
+  let mut scratch = [0u8; 512];
+  let peer_ctrl: &[u8] = &[0x00, 0x04, 0x04, 0x08, 0x01, 0x33, 0x01];
+  {
+    let mut frames = client
+      .handle_stream(StreamId::new(3), peer_ctrl, &mut scratch)
+      .unwrap();
+    while frames.next().unwrap().is_some() {}
+  }
+  let udp_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+  ];
+  let s0 = StreamId::new(0);
+  client.open_request(s0, udp_req).unwrap();
+  assert!(!client.can_send_datagrams());
+  assert_eq!(client.send_datagram(s0, b"\x00a"), Err(Error::WouldBlock));
+  // Complete writing local ControlOut SETTINGS via consume_transmit(ctrl_len).
+  let _ = client.poll_transmit().expect("ControlOut retry");
+  client.consume_transmit(ctrl_len);
+  assert!(client.can_send_datagrams());
+  client.send_datagram(s0, b"\x00a").unwrap();
+
+  // 2. Peer max_datagram_frame_size == 1 leaves 0 usable bytes (RFC 9221 §3);
+  //    == 2 allows 1-byte QSID + empty payload.
+  client.set_peer_max_datagram_size(Some(1));
+  assert!(!client.can_send_datagrams());
+  assert_eq!(client.max_datagram_payload_size(s0), None);
+  let mut small_out = [0u8; 8];
+  assert_eq!(
+    client.encode_datagram(s0, b"", &mut small_out),
+    Err(Error::DatagramTooLarge)
+  );
+  // Previously queued datagram is dropped on poll_datagram when budget shrinks.
+  assert!(client.poll_datagram().is_none());
+  client.set_peer_max_datagram_size(None);
+  assert_eq!(client.peer_max_datagram_size(), None);
+  assert!(!client.can_send_datagrams());
+  assert_eq!(
+    client.encode_datagram(s0, b"", &mut small_out),
+    Err(Error::DatagramUnsupported)
+  );
+  client.set_peer_max_datagram_size(Some(usize::MAX));
+  assert!(
+    client
+      .max_datagram_payload_size(s0)
+      .is_some_and(|n| n.saturating_add(1) <= (usize::MAX >> 1))
+  );
+  client.set_peer_max_datagram_size(Some(2));
+  assert_eq!(client.max_datagram_payload_size(s0), Some(0));
+  assert_eq!(client.encode_datagram(s0, b"", &mut small_out), Ok(1));
+
+  // 3. Ordinary GET streams cannot send or receive datagrams (RFC 9297 §2);
+  //    pre-header server streams silently drop; observed GET aborts with 0x33;
+  //    peer FIN causes silent discard; finish() purges queued datagrams;
+  //    RESET_STREAM(H3_DATAGRAM_ERROR) cancels observed server stream.
+  let mut h = Harness::<General>::new();
+  h.client.enable_h3_datagram(1200).unwrap();
+  h.server.enable_h3_datagram(1200).unwrap();
+  h.client.set_peer_max_datagram_size(Some(1200));
+  h.server.set_peer_max_datagram_size(Some(1200));
+  assert_eq!(h.client.peer_max_datagram_size(), Some(1200));
+  assert_eq!(h.client.local_max_datagram_size(), 1200);
+  h.exchange_settings();
+
+  let get: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":path", "/"),
+    (":authority", "example.com"),
+  ];
+  let s_get = StreamId::new(0);
+  h.client.open_request(s_get, get).unwrap();
+  // Client cannot send datagrams on ordinary GET.
+  assert_eq!(
+    h.client.send_datagram(s_get, b"\x00nope"),
+    Err(Error::DatagramUnsupported)
+  );
+  // Server pre-header stream drops early datagram without failing.
+  h.server.provide_stream(StreamRole::Request, s_get);
+  assert_eq!(h.server.handle_datagram(b"\x00early"), Ok(None));
+  // After GET headers arrive, inbound datagram aborts stream with H3_DATAGRAM_ERROR
+  // and returns Ok(None) (stream-scoped reset, connection stays alive).
+  h.pump();
+  assert_eq!(h.server.handle_datagram(b"\x00bad"), Ok(None));
+  assert!(!h.server.is_failed());
+  assert_eq!(
+    h.server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s_get,
+      code: H3Error::DatagramError.code(),
+    })
+  );
+
+  // Eligible connect-udp stream: peer FIN -> silent discard; local finish -> purge.
+  let s_udp = StreamId::new(4);
+  h.client.open_request(s_udp, udp_req).unwrap();
+  h.pump();
+  let resp_200: &[(&str, &str)] = &[(":status", "200")];
+  h.server.send_response(s_udp, resp_200, true).unwrap();
+  h.pump();
+  // Peer FIN on s_udp -> subsequent inbound datagram silently discarded.
+  let _ = h.client.handle_stream_fin(s_udp);
+  assert_eq!(h.client.handle_datagram(b"\x01after-fin"), Ok(None));
+  // Queued outbound datagrams purged when local send half closes via finish().
+  h.client.send_datagram(s_udp, b"\x00before-fin").unwrap();
+  h.client.finish(s_udp).unwrap();
+  assert!(h.client.poll_datagram().is_none());
+
+  // Server receiving RESET_STREAM(H3_DATAGRAM_ERROR) cancels observed stream & purges.
+  let s_abort = StreamId::new(8);
+  h.client.open_request(s_abort, udp_req).unwrap();
+  h.pump();
+  h.server.send_response(s_abort, resp_200, true).unwrap();
+  h.server.send_datagram(s_abort, b"\x00queued").unwrap();
+  h.server
+    .handle_stream_reset(s_abort, H3Error::DatagramError.code());
+  assert!(h.server.poll_datagram().is_none());
+  assert!(h.server.stream_is_gone(s_abort));
+
+  // Explicit opt-in enables datagrams on a custom request stream.
+  let s_custom = StreamId::new(12);
+  h.client.open_request(s_custom, get).unwrap();
+  h.client.enable_stream_datagrams(s_custom).unwrap();
+  h.client.send_datagram(s_custom, b"custom").unwrap();
+  let d = h.client.poll_datagram().expect("custom datagram");
+  assert_eq!(
+    crate::datagram::decode_http_datagram(d.deref())
+      .unwrap()
+      .payload(),
+    b"custom"
+  );
+}
+
+#[test]
+fn h3_datagram_protocol_eligibility_rejection_negotiation_and_budget() {
+  // 1. Extended CONNECT with non-datagram :protocol ("websocket") does NOT
+  //    enable datagrams on General or Tunnel streams; Tunnel server pre-header
+  //    datagrams are dropped and observed GET aborts with H3_DATAGRAM_ERROR.
+  let mut h = Harness::<General>::new();
+  h.client.enable_h3_datagram(1200).unwrap();
+  h.server.enable_h3_datagram(1200).unwrap();
+  h.client.set_peer_max_datagram_size(Some(1200));
+  h.server.set_peer_max_datagram_size(Some(1200));
+  assert_eq!(h.client.peer_max_datagram_size(), Some(1200));
+  assert_eq!(h.client.local_max_datagram_size(), 1200);
+  h.exchange_settings();
+
+  let ws_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "websocket"),
+    (":scheme", "https"),
+    (":authority", "ws.example"),
+    (":path", "/chat"),
+  ];
+  let s_ws = StreamId::new(0);
+  h.client.open_request(s_ws, ws_req).unwrap();
+  assert_eq!(h.client.max_datagram_payload_size(s_ws), None);
+  assert_eq!(
+    h.client.send_datagram(s_ws, b"nope"),
+    Err(Error::DatagramUnsupported)
+  );
+  h.pump();
+  assert_eq!(h.server.handle_datagram(b"\x00nope"), Ok(None));
+  assert!(!h.server.is_failed());
+  assert_eq!(
+    h.server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s_ws,
+      code: H3Error::DatagramError.code(),
+    })
+  );
+  // Drain any remaining server signals for s_ws.
+  while h.server.poll_transmit().is_some() {}
+
+  // Tunnel server: pre-header datagram discarded; observed GET fails with 0x33.
+  let mut ts = Connection::<Server, Tunnel>::new();
+  ts.enable_h3_datagram(1200).unwrap();
+  ts.set_peer_max_datagram_size(Some(1200));
+  ts.start().unwrap();
+  while ts.poll_transmit().is_some() {}
+  ts.provide_stream(StreamRole::Request, StreamId::new(0));
+  assert_eq!(ts.handle_datagram(b"\x00early"), Ok(None));
+  let get_req: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/"),
+  ];
+  let mut hdr_frame = [0u8; 256];
+  let mut qbuf = [0u8; 200];
+  let qlen = crate::qpack::encode_field_section(get_req.iter().copied(), &mut qbuf).unwrap();
+  let flen = crate::frame::encode_header(
+    crate::frame::FrameType::Headers,
+    qlen as u64,
+    &mut hdr_frame,
+  )
+  .unwrap();
+  hdr_frame[flen..flen + qlen].copy_from_slice(&qbuf[..qlen]);
+  let mut scratch = [0u8; 256];
+  {
+    let mut frames = ts
+      .handle_stream(StreamId::new(0), &hdr_frame[..flen + qlen], &mut scratch)
+      .unwrap();
+    assert!(matches!(frames.next().unwrap(), Some(Frame::Request(_))));
+  }
+  assert_eq!(ts.handle_datagram(b"\x00bad"), Err(H3Error::DatagramError));
+  assert!(ts.is_failed());
+
+  // 2. Rejected CONNECT-UDP (403): terminal on BOTH server and client; queued
+  //    optimistic client datagrams are purged immediately; enable_stream_datagrams
+  //    cannot reopen a rejected stream; server discards late optimistic datagrams
+  //    without delivering them or clobbering the 403 response.
+  let udp_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+    crate::capsule::CAPSULE_PROTOCOL_HEADER,
+  ];
+  let s_rej = StreamId::new(4);
+  h.client.open_request(s_rej, udp_req).unwrap();
+  assert_eq!(h.client.max_datagram_payload_size(s_rej), Some(1198));
+  h.client.send_datagram(s_rej, b"\x00optimistic").unwrap();
+  h.pump();
+
+  let resp_403: &[(&str, &str)] = &[(":status", "403")];
+  h.server.send_response(s_rej, resp_403, true).unwrap();
+  // Server side after 403: cannot send, cannot query budget, cannot re-enable,
+  // and late optimistic client datagram is discarded (never delivered, 403 intact).
+  assert_eq!(h.server.max_datagram_payload_size(s_rej), None);
+  assert_eq!(
+    h.server.send_datagram(s_rej, b"\x00nope"),
+    Err(Error::DatagramUnsupported)
+  );
+  assert_eq!(
+    h.server.enable_stream_datagrams(s_rej),
+    Err(Error::DatagramUnsupported)
+  );
+  assert_eq!(h.server.handle_datagram(b"\x01late"), Ok(None));
+
+  // Pump 403 to client: queued optimistic datagram purged immediately, cannot
+  // reopen via enable_stream_datagrams, and server datagram aborts stream.
+  h.pump();
+  assert!(h.client.poll_datagram().is_none());
+  assert_eq!(h.client.max_datagram_payload_size(s_rej), None);
+  assert_eq!(
+    h.client.enable_stream_datagrams(s_rej),
+    Err(Error::DatagramUnsupported)
+  );
+  assert_eq!(
+    h.client.send_datagram(s_rej, b"\x00after-403"),
+    Err(Error::DatagramUnsupported)
+  );
+  assert_eq!(
+    h.client.handle_datagram(b"\x01illegal-server-dgram"),
+    Ok(None)
+  );
+  assert!(!h.client.is_failed());
+  assert_eq!(
+    h.client.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s_rej,
+      code: H3Error::DatagramError.code(),
+    })
+  );
+  while h.client.poll_transmit().is_some() {}
+
+  // 3. General client rejects Extended CONNECT (connect-udp) with
+  //    ExtendedConnectUnsupported when peer advertised H3_DATAGRAM=1 WITHOUT
+  //    SETTINGS_ENABLE_CONNECT_PROTOCOL=1, without registering the stream.
+  let mut c_no_ec = Connection::<Client, General>::new();
+  c_no_ec.enable_h3_datagram(1200).unwrap();
+  c_no_ec.set_peer_max_datagram_size(Some(1200));
+  c_no_ec.start().unwrap();
+  while c_no_ec.poll_transmit().is_some() {}
+  // Peer control stream: type 0x00, SETTINGS frame len 2, H3_DATAGRAM(0x33)=1 (no 0x08).
+  let peer_ctrl_no_ec: &[u8] = &[0x00, 0x04, 0x02, 0x33, 0x01];
+  {
+    let mut frames = c_no_ec
+      .handle_stream(StreamId::new(3), peer_ctrl_no_ec, &mut scratch)
+      .unwrap();
+    while frames.next().unwrap().is_some() {}
+  }
+  let s0 = StreamId::new(0);
+  assert_eq!(
+    c_no_ec.open_request(s0, udp_req),
+    Err(Error::ExtendedConnectUnsupported)
+  );
+  assert!(c_no_ec.poll_transmit().is_none());
+  assert_eq!(c_no_ec.max_datagram_payload_size(s0), None);
+  // Same stream id can still open a normal GET since nothing was registered.
+  c_no_ec.open_request(s0, get_req).unwrap();
+  assert_eq!(c_no_ec.max_datagram_payload_size(s0), None);
+
+  // 4. max_datagram_payload_size drops to None after finish() and close().
+  let s_live = StreamId::new(8);
+  h.client.open_request(s_live, udp_req).unwrap();
+  assert_eq!(h.client.max_datagram_payload_size(s_live), Some(1198));
+  h.client.finish(s_live).unwrap();
+  assert_eq!(h.client.max_datagram_payload_size(s_live), None);
+
+  let s_close = StreamId::new(12);
+  h.client.open_request(s_close, udp_req).unwrap();
+  assert_eq!(h.client.max_datagram_payload_size(s_close), Some(1198));
+  // encode_datagram works through a shared `&Connection` reference.
+  let shared_ref: &Connection<'_, '_, '_, '_, '_, Client, General> = &h.client;
+  let mut enc_out = [0u8; 16];
+  assert_eq!(
+    shared_ref.encode_datagram(s_close, b"\x00ok", &mut enc_out),
+    Ok(4)
+  );
+  // Terminal connection failure drops can_send_datagrams and payload budget.
+  assert_eq!(h.client.handle_datagram(b""), Err(H3Error::DatagramError));
+  assert!(!h.client.can_send_datagrams());
+  assert_eq!(h.client.max_datagram_payload_size(s_close), None);
+
+  // Tunnel close() (Phase::Closing) also drops can_send_datagrams and budget.
+  let mut tc = Connection::<Client, Tunnel>::new();
+  tc.enable_h3_datagram(1200).unwrap();
+  tc.set_peer_max_datagram_size(Some(1200));
+  tc.start().unwrap();
+  while tc.poll_transmit().is_some() {}
+  let peer_ctrl_ok: &[u8] = &[0x00, 0x04, 0x04, 0x08, 0x01, 0x33, 0x01];
+  {
+    let mut frames = tc
+      .handle_stream(StreamId::new(3), peer_ctrl_ok, &mut scratch)
+      .unwrap();
+    while frames.next().unwrap().is_some() {}
+  }
+  tc.open_with(udp_req).unwrap();
+  tc.provide_stream(StreamRole::Request, StreamId::new(0));
+  assert_eq!(tc.max_datagram_payload_size(StreamId::new(0)), Some(1198));
+  tc.close();
+  assert!(!tc.can_send_datagrams());
+  assert_eq!(tc.max_datagram_payload_size(StreamId::new(0)), None);
+}
+
+#[test]
+fn h3_tunnel_allows_optimistic_capsules_for_connect_udp_and_ip_only() {
+  // Helper: craft coalesced [HEADERS(req)][DATA(DATAGRAM capsule)] bytes.
+  let build_coalesced = |req: &[(&str, &str)]| -> Vec<u8> {
+    let mut qbuf = [0u8; 256];
+    let qlen = crate::qpack::encode_field_section(req.iter().copied(), &mut qbuf).unwrap();
+    let mut out = Vec::new();
+    let mut fh = [0u8; 16];
+    let flen =
+      crate::frame::encode_header(crate::frame::FrameType::Headers, qlen as u64, &mut fh).unwrap();
+    out.extend_from_slice(&fh[..flen]);
+    out.extend_from_slice(&qbuf[..qlen]);
+    let mut cap = [0u8; 32];
+    let clen = crate::capsule::encode_datagram_capsule(b"\x00opt-pkt", &mut cap).unwrap();
+    let dlen =
+      crate::frame::encode_header(crate::frame::FrameType::Data, clen as u64, &mut fh).unwrap();
+    out.extend_from_slice(&fh[..dlen]);
+    out.extend_from_slice(&cap[..clen]);
+    out
+  };
+
+  let udp_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "Connect-UDP"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+    crate::capsule::CAPSULE_PROTOCOL_HEADER,
+  ];
+  let ip_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "Connect-IP"),
+    (":scheme", "https"),
+    (":authority", "vpn.example"),
+    (":path", "/ip"),
+    crate::capsule::CAPSULE_PROTOCOL_HEADER,
+  ];
+  let ws_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "websocket"),
+    (":scheme", "https"),
+    (":authority", "ws.example"),
+    (":path", "/chat"),
+  ];
+  let mut scratch = [0u8; 512];
+
+  // 1. CONNECT-UDP and CONNECT-IP in Tunnel mode accept coalesced optimistic
+  //    capsule DATA on both live iteration and drop-drain before accept_with.
+  for req in [udp_req, ip_req] {
+    let wire = build_coalesced(req);
+    let mut srv = Connection::<Server, Tunnel>::new();
+    srv.start().unwrap();
+    while srv.poll_transmit().is_some() {}
+    srv.provide_stream(StreamRole::Request, StreamId::new(0));
+    let mut got_data = Vec::new();
+    {
+      let mut frames = srv
+        .handle_stream(StreamId::new(0), &wire, &mut scratch)
+        .unwrap();
+      assert!(matches!(frames.next().unwrap(), Some(Frame::Request(_))));
+      match frames.next().unwrap() {
+        Some(Frame::Data(chunk)) => got_data.extend_from_slice(chunk),
+        other => panic!(
+          "expected optimistic capsule Frame::Data, got {:?}",
+          other.is_some()
+        ),
+      }
+      assert!(frames.next().unwrap().is_none());
+    }
+    assert!(!srv.is_failed());
+    let mut cap_buf = [0u8; 32];
+    let mut dec = crate::capsule::CapsuleDecoder::with_buffer(&mut cap_buf[..]);
+    {
+      let mut items = dec.feed(&got_data);
+      let cap = items
+        .next()
+        .unwrap()
+        .expect("decoded optimistic capsule")
+        .as_capsule()
+        .expect("capsule");
+      assert_eq!(cap.payload(), b"\x00opt-pkt");
+      assert!(items.next().unwrap().is_none());
+    }
+    assert_eq!(dec.fin(), Ok(()));
+
+    // Drop-drain path also does not falsely fail on optimistic capsule DATA.
+    let mut srv_drop = Connection::<Server, Tunnel>::new();
+    srv_drop.start().unwrap();
+    while srv_drop.poll_transmit().is_some() {}
+    srv_drop.provide_stream(StreamRole::Request, StreamId::new(0));
+    {
+      let _frames = srv_drop
+        .handle_stream(StreamId::new(0), &wire, &mut scratch)
+        .unwrap();
+    }
+    assert!(!srv_drop.is_failed());
+  }
+
+  // 2. Non-datagram Tunnel protocol ("websocket") still rejects premature
+  //    coalesced DATA with H3_MESSAGE_ERROR.
+  let ws_wire = build_coalesced(ws_req);
+  let mut srv_ws = Connection::<Server, Tunnel>::new();
+  srv_ws.start().unwrap();
+  while srv_ws.poll_transmit().is_some() {}
+  srv_ws.provide_stream(StreamRole::Request, StreamId::new(0));
+  {
+    let mut frames = srv_ws
+      .handle_stream(StreamId::new(0), &ws_wire, &mut scratch)
+      .unwrap();
+    assert!(matches!(frames.next().unwrap(), Some(Frame::Request(_))));
+    assert_eq!(frames.next().err(), Some(H3Error::MessageError));
+  }
+  assert!(srv_ws.is_failed());
+}
+
+#[test]
+fn h3_connect_ip_capsule_fallback_over_data_stream() {
+  use crate::{
+    capsule::{
+      CAPSULE_PROTOCOL_HEADER, CapsuleDecoder, CapsuleFilter, DEFAULT_MAX_CAPSULE_PAYLOAD,
+      encode_capsule, encode_datagram_capsule,
+    },
+    connect_ip::{
+      AssignedAddress, CAPSULE_ADDRESS_ASSIGN, CAPSULE_ROUTE_ADVERTISEMENT, IpAddressRange,
+      decode_address_assign, decode_ip_payload, decode_route_advertisement, encode_address_assign,
+      encode_ip_payload, encode_route_advertisement, validate_connect_ip_request,
+      validate_connect_ip_response,
+    },
+  };
+  use core::net::{IpAddr, Ipv4Addr};
+
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+  let s0 = StreamId::new(0);
+  let req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-ip"),
+    (":scheme", "https"),
+    (":authority", "vpn.example"),
+    (":path", "/ip-tunnel"),
+    CAPSULE_PROTOCOL_HEADER,
+  ];
+  validate_connect_ip_request(req.iter().copied()).unwrap();
+  h.client.open_request(s0, req).unwrap();
+  h.pump();
+
+  let resp: &[(&str, &str)] = &[(":status", "200"), CAPSULE_PROTOCOL_HEADER];
+  validate_connect_ip_response(resp.iter().copied()).unwrap();
+  h.server.send_response(s0, resp, true).unwrap();
+  h.pump();
+
+  // Server sends ADDRESS_ASSIGN + ROUTE_ADVERTISEMENT + unknown extension + DATAGRAM capsules over DATA.
+  let assign = AssignedAddress::new(0, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24).unwrap();
+  let route = IpAddressRange::new(
+    IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+    IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
+    0,
+  )
+  .unwrap();
+  let mut p_assign = [0u8; 32];
+  let n_assign = encode_address_assign([assign], &mut p_assign).unwrap();
+  let mut p_route = [0u8; 32];
+  let n_route = encode_route_advertisement([route], &mut p_route).unwrap();
+  let mut p_ip = [0u8; 32];
+  let n_ip = encode_ip_payload(b"\x45\x00\x00\x14ip!", &mut p_ip).unwrap();
+
+  let mut stream_payload = Vec::new();
+  let mut tmp = [0u8; 64];
+  let c1 = encode_capsule(CAPSULE_ADDRESS_ASSIGN, &p_assign[..n_assign], &mut tmp).unwrap();
+  stream_payload.extend_from_slice(&tmp[..c1]);
+  let c_unk = encode_capsule(0x4242, b"skip-me-unknown-capsule", &mut tmp).unwrap();
+  stream_payload.extend_from_slice(&tmp[..c_unk]);
+  let c2 = encode_capsule(CAPSULE_ROUTE_ADVERTISEMENT, &p_route[..n_route], &mut tmp).unwrap();
+  stream_payload.extend_from_slice(&tmp[..c2]);
+  let c3 = encode_datagram_capsule(&p_ip[..n_ip], &mut tmp).unwrap();
+  stream_payload.extend_from_slice(&tmp[..c3]);
+
+  h.server
+    .send_data_on(s0, crate::backend::copy_from_slice(&stream_payload))
+    .unwrap();
+  h.pump();
+
+  // Client decodes capsules from the received DATA bytes chunk-by-chunk (1 byte at a time).
+  let rx = h.client_rx_for(s0);
+  let mut dec = CapsuleDecoder::with_filter(CapsuleFilter::ConnectIp, DEFAULT_MAX_CAPSULE_PAYLOAD);
+  let mut got_assign = None;
+  let mut got_route = None;
+  let mut got_ip = Vec::new();
+  for chunk in rx.chunks(1) {
+    let mut items = dec.feed(chunk);
+    while let Some(item) = items.next().unwrap() {
+      let cap = item.as_capsule().expect("capsule");
+      match cap.ty() {
+        CAPSULE_ADDRESS_ASSIGN => {
+          let mut it = decode_address_assign(cap.payload()).unwrap();
+          got_assign = it.next();
+          assert!(it.next().is_none());
+        }
+        CAPSULE_ROUTE_ADVERTISEMENT => {
+          let mut it = decode_route_advertisement(cap.payload()).unwrap();
+          got_route = it.next();
+          assert!(it.next().is_none());
+        }
+        crate::capsule::CAPSULE_TYPE_DATAGRAM => {
+          let ip = decode_ip_payload(cap.payload()).unwrap();
+          assert!(ip.is_ip_packet());
+          got_ip.extend_from_slice(ip.payload());
+        }
+        other => panic!("unexpected capsule type {other:#x}"),
+      }
+    }
+  }
+  dec.fin().unwrap();
+  assert_eq!(got_assign, Some(assign));
+  assert_eq!(got_route, Some(route));
+  assert_eq!(got_ip, b"\x45\x00\x00\x14ip!");
+}
+
+// ── RFC 9114 Server Push ─────────────────────────────────────────────────────
+
+const PUSH_PROMISE_GET: &[(&str, &str)] = &[
+  (":method", "GET"),
+  (":scheme", "https"),
+  (":authority", "example.com"),
+  (":path", "/asset.js"),
+];
+
+const PUSH_PROMISE_GET_ALT: &[(&str, &str)] = &[
+  (":method", "GET"),
+  (":scheme", "https"),
+  (":authority", "example.com"),
+  (":path", "/other.js"),
+];
+
+const PUSH_RESPONSE_200: &[(&str, &str)] = &[(":status", "200"), ("content-type", "text/js")];
+
+const PUSH_TRAILERS: &[(&str, &str)] = &[("x-checksum", "ok")];
+
+fn push_promise_frame(push_id: u64, headers: &[(&str, &str)]) -> Vec<u8> {
+  let mut fs = [0u8; 512];
+  let (fs_len, _) = qpack::encode_field_section_from(headers, &mut fs, None).unwrap();
+  let mut pid = [0u8; 8];
+  let pid_len = varint::encode(push_id, &mut pid).unwrap();
+  let mut hdr = [0u8; 16];
+  let hlen = frame::encode_header_raw(
+    frame::PUSH_PROMISE_FRAME_TYPE,
+    (pid_len + fs_len) as u64,
+    &mut hdr,
+  )
+  .unwrap();
+  let mut out = Vec::with_capacity(hlen + pid_len + fs_len);
+  out.extend_from_slice(&hdr[..hlen]);
+  out.extend_from_slice(&pid[..pid_len]);
+  out.extend_from_slice(&fs[..fs_len]);
+  out
+}
+
+fn setup_general_pair_for_push() -> (
+  Connection<'static, 'static, 'static, 'static, 'static, Client, General>,
+  Connection<'static, 'static, 'static, 'static, 'static, Server, General>,
+) {
+  let mut client = Connection::<Client, General>::new();
+  let mut server = Connection::<Server, General>::new();
+  client.start().unwrap();
+  server.start().unwrap();
+  let mut sc = [0u8; 512];
+  let mut next_c_uni = 2u64;
+  let mut next_s_uni = 3u64;
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::OpenUni(role) = tx.kind() {
+      let id = StreamId::new(next_c_uni);
+      next_c_uni += 4;
+      let bytes = tx.bytes().to_vec();
+      client.provide_stream(role, id);
+      let mut f = server.handle_stream(id, &bytes, &mut sc).unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+  }
+  while let Some(tx) = server.poll_transmit() {
+    if let StreamKind::OpenUni(role) = tx.kind() {
+      let id = StreamId::new(next_s_uni);
+      next_s_uni += 4;
+      let bytes = tx.bytes().to_vec();
+      server.provide_stream(role, id);
+      let mut f = client.handle_stream(id, &bytes, &mut sc).unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+  }
+  (client, server)
+}
+
+#[test]
+fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
+  let (mut client, mut server) = setup_general_pair_for_push();
+  assert_eq!(client.local_max_push_id(), None);
+  assert_eq!(server.peer_max_push_id(), None);
+
+  let mut sc = [0u8; 512];
+  // Open request stream 0.
+  let req_id = StreamId::new(0);
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  server.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = server.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    assert!(f.next().unwrap().is_none());
+  }
+
+  // Push is disabled until client sends MAX_PUSH_ID.
+  assert_eq!(
+    server.send_push_promise(req_id, 0, PUSH_PROMISE_GET),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+  assert_eq!(
+    server.open_push_stream(StreamId::new(15), 0),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+
+  // Client enables push up to push_id = 3.
+  client.set_max_push_id(3).unwrap();
+  assert_eq!(client.local_max_push_id(), Some(3));
+  assert_eq!(
+    client.set_max_push_id(2),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+  let max_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.peer_max_push_id(), Some(3));
+  assert_eq!(server.poll_event(), Some(Event::MaxPushId(3)));
+
+  // Before push_id 0 is promised, both push PRIORITY_UPDATE and open_push_stream reject it.
+  assert_eq!(
+    client.send_priority_update(PriorityTarget::Push(0), Priority::DEFAULT),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+  assert_eq!(
+    server.open_push_stream(StreamId::new(15), 0),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+
+  // Server sends PUSH_PROMISE(0) on req_id, followed by a consistent duplicate.
+  server
+    .send_push_promise(req_id, 0, PUSH_PROMISE_GET)
+    .unwrap();
+  server
+    .send_push_promise(req_id, 0, PUSH_PROMISE_GET)
+    .unwrap();
+  // Inconsistent duplicate outbound is rejected locally without failing connection.
+  assert_eq!(
+    server.send_push_promise(req_id, 0, PUSH_PROMISE_GET_ALT),
+    Err(Error::Protocol(H3Error::GeneralProtocol))
+  );
+  let mut promise_wire = Vec::new();
+  while let Some(tx) = server.poll_transmit() {
+    assert_eq!(tx.kind(), StreamKind::Existing(req_id));
+    promise_wire.extend_from_slice(tx.bytes());
+  }
+  // Deliver promise bytes byte-by-byte to client.
+  let mut seen_promises = Vec::new();
+  for chunk in promise_wire.chunks(1) {
+    let mut f = client.handle_stream(req_id, chunk, &mut sc).unwrap();
+    while let Some(frame) = f.next().unwrap() {
+      match frame {
+        Frame::PushPromise(mut pp) => {
+          let push_id = pp.push_id();
+          let mut pairs = Vec::new();
+          while let Some(p) = pp.headers_mut().next().unwrap() {
+            pairs.push((std::string::String::from(p.name()), p.value().to_vec()));
+          }
+          seen_promises.push((push_id, pairs));
+        }
+        _ => panic!("expected Frame::PushPromise"),
+      }
+    }
+  }
+  assert_eq!(seen_promises.len(), 2);
+  assert_eq!(seen_promises[0].0, 0);
+  assert_eq!(seen_promises[0].1, seen_promises[1].1);
+
+  // Once promised, client unlocks push PRIORITY_UPDATE (0xf0701) for push_id 0, rejects > 3 or unpromised 1.
+  assert_eq!(
+    client.send_priority_update(PriorityTarget::Push(4), Priority::DEFAULT),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+  assert_eq!(
+    client.send_priority_update(PriorityTarget::Push(1), Priority::DEFAULT),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+  let prio = Priority::new(1, true).unwrap();
+  client
+    .send_priority_update(PriorityTarget::Push(0), prio)
+    .unwrap();
+  let prio_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &prio_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_push(0, prio)))
+  );
+
+  // Server opens push stream 15 (server-uni: 15 & 3 == 3) for push_id = 0,
+  // sends 200 response + body + trailers + FIN.
+  let push_sid = StreamId::new(15);
+  // Non-server-uni stream ID is rejected.
+  assert_eq!(
+    server.open_push_stream(StreamId::new(12), 0),
+    Err(Error::Protocol(H3Error::StreamCreation))
+  );
+  server.open_push_stream(push_sid, 0).unwrap();
+  assert_eq!(server.push_id_of(push_sid), Some(0));
+  assert_eq!(server.push_stream_of(0), Some(push_sid));
+  // Duplicate push stream for same push_id rejected locally.
+  assert_eq!(
+    server.open_push_stream(StreamId::new(19), 0),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+  server
+    .send_response(push_sid, PUSH_RESPONSE_200, true)
+    .unwrap();
+  server
+    .send_data_on(push_sid, crate::backend::copy_from_slice(b"console.log(1)"))
+    .unwrap();
+  server.send_trailers(push_sid, PUSH_TRAILERS).unwrap();
+  server.finish(push_sid).unwrap();
+  // Push binding stays alive until queued FIN is actually consumed/flushed to QUIC.
+  assert_eq!(server.push_id_of(push_sid), Some(0));
+
+  let mut push_wire = Vec::new();
+  let mut saw_fin = false;
+  while let Some(tx) = server.poll_transmit() {
+    assert_eq!(tx.kind(), StreamKind::Existing(push_sid));
+    for seg in tx.segments() {
+      push_wire.extend_from_slice(seg);
+    }
+    if tx.fin() {
+      saw_fin = true;
+    }
+  }
+  assert!(saw_fin);
+  // Once FIN has flushed out of the transmit ring, server clears the push binding.
+  assert_eq!(server.push_id_of(push_sid), None);
+
+  // Deliver the ENTIRE coalesced push stream `[0x01][0x00][HEADERS][DATA][TRAILERS]`
+  // in ONE handle_stream call: client must emit Event::PushStream AND yield all frames!
+  let mut got_status = std::string::String::new();
+  let mut got_body = Vec::new();
+  let mut got_trailer = std::string::String::new();
+  {
+    let mut f = client.handle_stream(push_sid, &push_wire, &mut sc).unwrap();
+    while let Some(frame) = f.next().unwrap() {
+      match frame {
+        Frame::Response {
+          interim: false,
+          mut headers,
+        } => {
+          while let Some(p) = headers.next().unwrap() {
+            if p.name() == ":status" {
+              got_status = std::string::String::from_utf8_lossy(p.value()).into_owned();
+            }
+          }
+        }
+        Frame::Data(d) => got_body.extend_from_slice(d),
+        Frame::Trailers(mut headers) => {
+          while let Some(p) = headers.next().unwrap() {
+            if p.name() == "x-checksum" {
+              got_trailer = std::string::String::from_utf8_lossy(p.value()).into_owned();
+            }
+          }
+        }
+        _ => panic!("unexpected frame on push stream"),
+      }
+    }
+  }
+  assert_eq!(client.poll_event(), Some(Event::PushStream(push_sid)));
+  assert_eq!(client.push_id_of(push_sid), Some(0));
+  assert_eq!(client.push_stream_of(0), Some(push_sid));
+  assert_eq!(got_status, "200");
+  assert_eq!(got_body, b"console.log(1)");
+  assert_eq!(got_trailer, "ok");
+
+  // Client cannot send on inbound push stream.
+  assert_eq!(
+    client.send_data_on(push_sid, crate::backend::copy_from_slice(b"nope")),
+    Err(Error::Protocol(H3Error::FrameUnexpected))
+  );
+
+  // FIN retires push stream on client, while duplicate push stream for push_id 0 stays IdError.
+  let _ = client.handle_stream_fin(push_sid);
+  assert_eq!(client.push_id_of(push_sid), None);
+  assert_eq!(
+    client
+      .handle_stream(StreamId::new(19), &[0x01, 0x00], &mut sc)
+      .err(),
+    Some(Error::Protocol(H3Error::IdError))
+  );
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::ConnError(H3Error::IdError))
+  );
+}
+
+#[test]
+fn server_push_cancel_both_directions_emits_correct_quic_abort_frames() {
+  let (mut client, mut server) = setup_general_pair_for_push();
+  let mut sc = [0u8; 512];
+  let req_id = StreamId::new(0);
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  server.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = server.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    assert!(f.next().unwrap().is_none());
+  }
+  client.set_max_push_id(5).unwrap();
+  let max_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = server.poll_event();
+
+  // Server promises push_id = 1, then opens push stream 15; harness delivers
+  // stream 15 to client BEFORE PUSH_PROMISE (RFC 9114 §4.6 reordering).
+  server
+    .send_push_promise(req_id, 1, PUSH_PROMISE_GET)
+    .unwrap();
+  while server.poll_transmit().is_some() {}
+  let push_sid = StreamId::new(15);
+  server.open_push_stream(push_sid, 1).unwrap();
+  server
+    .send_response(push_sid, PUSH_RESPONSE_200, true)
+    .unwrap();
+  let mut open_wire = Vec::new();
+  while let Some(tx) = server.poll_transmit() {
+    for seg in tx.segments() {
+      open_wire.extend_from_slice(seg);
+    }
+  }
+  // Queue another DATA chunk + FIN on server that must be purged upon CANCEL_PUSH
+  // even after finish() was called (an unsent FIN stays cancellable).
+  server
+    .send_data_on(push_sid, crate::backend::copy_from_slice(b"discard-me"))
+    .unwrap();
+  server.finish(push_sid).unwrap();
+
+  // Client receives push stream preamble + 200 HEADERS before PUSH_PROMISE.
+  {
+    let mut f = client.handle_stream(push_sid, &open_wire, &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::Response { interim: false, .. })
+    ));
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(client.poll_event(), Some(Event::PushStream(push_sid)));
+
+  // Client cannot cancel unpromised push_id 2 locally.
+  assert_eq!(
+    client.cancel_push(2),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+
+  // Client cancels known push_id = 1 after push_sid ALREADY arrived:
+  // per RFC 9114 §7.2.3, MUST emit STOP_SENDING only (NO CANCEL_PUSH,
+  // NEVER RESET_STREAM).
+  client.cancel_push(1).unwrap();
+  let mut saw_stop = false;
+  let mut saw_reset = false;
+  let mut cancel_wire = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    match tx.kind() {
+      StreamKind::StopSending { id, code } => {
+        assert_eq!(id, push_sid);
+        assert_eq!(code, H3Error::RequestCancelled.code());
+        saw_stop = true;
+      }
+      StreamKind::ResetStream { .. } => saw_reset = true,
+      StreamKind::Existing(id) if id == StreamId::new(2) => {
+        cancel_wire.extend_from_slice(tx.bytes());
+      }
+      other => panic!("unexpected client transmit {other:?}"),
+    }
+  }
+  assert!(
+    saw_stop,
+    "client must emit STOP_SENDING on inbound push stream"
+  );
+  assert!(
+    !saw_reset,
+    "client must never emit RESET_STREAM on inbound uni push stream"
+  );
+  assert!(
+    cancel_wire.is_empty(),
+    "client must not send CANCEL_PUSH when the push stream has already arrived (F-Q)"
+  );
+
+  // Late server bytes arriving on push_sid BEFORE peer RESET must be absorbed cleanly
+  // (never reparsed as a new uni stream `0x00` ControlIn!).
+  {
+    let mut f = client
+      .handle_stream(
+        push_sid,
+        &[0x00, 0x05, b'h', b'e', b'l', b'l', b'o'],
+        &mut sc,
+      )
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  // Peer reset frees the uni slot cleanly.
+  client.handle_stream_reset(push_sid, H3Error::RequestCancelled.code());
+  assert!(!client.is_failed());
+
+  // Server receives CANCEL_PUSH(1) (e.g. sent before stream arrived): MUST purge
+  // queued DATA + queued FIN and emit RESET_STREAM only.
+  let mut cancel1_buf = [0u8; 16];
+  let cancel1_len = frame::encode_cancel_push(1, &mut cancel1_buf).unwrap();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &cancel1_buf[..cancel1_len], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.poll_event(), Some(Event::CancelPush(1)));
+  let mut s_saw_reset = false;
+  let mut s_saw_stop = false;
+  let mut s_saw_data = false;
+  while let Some(tx) = server.poll_transmit() {
+    match tx.kind() {
+      StreamKind::ResetStream { id, code } => {
+        assert_eq!(id, push_sid);
+        assert_eq!(code, H3Error::RequestCancelled.code());
+        s_saw_reset = true;
+      }
+      StreamKind::StopSending { .. } => s_saw_stop = true,
+      StreamKind::Existing(id) if id == push_sid => s_saw_data = true,
+      other => panic!("unexpected server transmit {other:?}"),
+    }
+  }
+  assert!(
+    s_saw_reset,
+    "server must emit RESET_STREAM on outbound push stream"
+  );
+  assert!(
+    !s_saw_stop,
+    "server must never emit STOP_SENDING on outbound uni push stream"
+  );
+  assert!(
+    !s_saw_data,
+    "queued DATA/FIN on cancelled push stream must be purged"
+  );
+
+  // Reordered server CANCEL_PUSH(2) arriving on client BEFORE PUSH_PROMISE(2):
+  // client accepts it, emits Event::CancelPush(2), and immediately aborts a late
+  // push stream 19 for push_id 2 with STOP_SENDING.
+  server
+    .send_push_promise(req_id, 2, PUSH_PROMISE_GET_ALT)
+    .unwrap();
+  while server.poll_transmit().is_some() {}
+  server.cancel_push(2).unwrap();
+  let s_cancel_wire = server.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &s_cancel_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(client.poll_event(), Some(Event::CancelPush(2)));
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(19), &[0x01, 0x02, 0x01, 0x00], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  let stop_tx = client
+    .poll_transmit()
+    .expect("STOP_SENDING for pre-cancelled push");
+  assert_eq!(
+    stop_tx.kind(),
+    StreamKind::StopSending {
+      id: StreamId::new(19),
+      code: H3Error::RequestCancelled.code()
+    }
+  );
+}
+
+#[test]
+fn server_push_validation_errors_goaway_and_protocol_boundaries() {
+  let (mut client, mut server) = setup_general_pair_for_push();
+  let mut sc = [0u8; 512];
+  let req_id = StreamId::new(0);
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  server.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = server.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    assert!(f.next().unwrap().is_none());
+  }
+  client.set_max_push_id(5).unwrap();
+  let max_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = server.poll_event();
+
+  // Outbound unsafe method (POST), content-length (even 0), empty :authority,
+  // empty :path, non-slash HTTP(S) :path, and mismatched Host are all rejected locally.
+  let bad_cases: &[&[(&str, &str)]] = &[
+    &[
+      (":method", "POST"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "/submit"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "/a"),
+      ("content-length", "0"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", ""),
+      (":path", "/a"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", ""),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "*"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", ":443"),
+      (":path", "/a"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "/a"),
+      ("host", "other.example"),
+    ],
+  ];
+  for &bad in bad_cases {
+    assert_eq!(
+      server.send_push_promise(req_id, 0, bad),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+  }
+  // Matching Host header succeeds on outbound promise.
+  let with_host: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/a.css"),
+    ("host", "example.com"),
+  ];
+  server.send_push_promise(req_id, 1, with_host).unwrap();
+  while server.poll_transmit().is_some() {}
+  assert!(!server.is_failed());
+
+  // Accept push_id = 0 & 1 on client, then client sends GOAWAY -> MUST carry push_id = 2!
+  let p0 = push_promise_frame(0, PUSH_PROMISE_GET);
+  let p1 = push_promise_frame(1, PUSH_PROMISE_GET_ALT);
+  {
+    let mut f = client.handle_stream(req_id, &p0, &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::PushPromise(ref pp)) if pp.push_id() == 0
+    ));
+    assert!(f.next().unwrap().is_none());
+  }
+  {
+    let mut f = client.handle_stream(req_id, &p1, &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::PushPromise(ref pp)) if pp.push_id() == 1
+    ));
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(client.goaway(), Ok(Some(2)));
+  let goaway_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &goaway_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.poll_event(), Some(Event::GoAway(2)));
+  // Server refuses ANY new promise after peer GOAWAY (even < limit), while
+  // allowing open_push_stream for previously promised push_id 1 < 2.
+  assert_eq!(
+    server.send_push_promise(req_id, 0, PUSH_PROMISE_GET),
+    Err(Error::GoingAway)
+  );
+  assert_eq!(
+    server.send_push_promise(req_id, 2, PUSH_PROMISE_GET),
+    Err(Error::GoingAway)
+  );
+  assert_eq!(
+    server.open_push_stream(StreamId::new(15), 2),
+    Err(Error::GoingAway)
+  );
+  server.open_push_stream(StreamId::new(15), 1).unwrap();
+
+  // Client rejects in-flight push stream for push_id = 2 >= GOAWAY(2) with STOP_SENDING.
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(19), &[0x01, 0x02], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!client.is_failed());
+  assert_eq!(
+    client.poll_transmit().unwrap().kind(),
+    StreamKind::StopSending {
+      id: StreamId::new(19),
+      code: H3Error::RequestCancelled.code()
+    }
+  );
+
+  // Server receiving client-opened push uni stream (0x01) -> H3_STREAM_CREATION_ERROR.
+  assert_eq!(
+    server
+      .handle_stream(StreamId::new(14), &[0x01, 0x00], &mut sc)
+      .err(),
+    Some(Error::Protocol(H3Error::StreamCreation))
+  );
+
+  // Inconsistent duplicate PUSH_PROMISE on client -> connection-fatal H3_GENERAL_PROTOCOL_ERROR.
+  let bad_dup = push_promise_frame(0, PUSH_PROMISE_GET_ALT);
+  {
+    let mut f = client.handle_stream(req_id, &bad_dup, &mut sc).unwrap();
+    assert_eq!(f.next().err(), Some(H3Error::GeneralProtocol));
+  }
+  assert!(client.is_failed());
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::ConnError(H3Error::GeneralProtocol))
+  );
+}
+
+#[test]
+fn server_push_stream_mid_push_id_fin_is_frame_error_and_inconsistent_drop_drain_is_fatal() {
+  // 1) FIN mid-Push-ID varint fails with H3_FRAME_ERROR; RESET frees uni slot cleanly.
+  let (mut client, _server) = setup_general_pair_for_push();
+  let mut sc = [0u8; 256];
+  client.set_max_push_id(10).unwrap();
+  while client.poll_transmit().is_some() {}
+  // Stream 15: push type 0x01 + first byte of 2-byte Push ID varint 0x40, then RESET -> non-fatal.
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(15), &[0x01, 0x40], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  client.handle_stream_reset(StreamId::new(15), H3Error::RequestCancelled.code());
+  assert!(!client.is_failed());
+  // Stream 19: push type 0x01 + partial Push ID 0x40, then FIN -> FrameError.
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(19), &[0x01, 0x40], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = client.handle_stream_fin(StreamId::new(19));
+  assert!(client.is_failed());
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::ConnError(H3Error::FrameError))
+  );
+
+  // 2) Drop-drain parity: inconsistent duplicate PUSH_PROMISE dropped without next() still fails!
+  let (mut c2, _s2) = setup_general_pair_for_push();
+  let req_id = StreamId::new(0);
+  c2.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  c2.set_max_push_id(5).unwrap();
+  while c2.poll_transmit().is_some() {}
+  let mut wire = push_promise_frame(0, PUSH_PROMISE_GET);
+  wire.extend_from_slice(&push_promise_frame(0, PUSH_PROMISE_GET_ALT));
+  {
+    let _frames = c2.handle_stream(req_id, &wire, &mut sc).unwrap();
+    // Drop without pulling: drain_for_errors must still catch the mismatch!
+  }
+  assert!(c2.is_failed());
+  assert_eq!(
+    c2.poll_event(),
+    Some(Event::ConnError(H3Error::GeneralProtocol))
+  );
+}
+
+#[test]
+fn server_push_batch_cancellations_unpromised_rejections_and_borrowed_guard() {
+  // 1) Server rejects unpromised CANCEL_PUSH and unpromised push PRIORITY_UPDATE (RFC 9114 §7.2.3 / RFC 9218 §7.2).
+  let (mut c_bad, mut s_bad) = setup_general_pair_for_push();
+  let mut sc = [0u8; 256];
+  c_bad.set_max_push_id(4).unwrap();
+  let max_wire = c_bad.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s_bad
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Unpromised CANCEL_PUSH(2) on server -> H3_ID_ERROR.
+  let mut cancel2 = [0u8; 16];
+  let cn = frame::encode_cancel_push(2, &mut cancel2).unwrap();
+  assert_eq!(
+    s_bad
+      .handle_stream(StreamId::new(2), &cancel2[..cn], &mut sc)
+      .err(),
+    Some(Error::Protocol(H3Error::IdError))
+  );
+
+  // Unpromised push PRIORITY_UPDATE(Push(2)) on server -> H3_ID_ERROR (even with invalid field value).
+  let (mut c_p, mut s_p) = setup_general_pair_for_push();
+  c_p.set_max_push_id(4).unwrap();
+  let max_wire = c_p.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s_p
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let mut bad_prio = Vec::new();
+  let mut hdr = [0u8; 16];
+  let hn = frame::encode_header_raw(frame::PRIORITY_UPDATE_PUSH_FRAME_TYPE, 4, &mut hdr).unwrap();
+  bad_prio.extend_from_slice(&hdr[..hn]);
+  bad_prio.extend_from_slice(&[0x02, b'u', b'=', b'!']); // push_id=2 + invalid SF
+  assert_eq!(
+    s_p
+      .handle_stream(StreamId::new(2), &bad_prio, &mut sc)
+      .err(),
+    Some(Error::Protocol(H3Error::IdError))
+  );
+
+  // 2) Ten concurrent cancellations in ONE control read: ZERO ExcessiveLoad, ZERO dropped events!
+  let (mut client, mut server) = setup_general_pair_for_push();
+  let req_id = StreamId::new(0);
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  server.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = server.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  client.set_max_push_id(15).unwrap();
+  let max_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = server.poll_event();
+
+  let mut batch_cancels = Vec::new();
+  for i in 0..10u64 {
+    server
+      .send_push_promise(req_id, i, PUSH_PROMISE_GET)
+      .unwrap();
+    while server.poll_transmit().is_some() {}
+    let sid = StreamId::new(15 + i * 4);
+    server.open_push_stream(sid, i).unwrap();
+    while server.poll_transmit().is_some() {}
+    let mut tmp = [0u8; 16];
+    let n = frame::encode_cancel_push(i, &mut tmp).unwrap();
+    batch_cancels.extend_from_slice(&tmp[..n]);
+  }
+  // Feed all 10 CANCEL_PUSH frames in ONE control read!
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &batch_cancels, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!server.is_failed());
+  let mut got_resets = Vec::new();
+  while let Some(tx) = server.poll_transmit() {
+    if let StreamKind::ResetStream { id, code } = tx.kind() {
+      assert_eq!(code, H3Error::RequestCancelled.code());
+      got_resets.push(id.get());
+    }
+  }
+  assert_eq!(got_resets.len(), 10);
+  let mut got_events = Vec::new();
+  while let Some(ev) = server.poll_event() {
+    if let Event::CancelPush(pid) = ev {
+      got_events.push(pid);
+    }
+  }
+  assert_eq!(got_events, std::vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+  // 3) Borrowed-buffer client rejects set_max_push_id before advertising credit,
+  // and generic handle_stream compiles without crate-private ReqBufAlloc!
+  type BorrowedClientGen<'a, ReqBuf> = Connection<
+    'a,
+    'a,
+    'a,
+    'a,
+    'a,
+    Client,
+    General,
+    ReqBuf,
+    &'a mut [u8],
+    &'a mut [u8],
+    &'a mut [Option<Event>],
+    &'a mut [UniSlot],
+  >;
+  fn generic_handle<ReqBuf>(
+    conn: &mut BorrowedClientGen<'_, ReqBuf>,
+    id: StreamId,
+    bytes: &[u8],
+    scratch: &mut [u8],
+  ) -> Result<(), Error>
+  where
+    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
+  {
+    let mut frames = conn.handle_stream(id, bytes, scratch)?;
+    while frames.next()?.is_some() {}
+    Ok(())
+  }
+
+  let mut req_buf = [0u8; crate::stream::HDR_CAP];
+  let mut ctrl_buf = [0u8; CTRL_CAP];
+  let mut tx_buf = [0u8; TX_BYTES_CAP];
+  let mut ev_buf = [None; EVENT_QUEUE_CAP];
+  let mut uni_buf = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut borrowed = BorrowedConnection::<Client, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut ev_buf[..],
+    &mut uni_buf[..],
+  );
+  borrowed.start().unwrap();
+  while let Some(tx) = borrowed.poll_transmit() {
+    if let StreamKind::OpenUni(role) = tx.kind() {
+      let id = match role {
+        StreamRole::ControlOut => StreamId::new(2),
+        StreamRole::QpackEncOut => StreamId::new(6),
+        StreamRole::QpackDecOut => StreamId::new(10),
+        _ => StreamId::new(14),
+      };
+      borrowed.provide_stream(role, id);
+    }
+  }
+  assert_eq!(
+    borrowed.set_max_push_id(1),
+    Err(Error::Protocol(H3Error::ExcessiveLoad))
+  );
+  assert_eq!(borrowed.local_max_push_id(), None);
+  generic_handle(
+    &mut borrowed,
+    StreamId::new(3),
+    &[0x00, 0x04, 0x00],
+    &mut sc,
+  )
+  .unwrap();
+}
+
+#[test]
+fn server_push_orphan_withdrawal_post_goaway_dup_fin_before_promise_and_event_correlation() {
+  let mut sc = [0u8; 512];
+
+  // 1) Resetting request stream before queued PUSH_PROMISE transmits withdraws
+  //    both the un-transmitted promise and its dependent unstarted push stream.
+  let (mut client, mut server) = setup_general_pair_for_push();
+  let req_id = StreamId::new(0);
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  server.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = server.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  client.set_max_push_id(5).unwrap();
+  let max_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = server.poll_event();
+
+  server
+    .send_push_promise(req_id, 0, PUSH_PROMISE_GET)
+    .unwrap();
+  server.open_push_stream(StreamId::new(15), 0).unwrap();
+  // Before poll_transmit runs, peer resets req_id -> queued promise AND dependent push stream withdrawn!
+  server.handle_stream_reset(req_id, H3Error::RequestCancelled.code());
+  // No push stream bytes for 15 should be transmitted, stream 15 gets RESET_STREAM
+  // so the already-opened QUIC uni stream is not leaked, and push_id 0 is unpromised.
+  let mut saw_push_reset = false;
+  while let Some(tx) = server.poll_transmit() {
+    assert_ne!(
+      tx.kind(),
+      StreamKind::Existing(StreamId::new(15)),
+      "withdrawn dependent push stream must not transmit"
+    );
+    if tx.kind()
+      == (StreamKind::ResetStream {
+        id: StreamId::new(15),
+        code: H3Error::RequestCancelled.code(),
+      })
+    {
+      saw_push_reset = true;
+    }
+  }
+  assert!(
+    saw_push_reset,
+    "withdrawn dependent push stream must emit RESET_STREAM(H3_REQUEST_CANCELLED)"
+  );
+  assert_eq!(server.push_stream_of(0), None);
+  assert_eq!(
+    server.open_push_stream(StreamId::new(19), 0),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+
+  // 2) Client receives push stream response + FIN BEFORE polling Event::PushStream
+  //    AND BEFORE first PUSH_PROMISE arrives: push_id_of survives FIN through
+  //    poll_event delivery, and delayed first PUSH_PROMISE is still delivered!
+  let (mut c2, mut s2) = setup_general_pair_for_push();
+  c2.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = c2.poll_transmit().unwrap().bytes().to_vec();
+  s2.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = s2.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  c2.set_max_push_id(5).unwrap();
+  let max_wire = c2.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s2
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = s2.poll_event();
+  s2.send_push_promise(req_id, 0, PUSH_PROMISE_GET).unwrap();
+  let promise_wire = s2.poll_transmit().unwrap().bytes().to_vec();
+  let push_sid = StreamId::new(15);
+  s2.open_push_stream(push_sid, 0).unwrap();
+  s2.send_response(push_sid, PUSH_RESPONSE_200, true).unwrap();
+  s2.finish(push_sid).unwrap();
+  let mut push_wire = Vec::new();
+  while let Some(tx) = s2.poll_transmit() {
+    for seg in tx.segments() {
+      push_wire.extend_from_slice(seg);
+    }
+  }
+  // Deliver push stream + FIN to client BEFORE poll_event() AND BEFORE PUSH_PROMISE(0).
+  {
+    let mut f = c2.handle_stream(push_sid, &push_wire, &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::Response { interim: false, .. })
+    ));
+  }
+  let _ = c2.handle_stream_fin(push_sid);
+  assert_eq!(c2.poll_event(), Some(Event::PushStream(push_sid)));
+  assert_eq!(
+    c2.push_id_of(push_sid),
+    Some(0),
+    "push_id_of must stay recoverable through poll_event even after FIN"
+  );
+  // Now deliver delayed first PUSH_PROMISE(0): MUST be delivered, not silently dropped!
+  {
+    let mut f = c2.handle_stream(req_id, &promise_wire, &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::PushPromise(ref pp)) if pp.push_id() == 0
+    ));
+  }
+
+  // 3) Two post-GOAWAY push streams carrying the SAME Push ID: first gets
+  //    STOP_SENDING, second MUST fail with H3_ID_ERROR (RFC 9114 §6.2.2).
+  assert_eq!(c2.goaway(), Ok(Some(1)));
+  while c2.poll_transmit().is_some() {}
+  {
+    let mut f = c2
+      .handle_stream(StreamId::new(19), &[0x01, 0x02], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    c2.poll_transmit().unwrap().kind(),
+    StreamKind::StopSending {
+      id: StreamId::new(19),
+      code: H3Error::RequestCancelled.code()
+    }
+  );
+  assert_eq!(
+    c2.handle_stream(StreamId::new(23), &[0x01, 0x02], &mut sc)
+      .err(),
+    Some(Error::Protocol(H3Error::IdError))
+  );
+}
+
+#[test]
+fn server_push_goaway_withdraw_implicit_ack_queued_credit_and_strict_authority() {
+  let mut sc = [0u8; 512];
+
+  // 1) Server receiving GOAWAY withdraws wholly unstarted queued promises
+  //    and dependent push streams (emitting RESET_STREAM on the push stream).
+  let (mut client, mut server) = setup_general_pair_for_push();
+  let req_id = StreamId::new(0);
+  client.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  server.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = server.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  client.set_max_push_id(5).unwrap();
+  let max_wire = client.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = server.poll_event();
+
+  server
+    .send_push_promise(req_id, 0, PUSH_PROMISE_GET)
+    .unwrap();
+  server.open_push_stream(StreamId::new(15), 0).unwrap();
+  // Peer sends GOAWAY(1) BEFORE server polls its queued PUSH_PROMISE(0).
+  let goaway1 = goaway_frame(1);
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &goaway1, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let mut saw_push_reset = false;
+  while let Some(tx) = server.poll_transmit() {
+    assert_ne!(tx.kind(), StreamKind::Existing(req_id));
+    assert_ne!(tx.kind(), StreamKind::Existing(StreamId::new(15)));
+    if tx.kind()
+      == (StreamKind::ResetStream {
+        id: StreamId::new(15),
+        code: H3Error::RequestCancelled.code(),
+      })
+    {
+      saw_push_reset = true;
+    }
+  }
+  assert!(saw_push_reset);
+  assert_eq!(
+    server.open_push_stream(StreamId::new(19), 0),
+    Err(Error::Protocol(H3Error::IdError))
+  );
+
+  // 2) Implicit poll-advances acknowledgment reconciles tx_promised before
+  //    inbound CANCEL_PUSH arrives without requiring a second poll_transmit().
+  let (mut c2, mut s2) = setup_general_pair_for_push();
+  c2.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = c2.poll_transmit().unwrap().bytes().to_vec();
+  s2.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = s2.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  c2.set_max_push_id(5).unwrap();
+  let max_wire = c2.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s2
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let _ = s2.poll_event();
+  s2.send_push_promise(req_id, 0, PUSH_PROMISE_GET).unwrap();
+  // Single poll_transmit (implicit ack, no second poll before peer CANCEL_PUSH!).
+  let _promise_wire = s2.poll_transmit().unwrap().bytes().to_vec();
+  let mut cancel0 = [0u8; 16];
+  let cn = frame::encode_cancel_push(0, &mut cancel0).unwrap();
+  {
+    let mut f = s2
+      .handle_stream(StreamId::new(2), &cancel0[..cn], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!s2.is_failed());
+  assert_eq!(s2.poll_event(), Some(Event::CancelPush(0)));
+
+  // 3) Queued (unpolled or consume(0)-stalled) MAX_PUSH_ID does NOT grant
+  //    inbound push credit until transmitted.
+  let (mut c3, _s3) = setup_general_pair_for_push();
+  c3.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  while c3.poll_transmit().is_some() {}
+  c3.set_max_push_id(2).unwrap();
+  // Stall the MAX_PUSH_ID transmit at 0 bytes written.
+  let _ = c3.poll_transmit().unwrap();
+  c3.consume_transmit(0);
+  assert_eq!(
+    c3.handle_stream(StreamId::new(15), &[0x01, 0x00], &mut sc)
+      .err(),
+    Some(Error::Protocol(H3Error::IdError))
+  );
+
+  // 4) RFC 3986 host validation rejects malformed authorities and accepts
+  //    valid IPv6 and IPvFuture literals.
+  let (mut c4, mut s4) = setup_general_pair_for_push();
+  c4.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = c4.poll_transmit().unwrap().bytes().to_vec();
+  s4.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = s4.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  c4.set_max_push_id(5).unwrap();
+  let max_wire = c4.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = s4
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  for bad_auth in [
+    "[abc]",
+    "[::::]",
+    "exa|mple.org",
+    "bad%zz.example",
+    "[::1]:99999",
+  ] {
+    let hdrs: [(&str, &str); 4] = [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", bad_auth),
+      (":path", "/x"),
+    ];
+    assert_eq!(
+      s4.send_push_promise(req_id, 0, &hdrs[..]),
+      Err(Error::Protocol(H3Error::MessageError)),
+      "expected authority {bad_auth:?} to fail"
+    );
+  }
+  for (pid, ok_auth) in [(0u64, "[::1]:443"), (1u64, "[v1.fe80::a+en1]")] {
+    let hdrs: [(&str, &str); 4] = [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", ok_auth),
+      (":path", "/x"),
+    ];
+    s4.send_push_promise(req_id, pid, &hdrs[..]).unwrap();
+  }
+  while s4.poll_transmit().is_some() {}
+
+  // 5) Repeated orphan rollbacks fairly drain push aborts and bound
+  //    pending_aborts cleanly without unbounded queue growth.
+  let (_c5, mut s5) = setup_general_pair_for_push();
+  let iters = if cfg!(miri) { 12u64 } else { 80u64 };
+  // Every round spends its push ID, so the server needs one for each. `MAX_PUSH_ID` is
+  // written by hand: this crate's client advertises no more than its own tracking window.
+  let mut id = [0u8; 8];
+  let id_len = varint::encode(iters - 1, &mut id).unwrap();
+  let mut hdr = [0u8; 16];
+  let hdr_len =
+    frame::encode_header_raw(frame::MAX_PUSH_ID_FRAME_TYPE, id_len as u64, &mut hdr).unwrap();
+  let mut max_wire = hdr[..hdr_len].to_vec();
+  max_wire.extend_from_slice(&id[..id_len]);
+  {
+    let mut f = s5
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let req_wire = request_headers_frame(&GET_REQUEST[..]);
+  let mut req_resets = 0usize;
+  let mut push_resets = 0usize;
+  for k in 0..iters {
+    let r = StreamId::new(k * 4);
+    let ps = StreamId::new(15 + k * 4);
+    s5.provide_stream(StreamRole::Request, r);
+    {
+      let mut f = s5.handle_stream(r, &req_wire, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    }
+    s5.send_push_promise(r, k, PUSH_PROMISE_GET).unwrap();
+    let _ = s5.open_push_stream(ps, k);
+    s5.handle_stream_reset(r, H3Error::RequestCancelled.code());
+    if let Some(tx) = s5.poll_transmit() {
+      match tx.kind() {
+        StreamKind::ResetStream { id, .. } if (id.get() & 3) == 0 => req_resets += 1,
+        StreamKind::ResetStream { id, .. } if (id.get() & 3) == 3 => push_resets += 1,
+        _ => {}
+      }
+    }
+  }
+  assert!(
+    req_resets > 0 && push_resets > 0,
+    "fair draining must emit both request resets ({req_resets}) and push resets ({push_resets})"
+  );
+  while s5.poll_transmit().is_some() {}
+  assert!(!s5.is_failed());
+}
+
+#[test]
+fn qpack_dynamic_connection_end_to_end_insert_reuse_and_acks() {
+  // Default static-only profile allocates no QPACK dynamic state.
+  let c_default = Connection::<Client, General>::new();
+  assert_eq!(c_default.local_qpack_max_table_capacity(), 0);
+  assert_eq!(c_default.local_qpack_blocked_streams(), 0);
+  assert!(c_default.qpack_encoder_table().is_none());
+  assert!(c_default.qpack_decoder_table().is_none());
+  assert_eq!(c_default.qpack_blocked_streams(), 0);
+
+  let mut client = Connection::<Client, General>::new();
+  let mut server = Connection::<Server, General>::new();
+  client.configure_qpack(4096, 8, 4096).unwrap();
+  server.configure_qpack(4096, 8, 4096).unwrap();
+  assert_eq!(client.local_qpack_max_table_capacity(), 4096);
+  assert_eq!(client.local_qpack_blocked_streams(), 8);
+
+  client.start().unwrap();
+  server.start().unwrap();
+  // Configuring after start() is rejected.
+  assert_eq!(
+    client.configure_qpack(1024, 4, 1024),
+    Err(Error::Protocol(H3Error::SettingsError))
+  );
+
+  let c_ctrl = StreamId::new(2);
+  let c_enc = StreamId::new(6);
+  let c_dec = StreamId::new(10);
+  let s_ctrl = StreamId::new(3);
+  let s_enc = StreamId::new(7);
+  let s_dec = StreamId::new(11);
+  client.provide_stream(StreamRole::ControlOut, c_ctrl);
+  client.provide_stream(StreamRole::QpackEncOut, c_enc);
+  client.provide_stream(StreamRole::QpackDecOut, c_dec);
+  server.provide_stream(StreamRole::ControlOut, s_ctrl);
+  server.provide_stream(StreamRole::QpackEncOut, s_enc);
+  server.provide_stream(StreamRole::QpackDecOut, s_dec);
+
+  let mut sc = [0u8; 4096];
+  // Helper: pump all pending transmits from client -> server and server -> client.
+  let pump_both = |client: &mut Connection<'_, '_, '_, '_, '_, Client, General>,
+                   server: &mut Connection<'_, '_, '_, '_, '_, Server, General>,
+                   sc: &mut [u8]| {
+    let mut c_frames_count = 0usize;
+    let mut s_frames_count = 0usize;
+    for _ in 0..8 {
+      let mut moved = false;
+      while let Some(tx) = client.poll_transmit() {
+        moved = true;
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let mut buf = Vec::new();
+          for seg in tx.segments() {
+            buf.extend_from_slice(seg);
+          }
+          if !buf.is_empty() {
+            let mut frames = server.handle_stream(sid, &buf, sc).unwrap();
+            while let Some(frame) = frames.next().unwrap() {
+              if let Frame::Request(mut hs) = frame {
+                while hs.next().unwrap().is_some() {}
+                s_frames_count += 1;
+              }
+            }
+          }
+        }
+      }
+      while let Some(tx) = server.poll_transmit() {
+        moved = true;
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let mut buf = Vec::new();
+          for seg in tx.segments() {
+            buf.extend_from_slice(seg);
+          }
+          if !buf.is_empty() {
+            let mut frames = client.handle_stream(sid, &buf, sc).unwrap();
+            while let Some(frame) = frames.next().unwrap() {
+              if let Frame::Response { mut headers, .. } = frame {
+                while headers.next().unwrap().is_some() {}
+                c_frames_count += 1;
+              }
+            }
+          }
+        }
+      }
+      if !moved {
+        break;
+      }
+    }
+    (s_frames_count, c_frames_count)
+  };
+
+  // Exchange SETTINGS + QPACK uni preambles.
+  let _ = pump_both(&mut client, &mut server, &mut sc);
+  assert_eq!(
+    client.peer_settings().unwrap().qpack_max_table_capacity(),
+    4096
+  );
+  assert_eq!(client.qpack_encoder_table().unwrap().capacity(), 4096);
+  assert_eq!(server.qpack_encoder_table().unwrap().capacity(), 4096);
+
+  let req_headers: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "qpack-dynamic.example"),
+    (":path", "/items/42/details"),
+    ("x-app-tenant", "acme-corp-prod"),
+  ];
+  let resp_headers: &[(&str, &str)] = &[
+    (":status", "200"),
+    ("x-served-by", "edge-node-07"),
+    ("x-cache-region", "ap-southeast-1"),
+  ];
+
+  // Request 0 populates dynamic table and sends QpackEncOut inserts BEFORE HEADERS!
+  let s0 = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, s0);
+  client.open_request(s0, req_headers).unwrap();
+  // First polled transmit must be QpackEncOut (SetCapacity + inserts) BEFORE stream 0 HEADERS!
+  let mut saw_enc_first = false;
+  let mut req0_len = 0usize;
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let mut buf = Vec::new();
+      for seg in tx.segments() {
+        buf.extend_from_slice(seg);
+      }
+      if sid == c_enc && req0_len == 0 {
+        saw_enc_first = true;
+      }
+      if sid == s0 {
+        req0_len = buf.len();
+      }
+      let mut frames = server.handle_stream(sid, &buf, &mut sc).unwrap();
+      while let Some(frame) = frames.next().unwrap() {
+        if let Frame::Request(mut hs) = frame {
+          let mut got = Vec::new();
+          while let Some(p) = hs.next().unwrap() {
+            got.push((
+              std::string::String::from(p.name()),
+              std::string::String::from_utf8_lossy(p.value()).into_owned(),
+            ));
+          }
+          assert_eq!(got.len(), req_headers.len());
+          assert_eq!(got[4], ("x-app-tenant".into(), "acme-corp-prod".into()));
+        }
+      }
+    }
+  }
+  assert!(
+    saw_enc_first,
+    "QpackEncOut instructions must flush before HEADERS referencing them"
+  );
+  assert!(server.qpack_decoder_table().unwrap().insert_count() >= 3);
+
+  // Server responds dynamically and flushes SectionAck(s0) back to client.
+  server.send_response(s0, resp_headers, true).unwrap();
+  let (_, c_count) = pump_both(&mut client, &mut server, &mut sc);
+  assert_eq!(c_count, 1);
+  assert_eq!(
+    client.qpack_encoder_table().unwrap().known_received_count(),
+    client.qpack_encoder_table().unwrap().insert_count()
+  );
+
+  // Request 4 reuses already-inserted dynamic entries -> strictly smaller HEADERS frame!
+  let s4 = StreamId::new(4);
+  server.provide_stream(StreamRole::Request, s4);
+  client.open_request(s4, req_headers).unwrap();
+  let mut req4_len = 0usize;
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let mut buf = Vec::new();
+      for seg in tx.segments() {
+        buf.extend_from_slice(seg);
+      }
+      if sid == s4 {
+        req4_len = buf.len();
+      }
+      let mut frames = server.handle_stream(sid, &buf, &mut sc).unwrap();
+      while let Some(frame) = frames.next().unwrap() {
+        if let Frame::Request(mut hs) = frame {
+          let mut got = Vec::new();
+          while let Some(p) = hs.next().unwrap() {
+            got.push((
+              std::string::String::from(p.name()),
+              std::string::String::from_utf8_lossy(p.value()).into_owned(),
+            ));
+          }
+          assert_eq!(got[4], ("x-app-tenant".into(), "acme-corp-prod".into()));
+        }
+      }
+    }
+  }
+  assert!(
+    req4_len > 0 && req4_len <= req0_len,
+    "second dynamic request ({req4_len}B) should reuse dynamic entries (first {req0_len}B)"
+  );
+  assert!(!client.is_failed());
+  assert!(!server.is_failed());
+}
+
+#[test]
+fn qpack_dynamic_blocked_stream_unblocks_replays_data_fin_and_enforces_limit() {
+  let mut client = Connection::<Client, General>::new();
+  let mut server = Connection::<Server, General>::new();
+  client.configure_qpack(4096, 4, 4096).unwrap();
+  // Server allows at most 1 blocked stream!
+  server.configure_qpack(4096, 1, 4096).unwrap();
+  client.start().unwrap();
+  server.start().unwrap();
+
+  let c_ctrl = StreamId::new(2);
+  let c_enc = StreamId::new(6);
+  let c_dec = StreamId::new(10);
+  let s_ctrl = StreamId::new(3);
+  let s_enc = StreamId::new(7);
+  let s_dec = StreamId::new(11);
+  client.provide_stream(StreamRole::ControlOut, c_ctrl);
+  client.provide_stream(StreamRole::QpackEncOut, c_enc);
+  client.provide_stream(StreamRole::QpackDecOut, c_dec);
+  server.provide_stream(StreamRole::ControlOut, s_ctrl);
+  server.provide_stream(StreamRole::QpackEncOut, s_enc);
+  server.provide_stream(StreamRole::QpackDecOut, s_dec);
+
+  let mut sc = [0u8; 4096];
+  // Exchange setup streams.
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let bytes = tx.bytes().to_vec();
+      let mut f = server.handle_stream(sid, &bytes, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  while let Some(tx) = server.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let bytes = tx.bytes().to_vec();
+      let mut f = client.handle_stream(sid, &bytes, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+
+  // Client opens s0 with custom headers + body + FIN; HOLD back QpackEncOut bytes!
+  let s0 = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, s0);
+  let req: &[(&str, &str)] = &[
+    (":method", "POST"),
+    (":scheme", "https"),
+    (":authority", "reorder.example"),
+    (":path", "/upload"),
+    ("x-reorder-header", "value-reordered"),
+  ];
+  client.open_request(s0, req).unwrap();
+  client
+    .send_data_on(s0, crate::backend::copy_from_slice(b"body-bytes"))
+    .unwrap();
+  client.finish(s0).unwrap();
+
+  let mut held_enc = Vec::new();
+  let mut s0_wire = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      for seg in tx.segments() {
+        if sid == c_enc {
+          held_enc.extend_from_slice(seg);
+        } else if sid == s0 {
+          s0_wire.extend_from_slice(seg);
+        }
+      }
+    }
+  }
+  assert!(!held_enc.is_empty());
+  assert!(!s0_wire.is_empty());
+
+  // Deliver s0 HEADERS + DATA + FIN to server BEFORE held_enc arrives -> s0 blocks!
+  {
+    let mut f = server.handle_stream(s0, &s0_wire, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // The FIN behind a blocked head is not taken: it is given again after the unblock.
+  assert_eq!(server.handle_stream_fin(s0), Err(Error::Blocked));
+  assert_eq!(server.qpack_blocked_streams(), 1);
+  assert!(!server.is_failed());
+
+  // Deliver held_enc -> server emits Event::StreamUnblocked(s0)!
+  {
+    let mut f = server.handle_stream(c_enc, &held_enc, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.poll_event(), Some(Event::StreamUnblocked(s0)));
+
+  // Replay s0 with empty input `&[]`: must yield Request HEADERS + coalesced DATA + deferred FIN!
+  let mut got_req = false;
+  let mut got_data = Vec::new();
+  {
+    let mut f = server.handle_stream(s0, &[], &mut sc).unwrap();
+    while let Some(frame) = f.next().unwrap() {
+      match frame {
+        Frame::Request(mut hs) => {
+          let mut found_custom = false;
+          while let Some(p) = hs.next().unwrap() {
+            if p.name() == "x-reorder-header" && p.value() == b"value-reordered" {
+              found_custom = true;
+            }
+          }
+          assert!(found_custom);
+          got_req = true;
+        }
+        Frame::Data(chunk) => got_data.extend_from_slice(chunk),
+        _ => {}
+      }
+    }
+  }
+  assert!(got_req);
+  assert_eq!(got_data, b"body-bytes");
+  assert_eq!(server.qpack_blocked_streams(), 0);
+  // Unblocked and replayed: the FIN is taken now, and the message was whole.
+  assert_eq!(server.handle_stream_fin(s0), Ok(()));
+
+  // Server can now respond cleanly on s0, and finish(s0) retires it since the peer FIN ran!
+  server
+    .send_response(s0, &[(":status", "200")][..], true)
+    .unwrap();
+  server.finish(s0).unwrap();
+  assert!(server.stream_is_gone(s0));
+
+  // Resetting a blocked stream cleans up blocked_count and emits StreamCancellation.
+  let s4 = StreamId::new(4);
+  let s8 = StreamId::new(8);
+  server.provide_stream(StreamRole::Request, s4);
+  server.provide_stream(StreamRole::Request, s8);
+  // Hand-craft two HEADERS frames referencing future RIC (ic + 1, MaxEntries = 128 -> EncRIC = (ic+1)%256 + 1).
+  let future_ric = server.qpack_decoder_table().unwrap().insert_count() + 1;
+  let enc_ric = crate::qpack::encode_required_insert_count(future_ric, 4096).unwrap() as u8;
+  let blocked_hdr: [u8; 5] = [0x01, 0x03, enc_ric, 0x00, 0x80];
+  {
+    let mut f = server.handle_stream(s4, &blocked_hdr, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.qpack_blocked_streams(), 1);
+  // Reset s4 while blocked -> unblocks count back to 0!
+  server.handle_stream_reset(s4, H3Error::RequestCancelled.code());
+  assert_eq!(server.qpack_blocked_streams(), 0);
+  assert!(!server.is_failed());
+
+  // Now block s8 (1 == max_blocked_streams=1), then block s12 (exceeds max_blocked_streams=1) -> fatal!
+  let s12 = StreamId::new(12);
+  server.provide_stream(StreamRole::Request, s12);
+  {
+    let mut f = server.handle_stream(s8, &blocked_hdr, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.qpack_blocked_streams(), 1);
+  {
+    let mut f = server.handle_stream(s12, &blocked_hdr, &mut sc).unwrap();
+    assert_eq!(f.next().err(), Some(H3Error::QpackDecompressionFailed));
+  }
+  assert!(server.is_failed());
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+  );
+}
+
+#[test]
+fn qpack_dynamic_unblocking_burst_exceeding_event_cap_delivers_all_events() {
+  let mut server = Connection::<Server, General>::new();
+  server.configure_qpack(4096, 12, 4096).unwrap();
+  server.start().unwrap();
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  server.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+  server.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+  while server.poll_transmit().is_some() {}
+
+  let mut sc = [0u8; 4096];
+  // Peer control stream with SETTINGS + QPACK encoder stream preamble (0x02).
+  let _ = server
+    .handle_stream(StreamId::new(2), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let _ = server
+    .handle_stream(StreamId::new(6), &[0x02], &mut sc)
+    .unwrap();
+
+  // Build one HEADERS frame referencing dynamic entry 0 (RIC=1, Base=1) + static GET/https/example/path.
+  let fs = [0x02u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a', 0x80];
+  let mut hdr_frame = Vec::new();
+  let mut fh = [0u8; 16];
+  let fn_ = frame::encode_header(FrameType::Headers, fs.len() as u64, &mut fh).unwrap();
+  hdr_frame.extend_from_slice(&fh[..fn_]);
+  hdr_frame.extend_from_slice(&fs);
+
+  // Park 10 distinct request streams (> EVENT_CAP == 8) waiting on dynamic entry 0.
+  for i in 0..10u64 {
+    let sid = StreamId::new(i * 4);
+    server.provide_stream(StreamRole::Request, sid);
+    let mut f = server.handle_stream(sid, &hdr_frame, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.qpack_blocked_streams(), 10);
+
+  // Feed SetCapacity(4096) + InsertLiteral(x-burst, ok) on QPACK encoder stream 6.
+  let mut enc_wire = Vec::new();
+  qpack::push_set_capacity(&mut enc_wire, 4096).unwrap();
+  qpack::push_insert_literal(&mut enc_wire, b"x-burst", b"ok").unwrap();
+  let _ = server
+    .handle_stream(StreamId::new(6), &enc_wire, &mut sc)
+    .unwrap();
+
+  // ALL 10 StreamUnblocked events must arrive via poll_event() with ZERO drops!
+  let mut unblocked = Vec::new();
+  while let Some(ev) = server.poll_event() {
+    if let Event::StreamUnblocked(sid) = ev {
+      unblocked.push(sid.get());
+    }
+  }
+  assert_eq!(unblocked, std::vec![0, 4, 8, 12, 16, 20, 24, 28, 32, 36]);
+}
+
+#[test]
+fn qpack_dynamic_goaway_promise_rollback_and_fair_stall_scheduling() {
+  // Withdrawing an unstarted dynamic PUSH_PROMISE on peer GOAWAY must roll
+  // back ONLY that promise's encoder record while keeping the later queued
+  // dynamic response on the same request stream aligned with SectionAck.
+  let mut client = Connection::<Client, General>::new();
+  let mut server = Connection::<Server, General>::new();
+  client.configure_qpack(4096, 4, 4096).unwrap();
+  server.configure_qpack(4096, 4, 4096).unwrap();
+  client.start().unwrap();
+  server.start().unwrap();
+
+  let c_ctrl = StreamId::new(2);
+  let c_enc = StreamId::new(6);
+  let c_dec = StreamId::new(10);
+  let s_ctrl = StreamId::new(3);
+  let s_enc = StreamId::new(7);
+  let s_dec = StreamId::new(11);
+  client.provide_stream(StreamRole::ControlOut, c_ctrl);
+  client.provide_stream(StreamRole::QpackEncOut, c_enc);
+  client.provide_stream(StreamRole::QpackDecOut, c_dec);
+  server.provide_stream(StreamRole::ControlOut, s_ctrl);
+  server.provide_stream(StreamRole::QpackEncOut, s_enc);
+  server.provide_stream(StreamRole::QpackDecOut, s_dec);
+
+  let mut sc = [0u8; 4096];
+  // Exchange setup streams.
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  while let Some(tx) = server.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = client.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+
+  // Client enables push and opens request s0.
+  client.set_max_push_id(4).unwrap();
+  let s0 = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, s0);
+  client.open_request(s0, &GET_REQUEST[..]).unwrap();
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let mut b = Vec::new();
+      for seg in tx.segments() {
+        b.extend_from_slice(seg);
+      }
+      let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+      while let Some(frame) = f.next().unwrap() {
+        if let Frame::Request(mut hs) = frame {
+          while hs.next().unwrap().is_some() {}
+        }
+      }
+    }
+  }
+
+  // Server queues a dynamic PUSH_PROMISE AND a dynamic response on s0 (both unstarted
+  // in TxRing while QpackEncOut inserts sit in encoder.out).
+  let promised: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "push-rollback.example"),
+    (":path", "/asset-a.js"),
+    ("x-promise-only", "never-sent"),
+  ];
+  let response: &[(&str, &str)] = &[
+    (":status", "200"),
+    ("x-real-response", "delivered-to-client"),
+  ];
+  server.send_push_promise(s0, 0, promised).unwrap();
+  server.send_response(s0, response, true).unwrap();
+
+  // Client sends GOAWAY(0) BEFORE server polls PUSH_PROMISE -> server withdraws ONLY
+  // the unstarted PUSH_PROMISE, rolling back its QPACK record while keeping `response`!
+  let mut goaway_wire = [0u8; 16];
+  let gn = frame::encode_goaway(0, &mut goaway_wire).unwrap();
+  {
+    let mut f = server
+      .handle_stream(c_ctrl, &goaway_wire[..gn], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+
+  // Flush server transmits (QpackEncOut + response HEADERS, NO PUSH_PROMISE!) to client.
+  let mut saw_response = false;
+  let mut saw_promise = false;
+  while let Some(tx) = server.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let mut b = Vec::new();
+      for seg in tx.segments() {
+        b.extend_from_slice(seg);
+      }
+      let mut f = client.handle_stream(sid, &b, &mut sc).unwrap();
+      while let Some(frame) = f.next().unwrap() {
+        match frame {
+          Frame::PushPromise(_) => saw_promise = true,
+          Frame::Response { mut headers, .. } => {
+            while headers.next().unwrap().is_some() {}
+            saw_response = true;
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+  assert!(!saw_promise, "withdrawn PUSH_PROMISE must not reach wire");
+  assert!(
+    saw_response,
+    "queued response on s0 must still be delivered"
+  );
+
+  // Flush client's QpackDecOut (SectionAck(s0)) back to server: must succeed cleanly
+  // and advance known_received_count to the response's RIC (all inserts acknowledged)!
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  assert!(!server.is_failed());
+  assert_eq!(
+    server.qpack_encoder_table().unwrap().known_received_count(),
+    server.qpack_encoder_table().unwrap().insert_count()
+  );
+
+  // A stalled QpackEncOut (consume_transmit(0)) must NOT starve writable
+  // QpackDecOut feedback even when TxRing is empty!
+  let s4 = StreamId::new(4);
+  server.provide_stream(StreamRole::Request, s4);
+  // Queue a new dynamic request from client -> server receives dynamic section -> queues QpackDecOut!
+  let dyn_req: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "stall-fair.example"),
+    (":path", "/check"),
+    ("x-stall-in", "triggers-dec-out"),
+  ];
+  client.open_request(s4, dyn_req).unwrap();
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let mut b = Vec::new();
+      for seg in tx.segments() {
+        b.extend_from_slice(seg);
+      }
+      let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+      while let Some(frame) = f.next().unwrap() {
+        if let Frame::Request(mut hs) = frame {
+          while hs.next().unwrap().is_some() {}
+        }
+      }
+    }
+  }
+  // Also make server queue fresh QpackEncOut bytes via send_response(s4), then drain
+  // s4's TxRing HEADERS (or hold QpackEncOut stalled with consume(0) so QpackDecOut runs!).
+  let dyn_resp: &[(&str, &str)] = &[(":status", "200"), ("x-stall-out", "triggers-enc-out")];
+  server.send_response(s4, dyn_resp, true).unwrap();
+  let _ = server.goaway().unwrap();
+  // Poll 1: GOAWAY on ControlOut -> stall it with consume_transmit(0)!
+  let first_kind = server.poll_transmit().unwrap().kind();
+  assert_eq!(first_kind, StreamKind::Existing(s_ctrl));
+  server.consume_transmit(0);
+  // Poll 2: QpackEncOut -> stall it with consume_transmit(0)!
+  let second_kind = server.poll_transmit().unwrap().kind();
+  assert_eq!(second_kind, StreamKind::Existing(s_enc));
+  server.consume_transmit(0);
+  // Poll 3: BOTH GOAWAY and QpackEncOut are stalled -> MUST yield unstalled QpackDecOut next!
+  let third_kind = server.poll_transmit().unwrap().kind();
+  assert_eq!(
+    third_kind,
+    StreamKind::Existing(s_dec),
+    "stalled GOAWAY and QpackEncOut must yield to writable QpackDecOut"
+  );
+  assert!(!server.is_failed());
+}
+
+#[test]
+fn qpack_dynamic_stale_unblock_rejected_cancel_and_deferred_fin_parity() {
+  // A server GOAWAY rejection sends StreamCancellation, and a deferred FIN on an
+  // abandoned Idle server request sends RESET_STREAM(RequestRejected).
+  let mut server = Connection::<Server, General>::new();
+  server.configure_qpack(4096, 4, 4096).unwrap();
+  server.start().unwrap();
+  let s_ctrl = StreamId::new(3);
+  let s_enc = StreamId::new(7);
+  let s_dec = StreamId::new(11);
+  server.provide_stream(StreamRole::ControlOut, s_ctrl);
+  server.provide_stream(StreamRole::QpackEncOut, s_enc);
+  server.provide_stream(StreamRole::QpackDecOut, s_dec);
+  while server.poll_transmit().is_some() {}
+
+  let mut sc = [0u8; 4096];
+  // Client control SETTINGS + QPACK encoder stream preamble (0x02).
+  let _ = server
+    .handle_stream(StreamId::new(2), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let _ = server
+    .handle_stream(StreamId::new(6), &[0x02], &mut sc)
+    .unwrap();
+
+  // Block request s0 on dynamic entry 0, deliver peer FIN while blocked (not
+  // taken), unblock via encoder stream, DROP Frames unobserved, then give the FIN
+  // again -> it must emit RESET_STREAM(H3_REQUEST_REJECTED) and retire s0 cleanly!
+  let s0 = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, s0);
+  let fs = [0x02u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a', 0x80];
+  let mut hdr_frame = Vec::new();
+  let mut fh = [0u8; 16];
+  let fn_ = frame::encode_header(FrameType::Headers, fs.len() as u64, &mut fh).unwrap();
+  hdr_frame.extend_from_slice(&fh[..fn_]);
+  hdr_frame.extend_from_slice(&fs);
+  {
+    let mut f = server.handle_stream(s0, &hdr_frame, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.handle_stream_fin(s0), Err(Error::Blocked));
+  assert_eq!(server.qpack_blocked_streams(), 1);
+
+  let mut enc_wire = Vec::new();
+  qpack::push_set_capacity(&mut enc_wire, 4096).unwrap();
+  qpack::push_insert_literal(&mut enc_wire, b"x-abandoned", b"v").unwrap();
+  let _ = server
+    .handle_stream(StreamId::new(6), &enc_wire, &mut sc)
+    .unwrap();
+  assert_eq!(server.poll_event(), Some(Event::StreamUnblocked(s0)));
+  // Replay and drop Frames WITHOUT calling next() -> marks abandoned; the FIN is then
+  // taken, and the abandoned request was whole.
+  {
+    let _dropped = server.handle_stream(s0, &[], &mut sc).unwrap();
+  }
+  assert_eq!(server.handle_stream_fin(s0), Ok(()));
+  let mut saw_rejected_reset = false;
+  while let Some(tx) = server.poll_transmit() {
+    if tx.kind()
+      == (StreamKind::ResetStream {
+        id: s0,
+        code: H3Error::RequestRejected.code(),
+      })
+    {
+      saw_rejected_reset = true;
+    }
+  }
+  assert!(
+    saw_rejected_reset,
+    "FIN on abandoned Idle server request must emit RESET_STREAM(H3_REQUEST_REJECTED)"
+  );
+  assert!(server.stream_is_gone(s0));
+
+  // Server GOAWAY rejection: accept_bound is 4, so GOAWAY(4) rejects s4 and
+  // MUST emit StreamCancellation(4) on QpackDecOut!
+  assert_eq!(server.goaway().unwrap(), Some(4));
+  while server.poll_transmit().is_some() {}
+  let s4 = StreamId::new(4);
+  server.provide_stream(StreamRole::Request, s4);
+  let mut dec_bytes = Vec::new();
+  while let Some(tx) = server.poll_transmit() {
+    if tx.kind() == StreamKind::Existing(s_dec) {
+      dec_bytes.extend_from_slice(tx.bytes());
+    }
+  }
+  let mut instrs = Vec::new();
+  qpack::DecoderStreamDecoder::new()
+    .feed(&dec_bytes, |i| {
+      instrs.push(i);
+      Ok::<(), ()>(())
+    })
+    .unwrap();
+  assert!(
+    instrs.contains(&qpack::DecoderInstruction::StreamCancellation(s4)),
+    "GOAWAY-rejected request must emit QPACK StreamCancellation(4), got {instrs:?}"
+  );
+
+  // No stale StreamUnblocked after a direct replay and the push FIN; an ignored push
+  // emits StreamCancellation; and an errored deferred FIN on a client push stream
+  // retires the push and frees its uni slot without STOP_SENDING.
+  let mut client = Connection::<Client, General>::new();
+  client.configure_qpack(4096, 4, 4096).unwrap();
+  client.start().unwrap();
+  let c_ctrl = StreamId::new(2);
+  let c_enc = StreamId::new(6);
+  let c_dec = StreamId::new(10);
+  client.provide_stream(StreamRole::ControlOut, c_ctrl);
+  client.provide_stream(StreamRole::QpackEncOut, c_enc);
+  client.provide_stream(StreamRole::QpackDecOut, c_dec);
+  while client.poll_transmit().is_some() {}
+  client.set_max_push_id(8).unwrap();
+  while client.poll_transmit().is_some() {}
+  let _ = client
+    .handle_stream(StreamId::new(3), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let _ = client
+    .handle_stream(StreamId::new(7), &[0x02], &mut sc)
+    .unwrap();
+
+  // Open client push stream ps1 (push_id=0) with dynamic 200 response blocked on entry 0.
+  let ps1 = StreamId::new(15);
+  let resp_200_fs = [0x02u8, 0x00, 0xd9, 0x80]; // RIC=1, :status 200 (static 25), dyn 0
+  let mut ps1_wire = std::vec![0x01u8, 0x00]; // push stream type + push_id 0
+  let mut pfh = [0u8; 16];
+  let pn = frame::encode_header(FrameType::Headers, resp_200_fs.len() as u64, &mut pfh).unwrap();
+  ps1_wire.extend_from_slice(&pfh[..pn]);
+  ps1_wire.extend_from_slice(&resp_200_fs);
+  {
+    let mut f = client.handle_stream(ps1, &ps1_wire, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(client.poll_event(), Some(Event::PushStream(ps1)));
+  assert_eq!(client.push_id_of(ps1), Some(0));
+
+  // Unblock ps1 via encoder stream -> queues Event::StreamUnblocked(ps1).
+  let mut enc1 = Vec::new();
+  qpack::push_set_capacity(&mut enc1, 4096).unwrap();
+  qpack::push_insert_literal(&mut enc1, b"x-push-dyn", b"ok").unwrap();
+  let _ = client
+    .handle_stream(StreamId::new(7), &enc1, &mut sc)
+    .unwrap();
+  // Replay ps1 directly BEFORE calling poll_event(), then FIN it so ps1 retires!
+  {
+    let mut f = client.handle_stream(ps1, &[], &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::Response { interim: false, .. })
+    ));
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(client.handle_stream_fin(ps1), Ok(()));
+  assert!(client.stream_is_gone(ps1));
+  // poll_event() MUST NOT deliver a stale Event::StreamUnblocked(ps1)!
+  assert_eq!(client.poll_event(), None);
+
+  // Push stream ps2 (push_id=1) carries only dynamic 103 Early Hints (RIC=2)
+  // + FIN (not taken while blocked) -> unblock + replay + FIN again -> MessageError,
+  // retires ps2 and frees its uni slot with NO STOP_SENDING!
+  let ps2 = StreamId::new(19);
+  // EncRIC for RIC=2 (MaxEntries=128, FullRange=256) is 3; :status 103 is static 24 (0xd8).
+  let resp_103_fs = [0x03u8, 0x00, 0xd8, 0x80];
+  let mut ps2_wire = std::vec![0x01u8, 0x01]; // push stream type + push_id 1
+  let pn2 = frame::encode_header(FrameType::Headers, resp_103_fs.len() as u64, &mut pfh).unwrap();
+  ps2_wire.extend_from_slice(&pfh[..pn2]);
+  ps2_wire.extend_from_slice(&resp_103_fs);
+  {
+    let mut f = client.handle_stream(ps2, &ps2_wire, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(client.handle_stream_fin(ps2), Err(Error::Blocked));
+  let _ = client.poll_event(); // PushStream(ps2, 1)
+
+  let mut enc2 = Vec::new();
+  qpack::push_insert_literal(&mut enc2, b"x-early-hint", b"1").unwrap();
+  let _ = client
+    .handle_stream(StreamId::new(7), &enc2, &mut sc)
+    .unwrap();
+  assert_eq!(client.poll_event(), Some(Event::StreamUnblocked(ps2)));
+  {
+    let mut f = client.handle_stream(ps2, &[], &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::Response { interim: true, .. })
+    ));
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    client.handle_stream_fin(ps2),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  let mut saw_stop_ps2 = false;
+  while let Some(tx) = client.poll_transmit() {
+    if matches!(tx.kind(), StreamKind::StopSending { id, .. } if id == ps2) {
+      saw_stop_ps2 = true;
+    }
+  }
+  assert!(
+    !saw_stop_ps2,
+    "refused FIN on client push must not send STOP_SENDING"
+  );
+  assert!(client.stream_is_gone(ps2));
+  // Verify both ps1 and ps2 freed their `uni` slots: 2 critical streams (3, 7) occupy
+  // 2 of 8 slots, so 6 simultaneous GREASE uni streams must all fit without ExcessiveLoad.
+  for k in 0..6u64 {
+    let gid = StreamId::new(103 + k * 4);
+    let mut f = client.handle_stream(gid, &[0x21], &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  for k in 0..6u64 {
+    assert_eq!(client.handle_stream_fin(StreamId::new(103 + k * 4)), Ok(()));
+  }
+
+  // An ignored post-GOAWAY push stream emits StreamCancellation:
+  let _ = client.goaway().unwrap(); // client GOAWAY push_id = 2
+  while client.poll_transmit().is_some() {}
+  let ps3 = StreamId::new(23);
+  let _ = client.handle_stream(ps3, &[0x01, 0x02], &mut sc).unwrap();
+  let mut c_dec_bytes = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    if tx.kind() == StreamKind::Existing(c_dec) {
+      c_dec_bytes.extend_from_slice(tx.bytes());
+    }
+  }
+  let mut c_instrs = Vec::new();
+  qpack::DecoderStreamDecoder::new()
+    .feed(&c_dec_bytes, |i| {
+      c_instrs.push(i);
+      Ok::<(), ()>(())
+    })
+    .unwrap();
+  assert!(
+    c_instrs.contains(&qpack::DecoderInstruction::StreamCancellation(ps3)),
+    "post-GOAWAY ignored push stream must emit QPACK StreamCancellation(23), got {c_instrs:?}"
+  );
+  assert!(!client.is_failed());
+}
+
+#[test]
+fn qpack_dynamic_split_push_reset_wrap_replay_and_untransmitted_section_ack() {
+  let mut sc = [0u8; 4096];
+
+  // 1) Reset during a split Push ID varint must emit QPACK StreamCancellation.
+  let mut client = Connection::<Client, General>::new();
+  client.configure_qpack(4096, 4, 4096).unwrap();
+  client.start().unwrap();
+  let c_ctrl = StreamId::new(2);
+  let c_enc = StreamId::new(6);
+  let c_dec = StreamId::new(10);
+  client.provide_stream(StreamRole::ControlOut, c_ctrl);
+  client.provide_stream(StreamRole::QpackEncOut, c_enc);
+  client.provide_stream(StreamRole::QpackDecOut, c_dec);
+  while client.poll_transmit().is_some() {}
+  client.set_max_push_id(8).unwrap();
+  while client.poll_transmit().is_some() {}
+  let _ = client
+    .handle_stream(StreamId::new(3), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let ps = StreamId::new(15);
+  // Push stream type 0x01 + first byte 0x40 of a 2-byte Push ID varint -> PushIdPending.
+  let _ = client.handle_stream(ps, &[0x01, 0x40], &mut sc).unwrap();
+  client.handle_stream_reset(ps, H3Error::RequestCancelled.code());
+  let mut dec_bytes = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    if tx.kind() == StreamKind::Existing(c_dec) {
+      dec_bytes.extend_from_slice(tx.bytes());
+    }
+  }
+  let mut instrs = Vec::new();
+  qpack::DecoderStreamDecoder::new()
+    .feed(&dec_bytes, |i| {
+      instrs.push(i);
+      Ok::<(), ()>(())
+    })
+    .unwrap();
+  assert!(
+    instrs.contains(&qpack::DecoderInstruction::StreamCancellation(ps)),
+    "reset during split Push ID must emit StreamCancellation(15), got {instrs:?}"
+  );
+
+  // 2) Blocked-stream replay after insert_count wraps FullRange must use the
+  //    originally resolved prefix (RIC=1, Base=1), NEVER silently decoding a wrapped entry!
+  let mut srv = Connection::<Server, General>::new();
+  // max_cap = 64 -> MaxEntries = 2, FullRange = 4.
+  srv.configure_qpack(64, 4, 64).unwrap();
+  srv.start().unwrap();
+  srv.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  srv.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+  srv.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+  while srv.poll_transmit().is_some() {}
+  let _ = srv
+    .handle_stream(StreamId::new(2), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let _ = srv
+    .handle_stream(StreamId::new(6), &[0x02], &mut sc)
+    .unwrap();
+
+  let s0 = StreamId::new(0);
+  srv.provide_stream(StreamRole::Request, s0);
+  // EncRIC=2 at ic=0 -> RIC=1, Base=1; references dynamic rel 0 (abs 0) + GET/https/example/path.
+  let fs = [0x02u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a', 0x80];
+  let mut hdr_frame = Vec::new();
+  let mut fh = [0u8; 16];
+  let fn_ = frame::encode_header(FrameType::Headers, fs.len() as u64, &mut fh).unwrap();
+  hdr_frame.extend_from_slice(&fh[..fn_]);
+  hdr_frame.extend_from_slice(&fs);
+  {
+    let mut f = srv.handle_stream(s0, &hdr_frame, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Insert 5 entries (32-byte empty entries fit 2 at a time -> ic=5, dropped=3, entry 0 evicted).
+  // Re-parsing EncRIC=2 at ic=5 would compute RIC=5 and silently decode entry 4 instead of failing!
+  let mut enc_wrap = Vec::new();
+  qpack::push_set_capacity(&mut enc_wrap, 64).unwrap();
+  for k in 0..5u8 {
+    let val = [b'a' + k];
+    qpack::push_insert_literal(&mut enc_wrap, b"x-hdr", &val).unwrap();
+  }
+  let _ = srv
+    .handle_stream(StreamId::new(6), &enc_wrap, &mut sc)
+    .unwrap();
+  assert_eq!(srv.poll_event(), Some(Event::StreamUnblocked(s0)));
+  {
+    let mut f = srv.handle_stream(s0, &[], &mut sc).unwrap();
+    assert_eq!(
+      f.next().err(),
+      Some(H3Error::QpackDecompressionFailed),
+      "replay after insert_count wrap must use saved RIC=1 (evicted -> QPACK_DECOMPRESSION_FAILED)"
+    );
+  }
+  assert!(srv.is_failed());
+
+  // 3) SectionAck for a dynamic field section still waiting unstarted in TxRing
+  //    must be rejected with QPACK_DECODER_STREAM_ERROR even after QpackEncOut flushes!
+  let mut cli = Connection::<Client, General>::new();
+  let mut svr = Connection::<Server, General>::new();
+  cli.configure_qpack(4096, 4, 4096).unwrap();
+  svr.configure_qpack(4096, 4, 4096).unwrap();
+  cli.start().unwrap();
+  svr.start().unwrap();
+  cli.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  cli.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+  cli.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+  svr.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  svr.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+  svr.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+  while let Some(tx) = cli.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = svr.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  while let Some(tx) = svr.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = cli.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  let r0 = StreamId::new(0);
+  let req: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "unstarted-ack.example"),
+    (":path", "/check"),
+    ("x-unstarted", "hold-in-ring"),
+  ];
+  cli.open_request(r0, req).unwrap();
+  // Poll ONLY QpackEncOut (flushing inserts!) and hold r0 HEADERS unstarted via consume(0)!
+  let tx_enc = cli.poll_transmit().unwrap();
+  assert_eq!(tx_enc.kind(), StreamKind::Existing(StreamId::new(6)));
+  let enc_len = tx_enc.bytes().len();
+  cli.consume_transmit(enc_len);
+  let tx_hdr = cli.poll_transmit().unwrap();
+  assert_eq!(tx_hdr.kind(), StreamKind::Existing(r0));
+  cli.consume_transmit(0);
+  // Premature SectionAck(r0) before r0 HEADERS left TxRing -> QPACK_DECODER_STREAM_ERROR!
+  let mut ack_r0 = Vec::new();
+  qpack::push_section_ack(&mut ack_r0, r0).unwrap();
+  assert_eq!(
+    cli.handle_stream(StreamId::new(11), &ack_r0, &mut sc).err(),
+    Some(Error::Protocol(H3Error::QpackDecoderStreamError))
+  );
+  assert!(cli.is_failed());
+}
+
+#[test]
+fn qpack_dynamic_purge_completion_deferred_fin_push_leak_and_fairness() {
+  let mut sc = [0u8; 4096];
+
+  // Helper to complete setup & SETTINGS exchange between dynamic client and server.
+  let setup_pair = || {
+    let mut cli = Connection::<Client, General>::new();
+    let mut svr = Connection::<Server, General>::new();
+    cli.configure_qpack(4096, 4, 4096).unwrap();
+    svr.configure_qpack(4096, 4, 4096).unwrap();
+    cli.start().unwrap();
+    svr.start().unwrap();
+    cli.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+    cli.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+    cli.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+    svr.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+    svr.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+    svr.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+    let mut sbuf = [0u8; 4096];
+    loop {
+      let mut progressed = false;
+      while let Some(tx) = cli.poll_transmit() {
+        progressed = true;
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let b = tx.bytes().to_vec();
+          let mut f = svr.handle_stream(sid, &b, &mut sbuf).unwrap();
+          while f.next().unwrap().is_some() {}
+        }
+      }
+      while let Some(tx) = svr.poll_transmit() {
+        progressed = true;
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let b = tx.bytes().to_vec();
+          let mut f = cli.handle_stream(sid, &b, &mut sbuf).unwrap();
+          while f.next().unwrap().is_some() {}
+        }
+      }
+      if !progressed {
+        break;
+      }
+    }
+    (cli, svr)
+  };
+
+  // Implicit full write of polled dynamic HEADERS followed by reset_stream
+  // before next poll must still mark the section transmitted so an in-flight
+  // peer SectionAck is accepted without failing the connection!
+  {
+    let (mut cli, mut svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    let req: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "r2-1.example"),
+      (":path", "/implicit-purge"),
+      ("x-r2-1", "keep-transmitted"),
+    ];
+    cli.open_request(s0, req).unwrap();
+    // Poll 1: QpackEncOut -> deliver to server.
+    let enc_tx = cli.poll_transmit().unwrap();
+    assert_eq!(enc_tx.kind(), StreamKind::Existing(StreamId::new(6)));
+    let enc_bytes = enc_tx.bytes().to_vec();
+    let _ = svr
+      .handle_stream(StreamId::new(6), &enc_bytes, &mut sc)
+      .unwrap();
+    // Poll 2: HEADERS on s0 (implicit full write: no consume_transmit, no 3rd poll!).
+    let hdr_tx = cli.poll_transmit().unwrap();
+    assert_eq!(hdr_tx.kind(), StreamKind::Existing(s0));
+    let hdr_bytes = hdr_tx.bytes().to_vec();
+    svr.provide_stream(StreamRole::Request, s0);
+    {
+      let mut f = svr.handle_stream(s0, &hdr_bytes, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+      assert!(f.next().unwrap().is_none());
+    }
+    // Collect server's SectionAck(0) on QpackDecOut (stream 11).
+    let mut ack_bytes = Vec::new();
+    while let Some(tx) = svr.poll_transmit() {
+      if tx.kind() == StreamKind::Existing(StreamId::new(11)) {
+        ack_bytes.extend_from_slice(tx.bytes());
+      }
+    }
+    assert!(!ack_bytes.is_empty());
+    // Client resets s0 BEFORE polling again -> purge sees head_completed!
+    cli.reset_stream(s0, H3Error::RequestCancelled.code());
+    // In-flight SectionAck(0) MUST succeed!
+    let _ = cli
+      .handle_stream(StreamId::new(11), &ack_bytes, &mut sc)
+      .unwrap();
+    assert!(!cli.is_failed());
+  }
+
+  // Polled dynamic HEADERS + unrelated handle_stream + consume_transmit(0)
+  // must NOT mark the unstarted section transmitted.
+  {
+    let (mut cli, _svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    let req: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "r2-5.example"),
+      (":path", "/sib"),
+      ("x-r2-5", "provisional"),
+    ];
+    cli.open_request(s0, req).unwrap();
+    // Flush QpackEncOut explicitly.
+    let enc_tx = cli.poll_transmit().unwrap();
+    assert_eq!(enc_tx.kind(), StreamKind::Existing(StreamId::new(6)));
+    let enc_len = enc_tx.bytes().len();
+    cli.consume_transmit(enc_len);
+    // Poll HEADERS on s0, interleave empty read on QpackDecIn, then consume_transmit(0)!
+    let hdr_tx = cli.poll_transmit().unwrap();
+    assert_eq!(hdr_tx.kind(), StreamKind::Existing(s0));
+    let _ = cli.handle_stream(StreamId::new(11), &[], &mut sc).unwrap();
+    cli.consume_transmit(0);
+    let mut forged_ack = Vec::new();
+    qpack::push_section_ack(&mut forged_ack, s0).unwrap();
+    assert_eq!(
+      cli
+        .handle_stream(StreamId::new(11), &forged_ack, &mut sc)
+        .err(),
+      Some(Error::Protocol(H3Error::QpackDecoderStreamError))
+    );
+    assert!(cli.is_failed());
+  }
+
+  // Rejected open_request (FieldSectionTooLarge) emits
+  // ZERO encoder-stream bytes and leaves encoder dynamic table untouched!
+  {
+    let (mut cli, _svr) = setup_pair();
+    // Drain SetCapacity emitted during peer SETTINGS exchange.
+    while cli.poll_transmit().is_some() {}
+    let big_cookie = std::string::String::from_utf8(std::vec![b'c'; 3072]).unwrap();
+    let oversized: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "r2-7.example"),
+      (":path", "/oversized"),
+      ("x-secret-id", "must-not-leak"),
+      ("cookie", big_cookie.as_str()),
+    ];
+    assert_eq!(
+      cli.open_request(StreamId::new(0), oversized),
+      Err(Error::FieldSectionTooLarge)
+    );
+    assert_eq!(cli.qpack_encoder_table().unwrap().insert_count(), 0);
+    assert!(
+      cli.poll_transmit().is_none(),
+      "rejected open_request must not transmit any encoder-stream instructions"
+    );
+  }
+
+  // Replay validation errors (missing :status -> MessageError) on blocked
+  // client push streams whose FIN is given again after the replay release uni slots
+  // with NO STOP_SENDING,
+  // and untracked server uni reset before first byte emits StreamCancellation!
+  {
+    let mut cli = Connection::<Client, General>::new();
+    cli.configure_qpack(4096, 4, 4096).unwrap();
+    cli.start().unwrap();
+    let c_ctrl = StreamId::new(2);
+    let c_enc = StreamId::new(6);
+    let c_dec = StreamId::new(10);
+    cli.provide_stream(StreamRole::ControlOut, c_ctrl);
+    cli.provide_stream(StreamRole::QpackEncOut, c_enc);
+    cli.provide_stream(StreamRole::QpackDecOut, c_dec);
+    while cli.poll_transmit().is_some() {}
+    cli.set_max_push_id(24).unwrap();
+    while cli.poll_transmit().is_some() {}
+    let _ = cli
+      .handle_stream(StreamId::new(3), &[0x00, 0x04, 0x00], &mut sc)
+      .unwrap();
+    let _ = cli
+      .handle_stream(StreamId::new(7), &[0x02], &mut sc)
+      .unwrap();
+
+    // Reset of untracked server-initiated uni stream 99 before any bytes arrive
+    // MUST emit StreamCancellation(99)!
+    let untracked_uni = StreamId::new(99);
+    cli.handle_stream_reset(untracked_uni, H3Error::RequestCancelled.code());
+    let mut dec_bytes = Vec::new();
+    while let Some(tx) = cli.poll_transmit() {
+      if tx.kind() == StreamKind::Existing(c_dec) {
+        dec_bytes.extend_from_slice(tx.bytes());
+      }
+    }
+    let mut dec_instrs = Vec::new();
+    qpack::DecoderStreamDecoder::new()
+      .feed(&dec_bytes, |i| {
+        dec_instrs.push(i);
+        Ok::<(), ()>(())
+      })
+      .unwrap();
+    assert!(
+      dec_instrs.contains(&qpack::DecoderInstruction::StreamCancellation(
+        untracked_uni
+      )),
+      "pre-first-byte reset of server uni stream must emit StreamCancellation(99), got {dec_instrs:?}"
+    );
+
+    // Set decoder capacity 4096.
+    let mut set_cap = Vec::new();
+    qpack::push_set_capacity(&mut set_cap, 4096).unwrap();
+    let _ = cli
+      .handle_stream(StreamId::new(7), &set_cap, &mut sc)
+      .unwrap();
+
+    // Repeat 18 times (> UNI_CAP = 16!): each push stream blocks on RIC = k+1 with
+    // a HEADERS frame missing :status (only dynamic rel 0), receives FIN while
+    // blocked (not taken), unblocks, fails validation with MessageError on replay,
+    // and then takes the FIN.
+    for k in 0..18u64 {
+      let ps_id = StreamId::new(15 + k * 4);
+      let ric = k + 1;
+      let enc_ric = qpack::encode_required_insert_count(ric, 4096).unwrap() as u8;
+      // Missing :status -> only dynamic index 0 (0x80).
+      let bad_fs = [enc_ric, 0x00, 0x80];
+      let mut wire = std::vec![0x01u8];
+      let mut vbuf = [0u8; 8];
+      let vn = varint::encode(k, &mut vbuf).unwrap();
+      wire.extend_from_slice(&vbuf[..vn]);
+      let mut fh = [0u8; 16];
+      let fn_ = frame::encode_header(FrameType::Headers, bad_fs.len() as u64, &mut fh).unwrap();
+      wire.extend_from_slice(&fh[..fn_]);
+      wire.extend_from_slice(&bad_fs);
+      {
+        let mut f = cli.handle_stream(ps_id, &wire, &mut sc).unwrap();
+        assert!(f.next().unwrap().is_none());
+      }
+      assert_eq!(cli.handle_stream_fin(ps_id), Err(Error::Blocked));
+      let mut ins = Vec::new();
+      let name = std::format!("x-push-{k}");
+      qpack::push_insert_literal(&mut ins, name.as_bytes(), b"v").unwrap();
+      let _ = cli.handle_stream(StreamId::new(7), &ins, &mut sc).unwrap();
+      while cli.poll_event().is_some() {}
+      {
+        let mut f = cli.handle_stream(ps_id, &[], &mut sc).unwrap();
+        assert_eq!(f.next().err(), Some(H3Error::MessageError));
+        assert!(f.next().unwrap().is_none());
+      }
+      // The push was found bad, so the FIN given again is answered `Closed`; it ends
+      // the peer's half, so the queued STOP_SENDING is withdrawn.
+      assert_eq!(cli.handle_stream_fin(ps_id), Err(Error::Closed));
+      while let Some(tx) = cli.poll_transmit() {
+        assert!(
+          !matches!(tx.kind(), StreamKind::StopSending { id, .. } if id == ps_id),
+          "push replay error followed by FIN must not emit STOP_SENDING on push {k}"
+        );
+      }
+      assert!(cli.stream_is_gone(ps_id));
+      assert!(!cli.is_failed());
+    }
+  }
+
+  // Ready-stream replay streams parked tail + large fresh DATA read
+  // sequentially without copying unbounded fresh bytes into replay_buf!
+  {
+    let (mut cli, mut svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    svr.provide_stream(StreamRole::Request, s0);
+    // Blocked dynamic HEADERS (RIC=1, Base=1) + small parked tail DATA frame.
+    let fs = [0x02u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a', 0x80];
+    let mut first_read = Vec::new();
+    let mut fh = [0u8; 16];
+    let fn_ = frame::encode_header(FrameType::Headers, fs.len() as u64, &mut fh).unwrap();
+    first_read.extend_from_slice(&fh[..fn_]);
+    first_read.extend_from_slice(&fs);
+    let dn1 = frame::encode_header(FrameType::Data, 4, &mut fh).unwrap();
+    first_read.extend_from_slice(&fh[..dn1]);
+    first_read.extend_from_slice(b"head");
+    {
+      let mut f = svr.handle_stream(s0, &first_read, &mut sc).unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    // Unblock stream 0 via client encoder stream (stream 6).
+    let mut enc_wire = Vec::new();
+    qpack::push_set_capacity(&mut enc_wire, 4096).unwrap();
+    qpack::push_insert_literal(&mut enc_wire, b"x-r2-8", b"ok").unwrap();
+    let _ = svr
+      .handle_stream(StreamId::new(6), &enc_wire, &mut sc)
+      .unwrap();
+    assert_eq!(svr.poll_event(), Some(Event::StreamUnblocked(s0)));
+    // Replay with a 131072-byte (128 KiB) fresh DATA frame!
+    let fresh_len = 131_072usize;
+    let mut big_fresh = Vec::with_capacity(fresh_len + 16);
+    let dn2 = frame::encode_header(FrameType::Data, fresh_len as u64, &mut fh).unwrap();
+    big_fresh.extend_from_slice(&fh[..dn2]);
+    big_fresh.extend(core::iter::repeat_n(b'B', fresh_len));
+    let mut got_req = false;
+    let mut got_body = Vec::new();
+    {
+      let mut f = svr.handle_stream(s0, &big_fresh, &mut sc).unwrap();
+      while let Some(frame) = f.next().unwrap() {
+        match frame {
+          Frame::Request(mut hs) => {
+            got_req = true;
+            while hs.next().unwrap().is_some() {}
+          }
+          Frame::Data(chunk) => got_body.extend_from_slice(chunk),
+          _ => {}
+        }
+      }
+    }
+    assert!(got_req);
+    assert_eq!(got_body.len(), 4 + fresh_len);
+    assert_eq!(&got_body[..4], b"head");
+    assert!(got_body[4..].iter().all(|&b| b == b'B'));
+    let _ = &mut cli;
+  }
+
+  // Continuous peer insertions generating QpackDecOut feedback on every
+  // poll MUST NOT starve writable application traffic queued in TxRing!
+  {
+    let (_cli, mut svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    svr.provide_stream(StreamRole::Request, s0);
+    let req_fs = [0x00u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a'];
+    let mut req_frame = Vec::new();
+    let mut fh = [0u8; 16];
+    let fn_ = frame::encode_header(FrameType::Headers, req_fs.len() as u64, &mut fh).unwrap();
+    req_frame.extend_from_slice(&fh[..fn_]);
+    req_frame.extend_from_slice(&req_fs);
+    {
+      let mut f = svr.handle_stream(s0, &req_frame, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+      assert!(f.next().unwrap().is_none());
+    }
+    // Queue response HEADERS + DATA on s0 in TxRing; drain QpackEncOut first so
+    // only TxRing (s0) competes with continuous QpackDecOut (stream 11) feedback!
+    let resp: &[(&str, &str)] = &[(":status", "200")];
+    svr.send_response(s0, resp, true).unwrap();
+    svr
+      .send_data_on(s0, crate::backend::copy_from_slice(b"app-payload"))
+      .unwrap();
+    // Set decoder capacity on peer encoder stream (stream 6).
+    let mut init_cap = Vec::new();
+    qpack::push_set_capacity(&mut init_cap, 4096).unwrap();
+    let _ = svr
+      .handle_stream(StreamId::new(6), &init_cap, &mut sc)
+      .unwrap();
+    // Before every poll_transmit, peer feeds a fresh insert so QpackDecOut (11)
+    // ALWAYS has a pending InsertCountIncrement!
+    let mut saw_ring_s0 = false;
+    for step in 0..8u8 {
+      let mut ins = Vec::new();
+      let name = std::format!("x-flood-{step}");
+      qpack::push_insert_literal(&mut ins, name.as_bytes(), b"1").unwrap();
+      let _ = svr.handle_stream(StreamId::new(6), &ins, &mut sc).unwrap();
+      let tx = svr.poll_transmit().unwrap();
+      if tx.kind() == StreamKind::Existing(s0) {
+        saw_ring_s0 = true;
+        break;
+      }
+      let len = tx.bytes().len();
+      svr.consume_transmit(len);
+    }
+    assert!(
+      saw_ring_s0,
+      "continuous QpackDecOut feedback must yield a guaranteed turn to writable TxRing"
+    );
+  }
+}
+
+#[test]
+fn qpack_dynamic_deferred_ack_cancel_before_abort_and_scheduler_fairness() {
+  let mut sc = [0u8; 4096];
+
+  let setup_pair = || {
+    let mut cli = Connection::<Client, General>::new();
+    let mut svr = Connection::<Server, General>::new();
+    cli.configure_qpack(4096, 4, 4096).unwrap();
+    svr.configure_qpack(4096, 4, 4096).unwrap();
+    cli.start().unwrap();
+    svr.start().unwrap();
+    cli.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+    cli.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+    cli.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+    svr.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+    svr.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+    svr.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+    let mut sbuf = [0u8; 4096];
+    loop {
+      let mut progressed = false;
+      while let Some(tx) = cli.poll_transmit() {
+        progressed = true;
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let b = tx.bytes().to_vec();
+          let mut f = svr.handle_stream(sid, &b, &mut sbuf).unwrap();
+          while f.next().unwrap().is_some() {}
+        }
+      }
+      while let Some(tx) = svr.poll_transmit() {
+        progressed = true;
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let b = tx.bytes().to_vec();
+          let mut f = cli.handle_stream(sid, &b, &mut sbuf).unwrap();
+          while f.next().unwrap().is_some() {}
+        }
+      }
+      if !progressed {
+        break;
+      }
+    }
+    (cli, svr)
+  };
+
+  // Matching SectionAck during unconsumed polled HEADERS
+  // followed by partial consume_transmit(1) fails connection with QpackDecoderStreamError!
+  {
+    let (mut cli, _svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    let req: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "r3-1.example"),
+      (":path", "/short-write"),
+      ("x-r3-1", "defer-section-ack"),
+    ];
+    cli.open_request(s0, req).unwrap();
+    // Flush QpackEncOut explicitly.
+    let enc_tx = cli.poll_transmit().unwrap();
+    assert_eq!(enc_tx.kind(), StreamKind::Existing(StreamId::new(6)));
+    let enc_len = enc_tx.bytes().len();
+    cli.consume_transmit(enc_len);
+    // Poll HEADERS on s0 (provisional), receive matching SectionAck(s0), then short-write 1 byte!
+    let hdr_tx = cli.poll_transmit().unwrap();
+    assert_eq!(hdr_tx.kind(), StreamKind::Existing(s0));
+    assert!(hdr_tx.bytes().len() > 2);
+    let mut ack0 = Vec::new();
+    qpack::push_section_ack(&mut ack0, s0).unwrap();
+    let _ = cli
+      .handle_stream(StreamId::new(11), &ack0, &mut sc)
+      .unwrap();
+    cli.consume_transmit(1);
+    assert_eq!(
+      cli.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecoderStreamError))
+    );
+    assert!(cli.is_failed());
+  }
+
+  // Peer StreamCancellation(s0) arriving before QUIC abort disables
+  // dynamic references on s0 so server response uses static encoding (RIC=0)
+  // and pins ZERO dynamic entries!
+  {
+    let (_cli, mut svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    svr.provide_stream(StreamRole::Request, s0);
+    let req_fs = [0x00u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a'];
+    let mut req_frame = Vec::new();
+    let mut fh = [0u8; 16];
+    let fn_ = frame::encode_header(FrameType::Headers, req_fs.len() as u64, &mut fh).unwrap();
+    req_frame.extend_from_slice(&fh[..fn_]);
+    req_frame.extend_from_slice(&req_fs);
+    {
+      let mut f = svr.handle_stream(s0, &req_frame, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+      assert!(f.next().unwrap().is_none());
+    }
+    // Client sends QPACK StreamCancellation(s0) BEFORE QUIC RESET_STREAM(s0).
+    let mut cancel0 = Vec::new();
+    qpack::push_stream_cancellation(&mut cancel0, s0).unwrap();
+    let _ = svr
+      .handle_stream(StreamId::new(10), &cancel0, &mut sc)
+      .unwrap();
+    // Server now sends a response with a custom header on s0 -> MUST encode statically!
+    let resp: &[(&str, &str)] = &[(":status", "200"), ("x-after-cancel", "no-dynamic-ref")];
+    svr.send_response(s0, resp, true).unwrap();
+    assert_eq!(svr.qpack_encoder_table().unwrap().insert_count(), 0);
+    let mut saw_hdr = false;
+    while let Some(tx) = svr.poll_transmit() {
+      if tx.kind() == StreamKind::Existing(s0) {
+        saw_hdr = true;
+        // Frame header (2 bytes: type 0x01 + short len), then QPACK prefix [0x00, 0x00].
+        assert_eq!(tx.bytes().get(2..4), Some(&[0x00, 0x00][..]));
+      }
+    }
+    assert!(saw_hdr);
+  }
+
+  // Continuous short positive writes on QpackEncOut must NOT starve
+  // writable QpackDecOut feedback!
+  {
+    let (_cli, mut svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    svr.provide_stream(StreamRole::Request, s0);
+    let req_fs = [0x00u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a'];
+    let mut req_frame = Vec::new();
+    let mut fh = [0u8; 16];
+    let fn_ = frame::encode_header(FrameType::Headers, req_fs.len() as u64, &mut fh).unwrap();
+    req_frame.extend_from_slice(&fh[..fn_]);
+    req_frame.extend_from_slice(&req_fs);
+    {
+      let mut f = svr.handle_stream(s0, &req_frame, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+      assert!(f.next().unwrap().is_none());
+    }
+    // Queue a dynamic response generating > 20 bytes on QpackEncOut (stream 7)
+    // AND feed an inbound insert generating InsertCountIncrement on QpackDecOut (stream 11).
+    let resp: &[(&str, &str)] = &[
+      (":status", "200"),
+      (
+        "x-long-enc-header-name",
+        "x-long-enc-header-value-0123456789",
+      ),
+    ];
+    svr.send_response(s0, resp, true).unwrap();
+    let mut ins = Vec::new();
+    qpack::push_set_capacity(&mut ins, 4096).unwrap();
+    qpack::push_insert_literal(&mut ins, b"x-peer-dec", b"1").unwrap();
+    let _ = svr.handle_stream(StreamId::new(6), &ins, &mut sc).unwrap();
+
+    // Feed 1-byte positive writes on QpackEncOut: QpackDecOut (stream 11) MUST
+    // get a guaranteed turn within 4 polls!
+    let mut saw_dec = false;
+    for _ in 0..6 {
+      let tx = svr.poll_transmit().unwrap();
+      if tx.kind() == StreamKind::Existing(StreamId::new(11)) {
+        saw_dec = true;
+        break;
+      }
+      svr.consume_transmit(1);
+    }
+    assert!(
+      saw_dec,
+      "continuous positive QpackEncOut writes must yield a guaranteed turn to QpackDecOut"
+    );
+  }
+
+  // Repeated stalled GOAWAY (consume_transmit(0)) combined with continuous
+  // QpackDecOut feedback must NOT defeat QPACK_TX_BURST or starve writable TxRing!
+  {
+    let (_cli, mut svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    svr.provide_stream(StreamRole::Request, s0);
+    let req_fs = [0x00u8, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a'];
+    let mut req_frame = Vec::new();
+    let mut fh = [0u8; 16];
+    let fn_ = frame::encode_header(FrameType::Headers, req_fs.len() as u64, &mut fh).unwrap();
+    req_frame.extend_from_slice(&fh[..fn_]);
+    req_frame.extend_from_slice(&req_fs);
+    {
+      let mut f = svr.handle_stream(s0, &req_frame, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+      assert!(f.next().unwrap().is_none());
+    }
+    let resp: &[(&str, &str)] = &[(":status", "200")];
+    svr.send_response(s0, resp, true).unwrap();
+    let _ = svr.goaway().unwrap();
+    let mut init_cap = Vec::new();
+    qpack::push_set_capacity(&mut init_cap, 4096).unwrap();
+    let _ = svr
+      .handle_stream(StreamId::new(6), &init_cap, &mut sc)
+      .unwrap();
+
+    let mut saw_ring_s0 = false;
+    for step in 0..16u8 {
+      let mut ins = Vec::new();
+      let name = std::format!("x-goaway-flood-{step}");
+      qpack::push_insert_literal(&mut ins, name.as_bytes(), b"1").unwrap();
+      let _ = svr.handle_stream(StreamId::new(6), &ins, &mut sc).unwrap();
+      let tx = svr.poll_transmit().unwrap();
+      match tx.kind() {
+        StreamKind::Existing(id) if id == StreamId::new(3) => {
+          // Stall GOAWAY on ControlOut with zero progress every time!
+          svr.consume_transmit(0);
+        }
+        StreamKind::Existing(id) if id == s0 => {
+          saw_ring_s0 = true;
+          break;
+        }
+        _ => {
+          let len = tx.bytes().len();
+          svr.consume_transmit(len);
+        }
+      }
+    }
+    assert!(
+      saw_ring_s0,
+      "repeated stalled GOAWAY + continuous QpackDecOut must still yield a turn to writable TxRing"
+    );
+  }
+}
+
+#[test]
+fn blocked_stream_returns_blocked_and_replays_200kib_body() {
+  let mut sc = [0u8; 4096];
+  let mut cli = Connection::<Client, General>::new();
+  let mut svr = Connection::<Server, General>::new();
+  cli.configure_qpack(4096, 4, 4096).unwrap();
+  svr.configure_qpack(4096, 4, 4096).unwrap();
+  cli.start().unwrap();
+  svr.start().unwrap();
+  cli.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  cli.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+  cli.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+  svr.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  svr.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+  svr.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+  while let Some(tx) = cli.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = svr.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  while let Some(tx) = svr.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = cli.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+
+  let s0 = StreamId::new(0);
+  let req: &[(&str, &str)] = &[
+    (":method", "POST"),
+    (":scheme", "https"),
+    (":authority", "fb.example"),
+    (":path", "/upload"),
+    ("x-fb-key", "fb-dynamic-value"),
+  ];
+  cli.open_request(s0, req).unwrap();
+  let mut enc_wire = Vec::new();
+  let mut hdr_wire = Vec::new();
+  while let Some(tx) = cli.poll_transmit() {
+    if tx.kind() == StreamKind::Existing(StreamId::new(6)) {
+      enc_wire.extend_from_slice(tx.bytes());
+    } else if tx.kind() == StreamKind::Existing(s0) {
+      hdr_wire.extend_from_slice(tx.bytes());
+    }
+  }
+  assert!(!enc_wire.is_empty() && !hdr_wire.is_empty());
+
+  // Build 1 KiB initial body parked on the blocking call + 200 KiB offered while blocked.
+  let initial_payload = std::vec![b'A'; 1024];
+  let extra_payload = std::vec![b'B'; 200 * 1024];
+  let mut first_read = hdr_wire;
+  let mut fh = [0u8; 16];
+  let hn = frame::encode_header(FrameType::Data, initial_payload.len() as u64, &mut fh).unwrap();
+  first_read.extend_from_slice(&fh[..hn]);
+  first_read.extend_from_slice(&initial_payload);
+
+  let mut blocked_wire = Vec::new();
+  let hn2 = frame::encode_header(FrameType::Data, extra_payload.len() as u64, &mut fh).unwrap();
+  blocked_wire.extend_from_slice(&fh[..hn2]);
+  blocked_wire.extend_from_slice(&extra_payload);
+
+  svr.provide_stream(StreamRole::Request, s0);
+  {
+    let mut f = svr.handle_stream(s0, &first_read, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!svr.is_failed());
+  assert!(svr.poll_transmit().is_none());
+
+  // Every later read while blocked returns Err(Error::Blocked) and takes nothing.
+  for chunk in blocked_wire.chunks(16 * 1024) {
+    assert_eq!(
+      svr.handle_stream(s0, chunk, &mut sc).err(),
+      Some(Error::Blocked)
+    );
+  }
+  assert!(!svr.is_failed());
+  assert!(svr.poll_transmit().is_none());
+
+  // Deliver the encoder-stream inserts -> Event::StreamUnblocked(s0).
+  {
+    let mut f = svr
+      .handle_stream(StreamId::new(6), &enc_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(svr.poll_event(), Some(Event::StreamUnblocked(s0)));
+
+  // Re-offer the 200 KiB bytes and verify the full request + 201 KiB body arrive.
+  let mut saw_req = false;
+  let mut got_hdr = std::string::String::new();
+  let mut got_body = Vec::new();
+  for chunk in blocked_wire.chunks(16 * 1024) {
+    let mut f = svr.handle_stream(s0, chunk, &mut sc).unwrap();
+    while let Some(frame) = f.next().unwrap() {
+      match frame {
+        Frame::Request(mut hdrs) => {
+          saw_req = true;
+          while let Some(p) = hdrs.next().unwrap() {
+            if p.name() == "x-fb-key" {
+              got_hdr = std::string::String::from_utf8_lossy(p.value()).into_owned();
+            }
+          }
+        }
+        Frame::Data(d) => got_body.extend_from_slice(d),
+        other => panic!("unexpected frame: {:?}", core::mem::discriminant(&other)),
+      }
+    }
+  }
+  assert!(saw_req);
+  assert_eq!(got_hdr, "fb-dynamic-value");
+  assert_eq!(got_body.len(), initial_payload.len() + extra_payload.len());
+  assert_eq!(&got_body[..initial_payload.len()], &initial_payload[..]);
+  assert_eq!(&got_body[initial_payload.len()..], &extra_payload[..]);
+}
+
+#[test]
+fn unrelated_stream_reset_and_cancel_push_preserve_provisional_ack() {
+  let mut sc = [0u8; 4096];
+  let setup_pair = || {
+    let mut cli = Connection::<Client, General>::new();
+    let mut svr = Connection::<Server, General>::new();
+    cli.configure_qpack(4096, 4, 4096).unwrap();
+    svr.configure_qpack(4096, 4, 4096).unwrap();
+    cli.start().unwrap();
+    svr.start().unwrap();
+    cli.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+    cli.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+    cli.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+    svr.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+    svr.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+    svr.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+    let mut sbuf = [0u8; 4096];
+    loop {
+      let mut progressed = false;
+      while let Some(tx) = cli.poll_transmit() {
+        progressed = true;
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let b = tx.bytes().to_vec();
+          let mut f = svr.handle_stream(sid, &b, &mut sbuf).unwrap();
+          while f.next().unwrap().is_some() {}
+        }
+      }
+      while let Some(tx) = svr.poll_transmit() {
+        progressed = true;
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let b = tx.bytes().to_vec();
+          let mut f = cli.handle_stream(sid, &b, &mut sbuf).unwrap();
+          while f.next().unwrap().is_some() {}
+        }
+      }
+      if !progressed {
+        break;
+      }
+    }
+    (cli, svr)
+  };
+
+  // Triggers 1 & 2: local reset_stream and peer handle_stream_reset on unrelated
+  // stream s4 while s0's dynamic HEADERS is polled in-flight (implicit full write).
+  for peer_reset in [false, true] {
+    let (mut cli, mut svr) = setup_pair();
+    let s0 = StreamId::new(0);
+    let s4 = StreamId::new(4);
+    let req0: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "fa.example"),
+      (":path", "/s0"),
+      ("x-fa-0", "val-0"),
+    ];
+    cli.open_request(s4, &GET_REQUEST[..]).unwrap();
+    while let Some(tx) = cli.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        if sid == s4 {
+          svr.provide_stream(StreamRole::Request, s4);
+        }
+        let mut f = svr.handle_stream(sid, &b, &mut sc).unwrap();
+        while f.next().unwrap().is_some() {}
+      }
+    }
+    cli.open_request(s0, req0).unwrap();
+    // Flush QpackEncOut explicitly, then poll HEADERS(s0) with implicit full write.
+    let enc_tx = cli.poll_transmit().unwrap();
+    assert_eq!(enc_tx.kind(), StreamKind::Existing(StreamId::new(6)));
+    let enc_bytes = enc_tx.bytes().to_vec();
+    cli.consume_transmit(enc_bytes.len());
+    let _ = svr
+      .handle_stream(StreamId::new(6), &enc_bytes, &mut sc)
+      .unwrap();
+    let hdr_tx = cli.poll_transmit().unwrap();
+    assert_eq!(hdr_tx.kind(), StreamKind::Existing(s0));
+    let hdr_bytes = hdr_tx.bytes().to_vec();
+    svr.provide_stream(StreamRole::Request, s0);
+    {
+      let mut f = svr.handle_stream(s0, &hdr_bytes, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    }
+    let mut ack_bytes = Vec::new();
+    while let Some(tx) = svr.poll_transmit() {
+      if tx.kind() == StreamKind::Existing(StreamId::new(11)) {
+        ack_bytes.extend_from_slice(tx.bytes());
+      }
+    }
+    assert!(!ack_bytes.is_empty());
+    // Feed SectionAck(s0) while s0's HEADERS is still the provisional Ring head -> deferred.
+    let _ = cli
+      .handle_stream(StreamId::new(11), &ack_bytes, &mut sc)
+      .unwrap();
+    assert!(!cli.is_failed());
+    // Trigger unrelated stream reset on s4 before polling again: must NOT fail!
+    if peer_reset {
+      cli.handle_stream_reset(s4, H3Error::RequestCancelled.code());
+    } else {
+      cli.reset_stream(s4, H3Error::RequestCancelled.code());
+    }
+    assert!(
+      !cli.is_failed(),
+      "unrelated stream reset (peer_reset={peer_reset}) must preserve provisional ack"
+    );
+  }
+
+  // Trigger 3: server receives inbound CANCEL_PUSH while a dynamic response on
+  // unrelated stream s0 is the provisional Ring head with a deferred SectionAck.
+  {
+    let (mut cli, mut svr) = setup_pair();
+    cli.set_max_push_id(4).unwrap();
+    // Every transmit goes to its own stream: MAX_PUSH_ID to the control stream, and
+    // anything else queued beside it (an encoder Set Capacity) to its own stream.
+    let mut saw_max_push_id = false;
+    while let Some(tx) = cli.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        saw_max_push_id |= sid == StreamId::new(2);
+        let b = tx.bytes().to_vec();
+        let mut f = svr.handle_stream(sid, &b, &mut sc).unwrap();
+        while f.next().unwrap().is_some() {}
+      }
+    }
+    assert!(saw_max_push_id);
+    assert_eq!(svr.peer_max_push_id(), Some(4));
+    let s0 = StreamId::new(0);
+    cli.open_request(s0, &GET_REQUEST[..]).unwrap();
+    svr.provide_stream(StreamRole::Request, s0);
+    let mut saw_req = false;
+    while let Some(tx) = cli.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        let mut f = svr.handle_stream(sid, &b, &mut sc).unwrap();
+        while let Some(frame) = f.next().unwrap() {
+          if matches!(frame, Frame::Request(_)) {
+            saw_req = true;
+          }
+        }
+      }
+    }
+    assert!(saw_req, "server must receive GET request on s0");
+    svr.send_push_promise(s0, 0, PUSH_PROMISE_GET).unwrap();
+    svr.open_push_stream(StreamId::new(15), 0).unwrap();
+    while let Some(tx) = svr.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        let mut f = cli.handle_stream(sid, &b, &mut sc).unwrap();
+        while f.next().unwrap().is_some() {}
+      }
+    }
+    let resp: &[(&str, &str)] = &[(":status", "200"), ("x-fa-resp", "server-val")];
+    svr.send_response(s0, resp, true).unwrap();
+    let enc_tx = svr.poll_transmit().unwrap();
+    assert_eq!(enc_tx.kind(), StreamKind::Existing(StreamId::new(7)));
+    let enc_bytes = enc_tx.bytes().to_vec();
+    svr.consume_transmit(enc_bytes.len());
+    let _ = cli
+      .handle_stream(StreamId::new(7), &enc_bytes, &mut sc)
+      .unwrap();
+    let resp_tx = svr.poll_transmit().unwrap();
+    assert_eq!(resp_tx.kind(), StreamKind::Existing(s0));
+    let resp_bytes = resp_tx.bytes().to_vec();
+    {
+      let mut f = cli.handle_stream(s0, &resp_bytes, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Response { .. })));
+    }
+    let mut ack_bytes = Vec::new();
+    while let Some(tx) = cli.poll_transmit() {
+      if tx.kind() == StreamKind::Existing(StreamId::new(10)) {
+        ack_bytes.extend_from_slice(tx.bytes());
+      }
+    }
+    assert!(!ack_bytes.is_empty());
+    let _ = svr
+      .handle_stream(StreamId::new(10), &ack_bytes, &mut sc)
+      .unwrap();
+    assert!(!svr.is_failed());
+    let mut cancel0 = [0u8; 16];
+    let cn = frame::encode_cancel_push(0, &mut cancel0).unwrap();
+    let _ = svr
+      .handle_stream(StreamId::new(2), &cancel0[..cn], &mut sc)
+      .unwrap();
+    assert!(
+      !svr.is_failed(),
+      "inbound CANCEL_PUSH must preserve provisional ack for unrelated response"
+    );
+  }
+}
+
+#[test]
+fn concurrent_push_streams_and_late_cancelled_streams() {
+  let mut sc = [0u8; 512];
+  let resp_200 = [0x01u8, 0x03, 0x00, 0x00, 0xd9]; // HEADERS(:status=200)
+
+  // 1) 14 concurrent open push streams on a default client succeed cleanly
+  //    (push streams leave the 16-slot uni table once their header is parsed).
+  {
+    let (mut cli, _svr) = setup_general_pair_for_push();
+    cli.set_max_push_id(63).unwrap();
+    while cli.poll_transmit().is_some() {}
+    for i in 0..14u64 {
+      let sid = StreamId::new(15 + i * 4);
+      let mut wire = Vec::from([0x01u8, i as u8]);
+      wire.extend_from_slice(&resp_200);
+      let mut f = cli.handle_stream(sid, &wire, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Response { .. })));
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(!cli.is_failed());
+  }
+
+  // 2) 64 open push streams succeed; a 65th concurrent push stream (for a
+  //    cancelled push ID after window advancement) is refused with STOP_SENDING
+  //    without closing the connection.
+  {
+    let (mut cli, _svr) = setup_general_pair_for_push();
+    cli.set_max_push_id(63).unwrap();
+    while cli.poll_transmit().is_some() {}
+    let req_id = StreamId::new(0);
+    cli.open_request(req_id, &GET_REQUEST[..]).unwrap();
+    while cli.poll_transmit().is_some() {}
+    // Promise and cancel push_id 0 before its stream arrives so retired_below -> 1.
+    let pp0 = push_promise_frame(0, PUSH_PROMISE_GET);
+    {
+      let mut f = cli.handle_stream(req_id, &pp0, &mut sc).unwrap();
+      assert!(matches!(
+        f.next().unwrap(),
+        Some(Frame::PushPromise(ref pp)) if pp.push_id() == 0
+      ));
+    }
+    cli.cancel_push(0).unwrap();
+    while cli.poll_transmit().is_some() {}
+    cli.set_max_push_id(64).unwrap();
+    while cli.poll_transmit().is_some() {}
+
+    // Open all 64 push streams for push IDs 1..=64 concurrently!
+    for i in 1..=64u64 {
+      let sid = StreamId::new(15 + i * 4);
+      let mut wire = Vec::new();
+      let mut hdr = [0u8; 16];
+      wire.push(0x01);
+      let n = varint::encode(i, &mut hdr).unwrap();
+      wire.extend_from_slice(&hdr[..n]);
+      wire.extend_from_slice(&resp_200);
+      let mut f = cli.handle_stream(sid, &wire, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Response { .. })));
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(!cli.is_failed());
+
+    // 65th concurrent push stream (late stream for cancelled push_id 0): refused with STOP_SENDING.
+    let sid65 = StreamId::new(15 + 65 * 4);
+    {
+      let mut f = cli
+        .handle_stream(sid65, &[0x01, 0x00, 0x00, 0x02, b'x', b'y'], &mut sc)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(!cli.is_failed());
+    assert_eq!(
+      cli.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::StopSending {
+        id: sid65,
+        code: H3Error::RequestCancelled.code()
+      })
+    );
+    // Late bytes on the refused 65th stream are absorbed without error.
+    {
+      let mut f = cli
+        .handle_stream(sid65, &[0x00, 0x01, b'z'], &mut sc)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert!(!cli.is_failed());
+  }
+
+  // 3) 14 late streams of cancelled pushes + follow-up chunks: all refused with
+  //    STOP_SENDING, zero uni slots leaked, connection stays live.
+  {
+    let (mut cli, _svr) = setup_general_pair_for_push();
+    cli.set_max_push_id(20).unwrap();
+    while cli.poll_transmit().is_some() {}
+    let req_id = StreamId::new(0);
+    cli.open_request(req_id, &GET_REQUEST[..]).unwrap();
+    while cli.poll_transmit().is_some() {}
+    for i in 0..14u64 {
+      let pp = push_promise_frame(i, PUSH_PROMISE_GET);
+      let mut f = cli.handle_stream(req_id, &pp, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::PushPromise(_))));
+      drop(f);
+      cli.cancel_push(i).unwrap();
+      while cli.poll_transmit().is_some() {}
+    }
+    let mut stop_count = 0usize;
+    for i in 0..14u64 {
+      let sid = StreamId::new(15 + i * 4);
+      {
+        let preamble = [0x01, i as u8];
+        let mut f = cli.handle_stream(sid, &preamble, &mut sc).unwrap();
+        assert!(f.next().unwrap().is_none());
+      }
+      // Follow-up late chunk on each refused push stream.
+      {
+        let mut f = cli
+          .handle_stream(sid, &[0x00, 0x02, b'o', b'k'], &mut sc)
+          .unwrap();
+        assert!(f.next().unwrap().is_none());
+      }
+      while let Some(tx) = cli.poll_transmit() {
+        if matches!(tx.kind(), StreamKind::StopSending { id, code } if id == sid && code == H3Error::RequestCancelled.code())
+        {
+          stop_count += 1;
+        }
+      }
+    }
+    assert_eq!(stop_count, 14);
+    assert!(!cli.is_failed());
+    // A 15th valid push stream still opens cleanly (uni table has free slots!).
+    let sid14 = StreamId::new(15 + 14 * 4);
+    let mut wire = Vec::from([0x01u8, 14u8]);
+    wire.extend_from_slice(&resp_200);
+    {
+      let mut f = cli.handle_stream(sid14, &wire, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Response { .. })));
+    }
+    assert!(!cli.is_failed());
+  }
+}
+
+#[test]
+fn qpack_string_bound_and_blocked_stream_limit() {
+  // configure_qpack accepts 256 blocked streams and rejects 257.
+  let mut c_ok = Connection::<Client, General>::new();
+  assert_eq!(c_ok.configure_qpack(65_536, 256, 65_536), Ok(()));
+  let mut c_bad = Connection::<Client, General>::new();
+  assert_eq!(
+    c_bad.configure_qpack(65_536, 257, 65_536),
+    Err(Error::Protocol(H3Error::SettingsError))
+  );
+
+  // A legal 16,385-byte insert at 65,536 table capacity succeeds on the wire.
+  let mut sc = [0u8; 4096];
+  let mut cli = Connection::<Client, General>::new();
+  cli.configure_qpack(65_536, 4, 65_536).unwrap();
+  cli.start().unwrap();
+  let _ = cli
+    .handle_stream(StreamId::new(3), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let mut enc_wire = Vec::from([0x02u8]);
+  qpack::push_set_capacity(&mut enc_wire, 65_536).unwrap();
+  let long_val = std::vec![b'v'; 16_385];
+  qpack::push_insert_literal(&mut enc_wire, b"x-big", &long_val).unwrap();
+  {
+    let mut f = cli
+      .handle_stream(StreamId::new(7), &enc_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!cli.is_failed());
+  assert_eq!(cli.qpack_decoder_table().unwrap().insert_count(), 1);
+}
+
+#[test]
+fn unpushable_promise_cancels_push_and_keeps_request_while_missing_pseudo_refuses_push() {
+  let mut sc = [0u8; 512];
+  let (mut cli, _svr) = setup_general_pair_for_push();
+  cli.set_max_push_id(10).unwrap();
+  while cli.poll_transmit().is_some() {}
+  let req_id = StreamId::new(0);
+  cli.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  while cli.poll_transmit().is_some() {}
+
+  // 1) Well-formed but unpushable promises: POST, GET with content-length: 0,
+  //    and GET without :authority. None may reset req_id; each queues
+  //    CANCEL_PUSH and causes its push stream to be refused with STOP_SENDING.
+  let post_promise: &[(&str, &str)] = &[
+    (":method", "POST"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/submit"),
+  ];
+  let cl_promise: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/with-body"),
+    ("content-length", "0"),
+  ];
+  let no_auth_promise: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":path", "/no-authority"),
+  ];
+  let resp_200 = [0x01u8, 0x03, 0x00, 0x00, 0xd9]; // HEADERS(:status=200)
+  let mut wire = push_promise_frame(0, post_promise);
+  wire.extend_from_slice(&push_promise_frame(1, cl_promise));
+  wire.extend_from_slice(&push_promise_frame(2, no_auth_promise));
+  wire.extend_from_slice(&resp_200);
+  {
+    let mut f = cli.handle_stream(req_id, &wire, &mut sc).unwrap();
+    // Unpushable promises are skipped; the request's own 200 response arrives intact!
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::Response { interim: false, .. })
+    ));
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!cli.is_failed());
+
+  // Client MUST emit CANCEL_PUSH(0), CANCEL_PUSH(1), CANCEL_PUSH(2) on ControlOut (stream 2).
+  let mut ctrl_bytes = Vec::new();
+  while let Some(tx) = cli.poll_transmit() {
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(2)));
+    ctrl_bytes.extend_from_slice(tx.bytes());
+  }
+  let mut expected_ctrl = Vec::new();
+  for pid in 0..3u64 {
+    let mut tmp = [0u8; 16];
+    let n = frame::encode_cancel_push(pid, &mut tmp).unwrap();
+    expected_ctrl.extend_from_slice(&tmp[..n]);
+  }
+  assert_eq!(ctrl_bytes, expected_ctrl);
+
+  // Arriving push streams for push_id 0, 1, 2 MUST be refused with STOP_SENDING.
+  for pid in 0..3u64 {
+    let psid = StreamId::new(15 + pid * 4);
+    let mut pwire = Vec::from([0x01u8, pid as u8]);
+    pwire.extend_from_slice(&resp_200);
+    {
+      let mut f = cli.handle_stream(psid, &pwire, &mut sc).unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert_eq!(
+      cli.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::StopSending {
+        id: psid,
+        code: H3Error::RequestCancelled.code()
+      })
+    );
+    assert_eq!(cli.poll_event(), None);
+  }
+
+  // 2) Malformed promise lacking a mandatory pseudo-header (:method missing):
+  //    stays a stream error (H3_MESSAGE_ERROR) on req 4, AND still records
+  //    push_id 3 as refused + queues CANCEL_PUSH(3) so its push stream is rejected!
+  let req4 = StreamId::new(4);
+  cli.open_request(req4, &GET_REQUEST[..]).unwrap();
+  while cli.poll_transmit().is_some() {}
+  let missing_method: &[(&str, &str)] = &[
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/bad"),
+  ];
+  let bad_pp = push_promise_frame(3, missing_method);
+  {
+    let mut f = cli.handle_stream(req4, &bad_pp, &mut sc).unwrap();
+    assert_eq!(f.next().err(), Some(H3Error::MessageError));
+  }
+  assert!(!cli.is_failed());
+  let mut saw_cancel3 = false;
+  let mut expected_c3 = [0u8; 16];
+  let c3_len = frame::encode_cancel_push(3, &mut expected_c3).unwrap();
+  while let Some(tx) = cli.poll_transmit() {
+    if tx.kind() == StreamKind::Existing(StreamId::new(2)) && tx.bytes() == &expected_c3[..c3_len] {
+      saw_cancel3 = true;
+    }
+  }
+  assert!(
+    saw_cancel3,
+    "malformed promise must still queue CANCEL_PUSH(3)"
+  );
+  let psid3 = StreamId::new(31);
+  {
+    let mut f = cli.handle_stream(psid3, &[0x01, 0x03], &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    cli.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: psid3,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert_eq!(cli.poll_event(), None);
+}
+
+#[test]
+fn server_push_stream_reset_sends_cancel_push_and_client_retires_unpromised_push() {
+  let mut sc = [0u8; 512];
+  let (mut cli, mut svr) = setup_general_pair_for_push();
+  let req_id = StreamId::new(0);
+  cli.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = cli.poll_transmit().unwrap().bytes().to_vec();
+  svr.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = svr.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+  cli.set_max_push_id(63).unwrap();
+  let max_wire = cli.poll_transmit().unwrap().bytes().to_vec();
+  let _ = svr
+    .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+    .unwrap();
+  let _ = svr.poll_event();
+
+  // Server promises push_id 0, transmits promise, opens push stream 15, then
+  // resets stream 15 locally: MUST emit BOTH RESET_STREAM(15) AND CANCEL_PUSH(0)!
+  svr.send_push_promise(req_id, 0, PUSH_PROMISE_GET).unwrap();
+  let pp0_wire = svr.poll_transmit().unwrap().bytes().to_vec();
+  let psid = StreamId::new(15);
+  svr.open_push_stream(psid, 0).unwrap();
+  while svr.poll_transmit().is_some() {}
+  svr.reset_stream(psid, H3Error::RequestCancelled.code());
+  let mut saw_reset = false;
+  let mut ctrl_cancel = Vec::new();
+  while let Some(tx) = svr.poll_transmit() {
+    match tx.kind() {
+      StreamKind::ResetStream { id, code } if id == psid => {
+        assert_eq!(code, H3Error::RequestCancelled.code());
+        saw_reset = true;
+      }
+      StreamKind::Existing(id) if id == StreamId::new(3) => {
+        ctrl_cancel.extend_from_slice(tx.bytes());
+      }
+      other => panic!("unexpected transmit: {other:?}"),
+    }
+  }
+  assert!(saw_reset, "server must reset push stream 15");
+  let mut expected_c0 = [0u8; 16];
+  let c0_len = frame::encode_cancel_push(0, &mut expected_c0).unwrap();
+  assert_eq!(
+    ctrl_cancel,
+    &expected_c0[..c0_len],
+    "server resetting a push stream must also send CANCEL_PUSH(0)"
+  );
+
+  // Client receives promise 0, then CANCEL_PUSH(0) (push stream header was lost
+  // to RESET_STREAM): client retires push_id 0 and can advance MAX_PUSH_ID to 64!
+  {
+    let mut f = cli.handle_stream(req_id, &pp0_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::PushPromise(_))));
+  }
+  {
+    let mut f = cli
+      .handle_stream(StreamId::new(3), &ctrl_cancel, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(cli.poll_event(), Some(Event::CancelPush(0)));
+  assert_eq!(cli.set_max_push_id(64), Ok(()));
+  while cli.poll_transmit().is_some() {}
+
+  // Client receives push stream 19 for push_id 1 WITHOUT its promise (promise
+  // lost), stream FINs: push_id 1 retires immediately so MAX_PUSH_ID(65) succeeds!
+  let resp_200 = [0x01u8, 0x03, 0x00, 0x00, 0xd9];
+  let mut ps1_wire = Vec::from([0x01u8, 0x01u8]);
+  ps1_wire.extend_from_slice(&resp_200);
+  {
+    let mut f = cli
+      .handle_stream(StreamId::new(19), &ps1_wire, &mut sc)
+      .unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Response { .. })));
+  }
+  let _ = cli.handle_stream_fin(StreamId::new(19));
+  let _ = cli.poll_event(); // PushStream(19)
+  assert_eq!(cli.set_max_push_id(65), Ok(()));
+}
+
+#[test]
+fn polled_push_promise_inbound_read_consume_zero_still_withdraws_on_goaway_and_reset() {
+  // A polled transmit that is then not written was not sent:
+  // PUSH_PROMISE polled -> unrelated inbound read -> consume_transmit(0) ->
+  // (a) GOAWAY must withdraw both promise and push stream,
+  // (b) request reset must withdraw both promise and push stream.
+  let mut sc = [0u8; 512];
+  for case in ["goaway", "reset"] {
+    let (mut cli, mut svr) = setup_general_pair_for_push();
+    let req_id = StreamId::new(0);
+    cli.open_request(req_id, &GET_REQUEST[..]).unwrap();
+    let req_wire = cli.poll_transmit().unwrap().bytes().to_vec();
+    svr.provide_stream(StreamRole::Request, req_id);
+    {
+      let mut f = svr.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+      assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    }
+    cli.set_max_push_id(5).unwrap();
+    let max_wire = cli.poll_transmit().unwrap().bytes().to_vec();
+    let _ = svr
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    let _ = svr.poll_event();
+
+    svr.send_push_promise(req_id, 0, PUSH_PROMISE_GET).unwrap();
+    let push_sid = StreamId::new(15);
+    svr.open_push_stream(push_sid, 0).unwrap();
+
+    // Poll PUSH_PROMISE(0), interleave an unrelated inbound read, then consume_transmit(0)!
+    let polled = svr.poll_transmit().unwrap();
+    assert_eq!(polled.kind(), StreamKind::Existing(req_id));
+    let _ = svr.handle_stream(StreamId::new(2), &[], &mut sc).unwrap();
+    svr.consume_transmit(0);
+
+    if case == "goaway" {
+      let goaway1 = goaway_frame(1);
+      let _ = svr
+        .handle_stream(StreamId::new(2), &goaway1, &mut sc)
+        .unwrap();
+    } else {
+      svr.handle_stream_reset(req_id, H3Error::RequestCancelled.code());
+    }
+
+    let mut saw_push_reset = false;
+    while let Some(tx) = svr.poll_transmit() {
+      assert_ne!(
+        tx.kind(),
+        StreamKind::Existing(req_id),
+        "unstarted PUSH_PROMISE must be withdrawn on {case}"
+      );
+      assert_ne!(
+        tx.kind(),
+        StreamKind::Existing(push_sid),
+        "dependent push stream must be withdrawn on {case}"
+      );
+      if tx.kind()
+        == (StreamKind::ResetStream {
+          id: push_sid,
+          code: H3Error::RequestCancelled.code(),
+        })
+      {
+        saw_push_reset = true;
+      }
+    }
+    assert!(
+      saw_push_reset,
+      "dependent push stream must receive RESET_STREAM on {case}"
+    );
+    assert_eq!(
+      svr.open_push_stream(StreamId::new(19), 0),
+      Err(Error::Protocol(H3Error::IdError))
+    );
+  }
+
+  // Sibling: client MAX_PUSH_ID polled -> unrelated inbound read -> consume_transmit(0)
+  // MUST NOT permanently raise local_max_push_id!
+  {
+    let (mut cli, _svr) = setup_general_pair_for_push();
+    cli.set_max_push_id(2).unwrap();
+    let polled = cli.poll_transmit().unwrap();
+    assert_eq!(polled.kind(), StreamKind::Existing(StreamId::new(2)));
+    let _ = cli.handle_stream(StreamId::new(3), &[], &mut sc).unwrap();
+    cli.consume_transmit(0);
+    assert_eq!(
+      cli
+        .handle_stream(StreamId::new(15), &[0x01, 0x00], &mut sc)
+        .err(),
+      Some(Error::Protocol(H3Error::IdError))
+    );
+  }
+}
+
+#[test]
+fn empty_server_recv_buf_lazy_push_tracker_and_redacted_push_promise() {
+  let mut sc = [0u8; 512];
+  let (mut cli, mut svr) = setup_general_pair_for_push();
+  let req_id = StreamId::new(0);
+  cli.open_request(req_id, &GET_REQUEST[..]).unwrap();
+  let req_wire = cli.poll_transmit().unwrap().bytes().to_vec();
+  svr.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut f = svr.handle_stream(req_id, &req_wire, &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+  }
+
+  // Receiving client MAX_PUSH_ID on a server that has not pushed MUST NOT
+  // allocate PushTracker, while still exposing peer_max_push_id().
+  cli.set_max_push_id(8).unwrap();
+  let max_wire = cli.poll_transmit().unwrap().bytes().to_vec();
+  {
+    let mut f = svr
+      .handle_stream(StreamId::new(2), &max_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(svr.peer_max_push_id(), Some(8));
+  assert!(
+    !svr.has_push_tracker(),
+    "inbound MAX_PUSH_ID must not allocate PushTracker before server pushes (N5)"
+  );
+
+  // First push allocates PushTracker, and open_push_stream takes a 0-byte recv buffer.
+  svr.send_push_promise(req_id, 0, PUSH_PROMISE_GET).unwrap();
+  assert!(svr.has_push_tracker());
+  let pp_wire = svr.poll_transmit().unwrap().bytes().to_vec();
+  let push_sid = StreamId::new(15);
+  svr.open_push_stream(push_sid, 0).unwrap();
+  assert_eq!(
+    svr.stream_recv_buf_len(push_sid),
+    Some(0),
+    "server push stream must allocate no receive buffer (F-U)"
+  );
+
+  // Frame::PushPromise carries PushPromise struct with redacted Debug.
+  {
+    let mut f = cli.handle_stream(req_id, &pp_wire, &mut sc).unwrap();
+    let Some(Frame::PushPromise(pp)) = f.next().unwrap() else {
+      panic!("expected Frame::PushPromise");
+    };
+    assert_eq!(pp.push_id(), 0);
+    let dbg = std::format!("{pp:?}");
+    assert!(dbg.contains("push_id: 0"), "unexpected Debug: {dbg}");
+    assert!(
+      !dbg.contains("example.com"),
+      "Debug must redact headers: {dbg}"
+    );
+    let mut hs = pp.into_headers();
+    assert!(hs.next().unwrap().is_some());
+  }
+}
+
+// ── Tunnels, datagrams, and capsules ─────────────────────────────────────────
+
+#[test]
+fn open_connect_tunnel_rejects_headers_and_send_trailers_while_403_allows_trailers() {
+  // General mode: once a CONNECT stream receives/sends a 2xx final response,
+  // inbound HEADERS fails the connection with H3_FRAME_UNEXPECTED on both live
+  // and drop paths, and outbound `send_trailers` is refused with
+  // `Error::Protocol(H3Error::FrameUnexpected)`.
+  let connect_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+  ];
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+  let s_open = StreamId::new(0);
+  h.client.open_request(s_open, connect_req).unwrap();
+  h.pump();
+  h.server
+    .send_response(s_open, &[(":status", "200")][..], true)
+    .unwrap();
+  h.pump();
+
+  // Both sides refuse outbound send_trailers on the open CONNECT tunnel.
+  assert_eq!(
+    h.client.send_trailers(s_open, &[("x-tr", "1")][..]),
+    Err(Error::Protocol(H3Error::FrameUnexpected))
+  );
+  assert_eq!(
+    h.server.send_trailers(s_open, &[("x-tr", "1")][..]),
+    Err(Error::Protocol(H3Error::FrameUnexpected))
+  );
+
+  // Non-2xx CONNECT rejection (403) is an ordinary HTTP error response, NOT an
+  // open tunnel, so `send_trailers` on the server side stays allowed!
+  let s_rej = StreamId::new(4);
+  h.client.open_request(s_rej, connect_req).unwrap();
+  h.pump();
+  h.server
+    .send_response(s_rej, &[(":status", "403")][..], true)
+    .unwrap();
+  h.server
+    .send_trailers(s_rej, &[("x-reason", "denied")][..])
+    .expect("trailers allowed on non-2xx CONNECT response");
+  h.pump();
+  assert!(!h.client.is_failed());
+  assert!(!h.server.is_failed());
+
+  // Inbound HEADERS on the open CONNECT stream fails the connection with H3_FRAME_UNEXPECTED
+  // on both live and drop paths (server receiving client HEADERS, client receiving server HEADERS).
+  let tr = valid_trailers_frame();
+  let mut sc = [0u8; 512];
+  {
+    let mut frames = h.server.handle_stream(s_open, &tr, &mut sc).unwrap();
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(h.server.is_failed());
+  assert_eq!(
+    h.server.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+
+  // Drop path on the client side also fails with H3_FRAME_UNEXPECTED.
+  {
+    let _frames = h.client.handle_stream(s_open, &tr, &mut sc).unwrap();
+  }
+  assert!(h.client.is_failed());
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+}
+
+#[test]
+fn connection_enforces_capsule_rules_on_connect_udp_and_connect_ip() {
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+
+  // Outbound client request with forbidden content-length or content-type is rejected.
+  for bad in [("content-length", "0"), ("content-type", "text/plain")] {
+    let req: &[(&str, &str)] = &[
+      (":method", "CONNECT"),
+      (":protocol", "connect-udp"),
+      (":scheme", "https"),
+      (":authority", "proxy.example"),
+      (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+      bad,
+    ];
+    assert_eq!(
+      h.client.open_request(StreamId::new(0), req),
+      Err(Error::Protocol(H3Error::MessageError)),
+      "outbound connect-udp with {bad:?} must fail"
+    );
+  }
+
+  // Valid connect-ip request succeeds; server cannot send 204/205/206 or 200+content-length/type,
+  // but CAN send 403+content-type (error response).
+  let ip_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-ip"),
+    (":scheme", "https"),
+    (":authority", "vpn.example"),
+    (":path", "/ip"),
+  ];
+  let s0 = StreamId::new(0);
+  h.client.open_request(s0, ip_req).unwrap();
+  h.pump();
+
+  for bad_status in ["204", "205", "206"] {
+    assert_eq!(
+      h.server
+        .send_response(s0, &[(":status", bad_status)][..], true),
+      Err(Error::Protocol(H3Error::MessageError)),
+      "outbound connect-ip {bad_status} must fail"
+    );
+  }
+  for bad_hdr in [
+    ("content-length", "0"),
+    ("content-type", "application/octet-stream"),
+  ] {
+    assert_eq!(
+      h.server
+        .send_response(s0, &[(":status", "200"), bad_hdr][..], true),
+      Err(Error::Protocol(H3Error::MessageError)),
+      "outbound connect-ip 200 with {bad_hdr:?} must fail"
+    );
+  }
+  // 403 with content-type and content-length is a valid HTTP error response.
+  h.server
+    .send_response(
+      s0,
+      &[
+        (":status", "403"),
+        ("content-type", "text/plain"),
+        ("content-length", "6"),
+      ][..],
+      true,
+    )
+    .expect("non-2xx error response may carry content-type/content-length");
+  h.pump();
+  assert!(!h.client.is_failed());
+  assert!(!h.server.is_failed());
+
+  // Inbound check: server receiving connect-udp with content-type resets stream with MessageError.
+  let s_in = StreamId::new(4);
+  h.server.provide_stream(StreamRole::Request, s_in);
+  let bad_in_req = request_headers_frame(
+    &[
+      (":method", "CONNECT"),
+      (":protocol", "connect-udp"),
+      (":scheme", "https"),
+      (":authority", "proxy.example"),
+      (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+      ("content-type", "application/octet-stream"),
+    ][..],
+  );
+  let mut sc = [0u8; 512];
+  {
+    let mut f = h.server.handle_stream(s_in, &bad_in_req, &mut sc).unwrap();
+    assert_eq!(f.next().err(), Some(H3Error::MessageError));
+  }
+  assert!(!h.server.is_failed());
+  assert_eq!(
+    h.server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s_in,
+      code: H3Error::MessageError.code(),
+    })
+  );
+
+  // Inbound check: client receiving 204 on connect-ip resets stream with MessageError.
+  let s_c = StreamId::new(8);
+  h.client.open_request(s_c, ip_req).unwrap();
+  drain_transmits(&mut h.client);
+  let bad_resp = request_headers_frame(&[(":status", "204")][..]);
+  {
+    let mut f = h.client.handle_stream(s_c, &bad_resp, &mut sc).unwrap();
+    assert_eq!(f.next().err(), Some(H3Error::MessageError));
+  }
+  assert!(!h.client.is_failed());
+  assert_eq!(
+    h.client.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s_c,
+      code: H3Error::MessageError.code(),
+    })
+  );
+}
+
+#[test]
+fn unknown_protocol_drops_datagrams_until_final_response_or_opt_in() {
+  let mut h = Harness::<General>::new();
+  h.client.enable_h3_datagram(1200).unwrap();
+  h.server.enable_h3_datagram(1200).unwrap();
+  h.client.set_peer_max_datagram_size(Some(1200));
+  h.server.set_peer_max_datagram_size(Some(1200));
+  h.exchange_settings();
+
+  let ext_req: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "my-custom-ext"),
+    (":scheme", "https"),
+    (":authority", "ext.example"),
+    (":path", "/ext"),
+  ];
+
+  // Stream 0: unknown :protocol drops datagrams silently before final response
+  // (no reset!), then opts in via enable_stream_datagrams -> datagrams delivered.
+  let s0 = StreamId::new(0);
+  h.client.open_request(s0, ext_req).unwrap();
+  h.pump();
+  // Server received HEADERS for unknown :protocol; early datagram MUST be dropped
+  // silently (Ok(None), no RESET_STREAM queued).
+  assert_eq!(h.server.handle_datagram(b"\x00early-ext"), Ok(None));
+  assert!(h.server.poll_transmit().is_none());
+  assert!(!h.server.is_failed());
+
+  // Opt in via enable_stream_datagrams and send 200 -> datagrams now delivered.
+  h.server.enable_stream_datagrams(s0).unwrap();
+  h.server
+    .send_response(s0, &[(":status", "200")][..], true)
+    .unwrap();
+  h.pump();
+  let got = h
+    .server
+    .handle_datagram(b"\x00live-ext")
+    .unwrap()
+    .expect("opted-in datagram delivered");
+  assert_eq!(got.stream_id(), s0);
+  assert_eq!(got.payload(), b"live-ext");
+
+  // Stream 4: unknown :protocol WITHOUT enable_stream_datagrams drops before 200,
+  // and once 200 is sent/received without opt-in it transitions to Disabled and
+  // aborts subsequent datagrams with RESET_STREAM(H3_DATAGRAM_ERROR).
+  let s4 = StreamId::new(4);
+  h.client.open_request(s4, ext_req).unwrap();
+  h.pump();
+  assert_eq!(h.server.handle_datagram(b"\x01pre-200"), Ok(None));
+  assert!(h.server.poll_transmit().is_none());
+  h.server
+    .send_response(s4, &[(":status", "200")][..], true)
+    .unwrap();
+  h.pump();
+  assert_eq!(h.server.handle_datagram(b"\x01post-200"), Ok(None));
+  assert!(!h.server.is_failed());
+  assert_eq!(
+    h.server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::DatagramError.code(),
+    })
+  );
+}
+
+// ── QPACK and public API ─────────────────────────────────────────────────────
+
+#[test]
+fn nine_priority_updates_in_one_read_preserve_tracked_stream_priority() {
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+
+  // Open 9 tracked client request streams (0, 4, ..., 32) on the server
+  // (pumping as we go so we do not overflow the 8-slot TxRing).
+  for i in 0..9u64 {
+    let sid = StreamId::new(i * 4);
+    h.client.open_request(sid, &GET_REQUEST[..]).unwrap();
+    h.pump();
+  }
+
+  // Craft 9 PRIORITY_UPDATE frames for streams 0, 4, ..., 32 in ONE read
+  // (overflowing the 8-slot advisory event queue).
+  let mut burst = Vec::new();
+  let mut fbuf = [0u8; 32];
+  for i in 0..9u64 {
+    let urgency = (i % 8) as u8;
+    let inc = i % 2 == 1;
+    let prio = Priority::new(urgency, inc).unwrap();
+    let n = frame::encode_priority_update(
+      PriorityTarget::Request(StreamId::new(i * 4)),
+      prio,
+      &mut fbuf,
+    )
+    .unwrap();
+    burst.extend_from_slice(&fbuf[..n]);
+  }
+
+  let mut sc = [0u8; 256];
+  {
+    let mut f = h
+      .server
+      .handle_stream(StreamId::new(2), &burst, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert!(!h.server.is_failed());
+
+  // The bounded queue delivers the last 8 events, dropping stream 0's queued event,
+  // yet `stream_priority` on stream 0 MUST still report its latest Priority!
+  let mut ev_count = 0usize;
+  while let Some(ev) = h.server.poll_event() {
+    assert!(matches!(ev, Event::PriorityUpdate(_)));
+    ev_count += 1;
+  }
+  assert_eq!(ev_count, 8);
+  for i in 0..9u64 {
+    let sid = StreamId::new(i * 4);
+    let expected = Priority::new((i % 8) as u8, i % 2 == 1).unwrap();
+    assert_eq!(
+      h.server.stream_priority(sid),
+      Some(expected),
+      "tracked stream {i} must retain its latest priority even after queue overflow"
+    );
+  }
+}
+
+#[test]
+fn origin_info_describes_received_frame_including_trailing_empty_frame() {
+  let mut client = Connection::<Client, General>::new();
+  client.start().unwrap();
+  let mut sc = [0u8; 256];
+  let mut fbuf = [0u8; 128];
+
+  // Frame 1: one origin ("https://one.example", len 19 -> encoded 21 bytes).
+  let n1 = origin::encode_origin_frame(["https://one.example"], &mut fbuf).unwrap();
+  let mut wire1 = Vec::from([0x00u8, 0x04, 0x00]);
+  wire1.extend_from_slice(&fbuf[..n1]);
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &wire1, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(1, 21)))
+  );
+  assert_eq!(
+    client.peer_origins().unwrap().collect::<Vec<_>>(),
+    ["https://one.example"]
+  );
+
+  // Frame 2: empty ORIGIN frame (`0c 00`) -> Event::Origin reports count=0,
+  // encoded_len=0, is_empty() == true, while peer_origins() preserves Frame 1!
+  let n2 = origin::encode_origin_frame(core::iter::empty::<&str>(), &mut fbuf).unwrap();
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &fbuf[..n2], &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  let ev = client.poll_event();
+  assert_eq!(ev, Some(Event::Origin(OriginInfo::new(0, 0))));
+  if let Some(Event::Origin(info)) = ev {
+    assert!(info.is_empty());
+    assert!(info.is_complete());
+  }
+  assert_eq!(
+    client.peer_origins().unwrap().collect::<Vec<_>>(),
+    ["https://one.example"]
+  );
+}
+
+#[test]
+fn connection_never_indexed_forwarding_sensitive_names_and_zero_encoder_capacity() {
+  use crate::headers::HeaderField;
+
+  // Client enables both decoder & encoder (4096); proxy/server enables decoder (4096)
+  // and disables encoder inserts (encoder_max_table_capacity = 0).
+  let mut client = Connection::<Client, General>::new();
+  let mut server = Connection::<Server, General>::new();
+  client.configure_qpack(4096, 4, 4096).unwrap();
+  server.configure_qpack(4096, 4, 0).unwrap();
+  client.start().unwrap();
+  server.start().unwrap();
+
+  let mut c_ctrl_in = None;
+  let mut s_ctrl_in = None;
+  let mut c_enc_out = None;
+  let mut s_enc_out = None;
+  let mut c_dec_out = None;
+  let mut s_dec_out = None;
+  let mut sc = [0u8; 512];
+
+  // Exchange setup streams.
+  while let Some(tx) = client.poll_transmit() {
+    let kind = tx.kind();
+    let bytes = tx.bytes().to_vec();
+    match kind {
+      StreamKind::OpenUni(StreamRole::ControlOut) => {
+        client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+        s_ctrl_in = Some(StreamId::new(2));
+        let _ = server
+          .handle_stream(StreamId::new(2), &bytes, &mut sc)
+          .unwrap();
+      }
+      StreamKind::OpenUni(StreamRole::QpackEncOut) => {
+        client.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+        c_enc_out = Some(StreamId::new(6));
+        let _ = server
+          .handle_stream(StreamId::new(6), &bytes, &mut sc)
+          .unwrap();
+      }
+      StreamKind::OpenUni(StreamRole::QpackDecOut) => {
+        client.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+        c_dec_out = Some(StreamId::new(10));
+        let _ = server
+          .handle_stream(StreamId::new(10), &bytes, &mut sc)
+          .unwrap();
+      }
+      _ => {}
+    }
+  }
+  while let Some(tx) = server.poll_transmit() {
+    let kind = tx.kind();
+    let bytes = tx.bytes().to_vec();
+    match kind {
+      StreamKind::OpenUni(StreamRole::ControlOut) => {
+        server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+        c_ctrl_in = Some(StreamId::new(3));
+        let _ = client
+          .handle_stream(StreamId::new(3), &bytes, &mut sc)
+          .unwrap();
+      }
+      StreamKind::OpenUni(StreamRole::QpackEncOut) => {
+        server.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+        s_enc_out = Some(StreamId::new(7));
+        let _ = client
+          .handle_stream(StreamId::new(7), &bytes, &mut sc)
+          .unwrap();
+      }
+      StreamKind::OpenUni(StreamRole::QpackDecOut) => {
+        server.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+        s_dec_out = Some(StreamId::new(11));
+        let _ = client
+          .handle_stream(StreamId::new(11), &bytes, &mut sc)
+          .unwrap();
+      }
+      _ => {}
+    }
+  }
+  assert!(c_ctrl_in.is_some() && s_ctrl_in.is_some() && c_dec_out.is_some() && s_dec_out.is_some());
+  assert!(c_enc_out.is_some() && s_enc_out.is_some());
+
+  // Server has encoder_max_table_capacity = 0 -> active encoder capacity MUST be 0!
+  assert_eq!(server.qpack_encoder_table().unwrap().capacity(), 0);
+  assert_eq!(client.qpack_encoder_table().unwrap().capacity(), 4096);
+
+  // Client sends request with explicit N=1 `x-api-key`, sensitive `authorization`,
+  // and normal `x-tag` (only `x-tag` is inserted into the dynamic table!).
+  let req = [
+    HeaderField::new(":method", b"GET"),
+    HeaderField::new(":scheme", b"https"),
+    HeaderField::new(":authority", b"api.example"),
+    HeaderField::new(":path", b"/v1/items"),
+    HeaderField::never_indexed("x-api-key", b"tok-secret-123"),
+    HeaderField::new("authorization", b"Bearer secret-456"),
+    HeaderField::new("x-tag", b"cacheable"),
+  ];
+  let sid = StreamId::new(0);
+  client.open_request(sid, &req[..]).unwrap();
+
+  let mut req_wire = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    let kind = tx.kind();
+    let bytes = tx.bytes().to_vec();
+    match kind {
+      StreamKind::Existing(id) if id == c_enc_out.unwrap() => {
+        let _ = server.handle_stream(id, &bytes, &mut sc).unwrap();
+      }
+      StreamKind::Existing(id) if id == sid => req_wire.extend_from_slice(&bytes),
+      _ => {}
+    }
+  }
+
+  // Server decodes dynamically and observes never_index == true on x-api-key & authorization,
+  // and false on x-tag; dynamic table never inserted x-api-key or authorization!
+  server.provide_stream(StreamRole::Request, sid);
+  let mut saw_api_key_ni = false;
+  let mut saw_auth_ni = false;
+  let mut saw_tag_ni = true;
+  {
+    let mut frames = server.handle_stream(sid, &req_wire, &mut sc).unwrap();
+    let Some(Frame::Request(mut hs)) = frames.next().unwrap() else {
+      panic!("expected Request");
+    };
+    while let Some(p) = hs.next().unwrap() {
+      if p.name() == "x-api-key" {
+        saw_api_key_ni = p.never_index();
+      } else if p.name() == "authorization" {
+        saw_auth_ni = p.never_index();
+      } else if p.name() == "x-tag" {
+        saw_tag_ni = p.never_index();
+      }
+    }
+  }
+  assert!(
+    saw_api_key_ni,
+    "x-api-key must arrive with never_index == true"
+  );
+  assert!(
+    saw_auth_ni,
+    "authorization must arrive with never_index == true"
+  );
+  assert!(!saw_tag_ni, "x-tag is normal indexable field");
+
+  // Server sends response with `set-cookie` and `x-resp-normal`: with encoder cap = 0,
+  // server MUST insert nothing (insert_count == 0) and mark `set-cookie` N=1!
+  let resp = [
+    HeaderField::new(":status", b"200"),
+    HeaderField::new("set-cookie", b"s=999"),
+    HeaderField::new("x-resp-normal", b"abc"),
+  ];
+  server.send_response(sid, &resp[..], true).unwrap();
+  assert_eq!(server.qpack_encoder_table().unwrap().insert_count(), 0);
+  let mut resp_wire = Vec::new();
+  while let Some(tx) = server.poll_transmit() {
+    let kind = tx.kind();
+    let bytes = tx.bytes().to_vec();
+    if kind == StreamKind::Existing(sid) {
+      resp_wire.extend_from_slice(&bytes);
+    }
+  }
+  let mut saw_set_cookie_ni = false;
+  {
+    let mut frames = client.handle_stream(sid, &resp_wire, &mut sc).unwrap();
+    let Some(Frame::Response {
+      interim: false,
+      mut headers,
+    }) = frames.next().unwrap()
+    else {
+      panic!("expected Response");
+    };
+    while let Some(p) = headers.next().unwrap() {
+      if p.name() == "set-cookie" {
+        saw_set_cookie_ni = p.never_index();
+      }
+    }
+  }
+  assert!(
+    saw_set_cookie_ni,
+    "set-cookie must arrive with never_index == true"
+  );
+}
+
+#[test]
+fn connection_static_path_enforces_max_field_section_lines() {
+  // Static-only General server rejects a 513-line static field section with
+  // stream-scoped H3_EXCESSIVE_LOAD while keeping the connection alive.
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+  let sid = StreamId::new(0);
+  h.server.provide_stream(StreamRole::Request, sid);
+
+  // Build 513 static lines (:method: GET = 0xd1) — fits easily in 4 KiB HDR_CAP
+  // (515 bytes encoded) while exceeding MAX_DECODED_FIELD_LINES (512).
+  let mut qpack = std::vec![0x00u8, 0x00];
+  qpack.resize(2 + 513, 0xd1);
+  let frame = headers_frame_from_qpack(&qpack);
+  let mut sc = [0u8; 256];
+  {
+    let mut frames = h.server.handle_stream(sid, &frame, &mut sc).unwrap();
+    assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+  }
+  assert!(!h.server.is_failed());
+  assert_eq!(
+    h.server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: sid,
+      code: H3Error::ExcessiveLoad.code(),
+    })
+  );
+}
+
+fn data_frame_bytes(payload: &[u8]) -> Vec<u8> {
+  let mut hdr = [0u8; 16];
+  let n = crate::frame::encode_header(
+    crate::frame::FrameType::Data,
+    payload.len() as u64,
+    &mut hdr,
+  )
+  .expect("data header");
+  let mut out = Vec::with_capacity(n + payload.len());
+  out.extend_from_slice(&hdr[..n]);
+  out.extend_from_slice(payload);
+  out
+}
+
+fn data_header_only(declared_len: u64) -> Vec<u8> {
+  let mut hdr = [0u8; 16];
+  let n = crate::frame::encode_header(crate::frame::FrameType::Data, declared_len, &mut hdr)
+    .expect("data header");
+  hdr[..n].to_vec()
+}
+
+#[test]
+fn inbound_content_length_short_exact_long_single_multi_trailers_both_roles() {
+  let mut sc = [0u8; 1024];
+
+  // 1) Client receiving responses: exact (1 frame & multi-frame, with & without trailers),
+  //    short (at FIN and at trailers), long (fails from DATA header BEFORE any payload).
+  for with_trailers in [false, true] {
+    for multi_frame in [false, true] {
+      // Exact body (5 bytes) succeeds cleanly.
+      let mut h = general_client_after_open(StreamId::new(0));
+      let mut wire = request_headers_frame(&[(":status", "200"), ("content-length", "5")][..]);
+      if multi_frame {
+        wire.extend_from_slice(&data_frame_bytes(b"he"));
+        wire.extend_from_slice(&data_frame_bytes(b"llo"));
+      } else {
+        wire.extend_from_slice(&data_frame_bytes(b"hello"));
+      }
+      if with_trailers {
+        wire.extend_from_slice(&request_headers_frame(&[("x-sig", "ok")][..]));
+      }
+      let mut body = Vec::new();
+      let mut saw_trailers = false;
+      {
+        let mut f = h
+          .client
+          .handle_stream(StreamId::new(0), &wire, &mut sc)
+          .unwrap();
+        while let Some(frame) = f.next().unwrap() {
+          match frame {
+            Frame::Data(d) => body.extend_from_slice(d),
+            Frame::Trailers(_) => saw_trailers = true,
+            _ => {}
+          }
+        }
+      }
+      assert_eq!(h.client.handle_stream_fin(StreamId::new(0)), Ok(()));
+      assert_eq!(body, b"hello");
+      assert_eq!(saw_trailers, with_trailers);
+      assert!(!h.client.is_failed());
+      assert!(h.client.poll_transmit().is_none());
+
+      // Short body (3 of 5 bytes): fails at trailers OR at FIN with stream-scoped MessageError.
+      let mut h = general_client_after_open(StreamId::new(0));
+      let sibling = StreamId::new(4);
+      h.client.open_request(sibling, &GET_REQUEST[..]).unwrap();
+      let _ = drain_transmits(&mut h.client);
+      let mut wire = request_headers_frame(&[(":status", "200"), ("content-length", "5")][..]);
+      if multi_frame {
+        wire.extend_from_slice(&data_frame_bytes(b"h"));
+        wire.extend_from_slice(&data_frame_bytes(b"el"));
+      } else {
+        wire.extend_from_slice(&data_frame_bytes(b"hel"));
+      }
+      if with_trailers {
+        wire.extend_from_slice(&request_headers_frame(&[("x-sig", "ok")][..]));
+      }
+      let mut got_err = None;
+      {
+        let mut f = h
+          .client
+          .handle_stream(StreamId::new(0), &wire, &mut sc)
+          .unwrap();
+        loop {
+          match f.next() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+              got_err = Some(e);
+              break;
+            }
+          }
+        }
+      }
+      if with_trailers {
+        assert_eq!(got_err, Some(H3Error::MessageError));
+      } else {
+        assert_eq!(got_err, None);
+        assert_eq!(
+          h.client.handle_stream_fin(StreamId::new(0)),
+          Err(Error::Protocol(H3Error::MessageError))
+        );
+      }
+      assert!(
+        !h.client.is_failed(),
+        "stream error leaves connection alive"
+      );
+      assert!(!h.client.stream_is_gone(sibling));
+      assert_eq!(
+        h.client.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::ResetStream {
+          id: StreamId::new(0),
+          code: H3Error::MessageError.code(),
+        })
+      );
+
+      // Long body: header declares bytes passing Content-Length (5). Fails from the
+      // frame header BEFORE any payload bytes of that overflowing frame are handed out!
+      let mut h = general_client_after_open(StreamId::new(0));
+      let mut wire = request_headers_frame(&[(":status", "200"), ("content-length", "5")][..]);
+      if multi_frame {
+        wire.extend_from_slice(&data_frame_bytes(b"hel"));
+        // Second frame header declares 4 bytes (3 + 4 = 7 > 5), even with payload present!
+        wire.extend_from_slice(&data_frame_bytes(b"lo!!"));
+      } else {
+        // Header-only 6-byte DATA frame (0 payload bytes arrived yet) MUST fail immediately!
+        wire.extend_from_slice(&data_header_only(6));
+      }
+      let mut body = Vec::new();
+      let mut err = None;
+      {
+        let mut f = h
+          .client
+          .handle_stream(StreamId::new(0), &wire, &mut sc)
+          .unwrap();
+        loop {
+          match f.next() {
+            Ok(Some(Frame::Data(d))) => body.extend_from_slice(d),
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+              err = Some(e);
+              break;
+            }
+          }
+        }
+      }
+      assert_eq!(err, Some(H3Error::MessageError));
+      if multi_frame {
+        assert_eq!(
+          body, b"hel",
+          "no bytes of the overflowing second DATA frame may be handed out"
+        );
+      } else {
+        assert!(
+          body.is_empty(),
+          "0 bytes handed out before header rejection"
+        );
+      }
+      assert!(!h.client.is_failed());
+      assert_eq!(
+        h.client.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::ResetStream {
+          id: StreamId::new(0),
+          code: H3Error::MessageError.code(),
+        })
+      );
+    }
+  }
+
+  // 2) Server receiving requests: exact, short (FIN & trailers), long (header-before-payload).
+  for case in ["exact", "short_fin", "short_trailers", "long_header"] {
+    let mut s = general_server_handshaking_with_peer_settings();
+    let sid = StreamId::new(0);
+    let sibling = StreamId::new(4);
+    s.provide_stream(StreamRole::Request, sid);
+    s.provide_stream(StreamRole::Request, sibling);
+
+    let mut wire = request_headers_frame(
+      &[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "api.example"),
+        (":path", "/upload"),
+        ("content-length", "4"),
+      ][..],
+    );
+    match case {
+      "exact" => {
+        wire.extend_from_slice(&data_frame_bytes(b"ab"));
+        wire.extend_from_slice(&data_frame_bytes(b"cd"));
+        wire.extend_from_slice(&request_headers_frame(&[("x-end", "1")][..]));
+      }
+      "short_fin" => {
+        wire.extend_from_slice(&data_frame_bytes(b"ab"));
+      }
+      "short_trailers" => {
+        wire.extend_from_slice(&data_frame_bytes(b"ab"));
+        wire.extend_from_slice(&request_headers_frame(&[("x-end", "1")][..]));
+      }
+      "long_header" => {
+        wire.extend_from_slice(&data_frame_bytes(b"ab"));
+        wire.extend_from_slice(&data_frame_bytes(b"cdef"));
+      }
+      _ => unreachable!(),
+    }
+    let mut body = Vec::new();
+    let mut err = None;
+    {
+      let mut f = s.handle_stream(sid, &wire, &mut sc).unwrap();
+      loop {
+        match f.next() {
+          Ok(Some(Frame::Data(d))) => body.extend_from_slice(d),
+          Ok(Some(_)) => {}
+          Ok(None) => break,
+          Err(e) => {
+            err = Some(e);
+            break;
+          }
+        }
+      }
+    }
+    match case {
+      "exact" => {
+        assert_eq!(err, None);
+        assert_eq!(s.handle_stream_fin(sid), Ok(()));
+        assert_eq!(body, b"abcd");
+        assert!(!s.is_failed());
+        assert!(s.poll_transmit().is_none());
+      }
+      "short_fin" => {
+        assert_eq!(err, None);
+        assert_eq!(
+          s.handle_stream_fin(sid),
+          Err(Error::Protocol(H3Error::MessageError))
+        );
+        assert!(!s.is_failed());
+        assert!(!s.stream_is_gone(sibling));
+        assert_eq!(
+          s.poll_transmit().map(|t| t.kind()),
+          Some(StreamKind::ResetStream {
+            id: sid,
+            code: H3Error::MessageError.code(),
+          })
+        );
+      }
+      "short_trailers" => {
+        assert_eq!(err, Some(H3Error::MessageError));
+        assert!(!s.is_failed());
+        assert!(!s.stream_is_gone(sibling));
+      }
+      "long_header" => {
+        assert_eq!(err, Some(H3Error::MessageError));
+        assert_eq!(
+          body, b"ab",
+          "overflowing request DATA frame payload must not be delivered"
+        );
+        assert!(!s.is_failed());
+        assert!(!s.stream_is_gone(sibling));
+      }
+      _ => unreachable!(),
+    }
+  }
+}
+
+#[test]
+fn content_length_duplicates_malformed_and_above_2_pow_53() {
+  let mut sc = [0u8; 1024];
+
+  // Equal duplicate Content-Length on inbound counts as one.
+  {
+    let mut h = general_client_after_open(StreamId::new(0));
+    let mut wire = request_headers_frame(
+      &[
+        (":status", "200"),
+        ("content-length", "3"),
+        ("content-length", "03"),
+      ][..],
+    );
+    wire.extend_from_slice(&data_frame_bytes(b"xyz"));
+    let mut body = Vec::new();
+    {
+      let mut f = h
+        .client
+        .handle_stream(StreamId::new(0), &wire, &mut sc)
+        .unwrap();
+      while let Some(frame) = f.next().unwrap() {
+        if let Frame::Data(d) = frame {
+          body.extend_from_slice(d);
+        }
+      }
+    }
+    assert_eq!(h.client.handle_stream_fin(StreamId::new(0)), Ok(()));
+    assert_eq!(body, b"xyz");
+    assert!(!h.client.is_failed());
+    assert!(h.client.poll_transmit().is_none());
+  }
+
+  // Conflicting or unreadable Content-Length values are rejected with stream-scoped MessageError.
+  let bad_sections: &[&[(&str, &str)]] = &[
+    &[
+      (":status", "200"),
+      ("content-length", "3"),
+      ("content-length", "4"),
+    ],
+    &[(":status", "200"), ("content-length", "")],
+    &[(":status", "200"), ("content-length", "abc")],
+    &[(":status", "200"), ("content-length", "-5")],
+    &[(":status", "200"), ("content-length", "+5")],
+    &[(":status", "200"), ("content-length", "5, 5")],
+    &[
+      (":status", "200"),
+      ("content-length", "99999999999999999999999999"),
+    ],
+  ];
+  for &hdrs in bad_sections {
+    let mut h = general_client_after_open(StreamId::new(0));
+    let wire = request_headers_frame(hdrs);
+    {
+      let mut f = h
+        .client
+        .handle_stream(StreamId::new(0), &wire, &mut sc)
+        .unwrap();
+      assert_eq!(f.next().err(), Some(H3Error::MessageError), "hdrs={hdrs:?}");
+    }
+    assert!(!h.client.is_failed());
+  }
+
+  // Length above 2^53 (`1 << 54 = 18_014_398_509_481_984`):
+  // (a) DATA frame header declaring `(1 << 54) + 1` fails immediately from header.
+  let big_cl: u64 = 1u64 << 54;
+  let big_cl_str = std::format!("{big_cl}");
+  {
+    let mut h = general_client_after_open(StreamId::new(0));
+    let mut wire =
+      request_headers_frame(&[(":status", "200"), ("content-length", big_cl_str.as_str())][..]);
+    wire.extend_from_slice(&data_header_only(big_cl + 1));
+    {
+      let mut f = h
+        .client
+        .handle_stream(StreamId::new(0), &wire, &mut sc)
+        .unwrap();
+      assert!(matches!(f.next(), Ok(Some(Frame::Response { .. }))));
+      assert_eq!(f.next().err(), Some(H3Error::MessageError));
+    }
+    assert!(!h.client.is_failed());
+  }
+  // (b) Short body (5 bytes + FIN) against `Content-Length > 2^53` fails at FIN.
+  {
+    let mut h = general_client_after_open(StreamId::new(0));
+    let mut wire =
+      request_headers_frame(&[(":status", "200"), ("content-length", big_cl_str.as_str())][..]);
+    wire.extend_from_slice(&data_frame_bytes(b"short"));
+    {
+      let mut f = h
+        .client
+        .handle_stream(StreamId::new(0), &wire, &mut sc)
+        .unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+    assert_eq!(
+      h.client.handle_stream_fin(StreamId::new(0)),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+    assert!(!h.client.is_failed());
+    assert_eq!(
+      h.client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: StreamId::new(0),
+        code: H3Error::MessageError.code(),
+      })
+    );
+  }
+}
+
+#[test]
+fn content_length_exceptions_head_204_304_and_accepted_connect() {
+  let mut sc = [0u8; 1024];
+
+  // 1) HEAD response: Content-Length: 1000 with 0 DATA + FIN (and optional trailers) succeeds;
+  //    any non-empty DATA fails immediately with MessageError.
+  {
+    let mut h = Harness::<General>::new();
+    h.exchange_settings();
+    let s0 = StreamId::new(0);
+    let head_req: &[(&str, &str)] = &[
+      (":method", "HEAD"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", "/big"),
+    ];
+    h.client.open_request(s0, head_req).unwrap();
+    h.client.finish(s0).unwrap();
+    h.pump();
+
+    // Server sends 200 with Content-Length: 1000, refuses non-empty DATA, allows trailers + finish.
+    h.server
+      .send_response(
+        s0,
+        &[(":status", "200"), ("content-length", "1000")][..],
+        true,
+      )
+      .unwrap();
+    assert_eq!(
+      h.server
+        .send_data_on(s0, crate::backend::copy_from_slice(b"x")),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+    h.server.send_trailers(s0, &[("x-tr", "ok")][..]).unwrap();
+    h.server.finish(s0).unwrap();
+    h.pump();
+    assert!(!h.client.is_failed());
+    assert!(!h.server.is_failed());
+    assert!(h.client.poll_transmit().is_none());
+
+    // Client receiving non-empty DATA on HEAD 200 fails with MessageError.
+    let s4 = StreamId::new(4);
+    h.client.open_request(s4, head_req).unwrap();
+    let _ = drain_transmits(&mut h.client);
+    let mut bad_head = request_headers_frame(&[(":status", "200"), ("content-length", "10")][..]);
+    bad_head.extend_from_slice(&data_header_only(1));
+    {
+      let mut f = h.client.handle_stream(s4, &bad_head, &mut sc).unwrap();
+      assert!(matches!(f.next(), Ok(Some(Frame::Response { .. }))));
+      assert_eq!(f.next().err(), Some(H3Error::MessageError));
+    }
+    assert!(!h.client.is_failed());
+  }
+
+  // 2) 204 and 304 responses: 0 DATA + FIN succeeds (even with inbound CL); non-empty DATA
+  //    or trailers fail with MessageError. Outbound 204 rejects CL; outbound 304 permits CL.
+  for status in ["204", "304"] {
+    let mut h = Harness::<General>::new();
+    h.exchange_settings();
+    let s0 = StreamId::new(0);
+    h.client.open_request(s0, &GET_REQUEST[..]).unwrap();
+    h.client.finish(s0).unwrap();
+    h.pump();
+
+    if status == "204" {
+      assert_eq!(
+        h.server
+          .send_response(s0, &[(":status", "204"), ("content-length", "0")][..], true),
+        Err(Error::Protocol(H3Error::MessageError))
+      );
+      h.server
+        .send_response(s0, &[(":status", "204")][..], true)
+        .unwrap();
+    } else {
+      h.server
+        .send_response(
+          s0,
+          &[(":status", "304"), ("content-length", "999")][..],
+          true,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+      h.server
+        .send_data_on(s0, crate::backend::copy_from_slice(b"a")),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+    assert_eq!(
+      h.server.send_trailers(s0, &[("x-tr", "1")][..]),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+    h.server.finish(s0).unwrap();
+    h.pump();
+    assert!(!h.client.is_failed());
+    assert!(!h.server.is_failed());
+
+    // Inbound trailers or non-empty DATA on 204/304 rejected with MessageError.
+    let s4 = StreamId::new(4);
+    h.client.open_request(s4, &GET_REQUEST[..]).unwrap();
+    let _ = drain_transmits(&mut h.client);
+    let mut with_tr = request_headers_frame(&[(":status", status), ("content-length", "5")][..]);
+    with_tr.extend_from_slice(&request_headers_frame(&[("x-tr", "1")][..]));
+    {
+      let mut f = h.client.handle_stream(s4, &with_tr, &mut sc).unwrap();
+      assert!(matches!(f.next(), Ok(Some(Frame::Response { .. }))));
+      assert_eq!(f.next().err(), Some(H3Error::MessageError));
+    }
+    assert!(!h.client.is_failed());
+
+    let s8 = StreamId::new(8);
+    h.client.open_request(s8, &GET_REQUEST[..]).unwrap();
+    let _ = drain_transmits(&mut h.client);
+    let mut with_data = request_headers_frame(&[(":status", status), ("content-length", "5")][..]);
+    with_data.extend_from_slice(&data_header_only(1));
+    {
+      let mut f = h.client.handle_stream(s8, &with_data, &mut sc).unwrap();
+      assert!(matches!(f.next(), Ok(Some(Frame::Response { .. }))));
+      assert_eq!(f.next().err(), Some(H3Error::MessageError));
+    }
+    assert!(!h.client.is_failed());
+  }
+
+  // 3) Accepted CONNECT vs refused CONNECT:
+  //    - Accepted 200: outbound CL refused; inbound CL ignored per RFC 9110 §9.3.6 and
+  //      arbitrary tunnel DATA (> CL) succeeds.
+  //    - Refused 403: Content-Length IS enforced on the error response!
+  {
+    let mut h = Harness::<General>::new();
+    h.exchange_settings();
+    let s0 = StreamId::new(0);
+    let conn_req: &[(&str, &str)] = &[(":method", "CONNECT"), (":authority", "tunnel.example:443")];
+    h.client.open_request(s0, conn_req).unwrap();
+    h.pump();
+
+    // Server cannot attach Content-Length to 200 CONNECT acceptance.
+    assert_eq!(
+      h.server
+        .send_response(s0, &[(":status", "200"), ("content-length", "5")][..], true),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+    h.server
+      .send_response(s0, &[(":status", "200")][..], true)
+      .unwrap();
+    h.server
+      .send_data_on(s0, crate::backend::copy_from_slice(b"tunnel-payload-bytes"))
+      .unwrap();
+    h.pump();
+    assert!(!h.client.is_failed());
+    assert!(!h.server.is_failed());
+
+    // Client receiving 200 + Content-Length: 2 (raw wire) on CONNECT ignores CL and accepts 10B DATA.
+    let s4 = StreamId::new(4);
+    h.client.open_request(s4, conn_req).unwrap();
+    let _ = drain_transmits(&mut h.client);
+    let mut wire = request_headers_frame(&[(":status", "200"), ("content-length", "2")][..]);
+    wire.extend_from_slice(&data_frame_bytes(b"0123456789"));
+    let mut got = Vec::new();
+    {
+      let mut f = h.client.handle_stream(s4, &wire, &mut sc).unwrap();
+      while let Some(frame) = f.next().unwrap() {
+        if let Frame::Data(d) = frame {
+          got.extend_from_slice(d);
+        }
+      }
+    }
+    assert_eq!(h.client.handle_stream_fin(s4), Ok(()));
+    assert_eq!(got, b"0123456789");
+    assert!(!h.client.is_failed());
+
+    // Refused CONNECT (403 with Content-Length: 6): NOT accepted, so short body fails at FIN!
+    let s8 = StreamId::new(8);
+    h.client.open_request(s8, conn_req).unwrap();
+    let _ = drain_transmits(&mut h.client);
+    let mut wire403 = request_headers_frame(&[(":status", "403"), ("content-length", "6")][..]);
+    wire403.extend_from_slice(&data_frame_bytes(b"no"));
+    {
+      let mut f = h.client.handle_stream(s8, &wire403, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+    assert_eq!(
+      h.client.handle_stream_fin(s8),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+    assert!(!h.client.is_failed());
+    assert_eq!(
+      h.client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s8,
+        code: H3Error::MessageError.code(),
+      })
+    );
+  }
+}
+
+#[test]
+fn drop_path_and_qpack_blocked_stream_enforce_content_length() {
+  let mut sc = [0u8; 4096];
+
+  // 1) Undrained `Frames` drop path: catches long DATA header, short trailers, and short FIN.
+  for case in ["drop_long", "drop_short_trailers", "drop_short_fin"] {
+    let mut h = general_client_after_open(StreamId::new(0));
+    let mut wire = request_headers_frame(&[(":status", "200"), ("content-length", "5")][..]);
+    match case {
+      "drop_long" => wire.extend_from_slice(&data_header_only(6)),
+      "drop_short_trailers" => {
+        wire.extend_from_slice(&data_frame_bytes(b"abc"));
+        wire.extend_from_slice(&request_headers_frame(&[("x-t", "1")][..]));
+      }
+      "drop_short_fin" => wire.extend_from_slice(&data_frame_bytes(b"abc")),
+      _ => unreachable!(),
+    }
+    {
+      let _undrained = h
+        .client
+        .handle_stream(StreamId::new(0), &wire, &mut sc)
+        .unwrap();
+    }
+    if case == "drop_short_fin" {
+      assert_eq!(
+        h.client.handle_stream_fin(StreamId::new(0)),
+        Err(Error::Protocol(H3Error::MessageError))
+      );
+    }
+    assert!(!h.client.is_failed(), "case={case}");
+    assert_eq!(
+      h.client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: StreamId::new(0),
+        code: H3Error::MessageError.code(),
+      }),
+      "drop path must reset stream with MessageError ({case})"
+    );
+  }
+
+  // 2) Stream blocked on dynamic QPACK in between: short FIN (refused `Blocked` first,
+  //    then judged after the unblock) & long DATA after unblock.
+  for overflow in [false, true] {
+    let mut client = Connection::<Client, General>::new();
+    let mut server = Connection::<Server, General>::new();
+    client.configure_qpack(4096, 4, 4096).unwrap();
+    server.configure_qpack(4096, 4, 4096).unwrap();
+    client.start().unwrap();
+    server.start().unwrap();
+
+    let (c_ctrl, c_enc, c_dec) = (StreamId::new(2), StreamId::new(6), StreamId::new(10));
+    let (s_ctrl, s_enc, s_dec) = (StreamId::new(3), StreamId::new(7), StreamId::new(11));
+    client.provide_stream(StreamRole::ControlOut, c_ctrl);
+    client.provide_stream(StreamRole::QpackEncOut, c_enc);
+    client.provide_stream(StreamRole::QpackDecOut, c_dec);
+    server.provide_stream(StreamRole::ControlOut, s_ctrl);
+    server.provide_stream(StreamRole::QpackEncOut, s_enc);
+    server.provide_stream(StreamRole::QpackDecOut, s_dec);
+
+    while let Some(tx) = client.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+        while f.next().unwrap().is_some() {}
+      }
+    }
+    while let Some(tx) = server.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        let mut f = client.handle_stream(sid, &b, &mut sc).unwrap();
+        while f.next().unwrap().is_some() {}
+      }
+    }
+
+    let sid = StreamId::new(0);
+    server.provide_stream(StreamRole::Request, sid);
+    let req: &[(&str, &str)] = &[
+      (":method", "POST"),
+      (":scheme", "https"),
+      (":authority", "qpack-cl.example"),
+      (":path", "/blocked"),
+      ("x-dyn-key", "dyn-val-1"),
+      ("content-length", "5"),
+    ];
+    client.open_request(sid, req).unwrap();
+    let mut held_enc = Vec::new();
+    let mut hdr_wire = Vec::new();
+    while let Some(tx) = client.poll_transmit() {
+      if let StreamKind::Existing(id) = tx.kind() {
+        for seg in tx.segments() {
+          if id == c_enc {
+            held_enc.extend_from_slice(seg);
+          } else if id == sid {
+            hdr_wire.extend_from_slice(seg);
+          }
+        }
+      }
+    }
+    assert!(!held_enc.is_empty());
+
+    // Coalesce blocked HEADERS with either short 3-byte DATA (+ FIN) or
+    // overflowing 6-byte DATA!
+    let mut wire = hdr_wire;
+    if overflow {
+      wire.extend_from_slice(&data_frame_bytes(b"123456"));
+    } else {
+      wire.extend_from_slice(&data_frame_bytes(b"123"));
+    }
+    {
+      let mut f = server.handle_stream(sid, &wire, &mut sc).unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    if !overflow {
+      assert_eq!(server.handle_stream_fin(sid), Err(Error::Blocked));
+    }
+    assert_eq!(server.qpack_blocked_streams(), 1);
+
+    // Deliver dynamic table insert -> Event::StreamUnblocked(sid).
+    {
+      let mut f = server.handle_stream(c_enc, &held_enc, &mut sc).unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert_eq!(server.poll_event(), Some(Event::StreamUnblocked(sid)));
+
+    // Replay: overflow fails before delivering any of the 6 bytes; short delivers its 3
+    // bytes and is refused at the FIN given after the replay.
+    let mut got_data = Vec::new();
+    let mut replay_err = None;
+    {
+      let mut f = server.handle_stream(sid, &[], &mut sc).unwrap();
+      loop {
+        match f.next() {
+          Ok(Some(Frame::Data(d))) => got_data.extend_from_slice(d),
+          Ok(Some(_)) => {}
+          Ok(None) => break,
+          Err(e) => {
+            replay_err = Some(e);
+            break;
+          }
+        }
+      }
+    }
+    if overflow {
+      assert_eq!(replay_err, Some(H3Error::MessageError));
+      assert!(got_data.is_empty());
+    } else {
+      assert_eq!(replay_err, None);
+      assert_eq!(got_data, b"123");
+      // The refused end is reported to the caller.
+      assert_eq!(
+        server.handle_stream_fin(sid),
+        Err(Error::Protocol(H3Error::MessageError))
+      );
+    }
+    assert!(!server.is_failed());
+    let mut saw_reset = false;
+    while let Some(tx) = server.poll_transmit() {
+      if tx.kind()
+        == (StreamKind::ResetStream {
+          id: sid,
+          code: H3Error::MessageError.code(),
+        })
+      {
+        saw_reset = true;
+      }
+    }
+    assert!(
+      saw_reset,
+      "blocked stream must reset with MessageError (overflow={overflow})"
+    );
+  }
+}
+
+#[test]
+fn outbound_content_length_refusals_for_requests_responses_and_pushed_responses() {
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+
+  // 1) Outbound request: duplicate/bad CL refused; short trailers/finish & long DATA refused.
+  let s0 = StreamId::new(0);
+  assert_eq!(
+    h.client.open_request(
+      s0,
+      &[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("content-length", "5"),
+        ("content-length", "5"),
+      ][..]
+    ),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  assert_eq!(
+    h.client.open_request(
+      s0,
+      &[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("content-length", "nope"),
+      ][..]
+    ),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  h.client
+    .open_request(
+      s0,
+      &[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "api.example"),
+        (":path", "/"),
+        ("content-length", "5"),
+      ][..],
+    )
+    .unwrap();
+  h.client
+    .send_data_on(s0, crate::backend::copy_from_slice(b"abc"))
+    .unwrap();
+  assert_eq!(
+    h.client
+      .send_data_on(s0, crate::backend::copy_from_slice(b"def")),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  assert_eq!(
+    h.client.send_trailers(s0, &[("x-t", "1")][..]),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  assert_eq!(
+    h.client.finish(s0),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  // Sending exact remaining 2 bytes succeeds, outbound CL in trailers refused, clean trailers + finish succeed.
+  h.client
+    .send_data_on(s0, crate::backend::copy_from_slice(b"de"))
+    .unwrap();
+  assert_eq!(
+    h.client.send_trailers(s0, &[("content-length", "5")][..]),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  h.client.send_trailers(s0, &[("x-t", "1")][..]).unwrap();
+  h.client.finish(s0).unwrap();
+  h.pump();
+
+  // 2) Outbound response: 1xx with CL refused; duplicate CL refused; long DATA & short finish refused.
+  assert_eq!(
+    h.server.send_response(
+      s0,
+      &[(":status", "103"), ("content-length", "0")][..],
+      false
+    ),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  assert_eq!(
+    h.server.send_response(
+      s0,
+      &[
+        (":status", "200"),
+        ("content-length", "4"),
+        ("content-length", "4")
+      ][..],
+      true
+    ),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  h.server
+    .send_response(s0, &[(":status", "200"), ("content-length", "4")][..], true)
+    .unwrap();
+  assert_eq!(
+    h.server.finish(s0),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  assert_eq!(
+    h.server
+      .send_data_on(s0, crate::backend::copy_from_slice(b"12345")),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  h.server
+    .send_data_on(s0, crate::backend::copy_from_slice(b"1234"))
+    .unwrap();
+  h.server.finish(s0).unwrap();
+  h.pump();
+  assert!(!h.client.is_failed());
+  assert!(!h.server.is_failed());
+
+  // 3) Outbound & inbound PUSHED responses (both GET with Content-Length AND HEAD exception).
+  h.client.set_max_push_id(3).unwrap();
+  let s4 = StreamId::new(4);
+  h.client.open_request(s4, &GET_REQUEST[..]).unwrap();
+  h.pump();
+
+  // Push 0: promised GET -> Content-Length: 4 enforced on server send AND client recv.
+  h.server
+    .send_push_promise(
+      s4,
+      0,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/app.js"),
+      ][..],
+    )
+    .unwrap();
+  // Push 1: promised HEAD -> bodiless pushed response exempt from Content-Length: 500!
+  h.server
+    .send_push_promise(
+      s4,
+      1,
+      &[
+        (":method", "HEAD"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/meta"),
+      ][..],
+    )
+    .unwrap();
+  h.pump();
+
+  let p0 = StreamId::new(15);
+  h.server.open_push_stream(p0, 0).unwrap();
+  h.server
+    .send_response(p0, &[(":status", "200"), ("content-length", "4")][..], true)
+    .unwrap();
+  assert_eq!(
+    h.server
+      .send_data_on(p0, crate::backend::copy_from_slice(b"12345")),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  assert_eq!(
+    h.server.finish(p0),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  h.server
+    .send_data_on(p0, crate::backend::copy_from_slice(b"1234"))
+    .unwrap();
+  h.server.finish(p0).unwrap();
+
+  let p1 = StreamId::new(19);
+  h.server.open_push_stream(p1, 1).unwrap();
+  h.server
+    .send_response(
+      p1,
+      &[(":status", "200"), ("content-length", "500")][..],
+      true,
+    )
+    .unwrap();
+  assert_eq!(
+    h.server
+      .send_data_on(p1, crate::backend::copy_from_slice(b"x")),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  h.server.finish(p1).unwrap();
+  // Deliver the server's push streams directly without Harness::flush calling
+  // `provide_stream(Request, push_sid)` on unidirectional server-uni streams.
+  let mut sc = [0u8; 2048];
+  while let Some(tx) = h.server.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let fin = tx.fin();
+      let mut flat = Vec::with_capacity(tx.len());
+      for seg in tx.segments() {
+        flat.extend_from_slice(seg);
+      }
+      {
+        let mut f = h.client.handle_stream(sid, &flat, &mut sc).unwrap();
+        while f.next().unwrap().is_some() {}
+      }
+      if fin {
+        let _ = h.client.handle_stream_fin(sid);
+      }
+    }
+  }
+  assert!(!h.client.is_failed());
+  assert!(!h.server.is_failed());
+}
+
+#[test]
+fn obs_text_field_values_roundtrip_static_and_dynamic_and_invalid_tokens_rejected() {
+  use crate::headers::HeaderField;
+
+  let mut sc = [0u8; 4096];
+  let obs_val: &[u8] = &[b'W', b'/', b'"', 0x80, 0x9f, 0xfe, 0xff, b'"'];
+
+  // 1) Static & dynamic round-trip with obs-text field values in both directions.
+  for dynamic in [false, true] {
+    let mut client = Connection::<Client, General>::new();
+    let mut server = Connection::<Server, General>::new();
+    if dynamic {
+      client.configure_qpack(4096, 4, 4096).unwrap();
+      server.configure_qpack(4096, 4, 4096).unwrap();
+    }
+    client.start().unwrap();
+    server.start().unwrap();
+
+    let (c_ctrl, c_enc, c_dec) = (StreamId::new(2), StreamId::new(6), StreamId::new(10));
+    let (s_ctrl, s_enc, s_dec) = (StreamId::new(3), StreamId::new(7), StreamId::new(11));
+    client.provide_stream(StreamRole::ControlOut, c_ctrl);
+    client.provide_stream(StreamRole::QpackEncOut, c_enc);
+    client.provide_stream(StreamRole::QpackDecOut, c_dec);
+    server.provide_stream(StreamRole::ControlOut, s_ctrl);
+    server.provide_stream(StreamRole::QpackEncOut, s_enc);
+    server.provide_stream(StreamRole::QpackDecOut, s_dec);
+
+    while let Some(tx) = client.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+        while f.next().unwrap().is_some() {}
+      }
+    }
+    while let Some(tx) = server.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        let mut f = client.handle_stream(sid, &b, &mut sc).unwrap();
+        while f.next().unwrap().is_some() {}
+      }
+    }
+
+    let sid = StreamId::new(0);
+    server.provide_stream(StreamRole::Request, sid);
+    let req = [
+      HeaderField::new(":method", b"GET"),
+      HeaderField::new(":scheme", b"https"),
+      HeaderField::new(":authority", b"obs.example"),
+      HeaderField::new(":path", b"/item"),
+      HeaderField::new("if-none-match", obs_val),
+    ];
+    client.open_request(sid, &req[..]).unwrap();
+
+    let mut got_req_obs = Vec::new();
+    while let Some(tx) = client.poll_transmit() {
+      if let StreamKind::Existing(id) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        let mut f = server.handle_stream(id, &b, &mut sc).unwrap();
+        while let Some(frame) = f.next().unwrap() {
+          if let Frame::Request(mut hs) = frame {
+            while let Some(p) = hs.next().unwrap() {
+              if p.name() == "if-none-match" {
+                got_req_obs = p.value().to_vec();
+              }
+            }
+          }
+        }
+      }
+    }
+    assert_eq!(got_req_obs, obs_val, "dynamic={dynamic}");
+
+    let resp: [(&str, &[u8]); 2] = [(":status", b"200"), ("etag", obs_val)];
+    server.send_response(sid, &resp[..], true).unwrap();
+    let mut got_resp_obs = Vec::new();
+    while let Some(tx) = server.poll_transmit() {
+      if let StreamKind::Existing(id) = tx.kind() {
+        let b = tx.bytes().to_vec();
+        let mut f = client.handle_stream(id, &b, &mut sc).unwrap();
+        while let Some(frame) = f.next().unwrap() {
+          if let Frame::Response {
+            interim: false,
+            mut headers,
+          } = frame
+          {
+            while let Some(p) = headers.next().unwrap() {
+              if p.name() == "etag" {
+                got_resp_obs = p.value().to_vec();
+              }
+            }
+          }
+        }
+      }
+    }
+    assert_eq!(got_resp_obs, obs_val, "dynamic={dynamic}");
+    assert!(!client.is_failed());
+    assert!(!server.is_failed());
+  }
+
+  // 2) Invalid field names (non-token, empty) and invalid field values (CTL, leading/trailing OWS) rejected.
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+  for bad in [
+    ("", b"ok".as_slice()),
+    ("bad name", b"ok".as_slice()),
+    ("x-ctl", b"a\r\nb".as_slice()),
+    ("x-nul", b"a\0b".as_slice()),
+    ("x-lead", b" ok".as_slice()),
+    ("x-trail", b"ok\t".as_slice()),
+  ] {
+    let req: [(&str, &[u8]); 4] = [
+      (":method", b"GET"),
+      (":scheme", b"https"),
+      (":path", b"/"),
+      bad,
+    ];
+    assert_eq!(
+      h.client.open_request(StreamId::new(0), &req[..]),
+      Err(Error::Protocol(H3Error::MessageError)),
+      "bad header {bad:?} must be refused"
+    );
+  }
+}
+
+mod qpack_loop_properties {
+  use super::*;
+  use crate::headers::HeaderField;
+  use proptest::prelude::*;
+  use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    string::String,
+    vec::Vec,
+  };
+
+  type ExpectedFields = Vec<(String, Vec<u8>, bool)>;
+
+  fn build_request_headers(seed_a: u8, seed_b: u8) -> ExpectedFields {
+    let methods: [&str; 2] = ["GET", "POST"];
+    let authorities: [&str; 2] = ["a.example", "b.example"];
+    let paths: [&str; 4] = ["/", "/items", "/search?q=1", "/assets/app.js"];
+    let dyn_names: [&str; 4] = ["x-dyn-a", "x-dyn-b", "x-dyn-c", "x-dyn-d"];
+    let long_val: Vec<u8> = std::vec![b'v'; 64];
+    let obs_val: Vec<u8> = std::vec![b'o', b'b', b's', 0x80, 0xfe, 0xff];
+
+    let mut out: ExpectedFields = Vec::with_capacity(8);
+    out.push((
+      String::from(":method"),
+      methods[usize::from(seed_a & 1)].as_bytes().to_vec(),
+      false,
+    ));
+    out.push((String::from(":scheme"), b"https".to_vec(), false));
+    out.push((
+      String::from(":authority"),
+      authorities[usize::from((seed_a >> 1) & 1)]
+        .as_bytes()
+        .to_vec(),
+      false,
+    ));
+    out.push((
+      String::from(":path"),
+      paths[usize::from((seed_a >> 2) & 3)].as_bytes().to_vec(),
+      false,
+    ));
+
+    let extra_count = usize::from(seed_b & 3) + 1;
+    for i in 0..extra_count {
+      let tag = seed_a.wrapping_add(seed_b.wrapping_mul(u8::try_from(i + 1).unwrap_or(1)));
+      match tag % 7 {
+        0 | 1 => {
+          let name = dyn_names[usize::from(tag >> 3) & 3];
+          let val = std::format!("val-{}", tag & 7).into_bytes();
+          out.push((String::from(name), val, false));
+        }
+        2 => {
+          let name = dyn_names[usize::from(tag >> 2) & 3];
+          out.push((String::from(name), long_val.clone(), false));
+        }
+        3 => {
+          out.push((
+            String::from("accept"),
+            b"application/octet-stream".to_vec(),
+            false,
+          ));
+        }
+        4 => {
+          out.push((
+            String::from("x-secret"),
+            std::format!("tok-{}", tag & 15).into_bytes(),
+            true,
+          ));
+        }
+        5 => {
+          let (name, val): (&str, &[u8]) = if (tag & 1) == 0 {
+            ("authorization", b"Bearer secret-token")
+          } else {
+            ("cookie", b"sid=42")
+          };
+          out.push((String::from(name), val.to_vec(), false));
+        }
+        _ => {
+          out.push((String::from("x-obs"), obs_val.clone(), false));
+        }
+      }
+    }
+    out
+  }
+
+  fn build_trailer_headers(seed: u8) -> ExpectedFields {
+    let mut out = Vec::with_capacity(2);
+    out.push((
+      String::from("x-trl"),
+      std::format!("t-{}", seed & 7).into_bytes(),
+      false,
+    ));
+    if (seed & 8) != 0 {
+      out.push((
+        String::from("x-secret"),
+        std::format!("sig-{}", seed & 3).into_bytes(),
+        true,
+      ));
+    } else if (seed & 16) != 0 {
+      out.push((String::from("x-obs"), std::vec![b'z', 0x81, 0xff], false));
+    }
+    out
+  }
+
+  fn expected_never_index(name: &str, explicit_ni: bool) -> bool {
+    explicit_ni
+      || matches!(
+        name,
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+      )
+  }
+
+  fn as_header_fields(fields: &ExpectedFields) -> Vec<HeaderField<'_>> {
+    fields
+      .iter()
+      .map(|(n, v, ni)| HeaderField::with_never_index(n.as_str(), v.as_slice(), *ni))
+      .collect()
+  }
+
+  struct LoopHarness {
+    client: StaticConnection<Client, General>,
+    server: StaticConnection<Server, General>,
+    c_ctrl: StreamId,
+    c_enc: StreamId,
+    c_dec: StreamId,
+    s_dec: StreamId,
+    net_c_enc: VecDeque<u8>,
+    net_s_dec: VecDeque<u8>,
+    net_c_req: BTreeMap<u64, VecDeque<u8>>,
+    net_c_fin: BTreeSet<u64>,
+    client_open_send: BTreeSet<u64>,
+    server_live: BTreeSet<u64>,
+    server_blocked: BTreeSet<u64>,
+    unblocked_queue: VecDeque<u64>,
+    dead: BTreeSet<u64>,
+    sent_req: BTreeMap<u64, ExpectedFields>,
+    sent_trl: BTreeMap<u64, ExpectedFields>,
+    decoded_req: BTreeMap<u64, ExpectedFields>,
+    decoded_trl: BTreeMap<u64, ExpectedFields>,
+    next_sid: u64,
+    client_unpolled_resets: usize,
+    server_unpolled_resets: usize,
+    sc: [u8; 4096],
+  }
+
+  impl LoopHarness {
+    fn new(table_cap: usize, max_blocked: u64, enc_cap: usize) -> Self {
+      let mut sc = [0u8; 4096];
+      let mut client = Connection::<Client, General>::new();
+      let mut server = Connection::<Server, General>::new();
+      client
+        .configure_qpack(table_cap, max_blocked, enc_cap)
+        .expect("client configure_qpack");
+      server
+        .configure_qpack(table_cap, max_blocked, enc_cap)
+        .expect("server configure_qpack");
+      client.start().expect("client start");
+      server.start().expect("server start");
+
+      let (c_ctrl, c_enc, c_dec) = (StreamId::new(2), StreamId::new(6), StreamId::new(10));
+      let (s_ctrl, s_enc, s_dec) = (StreamId::new(3), StreamId::new(7), StreamId::new(11));
+      client.provide_stream(StreamRole::ControlOut, c_ctrl);
+      client.provide_stream(StreamRole::QpackEncOut, c_enc);
+      client.provide_stream(StreamRole::QpackDecOut, c_dec);
+      server.provide_stream(StreamRole::ControlOut, s_ctrl);
+      server.provide_stream(StreamRole::QpackEncOut, s_enc);
+      server.provide_stream(StreamRole::QpackDecOut, s_dec);
+
+      while let Some(tx) = client.poll_transmit() {
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let mut flat = Vec::with_capacity(tx.len());
+          for seg in tx.segments() {
+            flat.extend_from_slice(seg);
+          }
+          let mut f = server
+            .handle_stream(sid, &flat, &mut sc)
+            .expect("client setup stream");
+          while f.next().expect("client setup frame").is_some() {}
+        }
+      }
+      while let Some(tx) = server.poll_transmit() {
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let mut flat = Vec::with_capacity(tx.len());
+          for seg in tx.segments() {
+            flat.extend_from_slice(seg);
+          }
+          let mut f = client
+            .handle_stream(sid, &flat, &mut sc)
+            .expect("server setup stream");
+          while f.next().expect("server setup frame").is_some() {}
+        }
+      }
+      assert!(!client.is_failed() && !server.is_failed());
+
+      Self {
+        client,
+        server,
+        c_ctrl,
+        c_enc,
+        c_dec,
+        s_dec,
+        net_c_enc: VecDeque::new(),
+        net_s_dec: VecDeque::new(),
+        net_c_req: BTreeMap::new(),
+        net_c_fin: BTreeSet::new(),
+        client_open_send: BTreeSet::new(),
+        server_live: BTreeSet::new(),
+        server_blocked: BTreeSet::new(),
+        unblocked_queue: VecDeque::new(),
+        dead: BTreeSet::new(),
+        sent_req: BTreeMap::new(),
+        sent_trl: BTreeMap::new(),
+        decoded_req: BTreeMap::new(),
+        decoded_trl: BTreeMap::new(),
+        next_sid: 0,
+        client_unpolled_resets: 0,
+        server_unpolled_resets: 0,
+        sc,
+      }
+    }
+
+    fn drain_server_events(&mut self) {
+      while let Some(ev) = self.server.poll_event() {
+        match ev {
+          Event::ConnError(e) => panic!("unexpected server ConnError: {e:?}"),
+          Event::StreamUnblocked(sid) => {
+            let id = sid.get();
+            self.server_blocked.remove(&id);
+            if !self.dead.contains(&id) {
+              self.unblocked_queue.push_back(id);
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+
+    fn drain_client_events(&mut self) {
+      while let Some(ev) = self.client.poll_event() {
+        if let Event::ConnError(e) = ev {
+          panic!("unexpected client ConnError: {e:?}");
+        }
+      }
+    }
+
+    fn feed_server_request(&mut self, sid_u64: u64, chunk: &[u8]) -> bool {
+      let sid = StreamId::new(sid_u64);
+      let consumed = match self.server.handle_stream(sid, chunk, &mut self.sc) {
+        Ok(mut frames) => {
+          while let Some(frame) = frames.next().expect("server request frame must decode") {
+            match frame {
+              Frame::Request(mut hs) => {
+                let mut got = Vec::new();
+                while let Some(p) = hs.next().expect("request header pair") {
+                  got.push((String::from(p.name()), p.value().to_vec(), p.never_index()));
+                }
+                self.decoded_req.insert(sid_u64, got);
+              }
+              Frame::Trailers(mut hs) => {
+                let mut got = Vec::new();
+                while let Some(p) = hs.next().expect("trailer header pair") {
+                  got.push((String::from(p.name()), p.value().to_vec(), p.never_index()));
+                }
+                self.decoded_trl.insert(sid_u64, got);
+              }
+              Frame::Data(_) => {}
+              _ => panic!("unexpected frame variant on server request stream"),
+            }
+          }
+          true
+        }
+        Err(Error::Blocked) => {
+          self.server_blocked.insert(sid_u64);
+          false
+        }
+        Err(e) => panic!("unexpected server handle_stream error on stream {sid_u64}: {e:?}"),
+      };
+      self.drain_server_events();
+      consumed
+    }
+
+    fn poll_client(&mut self, partial: Option<u8>) -> bool {
+      let Some(tx) = self.client.poll_transmit() else {
+        return false;
+      };
+      let kind = tx.kind();
+      let fin = tx.fin();
+      let mut flat = Vec::with_capacity(tx.len());
+      for seg in tx.segments() {
+        flat.extend_from_slice(seg);
+      }
+      match kind {
+        StreamKind::Existing(sid) => {
+          let (take, explicit_consume) = match partial {
+            Some(sel) if !flat.is_empty() => {
+              let mode = usize::from(sel) % (flat.len() + 2);
+              if mode == flat.len() + 1 {
+                (flat.len(), false)
+              } else {
+                (mode, true)
+              }
+            }
+            _ => (flat.len(), !flat.is_empty()),
+          };
+          if sid == self.c_enc {
+            self.net_c_enc.extend(&flat[..take]);
+          } else if sid != self.c_ctrl && sid != self.c_dec && !self.dead.contains(&sid.get()) {
+            self
+              .net_c_req
+              .entry(sid.get())
+              .or_default()
+              .extend(&flat[..take]);
+            if take == flat.len() && fin {
+              self.net_c_fin.insert(sid.get());
+            }
+          }
+          if explicit_consume {
+            self.client.consume_transmit(take);
+          }
+        }
+        StreamKind::ResetStream { id, code } => {
+          self.client_unpolled_resets = self.client_unpolled_resets.saturating_sub(1);
+          let id_u64 = id.get();
+          self.dead.insert(id_u64);
+          self.net_c_req.remove(&id_u64);
+          self.net_c_fin.remove(&id_u64);
+          self.server_blocked.remove(&id_u64);
+          if self.server_live.remove(&id_u64) {
+            self.server.handle_stream_reset(id, code);
+            self.drain_server_events();
+          }
+        }
+        StreamKind::StopSending { .. } => {}
+        other => panic!("unexpected client transmit kind: {other:?}"),
+      }
+      self.drain_client_events();
+      true
+    }
+
+    fn poll_server(&mut self, partial: Option<u8>) -> bool {
+      let Some(tx) = self.server.poll_transmit() else {
+        return false;
+      };
+      let kind = tx.kind();
+      let mut flat = Vec::with_capacity(tx.len());
+      for seg in tx.segments() {
+        flat.extend_from_slice(seg);
+      }
+      match kind {
+        StreamKind::Existing(sid) => {
+          let (take, explicit_consume) = match partial {
+            Some(sel) if !flat.is_empty() => {
+              let mode = usize::from(sel) % (flat.len() + 2);
+              if mode == flat.len() + 1 {
+                (flat.len(), false)
+              } else {
+                (mode, true)
+              }
+            }
+            _ => (flat.len(), !flat.is_empty()),
+          };
+          if sid == self.s_dec {
+            self.net_s_dec.extend(&flat[..take]);
+          }
+          if explicit_consume {
+            self.server.consume_transmit(take);
+          }
+        }
+        StreamKind::ResetStream { id, code } => {
+          self.server_unpolled_resets = self.server_unpolled_resets.saturating_sub(1);
+          self.dead.insert(id.get());
+          self.client_open_send.remove(&id.get());
+          self.client.handle_stream_reset(id, code);
+          self.drain_client_events();
+        }
+        StreamKind::StopSending { .. } => {}
+        other => panic!("unexpected server transmit kind: {other:?}"),
+      }
+      true
+    }
+
+    fn step(&mut self, op: u8, a: u8, b: u8) {
+      match op % 10 {
+        0..=2 => {
+          if self.sent_req.len() < 16 {
+            let sid_u64 = self.next_sid;
+            let sid = StreamId::new(sid_u64);
+            let fields = build_request_headers(a, b);
+            let hf = as_header_fields(&fields);
+            match self.client.open_request(sid, &hf[..]) {
+              Ok(()) => {
+                self.next_sid += 4;
+                self.server.provide_stream(StreamRole::Request, sid);
+                self.sent_req.insert(sid_u64, fields);
+                self.client_open_send.insert(sid_u64);
+                self.server_live.insert(sid_u64);
+              }
+              Err(Error::WouldBlock) => {}
+              Err(e) => panic!("unexpected open_request error: {e:?}"),
+            }
+          }
+        }
+        3 => {
+          if !self.client_open_send.is_empty() {
+            let idx = usize::from(a) % self.client_open_send.len();
+            let sid_u64 = *self.client_open_send.iter().nth(idx).unwrap();
+            let sid = StreamId::new(sid_u64);
+            if (b & 1) == 0 {
+              let _ = self
+                .client
+                .send_data_on(sid, crate::backend::copy_from_slice(b"body"));
+            } else {
+              let trl = build_trailer_headers(b);
+              let hf = as_header_fields(&trl);
+              match self.client.send_trailers(sid, &hf[..]) {
+                Ok(()) => {
+                  self.sent_trl.insert(sid_u64, trl);
+                  self.client_open_send.remove(&sid_u64);
+                  let _ = self.client.finish(sid);
+                }
+                Err(Error::WouldBlock) => {}
+                Err(e) => panic!("unexpected send_trailers error: {e:?}"),
+              }
+            }
+          }
+        }
+        4 | 5 => {
+          let _ = self.poll_client(Some(a));
+        }
+        6 => {
+          if !self.net_c_enc.is_empty() {
+            let k = (usize::from(a) % self.net_c_enc.len()) + 1;
+            let chunk: Vec<u8> = self.net_c_enc.drain(..k).collect();
+            {
+              let mut f = self
+                .server
+                .handle_stream(self.c_enc, &chunk, &mut self.sc)
+                .expect("server QpackEncIn must succeed");
+              while f.next().expect("server QpackEncIn frame").is_some() {}
+            }
+            self.drain_server_events();
+          }
+        }
+        7 => {
+          if let Some(sid_u64) = self.unblocked_queue.pop_front() {
+            if !self.dead.contains(&sid_u64) && self.server_live.contains(&sid_u64) {
+              let _ = self.feed_server_request(sid_u64, &[]);
+            }
+          } else {
+            let ready: Vec<u64> = self
+              .net_c_req
+              .iter()
+              .filter(|(id, buf)| {
+                !buf.is_empty() && !self.dead.contains(*id) && !self.server_blocked.contains(*id)
+              })
+              .map(|(&id, _)| id)
+              .collect();
+            if !ready.is_empty() {
+              let sid_u64 = ready[usize::from(a) % ready.len()];
+              let len = self.net_c_req.get(&sid_u64).map_or(0, VecDeque::len);
+              let k = (usize::from(b) % len) + 1;
+              let chunk: Vec<u8> = self
+                .net_c_req
+                .get(&sid_u64)
+                .unwrap()
+                .iter()
+                .take(k)
+                .copied()
+                .collect();
+              if self.feed_server_request(sid_u64, &chunk)
+                && let Some(q) = self.net_c_req.get_mut(&sid_u64)
+              {
+                q.drain(..k);
+              }
+            } else if let Some(&sid_u64) = self.net_c_fin.iter().find(|&&id| {
+              !self.dead.contains(&id)
+                && self.server_live.contains(&id)
+                && self.net_c_req.get(&id).is_none_or(VecDeque::is_empty)
+            }) {
+              // A FIN behind a blocked head is not taken: keep it for after the unblock.
+              if self.server.handle_stream_fin(StreamId::new(sid_u64)) != Err(Error::Blocked) {
+                self.net_c_fin.remove(&sid_u64);
+              }
+              self.drain_server_events();
+            }
+          }
+        }
+        8 => {
+          let _ = self.poll_server(Some(a));
+          if !self.net_s_dec.is_empty() {
+            let k = (usize::from(b) % self.net_s_dec.len()) + 1;
+            let chunk: Vec<u8> = self.net_s_dec.drain(..k).collect();
+            {
+              let mut f = self
+                .client
+                .handle_stream(self.s_dec, &chunk, &mut self.sc)
+                .expect("client QpackDecIn must succeed");
+              while f.next().expect("client QpackDecIn frame").is_some() {}
+            }
+            self.drain_client_events();
+          }
+        }
+        _ => {
+          if self.client_unpolled_resets + self.server_unpolled_resets < 2 {
+            if (b & 1) == 0 && !self.client_open_send.is_empty() {
+              let idx = usize::from(a) % self.client_open_send.len();
+              let sid_u64 = *self.client_open_send.iter().nth(idx).unwrap();
+              self.client_open_send.remove(&sid_u64);
+              self.dead.insert(sid_u64);
+              self
+                .client
+                .reset_stream(StreamId::new(sid_u64), H3Error::RequestCancelled.code());
+              self.client_unpolled_resets += 1;
+              self.drain_client_events();
+            } else if !self.server_live.is_empty() {
+              let idx = usize::from(a) % self.server_live.len();
+              let sid_u64 = *self.server_live.iter().nth(idx).unwrap();
+              self.server_live.remove(&sid_u64);
+              self.server_blocked.remove(&sid_u64);
+              self.client_open_send.remove(&sid_u64);
+              self.net_c_req.remove(&sid_u64);
+              self.net_c_fin.remove(&sid_u64);
+              self.dead.insert(sid_u64);
+              self
+                .server
+                .reset_stream(StreamId::new(sid_u64), H3Error::RequestCancelled.code());
+              self.server_unpolled_resets += 1;
+              self.drain_server_events();
+            }
+          }
+        }
+      }
+      assert!(!self.client.is_failed(), "client failed during loop");
+      assert!(!self.server.is_failed(), "server failed during loop");
+    }
+
+    fn quiesce_and_verify(&mut self) {
+      for _ in 0..4000 {
+        let mut progress = false;
+        while self.poll_client(None) {
+          progress = true;
+        }
+        while self.poll_server(None) {
+          progress = true;
+        }
+        if !self.net_c_enc.is_empty() {
+          let chunk: Vec<u8> = self.net_c_enc.drain(..).collect();
+          {
+            let mut f = self
+              .server
+              .handle_stream(self.c_enc, &chunk, &mut self.sc)
+              .expect("quiesce QpackEncIn");
+            while f.next().expect("quiesce QpackEncIn frame").is_some() {}
+          }
+          self.drain_server_events();
+          progress = true;
+        }
+        while let Some(sid_u64) = self.unblocked_queue.pop_front() {
+          if !self.dead.contains(&sid_u64) && self.server_live.contains(&sid_u64) {
+            let _ = self.feed_server_request(sid_u64, &[]);
+            progress = true;
+          }
+        }
+        let sids: Vec<u64> = self.net_c_req.keys().copied().collect();
+        for sid_u64 in sids {
+          if self.dead.contains(&sid_u64) || self.server_blocked.contains(&sid_u64) {
+            continue;
+          }
+          let chunk: Vec<u8> = self
+            .net_c_req
+            .get(&sid_u64)
+            .map(|q| q.iter().copied().collect())
+            .unwrap_or_default();
+          if chunk.is_empty() {
+            continue;
+          }
+          if self.feed_server_request(sid_u64, &chunk) {
+            if let Some(q) = self.net_c_req.get_mut(&sid_u64) {
+              q.clear();
+            }
+            progress = true;
+          }
+        }
+        let fins: Vec<u64> = self.net_c_fin.iter().copied().collect();
+        for sid_u64 in fins {
+          if !self.dead.contains(&sid_u64)
+            && self.server_live.contains(&sid_u64)
+            && self.net_c_req.get(&sid_u64).is_none_or(VecDeque::is_empty)
+            && self.server.handle_stream_fin(StreamId::new(sid_u64)) != Err(Error::Blocked)
+          {
+            self.net_c_fin.remove(&sid_u64);
+            self.drain_server_events();
+            progress = true;
+          }
+        }
+        if !self.net_s_dec.is_empty() {
+          let chunk: Vec<u8> = self.net_s_dec.drain(..).collect();
+          {
+            let mut f = self
+              .client
+              .handle_stream(self.s_dec, &chunk, &mut self.sc)
+              .expect("quiesce QpackDecIn");
+            while f.next().expect("quiesce QpackDecIn frame").is_some() {}
+          }
+          self.drain_client_events();
+          progress = true;
+        }
+        if !progress {
+          break;
+        }
+      }
+
+      assert!(!self.client.is_failed(), "client failed after quiescence");
+      assert!(!self.server.is_failed(), "server failed after quiescence");
+      assert_eq!(
+        self.server.qpack_blocked_streams(),
+        0,
+        "no blocked streams may remain after quiescence"
+      );
+
+      for (sid, expected) in &self.sent_req {
+        if self.dead.contains(sid) {
+          continue;
+        }
+        let got = self
+          .decoded_req
+          .get(sid)
+          .unwrap_or_else(|| panic!("non-reset request {sid} was never decoded"));
+        assert_eq!(got.len(), expected.len(), "request {sid} field count");
+        for ((gn, gv, gni), (en, ev, eni)) in got.iter().zip(expected.iter()) {
+          assert_eq!(gn, en, "request {sid} field name");
+          assert_eq!(gv, ev, "request {sid} field value");
+          if expected_never_index(en, *eni) {
+            assert!(
+              *gni,
+              "request {sid} sensitive/never-indexed field {en} lost N=1"
+            );
+          }
+        }
+      }
+      for (sid, expected) in &self.sent_trl {
+        if self.dead.contains(sid) {
+          continue;
+        }
+        let got = self
+          .decoded_trl
+          .get(sid)
+          .unwrap_or_else(|| panic!("non-reset trailers on {sid} were never decoded"));
+        assert_eq!(got.len(), expected.len(), "trailers {sid} field count");
+        for ((gn, gv, gni), (en, ev, eni)) in got.iter().zip(expected.iter()) {
+          assert_eq!(gn, en, "trailers {sid} field name");
+          assert_eq!(gv, ev, "trailers {sid} field value");
+          if expected_never_index(en, *eni) {
+            assert!(
+              *gni,
+              "trailers {sid} sensitive/never-indexed field {en} lost N=1"
+            );
+          }
+        }
+      }
+
+      let enc = self
+        .client
+        .qpack_encoder_table()
+        .expect("client dynamic encoder table");
+      let dec = self
+        .server
+        .qpack_decoder_table()
+        .expect("server dynamic decoder table");
+      assert_eq!(
+        enc.total_refs(),
+        0,
+        "leaked encoder dynamic-table references after quiescence"
+      );
+      assert_eq!(
+        enc.insert_count(),
+        dec.insert_count(),
+        "encoder and decoder insert counts diverged"
+      );
+      assert_eq!(
+        enc.known_received_count(),
+        enc.insert_count(),
+        "known_received_count did not catch up to insert_count"
+      );
+      let enc_snap = enc.entries_snapshot();
+      let dec_snap = dec.entries_snapshot();
+      assert_eq!(
+        enc_snap, dec_snap,
+        "encoder and decoder live tables diverged"
+      );
+      for (name, _) in &enc_snap {
+        assert!(
+          name != b"authorization" && name != b"cookie" && name != b"x-secret",
+          "sensitive or never-indexed header entered dynamic table: {:?}",
+          core::str::from_utf8(name)
+        );
+      }
+    }
+  }
+
+  fn run_qpack_loop_schedule(
+    table_cap: usize,
+    max_blocked: u64,
+    enc_cap: usize,
+    steps: &[(u8, u8, u8)],
+  ) {
+    let mut h = LoopHarness::new(table_cap, max_blocked, enc_cap);
+    for &(op, a, b) in steps {
+      h.step(op, a, b);
+    }
+    h.quiesce_and_verify();
+  }
+
+  #[test]
+  fn deterministic_qpack_loop_stress() {
+    let seed_count: u64 = if cfg!(miri) { 2 } else { 48 };
+    let step_count: usize = if cfg!(miri) { 12 } else { 48 };
+    for seed in 0..seed_count {
+      let mut state = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+      let mut next_u8 = || -> u8 {
+        state = state
+          .wrapping_mul(6_364_136_223_846_793_005)
+          .wrapping_add(1_442_695_040_888_963_407);
+        u8::try_from((state >> 33) & 0xff).unwrap_or(0)
+      };
+      let table_cap = 128 + usize::from(next_u8() & 0x7f) * 3;
+      let max_blocked = u64::from(next_u8() % 6);
+      let enc_cap = match next_u8() % 3 {
+        0 => 0,
+        1 => table_cap / 2,
+        _ => table_cap,
+      };
+      let mut steps = Vec::with_capacity(step_count);
+      for _ in 0..step_count {
+        steps.push((next_u8(), next_u8(), next_u8()));
+      }
+      run_qpack_loop_schedule(table_cap, max_blocked, enc_cap, &steps);
+    }
+  }
+
+  proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 32 }))]
+
+    #[test]
+    fn qpack_encoder_decoder_connection_loop(
+      table_cap in 128usize..=512usize,
+      max_blocked in 0u64..=6u64,
+      enc_mode in 0u8..=2u8,
+      steps in proptest::collection::vec((any::<u8>(), any::<u8>(), any::<u8>()), 1..=(if cfg!(miri) { 12 } else { 40 })),
+    ) {
+      let enc_cap = match enc_mode {
+        0 => 0,
+        1 => table_cap / 2,
+        _ => table_cap,
+      };
+      run_qpack_loop_schedule(table_cap, max_blocked, enc_cap, &steps);
+    }
+  }
+}
+
+// A refused end of stream is visible: `handle_stream_fin` answers whether the message
+// was whole, takes nothing while QPACK blocks the stream, and still records the
+// connection error of a FIN that cuts a frame.
+
+/// A client with dynamic QPACK and push enabled up to 8 that has read the server's
+/// control SETTINGS (stream 3) and encoder stream preamble (stream 7).
+fn fin_verdict_dynamic_client() -> StaticConnection<Client, General> {
+  let mut c = Connection::<Client, General>::new();
+  c.configure_qpack(4096, 4, 4096).unwrap();
+  c.start().unwrap();
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  c.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+  c.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+  drain_transmits(&mut c);
+  c.set_max_push_id(8).unwrap();
+  drain_transmits(&mut c);
+  let mut sc = [0u8; 256];
+  let _ = c
+    .handle_stream(StreamId::new(3), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let _ = c.handle_stream(StreamId::new(7), &[0x02], &mut sc).unwrap();
+  c
+}
+
+/// A server with dynamic QPACK that has read the client's control SETTINGS (stream
+/// 2) and encoder stream preamble (stream 6), with request stream 0 registered.
+fn fin_verdict_dynamic_server() -> StaticConnection<Server, General> {
+  let mut s = Connection::<Server, General>::new();
+  s.configure_qpack(4096, 4, 4096).unwrap();
+  s.start().unwrap();
+  s.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  s.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+  s.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+  drain_transmits(&mut s);
+  let mut sc = [0u8; 256];
+  let _ = s
+    .handle_stream(StreamId::new(2), &[0x00, 0x04, 0x00], &mut sc)
+    .unwrap();
+  let _ = s.handle_stream(StreamId::new(6), &[0x02], &mut sc).unwrap();
+  s.provide_stream(StreamRole::Request, StreamId::new(0));
+  s
+}
+
+/// The encoder-stream bytes that insert `content-length: 5` as dynamic entry 0.
+fn fin_verdict_insert_content_length() -> Vec<u8> {
+  let mut enc = Vec::new();
+  qpack::push_set_capacity(&mut enc, 4096).unwrap();
+  qpack::push_insert_literal(&mut enc, b"content-length", b"5").unwrap();
+  enc
+}
+
+/// Polls events until `Event::StreamUnblocked(id)`.
+fn fin_verdict_await_unblocked<Ro: Role>(c: &mut StaticConnection<Ro, General>, id: StreamId) {
+  for _ in 0..64 {
+    match c.poll_event() {
+      Some(Event::StreamUnblocked(sid)) if sid == id => return,
+      Some(_) => {}
+      None => break,
+    }
+  }
+  panic!("no StreamUnblocked({id:?})");
+}
+
+/// Feeds `wire` (a final head referencing the not-yet-inserted dynamic entry
+/// `content-length: 5`, then `body`) on client stream `id`, gives the FIN while the head
+/// is blocked, unblocks it, replays it, and returns the verdict of the FIN given again.
+fn fin_verdict_blocked_client_end(push: bool, body: &[u8]) -> Result<(), Error> {
+  let mut c = fin_verdict_dynamic_client();
+  let mut sc = [0u8; 512];
+  // RIC 1, Base 1, `:status: 200` (static 25), dynamic relative index 0.
+  let head = headers_frame_from_qpack(&[0x02, 0x00, 0xd9, 0x80]);
+  let (id, mut wire) = if push {
+    (StreamId::new(15), std::vec![0x01u8, 0x00])
+  } else {
+    let s0 = StreamId::new(0);
+    c.open_request(s0, &GET_REQUEST[..]).unwrap();
+    drain_transmits(&mut c);
+    (s0, Vec::new())
+  };
+  wire.extend_from_slice(&head);
+  wire.extend_from_slice(&data_frame_bytes(body));
+  {
+    let mut f = c.handle_stream(id, &wire, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  // Blocked: the FIN is not taken, and asking again changes nothing.
+  assert_eq!(c.handle_stream_fin(id), Err(Error::Blocked));
+  assert_eq!(c.handle_stream_fin(id), Err(Error::Blocked));
+  assert_eq!(c.qpack_blocked_streams(), 1);
+  let enc = fin_verdict_insert_content_length();
+  let _ = c.handle_stream(StreamId::new(7), &enc, &mut sc).unwrap();
+  fin_verdict_await_unblocked(&mut c, id);
+  let mut got = Vec::new();
+  {
+    let mut f = c.handle_stream(id, &[], &mut sc).unwrap();
+    assert!(matches!(
+      f.next().unwrap(),
+      Some(Frame::Response { interim: false, .. })
+    ));
+    while let Some(frame) = f.next().unwrap() {
+      if let Frame::Data(d) = frame {
+        got.extend_from_slice(d);
+      }
+    }
+  }
+  assert_eq!(got, body);
+  let verdict = c.handle_stream_fin(id);
+  assert!(!c.is_failed());
+  verdict
+}
+
+/// The server twin of [`fin_verdict_blocked_client_end`] on request stream 0.
+fn fin_verdict_blocked_server_end(body: &[u8]) -> Result<(), Error> {
+  let mut s = fin_verdict_dynamic_server();
+  let mut sc = [0u8; 512];
+  let s0 = StreamId::new(0);
+  // RIC 1, Base 1: `:method: POST`, `:scheme: https`, `:path: /`, `:authority: a`,
+  // then dynamic relative index 0.
+  let mut wire = headers_frame_from_qpack(&[0x02, 0x00, 0xd4, 0xd7, 0xc1, 0x50, 0x01, b'a', 0x80]);
+  wire.extend_from_slice(&data_frame_bytes(body));
+  {
+    let mut f = s.handle_stream(s0, &wire, &mut sc).unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(s.handle_stream_fin(s0), Err(Error::Blocked));
+  assert_eq!(s.qpack_blocked_streams(), 1);
+  let enc = fin_verdict_insert_content_length();
+  let _ = s.handle_stream(StreamId::new(6), &enc, &mut sc).unwrap();
+  fin_verdict_await_unblocked(&mut s, s0);
+  let mut got = Vec::new();
+  {
+    let mut f = s.handle_stream(s0, &[], &mut sc).unwrap();
+    assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
+    while let Some(frame) = f.next().unwrap() {
+      if let Frame::Data(d) = frame {
+        got.extend_from_slice(d);
+      }
+    }
+  }
+  assert_eq!(got, body);
+  let verdict = s.handle_stream_fin(s0);
+  assert!(!s.is_failed());
+  verdict
+}
+
+#[test]
+fn fin_verdict_behind_a_blocked_head_is_blocked_then_judged_on_both_roles() {
+  let short = Err(Error::Protocol(H3Error::MessageError));
+  // Client request stream and client push stream: 3 of 5 body bytes, then all 5.
+  assert_eq!(fin_verdict_blocked_client_end(false, b"abc"), short);
+  assert_eq!(fin_verdict_blocked_client_end(false, b"abcde"), Ok(()));
+  assert_eq!(fin_verdict_blocked_client_end(true, b"abc"), short);
+  assert_eq!(fin_verdict_blocked_client_end(true, b"abcde"), Ok(()));
+  // Server request stream.
+  assert_eq!(fin_verdict_blocked_server_end(b"abc"), short);
+  assert_eq!(fin_verdict_blocked_server_end(b"abcde"), Ok(()));
+}
+
+/// A client with push enabled up to 8 and request stream 0 open.
+fn fin_verdict_push_client() -> StaticConnection<Client, General> {
+  let (mut c, _s) = setup_general_pair_for_push();
+  c.set_max_push_id(8).unwrap();
+  drain_transmits(&mut c);
+  c.open_request(StreamId::new(0), &GET_REQUEST[..]).unwrap();
+  drain_transmits(&mut c);
+  c
+}
+
+/// Feeds `wire` on client stream `id` (a request stream, or a push stream whose
+/// stream header `wire` carries), drains every frame, and returns the FIN verdict.
+fn fin_verdict_after<Ro: Role>(
+  c: &mut StaticConnection<Ro, General>,
+  id: StreamId,
+  wire: &[u8],
+) -> Result<(), Error> {
+  let mut sc = [0u8; 512];
+  {
+    let mut f = c.handle_stream(id, wire, &mut sc).unwrap();
+    while f.next().unwrap().is_some() {}
+  }
+  c.handle_stream_fin(id)
+}
+
+#[test]
+fn fin_verdict_on_client_request_and_push_streams() {
+  let s0 = StreamId::new(0);
+  let short = Err(Error::Protocol(H3Error::MessageError));
+  let mut head_cl5 = request_headers_frame(&[(":status", "200"), ("content-length", "5")][..]);
+  let mut short_body = head_cl5.clone();
+  short_body.extend_from_slice(&data_frame_bytes(b"abc"));
+  head_cl5.extend_from_slice(&data_frame_bytes(b"abcde"));
+  let interim_only = request_headers_frame(&[(":status", "100")][..]);
+
+  // Request stream: a short body and a 1xx-only end are refused (and the stream is
+  // reset with H3_MESSAGE_ERROR); a whole message is `Ok(())`.
+  let mut h = general_client_after_open(s0);
+  assert_eq!(fin_verdict_after(&mut h.client, s0, &short_body), short);
+  assert_eq!(
+    h.client.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::MessageError.code(),
+    })
+  );
+  // A FIN given again on the reset stream: its message can no longer be vouched for.
+  assert_eq!(h.client.handle_stream_fin(s0), Err(Error::Closed));
+  let mut h = general_client_after_open(s0);
+  assert_eq!(fin_verdict_after(&mut h.client, s0, &interim_only), short);
+  let mut h = general_client_after_open(s0);
+  assert_eq!(fin_verdict_after(&mut h.client, s0, &head_cl5), Ok(()));
+  assert!(!h.client.is_failed());
+  // A second FIN after an accepted one keeps the verdict or names the spent stream.
+  assert!(matches!(
+    h.client.handle_stream_fin(s0),
+    Ok(()) | Err(Error::Closed)
+  ));
+
+  // Client push stream (push ID 0, promise not here yet): the same verdicts, and a
+  // refused end sends no STOP_SENDING (the server already ended the stream).
+  let push = |n: u8, body: &[u8]| {
+    let mut wire = std::vec![0x01u8, n];
+    wire.extend_from_slice(body);
+    wire
+  };
+  let ps = StreamId::new(15);
+  let mut c = fin_verdict_push_client();
+  assert_eq!(fin_verdict_after(&mut c, ps, &push(0, &short_body)), short);
+  while let Some(tx) = c.poll_transmit() {
+    assert!(!matches!(tx.kind(), StreamKind::StopSending { id, .. } if id == ps));
+  }
+  assert!(!c.is_failed());
+  let mut c = fin_verdict_push_client();
+  assert_eq!(
+    fin_verdict_after(&mut c, ps, &push(0, &interim_only)),
+    short
+  );
+  let mut c = fin_verdict_push_client();
+  assert_eq!(fin_verdict_after(&mut c, ps, &push(0, &head_cl5)), Ok(()));
+  assert!(!c.is_failed());
+
+  // A failed connection answers `Closed` on every stream, request and push alike.
+  let mut c = fin_verdict_push_client();
+  {
+    let wire = push(0, &head_cl5);
+    let mut sc = [0u8; 512];
+    let mut f = c.handle_stream(ps, &wire, &mut sc).unwrap();
+    while f.next().unwrap().is_some() {}
+  }
+  assert_eq!(
+    c.handle_stream_fin(StreamId::new(3)),
+    Err(Error::Protocol(H3Error::ClosedCriticalStream))
+  );
+  assert!(c.is_failed());
+  assert_eq!(c.handle_stream_fin(ps), Err(Error::Closed));
+  assert_eq!(c.handle_stream_fin(s0), Err(Error::Closed));
+
+  // A FIN that cuts a frame is a connection error, and the caller is told so.
+  let mut h = general_client_after_open(s0);
+  let cut = &head_cl5[..head_cl5.len() - 2];
+  assert_eq!(
+    fin_verdict_after(&mut h.client, s0, cut),
+    Err(Error::Protocol(H3Error::FrameError))
+  );
+  assert!(h.client.is_failed());
+}
+
+#[test]
+fn fin_verdict_on_server_request_streams() {
+  let s0 = StreamId::new(0);
+  let post = |cl: &str, body: &[u8]| {
+    let mut wire = request_headers_frame(
+      &[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "api.example"),
+        (":path", "/upload"),
+        ("content-length", cl),
+      ][..],
+    );
+    wire.extend_from_slice(&data_frame_bytes(body));
+    wire
+  };
+
+  // A short body.
+  let mut s = general_server_handshaking_with_peer_settings();
+  assert_eq!(
+    fin_verdict_after(&mut s, s0, &post("4", b"ab")),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+  assert!(!s.is_failed());
+  // No head at all.
+  let mut s = general_server_handshaking_with_peer_settings();
+  assert_eq!(
+    s.handle_stream_fin(s0),
+    Err(Error::Protocol(H3Error::RequestIncomplete))
+  );
+  assert!(!s.is_failed());
+  // A whole message.
+  let mut s = general_server_handshaking_with_peer_settings();
+  assert_eq!(fin_verdict_after(&mut s, s0, &post("4", b"abcd")), Ok(()));
+  assert!(!s.is_failed());
+  // A message a dropped iterator already found bad (DATA past Content-Length): the
+  // stream was reset, and its FIN answers `Closed`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  {
+    let wire = post("2", b"abc");
+    let mut sc = [0u8; 512];
+    let _undrained = s.handle_stream(s0, &wire, &mut sc).unwrap();
+  }
+  assert_eq!(s.handle_stream_fin(s0), Err(Error::Closed));
+  assert!(!s.is_failed());
+  // A failed connection.
+  let mut s = general_server_handshaking_with_peer_settings();
+  {
+    let wire = post("4", b"abcd");
+    let mut sc = [0u8; 512];
+    let mut f = s.handle_stream(s0, &wire, &mut sc).unwrap();
+    while f.next().unwrap().is_some() {}
+  }
+  assert_eq!(
+    s.handle_stream_fin(StreamId::new(2)),
+    Err(Error::Protocol(H3Error::ClosedCriticalStream))
+  );
+  assert_eq!(s.handle_stream_fin(s0), Err(Error::Closed));
+}
+
+const PUSH_PROMISE_HEAD: &[(&str, &str)] = &[
+  (":method", "HEAD"),
+  (":scheme", "https"),
+  (":authority", "example.com"),
+  (":path", "/asset.js"),
+];
+
+#[test]
+fn pushed_head_answer_whose_promise_comes_later_needs_no_body() {
+  let s0 = StreamId::new(0);
+  let head_cl500 = request_headers_frame(&[(":status", "200"), ("content-length", "500")][..]);
+  let trailers = request_headers_frame(&[("x-t", "1")][..]);
+  let push = |n: u8, parts: &[&[u8]]| {
+    let mut wire = std::vec![0x01u8, n];
+    for p in parts {
+      wire.extend_from_slice(p);
+    }
+    wire
+  };
+
+  // The push stream overtakes its HEAD promise: the head says 500 bytes and none come.
+  // The end and the trailers are not refused; the promise is taken when it arrives.
+  let mut c = fin_verdict_push_client();
+  assert_eq!(
+    fin_verdict_after(&mut c, StreamId::new(15), &push(0, &[&head_cl500[..]])),
+    Ok(())
+  );
+  assert_eq!(
+    fin_verdict_after(
+      &mut c,
+      StreamId::new(19),
+      &push(1, &[&head_cl500[..], &trailers[..]])
+    ),
+    Ok(())
+  );
+  {
+    let mut sc = [0u8; 512];
+    let mut wire = push_promise_frame(0, PUSH_PROMISE_HEAD);
+    wire.extend_from_slice(&push_promise_frame(1, PUSH_PROMISE_HEAD));
+    let mut f = c.handle_stream(s0, &wire, &mut sc).unwrap();
+    while f.next().unwrap().is_some() {}
+  }
+  assert!(!c.is_failed());
+
+  // The promise said GET and arrived first: the body is needed.
+  let mut c = fin_verdict_push_client();
+  {
+    let mut sc = [0u8; 512];
+    let wire = push_promise_frame(0, PUSH_PROMISE_GET);
+    let mut f = c.handle_stream(s0, &wire, &mut sc).unwrap();
+    while f.next().unwrap().is_some() {}
+  }
+  assert_eq!(
+    fin_verdict_after(&mut c, StreamId::new(15), &push(0, &[&head_cl500[..]])),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+
+  // No promise yet, but a body octet came: the body must be whole.
+  let mut c = fin_verdict_push_client();
+  assert_eq!(
+    fin_verdict_after(
+      &mut c,
+      StreamId::new(15),
+      &push(0, &[&head_cl500[..], &data_frame_bytes(b"abc")[..]])
+    ),
+    Err(Error::Protocol(H3Error::MessageError))
+  );
+}
+
+fn bytes_contain(hay: &[u8], needle: &[u8]) -> bool {
+  hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A pushing pair: the client allowed push IDs up to `max_push_id` and request
+/// stream 0 is open, seen by the server.
+fn withdrawn_push_pair(
+  max_push_id: u64,
+) -> (
+  StaticConnection<Client, General>,
+  StaticConnection<Server, General>,
+) {
+  let (mut client, mut server) = setup_general_pair_for_push();
+  let mut sc = [0u8; 512];
+  client.set_max_push_id(max_push_id).unwrap();
+  let s0 = StreamId::new(0);
+  client.open_request(s0, &GET_REQUEST[..]).unwrap();
+  server.provide_stream(StreamRole::Request, s0);
+  while let Some(tx) = client.poll_transmit() {
+    if let StreamKind::Existing(sid) = tx.kind() {
+      let b = tx.bytes().to_vec();
+      let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+      while f.next().unwrap().is_some() {}
+    }
+  }
+  assert_eq!(server.peer_max_push_id(), Some(max_push_id));
+  (client, server)
+}
+
+/// Polls every server transmit, refusing any on `forbidden`, and returns the bytes
+/// written on the server's control stream (3).
+fn server_control_bytes(
+  server: &mut StaticConnection<Server, General>,
+  forbidden: StreamId,
+) -> Vec<u8> {
+  let mut ctrl = Vec::new();
+  while let Some(tx) = server.poll_transmit() {
+    assert_ne!(tx.kind(), StreamKind::Existing(forbidden));
+    if tx.kind() == StreamKind::Existing(StreamId::new(3)) {
+      ctrl.extend_from_slice(tx.bytes());
+    }
+  }
+  ctrl
+}
+
+#[test]
+fn withdrawn_last_promise_cancels_its_push_id_and_credit_moves_on() {
+  let (mut client, mut server) = withdrawn_push_pair(0);
+  let s0 = StreamId::new(0);
+  // The server queues PUSH_PROMISE(0); the client cancels request 0 before it is
+  // written, so the promise is withdrawn.
+  server.send_push_promise(s0, 0, PUSH_PROMISE_GET).unwrap();
+  server.handle_stream_reset(s0, H3Error::RequestCancelled.code());
+  let ctrl = server_control_bytes(&mut server, s0);
+  let mut cancel0 = [0u8; 16];
+  let cn = frame::encode_cancel_push(0, &mut cancel0).unwrap();
+  assert!(
+    bytes_contain(&ctrl, &cancel0[..cn]),
+    "the spent push ID 0 is cancelled on the wire"
+  );
+  assert!(!server.is_failed());
+  // The client retires push ID 0, so its push credit can move a whole window on.
+  let mut sc = [0u8; 512];
+  {
+    let mut f = client
+      .handle_stream(StreamId::new(3), &ctrl, &mut sc)
+      .unwrap();
+    while f.next().unwrap().is_some() {}
+  }
+  assert!(!client.is_failed());
+  assert_eq!(
+    client.set_max_push_id(crate::MAX_TRACKED_PUSHES as u64),
+    Ok(())
+  );
+}
+
+#[test]
+fn promise_lent_out_when_peer_goaway_arrives_is_withdrawn_unwritten() {
+  let (mut client, mut server) = withdrawn_push_pair(3);
+  let s0 = StreamId::new(0);
+  server.send_push_promise(s0, 0, PUSH_PROMISE_GET).unwrap();
+  {
+    let tx = server.poll_transmit().unwrap();
+    assert_eq!(tx.kind(), StreamKind::Existing(s0));
+  }
+  // The client's GOAWAY arrives while the promise is lent out.
+  client.goaway().unwrap();
+  let mut goaway = Vec::new();
+  while let Some(tx) = client.poll_transmit() {
+    if tx.kind() == StreamKind::Existing(StreamId::new(2)) {
+      goaway.extend_from_slice(tx.bytes());
+    }
+  }
+  assert!(!goaway.is_empty());
+  let mut sc = [0u8; 512];
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), &goaway, &mut sc)
+      .unwrap();
+    while f.next().unwrap().is_some() {}
+  }
+  assert!(server.peer_goaway().is_some());
+  // Nothing of the promise was written: it never goes out after the GOAWAY.
+  server.consume_transmit(0);
+  let ctrl = server_control_bytes(&mut server, s0);
+  let mut cancel0 = [0u8; 16];
+  let cn = frame::encode_cancel_push(0, &mut cancel0).unwrap();
+  assert!(bytes_contain(&ctrl, &cancel0[..cn]));
+  assert!(!server.is_failed());
 }
