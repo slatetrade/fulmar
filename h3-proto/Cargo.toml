@@ -85,6 +85,10 @@ name = "qpack_static_lookup"
 harness = false
 required-features = ["std"]
 
+[[test]]
+name = "h3spec_conformance"
+required-features = ["std"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
