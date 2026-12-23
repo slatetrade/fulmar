@@ -4117,3 +4117,128 @@ mod heap {
     run(bytewise(body));
   }
 }
+
+#[test]
+fn swar_find_crlf_has_no_cross_lane_borrow_false_positives() {
+  // `\r` (0x0D) followed by 0x0C (whose XOR with 0x0D is 0x01) followed by `\n`
+  // triggers a false positive in borrow-propagating SWAR `(x - 1) & !x & 0x80`
+  // masks; `eq_mask_exact` must reject it at every alignment and still find
+  // true `\r\n` pairs straddling 8-byte chunk boundaries.
+  for align in 0usize..16 {
+    let mut buf = [b'x'; 40];
+    buf[align] = b'\r';
+    buf[align + 1] = 0x0C;
+    buf[align + 2] = b'\n';
+    assert_eq!(
+      find_crlf_swar(&buf[..align + 12]),
+      None,
+      "false positive at align={align}"
+    );
+    // Place a true CRLF after the decoy across chunk and tail boundaries.
+    for true_at in [align + 3, align + 7, align + 8, align + 15, align + 16] {
+      buf[true_at] = b'\r';
+      buf[true_at + 1] = b'\n';
+      assert_eq!(
+        find_crlf_swar(&buf[..true_at + 4]),
+        Some(true_at),
+        "align={align} true_at={true_at}"
+      );
+      buf[true_at] = b'x';
+      buf[true_at + 1] = b'x';
+    }
+  }
+
+  // Trailing lone CR and `\r\n` straddling the 64-byte prefix probe boundary
+  // must frame identically when split at any chunk boundary.
+  let mut body = [b'a'; 200];
+  let prefix = b"--B\r\n\r\n";
+  body[..prefix.len()].copy_from_slice(prefix);
+  // Put a lone CR right at byte 63 of content (offset `prefix.len() + 63`)
+  // followed by `\n--B--\r\n`.
+  let cr_at = prefix.len() + 63;
+  let close = b"\r\n--B--\r\n";
+  body[cr_at..cr_at + close.len()].copy_from_slice(close);
+  let slice = &body[..cr_at + close.len()];
+  let whole = fold_whole(b"B", 64, slice);
+  assert_eq!(whole.content(0).len(), 63);
+  let mut held = Buf::new();
+  let mut fold = Fold::new();
+  for cut in [cr_at, cr_at + 1, cr_at + 2, cr_at + 3] {
+    let mut framer = Framer::new(b"B", 64).unwrap();
+    fold_contiguous(&mut framer, slice, &[cut], &mut held, &mut fold);
+    fold.assert_same(&whole, format_args!("contiguous cut at {cut}"));
+    let mut discontig = Framer::with_scratch(b"B", [0u8; 64], 64).unwrap();
+    fold_discontiguous(&mut discontig, slice, &[cut], &mut fold);
+    fold.assert_same(&whole, format_args!("discontiguous cut at {cut}"));
+  }
+}
+
+#[test]
+fn pair_scan_long_body_trailing_cr_and_consecutive_crlf() {
+  // Long part head (>= 256 bytes, exercising `FindCrlf` memspan dispatch)
+  // containing bare CRs inside field values, followed by a > 256-byte binary
+  // body (exercising `SkipToCr` `skip_until_pair`) containing lone CRs,
+  // false-positive `\r\nX`, and `\r\n\r\n--B--` right at the delimiter seam.
+  let mut body = [b'x'; 700];
+  let mut at = 0usize;
+  let push = |dst: &mut [u8], pos: &mut usize, src: &[u8]| {
+    dst[*pos..*pos + src.len()].copy_from_slice(src);
+    *pos += src.len();
+  };
+  push(&mut body, &mut at, b"--B\r\nX-Long: ");
+  let head_val_start = at;
+  at += 270;
+  body[head_val_start + 15] = b'\r';
+  body[head_val_start + 120] = b'\r';
+  body[head_val_start + 260] = b'\r';
+  push(&mut body, &mut at, b"\r\nX-Second: ok\r\n\r\n");
+
+  let content_start = at;
+  let content_len = 280usize;
+  at += content_len;
+  // Scatter lone CRs and false-positive CRLFs well past the 64-byte prefix
+  // probe, plus `\r\n` right before the closing `\r\n--B--\r\n`.
+  for off in [5usize, 63, 64, 127, 128, 191, 192, 240, 275] {
+    body[content_start + off] = b'\r';
+  }
+  body[content_start + 150] = b'\r';
+  body[content_start + 151] = b'\n';
+  body[content_start + 152] = b'Z';
+  body[content_start + 278] = b'\r';
+  body[content_start + 279] = b'\n';
+
+  let close_at = at;
+  push(&mut body, &mut at, b"\r\n--B--\r\n");
+  let slice = &body[..at];
+
+  let whole = fold_whole(b"B", 512, slice);
+  assert_eq!(whole.content(0).len(), content_len);
+  let head = PartHead {
+    bytes: whole.head(0),
+  };
+  let mut fields = head.fields();
+  let first_line = fields.next().expect("first header line");
+  assert_eq!(first_line.len(), 278);
+  assert_eq!(fields.next(), Some(b"X-Second: ok".as_slice()));
+  assert_eq!(fields.next(), None);
+  let mut held = Buf::new();
+  let mut fold = Fold::new();
+  // Cut right after lone `\r` at `close_at + 1` (so chunk 1 ends in `\r\n\r`
+  // past the 128-byte dispatch threshold -> hits `rest.last() == Some(&b'\r')`
+  // inside `SkipToCr`), as well as right after `\r\n` and `\r\n-`.
+  for cut in [
+    content_start + 151,
+    content_start + 279,
+    close_at,
+    close_at + 1,
+    close_at + 2,
+    close_at + 3,
+  ] {
+    let mut framer = Framer::new(b"B", 512).unwrap();
+    fold_contiguous(&mut framer, slice, &[cut], &mut held, &mut fold);
+    fold.assert_same(&whole, format_args!("contiguous cut at {cut}"));
+    let mut discontig = Framer::with_scratch(b"B", [0u8; 512], 512).unwrap();
+    fold_discontiguous(&mut discontig, slice, &[cut], &mut fold);
+    fold.assert_same(&whole, format_args!("discontiguous cut at {cut}"));
+  }
+}
