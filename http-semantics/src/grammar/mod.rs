@@ -12,13 +12,54 @@
 //! validated ASCII by the time it reaches them, and they enforce the RFC 3986
 //! grammar that RFC 9112 §3.2 builds request-target forms out of.
 
+/// Evaluates RFC 9110 §5.6.2 `tchar` at compile time to populate `TCHAR_TABLE`
+/// (and directly under Miri to avoid per-byte slice-splitting overhead in the
+/// interpreter).
+const fn tchar_bit(b: u8) -> bool {
+  matches!(
+    b,
+    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+    | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z'
+  )
+}
+
+/// 256-entry lookup table for RFC 9110 §5.6.2 `tchar`.
+#[cfg(not(miri))]
+#[rustfmt::skip]
+const TCHAR_TABLE: [bool; 256] = [
+  tchar_bit(0x00), tchar_bit(0x01), tchar_bit(0x02), tchar_bit(0x03), tchar_bit(0x04), tchar_bit(0x05), tchar_bit(0x06), tchar_bit(0x07), tchar_bit(0x08), tchar_bit(0x09), tchar_bit(0x0a), tchar_bit(0x0b), tchar_bit(0x0c), tchar_bit(0x0d), tchar_bit(0x0e), tchar_bit(0x0f),
+  tchar_bit(0x10), tchar_bit(0x11), tchar_bit(0x12), tchar_bit(0x13), tchar_bit(0x14), tchar_bit(0x15), tchar_bit(0x16), tchar_bit(0x17), tchar_bit(0x18), tchar_bit(0x19), tchar_bit(0x1a), tchar_bit(0x1b), tchar_bit(0x1c), tchar_bit(0x1d), tchar_bit(0x1e), tchar_bit(0x1f),
+  tchar_bit(0x20), tchar_bit(0x21), tchar_bit(0x22), tchar_bit(0x23), tchar_bit(0x24), tchar_bit(0x25), tchar_bit(0x26), tchar_bit(0x27), tchar_bit(0x28), tchar_bit(0x29), tchar_bit(0x2a), tchar_bit(0x2b), tchar_bit(0x2c), tchar_bit(0x2d), tchar_bit(0x2e), tchar_bit(0x2f),
+  tchar_bit(0x30), tchar_bit(0x31), tchar_bit(0x32), tchar_bit(0x33), tchar_bit(0x34), tchar_bit(0x35), tchar_bit(0x36), tchar_bit(0x37), tchar_bit(0x38), tchar_bit(0x39), tchar_bit(0x3a), tchar_bit(0x3b), tchar_bit(0x3c), tchar_bit(0x3d), tchar_bit(0x3e), tchar_bit(0x3f),
+  tchar_bit(0x40), tchar_bit(0x41), tchar_bit(0x42), tchar_bit(0x43), tchar_bit(0x44), tchar_bit(0x45), tchar_bit(0x46), tchar_bit(0x47), tchar_bit(0x48), tchar_bit(0x49), tchar_bit(0x4a), tchar_bit(0x4b), tchar_bit(0x4c), tchar_bit(0x4d), tchar_bit(0x4e), tchar_bit(0x4f),
+  tchar_bit(0x50), tchar_bit(0x51), tchar_bit(0x52), tchar_bit(0x53), tchar_bit(0x54), tchar_bit(0x55), tchar_bit(0x56), tchar_bit(0x57), tchar_bit(0x58), tchar_bit(0x59), tchar_bit(0x5a), tchar_bit(0x5b), tchar_bit(0x5c), tchar_bit(0x5d), tchar_bit(0x5e), tchar_bit(0x5f),
+  tchar_bit(0x60), tchar_bit(0x61), tchar_bit(0x62), tchar_bit(0x63), tchar_bit(0x64), tchar_bit(0x65), tchar_bit(0x66), tchar_bit(0x67), tchar_bit(0x68), tchar_bit(0x69), tchar_bit(0x6a), tchar_bit(0x6b), tchar_bit(0x6c), tchar_bit(0x6d), tchar_bit(0x6e), tchar_bit(0x6f),
+  tchar_bit(0x70), tchar_bit(0x71), tchar_bit(0x72), tchar_bit(0x73), tchar_bit(0x74), tchar_bit(0x75), tchar_bit(0x76), tchar_bit(0x77), tchar_bit(0x78), tchar_bit(0x79), tchar_bit(0x7a), tchar_bit(0x7b), tchar_bit(0x7c), tchar_bit(0x7d), tchar_bit(0x7e), tchar_bit(0x7f),
+  tchar_bit(0x80), tchar_bit(0x81), tchar_bit(0x82), tchar_bit(0x83), tchar_bit(0x84), tchar_bit(0x85), tchar_bit(0x86), tchar_bit(0x87), tchar_bit(0x88), tchar_bit(0x89), tchar_bit(0x8a), tchar_bit(0x8b), tchar_bit(0x8c), tchar_bit(0x8d), tchar_bit(0x8e), tchar_bit(0x8f),
+  tchar_bit(0x90), tchar_bit(0x91), tchar_bit(0x92), tchar_bit(0x93), tchar_bit(0x94), tchar_bit(0x95), tchar_bit(0x96), tchar_bit(0x97), tchar_bit(0x98), tchar_bit(0x99), tchar_bit(0x9a), tchar_bit(0x9b), tchar_bit(0x9c), tchar_bit(0x9d), tchar_bit(0x9e), tchar_bit(0x9f),
+  tchar_bit(0xa0), tchar_bit(0xa1), tchar_bit(0xa2), tchar_bit(0xa3), tchar_bit(0xa4), tchar_bit(0xa5), tchar_bit(0xa6), tchar_bit(0xa7), tchar_bit(0xa8), tchar_bit(0xa9), tchar_bit(0xaa), tchar_bit(0xab), tchar_bit(0xac), tchar_bit(0xad), tchar_bit(0xae), tchar_bit(0xaf),
+  tchar_bit(0xb0), tchar_bit(0xb1), tchar_bit(0xb2), tchar_bit(0xb3), tchar_bit(0xb4), tchar_bit(0xb5), tchar_bit(0xb6), tchar_bit(0xb7), tchar_bit(0xb8), tchar_bit(0xb9), tchar_bit(0xba), tchar_bit(0xbb), tchar_bit(0xbc), tchar_bit(0xbd), tchar_bit(0xbe), tchar_bit(0xbf),
+  tchar_bit(0xc0), tchar_bit(0xc1), tchar_bit(0xc2), tchar_bit(0xc3), tchar_bit(0xc4), tchar_bit(0xc5), tchar_bit(0xc6), tchar_bit(0xc7), tchar_bit(0xc8), tchar_bit(0xc9), tchar_bit(0xca), tchar_bit(0xcb), tchar_bit(0xcc), tchar_bit(0xcd), tchar_bit(0xce), tchar_bit(0xcf),
+  tchar_bit(0xd0), tchar_bit(0xd1), tchar_bit(0xd2), tchar_bit(0xd3), tchar_bit(0xd4), tchar_bit(0xd5), tchar_bit(0xd6), tchar_bit(0xd7), tchar_bit(0xd8), tchar_bit(0xd9), tchar_bit(0xda), tchar_bit(0xdb), tchar_bit(0xdc), tchar_bit(0xdd), tchar_bit(0xde), tchar_bit(0xdf),
+  tchar_bit(0xe0), tchar_bit(0xe1), tchar_bit(0xe2), tchar_bit(0xe3), tchar_bit(0xe4), tchar_bit(0xe5), tchar_bit(0xe6), tchar_bit(0xe7), tchar_bit(0xe8), tchar_bit(0xe9), tchar_bit(0xea), tchar_bit(0xeb), tchar_bit(0xec), tchar_bit(0xed), tchar_bit(0xee), tchar_bit(0xef),
+  tchar_bit(0xf0), tchar_bit(0xf1), tchar_bit(0xf2), tchar_bit(0xf3), tchar_bit(0xf4), tchar_bit(0xf5), tchar_bit(0xf6), tchar_bit(0xf7), tchar_bit(0xf8), tchar_bit(0xf9), tchar_bit(0xfa), tchar_bit(0xfb), tchar_bit(0xfc), tchar_bit(0xfd), tchar_bit(0xfe), tchar_bit(0xff),
+];
+
 /// RFC 9110 §5.6.2 `tchar`: a byte that may appear in a token (field names,
 /// methods, transfer codings, `Connection` / `Upgrade` list elements).
 #[inline]
 pub const fn is_token_byte(b: u8) -> bool {
-  matches!(b,
-    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
-    | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z')
+  #[cfg(miri)]
+  {
+    tchar_bit(b)
+  }
+  #[cfg(not(miri))]
+  {
+    match TCHAR_TABLE.split_at_checked(b as usize) {
+      Some((_, [hit, ..])) => *hit,
+      _ => false,
+    }
+  }
 }
 
 /// Whether every byte of `s` is a token byte (and `s` is non-empty).
@@ -40,6 +81,22 @@ pub const fn is_field_vchar(b: u8) -> bool {
   matches!(b, 0x21..=0x7E | 0x80..=0xFF)
 }
 
+/// Minimum byte length before [`validate_field_value`] dispatches to the
+/// outlined `memspan` SIMD kernel instead of inline 64-bit SWAR: one AVX2
+/// chunk.
+#[cfg(feature = "memspan")]
+const MEMSPAN_FIELD_VALUE_MIN: usize = 32;
+
+/// Outlined `memspan` path for field values of at least
+/// [`MEMSPAN_FIELD_VALUE_MIN`] bytes, so [`validate_field_value`] stays compact
+/// and free of SIMD dispatch in inline callers.
+#[cfg(feature = "memspan")]
+#[inline(never)]
+fn validate_field_value_memspan(v: &[u8]) -> Result<(), usize> {
+  let valid = memspan::skip_field_content(v);
+  if valid == v.len() { Ok(()) } else { Err(valid) }
+}
+
 /// Validates a raw field value: every byte is `field-vchar`, SP, or HTAB
 /// (RFC 9110 §5.5). CTLs — NUL, VT, FF, and in particular a bare CR or LF, which
 /// would smuggle a line break into the field section — are rejected.
@@ -49,9 +106,43 @@ pub const fn is_field_vchar(b: u8) -> bool {
 /// diagnosed. Returns the offset of the first offending byte on error.
 #[inline]
 pub fn validate_field_value(v: &[u8]) -> Result<(), usize> {
-  for (i, &b) in v.iter().enumerate() {
+  #[cfg(feature = "memspan")]
+  if v.len() >= MEMSPAN_FIELD_VALUE_MIN {
+    return validate_field_value_memspan(v);
+  }
+  validate_field_value_swar(v)
+}
+
+/// Validates a raw field value 8 bytes at a time via 64-bit SWAR with a scalar
+/// tail, returning the offset of the first offending byte on error.
+#[inline]
+fn validate_field_value_swar(v: &[u8]) -> Result<(), usize> {
+  const LO_MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+  const HI_MASK: u64 = 0x8080_8080_8080_8080;
+  const ADD_60: u64 = 0x6060_6060_6060_6060;
+  const ADD_01: u64 = 0x0101_0101_0101_0101;
+
+  let (chunks, tail) = v.as_chunks::<8>();
+  let mut offset = 0usize;
+  for chunk in chunks {
+    let word = u64::from_ne_bytes(*chunk);
+    let lo = word & LO_MASK;
+    // Each lane's `lo <= 0x7F`, so neither add can carry across lanes. Bit 7
+    // is set iff `byte < 0x20` (`!lo.wrapping_add(0x60)`) or `byte == 0x7F`
+    // (`lo.wrapping_add(0x01)`); `obs-text` (`>= 0x80`) is cleared by `!word`.
+    let bad_or_tab = (!lo.wrapping_add(ADD_60) | lo.wrapping_add(ADD_01)) & !word & HI_MASK;
+    if bad_or_tab != 0 {
+      for (j, &b) in chunk.iter().enumerate() {
+        if !is_field_vchar(b) && b != b' ' && b != b'\t' {
+          return Err(offset.saturating_add(j));
+        }
+      }
+    }
+    offset = offset.saturating_add(8);
+  }
+  for (j, &b) in tail.iter().enumerate() {
     if !is_field_vchar(b) && b != b' ' && b != b'\t' {
-      return Err(i);
+      return Err(offset.saturating_add(j));
     }
   }
   Ok(())
@@ -167,24 +258,72 @@ pub fn is_valid_authority(s: &str) -> bool {
   uri_proto::validate::host_port(s).is_ok()
 }
 
+/// Outlined `memspan` path for multi-byte OWS runs so [`skip_ows`] keeps its
+/// inline 0/1-byte fast path free of SIMD dispatch and register spills.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn skip_ows_memspan(rest: &[u8]) -> usize {
+  if rest.len() >= 32 {
+    memspan::skip_while(rest, *b" \t")
+  } else {
+    let mut tail = rest;
+    while let Some((&b, next)) = tail.split_first() {
+      if b != b' ' && b != b'\t' {
+        break;
+      }
+      tail = next;
+    }
+    rest.len().saturating_sub(tail.len())
+  }
+}
+
 /// Skips RFC 9110 §5.6.3 `OWS` (and `BWS`, which §5.6.3 defines as the same
 /// bytes) from `at`, returning where the next element begins.
+#[inline]
 pub fn skip_ows(value: &[u8], at: usize) -> usize {
-  let mut at = at;
-  while matches!(value.get(at), Some(b' ' | b'\t')) {
-    at = at.saturating_add(1);
+  #[cfg(feature = "memspan")]
+  {
+    let Some(rest) = value.get(at..) else {
+      return at;
+    };
+    let skipped = match rest {
+      [] => 0,
+      [b, ..] if *b != b' ' && *b != b'\t' => 0,
+      [_] => 1,
+      [_, b, ..] if *b != b' ' && *b != b'\t' => 1,
+      _ => skip_ows_memspan(rest),
+    };
+    at.saturating_add(skipped)
   }
-  at
+  #[cfg(not(feature = "memspan"))]
+  {
+    let Some(mut rest) = value.get(at..) else {
+      return at;
+    };
+    while let Some((&b, tail)) = rest.split_first() {
+      if b != b' ' && b != b'\t' {
+        break;
+      }
+      rest = tail;
+    }
+    value.len().saturating_sub(rest.len())
+  }
 }
 
 /// The end of the RFC 9110 §5.6.2 `token` starting at `at`, or `None` when there
 /// is not one — `token = 1*tchar`, so an empty run is not a token.
+#[inline]
 pub fn token_end(value: &[u8], at: usize) -> Option<usize> {
-  let mut end = at;
-  while value.get(end).copied().is_some_and(is_token_byte) {
-    end = end.saturating_add(1);
+  let mut rest = value.get(at..)?;
+  let start_len = rest.len();
+  while let Some((&b, tail)) = rest.split_first() {
+    if !is_token_byte(b) {
+      break;
+    }
+    rest = tail;
   }
-  (end > at).then_some(end)
+  (rest.len() < start_len).then_some(value.len().saturating_sub(rest.len()))
 }
 
 /// Where a RFC 9110 §5.6.4 `quoted-string` scan got to.
@@ -2107,12 +2246,18 @@ fn param_value_at(value: &[u8], at: usize, syntax: ParamSyntax) -> Option<usize>
 /// written behind it. [`ParamSyntax`] is what keeps the two apart, and the
 /// direction of the asymmetry is the whole reason it is carried rather than
 /// defaulted.
+#[inline]
 fn raw_run_end(value: &[u8], at: usize) -> usize {
-  let mut at = at;
-  while !matches!(value.get(at), None | Some(&b';' | &b',')) {
-    at = at.saturating_add(1);
+  let Some(mut rest) = value.get(at..) else {
+    return at;
+  };
+  while let Some((&b, tail)) = rest.split_first() {
+    if matches!(b, b';' | b',') {
+      break;
+    }
+    rest = tail;
   }
-  at
+  value.len().saturating_sub(rest.len())
 }
 
 /// Where the run at `at` ends when no RFC 9110 §5.6.4 quoted-string is ADMITTED
@@ -2148,12 +2293,18 @@ fn raw_run_end(value: &[u8], at: usize) -> usize {
 /// parameter's quoted value into a `chunked` coding. Behind a refusal that walk
 /// asks this AND [`readings_at`], and cuts only where no reading of those bytes
 /// holds this comma inside a quoted-string, which is [`refused_member_end`].
+#[inline]
 fn raw_comma_end(value: &[u8], at: usize) -> usize {
-  let mut at = at;
-  while !matches!(value.get(at), None | Some(&b',')) {
-    at = at.saturating_add(1);
+  let Some(mut rest) = value.get(at..) else {
+    return at;
+  };
+  while let Some((&b, tail)) = rest.split_first() {
+    if b == b',' {
+      break;
+    }
+    rest = tail;
   }
-  at
+  value.len().saturating_sub(rest.len())
 }
 
 /// The RFC 9110 §5.6.4 positions the readings of one run stand in at an
