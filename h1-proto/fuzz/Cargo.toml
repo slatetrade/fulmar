@@ -1,0 +1,36 @@
+[package]
+name = "h1-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+h1-proto = { path = "..", features = ["std", "memspan"] }
+
+[[bin]]
+name = "head_scanner_oracle"
+path = "fuzz_targets/head_scanner_oracle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_request_head"
+path = "fuzz_targets/parse_request_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_response_head"
+path = "fuzz_targets/parse_response_head.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: not a member of the fulmar workspace.
+[workspace]
