@@ -32,7 +32,7 @@
 use core::iter::FusedIterator;
 
 use super::{
-  LineEnd, delimit_line, delimit_line_scan, malformed,
+  LineEnd, delimit_line, delimit_line_scan, malformed, name_text,
   request_line::{RequestLine, parse_request_line_body},
   scan::{
     BARE_CR_OR_LF, FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS, MAX_LEADING_EMPTY_LINES,
@@ -436,12 +436,7 @@ impl<'a> HeaderField<'a> {
   #[inline]
   #[must_use]
   pub fn name(&self) -> &'a str {
-    #[cfg(feature = "memspan")]
-    let name = memspan::ascii_str(self.name);
-    #[cfg(not(feature = "memspan"))]
-    let name = core::str::from_utf8(self.name).ok();
-    // A token is ASCII, so there always is one.
-    name.unwrap_or_default()
+    name_text(self.name).unwrap_or_default()
   }
 
   /// OWS-trimmed field value bytes (RFC 9110 §5.5).

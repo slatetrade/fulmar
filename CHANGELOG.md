@@ -8,6 +8,7 @@
   the lines that two bit masks for each 64 bytes give, on AVX2, AVX-512, NEON and `simd128`. A head that
   arrives in pieces is still searched for its end alone until that is there. What a connection accepts,
   what it refuses, and its errors are as before, and it holds no more memory.
+- `HeadView::headers` no longer checks with `memspan` that a name is UTF-8, which the scan has shown.
 
 ## `h1-proto` — the stateless head parsers index a head before they read it
 

@@ -77,6 +77,17 @@ cfg_heap! {
 pub(crate) use received::Received;
 pub(crate) use scan::{find_head_end, skip_leading_empty_lines};
 
+/// The text of a field name that a scan has accepted: a token, which is ASCII. So
+/// there always is one.
+#[inline(always)]
+fn name_text(name: &[u8]) -> Option<&str> {
+  #[cfg(feature = "memspan")]
+  let text = memspan::ascii_str(name);
+  #[cfg(not(feature = "memspan"))]
+  let text = core::str::from_utf8(name).ok();
+  text
+}
+
 /// Builds a positioned grammar violation, `at` being an offset within whatever
 /// input the caller reports positions against — a line for the start-line
 /// codecs, the block for the scanner, the fed slice for a body.
