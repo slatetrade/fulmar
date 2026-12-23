@@ -579,7 +579,7 @@ pub(crate) fn scan_head_from_buffer(
 ///
 /// The start line is delimited but NOT parsed. Whether it is a request-line or
 /// a status-line is the caller's context, so the caller runs the matching codec
-/// over `HeadView::start_line_bytes`.
+/// over `HeadView::start_line_body`.
 pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
   // Every offset the view stores is a u32 that the cap makes exact. A block
   // over the cap never came from `find_head_end`; it is refused here rather

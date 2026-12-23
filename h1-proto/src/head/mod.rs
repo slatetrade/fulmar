@@ -24,8 +24,8 @@ use crate::error::{H1Error, MalformedDetail};
 // Their items stay `pub(crate)`, so this widens where a crate-internal name can
 // be reached, not what the crate publishes.
 pub(crate) mod encode;
-// The index-first reader, which stands in front of the exact path of the stateless
-// parsers.
+// The index-first reader, which stands in front of the exact paths of the stateless
+// parsers and of a connection.
 #[cfg(feature = "memspan")]
 pub(crate) mod fields;
 #[cfg(feature = "memspan")]
@@ -37,6 +37,7 @@ pub(crate) mod index_oracle;
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(fuzzing, allow(clippy::expect_used, clippy::panic))]
 pub(crate) mod oracle;
+pub(crate) mod received;
 pub(crate) mod request_line;
 pub(crate) mod scan;
 pub(crate) mod stateless;
@@ -62,10 +63,9 @@ cfg_heap! {
   pub use view::OwnedHead;
 }
 
-// The receive path as the connection state machine uses it: delimit a head over
-// a growing buffer, validate the block once it is whole, and run the start-line
-// codec the caller's context picks. Re-exported here so the connection names one
-// module rather than three submodules.
+// The receive path as the connection state machine uses it: find the end of a head
+// over a growing buffer, and read the head once it is whole. Re-exported here so
+// the connection names one module rather than its submodules.
 //
 // `scan::KeyFields` and `scan::MAX_LEADING_EMPTY_LINES` are deliberately NOT in
 // this list: nothing outside `head` names either (validation reads the record
@@ -74,9 +74,8 @@ cfg_heap! {
 // `unused_imports` warning — which this crate's gate turns into an error. Both
 // stay reachable as `head::scan::…`, which is what the tests that pin the bound
 // use.
-pub(crate) use request_line::{parse_request_line, parse_request_line_body};
-pub(crate) use scan::{find_head_end, scan_head, scan_head_from_buffer, skip_leading_empty_lines};
-pub(crate) use status_line::{parse_status_line, parse_status_line_body};
+pub(crate) use received::Received;
+pub(crate) use scan::{find_head_end, skip_leading_empty_lines};
 
 /// Builds a positioned grammar violation, `at` being an offset within whatever
 /// input the caller reports positions against — a line for the start-line
@@ -181,6 +180,7 @@ pub(crate) fn delimit_line_scan<S: swar::Scan>(scan: S, rest: &[u8]) -> LineEnd<
 /// Which start line a codec is reading. Selects the wording of the shared
 /// terminator diagnostics; the rules themselves are the same for both, since
 /// RFC 9112 §2.2 delimits every line of a head the same way.
+#[cfg(any(test, feature = "test-no-panic"))]
 #[derive(Debug, Copy, Clone)]
 enum StartLine {
   /// The §3 `request-line`.
@@ -189,6 +189,7 @@ enum StartLine {
   Status,
 }
 
+#[cfg(any(test, feature = "test-no-panic"))]
 impl StartLine {
   /// Diagnostic for a line that never reaches a CRLF.
   const fn unterminated(self) -> &'static str {
@@ -218,10 +219,10 @@ impl StartLine {
 /// Strips the mandatory CRLF from the one complete line a start-line codec was
 /// handed, returning the line's content.
 ///
-/// The codecs are handed a line the scanner already delimited, so this repeats
-/// what the scanner concluded rather than trusting it: a codec called directly
-/// — as the tests and any caller holding a line from elsewhere do — enforces
-/// RFC 9112 §2.2 for itself, out of the same `delimit_line` the scanner used.
+/// The readers of a head have delimited its start line and call the codecs on what
+/// is in front of the CRLF. The tests and the link-time proofs hold lines from
+/// elsewhere, and enforce RFC 9112 §2.2 here, out of the same `delimit_line`.
+#[cfg(any(test, feature = "test-no-panic"))]
 fn strip_crlf(line: &[u8], kind: StartLine) -> Result<&[u8], H1Error> {
   match delimit_line(line) {
     LineEnd::Crlf { body, end } if end == line.len() => Ok(body),

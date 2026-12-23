@@ -138,10 +138,33 @@ pub(crate) fn read_head<'a, L: PlainLine<'a>>(
   spans: &mut [HeaderSpan],
   key: &mut KeyFields,
 ) -> Option<IndexedHead<L>> {
+  read::<L, true>(tier, input, positions, spans, key)
+}
+
+/// As [`read_head`], for a caller that keeps no spans.
+#[inline(always)]
+pub(crate) fn read_head_without_spans<'a, L: PlainLine<'a>>(
+  tier: Tier,
+  input: &'a [u8],
+  positions: &mut Positions,
+  key: &mut KeyFields,
+) -> Option<IndexedHead<L>> {
+  read::<L, false>(tier, input, positions, &mut [], key)
+}
+
+/// Both of the above. `SPANS` says whether there are places for them.
+#[inline(always)]
+fn read<'a, L: PlainLine<'a>, const SPANS: bool>(
+  tier: Tier,
+  input: &'a [u8],
+  positions: &mut Positions,
+  spans: &mut [HeaderSpan],
+  key: &mut KeyFields,
+) -> Option<IndexedHead<L>> {
   if input.len() < MIN_LENGTH {
     return None;
   }
-  let task = ReadHead::<L, false> {
+  let task = ReadHead::<L, false, SPANS> {
     input,
     positions,
     spans,
@@ -150,7 +173,7 @@ pub(crate) fn read_head<'a, L: PlainLine<'a>>(
   };
   match tier.dispatch(task) {
     Answer::Head(head) => Some(head),
-    Answer::Wider => read_wide_head(tier, input, positions, spans, key),
+    Answer::Wider => read_wide_head::<L, SPANS>(tier, input, positions, spans, key),
     Answer::Exact => None,
   }
 }
@@ -160,14 +183,14 @@ pub(crate) fn read_head<'a, L: PlainLine<'a>>(
 /// them.
 #[cold]
 #[inline(never)]
-fn read_wide_head<'a, L: PlainLine<'a>>(
+fn read_wide_head<'a, L: PlainLine<'a>, const SPANS: bool>(
   tier: Tier,
   input: &'a [u8],
   positions: &mut Positions,
   spans: &mut [HeaderSpan],
   key: &mut KeyFields,
 ) -> Option<IndexedHead<L>> {
-  let task = ReadHead::<L, true> {
+  let task = ReadHead::<L, true, SPANS> {
     input,
     positions,
     spans,
@@ -198,7 +221,7 @@ pub(crate) fn first_pass<'a, L: PlainLine<'a>>(
   positions: &mut Positions,
   spans: &mut [HeaderSpan],
 ) -> FirstPass {
-  let task = ReadHead::<L, false> {
+  let task = ReadHead::<L, false, true> {
     input,
     positions,
     spans,
@@ -212,7 +235,7 @@ pub(crate) fn first_pass<'a, L: PlainLine<'a>>(
   }
 }
 
-struct ReadHead<'a, 'o, L, const WIDE: bool> {
+struct ReadHead<'a, 'o, L, const WIDE: bool, const SPANS: bool> {
   input: &'a [u8],
   positions: &'o mut Positions,
   spans: &'o mut [HeaderSpan],
@@ -227,7 +250,9 @@ enum Answer<L> {
   Exact,
 }
 
-impl<'a, L: PlainLine<'a>, const WIDE: bool> WithTier for ReadHead<'a, '_, L, WIDE> {
+impl<'a, L: PlainLine<'a>, const WIDE: bool, const SPANS: bool> WithTier
+  for ReadHead<'a, '_, L, WIDE, SPANS>
+{
   type Output = Answer<L>;
 
   #[inline(always)]
@@ -252,11 +277,17 @@ impl<'a, L: PlainLine<'a>, const WIDE: bool> WithTier for ReadHead<'a, '_, L, WI
     let Some(positions) = self.positions.first(count) else {
       return Answer::Exact;
     };
-    let Some(lines) = read_lines::<WIDE>(input, positions, self.spans) else {
+    let (positions, _) = positions.as_chunks();
+    let Some(lines) = read_lines::<WIDE, SPANS>(input, positions, self.spans) else {
       return Answer::Wider;
     };
 
-    record_keys(input, self.spans, lines.candidates, self.key);
+    if SPANS {
+      record_keys(input, &*self.spans, lines.candidates, self.key);
+    } else {
+      let fields = FieldLines::<WIDE>(positions);
+      record_keys(input, fields, lines.candidates, self.key);
+    }
     let line_end = lines.start_line_end.wrapping_sub(2);
     Answer::Head(IndexedHead {
       line: L::read(scan, input, lines.delimiter, line_end),
@@ -279,28 +310,26 @@ struct Lines {
   candidates: u64,
 }
 
-/// Checks the bytes around the two positions of every line, and writes the span
-/// of every field.
+/// Checks the bytes around the two positions of every line, and with `SPANS` writes
+/// the span of every field.
 ///
 /// Each check goes into one flag, which is tested once behind the loop. After a
 /// check that failed, a delimiter can stand in front of its line's start, so the
 /// lengths wrap. Nothing is read through them.
 #[inline(always)]
-fn read_lines<const WIDE: bool>(
+fn read_lines<const WIDE: bool, const SPANS: bool>(
   input: &[u8],
-  positions: &[u16],
+  positions: &[[u16; 2]],
   spans: &mut [HeaderSpan],
 ) -> Option<Lines> {
-  let (lines, _) = positions.as_chunks::<2>();
-  let (&[delimiter, end], lines) = lines.split_first()?;
+  let (&[delimiter, end], lines) = positions.split_first()?;
   let start_line_end = usize::from(end).wrapping_add(2);
   let &[cr, lf] = input.get(usize::from(end)..start_line_end)?.first_chunk()?;
   let mut wrong = u32::from(u16::from_le_bytes([cr, lf]) ^ CRLF);
   let mut candidates = 0u64;
   let mut start = start_line_end;
-  let spans = spans.get_mut(..lines.len())?;
 
-  for (i, (&[delimiter, end], span)) in lines.iter().zip(spans).enumerate() {
+  let mut field = |i: usize, &[delimiter, end]: &[u16; 2], span: Option<&mut HeaderSpan>| {
     let delimiter = usize::from(delimiter);
     let end = usize::from(end);
     // From the colon to the LF, so that one check of its length does for all six
@@ -325,14 +354,27 @@ fn read_lines<const WIDE: bool>(
     }
 
     let name_len = delimiter.wrapping_sub(start);
-    let value_len = value_end.wrapping_sub(value);
-    *span = HeaderSpan::from_bounded(start, name_len, value, value_len);
+    if let Some(span) = span {
+      let value_len = value_end.wrapping_sub(value);
+      *span = HeaderSpan::from_bounded(start, name_len, value, value_len);
+    }
     // Many names have the length of a key field, and hardly any its first letter
     // too. Each one that is let through costs a branch that nobody can foretell.
     let initial = input.get(start).copied().unwrap_or_default();
     let letter = KEY_LETTERS.get(name_len & 31).copied().unwrap_or_default();
     candidates |= u64::from(initial | 0x20 == letter).wrapping_shl(i as u32);
     start = end.wrapping_add(2);
+    Some(())
+  };
+  if SPANS {
+    let spans = spans.get_mut(..lines.len())?;
+    for (i, (line, span)) in lines.iter().zip(spans).enumerate() {
+      field(i, line, Some(span))?;
+    }
+  } else {
+    for (i, line) in lines.iter().enumerate() {
+      field(i, line, None)?;
+    }
   }
 
   (wrong == 0).then_some(Lines {
@@ -355,22 +397,56 @@ fn trimmed(input: &[u8], mut from: usize, mut to: usize) -> (usize, usize) {
   (from, to)
 }
 
-/// Folds the key fields among the `candidates` into `key`, in arrival order. Bit
-/// `i` stands for the field of `spans[i]`.
+/// Folds the key fields among the `candidates` into `key`, in arrival order. Bit `i`
+/// stands for field `i`.
 ///
 /// Out of line, and behind the loop over the lines: that loop needs every
 /// register for itself, and only few of its fields are key fields.
 #[inline(never)]
-fn record_keys(input: &[u8], spans: &[HeaderSpan], mut candidates: u64, key: &mut KeyFields) {
+fn record_keys<F: Fields>(input: &[u8], fields: F, mut candidates: u64, key: &mut KeyFields) {
   while candidates != 0 {
     let i = candidates.trailing_zeros() as usize;
     candidates &= candidates.wrapping_sub(1);
-    if let Some(span) = spans.get(i)
-      && let (Some(name), Some(value)) = (span.name_in(input), span.value_in(input))
-    {
-      let span = FieldSpan::from_bounded(usize::from(span.value_start), value.len());
-      record_key_field(name, value, span, key);
+    if let Some((name, value, at)) = fields.field(input, i) {
+      record_key_field(name, value, FieldSpan::from_bounded(at, value.len()), key);
     }
+  }
+}
+
+/// What has kept the places of the fields.
+trait Fields: Copy {
+  /// The name of field `i`, its value, and where the value begins.
+  fn field(self, input: &[u8], i: usize) -> Option<(&[u8], &[u8], usize)>;
+}
+
+impl Fields for &[HeaderSpan] {
+  #[inline(always)]
+  fn field(self, input: &[u8], i: usize) -> Option<(&[u8], &[u8], usize)> {
+    let span = self.get(i)?;
+    let (name, value) = (span.name_in(input)?, span.value_in(input)?);
+    Some((name, value, usize::from(span.value_start)))
+  }
+}
+
+/// The positions of the lines, the start line's first, as the pass with `WIDE` has
+/// checked them.
+#[derive(Copy, Clone)]
+struct FieldLines<'o, const WIDE: bool>(&'o [[u16; 2]]);
+
+impl<const WIDE: bool> Fields for FieldLines<'_, WIDE> {
+  #[inline(always)]
+  fn field(self, input: &[u8], i: usize) -> Option<(&[u8], &[u8], usize)> {
+    let &[[_, before], [delimiter, end]] = self.0.get(i..)?.first_chunk()?;
+    let delimiter = usize::from(delimiter);
+    let name = input.get(usize::from(before).wrapping_add(2)..delimiter)?;
+    let (mut from, mut to) = (delimiter.wrapping_add(1), usize::from(end));
+    if WIDE {
+      (from, to) = trimmed(input, from, to);
+    } else {
+      // The first pass takes no value with another blank around it than one SP.
+      from = from.wrapping_add(usize::from(input.get(from) == Some(&b' ')));
+    }
+    Some((name, input.get(from..to)?, from))
   }
 }
 

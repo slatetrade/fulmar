@@ -214,11 +214,7 @@ impl<'a> HeadView<'a> {
     span.value_in(self.head)
   }
 
-  /// The start line, its CRLF included — exactly what the RFC 9112 §3 and §4
-  /// codecs parse.
-  ///
-  /// The scanner delimits this line without parsing it: request against
-  /// response is the caller's context, so the caller runs the matching codec.
+  /// The start line, its CRLF included.
   pub(crate) fn start_line_bytes(&self) -> &'a [u8] {
     usize::try_from(self.start_line_end)
       .ok()
@@ -226,8 +222,10 @@ impl<'a> HeadView<'a> {
       .unwrap_or_default()
   }
 
-  /// The start line without its trailing CRLF, for callers holding a
-  /// scanner-delimited head.
+  /// The start line without its CRLF: what the RFC 9112 §3 and §4 codecs parse.
+  ///
+  /// The scanner delimits this line without parsing it: request against
+  /// response is the caller's context, so the caller runs the matching codec.
   #[inline]
   pub(crate) fn start_line_body(&self) -> &'a [u8] {
     self

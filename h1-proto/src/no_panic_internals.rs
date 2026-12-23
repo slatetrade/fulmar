@@ -28,7 +28,7 @@
 //! resolved in the crate root's scope, and every target below is `pub(crate)`,
 //! which `rustdoc::private_intra_doc_links` refuses under `-D warnings`.
 
-use crate::{Error, H1Error, HeadView, RequestLine, StatusLine, Target};
+use crate::{BodyFraming, Error, H1Error, HeadView, RequestLine, StatusLine, Target};
 
 /// Forwards to `crate::head::find_head_end` — the incremental head-terminator
 /// scan.
@@ -44,18 +44,18 @@ pub fn validate_field_value(bytes: &[u8]) -> Result<(), usize> {
   crate::head::swar::validate_field_value(bytes)
 }
 
-/// Forwards to `crate::head::parse_request_line` — the RFC 9112 §3
+/// Forwards to `head::request_line::parse_request_line` — the RFC 9112 §3
 /// request-line codec.
 #[inline]
 pub fn parse_request_line(line: &[u8]) -> Result<RequestLine<'_>, H1Error> {
-  crate::head::parse_request_line(line)
+  crate::head::request_line::parse_request_line(line)
 }
 
-/// Forwards to `crate::head::parse_status_line` — the RFC 9112 §4 status-line
+/// Forwards to `head::status_line::parse_status_line` — the RFC 9112 §4 status-line
 /// codec.
 #[inline]
 pub fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> {
-  crate::head::parse_status_line(line)
+  crate::head::status_line::parse_status_line(line)
 }
 
 /// Forwards to `crate::body::chunked::parse_chunk_size` — the RFC 9112 §7.1
@@ -137,13 +137,25 @@ pub fn encode_status_head_slice(
   crate::head::encode::encode_status_head_slice(code, reason, prepared, out)
 }
 
-/// Forwards to `crate::head::scan_head` — the bounded one-pass field-section
+/// Forwards to `head::scan::scan_head` — the bounded one-pass field-section
 /// scan.
 ///
 /// Smoke only, never link-checked: see the module doc.
 #[inline]
 pub fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
-  crate::head::scan_head(head)
+  crate::head::scan::scan_head(head)
+}
+
+/// Forwards to `head::received::Received` — a request head as a connection reads one
+/// that arrives whole, up to its framing. With `memspan` that is the index and, for
+/// what it leaves, the scanner.
+#[inline]
+pub fn receive_request_head(input: &[u8]) -> Result<Option<(HeadView<'_>, BodyFraming)>, H1Error> {
+  let Some(head) = crate::head::Received::<RequestLine<'_>>::from_buffer(input)? else {
+    return Ok(None);
+  };
+  let (framing, _) = head.validate(&head.line()?)?;
+  Ok(Some((head.view(), framing)))
 }
 
 /// Forwards to `crate::body::overruns` — the one spelling of the early-exit

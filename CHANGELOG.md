@@ -1,5 +1,14 @@
 # UNRELEASED
 
+## `h1-proto` — a connection indexes a head before it reads it
+
+### Changed
+
+- **With the feature `memspan`, `Connection` reads a head in both modes as the stateless parsers do:** by
+  the lines that two bit masks for each 64 bytes give, on AVX2, AVX-512, NEON and `simd128`. A head that
+  arrives in pieces is still searched for its end alone until that is there. What a connection accepts,
+  what it refuses, and its errors are as before, and it holds no more memory.
+
 ## `h1-proto` — the stateless head parsers index a head before they read it
 
 ### Added

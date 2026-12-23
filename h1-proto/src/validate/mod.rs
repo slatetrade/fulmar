@@ -166,11 +166,22 @@ pub(crate) fn validate_request(
   v: &HeadView<'_>,
 ) -> Result<(BodyFraming, HeadDirectives), H1Error> {
   check_target_method(rl)?;
+  validate_request_head(rl.version, v, false)
+}
+
+/// [`validate_request`] behind the pairing of target and method, for a request line
+/// whose target has the form that goes with its method. `host_is_plain` is as in
+/// [`validate_request_with`].
+pub(crate) fn validate_request_head(
+  version: Version,
+  v: &HeadView<'_>,
+  host_is_plain: bool,
+) -> Result<(BodyFraming, HeadDirectives), H1Error> {
   validate_request_with(
-    rl.version,
+    version,
     v.start_line_bytes().len(),
     v.key_fields(),
-    false,
+    host_is_plain,
     |span| v.key_value(span),
     || v.header_all("transfer-encoding"),
     || v.header_all("content-length"),

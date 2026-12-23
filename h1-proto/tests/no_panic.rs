@@ -14,6 +14,7 @@
 //! Coverage: `find_head_end`, `validate_field_value`,
 //! `parse_request_head_into` and `parse_response_head_into`, which in a build with
 //! `memspan` are the index-first reader and the exact path behind it,
+//! `receive_request_head`, which is how a connection reads a head that arrives whole,
 //! `parse_request_line`, `parse_status_line`,
 //! `Target::scheme`, `Target::authority`, `Target::path_and_query`, `target_uri`,
 //! `parse_chunk_size` (internal leaf and stateless line parser),
@@ -154,8 +155,8 @@ use core::hint::black_box;
 use h1_proto::{
   __no_panic_internals::{
     charge, encode_request_head, encode_status_head_slice, find_head_end, head_digest, headroom,
-    overruns, parse_chunk_size, parse_request_line, parse_status_line, scan_head,
-    validate_field_value, widen,
+    overruns, parse_chunk_size, parse_request_line, parse_status_line, receive_request_head,
+    scan_head, validate_field_value, widen,
   },
   BodyFraming, BodyPlan, Error, H1Error, HeaderSlots, MAX_HEAD_BYTES, OwnedHead, ParseOptions,
   ParsedChunk, PayloadFraming, ResponseContext, Target, parse_chunk, parse_chunk_data_end,
@@ -339,6 +340,51 @@ no_panic_shim! {
       Err(_) => slots.capacity(),
     }
   }
+}
+
+no_panic_shim! {
+  /// Shim over `receive_request_head` and the walk over the fields of its view.
+  fn shim_receive_request_head(input: &[u8]) -> Result<Option<usize>, H1Error> {
+    let Some((view, framing)) = receive_request_head(input)? else {
+      return Ok(None);
+    };
+    let mut acc = usize::from(framing == BodyFraming::Chunked);
+    for (name, value) in view.headers() {
+      acc = acc.wrapping_add(name.len()).wrapping_add(value.len());
+    }
+    Ok(Some(acc))
+  }
+}
+
+#[test]
+fn a_connections_request_heads_are_panic_free() {
+  let names = "Host".len() + "Transfer-Encoding".len();
+  let values = "www.example.com".len() + "chunked".len();
+  assert_eq!(
+    shim_receive_request_head(black_box(
+      b"POST /submit?x=1 HTTP/1.1\r\nHost: www.example.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )),
+    Ok(Some(1 + names + values))
+  );
+  // Too short for the index.
+  assert_eq!(
+    shim_receive_request_head(black_box(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")),
+    Ok(Some("Hosth".len()))
+  );
+  // Two `Host` lines, which the validation refuses.
+  assert!(
+    shim_receive_request_head(black_box(
+      b"GET / HTTP/1.1\r\nHost: www.example.com\r\nHost: www.example.com\r\nAccept: */*\r\n\r\n"
+    ))
+    .is_err()
+  );
+  // No end yet.
+  assert_eq!(
+    shim_receive_request_head(black_box(
+      b"GET / HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: a client that is slow to finish"
+    )),
+    Ok(None)
+  );
 }
 
 #[test]

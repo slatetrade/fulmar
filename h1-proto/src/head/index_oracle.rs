@@ -5,11 +5,15 @@ use memspan::{Tier, TierKind};
 
 use super::{
   LineEnd,
-  fields::{FirstPass, MIN_LENGTH, PlainLine, PlainRequestLine, first_pass, has_index, read_head},
+  fields::{
+    FirstPass, MIN_LENGTH, PlainLine, PlainRequestLine, first_pass, has_index, read_head,
+    read_head_without_spans,
+  },
   index::Positions,
   oracle,
+  received::{FirstLine, Received},
   request_line::{RequestLine, Target, parse_request_line_body},
-  scan::{KeyFields, MAX_HEADERS},
+  scan::{KeyFields, MAX_HEADERS, scan_head_from_buffer},
   stateless::{
     HeaderSlots, ParseOptions, ParsedHeaders, parse_request_head_indexed,
     parse_request_head_strict, parse_response_head_indexed, parse_response_head_strict,
@@ -17,8 +21,9 @@ use super::{
   },
   status_line::{StatusLine, parse_status_line_body},
   swar::{is_origin_fast_bytes, is_simple_host_authority},
+  view::HeadView,
 };
-use crate::validate::{check_target_method, host_value_is_valid};
+use crate::validate::{check_target_method, host_value_is_valid, validate_request};
 
 const KINDS: [TierKind; 6] = [
   TierKind::Avx512,
@@ -89,6 +94,7 @@ pub(super) fn assert_request_agrees(tier: Tier, input: &[u8], options: ParseOpti
 
   let skip = skip_leading_empty_lines_capped(input, options.leading_empty_lines());
   let region = input.get(skip.unwrap_or(input.len())..).unwrap_or_default();
+  assert_connection_agrees::<RequestLine<'_>>(tier, region, is_valid);
   assert_scan_agrees::<PlainRequestLine>(tier, region, options, is_valid, |line, body| {
     let want = parse_request_line_body(body).ok().filter(|line| {
       let has_plain_target = match line.target {
@@ -126,6 +132,7 @@ pub(super) fn assert_response_agrees(tier: Tier, input: &[u8], options: ParseOpt
   };
   assert!(is_valid || got_slots.is_empty(), "{tier:?} on {input:?}");
 
+  assert_connection_agrees::<StatusLine<'_>>(tier, input, is_valid);
   assert_scan_agrees::<StatusLine<'_>>(tier, input, options, is_valid, |line, body| {
     let want = parse_status_line_body(body)
       .ok()
@@ -135,6 +142,64 @@ pub(super) fn assert_response_agrees(tier: Tier, input: &[u8], options: ParseOpt
       assert_same_status_line(line, &want);
     }
   });
+}
+
+/// What the index reads for a connection at this tier. `is_valid` says that the exact
+/// path of the stateless parsers accepts the head.
+fn assert_connection_agrees<'a, L: FirstLine<'a>>(tier: Tier, region: &'a [u8], is_valid: bool) {
+  match Received::<L>::at_tier(tier, region) {
+    Some(head) => assert_received_agrees(&head, region),
+    None => {
+      let can_index = region.len() >= MIN_LENGTH && has_index(tier.kind());
+      let is_scanned = matches!(scan_head_from_buffer(region), Ok(Some(_)));
+      assert!(
+        !(can_index && is_valid && is_scanned),
+        "{tier:?} leaves a connection's valid head to the scanner: {region:?}"
+      );
+    }
+  }
+}
+
+/// A head that the index has read for a connection, against the scanner alone. The
+/// tests and fuzz targets of a connection run it over every head that they send.
+pub(super) fn assert_received_agrees<'a, L: FirstLine<'a>>(
+  head: &Received<'a, L>,
+  input: &'a [u8],
+) {
+  let view = head.view();
+  let block = view.block();
+  let Ok(Some((end, want))) = scan_head_from_buffer(input) else {
+    panic!("the index has read a head that the scanner refuses: {input:?}");
+  };
+  assert_eq!(end, block.len(), "{input:?}");
+  assert_same_place(block, want.block());
+  oracle::assert_views_eq(block, &view, &want);
+  L::assert_agrees(head, &want);
+}
+
+/// The line, the framing and the directives of a request, or its error, against the
+/// codec and the validation over the scanner's view.
+pub(super) fn assert_same_request<'a>(head: &Received<'a, RequestLine<'a>>, view: &HeadView<'a>) {
+  let got = head
+    .line()
+    .and_then(|line| Ok((line, head.validate(&line)?)));
+  let want = parse_request_line_body(view.start_line_body())
+    .and_then(|line| Ok((line, validate_request(&line, view)?)));
+  match (got, want) {
+    (Ok((got, got_verdict)), Ok((want, want_verdict))) => {
+      assert_same_request_line(&got, &want);
+      assert_eq!(got_verdict, want_verdict);
+    }
+    (got, want) => assert_eq!(got.err(), want.err(), "{:?}", view.block()),
+  }
+}
+
+/// The line of a response, or its error, against the codec.
+pub(super) fn assert_same_response<'a>(head: &Received<'a, StatusLine<'a>>, view: &HeadView<'a>) {
+  match (head.line(), parse_status_line_body(view.start_line_body())) {
+    (Ok(got), Ok(want)) => assert_same_status_line(&got, &want),
+    (got, want) => assert_eq!(got.err(), want.err(), "{:?}", view.block()),
+  }
 }
 
 fn assert_same_request_line(got: &RequestLine<'_>, want: &RequestLine<'_>) {
@@ -192,10 +257,36 @@ fn assert_scan_agrees<'a, L: PlainLine<'a>>(
       "{tier:?}, the first pass answers {first:?} on {block:?}"
     );
   }
+  let mut other_key = KeyFields::default();
+  let mut other_positions = Positions::poisoned();
+  let other = read_head_without_spans::<L>(tier, bounded, &mut other_positions, &mut other_key);
   let Some(head) = head else {
     assert_ne!(first, FirstPass::Head);
+    // Without spans the options do not say how many fields are too many.
+    assert!(other.is_none_or(|other| other.field_count > most_fields));
     return;
   };
+  let Some(other) = other else {
+    panic!("{tier:?} reads this head only when it keeps spans: {bounded:?}");
+  };
+  assert_eq!(
+    (
+      other.end,
+      other.start_line_end,
+      other.field_count,
+      other.host_is_plain,
+      other.line.is_some()
+    ),
+    (
+      head.end,
+      head.start_line_end,
+      head.field_count,
+      head.host_is_plain,
+      head.line.is_some()
+    ),
+    "{tier:?} on {bounded:?}"
+  );
+  oracle::assert_key_fields_eq(bounded, &other_key, &key);
 
   assert_eq!(
     oracle::find_head_end_capped(bounded, 0, options.max_head_bytes()),
