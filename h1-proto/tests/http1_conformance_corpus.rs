@@ -10,8 +10,12 @@
 use h1_proto::{
   BodyPlan, Client, Connection, Error, General, HeaderSlots, Item, MAX_HEADERS, ParseOptions,
   ParsedChunk, ResponseContext, Server, StartLine, SuggestedStatus, Target, Version, parse_chunk,
-  parse_chunk_size, parse_chunk_trailers_into, parse_request_head_into, parse_response_head_into,
+  parse_chunk_size, parse_chunk_trailers_into,
 };
+
+mod both_paths;
+
+use both_paths::{parse_request_head_into, parse_response_head_into};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Expected {

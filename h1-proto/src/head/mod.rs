@@ -30,6 +30,9 @@ pub(crate) mod encode;
 pub(crate) mod fields;
 #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
 pub(crate) mod index;
+#[cfg(all(feature = "memspan", any(test, fuzzing)))]
+#[cfg_attr(fuzzing, allow(clippy::expect_used, clippy::panic))]
+pub(crate) mod index_oracle;
 // Test/fuzz differential oracle intentionally panics on scanner divergence.
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(fuzzing, allow(clippy::expect_used, clippy::panic))]

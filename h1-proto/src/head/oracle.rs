@@ -306,7 +306,7 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
   scan_head_with(head, MAX_HEAD_BYTES, MAX_HEADERS, |_, _, _| {})
 }
 
-fn assert_key_fields_eq(block: &[u8], got: &KeyFields, expected: &KeyFields) {
+pub(super) fn assert_key_fields_eq(block: &[u8], got: &KeyFields, expected: &KeyFields) {
   assert_eq!(
     got.host.map(|s| (s.value_at(), s.value_in(block))),
     expected.host.map(|s| (s.value_at(), s.value_in(block))),
@@ -539,6 +539,11 @@ pub(crate) fn assert_scanner_matches_oracle(
       }
     }
   }
+
+  // 4) The index-first reader against the stateless parsers and against this
+  // oracle, on every tier.
+  #[cfg(feature = "memspan")]
+  super::index_oracle::assert_index_agrees(input, opts);
 }
 
 #[cfg(test)]

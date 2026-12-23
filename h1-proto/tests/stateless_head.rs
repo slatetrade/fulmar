@@ -5,10 +5,13 @@
 use h1_proto::{
   BodyFraming, BodyPlan, Client, ClientTunnelOutcome, Connection, Error, General, H1Error,
   HeaderSlots, Item, Limits, MAX_HEAD_BYTES, MAX_HEADERS, ParseOptions, ResponseContext, Server,
-  ServerTunnelRequest, StartLine, Target, Tunnel, Version, parse_request_head_into,
-  parse_response_head_into,
+  ServerTunnelRequest, StartLine, Target, Tunnel, Version,
 };
 use proptest::prelude::*;
+
+mod both_paths;
+
+use both_paths::{parse_request_head_into, parse_response_head_into};
 
 const ORIGIN_ROOT: Target<'static> = Target::Origin {
   path_and_query: "/",
@@ -714,6 +717,48 @@ fn strict_request_matches_connection_on_valid_malformed_and_smuggling_corpus() {
     }
   );
   assert_eq!(parsed.consumed(), connect.len());
+}
+
+#[test]
+fn the_bytes_of_a_request_line_are_its_text() {
+  // One line for each form of a target (RFC 9112 §3.2).
+  let cases: [(&[u8], &str, &str, Version); 4] = [
+    (
+      b"GET /a?b=c HTTP/1.1\r\nHost: h\r\n\r\n",
+      "GET",
+      "/a?b=c",
+      Version::Http11,
+    ),
+    (
+      b"GET http://h/a HTTP/1.1\r\nHost: h\r\n\r\n",
+      "GET",
+      "http://h/a",
+      Version::Http11,
+    ),
+    (
+      b"CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n",
+      "CONNECT",
+      "h:443",
+      Version::Http11,
+    ),
+    (
+      b"OPTIONS * HTTP/1.0\r\n\r\n",
+      "OPTIONS",
+      "*",
+      Version::Http10,
+    ),
+  ];
+  for (head, method, target, version) in cases {
+    let mut slots = HeaderSlots::<8>::new();
+    let parsed = parse_request_head_into(head, &mut slots, ParseOptions::strict())
+      .expect("the head is valid")
+      .expect("the head is complete");
+    assert_eq!(parsed.request_line().method, method);
+    assert_eq!(parsed.method_bytes(), method.as_bytes());
+    assert_eq!(parsed.target_bytes(), target.as_bytes());
+    assert_eq!(parsed.version(), version);
+    assert_eq!(parsed.request_line().version, version);
+  }
 }
 
 fn tunnel_parse_connect_request(input: &[u8]) -> Result<usize, H1Error> {

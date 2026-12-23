@@ -351,6 +351,14 @@ jobs:
       - run: cargo test -p jsonrpc-proto --all-features
       - run: cargo test -p uri-proto --all-features
       - run: cargo test -p h1-proto --all-features
+      # The index-first head reader against the exact path and a frozen scalar
+      # scanner, on every tier of this runner's CPU: some fourteen million inputs,
+      # most of them made for the edges of its 64-byte blocks. The step above runs
+      # a sample of them. All of them take an optimised build.
+      - name: The index oracle in full
+        env:
+          H1_INDEX_FULL: 1
+        run: cargo test -p h1-proto --release --features memspan --lib index_oracle
       - run: cargo test -p h2-proto --all-features
       - run: cargo test -p h3-proto --all-features
       - run: cargo test -p fulmar-trace --all-features
