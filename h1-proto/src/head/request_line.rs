@@ -7,8 +7,10 @@
 
 use http_semantics::uri::{Uri, validate};
 
+#[cfg(any(test, feature = "test-no-panic"))]
+use super::{StartLine, strip_crlf};
 use super::{
-  StartLine, malformed, split_before_sp, strip_crlf,
+  malformed, split_before_sp,
   swar::{first_non_token_byte, is_origin_fast_bytes, is_token_fast},
   version::{Version, parse_version},
 };
@@ -220,9 +222,7 @@ impl core::fmt::Debug for RequestLine<'_> {
 /// any other; a well-formed `HTTP/<DIGIT>.<DIGIT>` outside 1.x — `HTTP/0.9`,
 /// `HTTP/2.0` — is `VersionNotSupported`, which a server driver answers with
 /// 505 rather than 400.
-// The head scanner delimits this line but deliberately does not parse it:
-// request against response is the connection's context, not the scanner's, so
-// the connection runs this codec over `HeadView::start_line_bytes`.
+#[cfg(any(test, feature = "test-no-panic"))]
 pub(crate) fn parse_request_line(line: &[u8]) -> Result<RequestLine<'_>, H1Error> {
   let body = strip_crlf(line, StartLine::Request)?;
   parse_request_line_body(body)

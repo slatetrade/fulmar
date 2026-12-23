@@ -12002,7 +12002,7 @@ Connection: Upgrade\r\nExpect: 100-continue\r\n\r\n";
   /// `bytes` scanned on their own, read by no connection, so the view names no
   /// exchange.
   fn view(bytes: &[u8]) -> crate::head::HeadView<'_> {
-    crate::head::scan_head(bytes).expect("the fixture is a well-formed head")
+    crate::head::scan::scan_head(bytes).expect("the fixture is a well-formed head")
   }
 
   /// Feeds `input` to `general` and pulls every item, as `drain` does, keeping

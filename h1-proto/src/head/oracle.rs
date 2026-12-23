@@ -345,7 +345,7 @@ pub(super) fn assert_key_fields_eq(block: &[u8], got: &KeyFields, expected: &Key
   assert_eq!(got.expect.has_other(), expected.expect.has_other());
 }
 
-fn assert_views_eq(block: &[u8], got: &HeadView<'_>, expected: &HeadView<'_>) {
+pub(super) fn assert_views_eq(block: &[u8], got: &HeadView<'_>, expected: &HeadView<'_>) {
   assert_eq!(got.start_line_bytes(), expected.start_line_bytes());
   assert_eq!(got.field_count(), expected.field_count());
   assert_key_fields_eq(block, got.key_fields(), expected.key_fields());

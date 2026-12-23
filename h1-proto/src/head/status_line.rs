@@ -11,8 +11,10 @@
 //! the reason-phrase is absent", so `HTTP/1.1 200\r\n` is malformed rather than
 //! a status-line with an empty phrase.
 
+#[cfg(any(test, feature = "test-no-panic"))]
+use super::{StartLine, strip_crlf};
 use super::{
-  StartLine, malformed, split_before_sp, strip_crlf,
+  malformed, split_before_sp,
   swar::validate_field_value,
   version::{Version, parse_version},
 };
@@ -68,9 +70,7 @@ impl core::fmt::Debug for StatusLine<'_> {
 /// The one exception is the version, which behaves exactly as in the
 /// request-line: a well-formed `HTTP/<DIGIT>.<DIGIT>` outside 1.x is
 /// `VersionNotSupported` rather than `Malformed`.
-// The head scanner delimits this line but deliberately does not parse it:
-// response against request is the connection's context, not the scanner's, so
-// the connection runs this codec over `HeadView::start_line_bytes`.
+#[cfg(any(test, feature = "test-no-panic"))]
 pub(crate) fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> {
   let body = strip_crlf(line, StartLine::Status)?;
   parse_status_line_body(body)

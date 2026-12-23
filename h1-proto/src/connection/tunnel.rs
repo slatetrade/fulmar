@@ -93,13 +93,11 @@ use crate::{
   event::ExchangeId,
   grammar::lists_a_protocol,
   head::{
-    HeadView, Headers, RequestLine, StatusLine, Target, Version, encode::check_target,
-    find_head_end, malformed, parse_request_line, parse_status_line, scan::KeyFields, scan_head,
-    skip_leading_empty_lines,
+    HeadView, Headers, Received, RequestLine, StatusLine, Target, Version, encode::check_target,
+    find_head_end, malformed, scan::KeyFields, skip_leading_empty_lines,
   },
   validate::{
     BodyFraming, check_response_head, ends_persistence, has_close_option, has_close_option_key,
-    validate_request,
   },
 };
 
@@ -1333,14 +1331,15 @@ impl Connection<Client, Tunnel> {
     let head = input.get(..end).unwrap_or_default();
     let leftover = input.get(end..).unwrap_or_default();
 
-    let view = match scan_head(head) {
-      Ok(view) => view,
+    let head = match Received::<StatusLine<'_>>::from_block(head) {
+      Ok(head) => head,
       Err(error) => return Err(self.fail(error)),
     };
-    let status = match parse_status_line(view.start_line_bytes()) {
+    let status = match head.line() {
       Ok(status) => status,
       Err(error) => return Err(self.fail(error)),
     };
+    let view = head.view();
     // Every condemnation of the head, from the SAME check General mode applies.
     // A head is a fault or it is not; which mode is reading it cannot change
     // that, and two recipients disagreeing about the same bytes is what RFC 9112
@@ -2534,9 +2533,10 @@ fn classify(
   head: &[u8],
   exchange: ExchangeId,
 ) -> Result<(HeadView<'_>, RequestLine<'_>, Handshake, bool), H1Error> {
-  let view = scan_head(head)?.with_exchange(exchange);
-  let request = parse_request_line(view.start_line_bytes())?;
-  let (framing, directives) = validate_request(&request, &view)?;
+  let head = Received::<RequestLine<'_>>::from_block(head)?;
+  let request = head.line()?;
+  let (framing, directives) = head.validate(&request)?;
+  let view = head.view().with_exchange(exchange);
   // Every handshake message here is its head — see `HANDSHAKE_HAS_NO_CONTENT`.
   //
   // `Content-Length: 0` announces no octets, so it states the SAME message: RFC

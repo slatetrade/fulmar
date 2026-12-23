@@ -42,13 +42,11 @@ use crate::{
   error::{Error, H1Error, Refusal},
   event::{ExchangeId, Item, Items, StartLine},
   head::{
-    HeadView, StatusLine, Version, find_head_end, malformed, parse_request_line_body,
-    parse_status_line_body, scan::MAX_LEADING_EMPTY_LINES, scan_head, scan_head_from_buffer,
-    skip_leading_empty_lines,
+    HeadView, Received, RequestLine, StatusLine, Version, find_head_end, malformed,
+    received::FirstLine, scan::MAX_LEADING_EMPTY_LINES, skip_leading_empty_lines,
   },
   validate::{
-    BodyFraming, HeadDirectives, check_response_head, has_close_option, validate_request,
-    validate_response,
+    BodyFraming, HeadDirectives, check_response_head, has_close_option, validate_response,
   },
 };
 
@@ -343,6 +341,24 @@ fn head<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
   }
 }
 
+/// The head at the start of `region`, or `None` while it has not all arrived.
+///
+/// `watermark` bytes of it have been scanned by earlier calls without its end. From
+/// there on only the end is looked for, and the head is read once it is there: so
+/// what a peer sends in pieces is still read in time linear to its length.
+fn receive<'a, L: FirstLine<'a>>(
+  region: &'a [u8],
+  watermark: usize,
+) -> Result<Option<Received<'a, L>>, H1Error> {
+  if watermark == 0 {
+    return Received::from_buffer(region);
+  }
+  let Some(end) = find_head_end(region, watermark)? else {
+    return Ok(None);
+  };
+  Received::from_block(region.get(..end).unwrap_or_default()).map(Some)
+}
+
 /// Server: the RFC 9112 §3 request-line and the fields under it.
 fn server_head<'a>(
   it: &mut Items<'a, '_>,
@@ -361,43 +377,25 @@ fn server_head<'a>(
   };
   let region = rest.get(skip..).unwrap_or_default();
 
-  let (end, parsed) = if *it.watermark == 0 {
-    let (end, view) = match scan_head_from_buffer(region) {
-      Ok(Some(found)) => found,
-      Ok(None) => {
-        *it.watermark = (*it.watermark).max(region.len());
-        return Ok(Step::Stop);
-      }
-      Err(error) => return Err(fail(it, error)),
-    };
-    let parsed = match parse_request_head_view(view) {
-      Ok(parsed) => parsed,
-      Err(error) => return Err(fail(it, error)),
-    };
-    (end, parsed)
-  } else {
-    let end = match find_head_end(region, *it.watermark) {
-      Ok(Some(end)) => end,
-      Ok(None) => {
-        // Need-more: nothing is consumed, and the scan resumes here next time.
-        // `max` rather than assignment: the watermark is progress through ONE
-        // head, so it may never go backwards — and an offer SHORTER than the last
-        // one (an empty re-offer is the easy way to produce one) would otherwise
-        // clobber it and make the next scan restart from a byte already looked at,
-        // which is the linearity property this field exists for.
-        *it.watermark = (*it.watermark).max(region.len());
-        return Ok(Step::Stop);
-      }
-      Err(error) => return Err(fail(it, error)),
-    };
-
-    let block = region.get(..end).unwrap_or_default();
-    let parsed = match parse_request_head(block) {
-      Ok(parsed) => parsed,
-      Err(error) => return Err(fail(it, error)),
-    };
-    (end, parsed)
+  let head = match receive(region, *it.watermark) {
+    Ok(Some(head)) => head,
+    Ok(None) => {
+      // Need-more: nothing is consumed, and the scan resumes here next time.
+      // `max` rather than assignment: the watermark is progress through ONE
+      // head, so it may never go backwards — and an offer SHORTER than the last
+      // one (an empty re-offer is the easy way to produce one) would otherwise
+      // clobber it and make the next scan restart from a byte already looked at,
+      // which is the linearity property this field exists for.
+      *it.watermark = (*it.watermark).max(region.len());
+      return Ok(Step::Stop);
+    }
+    Err(error) => return Err(fail(it, error)),
   };
+  let parsed = match parse_request_head(&head) {
+    Ok(parsed) => parsed,
+    Err(error) => return Err(fail(it, error)),
+  };
+  let end = parsed.view.block().len();
 
   // RFC 9110 §7.8's two halves; `&&` short-circuits, so a request without
   // `Upgrade` never runs the protocol-list scan — nor the digest below it.
@@ -462,40 +460,21 @@ fn client_head<'a>(
   // that is expecting to receive and parse a request-line", and §9.2 scopes the
   // client's CRLF discard to a connection with nothing outstanding. With a
   // request in flight, the next byte is the status-line's first.
-  let (end, parsed) = if *it.watermark == 0 {
-    let (end, view) = match scan_head_from_buffer(rest) {
-      Ok(Some(found)) => found,
-      Ok(None) => {
-        *it.watermark = (*it.watermark).max(rest.len());
-        return Ok(Step::Stop);
-      }
-      Err(error) => return Err(fail(it, error)),
-    };
-    let parsed = match parse_response_head_view(view, exchange, *it.peer_close) {
-      Ok(ResponseHead::Message(parsed)) => parsed,
-      Ok(ResponseHead::Switch(view)) => return Ok(Step::Yield(switch(it, rest, start, end, view))),
-      Err(error) => return Err(fail(it, error)),
-    };
-    (end, parsed)
-  } else {
-    let end = match find_head_end(rest, *it.watermark) {
-      Ok(Some(end)) => end,
-      Ok(None) => {
-        // `max` for the same reason as the server path above: a watermark belongs
-        // to one head and only ever moves forward within it.
-        *it.watermark = (*it.watermark).max(rest.len());
-        return Ok(Step::Stop);
-      }
-      Err(error) => return Err(fail(it, error)),
-    };
-
-    let block = rest.get(..end).unwrap_or_default();
-    let parsed = match parse_response_head(block, exchange, *it.peer_close) {
-      Ok(ResponseHead::Message(parsed)) => parsed,
-      Ok(ResponseHead::Switch(view)) => return Ok(Step::Yield(switch(it, rest, start, end, view))),
-      Err(error) => return Err(fail(it, error)),
-    };
-    (end, parsed)
+  let head = match receive(rest, *it.watermark) {
+    Ok(Some(head)) => head,
+    Ok(None) => {
+      // `max` for the same reason as the server path above: a watermark belongs
+      // to one head and only ever moves forward within it.
+      *it.watermark = (*it.watermark).max(rest.len());
+      return Ok(Step::Stop);
+    }
+    Err(error) => return Err(fail(it, error)),
+  };
+  let end = head.view().block().len();
+  let parsed = match parse_response_head(&head, exchange, *it.peer_close) {
+    Ok(ResponseHead::Message(parsed)) => parsed,
+    Ok(ResponseHead::Switch(view)) => return Ok(Step::Yield(switch(it, rest, start, end, view))),
+    Err(error) => return Err(fail(it, error)),
   };
 
   // RFC 9110 §15.2.1: an interim response is a head the driver sees without the
@@ -611,16 +590,10 @@ struct ParsedHead<'a> {
   version: Version,
 }
 
-/// Scans, parses, and validates a REQUEST head.
-fn parse_request_head(block: &[u8]) -> Result<ParsedHead<'_>, H1Error> {
-  let view = scan_head(block)?;
-  parse_request_head_view(view)
-}
-
-/// Parses and validates a REQUEST head from an already-scanned [`HeadView`].
-fn parse_request_head_view(view: HeadView<'_>) -> Result<ParsedHead<'_>, H1Error> {
-  let request_line = parse_request_line_body(view.start_line_body())?;
-  let (framing, directives) = validate_request(&request_line, &view)?;
+/// Parses and validates a REQUEST head.
+fn parse_request_head<'a>(head: &Received<'a, RequestLine<'a>>) -> Result<ParsedHead<'a>, H1Error> {
+  let request_line = head.line()?;
+  let (framing, directives) = head.validate(&request_line)?;
   // Refused after validation, so that a CONNECT which is ALSO malformed is
   // diagnosed by what is wrong with it. A well-formed one is refused for the
   // mode it needs and does not have; the fault is on the wire rather than in the
@@ -630,7 +603,7 @@ fn parse_request_head_view(view: HeadView<'_>) -> Result<ParsedHead<'_>, H1Error
     return Err(H1Error::Framing(CONNECT_NEEDS_TUNNEL));
   }
   Ok(ParsedHead {
-    view,
+    view: head.view(),
     framing,
     directives,
     interim: false,
@@ -657,27 +630,18 @@ enum ResponseHead<'a> {
   Switch(HeadView<'a>),
 }
 
-/// Scans, parses, and validates a RESPONSE head against the request it answers.
+/// Parses and validates a RESPONSE head against the request it answers.
 ///
 /// `peer_close` is the connection's accumulated RFC 9112 §9.6 fact, and the 101
 /// arm is the only thing that reads it; every other decision here is a property
 /// of the block and the exchange alone.
-fn parse_response_head(
-  block: &[u8],
+fn parse_response_head<'a>(
+  head: &Received<'a, StatusLine<'a>>,
   exchange: Exchange,
   peer_close: bool,
-) -> Result<ResponseHead<'_>, H1Error> {
-  let view = scan_head(block)?;
-  parse_response_head_view(view, exchange, peer_close)
-}
-
-/// Parses and validates a RESPONSE head from an already-scanned [`HeadView`].
-fn parse_response_head_view(
-  view: HeadView<'_>,
-  exchange: Exchange,
-  peer_close: bool,
-) -> Result<ResponseHead<'_>, H1Error> {
-  let status_line = parse_status_line_body(view.start_line_body())?;
+) -> Result<ResponseHead<'a>, H1Error> {
+  let view = head.view();
+  let status_line = head.line()?;
   // Answered ahead of validation, which is written to rely on it: a 101 is not a
   // response whose body needs framing, it is the end of HTTP framing on this
   // connection.

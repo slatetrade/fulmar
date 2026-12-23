@@ -11,7 +11,7 @@
 //! Otherwise a debug build runs some ten thousand, and Miri a few hundred.
 
 use super::{
-  super::scan::{MAX_HEAD_BYTES, MAX_LEADING_EMPTY_LINES},
+  super::scan::{MAX_HEAD_BYTES, MAX_LEADING_EMPTY_LINES, scan_head},
   *,
 };
 
@@ -178,6 +178,36 @@ fn heads_from_the_field() {
 
 /// A head in pieces: every cut of it is unfinished, and comes again with more behind
 /// it. So none pays for the index, however it is cut.
+/// A connection reads its heads by the index: those that arrive whole, and those
+/// whose end it had to wait for.
+#[test]
+fn a_connection_reads_by_the_index() {
+  fn check<'a, L: FirstLine<'a>>(head: &'a [u8]) {
+    let whole = Received::<L>::from_buffer(head).unwrap().unwrap();
+    let measured = Received::<L>::from_block(head).unwrap();
+    for received in [whole, measured] {
+      assert_eq!(received.is_plain(), has_index(Tier::current().kind()));
+      assert_eq!(received.view().block(), head);
+    }
+  }
+  check::<RequestLine<'_>>(
+    b"GET /index.html HTTP/1.1\r\nHost: www.example.com\r\nAccept: text/html\r\n\r\n",
+  );
+  check::<StatusLine<'_>>(
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1256\r\n\r\n",
+  );
+}
+
+/// The index stops behind the first head of a block, and the scanner refuses the rest.
+#[test]
+fn a_measured_head_is_the_whole_block() {
+  let head = b"GET / HTTP/1.1\r\nHost: www.example.com\r\nAccept: text/html\r\n\r\n";
+  let block = join(&[head, head]);
+  let refused = Received::<RequestLine<'_>>::from_block(&block).err();
+  assert!(refused.is_some());
+  assert_eq!(refused, scan_head(&block).err());
+}
+
 #[test]
 fn every_piece_of_a_head() {
   let step = scale(1, 1, 37);

@@ -623,12 +623,6 @@ h1_proto::head::LineEnd::Crlf
 h1_proto::head::LineEnd::Crlf.body
 h1_proto::head::LineEnd::Crlf.end
 h1_proto::head::LineEnd::Partial
-h1_proto::head::StartLine
-h1_proto::head::StartLine::Request
-h1_proto::head::StartLine::Status
-h1_proto::head::StartLine::bare
-h1_proto::head::StartLine::trailing
-h1_proto::head::StartLine::unterminated
 h1_proto::head::delimit_line
 h1_proto::head::encode
 h1_proto::head::encode::COLON_SP
@@ -687,7 +681,6 @@ h1_proto::head::request_line::Target::scheme
 h1_proto::head::request_line::as_str
 h1_proto::head::request_line::parse_absolute
 h1_proto::head::request_line::parse_method
-h1_proto::head::request_line::parse_request_line
 h1_proto::head::request_line::parse_target
 h1_proto::head::request_line::split_absolute
 h1_proto::head::request_line::split_authority
@@ -735,8 +728,6 @@ h1_proto::head::status_line::StatusLine.version
 h1_proto::head::status_line::StatusLine::fmt
 h1_proto::head::status_line::is_reason_byte
 h1_proto::head::status_line::parse_code
-h1_proto::head::status_line::parse_status_line
-h1_proto::head::strip_crlf
 h1_proto::head::target
 h1_proto::head::target::TargetUri
 h1_proto::head::target::TargetUri.authority
