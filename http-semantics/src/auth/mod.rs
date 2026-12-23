@@ -68,7 +68,7 @@
 //! |---|---|---|
 //! | where a run with no string admitted in it ends | `raw_comma_end` | `raw_comma_end` |
 //! | that a close is not an END, and what may stand behind one | `after_close` | `after_close` |
-//! | that a DQUOTE opens nothing where no production admits a value | `element_end` | `parameter_end`, over `raw_run_end` |
+//! | that a DQUOTE opens nothing where no production admits a value | `element_end` | `repetition`, over `raw_run_end` |
 //! | where a REFUSED element's end is, or that there is none | `refused_element_end` | `refused_member_end` |
 //! | what a caller is told when there is none | [`AuthError::ChallengeBoundaryUnknown`] | `ListError::MemberBoundaryUnknown` |
 //! | that `( token / quoted-string )` is one alternative taken WHOLE | `auth_param` | `parse_param` |

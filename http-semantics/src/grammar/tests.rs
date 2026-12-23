@@ -552,28 +552,39 @@ fn a_later_parameters_trailing_bytes_are_reported_and_not_as_its_own() {
   );
 }
 
-// `has_bare_comma` answers through the same `member_end` the walk behind it
+// `singleton_member` answers through the same `scan_parameters` the list walk
 // uses, so the two cannot disagree about which commas are data. A DQUOTE at a
 // position §5.6.6 admits no string at hides no comma from it, and a value it
 // called singular while the walk yielded two members would be a `Content-Type`
 // refused by neither.
+fn singleton_has_bare_comma(
+  value: &[u8],
+  syntax: ParamSyntax,
+  valueless: ValuelessParameter,
+) -> bool {
+  matches!(
+    singleton_member(value, |_| Some(()), syntax, valueless),
+    Err(SingletonError::BareComma)
+  )
+}
+
 #[test]
-fn has_bare_comma_sees_a_comma_no_quoted_string_admits() {
+fn singleton_member_sees_a_comma_no_quoted_string_admits() {
   // The value of `p` already took the `token` alternative.
-  assert!(has_bare_comma(
+  assert!(singleton_has_bare_comma(
     b"text/plain;p=x\"y,z\"",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
   ));
   // Behind a value that already closed.
-  assert!(has_bare_comma(
+  assert!(singleton_has_bare_comma(
     b"text/plain;p=\"a\"junk,z",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
   ));
   // And the commas that ARE data stay data, through as many repetitions of
   // `parameters` as the member has.
-  assert!(!has_bare_comma(
+  assert!(!singleton_has_bare_comma(
     b"text/plain;p=\"a,b\";q=\"c,d\"",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
@@ -581,7 +592,7 @@ fn has_bare_comma_sees_a_comma_no_quoted_string_admits() {
 
   // The `=` is what makes a value position a value position. `p "a,b"` reaches
   // no `parameter-value` at all, so the DQUOTE behind `p ` opens nothing.
-  assert!(has_bare_comma(
+  assert!(singleton_has_bare_comma(
     b"text/plain;p \"a,b\"",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
@@ -591,12 +602,12 @@ fn has_bare_comma_sees_a_comma_no_quoted_string_admits() {
   // not allow whitespace (not even "bad" whitespace) around the "=" character."
   // RFC 9110 §11.2's `auth-param` DOES carry `BWS` there, and reading §11.2's
   // rule here would hide both of these commas.
-  assert!(has_bare_comma(
+  assert!(singleton_has_bare_comma(
     b"text/plain;p =\"a,b\"",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
   ));
-  assert!(has_bare_comma(
+  assert!(singleton_has_bare_comma(
     b"text/plain;p= \"a,b\"",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
@@ -604,23 +615,23 @@ fn has_bare_comma_sees_a_comma_no_quoted_string_admits() {
 }
 
 #[test]
-fn has_bare_comma_ignores_a_comma_inside_a_quoted_string() {
-  assert!(!has_bare_comma(
+fn singleton_member_ignores_a_comma_inside_a_quoted_string() {
+  assert!(!singleton_has_bare_comma(
     b"text/plain;boundary=\"a,b\"",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
   ));
-  assert!(has_bare_comma(
+  assert!(singleton_has_bare_comma(
     b"text/plain, text/html",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
   ));
-  assert!(has_bare_comma(
+  assert!(singleton_has_bare_comma(
     b"text/plain,",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
   ));
-  assert!(!has_bare_comma(
+  assert!(!singleton_has_bare_comma(
     b"text/plain",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
@@ -819,35 +830,35 @@ fn the_join_re_enters_the_callers_own_parameter_production() {
   assert!(walk.next().is_none());
 }
 
-// The same question `has_bare_comma` asks for RFC 9110 §8.3's singleton rule,
-// asked of both productions. It answers through `member_end`, so it moves with
-// the caller's grammar exactly as the walk does — a value that is one member to
-// §10.1.4 and two to §5.6.6 has to be reported as each to each, or a field
-// would pass as singular and then yield two members.
+// The same question `singleton_member` asks for RFC 9110 §8.3's singleton rule,
+// asked of both productions. It answers through `scan_parameters`, so it moves
+// with the caller's grammar exactly as the walk does — a value that is one
+// member to §10.1.4 and two to §5.6.6 has to be reported as each to each, or a
+// field would pass as singular and then yield two members.
 #[test]
-fn has_bare_comma_answers_under_the_callers_own_parameter_production() {
-  assert!(!has_bare_comma(
+fn singleton_member_answers_under_the_callers_own_parameter_production() {
+  assert!(!singleton_has_bare_comma(
     b"gzip;p = \"a,b\"",
     ParamSyntax::TransferParameter,
     ValuelessParameter::Refused
   ));
-  assert!(has_bare_comma(
+  assert!(singleton_has_bare_comma(
     b"gzip;p = \"a,b\"",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
   ));
   // Where the two productions agree, so do the answers.
-  assert!(!has_bare_comma(
+  assert!(!singleton_has_bare_comma(
     b"gzip;p=\"a,b\"",
     ParamSyntax::TransferParameter,
     ValuelessParameter::Refused
   ));
-  assert!(!has_bare_comma(
+  assert!(!singleton_has_bare_comma(
     b"gzip;p=\"a,b\"",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
   ));
-  assert!(has_bare_comma(
+  assert!(singleton_has_bare_comma(
     b"gzip, chunked",
     ParamSyntax::TransferParameter,
     ValuelessParameter::Refused
@@ -864,12 +875,16 @@ fn has_bare_comma_answers_under_the_callers_own_parameter_production() {
   // field wants is a comma the value provably has. The walk agrees by
   // construction — it yields `m` and then `ListError::MemberBoundaryUnknown`,
   // so nothing behind the fault is read as a member either.
-  assert!(!has_bare_comma(
-    b"m;p;q=\"a,b\", x",
-    ParamSyntax::Parameter,
-    ValuelessParameter::Refused
+  assert!(matches!(
+    singleton_member(
+      b"m;p;q=\"a,b\", x",
+      |_| Some(()),
+      ParamSyntax::Parameter,
+      ValuelessParameter::Refused
+    ),
+    Err(SingletonError::Param(ListError::MissingParameterValue))
   ));
-  assert!(has_bare_comma(
+  assert!(singleton_has_bare_comma(
     b"m;p;q=\"a,b\", x",
     ParamSyntax::Parameter,
     ValuelessParameter::Reported
@@ -1815,7 +1830,7 @@ fn no_member_is_manufactured_from_inside_a_quoted_value() {
 // The other half of the same harm, and the one a candidate taken from the
 // greedy extent walked straight into: a member HIDDEN rather than manufactured.
 //
-// `parameter_end` cuts the refused repetition's extent by OPENING the string at
+// `repetition` cuts the refused repetition's extent by OPENING the string at
 // its value position — that is the one place a repetition's extent comes from,
 // and `ParamIter` needs it to hand the caller the refused bytes. Where that
 // string swallows a comma, the extent stands past an offset at which the
@@ -1947,7 +1962,7 @@ fn no_member_is_hidden_behind_a_greedily_cut_extent() {
 // Every offset below is MEASURED. The two that matter are a pair. The comma
 // taken from the fault — the `;` at offset 1, the last offset every reading
 // stands outside an RFC 9110 §5.6.4 quoted-string at — is the one at offset 5,
-// which the string opened at offset 4 swallows. The extent `parameter_end` cuts
+// which the string opened at offset 4 swallows. The extent `repetition` cuts
 // for that repetition opens the same string, so it runs past the close, takes
 // the `t` behind it raw, and stops at the comma at offset 8 — which no reading
 // holds inside a string. A candidate taken from the extent is certified there
@@ -1967,11 +1982,21 @@ fn the_shortest_named_section_in_the_shape_is_pinned() {
     assert!(readings_at(VALUE, 1, 5, syntax).covers(), "{syntax:?}");
 
     // The extent, and the later comma a candidate taken from it reaches.
-    let (Delim::At(cut), trails) = parameter_end(VALUE, 2, syntax) else {
+    let (Delim::At(cut), verdict) = repetition(
+      VALUE,
+      2,
+      QuotedTail::Ends,
+      syntax,
+      ValuelessParameter::Refused,
+    ) else {
       panic!("the repetition's extent is on the line in hand: {syntax:?}");
     };
     assert_eq!(cut, 8, "{syntax:?}");
-    assert!(trails, "{syntax:?}");
+    assert_eq!(
+      verdict.and_then(Result::err),
+      Some(ListError::NotAToken),
+      "{syntax:?}"
+    );
     assert_eq!(raw_comma_end(VALUE, cut), 8, "{syntax:?}");
     assert!(!readings_at(VALUE, 1, 8, syntax).covers(), "{syntax:?}");
 
@@ -2016,9 +2041,9 @@ fn the_shortest_named_section_in_the_shape_is_pinned() {
 // every reading stands outside a string at: the earliest comma from there is
 // the member's end under the reading that opens nothing, and no reading ends
 // the member in front of it. A candidate taken from a later offset — the
-// greedy extent `parameter_end` cut for the refused repetition, which is what
-// `scan_parameters` used to pass — can be a comma a reading already ended the
-// member behind, and certifying it hides whatever the sender wrote between.
+// greedy extent `repetition` cuts for the refused repetition — can be a comma a
+// reading already ended the member behind, and certifying it hides whatever the
+// sender wrote between.
 //
 // RFC 9110 §5.6.4's `quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE`
 // opens at a DQUOTE and at nothing else, and the two positions either
@@ -2277,7 +2302,7 @@ fn a_refused_members_end_is_the_comma_no_reading_covers() {
     ),
     // The same bytes under RFC 9110 §5.6.6, which brackets the empty slot, so
     // the fault is the `a` repetition itself rather than the slot. The state
-    // walk starts there, at 2, and not at the end `parameter_end` cut for that
+    // walk starts there, at 2, and not at the end `repetition` cut for that
     // repetition by opening its string.
     (
       b"m;;a=\"x;b=\"y,chunked,z\",w",
@@ -2299,7 +2324,7 @@ fn a_refused_members_end_is_the_comma_no_reading_covers() {
       Some(16),
     ),
     // The comma a candidate taken from the greedy extent would have skipped
-    // past. `parameter_end` opens the string at the first parameter's value
+    // past. `repetition` opens the string at the first parameter's value
     // position and runs to the DQUOTE at the second's, so the extent it cuts
     // reaches the comma in front of the last member — an offset every reading
     // does stand outside. The candidate is this one instead, at 9, which the
@@ -2388,9 +2413,9 @@ fn a_refused_members_end_is_the_comma_no_reading_covers() {
 // rather than argued: `scan_parameters` passes the `;` that opened the refused
 // repetition, `seek` passes the first byte of an element of the refused member,
 // and the arm behind the join passes what `after_close` left it on. The last
-// row is the one that caught them apart — `scan_parameters` took its candidate
-// comma from the greedy extent `parameter_end` cut rather than from the fault,
-// so it certified a comma the other two refused.
+// row tells them apart: a candidate comma taken from the greedy extent
+// `repetition` cuts, rather than from the fault, is one `scan_parameters`
+// would certify and the other two refuse.
 #[test]
 fn the_three_entrances_reach_one_verdict() {
   /// One tail, spelled so the refusal is found by `scan_parameters`, by the
@@ -2448,7 +2473,7 @@ fn the_three_entrances_reach_one_verdict() {
       Some(b"chunked"),
     ),
     // The REFUSED repetition opens a string of its own, and the extent
-    // `parameter_end` cuts for it runs past a comma. Here the `scan` spelling
+    // `repetition` cuts for it runs past a comma. Here the `scan` spelling
     // is the tail itself, since that entrance is the only one whose fault is a
     // repetition with an extent: the string at the first parameter's value
     // position closes at the DQUOTE at the second's, so the extent reaches the
@@ -3525,13 +3550,20 @@ fn check_one(value: &[u8]) -> (u64, u64, u64) {
         "{value:?} {syntax:?}"
       );
       refused += u64::from(enumerated);
-      // The shape: a refused repetition whose extent `parameter_end` cut by
+      // The shape: a refused repetition whose extent `repetition` cut by
       // opening its string runs PAST this comma, to a later one no reading
       // holds inside a string. A candidate taken from that extent would be
       // certified; the reading that leaves the string shut ended the member
       // here, so the answer is that there is no boundary to give.
       if value.first() == Some(&b';')
-        && let (Delim::At(cut), _) = parameter_end(value, 1, syntax)
+        && let Delim::At(cut) = repetition(
+          value,
+          1,
+          QuotedTail::Ends,
+          syntax,
+          ValuelessParameter::Refused,
+        )
+        .0
         && let greedy = raw_comma_end(value, cut)
         && greedy != end
         && !readings_at(value, 0, greedy, syntax).covers()
@@ -3684,14 +3716,14 @@ fn walk_one(value: &[u8]) -> (u64, u64, u64) {
       }
     }
     // The shape, at the entrance the walk itself stands on: the extent
-    // `parameter_end` cuts for the first repetition — by opening that
+    // `repetition` cuts for the first repetition — by opening that
     // repetition's own string — runs past the comma taken from the `;` to a
     // later one no reading holds inside a string. That later comma is where a
     // candidate taken from the extent would have been certified, and the walk
     // would have resumed behind whatever the sender wrote between the two.
     let shaped = matches!(
-      parameter_end(value, 2, syntax),
-      (Delim::At(cut), _)
+      repetition(value, 2, QuotedTail::Ends, syntax, ValuelessParameter::Refused).0,
+      Delim::At(cut)
         if raw_comma_end(value, cut) != raw_comma_end(value, 1)
           && !readings_at(value, 1, raw_comma_end(value, cut), syntax).covers()
     );
@@ -3843,7 +3875,7 @@ fn every_reading_is_carried_over_a_generated_corpus() {
   // or covered everything, would agree with an enumeration that did the same
   // and prove neither half of the property.
   //
-  // `shaped` is the count of sections in which the extent `parameter_end` cuts
+  // `shaped` is the count of sections in which the extent `repetition` cuts
   // for a refused repetition runs past the comma this rule certifies, to a
   // later one no reading covers. Those are the sections at which a candidate
   // taken from the extent rather than from the fault hides a member, and the

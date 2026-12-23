@@ -1734,53 +1734,69 @@ where
   }
 }
 
-/// Whether a comma appears OUTSIDE the RFC 9110 §5.6.4 quoted-strings §5.6.6
-/// admits — which is to say, whether the value holds more than one member.
+/// Why [`singleton_member`] refused a single-line singleton field value.
+pub(crate) enum SingletonError {
+  /// A comma appeared outside a quoted-string at the top level.
+  BareComma,
+  /// The member name was empty or rejected by the caller's name grammar.
+  BadName,
+  /// A parameter grammar fault.
+  Param(ListError),
+}
+
+/// Parses a single-line singleton field value in one pass: refuses any
+/// top-level comma, validates the member name with `parse_name`, and validates
+/// every parameter without re-walking the slice.
 ///
-/// A singleton field cannot answer this by counting members: §5.6.1.2 has the
-/// walk skip empty elements, so `text/plain,` yields one member and looks
-/// singular. The comma itself is the evidence.
+/// The error precedence is that of checking [`member_end`] for a bounded
+/// top-level comma, then taking the first element of
+/// [`parameterised_list_with`] over `[value]` and draining its
+/// [`ListMember::params`]:
 ///
-/// Asked through [`member_end`], which is where this module decides where a
-/// member stops, and under the caller's own [`ParamSyntax`] and
-/// [`ValuelessParameter`], which are what decide where a string may open. A scan
-/// with a rule of its own here would be a SECOND answer to that question: one
-/// that read a DQUOTE the field's production admits no string at could call a
-/// comma data while the walk behind it read the same comma as the separator, and
-/// a value would pass as a singleton and then yield two members. Passing the
-/// narrower production is the same defect one step earlier — the walk would then
-/// find the comma too.
-///
-/// Both of the caller's rules are passed for that reason and not only the
-/// production. A repetition the FIELD refuses ends the derivation exactly as one
-/// the production refuses does, and where the extent behind such a refusal is
-/// derivable at all it is derived once, by that same call, so the two cannot
-/// read a comma differently.
-///
-/// # A boundary the walk cannot resolve is no evidence of a comma
-///
-/// [`Refusal::Unbounded`] says the member's end is not derivable — some reading
-/// of the bytes behind the refused repetition holds the earliest comma inside a
-/// quoted-string, whether one that covers it or one that never closes, so
-/// whether that comma is data or a separator has no answer. So this reports no
-/// comma: the evidence a singleton field wants is a comma the value provably
-/// HAS at the top level, and there is none to be had here. The walk agrees, and
-/// does so by construction: it yields that one member and then
-/// [`ListError::MemberBoundaryUnknown`], so a value that passes here yields no
-/// second member either. What the caller is told instead is the parameter fault
-/// that earned the refusal, which is a violation of the field's own grammar and
-/// the reason the value is unusable.
+/// 1. a bounded top-level comma is [`SingletonError::BareComma`];
+/// 2. an invalid byte inside a quoted-string is [`ListError::InvalidQuotedByte`];
+/// 3. an empty or rejected member name is [`SingletonError::BadName`];
+/// 4. a parameter fault or an unterminated quoted-string is [`SingletonError::Param`].
 #[inline]
-pub(crate) fn has_bare_comma(
-  value: &[u8],
+pub(crate) fn singleton_member<'a, T, F>(
+  value: &'a [u8],
+  parse_name: F,
   syntax: ParamSyntax,
   valueless: ValuelessParameter,
-) -> bool {
-  let (delim, refused) = member_end(value, 0, syntax, valueless);
-  if refused.is_some_and(|refusal| !refusal.bounded()) {
-    return false;
+) -> Result<(T, ListMember<'a>), SingletonError>
+where
+  F: FnOnce(&'a [u8]) -> Option<T>,
+{
+  let sep = raw_run_end(value, 0);
+  let (delim, refused) = scan_parameters(value, sep, syntax, valueless);
+  if refused.is_none_or(Refusal::bounded) && matches!(delim, Delim::At(at) if at < value.len()) {
+    return Err(SingletonError::BareComma);
   }
-  matches!(delim, Delim::At(at) if at < value.len())
+  if matches!(delim, Delim::Invalid) {
+    return Err(SingletonError::Param(ListError::InvalidQuotedByte));
+  }
+  let name = trim_ows(value.get(..sep).unwrap_or_default());
+  let Some(parsed_name) = (!name.is_empty()).then(|| parse_name(name)).flatten() else {
+    return Err(SingletonError::BadName);
+  };
+  if let Some(refusal) = refused {
+    return Err(SingletonError::Param(refusal.fault()));
+  }
+  if matches!(delim, Delim::Open(_)) {
+    return Err(SingletonError::Param(ListError::UnterminatedQuotedString));
+  }
+  let params = (sep < value.len()).then(|| value.get(sep.saturating_add(1)..).unwrap_or_default());
+  Ok((
+    parsed_name,
+    ListMember {
+      name,
+      params,
+      tail: QuotedTail::Ends,
+      syntax,
+      valueless,
+      joined: None,
+    },
+  ))
 }
 
 /// Walks one member's parameters, `*( OWS ";" OWS [ parameter ] )`
@@ -1834,8 +1850,12 @@ impl core::fmt::Debug for ParamIter<'_> {
   }
 }
 
-/// What ONE repetition of the parameter loop derives, over the slice it occupies
-/// with the `OWS` RFC 9110 §5.6.6 puts around it already trimmed off.
+/// One derived parameter pair `(name, value)` or its grammar fault.
+type ParamItem<'a> = Result<(&'a [u8], ParamValue<'a>), ListError>;
+
+/// What ONE repetition of the parameter loop derives starting at `at` (the
+/// `OWS` RFC 9110 §5.6.6 puts behind `;`), and where that repetition ends, in
+/// one pass.
 ///
 /// RFC 9110 §5.6.6 and §10.1.4:
 /// ```text
@@ -1854,16 +1874,20 @@ impl core::fmt::Debug for ParamIter<'_> {
 /// at the other. That is not a tidiness argument: `scan_parameters` decides
 /// which bytes `ParamIter` is ever handed, so a verdict it did not take is a
 /// verdict that can steer the boundary it is a verdict about.
+#[inline]
 fn repetition<'a>(
-  param: &'a [u8],
+  value: &'a [u8],
+  at: usize,
   tail: QuotedTail,
   syntax: ParamSyntax,
   valueless: ValuelessParameter,
-) -> Option<Result<(&'a [u8], ParamValue<'a>), ListError>> {
-  if param.is_empty() {
-    return empty_slot(syntax).map(Err);
+) -> (Delim, Option<ParamItem<'a>>) {
+  let start = skip_ows(value, at);
+  if matches!(value.get(start), None | Some(&b';' | &b',')) {
+    return (Delim::At(start), empty_slot(syntax).map(Err));
   }
-  Some(parse_param(param, tail, syntax, valueless))
+  let (delim, parsed) = parse_param(value, start, tail, syntax, valueless);
+  (delim, Some(parsed))
 }
 
 /// The verdict on a repetition that RAN and derived no parameter — the whole of
@@ -1893,39 +1917,33 @@ const fn empty_slot(syntax: ParamSyntax) -> Option<ListError> {
 }
 
 impl<'a> Iterator for ParamIter<'a> {
-  type Item = Result<(&'a [u8], ParamValue<'a>), ListError>;
+  type Item = ParamItem<'a>;
 
   fn next(&mut self) -> Option<Self::Item> {
     loop {
       if self.done {
         return None;
       }
-      // `parameter_end`'s second half — whether bytes stood behind a value that
-      // closed inside this parameter — is discarded here and is not a fact
-      // dropped: those bytes are on THIS line, so they are inside the slice cut
-      // below and `parse_param` reads them itself. Only a value that closed
-      // across RFC 9110 §5.2's join has them on a line the member does not
-      // hold, and [`QuotedTail`] is what carries the verdict there.
-      let end = match parameter_end(self.params, self.at, self.syntax).0 {
-        Delim::At(end) => end,
+      // What a repetition derives and where it ends are both answered in one
+      // pass by `repetition`, which is where RFC 9110 §5.6.6's brackets,
+      // §10.1.4's absent ones and the field's answer for a parameter with no
+      // value are read — once, for this walk and for the boundary scan alike.
+      let (delim, parsed) =
+        repetition(self.params, self.at, self.tail, self.syntax, self.valueless);
+      match delim {
+        Delim::At(end) => match self.params.get(end) {
+          Some(_) => self.at = end.saturating_add(1),
+          None => self.done = true,
+        },
         // A quoted-string open at the end of the member takes the rest of it
         // with it: there is no further `;` to be outside of.
-        Delim::Open(_) => self.params.len(),
+        Delim::Open(_) => self.done = true,
         Delim::Invalid => {
           self.done = true;
           return Some(Err(ListError::InvalidQuotedByte));
         }
-      };
-      let param = trim_ows(self.params.get(self.at..end).unwrap_or_default());
-      match self.params.get(end) {
-        Some(_) => self.at = end.saturating_add(1),
-        None => self.done = true,
       }
-      // What a repetition derives belongs to `repetition`, which is where RFC
-      // 9110 §5.6.6's brackets, §10.1.4's absent ones and the field's answer for
-      // a parameter with no value are read — once, for this walk and for the
-      // boundary scan alike.
-      let Some(parsed) = repetition(param, self.tail, self.syntax, self.valueless) else {
+      let Some(parsed) = parsed else {
         continue;
       };
       let parsed = match parsed {
@@ -2429,7 +2447,7 @@ fn after_close(value: &[u8], end: usize) -> (usize, bool) {
 /// — so every reading's own end lies at or behind that comma and none can have
 /// terminated in front of it. A candidate taken from a LATER offset has no
 /// such standing. [`scan_parameters`] finds its fault at a repetition whose
-/// extent [`parameter_end`] cut by OPENING that repetition's string, and a
+/// extent [`repetition`] cut by OPENING that repetition's string, and a
 /// comma that string swallowed is one the reading leaving it shut ends the
 /// member at.
 ///
@@ -2552,37 +2570,6 @@ impl Refusal {
   }
 }
 
-/// Where the one `[ parameter ]` beginning at `at` ends — the `;` that opens RFC
-/// 9110 §5.6.6's next repetition, the `,` §5.6.1.2 ends the member with, or the
-/// end of `value` — and whether anything underivable stood behind a value that
-/// closed inside it. §10.1.4's `*( OWS ";" OWS transfer-parameter )` repeats the
-/// same way, and `syntax` says which of the two `parameter`s is inside it.
-///
-/// **The one place a `parameter`'s extent is derived.** [`ParamIter`] cuts a
-/// member's parameters apart with it and [`scan_parameters`] finds the member's
-/// own end with it, over the same bytes from the same offsets, so the two cannot
-/// put a boundary in different places — and they must not, since the second
-/// decides which bytes the first is ever handed.
-///
-/// `at` stands where the repetition begins, which is on the `OWS` §5.6.6 puts
-/// behind the `;`.
-fn parameter_end(value: &[u8], at: usize, syntax: ParamSyntax) -> (Delim, bool) {
-  let at = skip_ows(value, at);
-  let opens =
-    param_value_at(value, at, syntax).filter(|&value_at| value.get(value_at) == Some(&b'"'));
-  let Some(quote) = opens else {
-    return (Delim::At(raw_run_end(value, at)), false);
-  };
-  match scan_quoted(value, quote.saturating_add(1), false) {
-    QuotedScan::Closed(end) => {
-      let (end, trails) = after_close(value, end);
-      (Delim::At(end), trails)
-    }
-    QuotedScan::Open { escape } => (Delim::Open(escape), false),
-    QuotedScan::Invalid => (Delim::Invalid, false),
-  }
-}
-
 /// Where the member ends, from a position at which one repetition of RFC 9110
 /// §5.6.6's `parameters` — or of the identical loop §10.1.4 wraps around a
 /// `transfer-parameter` — has just been settled: `at` stands on the `;` that
@@ -2638,31 +2625,31 @@ fn scan_parameters(
     }
     // Each repetition begins strictly behind the `;` that opened it, so `at`
     // rises on every pass and this loop is finite.
-    match parameter_end(value, at.saturating_add(1), syntax) {
-      // `trails` is not read here: the bytes it names are inside the repetition
-      // cut below, where `parse_param` reads them itself. Only a value that
-      // closed across §5.2's join has them on another line, and `QuotedTail` and
-      // `ParameterisedList::member` are what carry the verdict there.
+    match repetition(
+      value,
+      at.saturating_add(1),
+      QuotedTail::Ends,
+      syntax,
+      valueless,
+    ) {
+      (Delim::At(end), Some(Err(fault))) => {
+        // Refused, so the rest of the member is refused with it. Where the
+        // member ENDS is the one thing this scan may not decide for itself,
+        // and `end` is no part of that answer: `repetition` cut it by opening
+        // this repetition's own string, so a comma that string swallowed is
+        // one the reading leaving it shut ends the member at. The `;` this
+        // repetition opened at is the last offset every reading stands outside
+        // a string, and the candidate comma is taken from there.
+        return match refused_member_end(value, at, syntax) {
+          Some(member) => (Delim::At(member), Some(Refusal::Bounded(fault))),
+          // No boundary, so `end` is handed back as an EXTENT and nothing
+          // more: it is where the refused repetition stopped, which is all of
+          // the member this scan read, and `Refusal::Unbounded` tells the
+          // caller that what stands behind it is unread.
+          None => (Delim::At(end), Some(Refusal::Unbounded(fault))),
+        };
+      }
       (Delim::At(end), _) => {
-        let param = trim_ows(value.get(at.saturating_add(1)..end).unwrap_or_default());
-        if let Some(Err(fault)) = repetition(param, QuotedTail::Ends, syntax, valueless) {
-          // Refused, so the rest of the member is refused with it. Where the
-          // member ENDS is the one thing this scan may not decide for itself,
-          // and `end` is no part of that answer: `parameter_end` cut it by
-          // opening this repetition's own string, so a comma that string
-          // swallowed is one the reading leaving it shut ends the member at.
-          // The `;` this repetition opened at is the last offset every reading
-          // stands outside a string, and the candidate comma is taken from
-          // there.
-          return match refused_member_end(value, at, syntax) {
-            Some(member) => (Delim::At(member), Some(Refusal::Bounded(fault))),
-            // No boundary, so `end` is handed back as an EXTENT and nothing
-            // more: it is where the refused repetition stopped, which is all of
-            // the member this scan read, and `Refusal::Unbounded` tells the
-            // caller that what stands behind it is unread.
-            None => (Delim::At(end), Some(Refusal::Unbounded(fault))),
-          };
-        }
         at = end;
       }
       (settled, _) => return (settled, None),
@@ -2686,18 +2673,18 @@ fn scan_parameters(
 /// is where one may BEGIN, which [`raw_run_end`] carries.
 ///
 /// The refusal [`scan_parameters`] reports beside the delimiter is passed
-/// through, and what a caller does with it differs by caller. `ParameterisedList`
-/// takes a [`Refusal::Bounded`] as the signal that this member is refused and
-/// that what is left of it is to be got past rather than read, and a
-/// [`Refusal::Unbounded`] as the signal that there is nothing behind it it may
-/// report at all; [`has_bare_comma`] reads only which of the two it is, because
-/// its question is only where the first member stops. Neither may put the FAULT
-/// on the member: the repetitions on the line the member BEGAN on are inside
-/// the member's own slice, so [`ParamIter`] hands the caller each one's verdict
-/// in the order the sender wrote them, and a member-level first fault recorded
-/// here would name one of those parameters before the walk had reached it — and
-/// name it as the fault of the parameter that crosses RFC 9110 §5.2's join,
-/// which is a fault of the wrong parameter.
+/// through. `ParameterisedList` takes a [`Refusal::Bounded`] as the signal
+/// that this member is refused and that what is left of it is to be got past
+/// rather than read, and a [`Refusal::Unbounded`] as the signal that there is
+/// nothing behind it it may report at all; [`singleton_member`] asks
+/// [`scan_parameters`] the same question for a single-line value, reading only
+/// whether a bounded comma appears before the end of the slice. Neither may
+/// put the FAULT on the member: the repetitions on the line the member BEGAN
+/// on are inside the member's own slice, so [`ParamIter`] hands the caller
+/// each one's verdict in the order the sender wrote them, and a member-level
+/// first fault recorded here would name one of those parameters before the
+/// walk had reached it — and name it as the fault of the parameter that
+/// crosses RFC 9110 §5.2's join, which is a fault of the wrong parameter.
 fn member_end(
   value: &[u8],
   at: usize,
@@ -2707,10 +2694,11 @@ fn member_end(
   scan_parameters(value, raw_run_end(value, at), syntax, valueless)
 }
 
-/// One `parameter` — RFC 9110 §5.6.6's or §10.1.4's, as `syntax` says — over a
-/// slice already trimmed of the OWS that production puts around it, and never
-/// empty: whether an empty slot is admitted at all is §5.6.6's brackets against
-/// §10.1.4's lack of them, and [`repetition`] settles that before reaching here.
+/// One `parameter` — RFC 9110 §5.6.6's or §10.1.4's, as `syntax` says —
+/// starting at `start` (past the leading OWS, on a non-delimiter byte) and
+/// returning both where the repetition ends and what it derived: whether an
+/// empty slot is admitted at all is §5.6.6's brackets against §10.1.4's lack
+/// of them, and [`repetition`] settles that before reaching here.
 ///
 // gate-exempt: q = 1 — a weight value in prose, not RFC 9110 grammar
 /// Under RFC 9110 §5.6.6 the name is a `token` and the `=` is the byte
@@ -2736,69 +2724,98 @@ fn member_end(
 /// parameter is another; this takes the second as an argument rather than
 /// deciding it, and [`ValuelessParameter`] is where the reason a field states
 /// it HERE rather than over what the walk hands back is written down.
-fn parse_param(
-  param: &[u8],
+#[inline]
+fn parse_param<'a>(
+  value: &'a [u8],
+  start: usize,
   tail: QuotedTail,
   syntax: ParamSyntax,
   valueless: ValuelessParameter,
-) -> Result<(&[u8], ParamValue<'_>), ListError> {
-  let Some(name_end) = token_end(param, 0) else {
-    return Err(ListError::NotAToken);
+) -> (Delim, ParamItem<'a>) {
+  let Some(name_end) = token_end(value, start) else {
+    return (
+      Delim::At(raw_run_end(value, start)),
+      Err(ListError::NotAToken),
+    );
   };
-  let name = param.get(..name_end).unwrap_or_default();
-  // `param` is trimmed, so under either production this lands on the `=`, on
-  // the byte that should have been one, or on the end.
+  let name = value.get(start..name_end).unwrap_or_default();
   let equals = match syntax {
     ParamSyntax::Parameter => name_end,
-    ParamSyntax::TransferParameter => skip_ows(param, name_end),
+    ParamSyntax::TransferParameter => skip_ows(value, name_end),
   };
-  let value = match param.get(equals) {
-    // No `=` at all: the bare-name form, which neither production derives and
-    // which the field either reads or refuses.
-    None => {
-      return match valueless {
+  if value.get(equals) != Some(&b'=') {
+    let end = raw_run_end(value, equals);
+    // Only OWS between `name_end` and the delimiter means no `=` at all: the
+    // bare-name form, which neither production derives and which the field
+    // either reads or refuses. Any other byte behind the name is a tail
+    // neither production derives anything for.
+    let parsed = if skip_ows(value, name_end) == end {
+      match valueless {
         ValuelessParameter::Reported => Ok((name, ParamValue::None)),
         ValuelessParameter::Refused => Err(ListError::MissingParameterValue),
-      };
-    }
-    Some(&b'=') => {
-      let after = equals.saturating_add(1);
-      let start = match syntax {
-        ParamSyntax::Parameter => after,
-        ParamSyntax::TransferParameter => skip_ows(param, after),
-      };
-      param.get(start..).unwrap_or_default()
-    }
-    // A byte behind the name that is neither: `parameter-name` is a `token`
-    // taken whole, so what is here is one name with a tail neither production
-    // derives anything for.
-    Some(_) => return Err(ListError::NotAToken),
+      }
+    } else {
+      Err(ListError::NotAToken)
+    };
+    return (Delim::At(end), parsed);
+  }
+  let after_equals = equals.saturating_add(1);
+  let val_start = match syntax {
+    ParamSyntax::Parameter => after_equals,
+    ParamSyntax::TransferParameter => skip_ows(value, after_equals),
   };
   // `parameter-value = ( token / quoted-string )` — one or the other, whole.
-  match value.first() {
-    Some(&b'"') => match scan_quoted(value, 1, false) {
-      QuotedScan::Closed(end) if end == value.len() => Ok((
-        name,
-        ParamValue::Quoted(value.get(1..end.saturating_sub(1)).unwrap_or_default()),
-      )),
-      // Bytes behind the closing DQUOTE: the value is neither a quoted-string
-      // nor a token.
-      QuotedScan::Closed(_) => Err(ListError::NotAToken),
-      QuotedScan::Open { .. } => Err(match tail {
-        // The string closed on a later field line, so the value exists and is
-        // well formed — it is simply not one slice to borrow.
-        QuotedTail::Continues => ListError::ValueSpansFieldLines,
-        // It closed there and the parameter ran on past that close, which the
-        // arm above this `match` already refuses when both lie on one field
-        // line. One rule, and RFC 9110 §5.2's join is not a way past it.
-        QuotedTail::Trails => ListError::NotAToken,
-        QuotedTail::Ends => ListError::UnterminatedQuotedString,
-      }),
-      QuotedScan::Invalid => Err(ListError::InvalidQuotedByte),
-    },
-    _ if is_token(value) => Ok((name, ParamValue::Token(value))),
-    _ => Err(ListError::NotAToken),
+  if value.get(val_start) == Some(&b'"') {
+    return match scan_quoted(value, val_start.saturating_add(1), false) {
+      QuotedScan::Closed(qend) => {
+        let (end, trails) = after_close(value, qend);
+        let parsed = if trails {
+          // Bytes behind the closing DQUOTE: the value is neither a
+          // quoted-string nor a token.
+          Err(ListError::NotAToken)
+        } else {
+          Ok((
+            name,
+            ParamValue::Quoted(
+              value
+                .get(val_start.saturating_add(1)..qend.saturating_sub(1))
+                .unwrap_or_default(),
+            ),
+          ))
+        };
+        (Delim::At(end), parsed)
+      }
+      QuotedScan::Open { escape } => (
+        Delim::Open(escape),
+        Err(match tail {
+          // The string closed on a later field line, so the value exists and is
+          // well formed — it is simply not one slice to borrow.
+          QuotedTail::Continues => ListError::ValueSpansFieldLines,
+          // It closed there and the parameter ran on past that close, which the
+          // arm above this `match` already refuses when both lie on one field
+          // line. One rule, and RFC 9110 §5.2's join is not a way past it.
+          QuotedTail::Trails => ListError::NotAToken,
+          QuotedTail::Ends => ListError::UnterminatedQuotedString,
+        }),
+      ),
+      QuotedScan::Invalid => (Delim::Invalid, Err(ListError::InvalidQuotedByte)),
+    };
   }
+  if let Some(val_end) = token_end(value, val_start) {
+    let after_val = skip_ows(value, val_end);
+    if matches!(value.get(after_val), None | Some(&b';' | &b',')) {
+      let val = value.get(val_start..val_end).unwrap_or_default();
+      return (Delim::At(after_val), Ok((name, ParamValue::Token(val))));
+    }
+    return (
+      Delim::At(raw_run_end(value, after_val)),
+      Err(ListError::NotAToken),
+    );
+  }
+  (
+    Delim::At(raw_run_end(value, val_start)),
+    Err(ListError::NotAToken),
+  )
 }
 
 /// The walk [`parameterised_list`] hands out: the field lines still to come, the

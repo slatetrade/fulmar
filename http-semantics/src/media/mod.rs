@@ -73,8 +73,8 @@
 //! been.
 
 use crate::grammar::{
-  ListError, ListMember, ParamIter, ParamSyntax, ParamValue, ValuelessParameter, has_bare_comma,
-  is_token, parameterised_list_with,
+  ListError, ListMember, ParamIter, ParamSyntax, ParamValue, SingletonError, ValuelessParameter,
+  is_token, parameterised_list_with, singleton_member,
 };
 
 /// The `parameter` production RFC 9110 §8.3.1's `media-type` carries.
@@ -459,24 +459,20 @@ impl<'a> MediaType<'a> {
 /// single line has no second line to join with — [`accept`], which walks a
 /// field's several lines, is where it is reachable.
 pub fn media_type(value: &[u8]) -> Result<MediaType<'_>, MediaError> {
-  if has_bare_comma(value, MEDIA_PARAMETERS, MEDIA_VALUELESS) {
-    return Err(MediaError::NotASingleton);
-  }
-  let member = parameterised_list_with([value], is_media_name, MEDIA_PARAMETERS, MEDIA_VALUELESS)
-    .next()
-    .ok_or(MediaError::NotAMediaType)?
-    .map_err(|e| match e {
-      ListError::NotAToken => MediaError::NotAMediaType,
-      other => MediaError::from(other),
-    })?;
-  let (ty, subtype) = split_solidus(member.name()).ok_or(MediaError::NotAMediaType)?;
-  // Every parameter is read here rather than left to `MediaType::params`,
-  // because this entry point promises a value that parsed. The bare-name
-  // refusal among them is `MEDIA_VALUELESS`, declared once and applied by the
-  // walk at every entrance it has.
-  for param in member.params() {
-    param.map_err(MediaError::from)?;
-  }
+  let ((ty, subtype), member) = singleton_member(
+    value,
+    |name| {
+      let (ty, subtype) = split_solidus(name)?;
+      (is_token(ty) && is_token(subtype)).then_some((ty, subtype))
+    },
+    MEDIA_PARAMETERS,
+    MEDIA_VALUELESS,
+  )
+  .map_err(|e| match e {
+    SingletonError::BareComma => MediaError::NotASingleton,
+    SingletonError::BadName => MediaError::NotAMediaType,
+    SingletonError::Param(other) => MediaError::from(other),
+  })?;
   Ok(MediaType {
     ty,
     subtype,
@@ -1405,14 +1401,19 @@ fn range_from(member: ListMember<'_>) -> Result<MediaRange<'_>, MediaError> {
   for param in member.params() {
     let (name, value) = param.map_err(MediaError::from)?;
     if name.eq_ignore_ascii_case(b"q") {
-      // A quoted qvalue is the same value as a bare one (§5.6.6: "The quoted
-      // and unquoted values are equivalent."), so unquote before parsing.
-      let mut buf = [0u8; 8];
-      let written = value
-        .unescape_into(&mut buf)
-        .map_err(|_| MediaError::BadWeight)?;
-      let digits = buf.get(..written).ok_or(MediaError::BadWeight)?;
-      weight = parse_qvalue(digits).ok_or(MediaError::BadWeight)?;
+      weight = match value {
+        ParamValue::Token(digits) => parse_qvalue(digits).ok_or(MediaError::BadWeight)?,
+        _ => {
+          // A quoted qvalue is the same value as a bare one (§5.6.6: "The quoted
+          // and unquoted values are equivalent."), so unquote before parsing.
+          let mut buf = [0u8; 8];
+          let written = value
+            .unescape_into(&mut buf)
+            .map_err(|_| MediaError::BadWeight)?;
+          let digits = buf.get(..written).ok_or(MediaError::BadWeight)?;
+          parse_qvalue(digits).ok_or(MediaError::BadWeight)?
+        }
+      };
     }
   }
   Ok(MediaRange {
