@@ -23,6 +23,7 @@ use bytes::{BufMut, BytesMut};
 use futures_lite::future::block_on;
 use futures_lite::io::{AsyncRead, AsyncWrite};
 use h1_proto::{
+  __index::{self as index, Scratch},
   BodyPlan, Client, Connection, General, HeaderSlots, Item, ParseOptions, ParsedChunk, Server,
   StartLine, Target, Version, parse_chunk, parse_chunk_size, parse_chunk_trailers_into,
   parse_request_head_into, parse_response_head_into,
@@ -194,6 +195,130 @@ fn req_cases(
         let rl = head.request_line();
         let mut acc =
           head.consumed() as u64 + rl.method.len() as u64 + target_bytes(rl.target).len() as u64;
+        for f in head.headers() {
+          acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
+        }
+        acc
+      }),
+    });
+  }
+
+  // h1-proto index-first (memspan), which no public call uses yet
+  {
+    let o_check = oracle.clone();
+    let mut slots: HeaderSlots<64> = HeaderSlots::new();
+    let mut scratch = Scratch::new();
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite1",
+        workload_id,
+        workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
+        input_bytes,
+        implementation: "h1-proto index-first (memspan)",
+        is_fulmar: true,
+        fulmar_variant: "memspan_index",
+        is_reference_floor: false,
+        scope_note: notes::FULMAR_REQUEST,
+      },
+      check: Box::new(move || {
+        let mut s: HeaderSlots<64> = HeaderSlots::new();
+        let head = index::parse_request_head_into(
+          &o_check.wire,
+          &mut s,
+          &mut Scratch::new(),
+          ParseOptions::strict(),
+        )
+        .map_err(|e| format!("err: {e:?}"))?
+        .ok_or_else(|| String::from("incomplete"))?;
+        if head.consumed() != o_check.wire.len()
+          || head.request_line().method != o_check.method.as_str()
+          || target_bytes(head.request_line().target) != o_check.target.as_bytes()
+          || version_minor(head.request_line().version) != o_check.minor_version
+        {
+          return Err(String::from("request line mismatch"));
+        }
+        verify_ordered_headers(
+          o_check.headers.len(),
+          o_check.ordered_hash,
+          head.headers().map(|f| (f.name_bytes(), f.value())),
+        )
+      }),
+      run: Box::new(move || {
+        let head = index::parse_request_head_into(
+          black_box(wire_static),
+          &mut slots,
+          &mut scratch,
+          ParseOptions::strict(),
+        )
+        .expect("index-first")
+        .expect("complete");
+        let rl = head.request_line();
+        let mut acc =
+          head.consumed() as u64 + rl.method.len() as u64 + target_bytes(rl.target).len() as u64;
+        for f in head.headers() {
+          acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
+        }
+        acc
+      }),
+    });
+  }
+
+  // The same for a caller that takes the method and the target as bytes
+  {
+    let o_check = oracle.clone();
+    let mut slots: HeaderSlots<64> = HeaderSlots::new();
+    let mut scratch = Scratch::new();
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite1",
+        workload_id,
+        workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
+        input_bytes,
+        implementation: "h1-proto index-first, bytes (memspan)",
+        is_fulmar: true,
+        fulmar_variant: "memspan_index_bytes",
+        is_reference_floor: false,
+        scope_note: notes::FULMAR_REQUEST,
+      },
+      check: Box::new(move || {
+        let mut s: HeaderSlots<64> = HeaderSlots::new();
+        let head = index::parse_request_head_into(
+          &o_check.wire,
+          &mut s,
+          &mut Scratch::new(),
+          ParseOptions::strict(),
+        )
+        .map_err(|e| format!("err: {e:?}"))?
+        .ok_or_else(|| String::from("incomplete"))?;
+        if head.consumed() != o_check.wire.len()
+          || head.method_bytes() != o_check.method.as_bytes()
+          || head.target_bytes() != o_check.target.as_bytes()
+          || version_minor(head.version()) != o_check.minor_version
+        {
+          return Err(String::from("request line mismatch"));
+        }
+        verify_ordered_headers(
+          o_check.headers.len(),
+          o_check.ordered_hash,
+          head.headers().map(|f| (f.name_bytes(), f.value())),
+        )
+      }),
+      run: Box::new(move || {
+        let head = index::parse_request_head_into(
+          black_box(wire_static),
+          &mut slots,
+          &mut scratch,
+          ParseOptions::strict(),
+        )
+        .expect("index-first")
+        .expect("complete");
+        let mut acc = head.consumed() as u64
+          + head.method_bytes().len() as u64
+          + head.target_bytes().len() as u64;
         for f in head.headers() {
           acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
         }
@@ -855,6 +980,64 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
           parse_response_head_into(black_box(wire_static), &mut slots, ParseOptions::strict())
             .expect("slots resp strict")
             .expect("complete");
+        let mut acc = head.consumed() as u64
+          + u64::from(head.status_line().code)
+          + head.status_line().reason.len() as u64;
+        for f in head.headers() {
+          acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
+        }
+        acc
+      }),
+    });
+  }
+
+  // h1-proto index-first (memspan), which no public call uses yet
+  {
+    let o_check = oracle.clone();
+    let mut slots: HeaderSlots<64> = HeaderSlots::new();
+    let mut scratch = Scratch::new();
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite1",
+        workload_id: "1c_response",
+        workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
+        input_bytes,
+        implementation: "h1-proto index-first (memspan)",
+        is_fulmar: true,
+        fulmar_variant: "memspan_index",
+        is_reference_floor: false,
+        scope_note: notes::FULMAR_RESPONSE,
+      },
+      check: Box::new(move || {
+        let mut s: HeaderSlots<64> = HeaderSlots::new();
+        let head = index::parse_response_head_into(
+          &o_check.wire,
+          &mut s,
+          &mut Scratch::new(),
+          ParseOptions::strict(),
+        )
+        .map_err(|e| format!("err: {e:?}"))?
+        .ok_or_else(|| String::from("incomplete"))?;
+        if head.consumed() != o_check.wire.len() || head.status_line().code != o_check.status {
+          return Err(String::from("status line mismatch"));
+        }
+        verify_ordered_headers(
+          o_check.headers.len(),
+          o_check.ordered_hash,
+          head.headers().map(|f| (f.name_bytes(), f.value())),
+        )
+      }),
+      run: Box::new(move || {
+        let head = index::parse_response_head_into(
+          black_box(wire_static),
+          &mut slots,
+          &mut scratch,
+          ParseOptions::strict(),
+        )
+        .expect("index-first")
+        .expect("complete");
         let mut acc = head.consumed() as u64
           + u64::from(head.status_line().code)
           + head.status_line().reason.len() as u64;

@@ -9,7 +9,7 @@ description = "Isolated HTTP/1.1 ecosystem benchmark harness (h1-proto with mems
 
 [dependencies]
 bench-common = { path = "../bench-common" }
-h1-proto = { path = "../../h1-proto", default-features = false, features = ["std", "memspan"] }
+h1-proto = { path = "../../h1-proto", default-features = false, features = ["std", "memspan", "index"] }
 # The contenders are pinned exactly, so that the versions the report names are the ones it ran.
 httparse = { version = "=1.10.1", features = ["std"] }
 verilith-http = "=0.1.0"
@@ -36,3 +36,9 @@ picohttpparser-sys = { version = "=1.0.0", default-features = false }
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+
+# As in the root manifest: h1-proto's index needs `Scanner::class_mask` and
+# `Scanner::positions`, which are in no release of memspan yet. This section goes
+# when they are.
+[patch.crates-io]
+memspan = { git = "https://github.com/al8n/memspan", rev = "a7d9e8e676169a94829d9c4089fd789c89d43ffe" }

@@ -10,6 +10,7 @@ use bench_common::{
   varied::{self, Contender, Shape},
 };
 use h1_proto::{
+  __index::{self as index, Scratch},
   Client, Connection, General, HeaderSlots, Item, ParseOptions, Server, StartLine,
   parse_request_head_into, parse_response_head_into,
 };
@@ -119,6 +120,51 @@ fn request_cases(shape: &Shape, out: &mut Vec<BenchCase>) {
     },
   ));
 
+  // No public call uses the index yet.
+  let mut slots = HeaderSlots::<SLOTS>::new();
+  let mut scratch = Scratch::new();
+  out.push(varied::case(
+    shape,
+    fulmar(
+      "h1-proto index-first (memspan)",
+      "memspan_index",
+      notes::FULMAR_REQUEST,
+    ),
+    |head| {
+      let mut slots = HeaderSlots::<SLOTS>::new();
+      let parsed = index::parse_request_head_into(
+        head,
+        &mut slots,
+        &mut Scratch::new(),
+        ParseOptions::strict(),
+      )
+      .map_err(|e| format!("err: {e:?}"))?
+      .ok_or("incomplete")?;
+      let line = parsed.request_line();
+      verify_request(
+        head,
+        parsed.consumed(),
+        line.method.as_bytes(),
+        target_bytes(line.target),
+        parsed.headers().map(|f| (f.name_bytes(), f.value())),
+      )
+    },
+    move |head| {
+      let parsed =
+        index::parse_request_head_into(head, &mut slots, &mut scratch, ParseOptions::strict())
+          .expect("index-first")
+          .expect("complete");
+      let line = parsed.request_line();
+      let mut acc = parsed.consumed() as u64
+        + line.method.len() as u64
+        + target_bytes(line.target).len() as u64;
+      for f in parsed.headers() {
+        acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
+      }
+      acc
+    },
+  ));
+
   out.push(varied::case(
     shape,
     fulmar(
@@ -161,6 +207,49 @@ fn request_cases(shape: &Shape, out: &mut Vec<BenchCase>) {
         }
         other => panic!("conn walk failed: {other:?}"),
       }
+    },
+  ));
+
+  // The same for a caller that takes the method and the target as bytes.
+  let mut slots = HeaderSlots::<SLOTS>::new();
+  let mut scratch = Scratch::new();
+  out.push(varied::case(
+    shape,
+    fulmar(
+      "h1-proto index-first, bytes (memspan)",
+      "memspan_index_bytes",
+      notes::FULMAR_REQUEST,
+    ),
+    |head| {
+      let mut slots = HeaderSlots::<SLOTS>::new();
+      let parsed = index::parse_request_head_into(
+        head,
+        &mut slots,
+        &mut Scratch::new(),
+        ParseOptions::strict(),
+      )
+      .map_err(|e| format!("err: {e:?}"))?
+      .ok_or("incomplete")?;
+      verify_request(
+        head,
+        parsed.consumed(),
+        parsed.method_bytes(),
+        parsed.target_bytes(),
+        parsed.headers().map(|f| (f.name_bytes(), f.value())),
+      )
+    },
+    move |head| {
+      let parsed =
+        index::parse_request_head_into(head, &mut slots, &mut scratch, ParseOptions::strict())
+          .expect("index-first")
+          .expect("complete");
+      let mut acc = parsed.consumed() as u64
+        + parsed.method_bytes().len() as u64
+        + parsed.target_bytes().len() as u64;
+      for f in parsed.headers() {
+        acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
+      }
+      acc
     },
   ));
 
@@ -358,6 +447,50 @@ fn response_cases(shape: &Shape, out: &mut Vec<BenchCase>) {
       let parsed = parse_response_head_into(head, &mut slots, ParseOptions::strict())
         .expect("slots resp strict")
         .expect("complete");
+      let mut acc = parsed.consumed() as u64
+        + u64::from(parsed.status_line().code)
+        + parsed.status_line().reason.len() as u64;
+      for f in parsed.headers() {
+        acc = acc.wrapping_add(f.name_bytes().len() as u64 + f.value().len() as u64);
+      }
+      acc
+    },
+  ));
+
+  // No public call uses the index yet.
+  let mut slots = HeaderSlots::<SLOTS>::new();
+  let mut scratch = Scratch::new();
+  out.push(varied::case(
+    shape,
+    fulmar(
+      "h1-proto index-first (memspan)",
+      "memspan_index",
+      notes::FULMAR_RESPONSE,
+    ),
+    |head| {
+      let mut slots = HeaderSlots::<SLOTS>::new();
+      let parsed = index::parse_response_head_into(
+        head,
+        &mut slots,
+        &mut Scratch::new(),
+        ParseOptions::strict(),
+      )
+      .map_err(|e| format!("err: {e:?}"))?
+      .ok_or("incomplete")?;
+      let line = parsed.status_line();
+      verify_response(
+        head,
+        parsed.consumed(),
+        line.code,
+        line.reason,
+        parsed.headers().map(|f| (f.name_bytes(), f.value())),
+      )
+    },
+    move |head| {
+      let parsed =
+        index::parse_response_head_into(head, &mut slots, &mut scratch, ParseOptions::strict())
+          .expect("index-first")
+          .expect("complete");
       let mut acc = parsed.consumed() as u64
         + u64::from(parsed.status_line().code)
         + parsed.status_line().reason.len() as u64;
