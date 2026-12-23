@@ -57,9 +57,15 @@ derive_more.workspace = true
 memspan = { workspace = true, optional = true }
 
 [dev-dependencies]
-proptest = "1"
 no-panic = "0.1"
 httparse = { version = "1", default-features = false, features = ["std"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+proptest = "1"
+
+# Its default features start processes, which wasm has none of.
+[target.'cfg(target_family = "wasm")'.dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[example]]
 name = "h1-conformance-server"
