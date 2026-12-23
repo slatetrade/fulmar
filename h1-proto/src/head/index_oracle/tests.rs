@@ -8,7 +8,8 @@
 //! H1_INDEX_FULL=1 cargo test -p h1-proto --release --features memspan index_oracle
 //! ```
 //!
-//! Otherwise a debug build runs some ten thousand, and Miri a few hundred.
+//! Otherwise a debug build runs some ten thousand. Miri would run a few hundred, and
+//! skips them as long as none of its tiers has an index.
 
 use super::{
   super::scan::{MAX_HEAD_BYTES, MAX_LEADING_EMPTY_LINES, scan_head},

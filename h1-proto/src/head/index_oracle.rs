@@ -341,5 +341,6 @@ fn is_plain(block: &[u8]) -> bool {
   true
 }
 
-#[cfg(all(test, feature = "std"))]
+// No tier that Miri offers has an index, so there these would test nothing.
+#[cfg(all(test, feature = "std", not(miri)))]
 mod tests;

@@ -112,7 +112,7 @@ impl Positions {
   }
 
   /// Whether no slot has been written since [`poisoned`](Self::poisoned).
-  #[cfg(all(test, feature = "std"))]
+  #[cfg(all(test, feature = "std", not(miri)))]
   pub(crate) fn is_poisoned(&self) -> bool {
     self.0.iter().all(|&slot| slot == u16::MAX)
   }
