@@ -1,4 +1,4 @@
-//! W8: h3-proto's static-table QPACK.
+//! W8: h3-proto's QPACK and stream-read hot paths.
 //!
 //! - `qpack_request` and `qpack_response` decode a field section with
 //!   `qpack::decode_field_section_into`, the no-allocation entry the connection itself decodes
@@ -9,6 +9,11 @@
 //!   `generated_encoder_choice`, folded in: for each of its fourteen cases, the exact
 //!   `(name, value)` lookup an encoder tries first, then the name-only lookup it falls back to.
 //!   `n` is how many cases. That bench stays where it is, and keeps its comparison against `phf`.
+//! - `h3_stream_data_1b` drives `Connection::handle_stream` on an open `General` server request
+//!   stream across one DATA frame header followed by `n` single-byte DATA reads (`hi = 4096`),
+//!   isolating per-call `Items` / `Frames` overhead on the DATA path.
+//! - `h3_stream_first_headers` feeds one HTTP/3 `HEADERS` frame carrying the first `n` lines of
+//!   `REQUEST` into `Stream::with_buffer` + `Stream::handle` and walks the cached `HeaderSet`.
 //!
 //! The sections were encoded the way a browser's encoder writes them: a static entry where the
 //! table holds the pair, a static name with a literal value where it holds the name, and a
@@ -18,7 +23,11 @@
 
 use std::hint::black_box;
 
-use h3_proto::qpack::{self, static_table};
+use h3_proto::{
+  Connection, Frame, General, Server, Stream, StreamId, StreamItem, StreamRole,
+  qpack::{self, static_table},
+  stream::HDR_CAP,
+};
 
 use super::{Region, lines};
 
@@ -59,7 +68,105 @@ pub(super) fn static_lookup(n: usize, region: &mut Region<'_>) {
   });
 }
 
-fn decode(fixture: &str, n: usize, region: &mut Region<'_>) {
+pub(super) fn stream_data_1b(n: usize, region: &mut Region<'_>) {
+  let (req_section, _) = build_section(REQUEST, 4);
+  let req_frame = wrap_frame(0x01, &req_section);
+  let mut data_hdr = Vec::with_capacity(9);
+  data_hdr.push(0x00);
+  push_varint(&mut data_hdr, n as u64);
+  let one_byte = [b'a'; 1];
+
+  let mut conn = Connection::<Server, General>::new();
+  conn.start().expect("perf server starts");
+  while conn.poll_transmit().is_some() {}
+
+  let mut scratch = vec![0u8; 4096];
+  {
+    let mut frames = conn
+      .handle_stream(StreamId::new(2), &[0x00, 0x04, 0x00], &mut scratch)
+      .expect("perf peer SETTINGS decode");
+    while frames.next().expect("perf peer SETTINGS").is_some() {}
+  }
+
+  let req_id = StreamId::new(0);
+  conn.provide_stream(StreamRole::Request, req_id);
+  let mut saw_request = false;
+  {
+    let mut frames = conn
+      .handle_stream(req_id, &req_frame, &mut scratch)
+      .expect("perf GET request decodes");
+    while let Some(frame) = frames.next().expect("perf GET request frame") {
+      if let Frame::Request(mut headers) = frame {
+        while headers.next().expect("perf GET header").is_some() {}
+        saw_request = true;
+      }
+    }
+  }
+  assert!(saw_request, "perf server observed initial GET request");
+
+  let warmup = feed_data_1b(&mut conn, req_id, &data_hdr, &one_byte, n, &mut scratch);
+  assert_eq!(warmup, n, "perf DATA warmup yielded every byte");
+  while let Some(ev) = conn.poll_event() {
+    assert!(!ev.is_conn_error(), "perf DATA warmup failed: {ev:?}");
+  }
+
+  region(&mut || {
+    black_box(feed_data_1b(
+      &mut conn,
+      req_id,
+      black_box(&data_hdr),
+      black_box(&one_byte),
+      n,
+      &mut scratch,
+    ));
+  });
+}
+
+pub(super) fn stream_first_headers(n: usize, region: &mut Region<'_>) {
+  let (section, expected) = build_section(REQUEST, n);
+  let frame = wrap_frame(0x01, &section);
+  let mut hdr_buf = vec![0u8; HDR_CAP];
+  let mut scratch = vec![0u8; section.len() * 4 + 64];
+  {
+    let mut stream = Stream::with_buffer(&mut hdr_buf[..]);
+    let mut items = stream.handle(&frame, &mut scratch);
+    let mut saw_headers = false;
+    while let Some(item) = items.next().expect("perf HEADERS frame decodes") {
+      if let StreamItem::Headers { mut headers, .. } = item {
+        for &(name, value) in &expected {
+          let pair = headers
+            .next()
+            .expect("perf HEADERS pair decodes")
+            .expect("perf HEADERS holds every fixture line");
+          assert_eq!(
+            (pair.name(), value_bytes(pair.value())),
+            (name, value.as_bytes())
+          );
+        }
+        assert!(
+          headers.next().expect("perf HEADERS end").is_none(),
+          "perf HEADERS holds no extra line"
+        );
+        saw_headers = true;
+      }
+    }
+    assert!(saw_headers, "perf HEADERS frame yielded Headers item");
+  }
+  region(&mut || {
+    black_box(walk_first_headers(
+      black_box(&frame),
+      &mut hdr_buf,
+      &mut scratch,
+    ));
+  });
+}
+
+#[inline]
+fn value_bytes<T: AsRef<[u8]> + ?Sized>(v: &T) -> &[u8] {
+  v.as_ref()
+}
+
+fn build_section(fixture: &str, n: usize) -> (Vec<u8>, Vec<(&str, &str)>) {
   // Required Insert Count 0, then Delta Base 0 with its sign clear: no dynamic table.
   let mut section = vec![0x00, 0x00];
   let mut expected = Vec::with_capacity(n);
@@ -78,6 +185,80 @@ fn decode(fixture: &str, n: usize, region: &mut Region<'_>) {
     n,
     "the fixture holds fewer than {n} field lines"
   );
+  (section, expected)
+}
+
+fn wrap_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
+  let mut frame = Vec::with_capacity(payload.len() + 16);
+  push_varint(&mut frame, frame_type);
+  push_varint(&mut frame, payload.len() as u64);
+  frame.extend_from_slice(payload);
+  frame
+}
+
+fn push_varint(out: &mut Vec<u8>, value: u64) {
+  if value < 64 {
+    out.push(value as u8);
+  } else if value < 16_384 {
+    let enc = (value as u16) | 0x4000;
+    out.extend_from_slice(&enc.to_be_bytes());
+  } else if value < 1_073_741_824 {
+    let enc = (value as u32) | 0x8000_0000;
+    out.extend_from_slice(&enc.to_be_bytes());
+  } else {
+    let enc = value | 0xc000_0000_0000_0000;
+    out.extend_from_slice(&enc.to_be_bytes());
+  }
+}
+
+fn feed_data_1b(
+  conn: &mut Connection<'_, '_, '_, '_, '_, Server, General>,
+  req_id: StreamId,
+  data_hdr: &[u8],
+  one_byte: &[u8; 1],
+  n: usize,
+  scratch: &mut [u8],
+) -> usize {
+  let mut seen = 0usize;
+  {
+    let mut frames = conn
+      .handle_stream(req_id, data_hdr, scratch)
+      .expect("perf DATA header decodes");
+    while let Some(frame) = frames.next().expect("perf DATA header frame") {
+      if let Frame::Data(chunk) = frame {
+        seen += chunk.len();
+      }
+    }
+  }
+  for _ in 0..n {
+    let mut frames = conn
+      .handle_stream(req_id, &one_byte[..], scratch)
+      .expect("perf 1-byte DATA decodes");
+    while let Some(frame) = frames.next().expect("perf 1-byte DATA frame") {
+      if let Frame::Data(chunk) = frame {
+        seen += chunk.len();
+      }
+    }
+  }
+  seen
+}
+
+fn walk_first_headers(frame: &[u8], hdr_buf: &mut [u8], scratch: &mut [u8]) -> usize {
+  let mut stream = Stream::with_buffer(hdr_buf);
+  let mut items = stream.handle(frame, scratch);
+  let mut seen = 0usize;
+  while let Some(item) = items.next().expect("perf HEADERS frame decodes") {
+    if let StreamItem::Headers { mut headers, .. } = item {
+      while let Some(pair) = headers.next().expect("perf HEADERS pair decodes") {
+        seen += pair.name().len() + pair.value().len();
+      }
+    }
+  }
+  seen
+}
+
+fn decode(fixture: &str, n: usize, region: &mut Region<'_>) {
+  let (section, expected) = build_section(fixture, n);
   let mut scratch = vec![0u8; section.len() * 4 + 64];
   {
     let mut field_lines = qpack::decode_field_section_into(&section, &mut scratch)
@@ -87,7 +268,10 @@ fn decode(fixture: &str, n: usize, region: &mut Region<'_>) {
         .next()
         .expect("the perf section decodes")
         .expect("the perf section holds every line its fixture lists");
-      assert_eq!((pair.name(), pair.value()), (name, value));
+      assert_eq!(
+        (pair.name(), value_bytes(pair.value())),
+        (name, value.as_bytes())
+      );
     }
     assert!(
       field_lines
