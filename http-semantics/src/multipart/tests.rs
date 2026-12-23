@@ -3660,6 +3660,366 @@ CONTENT-MARKER\r\n\
   }
 }
 
+#[test]
+fn swar_find_byte_and_find_crlf_edge_cases() {
+  // Lengths 0..=17 across tricky neighbor bytes (`0x0C` = `'\r' ^ 1`,
+  // `0x8D` = `'\r' ^ 0x80`, `0x00`, `0xFF`) with `\r` at every index including
+  // 8-byte chunk boundaries 7, 8, 15, 16.
+  for fill in [0x00u8, 0x0C, 0x0E, 0x8D, 0xFF] {
+    for len in 0..=17usize {
+      let mut buf = [fill; 17];
+      assert_eq!(
+        find_byte(b'\r', &buf[..len]),
+        None,
+        "fill={fill:#04x} len={len}"
+      );
+      for pos in 0..len {
+        buf[pos] = b'\r';
+        assert_eq!(
+          find_byte(b'\r', &buf[..len]),
+          Some(pos),
+          "fill={fill:#04x} len={len} pos={pos}"
+        );
+        // A second CR after `pos` must still report the first.
+        if pos + 1 < len {
+          buf[pos + 1] = b'\r';
+          assert_eq!(find_byte(b'\r', &buf[..len]), Some(pos));
+          buf[pos + 1] = fill;
+        }
+        buf[pos] = fill;
+      }
+    }
+  }
+
+  // `find_crlf` across lengths 0..=17, including CRLF straddling chunk
+  // boundaries `(7, 8)` and `(15, 16)`, and preceded by bare CRs.
+  for len in 0..=17usize {
+    let mut buf = [b'a'; 17];
+    assert_eq!(find_crlf(&buf[..len]), None);
+    if len > 0 {
+      buf[len - 1] = b'\r';
+      assert_eq!(find_crlf(&buf[..len]), None);
+      buf[len - 1] = b'a';
+    }
+    for pos in 0..len.saturating_sub(1) {
+      buf[pos] = b'\r';
+      buf[pos + 1] = b'\n';
+      assert_eq!(find_crlf(&buf[..len]), Some(pos), "len={len} pos={pos}");
+      // A bare CR immediately before CRLF (`\r\r\n`) must find the second CR.
+      if pos > 0 {
+        buf[pos - 1] = b'\r';
+        assert_eq!(
+          find_crlf(&buf[..len]),
+          Some(pos),
+          "cr-crlf len={len} pos={pos}"
+        );
+        buf[pos - 1] = b'a';
+      }
+      buf[pos] = b'a';
+      buf[pos + 1] = b'a';
+    }
+  }
+
+  // `skip_to_cr` false-positive CR / CRLF sequences inside content, including
+  // chunk-boundary alignments and split feeds.
+  let body = b"--B\r\nH1: v1\r\nH2: 12345678\r\n\r\n\
+    0123456\r89abcdef\r\r\n01234567\r\nx89abcdef\r\n-x\r\n-\r\n--B--\r\n";
+  let expected_content = b"0123456\r89abcdef\r\r\n01234567\r\nx89abcdef\r\n-x\r\n-";
+  let reference = fold_whole(b"B", 64, body);
+  assert_eq!(reference.error, None);
+  assert!(reference.end);
+  assert_eq!(reference.count, 1);
+  assert_eq!(reference.content(0), expected_content);
+
+  let head = PartHead {
+    bytes: reference.head(0),
+  };
+  let mut fields = head.fields();
+  assert_eq!(fields.next(), Some(b"H1: v1".as_slice()));
+  assert_eq!(fields.next(), Some(b"H2: 12345678".as_slice()));
+  assert_eq!(fields.next(), None);
+
+  let mut scratch = [0u8; 64];
+  let mut held = Buf::<4096>::new();
+  let mut fold = Fold::new();
+  for cut in 1..body.len() {
+    let mut c = Framer::new(b"B", 64).unwrap();
+    fold_contiguous(&mut c, body, &[cut], &mut held, &mut fold);
+    fold.assert_same(&reference, format_args!("contiguous cut={cut}"));
+    let mut d = Framer::with_scratch(b"B", &mut scratch[..], 64).unwrap();
+    fold_discontiguous(&mut d, body, &[cut], &mut fold);
+    fold.assert_same(&reference, format_args!("discontiguous cut={cut}"));
+  }
+}
+
+#[test]
+fn simd_width_find_byte_find_crlf_and_framing() {
+  const LENS: [usize; 14] = [0, 1, 15, 16, 31, 32, 63, 64, 127, 128, 129, 192, 255, 256];
+  for len in LENS {
+    let mut buf = [b'x'; 256];
+    assert_eq!(find_byte(b'\r', &buf[..len]), None);
+    assert_eq!(find_crlf(&buf[..len]), None);
+
+    for pos in [
+      0usize,
+      1,
+      7,
+      8,
+      15,
+      16,
+      31,
+      32,
+      63,
+      64,
+      65,
+      127,
+      128,
+      191,
+      len.saturating_sub(2),
+      len.saturating_sub(1),
+    ] {
+      if pos >= len {
+        continue;
+      }
+      buf[pos] = b'\r';
+      assert_eq!(
+        find_byte(b'\r', &buf[..len]),
+        Some(pos),
+        "find_byte len={len} pos={pos}"
+      );
+      if pos + 1 < len {
+        buf[pos + 1] = b'\n';
+        assert_eq!(
+          find_crlf(&buf[..len]),
+          Some(pos),
+          "find_crlf len={len} pos={pos}"
+        );
+        if pos > 0 {
+          buf[pos - 1] = b'\r';
+          assert_eq!(
+            find_crlf(&buf[..len]),
+            Some(pos),
+            "find_crlf cr-crlf len={len} pos={pos}"
+          );
+          buf[pos - 1] = b'x';
+        }
+        buf[pos + 1] = b'x';
+      } else {
+        assert_eq!(
+          find_crlf(&buf[..len]),
+          None,
+          "trailing cr len={len} pos={pos}"
+        );
+      }
+      buf[pos] = b'x';
+    }
+  }
+
+  // Long multipart body spanning 16/32/64-byte boundaries in both part heads
+  // and content, with false-positive CR/CRLF sequences straddling boundaries.
+  let body = b"--BoundarySimd123456\r\n\
+    Content-Disposition: form-data; name=\"payload\"; filename=\"0123456789abcdef0123456789abcdef.bin\"\r\n\
+    X-Long-Header: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\
+    \r\n\
+    0123456789abcdef0123456789abcde\r0123456789abcdef0123456789abcde\r\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\r\n-not-a-boundary\r\n\
+    --BoundarySimd123456--\r\n";
+  let reference = fold_whole(b"BoundarySimd123456", 256, body);
+  assert_eq!(reference.error, None);
+  assert!(reference.end);
+  assert_eq!(reference.count, 1);
+
+  let head = PartHead {
+    bytes: reference.head(0),
+  };
+  let mut fields = head.fields();
+  assert_eq!(
+    fields.next(),
+    Some(
+      b"Content-Disposition: form-data; name=\"payload\"; filename=\"0123456789abcdef0123456789abcdef.bin\""
+        .as_slice()
+    )
+  );
+  assert_eq!(
+    fields.next(),
+    Some(
+      b"X-Long-Header: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".as_slice()
+    )
+  );
+  assert_eq!(fields.next(), None);
+
+  // Part head past the 256-byte `Fields::next` memspan threshold, including a
+  // bare CR before the real CRLF on a long field line.
+  let long_head_bytes = b"Content-Disposition: form-data; name=\"payload\"; \
+    filename=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.bin\"\r\n\
+    X-Long-Header: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+    \r0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\
+    Content-Type: application/octet-stream\r\n";
+  assert!(long_head_bytes.len() >= 256);
+  let mut long_fields = PartHead {
+    bytes: long_head_bytes,
+  }
+  .fields();
+  assert_eq!(
+    long_fields.next(),
+    Some(
+      b"Content-Disposition: form-data; name=\"payload\"; \
+      filename=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.bin\""
+        .as_slice()
+    )
+  );
+  assert_eq!(
+    long_fields.next(),
+    Some(
+      b"X-Long-Header: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+      \r0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        .as_slice()
+    )
+  );
+  assert_eq!(
+    long_fields.next(),
+    Some(b"Content-Type: application/octet-stream".as_slice())
+  );
+  assert_eq!(long_fields.next(), None);
+
+  let mut scratch = [0u8; 256];
+  let mut held = Buf::<4096>::new();
+  let mut fold = Fold::new();
+  for cut in [
+    1usize,
+    15,
+    16,
+    17,
+    31,
+    32,
+    33,
+    63,
+    64,
+    65,
+    127,
+    128,
+    191,
+    192,
+    body.len() - 10,
+    body.len() - 3,
+    body.len() - 2,
+    body.len() - 1,
+  ] {
+    if cut >= body.len() {
+      continue;
+    }
+    let mut c = Framer::new(b"BoundarySimd123456", 256).unwrap();
+    fold_contiguous(&mut c, body, &[cut], &mut held, &mut fold);
+    fold.assert_same(&reference, format_args!("simd contiguous cut={cut}"));
+    let mut d = Framer::with_scratch(b"BoundarySimd123456", &mut scratch[..], 256).unwrap();
+    fold_discontiguous(&mut d, body, &[cut], &mut fold);
+    fold.assert_same(&reference, format_args!("simd discontiguous cut={cut}"));
+  }
+}
+
+#[test]
+fn long_content_steps_over_every_false_positive_cr() {
+  // Each 64-byte run pushes the next CR past the 64-byte SWAR prefix, so the
+  // scan after the first false positive runs out of line, where it steps over
+  // CR, CR LF CR, CR LF CR LF, CR CR LF and CR LF x without stopping.
+  const CONTENT: &[u8] = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\nx\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  let body = b"--B\r\nH: v\r\n\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\r\n\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\nx\
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+    \r\n--B--\r\n";
+  let reference = fold_whole(b"B", 64, body);
+  assert_eq!(reference.error, None);
+  assert!(reference.end);
+  assert_eq!(reference.count, 1);
+  assert_eq!(reference.content(0), CONTENT);
+
+  let mut scratch = [0u8; 64];
+  let mut held = Buf::<4096>::new();
+  let mut fold = Fold::new();
+  for cut in [
+    1usize,
+    13,
+    64,
+    77,
+    78,
+    145,
+    146,
+    213,
+    280,
+    349,
+    body.len() - 1,
+  ] {
+    let mut c = Framer::new(b"B", 64).unwrap();
+    fold_contiguous(&mut c, body, &[cut], &mut held, &mut fold);
+    fold.assert_same(&reference, format_args!("contiguous cut={cut}"));
+    let mut d = Framer::with_scratch(b"B", &mut scratch[..], 64).unwrap();
+    fold_discontiguous(&mut d, body, &[cut], &mut fold);
+    fold.assert_same(&reference, format_args!("discontiguous cut={cut}"));
+  }
+
+  // A CR-free run past the 1024-byte inline baseline window exercises the
+  // cross-tier tail search, and a long head line exercises the `HeadLine::Text`
+  // fast-scan and its exact `max_head` bound.
+  let mut wide_body = [b'a'; 1280];
+  let prefix = b"--BoundaryWide123456\r\nX-Header: 0123456789abcdef0123456789abcdef\r\n\r\n";
+  let suffix = b"\r\n--BoundaryWide123456--\r\n";
+  wide_body[..prefix.len()].copy_from_slice(prefix);
+  let tail_at = wide_body.len() - suffix.len();
+  wide_body[tail_at..].copy_from_slice(suffix);
+  let wide = fold_whole(b"BoundaryWide123456", 128, &wide_body);
+  assert_eq!(wide.error, None);
+  assert!(wide.end);
+  assert_eq!(wide.count, 1);
+  assert_eq!(
+    wide.head(0),
+    b"X-Header: 0123456789abcdef0123456789abcdef\r\n"
+  );
+  assert_eq!(wide.content(0).len(), tail_at - prefix.len());
+
+  // Exact `max_head` boundary inside `HeadLine::Text` fast-scan (44 bytes fits,
+  // 43 bytes fails with `HeadTooLarge`).
+  let exact_fit = fold_whole(b"BoundaryWide123456", 44, &wide_body);
+  assert_eq!(exact_fit.error, None);
+  assert!(exact_fit.end);
+  let one_short = fold_whole(b"BoundaryWide123456", 43, &wide_body);
+  assert_eq!(one_short.error, Some(MultipartError::HeadTooLarge));
+
+  // Near-matching 70-byte nested boundaries differing only on their final byte
+  // in both preamble and content exercise the single-probe delimiter fast path.
+  const OUTER_70: &[u8] = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234A";
+  const INNER_70: &[u8] = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234B";
+  let mut nested = Buf::<512>::new();
+  nested
+    .push(b"preamble\r\n--")
+    .push(INNER_70)
+    .push(b"\r\n--")
+    .push(OUTER_70)
+    .push(b"\r\nH: v\r\n\r\nbody\r\n--")
+    .push(INNER_70)
+    .push(b"\r\ntail\r\n--")
+    .push(OUTER_70)
+    .push(b"--\r\n");
+  let nested_fold = fold_whole(OUTER_70, 64, nested.as_slice());
+  assert_eq!(nested_fold.error, None);
+  assert!(nested_fold.end);
+  assert_eq!(nested_fold.count, 1);
+  let mut expect_content = Buf::<128>::new();
+  expect_content
+    .push(b"body\r\n--")
+    .push(INNER_70)
+    .push(b"\r\ntail");
+  assert_eq!(nested_fold.content(0), expect_content.as_slice());
+}
+
 /// The scratch rows that keep their scratch on the heap: gated to the tiers
 /// that have one, since the bare `no_std` tier has neither an allocator nor the
 /// `alloc as std` alias.
