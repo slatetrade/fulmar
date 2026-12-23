@@ -28,7 +28,48 @@
 //! resolved in the crate root's scope, and every target below is `pub(crate)`,
 //! which `rustdoc::private_intra_doc_links` refuses under `-D warnings`.
 
-use crate::{Error, H1Error, HeadView, RequestLine, StatusLine, Target};
+use crate::{
+  Error, H1Error, HeadView, HeaderSlots, ParseOptions, ParsedRequestHead, ParsedResponseHead,
+  RequestLine, StatusLine, Target,
+};
+
+/// The request parser with the index-first reader in front of it. A build without
+/// `index` has the public parser here, so that the shim over this exists, and is
+/// called, in every build.
+#[inline]
+pub fn parse_request_head_indexed<'a, 's, const N: usize>(
+  input: &'a [u8],
+  slots: &'s mut HeaderSlots<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
+  #[cfg(feature = "index")]
+  {
+    let mut scratch = crate::__index::Scratch::new();
+    crate::__index::parse_request_head_into(input, slots, &mut scratch, options)
+  }
+  #[cfg(not(feature = "index"))]
+  {
+    crate::parse_request_head_into(input, slots, options)
+  }
+}
+
+/// The response parser, as `parse_request_head_indexed`.
+#[inline]
+pub fn parse_response_head_indexed<'a, 's, const N: usize>(
+  input: &'a [u8],
+  slots: &'s mut HeaderSlots<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
+  #[cfg(feature = "index")]
+  {
+    let mut scratch = crate::__index::Scratch::new();
+    crate::__index::parse_response_head_into(input, slots, &mut scratch, options)
+  }
+  #[cfg(not(feature = "index"))]
+  {
+    crate::parse_response_head_into(input, slots, options)
+  }
+}
 
 /// Forwards to `crate::head::find_head_end` — the incremental head-terminator
 /// scan.
