@@ -2404,8 +2404,8 @@ async fn observation_reads_behind_a_wedged_write_recycle_their_buffers() {
   // The oracle is bytes ALLOCATED, not a capacity: a buffer that is freed and
   // reallocated at the same size reads identically by capacity, which is
   // exactly the defect. Both buffers reach their steady state during the ping
-  // read, which happens before the counter is armed, so the bound over the
-  // flood is zero-plus-noise rather than "one more chunk".
+  // read, which happens before the counter is armed, so the flood needs no new
+  // buffer at all.
   const PIPE_CAPACITY: usize = 64;
   const PINGS: usize = 10;
   const PING_FRAME: [u8; 6] = [0x89, 0x04, b'p', b'i', b'n', b'g'];
@@ -2503,23 +2503,18 @@ async fn observation_reads_behind_a_wedged_write_recycle_their_buffers() {
     reads >= 8,
     "the bound is over at least eight observation reads; there were {reads}"
   );
-  // MEASURED: 20 reads, 12 369 bytes. Unfixed, the same run allocated 487 502
-  // — 29.8 chunks, about 24 KiB per read, which is the two buffers.
+  // MEASURED: 20 reads, 12 369 bytes, and 45 137 on Windows, where compio's
+  // completion-port driver allocates room for 1 024 entries, 32 768 bytes, when
+  // it looks at its port, and frees it again. Unfixed, the same run allocated
+  // 487 502 — 29.8 chunks, about 24 KiB per read, which is the two buffers.
+  //
+  // The bound grows with the reads because the defect is a buffer per read,
+  // while what else is counted here — the flush loop's `event_listener` node and
+  // timer, and the runtime's own bookkeeping — is no read buffer.
   assert!(
-    allocated < READ_CHUNK as u64,
-    "{reads} observation reads allocated {allocated} bytes, which is not under one \
-     {READ_CHUNK}-byte read chunk"
-  );
-  // The same bound, scale-free. What is left in the total is the flush loop's
-  // own per-pass cost — an `event_listener` node and a timer, neither of them
-  // a read buffer — at about 600 bytes a pass, so the TOTAL above would stop
-  // holding somewhere past twenty-five reads while the property it is testing
-  // still did. The defect
-  // was two 16 KiB buffers per read; a kilobyte per read is not that, at any
-  // length of flood.
-  assert!(
-    allocated < reads as u64 * 1024,
-    "{allocated} bytes over {reads} reads is not under a kilobyte a read"
+    allocated < reads as u64 * (READ_CHUNK as u64 / 2),
+    "{allocated} bytes over {reads} observation reads is not under half a \
+     {READ_CHUNK}-byte read chunk a read"
   );
   assert!(ended.is_none(), "the handshake completes: {ended:?}");
   assert!(
@@ -2715,21 +2710,21 @@ async fn a_compressed_bomb_behind_a_wedged_write_is_not_inflated() {
     "the bound is over at least eight observation reads; there were {reads}"
   );
   // MEASURED: 77 845 bytes of wire inflating to 4 194 304, 10 reads, 6 209
-  // bytes allocated. With the discard back at the assembler — `handle` where
-  // `observe` now stands — the same run allocated 180 625. That number is the
-  // inflate buffer's GROWTH and not the inflating: the buffer is reused across
-  // frames, so the allocator sees the largest frame rather than the four
-  // megabytes of output. `websocket-proto`'s own regression measures the work
-  // directly, and reads 8 388 627 bytes inflated for 9 688 bytes of wire.
+  // bytes allocated, and 38 977 on Windows. With the discard back at the
+  // assembler — `handle` where `observe` now stands — the same run allocated
+  // 180 625. That number is the inflate buffer's GROWTH and not the inflating:
+  // the buffer is reused across frames, so the allocator sees the largest frame
+  // rather than the four megabytes of output. `websocket-proto`'s own regression
+  // measures the work directly, and reads 8 388 627 bytes inflated for 9 688
+  // bytes of wire.
+  //
+  // The bound grows with the reads for the reason the uncompressed sibling
+  // gives.
   assert!(
-    allocated < READ_CHUNK as u64,
+    allocated < reads as u64 * (READ_CHUNK as u64 / 2),
     "{wire} bytes of wire inflating to {BOMB_BYTES} allocated {allocated} bytes over \
-     {reads} observation reads, which is not under one {READ_CHUNK}-byte read chunk"
-  );
-  // The scale-free form, for the reason the uncompressed sibling gives.
-  assert!(
-    allocated < reads as u64 * 1024,
-    "{allocated} bytes over {reads} reads is not under a kilobyte a read"
+     {reads} observation reads, which is not under half a {READ_CHUNK}-byte read chunk \
+     a read"
   );
   assert_eq!(delivered, 0, "the bomb is discarded, not delivered");
   assert!(ended.is_none(), "the handshake completes: {ended:?}");
@@ -3152,6 +3147,9 @@ async fn an_unsplit_close_observes_reads_nobody_can_receive() {
   let compio_buf::BufResult(res, _) = sw.write(vec![0x88_u8, 0x02, 0x03, 0xE8]).await;
   res.expect("the peer's Close");
 
+  // The reads of the echo wait are Phase 4's ordinary ones, observed because
+  // `close` leaves nobody to receive what they would assemble.
+  let reads_before = probe.borrow().reads_seen;
   crate::counting_alloc::arm();
   let outcome = compio::time::timeout(std::time::Duration::from_secs(30), closer).await;
   let allocated = crate::counting_alloc::disarm();
@@ -3160,15 +3158,24 @@ async fn an_unsplit_close_observes_reads_nobody_can_receive() {
     .unwrap()
     .expect("the close handshake completes");
 
-  // MEASURED: 77 845 bytes of wire inflating to 4 194 304 allocated 5 585
-  // bytes. With the flag not reaching Phase 1, the same run allocated
-  // 6 851 257 — 418 read chunks — because the inflater's buffer and then the
-  // assembler's accumulator both grew for a message `close` discards on the
-  // next line.
+  let reads = probe.borrow().reads_seen - reads_before;
   assert!(
-    allocated < READ_CHUNK as u64,
-    "{wire} bytes of wire inflating to {BOMB_BYTES} allocated {allocated} bytes during \
-     an unsplit close, which is not under one {READ_CHUNK}-byte read chunk"
+    reads >= 8,
+    "the bound is over at least eight reads; there were {reads}"
+  );
+  // MEASURED: 77 845 bytes of wire inflating to 4 194 304 allocated 5 585
+  // bytes, and 38 353 on Windows. With the flag not reaching Phase 1, the same
+  // run allocated 6 851 257 — 418 read chunks — because the inflater's buffer
+  // and then the assembler's accumulator both grew for a message `close`
+  // discards on the next line.
+  //
+  // The bound grows with the reads for the reason the uncompressed sibling
+  // gives.
+  assert!(
+    allocated < reads as u64 * (READ_CHUNK as u64 / 2),
+    "{wire} bytes of wire inflating to {BOMB_BYTES} allocated {allocated} bytes over \
+     {reads} reads of an unsplit close, which is not under half a {READ_CHUNK}-byte \
+     read chunk a read"
   );
   assert!(closed.clean(), "and the close is clean: {closed:?}");
 }
