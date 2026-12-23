@@ -45,6 +45,27 @@ const TCHAR_TABLE: [bool; 256] = [
   tchar_bit(0xf0), tchar_bit(0xf1), tchar_bit(0xf2), tchar_bit(0xf3), tchar_bit(0xf4), tchar_bit(0xf5), tchar_bit(0xf6), tchar_bit(0xf7), tchar_bit(0xf8), tchar_bit(0xf9), tchar_bit(0xfa), tchar_bit(0xfb), tchar_bit(0xfc), tchar_bit(0xfd), tchar_bit(0xfe), tchar_bit(0xff),
 ];
 
+/// Evaluates RFC 9110 §5.6.4 `qdtext` (`HTAB / SP / %x21 / %x23-5B /
+/// %x5D-7E / obs-text` — every valid quoted-string byte except DQUOTE and
+/// backslash).
+#[inline(always)]
+const fn qdtext_bit(b: u8) -> bool {
+  b == b'\t' || (b >= b' ' && b != 0x7F && b != b'"' && b != b'\\')
+}
+
+/// Fast non-const `tchar` table lookup for unrolled token scanners.
+#[inline(always)]
+fn is_tchar_fast(b: u8) -> bool {
+  #[cfg(miri)]
+  {
+    tchar_bit(b)
+  }
+  #[cfg(not(miri))]
+  {
+    TCHAR_TABLE.get(usize::from(b)).copied().unwrap_or(false)
+  }
+}
+
 /// RFC 9110 §5.6.2 `tchar`: a byte that may appear in a token (field names,
 /// methods, transfer codings, `Connection` / `Upgrade` list elements).
 #[inline]
@@ -69,7 +90,21 @@ pub const fn is_token_byte(b: u8) -> bool {
 /// not a degenerate-but-legal value.
 #[inline]
 pub fn is_token(s: &[u8]) -> bool {
-  !s.is_empty() && s.iter().all(|&b| is_token_byte(b))
+  if s.is_empty() {
+    return false;
+  }
+  let (quads, rem) = s.as_chunks::<4>();
+  for &[a, b, c, d] in quads {
+    if !(is_tchar_fast(a) & is_tchar_fast(b) & is_tchar_fast(c) & is_tchar_fast(d)) {
+      return false;
+    }
+  }
+  for &b in rem {
+    if !is_tchar_fast(b) {
+      return false;
+    }
+  }
+  true
 }
 
 /// RFC 9110 §5.5 `field-vchar`: `VCHAR` (0x21-0x7E) or `obs-text` (0x80-0xFF).
@@ -311,19 +346,44 @@ pub fn skip_ows(value: &[u8], at: usize) -> usize {
   }
 }
 
+/// Length of the leading RFC 9110 §5.6.2 `tchar` run at the front of `rest`,
+/// unrolled 4 bytes at a time with a branchless stopping offset inside the
+/// terminating quad.
+#[inline]
+pub(crate) fn scan_token_slice(rest: &[u8]) -> usize {
+  let mut off = 0usize;
+  let (quads, rem) = rest.as_chunks::<4>();
+  for &[a, b, c, d] in quads {
+    let ta = is_tchar_fast(a);
+    let tb = is_tchar_fast(b);
+    let tc = is_tchar_fast(c);
+    let td = is_tchar_fast(d);
+    let ab = ta & tb;
+    let abc = ab & tc;
+    if !(abc & td) {
+      return off
+        .wrapping_add(usize::from(ta))
+        .wrapping_add(usize::from(ab))
+        .wrapping_add(usize::from(abc));
+    }
+    off = off.wrapping_add(4);
+  }
+  for &b in rem {
+    if !is_tchar_fast(b) {
+      break;
+    }
+    off = off.wrapping_add(1);
+  }
+  off
+}
+
 /// The end of the RFC 9110 §5.6.2 `token` starting at `at`, or `None` when there
 /// is not one — `token = 1*tchar`, so an empty run is not a token.
 #[inline]
 pub fn token_end(value: &[u8], at: usize) -> Option<usize> {
-  let mut rest = value.get(at..)?;
-  let start_len = rest.len();
-  while let Some((&b, tail)) = rest.split_first() {
-    if !is_token_byte(b) {
-      break;
-    }
-    rest = tail;
-  }
-  (rest.len() < start_len).then_some(value.len().saturating_sub(rest.len()))
+  let rest = value.get(at..)?;
+  let len = scan_token_slice(rest);
+  (len > 0).then_some(at.saturating_add(len))
 }
 
 /// Where a RFC 9110 §5.6.4 `quoted-string` scan got to.
@@ -386,6 +446,51 @@ pub fn scan_quoted_after_join(value: &[u8], escape: bool) -> QuotedScan {
   }
 }
 
+/// Skips `qdtext` bytes from `at` via 64-bit SWAR with a scalar tail, returning
+/// the first stopping offset or `value.len()`. It stops at DQUOTE, backslash and
+/// any control or DEL byte; within an 8-byte chunk it stops at HTAB too, which
+/// the caller accepts.
+#[inline]
+fn skip_qdtext(value: &[u8], at: usize) -> usize {
+  const LO_MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+  const HI_MASK: u64 = 0x8080_8080_8080_8080;
+  const ADD_60: u64 = 0x6060_6060_6060_6060;
+  const ADD_01: u64 = 0x0101_0101_0101_0101;
+  const LO_01: u64 = 0x0101_0101_0101_0101;
+  const QUOTE: u64 = u64::from_le_bytes([b'"'; 8]);
+  const BSLASH: u64 = u64::from_le_bytes([b'\\'; 8]);
+
+  let Some(rest) = value.get(at..) else {
+    return value.len();
+  };
+  let mut off = 0usize;
+  let (chunks, rem) = rest.as_chunks::<8>();
+  for chunk in chunks {
+    let word = u64::from_le_bytes(*chunk);
+    let lo = word & LO_MASK;
+    // Bit 7 is set iff `byte < 0x20` or `byte == 0x7F`; `obs-text` (`>= 0x80`)
+    // is cleared by `!word`.
+    let ctl_or_del = (!lo.wrapping_add(ADD_60) | lo.wrapping_add(ADD_01)) & !word & HI_MASK;
+    let xq = word ^ QUOTE;
+    let has_q = xq.wrapping_sub(LO_01) & !xq & HI_MASK;
+    let xb = word ^ BSLASH;
+    let has_b = xb.wrapping_sub(LO_01) & !xb & HI_MASK;
+    let hit = ctl_or_del | has_q | has_b;
+    if hit != 0 {
+      let lane = usize::try_from(hit.trailing_zeros() >> 3).unwrap_or(0);
+      return at.saturating_add(off.wrapping_add(lane));
+    }
+    off = off.wrapping_add(8);
+  }
+  for &b in rem {
+    if !qdtext_bit(b) {
+      break;
+    }
+    off = off.wrapping_add(1);
+  }
+  at.saturating_add(off)
+}
+
 /// Scans the INTERIOR of a §5.6.4 quoted-string from `at`, given whether the
 /// previous byte was an unconsumed backslash.
 ///
@@ -403,11 +508,11 @@ pub fn scan_quoted(value: &[u8], at: usize, escape: bool) -> QuotedScan {
   let mut at = at;
   let mut escape = escape;
   loop {
-    let Some(&byte) = value.get(at) else {
-      return QuotedScan::Open { escape };
-    };
-    at = at.saturating_add(1);
     if escape {
+      let Some(&byte) = value.get(at) else {
+        return QuotedScan::Open { escape: true };
+      };
+      at = at.saturating_add(1);
       // `quoted-pair`: this byte is data whatever it is.
       if !is_quoted_pair_octet(byte) {
         return QuotedScan::Invalid;
@@ -415,10 +520,15 @@ pub fn scan_quoted(value: &[u8], at: usize, escape: bool) -> QuotedScan {
       escape = false;
       continue;
     }
+    at = skip_qdtext(value, at);
+    let Some(&byte) = value.get(at) else {
+      return QuotedScan::Open { escape: false };
+    };
+    at = at.saturating_add(1);
     match byte {
       b'"' => return QuotedScan::Closed(at),
       b'\\' => escape = true,
-      b if b == b'\t' || b == b' ' || is_field_vchar(b) => {}
+      b'\t' => {}
       _ => return QuotedScan::Invalid,
     }
   }
