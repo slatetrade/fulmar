@@ -1350,6 +1350,37 @@ jobs:
           }
           echo "assert-contracts: the contract panic reached the linker, naming shim_assert_contracts"
 
+  # The index-first head reader at wasm's `simd128`. No other job runs that tier:
+  # `no-std` only checks that the crate builds for wasm.
+  wasm-simd128:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: bytecodealliance/actions/wasmtime/setup@v1.1.3
+        with:
+          version: v48.0.10
+      # Every test here passes in a build without the tier too, so one of them says
+      # that this build has it.
+      - name: The index oracle under wasmtime
+        env:
+          RUSTFLAGS: -Dwarnings -C target-feature=+simd128
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test -p h1-proto --features memspan --target wasm32-wasip1 --lib index_oracle 2>&1 | tee "$log"
+          grep -q 'this_build_has_simd128 \.\.\. ok' "$log" || {
+            echo "::error::the index has not run at simd128"
+            exit 1
+          }
+
   uri-corpus:
     runs-on: ubuntu-latest
     timeout-minutes: 20

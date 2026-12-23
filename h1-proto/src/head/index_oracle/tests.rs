@@ -156,6 +156,13 @@ const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nServer: nginx\r\n\
   Content-Length: 48213\r\nCache-Control: public, max-age=60\r\nVary: Accept-Encoding\r\n\
   ETag: \"5f3a-61b2c3d4e5f60\"\r\nConnection: keep-alive\r\n\r\n<!doctype html>";
 
+/// For CI, whose job for this tier must not pass on a build without it.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[test]
+fn this_build_has_simd128() {
+  assert_eq!(Tier::current().kind(), TierKind::Simd128);
+}
+
 /// The first pass reads these by itself, at every tier that has one.
 #[test]
 fn heads_from_the_field() {
