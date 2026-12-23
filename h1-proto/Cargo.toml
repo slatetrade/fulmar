@@ -71,6 +71,10 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 name = "h1-conformance-server"
 required-features = ["std"]
 
+[[example]]
+name = "blocked_reads"
+required-features = ["std", "memspan"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

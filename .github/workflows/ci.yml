@@ -1352,6 +1352,32 @@ jobs:
 
   # The index-first head reader at wasm's `simd128`. No other job runs that tier:
   # `no-std` only checks that the crate builds for wasm.
+  # The loads that wait for stores in flight. No test and no instruction count shows
+  # them: `ci/blocked_reads.py` says what they are. It looks at the best tier of the
+  # runner's CPU and at AVX2, which every runner has.
+  blocked-reads:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: python3 ci/blocked_reads.py --selftest
+      - name: The CPU's best tier
+        run: |
+          cargo build -p h1-proto --release --features memspan --example blocked_reads
+          python3 ci/blocked_reads.py target/release/examples/blocked_reads
+      - name: AVX2
+        if: always()
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_disable_avx512
+        run: |
+          cargo build -p h1-proto --release --features memspan --example blocked_reads \
+            --target-dir target/avx2
+          python3 ci/blocked_reads.py target/avx2/release/examples/blocked_reads
+
   wasm-simd128:
     runs-on: ubuntu-latest
     timeout-minutes: 30
