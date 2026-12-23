@@ -452,7 +452,7 @@ fn bare_tier_malformed_open_request_preserves_seed_for_next_open() {
           Ok(Some(_)) => {}
           Ok(None) => break,
           Err(e) => {
-            decode_err = Some(e);
+            decode_err = Some(h3_proto::Error::from(e));
             break;
           }
         }
@@ -728,7 +728,7 @@ fn bare_tier_goaway_rejections_never_fail_the_connection() {
   for n in 1..=6u64 {
     let id = StreamId::new(4 * n);
     server.provide_stream(StreamRole::Request, id);
-    server.handle_stream_fin(id);
+    let _ = server.handle_stream_fin(id);
     while server.poll_transmit().is_some() {}
   }
   assert!(
@@ -1155,7 +1155,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
     // Sibling: peer FIN before polling suppresses StopSending while keeping ResetStream.
     let req_id2 = StreamId::new(4);
     client.provide_stream(StreamRole::Request, req_id2);
-    client.handle_stream_fin(req_id2);
+    let _ = client.handle_stream_fin(req_id2);
     assert_eq!(
       client.poll_transmit().map(|t| t.kind()),
       Some(StreamKind::ResetStream {
@@ -1250,7 +1250,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
     if let Ok(mut frames) = client.handle_stream(req, &[0x01, 0x05, 0x00], &mut scratch) {
       while let Ok(Some(_)) = frames.next() {}
     }
-    client.handle_stream_fin(req);
+    let _ = client.handle_stream_fin(req);
     assert_eq!(
       client.poll_event(),
       Some(Event::ConnError(H3Error::FrameError))
@@ -1302,7 +1302,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
         assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
       }
       if i.is_multiple_of(2) {
-        server.handle_stream_fin(sid);
+        let _ = server.handle_stream_fin(sid);
       } else {
         server.handle_stream_reset(sid, 0x010c);
       }
@@ -1324,7 +1324,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
     for i in 7..=12u64 {
       let sid = StreamId::new(i * 4);
       server.provide_stream(StreamRole::Request, sid);
-      server.handle_stream_fin(sid);
+      let _ = server.handle_stream_fin(sid);
       assert_eq!(server.poll_event(), None);
       assert_eq!(
         server.poll_transmit().map(|t| t.kind()),
@@ -1349,7 +1349,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
       }
     }
     assert!(saw_request, "sibling stream 0 unaffected");
-    server.handle_stream_fin(s0);
+    let _ = server.handle_stream_fin(s0);
     server.reset_stream(s0, H3Error::RequestCancelled.code());
     assert_eq!(server.poll_event(), None);
     assert_eq!(
@@ -1517,7 +1517,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
         .expect("iterator");
       assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
     }
-    server.handle_stream_fin(s16);
+    let _ = server.handle_stream_fin(s16);
     assert_eq!(server.poll_event(), None);
     assert_eq!(
       server.poll_transmit().map(|t| t.kind()),
@@ -1572,7 +1572,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
       assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
     }
     server.handle_stream_reset(late, 0x010c);
-    server.handle_stream_fin(late);
+    let _ = server.handle_stream_fin(late);
     assert_eq!(
       server.poll_event(),
       None,
@@ -1653,7 +1653,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
             .expect("iterator");
           assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
         }
-        server.handle_stream_fin(s_b);
+        let _ = server.handle_stream_fin(s_b);
         H3Error::RequestIncomplete.code()
       }
       1 => {
@@ -1671,7 +1671,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
             .expect("iterator");
           assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
         }
-        server.handle_stream_fin(s_b);
+        let _ = server.handle_stream_fin(s_b);
         H3Error::RequestRejected.code()
       }
       _ => {
@@ -1684,7 +1684,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
             .expect("observed iterator");
           while let Ok(Some(_)) = frames.next() {}
         }
-        server.handle_stream_fin(s_b);
+        let _ = server.handle_stream_fin(s_b);
         {
           let mut frames = server
             .handle_stream(s_a, &req_wire[..req_len], &mut scratch)
@@ -1766,7 +1766,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
         .handle_stream(s0, resp_200, &mut scratch)
         .expect("iterator");
     }
-    client.handle_stream_fin(s0);
+    let _ = client.handle_stream_fin(s0);
     assert_eq!(client.poll_event(), None);
     assert!(client.poll_transmit().is_none());
     // The 1-slot store retired `s0` AND recycled `req_seed`, so opening `s4` and
@@ -1823,7 +1823,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
         .handle_stream(s0, &req_wire[..req_len], &mut scratch)
         .expect("iterator");
     }
-    server.handle_stream_fin(s0);
+    let _ = server.handle_stream_fin(s0);
     assert_eq!(server.poll_event(), None);
     assert_eq!(
       server.poll_transmit().map(|t| t.kind()),
@@ -2010,7 +2010,7 @@ fn bare_tier_goaway_scheduling_and_cleanup() {
     }
     // Duplicate reset / FIN / send on `CancelPending` `s0` must stay closed/inert.
     client.handle_stream_reset(ids[0], H3Error::RequestRejected.code());
-    client.handle_stream_fin(ids[0]);
+    let _ = client.handle_stream_fin(ids[0]);
     assert_eq!(
       client.send_data_on(ids[0], &b"late"[..]),
       Err(Error::Closed)
@@ -2362,7 +2362,7 @@ fn bare_tier_qpack_decode_into() {
     .expect("decode_field_section_into");
   let pair = lines.next().expect("next Ok").expect("some pair");
   assert_eq!(pair.name(), ":method");
-  assert_eq!(pair.value(), "GET");
+  assert_eq!(pair.value(), b"GET");
   assert!(lines.next().expect("next Ok").is_none());
 }
 
@@ -2563,11 +2563,11 @@ fn peer_fin_with_three_unrelated_aborts_pending_resets_its_stream() {
           .handle_stream(b, &wire[..wire_len], &mut scratch)
           .expect("iterator");
       }
-      server.handle_stream_fin(b);
+      let _ = server.handle_stream_fin(b);
       h3_proto::H3Error::RequestRejected.code()
     } else {
       // A FIN before any HEADERS: an incomplete request.
-      server.handle_stream_fin(b);
+      let _ = server.handle_stream_fin(b);
       h3_proto::H3Error::RequestIncomplete.code()
     };
     assert_eq!(
@@ -2841,7 +2841,9 @@ fn order_run(kills: [Kill; 2], closes: [Close; 2], mask: u8, eager: bool) {
       }
       _ => {
         match closes[x] {
-          Close::Fin => server.handle_stream_fin(id),
+          Close::Fin => {
+            let _ = server.handle_stream_fin(id);
+          }
           Close::Reset => server.handle_stream_reset(id, PEER_CODE),
         }
         closed[x] = true;
@@ -2951,7 +2953,390 @@ fn spent_request_ids_never_take_a_uni_slot() {
     server
       .handle_stream(StreamId::new(6 + 4 * free), &[0x21], &mut scratch)
       .err(),
-    Some(h3_proto::H3Error::ExcessiveLoad),
+    Some(h3_proto::Error::Protocol(h3_proto::H3Error::ExcessiveLoad)),
     "the next uni stream overflows the table"
   );
+}
+
+/// RFC 9412 `ORIGIN` and RFC 9218 `PRIORITY_UPDATE` on the bare (`no_std`,
+/// zero-allocation) tier: server sends `ORIGIN`, client receives and iterates
+/// `peer_origins()`; client sends `PRIORITY_UPDATE`, server receives
+/// `Event::PriorityUpdate`.
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+#[test]
+fn bare_tier_origin_and_priority_update() {
+  use h3_proto::{OriginInfo, Priority, PriorityTarget, PriorityUpdate};
+
+  general_connection!(server, h3_proto::Server);
+  general_connection!(client, h3_proto::Client);
+
+  server.start().expect("server start");
+  client.start().expect("client start");
+
+  // Bind outbound control streams and wire setup transmits between peers.
+  let mut scratch = [0u8; 256];
+  let mut wire = [0u8; 256];
+
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+
+  // Pump server setup (control SETTINGS + QPACK uni) -> client.
+  let mut idx = 0usize;
+  while let Some(tx) = server.poll_transmit() {
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    if idx == 0 {
+      if let Ok(mut f) = client.handle_stream(StreamId::new(3), &wire[..n], &mut scratch) {
+        while let Ok(Some(_)) = f.next() {}
+      }
+    }
+    idx += 1;
+  }
+
+  // Pump client setup (control SETTINGS + QPACK uni) -> server.
+  idx = 0;
+  while let Some(tx) = client.poll_transmit() {
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    if idx == 0 {
+      if let Ok(mut f) = server.handle_stream(StreamId::new(2), &wire[..n], &mut scratch) {
+        while let Ok(Some(_)) = f.next() {}
+      }
+    }
+    idx += 1;
+  }
+
+  // Server sends ORIGIN with 2 origins; client receives Event::Origin and iterates peer_origins.
+  server
+    .send_origin(["https://example.com", "https://cdn.example.com:8443"])
+    .expect("send_origin");
+  let origin_len = {
+    let tx = server.poll_transmit().expect("origin frame");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(3)));
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    n
+  };
+  assert!(client.peer_origins().is_none());
+  if let Ok(mut f) = client.handle_stream(StreamId::new(3), &wire[..origin_len], &mut scratch) {
+    while let Ok(Some(_)) = f.next() {}
+  }
+  assert_eq!(
+    client.poll_event(),
+    Some(Event::Origin(OriginInfo::new(2, 51)))
+  );
+  let mut origins = client.peer_origins().expect("peer origins present");
+  assert_eq!(origins.next(), Some("https://example.com"));
+  assert_eq!(origins.next(), Some("https://cdn.example.com:8443"));
+  assert_eq!(origins.next(), None);
+
+  // Client sends PRIORITY_UPDATE for stream 4; server receives Event::PriorityUpdate.
+  let prio = Priority::new(1, true).expect("valid priority");
+  client
+    .send_priority_update(PriorityTarget::Request(StreamId::new(4)), prio)
+    .expect("send_priority_update");
+  let prio_len = {
+    let tx = client.poll_transmit().expect("priority update frame");
+    assert_eq!(tx.kind(), StreamKind::Existing(StreamId::new(2)));
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    n
+  };
+  if let Ok(mut f) = server.handle_stream(StreamId::new(2), &wire[..prio_len], &mut scratch) {
+    while let Ok(Some(_)) = f.next() {}
+  }
+  assert_eq!(
+    server.poll_event(),
+    Some(Event::PriorityUpdate(PriorityUpdate::for_request(
+      StreamId::new(4),
+      prio
+    )))
+  );
+}
+
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+#[test]
+fn bare_tier_http_datagrams_capsule_connect_udp_and_ip() {
+  use core::net::{IpAddr, Ipv4Addr};
+  use h3_proto::{
+    capsule::{
+      CAPSULE_PROTOCOL_HEADER, CapsuleDecoder, CapsuleFilter, encode_capsule,
+      encode_datagram_capsule, parse_capsule_protocol,
+    },
+    connect_ip::{
+      AssignedAddress, CAPSULE_ADDRESS_ASSIGN, decode_address_assign, decode_ip_payload,
+      encode_address_assign, encode_ip_payload, validate_connect_ip_request,
+      validate_connect_ip_response,
+    },
+    connect_udp::{
+      decode_udp_payload, encode_udp_payload, parse_well_known_masque_udp_path,
+      validate_connect_udp_request, validate_connect_udp_response,
+    },
+  };
+
+  let mut c_req = [0u8; HDR_CAP];
+  let mut c_ctrl = [0u8; CTRL_CAP];
+  let mut c_tx = [0u8; TX_BYTES_CAP];
+  let mut c_ev = [None; EVENT_QUEUE_CAP];
+  let mut c_uni = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut c_slots: [StreamSlot<'_, &mut [u8]>; 2] = [StreamSlot::EMPTY, StreamSlot::EMPTY];
+
+  let mut s_req = [0u8; HDR_CAP];
+  let mut s_ctrl = [0u8; CTRL_CAP];
+  let mut s_tx = [0u8; TX_BYTES_CAP];
+  let mut s_ev = [None; EVENT_QUEUE_CAP];
+  let mut s_uni = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut s_slots: [StreamSlot<'_, &mut [u8]>; 2] = [StreamSlot::EMPTY, StreamSlot::EMPTY];
+
+  let mut client = BorrowedConnection::<Client, General>::with_buffers(
+    &mut c_req[..],
+    &mut c_ctrl[..],
+    &mut c_tx[..],
+    &mut c_ev[..],
+    &mut c_uni[..],
+    &mut c_slots[..],
+  );
+  let mut server = BorrowedConnection::<Server, General>::with_buffers(
+    &mut s_req[..],
+    &mut s_ctrl[..],
+    &mut s_tx[..],
+    &mut s_ev[..],
+    &mut s_uni[..],
+    &mut s_slots[..],
+  );
+
+  client.enable_h3_datagram(1200).expect("client enable");
+  server.enable_h3_datagram(1200).expect("server enable");
+  client.set_peer_max_datagram_size(Some(1200));
+  server.set_peer_max_datagram_size(Some(1200));
+
+  client.start().expect("client start");
+  server.start().expect("server start");
+  client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+
+  let mut scratch = [0u8; 512];
+  let mut wire = [0u8; 256];
+
+  // Exchange control SETTINGS between client and server without heap allocation.
+  let mut idx = 0usize;
+  while let Some(tx) = server.poll_transmit() {
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    if idx == 0 {
+      if let Ok(mut f) = client.handle_stream(StreamId::new(3), &wire[..n], &mut scratch) {
+        while let Ok(Some(_)) = f.next() {}
+      }
+    }
+    idx += 1;
+  }
+  idx = 0;
+  while let Some(tx) = client.poll_transmit() {
+    let n = tx.bytes().len();
+    wire[..n].copy_from_slice(tx.bytes());
+    if idx == 0 {
+      if let Ok(mut f) = server.handle_stream(StreamId::new(2), &wire[..n], &mut scratch) {
+        while let Ok(Some(_)) = f.next() {}
+      }
+    }
+    idx += 1;
+  }
+  assert!(client.datagrams_negotiated());
+  assert!(server.datagrams_negotiated());
+
+  // Open CONNECT-UDP stream 0 and validate request/response headers.
+  let udp_req = [
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.6/443/"),
+    CAPSULE_PROTOCOL_HEADER,
+  ];
+  validate_connect_udp_request(udp_req).expect("valid connect-udp req");
+  assert_eq!(
+    parse_well_known_masque_udp_path("/.well-known/masque/udp/192.0.2.6/443/"),
+    Ok(("192.0.2.6", 443))
+  );
+  validate_connect_udp_response([(":status", "200"), CAPSULE_PROTOCOL_HEADER])
+    .expect("valid connect-udp resp");
+  assert_eq!(parse_capsule_protocol(b"?1"), Ok(true));
+
+  let sid = StreamId::new(0);
+  client
+    .open_request(sid, &udp_req[..])
+    .expect("open_request");
+  server.provide_stream(StreamRole::Request, sid);
+  // Deliver the client's connect-udp request HEADERS so the server knows the
+  // request defines RFC 9297 datagram semantics (RFC 9297 §2).
+  let mut req_wire = [0u8; 256];
+  let req_len = {
+    let tx = client.poll_transmit().expect("connect-udp HEADERS");
+    let n = tx.bytes().len();
+    req_wire[..n].copy_from_slice(tx.bytes());
+    n
+  };
+  let _ = client.poll_transmit();
+  if let Ok(mut frames) = server.handle_stream(sid, &req_wire[..req_len], &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+
+  // Zero-alloc encode_datagram -> handle_datagram carrying Context ID 0 UDP payload.
+  let mut udp_pkt = [0u8; 32];
+  let ulen = encode_udp_payload(b"bare-udp", &mut udp_pkt).expect("encode_udp_payload");
+  let mut dgram_wire = [0u8; 64];
+  let dlen = client
+    .encode_datagram(sid, &udp_pkt[..ulen], &mut dgram_wire)
+    .expect("encode_datagram");
+  let decoded = server
+    .handle_datagram(&dgram_wire[..dlen])
+    .expect("handle_datagram")
+    .expect("live stream datagram");
+  assert_eq!(decoded.stream_id(), sid);
+  let inner = decode_udp_payload(decoded.payload()).expect("decode_udp_payload");
+  assert!(inner.is_udp_packet());
+  assert_eq!(inner.payload(), b"bare-udp");
+
+  // Zero-alloc CONNECT-IP validation + Context ID 0 + ADDRESS_ASSIGN capsule via CapsuleDecoder.
+  let ip_req = [
+    (":method", "CONNECT"),
+    (":protocol", "connect-ip"),
+    (":scheme", "https"),
+    (":authority", "vpn.example"),
+    (":path", "/ip"),
+    CAPSULE_PROTOCOL_HEADER,
+  ];
+  validate_connect_ip_request(ip_req).expect("valid connect-ip req");
+  validate_connect_ip_response([(":status", "200"), CAPSULE_PROTOCOL_HEADER])
+    .expect("valid connect-ip resp");
+  let mut ip_pkt = [0u8; 32];
+  let ilen = encode_ip_payload(b"\x45\x00\x00\x14", &mut ip_pkt).expect("encode_ip_payload");
+  let decoded_ip = decode_ip_payload(&ip_pkt[..ilen]).expect("decode_ip_payload");
+  assert!(decoded_ip.is_ip_packet());
+  assert_eq!(decoded_ip.payload(), b"\x45\x00\x00\x14");
+
+  let assign = AssignedAddress::new(7, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8).unwrap();
+  let mut assign_payload = [0u8; 32];
+  let ap_len = encode_address_assign([assign], &mut assign_payload).unwrap();
+  let mut cap_wire = [0u8; 64];
+  let c1 = encode_capsule(
+    CAPSULE_ADDRESS_ASSIGN,
+    &assign_payload[..ap_len],
+    &mut cap_wire,
+  )
+  .unwrap();
+  let c2 = encode_datagram_capsule(&ip_pkt[..ilen], &mut cap_wire[c1..]).unwrap();
+
+  let mut dec_buf = [0u8; 64];
+  let mut dec = CapsuleDecoder::with_buffer_and_filter(&mut dec_buf[..], CapsuleFilter::All);
+  let mut count = 0usize;
+  for byte in cap_wire[..c1 + c2].chunks(1) {
+    let mut items = dec.feed(byte);
+    while let Some(item) = items.next().expect("capsule feed") {
+      let cap = item.as_capsule().expect("capsule");
+      if count == 0 {
+        assert_eq!(cap.ty(), CAPSULE_ADDRESS_ASSIGN);
+        let mut it = decode_address_assign(cap.payload()).expect("decode assign");
+        assert_eq!(it.next(), Some(assign));
+        assert_eq!(it.next(), None);
+      } else {
+        assert!(cap.is_datagram());
+        assert_eq!(cap.payload(), &ip_pkt[..ilen]);
+      }
+      count += 1;
+    }
+  }
+  dec.fin().expect("capsule fin");
+  assert_eq!(count, 2);
+}
+
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+#[test]
+fn bare_tier_server_push_codecs_and_monotonic_max_push_id() {
+  use h3_proto::frame::{
+    FrameKind, decode_cancel_push, decode_header, decode_max_push_id, encode_cancel_push,
+    encode_max_push_id, split_push_promise,
+  };
+
+  let mut buf = [0u8; 16];
+  let n = encode_max_push_id(5, &mut buf).unwrap();
+  let (h, hdr) = decode_header(&buf[..n]).unwrap();
+  assert_eq!(hdr.kind(), FrameKind::MaxPushId);
+  assert_eq!(decode_max_push_id(&buf[h..n]), Ok(5));
+
+  let n = encode_cancel_push(2, &mut buf).unwrap();
+  let (h, hdr) = decode_header(&buf[..n]).unwrap();
+  assert_eq!(hdr.kind(), FrameKind::CancelPush);
+  assert_eq!(decode_cancel_push(&buf[h..n]), Ok(2));
+
+  assert_eq!(
+    split_push_promise(&[0x03, 0x00, 0x00]),
+    Ok((3, [0x00, 0x00].as_slice()))
+  );
+
+  // Bare server accepts monotonic MAX_PUSH_ID and rejects decreasing MAX_PUSH_ID with H3_ID_ERROR.
+  let mut req_buf = [0u8; HDR_CAP];
+  let mut ctrl_buf = [0u8; CTRL_CAP];
+  let mut tx_buf = [0u8; TX_BYTES_CAP];
+  let mut ev = [None; EVENT_QUEUE_CAP];
+  let mut uni = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+  let mut server = BorrowedConnection::<Server, General>::with_buffers(
+    &mut req_buf[..],
+    &mut ctrl_buf[..],
+    &mut tx_buf[..],
+    &mut ev[..],
+    &mut uni[..],
+    &mut slots[..],
+  );
+  server.start().unwrap();
+  let mut sc = [0u8; 64];
+  // Control stream (id=2): type 0x00 + empty SETTINGS + MAX_PUSH_ID(5).
+  let ok_wire: &[u8] = &[0x00, 0x04, 0x00, 0x0d, 0x01, 0x05];
+  {
+    let mut f = server
+      .handle_stream(StreamId::new(2), ok_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(server.peer_max_push_id(), Some(5));
+  // Bare server never promises pushes: CANCEL_PUSH(2) -> H3_ID_ERROR (RFC 9114 §7.2.3).
+  assert_eq!(
+    server
+      .handle_stream(StreamId::new(2), &[0x03, 0x01, 0x02], &mut sc)
+      .err(),
+    Some(Error::Protocol(H3Error::IdError))
+  );
+
+  // Separate bare server: decreasing MAX_PUSH_ID(4) after MAX_PUSH_ID(5) -> H3_ID_ERROR.
+  let mut req_buf2 = [0u8; HDR_CAP];
+  let mut ctrl_buf2 = [0u8; CTRL_CAP];
+  let mut tx_buf2 = [0u8; TX_BYTES_CAP];
+  let mut ev2 = [None; EVENT_QUEUE_CAP];
+  let mut uni2 = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut slots2: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+  let mut server2 = BorrowedConnection::<Server, General>::with_buffers(
+    &mut req_buf2[..],
+    &mut ctrl_buf2[..],
+    &mut tx_buf2[..],
+    &mut ev2[..],
+    &mut uni2[..],
+    &mut slots2[..],
+  );
+  server2.start().unwrap();
+  {
+    let mut f = server2
+      .handle_stream(StreamId::new(2), ok_wire, &mut sc)
+      .unwrap();
+    assert!(f.next().unwrap().is_none());
+  }
+  assert_eq!(
+    server2
+      .handle_stream(StreamId::new(2), &[0x0d, 0x01, 0x04], &mut sc)
+      .err(),
+    Some(Error::Protocol(H3Error::IdError))
+  );
+  // Bare no_std static-only QPACK defaults stay 0 with zero heap overhead.
+  assert_eq!(server.local_qpack_max_table_capacity(), 0);
+  assert_eq!(server.local_qpack_blocked_streams(), 0);
 }

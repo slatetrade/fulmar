@@ -133,7 +133,9 @@ macro_rules! no_panic_shim {
 use core::hint::black_box;
 
 use h3_proto::__no_panic_internals::{
-  frame_decode_header, goaway_decode, qpack_decode_field_section_into, varint_decode,
+  cancel_push_decode, capsule_decode_header, datagram_decode, frame_decode_header, goaway_decode,
+  ip_payload_decode, max_push_id_decode, origin_decode_entry, priority_update_split,
+  push_promise_split, qpack_decode_field_section_into, udp_payload_decode, varint_decode,
 };
 
 // ── varint decode ─────────────────────────────────────────────────────────────
@@ -250,6 +252,329 @@ fn goaway_decode_is_panic_free() {
   assert!(!shim_goaway_decode(black_box(
     [0x80, 0x00, 0x00, 0x00, 0x00].as_slice()
   )));
+}
+
+// ── ORIGIN entry wire framing decode ─────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `origin::decode_origin_entry` — the wire framing parser for one
+  /// length-prefixed RFC 9412 `ORIGIN` entry.
+  fn shim_origin_decode_entry(input: &[u8]) -> usize {
+    match origin_decode_entry(input) {
+      Ok((consumed, entry)) => consumed.wrapping_add(entry.len()),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn origin_decode_entry_is_panic_free() {
+  assert_eq!(
+    shim_origin_decode_entry(black_box(b"\x00\x05hello".as_slice())),
+    12
+  );
+  assert_eq!(
+    shim_origin_decode_entry(black_box(b"\x00\x00".as_slice())),
+    2
+  );
+  assert_eq!(shim_origin_decode_entry(black_box(b"".as_slice())), 0);
+  assert_eq!(shim_origin_decode_entry(black_box(b"\x00".as_slice())), 0);
+  assert_eq!(
+    shim_origin_decode_entry(black_box(b"\xff\xffabc".as_slice())),
+    0
+  );
+}
+
+// ── PRIORITY_UPDATE payload split ────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `frame::split_priority_update` — splits an RFC 9218
+  /// `PRIORITY_UPDATE` payload into its element-ID varint and field value.
+  fn shim_priority_update_split(payload: &[u8]) -> usize {
+    match priority_update_split(payload) {
+      Ok((id, rest)) => usize::try_from(id).unwrap_or(0).wrapping_add(rest.len()),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn priority_update_split_is_panic_free() {
+  assert_eq!(
+    shim_priority_update_split(black_box(b"\x04u=1, i".as_slice())),
+    10
+  );
+  assert_eq!(
+    shim_priority_update_split(black_box(b"\x40\x40".as_slice())),
+    64
+  );
+  assert_eq!(shim_priority_update_split(black_box(b"".as_slice())), 0);
+  assert_eq!(
+    shim_priority_update_split(black_box(b"\x80\x00".as_slice())),
+    0
+  );
+}
+
+#[test]
+fn origin_and_priority_update_smoke_runs_clean() {
+  use h3_proto::{frame::decode_priority_update, origin::decode_origin_payload};
+  let payload = b"\x00\x13https://example.com";
+  let mut count = 0usize;
+  for item in decode_origin_payload(black_box(payload.as_slice())) {
+    assert!(black_box(item).is_ok());
+    count += 1;
+  }
+  assert_eq!(count, 1);
+  assert!(
+    decode_priority_update(black_box(false), black_box(b"\x04u=0, i".as_slice()))
+      .expect("valid")
+      .is_some()
+  );
+  assert!(
+    decode_priority_update(black_box(false), black_box(b"\x04u=1,".as_slice()))
+      .expect("ignored")
+      .is_none()
+  );
+}
+
+// ── RFC 9114 Server Push leaf codecs ─────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `frame::decode_cancel_push` — RFC 9114 §7.2.3 single-varint payload.
+  fn shim_cancel_push_decode(payload: &[u8]) -> usize {
+    match cancel_push_decode(payload) {
+      Ok(id) => usize::try_from(id).unwrap_or(0).wrapping_add(0x03),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn cancel_push_decode_is_panic_free() {
+  assert_eq!(shim_cancel_push_decode(black_box([0x00].as_slice())), 3);
+  assert_eq!(
+    shim_cancel_push_decode(black_box([0x40, 0x40].as_slice())),
+    67
+  );
+  assert_eq!(shim_cancel_push_decode(black_box([].as_slice())), 0);
+  assert_eq!(shim_cancel_push_decode(black_box([0x40].as_slice())), 0);
+  assert_eq!(
+    shim_cancel_push_decode(black_box([0x00, 0x01].as_slice())),
+    0
+  );
+}
+
+no_panic_shim! {
+  /// Shim over `frame::decode_max_push_id` — RFC 9114 §7.2.7 single-varint payload.
+  fn shim_max_push_id_decode(payload: &[u8]) -> usize {
+    match max_push_id_decode(payload) {
+      Ok(id) => usize::try_from(id).unwrap_or(0).wrapping_add(0x0d),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn max_push_id_decode_is_panic_free() {
+  assert_eq!(shim_max_push_id_decode(black_box([0x05].as_slice())), 18);
+  assert_ne!(
+    shim_max_push_id_decode(black_box(
+      [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff].as_slice()
+    )),
+    0
+  );
+  assert_eq!(shim_max_push_id_decode(black_box([].as_slice())), 0);
+  assert_eq!(
+    shim_max_push_id_decode(black_box([0x80, 0x00].as_slice())),
+    0
+  );
+  assert_eq!(
+    shim_max_push_id_decode(black_box([0x05, 0x00].as_slice())),
+    0
+  );
+}
+
+no_panic_shim! {
+  /// Shim over `frame::split_push_promise` — splits RFC 9114 §7.2.5 Push ID and field section.
+  fn shim_push_promise_split(payload: &[u8]) -> usize {
+    match push_promise_split(payload) {
+      Ok((id, rest)) => usize::try_from(id)
+        .unwrap_or(0)
+        .wrapping_add(rest.len())
+        .wrapping_add(0x05),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn push_promise_split_is_panic_free() {
+  assert_eq!(
+    shim_push_promise_split(black_box([0x02, 0x00, 0x00, 0xd1].as_slice())),
+    10
+  );
+  assert_eq!(
+    shim_push_promise_split(black_box([0x40, 0x40].as_slice())),
+    69
+  );
+  assert_eq!(shim_push_promise_split(black_box([].as_slice())), 0);
+  assert_eq!(
+    shim_push_promise_split(black_box([0x80, 0x00].as_slice())),
+    0
+  );
+}
+
+// ── RFC 9297 HTTP Datagram decode ────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `datagram::decode_http_datagram` — RFC 9297 Quarter Stream ID parser.
+  fn shim_datagram_decode(input: &[u8]) -> usize {
+    match datagram_decode(input) {
+      Ok(d) => usize::try_from(d.stream_id().get()).unwrap_or(0).wrapping_add(d.payload().len()),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn datagram_decode_is_panic_free() {
+  assert_eq!(shim_datagram_decode(black_box(b"\x00hello".as_slice())), 5);
+  assert_eq!(shim_datagram_decode(black_box(b"\x01abc".as_slice())), 7);
+  assert_eq!(shim_datagram_decode(black_box(b"".as_slice())), 0);
+  assert_eq!(shim_datagram_decode(black_box(b"\x40".as_slice())), 0);
+  assert_eq!(
+    shim_datagram_decode(black_box(
+      [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff].as_slice()
+    )),
+    0
+  );
+}
+
+// ── RFC 9297 Capsule header decode ───────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `capsule::decode_capsule_header` — RFC 9297 capsule type+length parser.
+  fn shim_capsule_decode_header(input: &[u8]) -> usize {
+    match capsule_decode_header(input) {
+      Ok((n, h)) => n.wrapping_add(usize::try_from(h.length()).unwrap_or(0)),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn capsule_decode_header_is_panic_free() {
+  assert_eq!(
+    shim_capsule_decode_header(black_box(b"\x00\x05hello".as_slice())),
+    7
+  );
+  assert_eq!(
+    shim_capsule_decode_header(black_box(b"\x40\x40\x40\x80".as_slice())),
+    132
+  );
+  assert_eq!(shim_capsule_decode_header(black_box(b"".as_slice())), 0);
+  assert_eq!(shim_capsule_decode_header(black_box(b"\x00".as_slice())), 0);
+  assert_eq!(
+    shim_capsule_decode_header(black_box(b"\x00\x80\x00".as_slice())),
+    0
+  );
+}
+
+// ── RFC 9298 CONNECT-UDP payload decode ──────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `connect_udp::decode_udp_payload` — RFC 9298 Context ID parser.
+  fn shim_udp_payload_decode(input: &[u8]) -> usize {
+    match udp_payload_decode(input) {
+      Ok(p) => usize::try_from(p.context_id()).unwrap_or(0).wrapping_add(p.payload().len()),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn udp_payload_decode_is_panic_free() {
+  assert_eq!(
+    shim_udp_payload_decode(black_box(b"\x00ping".as_slice())),
+    4
+  );
+  assert_eq!(shim_udp_payload_decode(black_box(b"\x05xy".as_slice())), 7);
+  assert_eq!(shim_udp_payload_decode(black_box(b"".as_slice())), 0);
+  assert_eq!(shim_udp_payload_decode(black_box(b"\x80".as_slice())), 0);
+}
+
+// ── RFC 9484 CONNECT-IP payload decode ───────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `connect_ip::decode_ip_payload` — RFC 9484 Context ID parser.
+  fn shim_ip_payload_decode(input: &[u8]) -> usize {
+    match ip_payload_decode(input) {
+      Ok(p) => usize::try_from(p.context_id()).unwrap_or(0).wrapping_add(p.payload().len()),
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn ip_payload_decode_is_panic_free() {
+  assert_eq!(
+    shim_ip_payload_decode(black_box(b"\x00\x45\x00\x00\x14".as_slice())),
+    4
+  );
+  assert_eq!(shim_ip_payload_decode(black_box(b"\x02ab".as_slice())), 4);
+  assert_eq!(shim_ip_payload_decode(black_box(b"".as_slice())), 0);
+  assert_eq!(shim_ip_payload_decode(black_box(b"\xc0\x00".as_slice())), 0);
+}
+
+#[test]
+fn datagrams_capsule_connect_udp_and_ip_smoke_runs_clean() {
+  use core::net::{IpAddr, Ipv4Addr};
+  use h3_proto::{
+    capsule::{CapsuleDecoder, encode_datagram_capsule, parse_capsule_protocol},
+    connect_ip::{AssignedAddress, decode_address_assign, encode_address_assign},
+    connect_udp::{parse_well_known_masque_udp_path, validate_connect_udp_request},
+  };
+  assert_eq!(
+    parse_capsule_protocol(black_box(b"?1".as_slice())),
+    Ok(true)
+  );
+  let mut wire = [0u8; 32];
+  let n = encode_datagram_capsule(black_box(b"\x00ok".as_slice()), black_box(&mut wire[..]))
+    .expect("encode capsule");
+  let mut buf = [0u8; 32];
+  let mut dec = CapsuleDecoder::with_buffer(black_box(&mut buf[..]));
+  let mut saw = false;
+  {
+    let mut items = dec.feed(black_box(&wire[..n]));
+    while let Some(item) = items.next().expect("feed") {
+      let c = item.as_capsule().expect("capsule");
+      assert!(c.is_datagram());
+      saw = true;
+    }
+  }
+  assert!(saw);
+  assert!(dec.fin().is_ok());
+
+  assert_eq!(
+    parse_well_known_masque_udp_path(black_box("/.well-known/masque/udp/192.0.2.1/443/")),
+    Ok(("192.0.2.1", 443))
+  );
+  let req = [
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "proxy.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+    ("capsule-protocol", "?1"),
+  ];
+  assert!(validate_connect_udp_request(black_box(req)).is_ok());
+
+  let assign = AssignedAddress::new(1, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24).unwrap();
+  let mut abuf = [0u8; 32];
+  let an = encode_address_assign([assign], black_box(&mut abuf[..])).unwrap();
+  let mut iter = decode_address_assign(black_box(&abuf[..an])).expect("decode assign");
+  assert_eq!(iter.next(), Some(assign));
+  assert_eq!(iter.next(), None);
 }
 
 // ── QPACK decode ─────────────────────────────────────────────────────────────
