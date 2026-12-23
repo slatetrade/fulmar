@@ -60,6 +60,10 @@ proptest = "1"
 no-panic = "0.1"
 httparse = { version = "1", default-features = false, features = ["std"] }
 
+[[example]]
+name = "h1-conformance-server"
+required-features = ["std"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

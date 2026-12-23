@@ -1,0 +1,114 @@
+name: HTTP/1.1 Conformance (h1spec + wire probe)
+
+# Runs the pinned `uNetworking/h1spec` cases and a TCP probe for request
+# smuggling, pipelining and protocol errors against
+# `h1-proto/examples/h1-conformance-server.rs`.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'h1-proto/**'
+      - 'http-semantics/**'
+      - 'uri-proto/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/http1-conformance.yml'
+      - '.github/workflows/h1_wire_probe.py'
+  pull_request:
+    paths:
+      - 'h1-proto/**'
+      - 'http-semantics/**'
+      - 'uri-proto/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/http1-conformance.yml'
+      - '.github/workflows/h1_wire_probe.py'
+  workflow_dispatch:
+  schedule: [cron: "0 5 * * 0"] # Sundays 05:00 UTC
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  H1SPEC_COMMIT: "f0a5650a20c575fbea0f7179a3a9cfa50f20ba6e"
+  H1SPEC_SHA256: "d3825f5ec013ee42b117bea175fcbb9c0a9b284d069f0ab8b9e26bdd463f4b54"
+
+jobs:
+  http1-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Build h1-conformance-server (release)
+        run: cargo build -p h1-proto --release --features std,memspan --example h1-conformance-server
+
+      - name: Checkout pinned uNetworking/h1spec
+        run: |
+          set -euo pipefail
+          git init h1spec-src
+          git -C h1spec-src remote add origin https://github.com/uNetworking/h1spec.git
+          git -C h1spec-src fetch --depth 1 origin "$H1SPEC_COMMIT"
+          git -C h1spec-src checkout --detach FETCH_HEAD
+          echo "${H1SPEC_SHA256}  h1spec-src/http_test.ts" | sha256sum -c -
+
+      - name: Start h1-conformance-server
+        run: |
+          set -euo pipefail
+          ./target/release/examples/h1-conformance-server 8080 &
+          pid=$!
+          echo "SERVER_PID=$pid" >> "$GITHUB_ENV"
+          ready=0
+          for _ in $(seq 1 40); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::h1-conformance-server exited prematurely during startup"
+              exit 1
+            fi
+            if (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null; then
+              exec 3>&- 3<&-
+              ready=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::h1-conformance-server did not open 127.0.0.1:8080 within 10s"
+            kill "$pid" 2>/dev/null || true
+            exit 1
+          fi
+
+      # The summary line is matched with its count, so a run that finds no case
+      # to test fails as a run with a failing case does.
+      - name: Run h1spec
+        run: |
+          set -euo pipefail
+          deno run --allow-net h1spec-src/http_test.ts 127.0.0.1 8080 2>&1 | tee h1spec.log
+          if grep -q '❌' h1spec.log; then
+            echo "::error::h1spec reported failures"
+            exit 1
+          fi
+          grep -Eq '^33 out of 33 tests passed\.$' h1spec.log || {
+            echo "::error::h1spec did not report 33 passed tests"
+            exit 1
+          }
+
+      - name: Run the TCP wire probe
+        run: python3 .github/workflows/h1_wire_probe.py 127.0.0.1 8080
+
+      - name: Stop h1-conformance-server
+        if: always()
+        run: kill "$SERVER_PID" 2>/dev/null || true
