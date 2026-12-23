@@ -493,6 +493,34 @@ streams are reset and cancelled (§4.1.1, §8.1).
   `QPACK_DECOMPRESSION_FAILED`, where it was read as a valid entry and left
   only a stream-scoped `H3_EXCESSIVE_LOAD`.
 
+## `h3-proto` — priorities, datagrams, server push and dynamic QPACK
+
+### Added
+
+- **Server push** (heap tiers, `General` mode): `set_max_push_id`, `send_push_promise`,
+  `open_push_stream`, `cancel_push` and `Frame::PushPromise`. At most 64 pushes are tracked at once.
+- **Dynamic QPACK** (heap tiers), off until `configure_qpack`: a table of at most 64 KiB, at most
+  256 blocked streams, `Error::Blocked` and `Event::StreamUnblocked`.
+- **HTTP Datagrams and capsules** (RFC 9297), with `connect-udp` (RFC 9298) and `connect-ip`
+  (RFC 9484).
+- **`ORIGIN`** (RFC 9412) and **`PRIORITY_UPDATE`** (RFC 9218).
+
+### Changed
+
+- **Breaking:** `Headers::for_each` hands its visitor a `HeaderField`, not two `&str`.
+- **Breaking:** a field value is bytes: `Pair::value` returns `&[u8]`, and `Pair::value_str` reads it
+  as UTF-8.
+- **Breaking:** `Connection::handle_stream_fin` returns `Result<(), Error>`, and `Ok(())` says that
+  the message was whole.
+- A message whose `DATA` does not match its `Content-Length` is refused, in both directions.
+- `SETTINGS_MAX_FIELD_SECTION_SIZE` is advertised (64 KiB) and enforced on inbound sections.
+
+## `http-semantics` — `priority`, RFC 9218
+
+### Added
+
+- **`Priority` and `PriorityOverride`:** parse and format the `Priority` field value, without a heap.
+
 ## `fulmar-reactor` and `fulmar-compio` — an explicit rustls provider, one cached client config, and `TCP_NODELAY`
 
 With the `tls` feature, a `wss://` connection built its client config through rustls's ambient
