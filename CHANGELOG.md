@@ -13,6 +13,17 @@ A new workspace crate, not published until rustls 0.24.0 is stable. It has no I/
 - **`VecRx`,** the reference receive window, and `harness` (feature `test-harness`), which tests any other.
 - **Re-exports:** `rustls` (feature `rustls`, `=0.24.0-dev.4`), `rustls_ring` (`tls-ring`, `=0.24.0-dev.3`) and `rustls_aws_lc_rs` (`tls-aws-lc-rs` or its alias `tls`, `=0.24.0-dev.4`). `fulmar-reactor` and `fulmar-compio` stay on rustls 0.23.
 
+## `h1-proto` — stateless chunked body and trailer parsers
+
+### Added
+
+- **Stateless chunked parsers,** beside the head parsers and without a `Connection`. `parse_chunk`
+  decodes one whole chunk and borrows its data; a chunk that announces more than the caller's
+  `max_data` is refused with `H1Error::ChunkTooLarge` (413) as soon as its size line arrives.
+  `parse_chunk_size` and `parse_chunk_data_end` serve a caller that streams a chunk, and
+  `parse_chunk_trailers_into` reads the trailer section into `HeaderSlots<N>`. Unlike `Connection`,
+  they keep no budget for the chunk-size lines of a body together: the caller keeps it.
+
 ## `h1-proto` — stateless head parsing and a single-pass head scan
 
 ### Added
