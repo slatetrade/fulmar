@@ -759,7 +759,11 @@ two recipients that resolve it differently.
 
 - Strict CRLF everywhere — head lines, chunk lines, trailers. Bare CR, bare LF,
   obs-fold, whitespace before a field colon, and whitespace before the first
-  field line are all refused (RFC 9112 §2.2, §5.1, §5.2).
+  field line are all refused (RFC 9112 §2.2, §5.1, §5.2). A folded field line in
+  a **response** is a refusal no RFC leaves us free to make: §5.2 wants a user
+  agent to replace the fold with spaces, and this core refuses it on purpose,
+  because the parser hands out slices of its input and cannot rewrite them, and
+  because a fold is an old way to hide a field.
 - Every framing ambiguity RFC 9112 §6.3 names is a hard error rather than a
   guess: `Transfer-Encoding` beside `Content-Length`, differing `Content-Length`
   values, `chunked` that is not the final coding in a request.
