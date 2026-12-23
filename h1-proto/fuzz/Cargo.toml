@@ -55,9 +55,3 @@ bench = false
 
 # Standalone: not a member of the fulmar workspace.
 [workspace]
-
-# As in the root manifest: h1-proto's index needs `Scanner::class_mask` and
-# `Scanner::positions`, which are in no release of memspan yet. This section goes
-# when they are.
-[patch.crates-io]
-memspan = { git = "https://github.com/al8n/memspan", rev = "a7d9e8e676169a94829d9c4089fd789c89d43ffe" }
