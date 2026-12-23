@@ -163,7 +163,9 @@ pub enum H1Error {
   /// caller ever needs to.
   #[error("message framing violated: {0}")]
   Framing(&'static str),
-  /// A transfer coding other than `chunked` was requested (RFC 9112 §7).
+  /// A request applies a coding this core cannot decode beneath a final
+  /// `chunked` (RFC 9112 §6.1, §7). A list whose final coding is not `chunked`
+  /// is [`Framing`](Self::Framing) instead.
   #[error("unsupported transfer coding: {0}")]
   UnsupportedCoding(&'static str),
 }
