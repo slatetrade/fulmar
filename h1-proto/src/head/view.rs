@@ -386,7 +386,8 @@ fn split_validated_field_line(rest: &[u8]) -> Option<(&[u8], &[u8], usize)> {
   if !matches!(terminator, [b'\r', b'\n', ..]) {
     return None;
   }
-  let end = colon.saturating_add(1).saturating_add(cr).saturating_add(2);
+  // The colon and CRLF. All of it lies in `rest`.
+  let end = colon.wrapping_add(cr).wrapping_add(3);
   Some((name_bytes, raw_value, end))
 }
 
@@ -419,7 +420,7 @@ impl<'a> Iterator for MatchingHeaders<'a, '_> {
     loop {
       let rest = head.get(*at..)?;
       let (name_bytes, raw_value, end) = split_validated_field_line(rest)?;
-      *at = at.saturating_add(end);
+      *at = at.wrapping_add(end);
       if name_bytes.len() == needle.len() && name_bytes.eq_ignore_ascii_case(needle) {
         return Some(trim_ows_fast(raw_value));
       }
@@ -434,14 +435,14 @@ impl<'a> Iterator for FieldsIter<'a> {
   fn next(&mut self) -> Option<Self::Item> {
     if !self.spans.is_empty() {
       let span = self.spans.get(self.at)?;
-      self.at = self.at.saturating_add(1);
+      self.at = self.at.wrapping_add(1);
       let name = name_text(span.name_in(self.head)?)?;
       return Some((name, span.value_in(self.head)?));
     }
     let rest = self.head.get(self.at..)?;
     let (name_bytes, raw_value, end) = split_validated_field_line(rest)?;
     let name = name_text(name_bytes)?;
-    self.at = self.at.saturating_add(end);
+    self.at = self.at.wrapping_add(end);
     Some((name, trim_ows_fast(raw_value)))
   }
 }
