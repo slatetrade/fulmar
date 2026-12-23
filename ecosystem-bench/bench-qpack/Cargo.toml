@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "bench-qpack"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Isolated Suite 5 QPACK static-table decoding benchmark harness."
+
+[dependencies]
+bench-common = { path = "../bench-common" }
+h3-proto = { path = "../../h3-proto", default-features = false, features = ["std"] }
+h3 = { version = "=0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+qpack = "=0.1.0"
+bytes = "1.12.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
