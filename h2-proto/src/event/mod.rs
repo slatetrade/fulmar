@@ -1,0 +1,646 @@
+//! Driver-facing HTTP/2 connection vocabulary: vectored [`Transmit`] slices,
+//! queued [`Event`] notices, and borrowed [`InboundItem`] callbacks.
+//!
+//! Every enum uses unit or newtype variants with named payload structs whose
+//! fields stay private behind accessors. Every `Debug` implementation prints
+//! only lengths, counts, flags, and identifiers, never raw header values,
+//! payloads, opaque ping bytes, or peer debug bytes.
+
+use core::fmt;
+
+use derive_more::{IsVariant, TryUnwrap};
+
+use crate::{
+  error::H2Error,
+  frame::{PING_PAYLOAD_LEN, Settings},
+  hpack::HeaderField,
+  priority::Priority,
+  stream_id::StreamId,
+  validate::ValidatedMeta,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// Ordered vector of up to two borrowed wire slices ready for the transport
+/// driver to write (`writev` / sequential `write`).
+///
+/// Control frames and bare-tier stream frames yield a single segment; heap-tier
+/// `DATA` frames yield two segments `[9-octet frame header, body slice]` so
+/// body bytes are never copied just to concatenate onto their frame header.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct Transmit<'a> {
+  segments: [&'a [u8]; 2],
+  seg_count: usize,
+}
+
+impl fmt::Debug for Transmit<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Transmit")
+      .field("len", &self.len())
+      .field("seg_count", &self.seg_count)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<'a> Transmit<'a> {
+  /// Constructs a single-segment transmit.
+  #[inline]
+  pub const fn new(bytes: &'a [u8]) -> Self {
+    Self {
+      segments: [bytes, &[]],
+      seg_count: 1,
+    }
+  }
+
+  /// Constructs a vectored transmit from `segments[..seg_count]` (`seg_count`
+  /// clamped to `2`).
+  #[inline]
+  pub const fn with_segments(segments: [&'a [u8]; 2], seg_count: usize) -> Self {
+    let seg_count = if seg_count > 2 { 2 } else { seg_count };
+    Self {
+      segments,
+      seg_count,
+    }
+  }
+
+  /// Returns the slice of wire segments to write in order.
+  #[inline]
+  pub fn segments(&self) -> &[&'a [u8]] {
+    self.segments.get(..self.seg_count).unwrap_or(&[])
+  }
+
+  /// Returns the first segment (the full payload for single-segment transmits,
+  /// or the 9-octet header for a two-segment `DATA` transmit).
+  #[inline]
+  pub fn bytes(&self) -> &'a [u8] {
+    match self.segments.first() {
+      Some(seg) => seg,
+      None => &[],
+    }
+  }
+
+  /// Returns the total byte count across all segments.
+  #[inline]
+  pub fn len(&self) -> usize {
+    let mut total = 0usize;
+    for seg in self.segments() {
+      total = total.saturating_add(seg.len());
+    }
+    total
+  }
+
+  /// Returns `true` when the total byte count is `0`.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+}
+
+/// Payload for [`Event::PeerSettings`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct SettingsEvent {
+  peer_settings: Settings,
+  is_initial: bool,
+}
+
+impl SettingsEvent {
+  /// Creates a peer-settings event payload.
+  #[inline]
+  pub const fn new(peer_settings: Settings, is_initial: bool) -> Self {
+    Self {
+      peer_settings,
+      is_initial,
+    }
+  }
+
+  /// Returns the peer's updated effective [`Settings`].
+  #[inline]
+  pub const fn peer_settings(&self) -> Settings {
+    self.peer_settings
+  }
+
+  /// Returns `true` for the peer's mandatory initial `SETTINGS` handshake frame.
+  #[inline]
+  pub const fn is_initial(&self) -> bool {
+    self.is_initial
+  }
+}
+
+/// Payload for [`Event::Ping`].
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct PingEvent {
+  opaque_data: [u8; PING_PAYLOAD_LEN],
+  ack: bool,
+}
+
+impl fmt::Debug for PingEvent {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("PingEvent")
+      .field("ack", &self.ack)
+      .field("opaque_len", &PING_PAYLOAD_LEN)
+      .finish_non_exhaustive()
+  }
+}
+
+impl PingEvent {
+  /// Creates a `PING` event payload.
+  #[inline]
+  pub const fn new(opaque_data: [u8; PING_PAYLOAD_LEN], ack: bool) -> Self {
+    Self { opaque_data, ack }
+  }
+
+  /// Returns the 8-octet opaque ping payload.
+  #[inline]
+  pub const fn opaque_data(&self) -> &[u8; PING_PAYLOAD_LEN] {
+    &self.opaque_data
+  }
+
+  /// Returns `true` if this is a peer `PING ACK`.
+  #[inline]
+  pub const fn is_ack(&self) -> bool {
+    self.ack
+  }
+}
+
+/// Payload for [`Event::GoAway`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct GoAwayEvent {
+  last_stream_id: StreamId,
+  error_code: H2Error,
+  debug_len: usize,
+}
+
+impl GoAwayEvent {
+  /// Creates a `GOAWAY` event payload.
+  #[inline]
+  pub const fn new(last_stream_id: StreamId, error_code: H2Error, debug_len: usize) -> Self {
+    Self {
+      last_stream_id,
+      error_code,
+      debug_len,
+    }
+  }
+
+  /// Returns the peer's highest processed stream identifier.
+  #[inline]
+  pub const fn last_stream_id(&self) -> StreamId {
+    self.last_stream_id
+  }
+
+  /// Returns the HTTP/2 error code carried in the `GOAWAY` frame.
+  #[inline]
+  pub const fn error_code(&self) -> H2Error {
+    self.error_code
+  }
+
+  /// Returns the length in octets of optional debug data delivered via
+  /// [`InboundItem::GoAway`].
+  #[inline]
+  pub const fn debug_len(&self) -> usize {
+    self.debug_len
+  }
+}
+
+/// Payload for [`Event::StreamGoAway`].
+///
+/// Emitted for each locally initiated stream whose identifier exceeds a
+/// received `GOAWAY` frame's `last_stream_id` (RFC 9113 §6.8). The peer
+/// guarantees it did not process any such stream, so every stream reported
+/// here is safe to retry on a fresh connection.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct StreamGoAwayEvent {
+  stream_id: StreamId,
+  error_code: H2Error,
+}
+
+impl StreamGoAwayEvent {
+  /// Creates a stream-excluded-by-`GOAWAY` event payload.
+  #[inline]
+  pub const fn new(stream_id: StreamId, error_code: H2Error) -> Self {
+    Self {
+      stream_id,
+      error_code,
+    }
+  }
+
+  /// Returns the locally initiated stream identifier excluded by `GOAWAY`.
+  #[inline]
+  pub const fn stream_id(&self) -> StreamId {
+    self.stream_id
+  }
+
+  /// Returns the HTTP/2 error code carried by the `GOAWAY` frame.
+  #[inline]
+  pub const fn error_code(&self) -> H2Error {
+    self.error_code
+  }
+
+  /// Returns `true`: per RFC 9113 §6.8, any stream excluded by `GOAWAY` was
+  /// never processed by the peer and is safe to retry on a new connection.
+  #[inline]
+  pub const fn is_retryable(&self) -> bool {
+    true
+  }
+}
+
+/// Payload for [`Event::RstStream`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct RstStreamEvent {
+  stream_id: StreamId,
+  error_code: H2Error,
+}
+
+impl RstStreamEvent {
+  /// Creates a `RST_STREAM` event payload.
+  #[inline]
+  pub const fn new(stream_id: StreamId, error_code: H2Error) -> Self {
+    Self {
+      stream_id,
+      error_code,
+    }
+  }
+
+  /// Returns the reset stream identifier.
+  #[inline]
+  pub const fn stream_id(&self) -> StreamId {
+    self.stream_id
+  }
+
+  /// Returns the peer's error code.
+  #[inline]
+  pub const fn error_code(&self) -> H2Error {
+    self.error_code
+  }
+}
+
+/// Payload for [`Event::WindowUpdate`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct WindowUpdateEvent {
+  stream_id: StreamId,
+  increment: u32,
+}
+
+impl WindowUpdateEvent {
+  /// Creates a `WINDOW_UPDATE` event payload.
+  #[inline]
+  pub const fn new(stream_id: StreamId, increment: u32) -> Self {
+    Self {
+      stream_id,
+      increment,
+    }
+  }
+
+  /// Returns the updated stream identifier (`StreamId::ZERO` for connection
+  /// flow control).
+  #[inline]
+  pub const fn stream_id(&self) -> StreamId {
+    self.stream_id
+  }
+
+  /// Returns the non-zero window increment.
+  #[inline]
+  pub const fn increment(&self) -> u32 {
+    self.increment
+  }
+}
+
+/// Payload for [`Event::PriorityUpdate`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct PriorityUpdateEvent {
+  stream_id: StreamId,
+  priority: Priority,
+}
+
+impl PriorityUpdateEvent {
+  /// Creates a `PRIORITY_UPDATE` event payload.
+  #[inline]
+  pub const fn new(stream_id: StreamId, priority: Priority) -> Self {
+    Self {
+      stream_id,
+      priority,
+    }
+  }
+
+  /// Returns the prioritized client request stream identifier.
+  #[inline]
+  pub const fn stream_id(&self) -> StreamId {
+    self.stream_id
+  }
+
+  /// Returns the parsed RFC 9218 [`Priority`].
+  #[inline]
+  pub const fn priority(&self) -> Priority {
+    self.priority
+  }
+}
+
+/// Payload for [`Event::StreamError`] and [`InboundItem::HeadersRejected`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct StreamErrorEvent {
+  stream_id: StreamId,
+  error_code: H2Error,
+}
+
+impl StreamErrorEvent {
+  /// Creates a stream-error event payload.
+  #[inline]
+  pub const fn new(stream_id: StreamId, error_code: H2Error) -> Self {
+    Self {
+      stream_id,
+      error_code,
+    }
+  }
+
+  /// Returns the affected stream identifier.
+  #[inline]
+  pub const fn stream_id(&self) -> StreamId {
+    self.stream_id
+  }
+
+  /// Returns the HTTP/2 error code queued in `RST_STREAM`.
+  #[inline]
+  pub const fn error_code(&self) -> H2Error {
+    self.error_code
+  }
+}
+
+/// Payload for [`Event::ConnError`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct ConnErrorEvent {
+  error_code: H2Error,
+}
+
+impl ConnErrorEvent {
+  /// Creates a connection-error event payload.
+  #[inline]
+  pub const fn new(error_code: H2Error) -> Self {
+    Self { error_code }
+  }
+
+  /// Returns the fatal connection error code queued in `GOAWAY`.
+  #[inline]
+  pub const fn error_code(&self) -> H2Error {
+    self.error_code
+  }
+}
+
+/// Owned, `Copy` connection lifecycle notices queued during `handle_bytes` and
+/// drained via `Connection::poll_event`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, TryUnwrap)]
+#[try_unwrap(ref, ref_mut)]
+#[non_exhaustive]
+pub enum Event {
+  /// Peer's `SETTINGS` frame was received and applied (a `SETTINGS ACK` has
+  /// been queued automatically).
+  PeerSettings(SettingsEvent),
+  /// Peer acknowledged our oldest pending `SETTINGS` frame.
+  SettingsAck,
+  /// Peer sent a `PING` (a `PING ACK` was queued automatically) or `PING ACK`.
+  Ping(PingEvent),
+  /// Peer sent a `GOAWAY` frame.
+  ///
+  /// Every locally initiated stream with `stream_id > last_stream_id` was
+  /// removed and is also reported via [`Event::StreamGoAway`]; per RFC 9113
+  /// §6.8 those excluded streams were never processed by the peer and are safe
+  /// to retry on a fresh connection. Streams at or below `last_stream_id` may
+  /// still complete normally.
+  GoAway(GoAwayEvent),
+  /// A locally initiated stream was removed because its identifier exceeded a
+  /// received `GOAWAY` frame's `last_stream_id` (RFC 9113 §6.8); it was never
+  /// processed by the peer and is safe to retry on a fresh connection.
+  StreamGoAway(StreamGoAwayEvent),
+  /// Peer reset an active stream with `RST_STREAM`.
+  RstStream(RstStreamEvent),
+  /// Peer sent a connection or stream `WINDOW_UPDATE`.
+  WindowUpdate(WindowUpdateEvent),
+  /// Client sent an RFC 9218 `PRIORITY_UPDATE` for a request stream.
+  PriorityUpdate(PriorityUpdateEvent),
+  /// A stream-scoped protocol or semantic violation caused an automatic
+  /// `RST_STREAM` while keeping the connection alive.
+  StreamError(StreamErrorEvent),
+  /// A connection-scoped protocol violation or budget breach caused an
+  /// automatic `GOAWAY` and closed the connection.
+  ConnError(ConnErrorEvent),
+}
+
+/// One decoded HPACK header field delivered inside [`InboundItem::HeaderField`].
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct HeaderFieldItem<'a> {
+  stream_id: StreamId,
+  field: HeaderField<'a>,
+}
+
+impl fmt::Debug for HeaderFieldItem<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("HeaderFieldItem")
+      .field("stream_id", &self.stream_id)
+      .field("name_len", &self.field.name().len())
+      .field("value_len", &self.field.value().len())
+      .field("never_index", &self.field.never_index())
+      .finish_non_exhaustive()
+  }
+}
+
+impl<'a> HeaderFieldItem<'a> {
+  /// Creates a decoded header-field item.
+  #[inline]
+  pub const fn new(stream_id: StreamId, field: HeaderField<'a>) -> Self {
+    Self { stream_id, field }
+  }
+
+  /// Returns the stream carrying this header field.
+  #[inline]
+  pub const fn stream_id(&self) -> StreamId {
+    self.stream_id
+  }
+
+  /// Returns the borrowed decoded [`HeaderField`].
+  #[inline]
+  pub const fn field(&self) -> HeaderField<'a> {
+    self.field
+  }
+}
+
+/// Completion notice for a validated HTTP/2 header block delivered via
+/// [`InboundItem::HeadersComplete`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct HeadersCompleteItem {
+  stream_id: StreamId,
+  meta: ValidatedMeta,
+  end_stream: bool,
+  is_trailers: bool,
+}
+
+impl HeadersCompleteItem {
+  /// Creates a completed-headers item.
+  #[inline]
+  pub const fn new(
+    stream_id: StreamId,
+    meta: ValidatedMeta,
+    end_stream: bool,
+    is_trailers: bool,
+  ) -> Self {
+    Self {
+      stream_id,
+      meta,
+      end_stream,
+      is_trailers,
+    }
+  }
+
+  /// Returns the stream identifier.
+  #[inline]
+  pub const fn stream_id(&self) -> StreamId {
+    self.stream_id
+  }
+
+  /// Returns the validated semantic metadata extracted from the header block.
+  #[inline]
+  pub const fn meta(&self) -> ValidatedMeta {
+    self.meta
+  }
+
+  /// Returns `true` if `END_STREAM` was set on the opening `HEADERS` frame.
+  #[inline]
+  pub const fn end_stream(&self) -> bool {
+    self.end_stream
+  }
+
+  /// Returns `true` if this block was a trailing field section rather than
+  /// request, interim, or final response headers.
+  #[inline]
+  pub const fn is_trailers(&self) -> bool {
+    self.is_trailers
+  }
+}
+
+/// Borrowed application `DATA` chunk delivered via [`InboundItem::Data`].
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct DataItem<'a> {
+  stream_id: StreamId,
+  payload: &'a [u8],
+  end_stream: bool,
+}
+
+impl fmt::Debug for DataItem<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("DataItem")
+      .field("stream_id", &self.stream_id)
+      .field("payload_len", &self.payload.len())
+      .field("end_stream", &self.end_stream)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<'a> DataItem<'a> {
+  /// Creates a `DATA` item.
+  #[inline]
+  pub const fn new(stream_id: StreamId, payload: &'a [u8], end_stream: bool) -> Self {
+    Self {
+      stream_id,
+      payload,
+      end_stream,
+    }
+  }
+
+  /// Returns the stream identifier.
+  #[inline]
+  pub const fn stream_id(&self) -> StreamId {
+    self.stream_id
+  }
+
+  /// Returns the unpadded application payload bytes.
+  #[inline]
+  pub const fn payload(&self) -> &'a [u8] {
+    self.payload
+  }
+
+  /// Returns `true` if `END_STREAM` was set on the `DATA` frame.
+  #[inline]
+  pub const fn end_stream(&self) -> bool {
+    self.end_stream
+  }
+}
+
+/// Borrowed `GOAWAY` frame delivered via [`InboundItem::GoAway`] (exposing any
+/// opaque debug data without heap allocation).
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct GoAwayItem<'a> {
+  last_stream_id: StreamId,
+  error_code: H2Error,
+  debug_data: &'a [u8],
+}
+
+impl fmt::Debug for GoAwayItem<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("GoAwayItem")
+      .field("last_stream_id", &self.last_stream_id)
+      .field("error_code", &self.error_code)
+      .field("debug_len", &self.debug_data.len())
+      .finish_non_exhaustive()
+  }
+}
+
+impl<'a> GoAwayItem<'a> {
+  /// Creates a `GOAWAY` item.
+  #[inline]
+  pub const fn new(last_stream_id: StreamId, error_code: H2Error, debug_data: &'a [u8]) -> Self {
+    Self {
+      last_stream_id,
+      error_code,
+      debug_data,
+    }
+  }
+
+  /// Returns the peer's highest processed stream identifier.
+  #[inline]
+  pub const fn last_stream_id(&self) -> StreamId {
+    self.last_stream_id
+  }
+
+  /// Returns the error code carried in `GOAWAY`.
+  #[inline]
+  pub const fn error_code(&self) -> H2Error {
+    self.error_code
+  }
+
+  /// Returns the borrowed opaque diagnostic bytes.
+  #[inline]
+  pub const fn debug_data(&self) -> &'a [u8] {
+    self.debug_data
+  }
+}
+
+/// Borrowed inbound stream items delivered synchronously to the callback passed
+/// to `Connection::handle_bytes`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, TryUnwrap)]
+#[try_unwrap(ref, ref_mut)]
+#[non_exhaustive]
+pub enum InboundItem<'a> {
+  /// One decoded HPACK header field belonging to an in-progress header block.
+  ///
+  /// Commit the block only upon receiving [`InboundItem::HeadersComplete`];
+  /// discard accumulated fields on [`InboundItem::HeadersRejected`] or a fatal
+  /// connection error.
+  ///
+  /// Per RFC 9113 §8.2.3, split `cookie` header fields are delivered one by one
+  /// in wire order; callers that pass decoded headers into non-HTTP/2 contexts
+  /// (such as HTTP/1.1 forwarding or application APIs expecting one `Cookie`
+  /// value) MUST concatenate multiple `cookie` field values using `"; "`
+  /// (`0x3b, 0x20`).
+  HeaderField(HeaderFieldItem<'a>),
+  /// The preceding sequence of [`InboundItem::HeaderField`] items passed RFC
+  /// 9113 §8 / RFC 8441 validation and transitioned the stream state machine.
+  HeadersComplete(HeadersCompleteItem),
+  /// The preceding sequence of [`InboundItem::HeaderField`] items failed
+  /// stream-scoped semantic or state validation; the stream was reset with
+  /// `RST_STREAM` and the caller should discard any buffered fields for it.
+  HeadersRejected(StreamErrorEvent),
+  /// A validated unpadded `DATA` payload chunk. Call
+  /// `Connection::release_data(stream_id, payload.len())` once the application
+  /// has consumed the bytes to replenish flow-control windows.
+  Data(DataItem<'a>),
+  /// A peer `GOAWAY` frame carrying its borrowed debug payload.
+  GoAway(GoAwayItem<'a>),
+}
