@@ -39,7 +39,24 @@ pub enum Version {
 /// within the caller's line, so every offset the error carries is already
 /// rebased onto the line: a status-line passes 0, a request-line passes the
 /// offset past its method and target.
+#[inline]
 pub(crate) fn parse_version(bytes: &[u8], at: usize) -> Result<Version, H1Error> {
+  // Fast path for the two exact HTTP/1.x spellings that cover virtually all
+  // well-formed traffic; every other input runs the outlined diagnostic walk.
+  if bytes == b"HTTP/1.1" {
+    return Ok(Version::Http11);
+  }
+  if bytes == b"HTTP/1.0" {
+    return Ok(Version::Http10);
+  }
+  parse_version_slow(bytes, at)
+}
+
+/// Outlined diagnostic parser for HTTP-version values other than exact
+/// `HTTP/1.1` / `HTTP/1.0`.
+#[cold]
+#[inline(never)]
+fn parse_version_slow(bytes: &[u8], at: usize) -> Result<Version, H1Error> {
   const NAME: &[u8; 5] = b"HTTP/";
 
   let Some(digits) = bytes.strip_prefix(NAME) else {
