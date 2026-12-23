@@ -13,7 +13,7 @@ use super::{
   oracle,
   received::{FieldTable, FirstLine, Received},
   request_line::{RequestLine, Target, parse_request_line_body},
-  scan::{KeyFields, MAX_HEADERS, scan_head_from_buffer},
+  scan::{KeyFields, MAX_HEADERS, by_value::scan_head_from_buffer},
   stateless::{
     HeaderSlots, ParseOptions, ParsedHeaders, parse_request_head_indexed,
     parse_request_head_strict, parse_response_head_indexed, parse_response_head_strict,
@@ -188,7 +188,7 @@ fn assert_connection_agrees<'a, L: FirstLine<'a>>(
     return assert_received_agrees(&head, region);
   }
   let can_index = region.len() >= MIN_LENGTH && has_index(tier.kind());
-  let is_scanned = matches!(scan_head_from_buffer(region, &mut []), Ok(Some(_)));
+  let is_scanned = matches!(scan_head_from_buffer(region), Ok(Some(_)));
   assert!(
     !(can_index && is_valid && is_scanned),
     "{tier:?} leaves a connection's valid head to the scanner: {region:?}"
@@ -203,7 +203,7 @@ pub(super) fn assert_received_agrees<'a, L: FirstLine<'a>>(
 ) {
   let view = head.view();
   let block = view.block();
-  let Ok(Some((end, want))) = scan_head_from_buffer(input, &mut []) else {
+  let Ok(Some((end, want))) = scan_head_from_buffer(input) else {
     panic!("the index has read a head that the scanner refuses: {input:?}");
   };
   assert_eq!(end, block.len(), "{input:?}");

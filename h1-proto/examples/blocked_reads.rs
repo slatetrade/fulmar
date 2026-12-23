@@ -16,6 +16,9 @@ const REQUEST: &[u8] = b"GET /v1/health HTTP/1.1\r\nHost: api.example.com\r\n\
 const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
   Content-Length: 2\r\nConnection: keep-alive\r\n\r\n";
 
+/// Too short for the index, so that the exact path reads it.
+const SHORT: &[u8] = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nAccept: */*\r\n\r\n";
+
 type Slots = HeaderSlots<64>;
 
 #[inline(never)]
@@ -100,10 +103,15 @@ fn waiting_client() -> Connection<Client, General> {
 }
 
 fn main() {
-  let case = std::env::args().nth(1).unwrap_or_default();
+  let mut arguments = std::env::args().skip(1);
+  let case = arguments.next().unwrap_or_default();
+  let request = match arguments.next().as_deref() {
+    Some("short") => SHORT,
+    _ => REQUEST,
+  };
   let mut slots = Box::new(Slots::new());
   for n in 0..8 {
-    let request = black_box(REQUEST);
+    let request = black_box(request);
     let response = black_box(RESPONSE);
     let read = match case.as_str() {
       "stateless_request" => stateless_request(request, &mut slots),

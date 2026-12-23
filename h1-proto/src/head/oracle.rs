@@ -415,12 +415,12 @@ pub(crate) fn assert_scanner_matches_oracle(
   // 1) Direct complete-block `scan_head` parity (including trailing-bytes,
   // missing-empty-line, bare CR/LF, and cap errors).
   let direct_oracle = scan_head(input);
-  let mut direct_places = NO_PLACES;
-  let direct_new = super::scan::scan_head(input, &mut direct_places);
+  let (mut direct_view, mut direct_places) = (HeadView::empty(), NO_PLACES);
+  let direct_new = super::scan::scan_head(input, &mut direct_places, &mut direct_view);
   match (&direct_new, &direct_oracle) {
-    (Ok(got_view), Ok(exp_view)) => {
-      assert_views_eq(input, got_view, exp_view);
-      assert_places_agree(got_view, &direct_places);
+    (Ok(()), Ok(exp_view)) => {
+      assert_views_eq(input, &direct_view, exp_view);
+      assert_places_agree(&direct_view, &direct_places);
     }
     (Err(got_err), Err(exp_err)) => assert_eq!(got_err, exp_err),
     _ => {
@@ -456,13 +456,13 @@ pub(crate) fn assert_scanner_matches_oracle(
     }
   }
 
-  let mut fused_places = NO_PLACES;
-  let fused_new = super::scan::scan_head_from_buffer(input, &mut fused_places);
+  let (mut f_view, mut fused_places) = (HeadView::empty(), NO_PLACES);
+  let fused_new = super::scan::scan_head_from_buffer(input, &mut fused_places, &mut f_view);
   match oracle_end {
     Ok(None) => {
       assert!(
-        matches!(fused_new, Ok(None)),
-        "expected fused Ok(None), got {fused_new:?}"
+        matches!(fused_new, Ok(false)),
+        "expected fused Ok(false), got {fused_new:?}"
       );
     }
     Err(ref exp_err) => {
@@ -475,13 +475,13 @@ pub(crate) fn assert_scanner_matches_oracle(
     Ok(Some(end)) => {
       let block = input.get(..end).unwrap_or_default();
       let o_scan = scan_head(block);
-      let n_scan = super::scan::scan_head(block, &mut []);
+      let n_scan = super::scan::by_value::scan_head(block);
       match (&n_scan, &o_scan, &fused_new) {
-        (Ok(n_view), Ok(o_view), Ok(Some((f_end, f_view)))) => {
-          assert_eq!(*f_end, end);
+        (Ok(n_view), Ok(o_view), Ok(true)) => {
+          assert_eq!(f_view.block().len(), end);
           assert_views_eq(block, n_view, o_view);
-          assert_views_eq(block, f_view, o_view);
-          assert_places_agree(f_view, &fused_places);
+          assert_views_eq(block, &f_view, o_view);
+          assert_places_agree(&f_view, &fused_places);
         }
         (Err(n_err), Err(o_err), Err(f_err)) => {
           assert_eq!(n_err, o_err);

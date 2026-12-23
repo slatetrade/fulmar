@@ -309,15 +309,15 @@ pub(crate) fn skip_leading_empty_lines(input: &[u8]) -> Result<usize, H1Error> {
 
 /// Finishes scanning a fresh buffer after a field-syntax or header-count
 /// violation so bare CR/LF and byte-cap errors still outrank deferred field
-/// errors and partial buffers still report `Ok(None)`.
+/// errors and partial buffers still report `Ok(false)`.
 #[cold]
 #[inline(never)]
-fn defer_scan_error<T>(
+fn defer_scan_error(
   bounded: &[u8],
   input_len: usize,
   mut at: usize,
   err: H1Error,
-) -> Result<Option<T>, H1Error> {
+) -> Result<bool, H1Error> {
   while let Some(rest) = bounded.get(at..) {
     match delimit_line(rest) {
       LineEnd::Crlf { body, end } => {
@@ -333,7 +333,7 @@ fn defer_scan_error<T>(
   if input_len >= MAX_HEAD_BYTES {
     Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
   } else {
-    Ok(None)
+    Ok(false)
   }
 }
 
@@ -343,11 +343,11 @@ fn defer_scan_error<T>(
 /// line.
 #[cold]
 #[inline(never)]
-fn finish_overflow_from_buffer<T>(
+fn finish_overflow_from_buffer(
   bounded: &[u8],
   input_len: usize,
   at: usize,
-) -> Result<Option<T>, H1Error> {
+) -> Result<bool, H1Error> {
   let rest = bounded.get(at..).unwrap_or_default();
   match delimit_line(rest) {
     LineEnd::Crlf { end, .. } => defer_scan_error(
@@ -360,7 +360,7 @@ fn finish_overflow_from_buffer<T>(
       if input_len >= MAX_HEAD_BYTES {
         Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
       } else {
-        Ok(None)
+        Ok(false)
       }
     }
     LineEnd::Bare(offset) => Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
@@ -374,12 +374,12 @@ fn finish_overflow_from_buffer<T>(
 /// empty line arrives.
 #[cold]
 #[inline(never)]
-fn finish_invalid_from_buffer<T>(
+fn finish_invalid_from_buffer(
   bounded: &[u8],
   input_len: usize,
   at: usize,
   first: bool,
-) -> Result<Option<T>, H1Error> {
+) -> Result<bool, H1Error> {
   let rest = bounded.get(at..).unwrap_or_default();
   match delimit_line(rest) {
     LineEnd::Crlf { body, end } => {
@@ -393,7 +393,7 @@ fn finish_invalid_from_buffer<T>(
       if input_len >= MAX_HEAD_BYTES {
         Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES))
       } else {
-        Ok(None)
+        Ok(false)
       }
     }
     LineEnd::Bare(offset) => Err(malformed(at.saturating_add(offset), BARE_CR_OR_LF)),
@@ -443,22 +443,30 @@ fn finish_invalid_head_block<T>(head: &[u8], at: usize, first: bool) -> Result<T
 /// Preserves exact error precedence against [`find_head_end`] followed by
 /// [`scan_head`]: bare CR/LF and byte-cap errors fire immediately, while
 /// field-syntax and header-count errors are deferred until the terminating
-/// empty line arrives so partial buffers still report `Ok(None)`.
+/// empty line arrives so partial buffers still report `Ok(false)`.
+///
+/// `view`, which must be empty, is the head at the start of `input` after `Ok(true)`, and
+/// of no use after any other answer. It is not returned, because what comes back through
+/// memory is copied whole right after it has been written in pieces (see
+/// `fields::Answer`). The places of the fields go into `spans`, of as many as it has room
+/// for. The view does not know of them.
 pub(crate) fn scan_head_from_buffer<'a>(
   input: &'a [u8],
   spans: &mut [HeaderSpan],
-) -> Result<Option<(usize, HeadView<'a>)>, H1Error> {
+  view: &mut HeadView<'a>,
+) -> Result<bool, H1Error> {
   struct ScanHeadFromBuffer<'a, 's> {
     input: &'a [u8],
     spans: &'s mut [HeaderSpan],
+    view: &'s mut HeadView<'a>,
   }
 
-  impl<'a> WithScan for ScanHeadFromBuffer<'a, '_> {
-    type Output = Result<Option<(usize, HeadView<'a>)>, H1Error>;
+  impl WithScan for ScanHeadFromBuffer<'_, '_> {
+    type Output = Result<bool, H1Error>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
-      let Self { input, spans } = self;
+      let Self { input, spans, view } = self;
       let limit = input.len().min(MAX_HEAD_BYTES);
       let bounded = input.get(..limit).unwrap_or(input);
 
@@ -476,7 +484,7 @@ pub(crate) fn scan_head_from_buffer<'a>(
             return if input.len() >= MAX_HEAD_BYTES {
               Err(H1Error::RequestLineTooLong(MAX_HEAD_BYTES))
             } else {
-              Ok(None)
+              Ok(false)
             };
           }
           LineEnd::Bare(at) => return Err(malformed(at, BARE_CR_OR_LF)),
@@ -486,7 +494,6 @@ pub(crate) fn scan_head_from_buffer<'a>(
       let mut at = start_line_end;
       let mut rest = bounded.get(start_line_end..).unwrap_or_default();
       let mut field_count = 0usize;
-      let mut key = KeyFields::default();
 
       while let Some(&first) = rest.first() {
         if first == b'\r' {
@@ -495,10 +502,8 @@ pub(crate) fn scan_head_from_buffer<'a>(
             let Some(block) = input.get(..end_of_head) else {
               return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
             };
-            return Ok(Some((
-              end_of_head,
-              HeadView::new(block, start_line_end as u32, field_count, key, None),
-            )));
+            view.set_block(block, start_line_end as u32, field_count);
+            return Ok(true);
           }
           if rest.len() == 1 {
             break;
@@ -545,7 +550,7 @@ pub(crate) fn scan_head_from_buffer<'a>(
           name,
           value,
           FieldSpan::from_bounded(value_at, value.len()),
-          &mut key,
+          view.key_fields_mut(),
         );
         if let Some(span) = spans.get_mut(field_count) {
           *span = HeaderSpan::from_bounded(at, name_len, value_at, value.len());
@@ -558,14 +563,14 @@ pub(crate) fn scan_head_from_buffer<'a>(
       if input.len() >= MAX_HEAD_BYTES {
         return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
       }
-      Ok(None)
+      Ok(false)
     }
   }
 
   if input.len() < swar::HEAD_WIDE_DISPATCH_MIN {
-    swar::dispatch_baseline(ScanHeadFromBuffer { input, spans })
+    swar::dispatch_baseline(ScanHeadFromBuffer { input, spans, view })
   } else {
-    swar::dispatch(ScanHeadFromBuffer { input, spans })
+    swar::dispatch(ScanHeadFromBuffer { input, spans, view })
   }
 }
 
@@ -587,12 +592,13 @@ pub(crate) fn scan_head_from_buffer<'a>(
 /// a status-line is the caller's context, so the caller runs the matching codec
 /// over `HeadView::start_line_body`.
 ///
-/// The places of the fields go into `spans`, of as many as it has room for. The view
-/// does not know of them.
+/// `view` and `spans` are those of [`scan_head_from_buffer`]: after an error the view is
+/// of no use.
 pub(crate) fn scan_head<'a>(
   head: &'a [u8],
   spans: &mut [HeaderSpan],
-) -> Result<HeadView<'a>, H1Error> {
+  view: &mut HeadView<'a>,
+) -> Result<(), H1Error> {
   // Every offset the view stores is a u32 that the cap makes exact. A block
   // over the cap never came from `find_head_end`; it is refused here rather
   // than silently truncated into one.
@@ -603,14 +609,15 @@ pub(crate) fn scan_head<'a>(
   struct ScanHead<'a, 's> {
     head: &'a [u8],
     spans: &'s mut [HeaderSpan],
+    view: &'s mut HeadView<'a>,
   }
 
-  impl<'a> WithScan for ScanHead<'a, '_> {
-    type Output = Result<HeadView<'a>, H1Error>;
+  impl WithScan for ScanHead<'_, '_> {
+    type Output = Result<(), H1Error>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
-      let Self { head, spans } = self;
+      let Self { head, spans, view } = self;
 
       let start_line_end = match delimit_line_scan(scan, head) {
         // RFC 9112 §2.1 puts a start-line before the field lines, so the first
@@ -626,7 +633,6 @@ pub(crate) fn scan_head<'a>(
       let mut at = start_line_end;
       let mut rest = head.get(start_line_end..).unwrap_or_default();
       let mut field_count = 0usize;
-      let mut key = KeyFields::default();
 
       loop {
         let Some(&first) = rest.first() else {
@@ -641,13 +647,8 @@ pub(crate) fn scan_head<'a>(
             if end_of_head != head.len() {
               return Err(malformed(end_of_head, "trailing bytes after the head"));
             }
-            return Ok(HeadView::new(
-              head,
-              start_line_end as u32,
-              field_count,
-              key,
-              None,
-            ));
+            view.set_block(head, start_line_end as u32, field_count);
+            return Ok(());
           }
           if rest.len() == 1 {
             return Err(malformed(
@@ -697,7 +698,7 @@ pub(crate) fn scan_head<'a>(
           name,
           value,
           FieldSpan::from_bounded(value_at, value.len()),
-          &mut key,
+          view.key_fields_mut(),
         );
         if let Some(span) = spans.get_mut(field_count) {
           *span = HeaderSpan::from_bounded(at, name_len, value_at, value.len());
@@ -710,9 +711,9 @@ pub(crate) fn scan_head<'a>(
   }
 
   if head.len() < swar::HEAD_WIDE_DISPATCH_MIN {
-    swar::dispatch_baseline(ScanHead { head, spans })
+    swar::dispatch_baseline(ScanHead { head, spans, view })
   } else {
-    swar::dispatch(ScanHead { head, spans })
+    swar::dispatch(ScanHead { head, spans, view })
   }
 }
 
@@ -872,19 +873,25 @@ pub(super) fn record_key_field(name: &[u8], value: &[u8], span: FieldSpan, key: 
   }
 }
 
-/// The scanners for a test that asks for no places of fields.
-#[cfg(test)]
+/// The scanners for the tests, which have no place for a view and ask for no spans.
+#[cfg(any(test, fuzzing, feature = "test-no-panic"))]
 pub(crate) mod by_value {
   use crate::{error::H1Error, head::HeadView};
 
   pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
-    super::scan_head(head, &mut [])
+    let mut view = HeadView::empty();
+    super::scan_head(head, &mut [], &mut view)?;
+    Ok(view)
   }
 
+  /// With the length of the head. Outside of the tests only the index's oracle asks.
+  #[cfg(any(test, all(fuzzing, feature = "memspan")))]
   pub(crate) fn scan_head_from_buffer(
     input: &[u8],
   ) -> Result<Option<(usize, HeadView<'_>)>, H1Error> {
-    super::scan_head_from_buffer(input, &mut [])
+    let mut view = HeadView::empty();
+    let is_head = super::scan_head_from_buffer(input, &mut [], &mut view)?;
+    Ok(is_head.then(|| (view.block().len(), view)))
   }
 }
 

@@ -11,6 +11,8 @@
 
 ### Changed
 
+- **The exact path does not copy a head either.** It reads the heads below 64 bytes, which take up to 8 ns
+  less, and without the feature `memspan` all of them.
 - A walk over the fields of a `HeadView` costs fewer instructions for each line.
 - `HeadView` and `FieldsIter` are two words larger.
 
