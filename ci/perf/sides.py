@@ -7,8 +7,9 @@ laid over it. This answers the five questions about them that come before and be
   instrument  which files the base side takes from the head
   profile     whether the two trees declare a build-profile setting the script's pin cannot override
   lock        which packages the two sides resolved differently
-  compiled    whether a side's build compiled its own packages, or took any of them for fresh
-  features    which features each side compiled its own packages with
+  compiled      whether a side's build compiled its own packages, or took any of them for fresh
+  features      which features each side compiled its own packages with
+  has-features  whether a package's manifest declares every feature in a comma-separated list
 
 Usage:
     sides.py instrument <head-root> <head-metadata> <base-root> <base-metadata> <package>
@@ -17,6 +18,7 @@ Usage:
     sides.py lock <base-lock> <head-lock>
     sides.py compiled <side> <root> <build.json> <bench-target>...
     sides.py features <base-root> <base-build.json> <head-root> <head-build.json>
+    sides.py has-features <metadata> <package> <features-csv>
 
 `<*-metadata>` is the output of `cargo metadata --no-deps --format-version 1` in that tree, and
 `<*-build.json>` the `--message-format=json` stream of that side's build. Every diagnostic goes to
@@ -600,12 +602,36 @@ def cmd_compiled(args):
   return NOT_COMPARABLE
 
 
+# ── has-features ─────────────────────────────────────────────────────────────────────────────
+
+
+def cmd_has_features(args):
+  """Whether `package`'s manifest declares every comma-separated feature in `features_csv`."""
+  metadata_path, package, features_csv = args
+  requested = [f.strip() for f in features_csv.split(",") if f.strip()]
+  with open(metadata_path, encoding="utf-8") as handle:
+    metadata = json.load(handle)
+  declared = None
+  for candidate in metadata.get("packages", []):
+    if candidate.get("name") == package:
+      declared = set(candidate.get("features", {}).keys())
+      break
+  if declared is None:
+    raise Refusal(f"`{package}` was not found in {metadata_path}")
+  missing = [f for f in requested if f not in declared]
+  if missing:
+    print(",".join(missing))
+    return NOT_COMPARABLE
+  return 0
+
+
 COMMANDS = {
   "instrument": (cmd_instrument, 6, None),
   "profile": (cmd_profile, 2, None),
   "lock": (cmd_lock, 2, 2),
   "compiled": (cmd_compiled, 4, None),
   "features": (cmd_features, 4, 4),
+  "has-features": (cmd_has_features, 3, 3),
 }
 
 

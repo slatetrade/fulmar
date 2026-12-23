@@ -40,6 +40,12 @@ autobenches = false
 # why. `harness = false` with a hand-written `main` is all either needs, and it
 # keeps the counting allocator's process to itself.
 
+[features]
+# Opt-in SIMD path for `http-semantics`. Default builds measure what callers get
+# without extra features; `ci/perf/run.sh` selects this beside them through
+# `PERF_FEATURES=memspan`.
+memspan = ["http-semantics/memspan"]
+
 [dependencies]
 h1-proto = { workspace = true, features = ["std"] }
 http-semantics = { workspace = true, features = ["std"] }
