@@ -58,20 +58,56 @@ pub mod varint;
 /// HTTP/3 frame header codec (RFC 9114 §7.1): type + length varints.
 pub mod frame;
 
-/// QPACK static-table codec (RFC 9204): field-section compression with the
-/// dynamic table disabled.
+/// QPACK (RFC 9204) field-section compression: the static table on every tier,
+/// and an optional dynamic table on heap tiers.
 pub mod qpack;
 
 /// HTTP/3 SETTINGS frame payload codec (RFC 9114 §7.2.4, RFC 9204 §5, RFC 9220 §3).
 pub mod settings;
 
+/// RFC 9412 HTTP/3 `ORIGIN` frame (`0x0c`) payload codec and ASCII origin validation.
+pub mod origin;
+pub use origin::{OriginError, OriginIter, PeerOrigins};
+
+/// RFC 9114 §4.6 / §6.2.2 / §7.2.3 / §7.2.5 / §7.2.7 Server Push state tracking.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) mod push;
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub use push::MAX_TRACKED_PUSHES;
+
+/// RFC 9297 HTTP Datagrams over HTTP/3 and Quarter Stream ID framing.
+pub mod datagram;
+pub use datagram::{DatagramError, HttpDatagram};
+
+/// RFC 9297 §3 HTTP Capsule Protocol codec and incremental Sans-I/O decoder.
+pub mod capsule;
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub use capsule::OwnedCapsuleBuf;
+pub use capsule::{
+  CAPSULE_PROTOCOL_HEADER, CAPSULE_TYPE_DATAGRAM, Capsule, CapsuleDecoder, CapsuleError,
+  CapsuleFilter, CapsuleHeader, CapsuleItem, CapsuleItems, DefaultCapsuleBuf,
+};
+
+/// RFC 9298 Proxying UDP in HTTP (`connect-udp`) validation and Context ID `0` framing.
+pub mod connect_udp;
+pub use connect_udp::{ConnectUdpError, UdpPayload};
+
+/// RFC 9484 Proxying IP in HTTP (`connect-ip`) validation, Context ID `0` framing, and capsules.
+pub mod connect_ip;
+pub use connect_ip::{
+  AssignedAddress, ConnectIpError, IpAddressRange, IpPayload, RequestedAddress,
+};
+
 /// Driver-facing vocabulary: stream identity, transmit intents, and connection events.
 pub mod event;
-pub use event::{Event, StreamId, StreamKind, StreamRole, Transmit};
+pub use event::{
+  Event, OriginInfo, PriorityTarget, PriorityUpdate, StreamId, StreamKind, StreamRole, Transmit,
+};
+pub use http_semantics::priority::{Priority, PriorityError, PriorityOverride};
 
-/// Outbound-header supplier trait and blanket slice impl.
+/// Outbound-header supplier trait, field descriptor, and blanket slice impls.
 pub mod headers;
-pub use headers::Headers;
+pub use headers::{HeaderField, Headers};
 
 /// The inbound stream FSM: leading/interim HEADERS, DATA, then optional trailers
 /// (RFC 9114 §4.1/§7).
@@ -97,15 +133,16 @@ pub mod connection;
 pub use connection::StreamSlot;
 pub use connection::{
   BorrowedConnection, Client, Connection, DefaultCtrlBuf, DefaultEventBuf, DefaultReqBuf,
-  DefaultStreamStore, DefaultTxBuf, DefaultUniBuf, Frame, Frames, General, Mode, Role, Server,
-  StreamEntry, Tunnel, UniSlot,
+  DefaultStreamStore, DefaultTxBuf, DefaultUniBuf, Frame, Frames, General, Mode, PushPromise, Role,
+  Server, StreamEntry, Tunnel, UniSlot,
 };
 
 /// Internal hot-path accessors for the `no-panic` link-time test
 /// (`tests/no_panic.rs`). Gated behind `test-no-panic`, doc-hidden, and exempt
 /// from semver: these `pub` forwarders expose the crate's panic-free leaf entry
 /// points so the test can wrap them in `#[no_panic]` shims (`varint_decode`,
-/// `frame_decode_header`, `goaway_decode`) or run as plain smoke tests
+/// `frame_decode_header`, `goaway_decode`, `origin_decode_entry`,
+/// `priority_update_split`) or run as plain smoke tests
 /// (`qpack_decode_field_section_into` — its call tree is too deep to inline into a
 /// single shim). A `pub use` of a `pub(crate)` item is illegal (E0364/E0365), so
 /// thin forwarders are used.
@@ -131,6 +168,77 @@ pub mod __no_panic_internals {
   #[inline]
   pub fn goaway_decode(payload: &[u8]) -> Result<u64, crate::error::H3Error> {
     crate::frame::decode_goaway(payload)
+  }
+
+  /// Forwards to [`crate::origin::decode_origin_entry`], the wire framing
+  /// decoder for one RFC 9412 `ORIGIN` entry.
+  #[inline]
+  pub fn origin_decode_entry(input: &[u8]) -> Result<(usize, &[u8]), crate::origin::OriginError> {
+    crate::origin::decode_origin_entry(input)
+  }
+
+  /// Forwards to the crate-private `frame::split_priority_update`, the RFC 9218
+  /// `PRIORITY_UPDATE` element-ID varint splitter.
+  #[inline]
+  pub fn priority_update_split(payload: &[u8]) -> Result<(u64, &[u8]), crate::error::H3Error> {
+    crate::frame::split_priority_update(payload)
+  }
+
+  /// Forwards to [`crate::datagram::decode_http_datagram`], the RFC 9297 HTTP
+  /// Datagram Quarter Stream ID decoder.
+  #[inline]
+  pub fn datagram_decode(
+    input: &[u8],
+  ) -> Result<crate::datagram::HttpDatagram<'_>, crate::datagram::DatagramError> {
+    crate::datagram::decode_http_datagram(input)
+  }
+
+  /// Forwards to [`crate::capsule::decode_capsule_header`], the RFC 9297
+  /// capsule header (`type` + `length` varints) decoder.
+  #[inline]
+  pub fn capsule_decode_header(
+    input: &[u8],
+  ) -> Result<(usize, crate::capsule::CapsuleHeader), crate::capsule::CapsuleError> {
+    crate::capsule::decode_capsule_header(input)
+  }
+
+  /// Forwards to [`crate::connect_udp::decode_udp_payload`], the RFC 9298
+  /// Context ID + UDP payload decoder.
+  #[inline]
+  pub fn udp_payload_decode(
+    input: &[u8],
+  ) -> Result<crate::connect_udp::UdpPayload<'_>, crate::connect_udp::ConnectUdpError> {
+    crate::connect_udp::decode_udp_payload(input)
+  }
+
+  /// Forwards to [`crate::connect_ip::decode_ip_payload`], the RFC 9484
+  /// Context ID + IP packet payload decoder.
+  #[inline]
+  pub fn ip_payload_decode(
+    input: &[u8],
+  ) -> Result<crate::connect_ip::IpPayload<'_>, crate::connect_ip::ConnectIpError> {
+    crate::connect_ip::decode_ip_payload(input)
+  }
+
+  /// Forwards to [`crate::frame::decode_cancel_push`], the RFC 9114 §7.2.3
+  /// `CANCEL_PUSH` payload decoder.
+  #[inline]
+  pub fn cancel_push_decode(payload: &[u8]) -> Result<u64, crate::error::H3Error> {
+    crate::frame::decode_cancel_push(payload)
+  }
+
+  /// Forwards to [`crate::frame::decode_max_push_id`], the RFC 9114 §7.2.7
+  /// `MAX_PUSH_ID` payload decoder.
+  #[inline]
+  pub fn max_push_id_decode(payload: &[u8]) -> Result<u64, crate::error::H3Error> {
+    crate::frame::decode_max_push_id(payload)
+  }
+
+  /// Forwards to [`crate::frame::split_push_promise`], the RFC 9114 §7.2.5
+  /// `PUSH_PROMISE` Push ID splitter.
+  #[inline]
+  pub fn push_promise_split(payload: &[u8]) -> Result<(u64, &[u8]), crate::error::H3Error> {
+    crate::frame::split_push_promise(payload)
   }
 
   /// Forwards to [`crate::qpack::decode_field_section_into`].

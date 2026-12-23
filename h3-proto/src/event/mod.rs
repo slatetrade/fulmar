@@ -1,6 +1,7 @@
 //! The driver-facing vocabulary: stream identity, transmit intents, and events.
 
 use derive_more::{Display, IsVariant, TryUnwrap, Unwrap};
+use http_semantics::priority::Priority;
 
 /// The QUIC stream ID of a stream (RFC 9000 §2.1), as the driver's QUIC stack assigned
 /// it; the core never mints these.
@@ -37,7 +38,7 @@ pub enum StreamRole {
   ControlOut,
   /// The peer's control stream (carries its SETTINGS).
   ControlIn,
-  /// Our QPACK encoder stream (idle; dynamic table disabled).
+  /// Our QPACK encoder stream (idle while the dynamic table is disabled).
   QpackEncOut,
   /// The peer's QPACK encoder stream.
   QpackEncIn,
@@ -256,6 +257,143 @@ impl<'a> Transmit<'a> {
   }
 }
 
+/// Summary of a received RFC 9412 `ORIGIN` frame.
+///
+/// Describes the valid entries carried by that received `ORIGIN` frame (not
+/// the cumulative set). Read the accumulated peer origins through
+/// `Connection::peer_origins`; per RFC 8336 §2.3, the driver must also include
+/// the connection's initial origin (scheme `https`, SNI host, remote port) when
+/// forming the full Origin Set.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct OriginInfo {
+  count: u16,
+  encoded_len: u16,
+  complete: bool,
+}
+
+impl OriginInfo {
+  /// Constructs a complete summary from the entry count and encoded byte length.
+  #[inline(always)]
+  pub const fn new(count: u16, encoded_len: u16) -> Self {
+    Self {
+      count,
+      encoded_len,
+      complete: true,
+    }
+  }
+
+  /// Constructs a summary with an explicit completeness flag (`false` when one
+  /// or more valid entries were skipped due to local size/count limits or the
+  /// 1,024-byte per-frame cap).
+  #[inline(always)]
+  pub const fn with_complete(count: u16, encoded_len: u16, complete: bool) -> Self {
+    Self {
+      count,
+      encoded_len,
+      complete,
+    }
+  }
+
+  /// Number of validated ASCII origins in the received `ORIGIN` frame.
+  #[inline(always)]
+  pub const fn count(self) -> usize {
+    self.count as usize
+  }
+
+  /// Encoded byte length (`2 + origin.len()` per entry) of the validated ASCII
+  /// origins in the received `ORIGIN` frame.
+  #[inline(always)]
+  pub const fn encoded_len(self) -> usize {
+    self.encoded_len as usize
+  }
+
+  /// Returns `true` when the received `ORIGIN` frame carried zero valid origins.
+  #[inline(always)]
+  pub const fn is_empty(self) -> bool {
+    self.count == 0
+  }
+
+  /// Returns `true` when every valid entry in the `ORIGIN` frame was processed
+  /// within local storage and per-frame bounds, or `false` when one or more
+  /// entries were skipped because they did not fit or lay past 1,024 bytes.
+  #[inline(always)]
+  pub const fn is_complete(self) -> bool {
+    self.complete
+  }
+}
+
+/// The stream or push identified by an RFC 9218 `PRIORITY_UPDATE` frame.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, IsVariant, TryUnwrap)]
+#[try_unwrap(ref, ref_mut)]
+#[non_exhaustive]
+pub enum PriorityTarget {
+  /// A client-initiated bidirectional request stream (`0xf0700`).
+  Request(StreamId),
+  /// A server push identifier (`0xf0701`).
+  Push(u64),
+}
+
+/// A decoded RFC 9218 `PRIORITY_UPDATE` control-stream signal.
+///
+/// Scheduling stays with the driver; the core validates and surfaces the
+/// parsed [`PriorityTarget`] and [`Priority`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct PriorityUpdate {
+  id: u64,
+  is_push: bool,
+  priority: Priority,
+}
+
+impl PriorityUpdate {
+  /// Constructs a request-stream priority update (`0xf0700`).
+  #[inline(always)]
+  pub const fn for_request(id: StreamId, priority: Priority) -> Self {
+    Self {
+      id: id.get(),
+      is_push: false,
+      priority,
+    }
+  }
+
+  /// Constructs a push-stream priority update (`0xf0701`).
+  #[inline(always)]
+  pub const fn for_push(push_id: u64, priority: Priority) -> Self {
+    Self {
+      id: push_id,
+      is_push: true,
+      priority,
+    }
+  }
+
+  /// The targeted request stream or push ID.
+  #[inline(always)]
+  pub const fn target(self) -> PriorityTarget {
+    if self.is_push {
+      PriorityTarget::Push(self.id)
+    } else {
+      PriorityTarget::Request(StreamId::new(self.id))
+    }
+  }
+
+  /// The parsed RFC 9218 priority parameters.
+  #[inline(always)]
+  pub const fn priority(self) -> Priority {
+    self.priority
+  }
+
+  /// Returns `true` when this update targets a request stream.
+  #[inline(always)]
+  pub const fn is_request(self) -> bool {
+    !self.is_push
+  }
+
+  /// Returns `true` when this update targets a push stream.
+  #[inline(always)]
+  pub const fn is_push(self) -> bool {
+    self.is_push
+  }
+}
+
 /// An owned connection-level signal, drained via `Connection::poll_event`.
 ///
 /// Stream opening is *not* signalled here: the core asks the driver to open a
@@ -280,8 +418,8 @@ pub enum Event {
   ///   stream ID. Requests on streams at or above it will not be processed, so they
   ///   may be retried on a new connection; those below it may still complete. No new
   ///   request may be opened on this connection (`Error::GoingAway`).
-  /// - **From a client** (a server receives this): a push ID. This crate never enables
-  ///   server push, so the server has nothing to stop and only reports it.
+  /// - **From a client** (a server receives this): a push ID. The server promises no
+  ///   new push afterwards, and opens no push stream for an ID at or above it.
   ///
   /// Raised for the first GOAWAY and for each that lowers the identifier; a repeat of
   /// the current one raises nothing. It is held apart from the queue of the other
@@ -293,9 +431,58 @@ pub enum Event {
   // `try_unwrap_go_away*` forms exist for it.
   #[unwrap(ignore)]
   GoAway(u64),
+  /// The server advertised origins in an RFC 9412 `ORIGIN` frame (`0x0c`).
+  ///
+  /// [`OriginInfo`] describes the received frame itself. Read the accumulated
+  /// peer origins with `Connection::peer_origins`, and add the connection's
+  /// initial origin (scheme `https`, SNI host, remote port) in the driver per
+  /// RFC 8336 §2.3. Kept apart from the caller-sized event queue so an `ORIGIN`
+  /// notice never displaces lifecycle events.
+  #[unwrap(ignore)]
+  Origin(OriginInfo),
+  /// The client sent an RFC 9218 `PRIORITY_UPDATE` frame (`0xf0700` or
+  /// `0xf0701`) on its control stream. Scheduling policy remains with the driver.
+  ///
+  /// For tracked request streams, the latest priority is also recorded on the
+  /// stream and readable via `Connection::stream_priority` even if a burst of
+  /// updates overflows the bounded event queue. Updates may arrive for closed,
+  /// never-opened, or far-future client-initiated bidirectional stream IDs
+  /// (RFC 9218 §7.2); the driver must bound any storage it retains for streams
+  /// that do not yet exist. Advisory updates yield to lifecycle events
+  /// (`Established`, `PeerClosed`, `Reset`) when the bounded event queue is full.
+  #[unwrap(ignore)]
+  PriorityUpdate(PriorityUpdate),
+  /// The client advertised a new maximum Push ID in an RFC 9114 §7.2.7
+  /// `MAX_PUSH_ID` frame (`0x0d`, server `General` mode).
+  #[unwrap(ignore)]
+  MaxPushId(u64),
+  /// The peer cancelled a server push via an RFC 9114 §7.2.3 `CANCEL_PUSH`
+  /// frame (`0x03`, `General` mode).
+  ///
+  /// On a client, receiving a server-sent `CANCEL_PUSH` also aborts an already
+  /// open inbound push stream for that Push ID even if response bytes have
+  /// arrived.
+  #[unwrap(ignore)]
+  CancelPush(u64),
+  /// The server opened an inbound unidirectional push stream (`0x01`, client
+  /// `General` mode). Read its associated Push ID with `Connection::push_id_of`.
+  #[unwrap(ignore)]
+  PushStream(StreamId),
+  /// A stream that had been blocked awaiting RFC 9204 QPACK dynamic-table
+  /// inserts now has all required entries available. Call
+  /// `Connection::handle_stream` on this stream (even with an empty slice `&[]`)
+  /// to decode and drain its unblocked headers and buffered frames, then give
+  /// again a FIN that `Connection::handle_stream_fin` refused with `Error::Blocked`.
+  #[unwrap(ignore)]
+  StreamUnblocked(StreamId),
   /// A terminal connection-level HTTP/3 error; the driver closes the connection.
   ConnError(crate::error::H3Error),
 }
+
+const _: () = assert!(
+  core::mem::size_of::<Event>() <= 16,
+  "Event must stay compact (<= 16 bytes) across all tiers and target architectures"
+);
 
 #[cfg(test)]
 mod tests;

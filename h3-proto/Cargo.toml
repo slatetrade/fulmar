@@ -15,14 +15,30 @@ categories = ["network-programming", "no-std", "embedded", "web-programming"]
 
 [features]
 default = ["std"]
-std = ["thiserror/default", "dep:bytes", "bytes/std", "dep:slab", "slab/std", "dep:hashbrown", "hashbrown/default-hasher"]
-alloc = ["dep:bytes", "dep:slab", "dep:hashbrown", "hashbrown/default-hasher"]
+std = [
+  "thiserror/default",
+  "http-semantics/std",
+  "dep:bytes",
+  "bytes/std",
+  "dep:slab",
+  "slab/std",
+  "dep:hashbrown",
+  "hashbrown/default-hasher",
+]
+alloc = [
+  "http-semantics/alloc",
+  "dep:bytes",
+  "dep:slab",
+  "dep:hashbrown",
+  "hashbrown/default-hasher",
+]
 # `no-atomic`: the alloc tier for cores WITHOUT native atomic CAS (Cortex-M0+ /
 # thumbv6m / RP2040). Same state machine as `alloc`, but the refcounted DATA
 # buffer uses `portable_atomic_util::Arc<[u8]>` (cheap clone via
 # `portable-atomic` + a `critical-section` impl provided by the final binary)
 # instead of `bytes::Bytes`. Mutually exclusive with `alloc` / `std`.
 no-atomic = [
+  "http-semantics/no-atomic",
   "dep:portable-atomic",
   "dep:portable-atomic-util",
   "portable-atomic/critical-section",
@@ -49,6 +65,7 @@ test-no-panic = ["std"]
 test-no-panic-lie = ["test-no-panic"]
 
 [dependencies]
+http-semantics.workspace = true
 thiserror.workspace = true
 derive_more.workspace = true
 bytes = { workspace = true, optional = true }

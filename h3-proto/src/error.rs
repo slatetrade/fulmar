@@ -94,11 +94,11 @@ pub enum H3Error {
   #[error("H3_CLOSED_CRITICAL_STREAM")]
   ClosedCriticalStream,
   /// `H3_ID_ERROR` (0x0108): the peer used a stream id or push id it was not
-  /// permitted to. We never enable server push (we never send `MAX_PUSH_ID`, so
-  /// the max push id stays 0), so receiving a push unidirectional stream
-  /// (type 0x01) is this error. So is a GOAWAY whose identifier is larger than
-  /// the peer's previous one, or one from a server that is not a client-initiated
-  /// bidirectional stream ID (RFC 9114 §5.2 / §7.2.6).
+  /// permitted to: a push ID beyond `MAX_PUSH_ID`, or a push unidirectional
+  /// stream (type 0x01) on a client that enabled no server push. So is a GOAWAY
+  /// whose identifier is larger than the peer's previous one, or one from a server
+  /// that is not a client-initiated bidirectional stream ID (RFC 9114 §5.2 /
+  /// §7.2.6).
   #[error("H3_ID_ERROR")]
   IdError,
   /// `H3_REQUEST_REJECTED` (0x010b): the request was rejected without being
@@ -123,6 +123,11 @@ pub enum H3Error {
   /// (large enough for many settings plus GREASE).
   #[error("H3_EXCESSIVE_LOAD")]
   ExcessiveLoad,
+  /// `H3_DATAGRAM_ERROR` (0x33, RFC 9297 §2.1 / §5.3): an HTTP Datagram was
+  /// received when HTTP datagrams were not negotiated, exceeded the advertised
+  /// maximum datagram frame size, or carried a malformed Quarter Stream ID.
+  #[error("H3_DATAGRAM_ERROR")]
+  DatagramError,
   /// `QPACK_DECOMPRESSION_FAILED` (0x0200): a field-section decode failed.
   #[error("QPACK_DECOMPRESSION_FAILED")]
   QpackDecompressionFailed,
@@ -156,6 +161,7 @@ impl H3Error {
       Self::ClosedCriticalStream => 0x0104,
       Self::ExcessiveLoad => 0x0107,
       Self::IdError => 0x0108,
+      Self::DatagramError => 0x33,
       Self::QpackDecompressionFailed => 0x0200,
       Self::QpackEncoderStreamError => 0x0201,
       Self::QpackDecoderStreamError => 0x0202,
@@ -168,6 +174,10 @@ impl H3Error {
 #[non_exhaustive]
 pub enum Error {
   /// The tunnel is closed; no further payload can be sent.
+  ///
+  /// Also the answer of `Connection::handle_stream_fin` when the connection has
+  /// failed, or when the message on the stream can no longer be judged (the stream
+  /// was reset, found bad, rejected, cancelled, retired, or never provided).
   #[error("tunnel closed")]
   Closed,
   /// The outbound transmit queue is full; drain it with `poll_transmit` and retry.
@@ -196,6 +206,23 @@ pub enum Error {
   /// connection. Not terminal, and not retriable on this connection.
   #[error("connection is going away (GOAWAY); open new requests on a new connection")]
   GoingAway,
+  /// HTTP datagrams (RFC 9297 / RFC 9221) are not negotiated for sending on this
+  /// connection (the peer has not advertised both `SETTINGS_H3_DATAGRAM` enabled
+  /// and a non-zero QUIC `max_datagram_frame_size`).
+  #[error("HTTP datagrams are not negotiated on this connection")]
+  DatagramUnsupported,
+  /// The encoded HTTP datagram (Quarter Stream ID + payload) exceeds the peer's
+  /// advertised QUIC `max_datagram_frame_size`, or the caller's destination buffer
+  /// is too small.
+  #[error("HTTP datagram exceeds maximum datagram frame size")]
+  DatagramTooLarge,
+  /// The stream is currently blocked waiting for RFC 9204 QPACK encoder-stream
+  /// inserts, so `handle_stream` consumed no bytes, or `handle_stream_fin` did not
+  /// take the FIN. Leave the unread bytes (and the FIN) in QUIC's receive buffer and
+  /// retry once [`Event::StreamUnblocked`](crate::Event::StreamUnblocked) arrives for
+  /// this stream: the bytes first, then the FIN.
+  #[error("stream is blocked waiting for QPACK encoder-stream inserts")]
+  Blocked,
   /// A connection-level HTTP/3 protocol violation (terminal).
   #[error(transparent)]
   Protocol(#[from] H3Error),
@@ -229,6 +256,7 @@ mod tests {
     assert_eq!(H3Error::ClosedCriticalStream.code(), 0x0104);
     assert_eq!(H3Error::ExcessiveLoad.code(), 0x0107);
     assert_eq!(H3Error::IdError.code(), 0x0108);
+    assert_eq!(H3Error::DatagramError.code(), 0x33);
     assert_eq!(H3Error::QpackDecompressionFailed.code(), 0x0200);
     assert_eq!(H3Error::QpackEncoderStreamError.code(), 0x0201);
     assert_eq!(H3Error::QpackDecoderStreamError.code(), 0x0202);
