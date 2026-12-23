@@ -1913,11 +1913,343 @@ fn media_type_fused_singleton_bare_commas_and_precedence() {
   );
 }
 
+fn assert_param_item_eq(
+  lhs: Option<Result<(&[u8], ParamValue<'_>), ListError>>,
+  rhs: Option<Result<(&[u8], ParamValue<'_>), ListError>>,
+  ctx: &[u8],
+) {
+  match (lhs, rhs) {
+    (None, None) => {}
+    (Some(Err(a)), Some(Err(b))) => assert_eq!(a, b, "param err mismatch on {ctx:?}"),
+    (Some(Ok((na, va))), Some(Ok((nb, vb)))) => {
+      assert_eq!(na, nb, "param name mismatch on {ctx:?}");
+      match (va, vb) {
+        (ParamValue::None, ParamValue::None) => {}
+        (ParamValue::Token(a), ParamValue::Token(b)) => {
+          assert_eq!(a, b, "param token value mismatch on {ctx:?}");
+        }
+        (ParamValue::Quoted(a), ParamValue::Quoted(b)) => {
+          assert_eq!(a, b, "param quoted value mismatch on {ctx:?}");
+        }
+        _ => panic!("param value kind mismatch on {ctx:?}: {va:?} vs {vb:?}"),
+      }
+    }
+    _ => panic!("param item mismatch on {ctx:?}: {lhs:?} vs {rhs:?}"),
+  }
+}
+
+fn check_media_type_diff(v: &[u8]) -> (bool, bool) {
+  let used_fast = try_media_type_fast(v).is_some();
+  let fast = media_type(v);
+  let slow = media_type_slow(v);
+  match (fast, slow) {
+    (Err(fe), Err(se)) => {
+      assert_eq!(fe, se, "media_type error mismatch on {v:?}");
+      assert!(!used_fast, "fast path succeeded on slow error for {v:?}");
+      (false, used_fast)
+    }
+    (Ok(fm), Ok(sm)) => {
+      assert_eq!(fm.ty(), sm.ty, "media_type ty mismatch on {v:?}");
+      assert_eq!(
+        fm.subtype(),
+        sm.subtype,
+        "media_type subtype mismatch on {v:?}"
+      );
+      let mut fp = fm.params();
+      let mut sp = sm.params.iter();
+      loop {
+        let fi = fp.next();
+        let si = sp.next();
+        let done = fi.is_none() && si.is_none();
+        assert_param_item_eq(fi, si, v);
+        if done {
+          break;
+        }
+      }
+      (true, used_fast)
+    }
+    (Ok(_), Err(se)) => panic!("media_type accepted what slow refused ({se:?}) on {v:?}"),
+    (Err(fe), Ok(_)) => panic!("media_type refused ({fe:?}) what slow accepted on {v:?}"),
+  }
+}
+
+fn split_accept_lines<'a>(raw: &'a [u8], out: &mut [&'a [u8]; 32]) -> usize {
+  let mut count = 0usize;
+  let mut start = 0usize;
+  for (i, &b) in raw.iter().enumerate() {
+    if b == b'\n' && count + 1 < out.len() {
+      out[count] = &raw[start..i];
+      count += 1;
+      start = i + 1;
+    }
+  }
+  out[count] = &raw[start..];
+  count + 1
+}
+
+fn check_accept_diff(lines: &[&[u8]]) -> (u64, u64) {
+  let mut fast = accept(lines.iter().copied());
+  let mut slow_members = parameterised_list_raw(
+    lines.iter().copied(),
+    is_media_name,
+    MEDIA_PARAMETERS,
+    MEDIA_VALUELESS,
+  );
+  let ctx = lines.first().copied().unwrap_or_default();
+  let mut slow_done = false;
+  let mut ok_ranges = 0u64;
+  let mut err_ranges = 0u64;
+  loop {
+    let f_item = fast.next();
+    let s_item = if slow_done {
+      None
+    } else {
+      match slow_members.next() {
+        None => None,
+        Some(Ok(member)) => match range_from(member) {
+          Ok(range) => Some(Ok((range, member))),
+          Err(err) => {
+            slow_done = true;
+            Some(Err(err))
+          }
+        },
+        Some(Err(ListError::NotAToken)) => {
+          slow_done = true;
+          Some(Err(MediaError::NotAMediaType))
+        }
+        Some(Err(other)) => {
+          slow_done = true;
+          Some(Err(MediaError::from(other)))
+        }
+      }
+    };
+    match (f_item, s_item) {
+      (None, None) => break,
+      (Some(Err(fe)), Some(Err(se))) => {
+        assert_eq!(fe, se, "accept error mismatch on {lines:?}");
+        err_ranges += 1;
+      }
+      (Some(Ok(fr)), Some(Ok((sr, member)))) => {
+        assert_eq!(fr.ty(), sr.ty(), "accept ty mismatch on {lines:?}");
+        assert_eq!(
+          fr.subtype(),
+          sr.subtype(),
+          "accept subtype mismatch on {lines:?}"
+        );
+        assert_eq!(
+          fr.weight(),
+          sr.weight(),
+          "accept weight mismatch on {lines:?}"
+        );
+        let mut fp = fr.params();
+        let mut sp = sr.params();
+        let mut mp = member
+          .params()
+          .filter(|item| !matches!(item, Ok((name, _)) if name.eq_ignore_ascii_case(b"q")));
+        loop {
+          let fi = fp.next();
+          let si = sp.next();
+          let mi = mp.next();
+          let done = fi.is_none() && si.is_none() && mi.is_none();
+          assert_param_item_eq(fi, si, ctx);
+          assert_param_item_eq(fi, mi, ctx);
+          if done {
+            break;
+          }
+        }
+        ok_ranges += 1;
+      }
+      (Some(Ok(fr)), Some(Err(se))) => {
+        panic!("accept yielded Ok({fr:?}) while slow yielded Err({se:?}) on {lines:?}")
+      }
+      (Some(Err(fe)), Some(Ok((sr, _)))) => {
+        panic!("accept yielded Err({fe:?}) while slow yielded Ok({sr:?}) on {lines:?}")
+      }
+      (Some(fi), None) => {
+        panic!("accept yielded extra item {fi:?} after slow ended on {lines:?}")
+      }
+      (None, Some(_)) => {
+        panic!("accept ended early while slow still had an item on {lines:?}")
+      }
+    }
+  }
+  assert!(
+    fast.next().is_none(),
+    "accept did not stay fused on {lines:?}"
+  );
+  (ok_ranges, err_ranges)
+}
+
+fn diff_xorshift(state: &mut u64) -> u64 {
+  let mut x = *state;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  *state = x;
+  x
+}
+
+// Exhaustive differential check tying `media_type`'s inline fast paths
+// (`try_media_type_fast`, `try_media_params_rest`, `try_media_params_fast`,
+// `ParamIter` inline spans) directly to `media_type_slow` (`singleton_member`
+// + canonical `ParamIter`) over special-byte alphabets and prefixes covering
+// 0, 1, 2, and 3+ parameter positions and open quoted-strings.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn media_type_fast_matches_slow_over_exhaustive_corpus() {
+  const MT_CORE: &[u8] = b"a/;=,\" \\";
+  const MT_EXT: &[u8] = b"a/;=,\" \\\x01\x7f\tq";
+  const MT_SHORT: &[u8] = b"a/;=,\"\x01";
+  const MT_QUOTED: &[u8] = b"a\"\\,\x01\x7f\t\x80";
+  const PREFIXES: &[&[u8]] = &[b"", b"a/a;", b"a/a;a=\"", b"a/a;a=a;", b"a/a;b=c;d=e;"];
+  const MAX_CORE: usize = if cfg!(miri) { 2 } else { 5 };
+  const MAX_EXT: usize = if cfg!(miri) { 2 } else { 4 };
+  const MAX_SHORT: usize = if cfg!(miri) { 2 } else { 6 };
+  const MAX_QUOTED: usize = if cfg!(miri) { 2 } else { 5 };
+
+  let mut buf = [0u8; 32];
+  let mut total = 0u64;
+  let mut ok_count = 0u64;
+  let mut err_count = 0u64;
+  let mut fast_hits = 0u64;
+  let mut slow_hits = 0u64;
+
+  let mut run_suite = |prefix: &[u8], alphabet: &[u8], max_len: usize| {
+    let plen = prefix.len();
+    buf[..plen].copy_from_slice(prefix);
+    let base = alphabet.len() as u64;
+    for len in 0..=max_len {
+      let count = base.pow(len as u32);
+      for mut index in 0..count {
+        for slot in &mut buf[plen..plen + len] {
+          *slot = alphabet[(index % base) as usize];
+          index /= base;
+        }
+        let (is_ok, used_fast) = check_media_type_diff(&buf[..plen + len]);
+        total += 1;
+        if is_ok {
+          ok_count += 1;
+        } else {
+          err_count += 1;
+        }
+        if used_fast {
+          fast_hits += 1;
+        } else {
+          slow_hits += 1;
+        }
+      }
+    }
+  };
+
+  for &prefix in PREFIXES {
+    run_suite(prefix, MT_CORE, MAX_CORE);
+    run_suite(prefix, MT_EXT, MAX_EXT);
+  }
+  run_suite(b"a/a;", MT_SHORT, MAX_SHORT);
+  run_suite(b"a/a;a=\"", MT_QUOTED, MAX_QUOTED);
+
+  assert!(total > 0);
+  assert!(ok_count > 0 && err_count > 0);
+  assert!(fast_hits > 0 && slow_hits > 0);
+}
+
+// Exhaustive differential check tying `accept`'s single-pass fast path
+// (`try_accept_range_fast`, `MediaRangeParams`, `scan_validated_param_skip_q`)
+// to `ParameterisedList` + `range_from` and canonical `ListMember::params`
+// across both single-line and multi-line (`\n`-split) inputs.
+#[test]
+#[cfg_attr(miri, ignore = "corpus-sized")]
+fn accept_fast_matches_slow_over_exhaustive_corpus() {
+  const ACC_STRUCT: &[u8] = b"a/;=,\" \\\n";
+  const ACC_WEIGHT: &[u8] = b"qQ01.*=;, \"\\\n";
+  const ACC_EXT: &[u8] = b"a/;=,\" \\\x01\x7f\tq*\n";
+  const ACC_MULTI: &[u8] = b"a/;=,\"q0\n";
+  const ACC_RAND: &[u8] = b"ab*/;=,\" \\\x01\x7f\t\x80qQ0159.\n";
+
+  const STRUCT_PREFIXES: &[&[u8]] = &[b"", b"a/a;", b"a/a;a=\"", b"a/a;a=a;", b"a/a;b=c;d=e;"];
+  const WEIGHT_PREFIXES: &[&[u8]] = &[
+    b"a/a;q=",
+    b"*/*;Q=0",
+    b"a/a;q=1;",
+    b"a/a;b=c;d=e;q=",
+    b"a/a;a=1;q=0.5;b=2;",
+  ];
+  const EXT_PREFIXES: &[&[u8]] = &[b"", b"a/a;", b"a/a;q=", b"a/a;b=c;d=e;"];
+
+  const MAX_STRUCT: usize = if cfg!(miri) { 2 } else { 4 };
+  const MAX_WEIGHT: usize = if cfg!(miri) { 2 } else { 4 };
+  const MAX_EXT: usize = if cfg!(miri) { 2 } else { 3 };
+  const MAX_MULTI: usize = if cfg!(miri) { 2 } else { 5 };
+  const RAND_CASES: usize = if cfg!(miri) { 100 } else { 10_000 };
+
+  let mut buf = [0u8; 32];
+  let mut total = 0u64;
+  let mut ok_ranges = 0u64;
+  let mut err_ranges = 0u64;
+  let mut multi_line = 0u64;
+
+  let mut run_suite = |prefix: &[u8], alphabet: &[u8], max_len: usize| {
+    let plen = prefix.len();
+    buf[..plen].copy_from_slice(prefix);
+    let base = alphabet.len() as u64;
+    for len in 0..=max_len {
+      let count = base.pow(len as u32);
+      for mut index in 0..count {
+        for slot in &mut buf[plen..plen + len] {
+          *slot = alphabet[(index % base) as usize];
+          index /= base;
+        }
+        let mut line_slots: [&[u8]; 32] = [&[]; 32];
+        let nlines = split_accept_lines(&buf[..plen + len], &mut line_slots);
+        if nlines > 1 {
+          multi_line += 1;
+        }
+        let (ok, err) = check_accept_diff(&line_slots[..nlines]);
+        total += 1;
+        ok_ranges += ok;
+        err_ranges += err;
+      }
+    }
+  };
+
+  for &prefix in STRUCT_PREFIXES {
+    run_suite(prefix, ACC_STRUCT, MAX_STRUCT);
+  }
+  for &prefix in WEIGHT_PREFIXES {
+    run_suite(prefix, ACC_WEIGHT, MAX_WEIGHT);
+  }
+  for &prefix in EXT_PREFIXES {
+    run_suite(prefix, ACC_EXT, MAX_EXT);
+  }
+  run_suite(b"a/a;", ACC_MULTI, MAX_MULTI);
+
+  let mut state = 0x2026_1223_9110_8201u64;
+  for _ in 0..RAND_CASES {
+    let len = 6 + (diff_xorshift(&mut state) % 24) as usize;
+    for slot in &mut buf[..len] {
+      *slot = ACC_RAND[(diff_xorshift(&mut state) % ACC_RAND.len() as u64) as usize];
+    }
+    let mut line_slots: [&[u8]; 32] = [&[]; 32];
+    let nlines = split_accept_lines(&buf[..len], &mut line_slots);
+    if nlines > 1 {
+      multi_line += 1;
+    }
+    let (ok, err) = check_accept_diff(&line_slots[..nlines]);
+    total += 1;
+    ok_ranges += ok;
+    err_ranges += err;
+  }
+
+  assert!(total > 0);
+  assert!(ok_ranges > 0 && err_ranges > 0);
+  assert!(multi_line > 0);
+}
+
 /// Tests that collect into a `Vec`: gated to the tiers that have a heap, since
 /// the bare `no_std` tier has neither an allocator nor the `alloc as std` alias.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 mod heap {
-  use crate::media::*;
+  use crate::{grammar::ParamValue, media::*};
   use std::vec::Vec;
 
   #[test]
@@ -1953,6 +2285,157 @@ mod heap {
       assert_eq!(r.weight(), Weight(500), "{:?}", line);
       let names = r.params().map(|p| p.expect("ok").0).collect::<Vec<_>>();
       assert_eq!(names, [b"level".as_slice()], "{:?}", line);
+    }
+  }
+
+  #[test]
+  fn fast_inline_and_tail_params_preserve_order_and_edge_cases() {
+    // 0, 1, 2, 3, and 4 parameters on `media_type` including empty quotes,
+    // escapes, empty `;` slots, and `obs-text` inside a quoted value.
+    let mt = media_type(b"text/plain;; a=\"\"; b=\"x\\\"y\x80\"; c=three; d=four; ;")
+      .expect("valid media type");
+    assert_eq!((mt.ty(), mt.subtype()), ("text", "plain"));
+    let got: Vec<(&[u8], bool, &[u8])> = mt
+      .params()
+      .map(|p| match p.expect("ok") {
+        (n, ParamValue::Token(v)) => (n, false, v),
+        (n, ParamValue::Quoted(v)) => (n, true, v),
+        _ => panic!("unexpected ParamValue"),
+      })
+      .collect();
+    assert_eq!(
+      got,
+      [
+        (b"a".as_slice(), true, b"".as_slice()),
+        (b"b".as_slice(), true, b"x\\\"y\x80".as_slice()),
+        (b"c".as_slice(), false, b"three".as_slice()),
+        (b"d".as_slice(), false, b"four".as_slice()),
+      ]
+    );
+
+    // Mixed `q` before, between, and after 3+ non-`q` params in `accept`,
+    // plus `obs-text` on the same Accept line (falls back from line-wide UTF-8).
+    let line = b"text/html; a=1; q=0.2; b=\"x,y\x80\"; c=3; Q=0.75; d=4, \
+      application/json; q=0.; v=1, \
+      */*; q=1.000";
+    let ranges: Vec<_> = accept([line.as_slice()])
+      .map(|r| r.expect("valid range"))
+      .collect();
+    assert_eq!(ranges.len(), 3);
+    assert_eq!(
+      (ranges[0].ty(), ranges[0].subtype()),
+      (Some("text"), Some("html"))
+    );
+    assert_eq!(ranges[0].weight(), Weight(750));
+    let p0: Vec<&[u8]> = ranges[0].params().map(|p| p.expect("ok").0).collect();
+    assert_eq!(
+      p0,
+      [
+        b"a".as_slice(),
+        b"b".as_slice(),
+        b"c".as_slice(),
+        b"d".as_slice()
+      ]
+    );
+    assert_eq!(ranges[1].weight(), Weight::ZERO);
+    let p1: Vec<&[u8]> = ranges[1].params().map(|p| p.expect("ok").0).collect();
+    assert_eq!(p1, [b"v".as_slice()]);
+    assert_eq!((ranges[2].ty(), ranges[2].subtype()), (None, None));
+    assert_eq!(ranges[2].weight(), Weight::ONE);
+    assert_eq!(ranges[2].params().count(), 0);
+
+    // Inline first-parameter fast path into `try_media_params_rest` (2+ params
+    // and trailing `;`) as well as empty `;` with trailing OWS.
+    let multi = media_type(b"text/plain; a=1; b=\"two\"; c=3; d=4;").expect("valid multi");
+    let multi_names: Vec<&[u8]> = multi.params().map(|p| p.expect("ok").0).collect();
+    assert_eq!(
+      multi_names,
+      [
+        b"a".as_slice(),
+        b"b".as_slice(),
+        b"c".as_slice(),
+        b"d".as_slice()
+      ]
+    );
+    assert_eq!(
+      media_type(b"text/plain; a=1;")
+        .expect("trailing semi")
+        .params()
+        .count(),
+      1
+    );
+    assert_eq!(
+      media_type(b"text/plain;  ")
+        .expect("empty semi ows")
+        .params()
+        .count(),
+      0
+    );
+
+    // Slow-path `range_from` (triggered by quoted `q="0.6"`) uses unindexed
+    // `MediaRangeParams` + `scan_validated_param_skip_q` and must still skip
+    // quoted `q` while preserving order of surrounding parameters.
+    let quoted_q = accept([b"text/html; a=1; q=\"0.6\"; b=\"two\"".as_slice()])
+      .next()
+      .expect("one range")
+      .expect("valid range");
+    assert_eq!(quoted_q.weight(), Weight(600));
+    let qp: Vec<(&[u8], bool, &[u8])> = quoted_q
+      .params()
+      .map(|p| match p.expect("ok") {
+        (n, ParamValue::Token(v)) => (n, false, v),
+        (n, ParamValue::Quoted(v)) => (n, true, v),
+        _ => panic!("unexpected ParamValue"),
+      })
+      .collect();
+    assert_eq!(
+      qp,
+      [
+        (b"a".as_slice(), false, b"1".as_slice()),
+        (b"b".as_slice(), true, b"two".as_slice()),
+      ]
+    );
+
+    // Parameter slice longer than `FAST_MAX_LEN` (> 65534 bytes) falls back
+    // cleanly from inline `u16` spans without truncating or panicking.
+    let mut huge = Vec::with_capacity(70_000);
+    huge.extend_from_slice(b"text/plain; a=\"");
+    huge.resize(huge.len() + 66_000, b'x');
+    huge.extend_from_slice(b"\"; b=end");
+    let big_mt = media_type(&huge).expect("valid huge media type");
+    let big_params: Vec<(&[u8], usize)> = big_mt
+      .params()
+      .map(|p| match p.expect("ok") {
+        (n, ParamValue::Quoted(v)) | (n, ParamValue::Token(v)) => (n, v.len()),
+        _ => panic!("unexpected ParamValue"),
+      })
+      .collect();
+    assert_eq!(
+      big_params,
+      [(b"a".as_slice(), 66_000), (b"b".as_slice(), 3)]
+    );
+  }
+
+  #[test]
+  #[cfg_attr(
+    miri,
+    ignore = "65 KiB boundary sweep is covered natively and exercises no unsafe code"
+  )]
+  fn fast_max_len_edges_match_slow_for_media_type_and_accept() {
+    let limit = crate::grammar::FAST_MAX_LEN;
+    for param_len in (limit - 4)..=(limit + 4) {
+      // Three non-q parameters plus a q weight crossing the `FAST_MAX_LEN` u16 span edge.
+      let mut buf = Vec::with_capacity(param_len + 32);
+      buf.extend_from_slice(b"text/plain;a=\"");
+      let fill = param_len.saturating_sub(b"a=\"\";b=c;q=0.5;d=e".len());
+      buf.resize(buf.len() + fill, b'x');
+      buf.extend_from_slice(b"\";b=c;q=0.5;d=e");
+
+      let (is_ok, _) = super::check_media_type_diff(&buf);
+      assert!(is_ok, "expected valid media_type at param_len={param_len}");
+
+      let (ok_ranges, err_ranges) = super::check_accept_diff(&[buf.as_slice()]);
+      assert_eq!((ok_ranges, err_ranges), (1, 0), "param_len={param_len}");
     }
   }
 }
