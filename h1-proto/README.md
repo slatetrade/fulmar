@@ -675,6 +675,69 @@ if let Some(head) = parse_request_head_into(wire, &mut slots, ParseOptions::stri
   `head.framing()` without re-parsing. Every `HeaderField::name()` is a
   validated `&str` `token`.
 
+### Stateless chunked body and trailer parsing
+
+When `head.framing()` returns `BodyFraming::Chunked`, decode chunked
+bodies without a `Connection` using either `parse_chunk(input, max_data)` (when
+each chunk fits in your buffer) or `parse_chunk_size` + `parse_chunk_data_end`
+(for multi-slice streaming chunks), followed by `parse_chunk_trailers_into`:
+
+```rust
+use h1_proto::{HeaderSlots, ParsedChunk, parse_chunk, parse_chunk_trailers_into};
+
+# fn main() -> Result<(), h1_proto::H1Error> {
+let wire = b"5\r\nhello\r\n0\r\nX-Checksum: ok\r\n\r\n";
+let mut at = 0usize;
+let mut body = Vec::new();
+
+loop {
+  match parse_chunk(&wire[at..], 64 * 1024)? {
+    Some(ParsedChunk::Data(chunk)) => {
+      body.extend_from_slice(chunk.data());
+      at += chunk.consumed();
+    }
+    Some(ParsedChunk::Last(last)) => {
+      at += last.consumed();
+      break;
+    }
+    // Incomplete: read more, then call `parse_chunk` at `at` again.
+    None => return Ok(()),
+  }
+}
+
+let mut slots = HeaderSlots::<16>::new();
+let Some(trailers) = parse_chunk_trailers_into(&wire[at..], &mut slots)? else {
+  // Incomplete: read more, then call the trailer parser at `at` again.
+  return Ok(());
+};
+assert_eq!(trailers.header("x-checksum"), Some(b"ok".as_slice()));
+at += trailers.consumed();
+assert_eq!(body, b"hello");
+assert_eq!(at, wire.len());
+# Ok(())
+# }
+```
+
+- **Streaming callers of `parse_chunk_size` MUST call `parse_chunk_data_end`:**
+  after reading `parsed.size()` octets of `chunk-data`, validate and consume
+  the mandatory trailing CRLF with `parse_chunk_data_end` before reading the
+  next chunk-size line.
+- **Limits enforced:** `parse_chunk_size` and `parse_chunk` enforce the
+  272-byte size-line cap and 256-byte `chunk-ext` cap on data chunks and
+  `last-chunk` alike; `parse_chunk(input, max_data)` additionally rejects any
+  chunk announcing more than `max_data` (or `usize::MAX`) immediately on its
+  size line with `H1Error::ChunkTooLarge(max_data)` (suggested status `413`);
+  `parse_chunk_trailers_into` enforces `MAX_HEAD_BYTES` (16 KiB) and
+  `MAX_HEADERS.min(N)` (at most 64 fields).
+- **Call the trailer parser again only once the closing empty line has arrived,
+  or `MAX_HEAD_BYTES` octets have, whichever comes first.** Each call scans from
+  byte 0 of `input`, and a section that never closes is refused only by a call
+  that sees that many.
+- **One limit of `Connection` is missing:** the budget for all chunk-size lines
+  of a body together (`Limits::max_chunk_framing_bytes`), without which a
+  one-octet chunk may cost 277 octets of wire. To keep it, charge each chunk's
+  `consumed()`, less its data and the CRLF after it, to a budget of your own.
+
 ## Tiers
 
 | Cargo features | Heap | Target example |
@@ -701,17 +764,19 @@ two recipients that resolve it differently.
   guess: `Transfer-Encoding` beside `Content-Length`, differing `Content-Length`
   values, `chunked` that is not the final coding in a request.
 - Every protocol-violation error carries a byte offset (`MalformedDetail`) and,
-  where a server would answer, a `SuggestedStatus` (400 / 414 / 431 / 501 / 505).
+  where a server would answer, a `SuggestedStatus` (400 / 413 / 414 / 431 / 501 /
+  505).
 - A [`no-panic`] link-time test (`tests/no_panic.rs`) proves the hot leaf and
-  stateless head primitives, through `#[no_panic]` shims, compile to panic-free
-  code in release: the head-end scanner, the SWAR field-value validator,
-  `parse_request_head_into` and `parse_response_head_into`, the request-line,
-  status-line, `Target` parts /
-  `target_uri`, and chunk-size parsers, the FNV-1a head digest, the inbound
-  body budget's four leaves, `OwnedHead::view` together with the `header` walk
-  over the view it rebuilds, the server mode edge `into_tunnel_with`, run with
-  a trivial step, `head_is_current`, and `send_body_framing`, which has one
-  shim for each role that compiles it. The
+  stateless head and chunked primitives, through `#[no_panic]` shims, compile
+  to panic-free code in release: the head-end scanner, the SWAR field-value
+  validator, `parse_request_head_into` and `parse_response_head_into`,
+  `parse_chunk_size`, `parse_chunk_data_end`, `parse_chunk`, and
+  `parse_chunk_trailers_into`, the request-line, status-line, `Target` parts /
+  `target_uri`, and internal chunk-size leaf parsers, the FNV-1a head digest,
+  the inbound body budget's four leaves, `OwnedHead::view` together with the
+  `header` walk over the view it rebuilds, the server mode edge
+  `into_tunnel_with`, run with a trivial step, `head_is_current`, and
+  `send_body_framing`, which has one shim for each role that compiles it. The
   §5.6.6 parameterised-list walk, the §12.4.2 `qvalue` reader and the
   §12.5.1 weight selection are proved in `http-semantics/tests/no_panic.rs`,
   beside the code they cover. `OwnedHead::from` and `OwnedHead::clone` are
