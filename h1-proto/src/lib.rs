@@ -101,8 +101,10 @@ pub use event::{Event, ExchangeId, Item, Items, StartLine};
 // `target_uri` sit beside `Target`, since they are the RFC 9112 §3.3 rule over
 // it that a server routes with.
 pub use head::{
-  FieldsIter, HeadView, Headers, MAX_HEAD_BYTES, MAX_HEADERS, RequestLine, StatusLine, Target,
-  TargetUri, Version, target_uri,
+  FieldsIter, HeadView, HeaderField, HeaderSlots, Headers, MAX_HEAD_BYTES, MAX_HEADERS,
+  ParseOptions, ParsedHeaders, ParsedRequestHead, ParsedResponseHead, RequestLine, ResponseContext,
+  StatusLine, Target, TargetUri, Version, parse_request_head_into, parse_response_head_into,
+  target_uri,
 };
 cfg_heap! {
   pub use head::OwnedHead;
@@ -111,13 +113,7 @@ pub use media::{
   MAX_TRACKED_PARAMS, MediaError, MediaRange, MediaType, Weight, accept, media_type, weight_for,
   weight_for_with,
 };
-// `validate::BodyFraming` is deliberately NOT re-exported here. It is the
-// receive side's own RFC 9112 §6.3 decision, and no public signature hands one
-// out or takes one: a driver states its outbound framing with `BodyPlan` and
-// reads the inbound message off the items the connection yields. It stays
-// nameable at `validate::BodyFraming` for a reader following the module docs,
-// and promoting it to the root is a non-breaking change on the day a public
-// signature needs it.
+pub use validate::BodyFraming;
 
 /// Leaf-path forwarders for the `no-panic` link-time test. Gated behind
 /// `test-no-panic`, doc-hidden, and exempt from semver.
@@ -136,6 +132,12 @@ pub mod __no_panic_internals;
 #[doc(hidden)]
 #[path = "differential.rs"]
 pub mod __differential;
+
+/// Reference scanner oracle forwarders for coverage-guided fuzz targets.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+#[path = "fuzz_oracle.rs"]
+pub mod __fuzz_oracle;
 
 // Test-only: the fixed-buffer formatter the `Debug` redaction tests share. It
 // allocates nothing, so those tests run on the bare `no_std` tier as well.

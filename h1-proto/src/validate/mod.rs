@@ -28,7 +28,10 @@ use crate::{
     QuotedScan, eq_ignore_ascii, is_valid_authority, list_elements, scan_quoted,
     scan_quoted_after_join, skip_ows, token_end,
   },
-  head::{HeadView, RequestLine, StatusLine, Target, Version},
+  head::{
+    HeadView, RequestLine, StatusLine, Target, Version,
+    scan::{FieldSpan, KeyFields},
+  },
 };
 
 /// How the message body is delimited. RFC 9112 §6.3, branch for branch.
@@ -162,16 +165,46 @@ pub(crate) fn validate_request(
   rl: &RequestLine<'_>,
   v: &HeadView<'_>,
 ) -> Result<(BodyFraming, HeadDirectives), H1Error> {
-  check_target_method(rl)?;
-  check_host(rl.version, v)?;
-  let framing = request_framing(rl.version, v)?;
+  validate_request_with(
+    rl,
+    v.start_line_bytes().len(),
+    v.key_fields(),
+    |span| v.key_value(span),
+    || v.header_all("transfer-encoding"),
+    || v.header_all("content-length"),
+  )
+}
 
-  let mut directives = connection_directives(rl.version, v);
+/// Shared implementation of [`validate_request`] accepting caller-supplied
+/// key-field lookup and repeated-field iterators so span-indexed parsers avoid
+/// re-scanning the wire block when framing fields repeat.
+pub(crate) fn validate_request_with<'a, TeIter, ClIter>(
+  rl: &RequestLine<'_>,
+  start_line_len: usize,
+  key: &KeyFields,
+  key_value: impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_te: impl FnOnce() -> TeIter,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<(BodyFraming, HeadDirectives), H1Error>
+where
+  TeIter: Iterator<Item = &'a [u8]>,
+  ClIter: Iterator<Item = &'a [u8]>,
+{
+  check_target_method(rl)?;
+  check_host(
+    rl.version,
+    start_line_len,
+    key,
+    key.host.and_then(&key_value),
+  )?;
+  let framing = request_framing(rl.version, key, &key_value, repeated_te, repeated_cl)?;
+
+  let mut directives = connection_directives_key(rl.version, key);
   // DERIVED here, from a value the scan has finished accumulating — the
   // accumulator carries provisional facts and the malformed verdict across
   // every field line and across §5.2's join, and this is the first point at
   // which the whole combined value is known to be complete.
-  let expect = v.key_fields().expect;
+  let expect = key.expect;
   if !is_http_10(rl.version) {
     directives.expect_continue = expect.expects_continue();
   }
@@ -249,12 +282,45 @@ pub(crate) fn validate_response(
   req_method_head: bool,
   req_connect: bool,
 ) -> Result<(BodyFraming, HeadDirectives), H1Error> {
-  // Every condemnation of the head, first and in one place — see
-  // `check_response_head`. What is left below is the CHOICE of framing, which
-  // only a mode that frames bodies has to make.
-  check_response_head(sl, v, req_method_head, req_connect)?;
+  validate_response_with(
+    sl,
+    v.key_fields(),
+    req_method_head,
+    req_connect,
+    |span| v.key_value(span),
+    || v.header_all("transfer-encoding"),
+    || v.header_all("content-length"),
+  )
+}
 
-  let key = v.key_fields();
+/// Shared implementation of [`validate_response`] accepting caller-supplied
+/// key-field lookup and repeated-field iterators so span-indexed parsers avoid
+/// re-scanning the wire block and compute framing once.
+pub(crate) fn validate_response_with<'a, TeIter, ClIter>(
+  sl: &StatusLine<'_>,
+  key: &KeyFields,
+  req_method_head: bool,
+  req_connect: bool,
+  key_value: impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_te: impl FnOnce() -> TeIter,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<(BodyFraming, HeadDirectives), H1Error>
+where
+  TeIter: Iterator<Item = &'a [u8]>,
+  ClIter: Iterator<Item = &'a [u8]>,
+{
+  // Every condemnation of the head, first and in one place — see
+  // `check_response_head`. Returning the parsed `Content-Length` avoids
+  // parsing the same field a second time when choosing framing below.
+  let parsed_cl = check_response_head_with(
+    sl,
+    key,
+    req_method_head,
+    req_connect,
+    &key_value,
+    repeated_cl,
+  )?;
+
   let framing = if bodiless_response(sl.code, req_method_head, req_connect) {
     // Items 1-2, before any framing field is consulted.
     BodyFraming::None
@@ -262,23 +328,21 @@ pub(crate) fn validate_response(
     // Item 4, which asks only whether the list DELIMITS the body — not whether
     // this core can decode what the delimited octets carry. The pair item 3
     // condemns was refused above, so a `Content-Length` cannot be here too.
-    if codings(v).delimits() {
+    if codings_with(key, &key_value, repeated_te).delimits() {
       BodyFraming::Chunked
     } else {
       BodyFraming::ReadToClose
     }
-  } else if key.content_length_count > 0 {
-    // Items 5-6. `check_response_head` already proved this parses and agrees, so
-    // the `?` here cannot fire; it is written as the same call rather than an
-    // unwrap so the two can never read the field differently.
-    BodyFraming::ContentLength(content_length(v)?)
+  } else if let Some(len) = parsed_cl {
+    // Items 5-6: already parsed and verified in `check_response_head_with`.
+    BodyFraming::ContentLength(len)
   } else {
     BodyFraming::ReadToClose
   };
 
   // `Expect` is a request field (RFC 9110 §10.1.1), so its two directives stay
   // false here however a response spelled it.
-  Ok((framing, connection_directives(sl.version, v)))
+  Ok((framing, connection_directives_key(sl.version, key)))
 }
 
 /// RFC 9112 §6.3 items 1-2: the responses framed by the head alone. Item 1 is
@@ -327,7 +391,31 @@ pub(crate) fn check_response_head(
   req_method_head: bool,
   req_connect: bool,
 ) -> Result<(), H1Error> {
-  let key = v.key_fields();
+  check_response_head_with(
+    sl,
+    v.key_fields(),
+    req_method_head,
+    req_connect,
+    |span| v.key_value(span),
+    || v.header_all("content-length"),
+  )
+  .map(|_| ())
+}
+
+/// Shared implementation of [`check_response_head`] accepting caller-supplied
+/// key-field lookup and a repeated `Content-Length` iterator so span-indexed
+/// parsers avoid re-scanning the wire block.
+pub(crate) fn check_response_head_with<'a, ClIter>(
+  sl: &StatusLine<'_>,
+  key: &KeyFields,
+  req_method_head: bool,
+  req_connect: bool,
+  key_value: impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<Option<u64>, H1Error>
+where
+  ClIter: Iterator<Item = &'a [u8]>,
+{
   let has_te = key.transfer_encoding_count > 0;
   let has_cl = key.content_length_count > 0;
 
@@ -340,10 +428,10 @@ pub(crate) fn check_response_head(
   // Items 1-2: bodiless whatever the fields say, so the fields below are ones a
   // recipient ignores rather than ones that condemn the message.
   if bodiless_response(sl.code, req_method_head, req_connect) {
-    return Ok(());
+    return Ok(None);
   }
-  // Item 3, whose request twin is in `request_framing`: one rule, one constant,
-  // and neither direction resolves the pair by ignoring a field.
+  // Item 3, whose request twin is in `request_framing`: one rule, one
+  // constant, and neither direction resolves the pair by ignoring a field.
   if has_te && has_cl {
     return Err(H1Error::Framing(TE_WITH_CONTENT_LENGTH));
   }
@@ -351,9 +439,9 @@ pub(crate) fn check_response_head(
   // length this recipient cannot read is one the next recipient may read
   // differently (§11.1).
   if has_cl {
-    content_length(v)?;
+    return Ok(Some(content_length(key, &key_value, repeated_cl)?));
   }
-  Ok(())
+  Ok(None)
 }
 
 /// Checked decimal parse of ONE `Content-Length` value: RFC 9110 §8.6 spells it
@@ -374,16 +462,34 @@ pub(crate) fn check_response_head(
 ///
 /// [`H1Error::Framing`] when the value is not `1*DIGIT`, or when it exceeds
 /// `u64::MAX` — an overflow is a framing error rather than a wrapped length.
+#[inline]
 pub fn parse_content_length(v: &[u8]) -> Result<u64, H1Error> {
-  if v.is_empty() || !v.iter().all(|b| b.is_ascii_digit()) {
+  if v.is_empty() {
     return Err(H1Error::Framing("Content-Length is not 1*DIGIT"));
   }
-  // All-ASCII-digits, so the borrow cannot fail and the parse can only fail by
-  // overflowing the u64 the core frames with.
-  core::str::from_utf8(v)
-    .ok()
-    .and_then(|digits| digits.parse::<u64>().ok())
-    .ok_or(H1Error::Framing("Content-Length exceeds u64"))
+  let mut acc = 0u64;
+  let mut overflow = false;
+  for &b in v {
+    let Some(digit) = b.checked_sub(b'0') else {
+      return Err(H1Error::Framing("Content-Length is not 1*DIGIT"));
+    };
+    if digit > 9 {
+      return Err(H1Error::Framing("Content-Length is not 1*DIGIT"));
+    }
+    if !overflow {
+      match acc
+        .checked_mul(10)
+        .and_then(|n| n.checked_add(u64::from(digit)))
+      {
+        Some(next) => acc = next,
+        None => overflow = true,
+      }
+    }
+  }
+  if overflow {
+    return Err(H1Error::Framing("Content-Length exceeds u64"));
+  }
+  Ok(acc)
 }
 
 /// RFC 9112 §6.1: chunked postdates HTTP/1.0, and a message from a 1.0 peer
@@ -478,8 +584,11 @@ pub(crate) fn target_method_fault(method: &str, target: &Target<'_>) -> Option<&
 /// whitespace no part of the value) — the scan trims what it records, and the
 /// send side trims what a caller supplied, because that is what the recipient
 /// will read.
+#[inline]
 pub(crate) fn host_value_is_valid(value: &[u8]) -> bool {
-  value.is_empty() || core::str::from_utf8(value).is_ok_and(is_valid_authority)
+  value.is_empty()
+    || crate::head::swar::is_simple_host_authority(value)
+    || core::str::from_utf8(value).is_ok_and(is_valid_authority)
 }
 
 /// RFC 9112 §3.2: at most one `Host` field line, whose value is a valid
@@ -497,8 +606,12 @@ pub(crate) fn host_value_is_valid(value: &[u8]) -> bool {
 /// no authority component MUST send `Host` with an empty field value, and the
 /// authority grammar is non-empty-strict, so testing it first would reject a
 /// conformant request. Only a NON-empty value is put to the grammar.
-fn check_host(version: Version, v: &HeadView<'_>) -> Result<(), H1Error> {
-  let key = v.key_fields();
+fn check_host(
+  version: Version,
+  start_line_len: usize,
+  key: &KeyFields,
+  host_value: Option<&[u8]>,
+) -> Result<(), H1Error> {
   let Some(span) = key.host else {
     if is_http_10(version) {
       return Ok(());
@@ -506,7 +619,7 @@ fn check_host(version: Version, v: &HeadView<'_>) -> Result<(), H1Error> {
     // Where the missing field belongs: the first byte past the request-line is
     // where the field section starts.
     return Err(malformed(
-      v.start_line_bytes().len(),
+      start_line_len,
       "HTTP/1.1 request has no Host field",
     ));
   };
@@ -515,10 +628,10 @@ fn check_host(version: Version, v: &HeadView<'_>) -> Result<(), H1Error> {
   if key.host_count > 1 {
     return Err(malformed(span.value_at(), "more than one Host field line"));
   }
-  // A span that does not resolve cannot happen for a view over the block it was
-  // scanned from; it is answered as an invalid value rather than as the empty
-  // one, which is the legal case.
-  let Some(value) = v.key_value(span) else {
+  // A span that does not resolve cannot happen for a block it was scanned from;
+  // it is answered as an invalid value rather than as the empty one, which is
+  // the legal case.
+  let Some(value) = host_value else {
     return Err(malformed(span.value_at(), "invalid Host field value"));
   };
   if !host_value_is_valid(value) {
@@ -529,8 +642,17 @@ fn check_host(version: Version, v: &HeadView<'_>) -> Result<(), H1Error> {
 
 /// The RFC 9112 §6.3 framing decision for a request: items 3-4 (`chunked`),
 /// items 5-6 (`Content-Length`), then item 7 (no body).
-fn request_framing(version: Version, v: &HeadView<'_>) -> Result<BodyFraming, H1Error> {
-  let key = v.key_fields();
+fn request_framing<'a, TeIter, ClIter>(
+  version: Version,
+  key: &KeyFields,
+  key_value: &impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_te: impl FnOnce() -> TeIter,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<BodyFraming, H1Error>
+where
+  TeIter: Iterator<Item = &'a [u8]>,
+  ClIter: Iterator<Item = &'a [u8]>,
+{
   let has_te = key.transfer_encoding_count > 0;
   let has_cl = key.content_length_count > 0;
 
@@ -543,7 +665,7 @@ fn request_framing(version: Version, v: &HeadView<'_>) -> Result<BodyFraming, H1
     if has_cl {
       return Err(H1Error::Framing(TE_WITH_CONTENT_LENGTH));
     }
-    return match codings(v) {
+    return match codings_with(key, key_value, repeated_te) {
       Codings::Chunked => Ok(BodyFraming::Chunked),
       Codings::NotFramed(what) => Err(H1Error::Framing(what)),
       Codings::ChunkedUndecodable(what) | Codings::Undecodable(what) => {
@@ -552,7 +674,11 @@ fn request_framing(version: Version, v: &HeadView<'_>) -> Result<BodyFraming, H1
     };
   }
   if has_cl {
-    return Ok(BodyFraming::ContentLength(content_length(v)?));
+    return Ok(BodyFraming::ContentLength(content_length(
+      key,
+      key_value,
+      repeated_cl,
+    )?));
   }
   // Item 7, and the note under item 8: a request is never close-delimited.
   Ok(BodyFraming::None)
@@ -583,7 +709,12 @@ fn request_framing(version: Version, v: &HeadView<'_>) -> Result<BodyFraming, H1
 /// conservative reading [`ends_persistence`] takes and for the same reason — we
 /// cannot know what the peer asked for, and a takeover is not a place to guess.
 pub(crate) fn has_close_option(v: &HeadView<'_>) -> bool {
-  let key = v.key_fields();
+  has_close_option_key(v.key_fields())
+}
+
+/// Key-field predicate backing [`has_close_option`] so callers holding a
+/// [`KeyFields`] directly do not need to construct a [`HeadView`].
+pub(crate) const fn has_close_option_key(key: &KeyFields) -> bool {
   key.connection_malformed || key.connection_close
 }
 
@@ -632,7 +763,11 @@ pub(crate) fn has_close_option(v: &HeadView<'_>) -> bool {
 /// design. Write the qualified form on an assertive sentence when the
 /// distinction from [`has_close_option`] matters enough to be checked.
 pub(crate) fn ends_persistence(version: Version, v: &HeadView<'_>) -> bool {
-  let key = v.key_fields();
+  ends_persistence_key(version, v.key_fields())
+}
+
+/// Key-field predicate backing [`ends_persistence`].
+fn ends_persistence_key(version: Version, key: &KeyFields) -> bool {
   // A `Connection` this recipient could not parse ends persistence, and that is
   // the conservative reading rather than a new error class. We cannot know what
   // the peer asked for, and this crate already answers that question the same
@@ -645,12 +780,12 @@ pub(crate) fn ends_persistence(version: Version, v: &HeadView<'_>) -> bool {
     || (is_http_10(version) && !key.connection_keep_alive)
 }
 
-/// The version-aware connection facts both roles share.
-fn connection_directives(version: Version, v: &HeadView<'_>) -> HeadDirectives {
-  let key = v.key_fields();
+/// Key-field helper computing the version-aware connection facts both roles
+/// share.
+fn connection_directives_key(version: Version, key: &KeyFields) -> HeadDirectives {
   let ten = is_http_10(version);
   HeadDirectives {
-    close: ends_persistence(version, v),
+    close: ends_persistence_key(version, key),
     // RFC 9110 §7.8: a sender of `Upgrade` MUST also send the `upgrade`
     // connection option, and a server MUST ignore an `Upgrade` field in an
     // HTTP/1.0 request.
@@ -711,17 +846,18 @@ impl Codings {
 
 /// Classifies a message's `Transfer-Encoding`, reading the repeated field lines
 /// only when the peer actually sent more than one.
-fn codings(v: &HeadView<'_>) -> Codings {
-  let key = v.key_fields();
+fn codings_with<'a, TeIter>(
+  key: &KeyFields,
+  key_value: &impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_te: impl FnOnce() -> TeIter,
+) -> Codings
+where
+  TeIter: Iterator<Item = &'a [u8]>,
+{
   if key.transfer_encoding_count > 1 {
-    classify_codings(v.header_all("transfer-encoding"))
+    classify_codings(repeated_te())
   } else {
-    classify_codings(
-      key
-        .transfer_encoding
-        .and_then(|s| v.key_value(s))
-        .into_iter(),
-    )
+    classify_codings(key.transfer_encoding.and_then(key_value).into_iter())
   }
 }
 
@@ -1094,12 +1230,18 @@ fn classify_codings<'a>(values: impl Iterator<Item = &'a [u8]>) -> Codings {
 
 /// The `Content-Length` a message is framed by, reading the repeated field
 /// lines only when the peer actually sent more than one.
-fn content_length(v: &HeadView<'_>) -> Result<u64, H1Error> {
-  let key = v.key_fields();
+fn content_length<'a, ClIter>(
+  key: &KeyFields,
+  key_value: &impl Fn(FieldSpan) -> Option<&'a [u8]>,
+  repeated_cl: impl FnOnce() -> ClIter,
+) -> Result<u64, H1Error>
+where
+  ClIter: Iterator<Item = &'a [u8]>,
+{
   if key.content_length_count > 1 {
-    fold_content_length(v.header_all("content-length"))
+    fold_content_length(repeated_cl())
   } else {
-    fold_content_length(key.content_length.and_then(|s| v.key_value(s)).into_iter())
+    fold_content_length(key.content_length.and_then(key_value).into_iter())
   }
 }
 
