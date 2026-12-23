@@ -793,7 +793,7 @@ fn fold_connection_options(key: &mut KeyFields, value: &[u8]) {
 
 /// The six inbound key field names dispatched by byte length in
 /// [`record_key_field`].
-const INBOUND_KEY_FIELDS: &[&str] = &[
+pub(super) const INBOUND_KEY_FIELDS: &[&str] = &[
   "host",
   "expect",
   "upgrade",

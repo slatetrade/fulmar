@@ -165,10 +165,12 @@ pub(crate) fn validate_request(
   rl: &RequestLine<'_>,
   v: &HeadView<'_>,
 ) -> Result<(BodyFraming, HeadDirectives), H1Error> {
+  check_target_method(rl)?;
   validate_request_with(
-    rl,
+    rl.version,
     v.start_line_bytes().len(),
     v.key_fields(),
+    false,
     |span| v.key_value(span),
     || v.header_all("transfer-encoding"),
     || v.header_all("content-length"),
@@ -177,11 +179,20 @@ pub(crate) fn validate_request(
 
 /// Shared implementation of [`validate_request`] accepting caller-supplied
 /// key-field lookup and repeated-field iterators so span-indexed parsers avoid
-/// re-scanning the wire block when framing fields repeat.
+/// re-scanning the wire block when framing fields repeat. The request line's own
+/// rule, [`check_target_method`], comes before it.
+///
+/// `host_is_plain` says that the caller has found the one `Host` value valid
+/// already, so that no byte of it is read twice.
+///
+/// Inlined by order. The exact path and the index call it with the same closures,
+/// and a function with two callers stays a call, here one with a dozen arguments.
+#[inline(always)]
 pub(crate) fn validate_request_with<'a, TeIter, ClIter>(
-  rl: &RequestLine<'_>,
+  version: Version,
   start_line_len: usize,
   key: &KeyFields,
+  host_is_plain: bool,
   key_value: impl Fn(FieldSpan) -> Option<&'a [u8]>,
   repeated_te: impl FnOnce() -> TeIter,
   repeated_cl: impl FnOnce() -> ClIter,
@@ -190,22 +201,22 @@ where
   TeIter: Iterator<Item = &'a [u8]>,
   ClIter: Iterator<Item = &'a [u8]>,
 {
-  check_target_method(rl)?;
   check_host(
-    rl.version,
+    version,
     start_line_len,
     key,
+    host_is_plain,
     key.host.and_then(&key_value),
   )?;
-  let framing = request_framing(rl.version, key, &key_value, repeated_te, repeated_cl)?;
+  let framing = request_framing(version, key, &key_value, repeated_te, repeated_cl)?;
 
-  let mut directives = connection_directives_key(rl.version, key);
+  let mut directives = connection_directives_key(version, key);
   // DERIVED here, from a value the scan has finished accumulating — the
   // accumulator carries provisional facts and the malformed verdict across
   // every field line and across §5.2's join, and this is the first point at
   // which the whole combined value is known to be complete.
   let expect = key.expect;
-  if !is_http_10(rl.version) {
+  if !is_http_10(version) {
     directives.expect_continue = expect.expects_continue();
   }
   directives.has_other_expect = expect.has_other();
@@ -295,7 +306,9 @@ pub(crate) fn validate_response(
 
 /// Shared implementation of [`validate_response`] accepting caller-supplied
 /// key-field lookup and repeated-field iterators so span-indexed parsers avoid
-/// re-scanning the wire block and compute framing once.
+/// re-scanning the wire block and compute framing once. Inlined for the reason that
+/// [`validate_request_with`] gives.
+#[inline(always)]
 pub(crate) fn validate_response_with<'a, TeIter, ClIter>(
   sl: &StatusLine<'_>,
   key: &KeyFields,
@@ -540,7 +553,7 @@ fn is_http_10(version: Version) -> bool {
 /// at byte 0 of the head and its target starts one SP past the method, so that
 /// offset is arithmetic over what the codec already returned — the line is not
 /// parsed a second time.
-fn check_target_method(rl: &RequestLine<'_>) -> Result<(), H1Error> {
+pub(crate) fn check_target_method(rl: &RequestLine<'_>) -> Result<(), H1Error> {
   match target_method_fault(rl.method, &rl.target) {
     Some(what) => Err(malformed(rl.method.len().saturating_add(1), what)),
     None => Ok(()),
@@ -614,6 +627,7 @@ fn check_host(
   version: Version,
   start_line_len: usize,
   key: &KeyFields,
+  host_is_plain: bool,
   host_value: Option<&[u8]>,
 ) -> Result<(), H1Error> {
   let Some(span) = key.host else {
@@ -638,7 +652,7 @@ fn check_host(
   let Some(value) = host_value else {
     return Err(malformed(span.value_at(), "invalid Host field value"));
   };
-  if !host_value_is_valid(value) {
+  if !host_is_plain && !host_value_is_valid(value) {
     return Err(malformed(span.value_at(), "invalid Host field value"));
   }
   Ok(())

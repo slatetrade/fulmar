@@ -137,6 +137,14 @@ pub mod __no_panic_internals;
 #[path = "differential.rs"]
 pub mod __differential;
 
+/// The index-first head reader, which nothing here calls yet. Gated behind
+/// `index`, doc-hidden, and exempt from semver.
+// As above: the marker is in the module's name and not in the file's.
+#[cfg(feature = "index")]
+#[doc(hidden)]
+#[path = "index_door.rs"]
+pub mod __index;
+
 /// Reference scanner oracle forwarders for coverage-guided fuzz targets.
 #[cfg(fuzzing)]
 #[doc(hidden)]
