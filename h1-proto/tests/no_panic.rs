@@ -12,7 +12,8 @@
 //! `no-panic` error naming the symbol.
 //!
 //! Coverage: `find_head_end`, `validate_field_value`,
-//! `parse_request_head_into` and `parse_response_head_into`,
+//! `parse_request_head_into` and `parse_response_head_into`, and in a build with
+//! `index` the same two with the index-first reader in front of them,
 //! `parse_request_line`, `parse_status_line`,
 //! `Target::scheme`, `Target::authority`, `Target::path_and_query`, `target_uri`,
 //! `parse_chunk_size` (internal leaf and stateless line parser),
@@ -153,8 +154,8 @@ use core::hint::black_box;
 use h1_proto::{
   __no_panic_internals::{
     charge, encode_request_head, encode_status_head_slice, find_head_end, head_digest, headroom,
-    overruns, parse_chunk_size, parse_request_line, parse_status_line, scan_head,
-    validate_field_value, widen,
+    overruns, parse_chunk_size, parse_request_head_indexed, parse_request_line,
+    parse_response_head_indexed, parse_status_line, scan_head, validate_field_value, widen,
   },
   BodyFraming, BodyPlan, Error, H1Error, HeaderSlots, MAX_HEAD_BYTES, OwnedHead, ParseOptions,
   ParsedChunk, PayloadFraming, ResponseContext, Target, parse_chunk, parse_chunk_data_end,
@@ -336,6 +337,95 @@ no_panic_shim! {
       Err(_) => slots.capacity(),
     }
   }
+}
+
+no_panic_shim! {
+  /// Shim over the request parser with the index-first reader in front of it, in
+  /// a build with `index`: both passes over a head, the padded copy of a short
+  /// one, and the exact path behind them.
+  fn shim_parse_request_head_indexed(input: &[u8], options: ParseOptions) -> usize {
+    let mut slots = HeaderSlots::<16>::new();
+    match parse_request_head_indexed(input, &mut slots, options) {
+      Ok(Some(head)) => {
+        let line = head
+          .consumed()
+          .wrapping_add(head.request_line().method.len())
+          .wrapping_add(head.method_bytes().len())
+          .wrapping_add(head.target_bytes().len());
+        head.headers().fold(line, |acc, field| {
+          acc
+            .wrapping_add(field.name_bytes().len())
+            .wrapping_add(field.value().len())
+        })
+      }
+      Ok(None) => slots.len(),
+      Err(_) => slots.capacity(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over the response parser, as `shim_parse_request_head_indexed`.
+  fn shim_parse_response_head_indexed(input: &[u8], options: ParseOptions) -> usize {
+    let mut slots = HeaderSlots::<16>::new();
+    match parse_response_head_indexed(input, &mut slots, options) {
+      Ok(Some(head)) => head.headers().fold(head.consumed(), |acc, field| {
+        acc
+          .wrapping_add(field.name_bytes().len())
+          .wrapping_add(field.value().len())
+      }),
+      Ok(None) => slots.len(),
+      Err(_) => slots.capacity(),
+    }
+  }
+}
+
+#[test]
+fn indexed_head_parsers_are_panic_free() {
+  // More than one block, and a value that only the second pass reads.
+  assert!(
+    shim_parse_request_head_indexed(
+      black_box(
+        b"GET /a/rather/long/path?with=a&query=in-it HTTP/1.1\r\nHost: www.example.com:8080\r\n\
+          Connection: keep-alive\r\nContent-Length: 5\r\n\r\n",
+      ),
+      black_box(ParseOptions::strict()),
+    ) > 16
+  );
+  assert!(
+    shim_parse_request_head_indexed(
+      black_box(b"GET /a?b=c HTTP/1.1\r\nHost: h\r\nX-Name: \xc3\xa9\t \r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ) > 16
+  );
+  assert_eq!(
+    shim_parse_request_head_indexed(
+      black_box(b"GET /a HTTP/1.1\r\nHost: h\r\nno colon\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ),
+    16
+  );
+  assert_eq!(
+    shim_parse_request_head_indexed(
+      black_box(b"GET /a HTTP/1.1\r\nHost: partial"),
+      black_box(ParseOptions::strict()),
+    ),
+    0
+  );
+
+  assert!(
+    shim_parse_response_head_indexed(
+      black_box(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ) > 16
+  );
+  assert_eq!(
+    shim_parse_response_head_indexed(
+      black_box(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ),
+    16
+  );
 }
 
 #[test]
