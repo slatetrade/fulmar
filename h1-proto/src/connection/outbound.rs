@@ -80,12 +80,15 @@ use crate::{
   },
   error::Error,
   grammar::{
-    Expectations, ListShape, eq_ignore_ascii, is_protocol_list, is_sender_token_list,
-    sender_list_shape, token_list_contains, trim_ows,
+    Expectations, ListShape, eq_ignore_ascii, is_protocol_list, is_token, sender_list_shape,
+    trim_ows,
   },
   head::{
     Headers, Target, Version,
-    encode::{FieldDigest, encode_request_head, encode_status_head},
+    encode::{
+      FieldDigest, HeaderSlice, PreparedSlice, encode_request_head, encode_request_head_slice,
+      encode_status_head, encode_status_head_slice, validate_outbound_field_scan,
+    },
   },
   validate::{CodingList, Codings, host_value_is_valid, parse_content_length, target_method_fault},
 };
@@ -207,23 +210,6 @@ const HEAD: &str = "HEAD";
 /// RFC 9110 §7.6.1 `Connection`, and RFC 9112 §9.6's `close` option.
 const CONNECTION: &str = "Connection";
 
-/// RFC 9110 §7.2 `Host`, which RFC 9112 §3.2 makes a client MUST on every
-/// HTTP/1.1 request.
-const HOST: &str = "Host";
-
-/// RFC 9110 §7.8 `Upgrade`, and the `upgrade` connection option §7.8 requires
-/// beside it. Reduced here rather than in `connection::tunnel` so that the
-/// handshake decisions come out of the SAME walk as the framing ones — see
-/// [`Declared`].
-const UPGRADE: &str = "Upgrade";
-/// RFC 9110 §10.1.1.
-const EXPECT: &str = "Expect";
-
-/// RFC 9110 §10.1.4 `TE`. The constants for it say `TE_FIELD` in full, because
-/// [`TE_WITHOUT_CHUNKED`] and [`TE_NEEDS_HTTP_11`] are about
-/// `Transfer-Encoding`.
-const TE_FIELD: &str = "TE";
-
 /// The `upgrade` connection option, as a token to look for in a caller's
 /// `Connection` list.
 const UPGRADE_OPTION: &str = "upgrade";
@@ -237,12 +223,6 @@ const CLOSE: &[u8] = b"close";
 
 /// The same option as a token to look for in a caller's list (RFC 9112 §9.6).
 const CLOSE_OPTION: &str = "close";
-
-/// RFC 9110 §8.6.
-const CONTENT_LENGTH: &str = "content-length";
-
-/// RFC 9112 §6.1.
-const TRANSFER_ENCODING: &str = "transfer-encoding";
 
 /// A client holds ONE exchange of its own in flight (RFC 9112 §9.3.2 — this end
 /// does not pipeline its requests), so a second open before the first is
@@ -858,7 +838,8 @@ impl Connection<Client, General> {
     if let Some(what) = target_method_fault(method, target) {
       return Err(Error::InvalidState(what));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     // RFC 9110 §7.8's INDICATION, which is the `Upgrade` field and nothing
     // beside it: "A server MUST NOT switch to a protocol that was not indicated
     // by the client in the corresponding request's Upgrade header field." The
@@ -911,12 +892,12 @@ impl Connection<Client, General> {
     // refused by name the way `OFFER_NEEDS_BOTH_HALVES` is — by the one routine
     // Tunnel's two request paths apply as well, so the three cannot come to
     // disagree about the rules or their order.
-    te_sender_rules(&declared)?;
-    requires_host(&declared)?;
-    continue_needs_content(&declared, !matches!(body, BodyPlan::None))?;
-    check_framing(body, &declared, true)?;
+    te_sender_rules(declared)?;
+    requires_host(declared)?;
+    continue_needs_content(declared, !matches!(body, BodyPlan::None))?;
+    check_framing(body, declared, true)?;
 
-    let written = encode_request_head(method, target, headers, declared.digest, out)?;
+    let written = encode_prepared_request_head(method, target, headers, &prepared, out)?;
     // Committed: the head is in the caller's buffer, so the exchange it opened
     // exists from here on.
     if declared.close {
@@ -1050,7 +1031,8 @@ impl Connection<Server, General> {
     if !matches!(code, 100..=199) {
       return Err(Error::InvalidState(NOT_INTERIM));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     if declared.transfer_encoding > 0 || declared.content_length_lines > 0 {
       return Err(Error::InvalidState(BODILESS_STATUS_FRAMING));
     }
@@ -1058,7 +1040,7 @@ impl Connection<Server, General> {
     if declared.close {
       return Err(Error::InvalidState(INTERIM_STATES_NO_CLOSE));
     }
-    let written = encode_status_head(code, b"", headers, declared.digest, out)?;
+    let written = encode_prepared_status_head(code, b"", headers, &prepared, out)?;
     // Committed. Neither the exchange NOR the connection moves — an interim
     // response is a fact about a message still being answered, and the one field
     // that would have moved the connection is refused above — but a `100` is the
@@ -1131,19 +1113,20 @@ impl Connection<Server, General> {
     if matches!(code, 100..=199) {
       return Err(Error::InvalidState(INTERIM_NOT_FINAL));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     check_response_framing(
       code,
       body,
       &exchange,
-      &declared,
+      declared,
       // Both windows, for the reason `send_interim`'s own gate reads both: this
       // is the call the recommended pump shape makes while the refusal still
       // lives in the decoder, and it is the one that SPENDS the single answer.
       body_refused(&self.recv, &self.exchange),
     )?;
 
-    let written = encode_status_head(code, reason, headers, declared.digest, out)?;
+    let written = encode_prepared_status_head(code, reason, headers, &prepared, out)?;
     // Committed: the head is written, so the message it framed is under way.
     //
     // RFC 9110 §15.2 puts every informational response BEFORE the final one, so
@@ -1172,7 +1155,7 @@ impl Connection<Server, General> {
     // self-defined length). Announced HERE rather than at
     // [`finish_body`](Self::finish_body) so that a driver knows the connection
     // is ending before it writes the first body octet.
-    if states_close(&declared, body) {
+    if states_close(declared, body) {
       signal_close(&mut self.lifecycle);
     }
     self.send = started(body);
@@ -1798,6 +1781,30 @@ impl Declared {
 }
 
 impl Declared {
+  /// Constructs an empty reduction state before walking a header section.
+  #[inline]
+  const fn new() -> Self {
+    Self {
+      transfer_encoding: 0,
+      codings: CodingList::new(),
+      content_length_lines: 0,
+      length: None,
+      length_not_single: false,
+      list_fault: false,
+      host_lines: 0,
+      host_invalid: false,
+      close: false,
+      connection_upgrade: false,
+      upgrade_field: false,
+      connection_te: false,
+      te_field: false,
+      te: SenderTe::new(),
+      expect: Expectations::new(),
+      grammar_fault: false,
+      digest: FieldDigest::new(),
+    }
+  }
+
   /// Records what one interpreted field's value is as a list, in RFC 9110
   /// §5.6.1.1's terms.
   ///
@@ -1816,34 +1823,100 @@ impl Declared {
   }
 }
 
-/// Reduces a caller's field section to what it says about the message.
-pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Error> {
-  let mut declared = Declared {
-    transfer_encoding: 0,
-    codings: CodingList::new(),
-    content_length_lines: 0,
-    length: None,
-    length_not_single: false,
-    list_fault: false,
-    host_lines: 0,
-    host_invalid: false,
-    close: false,
-    connection_upgrade: false,
-    upgrade_field: false,
-    connection_te: false,
-    te_field: false,
-    te: SenderTe::new(),
-    expect: Expectations::new(),
-    grammar_fault: false,
-    digest: FieldDigest::new(),
-  };
-  headers.for_each(&mut |name, value| {
-    let name = name.as_bytes();
-    // Signed FIRST and unconditionally, so the digest covers the whole section
-    // rather than the fields this reduction happens to care about: what the
-    // encoder writes is every pair, and what may drift is every pair.
-    declared.digest.mix(name, value);
-    if eq_ignore_ascii(name, HOST) {
+/// A reduced caller field section plus, for immutable slice-backed suppliers,
+/// the pre-validated slice metadata that lets the encoder skip digesting and a
+/// second validation pass.
+pub(super) struct Prepared<'h> {
+  /// Semantic facts reduced from the field section.
+  pub(super) declared: Declared,
+  /// Pre-validated slice state when the supplier is a built-in slice.
+  slice: Option<PreparedSlice<'h>>,
+}
+
+/// Folds one `Connection` field line into `declared` in a single pass: checks
+/// §5.6.1.1 empty elements, validates every member as a bare token, and derives
+/// `close` / `upgrade` / `te` only if the whole line parses cleanly.
+#[cold]
+#[inline(never)]
+fn reduce_connection(declared: &mut Declared, value: &[u8]) {
+  let mut named = false;
+  let mut valid = true;
+  let mut close = false;
+  let mut upgrade = false;
+  let mut te = false;
+  for segment in value.split(|&b| b == b',') {
+    let item = trim_ows(segment);
+    if item.is_empty() {
+      declared.list_fault = true;
+      continue;
+    }
+    if !is_token(item) {
+      valid = false;
+      continue;
+    }
+    named = true;
+    match item.len() {
+      2 if eq_ignore_ascii(item, TE_OPTION) => te = true,
+      5 if eq_ignore_ascii(item, CLOSE_OPTION) => close = true,
+      7 if eq_ignore_ascii(item, UPGRADE_OPTION) => upgrade = true,
+      _ => {}
+    }
+  }
+  if valid && named {
+    declared.close |= close;
+    declared.connection_upgrade |= upgrade;
+    declared.connection_te |= te;
+  } else {
+    declared.grammar_fault = true;
+  }
+}
+
+/// The seven outbound key field names dispatched by byte length in `prepare`
+/// and `reduce_key_field_cold`.
+const OUTBOUND_KEY_FIELDS: &[&str] = &[
+  "te",
+  "host",
+  "expect",
+  "upgrade",
+  "connection",
+  "content-length",
+  "transfer-encoding",
+];
+
+#[inline]
+const fn matches_outbound_key_field_len(len: usize) -> bool {
+  matches!(len, 2 | 4 | 6 | 7 | 10 | 14 | 17)
+}
+
+const _: () = {
+  let mut rest = OUTBOUND_KEY_FIELDS;
+  while let [name, tail @ ..] = rest {
+    let len_i = name.len();
+    assert!(matches_outbound_key_field_len(len_i));
+    let mut inner = tail;
+    while let [other, other_tail @ ..] = inner {
+      assert!(len_i != other.len());
+      inner = other_tail;
+    }
+    rest = tail;
+  }
+};
+
+/// Outlined handler for a matched key field other than the single-token
+/// `Connection: close` / `Connection: keep-alive` fast path, keeping the
+/// enclosing SIMD validation loop shrink-wrapped and free of vector spills.
+#[cold]
+#[inline(never)]
+fn reduce_key_field_cold(declared: &mut Declared, name_len: usize, value: &[u8]) {
+  match name_len {
+    2 => {
+      // RFC 9110 §10.1.4, accumulated for the same reason: a quoted parameter
+      // value may span §5.2's join, so which members the list names is a
+      // question about the COMBINED value.
+      declared.te_field = true;
+      declared.te.push(value);
+    }
+    4 => {
       declared.host_lines = declared.host_lines.saturating_add(1);
       // Against the value the RECIPIENT reads: RFC 9110 §5.5 makes the OWS
       // around a field value no part of it, and `head::encode` writes a caller's
@@ -1851,43 +1924,22 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
       // the peer's `check_host` will ask, rather than a stricter one that would
       // refuse a request the peer accepts.
       declared.host_invalid |= !host_value_is_valid(trim_ows(value));
-    } else if eq_ignore_ascii(name, CONNECTION) {
-      // PARSE, then derive — never the reverse. §7.6.1's `connection-option` is
-      // a bare token, so a value carrying anything else is not a `Connection`
-      // header, and no option is read out of one: matching a member of it would
-      // let this core act on a field whose remaining members it never read.
-      // RFC 9110 §5.3 then folds repeated lines into one list, which is what
-      // accumulating rather than assigning makes of them.
-      if is_sender_token_list(value) {
-        declared.close |= token_list_contains(value, CLOSE_OPTION);
-        declared.connection_upgrade |= token_list_contains(value, UPGRADE_OPTION);
-        declared.connection_te |= token_list_contains(value, TE_OPTION);
-      } else {
-        declared.grammar_fault = true;
-      }
-      declared.note_shape(value);
-    } else if eq_ignore_ascii(name, UPGRADE) {
+    }
+    6 => {
+      // Accumulated, not decided: both the grammar verdict and §5.6.1.1's shape
+      // are questions about the COMBINED value, and they are asked after the
+      // walk.
+      declared.expect.push(value);
+    }
+    7 => {
       // RFC 9110 §7.8, folded the same way: a section stating `Upgrade` twice
       // states it, and one malformed line names no protocol however many other
       // lines are well formed.
       declared.upgrade_field = true;
       declared.grammar_fault |= !is_protocol_list(value);
       declared.note_shape(value);
-    } else if eq_ignore_ascii(name, EXPECT) {
-      // Accumulated, not decided: both the grammar verdict and §5.6.1.1's shape
-      // are questions about the COMBINED value, and they are asked after the
-      // walk.
-      declared.expect.push(value);
-    } else if eq_ignore_ascii(name, TE_FIELD) {
-      // RFC 9110 §10.1.4, accumulated for the same reason: a quoted parameter
-      // value may span §5.2's join, so which members the list names is a
-      // question about the COMBINED value.
-      declared.te_field = true;
-      declared.te.push(value);
-    } else if eq_ignore_ascii(name, TRANSFER_ENCODING) {
-      declared.transfer_encoding = declared.transfer_encoding.saturating_add(1);
-      declared.codings.push(value);
-    } else if eq_ignore_ascii(name, CONTENT_LENGTH) {
+    }
+    14 => {
       declared.content_length_lines = declared.content_length_lines.saturating_add(1);
       // §8.6's production, exactly: ONE value, no list at all. Item 5's
       // identical-list exception is the RECIPIENT's, and reusing it here is what
@@ -1898,7 +1950,45 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
         Ok(_) | Err(_) => declared.length_not_single = true,
       }
     }
-  })?;
+    17 => {
+      declared.transfer_encoding = declared.transfer_encoding.saturating_add(1);
+      declared.codings.push(value);
+    }
+    _ => {}
+  }
+}
+
+/// Folds one outbound `(name, value)` field line into `declared`, dispatching
+/// by field-name length first since all seven interpreted header names have
+/// distinct lengths (2, 4, 6, 7, 10, 14, 17).
+#[inline]
+fn reduce_field(declared: &mut Declared, name: &[u8], value: &[u8]) {
+  use crate::head::swar;
+  match name.len() {
+    2 if swar::eq_ascii_te(name) => reduce_key_field_cold(declared, 2, value),
+    4 if swar::eq_ascii_host(name) => reduce_key_field_cold(declared, 4, value),
+    6 if swar::eq_ascii_expect(name) => reduce_key_field_cold(declared, 6, value),
+    7 if swar::eq_ascii_upgrade(name) => reduce_key_field_cold(declared, 7, value),
+    10 if swar::eq_ascii_connection(name) => {
+      // PARSE, then derive — never the reverse. §7.6.1's `connection-option` is
+      // a bare token, so exact `close` and `keep-alive` single-token values
+      // resolve inline while all other values go through `reduce_connection`.
+      match value.len() {
+        5 if swar::eq_ascii_close(value) => declared.close = true,
+        10 if swar::eq_ascii_keep_alive(value) => {}
+        _ => reduce_connection(declared, value),
+      }
+    }
+    14 if swar::eq_ascii_content_length(name) => reduce_key_field_cold(declared, 14, value),
+    17 if swar::eq_ascii_transfer_encoding(name) => reduce_key_field_cold(declared, 17, value),
+    _ => {}
+  }
+}
+
+/// Applies the post-walk list, grammar, `TE`, and `Content-Length` verdicts
+/// shared by [`declared`] and [`prepare`].
+#[inline]
+fn finalize_declared(declared: &mut Declared) -> Result<(), Error> {
   // The fields with a `quoted-string` in their grammar answer §5.6.1.1 from the
   // ACCUMULATOR rather than line by line, for the same reason they answer the
   // grammar there: an element boundary is a fact about §5.2's combined value,
@@ -1941,7 +2031,177 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
   {
     return Err(Error::InvalidState(LENGTH_IS_ONE_VALUE));
   }
+  Ok(())
+}
+
+/// Reduces a caller's field section to what it says about the message.
+pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Error> {
+  let mut declared = Declared::new();
+  headers.for_each(&mut |name, value| {
+    let name = name.as_bytes();
+    // Signed FIRST and unconditionally, so the digest covers the whole section
+    // rather than the fields this reduction happens to care about: what the
+    // encoder writes is every pair, and what may drift is every pair.
+    declared.digest.mix(name, value);
+    reduce_field(&mut declared, name, value);
+  })?;
+  finalize_declared(&mut declared)?;
   Ok(declared)
+}
+
+/// Reduces a caller's field section and, when backed by an immutable slice,
+/// fuses field grammar validation and wire-length measurement into the same
+/// pass without computing a cross-pass digest.
+#[inline]
+pub(super) fn prepare<H: Headers + ?Sized>(headers: &H) -> Result<Prepared<'_>, Error> {
+  let mut declared = Declared::new();
+  let slice = if let Some(slice) = headers.__as_slice(crate::head::SliceSeal(())) {
+    struct PrepareSlice<'a, 'd> {
+      slice: HeaderSlice<'a>,
+      declared: &'d mut Declared,
+    }
+
+    struct PrepareOut<'a> {
+      prepared: PreparedSlice<'a>,
+      host_first: Option<&'a [u8]>,
+      cl_first: Option<&'a [u8]>,
+    }
+
+    impl<'a> crate::head::swar::WithScan for PrepareSlice<'a, '_> {
+      type Output = PrepareOut<'a>;
+
+      #[inline(always)]
+      fn call<S: crate::head::swar::Scan>(self, scan: S) -> PrepareOut<'a> {
+        use crate::head::swar;
+        let mut fault = None;
+        let mut fields_len = 0usize;
+        let mut host_first: Option<&'a [u8]> = None;
+        let mut cl_first: Option<&'a [u8]> = None;
+        let declared = self.declared;
+        self.slice.for_each_pair(|name, value| {
+          let name_bytes = name.as_bytes();
+          if fault.is_none()
+            && let Err(detail) = validate_outbound_field_scan(scan, name_bytes, value)
+          {
+            fault = Some(detail);
+          }
+          fields_len = fields_len
+            .saturating_add(name_bytes.len())
+            .saturating_add(value.len());
+          // Record `Host` and `Content-Length` inline and defer their value
+          // validation until after the SIMD region exits, keeping the common
+          // request/response loops completely free of out-of-line cold calls
+          // and vector register spills.
+          match name_bytes.len() {
+            2 if swar::eq_ascii_te(name_bytes) => reduce_key_field_cold(declared, 2, value),
+            4 if swar::eq_ascii_host(name_bytes) => {
+              declared.host_lines = declared.host_lines.saturating_add(1);
+              if declared.host_lines == 1 {
+                host_first = Some(value);
+              }
+            }
+            6 if swar::eq_ascii_expect(name_bytes) => reduce_key_field_cold(declared, 6, value),
+            7 if swar::eq_ascii_upgrade(name_bytes) => reduce_key_field_cold(declared, 7, value),
+            10 if swar::eq_ascii_connection(name_bytes) => match value.len() {
+              5 if swar::eq_ascii_close(value) => declared.close = true,
+              10 if swar::eq_ascii_keep_alive(value) => {}
+              _ => reduce_connection(declared, value),
+            },
+            14 if swar::eq_ascii_content_length(name_bytes) => {
+              declared.content_length_lines = declared.content_length_lines.saturating_add(1);
+              if declared.content_length_lines == 1 {
+                cl_first = Some(value);
+              } else {
+                declared.length_not_single = true;
+              }
+            }
+            17 if swar::eq_ascii_transfer_encoding(name_bytes) => {
+              reduce_key_field_cold(declared, 17, value);
+            }
+            _ => {}
+          }
+        });
+        // Each field line adds `: ` (2 B) and `\r\n` (2 B) = 4 B of framing.
+        fields_len = fields_len.saturating_add(self.slice.count().saturating_mul(4));
+        PrepareOut {
+          prepared: PreparedSlice {
+            slice: self.slice,
+            fault,
+            fields_len,
+          },
+          host_first,
+          cl_first,
+        }
+      }
+    }
+
+    let out = if slice.count() <= 2 {
+      crate::head::swar::dispatch_baseline(PrepareSlice {
+        slice,
+        declared: &mut declared,
+      })
+    } else {
+      crate::head::swar::dispatch(PrepareSlice {
+        slice,
+        declared: &mut declared,
+      })
+    };
+    if declared.host_lines == 1
+      && let Some(host_val) = out.host_first
+    {
+      declared.host_invalid = !host_value_is_valid(crate::head::swar::trim_ows_fast(host_val));
+    }
+    if declared.content_length_lines == 1
+      && let Some(cl_val) = out.cl_first
+    {
+      match parse_content_length(crate::head::swar::trim_ows_fast(cl_val)) {
+        Ok(length) => declared.length = Some(length),
+        Err(_) => declared.length_not_single = true,
+      }
+    }
+    Some(out.prepared)
+  } else {
+    headers.for_each(&mut |name, value| {
+      let name = name.as_bytes();
+      declared.digest.mix(name, value);
+      reduce_field(&mut declared, name, value);
+    })?;
+    None
+  };
+  finalize_declared(&mut declared)?;
+  Ok(Prepared { declared, slice })
+}
+
+/// Encodes a request head from `prepared`, taking the single-pass slice path
+/// when available and falling back to digested two-pass encoding otherwise.
+#[inline]
+pub(super) fn encode_prepared_request_head<H: Headers + ?Sized>(
+  method: &str,
+  target: &Target<'_>,
+  headers: &H,
+  prepared: &Prepared<'_>,
+  out: &mut [u8],
+) -> Result<usize, Error> {
+  match prepared.slice {
+    Some(slice) => encode_request_head_slice(method, target, slice, out),
+    None => encode_request_head(method, target, headers, prepared.declared.digest, out),
+  }
+}
+
+/// Encodes a response head from `prepared`, taking the single-pass slice path
+/// when available and falling back to digested two-pass encoding otherwise.
+#[inline]
+pub(super) fn encode_prepared_status_head<H: Headers + ?Sized>(
+  code: u16,
+  reason: &[u8],
+  headers: &H,
+  prepared: &Prepared<'_>,
+  out: &mut [u8],
+) -> Result<usize, Error> {
+  match prepared.slice {
+    Some(slice) => encode_status_head_slice(code, reason, slice, out),
+    None => encode_status_head(code, reason, headers, prepared.declared.digest, out),
+  }
 }
 
 /// RFC 9110 §10.1.1's sender rule, applied to a section already reduced: "A
@@ -2243,12 +2503,10 @@ fn chunk_size_line(size: u64) -> Result<usize, Error> {
 fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize> {
   let end = at.checked_add(bytes.len())?;
   let destination = out.get_mut(at..end)?;
-  // `get_mut` returned exactly `bytes.len()` slots, so a copy that stops at the
-  // shorter of the two stops at neither. A loop rather than `copy_from_slice`,
-  // like `head::encode`'s writer, so the leaf stays provably panic-free.
-  for (slot, &byte) in destination.iter_mut().zip(bytes) {
-    *slot = byte;
+  if destination.len() != bytes.len() {
+    return None;
   }
+  destination.copy_from_slice(bytes);
   Some(end)
 }
 

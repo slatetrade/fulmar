@@ -19,7 +19,10 @@
 use crate::{
   error::Error,
   grammar::eq_ignore_ascii,
-  head::encode::{CRLF, FieldDigest, Headers, emit_fields, two_pass},
+  head::encode::{
+    CRLF, Emit, FieldDigest, Headers, PreparedSlice, Sink, emit_fields,
+    encode_prefixed_section_slice, field_line_wire_len, two_pass, validate_outbound_field_scan,
+  },
 };
 
 /// RFC 9112 §7.1 `chunk = chunk-size [ chunk-ext ] CRLF chunk-data CRLF`: the
@@ -34,6 +37,21 @@ pub(crate) const CHUNK_TERMINATOR: &[u8] = CRLF;
 /// understand an extension, so sending one buys nothing and costs a peer bytes
 /// to parse.
 const LAST_CHUNK: &[u8] = b"0\r\n";
+
+/// Monomorphized chunk-size line emission routine for [`two_pass`].
+struct ChunkHeaderEmit<'a> {
+  /// The rendered hex digits of the chunk size.
+  digits: &'a [u8],
+}
+
+impl Emit for ChunkHeaderEmit<'_> {
+  #[inline]
+  fn emit<S: Sink>(&self, sink: &mut S) -> Result<(), Error> {
+    sink.put(self.digits);
+    sink.put(CRLF);
+    Ok(())
+  }
+}
 
 /// Writes the `chunk-size CRLF` line that opens a chunk of `size` octets,
 /// returning the bytes written.
@@ -58,11 +76,13 @@ pub(crate) fn encode_chunk_header(size: u64, out: &mut [u8]) -> Result<usize, Er
   // A chunk-size line has no field section, so the digest it is checked against
   // is the empty one — and stays a real check: an emit routine that started
   // producing field lines here would be refused rather than silently written.
-  two_pass(out, FieldDigest::new(), |sink| {
-    sink.put(hex.digits());
-    sink.put(CRLF);
-    Ok(())
-  })
+  two_pass(
+    out,
+    FieldDigest::new(),
+    &ChunkHeaderEmit {
+      digits: hex.digits(),
+    },
+  )
 }
 
 /// The field names this core will not put in a trailer section, whatever the
@@ -137,6 +157,49 @@ const FORBIDDEN_TRAILERS: &[&str] = &[
 pub(crate) const FORBIDDEN_TRAILER: &str =
   "this field name cannot be sent in a trailer section (RFC 9110 §6.5.1)";
 
+/// Whether `len` is the byte length of at least one entry in
+/// [`FORBIDDEN_TRAILERS`].
+#[inline]
+const fn matches_forbidden_trailer_len(len: usize) -> bool {
+  matches!(len, 2 | 4 | 6 | 7 | 10 | 14 | 17)
+}
+
+const _: () = {
+  let mut rest = FORBIDDEN_TRAILERS;
+  while let [name, tail @ ..] = rest {
+    assert!(matches_forbidden_trailer_len(name.len()));
+    rest = tail;
+  }
+};
+
+/// Whether `name` is one of [`FORBIDDEN_TRAILERS`], filtered by length first.
+#[inline]
+fn is_forbidden_trailer(name: &[u8]) -> bool {
+  matches_forbidden_trailer_len(name.len())
+    && FORBIDDEN_TRAILERS
+      .iter()
+      .any(|&banned| eq_ignore_ascii(name, banned))
+}
+
+/// Monomorphized last-chunk and trailer-section emission routine for
+/// [`two_pass`].
+struct LastChunkEmit<'a, H: ?Sized> {
+  /// The trailer supplier.
+  trailers: &'a H,
+}
+
+impl<H: Headers + ?Sized> Emit for LastChunkEmit<'_, H> {
+  #[inline]
+  fn emit<S: Sink>(&self, sink: &mut S) -> Result<(), Error> {
+    sink.put(LAST_CHUNK);
+    emit_fields(self.trailers, sink)?;
+    // The empty line that closes the trailer section — and the body. A chunked
+    // body with no trailers still ends with it (§7.1).
+    sink.put(CRLF);
+    Ok(())
+  }
+}
+
 /// Writes the `last-chunk`, the RFC 9112 §7.1.2 trailer section, and the empty
 /// line that ends a chunked body, returning the bytes written.
 ///
@@ -152,6 +215,48 @@ pub(crate) fn encode_last_chunk_and_trailers<H: Headers + ?Sized>(
   trailers: &H,
   out: &mut [u8],
 ) -> Result<usize, Error> {
+  if let Some(slice) = trailers.__as_slice(crate::head::SliceSeal(())) {
+    struct PrepareTrailers<'a> {
+      slice: crate::head::HeaderSlice<'a>,
+    }
+
+    impl<'a> crate::head::swar::WithScan for PrepareTrailers<'a> {
+      type Output = (bool, PreparedSlice<'a>);
+
+      #[inline(always)]
+      fn call<S: crate::head::swar::Scan>(self, scan: S) -> (bool, PreparedSlice<'a>) {
+        let mut forbidden = false;
+        let mut fault = None;
+        let mut fields_len = 0usize;
+        self.slice.for_each_pair(|name, value| {
+          let name_bytes = name.as_bytes();
+          forbidden |= is_forbidden_trailer(name_bytes);
+          if fault.is_none()
+            && let Err(detail) = validate_outbound_field_scan(scan, name_bytes, value)
+          {
+            fault = Some(detail);
+          }
+          fields_len =
+            fields_len.saturating_add(field_line_wire_len(name_bytes.len(), value.len()));
+        });
+        (
+          forbidden,
+          PreparedSlice {
+            slice: self.slice,
+            fault,
+            fields_len,
+          },
+        )
+      }
+    }
+
+    let (forbidden, prepared) = crate::head::swar::dispatch(PrepareTrailers { slice });
+    if forbidden {
+      return Err(Error::InvalidState(FORBIDDEN_TRAILER));
+    }
+    return encode_prefixed_section_slice(LAST_CHUNK, prepared, out);
+  }
+
   // One walk of the supplier ahead of the two `two_pass` makes, and the walk
   // this section's verdict is taken from. Refused BEFORE any pass, so a rejected
   // section leaves `out` untouched.
@@ -166,22 +271,13 @@ pub(crate) fn encode_last_chunk_and_trailers<H: Headers + ?Sized>(
   trailers.for_each(&mut |name, value| {
     let name = name.as_bytes();
     digest.mix(name, value);
-    forbidden |= FORBIDDEN_TRAILERS
-      .iter()
-      .any(|&banned| eq_ignore_ascii(name, banned));
+    forbidden |= is_forbidden_trailer(name);
   })?;
   if forbidden {
     return Err(Error::InvalidState(FORBIDDEN_TRAILER));
   }
 
-  two_pass(out, digest, |sink| {
-    sink.put(LAST_CHUNK);
-    emit_fields(trailers, sink)?;
-    // The empty line that closes the trailer section — and the body. A chunked
-    // body with no trailers still ends with it (§7.1).
-    sink.put(CRLF);
-    Ok(())
-  })
+  two_pass(out, digest, &LastChunkEmit { trailers })
 }
 
 /// Hex digits wide enough for any `u64`: two per byte, which is 16.
@@ -426,7 +522,7 @@ mod tests {
           finished = true;
           break;
         }
-        Some(BodyItem::TrailersStart) | None => {
+        None => {
           if used == 0 {
             break;
           }
