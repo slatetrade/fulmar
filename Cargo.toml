@@ -62,3 +62,9 @@ memspan = { version = "0.2", default-features = false }
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(fuzzing)'] }
+
+# The index-first head reader of h1-proto needs `Scanner::class_mask` and
+# `Scanner::positions`, which are in no release of memspan yet. This section goes
+# when they are.
+[patch.crates-io]
+memspan = { git = "https://github.com/al8n/memspan", rev = "a7d9e8e676169a94829d9c4089fd789c89d43ffe" }
