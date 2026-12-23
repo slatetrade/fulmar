@@ -5,7 +5,7 @@
 use super::{
   Field, LineEnd, malformed,
   scan::{BARE_CR_OR_LF, FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS},
-  stateless::{HeaderSlots, ParseOptions, parse_request_head_into, parse_response_head_into},
+  stateless::{HeaderSlots, ParseOptions, parse_request_head_strict, parse_response_head_strict},
   view::HeadView,
 };
 use crate::{
@@ -373,7 +373,7 @@ const fn rebase_oracle_err(err: H1Error, skip: usize) -> H1Error {
 }
 
 /// Compares the new head scanners (`find_head_end`, `scan_head`,
-/// `scan_head_from_buffer`, `parse_request_head_into`, and
+/// `scan_head_from_buffer`, and the exact paths of `parse_request_head_into` and
 /// `parse_response_head_into`) against the frozen `ea08a85` scalar oracle for
 /// verdict, error kind, byte offset, fields, and head end.
 pub(crate) fn assert_scanner_matches_oracle(
@@ -470,7 +470,7 @@ pub(crate) fn assert_scanner_matches_oracle(
   let eff_headers = opts.max_headers().min(MAX_HEADERS);
 
   let mut req_slots = HeaderSlots::<MAX_HEADERS>::new();
-  let req_got = parse_request_head_into(input, &mut req_slots, opts);
+  let req_got = parse_request_head_strict(input, &mut req_slots, opts);
   match skip_leading_empty_lines_capped(input, leading_empty_lines) {
     Err(exp_err) => assert_eq!(req_got.err(), Some(exp_err)),
     Ok(skip) => {
@@ -512,7 +512,7 @@ pub(crate) fn assert_scanner_matches_oracle(
   }
 
   let mut resp_slots = HeaderSlots::<MAX_HEADERS>::new();
-  let resp_got = parse_response_head_into(input, &mut resp_slots, opts);
+  let resp_got = parse_response_head_strict(input, &mut resp_slots, opts);
   match find_head_end_capped(input, 0, eff_bytes) {
     Ok(None) => assert!(matches!(resp_got, Ok(None))),
     Err(exp_err) => assert_eq!(resp_got.err(), Some(exp_err)),
@@ -540,8 +540,8 @@ pub(crate) fn assert_scanner_matches_oracle(
     }
   }
 
-  // 4) The index-first reader against the stateless parsers and against this
-  // oracle, on every tier.
+  // 4) The index-first reader against the exact paths and against this oracle, on
+  // every tier.
   #[cfg(feature = "memspan")]
   super::index_oracle::assert_index_agrees(input, opts);
 }

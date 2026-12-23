@@ -674,6 +674,14 @@ if let Some(head) = parse_request_head_into(wire, &mut slots, ParseOptions::stri
   that `Connection` applies, and return the computed `BodyFraming` from
   `head.framing()` without re-parsing. Every `HeaderField::name()` is a
   validated `&str` `token`.
+- **With the feature `memspan` a head is indexed before it is read.** 64 bytes at a
+  time give the first delimiter and the end of every line in them, and each line is
+  then read at these two places. What the index does not know, every error among
+  it, goes to the parser that other builds use. So a head is accepted or refused as
+  without the feature, with the same error at the same offset.
+- **`HeaderSlots` is for reuse.** With `memspan` the default one has 1,024 bytes and is
+  aligned to 64, without it 520. One for each worker is enough. One for each
+  connection doubles that memory with the feature.
 - **Bytes are free, and text costs a walk over them.** `name()` and
   `request_line()` hand out `&str`, which each call may check for UTF-8 again. A
   caller that only compares takes `name_bytes()`, `method_bytes()` and

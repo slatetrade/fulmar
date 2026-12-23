@@ -5,14 +5,15 @@ use memspan::{Tier, TierKind};
 
 use super::{
   LineEnd,
-  fields::{FirstPass, PlainLine, PlainRequestLine, first_pass, read_head},
+  fields::{FirstPass, MIN_LENGTH, PlainLine, PlainRequestLine, first_pass, read_head},
   index::Positions,
   oracle,
   request_line::{RequestLine, Target, parse_request_line_body},
   scan::{KeyFields, MAX_HEADERS},
   stateless::{
-    HeaderSlots, ParseOptions, ParsedHeaders, parse_request_head_indexed, parse_request_head_into,
-    parse_response_head_indexed, parse_response_head_into, skip_leading_empty_lines_capped,
+    HeaderSlots, ParseOptions, ParsedHeaders, parse_request_head_indexed,
+    parse_request_head_strict, parse_response_head_indexed, parse_response_head_strict,
+    skip_leading_empty_lines_capped,
   },
   status_line::{StatusLine, parse_status_line_body},
   swar::{is_origin_fast_bytes, is_simple_host_authority},
@@ -42,9 +43,9 @@ pub(super) fn tiers() -> impl Iterator<Item = Tier> {
 /// the index changes anything: the verdict, the error, its offset, the head's end,
 /// its start line, its framing, a span or the key-field record.
 ///
-/// It also panics where the index leaves a valid head to the exact path, a plain one
-/// to its second pass, or a plain start line or `Host` to their codecs. Otherwise an
-/// index that never answers would pass.
+/// It also panics where the index leaves a valid head of enough bytes to the exact
+/// path, a plain one to its second pass, or a plain start line or `Host` to their
+/// codecs. Otherwise an index that never answers would pass.
 pub(crate) fn assert_index_agrees(input: &[u8], options: ParseOptions) {
   for tier in tiers() {
     assert_request_agrees(tier, input, options);
@@ -52,21 +53,23 @@ pub(crate) fn assert_index_agrees(input: &[u8], options: ParseOptions) {
   }
 }
 
-/// Slots that an earlier head has left behind, as a caller hands them in again.
+/// Slots that an earlier head has left behind, as a caller hands them in again. Their
+/// scratch space holds no position of any head, to show that none is read before it
+/// is written.
 fn used_slots() -> HeaderSlots<MAX_HEADERS> {
   let mut slots = HeaderSlots::new();
   let earlier = b"GET /seed HTTP/1.1\r\nHost: seed\r\nX-Seed: 1\r\n\r\n";
-  let earlier = parse_request_head_into(earlier, &mut slots, ParseOptions::strict());
+  let earlier = parse_request_head_strict(earlier, &mut slots, ParseOptions::strict());
   assert!(matches!(earlier, Ok(Some(_))));
+  *slots.positions_mut() = Positions::poisoned();
   slots
 }
 
 pub(super) fn assert_request_agrees(tier: Tier, input: &[u8], options: ParseOptions) {
   let mut want_slots = HeaderSlots::<MAX_HEADERS>::new();
   let mut got_slots = used_slots();
-  let want = parse_request_head_into(input, &mut want_slots, options);
-  let mut positions = Positions::poisoned();
-  let got = parse_request_head_indexed(tier, input, &mut got_slots, &mut positions, options);
+  let want = parse_request_head_strict(input, &mut want_slots, options);
+  let got = parse_request_head_indexed(tier, input, &mut got_slots, options);
   let is_valid = match (&got, &want) {
     (Ok(Some(got)), Ok(Some(want))) => {
       assert_eq!(got.consumed(), want.consumed());
@@ -107,9 +110,8 @@ pub(super) fn assert_request_agrees(tier: Tier, input: &[u8], options: ParseOpti
 pub(super) fn assert_response_agrees(tier: Tier, input: &[u8], options: ParseOptions) {
   let mut want_slots = HeaderSlots::<MAX_HEADERS>::new();
   let mut got_slots = used_slots();
-  let want = parse_response_head_into(input, &mut want_slots, options);
-  let mut positions = Positions::poisoned();
-  let got = parse_response_head_indexed(tier, input, &mut got_slots, &mut positions, options);
+  let want = parse_response_head_strict(input, &mut want_slots, options);
+  let got = parse_response_head_indexed(tier, input, &mut got_slots, options);
   let is_valid = match (&got, &want) {
     (Ok(Some(got)), Ok(Some(want))) => {
       assert_eq!(got.consumed(), want.consumed());
@@ -179,7 +181,7 @@ fn assert_scan_agrees<'a, L: PlainLine<'a>>(
   let first = first_pass::<L>(tier, bounded, &mut positions, spans);
   let mut key = KeyFields::default();
   let head = read_head::<L>(tier, bounded, &mut positions, spans, &mut key);
-  if is_valid && tier.kind() != TierKind::Scalar {
+  if is_valid && bounded.len() >= MIN_LENGTH && tier.kind() != TierKind::Scalar {
     let end = head.as_ref().map(|head| head.end);
     let Some(block) = end.and_then(|end| bounded.get(..end)) else {
       panic!("{tier:?} leaves a valid head to the exact path: {bounded:?}");

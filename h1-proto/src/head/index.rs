@@ -49,6 +49,13 @@ impl ClassSpec for Tchar {
   );
 }
 
+/// The byte behind every line.
+struct LineFeed;
+
+impl ClassSpec for LineFeed {
+  const CLASS: Class = class(b"\n", &[]);
+}
+
 /// A class from its parts. With a range written the wrong way round it gets none of
 /// its ranges, and the proof that follows each class stops the build.
 pub(super) const fn class(bytes: &'static [u8], ranges: &'static [(u8, u8)]) -> Class {
@@ -104,6 +111,12 @@ impl Positions {
     Self([u16::MAX; SLOTS])
   }
 
+  /// Whether no slot has been written since [`poisoned`](Self::poisoned).
+  #[cfg(all(test, feature = "std"))]
+  pub(crate) fn is_poisoned(&self) -> bool {
+    self.0.iter().all(|&slot| slot == u16::MAX)
+  }
+
   /// The first `count` positions.
   #[inline(always)]
   pub(super) fn first(&self, count: usize) -> Option<&[u16]> {
@@ -128,15 +141,6 @@ pub(super) enum Index {
   Exact,
 }
 
-/// The input, in a form that every block can be loaded from.
-#[derive(Clone, Copy)]
-pub(super) struct Input<'a> {
-  /// At least 64 bytes: the input itself, or a copy with zeros behind it.
-  pub(super) data: &'a [u8],
-  /// How many of them are the input.
-  pub(super) len: usize,
-}
-
 /// What a block hands on to the next one.
 struct Carry {
   /// 1 when the last byte may not stand inside a line, else 0.
@@ -157,17 +161,41 @@ struct Marks {
   third: u64,
 }
 
+/// Whether a head may end in `input`: whether an LF stands two bytes behind another
+/// one, as in CRLFCRLF.
+///
+/// The parsers keep nothing from one call to the next, so an incomplete head comes
+/// again from its first byte, and only the exact path can say that it is incomplete.
+/// This look saves it the index each time. A complete head hardly pays for it: most
+/// often nothing follows it.
+#[inline(always)]
+pub(super) fn may_end<S: Scanner>(scan: S, input: &[u8]) -> bool {
+  let has_end = |block: &[u8; 64]| {
+    let lines = scan.class_mask::<LineFeed>(block);
+    lines & (lines << 2) != 0
+  };
+  if input.ends_with(b"\r\n\r\n") {
+    return true;
+  }
+  // Each block begins with the last two bytes of the one in front, so that both LFs
+  // are in one of them.
+  let mut rest = input;
+  while let Some(block) = rest.first_chunk() {
+    if has_end(block) {
+      return true;
+    }
+    rest = rest.get(62..).unwrap_or_default();
+  }
+  input.last_chunk().is_some_and(has_end)
+}
+
 /// Finds the positions of the head at the start of `input`, whose lines may hold
 /// the bytes of `P`.
 #[inline(always)]
-pub(super) fn index<S: Scanner, P: ClassSpec>(
-  scan: S,
-  input: Input<'_>,
-  out: &mut Positions,
-) -> Index {
+pub(super) fn index<S: Scanner, P: ClassSpec>(scan: S, input: &[u8], out: &mut Positions) -> Index {
   // No start line begins with anything else, and an empty line in front of one
   // would pass for the end of a head.
-  if !input.data.first().is_some_and(u8::is_ascii_graphic) {
+  if !input.first().is_some_and(u8::is_ascii_graphic) {
     return Index::Exact;
   }
   // As if an LF stood in front of the head, and a line's byte in front of that.
@@ -178,8 +206,7 @@ pub(super) fn index<S: Scanner, P: ClassSpec>(
   };
   let mut count = 0usize;
   let mut base = 0usize;
-  let input_bytes = input.data.get(..input.len).unwrap_or_default();
-  let (blocks, rest) = input_bytes.as_chunks::<64>();
+  let (blocks, rest) = input.as_chunks::<64>();
   let last = 'blocks: {
     for bytes in blocks {
       if let Some(marks) = classify::<S, P>(scan, bytes, 0, &mut carry) {
@@ -195,12 +222,12 @@ pub(super) fn index<S: Scanner, P: ClassSpec>(
     if rest.is_empty() {
       return Index::Exact;
     }
-    // What is left is in the last 64 bytes of `data`. Their masks are shifted
-    // until bit 0 stands for the first byte that no block has had.
-    let Some(bytes) = input.data.last_chunk::<64>() else {
+    // What is left is in the last 64 bytes. Their masks are shifted until bit 0
+    // stands for the first byte that no block has had.
+    let Some(bytes) = input.last_chunk::<64>() else {
       return Index::Exact;
     };
-    let shift = base.wrapping_sub(input.data.len().wrapping_sub(64)) as u32;
+    let shift = base.wrapping_sub(input.len().wrapping_sub(64)) as u32;
     match classify::<S, P>(scan, bytes, shift, &mut carry) {
       Some(marks) if marks.third != 0 => marks,
       _ => return Index::Exact,
@@ -214,10 +241,10 @@ pub(super) fn index<S: Scanner, P: ClassSpec>(
   let end = at.wrapping_add(4);
   // Positions have 16 bits. In a head that ends behind them, some would name bytes
   // at its start.
-  if end > input.len.min(usize::from(u16::MAX)) {
+  if end > input.len().min(usize::from(u16::MAX)) {
     return Index::Exact;
   }
-  let run = input.data.get(at..).and_then(|rest| rest.first_chunk());
+  let run = input.get(at..).and_then(|rest| rest.first_chunk());
   // Up to that CR and no further: what follows a head is not this stage's
   // business.
   let keep = 1u64.wrapping_shl(bit).wrapping_sub(1) >> 1;

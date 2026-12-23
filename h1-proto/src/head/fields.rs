@@ -15,7 +15,7 @@ use core::marker::PhantomData;
 use memspan::{Class, ClassSpec, Scanner, Tier, TierKind, WithTier};
 
 use super::{
-  index::{FieldContent, Index, Input, Positions, Printable, class, index},
+  index::{FieldContent, Index, Positions, Printable, class, index, may_end},
   request_line::{RequestLine, Target},
   scan::{FieldSpan, INBOUND_KEY_FIELDS, KeyFields, MAX_HEADERS, record_key_field},
   stateless::HeaderSpan,
@@ -87,6 +87,10 @@ const fn key_letter(len: usize) -> u8 {
 // One bit for each field line.
 const _: () = assert!(MAX_HEADERS <= u64::BITS as usize);
 
+/// The length of an input from which on the index is faster than the exact path. It
+/// is also the least that stage one can load.
+pub(super) const MIN_LENGTH: usize = 64;
+
 /// A head that the index has read.
 pub(crate) struct IndexedHead<L> {
   /// The start line, when it has the plain form. The line's codec reads any
@@ -104,7 +108,8 @@ pub(crate) struct IndexedHead<L> {
 
 /// Reads the head at the start of `input`, which is all that the exact path may
 /// look at too. `None` means that the exact path has to be asked: also when the
-/// head has more fields than `spans` has places, or ends behind `u16::MAX`.
+/// input is shorter than [`MIN_LENGTH`], and when the head has more fields than
+/// `spans` has places or ends behind `u16::MAX`.
 ///
 /// `key` must be empty. It is written only for a head that is returned.
 #[inline(always)]
@@ -115,6 +120,9 @@ pub(crate) fn read_head<'a, L: PlainLine<'a>>(
   spans: &mut [HeaderSpan],
   key: &mut KeyFields,
 ) -> Option<IndexedHead<L>> {
+  if input.len() < MIN_LENGTH {
+    return None;
+  }
   let task = ReadHead::<L, false> {
     input,
     positions,
@@ -210,21 +218,13 @@ impl<'a, L: PlainLine<'a>, const WIDE: bool> WithTier for ReadHead<'a, '_, L, WI
     if scan.kind() == TierKind::Scalar {
       return Answer::Exact;
     }
-    let pad;
-    let data = if self.input.len() < 64 {
-      pad = padded(self.input);
-      pad.as_slice()
-    } else {
-      self.input
-    };
-    let input = Input {
-      data,
-      len: self.input.len(),
-    };
+    let input = self.input;
     let found = if WIDE {
       index::<S, FieldContent>(scan, input, self.positions)
-    } else {
+    } else if may_end(scan, input) {
       index::<S, Printable>(scan, input, self.positions)
+    } else {
+      Index::Exact
     };
     let (end, count) = match found {
       Index::Head { end, positions } => (end, positions),
@@ -234,31 +234,20 @@ impl<'a, L: PlainLine<'a>, const WIDE: bool> WithTier for ReadHead<'a, '_, L, WI
     let Some(positions) = self.positions.first(count) else {
       return Answer::Exact;
     };
-    let Some(lines) = read_lines::<WIDE>(data, positions, self.spans) else {
+    let Some(lines) = read_lines::<WIDE>(input, positions, self.spans) else {
       return Answer::Wider;
     };
 
-    record_keys(self.input, self.spans, lines.candidates, self.key);
-    let head = self.input.get(..end).unwrap_or_default();
+    record_keys(input, self.spans, lines.candidates, self.key);
     let line_end = lines.start_line_end.wrapping_sub(2);
     Answer::Head(IndexedHead {
-      line: L::read(scan, head, data, lines.delimiter, line_end),
+      line: L::read(scan, input, lines.delimiter, line_end),
       start_line_end: lines.start_line_end,
       end,
       field_count: lines.field_count,
-      host_is_plain: L::HAS_HOST && is_host_plain(scan, self.input, data, self.key),
+      host_is_plain: L::HAS_HOST && is_host_plain(scan, input, self.key),
     })
   }
-}
-
-/// A copy of fewer than 64 bytes with zeros behind them. No line holds a zero.
-#[inline(never)]
-fn padded(input: &[u8]) -> [u8; 64] {
-  let mut data = [0; 64];
-  for (to, from) in data.iter_mut().zip(input) {
-    *to = *from;
-  }
-  data
 }
 
 /// What the lines of a head gave beside the spans.
@@ -280,14 +269,14 @@ struct Lines {
 /// lengths wrap. Nothing is read through them.
 #[inline(always)]
 fn read_lines<const WIDE: bool>(
-  data: &[u8],
+  input: &[u8],
   positions: &[u16],
   spans: &mut [HeaderSpan],
 ) -> Option<Lines> {
   let (lines, _) = positions.as_chunks::<2>();
   let (&[delimiter, end], lines) = lines.split_first()?;
   let start_line_end = usize::from(end).wrapping_add(2);
-  let &[cr, lf] = data.get(usize::from(end)..start_line_end)?.first_chunk()?;
+  let &[cr, lf] = input.get(usize::from(end)..start_line_end)?.first_chunk()?;
   let mut wrong = u32::from(u16::from_le_bytes([cr, lf]) ^ CRLF);
   let mut candidates = 0u64;
   let mut start = start_line_end;
@@ -298,7 +287,7 @@ fn read_lines<const WIDE: bool>(
     let end = usize::from(end);
     // From the colon to the LF, so that one check of its length does for all six
     // bytes. Even the line of an empty value has three of them.
-    let edges = data.get(delimiter..end.wrapping_add(2))?;
+    let edges = input.get(delimiter..end.wrapping_add(2))?;
     let (&[colon, second, third], &[last, cr, lf]) = (edges.first_chunk()?, edges.last_chunk()?);
     wrong |= u32::from(colon ^ b':');
     wrong |= u32::from(u16::from_le_bytes([cr, lf]) ^ CRLF);
@@ -314,7 +303,7 @@ fn read_lines<const WIDE: bool>(
     if !WIDE {
       wrong |= u32::from(has_blank);
     } else if has_blank {
-      (value, value_end) = trimmed(data, value, end);
+      (value, value_end) = trimmed(input, value, end);
     }
 
     let name_len = delimiter.wrapping_sub(start);
@@ -322,7 +311,7 @@ fn read_lines<const WIDE: bool>(
     *span = HeaderSpan::from_bounded(start, name_len, value, value_len);
     // Many names have the length of a key field, and hardly any its first letter
     // too. Each one that is let through costs a branch that nobody can foretell.
-    let initial = data.get(start).copied().unwrap_or_default();
+    let initial = input.get(start).copied().unwrap_or_default();
     let letter = KEY_LETTERS.get(name_len & 31).copied().unwrap_or_default();
     candidates |= u64::from(initial | 0x20 == letter).wrapping_shl(i as u32);
     start = end.wrapping_add(2);
@@ -337,8 +326,8 @@ fn read_lines<const WIDE: bool>(
 }
 
 /// The value at `from..to` without the OWS around it (RFC 9110 §5.6.3).
-fn trimmed(data: &[u8], mut from: usize, mut to: usize) -> (usize, usize) {
-  let is_blank = |at: usize| matches!(data.get(at), Some(b' ' | b'\t'));
+fn trimmed(input: &[u8], mut from: usize, mut to: usize) -> (usize, usize) {
+  let is_blank = |at: usize| matches!(input.get(at), Some(b' ' | b'\t'));
   while from < to && is_blank(from) {
     from = from.wrapping_add(1);
   }
@@ -399,7 +388,7 @@ impl PlainRequestLine {
   }
 
   /// The line as text.
-  #[inline]
+  #[inline(always)]
   pub(crate) fn text<'a>(&self, head: &'a [u8]) -> RequestLine<'a> {
     let method_len = usize::from(self.method_len);
     let end = usize::from(self.target_end);
@@ -421,15 +410,9 @@ pub(crate) trait PlainLine<'a>: Sized {
   /// Whether the message is a request, where `Host` matters.
   const HAS_HOST: bool;
 
-  /// The line `head[..end]`, when it has the plain form. `delimiter` is its first
-  /// byte that is no `tchar`, and `data` is as in [`Input`].
-  fn read<S: Scanner>(
-    scan: S,
-    head: &'a [u8],
-    data: &[u8],
-    delimiter: usize,
-    end: usize,
-  ) -> Option<Self>;
+  /// The line `input[..end]`, when it has the plain form. `delimiter` is its first
+  /// byte that is no `tchar`.
+  fn read<S: Scanner>(scan: S, input: &'a [u8], delimiter: usize, end: usize) -> Option<Self>;
 }
 
 impl<'a> PlainLine<'a> for PlainRequestLine {
@@ -437,14 +420,8 @@ impl<'a> PlainLine<'a> for PlainRequestLine {
 
   /// Any method but CONNECT, a path without a `%`, and HTTP/1.1 or HTTP/1.0.
   #[inline(always)]
-  fn read<S: Scanner>(
-    scan: S,
-    head: &'a [u8],
-    data: &[u8],
-    delimiter: usize,
-    end: usize,
-  ) -> Option<Self> {
-    let (rest, &[name @ .., minor]) = head.get(..end)?.split_last_chunk::<9>()?;
+  fn read<S: Scanner>(scan: S, input: &'a [u8], delimiter: usize, end: usize) -> Option<Self> {
+    let (rest, &[name @ .., minor]) = input.get(..end)?.split_last_chunk::<9>()?;
     let version = match minor {
       b'1' => Version::Http11,
       b'0' => Version::Http10,
@@ -462,7 +439,7 @@ impl<'a> PlainLine<'a> for PlainRequestLine {
       is_origin_fast_bytes(target)
     } else {
       let at = delimiter.wrapping_add(1);
-      run::<S, OriginForm>(scan, data, at, target.len()) == target.len()
+      run::<S, OriginForm>(scan, input, at, target.len()) == target.len()
     };
     is_plain.then_some(Self {
       method_len: delimiter as u16,
@@ -478,9 +455,9 @@ impl<'a> PlainLine<'a> for StatusLine<'a> {
   /// HTTP/1.1 or HTTP/1.0, a code, and any reason: a line holds no byte that a
   /// reason may not have.
   #[inline(always)]
-  fn read<S: Scanner>(_: S, head: &'a [u8], _: &[u8], _: usize, end: usize) -> Option<Self> {
+  fn read<S: Scanner>(_: S, input: &'a [u8], _: usize, end: usize) -> Option<Self> {
     let (&[version @ .., before, a, b, c, behind], reason) =
-      head.get(..end)?.split_first_chunk::<13>()?;
+      input.get(..end)?.split_first_chunk::<13>()?;
     let version = match &version {
       b"HTTP/1.1" => Version::Http11,
       b"HTTP/1.0" => Version::Http10,
@@ -522,7 +499,7 @@ fn text_from(head: &[u8], end: usize) -> Option<&str> {
 /// Whether `Host` came once, with a value that is valid at a look: empty, or a
 /// `reg-name` without a `%`, with or without a port.
 #[inline(always)]
-fn is_host_plain<S: Scanner>(scan: S, input: &[u8], data: &[u8], key: &KeyFields) -> bool {
+fn is_host_plain<S: Scanner>(scan: S, input: &[u8], key: &KeyFields) -> bool {
   // SSE2: as for the target, the exact path's table is cheaper.
   if key.host_count != 1 || scan.kind() == TierKind::Sse2 {
     return false;
@@ -533,7 +510,7 @@ fn is_host_plain<S: Scanner>(scan: S, input: &[u8], data: &[u8], key: &KeyFields
   let Some(value) = span.value_in(input) else {
     return false;
   };
-  let name = run::<S, RegName>(scan, data, span.value_at(), value.len());
+  let name = run::<S, RegName>(scan, input, span.value_at(), value.len());
   match value.get(name..) {
     Some([]) => true,
     Some([b':', port @ ..]) => name != 0 && port.iter().all(u8::is_ascii_digit),
@@ -544,7 +521,7 @@ fn is_host_plain<S: Scanner>(scan: S, input: &[u8], data: &[u8], key: &KeyFields
 /// How many of the `len` bytes from `at` on stand in front of the first one that
 /// is not in `C`.
 #[inline(always)]
-fn run<S: Scanner, C: ClassSpec>(scan: S, data: &[u8], at: usize, len: usize) -> usize {
+fn run<S: Scanner, C: ClassSpec>(scan: S, input: &[u8], at: usize, len: usize) -> usize {
   // Half a block is enough for most paths and hosts, and saves half of the work
   // where a vector has 16 bytes.
   let half = matches!(scan.kind(), TierKind::Neon | TierKind::Simd128);
@@ -552,13 +529,13 @@ fn run<S: Scanner, C: ClassSpec>(scan: S, data: &[u8], at: usize, len: usize) ->
   while done < len {
     let from = at.wrapping_add(done);
     let (members, width) = if half {
-      let Some((block, shift)) = window::<32>(data, from) else {
+      let Some((block, shift)) = window::<32>(input, from) else {
         return done;
       };
       let members = scan.class_mask_32::<C>(block);
       (u64::from(members.wrapping_shr(shift)), 32)
     } else {
-      let Some((block, shift)) = window::<64>(data, from) else {
+      let Some((block, shift)) = window::<64>(input, from) else {
         return done;
       };
       (scan.class_mask::<C>(block).wrapping_shr(shift), 64)
@@ -572,15 +549,15 @@ fn run<S: Scanner, C: ClassSpec>(scan: S, data: &[u8], at: usize, len: usize) ->
   len
 }
 
-/// The `N` bytes from `at` on, or the last `N` of `data` where fewer are left. A
+/// The `N` bytes from `at` on, or the last `N` of `input` where fewer are left. A
 /// mask of them has bit 0 for the byte at `at` once it is shifted right by the
 /// second value.
 #[inline(always)]
-fn window<const N: usize>(data: &[u8], at: usize) -> Option<(&[u8; N], u32)> {
-  let start = at.min(data.len().checked_sub(N)?);
+fn window<const N: usize>(input: &[u8], at: usize) -> Option<(&[u8; N], u32)> {
+  let start = at.min(input.len().checked_sub(N)?);
   let shift = at.wrapping_sub(start);
   if shift >= N {
     return None;
   }
-  Some((data.get(start..)?.first_chunk()?, shift as u32))
+  Some((input.get(start..)?.first_chunk()?, shift as u32))
 }

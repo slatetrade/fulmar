@@ -1,5 +1,6 @@
 //! Forwarders that let the workspace's `transfer-coding` differential
-//! (`coding-corpus`) feed this crate's RFC 9112 §7 `Transfer-Encoding` reader.
+//! (`coding-corpus`) feed this crate's RFC 9112 §7 `Transfer-Encoding` reader, and
+//! that let `tests/both_paths` ask the exact path of the stateless head parsers.
 //!
 //! Gated behind `differential`, doc-hidden, and exempt from semver. The
 //! accumulator that decides how a message is framed is `pub(crate)`, so nothing
@@ -22,7 +23,38 @@
 //! crate-private targets are what `rustdoc::private_intra_doc_links` refuses
 //! under `-D warnings`.
 
-use crate::validate::{CodingList, Codings};
+use crate::{
+  H1Error, HeaderSlots, ParseOptions, ParsedRequestHead, ParsedResponseHead,
+  head::stateless::{parse_request_head_strict, parse_response_head_strict},
+  validate::{CodingList, Codings},
+};
+
+/// The public `parse_request_head_into` without the index that a build with
+/// `memspan` asks first. Both have to give the same answer to every input.
+///
+/// # Errors
+///
+/// As there.
+pub fn parse_request_head_exactly<'a, 's, const N: usize>(
+  input: &'a [u8],
+  slots: &'s mut HeaderSlots<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
+  parse_request_head_strict(input, slots, options)
+}
+
+/// The public `parse_response_head_into`, as `parse_request_head_exactly`.
+///
+/// # Errors
+///
+/// As there.
+pub fn parse_response_head_exactly<'a, 's, const N: usize>(
+  input: &'a [u8],
+  slots: &'s mut HeaderSlots<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
+  parse_response_head_strict(input, slots, options)
+}
 
 /// What this crate's RFC 9112 §6.3 item 4 classification says about one
 /// `Transfer-Encoding` list.

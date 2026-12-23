@@ -265,7 +265,7 @@ jobs:
       - run: cargo hack test -p uri-proto --each-feature
       - run: cargo hack build -p h1-proto --each-feature
       - run: cargo hack test -p h1-proto --each-feature
-      - run: cargo hack test -p h1-proto --feature-powerset --exclude-features default,differential,index,test-no-panic,test-no-panic-lie
+      - run: cargo hack test -p h1-proto --feature-powerset --exclude-features default,differential,test-no-panic,test-no-panic-lie
       - run: cargo hack build -p h2-proto --each-feature
       - run: cargo hack test -p h2-proto --each-feature
       - run: cargo hack build -p h3-proto --each-feature
@@ -1171,7 +1171,7 @@ jobs:
       - name: no-panic link-time verification — h1-proto + memspan (release + fat LTO)
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p h1-proto --release --features test-no-panic,index --test no_panic
+        run: cargo test -p h1-proto --release --features test-no-panic,memspan --test no_panic
       # http-semantics needs fat LTO for the same reason h1-proto does, and
       # its steps are a gate the crate did not have rather than a repair of a
       # broken one. Three of the shims here — the RFC 9110 §5.6.6 list walk, the

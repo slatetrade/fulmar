@@ -1,5 +1,22 @@
 # UNRELEASED
 
+## `h1-proto` — the stateless head parsers index a head before they read it
+
+### Added
+
+- **`ParsedRequestHead::method_bytes`, `target_bytes` and `version`** give the parts of the request
+  line without the walk over them that a `&str` takes.
+
+### Changed
+
+- **With the feature `memspan`, `parse_request_head_into` and `parse_response_head_into` find all lines
+  of a head at once,** from two bit masks for each 64 bytes, and take about half the time. What the
+  parsers accept, what they refuse, and the kind and offset of each error are as before.
+- **`HeaderSlots` has 1,024 bytes with `memspan`** at its default capacity, instead of 520, and is aligned
+  to 64 bytes. A caller that keeps one for each connection pays for that.
+- **`HeaderField` keeps a name as bytes.** `name()` checks them for UTF-8 with each call, and a walk over
+  `headers()` no longer does. `ParsedRequestHead::request_line` is no longer a `const fn`.
+
 ## `h1-proto` — a request whose last transfer coding is not `chunked` is a 400
 
 ### Fixed
