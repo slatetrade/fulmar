@@ -1842,6 +1842,77 @@ fn debug_of_a_media_type_parameter_walk_prints_no_parameter_byte() {
   }
 }
 
+#[test]
+fn media_type_fused_singleton_bare_commas_and_precedence() {
+  // Bare commas at start, middle, end, or behind a bounded parameter fault are
+  // all `NotASingleton`.
+  for value in [
+    b",text/plain".as_slice(),
+    b" , text/plain",
+    b"text/plain,",
+    b"text/plain, text/html",
+    b"text/plain;charset=utf-8, text/html",
+    b"text/plain;bad, text/html",
+    b"bad, text/plain",
+  ] {
+    assert_eq!(
+      media_type(value).err(),
+      Some(MediaError::NotASingleton),
+      "{value:?}"
+    );
+  }
+
+  // A comma inside a valid quoted parameter value stays data, and empty
+  // parameter slots remain legal under §5.6.6.
+  let quoted = media_type(b"text/plain;;a=\"x,y\";").expect("valid quoted comma");
+  assert_eq!((quoted.ty(), quoted.subtype()), ("text", "plain"));
+  let mut params = quoted.params();
+  assert!(matches!(
+    params.next(),
+    Some(Ok((b"a", ParamValue::Quoted(b"x,y"))))
+  ));
+  assert!(params.next().is_none());
+
+  // An unbounded refusal whose trailing quoted string holds a comma reports the
+  // parameter fault rather than `NotASingleton`.
+  assert_eq!(
+    media_type(b"text/plain;bad;c=\"d,e").err(),
+    Some(MediaError::ValuelessParameter)
+  );
+
+  // Precedence: `InvalidQuotedByte` beats both `NotASingleton` and
+  // `NotAMediaType`, while `NotAMediaType` beats parameter faults and
+  // `UnterminatedQuotedString`.
+  assert_eq!(
+    media_type(b"bad;a=\"\x00\"").err(),
+    Some(MediaError::Parameters(ListError::InvalidQuotedByte))
+  );
+  assert_eq!(
+    media_type(b"text/plain;a=\"\x00\", text/html").err(),
+    Some(MediaError::Parameters(ListError::InvalidQuotedByte))
+  );
+  assert_eq!(
+    media_type(b"bad;charset").err(),
+    Some(MediaError::NotAMediaType)
+  );
+  assert_eq!(
+    media_type(b"bad;a=\"open").err(),
+    Some(MediaError::NotAMediaType)
+  );
+  assert_eq!(media_type(b"").err(), Some(MediaError::NotAMediaType));
+  assert_eq!(media_type(b" \t ").err(), Some(MediaError::NotAMediaType));
+
+  // A parameter `NotAToken` stays `Parameters(NotAToken)`, not `NotAMediaType`.
+  assert_eq!(
+    media_type(b"text/plain;a=foo bar").err(),
+    Some(MediaError::Parameters(ListError::NotAToken))
+  );
+  assert_eq!(
+    media_type(b"text/plain;a=\"unterm, text/html").err(),
+    Some(MediaError::Parameters(ListError::UnterminatedQuotedString))
+  );
+}
+
 /// Tests that collect into a `Vec`: gated to the tiers that have a heap, since
 /// the bare `no_std` tier has neither an allocator nor the `alloc as std` alias.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]

@@ -529,7 +529,6 @@ http_semantics::grammar::ValuelessParameter::Reported
 http_semantics::grammar::after_close
 http_semantics::grammar::empty_slot
 http_semantics::grammar::eq_ignore_ascii
-http_semantics::grammar::has_bare_comma
 http_semantics::grammar::is_field_vchar
 http_semantics::grammar::is_protocol
 http_semantics::grammar::is_protocol_list
@@ -543,7 +542,6 @@ http_semantics::grammar::list_elements
 http_semantics::grammar::lists_a_protocol
 http_semantics::grammar::member_end
 http_semantics::grammar::param_value_at
-http_semantics::grammar::parameter_end
 http_semantics::grammar::parameterised_list
 http_semantics::grammar::parameterised_list_with
 http_semantics::grammar::parse_param
