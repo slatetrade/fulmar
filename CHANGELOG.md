@@ -11,6 +11,7 @@
 
 ### Changed
 
+- A walk over the fields of a `HeadView` costs fewer instructions for each line.
 - `HeadView` and `FieldsIter` are two words larger.
 
 ## `h1-proto` — a connection indexes a head before it reads it
