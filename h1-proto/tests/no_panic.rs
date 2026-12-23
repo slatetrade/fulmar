@@ -15,7 +15,9 @@
 //! `parse_request_head_into` and `parse_response_head_into`,
 //! `parse_request_line`, `parse_status_line`,
 //! `Target::scheme`, `Target::authority`, `Target::path_and_query`, `target_uri`,
-//! `parse_chunk_size`, `head_digest` and the inbound body budget's four leaves —
+//! `parse_chunk_size` (internal leaf and stateless line parser),
+//! `parse_chunk_data_end`, `parse_chunk`, `parse_chunk_trailers_into`,
+//! `head_digest` and the inbound body budget's four leaves —
 //! `overruns`, `charge`, `widen` and `headroom` — are each link-checked via
 //! `#[no_panic]` shims: the head-terminator scan, the §3 request-line codec,
 //! the §4 status-line codec, the request-target parts and §3.3 target URI, the
@@ -154,9 +156,10 @@ use h1_proto::{
     overruns, parse_chunk_size, parse_request_line, parse_status_line, scan_head,
     validate_field_value, widen,
   },
-  BodyFraming, BodyPlan, Error, HeaderSlots, MAX_HEAD_BYTES, OwnedHead, ParseOptions,
-  PayloadFraming, ResponseContext, Target, parse_request_head_into, parse_response_head_into,
-  target_uri,
+  BodyFraming, BodyPlan, Error, H1Error, HeaderSlots, MAX_HEAD_BYTES, OwnedHead, ParseOptions,
+  ParsedChunk, PayloadFraming, ResponseContext, Target, parse_chunk, parse_chunk_data_end,
+  parse_chunk_size as parse_stateless_chunk_size, parse_chunk_trailers_into,
+  parse_request_head_into, parse_response_head_into, target_uri,
 };
 
 // ── head-terminator scan ──────────────────────────────────────────────────────
@@ -447,6 +450,201 @@ fn parse_chunk_size_is_panic_free() {
   assert!(!shim_parse_chunk_size(black_box(b"")));
   assert!(!shim_parse_chunk_size(black_box(b"g")));
   assert!(!shim_parse_chunk_size(black_box(b" 1")));
+}
+
+// ── stateless chunked decoders ────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `parse_chunk_size` — the stateless RFC 9112 §7.1 chunk-size
+  /// line parser across fast and slow paths.
+  fn shim_stateless_parse_chunk_size(input: &[u8]) -> u64 {
+    match parse_stateless_chunk_size(input) {
+      Ok(Some(parsed)) => parsed
+        .size()
+        .wrapping_add(u64::try_from(parsed.consumed()).unwrap_or(u64::MAX))
+        .wrapping_add(u64::from(parsed.is_last())),
+      Ok(None) => 0,
+      Err(_) => u64::MAX,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `parse_chunk_data_end` — the stateless RFC 9112 §7.1 trailing
+  /// `chunk-data` CRLF validator.
+  fn shim_stateless_parse_chunk_data_end(input: &[u8]) -> usize {
+    match parse_chunk_data_end(input) {
+      Ok(Some(n)) => n,
+      Ok(None) => 0,
+      Err(_) => usize::MAX,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `parse_chunk` — the stateless zero-copy RFC 9112 §7.1 chunk
+  /// element parser with caller-supplied `max_data` bound.
+  fn shim_stateless_parse_chunk(input: &[u8], max_data: usize) -> usize {
+    match parse_chunk(input, max_data) {
+      Ok(Some(chunk)) => match chunk {
+        ParsedChunk::Data(slice) => slice
+          .data()
+          .len()
+          .wrapping_add(slice.consumed())
+          .wrapping_add(chunk.consumed()),
+        ParsedChunk::Last(last) => last.consumed().wrapping_add(chunk.consumed()),
+      },
+      Ok(None) => 0,
+      Err(H1Error::ChunkTooLarge(limit)) => usize::MAX.wrapping_sub(1).wrapping_sub(limit & 0xff),
+      Err(_) => usize::MAX,
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `parse_chunk_trailers_into` — the stateless RFC 9112 §7.1.2
+  /// trailer-section parser into `HeaderSlots`, including O(1) indexing,
+  /// iteration, and case-insensitive lookup.
+  fn shim_stateless_parse_chunk_trailers_into(input: &[u8]) -> usize {
+    let mut slots = HeaderSlots::<16>::new();
+    match parse_chunk_trailers_into(input, &mut slots) {
+      Ok(Some(trailers)) => {
+        let mut acc = trailers
+          .consumed()
+          .wrapping_add(trailers.header_count())
+          .wrapping_add(usize::from(trailers.is_empty()));
+        if let Some(first) = trailers.get(0) {
+          acc = acc
+            .wrapping_add(first.name_bytes().len())
+            .wrapping_add(first.value().len());
+        }
+        for field in trailers.headers() {
+          acc = acc
+            .wrapping_add(field.name().len())
+            .wrapping_add(field.name_bytes().len())
+            .wrapping_add(field.value().len());
+        }
+        if let Some(sum) = trailers.header("x-sum") {
+          acc = acc.wrapping_add(sum.len());
+        }
+        for value in trailers.header_all("x-tag") {
+          acc = acc.wrapping_add(value.len());
+        }
+        acc
+      }
+      Ok(None) => slots.len(),
+      Err(_) => slots.capacity(),
+    }
+  }
+}
+
+#[test]
+fn stateless_chunked_parsers_are_panic_free() {
+  // `parse_chunk_size`: fast path, last-chunk, extensions, >16-digit padding,
+  // partial split-CR, bare LF, and overflow.
+  assert_eq!(shim_stateless_parse_chunk_size(black_box(b"1a\r\n")), 30);
+  assert_eq!(shim_stateless_parse_chunk_size(black_box(b"0\r\n")), 4);
+  assert_eq!(
+    shim_stateless_parse_chunk_size(black_box(b"5;a=\"x;y\"\r\n")),
+    16
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk_size(black_box(b"00000000000000001\r\n")),
+    20
+  );
+  assert_eq!(shim_stateless_parse_chunk_size(black_box(b"5\r")), 0);
+  assert_eq!(shim_stateless_parse_chunk_size(black_box(b"")), 0);
+  assert_eq!(shim_stateless_parse_chunk_size(black_box(b"5\n")), u64::MAX);
+  assert_eq!(
+    shim_stateless_parse_chunk_size(black_box(b"10000000000000000\r\n")),
+    u64::MAX
+  );
+
+  // `parse_chunk_data_end`: CRLF, partial empty/lone-CR, and non-CRLF faults.
+  assert_eq!(shim_stateless_parse_chunk_data_end(black_box(b"\r\n")), 2);
+  assert_eq!(shim_stateless_parse_chunk_data_end(black_box(b"")), 0);
+  assert_eq!(shim_stateless_parse_chunk_data_end(black_box(b"\r")), 0);
+  assert_eq!(
+    shim_stateless_parse_chunk_data_end(black_box(b"\rX")),
+    usize::MAX
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk_data_end(black_box(b"\n")),
+    usize::MAX
+  );
+
+  // `parse_chunk`: data chunk, last chunk, extensions, partial, `max_data`
+  // refusal on the size line, unaddressable size refusal, and early malformed
+  // data-CRLF.
+  assert_eq!(
+    shim_stateless_parse_chunk(black_box(b"5\r\nhello\r\n"), black_box(16)),
+    25
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk(black_box(b"0\r\n\r\n"), black_box(0)),
+    6
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk(black_box(b"2;e=1\r\nhi\r\n"), black_box(16)),
+    24
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk(black_box(b"5\r\nhel"), black_box(16)),
+    0
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk(black_box(b"5\r\nhello\r"), black_box(16)),
+    0
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk(black_box(b"6\r\n"), black_box(5)),
+    usize::MAX - 6
+  );
+  assert!(
+    shim_stateless_parse_chunk(black_box(b"ffffffffffffffff\r\nabc"), black_box(usize::MAX)) > 0
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk(black_box(b"5\r\nhelloX"), black_box(16)),
+    usize::MAX
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk(black_box(b"5\r\nhello\rX"), black_box(16)),
+    usize::MAX
+  );
+
+  // `parse_chunk_trailers_into`: 2-byte empty fast path, multi-line trailers
+  // below and above the 64-byte SIMD threshold, partial, bare LF, and obs-fold.
+  assert_eq!(
+    shim_stateless_parse_chunk_trailers_into(black_box(b"\r\n")),
+    3
+  );
+  assert!(
+    shim_stateless_parse_chunk_trailers_into(black_box(
+      b"X-Sum: sha256=ok\r\nX-Tag: one\r\nx-tag: two\r\n\r\n"
+    )) > 40
+  );
+  assert!(
+    shim_stateless_parse_chunk_trailers_into(black_box(
+      b"X-Sum: sha256=0123456789abcdef0123456789abcdef\r\nX-Tag: alpha-beta-gamma\r\n\r\n"
+    )) > 70
+  );
+  assert_eq!(shim_stateless_parse_chunk_trailers_into(black_box(b"")), 0);
+  assert_eq!(
+    shim_stateless_parse_chunk_trailers_into(black_box(b"\r")),
+    0
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk_trailers_into(black_box(b"X-Sum: ok\r\n")),
+    0
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk_trailers_into(black_box(b"\n")),
+    16
+  );
+  assert_eq!(
+    shim_stateless_parse_chunk_trailers_into(black_box(b" X-Fold: bad\r\n\r\n")),
+    16
+  );
 }
 
 // ── head digest ───────────────────────────────────────────────────────────────

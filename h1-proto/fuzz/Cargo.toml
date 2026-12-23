@@ -32,5 +32,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "stateless_chunked"
+path = "fuzz_targets/stateless_chunked.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: not a member of the fulmar workspace.
 [workspace]
