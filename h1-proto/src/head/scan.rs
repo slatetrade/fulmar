@@ -481,7 +481,7 @@ pub(crate) fn scan_head_from_buffer(
 
       let mut at = start_line_end;
       let mut rest = bounded.get(start_line_end..).unwrap_or_default();
-      let mut field_count: u16 = 0;
+      let mut field_count = 0usize;
       let mut key = KeyFields::default();
 
       while let Some(&first) = rest.first() {
@@ -504,7 +504,7 @@ pub(crate) fn scan_head_from_buffer(
         if first == b'\n' {
           return Err(malformed(at, BARE_CR_OR_LF));
         }
-        if usize::from(field_count) >= MAX_HEADERS {
+        if field_count >= MAX_HEADERS {
           return finish_overflow_from_buffer(bounded, input.len(), at);
         }
 
@@ -612,7 +612,7 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
 
       let mut at = start_line_end;
       let mut rest = head.get(start_line_end..).unwrap_or_default();
-      let mut field_count: u16 = 0;
+      let mut field_count = 0usize;
       let mut key = KeyFields::default();
 
       loop {
@@ -647,7 +647,7 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
         if first == b'\n' {
           return Err(malformed(at, BARE_CR_OR_LF));
         }
-        if usize::from(field_count) >= MAX_HEADERS {
+        if field_count >= MAX_HEADERS {
           return finish_overflow_head_block(head, at);
         }
 

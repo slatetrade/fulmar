@@ -1331,15 +1331,11 @@ impl Connection<Client, Tunnel> {
     let head = input.get(..end).unwrap_or_default();
     let leftover = input.get(end..).unwrap_or_default();
 
-    let head = match Received::<StatusLine<'_>>::from_block(head) {
-      Ok(head) => head,
-      Err(error) => return Err(self.fail(error)),
-    };
-    let status = match head.line() {
-      Ok(status) => status,
-      Err(error) => return Err(self.fail(error)),
-    };
-    let view = head.view();
+    let mut read = Received::<StatusLine<'_>>::empty();
+    if let Err(error) = read.read_block(head) {
+      return Err(self.fail(error));
+    }
+    let (view, status) = (*read.view(), *read.line());
     // Every condemnation of the head, from the SAME check General mode applies.
     // A head is a fault or it is not; which mode is reading it cannot change
     // that, and two recipients disagreeing about the same bytes is what RFC 9112
@@ -2533,10 +2529,10 @@ fn classify(
   head: &[u8],
   exchange: ExchangeId,
 ) -> Result<(HeadView<'_>, RequestLine<'_>, Handshake, bool), H1Error> {
-  let head = Received::<RequestLine<'_>>::from_block(head)?;
-  let request = head.line()?;
-  let (framing, directives) = head.validate(&request)?;
-  let view = head.view().with_exchange(exchange);
+  let mut read = Received::<RequestLine<'_>>::empty();
+  read.read_block(head)?;
+  let (framing, directives) = read.validate()?;
+  let (view, request) = (read.view().with_exchange(exchange), *read.line());
   // Every handshake message here is its head — see `HANDSHAKE_HAS_NO_CONTENT`.
   //
   // `Content-Length: 0` announces no octets, so it states the SAME message: RFC

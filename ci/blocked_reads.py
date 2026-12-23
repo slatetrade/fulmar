@@ -18,6 +18,10 @@ access from the registers, and holds what it finds against `LIMITS`:
 It names each load, the function it is in, and the stores that it waits for. A struct that comes
 back in registers, or that is written where it stays, takes such a load away.
 
+The count is an alarm and no measure. One wait for the address of the head block, which the walk
+over the fields hangs on, has cost more than three others together. Before a change is judged by
+it, measure the time as well.
+
 x86-64 Linux only, with `objdump`. `--selftest` checks how it reads instructions, anywhere.
 """
 
@@ -31,8 +35,10 @@ import sys
 LIMITS = {
     "stateless_request": 0,
     "stateless_response": 0,
-    "connection_request": 31,
-    "connection_response": 31,
+    # Four answers of the validation, each a byte, that are tested as one number. Only
+    # branches depend on them.
+    "connection_request": 1,
+    "connection_response": 0,
 }
 
 # A store further back than this many instructions is taken to be in the cache.

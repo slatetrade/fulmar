@@ -184,8 +184,10 @@ fn heads_from_the_field() {
 #[test]
 fn a_connection_reads_by_the_index() {
   fn check<'a, L: FirstLine<'a>>(head: &'a [u8]) {
-    let whole = Received::<L>::from_buffer(head).unwrap().unwrap();
-    let measured = Received::<L>::from_block(head).unwrap();
+    let mut whole = Received::<L>::empty();
+    assert_eq!(whole.read(head), Ok(true));
+    let mut measured = Received::<L>::empty();
+    assert_eq!(measured.read_block(head), Ok(()));
     for received in [whole, measured] {
       assert_eq!(received.is_plain(), has_index(Tier::current().kind()));
       assert_eq!(received.view().block(), head);
@@ -204,7 +206,9 @@ fn a_connection_reads_by_the_index() {
 fn a_measured_head_is_the_whole_block() {
   let head = b"GET / HTTP/1.1\r\nHost: www.example.com\r\nAccept: text/html\r\n\r\n";
   let block = join(&[head, head]);
-  let refused = Received::<RequestLine<'_>>::from_block(&block).err();
+  let refused = Received::<RequestLine<'_>>::empty()
+    .read_block(&block)
+    .err();
   assert!(refused.is_some());
   assert_eq!(refused, scan_head(&block).err());
 }

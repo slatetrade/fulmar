@@ -147,17 +147,16 @@ pub(super) fn assert_response_agrees(tier: Tier, input: &[u8], options: ParseOpt
 /// What the index reads for a connection at this tier. `is_valid` says that the exact
 /// path of the stateless parsers accepts the head.
 fn assert_connection_agrees<'a, L: FirstLine<'a>>(tier: Tier, region: &'a [u8], is_valid: bool) {
-  match Received::<L>::at_tier(tier, region) {
-    Some(head) => assert_received_agrees(&head, region),
-    None => {
-      let can_index = region.len() >= MIN_LENGTH && has_index(tier.kind());
-      let is_scanned = matches!(scan_head_from_buffer(region), Ok(Some(_)));
-      assert!(
-        !(can_index && is_valid && is_scanned),
-        "{tier:?} leaves a connection's valid head to the scanner: {region:?}"
-      );
-    }
+  let mut head = Received::<L>::empty();
+  if head.read_at(tier, region) {
+    return assert_received_agrees(&head, region);
   }
+  let can_index = region.len() >= MIN_LENGTH && has_index(tier.kind());
+  let is_scanned = matches!(scan_head_from_buffer(region), Ok(Some(_)));
+  assert!(
+    !(can_index && is_valid && is_scanned),
+    "{tier:?} leaves a connection's valid head to the scanner: {region:?}"
+  );
 }
 
 /// A head that the index has read for a connection, against the scanner alone. The
@@ -173,16 +172,17 @@ pub(super) fn assert_received_agrees<'a, L: FirstLine<'a>>(
   };
   assert_eq!(end, block.len(), "{input:?}");
   assert_same_place(block, want.block());
-  oracle::assert_views_eq(block, &view, &want);
+  oracle::assert_views_eq(block, view, &want);
   L::assert_agrees(head, &want);
 }
 
 /// The line, the framing and the directives of a request, or its error, against the
 /// codec and the validation over the scanner's view.
 pub(super) fn assert_same_request<'a>(head: &Received<'a, RequestLine<'a>>, view: &HeadView<'a>) {
+  let mut head = *head;
   let got = head
-    .line()
-    .and_then(|line| Ok((line, head.validate(&line)?)));
+    .read_line()
+    .and_then(|()| Ok((*head.line(), head.validate()?)));
   let want = parse_request_line_body(view.start_line_body())
     .and_then(|line| Ok((line, validate_request(&line, view)?)));
   match (got, want) {
@@ -196,7 +196,9 @@ pub(super) fn assert_same_request<'a>(head: &Received<'a, RequestLine<'a>>, view
 
 /// The line of a response, or its error, against the codec.
 pub(super) fn assert_same_response<'a>(head: &Received<'a, StatusLine<'a>>, view: &HeadView<'a>) {
-  match (head.line(), parse_status_line_body(view.start_line_body())) {
+  let mut head = *head;
+  let got = head.read_line().map(|()| *head.line());
+  match (got, parse_status_line_body(view.start_line_body())) {
     (Ok(got), Ok(want)) => assert_same_status_line(&got, &want),
     (got, want) => assert_eq!(got.err(), want.err(), "{:?}", view.block()),
   }
