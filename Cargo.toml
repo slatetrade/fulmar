@@ -56,15 +56,9 @@ smol_str = { version = "0.3", default-features = false }
 bytes = { version = "1", default-features = false }
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
-memspan = { version = "0.2", default-features = false }
+memspan = { version = "0.2.1", default-features = false }
 
 [workspace.lints.rust]
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(fuzzing)'] }
-
-# The index-first head reader of h1-proto needs `Scanner::class_mask` and
-# `Scanner::positions`, which are in no release of memspan yet. This section goes
-# when they are.
-[patch.crates-io]
-memspan = { git = "https://github.com/al8n/memspan", rev = "a7d9e8e676169a94829d9c4089fd789c89d43ffe" }
