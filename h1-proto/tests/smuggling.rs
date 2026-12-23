@@ -53,10 +53,11 @@
 //!
 //! Every refusal also asserts `Error::suggested_status()`, which is what a driver
 //! answers with. Two of them are the interesting ones and they come from RFC
-//! 9112 §6.3 item 4 versus §6.1: a `chunked` that has been placed where it
-//! frames nothing is a MUST-400, while a coding this core cannot decode — with
-//! the framing still intact — is §6.1's 501. So `chunked, gzip` is a 400 and
-//! `gzip, chunked` is a 501, and the pair is asserted rather than described.
+//! 9112 §6.3 item 4 versus §6.1: a list whose final coding is not `chunked`
+//! frames nothing and is a MUST-400, while a coding this core cannot decode —
+//! with the framing still intact — is §6.1's 501. So `chunked, gzip` and a bare
+//! `gzip` are 400s and `gzip, chunked` is a 501, and each is asserted rather
+//! than described.
 
 use h1_proto::{
   BodyPlan, Connection, Error, Event, General, H1Error, HeadView, Item, Server, StartLine,
@@ -1001,16 +1002,16 @@ fn a_parameterized_chunked_coding_does_not_frame_the_message() {
 }
 
 // RFC 9112 §6.3 item 4 versus §6.1, and the ORDER they are applied in — which is
-// the whole content of this vector pair. Item 4: "If a Transfer-Encoding header
+// the whole content of these vectors. Item 4: "If a Transfer-Encoding header
 // field is present in a request and the chunked transfer coding is not the final
 // encoding, the message body length cannot be determined reliably; the server
 // MUST respond with the 400 (Bad Request) status code and then close the
 // connection." §6.1: a server that receives a transfer coding it does not
-// understand "SHOULD respond with 501". So `chunked, gzip` frames nothing → 400,
-// while `gzip, chunked` still ends where its chunked stream ends → 501, and the
-// difference is a status a driver will actually send.
+// understand "SHOULD respond with 501". So `chunked, gzip` and `gzip` alone
+// frame nothing → 400, while `gzip, chunked` still ends where its chunked stream
+// ends → 501, and the difference is a status a driver will actually send.
 #[test]
-fn a_misplaced_chunked_is_a_400_and_an_undecodable_one_a_501() {
+fn a_list_not_ending_in_chunked_is_a_400_an_undecodable_one_under_it_a_501() {
   let misplaced = refused(
     b"POST /u HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
     SuggestedStatus::BadRequest,
@@ -1041,10 +1042,27 @@ fn a_misplaced_chunked_is_a_400_and_an_undecodable_one_a_501() {
       SuggestedStatus::NotImplemented,
       Reason::UnsupportedCoding(why::ONLY_CHUNKED),
     ),
-    // A coding with no chunked anywhere is the same 501: nothing frames it, and
-    // nothing here can decode it either.
+    // A list with no chunked anywhere does not end in chunked either: item 4's
+    // 400, ahead of §6.1's 501 for the codings nothing here can decode.
     (
       b"POST /u HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n",
+      SuggestedStatus::BadRequest,
+      Reason::Framing(why::CHUNKED_NOT_FINAL),
+    ),
+    (
+      b"POST /u HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: bogus\r\n\r\n",
+      SuggestedStatus::BadRequest,
+      Reason::Framing(why::CHUNKED_NOT_FINAL),
+    ),
+    (
+      b"POST /u HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, deflate\r\n\r\n",
+      SuggestedStatus::BadRequest,
+      Reason::Framing(why::CHUNKED_NOT_FINAL),
+    ),
+    // An unknown coding under a final chunked leaves the body delimited, so it
+    // is the 501.
+    (
+      b"POST /u HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: bogus, chunked\r\n\r\n",
       SuggestedStatus::NotImplemented,
       Reason::UnsupportedCoding(why::ONLY_CHUNKED),
     ),

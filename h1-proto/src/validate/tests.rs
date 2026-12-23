@@ -213,10 +213,10 @@ fn content_length_anomalies() {
 
 // RFC 9112 §6.3 item 3 (both fields → handled as an error, §6.1: the server
 // MUST close the connection after responding), item 4's request half (chunked
-// not the final coding → 400), §6.1 (a coding the server does not understand →
-// 501; chunked applied more than once is forbidden; an HTTP/1.0 message with
-// Transfer-Encoding has faulty framing), and §7.1 (chunked defines no
-// parameters; their presence SHOULD be an error).
+// not the final coding → 400), §6.1 (a coding the server does not understand,
+// beneath a final chunked → 501; chunked applied more than once is forbidden; an
+// HTTP/1.0 message with Transfer-Encoding has faulty framing), and §7.1 (chunked
+// defines no parameters; their presence SHOULD be an error).
 #[test]
 fn transfer_encoding_rules() {
   // TE + CL:
@@ -272,8 +272,9 @@ fn transfer_encoding_rules() {
   );
 
   // The two failure classes are distinguished by the status a server is advised
-  // to answer with: §6.1's SHOULD-501 for a coding it cannot decode, §6.3 item
-  // 4's MUST-400 for a chunked that does not frame the message.
+  // to answer with: §6.1's SHOULD-501 for a coding it cannot decode beneath a
+  // final chunked, §6.3 item 4's MUST-400 for a list that does not frame the
+  // message.
   assert_eq!(
     sreq(b"POST / HTTP/1.1\r\nHost: h.example\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"),
     SuggestedStatus::NotImplemented
@@ -292,11 +293,24 @@ fn transfer_encoding_rules() {
     sreq(b"POST / HTTP/1.1\r\nHost: h.example\r\nTransfer-Encoding: chunked, chunked\r\n\r\n"),
     SuggestedStatus::BadRequest
   );
-  // A list with no chunked in it at all is not a misplaced chunked: item 4's
-  // MUST-400 is a rule about the chunked a message carries, so what is left is
-  // §6.1's SHOULD-501 for a coding the server does not understand.
+  // A list with no chunked in it at all does not end in chunked either, so item
+  // 4's MUST-400 covers it, ahead of §6.1's SHOULD-501 for a coding the server
+  // does not understand.
+  for raw in [
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nTransfer-Encoding: gzip\r\n\r\n".as_slice(),
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nTransfer-Encoding: bogus\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nTransfer-Encoding: gzip, deflate\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: deflate\r\n\r\n",
+  ] {
+    assert!(matches!(
+      vreq(raw),
+      Err(H1Error::Framing(CHUNKED_NOT_FINAL))
+    ));
+    assert_eq!(sreq(raw), SuggestedStatus::BadRequest);
+  }
+  // With chunked final the body is delimited, and what is left is the 501.
   assert_eq!(
-    sreq(b"POST / HTTP/1.1\r\nHost: h.example\r\nTransfer-Encoding: gzip\r\n\r\n"),
+    sreq(b"POST / HTTP/1.1\r\nHost: h.example\r\nTransfer-Encoding: bogus, chunked\r\n\r\n"),
     SuggestedStatus::NotImplemented
   );
   // A field line with no coding on it frames nothing, which is the 400.
@@ -426,9 +440,18 @@ fn response_framing_branches() {
     vresp(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"),
     BodyFraming::Chunked
   );
-  // A list naming no chunked at all delimits nothing either (¶2).
+  // A list naming no chunked at all delimits nothing either (¶2): where the
+  // request side answers 400, a response is read until the close.
   assert_eq!(
     vresp(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n"),
+    BodyFraming::ReadToClose
+  );
+  assert_eq!(
+    vresp(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: bogus\r\n\r\n"),
+    BodyFraming::ReadToClose
+  );
+  assert_eq!(
+    vresp(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, deflate\r\n\r\n"),
     BodyFraming::ReadToClose
   );
   // §6.1 (chunked applied more than once) and §7.1 (chunked takes no

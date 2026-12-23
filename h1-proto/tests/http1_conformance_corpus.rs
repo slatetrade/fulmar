@@ -348,6 +348,11 @@ fn request_conformance_and_smuggling_anomalies() {
       expected: Expected::Reject(SuggestedStatus::BadRequest),
     },
     ReqVector {
+      name: "request Transfer-Encoding without chunked",
+      wire: b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip\r\n\r\n",
+      expected: Expected::Reject(SuggestedStatus::BadRequest),
+    },
+    ReqVector {
       name: "HTTP/1.0 Transfer-Encoding chunked",
       wire: b"POST / HTTP/1.0\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
       expected: Expected::Reject(SuggestedStatus::BadRequest),

@@ -128,15 +128,15 @@ pub(crate) struct HeadDirectives {
 /// - §6.1 framing: an HTTP/1.0 request carrying `Transfer-Encoding` has faulty
 ///   framing; `Transfer-Encoding` together with `Content-Length` is a
 ///   [`Framing`](crate::error::H1Error::Framing) error (§6.3 item 3 — the
-///   server MUST also close the connection after responding, §6.1); a
-///   `Transfer-Encoding` that carries `chunked` anywhere but as its single,
-///   final, unparameterized coding (§7.1 defines no parameters for it), and one
-///   that lists no coding at all, are `Framing` errors, which §6.3 item 4's
-///   request half makes a MUST-400; a list carrying a coding this core cannot
-///   decode, with no misplaced `chunked` to diagnose ahead of it, is
+///   server MUST also close the connection after responding, §6.1). A
+///   `Transfer-Encoding` whose final coding is not `chunked` is a `Framing`
+///   error too, which §6.3 item 4's request half makes a MUST-400, and so are a
+///   `chunked` applied more than once or carrying parameters (§7.1 defines none)
+///   and a field that lists no coding at all. A final `chunked` over a coding
+///   this core cannot decode is
 ///   [`UnsupportedCoding`](crate::error::H1Error::UnsupportedCoding), which
-///   §6.1 answers with 501 — so `chunked, gzip` is a 400, while `gzip, chunked`
-///   and a bare `gzip` are 501s. Coding names compare ASCII case-insensitively
+///   §6.1 answers with 501. So `gzip` and `chunked, gzip` are 400s, while
+///   `gzip, chunked` is a 501. Coding names compare ASCII case-insensitively
 ///   (§7), and a `Transfer-Encoding` spread over several field lines folds into
 ///   one list first (RFC 9110 §5.2) — `chunked` on one line and `gzip` on the
 ///   next is `chunked, gzip`, a chunked that no longer frames anything.
@@ -497,8 +497,12 @@ pub fn parse_content_length(v: &[u8]) -> Result<u64, H1Error> {
 const HTTP_10_WITH_TRANSFER_ENCODING: &str = "HTTP/1.0 message carries Transfer-Encoding";
 
 /// RFC 9112 §7.1 is the only transfer coding this core implements; §6.1 answers
-/// a request carrying any other with 501.
+/// a request carrying another beneath a final `chunked` with 501.
 const ONLY_CHUNKED: &str = "this core decodes only chunked";
+
+/// RFC 9112 §6.3 item 4: a list whose final coding is not `chunked` does not
+/// delimit the body.
+const CHUNKED_NOT_FINAL: &str = "chunked is not the final transfer coding";
 
 /// RFC 9112 §7's `transfer-coding` grammar, not satisfied — an element that is
 /// not `token *( OWS ";" OWS transfer-parameter )`, a parameter without its
@@ -668,9 +672,12 @@ where
     return match codings_with(key, key_value, repeated_te) {
       Codings::Chunked => Ok(BodyFraming::Chunked),
       Codings::NotFramed(what) => Err(H1Error::Framing(what)),
-      Codings::ChunkedUndecodable(what) | Codings::Undecodable(what) => {
-        Err(H1Error::UnsupportedCoding(what))
-      }
+      // §6.3 item 4, the request half: a list that does not end in `chunked`
+      // leaves the length undetermined, a MUST-400 whether or not a `chunked`
+      // is in it at all. §6.1's 501 for a coding not understood is a SHOULD, so
+      // it answers only where `chunked` is final.
+      Codings::Undecodable(_) => Err(H1Error::Framing(CHUNKED_NOT_FINAL)),
+      Codings::ChunkedUndecodable(what) => Err(H1Error::UnsupportedCoding(what)),
     };
   }
   if has_cl {
@@ -826,7 +833,9 @@ pub(crate) enum Codings {
   /// cannot decode the content has nothing to process.
   ChunkedUndecodable(&'static str),
   /// Neither delimited nor decodable: the list names no `chunked` at all, only
-  /// codings this core does not implement — §6.1's SHOULD-501 for a request.
+  /// codings this core does not implement. `chunked` is therefore not its final
+  /// coding, and item 4 reads it as it reads any such list: a MUST-400 for a
+  /// request, close-delimited for a response.
   Undecodable(&'static str),
   /// Not delimited: a `chunked` the message carries does not frame it — it is
   /// not the final coding, it is applied more than once (§6.1 forbids that), or
@@ -1152,10 +1161,12 @@ impl CodingList {
 
   /// Classifies the folded list.
   ///
-  /// The checks are ordered by the strength of the rule they enforce: §6.3 item
-  /// 4's framing MUST is decided before §6.1's SHOULD-501, so `chunked, gzip`
-  /// (nothing frames the body) is a 400 while `gzip, chunked` (framed, but the
-  /// content beneath it is not decodable here) is a 501.
+  /// The checks are ordered by the strength of the rule they enforce: what §6.3
+  /// item 4 says of a list that frames nothing is decided before whether its
+  /// codings can be decoded. So `chunked, gzip` is `NotFramed`, while
+  /// `gzip, chunked` is `ChunkedUndecodable`: framed, but the content beneath
+  /// the chunked coding is not decodable here. `gzip` alone is `Undecodable`,
+  /// which delimits nothing either.
   pub(crate) const fn verdict(&self) -> Codings {
     // First, and it is not merely an ordering: nothing below may be believed
     // about a list that did not parse. `chunked` in particular is never
@@ -1172,12 +1183,11 @@ impl CodingList {
     if !self.any {
       return Codings::NotFramed("Transfer-Encoding lists no transfer coding");
     }
-    // Item 4's MUST-400 is a rule ABOUT chunked: it fires when a chunked the
-    // message DOES carry has been placed where it frames nothing. A list with no
-    // chunked in it at all is not a misplaced chunked but a coding this core does
-    // not implement, which §6.1 answers with 501 instead.
+    // A `chunked` the message carries that is not final frames nothing. A list
+    // with no `chunked` at all does not end in one either; it is told apart
+    // below only as a coding this core does not implement.
     if self.chunked > 0 && !self.final_is_chunked {
-      return Codings::NotFramed("chunked is not the final transfer coding");
+      return Codings::NotFramed(CHUNKED_NOT_FINAL);
     }
     if self.chunked > 1 {
       return Codings::NotFramed("chunked transfer coding applied more than once");
