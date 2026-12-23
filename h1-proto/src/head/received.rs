@@ -182,10 +182,10 @@ impl<'a, L: FirstLine<'a>> Received<'a, L> {
     table: &mut FieldTable<'a>,
   ) -> Result<bool, H1Error> {
     if !self.read_by_index(input, table) {
-      let Some((_, view)) = scan_head_from_buffer(input, table.spans)? else {
+      if !scan_head_from_buffer(input, table.spans, &mut self.view)? {
         return Ok(false);
-      };
-      self.set_scanned(view, table);
+      }
+      self.set_spans(table);
     }
     self.read_line()?;
     Ok(true)
@@ -199,18 +199,16 @@ impl<'a, L: FirstLine<'a>> Received<'a, L> {
     block: &'a [u8],
     table: &mut FieldTable<'a>,
   ) -> Result<(), H1Error> {
-    if !self.read_by_index(block, table) || self.view.block().len() != block.len() {
-      let view = scan_head(block, table.spans)?;
-      self.set_scanned(view, table);
+    if self.read_by_index(block, table) {
+      if self.view.block().len() == block.len() {
+        return self.read_line();
+      }
+      // More stands behind that head. The scanner refuses this.
+      *self = Self::empty();
     }
-    self.read_line()
-  }
-
-  fn set_scanned(&mut self, view: HeadView<'a>, table: &mut FieldTable<'a>) {
-    self.view = view;
-    self.is_plain = false;
-    self.host_is_plain = false;
+    scan_head(block, table.spans, &mut self.view)?;
     self.set_spans(table);
+    self.read_line()
   }
 
   /// Gives the view the places of its fields, which its reader has just written, if all

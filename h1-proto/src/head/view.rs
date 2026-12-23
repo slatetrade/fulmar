@@ -137,13 +137,11 @@ impl<'a> HeadView<'a> {
   }
 
   /// The record, for the reader that fills it.
-  #[cfg(feature = "memspan")]
   pub(super) const fn key_fields_mut(&mut self) -> &mut KeyFields {
     &mut self.key
   }
 
   /// Makes this the view of `head`, whose key fields it has already.
-  #[cfg(feature = "memspan")]
   pub(super) const fn set_block(
     &mut self,
     head: &'a [u8],

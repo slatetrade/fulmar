@@ -143,7 +143,7 @@ pub fn encode_status_head_slice(
 /// Smoke only, never link-checked: see the module doc.
 #[inline]
 pub fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
-  crate::head::scan::scan_head(head, &mut [])
+  crate::head::scan::by_value::scan_head(head)
 }
 
 /// Forwards to `head::received::Received` — a request head as a connection reads one
