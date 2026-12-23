@@ -149,6 +149,9 @@ jobs:
       - run: cargo clippy -p http-semantics --no-default-features --features alloc,decompress -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features no-atomic,decompress -- -D warnings
       - run: cargo clippy -p http-semantics --features decompress -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features memspan -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features alloc,memspan -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features no-atomic,memspan -- -D warnings
       # formdata-proto forwards the same three tiers to http-semantics, and
       # carries the same lint wall.
       - run: cargo clippy -p formdata-proto --no-default-features -- -D warnings
@@ -187,6 +190,7 @@ jobs:
       # lint wall, and where a library change that breaks it reds on the pull
       # request that makes it rather than on every pull request after it.
       - run: cargo clippy -p perf --benches -- -D warnings
+      - run: cargo clippy -p perf --benches --features memspan -- -D warnings
       # The canary's three defects, linted one configuration each. The
       # `--workspace --all-features` run above builds the canary with every
       # canary feature on, which arms none of them (its `build.rs`), so without
@@ -248,6 +252,7 @@ jobs:
       - run: cargo hack test -p websocket-proto --each-feature
       - run: cargo hack build -p http-semantics --each-feature
       - run: cargo hack test -p http-semantics --each-feature
+      - run: cargo hack test -p http-semantics --feature-powerset --exclude-features default,test-no-panic,test-no-panic-lie
       - run: cargo hack build -p formdata-proto --each-feature
       - run: cargo hack test -p formdata-proto --each-feature
       - run: cargo hack build -p jsonrpc-proto --each-feature
@@ -544,6 +549,13 @@ jobs:
       - run: cargo test -p http-semantics --no-default-features --features decompress
       - run: cargo test -p http-semantics --no-default-features --features alloc,decompress
       - run: cargo test -p http-semantics --no-default-features --features no-atomic,decompress
+      # Opt-in `memspan` tier matrix on embedded/wasm/bare targets.
+      - run: cargo check -p http-semantics --no-default-features --features memspan --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features memspan --target thumbv6m-none-eabi
+      - run: cargo check -p http-semantics --no-default-features --features alloc,memspan --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features alloc,memspan --target wasm32-unknown-unknown
+      - run: cargo check -p http-semantics --no-default-features --features no-atomic,memspan --target thumbv6m-none-eabi
+      - run: cargo test -p http-semantics --no-default-features --features memspan
       # formdata-proto bare tier: no std, no alloc, on the same targets and for
       # the same reasons as http-semantics, the crate its framer comes from.
       - run: cargo check -p formdata-proto --no-default-features --target thumbv7em-none-eabihf
@@ -906,8 +918,19 @@ jobs:
           test -n "$crates" || { echo "::error::xtask gate-crates printed no crate"; exit 1; }
           for crate in $crates; do
             log="$(mktemp)"
-            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" cargo test --release \
-              --target x86_64-unknown-linux-gnu -p "$crate" --all-features --tests 2>&1 | tee "$log"
+            # Exclude `test-no-panic` and `test-no-panic-lie`: in `--release`,
+            # `test-no-panic-lie` is MUST-FAIL at link time by design, and
+            # `test-no-panic` on fat-LTO crates requires `CARGO_PROFILE_RELEASE_LTO=fat`
+            # (both already verified by the `no-panic` job). Every other feature
+            # (including SIMD deps and all heap tiers) stays enabled.
+            features="$(cargo metadata --no-deps --format-version 1 | jq -r --arg c "$crate" '.packages[] | select(.name == $c) | .features | keys | map(select(. != "test-no-panic" and . != "test-no-panic-lie")) | join(",")')"
+            if [ -n "$features" ]; then
+              CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" cargo test --release \
+                --target x86_64-unknown-linux-gnu -p "$crate" --no-default-features --features "$features" --tests 2>&1 | tee "$log"
+            else
+              CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" cargo test --release \
+                --target x86_64-unknown-linux-gnu -p "$crate" --no-default-features --tests 2>&1 | tee "$log"
+            fi
             grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log" || {
               echo "::error::$crate ran no test under memcheck, which passes over nothing"
               exit 1
@@ -1153,6 +1176,10 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
         run: cargo test -p http-semantics --release --features test-no-panic --test no_panic
+      - name: no-panic link-time verification — http-semantics + memspan (release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p http-semantics --release --features test-no-panic,memspan --test no_panic
       # formdata-proto is built with fat LTO as h1-proto and http-semantics
       # are: its shims drive `http-semantics`'s framer, media type reader and
       # `unescape_into` across the crate boundary, which is the shape that needs
