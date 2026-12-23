@@ -1,0 +1,137 @@
+name: HTTP/2 Conformance (h2spec + HPACK)
+
+# Runs the full RFC 9113-applicable `summerwind/h2spec --strict` conformance
+# suite against `h2-proto/examples/h2spec-server.rs`, plus the full 68 MiB
+# `http2jp/hpack-test-case` cross-implementation HPACK corpus.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'h2-proto/**'
+      - 'http-semantics/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/h2spec.yml'
+  pull_request:
+    paths:
+      - 'h2-proto/**'
+      - 'http-semantics/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/h2spec.yml'
+  workflow_dispatch:
+  schedule: [cron: "0 5 * * 0"] # Sundays 05:00 UTC
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  H2SPEC_VERSION: "v2.6.0"
+  H2SPEC_SHA256: "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318"
+  HPACK_TC_COMMIT: "8a1406e7d14bfcb6c046021f13cc15cfb162726d"
+
+jobs:
+  h2spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build h2spec-server (release)
+        run: cargo build -p h2-proto --release --features std --example h2spec-server
+
+      - name: Download and verify pinned h2spec
+        run: |
+          curl -fsSL "https://github.com/summerwind/h2spec/releases/download/${H2SPEC_VERSION}/h2spec_linux_amd64.tar.gz" -o h2spec.tar.gz
+          echo "${H2SPEC_SHA256}  h2spec.tar.gz" | sha256sum -c -
+          tar -xzf h2spec.tar.gz h2spec
+          chmod +x ./h2spec
+
+      - name: Start h2spec-server
+        run: |
+          set -euo pipefail
+          ./target/release/examples/h2spec-server 8080 &
+          pid=$!
+          echo "SERVER_PID=$pid" >> "$GITHUB_ENV"
+          ready=0
+          for _ in $(seq 1 40); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::h2spec-server exited prematurely during startup"
+              exit 1
+            fi
+            if (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null; then
+              exec 3>&- 3<&-
+              ready=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::h2spec-server did not open 127.0.0.1:8080 within 10s"
+            kill "$pid" 2>/dev/null || true
+            exit 1
+          fi
+
+      # Run all RFC 9113-applicable sections (145/147 strict cases).
+      # Only `http2/5.3.1` (2 self-dependent priority-tree tests from 2020-era
+      # RFC 7540) is omitted: RFC 9113 §5.3.2 / §6.3 / Appendix B deprecated and
+      # removed RFC 7540 priority-tree semantics, and `h2-proto` advertises
+      # RFC 9218 `SETTINGS_NO_RFC7540_PRIORITIES = 1` while keeping all
+      # RFC 9113 §6.3 `PRIORITY` wire-format checks (`http2/6.3`).
+      - name: Run h2spec --strict (all RFC 9113 applicable cases)
+        run: >-
+          ./h2spec --strict -h 127.0.0.1 -p 8080 -j h2spec-junit.xml
+          generic http2/3 http2/4 http2/5.1 http2/5.4 http2/5.5
+          http2/6 http2/7 http2/8 hpack
+
+      - name: Stop h2spec-server
+        if: always()
+        run: kill "$SERVER_PID" 2>/dev/null || true
+
+      - name: Upload h2spec JUnit report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: h2spec-report
+          path: h2spec-junit.xml
+          retention-days: 30
+
+  hpack-full-corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Checkout pinned http2jp/hpack-test-case
+        run: |
+          git init hpack-test-case
+          git -C hpack-test-case remote add origin https://github.com/http2jp/hpack-test-case.git
+          git -C hpack-test-case fetch --depth 1 origin "$HPACK_TC_COMMIT"
+          git -C hpack-test-case checkout --detach FETCH_HEAD
+
+      - name: Run full 15-encoder HPACK interop corpus
+        env:
+          HPACK_TEST_CASE_DIR: ${{ github.workspace }}/hpack-test-case
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test -p h2-proto --release --test hpack_interop -- --include-ignored --nocapture 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. 3 passed; 0 failed;' "$log" || {
+            echo "::error::hpack_interop did not report 3 passed tests"
+            exit 1
+          }

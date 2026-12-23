@@ -63,6 +63,10 @@ portable-atomic-util = { workspace = true, optional = true }
 proptest = "1"
 no-panic = "0.1"
 
+[[example]]
+name = "h2spec-server"
+required-features = ["std"]
+
 [[test]]
 name = "hpack_interop"
 required-features = ["std"]
