@@ -103,8 +103,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Fail if the committed QPACK tables drift from xtask/src/qpack_data.rs.
+      # Fail if the committed QPACK or HPACK tables drift from xtask/src/*_data.rs.
       - run: cargo run -p xtask -- qpack-codegen --check
+      - run: cargo run -p xtask -- hpack-codegen --check
       # Where `unsafe` may be written: every library crate root at `forbid` or
       # `deny` of `unsafe_code`, any `allow` of it only on a module
       # `xtask/unsafe-allowlist.txt` names, and every crate that list names
@@ -689,9 +690,10 @@ jobs:
       - run: cargo miri setup
       - run: cargo run -p xtask -- miri-test websocket-proto
       - run: cargo run -p xtask -- miri-test h1-proto
-      # jsonrpc-proto runs LAST in this job, so that a budget kill on it cannot
-      # leave an older crate unrun; the convention holds per job.
       - run: cargo run -p xtask -- miri-test jsonrpc-proto
+      # h2-proto runs LAST in this job, so that a budget kill on it cannot
+      # leave an older crate unrun; the convention holds per job.
+      - run: cargo run -p xtask -- miri-test h2-proto
 
   # The gates `unsafe` has to pass, in the three jobs below and in
   # `fuzz-smoke`. They run over the crates `xtask gate-crates` prints, read
@@ -1202,6 +1204,12 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
         run: cargo test -p fulmar-tls --release --features test-no-panic --test no_panic
+      # h2-proto needs fat LTO for the same reason: its shims exercise frame
+      # codecs and settings across the crate boundary from `tests/no_panic.rs`.
+      - name: no-panic link-time verification — h2-proto (release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p h2-proto --release --features test-no-panic --test no_panic
       # MUST-FAIL, and it is what makes every step above mean anything.
       # `no-panic` proves a shim panic-free by failing the LINK, so a shim that
       # was never instantiated over opaque input passes with an EMPTY proof and
@@ -1283,6 +1291,7 @@ jobs:
           lie_check formdata-proto CARGO_PROFILE_RELEASE_LTO=fat
           lie_check uri-proto CARGO_PROFILE_RELEASE_LTO=fat
           lie_check fulmar-tls CARGO_PROFILE_RELEASE_LTO=fat
+          lie_check h2-proto CARGO_PROFILE_RELEASE_LTO=fat
       # MUST-FAIL, and the same argument one flag over. `assert-contracts` turns
       # CALLER-CONTRACT violations into panics — a `now` that went backwards is
       # the one error routed there so far — so with it on, the link proof has to
