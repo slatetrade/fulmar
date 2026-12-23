@@ -25,9 +25,8 @@ allocator.
   leave it" is the cost of drawing one, which every row of the group pays.
 - **`Connection::handle`** is what a driver of ours pays; the `parse_*_into` rows are what a
   caller without the state machine pays. Both have a line in the headline table.
-- **"index-first"** is the head reader that will stand in front of both. No public call uses it
-  yet, so it has a line of its own. "bytes" stands for a caller that takes the method and the
-  target as bytes. Most competitors hand out `&str`, as the other line does.
+- **"bytes"** stands for a caller that takes the method and the target as bytes. Most competitors
+  hand out `&str`, as the line without the word does.
 
 The Notes column says what each parser checks and what it leaves out. Every row's output is
 verified before it is timed.

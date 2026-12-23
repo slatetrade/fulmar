@@ -415,7 +415,7 @@ def short_comp_name(impl: str) -> str:
 def short_fulmar_tag(row: dict[str, Any]) -> str:
     return {
         "memspan_strict": "memspan-strict",
-        "memspan_index": "index",
+        "memspan_strict_bytes": "memspan-bytes",
         "swar_strict": "SWAR-strict",
         "memspan_stateless_chunked": "memspan-chunk",
         "swar_stateless_chunked": "SWAR-chunk",
@@ -713,17 +713,16 @@ def evaluate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 CONNECTION_ENTRY = "Connection::handle"
-INDEX_BYTES_ENTRY = "index-first, bytes"
-INDEX_ENTRY = "index-first"
+BYTES_ENTRY = "Strict, bytes"
 
 
 def fulmar_entry(row: dict[str, Any]) -> str:
-    """The `fulmar` call a row times: `Connection::handle`, the index-first reader, or else the stateless readers.
+    """The `fulmar` call a row times: `Connection::handle`, or else the stateless readers.
 
-    No public call uses the index yet, so its time must not stand for the stateless readers'. Nor may the time of a
-    caller that takes the request line as bytes stand for one that takes it as `&str`, which most competitors give.
+    The time of a caller that takes the request line as bytes must not stand for one that takes it as `&str`, which
+    most competitors give. So it has a name of its own.
     """
-    entries = (CONNECTION_ENTRY, INDEX_BYTES_ENTRY, INDEX_ENTRY)
+    entries = (CONNECTION_ENTRY, BYTES_ENTRY)
     return next((e for e in entries if e in row["implementation"]), "")
 
 
@@ -796,7 +795,7 @@ def render_markdown(merged: dict[str, Any]) -> str:
         "## 2. Cross-Architecture / Cross-CPU Headline Matrix",
         "",
         "Each row compares only equivalent operations within the same `operation_group` and ranks distinct contenders once (`< 1.00x` means `fulmar` is faster). "
-        "`Connection::handle` and the index-first reader, which no public call uses yet, have rows of their own beside the stateless readers.",
+        "Where `fulmar` has them, `Connection::handle` and a caller that takes the request line as bytes have rows of their own beside the stateless readers.",
         "",
         "| Workload (Operation Group) | " + " | ".join(g["label"] for g in groups) + " |",
         "|---|" + "|".join("---" for _ in groups) + "|",
@@ -1058,8 +1057,8 @@ def _selftest() -> int:
 
         both = [rows[0], dict(rows[0], implementation="h1-proto Connection::handle + walk"), rows[1]]
         assert [(entry, len(line)) for entry, line in headline_lines(both)] == [("", 2), (CONNECTION_ENTRY, 2)]
-        names = ("h1-proto index-first (memspan)", "h1-proto index-first, bytes (memspan)")
-        assert [fulmar_entry({"implementation": n}) for n in names] == [INDEX_ENTRY, INDEX_BYTES_ENTRY]
+        names = ("h1-proto HeaderSlots Strict (memspan)", "h1-proto HeaderSlots Strict, bytes (memspan)")
+        assert [fulmar_entry({"implementation": n}) for n in names] == ["", BYTES_ENTRY]
 
     print("selftest: ok")
     return 0
