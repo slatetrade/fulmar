@@ -40,16 +40,16 @@ pub enum EncodeError {
   Supplier(#[from] Error),
 }
 
-/// Writes a string: its length as a prefixed integer carrying `flags` (Huffman
-/// flag H=0), then the raw bytes. Returns the index just past the string.
-fn encode_str(
+/// Writes a byte string: its length as a prefixed integer carrying `flags`
+/// (Huffman flag H=0), then the raw bytes. Returns the index just past the
+/// string.
+fn encode_bytes(
   out: &mut [u8],
   at: usize,
-  s: &str,
+  bytes: &[u8],
   prefix_bits: u32,
   flags: u8,
 ) -> Result<usize, QpackError> {
-  let bytes = s.as_bytes();
   let len = u64::try_from(bytes.len()).map_err(|_| QpackError::BadInteger)?;
   let body_at = encode_int(out, at, len, prefix_bits, flags)?;
   let have = out.len();
@@ -66,35 +66,44 @@ fn encode_str(
 /// Encodes one `(name, value)` field line into `out` starting at index `at`,
 /// returning the index just past the line.
 ///
-/// Selects the most compact static-table representation: an Indexed Field Line
-/// when both name and value match, a Literal With Name Reference when only the
-/// name matches, else a Literal With Literal Name. Names/values are emitted raw
-/// (no Huffman).
+/// When `never_index` is `true` or `name` is one of the built-in sensitive
+/// header names (`authorization`, `proxy-authorization`, `cookie`,
+/// `set-cookie`), always writes a literal representation with the RFC 9204
+/// §7.1.3 never-indexed bit set. Otherwise selects the most compact
+/// static-table representation. Names/values are emitted raw (no Huffman),
+/// preserving RFC 9110 §5.5 `obs-text` bytes in `value`.
 pub(crate) fn encode_line(
   out: &mut [u8],
   at: usize,
   name: &str,
-  value: &str,
+  value: &[u8],
+  never_index: bool,
 ) -> Result<usize, QpackError> {
-  if let Some(idx) = find_name_value(name, value) {
+  let no_index = never_index || super::is_sensitive_header(name);
+  if !no_index
+    && let Ok(val_str) = core::str::from_utf8(value)
+    && let Some(idx) = find_name_value(name, val_str)
+  {
     // Indexed Field Line, static: 1 T=1 index(6+).
     let idx = u64::try_from(idx).map_err(|_| QpackError::BadInteger)?;
     encode_int(out, at, idx, 6, 0b1100_0000)
   } else if let Some(idx) = find_name(name) {
-    // Literal With Name Reference, static: 0 1 N=0 T=1 index(4+) ; value.
+    // Literal With Name Reference, static: 0 1 N T=1 index(4+) ; value.
     let idx = u64::try_from(idx).map_err(|_| QpackError::BadInteger)?;
-    let at = encode_int(out, at, idx, 4, 0b0101_0000)?;
-    encode_str(out, at, value, 7, 0x00)
+    let flags = if no_index { 0b0111_0000 } else { 0b0101_0000 };
+    let at = encode_int(out, at, idx, 4, flags)?;
+    encode_bytes(out, at, value, 7, 0x00)
   } else {
-    // Literal With Literal Name: 0 0 1 N=0 H=0 namelen(3+) ; name ; value.
-    let at = encode_str(out, at, name, 3, 0b0010_0000)?;
-    encode_str(out, at, value, 7, 0x00)
+    // Literal With Literal Name: 0 0 1 N H=0 namelen(3+) ; name ; value.
+    let flags = if no_index { 0b0011_0000 } else { 0b0010_0000 };
+    let at = encode_bytes(out, at, name.as_bytes(), 3, flags)?;
+    encode_bytes(out, at, value, 7, 0x00)
   }
 }
 
 /// Writes the 2-byte field-section prefix (RIC=0, Delta Base=0) at the front of
 /// `out`, returning the offset of the first field line.
-fn encode_prefix(out: &mut [u8]) -> Result<usize, QpackError> {
+pub(crate) fn encode_prefix(out: &mut [u8]) -> Result<usize, QpackError> {
   // Required Insert Count = 0, Delta Base = 0 (sign 0).
   let at = encode_int(out, 0, 0, 8, 0x00)?; // RIC=0 → single 0x00 byte
   encode_int(out, at, 0, 7, 0x00) // Delta Base=0, sign 0 → 0x00
@@ -103,7 +112,9 @@ fn encode_prefix(out: &mut [u8]) -> Result<usize, QpackError> {
 /// Encodes `headers` into a QPACK field section in `out`, returning bytes
 /// written.
 ///
-/// Every line uses the static table only (no dynamic references). Names/values
+/// Every line uses the static table only (no dynamic references). Built-in
+/// sensitive names (`authorization`, `proxy-authorization`, `cookie`,
+/// `set-cookie`) are written as never-indexed literals. Names/values
 /// are emitted raw (no Huffman). Errors with [`QpackError::Buffer`] if `out` is
 /// too small.
 pub fn encode_field_section<'a>(
@@ -112,12 +123,12 @@ pub fn encode_field_section<'a>(
 ) -> Result<usize, QpackError> {
   let mut at = encode_prefix(out)?;
   for (name, value) in headers {
-    at = encode_line(out, at, name, value)?;
+    at = encode_line(out, at, name, value.as_bytes(), false)?;
   }
   Ok(at)
 }
 
-/// Encodes a field section by driving a [`Headers`](crate::headers::Headers)
+/// Encodes a field section by driving a [`Headers`]
 /// supplier in push style (its borrowed `&str` cannot be collected), in a SINGLE
 /// traversal that BOTH encodes the wire bytes into `out` AND accumulates — and
 /// bounds — the decoded field-section size. Returns `(encoded_len, decoded_size)`:
@@ -133,7 +144,7 @@ pub fn encode_field_section<'a>(
 /// [`EncodeError::Supplier`].
 ///
 /// The two outputs come from the *same* `for_each` pass on purpose: the public
-/// [`Headers`](crate::headers::Headers) trait does not guarantee replayable or
+/// [`Headers`] trait does not guarantee replayable or
 /// deterministic output, so a one-shot / interior-mutable supplier could yield a
 /// different field section on a second traversal. Measuring and encoding together
 /// guarantees the size the caller validates is the size of the bytes it sends.
@@ -150,10 +161,12 @@ pub fn encode_field_section_from<H: Headers + ?Sized>(
   let mut decoded_size: usize = 0;
   let mut enc_err: Option<EncodeError> = None;
   headers
-    .for_each(&mut |n, v| {
+    .for_each(&mut |field| {
       if enc_err.is_some() {
         return;
       }
+      let n = field.name();
+      let v = field.value();
       // RFC 9114 §4.2.2 per-field decoded size: name + value + 32 overhead,
       // saturating so a pathological supplier cannot overflow the running total.
       decoded_size = decoded_size
@@ -168,7 +181,7 @@ pub fn encode_field_section_from<H: Headers + ?Sized>(
         enc_err = Some(EncodeError::TooLarge);
         return;
       }
-      match encode_line(out, cursor, n, v) {
+      match encode_line(out, cursor, n, v, field.never_index()) {
         Ok(next) => cursor = next,
         Err(e) => enc_err = Some(map_encode_err(e)),
       }

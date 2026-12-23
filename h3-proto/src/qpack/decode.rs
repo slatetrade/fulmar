@@ -7,7 +7,10 @@
 
 use core::num::NonZeroUsize;
 
-use super::{QpackError, huffman, int::decode_int, static_table};
+use super::{
+  FIELD_LINE_OVERHEAD, MAX_DECODED_FIELD_LINES, MAX_DECODED_FIELD_SECTION_BYTES, QpackError,
+  huffman, int::decode_int, static_table,
+};
 use crate::error::TruncatedDetail;
 
 /// Scratch storage for Huffman-decoded names/values: a caller-supplied slice
@@ -88,7 +91,7 @@ impl CachedStr {
     (usize::from(start), usize::from(len))
   }
 
-  fn resolve<'a>(self, input: &'a [u8], scratch: &'a [u8]) -> Result<&'a str, QpackError> {
+  fn resolve_name<'a>(self, input: &'a [u8], scratch: &'a [u8]) -> Result<&'a str, QpackError> {
     match self.0.wrapping_shr(TAG_SHIFT) {
       TAG_STATIC_NAME => {
         let [idx, ..] = self.0.to_le_bytes();
@@ -114,19 +117,46 @@ impl CachedStr {
       }
     }
   }
+
+  fn resolve_value<'a>(self, input: &'a [u8], scratch: &'a [u8]) -> Result<&'a [u8], QpackError> {
+    match self.0.wrapping_shr(TAG_SHIFT) {
+      TAG_STATIC_NAME => {
+        let [idx, ..] = self.0.to_le_bytes();
+        static_table::entry(usize::from(idx))
+          .map(|(name, _)| name.as_bytes())
+          .ok_or(QpackError::BadStaticIndex)
+      }
+      TAG_STATIC_VALUE => {
+        let [idx, ..] = self.0.to_le_bytes();
+        static_table::entry(usize::from(idx))
+          .map(|(_, value)| value.as_bytes())
+          .ok_or(QpackError::BadStaticIndex)
+      }
+      TAG_RAW => {
+        let (start, len) = self.span();
+        checked_span(input, start, len)
+      }
+      _ => {
+        let (start, len) = self.span();
+        checked_span(scratch, start, len)
+      }
+    }
+  }
 }
 
-/// One validated `(name, value)` line stored in a [`SectionCache`].
+/// One validated `(name, value, never_index)` line stored in a [`SectionCache`].
 #[derive(Clone, Copy)]
 pub(crate) struct CachedLine {
   name: CachedStr,
   value: CachedStr,
+  never_index: bool,
 }
 
 impl CachedLine {
   const EMPTY: Self = Self {
     name: CachedStr::EMPTY,
     value: CachedStr::EMPTY,
+    never_index: false,
   };
 }
 
@@ -205,13 +235,18 @@ impl SectionCache {
 }
 
 /// Error returned by [`decode_and_cache`], separating wire QPACK decoding
-/// violations from local decoder limits (`Buffer` / `InvalidString`).
+/// violations from local decoder limits (`Buffer`) and non-UTF-8 field names
+/// (`InvalidString`).
+#[derive(Debug)]
 pub(crate) enum DecodeSectionError {
   /// A wire QPACK decoding violation (`QPACK_DECOMPRESSION_FAILED`).
   Protocol(QpackError),
-  /// A local decoder limit (single-line scratch overflow or non-UTF-8 string)
-  /// with no wire error anywhere in the section.
+  /// A local decoder limit (single-line scratch overflow or decoded section
+  /// line/byte cap) with no wire error anywhere in the section.
   LocalLimit,
+  /// A field name contained non-UTF-8 octets (malformed HTTP field name) with
+  /// no wire QPACK error anywhere in the section.
+  InvalidFieldName,
 }
 
 /// Where a decoded name or value comes from in streaming mode: a static-table
@@ -249,26 +284,46 @@ impl CachedSrc {
   }
 }
 
-/// A decoded `(name, value)` pair.
+/// A decoded `(name, value)` pair carrying the RFC 9204 §7.1.3 never-indexed
+/// (`N`) flag.
+///
+/// Field names are validated UTF-8 (`&str`); field values are raw byte slices
+/// (`&[u8]`) so RFC 9110 §5.5 `obs-text` (`0x80..=0xFF`) is preserved without
+/// UTF-8 rejection.
 ///
 /// Valid only until the next [`FieldLines::next`] call: Huffman-decoded names
 /// and values are materialized into a scratch buffer that the next call reuses.
 pub struct Pair<'b> {
   name: &'b str,
-  value: &'b str,
+  value: &'b [u8],
+  never_index: bool,
 }
 
-impl Pair<'_> {
+impl<'b> Pair<'b> {
   /// The field name.
   #[inline]
-  pub const fn name(&self) -> &str {
+  pub const fn name(&self) -> &'b str {
     self.name
   }
 
-  /// The field value.
+  /// The raw field value bytes (may carry RFC 9110 §5.5 `obs-text`).
   #[inline]
-  pub const fn value(&self) -> &str {
+  pub const fn value(&self) -> &'b [u8] {
     self.value
+  }
+
+  /// Returns the field value as UTF-8 if it contains only valid UTF-8 octets.
+  #[inline]
+  pub fn value_str(&self) -> Option<&'b str> {
+    core::str::from_utf8(self.value).ok()
+  }
+
+  /// Returns `true` when this field line was encoded with the QPACK
+  /// never-indexed literal representation (RFC 9204 §7.1.3).
+  /// Intermediaries MUST preserve this flag when re-encoding.
+  #[inline]
+  pub const fn never_index(&self) -> bool {
+    self.never_index
   }
 }
 
@@ -277,11 +332,17 @@ enum FieldLinesInner<'a> {
     input: &'a [u8],
     pos: usize,
     scratch: Scratch<'a>,
+    failed: Option<QpackError>,
   },
   Cached {
     input: &'a [u8],
     scratch: &'a [u8],
     lines: &'a [CachedLine],
+    index: usize,
+  },
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  Dynamic {
+    lines: &'a [super::OwnedHeaderField],
     index: usize,
   },
 }
@@ -291,6 +352,11 @@ enum FieldLinesInner<'a> {
 /// Construct with [`decode_field_section_into`] (no-alloc, caller scratch) or
 /// `decode_field_section` (owned scratch). Call [`FieldLines::next`] until it
 /// returns `Ok(None)`.
+///
+/// Once a wire QPACK error is returned, every subsequent [`FieldLines::next`]
+/// call returns that same error. Local limits ([`QpackError::Buffer`] and
+/// [`QpackError::InvalidString`]) remain resumable so callers can continue
+/// scanning for later wire errors.
 ///
 /// The owned-scratch constructor is named in plain code rather than linked: it
 /// exists only under `alloc`/`std`, and an intra-doc link to a gated item is a
@@ -315,28 +381,69 @@ impl FieldLines<'_> {
         input,
         pos,
         scratch,
-      } => next_stream(input, pos, scratch.buf()),
+        failed,
+      } => next_stream(input, pos, scratch.buf(), failed),
       FieldLinesInner::Cached {
         input,
         scratch,
         lines,
         index,
       } => next_cached(input, scratch, lines, index),
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      FieldLinesInner::Dynamic { lines, index } => next_dynamic(lines, index),
     }
   }
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn next_dynamic<'a>(
+  lines: &'a [super::OwnedHeaderField],
+  index: &mut usize,
+) -> Result<Option<Pair<'a>>, QpackError> {
+  let Some(field) = lines.get(*index) else {
+    return Ok(None);
+  };
+  *index = index.saturating_add(1);
+  Ok(Some(Pair {
+    name: field.name.as_str(),
+    value: field.value.as_slice(),
+    never_index: field.never_index,
+  }))
 }
 
 fn next_stream<'a>(
   input: &'a [u8],
   pos: &mut usize,
   buf: &'a mut [u8],
+  failed: &mut Option<QpackError>,
 ) -> Result<Option<Pair<'a>>, QpackError> {
+  if let Some(err) = *failed {
+    return Err(err);
+  }
   if *pos >= input.len() {
     return Ok(None);
   }
-  let (name_src, value_src) = parse_line(input, pos)?;
-  let (name, value) = materialize(input, buf, name_src, value_src)?;
-  Ok(Some(Pair { name, value }))
+  let (name_src, value_src, never_index) = match parse_line(input, pos) {
+    Ok(parts) => parts,
+    Err(err) => {
+      *failed = Some(err);
+      return Err(err);
+    }
+  };
+  let (name, value) = match materialize(input, buf, name_src, value_src) {
+    Ok(pair) => pair,
+    Err(err) => {
+      if !matches!(err, QpackError::Buffer(_) | QpackError::InvalidString) {
+        *failed = Some(err);
+      }
+      return Err(err);
+    }
+  };
+  Ok(Some(Pair {
+    name,
+    value,
+    never_index,
+  }))
 }
 
 fn next_cached<'a>(
@@ -349,15 +456,20 @@ fn next_cached<'a>(
     return Ok(None);
   };
   *index = index.saturating_add(1);
-  let name = line.name.resolve(input, scratch)?;
-  let value = line.value.resolve(input, scratch)?;
-  Ok(Some(Pair { name, value }))
+  let name = line.name.resolve_name(input, scratch)?;
+  let value = line.value.resolve_value(input, scratch)?;
+  Ok(Some(Pair {
+    name,
+    value,
+    never_index: line.never_index,
+  }))
 }
 
 /// Parses ONE field line starting at `*pos`, advancing `*pos` past it and
-/// returning index-based descriptors for the name and value. This phase only
-/// reads `input` and writes `*pos` (it materializes no borrows).
-fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src), QpackError> {
+/// returning index-based descriptors for the name, value, and RFC 9204 §7.1.3
+/// never-indexed (`N`) flag. This phase only reads `input` and writes `*pos`
+/// (it materializes no borrows).
+fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool), QpackError> {
   let &b = input
     .get(*pos)
     .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
@@ -372,12 +484,13 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src), QpackError> {
     let (consumed, index) = decode_int(rest, 6)?;
     *pos = pos.saturating_add(consumed);
     let (name, value) = static_pair(index)?;
-    Ok((Src::Static(name), Src::Static(value)))
+    Ok((Src::Static(name), Src::Static(value), false))
   } else if b & 0x40 != 0 {
     // Literal With Name Reference: 0 1 N T nameidx(4+) ; value.
     if b & 0x10 == 0 {
       return Err(QpackError::DynamicReference);
     }
+    let never_index = (b & 0x20) != 0;
     let rest = input
       .get(*pos..)
       .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
@@ -385,9 +498,10 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src), QpackError> {
     *pos = pos.saturating_add(consumed);
     let (name, _) = static_pair(nameidx)?;
     let value = parse_value(input, pos)?;
-    Ok((Src::Static(name), value))
+    Ok((Src::Static(name), value, never_index))
   } else if b & 0x20 != 0 {
     // Literal With Literal Name: 0 0 1 N H namelen(3+) ; name ; value.
+    let never_index = (b & 0x10) != 0;
     let huff_name = (b & 0x08) != 0;
     let rest = input
       .get(*pos..)
@@ -398,7 +512,7 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src), QpackError> {
     *pos = pos.saturating_add(consumed);
     let name = read_string(input, pos, namelen, huff_name)?;
     let value = parse_value(input, pos)?;
-    Ok((name, value))
+    Ok((name, value, never_index))
   } else {
     // 0001xxxx Indexed Post-Base or 0000xxxx Literal Post-Base Name Ref: both
     // are dynamic-table representations.
@@ -459,8 +573,12 @@ fn static_index(index: u64) -> Result<u8, QpackError> {
   u8::try_from(idx).map_err(|_| QpackError::BadStaticIndex)
 }
 
-/// Parses ONE field line starting at `*pos` into compact [`CachedSrc`] descriptors.
-fn parse_line_cached(input: &[u8], pos: &mut usize) -> Result<(CachedSrc, CachedSrc), QpackError> {
+/// Parses ONE field line starting at `*pos` into compact [`CachedSrc`]
+/// descriptors plus the RFC 9204 §7.1.3 never-indexed (`N`) flag.
+fn parse_line_cached(
+  input: &[u8],
+  pos: &mut usize,
+) -> Result<(CachedSrc, CachedSrc, bool), QpackError> {
   let &b = input
     .get(*pos)
     .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
@@ -474,11 +592,16 @@ fn parse_line_cached(input: &[u8], pos: &mut usize) -> Result<(CachedSrc, Cached
     let (consumed, index) = decode_int(rest, 6)?;
     *pos = pos.saturating_add(consumed);
     let idx = static_index(index)?;
-    Ok((CachedSrc::StaticName(idx), CachedSrc::StaticValue(idx)))
+    Ok((
+      CachedSrc::StaticName(idx),
+      CachedSrc::StaticValue(idx),
+      false,
+    ))
   } else if b & 0x40 != 0 {
     if b & 0x10 == 0 {
       return Err(QpackError::DynamicReference);
     }
+    let never_index = (b & 0x20) != 0;
     let rest = input
       .get(*pos..)
       .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
@@ -486,8 +609,9 @@ fn parse_line_cached(input: &[u8], pos: &mut usize) -> Result<(CachedSrc, Cached
     *pos = pos.saturating_add(consumed);
     let idx = static_index(nameidx)?;
     let value = parse_value_cached(input, pos)?;
-    Ok((CachedSrc::StaticName(idx), value))
+    Ok((CachedSrc::StaticName(idx), value, never_index))
   } else if b & 0x20 != 0 {
+    let never_index = (b & 0x10) != 0;
     let huff_name = (b & 0x08) != 0;
     let rest = input
       .get(*pos..)
@@ -496,7 +620,7 @@ fn parse_line_cached(input: &[u8], pos: &mut usize) -> Result<(CachedSrc, Cached
     *pos = pos.saturating_add(consumed);
     let name = read_string_cached(input, pos, namelen, huff_name)?;
     let value = parse_value_cached(input, pos)?;
-    Ok((name, value))
+    Ok((name, value, never_index))
   } else {
     Err(QpackError::DynamicReference)
   }
@@ -532,15 +656,15 @@ fn read_string_cached(
   }
 }
 
-/// Materializes the name and value from their descriptors, Huffman-decoding into
-/// `buf` as needed. The two Huffman regions are placed disjointly so both can be
-/// borrowed at once.
+/// Materializes the name (`&str`) and raw value bytes (`&[u8]`) from their
+/// descriptors, Huffman-decoding into `buf` as needed. The two Huffman regions
+/// are placed disjointly so both can be borrowed at once.
 fn materialize<'a>(
   input: &'a [u8],
   buf: &'a mut [u8],
   name_src: Src,
   value_src: Src,
-) -> Result<(&'a str, &'a str), QpackError> {
+) -> Result<(&'a str, &'a [u8]), QpackError> {
   match (name_src, value_src) {
     (Src::Huff { start: ns, len: nl }, Src::Huff { start: vs, len: vl }) => {
       // Decode name into the front of the scratch, value into the region after
@@ -557,28 +681,26 @@ fn materialize<'a>(
       let value_written = huffman::decode(value_bytes, rest)?;
       let value_region = rest.get(..value_written).ok_or(QpackError::BadInteger)?;
       let name = str_from_huff(name_region)?;
-      let value = str_from_huff(value_region)?;
-      Ok((name, value))
+      Ok((name, value_region))
     }
     (Src::Huff { start, len }, value_src) => {
       let name_bytes = huff_span(input, start, len)?;
       let written = huffman::decode(name_bytes, buf)?;
       let name_region = buf.get(..written).ok_or(QpackError::BadInteger)?;
       let name = str_from_huff(name_region)?;
-      let value = non_huff_str(input, value_src)?;
+      let value = non_huff_bytes(input, value_src)?;
       Ok((name, value))
     }
     (name_src, Src::Huff { start, len }) => {
       let value_bytes = huff_span(input, start, len)?;
       let written = huffman::decode(value_bytes, buf)?;
       let value_region = buf.get(..written).ok_or(QpackError::BadInteger)?;
-      let value = str_from_huff(value_region)?;
       let name = non_huff_str(input, name_src)?;
-      Ok((name, value))
+      Ok((name, value_region))
     }
     (name_src, value_src) => {
       let name = non_huff_str(input, name_src)?;
-      let value = non_huff_str(input, value_src)?;
+      let value = non_huff_bytes(input, value_src)?;
       Ok((name, value))
     }
   }
@@ -602,36 +724,86 @@ fn non_huff_str(input: &[u8], src: Src) -> Result<&str, QpackError> {
   }
 }
 
-/// Validates a non-Huffman descriptor and builds its [`CachedStr`]. Returns
-/// `Ok(None)` when a valid raw span exceeds `MAX_SPAN`.
-fn cached_non_huff(input: &[u8], src: CachedSrc) -> Result<Option<CachedStr>, QpackError> {
+/// Resolves a `Static` or `Raw` value descriptor to raw bytes borrowing the
+/// input (no UTF-8 check, preserving RFC 9110 §5.5 `obs-text`).
+fn non_huff_bytes(input: &[u8], src: Src) -> Result<&[u8], QpackError> {
   match src {
-    CachedSrc::StaticName(index) => Ok(Some(CachedStr::static_name(index))),
-    CachedSrc::StaticValue(index) => Ok(Some(CachedStr::static_value(index))),
+    Src::Static(s) => Ok(s.as_bytes()),
+    Src::Raw { start, len } => checked_span(input, start, len),
+    Src::Huff { .. } => Err(QpackError::BadInteger),
+  }
+}
+
+/// Validates a non-Huffman field-name descriptor as UTF-8 and builds
+/// `(Option<CachedStr>, decoded_len)`.
+fn cached_non_huff_name(
+  input: &[u8],
+  src: CachedSrc,
+) -> Result<(Option<CachedStr>, usize), QpackError> {
+  match src {
+    CachedSrc::StaticName(index) => {
+      let len = static_table::entry(usize::from(index))
+        .map(|(n, _)| n.len())
+        .ok_or(QpackError::BadStaticIndex)?;
+      Ok((Some(CachedStr::static_name(index)), len))
+    }
+    CachedSrc::StaticValue(index) => {
+      let len = static_table::entry(usize::from(index))
+        .map(|(_, v)| v.len())
+        .ok_or(QpackError::BadStaticIndex)?;
+      Ok((Some(CachedStr::static_value(index)), len))
+    }
     CachedSrc::Raw { start, len } => {
       let bytes = checked_span(input, start, len)?;
       let _ = core::str::from_utf8(bytes).map_err(|_| QpackError::InvalidString)?;
-      Ok(CachedStr::raw(start, len))
+      Ok((CachedStr::raw(start, len), len))
     }
     CachedSrc::Huff { .. } => Err(QpackError::InvalidString),
   }
 }
 
+/// Builds `(Option<CachedStr>, decoded_len)` for a non-Huffman field-value
+/// descriptor without UTF-8 rejection (preserving RFC 9110 §5.5 `obs-text`).
+fn cached_non_huff_value(
+  input: &[u8],
+  src: CachedSrc,
+) -> Result<(Option<CachedStr>, usize), QpackError> {
+  match src {
+    CachedSrc::StaticName(index) => {
+      let len = static_table::entry(usize::from(index))
+        .map(|(n, _)| n.len())
+        .ok_or(QpackError::BadStaticIndex)?;
+      Ok((Some(CachedStr::static_name(index)), len))
+    }
+    CachedSrc::StaticValue(index) => {
+      let len = static_table::entry(usize::from(index))
+        .map(|(_, v)| v.len())
+        .ok_or(QpackError::BadStaticIndex)?;
+      Ok((Some(CachedStr::static_value(index)), len))
+    }
+    CachedSrc::Raw { start, len } => {
+      let _ = checked_span(input, start, len)?;
+      Ok((CachedStr::raw(start, len), len))
+    }
+    CachedSrc::Huff { .. } => Err(QpackError::BadInteger),
+  }
+}
+
 /// Materializes one field line append-only into `scratch[scratch_used..]`
-/// without overwriting earlier cached lines, returning `(Some(line), new_used)`
-/// when the line fits in [`CachedStr`]'s span limits or `(None, new_used)` when
-/// the line is valid but an offset/length exceeds `MAX_SPAN`.
+/// without overwriting earlier cached lines, returning
+/// `(Option<CachedLine>, new_used, decoded_line_bytes)`.
 ///
 /// Preserves [`materialize`]'s wire-over-local error precedence: Huffman wire
-/// decoding always runs before UTF-8 validation, and a name-side `Buffer` error
-/// still wire-validates a Huffman value.
+/// decoding always runs before name UTF-8 validation, and a name-side `Buffer`
+/// error still wire-validates a Huffman value. Field values are raw bytes.
 fn materialize_cached(
   input: &[u8],
   scratch: &mut [u8],
   scratch_used: usize,
   name_src: CachedSrc,
   value_src: CachedSrc,
-) -> Result<(Option<CachedLine>, usize), QpackError> {
+  never_index: bool,
+) -> Result<(Option<CachedLine>, usize, usize), QpackError> {
   match (name_src, value_src) {
     (CachedSrc::Huff { start: ns, len: nl }, CachedSrc::Huff { start: vs, len: vl }) => {
       let name_bytes = huff_span(input, ns, nl)?;
@@ -645,9 +817,8 @@ fn materialize_cached(
         .split_at_mut_checked(name_written)
         .ok_or(QpackError::BadInteger)?;
       let value_written = huffman::decode(value_bytes, rest)?;
-      let value_region = rest.get(..value_written).ok_or(QpackError::BadInteger)?;
+      let _ = rest.get(..value_written).ok_or(QpackError::BadInteger)?;
       let _ = str_from_huff(name_region)?;
-      let _ = str_from_huff(value_region)?;
       let value_start = scratch_used
         .checked_add(name_written)
         .ok_or(QpackError::BadInteger)?;
@@ -658,10 +829,17 @@ fn materialize_cached(
         CachedStr::scratch(scratch_used, name_written),
         CachedStr::scratch(value_start, value_written),
       ) {
-        (Some(name), Some(value)) => Some(CachedLine { name, value }),
+        (Some(name), Some(value)) => Some(CachedLine {
+          name,
+          value,
+          never_index,
+        }),
         _ => None,
       };
-      Ok((line, new_used))
+      let cost = name_written
+        .saturating_add(value_written)
+        .saturating_add(FIELD_LINE_OVERHEAD);
+      Ok((line, new_used, cost))
     }
     (CachedSrc::Huff { start, len }, value_src) => {
       let name_bytes = huff_span(input, start, len)?;
@@ -671,15 +849,22 @@ fn materialize_cached(
       let written = huffman::decode(name_bytes, tail)?;
       let name_region = tail.get(..written).ok_or(QpackError::BadInteger)?;
       let _ = str_from_huff(name_region)?;
-      let value_cached = cached_non_huff(input, value_src)?;
+      let (value_cached, val_len) = cached_non_huff_value(input, value_src)?;
       let new_used = scratch_used
         .checked_add(written)
         .ok_or(QpackError::BadInteger)?;
       let line = match (CachedStr::scratch(scratch_used, written), value_cached) {
-        (Some(name), Some(value)) => Some(CachedLine { name, value }),
+        (Some(name), Some(value)) => Some(CachedLine {
+          name,
+          value,
+          never_index,
+        }),
         _ => None,
       };
-      Ok((line, new_used))
+      let cost = written
+        .saturating_add(val_len)
+        .saturating_add(FIELD_LINE_OVERHEAD);
+      Ok((line, new_used, cost))
     }
     (name_src, CachedSrc::Huff { start, len }) => {
       let value_bytes = huff_span(input, start, len)?;
@@ -687,26 +872,39 @@ fn materialize_cached(
         .get_mut(scratch_used..)
         .ok_or(QpackError::BadInteger)?;
       let written = huffman::decode(value_bytes, tail)?;
-      let value_region = tail.get(..written).ok_or(QpackError::BadInteger)?;
-      let _ = str_from_huff(value_region)?;
-      let name_cached = cached_non_huff(input, name_src)?;
+      let _ = tail.get(..written).ok_or(QpackError::BadInteger)?;
+      let (name_cached, name_len) = cached_non_huff_name(input, name_src)?;
       let new_used = scratch_used
         .checked_add(written)
         .ok_or(QpackError::BadInteger)?;
       let line = match (name_cached, CachedStr::scratch(scratch_used, written)) {
-        (Some(name), Some(value)) => Some(CachedLine { name, value }),
+        (Some(name), Some(value)) => Some(CachedLine {
+          name,
+          value,
+          never_index,
+        }),
         _ => None,
       };
-      Ok((line, new_used))
+      let cost = name_len
+        .saturating_add(written)
+        .saturating_add(FIELD_LINE_OVERHEAD);
+      Ok((line, new_used, cost))
     }
     (name_src, value_src) => {
-      let name_cached = cached_non_huff(input, name_src)?;
-      let value_cached = cached_non_huff(input, value_src)?;
+      let (name_cached, name_len) = cached_non_huff_name(input, name_src)?;
+      let (value_cached, val_len) = cached_non_huff_value(input, value_src)?;
       let line = match (name_cached, value_cached) {
-        (Some(name), Some(value)) => Some(CachedLine { name, value }),
+        (Some(name), Some(value)) => Some(CachedLine {
+          name,
+          value,
+          never_index,
+        }),
         _ => None,
       };
-      Ok((line, scratch_used))
+      let cost = name_len
+        .saturating_add(val_len)
+        .saturating_add(FIELD_LINE_OVERHEAD);
+      Ok((line, scratch_used, cost))
     }
   }
 }
@@ -797,17 +995,37 @@ fn decode_into_slot(
 ) -> Result<bool, DecodeSectionError> {
   let mut scratch_used: usize = 0;
   let mut line_count: usize = 0;
+  let mut total_lines: usize = 0;
+  let mut decoded_bytes: usize = 0;
   let mut caching = true;
-  let mut local_err = false;
+  let mut stream_err: Option<DecodeSectionError> = None;
 
   while pos < input.len() {
-    let (name_src, value_src) =
+    let (name_src, value_src, never_index) =
       parse_line_cached(input, &mut pos).map_err(DecodeSectionError::Protocol)?;
+    total_lines = total_lines.saturating_add(1);
+    if total_lines > MAX_DECODED_FIELD_LINES {
+      stream_err.get_or_insert(DecodeSectionError::LocalLimit);
+      caching = false;
+    }
     if caching {
       let remaining = scratch.len().saturating_sub(scratch_used);
       if line_count < SECTION_CACHE_CAP && huffman_upper_bound(name_src, value_src) <= remaining {
-        match materialize_cached(input, scratch, scratch_used, name_src, value_src) {
-          Ok((cached_line, new_used)) => {
+        match materialize_cached(
+          input,
+          scratch,
+          scratch_used,
+          name_src,
+          value_src,
+          never_index,
+        ) {
+          Ok((cached_line, new_used, cost)) => {
+            decoded_bytes = decoded_bytes.saturating_add(cost);
+            if decoded_bytes > MAX_DECODED_FIELD_SECTION_BYTES {
+              stream_err.get_or_insert(DecodeSectionError::LocalLimit);
+              caching = false;
+              continue;
+            }
             if let Some(cached_line) = cached_line
               && let Some(entry) = slot.lines.get_mut(line_count)
             {
@@ -822,9 +1040,14 @@ fn decode_into_slot(
           Err(QpackError::Buffer(_)) if scratch_used > 0 => {
             caching = false;
           }
-          Err(QpackError::Buffer(_) | QpackError::InvalidString) => {
+          Err(QpackError::Buffer(_)) => {
             caching = false;
-            local_err = true;
+            stream_err.get_or_insert(DecodeSectionError::LocalLimit);
+            continue;
+          }
+          Err(QpackError::InvalidString) => {
+            caching = false;
+            stream_err.get_or_insert(DecodeSectionError::InvalidFieldName);
             continue;
           }
           Err(wire) => return Err(DecodeSectionError::Protocol(wire)),
@@ -837,16 +1060,28 @@ fn decode_into_slot(
     let name_stream = name_src.into_src().map_err(DecodeSectionError::Protocol)?;
     let value_stream = value_src.into_src().map_err(DecodeSectionError::Protocol)?;
     match materialize(input, scratch, name_stream, value_stream) {
-      Ok(_) => {}
-      Err(QpackError::Buffer(_) | QpackError::InvalidString) => {
-        local_err = true;
+      Ok((n, v)) => {
+        let cost = n
+          .len()
+          .saturating_add(v.len())
+          .saturating_add(FIELD_LINE_OVERHEAD);
+        decoded_bytes = decoded_bytes.saturating_add(cost);
+        if decoded_bytes > MAX_DECODED_FIELD_SECTION_BYTES {
+          stream_err.get_or_insert(DecodeSectionError::LocalLimit);
+        }
+      }
+      Err(QpackError::Buffer(_)) => {
+        stream_err.get_or_insert(DecodeSectionError::LocalLimit);
+      }
+      Err(QpackError::InvalidString) => {
+        stream_err.get_or_insert(DecodeSectionError::InvalidFieldName);
       }
       Err(wire) => return Err(DecodeSectionError::Protocol(wire)),
     }
   }
 
-  if local_err {
-    return Err(DecodeSectionError::LocalLimit);
+  if let Some(err) = stream_err {
+    return Err(err);
   }
   slot.len = line_count;
   Ok(caching)
@@ -866,6 +1101,15 @@ pub(crate) fn field_lines_from_cache<'a>(
       lines,
       index: 0,
     },
+  }
+}
+
+/// Constructs a [`FieldLines`] lending iterator over a slice of dynamically
+/// decoded field lines.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) fn field_lines_from_dynamic<'a>(lines: &'a [super::OwnedHeaderField]) -> FieldLines<'a> {
+  FieldLines {
+    inner: FieldLinesInner::Dynamic { lines, index: 0 },
   }
 }
 
@@ -917,6 +1161,7 @@ pub fn decode_field_section_into<'a>(
       input,
       pos,
       scratch: Scratch::Borrowed(scratch),
+      failed: None,
     },
   })
 }
@@ -933,6 +1178,7 @@ pub fn decode_field_section(input: &[u8]) -> Result<FieldLines<'_>, QpackError> 
       input,
       pos,
       scratch: Scratch::Owned(std::vec![0u8; cap]),
+      failed: None,
     },
   })
 }
