@@ -5,6 +5,7 @@
 
 use crate::{
   error::TruncatedDetail,
+  qpack::MAX_DECODED_FIELD_SECTION_BYTES,
   varint::{self, VarintError},
 };
 
@@ -12,52 +13,70 @@ const QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
 const MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 const QPACK_BLOCKED_STREAMS: u64 = 0x07;
 const ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
+const H3_DATAGRAM: u64 = 0x33;
+
+/// Default advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (`65_536` + 1 stored
+/// in `NonZeroU64`), announcing the crate's decoded field-section byte ceiling
+/// for both static and dynamic QPACK decoding (RFC 9114 §7.2.4.1).
+const DEFAULT_MAX_FIELD_SECTION_NZ: Option<core::num::NonZeroU64> =
+  core::num::NonZeroU64::new((MAX_DECODED_FIELD_SECTION_BYTES as u64).wrapping_add(1));
 
 /// HTTP/3 connection settings (the tunnel-relevant subset).
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct Settings {
   qpack_max_table_capacity: u64,
   qpack_blocked_streams: u64,
-  max_field_section_size: Option<u64>,
+  /// Compact 8-byte `Option<u64>` storing `value + 1` in a `NonZeroU64`
+  /// (valid because every decoded QUIC varint satisfies `value <= varint::MAX < u64::MAX`).
+  max_field_section_size: Option<core::num::NonZeroU64>,
   enable_connect_protocol: bool,
+  enable_h3_datagram: bool,
 }
 
 impl Settings {
-  /// Our client settings: static-only QPACK; does not advertise Extended CONNECT.
-  ///
-  /// We intentionally do NOT advertise `SETTINGS_MAX_FIELD_SECTION_SIZE`
-  /// (RFC 9114 §7.2.4.1): that setting bounds the *decoded* field-section size
-  /// (each field's name+value length + 32 bytes overhead), but our decoder is
-  /// lazy — it yields field lines one at a time and never buffers the whole
-  /// decoded section — so there is no decoded-size DoS surface for the limit to
-  /// protect. The on-wire *encoded* HEADERS payload is bounded internally at
-  /// `HDR_CAP` (an oversize payload fails gracefully with `H3_FRAME_ERROR`),
-  /// which is a separate, lower-level concern.
-  pub const fn for_client() -> Self {
+  /// All-zero RFC 9114 §7.2.4.1 wire defaults (used as the baseline when
+  /// decoding a peer's `SETTINGS` frame where an omitted
+  /// `SETTINGS_MAX_FIELD_SECTION_SIZE` means unlimited).
+  const fn wire_defaults() -> Self {
     Self {
       qpack_max_table_capacity: 0,
       qpack_blocked_streams: 0,
       max_field_section_size: None,
       enable_connect_protocol: false,
+      enable_h3_datagram: false,
     }
   }
 
-  /// Our server settings: static-only QPACK + Extended CONNECT enabled (RFC 9220).
-  ///
-  /// As with [`for_client`](Self::for_client), we intentionally do NOT advertise
-  /// `SETTINGS_MAX_FIELD_SECTION_SIZE`: it limits the *decoded* field-section
-  /// size, which our lazy decoder never accumulates, so it would over-promise. The
-  /// *encoded* HEADERS payload is internally bounded at `HDR_CAP`.
+  /// Our client settings: static-only QPACK by default, does not advertise
+  /// Extended CONNECT, and advertises `SETTINGS_MAX_FIELD_SECTION_SIZE`
+  /// matching [`MAX_DECODED_FIELD_SECTION_BYTES`] (64 KiB) for both static and
+  /// dynamic header decoding (RFC 9114 §7.2.4.1).
+  pub const fn for_client() -> Self {
+    Self {
+      qpack_max_table_capacity: 0,
+      qpack_blocked_streams: 0,
+      max_field_section_size: DEFAULT_MAX_FIELD_SECTION_NZ,
+      enable_connect_protocol: false,
+      enable_h3_datagram: false,
+    }
+  }
+
+  /// Our server settings: static-only QPACK by default, Extended CONNECT
+  /// enabled (RFC 9220), and `SETTINGS_MAX_FIELD_SECTION_SIZE` matching
+  /// [`MAX_DECODED_FIELD_SECTION_BYTES`] (64 KiB) for both static and dynamic
+  /// header decoding (RFC 9114 §7.2.4.1).
   pub const fn for_server() -> Self {
     Self {
       qpack_max_table_capacity: 0,
       qpack_blocked_streams: 0,
-      max_field_section_size: None,
+      max_field_section_size: DEFAULT_MAX_FIELD_SECTION_NZ,
       enable_connect_protocol: true,
+      enable_h3_datagram: false,
     }
   }
 
-  /// The advertised QPACK dynamic-table capacity (always 0 for us; 0 from a peer means no dynamic table).
+  /// The advertised QPACK dynamic-table capacity (`0` for us by default; `0` from a
+  /// peer means no dynamic table).
   pub const fn qpack_max_table_capacity(&self) -> u64 {
     self.qpack_max_table_capacity
   }
@@ -69,12 +88,47 @@ impl Settings {
 
   /// The peer's maximum field section size, if it sent one (`None` = unlimited).
   pub const fn max_field_section_size(&self) -> Option<u64> {
-    self.max_field_section_size
+    match self.max_field_section_size {
+      Some(nz) => Some(nz.get().saturating_sub(1)),
+      None => None,
+    }
   }
 
   /// Whether Extended CONNECT (RFC 9220 / RFC 8441) is enabled.
   pub const fn enable_connect_protocol(&self) -> bool {
     self.enable_connect_protocol
+  }
+
+  /// Whether RFC 9297 HTTP Datagrams (`SETTINGS_H3_DATAGRAM`, `0x33`) are
+  /// enabled.
+  pub const fn enable_h3_datagram(&self) -> bool {
+    self.enable_h3_datagram
+  }
+
+  /// Returns a copy with `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (`0x01`) set to
+  /// `capacity`.
+  #[inline]
+  #[must_use = "returns the updated Settings without mutating self"]
+  pub const fn with_qpack_max_table_capacity(mut self, capacity: u64) -> Self {
+    self.qpack_max_table_capacity = capacity;
+    self
+  }
+
+  /// Returns a copy with `SETTINGS_QPACK_BLOCKED_STREAMS` (`0x07`) set to
+  /// `max_blocked_streams`.
+  #[inline]
+  #[must_use = "returns the updated Settings without mutating self"]
+  pub const fn with_qpack_blocked_streams(mut self, max_blocked_streams: u64) -> Self {
+    self.qpack_blocked_streams = max_blocked_streams;
+    self
+  }
+
+  /// Returns a copy with `SETTINGS_H3_DATAGRAM` (`0x33`) set to `enabled`.
+  #[inline]
+  #[must_use = "returns the updated Settings without mutating self"]
+  pub const fn with_h3_datagram(mut self, enabled: bool) -> Self {
+    self.enable_h3_datagram = enabled;
+    self
   }
 
   /// Encodes this settings set as a SETTINGS frame payload, returning bytes written.
@@ -86,20 +140,23 @@ impl Settings {
       self.qpack_max_table_capacity,
     )?;
     at = put_setting(out, at, QPACK_BLOCKED_STREAMS, self.qpack_blocked_streams)?;
-    if let Some(max) = self.max_field_section_size {
+    if let Some(max) = self.max_field_section_size() {
       at = put_setting(out, at, MAX_FIELD_SECTION_SIZE, max)?;
     }
     if self.enable_connect_protocol {
       at = put_setting(out, at, ENABLE_CONNECT_PROTOCOL, 1)?;
+    }
+    if self.enable_h3_datagram {
+      at = put_setting(out, at, H3_DATAGRAM, 1)?;
     }
     Ok(at)
   }
 
   /// Decodes and validates a peer's SETTINGS frame payload.
   pub fn decode_payload(input: &[u8]) -> Result<Self, SettingsError> {
-    let mut s = Self::for_client(); // start from all-default (0 / None / false)
-    let (mut seen_cap, mut seen_blocked, mut seen_max, mut seen_connect) =
-      (false, false, false, false);
+    let mut s = Self::wire_defaults(); // start from RFC 9114 defaults (0 / None / false)
+    let (mut seen_cap, mut seen_blocked, mut seen_max, mut seen_connect, mut seen_dgram) =
+      (false, false, false, false, false);
     let mut pos = 0usize;
     while pos < input.len() {
       let (n1, id) = varint::decode(input.get(pos..).unwrap_or(&[])).map_err(map_varint)?;
@@ -126,7 +183,9 @@ impl Settings {
             return Err(SettingsError::Duplicate(id));
           }
           seen_max = true;
-          s.max_field_section_size = Some(value);
+          // Every decoded QUIC varint satisfies `value <= varint::MAX < u64::MAX`,
+          // so `value + 1` is strictly non-zero and round-trips losslessly.
+          s.max_field_section_size = core::num::NonZeroU64::new(value.wrapping_add(1));
         }
         ENABLE_CONNECT_PROTOCOL => {
           if seen_connect {
@@ -137,6 +196,16 @@ impl Settings {
           }
           seen_connect = true;
           s.enable_connect_protocol = value == 1;
+        }
+        H3_DATAGRAM => {
+          if seen_dgram {
+            return Err(SettingsError::Duplicate(id));
+          }
+          if value > 1 {
+            return Err(SettingsError::InvalidH3Datagram(value));
+          }
+          seen_dgram = true;
+          s.enable_h3_datagram = value == 1;
         }
         0x02..=0x05 => return Err(SettingsError::Reserved(id)),
         _ => {} // unknown / GREASE — ignore
@@ -183,6 +252,10 @@ pub enum SettingsError {
   /// (RFC 8441 §3 / RFC 9220).
   #[error("invalid ENABLE_CONNECT_PROTOCOL value {0}")]
   InvalidConnectProtocol(u64),
+  /// SETTINGS_H3_DATAGRAM (`0x33`) carried a value other than 0 or 1
+  /// (RFC 9297 §2.1.1).
+  #[error("invalid H3_DATAGRAM value {0}")]
+  InvalidH3Datagram(u64),
   /// A setting identifier or value varint was malformed.
   #[error(transparent)]
   Varint(#[from] VarintError),

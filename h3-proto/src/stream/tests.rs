@@ -36,9 +36,12 @@ fn reads_headers_then_data() {
         headers: mut hs, ..
       } => {
         let p = hs.next().unwrap().unwrap();
-        assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+        assert_eq!((p.name(), p.value()), (":method", b"CONNECT".as_slice()));
         let p = hs.next().unwrap().unwrap();
-        assert_eq!((p.name(), p.value()), (":protocol", "websocket"));
+        assert_eq!(
+          (p.name(), p.value()),
+          (":protocol", b"websocket".as_slice())
+        );
         assert!(hs.next().unwrap().is_none());
       }
       _ => panic!("expected Headers"),
@@ -108,7 +111,11 @@ fn fragmented_headers_decode_with_fresh_scratch_each_call() {
       {
         while let Some(p) = hs.next().unwrap() {
           let want = expected.get(idx).expect("more pairs than expected");
-          assert_eq!((p.name(), p.value()), *want, "pair {idx} mismatch");
+          assert_eq!(
+            (p.name(), p.value()),
+            (want.0, want.1.as_bytes()),
+            "pair {idx} mismatch"
+          );
           idx = idx.saturating_add(1);
         }
       }
@@ -143,7 +150,10 @@ fn fragmented_huffman_headers_decode_with_fresh_scratch_each_call() {
       } = item
       {
         let p = hs.next().unwrap().unwrap();
-        assert_eq!((p.name(), p.value()), (":authority", "www.example.com"));
+        assert_eq!(
+          (p.name(), p.value()),
+          (":authority", b"www.example.com".as_slice())
+        );
         saw = true;
       }
     }
@@ -489,7 +499,10 @@ fn decodes_huffman_value_through_fsm() {
       headers: mut hs, ..
     } => {
       let p = hs.next().unwrap().unwrap();
-      assert_eq!((p.name(), p.value()), (":authority", "www.example.com"));
+      assert_eq!(
+        (p.name(), p.value()),
+        (":authority", b"www.example.com".as_slice())
+      );
     }
     _ => panic!("expected Headers"),
   }
@@ -778,6 +791,7 @@ fn non_first_headers_excluded_from_eager_qpack_validation_in_advance() {
       items.advance(),
       Ok(Some(Advanced::Headers { .. }))
     ));
+    assert!(matches!(items.advance(), Ok(Some(Advanced::DataHeader(1)))));
     assert!(matches!(items.advance(), Ok(Some(Advanced::Data { .. }))));
     let acc_end = match items.advance() {
       Ok(Some(Advanced::Headers {
@@ -830,14 +844,18 @@ fn buffered_headers_cached_on_first_section_and_invalidated_on_next_headers() {
   for _ in 0..2 {
     let mut hs = items.decode_buffered_headers(first_acc).expect("cached");
     let p0 = hs.next().unwrap().unwrap();
-    assert_eq!((p0.name(), p0.value()), (":method", "CONNECT"));
+    assert_eq!((p0.name(), p0.value()), (":method", b"CONNECT".as_slice()));
     let p1 = hs.next().unwrap().unwrap();
-    assert_eq!((p1.name(), p1.value()), (":authority", "www.example.com"));
+    assert_eq!(
+      (p1.name(), p1.value()),
+      (":authority", b"www.example.com".as_slice())
+    );
     let p2 = hs.next().unwrap().unwrap();
-    assert_eq!((p2.name(), p2.value()), ("x-raw", "ok"));
+    assert_eq!((p2.name(), p2.value()), ("x-raw", b"ok".as_slice()));
     assert!(hs.next().unwrap().is_none());
   }
 
+  assert!(matches!(items.advance(), Ok(Some(Advanced::DataHeader(_)))));
   assert!(matches!(items.advance(), Ok(Some(Advanced::Data { .. }))));
 
   let trl_acc = match items.advance() {
@@ -853,7 +871,7 @@ fn buffered_headers_cached_on_first_section_and_invalidated_on_next_headers() {
       .decode_buffered_headers(trl_acc)
       .expect("streaming trailers");
     let p = hs.next().unwrap().unwrap();
-    assert_eq!((p.name(), p.value()), ("x-trlr", "aaaaaa"));
+    assert_eq!((p.name(), p.value()), ("x-trlr", b"aaaaaa".as_slice()));
     assert!(hs.next().unwrap().is_none());
   }
   assert!(matches!(items.advance(), Ok(None)));
@@ -884,7 +902,7 @@ fn stream_handles_cumulative_scratch_fallback_and_over_cap_headers() {
       } => {
         for _ in 0..3 {
           let p = hs.next().unwrap().unwrap();
-          assert_eq!((p.name(), p.value()), (":authority", "aaaaaa"));
+          assert_eq!((p.name(), p.value()), (":authority", b"aaaaaa".as_slice()));
         }
         assert!(hs.next().unwrap().is_none());
       }
@@ -917,7 +935,7 @@ fn stream_handles_cumulative_scratch_fallback_and_over_cap_headers() {
     } => {
       let mut seen = 0usize;
       while let Some(p) = hs.next().unwrap() {
-        assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+        assert_eq!((p.name(), p.value()), (":method", b"CONNECT".as_slice()));
         seen += 1;
       }
       assert_eq!(seen, count);
@@ -964,7 +982,7 @@ fn stream_cache_stays_empty_on_fragmented_headers_and_data_only_reads() {
     assert!(items.headers_cached_for(acc_end));
     let mut hs = items.decode_buffered_headers(acc_end).unwrap();
     let p = hs.next().unwrap().unwrap();
-    assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+    assert_eq!((p.name(), p.value()), (":method", b"CONNECT".as_slice()));
     assert!(hs.next().unwrap().is_none());
   }
 
@@ -973,14 +991,61 @@ fn stream_cache_stays_empty_on_fragmented_headers_and_data_only_reads() {
   for chunk in data_wire.chunks(1) {
     let mut items = s.handle(chunk, &mut scratch);
     assert!(items.cache_is_empty());
-    match items.advance() {
-      Ok(Some(Advanced::Data { start, end })) => {
-        got.extend_from_slice(&items.input()[start..end]);
+    loop {
+      match items.advance() {
+        Ok(Some(Advanced::DataHeader(_))) => {}
+        Ok(Some(Advanced::Data { start, end })) => {
+          got.extend_from_slice(&items.input()[start..end]);
+        }
+        Ok(None) => break,
+        _ => panic!("expected DATA or Ok(None)"),
       }
-      Ok(None) => {}
-      _ => panic!("expected DATA or Ok(None)"),
     }
     assert!(items.cache_is_empty());
   }
   assert_eq!(got, b"hello");
+}
+
+#[test]
+fn stream_latches_first_wire_error_across_next_handle_and_fin() {
+  // `00 04 01 02 00 00` on a fresh stream -> DATA before
+  // HEADERS is FrameUnexpected. A second `next()`, a new `handle()` call, and
+  // `fin()` must all return that latched FrameUnexpected rather than parsing
+  // the DATA payload `01 02 00 00` as a HEADERS frame.
+  let mut scratch = [0u8; 64];
+  let mut s = Stream::new();
+  {
+    let mut items = s.handle(&[0x00, 0x04, 0x01, 0x02, 0x00, 0x00], &mut scratch);
+    assert!(matches!(items.next(), Err(H3Error::FrameUnexpected)));
+    assert!(matches!(items.next(), Err(H3Error::FrameUnexpected)));
+  }
+  assert_eq!(s.fin(), Err(H3Error::FrameUnexpected));
+  {
+    let mut items2 = s.handle(&[0x01, 0x02, 0x00, 0x00], &mut scratch);
+    assert!(matches!(items2.next(), Err(H3Error::FrameUnexpected)));
+  }
+
+  // Refused first HEADERS section also latches its error so subsequent bytes
+  // are never appended to the refused section.
+  let mut s2 = Stream::new();
+  let bad_hdr = [0x01u8, 0x02, 0x01, 0x00]; // RIC=1 -> QpackDecompressionFailed
+  {
+    let mut items = s2.handle(&bad_hdr, &mut scratch);
+    assert!(matches!(
+      items.next(),
+      Err(H3Error::QpackDecompressionFailed)
+    ));
+    assert!(matches!(
+      items.next(),
+      Err(H3Error::QpackDecompressionFailed)
+    ));
+  }
+  assert_eq!(s2.fin(), Err(H3Error::QpackDecompressionFailed));
+  {
+    let mut items2 = s2.handle(&[0x00, 0x00], &mut scratch);
+    assert!(matches!(
+      items2.next(),
+      Err(H3Error::QpackDecompressionFailed)
+    ));
+  }
 }
