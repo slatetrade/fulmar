@@ -129,20 +129,16 @@ fn a_huge_content_length_counts_down_by_the_read() {
 fn chunked_is_decoded_by_the_sub_machine() {
   let mut d = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
   assert!(!d.is_finished());
-  assert_eq!(d.feed(b"3\r\nabc\r\n0\r\n\r\n").unwrap(), (3, None));
   assert_eq!(
-    d.feed(b"abc\r\n0\r\n\r\n").unwrap(),
-    (3, Some(BodyItem::Data(b"abc")))
-  );
-  assert_eq!(d.feed(b"\r\n0\r\n\r\n").unwrap(), (2, None));
-  assert_eq!(
-    d.feed(b"0\r\n\r\n").unwrap(),
-    (3, Some(BodyItem::TrailersStart))
+    d.feed(b"3\r\nabc\r\n0\r\n\r\n").unwrap(),
+    (6, Some(BodyItem::Data(b"abc")))
   );
   assert!(!d.is_finished());
-  assert_eq!(d.feed(b"\r\n").unwrap(), (2, None));
+  assert_eq!(
+    d.feed(b"\r\n0\r\n\r\nNEXT").unwrap(),
+    (7, Some(BodyItem::Finished))
+  );
   assert!(d.is_finished());
-  assert_eq!(d.feed(b"NEXT").unwrap(), (0, Some(BodyItem::Finished)));
   assert_eq!(d.feed(b"NEXT").unwrap(), (0, None));
   assert_eq!(d.eof().unwrap(), None);
 }
@@ -157,7 +153,10 @@ fn eof_mid_chunked_is_error() {
   assert!(d.eof().is_err());
 
   let mut started = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
-  assert_eq!(started.feed(b"3\r\nabc\r\n").unwrap(), (3, None));
+  assert_eq!(
+    started.feed(b"3\r\nabc\r\n").unwrap(),
+    (6, Some(BodyItem::Data(b"abc")))
+  );
   assert!(started.eof().is_err());
 }
 
@@ -176,7 +175,7 @@ fn trailer_items_carry_a_name_and_a_value() {
   // without borrowing the decoder that produced it.
   let handed_on = field;
   assert_eq!(handed_on, field);
-  assert_ne!(BodyItem::TrailersStart, field);
+  assert_ne!(BodyItem::Finished, field);
   assert_ne!(
     field,
     BodyItem::TrailerField {
@@ -313,10 +312,9 @@ fn an_announced_chunk_past_the_headroom_refuses_before_its_data() {
   // one-octet chunks are four announcements of one, and every one of them fits.
   let mut fits = BodyDecoder::new(BodyFraming::Chunked, 4, u64::MAX);
   for _ in 0..4 {
-    assert_eq!(fits.feed(b"1\r\na\r\n").unwrap(), (3, None));
     assert!(matches!(
-      fits.feed(b"a\r\n").unwrap(),
-      (1, Some(BodyItem::Data(b"a")))
+      fits.feed(b"1\r\na\r\n").unwrap(),
+      (4, Some(BodyItem::Data(b"a")))
     ));
     assert_eq!(fits.feed(b"\r\n").unwrap(), (2, None));
   }
@@ -440,13 +438,9 @@ fn chunk_extension_octets_are_charged_against_the_framing_budget() {
   }
   assert!(matches!(
     bare.feed(b"0\r\n\r\n").unwrap(),
-    (3, Some(BodyItem::TrailersStart))
+    (5, Some(BodyItem::Finished))
   ));
-  assert_eq!(bare.feed(b"\r\n").unwrap(), (2, None));
-  assert!(matches!(
-    bare.feed(b"").unwrap(),
-    (0, Some(BodyItem::Finished))
-  ));
+  assert_eq!(bare.feed(b"").unwrap(), (0, None));
   assert_eq!(bare.received(), 2);
 }
 
@@ -461,10 +455,9 @@ fn one_octet_chunks_are_refused_at_the_framing_budget_not_the_payload_one() {
   const FRAMING: u64 = 1 << 16;
   let mut d = BodyDecoder::new(BodyFraming::Chunked, PAYLOAD, FRAMING);
   for _ in 0..21_845 {
-    assert_eq!(d.feed(b"1\r\nX\r\n").unwrap(), (3, None));
     assert!(matches!(
-      d.feed(b"X\r\n").unwrap(),
-      (1, Some(BodyItem::Data(b"X")))
+      d.feed(b"1\r\nX\r\n").unwrap(),
+      (4, Some(BodyItem::Data(b"X")))
     ));
     assert_eq!(d.feed(b"\r\n").unwrap(), (2, None));
   }
@@ -535,9 +528,8 @@ fn sixty_four_octet_chunks_spend_the_whole_budget_and_are_refused_at_the_last_ch
     b"40\r\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n";
   let mut d = BodyDecoder::new(BodyFraming::Chunked, 1 << 20, 1 << 16);
   for _ in 0..16_384 {
-    assert_eq!(d.feed(CHUNK).unwrap(), (4, None));
-    let (claimed, item) = d.feed(CHUNK.get(4..).unwrap()).unwrap();
-    assert_eq!(claimed, 64);
+    let (claimed, item) = d.feed(CHUNK).unwrap();
+    assert_eq!(claimed, 68);
     assert!(matches!(item, Some(BodyItem::Data(data)) if data.len() == 64));
     assert_eq!(d.feed(CHUNK.get(68..).unwrap()).unwrap(), (2, None));
   }
@@ -698,4 +690,133 @@ fn a_body_whose_octets_have_all_arrived_is_still_measured() {
   assert!(bodiless.narrow(0));
   assert!(!bodiless.is_refused());
   assert_eq!(bodiless.received(), 0);
+}
+
+#[test]
+fn feed_item_fuses_chunked_framing_and_keeps_consumed_synchronized() {
+  // Multi-chunk body with empty trailers and pipelined trailing bytes.
+  let wire = b"4\r\nwiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\nNEXT";
+  let mut d = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
+  let mut consumed = 0usize;
+  assert_eq!(
+    d.feed_item(wire, &mut consumed).unwrap(),
+    Some(BodyItem::Data(b"wiki"))
+  );
+  assert_eq!(consumed, 7);
+  assert_eq!(
+    d.feed_item(wire, &mut consumed).unwrap(),
+    Some(BodyItem::Data(b"pedia"))
+  );
+  assert_eq!(consumed, 23);
+  assert_eq!(
+    d.feed_item(wire, &mut consumed).unwrap(),
+    Some(BodyItem::Finished)
+  );
+  assert_eq!(consumed, wire.len() - 4);
+  assert!(d.is_finished());
+  assert_eq!(d.feed_item(wire, &mut consumed).unwrap(), None);
+  assert_eq!(consumed, wire.len() - 4);
+
+  // Trailers followed by empty line.
+  let with_trailers = b"1\r\na\r\n0\r\nX-Sum: ok\r\n\r\nTAIL";
+  let mut dt = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
+  let mut c = 0usize;
+  assert_eq!(
+    dt.feed_item(with_trailers, &mut c).unwrap(),
+    Some(BodyItem::Data(b"a"))
+  );
+  assert_eq!(
+    dt.feed_item(with_trailers, &mut c).unwrap(),
+    Some(BodyItem::TrailerField {
+      name: "X-Sum",
+      value: b"ok",
+    })
+  );
+  assert_eq!(
+    dt.feed_item(with_trailers, &mut c).unwrap(),
+    Some(BodyItem::Finished)
+  );
+  assert_eq!(c, with_trailers.len() - 4);
+
+  // Refusal after DataCrlf: `\r\n` (2 B) commits while refusing `5\r\n` stays
+  // unconsumed and leaves the decoder at Stage::Size (re-feed answers the same
+  // TooLarge without advancing `consumed`).
+  let over = b"2\r\nab\r\n5\r\n12345\r\n";
+  let mut dr = BodyDecoder::new(BodyFraming::Chunked, 4, u64::MAX);
+  let mut cr = 0usize;
+  assert_eq!(
+    dr.feed_item(over, &mut cr).unwrap(),
+    Some(BodyItem::Data(b"ab"))
+  );
+  assert_eq!(cr, 5);
+  assert_eq!(
+    dr.feed_item(over, &mut cr),
+    Err(BodyFault::TooLarge(Budget::Payload))
+  );
+  assert_eq!(cr, 7);
+  assert_eq!(dr.received(), 2);
+  assert_eq!(
+    dr.feed_item(over, &mut cr),
+    Err(BodyFault::TooLarge(Budget::Payload))
+  );
+  assert_eq!(cr, 7);
+
+  // Violation after DataCrlf: `\r\n` commits, malformed `zz\r\n` reports offset 0
+  // relative to `over_bad[7..]`.
+  let over_bad = b"2\r\nab\r\nzz\r\n";
+  let mut db = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
+  let mut cb = 0usize;
+  assert_eq!(
+    db.feed_item(over_bad, &mut cb).unwrap(),
+    Some(BodyItem::Data(b"ab"))
+  );
+  assert_eq!(cb, 5);
+  match db.feed_item(over_bad, &mut cb) {
+    Err(BodyFault::Violation(H1Error::Malformed(detail))) => {
+      assert_eq!(detail.at(), 0);
+    }
+    other => panic!("expected Malformed at offset 0, got {other:?}"),
+  }
+  assert_eq!(cb, 7);
+
+  // Split-at-every-cut equivalence over a 2-chunk + trailer stream.
+  let split_wire = b"4\r\nwiki\r\n5\r\npedia\r\n0\r\nX-A: 1\r\n\r\n";
+  for cut in 0..=split_wire.len() {
+    let (a, b) = split_wire.split_at(cut);
+    let mut ds = BodyDecoder::new(BodyFraming::Chunked, u64::MAX, u64::MAX);
+    let mut out = [0u8; 9];
+    let mut out_len = 0usize;
+    let mut saw_trailer = false;
+    let mut finished = false;
+    let mut acc = [0u8; 40];
+    let mut acc_len = 0usize;
+    for part in [a, b] {
+      acc[acc_len..acc_len + part.len()].copy_from_slice(part);
+      acc_len += part.len();
+      let mut pos = 0usize;
+      while let Some(item) = ds.feed_item(&acc[..acc_len], &mut pos).unwrap() {
+        match item {
+          BodyItem::Data(chunk) => {
+            out[out_len..out_len + chunk.len()].copy_from_slice(chunk);
+            out_len += chunk.len();
+          }
+          BodyItem::TrailerField { name, value } => {
+            assert_eq!(name, "X-A");
+            assert_eq!(value, b"1");
+            saw_trailer = true;
+          }
+          BodyItem::Finished => {
+            finished = true;
+          }
+        }
+      }
+      let rem = acc_len - pos;
+      acc.copy_within(pos..acc_len, 0);
+      acc_len = rem;
+    }
+    assert_eq!(&out[..out_len], b"wikipedia", "cut {cut}");
+    assert!(saw_trailer, "cut {cut}");
+    assert!(finished, "cut {cut}");
+    assert_eq!(acc_len, 0, "cut {cut}");
+  }
 }
