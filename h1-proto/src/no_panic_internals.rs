@@ -61,9 +61,8 @@ pub fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> {
 /// Forwards to `crate::body::chunked::parse_chunk_size` — the RFC 9112 §7.1
 /// `chunk-size = 1*HEXDIG` reader, the leaf of the chunk-size line path.
 ///
-/// The line is already delimited here: delimiting is `delimit_line`'s job and
-/// the stage that combines the two (`read_size_line_slow`) is a decoder method
-/// with state to advance, so the leaf is what a shim can be wrapped around.
+/// The line is already delimited here: delimiting is `delimit_line`'s job, and
+/// `parse_size_line_slow` combines the two.
 #[inline]
 pub fn parse_chunk_size(line: &[u8]) -> Result<(u64, usize), H1Error> {
   crate::body::chunked::parse_chunk_size(line)

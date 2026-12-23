@@ -130,6 +130,10 @@ pub enum H1Error {
   /// More header fields in the head than the field-count cap.
   #[error("head has more than {0} header fields")]
   TooManyHeaders(usize),
+  /// A chunk announced more payload octets than `max_data` (or more than an
+  /// addressable single slice can hold) in [`parse_chunk`](crate::parse_chunk).
+  #[error("chunk size exceeds {0}-byte limit")]
+  ChunkTooLarge(usize),
   /// Grammar violation at a known byte offset.
   #[error("{0}")]
   Malformed(MalformedDetail),
@@ -172,6 +176,7 @@ impl H1Error {
     match self {
       Self::RequestLineTooLong(_) => SuggestedStatus::UriTooLong,
       Self::HeadTooLarge(_) | Self::TooManyHeaders(_) => SuggestedStatus::FieldsTooLarge,
+      Self::ChunkTooLarge(_) => SuggestedStatus::ContentTooLarge,
       Self::Malformed(_) | Self::Framing(_) => SuggestedStatus::BadRequest,
       Self::VersionNotSupported => SuggestedStatus::VersionNotSupported,
       Self::UnsupportedCoding(_) => SuggestedStatus::NotImplemented,
@@ -291,5 +296,16 @@ mod tests {
     assert!(matches!(e, Error::Protocol(H1Error::TooManyHeaders(64))));
     assert_eq!(e.suggested_status(), Some(SuggestedStatus::FieldsTooLarge));
     assert_eq!(Error::InvalidState("x").suggested_status(), None);
+
+    let chunk_err = H1Error::ChunkTooLarge(4096);
+    assert_eq!(
+      chunk_err.suggested_status(),
+      SuggestedStatus::ContentTooLarge
+    );
+    assert_eq!(chunk_err.suggested_status().code(), 413);
+    assert_eq!(
+      Error::from(chunk_err).suggested_status(),
+      Some(SuggestedStatus::ContentTooLarge)
+    );
   }
 }
