@@ -24,12 +24,80 @@
   )
 )]
 
-#[allow(unused_extern_crates)]
+// Aliased so heap-gated modules can name heap items via `std::` on `std`,
+// `no_std + alloc`, and `no-atomic` tiers.
 #[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
-extern crate alloc;
+extern crate alloc as std;
 
 #[cfg(feature = "std")]
 extern crate std;
+
+// Must precede any module that uses `cfg_heap!` (e.g. `backend`).
+#[macro_use]
+mod macros;
+
+/// Storage-backend alias for outbound DATA payload bytes (tier-selected).
+pub mod backend;
+
+/// Cross-cutting error building blocks, RFC 9113 §7 error codes, and frame errors.
+pub mod error;
+pub use error::{
+  BufferTooSmallDetail, Error, ErrorScope, FrameError, H2Error, StreamErrorDetail, TruncatedDetail,
+};
+
+/// Validated 31-bit HTTP/2 stream identifier (RFC 9113 §5.1.1).
+pub mod stream_id;
+pub use stream_id::{MAX_STREAM_ID, StreamId};
+
+/// HTTP/2 9-octet frame headers and RFC 9113 §6 / RFC 9218 §7.1 wire codecs.
+pub mod frame;
+pub use frame::{Flags, FrameHeader, FrameType, RawFrame, Setting, Settings, SettingsUpdate};
+
+// Carries its own inner `//!` module doc (with sibling intra-doc links) so
+// rustdoc resolves those links in `hpack`'s own scope across all Rust versions.
+pub mod hpack;
+pub use hpack::{DecodeStatus, HeaderField, HpackError, HuffmanMode, IndexingPolicy};
+
+pub mod headers;
+pub use headers::Headers;
+
+pub(crate) mod continuation;
+
+pub(crate) mod validate;
+pub use validate::{ValidatedMeta, ValidationError};
+
+pub(crate) mod flow;
+pub use flow::MAX_WINDOW_SIZE;
+
+pub(crate) mod stream_store;
+
+pub(crate) mod stream;
+pub use stream::{ClosedReason, StreamState};
+
+pub mod priority;
+pub use priority::{
+  DEFAULT_INCREMENTAL, DEFAULT_URGENCY, MAX_URGENCY, MIN_URGENCY, Priority, PriorityError,
+  PriorityOverride,
+};
+
+pub mod limits;
+pub use limits::{DEFAULT_CONNECTION_WINDOW_SIZE, Limits};
+
+pub mod event;
+pub use event::{
+  ConnErrorEvent, DataItem, Event, GoAwayEvent, GoAwayItem, HeaderFieldItem, HeadersCompleteItem,
+  InboundItem, PingEvent, PriorityUpdateEvent, RstStreamEvent, SettingsEvent, StreamErrorEvent,
+  StreamGoAwayEvent, Transmit, WindowUpdateEvent,
+};
+
+pub mod connection;
+pub use connection::{
+  BareBuffers, BareConnection, BareHpackBuffers, BareRxBuffers, BareTxBuffers, Client, Connection,
+  Role, Server, StreamSlot, StreamView,
+};
+cfg_heap! {
+  pub use connection::HeapConnection;
+}
 
 /// Shared version-independent HTTP semantics re-exported from [`http_semantics`].
 pub use http_semantics as semantics;
@@ -57,6 +125,16 @@ pub const DEFAULT_HEADER_TABLE_SIZE: u32 = 4_096;
 
 /// TLS ALPN protocol identifier for HTTP/2 over TLS (RFC 9113 §3.3).
 pub const ALPN_H2: &[u8] = b"h2";
+
+/// Leaf-path forwarders for the `no-panic` link-time test (`tests/no_panic.rs`).
+/// Gated behind `test-no-panic`, doc-hidden, and exempt from semver.
+#[cfg(feature = "test-no-panic")]
+#[doc(hidden)]
+#[path = "no_panic_internals.rs"]
+pub mod __no_panic_internals;
+
+#[cfg(test)]
+mod debug_probe;
 
 #[cfg(test)]
 mod tests {
