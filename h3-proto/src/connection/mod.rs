@@ -2857,8 +2857,14 @@ impl<B> ControlState<'_, B> {
             }
             FramePart::Done { acc } => {
               let payload = self.payload.as_mut().get(..acc).unwrap_or(&[]);
-              let settings =
-                Settings::decode_payload(payload).map_err(|_| H3Error::SettingsError)?;
+              let settings = Settings::decode_payload(payload).map_err(|e| match e {
+                crate::settings::SettingsError::Truncated(_)
+                | crate::settings::SettingsError::Varint(_) => H3Error::FrameError,
+                crate::settings::SettingsError::Duplicate(_)
+                | crate::settings::SettingsError::Reserved(_)
+                | crate::settings::SettingsError::InvalidConnectProtocol(_)
+                | crate::settings::SettingsError::InvalidH3Datagram(_) => H3Error::SettingsError,
+              })?;
               fed.settings = Some(settings);
               self.cur = CtrlCur::None;
             }
