@@ -33,10 +33,18 @@ pub enum MessageKind {
   Trailers,
 }
 
+/// Classification of `:method` pseudo-header values relevant to HTTP/3 framing.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MethodKind {
+  Connect,
+  Head,
+  Other,
+}
+
 /// The pseudo-header facts a single decode pass records, without retaining any
 /// borrow into the (lending) [`HeaderSet`]. Presence/value of each pseudo-header
 /// the rule sets care about, plus the structural flags needed to enforce
-/// ordering and duplication.
+/// ordering, duplication, and `Content-Length` rules.
 #[derive(Default)]
 struct Scan {
   /// A regular (non-pseudo) field has been seen; any pseudo-header after this
@@ -48,18 +56,43 @@ struct Scan {
   dup_pseudo: bool,
   /// A pseudo-header (`:`-prefixed name) was present at all.
   any_pseudo: bool,
-  /// `:method` value, if present.
-  method: Option<bool>,
+  /// `:method` classification, if present.
+  method: Option<MethodKind>,
   /// `:scheme` was present.
   scheme: bool,
   /// `:path` was present.
   path: bool,
   /// `:authority` was present.
   authority: bool,
-  /// `:status` class, if a `:status` was present.
+  /// `:status` class and three-digit code, if a `:status` was present.
   status: Option<StatusClass>,
-  /// `:protocol` was present (Extended CONNECT, RFC 8441/9220).
-  protocol: bool,
+  /// `:protocol` classification, if present (Extended CONNECT, RFC 8441/9220).
+  protocol: Option<ProtocolKind>,
+  /// Whether the section carried a header forbidden on Capsule Protocol
+  /// messages (`content-length`, `content-type`; `transfer-encoding` is
+  /// already rejected globally by `check_field`).
+  forbidden_capsule_hdr: bool,
+  /// Parsed `content-length` value if present and valid.
+  content_length: Option<u64>,
+  /// Whether any `content-length` field line appeared in this section.
+  saw_content_length: bool,
+  /// Whether more than one `content-length` field line appeared in this section.
+  dup_content_length: bool,
+  /// Whether a `content-length` field line failed decimal `u64` parsing.
+  bad_content_length: bool,
+}
+
+/// Classification of the Extended CONNECT `:protocol` pseudo-header value
+/// (RFC 8441 / RFC 9220).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProtocolKind {
+  /// Recognized HTTP Datagram protocol (`"connect-udp"` per RFC 9298 or
+  /// `"connect-ip"` per RFC 9484).
+  Datagram,
+  /// RFC 8441 / RFC 9220 `"websocket"`, which has no HTTP Datagram semantics.
+  WebSocket,
+  /// Any other `:protocol` token unknown to the core.
+  Unknown,
 }
 
 impl Scan {
@@ -76,21 +109,81 @@ impl Scan {
       path: false,
       authority: false,
       status: None,
-      protocol: false,
+      protocol: None,
+      forbidden_capsule_hdr: false,
+      content_length: None,
+      saw_content_length: false,
+      dup_content_length: false,
+      bad_content_length: false,
     }
   }
 }
 
-/// The class of a `:status` pseudo-header value, used to enforce the response
-/// rules without retaining a borrow into the section.
+/// The class and three-digit numeric value of a `:status` pseudo-header value,
+/// used to enforce response and `Content-Length` rules without retaining a
+/// borrow into the section.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum StatusClass {
   /// An interim informational status (`100..=199`, RFC 9110 §15.2).
-  Interim,
-  /// A final status (`200..=599`).
-  Final,
+  Interim(u16),
+  /// A successful final status (`200..=299`).
+  Final2xx(u16),
+  /// A non-2xx final status (`300..=599`).
+  FinalOther(u16),
   /// Not exactly three ASCII digits, or three digits outside `100..=599`.
   Invalid,
+}
+
+impl StatusClass {
+  #[inline]
+  const fn code(self) -> Option<u16> {
+    match self {
+      Self::Interim(c) | Self::Final2xx(c) | Self::FinalOther(c) => Some(c),
+      Self::Invalid => None,
+    }
+  }
+}
+
+/// Summary of validated section semantics returned to the connection layer
+/// without retaining borrows into the decoded field section.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct ValidatedSection {
+  /// Whether `:method` was `CONNECT` (for request sections).
+  pub(crate) is_connect: bool,
+  /// Whether `:method` was `HEAD` (for request sections).
+  pub(crate) is_head: bool,
+  /// Whether `:method` was `CONNECT` and `:protocol` was a recognized HTTP
+  /// Datagram protocol (`"connect-udp"` or `"connect-ip"`).
+  pub(crate) is_datagram_protocol: bool,
+  /// Whether `:method` was `CONNECT` and `:protocol` was an extension token
+  /// unknown to the core (neither `"connect-udp"`, `"connect-ip"`, nor
+  /// `"websocket"`).
+  pub(crate) is_unknown_protocol: bool,
+  /// Whether `:status` was in the `2xx` (`200..=299`) class (for response sections).
+  pub(crate) is_2xx: bool,
+  /// Numeric three-digit `:status` code, if present and valid.
+  pub(crate) status_code: Option<u16>,
+  /// Validated `content-length` value, if present (and not ignored on trailers
+  /// or inbound `2xx` responses to `CONNECT`).
+  pub(crate) content_length: Option<u64>,
+}
+
+/// Parses an RFC 9110 §8.6 decimal `Content-Length` value (`1*DIGIT`) into `u64`.
+/// Rejects empty values, signs, commas, whitespace, non-digits, and `u64` overflow.
+#[inline]
+pub(crate) fn parse_content_length(bytes: &[u8]) -> Option<u64> {
+  if bytes.is_empty() {
+    return None;
+  }
+  let mut acc = 0u64;
+  for &b in bytes {
+    if !b.is_ascii_digit() {
+      return None;
+    }
+    let digit = u64::from(b.saturating_sub(b'0'));
+    acc = acc.checked_mul(10)?.checked_add(digit)?;
+  }
+  Some(acc)
 }
 
 /// Validates a decoded field section for `kind`, draining `headers`. Returns
@@ -111,27 +204,44 @@ enum StatusClass {
 ///   be lowercase;
 /// - **Trailers:** no pseudo-headers; no connection-specific fields.
 pub fn validate(kind: MessageKind, headers: &mut HeaderSet<'_>) -> Result<(), H3Error> {
-  validate_with(kind, headers, crate::qpack::QpackError::to_h3)
+  validate_with(kind, headers, crate::qpack::QpackError::to_h3, false, false).map(|_| ())
 }
 
 /// Connection-layer sibling of [`validate`]: maps local decoder limits
-/// (`QpackError::Buffer`, `QpackError::InvalidString`) to [`H3Error::ExcessiveLoad`]
-/// while keeping peer QPACK wire decompression violations as
-/// [`H3Error::QpackDecompressionFailed`].
+/// (`QpackError::Buffer` -> [`H3Error::ExcessiveLoad`]) and non-UTF-8 field
+/// names (`QpackError::InvalidString` -> [`H3Error::MessageError`]) while
+/// keeping peer QPACK wire decompression violations as
+/// [`H3Error::QpackDecompressionFailed`], enforces RFC 9297 §3.2 capsule rules
+/// when `capsule_rules` is `true` (for responses on `connect-udp`/`connect-ip`
+/// streams), ignores `content-length` on inbound `2xx` responses to `CONNECT`
+/// when `response_to_connect` is `true` (RFC 9110 §9.3.6), and returns the
+/// validated section summary.
 pub(crate) fn validate_connection(
   kind: MessageKind,
   headers: &mut HeaderSet<'_>,
-) -> Result<(), H3Error> {
-  validate_with(kind, headers, crate::qpack::QpackError::to_connection_h3)
+  capsule_rules: bool,
+  response_to_connect: bool,
+) -> Result<ValidatedSection, H3Error> {
+  validate_with(
+    kind,
+    headers,
+    crate::qpack::QpackError::to_connection_h3,
+    capsule_rules,
+    response_to_connect,
+  )
 }
 
 fn validate_with(
   kind: MessageKind,
   headers: &mut HeaderSet<'_>,
   map_qpack: fn(crate::qpack::QpackError) -> H3Error,
-) -> Result<(), H3Error> {
+  capsule_rules: bool,
+  response_to_connect: bool,
+) -> Result<ValidatedSection, H3Error> {
   let mut scan = Scan::default();
   let mut stream_err: Option<H3Error> = None;
+  let mut line_count: usize = 0;
+  let mut decoded_bytes: usize = 0;
   loop {
     match headers.next() {
       Ok(None) => break,
@@ -143,6 +253,18 @@ fn validate_with(
           continue;
         }
         let name = pair.name();
+        let value = pair.value();
+        line_count = line_count.saturating_add(1);
+        decoded_bytes = decoded_bytes
+          .saturating_add(name.len())
+          .saturating_add(value.len())
+          .saturating_add(crate::qpack::FIELD_LINE_OVERHEAD);
+        if line_count > crate::qpack::MAX_DECODED_FIELD_LINES
+          || decoded_bytes > crate::qpack::MAX_DECODED_FIELD_SECTION_BYTES
+        {
+          stream_err = Some(H3Error::ExcessiveLoad);
+          continue;
+        }
         if let Some(pseudo) = name.strip_prefix(':') {
           // A pseudo-header. It must precede every regular field, and (for the names
           // this layer tracks) be single-valued. An unknown or context-wrong pseudo
@@ -152,12 +274,40 @@ fn validate_with(
             continue;
           }
           scan.any_pseudo = true;
-          record_pseudo(&mut scan, pseudo, pair.value());
+          record_pseudo(&mut scan, pseudo, value);
         } else {
           // A regular field: enforce the §4.2 field rules inline.
-          if let Err(e) = check_field(name, pair.value()) {
+          if let Err(e) = check_field(name, value) {
             stream_err = Some(e);
             continue;
+          }
+          if crate::capsule::is_forbidden_capsule_header(name) {
+            scan.forbidden_capsule_hdr = true;
+          }
+          if name == "content-length" {
+            // RFC 9110 §6.5.1: inbound trailers ignore Content-Length.
+            // RFC 9110 §9.3.6: a client MUST ignore any Content-Length received
+            // in a successful (2xx) response to CONNECT (capsule-protocol
+            // responses still reject it via `forbidden_capsule_hdr` above).
+            let ignore_inbound_cl = kind == MessageKind::Trailers
+              || (kind == MessageKind::Response
+                && response_to_connect
+                && matches!(scan.status, Some(StatusClass::Final2xx(_))));
+            if !ignore_inbound_cl {
+              match parse_content_length(value) {
+                Some(parsed) => match scan.content_length {
+                  Some(prev) if prev != parsed => {
+                    stream_err = Some(H3Error::MessageError);
+                    continue;
+                  }
+                  _ => scan.content_length = Some(parsed),
+                },
+                None => {
+                  stream_err = Some(H3Error::MessageError);
+                  continue;
+                }
+              }
+            }
           }
           scan.saw_regular = true;
         }
@@ -174,23 +324,30 @@ fn validate_with(
   if let Some(err) = stream_err {
     return Err(err);
   }
-  finish(&scan, kind)
+  finish_with_capsule(&scan, kind, capsule_rules)?;
+  let is_connect = scan.method == Some(MethodKind::Connect);
+  Ok(ValidatedSection {
+    is_connect,
+    is_head: scan.method == Some(MethodKind::Head),
+    is_datagram_protocol: is_connect && matches!(scan.protocol, Some(ProtocolKind::Datagram)),
+    is_unknown_protocol: is_connect && matches!(scan.protocol, Some(ProtocolKind::Unknown)),
+    is_2xx: matches!(scan.status, Some(StatusClass::Final2xx(_))),
+    status_code: scan.status.and_then(StatusClass::code),
+    content_length: scan.content_length,
+  })
 }
 
 /// The shared finalizer for a completed [`Scan`]: the duplicate-pseudo check then
-/// the per-[`MessageKind`] rule set. Run after every field has been observed, by
-/// BOTH the inbound [`validate`] draining a [`HeaderSet`] and the outbound
-/// single-pass [`OutboundScan`] accumulating the encoder's `for_each` — so the
-/// rules a SENT field section is held to are byte-for-byte the rules a RECEIVED one
-/// is, with no second rule set.
-fn finish(scan: &Scan, kind: MessageKind) -> Result<(), H3Error> {
+/// the per-[`MessageKind`] rule set, additionally enforcing RFC 9297 §3.2 Capsule
+/// Protocol response rules when `capsule_rules` is `true`.
+fn finish_with_capsule(scan: &Scan, kind: MessageKind, capsule_rules: bool) -> Result<(), H3Error> {
   if scan.dup_pseudo {
     return Err(H3Error::MessageError);
   }
   match kind {
     MessageKind::Request => check_request(scan),
-    MessageKind::Response => check_response(scan, false),
-    MessageKind::Interim => check_response(scan, true),
+    MessageKind::Response => check_response(scan, false, capsule_rules),
+    MessageKind::Interim => check_response(scan, true, capsule_rules),
     MessageKind::Trailers => check_trailers(scan),
   }
 }
@@ -204,7 +361,7 @@ fn finish(scan: &Scan, kind: MessageKind) -> Result<(), H3Error> {
 /// visited pair is fed to [`observe`](Self::observe), which applies the SAME
 /// pseudo-ordering rule, [`record_pseudo`], and [`check_field`] the inbound
 /// [`validate`] loop applies. After the pass [`finish`](Self::finish) runs the
-/// SHARED [`finish`] finalizer for the section's [`MessageKind`]. A field that
+/// SHARED [`finish_with_capsule`] finalizer for the section's [`MessageKind`]. A field that
 /// fails the inline §4.2 rules is remembered (the encoder's visitor cannot return
 /// a `Result`) and surfaced by [`finish`](Self::finish), so the outcome matches
 /// the inbound validator's even though the iteration is push-style.
@@ -230,7 +387,7 @@ impl OutboundScan {
   /// [`validate`] loop body: a pseudo-header must precede every regular field and
   /// is recorded via [`record_pseudo`]; a regular field is checked against the
   /// §4.2 rules via [`check_field`], a failure latched into `field_err`.
-  pub(crate) fn observe(&mut self, name: &str, value: &str) {
+  pub(crate) fn observe(&mut self, name: &str, value: &[u8]) {
     if let Some(pseudo) = name.strip_prefix(':') {
       // A pseudo after a regular field is a placement violation (the inbound loop
       // returns immediately here); record it so `finish` rejects the section.
@@ -243,38 +400,153 @@ impl OutboundScan {
       if check_field(name, value).is_err() {
         self.field_err = true;
       }
+      if crate::capsule::is_forbidden_capsule_header(name) {
+        self.scan.forbidden_capsule_hdr = true;
+      }
+      if name == "content-length" {
+        if self.scan.saw_content_length {
+          self.scan.dup_content_length = true;
+        }
+        self.scan.saw_content_length = true;
+        match parse_content_length(value) {
+          Some(parsed) => self.scan.content_length = Some(parsed),
+          None => self.scan.bad_content_length = true,
+        }
+      }
       self.scan.saw_regular = true;
     }
   }
 
-  /// Finalizes the accumulated scan for `kind`: any latched inline field-rule
-  /// violation, then the SHARED [`finish`] finalizer (duplicate-pseudo + per-kind
-  /// rules). `Ok(())` iff the outbound section is well-formed.
+  /// Whether `:method` observed in this outbound section was `CONNECT`.
+  pub(crate) const fn is_connect(&self) -> bool {
+    matches!(self.scan.method, Some(MethodKind::Connect))
+  }
+
+  /// Whether `:method` observed in this outbound section was `HEAD`.
+  pub(crate) const fn is_head(&self) -> bool {
+    matches!(self.scan.method, Some(MethodKind::Head))
+  }
+
+  /// Whether `:method` was `CONNECT` and `:protocol` was present (Extended
+  /// CONNECT, RFC 8441 / RFC 9220).
+  pub(crate) const fn is_extended_connect(&self) -> bool {
+    matches!(self.scan.method, Some(MethodKind::Connect)) && self.scan.protocol.is_some()
+  }
+
+  /// Whether `:method` was `CONNECT` and `:protocol` was a recognized HTTP
+  /// Datagram protocol (`"connect-udp"` or `"connect-ip"`).
+  pub(crate) const fn is_datagram_protocol(&self) -> bool {
+    matches!(self.scan.method, Some(MethodKind::Connect))
+      && matches!(self.scan.protocol, Some(ProtocolKind::Datagram))
+  }
+
+  /// Whether `:method` was `CONNECT` and `:protocol` was an extension token
+  /// unknown to the core (neither `"connect-udp"`, `"connect-ip"`, nor
+  /// `"websocket"`).
+  pub(crate) const fn is_unknown_protocol(&self) -> bool {
+    matches!(self.scan.method, Some(MethodKind::Connect))
+      && matches!(self.scan.protocol, Some(ProtocolKind::Unknown))
+  }
+
+  /// Validated three-digit `:status` code, if present.
+  pub(crate) const fn status_code(&self) -> Option<u16> {
+    match self.scan.status {
+      Some(s) => s.code(),
+      None => None,
+    }
+  }
+
+  /// Validated `content-length` value, if present.
+  pub(crate) const fn content_length(&self) -> Option<u64> {
+    self.scan.content_length
+  }
+
+  /// Finalizes an outbound scan with default context (`capsule_rules = false`,
+  /// `response_to_connect = false`).
   pub(crate) fn finish(&self, kind: MessageKind) -> Result<(), H3Error> {
+    self.finish_outbound(kind, false, false)
+  }
+
+  /// Finalizes the accumulated outbound scan for `kind`, enforcing RFC 9110
+  /// §5.3 / §6.5.1 / §8.6 outbound `Content-Length` prohibitions (no duplicate
+  /// `content-length`, no unreadable `content-length`, none in outbound
+  /// trailers, and none on outbound `1xx`, `204`, or `2xx` `CONNECT`
+  /// responses) alongside RFC 9297 §3.2 capsule rules when `capsule_rules` is
+  /// `true`.
+  pub(crate) fn finish_outbound(
+    &self,
+    kind: MessageKind,
+    capsule_rules: bool,
+    response_to_connect: bool,
+  ) -> Result<(), H3Error> {
     if self.field_err {
       return Err(H3Error::MessageError);
     }
-    finish(&self.scan, kind)
+    if self.scan.saw_content_length {
+      if kind == MessageKind::Trailers
+        || self.scan.bad_content_length
+        || self.scan.dup_content_length
+      {
+        return Err(H3Error::MessageError);
+      }
+      if kind == MessageKind::Interim {
+        return Err(H3Error::MessageError);
+      }
+      if kind == MessageKind::Response {
+        let forbidden_resp_cl = match self.scan.status {
+          Some(StatusClass::Final2xx(code)) => code == 204 || response_to_connect,
+          Some(StatusClass::Interim(_)) => true,
+          _ => false,
+        };
+        if forbidden_resp_cl {
+          return Err(H3Error::MessageError);
+        }
+      }
+    }
+    finish_with_capsule(&self.scan, kind, capsule_rules)
   }
 }
 
 /// Records one pseudo-header (`name` is the part after the leading `:`) into the
 /// scan: known single-valued names flip a duplicate flag if seen twice; an
 /// unrecognized name sets `unknown_pseudo` (rejected by the per-kind rules). The
-/// `:method`/`:status` *values* are stored as their CONNECT / interim
-/// classification so no borrow into the section is retained.
-fn record_pseudo(scan: &mut Scan, name: &str, value: &str) {
+/// `:method`/`:status` *values* are stored as their classification so no borrow
+/// into the section is retained.
+fn record_pseudo(scan: &mut Scan, name: &str, value: &[u8]) {
   match name {
-    "method" => set_once_value(&mut scan.method, value == "CONNECT", &mut scan.dup_pseudo),
+    "method" => {
+      let kind = if value == b"CONNECT" {
+        MethodKind::Connect
+      } else if value == b"HEAD" {
+        MethodKind::Head
+      } else {
+        MethodKind::Other
+      };
+      set_once_value(&mut scan.method, kind, &mut scan.dup_pseudo);
+    }
     "scheme" => set_once(&mut scan.scheme, &mut scan.dup_pseudo),
     "path" => set_once(&mut scan.path, &mut scan.dup_pseudo),
     "authority" => set_once(&mut scan.authority, &mut scan.dup_pseudo),
-    "status" => set_once_value(
-      &mut scan.status,
-      classify_status(value),
+    "status" => {
+      set_once_value(
+        &mut scan.status,
+        classify_status_bytes(value),
+        &mut scan.dup_pseudo,
+      );
+    }
+    "protocol" => set_once_value(
+      &mut scan.protocol,
+      if value.eq_ignore_ascii_case(crate::connect_udp::PROTOCOL.as_bytes())
+        || value.eq_ignore_ascii_case(crate::connect_ip::PROTOCOL.as_bytes())
+      {
+        ProtocolKind::Datagram
+      } else if value.eq_ignore_ascii_case(b"websocket") {
+        ProtocolKind::WebSocket
+      } else {
+        ProtocolKind::Unknown
+      },
       &mut scan.dup_pseudo,
     ),
-    "protocol" => set_once(&mut scan.protocol, &mut scan.dup_pseudo),
     _ => scan.unknown_pseudo = true,
   }
 }
@@ -297,29 +569,24 @@ fn set_once_value<T>(slot: &mut Option<T>, derived: T, dup: &mut bool) {
   }
 }
 
-/// Classifies a `:status` value as interim (`100..=199`, RFC 9110 §15.2), final
-/// (`200..=599`), or invalid.
-///
-/// A valid HTTP status-code is EXACTLY three ASCII digits in the `1xx`–`5xx`
-/// classes (RFC 9110 §15). This rejects anything else WITHOUT parsing the string
-/// as an integer and WITHOUT arithmetic: a wrong length (`99`, `0200`, `1000`) or
-/// a non-digit byte fails the shape check; once the shape is three digits, the
-/// FIRST digit alone fixes the class — `1` is `100..=199`, `2`–`5` is `200..=599`,
-/// and `0`/`6`–`9` are out of class (`000`–`099` incl. the leading-zero `099`, and
-/// `600`–`999`). The trailing two digits only need to be digits (range-irrelevant
-/// once the leading digit is in class), so no value reconstruction is needed.
-fn classify_status(value: &str) -> StatusClass {
+/// Classifies a `:status` byte slice as interim (`100..=199`, RFC 9110 §15.2),
+/// final (`200..=599`), or invalid, carrying the exact three-digit numeric code.
+fn classify_status_bytes(value: &[u8]) -> StatusClass {
   // Exactly three ASCII digits — no more, no fewer, no sign, no non-digit.
-  let [d0, d1, d2] = *value.as_bytes() else {
+  let [d0, d1, d2] = *value else {
     return StatusClass::Invalid;
   };
   if !d0.is_ascii_digit() || !d1.is_ascii_digit() || !d2.is_ascii_digit() {
     return StatusClass::Invalid;
   }
-  // The leading digit alone determines the class for an in-shape three-digit code.
+  let code = u16::from(d0.saturating_sub(b'0'))
+    .saturating_mul(100)
+    .saturating_add(u16::from(d1.saturating_sub(b'0')).saturating_mul(10))
+    .saturating_add(u16::from(d2.saturating_sub(b'0')));
   match d0 {
-    b'1' => StatusClass::Interim,
-    b'2'..=b'5' => StatusClass::Final,
+    b'1' => StatusClass::Interim(code),
+    b'2' => StatusClass::Final2xx(code),
+    b'3'..=b'5' => StatusClass::FinalOther(code),
     // `0xx` (`< 100`, incl. leading-zero `099`) and `6xx`–`9xx` (`> 599`).
     _ => StatusClass::Invalid,
   }
@@ -327,16 +594,22 @@ fn classify_status(value: &str) -> StatusClass {
 
 /// Whether a `:status` value is interim (`Some(true)`, `100..=199`) or final
 /// (`Some(false)`, `200..=599`); `None` for any other form — not exactly three
-/// ASCII digits, or three digits outside `100..=599` (see `classify_status`).
+/// ASCII digits, or three digits outside `100..=599`.
 ///
 /// The outbound-side twin of [`response_is_interim`] (which classifies a DECODED
-/// inbound section): both route through the one `classify_status`, so a SERVER's
-/// `send_response` derives interim-vs-final from the `:status` it is about to encode
-/// by exactly the rule the connection applies to a CLIENT's received response.
+/// inbound section): both route through the one `classify_status_bytes`, so a
+/// SERVER's `send_response` derives interim-vs-final from the `:status` it is
+/// about to encode by exactly the rule the connection applies to a CLIENT's
+/// received response.
 pub fn status_class_is_interim(value: &str) -> Option<bool> {
-  match classify_status(value) {
-    StatusClass::Interim => Some(true),
-    StatusClass::Final => Some(false),
+  status_class_is_interim_bytes(value.as_bytes())
+}
+
+/// Byte-slice sibling of [`status_class_is_interim`].
+pub(crate) fn status_class_is_interim_bytes(value: &[u8]) -> Option<bool> {
+  match classify_status_bytes(value) {
+    StatusClass::Interim(_) => Some(true),
+    StatusClass::Final2xx(_) | StatusClass::FinalOther(_) => Some(false),
     StatusClass::Invalid => None,
   }
 }
@@ -345,25 +618,32 @@ pub fn status_class_is_interim(value: &str) -> Option<bool> {
 /// three ASCII digits whose leading digit is `2`. A `1xx` interim, a `3xx`–`5xx`
 /// final, and any malformed `:status` (wrong length, non-digit, or out of the
 /// `1xx`–`5xx` classes) all return `false`.
-///
-/// The CONNECT-acceptance specialization of [`status_class_is_interim`]: a CONNECT
-/// tunnel is established only by a `2xx` final response (RFC 9110 §15.3 / RFC 9114
-/// §4.4), so `accept_with` enforces this exact class on the response it is about to
-/// commit. Final non-`2xx` responses (e.g. `4xx`) are well-formed but do NOT accept
-/// the tunnel. Shares `classify_status`'s leading-digit shape check, so it parses no
-/// integer and does no arithmetic.
 pub fn status_is_2xx(value: &str) -> bool {
-  // Exactly three ASCII digits, leading digit `2` (`200..=299`).
-  matches!(value.as_bytes(), [b'2', d1, d2]
-    if d1.is_ascii_digit() && d2.is_ascii_digit())
+  status_is_2xx_bytes(value.as_bytes())
 }
 
-/// Enforces the §4.2 field rules on one regular (non-pseudo) field: a lowercase
-/// name, no connection-specific field, and `TE` (which cannot appear here as a
-/// regular field name unless lowercase) restricted to `trailers`.
-fn check_field(name: &str, value: &str) -> Result<(), H3Error> {
-  // RFC 9114 §4.2: field names MUST be lowercase.
-  if name.bytes().any(|b| b.is_ascii_uppercase()) {
+/// Byte-slice sibling of [`status_is_2xx`].
+pub(crate) fn status_is_2xx_bytes(value: &[u8]) -> bool {
+  matches!(classify_status_bytes(value), StatusClass::Final2xx(_))
+}
+
+/// Enforces the RFC 9114 §4.2 / RFC 9110 §5.5–§5.6.2 field rules on one regular
+/// (non-pseudo) field: lowercase token name, valid field value bytes (allowing
+/// `obs-text` `0x80..=0xFF`, rejecting CTLs and leading/trailing SP/HTAB), no
+/// connection-specific field, and `TE` restricted to `trailers`.
+fn check_field(name: &str, value: &[u8]) -> Result<(), H3Error> {
+  // RFC 9114 §4.2 / RFC 9110 §5.6.2: field names MUST be lowercase tokens.
+  if !http_semantics::grammar::is_token(name.as_bytes())
+    || name.bytes().any(|b| b.is_ascii_uppercase())
+  {
+    return Err(H3Error::MessageError);
+  }
+  // RFC 9110 §5.5 / RFC 9114 §4.2: reject CTLs (including NUL, CR, LF) and
+  // leading/trailing ASCII SP/HTAB, while permitting opaque obs-text (0x80..=0xFF).
+  if matches!(value.first(), Some(b' ' | b'\t'))
+    || matches!(value.last(), Some(b' ' | b'\t'))
+    || http_semantics::grammar::validate_field_value(value).is_err()
+  {
     return Err(H3Error::MessageError);
   }
   // RFC 9114 §4.2: connection-specific fields are forbidden.
@@ -374,7 +654,7 @@ fn check_field(name: &str, value: &str) -> Result<(), H3Error> {
     return Err(H3Error::MessageError);
   }
   // RFC 9114 §4.2: the only permitted `TE` value is `trailers`.
-  if name == "te" && value != "trailers" {
+  if name == "te" && value != b"trailers" {
     return Err(H3Error::MessageError);
   }
   Ok(())
@@ -388,16 +668,22 @@ fn check_request(scan: &Scan) -> Result<(), H3Error> {
   if scan.status.is_some() || scan.unknown_pseudo {
     return Err(H3Error::MessageError);
   }
-  let Some(is_connect) = scan.method else {
+  let Some(method) = scan.method else {
     // `:method` is mandatory for every request.
     return Err(H3Error::MessageError);
   };
-  if is_connect {
-    if scan.protocol {
+  if method == MethodKind::Connect {
+    if let Some(proto) = scan.protocol {
       // Extended CONNECT (RFC 8441/9220): :method=CONNECT + :protocol, and the
       // request takes the normal-method origin form (:scheme + :path +
-      // :authority).
-      if scan.scheme && scan.path && scan.authority {
+      // :authority). For Capsule Protocol tokens (`connect-udp`, `connect-ip`),
+      // RFC 9297 §3.2 additionally forbids `content-length`, `content-type`,
+      // and `transfer-encoding`.
+      if scan.scheme
+        && scan.path
+        && scan.authority
+        && !(matches!(proto, ProtocolKind::Datagram) && scan.forbidden_capsule_hdr)
+      {
         Ok(())
       } else {
         Err(H3Error::MessageError)
@@ -414,7 +700,7 @@ fn check_request(scan: &Scan) -> Result<(), H3Error> {
   } else {
     // A normal method: :scheme + :path required; :authority is optional; a stray
     // :protocol (only valid with CONNECT) is rejected.
-    if scan.scheme && scan.path && !scan.protocol {
+    if scan.scheme && scan.path && scan.protocol.is_none() {
       Ok(())
     } else {
       Err(H3Error::MessageError)
@@ -424,26 +710,34 @@ fn check_request(scan: &Scan) -> Result<(), H3Error> {
 
 /// Applies the response rule set (RFC 9114 §4.3.2): exactly a `:status`
 /// pseudo-header whose class matches `interim`; no request pseudo-headers and no
-/// unrecognized pseudo-header.
-fn check_response(scan: &Scan, interim: bool) -> Result<(), H3Error> {
+/// unrecognized pseudo-header. When `capsule_rules` is `true` (a response to a
+/// `connect-udp` or `connect-ip` request), RFC 9297 §3.2 forbids status codes
+/// `204`, `205`, and `206` as well as `content-length`, `content-type`, and
+/// `transfer-encoding` on `2xx` responses.
+fn check_response(scan: &Scan, interim: bool, capsule_rules: bool) -> Result<(), H3Error> {
   // No request pseudo-header and no unrecognized pseudo-header in a response.
   if scan.method.is_some()
     || scan.scheme
     || scan.path
     || scan.authority
-    || scan.protocol
+    || scan.protocol.is_some()
     || scan.unknown_pseudo
   {
     return Err(H3Error::MessageError);
   }
-  let want = if interim {
-    StatusClass::Interim
-  } else {
-    StatusClass::Final
+  let ok = match scan.status {
+    Some(StatusClass::Interim(_)) => interim,
+    Some(StatusClass::Final2xx(code)) => {
+      let forbidden_status = matches!(code, 204..=206);
+      !interim && !(capsule_rules && (forbidden_status || scan.forbidden_capsule_hdr))
+    }
+    Some(StatusClass::FinalOther(_)) => !interim,
+    _ => false,
   };
-  match scan.status {
-    Some(class) if class == want => Ok(()),
-    _ => Err(H3Error::MessageError),
+  if ok {
+    Ok(())
+  } else {
+    Err(H3Error::MessageError)
   }
 }
 
@@ -489,7 +783,10 @@ fn response_is_interim_with(
       Ok(None) => break,
       Ok(Some(pair)) => {
         if interim.is_none() && pair.name() == ":status" {
-          interim = Some(classify_status(pair.value()) == StatusClass::Interim);
+          interim = Some(matches!(
+            classify_status_bytes(pair.value()),
+            StatusClass::Interim(_)
+          ));
           if local_err.is_none() {
             return Ok(interim);
           }
@@ -508,6 +805,457 @@ fn response_is_interim_with(
     return Err(err);
   }
   Ok(interim)
+}
+
+/// Order-sensitive 128-bit digest of a decompressed field section used to
+/// detect accidental differences when the same Push ID appears in multiple
+/// `PUSH_PROMISE` frames without heap-copying every promised header.
+///
+/// RFC 9114 §7.2.5 asks a client to act on a mismatch it detects and does not
+/// oblige it to detect every possible difference.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub(crate) struct FieldFingerprint {
+  lo: u64,
+  hi: u64,
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl FieldFingerprint {
+  /// Initial digest state using two distinct 64-bit FNV-1a / golden-ratio seeds.
+  pub(crate) const fn new() -> Self {
+    Self {
+      lo: 0xcbf2_9ce4_8422_2325,
+      hi: 0x9e37_79b9_7f4a_7c15,
+    }
+  }
+
+  /// Digests a single byte slice (used for zero-allocation `:authority` vs
+  /// `Host` consistency verification in `PUSH_PROMISE` validation).
+  pub(crate) fn of_bytes(bytes: &[u8]) -> Self {
+    let mut fp = Self::new();
+    fp.mix_len(bytes.len());
+    for &b in bytes {
+      fp.mix_byte(b);
+    }
+    fp
+  }
+
+  /// Mixes one `(name, value)` header pair into the digest, length-delimiting
+  /// both values so boundaries and field order remain unambiguous.
+  pub(crate) fn update(&mut self, name: &str, value: &[u8]) {
+    self.mix_len(name.len());
+    for &b in name.as_bytes() {
+      self.mix_byte(b);
+    }
+    self.mix_byte(0xff);
+    self.mix_len(value.len());
+    for &b in value {
+      self.mix_byte(b);
+    }
+    self.mix_byte(0xfe);
+  }
+
+  #[inline]
+  fn mix_len(&mut self, len: usize) {
+    let n = u64::try_from(len).unwrap_or(u64::MAX);
+    self.lo ^= n;
+    self.lo = self.lo.wrapping_mul(0x0000_0100_0000_01b3);
+    self.hi = self.hi.rotate_left(13) ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    self.hi = self.hi.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  }
+
+  #[inline]
+  fn mix_byte(&mut self, b: u8) {
+    let v = u64::from(b);
+    self.lo ^= v;
+    self.lo = self.lo.wrapping_mul(0x0000_0100_0000_01b3);
+    self.hi = self.hi.rotate_left(7) ^ v;
+    self.hi = self.hi.wrapping_mul(0x94d0_49bb_1331_11eb);
+  }
+}
+
+/// Returns `true` if `b` is an RFC 3986 §2.2–§2.3 `unreserved` or `sub-delims`
+/// character.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[inline]
+const fn is_reg_name_unencoded(b: u8) -> bool {
+  b.is_ascii_alphanumeric()
+    || matches!(
+      b,
+      b'-'
+        | b'.'
+        | b'_'
+        | b'~'
+        | b'!'
+        | b'$'
+        | b'&'
+        | b'\''
+        | b'('
+        | b')'
+        | b'*'
+        | b'+'
+        | b','
+        | b';'
+        | b'='
+    )
+}
+
+/// Returns `true` if `literal` matches RFC 3986 §3.2.2 `IPvFuture`
+/// (leading `v`/`V`, one or more hex digits, a dot, and a non-empty tail of
+/// `unreserved`, `sub-delims`, or `:` characters).
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn is_valid_ipvfuture(literal: &str) -> bool {
+  let bytes = literal.as_bytes();
+  if !matches!(bytes.first(), Some(b'v' | b'V')) {
+    return false;
+  }
+  let rest = bytes.get(1..).unwrap_or(&[]);
+  let Some(dot) = rest.iter().position(|&b| b == b'.') else {
+    return false;
+  };
+  let ver = rest.get(..dot).unwrap_or(&[]);
+  let tail = rest.get(dot.saturating_add(1)..).unwrap_or(&[]);
+  !ver.is_empty()
+    && ver.iter().all(u8::is_ascii_hexdigit)
+    && !tail.is_empty()
+    && tail.iter().all(|&b| is_reg_name_unencoded(b) || b == b':')
+}
+
+/// Returns `true` if `host` is a non-empty RFC 3986 §3.2.2 `reg-name`
+/// (including IPv4 literals), enforcing complete `% HEXDIG HEXDIG` escapes.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn is_valid_reg_name(host: &str) -> bool {
+  if host.is_empty() {
+    return false;
+  }
+  let bytes = host.as_bytes();
+  let mut i = 0usize;
+  while let Some(&b) = bytes.get(i) {
+    if b == b'%' {
+      let hi = bytes.get(i.saturating_add(1));
+      let lo = bytes.get(i.saturating_add(2));
+      if !matches!((hi, lo), (Some(h), Some(l)) if h.is_ascii_hexdigit() && l.is_ascii_hexdigit()) {
+        return false;
+      }
+      i = i.saturating_add(3);
+    } else if is_reg_name_unencoded(b) {
+      i = i.saturating_add(1);
+    } else {
+      return false;
+    }
+  }
+  true
+}
+
+/// Returns `true` if `authority` is a syntactically valid non-empty HTTP/3
+/// `:authority` value (host with optional `:port`, RFC 3986 §3.2.2–§3.2.3 /
+/// RFC 9110 §4.2.2 / RFC 9114 §4.3.1): valid non-empty IPv6 or IPvFuture
+/// literal or RFC 3986 `reg-name`, no userinfo (`@`), and optional numeric
+/// port `0..=65535`.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+fn is_valid_promise_authority(authority: &str) -> bool {
+  if authority.is_empty() {
+    return false;
+  }
+  let port = if let Some(rest) = authority.strip_prefix('[') {
+    let Some(close) = rest.find(']') else {
+      return false;
+    };
+    let literal = rest.get(..close).unwrap_or("");
+    let after = rest.get(close.saturating_add(1)..).unwrap_or("");
+    let ip_ok = is_valid_ipvfuture(literal) || literal.parse::<core::net::Ipv6Addr>().is_ok();
+    if !ip_ok {
+      return false;
+    }
+    if after.is_empty() {
+      None
+    } else if let Some(p) = after.strip_prefix(':') {
+      Some(p)
+    } else {
+      return false;
+    }
+  } else {
+    let (host, port) = match authority.split_once(':') {
+      Some((h, p)) => (h, Some(p)),
+      None => (authority, None),
+    };
+    if !is_valid_reg_name(host) {
+      return false;
+    }
+    port
+  };
+  if let Some(p) = port {
+    if !p.bytes().all(|b| b.is_ascii_digit()) {
+      return false;
+    }
+    if !p.is_empty() && p.parse::<u16>().is_err() {
+      return false;
+    }
+  }
+  true
+}
+
+/// Outcome of validating an inbound `PUSH_PROMISE` field section (RFC 9114 §4.6).
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub(crate) enum PromiseValidation {
+  /// The promised request is well-formed and eligible for server push; carries
+  /// its digest for RFC 9114 §7.2.5 duplicate-promise consistency checks and
+  /// whether the promised `:method` was `HEAD`.
+  Valid {
+    fingerprint: FieldFingerprint,
+    method_head: bool,
+  },
+  /// The promised request has valid HTTP/3 request framing and mandatory
+  /// pseudo-headers, but is not eligible for server push (unsafe/non-cacheable
+  /// method, `content-length`, `:protocol`, missing/invalid `:authority` or
+  /// mismatched `host`, etc.). The client cancels the Push ID and keeps the
+  /// request stream open (RFC 9114 §4.6).
+  Unpushable,
+}
+
+/// Validates an RFC 9114 §4.6 / §7.2.5 promised request field section in one
+/// pass, returning [`PromiseValidation::Valid`] with its order-sensitive
+/// [`FieldFingerprint`] and `HEAD` flag, [`PromiseValidation::Unpushable`] when
+/// the request is well-formed HTTP/3 but not pushable, or `Err` when framing,
+/// QPACK, field syntax, or mandatory request pseudo-headers fail validation.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) fn validate_push_promise_connection(
+  headers: &mut HeaderSet<'_>,
+) -> Result<PromiseValidation, H3Error> {
+  let mut scan = Scan::new();
+  let mut fp = FieldFingerprint::new();
+  let mut safe_cacheable = false;
+  let mut scheme_ok = false;
+  let mut is_http_scheme = false;
+  let mut authority_ok = false;
+  let mut authority_fp = FieldFingerprint::new();
+  let mut path_non_empty = false;
+  let mut path_starts_slash = false;
+  let mut saw_host = false;
+  let mut target_err = false;
+  let mut has_cl = false;
+  let mut stream_err: Option<H3Error> = None;
+  let mut line_count: usize = 0;
+  let mut decoded_bytes: usize = 0;
+
+  loop {
+    match headers.next() {
+      Ok(None) => break,
+      Ok(Some(pair)) => {
+        if stream_err.is_some() {
+          continue;
+        }
+        let name = pair.name();
+        let value = pair.value();
+        line_count = line_count.saturating_add(1);
+        decoded_bytes = decoded_bytes
+          .saturating_add(name.len())
+          .saturating_add(value.len())
+          .saturating_add(crate::qpack::FIELD_LINE_OVERHEAD);
+        if line_count > crate::qpack::MAX_DECODED_FIELD_LINES
+          || decoded_bytes > crate::qpack::MAX_DECODED_FIELD_SECTION_BYTES
+        {
+          stream_err = Some(H3Error::ExcessiveLoad);
+          continue;
+        }
+        fp.update(name, value);
+        if let Some(pseudo) = name.strip_prefix(':') {
+          if scan.saw_regular {
+            stream_err = Some(H3Error::MessageError);
+            continue;
+          }
+          scan.any_pseudo = true;
+          match pseudo {
+            "method" => safe_cacheable = matches!(value, b"GET" | b"HEAD"),
+            "scheme" => {
+              scheme_ok = !value.is_empty();
+              is_http_scheme =
+                value.eq_ignore_ascii_case(b"http") || value.eq_ignore_ascii_case(b"https");
+            }
+            "authority" => {
+              authority_ok = core::str::from_utf8(value).is_ok_and(is_valid_promise_authority);
+              authority_fp = FieldFingerprint::of_bytes(value);
+            }
+            "path" => {
+              path_non_empty = !value.is_empty();
+              path_starts_slash = value.starts_with(b"/");
+            }
+            _ => {}
+          }
+          record_pseudo(&mut scan, pseudo, value);
+        } else {
+          if let Err(e) = check_field(name, value) {
+            stream_err = Some(e);
+            continue;
+          }
+          if name == "content-length" {
+            has_cl = true;
+          } else if name == "host" {
+            if saw_host || !authority_ok || FieldFingerprint::of_bytes(value) != authority_fp {
+              target_err = true;
+            }
+            saw_host = true;
+          }
+          scan.saw_regular = true;
+        }
+      }
+      Err(qerr) => {
+        let mapped = qerr.to_connection_h3();
+        if mapped == H3Error::QpackDecompressionFailed {
+          return Err(mapped);
+        }
+        stream_err.get_or_insert(mapped);
+      }
+    }
+  }
+  if let Some(err) = stream_err {
+    return Err(err);
+  }
+  finish_with_capsule(&scan, MessageKind::Request, false)?;
+  let path_ok = if is_http_scheme {
+    path_starts_slash
+  } else {
+    path_non_empty
+  };
+  if !safe_cacheable
+    || !scheme_ok
+    || !authority_ok
+    || !path_ok
+    || target_err
+    || scan.protocol.is_some()
+    || has_cl
+  {
+    return Ok(PromiseValidation::Unpushable);
+  }
+  Ok(PromiseValidation::Valid {
+    fingerprint: fp,
+    method_head: scan.method == Some(MethodKind::Head),
+  })
+}
+
+/// Outbound single-pass validator + fingerprint accumulator for server
+/// `PUSH_PROMISE` frames (RFC 9114 §4.6 / §7.2.5), matching
+/// [`validate_push_promise_connection`] identically.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) struct OutboundPushScan {
+  scan: Scan,
+  fp: FieldFingerprint,
+  safe_cacheable: bool,
+  scheme_ok: bool,
+  is_http_scheme: bool,
+  authority_ok: bool,
+  authority_fp: FieldFingerprint,
+  path_non_empty: bool,
+  path_starts_slash: bool,
+  saw_host: bool,
+  target_err: bool,
+  has_cl: bool,
+  field_err: bool,
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl Default for OutboundPushScan {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl OutboundPushScan {
+  /// A fresh outbound `PUSH_PROMISE` scan.
+  pub(crate) const fn new() -> Self {
+    Self {
+      scan: Scan::new(),
+      fp: FieldFingerprint::new(),
+      safe_cacheable: false,
+      scheme_ok: false,
+      is_http_scheme: false,
+      authority_ok: false,
+      authority_fp: FieldFingerprint::new(),
+      path_non_empty: false,
+      path_starts_slash: false,
+      saw_host: false,
+      target_err: false,
+      has_cl: false,
+      field_err: false,
+    }
+  }
+
+  /// Observes one outbound `(name, value)` pair during QPACK encoding.
+  pub(crate) fn observe(&mut self, name: &str, value: &[u8]) {
+    self.fp.update(name, value);
+    if let Some(pseudo) = name.strip_prefix(':') {
+      if self.scan.saw_regular {
+        self.field_err = true;
+      }
+      self.scan.any_pseudo = true;
+      match pseudo {
+        "method" => self.safe_cacheable = matches!(value, b"GET" | b"HEAD"),
+        "scheme" => {
+          self.scheme_ok = !value.is_empty();
+          self.is_http_scheme =
+            value.eq_ignore_ascii_case(b"http") || value.eq_ignore_ascii_case(b"https");
+        }
+        "authority" => {
+          self.authority_ok = core::str::from_utf8(value).is_ok_and(is_valid_promise_authority);
+          self.authority_fp = FieldFingerprint::of_bytes(value);
+        }
+        "path" => {
+          self.path_non_empty = !value.is_empty();
+          self.path_starts_slash = value.starts_with(b"/");
+        }
+        _ => {}
+      }
+      record_pseudo(&mut self.scan, pseudo, value);
+    } else {
+      if check_field(name, value).is_err() {
+        self.field_err = true;
+      }
+      if name == "content-length" {
+        self.has_cl = true;
+      } else if name == "host" {
+        if self.saw_host
+          || !self.authority_ok
+          || FieldFingerprint::of_bytes(value) != self.authority_fp
+        {
+          self.target_err = true;
+        }
+        self.saw_host = true;
+      }
+      self.scan.saw_regular = true;
+    }
+  }
+
+  /// Whether the promised `:method` was `HEAD`.
+  pub(crate) const fn is_head(&self) -> bool {
+    matches!(self.scan.method, Some(MethodKind::Head))
+  }
+
+  /// Finalizes validation and returns the order-sensitive field fingerprint.
+  pub(crate) fn finish(&self) -> Result<FieldFingerprint, H3Error> {
+    if self.field_err {
+      return Err(H3Error::MessageError);
+    }
+    finish_with_capsule(&self.scan, MessageKind::Request, false)?;
+    let path_ok = if self.is_http_scheme {
+      self.path_starts_slash
+    } else {
+      self.path_non_empty
+    };
+    if !self.safe_cacheable
+      || !self.scheme_ok
+      || !self.authority_ok
+      || !path_ok
+      || self.target_err
+      || self.scan.protocol.is_some()
+      || self.has_cl
+    {
+      return Err(H3Error::MessageError);
+    }
+    Ok(self.fp)
+  }
 }
 
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]

@@ -47,8 +47,8 @@ pub type DefaultReqBuf<'a> = std::vec::Vec<u8>;
 #[cfg(not(any(feature = "std", feature = "alloc")))]
 pub type DefaultReqBuf<'a> = &'a mut [u8];
 
-#[cfg(any(feature = "std", feature = "alloc"))]
-pub(crate) fn default_req_buf() -> DefaultReqBuf<'static> {
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) fn default_req_buf() -> std::vec::Vec<u8> {
   std::vec![0u8; HDR_CAP]
 }
 
@@ -69,23 +69,47 @@ pub(crate) fn default_req_buf() -> DefaultReqBuf<'static> {
 /// Crate-internal (a `pub(crate)` bound on the otherwise-public registration methods, via
 /// `#[allow(private_bounds)]`), so it adds no public API surface.
 pub(crate) trait ReqBufAlloc {
+  /// Whether [`fresh`](Self::fresh) yields a real [`HDR_CAP`]-sized buffer
+  /// capable of decoding inbound HEADERS on concurrently opened streams (such
+  /// as server push streams). `false` for borrowed slices that cannot allocate.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  const CAN_ALLOC: bool;
+
   /// A fresh accumulator for one new request stream (heap: sized [`HDR_CAP`]; borrowed:
   /// an empty slice).
   fn fresh() -> Self;
+  /// An empty zero-capacity buffer for outbound-only streams (such as a
+  /// server's unidirectional push stream) that never receive HTTP/3 frames.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn empty() -> Self;
 }
 
-#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 impl ReqBufAlloc for std::vec::Vec<u8> {
+  const CAN_ALLOC: bool = true;
+
   fn fresh() -> Self {
     default_req_buf()
+  }
+
+  fn empty() -> Self {
+    std::vec::Vec::new()
   }
 }
 
 impl ReqBufAlloc for &mut [u8] {
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  const CAN_ALLOC: bool = false;
+
   fn fresh() -> Self {
     // Borrowed storage cannot allocate; an empty slice is the only honest value. Only
     // ever reached for an ADDITIONAL stream — the single tunnel stream takes the
     // construction-time `req_seed` — which a borrowed-buffer connection does not open.
+    &mut []
+  }
+
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn empty() -> Self {
     &mut []
   }
 }
@@ -155,6 +179,9 @@ enum Cur {
     acc: usize,
     trailers: bool,
   },
+  /// Accumulating a `PUSH_PROMISE` payload (`[push_id varint][field section]`)
+  /// into `hdr_acc[0..acc]` on an enabled client `General` request stream.
+  PushPromise { remaining: u64, acc: usize },
   /// Streaming a DATA payload.
   Data { remaining: u64 },
   /// Discarding an unknown (GREASE / extension) frame's payload.
@@ -201,6 +228,10 @@ pub struct Stream<'a, B = DefaultReqBuf<'a>> {
   /// message incomplete, so [`fin`](Self::fin) keys on the PHASE (the leading message
   /// completed) instead.
   headers_seen: bool,
+  /// First terminal framing / protocol error latched on this stream.
+  /// Once set, every subsequent `Items::next` / `Stream::fin` call returns this
+  /// error rather than reinterpreting remaining payload bytes as fresh frames.
+  failed: Option<H3Error>,
   /// Partial frame-header bytes (type varint + length varint, `<= 16`).
   hdr_buf: [u8; MAX_HEADER_LEN],
   hdr_len: usize,
@@ -249,8 +280,188 @@ pub struct Items<'a, 'buf, B = DefaultReqBuf<'buf>> {
   fsm: &'a mut Stream<'buf, B>,
   input: &'a [u8],
   pos: usize,
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  tail_next: &'a [u8],
   scratch: &'a mut [u8],
   hdr_cache: qpack::SectionCache,
+}
+
+/// Byte progress for a body-bearing HTTP/3 message carrying an optional
+/// `Content-Length` (RFC 9114 §4.1.2 / RFC 9110 §8.6).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct BodyProgress {
+  expected_content_length: Option<u64>,
+  transferred: u64,
+}
+
+impl BodyProgress {
+  /// Creates a fresh body-progress tracker.
+  #[inline]
+  pub(crate) const fn new(expected_content_length: Option<u64>) -> Self {
+    Self {
+      expected_content_length,
+      transferred: 0,
+    }
+  }
+
+  /// Advances by `frame_len` DATA octets, failing with [`H3Error::MessageError`]
+  /// if `transferred + frame_len` overflows `u64` or exceeds
+  /// `expected_content_length`.
+  #[inline]
+  pub(crate) const fn advance(self, frame_len: u64) -> Result<Self, H3Error> {
+    let Some(next) = self.transferred.checked_add(frame_len) else {
+      return Err(H3Error::MessageError);
+    };
+    if let Some(expected) = self.expected_content_length
+      && next > expected
+    {
+      return Err(H3Error::MessageError);
+    }
+    Ok(Self {
+      expected_content_length: self.expected_content_length,
+      transferred: next,
+    })
+  }
+
+  /// Checks at end-of-body (stream FIN or trailing HEADERS) that `transferred`
+  /// equals `expected_content_length` when declared.
+  #[inline]
+  pub(crate) const fn check_complete(self) -> Result<(), H3Error> {
+    if let Some(expected) = self.expected_content_length
+      && self.transferred != expected
+    {
+      return Err(H3Error::MessageError);
+    }
+    Ok(())
+  }
+}
+
+/// Per-direction HTTP/3 message body framing phase (RFC 9114 §4.1.2 /
+/// RFC 9110 §6.4.1 / §8.6 / §9.3.6).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum BodyPhase {
+  /// Waiting for the initial request or final response `HEADERS` section.
+  AwaitingHeaders,
+  /// Body-bearing message enforcing optional `Content-Length` across `DATA`
+  /// frames, trailing `HEADERS`, and stream `FIN`.
+  Body(BodyProgress),
+  /// Final response to a `HEAD` request with a status other than `204`/`304`:
+  /// non-empty `DATA` is malformed (`H3_MESSAGE_ERROR`); 0-length `DATA`,
+  /// trailers, or `FIN` may close the stream regardless of `Content-Length`.
+  BodilessBody,
+  /// Final `204 No Content` or `304 Not Modified` response: both non-empty
+  /// `DATA` and trailing `HEADERS` are malformed (`H3_MESSAGE_ERROR`); only
+  /// 0-length `DATA` or `FIN` may close the stream regardless of
+  /// `Content-Length`.
+  NoContentNoTrailers,
+  /// Accepted `CONNECT` / Extended `CONNECT` tunnel stream: arbitrary `DATA`
+  /// octets with no `Content-Length` framing.
+  Tunnel,
+  /// Message body completed (trailers observed/sent or stream finished).
+  Done,
+}
+
+impl BodyPhase {
+  /// Body phase entered when a request leading `HEADERS` section completes.
+  #[inline]
+  pub(crate) const fn for_request(is_connect: bool, content_length: Option<u64>) -> Self {
+    if is_connect {
+      Self::Tunnel
+    } else {
+      Self::Body(BodyProgress::new(content_length))
+    }
+  }
+
+  /// Body phase entered when a final response `HEADERS` section completes.
+  #[inline]
+  pub(crate) const fn for_response(
+    status_code: u16,
+    req_method_head: bool,
+    req_connect: bool,
+    content_length: Option<u64>,
+  ) -> Self {
+    if req_connect && matches!(status_code, 200..=299) {
+      Self::Tunnel
+    } else if matches!(status_code, 204 | 304) {
+      Self::NoContentNoTrailers
+    } else if req_method_head {
+      Self::BodilessBody
+    } else {
+      Self::Body(BodyProgress::new(content_length))
+    }
+  }
+
+  /// Purely checks a `DATA` frame of `frame_len` octets (without mutating
+  /// `self`), returning the next phase or [`H3Error::MessageError`].
+  #[inline]
+  pub(crate) const fn check_data(self, frame_len: u64) -> Result<Self, H3Error> {
+    match self {
+      Self::Body(progress) => match progress.advance(frame_len) {
+        Ok(next) => Ok(Self::Body(next)),
+        Err(e) => Err(e),
+      },
+      Self::BodilessBody | Self::NoContentNoTrailers => {
+        if frame_len > 0 {
+          Err(H3Error::MessageError)
+        } else {
+          Ok(self)
+        }
+      }
+      Self::Tunnel => Ok(Self::Tunnel),
+      Self::AwaitingHeaders | Self::Done => Err(H3Error::MessageError),
+    }
+  }
+
+  /// Mutating twin of [`check_data`](Self::check_data) for inbound `DATA`
+  /// frame headers.
+  #[inline]
+  pub(crate) fn advance_data(&mut self, frame_len: u64) -> Result<(), H3Error> {
+    *self = self.check_data(frame_len)?;
+    Ok(())
+  }
+
+  /// Checks whether trailing `HEADERS` are allowed in this phase and that any
+  /// declared `Content-Length` has been satisfied, returning `Self::Done` on
+  /// success.
+  #[inline]
+  pub(crate) const fn check_trailers(self) -> Result<Self, H3Error> {
+    match self {
+      Self::Body(progress) => match progress.check_complete() {
+        Ok(()) => Ok(Self::Done),
+        Err(e) => Err(e),
+      },
+      Self::BodilessBody => Ok(Self::Done),
+      Self::NoContentNoTrailers | Self::Tunnel | Self::AwaitingHeaders | Self::Done => {
+        Err(H3Error::MessageError)
+      }
+    }
+  }
+
+  /// Mutating twin of [`check_trailers`](Self::check_trailers) for inbound
+  /// trailing `HEADERS`.
+  #[inline]
+  pub(crate) fn on_trailers(&mut self) -> Result<(), H3Error> {
+    *self = self.check_trailers()?;
+    Ok(())
+  }
+
+  /// Checks at end-of-stream (`FIN`) that any declared `Content-Length` has
+  /// been satisfied.
+  #[inline]
+  pub(crate) const fn check_complete(self) -> Result<(), H3Error> {
+    match self {
+      Self::Body(progress) => progress.check_complete(),
+      Self::BodilessBody | Self::NoContentNoTrailers | Self::Tunnel | Self::Done => Ok(()),
+      Self::AwaitingHeaders => Err(H3Error::MessageError),
+    }
+  }
+
+  /// Whether this is a body-bearing phase that has not counted a single `DATA`
+  /// octet yet.
+  #[inline]
+  pub(crate) const fn body_without_octets(self) -> bool {
+    matches!(self, Self::Body(progress) if progress.transferred == 0)
+  }
 }
 
 /// One advance of the FSM, described WITHOUT borrowing `self` — offsets into the
@@ -264,17 +475,38 @@ pub(crate) enum Advanced {
   /// (already validated by [`Items::advance`]), tagged by placement; decode it with
   /// [`Items::decode_buffered_headers`].
   Headers { acc_end: usize, kind: HeadersKind },
-  /// A DATA-frame payload chunk occupies `input[start..end]` (an empty `start == end`
-  /// for a zero-length DATA frame). Re-slice it with [`Items::input`].
+  /// A completed dynamically decoded HEADERS field section whose UTF-8 pairs
+  /// have already been written into the caller's dynamic decoded buffer.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  DynamicHeaders { kind: HeadersKind },
+  /// A completed `PUSH_PROMISE` frame (`0x05`) now lives in
+  /// `hdr_acc[section_start..acc_end]` (with its QPACK encoding already validated).
+  PushPromise {
+    push_id: u64,
+    section_start: usize,
+    acc_end: usize,
+  },
+  /// A completed dynamically decoded `PUSH_PROMISE` frame (`0x05`) whose UTF-8
+  /// pairs have already been written into the caller's dynamic decoded buffer.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  DynamicPushPromise { push_id: u64 },
+  /// A DATA-frame header declaring `length` payload octets was just parsed
+  /// (reported before any payload chunk of that frame is handed out so the
+  /// connection enforces premature-DATA and `Content-Length` limits from the
+  /// frame header alone).
+  DataHeader(u64),
+  /// A DATA-frame payload chunk occupies `input[start..end]`. Re-slice it with
+  /// [`Items::input`].
   Data { start: usize, end: usize },
 }
 
-/// Outcome error from [`Items::advance`], separating local resource limits and
-/// role-dependent `PUSH_PROMISE` placement from wire-framing / protocol violations so
-/// the connection layer can keep local buffer exhaustion stream-scoped in `General`
-/// mode (RFC 9114 §4.2.2) while treating malformed wire framing (RFC 9114 §7.1),
-/// misplaced frames (RFC 9114 §7.2), and peer QPACK decoding violations (RFC 9204
-/// §3.1 / §7.4) as connection-fatal.
+/// Outcome error from [`Items::advance`], separating local resource limits,
+/// non-UTF-8 field names, and role-dependent `PUSH_PROMISE` placement from
+/// wire-framing / protocol violations so the connection layer can keep local
+/// buffer exhaustion and malformed field names stream-scoped in `General` mode
+/// (RFC 9114 §4.1.2 / §4.2.2) while treating malformed wire framing (RFC 9114
+/// §7.1), misplaced frames (RFC 9114 §7.2), and peer QPACK decoding violations
+/// (RFC 9204 §3.1 / §7.4) as connection-fatal.
 pub(crate) enum AdvanceError {
   /// A wire-framing, placement, or peer QPACK decoding protocol error.
   Protocol(H3Error),
@@ -284,8 +516,15 @@ pub(crate) enum AdvanceError {
   /// A valid HEADERS section exceeded this stream's local accumulator capacity.
   HeaderBufferFull,
   /// A valid HEADERS section exceeded a local QPACK decoder limit (caller Huffman
-  /// scratch capacity or local UTF-8 string representation; not a wire QPACK error).
+  /// scratch capacity or decoded field-section byte/line ceiling).
   LocalQpackLimit,
+  /// A QPACK field line carried a non-UTF-8 field name (malformed HTTP field
+  /// name, `H3_MESSAGE_ERROR`, with no wire QPACK error anywhere in the section).
+  InvalidFieldName,
+  /// A dynamic QPACK field section requires `insert_count >= ric` before it can
+  /// be decoded (RFC 9204 §2.1.2). The accumulated frame stays in `hdr_acc`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  Blocked(u64),
 }
 
 impl AdvanceError {
@@ -295,9 +534,33 @@ impl AdvanceError {
       Self::Protocol(e) => e,
       Self::PushPromise => H3Error::IdError,
       Self::HeaderBufferFull => H3Error::FrameError,
-      Self::LocalQpackLimit => H3Error::QpackDecompressionFailed,
+      Self::LocalQpackLimit | Self::InvalidFieldName => H3Error::QpackDecompressionFailed,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      Self::Blocked(_) => H3Error::QpackDecompressionFailed,
     }
   }
+}
+
+/// Dynamic QPACK decoding context passed by `Connection` on heap tiers when
+/// `Connection::configure_qpack` enabled dynamic-table support.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) struct DynamicDecodeCtx<'q> {
+  pub(crate) stream_id: crate::event::StreamId,
+  pub(crate) decoder: &'q mut qpack::QpackDecoder,
+  pub(crate) decoded: &'q mut std::vec::Vec<qpack::OwnedHeaderField>,
+  pub(crate) replay_prefix: &'q mut Option<qpack::DynamicPrefix>,
+  pub(crate) second_initial_illegal: bool,
+}
+
+/// Whether `section` begins with the canonical static-only QPACK prefix
+/// (`[0x00, 0x00]`, i.e., `EncodedInsertCount == 0` and `DeltaBase == 0`,
+/// RFC 9204 §4.5.1), so it can take the zero-allocation static-table
+/// decode/cache fast path. Sections with non-zero `DeltaBase` or `RIC > 0`
+/// route through the full dynamic decoder.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[inline]
+fn is_static_qpack_prefix(section: &[u8]) -> bool {
+  matches!(section.get(..2), Some([0, 0]))
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
@@ -322,6 +585,7 @@ impl<'buf, B> Stream<'buf, B> {
       phase: Phase::Headers,
       cur: Cur::None,
       headers_seen: false,
+      failed: None,
       hdr_buf: [0u8; MAX_HEADER_LEN],
       hdr_len: 0,
       hdr_acc,
@@ -353,8 +617,36 @@ impl<'buf, B> Stream<'buf, B> {
       fsm: self,
       input: bytes,
       pos: 0,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      tail_next: &[],
       scratch,
       hdr_cache: qpack::SectionCache::empty(),
+    }
+  }
+
+  /// Feeds two sequential borrowed slices (`first` followed by `second`) without
+  /// concatenating or copying `second`, used by QPACK blocked-stream replay so a
+  /// parked single-read tail and a fresh read stream sequentially with zero copy
+  /// of `second`.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) fn handle_chained<'a>(
+    &'a mut self,
+    first: &'a [u8],
+    second: &'a [u8],
+    scratch: &'a mut [u8],
+  ) -> Items<'a, 'buf, B> {
+    if first.is_empty() {
+      self.handle(second, scratch)
+    } else {
+      Items {
+        fsm: self,
+        input: first,
+        pos: 0,
+        tail_next: second,
+        scratch,
+        hdr_cache: qpack::SectionCache::empty(),
+      }
     }
   }
 
@@ -377,6 +669,9 @@ impl<'buf, B> Stream<'buf, B> {
   ///   cut off), which is malformed framing.
   #[inline]
   pub fn fin(&self) -> Result<(), H3Error> {
+    if let Some(err) = self.failed {
+      return Err(err);
+    }
     match (self.hdr_len, &self.cur) {
       (0, Cur::None) => match self.phase {
         // The leading message completed (the FSM left `Phase::Headers`): a bodyless
@@ -405,6 +700,14 @@ impl<'buf, B> Stream<'buf, B> {
   #[inline]
   pub(crate) fn headers_seen(&self) -> bool {
     self.headers_seen
+  }
+
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  pub(crate) fn buf_len(&self) -> usize
+  where
+    B: AsRef<[u8]>,
+  {
+    self.hdr_acc.as_ref().len()
   }
 
   /// Whether the LEADING message has completed on the recv half — the FSM has left the
@@ -460,6 +763,21 @@ impl<'a, B> Items<'a, '_, B> {
     self.input
   }
 
+  /// Unconsumed tail bytes remaining across the active segment and any chained
+  /// second segment after the current cursor.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) fn remaining_inputs(&self) -> (&'a [u8], &'a [u8]) {
+    (self.input.get(self.pos..).unwrap_or(&[]), self.tail_next)
+  }
+
+  /// Marks all remaining bytes in `input` (and any chained segment) consumed
+  /// (used after parking the tail of a QPACK-blocked stream).
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) fn consume_all_input(&mut self) {
+    self.pos = self.input.len();
+    self.tail_next = &[];
+  }
+
   /// Signal the driven FSM that the leading message is complete (see
   /// [`Stream::complete_leading`]). The connection calls this through the [`Items`] it
   /// already holds (the FSM is borrowed by it), after classifying a completed leading
@@ -494,13 +812,26 @@ where
   // reports; the FSM logic lives once in `advance`.
   #[allow(clippy::should_implement_trait)]
   pub fn next(&mut self) -> Result<Option<StreamItem<'_>>, H3Error> {
-    match self.advance().map_err(AdvanceError::into_h3)? {
-      None => Ok(None),
-      Some(Advanced::Headers { acc_end, kind }) => Ok(Some(StreamItem::Headers {
+    let advanced = loop {
+      match self.advance().map_err(AdvanceError::into_h3)? {
+        None => return Ok(None),
+        Some(Advanced::DataHeader(0)) => return Ok(Some(StreamItem::Data(&[]))),
+        Some(Advanced::DataHeader(_)) => continue,
+        Some(other) => break other,
+      }
+    };
+    match advanced {
+      Advanced::Headers { acc_end, kind } => Ok(Some(StreamItem::Headers {
         kind,
         headers: self.decode_buffered_headers(acc_end)?,
       })),
-      Some(Advanced::Data { start, end }) => {
+      Advanced::PushPromise { .. } => Err(H3Error::IdError),
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      Advanced::DynamicHeaders { .. } | Advanced::DynamicPushPromise { .. } => {
+        Err(H3Error::QpackDecompressionFailed)
+      }
+      Advanced::DataHeader(_) => Ok(Some(StreamItem::Data(&[]))),
+      Advanced::Data { start, end } => {
         let chunk = self.input.get(start..end).ok_or(H3Error::FrameError)?;
         Ok(Some(StreamItem::Data(chunk)))
       }
@@ -526,6 +857,16 @@ where
     &mut self,
     acc_end: usize,
   ) -> Result<HeaderSet<'_>, H3Error> {
+    self.decode_buffered_slice(0, acc_end)
+  }
+
+  /// Yields a [`HeaderSet`] over `hdr_acc[start..end]` (used by both HEADERS
+  /// with `start == 0` and `PUSH_PROMISE` with `start == push_id_varint_len`).
+  pub(crate) fn decode_buffered_slice(
+    &mut self,
+    start: usize,
+    end: usize,
+  ) -> Result<HeaderSet<'_>, H3Error> {
     let Self {
       fsm,
       scratch,
@@ -536,10 +877,10 @@ where
     let fs = fsm
       .hdr_acc
       .as_ref()
-      .get(..acc_end)
+      .get(start..end)
       .ok_or(H3Error::FrameError)?;
-    if hdr_cache.has_lines_for(acc_end) {
-      let lines = hdr_cache.lines_for(acc_end).unwrap_or(&[]);
+    if hdr_cache.has_lines_for(fs.len()) {
+      let lines = hdr_cache.lines_for(fs.len()).unwrap_or(&[]);
       Ok(qpack::field_lines_from_cache(fs, scratch, lines))
     } else {
       hdr_cache.clear();
@@ -576,7 +917,90 @@ where
   /// once it stops. A completed HEADERS section is fully validated here (the throwaway
   /// QPACK pass), so a malformed section surfaces as `Err` from `advance` regardless of
   /// how the caller re-decodes.
+  ///
+  /// This is for a stream that is no established CONNECT tunnel and accepts no
+  /// `PUSH_PROMISE`; [`advance_with`](Self::advance_with) takes both as arguments.
   pub(crate) fn advance(&mut self) -> Result<Option<Advanced>, AdvanceError> {
+    self.advance_with(false, false)
+  }
+
+  /// Advances the FSM to the next item, enforcing RFC 9114 §4.4 established
+  /// CONNECT tunnel restrictions when `connect_tunnel_open` is `true` and
+  /// accepting RFC 9114 §7.2.5 `PUSH_PROMISE` frames when `allow_push_promise`
+  /// is `true` (client `General` request stream with server push enabled).
+  pub(crate) fn advance_with(
+    &mut self,
+    connect_tunnel_open: bool,
+    allow_push_promise: bool,
+  ) -> Result<Option<Advanced>, AdvanceError> {
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    {
+      self.advance_with_qpack(connect_tunnel_open, allow_push_promise, None)
+    }
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+    {
+      self.advance_inner(connect_tunnel_open, allow_push_promise)
+    }
+  }
+
+  /// Advances the FSM with optional RFC 9204 dynamic-table QPACK decoding on
+  /// heap tiers.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) fn advance_with_qpack(
+    &mut self,
+    connect_tunnel_open: bool,
+    allow_push_promise: bool,
+    mut dyn_ctx: Option<DynamicDecodeCtx<'_>>,
+  ) -> Result<Option<Advanced>, AdvanceError> {
+    self.advance_inner(connect_tunnel_open, allow_push_promise, dyn_ctx.as_mut())
+  }
+
+  fn advance_inner(
+    &mut self,
+    connect_tunnel_open: bool,
+    allow_push_promise: bool,
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] dyn_ctx: Option<
+      &mut DynamicDecodeCtx<'_>,
+    >,
+  ) -> Result<Option<Advanced>, AdvanceError> {
+    if let Some(err) = self.fsm.failed {
+      return Err(AdvanceError::Protocol(err));
+    }
+    let res = self.advance_step(
+      connect_tunnel_open,
+      allow_push_promise,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      dyn_ctx,
+    );
+    if let Err(ref err) = res {
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      let is_blocked = matches!(err, AdvanceError::Blocked(_));
+      #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+      let is_blocked = false;
+      if !is_blocked {
+        self.fsm.failed = Some(match *err {
+          AdvanceError::Protocol(e) => e,
+          AdvanceError::PushPromise => H3Error::IdError,
+          AdvanceError::HeaderBufferFull => H3Error::FrameError,
+          AdvanceError::LocalQpackLimit | AdvanceError::InvalidFieldName => {
+            H3Error::QpackDecompressionFailed
+          }
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          AdvanceError::Blocked(_) => H3Error::QpackDecompressionFailed,
+        });
+      }
+    }
+    res
+  }
+
+  fn advance_step(
+    &mut self,
+    connect_tunnel_open: bool,
+    allow_push_promise: bool,
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] mut dyn_ctx: Option<
+      &mut DynamicDecodeCtx<'_>,
+    >,
+  ) -> Result<Option<Advanced>, AdvanceError> {
     // Destructure into disjoint field borrows so the borrow checker can see that
     // the input and scratch are separate from the FSM's own state, mirroring the
     // technique in `qpack/decode.rs`.
@@ -584,6 +1008,8 @@ where
       fsm,
       input,
       pos,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      tail_next,
       scratch,
       hdr_cache,
     } = self;
@@ -591,6 +1017,7 @@ where
       phase,
       cur,
       headers_seen,
+      failed: _,
       hdr_buf,
       hdr_len,
       hdr_acc,
@@ -598,12 +1025,22 @@ where
     } = &mut **fsm;
     let hdr_acc = hdr_acc.as_mut();
     loop {
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      if *pos >= input.len() && !tail_next.is_empty() {
+        *input = core::mem::take(tail_next);
+        *pos = 0;
+      }
       match *cur {
         Cur::None => {
           // Assemble a frame header byte-by-byte into `hdr_buf` so a header
           // straddling two reads reassembles and we never over-consume the
           // payload that follows it.
           loop {
+            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+            if *pos >= input.len() && !tail_next.is_empty() {
+              *input = core::mem::take(tail_next);
+              *pos = 0;
+            }
             let Some(&b) = input.get(*pos) else {
               return Ok(None); // need more bytes
             };
@@ -650,23 +1087,41 @@ where
                   // completed (it never established), so this only ever yields DATA the
                   // gate then judges.
                   (Phase::Headers, FrameKind::Data) if *headers_seen => {
+                    let len = hdr.length();
                     *phase = Phase::Body;
-                    *cur = Cur::Data {
-                      remaining: hdr.length(),
+                    *cur = if len == 0 {
+                      Cur::None
+                    } else {
+                      Cur::Data { remaining: len }
                     };
+                    return Ok(Some(Advanced::DataHeader(len)));
                   }
                   // First DATA after the leading message completed (`complete_leading`):
                   // the body has begun.
                   (Phase::LeadingDone, FrameKind::Data) => {
+                    let len = hdr.length();
                     *phase = Phase::Body;
-                    *cur = Cur::Data {
-                      remaining: hdr.length(),
+                    *cur = if len == 0 {
+                      Cur::None
+                    } else {
+                      Cur::Data { remaining: len }
                     };
+                    return Ok(Some(Advanced::DataHeader(len)));
                   }
                   (Phase::Body, FrameKind::Data) => {
-                    *cur = Cur::Data {
-                      remaining: hdr.length(),
+                    let len = hdr.length();
+                    *cur = if len == 0 {
+                      Cur::None
+                    } else {
+                      Cur::Data { remaining: len }
                     };
+                    return Ok(Some(Advanced::DataHeader(len)));
+                  }
+                  // RFC 9114 §4.4: once a CONNECT tunnel is established, only DATA
+                  // frames are permitted on the stream; any subsequent HEADERS
+                  // (including trailers) is connection-fatal H3_FRAME_UNEXPECTED.
+                  (_, FrameKind::Headers) if connect_tunnel_open => {
+                    return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
                   }
                   // A HEADERS section after the leading message completed but before any
                   // DATA: BODYLESS trailers (RFC 9114 §4.1 — trailers may follow with no
@@ -689,29 +1144,50 @@ where
                   | (Phase::Trailers, FrameKind::Headers | FrameKind::Data) => {
                     return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
                   }
+                  // RFC 9114 §4.4: once a CONNECT tunnel is established, known
+                  // non-DATA frames such as ORIGIN are H3_FRAME_UNEXPECTED.
+                  (_, FrameKind::Origin) if connect_tunnel_open => {
+                    return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
+                  }
                   // GREASE / unknown extension frames are ignored (RFC 9114 §9).
-                  (_, FrameKind::Unknown) => {
+                  // RFC 9412 §2.1 / RFC 8336 §2.2: ORIGIN frames on an ordinary
+                  // request stream MUST be ignored.
+                  (_, FrameKind::Unknown | FrameKind::Origin) => {
                     *cur = Cur::Skip {
                       remaining: hdr.length(),
                     };
                   }
-                  // PUSH_PROMISE is role-dependent on a request stream (RFC 9114 §7.2.5):
-                  // a server treats it as H3_FRAME_UNEXPECTED; a client that never enabled
-                  // server push treats it as H3_ID_ERROR. Preserve it for the connection
-                  // layer to apply the receiving role.
+                  // PUSH_PROMISE (RFC 9114 §7.2.5): permitted anywhere on a client
+                  // `General` request stream when server push is enabled (and not an
+                  // established CONNECT tunnel). Otherwise rejected role-dependently
+                  // via `AdvanceError::PushPromise` (`FrameUnexpected` on server /
+                  // push stream / CONNECT tunnel; `IdError` when push is disabled).
+                  (_, FrameKind::PushPromise) if allow_push_promise && !connect_tunnel_open => {
+                    if hdr.length() == 0 {
+                      return Err(AdvanceError::Protocol(H3Error::FrameError));
+                    }
+                    hdr_cache.clear();
+                    *cur = Cur::PushPromise {
+                      remaining: hdr.length(),
+                      acc: 0,
+                    };
+                  }
                   (_, FrameKind::PushPromise) => {
                     return Err(AdvanceError::PushPromise);
                   }
                   // Every remaining type is forbidden on the request stream
                   // (RFC 9114 §7.2 frame placement): SETTINGS / CANCEL_PUSH / GOAWAY
-                  // / MAX_PUSH_ID (control-stream frames); and the HTTP/2-reserved
-                  // types (§7.2.8). All are H3_FRAME_UNEXPECTED.
+                  // / MAX_PUSH_ID (control-stream frames); PRIORITY_UPDATE
+                  // (RFC 9218 §7.2); and the HTTP/2-reserved types (§7.2.8). All
+                  // are H3_FRAME_UNEXPECTED.
                   (
                     _,
                     FrameKind::Settings
                     | FrameKind::CancelPush
                     | FrameKind::GoAway
                     | FrameKind::MaxPushId
+                    | FrameKind::PriorityUpdateRequest
+                    | FrameKind::PriorityUpdatePush
                     | FrameKind::Reserved,
                   ) => {
                     return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
@@ -751,6 +1227,49 @@ where
           let taken = u64::try_from(take).unwrap_or(u64::MAX);
           let remaining = remaining.saturating_sub(taken);
           if remaining == 0 {
+            let fs = hdr_acc
+              .get(..acc_end)
+              .ok_or(AdvanceError::HeaderBufferFull)?;
+            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+            if let Some(ctx) = dyn_ctx.as_deref_mut()
+              && (trailers || !ctx.second_initial_illegal)
+              && !is_static_qpack_prefix(fs)
+            {
+              let pre = ctx.replay_prefix.take();
+              match ctx
+                .decoder
+                .decode_section_replayed(ctx.stream_id, fs, pre, ctx.decoded)
+              {
+                Ok(()) => {
+                  *cur = Cur::None;
+                  *headers_seen = true;
+                  let kind = if trailers {
+                    *phase = Phase::Trailers;
+                    HeadersKind::Trailers
+                  } else {
+                    HeadersKind::Initial
+                  };
+                  return Ok(Some(Advanced::DynamicHeaders { kind }));
+                }
+                Err(qpack::DynamicDecodeError::Blocked(ric)) => {
+                  *cur = Cur::Headers {
+                    remaining: 0,
+                    acc: acc_end,
+                    trailers,
+                  };
+                  return Err(AdvanceError::Blocked(ric));
+                }
+                Err(qpack::DynamicDecodeError::LocalLimit) => {
+                  return Err(AdvanceError::LocalQpackLimit);
+                }
+                Err(qpack::DynamicDecodeError::InvalidFieldName) => {
+                  return Err(AdvanceError::InvalidFieldName);
+                }
+                Err(qpack::DynamicDecodeError::Protocol(e)) => {
+                  return Err(AdvanceError::Protocol(e.to_h3()));
+                }
+              }
+            }
             // Eager-validate and cache the FIRST field section in one pass: the yielded
             // `HeaderSet` is a lazy lending iterator, so a QPACK error in a LATER field
             // line (e.g. a dynamic/post-base reference after a valid `:status`) would
@@ -771,13 +1290,13 @@ where
             // itself (via `decode_buffered_headers` / the validator) only if it accepts
             // the placement.
             if !*headers_seen {
-              let fs = hdr_acc
-                .get(..acc_end)
-                .ok_or(AdvanceError::HeaderBufferFull)?;
               match qpack::decode_and_cache(fs, scratch, hdr_cache) {
                 Ok(()) => {}
                 Err(qpack::DecodeSectionError::LocalLimit) => {
                   return Err(AdvanceError::LocalQpackLimit);
+                }
+                Err(qpack::DecodeSectionError::InvalidFieldName) => {
+                  return Err(AdvanceError::InvalidFieldName);
                 }
                 Err(qpack::DecodeSectionError::Protocol(e)) => {
                   return Err(AdvanceError::Protocol(e.to_h3()));
@@ -808,7 +1327,98 @@ where
             acc: acc_end,
             trailers,
           };
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          if !tail_next.is_empty() {
+            continue;
+          }
           return Ok(None); // need more
+        }
+        Cur::PushPromise { remaining, acc } => {
+          hdr_cache.clear();
+          let avail = input.len().saturating_sub(*pos);
+          let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(avail);
+          let end = pos
+            .checked_add(take)
+            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
+          let src = input
+            .get(*pos..end)
+            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
+          let acc_end = acc
+            .checked_add(take)
+            .ok_or(AdvanceError::HeaderBufferFull)?;
+          let dst = hdr_acc
+            .get_mut(acc..acc_end)
+            .ok_or(AdvanceError::HeaderBufferFull)?;
+          dst.copy_from_slice(src);
+          *pos = end;
+          let taken = u64::try_from(take).unwrap_or(u64::MAX);
+          let remaining = remaining.saturating_sub(taken);
+          if remaining == 0 {
+            let full = hdr_acc
+              .get(..acc_end)
+              .ok_or(AdvanceError::HeaderBufferFull)?;
+            let (push_id, section) =
+              frame::split_push_promise(full).map_err(AdvanceError::Protocol)?;
+            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+            if let Some(ctx) = dyn_ctx.as_deref_mut()
+              && !is_static_qpack_prefix(section)
+            {
+              let pre = ctx.replay_prefix.take();
+              match ctx
+                .decoder
+                .decode_section_replayed(ctx.stream_id, section, pre, ctx.decoded)
+              {
+                Ok(()) => {
+                  *cur = Cur::None;
+                  return Ok(Some(Advanced::DynamicPushPromise { push_id }));
+                }
+                Err(qpack::DynamicDecodeError::Blocked(ric)) => {
+                  *cur = Cur::PushPromise {
+                    remaining: 0,
+                    acc: acc_end,
+                  };
+                  return Err(AdvanceError::Blocked(ric));
+                }
+                Err(qpack::DynamicDecodeError::LocalLimit) => {
+                  return Err(AdvanceError::LocalQpackLimit);
+                }
+                Err(qpack::DynamicDecodeError::InvalidFieldName) => {
+                  return Err(AdvanceError::InvalidFieldName);
+                }
+                Err(qpack::DynamicDecodeError::Protocol(e)) => {
+                  return Err(AdvanceError::Protocol(e.to_h3()));
+                }
+              }
+            }
+            let section_start = acc_end.saturating_sub(section.len());
+            match qpack::decode_and_cache(section, scratch, hdr_cache) {
+              Ok(()) => {}
+              Err(qpack::DecodeSectionError::LocalLimit) => {
+                return Err(AdvanceError::LocalQpackLimit);
+              }
+              Err(qpack::DecodeSectionError::InvalidFieldName) => {
+                return Err(AdvanceError::InvalidFieldName);
+              }
+              Err(qpack::DecodeSectionError::Protocol(e)) => {
+                return Err(AdvanceError::Protocol(e.to_h3()));
+              }
+            }
+            *cur = Cur::None;
+            return Ok(Some(Advanced::PushPromise {
+              push_id,
+              section_start,
+              acc_end,
+            }));
+          }
+          *cur = Cur::PushPromise {
+            remaining,
+            acc: acc_end,
+          };
+          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+          if !tail_next.is_empty() {
+            continue;
+          }
+          return Ok(None);
         }
         Cur::Data { remaining } => {
           // A zero-length DATA frame yields ONE empty occurrence, then advances.
@@ -864,6 +1474,10 @@ where
             *cur = Cur::None; // loop to the next frame
           } else {
             *cur = Cur::Skip { remaining };
+            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+            if !tail_next.is_empty() {
+              continue;
+            }
             return Ok(None);
           }
         }

@@ -702,7 +702,7 @@ fn outbound_scan_matches_inbound_exclusions() {
   let run_outbound = |kind: MessageKind, pairs: &[(&str, &str)]| {
     let mut scan = OutboundScan::new();
     for &(k, v) in pairs {
-      scan.observe(k, v);
+      scan.observe(k, v.as_bytes());
     }
     scan.finish(kind)
   };
@@ -791,21 +791,31 @@ fn response_is_interim_connection_early_return_and_local_err_drain_exclusions() 
   let mut hs = decode_field_section_into(&early, &mut scratch).unwrap();
   assert_eq!(response_is_interim_connection(&mut hs), Ok(Some(true)));
 
-  // Exclusion 2: once a local error (non-UTF-8 value -> InvalidString -> ExcessiveLoad)
-  // occurred BEFORE `:status`, the scan does NOT early-return at `:status`; with clean
-  // trailing lines it returns `ExcessiveLoad`, and with a trailing wire QPACK error it
+  // Exclusion 2: once a non-wire error (non-UTF-8 field name -> InvalidString ->
+  // MessageError, or small scratch -> Buffer -> ExcessiveLoad) occurred BEFORE
+  // `:status`, the scan does NOT early-return at `:status`; with clean trailing
+  // lines it returns that stream error, and with a trailing wire QPACK error it
   // continues draining so `QpackDecompressionFailed` wins.
-  let local_then_status = [0x00, 0x00, 0x21, b'x', 0x01, 0xff, 0xd9];
-  let mut hs = decode_field_section_into(&local_then_status, &mut scratch).unwrap();
+  let bad_name_then_status = [0x00, 0x00, 0x21, 0xff, 0x01, b'1', 0xd9];
+  let mut hs = decode_field_section_into(&bad_name_then_status, &mut scratch).unwrap();
   assert_eq!(
     response_is_interim_connection(&mut hs),
-    Err(H3Error::ExcessiveLoad)
+    Err(H3Error::MessageError)
   );
 
-  let local_then_status_then_wire = [0x00, 0x00, 0x21, b'x', 0x01, 0xff, 0xd9, 0x80];
-  let mut hs = decode_field_section_into(&local_then_status_then_wire, &mut scratch).unwrap();
+  let bad_name_then_status_then_wire = [0x00, 0x00, 0x21, 0xff, 0x01, b'1', 0xd9, 0x80];
+  let mut hs = decode_field_section_into(&bad_name_then_status_then_wire, &mut scratch).unwrap();
   assert_eq!(
     response_is_interim_connection(&mut hs),
     Err(H3Error::QpackDecompressionFailed)
   );
+
+  // Obs-text field value (`0x80..=0xFF`) BEFORE `:status` does not fail the
+  // interim sniff, and after `:status` validates cleanly as a response.
+  let obs_val_then_status = [0x00, 0x00, 0x21, b'x', 0x02, 0x80, 0xff, 0xd9];
+  let mut hs = decode_field_section_into(&obs_val_then_status, &mut scratch).unwrap();
+  assert_eq!(response_is_interim_connection(&mut hs), Ok(Some(false)));
+  let status_then_obs_val = [0x00, 0x00, 0xd9, 0x21, b'x', 0x02, 0x80, 0xff];
+  let mut hs2 = decode_field_section_into(&status_then_obs_val, &mut scratch).unwrap();
+  assert_eq!(validate(MessageKind::Response, &mut hs2), Ok(()));
 }
