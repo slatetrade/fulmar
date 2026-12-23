@@ -21,6 +21,7 @@
 //! scanning the copy, so the wire is still read once.
 
 use super::{
+  name_text,
   request_line::{RequestLine, parse_request_line_body},
   scan::{FieldSpan, KeyFields},
   swar::{find_byte, trim_ows_fast},
@@ -352,8 +353,7 @@ impl<'a> Iterator for FieldsIter<'a> {
   fn next(&mut self) -> Option<Self::Item> {
     let rest = self.head.get(self.at..)?;
     let (name_bytes, raw_value, end) = split_validated_field_line(rest)?;
-    // A validated field name is a token, so it is ASCII and this cannot fail.
-    let name = core::str::from_utf8(name_bytes).ok()?;
+    let name = name_text(name_bytes)?;
     self.at = self.at.saturating_add(end);
     Some((name, trim_ows_fast(raw_value)))
   }
