@@ -1,5 +1,77 @@
 # UNRELEASED
 
+## `fulmar-tls` — an empty crate for the rustls 0.24 record layer
+
+A new workspace crate, not published until rustls 0.24.0 is stable. It holds no logic yet: its features, its tiers and its re-exports are what the record layer is built into.
+
+### Added
+
+- **Re-exports:** `rustls` (feature `rustls`, `=0.24.0-dev.4`), `rustls_ring` (`tls-ring`, `=0.24.0-dev.3`) and `rustls_aws_lc_rs` (`tls-aws-lc-rs` or its alias `tls`, `=0.24.0-dev.4`). `fulmar-reactor` and `fulmar-compio` stay on rustls 0.23.
+
+## `h1-proto` — delegate absolute-form split and CONNECT port check to `uri-proto`
+
+The request-line absolute-form parser (`parse_target`) and the Tunnel-mode CONNECT port check
+(`states_a_port`) now delegate validation to `http_semantics::uri` (`uri-proto`) with
+`default-features = false`, preserving `no_std` and no-alloc support and removing all `core::str`
+pattern searches from both paths and from `Target` accessors.
+
+### Changed
+
+- **Absolute-form request-target validation and split:** `head::request_line::parse_target` now
+  validates through `Uri::parse` and `validate::{origin_form, host_port}` instead of `str::split_once`,
+  `str::contains`, and `str::find`, keeping exact verdict parity over valid and invalid
+  request-targets, while `Target::{scheme, authority, path_and_query}` split by text (`://`, then
+  `/` or `?`) without re-validating.
+- **CONNECT authority-form port check:** `connection::tunnel::states_a_port` now validates via
+  `validate::host_port` and parses the port via `Authority::parse` and `Authority::port`
+  (requiring an explicit port in `1..=65535`). In `Connection::<Client, Tunnel>::open_connect`,
+  invalid authorities refused by `validate::host_port` that also state a port (such as
+  `bad host:443`, `user@host:443`, and `:443`) keep their `Error::Protocol(H1Error::Malformed(_))`
+  error kind and only fail earlier (upfront before walking headers or encoding), while invalid
+  authorities without a port (such as `bad host` and `""`) now also return
+  `Error::Protocol(H1Error::Malformed(_))` upfront instead of
+  `Error::InvalidState(CONNECT_NEEDS_A_PORT)`; valid authorities without a port or with an empty
+  port (such as `example.com` and `example.com:`), port `0`, or a port above `65535` return
+  `Error::InvalidState(CONNECT_NEEDS_A_PORT)`.
+- **The `no-panic` link proof:** promoted `parse_request_line` and
+  `Target::{scheme, authority, path_and_query}` / `target_uri` from smoke tests to `#[no_panic]`
+  shims (`shim_parse_request_line` and `shim_target_uri_parts`) in `h1-proto/tests/no_panic.rs`.
+
+## `http-semantics` — bounded response decompression
+
+`http_semantics::coding` reads `Content-Encoding`, plans what to do with a response body, and
+decodes `gzip` and `deflate` within fixed limits. It has no I/O and needs no heap.
+
+### Added
+
+- **Planning, always available:** `parse_content_encoding`, `ResponseCodingPlan` and
+  `ResponseAction`. A 206 stays encoded by default, and a response that ends with its header
+  section is never decoded.
+- **Decoding, behind the new feature `decompress`:** `Decompressor`, over a window of 32 KiB that
+  the caller supplies or the heap provides. It checks every gzip and zlib checksum and length.
+- **Limits, always on:** 16 MiB of output, 64 KiB of gzip header, one coding for each response, and
+  compressed input of at most 16 times the output plus 128 KiB. A limit on the expansion ratio is
+  optional. The verdict does not depend on how the input or the output is split.
+
+## `uri-proto` — RFC 3986 §6.2 & RFC 9110 §4.2.3 normalisation and streaming `eq_normalized`
+
+`uri-proto` now provides RFC 3986 §6.2 syntax/scheme normalisation, RFC 9110 §4.2.3 / RFC 6455 §3 HTTP(S)/WS(S) normalisation, and zero-allocation streaming equivalence across `no_std`, `no-atomic`, `alloc`, and `std` feature tiers.
+
+### Added
+
+- **Normalisation (`#[non_exhaustive] NormalizeMode`, `NormalizeError`, `Uri::without_fragment`, `Uri::normalized_max_len`, `Uri::normalize_into`, `Uri::normalize_to_string`, `Endpoint::normalized_max_len`, `Endpoint::normalize_into`):** lowercases scheme and host (re-checking `Host::Ipv4` when unreserved decoding shrinks a `reg-name`), uppercases retained `%XX` hex digits, decodes RFC 3986 §2.3 `unreserved` escapes, removes dot-segments with `%2e`/`%2E` spellings, elides empty ports and normalises empty paths to `/` for authority-bearing schemes (plus default port `80`/`443` elision for `http`, `https`, `ws`, and `wss` under `NormalizeMode::Scheme`), runs the `%2e`-aware `AuthoritylessDoubleSlash` guard before `BufferTooSmall`, leaves `out` untouched on error, adds zero-allocation `Uri::without_fragment` (with redirect-recipe documentation and `no-panic` shim), and reuses a crate-private authority-present core for `Endpoint::normalize_into`.
+- **Streaming equivalence (`Uri::eq_normalized`):** compares normalised component tuples in O(1) space using `NormalizedBytes`, `NormalizedHostBytes`, and a right-to-left surviving-segment path iterator, total across both normalisable and `AuthoritylessDoubleSlash`-refused URIs.
+- **Verification and corpora:** adds `no-panic` shims for `Uri::{normalized_max_len, normalize_into, eq_normalized}` and `Endpoint::normalize_into`, all 45 Appendix C `N` rows, all 25 Appendix C `E` rows, §4.2 vectors, RFC-model property suites, and the exhaustive normalisation and `eq_normalized` differential corpora in `uri-corpus`.
+
+## `uri-proto` — RFC 3986 §5.2 reference resolution
+
+`uri-proto` now provides strict RFC 3986 §5.2 URI-reference resolution across `no_std`, `no-atomic`, `alloc`, and `std` feature tiers with zero runtime allocations in the core API.
+
+### Added
+
+- **Reference resolution (`Uri::resolved_max_len`, `Uri::resolve_into`, `Uri::resolve_to_string`, `ResolveError`):** resolves a `UriRef` against a base `Uri` per RFC 3986 §5.2 (strict scheme handling, base fragment ignored, literal `.` and `..` removal clamping at root, zero re-parse passes with rebased authority offsets), with an upfront target-keyed `AuthoritylessDoubleSlash` dry-run guard taking precedence over `BufferTooSmall`, nothing written to `out` on any error, redacted `Debug` and `Display`, and `no-panic` link proofs.
+- **Documentation and corpora:** documents the `BaseEndpoint::join` vs `Uri::resolve_into` contract boundary in rustdoc and `uri-proto/README.md`, adds all 42 RFC 3986 §5.4 examples and 48 Appendix C resolution vectors, and wires the exhaustive 2,557,088-pair resolution differential corpora into `uri-corpus`.
+
 ## `fulmar-reactor` and `fulmar-compio` — replace `WsUrl` with `uri_proto::Endpoint`
 
 Both WebSocket drivers now validate URLs through `uri_proto::Endpoint` instead of the duplicated
@@ -138,6 +210,25 @@ and component validators across all four portability tiers (`no_std`, `no-atomic
   proofs and `lie-check` verification, legacy and RFC 3986 Appendix B oracle differentials, byte
   sweeps, and the dedicated `uri-corpus` CI job.
 
+## `websocket-proto` — frames written in place, and faster masking
+
+### Added
+
+- **In-place encoders on `Connection`:** `encode_fragment_in_place`, `encode_binary_in_place`,
+  `encode_text_in_place`, `encode_ping_in_place` and `encode_pong_in_place`. The caller stages the
+  payload in its own buffer and names it by a range. The header goes into the bytes before it, a
+  client's payload is masked where it lies, and nothing is copied. Bytes outside the returned range
+  are never read, changed or sent.
+- **`Connection::frame_header_len`:** the header's length for a payload, which is the room an
+  in-place encoder needs before it.
+- **`EncodeError::HeadroomTooSmall`**, with `HeadroomTooSmallDetail`, and
+  **`EncodeError::InvalidPayloadRange`**.
+
+### Changed
+
+- **Masking and unmasking take 16 bytes at a time.** A binary message of 64 KiB takes 57% fewer
+  instructions to send and 83% fewer to receive.
+
 ## `websocket-proto` — RFC 7692 final-block decompression and decoder hardening
 
 A compressed message carrying a DEFLATE block with `BFINAL` set closed with 1007 when RFC 7692
@@ -179,6 +270,22 @@ output history produced so far could decode zero bytes from miniz's ring instead
   `permessage-deflate` (selecting role, context-takeover mode, small `max_message_size`, and
   cursor/observation splits from the leading input bytes), seeded from the RFC 7692 and
   window-boundary regression vectors and wired into CI's `fuzz-smoke` job.
+
+## `fulmar-compio`, `fulmar-reactor` — the two drivers' `RequestSummary` agree again
+
+### Added
+
+- **`fulmar-compio`: `RequestSummary::head()`,** the owned upgrade request head, as in
+  `fulmar-reactor`. A server can read `Authorization`, `Cookie` or its own headers before
+  `PendingAccept::accept` or `reject`. `Debug` prints the head's length and field count only.
+
+### Changed
+
+- **Both drivers' docs** say that keeping a `RequestSummary` keeps the whole request head,
+  credentials included, for as long as the summary lives.
+- **Both drivers' server-handshake trace line** logs `path_len` instead of the request path,
+  which can carry a token.
+
 ## `fulmar-reactor` and `fulmar-compio` — handshake heads, liveness timestamps, and compio parity
 
 Both drivers now expose the opening handshake's HTTP head on acceptance and refusal, lock-free
@@ -435,6 +542,21 @@ other than `100-continue` reached a server only as raw head bytes, so answering
   wherever it stands in the list. RFC 9110 §10.1.4 sends `TE` beside a `TE`
   option in `Connection`, and the handshake writes `Connection` itself, so no
   extra could send the option. The refusal is `InvalidOptions`, at construction.
+
+## `formdata-proto` — an option that refuses `filename*`
+
+### Added
+
+- **`Limits::with_refuse_extended_filename`** and its getter, off by default. With it on, a
+  `filename*` or an RFC 2231 continuation such as `filename*0` is refused as soon as its name is
+  read, alone or beside another member of the group. A gateway that forwards the body to another
+  parser sets it.
+- **`FormDataError::ExtendedFilename`**, that refusal.
+
+### Changed
+
+- **`DispositionValue`'s docs** name one more difference between readers: Python's `email` takes the
+  `name` of `Content-Type` when the disposition has no `filename`.
 
 ## `formdata-proto` — `Part` and `Event` print no names or data
 

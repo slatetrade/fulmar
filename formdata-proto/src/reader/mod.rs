@@ -87,6 +87,8 @@ use crate::{FormDataError, Limits, MAX_BOUNDARY, Part, head::interpret, read_bou
 /// [`DispositionValue`](crate::DispositionValue) lists the differences known
 /// to remain. A filter that read a body as this reader does could pass one
 /// that the parser behind it reads otherwise.
+/// [`Limits::with_refuse_extended_filename`] closes the differences over
+/// `filename*` and its continuations, and no other.
 #[derive(Clone)]
 pub struct FormData<S = [u8; 0]> {
   /// The multipart framer, which owns the scratch and bounds each part head
@@ -360,6 +362,7 @@ impl<S: AsMut<[u8]>> FormData<S> {
       cut,
       max_parts: limits.max_parts(),
       flavour: *flavour,
+      refuse_extended_filename: limits.refuse_extended_filename(),
     }
   }
 
@@ -408,6 +411,7 @@ impl<S: AsMut<[u8]>> FormData<S> {
       cut: false,
       max_parts: limits.max_parts(),
       flavour: *flavour,
+      refuse_extended_filename: limits.refuse_extended_filename(),
     }
   }
 
@@ -527,6 +531,9 @@ pub struct Events<'c> {
   max_parts: usize,
   /// Which parts the reader reads.
   flavour: Flavour,
+  /// Whether every `filename*` and every continuation of the `filename` group
+  /// is refused.
+  refuse_extended_filename: bool,
 }
 
 impl core::fmt::Debug for Events<'_> {
@@ -543,6 +550,7 @@ impl core::fmt::Debug for Events<'_> {
       .field("cut", &self.cut)
       .field("max_parts", &self.max_parts)
       .field("flavour", &self.flavour)
+      .field("refuse_extended_filename", &self.refuse_extended_filename)
       .finish_non_exhaustive()
   }
 }
@@ -591,7 +599,7 @@ impl Events<'_> {
           Err(FormDataError::TooManyParts)
         } else {
           *self.parts = self.parts.saturating_add(1);
-          interpret(head, self.flavour).map(Event::Part)
+          interpret(head, self.flavour, self.refuse_extended_filename).map(Event::Part)
         }
       }
       Some(Ok(multipart::Event::Data(data))) => Ok(Event::Data(data)),

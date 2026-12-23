@@ -242,6 +242,9 @@ pub enum ValueForm {
 ///    `filename` by searching the whole field value, another parameter's
 ///    quoted value included. `form-data; name="a"; x="; filename=g"` is a text
 ///    field here, and a file named `g"` there.
+/// 6. **A filename in `Content-Type`.** Python's `email` takes the `name`
+///    parameter of a part's `Content-Type` as its filename when the disposition
+///    has none. This reader reads no filename there.
 ///
 /// The differences at the level of a value that the sections above already
 /// state are not on this list: undici's lowercase percent escapes, Go's

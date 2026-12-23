@@ -450,8 +450,13 @@ fn generate_huffman(codes: &[(u32, u8)]) -> Result<String, Box<dyn std::error::E
   if codes.len() != 257 {
     return Err(format!("expected 257 Huffman codes, found {}", codes.len()).into());
   }
+  if codes.iter().any(|&(_, len)| len < 5) {
+    return Err("4-bit nibble DFA requires every Huffman code length >= 5".into());
+  }
 
   let mut nodes = vec![BuildNode::empty()];
+  let mut depths = vec![0u8];
+  let mut all_ones = vec![true];
 
   for (symbol, &(code, len)) in codes.iter().enumerate() {
     let mut node = 0usize;
@@ -474,6 +479,11 @@ fn generate_huffman(codes: &[(u32, u8)]) -> Result<String, Box<dyn std::error::E
             let next = nodes.len();
             nodes[node].set_edge(bit, Edge::Node(next));
             nodes.push(BuildNode::empty());
+            let next_depth = depths[node]
+              .checked_add(1)
+              .ok_or("Huffman tree depth overflow")?;
+            depths.push(next_depth);
+            all_ones.push(all_ones[node] && bit == 1);
             next
           }
           Edge::Symbol(_) => {
@@ -485,36 +495,127 @@ fn generate_huffman(codes: &[(u32, u8)]) -> Result<String, Box<dyn std::error::E
     }
   }
 
-  // The RFC 7541 Huffman tree is complete, so a finished build has no missing
-  // children; `INVALID_EDGE` (and the branch that tests for it) is only emitted
-  // when some edge is actually `Empty`.
-  let has_empty_edge = nodes
+  if nodes
     .iter()
-    .any(|node| matches!(node.zero, Edge::Empty) || matches!(node.one, Edge::Empty));
+    .any(|node| matches!(node.zero, Edge::Empty) || matches!(node.one, Edge::Empty))
+  {
+    return Err("incomplete Huffman tree".into());
+  }
+  if nodes.len() != 256 {
+    return Err(format!("expected 256 internal Huffman nodes, found {}", nodes.len()).into());
+  }
+
+  // Partition the 256 internal nodes into deterministic `u8` state IDs:
+  // - `1..=8`: the 8 accepting end-of-stream states (depth 0..=7, all-ones), sorted by
+  //   depth so state `1` is the root (`""`), `2` is `"1"`, …, `8` is `"1111111"`.
+  // - `9..=19`: the remaining 11 non-accepting nodes at depth <= 3. Together with
+  //   `1..=4`, every node reachable in <= 3 trailing bits after emitting a symbol sits
+  //   in `1..=19` (strictly positive as `i8`), so its high byte distinguishes an emitted
+  //   symbol from an internal transition (`hi == 0`) and EOS (`hi == 0xff`) with no mask.
+  // - `0` and `20..=255`: the remaining 237 non-accepting nodes at depth >= 4.
+  let mut group_a: Vec<usize> = (0..nodes.len())
+    .filter(|&i| all_ones[i] && depths[i] <= 7)
+    .collect();
+  group_a.sort_by_key(|&i| depths[i]);
+  if group_a.len() != 8 || group_a[0] != 0 {
+    return Err("unexpected Huffman accepting-state set".into());
+  }
+
+  let group_b: Vec<usize> = (0..nodes.len())
+    .filter(|&i| !all_ones[i] && depths[i] <= 3)
+    .collect();
+  if group_b.len() != 11 {
+    return Err(
+      format!(
+        "expected 11 non-accepting depth<=3 Huffman nodes, found {}",
+        group_b.len()
+      )
+      .into(),
+    );
+  }
+
+  let group_c: Vec<usize> = (0..nodes.len())
+    .filter(|&i| depths[i] >= 4 && !(all_ones[i] && depths[i] <= 7))
+    .collect();
+  if group_c.len() != 237 {
+    return Err(
+      format!(
+        "expected 237 non-accepting depth>=4 Huffman nodes, found {}",
+        group_c.len()
+      )
+      .into(),
+    );
+  }
+
+  let mut new_to_old = Vec::with_capacity(256);
+  new_to_old.push(group_c[0]);
+  new_to_old.extend_from_slice(&group_a);
+  new_to_old.extend_from_slice(&group_b);
+  new_to_old.extend_from_slice(&group_c[1..]);
+
+  let mut old_to_new = [0u8; 256];
+  for (new_id, &old_id) in new_to_old.iter().enumerate() {
+    old_to_new[old_id] = u8::try_from(new_id)?;
+  }
+  if old_to_new[0] != 1 {
+    return Err("root Huffman node must map to state 1".into());
+  }
+
+  // Build the 256 x 16 nibble transition table.
+  // Each `u16` entry stores `[lo, hi]` in little-endian (`(hi << 8) | lo`):
+  // - symbol emitted: `hi` in `1..=19` (next state), `lo` = decoded byte `0..=255`;
+  // - internal step:  `hi` = `0x00`, `lo` = next state `0..=255`;
+  // - EOS violation:  `hi` = `0xff`, `lo` = `0x00` (`0xff00`).
+  let mut table = [[0u16; 16]; 256];
+  for (new_state, row) in table.iter_mut().enumerate() {
+    let start_old = new_to_old[new_state];
+    for (nib, slot) in row.iter_mut().enumerate() {
+      let nib_u32 = u32::try_from(nib)?;
+      let mut cur_old = start_old;
+      let mut emitted: Option<u8> = None;
+      let mut hit_eos = false;
+      for shift in (0..4u32).rev() {
+        let bit = (nib_u32 >> shift) & 1;
+        match nodes[cur_old].edge(bit) {
+          Edge::Node(next) => cur_old = next,
+          Edge::Symbol(256) => {
+            hit_eos = true;
+            break;
+          }
+          Edge::Symbol(sym) => {
+            if emitted.is_some() {
+              return Err("nibble emitted more than one Huffman symbol".into());
+            }
+            emitted = Some(u8::try_from(sym)?);
+            cur_old = 0;
+          }
+          Edge::Empty => return Err("empty Huffman edge".into()),
+        }
+      }
+      *slot = if hit_eos {
+        0xff00
+      } else if let Some(sym) = emitted {
+        let next_new = old_to_new[cur_old];
+        if !matches!(next_new, 1..=127) {
+          return Err(format!("post-symbol state {next_new} out of 1..=127 range").into());
+        }
+        u16::from_le_bytes([sym, next_new])
+      } else {
+        let next_new = old_to_new[cur_old];
+        u16::from_le_bytes([next_new, 0])
+      };
+    }
+  }
 
   let mut out = String::from(GENERATED_HEADER);
   out.push_str(
     "\
-#[derive(Clone, Copy)]
-pub(super) struct HuffmanNode {
-  zero: u16,
-  one: u16,
-}
+pub(super) const HUFFMAN_ROOT: u8 = 1;
+const ACCEPT_MAX: u8 = 8;
+const EOS_ENTRY: u16 = 0xff00;
 
-pub(super) enum HuffmanStep {
-  Node(u16),
-  Symbol(usize),
-  Invalid,
-}
-
-pub(super) const HUFFMAN_ROOT: u16 = 0;
-const SYMBOL_FLAG: u16 = 0x8000;
 ",
   );
-  if has_empty_edge {
-    out.push_str("const INVALID_EDGE: u16 = 0xffff;\n");
-  }
-  out.push('\n');
 
   out.push_str("#[rustfmt::skip]\npub(super) static CODE_LENGTHS: [u8; 256] = [\n");
   for chunk in codes[..256].chunks(16) {
@@ -529,74 +630,38 @@ const SYMBOL_FLAG: u16 = 0x8000;
   }
   out.push_str("];\n\n");
 
-  out.push_str(&format!(
-    "static HUFFMAN_NODES: [HuffmanNode; {}] = [\n",
-    nodes.len()
-  ));
-  for node in &nodes {
-    out.push_str(&format!(
-      "  HuffmanNode {{\n    zero: {},\n    one: {},\n  }},\n",
-      edge_literal(node.zero)?,
-      edge_literal(node.one)?
-    ));
+  out.push_str("#[rustfmt::skip]\nstatic DECODE_TABLE: [[u16; 16]; 256] = [\n");
+  for row in &table {
+    out.push_str("  [");
+    for (index, &entry) in row.iter().enumerate() {
+      if index > 0 {
+        out.push_str(", ");
+      }
+      out.push_str(&format!("0x{entry:04x}"));
+    }
+    out.push_str("],\n");
   }
   out.push_str("];\n\n");
 
   out.push_str(
     "\
 #[inline]
-pub(super) fn step(node: u16, bit: u32) -> HuffmanStep {
-  let Some(node) = HUFFMAN_NODES.get(usize::from(node)) else {
-    return HuffmanStep::Invalid;
-  };
-  let next = if bit == 0 { node.zero } else { node.one };
-  decode_edge(next)
+pub(super) fn step(state: u8, nibble: u8) -> u16 {
+  DECODE_TABLE
+    .get(usize::from(state))
+    .and_then(|row| row.get(usize::from(nibble & 0x0f)))
+    .copied()
+    .unwrap_or(EOS_ENTRY)
 }
 
 #[inline]
-fn decode_edge(edge: u16) -> HuffmanStep {
+pub(super) const fn is_accepting(state: u8) -> bool {
+  matches!(state, HUFFMAN_ROOT..=ACCEPT_MAX)
+}
 ",
   );
-  if has_empty_edge {
-    out.push_str(
-      "  if edge == INVALID_EDGE {
-    HuffmanStep::Invalid
-  } else if edge & SYMBOL_FLAG == SYMBOL_FLAG {
-    HuffmanStep::Symbol(usize::from(edge & !SYMBOL_FLAG))
-  } else {
-    HuffmanStep::Node(edge)
-  }
-}
-",
-    );
-  } else {
-    out.push_str(
-      "  if edge & SYMBOL_FLAG == SYMBOL_FLAG {
-    HuffmanStep::Symbol(usize::from(edge & !SYMBOL_FLAG))
-  } else {
-    HuffmanStep::Node(edge)
-  }
-}
-",
-    );
-  }
 
   Ok(out)
-}
-
-fn edge_literal(edge: Edge) -> Result<String, Box<dyn std::error::Error>> {
-  match edge {
-    Edge::Empty => Ok("INVALID_EDGE".to_owned()),
-    Edge::Node(node) => Ok(format!("{}u16", u16::try_from(node)?)),
-    Edge::Symbol(symbol) => {
-      let symbol = u16::try_from(symbol)?;
-      if symbol == 0 {
-        Ok("SYMBOL_FLAG".to_owned())
-      } else {
-        Ok(format!("SYMBOL_FLAG | {symbol}u16"))
-      }
-    }
-  }
 }
 
 fn generate_static_table(entries: &[(&str, &str)]) -> Result<String, Box<dyn std::error::Error>> {

@@ -156,3 +156,18 @@ fn encode_rejects_small_buffer() {
       .is_err()
   );
 }
+
+#[test]
+fn duplicate_known_settings_rejected_while_duplicate_unknown_grease_ignored() {
+  // Known identifiers (0x01, 0x06, 0x07, 0x08) each reject duplicates.
+  for id in [0x01u8, 0x06, 0x07, 0x08] {
+    assert_eq!(
+      Settings::decode_payload(&[id, 0x00, id, 0x00]),
+      Err(SettingsError::Duplicate(u64::from(id))),
+      "duplicate known setting {id:#x} must fail"
+    );
+  }
+  // Exclusion: unknown / GREASE identifiers are ignored without duplicate tracking.
+  let got = Settings::decode_payload(&[0x21, 0x00, 0x21, 0x01]).unwrap();
+  assert_eq!(got, Settings::for_client());
+}

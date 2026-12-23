@@ -17,10 +17,10 @@
 //! | W3 | `field_value_long`, `accept_ranges`, `cache_control`, `content_type` | field grammar |
 //! | W4 | `multipart_binary` | the multipart framer over a binary upload |
 //! | W5 | `form_dispositions`, `form_fields_and_file` | formdata-proto reads a whole form |
-//! | W6 | `ws_recv_*`, `ws_send_*` | WebSocket frames read (unmasked) or written (masked) |
+//! | W6 | `ws_recv_*`, `ws_send_*`, `ws_send_in_place_*` | WebSocket frames read (unmasked) or written (copying or in place) |
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
 //! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup` | QPACK field sections |
-//! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `endpoint_join`, `request_target_write` | uri-proto endpoint parsing, joining, target writing, and percent-encoding |
+//! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
 //! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response`, `h2_loopback_streams` | h2-proto framing, HPACK decoding, and zero-alloc loopback streams |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
@@ -348,6 +348,34 @@ pub const WORKLOADS: &[Workload] = &[
     hi: 2,
     run: websocket::send_binary::<65536>,
   },
+  Workload {
+    name: "ws_send_in_place_text_1k",
+    family: Family::WsFrames,
+    lo: 4,
+    hi: 8,
+    run: websocket::send_in_place_text::<1024>,
+  },
+  Workload {
+    name: "ws_send_in_place_text_64k",
+    family: Family::WsFrames,
+    lo: 1,
+    hi: 2,
+    run: websocket::send_in_place_text::<65536>,
+  },
+  Workload {
+    name: "ws_send_in_place_binary_1k",
+    family: Family::WsFrames,
+    lo: 4,
+    hi: 8,
+    run: websocket::send_in_place_binary::<1024>,
+  },
+  Workload {
+    name: "ws_send_in_place_binary_64k",
+    family: Family::WsFrames,
+    lo: 1,
+    hi: 2,
+    run: websocket::send_in_place_binary::<65536>,
+  },
   // ── W7: permessage-deflate, n messages ──
   Workload {
     name: "ws_inflate",
@@ -385,7 +413,7 @@ pub const WORKLOADS: &[Workload] = &[
     hi: 14,
     run: qpack::static_lookup,
   },
-  // ── W9: uri-proto, n endpoints, references, or query values ──
+  // ── W9: uri-proto, n endpoints, references, URIs, or query values ──
   Workload {
     name: "uri_endpoint_parse",
     family: Family::Uri,
@@ -401,6 +429,13 @@ pub const WORKLOADS: &[Workload] = &[
     run: uri::pct_encode_unreserved,
   },
   Workload {
+    name: "pct_encode_to_cow",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: uri::pct_encode_to_cow,
+  },
+  Workload {
     name: "endpoint_join",
     family: Family::Uri,
     lo: 16,
@@ -413,6 +448,27 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 16,
     hi: 32,
     run: uri::request_target_write,
+  },
+  Workload {
+    name: "uri_resolve_into",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: uri::resolve_into,
+  },
+  Workload {
+    name: "uri_normalize_into",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: uri::normalize_into,
+  },
+  Workload {
+    name: "uri_eq_normalized",
+    family: Family::Uri,
+    lo: 16,
+    hi: 32,
+    run: uri::eq_normalized,
   },
   // ── W10: h2-proto, n frames, header fields, or loopback streams ──
   Workload {

@@ -141,10 +141,15 @@ jobs:
       - run: cargo clippy -p websocket-proto --no-default-features --features deflate -- -D warnings
       - run: cargo clippy -p websocket-proto --no-default-features --features no-atomic -- -D warnings
       # http-semantics carries the same three tier features h1-proto and
-      # websocket-proto forward to it, so it meets the same lint wall on each.
+      # websocket-proto forward to it, so it meets the same lint wall on each,
+      # both without and with the opt-in `decompress` codec feature.
       - run: cargo clippy -p http-semantics --no-default-features -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p http-semantics --no-default-features --features no-atomic -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features decompress -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features alloc,decompress -- -D warnings
+      - run: cargo clippy -p http-semantics --no-default-features --features no-atomic,decompress -- -D warnings
+      - run: cargo clippy -p http-semantics --features decompress -- -D warnings
       # formdata-proto forwards the same three tiers to http-semantics, and
       # carries the same lint wall.
       - run: cargo clippy -p formdata-proto --no-default-features -- -D warnings
@@ -169,6 +174,12 @@ jobs:
       - run: cargo clippy -p h2-proto --no-default-features --features no-atomic -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features --features alloc -- -D warnings
+      # fulmar-tls: the core and `alloc` tiers, `alloc` with rustls, and `std`.
+      # The workspace line at the top of this job has both providers.
+      - run: cargo clippy -p fulmar-tls --no-default-features -- -D warnings
+      - run: cargo clippy -p fulmar-tls --no-default-features --features alloc -- -D warnings
+      - run: cargo clippy -p fulmar-tls --no-default-features --features alloc,rustls -- -D warnings
+      - run: cargo clippy -p fulmar-tls -- -D warnings
       # The `perf` member's two bench targets, which the workspace line at the
       # top of this job does not build: `--tests --examples` selects no bench
       # target, and no other job here builds one. They are the instrument of
@@ -208,6 +219,11 @@ jobs:
         env:
           RUSTDOCFLAGS: --cfg docsrs -Dwarnings
         run: cargo doc --workspace --no-deps
+      # fulmar-tls with no feature: the two steps above have `std`.
+      - name: cargo doc with docsrs cfg, fulmar-tls core tier
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -Dwarnings
+        run: cargo doc -p fulmar-tls --no-default-features --no-deps
       # --require-all makes a SKIPPED check a failure. Without it, the
       # nightly-only doc-continuity check would vanish silently the day this
       # job is edited, and a green run would not say so.
@@ -264,6 +280,35 @@ jobs:
       # fulmar umbrella: each-feature covers every re-export feature on its own
       # without exploding the full powerset; `--all-features` runs in `test`.
       - run: cargo hack test -p fulmar --each-feature
+      # fulmar-tls: every combination of its tiers, rustls, the two providers
+      # and tracing. `tls` and `default` are aliases.
+      - run: cargo hack test -p fulmar-tls --feature-powerset --exclude-features tls,default
+      # fulmar-tls is the one entrance to rustls 0.24: the workspace reaches it
+      # and its two providers through that crate alone, and the drivers stay on
+      # 0.23. A move of the pins moves the versions written here.
+      - name: rustls 0.24 is reached through fulmar-tls alone
+        run: |
+          set -euo pipefail
+          tree() { cargo tree --all-features --target all "$@"; }
+          # The direct dependents of one package, by name, on one line.
+          check() {
+            got="$(tree --workspace -i "$1" --depth 1 --prefix depth --format ' {p}' \
+              | awk '/^1 /{print $2}' | sort -u | paste -sd' ' -)"
+            [ "$got" = "$2" ] || { echo "::error::$1 has the dependents '$got', not '$2'"; exit 1; }
+          }
+          check rustls@0.24.0-dev.4 'fulmar-tls rustls-aws-lc-rs rustls-ring'
+          check rustls-ring@0.24.0-dev.3 'fulmar-tls'
+          check rustls-aws-lc-rs@0.24.0-dev.4 'fulmar-tls'
+          # rustls is in the workspace in two versions: the drivers' and this.
+          versions="$(tree --workspace --prefix none --format '{p}' \
+            | awk '$1 == "rustls" {print $2}' | sort -u | paste -sd' ' -)"
+          [[ "$versions" =~ ^v0\.23\.[0-9]+\ v0\.24\.0-dev\.4$ ]] \
+            || { echo "::error::the workspace holds rustls '$versions'"; exit 1; }
+          # fulmar-reactor resolves rustls 0.23, and nothing of the 0.24 line.
+          reactor="$(tree -p fulmar-reactor --prefix none --format '{p}' \
+            | awk '$1 ~ /^rustls(-ring|-aws-lc-rs)?$/ {print $1, $2}' | sort -u | paste -sd' ' -)"
+          [[ "$reactor" =~ ^rustls\ v0\.23\.[0-9]+$ ]] \
+            || { echo "::error::fulmar-reactor resolves '$reactor'"; exit 1; }
 
   test:
     strategy:
@@ -299,6 +344,7 @@ jobs:
       - run: cargo test -p fulmar-h1 --all-features
       - run: cargo test -p fulmar-h2 --all-features
       - run: cargo test -p fulmar-h3 --all-features
+      - run: cargo test -p fulmar-tls --all-features
       - run: cargo test -p fulmar-compio --all-features
       - run: cargo test -p fulmar-reactor --all-features
       - run: cargo test -p fulmar --all-features
@@ -481,9 +527,20 @@ jobs:
       # The `no-atomic` tier on the core that motivates it, mirroring the two
       # crates that forward this feature down to it.
       - run: cargo check -p http-semantics --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      # `decompress` stays pure `no_std + no_alloc + no-atomic` on every target,
+      # and layers cleanly onto `alloc` and `no-atomic` heap tiers.
+      - run: cargo check -p http-semantics --no-default-features --features decompress --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features decompress --target thumbv6m-none-eabi
+      - run: cargo check -p http-semantics --no-default-features --features decompress --target wasm32-unknown-unknown
+      - run: cargo check -p http-semantics --no-default-features --features alloc,decompress --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features alloc,decompress --target wasm32-unknown-unknown
+      - run: cargo check -p http-semantics --no-default-features --features no-atomic,decompress --target thumbv6m-none-eabi
       # Bare tier on the host (x86_64), the same reason as h1-proto below: a
       # cross-compiled target cannot execute tests in CI without QEMU.
       - run: cargo test -p http-semantics --no-default-features
+      - run: cargo test -p http-semantics --no-default-features --features decompress
+      - run: cargo test -p http-semantics --no-default-features --features alloc,decompress
+      - run: cargo test -p http-semantics --no-default-features --features no-atomic,decompress
       # formdata-proto bare tier: no std, no alloc, on the same targets and for
       # the same reasons as http-semantics, the crate its framer comes from.
       - run: cargo check -p formdata-proto --no-default-features --target thumbv7em-none-eabihf
@@ -542,11 +599,18 @@ jobs:
       # Run the bare-tier smoke test on the host (x86_64) to confirm it executes
       # without panics (cross-compiled targets cannot run tests in CI without QEMU).
       - run: cargo test -p h3-proto --no-default-features --test tiers
+      # fulmar-tls: the core tier, and `alloc` with rustls, which links `alloc`
+      # and needs pointer-width atomics, so it has no thumbv6m row.
+      - run: cargo check -p fulmar-tls --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p fulmar-tls --no-default-features --features alloc,rustls --target thumbv7em-none-eabihf
+      - run: cargo test -p fulmar-tls --no-default-features
+      - run: cargo test -p fulmar-tls --no-default-features --features alloc,rustls
       # Umbrella crate no_std core re-exports: bare (no alloc), alloc on wasm32,
       # and no-atomic on Cortex-M0+ (no native atomic CAS).
       - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace --target thumbv7em-none-eabihf
       - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,alloc --target wasm32-unknown-unknown
       - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,decompress --target thumbv6m-none-eabi
 
   # Pure crates only: the driver crates do real socket IO, which miri cannot
   # interpret (and their unsafe surface is empty regardless).
@@ -1230,12 +1294,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run ignored differential corpora and require 3 passed
+      - name: Run ignored differential corpora and require 8 passed
         run: |
           set -euo pipefail
           log="$(mktemp)"
           cargo test -p uri-proto --release --test differential -- --ignored 2>&1 | tee "$log"
-          grep -Eq '^test result: ok\. 3 passed; 0 failed;' "$log" || {
-            echo "::error::uri-corpus did not report 3 passed tests"
+          grep -Eq '^test result: ok\. 8 passed; 0 failed;' "$log" || {
+            echo "::error::uri-corpus did not report 8 passed tests"
             exit 1
           }

@@ -8,16 +8,60 @@ use crate::{
   frame::{CloseCode, FrameHeader, Opcode, encode_close_payload, mask},
   time::Instant,
 };
-use derive_more::{IsVariant, TryUnwrap};
+use core::ops::Range;
+use derive_more::{Display, IsVariant, TryUnwrap};
+
+/// Detail payload: the bytes before an in-place payload cannot hold the frame
+/// header it needs.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Display)]
+#[display(
+  "headroom too small: the frame header needs {needed} bytes before the payload, had {have}"
+)]
+pub struct HeadroomTooSmallDetail {
+  needed: usize,
+  have: usize,
+}
+
+impl HeadroomTooSmallDetail {
+  /// Creates a new detail from the header length and the headroom there was.
+  #[inline(always)]
+  pub const fn new(needed: usize, have: usize) -> Self {
+    Self { needed, have }
+  }
+
+  /// Bytes the frame header needs before the payload (2–14).
+  #[inline(always)]
+  pub const fn needed(&self) -> usize {
+    self.needed
+  }
+
+  /// Bytes there were before the payload: the payload range's start.
+  #[inline(always)]
+  pub const fn have(&self) -> usize {
+    self.have
+  }
+}
 
 /// Errors from the application-send encoders.
 #[derive(Debug, Clone, Eq, PartialEq, IsVariant, TryUnwrap, thiserror::Error)]
 #[try_unwrap(ref)]
 #[non_exhaustive]
 pub enum EncodeError {
-  /// The output buffer cannot hold the frame.
+  /// The output buffer cannot hold the frame. From an in-place encoder, the
+  /// payload range ends past the end of the buffer.
   #[error("{0}")]
   BufferTooSmall(BufferTooSmallDetail),
+
+  /// An in-place encoder was given too little room before the payload for the
+  /// frame header. Growing the buffer does not help; moving the payload, or
+  /// staging it behind [`MAX_FRAME_HEADER`](crate::constants::MAX_FRAME_HEADER)
+  /// bytes, does.
+  #[error("{0}")]
+  HeadroomTooSmall(HeadroomTooSmallDetail),
+
+  /// An in-place encoder was given a payload range that starts after it ends.
+  #[error("payload range starts after it ends")]
+  InvalidPayloadRange,
 
   /// Control payloads are capped at 125 bytes (RFC 6455 §5.5).
   #[error("control payload exceeds 125 bytes")]
@@ -284,6 +328,40 @@ impl EncodedHeader {
 
 impl<I, Ro> Connection<I, Ro>
 where
+  Ro: Role,
+{
+  /// Exact canonical frame-header length (2–14 bytes) for this role and
+  /// `payload_len` (RFC 6455 §5.2).
+  ///
+  /// Use this when the payload size is known ahead of time to reserve the exact
+  /// minimum headroom before calling [`encode_binary_in_place`],
+  /// [`encode_text_in_place`], [`encode_fragment_in_place`],
+  /// [`encode_ping_in_place`], or [`encode_pong_in_place`]. When the payload
+  /// size is not known up front, reserve
+  /// [`MAX_FRAME_HEADER`](crate::constants::MAX_FRAME_HEADER) (14 bytes), which
+  /// always suffices for any role and length.
+  ///
+  /// [`encode_binary_in_place`]: Connection::encode_binary_in_place
+  /// [`encode_text_in_place`]: Connection::encode_text_in_place
+  /// [`encode_fragment_in_place`]: Connection::encode_fragment_in_place
+  /// [`encode_ping_in_place`]: Connection::encode_ping_in_place
+  /// [`encode_pong_in_place`]: Connection::encode_pong_in_place
+  #[inline]
+  pub const fn frame_header_len(payload_len: usize) -> usize {
+    let ext: usize = if payload_len <= 125 {
+      0
+    } else if payload_len <= 65_535 {
+      2
+    } else {
+      8
+    };
+    let mask: usize = if Ro::EXPECT_MASKED_INBOUND { 0 } else { 4 };
+    2usize.saturating_add(ext).saturating_add(mask)
+  }
+}
+
+impl<I, Ro> Connection<I, Ro>
+where
   I: Instant,
   Ro: Role,
 {
@@ -417,6 +495,129 @@ where
     self.prepare_fragment(FragmentKind::TextStart, true, payload)
   }
 
+  /// Frames one data fragment **in place** inside `buf` with zero payload copy
+  /// and returns the contiguous wire-frame byte range `start..payload.end`.
+  ///
+  /// The caller stages the unframed payload in `buf[payload]` and leaves at
+  /// least [`frame_header_len`](Connection::frame_header_len)`(payload.len())`
+  /// bytes of headroom in `buf[..payload.start]` (or
+  /// [`MAX_FRAME_HEADER`](crate::constants::MAX_FRAME_HEADER) when the payload
+  /// length is not known ahead of time). On success, the canonical 2–14 byte
+  /// header is written into `buf[start..payload.start]` and client payloads are
+  /// masked in place (servers leave the payload untouched).
+  ///
+  /// **Only `buf[payload]` is payload.** Bytes before `start`, and bytes from
+  /// `payload.end` on, are never read, changed or sent, and the returned range
+  /// ends at `payload.end`. A fixed slot that still holds an earlier message
+  /// past this one keeps those bytes, and none of them reaches the wire.
+  ///
+  /// This is the single-buffer zero-copy counterpart to [`prepare_fragment`]:
+  /// unlike vectored `writev`, it produces one contiguous slice suited to
+  /// completion-based transports (`io_uring` fixed/registered buffers) and
+  /// ring-buffer or TLS writers.
+  ///
+  /// # The headroom must be free
+  ///
+  /// The header overwrites the bytes just before `payload.start`, so those
+  /// bytes must hold nothing still to be sent. That matters when one staged
+  /// message goes out as several fragments of the same buffer: the second
+  /// fragment's header lands on the last bytes of the first fragment's
+  /// payload. A sent fragment's bytes are not free until its send has
+  /// completed (for `io_uring`'s `SEND_ZC`, until the notification arrives).
+  ///
+  /// # On a client, a success uses the payload up
+  ///
+  /// A client masks `buf[payload]` in place with a fresh key. Keep the
+  /// returned range until those bytes are sent, and send them from there. To
+  /// encode the same message again, after a send that wrote nothing for
+  /// instance, put the plain payload back in `buf[payload]` first: encoding the
+  /// masked bytes masks them twice, and the peer receives a valid frame with
+  /// the wrong payload.
+  ///
+  /// # Errors
+  ///
+  /// Always emits an uncompressed frame (RSV1 cleared). Lifecycle, fragmentation
+  /// sequencing, and RFC 6455 §8.1 UTF-8 rules match [`encode_fragment`]. The
+  /// range is checked right after the lifecycle, and the headroom once the
+  /// sequencing and the UTF-8 have passed:
+  ///
+  /// - [`EncodeError::InvalidPayloadRange`] when `payload.start > payload.end`;
+  /// - [`EncodeError::BufferTooSmall`] with `(payload.end, buf.len())` when the
+  ///   range ends past the buffer;
+  /// - [`EncodeError::HeadroomTooSmall`] with `(header_len, payload.start)`
+  ///   when the bytes before the payload are fewer than the header needs.
+  ///
+  /// On any error, `buf` is left byte-identical, the masking-key RNG is not
+  /// advanced, and the fragmentation state is unchanged so the caller may
+  /// retry.
+  ///
+  /// [`prepare_fragment`]: Connection::prepare_fragment
+  /// [`encode_fragment`]: Connection::encode_fragment
+  #[inline]
+  pub fn encode_fragment_in_place(
+    &mut self,
+    kind: FragmentKind,
+    fin: bool,
+    buf: &mut [u8],
+    payload: Range<usize>,
+  ) -> Result<Range<usize>, EncodeError> {
+    if !matches!(self.lifecycle, Lifecycle::Open) {
+      return Err(EncodeError::Closing);
+    }
+    let staged = in_place_payload(buf, &payload)?;
+    let (opcode, starting) = kind.into_parts();
+    let next = self.plan_data_send(opcode, starting, fin, staged)?;
+    let range = self.write_frame_in_place(opcode, fin, buf, payload)?;
+    self.send.message = next;
+    Ok(range)
+  }
+
+  /// A whole unfragmented **binary** message framed **in place** inside `buf`
+  /// with zero payload copy: the single-buffer twin of [`prepare_binary`] and
+  /// [`encode_binary`].
+  ///
+  /// Equivalent to
+  /// `encode_fragment_in_place(FragmentKind::BinaryStart, true, buf, payload)`.
+  /// See [`encode_fragment_in_place`] for headroom sizing, what the returned
+  /// range covers, what a client must keep, and the errors, each of which
+  /// leaves `buf`, the masking-key RNG and the fragmentation state as they
+  /// were.
+  ///
+  /// [`prepare_binary`]: Connection::prepare_binary
+  /// [`encode_binary`]: Connection::encode_binary
+  /// [`encode_fragment_in_place`]: Connection::encode_fragment_in_place
+  #[inline]
+  pub fn encode_binary_in_place(
+    &mut self,
+    buf: &mut [u8],
+    payload: Range<usize>,
+  ) -> Result<Range<usize>, EncodeError> {
+    self.encode_fragment_in_place(FragmentKind::BinaryStart, true, buf, payload)
+  }
+
+  /// A whole unfragmented **text** message framed **in place** inside `buf`
+  /// with zero payload copy: the single-buffer twin of [`prepare_text`] and
+  /// [`encode_text`].
+  ///
+  /// Equivalent to
+  /// `encode_fragment_in_place(FragmentKind::TextStart, true, buf, payload)`.
+  /// Validates UTF-8 on `buf[payload]` (RFC 6455 §8.1) before writing the
+  /// header or masking; on rejection `buf` is left byte-identical. See
+  /// [`encode_fragment_in_place`] for headroom sizing, what the returned range
+  /// covers, what a client must keep, and the other errors.
+  ///
+  /// [`prepare_text`]: Connection::prepare_text
+  /// [`encode_text`]: Connection::encode_text
+  /// [`encode_fragment_in_place`]: Connection::encode_fragment_in_place
+  #[inline]
+  pub fn encode_text_in_place(
+    &mut self,
+    buf: &mut [u8],
+    payload: Range<usize>,
+  ) -> Result<Range<usize>, EncodeError> {
+    self.encode_fragment_in_place(FragmentKind::TextStart, true, buf, payload)
+  }
+
   /// Encodes a ping with an application payload (≤ 125 bytes).
   pub fn encode_ping(&mut self, payload: &[u8], out: &mut [u8]) -> Result<usize, EncodeError> {
     self.encode_control(Opcode::Ping, payload, out)
@@ -427,40 +628,42 @@ where
     self.encode_control(Opcode::Pong, payload, out)
   }
 
-  /// Starts the close handshake from this side: validates and queues the
-  /// close frame for [`poll_transmit`](Connection::poll_transmit) and stops
-  /// further data sends. The reason is capped at 123 bytes (truncate at a
-  /// char boundary before calling, or it is rejected).
+  /// Encodes a ping with an application payload (≤ 125 bytes) **in place**
+  /// inside `buf`: the payload is `buf[payload]`, and `buf[..payload.start]`
+  /// provides headroom (at least 2 bytes for servers, 6 bytes for clients).
   ///
-  /// **The close is not the last frame this side sends.** A Ping that arrives
-  /// between this call and the peer's Close is still answered: §5.5.2 (line
-  /// 2042 of `.rfc-cache/rfc6455.txt`) makes the Pong a MUST "unless it already
-  /// received a Close frame", and a Close this endpoint SENT is not one it
-  /// received. That echo drains from
-  /// [`poll_transmit`](Connection::poll_transmit) **behind** this close, because
-  /// it was queued behind it — a Ping arriving after `close()` cannot overtake
-  /// the Close, which is what stops a peer starving it. A pong already owed when
-  /// this is called goes first, for the same queue-time reason. The caller may
-  /// also answer by hand with [`encode_pong`](Connection::encode_pong), which
-  /// works in this state.
+  /// Returns the contiguous wire-frame byte range `start..payload.end`; bytes
+  /// from `payload.end` on are never read, changed or sent. Allowed
+  /// mid-fragmentation and in `CloseSent`, refused with [`EncodeError::Closing`]
+  /// once terminal. The range errors, and what a client must keep, are
+  /// [`encode_fragment_in_place`](Connection::encode_fragment_in_place)'s. On
+  /// any error, `buf` and the masking-key RNG are untouched.
+  #[inline]
+  pub fn encode_ping_in_place(
+    &mut self,
+    buf: &mut [u8],
+    payload: Range<usize>,
+  ) -> Result<Range<usize>, EncodeError> {
+    self.encode_control_in_place(Opcode::Ping, buf, payload)
+  }
+
+  /// Encodes an unsolicited pong (§5.5.3 allows them; ≤ 125 bytes) **in place**
+  /// inside `buf`: the payload is `buf[payload]`, and `buf[..payload.start]`
+  /// provides headroom (at least 2 bytes for servers, 6 bytes for clients).
   ///
-  /// Data sends do stop here, and that half IS §5.5.1's (line 2002): "The
-  /// application MUST NOT send any more data frames after sending a Close
-  /// frame."
-  pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), EncodeError> {
-    if !matches!(self.lifecycle, Lifecycle::Open) {
-      return Err(EncodeError::Closing);
-    }
-    if !code.is_valid_on_wire() {
-      return Err(EncodeError::InvalidCloseCode);
-    }
-    if reason.len() > MAX_CONTROL_PAYLOAD.saturating_sub(2) {
-      return Err(EncodeError::ReasonTooLong);
-    }
-    let queued_behind = self.recv.queued_pongs();
-    self.send.queue_close(code, reason, queued_behind);
-    self.lifecycle = Lifecycle::CloseSent;
-    Ok(())
+  /// Returns the contiguous wire-frame byte range `start..payload.end`; bytes
+  /// from `payload.end` on are never read, changed or sent. Allowed
+  /// mid-fragmentation and in `CloseSent`, refused with [`EncodeError::Closing`]
+  /// once terminal. The range errors, and what a client must keep, are
+  /// [`encode_fragment_in_place`](Connection::encode_fragment_in_place)'s. On
+  /// any error, `buf` and the masking-key RNG are untouched.
+  #[inline]
+  pub fn encode_pong_in_place(
+    &mut self,
+    buf: &mut [u8],
+    payload: Range<usize>,
+  ) -> Result<Range<usize>, EncodeError> {
+    self.encode_control_in_place(Opcode::Pong, buf, payload)
   }
 
   /// Drains one queued protocol frame (owed pong → close → keepalive ping) into
@@ -619,6 +822,223 @@ where
     Ok(None)
   }
 
+  fn encode_data(
+    &mut self,
+    opcode: Opcode,
+    starting: bool,
+    fin: bool,
+    payload: &[u8],
+    out: &mut [u8],
+  ) -> Result<usize, EncodeError> {
+    let next = self.plan_data_send(opcode, starting, fin, payload)?;
+    let n = self.write_frame(opcode, fin, false, payload, out)?;
+    self.send.message = next;
+    Ok(n)
+  }
+
+  fn encode_control(
+    &mut self,
+    opcode: Opcode,
+    payload: &[u8],
+    out: &mut [u8],
+  ) -> Result<usize, EncodeError> {
+    // TERMINAL, not "not Open". A control frame after our own Close is
+    // permitted — §5.5.1 (line 2002) bans further *data* frames only — and
+    // refusing one in `CloseSent` made this crate's own documented workaround
+    // impossible: the caller was told to answer a post-close Ping with
+    // `encode_pong` and then handed `EncodeError::Closing` when it tried.
+    // §5.5.2 (line 2043) keeps the Pong owed until a Close is RECEIVED, and
+    // §5.5.2 (line 2047) lets an endpoint send a Ping "any time after the
+    // connection is established and before the connection is closed" — which
+    // §7.1.4 makes the TCP close, not our Close frame.
+    if matches!(self.lifecycle, Lifecycle::Terminal) {
+      return Err(EncodeError::Closing);
+    }
+    if payload.len() > MAX_CONTROL_PAYLOAD {
+      return Err(EncodeError::ControlTooLong);
+    }
+    self.write_frame(opcode, true, false, payload, out)
+  }
+
+  /// Serializes one frame: header + (masked) payload copy.
+  fn write_frame(
+    &mut self,
+    opcode: Opcode,
+    fin: bool,
+    rsv1: bool,
+    payload: &[u8],
+    out: &mut [u8],
+  ) -> Result<usize, EncodeError> {
+    let key = self.role.next_mask();
+    let header = FrameHeader::new(opcode, u64::try_from(payload.len()).unwrap_or(u64::MAX))
+      .with_fin(fin)
+      .with_rsv1(rsv1)
+      .with_mask(key);
+    let header_len = header.header_len();
+    let total = header_len.saturating_add(payload.len());
+    let Some(dst) = out.get_mut(..total) else {
+      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        total,
+        out.len(),
+      )));
+    };
+    let (head, body) = dst.split_at_mut(header_len);
+    match header.encode(head) {
+      Ok(_) => {}
+      Err(_) => {
+        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+          total,
+          out.len(),
+        )));
+      }
+    }
+    for (d, s) in body.iter_mut().zip(payload) {
+      *d = *s;
+    }
+    if let Some(k) = key {
+      mask(body, k, 0);
+    }
+    Ok(total)
+  }
+
+  #[inline]
+  fn encode_control_in_place(
+    &mut self,
+    opcode: Opcode,
+    buf: &mut [u8],
+    payload: Range<usize>,
+  ) -> Result<Range<usize>, EncodeError> {
+    if matches!(self.lifecycle, Lifecycle::Terminal) {
+      return Err(EncodeError::Closing);
+    }
+    if in_place_payload(buf, &payload)?.len() > MAX_CONTROL_PAYLOAD {
+      return Err(EncodeError::ControlTooLong);
+    }
+    self.write_frame_in_place(opcode, true, buf, payload)
+  }
+
+  /// Writes one uncompressed frame header directly ahead of `buf[payload]`
+  /// and, for clients, masks `buf[payload]` in place. Returns
+  /// `start..payload.end`, and touches no byte outside it.
+  ///
+  /// All fallible checks (the range, the headroom, and the §5.2 63-bit length
+  /// cap) and the slicing complete before `self.role.next_mask()` is drawn or
+  /// any byte of `buf` is modified.
+  #[inline]
+  fn write_frame_in_place(
+    &mut self,
+    opcode: Opcode,
+    fin: bool,
+    buf: &mut [u8],
+    payload: Range<usize>,
+  ) -> Result<Range<usize>, EncodeError> {
+    let payload_len = in_place_payload(buf, &payload)?.len();
+    let header_len = Self::frame_header_len(payload_len);
+    let Some(start) = payload.start.checked_sub(header_len) else {
+      return Err(EncodeError::HeadroomTooSmall(HeadroomTooSmallDetail::new(
+        header_len,
+        payload.start,
+      )));
+    };
+    let payload_len_u64 = u64::try_from(payload_len).unwrap_or(u64::MAX);
+    // Reject lengths above RFC 6455 §5.2's 63-bit cap before drawing a mask key.
+    if payload_len_u64 & 0x8000_0000_0000_0000 != 0 {
+      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        usize::MAX,
+        buf.len(),
+      )));
+    }
+    let buf_len = buf.len();
+    let Some(frame) = buf.get_mut(start..payload.end) else {
+      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+        payload.end,
+        buf_len,
+      )));
+    };
+    let Some((head_slot, body)) = frame.split_at_mut_checked(header_len) else {
+      return Err(EncodeError::HeadroomTooSmall(HeadroomTooSmallDetail::new(
+        header_len,
+        payload.start,
+      )));
+    };
+
+    let key = self.role.next_mask();
+    let header = FrameHeader::new(opcode, payload_len_u64)
+      .with_fin(fin)
+      .with_mask(key);
+    // `head_slot` is exactly `header_len` long, and `header_len` is this
+    // header's length: `Role` is sealed, and its two impls agree on
+    // `EXPECT_MASKED_INBOUND` and `next_mask`. So this arm is not reached.
+    if header.encode(head_slot).is_err() {
+      return Err(EncodeError::HeadroomTooSmall(HeadroomTooSmallDetail::new(
+        header_len,
+        payload.start,
+      )));
+    }
+    if let Some(k) = key {
+      mask(body, k, 0);
+    }
+    Ok(start..payload.end)
+  }
+}
+
+/// `buf[payload]`, the payload an in-place encoder was handed, after the two
+/// checks every in-place encoder makes of its range: it must not start after it
+/// ends, and it must end within `buf`.
+#[inline]
+fn in_place_payload<'b>(buf: &'b [u8], payload: &Range<usize>) -> Result<&'b [u8], EncodeError> {
+  if payload.start > payload.end {
+    return Err(EncodeError::InvalidPayloadRange);
+  }
+  let Some(staged) = buf.get(payload.start..payload.end) else {
+    return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
+      payload.end,
+      buf.len(),
+    )));
+  };
+  Ok(staged)
+}
+
+impl<I, Ro> Connection<I, Ro>
+where
+  I: Instant,
+{
+  /// Starts the close handshake from this side: validates and queues the
+  /// close frame for [`poll_transmit`](Connection::poll_transmit) and stops
+  /// further data sends. The reason is capped at 123 bytes (truncate at a
+  /// char boundary before calling, or it is rejected).
+  ///
+  /// **The close is not the last frame this side sends.** A Ping that arrives
+  /// between this call and the peer's Close is still answered: §5.5.2 (line
+  /// 2042 of `.rfc-cache/rfc6455.txt`) makes the Pong a MUST "unless it already
+  /// received a Close frame", and a Close this endpoint SENT is not one it
+  /// received. That echo drains from
+  /// [`poll_transmit`](Connection::poll_transmit) **behind** this close, because
+  /// it was queued behind it — a Ping arriving after `close()` cannot overtake
+  /// the Close, which is what stops a peer starving it. A pong already owed when
+  /// this is called goes first, for the same queue-time reason. The caller may
+  /// also answer by hand with [`encode_pong`](Connection::encode_pong), which
+  /// works in this state.
+  ///
+  /// Data sends do stop here, and that half IS §5.5.1's (line 2002): "The
+  /// application MUST NOT send any more data frames after sending a Close
+  /// frame."
+  pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), EncodeError> {
+    if !matches!(self.lifecycle, Lifecycle::Open) {
+      return Err(EncodeError::Closing);
+    }
+    if !code.is_valid_on_wire() {
+      return Err(EncodeError::InvalidCloseCode);
+    }
+    if reason.len() > MAX_CONTROL_PAYLOAD.saturating_sub(2) {
+      return Err(EncodeError::ReasonTooLong);
+    }
+    let queued_behind = self.recv.queued_pongs();
+    self.send.queue_close(code, reason, queued_behind);
+    self.lifecycle = Lifecycle::CloseSent;
+    Ok(())
+  }
+
   /// Lifecycle + fragmentation-sequencing check WITHOUT payload validation.
   /// Used by the compressed-send path, whose payload bytes are a DEFLATE stream
   /// (validated post-inflation on the receive side), never raw UTF-8 — hence
@@ -708,85 +1128,6 @@ where
       return Err(EncodeError::InvalidUtf8);
     }
     Ok(())
-  }
-
-  fn encode_data(
-    &mut self,
-    opcode: Opcode,
-    starting: bool,
-    fin: bool,
-    payload: &[u8],
-    out: &mut [u8],
-  ) -> Result<usize, EncodeError> {
-    let next = self.plan_data_send(opcode, starting, fin, payload)?;
-    let n = self.write_frame(opcode, fin, false, payload, out)?;
-    self.send.message = next;
-    Ok(n)
-  }
-
-  fn encode_control(
-    &mut self,
-    opcode: Opcode,
-    payload: &[u8],
-    out: &mut [u8],
-  ) -> Result<usize, EncodeError> {
-    // TERMINAL, not "not Open". A control frame after our own Close is
-    // permitted — §5.5.1 (line 2002) bans further *data* frames only — and
-    // refusing one in `CloseSent` made this crate's own documented workaround
-    // impossible: the caller was told to answer a post-close Ping with
-    // `encode_pong` and then handed `EncodeError::Closing` when it tried.
-    // §5.5.2 (line 2043) keeps the Pong owed until a Close is RECEIVED, and
-    // §5.5.2 (line 2047) lets an endpoint send a Ping "any time after the
-    // connection is established and before the connection is closed" — which
-    // §7.1.4 makes the TCP close, not our Close frame.
-    if matches!(self.lifecycle, Lifecycle::Terminal) {
-      return Err(EncodeError::Closing);
-    }
-    if payload.len() > MAX_CONTROL_PAYLOAD {
-      return Err(EncodeError::ControlTooLong);
-    }
-    self.write_frame(opcode, true, false, payload, out)
-  }
-
-  /// Serializes one frame: header + (masked) payload copy.
-  fn write_frame(
-    &mut self,
-    opcode: Opcode,
-    fin: bool,
-    rsv1: bool,
-    payload: &[u8],
-    out: &mut [u8],
-  ) -> Result<usize, EncodeError> {
-    let key = self.role.next_mask();
-    let header = FrameHeader::new(opcode, u64::try_from(payload.len()).unwrap_or(u64::MAX))
-      .with_fin(fin)
-      .with_rsv1(rsv1)
-      .with_mask(key);
-    let header_len = header.header_len();
-    let total = header_len.saturating_add(payload.len());
-    let Some(dst) = out.get_mut(..total) else {
-      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-        total,
-        out.len(),
-      )));
-    };
-    let (head, body) = dst.split_at_mut(header_len);
-    match header.encode(head) {
-      Ok(_) => {}
-      Err(_) => {
-        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          total,
-          out.len(),
-        )));
-      }
-    }
-    for (d, s) in body.iter_mut().zip(payload) {
-      *d = *s;
-    }
-    if let Some(k) = key {
-      mask(body, k, 0);
-    }
-    Ok(total)
   }
 }
 
@@ -1557,6 +1898,80 @@ mod deflate_tests {
       );
     }
   }
+
+  #[test]
+  fn in_place_send_emits_uncompressed_rsv1_zero_and_shares_fragmentation_state() {
+    use crate::constants::MAX_FRAME_HEADER;
+
+    let mut srv = deflate_server(default_params());
+    let mut cli = deflate_client(default_params());
+
+    // Starting a fragmented plain message in place blocks compressed sends
+    // until the final continuation completes.
+    let mut part1 = vec![0u8; MAX_FRAME_HEADER + 5];
+    part1[MAX_FRAME_HEADER..].copy_from_slice(b"hello");
+    let part1_end = part1.len();
+    let r1 = srv
+      .encode_fragment_in_place(
+        FragmentKind::TextStart,
+        false,
+        &mut part1,
+        MAX_FRAME_HEADER..part1_end,
+      )
+      .unwrap();
+    let Decoded::Complete(d1) = FrameHeader::decode(&part1[r1.clone()]).unwrap() else {
+      panic!("complete header");
+    };
+    assert!(!d1.header().rsv1());
+
+    let mut comp_out = vec![0u8; 256];
+    assert!(matches!(
+      srv.encode_text_compressed("blocked", &mut comp_out),
+      Err(EncodeError::FragmentSequence)
+    ));
+    assert!(matches!(
+      srv.encode_binary_compressed(b"blocked", &mut comp_out),
+      Err(EncodeError::FragmentSequence)
+    ));
+
+    let mut part2 = vec![0u8; MAX_FRAME_HEADER + 6];
+    part2[MAX_FRAME_HEADER..].copy_from_slice(b" world");
+    let part2_end = part2.len();
+    let r2 = srv
+      .encode_fragment_in_place(
+        FragmentKind::Continue,
+        true,
+        &mut part2,
+        MAX_FRAME_HEADER..part2_end,
+      )
+      .unwrap();
+
+    // Once Idle again, compressed sends succeed on the same connection.
+    let comp_len = srv
+      .encode_text_compressed("compressed after in-place", &mut comp_out)
+      .unwrap();
+
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&part1[r1]);
+    wire.extend_from_slice(&part2[r2]);
+    wire.extend_from_slice(&comp_out[..comp_len]);
+
+    let evs = {
+      let mut ev = cli.handle(TestInstant(0), &mut wire).unwrap();
+      fold(drain_events(&mut ev))
+    };
+    assert_eq!(
+      evs,
+      vec![
+        DrainEv::Start(MessageKind::Text),
+        DrainEv::Text("hello world".to_string()),
+        DrainEv::End,
+        DrainEv::Start(MessageKind::Text),
+        DrainEv::Text("compressed after in-place".to_string()),
+        DrainEv::End,
+      ]
+    );
+  }
 }
 
 /// Bare-tier regressions — the ONLY tests `cargo test -p websocket-proto
@@ -1662,6 +2077,43 @@ mod bare_tests {
       "poll 2 is the surviving pong, behind the close it was queued after"
     );
     assert!(conn.poll_transmit(Tick(0), &mut out).unwrap().is_none());
+  }
+
+  #[test]
+  fn in_place_encoders_work_on_bare_no_alloc_tier() {
+    use crate::{
+      connection::role::{Client, tests::Counter},
+      constants::MAX_FRAME_HEADER,
+    };
+
+    let mut srv = server();
+    let mut buf = [0xAAu8; MAX_FRAME_HEADER + 5];
+    buf[MAX_FRAME_HEADER..].copy_from_slice(b"Hello");
+    let buf_end = buf.len();
+    let range = srv
+      .encode_text_in_place(&mut buf, MAX_FRAME_HEADER..buf_end)
+      .unwrap();
+    assert_eq!(range, 12..19);
+    assert_eq!(&buf[..12], &[0xAAu8; 12]);
+    assert_eq!(&buf[range], &[0x81, 0x05, b'H', b'e', b'l', b'l', b'o']);
+
+    let mut cli: Connection<Tick, Client<Counter>> = Connection::new(
+      &Negotiated::none(),
+      ConnectionConfig::default(),
+      Client::new(Counter(1)),
+      Tick(0),
+    );
+    let mut ping_buf = [0x55u8; MAX_FRAME_HEADER + 2];
+    ping_buf[MAX_FRAME_HEADER..].copy_from_slice(b"ok");
+    let ping_buf_end = ping_buf.len();
+    let ping_range = cli
+      .encode_ping_in_place(&mut ping_buf, MAX_FRAME_HEADER..ping_buf_end)
+      .unwrap();
+    assert_eq!(
+      ping_range.len(),
+      Connection::<Tick, Client<Counter>>::frame_header_len(2) + 2
+    );
+    assert_eq!(&ping_buf[..ping_range.start], &[0x55u8; 8]);
   }
 }
 
@@ -2690,5 +3142,740 @@ mod tests {
       Some(b"p099".as_slice()),
       "the newest ping's echo must survive the shed"
     );
+  }
+
+  /// Exclusion (#14): `poll_transmit` drains an armed keepalive `pending_ping`
+  /// only while `Lifecycle::Open`; once `close()` or a peer Close moves the
+  /// connection out of `Open`, a previously armed keepalive ping is suppressed.
+  #[test]
+  fn armed_keepalive_ping_is_suppressed_after_close_and_terminal() {
+    use crate::frame::{Opcode, encode_close_payload, mask as apply_mask};
+    use core::time::Duration;
+
+    let config = ConnectionConfig::new().with_keepalive(Some(Duration::from_secs(5)));
+
+    // Case A: keepalive armed, then local `close()` before `poll_transmit`.
+    let mut conn: Connection<TestInstant, Server> =
+      Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    assert!(
+      conn
+        .handle_timeout(TestInstant(5_000_000))
+        .unwrap()
+        .is_none()
+    );
+    conn.close(CloseCode::Normal, "").unwrap();
+    let mut out = [0u8; 32];
+    let n = conn
+      .poll_transmit(TestInstant(5_000_000), &mut out)
+      .unwrap()
+      .expect("our close drains");
+    assert_eq!(out[0], 0x88);
+    let _ = n;
+    assert!(
+      conn
+        .poll_transmit(TestInstant(5_000_000), &mut out)
+        .unwrap()
+        .is_none(),
+      "armed keepalive ping must not drain after local close"
+    );
+
+    // Case B: keepalive armed, then peer Close arrives before `poll_transmit`.
+    let mut conn: Connection<TestInstant, Server> =
+      Connection::new(&Negotiated::none(), config, Server::new(), TestInstant(0));
+    assert!(
+      conn
+        .handle_timeout(TestInstant(5_000_000))
+        .unwrap()
+        .is_none()
+    );
+    let key = [1, 2, 3, 4];
+    let mut payload = [0u8; 4];
+    let pn = encode_close_payload(CloseCode::Normal, "", &mut payload).unwrap();
+    let h = FrameHeader::new(Opcode::Close, pn as u64).with_mask(Some(key));
+    let mut peer_close = vec![0u8; h.header_len() + pn];
+    let hn = h.encode(&mut peer_close).unwrap();
+    peer_close[hn..].copy_from_slice(&payload[..pn]);
+    apply_mask(&mut peer_close[hn..], key, 0);
+    {
+      let mut ev = conn
+        .handle(TestInstant(5_000_000), &mut peer_close)
+        .unwrap();
+      while ev.next().is_some() {}
+    }
+    assert!(conn.is_terminal());
+    let n = conn
+      .poll_transmit(TestInstant(5_000_000), &mut out)
+      .unwrap()
+      .expect("close echo drains");
+    assert_eq!(out[0], 0x88);
+    let _ = n;
+    assert!(
+      conn
+        .poll_transmit(TestInstant(5_000_000), &mut out)
+        .unwrap()
+        .is_none(),
+      "armed keepalive ping must not drain after peer close"
+    );
+  }
+
+  /// Exclusion (#14): mid-fragmentation (`InText` and `InBinary`), control
+  /// frames (`encode_ping`, `encode_pong`) and `close()` are excluded from the
+  /// fragmentation-sequence ban (RFC 6455 §5.4, §5.5, §5.5.1).
+  #[test]
+  fn control_frames_and_close_are_allowed_mid_fragmentation() {
+    let mut out = [0u8; 64];
+
+    for kind in [FragmentKind::TextStart, FragmentKind::BinaryStart] {
+      // Interleaving both Ping and Pong mid-fragmentation keeps the message alive.
+      let mut conn = server();
+      conn
+        .encode_fragment(kind, false, b"head", &mut out)
+        .unwrap();
+      let pn = conn.encode_ping(b"pi", &mut out).unwrap();
+      assert_eq!(&out[..pn], &[0x89, 0x02, b'p', b'i']);
+      let pn = conn.encode_pong(b"po", &mut out).unwrap();
+      assert_eq!(&out[..pn], &[0x8A, 0x02, b'p', b'o']);
+      conn
+        .encode_fragment(FragmentKind::Continue, true, b"tail", &mut out)
+        .expect("control frames must not disrupt fragmentation state");
+
+      // Starting a Close handshake mid-fragmentation is permitted, and blocks
+      // subsequent continuation data frames with `Closing`.
+      let mut conn = server();
+      conn
+        .encode_fragment(kind, false, b"head", &mut out)
+        .unwrap();
+      conn
+        .close(CloseCode::Normal, "bye")
+        .expect("close is allowed mid-fragmentation");
+      assert!(matches!(
+        conn.encode_fragment(FragmentKind::Continue, true, b"tail", &mut out),
+        Err(EncodeError::Closing)
+      ));
+    }
+  }
+
+  #[test]
+  fn frame_header_len_matches_rfc6455_boundaries_without_instant_bound() {
+    struct NotAnInstant;
+
+    let cases = [
+      (0usize, 2usize, 6usize),
+      (1, 2, 6),
+      (125, 2, 6),
+      (126, 4, 8),
+      (65_535, 4, 8),
+      (65_536, 10, 14),
+      (1_000_000, 10, 14),
+    ];
+    for (len, srv_expected, cli_expected) in cases {
+      let srv_len = Connection::<NotAnInstant, Server>::frame_header_len(len);
+      let cli_len = Connection::<NotAnInstant, Client<CountingRng>>::frame_header_len(len);
+      assert_eq!(srv_len, srv_expected, "server len={len}");
+      assert_eq!(cli_len, cli_expected, "client len={len}");
+      assert_eq!(
+        srv_len,
+        FrameHeader::new(crate::frame::Opcode::Binary, len as u64).header_len()
+      );
+      assert_eq!(
+        cli_len,
+        FrameHeader::new(crate::frame::Opcode::Binary, len as u64)
+          .with_mask(Some([1, 2, 3, 4]))
+          .header_len()
+      );
+    }
+  }
+
+  #[test]
+  fn in_place_binary_and_text_match_encode_byte_for_byte_across_length_boundaries() {
+    use crate::constants::MAX_FRAME_HEADER;
+
+    const SENTINEL: u8 = 0xA5;
+
+    for (len, offsets) in [
+      (0usize, &[0usize, MAX_FRAME_HEADER, 64][..]),
+      (1, &[0, MAX_FRAME_HEADER, 64]),
+      (125, &[0, MAX_FRAME_HEADER, 64]),
+      (126, &[0, MAX_FRAME_HEADER, 64]),
+      (256, &[0, MAX_FRAME_HEADER, 64]),
+      (65_535, &[MAX_FRAME_HEADER]),
+      (65_536, &[0, MAX_FRAME_HEADER]),
+    ] {
+      let bin_payload: Vec<u8> = (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+        .collect();
+      let text_payload: String = (0..len)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+
+      for &offset_spec in offsets {
+        // Server: binary + text.
+        let srv_offset = if offset_spec == 0 {
+          Connection::<TestInstant, Server>::frame_header_len(len)
+        } else {
+          offset_spec
+        };
+        let mut srv_ip = server();
+        let mut srv_ref = server();
+        let mut ref_out = vec![0u8; len + MAX_FRAME_HEADER];
+
+        let ref_n = srv_ref.encode_binary(&bin_payload, &mut ref_out).unwrap();
+        let mut buf = vec![SENTINEL; srv_offset + len];
+        buf[srv_offset..].copy_from_slice(&bin_payload);
+        let buf_end = buf.len();
+        let range = srv_ip
+          .encode_binary_in_place(&mut buf, srv_offset..buf_end)
+          .unwrap();
+        assert_eq!(range.end, buf.len());
+        assert_eq!(&buf[range.clone()], &ref_out[..ref_n]);
+        assert!(buf[..range.start].iter().all(|&b| b == SENTINEL));
+
+        let ref_n = srv_ref.encode_text(&text_payload, &mut ref_out).unwrap();
+        let mut buf = vec![SENTINEL; srv_offset + len];
+        buf[srv_offset..].copy_from_slice(text_payload.as_bytes());
+        let buf_end = buf.len();
+        let range = srv_ip
+          .encode_text_in_place(&mut buf, srv_offset..buf_end)
+          .unwrap();
+        assert_eq!(range.end, buf.len());
+        assert_eq!(&buf[range.clone()], &ref_out[..ref_n]);
+        assert!(buf[..range.start].iter().all(|&b| b == SENTINEL));
+
+        // Client: binary + text with identical seeded RNG.
+        let cli_offset = if offset_spec == 0 {
+          Connection::<TestInstant, Client<CountingRng>>::frame_header_len(len)
+        } else {
+          offset_spec
+        };
+        let mut cli_ip = client();
+        let mut cli_ref = client();
+
+        let ref_n = cli_ref.encode_binary(&bin_payload, &mut ref_out).unwrap();
+        let mut buf = vec![SENTINEL; cli_offset + len];
+        buf[cli_offset..].copy_from_slice(&bin_payload);
+        let buf_end = buf.len();
+        let range = cli_ip
+          .encode_binary_in_place(&mut buf, cli_offset..buf_end)
+          .unwrap();
+        assert_eq!(range.end, buf.len());
+        assert_eq!(&buf[range.clone()], &ref_out[..ref_n]);
+        assert!(buf[..range.start].iter().all(|&b| b == SENTINEL));
+
+        let ref_n = cli_ref.encode_text(&text_payload, &mut ref_out).unwrap();
+        let mut buf = vec![SENTINEL; cli_offset + len];
+        buf[cli_offset..].copy_from_slice(text_payload.as_bytes());
+        let buf_end = buf.len();
+        let range = cli_ip
+          .encode_text_in_place(&mut buf, cli_offset..buf_end)
+          .unwrap();
+        assert_eq!(range.end, buf.len());
+        assert_eq!(&buf[range.clone()], &ref_out[..ref_n]);
+        assert!(buf[..range.start].iter().all(|&b| b == SENTINEL));
+      }
+    }
+  }
+
+  #[test]
+  fn in_place_errors_are_transactional_leaving_buf_rng_and_state_untouched() {
+    use crate::constants::MAX_FRAME_HEADER;
+
+    let mut conn = client();
+
+    // 1. payload.end > buf.len() -> BufferTooSmall(payload.end, buf.len()),
+    // and payload.start > payload.end -> InvalidPayloadRange, on the data and
+    // the control path alike.
+    let mut small = [0x11u8, 0x22, 0x33];
+    let snap = small;
+    let err = conn.encode_binary_in_place(&mut small, 10..10).unwrap_err();
+    assert_eq!(
+      err,
+      EncodeError::BufferTooSmall(BufferTooSmallDetail::new(10, 3))
+    );
+    assert_eq!(small, snap);
+
+    let err = conn.encode_ping_in_place(&mut small, 1..4).unwrap_err();
+    assert_eq!(
+      err,
+      EncodeError::BufferTooSmall(BufferTooSmallDetail::new(4, 3))
+    );
+    assert_eq!(small, snap);
+
+    // Written as a struct so no lint reads it as a mistake: it is the input.
+    let inverted = Range { start: 2, end: 1 };
+    let err = conn
+      .encode_binary_in_place(&mut small, inverted.clone())
+      .unwrap_err();
+    assert_eq!(err, EncodeError::InvalidPayloadRange);
+    assert_eq!(small, snap);
+    let err = conn
+      .encode_pong_in_place(&mut small, inverted.clone())
+      .unwrap_err();
+    assert_eq!(err, EncodeError::InvalidPayloadRange);
+    assert_eq!(small, snap);
+    // An inverted range that also ends past the buffer is reported as inverted.
+    let inverted_and_long = Range { start: 9, end: 5 };
+    assert_eq!(
+      conn
+        .encode_text_in_place(&mut small, inverted_and_long)
+        .unwrap_err(),
+      EncodeError::InvalidPayloadRange
+    );
+    assert_eq!(small, snap);
+
+    // 2. Insufficient headroom across short (6B), 16-bit (8B), and 64-bit
+    // (14B) client tiers: HeadroomTooSmall(header_len, payload.start), with
+    // and without bytes behind the payload.
+    for (payload_len, header_len) in [(5usize, 6usize), (126, 8), (65_536, 14)] {
+      let short_offset = header_len - 1;
+      for trailing in [0usize, 7] {
+        let mut buf = vec![0x7Au8; short_offset + payload_len + trailing];
+        let snap = buf.clone();
+        let err = conn
+          .encode_binary_in_place(&mut buf, short_offset..short_offset + payload_len)
+          .unwrap_err();
+        assert_eq!(
+          err,
+          EncodeError::HeadroomTooSmall(HeadroomTooSmallDetail::new(header_len, short_offset))
+        );
+        assert_eq!(buf, snap);
+      }
+    }
+
+    // 3. Invalid UTF-8 and truncated multibyte with fin=true.
+    let mut invalid_utf8 = vec![0x33u8; MAX_FRAME_HEADER + 2];
+    invalid_utf8[MAX_FRAME_HEADER..].copy_from_slice(&[0xFF, 0xFE]);
+    let snap = invalid_utf8.clone();
+    let invalid_utf8_end = invalid_utf8.len();
+    assert_eq!(
+      conn
+        .encode_text_in_place(&mut invalid_utf8, MAX_FRAME_HEADER..invalid_utf8_end)
+        .unwrap_err(),
+      EncodeError::InvalidUtf8
+    );
+    assert_eq!(invalid_utf8, snap);
+
+    let mut truncated_utf8 = vec![0x44u8; MAX_FRAME_HEADER + 2];
+    truncated_utf8[MAX_FRAME_HEADER..].copy_from_slice(&[0xE2, 0x82]);
+    let snap = truncated_utf8.clone();
+    let truncated_utf8_end = truncated_utf8.len();
+    assert_eq!(
+      conn
+        .encode_text_in_place(&mut truncated_utf8, MAX_FRAME_HEADER..truncated_utf8_end)
+        .unwrap_err(),
+      EncodeError::InvalidUtf8
+    );
+    assert_eq!(truncated_utf8, snap);
+
+    // 4. FragmentSequence (Continue while Idle).
+    let mut cont = vec![0x55u8; MAX_FRAME_HEADER + 3];
+    cont[MAX_FRAME_HEADER..].copy_from_slice(b"abc");
+    let snap = cont.clone();
+    let cont_end = cont.len();
+    assert_eq!(
+      conn
+        .encode_fragment_in_place(
+          FragmentKind::Continue,
+          true,
+          &mut cont,
+          MAX_FRAME_HEADER..cont_end
+        )
+        .unwrap_err(),
+      EncodeError::FragmentSequence
+    );
+    assert_eq!(cont, snap);
+
+    // 5. ControlTooLong (126 B ping/pong) and insufficient control headroom (5 B for client).
+    let mut big_ping = vec![0x66u8; MAX_FRAME_HEADER + 126];
+    let snap = big_ping.clone();
+    let big_ping_end = big_ping.len();
+    assert_eq!(
+      conn
+        .encode_ping_in_place(&mut big_ping, MAX_FRAME_HEADER..big_ping_end)
+        .unwrap_err(),
+      EncodeError::ControlTooLong
+    );
+    assert_eq!(big_ping, snap);
+
+    let mut tight_pong = vec![0x77u8; 5 + 2];
+    let snap = tight_pong.clone();
+    let err = conn
+      .encode_pong_in_place(&mut tight_pong, 5..7)
+      .unwrap_err();
+    let detail = err
+      .try_unwrap_headroom_too_small_ref()
+      .expect("HeadroomTooSmall variant");
+    assert_eq!(detail.needed(), 6);
+    assert_eq!(detail.have(), 5);
+    assert_eq!(
+      err.to_string(),
+      "headroom too small: the frame header needs 6 bytes before the payload, had 5"
+    );
+    assert_eq!(
+      EncodeError::InvalidPayloadRange.to_string(),
+      "payload range starts after it ends"
+    );
+    assert_eq!(tight_pong, snap);
+
+    // Verify RNG never advanced across any of the rejections above: the first
+    // valid client frame must draw mask key [0, 1, 2, 3] from CountingRng(0).
+    let mut ok_buf = vec![0x99u8; MAX_FRAME_HEADER + 2];
+    ok_buf[MAX_FRAME_HEADER..].copy_from_slice(b"ok");
+    let ok_buf_end = ok_buf.len();
+    let r = conn
+      .encode_text_in_place(&mut ok_buf, MAX_FRAME_HEADER..ok_buf_end)
+      .unwrap();
+    let Decoded::Complete(d) = FrameHeader::decode(&ok_buf[r]).unwrap() else {
+      panic!("complete header");
+    };
+    assert_eq!(d.header().mask(), Some([0, 1, 2, 3]));
+
+    // 6. Closing beats BufferTooSmall even on an empty buffer for data frames,
+    // while control frames remain permitted in CloseSent and return Closing in Terminal.
+    conn.close(CloseCode::Normal, "bye").unwrap();
+    let mut empty: [u8; 0] = [];
+    assert_eq!(
+      conn
+        .encode_binary_in_place(&mut empty, MAX_FRAME_HEADER..MAX_FRAME_HEADER)
+        .unwrap_err(),
+      EncodeError::Closing
+    );
+    let mut ping_in_close_sent = vec![0u8; MAX_FRAME_HEADER + 2];
+    ping_in_close_sent[MAX_FRAME_HEADER..].copy_from_slice(b"hi");
+    let ping_in_close_sent_end = ping_in_close_sent.len();
+    assert!(
+      conn
+        .encode_ping_in_place(
+          &mut ping_in_close_sent,
+          MAX_FRAME_HEADER..ping_in_close_sent_end
+        )
+        .is_ok()
+    );
+    let mut pong_in_close_sent = vec![0u8; MAX_FRAME_HEADER + 2];
+    pong_in_close_sent[MAX_FRAME_HEADER..].copy_from_slice(b"yo");
+    let pong_in_close_sent_end = pong_in_close_sent.len();
+    assert!(
+      conn
+        .encode_pong_in_place(
+          &mut pong_in_close_sent,
+          MAX_FRAME_HEADER..pong_in_close_sent_end
+        )
+        .is_ok()
+    );
+
+    // Transition to Terminal via server Close frame -> control frames now fail with Closing.
+    let mut peer_close = [0x88u8, 0x02, 0x03, 0xE8];
+    {
+      let mut ev = conn.handle(TestInstant(0), &mut peer_close).unwrap();
+      while ev.next().is_some() {}
+    }
+    assert!(conn.is_terminal());
+    assert_eq!(
+      conn
+        .encode_ping_in_place(&mut empty, MAX_FRAME_HEADER..MAX_FRAME_HEADER)
+        .unwrap_err(),
+      EncodeError::Closing
+    );
+    assert_eq!(
+      conn
+        .encode_pong_in_place(&mut empty, MAX_FRAME_HEADER..MAX_FRAME_HEADER)
+        .unwrap_err(),
+      EncodeError::Closing
+    );
+  }
+
+  #[test]
+  fn in_place_fragmentation_utf8_and_cross_api_interoperability() {
+    use crate::{
+      connection::events::{Event, MessageKind},
+      constants::MAX_FRAME_HEADER,
+    };
+
+    // Split 4-byte emoji U+1F600 (F0 9F 98 80) across three fragments mixing
+    // encode_fragment_in_place and prepare_fragment, interleaved with in-place
+    // Ping and Pong control frames.
+    let mut cli = client();
+    let mut wire = Vec::new();
+
+    // Fragment 1 (in-place): first 2 bytes of emoji, non-fin.
+    let mut f1 = vec![0u8; MAX_FRAME_HEADER + 2];
+    f1[MAX_FRAME_HEADER..].copy_from_slice(&[0xF0, 0x9F]);
+    let f1_end = f1.len();
+    let r1 = cli
+      .encode_fragment_in_place(
+        FragmentKind::TextStart,
+        false,
+        &mut f1,
+        MAX_FRAME_HEADER..f1_end,
+      )
+      .unwrap();
+    wire.extend_from_slice(&f1[r1]);
+
+    // Starting a new message mid-fragmentation is rejected without touching buffer.
+    let mut bad_start = vec![0xCCu8; MAX_FRAME_HEADER + 1];
+    bad_start[MAX_FRAME_HEADER] = b'x';
+    let snap = bad_start.clone();
+    let bad_start_end = bad_start.len();
+    assert_eq!(
+      cli
+        .encode_text_in_place(&mut bad_start, MAX_FRAME_HEADER..bad_start_end)
+        .unwrap_err(),
+      EncodeError::FragmentSequence
+    );
+    assert_eq!(bad_start, snap);
+
+    // A continuation refused for its range or for its headroom changes
+    // neither the buffer nor the fragmentation state: the message is still
+    // open, as the fragments below show. Its one byte is the emoji's third,
+    // so the sequencing and UTF-8 checks pass and the headroom is what fails.
+    let mut bad_cont = [0xC1u8, 0x98];
+    let snap = bad_cont;
+    assert_eq!(
+      cli
+        .encode_fragment_in_place(
+          FragmentKind::Continue,
+          false,
+          &mut bad_cont,
+          Range { start: 2, end: 1 },
+        )
+        .unwrap_err(),
+      EncodeError::InvalidPayloadRange
+    );
+    assert_eq!(
+      cli
+        .encode_fragment_in_place(FragmentKind::Continue, false, &mut bad_cont, 1..2)
+        .unwrap_err(),
+      EncodeError::HeadroomTooSmall(HeadroomTooSmallDetail::new(6, 1))
+    );
+    assert_eq!(bad_cont, snap);
+
+    // Interleaved Ping & Pong in place mid-fragmentation.
+    let mut ping_buf = vec![0u8; MAX_FRAME_HEADER + 2];
+    ping_buf[MAX_FRAME_HEADER..].copy_from_slice(b"pi");
+    let ping_buf_end = ping_buf.len();
+    let rp = cli
+      .encode_ping_in_place(&mut ping_buf, MAX_FRAME_HEADER..ping_buf_end)
+      .unwrap();
+    wire.extend_from_slice(&ping_buf[rp]);
+
+    let mut pong_buf = vec![0u8; MAX_FRAME_HEADER + 2];
+    pong_buf[MAX_FRAME_HEADER..].copy_from_slice(b"po");
+    let pong_buf_end = pong_buf.len();
+    let rpo = cli
+      .encode_pong_in_place(&mut pong_buf, MAX_FRAME_HEADER..pong_buf_end)
+      .unwrap();
+    wire.extend_from_slice(&pong_buf[rpo]);
+
+    // Fragment 2 (vectored prepare_fragment): 3rd byte of emoji, non-fin.
+    let mut f2_payload = [0x98u8];
+    let f2_hdr = cli
+      .prepare_fragment(FragmentKind::Continue, false, &mut f2_payload)
+      .unwrap();
+    wire.extend_from_slice(f2_hdr.as_slice());
+    wire.extend_from_slice(&f2_payload);
+
+    // Attempting fin with incomplete UTF-8 fails without mutating state.
+    let mut bad_fin = vec![0xDDu8; MAX_FRAME_HEADER];
+    let snap = bad_fin.clone();
+    let bad_fin_end = bad_fin.len();
+    assert_eq!(
+      cli
+        .encode_fragment_in_place(
+          FragmentKind::Continue,
+          true,
+          &mut bad_fin,
+          MAX_FRAME_HEADER..bad_fin_end
+        )
+        .unwrap_err(),
+      EncodeError::InvalidUtf8
+    );
+    assert_eq!(bad_fin, snap);
+
+    // Fragment 3 (in-place): final byte of emoji, fin=true.
+    let mut f3 = vec![0u8; MAX_FRAME_HEADER + 1];
+    f3[MAX_FRAME_HEADER] = 0x80;
+    let f3_end = f3.len();
+    let r3 = cli
+      .encode_fragment_in_place(
+        FragmentKind::Continue,
+        true,
+        &mut f3,
+        MAX_FRAME_HEADER..f3_end,
+      )
+      .unwrap();
+    wire.extend_from_slice(&f3[r3]);
+
+    // Feed the combined wire stream into a Server and verify exact delivery.
+    let mut srv = server();
+    let mut kind = None;
+    let mut text = String::new();
+    let mut pings = Vec::new();
+    let mut pongs = Vec::new();
+    let mut ended = false;
+    {
+      let mut ev = srv.handle(TestInstant(0), &mut wire).unwrap();
+      while let Some(e) = ev.next() {
+        match e {
+          Event::MessageStart(s) => kind = Some(s.kind()),
+          Event::TextChunk(t) => {
+            text.push_str(t.prefix());
+            text.push_str(t.body());
+          }
+          Event::Ping(p) => pings.push(p.as_slice().to_vec()),
+          Event::Pong(p) => pongs.push(p.as_slice().to_vec()),
+          Event::MessageEnd => ended = true,
+          other => panic!("unexpected event: {other:?}"),
+        }
+      }
+    }
+    assert_eq!(kind, Some(MessageKind::Text));
+    assert_eq!(text, "😀");
+    assert_eq!(pings, vec![b"pi".to_vec()]);
+    assert_eq!(pongs, vec![b"po".to_vec()]);
+    assert!(ended);
+  }
+
+  // A fixed 4,096-byte slot that still holds an earlier message, with a short
+  // message staged at 14: the frame is the message and nothing else, and every
+  // old byte behind it stays as it was, on both roles and on the data and
+  // control paths. Only the range counts toward the control cap, and only the
+  // range is validated as UTF-8.
+  #[test]
+  fn in_place_encoders_send_only_the_payload_range_of_a_stale_slot() {
+    use crate::{connection::events::Event, constants::MAX_FRAME_HEADER};
+
+    const OLD: u8 = 0xEE;
+    const SLOT: usize = 4096;
+    let message = b"hello";
+    let payload = MAX_FRAME_HEADER..MAX_FRAME_HEADER + message.len();
+    let staged = |fill: u8| {
+      let mut slot = vec![fill; SLOT];
+      slot[payload.clone()].copy_from_slice(message);
+      slot
+    };
+
+    // Server binary: byte-identical to the copying encoder.
+    let mut slot = staged(OLD);
+    let range = server()
+      .encode_binary_in_place(&mut slot, payload.clone())
+      .unwrap();
+    assert_eq!(range.end, payload.end);
+    let mut reference = [0u8; 16];
+    let n = server().encode_binary(message, &mut reference).unwrap();
+    assert_eq!(&slot[range.clone()], &reference[..n]);
+    assert!(slot[..range.start].iter().all(|&b| b == OLD));
+    assert!(slot[payload.end..].iter().all(|&b| b == OLD));
+
+    // Client binary: masked, and the peer reads the message and nothing more.
+    let mut slot = staged(OLD);
+    let range = client()
+      .encode_binary_in_place(&mut slot, payload.clone())
+      .unwrap();
+    assert_eq!(range.end, payload.end);
+    assert!(slot[..range.start].iter().all(|&b| b == OLD));
+    assert!(slot[payload.end..].iter().all(|&b| b == OLD));
+    let mut frame = slot[range].to_vec();
+    let mut delivered = Vec::new();
+    let mut srv = server();
+    {
+      let mut ev = srv.handle(TestInstant(0), &mut frame).unwrap();
+      while let Some(e) = ev.next() {
+        if let Event::BinaryChunk(chunk) = e {
+          delivered.extend_from_slice(chunk);
+        }
+      }
+    }
+    assert_eq!(delivered, message);
+
+    // Text: the old bytes are not UTF-8, and are never read.
+    let mut slot = staged(0xFF);
+    let range = server()
+      .encode_text_in_place(&mut slot, payload.clone())
+      .unwrap();
+    assert_eq!(range, payload.start - 2..payload.end);
+    assert!(slot[payload.end..].iter().all(|&b| b == 0xFF));
+
+    // A fragment staged mid-slot.
+    let mut slot = staged(OLD);
+    let range = server()
+      .encode_fragment_in_place(FragmentKind::BinaryStart, false, &mut slot, payload.clone())
+      .unwrap();
+    assert_eq!(range, payload.start - 2..payload.end);
+    assert!(slot[payload.end..].iter().all(|&b| b == OLD));
+
+    // Ping and pong: the slot is far over 125 bytes, the range is not.
+    let mut slot = staged(OLD);
+    let range = client()
+      .encode_ping_in_place(&mut slot, payload.clone())
+      .unwrap();
+    assert_eq!(range, payload.start - 6..payload.end);
+    assert!(slot[payload.end..].iter().all(|&b| b == OLD));
+    let mut slot = staged(OLD);
+    let range = client()
+      .encode_pong_in_place(&mut slot, payload.clone())
+      .unwrap();
+    assert_eq!(range, payload.start - 6..payload.end);
+    assert!(slot[payload.end..].iter().all(|&b| b == OLD));
+  }
+
+  mod in_place_properties {
+    use super::*;
+    use crate::{connection::events::Event, constants::MAX_FRAME_HEADER};
+    use proptest::prelude::*;
+
+    proptest! {
+      #[test]
+      fn in_place_binary_matches_encode_and_round_trips(
+        payload in proptest::collection::vec(any::<u8>(), 0..300),
+        extra_headroom in 0usize..=48,
+        trailing in 0usize..=48,
+        sentinel in any::<u8>(),
+        seed in any::<u8>(),
+      ) {
+        let offset = MAX_FRAME_HEADER + extra_headroom;
+        let end = offset + payload.len();
+
+        // Client -> Server
+        let mut cli_ip = Connection::new(
+          &Negotiated::none(),
+          ConnectionConfig::default(),
+          Client::new(CountingRng(seed)),
+          TestInstant(0),
+        );
+        let mut cli_ref = Connection::new(
+          &Negotiated::none(),
+          ConnectionConfig::default(),
+          Client::new(CountingRng(seed)),
+          TestInstant(0),
+        );
+        let mut ref_out = vec![0u8; payload.len() + MAX_FRAME_HEADER];
+        let ref_n = cli_ref.encode_binary(&payload, &mut ref_out).unwrap();
+
+        let mut buf = vec![sentinel; end + trailing];
+        buf[offset..end].copy_from_slice(&payload);
+        let range = cli_ip.encode_binary_in_place(&mut buf, offset..end).unwrap();
+        prop_assert_eq!(range.end, end);
+        prop_assert_eq!(&buf[range.clone()], &ref_out[..ref_n]);
+        prop_assert!(buf[..range.start].iter().all(|&b| b == sentinel));
+        prop_assert!(buf[end..].iter().all(|&b| b == sentinel));
+
+        // Round-trip through peer Server::handle.
+        let mut srv = server();
+        let mut delivered = Vec::new();
+        let mut ended = false;
+        {
+          let mut ev = srv.handle(TestInstant(0), &mut buf[range]).unwrap();
+          while let Some(e) = ev.next() {
+            match e {
+              Event::BinaryChunk(chunk) => delivered.extend_from_slice(chunk),
+              Event::MessageEnd => ended = true,
+              Event::MessageStart(_) => {}
+              other => return Err(proptest::test_runner::TestCaseError::fail(format!("unexpected: {other:?}"))),
+            }
+          }
+        }
+        prop_assert!(ended);
+        prop_assert_eq!(delivered, payload);
+      }
+    }
   }
 }

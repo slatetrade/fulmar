@@ -8,20 +8,23 @@
 
 use super::*;
 
-/// What `read` refuses `value` with under `flavour`, or `None` when it reads
-/// it.
+/// What `read` refuses `value` with under `flavour` with default pair rules,
+/// or `None` when it reads it.
 fn refusal(value: &[u8], flavour: Flavour) -> Option<FormDataError> {
-  read(value, flavour).err()
+  read(value, flavour, false).err()
 }
 
 /// The raw view of the name `read` gives `value` under [`Flavour::Form`].
 fn name(value: &[u8]) -> Option<&[u8]> {
-  read(value, Flavour::Form).ok()?.name.map(|name| name.raw())
+  read(value, Flavour::Form, false)
+    .ok()?
+    .name
+    .map(|name| name.raw())
 }
 
 /// The filename `read` gives `value` under `flavour`.
 fn filename_of(value: &[u8], flavour: Flavour) -> Option<DispositionValue<'_>> {
-  read(value, flavour).ok()?.filename
+  read(value, flavour, false).ok()?.filename
 }
 
 /// `pieces`, written one after another into `buf`.
@@ -65,12 +68,16 @@ fn the_grammar_reads_each_edge_it_admits() {
 
   // A `;` straight behind the type, which matters in `Nested`, where no name
   // is required.
-  assert!(read(b"file;", Flavour::Nested).is_ok());
-  assert!(read(b"file ; ", Flavour::Nested).is_ok());
+  assert!(read(b"file;", Flavour::Nested, false).is_ok());
+  assert!(read(b"file ; ", Flavour::Nested, false).is_ok());
 
   // multer's parameter search: a quoted value that holds a `filename` gives
   // no filename here.
-  let parsed = read(b"form-data; name=\"a\"; x=\"; filename=g\"", Flavour::Form);
+  let parsed = read(
+    b"form-data; name=\"a\"; x=\"; filename=g\"",
+    Flavour::Form,
+    false,
+  );
   assert!(parsed.is_ok_and(|parsed| parsed.filename.is_none()));
 }
 
@@ -272,7 +279,7 @@ fn the_first_byte_at_fault_answers() {
   }
 
   // Both groups read at once, neither taken for the other.
-  let both = read(b"form-data; filename=b; name=a", Flavour::Form).ok();
+  let both = read(b"form-data; filename=b; name=a", Flavour::Form, false).ok();
   let raw = both.map(|both| {
     (
       both.name.map(|name| name.raw()),
@@ -600,4 +607,140 @@ fn a_filename_star_is_refused_as_a_name_star_is() {
       );
     }
   }
+}
+
+// With `refuse_extended_filename` on, every `filename*` and every continuation
+// of the `filename` group is `ExtendedFilename` at its attribute: alone, before
+// a `filename` and behind one, in both flavours. Each spelling is also tried
+// with a value that would be refused for itself, which shows that the value is
+// never read. Two plain `filename` parameters stay `RepeatedFilename`, a lone
+// `filename` and the `name` group are untouched, and with the option off the
+// same values read as they did before it existed.
+#[test]
+fn refuse_extended_filename_refuses_every_starred_member() {
+  let starred: &[&[u8]] = &[
+    b"filename*=utf-8''a.txt",
+    b"FILENAME*=UTF-8''a.txt",
+    b"filename*=iso-8859-1''a.txt",
+    b"filename*=utf-8''%ZZ",
+    b"filename*=\"",
+    b"filename*0=a.txt",
+    b"filename*0*=utf-8''a.txt",
+    b"filename*1=a.txt",
+    b"Filename*0=\"",
+  ];
+  for &member in starred {
+    let mut alone = [0u8; 128];
+    let mut behind = [0u8; 128];
+    let mut before = [0u8; 128];
+    let values = [
+      join(&mut alone, &[b"form-data; name=f; ", member]),
+      join(
+        &mut behind,
+        &[b"form-data; name=f; filename=a.txt; ", member],
+      ),
+      join(
+        &mut before,
+        &[b"form-data; name=f; ", member, b"; filename=a.txt"],
+      ),
+    ];
+    for value in values {
+      for flavour in [Flavour::Form, Flavour::Nested] {
+        assert_eq!(
+          read(value, flavour, true).err(),
+          Some(FormDataError::ExtendedFilename),
+          "{} under {flavour:?}",
+          value.escape_ascii()
+        );
+      }
+    }
+  }
+
+  for flavour in [Flavour::Form, Flavour::Nested] {
+    // Two starred members: the first one answers.
+    assert_eq!(
+      read(
+        b"form-data; name=f; filename*=utf-8''a; filename*=utf-8''b",
+        flavour,
+        true
+      )
+      .err(),
+      Some(FormDataError::ExtendedFilename)
+    );
+
+    // Two plain `filename` parameters, either way.
+    for refuse in [false, true] {
+      for value in [
+        b"form-data; name=f; filename=a; filename=b".as_slice(),
+        b"form-data; name=f; filename=a; FileName=a",
+      ] {
+        assert_eq!(
+          read(value, flavour, refuse).err(),
+          Some(FormDataError::RepeatedFilename),
+          "{} under {flavour:?}, refuse {refuse}",
+          value.escape_ascii()
+        );
+      }
+    }
+
+    // A lone `filename` keeps its value, and a `name*` is not the option's.
+    let single = read(b"form-data; name=f; filename=\"report.txt\"", flavour, true)
+      .expect("a lone filename is read");
+    assert_eq!(
+      single.filename.map(|f| f.raw()),
+      Some(b"report.txt".as_slice())
+    );
+    let extended_name = read(b"form-data; name*=utf-8''f; filename=a.txt", flavour, true)
+      .expect("a name* is read with the option on");
+    assert!(extended_name.name.is_some());
+    assert_eq!(
+      extended_name.filename.map(|f| f.raw()),
+      Some(b"a.txt".as_slice())
+    );
+
+    // Off, the default: a lone starred member gives no filename, .NET's pair
+    // is read, and the other shapes keep their errors.
+    let star_only = read(b"form-data; name=f; filename*=utf-8''a.txt", flavour, false)
+      .expect("a lone filename* is skipped");
+    assert!(star_only.filename.is_none());
+    let continuation_only = read(b"form-data; name=f; filename*0=a.txt", flavour, false)
+      .expect("a lone continuation is skipped");
+    assert!(continuation_only.filename.is_none());
+    let pair = read(
+      b"form-data; name=f; filename=a.txt; filename*=utf-8''a.txt",
+      flavour,
+      false,
+    )
+    .expect(".NET's pair is read");
+    assert_eq!(pair.filename.map(|f| f.raw()), Some(b"a.txt".as_slice()));
+    assert_eq!(
+      read(
+        b"form-data; name=f; filename*=utf-8''a.txt; filename=a.txt",
+        flavour,
+        false
+      )
+      .err(),
+      Some(FormDataError::FilenameMismatch)
+    );
+    assert_eq!(
+      read(
+        b"form-data; name=f; filename=a.txt; filename*0=a.txt",
+        flavour,
+        false
+      )
+      .err(),
+      Some(FormDataError::RepeatedFilename)
+    );
+  }
+
+  // A fault earlier in the field still answers first.
+  assert_eq!(
+    read(
+      b"form-data; name=a; name=b; filename*=utf-8''a",
+      Flavour::Form,
+      true
+    )
+    .err(),
+    Some(FormDataError::RepeatedName)
+  );
 }

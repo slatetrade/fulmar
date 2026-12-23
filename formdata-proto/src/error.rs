@@ -77,9 +77,24 @@ pub enum FormDataError {
   /// [`FilenameMismatch`](Self::FilenameMismatch) refuses that pair when it is
   /// not spelled as .NET writes it. A second `filename`, a second `filename*`,
   /// and an RFC 2231 continuation such as `filename*0` beside any other member
-  /// are each refused here.
+  /// are each refused here. When
+  /// [`Limits::with_refuse_extended_filename`](crate::Limits::with_refuse_extended_filename)
+  /// is set, every starred member is
+  /// [`ExtendedFilename`](Self::ExtendedFilename) instead, so only two plain
+  /// `filename` parameters are refused here.
   #[error("the part head names its filename parameter more than once")]
   RepeatedFilename,
+  /// A part head holds a `filename*`, or an RFC 2231 continuation of the
+  /// `filename` group such as `filename*0` or `filename*0*`, and
+  /// [`Limits::with_refuse_extended_filename`](crate::Limits::with_refuse_extended_filename)
+  /// is set.
+  ///
+  /// It is refused at its attribute, before its value is read, whether it
+  /// stands alone or beside another member of the group. RFC 7578 §4.2 says
+  /// that a sender MUST NOT use the RFC 5987 encoding that adds a `filename*`,
+  /// so no conforming sender writes one.
+  #[error("the part head carries a filename* or a filename continuation")]
+  ExtendedFilename,
   /// A part head holds a `filename` and a `filename*` that are not spelled as
   /// .NET writes them.
   ///
@@ -119,7 +134,11 @@ pub enum FormDataError {
   ///
   /// Like the field's other refusals, this one is reported where it is first
   /// known, reading from left to right, so a refusal later in the field is
-  /// never reached.
+  /// never reached. When
+  /// [`Limits::with_refuse_extended_filename`](crate::Limits::with_refuse_extended_filename)
+  /// is set, the `filename*` of every pair is refused as
+  /// [`ExtendedFilename`](Self::ExtendedFilename) at its attribute before this
+  /// error is reached.
   #[error("the part head's filename and filename* parameters are not spelled as one pair")]
   FilenameMismatch,
   /// A part head holds a second line of a field the reader interprets.

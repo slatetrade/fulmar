@@ -2915,4 +2915,32 @@ mod tests {
       other => panic!("complete, got {other:?}"),
     }
   }
+
+  /// Exclusion (#14): `ExtraHeaders::validate` forbids C0 control bytes and
+  /// DEL (0x7F), EXCEPT HTAB (`\t`, 0x09) and obs-text (0x80..=0xFF) per RFC
+  /// 9110 §5.5.
+  #[test]
+  fn extra_headers_allow_htab_and_obs_text() {
+    let options =
+      ClientOptions::new("h", "/").with_extra_headers(&[("X-Tab", "a\tb"), ("X-Obs", "café")]);
+    let hs = ClientHandshake::new(options, &mut CountingRng(0))
+      .expect("HTAB and obs-text are excluded from the control-byte ban");
+    let mut buf = [0u8; 512];
+    let (n, _) = hs.encode_request(&mut buf).unwrap();
+    let req = core::str::from_utf8(&buf[..n]).unwrap();
+    assert!(req.contains("\r\nX-Tab: a\tb\r\n"), "{req:?}");
+    assert!(req.contains("\r\nX-Obs: café\r\n"), "{req:?}");
+
+    for bad in ["a\0b", "a\x01b", "a\x7Fb"] {
+      let extras = [("X-Bad", bad)];
+      let options = ClientOptions::new("h", "/").with_extra_headers(&extras);
+      assert!(
+        matches!(
+          ClientHandshake::new(options, &mut CountingRng(0)),
+          Err(ClientHandshakeError::InvalidOptions(_))
+        ),
+        "control byte must still be rejected: {bad:?}"
+      );
+    }
+  }
 }

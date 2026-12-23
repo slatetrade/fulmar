@@ -3949,6 +3949,51 @@ LEFTOVER-MARKER";
     assert_eq!(collected, [("A", "1"), ("B", "2")]);
   }
 
+  /// Exclusion (#14): `ExtraHeaders::validate` on `encode_rejection` forbids
+  /// C0 controls and DEL, EXCEPT HTAB (`\t`) and obs-text (0x80..=0xFF).
+  #[test]
+  fn rejection_extra_headers_allow_htab_and_obs_text() {
+    let mut buf = [0u8; 256];
+    let rej =
+      Rejection::new(403, "Forbidden").with_extra_headers(&[("X-Tab", "a\tb"), ("X-Obs", "café")]);
+    let mut hs = classified(GOOD);
+    let n = hs.encode_rejection(&rej, &mut buf).unwrap();
+    let resp = core::str::from_utf8(&buf[..n]).unwrap();
+    assert!(resp.contains("\r\nX-Tab: a\tb\r\n"), "{resp:?}");
+    assert!(resp.contains("\r\nX-Obs: café\r\n"), "{resp:?}");
+
+    for bad in ["a\0b", "a\x7Fb"] {
+      let extras = [("X-Bad", bad)];
+      let rej = Rejection::new(403, "Forbidden").with_extra_headers(&extras);
+      assert!(
+        matches!(
+          ServerHandshake::new()
+            .encode_rejection(&rej, &mut buf)
+            .unwrap_err(),
+          ServerHandshakeError::InvalidResponseOption("extra header value contains control bytes")
+        ),
+        "{bad:?}"
+      );
+    }
+  }
+
+  /// Exclusion (#14): `RequestView::header` routes `Origin` (`resolved_by_name`)
+  /// through its singleton accessor, whereas unmanaged repeated fields
+  /// (`X-Custom`, `Cookie`) are excluded from singleton routing and return
+  /// their first occurrence while `head().header_all(...)` exposes every line.
+  #[test]
+  fn header_escape_hatch_returns_first_occurrence_for_unmanaged_repeated_fields() {
+    let req = replaced(
+      "\r\n\r\n",
+      "\r\nX-Custom: first\r\nX-Custom: second\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n",
+    );
+    let v = view(&req);
+    assert_eq!(v.header("x-custom"), Some(b"first".as_slice()));
+    assert_eq!(v.header("cookie"), Some(b"a=1".as_slice()));
+    let all_cookies: Vec<&[u8]> = v.head().header_all("cookie").collect();
+    assert_eq!(all_cookies, [b"a=1".as_slice(), b"b=2".as_slice()]);
+  }
+
   /// RFC 6455 §9.1: "If a value is received by either the client or the server
   /// during negotiation that does not conform to the ABNF below, the recipient
   /// of such malformed data MUST immediately _Fail the WebSocket Connection_."

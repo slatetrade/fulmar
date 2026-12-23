@@ -42,7 +42,7 @@ fn with_part<R>(
   let mut framer = Framer::new(b"B", MAX_HEAD).unwrap();
   let mut events = framer.feed(body);
   match events.next() {
-    Some(Ok(Event::PartStart(part))) => check(interpret(part, flavour)),
+    Some(Ok(Event::PartStart(part))) => check(interpret(part, flavour, false)),
     other => panic!("{} framed as {other:?}", head.escape_ascii()),
   }
 }

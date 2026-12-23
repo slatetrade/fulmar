@@ -32,7 +32,7 @@ macro_rules! cfg_heap {
   };
 }
 
-const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+pub(crate) const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 /// The bytes that encode as themselves. Every other byte is written `%XX`.
 ///
@@ -168,6 +168,7 @@ fn write_encoded<W: core::fmt::Write>(
   set: EncodeSet,
   out: &mut W,
 ) -> core::fmt::Result {
+  let mut esc_buf = [0u8; 60];
   let mut i: usize = 0;
   let len = input.len();
   while i < len {
@@ -184,11 +185,26 @@ fn write_encoded<W: core::fmt::Write>(
       let s = core::str::from_utf8(chunk).map_err(|_| core::fmt::Error)?;
       out.write_str(s)?;
     }
-    if let Some(&b) = input.get(i) {
-      let esc = escape_bytes(b);
-      let s = core::str::from_utf8(&esc).map_err(|_| core::fmt::Error)?;
-      out.write_str(s)?;
+    let mut esc_len: usize = 0;
+    while let Some(&b) = input.get(i) {
+      if set.contains(b) {
+        break;
+      }
+      let Some([s0, s1, s2, ..]) = esc_buf.get_mut(esc_len..) else {
+        break;
+      };
+      let [pct, hi, lo] = escape_bytes(b);
+      *s0 = pct;
+      *s1 = hi;
+      *s2 = lo;
+      esc_len = esc_len.saturating_add(3);
       i = i.saturating_add(1);
+    }
+    if esc_len > 0
+      && let Some(chunk) = esc_buf.get(..esc_len)
+    {
+      let s = core::str::from_utf8(chunk).map_err(|_| core::fmt::Error)?;
+      out.write_str(s)?;
     }
   }
   Ok(())
@@ -205,6 +221,31 @@ pub fn encoded_len(input: &[u8], set: EncodeSet) -> Option<usize> {
   escaped
     .checked_mul(2)
     .and_then(|extra| input.len().checked_add(extra))
+}
+
+#[inline]
+fn write_encoded_bytes(input: &[u8], set: EncodeSet, out: &mut [u8]) {
+  let mut pos: usize = 0;
+  for &b in input {
+    if set.contains(b) {
+      if let Some(slot) = out.get_mut(pos) {
+        *slot = b;
+      }
+      pos = pos.saturating_add(1);
+    } else {
+      let [pct, hi, lo] = escape_bytes(b);
+      if let Some(slot) = out.get_mut(pos) {
+        *slot = pct;
+      }
+      if let Some(slot) = out.get_mut(pos.saturating_add(1)) {
+        *slot = hi;
+      }
+      if let Some(slot) = out.get_mut(pos.saturating_add(2)) {
+        *slot = lo;
+      }
+      pos = pos.saturating_add(3);
+    }
+  }
 }
 
 /// Percent-encodes `input` under `set` into `out`, returning the bytes written.
@@ -229,27 +270,7 @@ pub fn encode_into(input: &[u8], set: EncodeSet, out: &mut [u8]) -> Result<usize
       have: out.len(),
     });
   }
-  let mut pos: usize = 0;
-  for &b in input {
-    if set.contains(b) {
-      if let Some(slot) = out.get_mut(pos) {
-        *slot = b;
-      }
-      pos = pos.saturating_add(1);
-    } else {
-      let [pct, hi, lo] = escape_bytes(b);
-      if let Some(slot) = out.get_mut(pos) {
-        *slot = pct;
-      }
-      if let Some(slot) = out.get_mut(pos.saturating_add(1)) {
-        *slot = hi;
-      }
-      if let Some(slot) = out.get_mut(pos.saturating_add(2)) {
-        *slot = lo;
-      }
-      pos = pos.saturating_add(3);
-    }
-  }
+  write_encoded_bytes(input, set, out);
   Ok(need)
 }
 
@@ -297,28 +318,21 @@ cfg_heap! {
   /// Panics on allocation failure or capacity overflow.
   #[must_use]
   pub fn encode_to_cow(input: &[u8], set: EncodeSet) -> std::borrow::Cow<'_, str> {
-    if let Some(first) = input.iter().position(|&b| !set.contains(b)) {
-      let cap = encoded_len(input, set).unwrap_or(usize::MAX);
-      let mut out = std::string::String::with_capacity(cap);
-      if let Some(prefix) = input
-        .get(..first)
-        .and_then(|bytes| core::str::from_utf8(bytes).ok())
-      {
-        out.push_str(prefix);
-      }
-      let _ = write_encoded(input.get(first..).unwrap_or_default(), set, &mut out);
-      std::borrow::Cow::Owned(out)
-    } else {
-      match core::str::from_utf8(input) {
+    let need = encoded_len(input, set).unwrap_or(usize::MAX);
+    if need == input.len() {
+      return match core::str::from_utf8(input) {
         Ok(s) => std::borrow::Cow::Borrowed(s),
         Err(_) => std::borrow::Cow::Borrowed(""),
-      }
+      };
     }
+    let mut buf = std::vec![0u8; need];
+    write_encoded_bytes(input, set, &mut buf);
+    std::borrow::Cow::Owned(std::string::String::from_utf8(buf).unwrap_or_default())
   }
 }
 
 #[inline]
-const fn hex_digit(byte: u8) -> Option<u8> {
+pub(crate) const fn hex_digit(byte: u8) -> Option<u8> {
   match byte {
     b'0'..=b'9' => Some(byte.wrapping_sub(b'0')),
     b'a'..=b'f' => Some(byte.wrapping_sub(b'a').wrapping_add(10)),

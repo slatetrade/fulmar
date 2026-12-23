@@ -5775,3 +5775,35 @@ async fn split_sends_while_closing_and_read_half_gone_return_read_half_gone() {
     .await;
   }
 }
+
+#[compio::test]
+async fn role_free_wrapper_methods_compile_without_role_bound() {
+  struct NotARole;
+
+  async fn exercise(
+    ws: Option<WebSocket<NotARole, PipeDuplex>>,
+    rh: Option<ReadHalf<NotARole, PipeDuplex>>,
+    wh: Option<WriteHalf<NotARole, PipeDuplex>>,
+  ) {
+    if let Some(w) = ws {
+      let _: Option<Closed> = w.closed();
+      let _: Instant = w.last_received();
+      let _: Option<Instant> = w.last_pong();
+      let (r, mut wr) = w.split();
+      let _: Option<Closed> = r.closed();
+      let _: Instant = r.last_received();
+      let _: Option<Instant> = r.last_pong();
+      let _: Instant = wr.last_received();
+      let _: Option<Instant> = wr.last_pong();
+      let _ = wr.close(CloseCode::Normal, "").await;
+    }
+    if let Some(r) = rh {
+      let _: Option<Closed> = r.closed();
+    }
+    if let Some(mut wr) = wh {
+      let _ = wr.close(CloseCode::Normal, "").await;
+    }
+  }
+
+  exercise(None, None, None).await;
+}

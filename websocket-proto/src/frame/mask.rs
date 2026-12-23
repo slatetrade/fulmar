@@ -10,14 +10,36 @@
 // lets the `no-panic` link test prove panic-freedom at the call site.
 #[inline]
 pub fn mask(payload: &mut [u8], key: [u8; 4], offset: u64) {
-  // `& 3` bounds the phase below the key length, so `get` never misses;
-  // the Option dance exists only to satisfy the no-indexing wall.
-  let phase = usize::try_from(offset & 3).unwrap_or(0);
-  for (i, byte) in payload.iter_mut().enumerate() {
-    let idx = i.wrapping_add(phase) & 3;
-    if let Some(k) = key.get(idx) {
-      *byte ^= *k;
+  let [k0, k1, k2, k3] = key;
+  let rotated = match offset & 3 {
+    0 => [k0, k1, k2, k3],
+    1 => [k1, k2, k3, k0],
+    2 => [k2, k3, k0, k1],
+    _ => [k3, k0, k1, k2],
+  };
+
+  let key32 = u32::from_ne_bytes(rotated);
+  let (chunks16, rem) = payload.as_chunks_mut::<16>();
+  if !chunks16.is_empty() {
+    // XOR is byte-order-independent: native endianness avoids byte swaps on both
+    // little-endian and big-endian targets while producing identical byte results.
+    let key64 = u64::from(key32) | (u64::from(key32) << 32);
+    let key128 = u128::from(key64) | (u128::from(key64) << 64);
+    for chunk in chunks16 {
+      *chunk = (u128::from_ne_bytes(*chunk) ^ key128).to_ne_bytes();
     }
+    if rem.is_empty() {
+      return;
+    }
+  }
+
+  let (chunks4, tail) = rem.as_chunks_mut::<4>();
+  for chunk in chunks4 {
+    *chunk = (u32::from_ne_bytes(*chunk) ^ key32).to_ne_bytes();
+  }
+
+  for (byte, mask_byte) in tail.iter_mut().zip(rotated) {
+    *byte ^= mask_byte;
   }
 }
 
@@ -74,6 +96,48 @@ mod tests {
     let mut data = *b"data";
     mask(&mut data, [0, 0, 0, 0], 1); // zero key is identity
     assert_eq!(&data, b"data");
+  }
+
+  #[test]
+  fn chunked_matches_scalar_across_lengths_phases_and_alignments() {
+    fn scalar_reference(payload: &mut [u8], key: [u8; 4], offset: u64) {
+      let phase = (offset & 3) as usize;
+      for (i, byte) in payload.iter_mut().enumerate() {
+        *byte ^= key[(i + phase) & 3];
+      }
+    }
+
+    // Exercise every length across 0..=64 (covering 0, 1..3 tail, 4-byte chunks,
+    // 16-byte chunks, and all remainder classes), every key phase 0..=3, and
+    // every sub-slice starting alignment 0..=15 inside a 16-byte-aligned backing
+    // array so unaligned slice bases are directly covered.
+    let mut backing = [0u8; 96];
+    let mut expected_backing = [0u8; 96];
+    for (idx, byte) in backing.iter_mut().enumerate() {
+      *byte = (idx as u8).wrapping_mul(37).wrapping_add(11);
+    }
+
+    for align in 0..16usize {
+      for len in 0..=64usize {
+        for phase in 0..4u64 {
+          let mut actual = backing;
+          expected_backing.copy_from_slice(&backing);
+
+          let slice = &mut actual[align..align + len];
+          let expected = &mut expected_backing[align..align + len];
+          mask(slice, RFC_KEY, phase);
+          scalar_reference(expected, RFC_KEY, phase);
+
+          assert_eq!(
+            slice, expected,
+            "mismatch at align={align}, len={len}, phase={phase}"
+          );
+          // Surrounding guard bytes outside the slice must remain untouched.
+          assert_eq!(&actual[..align], &backing[..align]);
+          assert_eq!(&actual[align + len..], &backing[align + len..]);
+        }
+      }
+    }
   }
 
   mod properties {
