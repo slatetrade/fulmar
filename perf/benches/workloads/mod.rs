@@ -19,7 +19,7 @@
 //! | W5 | `form_dispositions`, `form_fields_and_file` | formdata-proto reads a whole form |
 //! | W6 | `ws_recv_*`, `ws_send_*`, `ws_send_in_place_*` | WebSocket frames read (unmasked) or written (copying or in place) |
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
-//! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup` | QPACK field sections |
+//! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup`, `h3_stream_data_1b`, `h3_stream_first_headers` | QPACK field sections and h3-proto stream reads |
 //! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
 //! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response`, `h2_loopback_streams` | h2-proto framing, HPACK decoding, and zero-alloc loopback streams |
 //!
@@ -412,6 +412,20 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 7,
     hi: 14,
     run: qpack::static_lookup,
+  },
+  Workload {
+    name: "h3_stream_data_1b",
+    family: Family::Qpack,
+    lo: 2048,
+    hi: 4096,
+    run: qpack::stream_data_1b,
+  },
+  Workload {
+    name: "h3_stream_first_headers",
+    family: Family::Qpack,
+    lo: 9,
+    hi: 18,
+    run: qpack::stream_first_headers,
   },
   // ── W9: uri-proto, n endpoints, references, URIs, or query values ──
   Workload {
