@@ -14,8 +14,9 @@
   parsers accept, what they refuse, and the kind and offset of each error are as before.
 - **`HeaderSlots` has 1,024 bytes with `memspan`** at its default capacity, instead of 520, and is aligned
   to 64 bytes. A caller that keeps one for each connection pays for that.
-- **`HeaderField` keeps a name as bytes.** `name()` checks them for UTF-8 with each call, and a walk over
-  `headers()` no longer does. `ParsedRequestHead::request_line` is no longer a `const fn`.
+- **`HeaderField` keeps a name as bytes.** `name()` goes over them with each call, and a walk over
+  `headers()` no longer does. `HeaderField::name` and `ParsedRequestHead::request_line` are no longer
+  `const fn`s.
 
 ## `h1-proto` — a request whose last transfer coding is not `chunked` is a 400
 

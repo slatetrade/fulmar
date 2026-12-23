@@ -694,9 +694,8 @@ fn edited_start_lines() {
   }
 }
 
-/// The text of a request line is read in blocks from an aligned address on. So here
-/// is every address that a head can have, every end of the line in a block, and
-/// behind it bytes that are no UTF-8.
+/// The text of a request line of every length, at every address within a word, with
+/// bytes behind it that are no UTF-8.
 #[test]
 fn request_lines_at_every_address() {
   for shift in 0..8 {

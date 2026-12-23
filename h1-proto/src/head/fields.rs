@@ -392,7 +392,8 @@ impl PlainRequestLine {
   pub(crate) fn text<'a>(&self, head: &'a [u8]) -> RequestLine<'a> {
     let method_len = usize::from(self.method_len);
     let end = usize::from(self.target_end);
-    let text = text_from(head, end).unwrap_or_default();
+    let text = head.get(..end).and_then(memspan::ascii_str);
+    let text = text.unwrap_or_default();
     let target = text.get(method_len.wrapping_add(1)..end);
     RequestLine {
       method: text.get(..method_len).unwrap_or_default(),
@@ -476,23 +477,6 @@ impl<'a> PlainLine<'a> for StatusLine<'a> {
       code,
       reason,
     })
-  }
-}
-
-/// The start of `head` as text, `end` bytes of it and perhaps some more.
-///
-/// `from_utf8` reads 16 bytes at a time from an aligned address on, and what is left
-/// of its input one by one. So it gets the whole blocks that `end` lies in. In most
-/// heads the bytes behind `end` are ASCII too. In another one a block can hold bytes
-/// that are no UTF-8, and then the text is read again without them.
-#[inline(always)]
-fn text_from(head: &[u8], end: usize) -> Option<&str> {
-  let aligned = head.as_ptr().align_offset(size_of::<usize>());
-  let blocks = end.wrapping_sub(aligned).wrapping_add(15) & !15;
-  let whole = head.get(..aligned.wrapping_add(blocks)).unwrap_or(head);
-  match core::str::from_utf8(whole) {
-    Ok(whole) => Some(whole),
-    Err(_) => core::str::from_utf8(head.get(..end)?).ok(),
   }
 }
 

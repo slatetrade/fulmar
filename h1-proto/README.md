@@ -682,9 +682,9 @@ if let Some(head) = parse_request_head_into(wire, &mut slots, ParseOptions::stri
 - **`HeaderSlots` is for reuse.** With `memspan` the default one has 1,024 bytes and is
   aligned to 64, without it 520. One for each worker is enough. One for each
   connection doubles that memory with the feature.
-- **Bytes are free, and text costs a walk over them.** `name()` and
-  `request_line()` hand out `&str`, which each call may check for UTF-8 again. A
-  caller that only compares takes `name_bytes()`, `method_bytes()` and
+- **Bytes are free, and text costs a look at each of them.** `name()` and
+  `request_line()` hand out `&str`, for which each call may go over the bytes again.
+  A caller that only compares takes `name_bytes()`, `method_bytes()` and
   `target_bytes()`.
 
 ### Stateless chunked body and trailer parsing

@@ -431,16 +431,17 @@ impl<'a> HeaderField<'a> {
 
   /// Field name as `&str` (validated against RFC 9110 §5.6.2 `token`).
   ///
-  /// Each call checks the name for UTF-8 again. To compare it,
+  /// Each call goes over the name again. To compare it,
   /// [`name_bytes`](Self::name_bytes) is the cheaper form.
   #[inline]
   #[must_use]
-  pub const fn name(&self) -> &'a str {
-    match core::str::from_utf8(self.name) {
-      Ok(name) => name,
-      // Out of reach, for a token is ASCII.
-      Err(_) => "",
-    }
+  pub fn name(&self) -> &'a str {
+    #[cfg(feature = "memspan")]
+    let name = memspan::ascii_str(self.name);
+    #[cfg(not(feature = "memspan"))]
+    let name = core::str::from_utf8(self.name).ok();
+    // A token is ASCII, so there always is one.
+    name.unwrap_or_default()
   }
 
   /// OWS-trimmed field value bytes (RFC 9110 §5.5).
