@@ -21,10 +21,9 @@
 //! scanning the copy, so the wire is still read once.
 
 use super::{
-  LineEnd, delimit_line,
-  request_line::{RequestLine, parse_request_line},
+  request_line::{RequestLine, parse_request_line_body},
   scan::{FieldSpan, KeyFields},
-  split_field,
+  swar::{find_byte, trim_ows_fast},
 };
 use crate::event::ExchangeId;
 
@@ -131,9 +130,11 @@ impl<'a> HeadView<'a> {
     &self,
     name: &'n str,
   ) -> impl Iterator<Item = &'a [u8]> + Clone + use<'a, 'n> {
-    self
-      .headers()
-      .filter_map(move |(field, value)| field.eq_ignore_ascii_case(name).then_some(value))
+    MatchingHeaders {
+      head: self.head,
+      at: self.field_lines_at(),
+      needle: name.as_bytes(),
+    }
   }
 
   /// How many field lines the head carries. Lines, not distinct names: a
@@ -159,7 +160,7 @@ impl<'a> HeadView<'a> {
   /// path that hands a view out has already run the §3 or the §4 codec over
   /// these same bytes and had it succeed.
   pub fn request_line(&self) -> Option<RequestLine<'a>> {
-    parse_request_line(self.start_line_bytes()).ok()
+    parse_request_line_body(self.start_line_body()).ok()
   }
 
   /// The complete head block, exactly as it was scanned: start line, field
@@ -222,6 +223,16 @@ impl<'a> HeadView<'a> {
     usize::try_from(self.start_line_end)
       .ok()
       .and_then(|end| self.head.get(..end))
+      .unwrap_or_default()
+  }
+
+  /// The start line without its trailing CRLF, for callers holding a
+  /// scanner-delimited head.
+  #[inline]
+  pub(crate) fn start_line_body(&self) -> &'a [u8] {
+    self
+      .start_line_bytes()
+      .strip_suffix(b"\r\n")
       .unwrap_or_default()
   }
 
@@ -288,23 +299,65 @@ impl core::fmt::Debug for FieldsIter<'_> {
   }
 }
 
+/// Splits the next validated field line in `rest` directly in one forward pass
+/// (name up to `:`, raw value up to `\r\n`), returning `(name, raw_value,
+/// line_len_including_crlf)` or `None` at the terminating empty line.
+#[inline]
+fn split_validated_field_line(rest: &[u8]) -> Option<(&[u8], &[u8], usize)> {
+  if rest.first().is_none_or(|&b| b == b'\r') {
+    return None;
+  }
+  let colon = find_byte(rest, b':')?;
+  let (name_bytes, after_name) = rest.split_at_checked(colon)?;
+  let (_colon, after_colon) = after_name.split_first()?;
+  let cr = find_byte(after_colon, b'\r')?;
+  let (raw_value, terminator) = after_colon.split_at_checked(cr)?;
+  if !matches!(terminator, [b'\r', b'\n', ..]) {
+    return None;
+  }
+  let end = colon.saturating_add(1).saturating_add(cr).saturating_add(2);
+  Some((name_bytes, raw_value, end))
+}
+
+/// Iterator over matching header values for [`HeadView::header_all`], skipping
+/// UTF-8 checks and OWS trimming on non-matching field lines.
+#[derive(Clone)]
+struct MatchingHeaders<'a, 'n> {
+  /// The validated head block being walked.
+  head: &'a [u8],
+  /// Offset of the next field line within `head`.
+  at: usize,
+  /// Target field name bytes compared ASCII case-insensitively.
+  needle: &'n [u8],
+}
+
+impl<'a> Iterator for MatchingHeaders<'a, '_> {
+  type Item = &'a [u8];
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    loop {
+      let rest = self.head.get(self.at..)?;
+      let (name_bytes, raw_value, end) = split_validated_field_line(rest)?;
+      self.at = self.at.saturating_add(end);
+      if name_bytes.len() == self.needle.len() && name_bytes.eq_ignore_ascii_case(self.needle) {
+        return Some(trim_ows_fast(raw_value));
+      }
+    }
+  }
+}
+
 impl<'a> Iterator for FieldsIter<'a> {
   type Item = (&'a str, &'a [u8]);
 
+  #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     let rest = self.head.get(self.at..)?;
-    let LineEnd::Crlf { body, end } = delimit_line(rest) else {
-      return None;
-    };
-    // RFC 9112 §2.1: the empty line closes the field section.
-    if body.is_empty() {
-      return None;
-    }
-    let field = split_field(body)?;
+    let (name_bytes, raw_value, end) = split_validated_field_line(rest)?;
     // A validated field name is a token, so it is ASCII and this cannot fail.
-    let name = core::str::from_utf8(field.name).ok()?;
+    let name = core::str::from_utf8(name_bytes).ok()?;
     self.at = self.at.saturating_add(end);
-    Some((name, field.value))
+    Some((name, trim_ows_fast(raw_value)))
   }
 }
 

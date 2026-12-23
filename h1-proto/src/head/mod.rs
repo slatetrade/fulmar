@@ -14,10 +14,7 @@
 //! reports offsets within the whole head block and rebases the grammar
 //! validators' value-relative offsets onto it.
 
-use crate::{
-  error::{H1Error, MalformedDetail},
-  grammar::{is_token_byte, trim_ows, validate_field_value},
-};
+use crate::error::{H1Error, MalformedDetail};
 
 // `pub(crate)` rather than private: the receive path (`scan`) and the two
 // start-line codecs are what `crate::validate` and the connection state machine
@@ -27,16 +24,27 @@ use crate::{
 // Their items stay `pub(crate)`, so this widens where a crate-internal name can
 // be reached, not what the crate publishes.
 pub(crate) mod encode;
+// Test/fuzz differential oracle intentionally panics on scanner divergence.
+#[cfg(any(test, fuzzing))]
+#[cfg_attr(fuzzing, allow(clippy::expect_used, clippy::panic))]
+pub(crate) mod oracle;
 pub(crate) mod request_line;
 pub(crate) mod scan;
+mod stateless;
 pub(crate) mod status_line;
+pub(crate) mod swar;
 mod target;
 mod version;
 mod view;
 
 pub use encode::Headers;
+pub(crate) use encode::{HeaderSlice, SliceSeal};
 pub use request_line::{RequestLine, Target};
 pub use scan::{MAX_HEAD_BYTES, MAX_HEADERS};
+pub use stateless::{
+  HeaderField, HeaderSlots, ParseOptions, ParsedHeaders, ParsedRequestHead, ParsedResponseHead,
+  ResponseContext, parse_request_head_into, parse_response_head_into,
+};
 pub use status_line::StatusLine;
 pub use target::{TargetUri, target_uri};
 pub use version::Version;
@@ -57,9 +65,9 @@ cfg_heap! {
 // `unused_imports` warning — which this crate's gate turns into an error. Both
 // stay reachable as `head::scan::…`, which is what the tests that pin the bound
 // use.
-pub(crate) use request_line::parse_request_line;
-pub(crate) use scan::{find_head_end, scan_head, skip_leading_empty_lines};
-pub(crate) use status_line::parse_status_line;
+pub(crate) use request_line::{parse_request_line, parse_request_line_body};
+pub(crate) use scan::{find_head_end, scan_head, scan_head_from_buffer, skip_leading_empty_lines};
+pub(crate) use status_line::{parse_status_line, parse_status_line_body};
 
 /// Builds a positioned grammar violation, `at` being an offset within whatever
 /// input the caller reports positions against — a line for the start-line
@@ -76,7 +84,7 @@ pub(crate) fn malformed(at: usize, what: &'static str) -> H1Error {
 /// start of the NEXT field, where it fails that field's grammar and is reported
 /// at its own offset.
 fn split_before_sp(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-  let sp = bytes.iter().position(|&b| b == b' ')?;
+  let sp = swar::find_byte(bytes, b' ')?;
   let (field, rest) = bytes.split_at_checked(sp)?;
   let (_sp, rest) = rest.split_first()?;
   Some((field, rest))
@@ -116,9 +124,14 @@ pub(crate) enum LineEnd<'a> {
 /// the same §2.2 governs, and a second implementation of that rule is exactly
 /// the recipient disagreement §11.2 is about.
 pub(crate) fn delimit_line(rest: &[u8]) -> LineEnd<'_> {
-  let Some(at) = rest.iter().position(|&b| b == b'\r' || b == b'\n') else {
-    return LineEnd::Partial;
-  };
+  delimit_line_with(swar::Tier::current(), rest)
+}
+
+/// Classifies the first CR or LF at `at` inside `rest` under RFC 9112 §2.2:
+/// only CRLF terminates a line, a trailing lone CR is partial, and any other
+/// CR or LF is bare.
+#[inline]
+fn split_line_at(rest: &[u8], at: usize) -> LineEnd<'_> {
   // `at` came from a search over `rest`, so the split is always in range;
   // `Partial` is the conservative answer if it somehow were not, since it
   // claims nothing about bytes the function could not read.
@@ -134,6 +147,26 @@ pub(crate) fn delimit_line(rest: &[u8]) -> LineEnd<'_> {
     // A bare LF, or a CR the next byte disproved.
     _ => LineEnd::Bare(at),
   }
+}
+
+/// Delimits the line that starts at the beginning of `rest` using a hoisted
+/// [`swar::Tier`].
+#[inline]
+pub(crate) fn delimit_line_with(tier: swar::Tier, rest: &[u8]) -> LineEnd<'_> {
+  let Some(at) = swar::find_cr_or_lf_with(tier, rest) else {
+    return LineEnd::Partial;
+  };
+  split_line_at(rest, at)
+}
+
+/// Delimits the line that starts at the beginning of `rest` inside an entered
+/// [`swar::Scan`] SIMD region.
+#[inline(always)]
+pub(crate) fn delimit_line_scan<S: swar::Scan>(scan: S, rest: &[u8]) -> LineEnd<'_> {
+  let Some(at) = scan.find_cr_or_lf(rest) else {
+    return LineEnd::Partial;
+  };
+  split_line_at(rest, at)
 }
 
 /// Which start line a codec is reading. Selects the wording of the shared
@@ -210,24 +243,98 @@ pub(crate) struct Field<'a> {
   pub(crate) value_at: usize,
 }
 
-/// Splits a field line at its first colon. `None` when the line has no colon at
-/// all, which is a field line with no name-value boundary in it.
-fn split_field(body: &[u8]) -> Option<Field<'_>> {
-  let colon = body.iter().position(|&b| b == b':')?;
+/// Splits a field line at its first colon inside an entered [`swar::Scan`]
+/// SIMD region. `None` when the line has no colon at all, which is a field
+/// line with no name-value boundary in it.
+#[inline(always)]
+fn split_field<S: swar::Scan>(scan: S, body: &[u8]) -> Option<Field<'_>> {
+  let colon = scan.find_byte(body, b':')?;
   let (name, rest) = body.split_at_checked(colon)?;
   let (_colon, raw) = rest.split_first()?;
-  // Where the value begins once §5.6.3 OWS is off the front. `trim_ows` does
-  // the trimming; this only measures the front of it, because the span the
-  // scanner records and the offsets its errors carry both need the distance.
-  let lead = raw
-    .iter()
-    .position(|&b| b != b' ' && b != b'\t')
-    .unwrap_or(raw.len());
+  // Trim leading and trailing §5.6.3 OWS while measuring `lead` so the
+  // scanner's spans and error offsets stay exact.
+  let lead = scan.skip_ows(raw, 0);
+  let mut trimmed = raw.get(lead..).unwrap_or_default();
+  while let Some((&b, init)) = trimmed.split_last() {
+    if b != b' ' && b != b'\t' {
+      break;
+    }
+    trimmed = init;
+  }
   Some(Field {
     name,
-    value: trim_ows(raw),
+    value: trimmed,
     value_at: colon.saturating_add(1).saturating_add(lead),
   })
+}
+
+/// Enforces RFC 9110 §5.6.2 (`token = 1*tchar`) and RFC 9112 §5.1 (no
+/// whitespace before the colon) on a split field name inside an entered
+/// [`swar::Scan`] SIMD region.
+#[inline(always)]
+fn validate_field_name_scan<S: swar::Scan>(scan: S, name: &[u8], at: usize) -> Result<(), H1Error> {
+  // RFC 9110 §5.6.2: `token = 1*tchar`, so an empty name is not a degenerate
+  // name but a missing one.
+  let Some((&last, _)) = name.split_last() else {
+    return Err(malformed(at, "empty field name"));
+  };
+  // RFC 9112 §5.1: a server MUST reject whitespace between a field name and its
+  // colon — a recipient that trimmed it instead would disagree with one that
+  // did not about the field's name. Diagnosed ahead of the token check, which
+  // would otherwise report SP and HTAB as ordinary non-token bytes.
+  if last == b' ' || last == b'\t' {
+    return Err(malformed(
+      at.saturating_add(name.len()).saturating_sub(1),
+      "whitespace between the field name and colon",
+    ));
+  }
+  if let Some(offset) = scan.first_non_token_byte(name) {
+    return Err(malformed(
+      at.saturating_add(offset),
+      "field name is not a token",
+    ));
+  }
+  Ok(())
+}
+
+/// Validates one field line inside an entered [`swar::Scan`] SIMD region and
+/// returns its parts.
+#[inline(always)]
+pub(crate) fn validate_field_line_scan<S: swar::Scan>(
+  scan: S,
+  body: &[u8],
+  at: usize,
+  first: bool,
+) -> Result<Field<'_>, H1Error> {
+  if matches!(body.first(), Some(b' ' | b'\t')) {
+    return Err(malformed(
+      at,
+      if first {
+        "whitespace between the start-line and the first field line"
+      } else {
+        "obsolete line folding"
+      },
+    ));
+  }
+
+  let Some(field) = split_field(scan, body) else {
+    return Err(malformed(
+      at.saturating_add(body.len()),
+      "field line has no colon",
+    ));
+  };
+
+  validate_field_name_scan(scan, field.name, at)?;
+
+  // `validate_field_value` reports offsets within the trimmed value it was
+  // handed, so they are rebased past the name, the colon, and the OWS.
+  if let Err(offset) = scan.validate_field_value(field.value) {
+    return Err(malformed(
+      at.saturating_add(field.value_at).saturating_add(offset),
+      "control byte in the field value",
+    ));
+  }
+  Ok(field)
 }
 
 /// Validates one field line and returns its parts.
@@ -256,54 +363,20 @@ pub(crate) fn validate_field_line(
   body: &[u8],
   at: usize,
   first: bool,
+  tier: swar::Tier,
 ) -> Result<Field<'_>, H1Error> {
-  if matches!(body.first(), Some(b' ' | b'\t')) {
-    return Err(malformed(
-      at,
-      if first {
-        "whitespace between the start-line and the first field line"
-      } else {
-        "obsolete line folding"
-      },
-    ));
+  struct ValidateFieldLine<'a> {
+    body: &'a [u8],
+    at: usize,
+    first: bool,
   }
+  impl<'a> swar::WithScan for ValidateFieldLine<'a> {
+    type Output = Result<Field<'a>, H1Error>;
 
-  let Some(field) = split_field(body) else {
-    return Err(malformed(
-      at.saturating_add(body.len()),
-      "field line has no colon",
-    ));
-  };
-
-  // RFC 9110 §5.6.2: `token = 1*tchar`, so an empty name is not a degenerate
-  // name but a missing one.
-  let Some((&last, _)) = field.name.split_last() else {
-    return Err(malformed(at, "empty field name"));
-  };
-  // RFC 9112 §5.1: a server MUST reject whitespace between a field name and its
-  // colon — a recipient that trimmed it instead would disagree with one that
-  // did not about the field's name. Diagnosed ahead of the token check, which
-  // would otherwise report SP and HTAB as ordinary non-token bytes.
-  if last == b' ' || last == b'\t' {
-    return Err(malformed(
-      at.saturating_add(field.name.len()).saturating_sub(1),
-      "whitespace between the field name and colon",
-    ));
+    #[inline(always)]
+    fn call<S: swar::Scan>(self, scan: S) -> Self::Output {
+      validate_field_line_scan(scan, self.body, self.at, self.first)
+    }
   }
-  if let Some(offset) = field.name.iter().position(|&b| !is_token_byte(b)) {
-    return Err(malformed(
-      at.saturating_add(offset),
-      "field name is not a token",
-    ));
-  }
-
-  // `validate_field_value` reports offsets within the trimmed value it was
-  // handed, so they are rebased past the name, the colon, and the OWS.
-  if let Err(offset) = validate_field_value(field.value) {
-    return Err(malformed(
-      at.saturating_add(field.value_at).saturating_add(offset),
-      "control byte in the field value",
-    ));
-  }
-  Ok(field)
+  swar::dispatch_with(tier, ValidateFieldLine { body, at, first })
 }
