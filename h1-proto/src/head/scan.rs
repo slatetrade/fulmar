@@ -4,8 +4,9 @@
 //! Two bounds keep a head from being a lever on memory or CPU: `MAX_HEAD_BYTES`
 //! caps the block a peer may spend before terminating it, and `MAX_HEADERS`
 //! caps how many field lines it may pack into that block. Neither needs an
-//! allocator — the scan borrows the caller's buffer and records only what the
-//! core reads back later (`KeyFields`), never a field table.
+//! allocator — the scan borrows the caller's buffer. Of the fields it records what
+//! the core reads back later (`KeyFields`), and where each one is if the driver has
+//! lent room for that.
 //!
 //! Reading a head is two steps, because they answer different questions and run
 //! at different times. `find_head_end` answers "has the peer finished sending a
@@ -16,6 +17,7 @@
 
 use super::{
   LineEnd, delimit_line, delimit_line_scan, malformed,
+  stateless::HeaderSpan,
   swar::{self, Scan, WithScan},
   validate_field_line,
   view::HeadView,
@@ -442,19 +444,21 @@ fn finish_invalid_head_block<T>(head: &[u8], at: usize, first: bool) -> Result<T
 /// [`scan_head`]: bare CR/LF and byte-cap errors fire immediately, while
 /// field-syntax and header-count errors are deferred until the terminating
 /// empty line arrives so partial buffers still report `Ok(None)`.
-pub(crate) fn scan_head_from_buffer(
-  input: &[u8],
-) -> Result<Option<(usize, HeadView<'_>)>, H1Error> {
-  struct ScanHeadFromBuffer<'a> {
+pub(crate) fn scan_head_from_buffer<'a>(
+  input: &'a [u8],
+  spans: &mut [HeaderSpan],
+) -> Result<Option<(usize, HeadView<'a>)>, H1Error> {
+  struct ScanHeadFromBuffer<'a, 's> {
     input: &'a [u8],
+    spans: &'s mut [HeaderSpan],
   }
 
-  impl<'a> WithScan for ScanHeadFromBuffer<'a> {
+  impl<'a> WithScan for ScanHeadFromBuffer<'a, '_> {
     type Output = Result<Option<(usize, HeadView<'a>)>, H1Error>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
-      let input = self.input;
+      let Self { input, spans } = self;
       let limit = input.len().min(MAX_HEAD_BYTES);
       let bounded = input.get(..limit).unwrap_or(input);
 
@@ -543,6 +547,9 @@ pub(crate) fn scan_head_from_buffer(
           FieldSpan::from_bounded(value_at, value.len()),
           &mut key,
         );
+        if let Some(span) = spans.get_mut(field_count) {
+          *span = HeaderSpan::from_bounded(at, name_len, value_at, value.len());
+        }
         field_count = field_count.wrapping_add(1);
         at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
         rest = next_rest;
@@ -556,9 +563,9 @@ pub(crate) fn scan_head_from_buffer(
   }
 
   if input.len() < swar::HEAD_WIDE_DISPATCH_MIN {
-    swar::dispatch_baseline(ScanHeadFromBuffer { input })
+    swar::dispatch_baseline(ScanHeadFromBuffer { input, spans })
   } else {
-    swar::dispatch(ScanHeadFromBuffer { input })
+    swar::dispatch(ScanHeadFromBuffer { input, spans })
   }
 }
 
@@ -574,13 +581,18 @@ pub(crate) fn scan_head_from_buffer(
 /// `field-vchar`/SP/HTAB once OWS is trimmed (RFC 9110 §5.5, `obs-text`
 /// included), no obs-fold continuation line (RFC 9112 §5.2), and no whitespace
 /// where the first field name belongs (§2.2) — counts the lines against
-/// `MAX_HEADERS`, and records `KeyFields`. No field table is built: the view
-/// re-walks the block on demand.
+/// `MAX_HEADERS`, and records `KeyFields`.
 ///
 /// The start line is delimited but NOT parsed. Whether it is a request-line or
 /// a status-line is the caller's context, so the caller runs the matching codec
 /// over `HeadView::start_line_body`.
-pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
+///
+/// The places of the fields go into `spans`, of as many as it has room for. The view
+/// does not know of them.
+pub(crate) fn scan_head<'a>(
+  head: &'a [u8],
+  spans: &mut [HeaderSpan],
+) -> Result<HeadView<'a>, H1Error> {
   // Every offset the view stores is a u32 that the cap makes exact. A block
   // over the cap never came from `find_head_end`; it is refused here rather
   // than silently truncated into one.
@@ -588,16 +600,17 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
     return Err(H1Error::HeadTooLarge(MAX_HEAD_BYTES));
   }
 
-  struct ScanHead<'a> {
+  struct ScanHead<'a, 's> {
     head: &'a [u8],
+    spans: &'s mut [HeaderSpan],
   }
 
-  impl<'a> WithScan for ScanHead<'a> {
+  impl<'a> WithScan for ScanHead<'a, '_> {
     type Output = Result<HeadView<'a>, H1Error>;
 
     #[inline(always)]
     fn call<S: Scan>(self, scan: S) -> Self::Output {
-      let head = self.head;
+      let Self { head, spans } = self;
 
       let start_line_end = match delimit_line_scan(scan, head) {
         // RFC 9112 §2.1 puts a start-line before the field lines, so the first
@@ -686,6 +699,9 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
           FieldSpan::from_bounded(value_at, value.len()),
           &mut key,
         );
+        if let Some(span) = spans.get_mut(field_count) {
+          *span = HeaderSpan::from_bounded(at, name_len, value_at, value.len());
+        }
         field_count = field_count.wrapping_add(1);
         at = value_at.wrapping_add(val_raw_len).wrapping_add(2);
         rest = next_rest;
@@ -694,9 +710,9 @@ pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
   }
 
   if head.len() < swar::HEAD_WIDE_DISPATCH_MIN {
-    swar::dispatch_baseline(ScanHead { head })
+    swar::dispatch_baseline(ScanHead { head, spans })
   } else {
-    swar::dispatch(ScanHead { head })
+    swar::dispatch(ScanHead { head, spans })
   }
 }
 
@@ -856,9 +872,28 @@ pub(super) fn record_key_field(name: &[u8], value: &[u8], span: FieldSpan, key: 
   }
 }
 
+/// The scanners for a test that asks for no places of fields.
+#[cfg(test)]
+pub(crate) mod by_value {
+  use crate::{error::H1Error, head::HeadView};
+
+  pub(crate) fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
+    super::scan_head(head, &mut [])
+  }
+
+  pub(crate) fn scan_head_from_buffer(
+    input: &[u8],
+  ) -> Result<Option<(usize, HeadView<'_>)>, H1Error> {
+    super::scan_head_from_buffer(input, &mut [])
+  }
+}
+
 #[cfg(test)]
 mod tests {
-  use super::*;
+  use super::{
+    by_value::{scan_head, scan_head_from_buffer},
+    *,
+  };
 
   const HEAD: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Raw: caf\xC3\xA9\r\n\r\n";
 
@@ -1062,7 +1097,10 @@ mod tests {
 
 #[cfg(all(test, any(feature = "std", feature = "alloc", feature = "no-atomic")))]
 mod heap_tests {
-  use super::*;
+  use super::{
+    by_value::{scan_head, scan_head_from_buffer},
+    *,
+  };
 
   // RFC 9112 §3 (a server MUST answer an over-long request-target with 414) vs
   // RFC 9110 §5.4 with RFC 6585 §5 (an over-large field section is a 431): the

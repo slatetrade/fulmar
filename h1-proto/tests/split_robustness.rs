@@ -90,8 +90,8 @@ use core::time::Duration;
 use std::time::Instant;
 
 use h1_proto::{
-  BodyPlan, Client, ClientTunnelOutcome, Connection, Event, General, HeadView, Item, Items,
-  MAX_HEAD_BYTES, Server, StartLine, Target, Transport, Tunnel, Version,
+  BodyPlan, Client, ClientTunnelOutcome, Connection, Event, General, HeadView, HeaderSlots, Item,
+  Items, MAX_HEAD_BYTES, Server, StartLine, Target, Transport, Tunnel, Version,
 };
 use proptest::prelude::*;
 
@@ -123,6 +123,10 @@ const OFFER: &[(&str, &[u8])] = &[
 /// RFC 9110 §9.3.6's CONNECT names its destination in the request-target, so its
 /// field section carries only the authority RFC 9112 §3.2 asks for.
 const CONNECT_FIELDS: &[(&str, &[u8])] = &[("Host", b"example.com:443")];
+
+/// What a driver lends. As many places as the head with the most fields needs, so that
+/// this one has room and none to spare.
+type Slots = HeaderSlots<5>;
 
 /// The RFC 9112 §3.2.3 `uri-host ":" port` target of the CONNECT entry. The port
 /// is not optional: RFC 9110 §9.3.6 makes sending it a client MUST.
@@ -525,11 +529,14 @@ impl Endpoint {
     }
   }
 
-  /// Offers the driver's buffer from its unconsumed start.
-  fn handle<'a>(&mut self, input: &'a [u8]) -> Items<'a, '_> {
-    match self {
-      Self::Server(server) => server.handle(input),
-      Self::Client(client) => client.handle(input),
+  /// Offers the driver's buffer from its unconsumed start, and `slots` with it where
+  /// the driver lends them.
+  fn handle<'a>(&mut self, input: &'a [u8], slots: Option<&'a mut Slots>) -> Items<'a, '_> {
+    match (self, slots) {
+      (Self::Server(server), None) => server.handle(input),
+      (Self::Server(server), Some(slots)) => server.handle_into(input, slots),
+      (Self::Client(client), None) => client.handle(input),
+      (Self::Client(client), Some(slots)) => client.handle_into(input, slots),
     }
   }
 
@@ -684,8 +691,14 @@ fn record(log: &mut Vec<Mirror>, item: Item<'_>) {
 
 /// The reference driver over a General-mode connection: the loop the module doc
 /// describes, run over `stream` delivered in the pieces `cuts` names.
-fn drive(mut endpoint: Endpoint, stream: &[u8], cuts: &[usize]) -> (Drive, Transport) {
+fn drive(
+  mut endpoint: Endpoint,
+  stream: &[u8],
+  cuts: &[usize],
+  lends_slots: bool,
+) -> (Drive, Transport) {
   let mut drive = Drive::default();
+  let mut slots = lends_slots.then(Slots::new);
   if let Some(request) = endpoint.open() {
     drive.log.push(Mirror::Sent(request));
   }
@@ -700,7 +713,7 @@ fn drive(mut endpoint: Endpoint, stream: &[u8], cuts: &[usize]) -> (Drive, Trans
     buffer.extend_from_slice(segment);
     loop {
       let consumed = {
-        let mut items = endpoint.handle(&buffer[start..]);
+        let mut items = endpoint.handle(&buffer[start..], slots.as_mut());
         while let Some(item) = items.next().expect("every corpus stream is valid HTTP/1.1") {
           record(&mut drive.log, item);
         }
@@ -748,7 +761,7 @@ fn drive(mut endpoint: Endpoint, stream: &[u8], cuts: &[usize]) -> (Drive, Trans
   let mut completed = None;
   {
     let offer = buffer.get(start..).unwrap_or_default();
-    let mut items = endpoint.handle(offer);
+    let mut items = endpoint.handle(offer, slots.as_mut());
     while let Some(item) = items
       .next()
       .expect("the corpus ends every message it starts")
@@ -879,11 +892,27 @@ fn taken_of(offer: &[u8], leftover: &[u8]) -> usize {
   offer.len().saturating_sub(leftover.len())
 }
 
-/// Runs `stream` through the driver `kind` names, split at `cuts`.
-fn drive_stream(kind: Kind, stream: &[u8], cuts: &[usize]) -> (Drive, Transport) {
+/// Runs `stream` through the driver `kind` names, split at `cuts`. A General driver lends
+/// its slots if `lends_slots` says so.
+fn drive_stream(
+  kind: Kind,
+  stream: &[u8],
+  cuts: &[usize],
+  lends_slots: bool,
+) -> (Drive, Transport) {
   match kind {
-    Kind::Server => drive(Endpoint::Server(Connection::new()), stream, cuts),
-    Kind::Client => drive(Endpoint::Client(Connection::new()), stream, cuts),
+    Kind::Server => drive(
+      Endpoint::Server(Connection::new()),
+      stream,
+      cuts,
+      lends_slots,
+    ),
+    Kind::Client => drive(
+      Endpoint::Client(Connection::new()),
+      stream,
+      cuts,
+      lends_slots,
+    ),
     Kind::Upgrade => drive_tunnel(false, stream, cuts),
     Kind::Connect => drive_tunnel(true, stream, cuts),
   }
@@ -900,14 +929,14 @@ fn drive_stream(kind: Kind, stream: &[u8], cuts: &[usize]) -> (Drive, Transport)
 /// differential must never require. Every comparison of THIS pair is a stream
 /// against ITSELF under a different segmentation, so there is nothing to invent:
 /// the two sides move together or the test fails.
-fn end_state(entry: &Entry, cuts: &[usize]) -> (Drive, Transport) {
-  drive_stream(entry.kind, entry.stream, cuts)
+fn end_state(entry: &Entry, cuts: &[usize], lends_slots: bool) -> (Drive, Transport) {
+  drive_stream(entry.kind, entry.stream, cuts, lends_slots)
 }
 
 /// Just the log and the counts, for the tests that compare against a written-out
 /// expectation.
 fn drive_entry(entry: &Entry, cuts: &[usize]) -> Drive {
-  end_state(entry, cuts).0
+  end_state(entry, cuts, false).0
 }
 
 /// Every cut point there is: the byte-at-a-time feed shape.
@@ -918,7 +947,7 @@ fn every_cut(len: usize) -> Vec<usize> {
 /// The deterministic half of the property: one shot, one byte at a time, and
 /// every single-cut split in between, all against the same baseline.
 fn assert_split_invariant(entry: &Entry) {
-  let whole = end_state(entry, &[]);
+  let whole = end_state(entry, &[], false);
   // Non-vacuity: a driver that recorded nothing would satisfy every equality
   // below, because a recording fault is shape-independent and would degrade all
   // three feed shapes into the same empty answer. So the baseline has to contain
@@ -932,7 +961,16 @@ fn assert_split_invariant(entry: &Entry) {
     entry.name
   );
 
-  let per_byte = end_state(entry, &every_cut(entry.stream.len()));
+  // Whether the driver lends its slots says where a walk over the fields looks, and
+  // nothing about what it finds. So every second split has them.
+  assert_eq!(
+    end_state(entry, &[], true),
+    whole,
+    "{}: the places of the fields say something else than the head",
+    entry.name
+  );
+
+  let per_byte = end_state(entry, &every_cut(entry.stream.len()), true);
   assert_eq!(
     per_byte, whole,
     "{}: byte-at-a-time diverged from one shot",
@@ -941,7 +979,7 @@ fn assert_split_invariant(entry: &Entry) {
 
   for cut in 1..entry.stream.len() {
     assert_eq!(
-      end_state(entry, &[cut]),
+      end_state(entry, &[cut], cut % 2 == 0),
       whole,
       "{}: a split at byte {cut} diverged from one shot",
       entry.name
@@ -1928,8 +1966,8 @@ proptest! {
   #[test]
   fn random_split_points_change_nothing((index, cuts) in corpus_and_cuts()) {
     let subject = &CORPUS[index];
-    let whole = end_state(subject, &[]);
-    let split = end_state(subject, &cuts);
+    let whole = end_state(subject, &[], false);
+    let split = end_state(subject, &cuts, true);
     prop_assert_eq!(
       split,
       whole,
@@ -2068,7 +2106,7 @@ fn byte_at_a_time_head_parse_stays_linear() {
 
   // The reference driver reaches the same head, so what is being timed below is
   // a parse that actually happened rather than one refused for its size.
-  let observed = drive_stream(Kind::Server, &head, &every_cut(head.len())).0;
+  let observed = drive_stream(Kind::Server, &head, &every_cut(head.len()), false).0;
   assert_eq!(observed.consumed, head.len());
   assert!(matches!(
     observed.log.first(),

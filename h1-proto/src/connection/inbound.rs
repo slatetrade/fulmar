@@ -43,7 +43,9 @@ use crate::{
   event::{ExchangeId, Item, Items},
   head::{
     HeadView, Received, RequestLine, StatusLine, Version, find_head_end, malformed,
-    received::FirstLine, scan::MAX_LEADING_EMPTY_LINES, skip_leading_empty_lines,
+    received::{FieldTable, FirstLine},
+    scan::MAX_LEADING_EMPTY_LINES,
+    skip_leading_empty_lines,
   },
   validate::{
     BodyFraming, HeadDirectives, check_response_head, has_close_option, validate_response,
@@ -354,14 +356,15 @@ fn receive<'a, L: FirstLine<'a>>(
   head: &mut Received<'a, L>,
   region: &'a [u8],
   watermark: usize,
+  table: &mut FieldTable<'a>,
 ) -> Result<bool, H1Error> {
   if watermark == 0 {
-    return head.read(region);
+    return head.read(region, table);
   }
   let Some(end) = find_head_end(region, watermark)? else {
     return Ok(false);
   };
-  head.read_block(region.get(..end).unwrap_or_default())?;
+  head.read_block(region.get(..end).unwrap_or_default(), table)?;
   Ok(true)
 }
 
@@ -384,7 +387,7 @@ fn server_head<'a>(
   let region = rest.get(skip..).unwrap_or_default();
 
   let mut head = Received::<RequestLine<'_>>::empty();
-  match receive(&mut head, region, *it.watermark) {
+  match receive(&mut head, region, *it.watermark, &mut it.table) {
     Ok(true) => {}
     Ok(false) => {
       // Need-more: nothing is consumed, and the scan resumes here next time.
@@ -464,7 +467,7 @@ fn client_head<'a>(
   // client's CRLF discard to a connection with nothing outstanding. With a
   // request in flight, the next byte is the status-line's first.
   let mut head = Received::<StatusLine<'_>>::empty();
-  match receive(&mut head, rest, *it.watermark) {
+  match receive(&mut head, rest, *it.watermark, &mut it.table) {
     Ok(true) => {}
     Ok(false) => {
       // `max` for the same reason as the server path above: a watermark belongs

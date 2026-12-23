@@ -3,7 +3,8 @@
 //!
 //! Unlike [`Connection`](crate::Connection), which drives a full stateful
 //! RFC 9112 exchange state machine and re-walks [`HeadView`](crate::HeadView)
-//! on demand, [`parse_request_head_into`] and [`parse_response_head_into`]
+//! on demand unless its driver lends it such a buffer too,
+//! [`parse_request_head_into`] and [`parse_response_head_into`]
 //! parse a single message head directly into a fixed-capacity stack table of
 //! compact 8-byte spans so callers can index and iterate header fields in O(1)
 //! without re-scanning the wire buffer and without heap allocation.
@@ -33,6 +34,7 @@ use core::iter::FusedIterator;
 
 use super::{
   LineEnd, delimit_line, delimit_line_scan, malformed, name_text,
+  received::FieldTable,
   request_line::{RequestLine, parse_request_line_body},
   scan::{
     BARE_CR_OR_LF, FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS, MAX_LEADING_EMPTY_LINES,
@@ -154,7 +156,9 @@ const _: () = assert!(
     && core::mem::align_of::<HeaderSlots<MAX_HEADERS>>() == 64
 );
 
-/// Fixed-capacity, lifetime-free stack storage for parsed header spans.
+/// Fixed-capacity, lifetime-free stack storage for parsed header spans: of the stateless
+/// parsers, and of a connection that is driven by
+/// [`handle_into`](crate::Connection::handle_into).
 ///
 /// Stores up to `N` compact 8-byte spans (512 bytes of span storage at the
 /// default `N = MAX_HEADERS`, versus 2,048 bytes for `[(&str, &[u8]); 64]`),
@@ -230,6 +234,16 @@ impl<const N: usize> HeaderSlots<N> {
   #[inline]
   pub(crate) fn spans_mut(&mut self) -> &mut [HeaderSpan] {
     &mut self.spans
+  }
+
+  /// The room of this buffer, for the heads of a connection.
+  pub(crate) fn lend(&mut self) -> FieldTable<'_> {
+    self.clear();
+    FieldTable {
+      spans: &mut self.spans,
+      #[cfg(feature = "memspan")]
+      positions: Some(&mut self.positions),
+    }
   }
 
   /// The scratch space, for the tests of what the index does with it.

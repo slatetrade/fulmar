@@ -12,7 +12,7 @@
 //! skips them as long as none of its tiers has an index.
 
 use super::{
-  super::scan::{MAX_HEAD_BYTES, MAX_LEADING_EMPTY_LINES, scan_head},
+  super::scan::{MAX_HEAD_BYTES, MAX_LEADING_EMPTY_LINES, by_value::scan_head},
   *,
 };
 
@@ -177,17 +177,15 @@ fn heads_from_the_field() {
   response(RESPONSE);
 }
 
-/// A head in pieces: every cut of it is unfinished, and comes again with more behind
-/// it. So none pays for the index, however it is cut.
 /// A connection reads its heads by the index: those that arrive whole, and those
 /// whose end it had to wait for.
 #[test]
 fn a_connection_reads_by_the_index() {
   fn check<'a, L: FirstLine<'a>>(head: &'a [u8]) {
     let mut whole = Received::<L>::empty();
-    assert_eq!(whole.read(head), Ok(true));
+    assert_eq!(whole.read(head, &mut FieldTable::none()), Ok(true));
     let mut measured = Received::<L>::empty();
-    assert_eq!(measured.read_block(head), Ok(()));
+    assert_eq!(measured.read_block(head, &mut FieldTable::none()), Ok(()));
     for received in [whole, measured] {
       assert_eq!(received.is_plain(), has_index(Tier::current().kind()));
       assert_eq!(received.view().block(), head);
@@ -207,12 +205,86 @@ fn a_measured_head_is_the_whole_block() {
   let head = b"GET / HTTP/1.1\r\nHost: www.example.com\r\nAccept: text/html\r\n\r\n";
   let block = join(&[head, head]);
   let refused = Received::<RequestLine<'_>>::empty()
-    .read_block(&block)
+    .read_block(&block, &mut FieldTable::none())
     .err();
   assert!(refused.is_some());
   assert_eq!(refused, scan_head(&block).err());
 }
 
+/// A table that is one place too short gives what no table gives, and costs one pass more.
+/// One that has just enough costs nothing.
+#[test]
+fn a_table_without_room_costs_one_pass() {
+  fn read<'a, L: FirstLine<'a>>(
+    tier: Tier,
+    head: &'a [u8],
+    mut table: FieldTable<'a>,
+  ) -> (Option<Received<'a, L>>, usize) {
+    let before = PASSES.get();
+    let mut received = Received::<L>::empty();
+    let is_read = received.read_at(tier, head, &mut table);
+    (is_read.then_some(received), PASSES.get() - before)
+  }
+
+  /// For a head of three fields. `passes` is what it costs without a table, and `is_valid`
+  /// whether it is read.
+  fn check<'a, L: FirstLine<'a>>(
+    tier: Tier,
+    head: &'a [u8],
+    (passes, is_valid): (usize, bool),
+    (three, two): &'a mut (HeaderSlots<3>, HeaderSlots<2>),
+  ) {
+    let (want, without) = read::<L>(tier, head, FieldTable::none());
+    let (placed, with_room) = read::<L>(tier, head, three.lend());
+    let (got, too_short) = read::<L>(tier, head, two.lend());
+    let has_index = has_index(tier.kind());
+    let costs = if has_index {
+      [passes, passes, passes + 1]
+    } else {
+      [0; 3]
+    };
+    assert_eq!(
+      [without, with_room, too_short],
+      costs,
+      "{tier:?} on {head:?}"
+    );
+
+    assert_eq!(want.is_some(), has_index && is_valid);
+    let places = |read: Option<Received<'a, L>>| read.map(|head| head.view().places());
+    assert_eq!(places(want), want.map(|_| 0));
+    assert_eq!(places(placed), want.map(|_| 3));
+    assert_eq!(places(got), want.map(|_| 0));
+    if let (Some(want), Some(got)) = (want, got) {
+      assert_same_place(got.view().block(), want.view().block());
+      oracle::assert_views_eq(head, got.view(), want.view());
+      assert_received_agrees(&got, head);
+    }
+  }
+
+  let last_fields: [(&[u8], (usize, bool)); 5] = [
+    (b"X: 1\r\n", (1, true)),
+    // Two blanks in front of a value are for the second pass.
+    (b"X:  1\r\n", (2, true)),
+    (b"X: \xc3\xa9\r\n", (2, true)),
+    // Here the first pass counts a line more than there is.
+    (b"X: a\tb:c\r\n", (2, true)),
+    (b"X : 1\r\n", (2, false)),
+  ];
+  let others = b"Host: www.example.com\r\nAccept: text/html, text/plain;q=0.8\r\n";
+  for tier in tiers() {
+    for (last, want) in last_fields {
+      let head = join(&[b"GET /index.html HTTP/1.1\r\n", others, last, b"\r\n"]);
+      let slots = &mut (HeaderSlots::new(), HeaderSlots::new());
+      check::<RequestLine<'_>>(tier, &head, want, slots);
+      let head = join(&[b"HTTP/1.1 200 OK\r\n", others, last, b"\r\n"]);
+      let slots = &mut (HeaderSlots::new(), HeaderSlots::new());
+      check::<StatusLine<'_>>(tier, &head, want, slots);
+    }
+  }
+}
+
+/// A head in pieces: every cut of it is unfinished, and comes again with more behind
+/// it. So none pays for the index, however it is cut.
 #[test]
 fn every_piece_of_a_head() {
   let step = scale(1, 1, 37);
@@ -643,7 +715,7 @@ fn a_head_beyond_16_bits() {
     let input = join(&[&head, b"body"]);
     for tier in tiers() {
       let mut slots = HeaderSlots::<MAX_HEADERS>::new();
-      let read = read_head::<PlainRequestLine>(
+      let read = read_head_if_room::<PlainRequestLine>(
         tier,
         &input,
         &mut Positions::poisoned(),
@@ -651,6 +723,7 @@ fn a_head_beyond_16_bits() {
         &mut KeyFields::default(),
       );
       let end = (past == 0 && has_index(tier.kind())).then_some(most);
+      let read = read.ok().flatten();
       assert_eq!(read.map(|head| head.end), end, "{tier:?}, {past} past");
     }
   }

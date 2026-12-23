@@ -94,7 +94,7 @@ use crate::{
   body::{BodyDecoder, Budget},
   error::{Error, H1Error, Refusal},
   event::{Event, ExchangeId, Item, Items, SWITCHED},
-  head::Version,
+  head::{HeaderSlots, Version, received::FieldTable},
 };
 
 pub use outbound::{BodyPlan, NO_TRAILERS, PayloadFraming};
@@ -1617,6 +1617,34 @@ impl<Ro: Role> Connection<Ro, General> {
   /// stay valid after the iterator is gone.
   #[inline]
   pub fn handle<'a>(&mut self, input: &'a [u8]) -> Items<'a, '_> {
+    self.items(input, FieldTable::none())
+  }
+
+  /// As [`handle`](Self::handle), and notes in `slots` where each field of a head is.
+  ///
+  /// The connection finds that out in any case while it reads the head. After `handle`
+  /// it is forgotten, and [`HeadView::headers`](crate::HeadView::headers), `header` and
+  /// `header_all` each walk over the head from its first line. After this call they look
+  /// into the notes instead. They answer the same, in less time.
+  ///
+  /// The heads of one offer share the room, in the order they arrive: a client's interim
+  /// responses and the final one behind them. A head with more fields than are left is
+  /// walked over as after `handle`.
+  ///
+  /// The items borrow `slots` for as long as `input`. One buffer for each worker is
+  /// enough, whatever it holds from an earlier call. It counts as empty afterwards: a
+  /// head's fields are its view's.
+  #[inline]
+  pub fn handle_into<'a, const N: usize>(
+    &mut self,
+    input: &'a [u8],
+    slots: &'a mut HeaderSlots<N>,
+  ) -> Items<'a, '_> {
+    self.items(input, slots.lend())
+  }
+
+  #[inline]
+  fn items<'a>(&mut self, input: &'a [u8], table: FieldTable<'a>) -> Items<'a, '_> {
     // Each offer starts at the driver's unconsumed byte, so the count is per
     // offer; the FSM state it left behind is what carries across.
     self.consumed = 0;
@@ -1641,6 +1669,7 @@ impl<Ro: Role> Connection<Ro, General> {
     } = self;
     Items::new(
       input,
+      table,
       Borrows {
         is_client: Ro::IS_CLIENT,
         // BY VALUE, which is the whole of the "cannot be raised" argument: the

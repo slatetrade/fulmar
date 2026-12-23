@@ -11,7 +11,9 @@
 use super::*;
 use crate::{
   connection::{Connection, General, Server},
-  head::{request_line::parse_request_line, scan::scan_head, status_line::parse_status_line},
+  head::{
+    request_line::parse_request_line, scan::by_value::scan_head, status_line::parse_status_line,
+  },
 };
 
 const REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example.com\r\n\r\n";
@@ -430,7 +432,7 @@ fn item_debug_prints_lengths_and_no_peer_bytes() {
 mod heap {
   use crate::{
     event::*,
-    head::{scan::scan_head, status_line::parse_status_line},
+    head::{scan::by_value::scan_head, status_line::parse_status_line},
   };
 
   // A driver's trace line has to say WHICH exchange an item belongs to and what

@@ -343,12 +343,17 @@ no_panic_shim! {
 }
 
 no_panic_shim! {
-  /// Shim over `receive_request_head` and the walk over the fields of its view.
-  fn shim_receive_request_head(input: &[u8]) -> Result<Option<usize>, H1Error> {
-    let Some((view, framing)) = receive_request_head(input)? else {
+  /// Shim over `receive_request_head` and the walk over the fields of its view, which
+  /// goes over their places when there are slots.
+  fn shim_receive_request_head(
+    input: &[u8],
+    slots: Option<&mut HeaderSlots<8>>,
+  ) -> Result<Option<usize>, H1Error> {
+    let Some((view, framing)) = receive_request_head(input, slots)? else {
       return Ok(None);
     };
     let mut acc = usize::from(framing == BodyFraming::Chunked);
+    acc = acc.wrapping_add(view.header("Host").map_or(0, <[u8]>::len));
     for (name, value) in view.headers() {
       acc = acc.wrapping_add(name.len()).wrapping_add(value.len());
     }
@@ -358,31 +363,45 @@ no_panic_shim! {
 
 #[test]
 fn a_connections_request_heads_are_panic_free() {
+  let mut slots = HeaderSlots::<8>::new();
   let names = "Host".len() + "Transfer-Encoding".len();
-  let values = "www.example.com".len() + "chunked".len();
+  let values = "www.example.com".len() * 2 + "chunked".len();
+  let chunked =
+    b"POST /submit?x=1 HTTP/1.1\r\nHost: www.example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
   assert_eq!(
-    shim_receive_request_head(black_box(
-      b"POST /submit?x=1 HTTP/1.1\r\nHost: www.example.com\r\nTransfer-Encoding: chunked\r\n\r\n"
-    )),
+    shim_receive_request_head(black_box(chunked), black_box(None)),
+    Ok(Some(1 + names + values))
+  );
+  assert_eq!(
+    shim_receive_request_head(black_box(chunked), black_box(Some(&mut slots))),
     Ok(Some(1 + names + values))
   );
   // Too short for the index.
   assert_eq!(
-    shim_receive_request_head(black_box(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")),
-    Ok(Some("Hosth".len()))
+    shim_receive_request_head(
+      black_box(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"),
+      black_box(Some(&mut slots))
+    ),
+    Ok(Some("Hosthh".len()))
   );
   // Two `Host` lines, which the validation refuses.
   assert!(
-    shim_receive_request_head(black_box(
-      b"GET / HTTP/1.1\r\nHost: www.example.com\r\nHost: www.example.com\r\nAccept: */*\r\n\r\n"
-    ))
+    shim_receive_request_head(
+      black_box(
+        b"GET / HTTP/1.1\r\nHost: www.example.com\r\nHost: www.example.com\r\nAccept: */*\r\n\r\n"
+      ),
+      black_box(None)
+    )
     .is_err()
   );
   // No end yet.
   assert_eq!(
-    shim_receive_request_head(black_box(
-      b"GET / HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: a client that is slow to finish"
-    )),
+    shim_receive_request_head(
+      black_box(
+        b"GET / HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: a client that is slow to finish"
+      ),
+      black_box(None)
+    ),
     Ok(None)
   );
 }

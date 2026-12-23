@@ -38,6 +38,7 @@ LIMITS = {
     # Four answers of the validation, each a byte, that are tested as one number. Only
     # branches depend on them.
     "connection_request": 1,
+    "connection_request_into": 1,
     "connection_response": 0,
 }
 

@@ -5,8 +5,13 @@
 
 use std::hint::black_box;
 
-use h1_proto::{BodyPlan, Client, Connection, General, Item, OwnedHead, Server, Target};
+use h1_proto::{
+  BodyPlan, Client, Connection, General, HeaderSlots, Item, OwnedHead, Server, Target,
+};
 use libfuzzer_sys::{arbitrary::Unstructured, fuzz_target};
+
+/// Too few for many heads, so that some of them have places and others do not.
+type Slots = HeaderSlots<4>;
 
 fn walk_view(view: &h1_proto::HeadView<'_>) {
   let _ = black_box(view.request_line());
@@ -28,8 +33,9 @@ fn walk_view(view: &h1_proto::HeadView<'_>) {
   }
 }
 
-fn drive_server(chunks: &[&[u8]]) {
+fn drive_server(chunks: &[&[u8]], lends_slots: bool) {
   let mut conn = Connection::<Server, General>::new();
+  let mut slots = Slots::new();
   let mut buf = Vec::new();
   let mut start = 0usize;
   let mut out = [0u8; 256];
@@ -40,7 +46,11 @@ fn drive_server(chunks: &[&[u8]]) {
     for _ in 0..8 {
       let mut errored = false;
       let consumed = {
-        let mut items = conn.handle(&buf[start..]);
+        let mut items = if lends_slots {
+          conn.handle_into(&buf[start..], &mut slots)
+        } else {
+          conn.handle(&buf[start..])
+        };
         loop {
           match items.next() {
             Ok(Some(Item::Head { view, .. })) => walk_view(&view),
@@ -85,8 +95,9 @@ fn drive_server(chunks: &[&[u8]]) {
   let _ = conn.handle_eof();
 }
 
-fn drive_client(chunks: &[&[u8]]) {
+fn drive_client(chunks: &[&[u8]], lends_slots: bool) {
   let mut conn = Connection::<Client, General>::new();
+  let mut slots = Slots::new();
   let mut out = [0u8; 128];
   let fields: &[(&str, &[u8])] = &[("Host", b"example.com")];
   let target = Target::Origin {
@@ -100,7 +111,11 @@ fn drive_client(chunks: &[&[u8]]) {
     buf.extend_from_slice(chunk);
     let mut errored = false;
     let consumed = {
-      let mut items = conn.handle(&buf[start..]);
+      let mut items = if lends_slots {
+        conn.handle_into(&buf[start..], &mut slots)
+      } else {
+        conn.handle(&buf[start..])
+      };
       loop {
         match items.next() {
           Ok(Some(Item::Head { view, .. })) => walk_view(&view),
@@ -133,9 +148,12 @@ fn drive_client(chunks: &[&[u8]]) {
 }
 
 fuzz_target!(|data: &[u8]| {
+  // Every second input lends slots to the whole feeds, and the others to the split ones.
+  let lends_slots = data.len() % 2 == 0;
+
   // 1) Whole-buffer feeds for both Server and Client roles.
-  drive_server(&[data]);
-  drive_client(&[data]);
+  drive_server(&[data], lends_slots);
+  drive_client(&[data], lends_slots);
 
   // 2) Arbitrary chunked-read splits exercising incremental watermark resumption.
   let mut u = Unstructured::new(data);
@@ -146,7 +164,7 @@ fuzz_target!(|data: &[u8]| {
     let lo = split_a.min(split_b);
     let hi = split_a.max(split_b);
     let parts = [&data[..lo], &data[lo..hi], &data[hi..]];
-    drive_server(&parts);
-    drive_client(&parts);
+    drive_server(&parts, !lends_slots);
+    drive_client(&parts, !lends_slots);
   }
 });

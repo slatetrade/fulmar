@@ -94,7 +94,7 @@ use crate::{
   grammar::lists_a_protocol,
   head::{
     HeadView, Headers, Received, RequestLine, StatusLine, Target, Version, encode::check_target,
-    find_head_end, malformed, scan::KeyFields, skip_leading_empty_lines,
+    find_head_end, malformed, received::FieldTable, scan::KeyFields, skip_leading_empty_lines,
   },
   validate::{
     BodyFraming, check_response_head, ends_persistence, has_close_option, has_close_option_key,
@@ -1332,7 +1332,7 @@ impl Connection<Client, Tunnel> {
     let leftover = input.get(end..).unwrap_or_default();
 
     let mut read = Received::<StatusLine<'_>>::empty();
-    if let Err(error) = read.read_block(head) {
+    if let Err(error) = read.read_block(head, &mut FieldTable::none()) {
       return Err(self.fail(error));
     }
     let (view, status) = (*read.view(), *read.line());
@@ -2530,7 +2530,7 @@ fn classify(
   exchange: ExchangeId,
 ) -> Result<(HeadView<'_>, RequestLine<'_>, Handshake, bool), H1Error> {
   let mut read = Received::<RequestLine<'_>>::empty();
-  read.read_block(head)?;
+  read.read_block(head, &mut FieldTable::none())?;
   let (framing, directives) = read.validate()?;
   let (view, request) = (read.view().with_exchange(exchange), *read.line());
   // Every handshake message here is its head — see `HANDSHAKE_HAS_NO_CONTENT`.

@@ -1187,7 +1187,7 @@ fn ascii_digit(value: u16) -> Option<u8> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::head::{Version, request_line::parse_request_line, scan::scan_head};
+  use crate::head::{Version, request_line::parse_request_line, scan::by_value::scan_head};
   use core::cell::Cell;
 
   /// The target most of these tests are not about.
