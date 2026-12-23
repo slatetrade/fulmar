@@ -275,7 +275,31 @@ const CORPUS: &[Entry] = &[
     kind: Kind::Upgrade,
     stream: b"HTTP/1.1 403 Forbidden\r\n\r\nthis realm does not upgrade",
   },
+  // RFC 9112 §2.1 once more, with heads of a few hundred bytes. A reader that takes
+  // many bytes at a time is at work in these and not in the short ones, and it may
+  // not read on into the message behind a head.
+  Entry {
+    name: "long request heads",
+    kind: Kind::Server,
+    stream: LONG_REQUESTS,
+  },
+  // The same for responses. RFC 9110 §5.5 allows `obs-text` in a value.
+  Entry {
+    name: "long response head",
+    kind: Kind::Client,
+    stream: b"HTTP/1.1 200 OK\r\nDate: Thu, 24 Dec 2026 15:30:00 GMT\r\nServer: caf\xe9\r\n\
+              Cache-Control: max-age=3600, public\r\nContent-Type: text/plain\r\n\
+              Content-Length: 5\r\n\r\nhello",
+  },
 ];
+
+/// A request without a body and one with a counted body. OWS stands around one value
+/// (RFC 9112 §5), and another is empty.
+const LONG_REQUESTS: &[u8] = b"GET /search?q=split&page=2 HTTP/1.1\r\nHost: www.example.com\r\n\
+    User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0\r\n\
+    Accept: text/html,application/xhtml+xml\r\nAccept-Language:\ten-GB \r\nX-Empty:\r\n\r\n\
+    POST /up HTTP/1.1\r\nHost: www.example.com\r\nContent-Type: text/plain; charset=utf-8\r\n\
+    Content-Length: 11\r\n\r\nhello world";
 
 /// One owned, comparable copy of a head's start line (RFC 9112 §2.1).
 ///
@@ -1020,6 +1044,18 @@ fn refused_upgrade_is_split_invariant() {
   assert_split_invariant(entry("refused upgrade offer"));
 }
 
+// RFC 9112 §2.1 for heads that a reader of many bytes at a time is at work in,
+// whether they arrive whole or their end has to be waited for.
+#[test]
+fn long_request_heads_are_split_invariant() {
+  assert_split_invariant(entry("long request heads"));
+}
+
+#[test]
+fn long_response_head_is_split_invariant() {
+  assert_split_invariant(entry("long response head"));
+}
+
 // The three shapes a refusal's content can take (RFC 9112 §6.3 items 6, 4 and
 // 8), split every way. The leftover a refusal reports is where that content
 // begins, and a split that moved it would move the first byte a caller reads —
@@ -1545,6 +1581,105 @@ fn the_mirror_records_what_the_close_delimited_refusal_states() {
   );
 }
 
+/// The owned form of a head's fields.
+fn owned(fields: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
+  let owned = |&(name, value): &(&str, &[u8])| (name.to_owned(), value.to_vec());
+  fields.iter().map(owned).collect()
+}
+
+// RFC 9112 §5: the OWS around a value is not part of it, and a value may be empty.
+#[test]
+fn the_mirror_records_what_the_long_requests_state() {
+  let head = |exchange, method: &str, target: &str, fields: &[(&str, &[u8])]| Mirror::Head {
+    exchange,
+    interim: false,
+    line: Line::Request {
+      method: method.to_owned(),
+      target: target.to_owned(),
+    },
+    field_count: fields.len(),
+    fields: owned(fields),
+  };
+  assert_eq!(
+    drive_entry(entry("long request heads"), &[]),
+    Drive {
+      log: vec![
+        head(
+          1,
+          "GET",
+          "/search?q=split&page=2",
+          &[
+            ("Host", b"www.example.com"),
+            (
+              "User-Agent",
+              b"Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+            ),
+            ("Accept", b"text/html,application/xhtml+xml"),
+            ("Accept-Language", b"en-GB"),
+            ("X-Empty", b""),
+          ]
+        ),
+        Mirror::Complete { exchange: 1 },
+        Mirror::Sent(RESPONSE.to_vec()),
+        head(
+          2,
+          "POST",
+          "/up",
+          &[
+            ("Host", b"www.example.com"),
+            ("Content-Type", b"text/plain; charset=utf-8"),
+            ("Content-Length", b"11"),
+          ]
+        ),
+        Mirror::Body {
+          exchange: 2,
+          data: b"hello world".to_vec(),
+        },
+        Mirror::Complete { exchange: 2 },
+        Mirror::Sent(RESPONSE.to_vec()),
+        Mirror::Eof { completed: None },
+      ],
+      events: vec![],
+      consumed: LONG_REQUESTS.len(),
+    }
+  );
+}
+
+#[test]
+fn the_mirror_records_what_the_long_response_states() {
+  let subject = entry("long response head");
+  let fields: &[(&str, &[u8])] = &[
+    ("Date", b"Thu, 24 Dec 2026 15:30:00 GMT"),
+    ("Server", b"caf\xe9"),
+    ("Cache-Control", b"max-age=3600, public"),
+    ("Content-Type", b"text/plain"),
+    ("Content-Length", b"5"),
+  ];
+  assert_eq!(
+    drive_entry(subject, &[]),
+    Drive {
+      log: vec![
+        Mirror::Sent(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n".to_vec()),
+        Mirror::Head {
+          exchange: 1,
+          interim: false,
+          line: Line::Status { code: 200 },
+          field_count: fields.len(),
+          fields: owned(fields),
+        },
+        Mirror::Body {
+          exchange: 1,
+          data: b"hello".to_vec(),
+        },
+        Mirror::Complete { exchange: 1 },
+        Mirror::Eof { completed: None },
+      ],
+      events: vec![],
+      consumed: subject.stream.len(),
+    }
+  );
+}
+
 // The corpus floor: every entry carries an absolute pin, and this is what says
 // so. A new entry with only the equality property behind it is the gap the six
 // pins above closed, so adding one without its pin fails here.
@@ -1552,7 +1687,7 @@ fn the_mirror_records_what_the_close_delimited_refusal_states() {
 fn every_corpus_entry_carries_an_absolute_pin() {
   const SOURCE: &str = include_str!("split_robustness.rs");
   assert!(
-    CORPUS.len() >= 14,
+    CORPUS.len() >= 16,
     "the corpus lost entries: {} left",
     CORPUS.len()
   );
