@@ -94,12 +94,16 @@ settles is whether a MUST that binds an intermediary is enforced, and it is not.
 | `std` | ✅ | `thiserror/default` and `uri-proto/std` |
 | `alloc` | | `uri-proto/alloc` (heap tier without `std`) |
 | `no-atomic` | | `uri-proto/no-atomic` (heap tier without `std` and without native atomic CAS) |
+| `decompress` | | bounded `gzip` and `deflate` decoding, through `miniz_oxide`; turns on no tier |
+| `memspan` | | SIMD scanning, through `memspan`; turns on no tier |
 
-`thiserror` and `uri-proto` are this crate's only dependencies: `std` enables
+`thiserror` and `uri-proto` are this crate's only required dependencies:
+`decompress` adds `miniz_oxide`, and `memspan` adds `memspan`. `std` enables
 `thiserror`'s default `std` feature and `uri-proto/std`, while `alloc` and
 `no-atomic` forward directly to `uri-proto` — the same tiers `h1-proto` and
 `websocket-proto` publish, so a caller forwards one flag rather than
-translating between two vocabularies.
+translating between two vocabularies. With `memspan` on, `std` and `alloc`
+forward to it as well.
 `no-atomic` names the heap tier for cores with **no native atomic CAS**
 (Cortex-M0+ / `thumbv6m`, e.g. the RP2040) — it stands in for `alloc` on such a
 core rather than accompanying it.
