@@ -385,6 +385,8 @@ fn build_corpus() -> Vec<String> {
   .map(String::from)
   .collect();
 
+  let mut generated = Vec::new();
+
   // Generated combinations of scheme / authority / path / query / fragment.
   let schemes = ["http", "https", "HTTP", "HTTPS", "ftp", "1http"];
   let auths = [
@@ -412,7 +414,7 @@ fn build_corpus() -> Vec<String> {
   for s in schemes {
     for a in auths {
       for r in rests {
-        cases.push(format!("{s}://{a}{r}"));
+        generated.push(format!("{s}://{a}{r}"));
       }
     }
   }
@@ -425,13 +427,17 @@ fn build_corpus() -> Vec<String> {
         for &b3 in alph {
           let buf = [b0, b1, b2, b3];
           if let Ok(s) = core::str::from_utf8(&buf) {
-            cases.push(s.to_owned());
+            generated.push(s.to_owned());
           }
         }
       }
     }
   }
 
+  // Miri takes more than a quarter of an hour for all of them. 61 is prime to the
+  // alphabet's length, so every byte still comes up in every place.
+  let step = if cfg!(miri) { 61 } else { 1 };
+  cases.extend(generated.into_iter().step_by(step));
   cases
 }
 
