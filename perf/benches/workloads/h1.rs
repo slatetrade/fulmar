@@ -68,6 +68,18 @@ pub(super) fn parse_response_strict(n: usize, region: &mut Region<'_>) {
   recv_response_stateless(n, region);
 }
 
+pub(super) fn index_get(n: usize, region: &mut Region<'_>) {
+  recv_request_indexed(&cut_head(GET, n), region);
+}
+
+pub(super) fn index_fields(n: usize, region: &mut Region<'_>) {
+  recv_request_indexed(&cut_head(FIELDS, n), region);
+}
+
+pub(super) fn index_response(n: usize, region: &mut Region<'_>) {
+  recv_response_indexed(n, region);
+}
+
 pub(super) fn send_get(n: usize, region: &mut Region<'_>) {
   send_request(&cut_head(GET, n), region);
 }
@@ -180,6 +192,108 @@ fn recv_response_stateless(n: usize, region: &mut Region<'_>) {
     region(&mut || {
       black_box(parse_batch(black_box(&head), &mut slots));
     });
+  }
+}
+
+/// [`recv_request_stateless`] through the door of the index-first reader.
+fn recv_request_indexed(head: &[u8], region: &mut Region<'_>) {
+  #[allow(unused_imports)]
+  use index_fallback::*;
+  {
+    #[allow(unused_imports)]
+    use h1_proto::*;
+
+    let options = ParseOptions::strict();
+    let mut slots = HeaderSlots::<MAX_HEADERS>::new();
+    let mut scratch = __index::Scratch::new();
+    let mut parse_once = |buf: &[u8]| -> usize {
+      let parsed = __index::parse_request_head_into(buf, &mut slots, &mut scratch, options)
+        .expect("the perf request head is valid")
+        .expect("the perf request head is complete");
+      let mut seen = parsed.request_line().method.len();
+      for field in parsed.headers() {
+        seen += field.name_bytes().len() + field.value().len();
+      }
+      seen
+    };
+    assert_eq!(parse_once(head), read_request(head));
+    region(&mut || {
+      black_box(parse_once(black_box(head)));
+    });
+  }
+}
+
+/// [`recv_response_stateless`] through the door of the index-first reader.
+fn recv_response_indexed(n: usize, region: &mut Region<'_>) {
+  #[allow(unused_imports)]
+  use index_fallback::*;
+  {
+    #[allow(unused_imports)]
+    use h1_proto::*;
+
+    let head = cut_head(RESPONSE, 12);
+    let options = ParseOptions::strict();
+    let mut slots = HeaderSlots::<MAX_HEADERS>::new();
+    let mut scratch = __index::Scratch::new();
+    let mut parse_batch = |buf: &[u8]| -> usize {
+      let mut total = 0usize;
+      for _ in 0..n {
+        let parsed = __index::parse_response_head_into(buf, &mut slots, &mut scratch, options)
+          .expect("the perf response head is valid")
+          .expect("the perf response head is complete");
+        total += usize::from(parsed.status_line().code) + parsed.status_line().reason.len();
+        for field in parsed.headers() {
+          total += field.name_bytes().len() + field.value().len();
+        }
+      }
+      total
+    };
+    let mut scratch_out = vec![0u8; head.len() + 1024];
+    assert_eq!(
+      parse_batch(&head),
+      read_response(&head, &mut scratch_out) * n
+    );
+    region(&mut || {
+      black_box(parse_batch(black_box(&head)));
+    });
+  }
+}
+
+/// The door for a base side that has none: the public parsers. So the first table
+/// that has these rows shows the index beside the parsers it stands in front of.
+///
+/// An inner-block `use h1_proto::*;` shadows this module wherever `h1-proto` has
+/// one of the name.
+#[allow(dead_code)]
+mod index_fallback {
+  pub mod __index {
+    use h1_proto::{H1Error, HeaderSlots, ParseOptions, ParsedRequestHead, ParsedResponseHead};
+
+    pub struct Scratch;
+
+    impl Scratch {
+      pub const fn new() -> Self {
+        Self
+      }
+    }
+
+    pub fn parse_request_head_into<'a, 's, const N: usize>(
+      input: &'a [u8],
+      slots: &'s mut HeaderSlots<N>,
+      _: &mut Scratch,
+      options: ParseOptions,
+    ) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
+      h1_proto::parse_request_head_into(input, slots, options)
+    }
+
+    pub fn parse_response_head_into<'a, 's, const N: usize>(
+      input: &'a [u8],
+      slots: &'s mut HeaderSlots<N>,
+      _: &mut Scratch,
+      options: ParseOptions,
+    ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
+      h1_proto::parse_response_head_into(input, slots, options)
+    }
   }
 }
 
