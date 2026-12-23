@@ -147,8 +147,8 @@
 #
 # Environment: PERF_ALLOC_THRESHOLD, PERF_ALLOC_RATIO, PERF_WALL_THRESHOLD, PERF_WALL_RATIO,
 # PERF_ICOUNT_THRESHOLD, PERF_ICOUNT_RATIO, PERF_ICOUNT_J1, PERF_ICOUNT_SPREAD, PERF_ICOUNT_N,
-# PERF_ICOUNT_TIMEOUT, PERF_ICOUNT_JOBS, PERF_ICOUNT_DATA, PERF_RUNNER_IMAGE,
-# PERF_ROUNDS, PERF_INNER_ROUNDS, PERF_WORK, PERF_ONLY, PERF_LOCK.
+# PERF_ICOUNT_TIMEOUT, PERF_ICOUNT_JOBS, PERF_ICOUNT_DATA, PERF_ICOUNT_FAMILIES, PERF_FEATURES,
+# PERF_RUNNER_IMAGE, PERF_ROUNDS, PERF_INNER_ROUNDS, PERF_WORK, PERF_ONLY, PERF_LOCK.
 
 set -euo pipefail
 
@@ -283,6 +283,16 @@ icount_j1_rows=""
 # which costs time; `no` reads instructions only, and the table says so. Reads and writes are
 # advisory either way.
 : "${PERF_ICOUNT_DATA:=yes}"
+
+# Optional comma-separated workload families for the count stage (for example `W3,W4,W5`). Empty
+# counts every workload `wall_clock --list` prints.
+: "${PERF_ICOUNT_FAMILIES:=}"
+
+# Optional comma-separated features passed to `perf`'s build (`--features`). Empty builds the
+# default feature set; `memspan` selects `perf`'s opt-in `memspan` feature beside it. When the
+# merge-base's `perf` manifest does not declare a requested feature yet, head builds with it and
+# base builds with its default features.
+: "${PERF_FEATURES:=}"
 
 # How many times the two wall-clock binaries are INTERLEAVED. Interleaving rather than running all
 # of one side then all of the other is the half that matters: a runner whose throughput drifts over
@@ -570,16 +580,36 @@ resolve_locks() {
 #
 # Both `--bench` names are spelled out. Naming a target is LOUD when the package has no such target
 # (cargo exits 101 and lists the ones it has), where a filter that matches nothing warns and exits
-# 0. No `--features`: the `perf` member has none (see THE INSTRUMENT above).
+# 0. `PERF_FEATURES`, when non-empty, passes `--features` to head and — where its manifest declares
+# them — to base as well.
 build_side() {
-  local dir="$PERF_WORK/$1"
+  local side="$1"
+  local dir="$PERF_WORK/$side"
+  local feature_args=()
+  if [ -n "$PERF_FEATURES" ]; then
+    if [ "$side" = head ]; then
+      feature_args=(--features "$PERF_FEATURES")
+    else
+      local missing="" status=0
+      missing="$(python3 "$perf_dir/sides.py" has-features \
+        "$PERF_WORK/base.metadata.json" "$perf_package" "$PERF_FEATURES")" || status=$?
+      if [ "$status" -eq 0 ]; then
+        feature_args=(--features "$PERF_FEATURES")
+      elif [ "$status" -eq 3 ]; then
+        echo "perf: base's $perf_package manifest does not declare feature(s) ($missing); comparing head (--features $PERF_FEATURES) against base's default build"
+      else
+        stop "could not read the merge-base's declared features"
+      fi
+    fi
+  fi
   ( cd "$dir" \
-    && env CARGO_TARGET_DIR="$PERF_WORK/target-$1" \
+    && env CARGO_TARGET_DIR="$PERF_WORK/target-$side" \
        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$dir=/fulmar" \
        "${pin_env[@]}" \
        cargo build --locked -p "$perf_package" "${bench_args[@]}" \
+         ${feature_args[@]+"${feature_args[@]}"} \
          --profile bench --message-format=json-render-diagnostics \
-         > "$PERF_WORK/$1.build.json" )
+         > "$PERF_WORK/$side.build.json" )
 }
 
 # `compiled head|base`, after that side's build: the run goes on only if the build compiled the
@@ -836,6 +866,7 @@ if [ "$want_icount" -eq 1 ]; then
       --timeout "$PERF_ICOUNT_TIMEOUT" \
       --jobs "${PERF_ICOUNT_JOBS:-0}" \
       --data "$PERF_ICOUNT_DATA" \
+      --families "$PERF_ICOUNT_FAMILIES" \
       --threshold "$PERF_ICOUNT_THRESHOLD" \
       --j1-rows "$icount_j1_rows" \
       --j1-threshold "$PERF_ICOUNT_J1" \

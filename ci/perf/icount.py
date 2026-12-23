@@ -414,6 +414,11 @@ def main():
   parser.add_argument("--timeout", type=float, default=600.0, help="seconds, per callgrind run")
   parser.add_argument("--jobs", type=int, default=0, help="parallel runs; 0 is one per CPU")
   parser.add_argument("--data", choices=("yes", "no"), default="yes")
+  parser.add_argument(
+    "--families",
+    default="",
+    help="comma-separated workload families to count (e.g. W3,W4,W5); empty counts all",
+  )
   # The bound a reading's spread is held to, `compare.py`'s own: a row past it is read again.
   parser.add_argument("--threshold", type=float, help="the gate's line, in per cent")
   parser.add_argument("--j1-rows", default="", help="comma-separated workloads with J1's verdict")
@@ -491,6 +496,17 @@ def main():
     only = sorted(set(rows["head"].items()) ^ set(rows["base"].items()))
     fail(args.outcome, f"the two sides' wall_clock list different rows: {only}")
   rows = rows["head"]
+  families = [name.strip() for name in args.families.split(",") if name.strip()]
+  if families:
+    known_families = {family for family, _, _ in rows.values()}
+    unknown = [family for family in families if family not in known_families]
+    if unknown:
+      fail(args.outcome, f"--families names unknown family/families: {unknown}")
+    wanted = set(families)
+    rows = {name: info for name, info in rows.items() if info[0] in wanted}
+    if not rows:
+      fail(args.outcome, f"--families {families} matched no workloads")
+    print(f"icount: filtering to families {', '.join(families)} ({len(rows)} workloads)")
 
   os.makedirs(args.out, exist_ok=True)
   scratch = os.path.join(args.out, "runs")

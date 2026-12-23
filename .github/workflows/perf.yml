@@ -301,14 +301,23 @@ jobs:
   # dispatch with `base` as `--against`. On the trunk `--self` is the
   # determinism check: two builds of one source must count alike.
   icount:
-    name: instruction counts (${{ matrix.image }})
+    name: instruction counts (${{ matrix.image }}${{ matrix.features && format(', {0}', matrix.features) || '' }})
     strategy:
       # Each leg is its own reading; under the default a red leg would cancel
       # the others.
       fail-fast: false
       matrix:
-        image:
-          - ubuntu-24.04
+        include:
+          - image: ubuntu-24.04
+            features: ''
+            families: ''
+            label: ubuntu-24.04
+            suffix: ''
+          - image: ubuntu-24.04
+            features: memspan
+            families: W3,W4,W5
+            label: ubuntu-24.04 (memspan)
+            suffix: -memspan
     runs-on: ${{ matrix.image }}
     continue-on-error: true
     # Two builds and the count stage. Each callgrind run has its own bound in
@@ -317,8 +326,10 @@ jobs:
     timeout-minutes: 60
     env:
       PERF_ONLY: icount
+      PERF_FEATURES: ${{ matrix.features }}
+      PERF_ICOUNT_FAMILIES: ${{ matrix.families }}
       # Named in each table's heading.
-      PERF_RUNNER_IMAGE: ${{ matrix.image }}
+      PERF_RUNNER_IMAGE: ${{ matrix.label }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -340,7 +351,7 @@ jobs:
         with:
           # Keyed by the image as well, so a leg restores only what a build on
           # its own image saved.
-          shared-key: perf-icount-${{ matrix.image }}
+          shared-key: perf-icount-${{ matrix.image }}${{ matrix.suffix }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-targets: false
           cache-directories: |
@@ -376,6 +387,6 @@ jobs:
         with:
           # One name per leg: a second artifact of one name in one run fails
           # the upload.
-          name: icount-readings-${{ matrix.image }}
+          name: icount-readings-${{ matrix.image }}${{ matrix.suffix }}
           path: ${{ runner.temp }}/fulmar-perf/icount/*.json
           if-no-files-found: warn
