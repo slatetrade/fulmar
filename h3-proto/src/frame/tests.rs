@@ -137,6 +137,12 @@ fn goaway_frame_roundtrips_at_every_varint_width() {
   }
   assert_eq!(FrameType::GoAway.code(), 0x07);
   assert_eq!(FrameType::GoAway.as_str(), "GOAWAY");
+  assert!(FrameType::Data.is_data());
+  assert!(FrameType::Headers.is_headers());
+  assert!(FrameType::Settings.is_settings());
+  assert!(FrameType::GoAway.is_go_away());
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  assert_eq!(std::format!("{}", FrameType::Settings), "SETTINGS");
 }
 
 #[test]
@@ -161,4 +167,171 @@ fn goaway_encode_rejects_an_id_past_the_varint_range_and_a_short_buffer() {
     encode_goaway(64, &mut short),
     Err(FrameError::Varint(VarintError::Buffer(_)))
   ));
+}
+
+#[test]
+fn origin_and_priority_update_frame_types_decode() {
+  let mut buf = [0u8; 32];
+  for (code, expected_kind, expected_name) in [
+    (ORIGIN_FRAME_TYPE, FrameKind::Origin, "ORIGIN"),
+    (
+      PRIORITY_UPDATE_REQUEST_FRAME_TYPE,
+      FrameKind::PriorityUpdateRequest,
+      "PRIORITY_UPDATE_REQUEST",
+    ),
+    (
+      PRIORITY_UPDATE_PUSH_FRAME_TYPE,
+      FrameKind::PriorityUpdatePush,
+      "PRIORITY_UPDATE_PUSH",
+    ),
+  ] {
+    assert_eq!(expected_kind.as_str(), expected_name);
+    let n = encode_header_raw(code, 5, &mut buf).unwrap();
+    let (consumed, hdr) = decode_header(&buf[..n]).unwrap();
+    assert_eq!(consumed, n);
+    assert_eq!(hdr.kind(), expected_kind);
+    assert_eq!(hdr.length(), 5);
+  }
+}
+
+#[test]
+fn priority_update_codec_roundtrips_and_validates() {
+  let prio = Priority::new(0, true).unwrap();
+  let mut buf = [0u8; 32];
+
+  // Request stream update (0xf0700).
+  let n = encode_priority_update(PriorityTarget::Request(StreamId::new(8)), prio, &mut buf)
+    .expect("encode request priority update");
+  let (hdr_len, hdr) = decode_header(&buf[..n]).unwrap();
+  assert_eq!(hdr.kind(), FrameKind::PriorityUpdateRequest);
+  assert_eq!(hdr.length(), (n - hdr_len) as u64);
+  let decoded = decode_priority_update(false, &buf[hdr_len..n])
+    .expect("valid")
+    .expect("parsed");
+  assert_eq!(decoded.target(), PriorityTarget::Request(StreamId::new(8)));
+  assert_eq!(decoded.priority(), prio);
+
+  // Push stream update (0xf0701) with default priority (empty field value).
+  let n = encode_priority_update(PriorityTarget::Push(3), Priority::DEFAULT, &mut buf)
+    .expect("encode push priority update");
+  let (hdr_len, hdr) = decode_header(&buf[..n]).unwrap();
+  assert_eq!(hdr.kind(), FrameKind::PriorityUpdatePush);
+  let decoded = decode_priority_update(true, &buf[hdr_len..n])
+    .expect("valid")
+    .expect("parsed");
+  assert_eq!(decoded.target(), PriorityTarget::Push(3));
+  assert_eq!(decoded.priority(), Priority::DEFAULT);
+
+  // Empty payload or truncated element ID -> FrameError.
+  assert_eq!(decode_priority_update(false, &[]), Err(H3Error::FrameError));
+  assert_eq!(
+    decode_priority_update(false, &[0x40]),
+    Err(H3Error::FrameError)
+  );
+  // Non-client-bidi request stream ID -> IdError.
+  for bad_id in [1u8, 2, 3, 5] {
+    assert_eq!(
+      decode_priority_update(false, &[bad_id, b'u', b'=', b'1']),
+      Err(H3Error::IdError)
+    );
+  }
+  // Malformed Priority Field Value -> Ok(None) (ignored per RFC 9218 §7.1).
+  assert_eq!(decode_priority_update(false, b"\x04u=1,"), Ok(None));
+  // Out-of-range urgency ignored, valid incremental kept.
+  let partial = decode_priority_update(false, b"\x04u=9, i")
+    .unwrap()
+    .unwrap();
+  assert_eq!(partial.priority(), Priority::new(3, true).unwrap());
+
+  // Direct encoder rejects non-client-bidi request stream IDs with InvalidElementId,
+  // while push IDs are independent of stream-type low bits.
+  for bad_id in [1u64, 2, 3, 5, 6, 7] {
+    assert_eq!(
+      encode_priority_update(
+        PriorityTarget::Request(StreamId::new(bad_id)),
+        Priority::DEFAULT,
+        &mut buf,
+      ),
+      Err(FrameError::InvalidElementId)
+    );
+    assert!(
+      encode_priority_update(PriorityTarget::Push(bad_id), Priority::DEFAULT, &mut buf).is_ok()
+    );
+  }
+}
+
+mod properties {
+  use super::*;
+  use proptest::prelude::*;
+
+  proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 8 } else { 64 }))]
+
+    #[test]
+    fn priority_update_roundtrip(
+      stream_index in 0u64..=(crate::varint::MAX >> 2),
+      urgency in 0u8..=7,
+      incremental in any::<bool>(),
+    ) {
+      let id = StreamId::new(stream_index << 2);
+      let prio = Priority::new(urgency, incremental).unwrap();
+      let mut buf = [0u8; 32];
+      let n = encode_priority_update(PriorityTarget::Request(id), prio, &mut buf).unwrap();
+      let (hdr_len, hdr) = decode_header(&buf[..n]).unwrap();
+      prop_assert_eq!(hdr.kind(), FrameKind::PriorityUpdateRequest);
+      prop_assert_eq!(hdr.length(), (n - hdr_len) as u64);
+      let decoded = decode_priority_update(false, &buf[hdr_len..n]).unwrap().unwrap();
+      prop_assert_eq!(decoded.target(), PriorityTarget::Request(id));
+      prop_assert_eq!(decoded.priority(), prio);
+    }
+
+    #[test]
+    fn decode_priority_update_arbitrary_bytes_never_panics(
+      push in any::<bool>(),
+      bytes in proptest::collection::vec(any::<u8>(), 0..=128),
+    ) {
+      let _ = decode_priority_update(push, &bytes);
+    }
+
+    #[test]
+    fn server_push_varint_frames_roundtrip(push_id in 0u64..=crate::varint::MAX) {
+      let mut buf = [0u8; 16];
+      let n1 = encode_cancel_push(push_id, &mut buf).unwrap();
+      let (h1, hdr1) = decode_header(&buf[..n1]).unwrap();
+      prop_assert_eq!(hdr1.kind(), FrameKind::CancelPush);
+      prop_assert_eq!(decode_cancel_push(&buf[h1..n1]), Ok(push_id));
+
+      let n2 = encode_max_push_id(push_id, &mut buf).unwrap();
+      let (h2, hdr2) = decode_header(&buf[..n2]).unwrap();
+      prop_assert_eq!(hdr2.kind(), FrameKind::MaxPushId);
+      prop_assert_eq!(decode_max_push_id(&buf[h2..n2]), Ok(push_id));
+    }
+  }
+}
+
+#[test]
+fn cancel_push_max_push_id_and_push_promise_codecs() {
+  let mut buf = [0u8; 16];
+  for id in [0u64, 63, 64, 16383, 16384, crate::varint::MAX] {
+    let n = encode_cancel_push(id, &mut buf).unwrap();
+    let (h, hdr) = decode_header(&buf[..n]).unwrap();
+    assert_eq!(hdr.kind(), FrameKind::CancelPush);
+    assert_eq!(decode_cancel_push(&buf[h..n]), Ok(id));
+
+    let n = encode_max_push_id(id, &mut buf).unwrap();
+    let (h, hdr) = decode_header(&buf[..n]).unwrap();
+    assert_eq!(hdr.kind(), FrameKind::MaxPushId);
+    assert_eq!(decode_max_push_id(&buf[h..n]), Ok(id));
+  }
+  assert_eq!(decode_cancel_push(&[]), Err(H3Error::FrameError));
+  assert_eq!(decode_cancel_push(&[0x40]), Err(H3Error::FrameError));
+  assert_eq!(decode_cancel_push(&[0x00, 0x00]), Err(H3Error::FrameError));
+  assert_eq!(decode_max_push_id(&[]), Err(H3Error::FrameError));
+  assert_eq!(decode_max_push_id(&[0x00, 0x01]), Err(H3Error::FrameError));
+  assert_eq!(
+    split_push_promise(&[0x07, 0x00, 0x00, 0xd1]),
+    Ok((7, [0x00, 0x00, 0xd1].as_slice()))
+  );
+  assert_eq!(split_push_promise(&[]), Err(H3Error::FrameError));
+  assert_eq!(split_push_promise(&[0x80, 0x00]), Err(H3Error::FrameError));
 }
