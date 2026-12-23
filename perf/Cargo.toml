@@ -58,10 +58,9 @@ uri-proto = { workspace = true, features = ["std"] }
 rand_core.workspace = true
 
 # Kept in `[dev-dependencies]` so enabling `memspan` for the `[[bench]]` targets
-# does not unify `memspan` into ordinary `--workspace` builds. `index` is the door
-# that the `h1_index_*` rows go through.
+# does not unify `memspan` into ordinary `--workspace` builds.
 [dev-dependencies]
-h1-proto = { workspace = true, features = ["std", "memspan", "index"] }
+h1-proto = { workspace = true, features = ["std", "memspan"] }
 
 [[bench]]
 name = "peak_alloc"

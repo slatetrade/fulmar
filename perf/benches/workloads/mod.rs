@@ -12,7 +12,7 @@
 //!
 //! | Family | Rows | What one region does |
 //! |---|---|---|
-//! | W1 | `h1_recv_*`, `h1_parse_*`, `h1_index_*` | a server or client connection, the stateless parsers, or the same with the index in front read a head, then walk every field |
+//! | W1 | `h1_recv_*`, `h1_parse_*` | a server or client connection, or the stateless parsers read a head, then walk every field |
 //! | W2 | `h1_send_*` | a connection writes the same head back |
 //! | W3 | `field_value_long`, `accept_ranges`, `cache_control`, `content_type` | field grammar |
 //! | W4 | `multipart_binary` | the multipart framer over a binary upload |
@@ -170,25 +170,25 @@ pub const WORKLOADS: &[Workload] = &[
     run: h1::parse_response_strict,
   },
   Workload {
-    name: "h1_index_get",
+    name: "h1_parse_short_get",
+    family: Family::H1Recv,
+    lo: 8,
+    hi: 16,
+    run: h1::parse_short_get,
+  },
+  Workload {
+    name: "h1_parse_get_and_next",
     family: Family::H1Recv,
     lo: 7,
     hi: 14,
-    run: h1::index_get,
+    run: h1::parse_get_and_next,
   },
   Workload {
-    name: "h1_index_fields",
+    name: "h1_parse_get_incomplete",
     family: Family::H1Recv,
-    lo: 20,
-    hi: 40,
-    run: h1::index_fields,
-  },
-  Workload {
-    name: "h1_index_response",
-    family: Family::H1Recv,
-    lo: 2,
-    hi: 4,
-    run: h1::index_response,
+    lo: 7,
+    hi: 14,
+    run: h1::parse_get_incomplete,
   },
   Workload {
     name: "h1_send_get",

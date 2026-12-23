@@ -57,27 +57,51 @@ pub(super) fn recv_response(n: usize, region: &mut Region<'_>) {
 }
 
 pub(super) fn parse_get_strict(n: usize, region: &mut Region<'_>) {
-  recv_request_stateless(&cut_head(GET, n), region);
+  recv_requests_stateless(&cut_head(GET, n), 1, region);
 }
 
 pub(super) fn parse_fields_strict(n: usize, region: &mut Region<'_>) {
-  recv_request_stateless(&cut_head(FIELDS, n), region);
+  recv_requests_stateless(&cut_head(FIELDS, n), 1, region);
 }
 
 pub(super) fn parse_response_strict(n: usize, region: &mut Region<'_>) {
   recv_response_stateless(n, region);
 }
 
-pub(super) fn index_get(n: usize, region: &mut Region<'_>) {
-  recv_request_indexed(&cut_head(GET, n), region);
+/// `n` times the shortest head that a request may have, but for its host.
+pub(super) fn parse_short_get(n: usize, region: &mut Region<'_>) {
+  recv_requests_stateless(MINIMAL_REQUEST, n, region);
 }
 
-pub(super) fn index_fields(n: usize, region: &mut Region<'_>) {
-  recv_request_indexed(&cut_head(FIELDS, n), region);
+/// A head with the next one behind it.
+pub(super) fn parse_get_and_next(n: usize, region: &mut Region<'_>) {
+  let head = cut_head(GET, n);
+  recv_requests_stateless(&[head.as_slice(), &head].concat(), 1, region);
 }
 
-pub(super) fn index_response(n: usize, region: &mut Region<'_>) {
-  recv_response_indexed(n, region);
+/// A head whose last byte has not come yet. The parser reads all of it and answers
+/// that it is incomplete.
+pub(super) fn parse_get_incomplete(n: usize, region: &mut Region<'_>) {
+  #[allow(unused_imports)]
+  use stateless_fallback::*;
+  {
+    #[allow(unused_imports)]
+    use h1_proto::*;
+
+    let mut head = cut_head(GET, n);
+    head.pop();
+    let mut slots = HeaderSlots::<MAX_HEADERS>::new();
+    let is_incomplete = |buf: &[u8], slots: &mut HeaderSlots<MAX_HEADERS>| -> bool {
+      matches!(
+        parse_request_head_into(buf, slots, ParseOptions::strict()),
+        Ok(None)
+      )
+    };
+    assert!(is_incomplete(&head, &mut slots));
+    region(&mut || {
+      black_box(is_incomplete(black_box(&head), &mut slots));
+    });
+  }
 }
 
 pub(super) fn send_get(n: usize, region: &mut Region<'_>) {
@@ -134,7 +158,8 @@ fn recv_request(head: &[u8], region: &mut Region<'_>) {
   });
 }
 
-fn recv_request_stateless(head: &[u8], region: &mut Region<'_>) {
+/// Reads the head at the start of `input` so many times.
+fn recv_requests_stateless(input: &[u8], times: usize, region: &mut Region<'_>) {
   #[allow(unused_imports)]
   use stateless_fallback::*;
   {
@@ -143,19 +168,22 @@ fn recv_request_stateless(head: &[u8], region: &mut Region<'_>) {
 
     let options = ParseOptions::strict();
     let mut slots = HeaderSlots::<MAX_HEADERS>::new();
-    let parse_once = |buf: &[u8], slots: &mut HeaderSlots<MAX_HEADERS>| -> usize {
-      let parsed = parse_request_head_into(buf, slots, options)
-        .expect("the perf request head is valid")
-        .expect("the perf request head is complete");
-      let mut seen = parsed.request_line().method.len();
-      for field in parsed.headers() {
-        seen += field.name_bytes().len() + field.value().len();
+    let parse_batch = |buf: &[u8], slots: &mut HeaderSlots<MAX_HEADERS>| -> usize {
+      let mut seen = 0usize;
+      for _ in 0..times {
+        let parsed = parse_request_head_into(buf, slots, options)
+          .expect("the perf request head is valid")
+          .expect("the perf request head is complete");
+        seen += parsed.request_line().method.len();
+        for field in parsed.headers() {
+          seen += field.name_bytes().len() + field.value().len();
+        }
       }
       seen
     };
-    assert_eq!(parse_once(head, &mut slots), read_request(head));
+    assert_eq!(parse_batch(input, &mut slots), read_request(input) * times);
     region(&mut || {
-      black_box(parse_once(black_box(head), &mut slots));
+      black_box(parse_batch(black_box(input), &mut slots));
     });
   }
 }
@@ -192,108 +220,6 @@ fn recv_response_stateless(n: usize, region: &mut Region<'_>) {
     region(&mut || {
       black_box(parse_batch(black_box(&head), &mut slots));
     });
-  }
-}
-
-/// [`recv_request_stateless`] through the door of the index-first reader.
-fn recv_request_indexed(head: &[u8], region: &mut Region<'_>) {
-  #[allow(unused_imports)]
-  use index_fallback::*;
-  {
-    #[allow(unused_imports)]
-    use h1_proto::*;
-
-    let options = ParseOptions::strict();
-    let mut slots = HeaderSlots::<MAX_HEADERS>::new();
-    let mut scratch = __index::Scratch::new();
-    let mut parse_once = |buf: &[u8]| -> usize {
-      let parsed = __index::parse_request_head_into(buf, &mut slots, &mut scratch, options)
-        .expect("the perf request head is valid")
-        .expect("the perf request head is complete");
-      let mut seen = parsed.request_line().method.len();
-      for field in parsed.headers() {
-        seen += field.name_bytes().len() + field.value().len();
-      }
-      seen
-    };
-    assert_eq!(parse_once(head), read_request(head));
-    region(&mut || {
-      black_box(parse_once(black_box(head)));
-    });
-  }
-}
-
-/// [`recv_response_stateless`] through the door of the index-first reader.
-fn recv_response_indexed(n: usize, region: &mut Region<'_>) {
-  #[allow(unused_imports)]
-  use index_fallback::*;
-  {
-    #[allow(unused_imports)]
-    use h1_proto::*;
-
-    let head = cut_head(RESPONSE, 12);
-    let options = ParseOptions::strict();
-    let mut slots = HeaderSlots::<MAX_HEADERS>::new();
-    let mut scratch = __index::Scratch::new();
-    let mut parse_batch = |buf: &[u8]| -> usize {
-      let mut total = 0usize;
-      for _ in 0..n {
-        let parsed = __index::parse_response_head_into(buf, &mut slots, &mut scratch, options)
-          .expect("the perf response head is valid")
-          .expect("the perf response head is complete");
-        total += usize::from(parsed.status_line().code) + parsed.status_line().reason.len();
-        for field in parsed.headers() {
-          total += field.name_bytes().len() + field.value().len();
-        }
-      }
-      total
-    };
-    let mut scratch_out = vec![0u8; head.len() + 1024];
-    assert_eq!(
-      parse_batch(&head),
-      read_response(&head, &mut scratch_out) * n
-    );
-    region(&mut || {
-      black_box(parse_batch(black_box(&head)));
-    });
-  }
-}
-
-/// The door for a base side that has none: the public parsers. So the first table
-/// that has these rows shows the index beside the parsers it stands in front of.
-///
-/// An inner-block `use h1_proto::*;` shadows this module wherever `h1-proto` has
-/// one of the name.
-#[allow(dead_code)]
-mod index_fallback {
-  pub mod __index {
-    use h1_proto::{H1Error, HeaderSlots, ParseOptions, ParsedRequestHead, ParsedResponseHead};
-
-    pub struct Scratch;
-
-    impl Scratch {
-      pub const fn new() -> Self {
-        Self
-      }
-    }
-
-    pub fn parse_request_head_into<'a, 's, const N: usize>(
-      input: &'a [u8],
-      slots: &'s mut HeaderSlots<N>,
-      _: &mut Scratch,
-      options: ParseOptions,
-    ) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
-      h1_proto::parse_request_head_into(input, slots, options)
-    }
-
-    pub fn parse_response_head_into<'a, 's, const N: usize>(
-      input: &'a [u8],
-      slots: &'s mut HeaderSlots<N>,
-      _: &mut Scratch,
-      options: ParseOptions,
-    ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
-      h1_proto::parse_response_head_into(input, slots, options)
-    }
   }
 }
 
