@@ -12,13 +12,13 @@ categories = ["network-programming", "no-std", "embedded", "web-programming"]
 
 [features]
 default = ["std"]
-std = ["thiserror/default", "http-semantics/std"]
+std = ["thiserror/default", "http-semantics/std", "memspan?/std"]
 # Heap tiers. The outbound path is encode-into-caller-slice on every tier; what
 # `alloc`, `std` and `no-atomic` turn on is the owned head, `OwnedHead`, which
 # keeps its block in a box. They enable no dependency of their own beyond what
 # they forward. When a transmit queue / owned body backend lands, `bytes`
 # (alloc/std) and `portable-atomic-util` (no-atomic) attach HERE.
-alloc = ["http-semantics/alloc"]
+alloc = ["http-semantics/alloc", "memspan?/alloc"]
 # `no-atomic`: the heap tier for cores WITHOUT native atomic CAS (Cortex-M0+ /
 # thumbv6m / RP2040). It STANDS IN for `alloc` on such a core rather than
 # accompanying it — that is the tier it names, not a constraint anything
@@ -28,6 +28,8 @@ alloc = ["http-semantics/alloc"]
 # becomes a `compile_error!` is a decision for the change that attaches the
 # backends above, not a claim to make ahead of it.
 no-atomic = ["http-semantics/no-atomic"]
+# Opt-in SIMD-accelerated byte scanning via `memspan` (pure safe here; implies no tier).
+memspan = ["dep:memspan"]
 # Internal: exposes the crate-private `Transfer-Encoding` reader to the
 # workspace's `transfer-coding` differential (`coding-corpus`). Doc-hidden and
 # exempt from semver; it adds no rule and enables no dependency, and it is a
@@ -51,6 +53,7 @@ test-no-panic-lie = ["test-no-panic"]
 http-semantics.workspace = true
 thiserror.workspace = true
 derive_more.workspace = true
+memspan = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = "1"
