@@ -1,13 +1,38 @@
 //! Fuzz: `parse_request_head_into` must never panic, must clear slots on
-//! `None`/`Err`, must match `Connection` across all inputs, and must preserve
-//! `Target::Absolute` accessor totality.
+//! `None`/`Err`, must match `Connection` across all inputs, must preserve
+//! `Target::Absolute` accessor totality, and must hand out only bytes of its
+//! input, also under arbitrary `ParseOptions`, reused slots and slot capacities
+//! of 0, 4 and 64.
 #![no_main]
+
+use core::fmt::Write;
+use std::hint::black_box;
 
 use h1_proto::{
   BodyFraming, Connection, Error, General, H1Error, HeaderSlots, Item, MAX_HEADERS, ParseOptions,
-  Server, ServerTunnelRequest, StartLine, Target, Tunnel, parse_request_head_into,
+  ParsedRequestHead, Server, ServerTunnelRequest, StartLine, Target, Tunnel,
+  parse_request_head_into,
 };
-use libfuzzer_sys::fuzz_target;
+use libfuzzer_sys::{arbitrary::Unstructured, fuzz_target};
+
+/// Where the `Debug` renderings go: they run, and nothing is allocated.
+struct Sink;
+
+impl Write for Sink {
+  fn write_str(&mut self, text: &str) -> core::fmt::Result {
+    let _ = black_box(text.bytes().fold(0u8, |acc, b| acc.wrapping_add(b)));
+    Ok(())
+  }
+}
+
+fn assert_subslice(outer: &[u8], inner: &[u8]) {
+  let outer_range = outer.as_ptr_range();
+  let inner_range = inner.as_ptr_range();
+  assert!(
+    inner_range.start.addr() >= outer_range.start.addr()
+      && inner_range.end.addr() <= outer_range.end.addr()
+  );
+}
 
 fn check_target_invariants(target: Target<'_>) {
   if let Target::Absolute { uri } = target {
@@ -20,6 +45,47 @@ fn check_target_invariants(target: Target<'_>) {
     assert!(!authority.is_empty());
     assert_eq!(format!("{scheme}://{authority}{pq}"), uri);
   }
+}
+
+fn exercise_parsed(input: &[u8], head: &ParsedRequestHead<'_, '_>) {
+  assert!(head.consumed() <= input.len());
+  assert!(!matches!(head.framing(), BodyFraming::ReadToClose));
+
+  let line = head.request_line();
+  check_target_invariants(line.target);
+  assert_subslice(input, line.method.as_bytes());
+  match line.target {
+    Target::Origin { path_and_query } => assert_subslice(input, path_and_query.as_bytes()),
+    Target::Absolute { uri } => assert_subslice(input, uri.as_bytes()),
+    Target::Authority { host_port } => assert_subslice(input, host_port.as_bytes()),
+    Target::Asterisk => {}
+  }
+
+  let count = head.header_count();
+  let mut walked = 0usize;
+  for field in head.headers() {
+    assert_eq!(field.name().as_bytes(), field.name_bytes());
+    assert_subslice(input, field.name_bytes());
+    assert_subslice(input, field.value());
+    let _ = write!(Sink, "{field:?}");
+    walked += 1;
+  }
+  assert_eq!(walked, count);
+  assert_eq!(head.headers().rev().count(), count);
+  assert!((0..count).all(|i| head.get(i).is_some()));
+  assert!(head.get(count).is_none());
+  let _ = black_box(head.header("host"));
+  let _ = black_box(head.header_all("x-a").count());
+  let _ = write!(Sink, "{head:?}");
+}
+
+/// Parses under `options`, where `Connection` has no say: its limits are fixed.
+fn check_options<const N: usize>(input: &[u8], slots: &mut HeaderSlots<N>, options: ParseOptions) {
+  match parse_request_head_into(input, slots, options) {
+    Ok(Some(head)) => exercise_parsed(input, &head),
+    Ok(None) | Err(_) => assert!(slots.is_empty()),
+  }
+  assert_eq!(slots.clone().len(), slots.len());
 }
 
 fn count_skipped_crlfs(input: &[u8]) -> usize {
@@ -49,15 +115,7 @@ fuzz_target!(|data: &[u8]| {
   let mut strict_slots = HeaderSlots::<MAX_HEADERS>::new();
   match parse_request_head_into(data, &mut strict_slots, ParseOptions::strict()) {
     Ok(Some(head)) => {
-      assert!(head.consumed() <= data.len());
-      let framing = head.framing();
-      assert!(!matches!(framing, BodyFraming::ReadToClose));
-      check_target_invariants(head.request_line().target);
-      assert_eq!(head.headers().count(), head.header_count());
-      for field in head.headers() {
-        assert_eq!(field.name().as_bytes(), field.name_bytes());
-      }
-      let _ = head.header("host");
+      exercise_parsed(data, &head);
 
       if head.request_line().method == "CONNECT" {
         let mut tunnel = Connection::<Server, Tunnel>::new();
@@ -110,5 +168,24 @@ fuzz_target!(|data: &[u8]| {
         }
       }
     }
+  }
+  assert_eq!(strict_slots.clone().len(), strict_slots.len());
+
+  // A second input under arbitrary options, first into the slots the parse above
+  // may have filled.
+  let mut u = Unstructured::new(data);
+  if let (Ok(max_head), Ok(max_headers), Ok(leading), Ok(payload)) = (
+    u.int_in_range(0usize..=70_000),
+    u.int_in_range(0usize..=80),
+    u.int_in_range(0usize..=8),
+    u.arbitrary::<&[u8]>(),
+  ) {
+    let options = ParseOptions::strict()
+      .with_max_head_bytes(max_head)
+      .with_max_headers(max_headers)
+      .with_leading_empty_lines(leading);
+    check_options(payload, &mut strict_slots, options);
+    check_options(payload, &mut HeaderSlots::<4>::new(), options);
+    check_options(payload, &mut HeaderSlots::<0>::new(), options);
   }
 });
