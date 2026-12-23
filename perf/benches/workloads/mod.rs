@@ -21,6 +21,7 @@
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
 //! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup` | QPACK field sections |
 //! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
+//! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response`, `h2_loopback_streams` | h2-proto framing, HPACK decoding, and zero-alloc loopback streams |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
 //! submodule's header says what its rows hold fixed and what their `n` counts.
@@ -55,6 +56,7 @@
 
 mod formdata;
 mod h1;
+mod h2;
 mod qpack;
 mod semantics;
 mod uri;
@@ -90,6 +92,8 @@ pub enum Family {
   Qpack,
   /// W9: uri-proto's endpoint parser and percent-encoder.
   Uri,
+  /// W10: h2-proto's framing, HPACK, and Sans-I/O connection loopback.
+  H2,
 }
 
 impl Family {
@@ -105,6 +109,7 @@ impl Family {
       Self::WsDeflate => "W7",
       Self::Qpack => "W8",
       Self::Uri => "W9",
+      Self::H2 => "W10",
     }
   }
 }
@@ -464,6 +469,35 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 16,
     hi: 32,
     run: uri::eq_normalized,
+  },
+  // ── W10: h2-proto, n frames, header fields, or loopback streams ──
+  Workload {
+    name: "h2_frame_decode",
+    family: Family::H2,
+    lo: 32,
+    hi: 64,
+    run: h2::frame_decode,
+  },
+  Workload {
+    name: "h2_hpack_request",
+    family: Family::H2,
+    lo: 8,
+    hi: 16,
+    run: h2::hpack_request,
+  },
+  Workload {
+    name: "h2_hpack_response",
+    family: Family::H2,
+    lo: 6,
+    hi: 12,
+    run: h2::hpack_response,
+  },
+  Workload {
+    name: "h2_loopback_streams",
+    family: Family::H2,
+    lo: 8,
+    hi: 16,
+    run: h2::loopback_streams,
   },
 ];
 
