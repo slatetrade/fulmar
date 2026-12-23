@@ -708,6 +708,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo miri setup
       - run: cargo run -p xtask -- miri-test websocket-proto
+      # Miri offers no tier above SSE2, so h1-proto reads by its exact path here.
       - run: cargo run -p xtask -- miri-test h1-proto
       - run: cargo run -p xtask -- miri-test jsonrpc-proto
       # h2-proto runs LAST in this job, so that a budget kill on it cannot
