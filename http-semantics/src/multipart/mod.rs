@@ -555,7 +555,15 @@ impl<'e> Iterator for Fields<'e> {
     if rest.is_empty() {
       return None;
     }
-    let Some(at) = rest.windows(CRLF.len()).position(|pair| pair == CRLF) else {
+    #[cfg(feature = "memspan")]
+    let found = if rest.len() >= MEMSPAN_PART_HEAD_MIN {
+      find_crlf_memspan_cold(rest)
+    } else {
+      find_crlf_inline(rest)
+    };
+    #[cfg(not(feature = "memspan"))]
+    let found = find_crlf_swar(rest);
+    let Some(at) = found else {
       // Every line of a framed head ends on its CRLF, so this is the remainder
       // of a head that has none. Handed out whole, to keep this total.
       self.rest = &[];
@@ -597,6 +605,11 @@ pub struct Events<'c> {
   mark: usize,
   /// What [`Events::consumed`] answers.
   consumed: usize,
+  /// The `memspan` dispatch tier, taken once in `Core::feed` for inputs of at
+  /// least `MEMSPAN_THRESHOLD` bytes, so `Events::read`'s state-machine loop
+  /// stays free of CPU-detection loads.
+  #[cfg(feature = "memspan")]
+  tier: memspan::Tier,
 }
 
 impl core::fmt::Debug for Events<'_> {
@@ -800,255 +813,365 @@ impl Events<'_> {
   }
 
   /// Reads the preamble, looking for the first delimiter line.
-  fn preamble(&mut self, current: Match) -> Flow {
-    let Some(&byte) = self.input.get(self.pos) else {
-      if self.core.discontiguous {
-        // The input is consumed whole. The bytes matched so far live on in the
-        // match itself, and before the first delimiter they are never data, so
-        // nothing else needs keeping.
-        self.settle(self.pos);
-      } else {
-        // The bytes matched so far may still begin the first delimiter, so they
-        // stay unconsumed.
-        self.settle(self.pos.saturating_sub(usize::from(current.len)));
+  fn preamble(&mut self, mut current: Match) -> Flow {
+    let mut pos = self.pos;
+    loop {
+      let Some(&byte) = self.input.get(pos) else {
+        self.pos = pos;
+        self.core.state = State::Preamble(current);
+        if self.core.discontiguous {
+          // The input is consumed whole. The bytes matched so far live on in the
+          // match itself, and before the first delimiter they are never data, so
+          // nothing else needs keeping.
+          self.settle(pos);
+        } else {
+          // The bytes matched so far may still begin the first delimiter, so they
+          // stay unconsumed.
+          self.settle(pos.saturating_sub(usize::from(current.len)));
+        }
+        return Flow::Exhausted;
+      };
+      if current == MID_LINE {
+        self.pos = pos;
+        self.core.state = if self.skip_to_cr() {
+          State::Preamble(CR_MATCHED)
+        } else {
+          State::Preamble(MID_LINE)
+        };
+        return Flow::Continue;
       }
-      return Flow::Exhausted;
-    };
-    if current == MID_LINE {
-      if self.skip_to_cr() {
-        self.core.state = State::Preamble(CR_MATCHED);
-      }
-      return Flow::Continue;
-    }
-    match self.core.advance(current, byte) {
-      Advance::Partial(next) => {
-        self.pos = self.pos.saturating_add(1);
-        self.core.state = State::Preamble(next);
-      }
-      Advance::Committed => {
-        self.pos = self.pos.saturating_add(1);
+      #[cfg(feature = "memspan")]
+      if pos == self.pos
+        && let Some(need) = self.core.remaining_delimiter(current)
+        && let Some(rest) = self.input.get(pos..)
+        && rest.starts_with(need)
+      {
+        self.pos = pos.saturating_add(need.len());
         self.core.state = State::Delimiter {
           tail: Tail::Boundary,
           first: true,
         };
+        return Flow::Continue;
       }
-      // Preamble text, and the byte that broke the match is read again: it may
-      // be the CR of `CRLF --boundary` itself.
-      Advance::Broken => self.core.state = State::Preamble(MID_LINE),
+      match self.core.advance(current, byte) {
+        Advance::Partial(next) => {
+          pos = pos.saturating_add(1);
+          current = next;
+        }
+        Advance::Committed => {
+          self.pos = pos.saturating_add(1);
+          self.core.state = State::Delimiter {
+            tail: Tail::Boundary,
+            first: true,
+          };
+          return Flow::Continue;
+        }
+        // Preamble text, and the byte that broke the match is read again: it may
+        // be the CR of `CRLF --boundary` itself.
+        Advance::Broken => {
+          self.pos = pos;
+          self.core.state = State::Preamble(MID_LINE);
+          return Flow::Continue;
+        }
+      }
     }
-    Flow::Continue
   }
 
   /// Reads the rest of a line that began with the dash-boundary.
-  fn delimiter(&mut self, tail: Tail, first: bool) -> Flow {
-    let Some(&byte) = self.input.get(self.pos) else {
-      // Once the boundary has matched, the line is read as state, so every
-      // byte of it is consumed whatever the padding's length.
-      self.settle(self.pos);
-      return Flow::Exhausted;
-    };
-    match tail.step(byte) {
-      TailStep::Next(next) => {
-        self.pos = self.pos.saturating_add(1);
-        self.core.state = State::Delimiter { tail: next, first };
-        Flow::Continue
-      }
-      TailStep::Ordinary => {
-        self.pos = self.pos.saturating_add(1);
-        self.mark = self.pos;
-        self.core.state = State::Head(HeadScan::NEW);
-        // The first delimiter line ends no part.
-        if first {
-          Flow::Continue
-        } else {
-          self.settle(self.pos);
-          Flow::Yield(Step::PartEnd)
+  fn delimiter(&mut self, mut tail: Tail, first: bool) -> Flow {
+    let mut pos = self.pos;
+    loop {
+      let Some(&byte) = self.input.get(pos) else {
+        self.pos = pos;
+        self.core.state = State::Delimiter { tail, first };
+        // Once the boundary has matched, the line is read as state, so every
+        // byte of it is consumed whatever the padding's length.
+        self.settle(pos);
+        return Flow::Exhausted;
+      };
+      match tail.step(byte) {
+        TailStep::Next(next) => {
+          pos = pos.saturating_add(1);
+          tail = next;
         }
-      }
-      TailStep::Close => {
-        self.pos = self.pos.saturating_add(1);
-        self.settle(self.pos);
-        if first {
-          // A body with no part.
-          self.core.state = State::Ended;
-          Flow::Yield(Step::End)
-        } else {
+        TailStep::Ordinary => {
+          pos = pos.saturating_add(1);
+          self.pos = pos;
+          self.mark = pos;
+          self.core.state = State::Head(HeadScan::NEW);
+          // The first delimiter line ends no part.
+          if first {
+            return Flow::Continue;
+          }
+          self.settle(pos);
+          return Flow::Yield(Step::PartEnd);
+        }
+        TailStep::Close => {
+          pos = pos.saturating_add(1);
+          self.pos = pos;
+          self.settle(pos);
+          if first {
+            // A body with no part.
+            self.core.state = State::Ended;
+            return Flow::Yield(Step::End);
+          }
           // `End` follows at once, and stays owed if the cursor is dropped
           // first.
           self.core.state = State::EndOwed;
-          Flow::Yield(Step::PartEnd)
+          return Flow::Yield(Step::PartEnd);
+        }
+        // Before the first delimiter line, a line that only began like one is
+        // preamble text, and the byte that broke its tail is read again as
+        // preamble.
+        TailStep::Broken if first => {
+          self.pos = pos;
+          self.core.state = State::Preamble(MID_LINE);
+          return Flow::Continue;
+        }
+        TailStep::Broken => {
+          self.pos = pos;
+          return self.fail(MultipartError::MalformedDelimiter);
         }
       }
-      // Before the first delimiter line, a line that only began like one is
-      // preamble text, and the byte that broke its tail is read again as
-      // preamble.
-      TailStep::Broken if first => {
-        self.core.state = State::Preamble(MID_LINE);
-        Flow::Continue
-      }
-      TailStep::Broken => self.fail(MultipartError::MalformedDelimiter),
     }
   }
 
   /// Reads a part head.
-  fn head(&mut self, scan: HeadScan) -> Flow {
-    let Some(&byte) = self.input.get(self.pos) else {
-      if !self.core.discontiguous {
-        // A head is surfaced whole, from one input, so a head this input ends
-        // inside stays unconsumed. `scanned` keeps the framer's place in it,
-        // so a re-offer resumes where this read stopped.
-        self.settle(self.mark);
-        return Flow::Exhausted;
-      }
-      // The head read so far joins what the scratch holds of it, and the input
-      // is consumed whole. A CR at a line's start is not one of the head's
-      // bytes until the byte behind it says so, so it stays out: the scratch
-      // may be exactly `max_head` bytes long, and the head may already fill it.
-      let end = if scan.line == HeadLine::StartCr && self.mark < self.pos {
-        self.pos.saturating_sub(1)
-      } else {
-        self.pos
-      };
-      if !self.hold(self.mark, end) {
-        return self.fail(MultipartError::ScratchShrank);
-      }
-      self.mark = self.pos;
-      self.settle(self.pos);
-      return Flow::Exhausted;
-    };
-    self.core.visit();
-    match self.core.head_step(scan, byte) {
-      HeadStep::Next(next) => {
-        // A CR that began this line at the end of an earlier input was kept
-        // out of the scratch, and this byte makes it one of the head's: it goes
-        // in ahead of this input's bytes.
-        if self.core.discontiguous
-          && scan.line == HeadLine::StartCr
-          && self.pos == self.mark
-          && !self.keep(b"\r")
-        {
+  fn head(&mut self, mut scan: HeadScan) -> Flow {
+    let mut pos = self.pos;
+    loop {
+      let Some(&byte) = self.input.get(pos) else {
+        self.pos = pos;
+        self.core.state = State::Head(scan);
+        if !self.core.discontiguous {
+          // A head is surfaced whole, from one input, so a head this input ends
+          // inside stays unconsumed. `scanned` keeps the framer's place in it,
+          // so a re-offer resumes where this read stopped.
+          self.settle(self.mark);
+          return Flow::Exhausted;
+        }
+        // The head read so far joins what the scratch holds of it, and the input
+        // is consumed whole. A CR at a line's start is not one of the head's
+        // bytes until the byte behind it says so, so it stays out: the scratch
+        // may be exactly `max_head` bytes long, and the head may already fill it.
+        let end = if scan.line == HeadLine::StartCr && self.mark < pos {
+          pos.saturating_sub(1)
+        } else {
+          pos
+        };
+        if !self.hold(self.mark, end) {
           return self.fail(MultipartError::ScratchShrank);
         }
-        self.pos = self.pos.saturating_add(1);
-        self.core.state = State::Head(next);
-        Flow::Continue
+        self.mark = pos;
+        self.settle(pos);
+        return Flow::Exhausted;
+      };
+      #[cfg(feature = "memspan")]
+      if scan.line == HeadLine::Text
+        && let Some(rest) = self.input.get(pos..)
+      {
+        let budget = self.core.max_head.saturating_sub(scan.len);
+        let window_len = rest.len().min(budget);
+        if window_len > 0
+          && let Some(window) = rest.get(..window_len)
+        {
+          match find_byte_inline(b'\r', window) {
+            Some(at) => {
+              let step = at.saturating_add(1);
+              self.core.visit_n(step);
+              pos = pos.saturating_add(step);
+              scan = HeadScan {
+                len: scan.len.saturating_add(step),
+                line: HeadLine::TextCr,
+              };
+              continue;
+            }
+            None => {
+              self.core.visit_n(window_len);
+              pos = pos.saturating_add(window_len);
+              scan.len = scan.len.saturating_add(window_len);
+              continue;
+            }
+          }
+        }
       }
-      HeadStep::Done => {
-        let start = self.mark;
-        // The head ends before the blank line's CR. The discontiguous feed
-        // hands every head out of its scratch: the part that came in earlier
-        // inputs is there already, and the rest joins it, all of it when the
-        // head came whole in this input. The contiguous feed borrows the head
-        // from this input.
-        let step = if self.core.discontiguous {
-          let rest = scan.len.saturating_sub(self.core.held);
-          if !self.hold(start, start.saturating_add(rest)) {
+      self.core.visit();
+      match self.core.head_step(scan, byte) {
+        HeadStep::Next(next) => {
+          // A CR that began this line at the end of an earlier input was kept
+          // out of the scratch, and this byte makes it one of the head's: it goes
+          // in ahead of this input's bytes.
+          if self.core.discontiguous
+            && scan.line == HeadLine::StartCr
+            && pos == self.mark
+            && !self.keep(b"\r")
+          {
+            self.pos = pos;
             return self.fail(MultipartError::ScratchShrank);
           }
-          self.core.held = 0;
-          Step::Held { len: scan.len }
-        } else {
-          Step::Start {
-            start,
-            len: scan.len,
-          }
-        };
-        self.pos = self.pos.saturating_add(1);
-        self.mark = self.pos;
-        self.core.state = State::Content(LINE_START);
-        self.settle(self.pos);
-        Flow::Yield(step)
+          pos = pos.saturating_add(1);
+          scan = next;
+        }
+        HeadStep::Done => {
+          let start = self.mark;
+          // The head ends before the blank line's CR. The discontiguous feed
+          // hands every head out of its scratch: the part that came in earlier
+          // inputs is there already, and the rest joins it, all of it when the
+          // head came whole in this input. The contiguous feed borrows the head
+          // from this input.
+          let step = if self.core.discontiguous {
+            let rest = scan.len.saturating_sub(self.core.held);
+            if !self.hold(start, start.saturating_add(rest)) {
+              self.pos = pos;
+              return self.fail(MultipartError::ScratchShrank);
+            }
+            self.core.held = 0;
+            Step::Held { len: scan.len }
+          } else {
+            Step::Start {
+              start,
+              len: scan.len,
+            }
+          };
+          pos = pos.saturating_add(1);
+          self.pos = pos;
+          self.mark = pos;
+          self.core.state = State::Content(LINE_START);
+          self.settle(pos);
+          return Flow::Yield(step);
+        }
+        HeadStep::Fail(error) => {
+          self.pos = pos;
+          return self.fail(error);
+        }
       }
-      HeadStep::Fail(error) => self.fail(error),
     }
   }
 
   /// Reads a part's content, looking for the delimiter that ends it.
-  fn content(&mut self, current: Match) -> Flow {
-    let Some(&byte) = self.input.get(self.pos) else {
-      // The bytes matched so far may still begin the delimiter. The content
-      // before them is handed out first.
-      let start = self.pos.saturating_sub(self.in_input(current));
-      if self.mark < start {
-        let data = Step::Data {
-          start: self.mark,
-          end: start,
+  fn content(&mut self, mut current: Match) -> Flow {
+    let mut pos = self.pos;
+    loop {
+      let Some(&byte) = self.input.get(pos) else {
+        self.pos = pos;
+        self.core.state = State::Content(current);
+        // The bytes matched so far may still begin the delimiter. The content
+        // before them is handed out first.
+        let start = pos.saturating_sub(self.in_input(current));
+        if self.mark < start {
+          let data = Step::Data {
+            start: self.mark,
+            end: start,
+          };
+          self.mark = start;
+          self.give_back(start);
+          self.settle(start);
+          return Flow::Yield(data);
+        }
+        if self.core.discontiguous {
+          // The input is consumed whole, and the matched bytes become the carry:
+          // a length into the stored delimiter, in the match's form, handed out
+          // from there if the next input shows they are content.
+          self.core.carry = current.len;
+          self.mark = pos;
+          self.settle(pos);
+        } else {
+          // They stay unconsumed, and the caller offers them again.
+          self.settle(start);
+        }
+        return Flow::Exhausted;
+      };
+      if current == MID_LINE {
+        self.pos = pos;
+        self.core.state = if self.skip_to_cr() {
+          State::Content(CR_MATCHED)
+        } else {
+          State::Content(MID_LINE)
         };
-        self.mark = start;
-        self.give_back(start);
-        self.settle(start);
-        return Flow::Yield(data);
+        return Flow::Continue;
       }
-      if self.core.discontiguous {
-        // The input is consumed whole, and the matched bytes become the carry:
-        // a length into the stored delimiter, in the match's form, handed out
-        // from there if the next input shows they are content.
-        self.core.carry = current.len;
-        self.mark = self.pos;
-        self.settle(self.pos);
-      } else {
-        // They stay unconsumed, and the caller offers them again.
-        self.settle(start);
-      }
-      return Flow::Exhausted;
-    };
-    if current == MID_LINE {
-      if self.skip_to_cr() {
-        self.core.state = State::Content(CR_MATCHED);
-      }
-      return Flow::Continue;
-    }
-    match self.core.advance(current, byte) {
-      Advance::Partial(next) => {
-        self.pos = self.pos.saturating_add(1);
-        self.core.state = State::Content(next);
-        Flow::Continue
-      }
-      Advance::Committed => {
-        self.pos = self.pos.saturating_add(1);
+      #[cfg(feature = "memspan")]
+      if pos == self.pos
+        && let Some(need) = self.core.remaining_delimiter(current)
+        && let Some(rest) = self.input.get(pos..)
+        && rest.starts_with(need)
+      {
+        pos = pos.saturating_add(need.len());
+        self.pos = pos;
         self.core.state = State::Delimiter {
           tail: Tail::Boundary,
           first: false,
         };
-        // The delimiter ends where this read did, and the content before it is
-        // the part's: the CRLF in front of the dash-boundary is the
-        // delimiter's, not the content's. So is a carry, which is not in this
-        // input at all.
         let whole = Match {
           form: current.form,
           len: self.core.full(current.form),
         };
-        let start = self.pos.saturating_sub(self.in_input(whole));
+        let start = pos.saturating_sub(self.in_input(whole));
         self.core.carry = 0;
         if self.mark < start {
           let data = Step::Data {
             start: self.mark,
             end: start,
           };
-          self.mark = self.pos;
+          self.mark = pos;
           self.give_back(start);
           self.settle(start);
-          Flow::Yield(data)
-        } else {
-          Flow::Continue
+          return Flow::Yield(data);
         }
+        return Flow::Continue;
       }
-      // Content, and the byte that broke the match is read again: it may be the
-      // CR of the delimiter itself.
-      Advance::Broken => {
-        self.core.state = State::Content(MID_LINE);
-        let carry = core::mem::take(&mut self.core.carry);
-        if carry == 0 {
+      match self.core.advance(current, byte) {
+        Advance::Partial(next) => {
+          pos = pos.saturating_add(1);
+          current = next;
+        }
+        Advance::Committed => {
+          pos = pos.saturating_add(1);
+          self.pos = pos;
+          self.core.state = State::Delimiter {
+            tail: Tail::Boundary,
+            first: false,
+          };
+          // The delimiter ends where this read did, and the content before it is
+          // the part's: the CRLF in front of the dash-boundary is the
+          // delimiter's, not the content's. So is a carry, which is not in this
+          // input at all.
+          let whole = Match {
+            form: current.form,
+            len: self.core.full(current.form),
+          };
+          let start = pos.saturating_sub(self.in_input(whole));
+          self.core.carry = 0;
+          if self.mark < start {
+            let data = Step::Data {
+              start: self.mark,
+              end: start,
+            };
+            self.mark = pos;
+            self.give_back(start);
+            self.settle(start);
+            return Flow::Yield(data);
+          }
           return Flow::Continue;
         }
-        // The carry was content after all, and it comes before any of this
-        // input's. Nothing more of this input is consumed by it.
-        self.give_back(self.consumed);
-        self.settle(self.consumed);
-        Flow::Yield(Step::Carry {
-          form: current.form,
-          len: carry,
-        })
+        // Content, and the byte that broke the match is read again: it may be the
+        // CR of the delimiter itself.
+        Advance::Broken => {
+          self.pos = pos;
+          self.core.state = State::Content(MID_LINE);
+          let carry = core::mem::take(&mut self.core.carry);
+          if carry == 0 {
+            return Flow::Continue;
+          }
+          // The carry was content after all, and it comes before any of this
+          // input's. Nothing more of this input is consumed by it.
+          self.give_back(self.consumed);
+          self.settle(self.consumed);
+          return Flow::Yield(Step::Carry {
+            form: current.form,
+            len: carry,
+          });
+        }
       }
     }
   }
@@ -1093,22 +1216,88 @@ impl Events<'_> {
     Flow::Yield(Step::Fail(error))
   }
 
-  /// Moves just past the next CR, which may begin `CRLF --boundary`, and
-  /// answers `true`, or moves to the end of the input and answers `false`.
+  /// Moves just past the next CR that may still begin `CRLF --boundary` (at
+  /// the end of `input`, followed by LF at the end of `input`, or followed by
+  /// `LF '-'`), and answers `true`, or moves to the end of `input` and answers
+  /// `false`.
   fn skip_to_cr(&mut self) -> bool {
-    let found = self
-      .input
-      .get(self.pos..)
-      .and_then(|rest| rest.iter().position(|byte| *byte == b'\r'));
-    match found {
-      Some(at) => {
-        self.pos = self.pos.saturating_add(at).saturating_add(1);
-        true
+    #[cfg(feature = "memspan")]
+    {
+      let mut pos = self.pos;
+      while let Some(rest) = self.input.get(pos..) {
+        // Probe the leading prefix inline with 64-bit SWAR so short part
+        // bodies inside a large buffered multipart stream hit their closing
+        // `\r\n-` without an out-of-line `memspan` call.
+        let search = if rest.len() >= MEMSPAN_DISPATCH_MIN {
+          rest.get(..MEMSPAN_PREFIX_PROBE).unwrap_or(rest)
+        } else {
+          rest
+        };
+        if let Some(at) = find_byte_swar(b'\r', search) {
+          let after_cr = pos.saturating_add(at).saturating_add(1);
+          match self.input.get(after_cr) {
+            None => {
+              self.pos = after_cr;
+              return true;
+            }
+            Some(b'\n') => match self.input.get(after_cr.saturating_add(1)) {
+              None | Some(b'-') => {
+                self.pos = after_cr;
+                return true;
+              }
+              Some(b'\r') => pos = after_cr.saturating_add(1),
+              Some(_) => pos = after_cr.saturating_add(2),
+            },
+            Some(b'\r') => pos = after_cr,
+            Some(_) => pos = after_cr.saturating_add(1),
+          }
+          // After a false-positive CR inside a long stream (e.g. a binary
+          // upload), hand the remainder to one `memspan` scan rather than
+          // re-probing in SWAR.
+          if self.input.len().saturating_sub(pos) < MEMSPAN_THRESHOLD {
+            continue;
+          }
+        } else if search.len() < rest.len() {
+          pos = pos.saturating_add(search.len());
+        } else {
+          self.pos = self.input.len();
+          return false;
+        }
+        let (next_pos, found) = skip_to_cr_memspan_cold(self.input, pos, self.tier);
+        self.pos = next_pos;
+        return found;
       }
-      None => {
-        self.pos = self.input.len();
-        false
+      self.pos = self.input.len();
+      false
+    }
+    #[cfg(not(feature = "memspan"))]
+    {
+      let mut pos = self.pos;
+      while let Some(rest) = self.input.get(pos..) {
+        let Some(at) = find_byte_swar(b'\r', rest) else {
+          self.pos = self.input.len();
+          return false;
+        };
+        let after_cr = pos.saturating_add(at).saturating_add(1);
+        match self.input.get(after_cr) {
+          None => {
+            self.pos = after_cr;
+            return true;
+          }
+          Some(b'\n') => match self.input.get(after_cr.saturating_add(1)) {
+            None | Some(b'-') => {
+              self.pos = after_cr;
+              return true;
+            }
+            Some(b'\r') => pos = after_cr.saturating_add(1),
+            Some(_) => pos = after_cr.saturating_add(2),
+          },
+          Some(b'\r') => pos = after_cr,
+          Some(_) => pos = after_cr.saturating_add(1),
+        }
       }
+      self.pos = self.input.len();
+      false
     }
   }
 
@@ -1339,6 +1528,12 @@ impl Core {
       pos,
       mark: 0,
       consumed: 0,
+      #[cfg(feature = "memspan")]
+      tier: if input.len() >= MEMSPAN_THRESHOLD {
+        memspan::Tier::current()
+      } else {
+        memspan::Tier::scalar()
+      },
     }
   }
 
@@ -1356,6 +1551,8 @@ impl Core {
       pos: 0,
       mark: 0,
       consumed: 0,
+      #[cfg(feature = "memspan")]
+      tier: memspan::Tier::scalar(),
     }
   }
 
@@ -1411,6 +1608,21 @@ impl Core {
       .offset()
       .checked_add(usize::from(current.len))?;
     self.stored.get(at).copied()
+  }
+
+  /// The bytes of the stored delimiter still needed to complete `current`,
+  /// non-empty whenever `current.len < self.full(current.form)`.
+  #[cfg(feature = "memspan")]
+  #[inline]
+  fn remaining_delimiter(&self, current: Match) -> Option<&[u8]> {
+    let full = self.full(current.form);
+    if current.len >= full {
+      return None;
+    }
+    let offset = current.form.offset();
+    let start = offset.checked_add(usize::from(current.len))?;
+    let end = offset.checked_add(usize::from(full))?;
+    self.stored.get(start..end)
   }
 
   /// What `byte` does to the match `current`.
@@ -1506,9 +1718,19 @@ impl Core {
     self.visits = self.visits.saturating_add(1);
   }
 
+  /// Counts `n` reads of part-head bytes skipped in one scan.
+  #[cfg(all(test, feature = "memspan"))]
+  fn visit_n(&mut self, n: usize) {
+    self.visits = self.visits.saturating_add(n);
+  }
+
   /// Counts one read of a part-head byte, which only test builds keep.
   #[cfg(not(test))]
   fn visit(&mut self) {}
+
+  /// Counts `n` reads of part-head bytes, which only test builds keep.
+  #[cfg(all(not(test), feature = "memspan"))]
+  fn visit_n(&mut self, _n: usize) {}
 }
 
 /// Where the framer is in the body.
@@ -1702,6 +1924,294 @@ enum HeadStep {
   Done,
   /// The head is refused.
   Fail(MultipartError),
+}
+
+/// Minimum remaining length to hand a CR search to `memspan`, and to hoist the
+/// dispatch tier in `Core::feed`; shorter slices stay on inline 64-bit SWAR.
+#[cfg(feature = "memspan")]
+const MEMSPAN_THRESHOLD: usize = 64;
+
+/// Leading bytes `Events::skip_to_cr` probes inline with 64-bit SWAR before
+/// calling out to `memspan`.
+#[cfg(feature = "memspan")]
+const MEMSPAN_PREFIX_PROBE: usize = 64;
+
+/// Minimum remaining input length for `Events::skip_to_cr` to bound its SWAR
+/// probe to [`MEMSPAN_PREFIX_PROBE`] bytes and hand the unread remainder
+/// (`>= MEMSPAN_THRESHOLD`) to `memspan`.
+#[cfg(feature = "memspan")]
+const MEMSPAN_DISPATCH_MIN: usize = 128;
+
+/// Minimum remaining part-head length before `Fields::next` enters the
+/// outlined enter-once CRLF scanner instead of inline baseline SIMD.
+#[cfg(feature = "memspan")]
+const MEMSPAN_PART_HEAD_MIN: usize = 256;
+
+/// Single-byte search kernel for compile-time baseline SIMD dispatch.
+#[cfg(feature = "memspan")]
+struct FindByteBaseline<'a> {
+  needle: u8,
+  haystack: &'a [u8],
+}
+
+#[cfg(feature = "memspan")]
+impl memspan::WithTier for FindByteBaseline<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: memspan::Scanner>(self, scan: S) -> Option<usize> {
+    scan.skip_until(self.haystack, self.needle)
+  }
+}
+
+/// Finds `needle` using inline compile-time baseline SIMD via `memspan` for
+/// slices of at least 16 bytes and inline 64-bit SWAR below.
+#[cfg(feature = "memspan")]
+#[inline]
+fn find_byte_inline(needle: u8, haystack: &[u8]) -> Option<usize> {
+  if haystack.len() >= 16 {
+    return memspan::Tier::baseline().dispatch(FindByteBaseline { needle, haystack });
+  }
+  find_byte_swar(needle, haystack)
+}
+
+/// Enter-once SIMD loop stepping over false-positive CRs inside a single
+/// dispatched `memspan` region without per-CR tier dispatch or cross-feature
+/// calls.
+#[cfg(feature = "memspan")]
+struct SkipToCr<'a> {
+  input: &'a [u8],
+  pos: usize,
+}
+
+#[cfg(feature = "memspan")]
+impl memspan::WithTier for SkipToCr<'_> {
+  type Output = (usize, bool);
+
+  #[inline(always)]
+  fn call<S: memspan::Scanner>(self, scan: S) -> (usize, bool) {
+    let input = self.input;
+    let mut pos = self.pos;
+    while let Some(rest) = input.get(pos..) {
+      let at = if rest.len() < 16 {
+        find_byte_swar(b'\r', rest)
+      } else {
+        scan.skip_until(rest, b'\r')
+      };
+      let Some(at) = at else {
+        return (input.len(), false);
+      };
+      let mut after_cr = pos.saturating_add(at).saturating_add(1);
+      loop {
+        match input.get(after_cr) {
+          None => return (after_cr, true),
+          Some(b'\n') => match input.get(after_cr.saturating_add(1)) {
+            None | Some(b'-') => return (after_cr, true),
+            Some(b'\r') => after_cr = after_cr.saturating_add(2),
+            Some(_) => {
+              pos = after_cr.saturating_add(2);
+              break;
+            }
+          },
+          Some(b'\r') => after_cr = after_cr.saturating_add(1),
+          Some(_) => {
+            pos = after_cr.saturating_add(1);
+            break;
+          }
+        }
+      }
+    }
+    (input.len(), false)
+  }
+}
+
+/// Cold trampoline for `Events::skip_to_cr`, so the framer's state-machine
+/// loop keeps its registers while the scan itself runs at full optimization.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn skip_to_cr_memspan_cold(input: &[u8], pos: usize, tier: memspan::Tier) -> (usize, bool) {
+  skip_to_cr_memspan(input, pos, tier)
+}
+
+/// Moves from `pos` just past the next CR in `input` that may still begin
+/// `CRLF --boundary`, entering `tier`'s SIMD region once for the whole scan.
+///
+/// False-positive CRs are stepped over inside the dispatched region, so a long
+/// binary part pays one dispatch and zero per-CR cross-feature calls however
+/// many CRs its content holds.
+#[cfg(feature = "memspan")]
+#[inline(never)]
+fn skip_to_cr_memspan(input: &[u8], pos: usize, tier: memspan::Tier) -> (usize, bool) {
+  tier.dispatch(SkipToCr { input, pos })
+}
+
+/// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
+/// the CR search with [`find_byte_inline`].
+#[cfg(feature = "memspan")]
+#[inline]
+fn find_crlf_inline(haystack: &[u8]) -> Option<usize> {
+  let mut pos = 0usize;
+  while let Some(rest) = haystack.get(pos..) {
+    let at = find_byte_inline(b'\r', rest)?;
+    let mut cr = pos.saturating_add(at);
+    loop {
+      let after = cr.saturating_add(1);
+      match haystack.get(after) {
+        Some(b'\n') => return Some(cr),
+        Some(b'\r') => cr = after,
+        Some(_) => {
+          pos = after.saturating_add(1);
+          break;
+        }
+        None => return None,
+      }
+    }
+  }
+  None
+}
+
+/// Enter-once SIMD loop locating the first `b"\r\n"` inside a single
+/// dispatched `memspan` region.
+#[cfg(feature = "memspan")]
+struct FindCrlf<'a> {
+  haystack: &'a [u8],
+}
+
+#[cfg(feature = "memspan")]
+impl memspan::WithTier for FindCrlf<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: memspan::Scanner>(self, scan: S) -> Option<usize> {
+    let haystack = self.haystack;
+    let mut pos = 0usize;
+    while let Some(rest) = haystack.get(pos..) {
+      let at = if rest.len() < 16 {
+        find_byte_swar(b'\r', rest)?
+      } else {
+        scan.skip_until(rest, b'\r')?
+      };
+      let mut cr = pos.saturating_add(at);
+      loop {
+        let after = cr.saturating_add(1);
+        match haystack.get(after) {
+          Some(b'\n') => return Some(cr),
+          Some(b'\r') => cr = after,
+          Some(_) => {
+            pos = after.saturating_add(1);
+            break;
+          }
+          None => return None,
+        }
+      }
+    }
+    None
+  }
+}
+
+/// Cold trampoline for `Fields::next`, so the short-line scan loop keeps its
+/// registers while long part heads take the wider `memspan` scan.
+#[cfg(feature = "memspan")]
+#[cold]
+#[inline(never)]
+fn find_crlf_memspan_cold(haystack: &[u8]) -> Option<usize> {
+  find_crlf_memspan(haystack)
+}
+
+/// Returns the byte offset of the first `b"\r\n"` in `haystack`, entering the
+/// active `memspan` SIMD region once for the whole scan.
+#[cfg(feature = "memspan")]
+#[inline(never)]
+fn find_crlf_memspan(haystack: &[u8]) -> Option<usize> {
+  memspan::dispatch(FindCrlf { haystack })
+}
+
+/// Test entry point: `memspan` from [`MEMSPAN_THRESHOLD`] bytes, as
+/// `Events::skip_to_cr` hands a remainder over, and inline baseline SIMD / SWAR
+/// below.
+#[cfg(all(test, feature = "memspan"))]
+#[inline]
+fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+  if haystack.len() >= MEMSPAN_THRESHOLD {
+    return memspan::skip_until_with(memspan::Tier::current(), haystack, needle);
+  }
+  find_byte_inline(needle, haystack)
+}
+
+/// Test entry point: [`find_crlf_memspan`] from [`MEMSPAN_PART_HEAD_MIN`]
+/// bytes, as `Fields::next` routes a part head, and [`find_crlf_inline`] below.
+#[cfg(all(test, feature = "memspan"))]
+#[inline]
+fn find_crlf(haystack: &[u8]) -> Option<usize> {
+  if haystack.len() >= MEMSPAN_PART_HEAD_MIN {
+    return find_crlf_memspan(haystack);
+  }
+  find_crlf_inline(haystack)
+}
+
+/// Returns the byte offset of the first occurrence of `needle` in `haystack`,
+/// scanning 8 bytes at a time via 64-bit SWAR with a scalar tail.
+#[inline]
+fn find_byte_swar(needle: u8, haystack: &[u8]) -> Option<usize> {
+  const LO: u64 = 0x0101_0101_0101_0101;
+  const HI: u64 = 0x8080_8080_8080_8080;
+
+  let splat = u64::from_le_bytes([needle; 8]);
+  let (chunks, tail) = haystack.as_chunks::<8>();
+  let mut offset = 0usize;
+  for chunk in chunks {
+    // Little-endian lane order places byte 0 in the LSBs so cross-lane borrows
+    // from `wrapping_sub(LO)` only propagate toward higher indices; the lowest
+    // set bit in `zero_mask` is therefore always the exact first match.
+    let x = u64::from_le_bytes(*chunk) ^ splat;
+    let zero_mask = x.wrapping_sub(LO) & !x & HI;
+    if zero_mask != 0 {
+      let lane = usize::try_from(zero_mask.trailing_zeros() >> 3).unwrap_or(0);
+      return Some(offset.saturating_add(lane));
+    }
+    offset = offset.saturating_add(8);
+  }
+  for (i, &b) in tail.iter().enumerate() {
+    if b == needle {
+      return Some(offset.saturating_add(i));
+    }
+  }
+  None
+}
+
+/// Returns the byte offset of the first `b"\r\n"` in `haystack`, accelerating
+/// the CR search with [`find_byte_swar`].
+#[cfg(not(feature = "memspan"))]
+#[inline]
+fn find_crlf_swar(haystack: &[u8]) -> Option<usize> {
+  let mut pos = 0usize;
+  while let Some(rest) = haystack.get(pos..) {
+    let at = find_byte_swar(b'\r', rest)?;
+    let cr = pos.saturating_add(at);
+    let after = cr.saturating_add(1);
+    match haystack.get(after) {
+      Some(b'\n') => return Some(cr),
+      Some(b'\r') => pos = after,
+      Some(_) => pos = after.saturating_add(1),
+      None => return None,
+    }
+  }
+  None
+}
+
+/// Test entry point delegating to [`find_byte_swar`].
+#[cfg(all(test, not(feature = "memspan")))]
+#[inline]
+fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+  find_byte_swar(needle, haystack)
+}
+
+/// Test entry point delegating to [`find_crlf_swar`].
+#[cfg(all(test, not(feature = "memspan")))]
+#[inline]
+fn find_crlf(haystack: &[u8]) -> Option<usize> {
+  find_crlf_swar(haystack)
 }
 
 #[cfg(test)]
