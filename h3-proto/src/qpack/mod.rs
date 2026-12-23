@@ -188,5 +188,7 @@ impl QpackError {
 
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 mod dynamic_tests;
+#[cfg(all(test, feature = "std"))]
+mod interop_tests;
 #[cfg(test)]
 mod tests;
