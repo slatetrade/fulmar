@@ -23,8 +23,9 @@ allocator.
 - **Varied heads** read 64 or 256 heads of one shape in an order that does not repeat, the
   same for every parser, which is closer to what a server sees. The row "draw a head and
   leave it" is the cost of drawing one, which every row of the group pays.
-- **`Connection::handle`** is what a driver of ours pays; the `parse_*_into` rows are what a
-  caller without the state machine pays. Both have a line in the headline table.
+- **`Connection::handle_into`** is what a driver of ours pays, **`Connection::handle`** what one
+  pays that lends no slots, and the `parse_*_into` rows what a caller without the state machine
+  pays. Each has a line in the headline table.
 - **"bytes"** stands for a caller that takes the method and the target as bytes. Most competitors
   hand out `&str`, as the line without the word does.
 
