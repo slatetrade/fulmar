@@ -42,6 +42,14 @@ pattern searches from both paths and from `Target` accessors.
   `Target::{scheme, authority, path_and_query}` / `target_uri` from smoke tests to `#[no_panic]`
   shims (`shim_parse_request_line` and `shim_target_uri_parts`) in `h1-proto/tests/no_panic.rs`.
 
+## `http-semantics` — faster `media_type`, `accept` and multipart framing
+
+### Changed
+
+- **`media_type` and `accept`** read a well-formed value in one pass, and `params()` yields the first two parameters without reading them again. Tokens and quoted strings are scanned several bytes at a time.
+- **The multipart framer** matches a whole delimiter in one comparison and reads part-head lines in runs, with or without `memspan`. With it, content and part heads are searched for CR LF as a pair, so lone CR bytes in binary content no longer stop the search.
+- Verdicts and errors are unchanged.
+
 ## `http-semantics` — faster scanning, with opt-in SIMD
 
 ### Added
