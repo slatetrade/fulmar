@@ -369,6 +369,69 @@ fn req_cases(
     });
   }
 
+  // h1-proto Connection::handle_into + walk (memspan)
+  {
+    let o_check = oracle.clone();
+    let mut slots = HeaderSlots::<64>::new();
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite1",
+        workload_id,
+        workload_label,
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
+        input_bytes,
+        implementation: "h1-proto Connection::handle_into + walk (memspan)",
+        is_fulmar: true,
+        fulmar_variant: "memspan_conn_walk_into",
+        is_reference_floor: false,
+        scope_note: notes::FULMAR_CONNECTION_REQUEST,
+      },
+      check: Box::new(move || {
+        let mut conn = Connection::<Server, General>::new();
+        let mut slots = HeaderSlots::<64>::new();
+        let mut items = conn.handle_into(&o_check.wire, &mut slots);
+        match items.next() {
+          Ok(Some(Item::Head {
+            view,
+            line: StartLine::Request(rl),
+            ..
+          })) => {
+            if rl.method != o_check.method.as_str()
+              || target_bytes(rl.target) != o_check.target.as_bytes()
+            {
+              return Err(String::from("request line mismatch"));
+            }
+            verify_ordered_headers(
+              o_check.headers.len(),
+              o_check.ordered_hash,
+              view.headers().map(|(k, v)| (k.as_bytes(), v)),
+            )
+          }
+          other => Err(format!("unexpected item: {other:?}")),
+        }
+      }),
+      run: Box::new(move || {
+        let mut conn = Connection::<Server, General>::new();
+        let mut items = conn.handle_into(black_box(wire_static), &mut slots);
+        match items.next() {
+          Ok(Some(Item::Head {
+            view,
+            line: StartLine::Request(rl),
+            ..
+          })) => {
+            let mut acc = rl.method.len() as u64 + target_bytes(rl.target).len() as u64;
+            for (k, v) in view.headers() {
+              acc = acc.wrapping_add(k.len() as u64 + v.len() as u64);
+            }
+            acc
+          }
+          other => panic!("conn walk failed: {other:?}"),
+        }
+      }),
+    });
+  }
+
   // verilith-http parse_request + walk
   {
     let o_check = oracle.clone();
@@ -1019,6 +1082,71 @@ fn resp_cases(oracle: ResponseOracle) -> Vec<BenchCase> {
         let mut conn = Connection::<Client, General>::new();
         write_minimal_client_req(&mut conn, &mut scratch);
         let mut items = conn.handle(black_box(wire_static));
+        match items.next() {
+          Ok(Some(Item::Head {
+            view,
+            line: StartLine::Status(sl),
+            ..
+          })) => {
+            let mut acc = u64::from(sl.code) + sl.reason.len() as u64;
+            for (k, v) in view.headers() {
+              acc = acc.wrapping_add(k.len() as u64 + v.len() as u64);
+            }
+            acc
+          }
+          other => panic!("conn resp walk failed: {other:?}"),
+        }
+      }),
+    });
+  }
+
+  // h1-proto Connection::handle_into + walk (memspan)
+  {
+    let o_check = oracle.clone();
+    let mut slots = HeaderSlots::<64>::new();
+    let mut scratch = [0u8; 256];
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite1",
+        workload_id: "1c_response",
+        workload_label: "1c. response (471 B, 12h)",
+        operation_group: "head_parse_walk",
+        contender_id: "fulmar",
+        input_bytes,
+        implementation: "h1-proto Connection::handle_into + walk (memspan)",
+        is_fulmar: true,
+        fulmar_variant: "memspan_conn_walk_into",
+        is_reference_floor: false,
+        scope_note: notes::FULMAR_CONNECTION_RESPONSE,
+      },
+      check: Box::new(move || {
+        let mut conn = Connection::<Client, General>::new();
+        let mut buf = [0u8; 256];
+        write_minimal_client_req(&mut conn, &mut buf);
+        let mut slots = HeaderSlots::<64>::new();
+        let mut items = conn.handle_into(&o_check.wire, &mut slots);
+        match items.next() {
+          Ok(Some(Item::Head {
+            view,
+            line: StartLine::Status(sl),
+            ..
+          })) => {
+            if sl.code != o_check.status {
+              return Err(String::from("status mismatch"));
+            }
+            verify_ordered_headers(
+              o_check.headers.len(),
+              o_check.ordered_hash,
+              view.headers().map(|(k, v)| (k.as_bytes(), v)),
+            )
+          }
+          other => Err(format!("unexpected: {other:?}")),
+        }
+      }),
+      run: Box::new(move || {
+        let mut conn = Connection::<Client, General>::new();
+        write_minimal_client_req(&mut conn, &mut scratch);
+        let mut items = conn.handle_into(black_box(wire_static), &mut slots);
         match items.next() {
           Ok(Some(Item::Head {
             view,
