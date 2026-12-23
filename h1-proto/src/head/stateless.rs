@@ -115,16 +115,20 @@ impl HeaderSpan {
   }
 
   /// Resolves the field name slice against `head`.
+  ///
+  /// By reference, so that each number is loaded alone, as it was stored. The index
+  /// reads key fields back right after it has written them, and a load of the whole
+  /// span would have to wait, as `fields::Answer` explains.
   #[inline]
-  pub(super) fn name_in(self, head: &[u8]) -> Option<&[u8]> {
+  pub(super) fn name_in<'a>(&self, head: &'a [u8]) -> Option<&'a [u8]> {
     let start = usize::from(self.name_start);
     let end = start.checked_add(usize::from(self.name_len))?;
     head.get(start..end)
   }
 
-  /// Resolves the trimmed field value slice against `head`.
+  /// Resolves the trimmed field value slice against `head`, as [`name_in`](Self::name_in).
   #[inline]
-  pub(super) fn value_in(self, head: &[u8]) -> Option<&[u8]> {
+  pub(super) fn value_in<'a>(&self, head: &'a [u8]) -> Option<&'a [u8]> {
     let start = usize::from(self.value_start);
     let end = start.checked_add(usize::from(self.value_len))?;
     head.get(start..end)
@@ -1454,14 +1458,17 @@ pub(crate) fn parse_request_head_indexed<'a, 's, const N: usize>(
   let Some((head, line)) = read.and_then(|head| ReadBlock::of_index(bounded, head)) else {
     return parse_request_head_strict(input, slots, options);
   };
-  let line = match line {
-    Some(line) => KeptLine::Plain(line),
+  // Two calls, so that each knows which line it keeps, and writes it straight into the
+  // result. Out of one it would be copied there, and that copy would have to wait for
+  // the line's pieces, as `fields::Answer` explains.
+  match line {
+    Some(line) => finish_request_head(head, KeptLine::Plain(line), &key, slots, skip),
     None => {
       let body = head.start_line_body();
-      KeptLine::Read(parse_request_line_body(body).map_err(|err| rebase_error(err, skip))?)
+      let line = parse_request_line_body(body).map_err(|err| rebase_error(err, skip))?;
+      finish_request_head(head, KeptLine::Read(line), &key, slots, skip)
     }
-  };
-  finish_request_head(head, line, &key, slots, skip)
+  }
 }
 
 /// As [`parse_request_head_indexed`], for a response.

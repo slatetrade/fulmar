@@ -171,11 +171,11 @@ fn read<'a, L: PlainLine<'a>, const SPANS: bool>(
     key,
     line: PhantomData,
   };
-  match tier.dispatch(task) {
-    Answer::Head(head) => Some(head),
-    Answer::Wider => read_wide_head::<L, SPANS>(tier, input, positions, spans, key),
-    Answer::Exact => None,
+  let mut answer = tier.dispatch(task);
+  if answer.is_wider() {
+    answer = read_wide_head::<L, SPANS>(tier, input, positions, spans, key);
   }
+  answer.into_head(input)
 }
 
 /// The second pass over a head that the first one could not read, for the values
@@ -189,7 +189,7 @@ fn read_wide_head<'a, L: PlainLine<'a>, const SPANS: bool>(
   positions: &mut Positions,
   spans: &mut [HeaderSpan],
   key: &mut KeyFields,
-) -> Option<IndexedHead<L>> {
+) -> Answer {
   let task = ReadHead::<L, true, SPANS> {
     input,
     positions,
@@ -197,10 +197,7 @@ fn read_wide_head<'a, L: PlainLine<'a>, const SPANS: bool>(
     key,
     line: PhantomData,
   };
-  match tier.dispatch(task) {
-    Answer::Head(head) => Some(head),
-    Answer::Wider | Answer::Exact => None,
-  }
+  tier.dispatch(task)
 }
 
 /// How the first pass alone answers. The tests ask, because the second pass hides
@@ -228,10 +225,13 @@ pub(crate) fn first_pass<'a, L: PlainLine<'a>>(
     key: &mut KeyFields::default(),
     line: PhantomData,
   };
-  match tier.dispatch(task) {
-    Answer::Head(_) => FirstPass::Head,
-    Answer::Wider => FirstPass::Wider,
-    Answer::Exact => FirstPass::Exact,
+  let answer = tier.dispatch(task);
+  if answer.is_wider() {
+    FirstPass::Wider
+  } else if answer.into_head::<L>(input).is_some() {
+    FirstPass::Head
+  } else {
+    FirstPass::Exact
   }
 }
 
@@ -243,23 +243,91 @@ struct ReadHead<'a, 'o, L, const WIDE: bool, const SPANS: bool> {
   line: PhantomData<L>,
 }
 
-enum Answer<L> {
-  Head(IndexedHead<L>),
+/// How a pass answers: with a head, or not.
+///
+/// Two integers, because those come back in registers. An [`IndexedHead`] would come
+/// back through memory, written in pieces and read whole: the pass stores its fields
+/// one by one, and the caller copies 16 bytes at a time. A CPU cannot hand several
+/// stores on to one load, so that load waits until all of them are in the cache. It
+/// takes 5 to 8 ns, as long as reading two of the head's lines, and every head pays it.
+/// `ci/blocked_reads.py` finds such loads.
+#[derive(Copy, Clone)]
+struct Answer {
+  /// In 16 bits each, from the lowest on, where the head ends, where its start line
+  /// ends, and how many fields it has. Above them stand the flags.
+  head: u64,
+  /// What [`PlainLine::read`] has given, with the flag [`HAS_LINE`](Self::HAS_LINE).
+  line: u64,
+}
+
+impl Answer {
+  const IS_HEAD: u64 = 1 << 48;
+  const IS_WIDER: u64 = 1 << 49;
+  const HAS_LINE: u64 = 1 << 50;
+  const HOST_IS_PLAIN: u64 = 1 << 51;
+
+  /// The exact path has to be asked.
+  const EXACT: Self = Self { head: 0, line: 0 };
+
   /// The second pass may accept what this one did not.
-  Wider,
-  Exact,
+  const WIDER: Self = Self {
+    head: Self::IS_WIDER,
+    line: 0,
+  };
+
+  /// A head that ends at `end`, which the positions of 16 bits bound.
+  #[inline(always)]
+  fn of_head(end: usize, lines: &Lines, line: Option<u64>, host_is_plain: bool) -> Self {
+    let mut head = Self::IS_HEAD
+      | end as u64
+      | (lines.start_line_end as u64).wrapping_shl(16)
+      | (lines.field_count as u64).wrapping_shl(32);
+    if line.is_some() {
+      head |= Self::HAS_LINE;
+    }
+    if host_is_plain {
+      head |= Self::HOST_IS_PLAIN;
+    }
+    Self {
+      head,
+      line: line.unwrap_or_default(),
+    }
+  }
+
+  #[inline(always)]
+  const fn is_wider(self) -> bool {
+    self.head & Self::IS_WIDER != 0
+  }
+
+  /// The head at the start of `input`, if this is one.
+  #[inline(always)]
+  fn into_head<'a, L: PlainLine<'a>>(self, input: &'a [u8]) -> Option<IndexedHead<L>> {
+    if self.head & Self::IS_HEAD == 0 {
+      return None;
+    }
+    let part = |shift: u32| usize::from(self.head.wrapping_shr(shift) as u16);
+    let start_line_end = part(16);
+    let has_line = self.head & Self::HAS_LINE != 0;
+    Some(IndexedHead {
+      line: has_line.then(|| L::of_bits(self.line, input, start_line_end)),
+      start_line_end,
+      end: part(0),
+      field_count: part(32),
+      host_is_plain: self.head & Self::HOST_IS_PLAIN != 0,
+    })
+  }
 }
 
 impl<'a, L: PlainLine<'a>, const WIDE: bool, const SPANS: bool> WithTier
   for ReadHead<'a, '_, L, WIDE, SPANS>
 {
-  type Output = Answer<L>;
+  type Output = Answer;
 
   #[inline(always)]
-  fn call<S: Scanner>(self, scan: S) -> Answer<L> {
+  fn call<S: Scanner>(self, scan: S) -> Answer {
     // The kind is a constant here, so such a tier has none of the code below.
     if !has_index(scan.kind()) {
-      return Answer::Exact;
+      return Answer::EXACT;
     }
     let input = self.input;
     let found = if WIDE {
@@ -271,15 +339,15 @@ impl<'a, L: PlainLine<'a>, const WIDE: bool, const SPANS: bool> WithTier
     };
     let (end, count) = match found {
       Index::Head { end, positions } => (end, positions),
-      Index::Wider => return Answer::Wider,
-      Index::Exact => return Answer::Exact,
+      Index::Wider => return Answer::WIDER,
+      Index::Exact => return Answer::EXACT,
     };
     let Some(positions) = self.positions.first(count) else {
-      return Answer::Exact;
+      return Answer::EXACT;
     };
     let (positions, _) = positions.as_chunks();
     let Some(lines) = read_lines::<WIDE, SPANS>(input, positions, self.spans) else {
-      return Answer::Wider;
+      return Answer::WIDER;
     };
 
     if SPANS {
@@ -289,13 +357,9 @@ impl<'a, L: PlainLine<'a>, const WIDE: bool, const SPANS: bool> WithTier
       record_keys(input, fields, lines.candidates, self.key);
     }
     let line_end = lines.start_line_end.wrapping_sub(2);
-    Answer::Head(IndexedHead {
-      line: L::read(scan, input, lines.delimiter, line_end),
-      start_line_end: lines.start_line_end,
-      end,
-      field_count: lines.field_count,
-      host_is_plain: L::HAS_HOST && is_host_plain(scan, input, self.key),
-    })
+    let line = L::read(scan, input, lines.delimiter, line_end);
+    let host_is_plain = L::HAS_HOST && is_host_plain(scan, input, self.key);
+    Answer::of_head(end, &lines, line, host_is_plain)
   }
 }
 
@@ -456,36 +520,47 @@ impl<const WIDE: bool> Fields for FieldLines<'_, WIDE> {
 /// has anything to say about it.
 ///
 /// It stays bytes because a `str` takes a walk over them.
+///
+/// It is one integer because a [`ParsedRequestHead`](super::stateless::ParsedRequestHead)
+/// keeps it: so it is written there whole, and read whole. The lowest 16 bits are the
+/// length of the method, behind which stands one SP, the next 16 the offset just past
+/// the target, and bit 32 stands for HTTP/1.1.
 #[derive(Copy, Clone)]
-pub(crate) struct PlainRequestLine {
-  /// Length of the method. One SP stands behind it.
-  method_len: u16,
-  /// Offset just past the target.
-  target_end: u16,
-  version: Version,
-}
+pub(crate) struct PlainRequestLine(u64);
 
 impl PlainRequestLine {
+  const IS_HTTP_11: u64 = 1 << 32;
+
   pub(crate) const fn version(&self) -> Version {
-    self.version
+    if self.0 & Self::IS_HTTP_11 != 0 {
+      Version::Http11
+    } else {
+      Version::Http10
+    }
+  }
+
+  const fn method_len(&self) -> usize {
+    self.0 as u16 as usize
+  }
+
+  const fn target_end(&self) -> usize {
+    self.0.wrapping_shr(16) as u16 as usize
   }
 
   pub(crate) fn method<'a>(&self, head: &'a [u8]) -> &'a [u8] {
-    head.get(..usize::from(self.method_len)).unwrap_or_default()
+    head.get(..self.method_len()).unwrap_or_default()
   }
 
   pub(crate) fn target<'a>(&self, head: &'a [u8]) -> &'a [u8] {
-    let start = usize::from(self.method_len).wrapping_add(1);
-    head
-      .get(start..usize::from(self.target_end))
-      .unwrap_or_default()
+    let start = self.method_len().wrapping_add(1);
+    head.get(start..self.target_end()).unwrap_or_default()
   }
 
   /// The line as text.
   #[inline(always)]
   pub(crate) fn text<'a>(&self, head: &'a [u8]) -> RequestLine<'a> {
-    let method_len = usize::from(self.method_len);
-    let end = usize::from(self.target_end);
+    let method_len = self.method_len();
+    let end = self.target_end();
     let text = head.get(..end).and_then(memspan::ascii_str);
     let text = text.unwrap_or_default();
     let target = text.get(method_len.wrapping_add(1)..end);
@@ -494,7 +569,7 @@ impl PlainRequestLine {
       target: Target::Origin {
         path_and_query: target.unwrap_or_default(),
       },
-      version: self.version,
+      version: self.version(),
     }
   }
 }
@@ -505,9 +580,13 @@ pub(crate) trait PlainLine<'a>: Sized {
   /// Whether the message is a request, where `Host` matters.
   const HAS_HOST: bool;
 
-  /// The line `input[..end]`, when it has the plain form. `delimiter` is its first
-  /// byte that is no `tchar`.
-  fn read<S: Scanner>(scan: S, input: &'a [u8], delimiter: usize, end: usize) -> Option<Self>;
+  /// The line `input[..end]` in one integer, when it has the plain form. `delimiter`
+  /// is its first byte that is no `tchar`.
+  fn read<S: Scanner>(scan: S, input: &[u8], delimiter: usize, end: usize) -> Option<u64>;
+
+  /// The line that [`read`](Self::read) has found at the start of `input`. `end` is the
+  /// offset just past its CRLF.
+  fn of_bits(bits: u64, input: &'a [u8], end: usize) -> Self;
 }
 
 impl<'a> PlainLine<'a> for PlainRequestLine {
@@ -515,11 +594,11 @@ impl<'a> PlainLine<'a> for PlainRequestLine {
 
   /// Any method but CONNECT, a path without a `%`, and HTTP/1.1 or HTTP/1.0.
   #[inline(always)]
-  fn read<S: Scanner>(scan: S, input: &'a [u8], delimiter: usize, end: usize) -> Option<Self> {
+  fn read<S: Scanner>(scan: S, input: &[u8], delimiter: usize, end: usize) -> Option<u64> {
     let (rest, &[name @ .., minor]) = input.get(..end)?.split_last_chunk::<9>()?;
     let version = match minor {
-      b'1' => Version::Http11,
-      b'0' => Version::Http10,
+      b'1' => Self::IS_HTTP_11,
+      b'0' => 0,
       _ => return None,
     };
     let (method, [b' ', target @ ..]) = rest.split_at_checked(delimiter)? else {
@@ -530,11 +609,12 @@ impl<'a> PlainLine<'a> for PlainRequestLine {
     }
     let at = delimiter.wrapping_add(1);
     let is_plain = run::<S, OriginForm>(scan, input, at, target.len()) == target.len();
-    is_plain.then_some(Self {
-      method_len: delimiter as u16,
-      target_end: rest.len() as u16,
-      version,
-    })
+    is_plain.then_some(version | delimiter as u64 | (rest.len() as u64).wrapping_shl(16))
+  }
+
+  #[inline(always)]
+  fn of_bits(bits: u64, _: &'a [u8], _: usize) -> Self {
+    Self(bits)
   }
 }
 
@@ -542,14 +622,14 @@ impl<'a> PlainLine<'a> for StatusLine<'a> {
   const HAS_HOST: bool = false;
 
   /// HTTP/1.1 or HTTP/1.0, a code, and any reason: a line holds no byte that a
-  /// reason may not have.
+  /// reason may not have. The code is in the lowest 16 bits, and the next one stands
+  /// for HTTP/1.1.
   #[inline(always)]
-  fn read<S: Scanner>(_: S, input: &'a [u8], _: usize, end: usize) -> Option<Self> {
-    let (&[version @ .., before, a, b, c, behind], reason) =
-      input.get(..end)?.split_first_chunk::<13>()?;
-    let version = match &version {
-      b"HTTP/1.1" => Version::Http11,
-      b"HTTP/1.0" => Version::Http10,
+  fn read<S: Scanner>(_: S, input: &[u8], _: usize, end: usize) -> Option<u64> {
+    let &[version @ .., before, a, b, c, behind] = input.get(..end)?.first_chunk::<13>()?;
+    let is_http_11 = match &version {
+      b"HTTP/1.1" => true,
+      b"HTTP/1.0" => false,
       _ => return None,
     };
     let [a, b, c] = [a, b, c].map(|digit| digit.wrapping_sub(b'0'));
@@ -560,11 +640,21 @@ impl<'a> PlainLine<'a> for StatusLine<'a> {
       .wrapping_mul(100)
       .wrapping_add(u16::from(b).wrapping_mul(10))
       .wrapping_add(u16::from(c));
-    Some(Self {
-      version,
-      code,
-      reason,
-    })
+    Some(u64::from(code) | u64::from(is_http_11).wrapping_shl(16))
+  }
+
+  #[inline(always)]
+  fn of_bits(bits: u64, input: &'a [u8], end: usize) -> Self {
+    let is_http_11 = bits.wrapping_shr(16) != 0;
+    Self {
+      version: if is_http_11 {
+        Version::Http11
+      } else {
+        Version::Http10
+      },
+      code: bits as u16,
+      reason: input.get(13..end.wrapping_sub(2)).unwrap_or_default(),
+    }
   }
 }
 
