@@ -33,6 +33,16 @@ use crate::event::ExchangeId;
 // test` on the tiers that run one. ('_ is not legal in a const item, so
 // 'static stands in; the size does not depend on the lifetime.)
 const _: () = assert!(core::mem::size_of::<HeadView<'static>>() <= 128);
+// No padding, where a `usize` has 8 bytes: see the type.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+  core::mem::size_of::<HeadView<'static>>()
+    == core::mem::size_of::<Option<ExchangeId>>()
+      + core::mem::size_of::<&[u8]>()
+      + core::mem::size_of::<KeyFields>()
+      + core::mem::size_of::<u32>()
+      + core::mem::size_of::<usize>()
+);
 
 /// A zero-copy view of one scanned head, borrowed from the block it was scanned
 /// out of.
@@ -51,18 +61,16 @@ const _: () = assert!(core::mem::size_of::<HeadView<'static>>() <= 128);
 /// [`Connection::head_is_current`](crate::Connection::head_is_current) tell the
 /// head a General connection is holding now, from a byte-identical one that the
 /// same connection read for another exchange.
+//
+// The order of the fields is chosen. A view is copied right after it has been written, in
+// pieces of 16 bytes, and the CPU has to wait for a piece that was written in two (see
+// `fields::Answer`). So `head` is one piece: every walk over the fields begins with it, and
+// when it stood across two, each head took 7 to 18 ns more. No padding stands at the end,
+// because the compiler would move it together with what follows the view in an item, and
+// so cut that into other pieces.
 #[derive(Copy, Clone)]
+#[repr(C)]
 pub struct HeadView<'a> {
-  /// The complete head block: start line, field lines, and the empty line that
-  /// ends them, both CRLFs of the terminator included.
-  head: &'a [u8],
-  /// Offset just past the start line's CRLF — where the field lines begin.
-  start_line_end: u32,
-  /// Field lines the scan counted, capped at
-  /// [`MAX_HEADERS`](crate::head::MAX_HEADERS).
-  field_count: u16,
-  /// What the scan recorded about the fields the core reads back.
-  key: KeyFields,
   /// The exchange this head was read in, when a connection read it as an
   /// exchange's head.
   ///
@@ -78,6 +86,16 @@ pub struct HeadView<'a> {
   /// the digest of the block being the other half. The bytes say what the
   /// request was, and this says which exchange read it.
   exchange: Option<ExchangeId>,
+  /// The complete head block: start line, field lines, and the empty line that
+  /// ends them, both CRLFs of the terminator included.
+  head: &'a [u8],
+  /// What the scan recorded about the fields the core reads back.
+  key: KeyFields,
+  /// Offset just past the start line's CRLF — where the field lines begin.
+  start_line_end: u32,
+  /// Field lines the scan counted, capped at
+  /// [`MAX_HEADERS`](crate::head::MAX_HEADERS).
+  field_count: usize,
 }
 
 impl<'a> HeadView<'a> {
@@ -91,7 +109,7 @@ impl<'a> HeadView<'a> {
   pub(super) const fn new(
     head: &'a [u8],
     start_line_end: u32,
-    field_count: u16,
+    field_count: usize,
     key: KeyFields,
     exchange: Option<ExchangeId>,
   ) -> Self {
@@ -102,6 +120,30 @@ impl<'a> HeadView<'a> {
       key,
       exchange,
     }
+  }
+
+  /// The view of no head, as the place for one that a reader fills.
+  pub(super) fn empty() -> Self {
+    Self::new(&[], 0, 0, KeyFields::default(), None)
+  }
+
+  /// The record, for the reader that fills it.
+  #[cfg(feature = "memspan")]
+  pub(super) const fn key_fields_mut(&mut self) -> &mut KeyFields {
+    &mut self.key
+  }
+
+  /// Makes this the view of `head`, whose key fields it has already.
+  #[cfg(feature = "memspan")]
+  pub(super) const fn set_block(
+    &mut self,
+    head: &'a [u8],
+    start_line_end: u32,
+    field_count: usize,
+  ) {
+    self.head = head;
+    self.start_line_end = start_line_end;
+    self.field_count = field_count;
   }
 
   /// The field lines in arrival order, as `(name, value)` with the value's OWS
@@ -141,7 +183,7 @@ impl<'a> HeadView<'a> {
   /// How many field lines the head carries. Lines, not distinct names: a
   /// repeated field counts once per line.
   pub fn field_count(&self) -> usize {
-    usize::from(self.field_count)
+    self.field_count
   }
 
   /// The RFC 9112 §3 request-line this head begins with, or `None` when it
@@ -414,7 +456,7 @@ cfg_heap! {
     /// Offset just past the start line's CRLF, as the source view recorded it.
     start_line_end: u32,
     /// Field lines the scan counted, as the source view recorded them.
-    field_count: u16,
+    field_count: usize,
     /// What the scan recorded about the key fields. Its spans are offsets
     /// within the block rather than pointers into it, so they are as true of
     /// the copy as of the block they were measured on.

@@ -9,6 +9,9 @@
   arrives in pieces is still searched for its end alone until that is there. What a connection accepts,
   what it refuses, and its errors are as before, and it holds no more memory.
 - `HeadView::headers` no longer checks with `memspan` that a name is UTF-8, which the scan has shown.
+- **A head is no longer copied on its way through a connection,** which made the CPU wait for its own
+  writes. With `memspan` a request of 110 bytes takes 16 to 25% less time for it. For the same reason
+  `parse_request_head_into` saves 4 to 12 ns for each head on x86-64.
 
 ## `h1-proto` — the stateless head parsers index a head before they read it
 

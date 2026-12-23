@@ -40,7 +40,7 @@ use crate::{
     tunnel::{SWITCH_NEEDS_BOTH_HALVES, SWITCH_WAS_NEVER_OFFERED, TunnelPhase, names_a_protocol},
   },
   error::{Error, H1Error, Refusal},
-  event::{ExchangeId, Item, Items, StartLine},
+  event::{ExchangeId, Item, Items},
   head::{
     HeadView, Received, RequestLine, StatusLine, Version, find_head_end, malformed,
     received::FirstLine, scan::MAX_LEADING_EMPTY_LINES, skip_leading_empty_lines,
@@ -162,7 +162,9 @@ pub(crate) fn pump<'a>(it: &mut Items<'a, '_>) -> Result<Option<Item<'a>>, Error
     let step = match *it.recv {
       RecvState::AwaitingRearm => rearm(it),
       RecvState::Body { .. } => body(it)?,
-      RecvState::Idle => head(it)?,
+      // A head never asks for another turn, and it is long: so it goes straight to
+      // where the driver takes it from.
+      RecvState::Idle => return head(it),
     };
 
     match step {
@@ -330,8 +332,9 @@ fn rearm<'a>(it: &mut Items<'a, '_>) -> Step<'a> {
   }
 }
 
-/// Reads the head of the next message, or reports that it has not all arrived.
-fn head<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
+/// Reads the head of the next message, or reports that it has not all arrived. This is
+/// the [`pump`]'s whole answer.
+fn head<'a>(it: &mut Items<'a, '_>) -> Result<Option<Item<'a>>, Error> {
   let start = *it.consumed;
   let rest = it.input().get(start..).unwrap_or_default();
   if it.is_client {
@@ -341,22 +344,25 @@ fn head<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
   }
 }
 
-/// The head at the start of `region`, or `None` while it has not all arrived.
+/// Reads the head at the start of `region` into `head`, or says `false` while that has
+/// not all arrived.
 ///
 /// `watermark` bytes of it have been scanned by earlier calls without its end. From
 /// there on only the end is looked for, and the head is read once it is there: so
 /// what a peer sends in pieces is still read in time linear to its length.
 fn receive<'a, L: FirstLine<'a>>(
+  head: &mut Received<'a, L>,
   region: &'a [u8],
   watermark: usize,
-) -> Result<Option<Received<'a, L>>, H1Error> {
+) -> Result<bool, H1Error> {
   if watermark == 0 {
-    return Received::from_buffer(region);
+    return head.read(region);
   }
   let Some(end) = find_head_end(region, watermark)? else {
-    return Ok(None);
+    return Ok(false);
   };
-  Received::from_block(region.get(..end).unwrap_or_default()).map(Some)
+  head.read_block(region.get(..end).unwrap_or_default())?;
+  Ok(true)
 }
 
 /// Server: the RFC 9112 §3 request-line and the fields under it.
@@ -364,7 +370,7 @@ fn server_head<'a>(
   it: &mut Items<'a, '_>,
   rest: &'a [u8],
   start: usize,
-) -> Result<Step<'a>, Error> {
+) -> Result<Option<Item<'a>>, Error> {
   // RFC 9112 §2.2: a server "SHOULD ignore at least one empty line (CRLF)
   // received prior to the request-line" — an older client's trailing CRLF. The
   // allowance is bounded, and the bytes are NOT consumed here: they go out with
@@ -377,9 +383,10 @@ fn server_head<'a>(
   };
   let region = rest.get(skip..).unwrap_or_default();
 
-  let head = match receive(region, *it.watermark) {
-    Ok(Some(head)) => head,
-    Ok(None) => {
+  let mut head = Received::<RequestLine<'_>>::empty();
+  match receive(&mut head, region, *it.watermark) {
+    Ok(true) => {}
+    Ok(false) => {
       // Need-more: nothing is consumed, and the scan resumes here next time.
       // `max` rather than assignment: the watermark is progress through ONE
       // head, so it may never go backwards — and an offer SHORTER than the last
@@ -387,19 +394,19 @@ fn server_head<'a>(
       // clobber it and make the next scan restart from a byte already looked at,
       // which is the linearity property this field exists for.
       *it.watermark = (*it.watermark).max(region.len());
-      return Ok(Step::Stop);
+      return no_more_input(it);
     }
     Err(error) => return Err(fail(it, error)),
-  };
+  }
   let parsed = match parse_request_head(&head) {
     Ok(parsed) => parsed,
     Err(error) => return Err(fail(it, error)),
   };
-  let end = parsed.view.block().len();
+  let end = head.view().block().len();
 
   // RFC 9110 §7.8's two halves; `&&` short-circuits, so a request without
   // `Upgrade` never runs the protocol-list scan — nor the digest below it.
-  let upgrade_offered = parsed.directives.has_upgrade && names_a_protocol(&parsed.view);
+  let upgrade_offered = parsed.directives.has_upgrade && names_a_protocol(head.view());
 
   // Commit: the id is minted, the bytes are counted, and the exchange enters its
   // body — all in the call that hands the head over.
@@ -428,7 +435,7 @@ fn server_head<'a>(
     // it will never take, and a dead value is what `Exchange::head_digest` is
     // written to hold.
     head_digest: if upgrade_offered {
-      head_digest(parsed.view.block())
+      head_digest(head.view().block())
     } else {
       0
     },
@@ -437,12 +444,8 @@ fn server_head<'a>(
     body_refused: false,
   });
   *it.send = SendState::Owed;
-  Ok(Step::Yield(commit_head(
-    it,
-    start.saturating_add(skip).saturating_add(end),
-    id,
-    parsed,
-  )))
+  let consumed = start.saturating_add(skip).saturating_add(end);
+  Ok(Some(commit_head(it, consumed, id, &head, &parsed)))
 }
 
 /// Client: the RFC 9112 §4 status-line and the fields under it, read against the
@@ -451,7 +454,7 @@ fn client_head<'a>(
   it: &mut Items<'a, '_>,
   rest: &'a [u8],
   start: usize,
-) -> Result<Step<'a>, Error> {
+) -> Result<Option<Item<'a>>, Error> {
   let Some(exchange) = *it.exchange else {
     return idle_client_bytes(it, rest, start);
   };
@@ -460,32 +463,29 @@ fn client_head<'a>(
   // that is expecting to receive and parse a request-line", and §9.2 scopes the
   // client's CRLF discard to a connection with nothing outstanding. With a
   // request in flight, the next byte is the status-line's first.
-  let head = match receive(rest, *it.watermark) {
-    Ok(Some(head)) => head,
-    Ok(None) => {
+  let mut head = Received::<StatusLine<'_>>::empty();
+  match receive(&mut head, rest, *it.watermark) {
+    Ok(true) => {}
+    Ok(false) => {
       // `max` for the same reason as the server path above: a watermark belongs
       // to one head and only ever moves forward within it.
       *it.watermark = (*it.watermark).max(rest.len());
-      return Ok(Step::Stop);
+      return no_more_input(it);
     }
     Err(error) => return Err(fail(it, error)),
-  };
+  }
   let end = head.view().block().len();
   let parsed = match parse_response_head(&head, exchange, *it.peer_close) {
     Ok(ResponseHead::Message(parsed)) => parsed,
-    Ok(ResponseHead::Switch(view)) => return Ok(Step::Yield(switch(it, rest, start, end, view))),
+    Ok(ResponseHead::Switch) => return Ok(Some(switch(it, rest, start, end, *head.view()))),
     Err(error) => return Err(fail(it, error)),
   };
 
   // RFC 9110 §15.2.1: an interim response is a head the driver sees without the
   // exchange moving — the final head is still to come, on this same id — so
   // `commit_head` leaves the receive state exactly where it was.
-  Ok(Step::Yield(commit_head(
-    it,
-    start.saturating_add(end),
-    exchange.id,
-    parsed,
-  )))
+  let consumed = start.saturating_add(end);
+  Ok(Some(commit_head(it, consumed, exchange.id, &head, &parsed)))
 }
 
 /// RFC 9112 §9.2: bytes arriving at a client that has no outstanding request.
@@ -520,7 +520,7 @@ fn idle_client_bytes<'a>(
   it: &mut Items<'a, '_>,
   rest: &'a [u8],
   start: usize,
-) -> Result<Step<'a>, Error> {
+) -> Result<Option<Item<'a>>, Error> {
   let skip = match skip_leading_empty_lines(rest) {
     Ok(skip) => skip,
     Err(error) => return Err(fail(it, error)),
@@ -548,22 +548,21 @@ fn idle_client_bytes<'a>(
     // lifts and the next request may be opened. This is the ONLY clean way out
     // of it — the other is the diagnosis below, which latches.
     *it.tail_unresolved = false;
-    return Ok(Step::Stop);
+    return no_more_input(it);
   }
   if *it.pending_cr {
-    return Ok(Step::Stop);
+    return no_more_input(it);
   }
   Err(fail(it, H1Error::Framing(RESPONSE_WITHOUT_REQUEST)))
 }
 
-/// Everything a head decides, computed over the borrowed block alone.
+/// Everything a head decides, computed over the borrowed block alone. The head itself
+/// stays where it was read.
 ///
 /// Separated from the connection on purpose: parsing touches no state, so a
 /// violation can be latched by the caller in one place instead of at each of the
 /// half-dozen points that can find one.
-struct ParsedHead<'a> {
-  /// The head itself, read lazily out of the block.
-  view: HeadView<'a>,
+struct ParsedHead {
   /// Where the body this head framed ends (RFC 9112 §6.3).
   framing: BodyFraming,
   /// The connection-delta directives the head carried.
@@ -574,12 +573,6 @@ struct ParsedHead<'a> {
   /// response to it bodiless. Always false on a response, which is not the
   /// message the method belongs to.
   method_head: bool,
-  /// The start line itself, for the driver.
-  ///
-  /// Kept from the parse the framing decision needed rather than re-derived:
-  /// the codecs run exactly once per head, here, and what they produced travels
-  /// out on the item.
-  line: StartLine<'a>,
   /// The version this head's start line stated (RFC 9112 §2.3).
   ///
   /// Read by the server path alone, which records it on the exchange it opens:
@@ -590,10 +583,10 @@ struct ParsedHead<'a> {
   version: Version,
 }
 
-/// Parses and validates a REQUEST head.
-fn parse_request_head<'a>(head: &Received<'a, RequestLine<'a>>) -> Result<ParsedHead<'a>, H1Error> {
-  let request_line = head.line()?;
-  let (framing, directives) = head.validate(&request_line)?;
+/// Validates a REQUEST head.
+fn parse_request_head<'a>(head: &Received<'a, RequestLine<'a>>) -> Result<ParsedHead, H1Error> {
+  let request_line = head.line();
+  let (framing, directives) = head.validate()?;
   // Refused after validation, so that a CONNECT which is ALSO malformed is
   // diagnosed by what is wrong with it. A well-formed one is refused for the
   // mode it needs and does not have; the fault is on the wire rather than in the
@@ -603,7 +596,6 @@ fn parse_request_head<'a>(head: &Received<'a, RequestLine<'a>>) -> Result<Parsed
     return Err(H1Error::Framing(CONNECT_NEEDS_TUNNEL));
   }
   Ok(ParsedHead {
-    view: head.view(),
     framing,
     directives,
     interim: false,
@@ -611,7 +603,6 @@ fn parse_request_head<'a>(head: &Received<'a, RequestLine<'a>>) -> Result<Parsed
     // equality — `head` is not HEAD.
     method_head: request_line.method == HEAD,
     version: request_line.version,
-    line: StartLine::Request(request_line),
   })
 }
 
@@ -619,18 +610,17 @@ fn parse_request_head<'a>(head: &Received<'a, RequestLine<'a>>) -> Result<Parsed
 ///
 /// Two answers rather than one, because a 101 is not a message this connection
 /// frames anything under: RFC 9110 §15.2.2 makes everything after that head the
-/// new protocol's. So the head goes back to the caller, which holds the buffer
-/// offsets, the phase and the input borrow the switch needs, instead of being
-/// committed like a response.
-enum ResponseHead<'a> {
+/// new protocol's. So it is for the caller, which holds the buffer offsets, the
+/// phase and the input borrow the switch needs, and not committed like a response.
+enum ResponseHead {
   /// An ordinary response, interim or final, for [`commit_head`].
-  Message(ParsedHead<'a>),
+  Message(ParsedHead),
   /// RFC 9110 §7.8's switch, already validated: HTTP framing on this connection
   /// ends where this head does.
-  Switch(HeadView<'a>),
+  Switch,
 }
 
-/// Parses and validates a RESPONSE head against the request it answers.
+/// Validates a RESPONSE head against the request it answers.
 ///
 /// `peer_close` is the connection's accumulated RFC 9112 §9.6 fact, and the 101
 /// arm is the only thing that reads it; every other decision here is a property
@@ -639,19 +629,19 @@ fn parse_response_head<'a>(
   head: &Received<'a, StatusLine<'a>>,
   exchange: Exchange,
   peer_close: bool,
-) -> Result<ResponseHead<'a>, H1Error> {
+) -> Result<ResponseHead, H1Error> {
   let view = head.view();
-  let status_line = head.line()?;
+  let status_line = head.line();
   // Answered ahead of validation, which is written to rely on it: a 101 is not a
   // response whose body needs framing, it is the end of HTTP framing on this
   // connection.
   if status_line.code == SWITCHING_PROTOCOLS {
-    return switch_or_fault(&status_line, view, exchange, peer_close);
+    switch_or_fault(status_line, view, exchange, peer_close)?;
+    return Ok(ResponseHead::Switch);
   }
   let (framing, directives) =
-    validate_response(&status_line, &view, exchange.method_head, exchange.connect)?;
+    validate_response(status_line, view, exchange.method_head, exchange.connect)?;
   Ok(ResponseHead::Message(ParsedHead {
-    view,
     framing,
     directives,
     // RFC 9110 §15.2: every 1xx is informational, and any number of them may
@@ -660,7 +650,6 @@ fn parse_response_head<'a>(
     // The method is the REQUEST's; the exchange recorded it when it opened.
     method_head: false,
     version: status_line.version,
-    line: StartLine::Status(status_line),
   }))
 }
 
@@ -669,12 +658,12 @@ fn parse_response_head<'a>(
 ///
 /// Every failure is the PEER violating a MUST, so every one is
 /// [`H1Error::Framing`] and the caller latches the connection.
-fn switch_or_fault<'a>(
-  status_line: &StatusLine<'a>,
-  view: HeadView<'a>,
+fn switch_or_fault(
+  status_line: &StatusLine<'_>,
+  view: &HeadView<'_>,
   exchange: Exchange,
   peer_close: bool,
-) -> Result<ResponseHead<'a>, H1Error> {
+) -> Result<(), H1Error> {
   // 1. Every condemnation of the head, from the SAME check `Tunnel`'s
   //    `handle_response` makes on every head including this one. A head is a
   //    fault or it is not, and which mode is reading it cannot change that —
@@ -693,7 +682,7 @@ fn switch_or_fault<'a>(
   //    HEAD — rather than about the head, and it cannot change a 101's verdict
   //    either way, since item 1 makes every 1xx bodiless whatever the method
   //    was. This is the honest value at a site that HAS one.
-  check_response_head(status_line, &view, exchange.method_head, exchange.connect)?;
+  check_response_head(status_line, view, exchange.method_head, exchange.connect)?;
   // 2. RFC 9110 §7.8: "A server MUST NOT switch to a protocol that was not
   //    indicated by the client in the corresponding request's Upgrade header
   //    field."
@@ -736,17 +725,17 @@ fn switch_or_fault<'a>(
   //    function, and this is the doorway into the next protocol. The head-in-hand
   //    half is NOT dead: it is the only thing that answers a 101 whose own field
   //    section ends persistence.
-  if peer_close || has_close_option(&view) {
+  if peer_close || has_close_option(view) {
     return Err(H1Error::Framing(SWITCH_AFTER_CLOSE));
   }
   // 4. §7.8's two halves on the 101 itself — the `upgrade` connection option and
   //    an `Upgrade` field naming a protocol, which §15.2.2 makes a MUST for the
   //    server that switches. Asked with the predicate the Tunnel client asks, so
   //    a head one mode switches on is one the other switches on.
-  if !names_a_protocol(&view) {
+  if !names_a_protocol(view) {
     return Err(H1Error::Framing(SWITCH_NEEDS_BOTH_HALVES));
   }
-  Ok(ResponseHead::Switch(view))
+  Ok(())
 }
 
 /// Commits a parsed head: counts its bytes, applies its connection directives,
@@ -756,11 +745,16 @@ fn switch_or_fault<'a>(
 /// The single place the head phase advances, so the commit and the yield cannot
 /// drift apart — `consumed`, the receive state, and the returned item all move
 /// together or not at all.
-fn commit_head<'a>(
+///
+/// Inlined, so that the item is written once, where the driver takes it from:
+/// [`Received`] says why.
+#[inline(always)]
+fn commit_head<'a, L: FirstLine<'a>>(
   it: &mut Items<'a, '_>,
   consumed: usize,
   exchange: ExchangeId,
-  parsed: ParsedHead<'a>,
+  head: &Received<'a, L>,
+  parsed: &ParsedHead,
 ) -> Item<'a> {
   *it.consumed = consumed;
   // The watermark belonged to THIS head; the next one is scanned from its own
@@ -817,8 +811,8 @@ fn commit_head<'a>(
     // read it after the item is gone: kept borrowed, or copied into an
     // `OwnedHead`. This is the one place a head item is built, so every head
     // item's view names the exchange the item does.
-    view: parsed.view.with_exchange(exchange),
-    line: parsed.line,
+    view: head.view().with_exchange(exchange),
+    line: head.line().into_item(),
     interim: parsed.interim,
   }
 }

@@ -151,11 +151,12 @@ pub fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
 /// what it leaves, the scanner.
 #[inline]
 pub fn receive_request_head(input: &[u8]) -> Result<Option<(HeadView<'_>, BodyFraming)>, H1Error> {
-  let Some(head) = crate::head::Received::<RequestLine<'_>>::from_buffer(input)? else {
+  let mut head = crate::head::Received::<RequestLine<'_>>::empty();
+  if !head.read(input)? {
     return Ok(None);
-  };
-  let (framing, _) = head.validate(&head.line()?)?;
-  Ok(Some((head.view(), framing)))
+  }
+  let (framing, _) = head.validate()?;
+  Ok(Some((*head.view(), framing)))
 }
 
 /// Forwards to `crate::body::overruns` — the one spelling of the early-exit

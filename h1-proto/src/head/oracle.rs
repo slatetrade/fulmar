@@ -272,11 +272,10 @@ pub(crate) fn scan_head_with<'a>(
       let Ok(start_line_end_u32) = u32::try_from(start_line_end) else {
         return Err(H1Error::HeadTooLarge(max_head_bytes));
       };
-      let field_count_u16 = u16::try_from(field_count).unwrap_or(u16::MAX);
       return Ok(HeadView::new(
         head,
         start_line_end_u32,
-        field_count_u16,
+        field_count,
         key,
         None,
       ));

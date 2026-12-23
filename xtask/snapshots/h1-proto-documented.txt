@@ -311,10 +311,8 @@ h1_proto::connection::inbound::ParsedHead
 h1_proto::connection::inbound::ParsedHead.directives
 h1_proto::connection::inbound::ParsedHead.framing
 h1_proto::connection::inbound::ParsedHead.interim
-h1_proto::connection::inbound::ParsedHead.line
 h1_proto::connection::inbound::ParsedHead.method_head
 h1_proto::connection::inbound::ParsedHead.version
-h1_proto::connection::inbound::ParsedHead.view
 h1_proto::connection::inbound::RESPONSE_WITHOUT_REQUEST
 h1_proto::connection::inbound::ResponseHead
 h1_proto::connection::inbound::ResponseHead::Message
