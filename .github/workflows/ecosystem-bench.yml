@@ -1,0 +1,369 @@
+name: ecosystem-bench
+
+# The benchmarks under `ecosystem-bench/`: `fulmar` against Rust and C parsers, encoders and
+# decoders. They are outside the root workspace, so the competitors reach neither its lockfile
+# nor its CI.
+#
+# A pull request that touches them builds them and runs each row once, checking what came out.
+# Measuring is by hand only (`workflow_dispatch`), on six x86-64 and two aarch64 runners.
+
+on:
+  pull_request:
+    paths:
+      - 'ecosystem-bench/**'
+      - 'ci/ecosystem_bench.py'
+      - '.github/workflows/ecosystem-bench.yml'
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: 'Interleaved round-robin measurement rounds per workload (positive integer)'
+        required: false
+        default: '7'
+        type: string
+      suites:
+        description: 'Optional comma-separated suite/workload filter (e.g. suite1,suite3 or 1a,1b)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  ecosystem-bench-check:
+    name: ecosystem-bench-check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check rustfmt on ecosystem-bench crates
+        run: |
+          set -euo pipefail
+          for pkg in bench-common bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack; do
+            cargo fmt --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" -- --check
+          done
+      - name: Selftest ecosystem-bench report generator
+        run: python3 ci/ecosystem_bench.py --selftest
+      - name: Build every binary and run each row once
+        run: |
+          set -euo pipefail
+          for pkg in bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack; do
+            bin="${pkg//-/_}_time"
+            echo "::group::check ${pkg}"
+            cargo build --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bins
+            cargo run --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bin "${bin}" -- --check
+            cargo run --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bin "${bin}" -- --list
+            echo "::endgroup::"
+          done
+      - name: Verify that each contender is built as its row says
+        run: |
+          set -euo pipefail
+          swar_tree="$(cargo tree --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
+          if grep -q 'memspan' <<< "$swar_tree"; then
+            echo "::error::memspan leaked into bench-h1-swar dependency graph"
+            exit 1
+          fi
+          scalar_tree="$(cargo tree --color never -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
+          if grep -q 'httparse feature' <<< "$scalar_tree"; then
+            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
+            exit 1
+          fi
+          if [ "${{ runner.os }}-${{ runner.arch }}" = Linux-X64 ]; then
+            pico_lib="$(find ecosystem-bench/bench-h1/target/debug/build -name 'libpicohttpparser.a' -print -quit)"
+            test -n "$pico_lib"
+            pico_disasm="$(objdump -d "$pico_lib")"
+            if ! grep -qi 'pcmpestri' <<< "$pico_disasm"; then
+              echo "::error::picohttpparser was built without its SSE4.2 path: ${pico_lib}"
+              exit 1
+            fi
+          fi
+
+  measure-x86_64:
+    name: measure-x86_64 (${{ matrix.slot }})
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Print CPU and toolchain info
+        run: |
+          set -euo pipefail
+          rustc --version
+          lscpu || true
+          grep -m1 '^flags' /proc/cpuinfo || true
+      - name: Build fat-LTO binaries, run rotated cross-binary rounds, then measure allocs
+        env:
+          BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
+          BENCH_SUITES: ${{ inputs.suites }}
+          BENCH_SLOT: x86_64-${{ matrix.slot }}
+          BENCH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
+
+          mkdir -p raw-json out-json
+          rustc_ver="$(rustc --version)"
+          suites_filter="${BENCH_SUITES:-all}"
+          pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack)
+          pkg_count="${#pkgs[@]}"
+
+          for pkg in "${pkgs[@]}"; do
+            echo "::group::build ${pkg} (release fat LTO)"
+            cargo build --release --manifest-path "ecosystem-bench/${pkg}/Cargo.toml"
+            echo "::endgroup::"
+          done
+
+          pico_lib="$(find ecosystem-bench/bench-h1/target/release/build -name 'libpicohttpparser.a' -print -quit)"
+          test -n "$pico_lib"
+          pico_disasm="$(objdump -d "$pico_lib")"
+          if ! grep -qi 'pcmpestri' <<< "$pico_disasm"; then
+            echo "::error::picohttpparser was built without its SSE4.2 path: ${pico_lib}"
+            exit 1
+          fi
+
+          time_files=()
+          for ((r = 0; r < BENCH_ROUNDS; r++)); do
+            echo "::group::timed round $((r + 1))/${BENCH_ROUNDS}"
+            for ((step = 0; step < pkg_count; step++)); do
+              idx=$(( (step + r) % pkg_count ))
+              pkg="${pkgs[$idx]}"
+              base="${pkg//-/_}"
+              t_out="raw-json/${base}_time_r${r}.json"
+              "ecosystem-bench/${pkg}/target/release/${base}_time" \
+                --rounds 1 \
+                --round-seed "$r" \
+                --slot "$BENCH_SLOT" \
+                --git-sha "${BENCH_SHA:0:12}" \
+                --rustc "$rustc_ver" \
+                --suites "$suites_filter" \
+                --json "$t_out"
+              time_files+=("$t_out")
+            done
+            echo "::endgroup::"
+          done
+
+          alloc_files=()
+          for pkg in "${pkgs[@]}"; do
+            base="${pkg//-/_}"
+            echo "::group::alloc ${pkg}"
+            a_out="raw-json/${base}_alloc.json"
+            "ecosystem-bench/${pkg}/target/release/${base}_alloc" \
+              --ops 100 \
+              --slot "$BENCH_SLOT" \
+              --git-sha "${BENCH_SHA:0:12}" \
+              --rustc "$rustc_ver" \
+              --suites "$suites_filter" \
+              --json "$a_out"
+            alloc_files+=("$a_out")
+            echo "::endgroup::"
+          done
+
+          slot_json="out-json/ecosystem-bench-${BENCH_SLOT}.json"
+          python3 ci/ecosystem_bench.py --combine-slot \
+            --expected-rounds "$BENCH_ROUNDS" \
+            --expected-binaries "${pkgs[@]}" \
+            --time "${time_files[@]}" \
+            --alloc "${alloc_files[@]}" \
+            --out "$slot_json"
+          python3 ci/ecosystem_bench.py \
+            --expected-rounds "$BENCH_ROUNDS" \
+            --expected-binaries "${pkgs[@]}" \
+            --expected-slots "${BENCH_SLOT}=linux/x86_64" \
+            --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload slot JSON
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ecosystem-bench-x86_64-${{ matrix.slot }}
+          path: out-json/ecosystem-bench-x86_64-${{ matrix.slot }}.json
+          if-no-files-found: error
+          retention-days: 30
+
+  measure-aarch64:
+    name: measure-aarch64 (${{ matrix.label }})
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            label: linux-aarch64
+          - os: macos-latest
+            label: macos-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Print CPU and toolchain info
+        run: |
+          set -euo pipefail
+          rustc --version
+          if [ "${{ runner.os }}" = Linux ]; then
+            lscpu || true
+          else
+            sysctl machdep.cpu || true
+            sysctl hw.model || true
+          fi
+      - name: Build fat-LTO binaries, run rotated cross-binary rounds, then measure allocs
+        env:
+          BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
+          BENCH_SUITES: ${{ inputs.suites }}
+          BENCH_SLOT: aarch64-${{ matrix.label }}
+          BENCH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
+
+          mkdir -p raw-json out-json
+          rustc_ver="$(rustc --version)"
+          suites_filter="${BENCH_SUITES:-all}"
+          pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack)
+          pkg_count="${#pkgs[@]}"
+
+          for pkg in "${pkgs[@]}"; do
+            echo "::group::build ${pkg} (release fat LTO)"
+            cargo build --release --manifest-path "ecosystem-bench/${pkg}/Cargo.toml"
+            echo "::endgroup::"
+          done
+
+          time_files=()
+          for ((r = 0; r < BENCH_ROUNDS; r++)); do
+            echo "::group::timed round $((r + 1))/${BENCH_ROUNDS}"
+            for ((step = 0; step < pkg_count; step++)); do
+              idx=$(( (step + r) % pkg_count ))
+              pkg="${pkgs[$idx]}"
+              base="${pkg//-/_}"
+              t_out="raw-json/${base}_time_r${r}.json"
+              "ecosystem-bench/${pkg}/target/release/${base}_time" \
+                --rounds 1 \
+                --round-seed "$r" \
+                --slot "$BENCH_SLOT" \
+                --git-sha "${BENCH_SHA:0:12}" \
+                --rustc "$rustc_ver" \
+                --suites "$suites_filter" \
+                --json "$t_out"
+              time_files+=("$t_out")
+            done
+            echo "::endgroup::"
+          done
+
+          alloc_files=()
+          for pkg in "${pkgs[@]}"; do
+            base="${pkg//-/_}"
+            echo "::group::alloc ${pkg}"
+            a_out="raw-json/${base}_alloc.json"
+            "ecosystem-bench/${pkg}/target/release/${base}_alloc" \
+              --ops 100 \
+              --slot "$BENCH_SLOT" \
+              --git-sha "${BENCH_SHA:0:12}" \
+              --rustc "$rustc_ver" \
+              --suites "$suites_filter" \
+              --json "$a_out"
+            alloc_files+=("$a_out")
+            echo "::endgroup::"
+          done
+
+          slot_json="out-json/ecosystem-bench-${BENCH_SLOT}.json"
+          if [ "${{ runner.os }}" = Linux ]; then
+            slot_os="linux"
+          else
+            slot_os="macos"
+          fi
+          python3 ci/ecosystem_bench.py --combine-slot \
+            --expected-rounds "$BENCH_ROUNDS" \
+            --expected-binaries "${pkgs[@]}" \
+            --time "${time_files[@]}" \
+            --alloc "${alloc_files[@]}" \
+            --out "$slot_json"
+          python3 ci/ecosystem_bench.py \
+            --expected-rounds "$BENCH_ROUNDS" \
+            --expected-binaries "${pkgs[@]}" \
+            --expected-slots "${BENCH_SLOT}=${slot_os}/aarch64" \
+            --json "$slot_json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload slot JSON
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ecosystem-bench-aarch64-${{ matrix.label }}
+          path: out-json/ecosystem-bench-aarch64-${{ matrix.label }}.json
+          if-no-files-found: error
+          retention-days: 30
+
+  merge:
+    name: ecosystem-bench merge
+    if: github.event_name == 'workflow_dispatch'
+    needs: [ecosystem-bench-check, measure-x86_64, measure-aarch64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download all slot JSONs
+        uses: actions/download-artifact@v7
+        with:
+          path: ecosystem-bench-results
+          pattern: ecosystem-bench-*
+          merge-multiple: true
+      - name: Render cross-CPU headline matrix and full tables
+        env:
+          BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
+        run: |
+          set -euo pipefail
+          case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
+          shopt -s nullglob
+          mkdir -p report
+          files=(ecosystem-bench-results/ecosystem-bench-*.json)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no ecosystem-bench JSON files found"
+            exit 1
+          fi
+          python3 ci/ecosystem_bench.py \
+            --expected-rounds "$BENCH_ROUNDS" \
+            --expected-binaries bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack \
+            --expected-slots \
+              x86_64-1=linux/x86_64 \
+              x86_64-2=linux/x86_64 \
+              x86_64-3=linux/x86_64 \
+              x86_64-4=linux/x86_64 \
+              x86_64-5=linux/x86_64 \
+              x86_64-6=linux/x86_64 \
+              aarch64-linux-aarch64=linux/aarch64 \
+              aarch64-macos-aarch64=macos/aarch64 \
+            --json "${files[@]}" \
+            --out-md report/ecosystem-bench-summary.md \
+            --out-merged-json report/ecosystem-bench-merged.json \
+            > /dev/null
+          cat report/ecosystem-bench-summary.md >> "$GITHUB_STEP_SUMMARY"
+          echo "Merged ${#files[@]} slot file(s) into report/ecosystem-bench-summary.md"
+      - name: Upload merged cross-CPU report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ecosystem-bench-report
+          path: report/
+          if-no-files-found: error
+          retention-days: 30
