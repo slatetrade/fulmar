@@ -1,5 +1,5 @@
-//! Stateless, single-pass HTTP/1.1 head parsing into a reusable caller-owned
-//! [`HeaderSlots`] buffer.
+//! Stateless HTTP/1.1 head parsing into a reusable caller-owned [`HeaderSlots`]
+//! buffer.
 //!
 //! Unlike [`Connection`](crate::Connection), which drives a full stateful
 //! RFC 9112 exchange state machine and re-walks [`HeadView`](crate::HeadView)
@@ -13,6 +13,11 @@
 //! into each parse call. Both entry points are transactional: whenever a parse
 //! returns `Ok(None)` (incomplete head) or `Err(_)`, `slots` is cleared so no
 //! stale or partial header spans remain observable.
+//!
+//! With the feature `memspan` an index-first reader stands in front of the parsers,
+//! `head/index.rs` and `head/fields.rs`. It either reads a head or leaves it to the
+//! exact path, which is the parser of every other build. So the feature changes no
+//! verdict, no error and no offset.
 //!
 //! Because both entry points are stateless and carry no watermark across
 //! calls, **each call starts scanning at byte 0** of `input`. Feeding an
@@ -38,9 +43,9 @@ use super::{
   validate_field_line,
   version::Version,
 };
-#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+#[cfg(feature = "memspan")]
 use super::{
-  fields::{IndexedHead, PlainRequestLine, read_head},
+  fields::{IndexedHead, MIN_LENGTH, PlainRequestLine, read_head},
   index::Positions,
 };
 use crate::{
@@ -137,7 +142,13 @@ impl HeaderSpan {
 
 const _: () = assert!(core::mem::size_of::<HeaderSpan>() == 8);
 const _: () = assert!(MAX_HEAD_BYTES <= MAX_SLOT_HEAD_BYTES);
+#[cfg(not(feature = "memspan"))]
 const _: () = assert!(core::mem::size_of::<HeaderSlots<MAX_HEADERS>>() <= 520);
+#[cfg(feature = "memspan")]
+const _: () = assert!(
+  core::mem::size_of::<HeaderSlots<MAX_HEADERS>>() == 1024
+    && core::mem::align_of::<HeaderSlots<MAX_HEADERS>>() == 64
+);
 
 /// Fixed-capacity, lifetime-free stack storage for parsed header spans.
 ///
@@ -145,6 +156,10 @@ const _: () = assert!(core::mem::size_of::<HeaderSlots<MAX_HEADERS>>() <= 520);
 /// default `N = MAX_HEADERS`, versus 2,048 bytes for `[(&str, &[u8]); 64]`),
 /// initialized safely in `const fn` with zero heap allocation and no lifetime
 /// tied to any input buffer.
+///
+/// With the feature `memspan` it also holds scratch space for the head parsers, and
+/// is aligned to 64 bytes. At the default `N` it then has 1,024 bytes instead of 520,
+/// which counts for a caller that keeps one for each connection.
 ///
 /// Allocate once and reuse across requests: [`clear`](Self::clear) is a single
 /// length store, and [`parse_request_head_into`] / [`parse_response_head_into`]
@@ -154,6 +169,10 @@ const _: () = assert!(core::mem::size_of::<HeaderSlots<MAX_HEADERS>>() <= 520);
 pub struct HeaderSlots<const N: usize = MAX_HEADERS> {
   spans: [HeaderSpan; N],
   len: usize,
+  /// For the index. It is here because clearing it for each head would cost a short
+  /// one a good part of its time.
+  #[cfg(feature = "memspan")]
+  positions: Positions,
 }
 
 impl<const N: usize> HeaderSlots<N> {
@@ -164,6 +183,8 @@ impl<const N: usize> HeaderSlots<N> {
     Self {
       spans: [HeaderSpan::EMPTY; N],
       len: 0,
+      #[cfg(feature = "memspan")]
+      positions: Positions::new(),
     }
   }
 
@@ -205,6 +226,12 @@ impl<const N: usize> HeaderSlots<N> {
   #[inline]
   pub(crate) fn spans_mut(&mut self) -> &mut [HeaderSpan] {
     &mut self.spans
+  }
+
+  /// The scratch space, for the tests of what the index does with it.
+  #[cfg(all(feature = "memspan", any(test, fuzzing)))]
+  pub(crate) const fn positions_mut(&mut self) -> &mut Positions {
+    &mut self.positions
   }
 
   /// Commits `len` populated spans (clamped to `N`) and returns them as a
@@ -548,7 +575,7 @@ enum KeptLine<'a> {
   /// As its codec has read it.
   Read(RequestLine<'a>),
   /// As the index has proved it, and not yet text.
-  #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+  #[cfg(feature = "memspan")]
   Plain(PlainRequestLine),
 }
 
@@ -556,7 +583,7 @@ impl<'a> KeptLine<'a> {
   const fn version(&self) -> Version {
     match self {
       Self::Read(line) => line.version,
-      #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+      #[cfg(feature = "memspan")]
       Self::Plain(line) => line.version(),
     }
   }
@@ -566,7 +593,7 @@ impl<'a> KeptLine<'a> {
   const fn read(&self) -> Option<&RequestLine<'a>> {
     match self {
       Self::Read(line) => Some(line),
-      #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+      #[cfg(feature = "memspan")]
       Self::Plain(_) => None,
     }
   }
@@ -600,12 +627,14 @@ impl<'a, 's> ParsedRequestHead<'a, 's> {
   /// Its method and target are `&str`s, and each call may check them for UTF-8
   /// again. [`method_bytes`](Self::method_bytes) and
   /// [`target_bytes`](Self::target_bytes) do not.
-  #[inline]
+  // By order: as a call it hands its result back through memory, and that takes far
+  // longer than the look at the text.
+  #[inline(always)]
   #[must_use]
   pub fn request_line(&self) -> RequestLine<'a> {
     match &self.line {
       KeptLine::Read(line) => *line,
-      #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+      #[cfg(feature = "memspan")]
       KeptLine::Plain(line) => line.text(self.head),
     }
   }
@@ -616,7 +645,7 @@ impl<'a, 's> ParsedRequestHead<'a, 's> {
   pub fn method_bytes(&self) -> &'a [u8] {
     match &self.line {
       KeptLine::Read(line) => line.method.as_bytes(),
-      #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+      #[cfg(feature = "memspan")]
       KeptLine::Plain(line) => line.method(self.head),
     }
   }
@@ -633,7 +662,7 @@ impl<'a, 's> ParsedRequestHead<'a, 's> {
         Target::Authority { host_port } => host_port.as_bytes(),
         Target::Asterisk => b"*",
       },
-      #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+      #[cfg(feature = "memspan")]
       KeptLine::Plain(line) => line.target(self.head),
     }
   }
@@ -810,7 +839,7 @@ impl core::fmt::Debug for ParsedResponseHead<'_, '_> {
 }
 
 /// Parses a single HTTP/1.1 request head from `input` into the reusable
-/// `slots` buffer in one forward pass.
+/// `slots` buffer.
 ///
 /// Each call starts scanning at byte 0 of `input` (no watermark is carried
 /// across calls), so call again only once the end of the head (`\r\n\r\n`) has
@@ -852,14 +881,15 @@ pub fn parse_request_head_into<'a, 's, const N: usize>(
   slots: &'s mut HeaderSlots<N>,
   options: ParseOptions,
 ) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
-  // Transactional reset: every early `Ok(None)` or `Err(_)` leaves `slots`
-  // empty; `slots.len` is committed only once the entire head is accepted.
-  slots.clear();
+  #[cfg(feature = "memspan")]
+  if input.len() >= MIN_LENGTH {
+    return parse_request_head_indexed(memspan::Tier::current(), input, slots, options);
+  }
   parse_request_head_strict(input, slots, options)
 }
 
 /// Parses a single HTTP/1.1 response head from `input` into the reusable
-/// `slots` buffer in one forward pass.
+/// `slots` buffer.
 ///
 /// Each call starts scanning at byte 0 of `input` (no watermark is carried
 /// across calls), so call again only once the end of the head (`\r\n\r\n`) has
@@ -905,9 +935,10 @@ pub fn parse_response_head_into<'a, 's, const N: usize>(
   slots: &'s mut HeaderSlots<N>,
   options: ParseOptions,
 ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
-  // Transactional reset: every early `Ok(None)` or `Err(_)` leaves `slots`
-  // empty; `slots.len` is committed only once the entire head is accepted.
-  slots.clear();
+  #[cfg(feature = "memspan")]
+  if input.len() >= MIN_LENGTH {
+    return parse_response_head_indexed(memspan::Tier::current(), input, slots, options);
+  }
   parse_response_head_strict(input, slots, options)
 }
 
@@ -1220,16 +1251,18 @@ fn scan_head_strict<'a, const N: usize, const IS_RESPONSE: bool>(
   }
 }
 
-/// Strict request-head implementation backing [`parse_request_head_into`].
-///
-/// Inlined by order. The index's fallback is a second caller, and a function with
-/// two callers stays a call, which every head of the public function would pay for.
-#[inline(always)]
-fn parse_request_head_strict<'a, 's, const N: usize>(
+/// The exact path of [`parse_request_head_into`]: it knows every rule, and reports
+/// every error. Behind the index it is out of line, so that a head which the index
+/// has read does not pay for its stack frame.
+#[cfg_attr(feature = "memspan", inline(never))]
+pub(crate) fn parse_request_head_strict<'a, 's, const N: usize>(
   input: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
   options: ParseOptions,
 ) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
+  // Transactional reset: every early `Ok(None)` or `Err(_)` leaves `slots`
+  // empty; `slots.len` is committed only once the entire head is accepted.
+  slots.clear();
   let skip = skip_leading_empty_lines_capped(input, options.leading_empty_lines)?;
   let region = input.get(skip..).unwrap_or_default();
   let max_headers = options.max_headers.min(N);
@@ -1320,14 +1353,14 @@ fn finish_request_head<'a, 's, const N: usize>(
   }))
 }
 
-/// Response-head implementation backing [`parse_response_head_into`]. Inlined for
-/// the reason that [`parse_request_head_strict`] gives.
-#[inline(always)]
-fn parse_response_head_strict<'a, 's, const N: usize>(
+/// The exact path of [`parse_response_head_into`], as [`parse_request_head_strict`].
+#[cfg_attr(feature = "memspan", inline(never))]
+pub(crate) fn parse_response_head_strict<'a, 's, const N: usize>(
   input: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
   options: ParseOptions,
 ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
+  slots.clear();
   let max_headers = options.max_headers.min(N);
 
   let Some(scanned) =
@@ -1405,14 +1438,13 @@ fn finish_response_head<'a, 's, const N: usize>(
   }))
 }
 
-/// [`parse_request_head_into`] with the index in front of the exact path.
-/// `positions` is a scratch space that may hold anything.
-#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+/// [`parse_request_head_into`] at an explicit tier, with the index in front of the
+/// exact path.
+#[cfg(feature = "memspan")]
 pub(crate) fn parse_request_head_indexed<'a, 's, const N: usize>(
   tier: memspan::Tier,
   input: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
-  positions: &mut Positions,
   options: ParseOptions,
 ) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
   slots.clear();
@@ -1421,9 +1453,10 @@ pub(crate) fn parse_request_head_indexed<'a, 's, const N: usize>(
   let mut key = KeyFields::default();
   let spans = slots.spans.get_mut(..options.max_headers.min(N));
   let spans = spans.unwrap_or_default();
+  let positions = &mut slots.positions;
   let read = read_head::<PlainRequestLine>(tier, bounded, positions, spans, &mut key);
   let Some((head, line)) = read.and_then(|head| ReadBlock::of_index(bounded, head)) else {
-    return parse_request_head_exactly(input, slots, options);
+    return parse_request_head_strict(input, slots, options);
   };
   let line = match line {
     Some(line) => KeptLine::Plain(line),
@@ -1435,14 +1468,12 @@ pub(crate) fn parse_request_head_indexed<'a, 's, const N: usize>(
   finish_request_head(head, line, &key, slots, skip)
 }
 
-/// [`parse_response_head_into`] with the index in front of the exact path.
-/// `positions` is a scratch space that may hold anything.
-#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+/// As [`parse_request_head_indexed`], for a response.
+#[cfg(feature = "memspan")]
 pub(crate) fn parse_response_head_indexed<'a, 's, const N: usize>(
   tier: memspan::Tier,
   input: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
-  positions: &mut Positions,
   options: ParseOptions,
 ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
   slots.clear();
@@ -1450,9 +1481,10 @@ pub(crate) fn parse_response_head_indexed<'a, 's, const N: usize>(
   let mut key = KeyFields::default();
   let spans = slots.spans.get_mut(..options.max_headers.min(N));
   let spans = spans.unwrap_or_default();
+  let positions = &mut slots.positions;
   let read = read_head::<StatusLine<'a>>(tier, bounded, positions, spans, &mut key);
   let Some((head, line)) = read.and_then(|head| ReadBlock::of_index(bounded, head)) else {
-    return parse_response_head_exactly(input, slots, options);
+    return parse_response_head_strict(input, slots, options);
   };
   let line = match line {
     Some(line) => line,
@@ -1461,40 +1493,15 @@ pub(crate) fn parse_response_head_indexed<'a, 's, const N: usize>(
   finish_response_head(head, line, &key, slots, options)
 }
 
-/// The exact path for a request that the index leaves to it. Out of line, so that
-/// its code and its stack frame stay out of the index's way.
-#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
-#[cold]
-#[inline(never)]
-fn parse_request_head_exactly<'a, 's, const N: usize>(
-  input: &'a [u8],
-  slots: &'s mut HeaderSlots<N>,
-  options: ParseOptions,
-) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
-  parse_request_head_strict(input, slots, options)
-}
-
-/// As [`parse_request_head_exactly`], for a response.
-#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
-#[cold]
-#[inline(never)]
-fn parse_response_head_exactly<'a, 's, const N: usize>(
-  input: &'a [u8],
-  slots: &'s mut HeaderSlots<N>,
-  options: ParseOptions,
-) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
-  parse_response_head_strict(input, slots, options)
-}
-
 /// What the exact path may look at of an input that starts with a head.
-#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+#[cfg(feature = "memspan")]
 #[inline(always)]
 fn bounded_head<'a>(region: &'a [u8], options: &ParseOptions) -> &'a [u8] {
   let limit = options.max_head_bytes.min(MAX_SLOT_HEAD_BYTES);
   region.get(..limit).unwrap_or(region)
 }
 
-#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+#[cfg(feature = "memspan")]
 impl<'a> ReadBlock<'a> {
   /// The block that the index has read at the start of `bounded`, and its start
   /// line if the index has read that too.

@@ -128,22 +128,15 @@ pub use validate::BodyFraming;
 #[path = "no_panic_internals.rs"]
 pub mod __no_panic_internals;
 
-/// Reader forwarders for the workspace's `transfer-coding` differential. Gated
-/// behind `differential`, doc-hidden, and exempt from semver.
+/// Reader forwarders for the workspace's `transfer-coding` differential, and for the
+/// suites that hold the stateless head parsers to their exact path. Gated behind
+/// `differential`, doc-hidden, and exempt from semver.
 // The module name carries the same leading-underscore marker the forwarders
 // above do, and the FILE is named without it, so the path is spelled out.
 #[cfg(feature = "differential")]
 #[doc(hidden)]
 #[path = "differential.rs"]
 pub mod __differential;
-
-/// The index-first head reader, which nothing here calls yet. Gated behind
-/// `index`, doc-hidden, and exempt from semver.
-// As above: the marker is in the module's name and not in the file's.
-#[cfg(feature = "index")]
-#[doc(hidden)]
-#[path = "index_door.rs"]
-pub mod __index;
 
 /// Reference scanner oracle forwarders for coverage-guided fuzz targets.
 #[cfg(fuzzing)]

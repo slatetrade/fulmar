@@ -1,13 +1,13 @@
 //! The stateless head parsers, for the suites that hold a corpus of heads. In a
-//! build with `index` each call also runs with the index-first reader in front,
-//! and that must change nothing.
+//! build with `memspan` and `differential` each call also asks the exact path alone,
+//! and the index in front of it must change nothing.
 
 #![allow(dead_code)]
 
 use h1_proto::{H1Error, HeaderSlots, ParseOptions, ParsedRequestHead, ParsedResponseHead};
 
 /// Slots that an earlier head has left behind, as a caller hands them in again.
-#[cfg(feature = "index")]
+#[cfg(all(feature = "memspan", feature = "differential"))]
 fn used_slots<const N: usize>() -> HeaderSlots<N> {
   let mut slots = HeaderSlots::new();
   let earlier = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
@@ -21,14 +21,13 @@ pub fn parse_request_head_into<'a, 's, const N: usize>(
   slots: &'s mut HeaderSlots<N>,
   options: ParseOptions,
 ) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
-  let exact = h1_proto::parse_request_head_into(input, slots, options);
-  #[cfg(feature = "index")]
+  #[cfg(all(feature = "memspan", feature = "differential"))]
   {
-    use h1_proto::__index;
-
+    let mut exact_slots = HeaderSlots::<N>::new();
+    let exact =
+      h1_proto::__differential::parse_request_head_exactly(input, &mut exact_slots, options);
     let mut slots = used_slots::<N>();
-    let mut scratch = __index::Scratch::new();
-    let indexed = __index::parse_request_head_into(input, &mut slots, &mut scratch, options);
+    let indexed = h1_proto::parse_request_head_into(input, &mut slots, options);
     match (&indexed, &exact) {
       (Ok(Some(indexed)), Ok(Some(exact))) => {
         assert_eq!(indexed.consumed(), exact.consumed());
@@ -50,7 +49,7 @@ pub fn parse_request_head_into<'a, 's, const N: usize>(
       assert!(slots.is_empty());
     }
   }
-  exact
+  h1_proto::parse_request_head_into(input, slots, options)
 }
 
 pub fn parse_response_head_into<'a, 's, const N: usize>(
@@ -58,14 +57,13 @@ pub fn parse_response_head_into<'a, 's, const N: usize>(
   slots: &'s mut HeaderSlots<N>,
   options: ParseOptions,
 ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
-  let exact = h1_proto::parse_response_head_into(input, slots, options);
-  #[cfg(feature = "index")]
+  #[cfg(all(feature = "memspan", feature = "differential"))]
   {
-    use h1_proto::__index;
-
+    let mut exact_slots = HeaderSlots::<N>::new();
+    let exact =
+      h1_proto::__differential::parse_response_head_exactly(input, &mut exact_slots, options);
     let mut slots = used_slots::<N>();
-    let mut scratch = __index::Scratch::new();
-    let indexed = __index::parse_response_head_into(input, &mut slots, &mut scratch, options);
+    let indexed = h1_proto::parse_response_head_into(input, &mut slots, options);
     match (&indexed, &exact) {
       (Ok(Some(indexed)), Ok(Some(exact))) => {
         assert_eq!(indexed.consumed(), exact.consumed());
@@ -84,5 +82,5 @@ pub fn parse_response_head_into<'a, 's, const N: usize>(
       assert!(slots.is_empty());
     }
   }
-  exact
+  h1_proto::parse_response_head_into(input, slots, options)
 }

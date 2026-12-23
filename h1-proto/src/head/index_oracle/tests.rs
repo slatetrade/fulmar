@@ -33,6 +33,9 @@ fn request(input: &[u8]) {
 fn request_with(input: &[u8], options: ParseOptions) {
   for tier in tiers() {
     assert_request_agrees(tier, input, options);
+    if input.len() < MIN_LENGTH {
+      assert_request_agrees(tier, &with_a_body(input), options);
+    }
   }
 }
 
@@ -43,7 +46,15 @@ fn response(input: &[u8]) {
 fn response_with(input: &[u8], options: ParseOptions) {
   for tier in tiers() {
     assert_response_agrees(tier, input, options);
+    if input.len() < MIN_LENGTH {
+      assert_response_agrees(tier, &with_a_body(input), options);
+    }
   }
+}
+
+/// A short input with so much behind it that the index takes it.
+fn with_a_body(input: &[u8]) -> Vec<u8> {
+  join(&[input, &[b'.'; MIN_LENGTH]])
 }
 
 /// How the first pass answers on the best tier.
@@ -158,8 +169,8 @@ fn heads_from_the_field() {
   response(RESPONSE);
 }
 
-/// A head in pieces: every cut of it is unfinished, and none pays for a second
-/// pass, however it is cut.
+/// A head in pieces: every cut of it is unfinished, and comes again with more behind
+/// it. So none pays for the index, however it is cut.
 #[test]
 fn every_piece_of_a_head() {
   let step = scale(1, 1, 37);
@@ -167,13 +178,18 @@ fn every_piece_of_a_head() {
     for cut in (0..head.len()).step_by(step) {
       let piece = &head[..cut];
       request(piece);
-      assert_eq!(first_pass_on(piece), FirstPass::Exact, "{cut} bytes");
+      let mut slots = HeaderSlots::<MAX_HEADERS>::new();
+      let mut positions = Positions::poisoned();
+      let tier = Tier::current();
+      let answer = first_pass::<PlainRequestLine>(tier, piece, &mut positions, slots.spans_mut());
+      assert_eq!(answer, FirstPass::Exact, "{cut} bytes");
+      assert!(positions.is_poisoned(), "{cut} bytes have been indexed");
     }
   }
   for cut in (0..RESPONSE.len()).step_by(step) {
     response(&RESPONSE[..cut]);
   }
-  // Short ones, which are read through a padded copy, with something behind them.
+  // Short ones, with something behind them.
   for length in (16..scale(260, 140, 20)).step_by(scale(1, 1, 3)) {
     let (version, lines): (&[u8], &[u8]) = if length > 40 {
       (b" HTTP/1.1", b"Host: h\r\n")
@@ -188,6 +204,19 @@ fn every_piece_of_a_head() {
     for cut in (0..head.len()).step_by(scale(1, 7, 5)) {
       request(&head[..cut]);
     }
+  }
+}
+
+/// The end of a head in every place of a block, with so much behind it that a look at
+/// the last bytes of the input does not find it.
+#[test]
+fn a_long_body_behind_a_head() {
+  let body = [b'.'; 2 * MIN_LENGTH];
+  for length in (MIN_LENGTH..scale(400, 200, 80)).step_by(scale(1, 1, 2)) {
+    let head = head_of(length, b" HTTP/1.1", b"Host: h\r\n");
+    assert_eq!(head.len(), length);
+    request(&join(&[&head, &body]));
+    response(&join(&[&status_line_of(length), b"\r\n", &body]));
   }
 }
 
