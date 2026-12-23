@@ -33,6 +33,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "qpack_dynamic"
+path = "fuzz_targets/qpack_dynamic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "connection_handle"
 path = "fuzz_targets/connection_handle.rs"
 test = false

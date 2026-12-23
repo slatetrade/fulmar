@@ -645,7 +645,7 @@ mod decode_tests {
     let mut sc = [0u8; 64];
     let mut d = decode_field_section_into(&[0x00, 0x00, 0xcf], &mut sc).unwrap();
     let p = d.next().unwrap().unwrap();
-    assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+    assert_eq!((p.name(), p.value()), (":method", b"CONNECT".as_slice()));
     assert!(d.next().unwrap().is_none());
   }
 
@@ -656,7 +656,7 @@ mod decode_tests {
     let mut sc = [0u8; 64];
     let mut d = decode_field_section_into(&[0x00, 0x05, 0xcf], &mut sc).unwrap();
     let p = d.next().unwrap().unwrap();
-    assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+    assert_eq!((p.name(), p.value()), (":method", b"CONNECT".as_slice()));
     assert!(d.next().unwrap().is_none());
   }
 
@@ -666,7 +666,7 @@ mod decode_tests {
     let mut sc = [0u8; 64];
     let mut d = decode_field_section_into(&bytes, &mut sc).unwrap();
     let p = d.next().unwrap().unwrap();
-    assert_eq!((p.name(), p.value()), (":path", "/chat"));
+    assert_eq!((p.name(), p.value()), (":path", b"/chat".as_slice()));
     assert!(d.next().unwrap().is_none());
   }
 
@@ -676,7 +676,7 @@ mod decode_tests {
     let mut sc = [0u8; 64];
     let mut d = decode_field_section_into(&bytes, &mut sc).unwrap();
     let p = d.next().unwrap().unwrap();
-    assert_eq!((p.name(), p.value()), ("x", "yz"));
+    assert_eq!((p.name(), p.value()), ("x", b"yz".as_slice()));
     assert!(d.next().unwrap().is_none());
   }
 
@@ -690,7 +690,10 @@ mod decode_tests {
     let mut sc = [0u8; 64];
     let mut d = decode_field_section_into(&bytes, &mut sc).unwrap();
     let p = d.next().unwrap().unwrap();
-    assert_eq!((p.name(), p.value()), (":authority", "www.example.com"));
+    assert_eq!(
+      (p.name(), p.value()),
+      (":authority", b"www.example.com".as_slice())
+    );
     assert!(d.next().unwrap().is_none());
   }
 
@@ -733,7 +736,7 @@ mod decode_tests {
     let mut sc = [0u8; 64];
     let mut d = decode_field_section_into(&bytes, &mut sc).unwrap();
     let p = d.next().unwrap().unwrap();
-    assert_eq!((p.name(), p.value()), ("custom-key", "v"));
+    assert_eq!((p.name(), p.value()), ("custom-key", b"v".as_slice()));
     assert!(d.next().unwrap().is_none());
   }
 
@@ -752,7 +755,10 @@ mod decode_tests {
     let mut sc = [0u8; 64];
     let mut d = decode_field_section_into(&bytes, &mut sc).unwrap();
     let p = d.next().unwrap().unwrap();
-    assert_eq!((p.name(), p.value()), ("custom-key", "custom-value"));
+    assert_eq!(
+      (p.name(), p.value()),
+      ("custom-key", b"custom-value".as_slice())
+    );
     assert!(d.next().unwrap().is_none());
   }
 
@@ -812,11 +818,14 @@ mod decode_tests {
     let n = encode_field_section(headers.iter().copied(), &mut buf).unwrap();
     let mut sc = [0u8; 256];
     let mut d = decode_field_section_into(&buf[..n], &mut sc).unwrap();
-    let mut got: std::vec::Vec<(std::string::String, std::string::String)> = std::vec::Vec::new();
+    let mut got: std::vec::Vec<(std::string::String, std::vec::Vec<u8>)> = std::vec::Vec::new();
     while let Some(p) = d.next().unwrap() {
-      got.push((p.name().into(), p.value().into()));
+      got.push((p.name().into(), p.value().to_vec()));
     }
-    let want: std::vec::Vec<_> = headers.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+    let want: std::vec::Vec<(std::string::String, std::vec::Vec<u8>)> = headers
+      .iter()
+      .map(|&(k, v)| (k.into(), v.as_bytes().to_vec()))
+      .collect();
     assert_eq!(got, want);
   }
 
@@ -838,7 +847,10 @@ mod decode_tests {
     let mut d = decode_field_section_into(&buf[..n], &mut sc).unwrap();
     let mut i = 0;
     while let Some(p) = d.next().unwrap() {
-      assert_eq!((p.name(), p.value()), headers[i]);
+      assert_eq!(
+        (p.name(), p.value()),
+        (headers[i].0, headers[i].1.as_bytes())
+      );
       i += 1;
     }
     assert_eq!(i, headers.len());
@@ -877,7 +889,7 @@ mod decode_tests {
     let mut sc = [0u8; 64];
     let mut d = decode_field_section_into(&[0x00, 0x7f, 0x01, 0xcf], &mut sc).unwrap();
     let p = d.next().unwrap().unwrap();
-    assert_eq!((p.name(), p.value()), (":method", "CONNECT"));
+    assert_eq!((p.name(), p.value()), (":method", b"CONNECT".as_slice()));
     assert!(d.next().unwrap().is_none());
 
     assert!(matches!(
@@ -889,15 +901,16 @@ mod decode_tests {
   #[test]
   fn to_connection_h3_excludes_buffer_and_invalid_string_from_decompression_failed() {
     use crate::error::{BufferTooSmallDetail, H3Error, TruncatedDetail};
-    // Exclusion: local decoder limits (Buffer, InvalidString) map to H3_EXCESSIVE_LOAD,
-    // while every wire decompression violation maps to QPACK_DECOMPRESSION_FAILED.
+    // Local scratch exhaustion maps to H3_EXCESSIVE_LOAD, non-UTF-8 field name
+    // (`InvalidString`) maps to H3_MESSAGE_ERROR, and every wire decompression
+    // violation maps to QPACK_DECOMPRESSION_FAILED.
     assert_eq!(
       QpackError::Buffer(BufferTooSmallDetail::new(16, 4)).to_connection_h3(),
       H3Error::ExcessiveLoad
     );
     assert_eq!(
       QpackError::InvalidString.to_connection_h3(),
-      H3Error::ExcessiveLoad
+      H3Error::MessageError
     );
     for wire in [
       QpackError::HuffmanPadding,
@@ -956,7 +969,10 @@ mod decode_tests {
       let mut cached_iter = field_lines_from_cache(section, &scratch, lines);
       for &(want_name, want_val) in &expected {
         let pair = cached_iter.next().unwrap().unwrap();
-        assert_eq!((pair.name(), pair.value()), (want_name, want_val));
+        assert_eq!(
+          (pair.name(), pair.value()),
+          (want_name, want_val.as_bytes())
+        );
       }
       assert!(cached_iter.next().unwrap().is_none());
     }
@@ -966,7 +982,10 @@ mod decode_tests {
     let mut stream_iter = decode_field_section_into(section, &mut stream_scratch).unwrap();
     for &(want_name, want_val) in &expected {
       let pair = stream_iter.next().unwrap().unwrap();
-      assert_eq!((pair.name(), pair.value()), (want_name, want_val));
+      assert_eq!(
+        (pair.name(), pair.value()),
+        (want_name, want_val.as_bytes())
+      );
     }
     assert!(stream_iter.next().unwrap().is_none());
 
@@ -1010,7 +1029,10 @@ mod decode_tests {
     let mut iter = decode_field_section_into(section, &mut scratch_8).unwrap();
     for _ in 0..3 {
       let pair = iter.next().unwrap().unwrap();
-      assert_eq!((pair.name(), pair.value()), (":authority", "aaaaaa"));
+      assert_eq!(
+        (pair.name(), pair.value()),
+        (":authority", b"aaaaaa".as_slice())
+      );
     }
     assert!(iter.next().unwrap().is_none());
 
@@ -1041,7 +1063,10 @@ mod decode_tests {
     let mut iter = field_lines_from_cache(&at_cap, &scratch, lines);
     for _ in 0..SECTION_CACHE_CAP {
       let pair = iter.next().unwrap().unwrap();
-      assert_eq!((pair.name(), pair.value()), (":method", "CONNECT"));
+      assert_eq!(
+        (pair.name(), pair.value()),
+        (":method", b"CONNECT".as_slice())
+      );
     }
     assert!(iter.next().unwrap().is_none());
 
@@ -1072,11 +1097,11 @@ mod decode_tests {
     ));
     assert!(!cache.has_lines_for(bad_huff_after_fill.len()));
 
-    // Line 1 uses 6/8 scratch; line 2 is non-UTF-8 (local error); line 3 is static index 99.
+    // Line 1 uses 6/8 scratch; line 2 has a non-UTF-8 field name; line 3 is static index 99.
     let local_then_bad_idx: &[u8] = &[
       0x00, 0x00, // prefix
       0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, // :authority: aaaaaa
-      0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // non-UTF-8 raw value
+      0x22, 0x80, 0xff, 0x01, b'1', // non-UTF-8 field name -> InvalidString
       0xff, 0x24, // static index 99 (out of range)
     ];
     assert!(matches!(
@@ -1119,5 +1144,145 @@ mod decode_tests {
       Err(DecodeSectionError::Protocol(QpackError::HuffmanPadding))
     ));
     assert!(!cache.has_lines_for(bad.len()));
+  }
+
+  #[test]
+  fn field_lines_latches_wire_error_while_keeping_buffer_and_invalid_string_resumable() {
+    use crate::qpack::{QpackError, decode_field_section_into};
+
+    // `00 00 5f 54 d1` -> static name index 99 (BadStaticIndex)
+    // followed by 0xd1 (`:method: GET`). Second next() MUST repeat BadStaticIndex.
+    let mut scratch = [0u8; 64];
+    let mut lines =
+      decode_field_section_into(&[0x00, 0x00, 0x5f, 0x54, 0xd1], &mut scratch).expect("prefix ok");
+    assert_eq!(lines.next().err(), Some(QpackError::BadStaticIndex));
+    assert_eq!(lines.next().err(), Some(QpackError::BadStaticIndex));
+
+    // Local limits (`InvalidString` on non-UTF-8 field names and `Buffer`) remain
+    // resumable so callers can keep scanning for a later wire error; obs-text
+    // field values (`0x80..=0xFF`) decode cleanly as raw bytes (RFC 9110 §5.5).
+    let invalid_utf8_name_then_get: &[u8] = &[
+      0x00, 0x00, // prefix
+      0x22, 0x80, 0xff, 0x01, b'1', // non-UTF-8 field name -> InvalidString
+      0xd1, // :method: GET
+    ];
+    let mut lines2 = decode_field_section_into(invalid_utf8_name_then_get, &mut scratch).unwrap();
+    assert_eq!(lines2.next().err(), Some(QpackError::InvalidString));
+    let p = lines2.next().unwrap().expect("resumed after InvalidString");
+    assert_eq!((p.name(), p.value()), (":method", b"GET".as_slice()));
+    assert!(lines2.next().unwrap().is_none());
+
+    // Obs-text raw value bytes decode cleanly (never InvalidString).
+    let obs_text_val: &[u8] = &[
+      0x00, 0x00, // prefix
+      0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // etag: <obs-text>
+    ];
+    let mut lines_obs = decode_field_section_into(obs_text_val, &mut scratch).unwrap();
+    let p_obs = lines_obs.next().unwrap().expect("obs-text value ok");
+    assert_eq!(
+      (p_obs.name(), p_obs.value()),
+      ("etag", [0x80u8, 0xff].as_slice())
+    );
+    assert_eq!(p_obs.value_str(), None);
+
+    // Buffer error (too-small Huffman scratch) also remains resumable.
+    let huff_then_get: &[u8] = &[
+      0x00, 0x00, // prefix
+      0x50, 0x84, 0x18, 0xc6, 0x31, 0x8f, // :authority: aaaaaa (6B > 2B scratch)
+      0xd1, // :method: GET
+    ];
+    let mut tiny = [0u8; 2];
+    let mut lines3 = decode_field_section_into(huff_then_get, &mut tiny).unwrap();
+    assert!(matches!(lines3.next(), Err(QpackError::Buffer(_))));
+    let p = lines3.next().unwrap().expect("resumed after Buffer");
+    assert_eq!((p.name(), p.value()), (":method", b"GET".as_slice()));
+  }
+
+  #[test]
+  fn static_codec_preserves_never_index_and_marks_four_sensitive_names() {
+    use crate::{
+      headers::HeaderField,
+      qpack::{
+        SectionCache, decode_and_cache, decode_field_section_into, encode_field_section_from,
+        field_lines_from_cache,
+      },
+    };
+
+    let fields = [
+      HeaderField::new(":method", b"GET"),
+      HeaderField::never_indexed("x-api-key", b"secret-1"),
+      HeaderField::never_indexed(":path", b"/private"),
+      HeaderField::new("authorization", b"Bearer tok"),
+      HeaderField::new("proxy-authorization", b"Basic abc"),
+      HeaderField::new("cookie", b"sid=1"),
+      HeaderField::new("set-cookie", b"sid=2"),
+      HeaderField::new("x-obs", &[0x80, 0xfe, 0xff]),
+    ];
+    let mut wire = [0u8; 256];
+    let (n, _) = encode_field_section_from(&fields[..], &mut wire, None).unwrap();
+
+    // Streaming decode preserves never_index == true on the explicit N=1 fields
+    // and all four built-in sensitive names, and preserves obs-text bytes verbatim.
+    let mut scratch = [0u8; 256];
+    let mut it = decode_field_section_into(&wire[..n], &mut scratch).unwrap();
+    let expected: &[(&str, &[u8], bool)] = &[
+      (":method", b"GET", false),
+      ("x-api-key", b"secret-1", true),
+      (":path", b"/private", true),
+      ("authorization", b"Bearer tok", true),
+      ("proxy-authorization", b"Basic abc", true),
+      ("cookie", b"sid=1", true),
+      ("set-cookie", b"sid=2", true),
+      ("x-obs", &[0x80, 0xfe, 0xff], false),
+    ];
+    for &(en, ev, eni) in expected {
+      let p = it.next().unwrap().expect("field");
+      assert_eq!((p.name(), p.value(), p.never_index()), (en, ev, eni));
+    }
+    assert!(it.next().unwrap().is_none());
+
+    // Cached decode path (`decode_and_cache` -> `field_lines_from_cache`)
+    // preserves `never_index()` and obs-text bytes identically.
+    let mut cache = SectionCache::empty();
+    decode_and_cache(&wire[..n], &mut scratch, &mut cache).unwrap();
+    let lines = cache.lines_for(n).expect("cached");
+    let mut cached_it = field_lines_from_cache(&wire[..n], &scratch, lines);
+    for &(en, ev, eni) in expected {
+      let p = cached_it.next().unwrap().expect("cached field");
+      assert_eq!((p.name(), p.value(), p.never_index()), (en, ev, eni));
+    }
+    assert!(cached_it.next().unwrap().is_none());
+  }
+
+  #[test]
+  fn static_decode_and_cache_enforces_line_and_byte_limits_with_wire_precedence() {
+    use crate::qpack::{
+      DecodeSectionError, MAX_DECODED_FIELD_LINES, QpackError, SectionCache, decode_and_cache,
+    };
+
+    // 513 static indexed lines (`:method: GET` = 0xd1) -> LocalLimit.
+    let mut over_lines = [0xd1u8; 2 + MAX_DECODED_FIELD_LINES + 1];
+    over_lines[0] = 0x00;
+    over_lines[1] = 0x00;
+    let mut scratch = [0u8; 64];
+    let mut cache = SectionCache::empty();
+    assert!(matches!(
+      decode_and_cache(&over_lines, &mut scratch, &mut cache),
+      Err(DecodeSectionError::LocalLimit)
+    ));
+    assert!(!cache.has_lines_for(over_lines.len()));
+
+    // Trailing wire error (static index 99 = 0xff, 0x24) after exceeding line
+    // limit still surfaces Protocol(BadStaticIndex).
+    let mut over_then_wire = [0xd1u8; 2 + MAX_DECODED_FIELD_LINES + 3];
+    over_then_wire[0] = 0x00;
+    over_then_wire[1] = 0x00;
+    let tail = over_then_wire.len() - 2;
+    over_then_wire[tail] = 0xff;
+    over_then_wire[tail + 1] = 0x24;
+    assert!(matches!(
+      decode_and_cache(&over_then_wire, &mut scratch, &mut cache),
+      Err(DecodeSectionError::Protocol(QpackError::BadStaticIndex))
+    ));
   }
 }
