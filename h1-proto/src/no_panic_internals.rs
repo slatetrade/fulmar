@@ -37,6 +37,13 @@ pub fn find_head_end(input: &[u8], from: usize) -> Result<Option<usize>, H1Error
   crate::head::find_head_end(input, from)
 }
 
+/// Forwards to `crate::head::swar::validate_field_value` — the pure-safe SWAR
+/// field-value and reason-phrase validator.
+#[inline]
+pub fn validate_field_value(bytes: &[u8]) -> Result<(), usize> {
+  crate::head::swar::validate_field_value(bytes)
+}
+
 /// Forwards to `crate::head::parse_request_line` — the RFC 9112 §3
 /// request-line codec.
 #[inline]
@@ -55,8 +62,8 @@ pub fn parse_status_line(line: &[u8]) -> Result<StatusLine<'_>, H1Error> {
 /// `chunk-size = 1*HEXDIG` reader, the leaf of the chunk-size line path.
 ///
 /// The line is already delimited here: delimiting is `delimit_line`'s job and
-/// the stage that combines the two (`read_size_line`) is a decoder method with
-/// state to advance, so the leaf is what a shim can be wrapped around.
+/// the stage that combines the two (`read_size_line_slow`) is a decoder method
+/// with state to advance, so the leaf is what a shim can be wrapped around.
 #[inline]
 pub fn parse_chunk_size(line: &[u8]) -> Result<(u64, usize), H1Error> {
   crate::body::chunked::parse_chunk_size(line)
@@ -81,6 +88,54 @@ pub fn encode_request_head(
 ) -> Result<usize, Error> {
   let expect = crate::head::encode::field_digest(headers)?;
   crate::head::encode::encode_request_head(method, target, headers, expect, out)
+}
+
+/// Forwards to `crate::head::encode::encode_status_head_slice` over a
+/// slice-backed header supplier prepared in one pass.
+#[inline]
+pub fn encode_status_head_slice(
+  code: u16,
+  reason: &[u8],
+  headers: &[(&str, &[u8])],
+  out: &mut [u8],
+) -> Result<usize, Error> {
+  let Some(slice) = crate::head::Headers::__as_slice(headers, crate::head::SliceSeal(())) else {
+    return Err(Error::InvalidState("not a slice"));
+  };
+  struct PrepareSlice<'a> {
+    slice: crate::head::HeaderSlice<'a>,
+  }
+
+  impl<'a> crate::head::swar::WithScan for PrepareSlice<'a> {
+    type Output = crate::head::encode::PreparedSlice<'a>;
+
+    #[inline(always)]
+    fn call<S: crate::head::swar::Scan>(self, scan: S) -> Self::Output {
+      let mut fault = None;
+      let mut fields_len = 0usize;
+      self.slice.for_each_pair(|name, value| {
+        let name_bytes = name.as_bytes();
+        if fault.is_none()
+          && let Err(detail) =
+            crate::head::encode::validate_outbound_field_scan(scan, name_bytes, value)
+        {
+          fault = Some(detail);
+        }
+        fields_len = fields_len.saturating_add(crate::head::encode::field_line_wire_len(
+          name_bytes.len(),
+          value.len(),
+        ));
+      });
+      crate::head::encode::PreparedSlice {
+        slice: self.slice,
+        fault,
+        fields_len,
+      }
+    }
+  }
+
+  let prepared = crate::head::swar::dispatch(PrepareSlice { slice });
+  crate::head::encode::encode_status_head_slice(code, reason, prepared, out)
 }
 
 /// Forwards to `crate::head::scan_head` — the bounded one-pass field-section

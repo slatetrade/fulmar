@@ -85,20 +85,21 @@ use crate::{
     latch_read_closed,
     outbound::{
       Declared, INTERIM_STATES_NO_CLOSE, READ_SIDE_ENDED, announces_octets, continue_needs_content,
-      declared, requires_host, te_sender_rules,
+      encode_prepared_request_head, encode_prepared_status_head, prepare, requires_host,
+      te_sender_rules,
     },
   },
   error::{Error, H1Error},
   event::ExchangeId,
   grammar::lists_a_protocol,
   head::{
-    HeadView, Headers, RequestLine, StatusLine, Target, Version,
-    encode::{check_target, encode_request_head, encode_status_head},
-    find_head_end, malformed, parse_request_line, parse_status_line, scan_head,
+    HeadView, Headers, RequestLine, StatusLine, Target, Version, encode::check_target,
+    find_head_end, malformed, parse_request_line, parse_status_line, scan::KeyFields, scan_head,
     skip_leading_empty_lines,
   },
   validate::{
-    BodyFraming, check_response_head, ends_persistence, has_close_option, validate_request,
+    BodyFraming, check_response_head, ends_persistence, has_close_option, has_close_option_key,
+    validate_request,
   },
 };
 
@@ -177,7 +178,7 @@ pub(super) const OFFER_NEEDS_BOTH_HALVES: &str =
 /// The same rule on the 101 that answers it, in both directions: RFC 9110
 /// §15.2.2 makes the `Upgrade` field a MUST for the server that switches, and
 /// §7.8 requires the connection option beside it.
-pub(super) const SWITCH_NEEDS_BOTH_HALVES: &str =
+pub(crate) const SWITCH_NEEDS_BOTH_HALVES: &str =
   "a 101 states Connection: upgrade and an Upgrade protocol list";
 
 /// RFC 9110 §7.8: "A server MUST NOT switch to a protocol that was not indicated
@@ -206,7 +207,7 @@ pub(super) const SWITCH_NEEDS_BOTH_HALVES: &str =
 /// - The `General` arm rests on `open_request`'s offer gates, which key on the
 ///   `Upgrade` field alone: keyed on both of §7.8's halves instead, an
 ///   un-optioned field goes out un-recorded and its lawful 101 arrives here.
-pub(super) const SWITCH_WAS_NEVER_OFFERED: &str = "101 to a request that offered no protocol";
+pub(crate) const SWITCH_WAS_NEVER_OFFERED: &str = "101 to a request that offered no protocol";
 
 /// RFC 9112 §3.2.3 scopes the authority-form to CONNECT and §3.2.4 the
 /// asterisk-form to a server-wide OPTIONS: neither addresses anything a GET
@@ -217,7 +218,7 @@ pub(super) const SWITCH_TARGET_FORM: &str =
 /// RFC 9110 §9.3.6: "A CONNECT request message does not have content", and
 /// nothing else this core writes in Tunnel mode has one either — every message
 /// here is its head.
-pub(super) const HANDSHAKE_HAS_NO_CONTENT: &str = "a tunnel handshake message carries no content";
+pub(crate) const HANDSHAKE_HAS_NO_CONTENT: &str = "a tunnel handshake message carries no content";
 
 /// A CONNECT states RFC 9110 §9.3.6's takeover, and stating §7.8's as well would
 /// open a handshake whose own continuation forbids one of the two answers it
@@ -260,7 +261,7 @@ pub(super) const CONNECT_NEEDS_A_PORT: &str = "a CONNECT target states host and 
 /// that targets an empty or invalid port number, typically by responding with a
 /// 400 (Bad Request) status code" (RFC 9110 §9.3.6). BOTH adjectives are
 /// enforced — see [`states_a_port`] for what makes one invalid.
-pub(super) const CONNECT_TARGET_NEEDS_A_PORT: &str =
+pub(crate) const CONNECT_TARGET_NEEDS_A_PORT: &str =
   "CONNECT request-target has an empty or invalid port";
 
 /// The SEND half of the one-takeover-no-close invariant — see
@@ -1159,13 +1160,14 @@ impl Connection<Client, Tunnel> {
     if matches!(target, Target::Authority { .. } | Target::Asterisk) {
       return Err(Error::InvalidState(SWITCH_TARGET_FORM));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     // Ahead of the `Host` and `Expect` rules, as in `open_request`, so the three
     // request paths name the same fault in a section that breaks several.
-    te_sender_rules(&declared)?;
-    requires_host(&declared)?;
-    no_content(&declared)?;
-    continue_needs_content(&declared, false)?;
+    te_sender_rules(declared)?;
+    requires_host(declared)?;
+    no_content(declared)?;
+    continue_needs_content(declared, false)?;
     if !declared.offers_a_protocol() {
       return Err(Error::InvalidState(OFFER_NEEDS_BOTH_HALVES));
     }
@@ -1177,7 +1179,7 @@ impl Connection<Client, Tunnel> {
       return Err(Error::InvalidState(TAKEOVER_STATES_NO_CLOSE));
     }
 
-    let written = encode_request_head(GET, target, headers, declared.digest, out)?;
+    let written = encode_prepared_request_head(GET, target, headers, &prepared, out)?;
     // Committed: the request is in the caller's buffer, so the handshake it
     // opened exists from here on.
     self.begin(false);
@@ -1235,12 +1237,13 @@ impl Connection<Client, Tunnel> {
     if !states_a_port(host_port) {
       return Err(Error::InvalidState(CONNECT_NEEDS_A_PORT));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     // Where `open_upgrade` and `open_request` apply it, for the same reason.
-    te_sender_rules(&declared)?;
-    requires_host(&declared)?;
-    no_content(&declared)?;
-    continue_needs_content(&declared, false)?;
+    te_sender_rules(declared)?;
+    requires_host(declared)?;
+    no_content(declared)?;
+    continue_needs_content(declared, false)?;
     // §7.8's question, asked where `open_upgrade` asks its own — after the four
     // field rules both openers share — so the two sibling paths decide the same
     // thing at the same point. `open_upgrade` REQUIRES the offer here; this one
@@ -1259,11 +1262,11 @@ impl Connection<Client, Tunnel> {
       return Err(Error::InvalidState(TAKEOVER_STATES_NO_CLOSE));
     }
 
-    let written = encode_request_head(
+    let written = encode_prepared_request_head(
       CONNECT,
       &Target::Authority { host_port },
       headers,
-      declared.digest,
+      &prepared,
       out,
     )?;
     self.begin(true);
@@ -1733,7 +1736,8 @@ impl Connection<Server, Tunnel> {
     if matches!(handshake.version, Version::Http10) {
       return Err(Error::InvalidState(INTERIM_NEEDS_HTTP_11));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     if declared.transfer_encoding > 0 || declared.content_length_lines > 0 {
       return Err(Error::InvalidState(INTERIM_HAS_NO_FRAMING));
     }
@@ -1745,7 +1749,7 @@ impl Connection<Server, Tunnel> {
       return Err(Error::InvalidState(INTERIM_STATES_NO_CLOSE));
     }
 
-    let written = encode_status_head(code, b"", headers, declared.digest, out)?;
+    let written = encode_prepared_status_head(code, b"", headers, &prepared, out)?;
     // Committed. The handshake does not move — an interim response is a fact
     // about one still being decided — except that a 100 discharges §7.8's order.
     if code == CONTINUE {
@@ -1791,7 +1795,8 @@ impl Connection<Server, Tunnel> {
     if handshake.interim_owed {
       return Err(Error::InvalidState(CONTINUE_BEFORE_SWITCH));
     }
-    let declared = declared(headers)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
     if declared.transfer_encoding > 0 || declared.content_length_lines > 0 {
       return Err(Error::InvalidState(SWITCH_HAS_NO_FRAMING));
     }
@@ -1807,22 +1812,22 @@ impl Connection<Server, Tunnel> {
       return Err(Error::InvalidState(TAKEOVER_STATES_NO_CLOSE));
     }
     let written = if handshake.connect {
-      encode_status_head(
+      encode_prepared_status_head(
         CONNECTION_ESTABLISHED,
         ESTABLISHED_REASON,
         headers,
-        declared.digest,
+        &prepared,
         out,
       )?
     } else {
       if !declared.offers_a_protocol() {
         return Err(Error::InvalidState(SWITCH_NEEDS_BOTH_HALVES));
       }
-      encode_status_head(
+      encode_prepared_status_head(
         SWITCHING_PROTOCOLS,
         SWITCHING_REASON,
         headers,
-        declared.digest,
+        &prepared,
         out,
       )?
     };
@@ -1925,10 +1930,11 @@ impl Connection<Server, Tunnel> {
     if matches!(code, 100..=199) {
       return Err(Error::InvalidState(NOT_INTERIM));
     }
-    let declared = declared(headers)?;
-    no_content(&declared)?;
+    let prepared = prepare(headers)?;
+    let declared = &prepared.declared;
+    no_content(declared)?;
 
-    let written = encode_status_head(code, reason, headers, declared.digest, out)?;
+    let written = encode_prepared_status_head(code, reason, headers, &prepared, out)?;
     // Committed, and spent: the handshake is over either way.
     self.tunnel = TunnelPhase::Refused;
     Ok(written)
@@ -2545,36 +2551,7 @@ fn classify(
   }
 
   if request.method == CONNECT {
-    // Validation's §3.2.3 pairing has already proven the target is the
-    // authority-form; reading it back through the pattern keeps that checked
-    // rather than assumed.
-    let Target::Authority { host_port } = request.target else {
-      return Err(malformed(target_at(request.method), CONNECT_TARGET_FORM));
-    };
-    if !states_a_port(host_port) {
-      return Err(malformed(
-        target_at(request.method),
-        CONNECT_TARGET_NEEDS_A_PORT,
-      ));
-    }
-    // The one-takeover-no-close invariant, receive corner — see
-    // [`TunnelPhase::Switched`]. §9.6's other MUST binds a server that RECEIVES
-    // the option to close after the final response to the request carrying it,
-    // and §9.3.6 makes the 2xx that answers a CONNECT the start of a tunnel
-    // rather than the end of anything. A server cannot do both.
-    //
-    // THE STATED OPTION, not `ends_persistence`, and the request side is where
-    // that distinction bites. §9.3 makes an HTTP/1.0 message non-persistent
-    // without `keep-alive`, but a 1.0 peer that sent a CONNECT has SAID nothing
-    // about closing — and §9.3.6 puts no version on CONNECT, which this crate
-    // already relies on. Reading the version default here would refuse every
-    // 1.0 CONNECT, which is a rule no RFC states. The RESPONSE side does ask
-    // `ends_persistence`, and rightly: there the question is whether the
-    // connection continues at all, and a non-persistent message ends it however
-    // it was spelled.
-    if has_close_option(&view) {
-      return Err(H1Error::Framing(HANDSHAKE_STATES_CLOSE));
-    }
+    check_connect_request_head(&request, framing, view.key_fields())?;
     return Ok((
       view,
       request,
@@ -2640,6 +2617,41 @@ fn target_at(method: &str) -> usize {
   method.len().saturating_add(1)
 }
 
+/// Enforces RFC 9110 §9.3.6, RFC 9112 §3.2.3, and RFC 9112 §9.6 on a `CONNECT`
+/// request head once request validation has succeeded: no message content
+/// beyond an explicit `Content-Length: 0`, a non-empty valid TCP destination
+/// port (`1..=65535`), and no explicit `Connection: close` or malformed
+/// `Connection` option (preserving HTTP/1.0 `CONNECT` without `close`).
+pub(crate) fn check_connect_request_head(
+  request: &RequestLine<'_>,
+  framing: BodyFraming,
+  key: &KeyFields,
+) -> Result<(), H1Error> {
+  if !matches!(framing, BodyFraming::None | BodyFraming::ContentLength(0)) {
+    return Err(H1Error::Framing(HANDSHAKE_HAS_NO_CONTENT));
+  }
+  // Validation's §3.2.3 pairing has already proven the target is the
+  // authority-form; reading it back through the pattern keeps that checked
+  // rather than assumed.
+  let Target::Authority { host_port } = request.target else {
+    return Err(malformed(target_at(request.method), CONNECT_TARGET_FORM));
+  };
+  if !states_a_port(host_port) {
+    return Err(malformed(
+      target_at(request.method),
+      CONNECT_TARGET_NEEDS_A_PORT,
+    ));
+  }
+  // The one-takeover-no-close invariant, receive corner — see
+  // [`TunnelPhase::Switched`]. Checks only the stated `close` option (or a
+  // malformed `Connection` field) rather than HTTP/1.0's non-persistence
+  // default so HTTP/1.0 CONNECT requests without explicit `close` remain valid.
+  if has_close_option_key(key) {
+    return Err(H1Error::Framing(HANDSHAKE_STATES_CLOSE));
+  }
+  Ok(())
+}
+
 /// Whether a scanned head states BOTH halves of RFC 9110 §7.8 — the `upgrade`
 /// connection option and an `Upgrade` field naming at least one protocol.
 ///
@@ -2650,11 +2662,19 @@ fn target_at(method: &str) -> usize {
 /// through [`lists_a_protocol`], which folds the `Upgrade` lines the same way
 /// rather than asking each of them to satisfy the whole list grammar alone.
 pub(crate) fn names_a_protocol(view: &HeadView<'_>) -> bool {
-  let key = view.key_fields();
+  names_a_protocol_with(view.key_fields(), view.header_all(UPGRADE))
+}
+
+/// Shared implementation of [`names_a_protocol`] accepting an iterator over
+/// `Upgrade` field values so span-indexed callers avoid a second wire scan.
+pub(crate) fn names_a_protocol_with<'a>(
+  key: &KeyFields,
+  upgrade_values: impl Iterator<Item = &'a [u8]>,
+) -> bool {
   !key.connection_malformed
     && key.connection_upgrade
     && key.has_upgrade_field
-    && lists_a_protocol(view.header_all(UPGRADE))
+    && lists_a_protocol(upgrade_values)
 }
 
 /// Whether an authority states a port CONNECT can actually be tunnelled to:

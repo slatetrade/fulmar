@@ -11,7 +11,9 @@
 //! their code. If a shim contains a reachable panic, the link fails with a
 //! `no-panic` error naming the symbol.
 //!
-//! Coverage: `find_head_end`, `parse_request_line`, `parse_status_line`,
+//! Coverage: `find_head_end`, `validate_field_value`,
+//! `parse_request_head_into` and `parse_response_head_into`,
+//! `parse_request_line`, `parse_status_line`,
 //! `Target::scheme`, `Target::authority`, `Target::path_and_query`, `target_uri`,
 //! `parse_chunk_size`, `head_digest` and the inbound body budget's four leaves —
 //! `overruns`, `charge`, `widen` and `headroom` — are each link-checked via
@@ -148,10 +150,13 @@ use core::hint::black_box;
 
 use h1_proto::{
   __no_panic_internals::{
-    charge, encode_request_head, find_head_end, head_digest, headroom, overruns, parse_chunk_size,
-    parse_request_line, parse_status_line, scan_head, widen,
+    charge, encode_request_head, encode_status_head_slice, find_head_end, head_digest, headroom,
+    overruns, parse_chunk_size, parse_request_line, parse_status_line, scan_head,
+    validate_field_value, widen,
   },
-  BodyPlan, Error, MAX_HEAD_BYTES, OwnedHead, PayloadFraming, Target, target_uri,
+  BodyFraming, BodyPlan, Error, HeaderSlots, MAX_HEAD_BYTES, OwnedHead, ParseOptions,
+  PayloadFraming, ResponseContext, Target, parse_request_head_into, parse_response_head_into,
+  target_uri,
 };
 
 // ── head-terminator scan ──────────────────────────────────────────────────────
@@ -191,6 +196,203 @@ fn find_head_end_is_panic_free() {
     black_box(b"GET / HTTP/1.1\n"),
     black_box(0)
   ));
+}
+
+// ── SWAR field-value validator ────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `head::swar::validate_field_value` — the pure-safe 64-bit SWAR
+  /// field-value validator.
+  fn shim_validate_field_value(bytes: &[u8]) -> Result<(), usize> {
+    validate_field_value(bytes)
+  }
+}
+
+#[test]
+fn validate_field_value_is_panic_free() {
+  assert_eq!(shim_validate_field_value(black_box(b"")), Ok(()));
+  assert_eq!(
+    shim_validate_field_value(black_box(b"text/html; charset=utf-8")),
+    Ok(())
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(b"tab\tinside\xC3\xA9\xFFobs")),
+    Ok(())
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(b"01234567\t\x08abcdef")),
+    Err(9)
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(b"0123456789abcdef\x7F")),
+    Err(16)
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(
+      b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\t \x80\xff"
+    )),
+    Ok(())
+  );
+  assert_eq!(
+    shim_validate_field_value(black_box(
+      b"0123456789abcdef0123456789abcdef0123456789abcdef\x00tail"
+    )),
+    Err(48)
+  );
+}
+
+// ── stateless HeaderSlots head parsers ────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `parse_request_head_into`, including full RFC 9112 / RFC 9110
+  /// start-line, target, `Host`, `CONNECT`, and `BodyFraming` validation plus
+  /// `HeaderSlots` lookup and iteration.
+  fn shim_parse_request_head_into_strict(input: &[u8], options: ParseOptions) -> usize {
+    let mut slots = HeaderSlots::<16>::new();
+    match parse_request_head_into(input, &mut slots, options) {
+      Ok(Some(head)) => {
+        let framing_tag = match head.framing() {
+          BodyFraming::None => 1usize,
+          BodyFraming::ContentLength(len) => {
+            2usize.wrapping_add(usize::try_from(len).unwrap_or(usize::MAX))
+          }
+          BodyFraming::Chunked => 3usize,
+          BodyFraming::ReadToClose => 4usize,
+        };
+        let mut acc = head
+          .consumed()
+          .wrapping_add(head.header_count())
+          .wrapping_add(head.request_line().method.len())
+          .wrapping_add(framing_tag);
+        if let Some(first) = head.get(0) {
+          acc = acc
+            .wrapping_add(first.name_bytes().len())
+            .wrapping_add(first.value().len());
+        }
+        for field in head.headers() {
+          acc = acc
+            .wrapping_add(field.name().len())
+            .wrapping_add(field.name_bytes().len())
+            .wrapping_add(field.value().len());
+        }
+        if let Some(host) = head.header("host") {
+          acc = acc.wrapping_add(host.len());
+        }
+        for value in head.header_all("x-a") {
+          acc = acc.wrapping_add(value.len());
+        }
+        acc
+      }
+      Ok(None) => slots.len(),
+      Err(_) => slots.capacity(),
+    }
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `parse_response_head_into`, including RFC 9112 §6.3
+  /// `BodyFraming` and `Transfer-Encoding` coding-list classification, `101`
+  /// upgrade checks, and `HeaderSlots` lookup and iteration.
+  fn shim_parse_response_head_into_strict(input: &[u8], options: ParseOptions) -> usize {
+    let mut slots = HeaderSlots::<16>::new();
+    match parse_response_head_into(input, &mut slots, options) {
+      Ok(Some(head)) => {
+        let framing_tag = match head.framing() {
+          BodyFraming::None => 1usize,
+          BodyFraming::ContentLength(len) => {
+            2usize.wrapping_add(usize::try_from(len).unwrap_or(usize::MAX))
+          }
+          BodyFraming::Chunked => 3usize,
+          BodyFraming::ReadToClose => 4usize,
+        };
+        let mut acc = head
+          .consumed()
+          .wrapping_add(head.header_count())
+          .wrapping_add(usize::from(head.status_line().code))
+          .wrapping_add(framing_tag);
+        if let Some(first) = head.get(0) {
+          acc = acc
+            .wrapping_add(first.name_bytes().len())
+            .wrapping_add(first.value().len());
+        }
+        for field in head.headers() {
+          acc = acc
+            .wrapping_add(field.name().len())
+            .wrapping_add(field.name_bytes().len())
+            .wrapping_add(field.value().len());
+        }
+        if let Some(cl) = head.header("content-length") {
+          acc = acc.wrapping_add(cl.len());
+        }
+        for value in head.header_all("transfer-encoding") {
+          acc = acc.wrapping_add(value.len());
+        }
+        acc
+      }
+      Ok(None) => slots.len(),
+      Err(_) => slots.capacity(),
+    }
+  }
+}
+
+#[test]
+fn stateless_strict_head_parsers_are_panic_free() {
+  assert!(
+    shim_parse_request_head_into_strict(
+      black_box(b"GET /a?b=c HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5, 5\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ) > 16
+  );
+  assert!(
+    shim_parse_request_head_into_strict(
+      black_box(b"\r\nCONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ) > 16
+  );
+  assert_eq!(
+    shim_parse_request_head_into_strict(
+      black_box(b"GET /a HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ),
+    16
+  );
+  assert_eq!(
+    shim_parse_request_head_into_strict(
+      black_box(b"GET /a HTTP/1.1\r\nHost: partial"),
+      black_box(ParseOptions::strict()),
+    ),
+    0
+  );
+
+  assert!(
+    shim_parse_response_head_into_strict(
+      black_box(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ) > 16
+  );
+  assert!(
+    shim_parse_response_head_into_strict(
+      black_box(b"HTTP/1.1 200 OK\r\nContent-Length: bogus\r\n\r\n"),
+      black_box(ParseOptions::strict().with_response_context(ResponseContext::Head)),
+    ) > 16
+  );
+  assert!(
+    shim_parse_response_head_into_strict(
+      black_box(b"HTTP/1.1 200 Established\r\nTransfer-Encoding: chunked\r\n\r\n"),
+      black_box(ParseOptions::strict().with_response_context(ResponseContext::Connect)),
+    ) > 16
+  );
+  assert_eq!(
+    shim_parse_response_head_into_strict(
+      black_box(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+      black_box(ParseOptions::strict()),
+    ),
+    16
+  );
+  assert_eq!(
+    shim_parse_response_head_into_strict(black_box(b""), black_box(ParseOptions::strict())),
+    0
+  );
 }
 
 // ── status-line codec ─────────────────────────────────────────────────────────
@@ -858,6 +1060,113 @@ fn target_uri_is_panic_free() {
       "{target:?}"
     );
   }
+}
+
+// ── slice status-head encoder ─────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `head::encode::encode_status_head_slice` — the single-pass slice
+  /// response-head encoder using checked bulk `copy_from_slice` and fixed-width
+  /// array writes.
+  fn shim_encode_status_head_slice(
+    code: u16,
+    reason: &[u8],
+    headers: &[(&str, &[u8])],
+    out: &mut [u8],
+  ) -> Result<usize, Error> {
+    encode_status_head_slice(code, reason, headers, out)
+  }
+}
+
+#[test]
+fn encode_status_head_slice_is_panic_free() {
+  const HEADERS: &[(&str, &[u8])] = &[("Content-Length", b"0"), ("Server", b"fulmar")];
+  const EXPECTED_NEED: usize =
+    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nServer: fulmar\r\n\r\n".len();
+  const BAD_NAME: &[(&str, &[u8])] = &[("Bad Name", b"x")];
+  const BAD_VALUE: &[(&str, &[u8])] = &[("X-Test", b"bad\r\nvalue")];
+  let mut room = [0u8; 128];
+  let mut short = [0u8; 8];
+  let mut empty = [0u8; 0];
+
+  assert_eq!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"OK"),
+      black_box(HEADERS),
+      black_box(&mut room),
+    ),
+    Ok(EXPECTED_NEED)
+  );
+  assert_eq!(
+    shim_encode_status_head_slice(
+      black_box(101),
+      black_box(b""),
+      black_box(&[]),
+      black_box(&mut room),
+    ),
+    Ok(b"HTTP/1.1 101 \r\n\r\n".len())
+  );
+  assert_eq!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"OK"),
+      black_box(HEADERS),
+      black_box(&mut short),
+    ),
+    Err(Error::BufferTooSmall {
+      need: EXPECTED_NEED,
+      have: 8,
+    })
+  );
+  assert_eq!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"OK"),
+      black_box(HEADERS),
+      black_box(&mut empty),
+    ),
+    Err(Error::BufferTooSmall {
+      need: EXPECTED_NEED,
+      have: 0,
+    })
+  );
+  assert!(
+    shim_encode_status_head_slice(
+      black_box(999),
+      black_box(b"Odd"),
+      black_box(HEADERS),
+      black_box(&mut room),
+    )
+    .is_err()
+  );
+  assert!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"Bad\r\n"),
+      black_box(HEADERS),
+      black_box(&mut room),
+    )
+    .is_err()
+  );
+  assert!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"OK"),
+      black_box(BAD_NAME),
+      black_box(&mut room),
+    )
+    .is_err()
+  );
+  assert!(
+    shim_encode_status_head_slice(
+      black_box(200),
+      black_box(b"OK"),
+      black_box(BAD_VALUE),
+      black_box(&mut room),
+    )
+    .is_err()
+  );
 }
 
 // ── request-head encoder ──────────────────────────────────────────────────────
