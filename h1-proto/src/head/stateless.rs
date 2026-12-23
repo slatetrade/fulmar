@@ -120,12 +120,8 @@ impl HeaderSpan {
   /// Resolves both name and value slices against `head`.
   #[inline]
   pub(crate) fn field(self, head: &[u8]) -> Option<HeaderField<'_>> {
-    // Every populated slot was validated against RFC 9110 §5.6.2 `token`, so
-    // the name bytes are guaranteed ASCII.
-    let name_bytes = self.name_in(head)?;
-    let name = core::str::from_utf8(name_bytes).ok()?;
     Some(HeaderField {
-      name,
+      name: self.name_in(head)?,
       value: self.value_in(head)?,
     })
   }
@@ -383,7 +379,10 @@ impl Default for ParseOptions {
 /// entry.
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct HeaderField<'a> {
-  name: &'a str,
+  /// Every populated slot was validated against RFC 9110 §5.6.2 `token`, so this
+  /// is ASCII. It stays bytes because a `str` takes a walk over it, and a caller
+  /// that goes through all fields asks for few of their names.
+  name: &'a [u8],
   value: &'a [u8],
 }
 
@@ -392,14 +391,21 @@ impl<'a> HeaderField<'a> {
   #[inline]
   #[must_use]
   pub const fn name_bytes(&self) -> &'a [u8] {
-    self.name.as_bytes()
+    self.name
   }
 
   /// Field name as `&str` (validated against RFC 9110 §5.6.2 `token`).
+  ///
+  /// Each call checks the name for UTF-8 again. To compare it,
+  /// [`name_bytes`](Self::name_bytes) is the cheaper form.
   #[inline]
   #[must_use]
   pub const fn name(&self) -> &'a str {
-    self.name
+    match core::str::from_utf8(self.name) {
+      Ok(name) => name,
+      // Out of reach, for a token is ASCII.
+      Err(_) => "",
+    }
   }
 
   /// OWS-trimmed field value bytes (RFC 9110 §5.5).
