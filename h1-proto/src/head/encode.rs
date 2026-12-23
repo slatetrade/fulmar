@@ -51,12 +51,10 @@
 use super::{
   Target, malformed,
   request_line::{parse_method, parse_target},
-  status_line::is_reason_byte,
+  swar,
 };
-use crate::{
-  error::{Error, H1Error},
-  grammar::{is_token, is_token_byte, validate_field_value},
-};
+use crate::error::{Error, H1Error, MalformedDetail};
+use http_semantics::uri::validate;
 
 /// RFC 9112 §2.2's line terminator, and the only one this core writes.
 ///
@@ -82,6 +80,84 @@ const COLON_SP: &[u8] = b": ";
 /// changes is the FRAMING and connection rules, and `crate::validate` has
 /// already applied those by the time a head is encoded.
 const OUTBOUND_VERSION: &[u8] = b"HTTP/1.1";
+
+/// Fixed-width `COLON_SP` array for direct array writes on the slice fast path.
+const COLON_SP_ARRAY: &[u8; 2] = b": ";
+
+/// Fixed-width `CRLF` array for direct array writes on the slice fast path.
+const CRLF_ARRAY: &[u8; 2] = b"\r\n";
+
+/// Fixed-width tail of every outbound request-line (`SP HTTP/1.1 CRLF`).
+const SP_VERSION_CRLF: &[u8; 11] = b" HTTP/1.1\r\n";
+
+/// Fixed-width literal for the overwhelmingly common `HTTP/1.1 200 OK\r\n`
+/// status-line.
+const STATUS_200_OK_LINE: &[u8; 17] = b"HTTP/1.1 200 OK\r\n";
+
+/// Private capability token sealing [`Headers::__as_slice`] on the open
+/// [`Headers`] trait so external implementations inherit `None` and can
+/// neither invoke nor override it.
+#[derive(Copy, Clone)]
+pub(crate) struct SliceSeal(pub(crate) ());
+
+/// Sealed view of an immutable slice-backed `Headers` supplier.
+///
+/// Only this crate's own slice implementations construct this type, so the
+/// outbound encoders know by Rust's aliasing rules that the sequence cannot
+/// change between validation and writing and can skip cross-pass digesting.
+#[derive(Copy, Clone)]
+pub(crate) struct HeaderSlice<'a>(HeaderSliceInner<'a>);
+
+/// The two immutable slice shapes this crate implements `Headers` for.
+#[derive(Copy, Clone)]
+enum HeaderSliceInner<'a> {
+  /// Byte-valued header slice.
+  Bytes(&'a [(&'a str, &'a [u8])]),
+  /// String-valued header slice.
+  Str(&'a [(&'a str, &'a str)]),
+}
+
+impl<'a> HeaderSlice<'a> {
+  /// Number of `(name, value)` pairs in this header slice.
+  #[inline]
+  pub(crate) const fn count(self) -> usize {
+    match self.0 {
+      HeaderSliceInner::Bytes(pairs) => pairs.len(),
+      HeaderSliceInner::Str(pairs) => pairs.len(),
+    }
+  }
+
+  /// Visits every `(name, value)` pair in order using a monomorphized closure.
+  #[inline]
+  pub(crate) fn for_each_pair(self, mut f: impl FnMut(&'a str, &'a [u8])) {
+    match self.0 {
+      HeaderSliceInner::Bytes(pairs) => {
+        for &(name, value) in pairs {
+          f(name, value);
+        }
+      }
+      HeaderSliceInner::Str(pairs) => {
+        for &(name, value) in pairs {
+          f(name, value.as_bytes());
+        }
+      }
+    }
+  }
+}
+
+/// Pre-validated, pre-measured immutable slice headers ready for single-pass
+/// writing without cross-pass digesting.
+#[derive(Copy, Clone)]
+pub(crate) struct PreparedSlice<'a> {
+  /// The immutable slice of `(name, value)` pairs.
+  pub(crate) slice: HeaderSlice<'a>,
+  /// First field-name or field-value grammar violation found during Pass 1,
+  /// deferred until after message-level and start-line checks so error
+  /// precedence matches two-pass encoding.
+  pub(crate) fault: Option<MalformedDetail>,
+  /// Exact encoded byte length of every field line in `slice`.
+  pub(crate) fields_len: usize,
+}
 
 /// An outbound field section, supplied by the caller and visited by the
 /// encoders.
@@ -150,14 +226,33 @@ pub trait Headers {
   /// returns `()`, so it cannot stop the walk: an encoder that rejects a field
   /// records the first fault and turns the rest of the walk into a no-op.
   fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), crate::Error>;
+
+  /// Returns the underlying immutable slice when this supplier is one of this
+  /// crate's built-in slice implementations.
+  // Intentionally sealed with a `pub(crate)` argument on an open trait so
+  // external `Headers` implementations cannot override or forward `__as_slice`.
+  #[doc(hidden)]
+  #[allow(private_interfaces)]
+  #[inline]
+  fn __as_slice(&self, _seal: SliceSeal) -> Option<HeaderSlice<'_>> {
+    None
+  }
 }
 
 impl<'a> Headers for [(&'a str, &'a [u8])] {
+  #[inline]
   fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), Error> {
     for &(name, value) in self {
       f(name, value);
     }
     Ok(())
+  }
+
+  // Sealed open-trait method uses crate-private SliceSeal and HeaderSlice.
+  #[allow(private_interfaces)]
+  #[inline]
+  fn __as_slice(&self, _seal: SliceSeal) -> Option<HeaderSlice<'_>> {
+    Some(HeaderSlice(HeaderSliceInner::Bytes(self)))
   }
 }
 
@@ -165,11 +260,19 @@ impl<'a> Headers for [(&'a str, &'a [u8])] {
 /// already holds as text (`Host`, `Sec-WebSocket-Key`, a token list). A
 /// distinct type from the slice above, so the two impls cannot overlap.
 impl<'a> Headers for [(&'a str, &'a str)] {
+  #[inline]
   fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), Error> {
     for &(name, value) in self {
       f(name, value.as_bytes());
     }
     Ok(())
+  }
+
+  // Sealed open-trait method uses crate-private SliceSeal and HeaderSlice.
+  #[allow(private_interfaces)]
+  #[inline]
+  fn __as_slice(&self, _seal: SliceSeal) -> Option<HeaderSlice<'_>> {
+    Some(HeaderSlice(HeaderSliceInner::Str(self)))
   }
 }
 
@@ -291,11 +394,20 @@ struct Measure {
   digest: FieldDigest,
 }
 
+/// Monomorphized emission routine run by [`two_pass`] against both [`Measure`]
+/// and [`Writer`] without dynamic dispatch on [`Sink`].
+pub(crate) trait Emit {
+  /// Emits the full message into `sink`.
+  fn emit<S: Sink>(&self, sink: &mut S) -> Result<(), Error>;
+}
+
 impl Sink for Measure {
+  #[inline]
   fn mix_field(&mut self, name: &[u8], value: &[u8]) {
     self.digest.mix(name, value);
   }
 
+  #[inline]
   fn put(&mut self, bytes: &[u8]) {
     // Saturating rather than checked, and the difference matters only in a case
     // that cannot arise: the lengths summed here belong to slices that all
@@ -324,12 +436,17 @@ struct Writer<'a> {
 }
 
 impl Sink for Writer<'_> {
+  #[inline]
   fn mix_field(&mut self, name: &[u8], value: &[u8]) {
     self.digest.mix(name, value);
   }
 
+  #[inline]
   fn put(&mut self, bytes: &[u8]) {
-    let end = self.written.saturating_add(bytes.len());
+    let Some(end) = self.written.checked_add(bytes.len()) else {
+      self.overflow = true;
+      return;
+    };
     // The bound is enforced HERE, by `get_mut`, and not by trusting what the
     // measuring pass concluded: this is the last line between a caller's buffer
     // and a supplier that yields more on the second walk than on the first.
@@ -337,13 +454,11 @@ impl Sink for Writer<'_> {
       self.overflow = true;
       return;
     };
-    // `get_mut` returned exactly `bytes.len()` bytes, so a copy that stops at
-    // the shorter of the two stops at neither. Written as a loop rather than
-    // `copy_from_slice` to keep the leaf provably panic-free — the crate's
-    // `no_panic` harness has to prove it, not merely believe it.
-    for (slot, &byte) in destination.iter_mut().zip(bytes) {
-      *slot = byte;
+    if destination.len() != bytes.len() {
+      self.overflow = true;
+      return;
     }
+    destination.copy_from_slice(bytes);
     self.written = end;
   }
 }
@@ -376,13 +491,13 @@ impl Sink for Writer<'_> {
 pub(crate) fn two_pass(
   out: &mut [u8],
   expect: FieldDigest,
-  emit: impl Fn(&mut dyn Sink) -> Result<(), Error>,
+  emit: &impl Emit,
 ) -> Result<usize, Error> {
   let mut measure = Measure {
     need: 0,
     digest: FieldDigest::new(),
   };
-  emit(&mut measure)?;
+  emit.emit(&mut measure)?;
   // Before the size check, and therefore before any byte can move: a section
   // that no longer matches the one the framing was decided over has nothing to
   // be sized for.
@@ -401,11 +516,159 @@ pub(crate) fn two_pass(
     overflow: false,
     digest: FieldDigest::new(),
   };
-  emit(&mut writer)?;
+  emit.emit(&mut writer)?;
   if writer.overflow || writer.written != need || writer.digest != expect {
     return Err(Error::InvalidState(DRIFTED));
   }
   Ok(writer.written)
+}
+
+/// Validates one outbound field name and value inside an entered
+/// [`swar::Scan`] SIMD region, returning the offending element-relative
+/// [`MalformedDetail`] on error.
+#[inline(always)]
+pub(crate) fn validate_outbound_field_scan<S: swar::Scan>(
+  scan: S,
+  name_bytes: &[u8],
+  value: &[u8],
+) -> Result<(), MalformedDetail> {
+  if name_bytes.is_empty() {
+    return Err(MalformedDetail::new(0, "empty field name"));
+  }
+  let name_ok = scan.skip_tchar(name_bytes);
+  if name_ok != name_bytes.len() {
+    return Err(MalformedDetail::new(name_ok, "field name is not a token"));
+  }
+  // RFC 9110 §5.5: `field-vchar` / SP / HTAB, `obs-text` included and every CTL
+  // out. The CR and the LF of an injected line break die here.
+  if let Err(val_bad) = scan.validate_field_value(value) {
+    return Err(MalformedDetail::new(
+      val_bad,
+      "control byte in the field value",
+    ));
+  }
+  Ok(())
+}
+
+/// Exact encoded byte length of one outbound field line (`name: value\r\n`).
+#[inline]
+pub(crate) const fn field_line_wire_len(name_len: usize, value_len: usize) -> usize {
+  name_len
+    .saturating_add(COLON_SP.len())
+    .saturating_add(value_len)
+    .saturating_add(CRLF.len())
+}
+
+/// Pure-safe inline byte copy optimized for short HTTP header names, values,
+/// and start-line elements (`0..=64` bytes), using overlapping fixed-width
+/// chunk transfers to avoid per-element `memcpy` PLT calls while staying
+/// link-provably panic-free.
+#[inline(always)]
+fn copy_bytes_fast(dst: &mut [u8], src: &[u8]) -> bool {
+  let len = src.len();
+  if dst.len() != len {
+    return false;
+  }
+  if len <= 32 {
+    if len >= 16 {
+      if let (Some(&a), Some(&b)) = (src.first_chunk::<16>(), src.last_chunk::<16>()) {
+        if let Some(d0) = dst.first_chunk_mut::<16>() {
+          *d0 = a;
+        }
+        if let Some(d1) = dst.last_chunk_mut::<16>() {
+          *d1 = b;
+        }
+        return true;
+      }
+    } else if len >= 8 {
+      if let (Some(&a), Some(&b)) = (src.first_chunk::<8>(), src.last_chunk::<8>()) {
+        if let Some(d0) = dst.first_chunk_mut::<8>() {
+          *d0 = a;
+        }
+        if let Some(d1) = dst.last_chunk_mut::<8>() {
+          *d1 = b;
+        }
+        return true;
+      }
+    } else if len >= 4 {
+      if let (Some(&a), Some(&b)) = (src.first_chunk::<4>(), src.last_chunk::<4>()) {
+        if let Some(d0) = dst.first_chunk_mut::<4>() {
+          *d0 = a;
+        }
+        if let Some(d1) = dst.last_chunk_mut::<4>() {
+          *d1 = b;
+        }
+        return true;
+      }
+    } else if len >= 2 {
+      if let (Some(&a), Some(&b)) = (src.first_chunk::<2>(), src.last_chunk::<2>()) {
+        if let Some(d0) = dst.first_chunk_mut::<2>() {
+          *d0 = a;
+        }
+        if let Some(d1) = dst.last_chunk_mut::<2>() {
+          *d1 = b;
+        }
+        return true;
+      }
+    } else if len == 1 {
+      if let (Some(&b), Some(d)) = (src.first(), dst.first_mut()) {
+        *d = b;
+      }
+      return true;
+    } else {
+      return true;
+    }
+  } else if len <= 64
+    && let (Some(&a), Some(&b)) = (src.first_chunk::<32>(), src.last_chunk::<32>())
+  {
+    if let Some(d0) = dst.first_chunk_mut::<32>() {
+      *d0 = a;
+    }
+    if let Some(d1) = dst.last_chunk_mut::<32>() {
+      *d1 = b;
+    }
+    return true;
+  }
+  dst.copy_from_slice(src);
+  true
+}
+
+/// Writes one pre-validated outbound field line (`name: value\r\n`) into `rest`
+/// using register-resident splits and inline small-slice copies.
+#[inline(always)]
+fn write_field_line<'a>(rest: &'a mut [u8], name: &[u8], value: &[u8]) -> Option<&'a mut [u8]> {
+  let (n_dst, rest) = rest.split_at_mut_checked(name.len())?;
+  let (sep, rest) = rest.split_first_chunk_mut::<2>()?;
+  let (v_dst, rest) = rest.split_at_mut_checked(value.len())?;
+  let (end, rest) = rest.split_first_chunk_mut::<2>()?;
+  if !copy_bytes_fast(n_dst, name) {
+    return None;
+  }
+  *sep = *COLON_SP_ARRAY;
+  if !copy_bytes_fast(v_dst, value) {
+    return None;
+  }
+  *end = *CRLF_ARRAY;
+  Some(rest)
+}
+
+/// Writes all pre-validated field lines in `slice` into `rest`, returning the
+/// remaining unwritten tail.
+#[inline]
+fn write_header_slice<'a>(slice: HeaderSlice<'_>, mut rest: &'a mut [u8]) -> Option<&'a mut [u8]> {
+  match slice.0 {
+    HeaderSliceInner::Bytes(pairs) => {
+      for &(name, value) in pairs {
+        rest = write_field_line(rest, name.as_bytes(), value)?;
+      }
+    }
+    HeaderSliceInner::Str(pairs) => {
+      for &(name, value) in pairs {
+        rest = write_field_line(rest, name.as_bytes(), value.as_bytes())?;
+      }
+    }
+  }
+  Some(rest)
 }
 
 /// Writes one field section: a `field-line` per pair, in the order supplied,
@@ -417,26 +680,41 @@ pub(crate) fn two_pass(
 /// empty line that CLOSES a section is not written here: a head ends with one
 /// and so does a trailer section, but a caller assembling either may have more
 /// to say first.
-pub(crate) fn emit_fields<H: Headers + ?Sized>(
+pub(crate) fn emit_fields<H: Headers + ?Sized, S: Sink>(
   headers: &H,
-  sink: &mut dyn Sink,
+  sink: &mut S,
 ) -> Result<(), Error> {
-  let mut fault: Option<Error> = None;
-  headers.for_each(&mut |name, value| {
-    // The visitor cannot stop the walk — it returns `()` — so a rejected field
-    // turns the rest of the traversal into a no-op and the FIRST fault is the
-    // one the caller hears about.
-    if fault.is_some() {
-      return;
-    }
-    if let Err(e) = emit_field_line(name, value, sink) {
-      fault = Some(e);
-    }
-  })?;
-  match fault {
-    Some(e) => Err(e),
-    None => Ok(()),
+  struct EmitFields<'h, 'k, H: ?Sized, S> {
+    headers: &'h H,
+    sink: &'k mut S,
   }
+
+  impl<H: Headers + ?Sized, S: Sink> swar::WithScan for EmitFields<'_, '_, H, S> {
+    type Output = Result<(), Error>;
+
+    #[inline(always)]
+    fn call<Sc: swar::Scan>(self, scan: Sc) -> Result<(), Error> {
+      let mut fault: Option<Error> = None;
+      let sink = self.sink;
+      self.headers.for_each(&mut |name, value| {
+        // The visitor cannot stop the walk — it returns `()` — so a rejected
+        // field turns the rest of the traversal into a no-op and the FIRST
+        // fault is the one the caller hears about.
+        if fault.is_some() {
+          return;
+        }
+        if let Err(e) = emit_field_line(scan, name, value, sink) {
+          fault = Some(e);
+        }
+      })?;
+      match fault {
+        Some(e) => Err(e),
+        None => Ok(()),
+      }
+    }
+  }
+
+  swar::dispatch(EmitFields { headers, sink })
 }
 
 /// Validates and writes one RFC 9112 §5
@@ -447,25 +725,15 @@ pub(crate) fn emit_fields<H: Headers + ?Sized>(
 /// part of it (RFC 9110 §5.5), so a caller's untrimmed value reaches the peer
 /// as the same field — trimming it here would be mangling, and refusing it
 /// would invent a rule §5 does not have.
-fn emit_field_line(name: &str, value: &[u8], sink: &mut dyn Sink) -> Result<(), Error> {
+#[inline(always)]
+fn emit_field_line<Sc: swar::Scan, S: Sink>(
+  scan: Sc,
+  name: &str,
+  value: &[u8],
+  sink: &mut S,
+) -> Result<(), Error> {
   let name_bytes = name.as_bytes();
-  if !is_token(name_bytes) {
-    // `token = 1*tchar` (RFC 9110 §5.6.2) fails two ways, and the diagnosis is
-    // derived only on the failing path: a byte that is not a tchar, or — the
-    // only remaining way — no byte at all.
-    return Err(
-      match name_bytes.iter().position(|&b| !is_token_byte(b)) {
-        Some(at) => malformed(at, "field name is not a token"),
-        None => malformed(0, "empty field name"),
-      }
-      .into(),
-    );
-  }
-  // RFC 9110 §5.5: `field-vchar` / SP / HTAB, `obs-text` included and every CTL
-  // out. The CR and the LF of an injected line break die here.
-  if let Err(at) = validate_field_value(value) {
-    return Err(malformed(at, "control byte in the field value").into());
-  }
+  validate_outbound_field_scan(scan, name_bytes, value).map_err(H1Error::Malformed)?;
 
   // Signed before it is written, and only once the grammar has passed: what the
   // digest covers is the section a caller SUPPLIED, which is the only part of a
@@ -476,6 +744,40 @@ fn emit_field_line(name: &str, value: &[u8], sink: &mut dyn Sink) -> Result<(), 
   sink.put(value);
   sink.put(CRLF);
   Ok(())
+}
+
+/// Monomorphized request-head emission routine for [`two_pass`].
+struct RequestEmit<'a, 't, H: ?Sized> {
+  /// The request method.
+  method: &'a str,
+  /// The request target.
+  target: &'a Target<'t>,
+  /// The header supplier.
+  headers: &'a H,
+}
+
+impl<H: Headers + ?Sized> Emit for RequestEmit<'_, '_, H> {
+  #[inline]
+  fn emit<S: Sink>(&self, sink: &mut S) -> Result<(), Error> {
+    // RFC 9112 §3 `request-line = method SP request-target SP
+    // HTTP-version`, validated by the very functions that parse one. The CRLF
+    // below is §2.1's `start-line CRLF` rather than part of that rule — RFC
+    // 7230 §3.1.1 ended the rule with one and RFC 9112 does not, which is the
+    // difference a transcription of the older spelling hides.
+    parse_method(self.method.as_bytes())?;
+    let target_text = check_target(self.target)?;
+    sink.put(self.method.as_bytes());
+    sink.put(SP);
+    sink.put(target_text.as_bytes());
+    sink.put(SP);
+    sink.put(OUTBOUND_VERSION);
+    sink.put(CRLF);
+    emit_fields(self.headers, sink)?;
+    // RFC 9112 §2.1: the empty line that ends the field section, and with it
+    // the head.
+    sink.put(CRLF);
+    Ok(())
+  }
 }
 
 /// Encodes a complete RFC 9112 §3 request head — request-line, field lines, and
@@ -497,26 +799,112 @@ pub(crate) fn encode_request_head<H: Headers + ?Sized>(
   expect: FieldDigest,
   out: &mut [u8],
 ) -> Result<usize, Error> {
-  two_pass(out, expect, |sink| {
-    // RFC 9112 §3 `request-line = method SP request-target SP
-    // HTTP-version`, validated by the very functions that parse one. The CRLF
-    // below is §2.1's `start-line CRLF` rather than part of that rule — RFC
-    // 7230 §3.1.1 ended the rule with one and RFC 9112 does not, which is the
-    // difference a transcription of the older spelling hides.
-    parse_method(method.as_bytes())?;
-    let target_text = check_target(target)?;
-    sink.put(method.as_bytes());
-    sink.put(SP);
-    sink.put(target_text.as_bytes());
-    sink.put(SP);
+  two_pass(
+    out,
+    expect,
+    &RequestEmit {
+      method,
+      target,
+      headers,
+    },
+  )
+}
+
+/// Encodes a complete request head from a pre-validated, pre-measured immutable
+/// header slice without re-validating fields or computing a cross-pass digest.
+pub(crate) fn encode_request_head_slice(
+  method: &str,
+  target: &Target<'_>,
+  prepared: PreparedSlice<'_>,
+  out: &mut [u8],
+) -> Result<usize, Error> {
+  parse_method(method.as_bytes())?;
+  let target_text = check_target(target)?;
+  if let Some(detail) = prepared.fault {
+    return Err(H1Error::Malformed(detail).into());
+  }
+
+  let method_bytes = method.as_bytes();
+  let target_bytes = target_text.as_bytes();
+  let start_len = method_bytes
+    .len()
+    .saturating_add(1)
+    .saturating_add(target_bytes.len())
+    .saturating_add(SP_VERSION_CRLF.len());
+  let need = start_len
+    .saturating_add(prepared.fields_len)
+    .saturating_add(CRLF_ARRAY.len());
+  let have = out.len();
+  if need > have {
+    return Err(Error::BufferTooSmall { need, have });
+  }
+
+  let Some(dst) = out.get_mut(..need) else {
+    return Err(Error::BufferTooSmall { need, have });
+  };
+  let Some((start_dst, rest)) = dst.split_at_mut_checked(start_len) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((m_dst, after_m)) = start_dst.split_at_mut_checked(method_bytes.len()) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((sp_dst, after_sp)) = after_m.split_first_chunk_mut::<1>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((t_dst, after_t)) = after_sp.split_at_mut_checked(target_bytes.len()) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((ver_dst, _)) = after_t.split_first_chunk_mut::<11>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  if !copy_bytes_fast(m_dst, method_bytes) {
+    return Err(Error::InvalidState(DRIFTED));
+  }
+  *sp_dst = *b" ";
+  if !copy_bytes_fast(t_dst, target_bytes) {
+    return Err(Error::InvalidState(DRIFTED));
+  }
+  *ver_dst = *SP_VERSION_CRLF;
+
+  let Some(tail) = write_header_slice(prepared.slice, rest) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((end_crlf, left)) = tail.split_first_chunk_mut::<2>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  *end_crlf = *CRLF_ARRAY;
+  if !left.is_empty() {
+    return Err(Error::InvalidState(DRIFTED));
+  }
+  Ok(need)
+}
+
+/// Monomorphized response-head emission routine for [`two_pass`].
+struct StatusEmit<'a, H: ?Sized> {
+  /// The three ASCII status digits.
+  digits: [u8; 3],
+  /// The reason-phrase bytes.
+  reason: &'a [u8],
+  /// The header supplier.
+  headers: &'a H,
+}
+
+impl<H: Headers + ?Sized> Emit for StatusEmit<'_, H> {
+  #[inline]
+  fn emit<S: Sink>(&self, sink: &mut S) -> Result<(), Error> {
+    // RFC 9112 §4 `status-line = HTTP-version SP status-code SP
+    // [ reason-phrase ]`.
+    check_reason(self.reason)?;
     sink.put(OUTBOUND_VERSION);
+    sink.put(SP);
+    sink.put(&self.digits);
+    sink.put(SP);
+    sink.put(self.reason);
     sink.put(CRLF);
-    emit_fields(headers, sink)?;
-    // RFC 9112 §2.1: the empty line that ends the field section, and with it
-    // the head.
+    emit_fields(self.headers, sink)?;
     sink.put(CRLF);
     Ok(())
-  })
+  }
 }
 
 /// Encodes a complete RFC 9112 §4 response head — status-line, field lines, and
@@ -543,20 +931,154 @@ pub(crate) fn encode_status_head<H: Headers + ?Sized>(
     return Err(Error::InvalidState("status code out of range"));
   };
 
-  two_pass(out, expect, |sink| {
-    // RFC 9112 §4 `status-line = HTTP-version SP status-code SP
-    // [ reason-phrase ]`.
+  two_pass(
+    out,
+    expect,
+    &StatusEmit {
+      digits,
+      reason,
+      headers,
+    },
+  )
+}
+
+/// Encodes a complete response head from a pre-validated, pre-measured
+/// immutable header slice without re-validating fields or computing a
+/// cross-pass digest.
+pub(crate) fn encode_status_head_slice(
+  code: u16,
+  reason: &[u8],
+  prepared: PreparedSlice<'_>,
+  out: &mut [u8],
+) -> Result<usize, Error> {
+  if code == 200 && reason == b"OK" {
+    if let Some(detail) = prepared.fault {
+      return Err(H1Error::Malformed(detail).into());
+    }
+    let need = STATUS_200_OK_LINE
+      .len()
+      .saturating_add(prepared.fields_len)
+      .saturating_add(CRLF_ARRAY.len());
+    let have = out.len();
+    if need > have {
+      return Err(Error::BufferTooSmall { need, have });
+    }
+    let Some(dst) = out.get_mut(..need) else {
+      return Err(Error::BufferTooSmall { need, have });
+    };
+    let Some((line_dst, rest)) = dst.split_first_chunk_mut::<17>() else {
+      return Err(Error::InvalidState(DRIFTED));
+    };
+    *line_dst = *STATUS_200_OK_LINE;
+    let Some(tail) = write_header_slice(prepared.slice, rest) else {
+      return Err(Error::InvalidState(DRIFTED));
+    };
+    let Some((end_crlf, left)) = tail.split_first_chunk_mut::<2>() else {
+      return Err(Error::InvalidState(DRIFTED));
+    };
+    *end_crlf = *CRLF_ARRAY;
+    if !left.is_empty() {
+      return Err(Error::InvalidState(DRIFTED));
+    }
+    return Ok(need);
+  }
+
+  let Some([d0, d1, d2]) = status_digits(code) else {
+    return Err(Error::InvalidState("status code out of range"));
+  };
+  if !reason.is_empty() {
     check_reason(reason)?;
-    sink.put(OUTBOUND_VERSION);
-    sink.put(SP);
-    sink.put(&digits);
-    sink.put(SP);
-    sink.put(reason);
-    sink.put(CRLF);
-    emit_fields(headers, sink)?;
-    sink.put(CRLF);
-    Ok(())
-  })
+  }
+  if let Some(detail) = prepared.fault {
+    return Err(H1Error::Malformed(detail).into());
+  }
+
+  let status_prefix = [
+    b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'1', b' ', d0, d1, d2, b' ',
+  ];
+  let start_len = status_prefix
+    .len()
+    .saturating_add(reason.len())
+    .saturating_add(CRLF_ARRAY.len());
+  let need = start_len
+    .saturating_add(prepared.fields_len)
+    .saturating_add(CRLF_ARRAY.len());
+  let have = out.len();
+  if need > have {
+    return Err(Error::BufferTooSmall { need, have });
+  }
+
+  let Some(dst) = out.get_mut(..need) else {
+    return Err(Error::BufferTooSmall { need, have });
+  };
+  let Some((prefix_dst, after_prefix)) = dst.split_first_chunk_mut::<13>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((reason_dst, after_reason)) = after_prefix.split_at_mut_checked(reason.len()) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((line_crlf, rest)) = after_reason.split_first_chunk_mut::<2>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  *prefix_dst = status_prefix;
+  if !copy_bytes_fast(reason_dst, reason) {
+    return Err(Error::InvalidState(DRIFTED));
+  }
+  *line_crlf = *CRLF_ARRAY;
+
+  let Some(tail) = write_header_slice(prepared.slice, rest) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((end_crlf, left)) = tail.split_first_chunk_mut::<2>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  *end_crlf = *CRLF_ARRAY;
+  if !left.is_empty() {
+    return Err(Error::InvalidState(DRIFTED));
+  }
+  Ok(need)
+}
+
+/// Encodes a fixed prefix followed by a pre-validated immutable slice field
+/// section and its terminating empty line (`\r\n`).
+pub(crate) fn encode_prefixed_section_slice(
+  prefix: &[u8],
+  prepared: PreparedSlice<'_>,
+  out: &mut [u8],
+) -> Result<usize, Error> {
+  if let Some(detail) = prepared.fault {
+    return Err(H1Error::Malformed(detail).into());
+  }
+  let need = prefix
+    .len()
+    .saturating_add(prepared.fields_len)
+    .saturating_add(CRLF_ARRAY.len());
+  let have = out.len();
+  if need > have {
+    return Err(Error::BufferTooSmall { need, have });
+  }
+
+  let Some(dst) = out.get_mut(..need) else {
+    return Err(Error::BufferTooSmall { need, have });
+  };
+  let Some((prefix_dst, rest)) = dst.split_at_mut_checked(prefix.len()) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  if !copy_bytes_fast(prefix_dst, prefix) {
+    return Err(Error::InvalidState(DRIFTED));
+  }
+
+  let Some(tail) = write_header_slice(prepared.slice, rest) else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  let Some((end_crlf, left)) = tail.split_first_chunk_mut::<2>() else {
+    return Err(Error::InvalidState(DRIFTED));
+  };
+  *end_crlf = *CRLF_ARRAY;
+  if !left.is_empty() {
+    return Err(Error::InvalidState(DRIFTED));
+  }
+  Ok(need)
 }
 
 /// The text of a request-target, checked against the form the caller declared.
@@ -568,6 +1090,20 @@ pub(crate) fn encode_status_head<H: Headers + ?Sized>(
 /// meant — using the reading every recipient of the message will make of those
 /// same bytes rather than a second copy of the grammar to keep in step.
 pub(crate) fn check_target<'a>(target: &Target<'a>) -> Result<&'a str, H1Error> {
+  // Fast path for valid origin-form and asterisk-form targets: avoids redundant
+  // UTF-8 validation on `&str` and self-comparison while falling through to
+  // `parse_target` on every mismatch so every diagnostic stays identical.
+  match *target {
+    Target::Origin { path_and_query }
+      if swar::is_origin_fast_bytes(path_and_query.as_bytes())
+        || (path_and_query.as_bytes().first() == Some(&b'/')
+          && validate::origin_form(path_and_query).is_ok()) =>
+    {
+      return Ok(path_and_query);
+    }
+    Target::Asterisk => return Ok("*"),
+    _ => {}
+  }
   let text = match *target {
     Target::Origin { path_and_query } => path_and_query,
     Target::Absolute { uri } => uri,
@@ -589,9 +1125,9 @@ pub(crate) fn check_target<'a>(target: &Target<'a>) -> Result<&'a str, H1Error> 
 /// status-line makes optional — so an empty phrase passes, and a CRLF inside
 /// one never does.
 fn check_reason(reason: &[u8]) -> Result<(), H1Error> {
-  match reason.iter().position(|&b| !is_reason_byte(b)) {
-    Some(at) => Err(malformed(at, "control byte in the reason-phrase")),
-    None => Ok(()),
+  match swar::validate_field_value(reason) {
+    Err(at) => Err(malformed(at, "control byte in the reason-phrase")),
+    Ok(()) => Ok(()),
   }
 }
 
@@ -611,7 +1147,19 @@ fn check_reason(reason: &[u8]) -> Result<(), H1Error> {
 /// refusing to parse one would be inventing a framing fault out of a semantic
 /// one. A SENDER has no such excuse: it chooses the number, and this core will
 /// not put a code on the wire that no recipient can classify.
+#[inline]
 fn status_digits(code: u16) -> Option<[u8; 3]> {
+  match code {
+    100 => return Some(*b"100"),
+    101 => return Some(*b"101"),
+    200 => return Some(*b"200"),
+    204 => return Some(*b"204"),
+    304 => return Some(*b"304"),
+    400 => return Some(*b"400"),
+    404 => return Some(*b"404"),
+    500 => return Some(*b"500"),
+    _ => {}
+  }
   if !(100..=599).contains(&code) {
     return None;
   }
@@ -1162,5 +1710,308 @@ mod tests {
     assert_eq!(status_line.code, 101);
     assert_eq!(status_line.reason, b"Switching Protocols".as_slice());
     assert_eq!(status_line.version, Version::Http11);
+  }
+
+  /// Dynamic wrapper around a byte header slice whose `__as_slice` stays `None`
+  /// so tests can verify exact parity between the slice fast path and the
+  /// digested two-pass path.
+  struct DynamicHeaders<'a>(&'a [(&'a str, &'a [u8])]);
+
+  impl Headers for DynamicHeaders<'_> {
+    fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), Error> {
+      for &(name, value) in self.0 {
+        f(name, value);
+      }
+      Ok(())
+    }
+  }
+
+  #[test]
+  fn slice_fast_path_matches_two_pass_for_requests_and_error_precedence() {
+    use crate::{BodyPlan, Client, Connection, General};
+
+    type FieldPairs<'a> = &'a [(&'a str, &'a [u8])];
+    type RequestCase<'a> = (&'a str, Target<'a>, FieldPairs<'a>, usize);
+
+    let cases: [RequestCase<'_>; 9] = [
+      (
+        "GET",
+        Target::Origin {
+          path_and_query: "/items?a=1&b=2",
+        },
+        &[
+          ("Host", b"example.com".as_slice()),
+          ("Connection", b"keep-alive".as_slice()),
+          ("X-Empty", b"".as_slice()),
+          ("X-Obs", b"caf\xC3\xA9\xFF".as_slice()),
+        ],
+        256,
+      ),
+      (
+        "OPTIONS",
+        Target::Asterisk,
+        &[("Host", b"example.com".as_slice())],
+        256,
+      ),
+      // Missing Host outranks malformed field name.
+      ("GET", ORIGIN, &[("Bad Name", b"v".as_slice())], 256),
+      // Invalid Host authority outranks control byte in Host value.
+      ("GET", ORIGIN, &[("Host", b"bad\r\nhost".as_slice())], 256),
+      // Bad method outranks malformed field name.
+      (
+        "BAD METHOD",
+        ORIGIN,
+        &[("Host", b"h".as_slice()), ("Bad Name", b"v".as_slice())],
+        256,
+      ),
+      // Bad target outranks malformed field value.
+      (
+        "GET",
+        Target::Origin {
+          path_and_query: "no-slash",
+        },
+        &[("Host", b"h".as_slice()), ("X", b"a\rb".as_slice())],
+        256,
+      ),
+      // Malformed field outranks BufferTooSmall and reports first fault.
+      (
+        "GET",
+        ORIGIN,
+        &[
+          ("Host", b"h".as_slice()),
+          ("Bad Name", b"ok".as_slice()),
+          ("Y", b"a\nb".as_slice()),
+        ],
+        4,
+      ),
+      // Short buffer leaves destination untouched and reports exact need.
+      ("GET", ORIGIN, &[("Host", b"example.com".as_slice())], 8),
+      // Malformed Connection token list with valid token beside it.
+      (
+        "GET",
+        ORIGIN,
+        &[
+          ("Host", b"h".as_slice()),
+          ("Connection", b"close, bad token".as_slice()),
+        ],
+        256,
+      ),
+    ];
+
+    for (method, target, fields, cap) in cases {
+      let mut fast_conn = Connection::<Client, General>::new();
+      let mut slow_conn = Connection::<Client, General>::new();
+      let mut fast_out = [0xAAu8; 256];
+      let mut slow_out = [0xAAu8; 256];
+      let fast_res = fast_conn.open_request(
+        method,
+        &target,
+        fields,
+        BodyPlan::None,
+        &mut fast_out[..cap],
+      );
+      let slow_res = slow_conn.open_request(
+        method,
+        &target,
+        &DynamicHeaders(fields),
+        BodyPlan::None,
+        &mut slow_out[..cap],
+      );
+      assert_eq!(fast_res, slow_res, "{method} {target:?}");
+      assert_eq!(fast_out, slow_out, "{method} {target:?}");
+    }
+  }
+
+  #[test]
+  fn slice_fast_path_matches_two_pass_for_responses_and_trailers() {
+    use crate::{BodyPlan, Connection, General, Server};
+
+    let req = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+    let make_server = || {
+      let mut conn = Connection::<Server, General>::new();
+      let mut items = conn.handle(req);
+      while items.next().unwrap().is_some() {}
+      conn
+    };
+
+    type FieldPairs<'a> = &'a [(&'a str, &'a [u8])];
+    type ResponseCase<'a> = (u16, &'a [u8], FieldPairs<'a>, BodyPlan, usize);
+    type TrailerCase<'a> = (FieldPairs<'a>, usize);
+
+    let response_cases: [ResponseCase<'_>; 7] = [
+      (
+        200,
+        b"OK".as_slice(),
+        &[
+          ("Content-Length", b"0".as_slice()),
+          ("Connection", b"keep-alive".as_slice()),
+          ("Server", b"fulmar".as_slice()),
+        ],
+        BodyPlan::None,
+        256,
+      ),
+      (
+        200,
+        b"".as_slice(),
+        &[
+          ("Content-Length", b"0".as_slice()),
+          ("Connection", b"close".as_slice()),
+        ],
+        BodyPlan::None,
+        256,
+      ),
+      // Status code out of range outranks bad reason and bad field.
+      (
+        999,
+        b"Bad\r\n".as_slice(),
+        &[
+          ("Content-Length", b"0".as_slice()),
+          ("Bad Name", b"v".as_slice()),
+        ],
+        BodyPlan::None,
+        256,
+      ),
+      // Bad reason outranks bad field and short buffer.
+      (
+        200,
+        b"Bad\r\n".as_slice(),
+        &[
+          ("Content-Length", b"0".as_slice()),
+          ("Bad Name", b"v".as_slice()),
+        ],
+        BodyPlan::None,
+        4,
+      ),
+      // Bad field outranks short buffer.
+      (
+        200,
+        b"OK".as_slice(),
+        &[
+          ("Content-Length", b"0".as_slice()),
+          ("X", b"a\x00b".as_slice()),
+        ],
+        BodyPlan::None,
+        4,
+      ),
+      // Short buffer leaves destination untouched.
+      (
+        200,
+        b"OK".as_slice(),
+        &[("Content-Length", b"0".as_slice())],
+        BodyPlan::None,
+        8,
+      ),
+      // Empty element in Connection is refused.
+      (
+        200,
+        b"OK".as_slice(),
+        &[
+          ("Content-Length", b"0".as_slice()),
+          ("Connection", b",close".as_slice()),
+        ],
+        BodyPlan::None,
+        256,
+      ),
+    ];
+
+    for (code, reason, fields, plan, cap) in response_cases {
+      let mut fast_conn = make_server();
+      let mut slow_conn = make_server();
+      let mut fast_out = [0xAAu8; 256];
+      let mut slow_out = [0xAAu8; 256];
+      let fast_res = fast_conn.send_response(code, reason, fields, plan, &mut fast_out[..cap]);
+      let slow_res = slow_conn.send_response(
+        code,
+        reason,
+        &DynamicHeaders(fields),
+        plan,
+        &mut slow_out[..cap],
+      );
+      assert_eq!(fast_res, slow_res, "status {code}");
+      assert_eq!(fast_out, slow_out, "status {code}");
+    }
+
+    // Chunked trailers: parity between slice fast path and dynamic path.
+    let trailer_cases: [TrailerCase<'_>; 4] = [
+      (&[("X-Checksum", b"deadbeef".as_slice())], 128),
+      (
+        &[
+          ("Host", b"forbidden".as_slice()),
+          ("Bad Name", b"v".as_slice()),
+        ],
+        4,
+      ),
+      (&[("Bad Name", b"v".as_slice())], 4),
+      (&[("X-Checksum", b"deadbeef".as_slice())], 4),
+    ];
+    for (trailers, cap) in trailer_cases {
+      let mut fast_conn = make_server();
+      let mut slow_conn = make_server();
+      let mut head = [0u8; 128];
+      let chunked: &[(&str, &[u8])] = &[("Transfer-Encoding", b"chunked")];
+      fast_conn
+        .send_response(200, b"OK", chunked, BodyPlan::Chunked, &mut head)
+        .unwrap();
+      slow_conn
+        .send_response(200, b"OK", chunked, BodyPlan::Chunked, &mut head)
+        .unwrap();
+      let mut fast_out = [0xAAu8; 128];
+      let mut slow_out = [0xAAu8; 128];
+      let fast_res = fast_conn.finish_body(Some(trailers), &mut fast_out[..cap]);
+      let slow_res = slow_conn.finish_body(Some(&DynamicHeaders(trailers)), &mut slow_out[..cap]);
+      assert_eq!(fast_res, slow_res, "trailers {trailers:?}");
+      assert_eq!(fast_out, slow_out, "trailers {trailers:?}");
+    }
+  }
+
+  #[test]
+  fn custom_headers_impl_cannot_take_sealed_slice_fast_path_and_runs_digest_check() {
+    use crate::{BodyPlan, Client, Connection, General};
+
+    struct MutatingHeaders(core::cell::Cell<bool>);
+
+    impl Headers for MutatingHeaders {
+      fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) -> Result<(), Error> {
+        let first = !self.0.replace(true);
+        f(
+          "Host",
+          if first {
+            b"first.example"
+          } else {
+            b"second.example"
+          },
+        );
+        Ok(())
+      }
+    }
+
+    let mut conn = Connection::<Client, General>::new();
+    let mut out = [0xAAu8; 128];
+    let res = conn.open_request(
+      "GET",
+      &ORIGIN,
+      &MutatingHeaders(core::cell::Cell::new(false)),
+      BodyPlan::None,
+      &mut out,
+    );
+    assert_eq!(res, Err(Error::InvalidState(DRIFTED)));
+    assert!(out.iter().all(|&b| b == 0xAA));
+  }
+
+  #[test]
+  fn copy_bytes_fast_matches_copy_from_slice_across_all_lengths() {
+    let mut src = [0u8; 130];
+    for (i, b) in src.iter_mut().enumerate() {
+      *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    for len in 0..=129 {
+      let mut dst = [0xAAu8; 130];
+      assert!(copy_bytes_fast(&mut dst[..len], &src[..len]), "len={len}");
+      assert_eq!(&dst[..len], &src[..len], "payload len={len}");
+      assert!(dst[len..].iter().all(|&b| b == 0xAA), "sentinel len={len}");
+      if len > 0 {
+        assert!(!copy_bytes_fast(&mut dst[..len - 1], &src[..len]));
+      }
+    }
   }
 }
