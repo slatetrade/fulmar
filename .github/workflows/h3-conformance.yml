@@ -1,0 +1,75 @@
+name: HTTP/3 Conformance (QIFS + h3spec + SFV)
+
+# Runs the full `qpackers/qifs` QPACK Offline Interop corpus across all 6
+# upstream encoders (f5, ls-qpack, nghttp3, proxygen, qthingey, quinn), the
+# Sans-I/O RFC 9114/9204 `h3spec` error matrix, and the IETF HTTPWG RFC 8941
+# Structured Field Dictionary conformance suite for `http-semantics::priority`.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'h3-proto/**'
+      - 'http-semantics/Cargo.toml'
+      - 'http-semantics/src/grammar/**'
+      - 'http-semantics/src/priority/**'
+      - 'http-semantics/tests/fixtures/**'
+      - 'http-semantics/tests/sf_priority_conformance.rs'
+      - '.github/workflows/h3-conformance.yml'
+  workflow_dispatch:
+  schedule: [cron: "0 6 * * 0"] # Sundays 06:00 UTC
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  QIFS_COMMIT: "da52cd936b3e34dac7ac12aa8066fc57676af106"
+
+jobs:
+  qpack-full-corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Checkout pinned qpackers/qifs corpus
+        run: |
+          git init qifs
+          git -C qifs remote add origin https://github.com/qpackers/qifs.git
+          git -C qifs fetch --depth 1 origin "$QIFS_COMMIT"
+          git -C qifs checkout --detach FETCH_HEAD
+
+      - name: Run full 6-encoder QPACK QIFS interop corpus
+        env:
+          QIFS_DIR: ${{ github.workspace }}/qifs
+        run: |
+          set -o pipefail
+          cargo test -p h3-proto --lib --release qpack::interop_tests -- --include-ignored --nocapture \
+            | tee /tmp/qpack-interop.log
+          grep -Eq '^test result: ok\. 4 passed; 0 failed;' /tmp/qpack-interop.log
+
+  h3spec-and-sfv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run Sans-I/O RFC 9114/9204 h3spec error matrix
+        run: cargo test -p h3-proto --release --test h3spec_conformance -- --nocapture
+
+      - name: Run IETF HTTPWG RFC 8941 priority dictionary conformance
+        run: cargo test -p http-semantics --release --test sf_priority_conformance -- --nocapture
