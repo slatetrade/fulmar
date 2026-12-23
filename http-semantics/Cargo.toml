@@ -11,13 +11,15 @@ categories = ["network-programming", "no-std", "embedded", "web-programming"]
 
 [features]
 default = ["std"]
-std = ["thiserror/default", "uri-proto/std"]
-alloc = ["uri-proto/alloc"]
+std = ["thiserror/default", "uri-proto/std", "memspan?/std"]
+alloc = ["uri-proto/alloc", "memspan?/alloc"]
 no-atomic = ["uri-proto/no-atomic"]
 # Opt-in bounded HTTP response decompression (`gzip` / `deflate`, RFC 1950 /
 # RFC 1951 / RFC 1952). Pure `no_std + no_alloc`; independent of `std`, `alloc`,
 # and `no-atomic`.
 decompress = ["dep:miniz_oxide"]
+# Opt-in SIMD-accelerated byte scanning via `memspan` (pure safe here; implies no tier).
+memspan = ["dep:memspan"]
 # Internal: exposes leaf hot paths for `tests/no_panic.rs`. Implies `std` and
 # `decompress` so pure-Rust coding leaves (CRC-32, gzip header/trailer parsers,
 # zlib header validation, and limit checks) are link-checked alongside the
@@ -38,6 +40,7 @@ test-no-panic-lie = ["test-no-panic"]
 thiserror.workspace = true
 uri-proto.workspace = true
 miniz_oxide = { workspace = true, optional = true }
+memspan = { workspace = true, optional = true }
 
 [dev-dependencies]
 no-panic = "0.1"

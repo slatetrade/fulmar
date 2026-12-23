@@ -42,6 +42,16 @@ pattern searches from both paths and from `Target` accessors.
   `Target::{scheme, authority, path_and_query}` / `target_uri` from smoke tests to `#[no_panic]`
   shims (`shim_parse_request_line` and `shim_target_uri_parts`) in `h1-proto/tests/no_panic.rs`.
 
+## `http-semantics` — faster scanning, with opt-in SIMD
+
+### Added
+
+- **Feature `memspan`,** off by default and forwarded by `fulmar`: SIMD scanning through the `memspan` 0.2 crate for long field values, runs of whitespace, and the multipart framer's CR and CRLF searches. It needs neither `std` nor `alloc`.
+
+### Changed
+
+- With or without the feature, field-value validation and the multipart CR searches read eight bytes at a time, token bytes come from a table, and `media_type` reads its value once. Verdicts and errors are unchanged.
+
 ## `http-semantics` — bounded response decompression
 
 `http_semantics::coding` reads `Content-Encoding`, plans what to do with a response body, and
