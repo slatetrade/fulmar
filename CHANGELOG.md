@@ -13,6 +13,29 @@ A new workspace crate, not published until rustls 0.24.0 is stable. It has no I/
 - **`VecRx`,** the reference receive window, and `harness` (feature `test-harness`), which tests any other.
 - **Re-exports:** `rustls` (feature `rustls`, `=0.24.0-dev.4`), `rustls_ring` (`tls-ring`, `=0.24.0-dev.3`) and `rustls_aws_lc_rs` (`tls-aws-lc-rs` or its alias `tls`, `=0.24.0-dev.4`). `fulmar-reactor` and `fulmar-compio` stay on rustls 0.23.
 
+## `h1-proto` — stateless head parsing and a single-pass head scan
+
+### Added
+
+- **Stateless head parsers.** `parse_request_head_into` and `parse_response_head_into` parse a
+  buffered head into caller-owned `HeaderSlots<N>`, without allocating, under the syntax and framing
+  rules of `Connection`. The parsed head gives `consumed()`, `framing()` (`BodyFraming`, now at the
+  crate root) and the header fields by index and by name; `ParseOptions` sets the limits. Each call
+  starts at byte 0, so call again when the empty line has arrived or `max_head_bytes()` octets are
+  there, whichever comes first.
+- **`memspan` feature,** off by default and forwarded by `fulmar`: SIMD byte and token scanning on
+  x86-64 and AArch64, `no_std`-compatible. The tier is chosen at run time with `std`, at compile
+  time without. The default build stays pure-safe 64-bit SWAR.
+
+### Changed
+
+- **`Connection` reads a head in one pass.** What it accepts, and the kind and offset of each
+  refusal, are as before.
+- **Chunk-size and trailer lines are bounded at their caps.** An unterminated chunk-size line over
+  272 bytes is refused as too long, even when a bare CR or LF follows further on. A trailer section
+  is refused with `H1Error::HeadTooLarge` once 16,384 bytes have arrived without closing it, instead
+  of waiting for the end of the line.
+
 ## `h1-proto` — delegate absolute-form split and CONNECT port check to `uri-proto`
 
 The request-line absolute-form parser (`parse_target`) and the Tunnel-mode CONNECT port check
