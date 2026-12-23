@@ -20,7 +20,7 @@ use super::{
   scan::{FieldSpan, INBOUND_KEY_FIELDS, KeyFields, MAX_HEADERS, record_key_field},
   stateless::HeaderSpan,
   status_line::StatusLine,
-  swar::{is_origin_fast_byte, is_origin_fast_bytes, is_reg_name_fast_byte},
+  swar::{is_origin_fast_byte, is_reg_name_fast_byte},
   version::Version,
 };
 
@@ -91,6 +91,24 @@ const _: () = assert!(MAX_HEADERS <= u64::BITS as usize);
 /// is also the least that stage one can load.
 pub(super) const MIN_LENGTH: usize = 64;
 
+/// Whether the index is faster than the exact path at a tier. SSE2 has no byte
+/// shuffle, so that each class takes many compares there, and the index a third more
+/// time than the exact path.
+pub(super) const fn has_index(kind: TierKind) -> bool {
+  !matches!(kind, TierKind::Scalar | TierKind::Sse2)
+}
+
+/// The tier at which the index should read `input` on this CPU, or `None` where the
+/// exact path is faster.
+#[inline(always)]
+pub(super) fn index_tier(input: &[u8]) -> Option<Tier> {
+  if input.len() < MIN_LENGTH {
+    return None;
+  }
+  let tier = Tier::current();
+  has_index(tier.kind()).then_some(tier)
+}
+
 /// A head that the index has read.
 pub(crate) struct IndexedHead<L> {
   /// The start line, when it has the plain form. The line's codec reads any
@@ -108,8 +126,8 @@ pub(crate) struct IndexedHead<L> {
 
 /// Reads the head at the start of `input`, which is all that the exact path may
 /// look at too. `None` means that the exact path has to be asked: also when the
-/// input is shorter than [`MIN_LENGTH`], and when the head has more fields than
-/// `spans` has places or ends behind `u16::MAX`.
+/// input is shorter than [`MIN_LENGTH`], when the tier [has no index](has_index), and
+/// when the head has more fields than `spans` has places or ends behind `u16::MAX`.
 ///
 /// `key` must be empty. It is written only for a head that is returned.
 #[inline(always)]
@@ -214,8 +232,8 @@ impl<'a, L: PlainLine<'a>, const WIDE: bool> WithTier for ReadHead<'a, '_, L, WI
 
   #[inline(always)]
   fn call<S: Scanner>(self, scan: S) -> Answer<L> {
-    // Without vectors two masks for each block cost more than they save.
-    if scan.kind() == TierKind::Scalar {
+    // The kind is a constant here, so such a tier has none of the code below.
+    if !has_index(scan.kind()) {
       return Answer::Exact;
     }
     let input = self.input;
@@ -434,14 +452,8 @@ impl<'a> PlainLine<'a> for PlainRequestLine {
     if name != *b" HTTP/1." || target.first() != Some(&b'/') || method == b"CONNECT" {
       return None;
     }
-    // SSE2 has no byte shuffle, and its compares cost more than the exact path's
-    // table.
-    let is_plain = if scan.kind() == TierKind::Sse2 {
-      is_origin_fast_bytes(target)
-    } else {
-      let at = delimiter.wrapping_add(1);
-      run::<S, OriginForm>(scan, input, at, target.len()) == target.len()
-    };
+    let at = delimiter.wrapping_add(1);
+    let is_plain = run::<S, OriginForm>(scan, input, at, target.len()) == target.len();
     is_plain.then_some(Self {
       method_len: delimiter as u16,
       target_end: rest.len() as u16,
@@ -484,8 +496,7 @@ impl<'a> PlainLine<'a> for StatusLine<'a> {
 /// `reg-name` without a `%`, with or without a port.
 #[inline(always)]
 fn is_host_plain<S: Scanner>(scan: S, input: &[u8], key: &KeyFields) -> bool {
-  // SSE2: as for the target, the exact path's table is cheaper.
-  if key.host_count != 1 || scan.kind() == TierKind::Sse2 {
+  if key.host_count != 1 {
     return false;
   }
   let Some(span) = key.host else {

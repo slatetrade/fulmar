@@ -156,13 +156,13 @@ const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nServer: nginx\r\n\
   Content-Length: 48213\r\nCache-Control: public, max-age=60\r\nVary: Accept-Encoding\r\n\
   ETag: \"5f3a-61b2c3d4e5f60\"\r\nConnection: keep-alive\r\n\r\n<!doctype html>";
 
-/// The first pass reads these by itself, and every tier with vectors has one.
+/// The first pass reads these by itself, at every tier that has one.
 #[test]
 fn heads_from_the_field() {
   for head in [BROWSER_GET, UPGRADE_GET, CHUNKED_POST] {
     request(head);
     let best = Tier::current().kind();
-    if best != TierKind::Scalar {
+    if has_index(best) {
       assert_eq!(first_pass_on(head), FirstPass::Head, "{best:?}");
     }
   }
@@ -608,7 +608,7 @@ fn a_head_beyond_16_bits() {
         slots.spans_mut(),
         &mut KeyFields::default(),
       );
-      let end = (past == 0 && tier.kind() != TierKind::Scalar).then_some(most);
+      let end = (past == 0 && has_index(tier.kind())).then_some(most);
       assert_eq!(read.map(|head| head.end), end, "{tier:?}, {past} past");
     }
   }

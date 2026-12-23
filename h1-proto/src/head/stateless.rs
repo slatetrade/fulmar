@@ -45,7 +45,7 @@ use super::{
 };
 #[cfg(feature = "memspan")]
 use super::{
-  fields::{IndexedHead, MIN_LENGTH, PlainRequestLine, read_head},
+  fields::{IndexedHead, PlainRequestLine, index_tier, read_head},
   index::Positions,
 };
 use crate::{
@@ -883,8 +883,8 @@ pub fn parse_request_head_into<'a, 's, const N: usize>(
   options: ParseOptions,
 ) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
   #[cfg(feature = "memspan")]
-  if input.len() >= MIN_LENGTH {
-    return parse_request_head_indexed(memspan::Tier::current(), input, slots, options);
+  if let Some(tier) = index_tier(input) {
+    return parse_request_head_indexed(tier, input, slots, options);
   }
   parse_request_head_strict(input, slots, options)
 }
@@ -937,8 +937,8 @@ pub fn parse_response_head_into<'a, 's, const N: usize>(
   options: ParseOptions,
 ) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
   #[cfg(feature = "memspan")]
-  if input.len() >= MIN_LENGTH {
-    return parse_response_head_indexed(memspan::Tier::current(), input, slots, options);
+  if let Some(tier) = index_tier(input) {
+    return parse_response_head_indexed(tier, input, slots, options);
   }
   parse_response_head_strict(input, slots, options)
 }

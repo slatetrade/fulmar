@@ -5,7 +5,7 @@ use memspan::{Tier, TierKind};
 
 use super::{
   LineEnd,
-  fields::{FirstPass, MIN_LENGTH, PlainLine, PlainRequestLine, first_pass, read_head},
+  fields::{FirstPass, MIN_LENGTH, PlainLine, PlainRequestLine, first_pass, has_index, read_head},
   index::Positions,
   oracle,
   request_line::{RequestLine, Target, parse_request_line_body},
@@ -181,7 +181,7 @@ fn assert_scan_agrees<'a, L: PlainLine<'a>>(
   let first = first_pass::<L>(tier, bounded, &mut positions, spans);
   let mut key = KeyFields::default();
   let head = read_head::<L>(tier, bounded, &mut positions, spans, &mut key);
-  if is_valid && bounded.len() >= MIN_LENGTH && tier.kind() != TierKind::Scalar {
+  if is_valid && bounded.len() >= MIN_LENGTH && has_index(tier.kind()) {
     let end = head.as_ref().map(|head| head.end);
     let Some(block) = end.and_then(|end| bounded.get(..end)) else {
       panic!("{tier:?} leaves a valid head to the exact path: {bounded:?}");
@@ -217,11 +217,9 @@ fn assert_scan_agrees<'a, L: PlainLine<'a>>(
 
   let host = key.host.and_then(|span| span.value_in(block));
   let host = host.filter(|host| host.is_empty() || is_simple_host_authority(host));
-  // On SSE2 the exact path's table is cheaper, and the index leaves `Host` to it.
-  let looks_at_host = L::HAS_HOST && tier.kind() != TierKind::Sse2;
   assert_eq!(
     head.host_is_plain,
-    looks_at_host && key.host_count == 1 && host.is_some(),
+    L::HAS_HOST && key.host_count == 1 && host.is_some(),
     "{tier:?} on {block:?}"
   );
   assert!(host.is_none_or(host_value_is_valid));

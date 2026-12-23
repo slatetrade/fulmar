@@ -10,8 +10,9 @@
 ### Changed
 
 - **With the feature `memspan`, `parse_request_head_into` and `parse_response_head_into` find all lines
-  of a head at once,** from two bit masks for each 64 bytes, and take about half the time. What the
-  parsers accept, what they refuse, and the kind and offset of each error are as before.
+  of a head at once,** from two bit masks for each 64 bytes, and take about half the time. That holds on
+  AVX2, AVX-512, NEON and `simd128`, for inputs of 64 bytes and more; the others are read as before. What
+  the parsers accept, what they refuse, and the kind and offset of each error are as before.
 - **`HeaderSlots` has 1,024 bytes with `memspan`** at its default capacity, instead of 520, and is aligned
   to 64 bytes. A caller that keeps one for each connection pays for that.
 - **`HeaderField` keeps a name as bytes.** `name()` goes over them with each call, and a walk over
