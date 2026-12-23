@@ -1,0 +1,8 @@
+# An optimised build may look at the payload of a `Result` before its tag. The
+# answer does not depend on it, and memcheck reports the branch all the same.
+# `http-semantics` forbids unsafe code, so nothing unwritten can be read there.
+{
+   a Result's payload before its tag, http-semantics
+   Memcheck:Cond
+   fun:*parse_rejects_malformed_structured_field_syntax*
+}

@@ -924,7 +924,7 @@ jobs:
       # Why not possible: libtest's own thread handle shows as possibly lost.
       - name: Each gate-set crate's release test binaries under memcheck
         env:
-          MEMCHECK: valgrind --tool=memcheck --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes
+          MEMCHECK: valgrind --tool=memcheck --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes --suppressions=${{ github.workspace }}/ci/memcheck.supp
         run: |
           set -euo pipefail
           crates="$(cargo run -q -p xtask -- gate-crates)"
@@ -957,7 +957,7 @@ jobs:
       # loop's, character for character, so it proves the command the loop runs.
       - name: The canary-uninit canary under memcheck (MUST FAIL)
         env:
-          MEMCHECK: valgrind --tool=memcheck --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes
+          MEMCHECK: valgrind --tool=memcheck --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes --suppressions=${{ github.workspace }}/ci/memcheck.supp
         run: |
           set -euo pipefail
           log="$(mktemp)"
