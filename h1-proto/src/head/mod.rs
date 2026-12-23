@@ -24,6 +24,12 @@ use crate::error::{H1Error, MalformedDetail};
 // Their items stay `pub(crate)`, so this widens where a crate-internal name can
 // be reached, not what the crate publishes.
 pub(crate) mod encode;
+// The index-first reader. Nothing calls it yet, so a build that ships has none of
+// it: only the tests, the fuzz targets and the `index` door compile it.
+#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+pub(crate) mod fields;
+#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+pub(crate) mod index;
 // Test/fuzz differential oracle intentionally panics on scanner divergence.
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(fuzzing, allow(clippy::expect_used, clippy::panic))]

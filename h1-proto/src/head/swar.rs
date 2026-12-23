@@ -61,7 +61,7 @@ const TCHAR_LUT: [bool; 256] = build_tchar_lut!(
 /// Returns `true` iff `b` is a literal RFC 3986 `reg-name` byte
 /// (`unreserved / sub-delims`, excluding `%` so percent-encoded hosts fall
 /// back to the full validator).
-const fn is_reg_name_fast_byte(b: u8) -> bool {
+pub(super) const fn is_reg_name_fast_byte(b: u8) -> bool {
   b.is_ascii_alphanumeric()
     || matches!(
       b,
@@ -90,7 +90,7 @@ const fn is_reg_name_fast_byte(b: u8) -> bool {
 /// Every byte after the leading `/` of an origin-form request-target without
 /// `%` is valid iff every byte belongs to this set: bytes before the first `?`
 /// are `PATH` (a subset of `QUERY`), and the first `?` transitions to `QUERY`.
-const fn is_origin_fast_byte(b: u8) -> bool {
+pub(super) const fn is_origin_fast_byte(b: u8) -> bool {
   is_reg_name_fast_byte(b) || matches!(b, b':' | b'@' | b'/' | b'?')
 }
 

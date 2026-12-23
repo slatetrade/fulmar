@@ -38,6 +38,11 @@ use super::{
   validate_field_line,
   version::Version,
 };
+#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+use super::{
+  fields::{IndexedHead, PlainRequestLine, read_head},
+  index::Positions,
+};
 use crate::{
   connection::{
     CONNECT, SWITCHING_PROTOCOLS,
@@ -49,7 +54,10 @@ use crate::{
   },
   error::{H1Error, MalformedDetail},
   head::Target,
-  validate::{BodyFraming, has_close_option_key, validate_request_with, validate_response_with},
+  validate::{
+    BodyFraming, check_target_method, has_close_option_key, validate_request_with,
+    validate_response_with,
+  },
 };
 
 /// Largest head block representable in compact 16-bit [`HeaderSpan`] offsets.
@@ -69,7 +77,7 @@ pub(crate) struct HeaderSpan {
   /// Byte length of the field name.
   name_len: u16,
   /// Start offset of the OWS-trimmed field value within the head block.
-  value_start: u16,
+  pub(super) value_start: u16,
   /// Byte length of the OWS-trimmed field value.
   value_len: u16,
 }
@@ -103,7 +111,7 @@ impl HeaderSpan {
 
   /// Resolves the field name slice against `head`.
   #[inline]
-  fn name_in(self, head: &[u8]) -> Option<&[u8]> {
+  pub(super) fn name_in(self, head: &[u8]) -> Option<&[u8]> {
     let start = usize::from(self.name_start);
     let end = start.checked_add(usize::from(self.name_len))?;
     head.get(start..end)
@@ -111,7 +119,7 @@ impl HeaderSpan {
 
   /// Resolves the trimmed field value slice against `head`.
   #[inline]
-  fn value_in(self, head: &[u8]) -> Option<&[u8]> {
+  pub(super) fn value_in(self, head: &[u8]) -> Option<&[u8]> {
     let start = usize::from(self.value_start);
     let end = start.checked_add(usize::from(self.value_len))?;
     head.get(start..end)
@@ -534,6 +542,36 @@ pub(crate) fn matching_span_values<'a, 's, 'n>(
   }
 }
 
+/// The request line of a parsed head.
+#[derive(Copy, Clone)]
+enum KeptLine<'a> {
+  /// As its codec has read it.
+  Read(RequestLine<'a>),
+  /// As the index has proved it, and not yet text.
+  #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+  Plain(PlainRequestLine),
+}
+
+impl<'a> KeptLine<'a> {
+  const fn version(&self) -> Version {
+    match self {
+      Self::Read(line) => line.version,
+      #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+      Self::Plain(line) => line.version(),
+    }
+  }
+
+  /// The line, when its codec has read it. The rules about a method and its target
+  /// have nothing to say about any other.
+  const fn read(&self) -> Option<&RequestLine<'a>> {
+    match self {
+      Self::Read(line) => Some(line),
+      #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+      Self::Plain(_) => None,
+    }
+  }
+}
+
 /// Result of parsing an HTTP/1.1 request head with [`parse_request_head_into`].
 ///
 /// Borrows the wire input for `'a` and the populated span slice inside
@@ -543,7 +581,7 @@ pub(crate) fn matching_span_values<'a, 's, 'n>(
 pub struct ParsedRequestHead<'a, 's> {
   head: &'a [u8],
   consumed: usize,
-  request_line: RequestLine<'a>,
+  line: KeptLine<'a>,
   framing: BodyFraming,
   spans: &'s [HeaderSpan],
 }
@@ -558,10 +596,53 @@ impl<'a, 's> ParsedRequestHead<'a, 's> {
   }
 
   /// Parsed RFC 9112 §3 request-line.
+  ///
+  /// Its method and target are `&str`s, and each call may check them for UTF-8
+  /// again. [`method_bytes`](Self::method_bytes) and
+  /// [`target_bytes`](Self::target_bytes) do not.
   #[inline]
   #[must_use]
-  pub const fn request_line(&self) -> RequestLine<'a> {
-    self.request_line
+  pub fn request_line(&self) -> RequestLine<'a> {
+    match &self.line {
+      KeptLine::Read(line) => *line,
+      #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+      KeptLine::Plain(line) => line.text(self.head),
+    }
+  }
+
+  /// The method's bytes (RFC 9110 §9.1), a validated `token`.
+  #[inline]
+  #[must_use]
+  pub fn method_bytes(&self) -> &'a [u8] {
+    match &self.line {
+      KeptLine::Read(line) => line.method.as_bytes(),
+      #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+      KeptLine::Plain(line) => line.method(self.head),
+    }
+  }
+
+  /// The bytes of the request-target as the sender wrote it (RFC 9112 §3.2), in
+  /// whichever of its four forms.
+  #[inline]
+  #[must_use]
+  pub fn target_bytes(&self) -> &'a [u8] {
+    match &self.line {
+      KeptLine::Read(line) => match line.target {
+        Target::Origin { path_and_query } => path_and_query.as_bytes(),
+        Target::Absolute { uri } => uri.as_bytes(),
+        Target::Authority { host_port } => host_port.as_bytes(),
+        Target::Asterisk => b"*",
+      },
+      #[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+      KeptLine::Plain(line) => line.target(self.head),
+    }
+  }
+
+  /// The announced HTTP version.
+  #[inline]
+  #[must_use]
+  pub const fn version(&self) -> Version {
+    self.line.version()
   }
 
   /// RFC 9112 §6.3 body framing computed during head validation.
@@ -623,7 +704,7 @@ impl core::fmt::Debug for ParsedRequestHead<'_, '_> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("ParsedRequestHead")
       .field("consumed", &self.consumed)
-      .field("request_line", &self.request_line)
+      .field("request_line", &self.request_line())
       .field("framing", &self.framing)
       .field("header_count", &self.spans.len())
       .finish_non_exhaustive()
@@ -848,7 +929,10 @@ const fn rebase_error(err: H1Error, skip: usize) -> H1Error {
 /// When `max_lines == 0`, skips nothing so any leading CRLF is rejected as an
 /// empty start-line.
 #[inline]
-fn skip_leading_empty_lines_capped(input: &[u8], max_lines: usize) -> Result<usize, H1Error> {
+pub(super) fn skip_leading_empty_lines_capped(
+  input: &[u8],
+  max_lines: usize,
+) -> Result<usize, H1Error> {
   if input.first() != Some(&b'\r') || max_lines == 0 {
     return Ok(0);
   }
@@ -1137,6 +1221,10 @@ fn scan_head_strict<'a, const N: usize, const IS_RESPONSE: bool>(
 }
 
 /// Strict request-head implementation backing [`parse_request_head_into`].
+///
+/// Inlined by order. The index's fallback is a second caller, and a function with
+/// two callers stays a call, which every head of the public function would pay for.
+#[inline(always)]
 fn parse_request_head_strict<'a, 's, const N: usize>(
   input: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
@@ -1167,32 +1255,74 @@ fn parse_request_head_strict<'a, 's, const N: usize>(
   } else {
     parse_request_line_body(scanned.start_line_body).map_err(|err| rebase_error(err, skip))?
   };
-  let populated = slots.spans.get(..scanned.field_count).unwrap_or_default();
-  let (framing, _directives) = validate_request_with(
-    &request_line,
-    scanned.start_line_end,
+  let head = ReadBlock {
+    block: scanned.block,
+    start_line_end: scanned.start_line_end,
+    field_count: scanned.field_count,
+    host_is_plain: false,
+  };
+  finish_request_head(
+    head,
+    KeptLine::Read(request_line),
     &scanned.key,
-    |span| span.value_in(scanned.block),
-    || matching_span_values(scanned.block, populated, "transfer-encoding"),
-    || matching_span_values(scanned.block, populated, "content-length"),
+    slots,
+    skip,
+  )
+}
+
+/// A head block whose lines are all well formed, and whose field spans are in
+/// the slots.
+struct ReadBlock<'a> {
+  block: &'a [u8],
+  start_line_end: usize,
+  field_count: usize,
+  /// As in `validate_request_with`.
+  host_is_plain: bool,
+}
+
+/// The rules over a request as a whole, and the commit of its spans.
+#[inline(always)]
+fn finish_request_head<'a, 's, const N: usize>(
+  head: ReadBlock<'a>,
+  line: KeptLine<'a>,
+  key: &KeyFields,
+  slots: &'s mut HeaderSlots<N>,
+  skip: usize,
+) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
+  let block = head.block;
+  if let Some(line) = line.read() {
+    check_target_method(line).map_err(|err| rebase_error(err, skip))?;
+  }
+  let populated = slots.spans.get(..head.field_count).unwrap_or_default();
+  let (framing, _directives) = validate_request_with(
+    line.version(),
+    head.start_line_end,
+    key,
+    head.host_is_plain,
+    |span| span.value_in(block),
+    || matching_span_values(block, populated, "transfer-encoding"),
+    || matching_span_values(block, populated, "content-length"),
   )
   .map_err(|err| rebase_error(err, skip))?;
-  if request_line.method == CONNECT {
-    check_connect_request_head(&request_line, framing, &scanned.key)
-      .map_err(|err| rebase_error(err, skip))?;
+  if let Some(line) = line.read()
+    && line.method == CONNECT
+  {
+    check_connect_request_head(line, framing, key).map_err(|err| rebase_error(err, skip))?;
   }
 
-  slots.len = scanned.field_count;
+  slots.len = head.field_count;
   Ok(Some(ParsedRequestHead {
-    head: scanned.block,
-    consumed: skip.saturating_add(scanned.block.len()),
-    request_line,
+    head: block,
+    consumed: skip.saturating_add(block.len()),
+    line,
     framing,
     spans: slots.as_slice(),
   }))
 }
 
-/// Response-head implementation backing [`parse_response_head_into`].
+/// Response-head implementation backing [`parse_response_head_into`]. Inlined for
+/// the reason that [`parse_request_head_strict`] gives.
+#[inline(always)]
 fn parse_response_head_strict<'a, 's, const N: usize>(
   input: &'a [u8],
   slots: &'s mut HeaderSlots<N>,
@@ -1217,49 +1347,173 @@ fn parse_response_head_strict<'a, 's, const N: usize>(
   } else {
     parse_status_line_body(scanned.start_line_body)?
   };
+  let head = ReadBlock {
+    block: scanned.block,
+    start_line_end: scanned.start_line_end,
+    field_count: scanned.field_count,
+    host_is_plain: false,
+  };
+  finish_response_head(head, status_line, &scanned.key, slots, options)
+}
+
+/// The rules over a response as a whole, and the commit of its spans.
+#[inline(always)]
+fn finish_response_head<'a, 's, const N: usize>(
+  head: ReadBlock<'a>,
+  status_line: StatusLine<'a>,
+  key: &KeyFields,
+  slots: &'s mut HeaderSlots<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
+  let block = head.block;
   let (req_method_head, req_connect) = match options.response_context {
     ResponseContext::Ordinary => (false, false),
     ResponseContext::Head => (true, false),
     ResponseContext::Connect => (false, true),
   };
-  let populated = slots.spans.get(..scanned.field_count).unwrap_or_default();
+  let populated = slots.spans.get(..head.field_count).unwrap_or_default();
   let (framing, _directives) = validate_response_with(
     &status_line,
-    &scanned.key,
+    key,
     req_method_head,
     req_connect,
-    |span| span.value_in(scanned.block),
-    || matching_span_values(scanned.block, populated, "transfer-encoding"),
-    || matching_span_values(scanned.block, populated, "content-length"),
+    |span| span.value_in(block),
+    || matching_span_values(block, populated, "transfer-encoding"),
+    || matching_span_values(block, populated, "content-length"),
   )?;
   if status_line.code == SWITCHING_PROTOCOLS {
     if req_connect {
       return Err(H1Error::Framing(SWITCH_WAS_NEVER_OFFERED));
     }
-    if has_close_option_key(&scanned.key) {
+    if has_close_option_key(key) {
       return Err(H1Error::Framing(SWITCH_AFTER_CLOSE));
     }
-    if !names_a_protocol_with(
-      &scanned.key,
-      matching_span_values(scanned.block, populated, "upgrade"),
-    ) {
+    if !names_a_protocol_with(key, matching_span_values(block, populated, "upgrade")) {
       return Err(H1Error::Framing(SWITCH_NEEDS_BOTH_HALVES));
     }
-  } else if req_connect
-    && matches!(status_line.code, 200..=299)
-    && has_close_option_key(&scanned.key)
-  {
+  } else if req_connect && matches!(status_line.code, 200..=299) && has_close_option_key(key) {
     return Err(H1Error::Framing(SWITCH_AFTER_CLOSE));
   }
 
-  slots.len = scanned.field_count;
+  slots.len = head.field_count;
   Ok(Some(ParsedResponseHead {
-    head: scanned.block,
-    consumed: scanned.block.len(),
+    head: block,
+    consumed: block.len(),
     status_line,
     framing,
     spans: slots.as_slice(),
   }))
+}
+
+/// [`parse_request_head_into`] with the index in front of the exact path.
+/// `positions` is a scratch space that may hold anything.
+#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+pub(crate) fn parse_request_head_indexed<'a, 's, const N: usize>(
+  tier: memspan::Tier,
+  input: &'a [u8],
+  slots: &'s mut HeaderSlots<N>,
+  positions: &mut Positions,
+  options: ParseOptions,
+) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
+  slots.clear();
+  let skip = skip_leading_empty_lines_capped(input, options.leading_empty_lines)?;
+  let bounded = bounded_head(input.get(skip..).unwrap_or_default(), &options);
+  let mut key = KeyFields::default();
+  let spans = slots.spans.get_mut(..options.max_headers.min(N));
+  let spans = spans.unwrap_or_default();
+  let read = read_head::<PlainRequestLine>(tier, bounded, positions, spans, &mut key);
+  let Some((head, line)) = read.and_then(|head| ReadBlock::of_index(bounded, head)) else {
+    return parse_request_head_exactly(input, slots, options);
+  };
+  let line = match line {
+    Some(line) => KeptLine::Plain(line),
+    None => {
+      let body = head.start_line_body();
+      KeptLine::Read(parse_request_line_body(body).map_err(|err| rebase_error(err, skip))?)
+    }
+  };
+  finish_request_head(head, line, &key, slots, skip)
+}
+
+/// [`parse_response_head_into`] with the index in front of the exact path.
+/// `positions` is a scratch space that may hold anything.
+#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+pub(crate) fn parse_response_head_indexed<'a, 's, const N: usize>(
+  tier: memspan::Tier,
+  input: &'a [u8],
+  slots: &'s mut HeaderSlots<N>,
+  positions: &mut Positions,
+  options: ParseOptions,
+) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
+  slots.clear();
+  let bounded = bounded_head(input, &options);
+  let mut key = KeyFields::default();
+  let spans = slots.spans.get_mut(..options.max_headers.min(N));
+  let spans = spans.unwrap_or_default();
+  let read = read_head::<StatusLine<'a>>(tier, bounded, positions, spans, &mut key);
+  let Some((head, line)) = read.and_then(|head| ReadBlock::of_index(bounded, head)) else {
+    return parse_response_head_exactly(input, slots, options);
+  };
+  let line = match line {
+    Some(line) => line,
+    None => parse_status_line_body(head.start_line_body())?,
+  };
+  finish_response_head(head, line, &key, slots, options)
+}
+
+/// The exact path for a request that the index leaves to it. Out of line, so that
+/// its code and its stack frame stay out of the index's way.
+#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+#[cold]
+#[inline(never)]
+fn parse_request_head_exactly<'a, 's, const N: usize>(
+  input: &'a [u8],
+  slots: &'s mut HeaderSlots<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedRequestHead<'a, 's>>, H1Error> {
+  parse_request_head_strict(input, slots, options)
+}
+
+/// As [`parse_request_head_exactly`], for a response.
+#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+#[cold]
+#[inline(never)]
+fn parse_response_head_exactly<'a, 's, const N: usize>(
+  input: &'a [u8],
+  slots: &'s mut HeaderSlots<N>,
+  options: ParseOptions,
+) -> Result<Option<ParsedResponseHead<'a, 's>>, H1Error> {
+  parse_response_head_strict(input, slots, options)
+}
+
+/// What the exact path may look at of an input that starts with a head.
+#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+#[inline(always)]
+fn bounded_head<'a>(region: &'a [u8], options: &ParseOptions) -> &'a [u8] {
+  let limit = options.max_head_bytes.min(MAX_SLOT_HEAD_BYTES);
+  region.get(..limit).unwrap_or(region)
+}
+
+#[cfg(all(feature = "memspan", any(test, fuzzing, feature = "index")))]
+impl<'a> ReadBlock<'a> {
+  /// The block that the index has read at the start of `bounded`, and its start
+  /// line if the index has read that too.
+  #[inline(always)]
+  fn of_index<L>(bounded: &'a [u8], head: IndexedHead<L>) -> Option<(Self, Option<L>)> {
+    let block = Self {
+      block: bounded.get(..head.end)?,
+      start_line_end: head.start_line_end,
+      field_count: head.field_count,
+      host_is_plain: head.host_is_plain,
+    };
+    Some((block, head.line))
+  }
+
+  /// The start line without its CRLF.
+  fn start_line_body(&self) -> &'a [u8] {
+    let end = self.start_line_end.saturating_sub(2);
+    self.block.get(..end).unwrap_or_default()
+  }
 }
 
 #[cfg(test)]

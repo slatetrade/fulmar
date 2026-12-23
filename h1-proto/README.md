@@ -674,6 +674,10 @@ if let Some(head) = parse_request_head_into(wire, &mut slots, ParseOptions::stri
   that `Connection` applies, and return the computed `BodyFraming` from
   `head.framing()` without re-parsing. Every `HeaderField::name()` is a
   validated `&str` `token`.
+- **Bytes are free, and text costs a walk over them.** `name()` and
+  `request_line()` hand out `&str`, which each call may check for UTF-8 again. A
+  caller that only compares takes `name_bytes()`, `method_bytes()` and
+  `target_bytes()`.
 
 ### Stateless chunked body and trailer parsing
 

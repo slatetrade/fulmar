@@ -36,6 +36,10 @@ memspan = ["dep:memspan"]
 # feature rather than an unconditional `#[doc(hidden)] pub` so the crate's real
 # public surface does not grow a module that only a test crate reaches.
 differential = []
+# Internal: compiles the index-first head reader, which nothing in the crate calls
+# yet, and exposes it to the benchmarks and to `tests/no_panic.rs`. Doc-hidden and
+# exempt from semver. It goes when the public head parsers take the index.
+index = ["memspan"]
 # Internal: exposes leaf hot paths for `tests/no_panic.rs`. Implies `std`.
 test-no-panic = ["std"]
 # Internal, and MUST-FAIL by design: adds one `#[no_panic]` shim to

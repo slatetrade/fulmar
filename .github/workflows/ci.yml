@@ -265,7 +265,7 @@ jobs:
       - run: cargo hack test -p uri-proto --each-feature
       - run: cargo hack build -p h1-proto --each-feature
       - run: cargo hack test -p h1-proto --each-feature
-      - run: cargo hack test -p h1-proto --feature-powerset --exclude-features default,differential,test-no-panic,test-no-panic-lie
+      - run: cargo hack test -p h1-proto --feature-powerset --exclude-features default,differential,index,test-no-panic,test-no-panic-lie
       - run: cargo hack build -p h2-proto --each-feature
       - run: cargo hack test -p h2-proto --each-feature
       - run: cargo hack build -p h3-proto --each-feature
