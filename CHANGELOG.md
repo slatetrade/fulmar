@@ -371,6 +371,17 @@ Sans-I/O JSON-RPC 2.0 wire primitives across `no_std`, `alloc`, and `std`, also 
   `decode_http_response`, `decode_notification_reply`, `Reply`, `ResponseError`, `BatchBuilder`,
   `Ticket`, `Correlator`, `Correlated`, `CallError`, and `BatchReplyError`.
 
+## `h2-proto` — HTTP/2 without I/O
+
+The HTTP/2 protocol core of the workspace, for clients and servers. It owns no sockets, clocks or runtime: the caller feeds it the bytes it received and writes out the bytes it returns. It has no `unsafe`, and runs on `no_std` with or without an allocator.
+
+### Added
+
+- **`Connection<Client>` and `Connection<Server>`:** streams, flow control, `SETTINGS`, `PING` and two-phase `GOAWAY` (RFC 9113), with Extended `CONNECT` (RFC 8441) and `PRIORITY_UPDATE` (RFC 9218).
+- **HPACK** (RFC 7541) and the RFC 9113 §8 checks on every header section, sent or received.
+- **Limits** on what a peer can make it hold or do (`Limits`): header lists, `CONTINUATION` frames, queued replies, stream errors.
+- **Storage tiers:** `std`, `alloc`, `no-atomic`, or caller-provided buffers with no allocator.
+
 ## `h3-proto` — GOAWAY and graceful shutdown, request resets and cancels, and a QPACK integer overflow
 
 A peer's GOAWAY frame was skipped unread, an endpoint had no way to send one, and
