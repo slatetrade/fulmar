@@ -44,8 +44,8 @@ fn stateless_response(input: &[u8], slots: &mut Slots) -> usize {
 
 /// What a driver takes from the first item of a head.
 macro_rules! read_head {
-  ($connection:expr, $input:expr, $line:pat => $sum:expr) => {{
-    let mut items = $connection.handle($input);
+  ($items:expr, $line:pat => $sum:expr) => {{
+    let mut items = $items;
     match items.next() {
       Ok(Some(Item::Head {
         view, line: $line, ..
@@ -59,12 +59,22 @@ macro_rules! read_head {
 
 #[inline(never)]
 fn connection_request(input: &[u8], connection: &mut Connection<Server, General>) -> usize {
-  read_head!(connection, input, StartLine::Request(line) => line.method.len())
+  read_head!(connection.handle(input), StartLine::Request(line) => line.method.len())
+}
+
+#[inline(never)]
+fn connection_request_into(
+  input: &[u8],
+  slots: &mut Slots,
+  connection: &mut Connection<Server, General>,
+) -> usize {
+  let items = connection.handle_into(input, slots);
+  read_head!(items, StartLine::Request(line) => line.method.len())
 }
 
 #[inline(never)]
 fn connection_response(input: &[u8], connection: &mut Connection<Client, General>) -> usize {
-  read_head!(connection, input, StartLine::Status(line) => usize::from(line.code))
+  read_head!(connection.handle(input), StartLine::Status(line) => usize::from(line.code))
 }
 
 /// Writes 16 bytes in two halves and copies them whole. The script has to find that.
@@ -99,6 +109,9 @@ fn main() {
       "stateless_request" => stateless_request(request, &mut slots),
       "stateless_response" => stateless_response(response, &mut slots),
       "connection_request" => connection_request(request, &mut Connection::new()),
+      "connection_request_into" => {
+        connection_request_into(request, &mut slots, &mut Connection::new())
+      }
       "connection_response" => connection_response(response, &mut waiting_client()),
       "canary" => canary(&mut [0; 2], black_box(&mut [0; 2]), n),
       _ => panic!("no such case: {case:?}"),

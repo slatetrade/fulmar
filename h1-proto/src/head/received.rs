@@ -6,13 +6,17 @@
 
 #[cfg(feature = "memspan")]
 use super::{
-  fields::{PlainLine, PlainRequestLine, index_tier, read_head_without_spans},
+  fields::{
+    IndexedHead, NoRoom, PlainLine, PlainRequestLine, index_tier, read_head_if_room,
+    read_head_without_spans,
+  },
   index::Positions,
   scan::MAX_HEAD_BYTES,
 };
 use super::{
   request_line::{RequestLine, Target, parse_request_line_body},
   scan::{scan_head, scan_head_from_buffer},
+  stateless::HeaderSpan,
   status_line::{StatusLine, parse_status_line_body},
   version::Version,
   view::HeadView,
@@ -22,6 +26,33 @@ use crate::{
   event::StartLine,
   validate::{BodyFraming, HeadDirectives, validate_request, validate_request_head},
 };
+
+/// Room for the places of a head's fields that a driver has lent, or none. The heads of
+/// one offer share it.
+pub(crate) struct FieldTable<'a> {
+  /// What no head has taken yet.
+  pub(super) spans: &'a mut [HeaderSpan],
+  /// Scratch space for the index.
+  #[cfg(feature = "memspan")]
+  pub(super) positions: Option<&'a mut Positions>,
+}
+
+impl<'a> FieldTable<'a> {
+  /// No room: a walk over the fields of a head goes over the head itself.
+  pub(crate) const fn none() -> Self {
+    Self {
+      spans: &mut [],
+      #[cfg(feature = "memspan")]
+      positions: None,
+    }
+  }
+
+  /// Takes the places of a head with `count` fields, which its reader has written at the
+  /// front. `None` if they had not enough room, which then stays for the next head.
+  fn take(&mut self, count: usize) -> Option<&'a mut [HeaderSpan]> {
+    self.spans.split_off_mut(..count)
+  }
+}
 
 /// The start line of one kind of message.
 pub(crate) trait FirstLine<'a>: Copy {
@@ -145,12 +176,16 @@ impl<'a, L: FirstLine<'a>> Received<'a, L> {
   /// Reads the head at the start of `input`, or says `false` while that has not all
   /// arrived. What it refuses, and the order of the errors, are those of
   /// [`scan_head_from_buffer`], and then of the start line's codec.
-  pub(crate) fn read(&mut self, input: &'a [u8]) -> Result<bool, H1Error> {
-    if !self.read_by_index(input) {
-      let Some((_, view)) = scan_head_from_buffer(input)? else {
+  pub(crate) fn read(
+    &mut self,
+    input: &'a [u8],
+    table: &mut FieldTable<'a>,
+  ) -> Result<bool, H1Error> {
+    if !self.read_by_index(input, table) {
+      let Some((_, view)) = scan_head_from_buffer(input, table.spans)? else {
         return Ok(false);
       };
-      self.set_scanned(view);
+      self.set_scanned(view, table);
     }
     self.read_line()?;
     Ok(true)
@@ -159,17 +194,33 @@ impl<'a, L: FirstLine<'a>> Received<'a, L> {
   /// Reads the head that `block` is, as [`find_head_end`](super::scan::find_head_end)
   /// has measured it. What it refuses, a block with more behind its head among it, is
   /// what [`scan_head`] and then the start line's codec refuse.
-  pub(crate) fn read_block(&mut self, block: &'a [u8]) -> Result<(), H1Error> {
-    if !self.read_by_index(block) || self.view.block().len() != block.len() {
-      self.set_scanned(scan_head(block)?);
+  pub(crate) fn read_block(
+    &mut self,
+    block: &'a [u8],
+    table: &mut FieldTable<'a>,
+  ) -> Result<(), H1Error> {
+    if !self.read_by_index(block, table) || self.view.block().len() != block.len() {
+      let view = scan_head(block, table.spans)?;
+      self.set_scanned(view, table);
     }
     self.read_line()
   }
 
-  const fn set_scanned(&mut self, view: HeadView<'a>) {
+  fn set_scanned(&mut self, view: HeadView<'a>, table: &mut FieldTable<'a>) {
     self.view = view;
     self.is_plain = false;
     self.host_is_plain = false;
+    self.set_spans(table);
+  }
+
+  /// Gives the view the places of its fields, which its reader has just written, if all
+  /// had room.
+  fn set_spans(&mut self, table: &mut FieldTable<'a>) {
+    if let Some(spans) = table.take(self.view.field_count()) {
+      self.view.set_spans(spans);
+    }
+    #[cfg(any(test, fuzzing))]
+    super::oracle::assert_table_agrees(&self.view);
   }
 
   /// Reads the start line by its codec, unless the index has read it.
@@ -183,11 +234,11 @@ impl<'a, L: FirstLine<'a>> Received<'a, L> {
   /// Reads the head at the start of `input` by the index, if that can read it on this
   /// CPU. It leaves a start line without the plain form to [`read_line`](Self::read_line).
   #[cfg(feature = "memspan")]
-  fn read_by_index(&mut self, input: &'a [u8]) -> bool {
+  fn read_by_index(&mut self, input: &'a [u8], table: &mut FieldTable<'a>) -> bool {
     let Some(tier) = index_tier(input) else {
       return false;
     };
-    let is_read = self.read_at(tier, input);
+    let is_read = self.read_at(tier, input, table);
     #[cfg(any(test, fuzzing))]
     if is_read {
       super::index_oracle::assert_received_agrees(self, input);
@@ -197,25 +248,86 @@ impl<'a, L: FirstLine<'a>> Received<'a, L> {
 
   /// A build without `memspan` has no index.
   #[cfg(not(feature = "memspan"))]
-  const fn read_by_index(&mut self, _: &'a [u8]) -> bool {
+  const fn read_by_index(&mut self, _: &'a [u8], _: &mut FieldTable<'a>) -> bool {
     false
   }
 
   /// As [`read_by_index`](Self::read_by_index), at this tier, and for a head that
   /// nothing has been read into yet.
   ///
+  /// A table with too few places costs at most one pass over the head more than none, and
+  /// never changes what is read.
+  #[cfg(feature = "memspan")]
+  #[inline(always)]
+  pub(super) fn read_at(
+    &mut self,
+    tier: memspan::Tier,
+    input: &'a [u8],
+    table: &mut FieldTable<'a>,
+  ) -> bool {
+    if table.spans.is_empty() {
+      self.read_without_places::<false>(tier, input)
+    } else {
+      self.read_with_places(tier, input, table)
+    }
+  }
+
+  /// As [`read_at`](Self::read_at), with places in the table. Where they are too few, the
+  /// pass that has found this out comes again without them.
+  ///
+  /// A function of its own, so that a driver who lends nothing pays for the question
+  /// alone.
+  #[cfg(feature = "memspan")]
+  #[inline(never)]
+  fn read_with_places(
+    &mut self,
+    tier: memspan::Tier,
+    input: &'a [u8],
+    table: &mut FieldTable<'a>,
+  ) -> bool {
+    let Some(positions) = &mut table.positions else {
+      return self.read_without_places::<false>(tier, input);
+    };
+    let bounded = input.get(..MAX_HEAD_BYTES).unwrap_or(input);
+    let key = self.view.key_fields_mut();
+    let read = match read_head_if_room::<L::Plain>(tier, bounded, positions, table.spans, key) {
+      Ok(read) => read,
+      Err(NoRoom { is_wide: true }) => return self.read_without_places::<true>(tier, input),
+      Err(NoRoom { is_wide: false }) => return self.read_without_places::<false>(tier, input),
+    };
+    let is_read = self.set_indexed(read, bounded);
+    if is_read {
+      self.set_spans(table);
+    }
+    is_read
+  }
+
+  /// As [`read_at`](Self::read_at), without a table. `WIDE` is that of
+  /// [`read_head_without_spans`].
+  ///
   /// Out of line, because it needs half a kilobyte of stack. A connection keeps no
   /// room for the positions: it would have to hold it while it is idle too.
   #[cfg(feature = "memspan")]
   #[inline(never)]
-  pub(super) fn read_at(&mut self, tier: memspan::Tier, input: &'a [u8]) -> bool {
+  fn read_without_places<const WIDE: bool>(
+    &mut self,
+    tier: memspan::Tier,
+    input: &'a [u8],
+  ) -> bool {
     let bounded = input.get(..MAX_HEAD_BYTES).unwrap_or(input);
     let key = self.view.key_fields_mut();
-    let read = read_head_without_spans::<L::Plain>(tier, bounded, &mut Positions::new(), key);
+    let read = read_head_without_spans::<L::Plain, WIDE>(tier, bounded, &mut Positions::new(), key);
+    self.set_indexed(read, bounded)
+  }
+
+  /// Takes what the index has read at the start of `input`, if it has read a head.
+  #[cfg(feature = "memspan")]
+  #[inline(always)]
+  fn set_indexed(&mut self, read: Option<IndexedHead<L::Plain>>, input: &'a [u8]) -> bool {
     let Some(head) = read else {
       return false;
     };
-    let Some(block) = bounded.get(..head.end) else {
+    let Some(block) = input.get(..head.end) else {
       return false;
     };
     let start_line_end = head.start_line_end as u32;

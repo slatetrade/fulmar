@@ -1,5 +1,18 @@
 # UNRELEASED
 
+## `h1-proto` — a driver keeps where the fields of a head are
+
+### Added
+
+- **`Connection::handle_into`** takes a `HeaderSlots` beside the input, and notes there where each field
+  of a head is. `HeadView::headers`, `header` and `header_all` then look into these notes instead of
+  walking over the head, and answer the same. To read a request of 110 bytes and walk over its fields
+  takes 24 to 33% less time, and a browser's request with three lookups 55 to 64%.
+
+### Changed
+
+- `HeadView` and `FieldsIter` are two words larger.
+
 ## `h1-proto` — a connection indexes a head before it reads it
 
 ### Changed

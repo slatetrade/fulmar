@@ -747,7 +747,6 @@ h1_proto::head::view::FieldsIter
 h1_proto::head::view::FieldsIter.at
 h1_proto::head::view::FieldsIter.head
 h1_proto::head::view::FieldsIter::fmt
-h1_proto::head::view::FieldsIter::new
 h1_proto::head::view::HeadView
 h1_proto::head::view::HeadView.exchange
 h1_proto::head::view::HeadView.field_count
