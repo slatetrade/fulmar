@@ -45,6 +45,8 @@ LIMITS = {
     "connection_request_into": 1,
     "connection_request_into short": 1,
     "connection_response": 0,
+    # That one, and the state of the body's decoder, which the head's end has just written.
+    "connection_items": 4,
 }
 
 # A store further back than this many instructions is taken to be in the cache.

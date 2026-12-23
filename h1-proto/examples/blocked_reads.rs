@@ -16,6 +16,9 @@ const REQUEST: &[u8] = b"GET /v1/health HTTP/1.1\r\nHost: api.example.com\r\n\
 const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
   Content-Length: 2\r\nConnection: keep-alive\r\n\r\n";
 
+const WITH_BODY: &[u8] = b"POST /v1/items HTTP/1.1\r\nHost: api.example.com\r\n\
+  Content-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
+
 /// Too short for the index, so that the exact path reads it.
 const SHORT: &[u8] = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nAccept: */*\r\n\r\n";
 
@@ -80,6 +83,20 @@ fn connection_response(input: &[u8], connection: &mut Connection<Client, General
   read_head!(connection.handle(input), StartLine::Status(line) => usize::from(line.code))
 }
 
+/// Every item of a request: its head, its body, and that it is complete.
+#[inline(never)]
+fn connection_items(input: &[u8], connection: &mut Connection<Server, General>) -> usize {
+  let mut items = connection.handle(input);
+  let mut read = 0;
+  while let Ok(Some(item)) = items.next() {
+    read += match item {
+      Item::BodyChunk { data, .. } => data.len(),
+      _ => 1,
+    };
+  }
+  read
+}
+
 /// Writes 16 bytes in two halves and copies them whole. The script has to find that.
 #[inline(never)]
 fn canary(halves: &mut [u64; 2], copy: &mut [u64; 2], value: u64) -> usize {
@@ -121,6 +138,7 @@ fn main() {
         connection_request_into(request, &mut slots, &mut Connection::new())
       }
       "connection_response" => connection_response(response, &mut waiting_client()),
+      "connection_items" => connection_items(black_box(WITH_BODY), &mut Connection::new()),
       "canary" => canary(&mut [0; 2], black_box(&mut [0; 2]), n),
       _ => panic!("no such case: {case:?}"),
     };

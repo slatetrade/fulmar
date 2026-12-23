@@ -117,20 +117,6 @@ const RESPONSE_WITHOUT_REQUEST: &str = "response bytes with no outstanding reque
 /// to bodiless whatever that response's own fields say.
 const HEAD: &str = "HEAD";
 
-/// What one step of the pump produced.
-///
-/// The three answers the loop needs, and they are not the same as
-/// `Option`: "nothing this time, ask me again" is progress that produced no item
-/// (a chunk-size line read, a re-arm taken), while "nothing more" ends the call.
-enum Step<'a> {
-  /// An item, with the bytes it covers already committed.
-  Yield(Item<'a>),
-  /// Internal progress; the loop runs another step.
-  Again,
-  /// No further item can come out of these bytes.
-  Stop,
-}
-
 /// The next inbound item, or `Ok(None)` when the fed bytes yield no more.
 ///
 /// The body of [`Items::next`], which is where its contract is documented.
@@ -161,18 +147,17 @@ pub(crate) fn pump<'a>(it: &mut Items<'a, '_>) -> Result<Option<Item<'a>>, Error
     // falling into a catch-all: no arm binds a field, so this reads the
     // discriminant of `*it.recv` without holding a borrow across the call —
     // each step still takes `&mut Items` of its own.
-    let step = match *it.recv {
-      RecvState::AwaitingRearm => rearm(it),
-      RecvState::Body { .. } => body(it)?,
-      // A head never asks for another turn, and it is long: so it goes straight to
-      // where the driver takes it from.
+    //
+    // An item goes straight from the step that makes it to where the driver takes it
+    // from. Each has room for a head, so to move one costs the same whatever it says.
+    match *it.recv {
+      RecvState::AwaitingRearm => {
+        if !rearm(it) {
+          return no_more_input(it);
+        }
+      }
+      RecvState::Body { .. } => return body(it),
       RecvState::Idle => return head(it),
-    };
-
-    match step {
-      Step::Yield(item) => return Ok(Some(item)),
-      Step::Again => {}
-      Step::Stop => return no_more_input(it),
     }
   }
 }
@@ -308,14 +293,15 @@ fn truncated(it: &mut Items<'_, '_>, error: H1Error) -> Error {
 }
 
 /// The inbound side of an exchange is through: re-arm if the outbound side is
-/// too, and otherwise hold everything after it (RFC 9112 §9.3.2).
+/// too, and otherwise hold everything after it (RFC 9112 §9.3.2). Says whether the
+/// next message may be read.
 ///
 /// The gate is re-evaluated on entry rather than assumed. Both completion points
 /// take the re-arm the moment they happen — the `Finished` item below, and the
 /// send side's own completion — so this normally finds it unchanged and stops;
 /// asking again costs nothing and keeps the pump self-correcting rather than
 /// dependent on having been told.
-fn rearm<'a>(it: &mut Items<'a, '_>) -> Step<'a> {
+fn rearm(it: &mut Items<'_, '_>) -> bool {
   settle(
     it.recv,
     it.exchange,
@@ -324,14 +310,10 @@ fn rearm<'a>(it: &mut Items<'a, '_>) -> Step<'a> {
     it.lifecycle,
     it.pending_cr,
   );
-  if matches!(*it.recv, RecvState::AwaitingRearm) {
-    // Still owed: the next message's bytes stay the driver's until the reply is
-    // written. Reading more cannot change that, which is what
-    // `is_awaiting_send` tells the driver.
-    Step::Stop
-  } else {
-    Step::Again
-  }
+  // Still owed: the next message's bytes stay the driver's until the reply is
+  // written. Reading more cannot change that, which is what `is_awaiting_send`
+  // tells the driver.
+  !matches!(*it.recv, RecvState::AwaitingRearm)
 }
 
 /// Reads the head of the next message, or reports that it has not all arrived. This is
@@ -950,12 +932,13 @@ fn peer_close_effects(it: &mut Items<'_, '_>, head_is_the_whole_message: bool) {
   }
 }
 
-/// Feeds the body decoder and turns its answer into an item.
-fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
+/// Feeds the body decoder and turns its answer into an item. This is the [`pump`]'s
+/// whole answer.
+fn body<'a>(it: &mut Items<'a, '_>) -> Result<Option<Item<'a>>, Error> {
   // The exchange is set before the body state is ever entered; without one there
   // is no id to name items with, so there is nothing to hand out.
   let Some(exchange) = *it.exchange else {
-    return Ok(Step::Stop);
+    return no_more_input(it);
   };
   let input = it.input();
 
@@ -972,7 +955,7 @@ fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
       ..
     } if *owed => {
       *owed = false;
-      return Ok(Step::Yield(Item::ExpectOther {
+      return Ok(Some(Item::ExpectOther {
         exchange: exchange.id,
       }));
     }
@@ -982,12 +965,12 @@ fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
       // RFC 9110 §10.1.1: stated before any body octet, because the point of the
       // expectation is that the body has not been sent yet.
       *owed = false;
-      return Ok(Step::Yield(Item::ExpectContinue {
+      return Ok(Some(Item::ExpectContinue {
         exchange: exchange.id,
       }));
     }
     RecvState::Body { decoder, .. } => decoder.feed_item(input, it.consumed),
-    RecvState::Idle | RecvState::AwaitingRearm => return Ok(Step::Stop),
+    RecvState::Idle | RecvState::AwaitingRearm => return no_more_input(it),
   };
   let produced = match fed {
     Ok(produced) => produced,
@@ -1000,16 +983,16 @@ fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
     }
   };
 
-  Ok(match produced {
-    Some(BodyItem::Data(data)) => Step::Yield(Item::BodyChunk {
+  match produced {
+    Some(BodyItem::Data(data)) => Ok(Some(Item::BodyChunk {
       exchange: exchange.id,
       data,
-    }),
-    Some(BodyItem::TrailerField { name, value }) => Step::Yield(Item::Trailer {
+    })),
+    Some(BodyItem::TrailerField { name, value }) => Ok(Some(Item::Trailer {
       exchange: exchange.id,
       name,
       value,
-    }),
+    })),
     Some(BodyItem::Finished) => {
       *it.recv = RecvState::AwaitingRearm;
       // RFC 9112 §9.2's barrier: this offer completed an exchange and may still
@@ -1024,12 +1007,12 @@ fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
         it.lifecycle,
         it.pending_cr,
       );
-      Step::Yield(Item::ExchangeComplete {
+      Ok(Some(Item::ExchangeComplete {
         exchange: exchange.id,
-      })
+      }))
     }
-    None => Step::Stop,
-  })
+    None => no_more_input(it),
+  }
 }
 
 /// Takes the connection through a body refusal and returns the refusal to hand
