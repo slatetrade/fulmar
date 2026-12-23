@@ -1,0 +1,8 @@
+[workspace]
+
+[package]
+name = "bench-common"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Shared timing, allocation counting, host detection, fixtures, and JSON output for fulmar ecosystem benchmarks."

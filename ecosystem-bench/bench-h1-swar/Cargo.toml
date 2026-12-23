@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "bench-h1-swar"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Isolated pure-SWAR h1-proto benchmark harness (zero memspan feature unification)."
+
+[dependencies]
+bench-common = { path = "../bench-common" }
+h1-proto = { path = "../../h1-proto", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
