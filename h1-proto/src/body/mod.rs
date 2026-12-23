@@ -32,6 +32,12 @@ pub(crate) mod chunked;
 // `pub(crate)` for the same reason the head's codecs are: the connection state
 // machine, which lives outside this module, is what frames an outbound body.
 pub(crate) mod encode;
+mod stateless;
+
+pub use stateless::{
+  ChunkSlice, LastChunk, ParsedChunk, ParsedChunkSize, ParsedChunkTrailers, parse_chunk,
+  parse_chunk_data_end, parse_chunk_size, parse_chunk_trailers_into,
+};
 
 /// Bytes of `chunk-ext` (RFC 9112 §7.1.1) a single chunk-size line may carry.
 ///
