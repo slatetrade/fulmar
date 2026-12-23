@@ -318,10 +318,6 @@ h1_proto::connection::inbound::ResponseHead
 h1_proto::connection::inbound::ResponseHead::Message
 h1_proto::connection::inbound::ResponseHead::Switch
 h1_proto::connection::inbound::SWITCH_AFTER_CLOSE
-h1_proto::connection::inbound::Step
-h1_proto::connection::inbound::Step::Again
-h1_proto::connection::inbound::Step::Stop
-h1_proto::connection::inbound::Step::Yield
 h1_proto::connection::inbound::body
 h1_proto::connection::inbound::client_head
 h1_proto::connection::inbound::commit_head

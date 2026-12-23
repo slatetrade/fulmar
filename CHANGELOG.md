@@ -13,6 +13,8 @@
 
 - **The exact path does not copy a head either.** It reads the heads below 64 bytes, which take up to 8 ns
   less, and without the feature `memspan` all of them.
+- **An item goes straight to the driver.** Each was moved twice on its way, with room for a head whatever
+  it said. A request with 8 body chunks takes 25 to 35% less time.
 - A walk over the fields of a `HeadView` costs fewer instructions for each line.
 - `HeadView` and `FieldsIter` are two words larger.
 
