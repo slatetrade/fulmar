@@ -23,7 +23,7 @@
 //! scanning the copy, so the wire is still read once.
 
 use super::{
-  name_text,
+  ascii_text,
   request_line::{RequestLine, parse_request_line_body},
   scan::{FieldSpan, KeyFields},
   stateless::{HeaderSpan, MatchingSlotHeaders, matching_span_values},
@@ -434,12 +434,12 @@ impl<'a> Iterator for FieldsIter<'a> {
     if !self.spans.is_empty() {
       let span = self.spans.get(self.at)?;
       self.at = self.at.wrapping_add(1);
-      let name = name_text(span.name_in(self.head)?)?;
+      let name = ascii_text(span.name_in(self.head)?)?;
       return Some((name, span.value_in(self.head)?));
     }
     let rest = self.head.get(self.at..)?;
     let (name_bytes, raw_value, end) = split_validated_field_line(rest)?;
-    let name = name_text(name_bytes)?;
+    let name = ascii_text(name_bytes)?;
     self.at = self.at.wrapping_add(end);
     Some((name, trim_ows_fast(raw_value)))
   }

@@ -10,7 +10,7 @@ use http_semantics::uri::{Uri, validate};
 #[cfg(any(test, feature = "test-no-panic"))]
 use super::{StartLine, strip_crlf};
 use super::{
-  malformed, split_before_sp,
+  ascii_text, malformed, split_before_sp,
   swar::{first_non_token_byte, is_origin_fast_bytes, is_token_fast},
   version::{Version, parse_version},
 };
@@ -238,7 +238,7 @@ fn split_ascii_method<'a, const N: usize>(
 ) -> Option<(&'a str, &'a [u8])> {
   let rest = body.strip_prefix(prefix)?;
   let method_bytes = body.get(..N.wrapping_sub(1))?;
-  let method = core::str::from_utf8(method_bytes).ok()?;
+  let method = ascii_text(method_bytes)?;
   Some((method, rest))
 }
 
@@ -274,10 +274,7 @@ fn split_common_method(body: &[u8]) -> Option<(&str, &[u8])> {
 pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1Error> {
   if body == b"GET / HTTP/1.1"
     && let (Some(method_bytes), Some(slash)) = (body.get(..3), body.get(4..5))
-    && let (Ok(method), Ok(path_and_query)) = (
-      core::str::from_utf8(method_bytes),
-      core::str::from_utf8(slash),
-    )
+    && let (Some(method), Some(path_and_query)) = (ascii_text(method_bytes), ascii_text(slash))
   {
     return Ok(RequestLine {
       method,
@@ -300,7 +297,7 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
 
   if after_method == b"/ HTTP/1.1"
     && let Some(slash) = after_method.get(..1)
-    && let Ok(path_and_query) = core::str::from_utf8(slash)
+    && let Some(path_and_query) = ascii_text(slash)
   {
     return Ok(RequestLine {
       method,
@@ -310,7 +307,7 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
   }
   if let Some(target_bytes) = after_method.strip_suffix(b" HTTP/1.1")
     && is_origin_fast_bytes(target_bytes)
-    && let Ok(path_and_query) = core::str::from_utf8(target_bytes)
+    && let Some(path_and_query) = ascii_text(target_bytes)
   {
     return Ok(RequestLine {
       method,
@@ -320,7 +317,7 @@ pub(crate) fn parse_request_line_body(body: &[u8]) -> Result<RequestLine<'_>, H1
   }
   if after_method == b"/ HTTP/1.0"
     && let Some(slash) = after_method.get(..1)
-    && let Ok(path_and_query) = core::str::from_utf8(slash)
+    && let Some(path_and_query) = ascii_text(slash)
   {
     return Ok(RequestLine {
       method,
@@ -360,7 +357,7 @@ pub(super) fn parse_method(bytes: &[u8]) -> Result<&str, H1Error> {
   if matches!(
     bytes,
     b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" | b"CONNECT"
-  ) && let Ok(method) = core::str::from_utf8(bytes)
+  ) && let Some(method) = ascii_text(bytes)
   {
     return Ok(method);
   }
