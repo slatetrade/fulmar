@@ -33,7 +33,7 @@
 use core::iter::FusedIterator;
 
 use super::{
-  malformed, name_text,
+  ascii_text, malformed,
   received::FieldTable,
   request_line::{RequestLine, parse_request_line_body},
   scan::{
@@ -463,7 +463,7 @@ impl<'a> HeaderField<'a> {
   #[inline]
   #[must_use]
   pub fn name(&self) -> &'a str {
-    name_text(self.name).unwrap_or_default()
+    ascii_text(self.name).unwrap_or_default()
   }
 
   /// OWS-trimmed field value bytes (RFC 9110 §5.5).
