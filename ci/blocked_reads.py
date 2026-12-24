@@ -35,8 +35,8 @@ import sys
 # head below 64 bytes, which the exact path reads.
 LIMITS = {
     "stateless_request": 0,
-    # What the stateless parser's own scanner has read comes back through memory.
-    "stateless_request short": 7,
+    # The request line, which its codec gives back through memory.
+    "stateless_request short": 3,
     "stateless_response": 0,
     # Four answers of the validation, each a byte, that are tested as one number. Only
     # branches depend on them.

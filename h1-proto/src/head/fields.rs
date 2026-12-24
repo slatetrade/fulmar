@@ -17,7 +17,7 @@ use memspan::{Class, ClassSpec, Scanner, Tier, TierKind, WithTier};
 use super::{
   index::{FieldContent, Index, Positions, Printable, class, index, may_end},
   request_line::{RequestLine, Target},
-  scan::{FieldSpan, INBOUND_KEY_FIELDS, KeyFields, MAX_HEADERS, record_key_field},
+  scan::{FieldSpan, HeadExtent, INBOUND_KEY_FIELDS, KeyFields, MAX_HEADERS, record_key_field},
   stateless::HeaderSpan,
   status_line::StatusLine,
   swar::{is_origin_fast_byte, is_reg_name_fast_byte},
@@ -286,8 +286,7 @@ struct ReadHead<'a, 'o, L, const WIDE: bool, const SPANS: bool> {
 /// `ci/blocked_reads.py` finds such loads.
 #[derive(Copy, Clone)]
 struct Answer {
-  /// In 16 bits each, from the lowest on, where the head ends, where its start line
-  /// ends, and how many fields it has. Above them stand the flags.
+  /// The [`HeadExtent`], and above it the flags.
   head: u64,
   /// What [`PlainLine::read`] has given, with the flag [`HAS_LINE`](Self::HAS_LINE).
   line: u64,
@@ -335,10 +334,8 @@ impl Answer {
   /// A head that ends at `end`, which the positions of 16 bits bound.
   #[inline(always)]
   fn of_head(end: usize, lines: &Lines, line: Option<u64>, host_is_plain: bool) -> Self {
-    let mut head = Self::IS_HEAD
-      | end as u64
-      | (lines.start_line_end as u64).wrapping_shl(16)
-      | (lines.field_count as u64).wrapping_shl(32);
+    let extent = HeadExtent::new(end, lines.start_line_end, lines.field_count);
+    let mut head = Self::IS_HEAD | extent.0;
     if line.is_some() {
       head |= Self::HAS_LINE;
     }
@@ -367,14 +364,14 @@ impl Answer {
     if self.head & Self::IS_HEAD == 0 {
       return None;
     }
-    let part = |shift: u32| usize::from(self.head.wrapping_shr(shift) as u16);
-    let start_line_end = part(16);
+    let extent = HeadExtent(self.head);
+    let start_line_end = extent.start_line_end();
     let has_line = self.head & Self::HAS_LINE != 0;
     Some(IndexedHead {
       line: has_line.then(|| L::of_bits(self.line, input, start_line_end)),
       start_line_end,
-      end: part(0),
-      field_count: part(32),
+      end: extent.end(),
+      field_count: extent.field_count(),
       host_is_plain: self.head & Self::HOST_IS_PLAIN != 0,
     })
   }

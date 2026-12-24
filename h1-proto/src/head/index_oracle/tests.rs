@@ -12,7 +12,7 @@
 //! skips them as long as none of its tiers has an index.
 
 use super::{
-  super::scan::{MAX_HEAD_BYTES, MAX_LEADING_EMPTY_LINES, by_value::scan_head},
+  super::scan::{MAX_HEAD_BYTES, MAX_LEADING_EMPTY_LINES},
   *,
 };
 
@@ -197,18 +197,6 @@ fn a_connection_reads_by_the_index() {
   check::<StatusLine<'_>>(
     b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1256\r\n\r\n",
   );
-}
-
-/// The index stops behind the first head of a block, and the scanner refuses the rest.
-#[test]
-fn a_measured_head_is_the_whole_block() {
-  let head = b"GET / HTTP/1.1\r\nHost: www.example.com\r\nAccept: text/html\r\n\r\n";
-  let block = join(&[head, head]);
-  let refused = Received::<RequestLine<'_>>::empty()
-    .read_block(&block, &mut FieldTable::none())
-    .err();
-  assert!(refused.is_some());
-  assert_eq!(refused, scan_head(&block).err());
 }
 
 /// A table that is one place too short gives what no table gives, and costs one pass more.

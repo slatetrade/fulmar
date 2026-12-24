@@ -14,8 +14,9 @@ use super::{
   scan::MAX_HEAD_BYTES,
 };
 use super::{
+  malformed,
   request_line::{RequestLine, Target, parse_request_line_body},
-  scan::{scan_head, scan_head_from_buffer},
+  scan::{HeadLimits, scan_head},
   stateless::HeaderSpan,
   status_line::{StatusLine, parse_status_line_body},
   version::Version,
@@ -174,17 +175,28 @@ impl<'a, L: FirstLine<'a>> Received<'a, L> {
   }
 
   /// Reads the head at the start of `input`, or says `false` while that has not all
-  /// arrived. What it refuses, and the order of the errors, are those of
-  /// [`scan_head_from_buffer`], and then of the start line's codec.
+  /// arrived. What it refuses, and the order of the errors, are those of [`scan_head`],
+  /// and then of the start line's codec.
+  // By order, because it has two callers, and a call costs each head 30 instructions.
+  #[inline(always)]
   pub(crate) fn read(
     &mut self,
     input: &'a [u8],
     table: &mut FieldTable<'a>,
   ) -> Result<bool, H1Error> {
     if !self.read_by_index(input, table) {
-      if !scan_head_from_buffer(input, table.spans, &mut self.view)? {
+      let key = self.view.key_fields_mut();
+      let scanned = scan_head(input, HeadLimits::CONNECTION, table.spans, key)?;
+      let Some(head) = scanned else {
         return Ok(false);
-      }
+      };
+      let Some(block) = input.get(..head.end()) else {
+        return Ok(false);
+      };
+      let start_line_end = head.start_line_end() as u32;
+      self
+        .view
+        .set_block(block, start_line_end, head.field_count());
       self.set_spans(table);
     }
     self.read_line()?;
@@ -192,23 +204,23 @@ impl<'a, L: FirstLine<'a>> Received<'a, L> {
   }
 
   /// Reads the head that `block` is, as [`find_head_end`](super::scan::find_head_end)
-  /// has measured it. What it refuses, a block with more behind its head among it, is
-  /// what [`scan_head`] and then the start line's codec refuse.
+  /// has measured it. A block that is anything else is refused.
   pub(crate) fn read_block(
     &mut self,
     block: &'a [u8],
     table: &mut FieldTable<'a>,
   ) -> Result<(), H1Error> {
-    if self.read_by_index(block, table) {
-      if self.view.block().len() == block.len() {
-        return self.read_line();
-      }
-      // More stands behind that head. The scanner refuses this.
-      *self = Self::empty();
+    if !self.read(block, table)? {
+      return Err(malformed(
+        block.len(),
+        "head does not end with an empty line",
+      ));
     }
-    scan_head(block, table.spans, &mut self.view)?;
-    self.set_spans(table);
-    self.read_line()
+    let end = self.view.block().len();
+    if end != block.len() {
+      return Err(malformed(end, "trailing bytes after the head"));
+    }
+    Ok(())
   }
 
   /// Gives the view the places of its fields, which its reader has just written, if all
@@ -362,6 +374,43 @@ impl<'a> Received<'a, RequestLine<'a>> {
       validate_request_head(self.line.version, &self.view, self.host_is_plain)
     } else {
       validate_request(&self.line, &self.view)
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  // RFC 9112 §2.1: a head ends with its empty line. Who hands over a measured block says
+  // that this is its last byte.
+  #[test]
+  fn a_measured_block_is_one_whole_head() {
+    let read = |block: &[u8]| {
+      let mut head = Received::<RequestLine<'_>>::empty();
+      head.read_block(block, &mut FieldTable::none())
+    };
+    // One that the exact path reads on every tier, and one that is long enough for the
+    // index.
+    let heads: [&[u8]; 2] = [
+      b"GET / HTTP/1.1\r\nHost: h\r\n\r\nGET",
+      b"GET / HTTP/1.1\r\nHost: www.example.com\r\nAccept: text/html, text/plain\r\n\r\nGET",
+    ];
+    for longer in heads {
+      let head = &longer[..longer.len() - 3];
+      let unfinished = &head[..head.len() - 2];
+      assert_eq!(read(head), Ok(()));
+      assert_eq!(
+        read(unfinished),
+        Err(malformed(
+          unfinished.len(),
+          "head does not end with an empty line"
+        ))
+      );
+      assert_eq!(
+        read(longer),
+        Err(malformed(head.len(), "trailing bytes after the head"))
+      );
     }
   }
 }

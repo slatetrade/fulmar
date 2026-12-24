@@ -4,7 +4,7 @@
 
 use super::{
   Field, LineEnd, malformed,
-  scan::{BARE_CR_OR_LF, FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS},
+  scan::{BARE_CR_OR_LF, FieldSpan, HeadLimits, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS},
   stateless::{
     HeaderSlots, HeaderSpan, ParseOptions, parse_request_head_strict, parse_response_head_strict,
   },
@@ -401,10 +401,9 @@ const fn rebase_oracle_err(err: H1Error, skip: usize) -> H1Error {
   }
 }
 
-/// Compares the new head scanners (`find_head_end`, `scan_head`,
-/// `scan_head_from_buffer`, and the exact paths of `parse_request_head_into` and
-/// `parse_response_head_into`) against the frozen `ea08a85` scalar oracle for
-/// verdict, error kind, byte offset, fields, and head end.
+/// Compares `find_head_end`, the exact scanner `scan_head`, and the exact paths of
+/// `parse_request_head_into` and `parse_response_head_into` against the frozen
+/// `ea08a85` scalar oracle for verdict, error kind, byte offset, fields, and head end.
 pub(crate) fn assert_scanner_matches_oracle(
   input: &[u8],
   splits: &[usize],
@@ -412,23 +411,7 @@ pub(crate) fn assert_scanner_matches_oracle(
   max_headers: usize,
   leading_empty_lines: usize,
 ) {
-  // 1) Direct complete-block `scan_head` parity (including trailing-bytes,
-  // missing-empty-line, bare CR/LF, and cap errors).
-  let direct_oracle = scan_head(input);
-  let (mut direct_view, mut direct_places) = (HeadView::empty(), NO_PLACES);
-  let direct_new = super::scan::scan_head(input, &mut direct_places, &mut direct_view);
-  match (&direct_new, &direct_oracle) {
-    (Ok(()), Ok(exp_view)) => {
-      assert_views_eq(input, &direct_view, exp_view);
-      assert_places_agree(&direct_view, &direct_places);
-    }
-    (Err(got_err), Err(exp_err)) => assert_eq!(got_err, exp_err),
-    _ => {
-      panic!("direct scan_head mismatch on {input:?}: new={direct_new:?}, oracle={direct_oracle:?}")
-    }
-  }
-
-  // 2) Two-step `find_head_end` + `scan_head` AND fused `scan_head_from_buffer`.
+  // 1) `find_head_end`, and `scan_head` over the whole input and over the measured head.
   let oracle_end = find_head_end(input, 0);
   let new_end = super::scan::find_head_end(input, 0);
   assert_eq!(
@@ -456,45 +439,47 @@ pub(crate) fn assert_scanner_matches_oracle(
     }
   }
 
-  let (mut f_view, mut fused_places) = (HeadView::empty(), NO_PLACES);
-  let fused_new = super::scan::scan_head_from_buffer(input, &mut fused_places, &mut f_view);
+  let (mut key, mut places) = (KeyFields::default(), NO_PLACES);
+  let scanned = super::scan::scan_head(input, HeadLimits::CONNECTION, &mut places, &mut key);
   match oracle_end {
     Ok(None) => {
       assert!(
-        matches!(fused_new, Ok(false)),
-        "expected fused Ok(false), got {fused_new:?}"
+        matches!(scanned, Ok(None)),
+        "expected Ok(None) on {input:?}, got {scanned:?}"
       );
     }
     Err(ref exp_err) => {
       assert_eq!(
-        fused_new.as_ref().err(),
+        scanned.as_ref().err(),
         Some(exp_err),
-        "fused error mismatch on {input:?}"
+        "error mismatch on {input:?}"
       );
     }
     Ok(Some(end)) => {
       let block = input.get(..end).unwrap_or_default();
       let o_scan = scan_head(block);
       let n_scan = super::scan::by_value::scan_head(block);
-      match (&n_scan, &o_scan, &fused_new) {
-        (Ok(n_view), Ok(o_view), Ok(true)) => {
-          assert_eq!(f_view.block().len(), end);
+      match (&n_scan, &o_scan, &scanned) {
+        (Ok(n_view), Ok(o_view), Ok(Some(head))) => {
+          assert_eq!(head.end(), end);
+          let start_line_end = head.start_line_end() as u32;
+          let view = HeadView::new(block, start_line_end, head.field_count(), key, None);
           assert_views_eq(block, n_view, o_view);
-          assert_views_eq(block, &f_view, o_view);
-          assert_places_agree(&f_view, &fused_places);
+          assert_views_eq(block, &view, o_view);
+          assert_places_agree(&view, &places);
         }
         (Err(n_err), Err(o_err), Err(f_err)) => {
           assert_eq!(n_err, o_err);
           assert_eq!(f_err, o_err);
         }
         _ => panic!(
-          "two-step / fused scan mismatch at end={end}: two_step={n_scan:?}, fused={fused_new:?}, oracle={o_scan:?}"
+          "scan mismatch at end={end}: block={n_scan:?}, input={scanned:?}, oracle={o_scan:?}"
         ),
       }
     }
   }
 
-  // 3) Stateless strict request and response scanner parity under configured
+  // 2) Stateless strict request and response scanner parity under configured
   // caps (clamped to `u16::MAX` and `MAX_HEADERS` slot capacity, matching
   // `ParseOptions::with_max_head_bytes` and `HeaderSlots<MAX_HEADERS>`).
   let opts = ParseOptions::strict()
@@ -575,7 +560,7 @@ pub(crate) fn assert_scanner_matches_oracle(
     }
   }
 
-  // 4) The index-first reader against the exact paths and against this oracle, on
+  // 3) The index-first reader against the exact paths and against this oracle, on
   // every tier.
   #[cfg(feature = "memspan")]
   super::index_oracle::assert_index_agrees(input, opts);
