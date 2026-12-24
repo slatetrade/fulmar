@@ -456,8 +456,9 @@ fn refuse_field_line(
 ///
 /// The places of the fields go into `spans`, of as many as it has room for. `key` must be
 /// empty. After any answer but a head both are of no use.
-// With `memspan` this only chooses a tier, and the scanner stands behind that.
-#[cfg_attr(feature = "memspan", inline(always))]
+// On x86-64 this only chooses a tier, and the scanner stands behind that. Elsewhere it is
+// the scanner itself. Inlined, that would be in the way of the heads that the index reads.
+#[cfg_attr(all(feature = "memspan", target_arch = "x86_64"), inline(always))]
 pub(crate) fn scan_head(
   input: &[u8],
   limits: HeadLimits,
