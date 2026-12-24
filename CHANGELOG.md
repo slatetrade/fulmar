@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `h1-proto` — one exact scanner for all heads
+
+### Changed
+
+- **What the index leaves is read by one scanner,** in a connection as in the stateless parsers, instead of
+  by three. What they accept, what they refuse, and the kind and offset of each error are as before. With
+  `memspan` a head below 64 bytes takes 4 to 13 ns less.
+
 ## `h1-proto` — a driver keeps where the fields of a head are
 
 ### Added
