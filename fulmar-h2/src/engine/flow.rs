@@ -960,7 +960,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     let Some(slot) = self.streams.get_mut(stream) else {
       return;
     };
-    if slot.is_dead() {
+    if slot.is_dead() || slot.is_complete() {
       return;
     }
     slot.set_flag(FLAG_USER_RESET, true);
