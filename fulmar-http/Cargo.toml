@@ -18,6 +18,7 @@ publish = false
 default = ["tokio"]
 tokio = ["agnostic-net/tokio", "agnostic-lite/tokio", "fulmar-net/tokio", "fulmar-h1/tokio"]
 smol = ["agnostic-net/smol", "agnostic-lite/smol", "fulmar-net/smol", "fulmar-h1/smol"]
+blocking = ["fulmar-h1/blocking", "fulmar-net/blocking"]
 # TLS, with the crypto provider aws-lc-rs or ring. With both on, the default
 # configurations choose aws-lc-rs.
 tls = ["tls-aws-lc-rs"]

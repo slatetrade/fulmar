@@ -22,6 +22,10 @@
   )
 )]
 
+/// Blocking HTTP/1.1 client for programs without an async runtime.
+#[cfg(feature = "blocking")]
+#[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
+pub mod blocking;
 mod client;
 #[cfg(feature = "decompress")]
 mod decode;

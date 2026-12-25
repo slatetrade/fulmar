@@ -5,7 +5,7 @@
 
 use fulmar_proto::{
   Body, BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, Limit, Limits, Method,
-  Response, RetryClass,
+  Response, ResponseHead, RetryClass,
 };
 use http_semantics::coding::{
   Coding, DecompressError, DecompressLimits, Decompressor, PartialContentPolicy, ResponseAction,
@@ -31,37 +31,62 @@ pub(crate) fn decompress_limits(limits: &Limits) -> DecompressLimits {
     .with_max_expansion_ratio(max_ratio)
 }
 
-/// Wraps `response` in a streaming decoder when [`ResponseCodingPlan`] selects
-/// [`ResponseAction::Decode`], stripping `content-encoding` and `content-length`.
-///
-/// Any other action or planning error returns `response` untouched with its original fields.
-pub(crate) fn maybe_decode(response: Response, method: &Method, limits: &Limits) -> Response {
+/// Plans response decompression and strips `content-encoding` and `content-length` when decoding.
+fn plan_decode(
+  head: &mut ResponseHead,
+  method: &Method,
+  limits: &Limits,
+) -> Option<(Coding, DecompressLimits)> {
   let limits = decompress_limits(limits);
   let plan = ResponseCodingPlan::plan(
     method.as_str(),
-    response.status().code(),
-    response.fields().get_all("content-encoding"),
+    head.status().code(),
+    head.fields().get_all("content-encoding"),
     PartialContentPolicy::PreserveEncoded,
     &limits,
-  );
-  let Ok(plan) = plan else {
-    return response;
-  };
+  )
+  .ok()?;
   let ResponseAction::Decode(stack) = plan.action() else {
-    return response;
+    return None;
   };
-  let Some(&coding) = stack.decode_order().first() else {
-    return response;
-  };
-
-  let (mut head, body, info) = response.into_parts();
+  let &coding = stack.decode_order().first()?;
   if plan.should_strip_content_encoding() {
     head.fields_mut().remove("content-encoding");
   }
   if plan.should_strip_content_length() {
     head.fields_mut().remove("content-length");
   }
+  Some((coding, limits))
+}
+
+/// Wraps `response` in a streaming decoder when [`ResponseCodingPlan`] selects
+/// [`ResponseAction::Decode`], stripping `content-encoding` and `content-length`.
+///
+/// Any other action or planning error returns `response` untouched with its original fields.
+pub(crate) fn maybe_decode(response: Response, method: &Method, limits: &Limits) -> Response {
+  let (mut head, body, info) = response.into_parts();
+  let Some((coding, limits)) = plan_decode(&mut head, method, limits) else {
+    return Response::from_parts(head, body, info);
+  };
   let decoded = Body::from_source(build_decode_source(body, coding, limits));
+  Response::from_parts(head, decoded, info)
+}
+
+/// Blocking counterpart of [`maybe_decode`], driving the same [`Decoder`] over a
+/// [`fulmar_h1::blocking::BodyReader`].
+#[cfg(feature = "blocking")]
+pub(crate) fn maybe_decode_blocking(
+  response: Response<fulmar_h1::blocking::BodyReader>,
+  method: &Method,
+  limits: &Limits,
+) -> Response<fulmar_h1::blocking::BodyReader> {
+  let (mut head, body, info) = response.into_parts();
+  let Some((coding, limits)) = plan_decode(&mut head, method, limits) else {
+    return Response::from_parts(head, body, info);
+  };
+  let decoded = fulmar_h1::blocking::BodyReader::__from_source(Box::new(DecodeBodyStream::new(
+    body, coding, limits,
+  )));
   Response::from_parts(head, decoded, info)
 }
 
@@ -352,6 +377,95 @@ impl DirectRead for DecodeSource {
         }
       }
     }
+  }
+}
+
+/// Thin blocking `fulmar_h1::blocking::__private::BodyStream` layer over [`Decoder`].
+#[cfg(feature = "blocking")]
+struct DecodeBodyStream {
+  inner: Option<fulmar_h1::blocking::BodyReader>,
+  trailers: Option<Fields>,
+  decoder: Decoder,
+}
+
+#[cfg(feature = "blocking")]
+impl DecodeBodyStream {
+  fn new(inner: fulmar_h1::blocking::BodyReader, coding: Coding, limits: DecompressLimits) -> Self {
+    Self {
+      inner: Some(inner),
+      trailers: None,
+      decoder: Decoder::new(coding, limits),
+    }
+  }
+
+  fn pull_inner(&mut self) -> Result<(), Error> {
+    let Some(inner) = self.inner.as_mut() else {
+      self.decoder.mark_eof();
+      return Ok(());
+    };
+    let mut chunk_buf = Vec::new();
+    if chunk_buf.try_reserve_exact(16 * 1024).is_err() {
+      self.inner = None;
+      return Err(Error::new(ErrorKind::Internal, RetryClass::Unknown));
+    }
+    chunk_buf.resize(16 * 1024, 0);
+    match inner.__read_error(&mut chunk_buf) {
+      Ok(0) => {
+        self.trailers = inner.trailers();
+        self.inner = None;
+        self.decoder.mark_eof();
+        Ok(())
+      }
+      Ok(n) => {
+        chunk_buf.truncate(n);
+        self.decoder.push_input(Bytes::from(chunk_buf));
+        Ok(())
+      }
+      Err(err) => {
+        self.inner = None;
+        Err(err)
+      }
+    }
+  }
+}
+
+#[cfg(feature = "blocking")]
+impl fulmar_h1::blocking::__private::BodyStream for DecodeBodyStream {
+  fn read_bytes(&mut self, into: &mut [u8]) -> Result<usize, Error> {
+    if into.is_empty() {
+      return Ok(0);
+    }
+    loop {
+      if self.decoder.is_finished() {
+        return Ok(0);
+      }
+      if self.decoder.needs_input() {
+        self.pull_inner()?;
+      }
+      match self.decoder.decode(into) {
+        Ok(DecodeStep::Written(n)) => return Ok(n),
+        Ok(DecodeStep::NeedInput) => {}
+        Ok(DecodeStep::Done) => return Ok(0),
+        Err(err) => {
+          self.inner = None;
+          return Err(err);
+        }
+      }
+    }
+  }
+
+  fn length(&self) -> BodyLength {
+    BodyLength::Unknown
+  }
+
+  fn trailers(&mut self) -> Option<Fields> {
+    self.trailers.take()
+  }
+
+  fn complete(self: Box<Self>) {}
+
+  fn abandon(mut self: Box<Self>) {
+    self.inner = None;
   }
 }
 
