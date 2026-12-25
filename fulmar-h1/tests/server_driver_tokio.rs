@@ -544,8 +544,11 @@ async fn a_drop_at_every_pending() {
     let (req, resp) = ex.into_parts();
     let mut body = req.into_body();
     let mut got = Vec::new();
-    let first = body.data().await.unwrap().unwrap();
-    got.extend_from_slice(&first);
+    while got.len() < 5 {
+      let piece = body.data().await.unwrap().unwrap();
+      got.extend_from_slice(&piece);
+    }
+    assert_eq!(got, b"hello");
     // Cancel `data()` while pending, then cancel `read()` while pending.
     {
       let fut = pin!(body.data());
@@ -642,7 +645,7 @@ async fn a_drop_at_every_pending() {
           }
           // 1: streamed body respond dropped at poll `drop_after_polls`
           1 => {
-            let src = AlwaysReadySource::new(512, 64, BodyLength::Unknown, b'b');
+            let src = AlwaysReadySource::new(100 * 1024, 8 * 1024, BodyLength::Unknown, b'b');
             let fut = pin!(
               resp
                 .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
@@ -695,7 +698,7 @@ async fn a_drop_at_every_pending() {
             let mut w = resp
               .start(
                 Response::new(StatusCode::OK).map_body(|_| ()),
-                BodyLength::Exact(64),
+                BodyLength::Unknown,
               )
               .await
               .unwrap();
@@ -761,7 +764,7 @@ async fn a_drop_at_every_pending() {
           // Either whole 200 (if finished within k polls) or cut (never looks whole).
           if let Some(ans) = final_ans {
             assert_eq!(ans.status(), 200);
-            assert_eq!(ans.body().len(), 512);
+            assert_eq!(ans.body().len(), 100 * 1024);
           }
         }
         (2, _) | (3, _) => {
@@ -1293,6 +1296,7 @@ async fn peer_closed_hears() {
         total += n;
       }
       pc.await;
+      assert_eq!(body.read(&mut buf).await.unwrap(), 0);
     }
     resp.respond(Response::new(StatusCode::OK)).await.unwrap();
     assert_eq!(caller.answer(false).await.unwrap().status(), 200);
@@ -1355,8 +1359,10 @@ async fn a_client_that_sends_first() {
 
       // Queue a 200,000-byte known response, poll once, and drop the future.
       let ans_body = vec![b'A'; 200_000];
-      let fut = pin!(resp1.respond(Response::new(StatusCode::OK).with_body(ans_body)));
-      let _ = poll_n_times(fut, 1).await;
+      {
+        let fut = pin!(resp1.respond(Response::new(StatusCode::OK).with_body(ans_body)));
+        let _ = poll_n_times(fut, 1).await;
+      }
 
       // Sleep 10 ms so the loop is asleep too, then drop the remaining 60,000-byte body.
       tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2418,23 +2424,28 @@ async fn upgrade_switches_or_gives_back() {
     let (client, server) = link(19_008, Plan::new().with_buffer(8));
     let mut caller = Caller::new(client);
     let mut conn = boxed_server(server, &ServerOptions::new());
-    caller
-      .send(
-        b"GET /drop-after HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\n\r\n",
-      )
-      .await
-      .unwrap();
+    let client_task = tokio::spawn(async move {
+      caller
+        .send(
+          b"GET /drop-after HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+      assert!(caller.answer(false).await.is_none());
+    });
     let ex = conn.next_request().await.unwrap().unwrap();
     let (_req, resp) = ex.into_parts();
     let up = Response::new(StatusCode::SWITCHING_PROTOCOLS)
       .with_field("upgrade", "demo/1")
       .unwrap()
       .map_body(|_| ());
-    let fut = pin!(resp.upgrade(up));
-    assert!(poll_n_times(fut, 1).await.is_err());
+    {
+      let fut = pin!(resp.upgrade(up));
+      assert!(poll_n_times(fut, 1).await.is_err());
+    }
     // Dropped after 101 was queued -> socket closes immediately with incomplete 101.
     assert!(conn.next_request().await.unwrap().is_none());
-    assert!(caller.answer(false).await.is_none());
+    client_task.await.unwrap();
   }
 
   // 8. Socket fails while 101 waits -> no responder comes back (`into_responder().is_none()`).
@@ -2445,26 +2456,28 @@ async fn upgrade_switches_or_gives_back() {
     );
     let mut caller = Caller::new(client);
     let mut conn = boxed_server(server, &ServerOptions::new());
-    caller
-      .send(b"GET /fail-101 HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\n\r\n")
-      .await
-      .unwrap();
+    let client_task = tokio::spawn(async move {
+      caller
+        .send(
+          b"GET /fail-101 HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+      assert!(caller.answer(false).await.is_none());
+    });
     let ex = conn.next_request().await.unwrap().unwrap();
     let (_req, resp) = ex.into_parts();
     let up = Response::new(StatusCode::SWITCHING_PROTOCOLS)
       .with_field("upgrade", "demo/1")
       .unwrap()
       .map_body(|_| ());
-    let server_task = tokio::spawn(async move {
-      let err = resp.upgrade(up).await.unwrap_err();
-      assert!(
-        err.into_responder().is_none(),
-        "no responder may come back once 101 failed mid-write"
-      );
-    });
-    let _ = caller.answer(false).await;
-    server_task.await.unwrap();
+    let err = resp.upgrade(up).await.unwrap_err();
+    assert!(
+      err.into_responder().is_none(),
+      "no responder may come back once 101 failed mid-write"
+    );
     assert!(conn.next_request().await.unwrap().is_none());
+    client_task.await.unwrap();
   }
 }
 
@@ -2514,8 +2527,10 @@ async fn drive_with_finishes_what_was_left() {
 
   conn
     .drive_with(async move {
-      let fut = pin!(resp1.respond(Response::new(StatusCode::OK).with_body(vec![b'x'; 32_768])));
-      let _ = poll_n_times(fut, 1).await;
+      {
+        let fut = pin!(resp1.respond(Response::new(StatusCode::OK).with_body(vec![b'x'; 32_768])));
+        let _ = poll_n_times(fut, 1).await;
+      }
       drop(req1);
       // Work for 10 seconds (> 2s idle timeout!).
       tokio::time::sleep(Duration::from_secs(10)).await;

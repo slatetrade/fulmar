@@ -43,7 +43,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for LoopSlotGuard<'_, T, C> {
   fn drop(&mut self) {
     let taken = {
       let _core = sync::lock(&self.link.core);
-      self.link.fan.slot(Party::Loop).take()
+      self.link.fan().slot(Party::Loop).take()
     };
     drop(taken);
   }
@@ -61,7 +61,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for WriterSlotGuard<'_, T, C> {
     let taken = {
       let core = sync::lock(&self.link.core);
       if core.exchange_no == self.exchange_no {
-        self.link.fan.slot(Party::Writer).take()
+        self.link.fan().slot(Party::Writer).take()
       } else {
         None
       }
@@ -83,11 +83,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for PeerClosedGuard<'_, T, C> {
     if !self.active {
       return;
     }
+    self.link.fan().set_peer_closed_waiting(false);
     let taken = {
       let mut core = sync::lock(&self.link.core);
       if core.exchange_no == self.exchange_no {
         core.peer_closed_waiter = false;
-        self.link.fan.slot(Party::Writer).take()
+        self.link.fan().slot(Party::Writer).take()
       } else {
         None
       }
@@ -428,15 +429,17 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
     let faults = self.link.faults;
 
     poll_fn(|cx| {
+      if !guard.active {
+        self.link.fan().set_peer_closed_waiting(true);
+        guard.active = true;
+      }
       self.link.poll_party(Party::Writer, cx, |core, waker| {
         if core.exchange_no != self.exchange_no {
+          self.link.fan().set_peer_closed_waiting(false);
           guard.active = false;
           return (Some(()), None, false);
         }
-        if !guard.active {
-          core.peer_closed_waiter = true;
-          guard.active = true;
-        }
+        core.peer_closed_waiter = true;
         let (out, drop_io, wake_self) = core.pump(
           Party::Writer,
           waker,
@@ -448,6 +451,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
           PumpOutcome::Pending => None,
           _ => {
             core.peer_closed_waiter = false;
+            self.link.fan().set_peer_closed_waiting(false);
             guard.active = false;
             Some(())
           }

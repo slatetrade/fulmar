@@ -304,6 +304,7 @@ pub async fn run_against_hyper<N: Net>() {
         .method("POST")
         .uri("/chunked")
         .header("host", "example.com")
+        .header("trailer", "x-req-tr")
         .body(chunked_body)
         .unwrap();
       let res = sender.send_request(req).await.expect("hyper chunked");
