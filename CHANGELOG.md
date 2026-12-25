@@ -5,16 +5,17 @@
 ### Added
 
 - **`H2<N>`, `Never`, and `tcp_options()`** behind the `net` feature: implements
-  `fulmar_net::Protocol` for `ClientPool` (`Exclusive = Never`, `Shared = ClientConnection`,
-  `only_exclusive = false`), offering `h2` alone by ALPN on `https` origins (RFC 9113 §3.3),
-  rejecting non-`h2` negotiations and `at_most < Version::H2` with `ErrorKind::OtherVersion` and
-  `RetryClass::Unprocessed`, adopting pre-negotiated streams via `H2::adopt` on `N::Runtime`, and
-  providing `tcp_options()` (`TCP_NODELAY` and 128 KiB `TCP_NOTSENT_LOWAT`).
+  `fulmar_net::Protocol` for `ClientPool` (`Exclusive` as `Never`, `Shared` as
+  `ClientConnection`, `only_exclusive` false), offering `h2` alone by ALPN on `https` origins
+  (RFC 9113 §3.3), rejecting non-`h2` negotiations and `at_most < Version::H2` with
+  `ErrorKind::OtherVersion` and `RetryClass::Unprocessed`, adopting pre-negotiated streams via
+  `H2::adopt` on `N::Runtime`, and providing `tcp_options()` (`TCP_NODELAY` and 128 KiB
+  `TCP_NOTSENT_LOWAT`).
 - **TLS feature forwarding:** forwarded `fulmar-net`'s `tls`, `tls-aws-lc-rs`, `tls-ring`, and
   `platform-roots` features weakly so the engine-only default build gains no async, network, or TLS
   dependencies.
-- **Pooled client example and verification:** added `examples/pooled.rs` (`required-features =
-  ["tokio"]`), `Plan::with_stop_and_eof` and `Plan::with_write_error` in `tests/http-sim`, and
+- **Pooled client example and verification:** added `examples/pooled.rs` (requiring the `tokio`
+  feature), `Plan::with_stop_and_eof` and `Plan::with_write_error` in `tests/http-sim`, and
   integration suites covering `ClientPool` lifecycle over `http-sim`, loopback TLS/prior-knowledge
   sockets on `tokio` and `smol` with both crypto providers, and TLS 1.3 record-boundary retry
   classification, abort silence, backpressure, alignment, 413 behind a failed write, clean
